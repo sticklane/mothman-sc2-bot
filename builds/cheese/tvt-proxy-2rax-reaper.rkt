@@ -24,7 +24,10 @@
   #:energy
   (#:mule-policy immediate #:scan-reserve-sec 260.0)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?)      -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?)      -> TvT-DOUBLE-GAS-111-RAVEN-TANK]
+   [(enemy-1base-double-gas?) -> TvT-DOUBLE-GAS-111-RAVEN-TANK])
 
   #:handoff
   (#:at (all-steps-started?)

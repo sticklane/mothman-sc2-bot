@@ -72,9 +72,10 @@
 (define STIMPACK-TRIGGER-RANGE 8.5)          ; physics: 8.5t bio engage range to trigger batched Stimpack
 (define SIEGE-ENGAGE-MAX-RANGE 12.6)         ; physics: <= 13.0t Siege Tank weapon range (eliminates 13..15.5t deadzone siege)
 (define SIEGE-ENGAGE-MIN-RANGE 5.5)          ; physics: avoid sieging inside close melee surround
-(define LURKER-BURROW-BASE-RANGE 7.8)        ; physics: <= 8.0t base Lurker spine weapon range
-(define LURKER-BURROW-UPGRADED-RANGE 9.8)    ; physics: <= 10.0t Seismic Spines Lurker weapon range
-(define LURKER-BURROW-ENGAGE-RANGE 9.8)      ; physics: upgraded Lurker spine range compatibility alias
+(define LURKER-BURROW-TALONS-RANGE 7.8)      ; physics: <= 8.0t fast-burrow Lurker range with Adaptive Talons
+(define LURKER-BURROW-BASE-RANGE 9.2)        ; physics: 9.2t pre-Talons Lurker burrow lead covers 2.0s burrow channel
+(define LURKER-BURROW-UPGRADED-RANGE 10.0)   ; physics: 10.0t Seismic Spines Lurker weapon range
+(define LURKER-BURROW-ENGAGE-RANGE 10.0)     ; physics: upgraded Lurker spine range compatibility alias
 (define SIEGE-MODE-DWELL-MIN-FRAMES 224)     ; physics: 10.0s minimum siege/burrow/AG dwell under steady threat
 (define SIEGE-REENTER-DWELL-MIN-FRAMES 36)   ; physics: 1.6s re-siege/re-burrow debounce after leapfrog step
 (define SIEGE-LEAPFROG-OOR-MIN-FRAMES 72)    ; pro-data: 72f (3.2s) out-of-range dwell before rear 25-33% unsiege
@@ -1477,7 +1478,7 @@
         (define asym (fp-entry-sym ae))
         (define au (fp-entry-unit ae))
         (and (hash? au)
-             (memq asym '(bunker planetary-fortress siege-tank siege-tank-sieged thor thor-ap))
+             (memq asym '(bunker planetary-fortress missile-turret siege-tank siege-tank-sieged thor thor-ap))
              (or (not (fp-entry-bldg? ae)) (fl>= (uh-progress au) 0.999))
              (point-in-budget-viewport? budget (fp-entry-x ae) (fp-entry-y ae))
              (or (fl< (uh-hp-frac au) 0.999)
@@ -1632,6 +1633,99 @@
          (check-terminal-adept-shade-cancel!
           fp (squad-ability-state-mode-last-frame-ht st) squad-view budget frame
           live-adept-shades acted-tags emit-batch! owner-sid-for)))
+
+  ;; Global Hotkey Pass 0d: Off-Screen CG 1..3 Lurker Burrow (2108) & Off-Screen ThorAP (2362)
+  (when (and (> rem-batches 0) (frame-perception? fp))
+    (define mode-ht0d (squad-ability-state-mode-last-frame-ht st))
+    (define sw-ht0d (squad-ability-state-mode-switch-last-frame-ht st))
+    (void sw-ht0d)
+    (define fix0d? (fairplay-tactical-budget-camera-fixated? budget))
+    (define eg-gnd0d (frame-perception-enemy-ground-grid fp))
+    (define lurker-seismic0d? (lurker-seismic-spines-researched? ally-upgrades))
+    (define lurker-talons0d?
+      (for/or ([u (in-list ally-upgrades)])
+        (or (memq u '(adaptive-talons digging-claws zerg-adaptive-talons))
+            (memv u '(147 3709))))) ; physics: LotV Adaptive Talons upgrade IDs
+    (define lurker-burrow-r0d
+      (cond [lurker-seismic0d? LURKER-BURROW-UPGRADED-RANGE]
+            [lurker-talons0d? LURKER-BURROW-TALONS-RANGE]
+            [else LURKER-BURROW-BASE-RANGE]))
+    (define offscreen-lurkers0d
+      (for/fold ([acc '()] #:result (reverse acc)) ([ae (in-list (frame-perception-ally-combat-units fp))])
+        (define lu (if (fp-entry? ae) (fp-entry-unit ae) ae))
+        (define lid (if (hash? lu) (uh-tag lu) 0))
+        (define lsym (if (hash? lu) (uh-sym lu) 'unknown))
+        (cond
+          [(or (<= lid 0)
+               (hash-has-key? acted-tags lid)
+               (not (memq lsym '(lurker lurker-mp)))
+               (zerg-unit-burrowed? lu 'lurker-burrowed)
+               (memq (resolved-batch-owner lid sid) '(detectors-support recon-scout))
+               (< (- frame (hash-ref mode-ht0d lid -9999)) SIEGE-REENTER-DWELL-MIN-FRAMES)
+               (< (- frame (hash-ref mode-ht0d (cons lid 'offscreen-burrow-try) -9999)) 16)) ; physics: 16f off-screen retry cd without locking on-screen burrow
+           acc]
+          [else
+           (define-values (lx ly) (uh-xy lu cam-x cam-y))
+           (define on-fix-vp? (and fix0d? (point-in-budget-viewport? budget lx ly)))
+           (define ne-g (fp-grid-nearest eg-gnd0d lx ly 12.0)) ; physics: 12.0t ground enemy scan
+           (define d-g (if ne-g (dist2d lx ly (fp-entry-x ne-g) (fp-entry-y ne-g)) 999.0))
+           (if (and (not on-fix-vp?) (fl<= d-g lurker-burrow-r0d))
+               (cons lid acc)
+               acc)])))
+    (when (pair? offscreen-lurkers0d)
+      (define lurker-cg-ht (make-hasheq))
+      (for ([lid (in-list (reverse offscreen-lurkers0d))])
+        (define osid0 (resolved-batch-owner lid sid))
+        (define osid (if (memq osid0 '(detectors-support recon-scout)) 'main-army osid0))
+        (hash-set! lurker-cg-ht osid (cons lid (hash-ref lurker-cg-ht osid '()))))
+      (for ([(lsid ltags) (in-hash lurker-cg-ht)] #:when (> rem-batches 0))
+        (when (emit-batch!
+               (tactical-command-batch lsid 'control-group #f
+                                       'batch-ability-no-target 'lurker-burrow
+                                       ltags 0 #f #f #f))
+          (for ([lid (in-list ltags)] #:when (hash-has-key? acted-tags lid))
+            (hash-set! mode-ht0d (cons lid 'offscreen-burrow-try) frame)))))
+    (when (> rem-batches 0)
+      (define-values (e-cap-air0d? e-muta-cnt0d)
+        (for/fold ([cap? #f] [mc 0]) ([ee (in-list (frame-perception-enemy-combat-units fp))])
+          (define es (if (fp-entry? ee) (fp-entry-sym ee) (uh-sym ee)))
+          (values (or cap? (not (not (memq es '(battlecruiser carrier tempest brood-lord broodlord mothership)))))
+                  (if (eq? es 'mutalisk) (+ mc 1) mc))))
+      (when (and e-cap-air0d? (< e-muta-cnt0d 4)) ; pro-data: <4 Mutalisks favors High-Impact Payload vs capital air
+        (define offscreen-thors0d
+          (for/fold ([acc '()] #:result (reverse acc)) ([ae (in-list (frame-perception-ally-combat-units fp))])
+            (define tu (if (fp-entry? ae) (fp-entry-unit ae) ae))
+            (define tid (if (hash? tu) (uh-tag tu) 0))
+            (define pf (max (hash-ref mode-ht0d tid -9999) (hash-ref sw-ht0d tid -9999)))
+            (cond
+              [(or (<= tid 0)
+                   (hash-has-key? acted-tags tid)
+                   (not (eq? (uh-sym tu) 'thor))
+                   (memq (resolved-batch-owner tid sid) '(detectors-support recon-scout))
+                   (and (>= frame pf) (< (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
+                   (< (- frame (hash-ref mode-ht0d (cons tid 'offscreen-thor-try) -9999)) 16)) ; physics: 16f off-screen retry cd without 224f on-screen lock
+               acc]
+              [else
+               (define-values (tx0 ty0) (uh-xy tu cam-x cam-y))
+               (define on-fix-vp? (and fix0d? (point-in-budget-viewport? budget tx0 ty0)))
+               (define close-gnd-cnt
+                 (length (fp-grid-query-radius eg-gnd0d tx0 ty0 6.5))) ; physics: 6.5t close ground swarm guard
+               (if (and (not on-fix-vp?) (< close-gnd-cnt 4)) ; physics: <4 close ground enemies safe for off-screen morph
+                   (cons tid acc)
+                   acc)])))
+        (when (pair? offscreen-thors0d)
+          (define thor-cg-ht (make-hasheq))
+          (for ([tid (in-list (reverse offscreen-thors0d))])
+            (define osid0 (resolved-batch-owner tid sid))
+            (define osid (if (memq osid0 '(detectors-support recon-scout)) 'main-army osid0))
+            (hash-set! thor-cg-ht osid (cons tid (hash-ref thor-cg-ht osid '()))))
+          (for ([(tsid ttags) (in-hash thor-cg-ht)] #:when (> rem-batches 0))
+            (when (emit-batch!
+                   (tactical-command-batch tsid 'control-group #f
+                                           'batch-ability-no-target 'morph-thor-high-impact
+                                           ttags 0 #f #f #f))
+              (for ([tid (in-list ttags)] #:when (hash-has-key? acted-tags tid))
+                (hash-set! mode-ht0d (cons tid 'offscreen-thor-try) frame))))))))
 
   (cond
     [(or (not (fairplay-tactical-budget-camera-fixated? budget))
@@ -2018,7 +2112,7 @@
                  (if (or (fl< hpf 0.95) (and (fl< hpf 0.999) (> ec15 0)))
                      (cons (cons (if (> ec15 0) (fl- hpf 0.5) hpf) b) acc)
                      acc)]
-                [(and (eq? bsym 'missile-turret) (fl< hpf 0.92)) ; physics: <92% HP damaged turret
+                [(and (eq? bsym 'missile-turret) (fl< hpf 0.999)) ; physics: repair any damaged Missile Turret immediately
                  (cons (cons hpf b) acc)]
                 [else acc]))
             (for/fold ([acc '()]) ([u (in-list onscreen-units)])
@@ -2037,7 +2131,7 @@
            (define rsym (uh-sym repair-target))
            (define-values (rx ry) (uh-xy repair-target cam-x cam-y))
            (define pull-r
-             (if (memq rsym '(bunker planetary-fortress)) 20.0 12.0)) ; physics: 20.0t Bunker/PF SCV pull radius
+             (if (memq rsym '(bunker planetary-fortress missile-turret)) 20.0 12.0)) ; physics: 20.0t structure SCV pull radius
            (define-values (_ec15 r-ev15) (enemy-combat-val-within rx ry 15.0))
            (define max-repairers
              (cond
@@ -2462,8 +2556,14 @@
                                     idle-burr-wms 0 #f #f #f)))))
      (when (> rem-batches 0)
        (define lurker-seismic? (lurker-seismic-spines-researched? ally-upgrades))
+       (define lurker-talons?
+         (for/or ([u (in-list ally-upgrades)])
+           (or (memq u '(adaptive-talons digging-claws zerg-adaptive-talons))
+               (memv u '(147 3709))))) ; physics: LotV Adaptive Talons upgrade IDs
        (define lurker-burrow-max-r
-         (if lurker-seismic? LURKER-BURROW-UPGRADED-RANGE LURKER-BURROW-BASE-RANGE))
+         (cond [lurker-seismic? LURKER-BURROW-UPGRADED-RANGE]
+               [lurker-talons? LURKER-BURROW-TALONS-RANGE]
+               [else LURKER-BURROW-BASE-RANGE]))
        (define lurker-weapon-r
          (if lurker-seismic? 10.0 8.0)) ; physics: 8.0t base vs 10.0t Seismic Spines Lurker weapon range
        (define (lurker-unit? u)
@@ -2995,11 +3095,17 @@
                    (define-values (wx wy)
                      (clamp-vp-pt (fl+ ux (fl* 3.5 (fl/ dx d))) ; physics: 3.5t forward natural ramp trap placement
                                   (fl+ uy (fl* 3.5 (fl/ dy d)))))
-                   (hash-set! mode-ht-sp (cons uid 'stasis-ward) frame)
-                   (emit-batch!
-                    (tactical-command-batch usid 'single-caster #t
-                                            'cast-point 'stasis-ward
-                                            (list uid) 0 wx wy #f)))])]
+                   (define main-breached-18?
+                     (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) map-home-x map-home-y 18.0))]) ; physics: 18.0t Main Nexus breach check
+                       (and (not (fp-entry-bldg? ee))
+                            (not (memq (fp-entry-sym ee) '(overlord observer overseer larva egg))))))
+                   (when (or main-breached-18?
+                             (fl> (dist2d map-home-x map-home-y wx wy) 18.0)) ; physics: >18.0t clear of own Main Nexus unless Main breached
+                     (hash-set! mode-ht-sp (cons uid 'stasis-ward) frame)
+                     (emit-batch!
+                      (tactical-command-batch usid 'single-caster #t
+                                              'cast-point 'stasis-ward
+                                              (list uid) 0 wx wy #f))))])]
              ;; Phoenix Graviton Beam (173) on high-value ground target when >=1 air-capable ally can shoot it
              [(and (eq? usym 'phoenix)
                    (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 50.0) ; physics: 50.0 energy Graviton Beam cost
@@ -3129,10 +3235,7 @@
          (define psi-ok? (has-upg-any? '(psi-storm psistorm psi-storm-tech psistorm-tech 1126 52)))
          (define ghost-clk-ok? (has-upg-any? '(personal-cloaking ghost-cloak 820 25)))
          (define neural-ok? (has-upg-any? '(neural-parasite 1455 101)))
-         (define raven-matrix-ok?
-           (or (has-upg-any? '(interference-matrix 299 300 807))
-               (and (unbox SC2-LIVE-DATA-LOADED?)
-                    (not (hash-ref SC2-LIVE-AVAILABLE-ABILITIES 807 #t)))))
+         (define raven-matrix-ok? #t) ; physics: LotV 5.0.11+/5.0.14 baseline Raven Interference Matrix (3747)
          (define yamato-ok?
            (or (has-upg-any? '(weapon-refit yamato-cannon 1532 76))
                (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
@@ -3179,11 +3282,18 @@
            (partition (lambda (sd) (eq? (spell-directive-ability sd) 'repair)) raw-s-dirs))
          (set! deferred-repair-dirs rep-dirs)
          (set! deferred-repair-trial trial-claims)
+         (define (spell-dir-priority-rank sd)
+           (define tm (spell-directive-target-mode sd))
+           (define ab0 (spell-directive-ability sd))
+           (cond
+             [(memq tm '(move kite)) 2]
+             [(and (fl<= min-enemy-dist 11.5) ; physics: <=11.5t active contact prioritizes Corrosive Bile & direct spells
+                   (memq ab0 '(spawn-changeling hallucination-oracle hallucination-phoenix)))
+              1]
+             [else 0]))
          (define s-dirs
            (sort combat-s-dirs
-                 (lambda (a b)
-                   (< (if (memq (spell-directive-target-mode a) '(move kite)) 1 0)
-                      (if (memq (spell-directive-target-mode b) '(move kite)) 1 0)))))
+                 (lambda (a b) (< (spell-dir-priority-rank a) (spell-dir-priority-rank b)))))
          (define caster-leash-rev '())
          (define caster-atk-by-ttag (make-hasheqv))
          (for ([sd (in-list s-dirs)]
@@ -3265,17 +3375,12 @@
                            ok?))]
                     [(and (eq? ab 'viper-consume) te-u (not target-onscreen?))
                      (define-values (tx0 ty0) (uh-xy te-u cam-x cam-y))
-                     (define dx (fl- tx0 cam-x))
-                     (define dy (fl- ty0 cam-y))
-                     (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
-                     (define-values (ptx pty)
-                       (clamp-vp-pt (fl+ cam-x (fl* 8.5 (fl/ dx d))) ; physics: 8.5t in-viewport Consume step-back
-                                    (fl+ cam-y (fl* 8.5 (fl/ dy d)))))
-                     (when (point-in-budget-viewport? budget ptx pty)
-                       (emit-batch!
-                        (tactical-command-batch csid 'single-caster #t
-                                                'batch-move 'move
-                                                (list cid) 0 ptx pty #f)))
+                     (define qtx (quantize-minimap tx0))
+                     (define qty (quantize-minimap ty0))
+                     (emit-batch!
+                      (tactical-command-batch csid 'control-group #f
+                                              'batch-move 'move
+                                              (list cid) 0 qtx qty #f))
                      #f]
                     [else #f])]
                  [(pair)
@@ -3734,8 +3839,9 @@
              (and (eq? (squad-view-id sv) 'main-army) (pair? (squad-view-unit-tags sv)) sv))
            (for/or ([sv (in-list squad-views)])
              (and (eq? (squad-view-id sv) 'home-defense) (pair? (squad-view-unit-tags sv)) sv))))
-     ;; Separate Ravens, mobile detectors (Observer/Overseer), combat transports, and passive Zerg Overlords
+     ;; Separate Ravens, recharging Vipers, mobile detectors (Observer/Overseer), combat transports, and passive Zerg Overlords
      (define raven-tags '())
+     (define viper-consume-units '())
      (define mobile-det-tags '())
      (define transport-units '())
      (define overlord-units '())
@@ -3751,6 +3857,8 @@
             (set! transport-units (cons u transport-units))]
            [(eq? sym 'raven)
             (set! raven-tags (cons t raven-tags))]
+           [(eq? sym 'viper)
+            (set! viper-consume-units (cons u viper-consume-units))]
            [else
             (set! mobile-det-tags (cons t mobile-det-tags))])))
      (void tether-map)
@@ -3945,6 +4053,46 @@
                                                   kind ab-sym tags 0 qx qy #f)
                           out)))]
            [else (void)])))
+
+     ;; 1a0. Recharging Vipers (<150e in detectors-support): steer via minimap-coarse Move (16) to nearest safe >500 HP allied Zerg building
+     (when (and (pair? viper-consume-units) (> rem-off-det 0))
+       (define ag-vc (frame-perception-ally-all-grid fp))
+       (define av-vc (spatial-grid-entries ag-vc))
+       (define safe-consume-bldgs
+         (for/fold ([acc '()]) ([i (in-range (spatial-grid-count ag-vc))])
+           (define ae (vector-ref av-vc i))
+           (define bh (fp-entry-unit ae))
+           (if (and (fp-entry-bldg? ae)
+                    (hash? bh)
+                    (fl>= (to-fl (hash-ref bh 'build-progress 1.0) 1.0) 0.999)
+                    (fl> (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health 0.0)) 0.0) 500.0) ; physics: >500 HP safe Zerg building
+                    (not (fp-active-enemy-combat-within? fp (fp-entry-x ae) (fp-entry-y ae) 12.0))) ; physics: 12.0t enemy-free Consume zone
+               (cons (cons (fp-entry-x ae) (fp-entry-y ae)) acc)
+               acc)))
+       (when (pair? safe-consume-bldgs)
+         (for ([vu (in-list viper-consume-units)] #:when (> rem-off-det 0))
+           (define vid (uh-tag vu))
+           (define ven (to-fl (hash-ref vu 'energy 0.0) 0.0))
+           (define v-channeling?
+             (or (memv (hash-ref vu 'order-ability-id 0) '(2069 2073)) ; physics: SC2 2069/2073 ViperConsume
+                 (for/or ([o (in-list (let ([v (hash-ref vu 'orders '())]) (if (list? v) v '())))])
+                   (and (hash? o) (memv (hash-ref o 'ability-id 0) '(2069 2073))))))
+           (when (and (> vid 0) (fl< ven 150.0) (not v-channeling?)) ; physics: <150.0e target recharge threshold
+             (define-values (vx vy) (uh-xy vu map-home-x map-home-y))
+             (define best-b (argmin (lambda (bp) (dist2d vx vy (car bp) (cdr bp))) safe-consume-bldgs))
+             (define qbx (quantize-minimap (car best-b)))
+             (define qby (quantize-minimap (cdr best-b)))
+             (define act-mv (resolve-unit-active-move-target vu fp oledger))
+             (define already-en-route?
+               (and act-mv (fl<= (dist2d (car act-mv) (cdr act-mv) qbx qby) 4.0))) ; physics: 4.0t minimap-quantized target match
+             (when (and (fl> (dist2d vx vy (car best-b) (cdr best-b)) 10.0) ; physics: >10.0t outside Consume cast range
+                        (not already-en-route?))
+               (set! rem-off-det (- rem-off-det 1))
+               (set! out
+                     (cons (tactical-command-batch 'detectors-support 'control-group #f
+                                                   'batch-move 'move
+                                                   (list vid) 0 qbx qby #f)
+                           out)))))))
 
      ;; 1a. Fragile Flyer <=11.0t Enemy AA / Recent-HP-Loss Retreat Reflex (Observer/Overseer/Raven)
      (define retreating-flyer-pts '())

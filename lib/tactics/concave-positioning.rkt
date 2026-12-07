@@ -1934,7 +1934,7 @@
                  (fl>= (rec-energy a) 75.0)
                  a)))
         (if ready-sentry
-            (list (list 'cast-spell (rec-id ready-sentry) 'hallucination-phoenix))
+            (list (list 'cast-spell (rec-id ready-sentry) 'hallucination-oracle))
             '())]
        [(Terran terran)
         (define ready-oc

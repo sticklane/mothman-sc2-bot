@@ -1264,11 +1264,12 @@
   (define tx (u-x thor-u))
   (define ty (u-y thor-u))
   (define hp-rat (u-hp-ratio thor-u))
-  (define-values (heavy-cnt ling-cnt zealot-cnt near-attacker?)
+  (define-values (heavy-cnt ling-cnt zealot-cnt near-attacker? cap-air-active?)
     (for/fold ([heavy : Integer 0]
                [lings : Integer 0]
                [zealots : Integer 0]
-               [att? : Boolean #f])
+               [att? : Boolean #f]
+               [cap? : Boolean #f])
               ([e (in-list enemy-units)]
                #:when (u-alive? e))
       (define d (dist-2d tx ty (u-x e) (u-y e)))
@@ -1284,13 +1285,16 @@
                   heavy)
               (if (and in-close-ground? (eq? et 'zergling)) (add1 lings) lings)
               (if (and in-close-ground? (eq? et 'zealot)) (add1 zealots) zealots)
-              (or att? has-threat?))))
+              (or att? has-threat?)
+              (or cap? (not (not (memq et '(battlecruiser carrier tempest brood-lord broodlord mothership))))))))
   (define under-fire?
     (if (boolean? uf-arg)
         uf-arg
         (or (u-under-fire? thor-u) near-attacker?)))
   (define low-hp-block?
-    (and (< hp-rat THOR-MORPH-SAFETY-HP-RATIO) under-fire?))
+    (and (not cap-air-active?)
+         (< hp-rat THOR-MORPH-SAFETY-HP-RATIO)
+         under-fire?))
   (define dps-swarm-block?
     (or (>= heavy-cnt THOR-MORPH-SAFETY-DPS-THREATS)
         (>= ling-cnt 8)
@@ -1329,7 +1333,7 @@
        [(not (thor-morph-safe? thor-u enemy-units #:under-fire? uf-arg)) #f]
        [else
         (define-values (global-muta muta-13 phoenix-13 viking-13 banshee-13
-                        cap-air-12 massive-15 light-11 inter-13 carriers-15)
+                        cap-air-12 massive-15 light-11 inter-13 carriers-15 global-cap-air)
           (for/fold ([gmuta : Integer 0]
                      [m13 : Integer 0]
                      [p13 : Integer 0]
@@ -1339,7 +1343,8 @@
                      [mass15 : Integer 0]
                      [lt11 : Integer 0]
                      [int13 : Integer 0]
-                     [car15 : Integer 0])
+                     [car15 : Integer 0]
+                     [gcap : Integer 0])
                     ([e (in-list enemy-units)]
                      #:when (u-alive? e))
             (define et (exact-unit-type e))
@@ -1351,15 +1356,15 @@
                     (if (and (eq? et 'banshee) (<= d THOR-EXPLOSIVE-AIR-SCAN-RADIUS)) (add1 b13) b13)
                     (if (and (thor-capital-air-sym? et) (<= d THOR-EXPLOSIVE-CAPITAL-CHECK-RADIUS)) (add1 cap12) cap12)
                     (if (and (thor-high-impact-target-air? et) (<= d THOR-HIGH-IMPACT-SCAN-RADIUS)) (add1 mass15) mass15)
-                    ;; L58-P2 (`sc2-ab-t05`): Exclude Carrier free-summon `interceptor`s from `lt11` so
-                    ;; Interceptors NEVER block Thors from morphing into High-Impact Payload (`2362`) vs Carriers/Tempests!
+                    ;; Exclude Carrier free-summon interceptors from lt11 so Interceptors never block High-Impact 2362
                     (if (and (thor-explosive-threat-air? et)
                              (not (eq? et 'interceptor))
                              (<= d THOR-HIGH-IMPACT-LIGHT-BLOCK-RADIUS))
                         (add1 lt11)
                         lt11)
                     (if (and (eq? et 'interceptor) (<= d THOR-EXPLOSIVE-AIR-SCAN-RADIUS)) (add1 int13) int13)
-                    (if (and (eq? et 'carrier) (<= d THOR-HIGH-IMPACT-SCAN-RADIUS)) (add1 car15) car15))))
+                    (if (and (eq? et 'carrier) (<= d THOR-HIGH-IMPACT-SCAN-RADIUS)) (add1 car15) car15)
+                    (if (memq et '(battlecruiser carrier tempest brood-lord broodlord mothership)) (add1 gcap) gcap))))
         (define keep-explosive-for-mutas?
           (>= global-muta THOR-EXPLOSIVE-MUTALISK-MIN))
         (define burn-interceptors?
@@ -1372,6 +1377,7 @@
           (or burn-interceptors?
               (and (not snipe-carriers?)
                    (zero? cap-air-12)
+                   (zero? global-cap-air)
                    (or keep-explosive-for-mutas?
                        (>= muta-13 3)
                        (>= phoenix-13 3)
@@ -1381,7 +1387,7 @@
           (and (not burn-interceptors?)
                (or snipe-carriers?
                    (and (not keep-explosive-for-mutas?)
-                        (> massive-15 0)
+                        (or (> massive-15 0) (> global-cap-air 0))
                         (< light-11 4)))))
         (cond
           [(and (not high-impact-now?) want-high-impact?)

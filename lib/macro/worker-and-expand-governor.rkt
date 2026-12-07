@@ -1027,15 +1027,61 @@
          (if (or mined-out-emergency-expand? patch-halving-due? sat-expand-due? bank-surge-due?)
              (add1 t-bases)
              t-bases)))
-  ;; Hold greedy 4th+ base while uncovered against a sharp 2-base / +2 timing unless mining out or >=1800M bank
+  (define enemy-kb-we (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define (enemy-bldg-cnt-we sym)
+    (max (ht-int enemy-kb-we sym 0)
+         (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
+  (define enemy-2base-tech-prod-active?
+    (or (> (+ (enemy-bldg-cnt-we 'robotics-facility)
+              (enemy-bldg-cnt-we 'stargate)
+              (enemy-bldg-cnt-we 'twilight-council)
+              (enemy-bldg-cnt-we 'dark-shrine)
+              (enemy-bldg-cnt-we 'factory)
+              (enemy-bldg-cnt-we 'starport)
+              (enemy-bldg-cnt-we 'roach-warren)
+              (enemy-bldg-cnt-we 'baneling-nest)
+              (enemy-bldg-cnt-we 'hydralisk-den)
+              (enemy-bldg-cnt-we 'spire)
+              (enemy-bldg-cnt-we 'nydus-network))
+           0)
+        (>= (max (owm-control-signals-production-facility-count sig)
+                 (if sum (opponent-world-summary-production-facility-count sum) 0))
+            3))) ; pro-data: >= 3 active 2-base production facilities
+  (define two-base-tech-army-deficit?
+    (and owm-present?
+         (not cap-air-turtle-regime?)
+         (>= sec 180.0) ; pro-data: >= 3:00 post-natural 2-base timing assessment window
+         (<= enemy-est-bases 2)
+         enemy-2base-tech-prod-active?
+         (>= bel-enemy-val-raw 900.0) ; pro-data: >= 900 2-base tech army marks active timing build-up
+         (> (max bel-enemy-val-raw (* 75.0 bel-enemy-sup))
+            (* 1.15 (max 150.0 ally-val-est))))) ; governor-param: > 1.15x enemy army lead on <=2 bases
+  (define eff-b3-s-safe
+    (max s-safe
+         (if two-base-tech-army-deficit?
+             (* WE-SAFETY-PARITY-FACTOR WE-ACTIVE-ARMY-WEIGHT bel-enemy-sup)
+             0.0)))
+  (define hold-3rd-vs-2base-timing?
+    (and (= t-bases 2)
+         (<= enemy-est-bases 2)
+         (or timing-hold-active? two-base-tech-army-deficit?)
+         (< ally-army-sup (* 0.85 eff-b3-s-safe)))) ; governor-param: >= 0.85x parity unlocks 3rd base vs 2-base push
+  ;; Hold greedy 3rd base vs uncovered 2-base timing (and 4th+ base while uncovered unless mining out or >=1800M bank)
   (define desired-bases-unclamped
-    (if (and timing-hold-active?
-             (>= desired-bases-unclamped0 4)
-             (not mined-out-emergency-expand?)
-             (not patch-halving-due?)
-             (< (- (resource-ledger-avail-min ledger) larva-spend-headroom) WE-DUAL-EXPAND-BANK-MIN))
-        (max 3 t-bases)
-        desired-bases-unclamped0))
+    (cond
+      [(and hold-3rd-vs-2base-timing?
+            (>= desired-bases-unclamped0 3)
+            (not mined-out-emergency-expand?)
+            (not patch-halving-due?)
+            (not bank-surge-due?))
+       t-bases]
+      [(and timing-hold-active?
+            (>= desired-bases-unclamped0 4)
+            (not mined-out-emergency-expand?)
+            (not patch-halving-due?)
+            (< (- (resource-ledger-avail-min ledger) larva-spend-headroom) WE-DUAL-EXPAND-BANK-MIN))
+       (max 3 t-bases)]
+      [else desired-bases-unclamped0]))
 
   ;; Law D: Gate `B* >= 4` (unless mining patches depleting `< 1.5 * r_bases` or `avail_min >= 900`)
   ;; on `fac_drain_sec >= 0.75 * (m_rate + g_rate)` AND backbone facility floor (`>= 2 * min(r_bases, 3)`).
@@ -1157,6 +1203,7 @@
     (and (= t-bases 2)
          (= pend-bases 0)
          (not contested-inner-breach?)
+         (not hold-3rd-vs-2base-timing?)
          (>= workers 42) ; pro-data: >= 42w saturated 2-base economy needs 3rd TownHall
          (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 450) ; physics: >= 450M covers 400M Nexus/CC + worker buffer
          (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
@@ -1181,6 +1228,7 @@
                           bank-surge-due?))
                  (and (not under-attack?)
                       (not timing-hold-active?)
+                      (not hold-3rd-vs-2base-timing?)
                       (< owm-raider-val 450.0) ; physics: hold 3rd+ expand vs >= 450 raider pack until threat-covered?
                       (>= ally-army-sup (* 0.50 s-safe))) ; governor-param: peaceful map allows >= 0.50x s-safe expand
                  map-pinned?
@@ -1660,7 +1708,10 @@
              (> (ledger-open-slot-count ledger 'townhall-bare) 0)
              (not (and catchup-nat-urgent? (reservation-has-expand? ledger)))
              (or (not (memq posture '(defend-worker-rush defend-rush)))
-                 (>= (resource-ledger-avail-min ledger) 350))) ; physics: >= 350M covers defenders + Bunker + OC
+                 (>= (resource-ledger-avail-min ledger) 350) ; physics: >= 350M covers defenders + Bunker + OC
+                 (and (eq? posture 'defend-rush)
+                      (>= (resource-ledger-avail-min ledger) 150) ; physics: 150M exact Orbital/PF morph cost
+                      (>= ally-army-sup 16.0)))) ; pro-data: >= 16 standing army supply unlocks midgame CC #2-#4 morph
     (define morph-sym
       (if (and (>= r-bases (add1 WE-ORBITAL-MAX-BASES))
                (> (count-equivalent-structures rdy 'engineering-bay) 0))
@@ -1880,15 +1931,27 @@
      (define open-cnt0 (ledger-open-slot-count ledger slot))
      (define open-bare (ledger-open-slot-count ledger 'townhall-bare))
      (define r-bases (count-equivalent-structures rdy 'command-center))
+     (define w-min-cost (max 1 (sc2-tech-node-min-cost w-node)))
+     (define bare-morph-posture-ok?
+       (or (not (memq posture '(defend-worker-rush defend-rush)))
+           (>= (resource-ledger-avail-min ledger) 350) ; physics: >= 350M covers defenders + Bunker + OC
+           (and (eq? posture 'defend-rush)
+                (>= ally-sup 16.0)))) ; pro-data: >= 16 standing army supply unlocks midgame CC #2-#4 morph
      (define hold-bare-oc-slot?
        (and preserve-bare-for-oc?
             (eq? race 'Terran)
             (> open-bare 0)
-            (> (- open-cnt0 open-bare) 0) ; physics: >= 1 Orbital already open to train SCV simultaneously
+            bare-morph-posture-ok?
             (> (count-equivalent-structures rdy 'barracks) 0)
-            (<= r-bases WE-ORBITAL-MAX-BASES)
-            (>= (resource-ledger-avail-min ledger) 200))) ; physics: 200M funds 1 SCV + 150M Orbital morph simultaneously
-     (define open-cnt (if hold-bare-oc-slot? (max 1 (sub1 open-cnt0)) open-cnt0))
+            (or (<= r-bases WE-ORBITAL-MAX-BASES)
+                (and (> (count-equivalent-structures rdy 'engineering-bay) 0)
+                     (>= (resource-ledger-avail-gas ledger) 150))) ; physics: 150G ready for 4th+ base PF morph
+            (>= (resource-ledger-avail-min ledger) 150))) ; physics: 150M exact bare Command Center morph cost
+     (define open-cnt
+       (if hold-bare-oc-slot?
+           (min (max 0 (- open-cnt0 open-bare))
+                (quotient (max 0 (- (resource-ledger-avail-min ledger) 150)) w-min-cost)) ; physics: preserve 150M for OC/PF
+           open-cnt0))
      (define capped-open
        (if (and max-larva-quota (eq? slot 'larva))
            (min open-cnt max-larva-quota)

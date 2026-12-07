@@ -24,7 +24,10 @@
   #:energy
   (#:mule-policy immediate #:scan-reserve-sec 300.0)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?)      -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(enemy-cannon-rush?)      -> TvP-REAPER-FE-3RAX-STIM]
+   [(enemy-1base-double-gas?) -> TvP-REAPER-FE-3RAX-STIM])
 
   #:handoff
   (#:at (all-steps-started?)

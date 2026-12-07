@@ -40,6 +40,9 @@
                   rt-cheese-opening-viability
                   rt-cheese-proxy-worker-tags
                   ally-forward-or-proxy-structure?
+                  evaluate-xelnaga-watchtower-scout-holds
+                  hallucination-recon-scout-unit?
+                  prepare-ally-units-for-tactics
                   rt-zero-econ-last-stand?)
          (only-in "../lib/sc2-protobuf-ws.rkt"
                   encode-uint32
@@ -3751,8 +3754,9 @@
   ;; ===========================================================================
 
   (test-case "Wave 35 (a): 'nova-ball + 'main-army opposite Move (16) never merge (#5178582 repro) and 1.2t steering passes after 4f"
-    (for ([gsym '(worker-scout recon-scout nova-ball adept-shades)])
+    (for ([gsym '(worker-scout nova-ball adept-shades)])
       (check-true (set-member? NON-STRAGGLER-RALLY-GROUPS gsym)))
+    (check-false (set-member? NON-STRAGGLER-RALLY-GROUPS 'recon-scout))
     (for ([usym '(adept-phase-shift disruptor-phased spine-crawler-uprooted spore-crawler-uprooted)])
       (check-true (set-member? NON-STRAGGLER-UNIT-SYMS usym)))
     (check-equal? NOVA-BALL-STEER-DEDUP-DIST-TILES 0.75)
@@ -4064,7 +4068,219 @@
                                   200 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
     (check-equal? (hash-ref (hash-ref aud-e 'metrics) 'offscreen_viewport_violations) 0)
     (check-equal? (hash-ref (hash-ref aud-e 'metrics) 'fixation_lock_violations) 0)
-    (check-true (hash-ref aud-e 'pass)))))
+    (check-true (hash-ref aud-e 'pass)))
+
+  (test-case "Wave 37 (a): Watchtower 1.8t stand-pad, 2.8t arrival deadband, 3.5t active MOVE suppression & arrived latch"
+    (define towers (list (hash 'id 9991 'type-id 149 'type 'xelnaga-tower 'x 51.0 'y 133.0)))
+    (define base-army
+      (append
+       (for/list ([i (in-range 6)])
+         (hash 'id (+ 9101 i) 'type 'stalker 'x 46.0 'y 120.0 'hp 80.0 'shield 80.0 'build-progress 1.0))
+       (list (hash 'id 9150 'type 'zealot 'x 45.0 'y 122.0 'hp 100.0 'shield 50.0 'build-progress 1.0))))
+    (define-values (wt-ht wt-mvs)
+      (evaluate-xelnaga-watchtower-scout-holds
+       #:loop 3000 #:base-x 32.0 #:base-y 145.0 #:enemy-x 168.0 #:enemy-y 32.0
+       #:neutral-units towers #:ally-units base-army #:enemy-units '()))
+    (check-equal? (hash-count wt-ht) 1)
+    (check-equal? (length wt-mvs) 1)
+    (define mv0 (car wt-mvs))
+    (define pad-d (fairplay-dist2d (vector-ref mv0 1) (vector-ref mv0 2) 51.0 133.0))
+    (check-true (and (> pad-d 1.75) (< pad-d 1.85)))
+    ;; Active MOVE (16) order targeting within 3.5t of (51, 133) suppresses re-emission
+    (define enroute-army
+      (append (take base-army 6)
+              (list (hash 'id 9150 'type 'zealot 'x 47.0 'y 126.0 'hp 100.0 'shield 50.0 'build-progress 1.0
+                          'order-ability-id 16 'order-target-x 51.0 'order-target-y 132.0))))
+    (define-values (_e-ht e-mvs)
+      (evaluate-xelnaga-watchtower-scout-holds
+       #:loop 3048 #:base-x 32.0 #:base-y 145.0 #:enemy-x 168.0 #:enemy-y 32.0
+       #:neutral-units towers #:ally-units enroute-army #:enemy-units '()
+       #:existing-assignments wt-ht))
+    (check-null e-mvs)
+    ;; Arrived scout stopped at 2.1t (> 1.5t, <= 2.8t) inside capture ring emits 0 repeat moves
+    (define arrived-army
+      (append (take base-army 6)
+              (list (hash 'id 9150 'type 'zealot 'x 50.0 'y 134.8 'hp 100.0 'shield 50.0 'build-progress 1.0))))
+    (define-values (_a-ht a-mvs)
+      (evaluate-xelnaga-watchtower-scout-holds
+       #:loop 3096 #:base-x 32.0 #:base-y 145.0 #:enemy-x 168.0 #:enemy-y 32.0
+       #:neutral-units towers #:ally-units arrived-army #:enemy-units '()
+       #:existing-assignments wt-ht))
+    (check-null a-mvs))
+
+  (test-case "Wave 37 (b): Oracle (2114) recon summon, WarpPrism cargo army-count, and >=2 mixed-caster batch credit"
+    ;; 1. WarpPrism cargo passengers count toward live-combat-army-count (= 8)
+    (define fp-prism
+      (build-frame-perception
+       5000
+       (list (hash 'id 92101 'type 'zealot 'x 80.0 'y 80.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)
+             (hash 'id 92102 'type 'zealot 'x 80.5 'y 80.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)
+             (hash 'id 92103 'type 'stalker 'x 81.0 'y 80.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+             (hash 'id 92104 'type 'stalker 'x 81.5 'y 80.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+             (hash 'id 92105 'type 'sentry 'x 82.0 'y 80.0 'hp 40 'max-hp 40 'shield 40 'max-shield 40)
+             (hash 'id 92200 'type 'warp-prism 'x 82.5 'y 80.0 'hp 80 'max-hp 80 'shield 100 'max-shield 100
+                   'cargo-space-taken 8
+                   'passengers (list (hash 'id 92106 'type 'zealot 'hp 150 'max-hp 150)
+                                     (hash 'id 92107 'type 'zealot 'hp 150 'max-hp 150)
+                                     (hash 'id 92108 'type 'immortal 'hp 300 'max-hp 300)
+                                     (hash 'id 92109 'type 'stalker 'hp 160 'max-hp 160))))
+       '() '() '() #:race 'Protoss))
+    (check-equal? (live-combat-army-count fp-prism) 9) ; 4 Gateway + 1 Sentry + 4 WarpPrism cargo passengers = 9
+    ;; Mixed 4 combat + 1 Sentry batch is credited as 5 tags in both selection-batcher and audit-event-trace-fairplay
+    (define ctrl-m (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                    #:initial-cam-x 81.0 #:initial-cam-y 80.0))
+    (define r-mix
+      (step-human-attention-controller!
+       ctrl-m fp-prism 5000
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 2 #:squad-or-group-id 'main-army
+                              #:unit-tags '(92101 92102 92103 92104 92105) #:ability-id 16
+                              #:target-kind 'point #:target-x 86.0 #:target-y 82.0))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-mix)) 1)
+    (define aud-mix
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (list (cons 5000 r-mix)) #:initial-cam-xy '(81.0 . 80.0))
+       5100 #:initial-cam-xy '(81.0 . 80.0)
+       #:non-combat-tags (seteqv 92105 92200)
+       #:combat-tags (seteqv 92101 92102 92103 92104 92105)
+       #:combat-army-count 8 #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-mix 'metrics) 'avg_combat_batch_tags) 5.0)
+    (check-true (hash-ref aud-mix 'pass))
+
+    ;; 2. Runtime Protoss peacetime recon summon emits hallucination-oracle (2114), not Phoenix (154)
+    (define rt-rec (make-live-bot-runtime #:race 'Protoss))
+    (void (step-live-bot-runtime! rt-rec (hash 'frame 4 'race 'Protoss 'base-x 32.0 'base-y 32.0)))
+    (define res-rec
+      (step-live-bot-runtime!
+       rt-rec
+       (hash 'frame 4800 'race 'Protoss 'enemy-race 'Zerg
+             'minerals 300 'gas 150 'supply-used 44 'supply-cap 62
+             'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
+             'ally-buildings (list (hash 'id 92301 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+             'ally-units (list (hash 'id 92310 'type 'sentry 'x 34.0 'y 33.0 'hp 40 'max-hp 40 'shield 40 'max-shield 40
+                                     'energy 80.0 'build-progress 1.0)))))
+    (define wire-rec (fairplay-step-result->sc2-raw-actions (hash-ref res-rec 'fairplay-step-result)))
+    (check-true (ormap (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 2114))) wire-rec))
+    (check-false (ormap (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 154))) wire-rec)))
+
+  (test-case "Wave 37 (c): Zerg CG 4 Larva priority & 0.89 unbound Hatchery producer salience"
+    ;; 1. Unbound off-screen completed Zerg Hatchery gets 0.89 UNBOUND-PRODUCER-SYNC-SALIENCE (> 0.80 P1 contention)
+    (define ctrl-zh (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                     #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (attention-controller-bind-control-group! ctrl-zh 4 '(93001))
+    (define fp-zh
+      (build-frame-perception
+       40 '()
+       (list (hash 'id 93001 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+             (hash 'id 93002 'type 'hatchery 'x 88.0 'y 64.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+       '() '() #:race 'Zerg))
+    (define r-zh
+      (step-human-attention-controller!
+       ctrl-zh fp-zh 40 '()
+       (list (make-camera-bid #:region-id 'base-main #:focus-x 32.0 #:focus-y 32.0 #:salience 0.80 #:min-dwell-loops 16))))
+    (check-equal? (attention-feedback-focused-region-id (fairplay-step-result-feedback r-zh)) 'unbound-macro-sync)
+
+    ;; 2. Runtime prioritizes Larva at bound CG 4 Hatchery ahead of closer Larva at unbound off-screen Hatchery
+    (define rt-zl (make-live-bot-runtime #:race 'Zerg))
+    (define drones-20
+      (for/list ([i (in-range 20)])
+        (hash 'id (+ 93301 i) 'type 'drone 'x 30.0 'y 32.0 'hp 40 'max-hp 40)))
+    (define queens-4
+      (for/list ([i (in-range 4)])
+        (hash 'id (+ 93401 i) 'type 'queen 'x 33.0 'y 32.0 'hp 175 'max-hp 175)))
+    (define bldgs-zl
+      (list (hash 'id 93001 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 93002 'type 'hatchery 'x 58.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 93003 'type 'hatchery 'x 96.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 93004 'type 'spawning-pool 'x 35.0 'y 34.0 'hp 1000 'max-hp 1000 'build-progress 1.0)))
+    (void (step-live-bot-runtime! rt-zl (hash 'frame 4 'race 'Zerg 'base-x 32.0 'base-y 32.0)))
+    (define ctrl-zl (rt-attention-controller rt-zl))
+    (attention-controller-bind-control-group! ctrl-zl 4 '(93001 93003) #:append? #f) ; Main & 3rd bound; Nat 93002 unbound!
+    (define res-zl
+      (step-live-bot-runtime!
+       rt-zl
+       (hash 'frame 8000 'race 'Zerg 'enemy-race 'Protoss
+             'minerals 400 'gas 0 'supply-used 30 'supply-cap 52 'larva-count 4
+             'mineral-harvesters 20 'vespene-harvesters 0
+             'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+             'ally-buildings bldgs-zl
+             'ally-units (append drones-20 queens-4
+                                 (list (hash 'id 93101 'type 'larva 'x 59.0 'y 32.0 'hp 25 'max-hp 25) ; closer, unbound 93002
+                                       (hash 'id 93102 'type 'larva 'x 59.5 'y 32.0 'hp 25 'max-hp 25)
+                                       (hash 'id 93201 'type 'larva 'x 97.0 'y 32.0 'hp 25 'max-hp 25) ; farther, bound 93003
+                                       (hash 'id 93202 'type 'larva 'x 97.5 'y 32.0 'hp 25 'max-hp 25))))))
+    (define wire-zl (fairplay-step-result->sc2-raw-actions (hash-ref res-zl 'fairplay-step-result)))
+    (define morph-cmds
+      (filter (lambda (c) (and (sc2-raw-unit-command? c) (memv (sc2-raw-unit-command-ability-id c) '(1342 1343 1344))))
+              wire-zl))
+    (check-true (pair? morph-cmds))
+    (check-true (and (ormap (lambda (c) (or (memv 93201 (sc2-raw-unit-command-unit-tags c))
+                                            (memv 93202 (sc2-raw-unit-command-unit-tags c))))
+                            morph-cmds)
+                     #t)))
+
+  (test-case "Wave 37 (d): Post-cheese (>= 210.0s, posture != cheese-commit) stranded proxy Barracks lifts (3679) and lands home (3678)"
+    (define rt-prx (make-live-bot-runtime #:race 'Terran))
+    (define (mk-prx-obs f flying?)
+      (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+            'minerals 200 'gas 50 'supply-used 34 'supply-cap 46
+            'mineral-harvesters 24 'vespene-harvesters 3
+            'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
+            'ally-buildings (list (hash 'id 94001 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'order-count 1)
+                                  (hash 'id 94002 'type 'orbital-command 'x 52.0 'y 36.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'order-count 1)
+                                  (hash 'id 94010 'type (if flying? 'barracks-flying 'barracks)
+                                        'x 98.0 'y 96.0 'hp 1000 'max-hp 1000 'build-progress 1.0
+                                        'flying? flying? 'order-count 0))
+            'ally-units (for/list ([i (in-range 12)])
+                          (hash 'id (+ 94101 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))))
+    (define lifted? #f)
+    (for ([f '(4720 4724 4728 4732 4736)])
+      (define r (step-live-bot-runtime! rt-prx (mk-prx-obs f #f)))
+      (define w (fairplay-step-result->sc2-raw-actions (hash-ref r 'fairplay-step-result)))
+      (when (ormap (lambda (c) (and (sc2-raw-unit-command? c)
+                                    (= (sc2-raw-unit-command-ability-id c) 3679)
+                                    (memv 94010 (sc2-raw-unit-command-unit-tags c))))
+                   w)
+        (set! lifted? #t)))
+    (check-true lifted? "Expected post-cheese stranded proxy Barracks 94010 to lift (3679)")
+    (define landed? #f)
+    (for ([f '(4768 4772 4776 4780)])
+      (define r (step-live-bot-runtime! rt-prx (mk-prx-obs f #t)))
+      (define w (fairplay-step-result->sc2-raw-actions (hash-ref r 'fairplay-step-result)))
+      (when (ormap (lambda (c) (and (sc2-raw-unit-command? c)
+                                    (= (sc2-raw-unit-command-ability-id c) 3678)
+                                    (memv 94010 (sc2-raw-unit-command-unit-tags c))))
+                   w)
+        (set! landed? #t)))
+    (check-true landed? "Expected flying proxy Barracks 94010 to land home (3678)"))
+
+  (test-case "Wave 37 (e): Off-screen Pass 0d Lurker Burrow (2108) and ThorAP (2362) execute ONLY for bound CG 1..3 units without camera jump"
+    (for ([ab-id '(2108 2362)])
+      (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id))
+      (check-true (set-member? GLOBAL-MACRO-NONE-ABILITY-IDS ab-id))
+      (check-equal? (classify-ability-locality ab-id 'none) 'global-hotkey))
+    (define ctrl-z (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
+                                                    #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+    (attention-controller-bind-control-group! ctrl-z 1 '(95101 95102))
+    (define fp-z
+      (build-frame-perception
+       240
+       (list (hash 'id 95101 'type 'lurker 'x 96.0 'y 68.0 'hp 200 'max-hp 200)
+             (hash 'id 95102 'type 'lurker 'x 96.6 'y 68.0 'hp 200 'max-hp 200)
+             (hash 'id 95103 'type 'lurker 'x 97.2 'y 68.0 'hp 200 'max-hp 200)
+             (hash 'id 95201 'type 'thor 'x 98.0 'y 68.0 'hp 400 'max-hp 400))
+       '() '() '()))
+    (define tb-lk (tactical-command-batch 'main-army 'control-group #f 'batch-ability-no-target 'lurker-burrow '(95101 95102 95103) 0 #f #f #f))
+    (define tb-th (tactical-command-batch 'main-army 'control-group #f 'batch-ability-no-target 'morph-thor-high-impact '(95201) 0 #f #f #f))
+    (define res-z
+      (step-human-attention-controller!
+       ctrl-z fp-z 240
+       (list (tactical-batch->intent-cmd tb-lk)
+             (tactical-batch->intent-cmd tb-th))))
+    (check-false (fairplay-step-result-wire-camera-action res-z))
+    (define cmds-z (fairplay-step-result-wire-unit-commands res-z))
+    (check-equal? (length cmds-z) 1)
+    (check-equal? (fairplay-unit-cmd-ability-id (car cmds-z)) 2108)
+    (check-equal? (fairplay-unit-cmd-unit-tags (car cmds-z)) '(95101 95102)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

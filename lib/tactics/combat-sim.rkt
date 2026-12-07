@@ -1394,6 +1394,7 @@
                                    #:posture [posture 'macro-expand]
                                    #:timing-commit? [timing-commit? #f]
                                    #:maxed-supply? [maxed-supply? #f]
+                                   #:supply-used [supply-used 0]
                                    #:include-ally-workers? [include-ally-workers? #f]
                                    #:can-reinforce? [can-reinforce? #t]
                                    #:fog-reserve-val [fog-reserve-val 0.0]
@@ -1733,16 +1734,48 @@
                         (and (not (sim-bucket-flying? ab))
                              (fl>= (fl- (sim-bucket-cz eb) (sim-bucket-cz ab)) SIM-HIGH-GROUND-DELTA-Z)))))))
 
+        (define ling-bane-val
+          (for/fold ([lv 0.0]) ([ab (in-list a-buckets)])
+            (define ap (sim-bucket-prof ab))
+            (if (memq (sim-unit-profile-sym ap) '(zergling baneling))
+                (fl+ lv (fl* (exact->inexact (sim-bucket-count0 ab)) (sim-unit-profile-value ap)))
+                lv)))
+        (define enemy-armored-ranged-val
+          (for/fold ([ev 0.0]) ([eb (in-list e-buckets)])
+            (define ep (sim-bucket-prof eb))
+            (if (and (sim-unit-profile-gnd-ranged? ep)
+                     (fx> (fxand (sim-unit-profile-attr-mask ep) SC2-UNIT-ATTR-ARMORED) 0))
+                (fl+ ev (fl* (exact->inexact (sim-bucket-count0 eb)) (sim-unit-profile-value ep)))
+                ev)))
+        (define defending-own-th-18?
+          (for/or ([th (in-list ally-ths)])
+            (let-values ([(bx by) (u-xy th amx amy)])
+              (define dx (fl- emx bx))
+              (define dy (fl- emy by))
+              (fl<= (fl+ (fl* dx dx) (fl* dy dy)) (fl* 18.0 18.0))))) ; physics: <=18.0t defending own TownHall creep
+        (define zerg-offcreep-melee-vs-armored-ranged?
+          (and (not on-creep?)
+               (not defending-own-th-18?)
+               (not maxed-supply?)
+               (< supply-used 180) ; pro-data: <180 supply holds off-creep melee waves until >=1.12 parity
+               (fl> ling-bane-val (fl* 0.40 (flmax 1.0 a-val0))) ; pro-data: >40% Ling/Bane melee-heavy squad
+               (fl>= enemy-armored-ranged-val (fl* 0.35 (flmax 1.0 total-e-presence))))) ; physics: >=35% Armored ranged ball
         (define neural-base-ratio
           (if has-neural-lam?
               (clamp-fl (fl+ 0.92 (fl* 0.30 lam-fl)) 0.95 SIM-COMMIT-RATIO-BASE) ; governor-param: continuous neural commit ratio in [0.95, 1.22]
               SIM-COMMIT-RATIO-BASE))
         (define req-ratio
           (cond
-            [(or timing-commit? (memq posture '(counter-timing cheese-commit))) SIM-COMMIT-RATIO-TIMING]
+            [(or timing-commit? (memq posture '(counter-timing cheese-commit)))
+             (if zerg-offcreep-melee-vs-armored-ranged?
+                 1.12 ; governor-param: >=1.12x off-creep Zerg melee commit floor vs Armored ranged balls (<180 supply)
+                 SIM-COMMIT-RATIO-TIMING)]
             [(fl< eff-choke SIM-NARROW-CHOKE-MAX)
              (if has-neural-lam? (flmax 1.18 (fl+ 0.18 neural-base-ratio)) SIM-COMMIT-RATIO-CHOKE)] ; governor-param: narrow-choke premium
-            [else neural-base-ratio]))
+            [else
+             (if zerg-offcreep-melee-vs-armored-ranged?
+                 (flmax 1.12 neural-base-ratio) ; governor-param: >=1.12x off-creep Zerg melee floor
+                 neural-base-ratio)]))
 
         (define closing-loss-veto?
           (and (fl>= first-loss-frac SIM-FIRST-SHOT-LOSS-CAP)
@@ -1752,7 +1785,9 @@
           (and (not undetected-threat?)
                (not uphill-blind?)
                (not closing-loss-veto?)
-               (or (fl>= e-kill-c (fl* 0.92 e-val0)) ; physics: decisive wipe clears enemy force
+               (or (and (fl>= e-kill-c (fl* 0.92 e-val0)) ; physics: decisive wipe clears enemy force
+                        (or (not zerg-offcreep-melee-vs-armored-ranged?)
+                            (fl>= trade-ratio req-ratio)))
                    (and (fl>= trade-ratio req-ratio)
                         (fl>= surv-frac SIM-SURVIVE-FRAC-FLOOR)
                         (fl< first-loss-frac SIM-FIRST-SHOT-LOSS-CAP)))))
@@ -1979,6 +2014,17 @@
                                nexus hatchery lair hive unknown))))
            (>= (length ths) 3) ; pro-data: >=3 bases active macro economy
            (>= (+ (frame-perception-minerals fp) (* 2 (frame-perception-vespene fp))) 600))) ; pro-data: >=600 weighted bank
+     (define fp-on-creep?
+       (or (for/or ([th (in-list ths)])
+             (define thx (if (fp-entry? th) (fp-entry-x th) (let-values ([(bx _) (u-xy th squad-cx squad-cy)]) bx)))
+             (define thy (if (fp-entry? th) (fp-entry-y th) (let-values ([(_ by) (u-xy th squad-cx squad-cy)]) by)))
+             (define tsym (if (fp-entry? th) (fp-entry-sym th) (u-sym th)))
+             (and (memq tsym '(hatchery lair hive))
+                  (let ([dx (fl- locus-x thx)] [dy (fl- locus-y thy)])
+                    (fl<= (fl+ (fl* dx dx) (fl* dy dy)) (fl* 20.0 20.0))))) ; physics: <=20.0t Zerg Hatchery creep aura
+           (for/or ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) locus-x locus-y 10.5))]) ; physics: 10.5t Creep Tumor aura
+             (hash-ref CREEP-TUMOR-SYMS (fp-entry-sym ae) #f))))
+     (define fp-sup-used (exact-round (to-fl (frame-perception-supply-used fp) 0.0)))
      (simulate-squad-engagement (append ally-recs nearby-medivacs ally-dets)
                                 enemy-units
                                 #:ally-buildings ally-sdef
@@ -1987,9 +2033,11 @@
                                 #:enemy-upgrades enemy-upgrades
                                 #:chokes chokes
                                 #:allow-orbital-scan? allow-orbital-scan?
+                                #:on-creep? fp-on-creep?
                                 #:posture posture
                                 #:timing-commit? timing-commit?
-                                #:maxed-supply? (>= (frame-perception-supply-used fp) 175) ; pro-data: >=175 near-maxed supply turtle break
+                                #:maxed-supply? (>= fp-sup-used 175) ; pro-data: >=175 near-maxed supply turtle break
+                                #:supply-used fp-sup-used
                                 #:can-reinforce? fp-can-reinforce?
                                 #:fog-reserve-val fog-reserve-val
                                 #:fog-sigma fog-sigma

@@ -18,10 +18,10 @@
    [@cyber warp-gate-research]
    [@cyber shield-battery #:placement main]
    [23  gateway]
-   [24  robotics-facility]
+   [24  expand           #:when (natural-safe?) #:parallel #t]
+   [26  robotics-facility]
    [@robo observer]
    [@robo immortal 2     #:chrono #t]
-   [32  expand           #:when (natural-safe?)]
    [36  twilight-council]
    [38  gateway])
 
@@ -29,7 +29,16 @@
   (#:chrono-targets (stalker immortal observer blink)
    #:recall-reserve-under-attack? #t)
 
-  #:branches ()
+  #:branches
+  ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(and (not (enemy-proxy-or-missing-prod?))
+         (not (enemy-1base-double-gas?))
+         (not (enemy-1base-allin?))
+         (not (enemy-cannon-rush?))
+         (natural-safe?)
+         (>= total-bases 2)
+         (started? robotics-facility))
+    -> (abort-to-handoff #:posture macro-expand)])
 
   #:handoff
   (#:at (all-steps-started?)

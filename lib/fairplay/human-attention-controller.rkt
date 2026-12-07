@@ -365,9 +365,9 @@
      ;; Protoss Train & WarpGate/Gateway Morph + Interceptors
      110 916 917 919 920 921 922 946 948 950 954 955 976 977 978 979 994 1006
      1042 1518 1520
-     ;; Self-cast squad buffs, shade cancel, & Sentry hallucinations usable via control group
+     ;; Self-cast squad buffs, shade cancel, bound-CG Lurker burrow / ThorAP, & Sentry hallucinations
      76 146 148 150 152 154 156 158 160 162 164 181 253 380 382 383 392 393
-     1692 2114 2116 2328 2375 2376 2389 2391 2393 2594 2596 3675 4109
+     1692 2108 2114 2116 2328 2362 2375 2376 2389 2391 2393 2594 2596 3675 4109
      ;; Research abilities (Zerg, Terran, Protoss + generic 3692..3710)
      44 46 48 49 216 217 263 265
      650 652 653 654 656 657 658
@@ -732,7 +732,7 @@
        [(batch-ability-no-target)
         (define ab-id (resolve-symbol-ability-id 'ability asym))
         (and ab-id
-             (make-intent-cmd #:source (if (memv ab-id '(2594 2596)) 'tactical-squad src) ; physics: 2594/2596 shade cancel via CG hotkey
+             (make-intent-cmd #:source (if (memv ab-id '(2108 2362 2594 2596)) 'tactical-squad src) ; physics: CG Lurker burrow/ThorAP/shade cancel hotkey
                               #:priority prio
                               #:squad-or-group-id (tactical-command-batch-squad-id batch)
                               #:unit-tags tags
@@ -1090,7 +1090,8 @@
 
 (define UNBOUND-PRIORITY-PRODUCER-SYMS
   (list->seteq
-   '(robotics-facility stargate factory starport barracks
+   '(hatchery lair hive
+     robotics-facility stargate factory starport barracks
      gateway warp-gate warpgate
      evolution-chamber engineering-bay armory forge cybernetics-core twilight-council
      spire greater-spire infestation-pit lurker-den lurker-den-mp hydralisk-den
@@ -1100,7 +1101,7 @@
 (define UNBOUND-TOWNHALL-SYMS
   (list->seteq
    '(command-center orbital-command planetary-fortress
-     nexus hatchery lair hive)))
+     nexus)))
 
 (define (cluster-unbound-sync-centroid seed cands)
   (define sx (car seed))
@@ -1211,8 +1212,10 @@
        (and (not (set-member? UNBOUND-PRIORITY-PRODUCER-SYMS s))
             (not (set-member? UNBOUND-TOWNHALL-SYMS s))))
      (define (townhall-sym? s) (set-member? UNBOUND-TOWNHALL-SYMS s))
-     ;; Priority: Combat & Capital Tech Producers -> Secondary Tech/Upgrades -> TownHalls -> Intent Actors
+     ;; Priority: Combat & Capital Tech Producers (incl. Zerg Hatchery/Lair/Hive) -> Secondary Tech/Upgrades -> TownHalls -> Intent Actors
      (scan-bldg-list! (frame-perception-ally-prod-bldgs fp) priority-prod-sym? #t)
+     (scan-bldg-list! (frame-perception-ally-completed-ths fp) priority-prod-sym? #t)
+     (scan-bldg-list! (frame-perception-ally-ths fp) priority-prod-sym? #t)
      (scan-bldg-list! (frame-perception-ally-tech-bldgs fp) priority-prod-sym? #t)
      (scan-bldg-list! (frame-perception-ally-prod-bldgs fp) secondary-prod-tech-sym? #t)
      (scan-bldg-list! (frame-perception-ally-tech-bldgs fp) secondary-prod-tech-sym? #t)
@@ -1223,7 +1226,7 @@
        (when (and (not (enemy-base-mineral-drill-exploit? fp it))
                   (eq? (effective-intent-locality it) 'global-hotkey)
                   (not (eq? (intent-cmd-source it) 'tactical-squad))
-                  (not (memv (intent-cmd-ability-id it) '(2594 2596)))) ; physics: CG shade cancel never forces camera jump
+                  (not (memv (intent-cmd-ability-id it) '(2108 2362 2594 2596)))) ; physics: CG Lurker/ThorAP/shade hotkey never forces camera jump
          (define tags (intent-cmd-unit-tags it))
          (when (and (pair? tags)
                     (not (larva-at-cg4-fn tags)))

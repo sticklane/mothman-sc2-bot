@@ -257,17 +257,20 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 12 canonical Canary-12 scenarios are registered and Wave 34/35/36 physics + telemetry pass"
-  (check-equal? (length CANONICAL-CANARY12-SCENARIOS) 12)
-  (check-equal? CANONICAL-CANARY10-SCENARIOS CANONICAL-CANARY12-SCENARIOS)
-  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY12-SCENARIOS)
-  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY12-SCENARIOS)
-  (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY12-SCENARIOS))
-  (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY12-SCENARIOS))
-  (check-not-false (memq 'pvp_robo_headroom_gs_nova_and_recall CANONICAL-CANARY12-SCENARIOS))
-  (check-not-false (memq 'proxy_4gate_adept_cancel_uproot_and_rocks CANONICAL-CANARY12-SCENARIOS))
-  (check-not-false (memq 'zvt_200cap_antilift_and_creep_retry CANONICAL-CANARY12-SCENARIOS))
-  (check-not-false (memq 'tvt_deepfog_upgs_reland_and_protoss_perf CANONICAL-CANARY12-SCENARIOS))
+(test-case "all 14 canonical Canary-14 scenarios are registered and Wave 34/35/36/37 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY14-SCENARIOS) 14)
+  (check-equal? CANONICAL-CANARY12-SCENARIOS CANONICAL-CANARY14-SCENARIOS)
+  (check-equal? CANONICAL-CANARY10-SCENARIOS CANONICAL-CANARY14-SCENARIOS)
+  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY14-SCENARIOS)
+  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY14-SCENARIOS)
+  (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY14-SCENARIOS))
+  (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY14-SCENARIOS))
+  (check-not-false (memq 'pvp_robo_headroom_gs_nova_and_recall CANONICAL-CANARY14-SCENARIOS))
+  (check-not-false (memq 'proxy_4gate_adept_cancel_uproot_and_rocks CANONICAL-CANARY14-SCENARIOS))
+  (check-not-false (memq 'zvt_200cap_antilift_and_creep_retry CANONICAL-CANARY14-SCENARIOS))
+  (check-not-false (memq 'tvt_deepfog_upgs_reland_and_protoss_perf CANONICAL-CANARY14-SCENARIOS))
+  (check-not-false (memq 'zvp_v1parity_3hatch_lurker_burrow_and_fp8_watchtower CANONICAL-CANARY14-SCENARIOS))
+  (check-not-false (memq 'tvt_antibc_turret_matrix_and_pvt_observer_airshare CANONICAL-CANARY14-SCENARIOS))
 
   ;; Quick physics check on Wave 35 abilities (76 GS, 2346 Nova, 3757 Recall, 2544/2594 Adept, 1725/1729 Spine)
   (define wp (make-canary-world 'pvp_robo_headroom_gs_nova_and_recall 'unit_w35 'Protoss 'Protoss))
@@ -314,6 +317,30 @@
   (spawn-unit! wp 1 'corruptor 116.0 120.0 #:order-ab 23 #:order-tx 120.0 #:order-ty 120.0)
   (advance-world-physics! wp 32)
   (check-true (< (canary-bldg-hp ff0) 1250.0))
+
+  ;; Wave 37 physics check: ViperConsume 2073, Raven Matrix 3747, ThorAP 2362 & Hallucination Oracle 2114
+  (define vp0 (spawn-unit! wp 1 'viper 34.0 34.0))
+  (set-canary-unit-energy! vp0 35.0)
+  (define rv0 (spawn-unit! wp 1 'raven 70.0 70.0))
+  (set-canary-unit-energy! rv0 90.0)
+  (define th0 (spawn-unit! wp 1 'thor 95.0 95.0))
+  (define sn0 (spawn-unit! wp 1 'sentry 33.0 33.0))
+  (set-canary-unit-energy! sn0 90.0)
+  (define bc0 (spawn-unit! wp 2 'battlecruiser 76.0 70.0 #:order-ab 18))
+  (execute-wire-commands!
+   wp
+   (fairplay-step-result
+    #f
+    (list (fairplay-unit-cmd 2073 'unit 32.5 32.5 (canary-bldg-tag nx0) (list (canary-unit-tag vp0)) #f)
+          (fairplay-unit-cmd 3747 'unit 76.0 70.0 (canary-unit-tag bc0) (list (canary-unit-tag rv0)) #f)
+          (fairplay-unit-cmd 2362 'none 0.0 0.0 0 (list (canary-unit-tag th0)) #f)
+          (fairplay-unit-cmd 2114 'none 0.0 0.0 0 (list (canary-unit-tag sn0)) #f))
+    (mk-fb 24 32.5 32.5)
+    (fairplay-telemetry 4 0 4 4 0 0 0 0.0 0.0 0.0)))
+  (check-true (>= (canary-unit-energy vp0) 95.0))
+  (check-equal? (canary-unit-type th0) 'thor-ap)
+  (check-equal? (hash-ref (canary-world-script-state wp) 'raven-matrix-3747-casts 0) 1)
+  (check-equal? (hash-ref (canary-world-script-state wp) 'hallucination-oracle-2114-casts 0) 1)
 
   (define sr
     (run-canary-subrun 'all_scout_peel_and_poke_harvest_parity 'short_smoke 'Zerg 'Zerg 85.0 #:dt-frames 8))

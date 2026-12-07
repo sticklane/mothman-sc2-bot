@@ -4860,9 +4860,12 @@
        [(v2-unit-hallucination? u)
         (define usym (fast-canonical-unit-sym (unit-type-sym u)))
         (if (hallucination-recon-scout-unit? u enemy-units enemy-bldgs)
-            (cons (if (eq? usym 'probe)
-                      (hash-set* u 'type 'stalker 'is-hallucination #t 'hallucination? #t)
-                      u)
+            (cons (cond
+                    [(eq? usym 'probe)
+                     (hash-set* u 'type 'stalker 'is-hallucination #t 'hallucination? #t)]
+                    [(eq? usym 'oracle)
+                     (hash-set* u 'energy 0.0 'is-hallucination #t 'hallucination? #t)] ; physics: 0e hallucinated Oracle scout
+                    [else u])
                   acc)
             (if (eq? usym 'probe)
                 acc
@@ -5202,6 +5205,24 @@
                   '(zergling marine reaper zealot adept))
             #t)))
 
+(define (v2-unit-has-move-order-near? u wx wy rad)
+  (and (hash? u)
+       (or (let ([aid0 (safe-nonneg-int (hash-ref u 'order-ability-id 0) 0)] ; physics: 0 null ability
+                 [tx0 (hash-ref u 'order-target-x #f)]
+                 [ty0 (hash-ref u 'order-target-y #f)])
+             (and (memv aid0 '(16 3794)) ; physics: 16/3794 = MOVE
+                  (real? tx0) (real? ty0)
+                  (<= (fast-dist2d (exact->inexact tx0) (exact->inexact ty0) wx wy) rad)))
+           (let ([ords (hash-ref u 'orders #f)])
+             (and (list? ords)
+                  (for/or ([o (in-list ords)] #:when (hash? o))
+                    (define aid (safe-nonneg-int (hash-ref o 'ability-id (hash-ref o 'ability_id 0)) 0)) ; physics: 0 null ability
+                    (define ox (hash-ref o 'target-x (hash-ref o 'tx #f)))
+                    (define oy (hash-ref o 'target-y (hash-ref o 'ty #f)))
+                    (and (memv aid '(16 3794)) ; physics: 16/3794 = MOVE
+                         (real? ox) (real? oy)
+                         (<= (fast-dist2d (exact->inexact ox) (exact->inexact oy) wx wy) rad))))))))
+
 (define (v2-assign-watchtower-scouts towers exist-ht army-us ally-units enemy-units enemy-bldgs
                                      base-x base-y enemy-x enemy-y map-w map-h tot-sup)
   (define mcx (/ (for/sum ([u (in-list army-us)]) (* (v2-unit-combat-supply u) (exact->inexact (hash-ref u 'x base-x)))) tot-sup))
@@ -5252,10 +5273,19 @@
   (define moves
     (for/fold ([acc '()]) ([(uid tw) (in-hash kept)])
       (define u (hash-ref by-id uid #f))
-      (define ux (exact->inexact (hash-ref u 'x (car tw))))
-      (define uy (exact->inexact (hash-ref u 'y (cdr tw))))
-      (if (> (fast-dist2d ux uy (car tw) (cdr tw)) 1.5) ; physics: 1.5t watchtower pad arrival tolerance
-          (cons (vector uid (car tw) (cdr tw)) acc)
+      (define wx (exact->inexact (car tw)))
+      (define wy (exact->inexact (cdr tw)))
+      (define ux (exact->inexact (hash-ref u 'x wx)))
+      (define uy (exact->inexact (hash-ref u 'y wy)))
+      (define dx (- base-x wx))
+      (define dy (- base-y wy))
+      (define db (fast-dist2d wx wy base-x base-y))
+      (define pad-x (if (> db 1e-6) (+ wx (* 1.8 (/ dx db))) (+ wx 1.8))) ; physics: 1.8t stand-pad outside 2x2 tower inside 2.2t ring
+      (define pad-y (if (> db 1e-6) (+ wy (* 1.8 (/ dy db))) wy))
+      (if (and (> (fast-dist2d ux uy wx wy) 2.8) ; physics: 2.8t arrival deadband (covers 3.0t minimap quantization)
+               (not (v2-unit-has-move-order-near? u wx wy 3.5)) ; physics: 3.5t active MOVE order suppression radius
+               (not (v2-unit-has-move-order-near? u pad-x pad-y 3.5)))
+          (cons (vector uid pad-x pad-y wx wy) acc)
           acc)))
   (values (for/hasheqv ([(k v) (in-hash kept)]) (values k v)) (reverse moves)))
 
@@ -6801,14 +6831,38 @@
       (for ([aid (in-list (extract-record-order-aids b))])
         (record-train-aid! aid)))
 
-    ;; Prefer Larva near Main Base first (already bound in CG 4)
+    ;; Prefer Larva on-screen or within 7.5t of a bound CG 4 Hatchery/Lair/Hive first,
+    ;; then closest to Main Base.
+    (define bound-cg4-pts
+      (for/fold ([acc '()]) ([htag (in-list (hash-ref bound-cg-ht 4 '()))]) ; governor-param: CG 4 TownHalls
+        (define hb (hash-ref bldg-by-tag htag #f))
+        (if (and (hash? hb) (real? (hash-ref hb 'x #f)) (real? (hash-ref hb 'y #f)))
+            (cons (cons (exact->inexact (hash-ref hb 'x base-x))
+                        (exact->inexact (hash-ref hb 'y base-y)))
+                  acc)
+            acc)))
+    (define fix-pre-larva? (fp2:attention-feedback-fixation-ready? fb-pre))
+    (define (larva-cg4-admissible-rank lu)
+      (define lx (exact->inexact (hash-ref lu 'x base-x)))
+      (define ly (exact->inexact (hash-ref lu 'y base-y)))
+      (if (or (and fix-pre-larva? (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y lx ly 23.0 15.0)) ; physics: 23x15 viewport inset
+              (for/or ([hxy (in-list bound-cg4-pts)])
+                (<= (fast-dist2d lx ly (car hxy) (cdr hxy)) 7.5))) ; physics: 7.5t SC2 Hatchery larva spawn ring
+          0 ; governor-param: rank 0 for immediately admissible CG 4 / on-screen Larva
+          1)) ; governor-param: rank 1 for unbound off-screen Larva
     (define sorted-larva-recs
       (sort (reverse larva-recs)
-            <
-            #:key (lambda (lu)
-                    (fast-dist2d base-x base-y
-                                 (exact->inexact (hash-ref lu 'x base-x))
-                                 (exact->inexact (hash-ref lu 'y base-y))))))
+            (lambda (a b)
+              (define ra (larva-cg4-admissible-rank a))
+              (define rb (larva-cg4-admissible-rank b))
+              (if (not (= ra rb))
+                  (< ra rb)
+                  (< (fast-dist2d base-x base-y
+                                  (exact->inexact (hash-ref a 'x base-x))
+                                  (exact->inexact (hash-ref a 'y base-y)))
+                     (fast-dist2d base-x base-y
+                                  (exact->inexact (hash-ref b 'x base-x))
+                                  (exact->inexact (hash-ref b 'y base-y))))))))
     (define larva-tags
       (map (lambda (lu) (hash-ref lu 'id 0)) sorted-larva-recs))
 
@@ -7888,6 +7942,44 @@
                             #:target-y by
                             #:target-unit-tag bid)
                            macro-intents)))]))
+        ;; (b0) Post-cheese stranded proxy Barracks float-home (`game-sec >= 210.0`, posture != `cheese-commit`,
+        ;;      idle ready Barracks `> 40.0t` from Main with `0` allied TownHalls within `22.0t` -> lift `3679`).
+        (when (and (> bid 0) ; physics: positive building tag
+                   (not flying?)
+                   (eq? csym 'barracks)
+                   (bldg-ready? b)
+                   (zero? (bldg-order-cnt b))
+                   (not (set-member? claimed-producers bid))
+                   (>= (/ (exact->inexact frame) SC2-FASTER-FPS) 210.0) ; pro-data: >=210.0s post-cheese proxy float-home window
+                   (not (eq? (and m-out (m2:macro-step-output-posture m-out)) 'cheese-commit))
+                   (not (rt-cheese-committed? rt)))
+          (define pbx (exact->inexact (hash-ref b 'x base-x)))
+          (define pby (exact->inexact (hash-ref b 'y base-y)))
+          (define pak (terran-fac-addon-kind b))
+          (when (and (> (fast-dist2d pbx pby base-x base-y) 40.0) ; physics: >40.0t stranded forward proxy distance
+                     (or (not pak)
+                         (and (not (eq? (car pak) 'building))
+                              (or (not (cdr pak)) (zero? (bldg-order-cnt (cdr pak))))))
+                     (not (for/or ([th (in-list ally-bldgs)] #:when (hash? th))
+                            (and (not (eq? (hash-ref th 'flying? #f) #t))
+                                 (not (eq? (hash-ref th 'is-flying #f) #t))
+                                 (memq (fast-canonical-structure-sym (unit-type-sym th))
+                                       '(command-center orbital-command planetary-fortress))
+                                 (<= (fast-dist2d pbx pby
+                                                  (exact->inexact (hash-ref th 'x -9999.0))
+                                                  (exact->inexact (hash-ref th 'y -9999.0)))
+                                     22.0))))) ; physics: 0 allied TownHalls within 22.0t
+            (set-add! claimed-producers bid)
+            (define p-on-vp? (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y pbx pby 22.0 15.0)) ; physics: 22x15 inner viewport margin
+            (unless p-on-vp?
+              (set! macro-cam-bids
+                    (cons (fp2:camera-bid 'base-build pbx pby 0.88 #f 12) ; governor-param: 0.88 salience / 12f proxy lift glance
+                          macro-cam-bids)))
+            (set! macro-intents
+                  (cons (fp2:make-intent-cmd #:source 'macro-swap-addon #:priority 1 #:squad-or-group-id 'base-build
+                                             #:unit-tags (list bid) #:ability-id 3679 #:target-kind 'none ; physics: AbilityId.LIFT = 3679
+                                             #:target-x pbx #:target-y pby)
+                        macro-intents))))
         ;; (b) Flying Terran Barracks/Factory/Starport -> land onto swap pad or clear 3x3+addon site!
         ;;     Re-solves `land-xy` after >48f airborne without landing and emits `'base-build` camera-bid!
         (when (and (> bid 0) (not flying?) (memq csym '(barracks factory starport))) ; physics: landed cleanup
@@ -7933,7 +8025,9 @@
             (define cur-xy (hash-ref swap-st bid #f))
             (define land-xy
               (if (and (pair? cur-xy) (real? (car cur-xy)) (real? (cdr cur-xy)))
-                  cur-xy
+                  (begin
+                    (set! step-reserved-pts (cons cur-xy step-reserved-pts))
+                    cur-xy)
                   (let ([xy (resolve-structure-xy csym 'auto #f)])
                     (hash-set! swap-st bid xy)
                     (hash-set! swap-st (cons 'land-assign-f bid) frame)
@@ -9367,7 +9461,7 @@
     ;;     `hp+shields < 55%`, or `frame > 2128`.
     (define m-posture (m2:macro-step-output-posture m-out))
     ;; Periodic peacetime recon summon (`every 1456f / 65s` after `3:30` when enemy tech/bases are stale):
-    ;; On-screen >=75e Sentry casts `hallucination-phoenix (154)` (or >=50e Overseer casts `spawn-changeling (181)`)
+    ;; On-screen >=75e Sentry casts `hallucination-oracle (2114)` (or >=50e Overseer casts `spawn-changeling (181)`)
     ;; so `'recon-scout` (`CG 9`) continuously sweeps enemy expansions and hidden tech.
     (when (and (>= frame 4704) ; pro-data: >=4704f (3:30) midgame recon window
                (memq race '(Protoss Zerg))
@@ -9380,7 +9474,7 @@
                    (not (owm-scouted-enemy-main? b-owm))
                    (>= (owm-stale-ring-pad-count b-owm frame #:own-base-pts own-ready-th-pts #:min-stale-frames 1008) 1) ; pro-data: >=45.0s stale enemy pad
                    (>= (owm-tech-posterior-entropy b-owm) 0.50))) ; pro-data: >=0.50 unresolved enemy tech entropy
-      (define recon-ab-id (if (eq? race 'Protoss) 154 181)) ; physics: 154 HALLUCINATION_PHOENIX, 181 SPAWN_CHANGELING
+      (define recon-ab-id (if (eq? race 'Protoss) 2114 181)) ; physics: 2114 HALLUCINATION_ORACLE, 181 SPAWN_CHANGELING
       (define min-en (if (eq? race 'Protoss) 75.0 50.0)) ; physics: 75e Hallucination / 50e Changeling cost
       (define recon-caster
         (findf (lambda (u)
@@ -10752,25 +10846,62 @@
                                       0.86 #f 8) ; governor-param: 0.86 salience / 8f watchtower scout CG 9 bind glance
                       macro-cam-bids))))))
 
+  (when (hash? wt-scouts-ht)
+    (define wt-mv-ht0 (hash-ref! (rt-l2-scratch rt) 'v2-watchtower-move-frame-ht (lambda () (make-hash))))
+    (define by-tag-wt0 (frame-perception-ally-by-tag step-fp))
+    (for ([(uid tw) (in-hash wt-scouts-ht)])
+      (define wu (and (hash? by-tag-wt0) (hash-ref by-tag-wt0 uid #f)))
+      (when (hash? wu)
+        (define wx (exact->inexact (car tw)))
+        (define wy (exact->inexact (cdr tw)))
+        (define k (cons uid (cons (exact-round wx) (exact-round wy))))
+        (define d (fast-dist2d (exact->inexact (hash-ref wu 'x wx))
+                               (exact->inexact (hash-ref wu 'y wy))
+                               wx wy))
+        (cond
+          [(<= d 2.8) ; physics: <=2.8t arrived on watchtower stand-pad -> latch 0 repeats
+           (hash-set! wt-mv-ht0 k 'arrived)]
+          [(and (> d 4.0) (eq? (hash-ref wt-mv-ht0 k #f) 'arrived)) ; physics: >4.0t displaced off tower clears arrived latch
+           (hash-remove! wt-mv-ht0 k)]))))
+
   (when (and (pair? wt-moves)
              (not (ormap (lambda (ic)
                            (and (eq? (fp2:intent-cmd-squad-or-group-id ic) 'recon-scout)
                                 (= (fp2:intent-cmd-ability-id ic) 16))) ; physics: 16 = MOVE
                          tactical-intents)))
-    (define wt-mv-ht (hash-ref! (rt-l2-scratch rt) 'v2-watchtower-move-frame-ht (lambda () (make-hasheqv))))
+    (define wt-mv-ht (hash-ref! (rt-l2-scratch rt) 'v2-watchtower-move-frame-ht (lambda () (make-hash))))
     (define due-wt
       (findf (lambda (mv)
-               (define lf (hash-ref wt-mv-ht (vector-ref mv 0) -1000))
-               (>= (- frame (if (< frame lf) -1000 lf)) 45)) ; sc2-constant: 45f minimap scout cadence
+               (define k (cons (vector-ref mv 0)
+                               (cons (exact-round (vector-ref mv 3))
+                                     (exact-round (vector-ref mv 4)))))
+               (define st (hash-ref wt-mv-ht k -1000))
+               (and (not (eq? st 'arrived))
+                    (>= (- frame (if (or (not (integer? st)) (< frame st)) -1000 st)) 240))) ; governor-param: >=240f (10.7s) interrupted en-route retry cadence
              wt-moves))
     (when due-wt
       (define wid (vector-ref due-wt 0))
-      (set! pending-watchtower-move wid)
+      (define pad-x (vector-ref due-wt 1))
+      (define pad-y (vector-ref due-wt 2))
+      (define wx (vector-ref due-wt 3))
+      (define wy (vector-ref due-wt 4))
+      (define pad-on-vp?
+        (and (fp2:attention-feedback-fixation-ready? fb-pre)
+             (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y pad-x pad-y)))
+      (define q-pad-in-ring?
+        (<= (fast-dist2d (fp2:quantize-fairplay-grid pad-x fp2:FAIRPLAY-MINIMAP-GRID-TILES)
+                         (fp2:quantize-fairplay-grid pad-y fp2:FAIRPLAY-MINIMAP-GRID-TILES)
+                         wx wy)
+            2.2)) ; sc2-constant: 2.2t XelNaga Watchtower capture radius
+      (define eff-tx (if (or pad-on-vp? q-pad-in-ring?) pad-x wx))
+      (define eff-ty (if (or pad-on-vp? q-pad-in-ring?) pad-y wy))
+      (set! pending-watchtower-move
+            (cons wid (cons wid (cons (exact-round wx) (exact-round wy)))))
       (set! macro-intents
             (cons (fp2:make-intent-cmd
                    #:source 'macro-scout #:priority 3 #:squad-or-group-id 'recon-scout
                    #:unit-tags (list wid) #:ability-id 16 #:target-kind 'point ; physics: 16 = MOVE
-                   #:target-x (vector-ref due-wt 1) #:target-y (vector-ref due-wt 2))
+                   #:target-x eff-tx #:target-y eff-ty)
                   macro-intents))))
 
   (define urgent-recall-intents '())
@@ -11143,10 +11274,10 @@
       (if (vector? prev-v)
           (hash-set! cu-ht pending-crawler-move (vector (vector-ref prev-v 0) frame (vector-ref prev-v 2) (vector-ref prev-v 3)))
           (hash-set! cu-ht pending-crawler-move (vector frame frame #f #f))))
-    (when (and pending-watchtower-move
-               (fp2:emitted-cmd-sig-present? emitted-sigs pending-watchtower-move 16)) ; physics: 16 = MOVE
-      (define wm-ht (hash-ref! (rt-l2-scratch rt) 'v2-watchtower-move-frame-ht (lambda () (make-hasheqv))))
-      (hash-set! wm-ht pending-watchtower-move frame))
+    (when (and (pair? pending-watchtower-move)
+               (fp2:emitted-cmd-sig-present? emitted-sigs (car pending-watchtower-move) 16)) ; physics: 16 = MOVE
+      (define wm-ht (hash-ref! (rt-l2-scratch rt) 'v2-watchtower-move-frame-ht (lambda () (make-hash))))
+      (hash-set! wm-ht (cdr pending-watchtower-move) frame))
     (when (and (pair? pending-recon-cast)
                (fp2:emitted-cmd-sig-present? emitted-sigs (car pending-recon-cast) (cdr pending-recon-cast)))
       (hash-set! (rt-l2-scratch rt) 'v2-last-recon-cast-frame frame))

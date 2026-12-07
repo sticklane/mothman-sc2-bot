@@ -426,7 +426,7 @@
                (define ab-kind
                  (classify-replay-abil base-build abil-link abil-cmd-idx tk tgt-type sel-types))
                (define raw-id (+ (* (or abil-link 0) 32) abil-cmd-idx))
-               (hash-set! user-last-cmd uid (cons ab-kind raw-id))
+               (hash-set! user-last-cmd uid (vector ab-kind raw-id abil-link abil-cmd-idx))
                (fairplay-trace-ev gl* uid 'cmd (list ab-kind tk tx ty ttag active-sel raw-id))]
               [(28) ; ESelectionDelta
                (define cg-id (br-read-bits! br 4))
@@ -562,10 +562,23 @@
                (define rx (br-read-bits! br 20))
                (define ry (br-read-bits! br 20))
                (br-skip-bits! br 32)
-               (define last-c (hash-ref user-last-cmd uid '(other . 9901)))
+               (define last-c (hash-ref user-last-cmd uid #(other 9901 #f 0)))
+               (define raw-id (vector-ref last-c 1))
+               (define active-sel (vector-ref (get-cgs uid) 10))
+               (define sel-types
+                 (if (hash? utag->type)
+                     (filter values (map (lambda (u) (hash-ref utag->type u #f)) active-sel))
+                     '()))
+               (define ab-kind
+                 (if (= raw-id 9901)
+                     'other
+                     (classify-replay-abil base-build
+                                           (vector-ref last-c 2)
+                                           (vector-ref last-c 3)
+                                           'point #f sel-types)))
                (fairplay-trace-ev gl* uid 'cmd
-                                  (list (car last-c) 'point (/ rx 4096.0) (/ ry 4096.0) 0
-                                        (vector-ref (get-cgs uid) 10) (cdr last-c)))]
+                                  (list ab-kind 'point (/ rx 4096.0) (/ ry 4096.0) 0
+                                        active-sel raw-id))]
               [(105) ; ECmdUpdateTargetUnit
                (br-skip-bits! br 24)
                (define ut (br-read-bits! br 32))
@@ -575,10 +588,25 @@
                (define rx (br-read-bits! br 20))
                (define ry (br-read-bits! br 20))
                (br-skip-bits! br 32)
-               (define last-c (hash-ref user-last-cmd uid '(other . 9902)))
+               (define last-c (hash-ref user-last-cmd uid #(other 9902 #f 0)))
+               (define raw-id (vector-ref last-c 1))
+               (define active-sel (vector-ref (get-cgs uid) 10))
+               (define sel-types
+                 (if (hash? utag->type)
+                     (filter values (map (lambda (u) (hash-ref utag->type u #f)) active-sel))
+                     '()))
+               (define tgt-type
+                 (and (hash? utag->type) (> ut 0) (hash-ref utag->type ut #f)))
+               (define ab-kind
+                 (if (= raw-id 9902)
+                     'other
+                     (classify-replay-abil base-build
+                                           (vector-ref last-c 2)
+                                           (vector-ref last-c 3)
+                                           'unit tgt-type sel-types)))
                (fairplay-trace-ev gl* uid 'cmd
-                                  (list (car last-c) 'unit (/ rx 4096.0) (/ ry 4096.0) ut
-                                        (vector-ref (get-cgs uid) 10) (cdr last-c)))]
+                                  (list ab-kind 'unit (/ rx 4096.0) (/ ry 4096.0) ut
+                                        active-sel raw-id))]
               [(106) (br-skip-bits! br 80) #f]
               [(109) (br-skip-bits! br 24) (br-skip-string! br 8) (br-skip-string! br 8) #f]
               [(113) (br-skip-bits! br 5) #f]
@@ -693,6 +721,7 @@
                                     #:initial-cam-xy [init-cam '(32.0 . 32.0)]
                                     #:worker-tags [worker-tags-set #f]
                                     #:non-combat-tags [non-combat-tags-set #f]
+                                    #:combat-tags [combat-tags-set #f]
                                     #:mineral-tags [mineral-tags-set #f]
                                     #:player-th-coords [player-th-coords #f]
                                     #:enemy-th-coords [enemy-th-coords '()]
@@ -942,13 +971,23 @@
 
        ;; FP-8b: Combat Move/Attack batching size when live combat army >= 8
        (advance-live-combat-cnt! gl)
+       (define (is-worker-sel-tag? u)
+         (and (generic-set? worker-tags-set) (set-member? worker-tags-set u)))
+       (define (is-non-combat-sel-tag? u)
+         (or (is-worker-sel-tag? u)
+             (and (generic-set? non-combat-tags-set) (set-member? non-combat-tags-set u))))
+       (define (is-pure-combat-sel-tag? u)
+         (and (not (is-non-combat-sel-tag? u))
+              (or (not (generic-set? combat-tags-set))
+                  (set-member? combat-tags-set u))))
        (when (and (memq ab-kind '(move attack))
                   (pair? sel)
                   (>= cur-live-combat-cnt 8)
-                  (not (ormap (lambda (u)
-                                (or (and (generic-set? worker-tags-set) (set-member? worker-tags-set u))
-                                    (and (generic-set? non-combat-tags-set) (set-member? non-combat-tags-set u))))
-                              sel)))
+                  (or (and (not (ormap is-non-combat-sel-tag? sel))
+                           (or (not (generic-set? combat-tags-set))
+                               (andmap (lambda (u) (set-member? combat-tags-set u)) sel)))
+                      (and (not (ormap is-worker-sel-tag? sel))
+                           (>= (count is-pure-combat-sel-tag? sel) 2))))
          (set! combat-batch-sizes (cons (length sel) combat-batch-sizes)))]))
 
   (define eff-loops (max 1 max-gl))
@@ -1104,7 +1143,8 @@
            "Oracle" "HighTemplar" "Sentry" "Ghost"
            "Infestor" "InfestorBurrowed" "Viper"
            "SwarmHostMP" "SwarmHostBurrowedMP"
-           "Disruptor" "DisruptorPhased"
+           "Disruptor" "DisruptorPhased" "AdeptPhaseShift"
+           "SpineCrawlerUprooted" "SporeCrawlerUprooted"
            "Changeling" "ChangelingZealot" "ChangelingMarine"
            "ChangelingMarineShield" "ChangelingZergling" "ChangelingZerglingWings"))
        (define true-combat-type-names
@@ -1133,6 +1173,7 @@
        (define th-utag->vec (make-hasheqv))
        (define pid->worker-tags (make-hasheqv))
        (define pid->non-combat-tags (make-hasheqv))
+       (define pid->combat-tags (make-hasheqv))
        (define pid->live-combat-cnt (make-hasheqv))
        (define pid->peak-combat-cnt (make-hasheqv))
        (define pid->combat-tl-rev (make-hasheqv))
@@ -1174,6 +1215,8 @@
                    (is-cocoon-or-egg-name? uname))
                (set-add! ncs utag)
                (set-remove! ncs utag))
+           (when (member uname true-combat-type-names)
+             (set-add! (hash-ref! pid->combat-tags cp (lambda () (mutable-seteqv))) utag))
            (when (and (member uname true-combat-type-names)
                       (not (hash-has-key? combat-tag->pid utag)))
              (hash-set! combat-tag->pid utag cp)
@@ -1280,6 +1323,7 @@
               #:initial-cam-xy (hash-ref pid->start-xy pid '(32.0 . 32.0))
               #:worker-tags (hash-ref pid->worker-tags pid #f)
               #:non-combat-tags (hash-ref pid->non-combat-tags pid #f)
+              #:combat-tags (hash-ref pid->combat-tags pid #f)
               #:mineral-tags mineral-tags
               #:player-th-coords own-ths
               #:enemy-th-coords opp-ths

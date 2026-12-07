@@ -53,6 +53,7 @@
          NON-STRAGGLER-RALLY-GROUPS
          NOVA-BALL-STEER-DEDUP-DIST-TILES
          NOVA-BALL-STEER-MIN-GAP-LOOPS
+         live-combat-army-count
          single-combat-straggler?
          step-selection-batcher!)
 
@@ -464,11 +465,11 @@
 (define (combat-move-or-attack-ability? ab-id)
   (and (memv ab-id '(16 17 19 20 23 24 25 3674 3794 3795)) #t))
 
-;; Dedicated scout, Nova-projectile, and steered-shade groups that never merge into
+;; Dedicated worker-scout, Nova-projectile, and steered-shade groups that never merge into
 ;; combat squad vectors and never suffer 112f straggler deferral.
 (define NON-STRAGGLER-RALLY-GROUPS
   (list->seteq
-   '(worker-scout recon-scout nova-ball adept-shades)))
+   '(worker-scout nova-ball adept-shades)))
 
 ;; Non-combat, worker, scout, detector, transport, and pure-caster unit symbols
 ;; (aligned 1-for-1 with `non-combat-type-names` in `tools/audit-human-fairplay.rkt`).
@@ -516,10 +517,16 @@
   (list->seteq
    '(baneling-cocoon ravager-cocoon lurker-egg lurker-mp-egg brood-lord-cocoon broodlord-cocoon)))
 
+(define CARGO-CARRIER-SYMS
+  (list->seteq
+   '(medivac warp-prism warp-prism-phasing overlord-transport
+     bunker nydus-network nydus-canal nydus-worm)))
+
 (define (live-combat-army-count fp)
   (cond
     [(not (frame-perception? fp)) 0]
     [else
+     (define by-tag (frame-perception-ally-by-tag fp))
      (define active-cnt
        (if (list? (frame-perception-ally-combat-units fp))
            (for/sum ([u (in-list (frame-perception-ally-combat-units fp))])
@@ -527,11 +534,37 @@
              (if (set-member? ARMY-COUNT-EXCLUDED-SYMS sym) 0 1))
            0))
      (define cocoon-cnt
-       (if (hash? (frame-perception-ally-by-tag fp))
-           (for/sum ([(_t u) (in-hash (frame-perception-ally-by-tag fp))])
+       (if (hash? by-tag)
+           (for/sum ([(_t u) (in-hash by-tag)])
              (if (set-member? MORPHING-COMBAT-COCOON-SYMS (normalize-unit-sym (rec-sym u))) 1 0))
            0))
-     (+ active-cnt cocoon-cnt)]))
+     (define seen-pax-tags (mutable-seteqv))
+     (define cargo-cnt
+       (if (hash? by-tag)
+           (for/sum ([(_t e) (in-hash by-tag)])
+             (define csym (normalize-unit-sym (rec-sym e)))
+             (define uh (and (set-member? CARGO-CARRIER-SYMS csym) (rec-unit-hash e)))
+             (cond
+               [(not (hash? uh)) 0]
+               [else
+                (define pax (hash-ref uh 'passengers #f))
+                (define c-taken (hash-ref uh 'cargo-space-taken 0))
+                (cond
+                  [(and (list? pax) (pair? pax))
+                   (for/sum ([p (in-list pax)])
+                     (define ptag (rec-tag p))
+                     (define psym (if (symbol? p) p (normalize-unit-sym (rec-sym p))))
+                     (cond
+                       [(and (> ptag 0) (or (hash-has-key? by-tag ptag) (set-member? seen-pax-tags ptag))) 0]
+                       [(and (not (eq? psym 'unknown)) (set-member? ARMY-COUNT-EXCLUDED-SYMS psym)) 0]
+                       [else
+                        (when (> ptag 0) (set-add! seen-pax-tags ptag))
+                        1]))]
+                  [(and (real? c-taken) (> c-taken 0))
+                   (quotient (add1 (inexact->exact (floor c-taken))) 2)] ; physics: 2 cargo per standard Gateway/Bio combat passenger
+                  [else 0])]))
+           0))
+     (+ active-cnt cocoon-cnt cargo-cnt)]))
 
 (define (sync-first-scout-tags! sb fp)
   (when (and (frame-perception? fp) (list? (frame-perception-ally-combat-units fp)))
@@ -1318,9 +1351,11 @@
          (combat-move-or-attack-ability? ab-id)
          (let ([grp (hash-ref tag->group-ht (car tags) 'default)])
            (not (set-member? NON-STRAGGLER-RALLY-GROUPS grp)))
-         (not (ormap (lambda (t) (non-straggler-tag-in-fp? fp t)) tags))
-         (for/and ([t (in-list tags)])
-           (single-combat-straggler-tag? sb fp t live-combat-cnt frame))))
+         (or (and (not (ormap (lambda (t) (non-straggler-tag-in-fp? fp t)) tags))
+                  (for/and ([t (in-list tags)])
+                    (single-combat-straggler-tag? sb fp t live-combat-cnt frame)))
+             (and (not (ormap (lambda (t) (worker-tag-in-fp? fp t)) tags))
+                  (>= (count (lambda (t) (single-combat-straggler-tag? sb fp t live-combat-cnt frame)) tags) 2)))))
 
   ;; 4. Sort >= 4-tag / non-straggler batches ahead of < 4-tag combat batches
   ;;    so large squad batches credit batch/tag denominators first!
@@ -1458,7 +1493,9 @@
                     (combat-move-or-attack-ability? ab-id)
                     (let ([grp (if (pair? tags) (hash-ref tag->group-ht (car tags) 'default) 'default)])
                       (not (set-member? NON-STRAGGLER-RALLY-GROUPS grp)))
-                    (not (ormap (lambda (t) (non-straggler-tag-in-fp? fp t)) tags)))
+                    (or (not (ormap (lambda (t) (non-straggler-tag-in-fp? fp t)) tags))
+                        (and (not (ormap (lambda (t) (worker-tag-in-fp? fp t)) tags))
+                             (>= (count (lambda (t) (not (non-straggler-tag-in-fp? fp t))) tags) 2)))) ; governor-param: credit mixed army+caster CG when >=2 pure-combat tags
            (set-selection-batcher-emitted-combat-batches!
             sb (add1 (selection-batcher-emitted-combat-batches sb)))
            (when (= (length tags) 1)

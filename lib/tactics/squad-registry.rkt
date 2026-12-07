@@ -2093,14 +2093,39 @@
                  (and (pair? obs-tags-sorted) (car obs-tags-sorted)))))
       (when (or ovl-cand det-cand)
         (hash-set! extra-recon-set (or ovl-cand det-cand) #t))))
-  (when (and (not skirmish-mode?) (not home-breach?) (not air-corner-sweep-active?)
-             (< frame 4032) ; pro-data: pre-3:00 (4032f) opening lone Reaper #1 recon sweep
-             (not has-non-harass-core?)
-             (= (length reaper-tags-sorted) 1))
-    (define rtag (car reaper-tags-sorted))
-    (define r-e (hash-ref alive-map rtag #f))
-    (when (and r-e (not (fp-active-enemy-combat-within? fp (fp-entry-x r-e) (fp-entry-y r-e) 14.0))) ; physics: 14t clear of enemy fight
-      (hash-set! extra-recon-set rtag #t)))
+  (define step-posture (macro-tactical-intent-posture intent))
+  (define has-proxy-rax?
+    (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
+      (define psym (if (fp-entry? pe) (fp-entry-sym pe) (rec-sym pe)))
+      (define px (if (fp-entry? pe) (fp-entry-x pe) (rec-x pe (car home-xy))))
+      (define py (if (fp-entry? pe) (fp-entry-y pe) (rec-y pe (cdr home-xy))))
+      (and (eq? psym 'barracks)
+           (fl> (min-dist-to-own-bases px py) 38.0)))) ; physics: >38.0t forward proxy Barracks
+  (define opening-or-proxy-reaper-harass?
+    (and (not skirmish-mode?)
+         (not home-breach?)
+         (not air-corner-sweep-active?)
+         (pair? reaper-tags-sorted)
+         (or (eq? step-posture 'cheese-commit)
+             has-proxy-rax?
+             (and (macro-tactical-intent-harass-enabled? intent)
+                  (< frame 6720))))) ; pro-data: <5:00 (6720f) opening/proxy Reaper harass window
+  (define has-safe-consume-bldg?
+    (let ([ag0 (frame-perception-ally-all-grid fp)])
+      (define av0 (spatial-grid-entries ag0))
+      (for/or ([i (in-range (spatial-grid-count ag0))])
+        (define ae0 (vector-ref av0 i))
+        (define bh0 (fp-entry-unit ae0))
+        (and (fp-entry-bldg? ae0)
+             (hash? bh0)
+             (fl>= (to-fl (hash-ref bh0 'build-progress 1.0) 1.0) 0.999)
+             (fl> (to-fl (or (hash-ref bh0 'hp #f) (hash-ref bh0 'health 0.0)) 0.0) 500.0) ; physics: >500 HP safe Zerg building for ViperConsume
+             (not (fp-active-enemy-combat-within? fp (fp-entry-x ae0) (fp-entry-y ae0) 12.0)))))) ; physics: 12.0t enemy-free Consume zone
+  (define viper-consume-ht
+    (hash-ref! v-sweep-ht 'viper-consume-return-tags (lambda () (make-hasheqv))))
+  (for ([vt (in-list (hash-keys viper-consume-ht))])
+    (unless (hash-has-key? alive-map vt)
+      (hash-remove! viper-consume-ht vt)))
   (define raid-tr-ht
     (hash-ref! v-sweep-ht 'raid-transport-tags (lambda () (make-hasheqv))))
   (for ([kt (in-list (hash-keys raid-tr-ht))])
@@ -2115,19 +2140,46 @@
     (define is-tr? (memq sym '(medivac warp-prism warp-prism-phasing overlord-transport)))
     (when (and is-tr? (memq cur-sid '(harass-prong-a harass-prong-b)) (not last-stand-breach?))
       (hash-set! raid-tr-ht tag cur-sid))
-    ;; Release Reaper #1 or Observer/Overseer #2+ out of 'recon-scout once window/threat changes
+    ;; Release Observer/Overseer #2+ out of 'recon-scout once window/threat changes
     (when (and (eq? cur-sid 'recon-scout)
                (not (recon-only-entry? ee))
                (not (hash-has-key? extra-recon-set tag)))
       (set! cur-sid #f))
+    (define viper-en
+      (if (and (eq? sym 'viper) (hash? u-hash))
+          (to-fl (hash-ref u-hash 'energy 0.0) 0.0)
+          999.0))
+    (when (and (eq? sym 'viper) has-safe-consume-bldg? (fl< viper-en 50.0)) ; physics: <50.0e Viper cannot cast any offensive spell
+      (hash-set! viper-consume-ht tag #t))
+    (define viper-recharging?
+      (and (eq? sym 'viper)
+           (hash-has-key? viper-consume-ht tag)
+           (cond
+             [(or (fl>= viper-en 150.0) (not has-safe-consume-bldg?)) ; physics: >=150.0e recharged Viper returns to main-army
+              (hash-remove! viper-consume-ht tag)
+              (when (eq? cur-sid 'detectors-support)
+                (assign-tag! reg tag 'main-army frame)
+                (set! cur-sid 'main-army))
+              #f]
+             [else #t])))
     (cond
       ;; Leased workers strictly stay in 'home-defense
       [(hash-has-key? leased-set tag)
        (assign-tag! reg tag 'home-defense frame)]
-      ;; Hallucinations, Changelings, Observer/Overseer #2+, and Reaper #1 -> 'recon-scout (CG 9)
+      ;; Hallucinations, Changelings, and Observer/Overseer #2+ -> 'recon-scout (CG 9)
       [(or (recon-only-entry? ee)
            (hash-has-key? extra-recon-set tag))
        (assign-tag! reg tag 'recon-scout frame)]
+      ;; <50e recharging Vipers temporarily route to 'detectors-support (auto-sweep-cg1-exclude-tags) until >=150e
+      [viper-recharging?
+       (assign-tag! reg tag 'detectors-support frame 'main-army)]
+      ;; Opening/proxy Reapers (>=1 Reaper, even <3 Reapers or after Marine #1 spawns) route directly to 'harass-prong-a
+      [(and (eq? sym 'reaper)
+            opening-or-proxy-reaper-harass?
+            (or (eq? cur-sid 'harass-prong-a)
+                (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 14.0)))) ; physics: 14.0t local fight guard
+       (set! cur-harass-sup (fl+ cur-harass-sup (fp-entry-sup ee)))
+       (assign-tag! reg tag 'harass-prong-a frame)]
       ;; Persistent raid transports stay in 'harass-prong-a / b across loaded -> en-route -> phased/unloaded -> evac
       [(and is-tr?
             (not last-stand-breach?)
@@ -3598,7 +3650,8 @@
          (and pre-decisive-lead?
               (fl>= sim-trade-ratio 1.15))) ; physics: combat-sim confirms >=1.15x favorable trade on lead push
        (define timing-go?
-         (or active-power-spike?
+         (or (eq? posture 'cheese-commit)
+             active-power-spike?
              decisive-believed-lead?
              cohesive-midgame-timing?
              (macro-tactical-intent-timing-attack-ready? intent)
@@ -3748,7 +3801,8 @@
                      (fl>= (if (hash? uh) (to-fl (hash-ref uh 'energy 0.0) 0.0) 0.0) 35.0))))) ; physics: >=35e Pulsar Beam raid energy
 
        (define neural-push-go?
-         (or (and obj-in-own-terr? (not outer-siege-regroup?))
+         (or (eq? posture 'cheese-commit)
+             (and obj-in-own-terr? (not outer-siege-regroup?))
              skirmish-mode?
              (and enemy-ths-cleared? (eq? raw-rec 'commit))
              active-power-spike?
@@ -3857,7 +3911,8 @@
            [else raw-rec]))
 
        (define decisive-cortex-drive?
-         (or decisive-believed-lead?
+         (or (eq? posture 'cheese-commit)
+             decisive-believed-lead?
              cohesive-midgame-timing?
              air-corner-hunter-commit?
              (and enemy-ths-cleared?

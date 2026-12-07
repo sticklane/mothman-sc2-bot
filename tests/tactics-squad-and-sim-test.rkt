@@ -22,6 +22,7 @@
          "../lib/tactics/tactics-engine.rkt"
          "../lib/tactics/order-ledger.rkt"
          "../lib/tactics/transport-drop-micro.rkt"
+         "../lib/tactics/unit-mode-micro.rkt"
          "../lib/tactics/concave-positioning.rkt")
 
 (define (mk-unit id sym x y
@@ -2454,17 +2455,28 @@
   (check-equal? (tactical-command-batch-unit-tags step-b) '(43101))
   (check-true (> (tactical-command-batch-target-x step-b) 72.5))
 
-  ;; 3. Lurker at 8.8t gated on seismic-spines (7.8t base vs 9.8t upgraded)
+  ;; 3. Lurker burrow ranges: 7.8t w/ adaptive-talons, 9.2t pre-Talons base, 10.0t w/ seismic-spines
   (define st-lk (make-squad-ability-state))
   (define lurk-88 (list (mk-unit 43201 'lurker 75.4 80.0)))
+  (define lurk-96 (list (mk-unit 43202 'lurker 74.6 80.0)))
   (define sv-lk (squad-view 'main-army 'commit '(43201) #f 75.4 80.0 3.0 #f))
-  (define-values (lkb-no _ign6)
+  (define sv-lk96 (squad-view 'main-army 'commit '(43202) #f 74.6 80.0 3.0 #f))
+  (define-values (lkb-tal _ign6a)
     (step-squad-abilities! st-lk (build-frame-perception 1100 lurk-88 '() roach-14 '() #:race 'Zerg)
-                           sv-lk (struct-copy fairplay-tactical-budget bud-t [frame 1100]) (make-order-ledger)))
-  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'lurker-burrow)) lkb-no))
+                           sv-lk (struct-copy fairplay-tactical-budget bud-t [frame 1100]) (make-order-ledger)
+                           #:ally-upgrades '(adaptive-talons)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'lurker-burrow)) lkb-tal))
+  (define-values (lkb-base _ign6b)
+    (step-squad-abilities! st-lk (build-frame-perception 1105 lurk-88 '() roach-14 '() #:race 'Zerg)
+                           sv-lk (struct-copy fairplay-tactical-budget bud-t [frame 1105]) (make-order-ledger)))
+  (check-true (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'lurker-burrow)) lkb-base))
+  (define-values (lkb-96-no _ign6c)
+    (step-squad-abilities! st-lk (build-frame-perception 1110 lurk-96 '() roach-14 '() #:race 'Zerg)
+                           sv-lk96 (struct-copy fairplay-tactical-budget bud-t [frame 1110]) (make-order-ledger)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'lurker-burrow)) lkb-96-no))
   (define-values (lkb-up _ign7)
-    (step-squad-abilities! st-lk (build-frame-perception 1110 lurk-88 '() roach-14 '() #:race 'Zerg)
-                           sv-lk (struct-copy fairplay-tactical-budget bud-t [frame 1110]) (make-order-ledger)
+    (step-squad-abilities! st-lk (build-frame-perception 1115 lurk-96 '() roach-14 '() #:race 'Zerg)
+                           sv-lk96 (struct-copy fairplay-tactical-budget bud-t [frame 1115]) (make-order-ledger)
                            #:ally-upgrades '(seismic-spines)))
   (check-true (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'lurker-burrow)) lkb-up)))
 
@@ -2879,13 +2891,13 @@
                             (eq? (tactical-command-batch-kind b) 'batch-move)))
                      bs-rc)
               "recon-scout must steer across stale enemy expansion pads via batch-move")
-  ;; 4. Pre-3:00 (f=2200 < 4032) lone Reaper #1 enters recon-scout (CG 9) when home is safe!
+  ;; 4. Opening/proxy Reaper #1 routes directly to harass-prong-a (PT-01 Wave 37)!
   (define reg-rp (make-squad-registry))
   (define fp-rp (build-frame-perception 2200 (list (mk-unit 64501 'reaper 50.0 50.0))
                                         (list (mk-bldg 64510 'command-center 32.5 32.5))
                                         '() '() #:supply-used 20.0 #:supply-cap 31.0 #:race 'Terran))
   (step-squad-registry! reg-rp fp-rp #f intent-rc)
-  (check-equal? (squad-registry-owner-of reg-rp 64501) 'recon-scout))
+  (check-equal? (squad-registry-owner-of reg-rp 64501) 'harass-prong-a))
 
 (test-case "Wave 35 (1): nova-ball steering + P0 50f camera salience + 0-Disruptor enemy-Nova 2-wing split"
   (define eng-nv (make-tactics-engine-state))
@@ -3262,6 +3274,263 @@
   (define fp-empty (build-frame-perception 6010 '() '() '() '() #:race 'Protoss))
   (check-not-false (active-ally-nova-camera-request fp-empty st-a))
   (check-false (active-ally-nova-camera-request fp-empty st-b) "Nova cast state must NEVER leak across instances"))
+
+(test-case "Wave 37 (1): FP8 Sentry Hallucination Oracle (2114), live-combat>=8 cohort guard & recon-scout 3.5t Move dedup"
+  ;; (a) Sentry air-recon cast emits hallucination-oracle (2114), never hallucination-phoenix (154)
+  (define st-ho (make-squad-ability-state))
+  (define sentry-u (mk-unit 91001 'sentry 55.0 55.0 #:energy 85.0))
+  (define stalk-4 (for/list ([i (in-range 4)]) (mk-unit (+ 91010 i) 'stalker 56.0 (+ 54.0 i))))
+  (define fp-ho (build-frame-perception 6000 (cons sentry-u stalk-4)
+                                        (list (mk-bldg 91000 'nexus 32.5 32.5))
+                                        '() '() #:race 'Protoss))
+  (define bud-ho (make-default-fairplay-tactical-budget
+                  #:frame 6000 #:cam-x 55.5 #:cam-y 55.5 #:camera-fixated? #t #:max-onscreen-batches 4))
+  (define sv-ho (squad-view 'main-army 'stage '(91001 91010 91011 91012 91013) #f 55.5 55.5 10.0 #f))
+  (define-values (ho-bs _ho-act) (step-squad-abilities! st-ho fp-ho sv-ho bud-ho #f #:max-batches 4))
+  (check-true (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'hallucination-oracle)) ho-bs)
+              "Sentry recon cast must emit hallucination-oracle (2114)")
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'hallucination-phoenix)) ho-bs))
+  ;; (b) unit-caster-or-scout-exempt? drops recon-scout/harass/home-defense for combat types when live-combat >= 8
+  (check-false (unit-caster-or-scout-exempt? (mk-unit 91101 'zealot 50.0 50.0) 'recon-scout 8))
+  (check-false (unit-caster-or-scout-exempt? (mk-unit 91102 'reaper 50.0 50.0) 'harass-prong-a 10))
+  (check-false (unit-caster-or-scout-exempt? (mk-unit 91103 'marine 50.0 50.0) 'home-defense 12))
+  (check-true (unit-caster-or-scout-exempt? (mk-unit 91104 'oracle 50.0 50.0) 'recon-scout 12))
+  (check-true (unit-caster-or-scout-exempt? (mk-unit 91105 'observer 50.0 50.0) 'recon-scout 12))
+  (check-true (unit-caster-or-scout-exempt? (mk-unit 91101 'zealot 50.0 50.0) 'recon-scout 5))
+  ;; (c) recon-scout off-screen step does not re-emit Move (16) when already moving within <=3.5t of (qx, qy)
+  (define reg-rs (make-squad-registry))
+  (define scout-moving
+    (hash-set* (mk-unit 91201 'observer 80.0 80.0 #:z 10.0)
+               'flying? #t 'order-ability-id 16 'order-target-x 119.0 'order-target-y 121.0))
+  (define fp-rs (build-frame-perception 5000 (list scout-moving) '() '() '() #:race 'Protoss))
+  (define sq-rs (hash-ref (squad-registry-squads reg-rs) 'recon-scout))
+  (set-squad-record-anchor-x! sq-rs 120.0)
+  (set-squad-record-anchor-y! sq-rs 120.0)
+  (set-squad-record-state-entered-frame! sq-rs 5000)
+  (define bud-rs (make-default-fairplay-tactical-budget
+                  #:frame 5000 #:cam-x 32.0 #:cam-y 32.0 #:camera-fixated? #t #:max-offscreen-batches 2))
+  (define rs-bs
+    (step-squad-micro! reg-rs (make-squad-ability-state) fp-rs
+                       (list (squad-view 'recon-scout 'stage '(91201) #f 80.0 80.0 1.0 #f))
+                       bud-rs (make-order-ledger)))
+  (check-equal? rs-bs '() "recon-scout already moving within <=3.5t of quantized target must emit 0 duplicate Move batches"))
+
+(test-case "Wave 37 (2): Off-screen CG 1..3 Lurker Burrow (2108), <50e Viper Consume return & Zerg off-creep melee 1.12 parity"
+  ;; (a) Off-screen unburrowed Lurkers in CG 1..3 within 9.2t of enemy ground emit global-hotkey lurker-burrow (#f)
+  (define eng-zl (make-tactics-engine-state))
+  (define lurks-off (list (mk-unit 92001 'lurker 95.0 95.0)
+                          (mk-unit 92002 'lurker 95.5 95.0)))
+  (define e-tank (list (mk-unit 92901 'siege-tank 103.9 95.0)))
+  (define fp-zl (build-frame-perception 7000 lurks-off (list (mk-bldg 92000 'lair 32.5 32.5))
+                                        e-tank '() #:supply-used 90.0 #:supply-cap 120.0 #:race 'Zerg))
+  (define bud-zl (make-default-fairplay-tactical-budget
+                  #:frame 7000 #:cam-x 32.5 #:cam-y 32.5 #:camera-fixated? #t
+                  #:max-onscreen-batches 3 #:max-offscreen-batches 2))
+  (define res-zl (step-tactics-engine! eng-zl fp-zl #f
+                                       (make-default-macro-tactical-intent #:primary-objective-xy '(110.0 . 95.0))
+                                       bud-zl (make-order-ledger)))
+  (define lb-off
+    (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'lurker-burrow))
+           (tactics-step-result-command-batches res-zl)))
+  (check-not-false lb-off "Off-screen Lurkers at 8.9t must emit lurker-burrow (2108) while camera is at home")
+  (check-false (tactical-command-batch-requires-viewport? lb-off))
+  (check-equal? (tactical-command-batch-selection-mode lb-off) 'control-group)
+  ;; (b) <50e Viper routes to detectors-support, moves off-screen to >500 HP Zerg building, and returns at >=150e
+  (define eng-vp (make-tactics-engine-state))
+  (define roaches-6 (for/list ([i (in-range 6)]) (mk-unit (+ 92101 i) 'roach 90.0 (+ 88.0 i))))
+  (define vip-low (hash-set (mk-unit 92201 'viper 88.0 90.0 #:energy 25.0 #:z 10.0) 'flying? #t))
+  (define lair-b (mk-bldg 92290 'lair 32.5 32.5))
+  (define fp-vp1 (build-frame-perception 8000 (cons vip-low roaches-6) (list lair-b)
+                                         '() '() #:supply-used 100.0 #:supply-cap 130.0 #:race 'Zerg))
+  (define res-vp1
+    (step-tactics-engine! eng-vp fp-vp1 #f
+                          (make-default-macro-tactical-intent #:primary-objective-xy '(115.0 . 90.0))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 8000 #:cam-x 90.0 #:cam-y 90.0 #:camera-fixated? #t
+                           #:max-onscreen-batches 3 #:max-offscreen-batches 3)
+                          (make-order-ledger)))
+  (define reg-vp (tactics-engine-state-registry eng-vp))
+  (check-equal? (squad-registry-owner-of reg-vp 92201) 'detectors-support
+                "<50e Viper must route to detectors-support so CG 1 never yanks it back before Consume")
+  (define vip-mv
+    (findf (lambda (b)
+             (and (equal? (tactical-command-batch-unit-tags b) '(92201))
+                  (eq? (tactical-command-batch-kind b) 'batch-move)
+                  (not (tactical-command-batch-requires-viewport? b))))
+           (tactics-step-result-command-batches res-vp1)))
+  (check-not-false vip-mv "<50e Viper in detectors-support receives off-screen minimap Move to >500 HP Lair")
+  (check-true (< (tactical-command-batch-target-x vip-mv) 40.0))
+  (define vip-full (hash-set (mk-unit 92201 'viper 36.0 34.0 #:energy 155.0 #:z 10.0) 'flying? #t))
+  (define fp-vp2 (build-frame-perception 8300 (cons vip-full roaches-6) (list lair-b)
+                                         '() '() #:supply-used 100.0 #:supply-cap 130.0 #:race 'Zerg))
+  (step-squad-registry! reg-vp fp-vp2 #f (make-default-macro-tactical-intent #:primary-objective-xy '(115.0 . 90.0)))
+  (check-equal? (squad-registry-owner-of reg-vp 92201) 'main-army
+                "Recharged >=150e Viper rejoins main-army")
+  ;; (c) Off-creep Zerg melee (>40% Ling/Bane) vs Armored ranged below 180 supply requires >=1.12 even in counter-timing
+  (define lings-offc
+    (append (for/list ([i (in-range 20)]) (mk-unit (+ 92301 i) 'zergling 78.5 78.0))
+            (for/list ([i (in-range 6)]) (mk-unit (+ 92330 i) 'baneling 78.5 78.0))
+            (list (mk-unit 92350 'ultralisk 78.5 78.0)
+                  (mk-unit 92351 'ultralisk 78.5 79.0))))
+  (define stalk-imm
+    (append (for/list ([i (in-range 15)]) (mk-unit (+ 92401 i) 'stalker 88.0 78.0))
+            (list (mk-unit 92430 'immortal 89.0 78.0)
+                  (mk-unit 92431 'immortal 89.0 79.0))))
+  (define v-offcreep
+    (simulate-squad-engagement lings-offc stalk-imm
+                               #:posture 'counter-timing #:timing-commit? #t
+                               #:on-creep? #f #:supply-used 110))
+  (define v-oncreep
+    (simulate-squad-engagement lings-offc stalk-imm
+                               #:posture 'counter-timing #:timing-commit? #t
+                               #:on-creep? #t #:supply-used 110))
+  (check-true (and (< (sim-verdict-trade-ratio v-offcreep) 1.12)
+                   (not (eq? (sim-verdict-recommended-action v-offcreep) 'commit)))
+              "Off-creep Zerg melee vs Armored ranged below 180 supply must NOT commit below 1.12 ratio")
+  (check-equal? (sim-verdict-recommended-action v-oncreep) 'commit))
+
+(test-case "Wave 37 (3): Baseline Raven 3747 on BC, Turret repair, off-screen ThorAP 2362, Viking 9t separation & burrowed/sieged filters"
+  ;; (a) Raven casts Interference Matrix (3747) on Battlecruiser baseline with ally-upgrades = '()
+  (define st-tb (make-squad-ability-state))
+  (define rav-u (hash-set (mk-unit 93001 'raven 72.0 80.0 #:energy 80.0 #:z 10.0) 'flying? #t))
+  (define turret-dmg (hash-set* (mk-bldg 93010 'missile-turret 68.0 80.0) 'hp 110.0 'max-hp 250.0))
+  (define scvs-3 (for/list ([i (in-range 3)]) (mk-unit (+ 93020 i) 'scv 65.0 (+ 79.0 i))))
+  (define thor-off (mk-unit 93030 'thor 110.0 110.0 #:hp 110.0 #:max-hp 400.0))
+  (define bc-e (hash-set (mk-unit 93901 'battlecruiser 79.0 80.0 #:z 10.0) 'flying? #t))
+  (define fp-tb (build-frame-perception 9000 (append (list rav-u thor-off) scvs-3)
+                                        (list (mk-bldg 93000 'command-center 62.0 80.0) turret-dmg)
+                                        (list bc-e) '() #:race 'Terran))
+  (define bud-tb (make-default-fairplay-tactical-budget
+                  #:frame 9000 #:cam-x 72.0 #:cam-y 80.0 #:camera-fixated? #t
+                  #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+  (define sv-tb (squad-view 'home-defense 'commit '(93001 93030) #f 72.0 80.0 8.0 #f))
+  (define-values (tb-bs _tb-act)
+    (step-squad-abilities! st-tb fp-tb sv-tb bud-tb #f #:ally-upgrades '() #:max-batches 4))
+  (check-true (ormap (lambda (b)
+                       (and (eq? (tactical-command-batch-ability-sym b) 'interference-matrix)
+                            (= (tactical-command-batch-target-tag b) 93901)))
+                     tb-bs)
+              "Raven must cast baseline Interference Matrix (3747) on Battlecruiser without removed upgrade 807")
+  (check-true (ormap (lambda (b)
+                       (and (eq? (tactical-command-batch-ability-sym b) 'repair)
+                            (= (tactical-command-batch-target-tag b) 93010)))
+                     tb-bs)
+              "Damaged Missile Turret must pull SCV auto-repair via repair-anchor-xy")
+  (define thor-ap-b
+    (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'morph-thor-high-impact)) tb-bs))
+  (check-not-false thor-ap-b "Off-screen <0.35 HP Thor must morph to ThorAP (2362) when enemy BC is active")
+  (check-false (tactical-command-batch-requires-viewport? thor-ap-b))
+  (check-true (thor-morph-safe? thor-off (list bc-e)) "<0.35 HP block relaxed when capital air is active")
+  ;; (b) <4 cooling 9t VikingFighters are NOT merged into 5t ground Marine ready-units, & burrowed/sieged units filtered
+  (define marines-8 (for/list ([i (in-range 8)]) (mk-unit (+ 93101 i) 'marine 74.0 (+ 77.0 (* 0.6 i)) #:cd 0.0)))
+  (define viks-2
+    (list (hash-set (mk-unit 93201 'viking-fighter 71.0 79.0 #:cd 14.0 #:z 10.0) 'flying? #t)
+          (hash-set (mk-unit 93202 'viking-fighter 71.0 81.0 #:cd 14.0 #:z 10.0) 'flying? #t)))
+  (define wm-bur (mk-unit 93210 'widow-mine-burrowed 73.0 80.0 #:burrowed? #t))
+  (define reg-vk (make-squad-registry))
+  (define all-vk-tags (append (map (lambda (u) (hash-ref u 'tag)) marines-8) '(93201 93202 93210)))
+  (define fp-vk (build-frame-perception 9200 (append marines-8 viks-2 (list wm-bur)) '() (list bc-e) '() #:race 'Terran))
+  (define vk-bs
+    (step-squad-micro! reg-vk (make-squad-ability-state) fp-vk
+                       (list (squad-view 'main-army 'commit all-vk-tags #f 73.0 80.0 14.0 #f))
+                       (struct-copy fairplay-tactical-budget bud-tb [frame 9200]) (make-order-ledger)))
+  (define atk-b (findf (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))) vk-bs))
+  (check-not-false atk-b)
+  (check-false (or (memv 93201 (tactical-command-batch-unit-tags atk-b))
+                   (memv 93202 (tactical-command-batch-unit-tags atk-b)))
+               "2 cooling 9t VikingFighters must NEVER merge into 5t Marine ready-units attack batch")
+  (check-false (ormap (lambda (b)
+                        (and (memq (tactical-command-batch-kind b) '(batch-move batch-attack-pos))
+                             (memv 93210 (tactical-command-batch-unit-tags b))))
+                      vk-bs)
+               "widow-mine-burrowed must be excluded from mobile Move / Attack-Pos batches")
+  (define med-ev (hash-set (mk-unit 93301 'medivac 80.0 80.0 #:z 10.0) 'flying? #t))
+  (define tank-sg (mk-unit 93302 'siege-tank-sieged 80.5 80.0 #:hp 40.0 #:max-hp 175.0))
+  (define evac-dirs
+    (plan-raid-evac-and-rotate (list med-ev tank-sg wm-bur)
+                               (for/list ([i (in-range 6)]) (mk-unit (+ 93401 i) 'stalker 83.0 (+ 78.0 i)))))
+  (check-false (ormap (lambda (d) (memv (transport-directive-target-tag d) '(93302 93210))) evac-dirs)
+               "plan-raid-evac-and-rotate must filter out siege-tank-sieged and widow-mine-burrowed"))
+
+(test-case "Wave 37 (4): Proxy 2-Reaper + Marine harass-prong-a assignment & cheese-commit immediate commit"
+  (define reg-px (make-squad-registry))
+  (define proxy-units (list (mk-unit 94001 'reaper 95.0 90.0)
+                            (mk-unit 94002 'reaper 96.0 91.0)
+                            (mk-unit 94003 'marine 92.0 88.0)))
+  (define proxy-bldgs (list (mk-bldg 94010 'command-center 32.5 32.5)
+                            (mk-bldg 94011 'barracks 98.0 92.0)))
+  (define fp-px (build-frame-perception 3100 proxy-units proxy-bldgs '() '()
+                                        #:supply-used 23.0 #:supply-cap 31.0 #:race 'Terran))
+  (define intent-px
+    (make-default-macro-tactical-intent #:posture 'cheese-commit
+                                        #:primary-objective-xy '(145.0 . 145.0)))
+  (define-values (views-px _cg-px _det-px) (step-squad-registry! reg-px fp-px #f intent-px))
+  (check-equal? (squad-registry-owner-of reg-px 94001) 'harass-prong-a)
+  (check-equal? (squad-registry-owner-of reg-px 94002) 'harass-prong-a)
+  (check-equal? (squad-registry-owner-of reg-px 94003) 'main-army)
+  (define ha-v (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) views-px))
+  (define ma-v (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) views-px))
+  (check-equal? (squad-view-state ha-v) 'commit)
+  (check-equal? (squad-view-state ma-v) 'commit
+                "cheese-commit posture must drive proxy units straight into commit instead of parking at natural"))
+
+(test-case "Wave 37 (5): Pre-Storm HT combat Archon merge, Oracle 18t Main Nexus StasisTrap ban & Stalker-Immortal <=9.0t march cohesion"
+  ;; (a) 2 pre-Storm HighTemplars (<=74e) merge into an Archon even when enemies are within <=8.5t
+  (define st-ht (make-squad-ability-state))
+  (define hts-2 (list (mk-unit 95001 'high-templar 80.0 80.0 #:energy 55.0)
+                      (mk-unit 95002 'high-templar 80.6 80.0 #:energy 60.0)
+                      (mk-unit 95003 'zealot 82.0 80.0)))
+  (define e-mar (list (mk-unit 95901 'marauder 87.2 80.0)
+                      (mk-unit 95902 'marauder 87.5 80.8)))
+  (define fp-ht (build-frame-perception 9500 hts-2
+                                        (list (mk-bldg 95010 'nexus 32.5 32.5)
+                                              (mk-bldg 95011 'gateway 36.0 34.0))
+                                        e-mar '() #:race 'Protoss))
+  (define bud-ht (make-default-fairplay-tactical-budget
+                  #:frame 9500 #:cam-x 81.0 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 4))
+  (define-values (ht-bs _ht-act)
+    (step-squad-abilities! st-ht fp-ht (squad-view 'main-army 'commit '(95001 95002 95003) #f 81.0 80.0 6.0 #f)
+                           bud-ht #f #:ally-upgrades '() #:max-batches 4))
+  (check-true (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'archon-warp)) ht-bs)
+              "2 pre-Storm HTs (<=74e) must merge into an Archon even inside <=8.5t enemy combat")
+  ;; (b) Oracle StasisTrap forbidden within 18.0t of own Main Nexus unless Main is actively breached
+  (define st-or (make-squad-ability-state))
+  (define ora-home (hash-set (mk-unit 95101 'oracle 39.0 38.0 #:energy 120.0 #:z 10.0) 'flying? #t))
+  (define fp-or (build-frame-perception 9600 (list ora-home) (list (mk-bldg 95110 'nexus 32.5 32.5))
+                                        '() '() #:race 'Protoss))
+  (define-values (or-bs _or-act)
+    (step-squad-abilities! st-or fp-or (squad-view 'home-defense 'stage '(95101) #f 39.0 38.0 4.0 #f)
+                           (make-default-fairplay-tactical-budget
+                            #:frame 9600 #:cam-x 38.0 #:cam-y 38.0 #:camera-fixated? #t #:max-onscreen-batches 3)
+                           #f #:max-batches 3))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stasis-ward)) or-bs)
+               "Oracle must NOT place StasisTrap within 18.0t of peacetime Main Nexus")
+  ;; (c) Cross-map main-army advance (>28t from home, out of <=13t combat) leashes Stalkers within <=9.0t of Immortals
+  (define eng-cv (make-tactics-engine-state))
+  (define stalks-6 (for/list ([i (in-range 6)]) (mk-unit (+ 95201 i) 'stalker 84.0 (+ 78.0 (* 0.8 i)))))
+  (define imms-3 (for/list ([i (in-range 3)]) (mk-unit (+ 95220 i) 'immortal 64.0 (+ 79.0 i))))
+  (define fp-cv (build-frame-perception 9800 (append stalks-6 imms-3)
+                                        (list (mk-bldg 95290 'nexus 32.5 32.5))
+                                        '() (list (mk-bldg 95990 'command-center 132.0 80.0))
+                                        #:supply-used 90.0 #:supply-cap 110.0 #:race 'Protoss))
+  (define res-cv
+    (step-tactics-engine! eng-cv fp-cv #f
+                          (make-default-macro-tactical-intent #:primary-objective-xy '(132.0 . 80.0))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 9800 #:cam-x 84.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:max-onscreen-batches 3 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+  (define cv-b
+    (findf (lambda (b)
+             (and (eq? (tactical-command-batch-squad-id b) 'main-army)
+                  (memq (tactical-command-batch-kind b) '(batch-move batch-attack-pos))))
+           (tactics-step-result-command-batches res-cv)))
+  (check-not-false cv-b)
+  (define d-to-imm
+    (sqrt (+ (sqr (- (tactical-command-batch-target-x cv-b) 64.0))
+             (sqr (- (tactical-command-batch-target-y cv-b) 80.0)))))
+  (check-true (<= d-to-imm 9.0)
+              (format "Stalker vanguard target must leash within <=9.0t of Immortal centroid (got ~a)" d-to-imm)))
 
 ))
 

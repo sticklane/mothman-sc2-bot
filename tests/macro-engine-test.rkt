@@ -5564,6 +5564,195 @@
                    (not (orders-have-sym? ords-pvp 'high-templar)))
               "w36-d2: Overseer holds 1008f multi-death backoff, and PvP blocks pure-ground Stargate/2nd-T3/Glaives & solo pre-Storm HT"))
 
+;; =============================================================================
+;; 18. Wave 37 Regressions: Weaponless Flyer Air-Share, Zerg Non-Evo Upgs & Comp,
+;;     Anti-BC Starport/Turret Scaling, & Protoss 1st-T3 / Empty-Fleet Air Guard
+;; =============================================================================
+(let ()
+  ;; (w37-a) 2 enemy Observers produce 0.0 air-share, keep Bio prior intact, and trigger 0 Viking/Starport spam
+  (define owm-obs-only
+    (mk-owm-summary #:frame 13440 #:enemy-race 'Protoss #:confirmed-bases 3
+                    #:unaccounted-min 0 #:unaccounted-gas 0 #:believed-army-sup 0 #:believed-army-val 0
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 8 'robotics-facility 1)
+                    #:known-units (hasheq 'observer 2 'observer-siege-mode 1 'warp-prism 1)))
+  (define sig-obs-only (owm-build-control-signals owm-obs-only))
+  (check-true (<= (owm-signals-enemy-air-share sig-obs-only) 1e-6)
+              "w37-a1: Weaponless Observers + Warp Prism produce 0.0 OWM enemy-air-share")
+  (define st-tvp-obs (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-tvp-obs #t)
+  (define out-tvp-obs
+    (step-macro-engine! st-tvp-obs
+     (mk-step-input #:frame 13440 #:race 'Terran #:enemy-race 'Protoss #:minerals 520 #:gas 420
+                    #:supply-used 76 #:supply-cap 110 #:mineral-harvesters 38 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 9 'refinery 4
+                                          'barracks 1 'barracks-techlab 1 'factory 1 'starport 1 'starport-reactor 1)
+                    #:units (hasheq 'scv 50 'marine 10 'marauder 4 'medivac 2)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:owm owm-obs-only)))
+  (define mix-tvp-obs (macro-step-output-comp-mix out-tvp-obs))
+  (define ords-tvp-obs (macro-step-output-orders out-tvp-obs))
+  (check-true (and (>= (+ (hash-ref mix-tvp-obs 'marine 0.0) (hash-ref mix-tvp-obs 'marauder 0.0)) 0.60)
+                   (<= (hash-ref mix-tvp-obs 'viking-fighter 0.0) 0.06)
+                   (not (orders-have-sym? ords-tvp-obs 'viking-fighter))
+                   (not (orders-have-sym? ords-tvp-obs 'starport)))
+              "w37-a2: 2 hovering Observers preserve Bio prior with 0 Viking lock and 0 extra Starports")
+
+  ;; (w37-b) ZvP SeismicSpines/AdaptiveTalons with open Evo, <=4 Banelings vs Stalker/Immortal, 0 Mutas vs 12 Phoenixes, & Hive BroodLords
+  (define owm-zvp-armored
+    (mk-owm-summary #:frame 13800 #:enemy-race 'Protoss #:confirmed-bases 3 #:believed-army-sup 126 #:believed-army-val 10850
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 10 'robotics-facility 2 'stargate 1)
+                    #:known-units (hasheq 'stalker 46 'immortal 8 'void-ray 1)))
+  (define st-zvp-upg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-zvp-upg #t)
+  (define out-zvp-upg
+    (step-macro-engine! st-zvp-upg
+     (mk-step-input #:frame 13800 #:race 'Zerg #:enemy-race 'Protoss #:minerals 260 #:gas 235
+                    #:supply-used 138 #:supply-cap 170 #:larva-count 4 #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'hive 1 'hatchery 3 'extractor 6 'spawning-pool 1 'baneling-nest 1
+                                          'roach-warren 1 'hydralisk-den 1 'lurker-den 1 'infestation-pit 1 'evolution-chamber 2)
+                    #:units (hasheq 'drone 66 'queen 4 'zergling 24 'roach 10 'hydralisk 4 'lurker 3 'overlord 18)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments
+                                            zerg-missile-weapons-1 zerg-ground-armor-1)
+                    #:pending-upgrades '(zerg-ground-armor-2)
+                    #:owm owm-zvp-armored)))
+  (define ords-zvp-upg (macro-step-output-orders out-zvp-upg))
+  (check-true (and (or (orders-have-sym? ords-zvp-upg 'seismic-spines)
+                       (orders-have-sym? ords-zvp-upg 'adaptive-talons))
+                   (<= (hash-ref (macro-step-output-comp-mix out-zvp-upg) 'baneling 0.0) 0.0401)
+                   (not (orders-have-sym? ords-zvp-upg 'baneling)))
+              "w37-b1: ZvP unlocks SeismicSpines/AdaptiveTalons despite open Evo + >5 upgs and morphs 0 pre-Hooks Banelings vs Stalker/Immortal")
+
+  ;; Lurker #1-#4 morph unblocked when 1 VoidRay (<25% air) is present + Hive 4-base >=66w GreaterSpire -> BroodLord + 0 Mutas vs 12 Phoenixes
+  (define st-zvp-bl (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-zvp-bl #t)
+  (define out-zvp-bl
+    (step-macro-engine! st-zvp-bl
+     (mk-step-input #:frame 14600 #:race 'Zerg #:enemy-race 'Protoss #:minerals 480 #:gas 420
+                    #:supply-used 132 #:supply-cap 170 #:larva-count 4 #:mineral-harvesters 50 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'hive 1 'hatchery 3 'extractor 6 'spawning-pool 1 'baneling-nest 1
+                                          'roach-warren 1 'hydralisk-den 1 'lurker-den 1 'infestation-pit 1 'spire 1 'evolution-chamber 2)
+                    #:units (hasheq 'drone 68 'queen 4 'zergling 20 'baneling 4 'hydralisk 4 'lurker 0 'overlord 18)
+                    #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines muscular-augments
+                                            seismic-spines adaptive-talons zerg-missile-weapons-2 zerg-ground-armor-2)
+                    #:owm owm-zvp-armored)))
+  (define ords-zvp-bl (macro-step-output-orders out-zvp-bl))
+  (check-true (and (orders-have-sym? ords-zvp-bl 'lurker)
+                   (not (orders-have-sym? ords-zvp-bl 'baneling))
+                   (>= (hash-ref (macro-step-output-comp-mix out-zvp-bl) 'brood-lord 0.0) 0.12)
+                   (or (orders-have-sym? ords-zvp-bl 'greater-spire)
+                       (reservations-have-sym? (macro-step-output-reservations out-zvp-bl) 'greater-spire)))
+              "w37-b2: ZvP morphs Lurker #1-#4 vs 1 VoidRay, caps post-Hooks Banelings <= 4, and escalates Hive 4b 68w to GreaterSpire/BroodLord")
+
+  (define st-zvp-phx (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-zvp-phx #t)
+  (define out-zvp-phx
+    (step-macro-engine! st-zvp-phx
+     (mk-step-input #:frame 11200 #:race 'Zerg #:enemy-race 'Protoss #:minerals 680 #:gas 420
+                    #:supply-used 108 #:supply-cap 144 #:larva-count 5 #:mineral-harvesters 44 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'extractor 5 'spawning-pool 1 'hydralisk-den 1 'spire 1)
+                    #:units (hasheq 'drone 58 'queen 4 'roach 8 'overlord 15)
+                    #:researched-upgrades '(metabolic-boost grooved-spines)
+                    #:owm (mk-owm-summary #:frame 11200 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-aa? #t
+                                          #:believed-army-sup 36 #:believed-army-val 3600
+                                          #:known-bldgs (hasheq 'stargate 2) #:known-units (hasheq 'phoenix 12 'zealot 6)))))
+  (define ords-zvp-phx (macro-step-output-orders out-zvp-phx))
+  (check-true (and (not (orders-have-sym? ords-zvp-phx 'mutalisk))
+                   (not (reservations-have-sym? (macro-step-output-reservations out-zvp-phx) 'mutalisk))
+                   (or (orders-have-sym? ords-zvp-phx 'corruptor)
+                       (orders-have-sym? ords-zvp-phx 'hydralisk)
+                       (reservations-have-sym? (macro-step-output-reservations out-zvp-phx) 'corruptor)
+                       (reservations-have-sym? (macro-step-output-reservations out-zvp-phx) 'hydralisk)))
+              "w37-b3: ZvP vs 12 Phoenixes suppresses Mutalisk completely and routes AA to Corruptor/Hydralisk")
+
+  ;; (w37-c) TvT vs early Battlecruiser (< 42 SCVs): MissileTurrets + 2 Starports + 0 10-Rax bloat + bare SP#1 Viking #1 before Reactor
+  (define owm-early-bc
+    (mk-owm-summary #:frame 7400 #:enemy-race 'Terran #:confirmed-bases 2 #:req-aa? #t
+                    #:believed-army-sup 14 #:believed-army-val 1100
+                    #:known-bldgs (hasheq 'starport 1 'starport-techlab 1 'fusion-core 1)
+                    #:known-units (hasheq 'battlecruiser 1 'marine 4)))
+  (define tvt-post-pb
+    (bo-playbook 'tvt-w37-post 'TvT 'Terran "Post Handoff" 'macro-3base "test"
+                 '()
+                 (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+                 '()
+                 (bo-handoff-spec #t (hasheq 'marine 0.60 'siege-tank 0.25 'medivac 0.15) '() '(stimpack) 66 0.0 3)
+                 #f))
+  (define st-tvt-bc1 (make-macro-engine-state))
+  (define out-tvt-bc1
+    (step-macro-engine! st-tvt-bc1
+     (mk-step-input #:frame 7400 #:race 'Terran #:enemy-race 'Terran #:minerals 640 #:gas 175
+                    #:supply-used 62 #:supply-cap 94 #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 7 'refinery 2
+                                          'barracks 3 'barracks-reactor 1 'barracks-techlab 1
+                                          'factory 1 'starport 1 'engineering-bay 1)
+                    #:units (hasheq 'scv 34 'marine 10 'siege-tank 1)
+                    #:researched-upgrades '(stimpack)
+                    #:owm owm-early-bc
+                    #:override-playbook tvt-post-pb)))
+  (define ords-tvt-bc1 (macro-step-output-orders out-tvt-bc1))
+  (define resv-tvt-bc1 (macro-step-output-reservations out-tvt-bc1))
+  (check-true (and (or (orders-have-sym? ords-tvt-bc1 'missile-turret)
+                       (reservations-have-sym? resv-tvt-bc1 'missile-turret))
+                   (or (orders-have-sym? ords-tvt-bc1 'starport)
+                       (reservations-have-sym? resv-tvt-bc1 'starport))
+                   (or (orders-have-sym? ords-tvt-bc1 'viking-fighter)
+                       (reservations-have-sym? resv-tvt-bc1 'viking-fighter))
+                   (not (orders-have-sym? ords-tvt-bc1 'starport-reactor))
+                   (not (reservations-have-sym? resv-tvt-bc1 'starport-reactor))
+                   (not (orders-have-sym? ords-tvt-bc1 'barracks)))
+              "w37-c1: TvT <42 SCVs vs 1 BC builds MissileTurret + 2nd Starport + Viking #1 on bare SP#1 with 0 Barracks spam")
+  (define inp-2sp-bc
+    (mk-step-input #:frame 8200 #:race 'Terran #:enemy-race 'Terran #:minerals 300 #:gas 200
+                   #:mineral-harvesters 30 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'orbital-command 2 'refinery 3 'barracks 3 'factory 1 'starport 2)
+                   #:units (hasheq 'scv 38 'marine 12 'viking-fighter 2)
+                   #:owm owm-early-bc))
+  (define addons-2sp (plan-terran-addons! (make-resource-ledger inp-2sp-bc) inp-2sp-bc (hasheq 'viking-fighter 0.65 'marine 0.30 'raven 0.05) #t))
+  (check-true (and (= (hash-ref addons-2sp 'starport-techlab 0) 1)
+                   (= (hash-ref addons-2sp 'starport-reactor 0) 1))
+              "w37-c2: 2 Starports vs Battlecruiser enforce 1 TechLab (Raven Matrix) + 1 Reactor (Vikings)")
+
+  ;; (w37-d) Protoss 1st-T3 waits for Gateway backbone + 0-air-fleet blocks Air upgrades + unpowered/in-prog Forge/CyberCore dedup
+  (define fp-unpow-p
+    (build-frame-perception
+     10400
+     (list (mk-fp-unit 1 'probe 32.0 32.0))
+     (list (mk-fp-unit 10 'nexus 32.0 32.0) (mk-fp-unit 11 'nexus 52.0 32.0) (mk-fp-unit 12 'nexus 72.0 32.0)
+           (hash-set (mk-fp-unit 20 'cybernetics-core 35.0 32.0) 'powered? #f)
+           (hash-set (mk-fp-unit 21 'forge 36.0 34.0) 'powered? #f)
+           (hash-set (mk-fp-unit 22 'forge 38.0 34.0) 'build-progress 0.5))
+     '() '() #:race 'Protoss #:minerals 450 #:vespene 320 #:supply-used 76 #:supply-cap 114))
+  (define st-pvt-t3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-pvt-t3 #t)
+  (define out-pvt-t3
+    (step-macro-engine! st-pvt-t3
+     (mk-step-input #:frame 10400 #:race 'Protoss #:enemy-race 'Terran #:minerals 450 #:gas 320
+                    #:supply-used 76 #:supply-cap 114 #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'assimilator 4 'warp-gate 2
+                                          'twilight-council 1 'robotics-facility 1 'stargate 1)
+                    #:total-bldgs (hasheq 'nexus 3 'pylon 9 'assimilator 4 'warp-gate 2
+                                          'twilight-council 1 'robotics-facility 1 'stargate 1)
+                    #:open-slots (hasheq 'worker 40 'townhall-any 3 'warp-gate 2 'gateway 2 'cybernetics-core 1)
+                    #:units (hasheq 'probe 52 'stalker 6 'immortal 2 'zealot 4)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:perception fp-unpow-p
+                    #:owm (mk-owm-summary #:frame 10400 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 42 #:believed-army-val 2800
+                                          #:known-bldgs (hasheq 'barracks 5 'factory 1 'starport 1)
+                                          #:known-units (hasheq 'marine 18 'marauder 6 'siege-tank 2 'medivac 2)))))
+  (define ords-pvt-t3 (macro-step-output-orders out-pvt-t3))
+  (define resv-pvt-t3 (macro-step-output-reservations out-pvt-t3))
+  (check-true (and (not (orders-have-sym? ords-pvt-t3 'templar-archive))
+                   (not (orders-have-sym? ords-pvt-t3 'robotics-bay))
+                   (not (orders-have-sym? ords-pvt-t3 'fleet-beacon))
+                   (not (reservations-have-sym? resv-pvt-t3 'templar-archive))
+                   (not (reservations-have-sym? resv-pvt-t3 'robotics-bay))
+                   (not (orders-have-sym? ords-pvt-t3 'protoss-air-armor-1))
+                   (not (orders-have-sym? ords-pvt-t3 'protoss-air-weapons-1))
+                   (not (orders-have-sym? ords-pvt-t3 'cybernetics-core))
+                   (not (orders-have-sym? ords-pvt-t3 'forge)))
+              "w37-d1: Protoss on 2 WarpGates/3b gates 1st-T3, blocks 0-fleet Air upgrades, and deduplicates unpowered/in-prog CyberCore & Forges"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

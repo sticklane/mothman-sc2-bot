@@ -56,6 +56,8 @@
 (define BO-HOME-THREAT-VAL-18      100.0) ; physics: >= 100.0 enemy combat value within 18t = mineral-line poke
 (define BO-HOME-PERIM-34-SQ        1156.0); physics: 34.0t^2 outer home combat-threat radius squared
 (define BO-HOME-PERIM-18-SQ        324.0) ; physics: 18.0t^2 inner mineral-line / TH threat radius squared
+(define BO-CROSS-MAP-TH-RADIUS-SQ  3025.0); physics: 55.0t^2 half-map threat perimeter around allied TownHalls
+(define BO-PT-1BASE-PAD-CONFIRM-FR 3360)  ; pro-data: >= 2:30 (3360f) P/T 1-base empty-nat confirm after HG CC/2-Gate FE
 (define BO-PAD-CLEAR-FRESH-FRAMES  1680)  ; physics: 75s fresh pad-clear verification horizon at 22.4 fps
 
 (define BO-BREACH-COMBAT-UNIT-SYMS
@@ -269,14 +271,121 @@
                           (= (owm-home-prod-count owm) 0)
                           (>= frame 1680))))))) ; pro-data: >= 1:15 scouted empty P/T main = proxy
 
+(define BO-ENEMY-TH-SYMS
+  '(command-center orbital-command planetary-fortress
+    command-center-flying orbital-command-flying
+    nexus hatchery lair hive))
+
+(define (known-enemy-townhall-count owm sum fp)
+  (define owm-th-cnt
+    (if (opponent-world-model? owm)
+        (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+          (if (memq (tracked-enemy-bldg-canon-type rec) BO-ENEMY-TH-SYMS) 1 0))
+        0))
+  (define sum-th-cnt
+    (if sum
+        (let ([kb (opponent-world-summary-known-bldg-counts sum)])
+          (for/sum ([s (in-list BO-ENEMY-TH-SYMS)]) (ht-int kb s 0)))
+        0))
+  (max owm-th-cnt
+       sum-th-cnt
+       (if sum (opponent-world-summary-confirmed-bases sum) 0)
+       (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
+
+(define (ally-and-enemy-main-anchors owm fp)
+  (define th-pts
+    (if (frame-perception? fp)
+        (filter-map
+         (lambda (th)
+           (and (hash? th)
+                (real? (hash-ref th 'x #f))
+                (real? (hash-ref th 'y #f))
+                (cons (exact->inexact (hash-ref th 'x))
+                      (exact->inexact (hash-ref th 'y)))))
+         (frame-perception-ally-ths fp))
+        '()))
+  (define our-main-pt (and (pair? th-pts) (car th-pts)))
+  (define enemy-main-pt
+    (or (and (opponent-world-model? owm)
+             (let ([mp (findf (lambda (p) (eq? (pad-belief-entry-label p) 'enemy-main))
+                              (opponent-world-model-pads owm))])
+               (and mp (cons (exact->inexact (pad-belief-entry-x mp))
+                             (exact->inexact (pad-belief-entry-y mp))))))
+        (let ([ebpts (owm-confirmed-enemy-base-pts owm)])
+          (and (pair? ebpts) (pair? (car ebpts))
+               (real? (caar ebpts)) (real? (cdar ebpts))
+               (cons (exact->inexact (caar ebpts)) (exact->inexact (cdar ebpts)))))
+        (cons (exact->inexact SC2-DEFAULT-ENEMY-BASE-X)
+              (exact->inexact SC2-DEFAULT-ENEMY-BASE-Y))))
+  (values th-pts our-main-pt enemy-main-pt))
+
+(define (enemy-pt-on-our-half? th-pts our-main-pt enemy-main-pt ex ey)
+  (if (pair? th-pts)
+      (or (for/or ([pt (in-list th-pts)])
+            (<= (+ (sqr (- ex (car pt))) (sqr (- ey (cdr pt))))
+                BO-CROSS-MAP-TH-RADIUS-SQ))
+          (and our-main-pt
+               enemy-main-pt
+               (> (+ (sqr (- (car our-main-pt) (car enemy-main-pt)))
+                     (sqr (- (cdr our-main-pt) (cdr enemy-main-pt))))
+                  400.0) ; physics: 20.0t^2 distinct main-to-main separation sanity floor
+               (< (+ (sqr (- ex (car our-main-pt))) (sqr (- ey (cdr our-main-pt))))
+                  (+ (sqr (- ex (car enemy-main-pt))) (sqr (- ey (cdr enemy-main-pt)))))))
+      (and enemy-main-pt
+           (> (+ (sqr (- ex (car enemy-main-pt))) (sqr (- ey (cdr enemy-main-pt))))
+              BO-CROSS-MAP-TH-RADIUS-SQ))))
+
+(define (fp-crossed-enemy-combat-val owm fp)
+  (if (not (frame-perception? fp))
+      0.0
+      (let-values ([(th-pts our-main-pt enemy-main-pt) (ally-and-enemy-main-anchors owm fp)])
+        (define grid (frame-perception-enemy-all-grid fp))
+        (define entries (spatial-grid-entries grid))
+        (for/fold ([tot 0.0]) ([i (in-range (spatial-grid-count grid))])
+          (define e (vector-ref entries i))
+          (if (and (fp-entry-combat? e)
+                   (enemy-pt-on-our-half? th-pts our-main-pt enemy-main-pt
+                                          (fp-entry-x e) (fp-entry-y e)))
+              (+ tot (fp-entry-val e))
+              tot)))))
+
+(define (crossed-enemy-unit-count owm fp sym)
+  (define-values (th-pts our-main-pt enemy-main-pt) (ally-and-enemy-main-anchors owm fp))
+  (define fp-cnt
+    (if (frame-perception? fp)
+        (let* ([grid (frame-perception-enemy-all-grid fp)]
+               [entries (spatial-grid-entries grid)])
+          (for/sum ([i (in-range (spatial-grid-count grid))])
+            (define e (vector-ref entries i))
+            (if (and (eq? (fp-entry-sym e) sym)
+                     (enemy-pt-on-our-half? th-pts our-main-pt enemy-main-pt
+                                            (fp-entry-x e) (fp-entry-y e)))
+                1
+                0)))
+        0))
+  (define owm-cnt
+    (if (opponent-world-model? owm)
+        (for/sum ([u (in-hash-values (opponent-world-model-known-units owm))])
+          (if (and (eq? (tracked-enemy-unit-type u) sym)
+                   (enemy-pt-on-our-half? th-pts our-main-pt enemy-main-pt
+                                          (exact->inexact (tracked-enemy-unit-x u))
+                                          (exact->inexact (tracked-enemy-unit-y u))))
+              1
+              0))
+        0))
+  (max fp-cnt owm-cnt))
+
 (define (early-rush-unit-signature? owm fp frame)
   (and (<= frame BO-EARLY-RUSH-UNIT-MAX-FR)
        (let* ([sum (resolve-owm-summary owm)]
               [ku (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
+              [has-spatial? (or (frame-perception? fp) (opponent-world-model? owm))]
               [ecnt (lambda (sym)
                       (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
                            (ht-int ku sym 0)))])
-         (or (>= (ecnt 'marauder) 1) ; pro-data: >= 1 Marauder before 3:45 signals proxy/tech pressure
+         (or (if has-spatial?
+                 (>= (crossed-enemy-unit-count owm fp 'marauder) 1) ; pro-data: >= 1 Marauder across map signals proxy rush
+                 (>= (ht-int ku 'marauder 0) 2)) ; pro-data: >= 2 Marauders fallback when spatial coords omitted
              (>= (ecnt 'siege-tank) 1) ; pro-data: >= 1 Siege Tank before 3:45 signals 1-base push
              (>= (ecnt 'siege-tank-sieged) 1)
              (>= (ecnt 'cyclone) 1) ; pro-data: >= 1 Cyclone before 3:45 signals early Factory pressure
@@ -298,23 +407,32 @@
   (define nat-pro-fr (pro-natural-frame enemy-race our-race))
   (define third-pro-fr (pro-third-frame enemy-race our-race))
 
+  (define enemy-th-cnt (known-enemy-townhall-count owm sum fp))
+  (define pt-1base-pad-gate-ok?
+    (or (> conf-b 1)
+        (not (memq enemy-race '(Terran Protoss)))
+        (and (>= frame BO-PT-1BASE-PAD-CONFIRM-FR)
+             (owm-scouted-enemy-main? owm)
+             (<= enemy-th-cnt 1)))) ; physics: <= 1 TownHall across main+nat rules out high-ground 2nd CC
+
   (define pad-inspected-empty?
-    (cond
-      [(opponent-world-model? owm)
-       (define pads (opponent-world-model-pads owm))
-       (define target-label (if (<= conf-b 1) 'enemy-natural 'enemy-third))
-       (define min-clear-fr (if (<= conf-b 1) nat-pro-fr third-pro-fr))
-       (define pad
-         (or (findf (lambda (p) (eq? (pad-belief-entry-label p) target-label)) pads)
-             (and (<= conf-b 1) (>= (length pads) 2) (second pads))))
-       (and pad
-            (eq? (pad-belief-entry-state pad) 'confirmed-empty)
-            (>= (pad-belief-entry-last-cleared-frame pad) min-clear-fr)
-            (<= (- frame (pad-belief-entry-last-cleared-frame pad)) BO-PAD-CLEAR-FRESH-FRAMES))]
-      [(opponent-world-summary? owm)
-       (and (opponent-world-summary-stopped-expanding? owm)
-            (not (opponent-world-summary-unscouted-expansion-ambiguity? owm)))]
-      [else #f]))
+    (and pt-1base-pad-gate-ok?
+         (cond
+           [(opponent-world-model? owm)
+            (define pads (opponent-world-model-pads owm))
+            (define target-label (if (<= conf-b 1) 'enemy-natural 'enemy-third))
+            (define min-clear-fr (if (<= conf-b 1) nat-pro-fr third-pro-fr))
+            (define pad
+              (or (findf (lambda (p) (eq? (pad-belief-entry-label p) target-label)) pads)
+                  (and (<= conf-b 1) (>= (length pads) 2) (second pads))))
+            (and pad
+                 (eq? (pad-belief-entry-state pad) 'confirmed-empty)
+                 (>= (pad-belief-entry-last-cleared-frame pad) min-clear-fr)
+                 (<= (- frame (pad-belief-entry-last-cleared-frame pad)) BO-PAD-CLEAR-FRESH-FRAMES))]
+           [(opponent-world-summary? owm)
+            (and (opponent-world-summary-stopped-expanding? owm)
+                 (not (opponent-world-summary-unscouted-expansion-ambiguity? owm)))]
+           [else #f])))
 
   (define obs-prod-cnt
     (cond
@@ -331,7 +449,7 @@
     (or (early-rush-unit-signature? owm fp frame)
         (and (<= frame BO-EARLY-ATTACK-MAX-FRAME) ; pro-data: <= 4:00 early multi-unit pressure arrival
              (frame-perception? fp)
-             (>= (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL))))
+             (>= (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL))))
 
   (not (not (or pad-inspected-empty?
                 (and (<= conf-b 1) (or (>= obs-prod-cnt 3) proxy-bldg-1b?)) ; pro-data: >= 3 1-base prod = all-in
@@ -545,12 +663,26 @@
              (or (>= frame BO-ALLIN-DETECT-MIN-FRAME) ; pro-data: >= 115s verified 1-base non-expanding all-in
                  (eq? (owm-scenario-anomaly owm race) 'allin-base-deficit)
                  (and (frame-perception? fp)
-                      (>= (fp-enemy-visible-army-val fp) BO-EARLY-ATTACK-MIN-VAL))))))
+                      (>= (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL))))))
+  (define enemy-1b-2gas-tech-fac?
+    (and (<= conf-enemy-bases 1)
+         (<= (known-enemy-townhall-count owm sum fp) 1) ; physics: <= 1 enemy TownHall rules out high-ground 2nd CC
+         (owm-scouted-enemy-main? owm)
+         (let ([kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))])
+           (> (+ (ht-int kb 'factory 0)
+                 (ht-int kb 'starport 0)
+                 (ht-int kb 'robotics-facility 0)
+                 (ht-int kb 'stargate 0)
+                 (ht-int kb 'twilight-council 0)
+                 (ht-int kb 'dark-shrine 0))
+              0))))
   (define one-base-2gas?
-    (and (or (owm-enemy-1base-double-gas? owm)
+    (and (<= conf-enemy-bases 1)
+         (or (owm-enemy-1base-double-gas? owm)
              (owm-control-signals-enemy-1base-double-gas? sig))
          (or proxy-or-missing-prod?
-             verified-1base-ev?)))
+             verified-1base-ev?
+             enemy-1b-2gas-tech-fac?)))
 
   (define scouts
     (bo-scout-signals
@@ -717,15 +849,26 @@
   (define cur-active-pb (macro-engine-state-active-playbook st))
   (define was-uninitialized? (not (bo-playbook? cur-active-pb)))
   (define ovr-pb (macro-step-input-override-playbook input))
+  (define (playbook-direct-targets src-pb)
+    (if (not (bo-playbook? src-pb))
+        '()
+        (let* ([cm (bo-playbook-cheese-meta src-pb)]
+               [br-ids (for/list ([br (in-list (bo-playbook-branches src-pb))]
+                                  #:when (eq? (bo-branch-rule-action-kind br) 'switch-playbook))
+                         (bo-branch-rule-target-build-id br))])
+          (if (and cm (bo-cheese-meta-followup-build-id cm))
+              (cons (bo-cheese-meta-followup-build-id cm) br-ids)
+              br-ids))))
   (define (playbook-can-transition-to? src-pb dst-pb)
     (and (bo-playbook? src-pb)
          (bo-playbook? dst-pb)
          (let ([dst-id (bo-playbook-id dst-pb)]
-               [cm (bo-playbook-cheese-meta src-pb)])
-           (or (and cm (eq? (bo-cheese-meta-followup-build-id cm) dst-id))
-               (for/or ([br (in-list (bo-playbook-branches src-pb))])
-                 (and (eq? (bo-branch-rule-action-kind br) 'switch-playbook)
-                      (eq? (bo-branch-rule-target-build-id br) dst-id)))))))
+               [t1 (playbook-direct-targets src-pb)])
+           (or (not (not (memq dst-id t1)))
+               (for/or ([mid-id (in-list t1)])
+                 (define mid-pb (lookup-playbook-by-id mid-id))
+                 (and (bo-playbook? mid-pb)
+                      (not (not (memq dst-id (playbook-direct-targets mid-pb))))))))))
   ;; Law E.1: Whenever `override-playbook` transitions from cheese to `#f` while `cur-active-pb`
   ;; still holds a cheese playbook, immediately graduate to `followup-build-id`!
   (define override-released-cheese?
@@ -803,17 +946,34 @@
   (define e-ling-grad
     (max (if (frame-perception? fp) (fp-enemy-count fp 'zergling) 0)
          (if sum (ht-int (opponent-world-summary-known-unit-counts sum) 'zergling) 0)))
+  (define-values (_hv34-grad _hv18-grad _hs34-grad rht-grad?)
+    (fp-home-threat-values fp))
   (define early-pool-cleared-peaceful-bo?
-    (and (eq? enemy-race 'Zerg)
-         (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy Hatcheries
-         (< e-ling-grad 4) ; pro-data: < 4 enemy Zerglings seen (peaceful Pool-first / Hatch-first)
-         (not (owm-early-pool-latched? owm))
-         (not (owm-control-signals-early-pool-latched? sig))
+    (and (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy TownHalls
+         (or (and (eq? enemy-race 'Zerg)
+                  (< e-ling-grad 4) ; pro-data: < 4 enemy Zerglings seen (peaceful Pool-first / Hatch-first)
+                  (not (owm-early-pool-latched? owm))
+                  (not (owm-control-signals-early-pool-latched? sig)))
+             (and (eq? race 'Zerg)
+                  (memq enemy-race '(Protoss Terran))))
          (not (bo-scout-signals-enemy-worker-rush? scouts))
          (not (bo-scout-signals-enemy-cannon-rush? scouts))
          (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
-         (let-values ([(_hv34 _hv18 _hs34 rht?) (fp-home-threat-values fp)])
-           (not rht?))))
+         (not (bo-scout-signals-enemy-1base-allin? scouts))
+         (not rht-grad?)))
+  (define reactive-deescalate-to-macro?
+    (and (bo-playbook? prelim-pb)
+         (memq (bo-playbook-id prelim-pb) '(ZvX-ANTI-EARLY-RUSH PvT-ANTI-1BASE-PROXY))
+         (or early-pool-cleared-peaceful-bo?
+             (and (eq? (bo-playbook-id prelim-pb) 'PvT-ANTI-1BASE-PROXY)
+                  (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases cancels 1-base anti-proxy hold
+                  (not rht-grad?)))
+         (not (bo-scout-signals-enemy-worker-rush? scouts))
+         (not (bo-scout-signals-enemy-cannon-rush? scouts))
+         (not (bo-scout-signals-enemy-early-pool? scouts))
+         (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+         (not (bo-scout-signals-enemy-1base-allin? scouts))
+         (not (bo-scout-signals-enemy-1base-double-gas? scouts))))
   (define cheese-rush-emergency-grad?
     (and (bo-cheese-meta? prelim-cm)
          enemy-rush-emergency-hold?
@@ -825,22 +985,55 @@
            (or (>= hit-min-sec 200.0) ; pro-data: >= 200.0s late-spike timing cannot race a 1:40 rush naked
                (and (>= (bo-eval-world-total-bases world) 2)
                     (>= hit-min-sec 160.0)))))) ; pro-data: >= 2 TownHalls started/ready on >= 160s cheese yields to rush hold
-  (define cheese-deflected?
+  (define kb-grad (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define ku-grad (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define (ebldg-grad sym)
+    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0) (ht-int kb-grad sym 0)))
+  (define (eunit-grad sym)
+    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0) (ht-int ku-grad sym 0)))
+  (define ew-killed-grad
+    (max (owm-control-signals-workers-killed sig)
+         (if sum (opponent-world-summary-workers-killed sum) 0)))
+  (define est-eg-grad
+    (max (owm-estimated-enemy-gases owm)
+         (if sum (opponent-world-summary-confirmed-geysers sum) 0)))
+  (define scouted-cheese-countered?
     (and (bo-cheese-meta? prelim-cm)
-         (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
-                [hit-min-sec (if (hash? hit-ht)
-                                 (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
-                                 150.0)]
-                [est-ew (exact->inexact
-                         (max (owm-control-signals-estimated-workers sig)
-                              (if sum (opponent-world-summary-estimated-workers sum) 0)))]
-                [ally-w (exact->inexact (bo-eval-world-workers world))]
-                [ew-killed (exact->inexact
-                            (max (owm-control-signals-workers-killed sig)
-                                 (if sum (opponent-world-summary-workers-killed sum) 0)))])
-           (and (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
-                (>= (- (- est-ew ally-w) (* 2.5 ew-killed)) BO-CHEESE-DEFLECT-NET-W) ; physics: 2.5x compound worker-kill credit
-                (< ally-army-val (* 1.15 (max 1.0 bel-enemy-army-val))))))) ; physics: < 1.15x army ratio cannot break defender
+         (bo-playbook? prelim-pb)
+         (case (bo-playbook-id prelim-pb)
+           [(tvt-proxy-2rax-reaper)
+            (or (and (<= conf-eb-grad 1)
+                     (or (bo-scout-signals-enemy-1base-double-gas? scouts)
+                         (>= est-eg-grad 2)) ; physics: 1-base 2-Refinery tech opening
+                     (> (+ (ebldg-grad 'factory) (ebldg-grad 'starport)) 0))
+                (and (>= sec 190.0) ; pro-data: >= 3:10 (190s) zero-kill Reaper proxy shut down by Bunker/Hellion/Factory
+                     (<= ew-killed-grad 0)
+                     (> (+ (ebldg-grad 'bunker) (ebldg-grad 'factory) (ebldg-grad 'starport)
+                           (eunit-grad 'hellion) (eunit-grad 'siege-tank)
+                           (eunit-grad 'siege-tank-sieged) (eunit-grad 'cyclone))
+                        0)))]
+           [(tvp-proxy-2rax-marauder)
+            (or (> (ebldg-grad 'photon-cannon) 0)
+                (and (>= conf-eb-grad 2) ; physics: 2-base Protoss defensive hold
+                     (> (+ (ebldg-grad 'shield-battery) (eunit-grad 'immortal) (eunit-grad 'void-ray)) 0)
+                     (or (>= sec 150.0) ; pro-data: >= 2:30 2-base Battery/Immortal defense holds 19-SCV Marauder proxy
+                         (and (>= sec 120.0) (<= ew-killed-grad 0)))))] ; pro-data: >= 2:00 early 2-base Battery with 0 kills
+           [else #f])))
+  (define cheese-deflected?
+    (or scouted-cheese-countered?
+        (and (bo-cheese-meta? prelim-cm)
+             (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
+                    [hit-min-sec (if (hash? hit-ht)
+                                     (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
+                                     150.0)]
+                    [est-ew (exact->inexact
+                             (max (owm-control-signals-estimated-workers sig)
+                                  (if sum (opponent-world-summary-estimated-workers sum) 0)))]
+                    [ally-w (exact->inexact (bo-eval-world-workers world))]
+                    [ew-killed (exact->inexact ew-killed-grad)])
+               (and (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
+                    (>= (- (- est-ew ally-w) (* 2.5 ew-killed)) BO-CHEESE-DEFLECT-NET-W) ; physics: 2.5x compound worker-kill credit
+                    (< ally-army-val (* 1.15 (max 1.0 bel-enemy-army-val)))))))) ; physics: < 1.15x army ratio cannot break defender
 
   (define init-pb
     (cond
@@ -852,16 +1045,42 @@
        (set-macro-engine-state-bo-branched-reason! st 'cheese-deflected-followup)
        (set-macro-engine-state-bo-handoff-active?! st #f)
        (resolve-cheese-followup-pb prelim-pb race enemy-race)]
+      [reactive-deescalate-to-macro?
+       (set-macro-engine-state-bo-branched-reason! st #f)
+       (set-macro-engine-state-bo-handoff-active?! st #f)
+       (lookup-default-playbook race enemy-race)]
       [else prelim-pb]))
 
   ;; 2. Evaluate declarative frontier & reactive branch transitions
-  (define raw-front (evaluate-bo-step-front init-pb world scouts))
+  (define zvx-spine-needed?
+    (or rht-grad?
+        (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+        (bo-scout-signals-enemy-cannon-rush? scouts)
+        (and (bo-scout-signals-enemy-early-pool? scouts)
+             (< conf-eb-grad 2)))) ; physics: 1-base early pool warrants defensive Spine
+  (define world-for-front
+    (if (and (bo-playbook? init-pb)
+             (eq? (bo-playbook-id init-pb) 'ZvX-ANTI-EARLY-RUSH)
+             (not zvx-spine-needed?)
+             (= (count-equivalent-structures (bo-eval-world-total-buildings world) 'spine-crawler) 0))
+        (struct-copy bo-eval-world world
+                     [total-buildings (hash-set (bo-eval-world-total-buildings world) 'spine-crawler 1)])
+        world))
+  (define scouts-for-front
+    (if (and (eq? (macro-engine-state-bo-branched-reason st) 'cheese-deflected-followup)
+             (not rht-grad?)
+             (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+             (not (bo-scout-signals-enemy-cannon-rush? scouts)))
+        (struct-copy bo-scout-signals scouts [enemy-1base-allin? #f])
+        scouts))
+  (define raw-front (evaluate-bo-step-front init-pb world-for-front scouts-for-front))
   (define next-pb (bo-front-result-active-playbook raw-front))
   (define prev-pb-id (and (bo-playbook? cur-active-pb) (bo-playbook-id cur-active-pb)))
   (define switched-pb?
     (or override-released-cheese?
         cheese-rush-emergency-grad?
         cheese-deflected?
+        reactive-deescalate-to-macro?
         (not (eq? (bo-playbook-id next-pb) (bo-playbook-id init-pb)))
         (and prev-pb-id (not (eq? (bo-playbook-id next-pb) prev-pb-id)))))
   (when switched-pb?
@@ -1296,7 +1515,8 @@
              (loop-steps (cdr steps) blocked-slots))]
 
           [(not (step-ready-for-commit-or-reserve? step world))
-           (hash-set! blocked-slots (bo-step-producer-slot step) #t)
+           (unless (and par? (eq? (bo-step-producer-slot step) 'worker))
+             (hash-set! blocked-slots (bo-step-producer-slot step) #t))
            (when (and (pair? (cdr steps))
                       (or par?
                           (not (eq? (bo-step-producer-slot (cadr steps))

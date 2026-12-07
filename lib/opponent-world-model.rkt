@@ -637,7 +637,9 @@
           'locust-precursor #t 'locustmpprecursor #t))
 
 (define NONCOMBAT-UNIT-SET
-  (hasheq 'drone #t 'probe #t 'scv #t 'overlord #t 'overseer #t 'observer #t
+  (hasheq 'drone #t 'probe #t 'scv #t 'overlord #t
+          'overseer #t 'overseer-siege-mode #t 'overseer-cocoon #t
+          'observer #t 'observer-siege-mode #t
           'overlord-cocoon #t 'transport-overlord-cocoon #t
           'overlord-transport #t 'dropperlord #t 'warp-prism #t 'warp-prism-phasing #t
           'medivac #t))
@@ -3170,13 +3172,13 @@
          ;; Base 100M Overlord is accounted in `sunk-supply-min` below
          (values asup amin agas smin sgas isup usiege bm-cnt sz-cnt)]
         [(memq ut '(overlord-transport dropperlord transport-overlord-cocoon
-                    overseer overlord-cocoon))
+                    overseer overseer-siege-mode overseer-cocoon overlord-cocoon))
          ;; Deduct base 100M Overlord already included in `sunk-supply-min`, keep incremental morph cost!
          (values asup amin agas
                  (+ smin (max 0 (- (tracked-enemy-unit-min-cost rec) 100))) ; physics: net of 100M base Overlord
                  (+ sgas (tracked-enemy-unit-gas-cost rec))
                  isup usiege bm-cnt sz-cnt)]
-        [(eq? ut 'observer)
+        [(memq ut '(observer observer-siege-mode))
          (values asup amin agas
                  (+ smin (tracked-enemy-unit-min-cost rec))
                  (+ sgas (tracked-enemy-unit-gas-cost rec))
@@ -3759,7 +3761,8 @@
       (if (and (set-member? seen-unit-tags-now utag)
                (not (hash-has-key? WORKER-SYM-SET ut))
                (not (memq ut '(overlord overlord-cocoon overlord-transport dropperlord
-                               transport-overlord-cocoon overseer observer))))
+                               transport-overlord-cocoon overseer overseer-siege-mode
+                               overseer-cocoon observer observer-siege-mode))))
           (let ([m (exact->inexact (tracked-enemy-unit-min-cost rec))]
                 [g (exact->inexact (tracked-enemy-unit-gas-cost rec))])
             (values (+ vw m (* 1.5 g)) (+ vu m g))) ; physics: 1.0*M + 1.5*G weighted & M+G unweighted
@@ -4138,7 +4141,9 @@
                              (not (hash-has-key? FREE-SUMMON-SET ut))
                              (not (hash-has-key? TOWNHALL-SYM-SET ut))
                              (not (hash-has-key? GEYSER-BLDG-SYM-SET ut))
-                             (not (memq ut '(overlord overlord-transport dropperlord
+                             (not (memq ut '(overlord overlord-cocoon overlord-transport dropperlord
+                                             transport-overlord-cocoon overseer overseer-siege-mode
+                                             overseer-cocoon observer observer-siege-mode
                                              bunker photon-cannon shield-battery
                                              spine-crawler spore-crawler missile-turret
                                              creep-tumor creep-tumor-burrowed creep-tumor-queen
@@ -5285,7 +5290,9 @@
                                 (not (hash-has-key? FREE-SUMMON-SET ut))
                                 (not (hash-has-key? TOWNHALL-SYM-SET ut))
                                 (not (hash-has-key? GEYSER-BLDG-SYM-SET ut))
-                                (not (memq ut '(overlord overlord-transport dropperlord
+                                (not (memq ut '(overlord overlord-cocoon overlord-transport dropperlord
+                                                transport-overlord-cocoon overseer overseer-siege-mode
+                                                overseer-cocoon observer observer-siege-mode
                                                 bunker photon-cannon shield-battery
                                                 spine-crawler spore-crawler missile-turret
                                                 creep-tumor creep-tumor-burrowed creep-tumor-queen
@@ -5520,7 +5527,7 @@
   (hasheq 'mutalisk #t 'corruptor #t 'brood-lord #t 'broodlord #t 'viper #t
           'phoenix #t 'oracle #t 'void-ray #t 'voidray #t 'carrier #t 'tempest #t 'mothership #t
           'viking #t 'viking-fighter #t 'banshee #t 'liberator #t 'liberator-ag #t
-          'raven #t 'battlecruiser #t))
+          'battlecruiser #t))
 
 (define ENEMY-CAPITAL-AIR-COMBAT-SET
   (hasheq 'battlecruiser #t 'tempest #t 'carrier #t 'brood-lord #t 'broodlord #t 'mothership #t))
@@ -7314,7 +7321,7 @@
           'infestor #t 'infestor-burrowed #t))
 
 (define ENEMY-CLADE-FLYER-HARASS-SET
-  (hasheq 'banshee #t 'viking #t 'viking-fighter #t 'liberator #t 'liberator-ag #t 'raven #t
+  (hasheq 'banshee #t 'viking #t 'viking-fighter #t 'liberator #t 'liberator-ag #t
           'oracle #t 'phoenix #t 'void-ray #t 'voidray #t
           'mutalisk #t 'corruptor #t 'viper #t))
 

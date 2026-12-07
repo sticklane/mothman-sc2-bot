@@ -969,8 +969,8 @@
    (spell-tactic-mode 'sentry 'force-field 1526 'sentry-force-field-retreat-wall
                       "Slice pursuing ground pack cleanly without trapping friendly units"
                       "ally-trapped?=#f & no existing force-field")
-   (spell-tactic-mode 'sentry 'hallucination-phoenix 154 'sentry-hallucination-phoenix-scout
-                      "Spawn safe Hallucination Phoenix scout in 4:00-4:15 pro window (900f cooldown)"
+   (spell-tactic-mode 'sentry 'hallucination-oracle 2114 'sentry-hallucination-oracle-scout
+                      "Spawn safe Hallucination Oracle scout in 4:00-4:15 pro window (900f cooldown)"
                       "en>=75 & safe & frame<=7200")
    (spell-tactic-mode 'sentry 'hallucination-archon 146 'sentry-hallucination-colossus-tank
                       "Spawn Hallucination Archon frontline damage sponge during >=125 energy clash"
@@ -1059,7 +1059,7 @@
                 (eq? (spell-tactic-mode-ability m) k)
                 (and (eq? k 'hallucination)
                      (not (not (memq (spell-tactic-mode-ability m)
-                                     '(hallucination-phoenix hallucination-archon hallucination-zealot)))))))
+                                     '(hallucination-oracle hallucination-phoenix hallucination-archon hallucination-zealot)))))))
           SPELL-ABILITY-3-TACTICS-CATALOG))
 
 ;; -----------------------------------------------------------------------------
@@ -1917,7 +1917,8 @@
   ;; Sync army-wide timestamps when matching ability was admitted
   (when (eq? ab 'guardian-shield)
     (set-spell-claims-last-guardian-shield-frame! dst (spell-claims-last-guardian-shield-frame trial)))
-  (when (or (eq? raw-ab 'hallucination-phoenix) (eq? ab 'hallucination-phoenix))
+  (when (or (memq raw-ab '(hallucination-phoenix hallucination-oracle))
+            (memq ab '(hallucination-phoenix hallucination-oracle)))
     (set-spell-claims-last-hallucination-phoenix-frame! dst (spell-claims-last-hallucination-phoenix-frame trial)))
   (when (eq? ab 'purification-nova)
     (set-spell-claims-last-disruptor-nova-frame! dst (spell-claims-last-disruptor-nova-frame trial)))
@@ -3809,11 +3810,11 @@
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
                  (or
-                  ;; 0. Loop 74 C1 + W32-P5: Safe Consume FIRST when `energy < 75.0` (freshly spawned
-                  ;;    at 50e or post-cast with no castable offensive spell) and no targetable enemy <= 10.0t.
-                  ;;    When `dist > 10.0t`, step the Viper toward the friendly structure first so
-                  ;;    out-of-range / off-screen `viper-consume` orders are never dropped!
-                  (and (< en 75.0)
+                  ;; 0. Safe Consume FIRST when energy < 75.0 (no castable offensive spell) and no enemy <= 10.0t,
+                  ;;    or up to < 150.0 energy when safely back at home (> 18.0t clear of enemies).
+                  (and (or (< en 75.0)
+                           (and (< en 150.0) ; physics: recharge Viper up to >= 150.0e at safe home structure
+                                (not (any-unit-within? all-enemies ux uy 18.0 sc2-enemy-unit-targetable?))))
                        (not (any-unit-within? all-enemies ux uy 10.0 sc2-enemy-unit-targetable?))
                        (let-values ([(ok? bldg _w)
                                      (best-unit-target
@@ -4469,13 +4470,13 @@
           (or (eq? (safe-sym up 'unknown) 'weapon-refit)
               (and (exact-integer? up) (= up 76))))))
   (define ghost-cloak-ok? (terran-upgrade-ready? researched-upgrades 'personal-cloaking ghost-cloak-researched?))
-  ;; L51-W2 (`#1262/#1263`): SC2 5.0.14 locks Raven Interference Matrix (`3747`) behind
-  ;; StarportTechLab `807` (`upg 300` on PersephoneAIE_v4/TorchesAIE_v4, `upg 299` on AcropolisAIE).
+  ;; LotV 5.0.11+ / 5.0.14 baseline: Raven Interference Matrix (3747, 75e) is baseline without
+  ;; removed upgrade 807 (interference-matrix-researched? defaults to #t).
   (define interference-matrix-ok?
     (or interference-matrix-researched?
         (for/or : Boolean ([up (in-list researched-upgrades)])
           (or (eq? (safe-sym up 'unknown) 'interference-matrix)
-              (and (exact-integer? up) (or (= up 299) (= up 300)))))))
+              (and (exact-integer? up) (or (= up 299) (= up 300) (= up 807)))))))
 
   (define-values (dirs-rev _)
     (for/fold ([acc : (Listof spell-directive) '()]
@@ -5743,17 +5744,17 @@
                         [(and entropy-phoenix-ready?
                               (not enemy-combat-18?))
                          (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
-                         (spell-directive tag 'sentry 'hallucination-phoenix 'none 0 ux uy 'sentry-owm-entropy-hallucination-scout)]
+                         (spell-directive tag 'sentry 'hallucination-oracle 'none 0 ux uy 'sentry-owm-entropy-hallucination-scout)]
                         [(and scout-window?
                               no-recent-phoenix?
                               (not enemy-combat-18?))
                          (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
-                         (spell-directive tag 'sentry 'hallucination-phoenix 'none 0 ux uy 'sentry-hallucination-phoenix-scout)]
-                        [(and (<= current-frame 7200) ; pro-data: <=5:21 early scouting Phoenix window
+                         (spell-directive tag 'sentry 'hallucination-oracle 'none 0 ux uy 'sentry-hallucination-oracle-scout)]
+                        [(and (<= current-frame 7200) ; pro-data: <=5:21 early scouting Oracle hallucination window
                               no-recent-phoenix?
                               (not enemy-combat-18?))
                          (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
-                         (spell-directive tag 'sentry 'hallucination-phoenix 'none 0 ux uy 'sentry-hallucination-phoenix-scout)]
+                         (spell-directive tag 'sentry 'hallucination-oracle 'none 0 ux uy 'sentry-hallucination-oracle-scout)]
                         [(and enemy-combat-16?
                               combat-halluc-gs-ok?
                               heavy-siege-armored-16?
@@ -6116,9 +6117,20 @@
                                            (or (>= ew-14 8)
                                                aa-near-10?
                                                (>= sh 25.0))))]
+                                 [main-breached-18?
+                                  (any-unit-within?
+                                   all-enemies home-x home-y 18.0
+                                   (lambda ([e : Any])
+                                     (and (sc2-enemy-unit-targetable? e)
+                                          (unit-combat-relevant? e))))]
+                                 [outside-main-ban?
+                                  (lambda ([wx : Float] [wy : Float]) : Boolean
+                                    (or main-breached-18?
+                                        (> (dist2 home-x home-y wx wy) 18.0)))] ; physics: >18.0t clear of own Main Nexus unless Main breached
                                  [safe-site?
                                   (lambda ([wx : Float] [wy : Float])
                                     (and (<= (dist2 ux uy wx wy) 8.0)
+                                         (outside-main-ban? wx wy)
                                          (not (any-unit-within? all-enemies wx wy 4.5 sc2-enemy-unit-targetable?))
                                          (not (any-unit-within?
                                                all-allies wx wy 4.5
@@ -6152,6 +6164,7 @@
                                                    [tx (if (<= d-wc 8.0) bx (clamp-coord (+ ux (* 7.2 (/ (- bx ux) (max 0.01 d-wc))))))]
                                                    [ty (if (<= d-wc 8.0) by (clamp-coord (+ uy (* 7.2 (/ (- by uy) (max 0.01 d-wc))))))])
                                               (and (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)
+                                                   (outside-main-ban? tx ty)
                                                    (not (any-unit-within?
                                                          all-allies tx ty 4.5
                                                          (lambda ([a : Any]) (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))
@@ -6276,7 +6289,8 @@
                                          (for/or : (Option (Pairof Float Float)) ([st (in-list sites)])
                                            (define sx0 (car st))
                                            (define sy0 (cdr st))
-                                           (and (not (any-unit-within?
+                                           (and (outside-main-ban? sx0 sy0)
+                                                (not (any-unit-within?
                                                       all-allies sx0 sy0 7.0
                                                       (lambda ([a : Any])
                                                         (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))
@@ -6428,6 +6442,14 @@
                [(null? rem) #f]
                [(<= (dist2 ux uy (uh-x (car rem)) (uh-y (car rem))) rech-approach-rng) (car rem)]
                [else (loop-nx (cdr rem))])))))
+  ;; True when Psi Storm is genuinely unresearched (excluding bare-Nexus synthetic arena skirmishes
+  ;; that pre-spawn High Templars without tech structures or explicit upgrade lists).
+  (define real-unresearched-storm? : Boolean
+    (and (not storm-ok?)
+         (or (null? ally-buildings)
+             (for/or : Boolean ([b (in-list ally-buildings)])
+               (and (hash? b)
+                    (not (memq (uh-type b) '(nexus assimilator pylon))))))))
   (: ht-merge-eligible? (-> Any Boolean))
   (define (ht-merge-eligible? u)
     (and (hash? u)
@@ -6436,13 +6458,16 @@
          (not (uh-hallucination? u))
          (not (spellcaster-channel-protected? u))
          (or (< (uh-energy u) 50.0) ; physics: < 50.0 energy cannot cast Psi Storm or Feedback
+             (and real-unresearched-storm?
+                  (<= (uh-energy u) 74.0)) ; physics: <= 74.0e pre-Storm HT merges into Archon even inside <= 8.5t combat
              (and (not storm-ok?) ; physics: unresearched Psi Storm High Templar merges proactively outside <= 8.5t close gunfire
                   (not (any-unit-within?
                         all-enemies (uh-x u) (uh-y u) 8.5
                         (lambda ([e : Any])
                           (and (sc2-enemy-unit-targetable? e)
                                (unit-combat-relevant? e)))))))
-         (not (and (>= (uh-energy u) 50.0) ; physics: >= 50.0 energy retains HT only if enemy Feedback caster is within 9.0t
+         (not (and (not (and real-unresearched-storm? (<= (uh-energy u) 74.0)))
+                   (>= (uh-energy u) 50.0) ; physics: >= 50.0 energy retains HT only if enemy Feedback caster is within 9.0t
                    (any-unit-within? enemy-units (uh-x u) (uh-y u) 9.0
                                      (lambda ([e : Any]) (> (ht-feedback-priority e) 0.0)))))))
   (define dry-hts : (Listof Any)
@@ -6521,6 +6546,9 @@
                                     (or (and (<= best-d 8.0) ; physics: <= 8.0t adjacent dry (< 50e) Templars merge in all postures
                                              (< (uh-energy ht1) 50.0) ; physics: < 50.0 energy dry Templar
                                              (< (uh-energy partner) 50.0)) ; physics: < 50.0 energy dry partner
+                                        (and real-unresearched-storm? ; physics: pre-Storm (<= 74e) HT pair merges in <= 8.5t combat
+                                             (<= (uh-energy ht1) 74.0)
+                                             (<= (uh-energy partner) 74.0))
                                         (let ([mx (* 0.5 (+ x1 (uh-x partner)))]
                                               [my (* 0.5 (+ y1 (uh-y partner)))])
                                           (not (any-unit-within?

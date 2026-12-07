@@ -18,10 +18,13 @@
    [@gas>=100 metabolic-boost]
    [22  roach-warren]
    [@roach-warren roach 5]
-   [28  expand           #:when (natural-safe?)]
-   [30  baneling-nest]
-   [32  extractor        #:total 2]
-   [36  lair])
+   [26  expand           #:when (natural-safe?) #:parallel #t]
+   [30  queen 3]
+   [31  baneling-nest]
+   [34  queen 4]
+   [36  expand           #:total 3 #:when (natural-safe?) #:parallel #t]
+   [38  extractor        #:total 2 #:when (or (>= workers 32) (time>= 4:00))]
+   [42  lair])
 
   #:energy
   (#:queen-policy inject-first-then-creep)
@@ -32,4 +35,5 @@
   (#:at (all-steps-started?)
    #:comp ([roach 0.40] [ravager 0.15] [hydralisk 0.20] [zergling 0.15] [baneling 0.10])
    #:tech-chain (evolution-chamber hydralisk-den lurker-den infestation-pit hive)
-   #:upgrades (glial-reconstitution zerg-missile-weapons-1 grooved-spines zerg-ground-armor-1 zerg-missile-weapons-2)))
+   #:upgrades (glial-reconstitution zerg-missile-weapons-1 grooved-spines
+               zerg-ground-armor-1 zerg-missile-weapons-2 adaptive-talons seismic-spines)))
