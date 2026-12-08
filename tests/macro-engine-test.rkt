@@ -6766,6 +6766,261 @@
                      (ledger-committed-requests ldg-p-2b-fb))
               "w48-l3-4c: Protoss on >= 2b with >= 2 BCs (>= 12 capital-air supply) immediately commits Fleet Beacon at T1-core"))
 
+;; =============================================================================
+;; Wave 49 Lane 3: Midgame 4th-Base Combat Floor, Tech-Concurrency Discipline,
+;;                 Universal Terran 3rd CC Unbreached Commit, & Endgame Anti-Float Air Unlock
+;; =============================================================================
+(printf "[W49-L3] Verifying Wave 49 Lane 3 Midgame Army Floor, Tech Concurrency, Universal TvZ 3rd CC, & Anti-Float Air Unlock...\n")
+(let ()
+  ;; (1) W49-OPEN-2 Protoss (`#5186614`): 1,500 army (~14 sup) at 7:25 holds 4th Nexus & builds Gateways >= 6
+  ;;     before opening a 2nd independent tech branch (`stargate` / 2nd `robotics-facility`); 45 sup expands cleanly!
+  (define owm-pvt-7m25
+    (mk-owm-summary #:frame 9968 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 48 #:believed-army-val 4200 #:imminent-sup 10
+                    #:known-units (hasheq 'marine 20 'marauder 10 'siege-tank 4 'medivac 4)
+                    #:known-bldgs (hasheq 'barracks 5 'factory 2 'starport 1)))
+  (define inp-p-7m25-thin
+    (mk-step-input #:frame 9968 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 520 #:gas 260 #:supply-used 62 #:supply-cap 94
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'assimilator 4 'warp-gate 4
+                                         'cybernetics-core 1 'twilight-council 1
+                                         'robotics-facility 1 'robotics-bay 1 'forge 1)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 3 'warp-gate 4 'gateway 4 'robotics-facility 1)
+                   #:units (hasheq 'probe 48 'stalker 5 'immortal 1) ; 14 combat supply (~1250-1500 army value)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-pvt-7m25))
+  (define ldg-p-thin (make-resource-ledger inp-p-7m25-thin))
+  (define plan-p-thin (plan-worker-and-expand! (make-macro-engine-state) ldg-p-thin inp-p-7m25-thin #f))
+  (check-true (<= (worker-expand-plan-target-bases plan-p-thin) 3)
+              (format "w49-l3-1a: Protoss with 14 sup army at 7:25 holds 4th Nexus (got B*=~a)"
+                      (worker-expand-plan-target-bases plan-p-thin)))
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'nexus))
+                      (ledger-committed-requests ldg-p-thin))
+               "w49-l3-1b: Protoss with ~14 sup army at 7:25 does NOT commit naked 4th Nexus")
+
+  ;; Simulate Stage 4 attempting a redundant `stargate` on 4 Gateways while Robo + RoboBay are already open
+  (define ldg-p-tech (make-resource-ledger inp-p-7m25-thin))
+  (ledger-try-commit!
+   ldg-p-tech
+   (ledger-request 'stargate 'counter-comp 'T1-core 'build 150 150 0 'worker 0.0 1 #f 'redundant-branch))
+  (run-infra-scaler! ldg-p-tech inp-p-7m25-thin #f plan-p-thin
+                     (hasheq 'stalker 0.35 'zealot 0.25 'colossus 0.20 'void-ray 0.20))
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'stargate))
+                      (ledger-committed-requests ldg-p-tech))
+               "w49-l3-1c: Protoss below parity on 4 Gateways prunes/blocks 2nd independent Stargate branch (0 enemy air)")
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'robotics-facility))
+                      (ledger-committed-requests ldg-p-tech))
+               "w49-l3-1d: Protoss below parity on 4 Gateways does NOT build 2nd Robo before >= 6 Gateways")
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'gateway))
+                     (ledger-committed-requests ldg-p-tech))
+              "w49-l3-1e: Protoss below parity on 4 Gateways builds Gateways toward >= 6 foundation")
+
+  ;; Converse: healthy 45-supply army at 7:25 expands cleanly to 4th Nexus!
+  (define inp-p-7m25-healthy
+    (mk-step-input #:frame 9968 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 520 #:gas 200 #:supply-used 97 #:supply-cap 126
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 11 'assimilator 4 'warp-gate 6
+                                         'cybernetics-core 1 'twilight-council 1
+                                         'robotics-facility 1 'robotics-bay 1 'forge 1)
+                   #:open-slots (hasheq 'worker 40 'townhall-any 3 'warp-gate 6 'gateway 6 'robotics-facility 1)
+                   #:units (hasheq 'probe 52 'zealot 8 'stalker 9 'immortal 2 'colossus 1) ; 48 combat supply >= 34
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-pvt-7m25))
+  (define ldg-p-healthy (make-resource-ledger inp-p-7m25-healthy))
+  (define plan-p-healthy (plan-worker-and-expand! (make-macro-engine-state) ldg-p-healthy inp-p-7m25-healthy #f))
+  (check-true (>= (worker-expand-plan-target-bases plan-p-healthy) 4)
+              "w49-l3-1f: Healthy 45+ sup Protoss army at 7:25 unlocks 4th Nexus cleanly")
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'nexus))
+                     (ledger-committed-requests ldg-p-healthy))
+              "w49-l3-1g: Healthy 45+ sup Protoss army at 7:25 commits 4th Nexus cleanly")
+
+  ;; (2) W49-OPEN-2 Zerg (`#5185910`): at 6:30 with ~24 sup (~2,350 army), does NOT build
+  ;;     RW + BN + HydraDen + LurkerDen + InfestationPit simultaneously; preserves urgent Spire/HydraDen vs air!
+  (define owm-zvt-6m30
+    (mk-owm-summary #:frame 8736 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 54 #:believed-army-val 4800 #:imminent-sup 12
+                    #:known-units (hasheq 'marine 30 'marauder 8 'siege-tank 6 'medivac 4)
+                    #:known-bldgs (hasheq 'barracks 5 'factory 2 'starport 1)))
+  (define inp-z-6m30
+    (mk-step-input #:frame 8736 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 560 #:gas 360 #:supply-used 80 #:supply-cap 110 #:larva-count 6
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 4
+                                         'roach-warren 1 'hydralisk-den 1)
+                   #:open-slots (hasheq 'worker 36 'larva 6 'townhall-any 3)
+                   #:units (hasheq 'drone 48 'queen 4 'zergling 16 'roach 4 'hydralisk 2) ; ~24 sup (< 45)
+                   #:owm owm-zvt-6m30))
+  (define ldg-z-6m30 (make-resource-ledger inp-z-6m30))
+  (define plan-z-6m30 (plan-worker-and-expand! (make-macro-engine-state) ldg-z-6m30 inp-z-6m30 #f))
+  (check-true (<= (worker-expand-plan-target-bases plan-z-6m30) 3)
+              "w49-l3-2a: Zerg with ~24 sup army at 6:30 holds naked 4th Hatchery until army parity")
+  ;; Simulate Stage 4 committing simultaneous BN + LurkerDen + InfestationPit at 6:30 with < 6 Hydras
+  (ledger-try-commit!
+   ldg-z-6m30
+   (ledger-request 'baneling-nest 'counter-comp 'T1-core 'build 100 50 0 'worker 0.0 1 #f 'ztech-bn))
+  (ledger-try-commit!
+   ldg-z-6m30
+   (ledger-request 'lurker-den 'counter-comp 'T1-core 'build 100 150 0 'worker 0.0 1 #f 'ztech-ld))
+  (ledger-try-commit!
+   ldg-z-6m30
+   (ledger-request 'infestation-pit 'counter-comp 'T1-core 'build 100 100 0 'worker 0.0 1 #f 'ztech-ip))
+  (run-infra-scaler! ldg-z-6m30 inp-z-6m30 #f plan-z-6m30
+                     (hasheq 'zergling 0.25 'baneling 0.20 'roach 0.25 'hydralisk 0.20 'lurker 0.10))
+  (check-false (ormap (lambda (r) (memq (ledger-request-id r) '(baneling-nest lurker-den infestation-pit)))
+                      (ledger-committed-requests ldg-z-6m30))
+               "w49-l3-2b: Zerg at 6:30 below parity prunes redundant BN+LurkerDen+InfestationPit bloat")
+
+  ;; Concurrency cap: when 1 tech structure (hydralisk-den) is already in progress, block 2nd concurrent tech;
+  ;; EXCEPT urgent Spire vs confirmed Battlecruiser is ALWAYS preserved!
+  (define inp-z-inprog
+    (struct-copy macro-step-input inp-z-6m30
+                 [ready-bldg-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 4)]
+                 [total-bldg-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 4 'hydralisk-den 1)]
+                 [in-progress-etas-sec (hasheq 'hydralisk-den 20.0)]))
+  (define ldg-z-inprog (make-resource-ledger inp-z-inprog))
+  (ledger-try-commit!
+   ldg-z-inprog
+   (ledger-request 'roach-warren 'counter-comp 'T1-core 'build 150 0 0 'worker 0.0 1 #f 'ztech-rw))
+  (run-infra-scaler! ldg-z-inprog inp-z-inprog #f plan-z-6m30 (hasheq 'roach 0.5 'hydralisk 0.5))
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'roach-warren))
+                      (ledger-committed-requests ldg-z-inprog))
+               "w49-l3-2c: Zerg below parity with 1 tech building already in progress allows 0 additional non-urgent tech")
+  (define owm-zvt-bc
+    (mk-owm-summary #:frame 8736 #:enemy-race 'Terran #:confirmed-bases 2 #:req-aa? #t
+                    #:believed-army-sup 24 #:believed-army-val 2200
+                    #:known-units (hasheq 'battlecruiser 2 'marine 6)
+                    #:known-bldgs (hasheq 'starport 2 'fusion-core 1)))
+  (define inp-z-bc (struct-copy macro-step-input inp-z-inprog [owm owm-zvt-bc]))
+  (define ldg-z-bc (make-resource-ledger inp-z-bc))
+  (ledger-try-commit!
+   ldg-z-bc
+   (ledger-request 'spire 'counter-comp 'T1-core 'build 200 200 0 'worker 0.0 1 #f 'urgent-spire))
+  (run-infra-scaler! ldg-z-bc inp-z-bc #f plan-z-6m30 (hasheq 'corruptor 0.6 'hydralisk 0.4))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'spire))
+                     (ledger-committed-requests ldg-z-bc))
+              "w49-l3-2d: Urgent Spire vs confirmed Battlecruisers is preserved even with another tech building in progress")
+
+  ;; (3) W49-OPEN-4 Universal Terran 3rd-CC Unbreached Commit in TvZ (`#5185024`) & TvP
+  (define fp-tvz-unbreached
+    (build-frame-perception
+     8736
+     (append (for/list ([i (in-range 12)]) (mk-fp-unit (+ 301 i) 'marine (+ 50.0 (* 0.3 i)) 34.0))
+             (list (mk-fp-unit 320 'marauder 52.0 35.0) (mk-fp-unit 321 'marauder 53.0 35.0)
+                   (mk-fp-unit 322 'siege-tank 53.0 34.0)))
+     (list (mk-fp-unit 401 'orbital-command 32.0 32.0) (mk-fp-unit 402 'orbital-command 52.0 32.0)
+           (mk-fp-unit 403 'barracks 38.0 36.0) (mk-fp-unit 404 'factory 38.0 40.0) (mk-fp-unit 405 'starport 38.0 44.0))
+     (list (mk-fp-unit 951 'roach 130.0 120.0) (mk-fp-unit 952 'zergling 132.0 122.0)) ; distant Zerg army
+     '()
+     #:race 'Terran #:minerals 420 #:vespene 140 #:supply-used 56 #:supply-cap 78))
+  (define owm-tvz-6m30
+    (mk-owm-summary #:frame 8736 #:enemy-race 'Zerg #:confirmed-bases 4
+                    #:believed-army-sup 26 #:believed-army-val 1900 #:imminent-sup 10
+                    #:known-units (hasheq 'queen 4 'zergling 16 'baneling 6 'roach 4)
+                    #:known-bldgs (hasheq 'hatchery 4 'baneling-nest 1 'roach-warren 1)))
+  (define inp-tvz-3cc
+    (mk-step-input #:frame 8736 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 420 #:gas 140 #:supply-used 56 #:supply-cap 78
+                   #:mineral-harvesters 28 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 2
+                                         'barracks 2 'barracks-techlab 1 'barracks-reactor 1
+                                         'factory 1 'factory-techlab 1 'starport 1)
+                   #:open-slots (hasheq 'worker 28 'townhall-any 2 'barracks-techlab-research 1
+                                        'factory-techlab 1 'starport-bare 1)
+                   #:units (hasheq 'scv 34 'marine 12 'marauder 2 'siege-tank 1)
+                   #:perception fp-tvz-unbreached
+                   #:owm owm-tvz-6m30))
+  (define ldg-tvz-3cc (make-resource-ledger inp-tvz-3cc))
+  ;; Pre-place a competing T1-core mineral reservation (`engineering-bay` / `factory`) that used to stall 400M CC
+  (ledger-reserve!
+   ldg-tvz-3cc
+   (ledger-request 'engineering-bay 'bo 'T1-core 'build 125 0 0 'worker 0.0 1 #f 'competing-ebay))
+  (define plan-tvz-3cc (plan-worker-and-expand! (make-macro-engine-state) ldg-tvz-3cc inp-tvz-3cc #f))
+  (check-true (>= (worker-expand-plan-target-bases plan-tvz-3cc) 3)
+              "w49-l3-3a: Unbreached TvZ Terran at 6:30 on 2b vs 4b Zerg sets B* >= 3")
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'command-center))
+                     (ledger-committed-requests ldg-tvz-3cc))
+              "w49-l3-3b: Unbreached TvZ Terran at 420M releases competing T1-core escrow and commits 3rd CC immediately")
+  (check-false (reservations-have-sym? (resource-ledger-reservations ldg-tvz-3cc) 'command-center)
+               "w49-l3-3c: Funded 420M TvZ 3rd CC commits cleanly instead of repeating sav=command-center")
+
+  ;; Also verify low-bank TvZ (`210M`, missing 190M > 12s at 28w? wait 20w -> 19.3 M/s, 190/19.3 = 9.8s; at 170M -> 230/19.3 = 11.9s; at 160M -> 12.4s > 12s!)
+  ;; holds a T0-survival 3rd CC reservation cleanly!
+  (define inp-tvz-3cc-save
+    (struct-copy macro-step-input inp-tvz-3cc
+                 [minerals 165]
+                 [mineral-harvesters 20]
+                 [gas-harvesters 12]
+                 [unit-counts (hasheq 'scv 32 'marine 10 'marauder 2 'siege-tank 1)]
+                 [researched-upgrades '(stimpack combat-shield)]))
+  (define ldg-tvz-3cc-save (make-resource-ledger inp-tvz-3cc-save))
+  (plan-worker-and-expand! (make-macro-engine-state) ldg-tvz-3cc-save inp-tvz-3cc-save #f)
+  (check-true (reservations-have-sym? (resource-ledger-reservations ldg-tvz-3cc-save) 'command-center)
+              "w49-l3-3d: Unbreached TvZ Terran at 165M holds T0-survival 3rd CC escrow across >12s save horizon")
+
+  ;; (4) W49-OPEN-3 Endgame Anti-Float Air-Tech Unlock (`#5186446`):
+  ;;     >= 12:00, >= 90 sup, 0 visible enemies >= 45s vs Terran, 0 flyers -> unlocks 1 Starport / Stargate / Spire!
+  (define fp-empty-endgame
+    (build-frame-perception
+     20160 ; 15:00
+     (list (mk-fp-unit 501 'marauder 60.0 60.0) (mk-fp-unit 502 'siege-tank 62.0 60.0))
+     (list (mk-fp-unit 601 'orbital-command 32.0 32.0) (mk-fp-unit 602 'orbital-command 52.0 32.0)
+           (mk-fp-unit 603 'orbital-command 72.0 32.0) (mk-fp-unit 604 'planetary-fortress 92.0 32.0))
+     '()
+     '()
+     #:race 'Terran #:minerals 800 #:vespene 500 #:supply-used 168 #:supply-cap 200))
+  (define inp-af-t
+    (mk-step-input #:frame 20160 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 800 #:gas 500 #:supply-used 168 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18
+                                         'refinery 6 'barracks 8 'factory 3) ; 0 Starports!
+                   #:open-slots (hasheq 'worker 48 'townhall-any 4)
+                   #:units (hasheq 'scv 60 'marine 30 'marauder 20 'siege-tank 12) ; 106 sup, 0 flyers!
+                   #:perception fp-empty-endgame
+                   #:anchors-xy (hasheq 'zero-visible-enemy-sec 60.0)))
+  (define ldg-af-t (make-resource-ledger inp-af-t))
+  (run-infra-scaler! ldg-af-t inp-af-t #f (worker-expand-plan 'macro-expand 60 6 0.0 106.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.50 'marauder 0.25 'siege-tank 0.25)) ; pure ground comp-mix!
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'starport))
+                     (ledger-committed-requests ldg-af-t))
+              "w49-l3-4a: Winning-endgame Terran sweep (>=12m, >=90 sup, >=45s 0-vis vs T, 0 flyers) unlocks 1 Starport")
+
+  (define inp-af-p
+    (mk-step-input #:frame 20160 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 800 #:gas 500 #:supply-used 164 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 18 'assimilator 6 'warp-gate 10
+                                         'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1) ; 0 Stargates!
+                   #:open-slots (hasheq 'worker 48 'townhall-any 4)
+                   #:units (hasheq 'probe 60 'zealot 20 'stalker 20 'immortal 4 'colossus 2) ; 108 sup, 0 flyers!
+                   #:perception fp-empty-endgame
+                   #:anchors-xy (hasheq 'zero-visible-enemy-sec 60.0)))
+  (define ldg-af-p (make-resource-ledger inp-af-p))
+  (run-infra-scaler! ldg-af-p inp-af-p #f (worker-expand-plan 'macro-expand 60 6 0.0 108.0 1.0 #t 0.0 #f)
+                     (hasheq 'zealot 0.40 'stalker 0.40 'colossus 0.20))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'stargate))
+                     (ledger-committed-requests ldg-af-p))
+              "w49-l3-4b: Winning-endgame Protoss sweep (>=12m, >=90 sup, >=45s 0-vis vs T, 0 flyers) unlocks 1 Stargate")
+
+  (define inp-af-z
+    (mk-step-input #:frame 20160 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 800 #:gas 500 #:supply-used 164 #:supply-cap 200 #:larva-count 8
+                   #:mineral-harvesters 48 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'extractor 6
+                                         'roach-warren 1 'hydralisk-den 1) ; 0 Spire!
+                   #:open-slots (hasheq 'worker 48 'larva 8 'townhall-any 5)
+                   #:units (hasheq 'drone 60 'queen 6 'roach 24 'hydralisk 20) ; 100 sup, 0 flyers!
+                   #:perception fp-empty-endgame
+                   #:anchors-xy (hasheq 'zero-visible-enemy-sec 60.0)))
+  (define ldg-af-z (make-resource-ledger inp-af-z))
+  (run-infra-scaler! ldg-af-z inp-af-z #f (worker-expand-plan 'macro-expand 60 6 0.0 100.0 1.0 #t 0.0 #f)
+                     (hasheq 'roach 0.50 'hydralisk 0.50))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'spire))
+                     (ledger-committed-requests ldg-af-z))
+              "w49-l3-4c: Winning-endgame Zerg sweep (>=12m, >=90 sup, >=45s 0-vis vs T, 0 flyers) unlocks 1 Spire"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

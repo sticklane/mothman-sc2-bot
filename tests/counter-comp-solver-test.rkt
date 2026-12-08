@@ -2854,6 +2854,281 @@
   (check-false (orders-have-sym? (macro-step-output-orders out-w48-4b) 'archon)
                "w48-open4b3: Preserves Psi-Storm High Templars against premature Archon merge vs 10 Siege Tanks"))
 
+;; =============================================================================
+;; Wave 49 Phase 2 Lane 2 Regression Suite (W49-OPEN-1, W49-OPEN-2, W49-OPEN-4)
+;; =============================================================================
+(let ()
+  ;; (w49-open1) Anti-Planetary-Fortress Comp Discipline (#5186380):
+  ;; 1a. Zerg facing confirmed enemy Planetary Fortress + repairing SCVs decays melee Ling/Bane
+  ;;     and prioritizes Ravager/Roach/Lurker/BroodLord siege & anti-repair counters!
+  (define fp-z-vs-pf
+    (build-frame-perception
+     9200
+     (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'roach 46.0 32.0))
+     (list (mk-fp-unit 10 'lair 32.0 32.0) (mk-fp-unit 11 'hatchery 52.0 32.0))
+     (list (mk-fp-unit 901 'scv 68.0 32.0) (mk-fp-unit 902 'scv 69.0 33.0)
+           (mk-fp-unit 903 'scv 68.0 34.0) (mk-fp-unit 904 'scv 70.0 31.0)
+           (mk-fp-unit 905 'marine 71.0 32.0) (mk-fp-unit 906 'marine 72.0 33.0))
+     (list (mk-fp-unit 950 'planetary-fortress 69.0 32.0 #:hp 1500.0 #:max-hp 1500.0))
+     #:race 'Zerg #:minerals 420 #:vespene 260 #:supply-used 76 #:supply-cap 110))
+  (define owm-enemy-pf
+    (mk-owm-summary #:frame 9200 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 36 #:believed-army-val 2600 #:siege-turtle-cnt 3
+                    #:known-units (hasheq 'marine 12 'siege-tank-sieged 2)
+                    #:known-bldgs (hasheq 'planetary-fortress 2 'bunker 1 'missile-turret 2)))
+  (define inp-w49-1a
+    (mk-step-input #:frame 9200 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 420 #:gas 260 #:supply-used 76 #:supply-cap 110
+                   #:larva-count 5 #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                         'baneling-nest 1 'hydralisk-den 1 'lurker-den 1
+                                         'evolution-chamber 2 'extractor 5)
+                   #:open-slots (hasheq 'larva 5 'roach 4 'zergling 6 'hydralisk 2 'worker 48)
+                   #:units (hasheq 'drone 48 'queen 4 'roach 4 'zergling 6 'hydralisk 2)
+                   #:researched-upgrades '(metabolic-boost)
+                   #:perception fp-z-vs-pf
+                   #:owm owm-enemy-pf))
+  (define ed-w49-1a (build-believed-enemy-distribution inp-w49-1a))
+  (define sc-w49-1a (score-candidate-combat-units inp-w49-1a ed-w49-1a))
+  (check-true (and (> (hash-ref sc-w49-1a 'ravager 0.0) (hash-ref sc-w49-1a 'zergling 0.0))
+                   (> (hash-ref sc-w49-1a 'roach 0.0) (hash-ref sc-w49-1a 'zergling 0.0))
+                   (> (hash-ref sc-w49-1a 'lurker 0.0) (hash-ref sc-w49-1a 'baneling 0.0)))
+              "w49-open1a1: Confirmed Planetary Fortress + repairing SCVs ranks Ravager/Roach/Lurker above Zergling/Baneling")
+  (define st-w49-1a (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w49-1a #t)
+  (define out-w49-1a (step-macro-engine! st-w49-1a inp-w49-1a))
+  (define mix-w49-1a (macro-step-output-comp-mix out-w49-1a))
+  (define ords-w49-1a (macro-step-output-orders out-w49-1a))
+  (check-true (and (> (+ (hash-ref mix-w49-1a 'ravager 0.0)
+                         (hash-ref mix-w49-1a 'roach 0.0)
+                         (hash-ref mix-w49-1a 'lurker 0.0)
+                         (hash-ref mix-w49-1a 'brood-lord 0.0))
+                      (+ (hash-ref mix-w49-1a 'zergling 0.0)
+                         (hash-ref mix-w49-1a 'baneling 0.0)))
+                   (not (orders-have-sym? ords-w49-1a 'baneling))
+                   (or (orders-have-sym? ords-w49-1a 'ravager)
+                       (orders-have-sym? ords-w49-1a 'roach)
+                       (orders-have-sym? ords-w49-1a 'lurker)))
+              "w49-open1a2: Zerg vs Planetary Fortress shifts comp-mix and orders to Ravager/Roach/Lurker without Baneling feeds")
+
+  ;; 1b. Protoss & Terran vs confirmed enemy Planetary Fortress boost siege/anti-armor counters
+  (define inp-w49-1b-p
+    (mk-step-input #:frame 11000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 500 #:gas 350 #:supply-used 100 #:supply-cap 150
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'warp-gate 6 'cybernetics-core 1
+                                         'robotics-facility 2 'robotics-bay 1 'stargate 1 'fleet-beacon 1 'assimilator 6)
+                   #:units (hasheq 'probe 52 'stalker 8 'zealot 6 'immortal 2)
+                   #:owm owm-enemy-pf))
+  (define sc-w49-1b-p (score-candidate-combat-units inp-w49-1b-p (build-believed-enemy-distribution inp-w49-1b-p)))
+  (check-true (and (> (hash-ref sc-w49-1b-p 'immortal 0.0) (hash-ref sc-w49-1b-p 'zealot 0.0))
+                   (> (hash-ref sc-w49-1b-p 'tempest 0.0) (hash-ref sc-w49-1b-p 'zealot 0.0)))
+              "w49-open1b1: Protoss vs enemy Planetary Fortress boosts Immortal/Tempest over melee Zealot")
+  (define inp-w49-1b-t
+    (mk-step-input #:frame 11000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 500 #:gas 350 #:supply-used 100 #:supply-cap 150
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'barracks 4 'barracks-reactor 2 'barracks-techlab 2
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-techlab 1 'fusion-core 1 'refinery 6)
+                   #:units (hasheq 'scv 52 'marine 14 'siege-tank 2)
+                   #:owm owm-enemy-pf))
+  (define sc-w49-1b-t (score-candidate-combat-units inp-w49-1b-t (build-believed-enemy-distribution inp-w49-1b-t)))
+  (check-true (and (> (hash-ref sc-w49-1b-t 'siege-tank 0.0) (hash-ref sc-w49-1b-t 'marine 0.0))
+                   (> (hash-ref sc-w49-1b-t 'liberator 0.0) 0.0))
+              "w49-open1b2: Terran vs enemy Planetary Fortress boosts SiegeTank/Liberator over raw Marine")
+
+  ;; (w49-open2a) Zero Blind Midgame Spores vs Pure Ground Terran Tanks + Medivacs (#5185910):
+  (define fp-z-pure-gnd-tanks
+    (build-frame-perception
+     8600
+     (append (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'drone 52.0 32.0)
+                   (mk-fp-unit 3 'drone 72.0 32.0) (mk-fp-unit 4 'drone 92.0 32.0))
+             (for/list ([i (in-range 10)])
+               (mk-fp-unit (+ 200 i) 'roach (+ 48.0 (* 0.4 i)) 32.0)))
+     (list (mk-fp-unit 10 'lair 32.0 32.0)
+           (mk-fp-unit 11 'hatchery 52.0 32.0)
+           (mk-fp-unit 12 'hatchery 72.0 32.0)
+           (mk-fp-unit 13 'hatchery 92.0 32.0)
+           (mk-fp-unit 14 'spawning-pool 36.0 36.0))
+     ;; Frontal Bio-Hellion-Tank push with 2 healing Medivacs near our 3rd base (0 air combat, 0 cloak!)
+     (list (mk-fp-unit 801 'medivac 78.0 36.0)
+           (mk-fp-unit 802 'medivac 80.0 36.0)
+           (mk-fp-unit 803 'hellion 79.0 35.0)
+           (mk-fp-unit 804 'hellion 80.0 35.0)
+           (mk-fp-unit 805 'marine 81.0 35.0)
+           (mk-fp-unit 806 'siege-tank-sieged 82.0 36.0))
+     '() #:race 'Zerg #:minerals 450 #:vespene 180 #:supply-used 94 #:supply-cap 120))
+  (define owm-tanktripel-gnd
+    (mk-owm-summary #:frame 8600 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 54 #:believed-army-val 3200
+                    #:known-units (hasheq 'marine 18 'hellion 8 'siege-tank-sieged 4 'medivac 2)
+                    #:known-bldgs (hasheq 'barracks 4 'factory 2 'starport 1)))
+  (define st-w49-2a1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w49-2a1 #t)
+  (define out-w49-2a1
+    (step-macro-engine!
+     st-w49-2a1
+     (mk-step-input #:frame 8600 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 450 #:gas 180 #:supply-used 94 #:supply-cap 120
+                    #:larva-count 5 #:mineral-harvesters 44 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 3 'spawning-pool 1 'roach-warren 1
+                                          'baneling-nest 1 'hydralisk-den 1 'evolution-chamber 2 'extractor 4)
+                    #:open-slots (hasheq 'larva 5 'worker 56)
+                    #:units (hasheq 'drone 56 'queen 4 'roach 10 'zergling 14 'hydralisk 4)
+                    #:perception fp-z-pure-gnd-tanks
+                    #:owm owm-tanktripel-gnd)))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w49-2a1) 'spore-crawler)
+                   (reservations-have-sym? (macro-step-output-reservations out-w49-2a1) 'spore-crawler))
+               "w49-open2a1: Pure ground Bio-Tank-Medivac with 0 air-combat/cloak orders & reserves 0 blind Spores before 7:30")
+
+  ;; Even past 8:00 (f=11424) on 4 bases with 0 enemy air/Starport/cloak, outer-base static anchors build 0 blind Spores!
+  (define st-w49-2a2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w49-2a2 #t)
+  (define out-w49-2a2
+    (step-macro-engine!
+     st-w49-2a2
+     (mk-step-input #:frame 11424 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 700 #:gas 220 #:supply-used 118 #:supply-cap 150
+                    #:larva-count 4 #:mineral-harvesters 50 #:gas-harvesters 15
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 3 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 5)
+                    #:open-slots (hasheq 'larva 4 'worker 65)
+                    #:units (hasheq 'drone 65 'queen 4 'roach 12 'hydralisk 10 'zergling 12)
+                    #:owm (mk-owm-summary #:frame 11424 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 58 #:believed-army-val 3600
+                                          #:known-units (hasheq 'marine 24 'siege-tank-sieged 6)
+                                          #:known-bldgs (hasheq 'barracks 5 'factory 2)))))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w49-2a2) 'spore-crawler)
+                   (reservations-have-sym? (macro-step-output-reservations out-w49-2a2) 'spore-crawler))
+               "w49-open2a2: Pure ground Terran Tanks with 0 air/Starport/cloak builds 0 blind outer-base Spores")
+
+  ;; (w49-open2b) PvP Midgame Robo-Splash Commitment (#5185648):
+  ;; 2b1. Past 5:30 (f=8736) with ready RoboticsFacility vs >= 14 supply Protoss ground (< 0.25 air):
+  ;;      boosts Colossus/Disruptor and promotes RoboticsBay!
+  (define owm-pvp-gw-imm
+    (mk-owm-summary #:frame 8736 #:enemy-race 'Protoss #:confirmed-bases 3
+                    #:believed-army-sup 44 #:believed-army-val 3600
+                    #:known-units (hasheq 'stalker 10 'zealot 6 'immortal 3)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 6 'robotics-facility 1 'twilight-council 1)))
+  (define st-w49-2b1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w49-2b1 #t)
+  (define out-w49-2b1
+    (step-macro-engine!
+     st-w49-2b1
+     (mk-step-input #:frame 8736 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 420 #:gas 260 #:supply-used 96 #:supply-cap 130
+                    #:mineral-harvesters 36 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'warp-gate 6 'gateway 6 'cybernetics-core 1
+                                          'robotics-facility 1 'twilight-council 1 'templar-archive 1 'assimilator 4)
+                    #:open-slots (hasheq 'warp-gate 6 'robotics-facility 1 'worker 48)
+                    #:units (hasheq 'probe 48 'stalker 10 'zealot 6 'immortal 3 'archon 2)
+                    #:researched-upgrades '(warp-gate-research blink charge)
+                    #:owm owm-pvp-gw-imm)))
+  (define mix-w49-2b1 (macro-step-output-comp-mix out-w49-2b1))
+  (check-true (and (>= (+ (hash-ref mix-w49-2b1 'colossus 0.0)
+                          (hash-ref mix-w49-2b1 'disruptor 0.0))
+                       0.14)
+                   (or (orders-have-sym? (macro-step-output-orders out-w49-2b1) 'robotics-bay)
+                       (reservations-have-sym? (macro-step-output-reservations out-w49-2b1) 'robotics-bay)))
+              "w49-open2b1: PvP midgame past 5:30 vs >=14 sup Protoss ground with Robo ready promotes RoboticsBay")
+
+  ;; 2b2. With RoboticsBay ready + open RoboticsFacility in PvP midgame, commits Colossus or Disruptor!
+  (define st-w49-2b2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w49-2b2 #t)
+  (define out-w49-2b2
+    (step-macro-engine!
+     st-w49-2b2
+     (mk-step-input #:frame 10000 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 520 #:gas 340 #:supply-used 110 #:supply-cap 150
+                    #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'warp-gate 6 'gateway 6 'cybernetics-core 1
+                                          'robotics-facility 2 'robotics-bay 1 'twilight-council 1 'assimilator 6)
+                    #:open-slots (hasheq 'warp-gate 6 'robotics-facility 2 'worker 52)
+                    #:units (hasheq 'probe 52 'stalker 12 'zealot 8 'immortal 4)
+                    #:researched-upgrades '(warp-gate-research blink charge)
+                    #:owm owm-pvp-gw-imm)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w49-2b2) 'colossus)
+                  (orders-have-sym? (macro-step-output-orders out-w49-2b2) 'disruptor))
+              "w49-open2b2: Ready RoboticsBay in midgame PvP commits Colossus or Disruptor splash")
+
+  ;; (w49-open4) Eliminate Late-Game sav=ghost Bank-Float Deadlock (#5185023):
+  ;; 4a. Terran with 962M/80G + ready GhostAcademy + 0 open BarracksTechLab slots NEVER locks sav=ghost
+  ;;     and immediately spends mineral bank on Bio/Tanks/Vikings!
+  (define owm-tvz-lurk-muta
+    (mk-owm-summary #:frame 18500 #:enemy-race 'Zerg #:confirmed-bases 6 #:req-aa? #t #:req-det? #t
+                    #:believed-army-sup 92 #:believed-army-val 6800
+                    #:known-units (hasheq 'lurker-mp-burrowed 6 'mutalisk 12 'roach 10 'zergling 24)
+                    #:known-bldgs (hasheq 'hatchery 5 'hive 1 'spire 1 'lurker-den 1)))
+  (define st-w49-4a (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w49-4a #t)
+  (define out-w49-4a
+    (step-macro-engine!
+     st-w49-4a
+     (mk-step-input #:frame 18500 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 962 #:gas 80 #:supply-used 136 #:supply-cap 180
+                    #:mineral-harvesters 48 #:gas-harvesters 15
+                    #:ready-bldgs (hasheq 'orbital-command 4 'planetary-fortress 1 'supply-depot 16
+                                          'barracks 6 'barracks-reactor 5 'barracks-techlab 1
+                                          'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                          'ghost-academy 1 'engineering-bay 2 'armory 1 'refinery 8)
+                    #:open-slots (hasheq 'barracks-reactor 10 'barracks-techlab 0 'factory-techlab 2
+                                         'starport-reactor 4 'worker 63)
+                    #:units (hasheq 'scv 63 'marine 26 'marauder 8 'siege-tank 4 'medivac 4 'viking-fighter 4 'ghost 2)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                            terran-infantry-weapons-1 terran-infantry-armor-1)
+                    #:owm owm-tvz-lurk-muta)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w49-4a) 'ghost)
+               "w49-open4a1: 0 open BarracksTechLab slots NEVER locks sav=ghost escrow")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w49-4a) 'marine)
+                  (orders-have-sym? (macro-step-output-orders out-w49-4a) 'viking-fighter)
+                  (orders-have-sym? (macro-step-output-orders out-w49-4a) 'siege-tank))
+              "w49-open4a2: 962M/80G with 0 open RaxTechLab immediately spends minerals on Bio/Vikings/Tanks")
+
+  ;; 4b. Terran with 962M/80G + 1 open BarracksTechLab (waiting on gas < 125G while floating >= 500M)
+  ;;     NEVER deadlocks sav=ghost and keeps spending 962M on Bio/Tanks/Vikings/Marauders!
+  (define st-w49-4b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w49-4b #t)
+  (define out-w49-4b
+    (step-macro-engine!
+     st-w49-4b
+     (mk-step-input #:frame 18500 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 962 #:gas 80 #:supply-used 136 #:supply-cap 180
+                    #:mineral-harvesters 48 #:gas-harvesters 15
+                    #:ready-bldgs (hasheq 'orbital-command 4 'planetary-fortress 1 'supply-depot 16
+                                          'barracks 6 'barracks-reactor 5 'barracks-techlab 1
+                                          'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                          'ghost-academy 1 'engineering-bay 2 'armory 1 'refinery 8)
+                    #:open-slots (hasheq 'barracks-reactor 10 'barracks-techlab 1 'factory-techlab 2
+                                         'starport-reactor 4 'worker 63)
+                    #:units (hasheq 'scv 63 'marine 26 'marauder 8 'siege-tank 4 'medivac 4 'viking-fighter 4 'ghost 2)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                            terran-infantry-weapons-1 terran-infantry-armor-1)
+                    #:owm owm-tvz-lurk-muta)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w49-4b) 'ghost)
+               "w49-open4b1: High 962M mineral bank waiting on Ghost gas (<125G) NEVER locks sav=ghost")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w49-4b) 'marine)
+                  (orders-have-sym? (macro-step-output-orders out-w49-4b) 'marauder)
+                  (orders-have-sym? (macro-step-output-orders out-w49-4b) 'viking-fighter))
+              "w49-open4b2: High 962M mineral bank continues training Bio/Vikings instead of freezing on sav=ghost")
+
+  ;; 4c. Ghost target share scales smoothly to HV spellcaster/armored-bio-psionic threat supply
+  ;;     (near-zero vs pure Roach/Ling/Queen-4; active complement vs Lurker/Ultra/Viper/Infestor)
+  (define inp-w49-4c-base
+    (mk-step-input #:frame 16000 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 450 #:gas 350 #:supply-used 130 #:supply-cap 180
+                   #:mineral-harvesters 46 #:gas-harvesters 15
+                   #:ready-bldgs (hasheq 'orbital-command 4 'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                         'ghost-academy 1 'engineering-bay 2 'armory 1 'refinery 8)
+                   #:units (hasheq 'scv 61 'marine 24 'marauder 8 'siege-tank 6 'medivac 4 'ghost 0)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells)))
+  (define ed-no-hv (hasheq 'roach 10.0 'zergling 20.0 'queen 4.0 'mutalisk 8.0))
+  (define ed-heavy-hv (hasheq 'lurker 6.0 'ultralisk 3.0 'viper 2.0 'infestor 2.0 'zergling 16.0))
+  (define sc-no-hv (score-candidate-combat-units inp-w49-4c-base ed-no-hv))
+  (define sc-heavy-hv (score-candidate-combat-units inp-w49-4c-base ed-heavy-hv))
+  (check-true (> (hash-ref sc-heavy-hv 'ghost 0.0) (* 3.0 (hash-ref sc-no-hv 'ghost 0.001)))
+              "w49-open4c: Ghost score scales smoothly >3x higher vs Lurker/Ultra/Viper/Infestor than vs Roach/Ling/Muta"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

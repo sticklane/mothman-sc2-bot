@@ -748,9 +748,10 @@
      nat-safe?))
 
   (define worker-rush?
-    (or (and ts (threat-summary-worker-rush? ts))
-        (and sum (opponent-world-summary-early-worker-rush-active? sum))
-        (and (hash? anchors) (eq? (hash-ref anchors 'worker-rush-latched? #f) #t))))
+    (and (bo-early-worker-rush-gate-ok? frame fp sum sig anchors)
+         (or (and ts (threat-summary-worker-rush? ts))
+             (and sum (opponent-world-summary-early-worker-rush-active? sum))
+             (and (hash? anchors) (eq? (hash-ref anchors 'worker-rush-latched? #f) #t)))))
   (define conf-enemy-bases
     (max 1
          (owm-control-signals-confirmed-bases sig)
@@ -994,7 +995,62 @@
 
 (define BO-WR-POSTURE-LATCH-MAX-TRIG-FR 2464) ; pro-data: <= 110.0s (2464f) early worker-rush trigger window
 (define BO-WR-POSTURE-LATCH-HOLD-FRAMES  336) ; pro-data: >= 15.0s (336f) defend-worker-rush anti-flicker hold
+(define BO-WORKER-RUSH-MAX-FRAME        4704) ; pro-data: < 3:30 (4704f) early-game worker-rush hard horizon
+(define BO-WORKER-RUSH-MAX-COMBAT-SUP    4.0) ; pro-data: <= 4.0 enemy combat army supply pure worker-rush gate
+(define BO-WORKER-RUSH-FORT-EXCLUSION-SQ 900.0) ; physics: 30.0t^2 forward PF/Bunker/Tank exclusion radius
 (define BO-ST-WR-LATCH-UNTIL-HT (make-weak-hasheq))
+
+(define (bo-all-own-th-pts fp [anchors-xy #f])
+  (define ths (if (frame-perception? fp) (frame-perception-ally-ths fp) '()))
+  (define pts
+    (for/list ([th (in-list ths)]
+               #:when (and (hash? th)
+                           (real? (hash-ref th 'x #f))
+                           (real? (hash-ref th 'y #f))))
+      (cons (exact->inexact (hash-ref th 'x 0.0))
+            (exact->inexact (hash-ref th 'y 0.0)))))
+  (if (pair? pts)
+      pts
+      (resolve-inner-home-th-pts fp anchors-xy)))
+
+(define (bo-enemy-fortification-within-30t-of-bases? fp [anchors-xy #f])
+  (and (frame-perception? fp)
+       (let ([th-pts (bo-all-own-th-pts fp anchors-xy)])
+         (and (pair? th-pts)
+              (let* ([grid (frame-perception-enemy-all-grid fp)]
+                     [entries (spatial-grid-entries grid)]
+                     [n (spatial-grid-count grid)])
+                (for/or ([i (in-range n)])
+                  (define e (vector-ref entries i))
+                  (and (memq (fp-entry-sym e) '(planetary-fortress bunker siege-tank siege-tank-sieged))
+                       (let ([ex (fp-entry-x e)]
+                             [ey (fp-entry-y e)])
+                         (for/or ([pt (in-list th-pts)])
+                           (<= (+ (sqr (- ex (car pt))) (sqr (- ey (cdr pt))))
+                               BO-WORKER-RUSH-FORT-EXCLUSION-SQ))))))))))
+
+(define (bo-enemy-combat-army-supply fp sum sig)
+  (define vis-sup
+    (if (frame-perception? fp)
+        (let* ([grid (frame-perception-enemy-all-grid fp)]
+               [entries (spatial-grid-entries grid)]
+               [n (spatial-grid-count grid)])
+          (for/sum ([i (in-range n)])
+            (define e (vector-ref entries i))
+            (if (fp-entry-combat? e)
+                (exact->inexact (fp-entry-sup e))
+                0.0)))
+        0.0))
+  (define owm-sup
+    (exact->inexact
+     (max (if sig (owm-control-signals-believed-army-supply sig) 0)
+          (if sum (opponent-world-summary-believed-total-army-supply sum) 0))))
+  (max vis-sup owm-sup))
+
+(define (bo-early-worker-rush-gate-ok? frame fp sum sig [anchors-xy #f])
+  (and (< frame BO-WORKER-RUSH-MAX-FRAME)
+       (<= (bo-enemy-combat-army-supply fp sum sig) BO-WORKER-RUSH-MAX-COMBAT-SUP)
+       (not (bo-enemy-fortification-within-30t-of-bases? fp anchors-xy))))
 
 (define (resolve-cheese-followup-pb cheese-pb race enemy-race)
   (define cm (and (bo-playbook? cheese-pb) (bo-playbook-cheese-meta cheese-pb)))
@@ -1090,22 +1146,33 @@
   (define owm (macro-step-input-owm input))
   (define sum (resolve-owm-summary owm))
   (define sig (owm-build-control-signals owm))
+  (define anchors-wr-gate (macro-step-input-anchors-xy input))
+  (define wr-early-gate-ok?
+    (bo-early-worker-rush-gate-ok? frame fp sum sig anchors-wr-gate))
   (define prev-wr-until (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1))
-  (when (and (> prev-wr-until 0) (< frame (- prev-wr-until BO-WR-POSTURE-LATCH-HOLD-FRAMES)))
+  (when (or (not wr-early-gate-ok?)
+            (and (> prev-wr-until 0) (< frame (- prev-wr-until BO-WR-POSTURE-LATCH-HOLD-FRAMES))))
     (hash-remove! BO-ST-WR-LATCH-UNTIL-HT st))
-  (when (and (<= frame BO-WR-POSTURE-LATCH-MAX-TRIG-FR)
+  (when (and wr-early-gate-ok?
+             (<= frame BO-WR-POSTURE-LATCH-MAX-TRIG-FR)
              (bo-scout-signals-enemy-worker-rush? raw-scouts))
     (hash-set! BO-ST-WR-LATCH-UNTIL-HT st
                (max (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1)
                     (+ frame BO-WR-POSTURE-LATCH-HOLD-FRAMES))))
   (define raw-air-cloak? (bo-scout-enemy-air-or-cloak-tech? raw-scouts))
   (define scouts
-    (if (and (not (bo-scout-signals-enemy-worker-rush? raw-scouts))
-             (<= frame (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1)))
-        (register-bo-scout-air-or-cloak-tech!
-         (struct-copy bo-scout-signals raw-scouts [enemy-worker-rush? #t])
-         raw-air-cloak?)
-        raw-scouts))
+    (cond
+      [(and (not wr-early-gate-ok?) (bo-scout-signals-enemy-worker-rush? raw-scouts))
+       (register-bo-scout-air-or-cloak-tech!
+        (struct-copy bo-scout-signals raw-scouts [enemy-worker-rush? #f])
+        raw-air-cloak?)]
+      [(and wr-early-gate-ok?
+            (not (bo-scout-signals-enemy-worker-rush? raw-scouts))
+            (<= frame (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1)))
+       (register-bo-scout-air-or-cloak-tech!
+        (struct-copy bo-scout-signals raw-scouts [enemy-worker-rush? #t])
+        raw-air-cloak?)]
+      [else raw-scouts]))
 
   ;; 1. Initialize per-match playbook + Law E immediate cheese-override release & deflection graduation
   (define cur-active-pb (macro-engine-state-active-playbook st))
@@ -1532,10 +1599,15 @@
          (<= est-eb 1) ; physics: <= 1 confirmed enemy base
          (or (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
              (>= bel-eprod 3)))) ; pro-data: >= 3 1-base enemy production facilities before 3:20 = all-in rush
+  (define raw-front-forced-posture
+    (let ([p (bo-front-result-forced-posture raw-front)])
+      (if (and (eq? p 'defend-worker-rush) (not wr-early-gate-ok?))
+          #f
+          p)))
   (define eff-forced-posture
-    (or (bo-front-result-forced-posture raw-front)
+    (or raw-front-forced-posture
         (cond
-          [(bo-scout-signals-enemy-worker-rush? scouts) 'defend-worker-rush]
+          [(and wr-early-gate-ok? (bo-scout-signals-enemy-worker-rush? scouts)) 'defend-worker-rush]
           [(or (bo-scout-signals-enemy-cannon-rush? scouts)
                (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500)) ; pro-data: <= 3:20 early pool defense
                protoss-early-proxy-or-3rax-rush?

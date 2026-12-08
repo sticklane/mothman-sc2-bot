@@ -110,8 +110,11 @@
 (define FP-HOME-ECON-MIN-WORKERS 3) ; sc2-constant: >= 3 nearby workers distinguishes live econ from anchor TH
 (define FP-PERIM-14-SQ 196.0) ; physics: 14.0t^2 immediate base-perimeter defense radius
 (define FP-PERIM-26-SQ 676.0) ; physics: 26.0t^2 natural/inner-base defense radius
+(define FP-PERIM-30-SQ 900.0) ; physics: 30.0t^2 forward fortification and local combat exclusion radius
 (define FP-PERIM-38-SQ 1444.0) ; physics: 38.0t^2 outer own-territory defense perimeter
 (define FP-PERIM-40-SQ 1600.0) ; physics: 40.0t^2 early-warning home threat radius
+(define FP-WORKER-RUSH-MAX-FRAME 4704) ; pro-data: <3:30 (4704f) early-game worker-rush horizon
+(define FP-WORKER-RUSH-MAX-ENEMY-COMBAT-SUP 4.0) ; pro-data: <=4.0 local enemy combat supply pure worker-rush gate
 (define FP-SOFTEST-BASE-DEF-RADIUS 14.0) ; physics: local defender scan radius around enemy TownHall
 (define FP-MINERAL-LINE-RADIUS-SQ 144.0) ; physics: 12.0t^2 LotV mineral/geyser radius around TownHall
 (define FP-WORKER-MINING-RADIUS-SQ 169.0) ; physics: 13.0t^2 active mineral-worker radius around TownHall
@@ -1410,6 +1413,8 @@
   (define worker-near-14? #f)
   (define worker-within-38-rev '())
   (define worker-min-th-d2 +inf.0)
+  (define enemy-combat-sup-near-30 0.0)
+  (define enemy-fort-near-30? #f)
 
   ;; ---------------------------------------------------------------------------
   ;; Pass 1c: Enemy Units (single linear pass + home-perimeter + threat summary)
@@ -1508,6 +1513,10 @@
                         (loop-d (fx+ i 1) (if (fl< d2 m) d2 m))))))
               (when (fl< best-d2 min-th-d2)
                 (set! min-th-d2 best-d2))
+              (when (and (not hall?) (fl<= best-d2 FP-PERIM-30-SQ))
+                (set! enemy-combat-sup-near-30 (fl+ enemy-combat-sup-near-30 sup))
+                (when (memq sym '(siege-tank siege-tank-sieged))
+                  (set! enemy-fort-near-30? #t)))
               (when (fl<= best-d2 FP-PERIM-40-SQ)
                 (set! near-40? #t)
                 (when (fl<= best-d2 FP-PERIM-38-SQ)
@@ -1518,19 +1527,6 @@
                     (when (fl<= best-d2 FP-PERIM-14-SQ)
                       (set! near-14? #t)))))))))
       (loop-eu (cdr us))))
-
-  ;; Worker-rush TH perimeter promotion: include enemy workers in TH perimeter threat flags
-  ;; and `enemies-within-38-of-th` whenever >= 5 enemy workers invade within 26.0t of any own TH
-  ;; (15-Probe/SCV/Drone rush), while ignoring 1-4 scouting workers.
-  (when (fx>= worker-near-26-cnt 5) ; pro-data: >= 5 enemy workers within 26t = worker rush
-    (set! near-40? #t)
-    (set! near-38? #t)
-    (set! near-26? #t)
-    (when worker-near-14?
-      (set! near-14? #t))
-    (when (fl< worker-min-th-d2 min-th-d2)
-      (set! min-th-d2 worker-min-th-d2))
-    (set! within-38-rev (append worker-within-38-rev within-38-rev)))
 
   ;; ---------------------------------------------------------------------------
   ;; Pass 1d: Enemy Buildings (single linear pass + proxy/tech threat summary)
@@ -1576,6 +1572,20 @@
             (set! ts-enemy-aa-cnt (fx+ ts-enemy-aa-cnt 1)))
           (when (fx> (fxand fl FLAG-DROP-THREAT) 0)
             (set! ts-drop-cnt (fx+ ts-drop-cnt 1)))
+          ;; Forward enemy Planetary Fortress or Bunker within 30.0t of own TownHalls
+          ;; (checked outside FLAG-TH exclusion so Planetary Fortress is always caught).
+          (when (and has-xy? (fx> th-xy-cnt 0) (not enemy-fort-near-30?)
+                     (memq sym '(planetary-fortress bunker)))
+            (define f-best-d2
+              (let loop-fd ([i 0] [m +inf.0])
+                (if (fx= i th-xy-cnt)
+                    m
+                    (let* ([dx (fl- x (flvector-ref th-xs i))]
+                           [dy (fl- y (flvector-ref th-ys i))]
+                           [d2 (fl+ (fl* dx dx) (fl* dy dy))])
+                      (loop-fd (fx+ i 1) (if (fl< d2 m) d2 m))))))
+            (when (fl<= f-best-d2 FP-PERIM-30-SQ)
+              (set! enemy-fort-near-30? #t)))
           ;; Proxy building near own TH (<= 38.0t) & Nydus home-perimeter threat check
           (when (and has-xy? (fx> th-xy-cnt 0)
                      (fx= (fxand fl (fxior FLAG-TH FLAG-GAS-BLDG)) 0))
@@ -1603,6 +1613,26 @@
                     (when (fl<= b-best-d2 FP-PERIM-14-SQ)
                       (set! near-14? #t)))))))))
       (loop-eb (cdr bs))))
+
+  ;; Early-game worker-rush TH perimeter promotion (W49-OPEN-1):
+  ;; Hard-gated to < 3:30 (4704f), <= 4.0 local enemy combat supply, and zero forward
+  ;; Planetary Fortress / Bunker / Siege Tank within 30.0t of own TownHalls so midgame
+  ;; repairing SCVs at a proxy PF (#5186380) or late-game expansion Probes (#5187140)
+  ;; never trigger early-game worker-rush defense.
+  (define worker-rush-active?
+    (and (fx< fr FP-WORKER-RUSH-MAX-FRAME)
+         (fx>= worker-near-26-cnt 5) ; pro-data: >= 5 enemy workers within 26t = early worker rush
+         (fl<= enemy-combat-sup-near-30 FP-WORKER-RUSH-MAX-ENEMY-COMBAT-SUP)
+         (not enemy-fort-near-30?)))
+  (when worker-rush-active?
+    (set! near-40? #t)
+    (set! near-38? #t)
+    (set! near-26? #t)
+    (when worker-near-14?
+      (set! near-14? #t))
+    (when (fl< worker-min-th-d2 min-th-d2)
+      (set! min-th-d2 worker-min-th-d2))
+    (set! within-38-rev (append worker-within-38-rev within-38-rev)))
 
   ;; Finalize grids & lists
   (define ally-ground-grid (finalize-grid ally-ground-cells ally-ground-rev))
@@ -1687,7 +1717,7 @@
      ts-siege-cnt
      (fx> ts-siege-cnt 0)
      worker-near-26-cnt
-     (fx>= worker-near-26-cnt 5)
+     worker-rush-active?
      ts-drop-cnt
      (fx> ts-drop-cnt 0)
      ts-proxy-bldg-cnt

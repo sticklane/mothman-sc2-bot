@@ -1721,11 +1721,12 @@
                    (memq sid '(main-army home-defense))
                    (memq st '(commit stage regroup))
                    (pair? all-sq-tags)))
-         ;; W43-P0-2: Bypass 6.8t slow SiegeTank/Thor convoy leash when enemy army <6.0 & ally army >=40.0 in zero-army endgame cleanup!
+         ;; W43-P0-2 & W49-OPEN-3: Bypass 6.8t slow SiegeTank/Thor convoy leash during zero-army endgame cleanup or active winning endgame sweep!
          (and (eq? sid 'main-army)
-              (eq? (if (hash? nav-meta) (hash-ref nav-meta 'zero-army-endgame-cleanup? #t) #t) #t)
-              (fl< eff-bel-enemy-sup 6.0) ; pro-data: <6.0 believed enemy army supply zero-army sweep threshold
-              (fl>= eff-ally-sup 40.0)))  ; pro-data: >=40.0 allied army supply fast building sweep threshold
+              (or (eq? (and (hash? nav-meta) (hash-ref nav-meta 'winning-endgame-sweep-active? #f)) #t)
+                  (and (eq? (if (hash? nav-meta) (hash-ref nav-meta 'zero-army-endgame-cleanup? #t) #t) #t)
+                       (fl< eff-bel-enemy-sup 6.0) ; pro-data: <6.0 believed enemy army supply zero-army sweep threshold
+                       (fl>= eff-ally-sup 40.0))))) ; pro-data: >=40.0 allied army supply fast building sweep threshold
      #f]
      [else
       (define heavy-anchors '())
@@ -2183,25 +2184,48 @@
             eff-cadence))
      '()]
     [shift-q-rec
-     (define next-pt (car (vector-ref shift-q-rec 0)))
+     (define next-item (car (vector-ref shift-q-rec 0)))
      (define rest-pts (cdr (vector-ref shift-q-rec 0)))
      (if (pair? rest-pts)
          (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq (vector rest-pts frame))
          (hash-remove! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq))
-     (define qwx (quantize-minimap (car next-pt)))
-     (define qwy (quantize-minimap (cdr next-pt)))
-     (define qb (tactical-command-batch sid 'control-group #f 'batch-move 'move tags 0 qwx qwy #t)) ; pro-data: queue? = #t shift-queued waypoint
+     (define next-is-atk? (and (vector? next-item) (eq? (vector-ref next-item 2) 'batch-attack-pos)))
+     (define qwx (quantize-minimap (if (vector? next-item) (vector-ref next-item 0) (car next-item))))
+     (define qwy (quantize-minimap (if (vector? next-item) (vector-ref next-item 1) (cdr next-item))))
+     (define qb (tactical-command-batch sid 'control-group #f
+                                        (if next-is-atk? 'batch-attack-pos 'batch-move)
+                                        (if next-is-atk? 'attack 'move)
+                                        tags 0 qwx qwy #t)) ; pro-data: queue? = #t shift-queued waypoint
      (set-squad-record-last-offscreen-frame! sq frame)
      (list qb)]
     [else
+     (define harass-flank-wp
+       (and (eq? sid 'harass-prong-a)
+            (eq? st 'commit)
+            (not recon-flee-pt)
+            (hash? nav-meta)
+            (let ([fwp (hash-ref nav-meta 'harass-flank-wp #f)])
+              (and (pair? fwp) (real? (car fwp)) (real? (cdr fwp))
+                   (let* ([scx0 (squad-view-centroid-x sv)]
+                          [scy0 (squad-view-centroid-y sv)]
+                          [ox0 (squad-record-objective-x sq)]
+                          [oy0 (squad-record-objective-y sq)]
+                          [fx0 (to-fl (car fwp) ox0)]
+                          [fy0 (to-fl (cdr fwp) oy0)])
+                     (and (fl> (dist2d scx0 scy0 ox0 oy0) 28.0) ; physics: >28.0t from outer base routes via outer-flank waypoint
+                          (fl> (dist2d scx0 scy0 fx0 fy0) 12.0) ; physics: >12.0t before passing flank waypoint
+                          (not (and fp (fp-active-enemy-combat-within? fp scx0 scy0 18.0))) ; physics: 18.0t combat guard
+                          (cons fx0 fy0)))))))
      (define base-raw-tx
        (cond
          [recon-flee-pt (car recon-flee-pt)]
+         [harass-flank-wp (car harass-flank-wp)]
          [(eq? st 'commit) (squad-record-objective-x sq)]
          [else (squad-record-anchor-x sq)]))
      (define base-raw-ty
        (cond
          [recon-flee-pt (cdr recon-flee-pt)]
+         [harass-flank-wp (cdr harass-flank-wp)]
          [(eq? st 'commit) (squad-record-objective-y sq)]
          [else (squad-record-anchor-y sq)]))
      (define pace-goal-x
@@ -2311,14 +2335,26 @@
            reinforce-holds-sub75-ht?
            urgent-retreat-off?
            home-def-muster-move-only?
+           (and harass-flank-wp #t)
            (and (eq? sid 'reinforce-staging) (< (length tags) 4)) ; pro-data: <4-tag high-supply reinforce dispatches via Move
            (and convoy-pace-off (vector-ref convoy-pace-off 4) (not home-def-enemy-22t?))
            (eq? sid 'recon-scout)
            (and choke-door-tag (= (length tags) 1) (= (car tags) choke-door-tag)
                 (not home-def-enemy-22t?))))
+     (define winning-sweep-off-active?
+       (and (eq? st 'commit)
+            (memq sid '(main-army harass-prong-a harass-prong-b))
+            (hash? nav-meta)
+            (eq? (hash-ref nav-meta 'winning-endgame-sweep-active? #f) #t)))
      (define idle-or-passive-in-commit?
        (and fp
-            (or (and (or (eq? st 'commit) home-def-enemy-22t?)
+            (or (and winning-sweep-off-active?
+                     (for/or ([t (in-list tags)])
+                       (define u0 (fp-ally-unit-by-tag fp t))
+                       (and u0
+                            (not (immobile-rooted-siege-unit? u0))
+                            (not (unit-busy-in-fp? fp t)))))
+                (and (or (eq? st 'commit) home-def-enemy-22t?)
                      (>= (for/sum ([t (in-list tags)])
                            (define u0 (fp-ally-unit-by-tag fp t))
                            (if (or (not (unit-busy-in-fp? fp t))
@@ -2413,24 +2449,32 @@
                       (not recon-flee-pt)
                       (not urgent-retreat-off?)
                       (hash? nav-meta))
-             (define raw-wpts
-               (if (eq? sid 'recon-scout)
-                   (hash-ref nav-meta 'recon-ring-pts '())
-                   (hash-ref nav-meta 'harass-alt-pts '())))
-             (define follow-ups
-               (let loop-q ([cands (if (list? raw-wpts) raw-wpts '())] [acc '()])
-                 (cond
-                   [(or (null? cands) (>= (length acc) 2)) (reverse acc)] ; pro-data: 2..3 total waypoint shift-queue path
-                   [else
-                    (define cp (car cands))
-                    (if (and (pair? cp) (real? (car cp)) (real? (cdr cp))
-                             (fl> (dist2d (to-fl (car cp) qx) (to-fl (cdr cp) qy) qx qy) 6.0) ; physics: >6.0t distinct waypoint
-                             (for/and ([ap (in-list acc)])
-                               (fl> (dist2d (to-fl (car cp) qx) (to-fl (cdr cp) qy) (car ap) (cdr ap)) 6.0)))
-                        (loop-q (cdr cands) (cons (cons (to-fl (car cp) qx) (to-fl (cdr cp) qy)) acc))
-                        (loop-q (cdr cands) acc))])))
-             (when (pair? follow-ups)
-               (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq (vector follow-ups frame))))
+             (cond
+               [(and (eq? sid 'harass-prong-a) harass-flank-wp)
+                (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq
+                           (vector (list (vector (squad-record-objective-x sq)
+                                                 (squad-record-objective-y sq)
+                                                 'batch-attack-pos))
+                                   frame))]
+               [else
+                (define raw-wpts
+                  (if (eq? sid 'recon-scout)
+                      (hash-ref nav-meta 'recon-ring-pts '())
+                      (hash-ref nav-meta 'harass-alt-pts '())))
+                (define follow-ups
+                  (let loop-q ([cands (if (list? raw-wpts) raw-wpts '())] [acc '()])
+                    (cond
+                      [(or (null? cands) (>= (length acc) 2)) (reverse acc)] ; pro-data: 2..3 total waypoint shift-queue path
+                      [else
+                       (define cp (car cands))
+                       (if (and (pair? cp) (real? (car cp)) (real? (cdr cp))
+                                (fl> (dist2d (to-fl (car cp) qx) (to-fl (cdr cp) qy) qx qy) 6.0) ; physics: >6.0t distinct waypoint
+                                (for/and ([ap (in-list acc)])
+                                  (fl> (dist2d (to-fl (car cp) qx) (to-fl (cdr cp) qy) (car ap) (cdr ap)) 6.0)))
+                           (loop-q (cdr cands) (cons (cons (to-fl (car cp) qx) (to-fl (cdr cp) qy)) acc))
+                           (loop-q (cdr cands) acc))])))
+                (when (pair? follow-ups)
+                  (hash-set! SQUAD-SHIFT-QUEUE-ROUTE-TABLE sq (vector follow-ups frame)))]))
            (define escort-b
              (and (eq? kind 'batch-attack-pos)
                   (pair? caster-off-tags)
@@ -3231,13 +3275,17 @@
                (cond
                  [(not in-tank-rng?) (values deep fb any-uns?)]
                  [else
+                  (define is-melee-e? (melee-enemy-entry? ee))
+                  (define tank-ff-scan-r (if is-melee-e? 2.65 1.65)) ; physics: 2.65t lead guard for charging melee vs 1.65t Tank blast radius
                   (define-values (f-cnt f-bio-cnt f-sup)
                     (for/fold ([fc 0] [fbc 0] [fs 0.0])
-                              ([ae (in-list (fp-grid-query-radius ag-tank ex0 ey0 1.65 #:include-bldgs? #f))]) ; physics: 1.65t >= 1.6t Tank blast guard
+                              ([ae (in-list (fp-grid-query-radius ag-tank ex0 ey0 tank-ff-scan-r #:include-bldgs? #f))])
                       (define as (fp-entry-sym ae))
-                      (values (+ fc 1)
+                      (define da (dist2d ex0 ey0 (fp-entry-x ae) (fp-entry-y ae)))
+                      (define in-blast? (fl<= da 1.65)) ; physics: 1.65t >= 1.6t Siege Tank splash radius
+                      (values (if in-blast? (+ fc 1) fc)
                               (if (memq as '(marine marauder ghost reaper scv)) (+ fbc 1) fbc)
-                              (fl+ fs (fp-entry-sup ae)))))
+                              (if in-blast? (fl+ fs (fp-entry-sup ae)) fs))))
                   (define e-sup
                     (for/fold ([es 0.0])
                               ([oe (in-list (fp-grid-query-radius eg-tank ex0 ey0 1.65 #:include-bldgs? #t))]) ; physics: 1.65t Tank blast radius
@@ -3245,7 +3293,7 @@
                   (define unsafe-splash?
                     (or (>= f-cnt 2) ; physics: >=2 friendly ground units inside 1.65t blast radius
                         (and (fl> f-sup 0.0) (not (fl< f-sup (fl* 0.45 e-sup)))) ; governor-param: <0.45x friendly/enemy supply splash gate
-                        (and (melee-enemy-entry? ee) (>= f-bio-cnt 1)))) ; physics: never shell melee enemy hugging friendly Bio
+                        (and is-melee-e? (>= f-bio-cnt 1)))) ; physics: never shell charging melee enemy closing on friendly Bio
                   (cond
                     [unsafe-splash? (values deep fb #t)]
                     [(and (= f-cnt 0) deeper-5-13?) (values (cons ee deep) fb any-uns?)]
@@ -5515,5 +5563,63 @@
                                      sub-budget oledger
                                      #:acted-tags global-acted-tags))
     (set! all-batches (append all-batches det-batches)))
+
+  ;; 4. W49-OPEN-3: Guaranteed-progress winning-endgame sweep safety net (#5186446)
+  ;; If orders=0 would otherwise be emitted while enemy-visible==0 and winning-endgame-sweep-active? is #t,
+  ;; issue ONE clean batched batch-attack-pos to the next unvisited sweep waypoint (respecting 45f cadence & FP8!).
+  (when (and (null? all-batches)
+             (hash? nav-meta)
+             (eq? (hash-ref nav-meta 'winning-endgame-sweep-active? #f) #t)
+             (frame-perception? fp))
+    (define eg-ws (frame-perception-enemy-all-grid fp))
+    (define ev-ws (spatial-grid-entries eg-ws))
+    (define any-vis-e-ws?
+      (for/or ([i (in-range (spatial-grid-count eg-ws))])
+        (define ee (vector-ref ev-ws i))
+        (define es (fp-entry-sym ee))
+        (define uh (fp-entry-unit ee))
+        (and (not (hash-ref MICRO-ENDGAME-NOISE-SYMS es #f))
+             (not (entry-is-creep-tumor? ee))
+             (not (and (hash? uh)
+                       (or (eq? (hash-ref uh 'snapshot? #f) #t)
+                           (eqv? (hash-ref uh 'display-type 1) 2))))))) ; physics: 2 = DisplayType.Snapshot
+    (unless any-vis-e-ws?
+      (for ([sv (in-list squad-views)]
+            #:when (and (null? all-batches)
+                        (memq (squad-view-id sv) '(main-army harass-prong-a))
+                        (eq? (squad-view-state sv) 'commit)))
+        (define sid (squad-view-id sv))
+        (define sq (hash-ref (squad-registry-squads reg) sid #f))
+        (when (and sq
+                   (>= (- b-frame (squad-record-last-offscreen-frame sq))
+                       OFFSCREEN-SQUAD-CADENCE-FRAMES))
+          (define sweep-tags
+            (filter (lambda (t)
+                      (define u (fp-ally-unit-by-tag fp t))
+                      (and u
+                           (not (hash-has-key? global-acted-tags t))
+                           (not (mobile-move-excluded-unit? u))
+                           (not (immobile-rooted-siege-unit? u))
+                           (not (unarmed-zerg-caster? u))
+                           (not (eq? (uh-sym u) 'high-templar))))
+                    (squad-view-unit-tags sv)))
+          (when (pair? sweep-tags)
+            (define qx (quantize-minimap (squad-record-objective-x sq)))
+            (define qy (quantize-minimap (squad-record-objective-y sq)))
+            (define moved-wp?
+              (fl>= (dist2d qx qy
+                            (squad-record-last-offscreen-x sq)
+                            (squad-record-last-offscreen-y sq))
+                    OFFSCREEN-MINIMAP-GRID-TILES))
+            (define any-idle?
+              (for/or ([t (in-list sweep-tags)])
+                (not (unit-busy-in-fp? fp t))))
+            (when (or moved-wp? any-idle?)
+              (define sb (tactical-command-batch sid 'control-group #f 'batch-attack-pos 'attack sweep-tags 0 qx qy #f))
+              (unless (batch-redundant-in-ledger? oledger fp sb b-frame)
+                (set-squad-record-last-offscreen-frame! sq b-frame)
+                (set-squad-record-last-offscreen-x! sq qx)
+                (set-squad-record-last-offscreen-y! sq qy)
+                (set! all-batches (list sb)))))))))
 
   all-batches)

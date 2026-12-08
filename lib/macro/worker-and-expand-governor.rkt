@@ -1239,9 +1239,9 @@
          (not active-base-perim-rush-threat?)
          (or (frame-perception? fp)
              (>= ally-army-sup bel-enemy-sup)
-             (>= (resource-ledger-avail-min ledger) 450)) ; physics: verified empty perimeter, army parity, or >= 450M bank
-         (or (>= ally-army-sup 16.0) ; pro-data: >= 16 standing army supply breaks blind defend-rush freeze
-             (and (>= (resource-ledger-avail-min ledger) 450) ; physics: >= 450M bank with saturated bases
+             (>= (resource-ledger-avail-min ledger) 400)) ; physics: verified empty perimeter, army parity, or >= 400M bank
+         (or (>= ally-army-sup (if (>= enemy-est-bases 3) 12.0 16.0)) ; pro-data: >= 12/16 standing army supply breaks blind defend-rush freeze
+             (and (>= (resource-ledger-avail-min ledger) 400) ; physics: >= 400M bank with saturated bases
                   (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))))
   (define rush-scope-inner-or-midgame?
     (or (<= r-bases 3) ; pro-data: <= 3 bases early/midgame rush defense window
@@ -1451,13 +1451,15 @@
     (and (eq? race 'Terran)
          (= t-bases 2)
          (= pend-bases 0)
-         (>= frame 7392) ; pro-data: >= 5:30 (7392f) unbreached Terran 3rd CC timing window
+         (or (>= frame 7392) ; pro-data: >= 5:30 (7392f) universal unbreached Terran 3rd CC timing window
+             (and (>= frame 6720) ; pro-data: >= 5:00 (6720f) when opponent is already on >= 3 bases (e.g. TvZ macro)
+                  (>= enemy-est-bases 3)))
          (not active-base-perim-rush-threat?)
          (not (and under-attack? (>= home-val-18 100.0))) ; physics: < 100 inner-18t combat value confirms unbreached bases
          (not enemy-stopped-exp?)
-         (or (and (>= ally-army-sup 16.0) ; pro-data: >= 16 standing army supply holds Terran 2-base ramp
-                  (>= workers 34)) ; pro-data: >= 34 SCVs on 2 bases sustains in-base 3rd CC
-             (and (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 450) ; physics: >= 450M bank with saturated 2 bases
+         (or (and (>= ally-army-sup (if (>= enemy-est-bases 3) 12.0 16.0)) ; pro-data: >= 12..16 standing army supply holds Terran 2-base ramp
+                  (>= workers (if (>= enemy-est-bases 3) 32 34))) ; pro-data: >= 32..34 SCVs on 2 bases sustains 3rd CC
+             (and (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 400) ; physics: >= 400M funded CC with saturated 2 bases
                   (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))
          (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
   (define desired-bases-unclamped0
@@ -1622,28 +1624,45 @@
     (>= b4-fac-drain-sec
         (* 0.75 (+ (resource-ledger-m-rate-sec ledger)
                    (resource-ledger-g-rate-sec ledger))))) ; governor-param: >= 0.75x income-matched facility drain
+  (define owm-enemy-army-p50-we
+    (let ([owm-v (max bel-enemy-val-raw (* 75.0 bel-enemy-sup))]) ; physics: ~75 val/sup believed enemy army
+      (if (>= owm-v 600.0) ; physics: >= 600 believed enemy army confirms non-blind OWM estimate
+          owm-v
+          (max owm-v
+               (* 75.0 (pro-target-army-supply-at enemy-race race frame)))))) ; pro-data: p50 enemy army value prior when OWM is blind
+  (define b4-midgame-army-floor-ok?
+    (or (>= sec 720.0) ; pro-data: >= 12:00 late-game expansions unconstrained by midgame army floor
+        (< t-bases 3) ; pro-data: combat-supply floor applies strictly to 4th+ TownHall (`t-bases >= 3`)
+        (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M bank overflow escape
+        (< tot-rem-min 4000.0) ; physics: < 4000 remaining minerals across existing bases forces replacement expand
+        mined-out-emergency-expand?
+        cap-air-turtle-regime?
+        (>= ally-army-sup 34.0) ; pro-data: >= 34.0 standing combat supply before midgame 4th+ base
+        (and (> owm-enemy-army-p50-we 0.0)
+             (>= ally-val-est (* 0.72 owm-enemy-army-p50-we))))) ; governor-param: >= 0.72x believed enemy army value parity
   (define b4-unlocked?
-    (or mined-out-emergency-expand?
-        (and b4-patches-low? (or (eq? race 'Zerg) b4-fac-gate-ok?))
-        (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)
-        b4-high-bank-5fac-ok?
-        (and econ-lead-consolidating?
-             threat-covered?
-             b4-fac-gate-ok?
-             (>= r-bases 3)
-             (>= workers 42)) ; pro-data: >= 42w with >= 6 net worker lead unlocks 4th base once >= 6 facilities exist
-        (and cap-air-turtle-regime?
-             (or b4-fac-gate-ok?
-                 (and (eq? race 'Terran) (>= t-bases 4) b3-backbone-ok?)) ; pro-data: 4+ base Terran Reactor fleet unlocks 5th+ CC
-             (>= r-bases 3)
-             (or (>= sec 345.0) ; pro-data: >= 5:45 proactive 4th+ base unlock vs passive capital-air turtle
-                 (>= workers 42) ; pro-data: >= 42w 3-base mineral saturation unlocks anti-turtle 4th+ base
-                 bank-surge-due?))
-        (and b4-backbone-ok?
-             b4-drain-ok?
-             (or (eq? race 'Zerg)
-                 (>= sec 365.0) ; pro-data: >= 6:05 P/T 4th Nexus/CC after 6m 3-base standing-army spike
-                 (>= workers 50))))) ; pro-data: >= 50w 3-base saturation unlocks P/T 4th base
+    (and b4-midgame-army-floor-ok?
+         (or mined-out-emergency-expand?
+             (and b4-patches-low? (or (eq? race 'Zerg) b4-fac-gate-ok?))
+             (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)
+             b4-high-bank-5fac-ok?
+             (and econ-lead-consolidating?
+                  threat-covered?
+                  b4-fac-gate-ok?
+                  (>= r-bases 3)
+                  (>= workers 42)) ; pro-data: >= 42w with >= 6 net worker lead unlocks 4th base once >= 6 facilities exist
+             (and cap-air-turtle-regime?
+                  (or b4-fac-gate-ok?
+                      (and (eq? race 'Terran) (>= t-bases 4) b3-backbone-ok?)) ; pro-data: 4+ base Terran Reactor fleet unlocks 5th+ CC
+                  (>= r-bases 3)
+                  (or (>= sec 345.0) ; pro-data: >= 5:45 proactive 4th+ base unlock vs passive capital-air turtle
+                      (>= workers 42) ; pro-data: >= 42w 3-base mineral saturation unlocks anti-turtle 4th+ base
+                      bank-surge-due?))
+             (and b4-backbone-ok?
+                  b4-drain-ok?
+                  (or (eq? race 'Zerg)
+                      (>= sec 365.0) ; pro-data: >= 6:05 P/T 4th Nexus/CC after 6m 3-base standing-army spike
+                      (>= workers 50)))))) ; pro-data: >= 50w 3-base saturation unlocks P/T 4th base
   (define have-prod-slots-b5
     (case race
       [(Terran)  (+ have-combat-facs
@@ -2261,7 +2280,7 @@
                    patch-halving-due?
                    bank-surge-due?
                    (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
-                        (>= (resource-ledger-avail-min ledger) 450)) ; physics: >= 450M funded 3rd CC commits without waiting for 600M
+                        (>= (resource-ledger-avail-min ledger) 400)) ; physics: >= 400M funded 3rd CC commits immediately without spike deadlock
                    (>= (resource-ledger-avail-min ledger)
                        (+ (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym))
                           urgent-combat-spike-min-headroom))))
@@ -2278,20 +2297,21 @@
         (if (and (pair? raw-exp-xy)
                  (real? (car raw-exp-xy))
                  (real? (cdr raw-exp-xy))
-                 (frame-perception? fp)
-                 (fp-grid-ormap-within
-                  (frame-perception-enemy-all-grid fp)
-                  (exact->inexact (car raw-exp-xy))
-                  (exact->inexact (cdr raw-exp-xy))
-                  16.0 ; physics: 16.0t visibly camped expansion pad clears rigid hint to pick alternate safe pad
-                  (lambda (e _d2) (not (fp-entry-true-worker? e)))
-                  #:include-bldgs? #t))
+                 (or (and (eq? race 'Terran) (= t-bases 2) (eq? posture 'defend-rush)) ; pro-data: build in-base 3rd CC under defend-rush
+                     (and (frame-perception? fp)
+                          (fp-grid-ormap-within
+                           (frame-perception-enemy-all-grid fp)
+                           (exact->inexact (car raw-exp-xy))
+                           (exact->inexact (cdr raw-exp-xy))
+                           16.0 ; physics: 16.0t visibly camped expansion pad clears rigid hint to pick alternate safe pad
+                           (lambda (e _d2) (not (fp-entry-true-worker? e)))
+                           #:include-bldgs? #t))))
             #f
             raw-exp-xy))
       (define catchup-mid-escrow?
-        (and catchup-3rd-urgent?
-             (or (>= (macro-step-input-minerals input) 150) ; physics: >= 150M pre-topoff bank holds 32s catchup CC escrow across SCV/Depot commits
-                 (>= (resource-ledger-avail-min ledger) 100)))) ; physics: >= 100M post-topoff bank retains catchup CC escrow
+        (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
+             (or (>= (macro-step-input-minerals input) 150) ; physics: >= 150M pre-topoff bank holds 32s 3rd CC escrow across SCV/Depot commits
+                 (>= (resource-ledger-avail-min ledger) 100)))) ; physics: >= 100M post-topoff bank retains 3rd CC escrow
       (define exp-tier
         (if (or catchup-nat-urgent? catchup-mid-escrow?) 'T0-survival 'T1-core))
       (define exp-req
@@ -2310,11 +2330,39 @@
                           [mined-out-emergency-expand? 'expand-mined-out-recovery]
                           [catchup-nat-urgent?         'expand-catchup-natural]
                           [catchup-3rd-urgent?         'expand-catchup-midgame]
+                          [unbreached-terran-3rd-cc-ok? 'expand-terran-3rd-cc]
                           [patch-halving-due?          'expand-patch-depletion]
                           [bank-surge-due?             'expand-bank-surge]
                           [sat-expand-due?             'expand-saturation]
                           [else                        'expand-pro-curve])))
-      (unless (ledger-try-commit! ledger exp-req)
+      (define committed-exp
+        (or (ledger-try-commit! ledger exp-req)
+            ;; Release competing non-T0-survival mineral reservations once >= 400M is funded
+            ;; for an unbreached Terran 3rd CC or catchup 3rd so 3rd CC commits instead of looping sav=command-center!
+            (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
+                 (>= (resource-ledger-avail-min ledger) exp-cost)
+                 (> (ledger-open-slot-count ledger 'worker) 0)
+                 (not (refusal-active? (resource-ledger-physical-refusals ledger) exp-sym frame))
+                 (pair? (resource-ledger-reservations ledger))
+                 (let ([kept-rs
+                        (filter (lambda (rv)
+                                  (define rreq (ledger-reservation-req rv))
+                                  (or (eq? (ledger-request-tier rreq) 'T0-survival)
+                                      (eq? (ledger-request-reason rreq) 'supply-unblock)))
+                                (resource-ledger-reservations ledger))])
+                   (and (< (length kept-rs) (length (resource-ledger-reservations ledger)))
+                        (let-values ([(_cm _cg rebuilt-rs)
+                                      (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs)])
+                                        (define rq (ledger-reservation-req rv))
+                                        (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
+                                        (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
+                                        (values ncm ncg
+                                                (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
+                                                      acc)))])
+                          (set-resource-ledger-reservations! ledger (reverse rebuilt-rs))
+                          (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))
+                          (ledger-try-commit! ledger exp-req)))))))
+      (unless committed-exp
         (define avail-m (resource-ledger-avail-min ledger))
         (define missing-sec
           (/ (max 0.0 (- (exact->inexact exp-cost) (exact->inexact avail-m)))
@@ -2322,7 +2370,7 @@
         (when (or (<= r-bases 1)
                   mined-out-emergency-expand?
                   patch-halving-due?
-                  (and catchup-mid-escrow? (<= missing-sec 30.0)) ; governor-param: <= 30.0s post-vc-fallback catchup expand save window
+                  (and catchup-mid-escrow? (<= missing-sec 30.0)) ; governor-param: <= 30.0s catchup / unbreached 3rd CC expand save window
                   (and cap-air-turtle-regime? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 5th-7th base vs turtle
                   (<= missing-sec 12.0)) ; governor-param: <= 12.0s bounded midgame expansion save window
           (ledger-reserve! ledger exp-req)))))

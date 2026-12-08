@@ -27,14 +27,17 @@
                   frame-perception-ally-prod-bldgs
                   frame-perception-ally-in-prog-bldgs
                   frame-perception-ally-all-grid
+                  frame-perception-enemy-all-grid
                   frame-perception-enemy-combat-units
                   frame-perception-threat-summary
                   threat-summary?
                   threat-summary-enemy-prod-bldg-cnt
+                  spatial-grid-count
                   fp-grid-for-each-within
                   fp-entry-combat?
                   fp-entry-bldg?
                   fp-entry-val
+                  fp-ally-army-val
                   fp-enemy-count)
          "../opponent-world-model.rkt"
          "../plan/pro-curves.rkt"
@@ -813,6 +816,331 @@
 
   (for/hasheq ([(k v) (in-hash out)]) (values k v)))
 
+(define *antifloat-zero-vis-since-table* (make-weak-hasheq))
+
+(define ZERG-MIDGAME-TECH-BLDG-SYMS
+  '(roach-warren baneling-nest hydralisk-den lurker-den lurker-den-mp infestation-pit spire ultralisk-cavern))
+
+(define AIR-COMBAT-UNIT-SYMS-INF
+  '(mutalisk corruptor brood-lord broodlord viper banshee viking viking-fighter
+    liberator liberator-ag battlecruiser raven phoenix void-ray oracle carrier tempest mothership))
+
+(define AIR-THREAT-TECH-BLDG-SYMS-INF
+  '(spire greater-spire fleet-beacon fusion-core stargate starport-techlab))
+
+(define (rebuild-ledger-reservations! ledger kept-rs)
+  (define-values (_cm _cg rebuilt)
+    (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs)])
+      (define rq (ledger-reservation-req rv))
+      (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
+      (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
+      (values ncm ncg
+              (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
+                    acc))))
+  (set-resource-ledger-reservations! ledger (reverse rebuilt))
+  (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))
+
+(define (refund-ledger-pruned-build! ledger req)
+  (set-resource-ledger-avail-min!
+   ledger
+   (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost req)))
+  (set-resource-ledger-avail-gas!
+   ledger
+   (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost req)))
+  (define slot (ledger-request-producer-slot req))
+  (when (eq? slot 'worker)
+    (define slots (resource-ledger-open-slots ledger))
+    (hash-set! slots 'worker (+ (ht-int slots 'worker 0) (max 1 (ledger-request-count req))))))
+
+(define (compute-midgame-enemy-and-ally-val input fp owm sum sig units ally-sup frame race enemy-race)
+  (define bv (exact->inexact (max (owm-control-signals-believed-army-value sig)
+                                  (if sum (opponent-world-summary-believed-total-army-value sum) 0))))
+  (define bs (exact->inexact (max (owm-control-signals-believed-army-supply sig)
+                                  (if sum (opponent-world-summary-believed-total-army-supply sum) 0))))
+  (define owm-v (max bv (* 75.0 bs))) ; physics: ~75 val/sup believed enemy army
+  (define enemy-p50-val
+    (if (>= owm-v 600.0) ; physics: >= 600 believed enemy army confirms non-blind OWM estimate
+        owm-v
+        (max owm-v (* 75.0 (pro-target-army-supply-at enemy-race race frame))))) ; pro-data: p50 enemy army value prior
+  (define ally-val
+    (if (and (frame-perception? fp) (> (fp-ally-army-val fp) 0.0))
+        (exact->inexact (fp-ally-army-val fp))
+        (let ([uval (for/sum ([(u c) (in-hash units)]
+                              #:when (and (symbol? u) (real? c) (> c 0)))
+                      (* (exact->inexact c) (exact->inexact (sc2-combat-unit-resource-value u))))])
+          (if (> uval 0.0) uval (* 75.0 ally-sup))))) ; physics: ~75 val/sup fallback
+  (values enemy-p50-val ally-val))
+
+(define (enemy-confirmed-air-combat-or-tech? input fp owm sum)
+  (define cal-u (owm-calibrated-unit-counts owm))
+  (define kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define kn-b (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define (en-u s)
+    (max (ht-fl cal-u s 0.0)
+         (ht-fl kn-u s 0.0)
+         (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp s)) 0.0)))
+  (define (en-b s)
+    (max (ht-int kn-b s 0)
+         (if (frame-perception? fp) (fp-enemy-count fp s) 0)))
+  (or (enemy-capital-or-heavy-air-input? input)
+      (for/or ([s (in-list '(mutalisk battlecruiser carrier tempest brood-lord broodlord mothership
+                             void-ray phoenix oracle banshee liberator liberator-ag corruptor))])
+        (>= (en-u s) 1.0)) ; physics: >= 1 confirmed enemy air-combat unit
+      (for/or ([bs (in-list AIR-THREAT-TECH-BLDG-SYMS-INF)])
+        (> (en-b bs) 0))))
+
+(define (zerg-enemy-needs-urgent-spire? input fp owm sum)
+  (define cal-u (owm-calibrated-unit-counts owm))
+  (define kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define kn-b (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define (en-u s)
+    (max (ht-fl cal-u s 0.0)
+         (ht-fl kn-u s 0.0)
+         (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp s)) 0.0)))
+  (define (en-b s)
+    (max (ht-int kn-b s 0)
+         (if (frame-perception? fp) (fp-enemy-count fp s) 0)))
+  (or (enemy-capital-or-heavy-air-input? input)
+      (for/or ([s (in-list '(battlecruiser carrier tempest brood-lord broodlord mothership mutalisk void-ray))])
+        (>= (en-u s) 1.0)) ; physics: >= 1 confirmed capital/mass-air unit unlocks urgent Spire
+      (> (+ (en-b 'spire) (en-b 'greater-spire) (en-b 'fleet-beacon) (en-b 'fusion-core)) 0)
+      (>= (en-b 'stargate) 2))) ; pro-data: >= 2 enemy Stargates unlocks urgent Spire
+
+;; Midgame (4:00-9:00) Tech-Branch Concurrency Throttle for Protoss & Zerg:
+;; Prunes redundant secondary tech builds/reservations from `ledger` when standing combat army
+;; is below parity so midgame resources fund combat units and foundational Gateways instead of
+;; 2 Robos + RoboBay + Stargate on 4 Gates (`#5186614`) or 6 Zerg tech buildings before 7:30 (`#5185910`).
+(define (prune-midgame-tech-bloat! ledger input fp owm sum sig rdy tot units
+                                   race r-bases sec ally-sup ally-val enemy-p50-val
+                                   posture proxy-gw-discount)
+  (define enemy-air-threat? (enemy-confirmed-air-combat-or-tech? input fp owm sum))
+  (cond
+    [(and (eq? race 'Protoss)
+          (>= r-bases 2)
+          (<= r-bases 3) ; pro-data: 2-3 base midgame production foundation window
+          (>= sec 240.0) ; pro-data: >= 4:00 midgame tech-concurrency discipline window
+          (<= sec 540.0) ; pro-data: <= 9:00 midgame tech-concurrency discipline window
+          (not enemy-air-threat?)
+          (or (< ally-sup 42.0) ; pro-data: < 42.0 standing combat supply below parity
+              (and (> enemy-p50-val 0.0)
+                   (< ally-val (* 0.75 enemy-p50-val))))) ; governor-param: < 0.75x enemy army value parity
+     (define eff-gw (max 0 (- (count-equivalent-structures tot 'gateway) proxy-gw-discount)))
+     (define has-robo? (> (count-equivalent-structures tot 'robotics-facility) 0))
+     (define has-rbay? (> (count-equivalent-structures tot 'robotics-bay) 0))
+     (when (and (< eff-gw 6) ; pro-data: enforce >= 6 Gateways foundation before opening 2nd independent tech branch
+                has-robo?)
+       (define (protoss-redundant-tech? req)
+         (define rid (ledger-request-id req))
+         (and (memq (ledger-request-action-kind req) '(build morph-bldg))
+              (or (memq rid '(stargate fleet-beacon))
+                  (and has-rbay? (memq rid '(templar-archive dark-shrine))))))
+       (define rev-orders (reverse (resource-ledger-committed-orders ledger)))
+       (define kept-orders
+         (for/fold ([acc '()]) ([rq (in-list rev-orders)])
+           (cond
+             [(protoss-redundant-tech? rq)
+              (refund-ledger-pruned-build! ledger rq)
+              acc]
+             [else (cons rq acc)])))
+       (set-resource-ledger-committed-orders! ledger kept-orders)
+       (define kept-rs
+         (filter (lambda (rv) (not (protoss-redundant-tech? (ledger-reservation-req rv))))
+                 (resource-ledger-reservations ledger)))
+       (when (< (length kept-rs) (length (resource-ledger-reservations ledger)))
+         (rebuild-ledger-reservations! ledger kept-rs)))]
+
+    [(and (eq? race 'Zerg)
+          (>= sec 240.0) ; pro-data: >= 4:00 midgame tech-concurrency discipline window
+          (<= sec 540.0) ; pro-data: <= 9:00 midgame tech-concurrency discipline window
+          (or (< ally-sup 45.0) ; pro-data: < 45.0 standing combat supply below Zerg midgame parity
+              (and (> enemy-p50-val 0.0)
+                   (< ally-val (* 0.75 enemy-p50-val))))) ; governor-param: < 0.75x enemy army value parity
+     (define urgent-spire? (zerg-enemy-needs-urgent-spire? input fp owm sum))
+     (define urgent-hydra? enemy-air-threat?)
+     (define (zerg-exempt-aa-tech? sym)
+       (or (and (eq? sym 'spire) urgent-spire?)
+           (and (eq? sym 'hydralisk-den) urgent-hydra?)))
+     (define have-rw? (> (count-equivalent-structures tot 'roach-warren) 0))
+     (define have-bn? (> (count-equivalent-structures tot 'baneling-nest) 0))
+     (define have-hd? (> (count-equivalent-structures tot 'hydralisk-den) 0))
+     (define have-ld? (> (count-equivalent-structures tot 'lurker-den) 0))
+     (define have-ip? (> (count-equivalent-structures tot 'infestation-pit) 0))
+     (define existing-zerg-tech-branches
+       (+ (if have-rw? 1 0) (if have-bn? 1 0) (if have-hd? 1 0) (if have-ld? 1 0) (if have-ip? 1 0)))
+     (define fielded-roach-rav
+       (+ (count-equivalent-units units 'roach) (count-equivalent-units units 'ravager)))
+     (define fielded-banes (count-equivalent-units units 'baneling))
+     (define fielded-hydras (count-equivalent-units units 'hydralisk))
+     (define fielded-t2-army
+       (+ fielded-roach-rav fielded-banes fielded-hydras (count-equivalent-units units 'lurker)))
+     (define existing-inprog-zerg-tech
+       (for/sum ([ts (in-list ZERG-MIDGAME-TECH-BLDG-SYMS)])
+         (max 0 (- (count-equivalent-structures tot ts) (count-equivalent-structures rdy ts)))))
+     (define (zerg-tech-keep-rank sym)
+       (case sym
+         [(spire)                   1]
+         [(lurker-den lurker-den-mp) 2]
+         [(hydralisk-den)           3]
+         [(baneling-nest)           4]
+         [(roach-warren)            5]
+         [(infestation-pit)         6]
+         [(ultralisk-cavern)        7]
+         [else                      8]))
+     (define (zerg-redundant-branch? sym)
+       (cond
+         [(zerg-exempt-aa-tech? sym) #f]
+         [(>= sec 450.0) #f] ; pro-data: redundant-branch block applies pre-7:30 (450s); 7:30..9:00 enforces <=1 in-progress tech
+         [(and (memq sym '(infestation-pit ultralisk-cavern))
+               (not (eq? posture 'anti-turtle)))
+          (not enemy-air-threat?)] ; pro-data: no Infestation Pit / Ultra Cavern before 7:30 while below parity & 0 air threat
+         [(memq sym '(lurker-den lurker-den-mp))
+          (or (< fielded-hydras 4) ; pro-data: field >= 4 Hydralisks before adding Lurker Den pre-7:30
+              (and (>= existing-zerg-tech-branches 3) ; pro-data: >= 3 simultaneous tech branches requires >= 6 Hydras
+                   (< fielded-hydras 6)))]
+         [(eq? sym 'baneling-nest)
+          (or (and have-rw? (< fielded-roach-rav 6))
+              (>= existing-zerg-tech-branches 2))] ; pro-data: avoid simultaneous RoachWarren + BanelingNest before 7:30 when army is empty
+         [(eq? sym 'roach-warren)
+          (or (and have-bn? (< fielded-banes 6))
+              (>= existing-zerg-tech-branches 2))] ; pro-data: avoid simultaneous BanelingNest + RoachWarren before 7:30 when army is empty
+         [(eq? sym 'hydralisk-den)
+          (and have-rw?
+               have-bn?
+               (< (+ fielded-roach-rav fielded-banes) 8))] ; pro-data: field existing Roach/Bane army before 3rd tech branch pre-7:30
+         [else #f]))
+     (define (is-non-exempt-ztech-req? rq)
+       (define rid (ledger-request-id rq))
+       (and (memq (ledger-request-action-kind rq) '(build morph-bldg))
+            (memq rid ZERG-MIDGAME-TECH-BLDG-SYMS)
+            (not (zerg-exempt-aa-tech? rid))))
+     (define rev-orders (reverse (resource-ledger-committed-orders ledger)))
+     (define eligible-order-ztechs
+       (filter (lambda (rq)
+                 (and (is-non-exempt-ztech-req? rq)
+                      (not (zerg-redundant-branch? (ledger-request-id rq)))))
+               rev-orders))
+     (define chosen-order-ztech
+       (and (= existing-inprog-zerg-tech 0) ; governor-param: max 1 in-progress Zerg tech structure during 4:00-9:00 below parity
+            (pair? eligible-order-ztechs)
+            (car (sort eligible-order-ztechs < #:key (lambda (rq) (zerg-tech-keep-rank (ledger-request-id rq)))))))
+     (define kept-orders
+       (for/fold ([acc '()]) ([rq (in-list rev-orders)])
+         (cond
+           [(and (is-non-exempt-ztech-req? rq)
+                 (not (eq? rq chosen-order-ztech)))
+            (refund-ledger-pruned-build! ledger rq)
+            acc]
+           [else (cons rq acc)])))
+     (set-resource-ledger-committed-orders! ledger kept-orders)
+     (define inprog-after-orders
+       (+ existing-inprog-zerg-tech (if chosen-order-ztech 1 0)))
+     (define cur-resvs (resource-ledger-reservations ledger))
+     (define eligible-resv-ztechs
+       (filter (lambda (rv)
+                 (define rq (ledger-reservation-req rv))
+                 (and (is-non-exempt-ztech-req? rq)
+                      (not (zerg-redundant-branch? (ledger-request-id rq)))))
+               cur-resvs))
+     (define chosen-resv-ztech
+       (and (= inprog-after-orders 0)
+            (pair? eligible-resv-ztechs)
+            (car (sort eligible-resv-ztechs < #:key (lambda (rv) (zerg-tech-keep-rank (ledger-request-id (ledger-reservation-req rv))))))))
+     (define kept-rs-ordered
+       (filter (lambda (rv)
+                 (define rq (ledger-reservation-req rv))
+                 (or (not (is-non-exempt-ztech-req? rq))
+                     (eq? rv chosen-resv-ztech)))
+               cur-resvs))
+     (when (< (length kept-rs-ordered) (length cur-resvs))
+       (rebuild-ledger-reservations! ledger kept-rs-ordered))]
+    [else (void)]))
+
+;; W49-OPEN-3 Endgame Anti-Float Air-Tech Unlock (`#5186446`):
+;; In winning-endgame sweep (`elapsed >= 12:00`, `ally-army-sup >= 90`, `0` visible enemies
+;; for `>= 45s`, enemy is Terran) with 0 air-to-air/flying combat units, unlock 1 `starport` /
+;; `stargate` / `spire` (or its missing prereq) so floated Terran corner buildings are always hunted!
+(define (run-endgame-antifloat-air-tech-unlock! ledger input bo-front fp owm rdy tot units r-upgs
+                                                race enemy-race frame sec ally-sup reserve-air-hunter-supply?)
+  (when (and (eq? enemy-race 'Terran)
+             (>= sec 720.0) ; pro-data: >= 12:00 winning-endgame anti-float threshold
+             (>= ally-sup 90.0)) ; pro-data: >= 90 standing combat supply confirms winning endgame
+    (define zero-vis-now?
+      (if (frame-perception? fp)
+          (= (spatial-grid-count (frame-perception-enemy-all-grid fp)) 0)
+          #t))
+    (define track-key (or owm bo-front))
+    (define prev-since (and track-key (hash-ref *antifloat-zero-vis-since-table* track-key #f)))
+    (define cur-since
+      (cond
+        [(not zero-vis-now?)
+         (when (and track-key prev-since) (hash-remove! *antifloat-zero-vis-since-table* track-key))
+         #f]
+        [(and prev-since (<= prev-since frame)) prev-since]
+        [else
+         (when track-key (hash-set! *antifloat-zero-vis-since-table* track-key frame))
+         frame]))
+    (define anch-af (macro-step-input-anchors-xy input))
+    (define explicit-zero-vis-sec
+      (if (hash? anch-af)
+          (max (ht-fl anch-af 'zero-visible-enemy-sec 0.0)
+               (ht-fl anch-af 'no-visible-enemy-sec 0.0))
+          0.0))
+    (define owm-stale-sec (if owm (owm-enemy-production-staleness-sec owm frame) 0.0))
+    (define zero-vis-ge-45s?
+      (and zero-vis-now?
+           (or reserve-air-hunter-supply?
+               (>= explicit-zero-vis-sec 45.0) ; physics: >= 45.0s zero visible enemies triggers anti-float air unlock
+               (>= owm-stale-sec 45.0) ; physics: >= 45.0s OWM zero-sighting staleness
+               (and cur-since (>= (- frame cur-since) 1008))))) ; physics: >= 45.0s (1008f @ 22.4fps) tracked zero visibility
+    (define have-aa-flyer-cnt
+      (for/sum ([u (in-list AIR-COMBAT-UNIT-SYMS-INF)])
+        (count-equivalent-units units u)))
+    (when (and zero-vis-ge-45s? (= have-aa-flyer-cnt 0))
+      (define air-bldg
+        (case race
+          [(Terran)  'starport]
+          [(Protoss) 'stargate]
+          [else      'spire]))
+      (define air-prereq
+        (case race
+          [(Terran)  'factory]
+          [(Protoss) 'cybernetics-core]
+          [else      'lair]))
+      (define (same-step-cnt sym)
+        (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                     #:when (eq? (ledger-request-id r) sym))
+             (ledger-request-count r))
+           (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
+                     #:when (eq? (ledger-request-id (ledger-reservation-req rv)) sym))
+             (ledger-request-count (ledger-reservation-req rv)))))
+      (when (= (+ (count-equivalent-structures tot air-bldg) (same-step-cnt air-bldg)) 0)
+        (define target-sym
+          (cond
+            [(tech-prereqs-ready? air-bldg rdy units r-upgs) air-bldg]
+            [(and (= (+ (count-equivalent-structures tot air-prereq) (same-step-cnt air-prereq)) 0)
+                  (tech-prereqs-ready? air-prereq rdy units r-upgs))
+             air-prereq]
+            [else #f]))
+        (when target-sym
+          (define anode (lookup-sc2-tech-node target-sym))
+          (when anode
+            (define aslot (resolve-producer-slot-for-node ledger target-sym))
+            (define areq
+              (ledger-request target-sym
+                              'infra
+                              'T1-core
+                              (tech-node-action-kind anode)
+                              (sc2-tech-node-min-cost anode)
+                              (sc2-tech-node-gas-cost anode)
+                              0
+                              aslot
+                              (if (eq? aslot 'worker) 0.0 (tech-node-slot-duration-sec anode))
+                              1
+                              #f
+                              'endgame-antifloat-air-tech))
+            (unless (ledger-try-commit! ledger areq)
+              (ledger-reserve! ledger areq))))))))
+
 (define (run-infra-scaler! ledger input bo-front we-plan comp-mix
                            #:reserve-air-hunter-supply? [reserve-air-hunter-supply? #f]
                            #:allow-backbone-reserve? [allow-backbone-reserve? #t])
@@ -870,6 +1198,27 @@
          (if sum (opponent-world-summary-production-facility-count sum) 0)))
   (define-values (proxy-gw-discount home-gw-hint-xy)
     (protoss-unescorted-proxy-gw-discount input fp (count-equivalent-structures tot 'gateway) posture))
+  (define-values (enemy-p50-val-inf ally-val-inf)
+    (compute-midgame-enemy-and-ally-val input fp owm sum sig units ally-sup frame race enemy-race))
+  (define enemy-air-combat-or-tech-inf?
+    (enemy-confirmed-air-combat-or-tech? input fp owm sum))
+  (define protoss-midgame-below-parity?
+    (and (eq? race 'Protoss)
+         (>= r-bases 2)
+         (<= r-bases 3) ; pro-data: 2-3 base midgame production foundation window
+         (>= sec 240.0) ; pro-data: >= 4:00 midgame tech-concurrency discipline window
+         (<= sec 540.0) ; pro-data: <= 9:00 midgame tech-concurrency discipline window
+         (not enemy-air-combat-or-tech-inf?)
+         (or (< ally-sup 42.0) ; pro-data: < 42.0 standing combat supply below parity
+             (and (> enemy-p50-val-inf 0.0)
+                  (< ally-val-inf (* 0.75 enemy-p50-val-inf)))))) ; governor-param: < 0.75x enemy army value parity
+  ;; 0a. W49-OPEN-2 Midgame (4:00-9:00) Tech-Branch Concurrency Throttle (Protoss & Zerg)
+  (prune-midgame-tech-bloat! ledger input fp owm sum sig rdy tot units
+                             race r-bases sec ally-sup ally-val-inf enemy-p50-val-inf
+                             posture proxy-gw-discount)
+  ;; 0b. W49-OPEN-3 Winning-Endgame Anti-Float Air-Tech Unlock vs Terran
+  (run-endgame-antifloat-air-tech-unlock! ledger input bo-front fp owm rdy tot units r-upgs
+                                          race enemy-race frame sec ally-sup reserve-air-hunter-supply?)
   (define en-known-u
     (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
   (define early-reaper-or-marauder-rush?
@@ -1379,7 +1728,14 @@
        (define maxout-prim-amort-zero?
          (and (>= (macro-step-input-supply-used input) (- SC2-MAX-SUPPLY 8)) ; sc2-constant: >= 192/200 near-maxout cap
               (>= eff-prim-tot INFRA-MAXOUT-AMORT-HAVE-FLOOR)))
-       (define prim-backbone-floor
+       (define protoss-midgame-gw-foundation?
+         (and protoss-midgame-below-parity?
+              (>= (+ (count-equivalent-structures tot 'robotics-facility)
+                     (count-equivalent-structures tot 'stargate)
+                     (count-equivalent-structures tot 'twilight-council))
+                  1) ; pro-data: >= 1 tech structure open requires >= 6 Gateways foundation before branching further
+              (or (>= r-bases 3) (>= workers 34)))) ; pro-data: >= 3 bases or >= 34w 2-base economy sustains 6 Gateways
+       (define prim-backbone-floor0
          (if (and (>= r-bases 2)
                   (or (>= workers 28) (>= avail-m 400.0))) ; pro-data: >= 2 bases & >= 28w enforces Gate/Rax backbone
              (cond
@@ -1409,6 +1765,10 @@
                               (max pro-prim-cap bb)
                               (min pro-prim-cap bb)))))])
              0))
+       (define prim-backbone-floor
+         (if protoss-midgame-gw-foundation?
+             (max 6 prim-backbone-floor0) ; pro-data: enforce >= 6 Gateways production foundation before 2nd tech branch
+             prim-backbone-floor0))
        (define prim-backbone-deficit?
          (or (and (eq? prim-sym 'gateway) (> proxy-gw-discount 0) (< eff-prim-tot 2))
              (< eff-prim-tot prim-backbone-floor)))
@@ -1478,6 +1838,8 @@
                           [else 'macro-3base])))
          (define ordered-families
            (cond
+             [(and protoss-midgame-below-parity? (< eff-prim-tot 6)) ; pro-data: build >= 6 Gateways foundation before secondary tech
+              '(gateway robotics-facility stargate)]
              [terran-mech-air-heavy? '(starport factory barracks)]
              [(> tvt-air-sp-target 0) '(starport factory barracks)]
              [(> terran-heavy-gnd-fac-target 0) '(factory starport barracks)]
@@ -1689,7 +2051,17 @@
              (if (memq f '(barracks gateway))
                  (min INFRA-PRIM-PROD-BW-CAP (+ (* 4 r-bases) bank-amort-prim-facs 8))
                  (+ (* 4 r-bases) bank-amort-prim-facs 8))) ; physics: continuous base+bank facility bound within 200-cap bandwidth
-           (define n-star (clamp-int raw-n f-min (min max-prim-cap f-max vespene-flow-cap)))
+           (define protoss-secondary-tech-throttled?
+             (and protoss-midgame-below-parity?
+                  (< eff-prim-tot 6) ; pro-data: require >= 6 Gateways before 2nd Robo or 2nd independent tech branch
+                  (or (and (eq? f 'stargate)
+                           (> (count-equivalent-structures tot 'robotics-facility) 0))
+                      (and (eq? f 'robotics-facility)
+                           (>= have-tot 1)))))
+           (define n-star
+             (if protoss-secondary-tech-throttled?
+                 have-tot
+                 (clamp-int raw-n f-min (min max-prim-cap f-max vespene-flow-cap))))
            (define have-rdy (max 0 (- (count-equivalent-structures rdy f) gw-proxy-disc)))
            (define pend (max 0 (- have-tot have-rdy)))
            (define max-pend

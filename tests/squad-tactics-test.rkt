@@ -1478,6 +1478,92 @@
                                        #:psi-storm-researched? #t))
      (check-true (ormap (lambda (d) (eq? (spell-directive-ability d) 'morph-archon)) dirs-ht-dive)
                  "W48-OPEN-2: 40e HTs under <=4.5t melee Zergling dive still emergency-merge into Archon"))
+
+   (test-case "W49-OPEN-3 & W49-OPEN-5: Winning-endgame sweep emits active batch-attack-pos (no orders=0) & runby shifts through outer-flank waypoint"
+     ;; 1a. Winning-endgame sweep (#5186446): 199-sup army in 'commit with 0 visible enemies and winning-endgame-sweep-active?
+     ;; emits a clean batched batch-attack-pos instead of orders=0 stalling, and advances on next rotated waypoint!
+     (define reg-swp (make-squad-registry))
+     (define m-swp
+       (append (for/list ([i (in-range 10)]) (mk-unit (+ 22001 i) 'marauder (+ 80.0 (* 0.3 i)) 120.0 #:cd 0.0))
+               (for/list ([i (in-range 10)]) (mk-unit (+ 22021 i) 'marine (+ 81.0 (* 0.3 i)) 120.5 #:cd 0.0))))
+     (define tags-swp (map (lambda (u) (hash-ref u 'id)) m-swp))
+     (for ([t (in-list tags-swp)]) (hash-set! (squad-registry-tag-owner reg-swp) t 'main-army))
+     (define sq-swp (hash-ref (squad-registry-squads reg-swp) 'main-army))
+     (set-squad-record-state! sq-swp 'commit)
+     (set-squad-record-state-entered-frame! sq-swp 30400)
+     (set-squad-record-objective-x! sq-swp 34.0)
+     (set-squad-record-objective-y! sq-swp 74.0)
+     (set-squad-record-last-offscreen-frame! sq-swp 30300)
+     (set-squad-record-last-offscreen-x! sq-swp 81.0)
+     (set-squad-record-last-offscreen-y! sq-swp 120.0)
+     (set-squad-record-verdict! sq-swp (sim-verdict 500.0 0.0 2.0 0.99 0.0 10.0 #f 'commit 0))
+     (hash-set! (squad-registry-tether-map reg-swp) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0
+                        'winning-endgame-sweep-active? #t
+                        'winning-sweep-pt '(34.0 . 74.0)
+                        'winning-sweep-epoch 1
+                        'zero-army-endgame-cleanup? #t))
+     (define fp-swp
+       (build-frame-perception 30460 m-swp (list (mk-bldg 22000 'orbital-command 32.0 32.0)) '() '()
+                               #:supply-used 199 #:supply-cap 200 #:race 'Terran))
+     (define sv-swp (squad-view 'main-army 'commit tags-swp #f 81.0 120.2 30.0 (squad-record-verdict sq-swp)))
+     ;; Even when camera is away (off-screen) and orders=0 might otherwise occur, emits clean batched batch-attack-pos!
+     (define bs-swp
+       (step-squad-micro! reg-swp (make-squad-ability-state) fp-swp (list sv-swp)
+                          (make-default-fairplay-tactical-budget #:frame 30460 #:cam-x 32.0 #:cam-y 32.0
+                                                                 #:camera-fixated? #t #:max-onscreen-batches 3 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define atk-swp
+       (findf (lambda (b)
+                (and (eq? (tactical-command-batch-squad-id b) 'main-army)
+                     (eq? (tactical-command-batch-kind b) 'batch-attack-pos)))
+              bs-swp))
+     (check-not-false atk-swp "W49-OPEN-3 (#5186446): Winning-endgame sweep emits active batch-attack-pos instead of orders=0")
+     (check-true (>= (length (tactical-command-batch-unit-tags atk-swp)) 4)
+                 "W49-OPEN-3: Sweep batch-attack-pos uses full >=4-unit human cohort batching (FP8 compliant)")
+     (check-true (<= (abs (- (tactical-command-batch-target-x atk-swp) 33.0)) 3.0)
+                 "W49-OPEN-3: Sweep batch-attack-pos targets quantized hidden base pad (34, 74)")
+
+     ;; 1b. W49-OPEN-5: Off-screen 'harass-prong-a runby >28t from enemy 3rd routes via outer-flank waypoint + Shift+A-move!
+     (define reg-flk (make-squad-registry))
+     (define lings-flk (for/list ([i (in-range 10)]) (mk-unit (+ 22101 i) 'zergling (+ 60.0 (* 0.2 i)) 40.0 #:cd 0.0)))
+     (define tags-flk (map (lambda (u) (hash-ref u 'id)) lings-flk))
+     (for ([t (in-list tags-flk)]) (hash-set! (squad-registry-tag-owner reg-flk) t 'harass-prong-a))
+     (define sq-flk (hash-ref (squad-registry-squads reg-flk) 'harass-prong-a))
+     (set-squad-record-state! sq-flk 'commit)
+     (set-squad-record-state-entered-frame! sq-flk 10000)
+     (set-squad-record-objective-x! sq-flk 150.0)
+     (set-squad-record-objective-y! sq-flk 100.0)
+     (hash-set! (squad-registry-tether-map reg-flk) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0
+                        'harass-flank-wp '(110.0 . 50.0)))
+     (define fp-flk
+       (build-frame-perception 10000 lings-flk (list (mk-bldg 22100 'hatchery 32.0 32.0)) '() '()
+                               #:supply-used 90 #:supply-cap 120 #:race 'Zerg))
+     (define sv-flk (squad-view 'harass-prong-a 'commit tags-flk #f 61.0 40.0 5.0 #f))
+     (define ol-flk (make-order-ledger))
+     (define ab-flk (make-squad-ability-state))
+     (define bs-flk1
+       (step-squad-micro! reg-flk ab-flk fp-flk (list sv-flk)
+                          (make-default-fairplay-tactical-budget #:frame 10000 #:cam-x 32.0 #:cam-y 32.0 #:max-offscreen-batches 2)
+                          ol-flk))
+     (define b-flk1 (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'harass-prong-a)) bs-flk1))
+     (check-not-false b-flk1 "W49-OPEN-5: Far runby prong emits batched outer-flank approach order")
+     (check-equal? (tactical-command-batch-kind b-flk1) 'batch-move)
+     (check-true (<= (abs (- (tactical-command-batch-target-x b-flk1) 111.0)) 3.0)
+                 "W49-OPEN-5: Initial runby move routes through outer-flank waypoint (110, 50)")
+     (define bs-flk2
+       (step-squad-micro! reg-flk ab-flk (build-frame-perception 10004 lings-flk (list (mk-bldg 22100 'hatchery 32.0 32.0)) '() '()
+                                                                 #:supply-used 90 #:supply-cap 120 #:race 'Zerg)
+                          (list sv-flk)
+                          (make-default-fairplay-tactical-budget #:frame 10004 #:cam-x 32.0 #:cam-y 32.0 #:max-offscreen-batches 2)
+                          ol-flk))
+     (define b-flk2 (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'harass-prong-a)) bs-flk2))
+     (check-not-false b-flk2 "W49-OPEN-5: T+4f shift-queues follow-up attack onto enemy 3rd mineral line")
+     (check-equal? (tactical-command-batch-kind b-flk2) 'batch-attack-pos)
+     (check-true (tactical-command-batch-queue? b-flk2) "W49-OPEN-5: Follow-up mineral-line attack uses Shift+Queue (queue? = #t)")
+     (check-true (<= (abs (- (tactical-command-batch-target-x b-flk2) 150.0)) 3.0)
+                 "W49-OPEN-5: Shift-queued runby attack targets enemy 3rd expansion @(150, 100)"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

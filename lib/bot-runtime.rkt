@@ -145,6 +145,7 @@
  rt-active-physical-refusals
  rt-macro-demand-state
  rt-l2-scratch
+ rt-endgame-sweep-state
  rt-zero-econ-last-stand?
  rt-frame-perception
  reset-wave3-tactical-state!
@@ -5846,6 +5847,166 @@
          (v2-detect-surplus-crawler-uproot ready-ths forward-ths base-x base-y nat-x nat-y eff-ex eff-ey spm
                                            ally-bldgs enemy-units enemy-bldgs mineral-patches geysers expansion-pads map-grids))]))
 
+;; W49-OPEN-3 (#5186446): Deterministic winning-endgame sweep waypoint generator & tracker.
+;; Orders map expansion pads -> 4 playable corners -> coarse unvisited fog grid cells,
+;; marking visited within <=14.0t of any allied unit and advancing after 20.0s (448f) dwell.
+(define ENDGAME-SWEEP-ZERO-VIS-TRIG-FRAMES 560) ; pro-data: >=25.0s (560f) zero visible enemies sweep trigger
+(define ENDGAME-SWEEP-DWELL-TIMEOUT-FRAMES 448) ; pro-data: 20.0s (448f) zero-sighting per-waypoint dwell cap
+(define ENDGAME-SWEEP-VISIT-RADIUS-TILES  14.0) ; physics: <=14.0t allied sight clearance visit radius
+(define ENDGAME-SWEEP-VISIT-TTL-FRAMES    2688) ; physics: 120.0s (2688f) full-map sweep revisit TTL
+
+(define (endgame-sweep-wp-key pt)
+  (cons (exact-round (* 0.5 (exact->inexact (car pt)))) ; physics: 2.0t quantized sweep key
+        (exact-round (* 0.5 (exact->inexact (cdr pt))))))
+
+(define (build-endgame-sweep-waypoints expansion-pads owm own-th-pts
+                                       base-x base-y enemy-x enemy-y
+                                       map-w map-h map-grids)
+  (define mw (max 48.0 (exact->inexact map-w))) ; physics: >=48.0t minimum playable map span
+  (define mh (max 48.0 (exact->inexact map-h))) ; physics: >=48.0t minimum playable map span
+  (define (near-own-th? px py)
+    (ormap (lambda (ob) (<= (fast-dist2d px py (car ob) (cdr ob)) 12.0)) ; physics: <=12.0t own active TownHall pad
+           own-th-pts))
+  (define (in-map? px py)
+    (and (>= px 8.0) (<= px (- mw 8.0)) ; physics: 8.0t map edge margin
+         (>= py 8.0) (<= py (- mh 8.0))
+         (placement:placement-in-playable-bounds? px py)))
+  (define raw-pads '())
+  (define (add-pad! px0 py0)
+    (when (and (real? px0) (real? py0))
+      (define px (exact->inexact px0))
+      (define py (exact->inexact py0))
+      (when (and (in-map? px py)
+                 (not (near-own-th? px py))
+                 (not (ormap (lambda (q) (<= (fast-dist2d px py (car q) (cdr q)) 6.0)) raw-pads))) ; physics: 6.0t pad dedup
+        (set! raw-pads (cons (cons px py) raw-pads)))))
+  (for ([ep (in-list expansion-pads)] #:when (pair? ep))
+    (add-pad! (car ep) (cdr ep)))
+  (when (opponent-world-model? owm)
+    (for ([pb (in-list (opponent-world-model-pads owm))] #:when (pad-belief-entry? pb))
+      (add-pad! (pad-belief-entry-x pb) (pad-belief-entry-y pb))))
+  (add-pad! enemy-x enemy-y)
+  (define stage-a-pads
+    (sort raw-pads < #:key (lambda (p) (fast-dist2d (car p) (cdr p) enemy-x enemy-y))))
+  ;; Playable bounding box for 4 corners + coarse interior fog grid
+  (define all-anchors
+    (append (list (cons base-x base-y) (cons enemy-x enemy-y))
+            stage-a-pads own-th-pts))
+  (define-values (bx0 by0 bx1 by1)
+    (let* ([min-x (apply min (map (lambda (p) (exact->inexact (car p))) all-anchors))]
+           [min-y (apply min (map (lambda (p) (exact->inexact (cdr p))) all-anchors))]
+           [max-x (apply max (map (lambda (p) (exact->inexact (car p))) all-anchors))]
+           [max-y (apply max (map (lambda (p) (exact->inexact (cdr p))) all-anchors))]
+           [span-ok? (and (>= (- max-x min-x) 36.0) (>= (- max-y min-y) 36.0))]) ; physics: >=36.0t valid map span
+      (values (max 12.0 (if span-ok? (min (- min-x 8.0) (- mw 24.0)) 16.0)) ; physics: 12.0..16.0t corner inset
+              (max 12.0 (if span-ok? (min (- min-y 8.0) (- mh 24.0)) 16.0))
+              (min (- mw 12.0) (if span-ok? (max (+ max-x 8.0) 24.0) (- mw 16.0)))
+              (min (- mh 12.0) (if span-ok? (max (+ max-y 8.0) 24.0) (- mh 16.0))))))
+  (define raw-corners
+    (sort (list (cons bx1 by1) (cons bx0 by1) (cons bx1 by0) (cons bx0 by0))
+          < #:key (lambda (p) (fast-dist2d (car p) (cdr p) enemy-x enemy-y))))
+  (define acc-ab
+    (for/fold ([acc stage-a-pads]) ([cp (in-list raw-corners)])
+      (define cx (car cp))
+      (define cy (cdr cp))
+      (if (and (in-map? cx cy)
+               (not (near-own-th? cx cy))
+               (not (ormap (lambda (q) (<= (fast-dist2d cx cy (car q) (cdr q)) 8.0)) acc))) ; physics: 8.0t corner dedup
+          (append acc (list cp))
+          acc)))
+  ;; Coarse 4x4 interior fog grid prioritizing unseen cells when visibility-ref exists
+  (define vis-fn
+    (and (hash? map-grids)
+         (let ([vf (hash-ref map-grids 'visibility-ref #f)])
+           (and (procedure? vf) (procedure-arity-includes? vf 2) vf))))
+  (define fog-cands
+    (for*/fold ([acc '()]) ([fx (in-list '(0.20 0.40 0.60 0.80))] ; physics: 4x4 coarse interior fog grid
+                            [fy (in-list '(0.20 0.40 0.60 0.80))])
+      (define gx (+ bx0 (* fx (- bx1 bx0))))
+      (define gy (+ by0 (* fy (- by1 by0))))
+      (if (and (in-map? gx gy)
+               (not (near-own-th? gx gy))
+               (not (ormap (lambda (q) (<= (fast-dist2d gx gy (car q) (cdr q)) 12.0)) acc-ab))) ; physics: 12.0t fog grid dedup
+          (cons (cons gx gy) acc)
+          acc)))
+  (define sorted-fog
+    (sort fog-cands <
+          #:key (lambda (p)
+                  (define vis-v (if vis-fn (vis-fn (exact-floor (car p)) (exact-floor (cdr p))) 1))
+                  (+ (if (and (real? vis-v) (>= vis-v 2)) 1000.0 0.0) ; physics: visibility < 2 (fogged/unexplored) first
+                     (fast-dist2d (car p) (cdr p) enemy-x enemy-y)))))
+  (define full-wps (append acc-ab sorted-fog))
+  (if (pair? full-wps) full-wps (list (cons enemy-x enemy-y))))
+
+(define (update-endgame-sweep-state! sweep-st frame cold-reset? zero-vis-now?
+                                     sweep-active? waypoints ally-units ally-bldgs)
+  (define prev-f (hash-ref sweep-st 'last-frame -1))
+  (when (or cold-reset? (< frame prev-f))
+    (hash-clear! sweep-st))
+  (hash-set! sweep-st 'last-frame frame)
+  (cond
+    [(not zero-vis-now?)
+     (hash-remove! sweep-st 'zero-vis-since-frame)
+     (hash-remove! sweep-st 'active-wp)
+     (hash-remove! sweep-st 'active-wp-since)
+     (hash-set! sweep-st 'sweep-active? #f)
+     #f]
+    [else
+     (hash-ref! sweep-st 'zero-vis-since-frame (lambda () frame))
+     (define visited-ht (hash-ref! sweep-st 'visited-ht (lambda () (make-hash))))
+     ;; Mark any waypoint within <=14.0t of any live allied unit/building as visited
+     (define ally-pts
+       (for/fold ([acc '()]) ([u (in-list (append ally-units ally-bldgs))]
+                              #:when (and (hash? u) (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))))
+         (cons (cons (exact->inexact (hash-ref u 'x 0.0))
+                     (exact->inexact (hash-ref u 'y 0.0)))
+               acc)))
+     (define (ally-within-14t? pt)
+       (define wx (car pt))
+       (define wy (cdr pt))
+       (ormap (lambda (ap) (<= (fast-dist2d wx wy (car ap) (cdr ap)) ENDGAME-SWEEP-VISIT-RADIUS-TILES))
+              ally-pts))
+     (for ([wp (in-list waypoints)])
+       (when (ally-within-14t? wp)
+         (hash-set! visited-ht (endgame-sweep-wp-key wp) frame)))
+     (hash-set! sweep-st 'sweep-active? (and sweep-active? #t))
+     (hash-set! sweep-st 'waypoints waypoints)
+     (if (not sweep-active?)
+         #f
+         (let* ([cur-wp (hash-ref sweep-st 'active-wp #f)]
+                [cur-since (hash-ref sweep-st 'active-wp-since frame)]
+                [cur-key (and (pair? cur-wp) (endgame-sweep-wp-key cur-wp))]
+                [cur-timed-out? (and (pair? cur-wp)
+                                     (>= (- frame cur-since) ENDGAME-SWEEP-DWELL-TIMEOUT-FRAMES))]
+                [cur-arrived? (and (pair? cur-wp) (ally-within-14t? cur-wp))])
+           (when (and cur-key (or cur-timed-out? cur-arrived?))
+             (hash-set! visited-ht cur-key frame))
+           (define (fresh-visited? wp)
+             (define vf (hash-ref visited-ht (endgame-sweep-wp-key wp) #f))
+             (and (exact-integer? vf) (< (- frame vf) ENDGAME-SWEEP-VISIT-TTL-FRAMES)))
+           (define keep-cur?
+             (and (pair? cur-wp)
+                  (not cur-timed-out?)
+                  (not cur-arrived?)
+                  (not (fresh-visited? cur-wp))))
+           (if keep-cur?
+               cur-wp
+               (let* ([next-unvis (findf (lambda (wp) (not (fresh-visited? wp))) waypoints)]
+                      [chosen
+                       (cond
+                         [next-unvis next-unvis]
+                         [(pair? waypoints)
+                          (hash-clear! visited-ht)
+                          (or (and cur-key
+                                   (findf (lambda (wp) (not (equal? (endgame-sweep-wp-key wp) cur-key)))
+                                          waypoints))
+                              (car waypoints))]
+                         [else #f])])
+                 (when chosen
+                   (hash-set! sweep-st 'active-wp chosen)
+                   (hash-set! sweep-st 'active-wp-since frame))
+                 chosen))))]))
+
 ;; Clean-Sheet v2 Single-Step Pipeline (Stages 2 -> 3 -> 4 -> 5).
 (define (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? [skip-sexp? #f])
   (define frame (safe-nonneg-int (hash-ref obs 'frame 0) 0))
@@ -6191,6 +6352,7 @@
   (define pending-crawler-move #f)
   (define pending-watchtower-move #f)
   (define pending-ring-recon-dispatch #f)
+  (define pending-endgame-sweep-commit #f)
 
   (define workers-by-id (make-hasheqv))
   (for ([w (in-list workers)])
@@ -6255,6 +6417,37 @@
   (define (min-dist-to-own-th wx wy)
     (for/fold ([bd +inf.0]) ([pt (in-list own-ready-th-pts)]) ; physics: +inf.0 initial min dist
       (min bd (fast-dist2d wx wy (car pt) (cdr pt)))))
+  ;; W49-OPEN-1 (#5186380, #5187140): Hard-gate worker-rush detection, latch, and pre-Pool
+  ;; worker-defense strictly to early game (< 3:30 / 4704f), low enemy combat supply (<= 4.0),
+  ;; and zero forward Planetary Fortress / Bunker / Siege Tank within 30.0t of any own TownHall.
+  (define early-worker-rush-window-ok?
+    (and (< frame 4704) ; pro-data: <3:30 (4704f) early-game worker-rush horizon
+         (<= (let* ([g-wr (frame-perception-enemy-all-grid step-fp)]
+                    [es-wr (spatial-grid-entries g-wr)]
+                    [n-wr (spatial-grid-count g-wr)]
+                    [vis-sup-wr
+                     (for/sum ([i (in-range n-wr)])
+                       (define e (vector-ref es-wr i))
+                       (if (fp-entry-combat? e) (exact->inexact (fp-entry-sup e)) 0.0))]
+                    [sum-wr0 (and b-owm (opponent-world-model-last-summary b-owm))]
+                    [owm-sup-wr
+                     (if sum-wr0
+                         (exact->inexact (opponent-world-summary-believed-total-army-supply sum-wr0))
+                         0.0)])
+               (max vis-sup-wr owm-sup-wr))
+             4.0) ; pro-data: <=4.0 enemy combat army supply pure worker-rush gate
+         (not (for/or ([eb (in-list enemy-bldgs)] #:when (hash? eb))
+                (and (memq (fast-canonical-structure-sym (unit-type-sym eb)) '(planetary-fortress bunker))
+                     (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))
+                     (<= (min-dist-to-own-th (exact->inexact (hash-ref eb 'x 9999.0))
+                                             (exact->inexact (hash-ref eb 'y 9999.0)))
+                         30.0)))) ; physics: <=30.0t forward PF/Bunker exclusion
+         (not (for/or ([eu (in-list enemy-units)] #:when (hash? eu))
+                (and (memq (fast-canonical-unit-sym (unit-type-sym eu)) '(siege-tank siege-tank-sieged))
+                     (real? (hash-ref eu 'x #f)) (real? (hash-ref eu 'y #f))
+                     (<= (min-dist-to-own-th (exact->inexact (hash-ref eu 'x 9999.0))
+                                             (exact->inexact (hash-ref eu 'y 9999.0)))
+                         30.0)))))) ; physics: <=30.0t forward Siege Tank exclusion
   (define (per-base-macro-id-at px py)
     (define ths (frame-perception-ally-ths step-fp))
     (if (pair? ths)
@@ -7737,8 +7930,11 @@
     (define avail-gas-after-escrow
       (max 0 (- (safe-nonneg-int (hash-ref obs 'gas 0) 0) walking-escrow-gas))) ; physics: deduct unpaid walking-builder gas escrow
 
+    (unless early-worker-rush-window-ok?
+      (hash-remove! (rt-l2-scratch rt) 'v2-worker-rush-latch-until-frame))
     (define raw-wr-trig-now?
-      (and (<= frame 2464) ; pro-data: <=110.0s (2464f) early worker-rush latch trigger window
+      (and early-worker-rush-window-ok?
+           (<= frame 2464) ; pro-data: <=110.0s (2464f) early worker-rush latch trigger window
            (or (let ([ts-wr (fp-threat-summary step-fp)])
                  (and ts-wr (threat-summary-worker-rush? ts-wr)))
                (let ([sum-wr (and b-owm (opponent-world-model-last-summary b-owm))])
@@ -7757,7 +7953,8 @@
                  (max (hash-ref (rt-l2-scratch rt) 'v2-worker-rush-latch-until-frame -1)
                       (+ frame 336)))) ; pro-data: >=336f (15.0s) defend-worker-rush anti-flicker hold
     (define wr-latched-now?
-      (<= frame (hash-ref (rt-l2-scratch rt) 'v2-worker-rush-latch-until-frame -1)))
+      (and early-worker-rush-window-ok?
+           (<= frame (hash-ref (rt-l2-scratch rt) 'v2-worker-rush-latch-until-frame -1))))
 
     (define step-bilateral-attrition
       (if (and b-owm (>= (opponent-world-model-last-frame b-owm) 0)) ; physics: >=0 active OWM frame
@@ -12623,7 +12820,7 @@
       (let ([top-ab (safe-nonneg-int (hash-ref ew 'order-ability-id 0) 0)])
         (if (> top-ab 0) top-ab
             (if ew-ord0 (safe-nonneg-int (hash-ref ew-ord0 'ability-id (hash-ref ew-ord0 'ability_id 0)) 0) 0))))
-    (or (>= enemy-w-cnt-22t 3) ; pro-data: >=3 enemy workers marks worker rush
+    (or (and early-worker-rush-window-ok? (>= enemy-w-cnt-22t 3)) ; pro-data: >=3 enemy workers marks early worker rush
         (hash-has-key? V2-BUILD-SYM-BY-ABILITY ew-ab)
         (memv ew-ab '(23 24 3674)) ; physics: SC2 ATTACK ability IDs
         (ormap (lambda (eb)
@@ -12688,11 +12885,13 @@
                         (<= (min-dist-to-own-th ex ey) 15.0))))) ; physics: 15.0t owned TownHall worker-rush perimeter
            enemy-units))
   (define active-worker-rush-hold?
-    (or (and m-out (eq? (m2:macro-step-output-posture m-out) 'defend-worker-rush))
-        (<= frame (hash-ref (rt-l2-scratch rt) 'v2-worker-rush-latch-until-frame -1))
-        (>= enemy-w-cnt-15t 3))) ; pro-data: >=3 enemy workers within 15.0t of Main TownHall retains healthy defenders
+    (and early-worker-rush-window-ok?
+         (or (and m-out (eq? (m2:macro-step-output-posture m-out) 'defend-worker-rush))
+             (<= frame (hash-ref (rt-l2-scratch rt) 'v2-worker-rush-latch-until-frame -1))
+             (>= enemy-w-cnt-15t 3)))) ; pro-data: >=3 enemy workers within 15.0t of Main TownHall retains healthy defenders
   (define pre-combat-worker-rush?
-    (and (< eff-home-def-sup 0.5) ; physics: 0 live combat units yet (pure worker-vs-worker rush defense)
+    (and early-worker-rush-window-ok?
+         (< eff-home-def-sup 0.5) ; physics: 0 live combat units yet (pure worker-vs-worker rush defense)
          (or active-worker-rush-hold?
              (>= enemy-w-cnt-22t 3)))) ; pro-data: >=3 enemy workers marks worker rush
   (define plateau-th-recs
@@ -12885,6 +13084,7 @@
          (not prepool-all-evac-clear-96f?)))
   (define zerg-prepool-all-evac?
     (and (eq? race 'Zerg)
+         early-worker-rush-window-ok?
          (or raw-prepool-all-evac-enter? prepool-all-evac-held?)))
   (hash-set! prepool-l2s 'v2-prepool-all-evac-last-frame frame)
   (hash-set! prepool-l2s 'v2-prepool-all-evac-latched? zerg-prepool-all-evac?)
@@ -14371,11 +14571,78 @@
          (not goal-net-defensive-hold?)
          (> ally-army-val-step 0.0) ; physics: >0 live allied combat army value
          (>= ally-army-val-step (* 1.15 bel-e-val-step)))) ; governor-param: >=1.15x believed army parity maintains push
+  ;; W49-OPEN-3 (#5186446): Winning-endgame deterministic sweep state & waypoint progression.
+  (define sweep-st (rt-endgame-sweep-state rt))
+  (define prev-sw-f (hash-ref sweep-st 'last-frame -1))
+  (when (or cold-init-or-rewind? (< frame prev-sw-f))
+    (hash-clear! sweep-st))
+  (define zero-vis-now? (and (null? enemy-units) (null? enemy-bldgs)))
+  (define zero-vis-since-f
+    (cond
+      [(not zero-vis-now?)
+       (hash-remove! sweep-st 'zero-vis-since-frame)
+       frame]
+      [else
+       (hash-ref! sweep-st 'zero-vis-since-frame (lambda () frame))]))
+  (define zero-vis-frames (if zero-vis-now? (max 0 (- frame zero-vis-since-f)) 0))
+  (define owm-enemy-army-val-sw
+    (if owm-sum-step
+        (exact->inexact (opponent-world-summary-believed-total-army-value owm-sum-step))
+        0.0))
+  (define winning-endgame-sweep-active?
+    (and (not skip-bo?)
+         (not (memq raw-posture '(defend-worker-rush defend-rush)))
+         zero-vis-now?
+         (>= zero-vis-frames ENDGAME-SWEEP-ZERO-VIS-TRIG-FRAMES) ; pro-data: >=25.0s (560f) zero visible enemies
+         (or (>= ally-combat-sup 80.0) ; pro-data: >=80.0 allied combat supply decisive endgame sweep
+             (and (>= step-elapsed-sec 720.0) ; pro-data: >=12:00 (720.0s) zero-enemy cleanup horizon
+                  (> ally-combat-sup 0.0) ; physics: >0 allied combat supply to sweep
+                  (<= owm-enemy-army-val-sw 200.0))))) ; pro-data: <=200.0 OWM believed enemy army value
+  (define sweep-map-w (exact->inexact (safe-coord (hash-ref obs 'map-width 200.0) 200.0)))
+  (define sweep-map-h (exact->inexact (safe-coord (hash-ref obs 'map-height 200.0) 200.0)))
+  (define sweep-waypoints
+    (cond
+      [(not (and zero-vis-now?
+                 (or winning-endgame-sweep-active?
+                     (and (>= ally-combat-sup 40.0) (>= zero-vis-frames 224))))) ; pro-data: >=10s silence pre-tracks visited pads
+       '()]
+      [else
+       (define cached-wps (hash-ref sweep-st 'cached-waypoints #f))
+       (define cached-f (hash-ref sweep-st 'cached-waypoints-frame -9999)) ; governor-param: -9999 initial cache miss
+       (define cached-sig (hash-ref sweep-st 'cached-waypoints-sig #f))
+       (define cur-sig (list (length expansion-pads) (length own-ready-th-pts)))
+       (if (and (pair? cached-wps)
+                (equal? cached-sig cur-sig)
+                (>= frame cached-f)
+                (< (- frame cached-f) 112)) ; governor-param: 112f (5.0s) waypoint list cache TTL
+           cached-wps
+           (let ([built (build-endgame-sweep-waypoints
+                         expansion-pads b-owm own-ready-th-pts
+                         base-x base-y enemy-x enemy-y
+                         sweep-map-w sweep-map-h map-grids)])
+             (hash-set! sweep-st 'cached-waypoints built)
+             (hash-set! sweep-st 'cached-waypoints-frame frame)
+             (hash-set! sweep-st 'cached-waypoints-sig cur-sig)
+             built))]))
+  (define active-sweep-wp
+    (if (pair? sweep-waypoints)
+        (update-endgame-sweep-state!
+         sweep-st frame #f zero-vis-now?
+         winning-endgame-sweep-active? sweep-waypoints ally-units ally-bldgs)
+        (begin
+          (hash-set! sweep-st 'last-frame frame)
+          (hash-set! sweep-st 'sweep-active? #f)
+          (unless zero-vis-now?
+            (hash-remove! sweep-st 'active-wp)
+            (hash-remove! sweep-st 'active-wp-since))
+          #f)))
+
   (define t-posture
     (cond
       [skip-bo? 'counter-timing]
       [zero-econ-last-stand? 'counter-timing]
       [(memq raw-posture '(defend-worker-rush defend-rush)) 'defend-rush]
+      [winning-endgame-sweep-active? 'counter-timing]
       [(and (cheese-mode-active? rt) (rt-cheese-committed? rt) (not cheese-followup-active?)) 'cheese-commit]
       [goal-net-defensive-hold? 'macro-expand]
       [owm-greed-punish-override? 'counter-timing]
@@ -14421,10 +14688,12 @@
   (define timing-ready?
     (and (not (and (not skip-bo?)
                    (not zero-econ-last-stand?)
+                   (not winning-endgame-sweep-active?)
                    (or (eq? t-posture 'defend-rush)
                        goal-net-defensive-hold?)))
          (or skip-bo?
              zero-econ-last-stand?
+             winning-endgame-sweep-active?
              (eq? t-posture 'cheese-commit)
              (>= supply-used 184) ; physics: near-maxout 184+ supply push window
              (and (eq? t-posture 'macro-expand) endgame-finish-push?)
@@ -14462,6 +14731,8 @@
     (let ([eths (frame-perception-enemy-ths step-fp)]
           [owm-pts (and b-owm (owm-confirmed-enemy-base-pts b-owm))])
       (cond
+        [(and winning-endgame-sweep-active? (pair? active-sweep-wp))
+         active-sweep-wp]
         [(and (not skip-bo?)
               (>= supply-used 180) ; pro-data: >=180 supply endgame split-map outer-base preference
               (pair? known-enemy-th-pts))
@@ -14543,7 +14814,7 @@
      timing-ready?
      safety-floor
      primary-obj-xy
-     #f
+     (and winning-endgame-sweep-active? active-sweep-wp)
      defend-pts
      (if zerg-prepool-kite-preserve? '() leased-def-worker-tags)
      (and m-out (m2:macro-step-output-cycling-raid m-out))
@@ -15014,6 +15285,14 @@
       (when (ormap (lambda (t) (set-member? primary-fragile-caster-set t)) cur-cgt)
         (fp2:attention-controller-bind-control-group!
          ctrl combat-cg (filter not-primary-fragile-caster-tag? cur-cgt) #:append? #f))))
+  ;; Purge any re-staged 'reinforce-staging tags from CG 1 ('main-army) so offscreen stragglers
+  ;; demoted to 'reinforce-staging never stay swept inside CG 1.
+  (when (pair? reinforce-tags)
+    (define reinf-tag-set-cg (list->seteqv reinforce-tags))
+    (define cur-cg1-r (hash-ref bound-cg-ht 1 '()))
+    (when (ormap (lambda (t) (set-member? reinf-tag-set-cg t)) cur-cg1-r)
+      (fp2:attention-controller-bind-control-group!
+       ctrl 1 (filter (lambda (t) (not (set-member? reinf-tag-set-cg t))) cur-cg1-r) #:append? #f)))
   ;; Bind squad control groups ONLY for squad units currently inside the fixated viewport
   (when (fp2:attention-feedback-fixation-ready? fb-pre)
     (define cx-pre (fp2:attention-feedback-cam-x fb-pre))
@@ -15899,6 +16178,113 @@
                                       (struct-copy fp2:intent-cmd ic [unit-tags rem0] [target-x clx] [target-y cly]))))])]
                       [else (with-tags rem0)]))))
            ilist))))
+  ;; W49-OPEN-3 (#5186446): Winning-endgame sweep CG/camera keepalive prevents `orders=0` stalls
+  ;; beyond 25s whenever tactics emits no active main-army move/attack order while sweeping.
+  (define endgame-sweep-intents '())
+  (define endgame-sweep-cam-bids '())
+  (when (and winning-endgame-sweep-active? (pair? active-sweep-wp))
+    (define tac-main-moving?
+      (ormap (lambda (ic)
+               (and (eq? (fp2:intent-cmd-squad-or-group-id ic) 'main-army)
+                    (memv (fp2:intent-cmd-ability-id ic) '(16 17 23)))) ; physics: MOVE / PATROL / ATTACK
+             other-tactical-intents))
+    (unless tac-main-moving?
+      (define already-cmd-tags
+        (for*/seteqv ([il (in-list (list urgent-recall-intents
+                                         nuke-evac-intents
+                                         rem-macro-intents
+                                         sat-intents
+                                         other-tactical-intents
+                                         last-stand-intents))]
+                      [ic (in-list il)]
+                      [ut (in-list (fp2:intent-cmd-unit-tags ic))])
+          ut))
+      (define reinf-tag-set-sw (list->seteqv reinforce-tags))
+      (define raw-sweep-tags
+        (let ([mtags (hash-ref squad-tags-by-id 'main-army '())])
+          (if (pair? mtags)
+              mtags
+              (for/list ([u (in-list (frame-perception-ally-combat-units step-fp-tac))]
+                         #:when (and (hash? u)
+                                     (> (hash-ref u 'id 0) 0) ; physics: positive unit tag
+                                     (not (set-member? reinf-tag-set-sw (hash-ref u 'id 0)))))
+                (hash-ref u 'id 0)))))
+      (define sweep-army-tags
+        (filter (lambda (t)
+                  (and (exact-positive-integer? t)
+                       (not-primary-fragile-caster-tag? t)
+                       (not (set-member? already-cmd-tags t))))
+                raw-sweep-tags))
+      (when (pair? sweep-army-tags)
+        (define fb-sw (fp2:attention-controller-feedback ctrl frame))
+        (define cg1-now-sw (hash-ref (fp2:attention-feedback-bound-control-group-tags fb-sw) 1 '())) ; governor-param: CG 1 main-army
+        (define cg1-set-sw (list->seteqv cg1-now-sw))
+        (define cg1-bound-sw (filter (lambda (t) (set-member? cg1-set-sw t)) sweep-army-tags))
+        (define by-tag-sw (frame-perception-ally-by-tag step-fp))
+        (define raw-last-sw-f (hash-ref sweep-st 'last-sweep-order-frame -9999)) ; governor-param: -9999 initial ready
+        (define last-sw-f (if (< frame raw-last-sw-f) -9999 raw-last-sw-f)) ; physics: rewind-safe frame
+        (define last-sw-wp (hash-ref sweep-st 'last-sweep-order-wp #f))
+        (define wp-changed? (not (equal? last-sw-wp active-sweep-wp)))
+        (define sw-due?
+          (and (>= (- frame last-sw-f) 24) ; governor-param: >=24f (~1.07s) anti-spam sweep guard
+               (or wp-changed?
+                   (>= (- frame last-sw-f) 112)))) ; pro-data: 112f (5.0s) active sweep keepalive cadence
+        (define swx (car active-sweep-wp))
+        (define swy (cdr active-sweep-wp))
+        (cond
+          [(and (pair? cg1-bound-sw) sw-due?)
+           (set! pending-endgame-sweep-commit (vector cg1-bound-sw active-sweep-wp))
+           (set! endgame-sweep-intents
+                 (list (fp2:make-intent-cmd
+                        #:source 'tactical-squad
+                        #:priority 2 ; governor-param: P2 endgame sweep A-move priority
+                        #:squad-or-group-id 'main-army
+                        #:unit-tags cg1-bound-sw
+                        #:ability-id 23 ; physics: AbilityId.ATTACK = 23 (minimap-coarse via CG 1)
+                        #:target-kind 'point
+                        #:target-x swx
+                        #:target-y swy)))
+           (set! endgame-sweep-cam-bids
+                 (list (fp2:camera-bid 'main-army swx swy 0.72 #f 12)))] ; governor-param: 0.72 routine sweep camera glance
+          [(null? cg1-bound-sw)
+           (define onscreen-sw
+             (if (fp2:attention-feedback-fixation-ready? fb-pre)
+                 (filter (lambda (t)
+                           (define u (and (hash? by-tag-sw) (hash-ref by-tag-sw t #f)))
+                           (and (hash? u)
+                                (fp2:in-fairplay-viewport?
+                                 eff-cam-x eff-cam-y
+                                 (exact->inexact (hash-ref u 'x -999.0)) ; physics: -999 sentinel
+                                 (exact->inexact (hash-ref u 'y -999.0))))) ; physics: -999 sentinel
+                         sweep-army-tags)
+                 '()))
+           (cond
+             [(and (pair? onscreen-sw) sw-due?)
+              (bind-squad-cg-slot! 1 onscreen-sw #t)
+              (set! pending-endgame-sweep-commit (vector onscreen-sw active-sweep-wp))
+              (set! endgame-sweep-intents
+                    (list (fp2:make-intent-cmd
+                           #:source 'tactical-squad
+                           #:priority 2 ; governor-param: P2 endgame sweep A-move priority
+                           #:squad-or-group-id 'main-army
+                           #:unit-tags onscreen-sw
+                           #:ability-id 23 ; physics: AbilityId.ATTACK = 23
+                           #:target-kind 'point
+                           #:target-x swx
+                           #:target-y swy)))
+              (set! endgame-sweep-cam-bids
+                    (list (fp2:camera-bid 'main-army swx swy 0.72 #f 12)))] ; governor-param: 0.72 routine sweep camera glance
+             [else
+              (define sw-recs
+                (filter-map (lambda (t) (and (hash? by-tag-sw) (hash-ref by-tag-sw t #f)))
+                            sweep-army-tags))
+              (when (pair? sw-recs)
+                (define ns (exact->inexact (length sw-recs)))
+                (define acx (/ (for/sum ([u (in-list sw-recs)]) (exact->inexact (hash-ref u 'x base-x))) ns))
+                (define acy (/ (for/sum ([u (in-list sw-recs)]) (exact->inexact (hash-ref u 'y base-y))) ns))
+                (set! endgame-sweep-cam-bids
+                      (list (fp2:camera-bid 'main-army acx acy 0.90 #f 10))))])])))) ; governor-param: 0.90 bind-army glance when CG 1 empty
+
   (define recall-stun-ht
     (hash-ref! (rt-l2-scratch rt) 'v2-active-recall-stun-until-by-tag (lambda () (make-hasheqv))))
   (define all-intents
@@ -15910,6 +16296,7 @@
              (strip-nuke-evac-tags (reverse rem-macro-intents))
              (strip-nuke-evac-tags (reverse sat-intents))
              (filter-tactical-intents-nuke-keepout other-tactical-intents)
+             (filter-tactical-intents-nuke-keepout endgame-sweep-intents)
              (strip-nuke-evac-tags (reverse last-stand-intents)))
      recall-stun-ht
      frame))
@@ -15944,7 +16331,8 @@
                        15.0))) ; physics: <=15.0t Main TownHall worker-rush perimeter
             enemy-units))
   (define active-worker-rush-melee-15t?
-    (and (>= (length main-enemy-workers-15t) 6) ; pro-data: >=6 enemy workers within 15.0t of Main TownHall
+    (and early-worker-rush-window-ok?
+         (>= (length main-enemy-workers-15t) 6) ; pro-data: >=6 enemy workers within 15.0t of Main TownHall
          (or (pair? leased-def-worker-tags)
              (for/or ([ew (in-list main-enemy-workers-15t)])
                (define ewx (exact->inexact (hash-ref ew 'x 9999.0)))
@@ -15996,7 +16384,7 @@
                 (cons (fp2:camera-bid 'home-defense hcx hcy 1.18 #t 12) ; governor-param: 1.18 crisis home-defense hold
                       boosted))))))
   (define all-cam-bids
-    (append nuke-evac-cam-bids eff-macro-cam-bids eff-tactical-cam-bids last-stand-cam-bids))
+    (append nuke-evac-cam-bids eff-macro-cam-bids eff-tactical-cam-bids endgame-sweep-cam-bids last-stand-cam-bids))
 
   (define fp-res
     (parameterize ([sb2:current-fairplay-fp4a-built-in-place-th-pts built-in-place-own-th-pts]
@@ -16184,6 +16572,11 @@
     (for ([p (in-list pending-last-stand-tags)])
       (when (fp2:emitted-cmd-sig-present? emitted-sigs (car p) (cdr p))
         (hash-set! last-stand-rally-ht (car p) frame)))
+    (when (and (vector? pending-endgame-sweep-commit)
+               (ormap (lambda (st) (fp2:emitted-cmd-sig-present? emitted-sigs st 23)) ; physics: 23 = ATTACK
+                      (vector-ref pending-endgame-sweep-commit 0)))
+      (hash-set! sweep-st 'last-sweep-order-frame frame)
+      (hash-set! sweep-st 'last-sweep-order-wp (vector-ref pending-endgame-sweep-commit 1)))
     (when (and pending-queen-tumor-qtag
                (fp2:emitted-cmd-sig-present? emitted-sigs pending-queen-tumor-qtag 3691)) ; physics: 3691 = BUILD_CREEPTUMOR_QUEEN
       (hash-set! (rt-l2-scratch rt) 'v2-last-tumor-spread-frame frame))

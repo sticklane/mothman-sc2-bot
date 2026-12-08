@@ -1549,6 +1549,251 @@
                   "W48-OPEN-2: Pure melee Zerglings redirect to unprotected outer Nexus runby instead of Cannon wall")
     (check-true (< (abs (- (squad-record-objective-y msq-cn) 48.0)) 5.0)
                 "W48-OPEN-2: Redirected Ling runby targets unprotected outer Nexus @(120, 48)"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 20. Wave 49 Lane 4: Anti-PF Melee Suicide Guard (#5186380), Winning-Endgame
+  ;;     Sweep (#5186446), Midgame Runby Prong & Offensive Rally Muster Guard
+  ;; ---------------------------------------------------------------------------
+  (test-case "W49-OPEN-1 (#5186380): Pure melee Ling/Bane cohort holds outside Planetary Fortress 7t range or redirects to unprotected base"
+    (define reg-pf (make-squad-registry))
+    (define z-ths-pf (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define drones-44 (mk-many 'drone 44 34.0 34.0 2.5))
+    ;; Pure melee light cohort: 16 Zerglings + 4 Banelings (10 sup, 0 Roach/Ravager/Lurker/BL backing)
+    (define ling-bane-pf
+      (append (mk-many 'zergling 16 106.0 100.0 1.8)
+              (mk-many 'baneling 4 105.0 100.0 1.5)))
+    (for ([u (in-list ling-bane-pf)]) (hash-set! (squad-registry-tag-owner reg-pf) (hash-ref u 'id) 'main-army))
+    (define msq-pf (hash-ref (squad-registry-squads reg-pf) 'main-army))
+    (set-squad-record-state! msq-pf 'commit)
+    (set-squad-record-state-entered-frame! msq-pf 13000)
+    ;; Single Planetary Fortress with repairing SCVs at (120, 100)
+    (define pf-fort (list (mk-bldg 'planetary-fortress 120.0 100.0 #:hp 1500.0 #:sh 0.0)))
+    (define pf-scvs (mk-many 'scv 6 121.0 100.0 1.5))
+    (define intent-pf
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(120.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define fp-pf
+      (build-frame-perception 13050 (append drones-44 ling-bane-pf) z-ths-pf pf-scvs pf-fort
+                              #:minerals 400 #:vespene 200 #:supply-used 54 #:supply-cap 80 #:race 'Zerg))
+    (define-values (svs-pf _nd-pf _hb-pf) (step-squad-registry! reg-pf fp-pf #f intent-pf))
+    (define main-pf (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pf))
+    (check-not-false main-pf)
+    (check-true (and (memq (squad-view-state main-pf) '(stage retreat)) #t)
+                "W49-OPEN-1 (#5186380): Pure melee Zergling/Baneling cohort does NOT suicide-commit into Planetary Fortress")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict main-pf)) 10.5)
+                "W49-OPEN-1: Anti-PF guard enforces >=10.5t standoff safely outside PF 7t range")
+
+    ;; With an unprotected enemy expansion @(120, 48) available, melee Lings redirect instead of hitting PF!
+    (define pf-plus-outer
+      (cons (mk-bldg 'orbital-command 120.0 48.0 #:hp 1500.0 #:sh 0.0) pf-fort))
+    (define fp-pf2
+      (build-frame-perception 13100 (append drones-44 ling-bane-pf) z-ths-pf pf-scvs pf-plus-outer
+                              #:minerals 400 #:vespene 200 #:supply-used 54 #:supply-cap 80 #:race 'Zerg))
+    (define-values (svs-pf2 _nd-pf2 _hb-pf2) (step-squad-registry! reg-pf fp-pf2 #f intent-pf))
+    (define main-pf2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pf2))
+    (check-not-false main-pf2)
+    (check-equal? (squad-view-state main-pf2) 'commit
+                  "W49-OPEN-1: Pure melee Lings redirect to unprotected outer expansion instead of Planetary Fortress")
+    (check-true (< (abs (- (squad-record-objective-y msq-pf) 48.0)) 5.0)
+                "W49-OPEN-1: Redirected runby targets unprotected outer OC @(120, 48)")
+
+    ;; Positive control: Zerg cohort WITH heavy BroodLord/Ravager siege backing IS allowed to siege Planetary Fortress!
+    (define reg-pf-heavy (make-squad-registry))
+    (define heavy-zerg
+      (append (mk-many 'brood-lord 6 106.0 100.0 1.8 #:flying? #t)
+              (mk-many 'ravager 6 105.0 100.0 1.8))) ; 42 sup pure siege/anti-armor backing!
+    (for ([u (in-list heavy-zerg)]) (hash-set! (squad-registry-tag-owner reg-pf-heavy) (hash-ref u 'id) 'main-army))
+    (define msq-pfh (hash-ref (squad-registry-squads reg-pf-heavy) 'main-army))
+    (set-squad-record-state! msq-pfh 'commit)
+    (set-squad-record-state-entered-frame! msq-pfh 13000)
+    (define fp-pfh
+      (build-frame-perception 13050 (append drones-44 heavy-zerg) z-ths-pf pf-scvs pf-fort
+                              #:minerals 400 #:vespene 200 #:supply-used 86 #:supply-cap 120 #:race 'Zerg))
+    (define-values (svs-pfh _nd-pfh _hb-pfh) (step-squad-registry! reg-pf-heavy fp-pfh #f intent-pf))
+    (define main-pfh (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pfh))
+    (check-equal? (squad-view-state main-pfh) 'commit
+                  "W49-OPEN-1 positive control: BroodLord/Ravager heavy siege backing commits cleanly against Planetary Fortress"))
+
+  (test-case "W49-OPEN-3 (#5186446): Winning-endgame 199-sup army with 0 visible enemies deterministically rotates pads -> 4 corners -> fog sectors in 'commit"
+    (define reg-ws (make-squad-registry))
+    (define t-ths-ws (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define scvs-58 (mk-many 'scv 58 34.0 34.0 2.5))
+    ;; 100+ army supply (~199 total supply) stuck at (80, 120) with 0 visible enemies
+    (define army-ws
+      (append (mk-many 'marauder 20 80.0 120.0 2.0)
+              (mk-many 'marine 30 82.0 120.0 2.0)
+              (mk-many 'siege-tank 10 78.0 120.0 2.0))) ; 100 army sup >= 80.0
+    (for ([u (in-list army-ws)]) (hash-set! (squad-registry-tag-owner reg-ws) (hash-ref u 'id) 'main-army))
+    (define msq-ws (hash-ref (squad-registry-squads reg-ws) 'main-army))
+    (set-squad-record-state! msq-ws 'stage)
+    (set-squad-record-state-entered-frame! msq-ws 30000)
+    ;; Stale OWM with 1 confirmed base at (150, 150) + expansion pads (simulating #5186446 eB=1/2 deadlock!)
+    (define owm-ws (make-opponent-world-model 'Terran))
+    (set-opponent-world-model-pads!
+     owm-ws
+     (list (pad-belief-entry 'enemy-main 150.0 150.0 'confirmed-base #f -9999 10000)
+           (pad-belief-entry 'enemy-natural 120.0 150.0 'unscouted #f -9999 -9999)
+           (pad-belief-entry 'enemy-third 34.0 74.0 'unscouted #f -9999 -9999)))
+    (set-opponent-world-model-pads-initialized?! owm-ws #t)
+    (set-opponent-world-model-last-summary! owm-ws (mk-owm-summary 30000 'Terran 0.0 0.0 (hasheq 'command-center 1) 0))
+    (define intent-ws
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:harass-enabled? #f
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    ;; Tick 1 (f=30000): starts zero-visible-enemy timer
+    (step-squad-registry! reg-ws
+                          (build-frame-perception 30000 (append scvs-58 army-ws) t-ths-ws '() '()
+                                                  #:supply-used 199 #:supply-cap 200 #:race 'Terran)
+                          owm-ws intent-ws)
+    ;; Tick 2 (f=30460, +460f >= 448f = 20s): winning-endgame-sweep activates, forces 'commit onto Stage 1 pad!
+    (define-values (svs-ws1 _nd-ws1 _hb-ws1)
+      (step-squad-registry! reg-ws
+                            (build-frame-perception 30460 (append scvs-58 army-ws) t-ths-ws '() '()
+                                                    #:supply-used 199 #:supply-cap 200 #:race 'Terran)
+                            owm-ws intent-ws))
+    (define main-ws1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ws1))
+    (check-equal? (squad-view-state main-ws1) 'commit
+                  "W49-OPEN-3 (#5186446): Winning 199-sup army with >=20s 0-visible enemies forces 'commit sweep (never 'stage)")
+    (define tmeta-ws1 (hash-ref (squad-registry-tether-map reg-ws) 0 (hasheq)))
+    (check-true (hash-ref tmeta-ws1 'winning-endgame-sweep-active? #f)
+                "W49-OPEN-3: nav-meta publishes winning-endgame-sweep-active? = #t")
+    (define wp1 (cons (squad-record-objective-x msq-ws) (squad-record-objective-y msq-ws)))
+    ;; Tick 3 (f=30920, +460f >= 448f dwell without sighting): MUST deterministically advance to a DIFFERENT waypoint!
+    (step-squad-registry! reg-ws
+                          (build-frame-perception 30920 (append scvs-58 army-ws) t-ths-ws '() '()
+                                                  #:supply-used 199 #:supply-cap 200 #:race 'Terran)
+                          owm-ws intent-ws)
+    (define wp2 (cons (squad-record-objective-x msq-ws) (squad-record-objective-y msq-ws)))
+    (check-true (> (dist2d (car wp1) (cdr wp1) (car wp2) (cdr wp2)) 8.0)
+                "W49-OPEN-3: After 20s (448f) zero-sighting dwell, sweep deterministically rotates to next unvisited pad")
+    ;; Tick 4 (f=30960, army unit arrives within <=14t of wp2): MUST immediately advance without waiting 20s!
+    (define arrived-army
+      (cons (mk-unit 'marine (car wp2) (cdr wp2) #:id (hash-ref (car army-ws) 'id))
+            (cdr army-ws)))
+    (step-squad-registry! reg-ws
+                          (build-frame-perception 30960 (append scvs-58 arrived-army) t-ths-ws '() '()
+                                                  #:supply-used 199 #:supply-cap 200 #:race 'Terran)
+                          owm-ws intent-ws)
+    (define wp3 (cons (squad-record-objective-x msq-ws) (squad-record-objective-y msq-ws)))
+    (check-true (> (dist2d (car wp2) (cdr wp2) (car wp3) (cdr wp3)) 8.0)
+                "W49-OPEN-3: Squad arrival within <=14t immediately advances sweep waypoint")
+    ;; Advance through remaining pads -> verify sweep reaches 4 playable map corners!
+    (define visited-pts (list wp1 wp2 wp3))
+    (for ([k (in-range 6)])
+      (define fk (+ 31420 (* k 460)))
+      (step-squad-registry! reg-ws
+                            (build-frame-perception fk (append scvs-58 army-ws) t-ths-ws '() '()
+                                                    #:supply-used 199 #:supply-cap 200 #:race 'Terran)
+                            owm-ws intent-ws)
+      (set! visited-pts (cons (cons (squad-record-objective-x msq-ws) (squad-record-objective-y msq-ws)) visited-pts)))
+    (check-true (ormap (lambda (pt) (and (<= (dist2d (car pt) (cdr pt) 34.0 74.0) 8.0))) visited-pts)
+                "W49-OPEN-3: Sweep deterministically visits hidden outer base pad (34, 74)")
+    (check-true (ormap (lambda (pt) (or (< (car pt) 35.0) (> (car pt) 150.0))) visited-pts)
+                "W49-OPEN-3: Sweep cycles onward into map corner / fog-sector waypoints"))
+
+  (test-case "W49-OPEN-5: Midgame 5:30-11:30 batched runby prong onto enemy 3rd/4th & offensive rally muster guard for Zerg iso2"
+    ;; 1a. Midgame (frame=10000 in 7392..15456) >=34-sup Zerg army with >=8 Lings + unbreached home detaches ONE batched runby prong!
+    (define reg-rb (make-squad-registry))
+    (define z-ths-rb (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 32.0 60.0 #:hp 1500.0 #:sh 0.0)))
+    (define drones-54 (mk-many 'drone 54 34.0 34.0 2.5))
+    (define roaches-16 (mk-many 'roach 16 62.0 36.0 2.0)) ; 32.0 sup core
+    (define lings-16-rb (mk-many 'zergling 16 64.0 38.0 1.8)) ; 8.0 sup fast mobile runby pool -> total 40.0 >= 34.0!
+    (for ([u (in-list (append roaches-16 lings-16-rb))])
+      (hash-set! (squad-registry-tag-owner reg-rb) (hash-ref u 'id) 'main-army))
+    (define owm-rb (make-opponent-world-model 'Terran))
+    (set-opponent-world-model-pads!
+     owm-rb
+     (list (pad-belief-entry 'enemy-main 150.0 150.0 'confirmed-base #f -9999 8000)
+           (pad-belief-entry 'enemy-natural 126.0 150.0 'confirmed-base #f -9999 8000)
+           (pad-belief-entry 'enemy-third 150.0 100.0 'confirmed-base #f -9999 8000))) ; exposed enemy 3rd @(150, 100)!
+    (set-opponent-world-model-pads-initialized?! owm-rb #t)
+    (set-opponent-world-model-last-summary! owm-rb (mk-owm-summary 10000 'Terran 36.0 2500.0 (hasheq 'command-center 3) 2))
+    (define intent-rb
+      (make-default-macro-tactical-intent
+       #:posture 'macro-expand
+       #:harass-enabled? #t
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 60.0))))
+    (define enemy-nat-def (append (mk-many 'marine 10 126.0 150.0 1.8)
+                                  (mk-many 'marauder 4 125.0 149.0 1.5))) ; enemy main army guarding Natural @(126, 150)
+    (define-values (svs-rb _nd-rb _hb-rb)
+      (step-squad-registry! reg-rb
+                            (build-frame-perception 10000 (append drones-54 roaches-16 lings-16-rb) z-ths-rb enemy-nat-def '()
+                                                    #:supply-used 94 #:supply-cap 120 #:race 'Zerg)
+                            owm-rb intent-rb))
+    (define hp-rb (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-rb))
+    (check-not-false hp-rb "W49-OPEN-5: Midgame >=34-sup Zerg army detaches batched 'harass-prong-a runby prong")
+    (check-true (>= (length (squad-view-unit-tags hp-rb)) 8)
+                "W49-OPEN-5: Detached Zergling runby prong has >=8 units (>=4 FP-8 compliant)")
+    (check-true (and (>= (squad-view-supply hp-rb) 4.0) (<= (squad-view-supply hp-rb) 8.0))
+                "W49-OPEN-5: Detached runby prong stays bounded within 4..8 supply")
+    (define main-rb (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-rb))
+    (check-true (>= (squad-view-supply main-rb) 24.0)
+                "W49-OPEN-5: Main army retains >=24 supply core after detaching runby prong")
+    (define hsq-rb (hash-ref (squad-registry-squads reg-rb) 'harass-prong-a))
+    (check-true (< (dist2d (squad-record-objective-x hsq-rb) (squad-record-objective-y hsq-rb) 150.0 100.0) 10.0)
+                "W49-OPEN-5: Runby prong targets enemy's exposed 3rd expansion @(150, 100) away from enemy army")
+    ;; Verify runby prong retreats cleanly when encountering heavily outnumbering defenders (<0.50x local parity)!
+    (define hp-tags-rb (squad-view-unit-tags hp-rb))
+    (define moved-runby-lings
+      (for/list ([t (in-list hp-tags-rb)] [i (in-naturals)])
+        (mk-unit 'zergling (+ 144.0 (* 0.3 i)) 100.0 #:id t)))
+    (define heavy-3rd-def (append (mk-many 'hellbat 6 149.0 100.0 1.5)
+                                  (mk-many 'marine 10 150.0 101.0 1.8)))
+    (define-values (svs-rb-ret _nd-rbr _hb-rbr)
+      (step-squad-registry! reg-rb
+                            (build-frame-perception 10100 (append drones-54 roaches-16 moved-runby-lings) z-ths-rb
+                                                    (append enemy-nat-def heavy-3rd-def) '()
+                                                    #:supply-used 94 #:supply-cap 120 #:race 'Zerg)
+                            owm-rb intent-rb))
+    (define hp-rb-ret (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-rb-ret))
+    (check-not-false hp-rb-ret)
+    (check-equal? (squad-view-state hp-rb-ret) 'retreat
+                  "W49-OPEN-5: Runby prong retreats cleanly when heavily outnumbered (<0.50x local parity)")
+
+    ;; 1b. Offensive Rally Muster Guard: when main-army is forward (>26t from stage-anchor), <6.0-sup fresh spawns
+    ;; MUST hold in 'reinforce-staging ('regroup) instead of trickling solo across map!
+    (define reg-om (make-squad-registry))
+    (define fwd-main-z (mk-many 'roach 12 120.0 120.0 2.0)) ; 24 sup forward (>26t from home ~(54, 32))
+    (for ([u (in-list fwd-main-z)]) (hash-set! (squad-registry-tag-owner reg-om) (hash-ref u 'id) 'main-army))
+    (define msq-om (hash-ref (squad-registry-squads reg-om) 'main-army))
+    (set-squad-record-state! msq-om 'commit)
+    (set-squad-record-state-entered-frame! msq-om 10500)
+    (define fresh-4-sup (append (mk-many 'zergling 4 50.0 34.0 1.2)
+                                (mk-many 'hydralisk 1 51.0 34.0 1.0))) ; 4.0 sup < 6.0 CONVOY-MIN-SUPPLY!
+    (define intent-om
+      (make-default-macro-tactical-intent
+       #:posture 'macro-expand
+       #:harass-enabled? #f
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define-values (svs-om _nd-om _hb-om)
+      (step-squad-registry! reg-om
+                            (build-frame-perception 10600 (append drones-54 fwd-main-z fresh-4-sup) z-ths-rb '() '()
+                                                    #:supply-used 82 #:supply-cap 110 #:race 'Zerg)
+                            #f intent-om))
+    (define reinf-om (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-om))
+    (check-not-false reinf-om "W49-OPEN-5: <6.0-sup fresh spawns stay in 'reinforce-staging when main-army is >26t forward")
+    (check-equal? (squad-view-state reinf-om) 'regroup
+                  "W49-OPEN-5: Offensive rally muster guard holds <6.0-sup spawns in 'regroup at stage-anchor (no solo cross-map trickle)")
+    ;; Once cohesive >=6.0-sup convoy forms (add 2 more Hydras -> 8.0 sup >= 6.0), muster guard releases!
+    (define fresh-8-sup (append fresh-4-sup (mk-many 'hydralisk 2 50.5 34.5 1.0)))
+    (step-squad-registry! reg-om
+                          (build-frame-perception 10680 (append drones-54 fwd-main-z fresh-8-sup) z-ths-rb '() '()
+                                                  #:supply-used 86 #:supply-cap 110 #:race 'Zerg)
+                          #f intent-om)
+    (check-false (hash-ref (squad-registry-visited-sweep-pads reg-om) 'offensive-rally-muster-hold? #t)
+                 "W49-OPEN-5: Offensive rally muster hold releases cleanly once cohesive >=6.0-sup convoy forms"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

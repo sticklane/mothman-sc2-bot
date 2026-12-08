@@ -46,6 +46,7 @@
                   rt-zero-econ-last-stand?
                   live-bot-runtime-posture
                   rt-l2-scratch
+                  rt-endgame-sweep-state
                   rt-cheese-committed?)
          (only-in "../lib/sc2-protobuf-ws.rkt"
                   encode-uint32
@@ -5853,7 +5854,229 @@
            (hash 'id 99711 'type 'barracks 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
      (append (for/list ([i (in-range 12)]) (hash 'id (+ 99720 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
              (list (hash 'id 99740 'type 'reaper 'x 36.0 'y 34.0 'hp 60 'max-hp 60)))
-     '(99740)))))
+     '(99740)))
+
+  (test-case "W49-OPEN-1: Hard-gate worker-rush & defend-worker-rush to < 3:30 (4704f), <= 4.0 combat sup, and 0 nearby PF/Bunker/Tank"
+    (define own-hatches
+      (list (hash 'id 98001 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 98002 'type 'hatchery 'x 58.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)))
+    (define own-drones
+      (for/list ([i (in-range 14)])
+        (hash 'id (+ 98010 i) 'type 'drone 'x (+ 29.0 (* 0.3 i)) 'y 32.0 'hp 40 'max-hp 40)))
+    (define repairing-scvs-6
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 98100 i) 'type 'scv 'x (+ 70.0 (* 0.5 i)) 'y 32.0 'hp 45 'max-hp 45)))
+    (define proxy-pf
+      (list (hash 'id 98150 'type 'planetary-fortress 'x 72.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)))
+    (define proxy-bunker
+      (list (hash 'id 98151 'type 'bunker 'x 72.0 'y 32.0 'hp 400 'max-hp 400 'build-progress 1.0)))
+    (define rush-probes-12
+      (for/list ([i (in-range 12)])
+        (hash 'id (+ 98200 i) 'type 'probe 'x (+ 40.0 (* 0.4 i)) 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)))
+    (define enemy-marines-6
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 98250 i) 'type 'marine 'x (+ 44.0 (* 0.4 i)) 'y 34.0 'hp 45 'max-hp 45)))
+    ;; 1a. Frame-perception unit checks
+    (define fp-real-12probe
+      (build-frame-perception 1500 own-drones (list (car own-hatches)) rush-probes-12 '() #:race 'Zerg))
+    (check-true (threat-summary-worker-rush? (fp-threat-summary fp-real-12probe))
+                "Real 12-Probe rush at f=1500 (1:07) must still trigger threat-summary-worker-rush?")
+    (define fp-pf-f8200
+      (build-frame-perception 8200 own-drones own-hatches repairing-scvs-6 proxy-pf #:race 'Zerg))
+    (check-false (threat-summary-worker-rush? (fp-threat-summary fp-pf-f8200))
+                 "6 repairing SCVs at proxy PF at f=8200 (6:06, #5186380) must NEVER trigger worker-rush")
+    (define fp-probes-f24000
+      (build-frame-perception 24000 own-drones own-hatches (take rush-probes-12 6) '() #:race 'Zerg))
+    (check-false (threat-summary-worker-rush? (fp-threat-summary fp-probes-f24000))
+                 "6 enemy Probes near expansion at f=24000 (17:50, #5187140) must NEVER trigger worker-rush")
+    (define fp-early-pf
+      (build-frame-perception 3000 own-drones own-hatches repairing-scvs-6 proxy-pf #:race 'Zerg))
+    (check-false (threat-summary-worker-rush? (fp-threat-summary fp-early-pf))
+                 "Early (<3:30) proxy PF within 30t with repairing SCVs must NOT trigger worker-rush")
+    (define fp-early-bunker
+      (build-frame-perception 3000 own-drones own-hatches repairing-scvs-6 proxy-bunker #:race 'Zerg))
+    (check-false (threat-summary-worker-rush? (fp-threat-summary fp-early-bunker))
+                 "Early (<3:30) proxy Bunker within 30t with repairing SCVs must NOT trigger worker-rush")
+    (define fp-early-combat-pull
+      (build-frame-perception 3000 own-drones (list (car own-hatches))
+                              (append (take rush-probes-12 6) enemy-marines-6) '() #:race 'Zerg))
+    (check-false (threat-summary-worker-rush? (fp-threat-summary fp-early-combat-pull))
+                 "Early (<3:30) 6-Marine (>4.0 combat sup) + 6-worker pull must NOT trigger pure worker-rush")
+
+    ;; 1b. Closed-loop step-live-bot-runtime! checks (#5186380 f=8200, #5187140 f=24000, real f=1500)
+    (define mps-w49
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 98300 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define rt-pf (make-live-bot-runtime #:race 'Zerg))
+    (for ([f (in-range 8200 8232 8)])
+      (define r
+        (step-live-bot-runtime!
+         rt-pf
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+               'minerals 400 'gas 150 'supply-used 52 'supply-cap 66
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+               'enemy-x 160.0 'enemy-y 160.0
+               'ally-buildings (append own-hatches
+                                       (list (hash 'id 98003 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+                                             (hash 'id 98004 'type 'roach-warren 'x 38.0 'y 36.0 'hp 850 'max-hp 850 'build-progress 1.0)))
+               'ally-units (append own-drones
+                                   (for/list ([i (in-range 6)])
+                                     (hash 'id (+ 98050 i) 'type 'roach 'x (+ 48.0 (* 0.5 i)) 'y 32.0 'hp 145 'max-hp 145)))
+               'enemy-units repairing-scvs-6
+               'enemy-buildings proxy-pf
+               'mineral-patches mps-w49)))
+      (define pline (hash-ref (hash-ref r 'telemetry) 'priority-log-line ""))
+      (check-not-eq? (live-bot-runtime-posture rt-pf) 'defend-worker-rush
+                     (format "#5186380 repro f=~a: proxy PF + 6 SCVs must NEVER set defend-worker-rush posture" f))
+      (check-false (regexp-match? #rx"post=defend-worker-rush" pline)
+                   (format "#5186380 repro f=~a: MACRO_V2 log must NOT show post=defend-worker-rush (got ~a)" f pline)))
+
+    (define rt-late (make-live-bot-runtime #:race 'Zerg))
+    (for ([f (in-range 24000 24032 8)])
+      (define r
+        (step-live-bot-runtime!
+         rt-late
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+               'minerals 800 'gas 400 'supply-used 110 'supply-cap 130
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+               'enemy-x 160.0 'enemy-y 160.0
+               'ally-buildings (append own-hatches
+                                       (list (hash 'id 98003 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)))
+               'ally-units own-drones
+               'enemy-units (take rush-probes-12 6)
+               'enemy-buildings '()
+               'mineral-patches mps-w49)))
+      (define pline (hash-ref (hash-ref r 'telemetry) 'priority-log-line ""))
+      (check-not-eq? (live-bot-runtime-posture rt-late) 'defend-worker-rush
+                     (format "#5187140 repro f=~a: late-game 6 Probes must NEVER set defend-worker-rush posture" f))
+      (check-false (regexp-match? #rx"post=defend-worker-rush" pline)
+                   (format "#5187140 repro f=~a: MACRO_V2 log must NOT show post=defend-worker-rush" f)))
+
+    (define rt-real (make-live-bot-runtime #:race 'Zerg))
+    (define saw-real-wr? #f)
+    (for ([f (in-range 1500 1540 8)])
+      (define r
+        (step-live-bot-runtime!
+         rt-real
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+               'minerals 200 'gas 0 'supply-used 14 'supply-cap 22
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+               'enemy-x 160.0 'enemy-y 160.0
+               'ally-buildings (list (car own-hatches))
+               'ally-units own-drones
+               'enemy-units rush-probes-12
+               'enemy-buildings '()
+               'mineral-patches mps-w49)))
+      (define pline (hash-ref (hash-ref r 'telemetry) 'priority-log-line ""))
+      (when (or (eq? (live-bot-runtime-posture rt-real) 'defend-worker-rush)
+                (regexp-match? #rx"post=defend-worker-rush" pline))
+        (set! saw-real-wr? #t)))
+    (check-true saw-real-wr?
+                "Real 12-Probe rush at f=1500 must STILL trigger defend-worker-rush cleanly"))
+
+  (test-case "W49-OPEN-3: Winning-endgame sweep (sup >= 90, 0 visible enemies >= 25s) advances across pads + corners with active orders and 0 FP-8 violations"
+    (define exp-pads-sw
+      '((32.0 . 32.0) (58.0 . 32.0) (32.0 . 60.0)
+        (160.0 . 160.0) (134.0 . 160.0) (34.0 . 74.0)))
+    (define mps-sw
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 98400 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define ally-bldgs-sw
+      (list (hash 'id 98410 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 20.0)
+            (hash 'id 98411 'type 'orbital-command 'x 58.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 20.0)))
+    (define (make-army-at ax ay)
+      (append
+       (for/list ([i (in-range 12)])
+         (hash 'id (+ 98420 i) 'type 'scv 'x (+ 29.0 (* 0.3 i)) 'y 32.0 'hp 45 'max-hp 45))
+       (for/list ([i (in-range 30)])
+         (hash 'id (+ 98500 i) 'type 'marauder
+               'x (+ ax (* 0.3 (modulo i 6))) 'y (+ ay (* 0.3 (quotient i 6)))
+               'hp 125 'max-hp 125))
+       (for/list ([i (in-range 30)])
+         (hash 'id (+ 98600 i) 'type 'marine
+               'x (+ ax 2.5 (* 0.3 (modulo i 6))) 'y (+ ay (* 0.3 (quotient i 6)))
+               'hp 45 'max-hp 45))
+       (for/list ([i (in-range 4)])
+         (hash 'id (+ 98700 i) 'type 'medivac
+               'x (+ ax 1.0 (* 0.5 i)) 'y (+ ay 2.0)
+               'hp 150 'max-hp 150 'energy 100 'flying? #t))))
+    (define rt-sw (make-live-bot-runtime #:race 'Terran))
+    (define step-pairs-sw '())
+    (define seen-active-wps (mutable-set))
+    (define emitted-atk-targets (mutable-set))
+    (define emitted-atk-cmd-cnt 0)
+    (define army-x 134.0)
+    (define army-y 160.0)
+    (define moved-to-first-wp? #f)
+    (define sweep-activated? #f)
+    ;; Run from f=28000 through f=29760 (78.6s total: 25s trigger + >53s covering arrival + multiple 20s dwell timeouts)
+    (for ([f (in-range 28000 29776 16)])
+      (define r
+        (step-live-bot-runtime!
+         rt-sw
+         (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+               'minerals 2000 'gas 1000 'supply-used 150 'supply-cap 200
+               'map-width 200.0 'map-height 200.0
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+               'enemy-x 160.0 'enemy-y 160.0
+               'expansion-pads exp-pads-sw
+               'ally-buildings ally-bldgs-sw
+               'ally-units (make-army-at army-x army-y)
+               'enemy-units '()
+               'enemy-buildings '()
+               'mineral-patches mps-sw)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! step-pairs-sw (cons (cons f fp-r) step-pairs-sw))
+      (define sw-st (rt-endgame-sweep-state rt-sw))
+      (when (hash-ref sw-st 'sweep-active? #f)
+        (set! sweep-activated? #t)
+        (define awp (hash-ref sw-st 'active-wp #f))
+        (when (pair? awp)
+          (set-add! seen-active-wps (cons (exact-round (car awp)) (exact-round (cdr awp))))
+          ;; Simulate army arriving at the very first sweep waypoint to prove <=14t visit advancement,
+          ;; then stay stationary so subsequent waypoints prove the 20s (448f) dwell timeout!
+          (when (and (not moved-to-first-wp?) (>= f 28640))
+            (set! moved-to-first-wp? #t)
+            (set! army-x (car awp))
+            (set! army-y (cdr awp)))))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (>= f 28560)
+                   (memv (fairplay-unit-cmd-ability-id cmd) '(16 23))
+                   (>= (length (fairplay-unit-cmd-unit-tags cmd)) 4))
+          (set! emitted-atk-cmd-cnt (+ emitted-atk-cmd-cnt 1))
+          (set-add! emitted-atk-targets
+                    (cons (exact-round (fairplay-unit-cmd-target-x cmd))
+                          (exact-round (fairplay-unit-cmd-target-y cmd)))))))
+    (define sw-st-final (rt-endgame-sweep-state rt-sw))
+    (define sw-wps (hash-ref sw-st-final 'waypoints '()))
+    (check-true sweep-activated?
+                "Winning-endgame sweep must activate once sup >= 80 and 0 enemies visible for >= 25s (560f)")
+    (check-true (ormap (lambda (pt) (and (<= (abs (- (car pt) 34.0)) 1.0) (<= (abs (- (cdr pt) 74.0)) 1.0))) sw-wps)
+                "Sweep waypoint list must include #5186446 hidden expansion pad (34, 74)")
+    (check-true (ormap (lambda (pt) (or (>= (car pt) 166.0) (>= (cdr pt) 166.0) (<= (car pt) 26.0) (<= (cdr pt) 26.0))) sw-wps)
+                "Sweep waypoint list must include playable map corners beyond expansion pads")
+    (check-true (>= (set-count seen-active-wps) 3)
+                (format "Sweep must deterministically advance across >= 3 distinct waypoints via visit + 20s dwell timeout (got ~a: ~s)"
+                        (set-count seen-active-wps) (set->list seen-active-wps)))
+    (check-true (>= emitted-atk-cmd-cnt 2)
+                (format "Sweep must keep emitting batched army orders instead of stalling at orders=0 (got ~a)" emitted-atk-cmd-cnt))
+    (check-true (>= (set-count emitted-atk-targets) 2)
+                (format "Sweep wire commands must target >= 2 distinct map coordinates (got ~a: ~s)"
+                        (set-count emitted-atk-targets) (set->list emitted-atk-targets)))
+    (define sw-aud
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse step-pairs-sw) #:initial-cam-xy '(32.0 . 32.0))
+       29776 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref sw-aud 'metrics) 'offscreen_viewport_violations) 0
+                  "W49-OPEN-3 sweep must produce 0 off-screen viewport violations")
+    (check-equal? (hash-ref (hash-ref sw-aud 'metrics) 'drill_stack_violations) 0
+                  "W49-OPEN-3 sweep must produce 0 drill stack violations")
+    (check-equal? (hash-ref (hash-ref sw-aud 'metrics) 'decel_skips) 0
+                  "W49-OPEN-3 sweep must produce 0 mineral decel skips")
+    (check-equal? (hash-ref (hash-ref sw-aud 'metrics) 'fixation_lock_violations) 0
+                  "W49-OPEN-3 sweep must produce 0 fixation lock violations")
+    (check-true (hash-ref (hash-ref sw-aud 'gates) 'FP8_SELECTION_COHESION #t)
+                "W49-OPEN-3 sweep must pass FP8_SELECTION_COHESION with 0 FP-8 violations"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))
