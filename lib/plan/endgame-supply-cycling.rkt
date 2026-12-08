@@ -23,6 +23,7 @@
                   frame-perception?
                   frame-perception-frame
                   frame-perception-ally-combat-units
+                  frame-perception-ally-workers
                   frame-perception-ally-ths
                   frame-perception-enemy-combat-units
                   frame-perception-enemy-ths
@@ -50,6 +51,11 @@
  SC2-ENDGAME-TRIM-MIN-BASES
  SC2-ENDGAME-TRIM-MIN-MINERALS
  SC2-ENDGAME-TRIM-MIN-GAS
+ SC2-ENDGAME-MINEDOUT-CYCLE-MIN-SUPPLY
+ SC2-ENDGAME-MINEDOUT-SURPLUS-WORKERS
+ SC2-ENDGAME-MINEDOUT-LOW-GAS
+ SC2-ENDGAME-MINEDOUT-LOW-GAS-RATE
+ SC2-ENDGAME-WORKER-COHORT-MIN
  SC2-ENDGAME-CYCLING-MIN-SUPPLY
  SC2-ENDGAME-T1-SUPPRESS-MAX-SUPPLY-LEFT
  SC2-ENDGAME-T1-SUPPRESS-MIN-GAS
@@ -143,6 +149,11 @@
 (define SC2-ENDGAME-TRIM-FULL-MINERALS      3000.0) ; pro-data: deep mineral bank completing full worker trim
 (define SC2-ENDGAME-TRIM-FULL-GAS           1600.0) ; pro-data: deep gas bank completing full worker trim
 (define SC2-ENDGAME-ZERG-STATIC-D-RESERVE   600.0)  ; physics: keep >= 600M remax buffer when morphing Spines/Spores
+(define SC2-ENDGAME-MINEDOUT-CYCLE-MIN-SUPPLY 160.0) ; pro-data: >= 160 supply on mined-out/gas-depleted economy unlocks surplus worker cycling
+(define SC2-ENDGAME-MINEDOUT-SURPLUS-WORKERS  12)    ; physics: >= 12 workers above W* triggers mined-out surplus worker cycling
+(define SC2-ENDGAME-MINEDOUT-LOW-GAS          50.0)  ; physics: < 50G banked vespene marks gas-depleted endgame
+(define SC2-ENDGAME-MINEDOUT-LOW-GAS-RATE     0.5)   ; physics: < 0.5 G/s vespene inflow marks exhausted geysers
+(define SC2-ENDGAME-WORKER-COHORT-MIN         6)     ; pro-data: >= 6-worker fair-play cohort guarantees FP-4/FP-8 compliance
 
 ;; Post-190-supply quality ratchet & supply-cycling raid thresholds
 (define SC2-ENDGAME-CYCLING-MIN-SUPPLY          190.0) ; pro-data: post-190 supply quality ratchet onset
@@ -693,7 +704,9 @@
          #:orbital-count [raw-orbital-count 0]
          #:rich-geyser-count [raw-rich-geysers 0]
          #:live-workers [raw-live-workers 12]
-         #:cheese-worker-cap [cheese-worker-cap #f])
+         #:cheese-worker-cap [cheese-worker-cap #f]
+         #:live-mining-bases [raw-live-mining-bases #f]
+         #:gas-rate [raw-gas-rate #f])
   (define race (normalize-race-sym raw-race))
   (define active-bases (max 0 (inexact->exact (floor (exact->inexact raw-active-bases)))))
   (define pending-bases (max 0 (inexact->exact (floor (exact->inexact raw-pending-bases)))))
@@ -726,12 +739,25 @@
                  (inexact->exact (ceiling (exact->inexact pro-worker-target)))
                  base-sat-demand)))
 
-     ;; Post-maxout trim gate: only trim when maxed/near-maxed on 4+ bases AND banked
+     ;; Post-maxout trim gate: trim when maxed/near-maxed on 4+ bases AND banked,
+     ;; OR on a mined-out/gas-depleted economy (supply >= 160, workers >= W* + 12)
+     (define pro-w-ceil (inexact->exact (ceiling (exact->inexact pro-worker-target))))
+     (define eff-minedout-ref
+       (if (> pro-w-ceil 0) pro-w-ceil untrimmed-cap))
+     (define mined-out-trim-ok?
+       (and (>= supply-used SC2-ENDGAME-MINEDOUT-CYCLE-MIN-SUPPLY)
+            (>= (- live-w eff-minedout-ref) SC2-ENDGAME-MINEDOUT-SURPLUS-WORKERS)
+            (or (and (real? raw-live-mining-bases) (<= raw-live-mining-bases 1))
+                (and (not (real? raw-live-mining-bases)) (<= active-bases 1))
+                (and (< gas-bank SC2-ENDGAME-MINEDOUT-LOW-GAS)
+                     (real? raw-gas-rate)
+                     (< raw-gas-rate SC2-ENDGAME-MINEDOUT-LOW-GAS-RATE)))))
      (define trim-gate-ok?
-       (and (>= supply-used SC2-ENDGAME-TRIM-MIN-SUPPLY)
-            (>= active-bases SC2-ENDGAME-TRIM-MIN-BASES)
-            (>= min-bank SC2-ENDGAME-TRIM-MIN-MINERALS)
-            (>= gas-bank SC2-ENDGAME-TRIM-MIN-GAS)))
+       (or mined-out-trim-ok?
+           (and (>= supply-used SC2-ENDGAME-TRIM-MIN-SUPPLY)
+                (>= active-bases SC2-ENDGAME-TRIM-MIN-BASES)
+                (>= min-bank SC2-ENDGAME-TRIM-MIN-MINERALS)
+                (>= gas-bank SC2-ENDGAME-TRIM-MIN-GAS))))
 
      (define surplus-ocs
        (if (eq? race 'Terran)
@@ -739,33 +765,37 @@
            0))
 
      (define final-cap
-       (if (not trim-gate-ok?)
-           untrimmed-cap
-           (let* ([sup-t (clamp-fl (/ (- supply-used SC2-ENDGAME-TRIM-MIN-SUPPLY)
-                                      (- SC2-ENDGAME-MAX-SUPPLY SC2-ENDGAME-TRIM-MIN-SUPPLY))
-                                   0.0 1.0)]
-                  [min-t (clamp-fl (/ (- min-bank SC2-ENDGAME-TRIM-MIN-MINERALS)
-                                      (- SC2-ENDGAME-TRIM-FULL-MINERALS SC2-ENDGAME-TRIM-MIN-MINERALS))
-                                   0.0 1.0)]
-                  [gas-t (clamp-fl (/ (- gas-bank SC2-ENDGAME-TRIM-MIN-GAS)
-                                      (- SC2-ENDGAME-TRIM-FULL-GAS SC2-ENDGAME-TRIM-MIN-GAS))
-                                   0.0 1.0)]
-                  [blend (* 0.5 (+ sup-t (min min-t gas-t)))]
-                  [race-hi (case race
-                             [(Protoss) SC2-ENDGAME-TRIM-WORKERS-CEILING-HI]
-                             [(Zerg)    (sub1 SC2-ENDGAME-TRIM-WORKERS-CEILING-HI)]
-                             [else      (- SC2-ENDGAME-TRIM-WORKERS-CEILING-HI 2)])]
-                  [race-lo (case race
-                             [(Protoss) (+ SC2-ENDGAME-TRIM-WORKERS-CEILING-LO 2)]
-                             [else      SC2-ENDGAME-TRIM-WORKERS-CEILING-LO])]
-                  [raw-trimmed (+ (* (- 1.0 blend) race-hi) (* blend race-lo))]
-                  [mule-deduct (if (eq? race 'Terran)
-                                   (* SC2-ENDGAME-MULE-WORKERS-PER-SURPLUS-OC surplus-ocs)
-                                   0.0)]
-                  [adj-trimmed (inexact->exact (round (- raw-trimmed mule-deduct)))])
-             (min untrimmed-cap
-                  (max (if (eq? race 'Terran) SC2-ENDGAME-TERRAN-TRIM-FLOOR SC2-ENDGAME-TRIM-WORKERS-CEILING-LO)
-                       adj-trimmed)))))
+       (cond
+         [mined-out-trim-ok?
+          (max 12 (min untrimmed-cap eff-minedout-ref))] ; physics: >= 12 worker floor on mined-out economy
+         [(not trim-gate-ok?)
+          untrimmed-cap]
+         [else
+          (let* ([sup-t (clamp-fl (/ (- supply-used SC2-ENDGAME-TRIM-MIN-SUPPLY)
+                                     (- SC2-ENDGAME-MAX-SUPPLY SC2-ENDGAME-TRIM-MIN-SUPPLY))
+                                  0.0 1.0)]
+                 [min-t (clamp-fl (/ (- min-bank SC2-ENDGAME-TRIM-MIN-MINERALS)
+                                     (- SC2-ENDGAME-TRIM-FULL-MINERALS SC2-ENDGAME-TRIM-MIN-MINERALS))
+                                  0.0 1.0)]
+                 [gas-t (clamp-fl (/ (- gas-bank SC2-ENDGAME-TRIM-MIN-GAS)
+                                     (- SC2-ENDGAME-TRIM-FULL-GAS SC2-ENDGAME-TRIM-MIN-GAS))
+                                  0.0 1.0)]
+                 [blend (* 0.5 (+ sup-t (min min-t gas-t)))]
+                 [race-hi (case race
+                            [(Protoss) SC2-ENDGAME-TRIM-WORKERS-CEILING-HI]
+                            [(Zerg)    (sub1 SC2-ENDGAME-TRIM-WORKERS-CEILING-HI)]
+                            [else      (- SC2-ENDGAME-TRIM-WORKERS-CEILING-HI 2)])]
+                 [race-lo (case race
+                            [(Protoss) (+ SC2-ENDGAME-TRIM-WORKERS-CEILING-LO 2)]
+                            [else      SC2-ENDGAME-TRIM-WORKERS-CEILING-LO])]
+                 [raw-trimmed (+ (* (- 1.0 blend) race-hi) (* blend race-lo))]
+                 [mule-deduct (if (eq? race 'Terran)
+                                  (* SC2-ENDGAME-MULE-WORKERS-PER-SURPLUS-OC surplus-ocs)
+                                  0.0)]
+                 [adj-trimmed (inexact->exact (round (- raw-trimmed mule-deduct)))])
+            (min untrimmed-cap
+                 (max (if (eq? race 'Terran) SC2-ENDGAME-TERRAN-TRIM-FLOOR SC2-ENDGAME-TRIM-WORKERS-CEILING-LO)
+                      adj-trimmed)))]))
 
      (define freed-sup (max 0 (- untrimmed-cap final-cap)))
 
@@ -806,7 +836,9 @@
          #:orbital-count [orbital-count 0]
          #:rich-geyser-count [rich-geyser-count 0]
          #:live-workers [live-workers 12]
-         #:cheese-worker-cap [cheese-worker-cap #f])
+         #:cheese-worker-cap [cheese-worker-cap #f]
+         #:live-mining-bases [live-mining-bases #f]
+         #:gas-rate [gas-rate #f])
   (endgame-worker-trim-plan-worker-cap
    (evaluate-endgame-worker-trim-policy
     raw-race
@@ -820,7 +852,9 @@
     #:orbital-count orbital-count
     #:rich-geyser-count rich-geyser-count
     #:live-workers live-workers
-    #:cheese-worker-cap cheese-worker-cap)))
+    #:cheese-worker-cap cheese-worker-cap
+    #:live-mining-bases live-mining-bases
+    #:gas-rate gas-rate)))
 
 ;; Active Zerg 200/200 pure-ground deadlock breaker against lifted/island stalemates:
 ;; morphs 2..4 surplus Drones into Spore/Spine Crawlers on creep to free >= 4 supply immediately.
@@ -983,6 +1017,10 @@
          #:require-air-hunter-headroom? [require-air-hunter-headroom? #f]
          #:believed-enemy-air-val [believed-enemy-air-val #f]
          #:stalled-frames [raw-stalled-frames #f]
+         #:workers [raw-workers #f]
+         #:worker-target [raw-worker-target #f]
+         #:live-mining-bases [raw-live-mining-bases #f]
+         #:ally-workers [ally-workers '()]
          #:perception [fp #f])
   (define race (normalize-race-sym raw-race))
   (define supply-used (exact->inexact raw-supply-used))
@@ -1177,7 +1215,87 @@
   (define air-headroom-pinched?
     (and require-air-hunter-headroom?
          (<= supply-left SC2-ENDGAME-T1-SUPPRESS-MAX-SUPPLY-LEFT)))
+  (define eff-ally-workers
+    (cond
+      [(pair? ally-workers) ally-workers]
+      [(frame-perception? fp) (frame-perception-ally-workers fp)]
+      [else '()]))
+  (define live-w-cnt
+    (if (real? raw-workers)
+        (max 0 (inexact->exact (floor (exact->inexact raw-workers))))
+        (length eff-ally-workers)))
+  (define gas-depleted-econ?
+    (and (< gas-bank SC2-ENDGAME-MINEDOUT-LOW-GAS)
+         (< (exact->inexact g-rate) SC2-ENDGAME-MINEDOUT-LOW-GAS-RATE)))
+  (define bases-mined-out-econ?
+    (and (real? raw-live-mining-bases)
+         (<= raw-live-mining-bases 1)))
+  (define eff-w-target
+    (cond
+      [(real? raw-worker-target) (max 0 (inexact->exact (ceiling (exact->inexact raw-worker-target))))]
+      [(and (or bases-mined-out-econ? gas-depleted-econ?) (real? raw-live-mining-bases))
+       (max 12 (* 16 (max 1 (inexact->exact (floor (exact->inexact raw-live-mining-bases))))))]
+      [else #f]))
+  (define worker-surplus-cnt
+    (if (and eff-w-target (> live-w-cnt 0))
+        (max 0 (- live-w-cnt eff-w-target))
+        0))
+  (define mined-out-worker-cycle-due?
+    (and (>= worker-surplus-cnt SC2-ENDGAME-MINEDOUT-SURPLUS-WORKERS)
+         (>= (length eff-ally-workers) SC2-ENDGAME-WORKER-COHORT-MIN)
+         (or (>= supply-used 194.0) ; pro-data: >= 194 near-maxout surplus worker cycling
+             (and (>= supply-used SC2-ENDGAME-MINEDOUT-CYCLE-MIN-SUPPLY)
+                  (or bases-mined-out-econ? gas-depleted-econ?)))))
+  (define (select-minedout-worker-cohort)
+    (define base-guard-r2 (* SC2-ENDGAME-BASE-THREAT-GUARD-DIST SC2-ENDGAME-BASE-THREAT-GUARD-DIST))
+    (define armed-e (filter armed-enemy-combat-entity? eff-enemies))
+    (define base-under-threat?
+      (or under-immediate-attack?
+          (and (frame-perception? fp)
+               (or (fp-enemy-near-th-38? fp)
+                   (<= (fp-nearest-enemy-to-own-th-dist fp) SC2-ENDGAME-BASE-THREAT-GUARD-DIST)))
+          (for*/or ([th (in-list eff-ally-ths)]
+                    [en (in-list armed-e)])
+            (define-values (tx ty) (entity-xy th))
+            (define-values (ex ey) (entity-xy en))
+            (and tx ty ex ey (<= (dist-sq tx ty ex ey) base-guard-r2)))))
+    (cond
+      [base-under-threat?
+       (maxout-cycling-directive
+        #t live-vps target-vps blocked-t3 #f '() #f '() 0.0 #f #t 'blocked-by-base-threat-38t)]
+      [else
+       (define target-pt
+         (select-outer-enemy-base-pt enemy-base-pts enemy-ths fp enemy-main-x enemy-main-y))
+       (define w-cands
+         (for/list ([w (in-list eff-ally-workers)]
+                    #:when (and (entity-alive? w) (> (entity-tag w) 0)))
+           (define tag (entity-tag w))
+           (define ords (and (hash? w) (hash-ref w 'orders '())))
+           (define idle? (or (not (list? ords)) (null? ords)))
+           (define-values (wx wy) (entity-xy w))
+           (define d2-tgt
+             (if (and target-pt wx wy) (dist-sq wx wy (car target-pt) (cdr target-pt)) 0.0))
+           (vector tag (if idle? 0 1) d2-tgt)))
+       (define sorted-w
+         (sort w-cands
+               (lambda (a b)
+                 (cond
+                   [(< (vector-ref a 1) (vector-ref b 1)) #t]
+                   [(> (vector-ref a 1) (vector-ref b 1)) #f]
+                   [(< (vector-ref a 2) (vector-ref b 2)) #t]
+                   [(> (vector-ref a 2) (vector-ref b 2)) #f]
+                   [else (< (vector-ref a 0) (vector-ref b 0))]))))
+       (define take-n (min 12 worker-surplus-cnt (length sorted-w))) ; pro-data: 6..12 worker fair-play cohort
+       (if (>= take-n SC2-ENDGAME-WORKER-COHORT-MIN)
+           (let ([w-tags (map (lambda (v) (vector-ref v 0)) (take sorted-w take-n))])
+             (maxout-cycling-directive
+              #t live-vps target-vps blocked-t3 #f '()
+              #t w-tags (exact->inexact take-n) target-pt #f 'mined-out-surplus-worker-cycle))
+           #f)]))
+  (define mined-out-worker-dir
+    (and mined-out-worker-cycle-due? (select-minedout-worker-cohort)))
   (cond
+    [mined-out-worker-dir mined-out-worker-dir]
     [(and (not air-headroom-pinched?)
           (< supply-used SC2-ENDGAME-CYCLING-MIN-SUPPLY))
      (maxout-cycling-directive

@@ -56,7 +56,9 @@
          ACTIVE-BATTLE-CASTER-HOLD-LOOPS
          HIGH-STAKES-BATTLE-CRISIS-MIN-SALIENCE
          HIGH-STAKES-BATTLE-CRISIS-MIN-DWELL-LOOPS
-         high-stakes-battle-crisis-bid?)
+         URGENT-RETREAT-BATTLE-MIN-SALIENCE
+         high-stakes-battle-crisis-bid?
+         active-urgent-retreat-or-battle-bid?)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -93,6 +95,7 @@
 (define ACTIVE-BATTLE-CASTER-HOLD-LOOPS 112) ; physics: 5.0s (112f) high-stakes spellcaster / >=1500-val battle crisis glance hold
 (define HIGH-STAKES-BATTLE-CRISIS-MIN-SALIENCE 1.12) ; governor-param: >=1.12 salience signals active spellcaster / >=1500-val battle crisis
 (define HIGH-STAKES-BATTLE-CRISIS-MIN-DWELL-LOOPS 36) ; pro-data: >=36f crisis request dwell signals high-stakes active battle
+(define URGENT-RETREAT-BATTLE-MIN-SALIENCE 0.96) ; governor-param: >=0.96 active urgent retreat / battle crisis beats routine macro glances
 (define FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 16) ; physics: FP-7 hard floor (>=16f between >=12.0t camera jumps so short-dwell-violations == 0)
 (define PERIMETER-WATCH-MIN-FRAME 5376) ; pro-data: >= 4.0m match duration before 1-base perimeter scout checks
 (define PERIMETER-WATCH-INTERVAL-LOOPS 160) ; pro-data: ~7.1s (~8.4 SPM) routine 1-base perimeter check interval
@@ -175,6 +178,15 @@
        (camera-bid-urgent-crisis? b)
        (>= (camera-bid-salience b) HIGH-STAKES-BATTLE-CRISIS-MIN-SALIENCE)
        (>= (camera-bid-min-dwell-loops b) HIGH-STAKES-BATTLE-CRISIS-MIN-DWELL-LOOPS)))
+
+(define (routine-macro-glance-region? reg)
+  (and (memq reg '(detector-bind enemy-scan orbital-scan worker-scout-bind)) #t))
+
+(define (active-urgent-retreat-or-battle-bid? b)
+  (and (memq (camera-bid-region-id b)
+             '(main-army home-defense urgent-retreat disengage-retreat))
+       (or (camera-bid-urgent-crisis? b)
+           (>= (camera-bid-salience b) URGENT-RETREAT-BATTLE-MIN-SALIENCE))))
 
 (struct camera-scheduler
   (cam-x
@@ -451,6 +463,10 @@
            (not (in-fairplay-viewport? cx0 cy0
                                        (camera-bid-focus-x b)
                                        (camera-bid-focus-y b))))))
+  (define active-urgent-retreat-or-battle?
+    (or active-combat-crisis?
+        offscreen-combat-crisis?
+        (and (ormap active-urgent-retreat-or-battle-bid? bids) #t)))
   (define offscreen-home-or-recall-crisis?
     (for/or ([b (in-list bids)])
       (and (camera-bid-urgent-crisis? b)
@@ -639,6 +655,10 @@
            (or (home-macro-or-base-region? reg)
                (eq? reg 'perimeter-watch))
            (not (and combat-permits-reg? reg-cd-ready?))))
+    (define suppressed-routine-macro-glance?
+      (and active-urgent-retreat-or-battle?
+           (routine-macro-glance-region? reg)
+           (not (camera-bid-urgent-crisis? b))))
     (define force-perim-watch?
       (and (eq? reg 'perimeter-watch)
            (not onscreen?)
@@ -673,11 +693,11 @@
                  (if is-producer-sync-bid? OVERDUE-PRODUCER-SYNC-PRIORITY-BONUS 0.0)
                  (* 0.15 (camera-bid-salience b)) ; governor-param: preserve P0/P1 warp/expand/macro > P2 sat > tour ordering
                  (min 0.08 (* 0.0005 (exact->inexact (max 0 (- eff-wait-loops req-wait-loops)))))))] ; governor-param: tie-break oldest overdue base
-        [suppressed-by-active-combat?
+        [(or suppressed-by-active-combat? suppressed-routine-macro-glance?)
          (min ACTIVE-COMBAT-ROUTINE-SALIENCE-CAP raw-sal)]
         [else raw-sal]))
     (define eff-crisis?
-      (if suppressed-by-active-combat?
+      (if (or suppressed-by-active-combat? suppressed-routine-macro-glance?)
           #f
           (or (camera-bid-urgent-crisis? b) overdue-macro?)))
     (define eff-dwell
@@ -904,8 +924,17 @@
           (define spm-cap (fairplay-profile-rolling-60s-spm-cap profile))
           (define reserve-spm-for-sync?
             (and has-pending-unbound-sync? (not is-unbound-sync-reg?)))
+          (define is-combat-or-crisis-jump?
+            (or (camera-bid-urgent-crisis? best-overall)
+                (active-urgent-retreat-or-battle-bid? best-overall)
+                (memq best-reg '(main-army home-defense urgent-retreat disengage-retreat))))
+          (define routine-spm-margin
+            (cond
+              [is-combat-or-crisis-jump? 1.0] ; governor-param: combat/crisis jumps may use final 4 SPM reserve up to hard 42 SPM cap
+              [reserve-spm-for-sync? 5.0]     ; governor-param: preserve 4 SPM combat reserve + 1 SPM producer sync slot
+              [else 4.0]))                    ; governor-param: stop routine base tours/macro glances at 38/42 SPM to keep battle reserve
           (define spm-headroom?
-            (<= (+ spm-now (if reserve-spm-for-sync? 2.0 1.0)) ; governor-param: preserve final 1.0 SPM slot for due producer bind
+            (<= (+ spm-now routine-spm-margin)
                 (+ spm-cap 1e-9))) ; governor-param: hard SPM ceiling
           (define dt-last-jump (- frame (camera-scheduler-last-jump-frame sched)))
           (define debounce-ok? (>= dt-last-jump FAIRPLAY-SPM-MIN-DT-LOOPS))
@@ -983,6 +1012,9 @@
                      is-nova-crisis-jump?
                      starved-unbound-sync-beats-crisis?
                      combat-glance-beats-crisis?
+                     (and (active-urgent-retreat-or-battle-bid? best-overall)
+                          (routine-macro-glance-region? (camera-bid-region-id best-onscreen))
+                          (not (camera-bid-urgent-crisis? best-onscreen)))
                      (and (camera-bid-urgent-crisis? best-overall)
                           (not (camera-bid-urgent-crisis? best-onscreen)))
                      (> (camera-bid-salience best-overall)

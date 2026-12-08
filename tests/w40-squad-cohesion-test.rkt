@@ -24,7 +24,9 @@
          "../lib/macro/macro-types.rkt"
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/combat-sim.rkt"
-         "../lib/tactics/squad-registry.rkt")
+         "../lib/tactics/squad-registry.rkt"
+         "../lib/tactics/overlord-vision-network.rkt"
+         "../lib/plan/endgame-supply-cycling.rkt")
 
 (define next-id 500000)
 (define (fresh-id!)
@@ -553,7 +555,7 @@
 ;; -----------------------------------------------------------------------------
 ;; 7. W42-BUG-6B: <72e HighTemplar Rear Energy-Charge Staging Until >=72e
 ;; -----------------------------------------------------------------------------
-(test-case "W42-3: 50..71e HighTemplar holds in reinforce-staging with Storm/TemplarArchive until >=72e (except last-stand)"
+(test-case "W42-3: 50..71e HighTemplar holds in detectors-support (never contaminating reinforce-staging) until >=72e (except last-stand)"
   (define p-bldgs
     (list (mk-bldg 'nexus 32.0 32.0)
           (mk-bldg 'nexus 54.0 32.0)
@@ -574,10 +576,10 @@
                         (build-frame-perception 22000 (append (list escort-pr ht-50 ht-68) core-32) p-bldgs '() '()
                                                 #:supply-used 186 #:supply-cap 200 #:race 'Protoss)
                         #f intent-ht #:ally-upgrades '(psi-storm))
-  (check-equal? (squad-registry-owner-of reg-ht 920101) 'reinforce-staging
-                "50e HT (even warped near escort Prism at 186/200 sup) must hold in reinforce-staging to charge Storm")
-  (check-equal? (squad-registry-owner-of reg-ht 920102) 'reinforce-staging
-                "68e HT (<72e) must stay in reinforce-staging until >=72e")
+  (check-equal? (squad-registry-owner-of reg-ht 920101) 'detectors-support
+                "50e HT (even warped near escort Prism at 186/200 sup) routes to detectors-support, keeping reinforce-staging clean")
+  (check-equal? (squad-registry-owner-of reg-ht 920102) 'detectors-support
+                "68e HT (<72e) routes to detectors-support until >=72e, never pinning reinforce-staging")
   ;; Once charged to >=75e (>=72e), both HighTemplars merge cleanly into main-army!
   (define ht-75a (hash-set ht-50 'energy 75.0))
   (define ht-75b (hash-set* ht-68 'energy 75.0 'x 86.0 'y 86.0))
@@ -624,8 +626,8 @@
                 "Fresh 50e Viper must route to detectors-support for Consume recharge, never main-army")
   (check-equal? (squad-registry-owner-of reg-v 930102) 'detectors-support
                 "72e Viper (<75e Abduct floor) must route to detectors-support for Consume")
-  (check-equal? (squad-registry-owner-of reg-v 930201) 'reinforce-staging
-                "50e Infestor (<75e FungalGrowth floor) must hold in reinforce-staging")
+  (check-equal? (squad-registry-owner-of reg-v 930201) 'detectors-support
+                "50e Infestor (<75e FungalGrowth floor) holds in detectors-support, never polluting reinforce-staging")
   ;; Hysteresis hold at 90e for recharging Viper, while 76e Infestor promotes to main-army
   (step-squad-registry! reg-v
                         (build-frame-perception 24100
@@ -642,15 +644,15 @@
                 ">=100e Viper releases from Consume hold into main-army")
   (check-equal? (squad-registry-owner-of reg-v 930201) 'main-army
                 ">=75e Infestor promotes into main-army")
-  ;; Without any >500 HP safe Zerg building, <75e Viper holds in reinforce-staging (not main-army)
+  ;; Without any >500 HP safe Zerg building, <75e Viper holds in detectors-support (not main-army or reinforce-staging)
   (define low-hp-hat (list (mk-bldg 'hatchery 32.0 32.0 #:hp 350.0 #:sh 0.0)))
   (define reg-v2 (make-squad-registry))
   (step-squad-registry! reg-v2
                         (build-frame-perception 24200 (cons vpr-50 roach-core) low-hp-hat '() '()
                                                 #:supply-used 186 #:supply-cap 200 #:race 'Zerg)
                         #f intent-z)
-  (check-equal? (squad-registry-owner-of reg-v2 930101) 'reinforce-staging
-                "50e Viper without >500 HP Consume building holds in reinforce-staging instead of suiciding"))
+  (check-equal? (squad-registry-owner-of reg-v2 930101) 'detectors-support
+                "50e Viper without >500 HP Consume building holds in detectors-support instead of suiciding or polluting reinforce-staging"))
 
 ;; -----------------------------------------------------------------------------
 ;; 9. W43-P0-1b: Pre-Morph Corruptor Staging (<4 BroodLords + GreaterSpire >=50% + Air Share <0.25)
@@ -735,10 +737,10 @@
               "Zero-army cleanup activates 12-pt air-corner sweep on recon flyer even while ground bldg is known")
   (define ha-z (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z))
   (define hb-z (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-b)) svs-z))
-  (check-not-false ha-z "Zero-army cleanup populates harass-prong-a")
-  (check-not-false hb-z "Zero-army cleanup populates harass-prong-b simultaneously")
-  (check-true (> (+ (squad-view-supply ha-z) (squad-view-supply hb-z)) 20.0)
-              "Zero-army cleanup lifts the <=20.0-supply multi-prong cap across 3 simultaneous sweep prongs")
+  (check-not-false ha-z "Zero-army cleanup populates single harass-prong-a cleanly")
+  (check-false hb-z "Single harass role never populates harass-prong-b (no CG 0 eviction!)")
+  (check-true (> (squad-view-supply ha-z) 20.0)
+              "Zero-army cleanup lifts the <=20.0-supply sweep prong cleanly on harass-prong-a")
   ;; 2. Stamp (152, 152) 'cleared at f=35100; before 2688f (f=37000) it stays cleared, after >2688f (f=37900) it expires!
   (define bio-at-ne (for/list ([u (in-list sweep-bio)]) (hash-set* u 'x 151.0 'y 151.0)))
   (define fp-clear
@@ -986,6 +988,174 @@
   (define rsq-obs (hash-ref (squad-registry-squads reg-obs) 'recon-scout))
   (check-true (> (dist2d (squad-record-objective-x rsq-obs) (squad-record-objective-y rsq-obs) 152.0 152.0) 22.0)
               "Outer recon routes to 3rd/4th pads (>22t clear of enemy Main static AA)"))
+
+;; -----------------------------------------------------------------------------
+;; 15. W45-1: 15s (336f) Post-Retreat Rally-Hold, Abandoned-Proxy Auto-Retreat & Battery Leash
+;; -----------------------------------------------------------------------------
+(test-case "W45-1: 336f post-retreat rally-hold, abandoned-proxy auto-retreat & W45-OPEN-2 Battery leash"
+  ;; 1a. Abandoned-proxy 'reinforce-staging (>30t from owned THs, 0 grounded producers <=18t) immediately enters 'retreat
+  (define reg-prx (make-squad-registry))
+  (define prx-marines (list (mk-unit 'marine 85.0 85.0 #:id 980101)
+                            (mk-unit 'marine 85.5 85.2 #:id 980102)
+                            (mk-unit 'marine 86.0 85.0 #:id 980103))) ; 3.0 sup < 6.0 CONVOY-MIN-SUPPLY
+  (define prx-th (list (mk-bldg 'command-center 32.0 32.0 #:sh 0.0)
+                       (mk-bldg 'barracks-flying 45.0 45.0 #:hp 1000.0 #:sh 0.0)))
+  (define intent-t (make-default-macro-tactical-intent #:posture 'macro-expand #:harass-enabled? #f
+                                                       #:primary-objective-xy '(150.0 . 150.0)
+                                                       #:defend-bases-xy '((32.0 . 32.0))))
+  (define-values (svs-prx _ndp _hbp)
+    (step-squad-registry! reg-prx (build-frame-perception 6000 prx-marines prx-th '() '() #:supply-used 40 #:supply-cap 62 #:race 'Terran)
+                          #f intent-t))
+  (define rv-prx (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-prx))
+  (check-not-false rv-prx "3 orphaned proxy Marines stay in reinforce-staging")
+  (check-equal? (squad-view-state rv-prx) 'retreat
+                "Abandoned-proxy reinforce-staging (>30t from THs, 0 nearby grounded producers) immediately retreats home")
+
+  ;; 1b. 15s (336f) post-retreat/wipe lock holds reinforce-staging at stage-anchor after forward main-army wipe
+  (define reg-lock (make-squad-registry))
+  (define main-fwd (mk-many 'marine 10 110.0 110.0 1.5))
+  (for ([u (in-list main-fwd)]) (hash-set! (squad-registry-tag-owner reg-lock) (hash-ref u 'id) 'main-army))
+  (step-squad-registry! reg-lock (build-frame-perception 10000 main-fwd (list (mk-bldg 'orbital-command 32.0 32.0 #:sh 0.0)) '() '()
+                                                         #:supply-used 60 #:supply-cap 100 #:race 'Terran)
+                        #f intent-t)
+  ;; Main army wiped at f=10040; 8 fresh Marines spawn at home -> must hold in reinforce-staging for 336f (until 10376)
+  (define fresh-8 (mk-many 'marine 8 36.0 36.0 1.2))
+  (step-squad-registry! reg-lock (build-frame-perception 10040 fresh-8 (list (mk-bldg 'orbital-command 32.0 32.0 #:sh 0.0)) '() '()
+                                                         #:supply-used 48 #:supply-cap 100 #:race 'Terran)
+                        #f intent-t)
+  (check-equal? (length (squad-registry-tags-for reg-lock 'main-army)) 0
+                "Post-wipe 336f rally-hold locks fresh reinforcements in reinforce-staging at stage-anchor")
+  (check-equal? (length (squad-registry-tags-for reg-lock 'reinforce-staging)) 8)
+
+  ;; 1c. W45-OPEN-2: Battery-leashed home-defense under 'defend-rush keeps low-escort Immortal within <=10t of ShieldBattery
+  (define reg-bat (make-squad-registry))
+  (define p-ths-bat (list (mk-bldg 'nexus 32.0 32.0)
+                          (mk-bldg 'nexus 52.0 32.0)
+                          (mk-bldg 'shield-battery 58.0 36.0 #:hp 150.0 #:sh 150.0)))
+  (define imm-solo (list (mk-unit 'immortal 57.0 35.5 #:id 980201)
+                         (mk-unit 'stalker 56.5 35.0 #:id 980202))) ; escort = 2.0 < 8.0 sup
+  (define far-roaches (mk-many 'roach 4 76.0 42.0 1.5)) ; 19t from ShieldBattery (58,36), <=38t from Natural (52,32)
+  (define intent-dr (make-default-macro-tactical-intent #:posture 'defend-rush #:harass-enabled? #f
+                                                        #:primary-objective-xy '(150.0 . 150.0)
+                                                        #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+  (define-values (svs-bat _ndb _hbb)
+    (step-squad-registry! reg-bat (build-frame-perception 7200 imm-solo p-ths-bat far-roaches '()
+                                                          #:supply-used 46 #:supply-cap 70 #:race 'Protoss)
+                          #f intent-dr))
+  (define hd-bat (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-bat))
+  (check-not-false hd-bat)
+  (check-equal? (squad-view-state hd-bat) 'stage
+                "Low-escort (<8 sup) home-defense Immortal holds 'stage at ShieldBattery instead of chasing 19t solo")
+  (define hd-sq-bat (hash-ref (squad-registry-squads reg-bat) 'home-defense))
+  (check-true (<= (dist2d (squad-record-anchor-x hd-sq-bat) (squad-record-anchor-y hd-sq-bat) 58.0 36.0) 10.0)
+              "Battery-leashed home-defense anchor stays strictly <=10.0t from front ShieldBattery"))
+
+;; -----------------------------------------------------------------------------
+;; 16. W45-2: Endgame Standoff Unlock (W45-T1), Mined-Out Worker Cycling, Base-Switch, Obs#2 & Post-4:15 Overlords
+;; -----------------------------------------------------------------------------
+(test-case "W45-2: W45-T1 standoff unlock + mined-out >=6-worker cycling + Obs#2 map-spread + post-4:15 Overlord outer ring"
+  ;; 2a. W45-T1: Uncontested air superiority (12 Liberators vs 10 Sieged Tanks, 0 mobile AA) unlocks heavy-turtle standoff!
+  (define reg-t1 (make-squad-registry))
+  (define t-bases-4 (list (mk-bldg 'orbital-command 32.0 32.0 #:sh 0.0)
+                          (mk-bldg 'orbital-command 52.0 32.0 #:sh 0.0)
+                          (mk-bldg 'orbital-command 72.0 32.0 #:sh 0.0)
+                          (mk-bldg 'orbital-command 92.0 32.0 #:sh 0.0)))
+  (define scvs-74 (mk-many 'scv 74 34.0 34.0 3.0))
+  (define libs-12 (mk-many 'liberator 12 85.0 85.0 2.0 #:flying? #t)) ; 36 sup + 50 bio = 86 vanguard sup (< 92!)
+  (define bio-50 (append (mk-many 'marauder 15 84.0 84.0 2.0) (mk-many 'hellbat 10 85.0 84.0 2.0)))
+  (for ([u (in-list (append libs-12 bio-50))])
+    (hash-set! (squad-registry-tag-owner reg-t1) (hash-ref u 'id) 'main-army))
+  (define enemy-tanks-10 (mk-many 'siege-tank-sieged 10 140.0 140.0 2.5)) ; 30 sup, 0 mobile AA!
+  (define enemy-t-bldgs (list (mk-bldg 'orbital-command 146.0 146.0 #:sh 0.0)
+                              (mk-bldg 'missile-turret 142.0 142.0 #:hp 250.0 #:sh 0.0)))
+  (define owm-t1 (mk-owm-summary 54000 'Terran 30.0 2750.0 (hasheq 'orbital-command 1 'missile-turret 3) 10))
+  (define intent-t1 (make-default-macro-tactical-intent #:posture 'anti-turtle #:harass-enabled? #f
+                                                        #:primary-objective-xy '(146.0 . 146.0)
+                                                        #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0) (72.0 . 32.0) (92.0 . 32.0))))
+  (step-squad-registry! reg-t1 (build-frame-perception 54000 (append scvs-74 libs-12 bio-50) t-bases-4 enemy-tanks-10 enemy-t-bldgs
+                                                       #:minerals 1793 #:vespene 0 #:supply-used 176 #:supply-cap 200 #:race 'Terran)
+                        owm-t1 intent-t1)
+  (check-false (hash-ref (squad-registry-visited-sweep-pads reg-t1) 'sub-critical-turtle-active? #t)
+               "Uncontested air superiority (>=2x sup, 0 mobile AA, Liberators AG DPS > 0) decays can-reinforce-army? and unlocks standoff")
+  ;; Also verify 672f (30s) army-supply stagnation decays can-reinforce-army? even when mobile enemy AA exists!
+  (define reg-stag (make-squad-registry))
+  (for ([u (in-list bio-50)]) (hash-set! (squad-registry-tag-owner reg-stag) (hash-ref u 'id) 'main-army))
+  (define e-tanks-vik (append enemy-tanks-10 (mk-many 'viking 4 140.0 142.0 1.5 #:flying? #t)))
+  (define owm-stag (mk-owm-summary 54000 'Terran 38.0 3400.0 (hasheq 'orbital-command 1 'missile-turret 3) 10))
+  (step-squad-registry! reg-stag (build-frame-perception 54000 (append scvs-74 bio-50) t-bases-4 e-tanks-vik enemy-t-bldgs
+                                                         #:minerals 1793 #:vespene 0 #:supply-used 176 #:supply-cap 200 #:race 'Terran)
+                        owm-stag intent-t1)
+  (check-true (hash-ref (squad-registry-visited-sweep-pads reg-stag) 'sub-critical-turtle-active? #f)
+              "Before 672f stagnation, sub-critical ground army holds standoff vs 10 Tanks + 4 Vikings")
+  (step-squad-registry! reg-stag (build-frame-perception 54700 (append scvs-74 bio-50) t-bases-4 e-tanks-vik enemy-t-bldgs
+                                                         #:minerals 1793 #:vespene 0 #:supply-used 176 #:supply-cap 200 #:race 'Terran)
+                        owm-stag intent-t1)
+  (check-false (hash-ref (squad-registry-visited-sweep-pads reg-stag) 'sub-critical-turtle-active? #t)
+               "After >=672f (30s) with <2.0 army supply growth, can-reinforce-army? decays to #f and unlocks standoff")
+
+  ;; 2b. W45-T1: Mined-out surplus worker cycling activates at supply=176 (>=160) on gas-depleted economy with >=6-worker cohort!
+  (define cyc-dir
+    (evaluate-maxout-supply-cycling
+     'Terran #:supply-used 176 #:supply-cap 200 #:minerals 1793 #:gas 0 #:gas-rate 0.0
+     #:workers 74 #:worker-target 15 #:live-mining-bases 1 #:ally-workers scvs-74
+     #:enemy-main-x 146.0 #:enemy-main-y 146.0))
+  (check-true (maxout-cycling-directive-cycling-raid-active? cyc-dir)
+              "Mined-out surplus worker cycling activates at supply=176 (workers=74 >= W*+12, 0G gas)")
+  (check-true (>= (length (maxout-cycling-directive-cycling-raid-tags cyc-dir)) 6)
+              "Mined-out surplus worker cycling dispatches >=6-worker fair-play cohort (0 FP4 violations)")
+  (check-equal? (maxout-cycling-directive-reason cyc-dir) 'mined-out-surplus-worker-cycle)
+
+  ;; 2c. Observer #2+ map-spread NOT blocked solely because enemy Marines/Stalkers exist!
+  (define owm-mid (make-opponent-world-model 'Terran))
+  (hash-set! (opponent-world-model-known-bldgs owm-mid) 79001
+             (tracked-enemy-bldg 79001 'missile-turret 'missile-turret 150.0 150.0 150.0 1.0 0 0 0 #t #f 5000 150 0))
+  (define reg-ob2 (make-squad-registry))
+  (define obs-a (mk-unit 'observer 85.0 85.0 #:id 980401 #:flying? #t))
+  (define obs-b (mk-unit 'observer 50.0 50.0 #:id 980402 #:flying? #t))
+  (step-squad-registry! reg-ob2
+                        (build-frame-perception 6000 (append (list obs-a obs-b) (mk-many 'stalker 8 85.0 85.0 1.5))
+                                                (list (mk-bldg 'nexus 32.0 32.0))
+                                                (mk-many 'marine 6 120.0 120.0 1.5) '()
+                                                #:supply-used 70 #:supply-cap 114 #:race 'Protoss)
+                        owm-mid intent-t1)
+  (check-equal? (squad-registry-owner-of reg-ob2 980402) 'recon-scout
+                "Observer #2 deploys to map-spread watch even when enemy Marines exist and turret is confirmed")
+
+  ;; 2d. Post-4:15 Overlord outer-ring perimeter spreads past 26t when safe (no enemy air-AA), while fleeing confirmed air-AA
+  (define ov-fleet (for/list ([i (in-range 8)]) (mk-unit 'overlord (+ 34.0 i) 34.0 #:id (+ 980500 i) #:flying? #t)))
+  (define ov-plan-post
+    (plan-overlord-vision-network ov-fleet #:frame 7200 #:base-x 32.0 #:base-y 32.0 #:nat-x 54.0 #:nat-y 32.0
+                                  #:enemy-x 150.0 #:enemy-y 150.0 #:expansion-pads '((32.0 . 72.0) (72.0 . 68.0))))
+  (check-true (ormap (lambda (a)
+                       (and (eq? (overlord-vision-assignment-role a) 'drop-perimeter)
+                            (> (min (dist2d (overlord-vision-assignment-target-x a) (overlord-vision-assignment-target-y a) 32.0 32.0)
+                                    (dist2d (overlord-vision-assignment-target-x a) (overlord-vision-assignment-target-y a) 54.0 32.0))
+                               26.5)))
+                     (overlord-vision-plan-assignments ov-plan-post))
+              "Post-4:15 Overlord network extends outer-ring / expansion-pad coverage beyond 26t when air-AA is absent")
+
+  ;; 2e. Pro base-switch rotation: >=10s (224f) stall outside fortified choke rotates main-army to exposed alt base!
+  (define reg-bsw (make-squad-registry))
+  (define bsw-army (append (mk-many 'stalker 10 128.0 128.0 1.4) (mk-many 'zealot 6 128.5 128.0 1.4)))
+  (for ([u (in-list bsw-army)]) (hash-set! (squad-registry-tag-owner reg-bsw) (hash-ref u 'id) 'main-army))
+  (define choke-fort (list (mk-bldg 'bunker 140.0 140.0 #:id 980601 #:hp 400.0 #:sh 0.0)
+                           (mk-bldg 'missile-turret 141.0 140.0 #:id 980602 #:hp 250.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 146.0 146.0 #:id 980603 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 92.0 34.0 #:id 980604 #:hp 1500.0 #:sh 0.0)))
+  (define choke-tanks (mk-many 'siege-tank-sieged 2 141.0 141.0 1.2))
+  (define intent-bsw (make-default-macro-tactical-intent #:posture 'macro-expand #:harass-enabled? #f
+                                                         #:primary-objective-xy '(146.0 . 146.0)
+                                                         #:defend-bases-xy '((32.0 . 32.0))))
+  (define (step-bsw! f)
+    (step-squad-registry! reg-bsw
+                          (build-frame-perception f bsw-army (list (mk-bldg 'nexus 32.0 32.0)) choke-tanks choke-fort
+                                                  #:supply-used 90 #:supply-cap 120 #:race 'Protoss)
+                          #f intent-bsw))
+  (step-bsw! 18000)
+  (step-bsw! 18240) ; >= 224f (10s) stalled outside fortified choke with exposed alt OC @(92, 34)
+  (define msq-bsw (hash-ref (squad-registry-squads reg-bsw) 'main-army))
+  (check-true (< (dist2d (squad-record-objective-x msq-bsw) (squad-record-objective-y msq-bsw) 92.0 34.0) 8.0)
+              ">=224f (10s) stall outside fortified choke triggers cohesive base-switch rotation to exposed alt base @(92, 34)"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

@@ -450,6 +450,54 @@
       [else (max 1 r-bases)]))
   (values (map (lambda (rec) (cons (second rec) (third rec))) dedup-ths) (length raw-ths) live-cnt))
 
+;; Computes total optimal live mineral harvester slots across owned ready grounded TownHalls
+;; (`2 * live_patches` from `mineral-patches` or `ideal-harvesters`, falling back to `16 * live_bases`).
+(define (compute-optimal-live-mineral-slots input fp dedup-ready-th-pts raw-grounded-th-cnt r-bases live-mining-bases)
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define mps (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
+                  (hash-ref anchors-ht 'mineral-patches) '()))
+  (define fp-complete-ths? (>= raw-grounded-th-cnt r-bases))
+  (cond
+    [(and (hash? anchors-ht) (real? (hash-ref anchors-ht 'optimal-mineral-slots #f)))
+     (max 0 (ht-int anchors-ht 'optimal-mineral-slots 0))]
+    [(and fp-complete-ths? (pair? dedup-ready-th-pts) (pair? mps))
+     (for/sum ([pt (in-list dedup-ready-th-pts)])
+       (define tx (car pt))
+       (define ty (cdr pt))
+       (define live-p
+         (for/sum ([mp (in-list mps)]
+                   #:when (and (hash? mp) (real? (hash-ref mp 'x #f)) (real? (hash-ref mp 'y #f))))
+           (if (and (<= (+ (sqr (- (exact->inexact (hash-ref mp 'x)) tx))
+                           (sqr (- (exact->inexact (hash-ref mp 'y)) ty)))
+                        144.0) ; physics: 12.0t^2 local mineral line radius
+                    (> (exact->inexact (or (hash-ref mp 'mineral-contents #f)
+                                           (hash-ref mp 'minerals #f) 0))
+                       0.0))
+               1 0)))
+       (min SC2-IDEAL-WORKERS-PER-MINERAL-LINE (* 2 live-p)))] ; physics: 2 optimal harvesters per live patch
+    [(and fp-complete-ths? (frame-perception? fp) (pair? (frame-perception-ally-ths fp))
+          (ormap (lambda (th) (and (hash? th) (real? (hash-ref th 'ideal-harvesters #f))))
+                 (frame-perception-ally-ths fp)))
+     (define dedup-ths
+       (reverse
+        (for/fold ([acc '()]) ([th (in-list (frame-perception-ally-ths fp))]
+                               #:when (and (hash? th)
+                                           (not (eq? (hash-ref th 'flying? #f) #t))
+                                           (not (eq? (hash-ref th 'is-flying #f) #t))
+                                           (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                                           (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+          (define tx (exact->inexact (hash-ref th 'x)))
+          (define ty (exact->inexact (hash-ref th 'y)))
+          (if (for/or ([ex (in-list acc)])
+                (<= (+ (sqr (- tx (second ex))) (sqr (- ty (third ex)))) 196.0)) ; physics: 14.0t^2 pad sep
+              acc (cons (list th tx ty) acc)))))
+     (for/sum ([rec (in-list dedup-ths)])
+       (max 0 (ht-int (first rec) 'ideal-harvesters SC2-IDEAL-WORKERS-PER-MINERAL-LINE)))]
+    [(and (frame-perception? fp) (not fp-complete-ths?))
+     (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max r-bases live-mining-bases))] ; physics: incomplete synthetic fp falls back to r-bases
+    [else
+     (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE live-mining-bases)]))
+
 ;; Counts living grounded TownHalls with remaining mineral patches for W* physical capacity.
 ;; Never subtracts bases merely because threatened?=#t; discounts a TownHall ONLY if HP < 25%
 ;; under active lethal siege with 0 allied defenders.
@@ -1254,6 +1302,17 @@
         (values +inf.0 0 +inf.0)))
   (define-values (dedup-ready-th-pts raw-grounded-th-cnt live-mining-bases)
     (compute-live-mining-bases-and-th-pts input fp r-bases r-geysers mw workers sec))
+  (define optimal-live-mineral-slots
+    (compute-optimal-live-mineral-slots input fp dedup-ready-th-pts raw-grounded-th-cnt r-bases live-mining-bases))
+  (define optimal-live-mineral-plus-gas-slots
+    (+ optimal-live-mineral-slots
+       (* SC2-IDEAL-WORKERS-PER-GEYSER (max 0 (- r-geysers rich-geysers)))
+       (* 2 rich-geysers))) ; physics: live mineral slots + 3/std + 2/rich geyser slots
+  (define uncamped-exp-pad-available?
+    (and (not (and (hash? anchors-ht)
+                   (or (eq? (hash-ref anchors-ht 'uncamped-expand-available? #t) #f)
+                       (eq? (hash-ref anchors-ht 'all-exp-pads-camped? #f) #t))))
+         #t))
   (define enemy-within-24t-of-th?
     (if (and (frame-perception? fp) (pair? dedup-ready-th-pts))
         (let ([egrid (frame-perception-enemy-all-grid fp)])
@@ -1269,6 +1328,13 @@
          (< t-bases max-bases-cap)
          (= pend-bases 0)
          (or (< live-mining-bases (min 2 t-bases)) ; physics: initial bases mined out (< 2 live mining bases)
+             (and (>= r-bases 2)
+                  (or (< optimal-live-mineral-slots (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases)) ; physics: patches physically depleted below full line
+                      (< live-mining-bases r-bases))
+                  (< (exact->inexact optimal-live-mineral-slots)
+                     (* 0.70 (exact->inexact workers))) ; physics: optimal mineral slots < 70% of live workers
+                  (>= (resource-ledger-avail-min ledger) 300) ; physics: >= 300M funds expansion immediately
+                  uncamped-exp-pad-available?)
              (and (>= t-bases 2) (= r-geysers 0) (> (ht-int tot geyser-sym 0) 0) (>= sec 480.0))))) ; physics: all built geysers depleted
   (define th-lead-sec (race-townhall-half-deplete-lead-sec race))
   (define raw-halving?
@@ -1764,9 +1830,15 @@
        (define rush-w
          (pro-target-workers-at race enemy-race frame
                                 #:scenario-weights (and (pair? scen-weights) scen-weights)))
-       (if (and (eq? race 'Zerg) timing-hold-active? (eq? posture 'defend-rush) (< sec 420.0)) ; pro-data: < 7:00 early rush brake
-           (min (exact->inexact WE-ZERG-TIMING-WORKER-CAP) rush-w)
-           rush-w)]
+       (cond
+         [(and (eq? race 'Zerg) timing-hold-active? (eq? posture 'defend-rush) (< sec 420.0)) ; pro-data: < 7:00 early rush brake
+          (min (exact->inexact WE-ZERG-TIMING-WORKER-CAP) rush-w)]
+         [(and (eq? race 'Zerg)
+               (eq? posture 'defend-rush)
+               (>= sec 420.0) ; pro-data: >= 7:00 post-early defend-rush outgunned worker cap
+               (< ally-army-sup (* 0.65 s-safe))) ; governor-param: < 0.65x safe army halts Zerg over-droning
+          (min rush-w (exact->inexact (max workers optimal-live-mineral-plus-gas-slots)))]
+         [else rush-w])]
       [(and timing-hold-active? (not pt-safe-townhall-ramp?))
        (define mu-key (pro-matchup-key race enemy-race))
        (define tb-band (pro-scenario-metric-band-at mu-key 'two-base-timing 'workers sec))
@@ -1932,10 +2004,19 @@
         (inexact->exact (floor (max (exact->inexact SC2-IDEAL-WORKERS-PER-MINERAL-LINE)
                                     (exact->inexact workers))))
         race-macro-cap))
+  (define zerg-defend-rush-outgunned-w-cap
+    (if (and (eq? race 'Zerg)
+             (eq? posture 'defend-rush)
+             (>= sec 420.0) ; pro-data: >= 7:00 post-early defend-rush outgunned worker ceiling
+             (< ally-army-sup (* 0.65 s-safe))) ; governor-param: < 0.65x safe army halts Zerg over-droning on depleted patches
+        (min (inexact->exact (ceiling pro-w0))
+             (max workers optimal-live-mineral-plus-gas-slots))
+        race-macro-cap))
   (define w-star
     (max SC2-STARTING-WORKERS
          (min (or bo-w-cap race-macro-cap)
               besieged-w-cap
+              zerg-defend-rush-outgunned-w-cap
               end-w-cap
               eff-pro-ceil
               (+ w-phys w-buf))))

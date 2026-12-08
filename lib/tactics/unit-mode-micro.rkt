@@ -4027,7 +4027,8 @@
                     (and (u-mode-enemy-targetable? e)
                          (u-mode-has-air-attack? e)
                          (<= (dist-2d lx ly (u-x e) (u-y e))
-                             (max 9.0 (u-mode-air-weapon-range e)))))))
+                             (max (if harass-zone-target 8.2 9.0) ; physics: 7.75t MissileTurret < 12.8t AdvBallistics standoff
+                                  (u-mode-air-weapon-range e)))))))
            (cond
              [(or (and (>= enemy-aa-air-cnt 3) (not friendly-aa-near?))
                   low-hp-aa-threat?)
@@ -4212,21 +4213,30 @@
                                      (<= (dist-2d lx ly (u-x e) (u-y e))
                                          (max zone-reach-r hold-scan-r)))))
             (add1 cnt)))
+        (define remembered-siege-in-zone? : Boolean
+          (and harass-zone-target
+               (<= (dist-2d lx ly (->float (car harass-zone-target)) (->float (cdr harass-zone-target)))
+                   (+ zone-reach-r 0.5))
+               (for/or : Boolean ([e (in-list enemy-units)])
+                 (and (u-alive? e)
+                      (memq (exact-unit-type e) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
+                      (<= (dist-2d zcx zcy (u-x e) (u-y e)) 5.5)))))
         (define empty-ready-unsiege? : Boolean
           (cond
             [(> targets-in-zone 0)
              (when tr (hash-remove! (unit-mode-tracker-liberator-empty-since tr) ltag))
              #f]
-            [(not tr) #t]
+            [(not tr) (not remembered-siege-in-zone?)]
             [else
              (define emp-tbl (unit-mode-tracker-liberator-empty-since tr))
              (define emp-start (hash-ref emp-tbl ltag (lambda () #f)))
+             (define empty-grace-f : Integer (if remembered-siege-in-zone? 160 96)) ; pro-data: 160f cliff-siege spotter/Scan arrival window
              (cond
                [emp-start
-                (>= (- current-frame emp-start) 96)]
+                (>= (- current-frame emp-start) empty-grace-f)]
                [harass-zone-target
-                ;; Record first empty frame for mineral-line harass so brief worker pulls
-                ;; do not immediately cancel the Freedom Zone; unsiege after >= 96f empty!
+                ;; Record first empty frame for mineral-line harass / cliff standoff so brief
+                ;; worker pulls or fogged Tank spotter wait do not cancel the Defender Zone!
                 (hash-set! emp-tbl ltag current-frame)
                 #f]
                [else

@@ -257,19 +257,20 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 28 canonical Canary-28 scenarios are registered and Wave 34..44 physics + telemetry pass"
-  (check-equal? (length CANONICAL-CANARY28-SCENARIOS) 28)
-  (check-equal? CANONICAL-CANARY26-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY24-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY22-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY20-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY18-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY16-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY14-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY12-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY10-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
-  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY28-SCENARIOS)
+(test-case "all 30 canonical Canary-30 scenarios are registered and Wave 34..45 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY30-SCENARIOS) 30)
+  (check-equal? CANONICAL-CANARY28-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY26-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY24-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY22-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY20-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY18-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY16-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY14-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY12-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY10-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
   (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY26-SCENARIOS))
   (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY26-SCENARIOS))
   (check-not-false (memq 'pvp_robo_headroom_gs_nova_and_recall CANONICAL-CANARY26-SCENARIOS))
@@ -292,6 +293,8 @@
   (check-not-false (memq 'w43_viper_75e_hold_corruptor_bl_staging_owm_lair_unlatch_and_endgame_sweep CANONICAL-CANARY28-SCENARIOS))
   (check-not-false (memq 'w44_cheese_fog_commit_addon_lift_guard_and_cg9_caster_no_amove CANONICAL-CANARY28-SCENARIOS))
   (check-not-false (memq 'w44_cliff_air_convoy_splash_headroom_camera_coframe_and_guardian_shield CANONICAL-CANARY28-SCENARIOS))
+  (check-not-false (memq 'w45_pro_cg_egg_hotkey_urgent_retreat_and_prepool_kite_hp_norm CANONICAL-CANARY30-SCENARIOS))
+  (check-not-false (memq 'w45_anti_tie_convoy_median_owm_causal_pad_bc_tl_swap_and_pro_spells CANONICAL-CANARY30-SCENARIOS))
 
   ;; Quick physics check on Wave 35 abilities (76 GS, 2346 Nova, 3757 Recall, 2544/2594 Adept, 1725/1729 Spine)
   (define wp (make-canary-world 'pvp_robo_headroom_gs_nova_and_recall 'unit_w35 'Protoss 'Protoss))
@@ -515,6 +518,30 @@
     (fairplay-telemetry 2 0 2 2 0 0 0 0.0 0.0 0.0)))
   (check-equal? (hash-ref (canary-world-script-state wp44) 'w44-preimpact-gs-76-casts 0) 1)
   (check-equal? (hash-ref (canary-world-script-state wp44) 'w44-2immortal-batch-move-releases 0) 1)
+
+  ;; Wave 45 physics check: Overseer 181, Ravager Bile 2338, Ghost Snipe 2714, & egg-hotkey wire CG bind
+  (define w45 (make-canary-world 'w45_pro_cg_egg_hotkey_urgent_retreat_and_prepool_kite_hp_norm 'unit_w45 'Zerg 'Terran))
+  (define ov45 (spawn-unit! w45 1 'overseer 90.0 90.0))
+  (set-canary-unit-energy! ov45 90.0)
+  (define rv45 (spawn-unit! w45 1 'ravager 92.0 92.0))
+  (define gh45 (spawn-unit! w45 1 'ghost 93.0 92.0))
+  (set-canary-unit-energy! gh45 80.0)
+  (define ev45 (spawn-unit! w45 2 'viper 98.0 92.0 #:order-ab 18))
+  (define eg45 (spawn-unit! w45 1 'egg 32.5 32.5))
+  (canary-apply-wire-cg-cmd! w45 (list 'control-group-append 1 (list (canary-unit-tag eg45))))
+  (execute-wire-commands!
+   w45
+   (fairplay-step-result
+    #f
+    (list (fairplay-unit-cmd 181 'none 0.0 0.0 0 (list (canary-unit-tag ov45)) #f)
+          (fairplay-unit-cmd 2338 'point 98.0 92.0 0 (list (canary-unit-tag rv45)) #f)
+          (fairplay-unit-cmd 2714 'unit 98.0 92.0 (canary-unit-tag ev45) (list (canary-unit-tag gh45)) #f))
+    (mk-fb 200 32.5 32.5)
+    (fairplay-telemetry 3 0 3 3 0 0 0 0.0 0.0 0.0)))
+  (check-equal? (hash-ref (canary-world-script-state w45) 'w45-egg-hotkey-cg1-binds 0) 1)
+  (check-equal? (hash-ref (canary-world-script-state w45) 'w45-overseer-181-casts 0) 1)
+  (check-equal? (hash-ref (canary-world-script-state w45) 'w45-ravager-bile-2338-casts 0) 1)
+  (check-equal? (hash-ref (canary-world-script-state w45) 'w45-ghost-snipe-2714-casts 0) 1)
 
   (define sr
     (run-canary-subrun 'all_scout_peel_and_poke_harvest_parity 'short_smoke 'Zerg 'Zerg 85.0 #:dt-frames 8))

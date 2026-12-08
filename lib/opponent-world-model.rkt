@@ -2087,12 +2087,40 @@
                  (and (hash-has-key? au 'max-hp)
                       (< cur-hp (- (exact->inexact (hash-ref au 'max-hp cur-hp)) 0.5))))))
       (or hit? grav? took-air-dmg?)))
+  (define confirmed-detected-non-halluc-phoenix?
+    (and (pair? vis-phoenix-pts)
+         (or (for/or ([au (in-list ally-units)] #:when (hash? au))
+               (and (memq (unit-type-sym au) '(observer observer-siege-mode raven overseer overseer-siege-mode))
+                    (let ([ax (exact->inexact (hash-ref au 'x base-x))]
+                          [ay (exact->inexact (hash-ref au 'y base-y))])
+                      (for/or ([pt (in-list vis-phoenix-pts)])
+                        (<= (dist2 ax ay (car pt) (cdr pt)) 121.0))))) ; physics: <= 11.0t^2 mobile detector range reveals hallucinations
+             (for/or ([ab (in-list ally-bldgs)] #:when (hash? ab))
+               (and (memq (sc2-canonical-structure-sym (unit-type-sym ab)) '(missile-turret photon-cannon spore-crawler))
+                    (>= (exact->inexact (hash-ref ab 'build-progress 1.0)) 0.99)
+                    (let ([ax (exact->inexact (hash-ref ab 'x base-x))]
+                          [ay (exact->inexact (hash-ref ab 'y base-y))])
+                      (for/or ([pt (in-list vis-phoenix-pts)])
+                        (<= (dist2 ax ay (car pt) (cdr pt)) 121.0))))) ; physics: <= 11.0t^2 static detector range reveals hallucinations
+             (let ([effs (hash-ref obs 'effects '())])
+               (and (list? effs)
+                    (for/or ([ef (in-list effs)] #:when (hash? ef))
+                      (and (or (eq? (hash-ref ef 'type #f) 'scanner-sweep)
+                               (equal? (hash-ref ef 'effect-id #f) 6)
+                               (equal? (hash-ref ef 'id #f) 6))
+                           (real? (hash-ref ef 'x #f))
+                           (real? (hash-ref ef 'y #f))
+                           (let ([sx (exact->inexact (hash-ref ef 'x))]
+                                 [sy (exact->inexact (hash-ref ef 'y))])
+                             (for/or ([pt (in-list vis-phoenix-pts)])
+                               (<= (dist2 sx sy (car pt) (cdr pt)) 169.0)))))))))) ; physics: <= 13.0t^2 Scanner Sweep detection reveals hallucinations
   (define real-phoenix-verified?
     (and (or (hash-ref ring-st 'real-phoenix-verified? #f)
              obs-stargate-bldg?
-             (>= (length vis-phoenix-pts) 2)
+             (>= (length vis-phoenix-pts) 3) ; physics: 1 Sentry Hallucinate: Phoenix cast spawns 2 Phoenixes; >= 3 proves real/multi-Stargate
              vis-other-sg-air?
-             graviton-or-phoenix-air-dmg?)
+             graviton-or-phoenix-air-dmg?
+             confirmed-detected-non-halluc-phoenix?)
          #t))
   (hash-set! ring-st 'real-phoenix-verified? real-phoenix-verified?)
   (define sentry-or-stalker-seen?
@@ -2106,7 +2134,7 @@
   (define unverified-lone-phoenix-suspect?
     (and (eq? erace 'Protoss)
          (not real-phoenix-verified?)
-         (<= (length vis-phoenix-pts) 1)
+         (<= (length vis-phoenix-pts) 2) ; physics: single Sentry Hallucinate: Phoenix cast produces 2 Phoenixes
          sentry-or-stalker-seen?))
   (hash-set! ring-st 'unverified-lone-phoenix? unverified-lone-phoenix-suspect?)
 
@@ -3497,26 +3525,85 @@
                (pad-belief-entry-y next-overdue-pad))))
 
   ;; Effective base timeline for cumulative income integration:
-  ;; When `unscouted-expansion-ambiguity?` is true, include plausible hidden expansions up to
-  ;; `happy-bases` (up to 6th base) for unscouted (not confirmed-empty) pads so deep-fog macro
-  ;; opponents keep realistic worker/base counts rather than freezing at 2 bases through 15:00!
+  ;; Enforce physical causal ready-frame floor `t_clear + build_frames` on any previously
+  ;; sight-cleared outer pad, and cap stale-pad inflation to <= +1 potential ninja base when
+  ;; enemy lost expansions down to 1 confirmed base under > 90s map-control silence.
+  (define th-sym-causal (case erace [(Zerg) 'hatchery] [(Protoss) 'nexus] [else 'command-center]))
+  (define th-build-f-causal (structure-build-frames th-sym-causal))
+  (define peak-conf-bases-pre (max (hash-ref ring-st 'max-confirmed-bases 1) confirmed-bases))
+  (define enemy-lost-exp-pre? (> peak-conf-bases-pre confirmed-bases))
+  (define prior-silence-sec-pre
+    (/ (exact->inexact (hash-ref ring-st 'map-ctrl-silence-frames 0)) 22.4)) ; physics: 22.4 Faster fps
+  (define endgame-silence-ninja-cap?
+    (and enemy-lost-exp-pre?
+         (= confirmed-bases 1)
+         (> prior-silence-sec-pre 90.0))) ; pro-data: > 90.0s map-control silence after wiping expansions caps ghost inflation
+  (define causal-cand-clear-frames
+    (if (pair? cur-ring-pads)
+        (let ([own-pts
+               (append (list (cons base-x base-y) (cons nat-x nat-y))
+                       (for/list ([ab (in-list ally-bldgs)]
+                                  #:when (and (hash? ab)
+                                              (hash-has-key? TOWNHALL-SYM-SET
+                                                             (sc2-canonical-structure-sym (unit-type-sym ab)))
+                                              (real? (hash-ref ab 'x #f))
+                                              (real? (hash-ref ab 'y #f))))
+                         (cons (exact->inexact (hash-ref ab 'x))
+                               (exact->inexact (hash-ref ab 'y)))))])
+          (sort
+           (for/list ([rp (in-list cur-ring-pads)]
+                      #:when (and (vector? rp)
+                                  (>= (vector-length rp) 6)
+                                  (not (vector-ref rp 3))
+                                  (not (pad-near-own-base? (vector-ref rp 0) (vector-ref rp 1) own-pts))
+                                  (> (dist2 (vector-ref rp 0) (vector-ref rp 1) enemy-x enemy-y) 196.0))) ; physics: > 14.0t^2 outer pad
+             (vector-ref rp 2))
+           <))
+        (sort
+         (for/list ([pd (in-list (list nat-pad third-pad fourth-pad))]
+                    #:when (and pd (not (eq? (pad-belief-entry-state pd) 'confirmed-base))))
+           (if (eq? (pad-belief-entry-state pd) 'confirmed-empty)
+               (pad-belief-entry-last-cleared-frame pd)
+               -1))
+         <)))
   (define eff-base-ready-frames
     (cond
       [(and scouted-enemy-main? (= raw-confirmed-bases-alive 0))
-       ;; All known enemy bases (including enemy main) have been sight-cleared: do not invent a 6-base empire!
        (if (and (> stale-ring-pads-now 0) (> prod-bldg-cnt 0))
-           (list (max 4610 (- frame 1590))) ; physics: at most 1 hidden remnant ninja base (~71s build)
+           (list (max 4610 (- frame th-build-f-causal))) ; physics: at most 1 hidden remnant ninja base (~71s build)
            '())]
       [(and unscouted-expansion-ambiguity? (< (length confirmed-base-ready-frames) happy-bases))
        (let* ([cur-cnt (length confirmed-base-ready-frames)]
+              [eff-happy-cap
+               (if endgame-silence-ninja-cap?
+                   (min happy-bases (+ confirmed-bases 1)) ; physics: <= +1 potential ninja base under silence
+                   happy-bases)]
               [happy-rfs
-               (for/list ([b-idx (in-range (add1 cur-cnt) (add1 happy-bases))])
-                 (case b-idx
-                   [(2) (case erace [(Zerg) 3340] [(Protoss) 4280] [else 4610])]
-                   [(3) (case erace [(Zerg) 6400] [(Protoss) 9540] [else 9990])]
-                   [(4) (case erace [(Zerg) 11000] [(Protoss) 13680] [else 14350])]
-                   [(5) (case erace [(Zerg) 14350] [(Protoss) 17040] [else 17710])]
-                   [else (case erace [(Zerg) 17710] [(Protoss) 20400] [else 21070])]))])
+               (for/fold ([acc '()])
+                         ([b-idx (in-range (add1 cur-cnt) (add1 eff-happy-cap))]
+                          [k (in-naturals)])
+                 (define raw-rf
+                   (case b-idx
+                     [(2) (case erace [(Zerg) 3340] [(Protoss) 4280] [else 4610])]
+                     [(3) (case erace [(Zerg) 6400] [(Protoss) 9540] [else 9990])]
+                     [(4) (case erace [(Zerg) 11000] [(Protoss) 13680] [else 14350])]
+                     [(5) (case erace [(Zerg) 14350] [(Protoss) 17040] [else 17710])]
+                     [else (case erace [(Zerg) 17710] [(Protoss) 20400] [else 21070])]))
+                 (cond
+                   [(and (pair? cur-ring-pads) (>= k (length causal-cand-clear-frames)))
+                    acc] ; physics: no remaining outer map pad for extra hypothesized base
+                   [else
+                    (define t-clear
+                      (if (< k (length causal-cand-clear-frames))
+                          (list-ref causal-cand-clear-frames k)
+                          -1))
+                    (define causal-floor (if (> t-clear 0) (+ t-clear th-build-f-causal) 0))
+                    (if (and (> t-clear 0) (> causal-floor frame))
+                        acc ; physics: (+ t_clear build_frames) > frame -> 0 completed bases & 0 retroactive income
+                        (let ([eff-rf (max raw-rf
+                                           causal-floor
+                                           (if endgame-silence-ninja-cap? (max 0 (- frame 672)) 0))]) ; physics: <= 30s recent ninja window
+                          (cons eff-rf acc)))]))])
          (sort (append confirmed-base-ready-frames happy-rfs) <))]
       [else confirmed-base-ready-frames]))
 

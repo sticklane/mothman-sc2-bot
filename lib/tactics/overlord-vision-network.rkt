@@ -26,6 +26,8 @@
  OVERLORD-PILLAR-SEARCH-RADIUS
  OVERLORD-DROP-PERIMETER-MIN-DIST
  OVERLORD-DROP-PERIMETER-MAX-DIST
+ OVERLORD-OUTER-PERIMETER-MAX-DIST
+ OVERLORD-OUTER-RING-START-FRAME
  OVERLORD-MIN-PAIR-SPACING
  OVERLORD-AA-FLEE-RADIUS
  OVERLORD-ARRIVAL-DEADBAND-TILES
@@ -48,6 +50,8 @@
 (define OVERLORD-PILLAR-SEARCH-RADIUS 14.0) ; physics: Overlord 11.0t sight radius + 3.0t cliff margin
 (define OVERLORD-DROP-PERIMETER-MIN-DIST 18.0) ; pro-data: inner drop-warning ring outside mineral line
 (define OVERLORD-DROP-PERIMETER-MAX-DIST 26.0) ; pro-data: outer dead-space Medivac/Prism intercept ring
+(define OVERLORD-OUTER-PERIMETER-MAX-DIST 44.0) ; pro-data: post-4:15 outer-ring / expansion-pad watch perimeter (Pro 2.7..3.5 cells)
+(define OVERLORD-OUTER-RING-START-FRAME (SC2-SECONDS->FRAMES 255.0)) ; pro-data: 4:15 outer-ring perimeter expansion start
 (define OVERLORD-MIN-PAIR-SPACING 16.0) ; physics: non-overlapping 11.0t Overlord sight cones (>= 16t)
 (define OVERLORD-AA-FLEE-RADIUS 14.0) ; physics: Stalker/Marine/Viking/Queen approach buffer
 (define OVERLORD-ARRIVAL-DEADBAND-TILES 3.0) ; physics: 3.0t arrival deadband matches minimap grid quantization
@@ -209,7 +213,9 @@
                                                  #:pathable? [pathable? #f]
                                                  #:map-width [mw SC2-DEFAULT-MAP-WIDTH]
                                                  #:map-height [mh SC2-DEFAULT-MAP-HEIGHT]
-                                                 #:avoid-pts [avoid-pts '()])
+                                                 #:avoid-pts [avoid-pts '()]
+                                                 #:outer-ring-enabled? [outer-ring-enabled? #f]
+                                                 #:expansion-pads [expansion-pads '()])
   (define bx (to-fl base-x SC2-DEFAULT-HOME-BASE-X))
   (define by (to-fl base-y SC2-DEFAULT-HOME-BASE-Y))
   (define nx (to-fl nat-x SC2-DEFAULT-NATURAL-X))
@@ -255,18 +261,69 @@
           acc)))
   (define sorted-cands
     (map cdr (sort raw-candidates > #:key car)))
-  ;; Greedily pick up to `count` posts maintaining `>= OVERLORD-MIN-PAIR-SPACING` (`16.0t`)
-  (let loop ([rem sorted-cands]
-             [chosen '()]
-             [all-pts parsed-avoid])
-    (cond
-      [(or (>= (length chosen) count) (null? rem))
-       (reverse chosen)]
-      [else
-       (define pt (car rem))
-       (if (far-enough-from-all? (car pt) (cdr pt) all-pts OVERLORD-MIN-PAIR-SPACING)
-           (loop (cdr rem) (cons pt chosen) (cons pt all-pts))
-           (loop (cdr rem) chosen all-pts))])))
+  ;; Greedily pick inner drop-perimeter posts first, then post-4:15 outer-ring / expansion-pad posts
+  (define inner-quota
+    (if outer-ring-enabled?
+        (min count (max 3 (+ (length parsed-bases) 1))) ; pro-data: 3+ inner drop posts before outer-ring expansion watch
+        count))
+  (define-values (inner-chosen after-inner-pts)
+    (let loop ([rem sorted-cands]
+               [chosen '()]
+               [all-pts parsed-avoid])
+      (cond
+        [(or (>= (length chosen) inner-quota) (null? rem))
+         (values (reverse chosen) all-pts)]
+        [else
+         (define pt (car rem))
+         (if (far-enough-from-all? (car pt) (cdr pt) all-pts OVERLORD-MIN-PAIR-SPACING)
+             (loop (cdr rem) (cons pt chosen) (cons pt all-pts))
+             (loop (cdr rem) chosen all-pts))])))
+  (cond
+    [(or (not outer-ring-enabled?) (>= (length inner-chosen) count))
+     inner-chosen]
+    [else
+     ;; Post-4:15 outer-ring / expansion-pad watch posts (`28..44t` from own bases, >= 26t clear of enemy main)
+     (define outer-angles-deg '(35.0 -35.0 68.0 -68.0 105.0 -105.0 0.0 142.0 -142.0))
+     (define pad-outer-cands
+       (for/fold ([acc '()]) ([raw-ep (in-list expansion-pads)])
+         (define ep (coerce-xy raw-ep bx by))
+         (if (and ep
+                  (fl>= (dist-to-nearest-ally-base (car ep) (cdr ep)) 22.0) ; physics: >=22t outer expansion pad
+                  (fl<= (dist-to-nearest-ally-base (car ep) (cdr ep)) 54.0) ; physics: <=54t reachable outer ring
+                  (fl>= (pt-dist (car ep) (cdr ep) ex ey) 26.0)) ; physics: >=26t clear of enemy main AA
+             (cons (cons 180.0 ep) acc) ; governor-param: prioritize neutral outer expansion pads
+             acc)))
+     (define ring-outer-cands
+       (for*/fold ([acc pad-outer-cands])
+                  ([bp (in-list parsed-bases)]
+                   [r (in-list '(34.0 42.0 30.0))] ; pro-data: 30..42t outer-ring watch radii
+                   [deg (in-list outer-angles-deg)])
+         (define ang (fl+ enemy-ang (degrees->radians deg)))
+         (define cx (clamp-coord (fl+ (car bp) (fl* r (cos ang))) min-c max-x))
+         (define cy (clamp-coord (fl+ (cdr bp) (fl* r (sin ang))) min-c max-y))
+         (define d-near (dist-to-nearest-ally-base cx cy))
+         (define d-enemy (pt-dist cx cy ex ey))
+         (if (and (fl> d-near OVERLORD-DROP-PERIMETER-MAX-DIST)
+                  (fl<= d-near OVERLORD-OUTER-PERIMETER-MAX-DIST)
+                  (fl>= d-enemy 26.0)) ; physics: >=26t safe clearance from enemy main
+             (let* ([dead-space-bonus
+                     (if (and (procedure? pathable?) (not (pathable? cx cy))) 80.0 0.0)]
+                    [score (fl+ dead-space-bonus d-near)])
+               (cons (cons score (cons cx cy)) acc))
+             acc)))
+     (define sorted-outer
+       (map cdr (sort ring-outer-cands > #:key car)))
+     (let loop2 ([rem sorted-outer]
+                 [chosen (reverse inner-chosen)]
+                 [all-pts after-inner-pts])
+       (cond
+         [(or (>= (length chosen) count) (null? rem))
+          (reverse chosen)]
+         [else
+          (define pt (car rem))
+          (if (far-enough-from-all? (car pt) (cdr pt) all-pts OVERLORD-MIN-PAIR-SPACING)
+              (loop2 (cdr rem) (cons pt chosen) (cons pt all-pts))
+              (loop2 (cdr rem) chosen all-pts))]))]))
 
 (define (local-aa-threat-point ox oy fp enemy-units enemy-bldgs radius)
   (define r (to-fl radius OVERLORD-AA-FLEE-RADIUS))
@@ -345,7 +402,8 @@
          #:perception [fp #f]
          #:owm-tech-entropy [owm-tech-entropy 0.0]
          #:entropy-threshold [entropy-threshold OVERLORD-TECH-ENTROPY-THRESHOLD]
-         #:scout-state [scout-state #f])
+         #:scout-state [scout-state #f]
+         #:expansion-pads [expansion-pads '()])
   (define bx (to-fl base-x SC2-DEFAULT-HOME-BASE-X))
   (define by (to-fl base-y SC2-DEFAULT-HOME-BASE-Y))
   (define nx (to-fl nat-x SC2-DEFAULT-NATURAL-X))
@@ -560,6 +618,15 @@
                        (to-fl (hash-ref th 'y by) by)))
                '())))
 
+     (define outer-ring-enabled?
+       (and (>= frame OVERLORD-OUTER-RING-START-FRAME)
+            (not enemy-air-aa-seen?)
+            (not ov-aborted?)))
+     (define max-valid-perim-dist
+       (if outer-ring-enabled?
+           (fl+ OVERLORD-OUTER-PERIMETER-MAX-DIST 10.0) ; physics: <=54.0t post-4:15 outer-ring / expansion-pad watch bound
+           (fl+ OVERLORD-DROP-PERIMETER-MAX-DIST 4.0))) ; physics: <=30.0t inner drop-perimeter ring bound
+
      (define perim-posts
        (compute-dead-space-drop-perimeter-posts
         bx by nx ny ex ey
@@ -568,7 +635,9 @@
         #:pathable? pathable?
         #:map-width map-width
         #:map-height map-height
-        #:avoid-pts (filter values (list pillar1 pillar2))))
+        #:avoid-pts (filter values (list pillar1 pillar2))
+        #:outer-ring-enabled? outer-ring-enabled?
+        #:expansion-pads expansion-pads))
 
      (define assignments '())
      (define actions '())
@@ -815,8 +884,9 @@
           (set! retreated-ids (cons oid retreated-ids))
           (record-assignment! oid 'aa-retreat (car flee) (cdr flee)
                               (list 'kite oid (car flee) (cdr flee)))]
-         [(and (or ov-aborted? aa-spotted?)
-               (fl> (min-dist-to-friendly-base ox oy) (fl+ OVERLORD-DROP-PERIMETER-MAX-DIST 4.0))) ; physics: >30.0t outside all allied base rings
+         [(and (or ov-aborted?
+                   (and aa-spotted? (not outer-ring-enabled?)))
+               (fl> (min-dist-to-friendly-base ox oy) max-valid-perim-dist)) ; physics: outside valid safe perimeter ring
           (define step-pt (retreat-step-toward ox oy safe-home-x safe-home-y))
           (set! retreated-ids (cons oid retreated-ids))
           (record-assignment! oid 'aa-retreat (car step-pt) (cdr step-pt)
@@ -891,7 +961,7 @@
             (and (not matched-cand)
                  (not (post-already-claimed? prev-px prev-py))
                  (not (local-aa-threat-point prev-px prev-py fp enemy-units enemy-buildings OVERLORD-AA-FLEE-RADIUS))
-                 (fl<= (min-dist-to-friendly-base prev-px prev-py) (fl+ OVERLORD-DROP-PERIMETER-MAX-DIST 4.0)))) ; physics: <=30.0t valid perimeter ring
+                 (fl<= (min-dist-to-friendly-base prev-px prev-py) max-valid-perim-dist))) ; physics: valid perimeter ring
           (define cur-post (or matched-cand (and prev-still-safe-standalone? (cons prev-px prev-py))))
           (define sticky-eligible?
             (and cur-post
@@ -1015,5 +1085,6 @@
      #:perception fp
      #:owm-tech-entropy owm-tech-entropy
      #:entropy-threshold entropy-threshold
-     #:scout-state scout-state))
+     #:scout-state scout-state
+     #:expansion-pads (let ([ep (hash-ref h 'expansion-pads '())]) (if (list? ep) ep '()))))
   (overlord-vision-plan-actions plan))

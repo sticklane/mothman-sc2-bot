@@ -610,6 +610,16 @@
          (min (if (> marine-share 0.10) (sub1 n-rdy) n-rdy)
               (max 2 (inexact->exact (ceiling (* 0.40 (exact->inexact n-rdy))))))] ; pro-data: >= 20% Marauder share scales TechLabs
         [else 0]))
+    (define fusion-core-rdy?
+      (> (count-equivalent-structures rdy 'fusion-core) 0))
+    (define sp-bc-tl-floor
+      (if (and (eq? fac 'starport)
+               fusion-core-rdy?
+               (>= n-rdy 2)
+               (or (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.08) ; governor-param: >= 0.08 BC share scales StarportTechLabs
+                   (and (>= n-rdy 3) (>= (resource-ledger-avail-gas ledger) 600)))) ; physics: >= 600G on >= 3 Starports funds dual+ BCs
+          (min n-rdy (max 2 (inexact->exact (ceiling (* 0.50 (exact->inexact n-rdy)))))) ; pro-data: >= 50% StarportTechLab floor post-FusionCore
+          0))
     (define raw-target-tl
       (cond
         [hold-fac1-for-hellions? 0]
@@ -622,6 +632,7 @@
         [else
          (min n-rdy
               (max rax-marauder-tl-floor
+                   sp-bc-tl-floor
                    (if dual-fac-tl? 2 0)
                    (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
                    (inexact->exact (round (* (exact->inexact n-rdy) rho-tl)))))]))
@@ -629,12 +640,14 @@
       (cond
         [(or bc-inbound-hold-sp1-addon? hold-other-addon-for-viking1?) 0]
         [multi-sp-mixed?
+         (define sp-tl-upper
+           (cond
+             [(and (>= n-rdy 4) (>= sp-rx-share 0.20)) (- n-rdy 2)] ; pro-data: >= 4 Starports with >= 20% Viking/Medivac keeps >= 2 Reactors
+             [(>= sp-rx-share 0.08) (sub1 n-rdy)] ; governor-param: >= 8% Reactor share keeps >= 1 Starport Reactor
+             [else n-rdy]))
          (clamp-int raw-target-tl
-                    1
-                    (cond
-                      [(and (>= n-rdy 4) (>= sp-rx-share 0.20)) (- n-rdy 2)] ; pro-data: >= 4 Starports with >= 20% Viking/Medivac keeps >= 2 Reactors
-                      [(>= sp-rx-share 0.08) (sub1 n-rdy)] ; governor-param: >= 8% Reactor share keeps >= 1 Starport Reactor
-                      [else n-rdy]))]
+                    (max 1 sp-bc-tl-floor)
+                    (max sp-bc-tl-floor sp-tl-upper))]
         [(and (eq? fac 'barracks) (>= n-rdy 2) (> marine-share 0.15))
          (min (sub1 n-rdy) raw-target-tl)] ; physics: keep >= 1 Reactor for Marines whenever Marine share > 0.15
         [else raw-target-tl]))
@@ -648,6 +661,31 @@
 
     (hash-set! out tl-sym target-tl)
     (hash-set! out rx-sym target-rx)
+
+    (when (and handoff-active?
+               (memq fac '(starport factory))
+               (= (ledger-open-slot-count ledger bare-slot) 0)
+               (> target-tl have-tl)
+               (> have-rx target-rx)
+               (>= (ledger-open-slot-count ledger rx-sym) 2) ; physics: >= 2 open Reactor slots confirms an idle Reactor facility
+               (> (ledger-open-slot-count ledger fac) 0)
+               (not (slot-has-active-reservation? ledger bare-slot))
+               (not (for/or ([r (in-list (ledger-committed-requests ledger))])
+                      (eq? (ledger-request-action-kind r) 'swap-addon))))
+      (ledger-try-commit!
+       ledger
+       (ledger-request tl-sym
+                       'infra
+                       'T1-core
+                       'swap-addon
+                       0
+                       0
+                       0
+                       fac
+                       0.0
+                       1
+                       #f
+                       'terran-reactor-to-techlab-swap)))
 
     (when (and handoff-active?
                (> (ledger-open-slot-count ledger bare-slot) 0)
@@ -789,8 +827,17 @@
                   (>= (+ (ht-int en-known-u 'reaper 0)
                          (ht-int en-known-u 'marauder 0))
                       2))))) ; pro-data: >= 2 1-base Reapers/Marauders requires 2-3 Gateways/Barracks
+  (define pvz-2b-rush-def-gw-target
+    (if (and (eq? race 'Protoss)
+             (eq? enemy-race 'Zerg)
+             (eq? posture 'defend-rush)
+             (>= r-bases 2) ; pro-data: >= 2 bases PvZ defend-rush supports 4-5 WarpGates
+             (>= workers 28)) ; pro-data: >= 28 Probes funds 4-5 defensive Gateways
+        (if (>= workers 36) 5 4) ; pro-data: 4 Gateways at 28..35 Probes, 5 Gateways at >= 36 Probes
+        0))
   (define rush-def-target-prod
-    (clamp-int (sub1 (max (if early-reaper-or-marauder-rush? 4 3) believed-enemy-prod)) 2 4)) ; pro-data: scale 2..4 defensive Gate/Rax vs rush
+    (max pvz-2b-rush-def-gw-target
+         (clamp-int (sub1 (max (if early-reaper-or-marauder-rush? 4 3) believed-enemy-prod)) 2 4))) ; pro-data: scale 2..4 defensive Gate/Rax vs rush
   (when (and (or (eq? posture 'defend-rush) early-reaper-or-marauder-rush?)
              (memq race '(Terran Protoss)))
     (define prim-sym (if (eq? race 'Terran) 'barracks 'gateway))
@@ -810,6 +857,7 @@
       (cond
         [(< cur-prim 2) INFRA-RUSH-DEFENSE-2ND-MIN]
         [(< cur-prim 3) 200] ; physics: >= 200M leaves 50M defender liquidity on 3rd defensive Gate/Rax
+        [(and (> pvz-2b-rush-def-gw-target 0) (< cur-prim 5)) 225] ; physics: >= 225M funds 4th-5th PvZ defensive Gate without starving Zealot/Stalker
         [else           350])) ; physics: >= 350M on 4th defensive Gate/Rax preserves ready Tank/Medivac/Immortal liquidity
     (when (and (< cur-prim rush-def-target-prod)
                (<= pend-prim 1)
@@ -899,8 +947,28 @@
              (> (ledger-open-slot-count ledger 'townhall-any) 0))
     (define en-known-b (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
     (define fp-q (macro-step-input-perception input))
+    (define enemy-conf-geysers-q (if sum (opponent-world-summary-confirmed-geysers sum) 0))
+    (define enemy-conf-bases-q (if sum (opponent-world-summary-confirmed-bases sum) 2))
+    (define enemy-unacc-gas-q
+      (max (owm-control-signals-unaccounted-gas sig)
+           (if sum (opponent-world-summary-unaccounted-gas sum) 0)))
+    (define scouted-zerg-fast-lair-or-spire-q?
+      (and (eq? enemy-race 'Zerg)
+           (or (> (+ (if (frame-perception? fp-q) (fp-enemy-count fp-q 'spire) 0)
+                     (ht-int en-known-b 'spire 0)
+                     (ht-int en-known-b 'greater-spire 0)
+                     (ht-int en-known-u 'mutalisk 0)
+                     (if (frame-perception? fp-q) (fp-enemy-count fp-q 'mutalisk) 0))
+                  0)
+               (and (>= enemy-conf-geysers-q 2) ; pro-data: >= 2 Zerg Extractors + fast Lair signals Spire/Muta
+                    (<= frame 7392) ; pro-data: <= 5:30 (7392f) fast 2-gas Lair->Spire window
+                    (or (> (ht-int en-known-b 'lair 0) 0)
+                        (and (frame-perception? fp-q) (> (fp-enemy-count fp-q 'lair) 0))
+                        (and (<= enemy-conf-bases-q 1) (>= frame 2688)) ; pro-data: 1-base 2-gas Zerg >= 2:00
+                        (and (<= frame 6048) (>= enemy-unacc-gas-q 200))))))) ; physics: >= 200G hidden Vespene
     (define dedicated-air-tech-bays
-      (+ (if (frame-perception? fp-q)
+      (+ (if scouted-zerg-fast-lair-or-spire-q? 1 0)
+         (if (frame-perception? fp-q)
              (+ (fp-enemy-count fp-q 'stargate)
                 (fp-enemy-count fp-q 'fleet-beacon)
                 (fp-enemy-count fp-q 'spire)
@@ -927,8 +995,9 @@
     (define q-star
       (if handoff-active?
           (max formula-q (min SC2-MAX-QUEENS-CAP pro-q))
-          (if (and (> dedicated-air-tech-bays 0) (>= sec 190.0)) ; pro-data: >= 3:10 scouted Stargate/Spire unlocks defense Queens pre-handoff
-              (min 6 (+ r-bases 3))
+          (if (and (> dedicated-air-tech-bays 0)
+                   (or scouted-zerg-fast-lair-or-spire-q? (>= sec 190.0))) ; pro-data: fast Lair/Spire or >= 3:10 unlocks 4..6 AA Queens
+              (min 6 (max 4 (+ r-bases 3))) ; pro-data: 4..6 0-gas anti-air Queens immediately
               (min 3 (max 1 r-bases))))) ; pro-data: pre-handoff 1 Queen per ready Hatchery preserves 6m Drone & 4th-base curve
     (define have-q (count-equivalent-units units 'queen))
     (define ready-mobile-gas-aa?
@@ -951,7 +1020,8 @@
           (and (hash? bilat-q) (> (ht-fl bilat-q 'own-total-resources-lost 0.0) 0.0))))
     (define core-queen-t1?
       (and (< have-q 6) ; pro-data: first 6 Queens secure inject + creep + early AA defense at T1-core
-           (>= workers 24) ; pro-data: >= 24w 2-base Drone base supports T1-core Queen scaling
+           (or (>= workers 24) ; pro-data: >= 24w 2-base Drone base supports T1-core Queen scaling
+               scouted-zerg-fast-lair-or-spire-q?) ; pro-data: fast Lair/Spire unlocks T1-core AA Queens even post-13/12
            (not hold-queen-for-gas-aa?)
            (or (> dedicated-air-tech-bays 0)
                zerg-aa-queen-boost?

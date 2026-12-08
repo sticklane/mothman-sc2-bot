@@ -1297,7 +1297,19 @@
   (check-true (and robo-st nex3-st ora2-st
                    (< (bo-step-index robo-st) (bo-step-index nex3-st))
                    (< (bo-step-index robo-st) (bo-step-index ora2-st)))
-              "w44-pvz2: PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON starts RoboticsFacility before 3rd Nexus and Oracle #2"))
+              "w44-pvz2: PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON starts RoboticsFacility before 3rd Nexus and Oracle #2")
+  ;; W45-OPEN-2: On 2 bases with Stargate/Robo started, Roach/Speedling flood immediately aborts to defend-rush handoff
+  (define w-pvz-flood
+    (bo-eval-world 'Protoss 'Zerg 5400 350 120 38 46 32 2 2
+                   (hasheq 'nexus 2 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1 'stargate 1 'robotics-facility 1)
+                   (hasheq 'nexus 2 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1 'stargate 1 'robotics-facility 1)
+                   (hasheq 'probe 32 'oracle 1 'adept 1) (hasheq 'probe 32 'oracle 1 'adept 1)
+                   '() '() #t))
+  (define res-pvz-flood (evaluate-bo-step-front pvz-sg w-pvz-flood (bo-scout-signals #f #f #f #f #t #f #f)))
+  (check-true (and (bo-front-result-handoff-active? res-pvz-flood)
+                   (eq? (bo-front-result-forced-posture res-pvz-flood) 'defend-rush)
+                   (null? (bo-front-result-frontier-steps res-pvz-flood)))
+              "w45-pvz1: PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON aborts immediately to defend-rush handoff on Roach/Speedling flood"))
 
 ;; =============================================================================
 ;; Summary & Exit Gate

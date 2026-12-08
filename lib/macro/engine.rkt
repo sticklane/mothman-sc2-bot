@@ -102,6 +102,7 @@
       [(build)      'build]
       [(expand)     'expand]
       [(addon)      'addon]
+      [(swap-addon) 'swap-addon]
       [(research)   'research]
       [else         'train-batch]))
   (macro-order kind

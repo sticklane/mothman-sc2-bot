@@ -29,10 +29,14 @@
 (provide selection-batcher?
          make-selection-batcher
          reset-selection-batcher!
+         SQUAD-CG-SLOTS
+         URGENT-RETREAT-MINIMAP-CD-LOOPS
          selection-batcher-active-tags
          selection-batcher-control-groups-hash
          selection-batcher-squad-cg-map
          selection-batcher-bind-group!
+         selection-batcher-egg-hotkey-bind!
+         zerg-egg-target-cg-for-unit-sym
          selection-batcher-group-contains-all?
          selection-batcher-sync-onscreen-groups!
          selection-batcher-rolling-60s-apm
@@ -40,6 +44,7 @@
          selection-batcher-step-budget-events
          selection-batcher-minimap-ready?
          selection-batcher-mark-minimap-used!
+         selection-batcher-mark-minimap-queue-used!
          selection-batcher-base-sat-ready?
          selection-batcher-mark-base-sat-used!
          selection-batcher-total-cmds
@@ -62,6 +67,12 @@
 (define current-fairplay-fp4a-built-in-place-th-pts (make-parameter #f))
 (define current-fairplay-fp4a-hazard-pts (make-parameter '()))
 (define SB-TH-BIRTH-XY-HT (make-weak-hasheq))
+(define SB-MINIMAP-QUEUE-COUNT-HT (make-weak-hasheq))
+
+(define URGENT-RETREAT-MINIMAP-CD-LOOPS 16) ; physics: 16f (0.71s) urgent off-screen retreat minimap cadence on bound combat CGs
+(define SHIFT-QUEUE-FOLLOWUP-WINDOW-LOOPS 24) ; pro-data: 1.07s (24f) shift-queued multi-waypoint chaining window
+(define MAX-SHIFT-QUEUE-FOLLOWUP-WAYPOINTS 3) ; governor-param: <= 3 shift-queued follow-up waypoints per minimap route burst
+(define ZERG-EGG-HATCHERY-SPAWN-RADIUS-TILES 7.5) ; physics: SC2 Hatchery larva/egg spawn ring radius
 
 (define ARCHON-MORPH-ABILITY-ID 1766) ; physics: SC2 MORPH_ARCHON requires exact 2 Templar tags
 (define ORDER-MATCH-FRAC-THRESHOLD 0.80) ; governor-param: >= 80% squad order match suppresses re-issue
@@ -180,6 +191,7 @@
   (set-selection-batcher-rolling-60s-apm-peak! sb 0.0)
   (set-selection-batcher-rolling-60s-epm-peak! sb 0.0)
   (hash-remove! SB-TH-BIRTH-XY-HT sb)
+  (hash-remove! SB-MINIMAP-QUEUE-COUNT-HT sb)
   (void))
 
 (define (selection-batcher-active-tags sb)
@@ -216,16 +228,21 @@
                 #:when (pair? (vector-ref cgs i)))
     (values i (vector-ref cgs i))))
 
-;; Canonical squad -> control-group slot mapping shared with lib/tactics/
+;; Canonical race-aware pro-parity squad -> control-group slot mapping (zero role collisions)
 (define SQUAD-CG-SLOTS
   '((main-army . 1)
     (squad-main . 1)
     (harass-prong-a . 2)
-    (harass-prong-b . 0)
+    (harass-prong . 2)
+    (harass-prong-b . 2)
     (reinforce-staging . 0)
+    (rally-wave . 0)
     (home-defense . 3)
     (squad-home . 3)
-    (detectors-support . 9)
+    (casters . 6)
+    (caster-core . 6)
+    (detectors-support . 7)
+    (siege-line . 7)
     (worker-scout . 9)
     (recon-scout . 9)))
 
@@ -271,6 +288,85 @@
   (and (pair? tags)
        (for/and ([t (in-list tags)])
          (set-member? bound-set t))))
+
+(define ZERG-EGG-CASTER-SYMS
+  (list->seteq '(viper infestor infestor-burrowed)))
+
+(define ZERG-EGG-FLANK-SYMS
+  (list->seteq '(mutalisk)))
+
+(define ZERG-EGG-DETECTOR-SYMS
+  (list->seteq '(overseer overseer-cocoon)))
+
+(define ZERG-EGG-NONCOMBAT-SYMS
+  (list->seteq '(drone overlord overlord-cocoon)))
+
+(define ZERG-EGG-MORPH-SYMS
+  (list->seteq '(larva egg cocoon baneling-cocoon ravager-cocoon
+                 lurker-egg lurker-mp-egg brood-lord-cocoon broodlord-cocoon
+                 overseer-cocoon)))
+
+(define (zerg-egg-target-cg-for-unit-sym unit-sym)
+  (define sym (normalize-unit-sym unit-sym))
+  (cond
+    [(set-member? ZERG-EGG-NONCOMBAT-SYMS sym) #f]
+    [(set-member? ZERG-EGG-CASTER-SYMS sym) 6] ; governor-param: CG 6 dedicated casters (Viper/Infestor)
+    [(set-member? ZERG-EGG-FLANK-SYMS sym) 2] ; governor-param: CG 2 flank / Mutalisk harass-prong
+    [(set-member? ZERG-EGG-DETECTOR-SYMS sym) 7] ; governor-param: CG 7 dedicated detectors (Overseer)
+    [else 1])) ; governor-param: CG 1 main-army combat eggs
+
+;; Legal Zerg Egg-Hotkeying (CG 4 -> Select Larva -> Morph -> Shift+1/2/6/7):
+;; requires >= 1 Hatchery/Lair/Hive bound in CG 4 (zero camera jump, 0 FP-8 violations).
+(define (selection-batcher-egg-hotkey-bind!
+         sb egg-tags [target-cg 1]
+         #:fp [fp #f]
+         #:unit-sym [unit-sym #f]
+         #:steal-from-cgs [steal-from-cgs '()])
+  (define cgs (selection-batcher-control-groups sb))
+  (define cg4-tags (vector-ref cgs 4)) ; governor-param: CG 4 bound Hatcheries / Lairs / Hives
+  (define eff-cg
+    (cond
+      [(and (exact-integer? target-cg) (<= 0 target-cg 9)) target-cg] ; physics: SC2 control groups 0..9
+      [unit-sym (zerg-egg-target-cg-for-unit-sym unit-sym)]
+      [else #f]))
+  (define clean-tags (canonical-sorted-tags egg-tags))
+  (cond
+    [(or (null? cg4-tags) (not eff-cg) (null? clean-tags)) '()]
+    [else
+     (define legal-tags
+       (if (and (frame-perception? fp)
+                (hash? (frame-perception-ally-by-tag fp))
+                (> (hash-count (frame-perception-ally-by-tag fp)) 0)) ; physics: >0 live units in snapshot
+           (let* ([by-tag (frame-perception-ally-by-tag fp)]
+                  [hatch-pts
+                   (for/fold ([acc '()]) ([ht (in-list cg4-tags)])
+                     (define he (hash-ref by-tag ht #f))
+                     (if he
+                         (let-values ([(hx hy hok?) (rec-xy he)])
+                           (if hok? (cons (cons hx hy) acc) acc))
+                         acc))])
+             (if (null? hatch-pts)
+                 '()
+                 (filter
+                  (lambda (t)
+                    (define e (hash-ref by-tag t #f))
+                    (cond
+                      [(not e) #t]
+                      [else
+                       (define sym (normalize-unit-sym (rec-sym e)))
+                       (define-values (ex ey eok?) (rec-xy e))
+                       (and eok?
+                            (set-member? ZERG-EGG-MORPH-SYMS sym)
+                            (for/or ([hp (in-list hatch-pts)])
+                              (<= (fairplay-dist2d ex ey (car hp) (cdr hp))
+                                  ZERG-EGG-HATCHERY-SPAWN-RADIUS-TILES)))]))
+                  clean-tags)))
+           clean-tags))
+     (when (pair? legal-tags)
+       (selection-batcher-bind-group! sb eff-cg legal-tags
+                                      #:append? #t
+                                      #:steal-from-cgs steal-from-cgs))
+     legal-tags]))
 
 (define (rec-tag r)
   (cond
@@ -378,7 +474,44 @@
               (selection-batcher-bind-group! sb slot (list t) #:append? #t)))))
       ;; CG 8: Tech & upgrade buildings
       (bind-entries! (frame-perception-ally-tech-bldgs fp) 8)
-      ;; CG 1: On-screen combat units boxed into main army unless in CG 0/2/3/9 or excluded
+      ;; CG 5 (Zerg): On-screen Queens (dedicated Inject/Creep/AA CG)
+      (bind-entries! (frame-perception-ally-queens fp) 5)
+      ;; CG 6: Dedicated on-screen primary fragile casters (HT/Viper/Infestor/Ghost/Raven)
+      (define primary-caster-syms
+        '(high-templar viper infestor infestor-burrowed ghost raven))
+      (define onscreen-casters
+        (for/fold ([acc '()])
+                  ([e (in-list (append (if (list? (frame-perception-ally-spellcasters fp))
+                                           (frame-perception-ally-spellcasters fp)
+                                           '())
+                                       (if (list? (frame-perception-ally-detectors fp))
+                                           (frame-perception-ally-detectors fp)
+                                           '())))])
+          (define t (rec-tag e))
+          (define sym (normalize-unit-sym (rec-sym e)))
+          (define-values (ex ey ok?) (rec-xy e))
+          (if (and (> t 0) ok? (real-placed-rec? e)
+                   (memq sym primary-caster-syms)
+                   (in-fairplay-viewport? cam-x cam-y ex ey))
+              (cons t acc)
+              acc)))
+      (when (pair? onscreen-casters)
+        (selection-batcher-bind-group! sb 6 onscreen-casters #:append? #t))
+      ;; CG 7: Dedicated on-screen mobile detectors (Observer/Overseer; Raven lives in CG 6)
+      (when (list? (frame-perception-ally-detectors fp))
+        (define onscreen-dets
+          (for/fold ([acc '()]) ([e (in-list (frame-perception-ally-detectors fp))])
+            (define t (rec-tag e))
+            (define sym (normalize-unit-sym (rec-sym e)))
+            (define-values (ex ey ok?) (rec-xy e))
+            (if (and (> t 0) ok? (real-placed-rec? e)
+                     (not (eq? sym 'raven))
+                     (in-fairplay-viewport? cam-x cam-y ex ey))
+                (cons t acc)
+                acc)))
+        (when (pair? onscreen-dets)
+          (selection-batcher-bind-group! sb 7 onscreen-dets #:append? #t)))
+      ;; CG 1: On-screen combat units boxed into main army unless in CG 0/2/3/5/6/7/9 or excluded
       (when (and excl-cg1 (pair? (vector-ref cgs 1)))
         (vector-set! cgs 1
                      (filter (lambda (t)
@@ -389,10 +522,13 @@
                              (vector-ref cgs 1))))
       (when (list? (frame-perception-ally-combat-units fp))
         (define cg-non-main
-          (list->seteqv (append (vector-ref cgs 0) ; governor-param: CG 0 harass-prong-b / reinforce-staging
-                                (vector-ref cgs 2) ; governor-param: CG 2 harass-prong-a
+          (list->seteqv (append (vector-ref cgs 0) ; governor-param: CG 0 reinforce-staging / rally-wave
+                                (vector-ref cgs 2) ; governor-param: CG 2 harass-prong
                                 (vector-ref cgs 3) ; governor-param: CG 3 home-defense
-                                (vector-ref cgs 9)))) ; governor-param: CG 9 detectors / scouts
+                                (vector-ref cgs 5) ; governor-param: CG 5 Zerg Queens
+                                (vector-ref cgs 6) ; governor-param: CG 6 dedicated casters
+                                (vector-ref cgs 7) ; governor-param: CG 7 detectors / siege-line
+                                (vector-ref cgs 9)))) ; governor-param: CG 9 scouts / spotters
         (define new-main
           (for/fold ([acc '()]) ([e (in-list (frame-perception-ally-combat-units fp))])
             (define t (rec-tag e))
@@ -404,9 +540,7 @@
                 (cons t acc)
                 acc)))
         (when (pair? new-main)
-          (selection-batcher-bind-group! sb 1 new-main #:append? #t)))
-      ;; CG 9: On-screen mobile detectors only (combat spellcasters belong to combat CGs 0..3)
-      (bind-entries! (frame-perception-ally-detectors fp) 9))))
+          (selection-batcher-bind-group! sb 1 new-main #:append? #t))))))
 
 (define (prune-budget-windows! sb frame)
   (define cutoff-60s (- frame FAIRPLAY-LOOPS-PER-MIN))
@@ -452,16 +586,50 @@
          (and (>= (string-length s) 9) ; physics: 9-char "nuke-evac" prefix length
               (string=? (substring s 0 9) "nuke-evac")))))
 
-(define (selection-batcher-minimap-ready? sb group-id profile frame)
+(define (urgent-retreat-minimap-group? group-id)
+  (and (symbol? group-id)
+       (or (memq group-id '(urgent-retreat disengage-retreat))
+           (let ([s (symbol->string group-id)])
+             (or (and (>= (string-length s) 14) ; physics: 14-char "urgent-retreat" prefix length
+                      (string=? (substring s 0 14) "urgent-retreat"))
+                 (and (>= (string-length s) 17) ; physics: 17-char "disengage-retreat" prefix length
+                      (string=? (substring s 0 17) "disengage-retreat")))))))
+
+(define (selection-batcher-minimap-ready? sb group-id profile frame
+                                          #:urgent-retreat? [urgent-retreat? #f]
+                                          #:shift-queue-followup? [shift-queue-followup? #f])
   (define last-f (hash-ref (selection-batcher-minimap-group-last-frame sb) group-id -1000)) ; pro-data: initial ready
-  (define cd-loops
-    (if (nuke-evac-minimap-group? group-id)
-        8 ; physics: 8f (0.36s) survival Nuke-evac minimap cadence so newly unrooted units evacuate immediately
-        (fairplay-profile-minimap-cmd-cd-loops profile)))
-  (>= (- frame last-f) cd-loops))
+  (define dt (- frame last-f))
+  (define q-ht (hash-ref! SB-MINIMAP-QUEUE-COUNT-HT sb (lambda () (make-hasheq))))
+  (define q-cnt (hash-ref q-ht group-id 0)) ; physics: 0 initial shift-queue followups
+  (cond
+    [(and shift-queue-followup?
+          (>= dt 0) ; physics: nonnegative elapsed frame delta
+          (<= dt SHIFT-QUEUE-FOLLOWUP-WINDOW-LOOPS)
+          (< q-cnt MAX-SHIFT-QUEUE-FOLLOWUP-WAYPOINTS))
+     #t]
+    [else
+     (define cd-loops
+       (cond
+         [(nuke-evac-minimap-group? group-id)
+          8] ; physics: 8f (0.36s) survival Nuke-evac minimap cadence so newly unrooted units evacuate immediately
+         [(or urgent-retreat? (urgent-retreat-minimap-group? group-id))
+          URGENT-RETREAT-MINIMAP-CD-LOOPS]
+         [else
+          (fairplay-profile-minimap-cmd-cd-loops profile)]))
+     (>= dt cd-loops)]))
 
 (define (selection-batcher-mark-minimap-used! sb group-id frame)
-  (hash-set! (selection-batcher-minimap-group-last-frame sb) group-id frame))
+  (hash-set! (selection-batcher-minimap-group-last-frame sb) group-id frame)
+  (define q-ht (hash-ref! SB-MINIMAP-QUEUE-COUNT-HT sb (lambda () (make-hasheq))))
+  (hash-set! q-ht group-id 0)) ; physics: reset shift-queue waypoint counter on fresh route start
+
+(define (selection-batcher-mark-minimap-queue-used! sb group-id frame)
+  (define last-ht (selection-batcher-minimap-group-last-frame sb))
+  (unless (hash-has-key? last-ht group-id)
+    (hash-set! last-ht group-id frame))
+  (define q-ht (hash-ref! SB-MINIMAP-QUEUE-COUNT-HT sb (lambda () (make-hasheq))))
+  (hash-set! q-ht group-id (add1 (hash-ref q-ht group-id 0)))) ; physics: increment shift-queue waypoint counter
 
 (define (selection-batcher-base-sat-ready? sb base-id frame)
   (define last-f (hash-ref (selection-batcher-base-last-sat-frame sb) base-id -1000)) ; pro-data: initial ready
@@ -811,6 +979,8 @@
   (define claimed-tags (mutable-seteqv))
   (define claimed-rally-tags (mutable-seteqv))
   (define claimed-post-build-gather-tags (mutable-seteqv))
+  (define claimed-queued-hold-tags (mutable-seteqv))
+  (define claimed-queued-pt-by-tag (make-hasheqv))
   (define build-prio-by-tag (make-hasheqv))
   (for ([bi (in-list sorted-intents)]
         #:when (and (not (intent-cmd-queue? bi))
@@ -825,30 +995,51 @@
   (define unit-tgt-groups (make-hash))
   (define none-tgt-groups (make-hash))
   (define squad-pt-groups (make-hash))
+  (define queued-pt-buckets-rev '())
   (define spell-pt-list '())
 
   (for ([it (in-list sorted-intents)])
     (define ab-id (intent-cmd-ability-id it))
-    ;; Structure rally updates (3690 RALLY_WORKERS / 3673 RALLY_UNITS) and same-tick
-    ;; post-build shift-queued HARVEST_GATHER (3666) do not collide with primary tag claims.
+    ;; Structure rally updates (3690 RALLY_WORKERS / 3673 RALLY_UNITS), same-tick
+    ;; post-build shift-queued HARVEST_GATHER (3666), and shift-queued multi-waypoint
+    ;; route follow-ups (queue? = #t) do not collide with primary tag claims.
     (define post-build-queued-gather?
       (and (intent-cmd-queue? it)
            (harvest-gather-ability? ab-id)
            (ormap (lambda (t) (hash-has-key? build-prio-by-tag t))
                   (intent-cmd-unit-tags it))))
+    (define shift-queued-waypoint?
+      (and (intent-cmd-queue? it)
+           (eq? (intent-cmd-target-kind it) 'point)
+           (memv ab-id '(16 17 23 3674 3794 3795))))
+    (define shift-queued-hold?
+      (and (intent-cmd-queue? it)
+           (eq? (intent-cmd-target-kind it) 'none)
+           (= ab-id 18))) ; physics: SC2 HOLD_POSITION = 18
     (define active-claim-set
       (cond
         [(memv ab-id '(195 196 197 198 3673 3674 3690)) claimed-rally-tags]
         [post-build-queued-gather? claimed-post-build-gather-tags]
+        [shift-queued-hold? claimed-queued-hold-tags]
         [else claimed-tags]))
     (define fresh-tags
-      (for/list ([t (in-list (canonical-sorted-tags (intent-cmd-unit-tags it)))]
-                 #:when (if post-build-queued-gather?
-                            (and (hash-has-key? build-prio-by-tag t)
-                                 (not (set-member? active-claim-set t)))
-                            (not (set-member? active-claim-set t))))
-        (set-add! active-claim-set t)
-        t))
+      (if shift-queued-waypoint?
+          (let ([itx (intent-cmd-target-x it)]
+                [ity (intent-cmd-target-y it)])
+            (for/list ([t (in-list (canonical-sorted-tags (intent-cmd-unit-tags it)))]
+                       #:when (not (ormap (lambda (prev-pt)
+                                            (<= (fairplay-dist2d itx ity (car prev-pt) (cdr prev-pt))
+                                                PT-EUCLID-DEDUP-DIST-TILES))
+                                          (hash-ref claimed-queued-pt-by-tag t '()))))
+              (hash-update! claimed-queued-pt-by-tag t (lambda (ps) (cons (cons itx ity) ps)) '())
+              t))
+          (for/list ([t (in-list (canonical-sorted-tags (intent-cmd-unit-tags it)))]
+                     #:when (if post-build-queued-gather?
+                                (and (hash-has-key? build-prio-by-tag t)
+                                     (not (set-member? active-claim-set t)))
+                                (not (set-member? active-claim-set t))))
+            (set-add! active-claim-set t)
+            t)))
     (when (pair? fresh-tags)
       (define eff-prio
         (if post-build-queued-gather?
@@ -875,7 +1066,26 @@
          (define key (list ab-id (intent-cmd-queue? it*)))
          (hash-set! none-tgt-groups key (cons it* (hash-ref none-tgt-groups key '())))]
         ;; 4. Squad point Move (16) / Attack (23) / Patrol (17) / Gather-Rally (3673):
-        ;;    collapse per-unit coordinate fan-outs into 1 squad box (or 2 splash wings)
+        ;;    preserve distinct (> 3.5t) shift-queued waypoints in sequence while coalescing
+        ;;    non-queued fan-outs into 1 squad box (or <= 2 splash wings)
+        [shift-queued-waypoint?
+         (define grp-sym (intent-cmd-squad-or-group-id it*))
+         (define itx (intent-cmd-target-x it*))
+         (define ity (intent-cmd-target-y it*))
+         (define matching-bucket
+           (findf (lambda (bv)
+                    (and (eq? (vector-ref bv 1) grp-sym)
+                         (= (vector-ref bv 2) ab-id)
+                         (<= (fairplay-dist2d (vector-ref bv 3) (vector-ref bv 4) itx ity)
+                             PT-EUCLID-DEDUP-DIST-TILES)))
+                  queued-pt-buckets-rev))
+         (if matching-bucket
+             (begin
+               (vector-set! matching-bucket 0 (min (vector-ref matching-bucket 0) eff-prio))
+               (vector-set! matching-bucket 5 (append (vector-ref matching-bucket 5) fresh-tags)))
+             (set! queued-pt-buckets-rev
+                   (cons (vector eff-prio grp-sym ab-id itx ity fresh-tags)
+                         queued-pt-buckets-rev)))]
         [(and (eq? (intent-cmd-target-kind it*) 'point)
               (memv ab-id '(16 17 23 3673 3674 3794 3795)))
          (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*)))
@@ -938,6 +1148,21 @@
     (define q? (caddr key))
     (set! out (append (collapse-squad-point-group sb grp-sym ab-id q? (reverse grp) frame live-combat-cnt) out)))
 
+  ;; Emit distinct shift-queued waypoints in exact input order (WP2 -> WP3 -> ...)
+  (for ([bv (in-list queued-pt-buckets-rev)])
+    (define tags (canonical-sorted-tags (vector-ref bv 5)))
+    (when (pair? tags)
+      (set! out
+            (cons (cons (vector-ref bv 0)
+                        (fairplay-unit-cmd (vector-ref bv 2)
+                                           'point
+                                           (vector-ref bv 3)
+                                           (vector-ref bv 4)
+                                           0
+                                           tags
+                                           #t))
+                  out))))
+
   ;; Emit point-targeted builds / Warp-Ins / precision spells
   (for ([it (in-list (reverse spell-pt-list))])
     (set! out
@@ -961,16 +1186,17 @@
   (define tag-sig (if (<= (length tags) 8) tags (take tags 8))) ; pro-data: 8-tag selection prefix
   (define ab-id (fairplay-unit-cmd-ability-id cmd))
   (define tk (fairplay-unit-cmd-target-kind cmd))
+  (define q? (fairplay-unit-cmd-queue? cmd))
   (case tk
     [(point)
      (define canon-pt-ab (canonicalize-pt-dedup-ability ab-id))
      (define bx (inexact->exact (round (/ (fairplay-unit-cmd-target-x cmd) FAIRPLAY-EPM-POINT-BUCKET-TILES))))
      (define by (inexact->exact (round (/ (fairplay-unit-cmd-target-y cmd) FAIRPLAY-EPM-POINT-BUCKET-TILES))))
-     (list 'pt tag-sig canon-pt-ab bx by)]
+     (list 'pt tag-sig canon-pt-ab bx by q?)]
     [(unit)
-     (list 'u tag-sig ab-id (fairplay-unit-cmd-target-unit-tag cmd))]
+     (list 'u tag-sig ab-id (fairplay-unit-cmd-target-unit-tag cmd) q?)]
     [else
-     (list 'n tag-sig ab-id)]))
+     (list 'n tag-sig ab-id q?)]))
 
 (define (flyer-scout-tag-in-fp? fp t)
   (and (frame-perception? fp)
@@ -989,9 +1215,11 @@
 
 ;; Boundary-free per-unit Euclidean point dedup (<= dedup-loops & <= 3.5t, or
 ;; 0.75t / 4f min-gap fine steering strictly for 'nova-ball) +
-;; 64-loop backoff for non-combat flyer scouts pinned against map borders.
+;; 64-loop backoff for non-combat flyer scouts pinned against map borders
+;; (never suppressing distinct > 3.5t shift-queued follow-up waypoints).
 (define (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops
-                                          [nova-ball? #f])
+                                          [nova-ball? #f]
+                                          [queue? #f])
   (define unit-pt-ht (selection-batcher-unit-last-pt-cmd-ht sb))
   (define canon-ab (canonicalize-pt-dedup-ability ab-id))
   (and (pair? tags)
@@ -1002,35 +1230,41 @@
               (let ([dt (- frame (vector-ref rec 0))]
                     [prev-tx (vector-ref rec 2)]
                     [prev-ty (vector-ref rec 3)])
-                (if nova-ball?
-                    (or (< dt NOVA-BALL-STEER-MIN-GAP-LOOPS)
-                        (and (< dt dedup-loops)
-                             (<= (fairplay-dist2d tx ty prev-tx prev-ty)
-                                 NOVA-BALL-STEER-DEDUP-DIST-TILES)))
-                    (or (and (< dt dedup-loops)
-                             (<= (fairplay-dist2d tx ty prev-tx prev-ty) PT-EUCLID-DEDUP-DIST-TILES))
-                        (and (= canon-ab 16) ; physics: SC2 MOVE
-                             (> dt 0)
-                             (<= dt PINNED-FLYER-MOVE-SUPPRESS-LOOPS)
-                             (vector-ref rec 6)
-                             (flyer-scout-tag-in-fp? fp t)
-                             (let-values ([(ux uy uok?) (lookup-unit-xy-in-fp fp t)])
-                               (and uok?
-                                    (let* ([prev-ux (vector-ref rec 4)]
-                                           [prev-uy (vector-ref rec 5)]
-                                           [moved (fairplay-dist2d ux uy prev-ux prev-uy)]
-                                           [v1x (fl- prev-tx prev-ux)]
-                                           [v1y (fl- prev-ty prev-uy)]
-                                           [n1 (flsqrt (fl+ (fl* v1x v1x) (fl* v1y v1y)))]
-                                           [v2x (fl- tx ux)]
-                                           [v2y (fl- ty uy)]
-                                           [n2 (flsqrt (fl+ (fl* v2x v2x) (fl* v2y v2y)))])
-                                      (and (fl< moved PINNED-FLYER-MOVED-EPS)
-                                           (fl> n1 PINNED-FLYER-MOVED-EPS)
-                                           (fl> n2 PINNED-FLYER-MOVED-EPS)
-                                           (fl> (fl/ (fl+ (fl* v1x v2x) (fl* v1y v2y))
-                                                     (fl* n1 n2))
-                                                PINNED-FLYER-DIR-COS-MIN)))))))))))))
+                (cond
+                  [nova-ball?
+                   (or (< dt NOVA-BALL-STEER-MIN-GAP-LOOPS)
+                       (and (< dt dedup-loops)
+                            (<= (fairplay-dist2d tx ty prev-tx prev-ty)
+                                NOVA-BALL-STEER-DEDUP-DIST-TILES)))]
+                  [queue?
+                   ;; Distinct (> 3.5t) shift-queued waypoints are NEVER suppressed by pinned-flyer or EUCLID dedup
+                   (and (< dt dedup-loops)
+                        (<= (fairplay-dist2d tx ty prev-tx prev-ty) PT-EUCLID-DEDUP-DIST-TILES))]
+                  [else
+                   (or (and (< dt dedup-loops)
+                            (<= (fairplay-dist2d tx ty prev-tx prev-ty) PT-EUCLID-DEDUP-DIST-TILES))
+                       (and (= canon-ab 16) ; physics: SC2 MOVE
+                            (> dt 0)
+                            (<= dt PINNED-FLYER-MOVE-SUPPRESS-LOOPS)
+                            (vector-ref rec 6)
+                            (flyer-scout-tag-in-fp? fp t)
+                            (let-values ([(ux uy uok?) (lookup-unit-xy-in-fp fp t)])
+                              (and uok?
+                                   (let* ([prev-ux (vector-ref rec 4)]
+                                          [prev-uy (vector-ref rec 5)]
+                                          [moved (fairplay-dist2d ux uy prev-ux prev-uy)]
+                                          [v1x (fl- prev-tx prev-ux)]
+                                          [v1y (fl- prev-ty prev-uy)]
+                                          [n1 (flsqrt (fl+ (fl* v1x v1x) (fl* v1y v1y)))]
+                                          [v2x (fl- tx ux)]
+                                          [v2y (fl- ty uy)]
+                                          [n2 (flsqrt (fl+ (fl* v2x v2x) (fl* v2y v2y)))])
+                                     (and (fl< moved PINNED-FLYER-MOVED-EPS)
+                                          (fl> n1 PINNED-FLYER-MOVED-EPS)
+                                          (fl> n2 PINNED-FLYER-MOVED-EPS)
+                                          (fl> (fl/ (fl+ (fl* v1x v2x) (fl* v1y v2y))
+                                                    (fl* n1 n2))
+                                               PINNED-FLYER-DIR-COS-MIN)))))))]))))))
 
 (define (siege-unit-target-fire-tag-in-fp? fp t)
   (and (frame-perception? fp)
@@ -1439,7 +1673,8 @@
               (or (< (- frame prev-f) eff-sig-dedup-loops)
                   (and (eq? tk 'point)
                        (not (build-placement-ability? ab-id))
-                       (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops nova-pt?))
+                       (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops nova-pt?
+                                                         (fairplay-unit-cmd-queue? cmd)))
                   (and (not (fairplay-unit-cmd-queue? cmd))
                        (batch-already-executing-in-fp?
                         fp
@@ -1520,8 +1755,10 @@
   (define apm-5s (selection-batcher-rolling-5s-events sb frame))
   (define strag-wait-ht (selection-batcher-straggler-wait-since-ht sb))
 
+  (define p0-burst-starved? #f)
   (define admitted '())
   (for ([prio+cmd (in-list ordered-batches)])
+    (define prio (car prio+cmd))
     (define cmd (cdr prio+cmd))
     (define tags (fairplay-unit-cmd-unit-tags cmd))
     (define ab-id (fairplay-unit-cmd-ability-id cmd))
@@ -1581,9 +1818,11 @@
       (define same-sel? (equal? tags (selection-batcher-active-selection-tags sb)))
       (define apm-cost (if same-sel? 1 2)) ; physics: 1 SCmdEvent + optional 1 SSelectionDeltaEvent
       (define epm-cost 1)
+      (define burst-ok? (<= (+ apm-5s apm-cost) max-5s-events))
       (cond
-        [(and (<= (+ apm-60s apm-cost) (+ apm-cap 1e-9))
-              (<= (+ apm-5s apm-cost) max-5s-events)
+        [(and (not (and (> prio 0) p0-burst-starved?))
+              (<= (+ apm-60s apm-cost) (+ apm-cap 1e-9))
+              burst-ok?
               (<= (+ epm-60s epm-cost) (+ epm-cap 1e-9)))
          (set! apm-60s (+ apm-60s apm-cost))
          (set! apm-5s (+ apm-5s apm-cost))
@@ -1650,6 +1889,8 @@
           sb (+ (selection-batcher-total-estimated-epm-events sb) epm-cost))
          (set! admitted (cons cmd admitted))]
         [else
+         (when (and (= prio 0) (not burst-ok?))
+           (set! p0-burst-starved? #t))
          (set-selection-batcher-budget-deferred-count!
           sb (add1 (selection-batcher-budget-deferred-count sb)))])))
 

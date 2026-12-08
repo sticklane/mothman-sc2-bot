@@ -40,7 +40,7 @@
          "../lib/macro/counter-comp-solver.rkt"
          "../lib/macro/infra-scaler.rkt"
          "../lib/macro/engine.rkt"
-         (only-in "../lib/sc2-placement.rkt" solve-pro-simcity-layout-placement)
+         (only-in "../lib/sc2-placement.rkt" solve-pro-simcity-layout-placement select-uncamped-expansion-pad)
          "../lib/headless-macro-sim.rkt")
 
 ;; Strict RackUnit pass/fail tracker so any failed check exits non-zero.
@@ -6427,7 +6427,80 @@
                    (real? sb-nat-x) (<= (sqrt (+ (sqr (- sb-nat-x 65.0)) (sqr (- sb-nat-y 149.0)))) 15.0)
                    (real? sp1-x) (<= (sqrt (+ (sqr (- sp1-x 49.0)) (sqr (- sp1-y 37.0)))) 10.5)
                    (real? sp2-x) (<= (sqrt (+ (sqr (- sp2-x 49.0)) (sqr (- sp2-y 37.0)))) 11.0))
-              "w44-lane2: Ground-only cheese AA/cloak graduation, Zerg Roach-Ling flood defend-rush, >=2b ShieldBattery non-Main guard, and joint Spore coverage"))
+              "w44-lane2: Ground-only cheese AA/cloak graduation, Zerg Roach-Ling flood defend-rush, >=2b ShieldBattery non-Main guard, and joint Spore coverage")
+
+  ;; W45-OPEN-2: Hidden-RW unit-inferred Roach flood & MetabolicBoost Speedling flood abort PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON into defend-rush
+  (define out-zflood-rw0
+    (step-macro-engine! (make-macro-engine-state)
+      (mk-step-input #:frame 5824 #:race 'Protoss #:enemy-race 'Zerg #:minerals 420 #:gas 150
+                     #:supply-used 46 #:supply-cap 54 #:mineral-harvesters 30 #:gas-harvesters 6
+                     #:ready-bldgs (hasheq 'nexus 2 'pylon 4 'gateway 2 'assimilator 2 'cybernetics-core 1 'stargate 1 'robotics-facility 1)
+                     #:open-slots (hasheq 'worker 30 'townhall-any 2 'gateway 2 'robotics-facility 1)
+                     #:units (hasheq 'probe 36 'adept 1 'oracle 1 'zealot 2)
+                     #:owm (mk-owm-summary #:frame 5824 #:enemy-race 'Zerg #:confirmed-bases 3 #:est-workers 34
+                                           #:believed-army-sup 18 #:believed-army-val 750
+                                           #:known-bldgs (hasheq 'hatchery 3) ; hidden RoachWarren!
+                                           #:known-units (hasheq 'roach 3 'zergling 10))
+                     #:override-playbook pvz-pb)))
+  (define out-zflood-ling
+    (step-macro-engine! (make-macro-engine-state)
+      (mk-step-input #:frame 6272 #:race 'Protoss #:enemy-race 'Zerg #:minerals 420 #:gas 150
+                     #:supply-used 46 #:supply-cap 54 #:mineral-harvesters 30 #:gas-harvesters 6
+                     #:ready-bldgs (hasheq 'nexus 2 'pylon 4 'gateway 2 'assimilator 2 'cybernetics-core 1 'stargate 1 'robotics-facility 1)
+                     #:open-slots (hasheq 'worker 30 'townhall-any 2 'gateway 2 'robotics-facility 1)
+                     #:units (hasheq 'probe 36 'adept 1 'oracle 1 'zealot 2)
+                     #:anchors-xy (hasheq 'enemy-upgrades '(metabolic-boost))
+                     #:owm (mk-owm-summary #:frame 6272 #:enemy-race 'Zerg #:confirmed-bases 2 #:est-workers 32
+                                           #:believed-army-sup 16 #:believed-army-val 720
+                                           #:known-bldgs (hasheq 'hatchery 2)
+                                           #:known-units (hasheq 'zergling 14))
+                     #:override-playbook pvz-pb)))
+  (check-true (and (eq? (macro-step-output-posture out-zflood-rw0) 'defend-rush)
+                   (bo-front-result-handoff-active? (macro-step-output-bo-front out-zflood-rw0))
+                   (not (orders-have-sym? (macro-step-output-orders out-zflood-rw0) 'nexus))
+                   (eq? (macro-step-output-posture out-zflood-ling) 'defend-rush)
+                   (bo-front-result-handoff-active? (macro-step-output-bo-front out-zflood-ling)))
+              "w45-open-2: Hidden-RW Roaches <=270s and MetabolicBoost >=12 Speedlings <=330s immediately abort PvZ into defend-rush handoff")
+
+  ;; W45-OPEN-3: Innate-Hatchery-creep Natural Spore fallback (3.5..5.2t) beats secondary Main Extractor Spore
+  (define nat-creep-grids
+    (hasheq 'width 120 'height 120
+            'placement-ref (lambda (_x _y) #t)
+            'pathing-ref (lambda (_x _y) #t)
+            'height-ref (lambda (_x _y) 8.0)
+            'creep-ref (lambda (x y)
+                         (or (and (<= 28 x 58) (<= 28 y 54)) ; Main fully crept
+                             (<= (sqrt (+ (sqr (- x 42.0)) (sqr (- y 70.0)))) 5.3))))) ; Fresh Natural innate creep <= 5.3t only!
+  (define z-mins2 (append z-mins (list (hasheq 'x 36.0 'y 76.0) (hasheq 'x 39.0 'y 77.0) (hasheq 'x 42.0 'y 78.0))))
+  (define-values (nat-sp-x nat-sp-y)
+    (solve-pro-simcity-layout-placement
+     'spore-crawler 'Zerg 42.0 40.0 42.0 70.0 #:enemy-x 100.0 #:enemy-y 100.0
+     #:ally-bldgs (list (mk-fp-unit 10 'hatchery 42.0 40.0) (mk-fp-unit 11 'extractor 53.0 37.0)
+                        (mk-fp-unit 13 'spore-crawler 35.0 43.0) (mk-fp-unit 14 'hatchery 42.0 70.0))
+     #:mineral-patches z-mins2 #:geysers z-geys
+     #:map-grids nat-creep-grids))
+  (check-true (and (real? nat-sp-x)
+                   (<= (sqrt (+ (sqr (- nat-sp-x 42.0)) (sqr (- nat-sp-y 70.0)))) 6.0))
+              "w45-open-3: Uncovered fresh Natural gets innate-creep Spore (3.5..5.2t) BEFORE secondary Main Extractor Spore")
+
+  ;; W45-P1: 14.5t SiegeTank camp check + exponential repeat-death backoff (2688f * 2^(k-1)) + resource/risk/death pad ranking
+  (define pads-p1 (list (hash 'x 97.0 'y 77.0 'remaining-resources 8000)
+                        (hash 'x 36.0 'y 88.0 'remaining-resources 14000)
+                        (hash 'x 80.0 'y 32.0 'remaining-resources 6000)))
+  (define ths-p1 (list (hash 'id 1 'type 'command-center 'x 32.0 'y 32.0) (hash 'id 2 'type 'command-center 'x 58.0 'y 32.0)))
+  (define-values (p1-sg-x _sg-y)
+    (select-uncamped-expansion-pad pads-p1 #f #:base-x 32.0 #:base-y 32.0 #:nat-x 58.0 #:nat-y 32.0
+                                   #:third-x 97.0 #:third-y 77.0 #:enemy-x 150.0 #:enemy-y 150.0
+                                   #:townhalls ths-p1 #:enemy-units (list (hash 'id 99 'type 'siege-tank-sieged 'x 110.5 'y 77.0)) ; 13.5t
+                                   #:frame 6000 #:posture 'hold))
+  (define-values (p1-exp-x _exp-y)
+    (select-uncamped-expansion-pad (list '(97.0 . 77.0) '(80.0 . 32.0)) #f #:base-x 32.0 #:base-y 32.0 #:nat-x 58.0 #:nat-y 32.0
+                                   #:third-x 97.0 #:third-y 77.0 #:enemy-x 150.0 #:enemy-y 150.0
+                                   #:townhalls ths-p1
+                                   #:destroyed-th-pads (list (vector 97.0 77.0 3000) (vector 97.0 77.0 5000)) ; k=2 -> 5376f cd!
+                                   #:frame 9000 #:posture 'hold)) ; +4000f > 2688f but < 5376f!
+  (check-true (and (= p1-sg-x 36.0) (= p1-exp-x 80.0))
+              "w45-p1: 14.5t SiegeTank blocks center pad, resource+risk ranking picks richest safe pad, and k=2 backoff blocks for 5376f"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

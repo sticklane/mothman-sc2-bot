@@ -35,9 +35,12 @@
   #:branches
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-early-pool?)                -> PvZ-ANTI-EARLY-POOL]
-   [(enemy-1base-allin? #:by 3:45)     -> PvZ-ANTI-EARLY-POOL]
+   [(and (enemy-1base-allin? #:by 3:45)
+         (not (started? robotics-facility))
+         (< ready-bases 2))            -> PvZ-ANTI-EARLY-POOL]
    [(or (enemy-rush-detected?)
-        (and (time>= 135.0) (not (natural-safe?)))) ; pro-data: >= 2:15 Roach/Ling pressure aborts greedy 3rd into defense
+        (enemy-1base-allin?)
+        (and (time>= 135.0) (not (natural-safe?)))) ; pro-data: >= 2:15 Roach/Ling flood aborts greedy 3rd/Oracle #2 into defend-rush handoff
     -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff

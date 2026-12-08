@@ -31,7 +31,9 @@
          attention-controller-feedback
          attention-controller-telemetry
          attention-controller-bind-control-group!
+         attention-controller-egg-hotkey-bind!
          DEFAULT-SQUAD-CG-MAP
+         BOUND-CG-TACTICAL-HOTKEY-NONE-IDS
          GLOBAL-HOTKEY-NONE-IDS
          NON-STRAGGLER-UNIT-SYMS
          NON-STRAGGLER-RALLY-GROUPS
@@ -351,13 +353,13 @@
 ;; 2. Immutable Ability Locality Classifier (Enforced Across P0..P4)
 ;; =============================================================================
 
-;; NoTarget bound-CG tactical mode/unroot/phase/shade ability IDs routed via CG 1..3 hotkeys
+;; NoTarget bound-CG tactical mode/unroot/phase/shade/buff ability IDs routed via bound CG hotkeys
 ;; without triggering CG 4..8 macro structure bind glances.
 (define BOUND-CG-TACTICAL-HOTKEY-NONE-IDS
-  '(390 1528 1530 2097 2108 2110 2362 2560 2594 2596)) ; physics: Unsiege/PrismPhase/Unburrow/LurkerBurrow/ThorAP/ShadeCancel
+  '(76 181 388 390 1528 1530 2095 2097 2108 2110 2362 2364 2560 2594 2596 3661 3662)) ; physics: GuardianShield/Changeling/Siege/Unsiege/PrismPhase/MineBurrow/LurkerBurrow/ThorModes/ShadeCancel/ZergBurrow
 
 ;; Global hotkey NoTarget ability IDs: production, larva/bldg morphs, research,
-;; in-place addons, bound-CG mode/unroot/phase hotkeys, and cancel/stop/hold.
+;; in-place addons, bound-CG mode/siege/burrow/unroot/phase hotkeys, and cancel/stop/hold.
 (define GLOBAL-HOTKEY-NONE-IDS
   (list->seteqv
    '(;; Stop / Hold / Cancel
@@ -371,9 +373,9 @@
      ;; Protoss Train & WarpGate/Gateway Morph + Interceptors
      110 916 917 919 920 921 922 946 948 950 954 955 976 977 978 979 994 1006
      1042 1518 1520
-     ;; Self-cast squad buffs, shade cancel, bound-CG unroot/phase/burrow/ThorAP, & Sentry hallucinations
-     76 146 148 150 152 154 156 158 160 162 164 181 253 380 382 383 390 392 393
-     1528 1530 1692 2097 2108 2110 2114 2116 2328 2362 2375 2376 2389 2391 2393 2560 2594 2596 3675 4109
+     ;; Self-cast squad buffs, shade cancel, bound-CG siege/burrow/unroot/phase/Thor modes, & Sentry hallucinations
+     76 146 148 150 152 154 156 158 160 162 164 181 253 380 382 383 388 390 392 393
+     1528 1530 1692 2095 2097 2108 2110 2114 2116 2328 2362 2364 2375 2376 2389 2391 2393 2560 2594 2596 3661 3662 3675 4109
      ;; Research abilities (Zerg, Terran, Protoss + generic 3692..3710)
      44 46 48 49 216 217 263 265
      650 652 653 654 656 657 658
@@ -395,11 +397,11 @@
    '(16 17 23 3674 3690 3794 3795))) ; physics: Move/Patrol/Attack-Move/RallyWorkers TargetPoint minimap IDs
 
 ;; Maps `(ability-id, target-kind)` to its mandatory human locality class:
-;;   - 'global-hotkey   : bound CG 4..8 NoTarget train/morph/research
-;;   - 'minimap-coarse  : bound CG 0..4/9 coarse Move/Patrol/Attack-Move & TownHall RallyWorkers 3690 (TargetPoint ONLY!)
+;;   - 'global-hotkey   : bound CG 4..8 NoTarget train/morph/research + bound CG NoTarget mode/buff hotkeys
+;;   - 'minimap-coarse  : bound CG 0..4/6/7/9 coarse Move/Patrol/Attack-Move & TownHall RallyWorkers 3690 (TargetPoint ONLY!)
 ;;   - 'viewport-screen : ALL builds, Warp-Ins, Inject/MULE/Chrono, Orbital Scan 399 (raw_abil=4448),
 ;;                        RallyUnits 3673, unit-targeted RallyWorkers 3690, Gather 3666,
-;;                        target_unit_tag focus-fire/spells, AoE spells, Siege/Burrow, Archon 1766!
+;;                        target_unit_tag focus-fire/spells, AoE spells, Depot/Uproot/Viking/Hellbat, Archon 1766!
 (define (classify-ability-locality ability-id target-kind)
   (cond
     ;; Archon morph (1766) requires on-screen Templar pairing
@@ -407,8 +409,8 @@
     ;; Every unit-targeted command (focus-fire 23, Gather 3666, Gas build 320/882/1154,
     ;; Inject 251, MULE 171, Chrono 3755, Snipe, Yamato, Abduct, Repair) requires viewport!
     [(eq? target-kind 'unit) 'viewport-screen]
-    ;; No-target commands in GLOBAL-HOTKEY-NONE-IDS use global hotkeys; mode switches
-    ;; (Siege 388/390, Burrow 3661/3662/2095/2108, Viking/Hellbat/Depot/Uproot) require viewport!
+    ;; No-target commands in GLOBAL-HOTKEY-NONE-IDS use bound-CG global hotkeys; remaining
+    ;; non-global mode switches (Viking/Hellbat/Depot/Uproot) require viewport!
     [(eq? target-kind 'none)
      (if (set-member? GLOBAL-HOTKEY-NONE-IDS ability-id)
          'global-hotkey
@@ -677,12 +679,28 @@
      (define kind (tactical-command-batch-kind batch))
      (define asym (tactical-command-batch-ability-sym batch))
      (define req-vp? (tactical-command-batch-requires-viewport? batch))
-     (define src (if req-vp? 'tactical-viewport 'tactical-squad))
+     (define sq-id (tactical-command-batch-squad-id batch))
+     (define urgent-retreat-batch?
+       (and (not req-vp?)
+            (eq? kind 'batch-move)
+            (or (memq asym '(urgent-retreat disengage-retreat))
+                (memq sq-id '(urgent-retreat disengage-retreat)))))
+     (define src
+       (cond
+         [req-vp? 'tactical-viewport]
+         [urgent-retreat-batch?
+          (if (or (eq? asym 'disengage-retreat) (eq? sq-id 'disengage-retreat))
+              'disengage-retreat
+              'urgent-retreat)]
+         [else 'tactical-squad]))
      (define prio
        (cond
-         [(eq? (tactical-command-batch-squad-id batch) 'nova-ball) 0] ; governor-param: P0 active Nova steering claims tag first
+         [(eq? sq-id 'nova-ball) 0] ; governor-param: P0 active Nova steering claims tag first
+         [(or (and req-vp? (memq kind '(cast-point cast-unit)))
+              (eq? asym 'guardian-shield)) 0] ; governor-param: P0 active spells & Guardian Shield beat routine A-move under burst cap
+         [urgent-retreat-batch? 1] ; governor-param: P1 urgent off-screen retreat claims tag ahead of routine moves
          [(memq kind '(cast-point cast-unit batch-ability-no-target)) 1] ; governor-param: P1 mode/unroot/buff claims tag over P2 move
-         [(eq? (tactical-command-batch-squad-id batch) 'home-defense) 1]
+         [(eq? sq-id 'home-defense) 1]
          [else 2]))
      (define tx (or (tactical-command-batch-target-x batch) 0.0))
      (define ty (or (tactical-command-batch-target-y batch) 0.0))
@@ -789,11 +807,16 @@
    '((main-army . 1)
      (squad-main . 1)
      (harass-prong-a . 2)
+     (harass-prong . 2)
+     (harass-prong-b . 2)
      (home-defense . 3)
      (squad-home . 3)
-     (harass-prong-b . 0)
      (reinforce-staging . 0)
-     (detectors-support . 9)
+     (rally-wave . 0)
+     (casters . 6)
+     (caster-core . 6)
+     (detectors-support . 7)
+     (siege-line . 7)
      (worker-scout . 9)
      (recon-scout . 9))))
 
@@ -944,6 +967,24 @@
   (define f (attention-feedback-frame (attention-controller-last-feedback ctrl)))
   (set-attention-controller-last-feedback! ctrl (build-feedback-snapshot prof sched sb f))
   (void))
+
+(define (attention-controller-egg-hotkey-bind!
+         ctrl egg-tags [target-cg 1]
+         #:fp [fp #f]
+         #:unit-sym [unit-sym #f]
+         #:steal-from-cgs [steal-from-cgs '()])
+  (define sb (attention-controller-sel-batcher ctrl))
+  (define bound
+    (selection-batcher-egg-hotkey-bind! sb egg-tags target-cg
+                                        #:fp fp
+                                        #:unit-sym unit-sym
+                                        #:steal-from-cgs steal-from-cgs))
+  (when (pair? bound)
+    (define prof (attention-controller-profile ctrl))
+    (define sched (attention-controller-cam-sched ctrl))
+    (define f (attention-feedback-frame (attention-controller-last-feedback ctrl)))
+    (set-attention-controller-last-feedback! ctrl (build-feedback-snapshot prof sched sb f)))
+  bound)
 
 (define (point-in-active-viewport? fb x y)
   (and (attention-feedback-fixation-ready? fb)
@@ -1690,6 +1731,10 @@
     (for/fold ([s (seteqv)]) ([(_idx ts) (in-hash post-cgs-ht)])
       (for/fold ([s2 s]) ([t (in-list ts)])
         (set-add s2 t))))
+  (define post-bound-combat-tags-set
+    (for/fold ([s (seteqv)]) ([cg-idx (in-list '(0 1 2 3 6 7 9))]) ; governor-param: combat/caster/detector/scout CGs
+      (for/fold ([s2 s]) ([t (in-list (hash-ref post-cgs-ht cg-idx '()))])
+        (set-add s2 t))))
   (define post-ally-bt
     (and fp-live-units? (frame-perception-ally-by-tag fp)))
   (define post-cg4-coords
@@ -1725,6 +1770,7 @@
 
   ;; 5. Gate every intent by strict locality across ALL priorities (P0..P4)
   (define locality-admitted '())
+  (define admitted-shift-queue-by-grp (make-hasheq))
   (define onscreen-sat-by-base (make-hasheq))
   (define onscreen-sat-base-order-rev '())
   (define offscreen-withheld 0) ; physics: 0 initial withheld count
@@ -1779,15 +1825,30 @@
                       (memq (intent-cmd-squad-or-group-id it-mc) '(default base-macro cg-macro-th)))
                  (string->symbol (format "rally-th-~a" (car mc-tags)))
                  (intent-cmd-squad-or-group-id it-mc)))
+           (define is-urgent-retreat-it?
+             (and (or (memq (intent-cmd-source it-mc) '(urgent-retreat disengage-retreat))
+                      (memq (intent-cmd-squad-or-group-id it-mc) '(urgent-retreat disengage-retreat)))
+                  (for/or ([t (in-list mc-tags)])
+                    (set-member? post-bound-combat-tags-set t))))
+           (define is-shift-queue-route-it?
+             (and (intent-cmd-queue? it-mc)
+                  (memq mc-grp '(recon-scout worker-scout harass-prong harass-prong-a harass-prong-b))))
            (cond
              ;; On-screen & fixated: execute at full viewport precision
              [(and fix-now? (in-fairplay-viewport? eff-cam-x eff-cam-y tx ty))
               (set! locality-admitted (cons it-mc locality-admitted))]
-             ;; Off-screen (or during post-jump fixation): coarse 3.0t minimap click at >= 45f cadence
-             [(selection-batcher-minimap-ready? sb mc-grp prof frame)
+             ;; Off-screen (or during post-jump fixation): coarse 3.0t minimap click
+             ;; (>= 45f routine, >= 16f urgent retreat on bound combat CGs, or shift-queued route follow-up)
+             [(selection-batcher-minimap-ready? sb mc-grp prof frame
+                                                #:urgent-retreat? is-urgent-retreat-it?
+                                                #:shift-queue-followup? is-shift-queue-route-it?)
               (define qx (quantize-fairplay-grid tx FAIRPLAY-MINIMAP-GRID-TILES))
               (define qy (quantize-fairplay-grid ty FAIRPLAY-MINIMAP-GRID-TILES))
-              (selection-batcher-mark-minimap-used! sb mc-grp frame)
+              (if is-shift-queue-route-it?
+                  (hash-update! admitted-shift-queue-by-grp mc-grp
+                                (lambda (prev) (cons (vector (intent-cmd-ability-id it-mc) qx qy mc-tags) prev))
+                                '())
+                  (selection-batcher-mark-minimap-used! sb mc-grp frame))
               (set! locality-admitted
                     (cons (struct-copy intent-cmd it-mc
                                        [target-x qx]
@@ -1917,6 +1978,25 @@
                     [utag (in-list (intent-cmd-unit-tags sat-it))])
             (hash-ref emitted-sigs (cons utag ab-id) #f))
       (selection-batcher-mark-base-sat-used! sb grp frame)))
+
+  ;; 6c. Increment shift-queue minimap burst counter ONLY for distinct queued waypoints
+  ;;     that actually emitted a wire command (deduped <= 3.5t duplicates consume 0 slots!).
+  (for ([(grp sq-recs) (in-hash admitted-shift-queue-by-grp)])
+    (for ([cmd (in-list wire-cmds)]
+          #:when (and (fairplay-unit-cmd? cmd)
+                      (fairplay-unit-cmd-queue? cmd)
+                      (eq? (fairplay-unit-cmd-target-kind cmd) 'point)
+                      (ormap (lambda (rec)
+                               (and (= (fairplay-unit-cmd-ability-id cmd) (vector-ref rec 0))
+                                    (<= (fairplay-dist2d (fairplay-unit-cmd-target-x cmd)
+                                                         (fairplay-unit-cmd-target-y cmd)
+                                                         (vector-ref rec 1)
+                                                         (vector-ref rec 2))
+                                        0.5) ; physics: <= 0.5t exact quantized minimap point match
+                                    (ormap (lambda (t) (memv t (vector-ref rec 3)))
+                                           (fairplay-unit-cmd-unit-tags cmd))))
+                             sq-recs)))
+      (selection-batcher-mark-minimap-queue-used! sb grp frame)))
 
   ;; 7. Snapshot feedback & telemetry + attach closed-loop `emitted-cmd-sigs`
   (define fb (build-feedback-snapshot prof sched sb frame))

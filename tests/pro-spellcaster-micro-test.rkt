@@ -697,16 +697,68 @@
      (check-equal? (plan-protoss-spellcaster-micro (list sen-105) (list mar-19) #:current-frame 4000) '())
      (check-equal? (plan-protoss-spellcaster-micro (list sen-80a) '() #:current-frame 4000) '())
      (check-equal? (plan-protoss-spellcaster-micro (list sen-105) '() #:current-frame 4000 #:owm-enemy-staleness-sec 45.0) '())
-     ;; >= 155s (3500f & 9500f > 7200f), staleness > 75.0s -> fires hallucination-oracle (2114) and enforces 1680f global cooldown
+     ;; >= 155s (3500f & 9500f > 7200f), staleness > 75.0s -> fires hallucination-oracle (2114) and enforces 2016f (90s Pro) global cooldown
      (define cl-recon (make-spell-claims))
      (define d-r1
        (plan-protoss-spellcaster-micro (list sen-105) '() #:claims cl-recon #:current-frame 3500 #:owm-enemy-staleness-sec 80.0))
      (check-equal? (map spell-directive-ability d-r1) '(hallucination-oracle))
-     (check-equal? (plan-protoss-spellcaster-micro (list sen-105) '() #:claims cl-recon #:current-frame 5179 #:owm-enemy-staleness-sec 90.0) '())
+     (check-equal? (plan-protoss-spellcaster-micro (list sen-105) '() #:claims cl-recon #:current-frame 5515 #:owm-enemy-staleness-sec 90.0) '())
      (define d-r2
-       (plan-protoss-spellcaster-micro (list sen-80a sen-80b) '() #:claims cl-recon #:current-frame 5180 #:owm-enemy-staleness-sec 90.0))
+       (plan-protoss-spellcaster-micro (list sen-80a sen-80b) '() #:claims cl-recon #:current-frame 5516 #:owm-enemy-staleness-sec 90.0))
      (check-equal? (map spell-directive-ability d-r2) '(hallucination-oracle)
-                   "At +1680f with 2x >=75e Sentries, exactly 1 Sentry casts recon Hallucination while 2nd Sentry stays >=75e ready"))))
+                   "At +2016f (90s Pro cadence) with 2x >=75e Sentries, exactly 1 Sentry casts recon Hallucination while 2nd Sentry stays >=75e ready"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 11. Wave 45 Lane 5 Pro Spellcasting Parity (GS Reserve, Solo Oracle Rev, Ravager Volley, Ghost Snipe, Viper Abduct/Consume)
+   ;; --------------------------------------------------------------------------
+   (test-case "W45-L5: Sentry 75e GS reserve vs known ranged, Solo-Oracle Revelation, Ravager 1.2t volley, Ghost Snipe > EMP, Viper Abduct/Consume"
+     ;; (a) Sentry strict 1-Sentry 75e GS reserve when enemy ranged units are known
+     (define sen-105 (mk-unit 'sentry 50.0 50.0 #:id 750101 #:energy 105.0))
+     (define sen-155 (mk-unit 'sentry 50.0 50.0 #:id 750102 #:energy 155.0))
+     (check-equal? (plan-protoss-spellcaster-micro (list sen-105) '() #:current-frame 5000 #:owm-enemy-staleness-sec 90.0 #:enemy-ranged-known? #t)
+                   '() "Solo 105e Sentry must preserve 75e GuardianShield reserve when enemy ranged units are known")
+     (check-equal? (map spell-directive-ability
+                        (plan-protoss-spellcaster-micro (list sen-155) '() #:current-frame 5000 #:owm-enemy-staleness-sec 90.0 #:enemy-ranged-known? #t))
+                   '(hallucination-oracle) "Solo 155e Sentry can cast Hallucination: Oracle (2114) while retaining 75e GS reserve")
+     ;; (b) Solo scouting Oracle spotting >= 3 enemy combat units casts Revelation without nearby allies
+     (define solo-ora (hash-set* (mk-unit 'oracle 80.0 80.0 #:id 750201 #:energy 60.0) 'flying? #t 'shields 60.0))
+     (define e-pack-3 (list (mk-unit 'roach 87.0 80.0 #:id 750211)
+                            (mk-unit 'roach 87.5 80.5 #:id 750212)
+                            (mk-unit 'roach 88.0 80.0 #:id 750213)))
+     (check-equal? (map spell-directive-ability (plan-protoss-spellcaster-micro (list solo-ora) e-pack-3 #:current-frame 5000))
+                   '(oracle-revelation) "Solo scouting Oracle spotting >=3 unrevealed combat units casts Revelation")
+     ;; (c) Ravager cooldown-driven volley <= 9.0t with 1.2t ally clearance (3 Ravagers fire 3 Biles; blocked if ally at 1.0t)
+     (define ravs-3 (list (mk-unit 'ravager 50.0 50.0 #:id 750301)
+                          (mk-unit 'ravager 50.0 51.0 #:id 750302)
+                          (mk-unit 'ravager 50.0 52.0 #:id 750303)))
+     (define e-bunk (hash 'id 750311 'type 'bunker 'x 57.0 'y 51.0 'hp 400.0 'max-hp 400.0))
+     (define d-rav3 (plan-zerg-spellcaster-micro ravs-3 (list e-bunk) #:current-frame 5000))
+     (check-equal? (length (filter (lambda (d) (eq? (spell-directive-ability d) 'corrosive-bile)) d-rav3)) 3
+                   "3 ready Ravagers <= 9.0t must emit 3 rapid Corrosive Bile volley directives")
+     (define e-hydra1 (hash 'id 750312 'type 'hydralisk 'x 57.0 'y 51.0 'hp 90.0 'max-hp 90.0))
+     (define ally-close-10 (mk-unit 'roach 56.0 51.0 #:id 750320))
+     (check-equal? (plan-zerg-spellcaster-micro (list (first ravs-3) ally-close-10) (list e-hydra1) #:current-frame 5000)
+                   '() "Cooldown-driven single-unit Bile volley must hold when ally sits within 1.2t of impact")
+     ;; (d) Ghost prioritizes Snipe over non-shield EMP against 0-shield Viper/Infestor/Ravager/Corruptor
+     (define gh-100 (mk-unit 'ghost 60.0 60.0 #:id 750401 #:energy 100.0))
+     (define e-viper-0sh (hash 'id 750411 'type 'viper 'x 68.0 'y 60.0 'hp 150.0 'max-hp 150.0 'shields 0.0 'energy 150.0 'flying? #t))
+     (check-equal? (map spell-directive-ability (plan-terran-spellcaster-micro (list gh-100) (list e-viper-0sh) #:current-frame 5000))
+                   '(steady-targeting) "Ghost must prioritize Snipe over EMP against 0-shield Viper")
+     ;; (e) Viper immediate <= 9.0t priority Abduct on Thor & 64t / <185e reliable Consume recharge
+     (define vip-130 (hash-set (mk-unit 'viper 70.0 70.0 #:id 750501 #:energy 130.0) 'flying? #t))
+     (define hyds-3 (list (mk-unit 'hydralisk 66.0 70.0 #:id 750502)
+                          (mk-unit 'hydralisk 66.0 71.0 #:id 750503)
+                          (mk-unit 'hydralisk 66.0 69.0 #:id 750504)))
+     (define e-thor-2m (list (hash 'id 750511 'type 'thor 'x 78.0 'y 70.0 'hp 400.0 'max-hp 400.0)
+                             (mk-unit 'marine 78.5 70.5 #:id 750512)
+                             (mk-unit 'marine 78.5 69.5 #:id 750513)))
+     (check-equal? (map spell-directive-ability (plan-zerg-spellcaster-micro (cons vip-130 hyds-3) e-thor-2m #:current-frame 5000))
+                   '(abduct) "Viper at 130e must immediately Abduct Thor in <= 9.0t ahead of generic Blinding Cloud")
+     (define vip-165 (hash-set (mk-unit 'viper 90.0 90.0 #:id 750520 #:energy 165.0) 'flying? #t))
+     (define far-hatch (hash 'id 750521 'type 'hatchery 'x 40.0 'y 90.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+     (check-equal? (map spell-directive-ability
+                        (plan-zerg-spellcaster-micro (list vip-165) '() #:ally-buildings (list far-hatch) #:current-frame 5000))
+                   '(viper-consume) "Peacetime Viper <185e must Consume friendly Hatchery within 64t"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

@@ -4852,12 +4852,16 @@
                                        #:frame [frame 0]
                                        #:rush-posterior [rush-post 0.12]
                                        #:destroyed-th-pads [destroyed-th-pads '()]
-                                       #:posture [posture 'hold])
+                                       #:posture [posture 'hold]
+                                       #:mineral-patches [mineral-patches '()]
+                                       #:geysers [geysers '()])
   (define e-units (if (list? enemy-units) enemy-units '()))
   (define e-bldgs (if (list? enemy-bldgs) enemy-bldgs '()))
   (define a-combat (if (list? ally-combat-units) ally-combat-units '()))
   (define ths (if (list? townhalls) townhalls '()))
   (define dead-pads (if (list? destroyed-th-pads) destroyed-th-pads '()))
+  (define min-recs (if (list? mineral-patches) mineral-patches '()))
+  (define gey-recs (if (list? geysers) geysers '()))
   (define (combat-rec-supply rec)
     (define exp-s (and (hash? rec) (hash-ref rec 'supply #f)))
     (cond
@@ -4882,38 +4886,65 @@
                (<= (dist2d px py (hash-ref a 'x base-x) (hash-ref a 'y base-y)) 14.0)) ; physics: 14.0t local pad escort radius
           (+ sup (combat-rec-supply a))
           sup)))
+  (define (enemy-siege-within-15t? px py)
+    (or (ormap (lambda (eu)
+                 (and (placement-combat-unit-record? eu)
+                      (memq (unit-type-sym eu)
+                            '(siege-tank-sieged siege-tank lurker-burrowed lurker-mp-burrowed liberator-ag))
+                      (<= (dist2d px py (hash-ref eu 'x 9999.0) (hash-ref eu 'y 9999.0)) 15.0))) ; physics: 13.0t SiegeTank + 2.0t footprint
+               e-units)
+        (ormap (lambda (eb)
+                 (and (hash? eb)
+                      (memq (sc2-canonical-structure-sym (unit-type-sym eb))
+                            '(planetary-fortress bunker photon-cannon spine-crawler))
+                      (<= (dist2d px py (hash-ref eb 'x 9999.0) (hash-ref eb 'y 9999.0)) 14.5))) ; physics: 14.5t static siege camp check
+               e-bldgs)))
+  (define (pad-death-stats px py)
+    (for/fold ([k 0] [latest-df -1]) ([dp (in-list dead-pads)])
+      (cond
+        [(and (vector? dp) (>= (vector-length dp) 3)
+              (real? (vector-ref dp 0)) (real? (vector-ref dp 1)) (real? (vector-ref dp 2)))
+         (define df (vector-ref dp 2))
+         (define cnt (if (and (>= (vector-length dp) 4) (exact-positive-integer? (vector-ref dp 3)))
+                         (vector-ref dp 3) 1))
+         (if (and (<= (dist2d px py (exact->inexact (vector-ref dp 0)) (exact->inexact (vector-ref dp 1))) 7.0) ; physics: <=7.0t same pad
+                  (>= frame df))
+             (values (+ k cnt) (max latest-df df))
+             (values k latest-df))]
+        [(and (pair? dp) (pair? (car dp)) (real? (caar dp)) (real? (cdar dp)) (real? (cdr dp)))
+         (define df (cdr dp))
+         (if (and (<= (dist2d px py (exact->inexact (caar dp)) (exact->inexact (cdar dp))) 7.0)
+                  (>= frame df))
+             (values (+ k 1) (max latest-df df))
+             (values k latest-df))]
+        [else (values k latest-df)])))
   (define (destroyed-outer-pad-blocked? px py)
     (and (pair? dead-pads)
          (> (dist2d px py base-x base-y) 10.0) ; physics: >10.0t excludes Main base pad
          (> (dist2d px py nat-x nat-y) 10.0) ; physics: >10.0t excludes Natural base pad
-         (ormap (lambda (dp)
-                  (cond
-                    [(and (vector? dp) (>= (vector-length dp) 3)
-                          (real? (vector-ref dp 0)) (real? (vector-ref dp 1)) (real? (vector-ref dp 2)))
-                     (define df (vector-ref dp 2))
-                     (and (<= (dist2d px py (exact->inexact (vector-ref dp 0)) (exact->inexact (vector-ref dp 1))) 7.0) ; physics: <=7.0t same expansion pad
-                          (>= frame df)
-                          (< (- frame df) 2688))] ; pro-data: 2688f (120.0s) destroyed-TownHall rebuild cooldown
-                    [(and (pair? dp) (pair? (car dp)) (real? (caar dp)) (real? (cdar dp)) (real? (cdr dp)))
-                     (define df (cdr dp))
-                     (and (<= (dist2d px py (exact->inexact (caar dp)) (exact->inexact (cdar dp))) 7.0)
-                          (>= frame df)
-                          (< (- frame df) 2688))]
-                    [else #f]))
-                dead-pads)
-         (not (and (eq? posture 'attack)
-                   (>= (ally-army-within-14t px py) 24.0))))) ; pro-data: >=24.0 local supply in 'attack overrides 120s cooldown
+         (let-values ([(k latest-df) (pad-death-stats px py)])
+           (define exp-cd (* 2688 (expt 2 (min 4 (max 0 (- k 1)))))) ; pro-data: 2688f * 2^(k-1) exponential repeat-death backoff
+           (and (> k 0)
+                (>= latest-df 0)
+                (< (- frame latest-df) exp-cd)
+                (not (and (eq? posture 'attack)
+                          (not (enemy-siege-within-15t? px py))
+                          (>= (ally-army-within-14t px py) (if (> k 1) 30.0 24.0)))))))) ; pro-data: >=24s (k=1) / >=30s (k>=2) + 0 siege overrides
   (define (camped-post px py)
-    (pad-camped-posterior px py 11.5
-                          #:base-x base-x
-                          #:base-y base-y
-                          #:enemy-x enemy-x
-                          #:enemy-y enemy-y
-                          #:enemy-units e-units
-                          #:enemy-bldgs e-bldgs
-                          #:ally-combat-units a-combat
-                          #:live-obs? live-obs?
-                          #:rush-posterior rush-post))
+    (define base-p
+      (pad-camped-posterior px py 14.5 ; physics: 14.5t covers 13.0t SiegeTankSieged + OWM remembered siege
+                            #:base-x base-x
+                            #:base-y base-y
+                            #:enemy-x enemy-x
+                            #:enemy-y enemy-y
+                            #:enemy-units e-units
+                            #:enemy-bldgs e-bldgs
+                            #:ally-combat-units a-combat
+                            #:live-obs? live-obs?
+                            #:rush-posterior rush-post))
+    (if (and (enemy-siege-within-15t? px py) (< (ally-army-within-14t px py) 24.0))
+        (max base-p 0.65) ; physics: uncontested 13t Siege Tank / PF camping pad blocks suicide rebuild
+        base-p))
   (define nat-bldg-blockers
     (filter (lambda (eb)
               (and (hash? eb)
@@ -4958,10 +4989,46 @@
                                        (dist2d px py enemy-x enemy-y)))))
                       (< (camped-post px py) 0.55)))
                cand-pts))
-     (define chosen
-       (or (findf (lambda (pt) (< (camped-post (car pt) (cdr pt)) 0.30)) valid-pts)
-           (and (pair? valid-pts)
-                (argmin (lambda (pt) (camped-post (car pt) (cdr pt))) valid-pts))))
+     (define pad-res-ht (make-hash))
+     (when (list? expansion-pads)
+       (for ([p (in-list expansion-pads)] #:when (hash? p))
+         (define xy (pad->xy p third-x third-y))
+         (define rr (or (hash-ref p 'remaining-resources #f)
+                        (hash-ref p 'mineral-contents #f)
+                        (hash-ref p 'resources #f)))
+         (when (and xy (real? rr) (>= rr 0))
+           (hash-set! pad-res-ht xy (exact->inexact rr)))))
+     (define (pad-remaining-res px py)
+       (define explicit (hash-ref pad-res-ht (cons px py) #f))
+       (cond
+         [explicit explicit]
+         [(or (pair? min-recs) (pair? gey-recs))
+          (+ (for/sum ([m (in-list min-recs)] #:when (hash? m))
+               (if (<= (dist2d px py (hash-ref m 'x 9999.0) (hash-ref m 'y 9999.0)) 10.5)
+                   (exact->inexact (max 0 (or (hash-ref m 'mineral-contents #f) (hash-ref m 'contents #f) 900)))
+                   0.0))
+             (for/sum ([g (in-list gey-recs)] #:when (hash? g))
+               (if (<= (dist2d px py (hash-ref g 'x 9999.0) (hash-ref g 'y 9999.0)) 10.5)
+                   (exact->inexact (max 0 (or (hash-ref g 'vespene-contents #f) (hash-ref g 'contents #f) 1000)))
+                   0.0)))]
+         [else 0.0]))
+     (define (pad-rank-score pt)
+       (define px (car pt))
+       (define py (cdr pt))
+       (define cp (camped-post px py))
+       (define-values (death-k _ld) (pad-death-stats px py))
+       (define escort-sup (ally-army-within-14t px py))
+       (define attack-escorted?
+         (and (eq? posture 'attack) (>= escort-sup 24.0) (not (enemy-siege-within-15t? px py))))
+       (define res-bonus (/ (pad-remaining-res px py) 200.0))
+       (define prox-risk (+ (* 120.0 cp)
+                            (* 0.35 (dist2d px py base-x base-y))
+                            (max 0.0 (* 0.35 (- 55.0 (dist2d px py enemy-x enemy-y))))))
+       (define death-pen (if (and attack-escorted? (= death-k 1)) 0.0 (* 45.0 (exact->inexact death-k))))
+       (+ res-bonus (if attack-escorted? 20.0 0.0) (- prox-risk) (- death-pen)))
+     (define low-camp-pts (filter (lambda (pt) (< (camped-post (car pt) (cdr pt)) 0.30)) valid-pts))
+     (define rank-pool (if (pair? low-camp-pts) low-camp-pts valid-pts))
+     (define chosen (and (pair? rank-pool) (argmax pad-rank-score rank-pool)))
      (if chosen
          (values (car chosen) (cdr chosen))
          (values #f #f))]))
@@ -7521,53 +7588,84 @@
        (define anchors
          (simcity-critical-infra-anchors ally-bldgs '(spire greater-spire hive lair hydralisk-den roach-warren infestation-pit spawning-pool evolution-chamber)
                                          grids-ok? w h href main-h))
-       (or (for/or ([locus (in-list base-loci)])
-             (define mcx0 (list-ref locus 0))
-             (define mcy0 (list-ref locus 1))
-             (define aux0 (list-ref locus 2))
-             (define auy0 (list-ref locus 3))
-             (define th-h (list-ref locus 4))
-             (define tx0 (list-ref locus 5))
-             (define ty0 (list-ref locus 6))
-             (define base-exts
-               (filter (lambda (ep) (<= (dist2d (car ep) (cdr ep) tx0 ty0) 13.5)) ; physics: <=13.5t local TownHall geyser radius
-                       active-ext-pts))
-             (if (pair? base-exts)
-                 (let* ([ne (exact->inexact (length base-exts))]
-                        [ecx0 (/ (for/sum ([ep (in-list base-exts)]) (car ep)) ne)]
-                        [ecy0 (/ (for/sum ([ep (in-list base-exts)]) (cdr ep)) ne)]
-                        [jcx0 (+ (* 0.55 mcx0) (* 0.45 ecx0))] ; governor-param: 0.55/0.45 joint mineral+extractor harvest locus
-                        [jcy0 (+ (* 0.55 mcy0) (* 0.45 ecy0))]
-                        [jdx (- tx0 jcx0)]
-                        [jdy (- ty0 jcy0)]
-                        [jdn (sqrt (+ (* jdx jdx) (* jdy jdy)))]
-                        [jux0 (if (>= jdn 0.5) (/ jdx jdn) aux0)] ; physics: >=0.5t direction norm floor
-                        [juy0 (if (>= jdn 0.5) (/ jdy jdn) auy0)]
-                        [joint-covered?
-                         (or (simcity-locus-covered? jcx0 jcy0 spore-pts 9.0) ; physics: 9.0t joint harvest defense radius
-                             (and (simcity-locus-covered? mcx0 mcy0 spore-pts 9.0)
-                                  (for/and ([ep (in-list base-exts)])
-                                    (simcity-locus-covered? (car ep) (cdr ep) spore-pts 11.0))))]) ; physics: 11.0t Spore detection radius
-                   (and (not joint-covered?)
-                        (let ([jc (sort (append (simcity-mineral-line-def-cands jcx0 jcy0 jux0 juy0 tx0 ty0)
-                                                (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
-                                        < #:key (lambda (pt)
-                                                  (define px (snap-fn (car pt)))
-                                                  (define py (snap-fn (cdr pt)))
-                                                  (define dm (dist2d px py mcx0 mcy0))
-                                                  (define max-de
-                                                    (for/fold ([m 0.0]) ([ep (in-list base-exts)])
-                                                      (max m (dist2d px py (car ep) (cdr ep)))))
-                                                  (+ dm
-                                                     (* 0.90 max-de) ; governor-param: joint mineral+extractor coverage weight
-                                                     (if (> dm 9.5) 20.0 0.0) ; physics: >9.5t mineral blind-spot penalty
-                                                     (if (> max-de 10.5) 20.0 0.0))))]) ; physics: >10.5t extractor blind-spot penalty
-                          (or (first-valid jc th-h)
-                              (first-valid jc #f grids-ok?)))))
-                 (and (not (simcity-locus-covered? mcx0 mcy0 spore-pts 9.0))
-                      (let ([mc (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)])
-                        (or (first-valid mc th-h)
-                            (first-valid mc #f grids-ok?))))))
+       ;; Innate Hatchery creep ring fallback (3.5..5.2t from TH toward harvest locus) for fresh
+       ;; un-tumored Naturals before falling through to secondary-Extractor Spores on already-Spored bases.
+       (define (innate-hatch-creep-ring-cands tx0 ty0 aim-x aim-y exts mcx0 mcy0)
+         (define adx (- aim-x tx0))
+         (define ady (- aim-y ty0))
+         (define ang0 (if (>= (sqrt (+ (* adx adx) (* ady ady))) 0.25) (atan ady adx) 0.0))
+         (define raw
+           (for*/list ([r (in-list '(3.5 4.2 4.8 5.2))] ; physics: 3.5..5.2t innate Hatchery creep ring
+                       [da (in-list '(0.0 0.35 -0.35 0.70 -0.70 1.05 -1.05 1.40 -1.40 1.75 -1.75 2.10 -2.10 2.50 -2.50 3.14159))])
+             (cons (+ tx0 (* r (cos (+ ang0 da))))
+                   (+ ty0 (* r (sin (+ ang0 da)))))))
+         (sort raw <
+               #:key (lambda (pt)
+                       (define px (snap-fn (car pt)))
+                       (define py (snap-fn (cdr pt)))
+                       (define dm (dist2d px py mcx0 mcy0))
+                       (define max-de
+                         (for/fold ([m 0.0]) ([ep (in-list exts)])
+                           (max m (dist2d px py (car ep) (cdr ep)))))
+                       (+ dm (if (pair? exts) (* 0.90 max-de) 0.0)))))
+       (define (pick-spore-for-locus locus require-zero-local-spore?)
+         (define mcx0 (list-ref locus 0))
+         (define mcy0 (list-ref locus 1))
+         (define aux0 (list-ref locus 2))
+         (define auy0 (list-ref locus 3))
+         (define th-h (list-ref locus 4))
+         (define tx0 (list-ref locus 5))
+         (define ty0 (list-ref locus 6))
+         (define has-local-spore?
+           (simcity-locus-covered? tx0 ty0 spore-pts 12.0)) ; physics: 12.0t local base Spore presence check
+         (and (or (not require-zero-local-spore?) (not has-local-spore?))
+              (let ([base-exts
+                     (filter (lambda (ep) (<= (dist2d (car ep) (cdr ep) tx0 ty0) 13.5)) ; physics: <=13.5t local TownHall geyser radius
+                             active-ext-pts)])
+                (if (pair? base-exts)
+                    (let* ([ne (exact->inexact (length base-exts))]
+                           [ecx0 (/ (for/sum ([ep (in-list base-exts)]) (car ep)) ne)]
+                           [ecy0 (/ (for/sum ([ep (in-list base-exts)]) (cdr ep)) ne)]
+                           [jcx0 (+ (* 0.55 mcx0) (* 0.45 ecx0))] ; governor-param: 0.55/0.45 joint mineral+extractor harvest locus
+                           [jcy0 (+ (* 0.55 mcy0) (* 0.45 ecy0))]
+                           [jdx (- tx0 jcx0)]
+                           [jdy (- ty0 jcy0)]
+                           [jdn (sqrt (+ (* jdx jdx) (* jdy jdy)))]
+                           [jux0 (if (>= jdn 0.5) (/ jdx jdn) aux0)] ; physics: >=0.5t direction norm floor
+                           [juy0 (if (>= jdn 0.5) (/ jdy jdn) auy0)]
+                           [joint-covered?
+                            (or (simcity-locus-covered? jcx0 jcy0 spore-pts 9.0) ; physics: 9.0t joint harvest defense radius
+                                (and (simcity-locus-covered? mcx0 mcy0 spore-pts 9.0)
+                                     (for/and ([ep (in-list base-exts)])
+                                       (simcity-locus-covered? (car ep) (cdr ep) spore-pts 11.0))))]) ; physics: 11.0t Spore detection radius
+                      (and (not joint-covered?)
+                           (let ([jc (sort (append (simcity-mineral-line-def-cands jcx0 jcy0 jux0 juy0 tx0 ty0)
+                                                   (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
+                                           < #:key (lambda (pt)
+                                                     (define px (snap-fn (car pt)))
+                                                     (define py (snap-fn (cdr pt)))
+                                                     (define dm (dist2d px py mcx0 mcy0))
+                                                     (define max-de
+                                                       (for/fold ([m 0.0]) ([ep (in-list base-exts)])
+                                                         (max m (dist2d px py (car ep) (cdr ep)))))
+                                                     (+ dm
+                                                        (* 0.90 max-de) ; governor-param: joint mineral+extractor coverage weight
+                                                        (if (> dm 9.5) 20.0 0.0) ; physics: >9.5t mineral blind-spot penalty
+                                                        (if (> max-de 10.5) 20.0 0.0))))]) ; physics: >10.5t extractor blind-spot penalty
+                             (or (first-valid jc th-h)
+                                 (first-valid jc #f grids-ok?)
+                                 (let ([ic (innate-hatch-creep-ring-cands tx0 ty0 jcx0 jcy0 base-exts mcx0 mcy0)])
+                                   (or (first-valid ic th-h)
+                                       (first-valid ic #f grids-ok?)))))))
+                    (and (not (simcity-locus-covered? mcx0 mcy0 spore-pts 9.0))
+                         (let ([mc (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)])
+                           (or (first-valid mc th-h)
+                               (first-valid mc #f grids-ok?)
+                               (let ([ic (innate-hatch-creep-ring-cands tx0 ty0 mcx0 mcy0 '() mcx0 mcy0)])
+                                 (or (first-valid ic th-h)
+                                     (first-valid ic #f grids-ok?))))))))))
+       (or (for/or ([locus (in-list base-loci)]) (pick-spore-for-locus locus #t)) ; Pass 1: every 0-Spore base first (fresh Natural!)
+           (for/or ([locus (in-list base-loci)]) (pick-spore-for-locus locus #f)) ; Pass 2: secondary Extractor coverage on already-Spored bases
            (for/or ([locus (in-list base-loci)])
              (define th-h (list-ref locus 4))
              (define tx0 (list-ref locus 5))

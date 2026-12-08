@@ -37,8 +37,10 @@
                   macro-order-kind
                   macro-order-sym)
          "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/camera-scheduler.rkt"
          "../lib/fairplay/selection-batcher.rkt"
          "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/tactics/tactics-types.rkt"
          "../lib/perception/frame-perception.rkt"
          (only-in "../lib/bot-runtime.rkt"
                   make-live-bot-runtime
@@ -304,9 +306,9 @@
      (for ([f (in-range 8000 8120 8)])
        (void (step-live-bot-runtime! rt-det (mk-det-obs f))))
      (define fb-det (attention-controller-feedback (rt-attention-controller rt-det) 8120))
-     (define cg9-tags (hash-ref (attention-feedback-bound-control-group-tags fb-det) 9 '()))
-     (check-true (and (memv obs-tag cg9-tags) #t)
-                 "Off-screen home-spawned Observer must receive 'detector-bind glance and bind into CG 9 within <=120f"))
+     (define cg7-tags (hash-ref (attention-feedback-bound-control-group-tags fb-det) 7 '()))
+     (check-true (and (memv obs-tag cg7-tags) #t)
+                 "Off-screen home-spawned Observer must receive 'detector-bind glance and bind into CG 7 within <=120f"))
 
    ;; --------------------------------------------------------------------------
    ;; 4. Post-Proxy PvT/TvT Handoff & Worker-Rush 22.0t Hold (#5183287, #5182251, #5182246)
@@ -727,7 +729,208 @@
      (check-false (and (ormap (lambda (o) (eq? (macro-order-sym o) 'ghost-academy)) (macro-step-output-orders out-tvp)) #t)
                   "TvP on 2 bases / 3 Barracks without enemy Templar tech must NOT order premature GhostAcademy")
      (check-true (and (ormap (lambda (o) (eq? (macro-order-kind o) 'expand)) (macro-step-output-orders out-tvp)) #t)
-                 "TvP at >=270s (f=6200 = 276.8s) with merely unscouted enemy Natural must unlock in-main-safe 3rd CC"))))
+                 "TvP at >=270s (f=6200 = 276.8s) with merely unscouted enemy Natural must unlock in-main-safe 3rd CC"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 6. Wave 45 Pro-Parity CG 0/6/7/9 Split, Zerg Egg-Hotkeying, NoTarget Hotkeys,
+   ;;    Urgent 16f Retreat Bypass, Shift-Queued Waypoints & Retreat Camera Priority
+   ;; --------------------------------------------------------------------------
+   (test-case "W45-CG-1: Race-aware CG 0/6/7/9 slot split eliminates CG 0 collision and separates Queens (5), Casters (6), Detectors (7), Scouts (9)"
+     (define slots-ht (make-immutable-hasheq SQUAD-CG-SLOTS))
+     (for ([ht (in-list (list slots-ht DEFAULT-SQUAD-CG-MAP))])
+       (check-equal? (hash-ref ht 'main-army) 1)
+       (check-equal? (hash-ref ht 'squad-main) 1)
+       (check-equal? (hash-ref ht 'harass-prong-a) 2)
+       (check-equal? (hash-ref ht 'harass-prong) 2)
+       (check-equal? (hash-ref ht 'harass-prong-b) 2)
+       (check-equal? (hash-ref ht 'home-defense) 3)
+       (check-equal? (hash-ref ht 'squad-home) 3)
+       (check-equal? (hash-ref ht 'casters) 6)
+       (check-equal? (hash-ref ht 'caster-core) 6)
+       (check-equal? (hash-ref ht 'detectors-support) 7)
+       (check-equal? (hash-ref ht 'siege-line) 7)
+       (check-equal? (hash-ref ht 'worker-scout) 9)
+       (check-equal? (hash-ref ht 'recon-scout) 9)
+       (check-equal? (hash-ref ht 'reinforce-staging) 0)
+       (check-equal? (hash-ref ht 'rally-wave) 0))
+     (define sb (make-selection-batcher))
+     (define fp-mix
+       (build-frame-perception 400
+         (list (hash 'id 1001 'type 'roach 'x 32.0 'y 32.0 'hp 145 'max-hp 145)
+               (hash 'id 1002 'type 'queen 'x 33.0 'y 32.0 'hp 175 'max-hp 175)
+               (hash 'id 1003 'type 'viper 'x 34.0 'y 32.0 'hp 150 'max-hp 150)
+               (hash 'id 1004 'type 'overseer 'x 35.0 'y 32.0 'hp 200 'max-hp 200)
+               (hash 'id 1005 'type 'raven 'x 36.0 'y 32.0 'hp 140 'max-hp 140)
+               (hash 'id 1006 'type 'observer 'x 37.0 'y 32.0 'hp 40 'max-hp 40))
+         (list (hash 'id 1000 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0))
+         '() '() #:race 'Zerg))
+     (selection-batcher-sync-onscreen-groups! sb fp-mix 32.0 32.0 #t)
+     (define cgs (selection-batcher-control-groups-hash sb))
+     (check-equal? (hash-ref cgs 1 '()) '(1001))
+     (check-equal? (hash-ref cgs 5 '()) '(1002))
+     (check-equal? (hash-ref cgs 6 '()) '(1003 1005))
+     (check-equal? (hash-ref cgs 7 '()) '(1004 1006)))
+
+   (test-case "W45-CG-2: Legal Zerg Egg-Hotkeying binds CG-4 Hatchery Eggs into CG 1/2/6 with zero camera jump and rejects unbound/far tags"
+     (define sb (make-selection-batcher))
+     (check-equal? (selection-batcher-egg-hotkey-bind! sb '(2001 2002) 1) '())
+     (selection-batcher-bind-group! sb 4 '(2000))
+     (define fp-egg
+       (build-frame-perception 600
+         (list (hash 'id 2001 'type 'egg 'x 34.0 'y 32.0 'hp 200 'max-hp 200)
+               (hash 'id 2002 'type 'egg 'x 35.0 'y 33.0 'hp 200 'max-hp 200)
+               (hash 'id 2003 'type 'egg 'x 33.0 'y 34.0 'hp 200 'max-hp 200)
+               (hash 'id 2099 'type 'zergling 'x 110.0 'y 110.0 'hp 35 'max-hp 35))
+         (list (hash 'id 2000 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0))
+         '() '() #:race 'Zerg))
+     (check-equal? (zerg-egg-target-cg-for-unit-sym 'zergling) 1)
+     (check-equal? (zerg-egg-target-cg-for-unit-sym 'mutalisk) 2)
+     (check-equal? (zerg-egg-target-cg-for-unit-sym 'viper) 6)
+     (check-equal? (zerg-egg-target-cg-for-unit-sym 'drone) #f)
+     (check-equal? (selection-batcher-egg-hotkey-bind! sb '(2001 2099) 1 #:fp fp-egg) '(2001))
+     (check-equal? (selection-batcher-egg-hotkey-bind! sb '(2002) (zerg-egg-target-cg-for-unit-sym 'mutalisk) #:fp fp-egg) '(2002))
+     (check-equal? (selection-batcher-egg-hotkey-bind! sb '(2003) (zerg-egg-target-cg-for-unit-sym 'viper) #:fp fp-egg) '(2003))
+     (define cgs-e (selection-batcher-control-groups-hash sb))
+     (check-equal? (hash-ref cgs-e 1 '()) '(2001))
+     (check-equal? (hash-ref cgs-e 2 '()) '(2002))
+     (check-equal? (hash-ref cgs-e 6 '()) '(2003)))
+
+   (test-case "W45-F1: Symmetric bound-CG NoTarget hotkeys (388/2095/3661/3662/2364/76/181) execute off-screen with 0 camera jumps & 0 FP-8a leaks"
+     (for ([ab-id '(388 2095 3661 3662 2364 76 181)])
+       (check-true (and (memv ab-id BOUND-CG-TACTICAL-HOTKEY-NONE-IDS) #t))
+       (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id))
+       (check-equal? (classify-ability-locality ab-id 'none) 'global-hotkey))
+     (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                   #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+     (attention-controller-bind-control-group! ctrl 7 '(3001 3002 3004))
+     (attention-controller-bind-control-group! ctrl 6 '(3003))
+     (define fp-off
+       (build-frame-perception 800
+         (list (hash 'id 3001 'type 'siege-tank 'x 118.0 'y 118.0 'hp 175 'max-hp 175)
+               (hash 'id 3002 'type 'widow-mine 'x 119.0 'y 118.0 'hp 90 'max-hp 90)
+               (hash 'id 3003 'type 'sentry 'x 120.0 'y 118.0 'hp 40 'max-hp 40 'shield 40 'max-shield 40 'energy 80)
+               (hash 'id 3004 'type 'overseer 'x 121.0 'y 118.0 'hp 200 'max-hp 200 'energy 60))
+         (list (hash 'id 3000 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0))
+         '() '() #:race 'Terran))
+     (define r-off
+       (step-human-attention-controller!
+        ctrl fp-off 800
+        (list (make-intent-cmd #:source 'tactical-squad #:priority 1 #:squad-or-group-id 'siege-line
+                               #:unit-tags '(3001) #:ability-id 388 #:target-kind 'none #:target-x 118.0 #:target-y 118.0)
+              (make-intent-cmd #:source 'tactical-squad #:priority 1 #:squad-or-group-id 'siege-line
+                               #:unit-tags '(3002) #:ability-id 2095 #:target-kind 'none #:target-x 119.0 #:target-y 118.0)
+              (make-intent-cmd #:source 'tactical-squad #:priority 1 #:squad-or-group-id 'casters
+                               #:unit-tags '(3003) #:ability-id 76 #:target-kind 'none #:target-x 120.0 #:target-y 118.0)
+              (make-intent-cmd #:source 'tactical-squad #:priority 1 #:squad-or-group-id 'detectors-support
+                               #:unit-tags '(3004) #:ability-id 181 #:target-kind 'none #:target-x 121.0 #:target-y 118.0))))
+     (check-false (fairplay-step-result-wire-camera-action r-off)
+                  "Bound-CG NoTarget hotkeys must fire off-screen with zero camera jump")
+     (check-equal? (sort (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r-off)) <)
+                   '(76 181 388 2095))
+     (define aud-nt
+       (audit-event-trace-fairplay
+        (controller-step-results->trace-events (list (cons 800 r-off)) #:initial-cam-xy '(32.0 . 32.0))
+        840 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+     (check-equal? (hash-ref (hash-ref aud-nt 'metrics) 'offscreen_viewport_violations) 0))
+
+   (test-case "W45-RET-1: Urgent off-screen retreat ('urgent-retreat / 'disengage-retreat) on bound CG uses 16f minimap cadence instead of 45f lockout"
+     (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                   #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+     (define army-tags '(4001 4002 4003 4004))
+     (attention-controller-bind-control-group! ctrl 1 army-tags)
+     (define (mk-ret-fp f)
+       (build-frame-perception f
+         (for/list ([t (in-list army-tags)] [i (in-naturals)])
+           (hash 'id t 'type 'marine 'x (+ 112.0 (* 0.5 i)) 'y 112.0 'hp 45 'max-hp 45))
+         (list (hash 'id 4000 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0))
+         '() '() #:race 'Terran))
+     ;; Frame 1000: routine off-screen A-move starts 45f routine minimap lockout
+     (define r1000
+       (step-human-attention-controller!
+        ctrl (mk-ret-fp 1000) 1000
+        (list (make-intent-cmd #:source 'tactical-squad #:priority 2 #:squad-or-group-id 'main-army
+                               #:unit-tags army-tags #:ability-id 23 #:target-kind 'point #:target-x 132.0 #:target-y 132.0))))
+     (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r1000)) '(23))
+     ;; Frame 1012 (+12f < 16f): urgent retreat still respects 16f cadence
+     (define ret-batch
+       (tactical-command-batch 'main-army 'control-group #f 'batch-move 'urgent-retreat army-tags 0 54.0 54.0 #f))
+     (define ret-it (tactical-batch->intent-cmd ret-batch))
+     (check-equal? (intent-cmd-source ret-it) 'urgent-retreat)
+     (define r1012 (step-human-attention-controller! ctrl (mk-ret-fp 1012) 1012 (list ret-it)))
+     (check-equal? (fairplay-step-result-wire-unit-commands r1012) '())
+     ;; Frame 1016 (+16f >= 16f): urgent retreat immediately fires off-screen minimap MOVE (16)!
+     (define r1016 (step-human-attention-controller! ctrl (mk-ret-fp 1016) 1016 (list ret-it)))
+     (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r1016)) '(16))
+     ;; Frame 1032 (+16f after 1016): 'disengage-retreat also passes at 16f, while routine move stays locked until +45f
+     (define r1030-routine
+       (step-human-attention-controller!
+        ctrl (mk-ret-fp 1030) 1030
+        (list (make-intent-cmd #:source 'tactical-squad #:priority 2 #:squad-or-group-id 'main-army
+                               #:unit-tags army-tags #:ability-id 23 #:target-kind 'point #:target-x 138.0 #:target-y 138.0))))
+     (check-equal? (fairplay-step-result-wire-unit-commands r1030-routine) '())
+     (define r1032-diseng
+       (step-human-attention-controller!
+        ctrl (mk-ret-fp 1032) 1032
+        (list (make-intent-cmd #:source 'disengage-retreat #:priority 1 #:squad-or-group-id 'main-army
+                               #:unit-tags army-tags #:ability-id 16 #:target-kind 'point #:target-x 42.0 #:target-y 42.0))))
+     (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r1032-diseng)) '(16)))
+
+   (test-case "W45-SQ-CAM: Shift-queued distinct (>3.5t) waypoints never dedup/collapse on recon-scout/harass-prong & retreat (>=0.96) beats detector-bind/enemy-scan"
+     ;; (a) Same-tick + follow-up shift-queued multi-waypoint minimap route on recon-scout (Observer) & harass-prong-a (4 Hellions)
+     (define ctrl-sq (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
+                                                      #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+     (attention-controller-bind-control-group! ctrl-sq 9 '(5001))
+     (attention-controller-bind-control-group! ctrl-sq 2 '(5011 5012 5013 5014))
+     (define (mk-sq-fp f)
+       (build-frame-perception f
+         (list (hash 'id 5001 'type 'observer 'x 60.0 'y 60.0 'hp 40 'max-hp 40 'shield 20 'max-shield 20 'flying? #t)
+               (hash 'id 5011 'type 'hellion 'x 58.0 'y 60.0 'hp 90 'max-hp 90)
+               (hash 'id 5012 'type 'hellion 'x 58.5 'y 60.0 'hp 90 'max-hp 90)
+               (hash 'id 5013 'type 'hellion 'x 59.0 'y 60.0 'hp 90 'max-hp 90)
+               (hash 'id 5014 'type 'hellion 'x 59.5 'y 60.0 'hp 90 'max-hp 90))
+         (list (hash 'id 5000 'type 'nexus 'x 32.0 'y 32.0 'build-progress 1.0))
+         '() '() #:race 'Protoss))
+     (define r-same-sq
+       (step-human-attention-controller!
+        ctrl-sq (mk-sq-fp 1200) 1200
+        (list (make-intent-cmd #:source 'tactical-squad #:priority 2 #:squad-or-group-id 'recon-scout
+                               #:unit-tags '(5001) #:ability-id 16 #:target-kind 'point #:target-x 81.0 #:target-y 42.0 #:queue? #f)
+              (make-intent-cmd #:source 'tactical-squad #:priority 2 #:squad-or-group-id 'recon-scout
+                               #:unit-tags '(5001) #:ability-id 16 #:target-kind 'point #:target-x 120.0 #:target-y 42.0 #:queue? #t)
+              (make-intent-cmd #:source 'tactical-squad #:priority 2 #:squad-or-group-id 'recon-scout
+                               #:unit-tags '(5001) #:ability-id 16 #:target-kind 'point #:target-x 120.0 #:target-y 99.0 #:queue? #t))))
+     (define sq-cmds (fairplay-step-result-wire-unit-commands r-same-sq))
+     (check-equal? (length sq-cmds) 3 "All 3 distinct (>3.5t) shift-queued recon-scout waypoints must emit in sequence")
+     (check-equal? (map fairplay-unit-cmd-queue? sq-cmds) '(#f #t #t))
+     (check-equal? (map (lambda (c) (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))) sq-cmds)
+                   '((81.0 . 42.0) (120.0 . 42.0) (120.0 . 99.0)))
+     ;; Duplicate <=3.5t shift-queued waypoint at +4f is deduped, while distinct >3.5t follow-up on harass-prong-a passes even when Observer hasn't moved
+     (define r-dup-sq
+       (step-human-attention-controller!
+        ctrl-sq (mk-sq-fp 1204) 1204
+        (list (make-intent-cmd #:source 'tactical-squad #:priority 2 #:squad-or-group-id 'recon-scout
+                               #:unit-tags '(5001) #:ability-id 16 #:target-kind 'point #:target-x 120.5 #:target-y 99.5 #:queue? #t)
+              (make-intent-cmd #:source 'tactical-squad #:priority 2 #:squad-or-group-id 'recon-scout
+                               #:unit-tags '(5001) #:ability-id 16 #:target-kind 'point #:target-x 144.0 #:target-y 132.0 #:queue? #t))))
+     (check-equal? (length (fairplay-step-result-wire-unit-commands r-dup-sq)) 1)
+     (check-equal? (fairplay-unit-cmd-target-x (car (fairplay-step-result-wire-unit-commands r-dup-sq))) 144.0)
+     ;; (b) Camera priority: active urgent retreat (salience 0.96) beats aged routine detector-bind (0.94) & enemy-scan (0.90) with <=42 SPM & >=16f dwell
+     (define prof-cam (make-pro-fairplay-profile 'Terran))
+     (define sched (make-camera-scheduler #:initial-x 32.0 #:initial-y 32.0))
+     ;; First age detector-bind (0.94) and enemy-scan (0.90) while camera dwells on home
+     (void (step-camera-scheduler! sched prof-cam 200
+             (list (make-camera-bid #:region-id 'detector-bind #:focus-x 64.0 #:focus-y 32.0 #:salience 0.94 #:urgent-crisis? #f #:min-dwell-loops 8))))
+     ;; At f=240 (40f wait, normally +0.16 age-boost -> 1.10!), active main-army urgent retreat (0.96) arrives and MUST beat detector-bind & enemy-scan!
+     (define mv-ret
+       (step-camera-scheduler! sched prof-cam 240
+         (list (make-camera-bid #:region-id 'detector-bind #:focus-x 64.0 #:focus-y 32.0 #:salience 0.94 #:urgent-crisis? #f #:min-dwell-loops 8)
+               (make-camera-bid #:region-id 'enemy-scan #:focus-x 96.0 #:focus-y 32.0 #:salience 0.90 #:urgent-crisis? #f #:min-dwell-loops 8)
+               (make-camera-bid #:region-id 'main-army #:focus-x 120.0 #:focus-y 120.0 #:salience 0.96 #:urgent-crisis? #f #:min-dwell-loops 28))))
+     (check-true (fairplay-camera-move? mv-ret))
+     (check-equal? (fairplay-camera-move-cam-x mv-ret) 120.0)
+     (check-equal? (camera-scheduler-focused-region-id sched) 'main-army)
+     (check-true (>= (camera-scheduler-dwell-remaining-loops sched 240) 16))
+     (check-true (<= (camera-scheduler-rolling-60s-spm sched 240) 42.0)))))
 
 (unless (= (run-tests fairplay-budget-suite) 0)
   (exit 1))

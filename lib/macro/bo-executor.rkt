@@ -61,10 +61,11 @@
 (define BO-PT-1BASE-PAD-CONFIRM-FR 3360)  ; pro-data: >= 2:30 (3360f) P/T 1-base empty-nat confirm after HG CC/2-Gate FE
 (define BO-PAD-CLEAR-FRESH-FRAMES  1680)  ; physics: 75s fresh pad-clear verification horizon at 22.4 fps
 (define BO-ZERG-EARLY-RW-MAX-FRAME 4368)  ; pro-data: <= 3:15 (195s) early Zerg Roach Warren start window
+(define BO-ZERG-EARLY-ROACH-MAX-FR 6048)  ; pro-data: <= 4:30 (270s) Roach/Ravager sighting proves <= 200s Roach Warren
 (define BO-ZERG-FLOOD-MIN-FRAME    5712)  ; pro-data: >= 4:15 (255s) cut-economy Zerg flood detection onset
 (define BO-ZERG-FLOOD-MAX-FRAME    7392)  ; pro-data: <= 5:30 (330s) Zerg Roach-Speedling flood horizon
 (define BO-ZERG-FLOOD-MAX-DRONES   38)    ; pro-data: < 38 believed Drones at 4:15..5:30 signals cut-economy flood
-(define BO-ZERG-FLOOD-ARMY-VAL     900.0) ; physics: >= 900.0 believed enemy army value pre-5:30 with early Roach Warren
+(define BO-ZERG-FLOOD-ARMY-VAL     700.0) ; physics: >= 700.0 believed enemy army value pre-5:30 with early Roach/Speedling flood
 (define BO-ST-ZERG-EARLY-RW-HT     (make-weak-hasheq))
 (define BO-ST-FIRST-STEP-FR-HT     (make-weak-hasheq))
 
@@ -532,7 +533,7 @@
                 (and (<= conf-b 1) (or (>= obs-prod-cnt 3) proxy-bldg-1b?)) ; pro-data: >= 3 1-base prod = all-in
                 early-multi-unit-attack?))))
 
-(define (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame)
+(define (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame #:anchors [anchors #f])
   (define prev-f0 (hash-ref BO-ST-FIRST-STEP-FR-HT st #f))
   (when (or (not prev-f0) (< frame prev-f0))
     (hash-set! BO-ST-FIRST-STEP-FR-HT st frame)
@@ -540,6 +541,12 @@
   (define first-f0 (hash-ref BO-ST-FIRST-STEP-FR-HT st frame))
   (and (eq? enemy-race 'Zerg)
        (let* ([kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
+              [ku (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
+              [cu (owm-calibrated-unit-counts owm)]
+              [ecnt (lambda (sym)
+                      (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
+                           (ht-int ku sym 0)
+                           (ht-int cu sym 0)))]
               [rw-now? (> (max (if (frame-perception? fp) (fp-enemy-count fp 'roach-warren) 0)
                                (ht-int kb 'roach-warren 0))
                           0)]
@@ -547,14 +554,19 @@
                (and (opponent-world-model? owm)
                     (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
                       (and (eq? (tracked-enemy-bldg-canon-type rec) 'roach-warren)
-                           (<= (tracked-enemy-bldg-start-frame rec) BO-ZERG-EARLY-RW-MAX-FRAME))))])
+                           (<= (tracked-enemy-bldg-start-frame rec) BO-ZERG-EARLY-RW-MAX-FRAME))))]
+              [unit-inferred-early-rw?
+               (and (<= frame BO-ZERG-EARLY-ROACH-MAX-FR)
+                    (>= (+ (ecnt 'roach) (ecnt 'ravager)) 1))]) ; physics: Roach/Ravager <= 270s proves <= 200s RoachWarren
          (when (and (or (and (<= frame BO-ZERG-EARLY-RW-MAX-FRAME) rw-now?)
-                        owm-early-rw?)
+                        owm-early-rw?
+                        unit-inferred-early-rw?)
                     (not (hash-ref BO-ST-ZERG-EARLY-RW-HT st #f)))
            (hash-set! BO-ST-ZERG-EARLY-RW-HT st #t))
          (define early-rw?
            (or (hash-ref BO-ST-ZERG-EARLY-RW-HT st #f)
                owm-early-rw?
+               unit-inferred-early-rw?
                (and (not (opponent-world-model? owm))
                     rw-now?
                     (> first-f0 BO-ZERG-EARLY-RW-MAX-FRAME))))
@@ -565,13 +577,29 @@
            (max (if (frame-perception? fp) (exact->inexact (fp-enemy-visible-army-val fp)) 0.0)
                 (exact->inexact (owm-control-signals-believed-army-value sig))
                 (exact->inexact (if sum (opponent-world-summary-believed-total-army-value sum) 0))))
+         (define enemy-upgs
+           (append (let ([u0 (owm-calibrated-upgrades owm)]) (if (list? u0) u0 '()))
+                   (let ([u1 (if sum (owm-calibrated-upgrades sum) '())]) (if (list? u1) u1 '()))
+                   (if (and (hash? anchors) (list? (hash-ref anchors 'enemy-upgrades #f)))
+                       (hash-ref anchors 'enemy-upgrades)
+                       '())))
+         (define has-metabolic-boost?
+           (not (not (for/or ([u (in-list enemy-upgs)])
+                       (or (memq u '(metabolic-boost zergling-movementspeed zergling-speed))
+                           (eqv? u 66)))))) ; sc2-constant: 66 MetabolicBoost upgrade ID
+         (define speedling-flood?
+           (and has-metabolic-boost?
+                (>= (ecnt 'zergling) 12) ; pro-data: >= 12 Speedlings <= 330s with cut Drones or >= 700 army val
+                (or (and (> bel-drones 0) (< bel-drones BO-ZERG-FLOOD-MAX-DRONES))
+                    (>= bel-army-val BO-ZERG-FLOOD-ARMY-VAL))))
          (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
               (<= frame BO-ZERG-FLOOD-MAX-FRAME)
-              early-rw?
-              (or (and (>= frame BO-ZERG-FLOOD-MIN-FRAME)
-                       (> bel-drones 0)
-                       (< bel-drones BO-ZERG-FLOOD-MAX-DRONES))
-                  (>= bel-army-val BO-ZERG-FLOOD-ARMY-VAL))))))
+              (or (and early-rw?
+                       (or (and (>= frame BO-ZERG-FLOOD-MIN-FRAME)
+                                (> bel-drones 0)
+                                (< bel-drones BO-ZERG-FLOOD-MAX-DRONES))
+                           (>= bel-army-val BO-ZERG-FLOOD-ARMY-VAL)))
+                  speedling-flood?)))))
 
 (define (collect-enemy-air-or-cloak-tech? owm sum fp anchors)
   (define kb0 (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
@@ -750,7 +778,7 @@
                (if (hash-ref BO-OBS-PROD-SYMS (tracked-enemy-bldg-canon-type rec) #f) 1 0))
              0)))
   (define zerg-rl-flood?
-    (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame))
+    (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame #:anchors anchors))
   (define multi-fac-rush-flood?
     (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
          (or zerg-rl-flood?

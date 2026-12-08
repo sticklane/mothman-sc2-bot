@@ -2949,6 +2949,7 @@
 
 (define ZERG-BILE-SIEGE-STATIC-SYMS : (Listof Symbol)
   '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed
+    widow-mine-burrowed planetary-fortress
     warp-prism-phasing photon-cannon bunker shield-battery
     spine-crawler spore-crawler missile-turret pylon))
 
@@ -3585,10 +3586,10 @@
                                 (ravager-try-bile-point! claims tag ux uy tx ty (uh-total-hp tgt) #f
                                                          current-frame 'ravager-siege-static-bile
                                                          #:ignore-expendable-lings? ign-lings?))))
-                       ;; Priority 3: Velocity-led ground clumps (>= 2 within 1.5 tiles)
+                       ;; Priority 3: Velocity-led clumps (>= 2 within 1.5 tiles, ground or air!)
                        (let-values ([(ok? bx by _s)
                                      (best-enemy-cluster
-                                      ux uy bile-rng ground-enemies 1.5 1.1
+                                      ux uy bile-rng enemy-units 1.5 1.1
                                       (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
                                         (define hv-cnt (count-high-value-enemies-in cl))
                                         (if (and (>= (length cl) 2)
@@ -3600,7 +3601,7 @@
                                             0.0)))])
                          (and ok?
                               (let ([hp-sum (sum-hp-within enemy-units bx by 1.6)]
-                                    [ign-lings? (>= (count-units-within ground-enemies bx by 2.6 bile-high-value-enemy?) 2)])
+                                    [ign-lings? (>= (count-units-within enemy-units bx by 2.6 bile-high-value-enemy?) 2)])
                                 (ravager-try-bile-point! claims tag ux uy bx by hp-sum #f current-frame
                                                          'ravager-clump-bile
                                                          #:ignore-expendable-lings? ign-lings?))))
@@ -3642,6 +3643,48 @@
                                      [fy (if use-led? ty0 ey0)])
                                 (ravager-try-bile-point! claims tag ux uy fx fy (uh-total-hp tgt) #f
                                                          current-frame 'ravager-single-target-bile)))
+                       ;; Priority 4a (W45 Pro Bile Parity): Cooldown-driven volley onto any stationary/slow
+                       ;; combat unit or frontline wall/static structure <= 9.0t where no ally is within 1.2t
+                       ;; of impact, so off-cooldown Ravagers continuously fire 7.0s-cd volleys!
+                       (let-values ([(ok? tgt _w)
+                                     (best-unit-target
+                                      ux uy bile-rng all-enemies
+                                      (lambda ([e : Any])
+                                        (define ms (uh-mode-sym e))
+                                        (define spd2 (+ (* (uh-vx e) (uh-vx e)) (* (uh-vy e) (uh-vy e))))
+                                        (define wall-or-static?
+                                          (and (memq ms '(supply-depot supply-depot-lowered barracks factory starport
+                                                          gateway warp-gate cybernetics-core planetary-fortress
+                                                          bunker photon-cannon shield-battery spine-crawler spore-crawler))
+                                               #t))
+                                        (define slow-combat?
+                                          (and (sc2-enemy-unit-targetable? e)
+                                               (bile-high-value-enemy? e)
+                                               (<= spd2 2.25))) ; physics: <=1.5 t/s stationary/slow firing combat unit
+                                        (define ex0 (uh-x e))
+                                        (define ey0 (uh-y e))
+                                        (define ally-clear-12?
+                                          (not (any-unit-within?
+                                                all-allies ex0 ey0 1.2 ; physics: 1.2t strict ally clearance for cooldown volley
+                                                (lambda ([a : Any])
+                                                  (and (hash? a)
+                                                       (not (uh-hallucination? a))
+                                                       (not (uh-flying? a)))))))
+                                        (and (or slow-combat? wall-or-static?)
+                                             ally-clear-12?
+                                             (corrosive-bile-target-safe? ex0 ey0 all-allies)
+                                             (< (count-active-bile-claims-near claims ex0 ey0 current-frame)
+                                                (min 3 (max 1 (safe-ceil-div (max 60.0 (uh-total-hp e)) 60.0))))))
+                                      (lambda ([e : Any])
+                                        (define ex0 (uh-x e))
+                                        (define ey0 (uh-y e))
+                                        (+ (if (unit-combat-relevant? e) 110.0 75.0)
+                                           (* 12.0 (->float (count-units-within enemy-units ex0 ey0 1.5 sc2-enemy-unit-targetable?)))
+                                           (* 0.10 (uh-total-hp e))
+                                           (- (* 1.5 (dist2 ux uy ex0 ey0))))))])
+                         (and ok?
+                              (ravager-try-bile-point! claims tag ux uy (uh-x tgt) (uh-y tgt) (uh-total-hp tgt) #f
+                                                       current-frame 'ravager-cooldown-volley-bile)))
                        ;; Priority 4b: Remaining enemy Pylons in range once ground combat clumps/targets are handled
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
@@ -4000,29 +4043,61 @@
                                   (> (viper-abduct-weight ms) 0.0)
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
-                 ;; W43-P0-1B: ZvP >=75e Viper Abduct priority on Immortal, Colossus, Tempest & Carrier anchors.
+                 ;; W43/W45: >=75e Viper Abduct priority on SiegeTankSieged, Colossus, Carrier, Tempest, Thor, Immortal.
                  (define protoss-abduct-anchor-ready? : Boolean
                    (let ([abduct-en0 (sc2-spell-energy 'abduct 75.0)]
                          [abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
                      (and (>= en abduct-en0)
-                          (>= allies-145-cnt 2) ; governor-param: >=2 allied DPS units within 14.5t for Protoss anchor pull
+                          (>= allies-145-cnt 2) ; governor-param: >=2 allied DPS units within 14.5t for anchor pull
                           (any-unit-within?
                            enemy-units ux uy (+ abduct-rng0 5.5) ; physics: 9.0t Abduct + 5.5t standoff approach (14.5t)
                            (lambda ([e : Any])
                              (define ms (uh-mode-sym e))
                              (and (sc2-enemy-unit-targetable? e)
                                   (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
-                                  (memq ms '(immortal colossus tempest carrier))
+                                  (memq ms '(siege-tank-sieged colossus carrier tempest thor thor-ap immortal))
                                   (or (not (uh-flying? e))
                                       (eq? ms 'colossus)
                                       (>= aa-allies-145-cnt 1)) ; governor-param: >=1 anti-air ally required for air Tempest/Carrier pull
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
-                 (: try-viper-safe-consume! (-> (Option spell-directive)))
-                 (define (try-viper-safe-consume!)
+                 (: try-viper-immediate-9t-abduct! (-> (Option spell-directive)))
+                 (define (try-viper-immediate-9t-abduct!)
+                   (define abduct-en0 (sc2-spell-energy 'abduct 75.0))
+                   (define abduct-rng0 (sc2-spell-cast-range 'abduct 9.0))
+                   (and (>= en abduct-en0)
+                        (>= allies-145-cnt 2)
+                        (not cap-ship-pbomb-ready?)
+                        (let-values ([(ok? tgt _w)
+                                      (best-unit-target
+                                       ux uy abduct-rng0 enemy-units
+                                       (lambda ([e : Any])
+                                         (define ms (uh-mode-sym e))
+                                         (and (sc2-enemy-unit-targetable? e)
+                                              (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
+                                              (memq ms '(siege-tank-sieged colossus carrier tempest thor thor-ap immortal))
+                                              (or (not (uh-flying? e))
+                                                  (eq? ms 'colossus)
+                                                  (>= aa-allies-145-cnt 1))
+                                              (not (uh-has-buff? e 'blinding-cloud))
+                                              (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
+                                              (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
+                                       (lambda ([e : Any])
+                                         (- (viper-abduct-weight (uh-mode-sym e))
+                                            (* 0.35 (dist2 ux uy (uh-x e) (uh-y e))))))])
+                          (and ok?
+                               (spell-claim-unit?! claims 'abduct (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
+                                                   #:caster-tag tag)
+                               (begin
+                                 (hash-set! (spell-claims-viper-abduct-lock-frame claims)
+                                            tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
+                                 (spell-directive tag 'viper 'abduct 'unit (uh-tag tgt)
+                                                  (uh-x tgt) (uh-y tgt) 'viper-abduct))))))
+                 (: try-viper-safe-consume! (-> Float (Option spell-directive)))
+                 (define (try-viper-safe-consume! max-search-r)
                    (let-values ([(ok? bldg _w)
                                  (best-unit-target
-                                  ux uy 36.0 all-allies ; physics: 36.0t home/rear Consume structure search radius
+                                  ux uy max-search-r all-allies ; physics: energy-gated Consume structure search radius
                                   (lambda ([b : Any])
                                     (and (> (zerg-consume-structure-weight b) 0.0)
                                          (not (any-unit-within? all-enemies (uh-x b) (uh-y b) 10.0 enemy-anti-air-or-air-threat?))
@@ -4043,7 +4118,27 @@
                   ;;    and clear of <=10.0t enemy anti-air threats.
                   (and (< en 75.0) ; physics: <75.0e Viper lacks Abduct (75e), BlindingCloud (100e) & ParasiticBomb (125e)
                        (not (any-unit-within? all-enemies ux uy 10.0 enemy-anti-air-or-air-threat?)) ; physics: 10.0t AA-free Consume channel
-                       (try-viper-safe-consume!))
+                       (try-viper-safe-consume! 64.0))
+                  ;; 0b. W45 Pro Abduct Priority: Immediate <=9.0t Abduct on SiegeTankSieged / Colossus /
+                  ;;     Carrier / Tempest / Thor / Immortal before generic Blinding Cloud (yielding only to
+                  ;;     >=2 clumped stationary siege units for multi-Tank Blinding Cloud!).
+                  (and (let ([siege-clump-2?
+                              (and (>= en 100.0)
+                                   (any-unit-within?
+                                    enemy-units ux uy 14.5
+                                    (lambda ([e : Any])
+                                      (and (sc2-enemy-unit-targetable? e)
+                                           (not (uh-has-buff? e 'blinding-cloud))
+                                           (memq (uh-mode-sym e) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
+                                           (>= (count-units-within
+                                                enemy-units (uh-x e) (uh-y e) 4.2
+                                                (lambda ([o : Any])
+                                                  (and (sc2-enemy-unit-targetable? o)
+                                                       (not (uh-has-buff? o 'blinding-cloud))
+                                                       (not (not (memq (uh-mode-sym o) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed)))))))
+                                               2)))))])
+                         (not siege-clump-2?))
+                       (try-viper-immediate-9t-abduct!))
                   ;; 1. Blinding Cloud on >= 2 ground ranged clumps, strictly prioritizing stationary
                   ;;    `siege-tank-sieged` / `lurker-burrowed` lines (including Tanks spaced up to
                   ;;    `4.2t` apart whose midpoint covers both radii inside `2.0t + 0.875t`) above
@@ -4298,8 +4393,8 @@
                                                (define ms (uh-mode-sym e))
                                                (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
                                                (define max-d-e
-                                                 (if (memq ms '(siege-tank siege-tank-sieged immortal colossus tempest carrier))
-                                                     (if (>= allies-145-cnt 2) (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank/Protoss pull
+                                                 (if (memq ms '(siege-tank siege-tank-sieged immortal colossus tempest carrier thor thor-ap))
+                                                     (if (>= allies-145-cnt 2) (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank/Thor/Protoss pull
                                                      (+ abduct-rng 4.0))) ; physics: 13.0t capital/artillery pull
                                                (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
                                                     (> (viper-abduct-weight ms) 0.0)
@@ -4327,13 +4422,15 @@
                                                   tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
                                        (spell-directive tag 'viper 'abduct 'unit (uh-tag tgt)
                                                         (uh-x tgt) (uh-y tgt) 'viper-abduct)))))))))
-                  ;; 4. Non-combat / safe-rear lull Consume for <110.0e (or <150.0e back at safe home)
+                  ;; 4. Non-combat / safe-rear lull Consume for <125.0e (AA-clear 11t, <=22t) or <185.0e (safe home 18t, <=10t adjacent)
                   ;;    AFTER checking all live BlindingCloud / ParasiticBomb / Abduct targets in range.
-                  (and (or (and (< en 110.0) ; governor-param: <110.0e lull recharge toward BlindingCloud/ParasiticBomb
-                                (not (any-unit-within? all-enemies ux uy 16.0 enemy-armed-combat-threat?))) ; physics: 16.0t non-combat lull clearance
-                           (and (< en 150.0) ; physics: <150.0e full home recharge ceiling
-                                (not (any-unit-within? all-enemies ux uy 20.0 enemy-armed-combat-threat?)))) ; physics: 20.0t safe-home recharge clearance
-                       (try-viper-safe-consume!)))])]
+                  (or (and (< en 125.0) ; governor-param: <125.0e lull recharge toward ParasiticBomb/BlindingCloud
+                           (not (any-unit-within? all-enemies ux uy 11.0 enemy-anti-air-or-air-threat?)) ; physics: 11.0t AA-clear lull recharge
+                           (try-viper-safe-consume! 22.0)) ; physics: <=22.0t nearby rear structure avoids abandoning frontline
+                      (and (< en 185.0) ; physics: <185.0e full-tank home top-up toward 200e Pro cadence
+                           (not (any-unit-within? all-enemies ux uy 18.0 enemy-armed-combat-threat?)) ; physics: 18.0t safe-home recharge clearance
+                           (try-viper-safe-consume!
+                            (if (any-unit-within? all-enemies ux uy 28.0 enemy-armed-combat-threat?) 10.0 64.0)))))])] ; physics: 64.0t peacetime recharge vs 10.0t adjacent-only near combat
 
              ;; --- CORRUPTOR ---
              [(corruptor)
@@ -4839,7 +4936,8 @@
                                 (<= (uh-shields e) 0.0)
                                 (not (eq? (memq (uh-type e)
                                                 '(ultralisk ultralisk-burrowed brood-lord broodlord
-                                                  lurker lurker-burrowed lurker-mp lurker-mp-burrowed))
+                                                  lurker lurker-burrowed lurker-mp lurker-mp-burrowed
+                                                  ravager ravager-burrowed viper infestor infestor-burrowed corruptor))
                                           #f))
                                 (< (spell-unit-claim-count claims 'steady-targeting (uh-tag e) current-frame)
                                    (unit-claim-effective-cap 'steady-targeting (uh-total-hp e) 0.0 #f #t
@@ -5736,7 +5834,7 @@
    (->* ((Listof Any) (Listof Any) (Listof Any) (Listof Any)
          spell-claims Integer (Listof Any) (Listof Any) (Listof Any) (Listof Any)
          Boolean Float Float Float Float Float Float (Listof (Pairof Real Real)) (Listof Integer))
-        (Symbol #:perception Any #:owm-tech-entropy Real #:owm-enemy-staleness-sec Real)
+        (Symbol #:perception Any #:owm-tech-entropy Real #:owm-enemy-staleness-sec Real #:enemy-ranged-known? Boolean)
         (Listof spell-directive)))
 (define (run-protoss-spellcaster-micro
          caster-units friendly-hts ally-units enemy-units
@@ -5747,7 +5845,8 @@
          [carrier-mode-arg 'auto]
          #:perception [fp #f]
          #:owm-tech-entropy [owm-tech-entropy 0.0]
-         #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0])
+         #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
+         #:enemy-ranged-known? [enemy-ranged-known? #f])
   (define all-enemies (if (null? enemy-buildings) enemy-units (append enemy-units enemy-buildings)))
   (define all-allies (if (null? ally-buildings) ally-units (append ally-units ally-buildings)))
   (parameterize ([current-spell-fp-ctx
@@ -6000,7 +6099,7 @@
                ;;    >=2 ranged attackers <=11.5t or >=1 high-burst ranged threat / Hydra pack <=11.5t)
                (and (>= en SC2-SENTRY-GUARDIAN-SHIELD-ENERGY)
                     (not (uh-has-buff? u 'guardian-shield))
-                    (not (any-effect-within? effects 'guardian-shield ux uy 4.2 effect-friendly?)) ; physics: 4.5t Guardian Shield aura
+                    (not (any-effect-within? effects 'guardian-shield ux uy 7.5 effect-friendly?)) ; physics: avoid overlapping 4.5t+4.5t=9.0t friendly Guardian Shield bubbles
                     (not (any-unit-within? ally-units ux uy 4.2 ; physics: 4.5t active friendly Guardian Shield overlap
                                            (lambda ([a : Any]) (uh-has-buff? a 'guardian-shield))))
                     (any-unit-within? ally-units ux uy 5.0 (sentry-gs-combat-ally? tag)) ; physics: >=1 other combat ally inside/entering 4.5t aura
@@ -6016,7 +6115,7 @@
                                                       (eq? (uh-type e) 'hydralisk))))
                              (>= (count-units-within enemy-units ux uy 14.5 sentry-gs-ranged-attacker?) 2)))
                     (spell-claim-point?! claims 'guardian-shield ux uy
-                                         GUARDIAN-SHIELD-CLAIM-RADIUS current-frame GUARDIAN-SHIELD-CLAIM-TTL)
+                                         (flmax GUARDIAN-SHIELD-CLAIM-RADIUS 7.5) current-frame GUARDIAN-SHIELD-CLAIM-TTL)
                     (begin
                       (set-spell-claims-last-guardian-shield-frame! claims current-frame)
                       (hash-set! sentry-gs-ht tag current-frame)
@@ -6047,7 +6146,7 @@
                              (let* ([dx (- ux mx)]
                                     [dy (- uy my)]
                                     [d (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))])
-                               (for/or : (Option spell-directive) ([off (in-list '(1.6 0.8 0.0))])
+                               (for/or : (Option spell-directive) ([off (in-list '(1.6 0.8 0.0 -0.8 -1.6))]) ; physics: front-edge wall or mid/rear-ball split when allies engage front row
                                  (define fx (clamp-coord (+ mx (* off (/ dx d)))))
                                  (define fy (clamp-coord (+ my (* off (/ dy d)))))
                                  (define ally-trapped?
@@ -6063,11 +6162,12 @@
                                       (spell-claim-point?! claims 'force-field fx fy FORCE-FIELD-CLAIM-RADIUS current-frame FORCE-FIELD-CLAIM-TTL)
                                       (spell-directive tag 'sentry 'force-field 'point 0 fx fy 'sentry-force-field))))))))
                ;; 3. Hallucination Archon (tank soak vs siege/armored/combat <= 16.0t) /
-               ;;    Peacetime air-recon scout (>= 155.0s, 0 armed enemies <= 20.0t, 1680f global cooldown)
+               ;;    Peacetime air-recon scout (>= 155.0s, 0 armed enemies <= 20.0t, 2016f / 90s Pro cooldown,
+               ;;    strict 1-Sentry 75e GuardianShield reserve whenever enemy ranged units are known!)
                (and (>= en 75.0)
                     (let* ([last-halluc-f (spell-claims-last-hallucination-phoenix-frame claims)]
                            [peacetime-recon-cd-ok?
-                            (>= (- current-frame last-halluc-f) 1680)] ; pro-data: 75.0s (1680f) peacetime Hallucination recon global cooldown
+                            (>= (- current-frame last-halluc-f) 2016)] ; pro-data: 90.0s (2016f, Pro 88.7s) peacetime Hallucination: Oracle (2114) cadence
                            [entropy-phoenix-ready?
                             (and high-tech-entropy?
                                  (> (- current-frame last-halluc-f)
@@ -6075,10 +6175,18 @@
                            [ready-75e-sentry-cnt
                             (max list-75e-sentry-cnt
                                  (count-units-within ally-units ux uy 28.0 ready-75e-sentry-unit?))] ; physics: 28.0t local army Sentry pool
+                           [ranged-known-now?
+                            (or enemy-ranged-known?
+                                (any-unit-within? all-enemies ux uy 250.0 enemy-ranged-threat?))]
+                           [gs-reserve-halluc-ok?
+                            (or (not ranged-known-now?)
+                                (>= ready-75e-sentry-cnt 2) ; governor-param: >=2 >=75e Sentries keeps 1 GuardianShield reserved
+                                (>= en 150.0))] ; physics: >=150e leaves 75e GuardianShield reserve on solo Sentry
                            [peacetime-recon-energy-ok?
-                            (or (>= en 100.0) ; physics: >=100.0e solo Sentry leaves >=25.0e regenerating toward ForceField/GS
-                                (and (>= en 75.0)
-                                     (>= ready-75e-sentry-cnt 2)))] ; governor-param: >=2 >=75.0e Sentries keeps >=1 GuardianShield ready
+                            (and gs-reserve-halluc-ok?
+                                 (or (>= en 100.0) ; physics: >=100.0e solo Sentry leaves >=25.0e regenerating toward ForceField/GS
+                                     (and (>= en 75.0)
+                                          (>= ready-75e-sentry-cnt 2))))]
                            [owm-stale-75s?
                             (let ([st-sec (real->double-flonum owm-enemy-staleness-sec)])
                               (or (< st-sec 0.0) (> st-sec 75.0)))] ; pro-data: >75.0s OWM enemy main/natural staleness trigger
@@ -6137,6 +6245,7 @@
                               (spell-claim-unit?! claims 'hallucination-archon tag current-frame 24 #:caster-tag tag))
                          (spell-directive tag 'sentry 'hallucination-archon 'none 0 ux uy 'sentry-hallucination-archon-tank)]
                         [(and entropy-phoenix-ready?
+                              gs-reserve-halluc-ok?
                               (not armed-enemy-20?))
                          (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
                          (spell-directive tag 'sentry 'hallucination-oracle 'none 0 ux uy 'sentry-owm-entropy-hallucination-scout)]
@@ -6381,7 +6490,9 @@
                                                          ally-units cx cy 12.0
                                                          (lambda ([a : Any])
                                                            (and (memq (uh-type a) '(observer observer-siege-mode)) #t))))))
-                                            (if (and (or ht-near? ally-army-needs-vision?)
+                                            (define solo-scout-army-spot?
+                                              (>= unrev-combat 3)) ; pro-data: solo scouting Oracle spotting >=3 unrevealed combat units casts Revelation
+                                            (if (and (or ht-near? ally-army-needs-vision? solo-scout-army-spot?)
                                                      (or (>= unrev-combat 2) key-unrev?)
                                                      (not (spell-point-claimed? claims 'oracle-revelation cx cy
                                                                                  ORACLE-REVELATION-CLAIM-RADIUS current-frame)))
@@ -6593,8 +6704,8 @@
                                         e)
                                       '())]
                                  [peacetime-ward-energy-ok? : Boolean
-                                  (or (>= en 100.0) ; governor-param: >=100.0e peacetime Stasis Ward surplus preserves >=50.0e for Pulsar Beam
-                                      (and (>= en 75.0) (>= current-frame 8064)))] ; pro-data: >=360s (8064f) post-opening >=75.0e outer choke ward
+                                  (and (>= en 100.0) ; governor-param: >=100.0e peacetime Stasis Ward surplus preserves >=50.0e for Revelation/Pulsar Beam
+                                       (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0))]
                                  [choke-pt : (Option (Pairof Float Float))
                                   (and (not save-for-pulsar-raid?)
                                        (not aa-in-lethal-range?)
@@ -6715,7 +6826,8 @@
                                     (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)
                                     (spell-claim-point?! claims 'stasis-ward (car chosen) (cdr chosen)
                                                          STASIS-WARD-CLAIM-RADIUS current-frame STASIS-WARD-CLAIM-TTL))
-                               (spell-claim-unit?! claims 'oracle-stasis-cd tag current-frame 20 #:caster-tag tag)
+                               (spell-claim-unit?! claims 'oracle-stasis-cd tag current-frame
+                                                   (if proactive-home-macro? 336 20) #:caster-tag tag) ; pro-data: 15s peacetime Stasis Ward pacing cuts spam
                                (spell-directive tag 'oracle 'stasis-ward 'point 0
                                                 (car chosen) (cdr chosen) 'oracle-stasis-ward)]
                               [(and proactive-unwarded-site
@@ -7006,7 +7118,8 @@
          #:carrier-mode Symbol
          #:perception Any
          #:owm-tech-entropy Real
-         #:owm-enemy-staleness-sec Real)
+         #:owm-enemy-staleness-sec Real
+         #:enemy-ranged-known? Boolean)
         (Listof spell-directive)))
 (define (plan-protoss-spellcaster-micro
          ally-units enemy-units
@@ -7028,7 +7141,8 @@
          #:carrier-mode [carrier-mode 'auto]
          #:perception [fp #f]
          #:owm-tech-entropy [owm-tech-entropy 0.0]
-         #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0])
+         #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
+         #:enemy-ranged-known? [enemy-ranged-known? #f])
   (define-values (casters friendly-hts)
     (for/fold ([cs : (Listof Any) '()]
                [hts : (Listof Any) '()]
@@ -7051,7 +7165,8 @@
        choke-points exclude-tags carrier-mode
        #:perception fp
        #:owm-tech-entropy owm-tech-entropy
-       #:owm-enemy-staleness-sec owm-enemy-staleness-sec)))
+       #:owm-enemy-staleness-sec owm-enemy-staleness-sec
+       #:enemy-ranged-known? enemy-ranged-known?)))
 
 ;; -----------------------------------------------------------------------------
 ;; 9. Unified Multi-Race Spellcaster Entrypoints
@@ -7086,7 +7201,8 @@
          #:carrier-mode Symbol
          #:perception Any
          #:owm-tech-entropy Real
-         #:owm-enemy-staleness-sec Real)
+         #:owm-enemy-staleness-sec Real
+         #:enemy-ranged-known? Boolean)
         (Listof spell-directive)))
 (define (step-pro-spellcaster-micro!
          ally-units enemy-units
@@ -7115,7 +7231,8 @@
          #:carrier-mode [carrier-mode 'auto]
          #:perception [fp #f]
          #:owm-tech-entropy [owm-tech-entropy 0.0]
-         #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0])
+         #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
+         #:enemy-ranged-known? [enemy-ranged-known? #f])
   (prune-spell-claims! claims current-frame)
   (define-values (z-casters t-casters t-scvs dmg-units p-casters p-hts)
     (for/fold ([zs : (Listof Any) '()]
@@ -7191,7 +7308,8 @@
                  choke-points exclude-tags carrier-mode
                  #:perception fp
                  #:owm-tech-entropy owm-tech-entropy
-                 #:owm-enemy-staleness-sec owm-enemy-staleness-sec)))))
+                 #:owm-enemy-staleness-sec owm-enemy-staleness-sec
+                 #:enemy-ranged-known? enemy-ranged-known?)))))
        (cond
          [(and (null? z-dirs) (null? t-dirs)) p-dirs]
          [(and (null? t-dirs) (null? p-dirs)) z-dirs]
