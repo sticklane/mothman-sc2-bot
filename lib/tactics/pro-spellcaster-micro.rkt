@@ -3612,7 +3612,8 @@
                                       ux uy bile-rng ground-enemies
                                       (lambda ([e : Any])
                                         (and (bile-single-high-hp-ground-target? e)
-                                             (corrosive-bile-target-safe? (uh-x e) (uh-y e) all-allies)))
+                                             (corrosive-bile-target-safe? (uh-x e) (uh-y e) all-allies
+                                                                          #:ignore-expendable-lings? #t)))
                                       (lambda ([e : Any])
                                         (+ (case (uh-type e)
                                              [(immortal colossus archon thor thor-ap siege-tank siege-tank-sieged lurker lurker-mp) 140.0]
@@ -3630,61 +3631,115 @@
                                      [tx0 (if (<= spd2 0.0625)
                                               ex0
                                               (let* ([spd (flsqrt spd2)]
-                                                     [lead (min 0.75 (* 0.20 spd))])
+                                                     [lead (min 1.0 (* 0.25 spd))])
                                                 (clamp-coord (+ ex0 (* lead (/ evx spd))))))]
                                      [ty0 (if (<= spd2 0.0625)
                                               ey0
                                               (let* ([spd (flsqrt spd2)]
-                                                     [lead (min 0.75 (* 0.20 spd))])
+                                                     [lead (min 1.0 (* 0.25 spd))])
                                                 (clamp-coord (+ ey0 (* lead (/ evy spd))))))]
                                      [use-led? (and (<= (dist2 ux uy tx0 ty0) bile-rng)
-                                                    (corrosive-bile-target-safe? tx0 ty0 all-allies))]
+                                                    (corrosive-bile-target-safe? tx0 ty0 all-allies
+                                                                                 #:ignore-expendable-lings? #t))]
                                      [fx (if use-led? tx0 ex0)]
                                      [fy (if use-led? ty0 ey0)])
                                 (ravager-try-bile-point! claims tag ux uy fx fy (uh-total-hp tgt) #f
-                                                         current-frame 'ravager-single-target-bile)))
-                       ;; Priority 4a (W45 Pro Bile Parity): Cooldown-driven volley onto any stationary/slow
-                       ;; combat unit or frontline wall/static structure <= 9.0t where no ally is within 1.2t
-                       ;; of impact, so off-cooldown Ravagers continuously fire 7.0s-cd volleys!
+                                                         current-frame 'ravager-single-target-bile
+                                                         #:ignore-expendable-lings? #t))))
+                       ;; Priority 4a (W46 Pro Bile Parity): Velocity-led cooldown volley onto any engaged
+                       ;; combat unit <= 9.0t with >= 1 neighbor in 1.8t or high-HP/armored priority,
+                       ;; or frontline static structure, ignoring expendable Zerglings wrapping targets.
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
                                       ux uy bile-rng all-enemies
                                       (lambda ([e : Any])
                                         (define ms (uh-mode-sym e))
-                                        (define spd2 (+ (* (uh-vx e) (uh-vx e)) (* (uh-vy e) (uh-vy e))))
+                                        (define esym (uh-type e))
+                                        (define ex0 (uh-x e))
+                                        (define ey0 (uh-y e))
+                                        (define evx (uh-vx e))
+                                        (define evy (uh-vy e))
+                                        (define spd2 (+ (* evx evx) (* evy evy)))
+                                        (define-values (bx by)
+                                          (if (<= spd2 0.0625)
+                                              (values ex0 ey0)
+                                              (let* ([spd (flsqrt spd2)]
+                                                     [lead (min 1.0 (* 0.25 spd))] ; physics: velocity-led impact prediction
+                                                     [lx (clamp-coord (+ ex0 (* lead (/ evx spd))))]
+                                                     [ly (clamp-coord (+ ey0 (* lead (/ evy spd))))])
+                                                (if (<= (dist2 ux uy lx ly) bile-rng)
+                                                    (values lx ly)
+                                                    (values ex0 ey0)))))
                                         (define wall-or-static?
                                           (and (memq ms '(supply-depot supply-depot-lowered barracks factory starport
                                                           gateway warp-gate cybernetics-core planetary-fortress
                                                           bunker photon-cannon shield-battery spine-crawler spore-crawler))
                                                #t))
-                                        (define slow-combat?
+                                        (define has-neighbor-18?
+                                          (>= (count-units-within
+                                               enemy-units ex0 ey0 1.8 ; physics: 1.8t engaged enemy clump neighbor check
+                                               (lambda ([o : Any])
+                                                 (and (not (= (uh-tag o) (uh-tag e)))
+                                                      (sc2-enemy-unit-targetable? o))))
+                                              1))
+                                        (define high-hp-armored-prio?
+                                          (or (and (memq esym '(stalker blink-stalker immortal roach marauder
+                                                                siege-tank siege-tank-sieged colossus
+                                                                lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                                                ravager thor thor-ap archon ultralisk cyclone disruptor queen))
+                                                   #t)
+                                              (and (unit-attr-has-any? esym (fxior SC2-UNIT-ATTR-ARMORED SC2-UNIT-ATTR-MASSIVE))
+                                                   (>= (uh-total-hp e) 100.0))))
+                                        (define engaged-combat?
                                           (and (sc2-enemy-unit-targetable? e)
                                                (bile-high-value-enemy? e)
-                                               (<= spd2 2.25))) ; physics: <=1.5 t/s stationary/slow firing combat unit
-                                        (define ex0 (uh-x e))
-                                        (define ey0 (uh-y e))
+                                               (or has-neighbor-18? high-hp-armored-prio? (<= spd2 2.25))))
                                         (define ally-clear-12?
                                           (not (any-unit-within?
-                                                all-allies ex0 ey0 1.2 ; physics: 1.2t strict ally clearance for cooldown volley
+                                                all-allies bx by 1.2 ; physics: 1.2t non-ling ally clearance for cooldown volley
                                                 (lambda ([a : Any])
                                                   (and (hash? a)
                                                        (not (uh-hallucination? a))
-                                                       (not (uh-flying? a)))))))
-                                        (and (or slow-combat? wall-or-static?)
+                                                       (not (uh-flying? a))
+                                                       (not (eq? (uh-type a) 'zergling)))))))
+                                        (define cl-hp (max (uh-total-hp e) (sum-hp-within enemy-units bx by 1.8)))
+                                        (and (or engaged-combat? wall-or-static?)
                                              ally-clear-12?
-                                             (corrosive-bile-target-safe? ex0 ey0 all-allies)
-                                             (< (count-active-bile-claims-near claims ex0 ey0 current-frame)
-                                                (min 3 (max 1 (safe-ceil-div (max 60.0 (uh-total-hp e)) 60.0))))))
+                                             (corrosive-bile-target-safe? bx by all-allies #:ignore-expendable-lings? #t)
+                                             (< (count-active-bile-claims-near claims bx by current-frame)
+                                                (min 3 (max 1 (safe-ceil-div (max 60.0 cl-hp) 60.0))))))
                                       (lambda ([e : Any])
                                         (define ex0 (uh-x e))
                                         (define ey0 (uh-y e))
                                         (+ (if (unit-combat-relevant? e) 110.0 75.0)
-                                           (* 12.0 (->float (count-units-within enemy-units ex0 ey0 1.5 sc2-enemy-unit-targetable?)))
+                                           (* 12.0 (->float (count-units-within enemy-units ex0 ey0 1.8 sc2-enemy-unit-targetable?)))
                                            (* 0.10 (uh-total-hp e))
                                            (- (* 1.5 (dist2 ux uy ex0 ey0))))))])
                          (and ok?
-                              (ravager-try-bile-point! claims tag ux uy (uh-x tgt) (uh-y tgt) (uh-total-hp tgt) #f
-                                                       current-frame 'ravager-cooldown-volley-bile)))
+                              (let* ([ex0 (uh-x tgt)]
+                                     [ey0 (uh-y tgt)]
+                                     [evx (uh-vx tgt)]
+                                     [evy (uh-vy tgt)]
+                                     [spd2 (+ (* evx evx) (* evy evy))]
+                                     [tx0 (if (<= spd2 0.0625)
+                                              ex0
+                                              (let* ([spd (flsqrt spd2)]
+                                                     [lead (min 1.0 (* 0.25 spd))])
+                                                (clamp-coord (+ ex0 (* lead (/ evx spd))))))]
+                                     [ty0 (if (<= spd2 0.0625)
+                                              ey0
+                                              (let* ([spd (flsqrt spd2)]
+                                                     [lead (min 1.0 (* 0.25 spd))])
+                                                (clamp-coord (+ ey0 (* lead (/ evy spd))))))]
+                                     [use-led? (and (<= (dist2 ux uy tx0 ty0) bile-rng)
+                                                    (corrosive-bile-target-safe? tx0 ty0 all-allies
+                                                                                 #:ignore-expendable-lings? #t))]
+                                     [fx (if use-led? tx0 ex0)]
+                                     [fy (if use-led? ty0 ey0)]
+                                     [cl-hp (max (uh-total-hp tgt) (sum-hp-within enemy-units fx fy 1.8))])
+                                (ravager-try-bile-point! claims tag ux uy fx fy cl-hp #f
+                                                         current-frame 'ravager-cooldown-volley-bile
+                                                         #:ignore-expendable-lings? #t))))
                        ;; Priority 4b: Remaining enemy Pylons in range once ground combat clumps/targets are handled
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
@@ -3696,12 +3751,14 @@
                                                     [max-b (min 3 (max 1 (safe-ceil-div (max 60.0 (uh-total-hp e)) 60.0)))]
                                                     [cur-b (count-active-bile-claims-near claims ex0 ey0 current-frame)])
                                                (and (< cur-b max-b)
-                                                    (corrosive-bile-target-safe? ex0 ey0 all-allies)))))
+                                                    (corrosive-bile-target-safe? ex0 ey0 all-allies
+                                                                                 #:ignore-expendable-lings? #t)))))
                                       (lambda ([e : Any])
                                         (- 85.0 (* 0.25 (dist2 ux uy (uh-x e) (uh-y e))))))])
                          (and ok?
                               (ravager-try-bile-point! claims tag ux uy (uh-x tgt) (uh-y tgt) (uh-total-hp tgt) #f
-                                                       current-frame 'ravager-siege-static-bile))))))]
+                                                       current-frame 'ravager-siege-static-bile
+                                                       #:ignore-expendable-lings? #t)))))]
 
              ;; --- INFESTOR ---
              [(infestor infestor-burrowed)
@@ -5242,7 +5299,7 @@
                                        (and (sc2-enemy-unit-targetable? x)
                                             (unit-attr-has-any? (uh-type x)
                                                                 (fxior SC2-UNIT-ATTR-ARMORED SC2-UNIT-ATTR-MASSIVE))))))))
-                      (define-values (near-mc near-cc) (count-ally-pair ux uy 21.0))
+                      (define-values (near-mc near-cc) (count-ally-pair ux uy 24.0)) ; physics: 10.0t AAM cast + 14.0t ally skirmish geometry
                       (and (or (>= near-mc 2) (>= near-cc 4))
                            (let-values ([(ok? tgt _w)
                                          (best-unit-target
@@ -5257,7 +5314,7 @@
                                                    (spell-point-claimed? claims 'anti-armor-missile ex ey ANTI-ARMOR-CLAIM-RADIUS current-frame))
                                                #f]
                                               [else
-                                               (define-values (multi-cnt combat-cnt) (count-ally-pair ex ey 11.0))
+                                               (define-values (multi-cnt combat-cnt) (count-ally-pair ex ey 14.0)) ; physics: 14.0t Viking 9t + Tempest 14t skirmish spacing
                                                (and (or (>= multi-cnt 2) (>= combat-cnt 4))
                                                     (let-values ([(clump-cnt heavy-cnt) (count-enemy-aam-pair ex ey 2.88)])
                                                       (define valid?
@@ -6109,6 +6166,10 @@
                                             (and (sentry-gs-ranged-attacker? e)
                                                  (not (memq (uh-type e) '(marine reaper))))))
                         (any-unit-within? all-enemies ux uy 11.5 sentry-gs-high-burst-threat?)
+                        (any-unit-within? enemy-units ux uy 13.5 ; physics: <=13.5t pre-impact trigger vs long-range Tempest/Tank/Colossus/Stalker volleys
+                                          (lambda ([e : Any])
+                                            (and (sentry-gs-ranged-attacker? e)
+                                                 (and (memq (uh-type e) '(tempest siege-tank siege-tank-sieged colossus stalker blink-stalker)) #t))))
                         (and (any-unit-within? enemy-units ux uy 11.5 ; physics: lead Hydralisk of >=2-unit ranged pack entering 11.5t
                                                (lambda ([e : Any])
                                                  (and (sentry-gs-ranged-attacker? e)
@@ -6645,20 +6706,27 @@
                                             (and (not (= (uh-tag a) tag))
                                                  (not (uh-flying? a))
                                                  (not (memq (uh-type a) '(oracle-stasis-trap stasis-ward probe observer observer-siege-mode))))))))]
+                                 [region-stasis-trap-exists?
+                                  (lambda ([wx : Float] [wy : Float]) : Boolean
+                                    (any-unit-within?
+                                     all-allies wx wy 16.0 ; pro-data: <=1 live OracleStasisTrap per 16.0t region
+                                     (lambda ([a : Any])
+                                       (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))]
+                                 [global-stasis-cd-ready? : Boolean
+                                  (and (= (spell-unit-claim-count claims 'oracle-stasis-global-cd 1 current-frame) 0)
+                                       (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0))]
                                  [safe-site?
                                   (lambda ([wx : Float] [wy : Float])
                                     (and (<= (dist2 ux uy wx wy) 8.0)
                                          (outside-main-ban? wx wy)
                                          (ally-ground-clear-28t? wx wy)
                                          (not (any-unit-within? all-enemies wx wy 4.5 sc2-enemy-unit-targetable?))
-                                         (not (any-unit-within?
-                                               all-allies wx wy 4.5
-                                               (lambda ([a : Any]) (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))
+                                         (not (region-stasis-trap-exists? wx wy))
                                          (not (spell-point-claimed? claims 'stasis-ward wx wy STASIS-WARD-CLAIM-RADIUS current-frame))))]
                                  ;; L43-P0-1c + L44-P0-1b: Plant Stasis Ward at enemy mineral-line worker cluster
-                                 ;; ONLY when not saving energy for a healthy Pulsar Beam worker shred!
+                                 ;; ONLY when not saving energy for a healthy Pulsar Beam worker shred and >=100e!
                                  [mineral-trap-pt : (Option (Pairof Float Float))
-                                  (if save-for-pulsar-raid?
+                                  (if (or save-for-pulsar-raid? (< en 100.0) (not global-stasis-cd-ready?)) ; physics: >=50.0e reserve after 50e cast
                                       #f
                                       (let* ([near-ew
                                               (for/list : (Listof Any) ([e (in-list enemy-units)]
@@ -6682,12 +6750,10 @@
                                                    [d-wc (dist2 ux uy bx by)]
                                                    [tx (if (<= d-wc 8.0) bx (clamp-coord (+ ux (* 7.2 (/ (- bx ux) (max 0.01 d-wc))))))]
                                                    [ty (if (<= d-wc 8.0) by (clamp-coord (+ uy (* 7.2 (/ (- by uy) (max 0.01 d-wc))))))])
-                                              (and (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)
+                                              (and global-stasis-cd-ready?
                                                    (outside-main-ban? tx ty)
                                                    (ally-ground-clear-28t? tx ty)
-                                                   (not (any-unit-within?
-                                                         all-allies tx ty 4.5
-                                                         (lambda ([a : Any]) (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))
+                                                   (not (region-stasis-trap-exists? tx ty))
                                                    (not (spell-point-claimed? claims 'stasis-ward tx ty STASIS-WARD-CLAIM-RADIUS current-frame))
                                                    (cons tx ty)))
                                             #f)))]
@@ -6704,13 +6770,22 @@
                                         e)
                                       '())]
                                  [peacetime-ward-energy-ok? : Boolean
-                                  (and (>= en 100.0) ; governor-param: >=100.0e peacetime Stasis Ward surplus preserves >=50.0e for Revelation/Pulsar Beam
-                                       (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0))]
+                                  (and (>= en 100.0) ; governor-param: >=100.0e Stasis Ward surplus preserves >=50.0e for Revelation/Pulsar Beam
+                                       global-stasis-cd-ready?)]
+                                 [defensive-ramp-emergency? : Boolean
+                                  (and (>= (length near-gnd-enemies) 3)
+                                       (>= en 55.0) ; physics: 50.0e Stasis Ward cost + 5.0e margin for urgent base-ramp defense
+                                       (for/or : Boolean ([nx (in-list own-ready-nexuses)])
+                                         (<= (dist2 ux uy (uh-x nx) (uh-y nx)) 14.0)))]
+                                 [stasis-energy-ok? : Boolean
+                                  (or (>= en 100.0) ; physics: 50.0e Stasis Ward cost + >=50.0e reserve for Revelation/PulsarBeam
+                                      defensive-ramp-emergency?)]
                                  [choke-pt : (Option (Pairof Float Float))
                                   (and (not save-for-pulsar-raid?)
                                        (not aa-in-lethal-range?)
                                        (not under-fire-low-sh?)
-                                       (>= en 55.0) ; physics: 50.0e Stasis Ward cost + 5.0e safety margin
+                                       global-stasis-cd-ready?
+                                       stasis-energy-ok?
                                        (or (pair? near-gnd-enemies) peacetime-ward-energy-ok?)
                                        (for/or : (Option (Pairof Float Float)) ([cp (in-list choke-points)])
                                          (define cx (safe-fl (car cp) 0.0))
@@ -6729,7 +6804,8 @@
                                   (and (not save-for-pulsar-raid?)
                                        (not aa-in-lethal-range?)
                                        (not under-fire-low-sh?)
-                                       (>= en 55.0) ; physics: 50.0e Stasis Ward cost + 5.0e safety margin
+                                       global-stasis-cd-ready?
+                                       stasis-energy-ok?
                                        (pair? near-gnd-enemies)
                                        (let* ([n-ng (exact->inexact (length near-gnd-enemies))]
                                               [aim-x (/ (for/fold ([s : Float 0.0]) ([e (in-list near-gnd-enemies)]) (+ s (uh-x e))) n-ng)]
@@ -6796,10 +6872,7 @@
                                            (define sy0 (cdr st))
                                            (and (outside-main-ban? sx0 sy0)
                                                 (ally-ground-clear-28t? sx0 sy0)
-                                                (not (any-unit-within?
-                                                      all-allies sx0 sy0 7.0
-                                                      (lambda ([a : Any])
-                                                        (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))
+                                                (not (region-stasis-trap-exists? sx0 sy0))
                                                 (not (spell-point-claimed? claims 'stasis-ward sx0 sy0 STASIS-WARD-CLAIM-RADIUS current-frame))
                                                 st))))]
                                  [proactive-cast-pt : (Option (Pairof Float Float))
@@ -6823,14 +6896,15 @@
                             (cond
                               [(and chosen
                                     (not (memv 2505 (uh-order-ids u)))
-                                    (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)
+                                    global-stasis-cd-ready?
                                     (spell-claim-point?! claims 'stasis-ward (car chosen) (cdr chosen)
                                                          STASIS-WARD-CLAIM-RADIUS current-frame STASIS-WARD-CLAIM-TTL))
-                               (spell-claim-unit?! claims 'oracle-stasis-cd tag current-frame
-                                                   (if proactive-home-macro? 336 20) #:caster-tag tag) ; pro-data: 15s peacetime Stasis Ward pacing cuts spam
+                               (spell-claim-unit?! claims 'oracle-stasis-global-cd 1 current-frame 1008 #:caster-tag tag) ; pro-data: >=45s (1008f) global Stasis Ward cooldown
+                               (spell-claim-unit?! claims 'oracle-stasis-cd tag current-frame 1008 #:caster-tag tag)
                                (spell-directive tag 'oracle 'stasis-ward 'point 0
                                                 (car chosen) (cdr chosen) 'oracle-stasis-ward)]
                               [(and proactive-unwarded-site
+                                    global-stasis-cd-ready?
                                     (> (dist2 ux uy (car proactive-unwarded-site) (cdr proactive-unwarded-site)) 6.5)
                                     (not (memv 2505 (uh-order-ids u))))
                                (spell-directive tag 'oracle 'move 'move 0

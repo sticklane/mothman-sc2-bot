@@ -1156,6 +1156,132 @@
   (define msq-bsw (hash-ref (squad-registry-squads reg-bsw) 'main-army))
   (check-true (< (dist2d (squad-record-objective-x msq-bsw) (squad-record-objective-y msq-bsw) 92.0 34.0) 8.0)
               ">=224f (10s) stall outside fortified choke triggers cohesive base-switch rotation to exposed alt base @(92, 34)"))
+
+;; -----------------------------------------------------------------------------
+;; 17. W46-1: O3 Greed Punish, W46-OPEN-5b 14t Obs Spread, O8a >=6-Sup Proxy Recall & O7a Silence Sweep
+;; -----------------------------------------------------------------------------
+(test-case "W46-1: O3 enemy-greed-index timing punish + W46-OPEN-5b 14t Observer spread + O8a >=6-sup proxy recall + O7a mined-out silence sweep"
+  ;; 1a. O3: Pre-9:00 confirmed 2x Stargate / FleetBeacon with light ground army bypasses blind push caution at 32 sup!
+  (define ths-2g (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
+  (define intent-g
+    (make-default-macro-tactical-intent #:posture 'macro-expand #:harass-enabled? #f
+                                        #:primary-objective-xy '(150.0 . 150.0)
+                                        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (define owm-greed (make-opponent-world-model 'Protoss))
+  (hash-set! (opponent-world-model-known-bldgs owm-greed) 88001
+             (tracked-enemy-bldg 88001 'nexus 'nexus 150.0 150.0 1000.0 1.0 0 0 0 #t #f 400 400 0))
+  (hash-set! (opponent-world-model-known-bldgs owm-greed) 88002
+             (tracked-enemy-bldg 88002 'nexus 'nexus 128.0 150.0 1000.0 1.0 200 200 0 #t #f 400 400 0))
+  (hash-set! (opponent-world-model-known-bldgs owm-greed) 88003
+             (tracked-enemy-bldg 88003 'stargate 'stargate 148.0 148.0 600.0 1.0 0 0 0 #t #f 400 400 0))
+  (hash-set! (opponent-world-model-known-bldgs owm-greed) 88004
+             (tracked-enemy-bldg 88004 'fleet-beacon 'fleet-beacon 146.0 148.0 500.0 1.0 0 0 0 #t #f 400 400 0))
+  (set-opponent-world-model-last-summary!
+   owm-greed (mk-owm-summary 8000 'Protoss 14.0 900.0 (hasheq 'nexus 2 'stargate 2 'fleet-beacon 1) 0))
+  (define reg-gr (make-squad-registry))
+  (define army-32g (append (mk-many 'stalker 12 90.0 90.0 1.5) (mk-many 'zealot 4 91.0 90.0 1.5))) ; 32.0 cohesive sup
+  (define-values (sv-gr _ndgr _hbgr)
+    (step-squad-registry! reg-gr (build-frame-perception 8000 army-32g ths-2g '() '() #:supply-used 72 #:supply-cap 114 #:race 'Protoss)
+                          owm-greed intent-g))
+  (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) sv-gr)) 'commit
+                "Cohesive 32-sup army bypasses midgame-blind-push-caution? to punish pre-9:00 confirmed FleetBeacon/2-SG greed")
+  (check-true (> (hash-ref (squad-registry-visited-sweep-pads reg-gr) 'last-enemy-greed-index 0.0) 0.5)
+              "Continuous enemy-greed-index records >0.5 against confirmed pre-9:00 FleetBeacon greed")
+
+  ;; 1b. W46-OPEN-5b: Observer #2 deploys to 'recon-scout when enemy Viking is 20t away (>14t, <old 34t), held at 10t!
+  (define owm-obs14 (make-opponent-world-model 'Terran))
+  (hash-set! (opponent-world-model-known-bldgs owm-obs14) 88101
+             (tracked-enemy-bldg 88101 'command-center 'command-center 150.0 150.0 1500.0 1.0 0 0 0 #t #f 2000 2000 0))
+  (define obs-m1 (mk-unit 'observer 85.0 85.0 #:id 990101 #:flying? #t))
+  (define obs-m2 (mk-unit 'observer 50.0 50.0 #:id 990102 #:flying? #t))
+  (define reg-obs20 (make-squad-registry))
+  (step-squad-registry! reg-obs20
+                        (build-frame-perception 6000 (append (list obs-m1 obs-m2) (mk-many 'stalker 8 85.0 85.0 1.5))
+                                                (list (mk-bldg 'nexus 32.0 32.0))
+                                                (list (mk-unit 'viking-fighter 70.0 50.0 #:flying? #t)) '() ; 20.0t > 14.0t!
+                                                #:supply-used 70 #:supply-cap 114 #:race 'Protoss)
+                        owm-obs14 intent-g)
+  (check-equal? (squad-registry-owner-of reg-obs20 990102) 'recon-scout
+                "Observer #2 deploys to outer map-spread when enemy Viking is 20t away (>14.0t AA radius)")
+  (define reg-obs10 (make-squad-registry))
+  (step-squad-registry! reg-obs10
+                        (build-frame-perception 6000 (append (list obs-m1 obs-m2) (mk-many 'stalker 8 85.0 85.0 1.5))
+                                                (list (mk-bldg 'nexus 32.0 32.0))
+                                                (list (mk-unit 'viking-fighter 60.0 50.0 #:flying? #t)) '() ; 10.0t <= 14.0t!
+                                                #:supply-used 70 #:supply-cap 114 #:race 'Protoss)
+                        owm-obs14 intent-g)
+  (check-equal? (squad-registry-owner-of reg-obs10 990102) 'detectors-support
+                "Observer #2 stays in detectors-support when enemy Viking is within <=14.0t weapon threat envelope")
+
+  ;; 1c. O8a (#5183215): >=6.0-sup (9.0 sup = 4 Marauders + 1 Marine) abandoned proxy recalls when posture != 'cheese-commit!
+  (define reg-prx9 (make-squad-registry))
+  (define home-main-m (mk-many 'marine 8 36.0 36.0 1.2))
+  (for ([u (in-list home-main-m)]) (hash-set! (squad-registry-tag-owner reg-prx9) (hash-ref u 'id) 'main-army))
+  (define prx-9sup
+    (list (mk-unit 'marauder 95.0 95.0 #:id 990201)
+          (mk-unit 'marauder 95.5 95.0 #:id 990202)
+          (mk-unit 'marauder 96.0 95.0 #:id 990203)
+          (mk-unit 'marauder 95.0 95.5 #:id 990204)
+          (mk-unit 'marine   95.5 95.5 #:id 990205))) ; 9.0 sup >= 6.0 CONVOY-MIN-SUPPLY!
+  (for ([u (in-list prx-9sup)]) (hash-set! (squad-registry-tag-owner reg-prx9) (hash-ref u 'id) 'reinforce-staging))
+  (define th-prx9 (list (mk-bldg 'orbital-command 32.0 32.0 #:sh 0.0)
+                        (mk-bldg 'barracks-flying 48.0 48.0 #:hp 1000.0 #:sh 0.0)))
+  (define intent-m9 (make-default-macro-tactical-intent #:posture 'macro-expand #:harass-enabled? #f
+                                                        #:primary-objective-xy '(150.0 . 150.0)
+                                                        #:defend-bases-xy '((32.0 . 32.0))))
+  (define-values (svs-p9 _ndp9 _hbp9)
+    (step-squad-registry! reg-prx9 (build-frame-perception 9000 (append home-main-m prx-9sup) th-prx9 '() '()
+                                                           #:supply-used 60 #:supply-cap 100 #:race 'Terran)
+                          #f intent-m9))
+  (define rv-p9 (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-p9))
+  (check-not-false rv-p9 "9.0-sup abandoned proxy remains in reinforce-staging")
+  (check-equal? (squad-view-state rv-p9) 'retreat
+                "O8a: 9.0-sup abandoned proxy (>30t from THs, 0 grounded producers <=18t, posture!=cheese-commit) recalls via 'retreat")
+  ;; Negative guard: active reinforcement convoy en route between home and farther-forward main-army does NOT retreat!
+  (define reg-enr (make-squad-registry))
+  (define fwd-main-m (mk-many 'marine 12 140.0 140.0 1.5))
+  (for ([u (in-list fwd-main-m)]) (hash-set! (squad-registry-tag-owner reg-enr) (hash-ref u 'id) 'main-army))
+  (define mid-wave-10 (mk-many 'marauder 5 80.0 80.0 1.2))
+  (for ([u (in-list mid-wave-10)]) (hash-set! (squad-registry-tag-owner reg-enr) (hash-ref u 'id) 'reinforce-staging))
+  (define-values (svs-enr _ndenr _hbenr)
+    (step-squad-registry! reg-enr (build-frame-perception 9000 (append fwd-main-m mid-wave-10) th-prx9 '() '()
+                                                          #:supply-used 70 #:supply-cap 100 #:race 'Terran)
+                          #f intent-m9))
+  (define rv-enr (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-enr))
+  (when rv-enr
+    (check-not-equal? (squad-view-state rv-enr) 'retreat
+                      "Active 10-sup reinforcement convoy en route to farther-forward main-army must NOT retreat"))
+
+  ;; 1d. O7a (#5183106): >=90s (2016f) enemy combat silence on mined-out economy unlocks endgame sweep even with 16-sup strike force!
+  (define reg-sil (make-squad-registry))
+  (define oc-mined (hash-set (mk-bldg 'orbital-command 32.0 32.0 #:sh 0.0) 'ideal-harvesters 0))
+  (define strike-16
+    (append (mk-many 'marine 4 40.0 40.0 1.0)
+            (mk-many 'medivac 3 39.0 40.0 1.0 #:flying? #t)
+            (mk-many 'raven 2 38.5 40.0 1.0 #:flying? #t)
+            (list (mk-unit 'viking-fighter 40.5 40.0 #:flying? #t)))) ; 16.0 sup (< 24.0!)
+  (for ([u (in-list strike-16)]) (hash-set! (squad-registry-tag-owner reg-sil) (hash-ref u 'id) 'main-army))
+  (define owm-stale-bc (mk-owm-summary 52000 'Terran 90.0 7292.0 (hasheq 'orbital-command 9 'starport 4) 10))
+  (define intent-sil (make-default-macro-tactical-intent #:posture 'macro-expand #:harass-enabled? #f
+                                                         #:primary-objective-xy '(150.0 . 150.0)
+                                                         #:defend-bases-xy '((32.0 . 32.0))))
+  ;; Step 11 times x 200f = 2200f >= 2016f (90s) combat silence on mined-out OC (ideal-harvesters=0)
+  (define last-svs-sil '())
+  (for ([step-i (in-range 12)])
+    (define f (+ 52000 (* step-i 200)))
+    (define-values (svs _nd _hb)
+      (step-squad-registry! reg-sil
+                            (build-frame-perception f strike-16 (list oc-mined) '() '()
+                                                    #:minerals 6 #:vespene 285 #:supply-used 49 #:supply-cap 100 #:race 'Terran)
+                            owm-stale-bc intent-sil))
+    (set! last-svs-sil svs))
+  (define tmeta-sil (hash-ref (squad-registry-tether-map reg-sil) 0 (hasheq)))
+  (check-true (hash-ref tmeta-sil 'zero-army-endgame-cleanup? #f)
+              "O7a: >=90s (2016f) combat silence on mined-out economy unlocks zero-army-endgame-cleanup? even at 16 sup")
+  (check-true (< (hash-ref tmeta-sil 'believed-enemy-army-supply 99.0) 6.0)
+              "O7a: Stale OWM unseen army belief decays <6.0 supply after >=90s mined-out combat silence")
+  (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) last-svs-sil)) 'commit
+                "O7a: Surviving 16-sup mined-out strike force unlocks from 'hold into 'commit endgame sweep"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

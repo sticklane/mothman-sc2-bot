@@ -456,6 +456,8 @@
 (define DEFAULT-PRO-CORPUS-DIR "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus")
 (define DEFAULT-LADDER-DIRS
   '("/home/sjaconette/repos/mothman-sc2-bot/replays/mothman_corpus"
+    "/tmp/prod_replays_dec02"
+    "/tmp/prod_replays_dec03"
     "/tmp/prod_replays_dec04"
     "/tmp/prod_replays_dec05"
     "/tmp/prod_replays_w29"
@@ -463,16 +465,27 @@
     "/tmp/prod_replays_w31"
     "/tmp/prod_replays_w32"
     "/tmp/prod_replays_w32/run_47619401471"
+    "/tmp/prod_replays_w33"
     "/tmp/prod_replays_w33_morning"
     "/tmp/prod_replays_w34"
     "/tmp/prod_replays_w35"
     "/tmp/prod_replays_w36"
     "/tmp/prod_replays_w37"
     "/tmp/prod_replays_w38"
+    "/tmp/prod_replays_w38_full"
     "/tmp/prod_replays_w39"
     "/tmp/prod_replays_w40"
     "/tmp/prod_replays_w41"
-    "/tmp/prod_replays_w42"))
+    "/tmp/prod_replays_w41_merged"
+    "/tmp/prod_replays_w41_rr"
+    "/tmp/prod_replays_w42"
+    "/tmp/prod_replays_w42_rr"
+    "/tmp/prod_replays_w43"
+    "/tmp/prod_replays_w44"
+    "/tmp/prod_replays_w44_fresh"
+    "/tmp/prod_replays_w45"
+    "/tmp/prod_replays_w46"
+    "/tmp/w46_audit/ranked_replays"))
 
 (define (replay-content-fingerprint path)
   (with-handlers ([exn:fail? (lambda (_) #f)])
@@ -2569,7 +2582,7 @@
   (define l2 0.00010)
   (define warm-start? #t)
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/owm-state-weights.rkt")
-  (define eval-json-out "/tmp/w43_audit/owm_w43_eval.json")
+  (define eval-json-out "/tmp/w46_audit/owm_w46_eval.json")
   (define pre-retrain-wts
     (owm-net-weights OWM-STATE-W-SKIP OWM-STATE-B-OUT OWM-STATE-W1 OWM-STATE-B1
                      OWM-STATE-W2 OWM-STATE-B2 OWM-STATE-W3))

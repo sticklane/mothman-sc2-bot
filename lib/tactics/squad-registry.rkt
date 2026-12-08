@@ -837,7 +837,9 @@
 (define (endgame-zero-army-cleanup-ready? fp owm v-ht frame
                                           #:intent [intent #f]
                                           #:enemy-main-x [emx-arg #f]
-                                          #:enemy-main-y [emy-arg #f])
+                                          #:enemy-main-y [emy-arg #f]
+                                          #:silence-decay [silence-decay 1.0]
+                                          #:prolonged-mined-out-silence? [prolonged-mined-out-silence? #f])
   (define exp-xy (and intent (macro-tactical-intent-primary-objective-xy intent)))
   (define-values (emx emy)
     (cond
@@ -863,10 +865,12 @@
           [(opponent-world-summary? owm)
            (<= (opponent-world-summary-confirmed-bases owm) 0)] ; physics: 0 confirmed enemy bases remain
           [else #f])))
-  (and (null? (fp-all-enemy-townhall-entries fp))
-       enemy-bases-wiped?
-       (fl>= (fp-ally-army-supply fp) 40.0) ; pro-data: >=40.0 allied army supply endgame cleanup floor
-       (fl< (estimate-believed-enemy-army-supply fp owm) 6.0))) ; pro-data: <6.0 believed enemy army supply
+  (or (and prolonged-mined-out-silence?
+           (fl> (fp-ally-army-supply fp) 0.0)) ; physics: >=90s combat silence on mined-out economy unlocks sweep
+      (and (null? (fp-all-enemy-townhall-entries fp))
+           enemy-bases-wiped?
+           (fl>= (fp-ally-army-supply fp) 40.0) ; pro-data: >=40.0 allied army supply endgame cleanup floor
+           (fl< (estimate-believed-enemy-army-supply fp owm silence-decay) 6.0)))) ; pro-data: <6.0 believed enemy army supply
 
 (define (terrain-ground-playable? fp gnd-pad-pts x y [u-hash #f])
   (cond
@@ -3132,12 +3136,15 @@
   (define (det-tag-clear-of-local-aa? t)
     (define ee0 (hash-ref alive-map t #f))
     (or (not ee0)
-        (not (fp-grid-ormap-within
-              (frame-perception-enemy-all-grid fp) (fp-entry-x ee0) (fp-entry-y ee0) 34.0 ; physics: 34.0t air-AA/mine screen keeps detector behind front line
-              (lambda (en _d2)
-                (memq (fp-entry-sym en)
-                      '(viking-fighter viking phoenix corruptor mutalisk widow-mine-burrowed widow-mine tempest carrier)))
-              #:include-bldgs? #f))))
+        (let ([aa-rad (if (memq (fp-entry-sym ee0) '(observer observer-siege-mode))
+                          14.0 ; physics: 14.0t actual air-AA/Tempest threat envelope for permanently cloaked Observer
+                          24.0)]) ; physics: 24.0t air-AA/Mine threat screen for uncloaked Overseer
+          (not (fp-grid-ormap-within
+                (frame-perception-enemy-all-grid fp) (fp-entry-x ee0) (fp-entry-y ee0) aa-rad
+                (lambda (en _d2)
+                  (memq (fp-entry-sym en)
+                        '(viking-fighter viking phoenix corruptor mutalisk widow-mine-burrowed widow-mine tempest carrier)))
+                #:include-bldgs? #f)))))
   (when (or air-corner-sweep-active?
             (not static-aa-det-confirmed?)
             outer-map-watch-ok?)
@@ -3147,10 +3154,71 @@
     (for ([t (in-list (if (> (length ovsr-tags-sorted) keep-det-cnt) (drop ovsr-tags-sorted keep-det-cnt) '()))]
           #:when (or air-corner-sweep-active? (det-tag-clear-of-local-aa? t)))
       (hash-set! extra-recon-set t #t)))
+  ;; Track continuous enemy combat silence + mined-out economy (>=90s / 2016f decays stale unseen belief & unlocks sweep)
+  (define any-vis-enemy-combat?
+    (let ([eg (frame-perception-enemy-all-grid fp)])
+      (define ev (spatial-grid-entries eg))
+      (for/or ([i (in-range (spatial-grid-count eg))])
+        (define ee (vector-ref ev i))
+        (define esym (fp-entry-sym ee))
+        (and (not (hash-ref ENDGAME-NOISE-SYMS esym #f))
+             (not (memq esym '(scv probe drone drone-burrowed)))
+             (or (not (entry-is-real-enemy-bldg? ee))
+                 (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
+                              spore-crawler missile-turret auto-turret
+                              nydus-canal nydus-worm pylon-overcharged)))))))
+  (define mined-out-econ?
+    (let ([cths (frame-perception-ally-completed-ths fp)])
+      (or (null? cths)
+          (let ([tot-ideal
+                 (for/sum ([th (in-list cths)])
+                   (define uh (if (fp-entry? th) (fp-entry-unit th) th))
+                   (cond
+                     [(not (hash? uh)) 16] ; physics: default 16 ideal mineral workers per base when field omitted
+                     [(or (eq? (hash-ref uh 'mined-out #f) #t)
+                          (eq? (hash-ref uh 'mined-out? #f) #t))
+                      0]
+                     [(hash-has-key? uh 'ideal-harvesters)
+                      (max 0 (inexact->exact (floor (to-fl (hash-ref uh 'ideal-harvesters 16) 16.0))))]
+                     [else 16]))])
+            (or (= tot-ideal 0)
+                (and (>= frame 26880) ; pro-data: >=20:00 late-game depleted mineral horizon
+                     (<= tot-ideal 4) ; physics: <=2 remaining mineral patches across all owned bases
+                     (< (frame-perception-minerals fp) 400))))))) ; physics: <400M cannot expand or remax
+  (define prev-sil-f (hash-ref v-sweep-ht 'silence-prev-frame #f))
+  (define dt-sil
+    (if (exact-integer? prev-sil-f)
+        (min 224 (max 0 (- frame prev-sil-f))) ; physics: 10.0s (224f) per-step clamp prevents synthetic jump artifacts
+        0))
+  (hash-set! v-sweep-ht 'silence-prev-frame frame)
+  (define silence-frames
+    (cond
+      [(or any-vis-enemy-combat? home-breach?) 0]
+      [(or (fl>= total-combat-sup 24.0) ; pro-data: >=24 army supply holds active map control during silence
+           (and mined-out-econ? (fl> (fp-ally-army-supply fp) 0.0))) ; physics: mined-out surviving strike force tracks silence
+       (+ (hash-ref v-sweep-ht 'silence-frames 0) dt-sil)]
+      [else (hash-ref v-sweep-ht 'silence-frames 0)]))
+  (hash-set! v-sweep-ht 'silence-frames silence-frames)
+  (define silence-sec (fl/ (exact->inexact silence-frames) SC2-FASTER-FPS))
+  (define prolonged-mined-out-silence?
+    (and mined-out-econ?
+         (not any-vis-enemy-combat?)
+         (not home-breach?)
+         (>= silence-frames 2016))) ; physics: >=90.0s (2016f) enemy combat silence on mined-out economy
+  (define silence-decay
+    (cond
+      [prolonged-mined-out-silence?
+       (flmax 0.0 (fl* 0.04 (flexp (fl* -0.05 (fl- silence-sec 90.0)))))] ; governor-param: smooth decay toward 0.0 on mined-out silence
+      [(fl> silence-sec 90.0) ; pro-data: >90.0s continuous combat silence decays stale unseen belief
+       (flmax 0.08 (flexp (fl* -0.025 (fl- silence-sec 90.0))))] ; governor-param: smooth exponential fog decay floor 0.08
+      [else 1.0]))
   (define zero-army-endgame-cleanup?
     (and (not home-breach?)
          (not skirmish-mode?)
-         (endgame-zero-army-cleanup-ready? fp owm v-sweep-ht frame #:intent intent)))
+         (endgame-zero-army-cleanup-ready? fp owm v-sweep-ht frame
+                                           #:intent intent
+                                           #:silence-decay silence-decay
+                                           #:prolonged-mined-out-silence? prolonged-mined-out-silence?)))
   ;; During endgame 12-point dead-air corner sweep, ensure >=1 flying scout enters recon-scout
   (when (and air-corner-sweep-active? (not home-breach?))
     (define has-flying-recon?
@@ -3826,17 +3894,20 @@
       (flmax sum-hc ku-hc)))
   (define enemy-heavy-gnd-cnt (flmax vis-heavy-gnd-cnt owm-heavy-gnd-cnt))
   (define regroup-sup-floor
-    (if (and (< sup-used-0 184) ; pro-data: >=184 near-maxout supply releases regroup immediately
-             (not home-breach?)
-             (fl>= enemy-heavy-gnd-cnt 4.0) ; pro-data: >=4 Immortal/Archon/Lurker/Siege heavy ground anchors
-             (fl>= believed-enemy-front-sup 26.0)) ; pro-data: >=26.0 enemy front supply heavy-ground ball
-        (flmax base-regroup-sup-floor
-               (flmin (flmax 40.0 (fl- 176.0 worker-cnt-0)) ; physics: 200 supply cap headroom minus worker fleet
-                      56.0)) ; pro-data: >=56.0 army supply regroup floor vs >=4 heavy-ground anchors
-        base-regroup-sup-floor))
+    (cond
+      [prolonged-mined-out-silence? 0.0] ; physics: mined-out >=90s silence releases surviving strike force immediately
+      [(and (< sup-used-0 184) ; pro-data: >=184 near-maxout supply releases regroup immediately
+            (not home-breach?)
+            (fl>= enemy-heavy-gnd-cnt 4.0) ; pro-data: >=4 Immortal/Archon/Lurker/Siege heavy ground anchors
+            (fl>= believed-enemy-front-sup 26.0)) ; pro-data: >=26.0 enemy front supply heavy-ground ball
+       (flmax base-regroup-sup-floor
+              (flmin (flmax 40.0 (fl- 176.0 worker-cnt-0)) ; physics: 200 supply cap headroom minus worker fleet
+                     56.0))] ; pro-data: >=56.0 army supply regroup floor vs >=4 heavy-ground anchors
+      [else base-regroup-sup-floor]))
   (define mass-cap-or-siege-front?
-    (or (fl>= enemy-cap-ships 4.0) ; pro-data: >=4 enemy capital ships require cohesive all-army merge
-        (fl>= enemy-siege-cnt 4.0))) ; pro-data: >=4 enemy siege units/structures require cohesive merge
+    (and (not prolonged-mined-out-silence?)
+         (or (fl>= enemy-cap-ships 4.0) ; pro-data: >=4 enemy capital ships require cohesive all-army merge
+             (fl>= enemy-siege-cnt 4.0)))) ; pro-data: >=4 enemy siege units/structures require cohesive merge
 
   (define econ-lead-global?
     (and (fl>= bilat-net-w-diff ECON-LEAD-CONSOLIDATE-WORKERS)
@@ -3851,7 +3922,7 @@
 
   (define enemy-believed-val-0
     (flmax (fp-enemy-visible-army-val fp)
-           (owm-tactical-context-believed-army-val owm-ctx)))
+           (fl* silence-decay (owm-tactical-context-believed-army-val owm-ctx))))
   (define (long-dist-wave-batch-floor rx ry mx my rsup)
     (if (and (not home-breach?)
              (not skirmish-mode?)
@@ -4036,38 +4107,6 @@
        (define r (opponent-world-summary-enemy-race owm))
        (if (memq r '(Zerg Terran Protoss)) r 'Unknown)]
       [else 'Unknown]))
-
-  ;; Track continuous combat-silence duration while holding map control (>90s decays stale fog belief)
-  (define any-vis-enemy-combat?
-    (let ([eg (frame-perception-enemy-all-grid fp)])
-      (define ev (spatial-grid-entries eg))
-      (for/or ([i (in-range (spatial-grid-count eg))])
-        (define ee (vector-ref ev i))
-        (define esym (fp-entry-sym ee))
-        (and (not (hash-ref ENDGAME-NOISE-SYMS esym #f))
-             (not (memq esym '(scv probe drone drone-burrowed)))
-             (or (not (entry-is-real-enemy-bldg? ee))
-                 (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
-                              spore-crawler missile-turret auto-turret
-                              nydus-canal nydus-worm pylon-overcharged)))))))
-  (define prev-sil-f (hash-ref v-sweep-ht 'silence-prev-frame #f))
-  (define dt-sil
-    (if (exact-integer? prev-sil-f)
-        (min 224 (max 0 (- frame prev-sil-f))) ; physics: 10.0s (224f) per-step clamp prevents synthetic jump artifacts
-        0))
-  (hash-set! v-sweep-ht 'silence-prev-frame frame)
-  (define silence-frames
-    (cond
-      [(or any-vis-enemy-combat? home-breach?) 0]
-      [(fl>= total-combat-sup 24.0) ; pro-data: >=24 army supply holds active map control during silence
-       (+ (hash-ref v-sweep-ht 'silence-frames 0) dt-sil)]
-      [else (hash-ref v-sweep-ht 'silence-frames 0)]))
-  (hash-set! v-sweep-ht 'silence-frames silence-frames)
-  (define silence-sec (fl/ (exact->inexact silence-frames) SC2-FASTER-FPS))
-  (define silence-decay
-    (if (fl> silence-sec 90.0) ; pro-data: >90.0s continuous combat silence decays stale unseen belief
-        (flmax 0.08 (flexp (fl* -0.025 (fl- silence-sec 90.0)))) ; governor-param: smooth exponential fog decay floor 0.08
-        1.0))
 
   (define my-race (frame-perception-race fp))
   (define is-z-fl (if (memq my-race '(Zerg zerg)) 1.0 0.0))
@@ -5345,10 +5384,81 @@
        ;; Heavy capital-air (>=5 ships) or entrenched siege/turtle (believed_val >= 2500 & >=4 cap+siege) check
        (define heavy-capital-or-siege-turtle?
          (and (not enemy-ths-cleared?)
+              (not prolonged-mined-out-silence?)
               (not obj-in-own-terr?)
               (or (fl>= enemy-cap-ships 5.0) ; pro-data: >=5 Tempests/Carriers/BCs/BroodLords require critical mass
                   (and (fl>= (fl+ enemy-cap-ships enemy-siege-cnt) 4.0) ; pro-data: >=4 entrenched siege/capital units
                        (fl>= (flmax vis-val eff-believed-enemy-val) 2500.0))))) ; pro-data: >=2500 enemy army/turtle value
+
+       ;; O3: Continuous OWM enemy-greed-index (expansion greed OR pre-9:00 capital-air tech greed with light ground army)
+       (define (confirmed-enemy-bldg-count bsym)
+         (define owm-c
+           (cond
+             [(opponent-world-model? owm)
+              (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                (if (eq? (tracked-enemy-bldg-canon-type rec) bsym) 1 0))]
+             [(opponent-world-summary? owm)
+              (hash-ref (opponent-world-summary-known-bldg-counts owm) bsym 0)]
+             [else 0]))
+         (define vis-c
+           (let ([eg (frame-perception-enemy-all-grid fp)])
+             (define ev (spatial-grid-entries eg))
+             (for/sum ([i (in-range (spatial-grid-count eg))])
+               (define ee (vector-ref ev i))
+               (if (and (fp-entry-bldg? ee) (eq? (fp-entry-sym ee) bsym)) 1 0))))
+         (max owm-c vis-c))
+       (define confirmed-enemy-bases-strict
+         (cond
+           [enemy-ths-cleared? 0]
+           [(opponent-world-model? owm)
+            (define th-b
+              (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                (if (and (memq (tracked-enemy-bldg-canon-type rec) th-canon-syms)
+                         (not (pad-cleared-in-reg? (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec))))
+                    1 0)))
+            (define th-p
+              (for/sum ([pt (in-list owm-confirmed-th-pts)])
+                (if (pad-cleared-in-reg? (car pt) (cdr pt)) 0 1)))
+            (define strict-m (max (length eths) th-b th-p))
+            (if (> strict-m 0) strict-m (owm-tactical-context-confirmed-bases owm-ctx))]
+           [(opponent-world-summary? owm)
+            (max (length eths) (opponent-world-summary-confirmed-bases owm))]
+           [else (length eths)]))
+       (define vis-enemy-gnd-val
+         (for/fold ([gv 0.0]) ([ee (in-list (frame-perception-enemy-ground-combat fp))])
+           (define es (if (fp-entry? ee) (fp-entry-sym ee) (rec-sym ee)))
+           (define hallu?
+             (if (fp-entry? ee)
+                 (entry-is-hallucination? ee)
+                 (and (hash? ee) (eq? (hash-ref ee 'is-hallucination #f) #t))))
+           (if (or (hash-ref ENDGAME-NOISE-SYMS es #f)
+                   hallu?
+                   (memq es '(scv probe drone drone-burrowed)))
+               gv
+               (fl+ gv (sim-unit-profile-value (lookup-sim-unit-profile es))))))
+       (define greedy-cap-tech-confirmed?
+         (and (< frame 12096) ; physics: pre-9:00 (540s = 12096f) capital-air tech punish window
+              (or (>= (confirmed-enemy-bldg-count 'fleet-beacon) 1)
+                  (>= (confirmed-enemy-bldg-count 'stargate) 2)
+                  (>= (confirmed-enemy-bldg-count 'fusion-core) 1)
+                  (>= (confirmed-enemy-bldg-count 'greater-spire) 1))
+              (fl< vis-enemy-gnd-val (fl* 0.75 ally-tot-val)))) ; physics: visible enemy ground army < 0.75 * our_army
+       (define enemy-greed-index
+         (flmin 1.0
+                (fl+ (if (> confirmed-enemy-bases-strict our-base-cnt)
+                         (flmin 1.0 (fl* 0.50 (exact->inexact (- confirmed-enemy-bases-strict our-base-cnt)))) ; physics: expansion greed delta
+                         0.0)
+                     (if greedy-cap-tech-confirmed? 0.75 0.0)))) ; governor-param: pre-9:00 capital-air tech greed signal
+       (when (eq? sid 'main-army)
+         (hash-set! v-sweep-ht 'last-enemy-greed-index enemy-greed-index))
+       (define cohesive-greed-punish?
+         (and (eq? sid 'main-army)
+              (not skirmish-mode?)
+              (not heavy-capital-or-siege-turtle?)
+              (fl> enemy-greed-index 0.0) ; physics: active OWM enemy greed index
+              (fl>= local-vanguard-sup 32.0) ; pro-data: >=32.0 cohesive combat supply timing punish floor
+              (fl<= sp80 cohere-r) ; physics: spread <= cohere-r confirms cohesive standing ball
+              (fl< home-thr-est 0.25))) ; governor-param: low home threat allows timing push
 
        ;; Midgame Timing / Anti-Greedy-Macro Window:
        ;; >=44 combat supply with T2 enablers, home threat < 0.25, and (>=1.10x parity OR
@@ -5386,6 +5496,8 @@
               (not obj-in-own-terr?)
               (not (eq? posture 'cheese-commit))
               (not enemy-ths-cleared?)
+              (not prolonged-mined-out-silence?)
+              (not cohesive-greed-punish?) ; physics: cohesive >=32-sup army bypasses blind caution to punish OWM greed
               (not has-t3-or-lurker-siege-ready?)
               (not any-vis-enemy-combat?) ; physics: 0 visible enemy combat units = genuinely blind push
               (< frame 11424) ; pro-data: <8:30 (510s = 11424f) midgame blind cross-map push caution horizon
@@ -5395,6 +5507,8 @@
        (define pre-timing-commit?
          (and (not midgame-blind-push-caution?)
               (or pre-decisive-lead?
+                  cohesive-greed-punish?
+                  (and (eq? sid 'main-army) prolonged-mined-out-silence?)
                   cohesive-midgame-timing?
                   local-vanguard-commit-mass?
                   (and (or raw-power-spike?
@@ -5450,6 +5564,8 @@
              (and (not midgame-blind-push-caution?)
                   (or active-power-spike?
                       decisive-believed-lead?
+                      cohesive-greed-punish?
+                      (and (eq? sid 'main-army) prolonged-mined-out-silence?)
                       cohesive-midgame-timing?
                       (macro-tactical-intent-timing-attack-ready? intent)
                       local-vanguard-commit-mass?))))
@@ -5715,8 +5831,10 @@
                   (and obj-in-own-terr? (not outer-siege-regroup?))
                   skirmish-mode?
                   (and enemy-ths-cleared? (eq? raw-rec 'commit))
+                  (and (eq? sid 'main-army) prolonged-mined-out-silence?)
                   active-power-spike?
                   decisive-believed-lead?
+                  cohesive-greed-punish?
                   cohesive-midgame-timing?
                   (and (fl>= sup 18.0) ; pro-data: >=18 supply desperation timing when >=2 bases behind
                        (>= enemy-base-cnt (+ our-base-cnt 2))
@@ -5815,6 +5933,16 @@
            [pre-spike-staging-hold?
             (if (eq? raw-rec 'retreat) 'retreat 'standoff)]
            [(eq? raw-rec 'retreat) 'retreat]
+           [(and (eq? sid 'main-army)
+                 can-retreat-here?
+                 (not own-terr?)
+                 (not (eq? posture 'cheese-commit))
+                 (not enemy-ths-cleared?)
+                 (fl<= vanguard-enemy-dist 10.0) ; physics: <=10.0t close-range ambush (never triggers at 18..22t Tank-line standoff)
+                 (fl< sim-trade-ratio 0.45) ; physics: <0.45x catastrophic ambush wipeout breaks sieged-Tank dwell deadlock
+                 (fl<= (sim-verdict-surviving-value-frac verdict0) 0.15) ; physics: <=15% survival in commit
+                 (fl< (sim-verdict-commit-net-delta verdict0) -250.0)) ; physics: >=250 net resource loss
+            'retreat]
            [neural-retreat? 'retreat]
            [(eq? raw-rec 'commit)
             (if neural-push-go? 'commit 'standoff)]
@@ -6019,12 +6147,23 @@
                                     #f))]
                          [else (values #f #f)])))))))
 
-        ;; Abandoned-proxy 'reinforce-staging auto-retreat (W45-OPEN-5: sub-convoy <6.0-sup cluster >30t from owned THs with 0 nearby grounded producers)
+        ;; Abandoned-proxy 'reinforce-staging auto-retreat (W46-O8a: recall ANY >30t forward cluster once posture != 'cheese-commit
+        ;; and 0 grounded producers remain <=18t, excluding active convoys en route between home and a farther-forward main-army)
+        (define en-route-to-forward-main?
+          (and (pair? main-ents-now)
+               (fl>= releasable-sup sq-wave-min-sup)
+               (not post-retreat-rally-hold?)
+               (not convoy-corridor-blocked?)
+               (not (memq main-cur-order '(retreat)))
+               (fl> (min-dist-to-own-bases mvx mvy) (fl+ (min-dist-to-own-bases cx cy) 4.0)) ; physics: main-army strictly farther forward
+               (fl< (dist2d cx cy mvx mvy) (dist2d (car home-xy) (cdr home-xy) mvx mvy)))) ; physics: wave between home and forward main-army
         (define abandoned-proxy-reinforce?
           (and (eq? sid 'reinforce-staging)
                (not skirmish-mode?)
+               (not (eq? posture 'cheese-commit))
                (pair? base-pts)
-               (fl< releasable-sup sq-wave-min-sup) ; physics: only sub-convoy stranded proxy remnants (<6.0 sup) auto-retreat
+               (or (fl< releasable-sup sq-wave-min-sup) (pair? main-ents-now)) ; physics: full >=6-sup army promotes when main-army is empty
+               (not en-route-to-forward-main?)
                (fl> (min-dist-to-own-bases cx cy) 30.0) ; physics: >30.0t from all owned grounded TownHalls
                (or (null? main-ents-now)
                    (fl> (dist2d cx cy mvx mvy) 18.0)) ; physics: >18.0t clear of forward main-army
@@ -6169,6 +6308,8 @@
                        (eq? posture 'cheese-commit)
                        air-corner-hunter-commit?
                        enemy-ths-cleared?
+                       prolonged-mined-out-silence?
+                       cohesive-greed-punish?
                        decisive-believed-lead?
                        local-vanguard-siege-breaker-mass?
                        (and heavy-capital-or-siege-turtle?

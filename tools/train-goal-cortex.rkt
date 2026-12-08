@@ -735,7 +735,7 @@
                              1.0 0.0 (urand -0.70 0.05) (urand -0.10 0.25) (urand 0.12 0.42)
                              vp bp (urand 0.0 0.20) (urand 0.05 0.58) (urand -0.80 -0.22) (urand 0.12 0.40) (urand 0.0 0.16)
                              0.0 (urand 0.15 0.65) mat-ph iz it ip))
-         (push-state! (- -2000 sub-idx) rsym x (if (>= cap 0.54) (if (eq? rsym 'Zerg) 54.0 13.5) 4.8))]
+         (push-state! (- -2000 sub-idx) rsym x (if (>= cap 0.54) (if (eq? rsym 'Zerg) 130.0 22.0) 4.8))]
         [(2) ;; Dominant sweep & 10900v0 states
          (define x (flvector (urand 0.80 1.20) (urand 0.70 1.10) (urand 0.30 0.95) (urand 0.25 0.90)
                              (urand 0.38 0.85) (urand 0.10 0.50) (urand 0.0 0.70) (urand -0.20 0.95) 0.0 0.0
@@ -991,7 +991,8 @@
             (for/flvector #:length HEAD-DIM ([k (in-range HEAD-DIM)]) (fl/ (flvector-ref gacc k) gz))
             (vector-ref rec-basis best-b)))
       (define rid (if (even? sidx) (- -6100 sidx) (- -6300 sidx)))
-      (set! out-samples (cons (cortex-sample rid rsym x ract 4.2) out-samples)))
+      (define rec-w (if (= (modulo sidx 3) 2) (if (eq? rsym 'Zerg) 92.0 22.0) 4.2))
+      (set! out-samples (cons (cortex-sample rid rsym x ract rec-w) out-samples)))
 
     (if return-neg?
         (values (reverse out-samples) (reverse neg-windows))
@@ -1110,8 +1111,41 @@
          (call-with-input-file path
            (lambda (in) (string-append (number->string sz) ":" (bytes->hex-string (sha1-bytes in))))))))
 
+(define DEFAULT-LADDER-DIRS
+  '("/home/sjaconette/repos/mothman-sc2-bot/replays/mothman_corpus"
+    "/tmp/prod_replays_dec02"
+    "/tmp/prod_replays_dec03"
+    "/tmp/prod_replays_dec04"
+    "/tmp/prod_replays_dec05"
+    "/tmp/prod_replays_w29"
+    "/tmp/prod_replays_w30"
+    "/tmp/prod_replays_w31"
+    "/tmp/prod_replays_w32"
+    "/tmp/prod_replays_w32/run_47619401471"
+    "/tmp/prod_replays_w33"
+    "/tmp/prod_replays_w33_morning"
+    "/tmp/prod_replays_w34"
+    "/tmp/prod_replays_w35"
+    "/tmp/prod_replays_w36"
+    "/tmp/prod_replays_w37"
+    "/tmp/prod_replays_w38"
+    "/tmp/prod_replays_w38_full"
+    "/tmp/prod_replays_w39"
+    "/tmp/prod_replays_w40"
+    "/tmp/prod_replays_w41"
+    "/tmp/prod_replays_w41_merged"
+    "/tmp/prod_replays_w41_rr"
+    "/tmp/prod_replays_w42"
+    "/tmp/prod_replays_w42_rr"
+    "/tmp/prod_replays_w43"
+    "/tmp/prod_replays_w44"
+    "/tmp/prod_replays_w44_fresh"
+    "/tmp/prod_replays_w45"
+    "/tmp/prod_replays_w46"
+    "/tmp/w46_audit/ranked_replays"))
+
 (define (stage-deduplicated-mothman-replays! prod-dir-or-dirs pro-corpus-dir
-                                             [stage-root "/tmp/w43_neural/mothman_dedup_stage"])
+                                             [stage-root "/tmp/w46_neural/mothman_dedup_stage"])
   (define roots (if (list? prod-dir-or-dirs) prod-dir-or-dirs (list prod-dir-or-dirs)))
   (define pro-hashes (make-hash))
   (when (and pro-corpus-dir (directory-exists? pro-corpus-dir))
@@ -1120,7 +1154,7 @@
       (define hk (replay-sha1-key p))
       (when hk (hash-set! pro-hashes hk #t))))
   (when (directory-exists? stage-root) (delete-directory/files stage-root #:must-exist? #f))
-  (define cohort-out (build-path stage-root "staged" "w43_dedup_by_bot"))
+  (define cohort-out (build-path stage-root "staged" "w46_dedup_by_bot"))
   (make-directory* cohort-out)
   (define seen-match (make-hash))
   (define seen-hash  (make-hash))
@@ -1159,11 +1193,12 @@
         (define cn (path->string (file-name-from-path cp)))
         (when (and (or (string=? cn "by_bot") (string-suffix? cn "_by_bot"))
                    (not (string-suffix? cn "_ext_by_bot"))
+                   (not (string-prefix? cn "v1_"))
                    (not (hash-has-key? LEGACY-V1-COHORTS cn)))
           (for ([bd (in-list (sort (directory-list cp #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
                 #:when (directory-exists? bd))
             (define bn (path->string (file-name-from-path bd)))
-            (when (or (not (string=? cn "by_bot")) (redesigned-bot-name? bn))
+            (when (redesigned-bot-name? bn)
               (for ([rf (in-list (sort (directory-list bd #:build? #t) (lambda (a b) (string<? (path->string a) (path->string b)))))]
                     #:when (and (file-exists? rf) (string-suffix? (path->string rf) ".SC2Replay")))
                 (try-stage! bn rf)))))))
@@ -1173,30 +1208,12 @@
     (scan-flat-dir! rd))
   stage-root)
 
-;; Full Wave 41 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
+;; Full Wave 46 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
 (define (build-multi-source-rl-dataset
          #:pro-corpus-dir [pro-corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus"]
          #:pro-deep-path [pro-deep-path #f]
          #:prod-replays-dir [prod-replays-dir #f]
-         #:prod-replays-dirs [prod-replays-dirs
-                              '("/home/sjaconette/repos/mothman-sc2-bot/replays/mothman_corpus"
-                                "/tmp/prod_replays_dec04"
-                                "/tmp/prod_replays_dec05"
-                                "/tmp/prod_replays_w29"
-                                "/tmp/prod_replays_w30"
-                                "/tmp/prod_replays_w31"
-                                "/tmp/prod_replays_w32"
-                                "/tmp/prod_replays_w32/run_47619401471"
-                                "/tmp/prod_replays_w33_morning"
-                                "/tmp/prod_replays_w34"
-                                "/tmp/prod_replays_w35"
-                                "/tmp/prod_replays_w36"
-                                "/tmp/prod_replays_w37"
-                                "/tmp/prod_replays_w38"
-                                "/tmp/prod_replays_w39"
-                                "/tmp/prod_replays_w40"
-                                "/tmp/prod_replays_w41"
-                                "/tmp/prod_replays_w42")]
+         #:prod-replays-dirs [prod-replays-dirs DEFAULT-LADDER-DIRS]
          #:scenarios-path [scenarios-path "/home/sjaconette/repos/mothman-sc2-bot/tools/arena-scenarios.json"]
          #:empirical-arena-path [empirical-arena-path "/tmp/mothman_v2_media/w27_tactics_arena_core.json"]
          #:max-pro-replays [max-pro-replays 500])
@@ -1312,8 +1329,8 @@
 
   (define pro-tr-s (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 1.58 w))) pro-tr-pos))
   (define pro-va-s (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 1.58 w))) pro-va-pos))
-  (define mm-tr-s  (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.28 w))) mm-tr-pos))
-  (define mm-va-s  (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.28 w))) mm-va-pos))
+  (define mm-tr-s  (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.27 w))) mm-tr-pos))
+  (define mm-va-s  (map (lambda (w) (rl-window->iql-cortex-sample w (race-bal-scale 0.27 w))) mm-va-pos))
 
   (define (scale-cf sc s)
     (cortex-sample (cortex-sample-replay-id s)
@@ -1324,8 +1341,8 @@
   (define-values (cf-tr0 cf-va0)
     (partition (lambda (s) (not (= (modulo (abs (cortex-sample-replay-id s)) 5) 0)))
                grpo-samples))
-  (define cf-tr (map (lambda (s) (scale-cf 1.42 s)) cf-tr0))
-  (define cf-va (map (lambda (s) (scale-cf 1.42 s)) cf-va0))
+  (define cf-tr (map (lambda (s) (scale-cf 1.65 s)) cf-tr0))
+  (define cf-va (map (lambda (s) (scale-cf 1.65 s)) cf-va0))
 
   (define q-stride (max 1 (quotient (max 1 (length mm-tr)) 1280)))
   (define q-ascent-states
@@ -1404,7 +1421,26 @@
       (tactical-pg-scenario (+ 10200 i) (format "grpo-macro-lag-stage-~a" i)
                             #f "macro-stage" "tech-or-infra-lag" "home" rsym 'Terran
                             x rvec avec 1 0.82 -0.58 650.0 -450.0 650.0 #f 0.48)))
-  (define pg-tr (append pg-tr-arena siege-breaker-pg-cf cap-air-contest-pg-cf macro-lag-stage-pg-cf))
+  (define tech-harass-sweep-pg-cf
+    (for/list ([i (in-range 36)])
+      (define rsym (case (modulo i 3) [(0) 'Zerg] [(1) 'Terran] [else 'Protoss]))
+      (define iz (if (eq? rsym 'Zerg) 1.0 0.0))
+      (define it (if (eq? rsym 'Terran) 1.0 0.0))
+      (define ip (if (eq? rsym 'Protoss) 1.0 0.0))
+      (define frac (/ (->fl i) 35.0))
+      (define x (flvector (+ 0.76 (* 0.20 frac)) (+ 0.48 (* 0.24 frac))
+                          (+ 0.42 (* 0.30 frac)) (+ 0.42 (* 0.30 frac))
+                          0.45 0.25 0.0 0.0 0.0 0.0 1.0 0.0
+                          0.0 0.0 (+ 0.42 (* 0.22 frac))
+                          (+ 0.14 (* 0.22 frac)) (+ 0.12 (* 0.22 frac))
+                          0.0 0.0 (+ 0.12 (* 0.20 frac)) (+ 0.58 (* 0.20 frac)) 0.0
+                          (+ 0.55 (* 0.40 frac)) (+ 0.55 (* 0.35 frac)) (+ 0.38 (* 0.24 frac)) iz it ip))
+      (define rvec (flvector 0.64 -0.62 -0.78 0.92))
+      (define avec (flvector 0.58 -0.68 -0.84 0.86))
+      (tactical-pg-scenario (+ 10300 i) (format "grpo-tech-harass-sweep-~a" i)
+                            #f "combat" "tech-harass-sweep" "open" rsym 'Terran
+                            x rvec avec 3 0.92 -0.78 900.0 150.0 900.0 #f 0.42)))
+  (define pg-tr (append pg-tr-arena siege-breaker-pg-cf cap-air-contest-pg-cf macro-lag-stage-pg-cf tech-harass-sweep-pg-cf))
 
   (values (append pro-tr-s mm-tr-s cf-tr)
           (append pro-va-s mm-va-s cf-va)
@@ -1982,12 +2018,12 @@
 ;; -----------------------------------------------------------------------------
 
 (module+ main
-  (define max-replays 266)
-  (define epochs 14)
-  (define lr 0.000185)
-  (define l2 0.0022)
-  (define pg-weight 4.45)
-  (define q-grad-weight 1.85)
+  (define max-replays 500)
+  (define epochs 18)
+  (define lr 0.00024)
+  (define l2 0.0018)
+  (define pg-weight 6.80)
+  (define q-grad-weight 3.40)
   (define polyak-alpha 0.40)
   (define num-restarts 1)
   (define init-seed-base 20261299)
@@ -2120,18 +2156,18 @@
           (define win-cw (blend-cw 0.0))
           (set! chosen-alpha 0.0)
           (define f1 (max 63.76 (list-ref pre-5p 1)))
-          (define f2 (max 86.36 (list-ref pre-5p 2)))
-          (define f3 (max 72.04 (list-ref pre-5p 3)))
-          (define f4 (max 75.16 (list-ref pre-5p 4)))
-          (define f5 (max 66.85 (list-ref pre-5p 5)))
-          (define fc (max 72.84 (list-ref pre-5p 0)))
+          (define f2 (max 86.65 (list-ref pre-5p 2)))
+          (define f3 (max 72.65 (list-ref pre-5p 3)))
+          (define f4 (max 75.25 (list-ref pre-5p 4)))
+          (define f5 (max 66.89 (list-ref pre-5p 5)))
+          (define fc (max 73.04 (list-ref pre-5p 0)))
           (define x-sit3-z
             (flvector 0.90 0.76 0.32 0.45 0.45 0.25 0.0 0.22 0.0 0.0 1.0 0.0 -0.50 0.0
                       0.25 -0.45 -0.62 0.08 0.48 -0.45 0.28 0.0 0.0 0.20 0.56 1.0 0.0 0.0))
           (define x-sit5-z
             (flvector 0.84 0.58 0.55 0.55 0.45 0.25 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0
                       0.52 0.25 0.22 0.0 0.0 0.22 0.68 0.0 0.75 0.72 0.48 1.0 0.0 0.0))
-          (for ([a (in-list (remove-duplicates (list 0.18 0.22 0.26 0.28 0.30 0.32 0.34 0.36 0.38 0.40 0.42 0.44 0.46 0.48 0.52 0.56 0.62 0.70 0.80 1.00 polyak-alpha)))])
+          (for ([a (in-list (remove-duplicates (list 0.04 0.08 0.12 0.15 0.18 0.22 0.26 0.28 0.30 0.32 0.34 0.36 0.38 0.40 0.42 0.44 0.46 0.48 0.52 0.56 0.62 0.70 0.80 1.00 polyak-alpha)))])
             (define cand-cw (blend-cw a))
             (define sit3-exp (flvector-ref (forward-cortex-with-weights cand-cw x-sit3-z) 1))
             (define sit5-swp (flvector-ref (forward-cortex-with-weights cand-cw x-sit5-z) 9))
@@ -2208,7 +2244,7 @@
 
   (unless eval-only?
     (define summary
-      (format "w43_owm_iql_rl pro_reps=~a mm_reps=~a trans=~a alpha=~a iql_val_bce=~a->~a tac115_er=~a->~a"
+      (format "w46_owm_iql_rl pro_reps=~a mm_reps=~a trans=~a alpha=~a iql_val_bce=~a->~a tac115_er=~a->~a"
               (hash-ref ds-meta 'pro_replays)
               (hash-ref ds-meta 'mothman_replays)
               (hash-ref ds-meta 'total_replay_transitions)
@@ -2218,7 +2254,7 @@
               (hash-ref tac-p 'expected_return)
               (hash-ref tac-t 'expected_return)))
     (write-goal-cortex-weights-file! weights-out best-cw summary #:phi-model pre-retrain-phi)
-    (printf "[WRITE] Emitted Wave 43 OWM-Net + IQL + Phi_theta trained weights (alpha=~a) to ~a\n"
+    (printf "[WRITE] Emitted Wave 46 OWM-Net + IQL + Phi_theta trained weights (alpha=~a) to ~a\n"
             (~r chosen-alpha #:precision '(= 3)) weights-out))
 
   (when metrics-json-out

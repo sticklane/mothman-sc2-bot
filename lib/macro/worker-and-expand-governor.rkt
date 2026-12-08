@@ -2437,16 +2437,71 @@
              (max max-geysers-by-workers0
                   (quotient (max 0 (- workers 10)) SC2-IDEAL-WORKERS-PER-GEYSER)) ; physics: preserve >=10 mineral workers
              max-geysers-by-workers0)))
-  (define free-geyser-vents-on-ready-bases?
-    (< (+ occ-geyser-vents same-step-geysers) max-vents-on-active-bases))
+  (define-values (free-geyser-vents-on-ready-bases? free-vent-th-xy)
+    (let* ([ally-gs (and (frame-perception? fp) (frame-perception-ally-gas-bldgs fp))]
+           [has-spatial-gs?
+            (and (pair? dedup-ready-th-pts) (list? ally-gs)
+                 (or (null? ally-gs)
+                     (ormap (lambda (g) (and (hash? g) (real? (hash-ref g 'x #f)) (real? (hash-ref g 'y #f))))
+                            ally-gs)))]
+           [anch-g (macro-step-input-anchors-xy input)]
+           [neutral-gs (and (hash? anch-g)
+                            (or (hash-ref anch-g 'neutral-geysers #f)
+                                (hash-ref anch-g 'geysers #f)))])
+      (cond
+        [(and has-spatial-gs? (list? neutral-gs) (pair? neutral-gs))
+         (define free-pt
+           (for/or ([pt (in-list dedup-ready-th-pts)])
+             (define tx (car pt)) (define ty (cdr pt))
+             (and (for/or ([ng (in-list neutral-gs)] #:when (hash? ng))
+                    (define gx (hash-ref ng 'x #f)) (define gy (hash-ref ng 'y #f))
+                    (define vesp (exact->inexact (or (hash-ref ng 'vespene-contents #f) (hash-ref ng 'vespene 1500))))
+                    (and (real? gx) (real? gy) (> vesp 0.5) ; physics: > 0.5G non-depleted neutral geyser
+                         (<= (+ (sqr (- (exact->inexact gx) tx)) (sqr (- (exact->inexact gy) ty))) 156.25) ; physics: 12.5t^2 base geyser radius
+                         (not (for/or ([ag (in-list ally-gs)] #:when (and (hash? ag) (real? (hash-ref ag 'x #f)) (real? (hash-ref ag 'y #f))))
+                                (<= (+ (sqr (- (exact->inexact (hash-ref ag 'x)) (exact->inexact gx)))
+                                       (sqr (- (exact->inexact (hash-ref ag 'y)) (exact->inexact gy))))
+                                    6.25))))) ; physics: 2.5t^2 geyser occupancy match
+                  pt)))
+         (values (and free-pt (< same-step-geysers max-vents-on-active-bases)) free-pt)]
+        [has-spatial-gs?
+         (define-values (occ-on-rdy open-pt)
+           (for/fold ([occ 0] [pt-out #f]) ([pt (in-list dedup-ready-th-pts)])
+             (define tx (car pt)) (define ty (cdr pt))
+             (define near-cnt
+               (min SC2-GEYSERS-PER-BASE
+                    (count (lambda (g)
+                             (and (hash? g) (real? (hash-ref g 'x #f)) (real? (hash-ref g 'y #f))
+                                  (<= (+ (sqr (- (exact->inexact (hash-ref g 'x)) tx))
+                                         (sqr (- (exact->inexact (hash-ref g 'y)) ty)))
+                                      156.25))) ; physics: 12.5t^2 base geyser radius (excludes depleted vents at dead bases)
+                           ally-gs)))
+             (values (+ occ near-cnt) (if (and (not pt-out) (< near-cnt SC2-GEYSERS-PER-BASE)) pt pt-out))))
+         (values (< (+ occ-on-rdy same-step-geysers) max-vents-on-active-bases) open-pt)]
+        [else
+         (values (< (+ occ-geyser-vents same-step-geysers) max-vents-on-active-bases) #f)])))
   (define eff-active-t-geysers (+ active-t-geysers same-step-geysers))
   (define eff-pend-geysers (+ pend-geysers same-step-geysers))
+  (define gnode-we (lookup-sc2-tech-node geyser-sym))
+  (define geyser-min-cost-we (if gnode-we (sc2-tech-node-min-cost gnode-we) 75)) ; sc2-constant: 25M Zerg / 75M P&T geyser cost
+  (define emergency-zero-gas-we?
+    (and (= eff-active-t-geysers 0)
+         (>= workers 15) ; pro-data: >= 15 workers can spare 1 geyser without collapsing mineral defense
+         (< (macro-step-input-gas input) 150))) ; physics: < 150G depleted gas reserve requires T1-core recovery
+  (define low-gas-2nd-geyser-we?
+    (and (= eff-active-t-geysers 1)
+         (>= r-bases 2)
+         (>= workers 24) ; pro-data: >= 24 workers on >= 2 bases sustains 2nd geyser recovery under defend-rush
+         (< (macro-step-input-gas input) 150))) ; physics: < 150G reserve lowers defend-rush gate from 350M to geyser_min_cost+75
   (define posture-allows-geyser?
     (and (not (eq? posture 'defend-worker-rush))
          (or (not (eq? posture 'defend-rush))
+             emergency-zero-gas-we? ; physics: cost-exact T1-core emergency 0-gas recovery (reserves if avail-min < geyser_min_cost)
              (and (= eff-active-t-geysers 0)
-                  (>= workers 15) ; pro-data: >= 15 workers can spare 1 geyser without collapsing mineral defense
-                  (>= (resource-ledger-avail-min ledger) 150)) ; physics: >= 150M emergency 0-gas recovery on 1+ base
+                  (>= workers 15)
+                  (>= (resource-ledger-avail-min ledger) 150)) ; physics: >= 150M emergency 0-gas recovery when gas >= 150G
+             (and low-gas-2nd-geyser-we?
+                  (>= (resource-ledger-avail-min ledger) (+ geyser-min-cost-we 75))) ; physics: geyser_min_cost + 75M defend-rush gate
              (and (>= r-bases 2) ; pro-data: >= 2 bases midgame rush-hold replaces depleted/missing geysers
                   (>= (resource-ledger-avail-min ledger)
                       (if (= eff-active-t-geysers 0) 150 350)))))) ; physics: 150M emergency 0-gas replacement; 350M preserves Tank+Medivac liquidity
@@ -2456,15 +2511,17 @@
                       (or (not cheese-followup?) root-tech-ready-for-expand?)))
              (not gas-pull-active?)
              (not min-starved-surplus-gas?)
-             (not (and catchup-nat-urgent? (reservation-has-expand? ledger)))
+             (or (and emergency-zero-gas-we? (>= frame 5376)) ; pro-data: >= 4:00 0-gas blackout overrides expand reservation
+                 (not (and catchup-nat-urgent? (reservation-has-expand? ledger))))
              posture-allows-geyser?
              free-geyser-vents-on-ready-bases?
              (< eff-active-t-geysers max-geysers-by-workers)
              (< eff-pend-geysers 2)
              (or (< eff-active-t-geysers pro-geysers)
+                 emergency-zero-gas-we?
                  (and flow-wants-geyser? (< (macro-step-input-gas input) 300)))) ; physics: avoid extra geysers when floating >= 300G
-    (define gnode (lookup-sc2-tech-node geyser-sym))
-    (define g-tier (if (= active-t-geysers 0) 'T1-core 'T2-macro))
+    (define gnode (or gnode-we (lookup-sc2-tech-node geyser-sym)))
+    (define g-tier (if (or (= active-t-geysers 0) emergency-zero-gas-we?) 'T1-core 'T2-macro))
     (define greq
       (ledger-request geyser-sym
                       'worker-expand
@@ -2476,9 +2533,11 @@
                       'worker
                       0.0
                       1
-                      safe-geyser-th-xy
+                      (or safe-geyser-th-xy free-vent-th-xy)
                       'geyser-stoichiometry))
-    (ledger-try-commit! ledger greq))
+    (unless (ledger-try-commit! ledger greq)
+      (when emergency-zero-gas-we?
+        (ledger-reserve! ledger greq))))
 
   (worker-expand-plan
    posture

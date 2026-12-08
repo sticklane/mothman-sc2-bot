@@ -758,7 +758,95 @@
      (define far-hatch (hash 'id 750521 'type 'hatchery 'x 40.0 'y 90.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
      (check-equal? (map spell-directive-ability
                         (plan-zerg-spellcaster-micro (list vip-165) '() #:ally-buildings (list far-hatch) #:current-frame 5000))
-                   '(viper-consume) "Peacetime Viper <185e must Consume friendly Hatchery within 64t"))))
+                   '(viper-consume) "Peacetime Viper <185e must Consume friendly Hatchery within 64t"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 13. Wave 46 Lane 2: Velocity-Led Ravager Bile + Ling Ignore, Oracle 16t/45s
+   ;;     Stasis Cap, Raven 14t AAM Proximity, & On-Screen 13.5t GuardianShield
+   ;; --------------------------------------------------------------------------
+   (test-case "Wave 46 Lane 2 (1): W46-OPEN-5a/O8c Velocity-led Ravager Bile with expendable Lings & multi-Ravager stagger"
+     (define rav-a (mk-unit 'ravager 50.0 50.0 #:id 760101))
+     (define rav-b (mk-unit 'ravager 50.0 51.0 #:id 760102))
+     (define lings-wrap (list (mk-unit 'zergling 56.5 50.0 #:id 760111)
+                              (mk-unit 'zergling 57.2 50.3 #:id 760112)
+                              (mk-unit 'zergling 57.0 49.7 #:id 760113)))
+     ;; Fast moving Stalker (vx=4.0 > 1.5 t/s) wrapped by 3 expendable allied Zerglings:
+     ;; must NOT be vetoed by Lings and must lead impact by min(1.0, 0.25*4.0) = 1.0t!
+     (define e-stalk-fast (hash 'id 760121 'type 'stalker 'x 57.0 'y 50.0 'vx 4.0 'vy 0.0
+                                'hp 80.0 'max-hp 80.0 'shields 80.0 'max-shields 80.0))
+     (define d-stalk (plan-zerg-spellcaster-micro (cons rav-a lings-wrap) (list e-stalk-fast) #:current-frame 6000))
+     (check-equal? (map spell-directive-ability d-stalk) '(corrosive-bile)
+                   "Moving Stalker wrapped by expendable Zerglings must trigger velocity-led CorrosiveBile")
+     (check-true (> (spell-directive-target-x (first d-stalk)) 57.5)
+                 "Velocity-led CorrosiveBile must lead moving Stalker forward along vx")
+     ;; 2 moving Marines (vx=3.15 > 1.5 t/s, 1.0t apart <= 1.8t neighbor) wrapped by Lings:
+     ;; 2 Ravagers stagger 2 Biles cleanly in one step!
+     (define e-mars-fast (list (hash 'id 760131 'type 'marine 'x 56.5 'y 50.0 'vx 3.15 'vy 0.0 'hp 45.0 'max-hp 45.0)
+                               (hash 'id 760132 'type 'marine 'x 56.5 'y 51.0 'vx 3.15 'vy 0.0 'hp 45.0 'max-hp 45.0)))
+     (define d-mar2 (plan-zerg-spellcaster-micro (append (list rav-a rav-b) lings-wrap) e-mars-fast #:current-frame 6000))
+     (check-equal? (length (filter (lambda (d) (eq? (spell-directive-ability d) 'corrosive-bile)) d-mar2)) 2
+                   "2 Ravagers must stagger 2 velocity-led Biles onto moving Marines wrapped by expendable Lings"))
+
+   (test-case "Wave 46 Lane 2 (2): W46-OPEN-5e Oracle 16t/45s Stasis cap + O8d Raven 14t AAM + O8e 13.5t Sentry GS"
+     ;; (a) Oracle Stasis Ward: <=1 live trap in 16.0t, >=1008f (45s) global cd across Oracles, >=50e reserve
+     (define cl-st (make-spell-claims))
+     (define nex-st (list (mk-bldg 'nexus 32.0 32.0 #:id 760201) (mk-bldg 'nexus 58.0 32.0 #:id 760202)))
+     (define ora-1-80 (mk-unit 'oracle 60.0 32.0 #:id 760211 #:energy 80.0 #:flying? #t))
+     (define ora-1-110 (mk-unit 'oracle 60.0 32.0 #:id 760211 #:energy 110.0 #:flying? #t))
+     (define ora-2-110 (mk-unit 'oracle 95.0 95.0 #:id 760212 #:energy 110.0 #:flying? #t))
+     (define trap-12t (hash 'id 760219 'type 'oracle-stasis-trap 'x 72.0 'y 32.0 'hp 30.0 'max-hp 30.0))
+     ;; 80e non-emergency Oracle skips Stasis to reserve >=50e for Revelation/PulsarBeam
+     (check-equal? (plan-protoss-spellcaster-micro (list ora-1-80) '()
+                                                   #:claims (make-spell-claims) #:current-frame 5000
+                                                   #:ally-buildings nex-st #:choke-points '((63.0 . 32.0))
+                                                   #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0)
+                   '() "80e Oracle must reserve >=50e for Revelation/PulsarBeam and skip non-emergency Stasis")
+     ;; Live OracleStasisTrap within 16.0t blocks new Stasis Ward even at 110e
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'stasis-ward))
+                         (plan-protoss-spellcaster-micro (list ora-1-110 trap-12t) '()
+                                                         #:claims (make-spell-claims) #:current-frame 5000
+                                                         #:ally-buildings nex-st #:choke-points '((63.0 . 32.0))
+                                                         #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0))
+                  "Live OracleStasisTrap within 16.0t must block duplicate regional Stasis Ward")
+     ;; Oracle #1 casts at f=5000 -> Oracle #2 globally blocked at f=5500 (<1008f), allowed at f=6010 (>=1008f)
+     (define d-st1 (plan-protoss-spellcaster-micro (list ora-1-110) '()
+                                                   #:claims cl-st #:current-frame 5000
+                                                   #:ally-buildings nex-st #:choke-points '((63.0 . 32.0))
+                                                   #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0))
+     (check-equal? (map spell-directive-ability d-st1) '(stasis-ward))
+     (define d-st2-early (plan-protoss-spellcaster-micro (list ora-2-110) '()
+                                                         #:claims cl-st #:current-frame 5500
+                                                         #:ally-buildings nex-st #:choke-points '((97.0 . 95.0))
+                                                         #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0))
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'stasis-ward)) d-st2-early)
+                  "Global 45s (1008f) Stasis Ward cooldown must block Oracle #2 at +500f")
+     (define d-st2-ready (plan-protoss-spellcaster-micro (list ora-2-110) '()
+                                                         #:claims cl-st #:current-frame 6010
+                                                         #:ally-buildings nex-st #:choke-points '((97.0 . 95.0))
+                                                         #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0))
+     (check-equal? (map spell-directive-ability d-st2-ready) '(stasis-ward)
+                   "Oracle #2 may cast Stasis Ward once >=1008f global cooldown elapses")
+     ;; (b) O8d Raven AAM ally-proximity 14.0t (4 Marines at 13.2t from Tempest -> casts AAM!)
+     (define rav-aam (mk-unit 'raven 85.0 80.0 #:id 760301 #:energy 100.0 #:flying? #t))
+     (define ally-4-13t (for/list ([i (in-range 4)]) (mk-unit 'stalker 80.8 (+ 79.0 (* 0.5 i)) #:id (+ 760311 i))))
+     (define e-temps-2 (list (mk-unit 'tempest 94.0 80.0 #:id 760321 #:flying? #t)
+                             (mk-unit 'tempest 94.5 81.0 #:id 760322 #:flying? #t)))
+     (define d-aam (plan-terran-spellcaster-micro (cons rav-aam ally-4-13t) e-temps-2
+                                                  #:interference-matrix-researched? #f #:current-frame 7000))
+     (check-equal? (map spell-directive-ability d-aam) '(anti-armor-missile)
+                   "Raven must cast AAM when >=4 allied attackers sit within 14.0t (13.2t) of enemy Tempests")
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'anti-armor-missile))
+                         (plan-terran-spellcaster-micro (list rav-aam) e-temps-2
+                                                        #:interference-matrix-researched? #f #:current-frame 7000))
+                  "Solo Raven with 0 allied attackers in 14.0t must NOT cast AAM")
+     ;; (c) O8e On-screen Sentry pre-impact GuardianShield at 13.0t (<=13.5t) vs Tempest
+     (define sen-lr (mk-unit 'sentry 50.0 50.0 #:id 760401 #:energy 80.0))
+     (define ally-lr (mk-unit 'stalker 52.0 50.0 #:id 760402))
+     (define e-temp-13 (mk-unit 'tempest 63.0 50.0 #:id 760411 #:flying? #t))
+     (check-equal? (map spell-directive-ability
+                        (plan-protoss-spellcaster-micro (list sen-lr ally-lr) (list e-temp-13) #:current-frame 7000))
+                   '(guardian-shield)
+                   "Sentry must pop pre-impact GuardianShield at 13.0t (<=13.5t) against long-range Tempest"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

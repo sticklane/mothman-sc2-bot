@@ -5923,6 +5923,10 @@
           (hash-remove! l2s 'v2-prev-prong-b-nonempty?)
           (hash-remove! l2s 'v2-prev-cg0-owner)
           (hash-remove! l2s 'v2-last-recon-cast-frame)
+          (hash-remove! l2s 'v2-last-recon-enemy-sig)
+          (hash-remove! l2s 'v2-inflight-morph-ttl-ht)
+          (hash-remove! l2s 'v2-inflight-morph-prev-cnt-ht)
+          (hash-remove! l2s 'v2-last-ring-scan-xy)
           (hash-remove! l2s 'v2-last-nexus-recall-loop)
           (hash-remove! l2s 'v2-active-recall-stun-until-by-tag)
           (hash-remove! l2s 'v2-watchtower-scouts-ht)
@@ -6116,7 +6120,9 @@
   (define pending-scan-pre-push? #f)
   (define pending-nuke-alert-scan? #f)
   (define pending-creep-edge-scan? #f)
+  (define pending-ring-scan-xy #f)
   (define pending-zerg-egg-binds '())
+  (define pending-inflight-morphs '())
   (define pending-energy-recharge-actor #f)
   (define pending-offscreen-expand-hold #f)
   (define pending-offscreen-build-hold #f)
@@ -7462,6 +7468,50 @@
     (for ([b (in-list non-tumor-ally-bldgs)] #:when (and (hash? b) (bldg-ready? b)))
       (for ([aid (in-list (extract-record-order-aids b))])
         (record-train-aid! aid)))
+
+    ;; O6: Multi-step 32f (1.43s) in-flight morph TTL reservation for Zerg unit morphs
+    ;; (overseer, brood-lord, lurker, ravager) so consecutive steps never stack duplicate
+    ;; off-screen morph orders before the OverlordCocoon/Cocoon materializes in `ally-units`.
+    (define inflight-morph-ttl-ht
+      (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-ttl-ht (lambda () (make-hasheq))))
+    (define inflight-morph-prev-cnt-ht
+      (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-prev-cnt-ht (lambda () (make-hasheq))))
+    (define ally-unit-raw-sym-by-tag
+      (for/hasheqv ([u (in-list ally-units)] #:when (hash? u))
+        (values (hash-ref u 'id 0) (unit-type-sym u))))
+    (for ([mp (in-list '((overseer . overlord)
+                         (brood-lord . corruptor)
+                         (lurker . hydralisk)
+                         (ravager . roach)))])
+      (define msym (car mp))
+      (define psym (cdr mp))
+      (define cur-live-cnt (hash-ref unit-cnt-ht msym 0))
+      (define prev-live-cnt (hash-ref inflight-morph-prev-cnt-ht msym cur-live-cnt))
+      (define delta-new (max 0 (- cur-live-cnt prev-live-cnt)))
+      (hash-set! inflight-morph-prev-cnt-ht msym cur-live-cnt)
+      (define raw-entries (hash-ref inflight-morph-ttl-ht msym '()))
+      (when (pair? raw-entries)
+        (define n-xform 0)
+        (define kept-rev '())
+        (for ([ent (in-list raw-entries)] #:when (pair? ent))
+          (define ptag (car ent))
+          (define exp-f (cdr ent))
+          (define cur-rsym (hash-ref ally-unit-raw-sym-by-tag ptag #f))
+          (cond
+            [(or (> frame exp-f) (< frame (- exp-f 32))) (void)] ; physics: 32f TTL expired or rewind
+            [(not cur-rsym) (void)] ; physics: parent unit died/missing
+            [(eq? (fast-canonical-unit-sym cur-rsym) psym)
+             (set! kept-rev (cons ent kept-rev))]
+            [else
+             (set! n-xform (add1 n-xform))])) ; physics: parent tag transformed into cocoon/target
+        (define kept0 (reverse kept-rev))
+        (define extra-drop (max 0 (- delta-new n-xform)))
+        (define kept (if (> extra-drop 0) (drop kept0 (min extra-drop (length kept0))) kept0))
+        (if (pair? kept)
+            (begin
+              (hash-set! inflight-morph-ttl-ht msym kept)
+              (inc-ht! unit-cnt-ht msym (length kept)))
+            (hash-remove! inflight-morph-ttl-ht msym))))
 
     ;; Prefer Larva on-screen or within 7.5t of a bound CG 4 Hatchery/Lair/Hive first,
     ;; then closest to Main Base.
@@ -9741,7 +9791,21 @@
                      (memq (fast-canonical-structure-sym (unit-type-sym b))
                            '(command-center orbital-command planetary-fortress)))
                 1 0)))
-        (when (and (not any-flying-th?) (>= grounded-th-cnt 3)) ; physics: >=1 depleted + >=2 other friendly TownHalls alive
+        (define total-remaining-minerals-across-all-owned-ths
+          (for/sum ([b (in-list ally-bldgs)]
+                    #:when (and (hash? b)
+                                (not (eq? (hash-ref b 'in-transit? #f) #t))
+                                (not (eq? (hash-ref b 'flying? #f) #t))
+                                (not (eq? (hash-ref b 'is-flying #f) #t))
+                                (memq (fast-canonical-structure-sym (unit-type-sym b))
+                                      '(command-center orbital-command planetary-fortress))))
+            (pad-minerals-11t (exact->inexact (hash-ref b 'x base-x))
+                              (exact->inexact (hash-ref b 'y base-y)))))
+        (when (and (not any-flying-th?)
+                   (or (>= grounded-th-cnt 3) ; physics: >=1 depleted + >=2 other friendly TownHalls alive
+                       (and (>= grounded-th-cnt 1) ; physics: last surviving mined-out CC/Orbital floats to fresh minerals
+                            (= total-remaining-minerals-across-all-owned-ths 0)
+                            (not (fp-enemy-near-th-26? step-fp)))))
           (define dead-cc
             (findf (lambda (b)
                      (and (hash? b)
@@ -10390,6 +10454,11 @@
                      (map (lambda (u) (hash-ref u 'id 0)) admissible-chosen) ; physics: 0 null tag
                      #:target-xy (cons (exact->inexact (hash-ref u0 'x base-x))
                                        (exact->inexact (hash-ref u0 'y base-y))))))
+             (when (and (memq sym '(overseer brood-lord lurker ravager)) (pair? icmds-adm))
+               (define mab-id (fp2:intent-cmd-ability-id (car icmds-adm)))
+               (set! pending-inflight-morphs
+                     (cons (vector sym mab-id (map (lambda (u) (hash-ref u 'id 0)) admissible-chosen))
+                           pending-inflight-morphs)))
              (set! macro-intents (append (reverse icmds-adm) macro-intents)))
            (define unbound-for-glance
              (if (= per-out 1)
@@ -10403,6 +10472,11 @@
                 (map (lambda (u) (hash-ref u 'id 0)) offscreen-unbound-chosen) ; physics: 0 null tag
                 #:target-xy (cons (exact->inexact (hash-ref u1 'x base-x))
                                   (exact->inexact (hash-ref u1 'y base-y)))))
+             (when (and (memq sym '(overseer brood-lord lurker ravager)) (pair? icmds-off))
+               (define mab-id (fp2:intent-cmd-ability-id (car icmds-off)))
+               (set! pending-inflight-morphs
+                     (cons (vector sym mab-id (map (lambda (u) (hash-ref u 'id 0)) offscreen-unbound-chosen))
+                           pending-inflight-morphs)))
              (set! macro-intents (append (reverse icmds-off) macro-intents)))
            (when (and (pair? unbound-for-glance)
                       (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'unit-morph-glance))
@@ -10924,6 +10998,50 @@
                                  #:when (and (hash? b) (bldg-ready? b)
                                              (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)))
              (flmax me (exact->inexact (hash-ref b 'energy 0.0)))))
+         (define ready-oc-cnt
+           (for/sum ([b (in-list ally-bldgs)]
+                     #:when (and (hash? b) (bldg-ready? b)
+                                 (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)))
+             1))
+         (define owm-sum-scan (and b-owm (opponent-world-model-last-summary b-owm)))
+         (define confirmed-e-bases-scan
+           (max (length known-enemy-th-pts)
+                (if owm-sum-scan (opponent-world-summary-confirmed-bases owm-sum-scan) 0)
+                (safe-nonneg-int (hash-ref obs 'enemy-confirmed-bases 0) 0)))
+         (define stale-ring-scan-xy
+           (and (>= ready-oc-cnt 2) ; physics: >=2 active Orbitals before spending energy on expansion-ring scans
+                (<= confirmed-e-bases-scan 1) ; physics: OWM stuck at <=1 confirmed enemy base
+                (>= frame 7392) ; pro-data: >=5:30 (7392f) enemy expansion ring discovery horizon
+                best-oc-100 ; physics: max-oc-en >= 100.0 preserves 50e MULE/emergency scan
+                (>= (- frame eff-prev-scan-f) 1008) ; pro-data: 45.0s periodic expansion-ring scan cadence
+                (let* ([last-rxy (hash-ref scan-scratch 'v2-last-ring-scan-xy #f)]
+                       [cand0 (and b-owm
+                                   (owm-next-stale-ring-pad b-owm frame
+                                                            #:own-base-pts own-ready-th-pts
+                                                            #:min-stale-frames 1344))]
+                       [cand1 (and owm-sum-scan
+                                   (opponent-world-summary-urgent-scout-pad owm-sum-scan))]
+                       [non-main-pad? (lambda (pt)
+                                        (and (pair? pt) (real? (car pt)) (real? (cdr pt))
+                                             (> (fast-dist2d (car pt) (cdr pt) enemy-x enemy-y) 6.0)
+                                             (not (ormap (lambda (ob)
+                                                           (<= (fast-dist2d (car pt) (cdr pt) (car ob) (cdr ob)) 10.0))
+                                                         own-ready-th-pts))))]
+                       [fallback-pad
+                        (let ([cands
+                               (filter non-main-pad?
+                                       (for/list ([ep (in-list expansion-pads)] #:when (and (pair? ep) (real? (car ep)) (real? (cdr ep))))
+                                         ep))])
+                          (define fresh-cands
+                            (if (and (pair? last-rxy) (> (length cands) 1))
+                                (filter (lambda (pt) (> (fast-dist2d (car pt) (cdr pt) (car last-rxy) (cdr last-rxy)) 4.0)) cands)
+                                cands))
+                          (and (pair? fresh-cands)
+                               (argmin (lambda (pt) (fast-dist2d (car pt) (cdr pt) enemy-x enemy-y)) fresh-cands)))])
+                  (cond
+                    [(non-main-pad? cand0) cand0]
+                    [(non-main-pad? cand1) cand1]
+                    [else fallback-pad]))))
          (define tvz-creep-edge-xy
            (and (eq? enemy-race 'Zerg)
                 best-oc-100
@@ -11006,6 +11124,11 @@
                                              (car tvz-creep-edge-xy)
                                              (cdr tvz-creep-edge-xy)
                                              'tvz-creep-edge-scan)]
+             [(and stale-ring-scan-xy best-oc-100)
+              (terran-scanner-sweep-decision (hash-ref best-oc-100 'id 0)
+                                             (car stale-ring-scan-xy)
+                                             (cdr stale-ring-scan-xy)
+                                             'owm-stale-ring-scan)]
              [(and (>= frame 4816) ; pro-data: >=3:35 (4816f) midgame enemy tech scan window
                    (>= (- frame eff-prev-scan-f)
                        (if (and (< frame 9408) (< max-oc-en 125.0)) 1680 1008)) ; pro-data: 75s (<7:00 low-energy) vs 45s stale-tech scan cadence
@@ -11025,10 +11148,13 @@
          (define is-creep-edge-scan?
            (and (terran-scanner-sweep-decision? scan-dec)
                 (eq? (terran-scanner-sweep-decision-reason scan-dec) 'tvz-creep-edge-scan)))
+         (define is-stale-ring-scan?
+           (and (terran-scanner-sweep-decision? scan-dec)
+                (eq? (terran-scanner-sweep-decision-reason scan-dec) 'owm-stale-ring-scan)))
          (define is-stale-tech-scan?
            (and (terran-scanner-sweep-decision? scan-dec)
                 (memq (terran-scanner-sweep-decision-reason scan-dec)
-                      '(owm-stale-tech-scan owm-entropy-tech-scan))
+                      '(owm-stale-tech-scan owm-entropy-tech-scan owm-stale-ring-scan))
                 #t))
          (define is-nuke-alert-scan?
            (and (terran-scanner-sweep-decision? scan-dec)
@@ -11288,6 +11414,9 @@
              (set! pending-scan-pre-push? scan-pre-push?)
              (set! pending-nuke-alert-scan? is-nuke-alert-scan?)
              (set! pending-creep-edge-scan? is-creep-edge-scan?)
+             (set! pending-ring-scan-xy (and is-stale-ring-scan? (cons scan-tx scan-ty)))
+             ;; FP-8a: audit-human-fairplay.rkt & classify-ability-locality require viewport for 399 (SCANNER_SWEEP),
+             ;; so always keep the 'enemy-scan camera bid for off-screen scans.
              (unless (or scan-on-cam?
                          (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'enemy-scan))
                                 macro-cam-bids))
@@ -11804,21 +11933,52 @@
     ;;     `hp+shields < 55%`, or `frame > 2128`.
     (define m-posture (m2:macro-step-output-posture m-out))
     ;; Periodic peacetime recon summon (`every 1456f / 65s` after `3:30` when enemy tech/bases are stale):
-    ;; On-screen >=75e Sentry casts `hallucination-oracle (2114)` (or >=50e Overseer casts `spawn-changeling (181)`)
-    ;; so `'recon-scout` (`CG 9`) continuously sweeps enemy expansions and hidden tech.
+    ;; O7d: For Protoss `hallucination-oracle (2114)`, enforce energy/econ gate
+    ;; (`>=125e` reserving 75e for Guardian Shield OR `>=2` Sentries, AND `>=2` ready bases OR active gas rate > 0)
+    ;; and back off cadence to 180s (`4032f`) when enemy structure/army state is unchanged since prior hallucination.
+    (define recon-enemy-sig
+      (let ([owm-s (and b-owm (opponent-world-model-last-summary b-owm))])
+        (list (if owm-s (opponent-world-summary-confirmed-bases owm-s) 0)
+              (if owm-s (opponent-world-summary-known-army-supply owm-s) 0)
+              (if owm-s (opponent-world-summary-known-bldg-counts owm-s) #hasheq())
+              (if owm-s (opponent-world-summary-known-unit-counts owm-s) #hasheq())
+              (length known-enemy-th-pts)
+              (length enemy-bldgs)
+              (fp-enemy-visible-army-val step-fp))))
+    (define recon-cadence-f
+      (if (and (eq? race 'Protoss)
+               (let ([prev-sig (hash-ref (rt-l2-scratch rt) 'v2-last-recon-enemy-sig #f)])
+                 (and prev-sig (equal? prev-sig recon-enemy-sig))))
+          4032 ; pro-data: 180.0s (4032f) backoff when prior hallucination saw no enemy structure/army change
+          1456)) ; pro-data: 65.0s (1456f) standard peacetime recon summon cadence
+    (define protoss-recon-econ-ok?
+      (or (not (eq? race 'Protoss))
+          (let ([ready-bases (length own-ready-th-pts)]
+                [active-gas-rate
+                 (let ([exp-gr (or (hash-ref obs 'gas-income-rate #f)
+                                   (hash-ref obs 'collection-rate-vespene #f))])
+                   (if (real? exp-gr)
+                       (exact->inexact exp-gr)
+                       (* 54.0 (exact->inexact gas-harvesters))))]) ; physics: ~54 gas/min per LotV gas harvester
+            (or (>= ready-bases 2) (> active-gas-rate 0.0))))) ; physics: require >=2 bases or active gas income
     (when (and (>= frame 4704) ; pro-data: >=4704f (3:30) midgame recon window
                (memq race '(Protoss Zerg))
+               protoss-recon-econ-ok?
                (fp2:attention-feedback-fixation-ready? fb-pre)
                (not (memq m-posture '(defend-worker-rush defend-rush)))
                (not (fp-enemy-near-th-26? step-fp))
                (let ([last-rf (hash-ref (rt-l2-scratch rt) 'v2-last-recon-cast-frame -9999)])
-                 (>= (- frame (if (< frame last-rf) -9999 last-rf)) 1456)) ; pro-data: 1456f (65.0s) recon summon cadence
+                 (>= (- frame (if (< frame last-rf) -9999 last-rf)) recon-cadence-f))
                (or (not b-owm)
                    (not (owm-scouted-enemy-main? b-owm))
                    (>= (owm-stale-ring-pad-count b-owm frame #:own-base-pts own-ready-th-pts #:min-stale-frames 1008) 1) ; pro-data: >=45.0s stale enemy pad
                    (>= (owm-tech-posterior-entropy b-owm) 0.50))) ; pro-data: >=0.50 unresolved enemy tech entropy
       (define recon-ab-id (if (eq? race 'Protoss) 2114 181)) ; physics: 2114 HALLUCINATION_ORACLE, 181 SPAWN_CHANGELING
-      (define min-en (if (eq? race 'Protoss) 75.0 50.0)) ; physics: 75e Hallucination / 50e Changeling cost
+      (define sentry-cnt
+        (if (eq? race 'Protoss)
+            (count (lambda (u) (and (hash? u) (eq? (fast-canonical-unit-sym (unit-type-sym u)) 'sentry))) ally-units)
+            0))
+      (define min-en (if (eq? race 'Protoss) (if (>= sentry-cnt 2) 75.0 125.0) 50.0)) ; physics: >=125e (reserving 75e GS) or >=2 Sentries / 50e Changeling
       (define recon-caster
         (findf (lambda (u)
                  (define uid (and (hash? u) (hash-ref u 'id 0)))
@@ -11841,7 +12001,7 @@
                ally-units))
       (when recon-caster
         (define rcid (hash-ref recon-caster 'id 0)) ; physics: 0 null tag
-        (set! pending-recon-cast (cons rcid recon-ab-id))
+        (set! pending-recon-cast (vector rcid recon-ab-id recon-enemy-sig))
         (set-add! step-morphing-unit-tags rcid)
         (set! macro-intents
               (cons (fp2:make-intent-cmd
@@ -12136,14 +12296,15 @@
                           (>= (- frame eff-att-f) 48))) ; governor-param: 48f off-screen rally attempt debounce
              (unless onscreen-stage?
                (hash-set! (rt-l2-scratch rt) 'v2-last-prod-rally-attempt-frame frame))
-             (set! pending-prod-rally (vector due-bids sx sy))
+             (define rally-ab-id (if (eq? race 'Zerg) 211 3673)) ; physics: 211 RALLY_HATCHERY_UNITS vs 3673 RALLY_UNITS
+             (set! pending-prod-rally (vector due-bids sx sy rally-ab-id))
              (set! macro-intents
                    (cons (fp2:make-intent-cmd
                           #:source 'macro-rally
                           #:priority 2 ; governor-param: P2 staging rally sync outranks idle base-tour
                           #:squad-or-group-id (per-base-macro-id-at sx sy)
                           #:unit-tags due-bids
-                          #:ability-id 3673 ; physics: AbilityId.RALLY_UNITS = 3673
+                          #:ability-id rally-ab-id
                           #:target-kind 'point
                           #:target-x sx
                           #:target-y sy)
@@ -12371,9 +12532,10 @@
                   (or (not (real? rz))
                       (not (real? thz))
                       (< (abs (- (exact->inexact rz) (exact->inexact thz))) 0.45))))))) ; physics: <0.45t same cliff plateau
+  (define pre-combat-wr-leash-r (if (eq? race 'Zerg) 13.5 11.5)) ; physics: 13.5t same-plateau leash covers 8.5..12.0t open-side Zerg kite loop
   (define (within-def-worker-leash? rec)
     (if pre-combat-worker-rush?
-        (worker-within-th-plateau-leash? rec 11.5) ; physics: <=11.5t same-plateau worker-rush leash inside 16t viewport
+        (worker-within-th-plateau-leash? rec pre-combat-wr-leash-r) ; physics: same-plateau worker-rush leash inside viewport
         (<= (min-dist-to-own-th (exact->inexact (hash-ref rec 'x base-x))
                                 (exact->inexact (hash-ref rec 'y base-y)))
             22.0))) ; physics: <=22.0t post-combat TownHall chase leash
@@ -12462,12 +12624,37 @@
     (if (and (eq? race 'Zerg) active-worker-rush-hold?)
         (count (lambda (w)
                  (and (def-worker-base-eligible? w)
-                      (worker-within-th-plateau-leash? w 11.5))) ; physics: <=11.5t same-plateau Drone count
+                      (worker-within-th-plateau-leash? w pre-combat-wr-leash-r))) ; physics: same-plateau Drone count
                workers)
         0)) ; physics: 0 outside Zerg worker rush
   (define n-rushers-pre
     (max (length eff-in-base-enemies)
          (if (and active-worker-rush-hold? (pair? eff-in-base-enemies)) enemy-w-cnt-15t 0))) ; physics: 0 floor
+  (define main-min-mps-pre
+    (filter (lambda (mp)
+              (and (hash? mp)
+                   (<= (fast-dist2d base-x base-y
+                                    (exact->inexact (hash-ref mp 'x 9999.0))
+                                    (exact->inexact (hash-ref mp 'y 9999.0)))
+                       12.0))) ; physics: <=12.0t Main base mineral patches
+            step-mps))
+  (define-values (main-min-cx main-min-cy)
+    (if (pair? main-min-mps-pre)
+        (let ([nm (exact->inexact (length main-min-mps-pre))])
+          (values (/ (for/sum ([mp (in-list main-min-mps-pre)]) (exact->inexact (hash-ref mp 'x base-x))) nm)
+                  (/ (for/sum ([mp (in-list main-min-mps-pre)]) (exact->inexact (hash-ref mp 'y base-y))) nm)))
+        (values base-x base-y)))
+  (define enemy-w-in-minerals-6.5t
+    (if (eq? race 'Zerg)
+        (count (lambda (e)
+                 (and (hash? e)
+                      (memq (fast-canonical-unit-sym (unit-type-sym e)) '(probe scv drone))
+                      (<= (fast-dist2d main-min-cx main-min-cy
+                                       (exact->inexact (hash-ref e 'x 9999.0))
+                                       (exact->inexact (hash-ref e 'y 9999.0)))
+                          6.5))) ; physics: <=6.5t hostile worker intrusion into Main mineral pocket
+               enemy-units)
+        0)) ; physics: 0 outside Zerg
   (define zerg-prepool-kite-preserve?
     (and (eq? race 'Zerg)
          pre-combat-worker-rush?
@@ -12476,11 +12663,18 @@
          (not zerg-vital-bldg-below-55?)
          (< (- n-plateau-drones-pre n-rushers-pre) 4))) ; governor-param: kite immediately upon worker-rush unless Drones outnumber rushers by >=4
   (define cur-mins-def (safe-nonneg-int (hash-ref obs 'minerals 0) 0)) ; physics: 0M floor
+  (define zerg-prepool-all-evac?
+    (and zerg-prepool-kite-preserve?
+         zerg-has-pool?
+         (or (>= cur-mins-def 100) ; sc2-constant: 100M funds 4 Zerglings on Pool completion
+             (>= enemy-w-in-minerals-6.5t 4)))) ; physics: >=4 enemy workers inside <=6.5t of Main mineral centroid
   (define zerg-min-keep-target
     (cond
       [(not (eq? race 'Zerg)) 0] ; physics: 0 Zerg pool reserve on Terran/Protoss
       [zerg-prepool-kite-preserve?
-       5] ; pro-data: keep >=5 unthreatened miners harvesting toward Pool + 150M 6-Zergling pop while kiting pre-Pool
+       (if zerg-prepool-all-evac?
+           0 ; physics: 0 stationary miners once Pool is down & funded or mineral pocket is invaded
+           5)] ; pro-data: keep >=5 unthreatened miners harvesting toward Pool + 100M 4-Ling fund while kiting pre-Pool
       [(and zerg-pool-ready?
             active-worker-rush-hold?
             (< zerg-live-lings 4) ; physics: <4 live Zerglings (wait for 4..6 Ling synchronized surround)
@@ -12512,13 +12706,13 @@
          (filter (lambda (w)
                    (and (def-worker-base-eligible? w)
                         (or (not pre-combat-worker-rush?)
-                            (worker-within-th-plateau-leash? w 11.5)))) ; physics: count only <=11.5t same-plateau miners toward keep-miners
+                            (worker-within-th-plateau-leash? w pre-combat-wr-leash-r)))) ; physics: same-plateau miners
                  workers))
        (define n-avail (length elig-ws))
        (define n-rushers (max (length eff-in-base-enemies) (if (and active-worker-rush-hold? (pair? eff-in-base-enemies)) enemy-w-cnt-15t 0)))
        (define zerg-min-keep (min n-avail zerg-min-keep-target))
        (define keep-miners
-         (max zerg-min-keep (if (>= n-rushers 8) 0 (min 6 n-avail)))) ; physics: keep >=6 miners unless >=8-unit all-in
+         (max zerg-min-keep (if (or zerg-prepool-all-evac? (>= n-rushers 8)) 0 (min 6 n-avail)))) ; physics: 0 miners on all-evac or >=8-unit all-in
        (define max-pull-avail (max 0 (- n-avail keep-miners))) ; physics: >=0 pullable workers preserving keep-miners
        (define healthy-prev-cnt
          (if active-worker-rush-hold?
@@ -12541,13 +12735,17 @@
        (define raw-pull-n
          (if lone-worker-harass-only?
              (if (> n-avail 4) 1 0) ; governor-param: hard cap 1 sticky worker vs lone harassing/proxy worker
-             (min max-pull-avail
-                  (max healthy-prev-cnt
-                       (min max-pull-avail
-                            (min 12 (+ n-rushers 2))))))) ; governor-param: match rushers +2 up to 12 workers
+             (if zerg-prepool-all-evac?
+                 max-pull-avail ; physics: pull all surviving Drones into open-side kite once Pool is down & funded/invaded
+                 (min max-pull-avail
+                      (max healthy-prev-cnt
+                           (min max-pull-avail
+                                (min 12 (+ n-rushers 2)))))))) ; governor-param: match rushers +2 up to 12 workers
        (define pull-n
          (if zerg-prepool-kite-preserve?
-             (if (< max-pull-avail 4) 0 (min max-pull-avail (max 4 raw-pull-n))) ; pro-data: >=4-unit batched kite cohort while keeping >=5 miners
+             (if zerg-prepool-all-evac?
+                 max-pull-avail ; physics: evacuate every surviving Drone so kiting never halts when <=5 Drones remain
+                 (if (< max-pull-avail 4) 0 (min max-pull-avail (max 4 raw-pull-n)))) ; pro-data: >=4-unit batched kite cohort while keeping >=5 miners
              raw-pull-n))
        (define ordered-prev-sticky
          (if (> zerg-min-keep 0)
@@ -12579,7 +12777,7 @@
                      (filter (lambda (w)
                                (and (not (set-member? sticky-set (hash-ref w 'id 0)))
                                     (if pre-combat-worker-rush?
-                                        (worker-within-th-plateau-leash? w 11.5) ; physics: <=11.5t same-plateau pool
+                                        (worker-within-th-plateau-leash? w pre-combat-wr-leash-r) ; physics: same-plateau pool
                                         (<= (min-dist-to-own-th (exact->inexact (hash-ref w 'x base-x))
                                                                 (exact->inexact (hash-ref w 'y base-y)))
                                             16.0)))) ; physics: <=16.0t local mineral-line pool
@@ -12599,8 +12797,26 @@
   (define leased-def-set (list->seteqv leased-def-worker-tags))
   (define pending-prepool-kite-tags '())
   (when (and zerg-prepool-kite-preserve? (pair? leased-def-worker-tags))
+    (define ang-away-min
+      (and (pair? main-min-mps-pre)
+           (> (fast-dist2d base-x base-y main-min-cx main-min-cy) 1.0)
+           (atan (- base-y main-min-cy) (- base-x main-min-cx))))
+    (define ang-to-nat
+      (and (> (fast-dist2d base-x base-y nat-x nat-y) 4.0)
+           (atan (- nat-y base-y) (- nat-x base-x))))
+    (define open-ang
+      (cond
+        [(and ang-away-min ang-to-nat)
+         (define bx (+ (cos ang-away-min) (* 0.45 (cos ang-to-nat))))
+         (define by (+ (sin ang-away-min) (* 0.45 (sin ang-to-nat))))
+         (if (> (+ (* bx bx) (* by by)) 0.04) (atan by bx) ang-away-min)]
+        [ang-away-min ang-away-min]
+        [ang-to-nat ang-to-nat]
+        [else 0.0]))
+    (define kite-cam-fx (+ base-x (* 3.5 (cos open-ang)))) ; physics: keep both Hatchery and 8.5..12.0t open-side loop in viewport
+    (define kite-cam-fy (+ base-y (* 2.0 (sin open-ang))))
     (set! macro-cam-bids
-          (cons (fp2:camera-bid 'home-defense base-x base-y 1.18 #t 12) ; governor-param: 1.18 urgent pre-Pool kite hold
+          (cons (fp2:camera-bid 'home-defense kite-cam-fx kite-cam-fy 1.18 #t 12) ; governor-param: 1.18 urgent pre-Pool kite hold
                 macro-cam-bids))
     (define kite-recs
       (if (not (fp2:attention-feedback-fixation-ready? fb-pre))
@@ -12617,39 +12833,53 @@
                       leased-def-worker-tags)))
     (define raw-lkf (hash-ref (rt-l2-scratch rt) 'v2-prepool-kite-last-frame -1000)) ; governor-param: -1000 initial ready frame
     (define eff-lkf (if (< frame raw-lkf) -1000 raw-lkf)) ; physics: rewind-safe frame
-    (when (and (>= (length kite-recs) 4) ; pro-data: >=4-unit batched pure MOVE kite cohort
-               (>= (- frame eff-lkf) 18)) ; governor-param: 18f (~0.80s) smooth circular kite cadence
+    (when (and (if zerg-prepool-all-evac? (pair? kite-recs) (>= (length kite-recs) 4)) ; pro-data: batched pure MOVE kite cohort
+               (>= (- frame eff-lkf) 18)) ; governor-param: 18f (~0.80s) smooth open-side loop cadence
       (define nk (exact->inexact (length kite-recs)))
       (define kcx (/ (for/sum ([kw (in-list kite-recs)]) (exact->inexact (hash-ref kw 'x base-x))) nk))
       (define kcy (/ (for/sum ([kw (in-list kite-recs)]) (exact->inexact (hash-ref kw 'y base-y))) nk))
       (define ne (exact->inexact (max 1 (length eff-in-base-enemies)))) ; physics: >=1 denominator
       (define rcx (/ (for/sum ([er (in-list eff-in-base-enemies)]) (exact->inexact (hash-ref er 'x base-x))) ne))
       (define rcy (/ (for/sum ([er (in-list eff-in-base-enemies)]) (exact->inexact (hash-ref er 'y base-y))) ne))
-      (define ang-e (atan (- rcy base-y) (- rcx base-x)))
-      (define ang-d (if (> (fast-dist2d kcx kcy base-x base-y) 0.5) (atan (- kcy base-y) (- kcx base-x)) (+ pi ang-e))) ; physics: 0.5t center fallback
+      (define loop-cx (+ base-x (* 5.5 (cos open-ang)))) ; physics: open-side loop center away from mineral pocket
+      (define loop-cy (+ base-y (* 5.5 (sin open-ang))))
+      (define ang-e (atan (- rcy loop-cy) (- rcx loop-cx)))
+      (define ang-d (if (> (fast-dist2d kcx kcy loop-cx loop-cy) 0.5) (atan (- kcy loop-cy) (- kcx loop-cx)) (+ pi ang-e))) ; physics: 0.5t center fallback
       (define raw-df (- ang-d ang-e))
       (define norm-df (- raw-df (* (* 2.0 pi) (round (/ raw-df (* 2.0 pi)))))) ; physics: (-pi, pi] wrapped angle
       (define prev-odir (exact->inexact (hash-ref (rt-l2-scratch rt) 'v2-prepool-kite-orbit-dir 1.0))) ; governor-param: +1.0 initial CCW orbit
       (define odir (if (and (< (abs norm-df) 1.35) (< (* norm-df prev-odir) -0.15)) (- prev-odir) prev-odir)) ; governor-param: flip orbit when blocked ahead
       (hash-set! (rt-l2-scratch rt) 'v2-prepool-kite-orbit-dir odir)
-      (define kite-cands
-        (for*/fold ([acc '()]) ([da (in-list '(0.0 0.35 -0.35 0.70 1.05 -0.70))] [r (in-list '(6.2 5.4 7.0 4.8))]) ; physics: 4.8..7.0t Hatchery orbit ring
-          (define ca (+ ang-d (* odir (+ 1.05 da)))) ; physics: 1.05 rad (~60 deg) tangential arc advance
-          (define px (+ base-x (* r (cos ca))))
-          (define py (+ base-y (* r (sin ca))))
+      (define tgt-loop-ang (+ ang-d (* odir 1.15))) ; physics: 1.15 rad (~66 deg) forward tangent around open-side loop
+      (define (collect-open-kite-cands radii oa-list min-pocket-d)
+        (for*/fold ([acc '()]) ([r (in-list radii)] [oa (in-list oa-list)])
+          (define px (+ base-x (* r (cos (+ open-ang oa)))))
+          (define py (+ base-y (* r (sin (+ open-ang oa)))))
           (if (and (placement:placement-in-playable-bounds? px py)
                    (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
                    (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 14.5) ; physics: 22.0x14.5 inner target margin
+                   (or (null? main-min-mps-pre)
+                       (>= (fast-dist2d px py main-min-cx main-min-cy) min-pocket-d)) ; physics: stay strictly out of mineral pocket
                    (not (for/or ([ab (in-list ally-bldgs)] #:when (hash? ab))
                           (<= (fast-dist2d px py (exact->inexact (hash-ref ab 'x 9999.0)) (exact->inexact (hash-ref ab 'y 9999.0))) 2.4))) ; physics: 2.4t structure clearance
                    (not (for/or ([mp (in-list step-mps)] #:when (hash? mp))
-                          (<= (fast-dist2d px py (exact->inexact (hash-ref mp 'x 9999.0)) (exact->inexact (hash-ref mp 'y 9999.0))) 1.9)))) ; physics: 1.9t mineral-line clearance
-              (cons (vector (- (fast-dist2d px py rcx rcy) (* 0.25 (abs da))) px py) acc) ; governor-param: maximize rusher distance
+                          (<= (fast-dist2d px py (exact->inexact (hash-ref mp 'x 9999.0)) (exact->inexact (hash-ref mp 'y 9999.0))) 2.1)))) ; physics: 2.1t mineral-line clearance
+              (let* ([lang (atan (- py loop-cy) (- px loop-cx))]
+                     [tang-bonus (* 1.8 (cos (- lang tgt-loop-ang)))] ; governor-param: smooth tangential loop progression
+                     [sc (+ (fast-dist2d px py rcx rcy) tang-bonus)])
+                (cons (vector sc px py) acc))
               acc)))
+      (define kite-cands
+        (let ([wide (collect-open-kite-cands '(10.5 9.5 11.5 8.5 12.0) '(-1.15 -0.75 -0.35 0.0 0.35 0.75 1.15) 7.5)]) ; physics: 8.5..12.0t wide open-side loop
+          (if (pair? wide)
+              wide
+              (collect-open-kite-cands '(7.5 6.5 5.6) '(-1.0 -0.5 0.0 0.5 1.0) 5.5)))) ; physics: tight-corner open-side fallback
       (define best-kv
         (if (pair? kite-cands)
             (argmax (lambda (v) (vector-ref v 0)) kite-cands)
-            (let ([fa (+ ang-d (* odir 1.05))]) (vector 0.0 (+ base-x (* 5.6 (cos fa))) (+ base-y (* 5.6 (sin fa))))))) ; physics: 5.6t fallback arc
+            (vector 0.0
+                    (max (- eff-cam-x 10.5) (min (+ eff-cam-x 10.5) (+ base-x (* 9.0 (cos open-ang))))) ; physics: clamped 9.0t open-side fallback
+                    (max (- eff-cam-y 7.0) (min (+ eff-cam-y 7.0) (+ base-y (* 9.0 (sin open-ang))))))))
       (define ktags (map (lambda (kw) (hash-ref kw 'id 0)) kite-recs)) ; physics: 0 null tag
       (set! pending-prepool-kite-tags ktags)
       (set! macro-intents
@@ -12689,7 +12919,7 @@
                  (not (and active-scout-wid-now (= wid active-scout-wid-now)))
                  (not (and pending-scout-wid (= wid pending-scout-wid)))
                  (not (memv wab '(166 167 295 296 298 299 1183 1184 3666 3667)))
-                 (not (worker-within-th-plateau-leash? w 11.5)) ; physics: beyond 11.5t or off Main plateau
+                 (not (worker-within-th-plateau-leash? w pre-combat-wr-leash-r)) ; physics: beyond same-plateau leash
                  (<= (min-dist-to-own-th wx wy) 28.0)) ; physics: <=28.0t home worker recall perimeter
         (hash-remove! ret-wht wid)
         (hash-ref! rel-def-ht wid (lambda () frame)))))
@@ -13367,9 +13597,68 @@
     (exact->inexact
      (max (if owm-sum-step (opponent-world-summary-believed-total-army-supply owm-sum-step) 0) ; physics: 0 default enemy supply
           (inexact->exact (round (/ (exact->inexact (fp-enemy-visible-army-val step-fp)) 75.0)))))) ; physics: ~75 val/supply fallback
+  (define step-elapsed-sec (/ (exact->inexact frame) SC2-FASTER-FPS)) ; physics: frame / 22.4 fps
+  (define enemy-known-bases-step
+    (max (length known-enemy-th-pts)
+         (if owm-sum-step (opponent-world-summary-confirmed-bases owm-sum-step) 0) ; physics: 0 floor
+         (safe-nonneg-int (hash-ref obs 'enemy-confirmed-bases 0) 0))) ; physics: 0 floor
+  (define our-bases-step (max 1 (length (frame-perception-ally-ths step-fp)))) ; physics: >=1 base floor
+  (define (greed-e-flying-sym? s)
+    (memq s '(overlord overseer observer warp-prism medivac viking-fighter banshee liberator liberator-ag
+              raven battlecruiser phoenix void-ray oracle carrier tempest mothership mutalisk corruptor viper brood-lord)))
+  (define enemy-gnd-sup-step
+    (max (for/sum ([eu (in-list enemy-units)]
+                   #:when (and (hash? eu) (combat-unit-record? eu #t)
+                               (not (eq? (hash-ref eu 'flying? #f) #t))
+                               (not (eq? (hash-ref eu 'is-flying #f) #t))
+                               (not (greed-e-flying-sym? (fast-canonical-unit-sym (unit-type-sym eu))))))
+           (exact->inexact (sc2-unit-on-field-supply (fast-canonical-unit-sym (unit-type-sym eu)) 1.0)))
+         (if owm-sum-step
+             (for/sum ([(us cnt) (in-hash (opponent-world-summary-known-unit-counts owm-sum-step))]
+                       #:when (and (> cnt 0)
+                                   (not (memq us '(scv probe drone mule larva egg cocoon overlord overseer observer warp-prism)))
+                                   (not (greed-e-flying-sym? us))))
+               (* (exact->inexact cnt) (exact->inexact (sc2-unit-on-field-supply us 1.0))))
+             0.0)))
+  (define owm-enemy-greed-detected?
+    (let* ([kb-ht (if owm-sum-step (opponent-world-summary-known-bldg-counts owm-sum-step) #hasheq())]
+           [it-set (and b-owm (opponent-world-model-implied-tech-set b-owm))]
+           [e-bldg-cnt (lambda (s)
+                         (max (hash-ref kb-ht s 0)
+                              (count (lambda (eb) (and (hash? eb) (eq? (fast-canonical-structure-sym (unit-type-sym eb)) s))) enemy-bldgs)
+                              (if (and (set? it-set) (set-member? it-set s)) 1 0)))])
+      (or (> enemy-known-bases-step our-bases-step) ; physics: enemy expansion greed exceeds our base count
+          (and (< step-elapsed-sec 540.0) ; pro-data: pre-9:00 (540.0s) greedy capital-air/T3 tech window
+               (< enemy-gnd-sup-step (* 0.75 ally-combat-sup)) ; physics: weak enemy ground army vs our standing army
+               (or (>= (e-bldg-cnt 'fleet-beacon) 1)
+                   (>= (e-bldg-cnt 'stargate) 2)
+                   (>= (e-bldg-cnt 'fusion-core) 1)
+                   (>= (e-bldg-cnt 'greater-spire) 1))))))
+  (define cohesive-32sup-army?
+    (and (>= ally-combat-sup 32.0) ; pro-data: >=32.0 supply cohesive timing-punish army
+         (let ([cus (frame-perception-ally-combat-units step-fp)])
+           (and (pair? cus)
+                (let* ([n (exact->inexact (length cus))]
+                       [cx (/ (for/sum ([u (in-list cus)]) (exact->inexact (hash-ref u 'x base-x))) n)]
+                       [cy (/ (for/sum ([u (in-list cus)]) (exact->inexact (hash-ref u 'y base-y))) n)]
+                       [in-ball (count (lambda (u)
+                                         (<= (fast-dist2d cx cy
+                                                          (exact->inexact (hash-ref u 'x base-x))
+                                                          (exact->inexact (hash-ref u 'y base-y)))
+                                             16.0)) ; physics: <=16.0t cohesive ball radius
+                                       cus)])
+                  (>= (/ (exact->inexact in-ball) n) 0.65)))))) ; pro-data: >=65% army cohesion
+  (define owm-greed-punish-override?
+    (and (not skip-bo?)
+         (not zero-econ-last-stand?)
+         (not (memq raw-posture '(defend-worker-rush defend-rush)))
+         (not (fp-enemy-near-th-26? step-fp))
+         owm-enemy-greed-detected?
+         cohesive-32sup-army?))
   (define goal-net-defensive-hold?
     (and (not skip-bo?)
          (not zero-econ-last-stand?)
+         (not owm-greed-punish-override?)
          (real? gn-push-step)
          (real? gn-hold-step)
          (< gn-push-step 0.18) ; governor-param: < 0.18 neural push activation suppresses attack
@@ -13400,6 +13689,7 @@
       [(memq raw-posture '(defend-worker-rush defend-rush)) 'defend-rush]
       [(and (cheese-mode-active? rt) (rt-cheese-committed? rt) (not cheese-followup-active?)) 'cheese-commit]
       [goal-net-defensive-hold? 'macro-expand]
+      [owm-greed-punish-override? 'counter-timing]
       [cheese-edge-followup-press? 'counter-timing]
       [(and cheese-followup-active? (eq? raw-posture 'cheese-commit)) 'macro-expand]
       [(memq raw-posture '(counter-timing macro-expand anti-turtle cheese-commit)) raw-posture]
@@ -13410,11 +13700,6 @@
       [m-out (m2:macro-step-output-army-safety-floor m-out)]
       [else 0.0])) ; physics: 0.0 default safety floor
   (define supply-used (safe-nonneg-int (hash-ref obs 'supply-used 0) 0)) ; physics: 0 supply-used floor
-  (define step-elapsed-sec (/ (exact->inexact frame) SC2-FASTER-FPS)) ; physics: frame / 22.4 fps
-  (define enemy-known-bases-step
-    (max (length known-enemy-th-pts)
-         (if owm-sum-step (opponent-world-summary-confirmed-bases owm-sum-step) 0) ; physics: 0 floor
-         (safe-nonneg-int (hash-ref obs 'enemy-confirmed-bases 0) 0))) ; physics: 0 floor
   (define endgame-finish-push?
     (and (>= step-elapsed-sec 1200.0) ; pro-data: >=20:00 (1200.0s) late-game finish-push horizon
          (>= ally-combat-sup (max 36.0 (* 1.80 bel-e-sup-step))) ; governor-param: >=36 supply & >=1.80x enemy army finish advantage
@@ -13456,6 +13741,7 @@
              (and (eq? t-posture 'macro-expand) endgame-finish-push?)
              (and (eq? t-posture 'counter-timing)
                   (or cheese-edge-followup-press?
+                      owm-greed-punish-override?
                       (>= ally-combat-sup (max 12.0 (* 1.20 safety-floor)))))))) ; governor-param: timing push army threshold
 
   (define (enemy-fortification-count-near px py)
@@ -14201,14 +14487,18 @@
     (when (pair? due-rally-bldgs)
       (define b0 (car due-rally-bldgs))
       (define b0id (hash-ref b0 'id 0)) ; physics: 0 null tag
-      (set! pending-last-stand-tags (cons (cons b0id 3673) pending-last-stand-tags)) ; physics: 3673 = RALLY_UNITS
+      (define b0-ab
+        (if (memq (fast-canonical-structure-sym (unit-type-sym b0)) '(hatchery lair hive))
+            211 ; physics: 211 = AbilityId.RALLY_HATCHERY_UNITS
+            3673)) ; physics: 3673 = AbilityId.RALLY_UNITS
+      (set! pending-last-stand-tags (cons (cons b0id b0-ab) pending-last-stand-tags))
       (set! last-stand-intents
             (cons (fp2:make-intent-cmd
                    #:source 'macro-rally
                    #:priority 3 ; governor-param: P3 structure rally priority
                    #:squad-or-group-id 'base-macro-1
                    #:unit-tags (list b0id)
-                   #:ability-id 3673 ; physics: AbilityId.RALLY_UNITS = 3673
+                   #:ability-id b0-ab
                    #:target-kind 'point
                    #:target-x (car primary-obj-xy)
                    #:target-y (cdr primary-obj-xy))
@@ -14828,7 +15118,24 @@
       (when pending-nuke-alert-scan?
         (hash-set! (rt-l2-scratch rt) 'v2-last-nuke-alert-scan-frame frame))
       (when pending-creep-edge-scan?
-        (hash-set! (rt-l2-scratch rt) 'v2-last-creep-scan-frame frame)))
+        (hash-set! (rt-l2-scratch rt) 'v2-last-creep-scan-frame frame))
+      (when (pair? pending-ring-scan-xy)
+        (hash-set! (rt-l2-scratch rt) 'v2-last-ring-scan-xy pending-ring-scan-xy)))
+    (when (pair? pending-inflight-morphs)
+      (define mttl-ht (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-ttl-ht (lambda () (make-hasheq))))
+      (for ([mv (in-list pending-inflight-morphs)] #:when (vector? mv))
+        (define msym (vector-ref mv 0))
+        (define mab (vector-ref mv 1))
+        (define mtags (vector-ref mv 2))
+        (define emitted-mtags
+          (filter (lambda (mt) (fp2:emitted-cmd-sig-present? emitted-sigs mt mab)) mtags))
+        (when (pair? emitted-mtags)
+          (define cur-ents (hash-ref mttl-ht msym '()))
+          (define exp-f (+ frame 32)) ; physics: 32f (1.43s) in-flight morph TTL
+          (define next-ents
+            (for/fold ([acc cur-ents]) ([mt (in-list emitted-mtags)])
+              (if (assv mt acc) acc (append acc (list (cons mt exp-f))))))
+          (hash-set! mttl-ht msym next-ents))))
     (for ([ebv (in-list pending-zerg-egg-binds)] #:when (vector? ebv))
       (define tcg (vector-ref ebv 0)) ; governor-param: target egg CG slot (1/2/6)
       (define ab-id (vector-ref ebv 1)) ; physics: LARVATRAIN_* ability ID
@@ -14865,9 +15172,10 @@
                (fp2:emitted-cmd-sig-present? emitted-sigs (car pending-watchtower-move) 16)) ; physics: 16 = MOVE
       (define wm-ht (hash-ref! (rt-l2-scratch rt) 'v2-watchtower-move-frame-ht (lambda () (make-hash))))
       (hash-set! wm-ht (cdr pending-watchtower-move) frame))
-    (when (and (pair? pending-recon-cast)
-               (fp2:emitted-cmd-sig-present? emitted-sigs (car pending-recon-cast) (cdr pending-recon-cast)))
-      (hash-set! (rt-l2-scratch rt) 'v2-last-recon-cast-frame frame))
+    (when (and (vector? pending-recon-cast)
+               (fp2:emitted-cmd-sig-present? emitted-sigs (vector-ref pending-recon-cast 0) (vector-ref pending-recon-cast 1)))
+      (hash-set! (rt-l2-scratch rt) 'v2-last-recon-cast-frame frame)
+      (hash-set! (rt-l2-scratch rt) 'v2-last-recon-enemy-sig (vector-ref pending-recon-cast 2)))
     (when (pair? pending-released-def-wids)
       (define rel-def-ht (hash-ref (rt-l2-scratch rt) 'v2-released-def-gather-ht #f))
       (when (hash? rel-def-ht)
@@ -14908,10 +15216,11 @@
       (define pr-bids (vector-ref pending-prod-rally 0)) ; governor-param: producer tag list slot
       (define pr-x (vector-ref pending-prod-rally 1)) ; governor-param: staging rally X slot
       (define pr-y (vector-ref pending-prod-rally 2)) ; governor-param: staging rally Y slot
+      (define pr-ab (if (> (vector-length pending-prod-rally) 3) (vector-ref pending-prod-rally 3) 3673)) ; physics: 211 RALLY_HATCHERY_UNITS vs 3673 RALLY_UNITS
       (define pr-ht (hash-ref (rt-l2-scratch rt) 'v2-prod-rally-ht #f))
       (define any-rallied? #f)
       (for ([bid (in-list pr-bids)])
-        (when (fp2:emitted-cmd-sig-present? emitted-sigs bid 3673) ; physics: 3673 = RALLY_UNITS
+        (when (fp2:emitted-cmd-sig-present? emitted-sigs bid pr-ab)
           (set! any-rallied? #t)
           (when (hash? pr-ht)
             (hash-set! pr-ht bid (cons pr-x pr-y)))))

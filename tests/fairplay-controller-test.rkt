@@ -4159,9 +4159,10 @@
        (hash 'frame 4800 'race 'Protoss 'enemy-race 'Zerg
              'minerals 300 'gas 150 'supply-used 44 'supply-cap 62
              'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
-             'ally-buildings (list (hash 'id 92301 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+             'ally-buildings (list (hash 'id 92301 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+                                   (hash 'id 92302 'type 'nexus 'x 52.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
              'ally-units (list (hash 'id 92310 'type 'sentry 'x 34.0 'y 33.0 'hp 40 'max-hp 40 'shield 40 'max-shield 40
-                                     'energy 80.0 'build-progress 1.0)))))
+                                     'energy 125.0 'build-progress 1.0)))))
     (define wire-rec (fairplay-step-result->sc2-raw-actions (hash-ref res-rec 'fairplay-step-result)))
     (check-true (ormap (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 2114))) wire-rec))
     (check-false (ormap (lambda (c) (and (sc2-raw-unit-command? c) (= (sc2-raw-unit-command-ability-id c) 154))) wire-rec)))
@@ -4990,10 +4991,18 @@
             (set! no-pool-kites (add1 no-pool-kites))))))
     (check-true (>= no-pool-kites 1) "Expected immediate pre-Pool MOVE (16) kite before SpawningPool starts")
     ;; (b) Newly started SpawningPool at 10% starting HP (bp=0.05, hp=130.5/900.0, 0 damage): MUST NOT disable kiting!
+    ;;     Under W46-OPEN-3, when minerals < 100 and mineral pocket is clear it keeps >=5 miners (<=9 leased);
+    ;;     at 140M (>=100M funded) it evacuates all 14 Drones into pure MOVE (16) kiting with zero Attack (23)!
     (define fresh-pool (hash 'id 88999 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 130.5 'max-hp 900.0 'build-progress 0.05))
+    (define r-fp-low (step-live-bot-runtime! rt-z1 (hash-set (mk-z1-obs 1152 fresh-pool 14 0) 'minerals 95)))
+    (check-true (<= (length (hash-ref (hash-ref r-fp-low 'telemetry) 'leased-def-worker-tags)) 9)
+                "Undamaged 10%-HP SpawningPool under construction at <100M keeps >=5 miners")
     (define r-fp (step-live-bot-runtime! rt-z1 (mk-z1-obs 1160 fresh-pool 14 0)))
-    (check-true (<= (length (hash-ref (hash-ref r-fp 'telemetry) 'leased-def-worker-tags)) 9)
-                "Undamaged 10%-HP SpawningPool under construction must NOT trigger zerg-vital-bldg-below-55?")
+    (check-false (ormap (lambda (c)
+                          (and (= (fairplay-unit-cmd-ability-id c) 23)
+                               (ormap (lambda (t) (set-member? drone-set t)) (fairplay-unit-cmd-unit-tags c))))
+                        (fairplay-step-result-wire-unit-commands (hash-ref r-fp 'fairplay-step-result)))
+                 "Undamaged 10%-HP SpawningPool under construction must NOT trigger zerg-vital-bldg-below-55? Attack (23)")
     ;; (c) Post-Pool outnumbered (9 Drones + 0 Lings vs 13 Probes): keep >=4 miners (leased <= 5);
     ;;     once 6 Zerglings hatch (zerg-live-lings >= 4), release miner cap so Drones join 6 Zerglings in surround!
     (define ready-pool (hash 'id 88999 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 900.0 'max-hp 900.0 'build-progress 1.0))
@@ -5137,7 +5146,216 @@
     (check-true (hash-has-key? tel-h 'saving-for) "v2-tel must expose 'saving-for")
     (check-true (hash? (hash-ref tel-h 'priority-summary #f)) "v2-tel must expose 'priority-summary hash")
     (check-true (> (hash-ref tel-h 'remembered-enemy-threat-supply 0) 0)
-                "v2-tel must populate 'remembered-enemy-threat-supply from OWM/visible enemy threat"))))
+                "v2-tel must populate 'remembered-enemy-threat-supply from OWM/visible enemy threat"))
+
+  (test-case "W46-OPEN-3: Zerg 0-miner evac once Pool started + wide 8.5..12.0t open-side loop (0 FP4 / 0 FP8)"
+    (define rt-z3 (make-live-bot-runtime #:race 'Zerg))
+    (define drone-tags (for/list ([i (in-range 14)]) (+ 94001 i)))
+    (define drone-set (list->seteqv drone-tags))
+    (define (mk-z3-obs f mins n-drones probes-in-min?)
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+            'minerals mins 'gas 0 'supply-used n-drones 'supply-cap 22
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+            'mineral-patches (for/list ([i (in-range 6)])
+                               (hash 'id (+ 94901 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500))
+            'ally-buildings (list (hash 'id 94000 'type 'hatchery 'x 32.0 'y 32.0 'z 12.0 'hp 1450.0 'max-hp 1500.0 'build-progress 1.0)
+                                  (hash 'id 93999 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 450.0 'max-hp 900.0 'build-progress 0.45))
+            'ally-units (for/list ([t (in-list (take drone-tags n-drones))] [i (in-naturals)])
+                          (hash 'id t 'type 'drone 'x (+ 33.5 (* 0.25 i)) 'y 32.5 'z 12.0 'hp 40.0 'max-hp 40.0))
+            'enemy-units (for/list ([i (in-range 12)])
+                           (hash 'id (+ 94201 i) 'type 'probe
+                                 'x (if (and probes-in-min? (< i 6)) (+ 25.5 (* 0.3 i)) (+ 35.5 (* 0.25 i)))
+                                 'y (if (and probes-in-min? (< i 6)) (+ 30.0 (* 0.8 i)) 33.5)
+                                 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
+    ;; (a) Pool started + 110M (>=100M) -> zerg-min-keep-target=0 (all 14 Drones kite) + wide 8.5..12.0t open-side loop
+    (define step-pairs '())
+    (define open-loop-hits 0)
+    (for ([f (in-range 1280 1360 4)])
+      (define r (step-live-bot-runtime! rt-z3 (mk-z3-obs f 110 14 #f)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! step-pairs (cons (cons f fp-r) step-pairs))
+      (check-equal? (length (hash-ref (hash-ref r 'telemetry) 'leased-def-worker-tags)) 14
+                    "Pool started & >=100M must drop zerg-min-keep-target to 0 and lease all 14 Drones")
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ds (filter (lambda (t) (set-member? drone-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (pair? ds)
+          (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 23 "Zero Attack (23) while pre-Pool kiting")
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16)
+            (define tx (fairplay-unit-cmd-target-x cmd))
+            (define ty (fairplay-unit-cmd-target-y cmd))
+            (define r-base (sqrt (+ (sqr (- tx 32.0)) (sqr (- ty 32.0)))))
+            (define d-min (sqrt (+ (sqr (- tx 25.0)) (sqr (- ty 32.0)))))
+            (check-true (and (>= r-base 8.0) (<= r-base 12.5) (> tx 32.0) (>= d-min 7.5))
+                        (format "Expected wide 8.5..12.0t open-side kite waypoint away from minerals, got (~a,~a) r=~a dmin=~a"
+                                tx ty r-base d-min))
+            (set! open-loop-hits (add1 open-loop-hits))))))
+    (check-true (>= open-loop-hits 2) "Expected >=2 wide open-side pure MOVE (16) kite waypoints")
+    ;; (b) Pool started + <100M (40M) + >=4 Probes inside <=6.5t mineral pocket + only 4 Drones left -> STILL kites all 4!
+    (define r-4d (step-live-bot-runtime! rt-z3 (mk-z3-obs 1420 40 4 #t)))
+    (check-equal? (length (hash-ref (hash-ref r-4d 'telemetry) 'leased-def-worker-tags)) 4
+                  "Even with <100M and only 4 Drones left, >=4 Probes in mineral pocket drops keep-target to 0")
+    (define aud-z3
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse step-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       1450 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags drone-set #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-z3 'metrics) 'drill_stack_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-z3 'metrics) 'offscreen_viewport_violations) 0))
+
+  (test-case "W46-O1c: Zerg Hatchery combat staging rally emits 211 (RALLY_HATCHERY_UNITS), not 3673"
+    (define rt-zr (make-live-bot-runtime #:race 'Zerg))
+    (define open-grids (hash 'width 200 'height 200 'placement-pred (lambda (_x _y) #t) 'pathing-pred (lambda (_x _y) #t)))
+    (define zr-obs
+      (hash 'frame 4000 'race 'Zerg 'enemy-race 'Protoss
+            'minerals 100 'gas 0 'supply-used 40 'supply-cap 52
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids open-grids
+            'ally-buildings (list (hash 'id 94501 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 94502 'type 'hatchery 'x 54.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))))
+    (define saw-211? #f)
+    (define saw-3673? #f)
+    (for ([f (in-range 4000 4064 4)])
+      (define r (step-live-bot-runtime! rt-zr (hash-set zr-obs 'frame f)))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (= (fairplay-unit-cmd-ability-id cmd) 211) (set! saw-211? #t))
+        (when (= (fairplay-unit-cmd-ability-id cmd) 3673) (set! saw-3673? #t))))
+    (check-true saw-211? "Zerg Hatchery combat staging rally must emit AbilityId 211 (RALLY_HATCHERY_UNITS)")
+    (check-false saw-3673? "Zerg Hatcheries must NEVER emit generic 3673 (RALLY_UNITS)")
+    (define pr-ht (hash-ref (rt-l2-scratch rt-zr) 'v2-prod-rally-ht #f))
+    (check-true (and (hash? pr-ht) (hash-has-key? pr-ht 94501) (hash-has-key? pr-ht 94502))
+                "Committed 211 Hatchery rally must record both Hatcheries in v2-prod-rally-ht"))
+
+  (test-case "W46-O6: 32f in-flight Overseer morph TTL stops multi-step morph stacking and clears on cocoon"
+    (define rt-ov (make-live-bot-runtime #:race 'Zerg))
+    (define (mk-ov-obs f ov1-type)
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+            'minerals 500 'gas 500 'supply-used 70 'supply-cap 110
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'ally-buildings (list (hash 'id 95001 'type 'lair 'x 32.0 'y 32.0 'hp 2000 'max-hp 2000 'build-progress 1.0)
+                                  (hash 'id 95002 'type 'hatchery 'x 54.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 95003 'type 'spawning-pool 'x 35.0 'y 28.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+            'ally-units (append
+                         (for/list ([i (in-range 24)]) (hash 'id (+ 95100 i) 'type 'drone 'x 30.0 'y 32.0 'hp 40 'max-hp 40))
+                         (for/list ([i (in-range 12)]) (hash 'id (+ 95200 i) 'type 'roach 'x 36.0 'y 32.0 'hp 145 'max-hp 145))
+                         (list (hash 'id 95301 'type ov1-type 'x 33.0 'y 33.0 'hp 200 'max-hp 200)
+                               (hash 'id 95302 'type 'overlord 'x 34.0 'y 33.0 'hp 200 'max-hp 200)
+                               (hash 'id 95303 'type 'overlord 'x 35.0 'y 33.0 'hp 200 'max-hp 200)))
+            'enemy-units (list (hash 'id 95901 'type 'banshee 'x 110.0 'y 110.0 'hp 140 'max-hp 140 'cloaked? #t))))
+    (define morph-cmds-f1 0)
+    (define morph-cmds-f2 0)
+    (define r1 (step-live-bot-runtime! rt-ov (mk-ov-obs 10000 'overlord)))
+    (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r1 'fairplay-step-result)))])
+      (when (= (fairplay-unit-cmd-ability-id c) 1448)
+        (set! morph-cmds-f1 (+ morph-cmds-f1 (length (fairplay-unit-cmd-unit-tags c))))))
+    (check-equal? morph-cmds-f1 1 "First step should emit exactly 1 MORPH_OVERSEER (1448)")
+    (define ttl-ht (hash-ref (rt-l2-scratch rt-ov) 'v2-inflight-morph-ttl-ht #f))
+    (check-true (and (hash? ttl-ht) (= (length (hash-ref ttl-ht 'overseer '())) 1))
+                "Emitted 1448 must record 1 in-flight Overseer morph with 32f TTL")
+    ;; Next step (+4f) before OverlordCocoon materializes: TTL must hold count so ZERO extra 1448 fires!
+    (define r2 (step-live-bot-runtime! rt-ov (mk-ov-obs 10004 'overlord)))
+    (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r2 'fairplay-step-result)))])
+      (when (= (fairplay-unit-cmd-ability-id c) 1448)
+        (set! morph-cmds-f2 (+ morph-cmds-f2 (length (fairplay-unit-cmd-unit-tags c))))))
+    (check-equal? morph-cmds-f2 0 "Within 32f TTL, second step must NOT stack a duplicate MORPH_OVERSEER (1448)")
+    ;; Once 95301 materializes as 'overlord-cocoon, TTL entry clears immediately!
+    (void (step-live-bot-runtime! rt-ov (mk-ov-obs 10008 'overlord-cocoon)))
+    (check-null (hash-ref (hash-ref (rt-l2-scratch rt-ov) 'v2-inflight-morph-ttl-ht) 'overseer '())))
+
+  (test-case "W46-O7a: Last surviving mined-out Terran Orbital floats (3679) when safe, blocked under threat"
+    (define open-grids (hash 'width 200 'height 200 'placement-pred (lambda (_x _y) #t) 'pathing-pred (lambda (_x _y) #t)))
+    (define (mk-oc-obs enemies)
+      (hash 'frame 18000 'race 'Terran 'enemy-race 'Terran
+            'minerals 20 'gas 200 'supply-used 40 'supply-cap 70
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids open-grids
+            'expansion-pads '((32.0 . 32.0) (54.0 . 32.0) (84.0 . 36.0))
+            'mineral-patches (for/list ([i (in-range 6)])
+                               (hash 'id (+ 95501 i) 'type 'mineral-field 'x 88.0 'y (+ 33.0 (* 1.2 i)) 'mineral-contents 1500))
+            'ally-buildings (list (hash 'id 95401 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'order-count 0))
+            'ally-units (for/list ([i (in-range 12)]) (hash 'id (+ 95410 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+            'enemy-units enemies))
+    ;; Safe mined-out last OC -> MUST lift (3679)!
+    (define rt-oc1 (make-live-bot-runtime #:race 'Terran))
+    (define r-safe (step-live-bot-runtime! rt-oc1 (mk-oc-obs '())))
+    (check-true (and (ormap (lambda (c) (and (= (fairplay-unit-cmd-ability-id c) 3679) (memv 95401 (fairplay-unit-cmd-unit-tags c))))
+                            (fairplay-step-result-wire-unit-commands (hash-ref r-safe 'fairplay-step-result)))
+                     #t)
+                "Safe last surviving mined-out Orbital Command must emit LIFT (3679)")
+    ;; Threatened last OC (enemy <=26t) -> MUST NOT lift!
+    (define rt-oc2 (make-live-bot-runtime #:race 'Terran))
+    (define r-thr (step-live-bot-runtime! rt-oc2 (mk-oc-obs (list (hash 'id 95499 'type 'marine 'x 46.0 'y 32.0 'hp 45 'max-hp 45)))))
+    (check-false (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 3679))
+                        (fairplay-step-result-wire-unit-commands (hash-ref r-thr 'fairplay-step-result)))
+                 "Threatened last Orbital Command (enemy <=26t) must NOT lift"))
+
+  (test-case "W46-O7d & W46-O8b: Hallucination >=125e/2-base gate + 180s backoff & Terran stale-ring scan"
+    (define (has-ab? res aid)
+      (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) aid))
+             (fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result))))
+    (define (mk-hl-obs f n-bases n-sentries s-en gas-rate)
+      (hash 'frame f 'race 'Protoss 'enemy-race 'Protoss
+            'minerals 300 'gas 100 'supply-used 40 'supply-cap 62 'gas-income-rate gas-rate
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+            'ally-buildings (take (list (hash 'id 96001 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+                                        (hash 'id 96002 'type 'nexus 'x 54.0 'y 34.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+                                  n-bases)
+            'ally-units (for/list ([i (in-range n-sentries)])
+                          (hash 'id (+ 96010 i) 'type 'sentry 'x (+ 34.0 (* 0.5 i)) 'y 33.0
+                                'hp 40 'max-hp 40 'shield 40 'max-shield 40 'energy s-en 'build-progress 1.0))))
+    ;; (a) 1 base + 0 gas rate even with 130e Sentry -> BLOCKED!
+    (define rt-hl1 (make-live-bot-runtime #:race 'Protoss))
+    (void (step-live-bot-runtime! rt-hl1 (hash 'frame 4 'race 'Protoss 'base-x 32.0 'base-y 32.0)))
+    (check-false (has-ab? (step-live-bot-runtime! rt-hl1 (mk-hl-obs 4800 1 1 130.0 0.0)) 2114)
+                 "1-base 0-gas-rate Protoss must NOT cast hallucination-oracle (2114)")
+    ;; (b) 2 bases + 1 Sentry at 80e (<125e, reserves 75e for Guardian Shield) -> BLOCKED!
+    (check-false (has-ab? (step-live-bot-runtime! rt-hl1 (mk-hl-obs 4808 2 1 80.0 108.0)) 2114)
+                 "Single Sentry <125e must reserve energy for Guardian Shield and NOT cast 2114")
+    ;; (c) 2 bases + 1 Sentry at 125e -> ALLOWED! Then unchanged enemy state backs off cadence to 180s (4032f)!
+    (check-true (has-ab? (step-live-bot-runtime! rt-hl1 (mk-hl-obs 4816 2 1 125.0 108.0)) 2114)
+                "2-base >=125e Sentry must cast hallucination-oracle (2114)")
+    (check-false (has-ab? (step-live-bot-runtime! rt-hl1 (mk-hl-obs 6400 2 1 140.0 108.0)) 2114)
+                 "Unchanged enemy state after prior hallucination must back off past 65s (to 180s)")
+    (check-true (has-ab? (step-live-bot-runtime! rt-hl1 (mk-hl-obs 8880 2 1 140.0 108.0)) 2114)
+                "After 180s (4032f) backoff, hallucination-oracle (2114) recasts cleanly")
+    ;; (d) W46-O8b: Terran >=2 Orbitals, enemy bases <=1 past 5:30 (7392f), max-oc-en >=100 -> scans stale expansion ring pad
+    (define rt-rs (make-live-bot-runtime #:race 'Terran))
+    (define rs-obs
+      (hash 'frame 8000 'race 'Terran 'enemy-race 'Protoss
+            'minerals 300 'gas 150 'supply-used 60 'supply-cap 90 'enemy-confirmed-bases 1
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+            'expansion-pads '((32.0 . 32.0) (54.0 . 34.0) (136.0 . 158.0) (160.0 . 160.0))
+            'ally-buildings (list (hash 'id 96201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 110.0 'build-progress 1.0)
+                                  (hash 'id 96202 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 80.0 'build-progress 1.0))
+            'ally-units (for/list ([i (in-range 16)]) (hash 'id (+ 96210 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))))
+    (define ring-scan-pt #f)
+    (for ([f '(8000 8008 8016 8024 8032)])
+      (define r (step-live-bot-runtime! rt-rs (hash-set rs-obs 'frame f)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (= (fairplay-unit-cmd-ability-id c) 399)
+          (set! ring-scan-pt (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))))
+    (check-true (and (pair? ring-scan-pt)
+                     (<= (sqrt (+ (sqr (- (car ring-scan-pt) 136.0)) (sqr (- (cdr ring-scan-pt) 158.0)))) 8.0))
+                (format "Terran >=2 OCs past 5:30 with <=1 confirmed enemy base must scan stale ring pad (136,158), got ~a" ring-scan-pt)))
+
+  (test-case "W46-O3b: OWM greed-punish override bypasses goal-net-defensive-hold? for cohesive >=32-sup army"
+    (define rt-gp (make-live-bot-runtime #:race 'Protoss))
+    (define gp-obs
+      (hash 'frame 9000 'race 'Protoss 'enemy-race 'Protoss
+            'minerals 200 'gas 150 'supply-used 90 'supply-cap 110 'enemy-confirmed-bases 4
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+            'ally-buildings (list (hash 'id 96401 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+                                  (hash 'id 96402 'type 'nexus 'x 54.0 'y 34.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+            'ally-units (append
+                         (for/list ([i (in-range 24)]) (hash 'id (+ 96410 i) 'type 'probe 'x 30.0 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20))
+                         (for/list ([i (in-range 18)]) (hash 'id (+ 96500 i) 'type 'stalker 'x (+ 60.0 (* 0.4 (modulo i 6))) 'y (+ 36.0 (* 0.5 (quotient i 6)))
+                                                             'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+            'enemy-buildings (list (hash 'id 96601 'type 'fleet-beacon 'x 158.0 'y 158.0 'hp 500 'max-hp 500 'build-progress 1.0)
+                                   (hash 'id 96602 'type 'stargate 'x 155.0 'y 158.0 'hp 600 'max-hp 600 'build-progress 1.0)
+                                   (hash 'id 96603 'type 'stargate 'x 152.0 'y 158.0 'hp 600 'max-hp 600 'build-progress 1.0))))
+    (define r-gp (step-live-bot-runtime! rt-gp gp-obs))
+    (check-not-equal? (hash-ref (rt-l2-scratch rt-gp) 'v2-last-tac-pos 'hold) 'defend
+                      "Cohesive >=32-sup Protoss army vs 4-base FleetBeacon/2-SG greed must not clamp to defend")
+    (check-equal? (hash-ref (rt-l2-scratch rt-gp) 'v2-last-tac-pos 'hold) 'attack
+                  "Cohesive >=32-sup army punishing enemy tech/base greed must release to 'attack"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

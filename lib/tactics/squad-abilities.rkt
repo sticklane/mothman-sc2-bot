@@ -78,6 +78,7 @@
 (define LURKER-BURROW-UPGRADED-RANGE 10.0)   ; physics: 10.0t Seismic Spines Lurker weapon range
 (define LURKER-BURROW-ENGAGE-RANGE 10.0)     ; physics: upgraded Lurker spine range compatibility alias
 (define SIEGE-MODE-DWELL-MIN-FRAMES 224)     ; physics: 10.0s minimum siege/burrow/AG dwell under steady threat
+(define SIEGE-CONTACT-HOLD-DWELL-FRAMES 403) ; pro-data: 18.0s (403f) post-contact SiegeTank dwell before non-emergency unsiege
 (define SIEGE-REENTER-DWELL-MIN-FRAMES 36)   ; physics: 1.6s re-siege/re-burrow debounce after leapfrog step
 (define SIEGE-LEAPFROG-OOR-MIN-FRAMES 72)    ; pro-data: 72f (3.2s) out-of-range dwell before rear 25-33% unsiege
 (define APPROACH-CAST-GUARD-FRAMES 24)       ; pro-data: <= 24f (~1.07s) approach-cast order protection window
@@ -1393,6 +1394,9 @@
     roach ravager hydralisk queen lurker lurker-mp lurker-burrowed lurker-mp-burrowed
     mutalisk corruptor brood-lord broodlord))
 
+(define PASS-0D-LONG-RANGE-THREAT-SYMS
+  '(tempest siege-tank siege-tank-sieged colossus stalker blink-stalker))
+
 (define (pass-0d-offscreen-sentry-gs!
          fp claims squad-view budget frame cam-x cam-y effects
          resolved-batch-owner mode-ht0d acted-tags emit-batch! rem-off-fn)
@@ -1426,12 +1430,19 @@
                                        (lambda (ae _d2)
                                          (and (not (= (fp-entry-tag ae) cid)) (not (fp-entry-bldg? ae)) (fp-entry-combat? ae)))
                                        #:include-bldgs? #f))
-        (define-values (r-cnt close-r?)
-          (for/fold ([rc 0] [cr? #f]) ([ee (in-list (fp-grid-query-radius eg-all sx0 sy0 11.5))]) ; physics: 11.5t ranged combat trigger
-            (if (and (not (fp-entry-bldg? ee)) (memq (fp-entry-sym ee) PASS-0D-RANGED-THREAT-SYMS))
-                (values (+ rc 1) (or cr? (fl<= (dist2d sx0 sy0 (fp-entry-x ee) (fp-entry-y ee)) 8.5)))
-                (values rc cr?))))
-        (when (or (>= r-cnt 2) (and (>= r-cnt 1) close-r?))
+        (define-values (r-cnt close-r? lr-cnt)
+          (for/fold ([rc 0] [cr? #f] [lrc 0])
+                    ([ee (in-list (fp-grid-query-radius eg-all sx0 sy0 13.5))]) ; physics: 13.5t pre-impact long-range Guardian Shield envelope
+            (if (not (fp-entry-bldg? ee))
+                (let* ([esym (fp-entry-sym ee)]
+                       [d (dist2d sx0 sy0 (fp-entry-x ee) (fp-entry-y ee))]
+                       [long-r? (and (memq esym PASS-0D-LONG-RANGE-THREAT-SYMS) #t)]
+                       [std-r? (and (fl<= d 11.5) (memq esym PASS-0D-RANGED-THREAT-SYMS) #t)])
+                  (values (if std-r? (+ rc 1) rc)
+                          (or cr? (and std-r? (fl<= d 8.5)))
+                          (if long-r? (+ lrc 1) lrc)))
+                (values rc cr? lrc))))
+        (when (or (>= r-cnt 2) (and (>= r-cnt 1) close-r?) (>= lr-cnt 1))
           (define osid (resolved-batch-owner cid sid))
           (when (emit-batch!
                  (tactical-command-batch osid 'control-group #f
@@ -1487,7 +1498,8 @@
   (for ([(tsid ttags) (in-hash tank-cg-ht)] #:when (> (rem-off-fn) 0))
     (when (emit-batch! (tactical-command-batch tsid 'control-group #f 'batch-ability-no-target 'siege-mode (reverse ttags) 0 #f #f #f))
       (for ([tid (in-list ttags)] #:when (hash-has-key? acted-tags tid))
-        (hash-set! mode-ht0d (cons tid 'offscreen-siege-try) frame))))
+        (hash-set! mode-ht0d (cons tid 'offscreen-siege-try) frame)
+        (hash-set! mode-ht0d (cons tid 'tank-last-contact-f) frame))))
   (for ([(msid mtags) (in-hash mine-cg-ht)] #:when (> (rem-off-fn) 0))
     (when (emit-batch! (tactical-command-batch msid 'control-group #f 'batch-ability-no-target 'widow-mine-burrow (reverse mtags) 0 #f #f #f))
       (for ([mid (in-list mtags)] #:when (hash-has-key? acted-tags mid))
@@ -1499,6 +1511,7 @@
   (when (> (rem-off-fn) 0)
     (define sid (squad-view-id squad-view))
     (define fix0d? (fairplay-tactical-budget-camera-fixated? budget))
+    (define active-onscreen-sid (and fix0d? (fairplay-tactical-budget-focused-squad-id budget)))
     (define eg-all (frame-perception-enemy-all-grid fp))
     (define last-glob (hash-ref mode-ht0d 'offscreen-changeling-global-f -9999))
     (when (or (< frame last-glob) (>= (- frame last-glob) 336)) ; pro-data: 15.0s (336f) zero-camera-jump Changeling pacing
@@ -1508,9 +1521,12 @@
             #:when (> (rem-off-fn) 0))
         (define ou (if (fp-entry? de) (fp-entry-unit de) de))
         (define oid (if (hash? ou) (uh-tag ou) 0))
+        (define osid (if (> oid 0) (resolved-batch-owner oid sid) sid))
         (when (and (> oid 0)
                    (not (hash-has-key? seen-ov oid))
                    (not (hash-has-key? acted-tags oid))
+                   (not (eq? osid 'recon-scout))
+                   (not (and active-onscreen-sid (eq? osid active-onscreen-sid)))
                    (memq (uh-sym ou) '(overseer overseer-siege-mode))
                    (fl>= (to-fl (hash-ref ou 'energy 0.0) 0.0) 50.0)) ; physics: 50.0e Spawn Changeling (181) cost
           (hash-set! seen-ov oid #t)
@@ -1525,7 +1541,6 @@
           (when (and (not on-fix-vp?)
                      (not hold-for-contam?)
                      (= (spell-unit-claim-count claims 'spawn-changeling oid frame) 0))
-            (define osid (resolved-batch-owner oid sid))
             (when (and (spell-claim-unit?! claims 'spawn-changeling oid frame 336 #:caster-tag oid)
                        (emit-batch!
                         (tactical-command-batch osid 'control-group #f
@@ -1596,16 +1611,44 @@
                 [else #f]))
         (define pf (max (hash-ref mode-ht0d uid -9999)
                         (hash-ref sw-ht0d uid -9999)
+                        (hash-ref mode-ht0d (cons uid 'offscreen-siege-try) -9999)
                         (hash-ref mode-ht0d (cons uid 'offscreen-burrow-try) -9999)))
+        (define-values (ux uy) (uh-xy u cam-x cam-y))
+        (define retreating-main? (and (eq? sid 'main-army) (eq? sstate 'retreat)))
+        (define enemy-combat-22?
+          (and (eq? unroot-ab 'unsiege)
+               (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 22.0 ; physics: 22.0t SiegeTank inter-wave threat envelope
+                                     (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                     #:include-bldgs? #f)))
+        (when (and (eq? unroot-ab 'unsiege)
+                   (or enemy-combat-22? (fl> (uh-weapon-cd-frames u) 0.05))) ; physics: >0.05f active cannon cd records combat contact
+          (hash-set! mode-ht0d (cons uid 'tank-last-contact-f) frame))
+        (define melee-overrun?
+          (and (eq? unroot-ab 'unsiege)
+               (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 2.2 ; physics: <=2.2t inside SiegeTank 2.0t blind spot
+                                     (lambda (ee _d2)
+                                       (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                     #:include-bldgs? #f)))
+        (define last-contact-f (hash-ref mode-ht0d (cons uid 'tank-last-contact-f) -9999))
+        (define recent-contact-18s?
+          (and (>= last-contact-f 0) (>= frame last-contact-f)
+               (< (- frame last-contact-f) SIEGE-CONTACT-HOLD-DWELL-FRAMES)))
+        (define hold-tank-sieged?
+          (and (eq? unroot-ab 'unsiege)
+               (not retreating-main?)
+               (not melee-overrun?)
+               (or enemy-combat-22? recent-contact-18s?)))
         (when (and unroot-ab
                    (not (hash-has-key? acted-tags uid))
-                   (or (< pf 0) (< frame pf) (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
+                   (not hold-tank-sieged?)
+                   (or melee-overrun? retreating-main? (< pf 0) (< frame pf) (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
                    (>= (- frame (hash-ref mode-ht0d (cons uid 'offscreen-unroot-try) -9999)) 16)) ; physics: 16f off-screen retry cd
-          (define-values (ux uy) (uh-xy u cam-x cam-y))
           (when (and (not (and fix0d? (point-in-budget-viewport? budget ux uy)))
-                     (fl> (dist2d ux uy vg-x vg-y) 20.0) ; physics: >20.0t stranded behind advancing squad vanguard
-                     (fl> (dist2d ux uy gx gy) vg-d)
-                     (not (pass-0d-any-real-enemy-within? fp ux uy 15.0))) ; physics: 15.0t zero-enemy unroot clearance
+                     (or melee-overrun?
+                         retreating-main?
+                         (and (fl> (dist2d ux uy vg-x vg-y) 20.0) ; physics: >20.0t stranded behind advancing squad vanguard
+                              (fl> (dist2d ux uy gx gy) vg-d)
+                              (not (pass-0d-any-real-enemy-within? fp ux uy 15.0))))) ; physics: 15.0t zero-enemy unroot clearance
             (hash-set! by-ab unroot-ab (cons uid (hash-ref by-ab unroot-ab '()))))))
       (for ([ab (in-list '(unsiege morph-liberator-aa lurker-unburrow widow-mine-unburrow))]
             #:when (and (> (rem-off-fn) 0) (pair? (hash-ref by-ab ab '()))))
@@ -1806,7 +1849,8 @@
                                #:owm-tech-entropy [owm-tech-entropy 0.0]
                                #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
                                #:max-batches [max-batches 2]
-                               #:max-offscreen-batches [max-offscreen-batches #f])
+                               #:max-offscreen-batches [max-offscreen-batches #f]
+                               #:prior-acted-tags [prior-acted-tags #f])
   (define frame (fairplay-tactical-budget-frame budget))
   (define-values (map-home-x map-home-y map-nat-x map-nat-y map-enemy-x map-enemy-y)
     (resolve-map-home-and-enemy-xy fp))
@@ -1849,6 +1893,13 @@
                (if init-nova-req (list init-nova-req) '())))
 
   (define acted-tags (make-hasheqv))
+  (cond
+    [(hash? prior-acted-tags)
+     (for ([(t v) (in-hash prior-acted-tags)] #:when v)
+       (hash-set! acted-tags t #t))]
+    [(list? prior-acted-tags)
+     (for ([t (in-list prior-acted-tags)] #:when (exact-integer? t))
+       (hash-set! acted-tags t #t))])
   (define batches-rev '())
   (define rem-batches max-batches)
   (define rem-off-batches
@@ -3382,7 +3433,9 @@
                 (tactical-command-batch sid 'viewport-type-click #t
                                         'batch-ability-no-target 'siege-mode
                                         siege-up-tags 0 #f #f #f))
-           (mark-mode-toggled! siege-up-tags)))
+           (mark-mode-toggled! siege-up-tags)
+           (for ([tid (in-list siege-up-tags)])
+             (hash-set! mode-last-ht (cons tid 'tank-last-contact-f) frame))))
        (when (> rem-batches 0)
          (define sieged-tanks
            (for/list ([u (in-list onscreen-units)]
@@ -3390,6 +3443,14 @@
                                   (not (hash-has-key? acted-tags (uh-tag u)))
                                   (eq? (uh-sym u) 'siege-tank-sieged)))
              u))
+         (for ([u (in-list sieged-tanks)])
+           (define tid (uh-tag u))
+           (define-values (ux uy) (uh-xy u cam-x cam-y))
+           (when (or (fl> (uh-weapon-cd-frames u) 0.05) ; physics: >0.05f active cannon cd records combat contact
+                     (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 22.0 ; physics: 22.0t SiegeTank threat horizon
+                                           (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                           #:include-bldgs? #f))
+             (hash-set! mode-last-ht (cons tid 'tank-last-contact-f) frame)))
          (define fallback-empty-view? (null? (squad-view-unit-tags squad-view)))
          (define (owned-by-this-squad? tid)
            (not (and fallback-empty-view?
@@ -3400,17 +3461,29 @@
            (and (not (eq? sid 'home-defense))
                 (or (and (eq? sid 'main-army) (eq? sstate 'commit))
                     (and main-squad-view (eq? (squad-view-state main-squad-view) 'commit)))))
-         (define far-unsiege-thresh (if multi-tank-line? 26.5 18.0)) ; physics: 26.5t multi-Tank leapfrog envelope vs 18.0t solo clear unsiege
+         (define far-unsiege-thresh (if multi-tank-line? 26.5 22.0)) ; physics: 26.5t multi-Tank leapfrog vs 22.0t solo clear unsiege
          (define base-far-idle-unsiege
            (for/list ([u (in-list sieged-tanks)]
                       #:when (let ([tid (uh-tag u)])
                                (and (owned-by-this-squad? tid)
                                     (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                                      (or (and (mode-dwell-ready? tid)
+                                      (define lcf (hash-ref mode-last-ht (cons tid 'tank-last-contact-f) -9999))
+                                      (define recent-c18?
+                                        (and (>= lcf 0) (>= frame lcf)
+                                             (< (- frame lcf) SIEGE-CONTACT-HOLD-DWELL-FRAMES)))
+                                      (define melee-ov?
+                                        (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 2.2 ; physics: <=2.2t melee overrun blind spot
+                                                              (lambda (ee _d2)
+                                                                (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                                              #:include-bldgs? #f))
+                                      (or melee-ov?
+                                          (and (mode-dwell-ready? tid)
+                                               (or (eq? sstate 'retreat) (not recent-c18?))
                                                (fl> (nearest-tank-hold-dist-to ux uy) far-unsiege-thresh))
                                           (and (>= (- frame (hash-ref mode-last-ht tid -9999)) 160) ; pro-data: 160f blind uphill siege timeout
                                                (>= (tank-blind-nofire-frames u) 160)
-                                               (fl> (nearest-live-or-spotted-ground-enemy-dist-to ux uy) 13.0) ; physics: 0 live/spotted targets in 13.0t
+                                               (fl> (nearest-live-or-spotted-ground-enemy-dist-to ux uy)
+                                                    (if multi-tank-line? 18.0 13.0)) ; physics: live visible 13..18t Tank duel uses fractional leapfrog cap
                                                (fl<= (nearest-ground-enemy-dist-to ux uy)
                                                      (if multi-tank-line? 14.5 18.0)))))))) ; physics: <=14.5t blind fog-snapshot cliff lock
              (uh-tag u)))
@@ -4195,9 +4268,10 @@
                                             (list uid) 0 #f #f #f)))]
                 [else
                  (hash-remove! mode-ht-sp (cons uid 'oracle-beam-since))
-                 (when (and (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 100.0) ; governor-param: >=100 energy defensive Stasis Ward
+                 (when (and (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 100.0) ; physics: 50.0e Stasis Ward + >=50.0e reserve for Revelation/PulsarBeam
                             (fl> (nearest-enemy-dist-to ux uy) 12.0) ; physics: safe peacetime choke trap placement
-                            (> (- frame (hash-ref mode-ht-sp (cons uid 'stasis-ward) -9999)) 672) ; pro-data: 30s Stasis Ward spacing
+                            (>= (- frame (hash-ref mode-ht-sp 'oracle-stasis-global-f -9999)) 1008) ; pro-data: >=45s (1008f) global Stasis Ward cooldown
+                            (= (spell-unit-claim-count claims 'oracle-stasis-global-cd 1 frame) 0)
                             (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
                               (and (eq? (uh-sym b) 'nexus)
                                    (let-values ([(bx0 by0) (uh-xy b ux uy)])
@@ -4212,13 +4286,21 @@
                      (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) map-home-x map-home-y 18.0))]) ; physics: 18.0t Main Nexus breach check
                        (and (not (fp-entry-bldg? ee))
                             (not (memq (fp-entry-sym ee) '(overlord observer overseer larva egg))))))
-                   (when (or main-breached-18?
-                             (fl> (dist2d map-home-x map-home-y wx wy) 18.0)) ; physics: >18.0t clear of own Main Nexus unless Main breached
-                     (hash-set! mode-ht-sp (cons uid 'stasis-ward) frame)
-                     (emit-batch!
-                      (tactical-command-batch usid 'single-caster #t
-                                              'cast-point 'stasis-ward
-                                              (list uid) 0 wx wy #f))))])]
+                   (define region-trap-16?
+                     (fp-grid-ormap-within ally-all-g wx wy 16.0 ; pro-data: <=1 live OracleStasisTrap within 16.0t region
+                                           (lambda (ae _d2)
+                                             (and (memq (fp-entry-sym ae) '(oracle-stasis-trap stasis-ward)) #t))
+                                           #:include-bldgs? #t))
+                   (when (and (not region-trap-16?)
+                              (or main-breached-18?
+                                  (fl> (dist2d map-home-x map-home-y wx wy) 18.0))) ; physics: >18.0t clear of own Main Nexus unless Main breached
+                     (when (emit-batch!
+                            (tactical-command-batch usid 'single-caster #t
+                                                    'cast-point 'stasis-ward
+                                                    (list uid) 0 wx wy #f))
+                       (hash-set! mode-ht-sp (cons uid 'stasis-ward) frame)
+                       (hash-set! mode-ht-sp 'oracle-stasis-global-f frame)
+                       (spell-claim-unit?! claims 'oracle-stasis-global-cd 1 frame 1008 #:caster-tag uid))))])]
              ;; Phoenix Graviton Beam (173) on high-value ground target when >=1 air-capable ally can shoot it
              [(and (eq? usym 'phoenix)
                    (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 50.0) ; physics: 50.0 energy Graviton Beam cost

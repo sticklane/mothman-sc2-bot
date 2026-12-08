@@ -1248,6 +1248,83 @@
                  "Primary recon waypoint emits batch-move with queue?=#f")
      (check-true (and (pair? bs-q1) (eq? (tactical-command-batch-kind (first bs-q1)) 'batch-move) (tactical-command-batch-queue? (first bs-q1)))
                  "Follow-up recon waypoint emits shift-queued batch-move with queue?=#t"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 9. Wave 46 Lane 1: W46-OPEN-1 Recon-Scout/Pass-0d Disjointness,
+   ;;    O1 Zerg Speed-Tier Anchor + Home-Defense Cohesion & O2b Viking/VoidRay Convoy Leash
+   ;; --------------------------------------------------------------------------
+   (test-case "W46-9a: Pass 1b/0d Overseer 'recon-scout zero duplicate same-tick tag + O1 Zerg speed-tier anchor & home-defense cohesion + O2b Viking/VoidRay leash"
+     ;; 1. W46-OPEN-1 (#5184806): Overseer owned by 'recon-scout with energy >= 50 active on-screen while Pass 1b + Pass 0d runs
+     (define reg-ov (make-squad-registry))
+     (define ov-tag 4368105)
+     (define ov-recon (mk-unit ov-tag 'overseer 80.0 80.0 #:energy 75.0 #:flying? #t))
+     (hash-set! (squad-registry-tag-owner reg-ov) ov-tag 'recon-scout)
+     (define rsq-ov (hash-ref (squad-registry-squads reg-ov) 'recon-scout))
+     (set-squad-record-state! rsq-ov 'stage)
+     (set-squad-record-anchor-x! rsq-ov 120.0)
+     (set-squad-record-anchor-y! rsq-ov 120.0)
+     (define fp-ov (build-frame-perception 13440 (list ov-recon) (list (mk-bldg 19000 'lair 32.0 32.0)) '() '() #:race 'Zerg))
+     (define bs-ov
+       (step-squad-micro! reg-ov (make-squad-ability-state) fp-ov
+                          (list (squad-view 'recon-scout 'stage (list ov-tag) #f 80.0 80.0 0.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 13440 #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'recon-scout #:max-onscreen-batches 3 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define seen-ov (make-hasheqv))
+     (for ([b (in-list bs-ov)])
+       (for ([t (in-list (tactical-command-batch-unit-tags b))])
+         (check-false (hash-has-key? seen-ov t)
+                      (format "Pass 1 + Pass 1b/0d must NEVER emit duplicate same-tick command for tag ~a" t))
+         (hash-set! seen-ov t #t)))
+     (check-true (hash-has-key? seen-ov ov-tag) "On-screen recon-scout Overseer still receives its primary move command")
+
+     ;; 2. O1 (#5183221): Zerg Ravager/Hydra speed-tier anchor fallback + home-defense cohesion when Banes/Lings sprint >9t ahead
+     (define ravs-6 (for/list ([i (in-range 6)]) (mk-unit (+ 19101 i) 'ravager 155.0 (+ 77.0 (* 0.4 i))))) ; 18 sup
+     (define hyds-2 (for/list ([i (in-range 2)]) (mk-unit (+ 19111 i) 'hydralisk 155.5 (+ 78.0 (* 0.5 i))))) ; 4 sup -> 22 sup >= 30%
+     (define banes-6 (for/list ([i (in-range 6)]) (mk-unit (+ 19121 i) 'baneling 135.0 (+ 94.0 (* 0.3 i))))) ; 3 sup, >25t ahead!
+     (define lings-12 (for/list ([i (in-range 12)]) (mk-unit (+ 19131 i) 'zergling 134.0 (+ 95.0 (* 0.25 i))))) ; 6 sup, >25t ahead!
+     (define z-mix (append ravs-6 hyds-2 banes-6 lings-12))
+     (define z-tags (map (lambda (u) (hash-ref u 'id)) z-mix))
+     (define z-ths (list (mk-bldg 19100 'hatchery 175.0 73.0) (mk-bldg 19109 'hatchery 149.0 71.0)))
+     (define e-stks-far (for/list ([i (in-range 8)]) (mk-unit (+ 19181 i) 'stalker 121.0 (+ 105.0 (* 0.4 i))))) ; >30t from THs
+     (define fp-zdef (build-frame-perception 12000 z-mix z-ths e-stks-far '() #:race 'Zerg))
+     (define zp-hd (compute-convoy-anchor-paced-target fp-zdef 'home-defense 'commit z-tags 121.0 106.0 175.0 73.0))
+     (check-not-false zp-hd "O1: home-defense Zerg Ling/Bane >9t ahead of Ravager/Hydra activates speed-tier anchor cohesion")
+     (check-true (vector-ref zp-hd 4) "O1: Overextended Banes/Lings >9t ahead of Ravager/Hydra mark overextended?=#t")
+     (check-true (< (abs (- (vector-ref zp-hd 2) 155.0)) 2.0) "O1: Convoy anchors on slower Ravager/Hydra ranged core @(155,78)")
+     ;; Release immediately if enemy actively attacks an allied Hatchery within <=10t!
+     (define e-stks-breach (for/list ([i (in-range 4)]) (mk-unit (+ 19191 i) 'stalker 153.0 (+ 74.0 (* 0.4 i))))) ; 5t from Nat Hatch!
+     (define fp-zbr (build-frame-perception 12020 z-mix z-ths e-stks-breach '() #:race 'Zerg))
+     (check-false (compute-convoy-anchor-paced-target fp-zbr 'home-defense 'commit z-tags 153.0 74.0 175.0 73.0)
+                  "O1: Active <=10t TownHall breach immediately releases home-defense convoy leash")
+
+     ;; 3. O2b (#5183215): 8 Vikings + Bio ground core (>=25% ground sup) leashes Vikings so they never dive solo into Tempests!
+     (define bio-core (append (for/list ([i (in-range 8)]) (mk-unit (+ 19201 i) 'marine 70.0 (+ 79.0 (* 0.3 i))))
+                              (for/list ([i (in-range 4)]) (mk-unit (+ 19211 i) 'marauder 70.5 (+ 79.5 (* 0.4 i)))))) ; 16 sup ground
+     (define viks-8 (for/list ([i (in-range 8)]) (mk-unit (+ 19221 i) 'viking-fighter 94.0 (+ 79.0 (* 0.4 i)) #:flying? #t))) ; 16 sup air, 24t ahead!
+     (define tvp-u (append bio-core viks-8))
+     (define tvp-tags (map (lambda (u) (hash-ref u 'id)) tvp-u))
+     (define e-temps (for/list ([i (in-range 6)]) (mk-unit (+ 19291 i) 'tempest 122.0 (+ 78.0 (* 0.6 i)) #:flying? #t)))
+     (define fp-vik (build-frame-perception 17000 tvp-u (list (mk-bldg 19200 'orbital-command 32.0 32.0)) e-temps '() #:race 'Terran))
+     (define vp-vik (compute-convoy-anchor-paced-target fp-vik 'main-army 'commit tvp-tags 122.0 80.0 32.0 32.0))
+     (check-not-false vp-vik "O2b: 8 Vikings with >=25% ground Bio core stay on convoy anchor tether")
+     (check-true (vector-ref vp-vik 4) "O2b: Vikings 24t ahead of Bio core mark overextended?=#t and pull back to Bio")
+     (check-true (< (abs (- (vector-ref vp-vik 2) 70.25)) 1.5) "O2b: Bio+Viking convoy anchors on Bio ground core @(70,80)")
+     ;; Also verify VoidRay + Stalker air-escort leash and <30% ranged-core negative guard (pure Ling flood stays fast!)
+     (define stk-4 (for/list ([i (in-range 4)]) (mk-unit (+ 19301 i) 'stalker 70.0 (+ 79.0 (* 0.4 i))))) ; 8 sup ground
+     (define vr-4 (for/list ([i (in-range 4)]) (mk-unit (+ 19311 i) 'void-ray 95.0 (+ 79.0 (* 0.4 i)) #:flying? #t))) ; 16 sup air (gnd=33% >= 25%)
+     (define pv-u (append stk-4 vr-4))
+     (define fp-vr (build-frame-perception 17020 pv-u (list (mk-bldg 19300 'nexus 32.0 32.0)) e-temps '() #:race 'Protoss))
+     (define vp-vr (compute-convoy-anchor-paced-target fp-vr 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) pv-u) 122.0 80.0 32.0 32.0))
+     (check-not-false vp-vr "O2b: VoidRays with >=25% ground Stalker core stay on convoy anchor tether")
+     (check-true (vector-ref vp-vr 4) "O2b: VoidRays 25t ahead of Stalker core mark overextended?=#t")
+     ;; Negative guard: 1 Roach (2 sup) + 20 Zerglings (10 sup) -> ranged core = 16.7% < 30% -> no speed-tier leash!
+     (define flood-u (cons (mk-unit 19401 'roach 70.0 80.0)
+                           (for/list ([i (in-range 20)]) (mk-unit (+ 19411 i) 'zergling 95.0 (+ 78.0 (* 0.2 i))))))
+     (define fp-fl (build-frame-perception 12040 flood-u (list (mk-bldg 19400 'hatchery 32.0 32.0)) e-stks-far '() #:race 'Zerg))
+     (check-false (compute-convoy-anchor-paced-target fp-fl 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) flood-u) 121.0 106.0 32.0 32.0)
+                  "O1 negative guard: <30% slower ranged core does not hold back a Ling flood"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

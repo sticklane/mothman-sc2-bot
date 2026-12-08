@@ -6500,7 +6500,22 @@
                                    #:destroyed-th-pads (list (vector 97.0 77.0 3000) (vector 97.0 77.0 5000)) ; k=2 -> 5376f cd!
                                    #:frame 9000 #:posture 'hold)) ; +4000f > 2688f but < 5376f!
   (check-true (and (= p1-sg-x 36.0) (= p1-exp-x 80.0))
-              "w45-p1: 14.5t SiegeTank blocks center pad, resource+risk ranking picks richest safe pad, and k=2 backoff blocks for 5376f"))
+              "w45-p1: 14.5t SiegeTank blocks center pad, resource+risk ranking picks richest safe pad, and k=2 backoff blocks for 5376f")
+
+  ;; W46-O7c (#5183218): Reject pads with live/OWM enemy combat within 18.0t in last 120s OR >= 2 recent worker deaths within 14.0t
+  (define pads-o7c (list (hash 'x 58.0 'y 32.0 'remaining-resources 12000) ; natural camped by OWM Tempest at 16.5t
+                         (hash 'x 97.0 'y 77.0 'remaining-resources 12000) ; pad with 2 recent worker deaths within 14.0t
+                         (hash 'x 36.0 'y 88.0 'remaining-resources 10000))) ; safest uncontested mineral-rich pad
+  (define ths-o7c (list (hash 'id 1 'type 'nexus 'x 32.0 'y 32.0)))
+  (define-values (o7c-x _o7c-y)
+    (select-uncamped-expansion-pad
+     pads-o7c #t
+     #:base-x 32.0 #:base-y 32.0 #:nat-x 58.0 #:nat-y 32.0 #:third-x 97.0 #:third-y 77.0
+     #:enemy-x 150.0 #:enemy-y 150.0 #:townhalls ths-o7c #:frame 20000 #:posture 'hold
+     #:owm-enemy-units (list (hash 'id 701 'type 'tempest 'x 74.5 'y 32.0 'last-seen-frame 18500)) ; 16.5t <= 18.0t, 67s <= 120s
+     #:worker-deaths (list (vector 90.0 77.0 19200) (vector 102.0 77.0 19600)))) ; 2 deaths within 14.0t
+  (check-true (= o7c-x 36.0)
+              "w46-o7c: Rejects natural with OWM Tempest <=18t & pad with >=2 worker deaths <=14t in favor of safest uncontested pad"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

@@ -1018,7 +1018,7 @@
            (= ab-id 18))) ; physics: SC2 HOLD_POSITION = 18
     (define active-claim-set
       (cond
-        [(memv ab-id '(195 196 197 198 3673 3674 3690)) claimed-rally-tags]
+        [(memv ab-id '(195 196 197 198 211 3673 3674 3690)) claimed-rally-tags]
         [post-build-queued-gather? claimed-post-build-gather-tags]
         [shift-queued-hold? claimed-queued-hold-tags]
         [else claimed-tags]))
@@ -1087,7 +1087,7 @@
                    (cons (vector eff-prio grp-sym ab-id itx ity fresh-tags)
                          queued-pt-buckets-rev)))]
         [(and (eq? (intent-cmd-target-kind it*) 'point)
-              (memv ab-id '(16 17 23 3673 3674 3794 3795)))
+              (memv ab-id '(16 17 23 211 3673 3674 3794 3795)))
          (define key (list (intent-cmd-squad-or-group-id it*) ab-id (intent-cmd-queue? it*)))
          (hash-set! squad-pt-groups key (cons it* (hash-ref squad-pt-groups key '())))]
         ;; 5. Point-targeted builds, Warp-Ins, and precision AoE spells: preserve distinct points,

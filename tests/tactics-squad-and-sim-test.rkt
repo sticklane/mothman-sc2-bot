@@ -4269,6 +4269,91 @@
   (check-equal? (length (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'corrosive-bile)) bs-rav3)) 3
                 "3 ready Ravagers in range must fire 3 rapid Corrosive Bile batches in a single step"))
 
+(test-case "Wave 46 Lane 2: W46-OPEN-1 Pass 0d Overseer prior-acted/active-sid exclusion, W46-OPEN-5d Tank dwell, & O8e 13.5t GS"
+  ;; (1) W46-OPEN-1: #:prior-acted-tags skips already-moved Overseer; Pass 0d skips 'recon-scout & active-onscreen-sid Overseers
+  (define bud-ov (make-default-fairplay-tactical-budget
+                  #:frame 6200 #:cam-x 25.0 #:cam-y 25.0 #:camera-fixated? #t
+                  #:focused-squad-id 'recon-scout #:max-onscreen-batches 2 #:max-offscreen-batches 2))
+  (define ov-u (list (hash-set (mk-unit 110101 'overseer 90.0 90.0 #:energy 75.0 #:z 10.0) 'flying? #t)))
+  (define prior-ht (make-hasheqv (list (cons 110101 #t))))
+  (define-values (bs-ov-prior _a1)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 6200 ov-u '() '() '() #:race 'Zerg)
+                           (squad-view 'detectors-support 'stage '(110101) 'main-army 90.0 90.0 0.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-ov [focused-squad-id 'main-army])
+                           (make-order-ledger) #:max-offscreen-batches 2 #:prior-acted-tags prior-ht))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'spawn-changeling)) bs-ov-prior)
+               "W46-OPEN-1: #:prior-acted-tags must prevent Pass 0d from double-commanding an Overseer")
+  (define-values (bs-ov-recon _a2)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 6200 ov-u '() '() '() #:race 'Zerg)
+                           (squad-view 'home-defense 'stage '() #f 25.0 25.0 0.0 #f)
+                           bud-ov (make-order-ledger) #:max-offscreen-batches 2
+                           #:owner-lookup (lambda (_t) 'recon-scout)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'spawn-changeling)) bs-ov-recon)
+               "W46-OPEN-1: Pass 0d must skip Overseer owned by 'recon-scout / active-onscreen-sid")
+
+  ;; (2) W46-OPEN-5d: SiegeTank stays sieged when enemy combat threat <=22.0t or contact <403f (18s) ago;
+  ;;     unsieges once >=403f clear, or immediately on active retreat / emergency melee-overrun!
+  (define st-tk46 (make-squad-ability-state))
+  (define vg-m46 (for/list ([i (in-range 4)]) (mk-unit (+ 110201 i) 'marine (+ 96.0 (* 0.3 i)) 80.0)))
+  (define tk-rear (mk-unit 110210 'siege-tank-sieged 62.0 80.0))
+  (define all-tk46 (cons tk-rear vg-m46))
+  (define sv-tk46 (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) all-tk46) #f 90.0 80.0 20.0 #f))
+  (define bud-tk46 (make-default-fairplay-tactical-budget
+                    #:frame 7000 #:cam-x 96.0 #:cam-y 80.0 #:camera-fixated? #t
+                    #:max-onscreen-batches 2 #:max-offscreen-batches 4))
+  (define e-mar-20t (list (mk-unit 110291 'marauder 82.0 80.0))) ; 20.0t <= 22.0t from rear Tank
+  (define-values (bs-tk-20t _t1)
+    (step-squad-abilities! st-tk46 (build-frame-perception 7000 all-tk46 '() e-mar-20t '() #:race 'Terran)
+                           sv-tk46 bud-tk46 (make-order-ledger) #:push-target-xy '(140.0 . 80.0) #:max-offscreen-batches 4))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-tk-20t)
+               "W46-OPEN-5d: Tank must stay sieged when enemy combat threat is within <=22.0t (20.0t)")
+  ;; Enemy wave cleared at f=7200 (+200f < 403f): Tank stays sieged during 18s inter-wave dwell!
+  (define-values (bs-tk-dwell _t2)
+    (step-squad-abilities! st-tk46 (build-frame-perception 7200 all-tk46 '() '() '() #:race 'Terran)
+                           sv-tk46 (struct-copy fairplay-tactical-budget bud-tk46 [frame 7200])
+                           (make-order-ledger) #:push-target-xy '(140.0 . 80.0) #:max-offscreen-batches 4))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-tk-dwell)
+               "W46-OPEN-5d: Tank must stay sieged during <18s (403f) post-contact dwell between waves")
+  ;; Active retreat overrides 18s dwell immediately!
+  (define sv-tk46-ret (struct-copy squad-view sv-tk46 [state 'retreat]))
+  (define-values (bs-tk-ret _t3)
+    (step-squad-abilities! st-tk46 (build-frame-perception 7210 all-tk46 '() '() '() #:race 'Terran)
+                           sv-tk46-ret (struct-copy fairplay-tactical-budget bud-tk46 [frame 7210])
+                           (make-order-ledger) #:push-target-xy '(140.0 . 80.0) #:max-offscreen-batches 4))
+  (check-true (not (not (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-tk-ret)))
+              "W46-OPEN-5d: Active retreat must unsiege Tank immediately without waiting 18s")
+  ;; At f=7410 (+410f >= 403f) with 0 enemies: Tank unsieges cleanly!
+  (define-values (bs-tk-done _t4)
+    (step-squad-abilities! st-tk46 (build-frame-perception 7410 all-tk46 '() '() '() #:race 'Terran)
+                           sv-tk46 (struct-copy fairplay-tactical-budget bud-tk46 [frame 7410])
+                           (make-order-ledger) #:push-target-xy '(140.0 . 80.0) #:max-offscreen-batches 4))
+  (check-true (not (not (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-tk-done)))
+              "W46-OPEN-5d: Tank must unsiege once >=403f (18s) elapses with 0 nearby threats")
+
+  ;; (3) O8e: Off-screen Pass 0d Sentry triggers GuardianShield at 13.0t (<=13.5t) vs Tempest, holds vs 1 Marine at 13.0t
+  (define off-sen (list (mk-unit 110301 'sentry 90.0 90.0 #:energy 80.0) (mk-unit 110302 'stalker 91.5 90.0)))
+  (define e-tp-13 (list (hash-set (mk-unit 110311 'tempest 103.0 90.0 #:z 10.0) 'flying? #t)))
+  (define e-mr-13 (list (mk-unit 110312 'marine 103.0 90.0)))
+  (define bud-gs46 (make-default-fairplay-tactical-budget
+                    #:frame 7500 #:cam-x 25.0 #:cam-y 25.0 #:camera-fixated? #t #:max-offscreen-batches 2))
+  (define-values (bs-gs-tp _g1)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 7500 off-sen '() e-tp-13 '() #:race 'Protoss)
+                           (squad-view 'main-army 'commit '(110301 110302) #f 90.5 90.0 4.0 #f)
+                           bud-gs46 (make-order-ledger) #:max-offscreen-batches 2))
+  (check-true (not (not (findf (lambda (b) (and (eq? (tactical-command-batch-ability-sym b) 'guardian-shield)
+                                                (not (tactical-command-batch-requires-viewport? b)))) bs-gs-tp)))
+              "O8e: Pass 0d Sentry must pop off-screen GuardianShield at 13.0t (<=13.5t) vs Tempest")
+  (define-values (bs-gs-mr _g2)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 7500 off-sen '() e-mr-13 '() #:race 'Protoss)
+                           (squad-view 'main-army 'commit '(110301 110302) #f 90.5 90.0 4.0 #f)
+                           bud-gs46 (make-order-ledger) #:max-offscreen-batches 2))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'guardian-shield)) bs-gs-mr)
+               "O8e: Pass 0d Sentry must NOT pop GuardianShield for a single short-range Marine at 13.0t"))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

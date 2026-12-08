@@ -4831,6 +4831,8 @@
                             #:rush-posterior rush-post)
       0.55))
 
+(define *placement-enemy-combat-sightings* (make-hash)) ; physics: per-match rolling 120s (2688f) combat-sighting memory for fogged pads
+
 ;; Selects an unowned, uncamped expansion pad `(values x y)` avoiding proxy-blocked natural or enemy side.
 (define (select-uncamped-expansion-pad expansion-pads
                                        [prefer-natural? #f]
@@ -4854,7 +4856,9 @@
                                        #:destroyed-th-pads [destroyed-th-pads '()]
                                        #:posture [posture 'hold]
                                        #:mineral-patches [mineral-patches '()]
-                                       #:geysers [geysers '()])
+                                       #:geysers [geysers '()]
+                                       #:owm-enemy-units [owm-enemy-units '()]
+                                       #:worker-deaths [worker-deaths '()])
   (define e-units (if (list? enemy-units) enemy-units '()))
   (define e-bldgs (if (list? enemy-bldgs) enemy-bldgs '()))
   (define a-combat (if (list? ally-combat-units) ally-combat-units '()))
@@ -4862,6 +4866,24 @@
   (define dead-pads (if (list? destroyed-th-pads) destroyed-th-pads '()))
   (define min-recs (if (list? mineral-patches) mineral-patches '()))
   (define gey-recs (if (list? geysers) geysers '()))
+  (define owm-e-units (if (list? owm-enemy-units) owm-enemy-units '()))
+  (define wk-deaths (if (list? worker-deaths) worker-deaths '()))
+  (define live-mem-sightings
+    (if (and live-obs? (>= frame 2500)) ; pro-data: >= 2500f post-opening fog memory of camping combat units
+        (let* ([mkey (list base-x base-y enemy-x enemy-y)]
+               [prev-entry (hash-ref *placement-enemy-combat-sightings* mkey #f)]
+               [prev-f (if (pair? prev-entry) (car prev-entry) -1)]
+               [prev-pts (if (and (pair? prev-entry) (<= prev-f frame)) (cdr prev-entry) '())]
+               [pruned (filter (lambda (v) (and (>= frame (vector-ref v 2)) (<= (- frame (vector-ref v 2)) 2688))) ; physics: 120.0s (2688f) memory
+                               prev-pts)]
+               [new-pts (for/list ([eu (in-list e-units)]
+                                   #:when (and (placement-combat-unit-record? eu)
+                                               (real? (hash-ref eu 'x #f)) (real? (hash-ref eu 'y #f))))
+                          (vector (exact->inexact (hash-ref eu 'x)) (exact->inexact (hash-ref eu 'y)) frame))]
+               [merged (take (append new-pts pruned) (min 256 (+ (length new-pts) (length pruned))))]) ; governor-param: bounded 256-entry ring
+          (hash-set! *placement-enemy-combat-sightings* mkey (cons frame merged))
+          merged)
+        '()))
   (define (combat-rec-supply rec)
     (define exp-s (and (hash? rec) (hash-ref rec 'supply #f)))
     (cond
@@ -4957,13 +4979,58 @@
                    (<= (dist2d nat-x nat-y (hash-ref eu 'x 9999) (hash-ref eu 'y 9999))
                        SC2-NATURAL-BLOCK-RADIUS)))
             e-units))
+  (define (combat-rec-recent-within-18t? rec px py)
+    (cond
+      [(and (vector? rec) (>= (vector-length rec) 3)
+            (real? (vector-ref rec 0)) (real? (vector-ref rec 1)) (real? (vector-ref rec 2)))
+       (define rf (vector-ref rec 2))
+       (and (<= (dist2d px py (exact->inexact (vector-ref rec 0)) (exact->inexact (vector-ref rec 1))) 18.0) ; physics: 18.0t combat threat radius
+            (or (<= frame 0) (and (>= frame rf) (<= (- frame rf) 2688))))] ; physics: 120.0s (2688f) recent combat memory
+      [(placement-combat-unit-record? rec)
+       (define rf (or (hash-ref rec 'last-seen-frame #f) (hash-ref rec 'frame #f)))
+       (and (<= (dist2d px py (hash-ref rec 'x 9999.0) (hash-ref rec 'y 9999.0)) 18.0) ; physics: 18.0t combat threat radius
+            (or (not (real? rf)) (<= frame 0) (and (>= frame rf) (<= (- frame rf) 2688))))] ; physics: 120.0s (2688f) recent OWM memory
+      [else #f]))
+  (define (pad-recent-worker-deaths-14t px py)
+    (for/sum ([wd (in-list wk-deaths)])
+      (cond
+        [(and (vector? wd) (>= (vector-length wd) 3)
+              (real? (vector-ref wd 0)) (real? (vector-ref wd 1)) (real? (vector-ref wd 2)))
+         (define df (vector-ref wd 2))
+         (define cnt (if (and (>= (vector-length wd) 4) (exact-positive-integer? (vector-ref wd 3))) (vector-ref wd 3) 1))
+         (if (and (<= (dist2d px py (exact->inexact (vector-ref wd 0)) (exact->inexact (vector-ref wd 1))) 14.0) ; physics: 14.0t worker-death danger radius
+                  (or (<= frame 0) (and (>= frame df) (<= (- frame df) 2688)))) ; physics: 120.0s (2688f) recent worker deaths
+             cnt 0)]
+        [(and (hash? wd) (real? (hash-ref wd 'x #f)) (real? (hash-ref wd 'y #f)))
+         (define df (or (hash-ref wd 'frame #f) (hash-ref wd 'death-frame #f) frame))
+         (define cnt (let ([c (hash-ref wd 'count 1)]) (if (exact-positive-integer? c) c 1)))
+         (if (and (<= (dist2d px py (exact->inexact (hash-ref wd 'x)) (exact->inexact (hash-ref wd 'y))) 14.0) ; physics: 14.0t worker-death danger radius
+                  (or (<= frame 0) (and (real? df) (>= frame df) (<= (- frame df) 2688))))
+             cnt 0)]
+        [(and (pair? wd) (pair? (car wd)) (real? (caar wd)) (real? (cdar wd)) (real? (cdr wd)))
+         (define df (cdr wd))
+         (if (and (<= (dist2d px py (exact->inexact (caar wd)) (exact->inexact (cdar wd))) 14.0)
+                  (or (<= frame 0) (and (>= frame df) (<= (- frame df) 2688))))
+             1 0)]
+        [else 0])))
+  (define (pad-threat-rejected? px py)
+    (define enemy-combat-18t?
+      (or (ormap (lambda (eu) (combat-rec-recent-within-18t? eu px py)) e-units)
+          (ormap (lambda (ou) (combat-rec-recent-within-18t? ou px py)) owm-e-units)
+          (ormap (lambda (mv) (combat-rec-recent-within-18t? mv px py)) live-mem-sightings)))
+    (or (>= (pad-recent-worker-deaths-14t px py) 2) ; physics: >= 2 recent worker deaths within 14.0t marks lethal camped pad
+        (and enemy-combat-18t?
+             (not (and (eq? posture 'attack)
+                       (not (enemy-siege-within-15t? px py))
+                       (>= (ally-army-within-14t px py) 24.0)))))) ; pro-data: >= 24.0 escorted attack army with 0 siege clears pad
   (define natural-blocked?
     (or obs-natural-blocked?
         (if (and (<= (length ths) 1)
                  (< frame 2500)) ; pro-data: 2500f (~111.6s) natural expansion timing window
             (or (pair? nat-bldg-blockers)
                 (>= (length nat-combat-blockers) 2)) ; physics: block only on enemy structure or >= 2 combat units
-            (>= (camped-post nat-x nat-y) 0.55)))) ; governor-param: 0.55 Bayesian camp posterior threshold
+            (or (>= (camped-post nat-x nat-y) 0.55) ; governor-param: 0.55 Bayesian camp posterior threshold
+                (pad-threat-rejected? nat-x nat-y)))))
   (cond
     [(and prefer-natural?
           (not natural-blocked?)
@@ -4980,6 +5047,7 @@
                  (define py (cdr pt))
                  (and (not (pad-already-owned? px py base-x base-y ths))
                       (not (destroyed-outer-pad-blocked? px py))
+                      (not (pad-threat-rejected? px py))
                       (or (not natural-blocked?)
                           (> (dist2d px py nat-x nat-y) 7.0))
                       (or (not live-obs?)

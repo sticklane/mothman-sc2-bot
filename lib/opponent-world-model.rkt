@@ -2087,21 +2087,21 @@
                  (and (hash-has-key? au 'max-hp)
                       (< cur-hp (- (exact->inexact (hash-ref au 'max-hp cur-hp)) 0.5))))))
       (or hit? grav? took-air-dmg?)))
-  (define confirmed-detected-non-halluc-phoenix?
+  (define phoenix-inside-det-85?
     (and (pair? vis-phoenix-pts)
          (or (for/or ([au (in-list ally-units)] #:when (hash? au))
                (and (memq (unit-type-sym au) '(observer observer-siege-mode raven overseer overseer-siege-mode))
                     (let ([ax (exact->inexact (hash-ref au 'x base-x))]
                           [ay (exact->inexact (hash-ref au 'y base-y))])
                       (for/or ([pt (in-list vis-phoenix-pts)])
-                        (<= (dist2 ax ay (car pt) (cdr pt)) 121.0))))) ; physics: <= 11.0t^2 mobile detector range reveals hallucinations
+                        (<= (dist2 ax ay (car pt) (cdr pt)) 72.25))))) ; physics: strictly <= 8.5t^2 inside mobile detector range
              (for/or ([ab (in-list ally-bldgs)] #:when (hash? ab))
                (and (memq (sc2-canonical-structure-sym (unit-type-sym ab)) '(missile-turret photon-cannon spore-crawler))
                     (>= (exact->inexact (hash-ref ab 'build-progress 1.0)) 0.99)
                     (let ([ax (exact->inexact (hash-ref ab 'x base-x))]
                           [ay (exact->inexact (hash-ref ab 'y base-y))])
                       (for/or ([pt (in-list vis-phoenix-pts)])
-                        (<= (dist2 ax ay (car pt) (cdr pt)) 121.0))))) ; physics: <= 11.0t^2 static detector range reveals hallucinations
+                        (<= (dist2 ax ay (car pt) (cdr pt)) 72.25))))) ; physics: strictly <= 8.5t^2 inside static detector range
              (let ([effs (hash-ref obs 'effects '())])
                (and (list? effs)
                     (for/or ([ef (in-list effs)] #:when (hash? ef))
@@ -2113,7 +2113,22 @@
                            (let ([sx (exact->inexact (hash-ref ef 'x))]
                                  [sy (exact->inexact (hash-ref ef 'y))])
                              (for/or ([pt (in-list vis-phoenix-pts)])
-                               (<= (dist2 sx sy (car pt) (cdr pt)) 169.0)))))))))) ; physics: <= 13.0t^2 Scanner Sweep detection reveals hallucinations
+                               (<= (dist2 sx sy (car pt) (cdr pt)) 72.25)))))))))) ; physics: strictly <= 8.5t^2 inside Scanner Sweep range
+  (define prev-phx-det-f (hash-ref ring-st 'non-halluc-phoenix-det-last-frame -9999)) ; physics: uninitialized frame sentinel
+  (define prev-phx-det-streak (hash-ref ring-st 'non-halluc-phoenix-det-streak 0))
+  (define phx-det-streak-now
+    (cond
+      [(not phoenix-inside-det-85?) 0]
+      [(= frame prev-phx-det-f) prev-phx-det-streak]
+      [(and (> frame prev-phx-det-f) (<= (- frame prev-phx-det-f) 48)) ; physics: <= 48f (~2.1s) consecutive observation step
+       (+ prev-phx-det-streak 1)]
+      [else 1]))
+  (hash-set! ring-st 'non-halluc-phoenix-det-streak phx-det-streak-now)
+  (when phoenix-inside-det-85?
+    (hash-set! ring-st 'non-halluc-phoenix-det-last-frame frame))
+  (define confirmed-detected-non-halluc-phoenix?
+    (and phoenix-inside-det-85?
+         (>= phx-det-streak-now 2))) ; physics: >= 2 consecutive obs frames <= 8.5t inside detector range excludes single-frame hallucination edge
   (define real-phoenix-verified?
     (and (or (hash-ref ring-st 'real-phoenix-verified? #f)
              obs-stargate-bldg?
@@ -4251,6 +4266,31 @@
            (not (hash-has-key? NONCOMBAT-UNIT-SET ut))
            (not (hash-has-key? TOWNHALL-SYM-SET ut))
            (not (hash-has-key? GEYSER-BLDG-SYM-SET ut)))))
+  (define combat-dmg-this-step?
+    (or (for/or ([ev (in-list pruned-own-loss-evs)])
+          (and (pair? ev) (= (car ev) frame)))
+        (for/or ([ev (in-list pruned-enemy-kill-evs)])
+          (and (pair? ev) (= (car ev) frame)))))
+  (define late-mined-out-or-sweep?
+    (or (>= ally-combat-sup-now 24.0) ; pro-data: >= 24.0 combat supply establishes active map presence
+        (and scouted-enemy-main? (= raw-confirmed-bases-alive 0)) ; physics: all known enemy bases cleared -> sweep regime
+        (and (>= frame 20160) ; pro-data: >= 15:00 (20160f) late-game mined-out economy window
+             (or (let ([cr (or (hash-ref obs 'collection-rate-minerals #f)
+                               (hash-ref obs 'min-rate-per-min #f))])
+                   (and (real? cr) (<= cr 250))) ; physics: <= 250 M/min mined-out mineral collection rate
+                 (let ([mps (hash-ref obs 'mineral-patches #f)])
+                   (and (list? mps) (pair? ally-bldgs)
+                        (<= (for/sum ([m (in-list mps)] #:when (hash? m))
+                              (define mx (exact->inexact (hash-ref m 'x -9999.0)))
+                              (define my (exact->inexact (hash-ref m 'y -9999.0)))
+                              (if (for/or ([ab (in-list ally-bldgs)]
+                                           #:when (and (hash? ab)
+                                                       (hash-has-key? TOWNHALL-SYM-SET (sc2-canonical-structure-sym (unit-type-sym ab)))))
+                                    (<= (dist2 mx my (exact->inexact (hash-ref ab 'x 9999.0)) (exact->inexact (hash-ref ab 'y 9999.0))) 121.0)) ; physics: 11.0t^2 TH mineral ring
+                                  (max 0 (inexact->exact (round (exact->inexact (or (hash-ref m 'mineral-contents #f) (hash-ref m 'contents 0))))))
+                                  0))
+                            200))) ; physics: <= 200 remaining minerals across all owned bases
+                 (and (>= frame 26880) (> ally-combat-sup-now 0.0)))))) ; pro-data: >= 20:00 endgame sweep with surviving units
   (define prev-step-f (hash-ref ring-st 'prev-silence-step-frame -1))
   (define step-dt-clamped
     (if (and (>= prev-step-f 0) (> frame prev-step-f))
@@ -4259,10 +4299,10 @@
   (hash-set! ring-st 'prev-silence-step-frame frame)
   (define map-ctrl-silence-frames
     (cond
-      [live-enemy-combat-visible?
+      [(or live-enemy-combat-visible? combat-dmg-this-step?)
        (hash-set! ring-st 'map-ctrl-silence-frames 0)
        0]
-      [(>= ally-combat-sup-now 24.0) ; pro-data: >= 24.0 combat supply establishes active map presence
+      [late-mined-out-or-sweep?
        (define nxt (+ (hash-ref ring-st 'map-ctrl-silence-frames 0) step-dt-clamped))
        (hash-set! ring-st 'map-ctrl-silence-frames nxt)
        nxt]
@@ -4275,8 +4315,9 @@
                 (if (= prod-bldg-cnt 0) 0.12 0.30) ; governor-param: base/production destruction unseen decay
                 1.0)]
            [silence-mult
-            (if (> map-ctrl-silence-sec 90.0) ; pro-data: > 90.0s continuous combat silence decays phantom fog army
-                (max 0.10 (expt 0.5 (/ (- map-ctrl-silence-sec 90.0) 45.0))) ; physics: 45s half-life post-90s silence
+            (if (>= map-ctrl-silence-frames 2016) ; physics: >= 90.0s (2016f) zero combat sightings/damage decays stale unseen army toward 0
+                (let ([raw-d (expt 0.5 (/ (- map-ctrl-silence-sec 90.0) 30.0))]) ; physics: 30s half-life smooth decay toward 0
+                  (if (< raw-d 0.01) 0.0 raw-d)) ; physics: snap < 1% residual phantom army cleanly to 0.0
                 1.0)])
       (* base-cleared-mult silence-mult)))
 
@@ -4725,8 +4766,8 @@
      tot-destroyed-gas
      known-army-sup
      known-army-val
-     unaccounted-min
-     unaccounted-gas
+     (exact-round (* unseen-decay-mult (exact->inexact unaccounted-min)))
+     (exact-round (* unseen-decay-mult (exact->inexact unaccounted-gas)))
      believed-total-army-sup
      believed-total-army-val
      imminent-reachable-sup
@@ -4901,7 +4942,8 @@
   (define sup-headroom-unweighted
     (* (max 0 (- max-army-sup known-army-sup)) 80)) ; physics: 80 unweighted resources per supply headroom
   (define unseen-army-unweighted
-    (min cons-unseen-unweighted prod-window-cap-unweighted sup-headroom-unweighted))
+    (exact-round (* unseen-decay-mult
+                    (exact->inexact (min cons-unseen-unweighted prod-window-cap-unweighted sup-headroom-unweighted)))))
   (define analytic-army-val-unweighted
     (min analytic-total-army-val
          (+ known-army-unweighted unseen-army-unweighted)))

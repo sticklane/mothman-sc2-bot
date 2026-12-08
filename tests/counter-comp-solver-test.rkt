@@ -1619,15 +1619,41 @@
                "w45-open4a1: 2 undetected Phoenixes with Sentry seen do NOT latch real-phoenix-verified?")
   (check-false (hash-has-key? (opponent-world-summary-known-bldg-counts s-phx2) 'stargate)
                "w45-open4a2: 2 undetected Hallucinated Phoenixes do NOT inject phantom stargate")
+  ;; W46-OPEN-4a: Detector at 10.0t (> 8.5t) or single frame <= 8.5t must NOT latch real-phoenix-verified?
+  (void (step-opponent-world-model!
+         owm-phx2
+         (hasheq 'frame 6024 'enemy-race 'Protoss 'our-race 'Terran 'base-x 32.0 'base-y 32.0
+                 'natural-x 54.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
+                 'ally-units (list (hasheq 'id 2 'type 'raven 'x 72.0 'y 60.0 'hp 140 'flying? #t)) ; 10.0t > 8.5t
+                 'enemy-buildings '()
+                 'enemy-units (list (hasheq 'id 202 'type 'phoenix 'x 62.0 'y 60.0 'hp 120)))))
+  (void (step-opponent-world-model!
+         owm-phx2
+         (hasheq 'frame 6032 'enemy-race 'Protoss 'our-race 'Terran 'base-x 32.0 'base-y 32.0
+                 'natural-x 54.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
+                 'ally-units (list (hasheq 'id 2 'type 'raven 'x 72.0 'y 60.0 'hp 140 'flying? #t)) ; 10.0t > 8.5t
+                 'enemy-buildings '()
+                 'enemy-units (list (hasheq 'id 202 'type 'phoenix 'x 62.0 'y 60.0 'hp 120)))))
+  (check-false (owm-real-phoenix-verified? owm-phx2)
+               "w46-open4a-dist: Raven at 10.0t (> 8.5t) must NOT latch real-phoenix-verified?")
   (void (step-opponent-world-model!
          owm-phx2
          (hasheq 'frame 6040 'enemy-race 'Protoss 'our-race 'Terran 'base-x 32.0 'base-y 32.0
                  'natural-x 54.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
-                 'ally-units (list (hasheq 'id 2 'type 'raven 'x 63.0 'y 60.0 'hp 140 'flying? #t))
+                 'ally-units (list (hasheq 'id 2 'type 'raven 'x 63.0 'y 60.0 'hp 140 'flying? #t)) ; 1.0t <= 8.5t (frame 1)
+                 'enemy-buildings '()
+                 'enemy-units (list (hasheq 'id 202 'type 'phoenix 'x 62.0 'y 60.0 'hp 120)))))
+  (check-false (owm-real-phoenix-verified? owm-phx2)
+               "w46-open4a-1f: Single observation frame <= 8.5t inside Raven detector must NOT latch real-phoenix-verified?")
+  (void (step-opponent-world-model!
+         owm-phx2
+         (hasheq 'frame 6048 'enemy-race 'Protoss 'our-race 'Terran 'base-x 32.0 'base-y 32.0
+                 'natural-x 54.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
+                 'ally-units (list (hasheq 'id 2 'type 'raven 'x 63.0 'y 60.0 'hp 140 'flying? #t)) ; 1.0t <= 8.5t (frame 2)
                  'enemy-buildings '()
                  'enemy-units (list (hasheq 'id 202 'type 'phoenix 'x 62.0 'y 60.0 'hp 120)))))
   (check-true (owm-real-phoenix-verified? owm-phx2)
-              "w45-open4a3: Active Raven detector within 11t confirming non-hallucination Phoenix latches real-phoenix-verified?"))
+              "w45-open4a3: Active Raven detector <= 8.5t for >= 2 consecutive frames latches real-phoenix-verified?"))
 
 (let ()
   ;; (w45-m1) Zerg post-420s defend-rush worker cap + patch-depletion expansion trigger
@@ -1887,6 +1913,210 @@
   (check-true (or (orders-have-sym? (macro-step-output-orders out-np) 'neural-parasite)
                   (reservations-have-sym? (macro-step-output-reservations out-np) 'neural-parasite))
               "w45-pro2: Zerg with ready InfestationPit + Infestors vs Thors/BCs researches Neural Parasite"))
+
+;; =============================================================================
+;; Wave 46 Lane 4 Regression Tests (W46-OPEN-2, O2a, O4, W46-OPEN-4c, O5, O7b)
+;; =============================================================================
+(let ()
+  ;; (w46-open2) TvP Proxy Stargate Oracle + Stalker under defend-rush (#5184803):
+  ;; Prioritize Widow Mine on ready Factory & Marines on idle Rax ahead of EBay/MissileTurret escrow, and defer Stimpack (< 6 Bio)
+  (define fp-tvp-sg
+    (build-frame-perception
+     5400
+     (list (mk-fp-unit 1 'scv 32.0 32.0) (mk-fp-unit 2 'marine 36.0 32.0) (mk-fp-unit 3 'marine 37.0 32.0))
+     (list (mk-fp-unit 10 'orbital-command 32.0 32.0) (mk-fp-unit 11 'barracks 40.0 32.0)
+           (mk-fp-unit 12 'barracks-techlab 42.0 32.0) (mk-fp-unit 13 'factory 38.0 36.0)
+           (mk-fp-unit 14 'engineering-bay 35.0 36.0))
+     (list (mk-fp-unit 901 'oracle 34.0 33.0) (mk-fp-unit 902 'stalker 46.0 32.0)
+           (mk-fp-unit 903 'stalker 47.0 32.0) (mk-fp-unit 904 'stalker 48.0 32.0))
+     '() #:race 'Terran #:minerals 130 #:vespene 110 #:supply-used 28 #:supply-cap 46))
+  (define st-open2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-open2 #t)
+  (define out-open2
+    (step-macro-engine!
+     st-open2
+     (mk-step-input #:frame 5400 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 130 #:gas 110 #:supply-used 28 #:supply-cap 46
+                    #:mineral-harvesters 18 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 1 'barracks 1 'barracks-techlab 1 'factory 1
+                                          'engineering-bay 1 'refinery 2 'supply-depot 3)
+                    #:open-slots (hasheq 'barracks 1 'barracks-techlab 1 'barracks-techlab-research 1
+                                         'factory 1 'factory-naked 1 'worker 24)
+                    #:units (hasheq 'scv 24 'marine 3)
+                    #:perception fp-tvp-sg
+                    #:owm (mk-owm-summary #:frame 5400 #:enemy-race 'Protoss #:confirmed-bases 1
+                                          #:believed-army-sup 12 #:believed-army-val 950 #:imminent-sup 10
+                                          #:known-units (hasheq 'oracle 1 'stalker 4)
+                                          #:known-bldgs (hasheq 'stargate 1)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-open2) 'widow-mine)
+              "w46-open2a: Ready Factory vs early Oracle immediately prioritizes defensive Widow Mine ahead of Turret")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-open2) 'missile-turret)
+                   (reservations-have-sym? (macro-step-output-reservations out-open2) 'missile-turret))
+               "w46-open2b: Missile Turret must NOT escrow-block mobile defenders when Rax/Fac idle & ally-sup < 8.0 under defend-rush")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-open2) 'stimpack)
+                   (reservations-have-sym? (macro-step-output-reservations out-open2) 'stimpack))
+               "w46-open2c: Defer Stimpack research while < 6 Bio units exist under active defend-rush")
+
+  ;; (w46-o2a) Mass Tempest anti-Massive physics (#5183222): Carrier penalized vs 15 Tempests while non-Massive Void Ray discounted
+  (define inp-tempest15
+    (mk-step-input #:frame 17000 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 900 #:gas 700 #:supply-used 130 #:supply-cap 170
+                   #:mineral-harvesters 48 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'nexus 4 'gateway 8 'cybernetics-core 1 'twilight-council 1
+                                         'stargate 3 'fleet-beacon 1 'robotics-facility 1 'assimilator 8)
+                   #:units (hasheq 'probe 66 'stalker 14 'void-ray 4)
+                   #:owm (mk-owm-summary #:frame 17000 #:enemy-race 'Protoss #:confirmed-bases 4
+                                         #:known-units (hasheq 'tempest 15 'stalker 8)
+                                         #:known-bldgs (hasheq 'stargate 4 'fleet-beacon 1))))
+  (define sc-temp15 (score-candidate-combat-units inp-tempest15 (hasheq 'tempest 15.0 'stalker 8.0)))
+  (check-true (> (hash-ref sc-temp15 'void-ray 0.0) (hash-ref sc-temp15 'carrier 0.0))
+              "w46-o2a: Non-Massive Void Ray strictly outscores Massive Carrier against 15 Tempests")
+
+  ;; (w46-o4) GreaterSpire Brood Lord protection under mixed Air+Ground (#5183112):
+  (define st-bl4 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-bl4 #t)
+  (define out-bl4
+    (step-macro-engine!
+     st-bl4
+     (mk-step-input #:frame 22000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 220 #:gas 260 #:supply-used 150 #:supply-cap 184
+                    #:larva-count 4 #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'hatchery 5 'hive 1 'spawning-pool 1 'roach-warren 1 'baneling-nest 1
+                                          'spire 1 'greater-spire 1 'hydralisk-den 1 'lurker-den 1
+                                          'infestation-pit 1 'ultralisk-cavern 1 'evolution-chamber 2
+                                          'spore-crawler 5 'extractor 8)
+                    #:open-slots (hasheq 'larva 4 'corruptor 18 'evolution-chamber 0 'spire 0 'greater-spire 0 'lurker-den 0 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 6 'overseer 2 'viper 2 'corruptor 18 'hydralisk 8 'overlord 22)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments
+                                            seismic-spines adaptive-talons
+                                            zerg-melee-weapons-1 zerg-ground-armor-1 zerg-melee-weapons-2 zerg-ground-armor-2
+                                            zerg-flyer-weapons-1 zerg-flyer-armor-1)
+                    #:owm (mk-owm-summary #:frame 22000 #:enemy-race 'Terran #:confirmed-bases 5
+                                          #:believed-army-sup 80 #:believed-army-val 8000 #:imminent-sup 40
+                                          #:known-units (hasheq 'battlecruiser 5 'siege-tank-sieged 10 'marine 20)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-bl4) 'brood-lord)
+              "w46-o4: Ready GreaterSpire + >=0.85x AA supply + >=800 ground siege morphs Brood Lord even with avail-min < 300")
+
+  ;; (w46-open4c) Observer #3+ gated on Robo opportunity cost vs >= 4 Cyclones/Siege Tanks (#5183113)
+  (define inp-obs-mech
+    (mk-step-input #:frame 14000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 300 #:gas 200 #:supply-used 110 #:supply-cap 150
+                   #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'nexus 4 'gateway 6 'robotics-facility 1 'robotics-bay 1 'assimilator 6)
+                   #:open-slots (hasheq 'robotics-facility 1 'gateway 6 'worker 58)
+                   #:units (hasheq 'probe 58 'stalker 16 'immortal 1 'observer 2)
+                   #:owm (mk-owm-summary #:frame 14000 #:enemy-race 'Terran #:confirmed-bases 4
+                                         #:known-units (hasheq 'cyclone 12 'widow-mine 6 'banshee 2))))
+  (check-true (< (compute-marginal-detector-net-value inp-obs-mech #:n-det 2 #:cloak-risk 0.95
+                                                      #:comp-mix (hasheq 'immortal 0.35 'stalker 0.45 'colossus 0.20)
+                                                      #:enemy-dist (hasheq 'cyclone 12.0 'widow-mine 6.0 'banshee 2.0))
+                 0.0)
+              "w46-open4c: Observer #3 gated negative when Robo is needed for Immortal/Colossus deficit vs >= 4 Cyclones")
+  (check-true (> (compute-marginal-detector-net-value inp-obs-mech #:n-det 1 #:cloak-risk 0.95
+                                                      #:comp-mix (hasheq 'immortal 0.35 'stalker 0.45 'colossus 0.20)
+                                                      #:enemy-dist (hasheq 'cyclone 12.0 'widow-mine 6.0 'banshee 2.0))
+                 0.0)
+              "w46-open4c-base: Observer #2 remains positive even vs mass Cyclones")
+
+  ;; (w46-o5) Zero-gas blackout recovery under defend-rush + depleted geysers at dead base (#5183112 / #5183218)
+  (define fp-z-0gas
+    (build-frame-perception
+     20000
+     (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'zergling 44.0 32.0))
+     (list (mk-fp-unit 10 'hatchery 32.0 32.0) (mk-fp-unit 11 'hatchery 56.0 32.0)
+           (hash-set (mk-fp-unit 20 'extractor 120.0 120.0) 'vespene-contents 0) ; depleted at dead base
+           (hash-set (mk-fp-unit 21 'extractor 126.0 120.0) 'vespene-contents 0)) ; depleted at dead base
+     (list (mk-fp-unit 901 'marine 68.0 32.0) (mk-fp-unit 902 'marine 69.0 32.0)
+           (mk-fp-unit 903 'siege-tank-sieged 70.0 32.0))
+     '() #:race 'Zerg #:minerals 30 #:vespene 20 #:supply-used 60 #:supply-cap 90))
+  (define st-o5 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-o5 #t)
+  (define out-o5
+    (step-macro-engine!
+     st-o5
+     (mk-step-input #:frame 20000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 30 #:gas 20 #:supply-used 60 #:supply-cap 90
+                    #:larva-count 4 #:mineral-harvesters 40 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 4 'worker 40)
+                    #:units (hasheq 'drone 40 'zergling 10 'overlord 12)
+                    #:perception fp-z-0gas
+                    #:owm (mk-owm-summary #:frame 20000 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 40 #:believed-army-val 3000 #:imminent-sup 25
+                                          #:known-units (hasheq 'marine 12 'siege-tank-sieged 4)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-o5) 'extractor)
+              "w46-o5a: 0 active geysers + gas<150 under defend-rush builds 25M Extractor immediately at 30M despite depleted Extractors")
+  ;; When avail-min < geyser_min_cost (15M < 25M), place T1-core reservation so Zerglings cannot Zeno-drain gas recovery
+  (define st-o5-res (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-o5-res #t)
+  (define out-o5-res
+    (step-macro-engine!
+     st-o5-res
+     (mk-step-input #:frame 20000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 15 #:gas 20 #:supply-used 60 #:supply-cap 90
+                    #:larva-count 4 #:mineral-harvesters 40 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 4 'worker 40)
+                    #:units (hasheq 'drone 40 'zergling 10 'overlord 12)
+                    #:perception fp-z-0gas
+                    #:owm (mk-owm-summary #:frame 20000 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 40 #:believed-army-val 3000 #:imminent-sup 25
+                                          #:known-units (hasheq 'marine 12 'siege-tank-sieged 4)))))
+  (check-true (reservations-have-sym? (macro-step-output-reservations out-o5-res) 'extractor)
+              "w46-o5b: 0 active geysers + avail-min < 25M places T1-core Extractor reservation against Zergling Zeno-drain")
+  ;; When eff-active-t-geysers == 1 on >= 2 bases with gas < 150 & workers >= 24, lower defend-rush gate to geyser_min_cost + 75 (150M P/T)
+  (define fp-p-1gas
+    (build-frame-perception
+     18000
+     (list (mk-fp-unit 1 'probe 32.0 32.0) (mk-fp-unit 2 'stalker 48.0 32.0))
+     (list (mk-fp-unit 10 'nexus 32.0 32.0) (mk-fp-unit 11 'nexus 56.0 32.0)
+           (hash-set (mk-fp-unit 20 'assimilator 30.0 32.0) 'vespene-contents 1200))
+     (list (mk-fp-unit 901 'marine 68.0 32.0) (mk-fp-unit 902 'marauder 69.0 32.0)
+           (mk-fp-unit 903 'siege-tank-sieged 70.0 32.0))
+     '() #:race 'Protoss #:minerals 165 #:vespene 40 #:supply-used 52 #:supply-cap 78))
+  (define st-o5-1g (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-o5-1g #t)
+  (define out-o5-1g
+    (step-macro-engine!
+     st-o5-1g
+     (mk-step-input #:frame 18000 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 165 #:gas 40 #:supply-used 52 #:supply-cap 78
+                    #:mineral-harvesters 27 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'gateway 4 'cybernetics-core 1 'assimilator 1)
+                    #:open-slots (hasheq 'gateway 4 'worker 30)
+                    #:units (hasheq 'probe 30 'stalker 8 'zealot 2)
+                    #:perception fp-p-1gas
+                    #:owm (mk-owm-summary #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 2
+                                          #:believed-army-sup 30 #:believed-army-val 2200 #:imminent-sup 20
+                                          #:known-units (hasheq 'marine 12 'marauder 4 'siege-tank-sieged 2)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-o5-1g) 'assimilator)
+              "w46-o5c: 1 active geyser on >=2b + gas<150 + workers>=24 unlocks 2nd Assimilator at 165M (<350M) under defend-rush")
+
+  ;; (w46-o7b) Smooth unseen army belief decay toward 0 after >= 90s silence on late-game mined-out economy (#5183106)
+  (define owm-o7b (make-opponent-world-model 'Terran))
+  (void (step-opponent-world-model!
+         owm-o7b
+         (hasheq 'frame 45000 'enemy-race 'Terran 'our-race 'Terran 'base-x 32.0 'base-y 32.0
+                 'natural-x 54.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
+                 'collection-rate-minerals 0
+                 'ally-units (list (hasheq 'id 1 'type 'marine 'x 50.0 'y 50.0 'hp 45)
+                                   (hasheq 'id 2 'type 'viking-fighter 'x 52.0 'y 50.0 'hp 135 'flying? #t))
+                 'enemy-buildings (list (hasheq 'id 301 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500))
+                 'enemy-units (list (hasheq 'id 401 'type 'battlecruiser 'x 150.0 'y 150.0 'hp 550)))))
+  (define s-o7b-0 (opponent-world-model-last-summary owm-o7b))
+  (define s-o7b-end
+    (for/fold ([last-s s-o7b-0]) ([k (in-range 1 32)]) ; 31 * 224f = 310s (> 90s silence + > 7 half-lives)
+      (step-opponent-world-model!
+       owm-o7b
+       (hasheq 'frame (+ 45000 (* k 224)) 'enemy-race 'Terran 'our-race 'Terran 'base-x 32.0 'base-y 32.0
+               'natural-x 54.0 'natural-y 36.0 'enemy-x 160.0 'enemy-y 160.0
+               'collection-rate-minerals 0
+               'ally-units (list (hasheq 'id 1 'type 'marine 'x 50.0 'y 50.0 'hp 45)
+                                 (hasheq 'id 2 'type 'viking-fighter 'x 52.0 'y 50.0 'hp 135 'flying? #t))
+               'enemy-buildings (list (hasheq 'id 301 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500))
+               'enemy-units '()))))
+  (check-true (<= (opponent-world-summary-unaccounted-minerals s-o7b-end) 50)
+              "w46-o7b: >= 90s zero combat sightings/damage on mined-out late-game economy decays unseen army belief toward 0"))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

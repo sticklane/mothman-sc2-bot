@@ -257,20 +257,21 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 30 canonical Canary-30 scenarios are registered and Wave 34..45 physics + telemetry pass"
-  (check-equal? (length CANONICAL-CANARY30-SCENARIOS) 30)
-  (check-equal? CANONICAL-CANARY28-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY26-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY24-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY22-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY20-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY18-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY16-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY14-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY12-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY10-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
-  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY30-SCENARIOS)
+(test-case "all 32 canonical Canary-32 scenarios are registered and Wave 34..46 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY32-SCENARIOS) 32)
+  (check-equal? CANONICAL-CANARY30-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY28-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY26-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY24-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY22-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY20-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY18-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY16-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY14-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY12-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY10-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY8-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
+  (check-equal? CANONICAL-CANARY6-SCENARIOS CANONICAL-CANARY32-SCENARIOS)
   (check-not-false (memq 'all_scout_peel_and_poke_harvest_parity CANONICAL-CANARY26-SCENARIOS))
   (check-not-false (memq 'zvz_roach_safe_pocket_and_weapons_on CANONICAL-CANARY26-SCENARIOS))
   (check-not-false (memq 'pvp_robo_headroom_gs_nova_and_recall CANONICAL-CANARY26-SCENARIOS))
@@ -295,6 +296,8 @@
   (check-not-false (memq 'w44_cliff_air_convoy_splash_headroom_camera_coframe_and_guardian_shield CANONICAL-CANARY28-SCENARIOS))
   (check-not-false (memq 'w45_pro_cg_egg_hotkey_urgent_retreat_and_prepool_kite_hp_norm CANONICAL-CANARY30-SCENARIOS))
   (check-not-false (memq 'w45_anti_tie_convoy_median_owm_causal_pad_bc_tl_swap_and_pro_spells CANONICAL-CANARY30-SCENARIOS))
+  (check-not-false (memq 'w46_pass0d_recon_disjoint_zerg_speed_convoy_rally211_and_prepool_0miner_kite CANONICAL-CANARY32-SCENARIOS))
+  (check-not-false (memq 'w46_anti_tempest_bl_unlock_turret_escrow_zero_gas_bile_and_1oc_float CANONICAL-CANARY32-SCENARIOS))
 
   ;; Quick physics check on Wave 35 abilities (76 GS, 2346 Nova, 3757 Recall, 2544/2594 Adept, 1725/1729 Spine)
   (define wp (make-canary-world 'pvp_robo_headroom_gs_nova_and_recall 'unit_w35 'Protoss 'Protoss))
@@ -542,6 +545,21 @@
   (check-equal? (hash-ref (canary-world-script-state w45) 'w45-overseer-181-casts 0) 1)
   (check-equal? (hash-ref (canary-world-script-state w45) 'w45-ravager-bile-2338-casts 0) 1)
   (check-equal? (hash-ref (canary-world-script-state w45) 'w45-ghost-snipe-2714-casts 0) 1)
+
+  ;; Wave 46 physics check: Zerg Hatchery combat rally 211 & Oracle Stasis Ward 2505 trap spawn
+  (define w46 (make-canary-world 'w46_pass0d_recon_disjoint_zerg_speed_convoy_rally211_and_prepool_0miner_kite 'unit_w46 'Zerg 'Protoss))
+  (define h46 (findf (lambda (b) (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'hatchery)))
+                     (canary-world-buildings w46)))
+  (execute-wire-commands!
+   w46
+   (fairplay-step-result
+    #f
+    (list (fairplay-unit-cmd 211 'point 50.0 36.0 0 (list (canary-bldg-tag h46)) #f))
+    (mk-fb 220 50.0 36.0)
+    (fairplay-telemetry 1 0 1 1 0 0 0 0.0 0.0 0.0)))
+  (check-equal? (hash-ref (canary-world-script-state w46) 'w46-hatch-rally-211-cmds 0) 1)
+  (check-equal? (canary-bldg-rally-x h46) 50.0)
+  (check-equal? (canary-bldg-rally-y h46) 36.0)
 
   (define sr
     (run-canary-subrun 'all_scout_peel_and_poke_harvest_parity 'short_smoke 'Zerg 'Zerg 85.0 #:dt-frames 8))
