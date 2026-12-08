@@ -439,6 +439,7 @@
             #:ab 298 #:tgt (+ 1001 (modulo i 24)))))
   (define mules (list (sat-mule-info 4001 26.0 29.0 #f) (sat-mule-info 4002 65.0 29.0 #f)))
   (define n-iters 200)
+  (collect-garbage)
   (define t0 (current-inexact-monotonic-milliseconds))
   (for ([k (in-range n-iters)])
     (evaluate-worker-saturation-policy!

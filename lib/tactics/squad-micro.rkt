@@ -2199,8 +2199,17 @@
                      (squad-record-last-offscreen-x sq)
                      (squad-record-last-offscreen-y sq))
              OFFSCREEN-MINIMAP-GRID-TILES))
+     (define v-off (squad-record-verdict sq))
+     (define home-def-muster-move-only?
+       (and (eq? sid 'home-defense)
+            (memq st '(regroup stage))
+            (not home-def-worker-rush-clamp?)
+            v-off
+            (not (eq? (sim-verdict-recommended-action v-off) 'commit))
+            (fl< (sim-verdict-trade-ratio v-off) 0.72))) ; governor-param: <0.72x outnumbered home-defense muster uses batch-move to rear pocket
      (define home-def-enemy-22t?
        (and (eq? sid 'home-defense)
+            (not home-def-muster-move-only?)
             fp
             (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp) home-x home-y 28.0)))) ; physics: <=28.0t home breach keeps weapons on in all states
      (define all-unarmed-or-pure-caster?
@@ -2224,6 +2233,7 @@
        (or all-unarmed-or-pure-caster?
            reinforce-holds-sub75-ht?
            urgent-retreat-off?
+           home-def-muster-move-only?
            (and (eq? sid 'reinforce-staging) (< (length tags) 4)) ; pro-data: <4-tag high-supply reinforce dispatches via Move
            (and convoy-pace-off (vector-ref convoy-pace-off 4) (not home-def-enemy-22t?))
            (eq? sid 'recon-scout)
@@ -4364,15 +4374,27 @@
                     (fl>= ally-max-rng enemy-max-rng) ; physics: equal or longer weapon range
                     (fl> ally-min-spd (fl+ enemy-max-spd 0.35)) ; physics: strictly faster than all pursuers enables safe kite-back
                     (fl<= retreat-vanguard-ed 6.5))) ; physics: <=6.5t close pursuit kite-back band
-             ;; Split 'retreat into pure batch-move hard-disengage (zero 14f stop-and-shoot!) vs kite-back
+             ;; Split 'retreat into pure batch-move hard-disengage (zero 14f stop-and-shoot!) vs kite-back;
+             ;; winning/equal bio near own active TH (<=18t) never runs passive zero-fire hard-disengage!
+             (define ret-near-own-th-18t?
+               (and (frame-perception? fp)
+                    (for/or ([th (in-list (frame-perception-ally-ths fp))])
+                      (define-values (thx thy)
+                        (if (fp-entry? th)
+                            (values (fp-entry-x th) (fp-entry-y th))
+                            (uh-xy th -999.0 -999.0)))
+                      (fl<= (dist2d scx scy thx thy) 18.0)))) ; physics: <=18.0t active own TownHall perimeter
+             (define ret-genuinely-losing?
+               (or (fl< ret-tr 0.75) ; governor-param: <0.75x losing trade forces pure batch-move hard-disengage
+                   (fl< ret-surv 0.35) ; governor-param: <35% survival forces pure batch-move hard-disengage
+                   (and (fl> ret-enemy-sup 0.0)
+                        (fl> ret-enemy-sup (fl* 1.35 (flmax 1.0 ret-ally-sup)))))) ; physics: >1.35x outnumbered forces hard-disengage
              (define hard-disengage?
-               (or bio-melee-retreat?
+               (or (and bio-melee-retreat?
+                        (or (not ret-near-own-th-18t?) ret-genuinely-losing?)) ; physics: winning/equal near own TH fights back
                    (and ret-has-home-base?
                         (not kite-back-speed-range-adv?)
-                        (or (fl< ret-tr 0.75) ; governor-param: <0.75x losing trade forces pure batch-move hard-disengage
-                            (fl< ret-surv 0.35) ; governor-param: <35% survival forces pure batch-move hard-disengage
-                            (and (fl> ret-enemy-sup 0.0)
-                                 (fl> ret-enemy-sup (fl* 1.35 (flmax 1.0 ret-ally-sup)))))))) ; physics: >1.35x outnumbered forces hard-disengage
+                        ret-genuinely-losing?)))
              (define req-art-standoff
                (if ret-verdict
                    (flmax 18.5 (sim-verdict-standoff-radius ret-verdict)) ; physics: >=18.5t Tempest / >=17.5t Tank safe clearance
@@ -4686,19 +4708,26 @@
           (define max-ally-rng-s
             (for/fold ([mr 0.0]) ([u (in-list rem-units)])
               (flmax mr (unit-max-range u))))
+          (define hd-muster-hold-s?
+            (and (eq? sid 'home-defense)
+                 v
+                 (not (eq? (sim-verdict-recommended-action v) 'commit))
+                 (fl< (sim-verdict-trade-ratio v) 0.72))) ; governor-param: <0.72x outnumbered home-defense muster holds formation
           (define close-weapon-contact-s?
             (and near-enemy-e
-                 (or (fl<= vanguard-ed (flmax 8.5 (fl+ max-ally-rng-s 1.5))) ; physics: within ally weapon range + 1.5t (or <=8.5t)
-                     (and (not (for/or ([ee (in-list enemy-entries)])
-                                 (memq (fp-entry-sym ee) '(tempest carrier brood-lord battlecruiser mothership))))
-                          (fl<= vanguard-ed 12.0)) ; physics: <=12.0t inside ground Siege Tank / Bio fire zone
-                     (for/or ([ee (in-list enemy-entries)]
-                              #:when (and (not (fp-entry-bldg? ee))
-                                          (not (fp-entry-air? ee))
-                                          (not (memq (fp-entry-sym ee)
-                                                     '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
-                                                       widow-mine widow-mine-burrowed scv probe drone drone-burrowed)))))
-                       (fl<= (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)) 12.0))))) ; physics: <=12.0t ground combat contact
+                 (if hd-muster-hold-s?
+                     (fl<= vanguard-ed (flmax 5.5 (fl+ max-ally-rng-s 1.0))) ; physics: muster hold only fights point-blank breaches
+                     (or (fl<= vanguard-ed (flmax 8.5 (fl+ max-ally-rng-s 1.5))) ; physics: within ally weapon range + 1.5t (or <=8.5t)
+                         (and (not (for/or ([ee (in-list enemy-entries)])
+                                     (memq (fp-entry-sym ee) '(tempest carrier brood-lord battlecruiser mothership))))
+                              (fl<= vanguard-ed 12.0)) ; physics: <=12.0t inside ground Siege Tank / Bio fire zone
+                         (for/or ([ee (in-list enemy-entries)]
+                                  #:when (and (not (fp-entry-bldg? ee))
+                                              (not (fp-entry-air? ee))
+                                              (not (memq (fp-entry-sym ee)
+                                                         '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
+                                                           widow-mine widow-mine-burrowed scv probe drone drone-burrowed)))))
+                           (fl<= (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)) 12.0)))))) ; physics: <=12.0t ground combat contact
           (define pad-ax
             (if (and v near-enemy-e)
                 (let* ([edx (fl- ax (fp-entry-x near-enemy-e))]

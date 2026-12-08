@@ -1282,6 +1282,134 @@
               "O7a: Stale OWM unseen army belief decays <6.0 supply after >=90s mined-out combat silence")
   (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) last-svs-sil)) 'commit
                 "O7a: Surviving 16-sup mined-out strike force unlocks from 'hold into 'commit endgame sweep"))
+
+;; -----------------------------------------------------------------------------
+;; 18. W47-OPEN-6: Defensive Trickle-Muster Hold (iso2), Straggler Re-Staging & #5187191 OWN_BASE_RETREAT Fix
+;; -----------------------------------------------------------------------------
+(test-case "W47-1: Outnumbered home-defense muster hold + cohesive parity push + core TH breach + straggler re-stage + #5187191 OWN_BASE_RETREAT fix"
+  ;; 1a. #5187189 PvZ defend-rush: lone warp-in & outnumbered home-defense hold at rear-muster-anchor instead of trickling 1-by-1!
+  (define p-ths-dr
+    (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+          (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+          (mk-bldg 'gateway 48.0 34.0 #:hp 500.0 #:sh 500.0)))
+  (define probes-38 (mk-many 'probe 38 34.0 34.0 2.5))
+  (define intent-dr47
+    (make-default-macro-tactical-intent
+     #:posture 'defend-rush
+     #:harass-enabled? #f
+     #:primary-objective-xy '(150.0 . 150.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  ;; 44.0-supply Zerg Roach/Hydra army pressing Natural @(56, 32)
+  (define zerg-44
+    (append (mk-many 'roach 12 56.0 32.0 2.0)
+            (mk-many 'hydralisk 10 57.5 32.0 2.0)))
+  (define reg-dr (make-squad-registry))
+  ;; Existing 1 Immortal in home-defense @(46, 32) + 2 freshly warped-in Zealots @(36, 32) = 8.0 sup vs 44.0 sup (0.18x < 0.55x)!
+  (define imm-1 (mk-unit 'immortal 46.0 32.0 #:id 991001))
+  (hash-set! (squad-registry-tag-owner reg-dr) 991001 'home-defense)
+  (define zealots-2 (list (mk-unit 'zealot 36.0 32.0 #:id 991002)
+                          (mk-unit 'zealot 36.5 32.5 #:id 991003)))
+  (define fp-dr8
+    (build-frame-perception 9000 (append probes-38 (cons imm-1 zealots-2)) p-ths-dr zerg-44 '()
+                            #:minerals 250 #:vespene 120 #:supply-used 46 #:supply-cap 78 #:race 'Protoss))
+  (define-values (svs-dr8 _nd8 _hb8) (step-squad-registry! reg-dr fp-dr8 #f intent-dr47))
+  (check-equal? (length (squad-registry-tags-for reg-dr 'reinforce-staging)) 2
+                "W47-OPEN-6: Fresh 2-Zealot warp-in holds in reinforce-staging instead of suicide-trickling into 44-sup Roach/Hydra")
+  (define hd-dr8 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-dr8))
+  (check-not-false hd-dr8)
+  (check-true (and (memq (squad-view-state hd-dr8) '(regroup stage)) #t)
+              "W47-OPEN-6: Outnumbered 1-Immortal home-defense pulls back/holds at rear muster instead of committing solo")
+  (define hd-sq-dr (hash-ref (squad-registry-squads reg-dr) 'home-defense))
+  (check-true (< (squad-record-anchor-x hd-sq-dr) 32.0)
+              "W47-OPEN-6: Rear muster anchor sits behind Main Nexus (x < 32.0) away from Natural siege @(56, 32)")
+
+  ;; 1b. Cohesive defensive push releases cleanly once pooled supply reaches >= 0.65x (30.0 / 44.0 = 0.68x)!
+  (define cohort-30
+    (append (list imm-1)
+            zealots-2
+            (mk-many 'immortal 3 30.0 32.0 1.2)
+            (mk-many 'zealot 5 31.0 32.5 1.5))) ; 30.0 sup >= 0.65 * 44.0 = 28.6!
+  (define fp-dr30
+    (build-frame-perception 9200 (append probes-38 cohort-30) p-ths-dr zerg-44 '()
+                            #:minerals 200 #:vespene 100 #:supply-used 68 #:supply-cap 94 #:race 'Protoss))
+  (define-values (svs-dr30 _nd30 _hb30) (step-squad-registry! reg-dr fp-dr30 #f intent-dr47))
+  (check-equal? (length (squad-registry-tags-for reg-dr 'reinforce-staging)) 0
+                "W47-OPEN-6: Pooled >=0.65x cohort merges out of reinforce-staging together in one tick")
+  (define hd-dr30 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-dr30))
+  (check-not-false hd-dr30)
+  (check-equal? (squad-view-state hd-dr30) 'commit
+                "W47-OPEN-6: Cohesive >=0.65x defensive cohort commits cleanly into Natural push")
+
+  ;; 1c. Core Main TH critical breach (<=8t AND HP+shield < 60%) immediately bypasses muster hold even at 4.0 sup!
+  (define reg-crit (make-squad-registry))
+  (define p-ths-crit
+    (list (mk-bldg 'nexus 32.0 32.0 #:hp 400.0 #:sh 0.0) ; 400 / 2000 = 20% < 60%!
+          (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+          (mk-bldg 'gateway 38.0 34.0 #:hp 500.0 #:sh 500.0)))
+  (define zerg-main-breach (mk-many 'roach 10 36.0 32.0 1.5)) ; 4t <= 8.0t from Main Nexus!
+  (define zealots-crit (list (mk-unit 'zealot 34.0 32.0 #:id 991101)
+                             (mk-unit 'zealot 34.5 32.5 #:id 991102)))
+  (define-values (svs-crit _ndc _hbc)
+    (step-squad-registry! reg-crit
+                          (build-frame-perception 9400 (append probes-38 zealots-crit) p-ths-crit zerg-main-breach '()
+                                                  #:minerals 200 #:vespene 50 #:supply-used 42 #:supply-cap 78 #:race 'Protoss)
+                          #f intent-dr47))
+  (define hd-crit (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-crit))
+  (check-not-false hd-crit "Core Main TH breach routes defenders immediately into home-defense")
+  (check-equal? (squad-view-state hd-crit) 'commit
+                "Core Main TH critical breach (<=8t & HP<60%) commits immediately without muster hold")
+
+  ;; 1d. Isolated rear main-army straggler (>14t behind vanguard, <6.0 local sup, contested corridor) demotes to reinforce-staging!
+  (define reg-str (make-squad-registry))
+  (define main-fwd-str (mk-many 'stalker 10 120.0 120.0 1.5)) ; 20.0 sup forward vanguard
+  (define lone-strag (mk-unit 'zealot 40.0 40.0 #:id 991201)) ; 2.0 sup (<6.0), >14t behind in own territory
+  (for ([u (in-list (cons lone-strag main-fwd-str))])
+    (hash-set! (squad-registry-tag-owner reg-str) (hash-ref u 'id) 'main-army))
+  (define corridor-raiders (mk-many 'zergling 8 80.0 80.0 1.5)) ; contesting midpoint (50% corridor)
+  (define intent-str (make-default-macro-tactical-intent #:posture 'macro-expand #:harass-enabled? #f
+                                                         #:primary-objective-xy '(150.0 . 150.0)
+                                                         #:defend-bases-xy '((32.0 . 32.0))))
+  (step-squad-registry! reg-str
+                        (build-frame-perception 11000 (cons lone-strag main-fwd-str) (list (mk-bldg 'nexus 32.0 32.0))
+                                                corridor-raiders '() #:supply-used 72 #:supply-cap 114 #:race 'Protoss)
+                        #f intent-str)
+  (check-equal? (squad-registry-owner-of reg-str 991201) 'reinforce-staging
+                "W47-OPEN-6: Isolated rear main-army straggler facing contested corridor re-stages into reinforce-staging")
+
+  ;; 1e. #5187191 m7 OWN_BASE_RETREAT fix: winning/equal Zerg army + Overseer near active 3rd base (<=18t) vs cloaked Banshees never false-retreats!
+  (define reg-obr (make-squad-registry))
+  (define z-ths-obr
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 92.0 36.0 #:hp 1500.0 #:sh 0.0)))
+  (define z-army-obr
+    (append (mk-many 'hydralisk 10 90.0 38.0 1.8)
+            (mk-many 'roach 8 91.0 37.0 1.8))) ; 36.0 sup right next to 3rd Hatch @(92, 36) (<=18t!)
+  (define z-ovsr (mk-unit 'overseer 90.0 37.0 #:id 991301 #:flying? #t))
+  (for ([u (in-list z-army-obr)]) (hash-set! (squad-registry-tag-owner reg-obr) (hash-ref u 'id) 'main-army))
+  (hash-set! (squad-registry-tag-owner reg-obr) 991301 'detectors-support)
+  (define msq-obr (hash-ref (squad-registry-squads reg-obr) 'main-army))
+  ;; Even if main-army previously entered 'retreat, winning/equal near own active TH (<=18t) MUST immediately exit 'retreat!
+  (set-squad-record-state! msq-obr 'retreat)
+  (set-squad-record-state-entered-frame! msq-obr 8050)
+  (define cloaked-banshees
+    (for/list ([i (in-range 4)])
+      (hash-set (mk-unit 'banshee (+ 96.0 (* 0.5 i)) 36.0 #:id (+ 991401 i) #:flying? #t) 'cloak 1))) ; 12 sup cloaked Banshees
+  (define intent-obr
+    (make-default-macro-tactical-intent #:posture 'macro-expand #:harass-enabled? #f
+                                        #:primary-objective-xy '(154.0 . 154.0)
+                                        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (92.0 . 36.0))))
+  (define-values (svs-obr _ndobr _hbobr)
+    (step-squad-registry! reg-obr
+                          (build-frame-perception 8060 (cons z-ovsr z-army-obr) z-ths-obr cloaked-banshees '()
+                                                  #:supply-used 90 #:supply-cap 130 #:race 'Zerg)
+                          #f intent-obr))
+  (define main-obr (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-obr))
+  (when main-obr
+    (check-not-equal? (squad-view-state main-obr) 'retreat
+                      "#5187191 m7 fix: Winning/equal Zerg army + Overseer within <=18t of own 3rd Hatch must NOT falsely stay/enter 'retreat"))
+  (check-false (hash-ref (squad-registry-visited-sweep-pads reg-obr) 'outer-siege-regroup? #f)
+               "#5187191 m7 fix: Pooled parity includes mobile Overseer so 4 cloaked Banshees do not trigger outer-siege-regroup?"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

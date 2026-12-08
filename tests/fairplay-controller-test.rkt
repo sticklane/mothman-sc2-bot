@@ -5003,12 +5003,16 @@
                                (ormap (lambda (t) (set-member? drone-set t)) (fairplay-unit-cmd-unit-tags c))))
                         (fairplay-step-result-wire-unit-commands (hash-ref r-fp 'fairplay-step-result)))
                  "Undamaged 10%-HP SpawningPool under construction must NOT trigger zerg-vital-bldg-below-55? Attack (23)")
-    ;; (c) Post-Pool outnumbered (9 Drones + 0 Lings vs 13 Probes): keep >=4 miners (leased <= 5);
+    ;; (c) W47-OPEN-1 latch holds across Pool completion while 0 Zerglings are out (all 9 Drones keep kiting);
+    ;;     once 1 Zergling hatches (<4 Lings, still outnumbered 9+2=11 < 13 Probes), post-Pool keeps >=4 miners (leased <= 5);
     ;;     once 6 Zerglings hatch (zerg-live-lings >= 4), release miner cap so Drones join 6 Zerglings in surround!
     (define ready-pool (hash 'id 88999 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 900.0 'max-hp 900.0 'build-progress 1.0))
-    (define r-out (step-live-bot-runtime! rt-z1 (mk-z1-obs 2200 ready-pool 9 0)))
+    (define r-wait-ling (step-live-bot-runtime! rt-z1 (mk-z1-obs 2200 ready-pool 9 0)))
+    (check-equal? (length (hash-ref (hash-ref r-wait-ling 'telemetry) 'leased-def-worker-tags)) 9
+                  "Latched pre-Pool all-evac must remain active after Pool completes until Zerglings actually hatch")
+    (define r-out (step-live-bot-runtime! rt-z1 (mk-z1-obs 2228 ready-pool 9 1)))
     (check-true (<= (length (hash-ref (hash-ref r-out 'telemetry) 'leased-def-worker-tags)) 5)
-                "Outnumbered post-Pool Zerg with <4 Zerglings must keep >=4 miners")
+                "Outnumbered post-Pool Zerg with 1..3 Zerglings must keep >=4 miners")
     (define r-surr (step-live-bot-runtime! rt-z1 (mk-z1-obs 2260 ready-pool 9 6)))
     (check-true (>= (length (hash-ref (hash-ref r-surr 'telemetry) 'leased-def-worker-tags)) 8)
                 "Once >=4 Zerglings hatch, healthy Drones join Zerglings in synchronized surround"))
@@ -5355,7 +5359,255 @@
     (check-not-equal? (hash-ref (rt-l2-scratch rt-gp) 'v2-last-tac-pos 'hold) 'defend
                       "Cohesive >=32-sup Protoss army vs 4-base FleetBeacon/2-SG greed must not clamp to defend")
     (check-equal? (hash-ref (rt-l2-scratch rt-gp) 'v2-last-tac-pos 'hold) 'attack
-                  "Cohesive >=32-sup army punishing enemy tech/base greed must release to 'attack"))))
+                  "Cohesive >=32-sup army punishing enemy tech/base greed must release to 'attack"))
+
+  (test-case "W47-OPEN-1: Cyclic pre-Pool kite waypoint advancement + injured-Drone non-eviction + 14t/96f all-evac exit hysteresis"
+    (define rt-k1 (make-live-bot-runtime #:race 'Zerg))
+    (define drone-tags (for/list ([i (in-range 12)]) (+ 97001 i)))
+    (define injured-tags (take drone-tags 3)) ; 3 injured Drones at 10 HP (<= SC2-FIGHTING-WORKER-DISENGAGE-HP)
+    (define drone-set (list->seteqv drone-tags))
+    (define (mk-k1-obs f mins probe-x)
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+            'minerals mins 'gas 0 'supply-used 12 'supply-cap 22
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+            'mineral-patches (for/list ([i (in-range 6)])
+                               (hash 'id (+ 97901 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500))
+            'ally-buildings (list (hash 'id 97000 'type 'hatchery 'x 32.0 'y 32.0 'z 12.0 'hp 1450.0 'max-hp 1500.0 'build-progress 1.0)
+                                  (hash 'id 96999 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 450.0 'max-hp 900.0 'build-progress 0.35))
+            'ally-units (for/list ([t (in-list drone-tags)] [i (in-naturals)])
+                          (hash 'id t 'type 'drone
+                                'x (+ 34.0 (* 0.25 i)) 'y 32.5 'z 12.0
+                                'hp (if (< i 3) 10.0 40.0) 'max-hp 40.0))
+            'enemy-units (for/list ([i (in-range 12)])
+                           (hash 'id (+ 97201 i) 'type 'probe
+                                 'x (+ probe-x (* 0.25 i)) 'y 33.0 'z 12.0
+                                 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
+    (define step-pairs '())
+    (define kite-wps '())
+    (define injured-kite-hits 0)
+    (for ([f (in-range 1280 1444 4)])
+      (define r (step-live-bot-runtime! rt-k1 (mk-k1-obs f 120 35.0)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! step-pairs (cons (cons f fp-r) step-pairs))
+      (define leased (hash-ref (hash-ref r 'telemetry) 'leased-def-worker-tags))
+      (check-equal? (length leased) 12
+                    "All 12 Drones including 3 injured 10-HP Drones must stay leased during pre-Pool all-evac")
+      (for ([it (in-list injured-tags)])
+        (check-true (and (memv it leased) #t)
+                    "Injured 10-HP kiting Drone must NEVER be evicted by SC2-FIGHTING-WORKER-DISENGAGE-HP"))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ds (filter (lambda (t) (set-member? drone-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (pair? ds)
+          (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 23 "Zero Attack (23) while pre-Pool kiting")
+          (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 3666 "Zero worker-gather (3666) eviction while pre-Pool all-evac active")
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16)
+            (set! kite-wps (cons (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)) kite-wps))
+            (when (andmap (lambda (it) (and (memv it ds) #t)) injured-tags)
+              (set! injured-kite-hits (add1 injured-kite-hits)))))))
+    ;; Count distinct waypoints separated by >= 2.0t to prove cyclic progression (zero static corner parking!)
+    (define distinct-wps
+      (for/fold ([acc '()]) ([pt (in-list (reverse kite-wps))])
+        (if (ormap (lambda (q) (< (sqrt (+ (sqr (- (car pt) (car q))) (sqr (- (cdr pt) (cdr q))))) 2.0)) acc)
+            acc
+            (cons pt acc))))
+    (check-true (>= (length distinct-wps) 3)
+                (format "Cyclic pre-Pool kite must advance across >=3 distinct perimeter waypoints (got ~a: ~a)"
+                        (length distinct-wps) distinct-wps))
+    (check-true (>= injured-kite-hits 3) "All 3 injured Drones must participate in batched MOVE (16) kite cohorts")
+    ;; (b) Exit hysteresis: move Probes outside 14.0t (x=52.0, dist=20t) and drop minerals <100M (40M)
+    ;; Must stay latched for <96f (f=1444..1536), then cleanly unlatch at f=1540 (96f clear)!
+    (for ([f (in-range 1444 1540 4)])
+      (define r-hold (step-live-bot-runtime! rt-k1 (mk-k1-obs f 40 52.0)))
+      (check-true (eq? (hash-ref (rt-l2-scratch rt-k1) 'v2-prepool-all-evac-latched? #f) #t)
+                  (format "all-evac? must stay latched during 96f hysteresis at f=~a" f))
+      (check-equal? (length (hash-ref (hash-ref r-hold 'telemetry) 'leased-def-worker-tags)) 12
+                    "All 12 Drones must remain evacuated during <96f clear window"))
+    (define r-exit (step-live-bot-runtime! rt-k1 (mk-k1-obs 1540 40 52.0)))
+    (check-false (hash-ref (rt-l2-scratch rt-k1) 'v2-prepool-all-evac-latched? #f)
+                 "all-evac? must unlatch once 0 enemy workers remain within 14.0t for >=96f")
+    (check-equal? (length (hash-ref (hash-ref r-exit 'telemetry) 'leased-def-worker-tags)) 0
+                  "Drones must release cleanly once 14t/96f exit hysteresis completes")
+    (define aud-k1
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse step-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       1460 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags drone-set #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-k1 'metrics) 'drill_stack_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-k1 'metrics) 'offscreen_viewport_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-k1 'metrics) 'decel_skips) 0))
+
+  (test-case "W47-OPEN-2a: Midgame mineral-line Oracle & Blink-Stalker batched worker evac + 13t/48f resume (0 FP-4 / 0 FP-8)"
+    (define open-grids (hash 'width 200 'height 200 'placement-pred (lambda (_x _y) #t) 'pathing-pred (lambda (_x _y) #t)))
+    (define scv-tags (for/list ([i (in-range 10)]) (+ 98101 i)))
+    (define scv-set (list->seteqv scv-tags))
+    (define (mk-raid-obs f th2-type enemies scv-x scv-ab)
+      (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+            'minerals 200 'gas 100 'supply-used 70 'supply-cap 110
+            'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids open-grids
+            'mineral-patches (append
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 98901 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500))
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 98951 i) 'type 'mineral-field 'x 99.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+            'ally-buildings (list (hash 'id 98001 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 98002 'type th2-type 'x 92.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+            'ally-units (append
+                         (for/list ([i (in-range 8)])
+                           (hash 'id (+ 98020 i) 'type 'scv 'x 27.0 'y (+ 29.5 (* 0.8 i)) 'hp 45 'max-hp 45 'order-ability-id 3666))
+                         (for/list ([t (in-list scv-tags)] [i (in-naturals)])
+                           (hash 'id t 'type 'scv 'x scv-x 'y (+ 29.5 (* 0.6 i)) 'hp 45 'max-hp 45 'order-ability-id scv-ab)))
+            'enemy-units enemies))
+    ;; (a) Oracle Pulsar Beam raid at outer Planetary Fortress (PF has 0 AA!):
+    ;;     Camera starts at Main (32,32), glances to raided PF (92,32), emits batched MOVE (16) toward safe Main (32,32)!
+    (define rt-or (make-live-bot-runtime #:race 'Terran))
+    (void (step-live-bot-runtime! rt-or (mk-raid-obs 11960 'planetary-fortress '() 96.5 3666)))
+    (define or-step-pairs '())
+    (define or-evac-cmd #f)
+    (define oracle-e (list (hash 'id 98801 'type 'oracle 'x 96.0 'y 32.0 'hp 100 'max-hp 100 'shield 60 'max-shield 60)))
+    (for ([f (in-range 12000 12044 4)])
+      (define r (step-live-bot-runtime! rt-or (mk-raid-obs f 'planetary-fortress oracle-e 96.5 (if or-evac-cmd 16 3666))))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! or-step-pairs (cons (cons f fp-r) or-step-pairs))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ss (filter (lambda (t) (set-member? scv-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (pair? ss)
+          (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 3666 "Must not send SCVs back to gather under Oracle")
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16)
+            (check-true (>= (length ss) 4) "Mineral-line evac MOVE (16) must be batched (4+ SCVs)")
+            (set! or-evac-cmd cmd)))))
+    (check-true (and or-evac-cmd #t) "Oracle raid at PF mineral line must emit batched MOVE (16) evacuation")
+    (check-true (< (fairplay-unit-cmd-target-x or-evac-cmd) 45.0)
+                (format "Evacuated SCVs must head toward safe adjacent Main (32,32), got (~a,~a)"
+                        (fairplay-unit-cmd-target-x or-evac-cmd) (fairplay-unit-cmd-target-y or-evac-cmd)))
+    ;; Oracle leaves (>13.0t away at x=120.0): must hold for 48f hysteresis, then exit & resume mining!
+    (define oracle-far (list (hash 'id 98801 'type 'oracle 'x 120.0 'y 32.0 'hp 100 'max-hp 100 'shield 60 'max-shield 60)))
+    (for ([f (in-range 12044 12092 4)])
+      (define r-h (step-live-bot-runtime! rt-or (mk-raid-obs f 'planetary-fortress oracle-far 94.0 16)))
+      (set! or-step-pairs (cons (cons f (hash-ref r-h 'fairplay-step-result)) or-step-pairs))
+      (check-true (hash-has-key? (hash-ref (rt-l2-scratch rt-or) 'v2-raid-evac-state-ht) 98002)
+                  (format "Raid evac must stay latched during 48f >13.0t exit hysteresis at f=~a" f)))
+    (define saw-resume-gather? #f)
+    (for ([f (in-range 12092 12120 4)])
+      (define r-res (step-live-bot-runtime! rt-or (mk-raid-obs f 'planetary-fortress oracle-far 94.0 0)))
+      (define fp-r (hash-ref r-res 'fairplay-step-result))
+      (set! or-step-pairs (cons (cons f fp-r) or-step-pairs))
+      (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-or) 'v2-raid-evac-state-ht) 98002)
+                   "Raid evac must exit once Oracle is >13.0t away for >=48f")
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 3666)
+                   (ormap (lambda (t) (set-member? scv-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+          (set! saw-resume-gather? #t))))
+    (check-true saw-resume-gather? "Evacuated SCVs must cleanly resume HARVEST_GATHER (3666) after 48f clear hysteresis")
+    (define aud-or
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse or-step-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       12120 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags scv-set #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-or 'metrics) 'drill_stack_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-or 'metrics) 'offscreen_viewport_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-or 'metrics) 'decel_skips) 0)
+    ;; (b) Blink Stalker pack raid on outer base -> batched MOVE (16) evacuation
+    (define rt-st (make-live-bot-runtime #:race 'Terran))
+    (void (step-live-bot-runtime! rt-st (mk-raid-obs 13960 'orbital-command '() 96.5 3666)))
+    (define stalker-pack
+      (for/list ([i (in-range 5)])
+        (hash 'id (+ 98850 i) 'type 'stalker 'x (+ 95.0 (* 0.4 i)) 'y 32.5 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+    (define st-evac-cmd #f)
+    (for ([f (in-range 14000 14044 4)])
+      (define r (step-live-bot-runtime! rt-st (mk-raid-obs f 'orbital-command stalker-pack 96.5 (if st-evac-cmd 16 3666))))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (define ss (filter (lambda (t) (set-member? scv-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 16) (>= (length ss) 4))
+          (set! st-evac-cmd cmd))))
+    (check-true (and st-evac-cmd #t) "Blink Stalker raid on outer mineral line must emit batched MOVE (16) evacuation")
+    ;; (c) Early-game <3:00 1-base worker rush is NOT hijacked by midgame raid-evac
+    (define rt-ewr (make-live-bot-runtime #:race 'Terran))
+    (define ewr-obs
+      (hash 'frame 1200 'race 'Terran 'enemy-race 'Protoss
+            'minerals 100 'gas 0 'supply-used 14 'supply-cap 15
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'ally-buildings (list (hash 'id 98701 'type 'command-center 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+            'ally-units (for/list ([i (in-range 14)]) (hash 'id (+ 98710 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+            'enemy-units (for/list ([i (in-range 6)]) (hash 'id (+ 98750 i) 'type 'probe 'x 35.0 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20))))
+    (void (step-live-bot-runtime! rt-ewr ewr-obs))
+    (check-equal? (hash-count (hash-ref (rt-l2-scratch rt-ewr) 'v2-raid-evac-state-ht (hasheqv))) 0
+                  "Early-game <3:00 1-base worker rush must NOT trigger midgame raid-evac"))
+
+  (test-case "W47-OPEN-3: Terran addon build on occupied Factory never spins/emits illegal addon cmd; legal swap fires only with valid donor"
+    (define open-grids (hash 'width 200 'height 200 'placement-pred (lambda (_x _y) #t) 'pathing-pred (lambda (_x _y) #t)))
+    (define (mk-fac-obs f bldgs)
+      (hash 'frame f 'race 'Terran 'enemy-race 'Zerg
+            'minerals 500 'gas 300 'supply-used 50 'supply-cap 90
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids open-grids
+            'ally-buildings bldgs
+            'ally-units (for/list ([i (in-range 16)]) (hash 'id (+ 99120 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+            'enemy-units (append
+                          (for/list ([i (in-range 16)]) (hash 'id (+ 99200 i) 'type 'roach 'x 130.0 'y 130.0 'hp 145 'max-hp 145))
+                          (for/list ([i (in-range 8)]) (hash 'id (+ 99250 i) 'type 'hydralisk 'x 132.0 'y 132.0 'hp 90 'max-hp 90)))))
+    ;; (a) 1 Factory already occupied by FactoryReactor + 1 bare Barracks (NO TechLab donor):
+    ;;     MUST NOT emit illegal BUILD_TECHLAB_FACTORY (454) or BUILD_REACTOR_FACTORY (455) onto occupied Factory 99102,
+    ;;     and MUST NOT leave a stuck reservation or spin-lift when home is under siege / no valid donor exists!
+    (define rt-occ (make-live-bot-runtime #:race 'Terran))
+    (define occ-bldgs
+      (list (hash 'id 99101 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'order-count 1)
+            (hash 'id 99102 'type 'factory 'x 38.0 'y 40.0 'hp 1250 'max-hp 1250 'build-progress 1.0 'order-count 0 'add-on-tag 99103)
+            (hash 'id 99103 'type 'factory-reactor 'x 40.5 'y 39.5 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 99104 'type 'barracks 'x 38.0 'y 34.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 1)))
+    (define occ-lift-cnt 0)
+    (for ([f '(9000 9008 9016 9024 9032)])
+      (define r (step-live-bot-runtime! rt-occ (mk-fac-obs f occ-bldgs)))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (memv 99102 (fairplay-unit-cmd-unit-tags cmd))
+          (check-false (memv (fairplay-unit-cmd-ability-id cmd) '(454 455))
+                       "Occupied Factory with Reactor must NEVER receive illegal BUILD_TECHLAB/REACTOR_FACTORY (454/455)")
+          (when (= (fairplay-unit-cmd-ability-id cmd) 3679)
+            (set! occ-lift-cnt (add1 occ-lift-cnt))))))
+    (check-true (<= occ-lift-cnt 1)
+                "Occupied Factory must NEVER spin-lift across repeated steps when no matching TechLab donor exists")
+    ;; (b) Occupied Factory-Reactor + idle Barracks-TechLab donor (2 grounded Barracks so rax floor is safe):
+    ;;     Verify ZERO illegal 454/455 commands and if a 2-way swap lift fires, airborne buildings land cleanly on swapped pads!
+    (define rt-sw (make-live-bot-runtime #:race 'Terran))
+    (define sw-bldgs
+      (list (hash 'id 99201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'order-count 1)
+            (hash 'id 99202 'type 'factory 'x 38.0 'y 40.0 'hp 1250 'max-hp 1250 'build-progress 1.0 'order-count 0 'add-on-tag 99203)
+            (hash 'id 99203 'type 'factory-reactor 'x 40.5 'y 39.5 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 99204 'type 'barracks 'x 38.0 'y 34.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 0 'add-on-tag 99205)
+            (hash 'id 99205 'type 'barracks-techlab 'x 40.5 'y 33.5 'hp 400 'max-hp 400 'build-progress 1.0 'order-count 0)
+            (hash 'id 99206 'type 'barracks 'x 38.0 'y 28.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 1)))
+    (define saw-illegal-454? #f)
+    (define saw-2way-lift? #f)
+    (for ([f '(9000 9008 9016)])
+      (define r (step-live-bot-runtime! rt-sw (mk-fac-obs f sw-bldgs)))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (and (memv 99202 (fairplay-unit-cmd-unit-tags cmd))
+                   (memv (fairplay-unit-cmd-ability-id cmd) '(454 455)))
+          (set! saw-illegal-454? #t))
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 3679)
+                   (memv 99202 (fairplay-unit-cmd-unit-tags cmd))
+                   (memv 99204 (fairplay-unit-cmd-unit-tags cmd)))
+          (set! saw-2way-lift? #t))))
+    (check-false saw-illegal-454? "Occupied Factory must NEVER receive illegal 454/455 even with TechLab donor present")
+    (when saw-2way-lift?
+      ;; Once both lifted into flying state, Factory must land onto donor TechLab pad (38,34) and Barracks onto (38,40)
+      (define sw-air-bldgs
+        (list (hash 'id 99201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'order-count 1)
+              (hash 'id 99202 'type 'factory-flying 'x 38.0 'y 40.0 'hp 1250 'max-hp 1250 'build-progress 1.0 'flying? #t 'order-count 0)
+              (hash 'id 99203 'type 'factory-reactor 'x 40.5 'y 39.5 'hp 400 'max-hp 400 'build-progress 1.0)
+              (hash 'id 99204 'type 'barracks-flying 'x 38.0 'y 34.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'flying? #t 'order-count 0)
+              (hash 'id 99205 'type 'barracks-techlab 'x 40.5 'y 33.5 'hp 400 'max-hp 400 'build-progress 1.0 'order-count 0)
+              (hash 'id 99206 'type 'barracks 'x 38.0 'y 28.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 1)))
+      (define fac-land-xy #f)
+      (define rax-land-xy #f)
+      (for ([f '(9024 9028 9032)])
+        (define r-air (step-live-bot-runtime! rt-sw (mk-fac-obs f sw-air-bldgs)))
+        (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r-air 'fairplay-step-result)))])
+          (when (= (fairplay-unit-cmd-ability-id cmd) 3678)
+            (when (memv 99202 (fairplay-unit-cmd-unit-tags cmd))
+              (set! fac-land-xy (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))))
+            (when (memv 99204 (fairplay-unit-cmd-unit-tags cmd))
+              (set! rax-land-xy (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))))))
+      (check-equal? fac-land-xy '(38.0 . 34.0) "2-way swap must land Factory onto donor Barracks TechLab pad")
+      (check-equal? rax-land-xy '(38.0 . 40.0) "2-way swap must land donor Barracks onto Factory Reactor pad")))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

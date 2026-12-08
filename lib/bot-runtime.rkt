@@ -5920,6 +5920,16 @@
           (hash-remove! l2s 'v2-sticky-def-worker-tags)
           (hash-remove! l2s 'v2-released-def-gather-ht)
           (hash-remove! l2s 'v2-last-def-leash-rel-frame)
+          (hash-remove! l2s 'v2-prepool-kite-last-frame)
+          (hash-remove! l2s 'v2-prepool-kite-orbit-dir)
+          (hash-remove! l2s 'v2-prepool-kite-wp-idx)
+          (hash-remove! l2s 'v2-prepool-kite-wp-frame)
+          (hash-remove! l2s 'v2-prepool-all-evac-latched?)
+          (hash-remove! l2s 'v2-prepool-all-evac-clear-since-frame)
+          (hash-remove! l2s 'v2-prepool-all-evac-last-frame)
+          (hash-remove! l2s 'v2-raid-evac-state-ht)
+          (hash-remove! l2s 'v2-raid-evac-worker-ht)
+          (hash-remove! l2s 'v2-raid-evac-last-frame)
           (hash-remove! l2s 'v2-prev-prong-b-nonempty?)
           (hash-remove! l2s 'v2-prev-cg0-owner)
           (hash-remove! l2s 'v2-last-recon-cast-frame)
@@ -6130,6 +6140,8 @@
   (define pending-supply-drop #f)
   (define pending-nuke-evac-commits '())
   (define pending-nuke-mode-exits '())
+  (define pending-raid-evac-commits '())
+  (define pending-prepool-kite-commit #f)
   (define pending-detector-bind #f)
   (define pending-last-stand-tags '())
   (define pending-tumor-spread-tids '())
@@ -6904,7 +6916,12 @@
            (not (eq? (hash-ref b 'is-flying #f) #t))))
 
     (define (terran-fac-addon-kind b)
-      (define atag (safe-nonneg-int (hash-ref b 'add-on-tag 0) 0)) ; physics: 0 no-addon sentinel
+      (define atag
+        (safe-nonneg-int
+         (or (hash-ref b 'add-on-tag #f)
+             (hash-ref b 'addon-tag #f)
+             (hash-ref b 'add_on_tag 0))
+         0)) ; physics: 0 no-addon sentinel
       (define ab
         (cond
           [(> atag 0) (hash-ref bldg-by-tag atag #f)] ; physics: positive addon unit tag
@@ -9890,6 +9907,177 @@
                     macro-intents))))
 
     ;; Translate each committed `macro-order` into Layer 4.5 `intent-cmd`s
+    (define (stranded-noncheese-proxy-fac? b)
+      (define fbx (exact->inexact (hash-ref b 'x base-x)))
+      (define fby (exact->inexact (hash-ref b 'y base-y)))
+      (and (not active-cheese-hold?)
+           (not (eq? (and m-out (m2:macro-step-output-posture m-out)) 'cheese-commit))
+           (> (fast-dist2d fbx fby base-x base-y) 40.0) ; physics: >40.0t stranded forward proxy facility
+           (not (for/or ([th (in-list ally-bldgs)] #:when (hash? th))
+                  (and (not (eq? (hash-ref th 'flying? #f) #t))
+                       (not (eq? (hash-ref th 'is-flying #f) #t))
+                       (memq (fast-canonical-structure-sym (unit-type-sym th))
+                             '(command-center orbital-command planetary-fortress))
+                       (<= (fast-dist2d fbx fby
+                                        (exact->inexact (hash-ref th 'x -9999.0))
+                                        (exact->inexact (hash-ref th 'y -9999.0)))
+                           22.0)))))) ; physics: 0 allied TownHalls within 22.0t
+    (define (terran-bldg-airborne-or-pending? b)
+      (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
+      (or (memv bid0 pending-terran-lift-bids)
+          (eq? (hash-ref b 'in-transit? #f) #t)
+          (eq? (hash-ref b 'flying? #f) #t)
+          (eq? (hash-ref b 'is-flying #f) #t)
+          (memq (unit-type-sym b) '(barracks-flying factory-flying starport-flying))))
+    (define (terran-fam-airborne? fam)
+      (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
+        (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
+             (eq? (fast-canonical-structure-sym (unit-type-sym b)) fam)
+             (terran-bldg-airborne-or-pending? b))))
+    (define (terran-rax-floor-blocked?)
+      (let-values ([(tot gnd)
+                    (for/fold ([t 0] [g 0]) ([b (in-list ally-bldgs)] #:when (hash? b))
+                      (if (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
+                               (bldg-ready? b)
+                               (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'barracks))
+                          (values (+ t 1) (if (terran-bldg-airborne-or-pending? b) g (+ g 1)))
+                          (values t g)))])
+        (or (<= gnd 1) (< (- gnd 1) (max 1 (- tot 1)))))) ; pro-data: keep >=max(1, total-rax - 1) Barracks grounded
+    (define (find-unclaimed-ready-bldg pred?)
+      (findf (lambda (b)
+               (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
+               (and (> bid0 0) ; physics: positive building tag
+                    (not (set-member? claimed-producers bid0))
+                    (bldg-ready? b)
+                    (bldg-admissible-now? b)
+                    (pred? b)))
+             non-tumor-ally-bldgs))
+    (define (try-execute-legal-addon-swap! recip-sym want-akind)
+      (define swap-posture (and m-out (m2:macro-step-output-posture m-out)))
+      (define swap-defend-rush?
+        (or (memq swap-posture '(defend-rush defend-worker-rush))
+            wr-latched-now?
+            (eq? (live-bot-runtime-posture rt) 'defend-rush)))
+      (define swap-home-safe? (not (fp-enemy-near-th-26? step-fp))) ; physics: forbid swap lifts under <=26t home siege
+      (cond
+        [(or (not swap-home-safe?)
+             swap-defend-rush?
+             (terran-fam-airborne? recip-sym)
+             (and (eq? recip-sym 'barracks) (terran-rax-floor-blocked?)))
+         #f]
+        [else
+         (define donor-cand
+           (find-unclaimed-ready-bldg
+            (lambda (b)
+              (define did0 (hash-ref b 'id 0)) ; physics: 0 null tag
+              (define cs (fast-canonical-structure-sym (unit-type-sym b)))
+              (define ak (terran-fac-addon-kind b))
+              (and (memq cs '(barracks factory starport))
+                   (not (eq? cs recip-sym))
+                   (not (terran-fam-airborne? cs))
+                   (or (not (eq? cs 'barracks)) (not (terran-rax-floor-blocked?)))
+                   (not (stranded-noncheese-proxy-fac? b))
+                   (terran-lift-ready? did0)
+                   (zero? (bldg-order-cnt b))
+                   ak
+                   (eq? (car ak) want-akind)
+                   (or (not (cdr ak)) (zero? (bldg-order-cnt (cdr ak))))))))
+         (define naked-recip
+           (and donor-cand
+                (find-unclaimed-ready-bldg
+                 (lambda (b)
+                   (define rid0 (hash-ref b 'id 0)) ; physics: 0 null tag
+                   (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) recip-sym)
+                        (not (stranded-noncheese-proxy-fac? b))
+                        (terran-lift-ready? rid0)
+                        (zero? (bldg-order-cnt b))
+                        (not (terran-fac-addon-kind b)))))))
+         (define occupied-recip
+           (and donor-cand
+                (not naked-recip)
+                (find-unclaimed-ready-bldg
+                 (lambda (b)
+                   (define rid0 (hash-ref b 'id 0)) ; physics: 0 null tag
+                   (define rak (terran-fac-addon-kind b))
+                   (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) recip-sym)
+                        (not (stranded-noncheese-proxy-fac? b))
+                        (terran-lift-ready? rid0)
+                        (zero? (bldg-order-cnt b))
+                        rak
+                        (not (eq? (car rak) want-akind))
+                        (not (eq? (car rak) 'building))
+                        (or (not (cdr rak)) (zero? (bldg-order-cnt (cdr rak)))))))))
+         (cond
+           [(and naked-recip donor-cand)
+            (define saved-res-sw step-reserved-pts)
+            (define d-csym (fast-canonical-structure-sym (unit-type-sym donor-cand)))
+            (define donor-new-xy (resolve-safe-home-terran-land-xy d-csym #:require-addon? #f))
+            (cond
+              [(not donor-new-xy)
+               (set! step-reserved-pts saved-res-sw)
+               #f]
+              [else
+               (define rid (hash-ref naked-recip 'id 0)) ; physics: 0 null tag
+               (define did (hash-ref donor-cand 'id 0)) ; physics: 0 null tag
+               (define dx (exact->inexact (hash-ref donor-cand 'x base-x)))
+               (define dy (exact->inexact (hash-ref donor-cand 'y base-y)))
+               (set-add! claimed-producers rid)
+               (set-add! claimed-producers did)
+               (set! pending-terran-lift-bids (list* rid did pending-terran-lift-bids))
+               (set! step-reserved-pts (cons (cons dx dy) step-reserved-pts))
+               (define swap-st (rt-addon-swap-state rt))
+               (hash-set! swap-st rid (cons dx dy))
+               (hash-set! swap-st (cons 'land-assign-f rid) frame)
+               (hash-set! swap-st (cons 'wait-lift rid) did)
+               (hash-set! swap-st did donor-new-xy)
+               (hash-set! swap-st (cons 'land-assign-f did) frame)
+               (hash-set! (rt-door-state rt) 'win-swapped-addons
+                          (add1 (hash-ref (rt-door-state rt) 'win-swapped-addons 0))) ; physics: +1 addon swap counter
+               (set! macro-intents
+                     (cons (fp2:make-intent-cmd
+                            #:source 'macro-train
+                            #:priority 1 ; governor-param: P1 lift recipient + donor for addon swap
+                            #:squad-or-group-id 'cg-macro-prod
+                            #:unit-tags (list rid did)
+                            #:ability-id 3679 ; physics: AbilityId.LIFT = 3679
+                            #:target-kind 'none
+                            #:target-x dx
+                            #:target-y dy)
+                           macro-intents))
+               #t])]
+           [(and occupied-recip donor-cand)
+            (define rid (hash-ref occupied-recip 'id 0)) ; physics: 0 null tag
+            (define did (hash-ref donor-cand 'id 0)) ; physics: 0 null tag
+            (define rx (exact->inexact (hash-ref occupied-recip 'x base-x)))
+            (define ry (exact->inexact (hash-ref occupied-recip 'y base-y)))
+            (define dx (exact->inexact (hash-ref donor-cand 'x base-x)))
+            (define dy (exact->inexact (hash-ref donor-cand 'y base-y)))
+            (set-add! claimed-producers rid)
+            (set-add! claimed-producers did)
+            (set! pending-terran-lift-bids (list* rid did pending-terran-lift-bids))
+            (set! step-reserved-pts (list* (cons dx dy) (cons rx ry) step-reserved-pts))
+            (define swap-st (rt-addon-swap-state rt))
+            (hash-set! swap-st rid (cons dx dy))
+            (hash-set! swap-st (cons 'land-assign-f rid) frame)
+            (hash-set! swap-st (cons 'wait-lift rid) did)
+            (hash-set! swap-st did (cons rx ry))
+            (hash-set! swap-st (cons 'land-assign-f did) frame)
+            (hash-set! swap-st (cons 'wait-lift did) rid)
+            (hash-set! (rt-door-state rt) 'win-swapped-addons
+                       (add1 (hash-ref (rt-door-state rt) 'win-swapped-addons 0))) ; physics: +1 addon swap counter
+            (set! macro-intents
+                  (cons (fp2:make-intent-cmd
+                         #:source 'macro-train
+                         #:priority 1 ; governor-param: P1 lift 2-way addon swap pair
+                         #:squad-or-group-id 'cg-macro-prod
+                         #:unit-tags (list rid did)
+                         #:ability-id 3679 ; physics: AbilityId.LIFT = 3679
+                         #:target-kind 'none
+                         #:target-x dx
+                         #:target-y dy)
+                        macro-intents))
+            #t]
+           [else #f])]))
     (define step-warp-cache-box (box #f))
     (define step-ht-warp-cache-box (box #f))
     (for ([ord (in-list (m2:macro-step-output-orders m-out))])
@@ -10005,21 +10193,10 @@
              [(factory-techlab factory-tech-lab factory-reactor) 'factory]
              [(starport-techlab starport-tech-lab starport-reactor) 'starport]
              [else 'barracks]))
-         (define (stranded-noncheese-proxy-fac? b)
-           (define fbx (exact->inexact (hash-ref b 'x base-x)))
-           (define fby (exact->inexact (hash-ref b 'y base-y)))
-           (and (not active-cheese-hold?)
-                (not (eq? (and m-out (m2:macro-step-output-posture m-out)) 'cheese-commit))
-                (> (fast-dist2d fbx fby base-x base-y) 40.0) ; physics: >40.0t stranded forward proxy facility
-                (not (for/or ([th (in-list ally-bldgs)] #:when (hash? th))
-                       (and (not (eq? (hash-ref th 'flying? #f) #t))
-                            (not (eq? (hash-ref th 'is-flying #f) #t))
-                            (memq (fast-canonical-structure-sym (unit-type-sym th))
-                                  '(command-center orbital-command planetary-fortress))
-                            (<= (fast-dist2d fbx fby
-                                             (exact->inexact (hash-ref th 'x -9999.0))
-                                             (exact->inexact (hash-ref th 'y -9999.0)))
-                                22.0)))))) ; physics: 0 allied TownHalls within 22.0t
+         (define want-akind
+           (if (memq sym '(barracks-reactor factory-reactor starport-reactor reactor))
+               'reactor
+               'techlab))
          (define clear-parents
            (pick-producer-bldgs
             1 ; physics: 1 addon parent facility
@@ -10053,81 +10230,75 @@
                           macro-cam-bids))
               (set! macro-intents (append (reverse icmds) macro-intents)))]
            [else
-            ;; All naked facilities of `parent-sym` have blocked East (+2.5, -0.5) addon pads ->
-            ;; forbid relocation lifts under home siege (<26t), when any same-family facility is
-            ;; already airborne/in-transit, or when Barracks grounded count would fall below max(1, total-rax - 1).
-            (define addon-posture (and m-out (m2:macro-step-output-posture m-out)))
-            (define addon-defend-rush?
-              (or (memq addon-posture '(defend-rush defend-worker-rush))
-                  wr-latched-now?
-                  (eq? (live-bot-runtime-posture rt) 'defend-rush)))
-            (define (bldg-airborne-or-pending? b)
-              (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
-              (or (memv bid0 pending-terran-lift-bids)
-                  (eq? (hash-ref b 'in-transit? #f) #t)
-                  (eq? (hash-ref b 'flying? #f) #t)
-                  (eq? (hash-ref b 'is-flying #f) #t)
-                  (memq (unit-type-sym b) '(barracks-flying factory-flying starport-flying))))
-            (define same-fam-airborne?
-              (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
-                (and (> (hash-ref b 'id 0) 0)
+            ;; Check if any ready addon-less matching parent exists at all.
+            ;; If all existing parents already have addons (W47-OPEN-3), never spin or emit
+            ;; an invalid addon build onto an occupied facility: try a legal donor+recipient swap
+            ;; ONLY if one exists, otherwise return cleanly with zero reservations.
+            (define has-ready-naked-parent?
+              (for/or ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
+                (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
+                     (bldg-ready? b)
                      (eq? (fast-canonical-structure-sym (unit-type-sym b)) parent-sym)
-                     (bldg-airborne-or-pending? b))))
-            (define-values (total-ready-rax-cnt grounded-rax-cnt)
-              (for/fold ([tot 0] [gnd 0]) ([b (in-list ally-bldgs)] #:when (hash? b))
-                (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
-                (if (and (> bid0 0) ; physics: positive building tag
-                         (bldg-ready? b)
-                         (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'barracks))
-                    (values (+ tot 1) (if (bldg-airborne-or-pending? b) gnd (+ gnd 1)))
-                    (values tot gnd))))
-            (define forbid-addon-lift?
-              (or (fp-enemy-near-th-26? step-fp) ; physics: forbid addon lifts while home is under <=26t combat siege
-                  same-fam-airborne? ; physics: at most 1 airborne facility per production family
-                  (and (eq? parent-sym 'barracks)
-                       (or (<= grounded-rax-cnt 1) ; physics: never lift last ready grounded Barracks
-                           (< (- grounded-rax-cnt 1) (max 1 (- total-ready-rax-cnt 1))) ; pro-data: always keep >=max(1, total-rax - 1) grounded
-                           addon-defend-rush?))))
-            (define saved-res-addon step-reserved-pts)
-            (define new-xy
-              (and (not forbid-addon-lift?)
-                   (resolve-safe-home-terran-land-xy parent-sym #:require-addon? #t)))
-            (define blocked-parents
-              (if new-xy
-                  (pick-producer-bldgs
-                   1 ; physics: 1 blocked facility to relocate
-                   (lambda (b)
-                     (define b-id (hash-ref b 'id 0)) ; physics: 0 null tag
-                     (define bx0 (exact->inexact (hash-ref b 'x base-x)))
-                     (define by0 (exact->inexact (hash-ref b 'y base-y)))
-                     (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) parent-sym)
-                          (zero? (bldg-order-cnt b))
-                          (not (terran-fac-addon-kind b))
-                          (not (stranded-noncheese-proxy-fac? b))
-                          (terran-lift-ready? b-id)
-                          (> (fast-dist2d bx0 by0 (car new-xy) (cdr new-xy)) 2.0)))) ; physics: >2.0t distinct landing site
-                  '()))
-            (when (and new-xy (null? blocked-parents))
-              (set! step-reserved-pts saved-res-addon))
-            (when (pair? blocked-parents)
-              (define bp0 (car blocked-parents))
-              (define bpid (hash-ref bp0 'id 0)) ; physics: 0 null tag
-              (define bpx (exact->inexact (hash-ref bp0 'x base-x)))
-              (define bpy (exact->inexact (hash-ref bp0 'y base-y)))
-              (set! pending-terran-lift-bids (cons bpid pending-terran-lift-bids))
-              (hash-set! (rt-addon-swap-state rt) bpid new-xy)
-              (hash-set! (rt-addon-swap-state rt) (cons 'land-assign-f bpid) frame)
-              (set! macro-intents
-                    (cons (fp2:make-intent-cmd
-                           #:source 'macro-swap-addon
-                           #:priority 1 ; governor-param: P1 relocate pad-blocked facility
-                           #:squad-or-group-id 'base-build
-                           #:unit-tags (list bpid)
-                           #:ability-id 3679 ; physics: AbilityId.LIFT = 3679
-                           #:target-kind 'none
-                           #:target-x bpx
-                           #:target-y bpy)
-                          macro-intents)))])]
+                     (not (terran-fac-addon-kind b))
+                     (not (stranded-noncheese-proxy-fac? b)))))
+            (cond
+              [(not has-ready-naked-parent?)
+               (void (try-execute-legal-addon-swap! parent-sym want-akind))]
+              [else
+               ;; All naked facilities of `parent-sym` have blocked East (+2.5, -0.5) addon pads ->
+               ;; forbid relocation lifts under home siege (<26t), when any same-family facility is
+               ;; already airborne/in-transit, or when Barracks grounded count would fall below max(1, total-rax - 1).
+               (define addon-posture (and m-out (m2:macro-step-output-posture m-out)))
+               (define addon-defend-rush?
+                 (or (memq addon-posture '(defend-rush defend-worker-rush))
+                     wr-latched-now?
+                     (eq? (live-bot-runtime-posture rt) 'defend-rush)))
+               (define forbid-addon-lift?
+                 (or (fp-enemy-near-th-26? step-fp) ; physics: forbid addon lifts while home is under <=26t combat siege
+                     (terran-fam-airborne? parent-sym) ; physics: at most 1 airborne facility per production family
+                     (and (eq? parent-sym 'barracks)
+                          (or (terran-rax-floor-blocked?)
+                              addon-defend-rush?))))
+               (define saved-res-addon step-reserved-pts)
+               (define new-xy
+                 (and (not forbid-addon-lift?)
+                      (resolve-safe-home-terran-land-xy parent-sym #:require-addon? #t)))
+               (define blocked-parents
+                 (if new-xy
+                     (pick-producer-bldgs
+                      1 ; physics: 1 blocked facility to relocate
+                      (lambda (b)
+                        (define b-id (hash-ref b 'id 0)) ; physics: 0 null tag
+                        (define bx0 (exact->inexact (hash-ref b 'x base-x)))
+                        (define by0 (exact->inexact (hash-ref b 'y base-y)))
+                        (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) parent-sym)
+                             (zero? (bldg-order-cnt b))
+                             (not (terran-fac-addon-kind b))
+                             (not (stranded-noncheese-proxy-fac? b))
+                             (terran-lift-ready? b-id)
+                             (> (fast-dist2d bx0 by0 (car new-xy) (cdr new-xy)) 2.0)))) ; physics: >2.0t distinct landing site
+                     '()))
+               (when (and new-xy (null? blocked-parents))
+                 (set! step-reserved-pts saved-res-addon))
+               (when (pair? blocked-parents)
+                 (define bp0 (car blocked-parents))
+                 (define bpid (hash-ref bp0 'id 0)) ; physics: 0 null tag
+                 (define bpx (exact->inexact (hash-ref bp0 'x base-x)))
+                 (define bpy (exact->inexact (hash-ref bp0 'y base-y)))
+                 (set! pending-terran-lift-bids (cons bpid pending-terran-lift-bids))
+                 (hash-set! (rt-addon-swap-state rt) bpid new-xy)
+                 (hash-set! (rt-addon-swap-state rt) (cons 'land-assign-f bpid) frame)
+                 (set! macro-intents
+                       (cons (fp2:make-intent-cmd
+                              #:source 'macro-swap-addon
+                              #:priority 1 ; governor-param: P1 relocate pad-blocked facility
+                              #:squad-or-group-id 'base-build
+                              #:unit-tags (list bpid)
+                              #:ability-id 3679 ; physics: AbilityId.LIFT = 3679
+                              #:target-kind 'none
+                              #:target-x bpx
+                              #:target-y bpy)
+                             macro-intents)))])])]
 
         [(swap-addon)
          (define want-akind
@@ -10142,135 +10313,69 @@
              [(memq sym '(barracks-techlab barracks-tech-lab barracks-reactor)) 'barracks]
              [(memq sym '(starport-techlab starport-tech-lab starport-reactor)) 'starport]
              [else 'factory]))
-         (define (swap-bldg-airborne? b)
-           (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
-           (or (memv bid0 pending-terran-lift-bids)
-               (eq? (hash-ref b 'in-transit? #f) #t)
-               (eq? (hash-ref b 'flying? #f) #t)
-               (eq? (hash-ref b 'is-flying #f) #t)
-               (memq (unit-type-sym b) '(barracks-flying factory-flying starport-flying))))
-         (define (swap-fam-airborne? fam)
-           (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
-             (and (> (hash-ref b 'id 0) 0)
-                  (eq? (fast-canonical-structure-sym (unit-type-sym b)) fam)
-                  (swap-bldg-airborne? b))))
-         (define swap-rax-floor-blocked?
-           (let-values ([(tot gnd)
-                         (for/fold ([t 0] [g 0]) ([b (in-list ally-bldgs)] #:when (hash? b))
-                           (if (and (> (hash-ref b 'id 0) 0) (bldg-ready? b)
-                                    (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'barracks))
-                               (values (+ t 1) (if (swap-bldg-airborne? b) g (+ g 1)))
-                               (values t g)))])
-             (or (<= gnd 1) (< (- gnd 1) (max 1 (- tot 1)))))) ; pro-data: keep >=max(1, total-rax - 1) Barracks grounded
-         (define swap-home-safe? (not (fp-enemy-near-th-26? step-fp))) ; physics: forbid swap lifts under <=26t home siege
-         (define recips
-           (if (and swap-home-safe?
-                    (not (swap-fam-airborne? recip-sym))
-                    (or (not (eq? recip-sym 'barracks)) (not swap-rax-floor-blocked?)))
-               (pick-producer-bldgs
-                1 ; physics: 1 naked recipient facility
-                (lambda (b)
-                  (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) recip-sym)
-                       (zero? (bldg-order-cnt b))
-                       (not (terran-fac-addon-kind b)))))
-               '()))
-         (define donors
-           (if (pair? recips)
-               (pick-producer-bldgs
-                1 ; physics: 1 idle addon donor facility
-                (lambda (b)
-                  (define cs (fast-canonical-structure-sym (unit-type-sym b)))
-                  (define ak (terran-fac-addon-kind b))
-                  (and (memq cs '(barracks factory starport))
-                       (not (eq? cs recip-sym))
-                       (not (swap-fam-airborne? cs))
-                       (or (not (eq? cs 'barracks)) (not swap-rax-floor-blocked?))
-                       (zero? (bldg-order-cnt b))
-                       ak
-                       (eq? (car ak) want-akind)
-                       (or (not (cdr ak)) (zero? (bldg-order-cnt (cdr ak)))))))
-               '()))
-         (cond
-           [(and (pair? recips) (pair? donors))
-            (define r0 (car recips))
-            (define d0 (car donors))
-            (define rid (hash-ref r0 'id 0)) ; physics: 0 null tag
-            (define did (hash-ref d0 'id 0)) ; physics: 0 null tag
-            (define dx (exact->inexact (hash-ref d0 'x base-x)))
-            (define dy (exact->inexact (hash-ref d0 'y base-y)))
-            (define d-csym (fast-canonical-structure-sym (unit-type-sym d0)))
-            (define donor-new-xy
-              (or (resolve-safe-home-terran-land-xy d-csym #:require-addon? #f)
-                  (cons base-x base-y)))
-            (set! pending-terran-lift-bids (list* rid did pending-terran-lift-bids))
-            (set! step-reserved-pts (cons (cons dx dy) step-reserved-pts))
-            (define swap-st (rt-addon-swap-state rt))
-            (hash-set! swap-st rid (cons dx dy))
-            (hash-set! swap-st (cons 'land-assign-f rid) frame)
-            (hash-set! swap-st (cons 'wait-lift rid) did)
-            (hash-set! swap-st did donor-new-xy)
-            (hash-set! swap-st (cons 'land-assign-f did) frame)
-            (hash-set! (rt-door-state rt) 'win-swapped-addons
-                       (add1 (hash-ref (rt-door-state rt) 'win-swapped-addons 0))) ; physics: +1 addon swap counter
-            (set! macro-intents
-                  (cons (fp2:make-intent-cmd
-                         #:source 'macro-train
-                         #:priority 1 ; governor-param: P1 lift recipient + donor for addon swap
-                         #:squad-or-group-id 'cg-macro-prod
-                         #:unit-tags (list rid did)
-                         #:ability-id 3679 ; physics: AbilityId.LIFT = 3679
-                         #:target-kind 'none
-                         #:target-x dx
-                         #:target-y dy)
-                        macro-intents))]
+         (unless (try-execute-legal-addon-swap! recip-sym want-akind)
            ;; W45-M3: Clean Reactor->TechLab lift-and-rebuild when an idle excess Reactor-Starport
            ;; or Factory has bare-slot=0, home is safe, and no same-family facility is airborne.
-           [(and swap-home-safe?
-                 (eq? want-akind 'techlab)
-                 (memq recip-sym '(starport factory))
-                 (null? recips)
-                 (not (swap-fam-airborne? recip-sym)))
-            (define saved-res-conv step-reserved-pts)
-            (define conv-xy (resolve-safe-home-terran-land-xy recip-sym #:require-addon? #t))
-            (define react-facs
-              (if conv-xy
-                  (pick-producer-bldgs
-                   1 ; physics: 1 idle excess Reactor facility to detach and rebuild TechLab
-                   (lambda (b)
-                     (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
-                     (define bx0 (exact->inexact (hash-ref b 'x base-x)))
-                     (define by0 (exact->inexact (hash-ref b 'y base-y)))
-                     (define ak (terran-fac-addon-kind b))
-                     (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) recip-sym)
-                          (zero? (bldg-order-cnt b))
-                          ak
-                          (eq? (car ak) 'reactor)
-                          (terran-lift-ready? bid0)
-                          (> (fast-dist2d bx0 by0 (car conv-xy) (cdr conv-xy)) 2.0)))) ; physics: >2.0t clear of old Reactor
-                  '()))
-            (when (and conv-xy (null? react-facs))
-              (set! step-reserved-pts saved-res-conv))
-            (when (pair? react-facs)
-              (define rf0 (car react-facs))
-              (define rfid (hash-ref rf0 'id 0)) ; physics: 0 null tag
-              (define rfx (exact->inexact (hash-ref rf0 'x base-x)))
-              (define rfy (exact->inexact (hash-ref rf0 'y base-y)))
-              (set! pending-terran-lift-bids (cons rfid pending-terran-lift-bids))
-              (hash-set! (rt-addon-swap-state rt) rfid conv-xy)
-              (hash-set! (rt-addon-swap-state rt) (cons 'land-assign-f rfid) frame)
-              (hash-set! (rt-door-state rt) 'win-swapped-addons
-                         (add1 (hash-ref (rt-door-state rt) 'win-swapped-addons 0))) ; physics: +1 addon conversion counter
-              (set! macro-intents
-                    (cons (fp2:make-intent-cmd
-                           #:source 'macro-swap-addon
-                           #:priority 1 ; governor-param: P1 lift excess Reactor Starport/Factory onto TechLab pad
-                           #:squad-or-group-id 'base-build
-                           #:unit-tags (list rfid)
-                           #:ability-id 3679 ; physics: AbilityId.LIFT = 3679
-                           #:target-kind 'none
-                           #:target-x rfx
-                           #:target-y rfy)
-                          macro-intents)))])]
+           (define swap-posture (and m-out (m2:macro-step-output-posture m-out)))
+           (define swap-defend-rush?
+             (or (memq swap-posture '(defend-rush defend-worker-rush))
+                 wr-latched-now?
+                 (eq? (live-bot-runtime-posture rt) 'defend-rush)))
+           (define has-naked-recip?
+             (for/or ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
+               (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
+                    (bldg-ready? b)
+                    (eq? (fast-canonical-structure-sym (unit-type-sym b)) recip-sym)
+                    (not (terran-fac-addon-kind b))
+                    (not (stranded-noncheese-proxy-fac? b)))))
+           (when (and (not (fp-enemy-near-th-26? step-fp)) ; physics: forbid swap lifts under <=26t home siege
+                      (not swap-defend-rush?)
+                      (eq? want-akind 'techlab)
+                      (memq recip-sym '(starport factory))
+                      (not has-naked-recip?)
+                      (not (terran-fam-airborne? recip-sym)))
+             (define saved-res-conv step-reserved-pts)
+             (define conv-xy (resolve-safe-home-terran-land-xy recip-sym #:require-addon? #t))
+             (define react-facs
+               (if conv-xy
+                   (pick-producer-bldgs
+                    1 ; physics: 1 idle excess Reactor facility to detach and rebuild TechLab
+                    (lambda (b)
+                      (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
+                      (define bx0 (exact->inexact (hash-ref b 'x base-x)))
+                      (define by0 (exact->inexact (hash-ref b 'y base-y)))
+                      (define ak (terran-fac-addon-kind b))
+                      (and (eq? (fast-canonical-structure-sym (unit-type-sym b)) recip-sym)
+                           (zero? (bldg-order-cnt b))
+                           ak
+                           (eq? (car ak) 'reactor)
+                           (not (stranded-noncheese-proxy-fac? b))
+                           (terran-lift-ready? bid0)
+                           (> (fast-dist2d bx0 by0 (car conv-xy) (cdr conv-xy)) 2.0)))) ; physics: >2.0t clear of old Reactor
+                   '()))
+             (when (and conv-xy (null? react-facs))
+               (set! step-reserved-pts saved-res-conv))
+             (when (pair? react-facs)
+               (define rf0 (car react-facs))
+               (define rfid (hash-ref rf0 'id 0)) ; physics: 0 null tag
+               (define rfx (exact->inexact (hash-ref rf0 'x base-x)))
+               (define rfy (exact->inexact (hash-ref rf0 'y base-y)))
+               (set! pending-terran-lift-bids (cons rfid pending-terran-lift-bids))
+               (hash-set! (rt-addon-swap-state rt) rfid conv-xy)
+               (hash-set! (rt-addon-swap-state rt) (cons 'land-assign-f rfid) frame)
+               (hash-set! (rt-door-state rt) 'win-swapped-addons
+                          (add1 (hash-ref (rt-door-state rt) 'win-swapped-addons 0))) ; physics: +1 addon conversion counter
+               (set! macro-intents
+                     (cons (fp2:make-intent-cmd
+                            #:source 'macro-swap-addon
+                            #:priority 1 ; governor-param: P1 lift excess Reactor Starport/Factory onto TechLab pad
+                            #:squad-or-group-id 'base-build
+                            #:unit-tags (list rfid)
+                            #:ability-id 3679 ; physics: AbilityId.LIFT = 3679
+                            #:target-kind 'none
+                            #:target-x rfx
+                            #:target-y rfy)
+                           macro-intents)))))]
 
         [(morph-bldg)
          (define parent-sym
@@ -12473,8 +12578,13 @@
                    (let* ([esym (fast-canonical-unit-sym (unit-type-sym e))]
                           [ex (exact->inexact (hash-ref e 'x 9999.0))]
                           [ey (exact->inexact (hash-ref e 'y 9999.0))])
-                     (and (not (memq esym '(overlord overseer overseer-siege-mode observer observer-siege-mode
+                     (and (not (eq? (hash-ref e 'flying? #f) #t))
+                          (not (eq? (hash-ref e 'is-flying #f) #t))
+                          (not (memq esym '(overlord overseer overseer-siege-mode observer observer-siege-mode
                                             overlord-transport larva egg cocoon adept-phase-shift
+                                            oracle banshee mutalisk liberator liberator-ag void-ray voidray
+                                            phoenix medivac warp-prism warp-prism-phasing battlecruiser
+                                            carrier tempest viking-fighter brood-lord corruptor viper raven mothership
                                             changeling changeling-zealot changeling-marine
                                             changeling-marine-shield changeling-zergling changeling-zergling-wings)))
                           (if (memq esym '(probe scv drone))
@@ -12485,7 +12595,7 @@
   (define proxy-wset-all (rt-cheese-proxy-worker-tags rt))
   (define active-scout-wid-now (hash-ref scout-st-top 'v2-scout-worker-id #f))
   (define prev-sticky-def-tags (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
-  (define (def-worker-base-eligible? w)
+  (define (def-worker-base-eligible? w #:allow-low-hp? [allow-low-hp? #f])
     (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
     (and (> wid 0) ; physics: positive worker tag
          (not (set-member? claimed-builders wid))
@@ -12493,7 +12603,8 @@
          (not (and active-scout-wid-now (= wid active-scout-wid-now)))
          (not (and pending-scout-wid (= wid pending-scout-wid)))
          (not (hash-has-key? ret-wht wid))
-         (> (unit-total-hp-and-shield w) SC2-FIGHTING-WORKER-DISENGAGE-HP)))
+         (or allow-low-hp?
+             (> (unit-total-hp-and-shield w) SC2-FIGHTING-WORKER-DISENGAGE-HP))))
   (define enemy-w-cnt-15t
     (count (lambda (e)
              (and (hash? e)
@@ -12533,12 +12644,6 @@
                       (not (real? thz))
                       (< (abs (- (exact->inexact rz) (exact->inexact thz))) 0.45))))))) ; physics: <0.45t same cliff plateau
   (define pre-combat-wr-leash-r (if (eq? race 'Zerg) 13.5 11.5)) ; physics: 13.5t same-plateau leash covers 8.5..12.0t open-side Zerg kite loop
-  (define (within-def-worker-leash? rec)
-    (if pre-combat-worker-rush?
-        (worker-within-th-plateau-leash? rec pre-combat-wr-leash-r) ; physics: same-plateau worker-rush leash inside viewport
-        (<= (min-dist-to-own-th (exact->inexact (hash-ref rec 'x base-x))
-                                (exact->inexact (hash-ref rec 'y base-y)))
-            22.0))) ; physics: <=22.0t post-combat TownHall chase leash
   (define eff-in-base-enemies
     (if pre-combat-worker-rush?
         (filter (lambda (e)
@@ -12655,7 +12760,18 @@
                           6.5))) ; physics: <=6.5t hostile worker intrusion into Main mineral pocket
                enemy-units)
         0)) ; physics: 0 outside Zerg
-  (define zerg-prepool-kite-preserve?
+  (define enemy-w-cnt-14t-main
+    (if (eq? race 'Zerg)
+        (count (lambda (e)
+                 (and (hash? e)
+                      (memq (fast-canonical-unit-sym (unit-type-sym e)) '(probe scv drone))
+                      (<= (fast-dist2d base-x base-y
+                                       (exact->inexact (hash-ref e 'x 9999.0))
+                                       (exact->inexact (hash-ref e 'y 9999.0)))
+                          14.0))) ; physics: <=14.0t Main Hatchery worker-rush hysteresis exit radius
+               enemy-units)
+        0)) ; physics: 0 outside Zerg
+  (define raw-prepool-kite-preserve?
     (and (eq? race 'Zerg)
          pre-combat-worker-rush?
          (not zerg-pool-ready?)
@@ -12663,11 +12779,57 @@
          (not zerg-vital-bldg-below-55?)
          (< (- n-plateau-drones-pre n-rushers-pre) 4))) ; governor-param: kite immediately upon worker-rush unless Drones outnumber rushers by >=4
   (define cur-mins-def (safe-nonneg-int (hash-ref obs 'minerals 0) 0)) ; physics: 0M floor
-  (define zerg-prepool-all-evac?
-    (and zerg-prepool-kite-preserve?
+  (define raw-prepool-all-evac-enter?
+    (and raw-prepool-kite-preserve?
          zerg-has-pool?
          (or (>= cur-mins-def 100) ; sc2-constant: 100M funds 4 Zerglings on Pool completion
              (>= enemy-w-in-minerals-6.5t 4)))) ; physics: >=4 enemy workers inside <=6.5t of Main mineral centroid
+  (define prepool-l2s (rt-l2-scratch rt))
+  (define prev-all-evac-last-f (hash-ref prepool-l2s 'v2-prepool-all-evac-last-frame -1000)) ; governor-param: -1000 initial frame sentinel
+  (when (< frame prev-all-evac-last-f)
+    (hash-remove! prepool-l2s 'v2-prepool-all-evac-latched?)
+    (hash-remove! prepool-l2s 'v2-prepool-all-evac-clear-since-frame))
+  (define prev-all-evac-latched?
+    (and (eq? race 'Zerg)
+         (eq? (hash-ref prepool-l2s 'v2-prepool-all-evac-latched? #f) #t)))
+  (define prev-all-evac-clear-since
+    (and prev-all-evac-latched?
+         (hash-ref prepool-l2s 'v2-prepool-all-evac-clear-since-frame #f)))
+  (define eff-all-evac-clear-since
+    (cond
+      [(not prev-all-evac-latched?) #f]
+      [(> enemy-w-cnt-14t-main 0) #f]
+      [(and (integer? prev-all-evac-clear-since) (<= prev-all-evac-clear-since frame))
+       prev-all-evac-clear-since]
+      [else frame]))
+  (define prepool-all-evac-clear-96f?
+    (and (integer? eff-all-evac-clear-since)
+         (>= (- frame eff-all-evac-clear-since) 96))) ; governor-param: 96f (~4.3s) zero-enemy-within-14t exit hysteresis
+  (define prepool-all-evac-held?
+    (and prev-all-evac-latched?
+         (not zerg-vital-bldg-below-55?)
+         (not (and zerg-pool-ready? (> zerg-live-lings 0)))
+         (not prepool-all-evac-clear-96f?)))
+  (define zerg-prepool-all-evac?
+    (and (eq? race 'Zerg)
+         (or raw-prepool-all-evac-enter? prepool-all-evac-held?)))
+  (hash-set! prepool-l2s 'v2-prepool-all-evac-last-frame frame)
+  (hash-set! prepool-l2s 'v2-prepool-all-evac-latched? zerg-prepool-all-evac?)
+  (cond
+    [(or (not zerg-prepool-all-evac?) (> enemy-w-cnt-14t-main 0))
+     (hash-remove! prepool-l2s 'v2-prepool-all-evac-clear-since-frame)]
+    [else
+     (hash-set! prepool-l2s 'v2-prepool-all-evac-clear-since-frame (or eff-all-evac-clear-since frame))])
+  (define zerg-prepool-kite-preserve?
+    (or raw-prepool-kite-preserve? zerg-prepool-all-evac?))
+  (define eff-pre-combat-wr-leash-r
+    (if zerg-prepool-all-evac? 15.0 pre-combat-wr-leash-r)) ; physics: 15.0t same-plateau leash retains cyclic kiting Drones
+  (define (within-def-worker-leash? rec)
+    (if (or pre-combat-worker-rush? zerg-prepool-all-evac?)
+        (worker-within-th-plateau-leash? rec eff-pre-combat-wr-leash-r) ; physics: same-plateau worker-rush leash inside viewport
+        (<= (min-dist-to-own-th (exact->inexact (hash-ref rec 'x base-x))
+                                (exact->inexact (hash-ref rec 'y base-y)))
+            22.0))) ; physics: <=22.0t post-combat TownHall chase leash
   (define zerg-min-keep-target
     (cond
       [(not (eq? race 'Zerg)) 0] ; physics: 0 Zerg pool reserve on Terran/Protoss
@@ -12700,13 +12862,14 @@
     (cond
       [(and (< eff-home-def-sup worker-def-sup-cap)
             (or (pair? eff-in-base-enemies)
+                zerg-prepool-all-evac?
                 (and active-worker-rush-hold? (not pre-combat-worker-rush?) (pair? prev-sticky-def-tags)))
             (pair? workers))
        (define elig-ws
          (filter (lambda (w)
-                   (and (def-worker-base-eligible? w)
-                        (or (not pre-combat-worker-rush?)
-                            (worker-within-th-plateau-leash? w pre-combat-wr-leash-r)))) ; physics: same-plateau miners
+                   (and (def-worker-base-eligible? w #:allow-low-hp? zerg-prepool-all-evac?)
+                        (or (not (or pre-combat-worker-rush? zerg-prepool-all-evac?))
+                            (worker-within-th-plateau-leash? w eff-pre-combat-wr-leash-r)))) ; physics: same-plateau miners
                  workers))
        (define n-avail (length elig-ws))
        (define n-rushers (max (length eff-in-base-enemies) (if (and active-worker-rush-hold? (pair? eff-in-base-enemies)) enemy-w-cnt-15t 0)))
@@ -12715,10 +12878,10 @@
          (max zerg-min-keep (if (or zerg-prepool-all-evac? (>= n-rushers 8)) 0 (min 6 n-avail)))) ; physics: 0 miners on all-evac or >=8-unit all-in
        (define max-pull-avail (max 0 (- n-avail keep-miners))) ; physics: >=0 pullable workers preserving keep-miners
        (define healthy-prev-cnt
-         (if active-worker-rush-hold?
+         (if (or active-worker-rush-hold? zerg-prepool-all-evac?)
              (count (lambda (pwid)
                       (define pw (hash-ref workers-by-id pwid #f))
-                      (and pw (def-worker-base-eligible? pw)
+                      (and pw (def-worker-base-eligible? pw #:allow-low-hp? zerg-prepool-all-evac?)
                            (within-def-worker-leash? pw)))
                     prev-sticky-def-tags)
              0)) ; physics: 0 retained floor outside active worker rush
@@ -12759,7 +12922,7 @@
          (for/fold ([acc '()]) ([pwid (in-list ordered-prev-sticky)] #:break (>= (length acc) pull-n))
            (define pw (hash-ref workers-by-id pwid #f))
            (cond
-             [(not (and pw (def-worker-base-eligible? pw))) acc]
+             [(not (and pw (def-worker-base-eligible? pw #:allow-low-hp? (or zerg-prepool-all-evac? zerg-prepool-kite-preserve?)))) acc]
              [(within-def-worker-leash? pw)
               (cons pwid acc)]
              [else
@@ -12776,8 +12939,8 @@
              (let* ([fresh-cands
                      (filter (lambda (w)
                                (and (not (set-member? sticky-set (hash-ref w 'id 0)))
-                                    (if pre-combat-worker-rush?
-                                        (worker-within-th-plateau-leash? w pre-combat-wr-leash-r) ; physics: same-plateau pool
+                                    (if (or pre-combat-worker-rush? zerg-prepool-all-evac?)
+                                        (worker-within-th-plateau-leash? w eff-pre-combat-wr-leash-r) ; physics: same-plateau pool
                                         (<= (min-dist-to-own-th (exact->inexact (hash-ref w 'x base-x))
                                                                 (exact->inexact (hash-ref w 'y base-y)))
                                             16.0)))) ; physics: <=16.0t local mineral-line pool
@@ -12795,7 +12958,6 @@
       [else '()]))
   (hash-set! (rt-l2-scratch rt) 'v2-sticky-def-worker-tags leased-def-worker-tags)
   (define leased-def-set (list->seteqv leased-def-worker-tags))
-  (define pending-prepool-kite-tags '())
   (when (and zerg-prepool-kite-preserve? (pair? leased-def-worker-tags))
     (define ang-away-min
       (and (pair? main-min-mps-pre)
@@ -12831,98 +12993,549 @@
                               22.5 15.0) ; physics: 22.5x15.0 inner viewport margin
                              kw))
                       leased-def-worker-tags)))
-    (define raw-lkf (hash-ref (rt-l2-scratch rt) 'v2-prepool-kite-last-frame -1000)) ; governor-param: -1000 initial ready frame
+    (define raw-lkf (hash-ref prepool-l2s 'v2-prepool-kite-last-frame -1000)) ; governor-param: -1000 initial ready frame
     (define eff-lkf (if (< frame raw-lkf) -1000 raw-lkf)) ; physics: rewind-safe frame
+    (define raw-wp-f (hash-ref prepool-l2s 'v2-prepool-kite-wp-frame -1000)) ; governor-param: -1000 initial wp frame
+    (when (< frame raw-wp-f)
+      (hash-remove! prepool-l2s 'v2-prepool-kite-wp-idx)
+      (hash-remove! prepool-l2s 'v2-prepool-kite-wp-frame))
     (when (and (if zerg-prepool-all-evac? (pair? kite-recs) (>= (length kite-recs) 4)) ; pro-data: batched pure MOVE kite cohort
                (>= (- frame eff-lkf) 18)) ; governor-param: 18f (~0.80s) smooth open-side loop cadence
       (define nk (exact->inexact (length kite-recs)))
       (define kcx (/ (for/sum ([kw (in-list kite-recs)]) (exact->inexact (hash-ref kw 'x base-x))) nk))
       (define kcy (/ (for/sum ([kw (in-list kite-recs)]) (exact->inexact (hash-ref kw 'y base-y))) nk))
-      (define ne (exact->inexact (max 1 (length eff-in-base-enemies)))) ; physics: >=1 denominator
-      (define rcx (/ (for/sum ([er (in-list eff-in-base-enemies)]) (exact->inexact (hash-ref er 'x base-x))) ne))
-      (define rcy (/ (for/sum ([er (in-list eff-in-base-enemies)]) (exact->inexact (hash-ref er 'y base-y))) ne))
-      (define loop-cx (+ base-x (* 5.5 (cos open-ang)))) ; physics: open-side loop center away from mineral pocket
-      (define loop-cy (+ base-y (* 5.5 (sin open-ang))))
-      (define ang-e (atan (- rcy loop-cy) (- rcx loop-cx)))
-      (define ang-d (if (> (fast-dist2d kcx kcy loop-cx loop-cy) 0.5) (atan (- kcy loop-cy) (- kcx loop-cx)) (+ pi ang-e))) ; physics: 0.5t center fallback
-      (define raw-df (- ang-d ang-e))
-      (define norm-df (- raw-df (* (* 2.0 pi) (round (/ raw-df (* 2.0 pi)))))) ; physics: (-pi, pi] wrapped angle
-      (define prev-odir (exact->inexact (hash-ref (rt-l2-scratch rt) 'v2-prepool-kite-orbit-dir 1.0))) ; governor-param: +1.0 initial CCW orbit
-      (define odir (if (and (< (abs norm-df) 1.35) (< (* norm-df prev-odir) -0.15)) (- prev-odir) prev-odir)) ; governor-param: flip orbit when blocked ahead
-      (hash-set! (rt-l2-scratch rt) 'v2-prepool-kite-orbit-dir odir)
-      (define tgt-loop-ang (+ ang-d (* odir 1.15))) ; physics: 1.15 rad (~66 deg) forward tangent around open-side loop
-      (define (collect-open-kite-cands radii oa-list min-pocket-d)
-        (for*/fold ([acc '()]) ([r (in-list radii)] [oa (in-list oa-list)])
-          (define px (+ base-x (* r (cos (+ open-ang oa)))))
-          (define py (+ base-y (* r (sin (+ open-ang oa)))))
-          (if (and (placement:placement-in-playable-bounds? px py)
-                   (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
-                   (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 14.5) ; physics: 22.0x14.5 inner target margin
-                   (or (null? main-min-mps-pre)
-                       (>= (fast-dist2d px py main-min-cx main-min-cy) min-pocket-d)) ; physics: stay strictly out of mineral pocket
-                   (not (for/or ([ab (in-list ally-bldgs)] #:when (hash? ab))
-                          (<= (fast-dist2d px py (exact->inexact (hash-ref ab 'x 9999.0)) (exact->inexact (hash-ref ab 'y 9999.0))) 2.4))) ; physics: 2.4t structure clearance
-                   (not (for/or ([mp (in-list step-mps)] #:when (hash? mp))
-                          (<= (fast-dist2d px py (exact->inexact (hash-ref mp 'x 9999.0)) (exact->inexact (hash-ref mp 'y 9999.0))) 2.1)))) ; physics: 2.1t mineral-line clearance
-              (let* ([lang (atan (- py loop-cy) (- px loop-cx))]
-                     [tang-bonus (* 1.8 (cos (- lang tgt-loop-ang)))] ; governor-param: smooth tangential loop progression
-                     [sc (+ (fast-dist2d px py rcx rcy) tang-bonus)])
-                (cons (vector sc px py) acc))
-              acc)))
-      (define kite-cands
-        (let ([wide (collect-open-kite-cands '(10.5 9.5 11.5 8.5 12.0) '(-1.15 -0.75 -0.35 0.0 0.35 0.75 1.15) 7.5)]) ; physics: 8.5..12.0t wide open-side loop
-          (if (pair? wide)
+      (define kite-threat-enemies
+        (cond
+          [(pair? eff-in-base-enemies) eff-in-base-enemies]
+          [(pair? enemy-workers-22t) enemy-workers-22t]
+          [else '()]))
+      (define-values (rcx rcy)
+        (if (pair? kite-threat-enemies)
+            (let ([ne (exact->inexact (length kite-threat-enemies))])
+              (values (/ (for/sum ([er (in-list kite-threat-enemies)]) (exact->inexact (hash-ref er 'x base-x))) ne)
+                      (/ (for/sum ([er (in-list kite-threat-enemies)]) (exact->inexact (hash-ref er 'y base-y))) ne)))
+            (values main-min-cx main-min-cy)))
+      (define (kite-pt-valid? px py min-pocket-d)
+        (and (placement:placement-in-playable-bounds? px py)
+             (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+             (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 14.5) ; physics: 22.0x14.5 inner target margin
+             (or (null? main-min-mps-pre)
+                 (>= (fast-dist2d px py main-min-cx main-min-cy) min-pocket-d)) ; physics: stay strictly out of mineral pocket
+             (not (for/or ([ab (in-list ally-bldgs)] #:when (hash? ab))
+                    (<= (fast-dist2d px py (exact->inexact (hash-ref ab 'x 9999.0)) (exact->inexact (hash-ref ab 'y 9999.0))) 2.4))) ; physics: 2.4t structure clearance
+             (not (for/or ([mp (in-list step-mps)] #:when (hash? mp))
+                    (<= (fast-dist2d px py (exact->inexact (hash-ref mp 'x 9999.0)) (exact->inexact (hash-ref mp 'y 9999.0))) 2.1))))) ; physics: 2.1t mineral-line clearance
+      (define (build-cyclic-open-ring slots min-pocket-d r-fallbacks)
+        (define raw-pts
+          (filter-map
+           (lambda (sl)
+             (define r0 (car sl))
+             (define oa0 (cdr sl))
+             (for*/or ([r (in-list (cons r0 r-fallbacks))]
+                       [da (in-list '(0.0 0.14 -0.14 0.28 -0.28))]) ; physics: small angular nudges around blocked tiles
+               (define px (+ base-x (* r (cos (+ open-ang oa0 da)))))
+               (define py (+ base-y (* r (sin (+ open-ang oa0 da)))))
+               (and (kite-pt-valid? px py min-pocket-d)
+                    (cons px py))))
+           slots))
+        (reverse
+         (for/fold ([acc '()]) ([pt (in-list raw-pts)])
+           (if (and (pair? acc)
+                    (< (fast-dist2d (car pt) (cdr pt) (caar acc) (cdar acc)) 2.5)) ; physics: >=2.5t distinct cyclic waypoints
+               acc
+               (cons pt acc)))))
+      (define wide-ring-slots
+        '((9.6 . -0.82) (10.4 . -0.50) (10.8 . -0.18) (10.8 . 0.18)
+          (10.4 . 0.50) (9.6 . 0.82) (8.6 . 0.40) (8.6 . -0.40))) ; physics: 8-waypoint closed open-side perimeter ring (r=8.6..10.8t)
+      (define tight-ring-slots
+        '((7.2 . -0.85) (7.5 . -0.35) (7.5 . 0.35) (7.2 . 0.85) (6.2 . 0.25) (6.2 . -0.25))) ; physics: tight-corner open-side fallback ring
+      (define ring-wps
+        (let ([wide (build-cyclic-open-ring wide-ring-slots 7.5 '(9.5 10.5 8.5 11.2 9.0 10.0))])
+          (if (>= (length wide) 2) ; physics: >=2 distinct waypoints required for non-static cyclic loop
               wide
-              (collect-open-kite-cands '(7.5 6.5 5.6) '(-1.0 -0.5 0.0 0.5 1.0) 5.5)))) ; physics: tight-corner open-side fallback
-      (define best-kv
-        (if (pair? kite-cands)
-            (argmax (lambda (v) (vector-ref v 0)) kite-cands)
-            (vector 0.0
-                    (max (- eff-cam-x 10.5) (min (+ eff-cam-x 10.5) (+ base-x (* 9.0 (cos open-ang))))) ; physics: clamped 9.0t open-side fallback
-                    (max (- eff-cam-y 7.0) (min (+ eff-cam-y 7.0) (+ base-y (* 9.0 (sin open-ang))))))))
-      (define ktags (map (lambda (kw) (hash-ref kw 'id 0)) kite-recs)) ; physics: 0 null tag
-      (set! pending-prepool-kite-tags ktags)
-      (set! macro-intents
-            (cons (fp2:make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
-                                       #:unit-tags ktags #:ability-id 16 #:target-kind 'point ; physics: AbilityId.MOVE = 16
-                                       #:target-x (vector-ref best-kv 1) #:target-y (vector-ref best-kv 2))
-                  macro-intents))))
+              (let ([tight (build-cyclic-open-ring tight-ring-slots 5.5 '(6.8 6.0 5.6))])
+                (if (pair? tight)
+                    tight
+                    (list (cons (max (- eff-cam-x 10.5) (min (+ eff-cam-x 10.5) (+ base-x (* 9.0 (cos open-ang))))) ; physics: clamped 9.0t open-side fallback
+                                (max (- eff-cam-y 7.0) (min (+ eff-cam-y 7.0) (+ base-y (* 9.0 (sin open-ang))))))))))))
+      (define ring-len (length ring-wps))
+      (define prev-wp-idx (hash-ref prepool-l2s 'v2-prepool-kite-wp-idx #f))
+      (define prev-wp-frame (hash-ref prepool-l2s 'v2-prepool-kite-wp-frame -1000)) ; governor-param: -1000 initial wp frame
+      (define prev-odir (if (< (exact->inexact (hash-ref prepool-l2s 'v2-prepool-kite-orbit-dir 1.0)) 0.0) -1 1)) ; governor-param: +1 CCW / -1 CW orbit step
+      (define-values (next-idx next-odir advanced?)
+        (cond
+          [(= ring-len 1) (values 0 prev-odir #t)]
+          [(not (exact-integer? prev-wp-idx))
+           ;; First kite tick: initialize at waypoint furthest from incoming rushers, choosing orbit direction away from rushers.
+           (define start-idx
+             (let-values ([(bi _bd)
+                           (for/fold ([bi 0] [bd -1.0]) ([pt (in-list ring-wps)] [i (in-naturals)])
+                             (define d (fast-dist2d (car pt) (cdr pt) rcx rcy))
+                             (if (> d bd) (values i d) (values bi bd)))])
+               bi))
+           (define p-ccw (list-ref ring-wps (modulo (+ start-idx 1) ring-len)))
+           (define p-cw (list-ref ring-wps (modulo (- start-idx 1) ring-len)))
+           (define init-odir
+             (if (>= (fast-dist2d (car p-ccw) (cdr p-ccw) rcx rcy)
+                     (fast-dist2d (car p-cw) (cdr p-cw) rcx rcy))
+                 1 -1)) ; physics: +1 CCW or -1 CW stepping away from enemy centroid
+           (values start-idx init-odir #t)]
+          [else
+           (define cur-idx (modulo prev-wp-idx ring-len))
+           (define cur-pt (list-ref ring-wps cur-idx))
+           (define d-cohort-wp (fast-dist2d kcx kcy (car cur-pt) (cdr cur-pt)))
+           (define d-enemy-wp (fast-dist2d rcx rcy (car cur-pt) (cdr cur-pt)))
+           (define wp-age (- frame (if (< frame prev-wp-frame) -1000 prev-wp-frame)))
+           (define need-advance?
+             (or (<= d-cohort-wp 3.5) ; physics: <=3.5t cohort arrived at current waypoint -> advance cycle
+                 (>= wp-age 28) ; governor-param: >=28f (~1.25s) cyclic waypoint advance prevents corner parking
+                 (<= d-enemy-wp 4.5))) ; physics: <=4.5t enemy encroaching on active waypoint -> peel off early
+           (if (not need-advance?)
+               (values cur-idx prev-odir #f)
+               (let* ([idx-fwd (modulo (+ cur-idx prev-odir) ring-len)]
+                      [idx-back (modulo (- cur-idx prev-odir) ring-len)]
+                      [idx-fwd2 (modulo (+ cur-idx (* 2 prev-odir)) ring-len)]
+                      [pt-fwd (list-ref ring-wps idx-fwd)]
+                      [pt-back (list-ref ring-wps idx-back)]
+                      [pt-fwd2 (list-ref ring-wps idx-fwd2)]
+                      [de-fwd (fast-dist2d (car pt-fwd) (cdr pt-fwd) rcx rcy)]
+                      [de-back (fast-dist2d (car pt-back) (cdr pt-back) rcx rcy)]
+                      [de-fwd2 (fast-dist2d (car pt-fwd2) (cdr pt-fwd2) rcx rcy)])
+                 (cond
+                   [(and (<= de-fwd 4.0) (> de-back (+ de-fwd 2.0))) ; physics: flip orbit if forward waypoint blocked by rushers
+                    (values idx-back (- prev-odir) #t)]
+                   [(and (<= de-fwd 4.0) (> de-fwd2 (+ de-fwd 1.5)) (not (= idx-fwd2 cur-idx))) ; physics: skip over enemy-blocked slot
+                    (values idx-fwd2 prev-odir #t)]
+                   [else
+                    (values idx-fwd prev-odir #t)])))]))
+      (define any-not-moving?
+        (ormap (lambda (kw) (not (= (safe-nonneg-int (hash-ref kw 'order-ability-id 0) 0) 16))) kite-recs)) ; physics: 16 = MOVE
+      (when (or advanced? any-not-moving?)
+        (define tgt-wp (list-ref ring-wps next-idx))
+        (define ktags (map (lambda (kw) (hash-ref kw 'id 0)) kite-recs)) ; physics: 0 null tag
+        (set! pending-prepool-kite-commit
+              (vector ktags next-idx (if advanced? frame prev-wp-frame) next-odir))
+        (set! macro-intents
+              (cons (fp2:make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
+                                         #:unit-tags ktags #:ability-id 16 #:target-kind 'point ; physics: AbilityId.MOVE = 16
+                                         #:target-x (car tgt-wp) #:target-y (cdr tgt-wp))
+                    macro-intents)))))
 
   ;; Immediate return-to-mineral gather (`3666`) whenever ANY leased defense worker is released
   ;; so released defenders never keep chasing across the map while new miners get pulled.
   ;; During `defend-worker-rush` (or `>= 3` enemy workers within `15.0t` of Main TownHall),
   ;; NEVER peel healthy defending pulled workers back to `worker-gather`!
+  ;; During active Zerg pre-Pool all-evac (`zerg-prepool-all-evac?`), NEVER send any Drone back to `worker-gather`!
   (define rel-def-ht
     (hash-ref! (rt-l2-scratch rt) 'v2-released-def-gather-ht (lambda () (make-hasheqv))))
-  (for ([pwid (in-list prev-sticky-def-tags)])
-    (unless (set-member? leased-def-set pwid)
-      (define pw0 (hash-ref workers-by-id pwid #f))
-      (define healthy-rush-defender?
-        (and active-worker-rush-hold?
-             (not zerg-pool-ling-bank-reserve?)
-             (or (not pre-combat-worker-rush?) (pair? eff-in-base-enemies))
-             pw0
-             (> (unit-total-hp-and-shield pw0) SC2-FIGHTING-WORKER-DISENGAGE-HP)
-             (within-def-worker-leash? pw0)))
-      (unless healthy-rush-defender?
-        (hash-set! rel-def-ht pwid frame))))
-  (when pre-combat-worker-rush?
-    (for ([w (in-list workers)])
-      (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
-      (define wab (safe-nonneg-int (hash-ref w 'order-ability-id 0) 0))
-      (define wx (exact->inexact (hash-ref w 'x base-x)))
-      (define wy (exact->inexact (hash-ref w 'y base-y)))
-      (when (and (> wid 0) ; physics: positive worker tag
-                 (not (set-member? leased-def-set wid))
-                 (not (set-member? claimed-builders wid))
-                 (not (set-member? proxy-wset-all wid))
-                 (not (and active-scout-wid-now (= wid active-scout-wid-now)))
-                 (not (and pending-scout-wid (= wid pending-scout-wid)))
-                 (not (memv wab '(166 167 295 296 298 299 1183 1184 3666 3667)))
-                 (not (worker-within-th-plateau-leash? w pre-combat-wr-leash-r)) ; physics: beyond same-plateau leash
-                 (<= (min-dist-to-own-th wx wy) 28.0)) ; physics: <=28.0t home worker recall perimeter
-        (hash-remove! ret-wht wid)
-        (hash-ref! rel-def-ht wid (lambda () frame)))))
+  (when zerg-prepool-all-evac?
+    (hash-clear! rel-def-ht))
+  (unless zerg-prepool-all-evac?
+    (for ([pwid (in-list prev-sticky-def-tags)])
+      (unless (set-member? leased-def-set pwid)
+        (define pw0 (hash-ref workers-by-id pwid #f))
+        (define healthy-rush-defender?
+          (and active-worker-rush-hold?
+               (not zerg-pool-ling-bank-reserve?)
+               (or (not pre-combat-worker-rush?) (pair? eff-in-base-enemies))
+               pw0
+               (> (unit-total-hp-and-shield pw0) SC2-FIGHTING-WORKER-DISENGAGE-HP)
+               (within-def-worker-leash? pw0)))
+        (unless healthy-rush-defender?
+          (hash-set! rel-def-ht pwid frame))))
+    (when pre-combat-worker-rush?
+      (for ([w (in-list workers)])
+        (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
+        (define wab (safe-nonneg-int (hash-ref w 'order-ability-id 0) 0))
+        (define wx (exact->inexact (hash-ref w 'x base-x)))
+        (define wy (exact->inexact (hash-ref w 'y base-y)))
+        (when (and (> wid 0) ; physics: positive worker tag
+                   (not (set-member? leased-def-set wid))
+                   (not (set-member? claimed-builders wid))
+                   (not (set-member? proxy-wset-all wid))
+                   (not (and active-scout-wid-now (= wid active-scout-wid-now)))
+                   (not (and pending-scout-wid (= wid pending-scout-wid)))
+                   (not (memv wab '(166 167 295 296 298 299 1183 1184 3666 3667)))
+                   (not (worker-within-th-plateau-leash? w eff-pre-combat-wr-leash-r)) ; physics: beyond same-plateau leash
+                   (<= (min-dist-to-own-th wx wy) 28.0)) ; physics: <=28.0t home worker recall perimeter
+          (hash-remove! ret-wht wid)
+          (hash-ref! rel-def-ht wid (lambda () frame))))))
+
+  ;; W47-OPEN-2a: Active Mineral-Line Worker Evacuation Under Air / Ranged Ground Raid
+  ;; Pulls threatened mineral-line workers (`>= 4` workers, raider `<= 9.5t` from mineral centroid/TH)
+  ;; as ONE batched human box-select `MOVE (16)` cohort (`0` FP-4 mineral-walk drills, strict viewport
+  ;; fixation) to the safest adjacent allied base or behind nearest turret/army rally until the raider
+  ;; leaves (`> 13.0t` for `>= 48f`) or dies, then resumes mining cleanly.
+  ;; Never interferes with `< 3:00` 1-base early worker-rush defense.
+  (define raid-evac-l2s (rt-l2-scratch rt))
+  (define raid-evac-state-ht
+    (hash-ref! raid-evac-l2s 'v2-raid-evac-state-ht (lambda () (make-hasheqv))))
+  (define raid-evac-worker-ht
+    (hash-ref! raid-evac-l2s 'v2-raid-evac-worker-ht (lambda () (make-hasheqv))))
+  (define prev-raid-evac-f (hash-ref raid-evac-l2s 'v2-raid-evac-last-frame -1000)) ; governor-param: -1000 initial frame sentinel
+  (when (< frame prev-raid-evac-f)
+    (hash-clear! raid-evac-state-ht)
+    (hash-clear! raid-evac-worker-ht))
+  (hash-set! raid-evac-l2s 'v2-raid-evac-last-frame frame)
+  (define raid-evac-active-wset (mutable-seteqv))
+  (define allow-raid-evac?
+    (and (not pre-combat-worker-rush?)
+         (not active-worker-rush-hold?)
+         (not zerg-prepool-kite-preserve?)
+         (not zero-econ-last-stand?)
+         (pair? workers)))
+  (cond
+    [(not allow-raid-evac?)
+     (hash-clear! raid-evac-state-ht)
+     (hash-clear! raid-evac-worker-ht)]
+    [else
+     (define ready-gnd-ths
+       (filter (lambda (th)
+                 (and (hash? th)
+                      (> (hash-ref th 'id 0) 0) ; physics: positive TownHall tag
+                      (>= (exact->inexact (hash-ref th 'build-progress 1.0)) 0.85) ; pro-data: >=0.85 nearly-ready TownHall
+                      (not (eq? (hash-ref th 'flying? #f) #t))
+                      (not (eq? (hash-ref th 'is-flying #f) #t))
+                      (real? (hash-ref th 'x #f))
+                      (real? (hash-ref th 'y #f))))
+               (frame-perception-ally-ths step-fp)))
+     (define live-th-ids
+       (for/seteqv ([th (in-list ready-gnd-ths)]) (hash-ref th 'id 0)))
+     (define allow-gnd-raid-evac?
+       (or (>= frame 4032) ; pro-data: >=4032f (3:00) post-early-rush ground raid evacuation
+           (>= (length ready-gnd-ths) 2) ; physics: >=2 bases midgame raid pull
+           (>= eff-home-def-sup 4.0))) ; physics: >=4.0 combat supply (not early worker-vs-ground defense)
+     (define (raid-air-sym? esym)
+       (memq esym '(oracle banshee mutalisk liberator liberator-ag void-ray voidray warp-prism-phasing)))
+     (define (raid-gnd-sym? esym)
+       (memq esym '(stalker hellion hellbat adept marine reaper dark-templar
+                    lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))
+     (define (raid-unit-val esym)
+       (define cp (sc2-unit-total-cost-pair esym '(100 . 0))) ; sc2-constant: default cost pair
+       (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp)))))) ; physics: 1.5x vespene weight
+     (define (ally-aa-combat-sym? asym)
+       (memq asym '(marine viking-fighter cyclone thor ghost widow-mine battlecruiser
+                    queen hydralisk corruptor mutalisk
+                    stalker phoenix void-ray archon carrier tempest sentry high-templar)))
+     (define (release-raid-base-workers! tid)
+       (hash-remove! raid-evac-state-ht tid)
+       (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
+         (define rv (hash-ref raid-evac-worker-ht wid #f))
+         (when (and (vector? rv) (= (vector-ref rv 0) tid))
+           (hash-remove! raid-evac-worker-ht wid)
+           (define w (hash-ref workers-by-id wid #f))
+           (when (and w
+                      (not (set-member? claimed-builders wid))
+                      (not (set-member? leased-def-set wid))
+                      (not (set-member? proxy-wset-all wid))
+                      (not (hash-has-key? ret-wht wid)))
+             (hash-set! rel-def-ht wid frame)))))
+     ;; Clean up any evacuated base whose TownHall was destroyed or lifted
+     (for ([old-tid (in-list (hash-keys raid-evac-state-ht))])
+       (unless (set-member? live-th-ids old-tid)
+         (release-raid-base-workers! old-tid)))
+     ;; Evaluate every ready grounded base for enter/hold/exit hysteresis
+     (define base-meta-ht (make-hasheqv))
+     (for ([th (in-list ready-gnd-ths)])
+       (define tid (hash-ref th 'id 0)) ; physics: positive TownHall tag
+       (define thx (exact->inexact (hash-ref th 'x base-x)))
+       (define thy (exact->inexact (hash-ref th 'y base-y)))
+       (define nuke-near-th?
+         (and (pair? active-nuke-pts)
+              (ormap (lambda (np) (<= (fast-dist2d thx thy (car np) (cdr np)) 13.0)) active-nuke-pts))) ; physics: <=13.0t Nuke keep-out handled by P0 Nuke evac
+       (define near-mps
+         (filter (lambda (mp)
+                   (and (hash? mp)
+                        (<= (fast-dist2d thx thy
+                                         (exact->inexact (hash-ref mp 'x 9999.0))
+                                         (exact->inexact (hash-ref mp 'y 9999.0)))
+                            12.0))) ; physics: <=12.0t owned base mineral line
+                 step-mps))
+       (define-values (mcx mcy)
+         (if (pair? near-mps)
+             (let ([nm (exact->inexact (length near-mps))])
+               (values (/ (for/sum ([mp (in-list near-mps)]) (exact->inexact (hash-ref mp 'x thx))) nm)
+                       (/ (for/sum ([mp (in-list near-mps)]) (exact->inexact (hash-ref mp 'y thy))) nm)))
+             (values thx thy)))
+       (define local-ws
+         (filter (lambda (w)
+                   (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
+                   (and (> wid 0) ; physics: positive worker tag
+                        (not (set-member? claimed-builders wid))
+                        (not (set-member? leased-def-set wid))
+                        (not (set-member? proxy-wset-all wid))
+                        (not (hash-has-key? ret-wht wid))
+                        (not (and active-scout-wid-now (= wid active-scout-wid-now)))
+                        (not (and pending-scout-wid (= wid pending-scout-wid)))
+                        (let ([wx (exact->inexact (hash-ref w 'x 9999.0))]
+                              [wy (exact->inexact (hash-ref w 'y 9999.0))])
+                          (or (<= (fast-dist2d wx wy thx thy) 11.5) ; physics: <=11.5t TH mineral workers
+                              (<= (fast-dist2d wx wy mcx mcy) 11.5))))) ; physics: <=11.5t mineral-line workers
+                 workers))
+       (define local-worker-dmg-48f?
+         (ormap (lambda (w)
+                  (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
+                  (<= (- frame (hash-ref ally-dmg-frame-ht wid -9999)) 48)) ; physics: <=48f (~2.1s) active worker HP loss
+                local-ws))
+       (define (raider-near-base? e max-r)
+         (and (hash? e)
+              (not (eq? (hash-ref e 'is-hallucination #f) #t))
+              (not (eq? (hash-ref e 'hallucination? #f) #t))
+              (let ([esym (fast-canonical-unit-sym (unit-type-sym e))]
+                    [ex (exact->inexact (hash-ref e 'x 9999.0))]
+                    [ey (exact->inexact (hash-ref e 'y 9999.0))])
+                (and (or (raid-air-sym? esym)
+                         (and (eq? esym 'warp-prism) local-worker-dmg-48f?)
+                         (and allow-gnd-raid-evac? (raid-gnd-sym? esym)))
+                     (or (<= (fast-dist2d ex ey mcx mcy) max-r)
+                         (<= (fast-dist2d ex ey thx thy) max-r))))))
+       (define raiders-9.5 (filter (lambda (e) (raider-near-base? e 9.5)) enemy-units)) ; physics: <=9.5t mineral-line raid trigger
+       (define raiders-13.0 (filter (lambda (e) (raider-near-base? e 13.0)) enemy-units)) ; physics: >13.0t raider exit band
+       (define prev-st (hash-ref raid-evac-state-ht tid #f))
+       (hash-set! base-meta-ht tid (vector thx thy mcx mcy local-ws raiders-9.5 raiders-13.0))
+       (cond
+         [nuke-near-th?
+          (when prev-st (release-raid-base-workers! tid))]
+         [prev-st
+          (cond
+            [(pair? raiders-13.0)
+             (hash-set! raid-evac-state-ht tid (vector (vector-ref prev-st 0) #f (vector-ref prev-st 2) (vector-ref prev-st 3)))]
+            [else
+             (define prev-clr (vector-ref prev-st 1))
+             (define clr-since (if (and (integer? prev-clr) (<= prev-clr frame)) prev-clr frame))
+             (if (>= (- frame clr-since) 48) ; governor-param: 48f (~2.1s) raider-clear >13.0t resume hysteresis
+                 (release-raid-base-workers! tid)
+                 (hash-set! raid-evac-state-ht tid (vector (vector-ref prev-st 0) clr-since (vector-ref prev-st 2) (vector-ref prev-st 3))))])]
+         [(and (pair? raiders-9.5) (>= (length local-ws) 4)) ; pro-data: >=4 mineral-line workers for batched evac cohort
+          (define air-rs
+            (filter (lambda (e)
+                      (define es (fast-canonical-unit-sym (unit-type-sym e)))
+                      (or (raid-air-sym? es) (eq? es 'warp-prism)))
+                    raiders-9.5))
+          (define gnd-rs
+            (filter (lambda (e) (raid-gnd-sym? (fast-canonical-unit-sym (unit-type-sym e)))) raiders-9.5))
+          (define air-r-val (for/sum ([e (in-list air-rs)]) (raid-unit-val (fast-canonical-unit-sym (unit-type-sym e)))))
+          (define gnd-r-val (for/sum ([e (in-list gnd-rs)]) (raid-unit-val (fast-canonical-unit-sym (unit-type-sym e)))))
+          (define has-stealth-raider?
+            (ormap (lambda (e)
+                     (memq (fast-canonical-unit-sym (unit-type-sym e))
+                           '(dark-templar lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))
+                   gnd-rs))
+          (define local-aa-def-val 0.0) ; physics: 0.0 initial AA defense
+          (define local-gnd-def-val 0.0) ; physics: 0.0 initial ground defense
+          (define local-detector? #f)
+          (for ([ab (in-list non-tumor-ally-bldgs)] #:when (hash? ab))
+            (when (>= (exact->inexact (hash-ref ab 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+              (define ax (exact->inexact (hash-ref ab 'x -9999.0)))
+              (define ay (exact->inexact (hash-ref ab 'y -9999.0)))
+              (when (or (<= (fast-dist2d ax ay mcx mcy) 12.0) (<= (fast-dist2d ax ay thx thy) 12.0)) ; physics: <=12.0t local static cover
+                (define asym (fast-canonical-structure-sym (unit-type-sym ab)))
+                (when (memq asym '(missile-turret spore-crawler photon-cannon))
+                  (set! local-aa-def-val (+ local-aa-def-val 400.0)) ; physics: 1 static AA turret holds 1 non-damaging fly-by raider
+                  (set! local-detector? #t))
+                (cond
+                  [(eq? asym 'planetary-fortress) (set! local-gnd-def-val (+ local-gnd-def-val 500.0))] ; physics: PF ground cover (0 AA!)
+                  [(memq asym '(bunker photon-cannon)) (set! local-gnd-def-val (+ local-gnd-def-val 250.0))] ; physics: ground static defense
+                  [(eq? asym 'spine-crawler) (set! local-gnd-def-val (+ local-gnd-def-val 200.0))])))) ; physics: Spine Crawler ground cover
+          (for ([au (in-list ally-units)] #:when (and (hash? au) (combat-unit-record? au #f)))
+            (define ax (exact->inexact (hash-ref au 'x -9999.0)))
+            (define ay (exact->inexact (hash-ref au 'y -9999.0)))
+            (when (or (<= (fast-dist2d ax ay mcx mcy) 12.0) (<= (fast-dist2d ax ay thx thy) 12.0)) ; physics: <=12.0t local army cover
+              (define asym (fast-canonical-unit-sym (unit-type-sym au)))
+              (define aval (raid-unit-val asym))
+              (set! local-gnd-def-val (+ local-gnd-def-val aval))
+              (when (ally-aa-combat-sym? asym)
+                (set! local-aa-def-val (+ local-aa-def-val aval)))
+              (when (memq asym '(raven observer overseer))
+                (set! local-detector? #t))))
+          (define air-enter?
+            (and (pair? air-rs)
+                 (or local-worker-dmg-48f?
+                     (> air-r-val local-aa-def-val)))) ; physics: Oracle/Banshee/Mutalisk/VoidRay beats local AA (PF=0 AA!)
+          (define gnd-enter?
+            (and allow-gnd-raid-evac?
+                 (pair? gnd-rs)
+                 (or local-worker-dmg-48f?
+                     (and has-stealth-raider? (not local-detector?))
+                     (> gnd-r-val (* 0.85 local-gnd-def-val))))) ; governor-param: >0.85x ground defense parity triggers evac
+          (when (or air-enter? gnd-enter?)
+            (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))]))
+     ;; Dispatch batched box-select MOVE (16) for each actively evacuated mineral line
+     (define vp-fix-raid? (fp2:attention-feedback-fixation-ready? fb-pre))
+     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy)
+       ;; 1. Safest adjacent allied ready grounded TownHall (not raided, 0 enemy combat <=14.0t)
+       (define safe-adj-ths
+         (filter (lambda (oth)
+                   (define otid (hash-ref oth 'id 0))
+                   (define ox (exact->inexact (hash-ref oth 'x base-x)))
+                   (define oy (exact->inexact (hash-ref oth 'y base-y)))
+                   (and (not (= otid tid))
+                        (not (hash-has-key? raid-evac-state-ht otid))
+                        (> (fast-dist2d ox oy thx thy) 10.0) ; physics: >10.0t distinct adjacent base
+                        (not (ormap (lambda (e)
+                                      (and (hash? e)
+                                           (combat-unit-record? e #f)
+                                           (<= (fast-dist2d ox oy
+                                                            (exact->inexact (hash-ref e 'x 9999.0))
+                                                            (exact->inexact (hash-ref e 'y 9999.0)))
+                                               14.0))) ; physics: <=14.0t safe base threat exclusion
+                                    enemy-units))))
+                 ready-gnd-ths))
+       (cond
+         [(pair? safe-adj-ths)
+          (define best-th
+            (argmin (lambda (oth)
+                      (fast-dist2d thx thy
+                                   (exact->inexact (hash-ref oth 'x base-x))
+                                   (exact->inexact (hash-ref oth 'y base-y))))
+                    safe-adj-ths))
+          (cons (exact->inexact (hash-ref best-th 'x base-x))
+                (exact->inexact (hash-ref best-th 'y base-y)))]
+         [else
+          ;; 2. Behind nearest safe allied static turret (>=10.0t clear of raider centroid)
+          (define safe-turrets
+            (filter (lambda (ab)
+                      (and (hash? ab)
+                           (>= (exact->inexact (hash-ref ab 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                           (memq (fast-canonical-structure-sym (unit-type-sym ab))
+                                 '(missile-turret spore-crawler photon-cannon bunker))
+                           (>= (fast-dist2d rcx rcy
+                                            (exact->inexact (hash-ref ab 'x -9999.0))
+                                            (exact->inexact (hash-ref ab 'y -9999.0)))
+                               10.0))) ; physics: >=10.0t clear of raider centroid
+                    non-tumor-ally-bldgs))
+          (define army-cus (frame-perception-ally-combat-units step-fp))
+          (define army-pt
+            (and (>= (length army-cus) 3) ; physics: >=3 allied combat units form safe rally anchor
+                 (let* ([na (exact->inexact (length army-cus))]
+                        [ax (/ (for/sum ([u (in-list army-cus)]) (exact->inexact (hash-ref u 'x base-x))) na)]
+                        [ay (/ (for/sum ([u (in-list army-cus)]) (exact->inexact (hash-ref u 'y base-y))) na)])
+                   (and (>= (fast-dist2d rcx rcy ax ay) 10.0) (cons ax ay))))) ; physics: >=10.0t clear of raider
+          (cond
+            [(pair? safe-turrets)
+             (define bt
+               (argmin (lambda (ab)
+                         (fast-dist2d thx thy
+                                      (exact->inexact (hash-ref ab 'x base-x))
+                                      (exact->inexact (hash-ref ab 'y base-y))))
+                       safe-turrets))
+             (define btx (exact->inexact (hash-ref bt 'x base-x)))
+             (define bty (exact->inexact (hash-ref bt 'y base-y)))
+             (define ang (atan (- bty rcy) (- btx rcx)))
+             (cons (+ btx (* 2.0 (cos ang))) (+ bty (* 2.0 (sin ang))))] ; physics: 2.0t behind turret away from raider
+            [army-pt army-pt]
+            [else
+             ;; 3. Opposite-side pathable standoff 14.5t away from raider centroid
+             (define base-ang
+               (if (> (fast-dist2d thx thy base-x base-y) 16.0) ; physics: >16.0t outer base retreats toward Main
+                   (atan (- base-y rcy) (- base-x rcx))
+                   (if (> (fast-dist2d thx thy rcx rcy) 0.5)
+                       (atan (- thy rcy) (- thx rcx))
+                       (atan (- thy mcy) (- thx mcx)))))
+             (or (for*/or ([r (in-list '(14.5 13.0 16.0 11.5))] ; physics: 11.5..16.0t safe standoff ring
+                           [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
+                   (define px (+ rcx (* r (cos (+ base-ang da)))))
+                   (define py (+ rcy (* r (sin (+ base-ang da)))))
+                   (and (placement:placement-in-playable-bounds? px py)
+                        (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
+                        (cons px py)))
+                 (cons (+ rcx (* 14.5 (cos base-ang))) (+ rcy (* 14.5 (sin base-ang)))))])])) ; physics: 14.5t fallback standoff
+     (for ([(tid stv) (in-hash raid-evac-state-ht)])
+       (define bmeta (hash-ref base-meta-ht tid #f))
+       (when (vector? bmeta)
+         (define thx (vector-ref bmeta 0))
+         (define thy (vector-ref bmeta 1))
+         (define mcx (vector-ref bmeta 2))
+         (define mcy (vector-ref bmeta 3))
+         (define local-ws (vector-ref bmeta 4))
+         (define raiders-now (if (pair? (vector-ref bmeta 5)) (vector-ref bmeta 5) (vector-ref bmeta 6)))
+         (define-values (rcx rcy)
+           (if (pair? raiders-now)
+               (let ([nr (exact->inexact (length raiders-now))])
+                 (values (/ (for/sum ([e (in-list raiders-now)]) (exact->inexact (hash-ref e 'x mcx))) nr)
+                         (/ (for/sum ([e (in-list raiders-now)]) (exact->inexact (hash-ref e 'y mcy))) nr)))
+               (values mcx mcy)))
+         (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy))
+         (define dx-tgt (car dst-xy))
+         (define dy-tgt (cdr dst-xy))
+         ;; Register all local workers at this raided base into `raid-evac-worker-ht`
+         (for ([w (in-list local-ws)])
+           (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
+           (when (> wid 0) ; physics: positive worker tag
+             (define prev-wv (hash-ref raid-evac-worker-ht wid #f))
+             (define prev-cf (if (and (vector? prev-wv) (= (vector-ref prev-wv 0) tid)) (vector-ref prev-wv 1) -1000)) ; governor-param: -1000 initial ready
+             (hash-set! raid-evac-worker-ht wid (vector tid prev-cf dx-tgt dy-tgt))
+             (hash-remove! rel-def-ht wid)))
+         ;; Collect all live workers tracked for this raided base & mark active exclusion
+         (define due-ws '())
+         (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
+           (define wv (hash-ref raid-evac-worker-ht wid #f))
+           (when (and (vector? wv) (= (vector-ref wv 0) tid))
+             (define w (hash-ref workers-by-id wid #f))
+             (cond
+               [(or (not w)
+                    (set-member? claimed-builders wid)
+                    (set-member? leased-def-set wid)
+                    (set-member? proxy-wset-all wid))
+                (hash-remove! raid-evac-worker-ht wid)]
+               [else
+                (set-add! raid-evac-active-wset wid)
+                (hash-remove! rel-def-ht wid)
+                (define wx (exact->inexact (hash-ref w 'x thx)))
+                (define wy (exact->inexact (hash-ref w 'y thy)))
+                (define w-ab (safe-nonneg-int (hash-ref w 'order-ability-id 0) 0)) ; physics: 0 idle ability
+                (define last-cf (vector-ref wv 1))
+                (define eff-cf (if (< frame last-cf) -1000 last-cf)) ; physics: rewind-safe frame
+                (define in-danger-zone?
+                  (or (<= (fast-dist2d wx wy thx thy) 12.0) ; physics: <=12.0t still at raided TownHall
+                      (<= (fast-dist2d wx wy mcx mcy) 12.0) ; physics: <=12.0t still in raided mineral line
+                      (and (pair? raiders-now)
+                           (<= (fast-dist2d wx wy rcx rcy) 10.5)))) ; physics: <=10.5t still within raider threat ring
+                (define due-cmd?
+                  (and in-danger-zone?
+                       (> (fast-dist2d wx wy dx-tgt dy-tgt) 4.0) ; physics: >4.0t not already arrived at safe destination
+                       (or (>= (- frame eff-cf) 48) ; governor-param: 48f (~2.1s) evac move retry cadence
+                           (and (>= (- frame eff-cf) 24) (not (= w-ab 16)))))) ; governor-param: 24f re-issue if reverted off MOVE (16)
+                (when due-cmd?
+                  (set! due-ws (cons w due-ws)))])))
+         (when (pair? due-ws)
+           (define-values (on-vp-ws off-vp-ws)
+             (partition (lambda (w)
+                          (and vp-fix-raid?
+                               (fp2:in-fairplay-viewport?
+                                eff-cam-x eff-cam-y
+                                (exact->inexact (hash-ref w 'x thx))
+                                (exact->inexact (hash-ref w 'y thy))
+                                22.0 15.0))) ; physics: 22.0x15.0 inner viewport box-select margin
+                        due-ws))
+           (define nd (exact->inexact (length due-ws)))
+           (define wcx (/ (for/sum ([w (in-list due-ws)]) (exact->inexact (hash-ref w 'x mcx))) nd))
+           (define wcy (/ (for/sum ([w (in-list due-ws)]) (exact->inexact (hash-ref w 'y mcy))) nd))
+           (cond
+             [(and (pair? on-vp-ws)
+                   (>= (length on-vp-ws) (min 4 (length due-ws)))) ; pro-data: wait for viewport to cover >=4 workers before emitting batched evac
+              (set! macro-cam-bids
+                    (cons (fp2:camera-bid 'raid-evac eff-cam-x eff-cam-y 1.24 #t 8) ; governor-param: 1.24 hold viewport for batched evac click
+                          macro-cam-bids))
+              (define evac-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-ws)) ; physics: 0 null tag
+              (for ([ewid (in-list evac-tags)])
+                (set! pending-raid-evac-commits
+                      (cons (vector ewid tid dx-tgt dy-tgt) pending-raid-evac-commits)))
+              (set! macro-intents
+                    (cons (fp2:make-intent-cmd
+                           #:source 'macro-scout
+                           #:priority 0 ; governor-param: P0 survival mineral-line raid evacuation Move
+                           #:squad-or-group-id (string->symbol (format "raid-evac-~a" tid))
+                           #:unit-tags evac-tags
+                           #:ability-id 16 ; physics: AbilityId.MOVE = 16 (strictly 0 FP-4 mineral-walk drills)
+                           #:target-kind 'point
+                           #:target-x dx-tgt
+                           #:target-y dy-tgt)
+                          macro-intents))]
+             [else
+              (set! macro-cam-bids
+                    (cons (fp2:camera-bid 'raid-evac wcx wcy 1.24 #t 10) ; governor-param: 1.24 urgent glance to raided mineral line
+                          macro-cam-bids))]))))])
   (when (> (hash-count rel-def-ht) 0)
     (define rel-onscreen-wids '())
     (define rel-offscreen-recall-wxy #f)
@@ -12943,6 +13556,7 @@
         [(or (not rw)
              rw-healthy-hold?
              (set-member? leased-def-set rwid)
+             (set-member? raid-evac-active-wset rwid)
              (set-member? claimed-builders rwid)
              (set-member? proxy-wset-all rwid)
              (and active-scout-wid-now (= rwid active-scout-wid-now))
@@ -13323,6 +13937,7 @@
                (> enemy-combat-16t-val ally-def-val))) ; governor-param: enemy siege value exceeds local defense
         (define enter-thr?
           (or (and (> enemy-aw-val 50.0) (> enemy-aw-val (* 1.25 ally-def-val))) ; governor-param: >1.25x enemy parity upper Schmitt band
+              (hash-has-key? raid-evac-state-ht tid)
               outer-heavy-siege?
               base-hp-loss-48f?
               nuke-on-base?))
@@ -13450,6 +14065,7 @@
         (define excl?
           (or (set-member? claimed-builders wid)
               (set-member? leased-def-set wid)
+              (set-member? raid-evac-active-wset wid)
               (set-member? proxy-wset wid)
               (hash-has-key? ret-wht wid)
               (< frame (hash-ref nuke-evac-until-ht wid -1)) ; physics: active Nuke evacuation FP-2 gather lockout
@@ -15099,10 +15715,20 @@
     (for ([rwid (in-list pending-return-wids)])
       (when (fp2:emitted-cmd-sig-present? emitted-sigs rwid 16) ; physics: 16 = MOVE
         (hash-set! ret-wht rwid frame)))
-    (when (and (pair? pending-prepool-kite-tags)
+    (when (and (vector? pending-prepool-kite-commit)
                (ormap (lambda (kwid) (fp2:emitted-cmd-sig-present? emitted-sigs kwid 16)) ; physics: 16 = MOVE
-                      pending-prepool-kite-tags))
-      (hash-set! (rt-l2-scratch rt) 'v2-prepool-kite-last-frame frame))
+                      (vector-ref pending-prepool-kite-commit 0)))
+      (define pkl2s (rt-l2-scratch rt))
+      (hash-set! pkl2s 'v2-prepool-kite-last-frame frame)
+      (hash-set! pkl2s 'v2-prepool-kite-wp-idx (vector-ref pending-prepool-kite-commit 1))
+      (hash-set! pkl2s 'v2-prepool-kite-wp-frame (vector-ref pending-prepool-kite-commit 2))
+      (hash-set! pkl2s 'v2-prepool-kite-orbit-dir (vector-ref pending-prepool-kite-commit 3)))
+    (when (pair? pending-raid-evac-commits)
+      (for ([rvec (in-list pending-raid-evac-commits)] #:when (vector? rvec))
+        (define rwid (vector-ref rvec 0)) ; governor-param: evacuated worker tag slot
+        (when (fp2:emitted-cmd-sig-present? emitted-sigs rwid 16) ; physics: 16 = MOVE
+          (hash-set! raid-evac-worker-ht rwid
+                     (vector (vector-ref rvec 1) frame (vector-ref rvec 2) (vector-ref rvec 3))))))
     (when (pair? pending-depot-lower-bids)
       (define door-st (rt-door-state rt))
       (define dep-ht (hash-ref door-st 'v2-depot-lower-ht #f))

@@ -1325,6 +1325,77 @@
      (define fp-fl (build-frame-perception 12040 flood-u (list (mk-bldg 19400 'hatchery 32.0 32.0)) e-stks-far '() #:race 'Zerg))
      (check-false (compute-convoy-anchor-paced-target fp-fl 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) flood-u) 121.0 106.0 32.0 32.0)
                   "O1 negative guard: <30% slower ranged core does not hold back a Ling flood"))
+
+   (test-case "W47-10a: Outnumbered off-screen home-defense muster emits batch-move + winning near-TH bio skips zero-fire hard-disengage while losing still hard-disengages"
+     ;; 1. Off-screen outnumbered home-defense in 'regroup (trade-ratio=0.22 < 0.72, non-worker-rush) emits 'batch-move to rear muster!
+     (define reg-hm (make-squad-registry))
+     (define hm-sq (hash-ref (squad-registry-squads reg-hm) 'home-defense))
+     (define hm-units (list (mk-unit 20101 'immortal 46.0 32.0)
+                            (mk-unit 20102 'zealot 46.5 32.5)))
+     (define hm-tags (map (lambda (u) (hash-ref u 'id)) hm-units))
+     (for ([t (in-list hm-tags)]) (hash-set! (squad-registry-tag-owner reg-hm) t 'home-defense))
+     (set-squad-record-state! hm-sq 'regroup)
+     (set-squad-record-state-entered-frame! hm-sq 9000)
+     (set-squad-record-anchor-x! hm-sq 27.0)
+     (set-squad-record-anchor-y! hm-sq 32.0)
+     (set-squad-record-verdict! hm-sq (sim-verdict -400.0 0.0 0.22 0.10 0.0 14.0 #f 'standoff 0))
+     (hash-set! (squad-registry-tether-map reg-hm) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0))
+     (define e-roaches-hm (for/list ([i (in-range 12)]) (mk-unit (+ 20151 i) 'roach (+ 54.0 (* 0.4 i)) 32.0)))
+     (define fp-hm (build-frame-perception 9010 hm-units (list (mk-bldg 20100 'nexus 32.0 32.0)) e-roaches-hm '() #:race 'Protoss))
+     (define sv-hm (squad-view 'home-defense 'regroup hm-tags #f 46.2 32.2 6.0 (squad-record-verdict hm-sq)))
+     (define bs-hm
+       (step-squad-micro! reg-hm (make-squad-ability-state) fp-hm (list sv-hm)
+                          (make-default-fairplay-tactical-budget #:frame 9010 #:cam-x 110.0 #:cam-y 110.0 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define b-hm (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'home-defense)) bs-hm))
+     (check-not-false b-hm "Outnumbered off-screen home-defense muster emits batch toward rear anchor")
+     (check-equal? (tactical-command-batch-kind b-hm) 'batch-move
+                   "Outnumbered (<0.72x) off-screen home-defense muster uses batch-move, never suicide batch-attack-pos")
+
+     ;; 2a. Winning/equal bio near own active TH (<=18t) does NOT run passive zero-fire hard-disengage!
+     (define reg-win (make-squad-registry))
+     (define m-win (for/list ([i (in-range 12)]) (mk-unit (+ 20201 i) 'marine (+ 40.0 (* 0.3 i)) 32.0 #:cd 0.0)))
+     (define tags-win (map (lambda (u) (hash-ref u 'id)) m-win))
+     (for ([t (in-list tags-win)]) (hash-set! (squad-registry-tag-owner reg-win) t 'main-army))
+     (define sq-win (hash-ref (squad-registry-squads reg-win) 'main-army))
+     (set-squad-record-state! sq-win 'retreat)
+     (set-squad-record-state-entered-frame! sq-win 7000)
+     (set-squad-record-anchor-x! sq-win 32.0)
+     (set-squad-record-anchor-y! sq-win 32.0)
+     (set-squad-record-verdict! sq-win (sim-verdict 200.0 0.0 1.25 0.78 0.0 12.0 #f 'commit 0))
+     (define lings-few (for/list ([i (in-range 8)]) (mk-unit (+ 20251 i) 'zergling (+ 44.0 (* 0.3 i)) 32.0))) ; 4 sup vs 12 sup Marines!
+     (define fp-win (build-frame-perception 7010 m-win (list (mk-bldg 20200 'command-center 32.0 32.0)) lings-few '() #:race 'Terran))
+     (define sv-win (squad-view 'main-army 'retreat tags-win #f 41.5 32.0 12.0 (squad-record-verdict sq-win))) ; 9.5t <= 18.0t of CC!
+     (define bs-win
+       (step-squad-micro! reg-win (make-squad-ability-state) fp-win (list sv-win)
+                          (make-default-fairplay-tactical-budget #:frame 7010 #:cam-x 41.5 #:cam-y 32.0 #:max-onscreen-batches 3)
+                          (make-order-ledger)))
+     (check-not-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-win)
+                      "Winning/equal bio within <=18t of own active TH fights back instead of zero-fire hard-disengage")
+
+     ;; 2b. Genuinely losing bio (<0.75x & outnumbered) STILL runs pure batch-move hard-disengage with 0 attacks!
+     (define reg-lose (make-squad-registry))
+     (define m-lose (for/list ([i (in-range 6)]) (mk-unit (+ 20301 i) 'marine (+ 40.0 (* 0.3 i)) 32.0 #:cd 0.0)))
+     (define tags-lose (map (lambda (u) (hash-ref u 'id)) m-lose))
+     (for ([t (in-list tags-lose)]) (hash-set! (squad-registry-tag-owner reg-lose) t 'main-army))
+     (define sq-lose (hash-ref (squad-registry-squads reg-lose) 'main-army))
+     (set-squad-record-state! sq-lose 'retreat)
+     (set-squad-record-state-entered-frame! sq-lose 7000)
+     (set-squad-record-anchor-x! sq-lose 32.0)
+     (set-squad-record-anchor-y! sq-lose 32.0)
+     (set-squad-record-verdict! sq-lose (sim-verdict -350.0 0.0 0.38 0.20 0.0 12.0 #f 'retreat 0))
+     (define lings-many (for/list ([i (in-range 20)]) (mk-unit (+ 20351 i) 'zergling (+ 44.0 (* 0.3 i)) 32.0))) ; 10 sup > 1.35 * 6 = 8.1!
+     (define fp-lose (build-frame-perception 7010 m-lose (list (mk-bldg 20300 'command-center 32.0 32.0)) lings-many '() #:race 'Terran))
+     (define sv-lose (squad-view 'main-army 'retreat tags-lose #f 41.0 32.0 6.0 (squad-record-verdict sq-lose)))
+     (define bs-lose
+       (step-squad-micro! reg-lose (make-squad-ability-state) fp-lose (list sv-lose)
+                          (make-default-fairplay-tactical-budget #:frame 7010 #:cam-x 41.0 #:cam-y 32.0 #:max-onscreen-batches 3)
+                          (make-order-ledger)))
+     (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-lose)
+                  "Genuinely losing bio (<0.75x & >1.35x outnumbered) keeps pure batch-move hard-disengage intact")
+     (check-true (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-lose)
+                 "Genuinely losing bio emits batch-move retreat"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

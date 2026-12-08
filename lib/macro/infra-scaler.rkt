@@ -1569,7 +1569,7 @@
                         (= pend 0))))
              (when (or (and gas-liquidity-ok? min-liquidity-ok?)
                        want-cap-sp2-early?)
-               (define tier (if (and (> gw-proxy-disc 0) (< have-tot 2)) 'T1-core 'T2-macro))
+               (define tier (if (or want-cap-sp2-early? (and (> gw-proxy-disc 0) (< have-tot 2))) 'T1-core 'T2-macro))
                (define freq
                  (ledger-request f
                                  'infra

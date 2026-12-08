@@ -2882,6 +2882,41 @@
               (and (not (hash-ref ENDGAME-NOISE-SYMS s #f))
                    (not (memq s '(scv probe drone drone-burrowed)))))
             home-enemies))
+  (define (th-hp-shield-frac th)
+    (define bh (if (fp-entry? th) (fp-entry-unit th) th))
+    (define bsym (if (fp-entry? th) (fp-entry-sym th) (rec-sym th)))
+    (if (not (hash? bh))
+        1.0
+        (let* ([hp0 (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health 1500.0)) 1500.0)]
+               [sh0 (to-fl (hash-ref bh 'shield 0.0) 0.0)]
+               [base-mhp (case bsym
+                           [(nexus) 1000.0] ; physics: SC2 Nexus max HP
+                           [(lair) 2000.0]  ; physics: SC2 Lair max HP
+                           [(hive) 2500.0]  ; physics: SC2 Hive max HP
+                           [else 1500.0])]  ; physics: SC2 Hatchery/CC/OC/PF max HP
+               [base-msh (if (eq? bsym 'nexus) 1000.0 0.0)] ; physics: SC2 Nexus max shield
+               [mhp (flmax base-mhp (to-fl (or (hash-ref bh 'max-hp #f) (hash-ref bh 'max-health 0.0)) 0.0))]
+               [msh (flmax base-msh (to-fl (hash-ref bh 'max-shield 0.0) 0.0))])
+          (fl/ (fl+ hp0 sh0) (flmax 1.0 (fl+ mhp msh))))))
+  (define grounded-ally-ths-pre
+    (filter grounded-ally-th? (frame-perception-ally-ths fp)))
+  (define main-th-rec-pre
+    (and (pair? grounded-ally-ths-pre)
+         (argmin (lambda (th) (dist2d (rec-x th (car home-xy)) (rec-y th (cdr home-xy)) (car home-xy) (cdr home-xy)))
+                 grounded-ally-ths-pre)))
+  (define main-th-hp-frac-pre
+    (if main-th-rec-pre (th-hp-shield-frac main-th-rec-pre) 1.0))
+  (define core-th-critically-breached?
+    (and home-breach?
+         (pair? real-home-combat-enemies)
+         (for/or ([he (in-list real-home-combat-enemies)])
+           (define ex0 (rec-x he (car home-xy)))
+           (define ey0 (rec-y he (cdr home-xy)))
+           (define d-main (dist2d ex0 ey0 (car home-xy) (cdr home-xy)))
+           (or (fl<= d-main 8.0) ; physics: <=8.0t enemy directly inside Main TownHall core (no safe rear muster behind Main)
+               (and (fl<= d-main 14.0) ; physics: <=14.0t Main TownHall siege perimeter
+                    (or (fl< main-th-hp-frac-pre 0.60) ; physics: <60% Main TownHall HP+shield critical breach
+                        (<= (length grounded-ally-ths-pre) 1))))))) ; physics: final grounded TownHall under direct breach
   (define last-stand-breach?
     (and home-breach?
          (for/or ([he (in-list real-home-combat-enemies)])
@@ -2947,7 +2982,7 @@
              (values (fl+ es (flmax 0.5 (fp-entry-sup se))) (+ hc hinc))])))) ; physics: >=0.5 minimum unit supply quantum
   (define pooled-siege-parity
     (cond
-      [(not (and home-breach? (not skirmish-mode?) (not last-stand-breach?) (pair? siege-locus-xy)))
+      [(not (and home-breach? (not skirmish-mode?) (not core-th-critically-breached?) (pair? siege-locus-xy)))
        9.9]
       [else
        (define sx0 (car siege-locus-xy))
@@ -2962,9 +2997,10 @@
            (define s (fp-entry-sym ee))
            (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
            (define uh (fp-entry-unit ee))
+           (define is-mob-det? (memq s '(observer observer-siege-mode overseer overseer-siege-mode raven)))
            (if (and (hash? uh)
                     (not (recon-only-entry? ee))
-                    (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
+                    (or is-mob-det? (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f)))
                     (not (memq sid0 '(harass-prong-a harass-prong-b recon-scout))))
                (cons (hash-set (hash-set uh 'x form-x) 'y form-y) acc)
                acc)))
@@ -3036,6 +3072,7 @@
          (not last-stand-breach?)
          safe-main-nat-unbreached?
          (pair? siege-locus-xy)
+         (fl>= local-enemy-siege-sup 12.0) ; pro-data: >=12.0 enemy siege supply (ignores 2..3-Banshee harass raids)
          (not (or (fl>= pooled-siege-parity eff-outer-parity-thresh)
                   (>= sup-used-pre 188) ; pro-data: >=188 near-maxout supply releases outer-siege regroup
                   (fl>= (fl+ pre-def-main-sup pre-reinf-sup) outer-siege-ball-sup-floor)))))
@@ -3052,7 +3089,33 @@
          (< sup-used-pre 186) ; pro-data: <186 supply room for 18..24-supply counter-wave
          (fl>= local-enemy-siege-sup 18.0) ; pro-data: >=18.0 enemy camp supply triggers counter-wave staging
          (fl< pre-reinf-sup home-camp-wave-floor)))
+  ;; W47-OPEN-6: Continuous supply-ratio defensive muster guard (eliminates 1-by-1 trickle-deaths into >=2x enemy army!)
+  (define prev-def-muster-hold? (eq? (hash-ref v-sweep-ht 'home-def-trickle-muster-hold? #f) #t))
+  (define hd-has-leased-workers?
+    (for/or ([t (in-list (squad-registry-tags-for reg 'home-defense))])
+      (hash-has-key? leased-set t)))
+  (define can-produce-def-cohort?
+    (or (pair? (frame-perception-ally-prod-bldgs fp))
+        (pair? grounded-ally-ths-pre)
+        (fl>= (to-fl (frame-perception-minerals fp) 0.0) 100.0) ; physics: >=100M active production headroom
+        (fl> pre-reinf-sup 0.0)))
+  (define pooled-def-cohort-sup (fl+ pre-def-main-sup pre-reinf-sup))
+  (define def-muster-sup-frac (if prev-def-muster-hold? 0.65 0.55)) ; governor-param: 0.55x enter / 0.65x exit cohort parity Schmitt ratio
+  (define def-muster-parity-exit (if prev-def-muster-hold? 0.85 0.72)) ; governor-param: 0.72x enter / 0.85x exit sim parity
+  (define home-def-trickle-muster-hold?
+    (and home-breach?
+         (not skirmish-mode?)
+         (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
+         (not core-th-critically-breached?)
+         (not hd-has-leased-workers?)
+         (pair? siege-locus-xy)
+         (fl>= local-enemy-siege-sup 8.0) ; pro-data: >=8.0 enemy combat army threat (never delays 1..2 unit raid intercept)
+         can-produce-def-cohort?
+         (< sup-used-pre 186) ; pro-data: <186 supply headroom for defensive cohort pooling
+         (fl< pooled-siege-parity def-muster-parity-exit)
+         (fl< pooled-def-cohort-sup (fl* def-muster-sup-frac local-enemy-siege-sup))))
   (hash-set! v-sweep-ht 'outer-siege-regroup? outer-siege-regroup?)
+  (hash-set! v-sweep-ht 'home-def-trickle-muster-hold? home-def-trickle-muster-hold?)
 
   ;; 2b. Assign new or role-constrained units
   (define total-combat-sup (flmax 1.0 (fp-ally-army-supply fp)))
@@ -3622,6 +3685,7 @@
          [near-raid-prong
           (assign-tag! reg tag near-raid-prong frame)]
          [(or outer-siege-regroup?
+              home-def-trickle-muster-hold?
               (and home-camp-counter-wave-hold?
                    (pair? siege-locus-xy)
                    (fl> (dist2d (fp-entry-x ee) (fp-entry-y ee) (car siege-locus-xy) (cdr siege-locus-xy)) 16.0))) ; physics: >16.0t rear spawn batches counter-wave
@@ -3703,7 +3767,7 @@
     (define home-breach-ground-only?
       (and (fl> invading-home-val 0.0) (fl<= invading-fly-val 0.0)))
     ;; Pull home ReinforceStaging into HomeDefense first (keeping forward >38t convoy near MainArmy intact)
-    (unless (or outer-siege-regroup? home-camp-counter-wave-hold?)
+    (unless (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?)
       (for ([ee (in-list (entries-for 'reinforce-staging))]
             #:when (and (not (unit-staging-hold? ee))
                         (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
@@ -3735,13 +3799,13 @@
           (peel-proportional-home-defenders!
            reg frame hd-enemy-x hd-enemy-y invading-home-val invading-fly-val
            home-breach-flying-only? (filter non-worker-def-entry? (entries-for 'home-defense))
-           (if home-camp-counter-wave-hold?
+           (if (or home-camp-counter-wave-hold? home-def-trickle-muster-hold?)
                '()
                (filter (lambda (ee) (and (non-worker-def-entry? ee) (not (unit-staging-hold? ee))))
                        (entries-for 'reinforce-staging)))
            (filter non-worker-def-entry? (entries-for 'main-army)))))
     ;; When two own bases are breached > 24t apart by real combat raiders, split closer defenders into MainArmy
-    (when (and secondary-home-breach-pt (not outer-siege-regroup?))
+    (when (and secondary-home-breach-pt (not outer-siege-regroup?) (not home-def-trickle-muster-hold?))
       (define hx2 (car secondary-home-breach-pt))
       (define hy2 (cdr secondary-home-breach-pt))
       (for ([ee (in-list (entries-for 'home-defense))])
@@ -3762,7 +3826,7 @@
         (assign-tag! reg t (if (unit-staging-hold? ee) 'reinforce-staging 'main-army) frame))))
 
   ;; 4. Convoy Merge Law ('reinforce-staging -> 'main-army, eliminating DRIP_FEED_COLLAPSE)
-  (define active-siege-xy (and (or outer-siege-regroup? home-camp-counter-wave-hold?) siege-locus-xy))
+  (define active-siege-xy (and (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?) siege-locus-xy))
   (define stage-anchor0
     (compute-safe-staging-anchor fp base-pts SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y
                                  #:home-xy home-xy
@@ -3777,6 +3841,75 @@
     (compute-safe-staging-anchor fp base-pts (car obj-xy) (cdr obj-xy)
                                  #:home-xy home-xy
                                  #:under-siege-xy active-siege-xy))
+  ;; Safe rear-of-base muster anchor behind safest owned TownHall away from siege-locus-xy (W47-OPEN-6)
+  (define rear-muster-anchor
+    (if (not (and home-def-trickle-muster-hold? (pair? siege-locus-xy)))
+        stage-anchor
+        (let* ([sx0 (car siege-locus-xy)]
+               [sy0 (cdr siege-locus-xy)]
+               [d-stage-siege (dist2d (car stage-anchor) (cdr stage-anchor) sx0 sy0)]
+               [d-home-siege (dist2d (car home-xy) (cdr home-xy) sx0 sy0)])
+          (if (and safe-main-nat-unbreached?
+                   (fl>= d-stage-siege 18.0) ; physics: >=18.0t safe spine clearance
+                   (fl>= d-stage-siege d-home-siege))
+              stage-anchor
+              (let* ([safe-th
+                      (if (or (null? base-pts) (fl>= d-home-siege 18.0)) ; physics: prefer Main TH when >=18.0t clear
+                          home-xy
+                          (argmax (lambda (bp) (dist2d (car bp) (cdr bp) sx0 sy0)) base-pts))]
+                     [bx (car safe-th)]
+                     [by (cdr safe-th)]
+                     [vx (fl- bx sx0)]
+                     [vy (fl- by sy0)]
+                     [vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))])
+                (cons (clamp-fl (fl+ bx (fl* 5.0 (fl/ vx vd))) 8.0 248.0) ; physics: 5.0t rear-of-base muster pocket
+                      (clamp-fl (fl+ by (fl* 5.0 (fl/ vy vd))) 8.0 248.0)))))))
+
+  (define (corridor-interdicted-3pt? rx ry mx my)
+    (and (fl> (dist2d rx ry mx my) CONVOY-LINK-DIST-TILES)
+         (for/or ([frac (in-list '(0.25 0.50 0.75))]) ; physics: 25%, 50%, 75% convoy corridor checkpoints
+           (define sx (fl+ rx (fl* frac (fl- mx rx))))
+           (define sy (fl+ ry (fl* frac (fl- my ry))))
+           (fp-active-enemy-combat-within? fp sx sy CONVOY-INTERDICT-RADIUS))))
+
+  ;; W47-OPEN-6: Demote isolated rear main-army stragglers (>14.0t behind cluster vanguard, <6.0 local ally sup)
+  ;; walking through contested territory or >24.0t trailing at home back into 'reinforce-staging convoy!
+  (let* ([raw-main-es (entries-for 'main-army)])
+    (when (and (not skirmish-mode?)
+               (not home-breach?)
+               (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
+               (pair? base-pts)
+               (pair? raw-main-es))
+      (define-values (rmcx rmcy rmsup _rmsp)
+        (entries-centroid-and-supply raw-main-es (car stage-anchor) (cdr stage-anchor)))
+      (when (fl>= rmsup 12.0) ; pro-data: >=12.0-sup main-army activates isolated rear straggler re-staging
+        (define-values (rmvx rmvy _rmvsup)
+          (compute-vanguard-locus-and-supply raw-main-es (car obj-xy) (cdr obj-xy) rmcx rmcy))
+        (define d-vg-home (min-dist-to-own-bases rmvx rmvy))
+        (for ([ee (in-list raw-main-es)])
+          (define t (fp-entry-tag ee))
+          (define esym (fp-entry-sym ee))
+          (define ux (fp-entry-x ee))
+          (define uy (fp-entry-y ee))
+          (define d-vg (dist2d ux uy rmvx rmvy))
+          (define d-u-home (min-dist-to-own-bases ux uy))
+          (when (and (not (equal? t escort-prism-tag))
+                     (not (memq esym '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed)))
+                     (not (hash-ref DETECTOR-OR-SUPPORT-SYMS esym #f))
+                     (not (memq esym '(viper infestor infestor-burrowed high-templar raven oracle)))
+                     (fl> d-vg 14.0) ; physics: >14.0t behind cluster vanguard median
+                     (fl< d-u-home (fl- d-vg-home 10.0)) ; physics: >10.0t closer to own bases than forward vanguard
+                     (fl<= d-u-home OWN-TERRITORY-RADIUS-TILES)
+                     (not (fp-active-enemy-combat-within? fp ux uy 10.0)) ; physics: >10.0t clear of active close fight
+                     (or (fl> d-vg 24.0) ; physics: >24.0t deep rear home straggler
+                         (corridor-interdicted-3pt? ux uy rmvx rmvy)))
+            (define local-ally-sup-8t
+              (for/fold ([ls 0.0]) ([oe (in-list raw-main-es)])
+                (if (fl<= (dist2d ux uy (fp-entry-x oe) (fp-entry-y oe)) 8.0) ; physics: 8.0t local cohort density radius
+                    (fl+ ls (flmax 0.5 (fp-entry-sup oe)))
+                    ls)))
+            (when (fl< local-ally-sup-8t CONVOY-MIN-SUPPLY)
+              (assign-tag! reg t 'reinforce-staging frame)))))))
 
   (define main-entries0 (entries-for 'main-army))
   (define reinf-entries0
@@ -3793,12 +3926,6 @@
   (define reinf-cohere-r
     (clamp-fl (fl+ COHERE-BASE-RADIUS (fl* COHERE-PER-UNIT-SLOPE (exact->inexact (length reinf-entries0))))
               COHERE-MIN-RADIUS COHERE-MAX-RADIUS))
-  (define (corridor-interdicted-3pt? rx ry mx my)
-    (and (fl> (dist2d rx ry mx my) CONVOY-LINK-DIST-TILES)
-         (for/or ([frac (in-list '(0.25 0.50 0.75))]) ; physics: 25%, 50%, 75% convoy corridor checkpoints
-           (define sx (fl+ rx (fl* frac (fl- mx rx))))
-           (define sy (fl+ ry (fl* frac (fl- my ry))))
-           (fp-active-enemy-combat-within? fp sx sy CONVOY-INTERDICT-RADIUS))))
   (define corridor-blocked?
     (corridor-interdicted-3pt? rcx0 rcy0 mvx0 mvy0))
   (define vis-enemy-front-sup
@@ -3959,10 +4086,10 @@
          (< sup-used-0 184) ; pro-data: near-maxout releases rally-hold immediately
          (<= frame (hash-ref v-sweep-ht 'main-retreat-wipe-lock-until -9999))))
 
-  ;; During outer-siege-regroup? or home-camp-counter-wave-hold?, hold ReinforceStaging pooled at stage-anchor!
+  ;; During outer-siege-regroup?, home-camp-counter-wave-hold?, or home-def-trickle-muster-hold?, hold ReinforceStaging pooled!
   ;; During 15s post-retreat/wipe rally-hold, block promotion/trickle-advance EXCEPT physical <=14t cohesive link-up!
   (cond
-    [(or outer-siege-regroup? home-camp-counter-wave-hold?)
+    [(or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?)
      (void)]
     [(and post-retreat-rally-hold?
           (not (and (pair? main-entries0)
@@ -4071,8 +4198,16 @@
           (not corridor-blocked?)
           (fl>= rsup0 reinf-wave-floor-0))
      (define link-r (if (point-in-own-territory? mcx0 mcy0 base-pts) 26.0 20.0)) ; physics: 26.0t own-base vs 20.0t out-of-combat arrival
-     (for ([ee (in-list reinf-entries0)])
-       (when (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0) link-r)
+     (define arrived-ne
+       (filter (lambda (ee) (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0) link-r))
+               reinf-entries0))
+     (define arrived-sup-ne
+       (for/fold ([as 0.0]) ([ee (in-list arrived-ne)])
+         (fl+ as (flmax 0.5 (fp-entry-sup ee))))) ; physics: >=0.5 minimum unit supply quantum
+     (when (and (pair? arrived-ne)
+                (or (= (length arrived-ne) (length reinf-entries0))
+                    (fl>= arrived-sup-ne CONVOY-MIN-SUPPLY)))
+       (for ([ee (in-list arrived-ne)])
          (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
     [else (void)])
 
@@ -4722,11 +4857,15 @@
        (define convoy-rear-stage-xy
          (let* ([sdx (fl- (car stage-anchor) mvx)]
                 [sdy (fl- (cdr stage-anchor) mvy)]
-                [sd (flsqrt (fl+ (fl* sdx sdx) (fl* sdy sdy)))])
-           (if (fl<= sd CONVOY-REAR-STAGING-OFFSET-TILES)
+                [sd (flsqrt (fl+ (fl* sdx sdx) (fl* sdy sdy)))]
+                [cand-xy
+                 (if (fl<= sd CONVOY-REAR-STAGING-OFFSET-TILES)
+                     stage-anchor
+                     (cons (fl+ mvx (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdx sd)))
+                           (fl+ mvy (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdy sd)))))])
+           (if (fp-active-enemy-combat-within? fp (car cand-xy) (cdr cand-xy) 18.0) ; physics: 18.0t flank ambush fallback to safe stage-anchor
                stage-anchor
-               (cons (fl+ mvx (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdx sd)))
-                     (fl+ mvy (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdy sd)))))))
+               cand-xy)))
        (define convoy-staged-at-rear-pocket?
          (and (fl<= sp80 cohere-r)
               (fl<= (dist2d cx cy (car convoy-rear-stage-xy) (cdr convoy-rear-stage-xy)) 9.0))) ; physics: <=9.0t arrived at 23.0t rear pocket
@@ -4745,7 +4884,7 @@
              CONVOY-MIN-SUPPLY))
        (define convoy-ready?
          (and (pair? main-ents-now)
-              (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
+              (not (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?))
               (not (eq? main-cur-order 'retreat))
               (fl>= releasable-sup (flmax sq-wave-min-sup (fl* CONVOY-MAIN-FRAC mvsup)))
               (or main-inner-home-def?
@@ -4796,19 +4935,22 @@
            [(and (eq? sid 'home-defense) queen-spore-home-pt)
             queen-spore-home-pt]
            [(eq? sid 'home-defense)
-            (if (and (pair? squad-home-enemies) (not outer-siege-regroup?))
-                (let ([breach-he
-                       (or (for/or ([he (in-list squad-home-enemies)])
-                             (define hx0 (rec-x he (car stage-anchor)))
-                             (define hy0 (rec-y he (cdr stage-anchor)))
-                             (and (fl<= (min-dist-to-own-bases hx0 hy0) 9.0) ; physics: <=9.0t mineral-line/TH breach target
-                                  he))
-                           (car squad-home-enemies))])
-                  (cons (rec-x breach-he (car stage-anchor))
-                        (rec-y breach-he (cdr stage-anchor))))
-                stage-anchor)]
+            (cond
+              [home-def-trickle-muster-hold? rear-muster-anchor]
+              [(and (pair? squad-home-enemies) (not outer-siege-regroup?))
+               (let ([breach-he
+                      (or (for/or ([he (in-list squad-home-enemies)])
+                            (define hx0 (rec-x he (car stage-anchor)))
+                            (define hy0 (rec-y he (cdr stage-anchor)))
+                            (and (fl<= (min-dist-to-own-bases hx0 hy0) 9.0) ; physics: <=9.0t mineral-line/TH breach target
+                                 he))
+                          (car squad-home-enemies))])
+                 (cons (rec-x breach-he (car stage-anchor))
+                       (rec-y breach-he (cdr stage-anchor))))]
+              [else stage-anchor])]
            [(eq? sid 'reinforce-staging)
             (cond
+              [home-def-trickle-muster-hold? rear-muster-anchor]
               [post-retreat-rally-hold? stage-anchor]
               [(and convoy-ready?
                     (not main-active-front?))
@@ -5787,25 +5929,10 @@
        (define schmitt-ret-bias
          (if (eq? prev-state 'retreat) GOAL-SCHMITT-HYSTERESIS 0.0))
 
-       ;; Law 1: Allow retreat inside own-terr? during outnumbered outer-base siege or AA-outgunned harass!
+       ;; Law 1: Allow retreat inside own-terr? during outnumbered outer-base siege or AA-outgunned harass,
+       ;; NEVER when a winning/equal combat army is defending or rallying near an own active TownHall (<=18t)!
        (define dist-to-stage-anchor
          (dist2d cx cy (car stage-anchor) (cdr stage-anchor)))
-       (define can-retreat-here?
-         (or (not own-terr?)
-             (and outer-siege-regroup?
-                  (not last-stand-breach?)
-                  (fl> dist-to-stage-anchor 11.0)) ; physics: >11.0t forward of rearward Main/Nat staging pocket
-             (and is-harass-prong? harass-threat-outranges-or-outguns?)))
-
-       (define neural-retreat?
-         (and active-combat-contact?
-              (not (eq? raw-rec 'commit))
-              (or (not (eq? raw-rec 'standoff))
-                  (fl< vanguard-enemy-dist (fl- standoff-r 1.5))) ; physics: >= standoff-r - 1.5t holds safe perimeter standoff
-              can-retreat-here?
-              (not skirmish-mode?)
-              (not (eq? posture 'cheese-commit))
-              (fl> (fl+ g-ret schmitt-ret-bias) (fl+ 0.62 g-atk)))) ; governor-param: neural retreat margin in active contact
        (define pure-weaponless-caster-squad?
          (and (pair? ents)
               (for/and ([ee (in-list ents)])
@@ -5816,6 +5943,40 @@
                          (zero? (sim-unit-profile-air-hits p)))
                     (and (eq? s 'high-templar)
                          (fl< (if (hash? uh) (to-fl (hash-ref uh 'energy 0.0) 0.0) 0.0) 75.0)))))) ; physics: <75e spent HT lacks Psi Storm
+       (define near-own-active-th-18t?
+         (and (not skirmish-mode?)
+              (not is-harass-prong?)
+              (pair? base-pts)
+              (fl<= (min-dist-to-own-bases cx cy) 18.0))) ; physics: <=18.0t own active TownHall defense/rally perimeter
+       (define own-base-winning-or-equal?
+         (and near-own-active-th-18t?
+              (not pure-weaponless-caster-squad?)
+              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (or (fl<= local-vis-enemy-threat-sup 0.0) ; physics: 0 visible local combat threat (rallying near own base)
+                  (and (fl>= sim-trade-ratio 0.85) ; governor-param: >=0.85x equal/winning trade near own active base
+                       (fl>= (flmax sup local-vanguard-sup)
+                             (fl* 0.80 local-vis-enemy-threat-sup))) ; physics: >=0.80x local supply parity near own active base
+                  (and home-breach?
+                       (not outer-siege-regroup?)
+                       (not home-def-trickle-muster-hold?)
+                       (fl>= pooled-siege-parity 0.85))))) ; governor-param: >=0.85x pooled allied base defense wins split AA peel
+       (define can-retreat-here?
+         (and (not own-base-winning-or-equal?)
+              (or (not own-terr?)
+                  (and outer-siege-regroup?
+                       (not last-stand-breach?)
+                       (fl> dist-to-stage-anchor 11.0)) ; physics: >11.0t forward of rearward Main/Nat staging pocket
+                  (and is-harass-prong? harass-threat-outranges-or-outguns?))))
+
+       (define neural-retreat?
+         (and active-combat-contact?
+              (not (eq? raw-rec 'commit))
+              (or (not (eq? raw-rec 'standoff))
+                  (fl< vanguard-enemy-dist (fl- standoff-r 1.5))) ; physics: >= standoff-r - 1.5t holds safe perimeter standoff
+              can-retreat-here?
+              (not skirmish-mode?)
+              (not (eq? posture 'cheese-commit))
+              (fl> (fl+ g-ret schmitt-ret-bias) (fl+ 0.62 g-atk)))) ; governor-param: neural retreat margin in active contact
        (define energized-oracle-harass?
          (and is-harass-prong?
               pure-weaponless-caster-squad?
@@ -5914,6 +6075,7 @@
            [pure-weaponless-caster-squad?
             (if caster-retreat-latched? 'retreat 'standoff)]
            [(and outer-siege-regroup?
+                 (not own-base-winning-or-equal?)
                  (memq sid '(home-defense main-army))
                  (fl< sim-trade-ratio 0.78)) ; governor-param: <0.78x outnumbered outer-base siege pulls back to spine
             (if (fl> dist-to-stage-anchor 11.0) 'retreat 'standoff)]
@@ -6224,7 +6386,7 @@
              (void convoy-staged-at-rear-pocket?)
              (cond
                [abandoned-proxy-reinforce? 'retreat]
-               [post-retreat-rally-hold? 'regroup]
+               [(or post-retreat-rally-hold? home-def-trickle-muster-hold?) 'regroup]
                [(and convoy-ready?
                      (not main-active-front?)
                      (not (memq main-cur-order '(retreat regroup)))
@@ -6233,7 +6395,7 @@
                [(and (fl<= sp80 cohere-r)
                      (fl>= releasable-sup sq-wave-min-sup)
                      (not convoy-corridor-blocked?)
-                     (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
+                     (not (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?))
                      (not (eq? eff-rec 'retreat)))
                 'stage]
                [else 'regroup])]
@@ -6244,6 +6406,12 @@
                [outer-siege-regroup?
                 (if (and (fl<= enemy-dist 24.0) (fl> dist-to-stage-anchor 11.0)) ; physics: <=24t of outer siege & >11t from spine
                     'retreat
+                    'stage)]
+               ;; W47-OPEN-6: Severely outnumbered (<0.55x) home-defense cohort holds/musters at safe rear-of-base anchor
+               ;; instead of trickling 1-by-1 into an overwhelming enemy army (unless core TH is critically breached)!
+               [home-def-trickle-muster-hold?
+                (if (fl> (dist2d cx cy (car rear-muster-anchor) (cdr rear-muster-anchor)) 10.0) ; physics: >10.0t pull back to rear muster
+                    'regroup
                     'stage)]
                [battery-leash-anchor-xy
                 (if battery-leash-enemy-xy 'commit 'stage)]
@@ -6260,7 +6428,7 @@
               [(eq? eff-rec 'commit) 'commit]
               [(and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat]
               [else 'stage])]
-           [(and (eq? sid 'main-army) outer-siege-regroup?)
+           [(and (eq? sid 'main-army) outer-siege-regroup? (not own-base-winning-or-equal?))
             (if (and (fl<= enemy-dist 24.0) (fl> dist-to-stage-anchor 11.0)) ; physics: <=24t of outer siege & >11t from spine
                 'retreat
                 'stage)]
@@ -6419,6 +6587,11 @@
                  [else 'commit])]
               [(retreat)
                (cond
+                 ;; W47-OPEN-6: Winning/equal combat army near own active TH (<=18t) immediately exits false 'retreat!
+                 [own-base-winning-or-equal?
+                  (if (and (eq? eff-rec 'commit) (not safety-hold-lock?))
+                      'commit
+                      'stage)]
                  [(and pulling-back-to-linkup? (>= dwell 8)) ; governor-param: 8f fast link-up pullback into regroup
                   'regroup]
                  [(and (eq? eff-rec 'commit)
@@ -6442,7 +6615,7 @@
                   'stage]
                  [(and (fl<= dist-to-stage-anchor 12.0) ; physics: arrived at rearward staging pocket
                        (not (and is-harass-prong? harass-threat-outranges-or-outguns?))
-                       (not caster-retreat-latched?)
+                       (not pure-weaponless-caster-squad?)
                        (>= dwell eff-retreat-dwell))
                   'stage]
                  [(and (eq? eff-rec 'commit)
@@ -6488,9 +6661,13 @@
        (define-values (ax ay)
          (case next-state
            [(regroup)
-            (if vanguard-pullback-to-reinforce?
-                (values (car regroup-linkup-xy) (cdr regroup-linkup-xy))
-                (values (car stage-anchor) (cdr stage-anchor)))]
+            (cond
+              [(and home-def-trickle-muster-hold? (memq sid '(home-defense reinforce-staging)))
+               (values (car rear-muster-anchor) (cdr rear-muster-anchor))]
+              [vanguard-pullback-to-reinforce?
+               (values (car regroup-linkup-xy) (cdr regroup-linkup-xy))]
+              [else
+               (values (car stage-anchor) (cdr stage-anchor))])]
            [(retreat)
             (if (and is-harass-prong? (fl<= dist-to-stage-anchor 14.0)) ; physics: retreat deep to Main when AA chases past Natural
                 (values (car home-xy) (cdr home-xy))
@@ -6508,6 +6685,8 @@
             (cond
               [(eq? sid 'reinforce-staging)
                (values (car squad-obj) (cdr squad-obj))]
+              [(and (eq? sid 'home-defense) home-def-trickle-muster-hold?)
+               (values (car rear-muster-anchor) (cdr rear-muster-anchor))]
               [(and (eq? sid 'home-defense) queen-spore-home-pt)
                (values (car queen-spore-home-pt) (cdr queen-spore-home-pt))]
               [(and (eq? sid 'home-defense) battery-leash-anchor-xy)
@@ -6563,9 +6742,13 @@
        (set-squad-record-objective-x! sq (if (eq? next-state 'commit) commit-obj-x (car eff-obj-xy)))
        (set-squad-record-objective-y! sq (if (eq? next-state 'commit) commit-obj-y (cdr eff-obj-xy)))
        (define eff-verdict
-         (if (eq? eff-rec raw-rec)
-             verdict0
-             (struct-copy sim-verdict verdict0 [recommended-action eff-rec])))
+         (cond
+           [(and (eq? sid 'home-defense) home-def-trickle-muster-hold?)
+            (struct-copy sim-verdict verdict0
+                         [recommended-action 'standoff]
+                         [trade-ratio (flmin (sim-verdict-trade-ratio verdict0) pooled-siege-parity)])]
+           [(eq? eff-rec raw-rec) verdict0]
+           [else (struct-copy sim-verdict verdict0 [recommended-action eff-rec])]))
        (set-squad-record-verdict! sq eff-verdict)
        (set! views-rev (cons (squad-view sid next-state tags #f cx cy sup eff-verdict) views-rev))]))
 
