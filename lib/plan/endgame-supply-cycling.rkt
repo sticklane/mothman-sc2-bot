@@ -21,6 +21,7 @@
          racket/set
          (only-in "../perception/frame-perception.rkt"
                   frame-perception?
+                  frame-perception-frame
                   frame-perception-ally-combat-units
                   frame-perception-ally-ths
                   frame-perception-enemy-combat-units
@@ -154,6 +155,13 @@
 (define SC2-ENDGAME-TERRAN-CORE-MARINE-FLOOR    12)    ; physics: keep >= 12 core Marines with Bio/Medivac ball
 (define SC2-ENDGAME-ARMY-THREAT-GUARD-DIST      28.0)  ; physics: 28t main-army engagement safety radius
 (define SC2-ENDGAME-BASE-THREAT-GUARD-DIST      38.0)  ; physics: 38t own-territory base defense perimeter
+(define SC2-ENDGAME-BC-STALL-MIN-FRAMES         (SC2-SECONDS->FRAMES 30.0)) ; physics: 30.0s (672f) zero-casualty maxout deadlock window
+(define SC2-ENDGAME-BC-STALL-MIN-SUPPLY         195.0) ; pro-data: >= 195/200 supply leaves < 6 free supply for Battlecruiser
+(define SC2-ENDGAME-BC-STALL-MIN-GAS            600.0) ; physics: >= 600G funds 2x 300G Battlecruiser transitions
+(define SC2-ENDGAME-BC-STALL-MAX-BCS            3)     ; physics: < 3 Battlecruisers lacks Yamato siege-breaking critical mass
+(define SC2-ENDGAME-BC-STALL-RAID-SUPPLY        12.0)  ; physics: 12-supply Bio raid frees 2x 6-supply Battlecruiser slots
+(define *bc-maxout-stall-since-frame*           #f)
+(define *bc-maxout-stall-last-frame*            #f)
 
 ;; 4th-7th+ base continuous expansion & remax production scaling thresholds
 (define SC2-ENDGAME-MIN-MACRO-BASES          3)      ; pro-data: 3+ base macro regime for pre-expansion
@@ -974,6 +982,7 @@
          #:under-immediate-attack? [under-immediate-attack? #f]
          #:require-air-hunter-headroom? [require-air-hunter-headroom? #f]
          #:believed-enemy-air-val [believed-enemy-air-val #f]
+         #:stalled-frames [raw-stalled-frames #f]
          #:perception [fp #f])
   (define race (normalize-race-sym raw-race))
   (define supply-used (exact->inexact raw-supply-used))
@@ -1129,6 +1138,42 @@
                     (> ga-ratio gb-ratio)))
             (reverse blocked-t3)))
 
+  (define terran-bc-pinch-cond?
+    (and (eq? race 'Terran)
+         (>= supply-used SC2-ENDGAME-BC-STALL-MIN-SUPPLY)
+         (> (ht-cnt ready-bldg-counts 'fusion-core) 0)
+         (>= gas-bank SC2-ENDGAME-BC-STALL-MIN-GAS)
+         (< (hash-ref live-counts 'battlecruiser 0) SC2-ENDGAME-BC-STALL-MAX-BCS)))
+  (define eff-stalled-frames
+    (cond
+      [(not terran-bc-pinch-cond?)
+       (set! *bc-maxout-stall-since-frame* #f)
+       (set! *bc-maxout-stall-last-frame* #f)
+       0]
+      [(real? raw-stalled-frames)
+       (max 0 (inexact->exact (floor raw-stalled-frames)))]
+      [(and (frame-perception? fp) (real? (frame-perception-frame fp)))
+       (define cf (inexact->exact (floor (frame-perception-frame fp))))
+       (if (and *bc-maxout-stall-since-frame*
+                *bc-maxout-stall-last-frame*
+                (<= *bc-maxout-stall-last-frame* cf)
+                (<= (- cf *bc-maxout-stall-last-frame*) 224)) ; physics: <= 10.0s continuous macro step cadence
+           (set! *bc-maxout-stall-last-frame* cf)
+           (begin
+             (set! *bc-maxout-stall-since-frame* cf)
+             (set! *bc-maxout-stall-last-frame* cf)))
+       (- cf *bc-maxout-stall-since-frame*)]
+      [else 0]))
+  (define terran-bc-stall-override?
+    (and terran-bc-pinch-cond?
+         (>= eff-stalled-frames SC2-ENDGAME-BC-STALL-MIN-FRAMES)))
+  (when terran-bc-stall-override?
+    (set! clutter-supply
+          (+ clutter-supply (* 2.0 (exact->inexact (hash-ref live-counts 'marauder 0))))) ; physics: 2.0 supply per Bio Marauder
+    (unless (memq 'battlecruiser blocked-t3)
+      (set! blocked-t3 (cons 'battlecruiser blocked-t3)))
+    (set! blocked-sup-demand (max blocked-sup-demand SC2-ENDGAME-BC-STALL-RAID-SUPPLY)))
+
   (define air-headroom-pinched?
     (and require-air-hunter-headroom?
          (<= supply-left SC2-ENDGAME-T1-SUPPRESS-MAX-SUPPLY-LEFT)))
@@ -1246,7 +1291,10 @@
                  (define-values (ex ey) (entity-xy en))
                  (and ax ay ex ey (<= (dist-sq ax ay ex ey) army-guard-r2))))))
 
-     (define guard-blocked? (or enemy-near-base-38? enemy-near-army-28?))
+     (define guard-blocked?
+       (if terran-bc-stall-override?
+           enemy-near-base-38?
+           (or enemy-near-base-38? enemy-near-army-28?)))
 
      (cond
        [guard-blocked?
@@ -1260,10 +1308,15 @@
         (define target-pt
           (select-outer-enemy-base-pt enemy-base-pts enemy-ths fp enemy-main-x enemy-main-y))
         (define total-marines (hash-ref live-counts 'marine 0))
+        (define total-bio-sup
+          (+ total-marines (* 2 (hash-ref live-counts 'marauder 0)))) ; physics: 1.0 Marine + 2.0 Marauder Bio supply
         (define max-peelable-marines
-          (if (eq? race 'Terran)
-              (max 0 (- total-marines SC2-ENDGAME-TERRAN-CORE-MARINE-FLOOR))
-              0))
+          (cond
+            [(not (eq? race 'Terran)) 0]
+            [terran-bc-stall-override?
+             (max 0 (min total-marines (- total-bio-sup SC2-ENDGAME-TERRAN-CORE-MARINE-FLOOR)))]
+            [else
+             (max 0 (- total-marines SC2-ENDGAME-TERRAN-CORE-MARINE-FLOOR))]))
 
         (define raw-candidates
           (for/list ([u (in-list eff-allies)]
@@ -1275,6 +1328,7 @@
                                    (and csym
                                         (unit-belongs-to-race? csym race)
                                         (or (memq csym SC2-ENDGAME-EXPENDABLE-RAID-UNITS)
+                                            (and terran-bc-stall-override? (eq? csym 'marauder))
                                             (and (eq? csym 'corruptor)
                                                  (> excess-corruptor-cnt 0)))))))
             (define csym (entity-sym u))
@@ -1311,8 +1365,12 @@
                             (< (vector-ref a 0) (vector-ref b 0))
                             (< da db))])]))))
 
+        (define eff-raid-max-sup
+          (if (and terran-bc-stall-override? enemy-near-army-28?)
+              SC2-ENDGAME-BC-STALL-RAID-SUPPLY
+              SC2-ENDGAME-RAID-MAX-SUPPLY))
         (define desired-raid-sup
-          (clamp-fl blocked-sup-demand SC2-ENDGAME-RAID-MIN-SUPPLY SC2-ENDGAME-RAID-MAX-SUPPLY))
+          (clamp-fl blocked-sup-demand SC2-ENDGAME-RAID-MIN-SUPPLY eff-raid-max-sup))
 
         (define-values (sel-tags-rev sel-sup _mar-used _cor-used)
           (for/fold ([tags '()] [acc-sup 0.0] [m-used 0] [cor-used 0])
@@ -1323,7 +1381,7 @@
             (cond
               [(>= acc-sup desired-raid-sup)
                (values tags acc-sup m-used cor-used)]
-              [(> (+ acc-sup usup) SC2-ENDGAME-RAID-MAX-SUPPLY)
+              [(> (+ acc-sup usup) eff-raid-max-sup)
                (values tags acc-sup m-used cor-used)]
               [(and (eq? csym 'marine) (>= m-used max-peelable-marines))
                (values tags acc-sup m-used cor-used)]

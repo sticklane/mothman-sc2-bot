@@ -20,7 +20,8 @@
                     extract-map-grid-accessors
                     footprint-buildable-at-height?)
          "sc2-bayesian.rkt"
-         "sc2-game-constants.rkt")
+         "sc2-game-constants.rkt"
+         "sc2-tech-graph.rkt")
 
 (provide
  ;; Baba CSP Choke Wall-In Solver, Terrain-Grid Main-Ramp & Matchup Wall Solvers
@@ -4849,11 +4850,59 @@
                                        #:live-obs? [live-obs? #f]
                                        #:active-bases [active-bases (if (list? townhalls) (length townhalls) 1)]
                                        #:frame [frame 0]
-                                       #:rush-posterior [rush-post 0.12])
+                                       #:rush-posterior [rush-post 0.12]
+                                       #:destroyed-th-pads [destroyed-th-pads '()]
+                                       #:posture [posture 'hold])
   (define e-units (if (list? enemy-units) enemy-units '()))
   (define e-bldgs (if (list? enemy-bldgs) enemy-bldgs '()))
   (define a-combat (if (list? ally-combat-units) ally-combat-units '()))
   (define ths (if (list? townhalls) townhalls '()))
+  (define dead-pads (if (list? destroyed-th-pads) destroyed-th-pads '()))
+  (define (combat-rec-supply rec)
+    (define exp-s (and (hash? rec) (hash-ref rec 'supply #f)))
+    (cond
+      [(and (real? exp-s) (>= exp-s 0)) (exact->inexact exp-s)]
+      [else
+       (define raw-sym (unit-type-sym rec))
+       (case raw-sym
+         [(zergling baneling) 0.5] ; sc2-constant: 0.5 supply Zergling/Baneling
+         [(ravager lurker lurker-mp lurker-mp-burrowed siege-tank-sieged liberator-ag) 3.0] ; sc2-constant: 3.0 supply morph/siege
+         [(archon brood-lord) 4.0] ; sc2-constant: 4.0 supply Archon/BroodLord
+         [(viking-assault) 2.0] ; sc2-constant: 2.0 supply VikingAssault
+         [else
+          (define canon (tracker-unit-str->canonical-sym raw-sym))
+          (define node (lookup-sc2-tech-node canon))
+          (if (and node (> (sc2-tech-node-supply-cost node) 0))
+              (/ (exact->inexact (sc2-tech-node-supply-cost node))
+                 (exact->inexact (max 1 (sc2-unit-spawn-count canon))))
+              2.0)])])) ; physics: 2.0 supply standard combat unit fallback
+  (define (ally-army-within-14t px py)
+    (for/fold ([sup 0.0]) ([a (in-list a-combat)])
+      (if (and (placement-combat-unit-record? a)
+               (<= (dist2d px py (hash-ref a 'x base-x) (hash-ref a 'y base-y)) 14.0)) ; physics: 14.0t local pad escort radius
+          (+ sup (combat-rec-supply a))
+          sup)))
+  (define (destroyed-outer-pad-blocked? px py)
+    (and (pair? dead-pads)
+         (> (dist2d px py base-x base-y) 10.0) ; physics: >10.0t excludes Main base pad
+         (> (dist2d px py nat-x nat-y) 10.0) ; physics: >10.0t excludes Natural base pad
+         (ormap (lambda (dp)
+                  (cond
+                    [(and (vector? dp) (>= (vector-length dp) 3)
+                          (real? (vector-ref dp 0)) (real? (vector-ref dp 1)) (real? (vector-ref dp 2)))
+                     (define df (vector-ref dp 2))
+                     (and (<= (dist2d px py (exact->inexact (vector-ref dp 0)) (exact->inexact (vector-ref dp 1))) 7.0) ; physics: <=7.0t same expansion pad
+                          (>= frame df)
+                          (< (- frame df) 2688))] ; pro-data: 2688f (120.0s) destroyed-TownHall rebuild cooldown
+                    [(and (pair? dp) (pair? (car dp)) (real? (caar dp)) (real? (cdar dp)) (real? (cdr dp)))
+                     (define df (cdr dp))
+                     (and (<= (dist2d px py (exact->inexact (caar dp)) (exact->inexact (cdar dp))) 7.0)
+                          (>= frame df)
+                          (< (- frame df) 2688))]
+                    [else #f]))
+                dead-pads)
+         (not (and (eq? posture 'attack)
+                   (>= (ally-army-within-14t px py) 24.0))))) ; pro-data: >=24.0 local supply in 'attack overrides 120s cooldown
   (define (camped-post px py)
     (pad-camped-posterior px py 11.5
                           #:base-x base-x
@@ -4899,6 +4948,7 @@
                  (define px (car pt))
                  (define py (cdr pt))
                  (and (not (pad-already-owned? px py base-x base-y ths))
+                      (not (destroyed-outer-pad-blocked? px py))
                       (or (not natural-blocked?)
                           (> (dist2d px py nat-x nat-y) 7.0))
                       (or (not live-obs?)

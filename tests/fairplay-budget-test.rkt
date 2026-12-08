@@ -24,7 +24,18 @@
          racket/math
          racket/set
          "../builds/schema.rkt"
+         "../builds/registry.rkt"
          "../builds/cheese/pvt-proxy-4gate-zealot-stalker.rkt"
+         "../lib/opponent-world-model.rkt"
+         (only-in "../lib/sc2-placement.rkt" select-uncamped-expansion-pad)
+         (only-in "../lib/macro/engine.rkt"
+                  make-macro-engine-state
+                  step-macro-engine!
+                  macro-step-input
+                  macro-step-output-orders
+                  macro-step-output-posture
+                  macro-order-kind
+                  macro-order-sym)
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/fairplay/selection-batcher.rkt"
          "../lib/fairplay/human-attention-controller.rkt"
@@ -378,7 +389,7 @@
      (check-false rax2-lifted-while-rax1-flying?
                   "2nd proxy Barracks 84011 must stay grounded while 84010 is flying and grounded home Barracks < 1"))
 
-   (test-case "W41-P1-1c: Active >=6-enemy-worker rush within 15.0t holds healthy 18..22t defenders and keeps camera on Main (#5182246)"
+   (test-case "W41-P1-1c & W43-P0-3c: Pre-combat >=6-enemy-worker rush holds <=11.5t plateau defenders, mineral-walk recalls >11.5t (0 MOVE 16), and keeps camera on Main (#5182246, #5184702)"
      (define rt-wr (make-live-bot-runtime #:race 'Terran))
      (void (step-live-bot-runtime! rt-wr (hash 'frame 4 'race 'Terran 'base-x 32.0 'base-y 32.0)))
      ;; Move camera away first so we also verify 1.18 'home-defense crisis salience pulls camera back to Main!
@@ -387,34 +398,49 @@
             ctrl-wr #f 400 '()
             (list (make-camera-bid #:region-id 'base-build #:focus-x 90.0 #:focus-y 90.0
                                    #:salience 1.12 #:urgent-crisis? #f #:min-dwell-loops 8))))
-     ;; Healthy defender 85112 sits at 20.0t from Main TownHall (32, 32) -> (52.0, 32.0), inside 18..22t ring!
-     (define def-20t-tag 85112)
+     ;; Healthy plateau defender 85111 sits at 10.5t (<= 11.5t), while over-extended 85112 sits at 16.0t (> 11.5t)!
+     (define def-10t-tag 85111)
+     (define def-16t-tag 85112)
      (define (mk-wr-obs f)
        (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
              'minerals 200 'gas 0 'supply-used 15 'supply-cap 23
              'mineral-harvesters 12 'vespene-harvesters 0
              'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
              'mineral-patches (list (hash 'id 85901 'type 'mineral-field 'x 26.0 'y 32.0 'mineral-contents 1500))
-             'ally-buildings (list (hash 'id 85001 'type 'command-center 'x 32.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+             'ally-buildings (list (hash 'id 85001 'type 'command-center 'x 32.0 'y 32.0 'z 12.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
              'ally-units
              (append
-              (for/list ([i (in-range 11)])
-                (hash 'id (+ 85101 i) 'type 'scv 'x (+ 33.0 (* 0.4 i)) 'y 32.0 'hp 45.0 'max-hp 45.0))
-              (list (hash 'id def-20t-tag 'type 'scv 'x 52.0 'y 32.0 'hp 45.0 'max-hp 45.0
-                          'orders (list (hash 'ability-id 23 'target-x 36.0 'target-y 32.0)))))
+              (for/list ([i (in-range 10)])
+                (hash 'id (+ 85101 i) 'type 'scv 'x (+ 33.0 (* 0.4 i)) 'y 32.0 'z 12.0 'hp 45.0 'max-hp 45.0))
+              (list (hash 'id def-10t-tag 'type 'scv 'x 42.5 'y 32.0 'z 12.0 'hp 45.0 'max-hp 45.0
+                          'orders (list (hash 'ability-id 23 'target-x 36.0 'target-y 32.0)))
+                    (hash 'id def-16t-tag 'type 'scv 'x 48.0 'y 32.0 'z 12.0 'hp 45.0 'max-hp 45.0
+                          'orders (list (hash 'ability-id 23 'target-x 48.0 'target-y 32.0)))))
              'enemy-units
              (for/list ([i (in-range 8)])
-               (hash 'id (+ 85201 i) 'type 'probe 'x (+ 34.0 (* 0.5 i)) 'y 32.5
+               (hash 'id (+ 85201 i) 'type 'probe 'x (+ 34.0 (* 0.5 i)) 'y 32.5 'z 12.0
                      'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
-     (define peeled-20t-to-gather? #f)
+     (define peeled-10t-to-gather? #f)
+     (define recalled-16t-via-gather? #f)
+     (define recalled-16t-via-move16? #f)
      (for ([f (in-range 500 548 4)])
        (define r (step-live-bot-runtime! rt-wr (mk-wr-obs f)))
        (for ([c (in-list (step-wire-cmds r))])
          (when (and (memv (fairplay-unit-cmd-ability-id c) '(1 295 298 1183 3666))
-                    (memv def-20t-tag (fairplay-unit-cmd-unit-tags c)))
-           (set! peeled-20t-to-gather? #t))))
-     (check-false peeled-20t-to-gather?
-                  "Healthy worker-rush defender at 20.0t (<=22.0t) must NOT be peeled back to gather during active rush")
+                    (memv def-10t-tag (fairplay-unit-cmd-unit-tags c)))
+           (set! peeled-10t-to-gather? #t))
+         (when (and (memv (fairplay-unit-cmd-ability-id c) '(1 295 298 1183 3666))
+                    (memv def-16t-tag (fairplay-unit-cmd-unit-tags c)))
+           (set! recalled-16t-via-gather? #t))
+         (when (and (= (fairplay-unit-cmd-ability-id c) 16)
+                    (memv def-16t-tag (fairplay-unit-cmd-unit-tags c)))
+           (set! recalled-16t-via-move16? #t))))
+     (check-false peeled-10t-to-gather?
+                  "Healthy worker-rush defender at 10.5t (<=11.5t plateau leash) must NOT be peeled back to gather")
+     (check-true recalled-16t-via-gather?
+                 "Over-extended >11.5t worker (16.0t) must be recalled via mineral-walk HARVEST_GATHER onto Main patch")
+     (check-false recalled-16t-via-move16?
+                  "Over-extended >11.5t worker must NEVER receive passive MOVE (16) during pre-combat worker rush")
      (define fb-wr (attention-controller-feedback ctrl-wr 548))
      (check-true (< (dist2d (attention-feedback-cam-x fb-wr) (attention-feedback-cam-y fb-wr) 32.0 32.0) 12.0)
                  "1.18 'home-defense crisis salience during >=6-enemy-worker rush must win camera over 1.12 build glance"))
@@ -473,7 +499,235 @@
                         (step-wire-cmds (step-live-bot-runtime! rt-tb (mk-tb-obs f)))))))
      (check-true (pair? marine-train-cmds) "Expected 900M Terran at 78/79 supply to train 1 Marine (560)")
      (check-equal? (fairplay-unit-cmd-unit-tags (car marine-train-cmds)) '(87011)
-                   "Post-proxy train-batch must select home Barracks 87011 (<=30t) ahead of stranded proxy Barracks 87010 (>30t)"))))
+                   "Post-proxy train-batch must select home Barracks 87011 (<=30t) ahead of stranded proxy Barracks 87010 (>30t)"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 5. Wave 43 Bulletproof FP-4a Relocated-CC / Wire Gate & Post-Coalesce FP-4b
+   ;; --------------------------------------------------------------------------
+   (test-case "W43-FP4a: Birth-pinned relocated CC refuses <=19.5t fogged/enemy-pad minerals and last-mile wire gate drops <=19.0t gather/SMART (#5183654)"
+     ;; (a) Last-mile selection-batcher FP-4a wire gate: relocated OC (42,40)->(104,107) drops gather/SMART at (104,114.5) near hazard (104,132)
+     (define ctrl-fp4a (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                        #:initial-cam-x 104.0 #:initial-cam-y 111.0))
+     (define oc-tag 54001665)
+     (define scv1 54525953)
+     (define mp-haz 14417921)
+     ;; Observe OC born at (42.0, 40.0) first, then relocated to (104.0, 107.0)
+     (define fp-birth
+       (build-frame-perception 100
+         (list (hash 'id scv1 'type 'scv 'x 42.0 'y 41.0 'hp 45.0 'max-hp 45.0))
+         (list (hash 'id oc-tag 'type 'orbital-command 'x 42.0 'y 40.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+         '() '() #:race 'Terran))
+     (void (step-human-attention-controller! ctrl-fp4a fp-birth 100 '()))
+     (define fp-reloc
+       (build-frame-perception 44057
+         (list (hash 'id scv1 'type 'scv 'x 104.0 'y 109.0 'hp 45.0 'max-hp 45.0))
+         (list (hash 'id oc-tag 'type 'orbital-command 'x 104.0 'y 107.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+         '() '() #:race 'Terran))
+     (parameterize ([current-fairplay-fp4a-hazard-pts '((104.0 . 132.0))])
+       (define r-g3666
+         (step-human-attention-controller!
+          ctrl-fp4a fp-reloc 44057
+          (list (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-2
+                                 #:unit-tags (list scv1) #:ability-id 3666
+                                 #:target-kind 'unit #:target-x 104.0 #:target-y 114.5 #:target-unit-tag mp-haz))))
+       (check-equal? (fairplay-step-result-wire-unit-commands r-g3666) '()
+                     "Relocated OC must NOT exempt (104, 114.5) within 17.5t <= 19.0t of hazard pad (104, 132)")
+       (define r-gsmart
+         (step-human-attention-controller!
+          ctrl-fp4a fp-reloc 44065
+          (list (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-2
+                                 #:unit-tags (list scv1) #:ability-id 1
+                                 #:target-kind 'unit #:target-x 104.0 #:target-y 114.5 #:target-unit-tag mp-haz))))
+       (check-equal? (fairplay-step-result-wire-unit-commands r-gsmart) '()
+                     "Resource-targeted SMART (1) within <=19.0t of hazard pad without built-in-place TH must also drop"))
+     ;; Built-in-place TH at (104.0, 107.0) DOES allow <= 14.0t mineral gather at (104.0, 114.5)
+     (parameterize ([current-fairplay-fp4a-built-in-place-th-pts '((104.0 . 107.0))]
+                    [current-fairplay-fp4a-hazard-pts '((104.0 . 132.0))])
+       (define r-ok
+         (step-human-attention-controller!
+          ctrl-fp4a fp-reloc 44073
+          (list (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-2
+                                 #:unit-tags (list scv1) #:ability-id 3666
+                                 #:target-kind 'unit #:target-x 104.0 #:target-y 114.5 #:target-unit-tag mp-haz))))
+       (check-equal? (map fairplay-unit-cmd-ability-id (fairplay-step-result-wire-unit-commands r-ok)) '(3666)))
+     ;; (b) Full bot-runtime #5183654 scenario: OC born at (42,40), relocated to (104,107) with fogged pad (104,132)
+     (define rt-rel (make-live-bot-runtime #:race 'Terran))
+     (void (step-live-bot-runtime! rt-rel
+             (hash 'frame 4 'race 'Terran 'base-x 42.0 'base-y 40.0
+                   'ally-buildings (list (hash 'id oc-tag 'type 'orbital-command 'x 42.0 'y 40.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0)))))
+     (define bad-haz-gathers 0)
+     (for ([f (in-range 39700 39764 8)])
+       (define r
+         (step-live-bot-runtime! rt-rel
+           (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+                 'minerals 200 'gas 0 'supply-used 16 'supply-cap 31
+                 'base-x 42.0 'base-y 40.0 'natural-x 68.0 'natural-y 40.0 'enemy-x 155.0 'enemy-y 133.0
+                 'expansion-pads '((68.0 . 40.0) (104.0 . 107.0) (104.0 . 132.0))
+                 'mineral-patches (list (hash 'id mp-haz 'type 'mineral-field 'x 104.0 'y 114.5 'mineral-contents 1500)
+                                        (hash 'id 14417922 'type 'mineral-field 'x 104.0 'y 99.5 'mineral-contents 1500))
+                 'ally-buildings (list (hash 'id oc-tag 'type 'orbital-command 'x 104.0 'y 107.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+                 'ally-units (list (hash 'id scv1 'type 'scv 'x 104.0 'y 105.0 'hp 45.0 'max-hp 45.0)))))
+       (for ([c (in-list (step-wire-cmds r))])
+         (when (and (memv (fairplay-unit-cmd-ability-id c) '(1 166 295 298 1183 3666))
+                    (= (fairplay-unit-cmd-target-unit-tag c) mp-haz))
+           (set! bad-haz-gathers (add1 bad-haz-gathers)))))
+     (check-equal? bad-haz-gathers 0
+                   "Relocated OC at (104,107) must emit 0 gather orders onto (104,114.5) near fogged pad (104,132)"))
+
+   (test-case "W43-FP4b: Post-coalesce FP-4b trims <=20-loop recent-gather workers (including resource SMART=1) to <=2 per >=3-unit attack batch"
+     (define ctrl-fp4b (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                        #:initial-cam-x 32.0 #:initial-cam-y 32.0))
+     (define fp-4b
+       (lambda (gl)
+         (build-frame-perception gl
+           (for/list ([t '(9101 9102 9103 9104 9105)])
+             (hash 'id t 'type 'scv 'x 33.0 'y 32.0 'hp 45.0 'max-hp 45.0))
+           (list (hash 'id 9601 'type 'command-center 'x 32.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0)
+                 (hash 'id 9701 'type 'refinery 'x 34.0 'y 34.0 'hp 500.0 'max-hp 500.0 'build-progress 1.0))
+           (list (hash 'id 9901 'type 'probe 'x 35.0 'y 32.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))
+           '() #:race 'Terran)))
+     (define r-450
+       (step-human-attention-controller! ctrl-fp4b (fp-4b 450) 450
+         (list (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-1
+                                #:unit-tags '(9105) #:ability-id 3666
+                                #:target-kind 'unit #:target-x 26.0 #:target-y 32.0 #:target-unit-tag 9801))))
+     (define r-500
+       (step-human-attention-controller! ctrl-fp4b (fp-4b 500) 500
+         (list (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-1
+                                #:unit-tags '(9101 9102 9103) #:ability-id 3666
+                                #:target-kind 'unit #:target-x 26.0 #:target-y 32.0 #:target-unit-tag 9801)
+               (make-intent-cmd #:source 'macro-sat #:priority 1 #:squad-or-group-id 'base-1
+                                #:unit-tags '(9104) #:ability-id 1
+                                #:target-kind 'unit #:target-x 34.0 #:target-y 34.0 #:target-unit-tag 9701))))
+     ;; Five separate 1-worker Attack (23) intents coalesce into one 5-tag batch at gl=512 (+12f <= 16f)
+     (define r-512
+       (step-human-attention-controller! ctrl-fp4b (fp-4b 512) 512
+         (for/list ([t '(9101 9102 9103 9104 9105)])
+           (make-intent-cmd #:source 'tactical-viewport #:priority 0 #:squad-or-group-id 'home-defense
+                            #:unit-tags (list t) #:ability-id 23
+                            #:target-kind 'point #:target-x 35.0 #:target-y 32.0))))
+     (define cmds-512 (fairplay-step-result-wire-unit-commands r-512))
+     (check-equal? (length cmds-512) 1)
+     (define admitted-512 (fairplay-unit-cmd-unit-tags (car cmds-512)))
+     (check-equal? (length admitted-512) 3 "4 recent-gather SCVs trimmed to 2 + 1 non-recent SCV (9105) = 3 total")
+     (check-true (and (memv 9105 admitted-512) #t))
+     (check-equal? (count (lambda (t) (memv t '(9101 9102 9103 9104))) admitted-512) 2)
+     ;; Enemy-unit SMART (1) onto Probe 9901 at gl=516 (+16f <= 20f) also trims recent-gather SCVs to <= 2
+     (define r-516
+       (step-human-attention-controller! ctrl-fp4b (fp-4b 516) 516
+         (for/list ([t '(9101 9102 9103 9104)])
+           (make-intent-cmd #:source 'tactical-viewport #:priority 0 #:squad-or-group-id 'home-defense
+                            #:unit-tags (list t) #:ability-id 1
+                            #:target-kind 'unit #:target-x 35.0 #:target-y 32.0 #:target-unit-tag 9901))))
+     (check-equal? (length (fairplay-unit-cmd-unit-tags (car (fairplay-step-result-wire-unit-commands r-516)))) 2)
+     (define aud-4b
+       (audit-event-trace-fairplay
+        (controller-step-results->trace-events (list (cons 450 r-450) (cons 500 r-500) (cons 512 r-512))
+                                               #:initial-cam-xy '(32.0 . 32.0))
+        540 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags (seteqv 9101 9102 9103 9104 9105) #:strict-bot? #t))
+     (check-equal? (hash-ref (hash-ref aud-4b 'metrics) 'drill_stack_violations) 0))
+
+   (test-case "W43-P0-2 & W43-P0-3: Endgame >=1200s finish push (<184 supply) and Zerg 336f worker-rush latch, plateau z-filter & pre-Pool keep-miners>=3"
+     ;; (a) Endgame finish push (#5183654): macro-expand at >=1200s, 128/200 supply, 50 vs 10 army, 1 enemy base -> 'attack!
+     (define rt-eg (make-live-bot-runtime #:race 'Terran))
+     (define (mk-eg-obs f)
+       (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+             'minerals 400 'gas 200 'supply-used 128 'supply-cap 200
+             'min-income-rate 220.0 'enemy-confirmed-bases 1
+             'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+             'ally-buildings (list (hash 'id 93001 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+             'ally-units (append (for/list ([i (in-range 18)])
+                                   (hash 'id (+ 93201 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45.0 'max-hp 45.0))
+                                 (for/list ([i (in-range 25)])
+                                   (hash 'id (+ 93101 i) 'type 'marauder 'x (+ 60.0 (* 0.3 i)) 'y 60.0 'hp 125.0 'max-hp 125.0)))
+             'enemy-units (list (hash 'id 93901 'type 'marine 'x 148.0 'y 148.0 'hp 45.0 'max-hp 45.0))))
+     (void (step-live-bot-runtime! rt-eg (mk-eg-obs 27000)))
+     (void (step-live-bot-runtime! rt-eg (mk-eg-obs 27012)))
+     (define eg-res (step-live-bot-runtime! rt-eg (mk-eg-obs 27024)))
+     (check-false (hash-ref (hash-ref eg-res 'telemetry) 'zero-econ-last-stand?))
+     (check-equal? (hash-ref (hash-ref eg-res 'telemetry) 'fap-posture) 'attack
+                   "Endgame >=1200s with >=1.8x (>=36) combat supply and <=1 enemy base / <450 income must push in macro-expand")
+     ;; (b) Zerg pre-Pool keep-miners>=3, incomplete-Pool keep-miners>=2, z-plateau filter, and 336f posture latch (#5184702)
+     (define rt-zwr (make-live-bot-runtime #:race 'Zerg))
+     (define off-plat-drone 94112)
+     (define (mk-zwr-obs f pool-bp probes-x mins)
+       (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+             'minerals mins 'gas 0 'supply-used 14 'supply-cap 22
+             'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+             'mineral-patches (list (hash 'id 94901 'type 'mineral-field 'x 26.0 'y 32.0 'mineral-contents 1500))
+             'ally-buildings (append (list (hash 'id 94001 'type 'hatchery 'x 32.0 'y 32.0 'z 12.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+                                     (if pool-bp (list (hash 'id 94002 'type 'spawning-pool 'x 35.0 'y 29.0 'z 12.0 'hp 1000.0 'max-hp 1000.0 'build-progress pool-bp)) '()))
+             'ally-units (append (for/list ([i (in-range 11)])
+                                   (hash 'id (+ 94101 i) 'type 'drone 'x (+ 30.0 (* 0.4 i)) 'y 32.0 'z 12.0 'hp 40.0 'max-hp 40.0))
+                                 ;; 94112 is within 9.0t 2D (41.0, 32.0) but down-ramp at z=10.0 (|dz|=2.0 >= 0.45)!
+                                 (list (hash 'id off-plat-drone 'type 'drone 'x 41.0 'y 32.0 'z 10.0 'hp 40.0 'max-hp 40.0)))
+             'enemy-units (for/list ([i (in-range 9)])
+                            (hash 'id (+ 94201 i) 'type 'probe 'x (+ probes-x (* 0.3 i)) 'y 32.5 'z (if (< probes-x 42.0) 12.0 10.0)
+                                  'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
+     (define r-pre-pool (step-live-bot-runtime! rt-zwr (mk-zwr-obs 700 #f 35.0 120)))
+     (define leased-pre (hash-ref (hash-ref r-pre-pool 'telemetry) 'leased-def-worker-tags))
+     (check-false (and (memv off-plat-drone leased-pre) #t) "Off-plateau Drone (|dz|=2.0 >= 0.45) must not be leased")
+     (check-true (<= (length leased-pre) 8) "11 eligible plateau Drones minus keep-miners>=3 pre-Pool allows <=8 leased defenders")
+     ;; At f=784 (+84f <= 336f latch), Probes dip down-ramp to 52.0 (>15t): posture must stay latched in defend-worker-rush!
+     (define r-latched (step-live-bot-runtime! rt-zwr (mk-zwr-obs 784 #f 52.0 160)))
+     (check-true (regexp-match? #rx"defend-worker-rush" (hash-ref (hash-ref r-latched 'telemetry) 'priority-log-line ""))
+                 "336f worker-rush latch must hold defend-worker-rush at f=784 without flickering to macro-expand")
+     ;; Incomplete SpawningPool (build-progress 0.60, minerals 60 < 100) enforces keep-miners >= 2 (<= 9 of 11 plateau Drones leased)
+     (define r-inc-pool (step-live-bot-runtime! rt-zwr (mk-zwr-obs 900 0.60 35.0 60)))
+     (check-true (<= (length (hash-ref (hash-ref r-inc-pool 'telemetry) 'leased-def-worker-tags)) 9)))
+
+   (test-case "W43-P1-1: 2688f destroyed-TH pad cooldown, Random-Unknown followup rebind, PvT 3-Gate before 3rd, and TvP GhostAcademy/270s 3rd CC"
+     ;; (a) 2688f (120s) destroyed outer TownHall pad cooldown unless posture='attack AND ally-army-within-14t >= 24.0
+     (define pads '((58.0 . 32.0) (92.0 . 36.0) (36.0 . 88.0)))
+     (define ths-2b (list (hash 'id 1 'type 'nexus 'x 32.0 'y 32.0 'build-progress 1.0)
+                          (hash 'id 2 'type 'nexus 'x 58.0 'y 32.0 'build-progress 1.0)))
+     (define dead-3rd (list (vector 92.0 36.0 4000)))
+     (define big-army-at-3rd
+       (for/list ([i (in-range 14)])
+         (hash 'id (+ 500 i) 'type 'stalker 'x 90.0 'y 36.0 'supply 2.0))) ; 28.0 supply within 14.0t
+     (define-values (px-hold _py-hold)
+       (select-uncamped-expansion-pad pads #f #:base-x 32.0 #:base-y 32.0 #:nat-x 58.0 #:nat-y 32.0
+                                      #:third-x 92.0 #:third-y 36.0 #:enemy-x 160.0 #:enemy-y 160.0
+                                      #:townhalls ths-2b #:ally-combat-units big-army-at-3rd
+                                      #:frame 5000 #:destroyed-th-pads dead-3rd #:posture 'hold))
+     (check-equal? px-hold 36.0 "Destroyed outer pad (92,36) must stay blocked <2688f when posture != 'attack")
+     (define-values (px-atk _py-atk)
+       (select-uncamped-expansion-pad pads #f #:base-x 32.0 #:base-y 32.0 #:nat-x 58.0 #:nat-y 32.0
+                                      #:third-x 92.0 #:third-y 36.0 #:enemy-x 160.0 #:enemy-y 160.0
+                                      #:townhalls ths-2b #:ally-combat-units big-army-at-3rd
+                                      #:frame 5000 #:destroyed-th-pads dead-3rd #:posture 'attack))
+     (check-equal? px-atk 92.0 ">=24.0 supply within 14.0t in 'attack unlocks destroyed outer pad early")
+     ;; (b) Registry PvT & Random-vs-Unknown Terran + dynamic followup re-resolution (#5184651)
+     (for ([s (in-range 6)])
+       (check-not-equal? (cheese-build-spec-id (select-cheese-build-spec 'Protoss 'Terran 'auto s))
+                         'pvt-proxy-4gate-zealot-stalker))
+     (check-equal? (cheese-build-spec-id (select-cheese-build-spec 'Terran 'Unknown 'auto 0 #:started-as-random? #t))
+                   'tvt-proxy-2rax-reaper)
+     (check-equal? (hash-ref (cheese-followup-plan 'tvt-proxy-2rax-reaper 'Protoss) 'followup-build-id)
+                   'TvP-REAPER-FE-3RAX-STIM)
+     (check-equal? (hash-ref (cheese-followup-plan 'pvt-proxy-stargate-voidray 'Zerg) 'followup-build-id)
+                   'PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON)
+     ;; (c) PvT Gateway #2/#3 before 3rd Nexus & TvP GhostAcademy <3b/<5-Rax hold + 270s unscouted 3rd CC unlock (#5184647)
+     (define pvt-steps (bo-playbook-steps (lookup-playbook-by-id 'PvT-19-NEXUS-BLINK-COLOSSUS)))
+     (define gw3-idx (bo-step-index (last (filter (lambda (s) (eq? (bo-step-target-sym s) 'gateway)) pvt-steps))))
+     (define nex3-idx (bo-step-index (second (filter (lambda (s) (eq? (bo-step-kind s) 'expand)) pvt-steps))))
+     (check-true (< gw3-idx nex3-idx) "PvT-19-NEXUS-BLINK-COLOSSUS must start Gateway #2/#3 before 3rd Nexus")
+     (define st-tvp (make-macro-engine-state))
+     (define rdy-tvp2b (hasheq 'orbital-command 2 'supply-depot 6 'refinery 3 'barracks 3 'barracks-techlab 1
+                               'barracks-reactor 1 'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1 'engineering-bay 1))
+     (define owm-unscouted-1b
+       (opponent-world-summary 6200 'Protoss 1 1 2 22 0 #f #f #f #f 0 0 0 0 0 0 0 18 900 0 0 18 900 4 0
+                               #f #f #t #t #f 0 0 (hasheq 'stalker 4) (hasheq 'gateway 2 'cybernetics-core 1)))
+     (define out-tvp
+       (step-macro-engine! st-tvp
+         (macro-step-input 6200 'Terran 'Protoss 500 200 54 70 0 0 34 6 rdy-tvp2b rdy-tvp2b
+                           (hasheq 'scv 40 'marine 10 'marauder 4 'medivac 2) #f '() '()
+                           (hasheq 'worker 34 'townhall-any 2) (hasheq) (hasheq) #f #f owm-unscouted-1b
+                           (lookup-playbook-by-id 'TvP-REAPER-FE-3RAX-STIM) (hasheq))))
+     (check-false (and (ormap (lambda (o) (eq? (macro-order-sym o) 'ghost-academy)) (macro-step-output-orders out-tvp)) #t)
+                  "TvP on 2 bases / 3 Barracks without enemy Templar tech must NOT order premature GhostAcademy")
+     (check-true (and (ormap (lambda (o) (eq? (macro-order-kind o) 'expand)) (macro-step-output-orders out-tvp)) #t)
+                 "TvP at >=270s (f=6200 = 276.8s) with merely unscouted enemy Natural must unlock in-main-safe 3rd CC"))))
 
 (unless (= (run-tests fairplay-budget-suite) 0)
   (exit 1))

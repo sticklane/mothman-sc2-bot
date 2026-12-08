@@ -3031,6 +3031,33 @@
               #:defending-home? (eq? sid 'home-defense)
               #:state-ht (squad-ability-state-leapfrog-ht st))
              (hasheqv)))
+       (define (tank-has-splash-safe-siege-target? ux uy)
+         (define ag-tk (frame-perception-ally-ground-grid fp))
+         (define eg-tk (frame-perception-enemy-ground-grid fp))
+         (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) ux uy 13.2))] ; physics: 13.2t mobile Siege Tank engage envelope
+                  #:when (and (not (fp-entry-air? ee))
+                              (or (enemy-hash-live-visible? (fp-entry-unit ee))
+                                  (point-has-spotter-or-scan-sight? (fp-entry-x ee) (fp-entry-y ee)))))
+           (define ex0 (fp-entry-x ee))
+           (define ey0 (fp-entry-y ee))
+           (define d0 (dist2d ux uy ex0 ey0))
+           (and (fl>= d0 2.0) ; physics: 2.0t minimum Siege Tank firing radius
+                (fl<= d0 13.2) ; physics: 13.2t mobile Siege Tank engage envelope
+                (let-values ([(f-cnt f-bio-cnt f-sup)
+                              (for/fold ([fc 0] [fbc 0] [fs 0.0])
+                                        ([ae (in-list (fp-grid-query-radius ag-tk ex0 ey0 1.65 #:include-bldgs? #f))]) ; physics: 1.65t Tank blast radius
+                                (define as (fp-entry-sym ae))
+                                (values (+ fc 1)
+                                        (if (memq as '(marine marauder ghost reaper scv)) (+ fbc 1) fbc)
+                                        (fl+ fs (fp-entry-sup ae))))])
+                  (define e-sup
+                    (for/fold ([es 0.0])
+                              ([oe (in-list (fp-grid-query-radius eg-tk ex0 ey0 1.65 #:include-bldgs? #t))]) ; physics: 1.65t Tank blast radius
+                      (fl+ es (if (fp-entry-bldg? oe) 3.0 (fp-entry-sup oe))))) ; pro-data: 3.0 supply equivalent for ground structures
+                  (not (or (>= f-cnt 2) ; physics: >=2 friendly ground units inside 1.65t blast radius
+                           (and (fl> f-sup 0.0) (not (fl< f-sup (fl* 0.45 e-sup)))) ; governor-param: <0.45x friendly/enemy supply splash gate
+                           (and (memq (fp-entry-sym ee) '(zealot zergling baneling ultralisk dark-templar broodling probe drone scv))
+                                (>= f-bio-cnt 1)))))))) ; physics: never siege onto melee enemy hugging friendly Bio
        (define siege-up-tags
          (for/list ([u (in-list onscreen-units)]
                     #:when (let ([t (uh-tag u)]
@@ -3043,7 +3070,8 @@
                                   (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
                                     (define nd (nearest-live-or-spotted-ground-enemy-dist-to ux uy))
                                     (and (fl>= nd SIEGE-ENGAGE-MIN-RANGE)
-                                         (fl<= nd SIEGE-ENGAGE-MAX-RANGE))))))
+                                         (fl<= nd SIEGE-ENGAGE-MAX-RANGE)
+                                         (tank-has-splash-safe-siege-target? ux uy))))))
            (uh-tag u)))
        (when (pair? siege-up-tags)
          (when (emit-batch!
@@ -3059,14 +3087,20 @@
                                   (eq? (uh-sym u) 'siege-tank-sieged)))
              u))
          (define fallback-empty-view? (null? (squad-view-unit-tags squad-view)))
+         (define (owned-by-this-squad? tid)
+           (not (and fallback-empty-view?
+                     owner-lookup
+                     (let ([ow (owner-lookup tid)])
+                       (and ow (not (eq? ow sid)))))))
+         (define main-commit-push?
+           (and (not (eq? sid 'home-defense))
+                (or (and (eq? sid 'main-army) (eq? sstate 'commit))
+                    (and main-squad-view (eq? (squad-view-state main-squad-view) 'commit)))))
          (define far-unsiege-thresh (if multi-tank-line? 26.5 18.0)) ; physics: 26.5t multi-Tank leapfrog envelope vs 18.0t solo clear unsiege
-         (define far-idle-unsiege
+         (define base-far-idle-unsiege
            (for/list ([u (in-list sieged-tanks)]
                       #:when (let ([tid (uh-tag u)])
-                               (and (not (and fallback-empty-view?
-                                              owner-lookup
-                                              (let ([ow (owner-lookup tid)])
-                                                (and ow (not (eq? ow sid))))))
+                               (and (owned-by-this-squad? tid)
                                     (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
                                       (or (and (mode-dwell-ready? tid)
                                                (fl> (nearest-tank-hold-dist-to ux uy) far-unsiege-thresh))
@@ -3076,13 +3110,63 @@
                                                (fl<= (nearest-ground-enemy-dist-to ux uy)
                                                      (if multi-tank-line? 14.5 18.0)))))))) ; physics: <=14.5t blind fog-snapshot cliff lock
              (uh-tag u)))
+         ;; W43-P0-2: Close 14.5..26.5t SiegeTankSieged commit dead-zone (>=160f no-fire, 0 targets <=13.2t).
+         (define commit-oor-160-tanks
+           (if (not main-commit-push?)
+               '()
+               (for/list ([u (in-list sieged-tanks)]
+                          #:when (let ([tid (uh-tag u)])
+                                   (and (owned-by-this-squad? tid)
+                                        (not (memv tid base-far-idle-unsiege))
+                                        (>= (- frame (hash-ref mode-last-ht tid -9999)) 160) ; pro-data: >=160f no-fire dwell
+                                        (>= (max (tank-blind-nofire-frames u) (tank-oor-frames u)) 160)
+                                        (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+                                          (fl> (nearest-live-or-spotted-ground-enemy-dist-to ux uy) 13.2))))) ; physics: >13.2t weapon range
+                 u)))
+         (define enemy-threat-in-24t?
+           (and (pair? commit-oor-160-tanks)
+                (for/or ([u (in-list commit-oor-160-tanks)])
+                  (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+                    (fp-grid-ormap-within
+                     (frame-perception-enemy-all-grid fp) ux uy 24.0 ; physics: 24.0t enemy siege/threat overwatch horizon
+                     (lambda (ee _d2)
+                       (or (memq (fp-entry-sym ee)
+                                 '(siege-tank siege-tank-sieged planetary-fortress bunker photon-cannon
+                                   spine-crawler lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                   colossus immortal thor thor-ap liberator-ag disruptor))
+                           (and (not (fp-entry-air? ee)) (fp-entry-combat? ee))))
+                     #:include-bldgs? #t)))))
+         (define commit-deadzone-unsiege
+           (cond
+             [(null? commit-oor-160-tanks) '()]
+             [(or (not enemy-threat-in-24t?) (<= (length all-squad-tanks) 1))
+              (map uh-tag commit-oor-160-tanks)]
+             [(< (- frame (hash-ref mode-last-ht 'commit-oor-leapfrog-last-f -9999)) 96) '()] ; pro-data: 96f leapfrog wave cadence
+             [else
+              (define total-t (length all-squad-tanks))
+              (define mobile-t (for/fold ([c 0]) ([tu (in-list all-squad-tanks)])
+                                 (if (eq? (uh-sym tu) 'siege-tank) (+ c 1) c)))
+              (define max-mob (max 1 (min (quotient total-t 2) (exact-ceiling (* 0.33 total-t))))) ; governor-param: 33..50% Tank leapfrog cap
+              (define slots (max 0 (- max-mob mobile-t)))
+              (define rear-sorted
+                (sort commit-oor-160-tanks >
+                      #:key (lambda (tu) (let-values ([(ux uy) (uh-xy tu cam-x cam-y)]) (dist2d ux uy lfx lfy)))))
+              (map uh-tag (take rear-sorted (min slots (length rear-sorted))))]))
+         (define far-idle-unsiege (append base-far-idle-unsiege commit-deadzone-unsiege))
+         (define far-unsiege-sel
+           (cond
+             [(= (length far-idle-unsiege) (length sieged-tanks)) 'viewport-type-click]
+             [(= (length far-idle-unsiege) 1) 'single-caster]
+             [else 'viewport-box]))
          (cond
            [(pair? far-idle-unsiege)
             (when (emit-batch!
-                   (tactical-command-batch sid 'viewport-type-click #t
+                   (tactical-command-batch sid far-unsiege-sel #t
                                            'batch-ability-no-target 'unsiege
                                            far-idle-unsiege 0 #f #f #f))
               (mark-mode-toggled! far-idle-unsiege)
+              (when (and enemy-threat-in-24t? (pair? commit-deadzone-unsiege))
+                (hash-set! mode-last-ht 'commit-oor-leapfrog-last-f frame))
               (for ([tid (in-list far-idle-unsiege)])
                 (hash-remove! mode-last-ht (cons tid 'tank-oor-since))
                 (hash-remove! mode-last-ht (cons tid 'tank-blind-nofire-since))))]

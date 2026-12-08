@@ -53,9 +53,15 @@
          NON-STRAGGLER-RALLY-GROUPS
          NOVA-BALL-STEER-DEDUP-DIST-TILES
          NOVA-BALL-STEER-MIN-GAP-LOOPS
+         current-fairplay-fp4a-built-in-place-th-pts
+         current-fairplay-fp4a-hazard-pts
          live-combat-army-count
          single-combat-straggler?
          step-selection-batcher!)
+
+(define current-fairplay-fp4a-built-in-place-th-pts (make-parameter #f))
+(define current-fairplay-fp4a-hazard-pts (make-parameter '()))
+(define SB-TH-BIRTH-XY-HT (make-weak-hasheq))
 
 (define ARCHON-MORPH-ABILITY-ID 1766) ; physics: SC2 MORPH_ARCHON requires exact 2 Templar tags
 (define ORDER-MATCH-FRAC-THRESHOLD 0.80) ; governor-param: >= 80% squad order match suppresses re-issue
@@ -173,6 +179,7 @@
   (set-selection-batcher-budget-deferred-count! sb 0)
   (set-selection-batcher-rolling-60s-apm-peak! sb 0.0)
   (set-selection-batcher-rolling-60s-epm-peak! sb 0.0)
+  (hash-remove! SB-TH-BIRTH-XY-HT sb)
   (void))
 
 (define (selection-batcher-active-tags sb)
@@ -1202,6 +1209,72 @@
 
         (append (vector->list host-vec) (reverse leftover-stragglers))])]))
 
+(define (sync-fp4a-anchors! sb fp)
+  (define param-in-place (current-fairplay-fp4a-built-in-place-th-pts))
+  (define param-haz (current-fairplay-fp4a-hazard-pts))
+  (cond
+    [param-in-place
+     (values param-in-place (if (list? param-haz) param-haz '()))]
+    [else
+     (define bht (hash-ref! SB-TH-BIRTH-XY-HT sb (lambda () (make-hasheqv))))
+     (define fp-in-place
+       (if (and (frame-perception? fp) (list? (frame-perception-ally-ths fp)))
+           (for/fold ([acc '()]) ([th (in-list (frame-perception-ally-ths fp))])
+             (define u (rec-unit-hash th))
+             (define tid (rec-tag th))
+             (define-values (thx thy ok?) (rec-xy th))
+             (define fly?
+               (and (hash? u)
+                    (or (eq? (hash-ref u 'flying? #f) #t)
+                        (eq? (hash-ref u 'is-flying #f) #t)
+                        (eq? (hash-ref u 'in-transit? #f) #t))))
+             (when (and (> tid 0) ok? (not fly?))
+               (hash-ref! bht tid (lambda () (cons thx thy))))
+             (define bp
+               (if (hash? u) (exact->inexact (hash-ref u 'build-progress 1.0)) 1.0))
+             (define bpt (if (> tid 0) (hash-ref bht tid #f) (and ok? (cons thx thy))))
+             (if (and ok? (not fly?) (>= bp 0.85) bpt ; pro-data: >=0.85 nearly-ready built-in-place TownHall
+                      (<= (fairplay-dist2d thx thy (car bpt) (cdr bpt)) 3.0)) ; physics: <=3.0t birth-pinned pad
+                 (cons bpt acc)
+                 acc))
+           '()))
+     (define fp-eths
+       (if (and (frame-perception? fp) (list? (frame-perception-enemy-ths fp)))
+           (for/fold ([acc '()]) ([eth (in-list (frame-perception-enemy-ths fp))])
+             (define-values (ex ey ok?) (rec-xy eth))
+             (if ok? (cons (cons ex ey) acc) acc))
+           '()))
+     (values fp-in-place (if (pair? param-haz) (append param-haz fp-eths) fp-eths))]))
+
+(define (enemy-unit-smart-target? fp ttag)
+  (and (> ttag 0) ; physics: positive SC2 unit tag
+       (frame-perception? fp)
+       (hash? (frame-perception-enemy-by-tag fp))
+       (hash-has-key? (frame-perception-enemy-by-tag fp) ttag)))
+
+(define (resource-unit-smart-target? fp ttag)
+  (and (> ttag 0) ; physics: positive SC2 resource tag
+       (not (enemy-unit-smart-target? fp ttag))
+       (or (not (and (frame-perception? fp)
+                     (hash? (frame-perception-ally-by-tag fp))
+                     (hash-has-key? (frame-perception-ally-by-tag fp) ttag)))
+           (let ([e (hash-ref (frame-perception-ally-by-tag fp) ttag #f)])
+             (and e
+                  (memq (normalize-unit-sym (rec-sym e))
+                        '(refinery refinery-rich assimilator assimilator-rich extractor extractor-rich))
+                  #t)))))
+
+(define (fp4a-gather-target-illegal? tx ty in-place-th-pts hazard-pts)
+  (and (or (not (fl= tx 0.0)) (not (fl= ty 0.0)))
+       (pair? hazard-pts)
+       (ormap (lambda (hp)
+                (<= (fairplay-dist2d tx ty (car hp) (cdr hp)) 19.0)) ; physics: <=19.0t enemy/fogged-reloc pad (>18.0t FP-4a bound)
+              hazard-pts)
+       (not (and (pair? in-place-th-pts)
+                 (ormap (lambda (bp)
+                          (<= (fairplay-dist2d tx ty (car bp) (cdr bp)) 14.0)) ; physics: <=14.0t built-in-place own TH (<15.0t FP-4a bound)
+                        in-place-th-pts)))))
+
 ;; Main selection-batcher step: filters illegal harvest/decel tricks, coalesces into
 ;; multi-unit batches, deduplicates against live orders & 16-loop EPM window, and
 ;; admits batches strictly inside rolling 60s APM/EPM and 5s burst budgets.
@@ -1225,8 +1298,11 @@
       (set-add! move-tags-this-step t)))
 
   ;; 1. Filter out banned harvest/deceleration/self-push/drill-stack tricks BEFORE coalescing
+  (define-values (fp4a-in-place-th-pts fp4a-hazard-pts)
+    (sync-fp4a-anchors! sb fp))
   (define worker-mb-ht (selection-batcher-worker-move-build-frame sb))
   (define worker-gather-ht (selection-batcher-worker-last-gather-frame sb))
+  (define gather-tags-this-step (mutable-seteqv))
   (define tag->group-ht (make-hasheqv))
   (define tag->prio-ht (make-hasheqv))
   (define legal-intents
@@ -1242,8 +1318,11 @@
           (hash-set! tag->prio-ht t prio)
           (hash-set! tag->group-ht t grp-id)))
       (define unit-smart-cmd?
-        (and (= ab-id 1) ; physics: AbilityId.SMART = 1 right-click unit target audits as worker-gather/return
+        (and (= ab-id 1) ; physics: AbilityId.SMART = 1 right-click unit target
              (eq? (intent-cmd-target-kind it) 'unit)))
+      (define resource-smart-cmd?
+        (and unit-smart-cmd?
+             (resource-unit-smart-target? fp (intent-cmd-target-unit-tag it))))
       (cond
         ;; Never allow explicit HARVEST_RETURN (3667) overrides or loop-0 worker splits
         [(harvest-return-ability? ab-id) acc]
@@ -1254,6 +1333,13 @@
               (ormap (lambda (t) (set-member? move-tags-this-step t))
                      (intent-cmd-unit-tags it)))
          acc]
+        ;; Last-mile FP-4a wire gate on HARVEST_GATHER (166, 295, 298, 1183, 3666) & resource SMART (1)
+        [(and (or (harvest-gather-ability? ab-id) resource-smart-cmd?)
+              (fp4a-gather-target-illegal? (exact->inexact (intent-cmd-target-x it))
+                                           (exact->inexact (intent-cmd-target-y it))
+                                           fp4a-in-place-th-pts
+                                           fp4a-hazard-pts))
+         acc]
         ;; Enforce 32-loop post-move / post-build gather & unit-SMART guard per worker tag (0 decel skips!)
         [(or (harvest-gather-ability? ab-id) unit-smart-cmd?)
          (define safe-wtags
@@ -1262,30 +1348,49 @@
                                   (>= (- frame (hash-ref worker-mb-ht t -1000))
                                       FAIRPLAY-DECEL-GUARD-LOOPS)))
              t))
-         (if (null? safe-wtags)
-             acc
-             (cons (struct-copy intent-cmd it [unit-tags safe-wtags]) acc))]
-        ;; Enforce 20-loop (> 16f) post-gather -> Attack (23) guard when >= 3 workers switch together (FP-4b)
-        [(and (= ab-id 23) (>= (length (intent-cmd-unit-tags it)) 3)) ; physics: >= 3 workers gather->attack drill stack check
-         (define recent-gather-cnt
-           (count (lambda (t)
-                    (<= (- frame (hash-ref worker-gather-ht t -1000))
-                        FAIRPLAY-DRILL-ATK-GUARD-LOOPS))
-                  (intent-cmd-unit-tags it)))
-         (if (>= recent-gather-cnt 3) ; physics: suppress >= 3-worker mineral-drill attack stack
-             (let ([non-drill-tags
-                    (filter (lambda (t)
-                              (> (- frame (hash-ref worker-gather-ht t -1000))
-                                 FAIRPLAY-DRILL-ATK-GUARD-LOOPS))
-                            (intent-cmd-unit-tags it))])
-               (if (null? non-drill-tags)
-                   acc
-                   (cons (struct-copy intent-cmd it [unit-tags non-drill-tags]) acc)))
-             (cons it acc))]
+         (cond
+           [(null? safe-wtags) acc]
+           [else
+            (when (or (harvest-gather-ability? ab-id) resource-smart-cmd?)
+              (for ([t (in-list safe-wtags)])
+                (set-add! gather-tags-this-step t)))
+            (cons (struct-copy intent-cmd it [unit-tags safe-wtags]) acc)])]
         [else (cons it acc)])))
 
   ;; 2. Coalesce into squad/box batches (including Archon 1766 exact 2-tag pairs)
-  (define batches (coalesce-intents-into-batches sb (reverse legal-intents) frame live-combat-cnt))
+  ;;    & enforce post-coalesce FP-4b across all attack abilities (23, 24, 25, 3674 & enemy SMART=1):
+  ;;    trim workers with (- frame last-g) <= 20 in any >= 3-worker attack batch to at most 2 (2 < 3)!
+  (define raw-batches (coalesce-intents-into-batches sb (reverse legal-intents) frame live-combat-cnt))
+  (define batches
+    (for/fold ([acc '()]) ([prio+cmd (in-list raw-batches)])
+      (define cmd (cdr prio+cmd))
+      (define ab-id (fairplay-unit-cmd-ability-id cmd))
+      (define tags (fairplay-unit-cmd-unit-tags cmd))
+      (define is-atk-cmd?
+        (or (memv ab-id '(23 24 25 3674)) ; physics: SC2 ATTACK ability IDs
+            (and (= ab-id 1) ; physics: AbilityId.SMART = 1 on enemy unit executes attack
+                 (eq? (fairplay-unit-cmd-target-kind cmd) 'unit)
+                 (enemy-unit-smart-target? fp (fairplay-unit-cmd-target-unit-tag cmd)))))
+      (cond
+        [(and is-atk-cmd? (>= (length tags) 3)) ; physics: >= 3-unit attack batch FP-4b threshold
+         (define-values (recent-g-tags non-recent-tags)
+           (partition (lambda (t)
+                        (or (set-member? gather-tags-this-step t)
+                            (<= (- frame (hash-ref worker-gather-ht t -1000))
+                                FAIRPLAY-DRILL-ATK-GUARD-LOOPS)))
+                      tags))
+         (if (>= (length recent-g-tags) 3) ; physics: cap recent-gather workers at <= 2 (< 3)
+             (let ([trimmed-tags
+                    (canonical-sorted-tags
+                     (append (take recent-g-tags 2) non-recent-tags))]) ; physics: 2 < 3 makes FP-4b impossible
+               (if (null? trimmed-tags)
+                   acc
+                   (cons (cons (car prio+cmd)
+                               (struct-copy fairplay-unit-cmd cmd [unit-tags trimmed-tags]))
+                         acc)))
+             (cons prio+cmd acc))]
+        [else (cons prio+cmd acc)])))
+  (set! batches (reverse batches))
 
   ;; 3. Pre-budget order-diff, 20-loop EPM dedup, & boundary-free Euclidean / border-flyer dedup
   (define sig-ht (selection-batcher-recent-cmd-sigs sb))
@@ -1503,8 +1608,9 @@
            (for ([t (in-list tags)])
              (hash-set! worker-mb-ht t frame)))
          (when (or (harvest-gather-ability? ab-id)
-                   (and (= ab-id 1) ; physics: AbilityId.SMART = 1 unit-target audits as worker-gather
-                        (eq? (fairplay-unit-cmd-target-kind cmd) 'unit)))
+                   (and (= ab-id 1) ; physics: AbilityId.SMART = 1 on mineral/gas resource audits as worker-gather
+                        (eq? (fairplay-unit-cmd-target-kind cmd) 'unit)
+                        (resource-unit-smart-target? fp (fairplay-unit-cmd-target-unit-tag cmd))))
            (for ([t (in-list tags)])
              (hash-set! worker-gather-ht t frame)))
          ;; Clear straggler wait timestamps for all admitted tags & update combat batch ratio counters

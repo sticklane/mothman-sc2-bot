@@ -3155,7 +3155,7 @@
         [(battlecruiser) 110.0]
         [(lurker-burrowed lurker-mp-burrowed lurker lurker-mp) 106.0]
         [(liberator-ag liberator) 102.0]
-        [(immortal) 98.0]
+        [(immortal) 108.0]
         [(viper) 95.0]
         [(siege-tank) 90.0]
         [(archon brood-lord disruptor void-ray) 88.0]
@@ -3895,6 +3895,24 @@
                                   (> (viper-abduct-weight ms) 0.0)
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
+                 ;; W43-P0-1B: ZvP >=75e Viper Abduct priority on Immortal, Colossus, Tempest & Carrier anchors.
+                 (define protoss-abduct-anchor-ready? : Boolean
+                   (let ([abduct-en0 (sc2-spell-energy 'abduct 75.0)]
+                         [abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
+                     (and (>= en abduct-en0)
+                          (>= allies-145-cnt 2) ; governor-param: >=2 allied DPS units within 14.5t for Protoss anchor pull
+                          (any-unit-within?
+                           enemy-units ux uy (+ abduct-rng0 5.5) ; physics: 9.0t Abduct + 5.5t standoff approach (14.5t)
+                           (lambda ([e : Any])
+                             (define ms (uh-mode-sym e))
+                             (and (sc2-enemy-unit-targetable? e)
+                                  (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
+                                  (memq ms '(immortal colossus tempest carrier))
+                                  (or (not (uh-flying? e))
+                                      (eq? ms 'colossus)
+                                      (>= aa-allies-145-cnt 1)) ; governor-param: >=1 anti-air ally required for air Tempest/Carrier pull
+                                  (not (uh-has-buff? e 'blinding-cloud))
+                                  (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
                  (or
                   ;; 0. Safe Consume FIRST when energy < 75.0 (no castable offensive spell) and no enemy <= 10.0t,
                   ;;    or up to < 150.0 energy when safely back at home (> 18.0t clear of enemies).
@@ -4011,7 +4029,10 @@
                                         (values cnt sc has-s?))))
                                 (define perim-tank-abduct-prio?
                                   (and (not s-ok?) (>= en 125.0) (>= allies-145-cnt 2) entrenched-siege-nearby?)) ; governor-param: prefer 75e perimeter Tank Abduct over 2-3 unit generic bcloud
-                                (if (and (>= rcnt (if (or cap-ship-abduct-ready? cap-ship-pbomb-ready? perim-tank-abduct-prio?) 4 2)) ; governor-param: skip 2-3 unit generic bcloud when capital/Tank Abduct is ready
+                                (define zvp-abduct-suppress-bc?
+                                  (and (not siege-in-cl?) protoss-abduct-anchor-ready? (< en 175.0))) ; governor-param: reserve <175e Viper energy for ZvP Immortal/Colossus/Tempest/Carrier Abduct
+                                (if (and (not zvp-abduct-suppress-bc?)
+                                         (>= rcnt (if (or cap-ship-abduct-ready? cap-ship-pbomb-ready? perim-tank-abduct-prio? protoss-abduct-anchor-ready?) 4 2)) ; governor-param: skip 2-3 unit generic bcloud when capital/Tank/Protoss Abduct is ready
                                          (or siege-in-cl? (<= (dist2 ux uy px py) bc-approach))
                                          (not (spell-point-claimed? claims 'blinding-cloud px py bc-claim-r current-frame)))
                                     score
@@ -4104,20 +4125,27 @@
                             (and pb13-ok?
                                  (or (and (>= allies-145-cnt 2)
                                           (not (solo-175e-cap-ship? pb-tgt))
-                                          (not (and (high-val-cap-ship? pb-tgt)
-                                                    (>= (count-units-within enemy-units (uh-x pb-tgt) (uh-y pb-tgt) 4.0 high-val-cap-ship?) 2))) ; physics: preserve >=125e for >=2 capital ship PBomb
-                                          (let ([abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
+                                          (or protoss-abduct-anchor-ready?
+                                              (not (and (high-val-cap-ship? pb-tgt)
+                                                        (>= (count-units-within enemy-units (uh-x pb-tgt) (uh-y pb-tgt) 4.0 high-val-cap-ship?) 2)))) ; physics: preserve >=125e for >=2 capital PBomb unless ZvP anchor ready
+                                          (let* ([abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)]
+                                                 [abduct-r2b (if protoss-abduct-anchor-ready? (+ abduct-rng0 5.5) abduct-rng0)]) ; physics: 14.5t ZvP Protoss anchor pull vs 9.0t immediate pull
                                             (let-values ([(a-ok? a-tgt _aw)
                                                           (best-unit-target
-                                                           ux uy abduct-rng0 enemy-units
+                                                           ux uy abduct-r2b enemy-units
                                                            (lambda ([e : Any])
                                                              (define ms (uh-mode-sym e))
                                                              (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
                                                                   (> (viper-abduct-weight ms) 0.0)
+                                                                  (or (not (uh-flying? e))
+                                                                      (eq? ms 'colossus)
+                                                                      (>= aa-allies-145-cnt 1)) ; governor-param: >=1 AA ally for air pull
                                                                   (not (uh-has-buff? e 'blinding-cloud))
                                                                   (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
                                                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
-                                                           (lambda ([e : Any]) (viper-abduct-weight (uh-mode-sym e))))])
+                                                           (lambda ([e : Any])
+                                                             (- (viper-abduct-weight (uh-mode-sym e))
+                                                                (* 0.35 (dist2 ux uy (uh-x e) (uh-y e))))))])
                                               (and a-ok?
                                                    (spell-claim-unit?! claims 'abduct (uh-tag a-tgt) current-frame UNIT-SPELL-CLAIM-TTL
                                                                        #:caster-tag tag)
@@ -4140,15 +4168,17 @@
                      ;;    Blinding Cloud (`<= 14.5t` siege clumps) and Parasitic Bomb (`<= 13.0t` air clumps)
                      ;;    already ran above, so zero `[8.51..13.0t]` or `[12.51..15.0t]` deadzone remains.
                      (let* ([en-below-100? (< en 100.0)]
-                            [standoff-breaker? (or en-below-100? cap-ship-abduct-ready? entrenched-siege-nearby?)]
-                            [ally-r (if standoff-breaker? 14.5 11.0)] ; physics: 14.5t standoff siege-breaker ally pull horizon
-                            [ally-min (if (or en-below-100? entrenched-siege-nearby?) 2 3)]) ; governor-param: >= 2 allies within 14.5t for standoff Tank Abduct
+                            [standoff-breaker? (or en-below-100? cap-ship-abduct-ready? entrenched-siege-nearby? protoss-abduct-anchor-ready?)]
+                            [ally-r (if standoff-breaker? 14.5 11.0)] ; physics: 14.5t standoff siege/Protoss-anchor ally pull horizon
+                            [ally-min (if (or en-below-100? entrenched-siege-nearby? protoss-abduct-anchor-ready?) 2 3)]) ; governor-param: >=2 allies within 14.5t for Tank/Protoss Abduct
                        (and (>= en (sc2-spell-energy 'abduct 75.0))
                             (>= (count-units-within ally-units ux uy ally-r
                                                     (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a))))
                                 ally-min)
                             (let* ([abduct-rng (sc2-spell-cast-range 'abduct 9.0)]
-                                   [abduct-search-r (if entrenched-siege-nearby? (+ abduct-rng 5.5) (+ abduct-rng 4.0))]) ; physics: 14.5t perimeter Siege Tank pull vs 13.0t capital pull
+                                   [abduct-search-r (if (or entrenched-siege-nearby? protoss-abduct-anchor-ready?)
+                                                        (+ abduct-rng 5.5)
+                                                        (+ abduct-rng 4.0))]) ; physics: 14.5t perimeter Tank/Protoss-anchor pull vs 13.0t capital pull
                               (let-values ([(ok? tgt _w)
                                             (best-unit-target
                                              ux uy abduct-search-r enemy-units
@@ -4156,12 +4186,14 @@
                                                (define ms (uh-mode-sym e))
                                                (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
                                                (define max-d-e
-                                                 (if (memq ms '(siege-tank siege-tank-sieged))
-                                                     (if (>= allies-145-cnt 2) (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank pull
+                                                 (if (memq ms '(siege-tank siege-tank-sieged immortal colossus tempest carrier))
+                                                     (if (>= allies-145-cnt 2) (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank/Protoss pull
                                                      (+ abduct-rng 4.0))) ; physics: 13.0t capital/artillery pull
                                                (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
                                                     (> (viper-abduct-weight ms) 0.0)
                                                     (<= d-e max-d-e)
+                                                    (or (not (memq ms '(tempest carrier)))
+                                                        (>= aa-allies-145-cnt 1)) ; governor-param: >=1 AA ally for air Tempest/Carrier pull
                                                     (not (uh-has-buff? e 'blinding-cloud))
                                                     (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
                                                     (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
@@ -6326,10 +6358,21 @@
                                   (lambda ([wx : Float] [wy : Float]) : Boolean
                                     (or main-breached-18?
                                         (> (dist2 home-x home-y wx wy) 18.0)))] ; physics: >18.0t clear of own Main Nexus unless Main breached
+                                 ;; W43-P0-1B: Require >= 2.8t clearance from friendly ground combat units (Zealots/Immortals)
+                                 ;; before planting OracleStasisTrap so allied frontline units are never frozen by friendly wards.
+                                 [ally-ground-clear-28t?
+                                  (lambda ([wx : Float] [wy : Float]) : Boolean
+                                    (not (any-unit-within?
+                                          ally-units wx wy 2.8 ; physics: >=2.8t friendly ground unit clearance for OracleStasisTrap
+                                          (lambda ([a : Any])
+                                            (and (not (= (uh-tag a) tag))
+                                                 (not (uh-flying? a))
+                                                 (not (memq (uh-type a) '(oracle-stasis-trap stasis-ward probe observer observer-siege-mode))))))))]
                                  [safe-site?
                                   (lambda ([wx : Float] [wy : Float])
                                     (and (<= (dist2 ux uy wx wy) 8.0)
                                          (outside-main-ban? wx wy)
+                                         (ally-ground-clear-28t? wx wy)
                                          (not (any-unit-within? all-enemies wx wy 4.5 sc2-enemy-unit-targetable?))
                                          (not (any-unit-within?
                                                all-allies wx wy 4.5
@@ -6364,6 +6407,7 @@
                                                    [ty (if (<= d-wc 8.0) by (clamp-coord (+ uy (* 7.2 (/ (- by uy) (max 0.01 d-wc))))))])
                                               (and (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)
                                                    (outside-main-ban? tx ty)
+                                                   (ally-ground-clear-28t? tx ty)
                                                    (not (any-unit-within?
                                                          all-allies tx ty 4.5
                                                          (lambda ([a : Any]) (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))
@@ -6474,6 +6518,7 @@
                                            (define sx0 (car st))
                                            (define sy0 (cdr st))
                                            (and (outside-main-ban? sx0 sy0)
+                                                (ally-ground-clear-28t? sx0 sy0)
                                                 (not (any-unit-within?
                                                       all-allies sx0 sy0 7.0
                                                       (lambda ([a : Any])

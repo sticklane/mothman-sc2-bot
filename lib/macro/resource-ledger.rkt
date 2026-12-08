@@ -792,11 +792,17 @@
          (>= (resource-ledger-avail-min ledger) 600) ; physics: >= 600M covers upgrade + concurrent production without busy-slot escrow
          (>= (resource-ledger-avail-gas ledger) 300))) ; physics: >= 300G covers full upgrade gas + tech production without busy-slot escrow
   ;; If producer slot is nonexistent, stuck on unbound <= 2.0s placeholder > 6s, or bank already covers all queues, do not ghost-reserve
+  (define max-busy-wait-sec
+    (if (and (eq? tier 'T1-core)
+             (eq? (ledger-request-action-kind req) 'research)
+             (>= (ledger-request-gas-cost req) 150)) ; physics: 150..300G +2/+3 upgrades require ~22s gas pre-bank on 3-4 geysers
+        22.0 ; physics: 22.0s pre-banks 225G across final 20% of +1/+2 research
+        MACRO-BUSY-SLOT-RESERVE-MAX-SEC))
   (define slot-reachable?
     (or (> open-cnt 0)
         (memq slot '(worker larva))
         (and (> s-wait 0.0)
-             (<= s-wait MACRO-BUSY-SLOT-RESERVE-MAX-SEC)
+             (<= s-wait max-busy-wait-sec)
              (not stale-unbound-slot?)
              (not abundant-bank-busy-slot?))))
   (define expand-window-ok?

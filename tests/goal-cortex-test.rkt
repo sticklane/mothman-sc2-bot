@@ -1714,6 +1714,134 @@
                  (format "W41 #5183738 1-StarportTechLab 0-air TvT (~as) bio+splash > 0.70 (got ~a)"
                          sec gnd-738))))
 
+;; -----------------------------------------------------------------------------
+;; 20. Wave 43: Anti-1-Base Hallucination Guards (#5184704 & #5184647) & 6m Lair Probe
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 20a. #5184704: Zerg <=80s macro Natural Hatchery (bp=0.56 @ 85.7s) never decays to b=1/1 at 360s..600s
+  (define owm-704 (make-opponent-world-model 'Zerg))
+  (step-opponent-world-model! owm-704
+    (hasheq 'frame 1920 'enemy-race 'Zerg 'our-race 'Protoss
+            'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+            'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 140.0 'enemy-exp-y 144.0 'enemy-third-x 122.0 'enemy-third-y 150.0
+            'ally-units (list (hasheq 'id 1 'type 'probe 'x 141.0 'y 145.0))
+            'enemy-buildings (list (hasheq 'id 201 'type 'hatchery 'x 160.0 'y 160.0 'build-progress 1.0)
+                                   (hasheq 'id 202 'type 'hatchery 'x 140.0 'y 144.0 'build-progress 0.56)
+                                   (hasheq 'id 203 'type 'spawning-pool 'x 156.0 'y 156.0 'build-progress 1.0)
+                                   (hasheq 'id 204 'type 'extractor 'x 164.0 'y 158.0 'build-progress 1.0))))
+  (define s-704-6m
+    (step-opponent-world-model! owm-704
+      (hasheq 'frame 8064 'enemy-race 'Zerg 'our-race 'Protoss
+              'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+              'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 140.0 'enemy-exp-y 144.0 'enemy-third-x 122.0 'enemy-third-y 150.0
+              'ally-units (list (hasheq 'id 2 'type 'immortal 'x 54.0 'y 36.0))
+              'enemy-units (for/list ([i (in-range 9)])
+                             (hasheq 'id (+ 400 i) 'type 'roach 'x 60.0 'y 40.0)))))
+  (check-true! (and (= (opponent-world-summary-confirmed-bases s-704-6m) 2)
+                    (>= (owm-estimated-enemy-bases s-704-6m) 3)
+                    (>= (opponent-world-summary-estimated-workers s-704-6m) 42)
+                    (not (opponent-world-summary-stopped-expanding? s-704-6m)))
+               (format "W43 #5184704 Zerg <=80s macro Natural must stay b=2/>=3 & w>=42 at 360s (got conf=~a est=~a w=~a)"
+                       (opponent-world-summary-confirmed-bases s-704-6m)
+                       (owm-estimated-enemy-bases s-704-6m)
+                       (opponent-world-summary-estimated-workers s-704-6m)))
+
+  ;; 20b. Previously decayed ghost-nat clears once Lair / >1100 army+tech / 3rd-base evidence appears
+  (define owm-704b (make-opponent-world-model 'Terran))
+  (step-opponent-world-model! owm-704b
+    (hasheq 'frame 3360 'enemy-race 'Terran 'our-race 'Protoss
+            'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+            'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 140.0 'enemy-exp-y 144.0 'enemy-third-x 122.0 'enemy-third-y 150.0
+            'ally-units (list (hasheq 'id 1 'type 'probe 'x 141.0 'y 144.0))
+            'enemy-buildings (list (hasheq 'id 301 'type 'command-center 'x 160.0 'y 160.0 'build-progress 1.0)
+                                   (hasheq 'id 302 'type 'command-center 'x 140.0 'y 144.0 'build-progress 0.30)
+                                   (hasheq 'id 303 'type 'barracks 'x 156.0 'y 156.0 'build-progress 1.0)
+                                   (hasheq 'id 304 'type 'barracks 'x 153.0 'y 156.0 'build-progress 1.0)
+                                   (hasheq 'id 305 'type 'barracks 'x 150.0 'y 156.0 'build-progress 1.0)
+                                   (hasheq 'id 306 'type 'barracks 'x 147.0 'y 156.0 'build-progress 1.0))))
+  (define s-704b-decay
+    (step-opponent-world-model! owm-704b
+      (hasheq 'frame 7200 'enemy-race 'Terran 'our-race 'Protoss
+              'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+              'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 140.0 'enemy-exp-y 144.0 'enemy-third-x 122.0 'enemy-third-y 150.0
+              'ally-units (list (hasheq 'id 2 'type 'stalker 'x 60.0 'y 60.0))
+              'enemy-units (for/list ([i (in-range 14)]) (hasheq 'id (+ 350 i) 'type 'marine 'x 80.0 'y 80.0)))))
+  (define s-704b-lift
+    (step-opponent-world-model! owm-704b
+      (hasheq 'frame 9200 'enemy-race 'Terran 'our-race 'Protoss
+              'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+              'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 140.0 'enemy-exp-y 144.0 'enemy-third-x 122.0 'enemy-third-y 150.0
+              'ally-units (list (hasheq 'id 2 'type 'stalker 'x 60.0 'y 60.0))
+              'enemy-units (append (for/list ([i (in-range 14)]) (hasheq 'id (+ 350 i) 'type 'marine 'x 135.0 'y 140.0))
+                                   (for/list ([j (in-range 4)]) (hasheq 'id (+ 380 j) 'type 'siege-tank 'x 136.0 'y 141.0))))))
+  (check-true! (and (= (owm-estimated-enemy-bases s-704b-decay) 1)
+                    (>= (owm-estimated-enemy-bases s-704b-lift) 2)
+                    (not (opponent-world-summary-stopped-expanding? s-704b-lift)))
+               (format "W43 ghost-nat clears once >1100 army+tech / >=3 SiegeTanks seen (decay=~a -> lift=~a)"
+                       (owm-estimated-enemy-bases s-704b-decay)
+                       (owm-estimated-enemy-bases s-704b-lift)))
+
+  ;; 20c. #5184647: Unscouted Natural past 240s (5376f) does NOT clamp b=1/1 on 2-gas or prod surge,
+  ;;      while confirmed-empty Natural (>=115s) OR >=450 enemy rush army on our half DOES clamp b=1/1!
+  (define (run-647-case nat-flyer? rush-arrived?)
+    (define owm-c (make-opponent-world-model 'Protoss))
+    (step-opponent-world-model! owm-c
+      (hasheq 'frame 1792 'enemy-race 'Protoss 'our-race 'Terran
+              'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+              'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 140.0 'enemy-exp-y 144.0
+              'ally-units (list (hasheq 'id 1 'type 'scv 'x 158.0 'y 158.0))
+              'enemy-buildings (list (hasheq 'id 501 'type 'nexus 'x 160.0 'y 160.0 'build-progress 1.0)
+                                     (hasheq 'id 502 'type 'assimilator 'x 164.0 'y 158.0 'build-progress 1.0)
+                                     (hasheq 'id 503 'type 'assimilator 'x 158.0 'y 164.0 'build-progress 1.0)
+                                     (hasheq 'id 504 'type 'gateway 'x 154.0 'y 156.0 'build-progress 1.0)
+                                     (hasheq 'id 505 'type 'gateway 'x 154.0 'y 152.0 'build-progress 1.0))))
+    (step-opponent-world-model! owm-c
+      (hasheq 'frame 5824 'enemy-race 'Protoss 'our-race 'Terran
+              'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+              'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 140.0 'enemy-exp-y 144.0
+              'ally-units (if nat-flyer?
+                              (list (hasheq 'id 2 'type 'medivac 'x 140.0 'y 144.0 'flying? #t))
+                              (list (hasheq 'id 2 'type 'marine 'x 52.0 'y 34.0)))
+              'enemy-buildings (list (hasheq 'id 506 'type 'gateway 'x 151.0 'y 156.0 'build-progress 1.0)
+                                     (hasheq 'id 507 'type 'gateway 'x 151.0 'y 152.0 'build-progress 1.0)
+                                     (hasheq 'id 508 'type 'gateway 'x 148.0 'y 156.0 'build-progress 1.0)
+                                     (hasheq 'id 509 'type 'stargate 'x 156.0 'y 150.0 'build-progress 1.0))
+              'enemy-units (if rush-arrived?
+                               (for/list ([k (in-range 3)]) (hasheq 'id (+ 610 k) 'type 'stalker 'x 60.0 'y 40.0))
+                               (list (hasheq 'id 601 'type 'stalker 'x 142.0 'y 144.0))))))
+  (define s-647-unscouted (run-647-case #f #f))
+  (define s-647-empty-nat (run-647-case #t #f))
+  (define s-647-rush-half (run-647-case #f #t))
+  (check-true! (and (>= (owm-estimated-enemy-bases s-647-unscouted) 2)
+                    (not (opponent-world-summary-stopped-expanding? s-647-unscouted))
+                    (pair? (opponent-world-summary-urgent-scout-pad s-647-unscouted)))
+               "W43 #5184647 unscouted Natural past 240s lifts est>=2, stop=#f & sets urgent-scout-pad")
+  (check-true! (and (= (owm-estimated-enemy-bases s-647-empty-nat) 1)
+                    (opponent-world-summary-stopped-expanding? s-647-empty-nat)
+                    (= (owm-estimated-enemy-bases s-647-rush-half) 1)
+                    (opponent-world-summary-stopped-expanding? s-647-rush-half))
+               "W43 #5184647 confirmed-empty Natural OR >=450 rush on our half preserves 1-base clamp")
+
+  ;; 20d. #5184704 6m Roach-Hydra + Lair OWM-State-Net probe predicts bases >= 2.5
+  (for ([cb (in-list '(1.0 2.0))])
+    (define pr-704
+      (evaluate-owm-state-net
+       (make-owm-obs-features
+        #:our-race 'Protoss #:enemy-race 'Zerg #:elapsed-sec 360.0
+        #:our-workers 48.0 #:our-bases 2.0 #:our-army-val-weighted 1400.0
+        #:confirmed-enemy-bases cb #:recent-confirmed-empty-pads 0.0
+        #:stale-unscouted-pads (- 5.0 cb) #:confirmed-enemy-gases 1.0
+        #:seen-zerg-foundation-bldgs 5.0 #:seen-primary-prod 1.0
+        #:seen-tech-prod 2.0 #:seen-tech-tier 0.5 #:seen-enemy-upgrades 2.0
+        #:visible-enemy-army-val-weighted 1600.0 #:fog-retained-army-val-weighted 1800.0
+        #:dt-since-enemy-main-or-nat-seen 275.0 #:dt-since-enemy-combat-seen 5.0)
+       #:visible-army-val-weighted 1600.0 #:visible-army-val-unweighted 1400.0
+       #:confirmed-bases cb #:confirmed-gases 1.0 #:seen-prod-count 3.0
+       #:scouted-enemy-main? #t #:seen-upgrades 2.0))
+    (check-true! (>= (owm-state-prediction-bases pr-704) 2.5)
+                 (format "W43 #5184704 6m Roach-Hydra + Lair probe (cb=~a) predicts bases >= 2.5 (got ~a)"
+                         cb (owm-state-prediction-bases pr-704)))))
+
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))
 (printf "  [PASS] goal-cortex-test.rkt: ~a/~a assertions passed.\n" pass-count pass-count)

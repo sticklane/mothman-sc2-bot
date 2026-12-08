@@ -344,6 +344,7 @@
   (hash-set! ht 'last-combat-seen-frame -9999) ; physics: uninitialized enemy combat sighting sentinel
   (hash-set! ht 'ever-completed-th-pts '())
   (hash-set! ht 'ghost-nat-cancelled-1base? #f)
+  (hash-set! ht 'ghost-decayed-pad-labels '())
   (hash-set! ht 'decayed-ghost-th-pts '())
   ht)
 
@@ -2517,16 +2518,129 @@
         (and (< frame 8960) ; pro-data: < 6:40 pure T1 flood window without T2/T3 tech
              (= raw-obs-t23-unit-cnt 0)
              (>= raw-obs-plus-killed-combat-val 1200)))) ; pro-data: >= 1200 pure T1 1-base flood value
+  (define (zerg-macro-nat-th? rec)
+    (and (eq? erace 'Zerg)
+         (<= (tracked-enemy-bldg-start-frame rec) 1792) ; pro-data: <= 80.0s (1792f) normal Zerg macro Natural timing
+         (>= (tracked-enemy-bldg-build-progress rec) 0.30))) ; physics: >= 0.30 progress when last seen
+  (define raw-known-combat-w-val
+    (for/sum ([urec (in-hash-values known-units)])
+      (define ut (tracked-enemy-unit-type urec))
+      (if (or (hash-has-key? WORKER-SYM-SET ut) (hash-has-key? NONCOMBAT-UNIT-SET ut) (free-summon-unit-sym? ut)
+              (memq ut '(overlord overlord-cocoon overlord-transport dropperlord transport-overlord-cocoon
+                         overseer overseer-siege-mode overseer-cocoon observer observer-siege-mode)))
+          0
+          (+ (tracked-enemy-unit-min-cost urec) (exact-round (* 1.5 (tracked-enemy-unit-gas-cost urec))))))) ; physics: 1.0*M+1.5*G
+  (define seen-bldg-ct-pre (for/seteq ([r (in-hash-values known-bldgs)]) (tracked-enemy-bldg-canon-type r)))
+  (define (non-primary-tech-bldg-sym? ct)
+    (and (not (hash-has-key? TOWNHALL-SYM-SET ct)) (not (hash-has-key? GEYSER-BLDG-SYM-SET ct))
+         (not (memq ct '(barracks gateway warp-gate spawning-pool supply-depot pylon
+                         bunker photon-cannon shield-battery spine-crawler spore-crawler
+                         missile-turret creep-tumor creep-tumor-burrowed creep-tumor-queen)))))
+  (define raw-known-tech-upg-w-val
+    (+ (* 250 (max (+ (opponent-world-model-max-atk-upg owm)
+                      (opponent-world-model-max-arm-upg owm)
+                      (opponent-world-model-max-shd-upg owm))
+                   (set-count observed-upgs))) ; physics: ~250 weighted value per combat upgrade
+       (for/sum ([r (in-hash-values known-bldgs)])
+         (define ct (tracked-enemy-bldg-canon-type r))
+         (cond [(eq? ct 'lair) 300] ; physics: 150M + 1.5*100G Lair morph
+               [(eq? ct 'hive) 725] ; physics: 350M + 1.5*250G Lair+Hive morph
+               [(non-primary-tech-bldg-sym? ct)
+                (+ (tracked-enemy-bldg-min-cost r) (exact-round (* 1.5 (tracked-enemy-bldg-gas-cost r))))] ; physics: 1.0*M+1.5*G
+               [else 0]))
+       (for/sum ([isym (in-set implied-set)]
+                 #:when (and (not (set-member? seen-bldg-ct-pre isym)) (not (set-member? destroyed-tech isym))))
+         (cond [(eq? isym 'lair) (if (set-member? seen-bldg-ct-pre 'hive) 0 300)] ; physics: implied Lair value
+               [(eq? isym 'hive) 500] ; physics: implied Hive morph value
+               [(non-primary-tech-bldg-sym? isym)
+                (let-values ([(cm cg) (entity-cumulative-min-gas isym)]) (+ cm (exact-round (* 1.5 cg))))]
+               [else 0]))))
+  (define raw-dedup-geyser-pts-pre
+    (for/fold ([pts '()]) ([r (in-hash-values known-bldgs)]
+                           #:when (hash-has-key? GEYSER-BLDG-SYM-SET (tracked-enemy-bldg-canon-type r)))
+      (define gx (tracked-enemy-bldg-x r))
+      (define gy (tracked-enemy-bldg-y r))
+      (if (for/or ([p (in-list pts)]) (<= (dist2 gx gy (car p) (cdr p)) 6.25)) ; physics: 2.5t^2 geyser dedup
+          pts (cons (cons gx gy) pts))))
+  (define raw-tech-or-prod-cnt-pre
+    (+ (for/sum ([r (in-hash-values known-bldgs)])
+         (define ct (tracked-enemy-bldg-canon-type r))
+         (if (or (memq ct '(lair hive spawning-pool)) (non-primary-tech-bldg-sym? ct)
+                 (and (hash-has-key? PROD-FACILITY-SYM-SET ct) (not (memq ct '(hatchery)))))
+             1 0))
+       (for/sum ([isym (in-set implied-set)]
+                 #:when (and (not (set-member? seen-bldg-ct-pre isym)) (not (set-member? destroyed-tech isym))
+                             (or (memq isym '(lair hive spawning-pool)) (non-primary-tech-bldg-sym? isym)
+                                 (and (hash-has-key? PROD-FACILITY-SYM-SET isym) (not (memq isym '(hatchery)))))))
+         1)))
+  (define raw-t2-core-army-cnt-pre
+    (for/sum ([urec (in-hash-values known-units)])
+      (if (memq (tracked-enemy-unit-type urec)
+                '(hydralisk hydralisk-burrowed mutalisk colossus siege-tank siege-tank-sieged
+                  lurker lurker-mp lurker-burrowed lurker-mp-burrowed))
+          1 0)))
+  (define outer-3rd-pad-pts-pre
+    (append (for/list ([pd (in-list (opponent-world-model-pads owm))]
+                       #:when (not (memq (pad-belief-entry-label pd) '(enemy-main enemy-natural))))
+              (cons (pad-belief-entry-x pd) (pad-belief-entry-y pd)))
+            (for/list ([rp (in-list cur-ring-pads)]
+                       #:when (and (> (dist2 (vector-ref rp 0) (vector-ref rp 1) enemy-x enemy-y) 196.0) ; physics: > 14.0t^2 main
+                                   (> (dist2 (vector-ref rp 0) (vector-ref rp 1) enemy-nat-x enemy-nat-y) 196.0))) ; physics: > 14.0t^2 nat
+              (cons (vector-ref rp 0) (vector-ref rp 1)))))
+  (define (near-3rd-plus-pad? px py r2)
+    (and (> (dist2 px py enemy-x enemy-y) 196.0) ; physics: > 14.0t^2 outside enemy main
+         (> (dist2 px py enemy-nat-x enemy-nat-y) 196.0) ; physics: > 14.0t^2 outside enemy natural
+         (> (min (dist2 px py base-x base-y) (dist2 px py nat-x nat-y)) 400.0) ; physics: > 20.0t^2 not proxy at our base
+         (for/or ([op (in-list outer-3rd-pad-pts-pre)]) (<= (dist2 px py (car op) (cdr op)) r2))))
+  (define raw-3rd-base-evidence?
+    (or (for/or ([r (in-hash-values known-bldgs)])
+          (and (not (tracked-enemy-bldg-is-proxy? r))
+               (near-3rd-plus-pad? (tracked-enemy-bldg-x r) (tracked-enemy-bldg-y r) 144.0))) ; physics: <= 12.0t^2 3rd+ structure
+        (for/or ([b (in-list enemy-bldgs)] #:when (and (hash? b) (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+          (and (not (hash-ref b 'is-proxy? #f))
+               (near-3rd-plus-pad? (exact->inexact (hash-ref b 'x)) (exact->inexact (hash-ref b 'y)) 144.0))) ; physics: <= 12.0t^2
+        (for/or ([u (in-list enemy-units)] #:when (and (hash? u) (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))))
+          (and (memq (unit-type-sym u) '(drone scv probe queen creep-tumor creep-tumor-burrowed creep-tumor-queen))
+               (near-3rd-plus-pad? (exact->inexact (hash-ref u 'x)) (exact->inexact (hash-ref u 'y)) 121.0))) ; physics: <= 11.0t^2
+        (for/or ([ur (in-hash-values known-units)])
+          (and (or (hash-has-key? WORKER-SYM-SET (tracked-enemy-unit-type ur))
+                   (memq (tracked-enemy-unit-type ur) '(queen creep-tumor creep-tumor-burrowed creep-tumor-queen)))
+               (near-3rd-plus-pad? (tracked-enemy-unit-x ur) (tracked-enemy-unit-y ur) 100.0))))) ; physics: <= 10.0t^2
   (define pad-clear-pre-ht
     (let ([ht (hash-ref ring-st 'pad-clear-verified #f)])
       (if (hash? ht) ht (let ([m (make-hasheq)]) (hash-set! ring-st 'pad-clear-verified m) m))))
+  (define macro-evidence-forbids-ghost-1base?
+    (or (for/or ([r (in-hash-values known-bldgs)])
+          (and (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type r))
+               (not (tracked-enemy-bldg-is-proxy? r))
+               (> (dist2 (tracked-enemy-bldg-x r) (tracked-enemy-bldg-y r) enemy-x enemy-y) 196.0) ; physics: > 14.0t^2 outer pad
+               (zerg-macro-nat-th? r)))
+        (and (>= frame 6720) ; pro-data: > 1100 army+tech past 300.0s with non-zero T2/upgrade evidence
+             (or (> raw-known-tech-upg-w-val 0) (> raw-t2-core-army-cnt-pre 0))
+             (> (+ raw-known-combat-w-val raw-known-tech-upg-w-val) 1100))
+        (set-member? seen-bldg-ct-pre 'lair) (set-member? seen-bldg-ct-pre 'hive)
+        (set-member? implied-set 'lair) (set-member? implied-set 'hive)
+        (>= (length raw-dedup-geyser-pts-pre) 3) ; pro-data: >= 3 observed gases require >= 2 bases
+        (and (>= raw-tech-or-prod-cnt-pre 4) (>= raw-t2-core-army-cnt-pre 3)) ; pro-data: >= 4 tech/prod + >= 3 T2 core army
+        raw-3rd-base-evidence?))
+  (when (and macro-evidence-forbids-ghost-1base? (eq? (hash-ref ring-st 'ghost-nat-cancelled-1base? #f) #t))
+    (hash-set! ring-st 'ghost-nat-cancelled-1base? #f)
+    (hash-set! ring-st 'decayed-ghost-th-pts '())
+    (for ([pd (in-list (opponent-world-model-pads owm))]
+          #:when (memq (pad-belief-entry-label pd) (hash-ref ring-st 'ghost-decayed-pad-labels '())))
+      (set-pad-belief-entry-state! pd 'unscouted)
+      (set-pad-belief-entry-last-cleared-frame! pd -9999) ; physics: reset unverified synthetic ghost clear
+      (hash-set! pad-clear-pre-ht (pad-belief-entry-label pd) #f))
+    (hash-set! ring-st 'ghost-decayed-pad-labels '()))
   (for ([kv (in-list (hash->list known-bldgs))])
     (define tag (car kv))
     (define rec (cdr kv))
     (define tx (tracked-enemy-bldg-x rec))
     (define ty (tracked-enemy-bldg-y rec))
-    (when (and (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type rec))
+    (when (and (not macro-evidence-forbids-ghost-1base?)
+               (hash-has-key? TOWNHALL-SYM-SET (tracked-enemy-bldg-canon-type rec))
                (not (tracked-enemy-bldg-is-proxy? rec))
+               (not (zerg-macro-nat-th? rec))
                (> (dist2 tx ty enemy-x enemy-y) 196.0) ; physics: > 14.0t^2 outer/natural pad
                (not (set-member? live-seen-bldg-tags-now tag))
                (< (tracked-enemy-bldg-build-progress rec) 0.99) ; physics: < 0.99 never seen complete
@@ -2546,7 +2660,9 @@
         (set-pad-belief-entry-state! pd 'confirmed-empty)
         (set-pad-belief-entry-base-tag! pd #f)
         (set-pad-belief-entry-last-cleared-frame! pd frame)
-        (hash-set! pad-clear-pre-ht (pad-belief-entry-label pd) #t))
+        (hash-set! pad-clear-pre-ht (pad-belief-entry-label pd) #t)
+        (hash-set! ring-st 'ghost-decayed-pad-labels
+                   (cons (pad-belief-entry-label pd) (hash-ref ring-st 'ghost-decayed-pad-labels '()))))
       (for ([rp (in-list cur-ring-pads)]
             #:when (<= (dist2 tx ty (vector-ref rp 0) (vector-ref rp 1)) 100.0)) ; physics: 10.0t^2 ring pad match
         (vector-set! rp 3 #f))))
@@ -2690,7 +2806,10 @@
          (set-pad-belief-entry-state! pd 'confirmed-empty)
          (set-pad-belief-entry-base-tag! pd #f)
          (set-pad-belief-entry-last-cleared-frame! pd frame)
-         (hash-set! pad-clear-verified-ht plabel verified?))]))
+         (hash-set! pad-clear-verified-ht plabel verified?)
+         (when verified?
+           (hash-set! ring-st 'ghost-decayed-pad-labels
+                      (remq plabel (hash-ref ring-st 'ghost-decayed-pad-labels '())))))]))
 
   ;; L86 Track 1 + L96B: Update full expansion-ring pad vision & canonical enemy TownHall presence
   (define visible-enemy-th-pts
@@ -2789,9 +2908,11 @@
             th-bldgs))
   (define uncompleted-outer-th-blocks-b3?
     (and (not any-outer-th-completed?)
+         (not macro-evidence-forbids-ghost-1base?)
          (pair? outer-th-recs)
          (for/and ([th (in-list outer-th-recs)])
-           (and (< (tracked-enemy-bldg-build-progress th) 0.99) ; physics: < 0.99 never observed complete
+           (and (not (zerg-macro-nat-th? th))
+                (< (tracked-enemy-bldg-build-progress th) 0.99) ; physics: < 0.99 never observed complete
                 (>= frame (+ (tracked-enemy-bldg-ready-frame th) 672)) ; physics: >= 30.0s overdue completion confirmation
                 (natural-pad-devoid-of-enemy-infra? (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th))
                 (or (outer-th-onebase-flood-signal? th) (>= raw-obs-prod-cnt 3)))))) ; pro-data: >= 3 facilities on unconfirmed Nat
@@ -3145,10 +3266,50 @@
   ;;   `home-tech-cnt == 0` AND `home-prod-cnt <= 1` (catches Proxy Stargate @ 2:15 while
   ;;   normal 2-Gate 2-Gas PvP macro openings NEVER false-fire!).
   ;; - Zerg/Unknown: `>= 2:00` (`2688f`).
+  (define nat-pad-confirmed-empty-since-115s?
+    (and nat-pad
+         (eq? (pad-belief-entry-state nat-pad) 'confirmed-empty)
+         (>= (pad-belief-entry-last-cleared-frame nat-pad) 2576) ; pro-data: >= 115.0s (2576f) post-FE empty Natural check
+         (hash-ref pad-clear-verified-ht (pad-belief-entry-label nat-pad) #f)))
+  (define enemy-rush-army-on-our-half-val
+    (+ (for/sum ([urec (in-hash-values known-units)])
+         (define ut (tracked-enemy-unit-type urec))
+         (define ux (tracked-enemy-unit-x urec))
+         (define uy (tracked-enemy-unit-y urec))
+         (if (and (not (hash-has-key? WORKER-SYM-SET ut)) (not (hash-has-key? NONCOMBAT-UNIT-SET ut))
+                  (not (free-summon-unit-sym? ut))
+                  (<= (- frame (tracked-enemy-unit-last-seen-frame urec)) 1008) ; physics: <= 45.0s (1008f) recent presence
+                  (< (min (dist2 ux uy base-x base-y) (dist2 ux uy nat-x nat-y))
+                     (min (dist2 ux uy enemy-x enemy-y) (dist2 ux uy enemy-nat-x enemy-nat-y))))
+             (+ (tracked-enemy-unit-min-cost urec) (exact-round (* 1.5 (tracked-enemy-unit-gas-cost urec)))) ; physics: 1.0*M+1.5*G
+             0))
+       (for/sum ([u (in-list enemy-units)] #:when (hash? u))
+         (define tag (hash-ref u 'id 0))
+         (define ut (sc2-canonical-unit-sym (unit-type-sym u)))
+         (define ux (exact->inexact (hash-ref u 'x enemy-x)))
+         (define uy (exact->inexact (hash-ref u 'y enemy-y)))
+         (if (and (or (not (exact-integer? tag)) (<= tag 0))
+                  (not (hash-has-key? WORKER-SYM-SET ut)) (not (hash-has-key? NONCOMBAT-UNIT-SET ut))
+                  (not (free-summon-unit-sym? ut))
+                  (< (min (dist2 ux uy base-x base-y) (dist2 ux uy nat-x nat-y))
+                     (min (dist2 ux uy enemy-x enemy-y) (dist2 ux uy enemy-nat-x enemy-nat-y))))
+             (let-values ([(um ug) (entity-cumulative-min-gas ut)]) (+ um (exact-round (* 1.5 ug)))) ; physics: 1.0*M+1.5*G
+             0))))
+  (define has-live-scout-or-pad-context?
+    (or (pair? cur-ring-pads) (pair? ally-units) (pair? ally-bldgs)
+        (real? (hash-ref obs 'our-workers #f)) (real? (hash-ref obs 'our-bases #f))))
+  (define unscouted-1base-clamp-forbidden-past-4m?
+    (and (= confirmed-bases 1)
+         (> frame 5376) ; pro-data: > 240.0s (5376f = 4:00) unscouted Natural 1-base clamp expiry
+         has-live-scout-or-pad-context?
+         (not nat-pad-confirmed-empty-since-115s?)
+         (< enemy-rush-army-on-our-half-val 450))) ; pro-data: < 450 enemy combat value on our map half
   (define enemy-1base-double-gas?
     (and (<= confirmed-bases 1)
          (>= confirmed-geyser-cnt 2)
          (<= frame 6384)
+         (or (not unscouted-1base-clamp-forbidden-past-4m?)
+             (and scouted-enemy-main? (= home-tech-cnt 0))) ; pro-data: preserve missing-main-tech proxy alert
          (cond
            [(eq? erace 'Terran) (>= frame 3248)]
            [(eq? erace 'Protoss)
@@ -3187,6 +3348,7 @@
             1 0))))
   (define prod-surge-blocks-expand?
     (and (>= prod-bldg-cnt (* 3 confirmed-bases))
+         (not unscouted-1base-clamp-forbidden-past-4m?)
          (or (< frame 8064) ; pro-data: pre-6:00 1/2-base production surge window
              (< stale-ring-pads-now 3))))
   ;; Do NOT collapse `eff-bases` or trigger `0.85` all-in unseen weight purely from unverified
@@ -3209,10 +3371,12 @@
     (and (= confirmed-bases 1)
          (>= confirmed-geyser-cnt 2)
          (>= frame 3584) ; pro-data: 1-base 2-gas cutoff 2:40 (3584f)
+         (not unscouted-1base-clamp-forbidden-past-4m?)
          (or (<= frame 6384) ; pro-data: 4:45 (6384f) upper cap when enemy expansion pads are stale/unscouted
              (not enemy-exp-pads-unscouted-or-stale?))))
   (define ghost-nat-1base-latched?
     (and (= confirmed-bases 1)
+         (not macro-evidence-forbids-ghost-1base?)
          (eq? (hash-ref ring-st 'ghost-nat-cancelled-1base? #f) #t)))
   (define stopped-expanding?
     (or early-worker-rush-active?
@@ -4411,7 +4575,10 @@
     (case prev-latched-kind
       [(early-pool) (or (>= confirmed-bases 3) early-pool-cleared-peaceful?)]
       [(proxy-bldg) (and (>= confirmed-bases 2) (>= home-prod-cnt 1) (not proxy-bldg-remembered?))]
-      [(missing-main-prod one-base-double-gas) (and (>= confirmed-bases 2) (>= home-prod-cnt 1))]
+      [(missing-main-prod) (and (>= confirmed-bases 2) (>= home-prod-cnt 1))]
+      [(one-base-double-gas)
+       (or (and (>= confirmed-bases 2) (>= home-prod-cnt 1))
+           (and unscouted-1base-clamp-forbidden-past-4m? (> home-tech-cnt 0)))] ; pro-data: release in-base 2-gas latch past 4:00 on unscouted Nat
       [else #f]))
   (define-values (latched-kind latched-floor latched-frame)
     (cond

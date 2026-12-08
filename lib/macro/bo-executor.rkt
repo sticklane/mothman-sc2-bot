@@ -647,7 +647,8 @@
 
   (define worker-rush?
     (or (and ts (threat-summary-worker-rush? ts))
-        (and sum (opponent-world-summary-early-worker-rush-active? sum))))
+        (and sum (opponent-world-summary-early-worker-rush-active? sum))
+        (and (hash? anchors) (eq? (hash-ref anchors 'worker-rush-latched? #f) #t))))
   (define conf-enemy-bases
     (max 1
          (owm-control-signals-confirmed-bases sig)
@@ -878,11 +879,21 @@
     [else
      (> (count-equivalent-structures tot 'spawning-pool) 0)]))
 
+(define BO-WR-POSTURE-LATCH-MAX-TRIG-FR 2464) ; pro-data: <= 110.0s (2464f) early worker-rush trigger window
+(define BO-WR-POSTURE-LATCH-HOLD-FRAMES  336) ; pro-data: >= 15.0s (336f) defend-worker-rush anti-flicker hold
+(define BO-ST-WR-LATCH-UNTIL-HT (make-weak-hasheq))
+
 (define (resolve-cheese-followup-pb cheese-pb race enemy-race)
   (define cm (and (bo-playbook? cheese-pb) (bo-playbook-cheese-meta cheese-pb)))
   (define fu-id (and cm (bo-cheese-meta-followup-build-id cm)))
-  (or (and fu-id (lookup-playbook-by-id fu-id))
-      (lookup-default-playbook race enemy-race)))
+  (define static-fu (and fu-id (lookup-playbook-by-id fu-id)))
+  (define match-def (lookup-default-playbook race enemy-race))
+  (define known-er? (and (memq enemy-race '(Zerg Terran Protoss)) #t))
+  (if (and static-fu
+           (or (not known-er?)
+               (eq? (bo-playbook-matchup static-fu) (bo-playbook-matchup match-def))))
+      static-fu
+      match-def))
 
 ;; Returns `(values status proxy-xy)` where `status` is `'ready | 'wait-warping | 'fallback-home`
 ;; for Protoss Pylon-powered structures with `#:placement 'proxy`:
@@ -956,7 +967,7 @@
        [else
         (values 'ready proxy-xy)])]))
 
-(define (run-bo-executor! st ledger input world scouts)
+(define (run-bo-executor! st ledger input world raw-scouts)
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
   (define frame (macro-step-input-frame input))
@@ -965,6 +976,19 @@
   (define owm (macro-step-input-owm input))
   (define sum (resolve-owm-summary owm))
   (define sig (owm-build-control-signals owm))
+  (define prev-wr-until (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1))
+  (when (and (> prev-wr-until 0) (< frame (- prev-wr-until BO-WR-POSTURE-LATCH-HOLD-FRAMES)))
+    (hash-remove! BO-ST-WR-LATCH-UNTIL-HT st))
+  (when (and (<= frame BO-WR-POSTURE-LATCH-MAX-TRIG-FR)
+             (bo-scout-signals-enemy-worker-rush? raw-scouts))
+    (hash-set! BO-ST-WR-LATCH-UNTIL-HT st
+               (max (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1)
+                    (+ frame BO-WR-POSTURE-LATCH-HOLD-FRAMES))))
+  (define scouts
+    (if (and (not (bo-scout-signals-enemy-worker-rush? raw-scouts))
+             (<= frame (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1)))
+        (struct-copy bo-scout-signals raw-scouts [enemy-worker-rush? #t])
+        raw-scouts))
 
   ;; 1. Initialize per-match playbook + Law E immediate cheese-override release & deflection graduation
   (define cur-active-pb (macro-engine-state-active-playbook st))
@@ -1012,6 +1036,15 @@
        cur-active-pb]
       [(bo-playbook? ovr-pb)
        ovr-pb]
+      [(and (bo-playbook? cur-active-pb)
+            (not (bo-cheese-meta? (bo-playbook-cheese-meta cur-active-pb)))
+            (memq (macro-engine-state-bo-branched-reason st)
+                  '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend))
+            (memq enemy-race '(Zerg Terran Protoss))
+            (let ([def-pb (lookup-default-playbook race enemy-race)])
+              (not (eq? (bo-playbook-matchup cur-active-pb) (bo-playbook-matchup def-pb)))))
+       (set-macro-engine-state-bo-handoff-active?! st #f)
+       (lookup-default-playbook race enemy-race)]
       [(bo-playbook? cur-active-pb)
        cur-active-pb]
       [else
@@ -1237,7 +1270,17 @@
             (not (bo-scout-signals-enemy-cannon-rush? scouts)))
        (struct-copy bo-scout-signals scouts [enemy-1base-allin? #f])]
       [else scouts]))
-  (define raw-front (evaluate-bo-step-front init-pb world-for-front scouts-for-front))
+  (define raw-front0 (evaluate-bo-step-front init-pb world-for-front scouts-for-front))
+  (define raw-front
+    (if (and (eq? (bo-front-result-branched-reason raw-front0) 'cheese-fallback-followup)
+             (memq enemy-race '(Zerg Terran Protoss))
+             (bo-playbook? std-macro-pb)
+             (not (eq? (bo-playbook-matchup (bo-front-result-active-playbook raw-front0))
+                       (bo-playbook-matchup std-macro-pb))))
+        (struct-copy bo-front-result
+                     (evaluate-bo-step-front std-macro-pb world-for-front scouts-for-front)
+                     [branched-reason 'cheese-fallback-followup])
+        raw-front0))
   (define next-pb (bo-front-result-active-playbook raw-front))
   (define prev-pb-id (and (bo-playbook? cur-active-pb) (bo-playbook-id cur-active-pb)))
   (define switched-pb?
@@ -1352,6 +1395,29 @@
          (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
   (define enemy-nat-pro-sec-bo
     (/ (exact->inexact (pro-natural-frame enemy-race race)) SC2-FASTER-FPS))
+  (define enemy-nat-pad-verified-empty?
+    (cond
+      [(opponent-world-model? owm)
+       (define pads (opponent-world-model-pads owm))
+       (define nat-pro-fr (pro-natural-frame enemy-race race))
+       (define pad
+         (or (findf (lambda (p) (eq? (pad-belief-entry-label p) 'enemy-natural)) pads)
+             (and (>= (length pads) 2) (second pads))))
+       (and pad
+            (eq? (pad-belief-entry-state pad) 'confirmed-empty)
+            (>= (pad-belief-entry-last-cleared-frame pad) nat-pro-fr)
+            (<= (- frame (pad-belief-entry-last-cleared-frame pad)) BO-PAD-CLEAR-FRESH-FRAMES))]
+      [(opponent-world-summary? owm)
+       (and (opponent-world-summary-stopped-expanding? owm)
+            (not (opponent-world-summary-unscouted-expansion-ambiguity? owm)))]
+      [else #f]))
+  (define b3-hold-max-sec
+    (if (and (eq? race 'Terran)
+             (not enemy-nat-pad-verified-empty?)
+             (not under-home-pressure?)
+             (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)))
+        270.0 ; pro-data: >= 270.0s (4:30) releases Terran 3rd CC when enemy Natural is merely unscouted
+        390.0)) ; pro-data: >= 390.0s (6:30) safety timer unlocks 3rd base vs verified 1-base / PvP
   (define unscouted-pvp-b3-hold?
     (and (not (eq? race 'Zerg)) ; pro-data: P/T hold 3rd Nexus/CC vs 1-base opponent; Zerg 3rd Hatch gated in WE governor
          (<= scouted-eb-bo 1) ; physics: <= 1 scouted enemy base
@@ -1362,7 +1428,7 @@
                       (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
                       (bo-scout-signals-enemy-1base-double-gas? scouts))))
          (< standing-combat-sup 28.0) ; pro-data: >= 28 army supply before 3rd Nexus/CC vs 1-base opponent
-         (< sec 390.0))) ; pro-data: >= 390.0s (6:30) safety timer unlocks 3rd base
+         (< sec b3-hold-max-sec)))
   (define BO-HANDOFF-SYNTH-BACKBONE-SYMS
     '(engineering-bay factory starport
       roach-warren baneling-nest evolution-chamber lair
@@ -1405,8 +1471,24 @@
                                     (append synth-backbone-chain
                                             (bo-handoff-spec-tech-chain raw-ho)))])
           raw-ho)))
+  (define hold-premature-tvp-ghost-academy?
+    (and (eq? race 'Terran)
+         (eq? enemy-race 'Protoss)
+         (or (< (bo-eval-world-total-bases world) 3) ; pro-data: >= 3 bases before unprompted TvP GhostAcademy
+             (< (count-equivalent-structures (bo-eval-world-total-buildings world) 'barracks) 5)) ; pro-data: >= 5 Barracks Bio backbone first
+         (= (+ (ebldg-grad 'templar-archive) (ebldg-grad 'dark-shrine)
+               (eunit-grad 'high-templar) (eunit-grad 'archon) (eunit-grad 'dark-templar))
+            0))) ; physics: 0 observed enemy Templar / Archon / DarkTemplar tech
+  (define gated-handoff-spec
+    (if (and hold-premature-tvp-ghost-academy?
+             (bo-handoff-spec? base-handoff-spec)
+             (memq 'ghost-academy (bo-handoff-spec-tech-chain base-handoff-spec)))
+        (struct-copy bo-handoff-spec base-handoff-spec
+                     [tech-chain (filter (lambda (s) (not (eq? s 'ghost-academy)))
+                                         (bo-handoff-spec-tech-chain base-handoff-spec))])
+        base-handoff-spec))
   (define eff-handoff-spec
-    (let ([raw-ho base-handoff-spec])
+    (let ([raw-ho gated-handoff-spec])
       (if (not unscouted-pvp-b3-hold?)
           raw-ho
           (let ([cap-b (max 2 (bo-eval-world-total-bases world))])
@@ -1420,9 +1502,9 @@
                                    (bo-handoff-spec-tech-chain raw-ho)
                                    (bo-handoff-spec-upgrade-chain raw-ho)
                                    eff-wc
-                                   (max orig-rs 390.0) ; pro-data: 390.0s unscouted PvP B*=3 release
+                                   (max orig-rs b3-hold-max-sec)
                                    (if orig-mb (min orig-mb cap-b) cap-b)))
-                (bo-handoff-spec #t (hasheq) synth-backbone-chain '() #f 390.0 cap-b)))))) ; pro-data: 390.0s PvP B*=3 hold
+                (bo-handoff-spec #t (hasheq) synth-backbone-chain '() #f b3-hold-max-sec cap-b))))))
 
   (define front
     (bo-front-result
@@ -1756,6 +1838,14 @@
               (and contested-base-breach?
                    (not (breach-essential-sym? raw-sym)))
               (and (memq eff-forced-posture '(defend-worker-rush defend-rush))
+                   (not (and (eq? race 'Terran)
+                             (eq? (bo-step-kind step) 'expand)
+                             (eq? (bo-step-directives-placement dirs) 'in-main-safe)
+                             (>= sec 270.0) ; pro-data: >= 270.0s safe in-main 3rd CC unlock when enemy Natural is unscouted
+                             (not active-base-breach?)
+                             (not under-home-pressure?)
+                             (not enemy-nat-pad-verified-empty?)
+                             (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))))
                    (or (not reactive-defense-pb?)
                        (and active-base-breach?
                             (memq raw-sym '(orbital-command command-center nexus hatchery lair))))

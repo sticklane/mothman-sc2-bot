@@ -62,6 +62,13 @@
 (define WE-TIMING-SPLASH-MIN-VAL      350.0)  ; physics: >= 350 T2/T3 splash/immortal value (Immortal/Colossus/Archon/Tanks)
 (define WE-ZERG-TIMING-WORKER-FLOOR   46)     ; pro-data: 46-Drone lower band under heavy 2-base/+2 timing hold
 (define WE-ZERG-TIMING-WORKER-CAP     52)     ; pro-data: <= 52-Drone upper cap until >= 0.85x safety parity
+(define WE-PT-RAMP-WORKER-CAP         66)     ; pro-data: 66w 3-base mineral+gas saturation ceiling for disjoint P/T ramp
+(define WE-MASS-PRIM-PROD-EARLY-SEC   390.0)  ; pro-data: <= 6:30 (390s) horizon where >= 4 Rax/Gateways marks mass flood
+(define WE-MASS-PRIM-PROD-EARLY-MIN   4)      ; pro-data: >= 4 primary production facilities by 390s triggers timing brake
+(define WE-MASS-PRIM-PROD-MID-SEC     480.0)  ; pro-data: <= 8:00 (480s) horizon where >= 6 Rax/Gateways marks mass flood
+(define WE-MASS-PRIM-PROD-MID-MIN     6)      ; pro-data: >= 6 primary production facilities by 480s triggers timing brake
+(define WE-DEFICIT-SURGE-ARMY-RATIO   1.65)   ; physics: >= 1.65x enemy-to-ally combat value ratio triggers timing brake
+(define WE-DEFICIT-SURGE-MIN-ARMY-VAL 1100.0) ; physics: >= 1100 believed enemy army value confirms real timing push
 (define WE-CAP-AIR-TURTLE-COUNT       2.0)    ; physics: >= 2 capital ships (BC/Carrier/Tempest/BL) marks capital-air fleet
 (define WE-CAP-AIR-SHARE-THRESH       0.42)   ; governor-param: >= 0.42 enemy air value share marks air-dominant opponent
 (define WE-PASSIVE-TURTLE-THREAT-MAX  0.25)   ; governor-param: < 0.25 imminent home threat confirms passive turtle map
@@ -915,8 +922,50 @@
          (or (>= enemy-upg-adv 1)
              (>= enemy-upg-score 2) ; pro-data: >= +2 enemy combat upgrades marks midgame power spike
              (>= enemy-t23-splash-val WE-TIMING-SPLASH-MIN-VAL))))
+  (define enemy-explicit-prim-prod
+    (+ (enemy-bldg-cnt-we 'barracks)
+       (enemy-bldg-cnt-we 'barracks-flying)
+       (enemy-bldg-cnt-we 'gateway)
+       (enemy-bldg-cnt-we 'warp-gate)))
+  (define enemy-owm-prod-cnt
+    (max (owm-control-signals-production-facility-count sig)
+         (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  (define enemy-prim-prod
+    (cond
+      [(> enemy-explicit-prim-prod 0) enemy-explicit-prim-prod]
+      [(memq enemy-race '(Terran Protoss))
+       (max 0 (- enemy-owm-prod-cnt
+                 (+ (enemy-bldg-cnt-we 'factory)
+                    (enemy-bldg-cnt-we 'factory-flying)
+                    (enemy-bldg-cnt-we 'starport)
+                    (enemy-bldg-cnt-we 'starport-flying)
+                    (enemy-bldg-cnt-we 'robotics-facility)
+                    (enemy-bldg-cnt-we 'stargate))))]
+      [else 0]))
+  (define enemy-mass-prim-prod-surge?
+    (and owm-present?
+         (not cap-air-turtle-regime?)
+         (<= enemy-est-bases 3) ; pro-data: <= 3 enemy bases marks genuine timing window (4+ bases is macro)
+         (or (< workers 60) timing-home-breach?) ; pro-data: >= 60 unbreached workers never down-clamps W* to 46..52
+         (or (< frame 9184) ; pro-data: < 6:50 (9184f) early/mid flood brake window before 7:00 3-4b macro Drone recovery
+             (and timing-home-breach? (< r-bases 3))) ; physics: active breach on <3 own bases extends hold
+         (or (and (<= sec WE-MASS-PRIM-PROD-EARLY-SEC) (>= enemy-prim-prod WE-MASS-PRIM-PROD-EARLY-MIN))
+             (and (<= sec WE-MASS-PRIM-PROD-MID-SEC) (>= enemy-prim-prod WE-MASS-PRIM-PROD-MID-MIN))
+             (and (<= enemy-est-bases 2) (>= enemy-prim-prod 8))))) ; pro-data: >= 8 Rax/Gateways on <=2b
+  (define enemy-army-deficit-surge?
+    (and owm-present?
+         (not cap-air-turtle-regime?)
+         (<= enemy-est-bases 3) ; pro-data: <= 3 enemy bases marks genuine timing window (4+ bases is macro)
+         (or (< workers 60) timing-home-breach?) ; pro-data: >= 60 unbreached workers never down-clamps W* to 46..52
+         (or (< frame 9184) ; pro-data: < 6:50 (9184f) early/mid timing window (past 6:50 macro requires 3-4b saturation)
+             (and timing-home-breach? (< r-bases 3))) ; physics: active breach on <3 own bases extends hold
+         (>= bel-enemy-val-raw WE-DEFICIT-SURGE-MIN-ARMY-VAL)
+         (>= bel-enemy-val-raw (* WE-DEFICIT-SURGE-ARMY-RATIO ally-val-est))))
+  (define mass-prod-or-deficit-timing-surge?
+    (or enemy-mass-prim-prod-surge? enemy-army-deficit-surge?))
   (define w-timing-regime
     (cond
+      [mass-prod-or-deficit-timing-surge? 1.0]
       [(and stalled-2base-timing? army-upg-density-surge?) 1.0]
       [army-upg-density-surge?
        (clamp-fl (+ 0.72 ; governor-param: base timing weight on >= 2200 army + upgrade/splash surge
@@ -929,11 +978,13 @@
                  0.0 1.0)]
       [else 0.0]))
   (define eff-fog-army-weight
-    (if (> w-timing-regime 0.0)
-        (+ WE-TIMING-FOG-ARMY-WEIGHT-LO
-           (* (- WE-TIMING-FOG-ARMY-WEIGHT-HI WE-TIMING-FOG-ARMY-WEIGHT-LO)
-              w-timing-regime))
-        WE-PASSIVE-FOG-ARMY-WEIGHT))
+    (cond
+      [mass-prod-or-deficit-timing-surge? 1.0] ; physics: 100% fog-army weight under confirmed mass-prod or >=1.65x deficit
+      [(> w-timing-regime 0.0)
+       (+ WE-TIMING-FOG-ARMY-WEIGHT-LO
+          (* (- WE-TIMING-FOG-ARMY-WEIGHT-HI WE-TIMING-FOG-ARMY-WEIGHT-LO)
+             w-timing-regime))]
+      [else WE-PASSIVE-FOG-ARMY-WEIGHT]))
 
   (define enemy-active-pressure?
     (or under-attack? (> proxy-p 0.0) enemy-stopped-exp? (>= owm-raider-val 450.0))) ; physics: >= 450 raider pack = active pressure
@@ -944,10 +995,14 @@
          (if enemy-stopped-exp? 0.95 0.0) ; pro-data: stopped-expanding opponent funnels resources to army
          (* 0.94 w-timing-regime) ; pro-data: sharp 2-base / +2 timing marches across map with high certainty
          sat-ramp))
+  (define s-prim-prod-cap
+    (if enemy-mass-prim-prod-surge?
+        (* 4.5 (exact->inexact enemy-prim-prod)) ; physics: ~4.5 active combat supply output per mass Rax/Gateway wave
+        0.0))
   (define s-enemy-eff
     (if enemy-active-pressure?
-        (max vis-near-sup imm-enemy-sup (* (max WE-ACTIVE-ARMY-WEIGHT eff-fog-army-weight) bel-enemy-sup))
-        (max vis-near-sup imm-enemy-sup (* eff-fog-army-weight bel-enemy-sup))))
+        (max vis-near-sup imm-enemy-sup s-prim-prod-cap (* (max WE-ACTIVE-ARMY-WEIGHT eff-fog-army-weight) bel-enemy-sup))
+        (max vis-near-sup imm-enemy-sup s-prim-prod-cap (* eff-fog-army-weight bel-enemy-sup))))
   (define s-safe (* WE-SAFETY-PARITY-FACTOR s-enemy-eff p-arrival))
   (define s-safe-val (* 75.0 s-safe)) ; physics: 75 resource value per safety-floor supply unit
 
@@ -1636,14 +1691,20 @@
   (define pt-safe-townhall-ramp?
     (and (memq race '(Terran Protoss))
          (>= r-bases 2) ; pro-data: >= 2 bases P/T disjoint TownHall throughput saturates continuously
+         (< workers WE-PT-RAMP-WORKER-CAP)
+         (>= ally-army-sup (* 0.75 s-safe)) ; governor-param: >= 0.75x safety parity prevents Probe/SCV over-replacement
          (or (>= sec 365.0) (not timing-hold-active?)) ; pro-data: >= 6:05 overrides timing-hold stall while preserving 6:00 push
          (not enemy-within-24t-of-th?)
          (not (memq posture '(defend-worker-rush cheese-commit)))))
   (define pro-w0
     (cond
       [(memq posture '(defend-worker-rush defend-rush cheese-commit))
-       (pro-target-workers-at race enemy-race frame
-                              #:scenario-weights (and (pair? scen-weights) scen-weights))]
+       (define rush-w
+         (pro-target-workers-at race enemy-race frame
+                                #:scenario-weights (and (pair? scen-weights) scen-weights)))
+       (if (and (eq? race 'Zerg) timing-hold-active? (eq? posture 'defend-rush) (< sec 420.0)) ; pro-data: < 7:00 early rush brake
+           (min (exact->inexact WE-ZERG-TIMING-WORKER-CAP) rush-w)
+           rush-w)]
       [(and timing-hold-active? (not pt-safe-townhall-ramp?))
        (define mu-key (pro-matchup-key race enemy-race))
        (define tb-band (pro-scenario-metric-band-at mu-key 'two-base-timing 'workers sec))
@@ -1758,7 +1819,10 @@
                                    0)))]
                [curve-paced-fl
                 (cond
-                  [(>= sec 510.0) raw-fl] ; pro-data: >= 8:30 saturates all active bases up to race_macro_cap
+                  [(and (>= sec 510.0) ; pro-data: >= 8:30 saturates all active bases up to race_macro_cap when covered
+                        (or (eq? race 'Zerg)
+                            (and (not timing-hold-active?) (>= ally-army-sup (* 0.75 s-safe)))))
+                   raw-fl]
                   [pt-safe-townhall-ramp?
                    (min raw-fl
                         (max base-pro-ceil
@@ -1772,11 +1836,16 @@
                    (min raw-fl (max (if (>= ready-safe-bases 2) 40 22) base-pro-ceil))] ; pro-data: >= 40w P/T floor on 2+ bases past 5:00
                   [else
                    (min raw-fl (max (if (>= ready-safe-bases 2) 34 19) base-pro-ceil))])]) ; pro-data: >= 34w 2+-base floor preserves ZvZ Roach curve
-          (if (and (eq? race 'Zerg)
-                   timing-hold-active?
-                   (not (eq? posture 'defend-rush)))
-              (min WE-ZERG-TIMING-WORKER-CAP curve-paced-fl)
-              curve-paced-fl))
+          (cond
+            [(and (eq? race 'Zerg)
+                  timing-hold-active?
+                  (or (not (eq? posture 'defend-rush))
+                      (< sec 420.0)
+                      timing-home-breach?)) ; pro-data: >= 7:00 unbreached Zerg defend-rush unlocks 3-4b Drone recovery
+             (min WE-ZERG-TIMING-WORKER-CAP curve-paced-fl)]
+            [(and (memq race '(Terran Protoss)) (< ally-army-sup (* 0.75 s-safe)))
+             (min (sub1 WE-PT-RAMP-WORKER-CAP) curve-paced-fl)] ; pro-data: < 66w ceiling when P/T army < 0.75 * s_safe
+            [else curve-paced-fl]))
         0))
   (define eff-pro-ceil
     (max midgame-base-sat-floor
@@ -1843,7 +1912,9 @@
        (max 0.68 raw-goal-larva-frac)] ; governor-param: >= 0.68 Drone Larva share replaces lost workers when safe
       [(and post-pressure-catchup? (< workers 32)) ; pro-data: < 32w post-cheese catch-up prioritizes steady Drone recovery
        (max 0.65 raw-goal-larva-frac)] ; governor-param: >= 0.65 Drone Larva recovery floor when home is safe
-      [(and (eq? posture 'defend-rush) (>= active-mining-bases 3) (< workers 44)) ; pro-data: < 44w on 3+ bases under defend-rush prevents Drone collapse
+      [(and (eq? posture 'defend-rush)
+            (>= active-mining-bases 3)
+            (< workers (if (>= sec 420.0) 58 44))) ; pro-data: <44w (<7m) / <58w (>=7m) on 3+ bases prevents Drone collapse
        (max 0.35 raw-goal-larva-frac)] ; governor-param: >= 0.35 Larva Drone share on under-saturated 3+ bases
       [zerg-gas-bank-flush-due?
        (cond
@@ -1909,6 +1980,13 @@
        (if (= (count-equivalent-structures tot 'barracks-techlab) 0)
            250 ; physics: 150M 2nd Barracks + 100M SCV headroom when Reactor-locked
            200)] ; physics: 100M Stimpack/Shield + 100M SCV headroom
+      [(and (>= t-bases 2) ; pro-data: fund Immortal #1-#2 on idle Robo with >=250G gas float before 3rd+ Nexus siphons 400M
+            (eq? race 'Protoss)
+            (> (count-equivalent-structures rdy 'robotics-facility) 0)
+            (> (ledger-open-slot-count ledger 'robotics-facility) 0)
+            (< (count-equivalent-units units 'immortal) 2) ; pro-data: first 2 Immortals anchor 2-base/3-base ground core
+            (>= (resource-ledger-avail-gas ledger) 250)) ; physics: >= 250G surplus gas float while Robo sits idle
+       275] ; physics: 275M Immortal mineral headroom on idle Robotics Facility
       [(and (= t-bases 3) ; pro-data: hold 4th Nexus until Splash #1 starts; never block 5th+ base
             (>= bel-enemy-val-raw 1200.0) ; physics: active midgame enemy army requires Splash #1 before 4th base
             (eq? race 'Protoss)

@@ -470,7 +470,9 @@
     "/tmp/prod_replays_w37"
     "/tmp/prod_replays_w38"
     "/tmp/prod_replays_w39"
-    "/tmp/prod_replays_w40"))
+    "/tmp/prod_replays_w40"
+    "/tmp/prod_replays_w41"
+    "/tmp/prod_replays_w42"))
 
 (define (replay-content-fingerprint path)
   (with-handlers ([exn:fail? (lambda (_) #f)])
@@ -1956,6 +1958,24 @@
                 #:nat-delay-sec nd
                 #:early-aggro-signal agg)))
             (set! ancs (cons (vector xf (list-ref cfg 4) (list-ref cfg 5) (list-ref cfg 6)) ancs))))
+        ;; Zerg 6m..8m Roach-Hydra + Lair macro expansion anchors (#5184704 anti-1b-collapse)
+        (for* ([our-r (in-list '(Protoss Terran Zerg))]
+               [sec   (in-list '(360.0 440.0 520.0))]
+               [cb    (in-list '(1.0 2.0))])
+          (define xf-z
+            (owm-obs-features->flvector
+             (make-owm-obs-features
+              #:our-race our-r #:enemy-race 'Zerg
+              #:elapsed-sec sec #:our-workers 48.0 #:our-bases 2.0
+              #:our-army-val-weighted 1400.0
+              #:confirmed-enemy-bases cb #:recent-confirmed-empty-pads 0.0
+              #:stale-unscouted-pads (- 5.0 cb) #:confirmed-enemy-gases 1.0
+              #:seen-zerg-foundation-bldgs 5.0 #:seen-primary-prod 1.0
+              #:seen-tech-prod 2.0 #:seen-tech-tier 0.5 #:seen-enemy-upgrades 2.0
+              #:visible-enemy-army-val-weighted 1600.0 #:fog-retained-army-val-weighted 1800.0
+              #:dt-since-enemy-main-or-nat-seen 275.0 #:dt-since-enemy-combat-seen 5.0
+              #:nat-delay-sec 0.0 #:early-aggro-signal 0.0)))
+          (set! ancs (cons (vector xf-z 56.0 3.25 4.2) ancs)))
         (list->vector ancs)))
     (define n-flood-ancs (vector-length flood-1b-anchors))
 
@@ -2023,6 +2043,7 @@
                  1.25]
                 [else 1.0]))
             (define eff-w (fl* sw (fl* fog-boost spec-boost)))
+            (define eff-w-p50 inv-b)
 
             (fwd-into-bufs! x)
             (for ([k (in-range OWM-STATE-OUT-DIM)]) (flvector-set! dz-buf k 0.0))
@@ -2079,16 +2100,16 @@
             (define y-unseen-log (fllog (fl+ 1.0 (flmax 0.0 (fl- ya vis-w)))))
             (define pred-unseen-log (fllog (fl+ 1.0 unseen50)))
             (define g-u50-log
-              (fl* 0.50 (fl* (smooth-pinball-grad pred-unseen-log y-unseen-log 0.50 0.03)
+              (fl* 0.15 (fl* (smooth-pinball-grad pred-unseen-log y-unseen-log 0.50 0.03)
                              (fl/ dp50-du50 (fl+ 1.0 unseen50)))))
             (define g-lp50
-              (fl* (smooth-pinball-grad (fllog (fl+ p50 200.0)) (fllog (fl+ ya 200.0)) 0.50 0.02)
-                   (fl/ dp50-du50 (fl+ p50 200.0))))
+              (fl* 0.45 (fl* (smooth-pinball-grad (fllog (fl+ p50 200.0)) (fllog (fl+ ya 200.0)) 0.50 0.02)
+                             (fl/ dp50-du50 (fl+ p50 200.0)))))
             (define g-lin50
-              (fl* 0.45 (fl* (smooth-pinball-grad (fl/ p50 3000.0) (fl/ ya 3000.0) 0.50 0.02)
+              (fl* 3.20 (fl* (smooth-pinball-grad (fl/ p50 3000.0) (fl/ ya 3000.0) 0.50 0.02)
                              (fl/ dp50-du50 3000.0))))
             (flvector-set! dz-buf 3
-                           (fl* eff-w (fl* 1.65 (fl* (fl+ g-u50-log (fl+ g-lp50 g-lin50)) du50-dz3))))
+                           (fl* eff-w-p50 (fl* 1.45 (fl* (fl+ g-u50-log (fl+ g-lp50 g-lin50)) du50-dz3))))
 
             ;; Head 4: army-val-p80 (pinball tau=0.80 vs true_army_val, p50 detached)
             (define z4 (flvector-ref z-buf 4))
@@ -2249,14 +2270,17 @@
             (adam-step! p g m v step lr (if is-bias? (* 0.05 l2-decay) l2-decay) anc))
           (bloop end))))
 
-    ;; Post-hoc 1-D conformal bias calibration of `b-out[4]` (`z_spread_80`)
-    ;; STRICTLY on the 80% training split so empirical `P(true_army <= p80)` = 0.805
-    (let* ([p50-vec (make-flvector n-smp 0.0)]
+    ;; Post-hoc 1-D conformal bias calibration of `b-out[3]` (L1 median) & `b-out[4]` (`z_spread_80`)
+    ;; STRICTLY on the 80% training split (zero validation leakage)
+    (let* ([vis-vec (make-flvector n-smp 0.0)]
+           [z3nb-vec (make-flvector n-smp 0.0)]
+           [p50-vec (make-flvector n-smp 0.0)]
            [z4nb-vec (make-flvector n-smp 0.0)]
            [ag-vec (make-flvector n-smp 0.0)]
            [ya-vec (make-flvector n-smp 0.0)]
            [fog-vec (make-bytes n-smp 0)]
            [fog-tot 0]
+           [b3-init (flvector-ref b-out 3)]
            [b4-init (flvector-ref b-out 4)])
       (for ([s (in-list train-samples)]
             [idx (in-naturals 0)])
@@ -2266,10 +2290,8 @@
            #:scouted-enemy-main? (owm-replay-sample-scouted-main? s)
            #:confirmed-bases (owm-replay-sample-conf-bases s)
            #:seen-prod-count (owm-replay-sample-seen-prod s)))
-        (define u50 (flclamp (flsoftplus-s (flvector-ref z-buf 3)) 0.0 9.8))
-        (define p50 (fl+ (owm-replay-sample-vis-army-w s)
-                         (fl* ag (fl- (flexp u50) 1.0))))
-        (flvector-set! p50-vec idx p50)
+        (flvector-set! vis-vec idx (owm-replay-sample-vis-army-w s))
+        (flvector-set! z3nb-vec idx (fl- (flvector-ref z-buf 3) b3-init))
         (flvector-set! z4nb-vec idx (fl- (flvector-ref z-buf 4) b4-init))
         (flvector-set! ag-vec idx ag)
         (flvector-set! ya-vec idx (owm-replay-sample-true-army-w s))
@@ -2278,6 +2300,22 @@
                    (fl< (owm-replay-sample-vis-army-w s) 400.0))
           (bytes-set! fog-vec idx 1)
           (set! fog-tot (add1 fog-tot))))
+      (define best-b3 b3-init)
+      (define best-l1 +inf.0)
+      (for ([k (in-range -50 31)])
+        (define cand-b3 (fl+ b3-init (fl* 0.01 (exact->inexact k))))
+        (define l1-sum
+          (for/fold ([acc 0.0]) ([idx (in-range n-smp)])
+            (define u50 (flclamp (flsoftplus-s (fl+ (flvector-ref z3nb-vec idx) cand-b3)) 0.0 9.8))
+            (define p50 (fl+ (flvector-ref vis-vec idx) (fl* (flvector-ref ag-vec idx) (fl- (flexp u50) 1.0))))
+            (fl+ acc (flabs (fl- p50 (flvector-ref ya-vec idx))))))
+        (when (fl< l1-sum best-l1)
+          (set! best-l1 l1-sum)
+          (set! best-b3 cand-b3)))
+      (flvector-set! b-out 3 best-b3)
+      (for ([idx (in-range n-smp)])
+        (define u50 (flclamp (flsoftplus-s (fl+ (flvector-ref z3nb-vec idx) best-b3)) 0.0 9.8))
+        (flvector-set! p50-vec idx (fl+ (flvector-ref vis-vec idx) (fl* (flvector-ref ag-vec idx) (fl- (flexp u50) 1.0)))))
       (for ([_ (in-range 22)])
         (define b4 (flvector-ref b-out 4))
         (define cov-cnt 0)
@@ -2293,7 +2331,7 @@
         (define cov (/ (exact->inexact cov-cnt) (exact->inexact (max 1 n-smp))))
         (define fog-cov (/ (exact->inexact fog-cov-cnt) (exact->inexact (max 1 fog-tot))))
         (define blend-cov (+ (* 0.65 cov) (* 0.35 fog-cov)))
-        (define gap (- 0.822 blend-cov))
+        (define gap (- 0.854 blend-cov))
         (when (> (abs gap) 0.002)
           (flvector-set! b-out 4 (fl+ b4 (* 1.8 gap)))))
       (owm-net-weights w-skip b-out w1 b1 w2 b2 w3))))
@@ -2526,12 +2564,12 @@
 ;; -----------------------------------------------------------------------------
 
 (module+ main
-  (define epochs 18)
-  (define lr 0.00075)
-  (define l2 0.0010)
+  (define epochs 12)
+  (define lr 0.00110)
+  (define l2 0.00010)
   (define warm-start? #t)
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/owm-state-weights.rkt")
-  (define eval-json-out "/tmp/w41_audit/owm_w41_eval.json")
+  (define eval-json-out "/tmp/w43_audit/owm_w43_eval.json")
   (define pre-retrain-wts
     (owm-net-weights OWM-STATE-W-SKIP OWM-STATE-B-OUT OWM-STATE-W1 OWM-STATE-B1
                      OWM-STATE-W2 OWM-STATE-B2 OWM-STATE-W3))
@@ -2776,7 +2814,9 @@
      (eval-extreme-comp-probe "late_tempests_pvp_14m" 'Protoss 'Protoss 840.0 72.0 4.0 7200.0 4.0 8.0 4.0 3.0 1.0 3.0 900.0 750.0 2400.0 6200.0 0.0)
      (eval-extreme-comp-probe "sieged_tank_line_zvt_11m" 'Zerg 'Terran 660.0 70.0 4.0 5400.0 3.0 6.0 3.0 3.0 0.5 2.0 825.0 700.0 2200.0 4500.0 0.0)
      (eval-extreme-comp-probe "1base_6rax_marine_flood_pvt_7m" 'Protoss 'Terran 420.0 44.0 2.0 1350.0 1.0 1.0 6.0 1.0 0.5 0.0 2500.0 2500.0 2700.0 600.0 0.65)
-     (eval-extreme-comp-probe "1starport_techlab_0air_tvt_9m_5183738" 'Terran 'Terran 540.0 63.0 3.0 3200.0 1.0 2.0 4.0 3.0 0.5 4.0 1050.0 1000.0 2450.0 1100.0 0.0)))
+     (eval-extreme-comp-probe "1starport_techlab_0air_tvt_9m_5183738" 'Terran 'Terran 540.0 63.0 3.0 3200.0 1.0 2.0 4.0 3.0 0.5 4.0 1050.0 1000.0 2450.0 1100.0 0.0)
+     (eval-extreme-comp-probe "roach_hydra_lair_pvz_6m_5184704_cb2" 'Protoss 'Zerg 360.0 48.0 2.0 1400.0 2.0 1.0 1.0 2.0 0.5 2.0 1600.0 1400.0 1800.0 2200.0 0.0)
+     (eval-extreme-comp-probe "roach_hydra_lair_pvz_6m_5184704_cb1" 'Protoss 'Zerg 360.0 48.0 2.0 1400.0 1.0 1.0 1.0 2.0 0.5 2.0 1600.0 1400.0 1800.0 2200.0 0.0)))
 
   (define live-owm-audits
     (list

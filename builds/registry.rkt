@@ -154,7 +154,7 @@
           'TvT (list tvt-proxy-2rax-reaper tvt-1base-111-tank-bunker)
           'TvZ (list tvz-proxy-2rax-bunker tvz-reaper-fe-hellion-banshee)
           'PvZ (list pvz-32p-8gate-chargelot-prism pvz-cannon-rush)
-          'PvT (list pvt-proxy-4gate-zealot-stalker pvt-proxy-stargate-voidray)
+          'PvT (list pvt-proxy-stargate-voidray)
           'PvP (list pvp-proxy-robo-immortal pvp-cannon-rush)))
 
 (define PLAYBOOKS-BY-ID
@@ -200,7 +200,7 @@
 (define (list-playbooks-for-matchup matchup #:cheese? [cheese? #f])
   (define mu (parse-matchup-sym matchup))
   (if cheese?
-      (hash-ref CHEESE-BY-MATCHUP mu '())
+      (filter (lambda (pb) (eq? (bo-playbook-matchup pb) mu)) CHEESE-PLAYBOOKS)
       (let ([macro-pb (hash-ref DEFAULT-MACRO-BY-MATCHUP mu #f)]
             [reac-pbs (filter (lambda (pb) (eq? (bo-playbook-matchup pb) mu)) REACTIVE-PLAYBOOKS)])
         (if macro-pb (cons macro-pb reac-pbs) reac-pbs))))
@@ -305,7 +305,7 @@
 
 (define RANDOM-VS-UNKNOWN-CHEESE-BY-RACE
   (hasheq 'Zerg    (list zvz-13-12-ling-bane)
-          'Terran  (list tvp-1base-2gas-cyclone)
+          'Terran  (list tvt-proxy-2rax-reaper)
           'Protoss (list pvt-proxy-stargate-voidray)))
 
 (define (lookup-cheese-build-spec id)
@@ -343,7 +343,7 @@
            zvp-19d-speedling-roach-ravager))
      (playbook->legacy-cheese-build-spec picked-pb)]))
 
-(define (cheese-followup-plan id-or-spec)
+(define (cheese-followup-plan id-or-spec [enemy-race 'Unknown])
   (define id
     (if (cheese-build-spec? id-or-spec)
         (cheese-build-spec-id id-or-spec)
@@ -353,8 +353,15 @@
   (and pb cm
        (let* ([fb-sec (exact->inexact (bo-cheese-meta-fallback-macro-sec cm))]
               [fu-id (bo-cheese-meta-followup-build-id cm)]
-              [fu-pb (or (and fu-id (lookup-playbook-by-id fu-id))
-                         (lookup-default-playbook (bo-playbook-race pb) 'Unknown))]
+              [static-fu (and fu-id (lookup-playbook-by-id fu-id))]
+              [known-er? (and (memq enemy-race '(Zerg Terran Protoss)) #t)]
+              [real-mu (and known-er? (resolve-matchup-symbol (bo-playbook-race pb) enemy-race))]
+              [fu-pb (or (and static-fu
+                              (or (not real-mu)
+                                  (eq? (bo-playbook-matchup static-fu) real-mu))
+                              static-fu)
+                         (lookup-default-playbook (bo-playbook-race pb)
+                                                  (if known-er? enemy-race 'Unknown)))]
               [fu-ho (bo-playbook-handoff fu-pb)]
               [fu-bo (playbook->legacy-build-order-spec fu-pb)]
               [comp-keys (hash-keys (bo-handoff-spec-base-comp fu-ho))])

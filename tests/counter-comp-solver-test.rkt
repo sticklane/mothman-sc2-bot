@@ -13,6 +13,7 @@
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/plan/macro-ability-policy.rkt"
+         "../lib/plan/endgame-supply-cycling.rkt"
          "../lib/macro/macro-types.rkt"
          "../lib/macro/tech-dag.rkt"
          "../lib/macro/resource-ledger.rkt"
@@ -938,6 +939,283 @@
                     #:owm owm-pvz-roach-hydra)))
   (check-true (orders-have-sym? (macro-step-output-orders out-pvz-ta) 'templar-archive)
               "w42-5d4: >= 400G float on >= 4 Gateways waives protoss-gw-backbone-floor to build TemplarArchive"))
+
+;; -----------------------------------------------------------------------------
+;; 6. Wave 43 Macro Comp, Econ & Supply-Cycling Regression Suite (`W43-P0-3`,
+;;    `W43-P0-5`, `W43-P1-1B`, Live W42 `#5184704` & TvP/TvZ Counter Fixes)
+;; -----------------------------------------------------------------------------
+
+(let ()
+  ;; 6a1 (`W43-P0-3`): 6-unit Protoss turtle (>= 6 static fort) pins battlecruiser >= 0.18 & liberator >= 0.12
+  (define owm-6unit-turtle
+    (mk-owm-summary #:frame 22000 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                    #:siege-turtle-cnt 10 #:believed-army-sup 120 #:believed-army-val 9200
+                    #:known-units (hasheq 'zealot 14 'stalker 12 'immortal 6 'colossus 3 'high-templar 4 'tempest 6)
+                    #:known-bldgs (hasheq 'nexus 4 'photon-cannon 8 'shield-battery 6 'fleet-beacon 1)))
+  (define st-6u-pin (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-6u-pin #t)
+  (define out-6u-pin
+    (step-macro-engine!
+     st-6u-pin
+     (mk-step-input #:frame 22000 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 4200 #:gas 1400 #:supply-used 176 #:supply-cap 200
+                    #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'orbital-command 5 'supply-depot 24 'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                          'factory 2 'factory-techlab 2 'starport 3 'starport-techlab 2 'starport-reactor 1
+                                          'engineering-bay 2 'armory 2 'fusion-core 1 'ghost-academy 1 'refinery 10)
+                    #:open-slots (hasheq 'starport-techlab 2 'starport-reactor 2 'barracks-reactor 4 'worker 66)
+                    #:units (hasheq 'scv 66 'marine 24 'marauder 10 'siege-tank 6 'medivac 4 'viking-fighter 6 'ghost 4)
+                    #:researched-upgrades '(stimpack combat-shield weapon-refit)
+                    #:owm owm-6unit-turtle)))
+  (define mix-6u (macro-step-output-comp-mix out-6u-pin))
+  (check-true (>= (hash-ref mix-6u 'battlecruiser 0.0) 0.18)
+              "w43-6a1: 6-unit Protoss turtle pins battlecruiser >= 0.18 against Top-5 eviction")
+  (check-true (>= (hash-ref mix-6u 'liberator 0.0) 0.12)
+              "w43-6a2: 6-unit Protoss turtle pins liberator >= 0.12 against Top-5 eviction")
+  (check-true (orders-have-sym? (macro-step-output-orders out-6u-pin) 'battlecruiser)
+              "w43-6a3: 176/200 high bank with ready FusionCore + StarportTechLab trains Battlecruiser")
+
+  ;; 6a2: high-bank-army-flush permits >100G siege/capital units (Thor/BC) at avail-gas >= 400 even if comp-mix < 0.02
+  (define st-flush-cap (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-flush-cap #t)
+  (define out-flush-cap
+    (step-macro-engine!
+     st-flush-cap
+     (mk-step-input #:frame 21000 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 2800 #:gas 550 #:supply-used 174 #:supply-cap 200
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'orbital-command 5 'supply-depot 24 'barracks 12 'barracks-reactor 8 'barracks-techlab 4
+                                          'factory 4 'factory-techlab 4 'starport 4 'starport-techlab 2 'starport-reactor 2
+                                          'engineering-bay 2 'armory 2 'fusion-core 1 'ghost-academy 1 'refinery 8)
+                    #:open-slots (hasheq 'starport-techlab 2 'starport-reactor 0 'factory-techlab 0 'barracks-techlab 0
+                                         'barracks-reactor 0 'barracks-bare 0 'factory-bare 0 'starport-bare 0
+                                         'barracks-techlab-research 0 'factory-techlab-research 0
+                                         'townhall-any 0 'armory 0 'engineering-bay 0 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 36 'marauder 12 'siege-tank 8 'medivac 6)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells drilling-claws weapon-refit
+                                            terran-vehicle-weapons-1 terran-vehicle-and-ship-plating-1)
+                    #:owm (mk-owm-summary #:frame 21000 #:enemy-race 'Zerg #:confirmed-bases 4
+                                          #:believed-army-sup 90 #:believed-army-val 4200
+                                          #:known-units (hasheq 'roach 24 'ravager 8)))))
+  (check-equal? (hash-ref (macro-step-output-comp-mix out-flush-cap) 'battlecruiser 0.0) 0.0
+                "w43-6a4a: < 600G vs 0-fort ground Zerg keeps comp-mix[battlecruiser] = 0.0")
+  (check-true (orders-have-sym? (macro-step-output-orders out-flush-cap) 'battlecruiser)
+              "w43-6a4b: high-bank-army-flush unlocks >100G Battlecruiser when avail-gas >= 400 despite 0.0 comp-mix")
+
+  ;; 6a3: Endgame supply cycling stalled >= 672f at >= 195/200 with FusionCore + >= 600G & < 3 BCs
+  (define stall-allies
+    (append (for/list ([i (in-range 28)]) (mk-fp-unit (+ 1000 i) 'marine 80.0 80.0 #:hp 55.0 #:max-hp 55.0))
+            (list (mk-fp-unit 1101 'battlecruiser 78.0 78.0 #:hp 550.0 #:max-hp 550.0))))
+  (define stall-ths (list (mk-fp-unit 1201 'orbital-command 32.0 32.0)))
+  (define cyc-stalled
+    (evaluate-maxout-supply-cycling
+     'Terran #:supply-used 197 #:supply-cap 200 #:minerals 3500 #:gas 900
+     #:ally-units stall-allies
+     #:enemy-units (list (mk-fp-unit 1301 'stalker 95.0 80.0)) ; 15t <= 28t of army, > 38t from base
+     #:ally-ths stall-ths #:enemy-base-pts (list (cons 150.0 150.0))
+     #:ready-bldg-counts (hasheq 'fusion-core 1 'starport 3 'starport-techlab 2)
+     #:researched-upgrades '(stimpack combat-shield)
+     #:stalled-frames 672))
+  (check-true (and (maxout-cycling-directive-cycling-raid-active? cyc-stalled)
+                   (pair? (maxout-cycling-directive-cycling-raid-tags cyc-stalled))
+                   (<= (maxout-cycling-directive-cycling-raid-supply cyc-stalled) 12.0))
+              "w43-6a5: Stalled >= 672f at 197/200 cycles <= 12-supply Bio prong even when enemy-near-army-28? is #t")
+  (define cyc-base-threat
+    (evaluate-maxout-supply-cycling
+     'Terran #:supply-used 197 #:supply-cap 200 #:minerals 3500 #:gas 900
+     #:ally-units stall-allies
+     #:enemy-units (list (mk-fp-unit 1302 'stalker 48.0 32.0)) ; 16t <= 38t from own TownHall
+     #:ally-ths stall-ths #:enemy-base-pts (list (cons 150.0 150.0))
+     #:ready-bldg-counts (hasheq 'fusion-core 1 'starport 3 'starport-techlab 2)
+     #:researched-upgrades '(stimpack combat-shield)
+     #:stalled-frames 700))
+  (check-equal? (maxout-cycling-directive-cycling-raid-tags cyc-base-threat) '()
+                "w43-6a6: Stalled BC override still blocks Bio peel when enemy threatens allied base within <= 38t")
+
+  ;; 6b1 (`W43-P0-5`): Zerg Drone brake (W* <= 52) on 3-base 6-Barracks 0-upgrade Marine flood by 390s
+  (define st-z-mass-rax (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-z-mass-rax #t)
+  (define out-z-mass-rax
+    (step-macro-engine!
+     st-z-mass-rax
+     (mk-step-input #:frame 8200 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 400 #:gas 150 #:supply-used 86 #:supply-cap 116
+                    #:larva-count 5 #:mineral-harvesters 42 #:gas-harvesters 10
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'baneling-nest 1 'extractor 4)
+                    #:open-slots (hasheq 'larva 5 'hatchery 4 'worker 52)
+                    #:units (hasheq 'drone 52 'queen 4 'zergling 20 'baneling 4)
+                    #:owm (mk-owm-summary #:frame 8200 #:enemy-race 'Terran #:confirmed-bases 3 #:prod-cnt 6
+                                          #:believed-army-sup 42 #:believed-army-val 2100
+                                          #:known-units (hasheq 'marine 36)
+                                          #:known-bldgs (hasheq 'command-center 3 'barracks 6)))))
+  (check-true (<= (macro-step-output-worker-target out-z-mass-rax) 52)
+              "w43-6b1: >= 4 Barracks by 390s activates WE-ZERG-TIMING-WORKER-CAP = 52 even on 3 enemy bases")
+  (check-false (orders-have-sym? (macro-step-output-orders out-z-mass-rax) 'drone)
+               "w43-6b2: Zerg at 52 Drones queues 0 extra Drones against mass-Barracks flood")
+
+  ;; 6b2 (`W43-P0-5`): Zerg Drone brake + LurkerDen/InfestationPit deficit guard vs >= 1.65x 2-base Bio-Tank push
+  (define st-z-deficit (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-z-deficit #t)
+  (define out-z-deficit
+    (step-macro-engine!
+     st-z-deficit
+     (mk-step-input #:frame 8600 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 260 #:supply-used 63 #:supply-cap 104
+                    #:larva-count 4 #:mineral-harvesters 36 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'baneling-nest 1
+                                          'hydralisk-den 1 'extractor 4)
+                    #:open-slots (hasheq 'larva 4 'hatchery 3 'worker 44)
+                    #:units (hasheq 'drone 44 'queen 4 'zergling 14 'hydralisk 2) ; 650 val vs 2200 (>= 1.65x)
+                    #:owm (mk-owm-summary #:frame 8600 #:enemy-race 'Terran #:confirmed-bases 2 #:prod-cnt 3
+                                          #:believed-army-sup 38 #:believed-army-val 2200
+                                          #:known-units (hasheq 'marine 26 'marauder 4 'siege-tank 2)))))
+  (check-true (<= (macro-step-output-worker-target out-z-deficit) 52)
+              "w43-6b3: bel-enemy-val >= 1.65 * ally-val (>= 1100) clamps Zerg worker-target <= 52")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-z-deficit) 'lurker-den)
+                   (orders-have-sym? (macro-step-output-orders out-z-deficit) 'infestation-pit)
+                   (reservations-have-sym? (macro-step-output-reservations out-z-deficit) 'lurker-den)
+                   (reservations-have-sym? (macro-step-output-reservations out-z-deficit) 'infestation-pit))
+               "w43-6b4: Zerg under < 0.75 * s-safe vs >= 0.70 T1 Bio pressure gates LurkerDen & InfestationPit")
+
+  ;; 6b3 (`W43-P1-1B`): Disable pt-safe-townhall-ramp? Probe over-replacement when ally-sup < 0.75 * s-safe or workers >= 66
+  (define st-p-probe-cap (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-p-probe-cap #t)
+  (define out-p-probe-cap
+    (step-macro-engine!
+     st-p-probe-cap
+     (mk-step-input #:frame 12000 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 700 #:gas 250 #:supply-used 90 #:supply-cap 130
+                    #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'nexus 4 'pylon 10 'gateway 6 'cybernetics-core 1 'assimilator 6)
+                    #:open-slots (hasheq 'nexus 4 'warp-gate 4 'worker 66)
+                    #:units (hasheq 'probe 66 'stalker 8 'zealot 4) ; 24 army sup < 0.75 * 50 enemy sup
+                    #:researched-upgrades '(warp-gate-research)
+                    #:owm (mk-owm-summary #:frame 12000 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 50 #:believed-army-val 3200
+                                          #:known-units (hasheq 'marine 30 'marauder 10)))))
+  (check-false (orders-have-sym? (macro-step-output-orders out-p-probe-cap) 'probe)
+               "w43-6b5: Protoss at 66 Probes with ally-sup < 0.75 * s-safe disables pt-safe-townhall-ramp? over-replacement")
+
+  ;; 6b4 (`W43-P1-1B`): PvT on < 2 Gateways does NOT start TwilightCouncil + RoboticsFacility simultaneously
+  (define st-pvt-1gw (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-pvt-1gw #t)
+  (define out-pvt-1gw
+    (step-macro-engine!
+     st-pvt-1gw
+     (mk-step-input #:frame 5200 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 450 #:gas 300 #:supply-used 42 #:supply-cap 62
+                    #:mineral-harvesters 24 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 4 'gateway 1 'cybernetics-core 1 'assimilator 2)
+                    #:open-slots (hasheq 'nexus 2 'gateway 1 'worker 30)
+                    #:units (hasheq 'probe 30 'stalker 5 'adept 1)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:owm (mk-owm-summary #:frame 5200 #:enemy-race 'Terran #:confirmed-bases 2
+                                          #:believed-army-sup 14 #:believed-army-val 900
+                                          #:known-units (hasheq 'marine 10 'marauder 2)))))
+  (define ords-pvt-1gw (macro-step-output-orders out-pvt-1gw))
+  (check-false (and (orders-have-sym? ords-pvt-1gw 'twilight-council)
+                    (orders-have-sym? ords-pvt-1gw 'robotics-facility))
+               "w43-6b6: 1-Gateway PvT never starts TwilightCouncil + RoboticsFacility simultaneously")
+
+  ;; 6c1 (Live W42 #5184704): 1-Stargate PvZ vs 0-air Roach-Ling (0 Hydras, busy Robo open-slot=0, <3 Immortals, 0 Stalkers):
+  ;;     unconditionally suppresses VoidRay, skips 0-Stalker Blink, & promotes RoboticsBay/TemplarArchive on 3 bases!
+  (define st-pvz-0air (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-pvz-0air #t)
+  (define out-pvz-0air
+    (step-macro-engine!
+     st-pvz-0air
+     (mk-step-input #:frame 9100 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 380 #:gas 260 #:supply-used 84 #:supply-cap 114
+                    #:mineral-harvesters 38 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 8 'gateway 3 'cybernetics-core 1
+                                          'stargate 1 'robotics-facility 1 'twilight-council 1 'assimilator 5)
+                    #:open-slots (hasheq 'stargate 1 'robotics-facility 0 'twilight-council 1
+                                         'warp-gate 1 'nexus 0 'worker 50)
+                    #:units (hasheq 'probe 50 'oracle 1 'zealot 10 'stalker 0 'immortal 1)
+                    #:produced-units (hasheq 'oracle 1)
+                    #:researched-upgrades '(warp-gate-research charge)
+                    #:owm (mk-owm-summary #:frame 9100 #:enemy-race 'Zerg #:confirmed-bases 3 #:req-aa? #f
+                                          #:believed-army-sup 44 #:believed-army-val 2000
+                                          #:known-units (hasheq 'roach 12 'zergling 20)))))
+  (check-equal? (hash-ref (macro-step-output-comp-mix out-pvz-0air) 'void-ray 0.0) 0.0
+                "w43-6c1: 1-Stargate PvZ vs 0-air Roach-Ling sets comp-mix[void-ray] = 0.0 even before Hydralisks")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-pvz-0air) 'void-ray)
+                   (reservations-have-sym? (macro-step-output-reservations out-pvz-0air) 'void-ray))
+               "w43-6c2: Busy RoboticsFacility (open-slot=0) with < 3 Immortals never unlocks or reserves VoidRay")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-pvz-0air) 'blink)
+                   (reservations-have-sym? (macro-step-output-reservations out-pvz-0air) 'blink))
+               "w43-6c3: 0 Stalkers (< 3 Stalkers & low Stalker mix) skips Blink research")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-pvz-0air) 'robotics-bay)
+                  (orders-have-sym? (macro-step-output-orders out-pvz-0air) 'templar-archive)
+                  (reservations-have-sym? (macro-step-output-reservations out-pvz-0air) 'robotics-bay)
+                  (reservations-have-sym? (macro-step-output-reservations out-pvz-0air) 'templar-archive))
+              "w43-6c4: 3-base PvZ vs >= 8 Roaches promotes RoboticsBay or TemplarArchive splash")
+
+  ;; 6c2 (#5183663): >= 0.45 Zealot share boosts widow-mine + hellbat >= 0.25 (widow-mine <= 0.15) & unlocks bare Barracks addons
+  (define fp-tvp-zlt
+    (build-frame-perception
+     14000
+     (list (mk-fp-unit 2001 'scv 32.0 32.0) (mk-fp-unit 2002 'marine 48.0 32.0))
+     (list (mk-fp-unit 2101 'orbital-command 32.0 32.0) (mk-fp-unit 2102 'orbital-command 52.0 32.0))
+     (list (mk-fp-unit 2201 'zealot 64.0 32.0) (mk-fp-unit 2202 'zealot 65.0 32.0)) ; 12..13t <= 18t inner breach
+     '() #:race 'Terran #:minerals 550 #:vespene 180 #:supply-used 112 #:supply-cap 156))
+  (define st-tvp-zlt (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-tvp-zlt #t)
+  (define out-tvp-zlt
+    (step-macro-engine!
+     st-tvp-zlt
+     (mk-step-input #:frame 14000 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 550 #:gas 180 #:supply-used 112 #:supply-cap 156
+                    #:mineral-harvesters 44 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'barracks 5 'barracks-reactor 1 'barracks-techlab 1
+                                          'factory 2 'factory-reactor 1 'factory-techlab 1 'starport 1 'starport-reactor 1 'armory 1 'refinery 6)
+                    #:open-slots (hasheq 'barracks-bare 3 'factory-bare 0 'barracks-reactor 2 'factory-reactor 2 'worker 58)
+                    #:units (hasheq 'scv 58 'marine 22 'marauder 6 'medivac 3)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:perception fp-tvp-zlt
+                    #:owm (mk-owm-summary #:frame 14000 #:enemy-race 'Protoss #:confirmed-bases 4 #:imminent-sup 36
+                                          #:believed-army-sup 68 #:believed-army-val 3600
+                                          #:known-units (hasheq 'zealot 26 'archon 2)))))
+  (define mix-zlt (macro-step-output-comp-mix out-tvp-zlt))
+  (check-true (and (>= (+ (hash-ref mix-zlt 'widow-mine 0.0) (hash-ref mix-zlt 'hellbat 0.0)) 0.25)
+                   (<= (hash-ref mix-zlt 'widow-mine 0.0) 0.150001))
+              "w43-6c5: >= 0.45 enemy Zealot share pins widow-mine + hellbat >= 0.25 while keeping widow-mine <= 0.15")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-tvp-zlt) 'barracks-reactor)
+                  (orders-have-sym? (macro-step-output-orders out-tvp-zlt) 'barracks-techlab)
+                  (reservations-have-sym? (macro-step-output-reservations out-tvp-zlt) 'barracks-reactor)
+                  (reservations-have-sym? (macro-step-output-reservations out-tvp-zlt) 'barracks-techlab))
+              "w43-6c6: >= 3 ready Barracks unlocks Reactor/TechLab attachments on bare Barracks #3+")
+
+  ;; 6c3 (#5184647) & 6c4 (#5184651): >= 4 Phoenix AA surge + ground damp; fast 2-gas Spire proactive EBay/Turret > Bunker
+  (define sc-16phx
+    (score-candidate-combat-units
+     (mk-step-input #:frame 13000 #:race 'Terran #:enemy-race 'Protoss
+                    #:ready-bldgs (hasheq 'orbital-command 3 'barracks 5 'factory 2 'starport 2 'armory 1)
+                    #:units (hasheq 'scv 56 'marine 18 'marauder 6 'siege-tank 3))
+     (hasheq 'phoenix 16.0 'zealot 6.0)))
+  (check-true (and (> (hash-ref sc-16phx 'marine 0.0) (hash-ref sc-16phx 'marauder 0.0))
+                   (> (hash-ref sc-16phx 'widow-mine 0.0) (hash-ref sc-16phx 'siege-tank 0.0)))
+              "w43-6c7: >= 4 Phoenixes surges Marine/WidowMine AA above damped Marauder/SiegeTank")
+  (define st-fast-spire (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-fast-spire #t)
+  (define out-fast-spire
+    (step-macro-engine!
+     st-fast-spire
+     (mk-step-input #:frame 5800 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 320 #:gas 110 #:supply-used 48 #:supply-cap 66
+                    #:mineral-harvesters 26 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'barracks 2 'barracks-reactor 1
+                                          'factory 1 'refinery 2)
+                    #:open-slots (hasheq 'barracks-reactor 2 'barracks 1 'factory 1 'worker 32)
+                    #:units (hasheq 'scv 32 'marine 10 'hellion 2)
+                    #:owm (mk-owm-summary #:frame 5800 #:enemy-race 'Zerg #:confirmed-bases 2 #:confirmed-geysers 2
+                                          #:unaccounted-gas 260 #:imminent-sup 14 #:believed-army-sup 18 #:believed-army-val 1000
+                                          #:known-units (hasheq 'zergling 10)
+                                          #:known-bldgs (hasheq 'hatchery 1 'lair 1 'extractor 2 'spire 1)))))
+  (check-true (and (or (orders-have-sym? (macro-step-output-orders out-fast-spire) 'engineering-bay)
+                       (reservations-have-sym? (macro-step-output-reservations out-fast-spire) 'engineering-bay))
+                   (not (orders-have-sym? (macro-step-output-orders out-fast-spire) 'bunker)))
+              "w43-6c8: Fast 2-gas Lair/Spire triggers proactive EngineeringBay for Turrets and suppresses Bunkers"))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

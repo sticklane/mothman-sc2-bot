@@ -23,6 +23,8 @@
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/squad-abilities.rkt"
          "../lib/tactics/squad-micro.rkt"
+         "../lib/tactics/unit-mode-micro.rkt"
+         "../lib/tactics/pro-spellcaster-micro.rkt"
          "../lib/tactics/tactics-engine.rkt"
          "../lib/tactics/order-ledger.rkt")
 
@@ -642,6 +644,258 @@
                    "Enemy rushers at 24.5t (<=28.0t) keep weapons ON ('batch-attack-pos), never passive 'batch-move")
      (check-true (<= (d2 hx hy (tactical-command-batch-target-x off24-hd) (tactical-command-batch-target-y off24-hd)) 10.5)
                  "Off-screen worker-rush 'home-defense clamps target to <=10.5t of (home-x, home-y)"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 6. Wave 43 Fixes: W43-P0-4, W43-P0-2 & W43-P0-1B
+   ;; --------------------------------------------------------------------------
+   (test-case "W43-6a: unit-mode-micro <0.45x splash-safe check rejects 1 Marauder vs 1 Chargelot, redirects to safe structure, and emits 36f-debounced 390 unsiege on melee overrun"
+     (define tank-sg (mk-unit 10001 'siege-tank-sieged 70.0 70.0))
+     (define ally-mrd (mk-unit 10011 'marauder 75.0 70.0))
+     (define ally-mar (mk-unit 10012 'marine 75.0 70.4))
+     (define e-zlot (mk-unit 10901 'zealot 75.2 70.0))
+     (define e-mars-3
+       (list (mk-unit 10911 'marine 79.0 69.7)
+             (mk-unit 10912 'marine 79.0 70.0)
+             (mk-unit 10913 'marine 79.0 70.3)))
+     (define ally-mar-far (mk-unit 10013 'marine 78.6 70.0))
+     ;; 2.0 == 2.0 (1 Marauder hugging 1 Chargelot) MUST be rejected (< 0.45 * 2.0 = 0.90 fails!)
+     (check-false (siege-tank-target-safe? tank-sg e-zlot (list tank-sg ally-mrd) (list e-zlot))
+                  "1 Marauder (2.0) hugging 1 Chargelot (2.0) must fail <0.45x splash safety")
+     ;; 1 Marine (1.0) vs 3 enemy Marines (3.0 -> 0.45 * 3.0 = 1.35) passes (<0.45x)
+     (check-true (siege-tank-target-safe? tank-sg (car e-mars-3) (list tank-sg ally-mar-far) e-mars-3)
+                 "1 Marine (1.0) vs 3 enemy Marines (3.0) passes <0.45x splash safety")
+
+     ;; Structure redirect FIRST when all in-range units fail splash check (both fp and non-fp paths)
+     (define safe-pylon (mk-bldg 10950 'pylon 80.5 70.0 #:hp 200.0 #:sh 200.0))
+     (define fp-redir
+       (build-frame-perception 4000 (list tank-sg ally-mrd) '() (list e-zlot) (list safe-pylon) #:race 'Terran))
+     (define acts-redir
+       (step-unit-mode-micro! (list tank-sg ally-mrd) (list e-zlot safe-pylon)
+                              #:tracker (make-unit-mode-tracker) #:current-frame 4000 #:perception fp-redir))
+     (check-not-false (member '(attack-unit 10001 10950) acts-redir)
+                      "Sieged Tank redirects fire onto splash-safe enemy structure in [2..13]t instead of unsieging")
+
+     ;; Melee overrun (<=5.5t Chargelot hugging Marauder, 0 safe backline unit/structure) -> MORPH_UNSIEGE (390) w/ 36f debounce
+     (define tr-ov (make-unit-mode-tracker))
+     (define fp-ov
+       (build-frame-perception 4100 (list tank-sg ally-mrd ally-mar) '() (list e-zlot) '() #:race 'Terran))
+     (define acts-ov1
+       (step-unit-mode-micro! (list tank-sg ally-mrd ally-mar) (list e-zlot)
+                              #:tracker tr-ov #:current-frame 4100 #:perception fp-ov))
+     (check-not-false (member '(cast-spell 10001 unsiege-mode) acts-ov1)
+                      "Melee overrun with 0 safe targets emits unsiege-mode (MORPH_UNSIEGE 390)")
+     (define dirs-ov-nofp (plan-siege-tank-targets (list tank-sg ally-mrd) (list e-zlot) #:only-on-splash-risk? #t))
+     (check-equal? (unit-mode-directive-ability-id (car dirs-ov-nofp)) 390)
+     ;; Debounced within <36f (+20f = 4120)
+     (define acts-ov-deb
+       (step-unit-mode-micro! (list tank-sg ally-mrd ally-mar) (list e-zlot)
+                              #:tracker tr-ov #:current-frame 4120 #:perception fp-ov))
+     (check-false (member '(cast-spell 10001 unsiege-mode) acts-ov-deb)
+                  "36f debounce suppresses duplicate melee-overrun unsiege within 36 frames"))
+
+   (test-case "W43-6b: 15..25t >=160f out-of-range SiegeTankSieged unsiege (<=50% 96f leapfrog vs 100% clear) and >13.0t rooted point Attack-Move strip"
+     (define (mk-idle-tank id x y)
+       (hash-set (mk-unit id 'siege-tank-sieged x y) 'sieged-idle-frames 180))
+     (define tanks-4
+       (list (mk-idle-tank 11001 70.0 79.0)
+             (mk-idle-tank 11002 71.0 79.5)
+             (mk-idle-tank 11003 73.0 80.0)
+             (mk-idle-tank 11004 74.0 80.5)))
+     (define t-tags '(11001 11002 11003 11004))
+     (define sv-c (squad-view 'main-army 'commit t-tags #f 72.0 79.75 12.0 #f))
+     ;; (1) Enemy SiegeTankSieged at 19.0t (in 13.2..24.0t dead-zone): unsieges rearmost <=50% (2/4) & holds 96f cadence
+     (define e-tank-19t (mk-unit 11901 'siege-tank-sieged 91.0 80.0))
+     (define fp-dz-threat
+       (build-frame-perception 5000 tanks-4 (list (mk-bldg 11000 'command-center 32.0 32.0))
+                               (list e-tank-19t) '() #:race 'Terran))
+     (define ab-st1 (make-squad-ability-state))
+     (define bud-dz
+       (make-default-fairplay-tactical-budget
+        #:frame 5000 #:cam-x 74.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define-values (bs-lf1 _act1)
+       (step-squad-abilities! ab-st1 fp-dz-threat sv-c bud-dz (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (define uns-lf1 (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-lf1))
+     (check-not-false uns-lf1 "15..25t dead-zone Tanks (>=160f idle) unsiege rearmost wave in 'commit")
+     (check-equal? (sort (tactical-command-batch-unit-tags uns-lf1) <) '(11001 11002)
+                   "Rearmost 50% (<=35..50%) unsiege while front 50% keep siege overwatch vs 19t enemy Tank")
+     (define-values (bs-lf-cd _act2)
+       (step-squad-abilities! ab-st1 fp-dz-threat sv-c
+                              (struct-copy fairplay-tactical-budget bud-dz [frame 5048])
+                              (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-lf-cd)
+                  "96f leapfrog cadence blocks second unsiege wave at +48f")
+
+     ;; (2) 0 enemy siege/combat threats in 24.0t (only unarmed enemy Supply Depot at 19.0t): 100% (4/4) unsiege!
+     (define fp-dz-clear
+       (build-frame-perception 5200 tanks-4 (list (mk-bldg 11000 'command-center 32.0 32.0))
+                               '() (list (mk-bldg 11950 'supply-depot 91.0 80.0 #:hp 400.0)) #:race 'Terran))
+     (define-values (bs-clr _act3)
+       (step-squad-abilities! (make-squad-ability-state) fp-dz-clear sv-c
+                              (struct-copy fairplay-tactical-budget bud-dz [frame 5200])
+                              (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (define uns-clr (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-clr))
+     (check-not-false uns-clr)
+     (check-equal? (length (tactical-command-batch-unit-tags uns-clr)) 4
+                   "100% of out-of-range Tanks unsiege when 0 enemy siege/combat threats sit in 24.0t")
+
+     ;; (3) Strip immobile siege-tank-sieged, lurker-mp-burrowed & liberator-ag from >13.0t point Attack-Move batches
+     (define rooted-3
+       (list (mk-unit 11101 'siege-tank-sieged 70.0 79.0)
+             (mk-unit 11102 'lurker-mp-burrowed 70.0 80.0)
+             (mk-unit 11103 'liberator-ag 70.0 81.0 #:flying? #t)))
+     (define mobile-6
+       (for/list ([i (in-range 6)]) (mk-unit (+ 11111 i) 'marine 72.0 (+ 79.0 (* 0.4 i)))))
+     (define all-mix (append rooted-3 mobile-6))
+     (define mix-tags (map (lambda (u) (hash-ref u 'id)) all-mix))
+     (define fp-strip
+       (build-frame-perception 5300 all-mix (list (mk-bldg 11100 'command-center 32.0 32.0)) '() '() #:race 'Terran))
+     (define reg-st (make-squad-registry))
+     (define msq-st (hash-ref (squad-registry-squads reg-st) 'main-army))
+     (set-squad-record-state! msq-st 'stage)
+     (set-squad-record-anchor-x! msq-st 96.0)
+     (set-squad-record-anchor-y! msq-st 80.0)
+     (set-squad-record-objective-x! msq-st 120.0)
+     (set-squad-record-objective-y! msq-st 80.0)
+     (set-squad-record-verdict! msq-st (sim-verdict 100.0 0.0 2.0 0.9 0.0 0.0 #f 'commit 0))
+     (for ([t (in-list mix-tags)]) (hash-set! (squad-registry-tag-owner reg-st) t 'main-army))
+     (define sv-st (squad-view 'main-army 'stage mix-tags #f 71.3 80.0 21.0 #f))
+     ;; On-screen 'stage reposition >13.0t (70.0 -> 96.0 = 26.0t) AND off-screen 'commit >13.0t
+     (define bs-on-strip
+       (step-squad-micro! reg-st (make-squad-ability-state) fp-strip (list sv-st)
+                          (make-default-fairplay-tactical-budget
+                           #:frame 5300 #:cam-x 72.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define atk-on-b (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos)) bs-on-strip))
+     (check-not-false atk-on-b "Mobile Marines still receive >13.0t point Attack-Move batch")
+     (for ([b (in-list bs-on-strip)]
+           #:when (eq? (tactical-command-batch-kind b) 'batch-attack-pos))
+       (for ([rt (in-list '(11101 11102 11103))])
+         (check-false (memv rt (tactical-command-batch-unit-tags b))
+                      "Immobile rooted SiegeTank/LurkerBurrowed/LiberatorAG stripped from >13.0t point Attack-Move"))))
+
+   (test-case "W43-6c: compute-convoy-anchor-paced-target bypasses 6.8t slow Tank/Thor leash when believed-enemy-army-supply < 6.0 and ally-army-supply >= 40.0"
+     (define slow-anchors
+       (list (mk-unit 12001 'siege-tank 65.0 79.5)
+             (mk-unit 12002 'thor 65.0 80.5)))
+     (define fast-sweepers
+       (append (for/list ([i (in-range 10)]) (mk-unit (+ 12011 i) 'marine 72.0 (+ 78.0 (* 0.4 i))))
+               (for/list ([i (in-range 6)]) (mk-unit (+ 12031 i) 'viking-fighter 73.0 (+ 78.5 (* 0.5 i)) #:flying? #t))
+               (for/list ([i (in-range 3)]) (mk-unit (+ 12041 i) 'battlecruiser 73.5 (+ 79.0 i) #:flying? #t))))
+     (define sweep-units (append slow-anchors fast-sweepers))
+     (define sweep-tags (map (lambda (u) (hash-ref u 'id)) sweep-units))
+     ;; Ally army supply = 3 + 6 + 10 + 12 + 18 = 49.0 >= 40.0; enemy has only 1 Marine (1.0 < 6.0) + buildings
+     (define fp-zero-army
+       (build-frame-perception 14000 sweep-units (list (mk-bldg 12000 'command-center 32.0 32.0))
+                               (list (mk-unit 12901 'marine 140.0 140.0))
+                               (list (mk-bldg 12950 'barracks 142.0 140.0)) #:race 'Terran))
+     (check-false (compute-convoy-anchor-paced-target fp-zero-army 'main-army 'commit sweep-tags 142.0 140.0 32.0 32.0)
+                  "Bypasses 6.8t Tank/Thor convoy leash when enemy army < 6.0 and ally army >= 40.0")
+     ;; Negative guard: when enemy army supply >= 6.0 (4 Marauders = 8.0 supply at far base), convoy leash stays active!
+     (define fp-has-army
+       (build-frame-perception 14050 sweep-units (list (mk-bldg 12000 'command-center 32.0 32.0))
+                               (for/list ([i (in-range 4)]) (mk-unit (+ 12911 i) 'marauder 140.0 (+ 139.0 i)))
+                               '() #:race 'Terran))
+     (check-not-false (compute-convoy-anchor-paced-target fp-has-army 'main-army 'commit sweep-tags 142.0 140.0 32.0 32.0)
+                      "Preserves 6.8t convoy leash when enemy army supply >= 6.0"))
+
+   (test-case "W43-6d: Weaponless Viper/Infestor Attack-Move exclusion & >=11.2t rear Move leash, ZvP Abduct (2067), >=2.8t friendly-safe OracleStasisTrap & FP-4a drill-patch filter"
+     ;; (1) Weaponless Viper & Infestor NEVER receive Attack-Move / Attack-Unit and receive >=10.5..11.2t rear Move leash
+     (define hydras-8
+       (for/list ([i (in-range 8)]) (mk-unit (+ 13001 i) 'hydralisk 84.0 (+ 78.6 (* 0.4 i)) #:cd 0.0)))
+     (define z-casters-3
+       (list (mk-unit 13091 'viper 83.2 79.5 #:energy 50.0 #:flying? #t #:order-ab 23)
+             (mk-unit 13092 'viper 83.2 80.0 #:energy 60.0 #:flying? #t)
+             (mk-unit 13093 'infestor 83.2 80.5 #:energy 55.0 #:order-ab 23)))
+     (define protoss-es
+       (list (mk-unit 13901 'immortal 90.5 79.5)
+             (mk-unit 13902 'immortal 90.5 80.5)
+             (mk-unit 13903 'colossus 92.0 80.0)
+             (mk-unit 13904 'stalker 89.8 79.2)
+             (mk-unit 13905 'stalker 89.8 80.8)))
+     (define fp-zc
+       (build-frame-perception 9000 (append hydras-8 z-casters-3)
+                               (list (mk-bldg 13000 'hatchery 32.0 32.0))
+                               protoss-es '() #:race 'Zerg))
+     (for ([st-sym (in-list '(commit stage))])
+       (define reg-zc (make-squad-registry))
+       (define msq-zc (hash-ref (squad-registry-squads reg-zc) 'main-army))
+       (set-squad-record-state! msq-zc st-sym)
+       (set-squad-record-anchor-x! msq-zc 84.0)
+       (set-squad-record-anchor-y! msq-zc 80.0)
+       (set-squad-record-objective-x! msq-zc 91.0)
+       (set-squad-record-objective-y! msq-zc 80.0)
+       (define zc-tags (map (lambda (u) (hash-ref u 'id)) (append hydras-8 z-casters-3)))
+       (for ([t (in-list zc-tags)]) (hash-set! (squad-registry-tag-owner reg-zc) t 'main-army))
+       (define sv-zc (squad-view 'main-army st-sym zc-tags #f 83.8 80.0 25.0 #f))
+       (define zc-bs
+         (step-squad-micro! reg-zc (make-squad-ability-state) fp-zc (list sv-zc)
+                            (make-default-fairplay-tactical-budget
+                             #:frame 9000 #:cam-x 84.0 #:cam-y 80.0 #:camera-fixated? #t
+                             #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                            (make-order-ledger)))
+       (for ([b (in-list zc-bs)])
+         (when (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))
+           (for ([cid (in-list '(13091 13092 13093))])
+             (check-false (memv cid (tactical-command-batch-unit-tags b))
+                          (format "Weaponless Viper/Infestor ~a in ~a must NEVER enter Attack batch" cid st-sym)))))
+       (for ([cid (in-list '(13091 13092 13093))])
+         (define cmv
+           (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                   (memv cid (tactical-command-batch-unit-tags b))))
+                  zc-bs))
+         (check-not-false cmv (format "Viper/Infestor ~a in ~a receives rear-leash Move escort" cid st-sym))
+         (check-true (and (< (tactical-command-batch-target-x cmv) 82.0)
+                          (>= (d2 89.8 80.0 (tactical-command-batch-target-x cmv) (tactical-command-batch-target-y cmv)) 10.5))
+                     "Viper/Infestor rear leash holds >=10.5..11.2t clear of armed enemies and 3.0t behind Hydras")))
+
+     ;; (2) ZvP >=75e Viper Abduct (2067) yanks Immortal/Colossus/Tempest anchors instead of Stalker BlindingCloud or passive walk
+     (define vip-zvp (mk-unit 13201 'viper 80.0 80.0 #:energy 135.0 #:flying? #t))
+     (define hydras-4 (for/list ([i (in-range 4)]) (mk-unit (+ 13211 i) 'hydralisk 83.0 (+ 79.0 (* 0.6 i)))))
+     (define zvp-enemies
+       (list (mk-unit 13921 'stalker 90.0 79.6)
+             (mk-unit 13922 'stalker 90.0 80.4)
+             (mk-unit 13923 'immortal 91.5 79.5)
+             (mk-unit 13924 'colossus 92.2 80.0)
+             (mk-unit 13925 'tempest 93.0 79.0 #:flying? #t)
+             (mk-unit 13926 'tempest 93.0 81.0 #:flying? #t)))
+     (define zvp-dirs
+       (plan-zerg-spellcaster-micro (cons vip-zvp hydras-4) zvp-enemies #:current-frame 9500))
+     (check-equal? (length zvp-dirs) 1)
+     (check-equal? (spell-directive-ability (car zvp-dirs)) 'abduct
+                   "ZvP >=75e Viper actively yanks Protoss Colossus/Tempest/Immortal anchor instead of clouding Stalkers")
+     (check-not-false (memv (spell-directive-target-tag (car zvp-dirs)) '(13923 13924 13925 13926)))
+
+     ;; (3) Friendly-safe OracleStasisTrap checks >=2.8t clearance from friendly Zealots/Immortals engaging
+     (define ora-80 (mk-unit 13301 'oracle 62.0 32.0 #:energy 80.0 #:flying? #t))
+     (define e-roaches (for/list ([i (in-range 3)]) (mk-unit (+ 13931 i) 'roach 74.0 (+ 31.5 (* 0.5 i)))))
+     (define nex-pair (list (mk-bldg 13310 'nexus 32.0 32.0) (mk-bldg 13311 'nexus 58.0 32.0)))
+     (define zealot-at-choke (mk-unit 13320 'zealot 64.0 32.0))
+     (define ward-blocked
+       (plan-protoss-spellcaster-micro (list ora-80 zealot-at-choke) e-roaches
+                                       #:claims (make-spell-claims) #:current-frame 6000
+                                       #:ally-buildings nex-pair #:choke-points '((64.0 . 32.0))
+                                       #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0
+                                       #:enemy-base-x 160.0 #:enemy-base-y 160.0))
+     (for ([d (in-list ward-blocked)] #:when (eq? (spell-directive-ability d) 'stasis-ward))
+       (check-true (>= (d2 64.0 32.0 (spell-directive-target-x d) (spell-directive-target-y d)) 2.8)
+                   "OracleStasisTrap must never be planted within <2.8t of friendly Zealot/Immortal"))
+
+     ;; (4) select-mineral-walk-drill-patch filters to <=13.5t of own Main/Nat TH and >19.5t from any enemy TH (FP-4a)
+     (define (mk-min id x y) (hasheq 'id id 'tag id 'type 'mineral-field 'x x 'y y 'mineral-contents 1500))
+     (define bud-min
+       (make-default-fairplay-tactical-budget #:frame 1500 #:cam-x 36.0 #:cam-y 36.0 #:camera-fixated? #t))
+     (define m-safe (mk-min 13401 26.0 32.0))  ;; 6.0t <= 13.5t of own Main (32,32) and >19.5t of enemy TH
+     (define m-far  (mk-min 13402 45.8 32.0))  ;; 13.8t > 13.5t of own Main -> rejected
+     (define m-eth  (mk-min 13403 38.0 32.0))  ;; 12.0t <= 19.5t of proxy enemy TH (50,32) -> rejected
+     (define picked-min
+       (select-mineral-walk-drill-patch (list m-safe m-far m-eth) bud-min 32.0 32.0 40.0 32.0
+                                        #:own-main-nat-pts '((32.0 . 32.0))
+                                        #:enemy-th-pts '((50.0 . 32.0))))
+     (check-not-false picked-min)
+     (check-equal? (vector-ref picked-min 0) 13401
+                   "Drill-patch filter selects only mineral patch <=13.5t of own Main/Nat and >19.5t from enemy TH"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

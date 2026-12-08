@@ -597,6 +597,295 @@
                         #f intent-ht #:ally-upgrades '(psi-storm))
   (check-equal? (squad-registry-owner-of reg-ls 920201) 'home-defense
                 "Main-base last-stand breach (<14t) releases <72e HT immediately into home-defense"))
+
+;; -----------------------------------------------------------------------------
+;; 8. W43-P0-1a: <75e Viper Consume/Staging Hold (>=100e Release) & <75e Infestor Hold
+;; -----------------------------------------------------------------------------
+(test-case "W43-1: <75e Viper routes to detectors-support Consume (>=100e release) or staging; <75e Infestor holds until >=75e"
+  (define z-bldgs
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+  (define intent-z
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:harass-enabled? #f
+     #:primary-objective-xy '(150.0 . 150.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (define roach-core (mk-many 'roach 18 92.0 92.0 1.8))
+  (define vpr-50 (mk-unit 'viper 52.0 34.0 #:id 930101 #:energy 50.0 #:flying? #t))
+  (define vpr-72 (mk-unit 'viper 90.0 90.0 #:id 930102 #:energy 72.0 #:flying? #t))
+  (define inf-50 (mk-unit 'infestor 91.0 91.0 #:id 930201 #:energy 50.0))
+  (define reg-v (make-squad-registry))
+  (step-squad-registry! reg-v
+                        (build-frame-perception 24000 (append (list vpr-50 vpr-72 inf-50) roach-core) z-bldgs '() '()
+                                                #:supply-used 186 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-z)
+  (check-equal? (squad-registry-owner-of reg-v 930101) 'detectors-support
+                "Fresh 50e Viper must route to detectors-support for Consume recharge, never main-army")
+  (check-equal? (squad-registry-owner-of reg-v 930102) 'detectors-support
+                "72e Viper (<75e Abduct floor) must route to detectors-support for Consume")
+  (check-equal? (squad-registry-owner-of reg-v 930201) 'reinforce-staging
+                "50e Infestor (<75e FungalGrowth floor) must hold in reinforce-staging")
+  ;; Hysteresis hold at 90e for recharging Viper, while 76e Infestor promotes to main-army
+  (step-squad-registry! reg-v
+                        (build-frame-perception 24100
+                                                (append (list (hash-set vpr-50 'energy 90.0)
+                                                              (hash-set vpr-72 'energy 102.0)
+                                                              (hash-set inf-50 'energy 76.0))
+                                                        roach-core)
+                                                z-bldgs '() '()
+                                                #:supply-used 186 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-z)
+  (check-equal? (squad-registry-owner-of reg-v 930101) 'detectors-support
+                "Recharging Viper at 90e holds hysteresis in detectors-support until >=100e")
+  (check-equal? (squad-registry-owner-of reg-v 930102) 'main-army
+                ">=100e Viper releases from Consume hold into main-army")
+  (check-equal? (squad-registry-owner-of reg-v 930201) 'main-army
+                ">=75e Infestor promotes into main-army")
+  ;; Without any >500 HP safe Zerg building, <75e Viper holds in reinforce-staging (not main-army)
+  (define low-hp-hat (list (mk-bldg 'hatchery 32.0 32.0 #:hp 350.0 #:sh 0.0)))
+  (define reg-v2 (make-squad-registry))
+  (step-squad-registry! reg-v2
+                        (build-frame-perception 24200 (cons vpr-50 roach-core) low-hp-hat '() '()
+                                                #:supply-used 186 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-z)
+  (check-equal? (squad-registry-owner-of reg-v2 930101) 'reinforce-staging
+                "50e Viper without >500 HP Consume building holds in reinforce-staging instead of suiciding"))
+
+;; -----------------------------------------------------------------------------
+;; 9. W43-P0-1b: Pre-Morph Corruptor Staging (<4 BroodLords + GreaterSpire >=50% + Air Share <0.25)
+;; -----------------------------------------------------------------------------
+(test-case "W43-2: Stages up to (4 - BL_count) morph-parent Corruptors when GreaterSpire ready/>=50% & enemy-air-share <0.25"
+  (define morphing-spire
+    (hash-set (mk-bldg 'spire 35.0 35.0 #:hp 850.0 #:sh 0.0)
+              'orders (list (hasheq 'ability-id 1220 'progress 0.62))))
+  (define z-bldgs
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+          morphing-spire))
+  (define intent-bl
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:harass-enabled? #f
+     #:primary-objective-xy '(152.0 . 152.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (define gnd-core (mk-many 'roach 16 96.0 96.0 1.8))
+  (define bl-1 (mk-unit 'brood-lord 94.0 94.0 #:id 940001 #:flying? #t))
+  (define corrs-5
+    (for/list ([i (in-range 5)])
+      (mk-unit 'corruptor (+ 94.0 (* i 0.5)) 95.0 #:id (+ 940100 i) #:flying? #t)))
+  (define enemy-gnd (mk-many 'marauder 10 148.0 148.0 1.8))
+  (define reg-bl (make-squad-registry))
+  (step-squad-registry! reg-bl
+                        (build-frame-perception 25000 (append (cons bl-1 corrs-5) gnd-core) z-bldgs enemy-gnd '()
+                                                #:supply-used 170 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-bl)
+  ;; With 1 live BroodLord, 4 - 1 = 3 nearest Corruptors hold in reinforce-staging; 2 surplus join main-army!
+  (define staged-corrs
+    (filter (lambda (cid) (eq? (squad-registry-owner-of reg-bl cid) 'reinforce-staging))
+            '(940100 940101 940102 940103 940104)))
+  (define main-corrs
+    (filter (lambda (cid) (eq? (squad-registry-owner-of reg-bl cid) 'main-army))
+            '(940100 940101 940102 940103 940104)))
+  (check-equal? (length staged-corrs) 3 "Holds exactly (4 - 1) = 3 morph-parent Corruptors in reinforce-staging")
+  (check-equal? (length main-corrs) 2 "Surplus Corruptors beyond 4-BL parent quota join main-army")
+  ;; Once 4 BroodLords/cocoons exist, all remaining Corruptors release into main-army
+  (define bls-4 (cons bl-1 (mk-many 'brood-lord 3 93.0 93.0 1.2 #:flying? #t)))
+  (define corrs-at-front
+    (for/list ([c (in-list corrs-5)]) (hash-set* c 'x 95.0 'y 95.0)))
+  (step-squad-registry! reg-bl
+                        (build-frame-perception 25120 (append bls-4 corrs-at-front gnd-core) z-bldgs enemy-gnd '()
+                                                #:supply-used 182 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-bl)
+  (for ([cid (in-list '(940100 940101 940102 940103 940104))])
+    (check-equal? (squad-registry-owner-of reg-bl cid) 'main-army
+                  "Once >=4 BroodLords exist, all Corruptors release to main-army")))
+
+;; -----------------------------------------------------------------------------
+;; 10. W43-P0-2a: 2688f 'cleared Pad Expiry & Zero-Army Multi-Prong + Air-Corner Cleanup
+;; -----------------------------------------------------------------------------
+(test-case "W43-3a: 2688f 'cleared pad expiry, zero-army air-corner sweep with known ground bldg & >20-sup 3-prong sweep"
+  (define t-ths (list (mk-bldg 'orbital-command 32.0 32.0 #:sh 0.0)))
+  (define sweep-bio (append (mk-many 'marine 30 92.0 92.0 2.0)
+                            (mk-many 'marauder 12 93.0 92.5 2.0))) ; 54.0 combat supply (>=40.0)
+  (define spot-med (mk-unit 'medivac 90.0 90.0 #:id 950001 #:flying? #t #:cargo 0))
+  (define intent-swp
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:harass-enabled? #t
+     #:primary-objective-xy '(152.0 . 152.0)
+     #:defend-bases-xy '((32.0 . 32.0))))
+  (define owm-zero (mk-owm-summary 35000 'Terran 0.0 0.0 (hasheq 'supply-depot 1) 0))
+  (define reg-swp (make-squad-registry))
+  ;; 1. Zero-army cleanup (<6 enemy army sup, >=40 ally sup) activates air-corner sweep EVEN with known ground depot
+  ;;    AND splits >20.0 total supply across harass-prong-a and harass-prong-b simultaneously!
+  (define depot-ne (mk-bldg 'supply-depot 152.0 152.0 #:id 950101 #:hp 400.0 #:sh 0.0))
+  (step-squad-registry! reg-swp
+                        (build-frame-perception 34900 (cons spot-med sweep-bio) t-ths '() (list depot-ne)
+                                                #:supply-used 120 #:supply-cap 200 #:race 'Terran)
+                        owm-zero intent-swp)
+  (define-values (svs-z _ndz _hbz)
+    (step-squad-registry! reg-swp
+                          (build-frame-perception 35000 (cons spot-med sweep-bio) t-ths '() (list depot-ne)
+                                                  #:supply-used 120 #:supply-cap 200 #:race 'Terran)
+                          owm-zero intent-swp))
+  (define rsq-z (hash-ref (squad-registry-squads reg-swp) 'recon-scout))
+  (check-true (or (<= (squad-record-objective-x rsq-z) 12.0) (>= (squad-record-objective-x rsq-z) 188.0)
+                  (<= (squad-record-objective-y rsq-z) 12.0) (>= (squad-record-objective-y rsq-z) 188.0))
+              "Zero-army cleanup activates 12-pt air-corner sweep on recon flyer even while ground bldg is known")
+  (define ha-z (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z))
+  (define hb-z (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-b)) svs-z))
+  (check-not-false ha-z "Zero-army cleanup populates harass-prong-a")
+  (check-not-false hb-z "Zero-army cleanup populates harass-prong-b simultaneously")
+  (check-true (> (+ (squad-view-supply ha-z) (squad-view-supply hb-z)) 20.0)
+              "Zero-army cleanup lifts the <=20.0-supply multi-prong cap across 3 simultaneous sweep prongs")
+  ;; 2. Stamp (152, 152) 'cleared at f=35100; before 2688f (f=37000) it stays cleared, after >2688f (f=37900) it expires!
+  (define bio-at-ne (for/list ([u (in-list sweep-bio)]) (hash-set* u 'x 151.0 'y 151.0)))
+  (define fp-clear
+    (build-frame-perception 35100 (cons spot-med bio-at-ne) t-ths '() '()
+                            #:supply-used 120 #:supply-cap 200 #:race 'Terran))
+  (step-squad-registry! reg-swp fp-clear owm-zero intent-swp)
+  (define bio-mid (for/list ([u (in-list sweep-bio)]) (hash-set* u 'x 95.0 'y 95.0)))
+  (define fp-37000
+    (build-frame-perception 37000 bio-mid t-ths '() '() #:supply-used 120 #:supply-cap 200 #:race 'Terran))
+  (define v-ht (squad-registry-visited-sweep-pads reg-swp))
+  (check-false (let ([p (select-exposed-outer-enemy-expansion fp-37000 owm-zero '((32.0 . 32.0)) 152.0 152.0 152.0 40.0 #:visited-ht v-ht)])
+                 (and p (< (dist2d (car p) (cdr p) 152.0 152.0) 8.0)))
+               "Before 2688f TTL, 'cleared enemy-main pad remains excluded")
+  (define fp-37900
+    (build-frame-perception 37900 bio-mid t-ths '() '() #:supply-used 120 #:supply-cap 200 #:race 'Terran))
+  (step-squad-registry! reg-swp fp-37900 owm-zero intent-swp)
+  (define exp-after-ttl
+    (select-exposed-outer-enemy-expansion fp-37900 owm-zero '((32.0 . 32.0)) 152.0 152.0 152.0 40.0 #:visited-ht v-ht))
+  (check-true (and exp-after-ttl (< (dist2d (car exp-after-ttl) (cdr exp-after-ttl) 152.0 152.0) 8.0))
+              "After 2688f (120s) TTL, 'cleared enemy-main pad expires and is re-targeted"))
+
+;; -----------------------------------------------------------------------------
+;; 11. W43-P0-2b/c/d: 672f Live-Visible Stall Rotation, Void/AA Ground Filter & Home Re-Anchor
+;; -----------------------------------------------------------------------------
+(test-case "W43-3b: 672f live-visible ramp stall rotates to alt base; ground squad skips void/<4-AA air; dead Main re-anchors home-xy"
+  (define t-ths (list (mk-bldg 'orbital-command 32.0 32.0 #:sh 0.0)))
+  (define ramp-army (append (mk-many 'marauder 10 130.0 130.0 1.2)
+                            (mk-many 'marine 14 129.5 129.5 1.2)))
+  (define live-ramp-depot (mk-bldg 'supply-depot 140.0 140.0 #:id 960101 #:hp 400.0 #:sh 0.0))
+  (define live-main-cc (mk-bldg 'orbital-command 146.0 146.0 #:id 960102 #:hp 1500.0 #:sh 0.0))
+  (define alt-outer-oc (mk-bldg 'orbital-command 86.0 28.0 #:id 960103 #:hp 1500.0 #:sh 0.0))
+  (define intent-ramp
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:harass-enabled? #f
+     #:primary-objective-xy '(146.0 . 146.0)
+     #:defend-bases-xy '((32.0 . 32.0))))
+  (define reg-ramp (make-squad-registry))
+  (define (step-ramp! f)
+    (step-squad-registry! reg-ramp
+                          (build-frame-perception f ramp-army t-ths '() (list live-ramp-depot live-main-cc alt-outer-oc)
+                                                  #:supply-used 130 #:supply-cap 200 #:race 'Terran)
+                          #f intent-ramp))
+  (step-ramp! 40000)
+  (define msq-r0 (hash-ref (squad-registry-squads reg-ramp) 'main-army))
+  (check-true (< (dist2d (squad-record-objective-x msq-r0) (squad-record-objective-y msq-r0) 140.0 140.0) 12.0)
+              "Initially targets live-visible enemy ramp/main cluster")
+  (step-ramp! 40700) ; >= 672f (30s) with <2.5t vanguard progress & 0 enemy damage on LIVE-VISIBLE ramp!
+  (define msq-r1 (hash-ref (squad-registry-squads reg-ramp) 'main-army))
+  (check-true (< (dist2d (squad-record-objective-x msq-r1) (squad-record-objective-y msq-r1) 86.0 28.0) 4.0)
+              ">=672f stalled live-visible ramp objective rotates cleanly to undefended outer OrbitalCommand @(86, 28)")
+  ;; 3c. Ground squad (5 Marauders + 2 Marines = 2.0 < 4.0 AA sup, plus Medivac healer) ignores void-edge enemy Medivac!
+  (define reg-void (make-squad-registry))
+  (define marauders-low-aa
+    (append (mk-many 'marauder 5 110.0 110.0 1.0)
+            (mk-many 'marine 2 110.5 110.5 0.8)
+            (list (mk-unit 'medivac 109.0 109.0 #:flying? #t))))
+  (define void-medivac (hash-set (mk-unit 'medivac 2.0 150.0 #:id 960201 #:flying? #t) 'pathable? #f))
+  (step-squad-registry! reg-void
+                        (build-frame-perception 41000 marauders-low-aa t-ths (list void-medivac) (list alt-outer-oc)
+                                                #:supply-used 90 #:supply-cap 200 #:race 'Terran)
+                        #f intent-ramp)
+  (define msq-vd (hash-ref (squad-registry-squads reg-void) 'main-army))
+  (check-true (< (dist2d (squad-record-objective-x msq-vd) (squad-record-objective-y msq-vd) 86.0 28.0) 4.0)
+              "Ground squad (<4 AA sup / void terrain) ignores void-edge Medivac and targets playable ground base")
+  ;; 3d. Dynamic home-xy re-anchor when starting Main @(32, 32) is dead and oldest living TownHall is @(92, 36)!
+  (define reg-reanch (make-squad-registry))
+  (define th-start (mk-bldg 'orbital-command 32.0 32.0 #:id 960301 #:sh 0.0))
+  (define th-exp (mk-bldg 'orbital-command 92.0 36.0 #:id 960302 #:sh 0.0))
+  (define intent-re (make-default-macro-tactical-intent #:primary-objective-xy '(150.0 . 150.0) #:defend-bases-xy '((92.0 . 36.0))))
+  (step-squad-registry! reg-reanch
+                        (build-frame-perception 1000 ramp-army (list th-start th-exp) '() '() #:supply-used 90 #:supply-cap 200 #:race 'Terran)
+                        #f intent-re)
+  ;; Now starting Main @(32, 32) is destroyed; an enemy Marine stranded at dead Main @(33, 33) must NOT trigger home-breach?!
+  (define-values (_svr _ndr hb-dead-main?)
+    (step-squad-registry! reg-reanch
+                          (build-frame-perception 5000 ramp-army (list th-exp) (list (mk-unit 'marine 33.0 33.0)) '()
+                                                  #:supply-used 90 #:supply-cap 200 #:race 'Terran)
+                          #f intent-re))
+  (check-false hb-dead-main? "Dead starting Main with 0 living allied buildings within 18t re-anchors home-xy to living TownHall"))
+
+;; -----------------------------------------------------------------------------
+;; 12. W43-P0-5: >=4 Heavy-Ground 56-Sup Regroup, Home-Camp Counter-Wave & >=14-Sup Wave Batching
+;; -----------------------------------------------------------------------------
+(test-case "W43-4: >=4 Immortal/Archon/Lurker 56-sup regroup, >=18..24-sup home-camp counter-wave & >=14-sup >22t wave batching"
+  (define z-ths
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 92.0 36.0 #:hp 1500.0 #:sh 0.0)))
+  (define drones-52 (mk-many 'drone 52 34.0 34.0 3.0))
+  (define intent-z3
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:harass-enabled? #f
+     #:primary-objective-xy '(154.0 . 154.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (92.0 . 36.0))))
+  ;; 4a. >=4 Immortal + Archon heavy-ground anchors (36 enemy front sup -> old floor 24.5) holds 36-sup Roach wave until >=56 sup!
+  (define immo-archon-ball
+    (append (mk-many 'immortal 3 146.0 146.0 1.5)
+            (mk-many 'archon 2 147.0 147.0 1.5)
+            (mk-many 'stalker 8 145.0 145.0 1.8)))
+  (define reg-hg (make-squad-registry))
+  (define roach-36 (mk-many 'roach 18 52.0 33.0 1.8))
+  (step-squad-registry! reg-hg
+                        (build-frame-perception 19000 (append drones-52 roach-36) z-ths immo-archon-ball '()
+                                                #:supply-used 90 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-z3)
+  (check-equal? (length (squad-registry-tags-for reg-hg 'main-army)) 0
+                "36-sup wave must hold in reinforce-staging for >=56-sup floor against >=4 Immortal/Archon anchors")
+  (define roach-58 (append roach-36 (mk-many 'roach 11 53.0 33.5 1.8)))
+  (step-squad-registry! reg-hg
+                        (build-frame-perception 19050 (append drones-52 roach-58) z-ths immo-archon-ball '()
+                                                #:supply-used 112 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-z3)
+  (check-equal? (length (squad-registry-tags-for reg-hg 'main-army)) 29 ">=56-sup wave promotes together against Immortal/Archon ball")
+  ;; 4b. Outer 3rd-base camp (@(96, 36)) with >=2 safe bases (@(32, 32) & @(54, 32)) stages >=18..24-sup counter-wave!
+  (define camp-enemy (append (mk-many 'stalker 8 96.0 36.0 1.5) (mk-many 'zealot 4 95.0 36.0 1.5))) ; 24 enemy sup at 3rd base
+  (define reg-cw (make-squad-registry))
+  (define hatch-10 (mk-many 'roach 5 52.0 32.0 1.2))
+  (step-squad-registry! reg-cw
+                        (build-frame-perception 19200 (append drones-52 hatch-10) z-ths camp-enemy '()
+                                                #:supply-used 64 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-z3)
+  (check-equal? (length (squad-registry-tags-for reg-cw 'home-defense)) 0
+                "10-sup trickle must NOT drip-feed 1-by-1 into outer 3rd-base camp while >=2 safe bases remain")
+  (check-equal? (length (squad-registry-tags-for reg-cw 'reinforce-staging)) 5)
+  (define hatch-24 (append hatch-10 (mk-many 'roach 7 52.5 32.5 1.5)))
+  (step-squad-registry! reg-cw
+                        (build-frame-perception 19240 (append drones-52 hatch-24) z-ths camp-enemy '()
+                                                #:supply-used 78 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-z3)
+  (check-equal? (length (squad-registry-tags-for reg-cw 'reinforce-staging)) 0 "24-sup counter-wave unleashes cohesively")
+  ;; 4c. Long-distance (>22.0t from main-army) + enemy_val >= 2200 holds <14.0-sup reinforce-staging in 'regroup until >=14.0 sup!
+  (define reg-ld (make-squad-registry))
+  (define fwd-64 (mk-many 'roach 32 124.0 124.0 2.0))
+  (define owm-2600 (mk-owm-summary 20000 'Protoss 38.0 2600.0))
+  (step-squad-registry! reg-ld (build-frame-perception 20000 (append drones-52 fwd-64) z-ths '() '() #:supply-used 118 #:supply-cap 200 #:race 'Zerg) owm-2600 intent-z3)
+  (define rear-10 (mk-many 'roach 5 36.0 36.0 1.0)) ; 10.0 sup (>=6.0 old floor, <14.0!), >22.0t from (124, 124)
+  (define-values (sv-ld10 _nd10 _hb10)
+    (step-squad-registry! reg-ld (build-frame-perception 20030 (append drones-52 fwd-64 rear-10) z-ths '() '() #:supply-used 128 #:supply-cap 200 #:race 'Zerg) owm-2600 intent-z3))
+  (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) sv-ld10)) 'regroup
+                "10.0-sup (<14.0) rear spawn >22t from main-army vs >=2200 enemy val holds 'regroup at stage-anchor")
+  (define rear-14 (append rear-10 (mk-many 'roach 2 36.5 36.5 0.8))) ; 14.0 sup -> releases convoy!
+  (define-values (sv-ld14 _nd14 _hb14)
+    (step-squad-registry! reg-ld (build-frame-perception 20060 (append drones-52 fwd-64 rear-14) z-ths '() '() #:supply-used 132 #:supply-cap 200 #:race 'Zerg) owm-2600 intent-z3))
+  (check-not-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) sv-ld14)) 'regroup
+                    ">=14.0-sup batch releases out of 'regroup to march as cohesive convoy"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

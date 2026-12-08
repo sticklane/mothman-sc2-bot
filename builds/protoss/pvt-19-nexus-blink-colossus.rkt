@@ -20,10 +20,11 @@
    [26  twilight-council]                             ; 2:31 Fast Twilight for Blink vs Mine drop
    [@twilight blink #:chrono #t]                      ; 3:09 Blink
    [30  robotics-facility]                            ; 3:18 Robotics Facility for Observer
+   [31  gateway]                                      ; Gateway #2 before 3rd Nexus
    [32  stalker 3]
+   [34  gateway]                                      ; Gateway #3 (3-Gate Blink convergence before 3rd Nexus)
    [@robo observer]                                   ; 3:55 Observer #1
    [38  expand]                                       ; 4:02 3rd Nexus (#3)
-   [42  gateway +2]                                   ; 3-Gate Blink convergence
    [46  assimilator +2]
    [54  robotics-bay]                                 ; 5:05 Colossus tech
    [58  forge])

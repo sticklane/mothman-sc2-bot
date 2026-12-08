@@ -26,7 +26,8 @@
    [34  barracks-reactor]
    [42  engineering-bay]                              ; 4:44 +1 Infantry Weapons & Turret unlock
    [44  refinery #:total 3]
-   [52  expand #:placement in-main-safe])             ; 5:35 3rd Command Center (#3) after Bio-Medivac spike
+   [52  expand #:placement in-main-safe]              ; 5:35 3rd Command Center (#3) after Bio-Medivac spike
+   [58  barracks +2])                                 ; 5-Rax macro infrastructure before GhostAcademy handoff
 
   #:energy
   (#:mule-policy hold-one-scan-on-cloak-risk #:scan-reserve-sec 220.0)
