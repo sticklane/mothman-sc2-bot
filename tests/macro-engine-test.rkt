@@ -4201,12 +4201,14 @@
                   "w30-c4: Split-map 4-prong army + 5 bases + heavy stealth yields >= 3.5 active fronts")
       (check-true (> (compute-marginal-detector-net-value inp-4f #:n-det 2) 0.0)
                   "w30-c5: 4-front active-cloak state has positive marginal NetValue for 3rd Observer")
-      (check-true (< (compute-marginal-detector-net-value inp-4f #:n-det 3) 0.0)
-                  "w34-c5b: Active-cloak Observer cap rejects 4th+ Observer to prevent Robo noncombat waste"))
+      (check-true (> (compute-marginal-detector-net-value inp-4f #:n-det 4) 0.0)
+                  "w41-c5a: 5-base heavy-stealth state has positive marginal NetValue up to 5th Observer")
+      (check-true (< (compute-marginal-detector-net-value inp-4f #:n-det 5) 0.0)
+                  "w41-c5b: 5-base dynamic active-cloak Observer cap rejects 6th+ Observer to prevent Robo noncombat waste"))
     (define out-4f (step-macro-engine! st-4f inp-4f))
     (set! obs-cnt-4f (+ obs-cnt-4f (orders-count-for-sym (macro-step-output-orders out-4f) 'observer))))
-  (check-equal? obs-cnt-4f 3
-                "w30-c6: Active-cloak stealth state scales to 3 Observers and caps cleanly at <= 3"))
+  (check-equal? obs-cnt-4f 5
+                "w41-c6: 5-base active-cloak stealth state scales dynamically to 5 Observers and caps cleanly at <= 5"))
 
 ;; (w30-d) TC Post-Reaper/Banshee Graduation with `18` Marines (`#5174561` missing Stim/Shield fix):
 ;;   - `Stimpack` and `Combat Shield` achieve top affected-mass ROI and get researched immediately!

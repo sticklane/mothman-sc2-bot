@@ -439,9 +439,19 @@
   (define rem-5s (max 0 (- max-5s ev-5s)))
   (min rem-60s rem-5s))
 
+(define (nuke-evac-minimap-group? group-id)
+  (and (symbol? group-id)
+       (let ([s (symbol->string group-id)])
+         (and (>= (string-length s) 9) ; physics: 9-char "nuke-evac" prefix length
+              (string=? (substring s 0 9) "nuke-evac")))))
+
 (define (selection-batcher-minimap-ready? sb group-id profile frame)
   (define last-f (hash-ref (selection-batcher-minimap-group-last-frame sb) group-id -1000)) ; pro-data: initial ready
-  (>= (- frame last-f) (fairplay-profile-minimap-cmd-cd-loops profile)))
+  (define cd-loops
+    (if (nuke-evac-minimap-group? group-id)
+        8 ; physics: 8f (0.36s) survival Nuke-evac minimap cadence so newly unrooted units evacuate immediately
+        (fairplay-profile-minimap-cmd-cd-loops profile)))
+  (>= (- frame last-f) cd-loops))
 
 (define (selection-batcher-mark-minimap-used! sb group-id frame)
   (hash-set! (selection-batcher-minimap-group-last-frame sb) group-id frame))
@@ -1208,7 +1218,9 @@
   ;; Track move/build intents happening in this very step so same-step queued Move->Gather/Build is blocked
   (define move-tags-this-step (mutable-seteqv))
   (for ([it (in-list locality-admitted-intents)]
-        #:when (move-or-hold-ability? (intent-cmd-ability-id it)))
+        #:when (or (move-or-hold-ability? (intent-cmd-ability-id it))
+                   (and (= (intent-cmd-ability-id it) 1) ; physics: AbilityId.SMART = 1 point-target move
+                        (eq? (intent-cmd-target-kind it) 'point))))
     (for ([t (in-list (intent-cmd-unit-tags it))])
       (set-add! move-tags-this-step t)))
 
@@ -1229,18 +1241,21 @@
                   (and (= prio prev-p) (eq? grp-id 'nova-ball)))
           (hash-set! tag->prio-ht t prio)
           (hash-set! tag->group-ht t grp-id)))
+      (define unit-smart-cmd?
+        (and (= ab-id 1) ; physics: AbilityId.SMART = 1 right-click unit target audits as worker-gather/return
+             (eq? (intent-cmd-target-kind it) 'unit)))
       (cond
         ;; Never allow explicit HARVEST_RETURN (3667) overrides or loop-0 worker splits
         [(harvest-return-ability? ab-id) acc]
-        [(and (= frame 0) (harvest-gather-ability? ab-id)) acc]
-        ;; Never allow queued Move -> Build (push-probe-with-building) or Move -> Gather
+        [(and (= frame 0) (or (harvest-gather-ability? ab-id) unit-smart-cmd?)) acc]
+        ;; Never allow queued Move -> Build (push-probe-with-building) or Move -> Gather/Smart
         [(and (intent-cmd-queue? it)
-              (or (harvest-gather-ability? ab-id) (build-placement-ability? ab-id))
+              (or (harvest-gather-ability? ab-id) (build-placement-ability? ab-id) unit-smart-cmd?)
               (ormap (lambda (t) (set-member? move-tags-this-step t))
                      (intent-cmd-unit-tags it)))
          acc]
-        ;; Enforce 32-loop post-move / post-build gather guard per worker tag (0 decel skips!)
-        [(harvest-gather-ability? ab-id)
+        ;; Enforce 32-loop post-move / post-build gather & unit-SMART guard per worker tag (0 decel skips!)
+        [(or (harvest-gather-ability? ab-id) unit-smart-cmd?)
          (define safe-wtags
            (for/list ([t (in-list (intent-cmd-unit-tags it))]
                       #:when (and (not (set-member? move-tags-this-step t))
@@ -1487,7 +1502,9 @@
                    (move-or-hold-ability? ab-id))
            (for ([t (in-list tags)])
              (hash-set! worker-mb-ht t frame)))
-         (when (harvest-gather-ability? ab-id)
+         (when (or (harvest-gather-ability? ab-id)
+                   (and (= ab-id 1) ; physics: AbilityId.SMART = 1 unit-target audits as worker-gather
+                        (eq? (fairplay-unit-cmd-target-kind cmd) 'unit)))
            (for ([t (in-list tags)])
              (hash-set! worker-gather-ht t frame)))
          ;; Clear straggler wait timestamps for all admitted tags & update combat batch ratio counters

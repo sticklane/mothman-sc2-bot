@@ -499,6 +499,196 @@
          (if (and has-mins? (not doomed-under-siege?)) 1 0)))
      (if (and (= cnt 0) exp-recovering?) (max 1 r-bases) cnt)]))
 
+(define (th-order-is-worker? ord)
+  (cond
+    [(exact-integer? ord) (and (memv ord '(524 1006 1342)) #t)] ; sc2-constant: TrainSCV(524), TrainProbe(1006), TrainDrone(1342)
+    [(symbol? ord)
+     (and (memq ord '(scv probe drone train-scv train-probe nexustrain-probe commandcentertrain-scv larvatrain-drone)) #t)]
+    [(hash? ord)
+     (or (th-order-is-worker? (hash-ref ord 'ability-id #f))
+         (th-order-is-worker? (hash-ref ord 'ability #f))
+         (th-order-is-worker? (hash-ref ord 'unit #f))
+         (th-order-is-worker? (hash-ref ord 'type #f)))]
+    [else #f]))
+
+(define (count-th-in-progress-worker-orders input fp w-sym)
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define explicit-pend
+    (if (hash? anchors-ht)
+        (max (ht-int anchors-ht 'pending-workers 0)
+             (ht-int anchors-ht 'in-progress-workers 0))
+        0))
+  (define fp-th-orders
+    (if (frame-perception? fp)
+        (+ (fp-ally-in-prog-count fp w-sym)
+           (for/sum ([th (in-list (frame-perception-ally-ths fp))]
+                     #:when (hash? th))
+             (define ords (hash-ref th 'orders #f))
+             (cond
+               [(and (list? ords) (pair? ords))
+                (count th-order-is-worker? ords)]
+               [(or (th-order-is-worker? (hash-ref th 'order-ability-id #f))
+                    (th-order-is-worker? (hash-ref th 'order #f))
+                    (eq? (hash-ref th 'training-probe? #f) #t)
+                    (eq? (hash-ref th 'training-scv? #f) #t)
+                    (eq? (hash-ref th 'training-worker? #f) #t))
+                1]
+               [else 0])))
+        0))
+  (max explicit-pend fp-th-orders))
+
+(define (effective-worker-count-with-th-orders input)
+  (define race (macro-step-input-race input))
+  (define fp (macro-step-input-perception input))
+  (define w-sym (race-worker-sym race))
+  (define harv-w (+ (max 0 (macro-step-input-mineral-harvesters input))
+                    (max 0 (macro-step-input-gas-harvesters input))))
+  (define uc-w (count-equivalent-units (macro-step-input-unit-counts input) w-sym))
+  (define in-prog-th-w (count-th-in-progress-worker-orders input fp w-sym))
+  (if (and (frame-perception? fp) (> (fp-ally-count fp w-sym) 0))
+      (max (+ (max harv-w (fp-ally-count fp w-sym)) in-prog-th-w) uc-w)
+      (+ (max harv-w uc-w) in-prog-th-w)))
+
+(define (count-protoss-home-gateways input fp n-gw)
+  (cond
+    [(not (frame-perception? fp)) n-gw]
+    [else
+     (define anchors-ht (macro-step-input-anchors-xy input))
+     (define fp-nxs
+       (filter-map
+        (lambda (th)
+          (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+               (cons (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))
+        (frame-perception-ally-ths fp)))
+     (define nexus-pts
+       (if (pair? fp-nxs)
+           fp-nxs
+           (if (hash? anchors-ht)
+               (filter-map
+                (lambda (k)
+                  (define p (hash-ref anchors-ht k #f))
+                  (and (pair? p) (real? (car p)) (real? (cdr p))
+                       (cons (exact->inexact (car p)) (exact->inexact (cdr p)))))
+                '(main base natural))
+               '())))
+     (define spatial-gws
+       (filter
+        (lambda (b)
+          (and (hash? b)
+               (memq (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f)) '(gateway warp-gate))
+               (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+        (frame-perception-ally-prod-bldgs fp)))
+     (if (null? nexus-pts)
+         n-gw
+         (let ([home-spatial
+                (for/sum ([b (in-list spatial-gws)])
+                  (define bx (exact->inexact (hash-ref b 'x)))
+                  (define by (exact->inexact (hash-ref b 'y)))
+                  (if (for/or ([np (in-list nexus-pts)])
+                        (<= (+ (sqr (- bx (car np))) (sqr (- by (cdr np)))) 900.0)) ; physics: <= 30.0t^2 home-territory Nexus radius
+                      1
+                      0))])
+           (+ home-spatial (max 0 (- n-gw (length spatial-gws))))))]))
+
+(define WE-BESIEGED-GEYSER-COOLDOWN-FRAMES 2688) ; physics: 120.0s (2688f at 22.4 fps) besieged-geyser rebuild cooldown
+(define *geyser-base-history-table* (make-weak-hasheq))
+
+(define (parse-dead-geyser-rec rec)
+  (cond
+    [(and (list? rec) (>= (length rec) 3) (real? (first rec)) (real? (second rec)) (real? (third rec)))
+     (list (inexact->exact (round (first rec))) (exact->inexact (second rec)) (exact->inexact (third rec)))]
+    [(and (hash? rec) (real? (hash-ref rec 'frame #f)) (real? (hash-ref rec 'x #f)) (real? (hash-ref rec 'y #f)))
+     (list (inexact->exact (round (hash-ref rec 'frame)))
+           (exact->inexact (hash-ref rec 'x))
+           (exact->inexact (hash-ref rec 'y)))]
+    [else #f]))
+
+(define (compute-besieged-vents-from-deaths frame input fp dedup-ready-th-pts live-gs tracked-deaths)
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define explicit-raw
+    (if (hash? anchors-ht)
+        (let ([r1 (hash-ref anchors-ht 'recent-dead-geysers '())]
+              [r2 (hash-ref anchors-ht 'dead-geysers '())])
+          (append (if (list? r1) r1 '()) (if (list? r2) r2 '())))
+        '()))
+  (define all-deaths
+    (filter (lambda (d) (and (>= (- frame (first d)) 0) (< (- frame (first d)) WE-BESIEGED-GEYSER-COOLDOWN-FRAMES)))
+            (append tracked-deaths (filter-map parse-dead-geyser-rec explicit-raw))))
+  (cond
+    [(null? all-deaths) (values 0 #f)]
+    [else
+     (define egrid (frame-perception-enemy-all-grid fp))
+     (define agrid (frame-perception-ally-all-grid fp))
+     (define (siege-outmatches-at? qx qy)
+       (define has-siege-or-pf? #f)
+       (define enemy-thr 0.0)
+       (define local-def 0.0)
+       (fp-grid-for-each-within egrid qx qy 15.0 ; physics: 15.0t Sieged Tank (13.0t) / PF contain threat radius
+         (lambda (e _d2)
+           (define esym (fp-entry-sym e))
+           (when (memq esym '(siege-tank-sieged planetary-fortress))
+             (set! has-siege-or-pf? #t))
+           (when (or (fp-entry-combat? e)
+                     (memq esym '(siege-tank-sieged siege-tank planetary-fortress bunker photon-cannon spine-crawler)))
+             (set! enemy-thr (+ enemy-thr (fp-entry-val e)))))
+         #:include-bldgs? #t)
+       (when has-siege-or-pf?
+         (fp-grid-for-each-within agrid qx qy 16.0 ; physics: 16.0t local base defender radius
+           (lambda (a _d2)
+             (when (and (not (fp-entry-true-worker? a))
+                        (or (fp-entry-combat? a)
+                            (memq (fp-entry-sym a) '(spine-crawler photon-cannon bunker planetary-fortress))))
+               (set! local-def (+ local-def (fp-entry-val a)))))
+           #:include-bldgs? #t))
+       (and has-siege-or-pf? (> enemy-thr local-def)))
+     (for/fold ([blocked 0] [safe-xy #f]) ([pt (in-list dedup-ready-th-pts)])
+       (define tx (car pt)) (define ty (cdr pt))
+       (define base-live-g
+         (count (lambda (g)
+                  (and (hash? g) (real? (hash-ref g 'x #f)) (real? (hash-ref g 'y #f))
+                       (<= (+ (sqr (- (exact->inexact (hash-ref g 'x)) tx))
+                              (sqr (- (exact->inexact (hash-ref g 'y)) ty))) 156.25))) ; physics: 12.5t^2 geyser-to-TH radius
+                live-gs))
+       (define free-v (max 0 (- SC2-GEYSERS-PER-BASE base-live-g)))
+       (define base-ds
+         (filter (lambda (d) (<= (+ (sqr (- (second d) tx)) (sqr (- (third d) ty))) 182.25)) ; physics: 13.5t^2 dead-geyser-to-TH radius
+                 all-deaths))
+       (if (and (> free-v 0) (pair? base-ds)
+                (or (siege-outmatches-at? tx ty)
+                    (for/or ([d (in-list base-ds)]) (siege-outmatches-at? (second d) (third d)))))
+           (values (+ blocked free-v) safe-xy)
+           (values blocked (if (and (> free-v 0) (not safe-xy)) pt safe-xy))))]))
+
+(define (compute-besieged-geyser-cooldown-vents st input fp dedup-ready-th-pts)
+  (define frame (macro-step-input-frame input))
+  (cond
+    [(or (not (frame-perception? fp)) (null? dedup-ready-th-pts))
+     (values 0 #f)]
+    [else
+     (define live-gs (frame-perception-ally-gas-bldgs fp))
+     (define cur-live-ht
+       (for/hash ([g (in-list live-gs)]
+                  #:when (and (hash? g) (real? (hash-ref g 'x #f)) (real? (hash-ref g 'y #f))))
+         (define gx (exact->inexact (hash-ref g 'x)))
+         (define gy (exact->inexact (hash-ref g 'y)))
+         (define vesp (exact->inexact (or (hash-ref g 'vespene-contents #f) (hash-ref g 'vespene #f) 1000.0)))
+         (values (or (hash-ref g 'tag #f) (cons gx gy)) (list gx gy vesp))))
+     (define prev-rec (and st (hash-ref *geyser-base-history-table* st #f)))
+     (define tracked-deaths
+       (if (and (list? prev-rec) (= (length prev-rec) 3) (<= (first prev-rec) frame))
+           (let* ([prev-ht (second prev-rec)]
+                  [old-ds (third prev-rec)]
+                  [new-ds (for/list ([(k v) (in-hash prev-ht)]
+                                     #:when (and (not (hash-has-key? cur-live-ht k))
+                                                 (> (third v) 20.0))) ; physics: > 20G remaining excludes natural depletion
+                            (list frame (first v) (second v)))])
+             (filter (lambda (d) (< (- frame (first d)) WE-BESIEGED-GEYSER-COOLDOWN-FRAMES))
+                     (append new-ds old-ds)))
+           '()))
+     (when st
+       (hash-set! *geyser-base-history-table* st (list frame cur-live-ht tracked-deaths)))
+     (compute-besieged-vents-from-deaths frame input fp dedup-ready-th-pts live-gs tracked-deaths)]))
+
 (define (plan-worker-and-expand! st ledger input bo-front #:goals [goals #f])
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
@@ -515,10 +705,7 @@
 
   (define mw (max 0 (macro-step-input-mineral-harvesters input)))
   (define gw (max 0 (macro-step-input-gas-harvesters input)))
-  (define workers
-    (max (+ mw gw)
-         (count-equivalent-units (macro-step-input-unit-counts input)
-                                 (race-worker-sym race))))
+  (define workers (effective-worker-count-with-th-orders input))
 
   (define r-bases
     (case race
@@ -1149,15 +1336,17 @@
                (>= (+ n-rax n-fac n-sp) (* 2 (min (max 1 r-bases) 3))) ; pro-data: >= 6 total combat facilities on 3 bases
                (or (>= n-rax 4) (>= n-fac 3) (>= (+ n-rax n-fac n-sp) 6)))] ; pro-data: >= 4 primary Rax / >= 3 Fac before 900M 4th CC
       [(Protoss)
-       (define n-gw   (count-equivalent-structures tot 'gateway))
-       (define n-robo (count-equivalent-structures tot 'robotics-facility))
-       (define n-sg   (count-equivalent-structures tot 'stargate))
-       (values (+ (* 5.8 (exact->inexact n-gw))     ; physics: ~5.8 M+G/sec per Gateway/WarpGate
+       (define n-gw    (count-equivalent-structures tot 'gateway))
+       (define home-gw (count-protoss-home-gateways input fp n-gw))
+       (define n-robo  (count-equivalent-structures tot 'robotics-facility))
+       (define n-sg    (count-equivalent-structures tot 'stargate))
+       (values (+ (* 5.8 (exact->inexact home-gw))  ; physics: ~5.8 M+G/sec per home Gateway/WarpGate
                   (* 10.0 (exact->inexact n-robo))  ; physics: ~10.0 M+G/sec per Robotics Facility
                   (* 9.7 (exact->inexact n-sg)))    ; physics: ~9.7 M+G/sec per Stargate
-               (>= (+ n-gw n-robo n-sg) 3) ; pro-data: >= 3 combat facilities before 3rd Nexus
-               (>= (+ n-gw n-robo n-sg) (* 2 (min (max 1 r-bases) 3))) ; pro-data: >= 6 total combat facilities on 3 bases
-               (or (>= n-gw 4) (>= (+ n-gw n-robo n-sg) 6)))] ; pro-data: >= 4 primary Gateways before 900M 4th Nexus
+               (and (>= home-gw 2) ; pro-data: >= 2 home-territory (<= 30.0t) Gateways/WarpGates before 3rd Nexus
+                    (>= (+ home-gw n-robo n-sg) 3)) ; pro-data: >= 3 home combat facilities before 3rd Nexus
+               (>= (+ home-gw n-robo n-sg) (* 2 (min (max 1 r-bases) 3))) ; pro-data: >= 6 total combat facilities on 3 bases
+               (or (>= home-gw 4) (>= (+ home-gw n-robo n-sg) 6)))] ; pro-data: >= 4 primary Gateways before 900M 4th Nexus
       [else
        ;; Zerg Hatcheries ARE Larva production facilities; verify Spawning Pool + Queens before 4th+ Hatchery
        (define n-h (max 1 (count-equivalent-structures tot 'hatchery)))
@@ -1188,10 +1377,16 @@
     (or (and patch-halving-due?
              (or (eq? race 'Zerg) (>= sec 365.0) (>= workers 50))) ; pro-data: P/T 4th TH waits past 6m spike unless <1.5 patches/base
         (< tot-rem-min (* 1350.0 (exact->inexact (max 1 r-bases)))))) ; physics: < 1.5 * 900M patches per base
+  (define protoss-home-gw-b3-cnt
+    (if (eq? race 'Protoss)
+        (count-protoss-home-gateways input fp (count-equivalent-structures tot 'gateway))
+        2))
+  (define protoss-home-gw-b3-ok? (>= protoss-home-gw-b3-cnt 2)) ; pro-data: >= 2 home-territory Gateways before Nexus #3
   (define b3-unlocked?
-    (or b3-backbone-ok?
-        mined-out-emergency-expand?
-        b4-patches-low?
+    (or (and protoss-home-gw-b3-ok?
+             (or b3-backbone-ok?
+                 mined-out-emergency-expand?
+                 b4-patches-low?))
         (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)))
   (define b4-drain-ok?
     (>= b4-fac-drain-sec
@@ -1726,6 +1921,14 @@
                      (>= (resource-ledger-avail-gas ledger) 150)))) ; physics: 150G ready for High Templar #1
        350] ; physics: 300M Colossus #1 + 50M Probe headroom before 4th Nexus
       [(and (eq? race 'Zerg)
+            (>= r-bases 3)
+            (>= bel-enemy-val-raw 1200.0)
+            (> (count-equivalent-structures rdy 'hive) 0)
+            (> (count-equivalent-structures rdy 'ultralisk-cavern) 0)
+            (= (count-equivalent-units units 'ultralisk) 0)
+            (>= (resource-ledger-avail-gas ledger) 180)) ; physics: >= 180G ready in hand for 275M/200G Ultralisk #1
+       275] ; physics: 275M Ultralisk #1 headroom before 4th+ Hatchery siphons 300M
+      [(and (eq? race 'Zerg)
             (= t-bases 3)
             (>= bel-enemy-val-raw 1200.0)
             (> (count-equivalent-structures rdy 'lurker-den) 0)
@@ -1948,8 +2151,10 @@
          (if (and (pair? dedup-ready-th-pts) (>= raw-grounded-th-cnt r-bases))
              (length dedup-ready-th-pts)
              r-bases)))
+  (define-values (besieged-cooldown-vents safe-geyser-th-xy)
+    (compute-besieged-geyser-cooldown-vents st input fp dedup-ready-th-pts))
   (define max-vents-on-active-bases
-    (* SC2-GEYSERS-PER-BASE grounded-th-vent-bases))
+    (max 0 (- (* SC2-GEYSERS-PER-BASE grounded-th-vent-bases) besieged-cooldown-vents)))
   (define same-step-geysers
     (+ (for/sum ([req (in-list (ledger-committed-requests ledger))]
                  #:when (eq? (ledger-request-id req) geyser-sym))
@@ -2032,7 +2237,7 @@
                       'worker
                       0.0
                       1
-                      #f
+                      safe-geyser-th-xy
                       'geyser-stoichiometry))
     (ledger-try-commit! ledger greq))
 
@@ -2060,10 +2265,7 @@
   (define ally-sup (worker-expand-plan-ally-army-supply plan))
   (define fp (macro-step-input-perception input))
   (define w-sym (race-worker-sym race))
-  (define workers
-    (max (+ (macro-step-input-mineral-harvesters input)
-            (macro-step-input-gas-harvesters input))
-         (count-equivalent-units (macro-step-input-unit-counts input) w-sym)))
+  (define workers (effective-worker-count-with-th-orders input))
   (define committed-this-step
     (for/sum ([r (in-list (ledger-committed-requests ledger))]
               #:when (eq? (ledger-request-id r) w-sym))

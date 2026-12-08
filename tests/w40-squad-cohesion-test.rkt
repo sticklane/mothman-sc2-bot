@@ -154,7 +154,8 @@
   (check-equal? (length (squad-registry-tags-for reg 'main-army)) 0
                 "48-supply wave must still hold for cohesive deathball mass against 120-sup enemy")
 
-  ;; 1c. 84-supply assembled deathball (>= 81.6 regroup-sup-floor) promotes cohesively to 'main-army!
+  ;; 1c. Under Wave 41 200/200 maxout deathball parity (70w >= 60, 120e >= 100 -> 0.82 * 120 = 98.4 floor, cap 116),
+  ;;     84-supply (154/200) still holds, and 100-supply (170/200 >= 98.4) promotes cohesively to 'main-army!
   (define wave-84 (append wave-48
                           (mk-many 'immortal 5 57.5 54.0 1.5)
                           (mk-many 'archon 4 58.0 53.5 1.5))) ; 48 + 20 + 16 = 84 supply
@@ -162,8 +163,17 @@
     (build-frame-perception 18080 (append probes-70 wave-84) nexuses-5 '() '()
                             #:minerals 600 #:vespene 300 #:supply-used 154 #:supply-cap 200 #:race 'Protoss))
   (step-squad-registry! reg fp-84 owm-heavy intent)
-  (check-equal? (length (squad-registry-tags-for reg 'main-army)) (length wave-84)
-                "84-supply cohesive deathball promotes together into main-army")
+  (check-equal? (length (squad-registry-tags-for reg 'main-army)) 0
+                "84-supply (154/200) holds against 120-sup maxout deathball until >= 98.4 army supply")
+  (define wave-100 (append wave-84
+                           (mk-many 'immortal 2 57.2 53.8 1.5)
+                           (mk-many 'archon 2 58.2 53.2 1.5))) ; 84 + 8 + 8 = 100 supply (>= 98.4 floor)
+  (define fp-100
+    (build-frame-perception 18090 (append probes-70 wave-100) nexuses-5 '() '()
+                            #:minerals 400 #:vespene 200 #:supply-used 170 #:supply-cap 200 #:race 'Protoss))
+  (step-squad-registry! reg fp-100 owm-heavy intent)
+  (check-equal? (length (squad-registry-tags-for reg 'main-army)) (length wave-100)
+                "100-supply (170/200) cohesive deathball promotes together into main-army")
   (check-equal? (length (squad-registry-tags-for reg 'reinforce-staging)) 0)
 
   ;; 1d. Near-maxout release (>= 184 supply-used) immediately releases even a 24-supply cohort

@@ -216,6 +216,11 @@
      (define hold-scan-hint?
        (and hints (eq? (bo-energy-hints-mule-policy hints) 'hold-one-scan-on-cloak-risk)))
      (define cloak-known-ab? (or (>= cloak-risk 0.45) hold-scan-hint?)) ; governor-param: >= 0.45 cloak risk holds Scan energy
+     (define anchors-ab (macro-step-input-anchors-xy input))
+     (define nuke-alert-ab?
+       (and (hash? anchors-ab) (and (hash-ref anchors-ab 'nuke-alert-active? #f) #t)))
+     (define nuke-pts-ab
+       (if (hash? anchors-ab) (hash-ref anchors-ab 'nuke-points '()) '()))
      (define mule-pol
        (evaluate-terran-mule-policy
         #:latch latch
@@ -230,6 +235,8 @@
         #:under-pressure? under-pressure?
         #:cloak-threat-known? cloak-known-ab?
         #:owm-tech-entropy entropy
+        #:nuke-alert-active? nuke-alert-ab?
+        #:nuke-points nuke-pts-ab
         #:perception fp))
      (define depot-infos
        (extract-terran-supply-drop-depots fp))
@@ -262,7 +269,6 @@
          (macro-oc-info-tag oc)))
      (define-values (fog-splash-xy en-tech-x en-tech-y)
        (resolve-terran-fog-splash-and-tech-xy input owm fp frame posture))
-     (define anchors-ab (macro-step-input-anchors-xy input))
      (define runtime-scan-loop
        (and (hash? anchors-ab)
             (real? (hash-ref anchors-ab 'last-proactive-scan-loop #f))

@@ -467,7 +467,10 @@
     "/tmp/prod_replays_w34"
     "/tmp/prod_replays_w35"
     "/tmp/prod_replays_w36"
-    "/tmp/prod_replays_w37"))
+    "/tmp/prod_replays_w37"
+    "/tmp/prod_replays_w38"
+    "/tmp/prod_replays_w39"
+    "/tmp/prod_replays_w40"))
 
 (define (replay-content-fingerprint path)
   (with-handlers ([exn:fail? (lambda (_) #f)])
@@ -1890,6 +1893,27 @@
         (list->vector pairs)))
     (define n-mono (vector-length mono-pairs))
 
+    ;; Visible-army ceteris-paribus monotonicity pairs across all 9 matchups:
+    ;; Seeing larger visible enemy army (0 < 600 < 1500 < 3000) must strictly increase p50 & p80.
+    (define vis-mono-pairs
+      (let ([vpairs '()])
+        (for* ([our-r (in-list '(Zerg Terran Protoss))]
+               [en-r  (in-list '(Zerg Terran Protoss))]
+               [vpr   (in-list '((600.0 . 0.0) (1500.0 . 600.0) (3000.0 . 1500.0)))])
+          (define v-hi (car vpr))
+          (define v-lo (cdr vpr))
+          (define (mk-vis-f v)
+            (owm-obs-features->flvector
+             (make-owm-obs-features #:our-race our-r #:enemy-race en-r
+                                    #:elapsed-sec 420.0 #:our-workers 62 #:our-bases 4
+                                    #:our-army-val-weighted 3500.0
+                                    #:confirmed-enemy-bases 2 #:stale-unscouted-pads 2
+                                    #:visible-enemy-army-val-weighted v
+                                    #:fog-retained-army-val-weighted v)))
+          (set! vpairs (cons (vector v-hi (mk-vis-f v-hi) v-lo (mk-vis-f v-lo)) vpairs)))
+        (list->vector vpairs)))
+    (define n-vis-mono (vector-length vis-mono-pairs))
+
     ;; 1-base high-facility T1 flood anchors (#5180949 CtrlZedTerran 1-base 4..6-Rax 0-upg Marine flood)
     ;; Prevents extrapolating 3 bases / 63 workers from 1-base multi-Barracks / multi-Gateway floods.
     (define flood-1b-anchors
@@ -1901,6 +1925,7 @@
           (define vis-v (fl+ 1450.0 (fl* 2.5 (fl- sec 240.0))))
           (define ret-v (fl+ 1750.0 (fl* 2.5 (fl- sec 240.0))))
           (for ([cfg (in-list '((1.0 1.0 0.68 35.0  24.0 1.05 1.5)
+                                (1.0 1.0 0.00 35.0  24.0 1.05 1.5)
                                 (1.0 0.0 0.45 115.0 24.0 1.15 1.5)))])
             (define cb (list-ref cfg 0))
             (define emp (list-ref cfg 1))
@@ -2160,6 +2185,36 @@
             (for ([k (in-range OWM-STATE-OUT-DIM)])
               (flvector-set! dz-buf k (fl- 0.0 (flvector-ref dz-buf k))))
             (bwd-from-dz! x-hi))
+
+          ;; Visible-army p50 & p80 monotonicity hinge (1 pair per minibatch)
+          (let* ([vmp (vector-ref vis-mono-pairs (modulo (quotient start batch-size) n-vis-mono))]
+                 [v-hi (vector-ref vmp 0)]
+                 [vx-hi (vector-ref vmp 1)]
+                 [v-lo (vector-ref vmp 2)]
+                 [vx-lo (vector-ref vmp 3)])
+            (fwd-into-bufs! vx-hi)
+            (define u50-hi (flclamp (flsoftplus-s (flvector-ref z-buf 3)) 0.0 9.8))
+            (define u80-hi (flclamp (flsoftplus-s (flvector-ref z-buf 4)) 0.0 9.5))
+            (define p50-hi (fl+ v-hi (fl- (flexp u50-hi) 1.0)))
+            (define p80-hi (fl+ p50-hi (fl- (flexp u80-hi) 1.0)))
+            (fwd-into-bufs! vx-lo)
+            (define u50-lo (flclamp (flsoftplus-s (flvector-ref z-buf 3)) 0.0 9.8))
+            (define u80-lo (flclamp (flsoftplus-s (flvector-ref z-buf 4)) 0.0 9.5))
+            (define p50-lo (fl+ v-lo (fl- (flexp u50-lo) 1.0)))
+            (define p80-lo (fl+ p50-lo (fl- (flexp u80-lo) 1.0)))
+            (define v50 (fl- 180.0 (fl- p50-hi p50-lo)))
+            (define v80 (fl- 180.0 (fl- p80-hi p80-lo)))
+            (when (or (fl> v50 0.0) (fl> v80 0.0))
+              (for ([k (in-range OWM-STATE-OUT-DIM)]) (flvector-set! dz-buf k 0.0))
+              (when (or (fl> v50 0.0) (fl> v80 0.0))
+                (flvector-set! dz-buf 3 (fl* inv-b 0.45)))
+              (when (fl> v80 0.0)
+                (flvector-set! dz-buf 4 (fl* inv-b 0.45)))
+              (bwd-from-dz! vx-lo)
+              (fwd-into-bufs! vx-hi)
+              (for ([k (in-range OWM-STATE-OUT-DIM)])
+                (flvector-set! dz-buf k (fl- 0.0 (flvector-ref dz-buf k))))
+              (bwd-from-dz! vx-hi)))
 
           ;; 1-base high-facility 0-upgrade unit-flood economy anchor (2 samples per minibatch)
           (for ([foff (in-list '(0 1))])
@@ -2476,7 +2531,7 @@
   (define l2 0.0010)
   (define warm-start? #t)
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/owm-state-weights.rkt")
-  (define eval-json-out "/tmp/w38_audit/owm_w38_eval.json")
+  (define eval-json-out "/tmp/w41_audit/owm_w41_eval.json")
   (define pre-retrain-wts
     (owm-net-weights OWM-STATE-W-SKIP OWM-STATE-B-OUT OWM-STATE-W1 OWM-STATE-B1
                      OWM-STATE-W2 OWM-STATE-B2 OWM-STATE-W3))
@@ -2720,7 +2775,8 @@
      (eval-extreme-comp-probe "early_stargate_voidrays_zvp_5m15s" 'Zerg 'Protoss 315.0 42.0 3.0 1100.0 2.0 3.0 1.0 2.0 0.5 0.0 475.0 400.0 950.0 1650.0 0.45)
      (eval-extreme-comp-probe "late_tempests_pvp_14m" 'Protoss 'Protoss 840.0 72.0 4.0 7200.0 4.0 8.0 4.0 3.0 1.0 3.0 900.0 750.0 2400.0 6200.0 0.0)
      (eval-extreme-comp-probe "sieged_tank_line_zvt_11m" 'Zerg 'Terran 660.0 70.0 4.0 5400.0 3.0 6.0 3.0 3.0 0.5 2.0 825.0 700.0 2200.0 4500.0 0.0)
-     (eval-extreme-comp-probe "1base_6rax_marine_flood_pvt_7m" 'Protoss 'Terran 420.0 44.0 2.0 1350.0 1.0 1.0 6.0 1.0 0.5 0.0 2500.0 2500.0 2700.0 600.0 0.65)))
+     (eval-extreme-comp-probe "1base_6rax_marine_flood_pvt_7m" 'Protoss 'Terran 420.0 44.0 2.0 1350.0 1.0 1.0 6.0 1.0 0.5 0.0 2500.0 2500.0 2700.0 600.0 0.65)
+     (eval-extreme-comp-probe "1starport_techlab_0air_tvt_9m_5183738" 'Terran 'Terran 540.0 63.0 3.0 3200.0 1.0 2.0 4.0 3.0 0.5 4.0 1050.0 1000.0 2450.0 1100.0 0.0)))
 
   (define live-owm-audits
     (list

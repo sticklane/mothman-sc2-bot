@@ -22,9 +22,19 @@
          (only-in "../perception/frame-perception.rkt"
                   frame-perception?
                   frame-perception-ally-total-counts
+                  frame-perception-ally-ths
                   frame-perception-ally-tech-bldgs
                   frame-perception-ally-prod-bldgs
                   frame-perception-ally-in-prog-bldgs
+                  frame-perception-ally-all-grid
+                  frame-perception-enemy-combat-units
+                  frame-perception-threat-summary
+                  threat-summary?
+                  threat-summary-enemy-prod-bldg-cnt
+                  fp-grid-for-each-within
+                  fp-entry-combat?
+                  fp-entry-bldg?
+                  fp-entry-val
                   fp-enemy-count)
          "../opponent-world-model.rkt"
          "../plan/pro-curves.rkt"
@@ -184,6 +194,24 @@
             (if (frame-perception? fp-in) (fp-enemy-count fp-in s) 0))
        0)))
 
+(define (enemy-ground-siege-mass-val cal-ht raw-ht bldgs-ht fp-in)
+  (define (u-cnt . syms)
+    (max (for/sum ([s (in-list syms)]) (if (hash? cal-ht) (ht-int cal-ht s 0) 0))
+         (for/sum ([s (in-list syms)]) (ht-int raw-ht s 0))
+         (if (frame-perception? fp-in)
+             (for/sum ([s (in-list syms)]) (fp-enemy-count fp-in s))
+             0)))
+  (define pf-cnt
+    (max (ht-int bldgs-ht 'planetary-fortress 0)
+         (if (frame-perception? fp-in) (fp-enemy-count fp-in 'planetary-fortress) 0)))
+  (+ (* 275.0 (exact->inexact (u-cnt 'siege-tank 'siege-tank-sieged))) ; physics: 150M+125G Siege Tank value
+     (* 300.0 (exact->inexact (u-cnt 'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed))) ; physics: 150M+150G Lurker value
+     (* 500.0 (exact->inexact (u-cnt 'colossus))) ; physics: 300M+200G Colossus value
+     (* 450.0 (exact->inexact (u-cnt 'disruptor))) ; physics: 150M+300G Disruptor value
+     (* 375.0 (exact->inexact (u-cnt 'immortal))) ; physics: 275M+100G Immortal value
+     (* 500.0 (exact->inexact (u-cnt 'thor 'thor-ap))) ; physics: 300M+200G Thor value
+     (* 550.0 (exact->inexact pf-cnt)))) ; physics: 550M+150G Planetary Fortress siege mass
+
 (define (enemy-capital-or-heavy-air-input? input)
   (define owm-in (macro-step-input-owm input))
   (define fp-in (macro-step-input-perception input))
@@ -193,13 +221,125 @@
       [(opponent-world-model? owm-in) (opponent-world-model-last-summary owm-in)]
       [else #f]))
   (define sig-in (if (owm-control-signals? owm-in) owm-in (owm-build-control-signals owm-in)))
+  (define cal-ht (owm-calibrated-unit-counts owm-in))
+  (define raw-ht (if sum-in (opponent-world-summary-known-unit-counts sum-in) (hasheq)))
   (define bldgs-ht (if sum-in (opponent-world-summary-known-bldg-counts sum-in) (hasheq)))
-  (or (enemy-live-capital-ship-inbound? input)
-      (>= (owm-signals-capital-air-share sig-in) 0.10) ; physics: >= 10% believed capital-air share
-      (for/or ([bs (in-list '(fusion-core fleet-beacon greater-spire))])
+  (define anc-in (macro-step-input-anchors-xy input))
+  (define confirmed-cap?
+    (or (enemy-live-capital-ship-inbound? input)
+        (and (hash? anc-in) (> (ht-fl anc-in 'enemy-capital-air-count 0.0) 0.0))))
+  (define heavy-air-prod-cnt
+    (+ (max (ht-int bldgs-ht 'starport-techlab 0)
+            (if (frame-perception? fp-in) (fp-enemy-count fp-in 'starport-techlab) 0))
+       (max (ht-int bldgs-ht 'stargate 0)
+            (if (frame-perception? fp-in) (fp-enemy-count fp-in 'stargate) 0))))
+  (define gnd-siege-val (enemy-ground-siege-mass-val cal-ht raw-ht bldgs-ht fp-in))
+  (define unconfirmed-cap-air-allowed?
+    (or confirmed-cap?
+        (>= heavy-air-prod-cnt 2) ; pro-data: >= 2 StarportTechLab/Stargate confirms heavy air commitment
+        (< gnd-siege-val 1100.0))) ; physics: < 1100 ground siege mass (< 4 Siege Tanks) permits unseen-gas/0-BC air pivot
+  (or confirmed-cap?
+      (and unconfirmed-cap-air-allowed?
+           (or (>= (owm-signals-capital-air-share sig-in) 0.10) ; physics: >= 10% believed capital-air share
+               (> (max (ht-int bldgs-ht 'fusion-core 0)
+                       (if (frame-perception? fp-in) (fp-enemy-count fp-in 'fusion-core) 0))
+                  0)))
+      (for/or ([bs (in-list '(fleet-beacon greater-spire))])
         (> (max (ht-int bldgs-ht bs 0)
                 (if (frame-perception? fp-in) (fp-enemy-count fp-in bs) 0))
            0))))
+
+(define (compute-enemy-capital-air-value-share input owm sum sig)
+  (define fp-i (macro-step-input-perception input))
+  (define cal-u (owm-calibrated-unit-counts owm))
+  (define kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define (unit-val s)
+    (define nd (lookup-sc2-tech-node s))
+    (if nd (exact->inexact (+ (sc2-tech-node-min-cost nd) (sc2-tech-node-gas-cost nd))) 0.0))
+  (define cap-syms '(tempest carrier battlecruiser brood-lord mothership))
+  (define cap-val
+    (for/fold ([v 0.0]) ([s (in-list cap-syms)])
+      (define cnt (max (ht-fl cal-u s 0.0) (ht-fl kn-u s 0.0)
+                       (if (frame-perception? fp-i) (exact->inexact (fp-enemy-count fp-i s)) 0.0)))
+      (+ v (* cnt (max 425.0 (unit-val s)))))) ; physics: >= 425 M+G per capital ship
+  (define all-u-syms
+    (remove-duplicates
+     (append (if (hash? cal-u) (hash-keys cal-u) '())
+             (if (hash? kn-u) (hash-keys kn-u) '())
+             (if (frame-perception? fp-i)
+                 (filter-map (lambda (u) (and (hash? u) (or (hash-ref u 'type #f) (hash-ref u 'unit-type #f))))
+                             (frame-perception-enemy-combat-units fp-i))
+                 '()))))
+  (define tot-val
+    (for/fold ([tv 0.0]) ([s (in-list all-u-syms)]
+                          #:when (not (memq s '(scv probe drone mule larva egg overlord observer-siege-mode))))
+      (define cnt (max (ht-fl cal-u s 0.0) (ht-fl kn-u s 0.0)
+                       (if (frame-perception? fp-i) (exact->inexact (fp-enemy-count fp-i s)) 0.0)))
+      (+ tv (* cnt (max 50.0 (unit-val s)))))) ; physics: >= 50 M+G combat unit value
+  (define obs-share (if (> tot-val 0.0) (/ cap-val tot-val) 0.0))
+  (if (enemy-capital-or-heavy-air-input? input)
+      (max obs-share (owm-signals-capital-air-share sig))
+      obs-share))
+
+(define (protoss-proxy-gw-discount-from-pts fp nexus-pts tot-gw)
+  (define spatial-gws
+    (filter (lambda (b)
+              (and (hash? b)
+                   (memq (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f)) '(gateway warp-gate))
+                   (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))))
+            (frame-perception-ally-prod-bldgs fp)))
+  (cond
+    [(or (null? nexus-pts) (null? spatial-gws)) (values 0 #f)]
+    [else
+     (define agrid (frame-perception-ally-all-grid fp))
+     (define-values (home-sp unesc-proxy)
+       (for/fold ([hm 0] [up 0]) ([b (in-list spatial-gws)])
+         (define bx (exact->inexact (hash-ref b 'x)))
+         (define by (exact->inexact (hash-ref b 'y)))
+         (define near-home?
+           (for/or ([np (in-list nexus-pts)])
+             (<= (+ (sqr (- bx (car np))) (sqr (- by (cdr np)))) 1024.0))) ; physics: <= 32.0t^2 home Gateway radius
+         (cond
+           [near-home? (values (add1 hm) up)]
+           [else
+            (define esc-val 0.0)
+            (fp-grid-for-each-within agrid bx by 14.0 ; physics: 14.0t escort radius around forward proxy Gateway
+              (lambda (a _d2)
+                (when (and (fp-entry-combat? a) (not (fp-entry-bldg? a)))
+                  (set! esc-val (+ esc-val (fp-entry-val a)))))
+              #:include-bldgs? #f)
+            (if (< esc-val 300.0) ; physics: < 300 combat value (< 2..3 Gateway units) = unescorted proxy Gateway
+                (values hm (add1 up))
+                (values hm up))])))
+     (define home-gw-cnt (+ home-sp (max 0 (- tot-gw (length spatial-gws)))))
+     (if (and (< home-gw-cnt 2) (> unesc-proxy 0)) ; pro-data: < 2 home Gateways ignores unescorted > 32.0t proxies
+         (values (min tot-gw unesc-proxy) (car nexus-pts))
+         (values 0 #f))]))
+
+(define (protoss-unescorted-proxy-gw-discount input fp tot-gw posture)
+  (cond
+    [(or (not (eq? (macro-step-input-race input) 'Protoss))
+         (eq? posture 'cheese-commit)
+         (not (frame-perception? fp)))
+     (values 0 #f)]
+    [else
+     (define anch (macro-step-input-anchors-xy input))
+     (define fp-nxs
+       (filter-map (lambda (th)
+                     (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                          (cons (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y)))))
+                   (frame-perception-ally-ths fp)))
+     (define nexus-pts
+       (if (pair? fp-nxs)
+           fp-nxs
+           (if (hash? anch)
+               (filter-map (lambda (k)
+                             (define p (hash-ref anch k #f))
+                             (and (pair? p) (real? (car p)) (real? (cdr p))
+                                  (cons (exact->inexact (car p)) (exact->inexact (cdr p)))))
+                           '(main base natural))
+               '())))
+     (protoss-proxy-gw-discount-from-pts fp nexus-pts tot-gw)]))
 
 (define (plan-terran-addons! ledger input comp-mix handoff-active?
                              #:allow-reserve? [allow-reserve? #t])
@@ -584,6 +724,7 @@
   ;; Under `'defend-rush`, scale primary defensive production (`barracks`/`gateway`) at `>= 150M`
   ;; up to `clamp(believed_enemy_prod - 1, 2, 4)` so 2-base 7-Rax Reaper & 3-Rax Marauder floods
   ;; never overwhelm a lone 1-Gate / 1-Rax defender!
+  (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
   (define sum
     (cond
@@ -591,9 +732,16 @@
       [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
       [else #f]))
   (define sig (if (owm-control-signals? owm) owm (owm-build-control-signals owm)))
+  (define fp-enemy-prod
+    (if (and (frame-perception? fp) (threat-summary? (frame-perception-threat-summary fp)))
+        (threat-summary-enemy-prod-bldg-cnt (frame-perception-threat-summary fp))
+        0))
   (define believed-enemy-prod
-    (max (owm-control-signals-production-facility-count sig)
+    (max fp-enemy-prod
+         (owm-control-signals-production-facility-count sig)
          (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  (define-values (proxy-gw-discount home-gw-hint-xy)
+    (protoss-unescorted-proxy-gw-discount input fp (count-equivalent-structures tot 'gateway) posture))
   (define en-known-u
     (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
   (define early-reaper-or-marauder-rush?
@@ -610,12 +758,14 @@
   (when (and (or (eq? posture 'defend-rush) early-reaper-or-marauder-rush?)
              (memq race '(Terran Protoss)))
     (define prim-sym (if (eq? race 'Terran) 'barracks 'gateway))
+    (define prim-disc (if (eq? prim-sym 'gateway) proxy-gw-discount 0))
     (define cur-prim
-      (+ (count-equivalent-structures tot prim-sym)
+      (+ (max 0 (- (count-equivalent-structures tot prim-sym) prim-disc))
          (for/sum ([r (in-list (ledger-committed-requests ledger))]
                    #:when (eq? (ledger-request-id r) prim-sym))
            (ledger-request-count r))))
-    (define pend-prim (max 0 (- cur-prim (count-equivalent-structures rdy prim-sym))))
+    (define pend-prim
+      (max 0 (- cur-prim (max 0 (- (count-equivalent-structures rdy prim-sym) prim-disc)))))
     (define protoss-cyber-started-or-emergency?
       (or (not (eq? race 'Protoss))
           (> (count-equivalent-structures tot 'cybernetics-core) 0)
@@ -642,26 +792,28 @@
                         'worker
                         0.0
                         1
-                        #f
+                        (and (eq? prim-sym 'gateway) home-gw-hint-xy)
                         'rush-defense-2nd-prod))
       (ledger-try-commit! ledger preq)))
 
   ;; 1b. Proactive Front-Choke Static Anchor (`ShieldBattery` / `Bunker`) vs 1-Base All-In:
-  ;; When holding >= 2 bases past 210s against an opponent still on <= 1 estimated base,
-  ;; anchor the natural/wall choke with 1..2 Batteries/Bunkers before 1-base floods enter 34t!
+  ;; When holding >= 2 bases (or on 1 base facing >= 3 1-base enemy production facilities) past 210s
+  ;; against an opponent on <= 1 estimated base, anchor the front choke with 1..2 Batteries/Bunkers!
   (define enemy-est-bases-inf
-    (if owm
-        (max 1
-             (owm-estimated-enemy-bases owm)
-             (owm-control-signals-estimated-bases sig)
-             (if sum (opponent-world-summary-confirmed-bases sum) 1))
-        2)) ; governor-param: default 2-base assumption when OWM is absent
+    (cond
+      [owm
+       (max 1
+            (owm-estimated-enemy-bases owm)
+            (owm-control-signals-estimated-bases sig)
+            (if sum (opponent-world-summary-confirmed-bases sum) 1))]
+      [(>= fp-enemy-prod 3) 1] ; pro-data: >= 3 observed enemy facilities with 0 OWM expansion = 1-base all-in
+      [else 2])) ; governor-param: default 2-base assumption when OWM is absent
   (define proactive-1base-allin-inf?
-    (and owm
+    (and (or owm (>= believed-enemy-prod 3))
          (memq race '(Protoss Terran))
-         (not (eq? posture 'defend-worker-rush))
-         (>= r-bases 2)
-         (<= enemy-est-bases-inf 1) ; pro-data: <= 1 enemy base while we hold >= 2 bases
+         (not (memq posture '(defend-worker-rush cheese-commit)))
+         (or (>= r-bases 2) (>= believed-enemy-prod 3)) ; pro-data: 1b defender vs >= 3 1b enemy prod still anchors front
+         (<= enemy-est-bases-inf 1) ; pro-data: <= 1 enemy base confirms 1-base all-in pressure
          (>= sec 210.0))) ; pro-data: >= 210s (3:30) past standard natural window confirms 1-base pressure
   (when proactive-1base-allin-inf?
     (define static-sym-inf (race-static-ground-sym race))
@@ -897,9 +1049,17 @@
                   (>= enemy-cap-ships-inf 3.0)) ; pro-data: >= 3 enemy Tempests/Carriers/BCs demands 2..3 Stargates
              (if (and (>= enemy-cap-ships-inf 5.0) (>= rdy-assimilators 5) (>= workers 54)) 3 2) ; pro-data: 3 Stargates vs >= 5 capital ships
              0))
+       (define enemy-cap-air-val-share-inf
+         (if (eq? race 'Terran)
+             (compute-enemy-capital-air-value-share input owm sum sig)
+             0.0))
+       (define enemy-cap-air-dominant-inf?
+         (and (eq? race 'Terran)
+              (>= enemy-cap-air-val-share-inf 0.60))) ; physics: >= 60% enemy capital-air value share bounds Barracks sink
        (define terran-mech-air-heavy?
          (and (eq? race 'Terran)
               (or terran-cap-air-active?
+                  enemy-cap-air-dominant-inf?
                   (>= (+ fac-share sp-share) INFRA-MECH-AIR-HEAVY-SHARE))))
        (define protoss-tech-heavy?
          (and (eq? race 'Protoss)
@@ -953,8 +1113,12 @@
                          (max pro-prim-cap bb)
                          (min pro-prim-cap bb))))])
              0))
+       (define eff-prim-tot
+         (max 0 (- (count-equivalent-structures tot prim-sym)
+                   (if (eq? prim-sym 'gateway) proxy-gw-discount 0))))
        (define prim-backbone-deficit?
-         (< (count-equivalent-structures tot prim-sym) prim-backbone-floor))
+         (or (and (eq? prim-sym 'gateway) (> proxy-gw-discount 0) (< eff-prim-tot 2))
+             (< eff-prim-tot prim-backbone-floor)))
        (define tech-fac-deficit?
          (or (and (> protoss-cap-sg-target 0)
                   (< (count-equivalent-structures tot 'stargate) protoss-cap-sg-target))
@@ -1044,10 +1208,15 @@
            (define allow-prim-float-redirect?
              (cond
                [terran-mech-air-heavy?
-                (or surge-bank-flush?
-                    gas-starved-min-surplus?)] ; physics: gas-starved mineral surplus flushes into Barracks
+                (and (not enemy-cap-air-dominant-inf?)
+                     (or surge-bank-flush?
+                         gas-starved-min-surplus?))] ; physics: gas-starved mineral surplus flushes into Barracks unless enemy capital air >= 0.60
                [protoss-tech-heavy?
                 (or surge-bank-flush?
+                    (and (>= r-bases 3)
+                         (not (and (> protoss-cap-sg-target 0)
+                                   (< (count-equivalent-structures tot 'stargate) protoss-cap-sg-target)))
+                         (>= avail-m 500.0)) ; physics: >= 500M float on >= 3b scales Gateways to 3*r_bases once Stargate target met
                     (>= avail-m 900.0) ; physics: >= 900M overflow funds Warp-Gate buffer alongside Robo/Stargate
                     (< (resource-ledger-avail-gas ledger) 100))] ; physics: < 100G gas-starved dump
                [else #t]))
@@ -1095,15 +1264,21 @@
            (define f-max
              (cond
                [(eq? f 'barracks)
-                (if (and terran-mech-air-heavy?
-                         (or terran-cap-air-active? (< rax-share 0.25))
-                         (not surge-bank-flush?)
-                         (not gas-starved-min-surplus?)) ; physics: cap Barracks at <= 3..4 when capital air or Mech/Air dominates
-                    (max 3 (min 4 prim-backbone-floor)) ; pro-data: cap Barracks at <= 3..4 when >= 75% Vespene-fed Fac+Starport or vs capital air
-                    (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs))]
+                (cond
+                  [enemy-cap-air-dominant-inf?
+                   (max 3 (min 5 (add1 prim-backbone-floor)))] ; pro-data: keep Barracks <= 5 when enemy capital-air value share >= 0.60
+                  [(and terran-mech-air-heavy?
+                        (or terran-cap-air-active? (< rax-share 0.25))
+                        (not surge-bank-flush?)
+                        (not gas-starved-min-surplus?)) ; physics: cap Barracks at <= 3..4 when capital air or Mech/Air dominates
+                   (max 3 (min 4 prim-backbone-floor))] ; pro-data: cap Barracks at <= 3..4 when >= 75% Vespene-fed Fac+Starport or vs capital air
+                  [else
+                   (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs)])]
                [(eq? f 'gateway)
                 (if (and protoss-tech-heavy? (< avail-m 1100.0) (not surge-bank-flush?))
-                    (max 6 (+ prim-backbone-floor 2)) ; pro-data: bounded Warp-Gate count when Air/Robo heavy
+                    (if (>= r-bases 3)
+                        (max (* 3 r-bases) (+ prim-backbone-floor 2)) ; pro-data: >= 3-base Protoss scales Gateways to 3 * r_bases (8..10+ WarpGates)
+                        (max 6 (+ prim-backbone-floor 2))) ; pro-data: bounded 2-base Warp-Gate count when Air/Robo heavy
                     (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs))]
                [(and (eq? f 'starport) (or terran-mech-air-heavy? (>= comp-f-share 0.35)))
                 (min 6 (+ r-bases 2))] ; pro-data: up to 5 Starports on 3b, 6 Starports on 4+b vs FastBC/Skytoss
@@ -1174,13 +1349,15 @@
                        [(and (>= comp-f-share 0.18) (>= r-bases 3) (>= workers 44)) 2] ; pro-data: 2 Robos on 3+ bases
                        [else 0])]
                     [else 0])))
+           (define gw-proxy-disc (if (eq? f 'gateway) proxy-gw-discount 0))
            (define f-min
              (cond
                [(memq f '(barracks gateway))
-                (cond
-                  [(> prim-backbone-floor 0) prim-backbone-floor]
-                  [(> phi 0.10) 1] ; governor-param: > 0.10 comp share keeps >= 1 Gate/Rax pre-32w
-                  [else 0])]
+                (max (if (> gw-proxy-disc 0) 2 0) ; pro-data: rebuild >= 2 home Gateways when unescorted proxies excluded
+                     (cond
+                       [(> prim-backbone-floor 0) prim-backbone-floor]
+                       [(> phi 0.10) 1] ; governor-param: > 0.10 comp share keeps >= 1 Gate/Rax pre-32w
+                       [else 0]))]
                [else (min tech-fac-floor vespene-flow-cap)]))
            (define max-prim-cap
              (+ (* 4 r-bases) bank-amort-prim-facs 8)) ; physics: continuous base+bank facility bound without static 8-Rax cap
@@ -1192,8 +1369,8 @@
                 (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
                           #:when (eq? (ledger-request-id (ledger-reservation-req rv)) f))
                   (ledger-request-count (ledger-reservation-req rv)))))
-           (define have-tot (+ (count-equivalent-structures tot f) same-step-fac))
-           (define have-rdy (count-equivalent-structures rdy f))
+           (define have-tot (+ (max 0 (- (count-equivalent-structures tot f) gw-proxy-disc)) same-step-fac))
+           (define have-rdy (max 0 (- (count-equivalent-structures rdy f) gw-proxy-disc)))
            (define pend (max 0 (- have-tot have-rdy)))
            (define max-pend
              (cond
@@ -1231,6 +1408,7 @@
                     (< have-tot f-min))) ; pro-data: recover primary Gate/Rax backbone up to f-min without Robo/Fac lock
              (define open-sg-cap-hm
                (if (and (eq? f 'gateway)
+                        (= gw-proxy-disc 0)
                         protoss-tech-heavy?
                         (> (ledger-open-slot-count ledger 'stargate) 0)
                         (>= (resource-ledger-avail-gas ledger) 150)) ; physics: >= 150G ready for Tempest/VoidRay on open Stargate
@@ -1258,7 +1436,7 @@
                         (= pend 0))))
              (when (or (and gas-liquidity-ok? min-liquidity-ok?)
                        want-cap-sp2-early?)
-               (define tier (if (> bank-flush-sec 6.0) 'T2-macro 'T2-macro))
+               (define tier (if (and (> gw-proxy-disc 0) (< have-tot 2)) 'T1-core 'T2-macro))
                (define freq
                  (ledger-request f
                                  'infra
@@ -1270,11 +1448,11 @@
                                  'worker
                                  0.0
                                  1
-                                 #f
+                                 (and (> gw-proxy-disc 0) home-gw-hint-xy)
                                  'facility-throughput-scale))
                (unless (ledger-try-commit! ledger freq)
                  ;; Law D: Reserve missing backbone `gateway`/`barracks` at `'T1-core` (`<= 15s`)
-                 ;; when `have_tot < prim_backbone_floor` or `(avail_gas >= 400 & open_slots == 0)`
+                 ;; when `have_tot < f_min` or `(avail_gas >= 400 & open_slots == 0)`
                  ;; so mineral filler never starves 150M Gateways/Barracks while gas floats!
                  (define want-backbone-res?
                    (and allow-backbone-reserve?
@@ -1282,7 +1460,7 @@
                         (= pend 0)
                         (<= (length (resource-ledger-reservations ledger)) 1)
                         (not (memq posture '(defend-worker-rush defend-rush)))
-                        (or (< have-tot prim-backbone-floor)
+                        (or (< have-tot f-min)
                             (and (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G float with 0 open primary slots
                                  (= (ledger-open-slot-count ledger f) 0)))
                         (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))

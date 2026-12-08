@@ -2646,10 +2646,19 @@
   (define believed-enemy-front-sup (flmax vis-enemy-front-sup owm-believed-front-sup))
   (define worker-cnt-0 (exact->inexact (length (frame-perception-ally-workers fp))))
   (define sup-used-0 (frame-perception-supply-used fp))
+  (define maxout-deathball-parity?
+    (and (not home-breach?)
+         (fl>= worker-cnt-0 60.0) ; pro-data: >=60 workers (5..8 base macro economy)
+         (fl>= believed-enemy-front-sup 100.0))) ; pro-data: >=100.0 enemy army supply (~170..200/200 deathball)
   (define macro-regroup-cap
-    (flmin (flmax 24.0 (fl- 176.0 worker-cnt-0)) ; physics: 200 supply cap headroom minus worker fleet
-           (fl+ 72.0 ; pro-data: 72.0..84.0 late-game cohesive deathball regroup ceiling
-                (fl* 12.0 (clamp-fl (fl/ (fl- worker-cnt-0 44.0) 22.0) 0.0 1.0))))) ; pro-data: 44..66 worker macro ramp
+    (if maxout-deathball-parity?
+        (flmin 116.0 ; pro-data: 116.0 max-supply army regroup ceiling (~186..196/200 total supply)
+               (flmax 84.0 (fl- 188.0 worker-cnt-0))) ; physics: 188.0 near-maxout supply minus worker fleet
+        (flmin (flmax 24.0 (fl- 176.0 worker-cnt-0)) ; physics: 200 supply cap headroom minus worker fleet
+               (fl+ 72.0 ; pro-data: 72.0..84.0 late-game cohesive deathball regroup ceiling
+                    (fl* 12.0 (clamp-fl (fl/ (fl- worker-cnt-0 44.0) 22.0) 0.0 1.0)))))) ; pro-data: 44..66 worker macro ramp
+  (define parity-sup-mult
+    (if maxout-deathball-parity? 0.82 0.68)) ; governor-param: 0.82x vs >=100-sup deathball, 0.68x midgame parity
   (define regroup-sup-floor
     (cond
       [(>= sup-used-0 184) ; pro-data: >=184 near-maxout supply releases regroup immediately
@@ -2658,7 +2667,7 @@
        (flmin 24.0 (flmax 10.0 (fl* 0.68 believed-enemy-front-sup)))] ; governor-param: 0.68x enemy front supply parity
       [(and (not home-breach?) (fl>= worker-cnt-0 44.0)) ; pro-data: >=44 workers (3..8 base macro) scales regroup floor
        (flmin macro-regroup-cap
-              (flmax 24.0 (fl* 0.68 believed-enemy-front-sup)))] ; governor-param: 0.68x enemy front supply up to 72..84
+              (flmax 24.0 (fl* parity-sup-mult believed-enemy-front-sup)))] ; governor-param: 0.68..0.82x enemy front supply up to 72..116
       [else
        (flmin 24.0 (flmax 10.0 (fl* 0.68 believed-enemy-front-sup)))])) ; pro-data: [10.0, 24.0] early-game regroup floor
   (define main-prev-order
@@ -3107,6 +3116,8 @@
                      'choke-door-tag choke-door-tag
                      'choke-door-xy (and choke-door-tag raw-door-xy)
                      'confirmed-enemy-geysers (owm-tactical-context-confirmed-geysers owm-ctx)
+                     'cloak-risk? (or (owm-tactical-context-requires-detection? owm-ctx)
+                                      (owm-tactical-context-hidden-cloak-risk? owm-ctx))
                      'owm-tech-entropy nav-owm-entropy))
 
   ;; 4b. Cortex-Driven Multi-Prong / Outer-Base Pressure (`#301` Sec 5):
@@ -3792,11 +3803,11 @@
          (fl* raw-fog-val (fl* base-prod-decay silence-decay)))
 
        (define local-vanguard-commit-mass?
-         (or (fl>= local-vanguard-sup 84.0) ; pro-data: >=84.0 local cohesive vanguard combat supply
+         (or (fl>= local-vanguard-sup (flmax 84.0 regroup-sup-floor)) ; pro-data: >=84.0..116.0 local cohesive vanguard combat supply
              (and (>= sup-used-int 192) ; pro-data: >=192 actual maxout global supply ceiling
                   (fl>= local-vanguard-sup 64.0)))) ; pro-data: >=64.0 local vanguard combat supply at maxout
        (define local-vanguard-siege-breaker-mass?
-         (or (fl>= local-vanguard-sup 92.0) ; pro-data: >=92.0 local cohesive vanguard siege-breaker supply
+         (or (fl>= local-vanguard-sup (flmax 92.0 regroup-sup-floor)) ; pro-data: >=92.0..116.0 local cohesive vanguard siege-breaker supply
              (and (>= sup-used-int 192) ; pro-data: >=192 actual maxout global supply ceiling
                   (fl>= local-vanguard-sup 64.0)))) ; pro-data: >=64.0 local vanguard combat supply at maxout
        (define sq-has-air-units?

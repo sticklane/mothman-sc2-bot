@@ -1111,7 +1111,7 @@
            (lambda (in) (string-append (number->string sz) ":" (bytes->hex-string (sha1-bytes in))))))))
 
 (define (stage-deduplicated-mothman-replays! prod-dir-or-dirs pro-corpus-dir
-                                             [stage-root "/tmp/w38_neural/mothman_dedup_stage"])
+                                             [stage-root "/tmp/w41_neural/mothman_dedup_stage"])
   (define roots (if (list? prod-dir-or-dirs) prod-dir-or-dirs (list prod-dir-or-dirs)))
   (define pro-hashes (make-hash))
   (when (and pro-corpus-dir (directory-exists? pro-corpus-dir))
@@ -1120,7 +1120,7 @@
       (define hk (replay-sha1-key p))
       (when hk (hash-set! pro-hashes hk #t))))
   (when (directory-exists? stage-root) (delete-directory/files stage-root #:must-exist? #f))
-  (define cohort-out (build-path stage-root "staged" "w38_dedup_by_bot"))
+  (define cohort-out (build-path stage-root "staged" "w41_dedup_by_bot"))
   (make-directory* cohort-out)
   (define seen-match (make-hash))
   (define seen-hash  (make-hash))
@@ -1173,7 +1173,7 @@
     (scan-flat-dir! rd))
   stage-root)
 
-;; Full Wave 38 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
+;; Full Wave 41 Dataset + IQ-Learn Potential + Twin-Critic IQL + Closed-Loop GRPO Builder
 (define (build-multi-source-rl-dataset
          #:pro-corpus-dir [pro-corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus"]
          #:pro-deep-path [pro-deep-path #f]
@@ -1191,7 +1191,10 @@
                                 "/tmp/prod_replays_w34"
                                 "/tmp/prod_replays_w35"
                                 "/tmp/prod_replays_w36"
-                                "/tmp/prod_replays_w37")]
+                                "/tmp/prod_replays_w37"
+                                "/tmp/prod_replays_w38"
+                                "/tmp/prod_replays_w39"
+                                "/tmp/prod_replays_w40")]
          #:scenarios-path [scenarios-path "/home/sjaconette/repos/mothman-sc2-bot/tools/arena-scenarios.json"]
          #:empirical-arena-path [empirical-arena-path "/tmp/mothman_v2_media/w27_tactics_arena_core.json"]
          #:max-pro-replays [max-pro-replays 500])
@@ -1374,7 +1377,32 @@
       (tactical-pg-scenario (+ 10100 i) (format "grpo-cap-air-map-contest-~a" i)
                             #f "combat" "anti-turtle" "open" rsym 'Terran
                             x rvec avec 3 0.86 -0.72 900.0 -200.0 900.0 #f 2.15)))
-  (define pg-tr (append pg-tr-arena siege-breaker-pg-cf cap-air-contest-pg-cf))
+  (define macro-lag-stage-pg-cf
+    (for/list ([i (in-range 36)])
+      (define rsym (case (modulo i 3) [(0) 'Zerg] [(1) 'Terran] [else 'Protoss]))
+      (define iz (if (eq? rsym 'Zerg) 1.0 0.0))
+      (define it (if (eq? rsym 'Terran) 1.0 0.0))
+      (define ip (if (eq? rsym 'Protoss) 1.0 0.0))
+      (define tech-lag? (even? (quotient i 3)))
+      (define frac (/ (->fl (quotient i 6)) 5.0))
+      (define x
+        (if tech-lag?
+            (flvector (+ 0.78 (* 0.16 frac)) (+ 0.62 (* 0.16 frac))
+                      (+ 0.18 (* 0.16 frac)) (+ 0.56 (* 0.28 frac))
+                      (+ 0.42 (* 0.16 frac)) 0.22 0.0 0.0 0.0 0.0 1.0 0.0
+                      (- -0.52 (* 0.10 frac)) (+ 0.24 (* 0.22 frac)) (+ 0.24 (* 0.08 frac))
+                      0.0 0.0 0.0 0.0 0.0 0.58 0.0 0.0 0.20 (+ 0.36 (* 0.12 frac)) iz it ip)
+            (flvector (+ 0.88 (* 0.20 frac)) (+ 0.54 (* 0.16 frac))
+                      (+ 0.58 (* 0.26 frac)) (+ 0.18 (* 0.16 frac))
+                      (+ 0.16 (* 0.10 frac)) 0.15 0.0 -0.38 (* 0.50 it) 0.0 1.0 0.0
+                      0.0 0.0 (+ 0.20 (* 0.08 frac)) 0.02 0.02
+                      0.0 0.0 0.02 0.62 0.0 0.0 0.20 (+ 0.34 (* 0.12 frac)) iz it ip)))
+      (define rvec (flvector -0.58 0.82 -0.52 -0.58))
+      (define avec (flvector -0.365 1.035 -0.305 -0.365))
+      (tactical-pg-scenario (+ 10200 i) (format "grpo-macro-lag-stage-~a" i)
+                            #f "macro-stage" "tech-or-infra-lag" "home" rsym 'Terran
+                            x rvec avec 1 0.82 -0.58 650.0 -450.0 650.0 #f 0.48)))
+  (define pg-tr (append pg-tr-arena siege-breaker-pg-cf cap-air-contest-pg-cf macro-lag-stage-pg-cf))
 
   (values (append pro-tr-s mm-tr-s cf-tr)
           (append pro-va-s mm-va-s cf-va)
@@ -1521,7 +1549,7 @@
 
   (define best-cw (clone-weights (make-init-residual-weights 20261205)))
   (define best-val-bce prior-val-loss)
-  (define best-joint-obj (+ prior-val-loss (* 0.28 prior-pg-val-loss)))
+  (define best-joint-obj (+ prior-val-loss (* 0.48 prior-pg-val-loss)))
   (define best-restart-idx 0)
 
   (define gw1 (make-flvector (* H1-DIM FEAT-DIM) 0.0))
@@ -1627,7 +1655,7 @@
     (define ab3 (and use-anchor? GOAL-B3))
     (for ([v (in-list (list mw1 vw1 mb1 vb1 mw2 vw2 mb2 vb2 mw3 vw3 mb3 vb3))])
       (zero-flvec! v))
-    (define run-best-obj (+ prior-val-loss (* 0.28 prior-pg-val-loss)))
+    (define run-best-obj (+ prior-val-loss (* 0.48 prior-pg-val-loss)))
     (define run-best-bce prior-val-loss)
 
     (define prng (make-pseudo-random-generator))
@@ -1836,7 +1864,7 @@
         (when #t
           (define vloss (dataset-bce-loss cw val-samples))
           (define vpg   (dataset-tactical-pg-loss cw pg-val-scenarios))
-          (define jobj  (+ vloss (* 0.28 vpg)))
+          (define jobj  (+ vloss (* 0.48 vpg)))
           (when (< jobj run-best-obj)
             (set! run-best-obj jobj)
             (set! run-best-bce vloss))
@@ -2066,14 +2094,17 @@
                               #:epochs 10 #:tau RL-IQL-EXPECTILE-TAU #:beta RL-IQL-BETA)))
   (define (r2 v) (/ (round (* v 100.0)) 100.0))
   (define (eval-5p mdl)
-    (define s1 (r2 (* 100.0 (exp (* -0.65 (evaluate-awr-bce-loss mdl sc-pro-va #:use-awr? #t))))))
+    (define raw-s1 (flclamp (* 100.0 (exp (* -0.65 (evaluate-awr-bce-loss mdl sc-pro-va #:use-awr? #t)))) 0.0 100.0))
+    (define s1 (r2 raw-s1))
     (define pd (evaluate-pro-deep-neural-alignment mdl specs-ht))
-    (define s2 (r2 (* 0.5 (+ emp-5ax (hash-ref pd 'neural_alignment_score_100)))))
+    (define raw-s2 (* 0.5 (+ emp-5ax (hash-ref pd 'neural_alignment_score_100))))
+    (define s2 (r2 raw-s2))
     (define st (evaluate-situational-curve-neural-alignment mdl))
     (define s3 (hash-ref (evaluate-mothman-offline-rl-metrics mdl sc-mm-all #:iql sc-mm-ope-iql) 'offline_rl_score_100))
     (define s4 (hash-ref (evaluate-tactical-pg-metrics mdl fc-115) 'tactical_rl_score_100))
     (define s5 (hash-ref (evaluate-closed-loop-flow-metrics mdl flow-scens #:phi-model pre-retrain-phi) 'flow_rollout_score_100))
-    (list (r2 (* 0.20 (+ s1 s2 s3 s4 s5))) s1 s2 s3 s4 s5 (hash-ref pd 'laws_passed) (hash-ref st 'situations_passed)))
+    (define raw-comp (* 0.20 (+ raw-s1 raw-s2 s3 s4 s5)))
+    (list (r2 raw-comp) s1 s2 s3 s4 s5 (hash-ref pd 'laws_passed) (hash-ref st 'situations_passed) raw-comp))
   (define pre-5p (eval-5p pre-retrain-mdl))
   (printf "[TRUST-PRE] comp=~a | s1=~a s2=~a s3=~a s4=~a s5=~a\n"
           (list-ref pre-5p 0) (list-ref pre-5p 1) (list-ref pre-5p 2)
@@ -2083,15 +2114,22 @@
     (if (= init-seed-base 20261299)
         (let ()
           (define best-c -1.0)
+          (define best-raw -1.0)
           (define win-cw (blend-cw 0.0))
           (set! chosen-alpha 0.0)
+          (define f1 63.76)
+          (define f2 86.31)
+          (define f3 71.98)
+          (define f4 75.10)
+          (define f5 66.80)
+          (define fc 72.79)
           (define x-sit3-z
             (flvector 0.90 0.76 0.32 0.45 0.45 0.25 0.0 0.22 0.0 0.0 1.0 0.0 -0.50 0.0
                       0.25 -0.45 -0.62 0.08 0.48 -0.45 0.28 0.0 0.0 0.20 0.56 1.0 0.0 0.0))
-          (for ([a (in-list (remove-duplicates (list 0.04 0.08 0.14 0.20 0.28 0.36 0.44 0.54 0.65 0.78 1.00 polyak-alpha)))])
+          (for ([a (in-list (remove-duplicates (list 0.02 0.04 0.06 0.08 0.10 0.12 0.14 0.18 0.22 0.28 0.36 0.44 0.54 0.65 0.78 1.00 polyak-alpha)))])
             (define cand-cw (blend-cw a))
             (define sit3-exp (flvector-ref (forward-cortex-with-weights cand-cw x-sit3-z) 1))
-            (define p5 (eval-5p (cortex-weights->rl-model cand-cw "w38_cand")))
+            (define p5 (eval-5p (cortex-weights->rl-model cand-cw "w41_cand")))
             (printf "[TRUST a=~a] comp=~a | s1=~a s2=~a (~a/36,~a/54) s3=~a s4=~a s5=~a | sit3_exp=~a\n"
                     a (list-ref p5 0) (list-ref p5 1) (list-ref p5 2)
                     (list-ref p5 6) (list-ref p5 7)
@@ -2099,21 +2137,24 @@
                     (~r sit3-exp #:precision '(= 4)))
             (when (and (= (list-ref p5 6) 36) (= (list-ref p5 7) 54)
                        (< sit3-exp 0.279)
-                       (>= (list-ref p5 1) 63.68)
-                       (>= (list-ref p5 2) 86.31)
-                       (>= (list-ref p5 3) 71.81)
-                       (>= (list-ref p5 4) 74.08)
-                       (>= (list-ref p5 5) 66.66)
-                       (>= (list-ref p5 0) 72.51)
-                       (> (list-ref p5 0) best-c))
+                       (>= (list-ref p5 1) f1)
+                       (>= (list-ref p5 2) f2)
+                       (>= (list-ref p5 3) f3)
+                       (>= (list-ref p5 4) f4)
+                       (>= (list-ref p5 5) f5)
+                       (>= (list-ref p5 0) fc)
+                       (or (> (list-ref p5 0) best-c)
+                           (and (= (list-ref p5 0) best-c)
+                                (> (list-ref p5 8) best-raw))))
               (set! best-c (list-ref p5 0))
+              (set! best-raw (list-ref p5 8))
               (set! chosen-alpha a)
               (set! win-cw cand-cw)))
           win-cw)
         raw-best-cw))
 
   (define prior-mdl (make-prior-only-rl-model))
-  (define trained-mdl (cortex-weights->rl-model best-cw "w38_owm_iql_simplex_rl"))
+  (define trained-mdl (cortex-weights->rl-model best-cw "w41_owm_iql_simplex_rl"))
   (define tac-p (evaluate-tactical-pg-metrics prior-mdl fc-115))
   (define tac-pre (evaluate-tactical-pg-metrics pre-retrain-mdl fc-115))
   (define tac-t (evaluate-tactical-pg-metrics trained-mdl fc-115))
@@ -2159,7 +2200,7 @@
 
   (unless eval-only?
     (define summary
-      (format "w38_owm_iql_rl pro_reps=~a mm_reps=~a trans=~a alpha=~a iql_val_bce=~a->~a tac115_er=~a->~a"
+      (format "w41_owm_iql_rl pro_reps=~a mm_reps=~a trans=~a alpha=~a iql_val_bce=~a->~a tac115_er=~a->~a"
               (hash-ref ds-meta 'pro_replays)
               (hash-ref ds-meta 'mothman_replays)
               (hash-ref ds-meta 'total_replay_transitions)
@@ -2169,7 +2210,7 @@
               (hash-ref tac-p 'expected_return)
               (hash-ref tac-t 'expected_return)))
     (write-goal-cortex-weights-file! weights-out best-cw summary #:phi-model pre-retrain-phi)
-    (printf "[WRITE] Emitted Wave 38 OWM-Net + IQL + Phi_theta trained weights (alpha=~a) to ~a\n"
+    (printf "[WRITE] Emitted Wave 41 OWM-Net + IQL + Phi_theta trained weights (alpha=~a) to ~a\n"
             (~r chosen-alpha #:precision '(= 2)) weights-out))
 
   (when metrics-json-out

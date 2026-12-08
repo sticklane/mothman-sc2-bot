@@ -1664,12 +1664,55 @@
                               #:seen-prod-count (+ rax 1.0)
                               #:scouted-enemy-main? #t
                               #:seen-upgrades 0.0))
-    (check-true! (< (owm-state-prediction-bases pr-1b) 1.50)
-                 (format "W38 #5180949 1-base ~a-Rax flood (emp=~a) predicts < 1.50 bases (got ~a)"
+    (check-true! (<= (owm-state-prediction-bases pr-1b) 1.25)
+                 (format "W41 #5180949 1-base ~a-Rax flood (emp=~a) predicts <= 1.25 bases (got ~a)"
                          rax emp (owm-state-prediction-bases pr-1b)))
     (check-true! (< (owm-state-prediction-workers pr-1b) 36.0)
-                 (format "W38 #5180949 1-base ~a-Rax flood (emp=~a) predicts < 36 workers, never 63 (got ~a)"
+                 (format "W41 #5180949 1-base ~a-Rax flood (emp=~a) predicts < 36 workers, never 63 (got ~a)"
                          rax emp (owm-state-prediction-workers pr-1b)))))
+
+;; -----------------------------------------------------------------------------
+;; 19. Wave 41: 1-StarportTechLab 0-Air TvT Anti-Capital-Air Hallucination (#5183738)
+;; -----------------------------------------------------------------------------
+(let ()
+  (for ([sec (in-list '(480.0 540.0 560.0))])
+    (define f-tvt-738
+      (make-owm-obs-features
+       #:our-race 'Terran #:enemy-race 'Terran
+       #:elapsed-sec sec #:our-workers 63.0 #:our-bases 3.0
+       #:our-army-val-weighted 3200.0
+       #:confirmed-enemy-bases 1.0
+       #:stale-unscouted-pads 4.0
+       #:confirmed-enemy-gases 2.0
+       #:seen-primary-prod 4.0
+       #:seen-tech-prod 3.0
+       #:seen-tech-tier 0.5
+       #:seen-enemy-upgrades 4.0
+       #:visible-enemy-army-val-weighted 1050.0
+       #:fog-retained-army-val-weighted 2450.0
+       #:dt-since-enemy-main-or-nat-seen 45.0
+       #:dt-since-enemy-combat-seen 20.0
+       #:physics-unaccounted-weighted 1100.0
+       #:early-aggro-signal 0.0))
+    (define pr-738
+      (evaluate-owm-state-net f-tvt-738
+                              #:visible-army-val-weighted 1050.0
+                              #:visible-army-val-unweighted 1000.0
+                              #:confirmed-bases 1.0
+                              #:confirmed-gases 2.0
+                              #:seen-prod-count 7.0
+                              #:scouted-enemy-main? #t
+                              #:seen-upgrades 4.0))
+    (define cs-738 (owm-state-prediction-clade-shares pr-738))
+    (define cap-air-738 (hash-ref cs-738 'capital-air 0.0))
+    (define gnd-738 (+ (hash-ref cs-738 'bio-light 0.0)
+                       (hash-ref cs-738 'splash-siege 0.0)))
+    (check-true! (< cap-air-738 0.08)
+                 (format "W41 #5183738 1-StarportTechLab 0-air TvT (~as) capital-air < 0.08 (got ~a)"
+                         sec cap-air-738))
+    (check-true! (> gnd-738 0.70)
+                 (format "W41 #5183738 1-StarportTechLab 0-air TvT (~as) bio+splash > 0.70 (got ~a)"
+                         sec gnd-738))))
 
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))

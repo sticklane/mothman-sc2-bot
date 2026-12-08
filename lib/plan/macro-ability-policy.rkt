@@ -105,11 +105,14 @@
    [last-blind-uphill-loop   #:mutable])  ;; Integer (default -9999)
   #:transparent)
 
+(define *latch-dedicated-cloak-tech-table* (make-weak-hasheq))
+
 (define (make-macro-policy-latch)
   (macro-policy-latch #f #f #f #f -9999))
 
 (define (reset-macro-policy-latch! latch)
   (when (macro-policy-latch? latch)
+    (hash-remove! *latch-dedicated-cloak-tech-table* latch)
     (set-macro-policy-latch-observed-enemy-race! latch #f)
     (set-macro-policy-latch-seen-terran-cloak-tech?! latch #f)
     (set-macro-policy-latch-seen-protoss-dt-prism?! latch #f)
@@ -262,7 +265,16 @@
 
 (define CLOAK-THREAT-UNIT-ENEMY-SYMS
   (seteq 'ghost 'banshee 'dark-shrine 'dark-templar 'widow-mine 'widow-mine-burrowed
-         'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed))
+         'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed 'lurker-den 'lurker-den-mp))
+
+(define DEDICATED-CLOAK-TECH-ENEMY-IDS
+  (seteqv 26 69 504))
+
+(define DEDICATED-CLOAK-TECH-ENEMY-SYMS
+  (seteq 'ghost-academy 'dark-shrine 'lurker-den 'lurker-den-mp))
+
+(define DEDICATED-CLOAK-ENEMY-UPG-SYMS
+  (seteq 'personal-cloaking 'personal-cloak 'banshee-cloak 'banshee-cloaking-field))
 
 (define UNCOVERED-CLOAK-EXCLUDED-IDS
   (seteqv 137 138 732))
@@ -275,6 +287,39 @@
 
 (define AIR-SPOTTER-SELF-SYMS
   (seteq 'viking 'viking-fighter 'medivac 'banshee 'raven 'battlecruiser 'liberator 'liberator-ag))
+
+(define ENEMY-TH-IDS
+  (seteqv 18 36 59 86 100 101 130 132 134))
+
+(define ENEMY-TH-SYMS
+  (seteq 'command-center 'command-center-flying 'orbital-command 'orbital-command-flying
+         'planetary-fortress 'nexus 'hatchery 'lair 'hive))
+
+(define (enemy-expansion-th-observed? enemy-units fp [ref-x #f] [ref-y #f])
+  (define unit-th-pts
+    (for/list ([e (in-list enemy-units)]
+               #:when (and (macro-enemy-info? e)
+                           (or (and (exact-integer? (macro-enemy-info-type-id e))
+                                    (set-member? ENEMY-TH-IDS (macro-enemy-info-type-id e)))
+                               (and (symbol? (macro-enemy-info-sym e))
+                                    (set-member? ENEMY-TH-SYMS (macro-enemy-info-sym e))))))
+      (cons (exact->inexact (macro-enemy-info-x e))
+            (exact->inexact (macro-enemy-info-y e)))))
+  (define fp-th-pts
+    (if (frame-perception? fp)
+        (for/list ([th (in-list (frame-perception-enemy-ths fp))]
+                   #:when (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+          (cons (exact->inexact (hash-ref th 'x))
+                (exact->inexact (hash-ref th 'y))))
+        '()))
+  (define th-pts (append unit-th-pts fp-th-pts))
+  (or (and (real? ref-x) (real? ref-y)
+           (ormap (lambda (pt)
+                    (> (dist2d (car pt) (cdr pt) ref-x ref-y) 14.0)) ; physics: > 14.0t from enemy main excludes in-main macro hatch
+                  th-pts))
+      (for*/or ([p1 (in-list th-pts)]
+                [p2 (in-list th-pts)])
+        (> (dist2d (car p1) (cdr p1) (car p2) (cdr p2)) 14.0)))) ; physics: >= 2 distinct base sites > 14.0t apart
 
 ;; -----------------------------------------------------------------------------
 ;; 3. Terran Orbital Command MULE vs Scanner Sweep Policy
@@ -298,8 +343,11 @@
          #:gas-override-pressure? [gas-override-pressure? #f]
          #:owm-tech-entropy [owm-tech-entropy 0.0]
          #:entropy-threshold [entropy-threshold 0.85]
+         #:enemy-upgrades [enemy-upgrades '()]
+         #:nuke-alert-active? [nuke-alert-active? #f]
+         #:nuke-points [nuke-points '()]
          #:perception [fp #f])
-  (void gas-override-pressure? fp)
+  (void gas-override-pressure?)
   (define seen-enemy-race-now (infer-enemy-race-from-infos enemy-units))
   (when (and (macro-policy-latch? latch) seen-enemy-race-now)
     (set-macro-policy-latch-observed-enemy-race! latch seen-enemy-race-now))
@@ -435,12 +483,60 @@
             seen-terran-cloak-latched?)
        1]
       [else 0]))
+  (define dedicated-cloak-tech-now?
+    (or (ormap (lambda (e)
+                 (and (macro-enemy-info? e)
+                      (or (and (exact-integer? (macro-enemy-info-type-id e))
+                               (set-member? DEDICATED-CLOAK-TECH-ENEMY-IDS (macro-enemy-info-type-id e)))
+                          (and (symbol? (macro-enemy-info-sym e))
+                               (set-member? DEDICATED-CLOAK-TECH-ENEMY-SYMS (macro-enemy-info-sym e)))
+                          (and (or (memv (macro-enemy-info-type-id e) '(50 55))
+                                   (memq (macro-enemy-info-sym e) '(ghost banshee)))
+                               (memv (macro-enemy-info-cloak e) '(1 2))))))
+               enemy-units)
+        (and (frame-perception? fp)
+             (> (+ (fp-enemy-count fp 'ghost-academy) (fp-enemy-count fp 'dark-shrine)
+                   (fp-enemy-count fp 'lurker-den) (fp-enemy-count fp 'lurker-den-mp))
+                0))
+        (and (list? enemy-upgrades)
+             (ormap (lambda (u) (and (symbol? u) (set-member? DEDICATED-CLOAK-ENEMY-UPG-SYMS u)))
+                    enemy-upgrades))))
+  (when (and (macro-policy-latch? latch) dedicated-cloak-tech-now?)
+    (hash-set! *latch-dedicated-cloak-tech-table* latch #t))
+  (define dedicated-cloak-tech-latched?
+    (or dedicated-cloak-tech-now?
+        (and (macro-policy-latch? latch) (hash-ref *latch-dedicated-cloak-tech-table* latch #f))))
+  (define nuke-active-now?
+    (or (and nuke-alert-active? #t)
+        (and (list? nuke-points) (pair? nuke-points))))
+  (define enemy-stealth-combat-cnt
+    (max (count (lambda (e)
+                  (and (macro-enemy-info? e)
+                       (or (memv (macro-enemy-info-type-id e) '(50 55 76 498 500 502 503))
+                           (memq (macro-enemy-info-sym e)
+                                 '(ghost banshee dark-templar widow-mine widow-mine-burrowed
+                                   lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))))
+                enemy-units)
+         (if (frame-perception? fp)
+             (+ (fp-enemy-count fp 'ghost) (fp-enemy-count fp 'banshee) (fp-enemy-count fp 'dark-templar)
+                (fp-enemy-count fp 'widow-mine) (fp-enemy-count fp 'widow-mine-burrowed)
+                (fp-enemy-count fp 'lurker) (fp-enemy-count fp 'lurker-mp)
+                (fp-enemy-count fp 'lurker-burrowed) (fp-enemy-count fp 'lurker-mp-burrowed))
+             0)))
+  (define dedicated-cloak-or-nuke-oc-floor
+    (if (or dedicated-cloak-tech-latched? nuke-active-now?)
+        (if (and (>= (length ready-ocs) 4)
+                 (or nuke-active-now? (>= enemy-stealth-combat-cnt 3))) ; pro-data: >= 4 OCs + mass stealth/nukes reserves 2 OCs
+            2
+            1)
+        0))
   (define mineral-override-relax-phase-oc?
     ;; Loop 67 / Phase D (`#2020` Contract 2.2): Under sustained mineral override pressure in a
     ;; peaceful non-cloak >=2-OC game, relax the non-cloak phase proactive reserve (1 -> 0) ONLY
     ;; when an OC already sits at >= 100.0e (preserving instant 50e Scan & never weakening cloak/
     ;; uphill/<100e safety reserves!).
     (and mineral-override-pressure?
+         (= dedicated-cloak-or-nuke-oc-floor 0)
          (not cloak-seen?)
          (not seen-dt-prism-latched?)
          (not seen-terran-cloak-latched?)
@@ -455,6 +551,7 @@
                 ready-ocs)))
   (define entropy-tech-scan-reserve?
     (and (not isolated-arena-skirmish?)
+         (not (enemy-expansion-th-observed? enemy-units fp))
          (<= (SC2-SECONDS->FRAMES 200.0) cur-loop (SC2-SECONDS->FRAMES 270.0))
          (>= (exact->inexact owm-tech-entropy) (exact->inexact entropy-threshold))))
   (define phase-proactive-oc-limit
@@ -468,7 +565,7 @@
         1
         0))
   (define proactive-scan-oc-limit
-    (max cloak-proactive-oc-limit phase-proactive-oc-limit))
+    (max dedicated-cloak-or-nuke-oc-floor cloak-proactive-oc-limit phase-proactive-oc-limit))
   (define proactive-scan-oc-tags
     (if (and (> proactive-scan-oc-limit 0)
              (pair? ready-ocs))
@@ -735,6 +832,8 @@
          #:fog-splash-threat-xy [fog-splash-threat-xy #f]
          #:bio-squad-supply [bio-squad-supply 'auto]
          #:last-proactive-scan-loop [last-proactive-scan-loop -9999]
+         #:enemy-expansion-observed? [enemy-expansion-observed? #f]
+         #:enemy-base-count [enemy-base-count #f]
          #:perception [fp #f])
   (define valid-ocs
     (sort
@@ -861,6 +960,10 @@
      (define oc-tech
        (findf (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) tech-scan-min-energy))
               valid-ocs))
+     (define enemy-nat-or-3rd-observed?
+       (or (and enemy-expansion-observed? #t)
+           (and (exact-integer? enemy-base-count) (>= enemy-base-count 2))
+           (enemy-expansion-th-observed? enemy-units fp enemy-tech-x enemy-tech-y)))
      (cond
        ;; 1. Proactive Pre-Push / Army-Advance Scan: >= 100e OC + >= 16-supply Mech/Bio advancing into fog Tank/splash/creep
        [(and oc-100
@@ -871,8 +974,9 @@
                                        (car advance-target-xy)
                                        (cdr advance-target-xy)
                                        'proactive-army-advance-scan)]
-       ;; 2. OWM Entropy-Gated Midgame Tech Scan (3:35-4:30)
+       ;; 2. OWM Entropy-Gated Midgame Tech Scan (3:35-4:30) - suppressed once enemy natural/3rd is observed
        [(and oc-tech
+             (not enemy-nat-or-3rd-observed?)
              (real? enemy-tech-x)
              (real? enemy-tech-y)
              (<= (SC2-SECONDS->FRAMES 215.0) cur-loop (SC2-SECONDS->FRAMES 270.0))

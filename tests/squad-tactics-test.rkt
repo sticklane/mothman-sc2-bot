@@ -1,0 +1,442 @@
+#lang racket/base
+
+;; =============================================================================
+;; `tests/squad-tactics-test.rkt`
+;; Wave 41 Lane 5 (`w41-micro-splash-rush`) Unit & Tactical Verification Suite:
+;;   1. Friendly `disruptor-phased` (`733`) self-splash hazard extraction & dodge
+;;   2. Sieged Tank melee friendly-fire `unsiege` (`390`) & Nuke-Ghost `+5000` snipe
+;;   3. Worker-rush `13.5t` TownHall ramp-bait leash, `12.5t` clamp, & off-screen
+;;      `'home-defense` `'batch-attack-pos` (`'attack`, weapons ON) in all states
+;;   4. `< 4` cooling capital-artillery (`tempest`/`colossus`/`brood-lord`) `FP-8b`
+;;      `4+`-cohort kiting vs `>= 4` hunters & Viking `9.0t` anti-Cannon standoff
+;; =============================================================================
+
+(require rackunit
+         rackunit/text-ui
+         racket/flonum
+         racket/list
+         racket/math
+         "../lib/perception/frame-perception.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/tactics/tactics-types.rkt"
+         "../lib/tactics/combat-sim.rkt"
+         "../lib/tactics/squad-registry.rkt"
+         "../lib/tactics/squad-abilities.rkt"
+         "../lib/tactics/squad-micro.rkt"
+         "../lib/tactics/tactics-engine.rkt"
+         "../lib/tactics/order-ledger.rkt")
+
+(define (mk-unit id sym x y
+                 #:hp [hp #f]
+                 #:shield [sh #f]
+                 #:energy [en 0.0]
+                 #:z [z 8.0]
+                 #:cd [cd 0.0]
+                 #:flying? [fly? #f]
+                 #:order-ab [order-ab 0])
+  (define p (lookup-sim-unit-profile sym))
+  (define mhp (sim-unit-profile-max-hp p))
+  (define msh (sim-unit-profile-max-shield p))
+  (define base
+    (hasheq 'id id
+            'tag id
+            'type sym
+            'unit-type sym
+            'x (exact->inexact x)
+            'y (exact->inexact y)
+            'z (exact->inexact z)
+            'hp (exact->inexact (or hp mhp))
+            'health (exact->inexact (or hp mhp))
+            'max-hp (exact->inexact mhp)
+            'shield (exact->inexact (or sh msh))
+            'max-shield (exact->inexact msh)
+            'energy (exact->inexact en)
+            'weapon-cooldown-frames (exact->inexact cd)
+            'flying? (or fly? (sim-unit-profile-flying? p))
+            'display-type 1
+            'build-progress 1.0))
+  (if (> order-ab 0)
+      (hash-set* base 'order-ability-id order-ab 'orders (list (hasheq 'ability-id order-ab)))
+      base))
+
+(define (mk-bldg id sym x y #:hp [hp 1500.0] #:sh [sh 0.0])
+  (hasheq 'id id
+          'tag id
+          'type sym
+          'unit-type sym
+          'x (exact->inexact x)
+          'y (exact->inexact y)
+          'z 8.0
+          'hp (exact->inexact hp)
+          'health (exact->inexact hp)
+          'max-hp (exact->inexact hp)
+          'shield (exact->inexact sh)
+          'max-shield (exact->inexact sh)
+          'display-type 1
+          'build-progress 1.0
+          'assigned-harvesters 16
+          'ideal-harvesters 16))
+
+(define (d2 x1 y1 x2 y2)
+  (sqrt (+ (sqr (- x1 x2)) (sqr (- y1 y2)))))
+
+(define w41-squad-tactics-suite
+  (test-suite
+   "Wave 41 Squad Micro, Self-Splash Prevention & Worker-Rush Defense Suite"
+
+   ;; --------------------------------------------------------------------------
+   ;; 1. Friendly Purification Nova (`disruptor-phased`) Self-Splash Dodge
+   ;; --------------------------------------------------------------------------
+   (test-case "W41-1: extract-live-hazards includes allied disruptor-phased (2.2t) and cohorts dodge self-splash"
+     (define zealots-8
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 1001 i) 'zealot 80.0 (+ 78.6 (* 0.4 i)))))
+     (define own-disruptor (mk-unit 1020 'disruptor 73.0 80.0))
+     (define own-nova (hash-set (mk-unit 1099 'disruptor-phased 80.5 80.0) 'unit_type 733))
+     (define enemies-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 1901 i) 'marauder 81.2 (+ 79.2 (* 0.4 i)))))
+     (define fp
+       (build-frame-perception 2000
+                               (append zealots-8 (list own-disruptor own-nova))
+                               (list (mk-bldg 1000 'nexus 32.0 32.0))
+                               enemies-4 '()
+                               #:race 'Protoss))
+     (define hzs (extract-live-hazards fp 80.0 80.0 '()))
+     (define nova-hz
+       (findf (lambda (h) (eq? (fourth h) 'purification-nova)) hzs))
+     (check-not-false nova-hz "Allied disruptor-phased within 14t must emit purification-nova hazard")
+     (check-within (first nova-hz) 80.5 0.01)
+     (check-within (second nova-hz) 80.0 0.01)
+     (check-within (third nova-hz) 2.2 0.01)
+
+     (define eng (make-tactics-engine-state))
+     (define bud
+       (make-default-fairplay-tactical-budget
+        #:frame 2000 #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define res (step-tactics-engine! eng fp #f #f bud (make-order-ledger)))
+     (define batches (tactics-step-result-command-batches res))
+     (define zealot-dodge-moves
+       (filter (lambda (b)
+                 (and (eq? (tactical-command-batch-squad-id b) 'main-army)
+                      (eq? (tactical-command-batch-kind b) 'batch-move)
+                      (ormap (lambda (t) (<= 1001 t 1008)) (tactical-command-batch-unit-tags b))))
+               batches))
+     (check-true (pair? zealot-dodge-moves)
+                 "Friendly Zealots overlapping allied disruptor-phased must emit lateral dodge batch-move")
+     (for ([mb (in-list zealot-dodge-moves)])
+       (check-false (memv 1099 (tactical-command-batch-unit-tags mb))
+                    "Allied disruptor-phased must never be swept into ground dodge batch")
+       (check-true (>= (length (tactical-command-batch-unit-tags mb)) 4)
+                   "Dodge wing preserves >=4 FP-8 cohort batching when live-combat >= 8")
+       (check-true (> (d2 (tactical-command-batch-target-x mb)
+                          (tactical-command-batch-target-y mb)
+                          80.5 80.0)
+                      2.2)
+                   "Dodge waypoint clears 2.2t allied Nova hazard radius")))
+
+   ;; --------------------------------------------------------------------------
+   ;; 2. Sieged Tank Melee Friendly-Fire Unsiege (390) + Nuke-Ghost +5000 Focus
+   ;; --------------------------------------------------------------------------
+   (test-case "W41-2a: Sieged Tanks emit MORPH_UNSIEGE (390) when all in-range enemies hug friendly Bio or close <=5.5t"
+     (define tanks-2
+       (list (mk-unit 2001 'siege-tank-sieged 72.0 79.5 #:cd 42.0)
+             (mk-unit 2002 'siege-tank-sieged 72.0 80.5 #:cd 0.0)))
+     (define marines-6
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 2011 i) 'marine 79.0 (+ 78.8 (* 0.4 i)))))
+     (define chargelots-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 2901 i) 'zealot 79.6 (+ 79.0 (* 0.5 i)))))
+     (define fp-ff
+       (build-frame-perception 3000
+                               (append tanks-2 marines-6)
+                               (list (mk-bldg 2000 'command-center 32.0 32.0))
+                               chargelots-4 '()
+                               #:race 'Terran))
+     (define eng-ff (make-tactics-engine-state))
+     (define bud-ff
+       (make-default-fairplay-tactical-budget
+        #:frame 3000 #:cam-x 76.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define res-ff (step-tactics-engine! eng-ff fp-ff #f #f bud-ff (make-order-ledger)))
+     (define unsiege-b
+       (findf (lambda (b)
+                (and (eq? (tactical-command-batch-kind b) 'batch-ability-no-target)
+                     (eq? (tactical-command-batch-ability-sym b) 'unsiege)))
+              (tactics-step-result-command-batches res-ff)))
+     (check-not-false unsiege-b
+                      "Sieged Tanks with tfe=#f and Chargelots hugging >=2 Bio must emit unsiege batch")
+     (check-equal? (sort (tactical-command-batch-unit-tags unsiege-b) <) '(2001 2002)
+                   "Both cooling and ready Sieged Tanks unsiege together in one batch")
+     (define unsiege-ic (tactical-batch->intent-cmd unsiege-b))
+     (check-not-false unsiege-ic)
+     (check-equal? (intent-cmd-ability-id unsiege-ic) 390 "unsiege batch resolves to SC2 MORPH_UNSIEGE (390)")
+
+     ;; Negative guard: when a splash-safe backline Stalker sits at 10.0t away from friendly Bio, Tank stays sieged & fires!
+     (define safe-stalker (mk-unit 2999 'stalker 82.0 80.0))
+     (define fp-safe
+       (build-frame-perception 3100
+                               (append tanks-2 marines-6)
+                               (list (mk-bldg 2000 'command-center 32.0 32.0))
+                               (cons safe-stalker chargelots-4) '()
+                               #:race 'Terran))
+     (define res-safe
+       (step-tactics-engine! (make-tactics-engine-state) fp-safe #f #f
+                             (struct-copy fairplay-tactical-budget bud-ff [frame 3100])
+                             (make-order-ledger)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege))
+                         (tactics-step-result-command-batches res-safe))
+                  "Sieged Tanks stay sieged when a splash-safe backline target exists in 2..13t")
+     (check-not-false
+      (ormap (lambda (b)
+               (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                    (= (tactical-command-batch-target-tag b) 2999)
+                    (memv 2002 (tactical-command-batch-unit-tags b))))
+             (tactics-step-result-command-batches res-safe))
+      "Sieged Tanks focus-fire the splash-safe backline Stalker"))
+
+   (test-case "W41-2b: Channelling Nuke Ghost (order 1622 or <=12.5t of nuke-point) gets +5000 focus priority"
+     (define shooters
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 3101 i) 'hydralisk 70.0 (+ 79.0 (* 0.3 i)))))
+     (define wounded-marauder (mk-unit 3901 'marauder 74.5 80.0 #:hp 25.0))
+     (define nuke-ghost-near-dot (mk-unit 3902 'ghost 75.5 81.0 #:hp 100.0))
+     (define fp-nk
+       (build-frame-perception 3500 shooters '()
+                               (list wounded-marauder nuke-ghost-near-dot) '()
+                               #:race 'Zerg))
+     (define e-entries (fp-grid-query-radius (frame-perception-enemy-all-grid fp-nk) 72.0 80.0 20.0))
+     ;; Without Nuke laser dot or order 1622, 25-HP wounded Marauder wins finish-off score
+     (define fe-normal (select-squad-focus-enemy shooters e-entries 70.0 80.0))
+     (check-equal? (fp-entry-tag fe-normal) 3901)
+     ;; With active EffectId=7 Nuke laser dot within <=12.5t of Ghost (at (83.0, 81.0), dist=7.5t), Ghost wins (+5000)!
+     (define fe-nuke-dot
+       (select-squad-focus-enemy shooters e-entries 70.0 80.0
+                                 #:effects (list (hasheq 'effect-id 7 'type 'nuke-persistent 'x 83.0 'y 81.0))))
+     (check-equal? (fp-entry-tag fe-nuke-dot) 3902
+                   "Ghost within <=12.5t of active Nuke red dot receives +5000 snipe priority")
+     ;; With order-ability-id = 1622 (TACNUKESTRIKE_NUKECALLDOWN), Ghost also wins even if dot is fogged!
+     (define channelling-ghost (mk-unit 3903 'ghost 75.5 81.0 #:hp 100.0 #:order-ab 1622))
+     (define fp-nk2
+       (build-frame-perception 3504 shooters '()
+                               (list wounded-marauder channelling-ghost) '()
+                               #:race 'Zerg))
+     (define e-entries2 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-nk2) 72.0 80.0 20.0))
+     (define fe-chan (select-squad-focus-enemy shooters e-entries2 70.0 80.0))
+     (check-equal? (fp-entry-tag fe-chan) 3903
+                   "Ghost executing order 1622 Nuke channel receives +5000 snipe priority"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 3. Worker-Rush 13.5t TownHall Leash, 12.5t Clamp & Off-Screen 'home-defense A-Move
+   ;; --------------------------------------------------------------------------
+   (test-case "W41-3a: Worker-rush sticky target enforces <=13.5t TownHall leash and <=12.5t fallback surround clamp"
+     (define thx 155.5)
+     (define thy 133.5)
+     (define drones-10
+       (for/list ([i (in-range 10)])
+         (mk-unit (+ 4001 i) 'drone 155.5 (- 123.0 (* 0.15 i)))))
+     ;; Probe 4901 is inside 12.0t of Hatchery; Probe 4902 is ramp-baiting at 18.5t down the ramp (y=115.0)
+     (define probe-in  (mk-unit 4901 'probe 155.5 121.8 #:hp 20.0 #:shield 10.0))
+     (define probe-out (mk-unit 4902 'probe 155.5 115.0 #:hp 5.0 #:shield 0.0))
+     (define fp-wr1
+       (build-frame-perception 900 drones-10 (list (mk-bldg 4000 'hatchery thx thy))
+                               (list probe-in probe-out) '() #:race 'Zerg))
+     (define bud-wr
+       (make-default-fairplay-tactical-budget
+        #:frame 900 #:cam-x 155.5 #:cam-y 124.0 #:camera-fixated? #t
+        #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 1))
+     (define sq-rec (hash-ref (squad-registry-squads (make-squad-registry)) 'home-defense))
+     (define gnd-es1 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-wr1) 155.5 122.0 16.0))
+     (define picked1 (select-sticky-worker-rush-enemy sq-rec 900 bud-wr 155.5 122.2 gnd-es1 thx thy))
+     (check-not-false picked1)
+     (check-equal? (fp-entry-tag picked1) 4901 "Selects Probe inside <=13.5t of TownHall")
+
+     ;; 8 frames later (<24f sticky window!), Probe 4901 kites down the ramp to y=118.0 (15.5t > 13.5t from Hatchery)
+     ;; even though still within 3.5t of vanguard Drones at y=121.0 -> sticky lock MUST release!
+     (define probe-baited (mk-unit 4901 'probe 155.5 118.0 #:hp 20.0 #:shield 10.0))
+     (define drones-ramp
+       (for/list ([i (in-range 10)])
+         (mk-unit (+ 4001 i) 'drone 155.5 (- 121.2 (* 0.1 i)))))
+     (define fp-wr2
+       (build-frame-perception 908 drones-ramp (list (mk-bldg 4000 'hatchery thx thy))
+                               (list probe-baited probe-out) '() #:race 'Zerg))
+     (define gnd-es2 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-wr2) 155.5 120.5 16.0))
+     (define picked2 (select-sticky-worker-rush-enemy sq-rec 908 bud-wr 155.5 120.8 gnd-es2 thx thy))
+     (check-false picked2 "Ramp-kiting Probe at >13.5t from TownHall must NEVER lure pulled workers")
+
+     ;; End-to-end step-squad-micro! fallback attack-pos clamps within <=12.5t of TownHall (y >= 121.0)
+     (define reg-wr (make-squad-registry))
+     (define hd-sq (hash-ref (squad-registry-squads reg-wr) 'home-defense))
+     (set-squad-record-state! hd-sq 'retreat)
+     (set-squad-record-anchor-x! hd-sq thx)
+     (set-squad-record-anchor-y! hd-sq thy)
+     (hash-set! (squad-registry-tether-map reg-wr) 0 (hasheq 'base-x thx 'base-y thy 'nat-x 125.0 'nat-y 116.0))
+     (define d-tags (map (lambda (u) (hash-ref u 'id)) drones-ramp))
+     (for ([t (in-list d-tags)]) (hash-set! (squad-registry-tag-owner reg-wr) t 'home-defense))
+     (define sv-wr (squad-view 'home-defense 'retreat d-tags #f 155.5 120.8 10.0 #f))
+     (define wr-batches
+       (step-squad-micro! reg-wr (make-squad-ability-state) fp-wr2 (list sv-wr)
+                          (struct-copy fairplay-tactical-budget bud-wr [frame 908])
+                          (make-order-ledger)))
+     (define atk-pos-b
+       (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos)) wr-batches))
+     (check-not-false atk-pos-b "Pulled workers hold plateau with batch-attack-pos when Probes kite down ramp")
+     (check-true (<= (d2 thx thy
+                         (tactical-command-batch-target-x atk-pos-b)
+                         (tactical-command-batch-target-y atk-pos-b))
+                     12.6)
+                 "Fallback worker-defense position clamps to <=12.5t of TownHall above ramp choke"))
+
+   (test-case "W41-3b: Off-screen 'home-defense with enemy within 22.0t of home ALWAYS emits 'batch-attack-pos ('attack) even in 'regroup/'retreat"
+     (define home-x 155.5)
+     (define home-y 133.5)
+     (define drones-7
+       (for/list ([i (in-range 7)])
+         (mk-unit (+ 4501 i) 'drone 155.0 (+ 126.0 (* 0.3 i)) #:order-ab 16)))
+     (define probes-6
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 4951 i) 'probe 155.0 (+ 118.0 (* 0.4 i)))))
+     (define fp-off
+       (build-frame-perception 1109 drones-7 (list (mk-bldg 4500 'hatchery home-x home-y))
+                               probes-6 '() #:race 'Zerg))
+     (for ([st-sym (in-list '(regroup retreat))])
+       (define reg-off (make-squad-registry))
+       (define hd-off (hash-ref (squad-registry-squads reg-off) 'home-defense))
+       (set-squad-record-state! hd-off st-sym)
+       (set-squad-record-state-entered-frame! hd-off 1100)
+       (set-squad-record-anchor-x! hd-off 155.0)
+       (set-squad-record-anchor-y! hd-off 132.0)
+       (hash-set! (squad-registry-tether-map reg-off) 0
+                  (hasheq 'base-x home-x 'base-y home-y 'nat-x 125.0 'nat-y 116.0))
+       (define tags-7 (map (lambda (u) (hash-ref u 'id)) drones-7))
+       (for ([t (in-list tags-7)]) (hash-set! (squad-registry-tag-owner reg-off) t 'home-defense))
+       (define sv-off (squad-view 'home-defense st-sym tags-7 #f 155.0 127.0 7.0 #f))
+       ;; Camera is off-screen (e.g. macro glance at (80, 80)), so 'home-defense runs via step-offscreen-squad!
+       (define bud-off
+         (make-default-fairplay-tactical-budget
+          #:frame 1109 #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t
+          #:focused-squad-id #f #:max-onscreen-batches 2 #:max-offscreen-batches 2))
+       (define off-batches
+         (step-squad-micro! reg-off (make-squad-ability-state) fp-off (list sv-off) bud-off (make-order-ledger)))
+       (define hd-b (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'home-defense)) off-batches))
+       (check-not-false hd-b (format "Off-screen home-defense in ~a must emit command batch" st-sym))
+       (check-equal? (tactical-command-batch-kind hd-b) 'batch-attack-pos
+                     (format "Off-screen home-defense in ~a with enemy <=22t must emit batch-attack-pos, never passive batch-move" st-sym))
+       (check-equal? (tactical-command-batch-ability-sym hd-b) 'attack)))
+
+   ;; --------------------------------------------------------------------------
+   ;; 4. <4 Capital-Artillery FP-8b Kiting vs Hunters & Viking Anti-Cannon Standoff
+   ;; --------------------------------------------------------------------------
+   (test-case "W41-4a: 1..3 cooling Tempests/Colossi vs >=4 enemy Blink Stalkers within 14.5t kite in >=4 cohort instead of forward A-move or HOLD"
+     ;; 2 cooling Tempests + 4 ready Stalkers on-screen (6 units on-screen) + 4 Stalkers off-screen (live-combat = 10 >= 8)
+     ;; vs 6 enemy Blink Stalkers at 12.0t (x = 90.0 vs our x = 78.0)
+     (define tempests-2
+       (list (mk-unit 5001 'tempest 78.0 79.5 #:cd 45.0 #:flying? #t)
+             (mk-unit 5002 'tempest 78.0 80.5 #:cd 45.0 #:flying? #t)))
+     (define stalkers-on-3
+       (list (mk-unit 5011 'stalker 79.0 79.0 #:cd 0.0)
+             (mk-unit 5012 'stalker 79.0 80.0 #:cd 0.0)
+             (mk-unit 5013 'stalker 79.0 81.0 #:cd 0.0)))
+     (define stalkers-off-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 5021 i) 'stalker 35.0 (+ 35.0 i) #:cd 0.0)))
+     (define enemy-hunters-6
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 5901 i) 'stalker 90.0 (+ 78.5 (* 0.6 i)))))
+     (define fp-cap
+       (build-frame-perception 5000
+                               (append tempests-2 stalkers-on-3 stalkers-off-4)
+                               (list (mk-bldg 5000 'nexus 32.0 32.0))
+                               enemy-hunters-6 '() #:race 'Protoss))
+     (define reg-cap (make-squad-registry))
+     (define msq-cap (hash-ref (squad-registry-squads reg-cap) 'main-army))
+     (set-squad-record-state! msq-cap 'commit)
+     (set-squad-record-objective-x! msq-cap 90.0)
+     (set-squad-record-objective-y! msq-cap 80.0)
+     (define on-tags '(5001 5002 5011 5012 5013))
+     (for ([t (in-list on-tags)]) (hash-set! (squad-registry-tag-owner reg-cap) t 'main-army))
+     (define sv-cap (squad-view 'main-army 'commit on-tags #f 78.6 80.0 16.0 #f))
+     (define bud-cap
+       (make-default-fairplay-tactical-budget
+        #:frame 5000 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define cap-batches
+       (step-squad-micro! reg-cap (make-squad-ability-state) fp-cap (list sv-cap) bud-cap (make-order-ledger)))
+     ;; Tempests 5001 & 5002 must NOT be in any attack batch or hold-position batch; they must kite back (< 78.0) in a >=4 batch!
+     (for ([b (in-list cap-batches)])
+       (when (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit batch-hold))
+         (check-false (or (memv 5001 (tactical-command-batch-unit-tags b))
+                          (memv 5002 (tactical-command-batch-unit-tags b)))
+                      "Cooling Tempests vs >=4 Stalkers must not A-move forward or freeze in HOLD_POSITION")))
+     (define kite-b
+       (findf (lambda (b)
+                (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                     (memv 5001 (tactical-command-batch-unit-tags b))
+                     (memv 5002 (tactical-command-batch-unit-tags b))))
+              cap-batches))
+     (check-not-false kite-b "Cooling Tempests must receive rear-leash kite batch-move")
+     (check-true (>= (length (tactical-command-batch-unit-tags kite-b)) 4)
+                 "Kite cohort preserves >=4 unit batching when live-combat >= 8")
+     (check-true (< (tactical-command-batch-target-x kite-b) 78.0)
+                 "Kite waypoint moves away from enemy Blink Stalkers at x=90.0"))
+
+   (test-case "W41-4b: Viking Fighters hold ~9.0t edge standoff outside 7.0t Cannon AA vs Tempests over >=4 Cannons unless >=1.15x air+AA mass"
+     (define cannons-4
+       (list (mk-bldg 6801 'photon-cannon 89.0 78.5 #:hp 150.0 #:sh 150.0)
+             (mk-bldg 6802 'photon-cannon 89.0 81.5 #:hp 150.0 #:sh 150.0)
+             (mk-bldg 6803 'photon-cannon 91.0 79.0 #:hp 150.0 #:sh 150.0)
+             (mk-bldg 6804 'photon-cannon 91.0 81.0 #:hp 150.0 #:sh 150.0)))
+     (define tempest-over-cannons (mk-unit 6901 'tempest 90.0 80.0 #:flying? #t))
+     ;; Under-mass: 4 cooling Vikings (4 * 225 = 900 < 1.15 * (425 + 4*150) = 1178.75) at x=81.5 (8.5t from Tempest)
+     (define vikings-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 6001 i) 'viking-fighter 81.5 (+ 79.1 (* 0.6 i)) #:cd 20.0 #:flying? #t)))
+     (define fp-vk-low
+       (build-frame-perception 6000 vikings-4 (list (mk-bldg 6000 'command-center 32.0 32.0))
+                               (list tempest-over-cannons) cannons-4 #:race 'Terran))
+     (define te-entry
+       (findf (lambda (e) (= (fp-entry-tag e) 6901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vk-low) 90.0 80.0 5.0)))
+     (define st-info (viking-tempest-cannon-standoff-pt fp-vk-low 81.5 80.0 te-entry))
+     (check-not-false st-info "Under-mass Vikings vs Tempest over 4 Cannons compute standoff point")
+     (for ([c (in-list cannons-4)])
+       (check-true (> (d2 (vector-ref st-info 0) (vector-ref st-info 1)
+                          (hash-ref c 'x) (hash-ref c 'y))
+                      7.0)
+                   "Standoff point strictly clears 7.0t Photon Cannon AA range"))
+
+     (define eng-vkl (make-tactics-engine-state))
+     (define bud-vkl
+       (make-default-fairplay-tactical-budget
+        #:frame 6000 #:cam-x 84.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define res-vkl (step-tactics-engine! eng-vkl fp-vk-low #f #f bud-vkl (make-order-ledger)))
+     (define vk-move-low
+       (findf (lambda (b)
+                (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                     (memv 6001 (tactical-command-batch-unit-tags b))))
+              (tactics-step-result-command-batches res-vkl)))
+     (check-not-false vk-move-low "Cooling under-mass Vikings must NOT dive inward to 7.0t into Cannon AA")
+     (check-true (<= (tactical-command-batch-target-x vk-move-low) 81.5)
+                 "Cooling Vikings hold/step out to ~9.0t edge standoff outside 7.0t Cannons")
+
+     ;; Over-mass (>=1.15x): 8 Vikings (8 * 225 = 1800 >= 1.15 * 1025 = 1178.75) overrides Cannon standoff!
+     (define vikings-8
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 6101 i) 'viking-fighter 81.5 (+ 78.6 (* 0.4 i)) #:cd 20.0 #:flying? #t)))
+     (define fp-vk-hi
+       (build-frame-perception 6100 vikings-8 (list (mk-bldg 6000 'command-center 32.0 32.0))
+                               (list tempest-over-cannons) cannons-4 #:race 'Terran))
+     (define te-entry-hi
+       (findf (lambda (e) (= (fp-entry-tag e) 6901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vk-hi) 90.0 80.0 5.0)))
+     (check-false (viking-tempest-cannon-standoff-pt fp-vk-hi 81.5 80.0 te-entry-hi)
+                  ">=1.15x allied Viking/BC mass unlocks direct Tempest commit over Cannons"))
+   ))
+
+(define fail-cnt (run-tests w41-squad-tactics-suite))
+(unless (zero? fail-cnt)
+  (exit 1))
+(printf "squad-tactics-test: ALL PASSED\n")

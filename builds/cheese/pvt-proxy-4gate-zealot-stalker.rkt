@@ -19,7 +19,7 @@
    [24  pylon])
 
   #:energy
-  (#:chrono-targets (zealot)
+  (#:chrono-targets (zealot warp-gate-research)
    #:recall-reserve-under-attack? #f)
 
   #:branches
