@@ -1200,6 +1200,49 @@
          (< imm-home-thr WE-SPIKE-HOLD-MAX-HOME-THR)
          (< (macro-step-input-supply-used input) 180))) ; pro-data: < 180 supply holds push for <=18s power spike
 
+  (define enemy-combat-val-within-32t-of-bases
+    (if (frame-perception? fp)
+        (let ([egrid (frame-perception-enemy-all-grid fp)]
+              [ths (frame-perception-ally-ths fp)]
+              [seen (make-hasheq)]
+              [tot-v 0.0])
+          (for ([th (in-list ths)]
+                #:when (and (hash? th)
+                            (not (eq? (hash-ref th 'flying? #f) #t))
+                            (not (eq? (hash-ref th 'is-flying #f) #t))
+                            (real? (hash-ref th 'x #f))
+                            (real? (hash-ref th 'y #f))))
+            (fp-grid-for-each-within
+             egrid
+             (exact->inexact (hash-ref th 'x))
+             (exact->inexact (hash-ref th 'y))
+             32.0 ; physics: 32.0t active base-perimeter rush threat radius
+             (lambda (e _d2)
+               (when (and (not (fp-entry-bldg? e))
+                          (not (fp-entry-true-worker? e))
+                          (not (hash-has-key? seen e)))
+                 (hash-set! seen e #t)
+                 (set! tot-v (+ tot-v (fp-entry-val e)))))
+             #:include-bldgs? #f))
+          tot-v)
+        0.0))
+  (define active-base-perim-rush-threat?
+    (or (>= enemy-combat-val-within-32t-of-bases BO-HOME-THREAT-VAL-34)
+        (and under-attack?
+             (or (>= home-val-34 BO-HOME-THREAT-VAL-34)
+                 (> home-val-18 0.0)))
+        (and (> home-sup-34 0.0)
+             (> home-sup-34 ally-army-sup)))) ; physics: enemy army locally superior at home
+  (define stale-blind-defend-rush?
+    (and (eq? forced-p 'defend-rush)
+         (>= frame 6720) ; pro-data: >= 5:00 (6720f) requires active base-perimeter threat to hold defend-rush
+         (not active-base-perim-rush-threat?)
+         (or (frame-perception? fp)
+             (>= ally-army-sup bel-enemy-sup)
+             (>= (resource-ledger-avail-min ledger) 450)) ; physics: verified empty perimeter, army parity, or >= 450M bank
+         (or (>= ally-army-sup 16.0) ; pro-data: >= 16 standing army supply breaks blind defend-rush freeze
+             (and (>= (resource-ledger-avail-min ledger) 450) ; physics: >= 450M bank with saturated bases
+                  (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))))
   (define rush-scope-inner-or-midgame?
     (or (<= r-bases 3) ; pro-data: <= 3 bases early/midgame rush defense window
         (< sec 600.0) ; pro-data: < 10:00 midgame timing window (outer >38t already filtered by fp-inner-home-threat-values)
@@ -1214,6 +1257,7 @@
                      (>= imm-enemy-sup 6.0) ; physics: >= 6 imminent enemy supply keeps emergency rush defense active
                      (< ally-army-sup (* 0.85 s-safe)))) ; governor-param: uncovered rush deficit
             (or (and (eq? forced-p 'defend-rush)
+                     (not stale-blind-defend-rush?)
                      (or (<= r-bases 3) ; pro-data: <= 3 bases allows forced BO rush posture
                          (< sec 600.0) ; pro-data: < 10:00 allows forced BO rush posture
                          (>= home-val-34 BO-HOME-THREAT-VAL-34)))
@@ -1403,11 +1447,25 @@
     (if post-pressure-catchup?
         (max 2 (min max-bases-cap enemy-est-bases))
         1))
+  (define unbreached-terran-3rd-cc-due?
+    (and (eq? race 'Terran)
+         (= t-bases 2)
+         (= pend-bases 0)
+         (>= frame 7392) ; pro-data: >= 5:30 (7392f) unbreached Terran 3rd CC timing window
+         (not active-base-perim-rush-threat?)
+         (not (and under-attack? (>= home-val-18 100.0))) ; physics: < 100 inner-18t combat value confirms unbreached bases
+         (not enemy-stopped-exp?)
+         (or (and (>= ally-army-sup 16.0) ; pro-data: >= 16 standing army supply holds Terran 2-base ramp
+                  (>= workers 34)) ; pro-data: >= 34 SCVs on 2 bases sustains in-base 3rd CC
+             (and (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 450) ; physics: >= 450M bank with saturated 2 bases
+                  (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))
+         (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
   (define desired-bases-unclamped0
     (max 1
          pro-bases
          cap-air-proactive-bases
          catchup-desired-bases
+         (if unbreached-terran-3rd-cc-due? 3 1)
          (if threat-covered? owm-match-bases 1)
          (if (or mined-out-emergency-expand? patch-halving-due? sat-expand-due? bank-surge-due?)
              (add1 t-bases)
@@ -1447,6 +1505,7 @@
   (define hold-3rd-vs-1base?
     (and owm-present?
          (not cap-air-turtle-regime?)
+         (not unbreached-terran-3rd-cc-due?)
          (>= r-bases 2)
          (<= enemy-est-bases 1) ; physics: <= 1 estimated enemy base
          (or enemy-stopped-exp?
@@ -1457,6 +1516,7 @@
                    (>= ally-army-sup (max 28.0 (* 1.5 bel-enemy-sup))))))) ; pro-data: >= 28 supply & >= 1.5x parity vs unscouted 1-base
   (define hold-3rd-vs-2base-timing?
     (and (= t-bases 2)
+         (not unbreached-terran-3rd-cc-due?)
          (<= enemy-est-bases 2)
          (or timing-hold-active? two-base-tech-army-deficit?)
          (< ally-army-sup (* 0.85 eff-b3-s-safe)))) ; governor-param: >= 0.85x parity unlocks 3rd base vs 2-base push
@@ -1682,6 +1742,10 @@
                      (< eff-ally-def-sup-we (* 0.85 (max 6.0 s-safe))))))] ; governor-param: < 0.85 rush safety parity
       [else
        (and under-attack? (>= home-val-18 100.0))])) ; physics: >= 100 inner-18t combat value fallback
+  (define unbreached-terran-3rd-cc-ok?
+    (and unbreached-terran-3rd-cc-due?
+         b3-unlocked?
+         (not contested-inner-breach?)))
   (define saturated-3rd-expand-override?
     (and (= t-bases 2)
          (= pend-bases 0)
@@ -1711,14 +1775,17 @@
                  (and (eq? posture 'defend-rush)
                       (or high-bank-expand-override?
                           one-base-stabilized-nat-due?
-                          saturated-3rd-expand-override?)))
+                          saturated-3rd-expand-override?
+                          unbreached-terran-3rd-cc-ok?
+                          (and post-pressure-catchup? (not active-base-perim-rush-threat?)))))
              (or (not cheese-followup?) root-tech-ready-for-expand?)
              (or (= t-bases 0)
                  (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
                  (and post-pressure-catchup?
                       (or (< t-bases 2)
                           (and (< t-bases enemy-est-bases)
-                               (or (>= ally-army-sup (* 0.35 s-safe)) ; governor-param: >= 0.35x parity catch-up 3rd base
+                               (or (not active-base-perim-rush-threat?)
+                                   (>= ally-army-sup (* 0.35 s-safe)) ; governor-param: >= 0.35x parity catch-up 3rd base
                                    (< imm-enemy-sup 6.0))))) ; physics: < 6 reachable enemy supply allows catch-up expand
                  threat-covered?
                  (and cap-air-turtle-regime?
@@ -1734,7 +1801,8 @@
                  bank-surge-due?
                  one-base-stabilized-nat-due?
                  high-bank-expand-override?
-                 saturated-3rd-expand-override?))))
+                 saturated-3rd-expand-override?
+                 unbreached-terran-3rd-cc-ok?))))
   (define want-expand-now?
     (or (= t-bases 0)
         (and (or handoff-active? cheese-followup? post-pressure-catchup? cheese-nat-pivot-due?
@@ -2179,26 +2247,53 @@
              (< t-bases 2)
              (= pend-bases 0))
         mined-out-emergency-expand?))
+  (define catchup-3rd-urgent?
+    (and post-pressure-catchup?
+         (>= t-bases 2)
+         (< t-bases 4) ; pro-data: post-vc-fallback catchup recovers smoothly to 3-4 bases
+         (< t-bases enemy-est-bases)
+         (= pend-bases 0)
+         (not active-base-perim-rush-threat?)))
   (define (try-commit-or-reserve-expansion!)
     (when (and want-expand-now?
                (or (= urgent-combat-spike-min-headroom 0)
                    mined-out-emergency-expand?
                    patch-halving-due?
                    bank-surge-due?
+                   (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
+                        (>= (resource-ledger-avail-min ledger) 450)) ; physics: >= 450M funded 3rd CC commits without waiting for 600M
                    (>= (resource-ledger-avail-min ledger)
                        (+ (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym))
                           urgent-combat-spike-min-headroom))))
       (define exp-node (lookup-sc2-tech-node exp-sym))
       (define exp-cost (sc2-tech-node-min-cost exp-node))
       (define anchors (macro-step-input-anchors-xy input))
-      (define exp-xy
+      (define raw-exp-xy
         (and (hash? anchors)
              (cond
                [(= t-bases 1) (hash-ref anchors 'natural #f)]
                [(= t-bases 2) (hash-ref anchors 'third #f)]
                [else #f])))
+      (define exp-xy
+        (if (and (pair? raw-exp-xy)
+                 (real? (car raw-exp-xy))
+                 (real? (cdr raw-exp-xy))
+                 (frame-perception? fp)
+                 (fp-grid-ormap-within
+                  (frame-perception-enemy-all-grid fp)
+                  (exact->inexact (car raw-exp-xy))
+                  (exact->inexact (cdr raw-exp-xy))
+                  16.0 ; physics: 16.0t visibly camped expansion pad clears rigid hint to pick alternate safe pad
+                  (lambda (e _d2) (not (fp-entry-true-worker? e)))
+                  #:include-bldgs? #t))
+            #f
+            raw-exp-xy))
+      (define catchup-mid-escrow?
+        (and catchup-3rd-urgent?
+             (or (>= (macro-step-input-minerals input) 150) ; physics: >= 150M pre-topoff bank holds 32s catchup CC escrow across SCV/Depot commits
+                 (>= (resource-ledger-avail-min ledger) 100)))) ; physics: >= 100M post-topoff bank retains catchup CC escrow
       (define exp-tier
-        (if catchup-nat-urgent? 'T0-survival 'T1-core))
+        (if (or catchup-nat-urgent? catchup-mid-escrow?) 'T0-survival 'T1-core))
       (define exp-req
         (ledger-request exp-sym
                         'worker-expand
@@ -2214,6 +2309,7 @@
                         (cond
                           [mined-out-emergency-expand? 'expand-mined-out-recovery]
                           [catchup-nat-urgent?         'expand-catchup-natural]
+                          [catchup-3rd-urgent?         'expand-catchup-midgame]
                           [patch-halving-due?          'expand-patch-depletion]
                           [bank-surge-due?             'expand-bank-surge]
                           [sat-expand-due?             'expand-saturation]
@@ -2226,6 +2322,7 @@
         (when (or (<= r-bases 1)
                   mined-out-emergency-expand?
                   patch-halving-due?
+                  (and catchup-mid-escrow? (<= missing-sec 30.0)) ; governor-param: <= 30.0s post-vc-fallback catchup expand save window
                   (and cap-air-turtle-regime? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 5th-7th base vs turtle
                   (<= missing-sec 12.0)) ; governor-param: <= 12.0s bounded midgame expansion save window
           (ledger-reserve! ledger exp-req)))))
@@ -2247,6 +2344,8 @@
     (and want-expand-now?
          (or catchup-nat-urgent?
              one-base-stabilized-nat-due?
+             (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
+                  (>= (resource-ledger-avail-min ledger) 400)) ; physics: commit funded 400M 3rd/4th CC before SCV top-off nibbles bank
              (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))) ; physics: >= 16*r_bases full mineral saturation
 
   (when expand-before-topoff?

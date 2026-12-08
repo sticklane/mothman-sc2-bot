@@ -4023,6 +4023,8 @@
   (define regroup-sup-floor
     (cond
       [prolonged-mined-out-silence? 0.0] ; physics: mined-out >=90s silence releases surviving strike force immediately
+      [(eq? (macro-tactical-intent-posture intent) 'cheese-commit)
+       4.0] ; pro-data: >=4.0 combat supply early cheese-commit floor (unblocks 12-Pool Ling flood promotion)
       [(and (< sup-used-0 184) ; pro-data: >=184 near-maxout supply releases regroup immediately
             (not home-breach?)
             (fl>= enemy-heavy-gnd-cnt 4.0) ; pro-data: >=4 Immortal/Archon/Lurker/Siege heavy ground anchors
@@ -4092,6 +4094,12 @@
     [(or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?)
      (void)]
     [(and post-retreat-rally-hold?
+          (not (and (null? main-entries0)
+                    (pair? reinf-entries0)
+                    (or (fl>= rsup0 CONVOY-MIN-SUPPLY) (>= (length reinf-entries0) 4))
+                    (fl<= rspread0 reinf-cohere-r)
+                    (pair? base-pts)
+                    (fl> (min-dist-to-own-bases rcx0 rcy0) 30.0))) ; physics: already-forward cohesive squad >30t from home bypasses home rally-hold
           (not (and (pair? main-entries0)
                     (pair? reinf-entries0)
                     (not corridor-blocked?)
@@ -4145,6 +4153,12 @@
        [(and (pair? reinf-entries0)
              (or already-forward-army?
                  (and home-breach? (fl>= rsup0 4.0)) ; pro-data: >=4.0 sup emergency home-breach promotion
+                 (and (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
+                      main-unbreached-22?
+                      (not home-breach?)
+                      (or (null? main-entries0)
+                          (fl<= (dist2d rcx0 rcy0 mvx0 mvy0) 24.0)) ; physics: <=24.0t cohesive early cheese wave link-up
+                      (fl>= (fl+ msup0 rsup0) 4.0)) ; pro-data: >=4.0 combat supply launches cheese-commit into main-army
                  (and (or (fl>= rsup0 CONVOY-MIN-SUPPLY)
                           (and (>= n-reinf0 4) (fl<= rspread0 reinf-cohere-r))) ; pro-data: >=4 units required for spread promotion
                       (not home-breach?)
@@ -4879,9 +4893,10 @@
                (if (unit-staging-hold? ee) rs (fl+ rs (flmax 0.5 (fp-entry-sup ee))))) ; physics: >=0.5 supply quantum
              sup))
        (define sq-wave-min-sup
-         (if (eq? sid 'reinforce-staging)
-             (long-dist-wave-batch-floor cx cy mx my releasable-sup)
-             CONVOY-MIN-SUPPLY))
+         (cond
+           [(not (eq? sid 'reinforce-staging)) CONVOY-MIN-SUPPLY]
+           [(eq? posture 'cheese-commit) 4.0] ; pro-data: 4.0-supply early cheese reinforcement wave batch
+           [else (long-dist-wave-batch-floor cx cy mx my releasable-sup)]))
        (define convoy-ready?
          (and (pair? main-ents-now)
               (not (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?))
@@ -6066,6 +6081,143 @@
               (not harass-threat-outranges-or-outguns?)
               (for/and ([ee (in-list ents)]) (fp-entry-air? ee))))
 
+       ;; W48-OPEN-4B & W48-OPEN-2: Anti-Tank-Line (#5185911) & Anti-Cannon-Wall Ling (#5186147) Suicide Guards
+       (define eval-vis-sieged-tanks
+         (for/sum ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                      eval-x eval-y 16.0))]) ; physics: 16.0t entrenched Tank-line radius
+           (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) 1 0)))
+       (define sq-siege-breaker-or-air-val
+         (for/fold ([sbv 0.0]) ([ae (in-list ents)])
+           (define asym (fp-entry-sym ae))
+           (if (or (fp-entry-air? ae)
+                   (memq asym '(tempest brood-lord broodlord viper carrier battlecruiser
+                                liberator liberator-ag disruptor swarm-host swarm-host-mp)))
+               (fl+ sbv (sim-unit-profile-value (lookup-sim-unit-profile asym)))
+               sbv)))
+       (define sq-has-air-or-siege-breaker-dom?
+         (fl>= sq-siege-breaker-or-air-val (fl* 0.45 (flmax 1.0 raw-squad-val)))) ; governor-param: >=45% air/siege-breaker dominance
+       (define raw-tank-line-suicide?
+         (and (memq sid '(main-army harass-prong-a harass-prong-b))
+              (not skirmish-mode?)
+              (not obj-in-own-terr?)
+              (not own-base-winning-or-equal?)
+              (not enemy-ths-cleared?)
+              (>= eval-vis-sieged-tanks 5) ; pro-data: >=5 visible entrenched Sieged Tanks within 16.0t of target
+              (not sq-has-air-or-siege-breaker-dom?)
+              (fl< sim-trade-ratio 0.90))) ; governor-param: <0.90x local parity forbids frontal ground feed into Tank line
+
+       (define eval-vis-static-wall-cnt
+         (for/sum ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                      eval-x eval-y 12.0))]) ; physics: 12.0t static-defense wall cluster radius
+           (if (memq (fp-entry-sym ee) '(photon-cannon planetary-fortress spine-crawler)) 1 0)))
+       (define eval-owm-static-wall-cnt
+         (if (not (opponent-world-model? owm))
+             0
+             (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+               (if (and (memq (tracked-enemy-bldg-canon-type rec)
+                              '(photon-cannon planetary-fortress spine-crawler))
+                        (fl<= (dist2d (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) eval-x eval-y) 12.0)) ; physics: 12.0t OWM wall
+                   1 0))))
+       (define eval-static-wall-cnt (max eval-vis-static-wall-cnt eval-owm-static-wall-cnt))
+       (define-values (sq-ling-cnt sq-non-ling-combat-cnt sq-has-ling-siege-breaker?)
+         (for/fold ([lc 0] [nlc 0] [sb? #f]) ([ae (in-list ents)])
+           (define asym (fp-entry-sym ae))
+           (cond
+             [(eq? asym 'zergling) (values (+ lc 1) nlc sb?)]
+             [(memq asym '(ravager brood-lord broodlord baneling lurker lurker-mp lurker-burrowed lurker-mp-burrowed ultralisk))
+              (values lc (+ nlc 1) #t)]
+             [(or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
+                  (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
+              (values lc nlc sb?)]
+             [else (values lc (+ nlc 1) sb?)])))
+       (define pure-melee-ling-squad?
+         (and (> sq-ling-cnt 0)
+              (not sq-has-ling-siege-breaker?)
+              (or (= sq-non-ling-combat-cnt 0)
+                  (fl>= (fl/ (exact->inexact sq-ling-cnt)
+                             (exact->inexact (+ sq-ling-cnt sq-non-ling-combat-cnt)))
+                        0.85)))) ; pro-data: >=85% pure melee Zergling wave without siege-breakers
+       (define raw-ling-cannon-wall-suicide?
+         (and (memq sid '(main-army harass-prong-a harass-prong-b))
+              (not skirmish-mode?)
+              (not obj-in-own-terr?)
+              (not own-base-winning-or-equal?)
+              (not enemy-ths-cleared?)
+              pure-melee-ling-squad?
+              (>= eval-static-wall-cnt 4) ; pro-data: >=4 PhotonCannons/PlanetaryFortresses/SpineCrawlers within 12.0t
+              (fl< sim-trade-ratio 1.25))) ; governor-param: <1.25x parity forbids melee Zergling charge into dense static wall
+
+       (define alt-undefended-base-xy
+         (and (or raw-tank-line-suicide? raw-ling-cannon-wall-suicide?)
+              (let* ([eg-pf (frame-perception-enemy-all-grid fp)]
+                     [point-heavy-fortified?
+                      (lambda (px py)
+                        (define vt
+                          (for/sum ([ee (in-list (fp-grid-query-radius eg-pf px py 16.0))]) ; physics: 16.0t Tank-line scan
+                            (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) 1 0)))
+                        (define vs
+                          (for/sum ([ee (in-list (fp-grid-query-radius eg-pf px py 12.0))]) ; physics: 12.0t static wall scan
+                            (if (memq (fp-entry-sym ee) '(photon-cannon planetary-fortress spine-crawler)) 1 0)))
+                        (define os
+                          (if (not (opponent-world-model? owm))
+                              0
+                              (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                                (if (and (memq (tracked-enemy-bldg-canon-type rec)
+                                               '(photon-cannon planetary-fortress spine-crawler))
+                                         (fl<= (dist2d (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) px py) 12.0)) ; physics: 12.0t OWM scan
+                                    1 0))))
+                        (or (>= vt 3) (>= (max vs os) 3)))] ; pro-data: >=3 Tanks or static forts marks base as fortified
+                     [raw-cands
+                      (dedup-sweep-pts
+                       (append
+                        (for/list ([eth (in-list eths)])
+                          (cons (rec-x eth enemy-main-x) (rec-y eth enemy-main-y)))
+                        owm-confirmed-th-pts))]
+                     [safe-cands
+                      (filter (lambda (pt)
+                                (define px (car pt))
+                                (define py (cdr pt))
+                                (and (fl>= (dist2d px py eval-x eval-y) 20.0) ; physics: >=20.0t distinct flank/outer base
+                                     (not (pad-cleared-in-reg? px py))
+                                     (not (point-heavy-fortified? px py))))
+                              raw-cands)])
+                (and (pair? safe-cands)
+                     (argmin (lambda (pt) (dist2d cx cy (car pt) (cdr pt))) safe-cands)))))
+
+       (define fortified-redirect-xy
+         (and (not pre-spike-staging-hold?)
+              (not econ-lead-contain-hold?)
+              (not attrition-circuit-breaker?)
+              (fl<= vanguard-enemy-dist 28.0) ; physics: <=28.0t approaching fortified line redirects to confirmed undefended enemy base
+              (or (and raw-tank-line-suicide?
+                       (fl> vanguard-enemy-dist 13.5)) ; physics: >13.5t outside Tank range redirects to undefended base
+                  (and raw-ling-cannon-wall-suicide?
+                       (fl> vanguard-enemy-dist 9.0))) ; physics: >9.0t outside Cannon range redirects to unprotected runby
+              alt-undefended-base-xy))
+       (define tank-line-suicide-hold?
+         (and raw-tank-line-suicide? (not fortified-redirect-xy)))
+       (define ling-cannon-wall-hold?
+         (and raw-ling-cannon-wall-suicide? (not fortified-redirect-xy)))
+
+       ;; W48-OPEN-1: Active 'cheese-commit with viable early aggression (>=4.0 combat supply OR
+       ;; >=0.55 push/win confidence with >=2.0 supply) and unbreached Main immediately commits
+       ;; toward enemy Natural/Main instead of idling in 'stage (pos=hold) against OWM fog!
+       (define cheese-commit-launch-ok?
+         (and (eq? sid 'main-army)
+              (eq? posture 'cheese-commit)
+              main-unbreached-22?
+              (not core-th-critically-breached?)
+              (not pure-weaponless-caster-squad?)
+              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (not tank-line-suicide-hold?)
+              (not ling-cannon-wall-hold?)
+              (or (fl>= sup 4.0) ; pro-data: >=4.0 combat supply viable early cheese wave (e.g. 8 Lings / 4 Marines / 2 Zealots)
+                  (and (fl>= sup 2.0) ; pro-data: >=2.0 supply floor prevents lone-unit trickle
+                       (fl>= g-push 0.55))) ; governor-param: >=0.55 push/win confidence unlocks early cheese wave
+              (or (not active-combat-contact?) ; physics: unscouted OWM fog reserve never pins cheese-commit at home
+                  (not (eq? raw-rec 'retreat))
+                  (fl>= sim-trade-ratio 0.55)))) ; governor-param: >=0.55x viable early cheese trade stays committed
+
        (define eff-rec
          (cond
            [(and is-harass-prong? harass-threat-outranges-or-outguns?)
@@ -6079,6 +6231,19 @@
                  (memq sid '(home-defense main-army))
                  (fl< sim-trade-ratio 0.78)) ; governor-param: <0.78x outnumbered outer-base siege pulls back to spine
             (if (fl> dist-to-stage-anchor 11.0) 'retreat 'standoff)]
+           [tank-line-suicide-hold?
+            (if (and can-retreat-here? (fl<= vanguard-enemy-dist 13.5)) ; physics: <=13.5t inside Tank fire pulls back
+                'retreat
+                'standoff)]
+           [ling-cannon-wall-hold?
+            (if (and can-retreat-here? (fl<= vanguard-enemy-dist 9.0)) ; physics: <=9.0t inside Cannon fire pulls back
+                'retreat
+                'standoff)]
+           [(and fortified-redirect-xy
+                 (not (sim-verdict-blocked-by-stealth? verdict0)))
+            'commit]
+           [cheese-commit-launch-ok?
+            'commit]
            [attrition-circuit-breaker?
             (if (and can-retreat-here?
                      (or active-combat-contact?
@@ -6113,6 +6278,7 @@
        (define decisive-cortex-drive?
          (and (not midgame-blind-push-caution?)
               (or (eq? posture 'cheese-commit)
+                  fortified-redirect-xy
                   decisive-believed-lead?
                   cohesive-midgame-timing?
                   air-corner-hunter-commit?
@@ -6474,6 +6640,7 @@
                        (and obj-in-own-terr? (not outer-siege-regroup?))
                        skirmish-mode?
                        (eq? posture 'cheese-commit)
+                       fortified-redirect-xy
                        air-corner-hunter-commit?
                        enemy-ths-cleared?
                        prolonged-mined-out-silence?
@@ -6489,6 +6656,8 @@
                             (fl>= local-vanguard-sup safety-expedition-sup)))))
             (define entrenched-siege-reentry-ok?
               (or turtle-outer-base-bypass?
+                  fortified-redirect-xy
+                  cheese-commit-launch-ok?
                   (not (or heavy-capital-or-siege-turtle? (fl>= vis-siege-cnt 2.0))) ; pro-data: >=2 visible entrenched siege
                   local-vanguard-siege-breaker-mass?
                   (fl>= sim-trade-ratio 1.18))) ; governor-param: >=1.18x Schmitt upper band to re-enter commit vs siege
@@ -6565,6 +6734,8 @@
                        (not close-lethal-retreat?)
                        (>= dwell req-commit-dwell))
                   'regroup]
+                 [(or tank-line-suicide-hold? ling-cannon-wall-hold?)
+                  (if (and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat 'stage)]
                  [(and (eq? eff-rec 'retreat)
                        can-retreat-here?
                        (>= dwell req-commit-dwell))
@@ -6658,6 +6829,11 @@
               (fl> enemy-dist SIM-ENGAGE-HORIZON-TILES)
               (or (not (eq? eff-rec 'commit))
                   (and owm (not obj-in-own-terr?)))))
+       (define eff-standoff-r
+         (cond
+           [tank-line-suicide-hold? (flmax standoff-r 15.5)] ; physics: >=15.5t safe staging outside 13.0t Siege Tank range
+           [ling-cannon-wall-hold?  (flmax standoff-r 12.0)] ; physics: >=12.0t safe staging outside 7.0t Photon Cannon range
+           [else standoff-r]))
        (define-values (ax ay)
          (case next-state
            [(regroup)
@@ -6702,8 +6878,8 @@
               [hold-home-pocket?
                (values (car stage-anchor) (cdr stage-anchor))]
               [else
-               (values (fl+ tx (fl* standoff-r (fl/ dx d)))
-                       (fl+ ty (fl* standoff-r (fl/ dy d))))])]
+               (values (fl+ tx (fl* eff-standoff-r (fl/ dx d)))
+                       (fl+ ty (fl* eff-standoff-r (fl/ dy d))))])]
            [(commit)
             (cond
               [(and (eq? sid 'home-defense) queen-spore-home-pt)
@@ -6714,6 +6890,8 @@
                (values (car battery-leash-anchor-xy) (cdr battery-leash-anchor-xy))]
               [cliff-reaper-breach-xy
                (values (car cliff-reaper-breach-xy) (cdr cliff-reaper-breach-xy))]
+              [fortified-redirect-xy
+               (values (car fortified-redirect-xy) (cdr fortified-redirect-xy))]
               [else
                (values eval-x eval-y)])]
            [else
@@ -6727,6 +6905,7 @@
            [(and (eq? sid 'home-defense) battery-leash-enemy-xy) (car battery-leash-enemy-xy)]
            [(and (eq? sid 'home-defense) battery-leash-anchor-xy) (car battery-leash-anchor-xy)]
            [cliff-reaper-breach-xy (car cliff-reaper-breach-xy)]
+           [fortified-redirect-xy (car fortified-redirect-xy)]
            [else eval-x]))
        (define commit-obj-y
          (cond
@@ -6734,6 +6913,7 @@
            [(and (eq? sid 'home-defense) battery-leash-enemy-xy) (cdr battery-leash-enemy-xy)]
            [(and (eq? sid 'home-defense) battery-leash-anchor-xy) (cdr battery-leash-anchor-xy)]
            [cliff-reaper-breach-xy (cdr cliff-reaper-breach-xy)]
+           [fortified-redirect-xy (cdr fortified-redirect-xy)]
            [else eval-y]))
        (define eff-obj-xy
          (if (and (eq? next-state 'regroup) vanguard-pullback-to-reinforce?)
@@ -6747,8 +6927,10 @@
             (struct-copy sim-verdict verdict0
                          [recommended-action 'standoff]
                          [trade-ratio (flmin (sim-verdict-trade-ratio verdict0) pooled-siege-parity)])]
-           [(eq? eff-rec raw-rec) verdict0]
-           [else (struct-copy sim-verdict verdict0 [recommended-action eff-rec])]))
+           [(and (eq? eff-rec raw-rec) (fl= eff-standoff-r standoff-r)) verdict0]
+           [else (struct-copy sim-verdict verdict0
+                              [recommended-action eff-rec]
+                              [standoff-radius eff-standoff-r])]))
        (set-squad-record-verdict! sq eff-verdict)
        (set! views-rev (cons (squad-view sid next-state tags #f cx cy sup eff-verdict) views-rev))]))
 

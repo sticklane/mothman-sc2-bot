@@ -6517,6 +6517,255 @@
   (check-true (= o7c-x 36.0)
               "w46-o7c: Rejects natural with OWM Tempest <=18t & pad with >=2 worker deaths <=14t in favor of safest uncontested pad"))
 
+;; =============================================================================
+;; Wave 48 Lane 3 Regression Suite (`w48-infra-cc-stargate`):
+;;   1. Unbreached Terran 3rd CC NOT frozen at 6:00 by blind defend-rush (`#5185510`)
+;;   2. Post-vc-fallback Terran prompt 1st Factory & 2nd/3rd CC catchup (`#5185025`)
+;;   3. Terran 2nd/3rd Factory vs Roach/Hydra/Lurker & TvT Reactor/2nd Starport (`#5185875`, `#5185510`)
+;;   4. Protoss immediate 2-3 Stargates & Fleet Beacon on confirmed BC / capital air (`#5186054`)
+;; =============================================================================
+(printf "[W48-L3] Verifying Wave 48 Lane 3 Terran 3rd CC, post-vc Factory/Expand, Multi-Factory/TvT Starport, & Protoss Anti-BC Stargates...\n")
+
+(let ()
+  ;; (1) Terran 3rd CC at 6:00 (`f=8064`) NOT frozen by blind `defend-rush` with zero home perimeter threat (`#5185510`)
+  (define fp-distant-tvt
+    (build-frame-perception
+     8064
+     (list (mk-fp-unit 101 'marine 52.0 34.0) (mk-fp-unit 102 'siege-tank 53.0 34.0))
+     (list (mk-fp-unit 201 'orbital-command 32.0 32.0) (mk-fp-unit 202 'orbital-command 52.0 32.0)
+           (mk-fp-unit 203 'barracks 38.0 36.0) (mk-fp-unit 204 'factory 38.0 40.0) (mk-fp-unit 205 'starport 38.0 44.0))
+     (list (mk-fp-unit 901 'siege-tank-sieged 118.0 112.0) (mk-fp-unit 902 'viking-fighter 116.0 110.0))
+     '()
+     #:race 'Terran #:minerals 460 #:vespene 150 #:supply-used 62 #:supply-cap 86))
+  (define owm-blind-tvt
+    (mk-owm-summary #:frame 8064 #:enemy-race 'Terran #:confirmed-bases 1 #:est-workers 24
+                    #:believed-army-sup 26 #:believed-army-val 1800 #:imminent-sup 14
+                    #:known-units (hasheq 'siege-tank 3 'viking-fighter 2 'reaper 3)
+                    #:known-bldgs (hasheq 'barracks 2 'factory 1 'starport 1)))
+  (define inp-tvt-6m
+    (mk-step-input #:frame 8064 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 460 #:gas 150 #:supply-used 62 #:supply-cap 86
+                   #:mineral-harvesters 30 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 3
+                                         'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                         'factory 1 'factory-techlab 1 'starport 1)
+                   #:open-slots (hasheq 'worker 30 'townhall-any 2 'barracks-reactor 2 'factory-techlab 1 'starport-bare 1)
+                   #:units (hasheq 'scv 38 'marine 12 'marauder 3 'siege-tank 2 'viking-fighter 1)
+                   #:perception fp-distant-tvt
+                   #:owm owm-blind-tvt))
+  (define bo-blind-rush
+    (bo-front-result #f 'blind-rush-branch #t 'defend-rush '() 0 #f #f))
+  (define ldg-tvt-6m (make-resource-ledger inp-tvt-6m))
+  (define plan-tvt-6m (plan-worker-and-expand! (make-macro-engine-state) ldg-tvt-6m inp-tvt-6m bo-blind-rush))
+  (check-false (eq? (worker-expand-plan-posture plan-tvt-6m) 'defend-rush)
+               "w48-l3-1a: Blind forced defend-rush at 6:00 with 0 enemies within 32t clears out of defend-rush")
+  (check-true (>= (worker-expand-plan-target-bases plan-tvt-6m) 3)
+              "w48-l3-1b: Unbreached Terran at 6:00 sets B* >= 3 despite blind OWM b=1/1")
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'command-center))
+                     (ledger-committed-requests ldg-tvt-6m))
+              "w48-l3-1c: Unbreached Terran at 6:00 with 460M immediately commits 3rd Command Center")
+  ;; Converse safety check: real enemy push within 24t of bases STILL holds defend-rush!
+  (define fp-real-threat
+    (build-frame-perception
+     8064
+     (list (mk-fp-unit 101 'marine 52.0 34.0))
+     (list (mk-fp-unit 201 'orbital-command 32.0 32.0) (mk-fp-unit 202 'orbital-command 52.0 32.0))
+     (list (mk-fp-unit 901 'siege-tank-sieged 66.0 32.0) (mk-fp-unit 902 'marauder 64.0 33.0)
+           (mk-fp-unit 903 'marauder 64.0 31.0))
+     '()
+     #:race 'Terran #:minerals 460 #:vespene 150 #:supply-used 62 #:supply-cap 86))
+  (define inp-real-threat (struct-copy macro-step-input inp-tvt-6m [perception fp-real-threat]))
+  (define plan-real-threat
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-real-threat) inp-real-threat bo-blind-rush))
+  (check-equal? (worker-expand-plan-posture plan-real-threat) 'defend-rush
+                "w48-l3-1d: Active enemy combat within 32t of own bases preserves defend-rush posture")
+
+  ;; (2) Post-vc-fallback Terran prompt 1st Factory & 2nd/3rd CC catchup without sav=command-center drop (`#5185025`)
+  (define bo-vc-fallback
+    (bo-front-result #f 'cheese-fallback-followup #t #f '() 0 #f #f))
+  (define inp-vc-fac1
+    (mk-step-input #:frame 4300 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 180 #:gas 110 #:supply-used 28 #:supply-cap 39
+                   #:mineral-harvesters 15 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'command-center 1 'supply-depot 2 'barracks 2 'refinery 1)
+                   #:open-slots (hasheq 'worker 15 'townhall-any 1 'barracks-bare 2)
+                   #:units (hasheq 'scv 18 'marine 8)
+                   #:owm (mk-owm-summary #:frame 4300 #:enemy-race 'Zerg #:confirmed-bases 2)))
+  (define ldg-vc-fac1 (make-resource-ledger inp-vc-fac1))
+  (define we-vc-fac1 (worker-expand-plan 'macro-expand 26 2 4.0 8.0 1.0 #t 0.0 #f))
+  (run-infra-scaler! ldg-vc-fac1 inp-vc-fac1 bo-vc-fallback we-vc-fac1 (hasheq 'marine 0.7 'siege-tank 0.3))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'factory))
+                     (ledger-committed-requests ldg-vc-fac1))
+              "w48-l3-2a: Post-vc-fallback Terran with ready Barracks + Refinery immediately builds 1st Factory")
+
+  (define fp-camped-third
+    (build-frame-perception
+     7544
+     (list (mk-fp-unit 111 'marine 52.0 34.0))
+     (list (mk-fp-unit 211 'orbital-command 32.0 32.0) (mk-fp-unit 212 'orbital-command 52.0 32.0))
+     (list (mk-fp-unit 911 'zergling 72.0 32.0) (mk-fp-unit 912 'zergling 73.0 32.0)) ; camping third at (72,32)!
+     '()
+     #:race 'Terran #:minerals 210 #:vespene 80 #:supply-used 54 #:supply-cap 78))
+  (define inp-vc-3cc-save
+    (mk-step-input #:frame 7544 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 210 #:gas 80 #:supply-used 54 #:supply-cap 78
+                   #:mineral-harvesters 18 #:gas-harvesters 6 ; low 17.4 M/s -> missing 190M is ~10.9s; after 50M SCV would be 13.8s > 12s!
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'refinery 2
+                                         'barracks 2 'factory 1 'factory-techlab 1)
+                   #:open-slots (hasheq 'worker 18 'townhall-any 2 'barracks-bare 2 'factory-techlab 1)
+                   #:units (hasheq 'scv 24 'marine 12 'siege-tank 2)
+                   #:perception fp-camped-third
+                   #:owm (mk-owm-summary #:frame 7544 #:enemy-race 'Zerg #:confirmed-bases 4 #:believed-army-sup 20)))
+  (define ldg-vc-3cc-save (make-resource-ledger inp-vc-3cc-save))
+  (define plan-vc-3cc-save
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-vc-3cc-save inp-vc-3cc-save bo-vc-fallback))
+  (check-true (>= (worker-expand-plan-target-bases plan-vc-3cc-save) 3)
+              "w48-l3-2b: Post-vc-fallback Terran on 2b vs 4b Zerg targets >= 3 bases")
+  (check-true (reservations-have-sym? (resource-ledger-reservations ldg-vc-3cc-save) 'command-center)
+              "w48-l3-2c: Post-vc-fallback Terran holds 3rd CC T0-survival reservation cleanly across low m-rate")
+  (define inp-vc-3cc-buy (struct-copy macro-step-input inp-vc-3cc-save [minerals 420]))
+  (define ldg-vc-3cc-buy (make-resource-ledger inp-vc-3cc-buy))
+  (plan-worker-and-expand! (make-macro-engine-state) ldg-vc-3cc-buy inp-vc-3cc-buy bo-vc-fallback)
+  (define cc-req-buy
+    (findf (lambda (r) (eq? (ledger-request-id r) 'command-center))
+           (ledger-committed-requests ldg-vc-3cc-buy)))
+  (check-not-false cc-req-buy
+                   "w48-l3-2d: Post-vc-fallback Terran commits 3rd CC immediately at 420M before SCV nibble")
+  (check-false (ledger-request-hint-xy cc-req-buy)
+               "w48-l3-2e: Visibly camped third pad clears rigid hint-xy to allow alternate safe pad")
+
+  ;; (3) Terran Multi-Factory Scaling vs Roach/Hydra/Lurker (`#5185875`) & TvT Reactor/2nd Starport (`#5185510`)
+  (define owm-roach-hydra
+    (mk-owm-summary #:frame 8960 #:enemy-race 'Zerg #:confirmed-bases 4
+                    #:believed-army-sup 42 #:believed-army-val 2600
+                    #:known-units (hasheq 'roach 10 'hydralisk 8 'lurker 4)))
+  (define inp-fac2
+    (mk-step-input #:frame 8960 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 300 #:gas 180 #:supply-used 72 #:supply-cap 94
+                   #:mineral-harvesters 32 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 7 'refinery 2
+                                         'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 32 'townhall-any 2 'factory-techlab 1)
+                   #:units (hasheq 'scv 38 'marine 20 'siege-tank 2 'medivac 2)
+                   #:owm owm-roach-hydra))
+  (define ldg-fac2 (make-resource-ledger inp-fac2))
+  (run-infra-scaler! ldg-fac2 inp-fac2 #f (worker-expand-plan 'macro-expand 44 3 20.0 30.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.50 'marauder 0.15 'siege-tank 0.25 'medivac 0.10))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'factory))
+                     (ledger-committed-requests ldg-fac2))
+              "w48-l3-3a: Terran on 2b/38w scales to 2nd Factory vs heavy Roach/Hydra/Lurker")
+
+  (define inp-fac3
+    (mk-step-input #:frame 11200 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 350 #:gas 200 #:supply-used 105 #:supply-cap 130
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 10 'refinery 4
+                                         'barracks 5 'barracks-techlab 2 'barracks-reactor 3
+                                         'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 3 'factory-techlab 1)
+                   #:units (hasheq 'scv 48 'marine 30 'siege-tank 4 'medivac 4)
+                   #:owm owm-roach-hydra))
+  (define ldg-fac3 (make-resource-ledger inp-fac3))
+  (run-infra-scaler! ldg-fac3 inp-fac3 #f (worker-expand-plan 'macro-expand 60 4 24.0 48.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.45 'marauder 0.15 'siege-tank 0.30 'medivac 0.10))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'factory))
+                     (ledger-committed-requests ldg-fac3))
+              "w48-l3-3b: Terran on 3b/48w/4ref scales to 3rd Factory vs heavy Roach/Hydra/Lurker")
+
+  (define owm-tvt-air
+    (mk-owm-summary #:frame 8960 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 36 #:believed-army-val 2600
+                    #:known-units (hasheq 'siege-tank 6 'viking-fighter 5 'liberator 3)
+                    #:known-bldgs (hasheq 'factory 2 'starport 2 'starport-techlab 1)))
+  (define inp-tvt-rx
+    (mk-step-input #:frame 8960 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 300 #:gas 180 #:supply-used 76 #:supply-cap 102
+                   #:mineral-harvesters 32 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 8 'refinery 4
+                                         'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                         'factory 2 'factory-techlab 2 'starport 1)
+                   #:open-slots (hasheq 'worker 32 'townhall-any 3 'starport-bare 1 'factory-techlab 1)
+                   #:units (hasheq 'scv 44 'marine 16 'siege-tank 4 'viking-fighter 2)
+                   #:owm owm-tvt-air))
+  (define ldg-tvt-rx (make-resource-ledger inp-tvt-rx))
+  (define addons-tvt-rx
+    (run-infra-scaler! ldg-tvt-rx inp-tvt-rx #f (worker-expand-plan 'macro-expand 54 3 22.0 34.0 1.0 #t 0.0 #f)
+                       (hasheq 'marine 0.35 'siege-tank 0.35 'viking-fighter 0.20 'raven 0.10)))
+  (check-equal? (hash-ref addons-tvt-rx 'starport-reactor 0) 1
+                "w48-l3-3c: TvT air-control war prioritizes Reactor on Starport #1 for 2x Viking throughput")
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'starport-reactor))
+                     (ledger-committed-requests ldg-tvt-rx))
+              "w48-l3-3d: TvT air-control war commits starport-reactor immediately on bare Starport")
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'starport))
+                     (ledger-committed-requests ldg-tvt-rx))
+              "w48-l3-3e: TvT air-control war on 3b/44w scales to 2nd Starport")
+
+  ;; (4) Protoss immediate 2-3 Stargate & Fleet Beacon scaling on confirmed Battlecruiser >= 1 (`#5186054`)
+  (define owm-1bc
+    (mk-owm-summary #:frame 8064 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:believed-army-sup 14 #:believed-army-val 1200
+                    #:req-aa? #t
+                    #:known-units (hasheq 'battlecruiser 1 'marine 4)
+                    #:known-bldgs (hasheq 'starport 2 'fusion-core 1)))
+  (define inp-p-2b-bc1
+    (mk-step-input #:frame 8064 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 300 #:gas 250 #:supply-used 62 #:supply-cap 86
+                   #:mineral-harvesters 28 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 6 'assimilator 2 'gateway 3 'warp-gate 3
+                                         'cybernetics-core 1 'robotics-facility 1 'stargate 1)
+                   #:open-slots (hasheq 'worker 28 'townhall-any 2 'warp-gate 3 'stargate 1)
+                   #:units (hasheq 'probe 34 'stalker 8 'void-ray 1)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-1bc))
+  (define ldg-p-2b-bc1 (make-resource-ledger inp-p-2b-bc1))
+  (run-infra-scaler! ldg-p-2b-bc1 inp-p-2b-bc1 #f (worker-expand-plan 'macro-expand 44 2 10.0 20.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.50 'void-ray 0.35 'tempest 0.15))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'stargate) (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-2b-bc1))
+              "w48-l3-4a: Protoss on 2b with confirmed BC >= 1 immediately commits 2nd Stargate at T1-core")
+
+  (define inp-p-3b-bc1
+    (mk-step-input #:frame 9408 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 300 #:gas 250 #:supply-used 86 #:supply-cap 110
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 8 'assimilator 4 'gateway 5 'warp-gate 5
+                                         'cybernetics-core 1 'robotics-facility 1 'stargate 2)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 3 'warp-gate 5 'stargate 2)
+                   #:units (hasheq 'probe 48 'stalker 12 'void-ray 3)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-1bc))
+  (define ldg-p-3b-bc1 (make-resource-ledger inp-p-3b-bc1))
+  (run-infra-scaler! ldg-p-3b-bc1 inp-p-3b-bc1 #f (worker-expand-plan 'macro-expand 58 3 12.0 36.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.45 'void-ray 0.35 'tempest 0.20))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'stargate) (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-3b-bc1))
+              "w48-l3-4b: Protoss on 3b with confirmed BC >= 1 immediately commits 3rd Stargate at T1-core")
+
+  ;; Confirmed >= 2 BCs (12 capital-air supply) unlocks Fleet Beacon at T1-core!
+  (define owm-2bc
+    (mk-owm-summary #:frame 10752 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 20 #:believed-army-val 1800
+                    #:req-aa? #t
+                    #:known-units (hasheq 'battlecruiser 2 'marine 4)
+                    #:known-bldgs (hasheq 'starport 3 'fusion-core 1)))
+  (define inp-p-2b-fb
+    (mk-step-input #:frame 10752 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 350 #:gas 250 #:supply-used 74 #:supply-cap 94
+                   #:mineral-harvesters 30 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 7 'assimilator 3 'gateway 4 'warp-gate 4
+                                         'cybernetics-core 1 'stargate 2)
+                   #:open-slots (hasheq 'worker 30 'townhall-any 2 'warp-gate 4 'stargate 2)
+                   #:units (hasheq 'probe 36 'stalker 10 'void-ray 4)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-2bc))
+  (define ldg-p-2b-fb (make-resource-ledger inp-p-2b-fb))
+  (run-infra-scaler! ldg-p-2b-fb inp-p-2b-fb #f (worker-expand-plan 'macro-expand 48 3 16.0 34.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.40 'void-ray 0.35 'tempest 0.25))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'fleet-beacon) (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-2b-fb))
+              "w48-l3-4c: Protoss on >= 2b with >= 2 BCs (>= 12 capital-air supply) immediately commits Fleet Beacon at T1-core"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

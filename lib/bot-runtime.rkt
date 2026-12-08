@@ -1145,11 +1145,20 @@
                   (define c-wid (vector-ref crec 3)) ; governor-param: slot 3 builder worker tag
                   (define c-tx (vector-ref crec 5)) ; governor-param: slot 5 target X
                   (define c-ty (vector-ref crec 6)) ; governor-param: slot 6 target Y
-                  (and (memq c-state '(issued-build under-construction))
+                  (and (memq c-state '(walking-to-reveal issued-build under-construction)) ; physics: include active walking proxy builder (#5186054)
                        (hash-has-key? alive-wmap-sync c-wid)
-                       (ally-forward-or-proxy-structure?
-                        (hasheq 'type c-sym 'x c-tx 'y c-ty)
-                        home-xy-sync nat-xy-sync pxy)))
+                       (or (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t)) ; governor-param: slot 11 explicit proxy flag
+                           (ally-forward-or-proxy-structure?
+                            (hasheq 'type c-sym 'x c-tx 'y c-ty)
+                            home-xy-sync nat-xy-sync pxy))))
+                (let ([pbe (hash-ref (rt-l2-scratch rt) 'v2-pending-build-escrow #f)])
+                  (and (vector? pbe)
+                       (>= (vector-length pbe) 4)
+                       (hash-has-key? alive-wmap-sync (vector-ref pbe 1)) ; governor-param: slot 1 escrow builder tag
+                       (or (and (> (vector-length pbe) 7) (eq? (vector-ref pbe 7) #t)) ; governor-param: slot 7 proxy flag
+                           (ally-forward-or-proxy-structure?
+                            (hasheq 'type (vector-ref pbe 0) 'x (vector-ref pbe 2) 'y (vector-ref pbe 3))
+                            home-xy-sync nat-xy-sync pxy))))
                 (and oledger-sync
                      (for/or ([rs (in-list (in-progress-order-ledger-reserved-sites oledger-sync))])
                        (define r-wid (reserved-build-site-builder-id rs))
@@ -1162,6 +1171,16 @@
                                      'x (reserved-build-site-x rs)
                                      'y (reserved-build-site-y rs))
                              home-xy-sync nat-xy-sync pxy))))
+                (for/or ([pw (in-list cur-proxy-wtags)])
+                  (define pwu (hash-ref alive-wmap-sync pw #f))
+                  (and (hash? pwu)
+                       (real? (hash-ref pwu 'x #f))
+                       (real? (hash-ref pwu 'y #f))
+                       (let ([wx (exact->inexact (hash-ref pwu 'x base-x-sync))]
+                             [wy (exact->inexact (hash-ref pwu 'y base-y-sync))])
+                         (or (and (pair? pxy) (fl<= (fast-dist2d wx wy (exact->inexact (car pxy)) (exact->inexact (cdr pxy))) 40.0)) ; physics: <=40.0t approaching proxy site
+                             (and (fl> (fast-dist2d wx wy base-x-sync base-y-sync) 28.0) ; physics: >28.0t outside Main
+                                  (fl> (fast-dist2d wx wy nat-x-sync nat-y-sync) 22.0)))))) ; physics: >22.0t outside Natural
                 (for/or ([u (in-list ally-u-sync)] #:when (hash? u))
                   (and (memq (fast-canonical-unit-sym (unit-type-sym u)) '(scv probe drone))
                        (cheese-worker-active-build-at-proxy?
@@ -1239,6 +1258,8 @@
                      (<= cur-th-cnt-sync 2) ; physics: <= 2 townhalls in held follow-up
                      (fl>= enemy-army-val 550.0) ; pro-data: >= 550M+G defending enemy army
                      (fl< my-army-val (fl* 0.65 enemy-army-val)))))) ; pro-data: < 0.65x army value deficit
+     (define hit-min-sec-sync
+       (exact->inexact (hash-ref (cheese-build-spec-hit-trigger cspec) 'min-sec 120.0))) ; pro-data: 120.0s default hit timing
      ;; Continuous physical Opening Viability `P_viable` in `[0.0, 1.0]`:
      (define v-proxy
        (cond
@@ -1263,14 +1284,14 @@
             [active-proxy-build-order? 0.58] ; governor-param: 0.58 active rebuild order viability
             [(or cannon-deadlock-fallback?
                  (>= dead-proxy-builders-sync 2) ; pro-data: >=2 killed proxy builders with wiped proxy
-                 (fl>= elapsed-sec 180.0)) ; pro-data: >=180.0s wiped proxy with <4.0 supply
+                 (fl>= elapsed-sec 110.0)) ; pro-data: >=110.0s wiped proxy structure with <4.0 supply & 0 rebuilds aborts cleanly
              0.08] ; governor-param: 0.08 wiped-proxy viability (<0.22 abort floor)
             [else
-             (flmax 0.25 (fl- 0.60 (fl* 0.0018 elapsed-sec)))])] ; governor-param: smooth rebuild grace decay prior to 180s
+             (flmax 0.25 (fl- 0.60 (fl* 0.0018 elapsed-sec)))])] ; governor-param: smooth rebuild grace decay prior to 110s
          [else
           (cond
             [cannon-deadlock-fallback? 0.10] ; governor-param: 0.10 stalled close-cannon viability
-            [active-proxy-build-order? 0.70] ; governor-param: 0.70 active BUILD_* proxy constructor floor
+            [active-proxy-build-order? 0.70] ; governor-param: 0.70 active BUILD_* / walking proxy constructor floor
             [else
              (define t-disp (exact->inexact (cheese-build-spec-proxy-dispatch-sec cspec)))
              (define walk-d
@@ -1283,15 +1304,17 @@
                (if (eq? (cheese-build-spec-proxy-kind cspec) 'nydus-main)
                    18.0 ; physics: 18.0s Nydus Worm emergence duration
                    (flmin 42.0 (flmax 28.0 (fl/ walk-d 2.8125))))) ; physics: 2.8125 tiles/s worker walk clamped to [28s, 42s]
-             (define t-expect (fl+ (flmax 18.0 t-disp) walk-sec)) ; physics: dispatch sec + cross-map walk sec
+             (define tech-prereq-floor
+               (if (and (fl>= t-disp 40.0) (= dead-proxy-builders-sync 0)) ; pro-data: tech-gated proxy (Stargate/Robo/Spine) waits for prereq build window (#5186054)
+                   (fl- hit-min-sec-sync 55.0) ; pro-data: 55.0s pre-hit proxy tech construction runway
+                   0.0))
+             (define t-expect (flmax (fl+ (flmax 18.0 t-disp) walk-sec) tech-prereq-floor)) ; physics: dispatch + walk or tech-prereq floor
              (define surv-fac
                (flexp (fl* -0.88 (exact->inexact dead-proxy-builders-sync)))) ; governor-param: 0.88 decay per killed builder (>=2 -> <=0.172)
              (define overdue (flmax 0.0 (fl- elapsed-sec (fl+ t-expect 8.0)))) ; physics: 8.0s gather/placement slack past arrival
              (define time-fac
                (flexp (fl- (flexpt (fl/ overdue 19.5) 2.0)))) ; governor-param: 19.5s Gaussian establishment sigma
              (fl* surv-fac time-fac)])]))
-     (define hit-min-sec-sync
-       (exact->inexact (hash-ref (cheese-build-spec-hit-trigger cspec) 'min-sec 120.0))) ; pro-data: 120.0s default hit timing
      (define v-econ
        (cond
          [(or enemy-home-cheese-abort? late-cheese-rush-abort? stalled-cheese-macro-abort? no-fplan-float-fallback?)
@@ -1377,9 +1400,19 @@
            (hash-set! ret-wht-sync wid -1000))) ; governor-param: -1000 immediate home recall
        (hash-set! cst 'fallback-triggered? #t)
        (hash-set! cst 'cheese-phase 'fallback)
+       (hash-set! cst 'committed? #f)
        (when fu-id-sync (hash-set! cst 'followup-build-id fu-id-sync))
        (hash-set! cst 'proxy-worker-tags '())
-       (hash-set! cst 'pulled-worker-tags '()))
+       (hash-set! cst 'pulled-worker-tags '())
+       (let ([l2s-fb (rt-l2-scratch rt)]
+             [pbe-fb (hash-ref (rt-l2-scratch rt) 'v2-pending-build-escrow #f)])
+         (when (and (vector? pbe-fb)
+                    (or (and (> (vector-length pbe-fb) 7) (eq? (vector-ref pbe-fb 7) #t))
+                        (and (>= (vector-length pbe-fb) 4)
+                             (ally-forward-or-proxy-structure?
+                              (hasheq 'type (vector-ref pbe-fb 0) 'x (vector-ref pbe-fb 2) 'y (vector-ref pbe-fb 3))
+                              home-xy-sync nat-xy-sync pxy))))
+           (hash-remove! l2s-fb 'v2-pending-build-escrow))))
      (cond
        [(hash-ref cst 'fallback-triggered? #f) #f]
        [else
@@ -5937,6 +5970,9 @@
           (hash-remove! l2s 'v2-inflight-morph-ttl-ht)
           (hash-remove! l2s 'v2-inflight-morph-prev-cnt-ht)
           (hash-remove! l2s 'v2-last-ring-scan-xy)
+          (hash-remove! l2s 'v2-last-ring-recon-frame)
+          (hash-remove! l2s 'v2-active-ring-scout-tag)
+          (hash-remove! l2s 'v2-active-ring-scout-until-frame)
           (hash-remove! l2s 'v2-last-nexus-recall-loop)
           (hash-remove! l2s 'v2-active-recall-stun-until-by-tag)
           (hash-remove! l2s 'v2-watchtower-scouts-ht)
@@ -6154,6 +6190,7 @@
   (define pending-crawler-root #f)
   (define pending-crawler-move #f)
   (define pending-watchtower-move #f)
+  (define pending-ring-recon-dispatch #f)
 
   (define workers-by-id (make-hasheqv))
   (for ([w (in-list workers)])
@@ -7629,9 +7666,26 @@
         [cmeta0-step (max 60.0 (exact->inexact (bo-schema:bo-cheese-meta-fallback-macro-sec cmeta0-step)))] ; pro-data: >=60.0s fallback horizon
         [cspec-step (max 60.0 (exact->inexact (cheese-build-spec-fallback-macro-sec cspec-step)))] ; pro-data: >=60.0s fallback horizon
         [else 300.0])) ; pro-data: 300.0s default cheese window
-    (define eff-fb-step
-      (max 60.0 (* (max 0.22 (min 1.0 opening-viability-now)) base-fb-step))) ; governor-param: non-tautological viability-scaled fallback sec
+    (define hit-min-step
+      (let ([ht (cond
+                  [cmeta0-step (bo-schema:bo-cheese-meta-hit-trigger cmeta0-step)]
+                  [cspec-step (cheese-build-spec-hit-trigger cspec-step)]
+                  [else #f])])
+        (if (hash? ht) (exact->inexact (hash-ref ht 'min-sec 120.0)) 120.0))) ; pro-data: 120.0s default cheese hit sec
     (define sec-now-step (/ (exact->inexact frame) SC2-FASTER-FPS)) ; physics: frame / 22.4 fps
+    ;; W48-OPEN-1 (#5186054): Pre-signature-unit grace window prevents viable un-destroyed cheese
+    ;; builds (`opening-viability >= 0.22`) from shrinking `eff-fb-step` below `hit-min + 45s`
+    ;; before their signature cheese wave spawns!
+    (define pre-sig-unit-grace?
+      (and cheese-opening-window?
+           (>= opening-viability-now 0.22) ; governor-param: >=0.22 non-collapsed opening viability
+           (not (rt-cheese-committed? rt))
+           (< sec-now-step (+ hit-min-step 45.0)))) ; pro-data: +45.0s pre-signature-unit completion grace window
+    (define eff-fb-step
+      (let ([raw-fb (max 60.0 (* (max 0.22 (min 1.0 opening-viability-now)) base-fb-step))]) ; governor-param: non-tautological viability-scaled fallback sec
+        (if pre-sig-unit-grace?
+            (max raw-fb (min base-fb-step (+ hit-min-step 45.0)))
+            raw-fb)))
     (define smooth-cheese-window-rem
       (if cheese-opening-window?
           (max 0.0 (min 1.0 (/ (- eff-fb-step sec-now-step) eff-fb-step))) ; physics: [0.0, 1.0] remaining cheese window fraction (0.0 at eff-fb)
@@ -7827,6 +7881,7 @@
         (when bo-aborted-now?
           (hash-set! cst-ab0 'fallback-triggered? #t)
           (hash-set! cst-ab0 'cheese-phase 'fallback)
+          (hash-set! cst-ab0 'committed? #f)
           (when eff-fu-id-step (hash-set! cst-ab0 'followup-build-id eff-fu-id-step))
           (hash-set! cst-ab0 'proxy-worker-tags '())
           (hash-set! cst-ab0 'pulled-worker-tags '()))
@@ -9069,6 +9124,23 @@
       (define w-rec (hash-ref workers-by-id c-wid #f))
       (define cur-post-cb (and m-out (m2:macro-step-output-posture m-out)))
       (define proxy-req-n (if c-proxy? (playbook-proxy-target-count c-sym) 0)) ; physics: 0 non-proxy default
+      (define proxy-placed-n
+        (if c-proxy?
+            (for/sum ([b (in-list ally-bldgs)] #:when (hash? b))
+              (define rs (unit-type-sym b))
+              (if (and (eq? (if (eq? rs 'supply-depot-lowered) 'supply-depot (fast-canonical-structure-sym rs)) c-sym)
+                       (ally-forward-or-proxy-structure? b (cons base-x base-y) (cons nat-x nat-y) proxy-pt))
+                  1 0)) ; physics: count ONLY placed forward/proxy copies so home Pylons never abort a proxy Pylon walk (#5186054)
+            0))
+      (define proxy-meta-cnt
+        (if c-proxy?
+            (let ([pbs-m (cond
+                           [cmeta0-step (bo-schema:bo-cheese-meta-proxy-buildings cmeta0-step)]
+                           [cspec-step (cheese-build-spec-proxy-buildings cspec-step)]
+                           [else '()])])
+              (count (lambda (s) (eq? (fast-canonical-structure-sym s) c-sym))
+                     (if (list? pbs-m) pbs-m '())))
+            0))
       (define dup-tech-1x-abort?
         (and (eq? c-kind 'build)
              (memq c-sym tech-1x-prewalk-syms)
@@ -9077,7 +9149,8 @@
         (and c-proxy?
              (or (memq cur-post-cb '(defend-rush defend-worker-rush))
                  cheese-followup-or-fallback?
-                 (>= (placed-bldg-copy-count c-sym) proxy-req-n)))) ; physics: proxy count already satisfied or 0 on active playbook
+                 (= proxy-req-n 0) ; physics: active playbook no longer requests proxy of c-sym
+                 (>= proxy-placed-n (if (> proxy-meta-cnt 0) proxy-meta-cnt proxy-req-n))))) ; physics: actual proxy copies satisfied
       (cond
         [(or dup-tech-1x-abort? obsolete-proxy-walk-abort?)
          (when c-ckey (hash-remove! ctable c-ckey))
@@ -14528,8 +14601,253 @@
             (hash-set! l2s-wt 'v2-watchtower-scouts-ht nht)
             (values nht nmv)))))
   (define wt-scout-tags (sort (hash-keys wt-scouts-ht) <))
+  ;; W48-OPEN-5 (#5186054, #5185510, #5186470): Universal midgame shift-queued (`queue? = #t`)
+  ;; expansion-ring recon past 3:30 (4704f) for Zerg, Protoss, and early Terran via CG 9 (`'recon-scout`).
+  (define-values (ring-scout-tag ring-scout-waypoints ring-scout-dispatch-due?)
+    (let* ([l2s-rr (rt-l2-scratch rt)]
+           [by-tag-rr (frame-perception-ally-by-tag step-fp)]
+           [raw-prev-rr (hash-ref l2s-rr 'v2-last-ring-recon-frame -9999)] ; governor-param: -9999 initial ready frame
+           [prev-rr-f (if (< frame raw-prev-rr) -9999 raw-prev-rr)] ; physics: rewind-safe frame
+           [raw-prev-rr-eval (hash-ref l2s-rr 'v2-last-ring-recon-eval-frame -9999)] ; governor-param: -9999 initial eval frame
+           [prev-rr-eval-f (if (< frame raw-prev-rr-eval) -9999 raw-prev-rr-eval)] ; physics: rewind-safe eval frame
+           [cur-rr-tag0 (hash-ref l2s-rr 'v2-active-ring-scout-tag #f)]
+           [cur-rr-until (hash-ref l2s-rr 'v2-active-ring-scout-until-frame -1)]
+           [cur-rr-u (and (exact-positive-integer? cur-rr-tag0)
+                          (hash? by-tag-rr)
+                          (hash-ref by-tag-rr cur-rr-tag0 #f))]
+           [cur-rr-has-orders?
+            (and (hash? cur-rr-u)
+                 (or (< (- frame prev-rr-f) 180) ; pro-data: 8.0s post-dispatch launch grace
+                     (let ([ords (hash-ref cur-rr-u 'orders '())])
+                       (and (list? ords) (pair? ords)))
+                     (> (safe-nonneg-int (hash-ref cur-rr-u 'order-ability-id 0) 0) 0)))]
+           [cur-rr-active?
+            (and (hash? cur-rr-u)
+                 (not wt-crisis?)
+                 (< frame cur-rr-until)
+                 cur-rr-has-orders?)])
+      (unless cur-rr-active?
+        (when cur-rr-tag0
+          (hash-remove! l2s-rr 'v2-active-ring-scout-tag)
+          (hash-remove! l2s-rr 'v2-active-ring-scout-until-frame)))
+      (cond
+        [cur-rr-active?
+         (values cur-rr-tag0 '() #f)]
+        [(and (>= frame 4704) ; pro-data: >=3:30 (4704f) midgame expansion-ring recon onset
+              (not wt-crisis?)
+              (not (memq t-posture '(defend-worker-rush defend-rush cheese-commit)))
+              (>= (- frame prev-rr-eval-f) 48) ; governor-param: 48f (~2.1s) idle evaluation throttle avoids per-tick scan when no scout is available
+              (>= (- frame prev-rr-f) 1456)) ; pro-data: 65.0s (1456f) expansion-ring recon cycle cadence
+         (define rr-min-stale 1456) ; pro-data: >65.0s (1456f) stale unverified expansion pad horizon
+         (define owm-ring-ents (if b-owm (owm-expansion-ring-pad-entries b-owm) '()))
+         (define fresh-ring-pts
+           (for/list ([rp (in-list owm-ring-ents)]
+                      #:when (and (vector? rp) (>= (vector-length rp) 3)
+                                  (>= (vector-ref rp 2) 0)
+                                  (< (- frame (vector-ref rp 2)) rr-min-stale)))
+             (cons (exact->inexact (vector-ref rp 0))
+                   (exact->inexact (vector-ref rp 1)))))
+         (define (pad-eligible-enemy-ring? px py)
+           (and (> (fast-dist2d px py enemy-x enemy-y) 14.0) ; physics: >14.0t avoid enemy Main AA/static-defense center
+                (not (ormap (lambda (ob) (<= (fast-dist2d px py (car ob) (cdr ob)) 16.0)) ; physics: >16.0t exclude own bases
+                            own-ready-th-pts))
+                (not (ormap (lambda (fp0) (<= (fast-dist2d px py (car fp0) (cdr fp0)) 8.0)) ; physics: <=8.0t already freshly seen
+                            fresh-ring-pts))))
+         (define stale-cands-rev '())
+         (define (push-stale-cand! px0 py0)
+           (define px (exact->inexact px0))
+           (define py (exact->inexact py0))
+           (when (and (pad-eligible-enemy-ring? px py)
+                      (not (ormap (lambda (ex) (<= (fast-dist2d px py (car ex) (cdr ex)) 6.0)) ; physics: 6.0t pad dedup radius
+                                  stale-cands-rev)))
+             (set! stale-cands-rev (cons (cons px py) stale-cands-rev))))
+         (for ([rp (in-list owm-ring-ents)]
+               #:when (and (vector? rp) (>= (vector-length rp) 3)
+                           (let ([lv (vector-ref rp 2)])
+                             (or (< lv 0) (>= (- frame lv) rr-min-stale)))))
+           (push-stale-cand! (vector-ref rp 0) (vector-ref rp 1)))
+         (when b-owm
+           (for ([pb (in-list (opponent-world-model-pads b-owm))]
+                 #:when (and (pad-belief-entry? pb)
+                             (not (eq? (pad-belief-entry-label pb) 'enemy-main))
+                             (or (eq? (pad-belief-entry-state pb) 'unscouted)
+                                 (let ([lcf (pad-belief-entry-last-cleared-frame pb)])
+                                   (or (< lcf 0) (>= (- frame lcf) rr-min-stale))))))
+             (push-stale-cand! (pad-belief-entry-x pb) (pad-belief-entry-y pb))))
+         (when (< (length stale-cands-rev) 2) ; pro-data: fallback to map expansion-pads if OWM ring has <2 pads
+           (for ([ep (in-list expansion-pads)]
+                 #:when (and (pair? ep) (real? (car ep)) (real? (cdr ep))))
+             (push-stale-cand! (car ep) (cdr ep))))
+         (define sorted-stale
+           (sort stale-cands-rev <
+                 #:key (lambda (pt) (fast-dist2d (car pt) (cdr pt) enemy-x enemy-y))))
+         (define raw-wps
+           (take sorted-stale (min 3 (length sorted-stale)))) ; pro-data: 2-3 waypoint expansion-ring perimeter loop
+         (if (null? raw-wps)
+             (begin
+               (hash-set! l2s-rr 'v2-last-ring-recon-eval-frame frame)
+               (values #f '() #f))
+             (let ()
+               (define wscout-excl-id
+                 (let ([sw (hash-ref (rt-scout-state rt) 'v2-scout-worker-id #f)])
+                   (and (exact-positive-integer? sw) sw)))
+               (define wt-excl-set (list->seteqv wt-scout-tags))
+               (define (unit-safe-for-ring-scout? u)
+                 (define uid (and (hash? u) (hash-ref u 'id 0))) ; physics: 0 null tag
+                 (and (exact-positive-integer? uid)
+                      (not (set-member? wt-excl-set uid))
+                      (not (set-member? step-morphing-unit-tags uid))
+                      (not (equal? uid wscout-excl-id))
+                      (> (exact->inexact (safe-finite-real (hash-ref u 'hp 1.0) 1.0)) 0.0) ; physics: >0 HP alive unit
+                      (let ([ux (exact->inexact (hash-ref u 'x base-x))]
+                            [uy (exact->inexact (hash-ref u 'y base-y))])
+                        (not (ormap (lambda (eu)
+                                      (and (hash? eu) (combat-unit-record? eu #t)
+                                           (<= (fast-dist2d ux uy
+                                                            (exact->inexact (hash-ref eu 'x 9999.0))
+                                                            (exact->inexact (hash-ref eu 'y 9999.0)))
+                                               10.0))) ; physics: >10.0t clear of active enemy combat
+                                    enemy-units)))))
+               (define ally-combat-list (frame-perception-ally-combat-units step-fp))
+               (define-values (acx acy)
+                 (if (pair? ally-combat-list)
+                     (let ([n (exact->inexact (length ally-combat-list))])
+                       (values (/ (for/sum ([u (in-list ally-combat-list)]) (exact->inexact (hash-ref u 'x base-x))) n)
+                               (/ (for/sum ([u (in-list ally-combat-list)]) (exact->inexact (hash-ref u 'y base-y))) n)))
+                     (values base-x base-y)))
+               (define wp1 (car raw-wps))
+               (define (pick-closest-to-wp1 us)
+                 (and (pair? us)
+                      (argmin (lambda (u)
+                                (fast-dist2d (exact->inexact (hash-ref u 'x base-x))
+                                             (exact->inexact (hash-ref u 'y base-y))
+                                             (car wp1) (cdr wp1)))
+                              us)))
+               (define (pick-spare-detector us)
+                 (and (pair? us)
+                      (argmax (lambda (u)
+                                (fast-dist2d (exact->inexact (hash-ref u 'x base-x))
+                                             (exact->inexact (hash-ref u 'y base-y))
+                                             acx acy))
+                              us)))
+               (define has-ov-speed?
+                 (not (not (ormap (lambda (ug)
+                                    (memq ug '(pneumatized-carapace overlord-speed overlordspeed)))
+                                  researched-upgs))))
+               (define ready-oc-cnt-rr
+                 (if (eq? race 'Terran)
+                     (for/sum ([b (in-list ally-bldgs)]
+                               #:when (and (hash? b)
+                                           (>= (exact->inexact (hash-ref b 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                                           (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)))
+                       1)
+                     0))
+               (define chosen-u
+                 (case race
+                   [(Zerg)
+                    (define all-lings
+                      (filter (lambda (u) (and (hash? u) (not (v2-unit-hallucination? u))
+                                               (eq? (fast-canonical-unit-sym (unit-type-sym u)) 'zergling)))
+                              ally-units))
+                    (define elig-lings (filter unit-safe-for-ring-scout? all-lings))
+                    (define all-ovseers
+                      (filter (lambda (u) (and (hash? u) (not (v2-unit-hallucination? u))
+                                               (memq (fast-canonical-unit-sym (unit-type-sym u)) '(overseer overseer-siege-mode))))
+                              ally-units))
+                    (define elig-ovseers (filter unit-safe-for-ring-scout? all-ovseers))
+                    (define elig-ovlords
+                      (if has-ov-speed?
+                          (filter (lambda (u) (and (hash? u) (not (v2-unit-hallucination? u))
+                                                   (eq? (fast-canonical-unit-sym (unit-type-sym u)) 'overlord)
+                                                   (unit-safe-for-ring-scout? u)))
+                                  ally-units)
+                          '()))
+                    (cond
+                      [(and (>= (length all-ovseers) 2) (pair? elig-ovseers)) ; physics: >=2 Overseers keep 1 with main army (0% FP-8b straggler cost)
+                       (pick-spare-detector elig-ovseers)]
+                      [(pair? elig-ovlords) ; physics: speed Overlord edge-safe ring scout (0% FP-8b straggler cost)
+                       (pick-closest-to-wp1 elig-ovlords)]
+                      [(and (pair? elig-lings)
+                            (or (>= (length all-lings) 4) ; pro-data: >=4 Zerglings spare 1 ling for ring recon
+                                (and (>= frame 5376) (>= (length all-lings) 2)))) ; pro-data: >=4:00 midgame spare ling
+                       (pick-closest-to-wp1 elig-lings)]
+                      [else #f])]
+                   [(Protoss)
+                    (define elig-hallucs
+                      (filter (lambda (u) (and (hash? u)
+                                               (hallucination-recon-scout-unit? u enemy-units enemy-bldgs)
+                                               (unit-safe-for-ring-scout? u)))
+                              ally-units))
+                    (define all-obs
+                      (filter (lambda (u) (and (hash? u) (not (v2-unit-hallucination? u))
+                                               (memq (fast-canonical-unit-sym (unit-type-sym u)) '(observer observer-siege-mode))))
+                              ally-units))
+                    (define elig-obs (filter unit-safe-for-ring-scout? all-obs))
+                    (cond
+                      [(pair? elig-hallucs)
+                       (pick-closest-to-wp1 elig-hallucs)]
+                      [(and (>= (length all-obs) 2) (pair? elig-obs)) ; physics: >=2 Observers keep 1 with main army
+                       (pick-spare-detector elig-obs)]
+                      [else #f])]
+                   [else ; Terran early Reaper / Hellion before midgame 2-Orbital W46 O8b ring scans
+                    (define elig-reapers
+                      (filter (lambda (u) (and (hash? u) (not (v2-unit-hallucination? u))
+                                               (eq? (fast-canonical-unit-sym (unit-type-sym u)) 'reaper)
+                                               (unit-safe-for-ring-scout? u)))
+                              ally-units))
+                    (define elig-hellions
+                      (if (or (< ready-oc-cnt-rr 2) (< frame 7392)) ; pro-data: <5:30 or <2 Orbitals before O8b ring scans
+                          (filter (lambda (u) (and (hash? u) (not (v2-unit-hallucination? u))
+                                                   (eq? (fast-canonical-unit-sym (unit-type-sym u)) 'hellion)
+                                                   (unit-safe-for-ring-scout? u)))
+                                  ally-units)
+                          '()))
+                    (cond
+                      [(pair? elig-reapers) (pick-closest-to-wp1 elig-reapers)]
+                      [(pair? elig-hellions) (pick-closest-to-wp1 elig-hellions)]
+                      [else #f])]))
+               (if (not (hash? chosen-u))
+                   (begin
+                     (hash-set! l2s-rr 'v2-last-ring-recon-eval-frame frame)
+                     (values #f '() #f))
+                   (let* ([cid (hash-ref chosen-u 'id 0)]
+                          [csym (fast-canonical-unit-sym (unit-type-sym chosen-u))]
+                          [air-scout? (or (v2-unit-hallucination? chosen-u)
+                                          (memq csym '(overseer overseer-siege-mode overlord observer observer-siege-mode oracle phoenix)))]
+                          [aa-bldgs
+                           (filter (lambda (eb)
+                                     (and (hash? eb)
+                                          (memq (fast-canonical-structure-sym (unit-type-sym eb))
+                                                '(missile-turret spore-crawler photon-cannon bunker planetary-fortress))
+                                          (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))))
+                                   enemy-bldgs)]
+                          [safe-wps
+                           (for/list ([pt (in-list raw-wps)])
+                             (define wx (car pt))
+                             (define wy (cdr pt))
+                             (define near-aa
+                               (findf (lambda (eb)
+                                        (<= (fast-dist2d wx wy
+                                                         (exact->inexact (hash-ref eb 'x 9999.0))
+                                                         (exact->inexact (hash-ref eb 'y 9999.0)))
+                                            9.5)) ; physics: <=9.5t static AA/defense threat envelope
+                                      aa-bldgs))
+                             (cond
+                               [(or near-aa (and air-scout? (<= (fast-dist2d wx wy enemy-x enemy-y) 22.0))) ; physics: <=22.0t edge-safe air perimeter offset
+                                (define rx0 (if near-aa (exact->inexact (hash-ref near-aa 'x enemy-x)) enemy-x))
+                                (define ry0 (if near-aa (exact->inexact (hash-ref near-aa 'y enemy-y)) enemy-y))
+                                (define ang (atan (- wy ry0) (- wx rx0)))
+                                (define ox (+ wx (* 7.0 (cos ang)))) ; physics: 7.0t perimeter standoff keeps pad inside >=9t vision
+                                (define oy (+ wy (* 7.0 (sin ang))))
+                                (if (placement:placement-in-playable-bounds? ox oy)
+                                    (cons ox oy)
+                                    pt)]
+                               [else pt]))])
+                     (values cid safe-wps #t)))))]
+        [else (values #f '() #f)])))
   (define tac-excl-tags
-    (for/fold ([s (list->seteqv wt-scout-tags)])
+    (for/fold ([s (let ([s0 (list->seteqv wt-scout-tags)])
+                    (if (exact-positive-integer? ring-scout-tag) (set-add s0 ring-scout-tag) s0))])
               ([r (in-list (append non-tumor-ally-bldgs ally-units))]
                #:when (and (hash? r) (> (hash-ref r 'id 0) 0)
                            (memq (unit-type-sym r) '(spine-crawler-uprooted spore-crawler-uprooted))))
@@ -14625,7 +14943,10 @@
   (define reinforce-tags (hash-ref squad-tags-by-id 'reinforce-staging '()))
   (define det-sup-tags (hash-ref squad-tags-by-id 'detectors-support '()))
   (define recon-sc-tags
-    (remove-duplicates (append (hash-ref squad-tags-by-id 'recon-scout '()) wt-scout-tags)))
+    (remove-duplicates
+     (append (hash-ref squad-tags-by-id 'recon-scout '())
+             wt-scout-tags
+             (if (exact-positive-integer? ring-scout-tag) (list ring-scout-tag) '()))))
   (hash-set! (rt-l2-scratch rt) 'v2-prev-prong-b-nonempty? (pair? prong-b-tags))
   (define active-wscout-tag
     (or pending-scout-wid
@@ -14840,21 +15161,25 @@
               (cons (fp2:camera-bid 'detector-bind dux duy 0.94 #f 8) ; governor-param: 0.94 salience / 8f CG 6/7 bind glance
                     macro-cam-bids)))))
 
-  (when (and (pair? wt-scout-tags)
+  (define cg9-bind-cand-tags
+    (if (exact-positive-integer? ring-scout-tag)
+        (remove-duplicates (append (list ring-scout-tag) wt-scout-tags))
+        wt-scout-tags))
+  (when (and (pair? cg9-bind-cand-tags)
              (not wt-crisis?)
              (not high-stakes-battle-crisis?)
              (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'worker-scout-bind)) macro-cam-bids)))
     (let* ([cg9-now (hash-ref bound-cg-ht 9 '())] ; governor-param: CG 9 scout slot
            [by-tag-wt (frame-perception-ally-by-tag step-fp)]
            [unb-wt (findf (lambda (t) (and (not (memv t cg9-now)) (hash? by-tag-wt) (hash? (hash-ref by-tag-wt t #f))))
-                          wt-scout-tags)])
+                          cg9-bind-cand-tags)])
       (when unb-wt
         (let ([wu (hash-ref by-tag-wt unb-wt)])
           (set! macro-cam-bids
                 (cons (fp2:camera-bid 'worker-scout-bind
                                       (exact->inexact (hash-ref wu 'x base-x))
                                       (exact->inexact (hash-ref wu 'y base-y))
-                                      0.86 #f 8) ; governor-param: 0.86 salience / 8f watchtower scout CG 9 bind glance
+                                      0.86 #f 8) ; governor-param: 0.86 salience / 8f watchtower/ring scout CG 9 bind glance
                       macro-cam-bids))))))
 
   (when (hash? wt-scouts-ht)
@@ -14875,7 +15200,48 @@
           [(and (> d 4.0) (eq? (hash-ref wt-mv-ht0 k #f) 'arrived)) ; physics: >4.0t displaced off tower clears arrived latch
            (hash-remove! wt-mv-ht0 k)]))))
 
+  ;; W48-OPEN-5: Dispatch shift-queued (`queue? = #t`) expansion-ring perimeter loop via CG 9 (`'recon-scout`)
+  ;; strictly when the ring-scout is bound in CG 9 or currently inside the fixated viewport (100% FP-8 compliant!).
+  (when (and ring-scout-dispatch-due?
+             (exact-positive-integer? ring-scout-tag)
+             (pair? ring-scout-waypoints)
+             (not (ormap (lambda (ic)
+                           (and (eq? (fp2:intent-cmd-squad-or-group-id ic) 'recon-scout)
+                                (= (fp2:intent-cmd-ability-id ic) 16))) ; physics: 16 = MOVE
+                         (append tactical-intents macro-intents))))
+    (let* ([fb-rr (fp2:attention-controller-feedback ctrl frame)]
+           [cg9-rr (hash-ref (fp2:attention-feedback-bound-control-group-tags fb-rr) 9 '())] ; governor-param: CG 9 scout slot
+           [by-tag-rr2 (frame-perception-ally-by-tag step-fp)]
+           [rru (and (hash? by-tag-rr2) (hash-ref by-tag-rr2 ring-scout-tag #f))]
+           [rr-controllable?
+            (and (hash? rru)
+                 (or (memv ring-scout-tag cg9-rr)
+                     (and (fp2:attention-feedback-fixation-ready? fb-pre)
+                          (fp2:in-fairplay-viewport?
+                           eff-cam-x eff-cam-y
+                           (exact->inexact (hash-ref rru 'x -999.0)) ; physics: -999 off-map sentinel
+                           (exact->inexact (hash-ref rru 'y -999.0))))))]) ; physics: -999 off-map sentinel
+      (when rr-controllable?
+        (set! pending-ring-recon-dispatch (vector ring-scout-tag ring-scout-waypoints))
+        ;; Push WP1 (`queue? = #f`), then WP2 (`queue? = #t`), then WP3 (`queue? = #t`) onto `macro-intents`
+        ;; so `(reverse rem-macro-intents)` delivers them in exact `(WP1, WP2, WP3)` order!
+        (for ([wp (in-list ring-scout-waypoints)]
+              [idx (in-naturals 0)])
+          (set! macro-intents
+                (cons (fp2:make-intent-cmd
+                       #:source 'macro-scout
+                       #:priority 2 ; governor-param: P2 peacetime expansion-ring recon (1x per 65s cycle)
+                       #:squad-or-group-id 'recon-scout
+                       #:unit-tags (list ring-scout-tag)
+                       #:ability-id 16 ; physics: 16 = MOVE
+                       #:target-kind 'point
+                       #:target-x (car wp)
+                       #:target-y (cdr wp)
+                       #:queue? (> idx 0)) ; physics: WP1 direct MOVE, WP2..3 shift-queued (`queue? = #t`)
+                      macro-intents))))))
+
   (when (and (pair? wt-moves)
+             (not pending-ring-recon-dispatch)
              (not (ormap (lambda (ic)
                            (and (eq? (fp2:intent-cmd-squad-or-group-id ic) 'recon-scout)
                                 (= (fp2:intent-cmd-ability-id ic) 16))) ; physics: 16 = MOVE
@@ -15798,6 +16164,13 @@
                (fp2:emitted-cmd-sig-present? emitted-sigs (car pending-watchtower-move) 16)) ; physics: 16 = MOVE
       (define wm-ht (hash-ref! (rt-l2-scratch rt) 'v2-watchtower-move-frame-ht (lambda () (make-hash))))
       (hash-set! wm-ht (cdr pending-watchtower-move) frame))
+    (when (and (vector? pending-ring-recon-dispatch)
+               (fp2:emitted-cmd-sig-present? emitted-sigs (vector-ref pending-ring-recon-dispatch 0) 16)) ; physics: 16 = MOVE
+      (define rr-tag-ok (vector-ref pending-ring-recon-dispatch 0))
+      (define l2s-rrc (rt-l2-scratch rt))
+      (hash-set! l2s-rrc 'v2-last-ring-recon-frame frame)
+      (hash-set! l2s-rrc 'v2-active-ring-scout-tag rr-tag-ok)
+      (hash-set! l2s-rrc 'v2-active-ring-scout-until-frame (+ frame 1456))) ; pro-data: 65.0s (1456f) active ring-patrol window
     (when (and (vector? pending-recon-cast)
                (fp2:emitted-cmd-sig-present? emitted-sigs (vector-ref pending-recon-cast 0) (vector-ref pending-recon-cast 1)))
       (hash-set! (rt-l2-scratch rt) 'v2-last-recon-cast-frame frame)

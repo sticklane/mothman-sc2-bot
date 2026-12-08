@@ -1259,6 +1259,12 @@
                     (for/or ([np (in-list nuke-pts)])
                       (fl<= (dist2d ex ey (car np) (cdr np)) 12.5)))))))) ; physics: <=12.5t Ghost Nuke calldown cast envelope
 
+;; W48-OPEN-4A: Ranged anti-air cohorts & high-value capital-ship focus-fire sets (#5186054)
+(define RANGED-AA-COHORT-SYMS
+  '(stalker void-ray tempest viking viking-fighter corruptor marine hydralisk thor thor-ap))
+(define HIGH-VALUE-CAPITAL-SHIP-SYMS
+  '(battlecruiser carrier mothership brood-lord broodlord tempest))
+
 (define (select-squad-focus-enemy ready-units enemy-entries scx scy
                                   #:allow-creep-tumors? [allow-creep-tumors-arg 'auto]
                                   #:nuke-points [nuke-points '()]
@@ -1286,6 +1292,71 @@
          (define-values (ux uy) (uh-xy au scx scy))
          (define ap (lookup-sim-unit-profile (uh-sym au)))
          (vector au ux uy (flmax 1.5 (sim-unit-profile-speed ap))))) ; physics: >=1.5 tps closing speed floor
+     ;; W48-OPEN-4A: Ranged AA cohort fast-path -- prioritize lowest-HP+shield injured capital ship within firing range
+     ;; so Battlecruisers/Carriers/Tempests die to batched cohort focus-fire before Tactical Jump!
+     (define ranged-aa-vecs
+       (filter (lambda (rv) (memq (uh-sym (vector-ref rv 0)) RANGED-AA-COHORT-SYMS)) ready-vecs))
+     (define any-nuke-or-nydus?
+       (for/or ([ee (in-list enemy-entries)])
+         (and (> (fp-entry-tag ee) 0)
+              (or (nuke-channel-ghost-entry? ee eff-nuke-pts)
+                  (memq (fp-entry-sym ee) '(nydus-worm nydus-canal))))))
+     (define injured-cap-in-range
+       (and (pair? ranged-aa-vecs)
+            (not any-nuke-or-nydus?)
+            (for/fold ([best-cap #f] [best-ehp 1e9] [best-inrng 0] [best-dist 1e9] #:result best-cap)
+                      ([ee (in-list enemy-entries)])
+              (define-values (cs0 rs0) (entry-canonical-and-raw-sym ee))
+              (define uh (fp-entry-unit ee))
+              (define cloak-st (and (hash? uh) (hash-ref uh 'cloak 0)))
+              (cond
+                [(or (<= (fp-entry-tag ee) 0)
+                     (eqv? cloak-st 1) ; physics: 1 = undetected cloaked unit
+                     (not (or (memq cs0 HIGH-VALUE-CAPITAL-SHIP-SYMS)
+                              (memq rs0 HIGH-VALUE-CAPITAL-SHIP-SYMS))))
+                 (values best-cap best-ehp best-inrng best-dist)]
+                [else
+                 (define ex0 (fp-entry-x ee))
+                 (define ey0 (fp-entry-y ee))
+                 (define in-rng-cnt
+                   (for/sum ([rv (in-list ranged-aa-vecs)])
+                     (define au (vector-ref rv 0))
+                     (define ux (vector-ref rv 1))
+                     (define uy (vector-ref rv 2))
+                     (define eff-r (can-unit-attack-entry? au ee ux uy))
+                     (if (and eff-r (fl<= (dist2d ux uy ex0 ey0) (fl+ eff-r 0.5))) 1 0))) ; physics: <= weapon_range + 0.5t firing envelope
+                 (if (zero? in-rng-cnt)
+                     (values best-cap best-ehp best-inrng best-dist)
+                     (let* ([ep (lookup-sim-unit-profile cs0)]
+                            [hp0 (if (hash? uh)
+                                     (to-fl (or (hash-ref uh 'hp #f) (hash-ref uh 'health #f) (sim-unit-profile-max-hp ep))
+                                            (sim-unit-profile-max-hp ep))
+                                     (sim-unit-profile-max-hp ep))]
+                            [sh0 (if (hash? uh)
+                                     (to-fl (or (hash-ref uh 'shield #f) (hash-ref uh 'shields #f) (sim-unit-profile-max-shield ep))
+                                            (sim-unit-profile-max-shield ep))
+                                     (sim-unit-profile-max-shield ep))]
+                            [mhp0 (if (hash? uh)
+                                      (to-fl (or (hash-ref uh 'max-hp #f) (hash-ref uh 'health-max #f) (sim-unit-profile-max-hp ep))
+                                             (sim-unit-profile-max-hp ep))
+                                      (sim-unit-profile-max-hp ep))]
+                            [msh0 (if (hash? uh)
+                                      (to-fl (or (hash-ref uh 'max-shield #f) (hash-ref uh 'max-shields #f) (sim-unit-profile-max-shield ep))
+                                             (sim-unit-profile-max-shield ep))
+                                      (sim-unit-profile-max-shield ep))]
+                            [ehp0 (flmax 1.0 (fl+ hp0 sh0))]
+                            [mehp0 (flmax 10.0 (fl+ mhp0 msh0))]
+                            [d-cen (dist2d scx scy ex0 ey0)])
+                       (if (and (fl< ehp0 (fl- mehp0 0.5)) ; physics: genuinely injured capital ship (< max HP+shield)
+                                (or (fl< ehp0 (fl- best-ehp 0.5))
+                                    (and (fl<= (flabs (fl- ehp0 best-ehp)) 0.5)
+                                         (or (> in-rng-cnt best-inrng)
+                                             (and (= in-rng-cnt best-inrng) (fl< d-cen best-dist))))))
+                           (values ee ehp0 in-rng-cnt d-cen)
+                           (values best-cap best-ehp best-inrng best-dist))))]))))
+     (if injured-cap-in-range
+         injured-cap-in-range
+         (let ()
      (define-values (any-real-targetable? real-or-parent-in-window?)
        (for/fold ([any-rt? #f] [in-win? #f]) ([ee (in-list enemy-entries)])
          (cond
@@ -1470,10 +1541,16 @@
                (if (nuke-channel-ghost-entry? ee eff-nuke-pts)
                    5000.0 ; governor-param: +5000.0 Nuke-channelling Ghost cancel focus-fire priority
                    0.0))
-             (define sc (fl+ finish-score close-pen finish-bonus overkill-pen nuke-ghost-bonus))
+             (define cap-injured-bonus
+               (if (and (pair? ranged-aa-vecs)
+                        (memq prof-sym HIGH-VALUE-CAPITAL-SHIP-SYMS)
+                        (fl< ehp (fl- max-ehp 0.5))) ; physics: injured capital ship focus-finish before Tactical Jump
+                   (fl* 260.0 (fl- 1.0 ehp-frac)) ; governor-param: smooth lowest-HP capital ship priority boost
+                   0.0))
+             (define sc (fl+ finish-score close-pen finish-bonus overkill-pen nuke-ghost-bonus cap-injured-bonus))
              (if (fl> sc best-score)
                  (values ee sc)
-                 (values best-entry best-score))])]))]))
+                 (values best-entry best-score))])]))))]))
 
 (define (viking-tempest-cannon-standoff-pt fp vx vy target-te [squad-state #f])
   (and (frame-perception? fp)
@@ -3339,7 +3416,12 @@
                          [fmsh (flmax 0.0 (if (hash? fu) (to-fl (hash-ref fu 'max-shield fsh) fsh) fsh))])
                     (or (nuke-channel-ghost-entry? fe active-nuke-pts)
                         (memq fsym '(baneling widow-mine-burrowed nydus-canal nydus-worm warp-prism warp-prism-phasing))
-                        (and (eq? fsym 'tempest) (andmap unit-can-hit-air? core-u))
+                        (and (memq fsym HIGH-VALUE-CAPITAL-SHIP-SYMS)
+                             (let ([aa-ranged-cnt
+                                    (for/sum ([u (in-list core-u)])
+                                      (if (memq (uh-sym u) RANGED-AA-COHORT-SYMS) 1 0))])
+                               (or (>= aa-ranged-cnt 4) ; pro-data: >=4 ranged AA cohort focuses capital ship in unison (FP8 clean)
+                                   (and (> aa-ranged-cnt 0) (andmap unit-can-hit-air? core-u)))))
                         (fl<= (fl/ (fl+ fhp fsh) (flmax 1.0 (fl+ fmhp fmsh))) 0.35))))) ; physics: <=35% EHP lethal finish
            (define has-splash-or-army-front?
              (or (not fe)
@@ -3381,6 +3463,7 @@
            ;; Pre-range Front-to-Back Approach Layering: hold >=4 role-inverted mid/backliners behind >=4 frontliners
            (define ftb-split
              (and (not commit-wings)
+                  (not urgent-focus-snipe?)
                   (>= (- rem reserve-batches) 2) ; governor-param: preserve 1 batch when cooling/artillery rear-leash cohort is active
                   (>= (length core-u) 8) ; pro-data: >=8 units required for two >=4-unit FP8 cohorts
                   (pair? enemy-entries)
@@ -3437,7 +3520,7 @@
                 [(and pure-vk-st (not (vector-ref pure-vk-st 2)))
                  (try-emit-point! 'batch-move 'move (map uh-tag aa-u)
                                   (vector-ref pure-vk-st 0) (vector-ref pure-vk-st 1))]
-                [(and (null? gnd-enemies) (< (length aa-u) 6)) ; pro-data: keep full squad box when <6 AA units and 0 ground enemies
+                [(and (null? gnd-enemies) (pair? go-u) (< (length aa-u) 6)) ; pro-data: keep mixed squad box when <6 AA units + ground units and 0 ground enemies
                  (try-emit-point! 'batch-attack-pos 'attack (map uh-tag core-u)
                                   (fp-entry-x fe) (fp-entry-y fe))]
                 [else

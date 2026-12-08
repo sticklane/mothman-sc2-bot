@@ -5607,7 +5607,253 @@
             (when (memv 99204 (fairplay-unit-cmd-unit-tags cmd))
               (set! rax-land-xy (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd)))))))
       (check-equal? fac-land-xy '(38.0 . 34.0) "2-way swap must land Factory onto donor Barracks TechLab pad")
-      (check-equal? rax-land-xy '(38.0 . 40.0) "2-way swap must land donor Barracks onto Factory Reactor pad")))))
+      (check-equal? rax-land-xy '(38.0 . 40.0) "2-way swap must land donor Barracks onto Factory Reactor pad")))
+
+  ;; ===========================================================================
+  ;; Wave 48 Phase 2 Lane 1: W48-OPEN-1 (vc Pre-Signature-Unit Grace & Clean Fallback)
+  ;;                         & W48-OPEN-5 (Universal Shift-Queued CG 9 Ring Recon)
+  ;; ===========================================================================
+  (test-case "W48-OPEN-1: vc Proxy Stargate & 12-Pool stay active past 2:02 while alive, yet fall back cleanly on proxy death or Main breach"
+    (define mps-w48
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 99300 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define main-nex-w48
+      (hash 'id 99310 'type 'nexus 'x 37.0 'y 34.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+    (define main-pylon-w48
+      (hash 'id 99311 'type 'pylon 'x 41.0 'y 44.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define main-gate-w48
+      (hash 'id 99312 'type 'gateway 'x 46.0 'y 42.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0))
+    (define main-cyber-w48
+      (hash 'id 99313 'type 'cybernetics-core 'x 35.0 'y 45.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 0.90))
+    (define main-ass1-w48
+      (hash 'id 99314 'type 'assimilator 'x 30.0 'y 37.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0))
+    (define main-ass2-w48
+      (hash 'id 99315 'type 'assimilator 'x 41.0 'y 27.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0))
+    (define nat-pylon-w48
+      (hash 'id 99316 'type 'pylon 'x 72.0 'y 36.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define proxy-pylon-w48
+      (hash 'id 99317 'type 'pylon 'x 37.0 'y 103.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define proxy-sg-w48
+      (hash 'id 99318 'type 'stargate 'x 40.0 'y 103.0 'hp 600 'max-hp 600 'shield 600 'max-shield 600 'build-progress 0.45))
+    (define probes-20-w48
+      (for/list ([i (in-range 20)])
+        (hash 'id (+ 99330 i) 'type 'probe 'x (+ 34.0 (* 0.3 i)) 'y 33.0
+              'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id 99300)))
+    ;; (a) #5186054 repro: pvt-proxy-stargate-voidray at f=2736 (2:02) with Cyber finishing & proxy Pylon/Stargate alive
+    ;;     (or even pre-proxy at 2:02 while Cyber is finishing and 0 builders died) MUST NOT prematurely abort to :fallback!
+    (define rt-sg-pre (make-live-bot-runtime #:race 'Protoss))
+    (set-rt-cheese-mode?! rt-sg-pre #t)
+    (set-rt-cheese-profile! rt-sg-pre 'pvt-proxy-stargate-voidray)
+    (step-live-bot-runtime!
+     rt-sg-pre
+     (hash 'frame 2736 ; 2:02 exact #5186054 abort frame
+           'race 'Protoss 'enemy-race 'Terran
+           'minerals 220 'gas 150 'supply-used 21 'supply-cap 31
+           'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+           'ally-buildings (list main-nex-w48 main-pylon-w48 main-gate-w48 main-cyber-w48 main-ass1-w48 main-ass2-w48 nat-pylon-w48)
+           'ally-units probes-20-w48
+           'mineral-patches mps-w48))
+    (check-true (cheese-mode-active? rt-sg-pre)
+                "#5186054: pvt-proxy-stargate-voidray must NOT prematurely :fallback at f=2736 (2:02) before Cyber/Stargate completes")
+    (check-false (eq? (rt-cheese-phase rt-sg-pre) 'fallback)
+                 "#5186054: cheese phase must remain active at 2:02")
+    ;; With alive proxy Pylon + Stargate building Void Ray at 2:20 (f=3136), stays active with high viability
+    (step-live-bot-runtime!
+     rt-sg-pre
+     (hash 'frame 3136 ; 2:20
+           'race 'Protoss 'enemy-race 'Terran
+           'minerals 260 'gas 180 'supply-used 22 'supply-cap 39
+           'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+           'ally-buildings (list main-nex-w48 main-pylon-w48 main-gate-w48 main-cyber-w48 main-ass1-w48 main-ass2-w48 proxy-pylon-w48 proxy-sg-w48)
+           'ally-units probes-20-w48
+           'mineral-patches mps-w48))
+    (check-true (cheese-mode-active? rt-sg-pre)
+                "Active proxy Stargate building signature Void Ray at 2:20 must remain active")
+    (check-true (>= (rt-cheese-opening-viability rt-sg-pre) 0.68)
+                "Alive proxy Pylon + Stargate must maintain >= 0.68 opening-viability")
+    ;; (b) Proxy structure destroyed at 2:30 (f=3360) with 0 forward buildings & <4 combat supply -> clean :fallback & lock release!
+    (step-live-bot-runtime!
+     rt-sg-pre
+     (hash 'frame 3360 ; 2:30
+           'race 'Protoss 'enemy-race 'Terran
+           'minerals 420 'gas 180 'supply-used 22 'supply-cap 31
+           'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+           'ally-buildings (list main-nex-w48 main-pylon-w48 main-gate-w48 main-cyber-w48 main-ass1-w48 main-ass2-w48)
+           'ally-units probes-20-w48
+           'mineral-patches mps-w48))
+    (check-false (cheese-mode-active? rt-sg-pre)
+                 "Destroyed proxy Pylon/Stargate with 0 rebuilds must cleanly exit cheese mode")
+    (check-equal? (rt-cheese-phase rt-sg-pre) 'fallback
+                  "Destroyed proxy must transition cleanly to 'fallback")
+    (check-equal? (hash-ref (rt-cheese-state rt-sg-pre) 'proxy-worker-tags '()) '()
+                  "Fallback must release proxy-worker-tags cleanly")
+    (check-false (hash-ref (rt-cheese-state rt-sg-pre) 'committed? #f)
+                 "Fallback must clear committed? lock cleanly")
+    ;; (c) #5186470 repro: zvp-12pool-ling-flood commits at 1:40 and stays active at 2:45 (f=3696) vs passive 1-base Protoss
+    ;;     holding at home, while still falling back cleanly if enemy breaches our Main!
+    (define rt-12p (make-live-bot-runtime #:race 'Zerg))
+    (set-rt-cheese-mode?! rt-12p #t)
+    (set-rt-cheese-profile! rt-12p 'zvp-12pool-ling-flood)
+    (define z-hatch-w48 (hash 'id 99401 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+    (define z-pool-w48 (hash 'id 99402 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+    (define z-drones-14
+      (for/list ([i (in-range 14)])
+        (hash 'id (+ 99410 i) 'type 'drone 'x (+ 29.0 (* 0.3 i)) 'y 31.0 'hp 40 'max-hp 40)))
+    (define z-lings-12
+      (for/list ([i (in-range 12)])
+        (hash 'id (+ 99440 i) 'type 'zergling 'x (+ 55.0 (* 0.3 i)) 'y 55.0 'hp 35 'max-hp 35)))
+    (define passive-e-protoss-home
+      (list (hash 'id 99480 'type 'zealot 'x 158.0 'y 156.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)
+            (hash 'id 99481 'type 'zealot 'x 159.0 'y 156.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)))
+    (define passive-e-bldgs-home
+      (list (hash 'id 99490 'type 'nexus 'x 160.0 'y 160.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 99491 'type 'gateway 'x 155.0 'y 155.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)))
+    (for ([f '(2252 3696)]) ; 1:40 commit + 2:45 exact #5186470 false-abort frame
+      (step-live-bot-runtime!
+       rt-12p
+       (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+             'minerals 200 'gas 50 'supply-used 22 'supply-cap 28
+             'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+             'ally-buildings (list z-hatch-w48 z-pool-w48)
+             'ally-units (append z-drones-14 z-lings-12)
+             'enemy-units passive-e-protoss-home
+             'enemy-buildings passive-e-bldgs-home
+             'mineral-patches mps-w48)))
+    (check-true (cheese-mode-active? rt-12p)
+                "#5186470: zvp-12pool-ling-flood must stay active at 2:45 (f=3696) when enemy merely defends on 1 base at home")
+    (check-equal? (rt-cheese-phase rt-12p) 'commit
+                  "#5186470: zvp-12pool-ling-flood must remain in 'commit phase while attacking")
+    ;; Active Main breach (enemy Photon Cannon inside Main perimeter) triggers clean :fallback!
+    (step-live-bot-runtime!
+     rt-12p
+     (hash 'frame 3740 'race 'Zerg 'enemy-race 'Protoss
+           'minerals 200 'gas 50 'supply-used 22 'supply-cap 28
+           'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+           'ally-buildings (list z-hatch-w48 z-pool-w48)
+           'ally-units (append z-drones-14 z-lings-12)
+           'enemy-units passive-e-protoss-home
+           'enemy-buildings (cons (hash 'id 99499 'type 'photon-cannon 'x 36.0 'y 34.0 'hp 150 'max-hp 150 'shield 150 'max-shield 150 'build-progress 1.0)
+                                  passive-e-bldgs-home)
+           'mineral-patches mps-w48))
+    (check-equal? (rt-cheese-phase rt-12p) 'fallback
+                  "Active enemy Photon Cannon breaching Main must cleanly trigger 'fallback"))
+
+  (test-case "W48-OPEN-5: Past 3:30 stale enemy expansion pads trigger shift-queued (queue? = #t) CG 9 ring recon for Zerg, Protoss, and Terran with 0 FP-8/dup violations"
+    (define exp-pads-w48
+      (list '(32.0 . 32.0) '(58.0 . 32.0)
+            '(140.0 . 145.0) ; enemy natural
+            '(120.0 . 160.0) ; enemy 3rd
+            '(160.0 . 118.0) ; enemy 4th
+            '(160.0 . 160.0))) ; enemy main
+    (define mps-rr
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 99500 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define (verify-race-ring-recon! race ally-bldgs ally-units expected-scout-tags
+                                     #:keep-tag [keep-tag #f]
+                                     #:researched-upgrades [res-upgs '()]
+                                     #:start-frame [start-f 4800])
+      (define rt-rr (make-live-bot-runtime #:race race))
+      (define step-pairs '())
+      (define nonq-moves '())
+      (define queued-moves '())
+      (define dispatched-tags (mutable-seteqv))
+      (for ([f (in-range start-f (+ start-f 64) 4)]) ; past 3:30 (4704f), allows camera bind + shift-queue dispatch
+        (define r
+          (step-live-bot-runtime!
+           rt-rr
+           (hash 'frame f 'race race 'enemy-race 'Terran
+                 'minerals 200 'gas 100 'supply-used 40 'supply-cap 60
+                 'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0
+                 'expansion-pads exp-pads-w48
+                 'researched-upgrades res-upgs
+                 'ally-buildings ally-bldgs
+                 'ally-units ally-units
+                 'mineral-patches mps-rr)))
+        (define fp-r (hash-ref r 'fairplay-step-result))
+        (set! step-pairs (cons (cons f fp-r) step-pairs))
+        (define step-nonq-tags (mutable-seteqv))
+        (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+          (define ab (fairplay-unit-cmd-ability-id cmd))
+          (define ts (fairplay-unit-cmd-unit-tags cmd))
+          (define q? (fairplay-unit-cmd-queue? cmd))
+          (unless (or q? (memv ab '(195 196 197 198 211 3673 3674 3690))) ; exclude building rally updates co-emitted with train
+            (for ([t (in-list ts)])
+              (check-false (set-member? step-nonq-tags t)
+                           (format "W48-OPEN-5 (~a f=~a): zero duplicate non-queued tag ~a collisions" race f t))
+              (set-add! step-nonq-tags t)))
+          (when (and (= ab 16)
+                     (= (length ts) 1)
+                     (memv (car ts) expected-scout-tags)
+                     (> (fairplay-unit-cmd-target-x cmd) 80.0)) ; heading toward stale enemy-side expansion ring, not home staging
+            (set-add! dispatched-tags (car ts))
+            (if q?
+                (set! queued-moves (cons cmd queued-moves))
+                (set! nonq-moves (cons cmd nonq-moves))))))
+      (check-true (pair? nonq-moves)
+                  (format "W48-OPEN-5 (~a): must emit initial WP1 MOVE (16, queue?=#f) to stale expansion pad" race))
+      (check-true (pair? queued-moves)
+                  (format "W48-OPEN-5 (~a): must emit shift-queued WP2..3 MOVE (16, queue?=#t) along expansion ring" race))
+      (check-equal? (set-count dispatched-tags) 1
+                    (format "W48-OPEN-5 (~a): max 1 active ring-scout dispatched per cycle (got ~a)" race (set-count dispatched-tags)))
+      (when keep-tag
+        (check-false (set-member? dispatched-tags keep-tag)
+                     (format "W48-OPEN-5 (~a): primary army Observer/detector ~a must stay with main army" race keep-tag)))
+      (define aud
+        (audit-event-trace-fairplay
+         (controller-step-results->trace-events (reverse step-pairs) #:initial-cam-xy '(32.0 . 32.0))
+         (+ start-f 64) #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+      (check-equal? (hash-ref (hash-ref aud 'metrics) 'offscreen_viewport_violations) 0
+                    (format "W48-OPEN-5 (~a): 0 FP-8 off-screen viewport violations" race))
+      (check-equal? (hash-ref (hash-ref aud 'metrics) 'drill_stack_violations) 0
+                    (format "W48-OPEN-5 (~a): 0 drill stack violations" race)))
+    ;; 1a. Zerg (Speed Overlord): edge-safe Overlord once pneumatized-carapace ready -> shift-queued across stale enemy pads
+    (verify-race-ring-recon!
+     'Zerg
+     (list (hash 'id 99510 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+           (hash 'id 99511 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+     (append (for/list ([i (in-range 12)]) (hash 'id (+ 99520 i) 'type 'drone 'x 30.0 'y 32.0 'hp 40 'max-hp 40))
+             (for/list ([i (in-range 6)]) (hash 'id (+ 99540 i) 'type 'zergling 'x (+ 34.0 (* 0.5 i)) 'y 34.0 'hp 35 'max-hp 35))
+             (list (hash 'id 99560 'type 'overlord 'x 36.0 'y 36.0 'hp 200 'max-hp 200)))
+     '(99560)
+     #:researched-upgrades '(pneumatized-carapace))
+    ;; 1b. Zerg (Spare Zergling midgame at >=4:00 with 2 Lings, <4 combat army so 0 FP-8b straggler hold): 1 spare Ling shift-queued
+    (verify-race-ring-recon!
+     'Zerg
+     (list (hash 'id 99510 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+           (hash 'id 99511 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+     (append (for/list ([i (in-range 12)]) (hash 'id (+ 99520 i) 'type 'drone 'x 30.0 'y 32.0 'hp 40 'max-hp 40))
+             (list (hash 'id 99570 'type 'zergling 'x 34.0 'y 34.0 'hp 35 'max-hp 35)
+                   (hash 'id 99571 'type 'zergling 'x 36.0 'y 34.0 'hp 35 'max-hp 35)))
+     '(99570 99571)
+     #:researched-upgrades '()
+     #:start-frame 5400)
+    ;; 2a. Protoss (2 Observers): 99640 with main army at (34,34), spare 99641 at (40,38) -> spare 99641 scouts, 99640 stays!
+    (verify-race-ring-recon!
+     'Protoss
+     (list (hash 'id 99610 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+           (hash 'id 99611 'type 'cybernetics-core 'x 36.0 'y 36.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0))
+     (append (for/list ([i (in-range 12)]) (hash 'id (+ 99620 i) 'type 'probe 'x 30.0 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20))
+             (for/list ([i (in-range 4)]) (hash 'id (+ 99630 i) 'type 'stalker 'x 34.0 'y 34.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+             (list (hash 'id 99640 'type 'observer 'x 34.0 'y 34.0 'hp 40 'max-hp 40 'shield 20 'max-shield 20)
+                   (hash 'id 99641 'type 'observer 'x 40.0 'y 38.0 'hp 40 'max-hp 40 'shield 20 'max-shield 20)))
+     '(99640 99641)
+     #:keep-tag 99640)
+    ;; 2b. Protoss (Hallucination Oracle): existing hallucination-oracle scouts expansion ring with shift-queue!
+    (verify-race-ring-recon!
+     'Protoss
+     (list (hash 'id 99610 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+     (append (for/list ([i (in-range 12)]) (hash 'id (+ 99620 i) 'type 'probe 'x 30.0 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20))
+             (list (hash 'id 99650 'type 'oracle 'x 36.0 'y 34.0 'hp 100 'max-hp 100 'shield 60 'max-shield 60 'is-hallucination #t 'hallucination? #t)))
+     '(99650))
+    ;; 3. Terran: 1 early Reaper (1 Orbital, before W46 O8b 2-Orbital ring scans) -> Reaper shift-queued across stale pads
+    (verify-race-ring-recon!
+     'Terran
+     (list (hash 'id 99710 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 50.0)
+           (hash 'id 99711 'type 'barracks 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+     (append (for/list ([i (in-range 12)]) (hash 'id (+ 99720 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+             (list (hash 'id 99740 'type 'reaper 'x 36.0 'y 34.0 'hp 60 'max-hp 60)))
+     '(99740)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

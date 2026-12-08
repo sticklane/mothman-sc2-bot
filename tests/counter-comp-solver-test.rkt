@@ -2635,6 +2635,225 @@
                 (eq? (ledger-request-id rq) 'spine-crawler))
               "w47-open5b: When enemy combat supply actively breaches Main during cheese-commit, SpineCrawler is still allowed"))
 
+;; -----------------------------------------------------------------------------
+;; Wave 48 Phase 2 Lane 2 Regression Suite (W48-OPEN-2, W48-OPEN-3, W48-OPEN-4)
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; (w48-open2a) ZvP vs 2 Oracles + 2 Void Rays + 85% ground Protoss (#5185654):
+  ;; Does NOT pivot into Spire/Corruptor/Mutalisk spam or excess Overseers!
+  (define owm-zvp-harass-gnd
+    (mk-owm-summary #:frame 13440 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t #:req-det? #t
+                    #:believed-army-sup 94 #:believed-army-val 7800
+                    #:known-units (hasheq 'zealot 22 'stalker 14 'immortal 4 'sentry 2
+                                          'colossus 1 'oracle 2 'void-ray 2)
+                    #:known-bldgs (hasheq 'gateway 8 'robotics-facility 2 'stargate 2)))
+  (define st-w48-2a (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w48-2a #t)
+  (define inp-w48-2a
+    (mk-step-input #:frame 13440 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 520 #:gas 380 #:supply-used 118 #:supply-cap 160
+                   #:larva-count 8 #:mineral-harvesters 46 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 5 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'lurker-den 1 'evolution-chamber 2
+                                         'spore-crawler 5 'extractor 6)
+                   #:open-slots (hasheq 'larva 8 'hatchery 5 'worker 60)
+                   #:units (hasheq 'drone 60 'queen 7 'roach 10 'ravager 3 'hydralisk 8
+                                   'overlord 14 'overseer 3)
+                   #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines
+                                           zerg-missile-weapons-1 zerg-ground-armor-1)
+                   #:owm owm-zvp-harass-gnd))
+  (define out-w48-2a (step-macro-engine! st-w48-2a inp-w48-2a))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w48-2a) 'spire)
+                   (reservations-have-sym? (macro-step-output-reservations out-w48-2a) 'spire))
+               "w48-open2a1: ZvP vs 2 Oracles + 2 VoidRays alongside >=70% ground does NOT pivot into Spire")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w48-2a) 'corruptor)
+                   (reservations-have-sym? (macro-step-output-reservations out-w48-2a) 'corruptor)
+                   (orders-have-sym? (macro-step-output-orders out-w48-2a) 'mutalisk)
+                   (reservations-have-sym? (macro-step-output-reservations out-w48-2a) 'mutalisk))
+               "w48-open2a2: ZvP low-share air harass never orders/reserves Corruptor or Mutalisk")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w48-2a) 'hydralisk)
+                  (orders-have-sym? (macro-step-output-orders out-w48-2a) 'lurker)
+                  (orders-have-sym? (macro-step-output-orders out-w48-2a) 'roach)
+                  (orders-have-sym? (macro-step-output-orders out-w48-2a) 'ravager))
+              "w48-open2a3: ZvP low-share air harass keeps gas/larva in ground core (Hydra/Lurker/Roach/Ravager)")
+  ;; Overseer marginal coverage-parity decay on 6 bases with 0 lethal stealth units (only Observer cloak-risk 0.95):
+  (define inp-w48-ov-6b
+    (struct-copy macro-step-input inp-w48-2a
+                 [supply-used 98]
+                 [ready-bldg-counts (hasheq 'hatchery 6 'lair 1 'spawning-pool 1 'hydralisk-den 1 'extractor 6)]))
+  (check-true (> (compute-marginal-detector-net-value inp-w48-ov-6b #:n-det 0 #:cloak-risk 0.95) 0.0)
+              "w48-open2a4: 6-base Zerg still morphs initial Overseer at n=0")
+  (check-true (< (compute-marginal-detector-net-value inp-w48-ov-6b #:n-det 3 #:cloak-risk 0.95) 0.0)
+              "w48-open2a5: 6-base Zerg with 0 lethal stealth decays Overseer marginal value < 0 by n=3 (stops 11-Overseer bleed)")
+
+  ;; (w48-open2b) ZvP Cannon+Tempest Endgame (#5186147):
+  ;; Steeply decays late Zerglings vs >= 6 Cannons + Tempests (> 8:00), funneling into Corruptor+Viper+BroodLord!
+  (define owm-cannon-tempest
+    (mk-owm-summary #:frame 18000 #:enemy-race 'Protoss #:confirmed-bases 6 #:req-aa? #t
+                    #:believed-army-sup 68 #:believed-army-val 7800
+                    #:known-units (hasheq 'tempest 14 'zealot 6 'high-templar 2)
+                    #:known-bldgs (hasheq 'stargate 4 'fleet-beacon 1 'photon-cannon 36 'shield-battery 6)))
+  (define inp-w48-2b
+    (mk-step-input #:frame 18000 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 1600 #:gas 650 #:supply-used 148 #:supply-cap 200
+                   #:larva-count 10 #:mineral-harvesters 50 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'hatchery 6 'hive 1 'spawning-pool 1 'spire 1 'greater-spire 1
+                                         'infestation-pit 1 'hydralisk-den 1 'extractor 10)
+                   #:open-slots (hasheq 'larva 10 'corruptor 14 'hatchery 6 'worker 68)
+                   #:units (hasheq 'drone 68 'queen 6 'corruptor 14 'viper 1 'brood-lord 1 'overlord 24 'overseer 2)
+                   #:researched-upgrades '(metabolic-boost zerg-flyer-weapons-1 zerg-flyer-armor-1)
+                   #:owm owm-cannon-tempest))
+  (define sc-w48-2b (score-candidate-combat-units inp-w48-2b (build-believed-enemy-distribution inp-w48-2b)))
+  (check-true (and (< (hash-ref sc-w48-2b 'zergling 0.0) (* 0.20 (hash-ref sc-w48-2b 'brood-lord 0.01)))
+                   (< (hash-ref sc-w48-2b 'zergling 0.0) (* 0.25 (hash-ref sc-w48-2b 'corruptor 0.01))))
+              "w48-open2b1: Cannon+Tempest endgame (>8:00) steeply decays Zergling score below BroodLord & Corruptor")
+  (define st-w48-2b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w48-2b #t)
+  (define out-w48-2b (step-macro-engine! st-w48-2b inp-w48-2b))
+  (check-false (orders-have-sym? (macro-step-output-orders out-w48-2b) 'zergling)
+               "w48-open2b2: ZvP Cannon+Tempest endgame never dumps 1600M surplus into Zerglings")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w48-2b) 'corruptor)
+                  (orders-have-sym? (macro-step-output-orders out-w48-2b) 'viper)
+                  (orders-have-sym? (macro-step-output-orders out-w48-2b) 'brood-lord))
+              "w48-open2b3: ZvP Cannon+Tempest endgame funnels resources into Corruptor/Viper/BroodLord")
+
+  ;; (w48-open3) TvT Air-Control Viking Parity in Tank Wars (#5185510) + W47-OPEN-2b Preservation:
+  (define owm-tvt-air-tank
+    (mk-owm-summary #:frame 16500 #:enemy-race 'Terran #:confirmed-bases 5 #:req-aa? #t
+                    #:believed-army-sup 96 #:believed-army-val 7800
+                    #:known-units (hasheq 'siege-tank-sieged 10 'viking-fighter 9 'liberator 6
+                                          'medivac 2 'marine 24)
+                    #:known-bldgs (hasheq 'barracks 5 'factory 3 'starport 2)))
+  (define st-w48-3a (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w48-3a #t)
+  (define inp-w48-3a
+    (mk-step-input #:frame 16500 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 620 #:gas 380 #:supply-used 128 #:supply-cap 170
+                   #:mineral-harvesters 46 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'orbital-command 5 'supply-depot 15 'barracks 5
+                                         'barracks-reactor 3 'barracks-techlab 2
+                                         'factory 2 'factory-techlab 2
+                                         'starport 2 'starport-reactor 2
+                                         'engineering-bay 2 'armory 2 'missile-turret 5 'refinery 8)
+                   #:total-bldgs (hasheq 'orbital-command 6 'supply-depot 15 'barracks 5
+                                         'barracks-reactor 3 'barracks-techlab 2
+                                         'factory 2 'factory-techlab 2
+                                         'starport 2 'starport-reactor 2
+                                         'engineering-bay 2 'armory 2 'missile-turret 5 'refinery 8)
+                   #:open-slots (hasheq 'townhall-any 0 'engineering-bay 0 'armory 0
+                                        'barracks-reactor 6 'barracks-techlab 2
+                                        'factory-techlab 2 'starport-reactor 4 'worker 60)
+                   #:units (hasheq 'scv 60 'marine 28 'siege-tank 8 'medivac 3 'viking-fighter 2)
+                   #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1
+                                           terran-vehicle-and-ship-plating-1 terran-ship-weapons-1)
+                   #:owm owm-tvt-air-tank))
+  (define out-w48-3a (step-macro-engine! st-w48-3a inp-w48-3a))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w48-3a) 'viking-fighter)
+              "w48-open3a: TvT vs 9 Vikings + 6 Liberators + 10 Tanks actively builds Vikings past 2 despite 28 Marines")
+  ;; Continues scaling at 10 Vikings (20 sup < 1.25x 38 sup = 47.5 sup), stops once air-control parity is met!
+  (define st-w48-3b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w48-3b #t)
+  (define out-w48-3b
+    (step-macro-engine!
+     st-w48-3b
+     (struct-copy macro-step-input inp-w48-3a
+                  [unit-counts (hasheq 'scv 60 'marine 28 'siege-tank 8 'medivac 3 'viking-fighter 10)])))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w48-3b) 'viking-fighter)
+              "w48-open3b: TvT Tank-line air war keeps scaling Vikings at 10 vs 9 Vikings + 6 Liberators")
+  ;; W47-OPEN-2b preservation: against 106 Stalkers + 2 Oracles (0 Tanks), 20 Marines + 2 Vikings builds 0 Vikings!
+  (define st-w48-3c (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w48-3c #t)
+  (define out-w48-3c
+    (step-macro-engine!
+     st-w48-3c
+     (mk-step-input #:frame 15000 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 420 #:gas 260 #:supply-used 118 #:supply-cap 160
+                    #:mineral-harvesters 46 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 15 'barracks 6
+                                          'barracks-techlab 4 'barracks-reactor 2
+                                          'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                          'engineering-bay 2 'missile-turret 4 'refinery 6)
+                    #:open-slots (hasheq 'barracks-techlab 4 'barracks-reactor 4
+                                         'factory-techlab 2 'starport-reactor 4 'worker 60)
+                    #:units (hasheq 'scv 60 'marine 20 'marauder 10 'siege-tank 4 'viking-fighter 2)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells)
+                    #:owm (mk-owm-summary #:frame 15000 #:enemy-race 'Protoss #:confirmed-bases 5 #:req-aa? #t
+                                          #:believed-army-sup 100 #:believed-army-val 9500
+                                          #:known-units (hasheq 'stalker 48 'oracle 2)))))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w48-3c) 'viking-fighter)
+                   (reservations-have-sym? (macro-step-output-reservations out-w48-3c) 'viking-fighter))
+               "w48-open3c: W47-OPEN-2b preserved vs mass Stalkers + 2 Oracles (0 Tanks): zero excess Vikings")
+
+  ;; (w48-open4a) Protoss Anti-BC Priority on confirmed Battlecruiser >= 1 (#5186054):
+  (define owm-fast-bc
+    (mk-owm-summary #:frame 8400 #:enemy-race 'Terran #:confirmed-bases 3 #:req-aa? #t
+                    #:believed-army-sup 14 #:believed-army-val 1100
+                    #:known-units (hasheq 'battlecruiser 1 'marine 4)
+                    #:known-bldgs (hasheq 'starport 2 'starport-techlab 2 'fusion-core 1)))
+  (define inp-w48-4a
+    (mk-step-input #:frame 8400 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 680 #:gas 420 #:supply-used 68 #:supply-cap 94
+                   #:mineral-harvesters 34 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 8 'warp-gate 4 'gateway 4 'cybernetics-core 1
+                                         'stargate 1 'robotics-facility 1 'twilight-council 1 'assimilator 4)
+                   #:total-bldgs (hasheq 'nexus 4 'pylon 8 'warp-gate 4 'gateway 4 'cybernetics-core 1
+                                         'stargate 1 'robotics-facility 1 'twilight-council 1 'assimilator 4)
+                   #:open-slots (hasheq 'stargate 1 'warp-gate 4 'robotics-facility 1
+                                        'twilight-council-research 1 'twilight-council 1 'worker 44)
+                   #:units (hasheq 'probe 44 'stalker 6 'zealot 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-fast-bc))
+  (define sc-w48-4a (score-candidate-combat-units inp-w48-4a (build-believed-enemy-distribution inp-w48-4a)))
+  (check-true (and (> (hash-ref sc-w48-4a 'void-ray 0.0) (hash-ref sc-w48-4a 'immortal 0.0))
+                   (> (hash-ref sc-w48-4a 'tempest 0.0) (hash-ref sc-w48-4a 'immortal 0.0))
+                   (> (hash-ref sc-w48-4a 'stalker 0.0) (hash-ref sc-w48-4a 'sentry 0.0)))
+              "w48-open4a1: Confirmed Battlecruiser >= 1 boosts VoidRay+Tempest+Stalker ahead of ground/Sentry")
+  (define st-w48-4a (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w48-4a #t)
+  (define out-w48-4a (step-macro-engine! st-w48-4a inp-w48-4a))
+  (check-true (and (or (orders-have-sym? (macro-step-output-orders out-w48-4a) 'void-ray)
+                       (orders-have-sym? (macro-step-output-orders out-w48-4a) 'fleet-beacon))
+                   (>= (+ (hash-ref (macro-step-output-comp-mix out-w48-4a) 'void-ray 0.0)
+                          (hash-ref (macro-step-output-comp-mix out-w48-4a) 'tempest 0.0)
+                          (hash-ref (macro-step-output-comp-mix out-w48-4a) 'stalker 0.0))
+                       0.75))
+              "w48-open4a2: Confirmed Battlecruiser >= 1 immediately commits VoidRay/FleetBeacon with >=75% anti-BC comp-mix")
+  (define upg-w48-4a (score-candidate-upgrades inp-w48-4a (macro-step-output-comp-mix out-w48-4a)))
+  (check-true (> (hash-ref upg-w48-4a 'blink -1000.0) 0.0)
+              "w48-open4a3: Confirmed Battlecruiser >= 1 gives positive Blink upgrade ROI for Stalker intercept")
+
+  ;; (w48-open4b) PvT Anti-Siege-Tank Comp & Zero sav=archon Escrow Deadlock (#5185911):
+  (define owm-pvt-10tanks
+    (mk-owm-summary #:frame 14500 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 82 #:believed-army-val 6200
+                    #:known-units (hasheq 'siege-tank-sieged 10 'marauder 8 'marine 20 'medivac 2)
+                    #:known-bldgs (hasheq 'barracks 5 'factory 3 'starport 1)))
+  (define inp-w48-4b
+    (mk-step-input #:frame 14500 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 340 #:gas 140 #:supply-used 112 #:supply-cap 160
+                   #:mineral-harvesters 50 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'nexus 5 'pylon 14 'warp-gate 8 'gateway 8 'cybernetics-core 1
+                                         'twilight-council 1 'templar-archive 1
+                                         'robotics-facility 2 'robotics-bay 1 'stargate 1 'fleet-beacon 1
+                                         'forge 2 'assimilator 8)
+                   #:open-slots (hasheq 'warp-gate 8 'robotics-facility 2 'stargate 1
+                                        'high-templar 2 'worker 68)
+                   #:units (hasheq 'probe 68 'zealot 10 'stalker 8 'immortal 3 'high-templar 2)
+                   #:researched-upgrades '(warp-gate-research charge blink psi-storm)
+                   #:owm owm-pvt-10tanks))
+  (define sc-w48-4b (score-candidate-combat-units inp-w48-4b (build-believed-enemy-distribution inp-w48-4b)))
+  (check-true (and (> (hash-ref sc-w48-4b 'immortal 0.0) (hash-ref sc-w48-4b 'archon 0.0))
+                   (> (hash-ref sc-w48-4b 'disruptor 0.0) (hash-ref sc-w48-4b 'archon 0.0))
+                   (> (hash-ref sc-w48-4b 'high-templar 0.0) (hash-ref sc-w48-4b 'archon 0.0)))
+              "w48-open4b1: Against 10 Siege Tanks, Immortal/Disruptor/HighTemplar outrank short-range Archons")
+  (define st-w48-4b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w48-4b #t)
+  (define out-w48-4b (step-macro-engine! st-w48-4b inp-w48-4b))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w48-4b) 'archon)
+               "w48-open4b2: Zero-cost Archon morph NEVER locks sav=archon resource escrow against 10 Siege Tanks")
+  (check-false (orders-have-sym? (macro-step-output-orders out-w48-4b) 'archon)
+               "w48-open4b3: Preserves Psi-Storm High Templars against premature Archon merge vs 10 Siege Tanks"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

@@ -1008,11 +1008,12 @@
       static-fu
       match-def))
 
-;; Returns `(values status proxy-xy)` where `status` is `'ready | 'wait-warping | 'fallback-home`
+;; Returns `(values status proxy-xy)` where `status` is `'ready | 'wait-warping | 'need-proxy-pylon | 'fallback-home`
 ;; for Protoss Pylon-powered structures with `#:placement 'proxy`:
 ;;   - Never falls back > 28t to Main/Natural Pylons while proxy is active (< 210.0s).
-;;   - Defers cleanly (`'wait-warping`) while an allied Pylon within 24.0t of proxy anchor is warping in
-;;     (or before 210.0s when 0 ready Pylons exist within 24.0t).
+;;   - Defers cleanly (`'wait-warping`) while an allied Pylon within 24.0t of proxy anchor is warping in.
+;;   - Requests a proxy Pylon (`'need-proxy-pylon`) when 0 ready/warping Pylons exist near proxy before 210.0s
+;;     (e.g. if supply-governor placed Pylon #2 at home, preventing permanent wait-warping deadlock, #5186054).
 ;;   - Only falls back (`'fallback-home`) if neither ready nor warping Pylon is within 24.0t and sec >= 210.0s.
 (define (resolve-protoss-proxy-power-status race eff-sym raw-placement anchors fp sec rdy tot pb)
   (cond
@@ -1069,7 +1070,7 @@
           [ready-24?        (values 'ready proxy-xy)]
           [warping-24?      (values 'wait-warping proxy-xy)]
           [(>= sec 210.0)   (values 'fallback-home #f)] ; pro-data: >=210.0s explicit proxy abandonment fallback
-          [else             (values 'wait-warping proxy-xy)])]
+          [else             (values 'need-proxy-pylon proxy-xy)])]
        [(and (bo-playbook? pb)
              (< sec 210.0) ; pro-data: <210.0s active proxy window
              (< (count-equivalent-structures rdy 'pylon) (count-equivalent-structures tot 'pylon))
@@ -1339,13 +1340,22 @@
                     [hit-min-sec (if (hash? hit-ht)
                                      (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
                                      150.0)]
+                    [sig-unit (and (hash? hit-ht) (hash-ref hit-ht 'key-unit-req #f))]
+                    [sig-unit-ready-or-expired?
+                     (or (not sig-unit)
+                         (> (ht-int (bo-eval-world-produced-units world) sig-unit 0) 0)
+                         (> (count-equivalent-units (bo-eval-world-live-units world) sig-unit) 0)
+                         (>= sec (+ hit-min-sec 75.0)))] ; pro-data: +75.0s failsafe upper bound if signature unit never completes
                     [est-ew (exact->inexact
                              (max (owm-control-signals-estimated-workers sig)
                                   (if sum (opponent-world-summary-estimated-workers sum) 0)))]
                     [ally-w (exact->inexact (bo-eval-world-workers world))]
-                    [ew-killed (exact->inexact ew-killed-grad)])
-               (and (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
-                    (>= (- (- est-ew ally-w) (* 2.5 ew-killed)) BO-CHEESE-DEFLECT-NET-W) ; physics: 2.5x compound worker-kill credit
+                    [ew-killed (exact->inexact ew-killed-grad)]
+                    [destroyed-min-eq (/ (exact->inexact (if sum (opponent-world-summary-destroyed-min sum) 0)) 50.0)] ; physics: 50M per worker equivalent
+                    [eff-damage-credit (max (* 2.5 ew-killed) destroyed-min-eq)]) ; physics: 2.5x worker-kill or destroyed structure value credit
+               (and sig-unit-ready-or-expired?
+                    (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
+                    (>= (- (- est-ew ally-w) eff-damage-credit) BO-CHEESE-DEFLECT-NET-W)
                     (< ally-army-val (* 1.15 (max 1.0 bel-enemy-army-val)))))))) ; physics: < 1.15x army ratio cannot break defender
 
   (define init-pb
@@ -1379,6 +1389,21 @@
         (struct-copy bo-eval-world world
                      [total-buildings (hash-set (bo-eval-world-total-buildings world) 'spine-crawler 1)])
         world))
+  (define bel-eprod-grad
+    (max (owm-control-signals-production-facility-count sig)
+         (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  (define active-cheese-suppress-passive-1b-allin?
+    (and (bo-playbook? init-pb)
+         (bo-cheese-meta? (bo-playbook-cheese-meta init-pb))
+         (not rht-grad?)
+         (not (bo-scout-signals-enemy-worker-rush? scouts))
+         (not (bo-scout-signals-enemy-cannon-rush? scouts))
+         (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+         (not (bo-scout-signals-enemy-early-pool? scouts))
+         (< bel-eprod-grad 3) ; pro-data: < 3 enemy production facilities (rules out 3-Rax / 3-Gate all-in)
+         (not (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame #:anchors anchors-bo))
+         (or (not (frame-perception? fp))
+             (< (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL))))
   (define scouts-for-front
     (register-bo-scout-air-or-cloak-tech!
      (cond
@@ -1389,6 +1414,8 @@
                      [enemy-proxy-or-missing-prod? #f]
                      [enemy-1base-allin? #f]
                      [enemy-1base-double-gas? #f])]
+       [active-cheese-suppress-passive-1b-allin?
+        (struct-copy bo-scout-signals scouts [enemy-1base-allin? #f])]
        [(and (eq? (macro-engine-state-bo-branched-reason st) 'cheese-deflected-followup)
              (not rht-grad?)
              (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
@@ -1445,6 +1472,8 @@
          (or (eq? eff-branch-reason 'cheese-rush-defend)
              (memq eff-branch-reason '(enemy-air-or-cloak-tech?))
              enemy-air-or-cloak-tech-grad?
+             (and (>= frame 4032) ; pro-data: >= 3:00 (4032f) post-fallback 2-base recovery hands off to full macro scaling (#5185025)
+                  (>= (bo-eval-world-total-bases world) 2))
              (>= frame BO-CHEESE-REC-HANDOFF-FR))))
   (define reactive-recovery-handoff?
     (and reactive-deescalate-to-macro?
@@ -1877,6 +1906,62 @@
                 (unless gas-blocked?
                   (ledger-reserve! ledger creq))))))))
 
+    ;; W48-OPEN-1 (#5186054): If a Protoss proxy cheese playbook has a ready `#:placement 'proxy` Pylon
+    ;; step whose total count was falsely satisfied by a home/natural supply Pylon (0 actual Pylons
+    ;; near `proxy-xy` or >28t beyond Main & Natural), commit/reserve the real proxy Pylon immediately
+    ;; so the proxy Stargate / Robo never deadlocks in `'wait-warping`!
+    (when (and (eq? race 'Protoss)
+               (bo-playbook? next-pb)
+               (bo-cheese-meta? (bo-playbook-cheese-meta next-pb))
+               (< sec 210.0) ; pro-data: <210.0s active proxy Pylon establishment window
+               (frame-perception? fp)
+               (not (memq eff-forced-posture '(defend-worker-rush defend-rush))))
+      (define ready-proxy-pylon-step
+        (findf (lambda (s)
+                 (and (eq? (bo-step-target-sym s) 'pylon)
+                      (eq? (bo-step-directives-placement (bo-step-directives s)) 'proxy)
+                      (bo-step-trigger-ready? s (world-with-ledger-commits world ledger))))
+               (bo-playbook-steps next-pb)))
+      (when ready-proxy-pylon-step
+        (define raw-pxy-inj (and (hash? anchors) (hash-ref anchors 'proxy #f)))
+        (define main-xy-inj (and (hash? anchors) (hash-ref anchors 'main #f)))
+        (define nat-xy-inj (and (hash? anchors) (hash-ref anchors 'natural #f)))
+        (define mx-inj (if (and (pair? main-xy-inj) (real? (car main-xy-inj))) (exact->inexact (car main-xy-inj)) 32.0)) ; physics: 32.0t default main X
+        (define my-inj (if (and (pair? main-xy-inj) (real? (cdr main-xy-inj))) (exact->inexact (cdr main-xy-inj)) 32.0)) ; physics: 32.0t default main Y
+        (define nx-inj (if (and (pair? nat-xy-inj) (real? (car nat-xy-inj))) (exact->inexact (car nat-xy-inj)) 52.0)) ; physics: 52.0t default nat X
+        (define ny-inj (if (and (pair? nat-xy-inj) (real? (cdr nat-xy-inj))) (exact->inexact (cdr nat-xy-inj)) 32.0)) ; physics: 32.0t default nat Y
+        (define pxy-inj
+          (and (pair? raw-pxy-inj) (real? (car raw-pxy-inj)) (real? (cdr raw-pxy-inj))
+               (cons (exact->inexact (car raw-pxy-inj)) (exact->inexact (cdr raw-pxy-inj)))))
+        (define agrid-inj (frame-perception-ally-all-grid fp))
+        (define has-proxy-pylon-now?
+          (or (and pxy-inj
+                   (fp-grid-ormap-within
+                    agrid-inj (car pxy-inj) (cdr pxy-inj) 24.0 ; physics: 24.0t proxy Pylon zone
+                    (lambda (e _d2) (memq (fp-entry-sym e) '(pylon warp-prism-phasing)))
+                    #:include-bldgs? #t))
+              (let ([av-inj (spatial-grid-entries agrid-inj)])
+                (for/or ([i (in-range (spatial-grid-count agrid-inj))])
+                  (define ae (vector-ref av-inj i))
+                  (and (memq (fp-entry-sym ae) '(pylon warp-prism-phasing))
+                       (> (+ (sqr (- (fp-entry-x ae) mx-inj)) (sqr (- (fp-entry-y ae) my-inj))) 784.0) ; physics: >28.0t^2 from Main
+                       (> (+ (sqr (- (fp-entry-x ae) nx-inj)) (sqr (- (fp-entry-y ae) ny-inj))) 784.0)))))) ; physics: >28.0t^2 from Natural
+        (define pylon-committed-now?
+          (ormap (lambda (cr) (eq? (ledger-request-id cr) 'pylon))
+                 (ledger-committed-requests ledger)))
+        (when (and pxy-inj (not has-proxy-pylon-now?) (not pylon-committed-now?))
+          (define pnode-inj (lookup-sc2-tech-node 'pylon))
+          (when pnode-inj
+            (hash-set! directives-ht 'pylon (bo-directives #f 0 #f 'proxy #f #f))
+            (define preq-inj
+              (ledger-request 'pylon 'bo 'T1-core 'build
+                              (sc2-tech-node-min-cost pnode-inj)
+                              (sc2-tech-node-gas-cost pnode-inj)
+                              0 'worker (tech-node-slot-duration-sec pnode-inj)
+                              1 pxy-inj 'bo-proxy-pylon-ensure))
+            (unless (ledger-try-commit! ledger preq-inj)
+              (ledger-reserve! ledger preq-inj))))))
+
     ;; Disjoint Natural-Expand Lookahead: when still on 1 base (`total-bases == 1`) in a non-cheese,
     ;; non-rush opening and ALL prior `'worker` building steps before the natural `'expand` step are
     ;; already started (e.g. PvP `[22 expand]` sitting behind `[@cyber stalker]` + `[@cyber warpgate]`
@@ -1932,11 +2017,12 @@
                    (>= (bo-eval-world-total-bases world) 2))))
 
         ;; `w18-tac-3` guard: never escrow gas/barracks for an unproduced opening Reaper
-        ;; past 2:30 while under enemy attack, 1-base pressure, or mature 2+ base midgame!
+        ;; past 2:30 while under enemy attack, post-cheese fallback, 1-base pressure, or mature 2+ base midgame!
         (define retire-late-reaper?
           (and (eq? raw-sym 'reaper)
                (>= frame BO-LATE-SCOUT-RETIRE-FRAME) ; pro-data: >= 2:30 opening Reaper window expired
-               (or under-home-pressure?
+               (or cheese-followup-active? ; pro-data: retire opening scout Reaper immediately on cheese fallback (#5185025)
+                   under-home-pressure?
                    (bo-scout-signals-enemy-1base-allin? scouts)
                    (eq? eff-forced-posture 'defend-rush)
                    (>= (bo-eval-world-ready-bases world) 2)
@@ -2159,10 +2245,26 @@
                                   [(eq? eff-sym raw-sym) 'bo-step]
                                   [else 'bo-prereq-repair])))
 
+              (when (and (eq? proxy-pow-status 'need-proxy-pylon)
+                         resolved-proxy-xy
+                         (not (ormap (lambda (cr) (eq? (ledger-request-id cr) 'pylon))
+                                     (ledger-committed-requests ledger))))
+                (define pnode-rep (lookup-sc2-tech-node 'pylon))
+                (when pnode-rep
+                  (hash-set! directives-ht 'pylon (bo-directives #f 0 #f 'proxy #f #f))
+                  (define preq-rep
+                    (ledger-request 'pylon 'bo 'T1-core 'build
+                                    (sc2-tech-node-min-cost pnode-rep)
+                                    (sc2-tech-node-gas-cost pnode-rep)
+                                    0 'worker (tech-node-slot-duration-sec pnode-rep)
+                                    1 resolved-proxy-xy 'bo-proxy-pylon-repair))
+                  (unless (ledger-try-commit! ledger preq-rep)
+                    (ledger-reserve! ledger preq-rep))))
+
               (define slot-already-blocked? (hash-ref blocked-slots slot #f))
               (define committed
                 (and (not slot-already-blocked?)
-                     (not (eq? proxy-pow-status 'wait-warping))
+                     (not (memq proxy-pow-status '(wait-warping need-proxy-pylon)))
                      (bo-step-trigger-ready? step w-step)
                      (ledger-try-commit! ledger req)))
               ;; G*=0 gas-deadlock guard: never reserve mineral/gas escrow for a step needing

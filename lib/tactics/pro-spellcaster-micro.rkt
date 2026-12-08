@@ -7031,6 +7031,14 @@
              (for/or : Boolean ([b (in-list ally-buildings)])
                (and (hash? b)
                     (not (memq (uh-type b) '(nexus assimilator pylon))))))))
+  (: ht-melee-threat-45t? (-> Any Boolean))
+  (define (ht-melee-threat-45t? u)
+    (any-unit-within?
+     all-enemies (uh-x u) (uh-y u) 4.5 ; physics: <=4.5t melee Zealot/Ling dive threat on fragile HT
+     (lambda ([e : Any])
+       (and (sc2-enemy-unit-targetable? e)
+            (not (not (memq (uh-type e)
+                            '(zealot zergling baneling dark-templar ultralisk broodling hellbat))))))))
   (: ht-merge-eligible? (-> Any Boolean))
   (define (ht-merge-eligible? u)
     (and (hash? u)
@@ -7038,19 +7046,30 @@
          (> (uh-tag u) 0)
          (not (uh-hallucination? u))
          (not (spellcaster-channel-protected? u))
-         (or (< (uh-energy u) 50.0) ; physics: < 50.0 energy cannot cast Psi Storm or Feedback
-             (and real-unresearched-storm?
-                  (<= (uh-energy u) 74.0)) ; physics: <= 74.0e pre-Storm HT merges into Archon even inside <= 8.5t combat
-             (and (not storm-ok?) ; physics: unresearched Psi Storm High Templar merges proactively outside <= 8.5t close gunfire
-                  (not (any-unit-within?
-                        all-enemies (uh-x u) (uh-y u) 8.5
-                        (lambda ([e : Any])
-                          (and (sc2-enemy-unit-targetable? e)
-                               (unit-combat-relevant? e)))))))
-         (not (and (not (and real-unresearched-storm? (<= (uh-energy u) 74.0)))
-                   (>= (uh-energy u) 50.0) ; physics: >= 50.0 energy retains HT only if enemy Feedback caster is within 9.0t
-                   (any-unit-within? enemy-units (uh-x u) (uh-y u) 9.0
-                                     (lambda ([e : Any]) (> (ht-feedback-priority e) 0.0)))))))
+         (let* ([en (uh-energy u)]
+                [healthy? (>= (uh-hp-ratio u) 0.50)] ; physics: >=50% HP+shield healthy HT
+                [melee-45t? (ht-melee-threat-45t? u)]
+                [combat-85t?
+                 (any-unit-within?
+                  all-enemies (uh-x u) (uh-y u) 8.5 ; physics: <=8.5t close gunfire combat envelope
+                  (lambda ([e : Any])
+                    (and (sc2-enemy-unit-targetable? e)
+                         (unit-combat-relevant? e))))])
+           (and
+            ;; W48-OPEN-2: Never prematurely merge healthy >=50e HTs (or >=35e HTs with Storm researched
+            ;; when no melee Zealot/Ling is within 4.5t) -- preserve Psi Storm casts!
+            (or (< en 35.0) ; physics: <35.0e genuinely dry/EMP'd HT merges cleanly into Archon
+                (and (< en 50.0) ; physics: 35..49.9e HT only merges if wounded, melee-dove <=4.5t, or Storm unresearched
+                     (or (not storm-ok?)
+                         (not healthy?)
+                         melee-45t?))
+                (and real-unresearched-storm?
+                     combat-85t? ; physics: active <=8.5t combat emergency merge for pre-Storm HTs (<=74e)
+                     (<= en 74.0))) ; physics: <=74.0e pre-Storm HT in close combat merges into Archon
+            (not (and (not (and real-unresearched-storm? combat-85t? (<= en 74.0)))
+                      (>= en 50.0) ; physics: >=50.0e retains HT when enemy Feedback caster is within 9.0t
+                      (any-unit-within? enemy-units (uh-x u) (uh-y u) 9.0
+                                        (lambda ([e : Any]) (> (ht-feedback-priority e) 0.0)))))))))
   (define dry-hts : (Listof Any)
     (if (null? friendly-hts)
         '()

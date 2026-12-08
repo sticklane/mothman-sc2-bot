@@ -1396,6 +1396,88 @@
                   "Genuinely losing bio (<0.75x & >1.35x outnumbered) keeps pure batch-move hard-disengage intact")
      (check-true (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-lose)
                  "Genuinely losing bio emits batch-move retreat"))
+
+   (test-case "W48-OPEN-4A & W48-OPEN-2: Lowest-HP capital-ship focus-fire before Tactical Jump (#5186054) & HT Archon over-merge curb"
+     ;; 1a. select-squad-focus-enemy for ranged AA cohort (Stalkers + VoidRays) fighting multiple BCs
+     ;; picks the lowest-HP+shield injured Battlecruiser in firing range ahead of closer healthy BCs!
+     (define stk-vr-cohort
+       (append (for/list ([i (in-range 6)]) (mk-unit (+ 21001 i) 'stalker 80.0 (+ 79.0 (* 0.3 i)) #:cd 0.0))
+               (for/list ([i (in-range 2)]) (mk-unit (+ 21011 i) 'void-ray 80.5 (+ 79.5 (* 0.4 i)) #:flying? #t #:cd 0.0))))
+     (define bcs-5
+       (list (mk-unit 21101 'battlecruiser 84.5 79.5 #:hp 550.0 #:flying? #t) ; closest, 100% HP
+             (mk-unit 21102 'battlecruiser 85.0 80.0 #:hp 390.0 #:flying? #t) ; moderately injured
+             (mk-unit 21103 'battlecruiser 85.5 80.2 #:hp 210.0 #:flying? #t) ; LOWEST HP in Stalker/VR 6.0t firing range!
+             (mk-unit 21104 'battlecruiser 86.0 79.0 #:hp 550.0 #:flying? #t) ; healthy
+             (mk-unit 21105 'battlecruiser 85.8 81.0 #:hp 550.0 #:flying? #t))) ; healthy
+     (define fp-bc48
+       (build-frame-perception 11000 stk-vr-cohort (list (mk-bldg 21000 'nexus 32.0 32.0)) bcs-5 '()
+                               #:supply-used 76 #:supply-cap 110 #:race 'Protoss))
+     (define bc-es48 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-bc48) 80.2 79.8 20.0))
+     (define fe-bc48 (select-squad-focus-enemy stk-vr-cohort bc-es48 80.2 79.8))
+     (check-not-false fe-bc48)
+     (check-equal? (fp-entry-tag fe-bc48) 21103
+                   "W48-OPEN-4A (#5186054): Ranged AA cohort selects lowest-HP injured Battlecruiser (21103) in firing range")
+
+     ;; 1b. step-squad-micro! in 'commit emits batched cohort 'batch-attack-unit (>=4 units, FP8 clean, NO wing A-move spread!)
+     ;; locked onto the lowest-HP Battlecruiser (21103) so it dies before Tactical Jump!
+     (define reg-bc (make-squad-registry))
+     (define bc-tags (map (lambda (u) (hash-ref u 'id)) stk-vr-cohort))
+     (for ([t (in-list bc-tags)]) (hash-set! (squad-registry-tag-owner reg-bc) t 'main-army))
+     (define sq-bc (hash-ref (squad-registry-squads reg-bc) 'main-army))
+     (set-squad-record-state! sq-bc 'commit)
+     (set-squad-record-state-entered-frame! sq-bc 10900)
+     (set-squad-record-objective-x! sq-bc 85.5)
+     (set-squad-record-objective-y! sq-bc 80.0)
+     (set-squad-record-verdict! sq-bc (sim-verdict 300.0 0.0 1.25 0.72 0.0 10.0 #f 'commit 21103))
+     (define sv-bc (squad-view 'main-army 'commit bc-tags #f 80.2 79.8 20.0 (squad-record-verdict sq-bc)))
+     (define bs-bc
+       (step-squad-micro! reg-bc (make-squad-ability-state) fp-bc48 (list sv-bc)
+                          (make-default-fairplay-tactical-budget #:frame 11000 #:cam-x 83.0 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 4)
+                          (make-order-ledger)))
+     (define focus-b
+       (findf (lambda (b)
+                (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                     (= (tactical-command-batch-target-tag b) 21103)))
+              bs-bc))
+     (check-not-false focus-b "W48-OPEN-4A: main-army ranged AA cohort emits batch-attack-unit focus-fire on lowest-HP BC (21103)")
+     (check-true (>= (length (tactical-command-batch-unit-tags focus-b)) 4)
+                 "W48-OPEN-4A: Capital-ship focus-fire uses >=4-unit human cohort batching (FP8 compliant)")
+
+     ;; 2a. W48-OPEN-2 (HT Archon over-merge curb): Healthy HT pair with Psi Storm researched & >=40e at safe range
+     ;; (no melee Zealot/Ling within 4.5t) must NOT prematurely merge into Archon!
+     (define ht-safe1 (mk-unit 21201 'high-templar 80.0 80.0 #:energy 40.0))
+     (define ht-safe2 (mk-unit 21202 'high-templar 81.0 80.0 #:energy 45.0))
+     (define e-far-mar (list (mk-unit 21290 'marine 91.0 80.0))) ; 10..11t away, safe range
+     (define dirs-ht-safe
+       (plan-protoss-spellcaster-micro (list ht-safe1 ht-safe2) e-far-mar
+                                       #:claims (make-spell-claims) #:current-frame 16000
+                                       #:ally-buildings (list (mk-bldg 21200 'nexus 32.0 32.0)
+                                                              (mk-bldg 21205 'templar-archive 36.0 34.0))
+                                       #:psi-storm-researched? #t))
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'morph-archon)) dirs-ht-safe)
+                  "W48-OPEN-2: Healthy Storm-researched HTs with >=40e at safe range do NOT prematurely merge into Archon")
+
+     ;; 2b. Healthy HT pair with >=50e outside combat while Storm is unresearched must NOT prematurely merge into Archon!
+     (define ht-pre1 (mk-unit 21211 'high-templar 40.0 40.0 #:energy 50.0))
+     (define ht-pre2 (mk-unit 21212 'high-templar 41.0 40.0 #:energy 55.0))
+     (define dirs-ht-pre
+       (plan-protoss-spellcaster-micro (list ht-pre1 ht-pre2) '()
+                                       #:claims (make-spell-claims) #:current-frame 16100
+                                       #:ally-buildings (list (mk-bldg 21200 'nexus 32.0 32.0)
+                                                              (mk-bldg 21205 'templar-archive 36.0 34.0))
+                                       #:psi-storm-researched? #f))
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'morph-archon)) dirs-ht-pre)
+                  "W48-OPEN-2: Healthy >=50e HTs sitting safely outside combat do NOT prematurely merge before Storm finishes")
+
+     ;; 2c. Emergency melee dive (Zergling within <=4.5t of 40e HTs) STILL allows life-saving Archon merge!
+     (define e-ling-dive (list (mk-unit 21295 'zergling 82.0 80.0))) ; 1..2t <= 4.5t melee dive!
+     (define dirs-ht-dive
+       (plan-protoss-spellcaster-micro (list ht-safe1 ht-safe2) e-ling-dive
+                                       #:claims (make-spell-claims) #:current-frame 16200
+                                       #:ally-buildings (list (mk-bldg 21200 'nexus 32.0 32.0))
+                                       #:psi-storm-researched? #t))
+     (check-true (ormap (lambda (d) (eq? (spell-directive-ability d) 'morph-archon)) dirs-ht-dive)
+                 "W48-OPEN-2: 40e HTs under <=4.5t melee Zergling dive still emergency-merge into Archon"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

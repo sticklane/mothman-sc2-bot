@@ -1410,6 +1410,145 @@
                       "#5187191 m7 fix: Winning/equal Zerg army + Overseer within <=18t of own 3rd Hatch must NOT falsely stay/enter 'retreat"))
   (check-false (hash-ref (squad-registry-visited-sweep-pads reg-obr) 'outer-siege-regroup? #f)
                "#5187191 m7 fix: Pooled parity includes mobile Overseer so 4 cloaked Banshees do not trigger outer-siege-regroup?"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 19. Wave 48 Lane 4: Cheese-Commit Launch (#5186470), Anti-Tank-Line (#5185911)
+  ;;     & Anti-Cannon-Wall Ling Suicide Guards (#5186147)
+  ;; ---------------------------------------------------------------------------
+  (test-case "W48-OPEN-1: 12-Pool cheese-commit unblocks main-army from pos=hold into 'commit attack (#5186470)"
+    ;; 1a. 8 Zerglings (4.0 supply) at home with OWM unscouted fog reserve and posture='cheese-commit
+    ;; must immediately promote into main-army and transition straight to 'commit attacking enemy Natural/Main!
+    (define reg-ch (make-squad-registry))
+    (define z-ths-ch (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'spawning-pool 36.0 34.0 #:hp 1000.0 #:sh 0.0)))
+    (define drones-13 (mk-many 'drone 13 31.0 31.0 2.0))
+    (define lings-8 (mk-many 'zergling 8 38.0 36.0 1.5)) ; 4.0 combat supply (< 10.0 standard regroup floor!)
+    ;; Unscouted Protoss OWM belief (400 value fog reserve, 1 base) that previously trapped 12-Pool in 'stage!
+    (define owm-ch (mk-owm-summary 2260 'Protoss 6.0 450.0 (hasheq 'nexus 1 'gateway 1) 0))
+    (define intent-ch
+      (make-default-macro-tactical-intent
+       #:posture 'cheese-commit
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(148.0 . 148.0)
+       #:defend-bases-xy '((32.0 . 32.0))))
+    (define fp-ch
+      (build-frame-perception 2260 (append drones-13 lings-8) z-ths-ch '() '()
+                              #:minerals 100 #:vespene 0 #:supply-used 17 #:supply-cap 22 #:race 'Zerg))
+    (define-values (svs-ch _nd-ch _hb-ch) (step-squad-registry! reg-ch fp-ch owm-ch intent-ch))
+    (check-equal? (length (squad-registry-tags-for reg-ch 'main-army)) 8
+                  "W48-OPEN-1: 8 Zerglings (4.0 sup) during cheese-commit immediately promote into main-army")
+    (define main-ch (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ch))
+    (check-not-false main-ch)
+    (check-equal? (squad-view-state main-ch) 'commit
+                  "W48-OPEN-1 (#5186470): active cheese-commit immediately transitions main-army to 'commit instead of pos=hold/'stage")
+    (define msq-ch (hash-ref (squad-registry-squads reg-ch) 'main-army))
+    (check-true (> (squad-record-objective-x msq-ch) 120.0)
+                "W48-OPEN-1: committed 12-Pool main-army targets enemy Natural/Main"))
+
+  (test-case "W48-OPEN-4B & W48-OPEN-2: Anti-Tank-Line (#5185911) & Anti-Cannon-Wall Ling (#5186147) suicide guards"
+    ;; 1a. Sub-parity Protoss ground army facing >=5 visible Sieged Tanks within 16t with NO undefended outer base
+    ;; holds safely at >=15t standoff instead of frontal-feeding into 20 Sieged Tanks!
+    (define reg-tk (make-squad-registry))
+    (define p-ths-tk (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define probes-44 (mk-many 'probe 44 34.0 34.0 2.5))
+    (define p-gnd-sub
+      (append (mk-many 'stalker 8 100.0 100.0 1.8)
+              (mk-many 'zealot 6 101.0 100.5 1.8)
+              (mk-many 'immortal 2 99.5 100.0 1.2))) ; 36 sup ground army, 0 air/siege-breakers
+    (for ([u (in-list p-gnd-sub)]) (hash-set! (squad-registry-tag-owner reg-tk) (hash-ref u 'id) 'main-army))
+    (define msq-tk (hash-ref (squad-registry-squads reg-tk) 'main-army))
+    (set-squad-record-state! msq-tk 'commit)
+    (set-squad-record-state-entered-frame! msq-tk 12000)
+    (define tanks-10
+      (append (mk-many 'siege-tank-sieged 10 118.0 100.0 3.0)
+              (mk-many 'marauder 6 116.0 100.0 2.0)))
+    (define e-cc-fort (list (mk-bldg 'command-center 122.0 100.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-tk
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(122.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define fp-tk
+      (build-frame-perception 12050 (append probes-44 p-gnd-sub) p-ths-tk tanks-10 e-cc-fort
+                              #:minerals 400 #:vespene 200 #:supply-used 80 #:supply-cap 110 #:race 'Protoss))
+    (define-values (svs-tk _nd-tk _hb-tk) (step-squad-registry! reg-tk fp-tk #f intent-tk))
+    (define main-tk (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tk))
+    (check-not-false main-tk)
+    (check-true (and (memq (squad-view-state main-tk) '(stage retreat)) #t)
+                "W48-OPEN-4B (#5185911): sub-parity ground army does NOT stay in 'commit frontal-feeding >=5 Sieged Tanks")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict main-tk)) 15.0)
+                "W48-OPEN-4B: Tank-line guard enforces >=15.0t standoff outside 13.0t Tank range")
+
+    ;; 1b. Same Tank line from safe staging distance (>15t clear), with an undefended outer Terran expansion @(120, 50) >=20t away -> redirects!
+    (define reg-tk2 (make-squad-registry))
+    (define p-gnd-safe
+      (append (mk-many 'stalker 8 96.0 100.0 1.5)
+              (mk-many 'zealot 6 96.5 100.5 1.5)
+              (mk-many 'immortal 2 95.5 100.0 1.2)))
+    (for ([u (in-list p-gnd-safe)]) (hash-set! (squad-registry-tag-owner reg-tk2) (hash-ref u 'id) 'main-army))
+    (define msq-tk2 (hash-ref (squad-registry-squads reg-tk2) 'main-army))
+    (set-squad-record-state! msq-tk2 'stage)
+    (set-squad-record-state-entered-frame! msq-tk2 12050)
+    (define e-cc-both (list (mk-bldg 'command-center 122.0 100.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'command-center 120.0 50.0 #:hp 1500.0 #:sh 0.0)))
+    (define fp-tk2
+      (build-frame-perception 12100 (append probes-44 p-gnd-safe) p-ths-tk tanks-10 e-cc-both
+                              #:minerals 400 #:vespene 200 #:supply-used 80 #:supply-cap 110 #:race 'Protoss))
+    (define-values (svs-tk2 _nd-tk2 _hb-tk2) (step-squad-registry! reg-tk2 fp-tk2 #f intent-tk))
+    (define main-tk2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tk2))
+    (check-not-false main-tk2)
+    (check-equal? (squad-view-state main-tk2) 'commit
+                  "W48-OPEN-4B: With an undefended outer base available, ground army redirects instead of frontal-feeding")
+    (check-true (< (abs (- (squad-record-objective-y msq-tk2) 50.0)) 5.0)
+                "W48-OPEN-4B: Redirected commit objective targets undefended outer CC @(120, 50)")
+
+    ;; 2a. Pure melee Zerglings charging >=4 Photon Cannons within 12t with NO unprotected expansion -> holds out!
+    (define reg-cn (make-squad-registry))
+    (define z-ths-cn (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define drones-44 (mk-many 'drone 44 34.0 34.0 2.5))
+    (define lings-16 (mk-many 'zergling 16 104.0 100.0 1.8)) ; 8 sup pure melee Zerglings, 0 siege-breakers
+    (for ([u (in-list lings-16)]) (hash-set! (squad-registry-tag-owner reg-cn) (hash-ref u 'id) 'main-army))
+    (define msq-cn (hash-ref (squad-registry-squads reg-cn) 'main-army))
+    (set-squad-record-state! msq-cn 'commit)
+    (set-squad-record-state-entered-frame! msq-cn 14000)
+    (define cannons-6
+      (cons (mk-bldg 'nexus 122.0 100.0 #:hp 1000.0 #:sh 1000.0)
+            (for/list ([i (in-range 6)])
+              (mk-bldg 'photon-cannon (+ 118.0 (* 0.5 (modulo i 3))) (+ 98.0 (* 1.5 (quotient i 3))) #:hp 150.0 #:sh 150.0))))
+    (define intent-cn
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(122.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define fp-cn
+      (build-frame-perception 14050 (append drones-44 lings-16) z-ths-cn '() cannons-6
+                              #:minerals 400 #:vespene 200 #:supply-used 52 #:supply-cap 80 #:race 'Zerg))
+    (define-values (svs-cn _nd-cn _hb-cn) (step-squad-registry! reg-cn fp-cn #f intent-cn))
+    (define main-cn (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-cn))
+    (check-not-false main-cn)
+    (check-true (and (memq (squad-view-state main-cn) '(stage retreat)) #t)
+                "W48-OPEN-2 (#5186147): Pure melee Zerglings do NOT suicide-commit into >=4 Photon Cannons")
+
+    ;; 2b. With an unprotected outer Protoss Nexus @(120, 48) available, Lings redirect to runby!
+    (define cannons-plus-outer
+      (cons (mk-bldg 'nexus 120.0 48.0 #:hp 1000.0 #:sh 1000.0) cannons-6))
+    (define fp-cn2
+      (build-frame-perception 14100 (append drones-44 lings-16) z-ths-cn '() cannons-plus-outer
+                              #:minerals 400 #:vespene 200 #:supply-used 52 #:supply-cap 80 #:race 'Zerg))
+    (define-values (svs-cn2 _nd-cn2 _hb-cn2) (step-squad-registry! reg-cn fp-cn2 #f intent-cn))
+    (define main-cn2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-cn2))
+    (check-not-false main-cn2)
+    (check-equal? (squad-view-state main-cn2) 'commit
+                  "W48-OPEN-2: Pure melee Zerglings redirect to unprotected outer Nexus runby instead of Cannon wall")
+    (check-true (< (abs (- (squad-record-objective-y msq-cn) 48.0)) 5.0)
+                "W48-OPEN-2: Redirected Ling runby targets unprotected outer Nexus @(120, 48)"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))
