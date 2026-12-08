@@ -6373,11 +6373,24 @@
                                  [under-fire-low-sh?
                                   (and (< sh 35.0)
                                        (any-unit-within? all-enemies ux uy 12.0 unit-combat-relevant?))]
+                                 [near-gnd-enemies : (Listof Any)
+                                  (if (= ew-14 0)
+                                      (for/list : (Listof Any)
+                                                ([e (in-list enemy-units)]
+                                                 #:when (and (not (uh-flying? e))
+                                                             (unit-combat-relevant? e)
+                                                             (<= (dist2 ux uy (uh-x e) (uh-y e)) 18.0))) ; physics: 18.0t approaching ground enemy ward horizon
+                                        e)
+                                      '())]
+                                 [peacetime-ward-energy-ok? : Boolean
+                                  (or (>= en 100.0) ; governor-param: >=100.0e peacetime Stasis Ward surplus preserves >=50.0e for Pulsar Beam
+                                      (and (>= en 75.0) (>= current-frame 8064)))] ; pro-data: >=360s (8064f) post-opening >=75.0e outer choke ward
                                  [choke-pt : (Option (Pairof Float Float))
                                   (and (not save-for-pulsar-raid?)
                                        (not aa-in-lethal-range?)
                                        (not under-fire-low-sh?)
-                                       (>= en 55.0)
+                                       (>= en 55.0) ; physics: 50.0e Stasis Ward cost + 5.0e safety margin
+                                       (or (pair? near-gnd-enemies) peacetime-ward-energy-ok?)
                                        (for/or : (Option (Pairof Float Float)) ([cp (in-list choke-points)])
                                          (define cx (safe-fl (car cp) 0.0))
                                          (define cy (safe-fl (cdr cp) 0.0))
@@ -6395,46 +6408,17 @@
                                   (and (not save-for-pulsar-raid?)
                                        (not aa-in-lethal-range?)
                                        (not under-fire-low-sh?)
-                                       (>= en 55.0)
-                                       (let* (;; L59-P2 (`sc2-nc-14`): When visible approaching ground enemies
-                                              ;; patrol within `<= 18t` (defensive ramp ward, `ew-14 = 0`),
-                                              ;; aim dead-center down the ramp (`3.0t` toward approaching enemy
-                                              ;; centroid) instead of toward the distant enemy main corner!
-                                              [near-gnd-enemies
-                                               (if (= ew-14 0)
-                                                   (for/list : (Listof Any)
-                                                             ([e (in-list enemy-units)]
-                                                              #:when (and (not (uh-flying? e))
-                                                                          (unit-combat-relevant? e)
-                                                                          (<= (dist2 ux uy (uh-x e) (uh-y e)) 18.0)))
-                                                     e)
-                                                   '())]
-                                              [aim-x
-                                               (if (pair? near-gnd-enemies)
-                                                   (/ (for/fold ([s : Float 0.0]) ([e (in-list near-gnd-enemies)]) (+ s (uh-x e)))
-                                                      (exact->inexact (length near-gnd-enemies)))
-                                                   enemy-base-x)]
-                                              [aim-y
-                                               (if (pair? near-gnd-enemies)
-                                                   (/ (for/fold ([s : Float 0.0]) ([e (in-list near-gnd-enemies)]) (+ s (uh-y e)))
-                                                      (exact->inexact (length near-gnd-enemies)))
-                                                   enemy-base-y)]
+                                       (>= en 55.0) ; physics: 50.0e Stasis Ward cost + 5.0e safety margin
+                                       (pair? near-gnd-enemies)
+                                       (let* ([n-ng (exact->inexact (length near-gnd-enemies))]
+                                              [aim-x (/ (for/fold ([s : Float 0.0]) ([e (in-list near-gnd-enemies)]) (+ s (uh-x e))) n-ng)]
+                                              [aim-y (/ (for/fold ([s : Float 0.0]) ([e (in-list near-gnd-enemies)]) (+ s (uh-y e))) n-ng)]
                                               [dx (- aim-x ux)]
                                               [dy (- aim-y uy)]
                                               [d (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))]
-                                              [step-fwd (if (pair? near-gnd-enemies) (min 3.0 (max 1.5 (- d 5.5))) 2.0)]
-                                              [bx0 (if (and (null? near-gnd-enemies)
-                                                            (<= (dist2 ux uy natural-x natural-y) 8.0))
-                                                       (+ natural-x (* 2.0 (/ (- enemy-base-x natural-x)
-                                                                              (max 0.01 (dist2 natural-x natural-y enemy-base-x enemy-base-y)))))
-                                                       (+ ux (* step-fwd (/ dx d))))]
-                                              [by0 (if (and (null? near-gnd-enemies)
-                                                            (<= (dist2 ux uy natural-x natural-y) 8.0))
-                                                       (+ natural-y (* 2.0 (/ (- enemy-base-y natural-y)
-                                                                              (max 0.01 (dist2 natural-x natural-y enemy-base-x enemy-base-y)))))
-                                                       (+ uy (* step-fwd (/ dy d))))]
-                                              ;; L58-P3 + L59-P2 (`nc-14`): Center on ramp (`0.0`), then `2.6t`
-                                              ;; retry offsets so unbuildable ramp edges clear on retry (`> 2.5t`)!
+                                              [step-fwd (min 3.0 (max 1.5 (- d 5.5)))]
+                                              [bx0 (+ ux (* step-fwd (/ dx d)))]
+                                              [by0 (+ uy (* step-fwd (/ dy d)))]
                                               [rot (modulo (quotient (max 0 current-frame) 16) 4)]
                                               [rox (case rot [(0) 0.0] [(1) (* -2.6 (/ dx d))] [(2) (* -2.6 (/ dy d))] [else (* 2.6 (/ dy d))])]
                                               [roy (case rot [(0) 0.0] [(1) (* -2.6 (/ dy d))] [(2) (* 2.6 (/ dx d))] [else (* -2.6 (/ dx d))])]
@@ -6443,6 +6427,7 @@
                                          (and (safe-site? wx wy) (cons wx wy))))]
                                  [proactive-home-macro? : Boolean
                                   (and (>= (length own-ready-nexuses) 2)
+                                       peacetime-ward-energy-ok?
                                        (not under-home-nexus-attack?)
                                        (not save-for-pulsar-raid?)
                                        (not aa-in-lethal-range?)
@@ -6676,8 +6661,13 @@
                    #:when (and (ht-merge-eligible? u)
                                (not (memv (uh-tag u) used-tags))))
           u)))
+  (define dry-lt50-cnt : Integer
+    (for/fold ([c : Integer 0]) ([u (in-list dry-hts)])
+      (if (< (uh-energy u) 50.0) (add1 c) c))) ; physics: < 50.0 energy EMP'd or spent High Templar count
   (define-values (recharge-dirs-rev mergeable-dry-hts)
-    (if (null? recharge-ready-nexuses)
+    (if (or (null? recharge-ready-nexuses)
+            under-home-nexus-attack?
+            (and (>= dry-lt50-cnt 2) (even? dry-lt50-cnt))) ; physics: never split an even < 50e Templar Archon merge pair
         (values dirs-rev dry-hts)
         (let loop-r : (Values (Listof spell-directive) (Listof Any))
              ([rem : (Listof Any) dry-hts]
@@ -6688,7 +6678,10 @@
             [(null? rem) (values acc (reverse keep-rev))]
             [else
              (define ht (car rem))
-             (define nx (and (not recharged?) (ht-awaiting-nexus-recharge? ht)))
+             (define nx
+               (and (not recharged?)
+                    (not (any-unit-within? all-enemies (uh-x ht) (uh-y ht) 18.0 unit-combat-relevant?)) ; physics: 18.0t combat guard prioritizes Archon warp
+                    (ht-awaiting-nexus-recharge? ht)))
              (cond
                [nx
                 (define d-nx (dist2 (uh-x ht) (uh-y ht) (uh-x nx) (uh-y nx)))
@@ -6701,7 +6694,6 @@
                                     acc)
                               keep-rev
                               #t))
-                    ;; Step HT into Nexus Energy Recharge cast range instead of burning it on Archon merge!
                     (loop-r (cdr rem)
                             (cons (spell-directive (uh-tag ht) 'high-templar 'move 'move 0
                                                    (uh-x nx) (uh-y nx) 'ht-approach-nexus-recharge)
@@ -6742,7 +6734,7 @@
                                           (values best bd))))))
                             (cond
                               [(and (hash? partner)
-                                    (or (and (<= best-d 8.0) ; physics: <= 8.0t adjacent dry (< 50e) Templars merge in all postures
+                                    (or (and (<= best-d 14.0) ; physics: <= 14.0t EMP'd / post-Storm (< 50e) Templars merge promptly in all postures
                                              (< (uh-energy ht1) 50.0) ; physics: < 50.0 energy dry Templar
                                              (< (uh-energy partner) 50.0)) ; physics: < 50.0 energy dry partner
                                         (and real-unresearched-storm? ; physics: pre-Storm (<= 74e) HT pair merges in <= 8.5t combat

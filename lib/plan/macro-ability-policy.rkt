@@ -295,6 +295,35 @@
   (seteq 'command-center 'command-center-flying 'orbital-command 'orbital-command-flying
          'planetary-fortress 'nexus 'hatchery 'lair 'hive))
 
+(define MULE-MAXOUT-SURPLUS-MINERALS
+  (* 15.0 400.0)) ; physics: >= 6000M surplus mineral bank (= 15 TownHalls) at >= 194/200 preserves Scan energy
+
+(define ENEMY-STRUCTURE-IDS
+  (seteqv 18 19 20 21 22 23 24 25 26 27 28 29 30 36 37 38 39 40 41 42 43 44 46 47
+          59 60 61 62 63 64 65 66 67 68 69 70 71 72 130 132 133 134 504 894 1910
+          86 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 142 1943 1955 1995))
+
+(define ENEMY-STRUCTURE-SYMS
+  (seteq 'command-center 'orbital-command 'planetary-fortress 'supply-depot 'supply-depot-lowered
+         'refinery 'refinery-rich 'barracks 'engineering-bay 'missile-turret 'bunker 'sensor-tower
+         'ghost-academy 'factory 'starport 'armory 'fusion-core 'auto-turret
+         'barracks-techlab 'barracks-reactor 'factory-techlab 'factory-reactor
+         'starport-techlab 'starport-reactor
+         'nexus 'pylon 'assimilator 'assimilator-rich 'gateway 'warp-gate 'forge 'cybernetics-core
+         'photon-cannon 'shield-battery 'robotics-facility 'stargate 'twilight-council
+         'robotics-bay 'fleet-beacon 'templar-archive 'dark-shrine
+         'hatchery 'lair 'hive 'extractor 'extractor-rich 'spawning-pool 'evolution-chamber
+         'roach-warren 'baneling-nest 'spine-crawler 'spore-crawler 'hydralisk-den
+         'lurker-den 'lurker-den-mp 'infestation-pit 'spire 'greater-spire 'ultralisk-cavern
+         'nydus-network 'nydus-canal))
+
+(define (enemy-info-structure? e)
+  (and (macro-enemy-info? e)
+       (or (and (exact-integer? (macro-enemy-info-type-id e))
+                (set-member? ENEMY-STRUCTURE-IDS (macro-enemy-info-type-id e)))
+           (and (symbol? (macro-enemy-info-sym e))
+                (set-member? ENEMY-STRUCTURE-SYMS (macro-enemy-info-sym e))))))
+
 (define (enemy-expansion-th-observed? enemy-units fp [ref-x #f] [ref-y #f])
   (define unit-th-pts
     (for/list ([e (in-list enemy-units)]
@@ -321,6 +350,74 @@
                 [p2 (in-list th-pts)])
         (> (dist2d (car p1) (cdr p1) (car p2) (cdr p2)) 14.0)))) ; physics: >= 2 distinct base sites > 14.0t apart
 
+(define (find-blind-sieged-tank-uphill-or-fog-target-xy self-units enemy-units fp)
+  (define air-spotters
+    (filter (lambda (u)
+              (and (macro-self-unit-info? u)
+                   (or (and (exact-integer? (macro-self-unit-info-type-id u))
+                            (set-member? AIR-SPOTTER-SELF-IDS (macro-self-unit-info-type-id u)))
+                       (and (symbol? (macro-self-unit-info-sym u))
+                            (set-member? AIR-SPOTTER-SELF-SYMS (macro-self-unit-info-sym u))))))
+            self-units))
+  (define sieged-tanks
+    (filter (lambda (u)
+              (and (macro-self-unit-info? u)
+                   (or (equal? (macro-self-unit-info-type-id u) 32)
+                       (eq? (macro-self-unit-info-sym u) 'siege-tank-sieged))))
+            self-units))
+  (for/or ([tk (in-list sieged-tanks)])
+    (define tx (exact->inexact (macro-self-unit-info-x tk)))
+    (define ty (exact->inexact (macro-self-unit-info-y tk)))
+    (define tz (exact->inexact (macro-self-unit-info-z tk)))
+    (and (not (ormap (lambda (sp)
+                       (<= (dist2d tx ty (macro-self-unit-info-x sp) (macro-self-unit-info-y sp))
+                           16.0)) ; physics: 16.0t air spotter radius covers uphill cliff vision
+                     air-spotters))
+         (or (for/or ([e (in-list enemy-units)])
+               (and (macro-enemy-info? e)
+                    (not (macro-enemy-info-flying? e))
+                    (>= (- (exact->inexact (macro-enemy-info-z e)) tz) 1.5)
+                    (<= (dist2d tx ty (macro-enemy-info-x e) (macro-enemy-info-y e)) 15.0)
+                    (cons (exact->inexact (macro-enemy-info-x e))
+                          (exact->inexact (macro-enemy-info-y e)))))
+             (let ([vis-in-sight?
+                    (if (frame-perception? fp)
+                        (fp-grid-ormap-within
+                         (frame-perception-enemy-all-grid fp) tx ty 13.0 ; physics: 13.0t Sieged Tank weapon range
+                         (lambda (ge _d2)
+                           (and (not (fp-entry-air? ge))
+                                (let ([uh (fp-entry-unit ge)])
+                                  (and (hash? uh) (= (hash-ref uh 'display-type 1) 1)))))
+                         #:include-bldgs? #t)
+                        (ormap (lambda (e)
+                                 (and (macro-enemy-info? e)
+                                      (not (macro-enemy-info-flying? e))
+                                      (< (- (exact->inexact (macro-enemy-info-z e)) tz) 0.75)
+                                      (<= (dist2d tx ty (macro-enemy-info-x e) (macro-enemy-info-y e)) 11.0))) ; physics: 11.0t same-level Tank sight
+                               enemy-units))])
+               (and (not vis-in-sight?)
+                    (or (and (frame-perception? fp)
+                             (let ([hit-xy #f])
+                               (fp-grid-for-each-within
+                                (frame-perception-enemy-all-grid fp) tx ty 13.5 ; physics: 13.5t Tank scan envelope
+                                (lambda (ge _d2)
+                                  (when (and (not hit-xy) (fp-entry-bldg? ge) (not (fp-entry-air? ge)))
+                                    (define uh (fp-entry-unit ge))
+                                    (when (or (not (hash? uh))
+                                              (= (hash-ref uh 'display-type 1) 2)
+                                              (>= (- (exact->inexact (hash-ref uh 'z tz)) tz) 0.75))
+                                      (set! hit-xy (cons (fp-entry-x ge) (fp-entry-y ge))))))
+                                #:include-bldgs? #t)
+                               hit-xy))
+                        (for/or ([e (in-list enemy-units)])
+                          (and (enemy-info-structure? e)
+                               (not (macro-enemy-info-flying? e))
+                               (<= (dist2d tx ty (macro-enemy-info-x e) (macro-enemy-info-y e)) 13.5)
+                               (or (>= (- (exact->inexact (macro-enemy-info-z e)) tz) 0.75)
+                                   (> (dist2d tx ty (macro-enemy-info-x e) (macro-enemy-info-y e)) 11.0))
+                               (cons (exact->inexact (macro-enemy-info-x e))
+                                     (exact->inexact (macro-enemy-info-y e))))))))))))
+
 ;; -----------------------------------------------------------------------------
 ;; 3. Terran Orbital Command MULE vs Scanner Sweep Policy
 ;; -----------------------------------------------------------------------------
@@ -346,6 +443,8 @@
          #:enemy-upgrades [enemy-upgrades '()]
          #:nuke-alert-active? [nuke-alert-active? #f]
          #:nuke-points [nuke-points '()]
+         #:supply-used [supply-used #f]
+         #:minerals [minerals #f]
          #:perception [fp #f])
   (void gas-override-pressure?)
   (define seen-enemy-race-now (infer-enemy-race-from-infos enemy-units))
@@ -564,21 +663,43 @@
                  (and under-pressure? (>= eff-active-bases 2))))
         1
         0))
+  (define eff-supply-used-mp
+    (cond
+      [(real? supply-used) (exact->inexact supply-used)]
+      [(frame-perception? fp) (exact->inexact (frame-perception-supply-used fp))]
+      [else 0.0]))
+  (define eff-minerals-mp
+    (cond
+      [(real? minerals) (exact->inexact minerals)]
+      [(frame-perception? fp) (exact->inexact (frame-perception-minerals fp))]
+      [else 0.0]))
+  (define maxout-bank-scan-preserve?
+    (and (>= eff-supply-used-mp (- (exact->inexact SC2-MAX-SUPPLY) 6.0)) ; sc2-constant: >= 194/200 supply within 1 capital unit of maxout
+         (>= eff-minerals-mp MULE-MAXOUT-SURPLUS-MINERALS))) ; physics: >= 6000M surplus bank prioritizes OC Scan energy over MULEs
+  (define sorted-ready-ocs
+    (sort (filter macro-oc-info? ready-ocs)
+          (lambda (a b)
+            (let ([ea (exact->inexact (macro-oc-info-energy a))]
+                  [eb (exact->inexact (macro-oc-info-energy b))])
+              (if (= ea eb)
+                  (< (macro-oc-info-tag a) (macro-oc-info-tag b))
+                  (> ea eb))))))
+  (define ready-ocs-at-100-cnt
+    (count (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) 100.0)) ; sc2-constant: >= 100e = 2x 50e Scanner Sweep buffer
+           sorted-ready-ocs))
+  (define top2-maxout-oc-tags
+    (if maxout-bank-scan-preserve?
+        (map macro-oc-info-tag (take sorted-ready-ocs (min 2 (length sorted-ready-ocs))))
+        '()))
   (define proactive-scan-oc-limit
-    (max dedicated-cloak-or-nuke-oc-floor cloak-proactive-oc-limit phase-proactive-oc-limit))
+    (max (if maxout-bank-scan-preserve? 2 0)
+         dedicated-cloak-or-nuke-oc-floor
+         cloak-proactive-oc-limit
+         phase-proactive-oc-limit))
   (define proactive-scan-oc-tags
     (if (and (> proactive-scan-oc-limit 0)
-             (pair? ready-ocs))
-        (let* ([sorted-ocs
-                (sort ready-ocs
-                      (lambda (a b)
-                        (let ([ea (exact->inexact (macro-oc-info-energy a))]
-                              [eb (exact->inexact (macro-oc-info-energy b))])
-                          (if (= ea eb)
-                              (< (macro-oc-info-tag a) (macro-oc-info-tag b))
-                              (> ea eb)))))]
-               [take-n (min proactive-scan-oc-limit (length sorted-ocs))])
-          (map macro-oc-info-tag (take sorted-ocs take-n)))
+             (pair? sorted-ready-ocs))
+        (map macro-oc-info-tag (take sorted-ready-ocs (min proactive-scan-oc-limit (length sorted-ready-ocs))))
         '()))
   (define proactive-scan-floor
     (if (or (and isolated-arena-skirmish? (>= friendly-combat-cnt 6))
@@ -627,24 +748,7 @@
                        (eq? (macro-self-unit-info-sym u) 'siege-tank-sieged))))
             self-units))
   (define sieged-tank-uphill-needs-scan?
-    (and (pair? sieged-tanks)
-         (pair? enemy-units)
-         (ormap (lambda (tk)
-                  (define tx (macro-self-unit-info-x tk))
-                  (define ty (macro-self-unit-info-y tk))
-                  (define tz (exact->inexact (macro-self-unit-info-z tk)))
-                  (and (not (ormap (lambda (sp)
-                                     (<= (dist2d tx ty (macro-self-unit-info-x sp) (macro-self-unit-info-y sp))
-                                         16.0))
-                                   air-spotters))
-                       (ormap (lambda (e)
-                                (and (macro-enemy-info? e)
-                                     (not (macro-enemy-info-flying? e))
-                                     (>= (- (exact->inexact (macro-enemy-info-z e)) tz) 1.5)
-                                     (<= (dist2d tx ty (macro-enemy-info-x e) (macro-enemy-info-y e))
-                                         15.0)))
-                              enemy-units)))
-                sieged-tanks)))
+    (and (find-blind-sieged-tank-uphill-or-fog-target-xy self-units enemy-units fp) #t))
   (define isolated-arena-scan-clash?
     (or (null? townhalls)
         (and (= (length townhalls) 1)
@@ -664,7 +768,11 @@
       (define tag (macro-oc-info-tag oc))
       (define floor-val
         (cond
-          [uphill-scan-reserve? 150.0]
+          [(and maxout-bank-scan-preserve? (< ready-ocs-at-100-cnt 2))
+           250.0] ; sc2-constant: > 200e OC max energy blocks MULEs until >= 2 ready OCs hold >= 100e
+          [(or uphill-scan-reserve?
+               (and maxout-bank-scan-preserve? (memv tag top2-maxout-oc-tags)))
+           150.0] ; sc2-constant: 150e floor ensures >= 100e remains after 50e MULE calldown
           [(and (pair? proactive-scan-oc-tags)
                 (memv tag proactive-scan-oc-tags))
            proactive-scan-floor]
@@ -949,6 +1057,8 @@
                        (exact->inexact (macro-enemy-info-y e)))))]
          [else #f]))
      (define advance-target-xy (or detected-splash-xy detected-creep-xy))
+     (define blind-tank-fog-xy
+       (find-blind-sieged-tank-uphill-or-fog-target-xy self-units enemy-units fp))
      (define oc-100
        (findf (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) 100.0)) ; sc2-constant: >= 100e leaves >= 50e emergency scan buffer
               valid-ocs))
@@ -974,6 +1084,14 @@
                                        (car advance-target-xy)
                                        (cdr advance-target-xy)
                                        'proactive-army-advance-scan)]
+       ;; 1b. Blind Sieged Tank Uphill / Fog-Snapshot Structure Scan: >= 100e OC reveals uphill/fog target in 13.5t
+       [(and oc-100
+             blind-tank-fog-xy
+             (>= (- cur-loop last-proactive-scan-loop) (SC2-SECONDS->FRAMES 12.0)))
+        (terran-scanner-sweep-decision (macro-oc-info-tag oc-100)
+                                       (car blind-tank-fog-xy)
+                                       (cdr blind-tank-fog-xy)
+                                       'uphill-sieged-tank-fog-scan)]
        ;; 2. OWM Entropy-Gated Midgame Tech Scan (3:35-4:30) - suppressed once enemy natural/3rd is observed
        [(and oc-tech
              (not enemy-nat-or-3rd-observed?)

@@ -19,10 +19,12 @@
    [@cyber warp-gate-research]                        ; 2:14 Warp Gate
    [@cyber stargate]                                  ; 2:21 Pro 141s Stargate
    [@stargate oracle #:chrono #t]                     ; 2:52 Chrono Oracle #1
-   [34  expand]                                       ; 3:20 Fast 3rd Nexus (#3)
+   [31  gateway     #:placement natural-wall]         ; 2:58 Safety Gateway #2 before 3rd Nexus
+   [33  shield-battery #:placement natural]           ; 3:08 Front Natural Shield Battery vs Roach/Ling pressure
+   [35  expand      #:when (natural-safe?)]           ; 3:25 Safe 3rd Nexus (#3)
    [37  oracle 2    #:chrono #t]                      ; 3:35 Safety / Stasis Oracle #2
    [40  assimilator #:total 3]                        ; 3:48 Geyser #3 (>= 34 Probes @ 4m)
-   [41  gateway +2])                                  ; 3-Gate convergence into Robo/Charge handoff
+   [41  gateway])                                     ; 3-Gate convergence into Robo/Charge handoff
 
   #:energy
   (#:chrono-targets (oracle probe warp-gate-research charge protoss-ground-weapons-1)
@@ -31,7 +33,10 @@
   #:branches
   ([(enemy-worker-rush?)               -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-early-pool?)                -> PvZ-ANTI-EARLY-POOL]
-   [(enemy-1base-allin? #:by 2:55)     -> PvZ-ANTI-EARLY-POOL])
+   [(enemy-1base-allin? #:by 3:45)     -> PvZ-ANTI-EARLY-POOL]
+   [(or (enemy-rush-detected?)
+        (and (time>= 135.0) (not (natural-safe?)))) ; pro-data: >= 2:15 Roach/Ling pressure aborts greedy 3rd into defense
+    -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)

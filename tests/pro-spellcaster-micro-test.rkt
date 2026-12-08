@@ -432,7 +432,142 @@
                                #:minerals 600 #:vespene 200 #:supply-used 184 #:supply-cap 200 #:race 'Protoss))
      (step-squad-registry! reg fp-112 owm-200 intent)
      (check-equal? (length (squad-registry-tags-for reg 'main-army)) (length wave-112)
-                   "112-army-supply (184/200) maxed deathball promotes cohesively into main-army"))))
+                   "112-army-supply (184/200) maxed deathball promotes cohesively into main-army"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 5. W42-U-06: Opening < 100e Chrono Oracle Skips Home/Empty-Air Stasis Ward
+   ;;              & Preserves >= 50e for Mineral-Line PulsarBeam Worker Kills
+   ;; --------------------------------------------------------------------------
+   (test-case "W42-U-06: < 100e opening Oracle skips peacetime home & empty-air mid-map Stasis Ward, then activates PulsarBeam at mineral line"
+     (define nex-2
+       (list (mk-bldg 'nexus 32.0 32.0 #:id 720001)
+             (mk-bldg 'nexus 58.0 32.0 #:id 720002)))
+     (define ora-home-62 (mk-unit 'oracle 56.0 34.0 #:id 720010 #:energy 62.0 #:flying? #t))
+     (define dirs-home-62
+       (plan-protoss-spellcaster-micro (list ora-home-62) '()
+                                       #:claims (make-spell-claims) #:current-frame 4200
+                                       #:ally-buildings nex-2 #:home-x 32.0 #:home-y 32.0
+                                       #:natural-x 58.0 #:natural-y 32.0 #:enemy-base-x 160.0 #:enemy-base-y 160.0))
+     (check-equal? dirs-home-62 '()
+                   "< 100e pre-6:00 Oracle must NOT burn 50e on peacetime home Stasis Ward or proactive routing")
+     (define ora-mid-70 (mk-unit 'oracle 98.0 82.0 #:id 720010 #:energy 70.0 #:flying? #t))
+     (define dirs-mid-empty
+       (plan-protoss-spellcaster-micro (list ora-mid-70) '()
+                                       #:claims (make-spell-claims) #:current-frame 4800
+                                       #:ally-buildings nex-2 #:home-x 32.0 #:home-y 32.0
+                                       #:natural-x 58.0 #:natural-y 32.0 #:enemy-base-x 160.0 #:enemy-base-y 160.0))
+     (check-equal? dirs-mid-empty '()
+                   "Oracle in empty mid-map air with 0 nearby ground enemies must NEVER drop default-pt Stasis Ward")
+     (define ora-raid (mk-unit 'oracle 156.0 156.0 #:id 720010 #:energy 70.0 #:flying? #t))
+     (define drones-6 (mk-many 'drone 6 158.0 156.5 1.2))
+     (define dirs-raid
+       (plan-protoss-spellcaster-micro (list ora-raid) drones-6
+                                       #:claims (make-spell-claims) #:current-frame 5400
+                                       #:ally-buildings nex-2 #:enemy-buildings (list (mk-bldg 'hatchery 160.0 160.0 #:id 720099))
+                                       #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0
+                                       #:enemy-base-x 160.0 #:enemy-base-y 160.0))
+     (check-equal? (length dirs-raid) 1)
+     (check-equal? (spell-directive-ability (first dirs-raid)) 'pulsar-beam-on)
+     (define roaches-push (mk-many 'roach 4 68.0 34.0 1.0))
+     (define dirs-def-ward
+       (plan-protoss-spellcaster-micro (list ora-home-62) roaches-push
+                                       #:claims (make-spell-claims) #:current-frame 4500
+                                       #:ally-buildings nex-2 #:home-x 32.0 #:home-y 32.0
+                                       #:natural-x 58.0 #:natural-y 32.0 #:enemy-base-x 160.0 #:enemy-base-y 160.0))
+     (check-true (ormap (lambda (d) (eq? (spell-directive-ability d) 'stasis-ward)) dirs-def-ward)
+                 "Defensive ramp Stasis Ward still fires when approaching ground enemies sit within <= 18t"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 6. W42-BUG-9: >= 75e Raven Forward Vanguard Escort (-1.5t) & >= 12 AA Supply Commit Exemption
+   ;; --------------------------------------------------------------------------
+   (test-case "W42-BUG-9: >= 75e Raven rides 1.5t behind forward Viking/Bio vanguard during commit & skips AA retreat when backed by >= 12 AA supply"
+     (define st-rv (make-squad-ability-state))
+     (define rear-mars (for/list ([i (in-range 4)]) (mk-unit 'marine 72.0 (+ 79.0 (* 0.5 i)) #:id (+ 720101 i))))
+     (define fwd-viks (for/list ([i (in-range 8)]) (mk-unit 'viking-fighter 92.0 (+ 78.5 (* 0.4 i)) #:id (+ 720110 i) #:flying? #t)))
+     (define rav-200 (mk-unit 'raven 76.0 80.0 #:id 720150 #:energy 200.0 #:flying? #t))
+     (define e-tempest (mk-unit 'tempest 101.0 80.0 #:id 720190 #:flying? #t))
+     (define main-tags-rv (map (lambda (u) (hash-ref u 'id)) (append rear-mars fwd-viks)))
+     (define sv-commit-rv (squad-view 'main-army 'commit main-tags-rv #f 80.0 80.0 20.0 #f))
+     (define sv-det-rv (squad-view 'detectors-support 'stage '(720150) 'main-army 76.0 80.0 2.0 #f))
+     (define fp-rv
+       (build-frame-perception 12000 (cons rav-200 (append rear-mars fwd-viks))
+                               (list (mk-bldg 'command-center 32.0 32.0 #:id 720100))
+                               (list e-tempest) '() #:race 'Terran))
+     (define bud-rv
+       (make-default-fairplay-tactical-budget
+        #:frame 12000 #:cam-x 86.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+     (define bs-rv
+       (step-detector-support-tether! st-rv fp-rv sv-det-rv (list sv-commit-rv sv-det-rv) (make-hasheqv) bud-rv (make-order-ledger)))
+     (define rav-mv (findf (lambda (b) (memv 720150 (tactical-command-batch-unit-tags b))) bs-rv))
+     (check-not-false rav-mv "200e Raven lagging at rear centroid must step forward behind Viking vanguard")
+     (check-true (and (>= (tactical-command-batch-target-x rav-mv) 89.5)
+                      (<= (tactical-command-batch-target-x rav-mv) 91.0))
+                 (format "200e Raven in commit must target 90.5 (1.5t behind x=92 vanguard, <=10.5t of Tempest), got ~a"
+                         (tactical-command-batch-target-x rav-mv)))
+     (define rav-at-front-200 (mk-unit 'raven 90.5 80.0 #:id 720150 #:energy 200.0 #:flying? #t))
+     (define rav-at-front-30  (mk-unit 'raven 90.5 80.0 #:id 720150 #:energy 30.0 #:flying? #t))
+     (define fp-rv-front
+       (build-frame-perception 12020 (cons rav-at-front-200 (append rear-mars fwd-viks))
+                               (list (mk-bldg 'command-center 32.0 32.0 #:id 720100))
+                               (list e-tempest) '() #:race 'Terran))
+     (check-false (fragile-flyer-aa-retreat-target st-rv fp-rv-front rav-at-front-200 32.0 32.0 12020 #:parent-view sv-commit-rv)
+                  ">= 75e Raven in commit backed by >= 12 AA supply must NOT trigger fragile-flyer AA retreat before Matrix/AAM")
+     (check-not-false (fragile-flyer-aa-retreat-target st-rv fp-rv-front rav-at-front-30 32.0 32.0 12020 #:parent-view sv-commit-rv)
+                      "Spent < 75e Raven within <= 11.0t of Tempest must retreat cleanly to recharge"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 7. W42-BUG-2, W42-BUG-3A & W42-BUG-6C: Uphill Fog-Snapshot Scan, 160f Blind
+   ;;    SiegeTankSieged Unsiege (0 Bio Pullback), & < 50e EMP'd HT Archon Merge
+   ;; --------------------------------------------------------------------------
+   (test-case "W42-BUG-2/3A & 6C: Uphill fog-snapshot ScannerSweep (112f/240f cd), 160f blind SiegeTank unsiege, & < 50e HT Archon merge"
+     (define st-up (make-squad-ability-state))
+     (define tks-low (list (mk-unit 'siege-tank-sieged 162.5 68.0 #:id 720201)
+                           (mk-unit 'siege-tank-sieged 162.5 69.5 #:id 720202)))
+     (define bio-low (for/list ([i (in-range 6)]) (mk-unit 'marine 163.0 (+ 67.5 (* 0.5 i)) #:id (+ 720210 i))))
+     (define fog-ext (hash-set (mk-bldg 'extractor 171.0 69.0 #:id 720299) 'display-type 2))
+     (define oc-ready (mk-bldg 'orbital-command 80.0 150.0 #:id 720200 #:energy 60.0))
+     (define oc-dry   (mk-bldg 'orbital-command 80.0 150.0 #:id 720200 #:energy 20.0))
+     (define sv-up (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) (append tks-low bio-low)) #f 162.8 68.8 12.0 #f))
+     (define bud-up (make-default-fairplay-tactical-budget
+                     #:frame 18000 #:cam-x 165.0 #:cam-y 69.0 #:camera-fixated? #t
+                     #:focused-squad-id 'main-army #:max-onscreen-batches 4))
+     (define-values (bs-u0 _a0)
+       (step-squad-abilities! st-up (build-frame-perception 18000 (append tks-low bio-low) (list oc-ready) '() (list fog-ext) #:race 'Terran)
+                              sv-up bud-up (make-order-ledger) #:max-batches 4))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'scanner-sweep)) bs-u0))
+     (define-values (bs-u116 _a1)
+       (step-squad-abilities! st-up (build-frame-perception 18116 (append tks-low bio-low) (list oc-ready) '() (list fog-ext) #:race 'Terran)
+                              sv-up (struct-copy fairplay-tactical-budget bud-up [frame 18116]) (make-order-ledger) #:max-batches 4))
+     (define up-scan (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'scanner-sweep)) bs-u116))
+     (check-not-false up-scan "Pass 0 must scan <= 14.5t fog-snapshot cliff structure after >= 112f blind stall")
+     (check-true (<= (dist2d (tactical-command-batch-target-x up-scan) (tactical-command-batch-target-y up-scan) 171.0 69.0) 0.5))
+     (define-values (bs-u165 _a2)
+       (step-squad-abilities! st-up (build-frame-perception 18165 (append tks-low bio-low) (list oc-dry) '() (list fog-ext) #:race 'Terran)
+                              sv-up (struct-copy fairplay-tactical-budget bud-up [frame 18165]) (make-order-ledger) #:max-batches 4))
+     (define up-uns (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-u165))
+     (check-not-false up-uns "Blind low-ground Sieged Tanks with 0 live targets for >= 160f must emit UNSIEGE (390)")
+     (check-equal? (sort (tactical-command-batch-unit-tags up-uns) <) '(720201 720202))
+     (check-false (ormap (lambda (b)
+                           (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                (ormap (lambda (t) (<= 720210 t 720215)) (tactical-command-batch-unit-tags b))))
+                         bs-u165)
+                  "Must NEVER pull non-Tank Bio backward when 0 live visible enemies exist")
+
+     (define ht-emp1 (mk-unit 'high-templar 88.0 54.0 #:id 720301 #:energy 0.0 #:shield 0.0))
+     (define ht-emp2 (mk-unit 'high-templar 99.5 54.0 #:id 720302 #:energy 12.0 #:shield 5.0))
+     (define nx-55   (mk-bldg 'nexus 91.0 52.0 #:id 720300 #:energy 55.0))
+     (define e-gh    (mk-unit 'ghost 95.0 60.0 #:id 720390 #:energy 80.0))
+     (define dirs-emp
+       (plan-protoss-spellcaster-micro (list ht-emp1 ht-emp2) (list e-gh)
+                                       #:claims (make-spell-claims) #:current-frame 15000
+                                       #:ally-buildings (list nx-55) #:psi-storm-researched? #t))
+     (check-true (ormap (lambda (d)
+                          (and (eq? (spell-directive-ability d) 'morph-archon)
+                               (= (spell-directive-caster-tag d) 720301)
+                               (= (spell-directive-target-tag d) 720302)))
+                        dirs-emp)
+                 "EMP'd < 50e HighTemplar pair (<= 14.0t apart) must promptly merge into Archon (1766) instead of lingering"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

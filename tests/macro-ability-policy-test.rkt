@@ -16,6 +16,8 @@
          racket/set
          (only-in "../lib/sc2-game-constants.rkt"
                   sc2-spell-cast-range)
+         (only-in "../lib/perception/frame-perception.rkt"
+                  build-frame-perception)
          "../lib/plan/macro-ability-policy.rkt"
          "../lib/sc2-tech-graph.rkt"
          (only-in "../lib/plan/static-defense.rkt"
@@ -1229,6 +1231,112 @@
   (check-eq "w38-recharge-under-pressure-prioritizes-lt75e-sentry"
             (protoss-nexus-recharge-decision-cast-target-tag dec-pressure-sentry)
             903))
+
+;; =============================================================================
+;; 8. Wave 42 (`W42-BUG-3B`): Maxout `>= 194/200` & `>= 6000M` MULE Suppression
+;;    + Uphill / Fog-Snapshot (`display-type = 2`) Sieged Tank `13.5t` Scan
+;; =============================================================================
+(let ()
+  (define ths3
+    (list (mk-th 101 'orbital-command 30.0 30.0)
+          (mk-th 102 'orbital-command 56.0 30.0)
+          (mk-th 103 'orbital-command 82.0 30.0)))
+  (define base-self (append (list std-oc-self std-rax) std-scvs std-marines6))
+
+  ;; 8a. 200/200 & 48,201M with < 2 OCs at >= 100e (110e & 85e): 0 MULEs allowed!
+  (define p-max-1oc100
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch) #:loop 20000
+     #:ready-ocs (list (mk-oc 101 110.0) (mk-oc 102 85.0 56.0 30.0))
+     #:self-units base-self #:enemy-units '() #:townhalls (take ths3 2)
+     #:worker-count 66 #:known-enemy-race 'Zerg
+     #:supply-used 200 #:minerals 48201))
+  (check-eq "w42-maxout-lt2-ocs-100e-blocks-oc1" (terran-oc-mule-allowed? p-max-1oc100 101 110.0) #f)
+  (check-eq "w42-maxout-lt2-ocs-100e-blocks-oc2" (terran-oc-mule-allowed? p-max-1oc100 102 85.0) #f)
+
+  ;; 8b. 196/200 & 6,500M with 2 OCs at 120e & 115e: neither can MULE (would drop below 100e)!
+  (define p-max-2oc120
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch) #:loop 20000
+     #:ready-ocs (list (mk-oc 101 120.0) (mk-oc 102 115.0 56.0 30.0))
+     #:self-units base-self #:enemy-units '() #:townhalls (take ths3 2)
+     #:worker-count 66 #:known-enemy-race 'Zerg
+     #:supply-used 196 #:minerals 6500))
+  (check-eq "w42-maxout-2ocs-120e-blocks-oc1" (terran-oc-mule-allowed? p-max-2oc120 101 120.0) #f)
+  (check-eq "w42-maxout-2ocs-115e-blocks-oc2" (terran-oc-mule-allowed? p-max-2oc120 102 115.0) #f)
+
+  ;; 8c. 2 OCs at 155e & 115e (or 3 OCs at 120e, 115e, 65e via frame-perception): >= 2 OCs retain >= 100e!
+  (define p-max-155
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch) #:loop 20000
+     #:ready-ocs (list (mk-oc 101 155.0) (mk-oc 102 115.0 56.0 30.0))
+     #:self-units base-self #:enemy-units '() #:townhalls (take ths3 2)
+     #:worker-count 66 #:known-enemy-race 'Zerg
+     #:supply-used 200 #:minerals 9000))
+  (check-eq "w42-maxout-155e-oc1-allowed-retains-105e" (terran-oc-mule-allowed? p-max-155 101 155.0) #t)
+  (check-eq "w42-maxout-115e-oc2-held-at-115e" (terran-oc-mule-allowed? p-max-155 102 115.0) #f)
+
+  ;; 8d. 3 OCs (120e, 115e, 65e) via frame-perception + Fog-Snapshot Extractor (`display-type = 2`) within 13.5t of Sieged Tank
+  (define fp-max3
+    (build-frame-perception 20000 '() '() '() '()
+                            #:race 'Terran #:minerals 12000 #:vespene 4000
+                            #:supply-used 198 #:supply-cap 200))
+  (define p-max-3oc
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch) #:loop 20000
+     #:ready-ocs (list (mk-oc 101 120.0) (mk-oc 102 115.0 56.0 30.0) (mk-oc 103 65.0 82.0 30.0))
+     #:self-units base-self #:enemy-units '() #:townhalls ths3
+     #:worker-count 66 #:known-enemy-race 'Zerg #:perception fp-max3))
+  (check-eq "w42-maxout-3ocs-top1-held" (terran-oc-mule-allowed? p-max-3oc 101 120.0) #f)
+  (check-eq "w42-maxout-3ocs-top2-held" (terran-oc-mule-allowed? p-max-3oc 102 115.0) #f)
+  (check-eq "w42-maxout-3ocs-3rd-65e-allowed" (terran-oc-mule-allowed? p-max-3oc 103 65.0) #t)
+
+  (define siege-self
+    (append base-self (list (mk-self 'siege-tank-sieged 32 162.6 68.0 10.0))))
+  (define fp-fog-cliff-ext
+    (build-frame-perception
+     25000 '() '() '()
+     (list (hash 'tag 991 'type 'extractor 'unit-type 'extractor
+                 'x 171.0 'y 69.0 'z 12.0 'hp 500.0 'max-hp 500.0
+                 'display-type 2 'build-progress 1.0))
+     #:race 'Terran #:minerals 4000 #:vespene 1200 #:supply-used 180 #:supply-cap 200))
+  (define p-fog-tank
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch) #:loop 25000
+     #:ready-ocs (list (mk-oc 901 105.0))
+     #:self-units siege-self #:enemy-units '() #:townhalls (take ths3 1)
+     #:worker-count 60 #:known-enemy-race 'Zerg #:perception fp-fog-cliff-ext))
+  (check-eq "w42-fog-snapshot-bldg-triggers-uphill-scan-reserve"
+            (terran-mule-policy-result-uphill-scan-reserve? p-fog-tank) #t)
+  (define scan-fog-tank
+    (evaluate-terran-proactive-scan-policy
+     #:loop 25000 #:ready-ocs (list (mk-oc 901 105.0))
+     #:self-units siege-self #:enemy-units '()
+     #:mule-policy p-fog-tank #:perception fp-fog-cliff-ext))
+  (check-eq "w42-fog-snapshot-bldg-emits-uphill-tank-scan"
+            (list (terran-scanner-sweep-decision-oc-tag scan-fog-tank)
+                  (terran-scanner-sweep-decision-target-x scan-fog-tank)
+                  (terran-scanner-sweep-decision-target-y scan-fog-tank)
+                  (terran-scanner-sweep-decision-reason scan-fog-tank))
+            '(901 171.0 69.0 uphill-sieged-tank-fog-scan))
+
+  ;; Negative guard: live visible (`display-type = 1`) ground target at 6.0t does NOT demand fog scan
+  (define fp-vis-tgt
+    (build-frame-perception
+     25000 '() '()
+     (list (hash 'tag 992 'type 'roach 'unit-type 'roach
+                 'x 168.0 'y 68.0 'z 10.0 'hp 145.0 'max-hp 145.0 'display-type 1))
+     (list (hash 'tag 991 'type 'extractor 'unit-type 'extractor
+                 'x 171.0 'y 69.0 'z 10.0 'hp 500.0 'max-hp 500.0 'display-type 2 'build-progress 1.0))
+     #:race 'Terran #:minerals 4000 #:vespene 1200 #:supply-used 180 #:supply-cap 200))
+  (define p-vis-tank
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch) #:loop 25000
+     #:ready-ocs (list (mk-oc 901 105.0))
+     #:self-units siege-self #:enemy-units '() #:townhalls (take ths3 1)
+     #:worker-count 60 #:known-enemy-race 'Zerg #:perception fp-vis-tgt))
+  (check-eq "w42-visible-target-in-sight-skips-fog-uphill-reserve"
+            (terran-mule-policy-result-uphill-scan-reserve? p-vis-tank) #f))
 
 (printf "macro-ability-policy-test: ~a/~a passed (~a failed)\n"
         passed (+ passed failed) failed)

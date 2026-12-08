@@ -450,6 +450,12 @@
          (or (if has-spatial?
                  (>= (crossed-enemy-unit-count owm fp 'marauder) 1) ; pro-data: >= 1 Marauder across map signals proxy rush
                  (>= (ht-int ku 'marauder 0) 2)) ; pro-data: >= 2 Marauders fallback when spatial coords omitted
+             (if has-spatial?
+                 (or (>= (crossed-enemy-unit-count owm fp 'zealot) 2) ; pro-data: >= 2 Zealots across map signals 2-Gate/proxy rush
+                     (>= (ecnt 'zealot) 3)) ; pro-data: >= 3 1-base Zealots before 3:45 signals multi-Gate Zealot rush
+                 (>= (ht-int ku 'zealot 0) 3)) ; pro-data: >= 3 1-base Zealots fallback when spatial coords omitted
+             (>= (ecnt 'ravager) 1) ; pro-data: >= 1 1-base Ravager before 3:45 signals 1-base Ravager rush
+             (>= (ecnt 'roach) 4) ; pro-data: >= 4 1-base Roaches before 3:45 signals 1-base Roach rush
              (>= (ecnt 'siege-tank) 1) ; pro-data: >= 1 Siege Tank before 3:45 signals 1-base push
              (>= (ecnt 'siege-tank-sieged) 1)
              (>= (ecnt 'cyclone) 1) ; pro-data: >= 1 Cyclone before 3:45 signals early Factory pressure
@@ -771,29 +777,80 @@
               (eq? (bo-trigger-kind (bo-step-trigger s)) 'supply)
               (<= (bo-trigger-threshold (bo-step-trigger s)) 15))))) ; pro-data: <= 15 supply opening trigger
 
-(define (step-current-have step world)
+(define (world-with-ledger-commits world ledger)
+  (define creqs (if (resource-ledger? ledger) (ledger-committed-requests ledger) '()))
+  (if (null? creqs)
+      world
+      (let-values ([(tbases tbldgs lunits punits pupgs)
+                    (for/fold ([tb (bo-eval-world-total-bases world)]
+                               [th (bo-eval-world-total-buildings world)]
+                               [lu (bo-eval-world-live-units world)]
+                               [pu (bo-eval-world-produced-units world)]
+                               [up (bo-eval-world-pending-upgrades world)])
+                              ([cr (in-list creqs)])
+                      (define cid (ledger-request-id cr))
+                      (define ckind (ledger-request-action-kind cr))
+                      (define ccnt (max 1 (ledger-request-count cr))) ; physics: >=1 committed batch count
+                      (case ckind
+                        [(expand)
+                         (values (+ tb ccnt) (hash-set th cid (+ (ht-int th cid 0) ccnt)) lu pu up)]
+                        [(build addon)
+                         (values tb (hash-set th cid (+ (ht-int th cid 0) ccnt)) lu pu up)]
+                        [(morph-bldg)
+                         (define parent-sym
+                           (case cid
+                             [(warp-gate) 'gateway]
+                             [(orbital-command planetary-fortress) 'command-center]
+                             [(lair) 'hatchery]
+                             [(hive) 'lair]
+                             [(greater-spire) 'spire]
+                             [else #f]))
+                         (define th1 (hash-set th cid (+ (ht-int th cid 0) ccnt)))
+                         (define th2
+                           (if parent-sym
+                               (hash-set th1 parent-sym (max 0 (- (ht-int th1 parent-sym 0) ccnt)))
+                               th1))
+                         (values tb th2 lu pu up)]
+                        [(train morph-unit)
+                         (define sc (* ccnt (sc2-unit-spawn-count cid)))
+                         (values tb th
+                                 (hash-set lu cid (+ (ht-int lu cid 0) sc))
+                                 (hash-set pu cid (+ (ht-int pu cid 0) sc))
+                                 up)]
+                        [(research)
+                         (values tb th lu pu (if (memq cid up) up (cons cid up)))]
+                        [else (values tb th lu pu up)]))])
+        (struct-copy bo-eval-world world
+                     [total-bases tbases]
+                     [total-buildings tbldgs]
+                     [live-units lunits]
+                     [produced-units punits]
+                     [pending-upgrades pupgs]))))
+
+(define (step-current-have step world [ledger #f])
+  (define w (world-with-ledger-commits world ledger))
   (define sym (bo-step-target-sym step))
   (case (bo-step-kind step)
-    [(expand) (bo-eval-world-total-bases world)]
+    [(expand) (bo-eval-world-total-bases w)]
     [(build addon morph)
      (if (memq sym '(orbital-command planetary-fortress lair hive greater-spire))
-         (ht-int (bo-eval-world-total-buildings world) sym 0)
-         (max (count-equivalent-structures (bo-eval-world-total-buildings world) sym)
-              (count-equivalent-units (bo-eval-world-live-units world) sym)))]
+         (ht-int (bo-eval-world-total-buildings w) sym 0)
+         (max (count-equivalent-structures (bo-eval-world-total-buildings w) sym)
+              (count-equivalent-units (bo-eval-world-live-units w) sym)))]
     [(research)
      (if (tech-satisfied? sym
-                          (bo-eval-world-ready-buildings world)
-                          (bo-eval-world-total-buildings world)
-                          (bo-eval-world-live-units world)
-                          (bo-eval-world-researched-upgrades world)
-                          (bo-eval-world-pending-upgrades world)
+                          (bo-eval-world-ready-buildings w)
+                          (bo-eval-world-total-buildings w)
+                          (bo-eval-world-live-units w)
+                          (bo-eval-world-researched-upgrades w)
+                          (bo-eval-world-pending-upgrades w)
                           1)
          1
          0)]
     [(train)
      (if (eq? (bo-step-count-basis step) 'produced-or-retire)
-         (ht-int (bo-eval-world-produced-units world) sym 0)
-         (count-equivalent-units (bo-eval-world-live-units world) sym))]
+         (ht-int (bo-eval-world-produced-units w) sym 0)
+         (count-equivalent-units (bo-eval-world-live-units w) sym))]
     [else 0]))
 
 ;; Trigger check that also allows reserving a step whose ONLY unmet trigger is a
@@ -1090,6 +1147,13 @@
                      (or (bo-scout-signals-enemy-1base-double-gas? scouts)
                          (>= est-eg-grad 2)) ; physics: 1-base 2-Refinery tech opening
                      (> (+ (ebldg-grad 'factory) (ebldg-grad 'starport)) 0))
+                (and (>= sec 145.0) ; pro-data: >= 2:25 enemy fast-expand or multi-Rax Marine flood pivots to Home Bunker + Factory
+                     (or (and (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases (fast expand)
+                              (or (>= (eunit-grad 'marine) 6) ; pro-data: >= 6 Marines holding 2 bases
+                                  (> (ebldg-grad 'bunker) 0)
+                                  (>= sec 175.0))) ; pro-data: >= 2:55 confirmed 2-base opponent pivots to Factory + Natural CC
+                         (>= (ebldg-grad 'barracks) 3) ; pro-data: >= 3 enemy Barracks pure-Marine flood
+                         (>= (eunit-grad 'marine) 8))) ; pro-data: >= 8 enemy Marines shuts down proxy Reaper harass
                 (and (>= sec 190.0) ; pro-data: >= 3:10 (190s) zero-kill Reaper proxy shut down by Bunker/Hellion/Factory
                      (<= ew-killed-grad 0)
                      (> (+ (ebldg-grad 'bunker) (ebldg-grad 'factory) (ebldg-grad 'starport)
@@ -1473,6 +1537,8 @@
                       (or (>= e-marauder-bo 2)
                           (and (>= rush-post-bo 0.70) ; governor-param: >= 0.70 1-base ground rush posterior triggers front Bunker
                                (or (< e-reaper-bo 2) (> e-marauder-bo 0)))))
+                 (and (memq eff-branch-reason '(cheese-deflected-followup cheese-fallback-followup cheese-rush-defend))
+                      (or (>= e-rax-bo 3) (>= (bo-ecnt 'marine) 6))) ; pro-data: post-proxy Home Bunker vs >= 3-Rax / >= 6-Marine flood
                  (and real-home-threat? (>= e-marauder-bo 2)))) ; pro-data: >= 2 Marauders attacking home warrants Bunker
     (define bnode (lookup-sc2-tech-node 'bunker))
     (when bnode
@@ -1486,6 +1552,42 @@
                         'worker (tech-node-slot-duration-sec bnode) 1 b-xy 'rush-front-bunker))
       (unless (ledger-try-commit! ledger breq)
         (ledger-reserve! ledger (struct-copy ledger-request breq [tier 'T1-core])))))
+  (when (and (eq? race 'Zerg)
+             (<= frame 7392) ; pro-data: <= 5:30 1-base Zerg rush-defense Queen + Spine hold window
+             (eq? eff-forced-posture 'defend-rush)
+             (not (bo-scout-signals-enemy-worker-rush? scouts))
+             (<= (bo-eval-world-total-bases (world-with-ledger-commits world ledger)) 1) ; physics: 1-base hold
+             (>= (count-equivalent-structures (bo-eval-world-ready-buildings world) 'spawning-pool) 1)
+             (or real-home-threat?
+                 (bo-scout-signals-enemy-cannon-rush? scouts)
+                 (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+                 (bo-scout-signals-enemy-early-pool? scouts)
+                 (and (<= est-eb 1) ; physics: <= 1 enemy base rules out passive 2-base macro defender
+                      (or (bo-scout-signals-enemy-1base-allin? scouts)
+                          (eq? (bo-front-result-forced-posture raw-front) 'defend-rush)))))
+    (define w-zdef (world-with-ledger-commits world ledger))
+    (when (and (= (count-equivalent-units (bo-eval-world-live-units w-zdef) 'queen) 0)
+               (> (ledger-open-slot-count ledger 'townhall-any) 0))
+      (define qnode (lookup-sc2-tech-node 'queen))
+      (when qnode
+        (ledger-try-commit!
+         ledger
+         (ledger-request 'queen 'bo 'T0-survival 'train
+                         (sc2-tech-node-min-cost qnode) (sc2-tech-node-gas-cost qnode)
+                         (sc2-tech-node-supply-cost qnode) 'townhall-any
+                         (tech-node-slot-duration-sec qnode) 1 #f 'rush-1base-queen))))
+    (when (= (count-equivalent-structures (bo-eval-world-total-buildings w-zdef) 'spine-crawler) 0)
+      (define spnode (lookup-sc2-tech-node 'spine-crawler))
+      (when spnode
+        (define sp-anchors (macro-step-input-anchors-xy input))
+        (define sp-xy (and (hash? sp-anchors) (hash-ref sp-anchors 'main #f)))
+        (hash-set! directives-ht 'spine-crawler (bo-directives #f 0 #f 'main #f #t))
+        (define spreq
+          (ledger-request 'spine-crawler 'bo 'T0-survival 'build
+                          (sc2-tech-node-min-cost spnode) (sc2-tech-node-gas-cost spnode) 0
+                          'worker (tech-node-slot-duration-sec spnode) 1 sp-xy 'rush-1base-spine))
+        (unless (ledger-try-commit! ledger spreq)
+          (ledger-reserve! ledger (struct-copy ledger-request spreq [tier 'T1-core]))))))
 
   ;; 3. Execute / reserve frontier steps when opening is still active
   (unless eff-handoff?
@@ -1533,9 +1635,13 @@
           [(Terran)  '(supply-depot barracks orbital-command)]
           [else      '(spawning-pool)]))
       (for ([csym (in-list core-seq)])
-        (unless (tech-satisfied? csym rdy tot units r-upgs p-upgs 1)
+        (define w-core (world-with-ledger-commits world ledger))
+        (define tot-core (bo-eval-world-total-buildings w-core))
+        (define units-core (bo-eval-world-live-units w-core))
+        (define p-upgs-core (bo-eval-world-pending-upgrades w-core))
+        (unless (tech-satisfied? csym rdy tot-core units-core r-upgs p-upgs-core 1)
           (define-values (c-act _cmiss)
-            (resolve-prereq-chain csym rdy tot units r-upgs p-upgs))
+            (resolve-prereq-chain csym rdy tot-core units-core r-upgs p-upgs-core))
           (when c-act
             (define cnode (lookup-sc2-tech-node c-act))
             (when cnode
@@ -1564,9 +1670,10 @@
     ;; non-rush opening and ALL prior `'worker` building steps before the natural `'expand` step are
     ;; already started (e.g. PvP `[22 expand]` sitting behind `[@cyber stalker]` + `[@cyber warpgate]`
     ;; while `cybernetics-core` is completing), surface that ready `'expand` step onto `exec-steps`.
+    (define w-pre-exec (world-with-ledger-commits world ledger))
     (define base-frontier (bo-front-result-frontier-steps front))
     (define disjoint-nat-expand-step
-      (and (= (bo-eval-world-total-bases world) 1)
+      (and (= (bo-eval-world-total-bases w-pre-exec) 1)
            (not cheese-followup-active?)
            (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
            (not eff-forced-posture)
@@ -1580,11 +1687,11 @@
                [else
                 (define s (car rem))
                 (cond
-                  [(bo-step-satisfied? s world #f #f)
+                  [(bo-step-satisfied? s w-pre-exec #f #f)
                    (scan-nat (cdr rem) prior-worker-pending?)]
                   [(eq? (bo-step-kind s) 'expand)
-                   (and (bo-step-trigger-ready? s world)
-                        (bo-step-prereqs-ready? s world)
+                   (and (bo-step-trigger-ready? s w-pre-exec)
+                        (bo-step-prereqs-ready? s w-pre-exec)
                         s)]
                   [(eq? (bo-step-producer-slot s) 'worker)
                    #f]
@@ -1665,6 +1772,11 @@
                                 stimpack combat-shield concussive-shells siege-tank refinery
                                 supply-depot pylon overlord))))))
 
+        (define w-step (world-with-ledger-commits world ledger))
+        (define tot-step (bo-eval-world-total-buildings w-step))
+        (define units-step (bo-eval-world-live-units w-step))
+        (define p-upgs-step (bo-eval-world-pending-upgrades w-step))
+
         (cond
           [retire-late-reaper?
            ;; Mark retired in monotonic produced table; if last frontier step, hand off immediately
@@ -1674,11 +1786,13 @@
                (set-macro-engine-state-bo-handoff-active?! st #t)
                (loop-steps (cdr steps) blocked-slots))]
 
-          [(or skip-greedy-under-rush? skip-expand-before-core-prereqs?)
+          [(or skip-greedy-under-rush?
+               skip-expand-before-core-prereqs?
+               (bo-step-satisfied? step w-step))
            (when (pair? (cdr steps))
              (loop-steps (cdr steps) blocked-slots))]
 
-          [(not (step-ready-for-commit-or-reserve? step world))
+          [(not (step-ready-for-commit-or-reserve? step w-step))
            (unless (and par? (eq? (bo-step-producer-slot step) 'worker))
              (hash-set! blocked-slots (bo-step-producer-slot step) #t))
            (when (and (pair? (cdr steps))
@@ -1689,7 +1803,7 @@
 
           [else
            (define-values (act-sym missing-chain)
-             (resolve-prereq-chain raw-sym rdy tot units r-upgs p-upgs))
+             (resolve-prereq-chain raw-sym rdy tot-step units-step r-upgs p-upgs-step))
            (when (and act-sym (not (eq? act-sym raw-sym)))
              (set! repaired-rev (cons act-sym repaired-rev)))
 
@@ -1739,9 +1853,9 @@
                                       [(barracks) 'barracks-reactor]
                                       [(factory)  'factory-reactor]
                                       [else       'starport-reactor])]
-                         [tot-pfac  (count-equivalent-structures tot addon-parent-sym)]
-                         [tot-padd  (+ (count-equivalent-structures tot tl-sym)
-                                       (count-equivalent-structures tot rc-sym))])
+                         [tot-pfac  (count-equivalent-structures tot-step addon-parent-sym)]
+                         [tot-padd  (+ (count-equivalent-structures tot-step tl-sym)
+                                       (count-equivalent-structures tot-step rc-sym))])
                     (and (> tot-pfac 0)
                          (<= (ledger-open-slot-count ledger bare-slot) 0)
                          (<= tot-pfac tot-padd)))))
@@ -1773,7 +1887,7 @@
              [else
               (define raw-placement (bo-step-directives-placement dirs))
               (define-values (proxy-pow-status resolved-proxy-xy)
-                (resolve-protoss-proxy-power-status race eff-sym raw-placement anchors fp sec rdy tot next-pb))
+                (resolve-protoss-proxy-power-status race eff-sym raw-placement anchors fp sec rdy tot-step next-pb))
               (define eff-dirs
                 (if (eq? proxy-pow-status 'fallback-home)
                     (struct-copy bo-directives dirs [placement 'auto])
@@ -1781,7 +1895,7 @@
               (hash-set! directives-ht eff-sym eff-dirs)
               (define have
                 (if (and (not addon-parent-repair?) (eq? eff-sym raw-sym))
-                    (step-current-have step world)
+                    (step-current-have step w-step)
                     0))
               (define need-cnt (if addon-parent-repair? 1 (max 1 (- (bo-step-target-count step) have))))
               (define kind (tech-node-action-kind node))
@@ -1830,7 +1944,7 @@
               (define committed
                 (and (not slot-already-blocked?)
                      (not (eq? proxy-pow-status 'wait-warping))
-                     (bo-step-trigger-ready? step world)
+                     (bo-step-trigger-ready? step w-step)
                      (ledger-try-commit! ledger req)))
               ;; G*=0 gas-deadlock guard: never reserve mineral/gas escrow for a step needing
               ;; more vespene than `avail-gas` when 0 gas harvesters are active!

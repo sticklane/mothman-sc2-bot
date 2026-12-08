@@ -16,10 +16,11 @@
    [@rax reaper 2]
    [18  supply-depot]
    [19  orbital-command]
-   [21  reaper 6]
-   [24  factory]
-   [26  supply-depot]
-   [@fac hellion 3])
+   [20  reaper 3]
+   [21  factory]
+   [22  bunker]
+   [23  supply-depot]
+   [@fac hellion 2])
 
   #:energy
   (#:mule-policy immediate #:scan-reserve-sec 260.0)
@@ -29,16 +30,18 @@
    [(enemy-cannon-rush?)      -> TvX-ANTI-PROXY-BUNKER-TANK]
    [(enemy-1base-double-gas?) -> TvT-DOUBLE-GAS-111-RAVEN-TANK]
    [(or (enemy-rush-detected?)
-        (and (time>= 135.0) (not (natural-safe?)))) ; pro-data: >= 2:15 proxy Marauder/home breach defense
-    -> (abort-to-handoff #:posture defend-rush)])
+        (and (time>= 120.0) (not (natural-safe?)))) ; pro-data: >= 2:00 proxy Marauder/home breach defense
+    -> (abort-to-handoff #:posture defend-rush)]
+   [(and (started? factory) (started? bunker) (time>= 185.0)) ; pro-data: ~185s Home Bunker + Factory transition into 1-1-1 Tank/CC
+    -> TvT-DOUBLE-GAS-111-RAVEN-TANK])
 
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 19
-   #:release-at 390.0
+   #:release-at 210.0
    #:max-bases 1
-   #:comp ([reaper 0.45] [hellion 0.25] [cyclone 0.15] [marine 0.15])
-   #:tech-chain (factory factory-techlab starport engineering-bay)
+   #:comp ([siege-tank 0.30] [hellion 0.30] [marine 0.25] [reaper 0.15])
+   #:tech-chain (factory factory-techlab starport barracks-techlab engineering-bay)
    #:upgrades (terran-infantry-weapons-1 terran-infantry-armor-1))
 
   #:cheese

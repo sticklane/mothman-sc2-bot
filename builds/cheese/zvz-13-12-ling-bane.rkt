@@ -15,7 +15,7 @@
    [@pool zergling 6]
    [16  baneling-nest]
    [16  zergling 14]
-   [18  expand]
+   [18  expand      #:when (natural-safe?)]
    [@baneling-nest baneling 4])
 
   #:energy
@@ -23,10 +23,11 @@
 
   #:branches
   ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
-   [(enemy-cannon-rush?) -> (abort-to-handoff #:posture defend-rush)]
-   [(and (time>= 120.0) (not (natural-safe?))) ; pro-data: >= 2:00 home breach aborts rush commit
-    -> (abort-to-handoff #:posture defend-rush)]
-   [(and (time>= 165.0) (enemy-rush-detected?)) ; pro-data: >= 2:45 2-Gate/1-base hold exits to Roach defense
+   [(or (enemy-cannon-rush?)
+        (enemy-proxy-or-missing-prod?)
+        (not (natural-safe?))
+        (and (or (started? baneling-nest) (time>= 115.0)) ; pro-data: post-Nest / >= 1:55 scouted 2-Gate/1-base rush aborts expand into 1-base hold
+             (enemy-rush-detected?)))
     -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
@@ -35,7 +36,7 @@
    #:release-at 390.0
    #:max-bases 2
    #:comp ([baneling 0.35] [zergling 0.35] [roach 0.30])
-   #:tech-chain (roach-warren evolution-chamber lair)
+   #:tech-chain (spine-crawler baneling-nest roach-warren evolution-chamber lair)
    #:upgrades (glial-reconstitution))
 
   #:cheese
@@ -45,7 +46,7 @@
    #:proxy-dispatch-sec 0.0
    #:proxy-workers 0
    #:proxy-buildings ()
-   #:hit-trigger (#:min-combat-supply 10 #:min-sec 150.0 #:unit baneling #:upgrade metabolic-boost)
+   #:hit-trigger (#:min-combat-supply 10 #:min-sec 168.0 #:unit baneling #:upgrade metabolic-boost)
    #:pull-workers 0
    #:fallback-sec 390.0
    #:followup ZvZ-16-HATCH-BANE-ROACH))

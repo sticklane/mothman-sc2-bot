@@ -61,6 +61,8 @@
 (define INFRA-RUSH-DEFENSE-2ND-MIN   150)   ; physics: 150M exact cost of defensive Barracks/Gateway
 (define INFRA-BACKBONE-RESERVE-SEC   15.0)  ; governor-param: <= 15.0s save horizon for missing Gate/Rax backbone
 (define INFRA-MECH-AIR-HEAVY-SHARE   0.45)  ; governor-param: >= 0.45 Fac+Starport or Robo+Stargate share shifts infra curve
+(define INFRA-PRIM-PROD-BW-CAP       (quotient (* 7 SC2-MAX-SUPPLY) 100)) ; physics: 14 primary Rax/Gate remaxes 140 combat supply within 200-cap bandwidth
+(define INFRA-MAXOUT-AMORT-HAVE-FLOOR (quotient SC2-MAX-SUPPLY 20))       ; physics: >= 10 active Rax/Gate at >= 192/200 supply needs zero bank-amort inflation
 
 (define (ht-int ht k [d 0])
   (if (hash? ht)
@@ -280,6 +282,40 @@
   (if (enemy-capital-or-heavy-air-input? input)
       (max obs-share (owm-signals-capital-air-share sig))
       obs-share))
+
+(define (protoss-pure-ground-post-sg-opener? input owm sum units)
+  (define fp-i (macro-step-input-perception input))
+  (define cal-u (owm-calibrated-unit-counts owm))
+  (define kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define kn-b (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define prod-u (macro-step-input-produced-unit-counts input))
+  (define (en-u-cnt s)
+    (max (ht-fl cal-u s 0.0) (ht-fl kn-u s 0.0)
+         (if (frame-perception? fp-i) (exact->inexact (fp-enemy-count fp-i s)) 0.0)))
+  (define (en-b-cnt s)
+    (+ (ht-int kn-b s 0) (if (frame-perception? fp-i) (fp-enemy-count fp-i s) 0)))
+  (define sg-trained-cnt
+    (for/sum ([su (in-list '(oracle phoenix void-ray tempest carrier))])
+      (max (count-equivalent-units units su)
+           (if (hash? prod-u) (count-equivalent-units prod-u su) 0))))
+  (define en-air-cnt
+    (for/fold ([ac 0.0]) ([s (in-list '(mutalisk corruptor brood-lord viper banshee viking viking-fighter
+                                        liberator liberator-ag battlecruiser raven phoenix void-ray
+                                        oracle carrier tempest mothership))])
+      (+ ac (en-u-cnt s))))
+  (define en-gnd-cnt
+    (+ (for/fold ([gc 0.0]) ([s (in-list '(roach ravager hydralisk zergling baneling queen
+                                           marine marauder siege-tank siege-tank-sieged hellion hellbat
+                                           zealot stalker adept sentry immortal))])
+         (+ gc (en-u-cnt s)))
+       (exact->inexact (+ (en-b-cnt 'roach-warren) (en-b-cnt 'hydralisk-den) (en-b-cnt 'barracks)))))
+  (and (>= sg-trained-cnt 1)
+       (<= en-air-cnt 0.05)
+       (> en-gnd-cnt 0.0)
+       (<= (+ (en-u-cnt 'lurker) (en-u-cnt 'lurker-burrowed) (en-u-cnt 'colossus)) 0.05)
+       (= (+ (en-b-cnt 'lurker-den) (en-b-cnt 'lurker-den-mp)
+             (en-b-cnt 'fleet-beacon) (en-b-cnt 'greater-spire) (en-b-cnt 'fusion-core))
+          0)))
 
 (define (protoss-proxy-gw-discount-from-pts fp nexus-pts tot-gw)
   (define spatial-gws
@@ -1086,6 +1122,12 @@
          (if (and (eq? race 'Protoss) (= r-bases 3))
              7 ; pro-data: 3-base Protoss scales to >= 6..7 total production structures (>= 5 WarpGates + Robo/SG)
              (* 2 (min r-bases 3)))) ; pro-data: >= 2 * min(r_bases, 3) total combat facilities
+       (define eff-prim-tot
+         (max 0 (- (count-equivalent-structures tot prim-sym)
+                   (if (eq? prim-sym 'gateway) proxy-gw-discount 0))))
+       (define maxout-prim-amort-zero?
+         (and (>= (macro-step-input-supply-used input) (- SC2-MAX-SUPPLY 8)) ; sc2-constant: >= 192/200 near-maxout cap
+              (>= eff-prim-tot INFRA-MAXOUT-AMORT-HAVE-FLOOR)))
        (define prim-backbone-floor
          (if (and (>= r-bases 2)
                   (or (>= workers 28) (>= avail-m 400.0))) ; pro-data: >= 2 bases & >= 28w enforces Gate/Rax backbone
@@ -1107,15 +1149,15 @@
                 (let ([bb (max (- total-backbone-floor other-combat-facs)
                                3
                                (+ 1 (* 2 (sub1 r-bases))))] ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
-                      [amort (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0)))]) ; physics: +1 Rax/Gate per 350M > 600M
-                  (+ amort
-                     (if (and (>= r-bases 5) (>= workers 54)) ; pro-data: >= 5 bases lifts empirical cap to linear base scaling
-                         (max pro-prim-cap bb)
-                         (min pro-prim-cap bb))))])
+                      [amort (if maxout-prim-amort-zero?
+                                 0
+                                 (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0))))]) ; physics: +1 Rax/Gate per 350M > 600M
+                  (min INFRA-PRIM-PROD-BW-CAP
+                       (+ amort
+                          (if (and (>= r-bases 5) (>= workers 54)) ; pro-data: >= 5 bases lifts empirical cap to linear base scaling
+                              (max pro-prim-cap bb)
+                              (min pro-prim-cap bb)))))])
              0))
-       (define eff-prim-tot
-         (max 0 (- (count-equivalent-structures tot prim-sym)
-                   (if (eq? prim-sym 'gateway) proxy-gw-discount 0))))
        (define prim-backbone-deficit?
          (or (and (eq? prim-sym 'gateway) (> proxy-gw-discount 0) (< eff-prim-tot 2))
              (< eff-prim-tot prim-backbone-floor)))
@@ -1235,16 +1277,34 @@
            (define fd-pair (hash-ref family-drains f (cons 4.5 0.0)))
            (define m-single (car fd-pair))
            (define g-single (cdr fd-pair))
+           (define gw-proxy-disc (if (eq? f 'gateway) proxy-gw-discount 0))
+           (define same-step-fac
+             (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                          #:when (eq? (ledger-request-id r) f))
+                  (ledger-request-count r))
+                (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
+                          #:when (eq? (ledger-request-id (ledger-reservation-req rv)) f))
+                  (ledger-request-count (ledger-reservation-req rv)))))
+           (define have-tot (+ (max 0 (- (count-equivalent-structures tot f) gw-proxy-disc)) same-step-fac))
+           (define maxout-prim-have10?
+             (and (memq f '(barracks gateway))
+                  (>= (macro-step-input-supply-used input) (- SC2-MAX-SUPPLY 8)) ; sc2-constant: >= 192/200 cap
+                  (>= have-tot INFRA-MAXOUT-AMORT-HAVE-FLOOR)))
            (define bank-amort-prim-facs
-             (if (and (memq f '(barracks gateway)) allow-prim-float-redirect?)
-                 (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0))) ; physics: +1 Rax/Gate per 350M bank above 600M
+             (if (and (memq f '(barracks gateway))
+                      allow-prim-float-redirect?
+                      (not maxout-prim-have10?))
+                 (min (max 0 (- INFRA-PRIM-PROD-BW-CAP have-tot))
+                      (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0)))) ; physics: +1 Rax/Gate per 350M > 600M within 200-cap bandwidth
                  0))
            (define mineral-flow-cap
              (+ (inexact->exact
                  (ceiling (/ (* INFRA-THROUGHPUT-HEADROOM phi (max 0.0 (- r-m m-worker-sec))) m-single)))
-                (max bank-amort-prim-facs
-                     (inexact->exact
-                      (floor (/ (* phi bank-flush-sec) m-single))))))
+                (if maxout-prim-have10?
+                    0
+                    (max bank-amort-prim-facs
+                         (inexact->exact
+                          (floor (/ (* phi bank-flush-sec) m-single)))))))
            ;; Vespene Stoichiometry Ceiling (`VespeneFlowCap_f`): applies to Vespene-dependent tech
            ;; facilities (`factory`, `starport`, `robotics-facility`, `stargate` when `g-single >= 0.85 G/s`).
            ;; Mineral bank flush NEVER inflates `g-combat-avail` (`#5175427` 9-Starport & `#5175397` 4-Robo fix!).
@@ -1273,13 +1333,19 @@
                         (not gas-starved-min-surplus?)) ; physics: cap Barracks at <= 3..4 when capital air or Mech/Air dominates
                    (max 3 (min 4 prim-backbone-floor))] ; pro-data: cap Barracks at <= 3..4 when >= 75% Vespene-fed Fac+Starport or vs capital air
                   [else
-                   (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs)])]
+                   (if maxout-prim-have10?
+                       have-tot
+                       (min INFRA-PRIM-PROD-BW-CAP
+                            (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs)))])]
                [(eq? f 'gateway)
-                (if (and protoss-tech-heavy? (< avail-m 1100.0) (not surge-bank-flush?))
-                    (if (>= r-bases 3)
-                        (max (* 3 r-bases) (+ prim-backbone-floor 2)) ; pro-data: >= 3-base Protoss scales Gateways to 3 * r_bases (8..10+ WarpGates)
-                        (max 6 (+ prim-backbone-floor 2))) ; pro-data: bounded 2-base Warp-Gate count when Air/Robo heavy
-                    (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs))]
+                (if maxout-prim-have10?
+                    have-tot
+                    (min INFRA-PRIM-PROD-BW-CAP
+                         (if (and protoss-tech-heavy? (< avail-m 1100.0) (not surge-bank-flush?))
+                             (if (>= r-bases 3)
+                                 (max (* 3 r-bases) (+ prim-backbone-floor 2)) ; pro-data: >= 3-base Protoss scales Gateways to 3 * r_bases (8..10+ WarpGates)
+                                 (max 6 (+ prim-backbone-floor 2))) ; pro-data: bounded 2-base Warp-Gate count when Air/Robo heavy
+                             (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs))))]
                [(and (eq? f 'starport) (or terran-mech-air-heavy? (>= comp-f-share 0.35)))
                 (min 6 (+ r-bases 2))] ; pro-data: up to 5 Starports on 3b, 6 Starports on 4+b vs FastBC/Skytoss
                [(and (eq? f 'factory) (or terran-mech-air-heavy? (>= comp-f-share 0.30)))
@@ -1349,7 +1415,6 @@
                        [(and (>= comp-f-share 0.18) (>= r-bases 3) (>= workers 44)) 2] ; pro-data: 2 Robos on 3+ bases
                        [else 0])]
                     [else 0])))
-           (define gw-proxy-disc (if (eq? f 'gateway) proxy-gw-discount 0))
            (define f-min
              (cond
                [(memq f '(barracks gateway))
@@ -1360,16 +1425,10 @@
                        [else 0]))]
                [else (min tech-fac-floor vespene-flow-cap)]))
            (define max-prim-cap
-             (+ (* 4 r-bases) bank-amort-prim-facs 8)) ; physics: continuous base+bank facility bound without static 8-Rax cap
+             (if (memq f '(barracks gateway))
+                 (min INFRA-PRIM-PROD-BW-CAP (+ (* 4 r-bases) bank-amort-prim-facs 8))
+                 (+ (* 4 r-bases) bank-amort-prim-facs 8))) ; physics: continuous base+bank facility bound within 200-cap bandwidth
            (define n-star (clamp-int raw-n f-min (min max-prim-cap f-max vespene-flow-cap)))
-           (define same-step-fac
-             (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
-                          #:when (eq? (ledger-request-id r) f))
-                  (ledger-request-count r))
-                (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
-                          #:when (eq? (ledger-request-id (ledger-reservation-req rv)) f))
-                  (ledger-request-count (ledger-reservation-req rv)))))
-           (define have-tot (+ (max 0 (- (count-equivalent-structures tot f) gw-proxy-disc)) same-step-fac))
            (define have-rdy (max 0 (- (count-equivalent-structures rdy f) gw-proxy-disc)))
            (define pend (max 0 (- have-tot have-rdy)))
            (define max-pend
@@ -1381,6 +1440,9 @@
                       (< pend max-pend)
                       (tech-prereqs-ready? f rdy units r-upgs))
              (define fnode (lookup-sc2-tech-node f))
+             (define skip-pure-gnd-sg-hold?
+               (and (eq? f 'gateway)
+                    (protoss-pure-ground-post-sg-opener? input owm sum units)))
              ;; Preserve >= 150G gas liquidity on 2 bases (`econ-14`), relaxing to 0..50G when scaling
              ;; demanded >= 3-base Starport/Factory/Stargate/Robo tech floors (`< f-min`)!
              (define gas-cost (sc2-tech-node-gas-cost fnode))
@@ -1388,7 +1450,7 @@
                (> (+ (ledger-open-slot-count ledger 'factory-techlab)
                      (ledger-open-slot-count ledger 'starport-techlab)
                      (ledger-open-slot-count ledger 'robotics-facility)
-                     (ledger-open-slot-count ledger 'stargate))
+                     (if skip-pure-gnd-sg-hold? 0 (ledger-open-slot-count ledger 'stargate)))
                   0))
              (define req-gas-buf
                (cond
@@ -1409,6 +1471,7 @@
              (define open-sg-cap-hm
                (if (and (eq? f 'gateway)
                         (= gw-proxy-disc 0)
+                        (not skip-pure-gnd-sg-hold?)
                         protoss-tech-heavy?
                         (> (ledger-open-slot-count ledger 'stargate) 0)
                         (>= (resource-ledger-avail-gas ledger) 150)) ; physics: >= 150G ready for Tempest/VoidRay on open Stargate

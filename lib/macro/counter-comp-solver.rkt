@@ -324,6 +324,15 @@
          (define enemy-bio-ground-seen?
            (or (>= (ht-int bldgs 'barracks) 3) ; pro-data: >= 3 Barracks marks Bio/Bio-Tank core
                (>= (+ (ht-fl merged 'marine 0.0) (* 2.0 (ht-fl merged 'marauder 0.0))) 8.0))) ; physics: >= 8 supply observed Bio
+         (define enemy-bio-gas-backed?
+           (or (>= enemy-gases 2) ; physics: >= 2 Refineries required to fund Marauder + Siege Tank Vespene drain
+               (>= unacc-g 100.0) ; physics: >= 100 unaccounted gas confirms Vespene-funded tech/Marauder/Tank clade
+               (> (ht-int bldgs 'factory-techlab) 0)))
+         (define enemy-pure-marine-flood-seen?
+           (and (not enemy-bio-gas-backed?)
+                (< (ht-fl merged 'reaper 0.0) 2.0) ; physics: >= 2 Reapers marks Vespene Reaper harass, not pure Marine flood
+                (or (>= (ht-fl merged 'marine 0.0) 8.0) ; physics: >= 8 observed Marines confirms Marine-flood output
+                    (>= (ht-int bldgs 'barracks) 5)))) ; pro-data: >= 5 Barracks on 0..1 Refinery confirms mineral-only Marine flood
          (cond
            [(> (ht-int bldgs 'fusion-core) 0)
             '((battlecruiser . 700.0) (battlecruiser . 700.0) (viking . 225.0))]
@@ -332,7 +341,9 @@
                      (>= (ht-int bldgs 'starport-techlab) 2))) ; pro-data: 2 Starports in 3+ Rax Bio is Medivac/Viking unless >=2 TechLabs
             '((battlecruiser . 700.0) (banshee . 250.0) (viking . 225.0))]
            [enemy-bio-ground-seen?
-            '((marine . 50.0) (marauder . 125.0) (siege-tank-sieged . 275.0) (medivac . 200.0))]
+            (if enemy-pure-marine-flood-seen?
+                '((marine . 50.0)) ; physics: 0..1-Refinery confirmed Marine flood trains pure Light Marines
+                '((marine . 50.0) (marauder . 125.0) (siege-tank-sieged . 275.0) (medivac . 200.0)))]
            [(> (ht-int bldgs 'starport-techlab) 0)
             '((banshee . 250.0) (marine . 50.0))]
            [(> (ht-int bldgs 'factory-techlab) 0)
@@ -1619,19 +1630,42 @@
                        (>= r-bases-est 4)
                        (>= sc-workers 50) ; pro-data: >= 4 bases & >= 50 Drones with Hive transitions to T3 siegebreakers
                        (> (count-equivalent-structures rdy 'hive) 0)))))
+       (define n-sg-sc (count-equivalent-structures tot 'stargate))
+       (define enemy-gnd-aa-vs-1sg-void?
+         (let* ([fp-sc (macro-step-input-perception input)]
+                [owm-sc (macro-step-input-owm input)]
+                [sum-sc (resolve-owm-summary owm-sc)]
+                [eb-sc (if sum-sc (opponent-world-summary-known-bldg-counts sum-sc) (hasheq))]
+                [eb-has? (lambda (bs)
+                           (> (+ (ht-int eb-sc bs 0)
+                                 (if (frame-perception? fp-sc) (fp-enemy-count fp-sc bs) 0))
+                              0))])
+           (and (not (or (eb-has? 'lurker-den)
+                         (eb-has? 'lurker-den-mp)
+                         (eb-has? 'fleet-beacon)
+                         (eb-has? 'greater-spire)
+                         (eb-has? 'fusion-core)))
+                (or (> (+ (ht-fl enemy-dist 'hydralisk 0.0)
+                          (ht-fl enemy-dist 'marine 0.0)
+                          (ht-fl enemy-dist 'stalker 0.0))
+                       0.05)
+                    (eb-has? 'hydralisk-den)))))
        (define pvp-pure-gnd-void-suppress?
          (and (eq? race 'Protoss)
               (eq? u 'void-ray)
-              (= (count-equivalent-structures tot 'stargate) 0)
               (<= air-val 1e-6) ; physics: 0 enemy air units
+              (<= cap-air-val 1e-6)
               (<= (+ (ht-fl enemy-dist 'colossus 0.0)
                      (ht-fl enemy-dist 'lurker 0.0)
                      (ht-fl enemy-dist 'lurker-burrowed 0.0))
-                  0.05))) ; physics: 0 Colossus / 0 Lurker pure ground engagement
+                  0.05) ; physics: 0 Colossus / 0 Lurker pure ground engagement
+              (or (= n-sg-sc 0)
+                  (and (= n-sg-sc 1) enemy-gnd-aa-vs-1sg-void?))))
        (define role-mult
          (cond
            [(and (eq? u 'reaper) (> tot-e-val 250.0)) 0.20] ; pro-data: Reaper scout role past opening
-           [pvp-pure-gnd-void-suppress? 0.28] ; physics: avoid speculative Void Ray tech switch vs pure ground
+           [pvp-pure-gnd-void-suppress?
+            (if (= n-sg-sc 1) 0.05 0.28)] ; physics: suppress lone 1-Stargate Void Ray into Hydralisk/Marine/Stalker AA
            [(and (eq? race 'Zerg)
                  (eq? u 'mutalisk)
                  (enemy-anti-muta-saturation? enemy-dist bio-tank-confirmed-sc?))
@@ -1682,14 +1716,22 @@
          (if (not terran-bio-backbone-sc?)
              1.0
              (let ([rax-ex (clamp-fl (- (exact->inexact n-rax-sc) (* 2.0 (exact->inexact (max 1 n-fac-sc)))) 0.0 4.0)] ; physics: active multi-Barracks throughput lead
-                   [upg-ex (exact->inexact (max 0 (min 5 (- inf-upg-cnt-sc veh-upg-cnt-sc))))]) ; pro-data: researched Infantry upgrade lead over Vehicle track
+                   [upg-ex (exact->inexact (max 0 (min 5 (- inf-upg-cnt-sc veh-upg-cnt-sc))))] ; pro-data: researched Infantry upgrade lead over Vehicle track
+                   [pure-light-gnd-flood?
+                    (and (>= light-gnd-share-sc 0.65)
+                         (< (/ (max 0.0 (- ground-val light-gnd-val-sc)) (max 1.0 tot-e-val)) 0.20)
+                         (< e-reaper-sh 0.15))]) ; physics: >= 65% pure Light ground with < 20% Armored/non-Light ground
                (cond
                  [(memq u '(marine marauder ghost))
-                  (+ 1.0 (* 0.12 rax-ex) (* 0.09 upg-ex))] ; physics: active multi-Barracks + Infantry-upgrade infrastructure affinity
+                  (if (and (eq? u 'marauder) pure-light-gnd-flood?)
+                      0.55 ; physics: un-bonused single-target Marauder yields gas to Hellbat/Mine/Tank vs pure Light flood
+                      (+ 1.0 (* 0.12 rax-ex) (* 0.09 upg-ex)))] ; physics: active multi-Barracks + Infantry-upgrade infrastructure affinity
                  [(and (memq u '(hellbat hellion thor cyclone))
                        (<= n-fac-sc 1) ; physics: 1 un-upgraded Factory supports Tanks/Mines, not bulk Mech main army
                        (= veh-upg-cnt-sc 0)
-                       (or (not (eq? u 'hellbat)) (< zealot-val-share-sc 0.45)) ; physics: >= 45% enemy Zealot mass lifts 0.38x Hellbat damper
+                       (or (not (memq u '(hellbat hellion)))
+                           (and (< zealot-val-share-sc 0.45)
+                                (< light-gnd-share-sc 0.65))) ; physics: >= 65% Light ground or >= 45% Zealot lifts 0.38x flame damper
                        (or (not (eq? u 'thor)) (< cap-air-val-share 0.20)))
                   0.38] ; governor-param: prevent 1 un-upgraded Factory from evicting 3..8 Barracks Bio + Ghost
                  [else 1.0]))))
@@ -1708,14 +1750,15 @@
        (define fort-wall-mult
          (if (>= e-static-fort-cnt-sc 6.0) ; pro-data: >= 6 Cannons/Batteries/PFs/Bunkers/Spines demands long-range siegebreakers
              (case u
-               [(tempest)    2.45] ; physics: 10-14t Kinetic Overload outranges 7t Photon Cannons & Shield Battery walls
-               [(brood-lord) 2.15] ; physics: 10t Broodling volleys outrange ground static walls
-               [(disruptor)  1.65] ; physics: 13.5t 145-dmg Purification Nova bypasses Shield Battery heal rate
-               [(siege-tank) 1.45] ; physics: 13t Sieged Crucio artillery outranges 7t Cannons/Spines & 6t PFs
-               [(ravager)    1.40] ; physics: 9t Corrosive Bile snipes 7t Cannons/Batteries/Bunkers without return fire
-               [(liberator)  1.35] ; physics: 10t Defender Mode zones entrenched fortification lines
-               [(colossus)   1.28] ; physics: 9t Extended Thermal Lance outranges 7t static defense
-               [else         1.0])
+               [(tempest)       2.45] ; physics: 10-14t Kinetic Overload outranges 7t Photon Cannons & Shield Battery walls
+               [(brood-lord)    2.15] ; physics: 10t Broodling volleys outrange ground static walls
+               [(battlecruiser) (if (>= cap-air-val-share 0.25) 1.85 1.35)] ; physics: 550-HP 3-armor hull + Yamato & Tactical Jump breaks Cannon+Tempest fort walls
+               [(disruptor)     1.65] ; physics: 13.5t 145-dmg Purification Nova bypasses Shield Battery heal rate
+               [(siege-tank)    1.45] ; physics: 13t Sieged Crucio artillery outranges 7t Cannons/Spines & 6t PFs
+               [(ravager)       1.40] ; physics: 9t Corrosive Bile snipes 7t Cannons/Batteries/Bunkers without return fire
+               [(liberator)     1.35] ; physics: 10t Defender Mode zones entrenched fortification lines
+               [(colossus)      1.28] ; physics: 9t Extended Thermal Lance outranges 7t static defense
+               [else            1.0])
              1.0))
        (define protoss-overprod-clamp-mult
          (cond
@@ -4705,6 +4748,11 @@
              (and (>= r-bases 2)
                   (>= workers 44) ; pro-data: >= 44w 2-base pinned TvP economy unlocks GhostAcademy
                   (>= (resource-ledger-avail-gas ledger) 150))))) ; physics: >= 150G funds GhostAcademy + Ghost gas without starving Bio
+  (define (protoss-templar-gas-float-waiver? sym)
+    (and (eq? race 'Protoss)
+         (memq sym '(templar-archive high-templar archon))
+         (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G Vespene float dumps into Templar Archive -> Archon/HT
+         (>= (count-equivalent-structures (live-total-bldg-counts) 'gateway) 4))) ; pro-data: >= 4 Gateways active before 400G Templar unlock
   (define t2-min-workers 33) ; pro-data: >= 33w on >= 2 bases unlocks T2 tech chain without starving 3rd-base units
   (define (tech-stage-econ-ready? tsym)
     (cond
@@ -4763,6 +4811,7 @@
                 (and (>= r-bases 3) (>= workers 62))))] ; pro-data: >= 3 bases & >= 62w unlocks Capital tech
       [(memq tsym T3-MID-TECH-SYMS)
        (and (or (not (eq? race 'Protoss))
+                (protoss-templar-gas-float-waiver? tsym)
                 (>= (count-equivalent-structures (live-total-bldg-counts) 'gateway)
                     protoss-gw-backbone-floor)) ; pro-data: finish Gateway backbone before 1st/2nd Protoss T3 branch
             (or (and (or econ-lead-consolidating?
@@ -4771,6 +4820,9 @@
                      (= existing-mid-t3 0)
                      (>= r-bases 2)
                      (>= workers 36)) ; pro-data: >= 36w on 2+ bases unlocks 1st splash/equalizer tech on lead/bleed/Queens
+                (and (protoss-templar-gas-float-waiver? tsym)
+                     (>= r-bases 2)
+                     (>= workers 36)) ; pro-data: >= 400G float on >= 4 Gateways & >= 36w unlocks Templar Archive
                 (and (eq? tsym 'ghost-academy) tvp-ghost-emp-econ-ok?) ; pro-data: 3b or 2b+44w+150G unlocks GhostAcademy vs Chargelot/Archon/HT
                 (and (>= r-bases 3)
                      (>= workers (if (>= existing-mid-t3 1) 62 52)))))] ; pro-data: 1st T3 at 52w, 2nd T3 branch at 62w
@@ -4891,15 +4943,24 @@
                (or (not (eq? race 'Protoss))
                    req-aa?
                    (>= cloak-risk CC-DETECTOR-CLOAK-LO)
+                   (and (protoss-templar-gas-float-waiver? 'templar-archive)
+                        (memq 'templar-archive (bo-handoff-spec-tech-chain handoff)))
                    (>= (count-equivalent-structures (live-total-bldg-counts) 'gateway)
                        protoss-gw-backbone-floor)) ; pro-data: finish Gateway backbone before non-emergency Protoss handoff-tech-chain
                (or (>= r-bases 2) zerg-t15-pool-tech-override?))
       (define eff-tot-hc (live-total-bldg-counts))
+      (define templar-only-hc-waiver?
+        (and (eq? race 'Protoss)
+             (not req-aa?)
+             (< cloak-risk CC-DETECTOR-CLOAK-LO)
+             (< (count-equivalent-structures eff-tot-hc 'gateway) protoss-gw-backbone-floor)))
       (define GND-ONLY-TECH-CHAIN-SYMS
         '(baneling-nest lurker-den roach-warren evolution-chamber ultralisk-cavern robotics-bay dark-shrine))
       (define next-tech
         (findf (lambda (tsym)
-                 (and (not (tech-satisfied? tsym rdy eff-tot-hc units r-upgs p-upgs 1))
+                 (and (or (not templar-only-hc-waiver?)
+                          (memq tsym '(twilight-council templar-archive)))
+                      (not (tech-satisfied? tsym rdy eff-tot-hc units r-upgs p-upgs 1))
                       (not (and (eq? tsym 'starport-reactor)
                                 (or (not handoff-active?) ; physics: never attach StarportReactor via tech-chain pre-handoff
                                     (and (>= cloak-risk 0.40) ; governor-param: >= 0.40 cloak risk reserves lone Starport for Raven TechLab
@@ -4958,6 +5019,9 @@
           (and (eq? race 'Protoss)
                (or is-t3? (eq? u 'dark-templar))
                (not (and (memq u '(tempest carrier)) cap-air-committed?))
+               (not (and (memq u '(high-templar archon))
+                         (memq prereq-act-s '(twilight-council templar-archive))
+                         (protoss-templar-gas-float-waiver? 'templar-archive)))
                (< have-gw-ct protoss-gw-backbone-floor))) ; pro-data: finish Gateway backbone before 1st/2nd Protoss T3 branch
         (define hold-thor-armory-before-viking1?
           (and (eq? race 'Terran)
@@ -5016,6 +5080,9 @@
                                      (>= enemy-static-fort-cnt-main 6) ; pro-data: >= 6 static fortifications unlocks Tempest siege
                                      (>= r-bases 3)
                                      (>= workers 50)) ; pro-data: >= 50w on 3+ bases unlocks Stargate -> FleetBeacon Tempest
+                                (and (protoss-templar-gas-float-waiver? u)
+                                     (>= r-bases 2)
+                                     (>= workers 36)) ; pro-data: >= 400G float on >= 4 Gateways & >= 36w unlocks Templar Archive
                                 (and (>= r-bases 3)
                                      (>= workers (if (>= existing-mid-t3 1) 62 CC-T3-TECH-MIN-WORKERS))))))))) ; pro-data: 62w before 2nd T3 branch
         (when econ-allows?
@@ -5649,7 +5716,7 @@
                                                   #:suppressed-units suppressed-units)))
           (define starving-open-first-splash-slot?
             (or (and (> step5-core-hm 0)
-                     (not (memq up '(warp-gate-research stimpack combat-shield metabolic-boost)))
+                     (not (memq up '(warp-gate-research charge stimpack combat-shield metabolic-boost)))
                      (< (resource-ledger-avail-min ledger)
                         (+ step5-core-hm (sc2-tech-node-min-cost unode))))
                 (and (> ug-cost 0)
@@ -5667,6 +5734,9 @@
                                 (count-equivalent-units units 'archon))
                              0)
                           (not (eq? up 'psi-storm))
+                          (not (and (eq? up 'charge)
+                                    (or (>= (count-equivalent-units units 'zealot) 1)
+                                        (>= (ht-fl comp-mix 'zealot 0.0) CC-UPGRADE-MIN-COMP-SHARE)))) ; physics: active Zealots unlock Charge ahead of 0-HT reserve
                           (> (count-equivalent-structures rdy 'templar-archive) 0)
                           (> (ht-fl comp-mix 'archon 0.0) 0.08)
                           (< avail-g-now (+ ug-cost 150))) ; physics: 150G High Templar #1 reserve
@@ -6696,6 +6766,30 @@
     (funding-discount-weight (+ dt-f dt-sb) cur-tau))
   (define psi-storm-75-ready?
     (any-upg-progress>=? '(psi-storm) 0.75)) ; pro-data: >= 75% Storm progress (~20s left) unlocks solo HT warp-in
+  (define bc-node-step6 (lookup-sc2-tech-node 'battlecruiser))
+  (define bc-sup-cost-step6 (if bc-node-step6 (sc2-tech-node-supply-cost bc-node-step6) 6)) ; sc2-constant: LotV Battlecruiser supply cost
+  (define bc-raw-def-step6
+    (- (* (ht-fl comp-mix 'battlecruiser 0.0) s-army-target)
+       (* (exact->inexact bc-sup-cost-step6)
+          (exact->inexact (count-equivalent-units units 'battlecruiser)))))
+  (define reserve-bc-cap-supply?
+    (and (eq? race 'Terran)
+         (not (memq 'battlecruiser suppressed-units))
+         (> (count-equivalent-structures rdy 'fusion-core) 0)
+         (> (count-equivalent-structures rdy 'starport-techlab) 0)
+         (or (>= bc-raw-def-step6 (exact->inexact bc-sup-cost-step6))
+             (for/or ([cv (in-list candidate-vec-list)])
+               (and (eq? (vector-ref cv 0) 'battlecruiser)
+                    (>= (vector-ref cv 3) (exact->inexact bc-sup-cost-step6)))))))
+  (define (bc-filler-cap-rem-supply)
+    (let ([committed-sup
+           (for/sum ([rq (in-list (ledger-committed-requests ledger))])
+             (ledger-request-supply-cost rq))])
+      (max 0
+           (min (resource-ledger-avail-supply ledger)
+                (- (- SC2-MAX-SUPPLY bc-sup-cost-step6)
+                   (+ (inexact->exact (ceiling (macro-step-input-supply-used input)))
+                      committed-sup))))))
 
   (for ([v (in-list candidate-vec-list)])
     (define u (vector-ref v 0))
@@ -6754,16 +6848,30 @@
       (and (or flying-enemy-bldg? suspect-corner-float?)
            (<= enemy-tot-val 1e-6))) ; physics: 0 enemy combat units, only lifted structures remain
     (define raw-node-u (lookup-sc2-tech-node u))
-    (define rem-sup-for-u
+    (define bc-filler-capped-u?
+      (and reserve-bc-cap-supply?
+           raw-node-u
+           (> (sc2-tech-node-supply-cost raw-node-u) 0)
+           (<= (sc2-tech-node-supply-cost raw-node-u) 2) ; physics: 1..2-supply Reactor filler leaves 194..200 6-supply slot for Battlecruiser
+           (> (+ (count-equivalent-units units 'marine)
+                 (count-equivalent-units units 'viking-fighter)
+                 (count-equivalent-units units 'thor)
+                 (count-equivalent-units units 'battlecruiser))
+              0)))
+    (define base-rem-sup-for-u
       (if (exempt-from-ground-supply-cap? u)
           (resource-ledger-avail-supply ledger)
           (ground-cap-rem-supply)))
+    (define rem-sup-for-u
+      (if bc-filler-capped-u?
+          (min base-rem-sup-for-u (bc-filler-cap-rem-supply))
+          base-rem-sup-for-u))
     (define suppress-gnd-for-aa?
-      (or (and (> ground-supply-reserve-cnt 0)
+      (or (and (or (> ground-supply-reserve-cnt 0) bc-filler-capped-u?)
                raw-node-u
-               (not (exempt-from-ground-supply-cap? u))
+               (or bc-filler-capped-u? (not (exempt-from-ground-supply-cap? u)))
                (or (<= rem-sup-for-u 0)
-                   (< rem-sup-for-u (sc2-tech-node-supply-cost raw-node-u)))) ; physics: 190/200 or 192/200 ground cap
+                   (< rem-sup-for-u (sc2-tech-node-supply-cost raw-node-u)))) ; physics: 190/200, 192/200, or 194/200 capital headroom cap
           (and pure-lifted-cleanup?
                (not (if suspect-corner-float?
                         (mobile-air-hunter-unit? u)
@@ -7095,8 +7203,9 @@
                             (quotient (max 0 (- (resource-ledger-avail-gas ledger) hive-step6-gas-guard)) u-gas)
                             raw-batch)]
                  [aff-s (if (> u-sup 0) (quotient rem-sup-for-u u-sup) raw-batch)])
-             (if (and (> ground-supply-reserve-cnt 0)
-                      (or (not (exempt-from-ground-supply-cap? u)) (> hive-step6-gas-guard 0)))
+             (if (or bc-filler-capped-u?
+                     (and (> ground-supply-reserve-cnt 0)
+                          (or (not (exempt-from-ground-supply-cap? u)) (> hive-step6-gas-guard 0))))
                  (min raw-batch aff-m aff-g aff-s)
                  (if (> hive-step6-gas-guard 0)
                      (min raw-batch aff-m aff-g aff-s)
@@ -7121,7 +7230,8 @@
            (and (not committed-batch?)
                 (> batch 1)
                 (not (and (eq? u 'high-templar) ht-pre-storm-even-only?))
-                (or (exempt-from-ground-supply-cap? u) (>= rem-sup-for-u u-sup))
+                (or (and (not bc-filler-capped-u?) (exempt-from-ground-supply-cap? u))
+                    (>= rem-sup-for-u u-sup))
                 (ledger-try-commit!
                  ledger
                  (ledger-request u

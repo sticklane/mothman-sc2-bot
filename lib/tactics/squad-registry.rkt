@@ -991,22 +991,92 @@
     (define ee (vector-ref vec i))
     (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))))
 
+(define GAS-GEYSER-BLDG-SYMS
+  (hasheq 'extractor #t 'extractor-rich #t
+          'assimilator #t 'assimilator-rich #t
+          'refinery #t 'refinery-rich #t))
+
+(define CORE-TECH-OR-PROD-BLDG-SYMS
+  (hasheq 'hatchery #t 'lair #t 'hive #t
+          'command-center #t 'command-center-flying #t
+          'orbital-command #t 'orbital-command-flying #t 'planetary-fortress #t
+          'nexus #t 'spawning-pool #t 'gateway #t 'warp-gate #t
+          'barracks #t 'barracks-flying #t 'factory #t 'factory-flying #t
+          'starport #t 'starport-flying #t 'robotics-facility #t 'stargate #t
+          'cybernetics-core #t 'twilight-council #t 'roach-warren #t 'hydralisk-den #t
+          'baneling-nest #t 'spire #t 'greater-spire #t 'infestation-pit #t
+          'lurker-den #t 'lurker-den-mp #t 'ultralisk-cavern #t))
+
+(define (entry-is-fog-snapshot? ee)
+  (define u (fp-entry-unit ee))
+  (and (hash? u)
+       (or (eq? (hash-ref u 'snapshot? #f) #t)
+           (eqv? (hash-ref u 'display-type 1) 2)))) ; physics: 2 = DisplayType.Snapshot
+
+(define (fog-bldg-stall-key x y)
+  (cons (exact-round (fl/ x 2.0)) (exact-round (fl/ y 2.0)))) ; physics: 2.0t per-structure stall bucket
+
+(define (fog-bldg-stall-deprioritized? v-ht x y frame)
+  (and (hash? v-ht)
+       (let ([st-ht (hash-ref v-ht 'fog-bldg-stall-until-ht #f)])
+         (and (hash? st-ht)
+              (< frame (hash-ref st-ht (fog-bldg-stall-key x y) -9999))))))
+
+(define (snap-geyser-objective-inward gx gy center-cands [enemy-g #f])
+  (define best-c
+    (for/fold ([bc #f] [bd 20.0] #:result bc) ([pt (in-list center-cands)]) ; physics: <=20.0t base-to-geyser radius
+      (if (and (pair? pt) (real? (car pt)) (real? (cdr pt)))
+          (let* ([cx0 (to-fl (car pt) gx)] [cy0 (to-fl (cdr pt) gy)] [d (dist2d gx gy cx0 cy0)])
+            (if (and (fl>= d 1.5) (fl< d bd)) (values (cons cx0 cy0) d) (values bc bd)))
+          (values bc bd))))
+  (define fb-c
+    (or best-c
+        (and enemy-g
+             (let-values ([(sx sy cnt)
+                           (for/fold ([ax 0.0] [ay 0.0] [n 0])
+                                     ([ee (in-list (fp-grid-query-radius enemy-g gx gy 16.0))]) ; physics: 16.0t sibling structures
+                             (if (and (entry-is-real-enemy-bldg? ee)
+                                      (not (hash-ref GAS-GEYSER-BLDG-SYMS (fp-entry-sym ee) #f))
+                                      (fl>= (dist2d gx gy (fp-entry-x ee) (fp-entry-y ee)) 2.0))
+                                 (values (fl+ ax (fp-entry-x ee)) (fl+ ay (fp-entry-y ee)) (+ n 1))
+                                 (values ax ay n)))])
+               (and (> cnt 0) (cons (fl/ sx (exact->inexact cnt)) (fl/ sy (exact->inexact cnt))))))
+        (cons 98.0 98.0))) ; physics: arena interior fallback off outer cliff rim
+  (define dx (fl- (car fb-c) gx))
+  (define dy (fl- (cdr fb-c) gy))
+  (define d (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
+  (if (fl< d 1.5)
+      (cons gx gy)
+      (let ([pull (flmin (clamp-fl (fl* 0.45 d) 3.0 4.0) (flmax 0.0 (fl- d 1.0)))]) ; physics: 3.0..4.0t inward snap off 3x3 geyser
+        (cons (fl+ gx (fl* pull (fl/ dx d))) (fl+ gy (fl* pull (fl/ dy d)))))))
+
 (define (nearest-real-enemy-entry fp cx cy radius
                                   #:building-hunt-only? [bldg-hunt? #f]
-                                  #:ally-has-aa? [ally-has-aa? #t])
+                                  #:ally-has-aa? [ally-has-aa? #t]
+                                  #:visited-ht [v-ht #f]
+                                  #:frame [frame 0])
   (define cands (fp-grid-query-radius (frame-perception-enemy-all-grid fp) cx cy radius))
   (for/fold ([best #f] [bd 1e9] #:result best) ([ee (in-list cands)])
     (define sym (fp-entry-sym ee))
     (cond
       [(hash-ref ENDGAME-NOISE-SYMS sym #f) (values best bd)]
       [(and (not ally-has-aa?) (enemy-rec-flying? ee)) (values best bd)]
+      [(and v-ht
+            (entry-is-real-enemy-bldg? ee)
+            (entry-is-fog-snapshot? ee)
+            (fog-bldg-stall-deprioritized? v-ht (fp-entry-x ee) (fp-entry-y ee) frame))
+       (values best bd)]
       [(and bldg-hunt?
             (not (entry-is-real-enemy-bldg? ee))
             (memq sym '(scv probe drone drone-burrowed)))
        (values best bd)]
       [else
-       (define d (dist2d cx cy (fp-entry-x ee) (fp-entry-y ee)))
-       (if (fl< d bd) (values ee d) (values best bd))])))
+       (define raw-d (dist2d cx cy (fp-entry-x ee) (fp-entry-y ee)))
+       (define eff-d
+         (if (hash-ref GAS-GEYSER-BLDG-SYMS sym #f)
+             (fl+ raw-d 16.0) ; governor-param: rank TownHall/tech/prod ahead of cliff-rim gas geysers
+             raw-d))
+       (if (fl< eff-d bd) (values ee eff-d) (values best bd))])))
 
 (define ARMED-ENEMY-FORT-SYMS
   (hasheq 'photon-cannon #t 'shield-battery #t 'bunker #t 'planetary-fortress #t
@@ -1025,11 +1095,13 @@
                (unit-has-cargo? (fp-entry-unit ee))
                #t))))
 
-(define (resolve-armed-cluster-eval-xy fp cx cy near-e squad-has-aa?)
+(define (resolve-armed-cluster-eval-xy fp cx cy near-e squad-has-aa?
+                                       #:base-centers [base-centers '()])
   (define nx (fp-entry-x near-e))
   (define ny (fp-entry-y near-e))
+  (define eg (frame-perception-enemy-all-grid fp))
   (define raw-34
-    (fp-grid-query-radius (frame-perception-enemy-all-grid fp) nx ny 34.0)) ; physics: 34.0t backline siege/static-defense lookahead
+    (fp-grid-query-radius eg nx ny 34.0)) ; physics: 34.0t backline siege/static-defense lookahead
   (define armed-cands
     (filter (lambda (ee)
               (and (entry-is-armed-or-fortification? ee)
@@ -1040,7 +1112,10 @@
             raw-34))
   (cond
     [(null? armed-cands)
-     (values nx ny #f)]
+     (if (hash-ref GAS-GEYSER-BLDG-SYMS (fp-entry-sym near-e) #f)
+         (let ([pt (snap-geyser-objective-inward nx ny base-centers eg)])
+           (values (car pt) (cdr pt) #f))
+         (values nx ny #f))]
     [else
      (define seed-e
        (argmin (lambda (ee) (dist2d cx cy (fp-entry-x ee) (fp-entry-y ee))) armed-cands))
@@ -1154,7 +1229,12 @@
    (cons (fl+ x0 18.0) (fl- y1 18.0))
    (cons (fl- x1 18.0) (fl- y1 18.0))))
 
-(define (visible-enemy-ground-structure-exists? fp)
+(define FOG-BLDG-STALL-ROTATE-FRAMES 448) ; physics: 20.0s (448f) stalled fog-snapshot structure timeout
+(define FOG-BLDG-STALL-DEPRIO-FRAMES 672) ; physics: 30.0s (672f) deprioritization window after stall rotation
+(define FOG-SPOTTER-STALL-FRAMES 160)     ; physics: 7.14s (160f) blind high-ground stall triggers flying spotter
+(define FOG-SPOTTER-MAX-DIST-TILES 15.5)  ; physics: <15.5t low-ground stall below fog-snapshot structure
+
+(define (visible-enemy-ground-structure-exists? fp [v-ht #f] [frame 0])
   (define eg (frame-perception-enemy-all-grid fp))
   (define ev (spatial-grid-entries eg))
   (for/or ([i (in-range (spatial-grid-count eg))])
@@ -1162,7 +1242,10 @@
     (and (entry-is-real-enemy-bldg? ee)
          (not (fp-entry-air? ee))
          (not (entry-is-flying-enemy-bldg? ee))
-         (not (hash-has-key? AIR-FLYING-BLDG-SYMS (fp-entry-sym ee))))))
+         (not (hash-has-key? AIR-FLYING-BLDG-SYMS (fp-entry-sym ee)))
+         (not (and v-ht
+                   (entry-is-fog-snapshot? ee)
+                   (fog-bldg-stall-deprioritized? v-ht (fp-entry-x ee) (fp-entry-y ee) frame))))))
 
 (define (enemy-static-aa-detection-confirmed? reg fp owm)
   (define v-ht (squad-registry-visited-sweep-pads reg))
@@ -1192,7 +1275,7 @@
 (define (endgame-air-corner-sweep-active? reg fp intent owm base-pts frame)
   (cond
     [(or (< frame 8064) ; pro-data: >=6:00 (8064f) lifted-structure dead-air sweep horizon
-         (visible-enemy-ground-structure-exists? fp))
+         (visible-enemy-ground-structure-exists? fp (squad-registry-visited-sweep-pads reg) frame))
      #f]
     [else
      (define v-ht (squad-registry-visited-sweep-pads reg))
@@ -1238,6 +1321,7 @@
               (and (not (hash-has-key? AIR-FLYING-BLDG-SYMS bt))
                    (not (hash-has-key? AIR-FLYING-BLDG-SYMS raw-bt))
                    (not (hash-ref ENDGAME-NOISE-SYMS bt #f))
+                   (not (fog-bldg-stall-deprioritized? v-ht (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) frame))
                    (not (pad-cleared-now? (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec))))))
           (and (not unc-pads?)
                (not unc-gnd-bldgs?)
@@ -1255,6 +1339,63 @@
      (when active?
        (hash-remove! v-ht 'enemy-static-aa-det-confirmed?))
      active?]))
+
+(define (resolve-stalled-fog-bldg-spotter-xy reg fp eligible-entries base-pts intent frame)
+  (define v-ht (squad-registry-visited-sweep-pads reg))
+  (define eg (frame-perception-enemy-all-grid fp))
+  (define ev (spatial-grid-entries eg))
+  (define en (spatial-grid-count eg))
+  (define any-live-vis-enemy?
+    (for/or ([i (in-range en)])
+      (define ee (vector-ref ev i))
+      (and (not (entry-is-fog-snapshot? ee))
+           (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)))))
+  (define main-ents
+    (let ([ms (filter (lambda (ee) (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army))
+                      eligible-entries)])
+      (if (pair? ms)
+          ms
+          (filter (lambda (ee)
+                    (and (not (recon-only-entry? ee))
+                         (not (hash-ref DETECTOR-OR-SUPPORT-SYMS (fp-entry-sym ee) #f))
+                         (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f))))
+                  eligible-entries))))
+  (define-values (spot-ee min-d)
+    (if (or any-live-vis-enemy? (null? main-ents))
+        (values #f 999.0)
+        (for/fold ([best #f] [bd 999.0]) ([i (in-range en)])
+          (define ee (vector-ref ev i))
+          (if (and (entry-is-real-enemy-bldg? ee) (entry-is-fog-snapshot? ee))
+              (let ([d (for/fold ([md 999.0]) ([ae (in-list main-ents)])
+                         (flmin md (dist2d (fp-entry-x ae) (fp-entry-y ae) (fp-entry-x ee) (fp-entry-y ee))))])
+                (if (fl< d bd) (values ee d) (values best bd)))
+              (values best bd)))))
+  (cond
+    [(and spot-ee (fl< min-d FOG-SPOTTER-MAX-DIST-TILES))
+     (define-values (mcx mcy _msup _msp) (entries-centroid-and-supply main-ents 98.0 98.0))
+     (define prev-pos (hash-ref v-ht 'hg-fog-spot-pos #f))
+     (define prev-since (hash-ref v-ht 'hg-fog-spot-since #f))
+     (when (or (not prev-since) (not (pair? prev-pos))
+               (fl>= (dist2d mcx mcy (car prev-pos) (cdr prev-pos)) 2.5)) ; physics: <2.5t vanguard stall threshold
+       (hash-set! v-ht 'hg-fog-spot-since frame)
+       (hash-set! v-ht 'hg-fog-spot-pos (cons mcx mcy)))
+     (if (>= (- frame (hash-ref v-ht 'hg-fog-spot-since frame)) FOG-SPOTTER-STALL-FRAMES)
+         (let* ([exp-xy (macro-tactical-intent-primary-objective-xy intent)]
+                [cands (append (if (and (pair? exp-xy) (real? (car exp-xy)) (real? (cdr exp-xy))) (list exp-xy) '())
+                               (hash-ref v-ht 'base-center-cands '()) base-pts)]
+                [tgt (if (hash-ref GAS-GEYSER-BLDG-SYMS (fp-entry-sym spot-ee) #f)
+                         (snap-geyser-objective-inward (fp-entry-x spot-ee) (fp-entry-y spot-ee) cands eg)
+                         (cons (fp-entry-x spot-ee) (fp-entry-y spot-ee)))])
+           (hash-set! v-ht 'hg-fog-spot-target tgt)
+           (hash-set! v-ht 'hg-fog-spot-hold-until (+ frame FOG-SPOTTER-STALL-FRAMES))
+           tgt)
+         #f)]
+    [(< frame (hash-ref v-ht 'hg-fog-spot-hold-until -9999))
+     (hash-ref v-ht 'hg-fog-spot-target #f)]
+    [else
+     (for ([k (in-list '(hg-fog-spot-since hg-fog-spot-pos hg-fog-spot-target hg-fog-spot-tag))])
+       (hash-remove! v-ht k))
+     #f]))
 
 (define (fp-all-enemy-townhall-entries fp)
   (define g (frame-perception-enemy-all-grid fp))
@@ -1310,6 +1451,88 @@
   (define enemy-g (frame-perception-enemy-all-grid fp))
   (define enemy-v (spatial-grid-entries enemy-g))
   (define enemy-n (spatial-grid-count enemy-g))
+
+  (define stall-until-ht (hash-ref! v-ht 'fog-bldg-stall-until-ht (lambda () (make-hash))))
+  (for ([fk (in-list (hash-keys stall-until-ht))])
+    (when (<= (hash-ref stall-until-ht fk -9999) frame)
+      (hash-remove! stall-until-ht fk)))
+  (define-values (cur-ebldg-cnt cur-vis-ecnt cur-ehp-sum)
+    (for/fold ([bc 0] [vc 0] [hs 0.0]) ([i (in-range enemy-n)])
+      (define ee (vector-ref enemy-v i))
+      (if (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)
+          (values bc vc hs)
+          (let* ([uh (fp-entry-unit ee)]
+                 [hp0 (if (hash? uh) (to-fl (or (hash-ref uh 'hp #f) (hash-ref uh 'health 0.0)) 0.0) 0.0)]
+                 [sh0 (if (hash? uh) (to-fl (hash-ref uh 'shield 0.0) 0.0) 0.0)])
+            (values (if (entry-is-real-enemy-bldg? ee) (+ bc 1) bc)
+                    (if (entry-is-fog-snapshot? ee) vc (+ vc 1))
+                    (fl+ hs (fl+ (flmax 0.0 hp0) (flmax 0.0 sh0))))))))
+  (define cur-dest-val
+    (let ([s (cond [(opponent-world-summary? owm) owm]
+                   [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
+                   [else #f])])
+      (if (opponent-world-summary? s)
+          (fl+ (to-fl (opponent-world-summary-destroyed-min s) 0.0)
+               (to-fl (opponent-world-summary-destroyed-gas s) 0.0))
+          0.0)))
+  (define enemy-dmg-or-kill?
+    (and (hash-has-key? v-ht 'fog-prev-ebldg-cnt)
+         (or (fl> cur-dest-val (fl+ (hash-ref v-ht 'fog-prev-dest-val 0.0) 0.5)) ; physics: >0.5 enemy res destroyed
+             (< cur-ebldg-cnt (hash-ref v-ht 'fog-prev-ebldg-cnt 0))
+             (< cur-vis-ecnt (hash-ref v-ht 'fog-prev-vis-ecnt 0))
+             (and (= cur-ebldg-cnt (hash-ref v-ht 'fog-prev-ebldg-cnt 0))
+                  (= cur-vis-ecnt (hash-ref v-ht 'fog-prev-vis-ecnt 0))
+                  (fl< cur-ehp-sum (fl- (hash-ref v-ht 'fog-prev-ehp-sum 0.0) 0.5)))))) ; physics: >0.5 HP/shield damage
+  (hash-set! v-ht 'fog-prev-ebldg-cnt cur-ebldg-cnt)
+  (hash-set! v-ht 'fog-prev-vis-ecnt cur-vis-ecnt)
+  (hash-set! v-ht 'fog-prev-ehp-sum cur-ehp-sum)
+  (hash-set! v-ht 'fog-prev-dest-val cur-dest-val)
+  (define main-ents-obj
+    (let ([ms (for/fold ([acc '()]) ([i (in-range ally-n)])
+                (define ae (vector-ref ally-v i))
+                (if (and (not (fp-entry-bldg? ae))
+                         (eq? (squad-registry-owner-of reg (fp-entry-tag ae)) 'main-army))
+                    (cons ae acc)
+                    acc))])
+      (if (pair? ms)
+          ms
+          (for/fold ([acc '()]) ([i (in-range ally-n)])
+            (define ae (vector-ref ally-v i))
+            (define asym (fp-entry-sym ae))
+            (if (and (not (fp-entry-bldg? ae))
+                     (not (memq asym '(scv probe drone drone-burrowed)))
+                     (not (hash-ref SQUAD-EXCLUDED-SYMS asym #f))
+                     (not (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f))
+                     (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
+                     (not (recon-only-entry? ae)))
+                (cons ae acc)
+                acc)))))
+  (define (fog-vanguard-xy tx ty)
+    (if (pair? main-ents-obj)
+        (let-values ([(mcx mcy _ms _msp) (entries-centroid-and-supply main-ents-obj army-ref-x army-ref-y)])
+          (let-values ([(vx vy _vs) (compute-vanguard-locus-and-supply main-ents-obj tx ty mcx mcy)])
+            (cons vx vy)))
+        (cons army-ref-x army-ref-y)))
+  (define prev-fpt (hash-ref v-ht 'active-fog-bldg-pt #f))
+  (define cur-vg-pt
+    (if (pair? prev-fpt) (fog-vanguard-xy (car prev-fpt) (cdr prev-fpt)) (cons army-ref-x army-ref-y)))
+  (define cur-vgx (car cur-vg-pt))
+  (define cur-vgy (cdr cur-vg-pt))
+  (define prev-fk (hash-ref v-ht 'active-fog-bldg-key #f))
+  (when prev-fk
+    (define prev-fvg (hash-ref v-ht 'active-fog-bldg-vg #f))
+    (define prev-fsince (hash-ref v-ht 'active-fog-bldg-since frame))
+    (cond
+      [(or enemy-dmg-or-kill?
+           (not (pair? prev-fvg))
+           (and main-sq-rec (eq? (squad-record-state main-sq-rec) 'retreat))
+           (fl>= (dist2d cur-vgx cur-vgy (car prev-fvg) (cdr prev-fvg)) 2.5)) ; physics: >=2.5t vanguard movement resets stall
+       (hash-set! v-ht 'active-fog-bldg-since frame)
+       (hash-set! v-ht 'active-fog-bldg-vg (cons cur-vgx cur-vgy))]
+      [(>= (- frame prev-fsince) FOG-BLDG-STALL-ROTATE-FRAMES)
+       (hash-set! stall-until-ht prev-fk (+ frame FOG-BLDG-STALL-DEPRIO-FRAMES))
+       (hash-remove! v-ht 'near-e-fog-lock?)
+       (hash-remove! v-ht 'active-fog-bldg-key)]))
 
   (define no-vis-enemy-ths? (null? (fp-all-enemy-townhall-entries fp)))
   (define ally-has-aa?
@@ -1374,13 +1597,31 @@
           (owm-confirmed-enemy-base-pts owm)
           '()))))
 
+  (define (owm-bldg-prio bsym)
+    (cond
+      [(memq bsym '(hatchery lair hive command-center command-center-flying
+                    orbital-command orbital-command-flying planetary-fortress nexus)) 3]
+      [(hash-ref GAS-GEYSER-BLDG-SYMS bsym #f) 0]
+      [(hash-ref CORE-TECH-OR-PROD-BLDG-SYMS bsym #f) 2]
+      [else 1]))
+  (define owm-known-bldg-recs
+    (if (not (opponent-world-model? owm))
+        '()
+        (let ([sorted-raw
+               (sort (for/list ([rec (in-hash-values (opponent-world-model-known-bldgs owm))]
+                                #:when (not (hash-ref ENDGAME-NOISE-SYMS (tracked-enemy-bldg-canon-type rec) #f)))
+                       (vector (to-fl (tracked-enemy-bldg-x rec) SC2-DEFAULT-ENEMY-BASE-X)
+                               (to-fl (tracked-enemy-bldg-y rec) SC2-DEFAULT-ENEMY-BASE-Y)
+                               (tracked-enemy-bldg-canon-type rec)))
+                     > #:key (lambda (v) (owm-bldg-prio (vector-ref v 2))))])
+          (for/fold ([acc '()] #:result (reverse acc)) ([v (in-list sorted-raw)])
+            (if (for/or ([q (in-list acc)])
+                  (fl<= (dist2d (vector-ref v 0) (vector-ref v 1) (vector-ref q 0) (vector-ref q 1)) 2.0)) ; physics: 2.0t building footprint dedup
+                acc
+                (cons v acc))))))
   (define owm-known-bldg-cands
-    (if (opponent-world-model? owm)
-        (dedup-sweep-pts
-         (for/list ([rec (in-hash-values (opponent-world-model-known-bldgs owm))]
-                    #:when (not (hash-ref ENDGAME-NOISE-SYMS (tracked-enemy-bldg-canon-type rec) #f)))
-           (cons (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec))))
-        '()))
+    (dedup-sweep-pts
+     (map (lambda (v) (cons (vector-ref v 0) (vector-ref v 1))) owm-known-bldg-recs)))
 
   (define other-owm-cands
     (dedup-sweep-pts
@@ -1474,11 +1715,13 @@
   (define best-pt #f)
   (define best-sc -1e9)
   (define best-is-sweep? #f)
-  (define (consider! px py sc sweep-cand?)
+  (define best-fog-key #f)
+  (define (consider! px py sc sweep-cand? [fog-key #f])
     (when (fl> sc best-sc)
       (set! best-sc sc)
       (set! best-pt (cons px py))
-      (set! best-is-sweep? sweep-cand?)))
+      (set! best-is-sweep? sweep-cand?)
+      (set! best-fog-key fog-key)))
 
   (define hd-empty? (null? (squad-registry-tags-for reg 'home-defense)))
   (define army-near-home?
@@ -1536,6 +1779,15 @@
                (to-fl (pad-belief-entry-y (car owm-pads)) SC2-DEFAULT-ENEMY-BASE-Y))]
       [else
        (values SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y)]))
+  (define base-center-cands
+    (dedup-sweep-pts
+     (append (for/list ([eth (in-list obj-eths)])
+               (cons (rec-x eth SC2-DEFAULT-ENEMY-BASE-X) (rec-y eth SC2-DEFAULT-ENEMY-BASE-Y)))
+             confirmed-owm-cands
+             explicit-cands
+             other-owm-cands
+             base-pts)))
+  (hash-set! v-ht 'base-center-cands base-center-cands)
 
   (define (fortification-equiv-near px py)
     (define vis-fort
@@ -1645,11 +1897,26 @@
           [is-nydus?
            (consider! ex ey (fl- 2420.0 d-squad) #f)] ; governor-param: Band 2 emerging Nydus Worm priority
           [in-prog-th?
-           (consider! ex ey (fl+ (fl- 2380.0 d-squad) tac-bias) #f)] ; governor-param: Band 2a exposed unfinished enemy TownHall
+           (define fog-b? (entry-is-fog-snapshot? ee))
+           (define spen (if (and fog-b? (fog-bldg-stall-deprioritized? v-ht ex ey frame)) -2450.0 0.0)) ; governor-param: stalled fog penalty
+           (consider! ex ey (fl+ (fl+ (fl- 2380.0 d-squad) tac-bias) spen) #f (and fog-b? (fog-bldg-stall-key ex ey)))] ; governor-param: Band 2a unfinished TH
           [is-th?
-           (consider! ex ey (fl+ (fl- 2260.0 d-squad) tac-bias) #f)] ; governor-param: Band 2b visible enemy TownHall
+           (define fog-b? (entry-is-fog-snapshot? ee))
+           (define spen (if (and fog-b? (fog-bldg-stall-deprioritized? v-ht ex ey frame)) -2350.0 0.0)) ; governor-param: stalled fog penalty
+           (consider! ex ey (fl+ (fl+ (fl- 2260.0 d-squad) tac-bias) spen) #f (and fog-b? (fog-bldg-stall-key ex ey)))] ; governor-param: Band 2b visible TH
           [(or is-bldg? (not is-worker?))
-           (consider! ex ey (fl+ (fl- 2120.0 d-squad) tac-bias) #f)] ; governor-param: Band 2c visible enemy combat/structure
+           (define is-gas? (hash-ref GAS-GEYSER-BLDG-SYMS sym #f))
+           (define fog-b? (and is-bldg? (entry-is-fog-snapshot? ee)))
+           (define b2c-base
+             (cond
+               [(not is-bldg?) 2120.0] ; governor-param: Band 2c live visible enemy combat unit
+               [is-gas? 2085.0] ; governor-param: Band 2c gas geysers strictly below TownHall & core tech/prod
+               [(hash-ref CORE-TECH-OR-PROD-BLDG-SYMS sym #f) 2155.0] ; governor-param: core tech/prod ahead of generic structures
+               [else 2120.0])) ; governor-param: Band 2c standard enemy structure
+           (define spen (if (and fog-b? (fog-bldg-stall-deprioritized? v-ht ex ey frame)) -2250.0 0.0)) ; governor-param: 672f stall deprioritization
+           (define tgt-pt (if is-gas? (snap-geyser-objective-inward ex ey base-center-cands enemy-g) (cons ex ey)))
+           (consider! (car tgt-pt) (cdr tgt-pt) (fl+ (fl+ (fl- b2c-base d-squad) tac-bias) spen)
+                      #f (and fog-b? (fog-bldg-stall-key ex ey)))]
           [else
            (consider! ex ey
                       (if bldg-hunt-sup?
@@ -1663,10 +1930,11 @@
              (pair? (frame-perception-enemy-ths fp)))
     (define sx (to-fl (car soft-hint) SC2-DEFAULT-ENEMY-BASE-X))
     (define sy (to-fl (cdr soft-hint) SC2-DEFAULT-ENEMY-BASE-Y))
-    (consider! sx sy
-               (fl+ (fl- 2320.0 (fl* 0.80 (dist2d army-ref-x army-ref-y sx sy)))
-                    (objective-tactical-bias sx sy #f))
-               #f)) ; governor-param: Band 2 softest base hint
+    (unless (fog-bldg-stall-deprioritized? v-ht sx sy frame)
+      (consider! sx sy
+                 (fl+ (fl- 2320.0 (fl* 0.80 (dist2d army-ref-x army-ref-y sx sy)))
+                      (objective-tactical-bias sx sy #f))
+                 #f))) ; governor-param: Band 2 softest base hint
 
   ;; Band (3): Known uncleared OWM enemy bases, known OWM structures, & uncleared explicit start objective
   (define (pad-uncleared? px py)
@@ -1685,11 +1953,29 @@
       (define d (dist2d army-ref-x army-ref-y (car pt) (cdr pt)))
       (define bias (objective-tactical-bias (car pt) (cdr pt) #f))
       (consider! (car pt) (cdr pt) (fl+ (fl- 1090.0 (fl* 0.50 d)) bias) #f))) ; governor-param: Band 3b uncleared enemy main objective
-  (for ([pt (in-list owm-known-bldg-cands)])
-    (when (pad-uncleared? (car pt) (cdr pt))
-      (define d (dist2d army-ref-x army-ref-y (car pt) (cdr pt)))
-      (define bias (objective-tactical-bias (car pt) (cdr pt) #f))
-      (consider! (car pt) (cdr pt) (fl+ (fl- 1060.0 (fl* 0.50 d)) bias) #f))) ; governor-param: Band 3c known OWM enemy structure
+  (for ([brec (in-list owm-known-bldg-recs)])
+    (define bx (vector-ref brec 0))
+    (define by (vector-ref brec 1))
+    (define bsym (vector-ref brec 2))
+    (when (pad-uncleared? bx by)
+      (define is-gas? (hash-ref GAS-GEYSER-BLDG-SYMS bsym #f))
+      (define owm-fog?
+        (not (fp-grid-ormap-within enemy-g bx by 2.5 ; physics: 2.5t live-visible building footprint match
+                                   (lambda (ve _d2)
+                                     (and (entry-is-real-enemy-bldg? ve) (not (entry-is-fog-snapshot? ve)))))))
+      (define b3c-base
+        (cond
+          [(memq bsym '(hatchery lair hive command-center command-center-flying
+                        orbital-command orbital-command-flying planetary-fortress nexus)) 1135.0] ; governor-param: Band 3c OWM TownHall
+          [is-gas? 940.0] ; governor-param: Band 3c OWM gas geyser strictly below TownHall/tech/pads
+          [(hash-ref CORE-TECH-OR-PROD-BLDG-SYMS bsym #f) 1085.0] ; governor-param: Band 3c OWM core tech/prod
+          [else 1060.0])) ; governor-param: Band 3c standard OWM structure
+      (define spen (if (and owm-fog? (fog-bldg-stall-deprioritized? v-ht bx by frame)) -1200.0 0.0)) ; governor-param: 672f stall deprioritization
+      (define tgt-pt (if is-gas? (snap-geyser-objective-inward bx by base-center-cands enemy-g) (cons bx by)))
+      (define d (dist2d army-ref-x army-ref-y bx by))
+      (define bias (objective-tactical-bias bx by #f))
+      (consider! (car tgt-pt) (cdr tgt-pt) (fl+ (fl+ (fl- b3c-base (fl* 0.50 d)) bias) spen)
+                 #f (and owm-fog? (fog-bldg-stall-key bx by)))))
 
   ;; Band (4): All map expansion pads + 9-point interior grid scored by (staleness_sec - 0.30 * dist_from_squad)
   (for ([pt (in-list all-pad-cands)])
@@ -1719,6 +2005,16 @@
             (car explicit-cands)
             (cons SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y))))
 
+  (unless (hash-ref v-ht 'near-e-fog-lock? #f)
+    (if best-fog-key
+        (begin
+          (hash-set! v-ht 'active-fog-bldg-pt chosen)
+          (unless (equal? best-fog-key (hash-ref v-ht 'active-fog-bldg-key #f))
+            (hash-set! v-ht 'active-fog-bldg-key best-fog-key)
+            (hash-set! v-ht 'active-fog-bldg-since frame)
+            (hash-set! v-ht 'active-fog-bldg-vg (fog-vanguard-xy (car chosen) (cdr chosen)))))
+        (for ([k (in-list '(active-fog-bldg-key active-fog-bldg-pt active-fog-bldg-since active-fog-bldg-vg))])
+          (hash-remove! v-ht k))))
   (hash-set! v-ht 'active-sweep-is-air-corner? #f)
   (when (and best-is-sweep?
              (or (not (pair? prev-target))
@@ -2121,6 +2417,7 @@
          (let ([he0 (car real-home-combat-enemies)])
            (cons (rec-x he0 (car home-xy))
                  (rec-y he0 (cdr home-xy))))))
+  (define sup-used-pre (frame-perception-supply-used fp))
   (define pre-reinf-sup
     (for/fold ([rs 0.0]) ([ee (in-list eligible-entries)])
       (define s (fp-entry-sym ee))
@@ -2131,6 +2428,39 @@
                (not (hash-has-key? leased-set (fp-entry-tag ee))))
           (fl+ rs (flmax 0.5 (fp-entry-sup ee)))
           rs)))
+  (define pre-def-main-sup
+    (for/fold ([ms 0.0]) ([ee (in-list eligible-entries)])
+      (define s (fp-entry-sym ee))
+      (define sid0 (squad-registry-owner-of reg (fp-entry-tag ee)))
+      (if (and (memq sid0 '(main-army home-defense))
+               (not (recon-only-entry? ee))
+               (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
+               (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS s #f))
+               (not (hash-has-key? leased-set (fp-entry-tag ee))))
+          (fl+ ms (flmax 0.5 (fp-entry-sup ee)))
+          ms)))
+  (define local-enemy-siege-sup
+    (if (not (pair? siege-locus-xy))
+        0.0
+        (for/fold ([es 0.0])
+                  ([se (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                      (car siege-locus-xy) (cdr siege-locus-xy) 34.0))]) ; physics: 34.0t outer siege horizon
+          (define esym (fp-entry-sym se))
+          (cond
+            [(or (hash-ref ENDGAME-NOISE-SYMS esym #f)
+                 (hash-ref SQUAD-EXCLUDED-SYMS esym #f)
+                 (entry-is-hallucination? se)
+                 (memq esym '(scv probe drone drone-burrowed)))
+             es]
+            [(fp-entry-bldg? se)
+             (fl+ es (case esym
+                       [(planetary-fortress) 8.0] ; physics: PF combat supply equivalent
+                       [(bunker) 7.0]             ; physics: loaded Bunker supply equivalent
+                       [(photon-cannon spine-crawler pylon-overcharged) 2.5] ; physics: static fort supply equivalent
+                       [(shield-battery) 1.5]     ; physics: Battery sustain supply equivalent
+                       [else 0.0]))]
+            [else
+             (fl+ es (flmax 0.5 (fp-entry-sup se)))])))) ; physics: >=0.5 minimum unit supply quantum
   (define pooled-siege-parity
     (cond
       [(not (and home-breach? (not skirmish-mode?) (not last-stand-breach?) (pair? siege-locus-xy)))
@@ -2185,16 +2515,33 @@
   (define prev-outer-regroup? (eq? (hash-ref v-sweep-ht 'outer-siege-regroup? #f) #t))
   (define outer-parity-thresh
     (if prev-outer-regroup? 0.80 0.78)) ; governor-param: 0.78x enter / 0.80x exit Lanchester parity Schmitt trigger
+  (define has-distinct-nat?
+    (and (>= (length base-pts) 2)
+         (fl> (dist2d (car nat-spine-xy) (cdr nat-spine-xy) (car home-xy) (cdr home-xy)) 6.0))) ; physics: >=2 distinct Main/Nat bases
+  (define main-unbreached-30?
+    (not (for/or ([he (in-list real-home-combat-enemies)])
+           (fl<= (dist2d (rec-x he (car home-xy)) (rec-y he (cdr home-xy)) (car home-xy) (cdr home-xy)) 30.0)))) ; physics: >30.0t clear of Main
+  (define min-enemy-dist-to-nat
+    (for/fold ([md 999.0]) ([he (in-list real-home-combat-enemies)])
+      (flmin md (dist2d (rec-x he (car nat-spine-xy)) (rec-y he (cdr nat-spine-xy))
+                        (car nat-spine-xy) (cdr nat-spine-xy)))))
+  (define safe-main-nat-unbreached?
+    (and has-distinct-nat?
+         main-unbreached-30?
+         (if (>= (length base-pts) 3)
+             (fl> min-enemy-dist-to-nat 16.0)   ; physics: >=3 bases with Main (>30t) and Nat (>16t) unbreached
+             (fl> min-enemy-dist-to-nat 26.0)))) ; physics: 2 safe Main/Nat bases clear of >26.0t outer siege
+  (define outer-siege-ball-sup-floor
+    (flmax 56.0 (fl* 0.75 local-enemy-siege-sup))) ; governor-param: >=56.0 floor and >=0.75x enemy siege supply ball threshold
   (define outer-siege-regroup?
     (and home-breach?
          (not skirmish-mode?)
          (not last-stand-breach?)
-         (>= (length base-pts) 3) ; physics: >=3 bases required so Main+Natural spine exists rearward of sieged outer base
+         safe-main-nat-unbreached?
          (pair? siege-locus-xy)
-         (fl> (dist2d (car siege-locus-xy) (cdr siege-locus-xy) (car home-xy) (cdr home-xy)) 30.0) ; physics: >30.0t outside Main base perimeter
-         (fl> (dist2d (car siege-locus-xy) (cdr siege-locus-xy) (car nat-spine-xy) (cdr nat-spine-xy)) 16.0) ; physics: >16.0t outside Natural spine wall/umbrella
-         (fl< pre-reinf-sup 18.0) ; pro-data: >=18 supply reinforcement convoy unlocks counter-engage
-         (fl< pooled-siege-parity outer-parity-thresh)))
+         (not (or (fl>= pooled-siege-parity outer-parity-thresh)
+                  (>= sup-used-pre 188) ; pro-data: >=188 near-maxout supply releases outer-siege regroup
+                  (fl>= (fl+ pre-def-main-sup pre-reinf-sup) outer-siege-ball-sup-floor)))))
   (hash-set! v-sweep-ht 'outer-siege-regroup? outer-siege-regroup?)
 
   ;; 2b. Assign new or role-constrained units
@@ -2269,6 +2616,42 @@
                  (and (pair? obs-tags-sorted) (car obs-tags-sorted)))))
       (when (or ovl-cand det-cand)
         (hash-set! extra-recon-set (or ovl-cand det-cand) #t))))
+  ;; When main-army stalls <15.5t from a fog-snapshot enemy structure with 0 live visible enemies for >=160f,
+  ;; assign 1 flying spotter (unloaded Medivac / Viking / Observer / Overseer) to spot high-ground vision!
+  (define hg-fog-spot-xy
+    (and (not home-breach?)
+         (resolve-stalled-fog-bldg-spotter-xy reg fp eligible-entries base-pts intent frame)))
+  (when hg-fog-spot-xy
+    (define has-fly-recon?
+      (or (for/or ([t (in-hash-keys extra-recon-set)])
+            (define e (hash-ref alive-map t #f))
+            (and e (fp-entry-air? e)))
+          (for/or ([ee (in-list eligible-entries)])
+            (and (recon-only-entry? ee) (fp-entry-air? ee)))))
+    (unless has-fly-recon?
+      (define (spotter-rank ee)
+        (define s (fp-entry-sym ee))
+        (cond
+          [(not (fp-entry-air? ee)) 0]
+          [(and (eq? s 'medivac) (not (unit-has-cargo? (fp-entry-unit ee)))) 4]
+          [(memq s '(viking viking-fighter)) 3]
+          [(memq s '(observer observer-siege-mode overseer overseer-siege-mode)) 2]
+          [(eq? s 'overlord) 1]
+          [else 0]))
+      (define prev-st (hash-ref v-sweep-ht 'hg-fog-spot-tag #f))
+      (define prev-se (and prev-st (hash-ref alive-map prev-st #f)))
+      (define chosen-se
+        (if (and prev-se (> (spotter-rank prev-se) 0))
+            prev-se
+            (let ([cands (filter (lambda (ee) (> (spotter-rank ee) 0)) eligible-entries)])
+              (and (pair? cands)
+                   (argmax (lambda (ee)
+                             (fl- (fl* 1000.0 (exact->inexact (spotter-rank ee)))
+                                  (dist2d (fp-entry-x ee) (fp-entry-y ee) (car hg-fog-spot-xy) (cdr hg-fog-spot-xy))))
+                           cands)))))
+      (when chosen-se
+        (hash-set! v-sweep-ht 'hg-fog-spot-tag (fp-entry-tag chosen-se))
+        (hash-set! extra-recon-set (fp-entry-tag chosen-se) #t))))
   (define step-posture (macro-tactical-intent-posture intent))
   (define has-proxy-rax?
     (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
@@ -2340,6 +2723,33 @@
   (define escort-prism-tag (and escort-prism-entry (fp-entry-tag escort-prism-entry)))
   (when escort-prism-tag
     (hash-remove! raid-tr-ht escort-prism-tag))
+  (define storm-researched-now?
+    (not (not (or (memq 'psi-storm ally-upgrades)
+                  (memq 'psi-storm-tech ally-upgrades)))))
+  (define has-templar-archive-now?
+    (for/or ([tb (in-list (append (frame-perception-ally-tech-bldgs fp)
+                                  (frame-perception-ally-in-prog-bldgs fp)))])
+      (memq (rec-sym tb) '(templar-archive templar-archives))))
+  (define has-combat-sub50-ht-partner?
+    (for/or ([ae (in-list eligible-entries)])
+      (define uh (fp-entry-unit ae))
+      (and (eq? (fp-entry-sym ae) 'high-templar)
+           (hash? uh)
+           (fl< (to-fl (hash-ref uh 'energy 0.0) 0.0) 50.0) ; physics: <50.0e EMP'd/spent HT needs Archon merge
+           (fp-active-enemy-combat-within? fp (fp-entry-x ae) (fp-entry-y ae) 16.0)))) ; physics: 16.0t active combat radius
+  (define ht-storm-charge-tech-ok?
+    (and (not skirmish-mode?)
+         (not last-stand-breach?)
+         (or storm-researched-now?
+             (and has-templar-archive-now? (not has-combat-sub50-ht-partner?)))))
+  (define (ht-energy-charge-hold? ee)
+    (and ht-storm-charge-tech-ok?
+         (eq? (fp-entry-sym ee) 'high-templar)
+         (let ([uh (fp-entry-unit ee)])
+           (and (hash? uh)
+                (let ([en (to-fl (hash-ref uh 'energy 0.0) 0.0)])
+                  (and (fl>= en 50.0) ; physics: >=50.0e freshly warped HighTemplar spawn energy
+                       (fl< en 72.0))))))) ; physics: <72.0e holds in rear staging to finish charging 75e PsiStorm
 
   (for ([ee (in-list eligible-entries)])
     (define tag (fp-entry-tag ee))
@@ -2453,6 +2863,8 @@
        (cond
          [hatched-prev-sid
           (assign-tag! reg tag hatched-prev-sid frame)]
+         [(ht-energy-charge-hold? ee)
+          (assign-tag! reg tag 'reinforce-staging frame)]
          [(or skirmish-mode? near-main-escort-prism?)
           (assign-tag! reg tag 'main-army frame)]
          [near-raid-prong
@@ -2538,7 +2950,8 @@
     ;; Pull home ReinforceStaging into HomeDefense first (keeping forward >38t convoy near MainArmy intact)
     (unless outer-siege-regroup?
       (for ([ee (in-list (entries-for 'reinforce-staging))]
-            #:when (and (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
+            #:when (and (not (ht-energy-charge-hold? ee))
+                        (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
                         (or (not home-breach-ground-only?) (ally-entry-has-gnd-dps? ee))
                         (or (not proportional-home-peel?)
                             (fl<= (min-dist-to-own-bases (fp-entry-x ee) (fp-entry-y ee)) OWN-TERRITORY-RADIUS-TILES)
@@ -2567,7 +2980,8 @@
           (peel-proportional-home-defenders!
            reg frame hd-enemy-x hd-enemy-y invading-home-val invading-fly-val
            home-breach-flying-only? (filter non-worker-def-entry? (entries-for 'home-defense))
-           (filter non-worker-def-entry? (entries-for 'reinforce-staging))
+           (filter (lambda (ee) (and (non-worker-def-entry? ee) (not (ht-energy-charge-hold? ee))))
+                   (entries-for 'reinforce-staging))
            (filter non-worker-def-entry? (entries-for 'main-army)))))
     ;; When two own bases are breached > 24t apart by real combat raiders, split closer defenders into MainArmy
     (when (and secondary-home-breach-pt (not outer-siege-regroup?))
@@ -2608,7 +3022,9 @@
                                  #:under-siege-xy active-siege-xy))
 
   (define main-entries0 (entries-for 'main-army))
-  (define reinf-entries0 (entries-for 'reinforce-staging))
+  (define reinf-entries0
+    (filter (lambda (ee) (not (ht-energy-charge-hold? ee)))
+            (entries-for 'reinforce-staging)))
   (define-values (mcx0 mcy0 msup0 mspread0)
     (entries-centroid-and-supply main-entries0 (car stage-anchor) (cdr stage-anchor)))
   (define-values (mvx0 mvy0 mvsup0)
@@ -2716,14 +3132,10 @@
          (not home-breach?)
          (not skirmish-mode?)))
 
-  ;; During outer-siege-regroup?, hold ReinforceStaging pooled at stage-anchor until >=18 sup or >=0.80x parity!
+  ;; During outer-siege-regroup?, hold ReinforceStaging pooled at stage-anchor until full 0.75..0.80x siege parity!
   (cond
     [outer-siege-regroup?
-     (when (fl>= rsup0 18.0) ; pro-data: >=18 supply pooled convoy releases into defense
-       (set! outer-siege-regroup? #f)
-       (hash-set! v-sweep-ht 'outer-siege-regroup? #f)
-       (for ([ee (in-list reinf-entries0)])
-         (assign-tag! reg (fp-entry-tag ee) 'home-defense frame)))]
+     (void)]
     [(fl< msup0 CONVOY-MIN-SUPPLY)
      ;; Hold units in 'reinforce-staging until cohesive (>=4 units or >=6.0 sup) AND regroup-sup-floor;
      ;; if a forward vanguard cluster (>30.0t from own bases) is split >16.0t ahead of rear spawns,
@@ -3021,7 +3433,9 @@
               (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (car rp) (cdr rp)) 9.0)) ; physics: 9.0t pad vision arrival
         (hash-set! v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) frame))))
   (define recon-target-xy
-    (if recon-air-corner-mode?
+    (if (and hg-fog-spot-xy (pair? recon-flyer-ents))
+        hg-fog-spot-xy
+        (if recon-air-corner-mode?
         (let* ([prev-rc (hash-ref v-sweep-ht 'active-recon-air-corner #f)]
                [prev-hc0 (hash-ref v-sweep-ht 'active-hunter-air-corner #f)]
                [unvis0 (filter (lambda (cp) (not (air-corner-visited? cp))) air-corner-ring-pts)]
@@ -3054,7 +3468,7 @@
                 (and (> (- frame lf) 1008) rp)) ; pro-data: >45.0s (1008f) stale enemy expansion ring pad
               (argmin (lambda (rp)
                         (hash-ref v-sweep-ht (cons 'recon-pad-f (pad-bucket-key (car rp) (cdr rp))) -9999))
-                      recon-ring-pts)))))
+                      recon-ring-pts))))))
   ;; Choke-door HOLD_POSITION guard on narrow (1.0..2.2t) Protoss/Zerg wall gap when main-army is not pushing out
   (define main-pushing-out-now?
     (let ([msq (hash-ref (squad-registry-squads reg) 'main-army)])
@@ -3421,6 +3835,7 @@
          (and (pair? main-ents-now)
               (not outer-siege-regroup?)
               (not (eq? main-cur-order 'retreat))
+              (not (for/and ([ee (in-list ents)]) (ht-energy-charge-hold? ee)))
               (fl>= sup (flmax CONVOY-MIN-SUPPLY (fl* CONVOY-MAIN-FRAC mvsup)))
               (or main-inner-home-def?
                   (fl>= (fl+ mvsup sup) (fl* 0.72 believed-enemy-front-sup))) ; governor-param: >=0.72x front supply parity
@@ -3506,7 +3921,9 @@
        (define near-e
          (nearest-real-enemy-entry fp cx cy SIM-ENGAGE-HORIZON-TILES
                                    #:building-hunt-only? skip-worker-distraction?
-                                   #:ally-has-aa? squad-has-aa?))
+                                   #:ally-has-aa? squad-has-aa?
+                                   #:visited-ht v-sweep-ht
+                                   #:frame frame))
        (define raw-best-clus
          (and (not is-harass-prong?)
               (not (eq? sid 'reinforce-staging))
@@ -3516,15 +3933,22 @@
               (fp-best-enemy-cluster fp cx cy 256.0 8.0))) ; physics: full-map 256t scan with 8t AoE kernel (never hijacks harass prongs)
        (define best-clus
          (and raw-best-clus
-              (or squad-has-aa?
-                  (let ([bx0 (to-fl (vector-ref raw-best-clus 0) (car squad-obj))]
-                        [by0 (to-fl (vector-ref raw-best-clus 1) (cdr squad-obj))])
-                    (pair? (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) bx0 by0 10.0)))) ; physics: 10t ground-reachable cluster check
+              (let ([bx0 (to-fl (vector-ref raw-best-clus 0) (car squad-obj))]
+                    [by0 (to-fl (vector-ref raw-best-clus 1) (cdr squad-obj))])
+                (and (or squad-has-aa?
+                         (pair? (fp-grid-query-radius (frame-perception-enemy-ground-grid fp) bx0 by0 10.0))) ; physics: 10t ground-reachable cluster check
+                     (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) bx0 by0 8.5 ; physics: 8.5t cluster kernel excludes stall-rotated fog bldgs
+                                           (lambda (ce _d2)
+                                             (and (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ce) #f))
+                                                  (not (and (entry-is-real-enemy-bldg? ce)
+                                                            (entry-is-fog-snapshot? ce)
+                                                            (fog-bldg-stall-deprioritized? v-sweep-ht (fp-entry-x ce) (fp-entry-y ce) frame))))))))
               raw-best-clus))
        (define-values (eval-x eval-y near-armed-e)
          (cond
            [near-e
-            (resolve-armed-cluster-eval-xy fp cx cy near-e squad-has-aa?)]
+            (resolve-armed-cluster-eval-xy fp cx cy near-e squad-has-aa?
+                                           #:base-centers (hash-ref v-sweep-ht 'base-center-cands base-pts))]
            [(and best-clus
                  (let ([bx (to-fl (vector-ref best-clus 0) (car squad-obj))]
                        [by (to-fl (vector-ref best-clus 1) (cdr squad-obj))])
@@ -3535,9 +3959,19 @@
                     #f)]
            [else
             (values (car squad-obj) (cdr squad-obj) #f)]))
-       (define-values (_sq-vx _sq-vy local-vanguard-sup)
+       (define-values (sq-vx sq-vy local-vanguard-sup)
          (compute-vanguard-locus-and-supply ents eval-x eval-y cx cy))
-       (void msup _sq-vx _sq-vy)
+       (when (eq? sid 'main-army)
+         (if (and near-e (entry-is-real-enemy-bldg? near-e) (entry-is-fog-snapshot? near-e) (not near-armed-e))
+             (let ([nfk (fog-bldg-stall-key (fp-entry-x near-e) (fp-entry-y near-e))])
+               (hash-set! v-sweep-ht 'near-e-fog-lock? #t)
+               (hash-set! v-sweep-ht 'active-fog-bldg-pt (cons eval-x eval-y))
+               (unless (equal? nfk (hash-ref v-sweep-ht 'active-fog-bldg-key #f))
+                 (hash-set! v-sweep-ht 'active-fog-bldg-key nfk)
+                 (hash-set! v-sweep-ht 'active-fog-bldg-since frame)
+                 (hash-set! v-sweep-ht 'active-fog-bldg-vg (cons sq-vx sq-vy))))
+             (hash-remove! v-sweep-ht 'near-e-fog-lock?)))
+       (void msup sq-vx sq-vy)
 
        ;; Compute exact mineral+gas squad combat value and anti-air share
        (define-values (raw-squad-val raw-squad-aa-val)
@@ -4574,6 +5008,10 @@
               [(eq? eff-rec 'commit) 'commit]
               [(and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat]
               [else 'stage])]
+           [(and (eq? sid 'main-army) outer-siege-regroup?)
+            (if (and (fl<= enemy-dist 24.0) (fl> dist-to-stage-anchor 11.0)) ; physics: <=24t of outer siege & >11t from spine
+                'retreat
+                'stage)]
            [else
             (define safety-floor (macro-tactical-intent-army-safety-floor intent))
             (define safety-hold-lock?

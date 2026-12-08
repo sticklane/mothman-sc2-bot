@@ -5817,7 +5817,7 @@
                      existing-prod-bldgs)))
        (define ramp-rax-pick
          (and (eq? canon 'barracks)
-              (not (memq placement-dir '(natural natural-wall)))
+              (not (memq placement-dir '(natural natural-wall in-main-safe)))
               (pair? ramp-pt)
               (not ramp-rax-occupied?)
               (let ([rx0 (snap-3x3-coord (car ramp-pt))]
@@ -5885,9 +5885,19 @@
                                         #:min-bldg-gap 0.0 ; physics: check pure +x addon pad clearance
                                         #:require-terrain? grids-ok?
                                         #:allow-addon-overlap? #f)))
-             (define sc
+             (define sc0
                (score-pro-deep-terran-prod-potential sx sy existing-prod-pts addon-ok?
                                                      bx-f by-f rampx rampy))
+             (define sc
+               (if (eq? placement-dir 'in-main-safe)
+                   (let* ([rdx (- sx bx-f)]
+                          [rdy (- sy by-f)]
+                          [rlen (max 1.0 (sqrt (+ (* rdx rdx) (* rdy rdy))))] ; physics: >=1.0t spoke norm floor
+                          [rear-dot (+ (* (/ rdx rlen) away-ux) (* (/ rdy rlen) away-uy))])
+                     (+ sc0
+                        (* 24.0 rear-dot) ; governor-param: prefer behind-mineral-line rear quadrant
+                        (* 1.5 (min 24.0 (dist2d sx sy rampx rampy))))) ; physics: clear of front ramp choke
+                   sc0))
              (when (> sc best-sc)
                (set! best-sc sc)
                (set! best-pt pt))))
@@ -5961,13 +5971,15 @@
                               (if (pair? nd2) (list nd2) '()))])
                 (or (first-valid nat-wall-cands nat-h (list matrix-aabb))
                     (first-valid nat-wall-cands #f (list matrix-aabb) grids-ok?)))))
-       (or (and (not (eq? placement-dir 'natural-wall))
+       (or (and (not (memq placement-dir '(natural-wall in-main-safe)))
                 (first-valid wall-depots main-h (list matrix-aabb)))
            (pick-tvz-natural-wall-depot)
-           (first-valid wall-depots main-h (list matrix-aabb))
+           (and (not (eq? placement-dir 'in-main-safe))
+                (first-valid wall-depots main-h (list matrix-aabb)))
            (let ()
              (define existing-depots (filter-ally-structures-by-syms ally-bldgs '(supply-depot)))
              (define base-ang (atan away-uy away-ux))
+             (define safe-rear-depot? (eq? placement-dir 'in-main-safe))
              (define (build-ring-cands gap-v eg-corr)
                (sort
                 (for*/list ([rad (in-list '(13.0 15.0 11.5 17.5 9.5 7.5 19.5 6.0))] ; physics: 6.0..19.5t Main plateau Depot rings
@@ -5990,10 +6002,20 @@
                                (for/sum ([ed (in-list existing-depots)])
                                  (define d (dist2d rx ry (hash-ref ed 'x bx-f) (hash-ref ed 'y by-f)))
                                  (if (< d 4.5) (* -25.0 (- 4.5 d)) (min 8.0 d)))]) ; pro-data: disperse Depots >=4.5t
-                          (+ (* -12.0 cdist)
-                             (* 1.2 (min 18.0 rad))
-                             (* 0.3 sep-score)
-                             (if (and has-mins? (> (dist2d rx ry min-cx min-cy) 4.0)) 6.0 0.0)))))
+                          (if safe-rear-depot?
+                              (let* ([rdx (- rx bx-f)]
+                                     [rdy (- ry by-f)]
+                                     [rlen (max 1.0 (sqrt (+ (* rdx rdx) (* rdy rdy))))] ; physics: >=1.0t spoke norm floor
+                                     [rear-dot (+ (* (/ rdx rlen) away-ux) (* (/ rdy rlen) away-uy))]
+                                     [ramp-d (dist2d rx ry rampx rampy)])
+                                (+ (* 35.0 rear-dot) ; governor-param: behind-mineral-line rear orientation preference
+                                   (* 2.5 (min 24.0 ramp-d)) ; physics: maximize distance from contested front ramp
+                                   (* 0.3 sep-score)
+                                   (if (and has-mins? (> (dist2d rx ry min-cx min-cy) 4.0)) 6.0 0.0))) ; physics: 4.0t mineral line clearance
+                              (+ (* -12.0 cdist)
+                                 (* 1.2 (min 18.0 rad))
+                                 (* 0.3 sep-score)
+                                 (if (and has-mins? (> (dist2d rx ry min-cx min-cy) 4.0)) 6.0 0.0))))))
                   (list sc rx ry))
                 > #:key first))
              (define (pick-overflow-th-depot)

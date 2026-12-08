@@ -212,7 +212,8 @@
                                      (exact->inexact (hash-ref u 'z 8.0))
                                      #f #f #t)))
         (append (frame-perception-ally-combat-units fp)
-                (frame-perception-ally-detectors fp))))
+                (frame-perception-ally-detectors fp)
+                (frame-perception-ally-transports fp))))
      (define hold-scan-hint?
        (and hints (eq? (bo-energy-hints-mule-policy hints) 'hold-one-scan-on-cloak-risk)))
      (define cloak-known-ab? (or (>= cloak-risk 0.45) hold-scan-hint?)) ; governor-param: >= 0.45 cloak risk holds Scan energy
@@ -237,6 +238,8 @@
         #:owm-tech-entropy entropy
         #:nuke-alert-active? nuke-alert-ab?
         #:nuke-points nuke-pts-ab
+        #:supply-used (macro-step-input-supply-used input)
+        #:minerals (macro-step-input-minerals input)
         #:perception fp))
      (define depot-infos
        (extract-terran-supply-drop-depots fp))

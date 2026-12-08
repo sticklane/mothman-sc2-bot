@@ -59,14 +59,14 @@
       (hash-set* base 'order-ability-id order-ab 'orders (list (hasheq 'ability-id order-ab)))
       base))
 
-(define (mk-bldg id sym x y #:hp [hp 1500.0] #:sh [sh 0.0])
+(define (mk-bldg id sym x y #:hp [hp 1500.0] #:sh [sh 0.0] #:z [z 8.0])
   (hasheq 'id id
           'tag id
           'type sym
           'unit-type sym
           'x (exact->inexact x)
           'y (exact->inexact y)
-          'z 8.0
+          'z (exact->inexact z)
           'hp (exact->inexact hp)
           'health (exact->inexact hp)
           'max-hp (exact->inexact hp)
@@ -237,9 +237,9 @@
      (define drones-10
        (for/list ([i (in-range 10)])
          (mk-unit (+ 4001 i) 'drone 155.5 (- 123.0 (* 0.15 i)))))
-     ;; Probe 4901 is inside 12.0t of Hatchery; Probe 4902 is ramp-baiting at 18.5t down the ramp (y=115.0)
-     (define probe-in  (mk-unit 4901 'probe 155.5 121.8 #:hp 20.0 #:shield 10.0))
-     (define probe-out (mk-unit 4902 'probe 155.5 115.0 #:hp 5.0 #:shield 0.0))
+     ;; Probe 4901 is inside 12.0t of Hatchery; Probe 4902 is ramp-baiting at 18.5t down the ramp (y=115.0, z=4.0)
+     (define probe-in  (mk-unit 4901 'probe 155.5 121.8 #:hp 20.0 #:shield 10.0 #:z 8.0))
+     (define probe-out (mk-unit 4902 'probe 155.5 115.0 #:hp 5.0 #:shield 0.0 #:z 4.0))
      (define fp-wr1
        (build-frame-perception 900 drones-10 (list (mk-bldg 4000 'hatchery thx thy))
                                (list probe-in probe-out) '() #:race 'Zerg))
@@ -249,13 +249,13 @@
         #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 1))
      (define sq-rec (hash-ref (squad-registry-squads (make-squad-registry)) 'home-defense))
      (define gnd-es1 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-wr1) 155.5 122.0 16.0))
-     (define picked1 (select-sticky-worker-rush-enemy sq-rec 900 bud-wr 155.5 122.2 gnd-es1 thx thy))
+     (define picked1 (select-sticky-worker-rush-enemy sq-rec 900 bud-wr 155.5 122.2 gnd-es1 thx thy 8.0))
      (check-not-false picked1)
-     (check-equal? (fp-entry-tag picked1) 4901 "Selects Probe inside <=13.5t of TownHall")
+     (check-equal? (fp-entry-tag picked1) 4901 "Selects Probe inside <=13.0t of TownHall")
 
-     ;; 8 frames later (<24f sticky window!), Probe 4901 kites down the ramp to y=118.0 (15.5t > 13.5t from Hatchery)
+     ;; 8 frames later (<24f sticky window!), Probe 4901 kites down the ramp slope to y=118.0, z=6.5 (15.5t > 13.0t, |dz|=1.5)
      ;; even though still within 3.5t of vanguard Drones at y=121.0 -> sticky lock MUST release!
-     (define probe-baited (mk-unit 4901 'probe 155.5 118.0 #:hp 20.0 #:shield 10.0))
+     (define probe-baited (mk-unit 4901 'probe 155.5 118.0 #:hp 20.0 #:shield 10.0 #:z 6.5))
      (define drones-ramp
        (for/list ([i (in-range 10)])
          (mk-unit (+ 4001 i) 'drone 155.5 (- 121.2 (* 0.1 i)))))
@@ -263,10 +263,10 @@
        (build-frame-perception 908 drones-ramp (list (mk-bldg 4000 'hatchery thx thy))
                                (list probe-baited probe-out) '() #:race 'Zerg))
      (define gnd-es2 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-wr2) 155.5 120.5 16.0))
-     (define picked2 (select-sticky-worker-rush-enemy sq-rec 908 bud-wr 155.5 120.8 gnd-es2 thx thy))
-     (check-false picked2 "Ramp-kiting Probe at >13.5t from TownHall must NEVER lure pulled workers")
+     (define picked2 (select-sticky-worker-rush-enemy sq-rec 908 bud-wr 155.5 120.8 gnd-es2 thx thy 8.0))
+     (check-false picked2 "Ramp-kiting Probe on lower elevation >13.0t from TownHall must NEVER lure pulled workers")
 
-     ;; End-to-end step-squad-micro! fallback attack-pos clamps within <=12.5t of TownHall (y >= 121.0)
+     ;; End-to-end step-squad-micro! fallback attack-pos clusters workers in inner mineral pocket <=7.5t of TownHall
      (define reg-wr (make-squad-registry))
      (define hd-sq (hash-ref (squad-registry-squads reg-wr) 'home-defense))
      (set-squad-record-state! hd-sq 'retreat)
@@ -278,16 +278,16 @@
      (define sv-wr (squad-view 'home-defense 'retreat d-tags #f 155.5 120.8 10.0 #f))
      (define wr-batches
        (step-squad-micro! reg-wr (make-squad-ability-state) fp-wr2 (list sv-wr)
-                          (struct-copy fairplay-tactical-budget bud-wr [frame 908])
+                          (struct-copy fairplay-tactical-budget bud-wr [frame 908] [cam-y 128.0])
                           (make-order-ledger)))
      (define atk-pos-b
        (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos)) wr-batches))
-     (check-not-false atk-pos-b "Pulled workers hold plateau with batch-attack-pos when Probes kite down ramp")
+     (check-not-false atk-pos-b "Pulled workers hold inner pocket with batch-attack-pos when Probes kite down ramp")
      (check-true (<= (d2 thx thy
                          (tactical-command-batch-target-x atk-pos-b)
                          (tactical-command-batch-target-y atk-pos-b))
-                     12.6)
-                 "Fallback worker-defense position clamps to <=12.5t of TownHall above ramp choke"))
+                     7.5)
+                 "Fallback worker-defense position clusters in inner mineral pocket <=7.5t of TownHall"))
 
    (test-case "W41-3b: Off-screen 'home-defense with enemy within 22.0t of home ALWAYS emits 'batch-attack-pos ('attack) even in 'regroup/'retreat"
      (define home-x 155.5)
@@ -434,6 +434,214 @@
               (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vk-hi) 90.0 80.0 5.0)))
      (check-false (viking-tempest-cannon-standoff-pt fp-vk-hi 81.5 80.0 te-entry-hi)
                   ">=1.15x allied Viking/BC mass unlocks direct Tempest commit over Cannons"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 5. Wave 42 Fixes: W42-BUG-10, W42-BUG-6D, U-02 & U-03
+   ;; --------------------------------------------------------------------------
+   (test-case "W42-5a: Cannon-screened Tempest jumps sub-critical Viking standoff to >=15.5t (>14.0t) and >=14 Vikings+BCs in 'commit focus-fire in unison"
+     (define front-cannons-4
+       (list (mk-bldg 7801 'photon-cannon 86.0 78.5 #:hp 150.0 #:sh 150.0)
+             (mk-bldg 7802 'photon-cannon 86.0 79.5 #:hp 150.0 #:sh 150.0)
+             (mk-bldg 7803 'photon-cannon 86.0 80.5 #:hp 150.0 #:sh 150.0)
+             (mk-bldg 7804 'photon-cannon 86.0 81.5 #:hp 150.0 #:sh 150.0)))
+     (define screened-tempests
+       (for/list ([i (in-range 7)])
+         (mk-unit (+ 7901 i) 'tempest 90.0 (+ 78.2 (* 0.6 i)) #:flying? #t)))
+     (define sub-vikings-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 7001 i) 'viking-fighter 81.5 (+ 79.1 (* 0.6 i)) #:cd 0.0 #:flying? #t)))
+     (define fp-screen-sub
+       (build-frame-perception 7000 sub-vikings-4 (list (mk-bldg 7000 'command-center 32.0 32.0))
+                               screened-tempests front-cannons-4 #:race 'Terran))
+     (define te-screen
+       (findf (lambda (e) (= (fp-entry-tag e) 7901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-screen-sub) 90.0 80.0 5.0)))
+     (define st-screen (viking-tempest-cannon-standoff-pt fp-screen-sub 81.5 80.0 te-screen 'commit))
+     (check-not-false st-screen "Sub-critical Vikings vs Cannon-screened Tempests return standoff vector")
+     (check-false (vector-ref st-screen 2) "can-shoot? is #f when front Cannons screen <=9.0t edge-snipe band")
+     (check-true (>= (d2 90.0 78.2 (vector-ref st-screen 0) (vector-ref st-screen 1)) 15.5)
+                 "Standoff jumps directly to >=15.5t outside Tempest 14.0t Kinetic Overload air range")
+     (define reg-sub (make-squad-registry))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-sub) 'main-army) 'commit)
+     (for ([t (in-list '(7001 7002 7003 7004))]) (hash-set! (squad-registry-tag-owner reg-sub) t 'main-army))
+     (define sv-sub (squad-view 'main-army 'commit '(7001 7002 7003 7004) #f 81.5 80.0 8.0 #f))
+     (define bud-sub
+       (make-default-fairplay-tactical-budget
+        #:frame 7000 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define sub-bs (step-squad-micro! reg-sub (make-squad-ability-state) fp-screen-sub (list sv-sub) bud-sub (make-order-ledger)))
+     (define sub-mv (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) sub-bs))
+     (check-not-false sub-mv "Sub-critical ready Vikings pull back via batch-move outside 14.0t Tempest range")
+     (check-true (>= (d2 90.0 80.0 (tactical-command-batch-target-x sub-mv) (tactical-command-batch-target-y sub-mv)) 15.5))
+
+     ;; Critical mass in 'commit: 12 Vikings + 2 BCs (= 14 units, <1.15x value vs 7 Tempests + 4 Cannons) returns #f & focus-fires in unison!
+     (define crit-air-14
+       (append (for/list ([i (in-range 12)])
+                 (mk-unit (+ 7101 i) 'viking-fighter 82.0 (+ 78.2 (* 0.3 i)) #:cd 0.0 #:flying? #t))
+               (list (mk-unit 7121 'battlecruiser 82.5 79.5 #:cd 0.0 #:flying? #t)
+                     (mk-unit 7122 'battlecruiser 82.5 80.5 #:cd 0.0 #:flying? #t))))
+     (define fp-screen-crit
+       (build-frame-perception 7100 crit-air-14 (list (mk-bldg 7000 'command-center 32.0 32.0))
+                               screened-tempests front-cannons-4 #:race 'Terran))
+     (define te-crit
+       (findf (lambda (e) (= (fp-entry-tag e) 7901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-screen-crit) 90.0 80.0 5.0)))
+     (check-false (viking-tempest-cannon-standoff-pt fp-screen-crit 82.0 80.0 te-crit 'commit)
+                  ">=14 Vikings+BCs in 'commit returns #f to unlock unified Tempest focus-fire")
+     (define reg-crit (make-squad-registry))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-crit) 'main-army) 'commit)
+     (define crit-tags (map (lambda (u) (hash-ref u 'id)) crit-air-14))
+     (for ([t (in-list crit-tags)]) (hash-set! (squad-registry-tag-owner reg-crit) t 'main-army))
+     (define sv-crit (squad-view 'main-army 'commit crit-tags #f 82.1 80.0 36.0 #f))
+     (define crit-bs
+       (step-squad-micro! reg-crit (make-squad-ability-state) fp-screen-crit (list sv-crit)
+                          (struct-copy fairplay-tactical-budget bud-sub [frame 7100] [cam-x 86.0])
+                          (make-order-ledger)))
+     (define focus-b (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-unit)) crit-bs))
+     (check-not-false focus-b "Committed >=14 Vikings+BCs emit batch-attack-unit focus-firing Tempest")
+     (check-equal? (length (tactical-command-batch-unit-tags focus-b)) 14
+                   "All 12 Vikings + 2 BCs focus-fire Tempest together in one unified 14-unit cohort"))
+
+   (test-case "W42-5b: HighTemplar excluded from 6.0t forward Attack vs armed ranged/splash enemies and <75e held on >=10.5t rear caster leash behind frontline buffers"
+     (define buffers-8
+       (append (for/list ([i (in-range 4)])
+                 (mk-unit (+ 8001 i) 'zealot 85.0 (+ 79.1 (* 0.6 i)) #:cd 0.0))
+               (for/list ([i (in-range 4)])
+                 (mk-unit (+ 8011 i) 'stalker 82.5 (+ 79.1 (* 0.6 i)) #:cd 0.0))))
+     ;; <75e HighTemplars (55e & 64e regenerating toward 75e Storm, plus <50e EMP'd 30e HT, with stale order 23 ATTACK)
+     (define hts-3
+       (list (mk-unit 8091 'high-templar 83.0 79.5 #:energy 55.0 #:cd 0.0 #:order-ab 23)
+             (mk-unit 8092 'high-templar 83.0 80.0 #:energy 64.0 #:cd 0.0)
+             (mk-unit 8093 'high-templar 83.0 80.5 #:energy 30.0 #:cd 0.0 #:order-ab 23)))
+     (define armed-enemies
+       (list (mk-unit 8901 'ghost 90.0 79.6 #:energy 25.0)
+             (mk-unit 8902 'ghost 90.0 80.4 #:energy 25.0)
+             (mk-unit 8903 'marine 89.5 79.2)
+             (mk-unit 8904 'marine 89.5 80.8)
+             (mk-unit 8905 'siege-tank-sieged 92.5 80.0)))
+     (define fp-ht
+       (build-frame-perception 8000 (append buffers-8 hts-3)
+                               (list (mk-bldg 8000 'nexus 32.0 32.0))
+                               armed-enemies '() #:race 'Protoss))
+     (for ([st-sym (in-list '(commit stage))])
+       (define reg-ht (make-squad-registry))
+       (define msq-ht (hash-ref (squad-registry-squads reg-ht) 'main-army))
+       (set-squad-record-state! msq-ht st-sym)
+       (set-squad-record-anchor-x! msq-ht 84.0)
+       (set-squad-record-anchor-y! msq-ht 80.0)
+       (set-squad-record-objective-x! msq-ht 90.0)
+       (set-squad-record-objective-y! msq-ht 80.0)
+       (define ht-sq-tags (map (lambda (u) (hash-ref u 'id)) (append buffers-8 hts-3)))
+       (for ([t (in-list ht-sq-tags)]) (hash-set! (squad-registry-tag-owner reg-ht) t 'main-army))
+       (define sv-ht (squad-view 'main-army st-sym ht-sq-tags #f 83.6 80.0 22.0 #f))
+       (define bud-ht
+         (make-default-fairplay-tactical-budget
+          #:frame 8000 #:cam-x 84.0 #:cam-y 80.0 #:camera-fixated? #t
+          #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+       (define ht-bs
+         (step-squad-micro! reg-ht (make-squad-ability-state) fp-ht (list sv-ht) bud-ht (make-order-ledger)
+                            #:ally-upgrades '(psi-storm)))
+       (for ([b (in-list ht-bs)])
+         (when (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))
+           (check-false (or (memv 8091 (tactical-command-batch-unit-tags b))
+                            (memv 8092 (tactical-command-batch-unit-tags b))
+                            (memv 8093 (tactical-command-batch-unit-tags b)))
+                        (format "HighTemplar in ~a must NEVER receive 6.0t forward Attack vs armed ranged enemies" st-sym))
+           (check-true (>= (length (tactical-command-batch-unit-tags b)) 4)
+                       "Non-caster forward Attack cohort preserves >=4 unit batching when live-combat >= 8")))
+       (for ([ht-id (in-list '(8091 8092 8093))])
+         (define mv-b
+           (findf (lambda (b)
+                    (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                         (memv ht-id (tactical-command-batch-unit-tags b))))
+                  ht-bs))
+         (check-not-false mv-b (format "<75e HighTemplar ~a in ~a receives rear caster leash batch-move" ht-id st-sym))
+         (check-true (and (< (tactical-command-batch-target-x mv-b) 82.5)
+                          (>= (d2 89.5 80.0
+                                  (tactical-command-batch-target-x mv-b)
+                                  (tactical-command-batch-target-y mv-b))
+                              10.5))
+                     "<75e HighTemplar rear leash holds >=10.5t clear of armed enemies and behind frontline buffers"))))
+
+   (test-case "W42-5c: Worker-rush same-plateau <=15.5t sticky focus vs low-ground <=13.0t ramp leash, <=7.5t 24f pocket debounce, and <=10.5t off-screen home-defense clamp"
+     (define hx 38.5)
+     (define hy 141.5)
+     (define hz 12.0)
+     (define drones-8
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 9001 i) 'drone 37.5 (- 136.0 (* 0.2 i)) #:z hz #:order-ab 16)))
+     ;; 1. Same high-ground plateau (z=12.0, |dz|=0.0 < 0.45) at 14.8t (35.5, 127.0) -> focus-ee SELECTED (closes 13.6..15.5t dead-zone!)
+     (define probe-crest-same-z (mk-unit 9901 'probe 35.5 127.0 #:hp 20.0 #:shield 15.0 #:z 12.0))
+     (define fp-crest
+       (build-frame-perception 1200 drones-8 (list (mk-bldg 9000 'hatchery hx hy #:z hz))
+                               (list probe-crest-same-z) '() #:race 'Zerg))
+     (define bud-crest
+       (make-default-fairplay-tactical-budget
+        #:frame 1200 #:cam-x 37.0 #:cam-y 133.0 #:camera-fixated? #t
+        #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 1))
+     (define sq-crest (hash-ref (squad-registry-squads (make-squad-registry)) 'home-defense))
+     (define gnd-crest (fp-grid-query-radius (frame-perception-enemy-all-grid fp-crest) 36.5 131.0 16.0))
+     (define picked-crest (select-sticky-worker-rush-enemy sq-crest 1200 bud-crest 37.5 135.3 gnd-crest hx hy hz))
+     (check-not-false picked-crest "Same-plateau Probe at 14.8t (<=15.5t, |dz|<0.45) is focus-targeted")
+     (check-equal? (fp-entry-tag picked-crest) 9901)
+
+     ;; 2. Ramp slope / low-ground (z=10.6, |dz|=1.4 >= 0.45) at 14.0t (>13.0t) -> rejected (#f), and pocket hold debounces >=24f!
+     (define probe-slope-low-z (mk-unit 9901 'probe 35.5 127.8 #:hp 20.0 #:shield 15.0 #:z 10.6))
+     (define fp-slope
+       (build-frame-perception 1208 drones-8 (list (mk-bldg 9000 'hatchery hx hy #:z hz))
+                               (list probe-slope-low-z) '() #:race 'Zerg))
+     (define gnd-slope (fp-grid-query-radius (frame-perception-enemy-all-grid fp-slope) 36.5 131.0 16.0))
+     (check-false (select-sticky-worker-rush-enemy sq-crest 1208 bud-crest 37.5 135.3 gnd-slope hx hy hz)
+                  "Lower-elevation ramp Probe at 14.0t (>13.0t, |dz|>=0.45) must NOT lure workers down ramp")
+     (define reg-pock (make-squad-registry))
+     (define hd-pock (hash-ref (squad-registry-squads reg-pock) 'home-defense))
+     (set-squad-record-state! hd-pock 'commit)
+     (set-squad-record-anchor-x! hd-pock hx)
+     (set-squad-record-anchor-y! hd-pock hy)
+     (hash-set! (squad-registry-tether-map reg-pock) 0 (hasheq 'base-x hx 'base-y hy))
+     (define d8-tags (map (lambda (u) (hash-ref u 'id)) drones-8))
+     (for ([t (in-list d8-tags)]) (hash-set! (squad-registry-tag-owner reg-pock) t 'home-defense))
+     (define sv-pock (squad-view 'home-defense 'commit d8-tags #f 37.5 135.3 8.0 #f))
+     (define bs-1208 (step-squad-micro! reg-pock (make-squad-ability-state) fp-slope (list sv-pock)
+                                        (struct-copy fairplay-tactical-budget bud-crest [frame 1208] [cam-y 138.0])
+                                        (make-order-ledger)))
+     (define pock-b (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos)) bs-1208))
+     (check-not-false pock-b)
+     (check-true (<= (d2 hx hy (tactical-command-batch-target-x pock-b) (tactical-command-batch-target-y pock-b)) 7.5))
+     ;; +8f (<24f) with <2.0t shift emits ZERO swing-cancel reissue!
+     (define bs-1216 (step-squad-micro! reg-pock (make-squad-ability-state)
+                                        (build-frame-perception 1216 drones-8 (list (mk-bldg 9000 'hatchery hx hy #:z hz))
+                                                                (list (mk-unit 9901 'probe 35.8 127.6 #:z 10.6)) '() #:race 'Zerg)
+                                        (list sv-pock)
+                                        (struct-copy fairplay-tactical-budget bud-crest [frame 1216] [cam-y 138.0])
+                                        (make-order-ledger)))
+     (check-equal? bs-1216 '() "Inner-pocket hold debounces >=24f (<2.0t delta) so melee swings never cancel mid-windup")
+
+     ;; 3. Off-screen 'home-defense clamp <=10.5t of (home-x, home-y) & 28.0t 'batch-attack-pos (Probes at 24.5t, objective at 25.7t)
+     (set-squad-record-objective-x! hd-pock 35.0)
+     (set-squad-record-objective-y! hd-pock 116.0)
+     (set-squad-record-state! hd-pock 'stage)
+     (set-squad-record-state-entered-frame! hd-pock 1300)
+     (define probes-24t
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 9951 i) 'probe 35.5 (+ 117.0 (* 0.3 i)) #:z 8.0)))
+     (define fp-off24
+       (build-frame-perception 1310 drones-8 (list (mk-bldg 9000 'hatchery hx hy #:z hz))
+                               probes-24t '() #:race 'Zerg))
+     (define bud-glance
+       (make-default-fairplay-tactical-budget
+        #:frame 1310 #:cam-x 96.0 #:cam-y 96.0 #:camera-fixated? #t
+        #:focused-squad-id #f #:max-onscreen-batches 2 #:max-offscreen-batches 2))
+     (define off24-bs
+       (step-squad-micro! reg-pock (make-squad-ability-state) fp-off24
+                          (list (squad-view 'home-defense 'stage d8-tags #f 37.5 135.3 8.0 #f))
+                          bud-glance (make-order-ledger)))
+     (define off24-hd (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'home-defense)) off24-bs))
+     (check-not-false off24-hd "Off-screen home-defense emits clamped defensive batch during camera glance")
+     (check-equal? (tactical-command-batch-kind off24-hd) 'batch-attack-pos
+                   "Enemy rushers at 24.5t (<=28.0t) keep weapons ON ('batch-attack-pos), never passive 'batch-move")
+     (check-true (<= (d2 hx hy (tactical-command-batch-target-x off24-hd) (tactical-command-batch-target-y off24-hd)) 10.5)
+                 "Off-screen worker-rush 'home-defense clamps target to <=10.5t of (home-x, home-y)"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

@@ -426,6 +426,177 @@
   (define msq-un (hash-ref (squad-registry-squads reg-unarmed) 'main-army))
   (check-true (< (dist2d (squad-record-objective-x msq-un) (squad-record-objective-y msq-un) 118.0 114.0) 1.0)
               "Unarmed structure mop-up without armed backline keeps nearest structure (118, 114)"))
+
+;; -----------------------------------------------------------------------------
+;; 5. W42-BUG-7A: outer-siege-regroup? Holds Past 18 Supply vs 100-Sup Outer Siege
+;; -----------------------------------------------------------------------------
+(test-case "W42-1: outer-siege-regroup? holds 18..48-sup waves vs 100-sup outer siege until >=75 sup or >=188 total sup"
+  (define ths-3
+    (list (mk-bldg 'nexus 32.0 32.0)
+          (mk-bldg 'nexus 54.0 32.0)
+          (mk-bldg 'nexus 92.0 36.0)))
+  (define probes-60 (mk-many 'probe 60 34.0 34.0 3.0))
+  (define intent-os
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:harass-enabled? #f
+     #:primary-objective-xy '(156.0 . 156.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (92.0 . 36.0))))
+  ;; 100-supply enemy outer siege camping 3rd base at (98, 36): 10 Sieged Tanks (30) + 20 Marauders (40) + 30 Marines (30)
+  (define siege-100
+    (append (mk-many 'siege-tank-sieged 10 98.0 36.0 2.0)
+            (mk-many 'marauder 20 96.5 36.0 2.5)
+            (mk-many 'marine 30 96.0 35.5 2.5)))
+  (define reg-os (make-squad-registry))
+  ;; 20-supply wave (>= old 18.0 threshold!) MUST stay in reinforce-staging without trickling into home-defense!
+  (define wave-20 (append (mk-many 'stalker 6 50.0 32.0 1.2)
+                          (mk-many 'zealot 4 51.0 32.0 1.2)))
+  (define fp-os20
+    (build-frame-perception 15000 (append probes-60 wave-20) ths-3 siege-100 '()
+                            #:supply-used 80 #:supply-cap 200 #:race 'Protoss))
+  (step-squad-registry! reg-os fp-os20 #f intent-os)
+  (check-equal? (length (squad-registry-tags-for reg-os 'reinforce-staging)) 10
+                "20-sup wave (>=18) must stay pooled in reinforce-staging against 100-sup outer siege")
+  (check-equal? (length (squad-registry-tags-for reg-os 'home-defense)) 0)
+  ;; 48-supply wave (< 0.75 * 100 = 75.0) STILL holds outer-siege-regroup? = #t!
+  (define wave-48 (append wave-20
+                          (mk-many 'stalker 10 50.5 32.5 1.5)
+                          (mk-many 'zealot 4 51.5 32.5 1.5)))
+  (define fp-os48
+    (build-frame-perception 15040 (append probes-60 wave-48) ths-3 siege-100 '()
+                            #:supply-used 108 #:supply-cap 200 #:race 'Protoss))
+  (step-squad-registry! reg-os fp-os48 #f intent-os)
+  (check-equal? (length (squad-registry-tags-for reg-os 'reinforce-staging)) 24
+                "48-sup wave (<75.0 = 0.75 * 100) must still hold in reinforce-staging")
+  ;; 80-supply wave (>= max(56.0, 0.75 * 100.0) = 75.0) releases cohesively as one counter-siege ball!
+  (define wave-80 (append wave-48
+                          (mk-many 'immortal 4 50.0 33.0 1.2)
+                          (mk-many 'archon 4 51.0 33.0 1.2)))
+  (define fp-os80
+    (build-frame-perception 15080 (append probes-60 wave-80) ths-3 siege-100 '()
+                            #:supply-used 140 #:supply-cap 200 #:race 'Protoss))
+  (define-values (svs-80 _nd80 _hb80) (step-squad-registry! reg-os fp-os80 #f intent-os))
+  (check-equal? (length (squad-registry-tags-for reg-os 'reinforce-staging)) 0
+                "80-sup ball (>=75.0) releases outer-siege-regroup? together into home-defense")
+  (define hdv-80 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-80))
+  (check-not-false hdv-80)
+  (check-equal? (length (squad-view-unit-tags hdv-80)) (length wave-80)))
+
+;; -----------------------------------------------------------------------------
+;; 6. W42-BUG-1: Cliff-Geyser Inward Snap, Core-Tech Priority, 160f Spotter & 448f Stall Rotation
+;; -----------------------------------------------------------------------------
+(test-case "W42-2: Band 2c/3c prioritizes core tech over geyser, snaps geyser 3..4t inward, spots at >=160f & rotates stalled fog bldg at >=448f"
+  (define t-ths (list (mk-bldg 'orbital-command 32.0 32.0 #:sh 0.0)))
+  (define bio-army (append (mk-many 'marauder 10 162.6 68.0 1.2)
+                           (mk-many 'marine 12 162.2 68.4 1.2)))
+  (define medivac-spot (mk-unit 'medivac 76.0 154.0 #:id 910501 #:flying? #t #:cargo 0))
+  (define fog-ext
+    (hash-set* (mk-bldg 'extractor 171.0 69.0 #:id 910601 #:hp 500.0 #:sh 0.0)
+               'display-type 2 'snapshot? #t))
+  (define fog-pool
+    (hash-set* (mk-bldg 'spawning-pool 174.5 78.0 #:id 910602 #:hp 1000.0 #:sh 0.0)
+               'display-type 2 'snapshot? #t))
+  (define alt-fog-bax
+    (hash-set* (mk-bldg 'barracks 115.0 140.0 #:id 910603 #:hp 1000.0 #:sh 0.0)
+               'display-type 2 'snapshot? #t))
+  (define intent-fog
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:primary-objective-xy '(175.0 . 76.0)
+     #:defend-bases-xy '((32.0 . 32.0))))
+  ;; 2a. When SpawningPool (174.5, 78) and closer cliff-edge Extractor (171, 69) both exist, SpawningPool wins!
+  (define reg-prio (make-squad-registry))
+  (step-squad-registry! reg-prio
+                        (build-frame-perception 30000 bio-army t-ths '() (list fog-ext fog-pool)
+                                                #:supply-used 140 #:supply-cap 200 #:race 'Terran)
+                        #f intent-fog)
+  (define msq-prio (hash-ref (squad-registry-squads reg-prio) 'main-army))
+  (check-true (< (dist2d (squad-record-objective-x msq-prio) (squad-record-objective-y msq-prio) 174.5 78.0) 1.0)
+              "Core tech (SpawningPool) must score strictly ahead of closer cliff-edge Extractor")
+  ;; 2b. When cliff-edge Extractor (171, 69) IS selected, snap 3.0..4.0t inward toward (175, 76), spot at >=160f, rotate at >=448f!
+  (define reg-st (make-squad-registry))
+  (define (step-st! f)
+    (step-squad-registry! reg-st
+                          (build-frame-perception f (cons medivac-spot bio-army) t-ths '() (list fog-ext alt-fog-bax)
+                                                  #:supply-used 140 #:supply-cap 200 #:race 'Terran)
+                          #f intent-fog))
+  (step-st! 30000)
+  (define msq-0 (hash-ref (squad-registry-squads reg-st) 'main-army))
+  (define d-snap (dist2d (squad-record-objective-x msq-0) (squad-record-objective-y msq-0) 171.0 69.0))
+  (check-true (and (>= d-snap 3.0) (<= d-snap 4.0))
+              (format "Expected 3.0..4.0t inward geyser snap from (171, 69), got ~a" d-snap))
+  (check-true (< (dist2d (squad-record-objective-x msq-0) (squad-record-objective-y msq-0) 175.0 76.0)
+                 (dist2d 171.0 69.0 175.0 76.0)))
+  (step-st! 30165)
+  (check-equal? (squad-registry-owner-of reg-st 910501) 'recon-scout
+                ">=160f blind stall <15.5t from fog-snapshot structure dispatches 1 flying Medivac spotter")
+  (step-st! 30460)
+  (define msq-rot (hash-ref (squad-registry-squads reg-st) 'main-army))
+  (check-true (> (dist2d (squad-record-objective-x msq-rot) (squad-record-objective-y msq-rot) 171.0 69.0) 20.0)
+              ">=448f stalled fog-snapshot Extractor with <2.5t move and 0 damage must rotate away for 672f")
+  (step-st! 30800)
+  (check-true (> (dist2d (squad-record-objective-x msq-rot) (squad-record-objective-y msq-rot) 171.0 69.0) 20.0)
+              "Stalled fog-snapshot Extractor stays deprioritized across the 672f cooldown window")
+  ;; 2c. Negative Guard: Active HP damage resets stall timer so a structure taking damage is NEVER rotated away!
+  (define reg-dmg (make-squad-registry))
+  (for ([step-i (in-range 6)])
+    (define f (+ 32000 (* step-i 100)))
+    (define dmg-ext (hash-set fog-ext 'hp (- 500.0 (* step-i 40.0))))
+    (step-squad-registry! reg-dmg
+                          (build-frame-perception f bio-army t-ths '() (list dmg-ext alt-fog-bax)
+                                                  #:supply-used 140 #:supply-cap 200 #:race 'Terran)
+                          #f intent-fog))
+  (define msq-dmg (hash-ref (squad-registry-squads reg-dmg) 'main-army))
+  (check-true (< (dist2d (squad-record-objective-x msq-dmg) (squad-record-objective-y msq-dmg) 171.0 69.0) 4.5)
+              "Structure actively losing HP must NOT stall-rotate even after 500f"))
+
+;; -----------------------------------------------------------------------------
+;; 7. W42-BUG-6B: <72e HighTemplar Rear Energy-Charge Staging Until >=72e
+;; -----------------------------------------------------------------------------
+(test-case "W42-3: 50..71e HighTemplar holds in reinforce-staging with Storm/TemplarArchive until >=72e (except last-stand)"
+  (define p-bldgs
+    (list (mk-bldg 'nexus 32.0 32.0)
+          (mk-bldg 'nexus 54.0 32.0)
+          (mk-bldg 'templar-archive 36.0 35.0)))
+  (define intent-ht
+    (make-default-macro-tactical-intent
+     #:posture 'macro-expand
+     #:harass-enabled? #f
+     #:primary-objective-xy '(150.0 . 150.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (define core-32 (append (mk-many 'stalker 10 88.0 88.0 1.5)
+                          (mk-many 'zealot 6 89.0 88.5 1.5)))
+  (define escort-pr (mk-unit 'warp-prism 86.0 86.0 #:id 920001 #:flying? #t))
+  (define ht-50 (mk-unit 'high-templar 85.5 85.5 #:id 920101 #:energy 50.0))
+  (define ht-68 (mk-unit 'high-templar 55.0 33.0 #:id 920102 #:energy 68.0))
+  (define reg-ht (make-squad-registry))
+  (step-squad-registry! reg-ht
+                        (build-frame-perception 22000 (append (list escort-pr ht-50 ht-68) core-32) p-bldgs '() '()
+                                                #:supply-used 186 #:supply-cap 200 #:race 'Protoss)
+                        #f intent-ht #:ally-upgrades '(psi-storm))
+  (check-equal? (squad-registry-owner-of reg-ht 920101) 'reinforce-staging
+                "50e HT (even warped near escort Prism at 186/200 sup) must hold in reinforce-staging to charge Storm")
+  (check-equal? (squad-registry-owner-of reg-ht 920102) 'reinforce-staging
+                "68e HT (<72e) must stay in reinforce-staging until >=72e")
+  ;; Once charged to >=75e (>=72e), both HighTemplars merge cleanly into main-army!
+  (define ht-75a (hash-set ht-50 'energy 75.0))
+  (define ht-75b (hash-set* ht-68 'energy 75.0 'x 86.0 'y 86.0))
+  (step-squad-registry! reg-ht
+                        (build-frame-perception 22320 (append (list escort-pr ht-75a ht-75b) core-32) p-bldgs '() '()
+                                                #:supply-used 186 #:supply-cap 200 #:race 'Protoss)
+                        #f intent-ht #:ally-upgrades '(psi-storm))
+  (check-equal? (squad-registry-owner-of reg-ht 920101) 'main-army ">=72e charged HT promotes into main-army")
+  (check-equal? (squad-registry-owner-of reg-ht 920102) 'main-army ">=72e charged HT promotes into main-army")
+  ;; Last-stand crisis (<14t of Main Nexus): 55e HT immediately joins emergency home-defense!
+  (define reg-ls (make-squad-registry))
+  (define ht-ls (mk-unit 'high-templar 34.0 33.0 #:id 920201 #:energy 55.0))
+  (define breach-mar (mk-many 'marauder 4 38.0 34.0 1.0))
+  (step-squad-registry! reg-ls
+                        (build-frame-perception 23000 (list ht-ls) p-bldgs breach-mar '()
+                                                #:supply-used 60 #:supply-cap 100 #:race 'Protoss)
+                        #f intent-ht #:ally-upgrades '(psi-storm))
+  (check-equal? (squad-registry-owner-of reg-ls 920201) 'home-defense
+                "Main-base last-stand breach (<14t) releases <72e HT immediately into home-defense"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))
