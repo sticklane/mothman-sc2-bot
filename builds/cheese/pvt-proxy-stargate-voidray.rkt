@@ -29,7 +29,9 @@
 
   #:branches
   ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
-   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+   [(and (time>= 135.0)
+         (not (started? stargate))
+         (enemy-rush-detected?)) ; pro-data: pre-Stargate genuine multi-unit rush only, never lone Reaper/scout poke
     -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff

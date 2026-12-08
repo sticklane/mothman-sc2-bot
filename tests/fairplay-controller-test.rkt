@@ -43,7 +43,10 @@
                   evaluate-xelnaga-watchtower-scout-holds
                   hallucination-recon-scout-unit?
                   prepare-ally-units-for-tactics
-                  rt-zero-econ-last-stand?)
+                  rt-zero-econ-last-stand?
+                  live-bot-runtime-posture
+                  rt-l2-scratch
+                  rt-cheese-committed?)
          (only-in "../lib/sc2-protobuf-ws.rkt"
                   encode-uint32
                   encode-int32
@@ -4679,7 +4682,277 @@
        (controller-step-results->trace-events (list (cons 200 r-src) (cons 236 r-j260) (cons 240 r-g264)) #:initial-cam-xy '(32.0 . 32.0))
        320 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags (seteqv 99101 99102) #:strict-bot? #t))
     (check-equal? (hash-ref (hash-ref aud-xf 'metrics) 'decel_skips) 0)
-    (check-equal? (hash-ref (hash-ref aud-xf 'metrics) 'offscreen_viewport_violations) 0))))
+    (check-equal? (hash-ref (hash-ref aud-xf 'metrics) 'offscreen_viewport_violations) 0))
+
+  (test-case "W44-P0-1 (a/b): Random first-sighting mismatch pivot (>45s) & bo-executor abort proxy builder recall"
+    ;; (a) Random ('Unknown) enemy first sighted at 70.7s as 'Protoss while running zvz-13-12-ling-bane
+    ;;     immediately pivots rt-cheese-state to 'fallback instead of freezing past 45.0s
+    (define rt-rnd (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvz-13-12-ling-bane))
+    (define (mk-rnd-obs f er)
+      (hash 'frame f 'race 'Zerg 'enemy-race er
+            'minerals 180 'gas 50 'supply-used 14 'supply-cap 22
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'ally-buildings (list (hash 'id 87101 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 87102 'type 'spawning-pool 'x 35.0 'y 30.0 'hp 900 'max-hp 900 'build-progress 1.0))
+            'ally-units (for/list ([i (in-range 13)])
+                          (hash 'id (+ 87201 i) 'type 'drone 'x 30.0 'y 32.0 'hp 40 'max-hp 40))))
+    (void (step-live-bot-runtime! rt-rnd (mk-rnd-obs 224 'Unknown)))
+    (void (step-live-bot-runtime! rt-rnd (mk-rnd-obs 1120 'Unknown))) ; 50.0s (>45.0s): still unrevealed Random
+    (check-true (cheese-mode-active? rt-rnd))
+    (define r-rev (step-live-bot-runtime! rt-rnd (mk-rnd-obs 1584 'Protoss))) ; 70.7s first sighting: Protoss != zvz
+    (check-equal? (rt-cheese-phase rt-rnd) 'fallback)
+    (check-true (hash-ref (rt-cheese-state rt-rnd) 'fallback-triggered? #f))
+    (check-false (cheese-mode-active? rt-rnd))
+    (check-false (regexp-match? #rx"zvz-13-12" (hash-ref (hash-ref r-rev 'telemetry) 'priority-log-line "")))
+
+    ;; (b) Declarative bo-executor abort immediately syncs rt-cheese-state to 'fallback
+    ;;     and recalls pre-dispatched walking proxy SCV (321 -> MOVE 16 home) on the same step
+    (define rt-ab (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvp-proxy-2rax-marauder))
+    (define (mk-ab-obs f enemy-bldgs pscv-x pscv-y proxy-ab)
+      (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+            'minerals 250 'gas 50 'supply-used 15 'supply-cap 23
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+            'ally-buildings (list (hash 'id 87301 'type 'command-center 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 87302 'type 'supply-depot 'x 36.0 'y 35.0 'hp 400 'max-hp 400 'build-progress 1.0))
+            'ally-units (cons (hash 'id 87499 'type 'scv 'x pscv-x 'y pscv-y 'hp 45 'max-hp 45 'order-ability-id proxy-ab)
+                              (for/list ([i (in-range 14)])
+                                (hash 'id (+ 87401 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45)))
+            'enemy-buildings enemy-bldgs))
+    (for ([f '(400 408 416)])
+      (void (step-live-bot-runtime! rt-ab (mk-ab-obs f '() 33.0 33.0 0))))
+    (check-true (cheese-mode-active? rt-ab))
+    (define disp-pws (hash-ref (rt-cheese-state rt-ab) 'dispatched-proxy-builder-tags '()))
+    (check-true (pair? disp-pws) "Expected proxy SCV to be dispatched before bo-executor abort")
+    (define pwid0 (car disp-pws))
+    (define cannon-rush-bldgs
+      (list (hash 'id 87501 'type 'pylon 'x 40.0 'y 34.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 87502 'type 'photon-cannon 'x 41.5 'y 34.0 'hp 150 'max-hp 150 'shield 150 'max-shield 150 'build-progress 0.70)))
+    (define r-ab
+      (step-live-bot-runtime!
+       rt-ab
+       (hash 'frame 1748 'race 'Terran 'enemy-race 'Protoss
+             'minerals 250 'gas 50 'supply-used 15 'supply-cap 23
+             'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+             'ally-buildings (list (hash 'id 87301 'type 'command-center 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                   (hash 'id 87302 'type 'supply-depot 'x 36.0 'y 35.0 'hp 400 'max-hp 400 'build-progress 1.0))
+             'ally-units (for/list ([i (in-range 15)])
+                           (define wid (if (= i 14) 87499 (+ 87401 i)))
+                           (hash 'id wid 'type 'scv
+                                 'x (if (= wid pwid0) 92.0 30.0)
+                                 'y (if (= wid pwid0) 92.0 32.0)
+                                 'hp 45 'max-hp 45
+                                 'order-ability-id (if (= wid pwid0) 321 0)))
+             'enemy-buildings cannon-rush-bldgs)))
+    (check-equal? (rt-cheese-phase rt-ab) 'fallback)
+    (check-false (cheese-mode-active? rt-ab))
+    (define ab-cmds (fairplay-step-result-wire-unit-commands (hash-ref r-ab 'fairplay-step-result)))
+    (check-false (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 321)) ab-cmds))
+    (check-true (and (ormap (lambda (c) (and (= (fairplay-unit-cmd-ability-id c) 16)
+                                             (memv pwid0 (fairplay-unit-cmd-unit-tags c))))
+                            ab-cmds)
+                     #t)))
+
+  (test-case "W44-P0-1 (c): Fog-blind 30.0s cheese-edge-detected? holds mid-map commit & presses in counter-timing on arrival"
+    (define rt-rr (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvt-26d-roach-ravager-bust))
+    (define (mk-rr-obs f army-x army-y bel-eval)
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+            'minerals 250 'gas 50 'supply-used 62 'supply-cap 76
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+            'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+            'enemy-believed-army-value bel-eval
+            'ally-buildings (list (hash 'id 87601 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 87602 'type 'hatchery 'x 58.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 87603 'type 'spawning-pool 'x 35.0 'y 30.0 'hp 900 'max-hp 900 'build-progress 1.0)
+                                  (hash 'id 87604 'type 'roach-warren 'x 36.0 'y 34.0 'hp 850 'max-hp 850 'build-progress 1.0))
+            'ally-units (append (for/list ([i (in-range 19)])
+                                  (hash 'id (+ 87610 i) 'type 'drone 'x 30.0 'y 32.0 'hp 40 'max-hp 40))
+                                (for/list ([i (in-range 12)])
+                                  (hash 'id (+ 87640 i) 'type 'roach 'x army-x 'y army-y 'hp 145 'max-hp 145))
+                                (for/list ([i (in-range 4)])
+                                  (hash 'id (+ 87660 i) 'type 'ravager 'x army-x 'y army-y 'hp 120 'max-hp 120))
+                                (for/list ([i (in-range 8)])
+                                  (hash 'id (+ 87670 i) 'type 'zergling 'x army-x 'y army-y 'hp 35 'max-hp 35)))))
+    ;; Commit at 280.4s (f=6280 >= 280.0s hit-trigger) with 2,200 Roach-Ravager-Ling vs 625 believed (0 visible in fog)
+    (void (step-live-bot-runtime! rt-rr (mk-rr-obs 6280 60.0 60.0 625.0)))
+    (check-equal? (rt-cheese-phase rt-rr) 'commit)
+    (check-equal? (live-bot-runtime-posture rt-rr) 'cheese-commit)
+    ;; 31.1s later (311.4s, f=6976) mid-map at (92, 92) (>26t from enemy bases, 0 kills): MUST stay in 'commit!
+    (void (step-live-bot-runtime! rt-rr (mk-rr-obs 6976 92.0 92.0 625.0)))
+    (check-equal? (rt-cheese-phase rt-rr) 'commit)
+    (check-equal? (live-bot-runtime-posture rt-rr) 'cheese-commit)
+    ;; Even near enemy natural (126, 142, <=26t), if believed enemy army is 2,300 (2,400 < 1.15 * 2,300 despite 0 visible), hold 'commit!
+    (void (step-live-bot-runtime! rt-rr (mk-rr-obs 7000 126.0 142.0 2300.0)))
+    (check-equal? (rt-cheese-phase rt-rr) 'commit)
+    ;; At enemy natural (<=26t) with >=1.15x believed army edge (2,000 vs 625): graduates to 'follow-up in 'counter-timing!
+    (void (step-live-bot-runtime! rt-rr (mk-rr-obs 7025 126.0 142.0 625.0)))
+    (check-equal? (rt-cheese-phase rt-rr) 'follow-up)
+    (check-true (hash-ref (rt-cheese-state rt-rr) 'edge-detected? #f))
+    (check-equal? (live-bot-runtime-posture rt-rr) 'counter-timing))
+
+  (test-case "W44-P0-2: [(addon) pad-blocked lift starvation guards & rt-addon-swap-state landing pad deduplication"
+    (define open-grids
+      (hash 'width 200 'height 200
+            'placement-pred (lambda (_x _y) #t)
+            'pathing-pred (lambda (_x _y) #t)))
+    ;; (a) Never lift a stranded non-cheese proxy Barracks or the last grounded Barracks when Factory=0 or defend-rush
+    (define rt-ad (make-live-bot-runtime #:race 'Terran))
+    (define (mk-ad-obs f extra-bldgs enemies)
+      (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+            'minerals 300 'gas 120 'supply-used 21 'supply-cap 31
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids open-grids
+            'ally-buildings (append (list (hash 'id 87701 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'order-count 1)
+                                          (hash 'id 87702 'type 'refinery 'x 36.0 'y 28.0 'hp 500 'max-hp 500 'build-progress 1.0)
+                                          (hash 'id 87703 'type 'supply-depot 'x 40.5 'y 33.5 'hp 400 'max-hp 400 'build-progress 1.0)
+                                          ;; Home Barracks 87711 has East addon pad (40.5, 33.5) blocked by Depot 87703
+                                          (hash 'id 87711 'type 'barracks 'x 38.0 'y 34.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 0)
+                                          ;; Stranded forward proxy Barracks 87710 (>40t from Main, <210s so Pass 0e lift not active)
+                                          (hash 'id 87710 'type 'barracks 'x 104.0 'y 104.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'order-count 0))
+                                    extra-bldgs)
+            'ally-units (for/list ([i (in-range 16)])
+                          (hash 'id (+ 87730 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+            'enemy-units enemies))
+    (for ([f '(1800 1808 1816)])
+      (define r0 (step-live-bot-runtime! rt-ad (mk-ad-obs f '() '())))
+      (define c0 (fairplay-step-result-wire-unit-commands (hash-ref r0 'fairplay-step-result)))
+      ;; Wait: 2 grounded Rax exist (87711 + 87710), check 87710 stranded proxy is NEVER lifted by [(addon)!
+      (check-false (ormap (lambda (c) (and (= (fairplay-unit-cmd-ability-id c) 3679)
+                                           (memv 87710 (fairplay-unit-cmd-unit-tags c))))
+                          c0)))
+    ;; With ONLY 1 grounded Barracks (no 87710) and 0 Factories (or defend-rush), 87711 MUST stay grounded!
+    (define rt-ad1 (make-live-bot-runtime #:race 'Terran))
+    (for ([f '(1800 1808 1816)])
+      (define obs1
+        (hash-set (mk-ad-obs f '() '()) 'ally-buildings
+                  (filter (lambda (b) (not (= (hash-ref b 'id 0) 87710)))
+                          (hash-ref (mk-ad-obs f '() '()) 'ally-buildings))))
+      (define r1 (step-live-bot-runtime! rt-ad1 obs1))
+      (define c1 (fairplay-step-result-wire-unit-commands (hash-ref r1 'fairplay-step-result)))
+      (check-false (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 3679)) c1)))
+
+    ;; (b) Two airborne barracks-flying (87810 in-flight order-count=1, 87811 order-count=0) never share the same landing tile
+    (define rt-dup (make-live-bot-runtime #:race 'Terran))
+    (define (mk-dup-obs f b1-oc include-b2?)
+      (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+            'minerals 200 'gas 50 'supply-used 24 'supply-cap 39
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+            'ally-buildings (append (list (hash 'id 87801 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'order-count 1)
+                                          (hash 'id 87810 'type 'barracks-flying 'x 98.0 'y 96.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'flying? #t 'order-count b1-oc))
+                                    (if include-b2?
+                                        (list (hash 'id 87811 'type 'barracks-flying 'x 102.0 'y 96.0 'hp 1000 'max-hp 1000 'build-progress 1.0 'flying? #t 'order-count 0))
+                                        '()))
+            'ally-units (for/list ([i (in-range 12)])
+                          (hash 'id (+ 87830 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))))
+    (define land1-xy #f)
+    (for ([f '(4768 4772 4776)] #:unless land1-xy)
+      (define r (step-live-bot-runtime! rt-dup (mk-dup-obs f 0 #f)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 3678) (memv 87810 (fairplay-unit-cmd-unit-tags c)))
+          (set! land1-xy (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))))
+    (check-true (pair? land1-xy))
+    (define land2-xy #f)
+    (for ([f '(4784 4788 4792)] #:unless land2-xy)
+      (define r (step-live-bot-runtime! rt-dup (mk-dup-obs f 1 #t))) ; 87810 has order-count=1 in flight!
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 3678) (memv 87811 (fairplay-unit-cmd-unit-tags c)))
+          (set! land2-xy (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))))
+    (check-true (pair? land2-xy))
+    (check-true (>= (sqrt (+ (sqr (- (car land1-xy) (car land2-xy)))
+                             (sqr (- (cdr land1-xy) (cdr land2-xy)))))
+                    2.9)))
+
+  (test-case "W44-P0-3: Exclude viper, infestor, infestor-burrowed, and high-templar from CG 1 and wire Attack-Move (23)"
+    (for ([cfg (in-list (list (list 'Zerg 'roach '(viper infestor infestor-burrowed))
+                              (list 'Protoss 'stalker '(high-templar))))])
+      (define r-sym (car cfg))
+      (define combat-sym (cadr cfg))
+      (define caster-syms (caddr cfg))
+      (define rt-c (make-live-bot-runtime #:race r-sym))
+      (set-rt-skip-build-order?! rt-c #t)
+      (define combat-tags (for/list ([i (in-range 10)]) (+ 87901 i)))
+      (define caster-tags (for/list ([i (in-range (length caster-syms))]) (+ 87951 i)))
+      (define (mk-c-obs f ax ay)
+        (hash 'frame f 'race r-sym 'enemy-race 'Terran
+              'minerals 0 'gas 0 'supply-used 40 'supply-cap 60
+              'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+              'ally-buildings (list (hash 'id 87900 'type (if (eq? r-sym 'Zerg) 'hatchery 'nexus)
+                                          'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+              'ally-units (append (for/list ([t (in-list combat-tags)] [i (in-naturals)])
+                                    (hash 'id t 'type combat-sym 'x (+ ax (* 0.4 i)) 'y ay
+                                          'hp 145 'max-hp 145 'shield 80 'max-shield 80))
+                                  (for/list ([t (in-list caster-tags)] [cs (in-list caster-syms)] [i (in-naturals)])
+                                    (hash 'id t 'type cs 'x (+ ax (* 0.5 i)) 'y (- ay 1.0)
+                                          'hp 90 'max-hp 90 'shield 40 'max-shield 40 'energy 30.0)))
+              'enemy-buildings (list (hash 'id 87990 'type 'command-center 'x 152.0 'y 152.0 'hp 1500 'max-hp 1500))))
+      ;; Pre-poison CG 1 with caster-tags to verify runtime purges them and binds them exclusively into CG 9
+      (attention-controller-bind-control-group! (rt-attention-controller rt-c) 1 caster-tags #:append? #f)
+      (for ([f '(4 8 16 24 64 112)])
+        (define ax (if (< f 32) 34.0 88.0)) ; on-screen at (34, 32) first, then off-screen at (88, 88)!
+        (define ay (if (< f 32) 32.0 88.0))
+        (when (>= f 32)
+          ;; Keep camera at home (32, 32) on an off-screen step to exercise CG 1 minimap Attack-Move recall
+          (void))
+        (define r (step-live-bot-runtime! rt-c (mk-c-obs f ax ay)))
+        (define fb (fairplay-step-result-feedback (hash-ref r 'fairplay-step-result)))
+        (define cgs (attention-feedback-bound-control-group-tags fb))
+        (define cg1 (hash-ref cgs 1 '()))
+        (define cg9 (hash-ref cgs 9 '()))
+        (for ([ct (in-list caster-tags)])
+          (check-false (and (memv ct cg1) #t) "Primary fragile caster must NEVER appear in CG 1")
+          (when (>= f 8)
+            (check-true (and (memv ct cg9) #t) "On-screen primary fragile caster must bind into CG 9")))
+        (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+          (when (= (fairplay-unit-cmd-ability-id cmd) 23)
+            (for ([ct (in-list caster-tags)])
+              (check-false (and (memv ct (fairplay-unit-cmd-unit-tags cmd)) #t)
+                           "Primary fragile caster must NEVER receive wire Attack-Move (23)")))))))
+
+  (test-case "W44-P1-1: Pre-Pool Zerg worker-rush keeps >=5 miners and executes batched 4+ pure MOVE kite arcs with 0 FP4"
+    (define rt-zk (make-live-bot-runtime #:race 'Zerg))
+    (define drone-tags (for/list ([i (in-range 14)]) (+ 88001 i)))
+    (define drone-set (list->seteqv drone-tags))
+    (define (mk-zk-obs f pool-bp pool-hp)
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+            'minerals 95 'gas 0 'supply-used 14 'supply-cap 22
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+            'mineral-patches (for/list ([i (in-range 6)])
+                               (hash 'id (+ 88901 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500))
+            'ally-buildings (list (hash 'id 88000 'type 'hatchery 'x 32.0 'y 32.0 'z 12.0 'hp 1400.0 'max-hp 1500.0 'build-progress 1.0)
+                                  (hash 'id 87999 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp pool-hp 'max-hp 900.0 'build-progress pool-bp))
+            'ally-units (for/list ([t (in-list drone-tags)] [i (in-naturals)])
+                          (hash 'id t 'type 'drone
+                                'x (if (< i 5) 26.5 (+ 33.5 (* 0.35 (- i 5))))
+                                'y (if (< i 5) (+ 29.5 (* 1.0 i)) 33.0)
+                                'z 12.0 'hp 40.0 'max-hp 40.0))
+            'enemy-units (for/list ([i (in-range 13)])
+                           (hash 'id (+ 88201 i) 'type 'probe 'x (+ 35.5 (* 0.25 i)) 'y 33.5 'z 12.0
+                                 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
+    (define step-pairs '())
+    (define kite-move-batches 0)
+    (for ([f (in-range 968 1060 4)])
+      (define r (step-live-bot-runtime! rt-zk (mk-zk-obs f 0.45 850.0)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! step-pairs (cons (cons f fp-r) step-pairs))
+      (define leased (hash-ref (hash-ref r 'telemetry) 'leased-def-worker-tags))
+      (check-true (<= (length leased) 9) "14 plateau Drones minus >=5 miners reserves <=9 kiting Drones")
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define d-in-cmd (filter (lambda (t) (set-member? drone-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (pair? d-in-cmd)
+          (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 23 "Zero Attack (23) orders allowed while pre-Pool kiting")
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16)
+            (check-true (>= (length d-in-cmd) 4) "Pre-Pool kite MOVE (16) must be batched (4+ Drones)")
+            (set! kite-move-batches (add1 kite-move-batches))))))
+    (check-true (>= kite-move-batches 2) "Expected batched pure MOVE (16) kite-retreat orbit batches")
+    (define aud-zk
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse step-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       1100 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags drone-set #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-zk 'metrics) 'drill_stack_violations) 0)
+    (check-equal? (hash-ref (hash-ref aud-zk 'metrics) 'decel_skips) 0)
+    (check-equal? (hash-ref (hash-ref aud-zk 'metrics) 'offscreen_viewport_violations) 0)
+    ;; Once SpawningPool HP drops below 0.55 (450/900 = 0.50), emergency defense lifts kite-only mode
+    (define r-lowhp (step-live-bot-runtime! rt-zk (mk-zk-obs 1072 0.65 450.0)))
+    (check-true (> (length (hash-ref (hash-ref r-lowhp 'telemetry) 'leased-def-worker-tags)) 9)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

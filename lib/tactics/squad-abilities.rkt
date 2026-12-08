@@ -413,9 +413,53 @@
                   (memv 28 buffs)))))) ; sc2-constant: BuffId StimpackMarauder = 28
 
 (define ACTIVE-CHANNEL-ORDER-ABILITY-IDS
-  ;; 173 Graviton Beam, 249 Neural Parasite, 401 Yamato Cannon, 1766 Archon Warp,
-  ;; 2069/2073 Viper Consume, 2324 Cyclone Lock-On, 2358 Tactical Jump, 2714 Steady Targeting
-  '(173 249 401 1766 2069 2073 2324 2358 2714))
+  ;; 173 Graviton Beam, 249 Neural Parasite, 290/2069/2073 Viper Consume, 401 Yamato Cannon,
+  ;; 1766 Archon Warp, 2324 Cyclone Lock-On, 2358 Tactical Jump, 2714 Steady Targeting
+  '(173 249 290 401 1766 2069 2073 2324 2358 2714))
+
+(define (zerg-structure-default-max-hp sym fallback)
+  (case sym
+    [(hatchery) 1500.0] ; sc2-constant: LotV Zerg structure max HP
+    [(lair) 1800.0]
+    [(hive) 2500.0]
+    [(spawning-pool greater-spire) 1000.0]
+    [(roach-warren baneling-nest hydralisk-den infestation-pit lurker-den lurker-den-mp spire ultralisk-cavern nydus-network) 850.0]
+    [(evolution-chamber) 750.0]
+    [(extractor extractor-rich) 500.0]
+    [else (flmax 1.0 fallback)]))
+
+(define (zerg-healthy-consume-bldg-score bh)
+  (cond
+    [(not (hash? bh)) 0.0]
+    [else
+     (define sym (uh-sym bh))
+     (define prog (to-fl (hash-ref bh 'build-progress (hash-ref bh 'progress 1.0)) 1.0))
+     (define hp (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health 0.0)) 0.0))
+     (define raw-max (flmax (to-fl (hash-ref bh 'max-hp 0.0) 0.0)
+                            (flmax (to-fl (hash-ref bh 'max-health 0.0) 0.0)
+                                   (to-fl (hash-ref bh 'health-max 0.0) 0.0))))
+     (define mhp (if (fl> raw-max 0.0) (flmax raw-max hp) (zerg-structure-default-max-hp sym hp)))
+     (cond
+       [(or (fl< prog 0.999)
+            (fl< hp 400.0) ; physics: >=400.0 HP healthy Zerg Consume floor
+            (fl< (fl/ hp (flmax 1.0 mhp)) 0.60)) ; governor-param: >=0.60 HP ratio prevents starving structures
+        0.0]
+       [(memq sym '(hatchery lair hive evolution-chamber extractor extractor-rich spawning-pool roach-warren))
+        (fl+ 135.0 (fl* 0.04 hp))]
+       [(memq sym '(baneling-nest hydralisk-den infestation-pit lurker-den lurker-den-mp
+                    spire greater-spire ultralisk-cavern nydus-network))
+        (fl+ 75.0 (fl* 0.03 hp))]
+       [else 0.0])]))
+
+(define (zerg-healthy-consume-bldg-max-casters bh)
+  (define sym (uh-sym bh))
+  (define hp (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health 0.0)) 0.0))
+  (define raw-max (flmax (to-fl (hash-ref bh 'max-hp 0.0) 0.0)
+                         (flmax (to-fl (hash-ref bh 'max-health 0.0) 0.0)
+                                (to-fl (hash-ref bh 'health-max 0.0) 0.0))))
+  (define mhp (if (fl> raw-max 0.0) (flmax raw-max hp) (zerg-structure-default-max-hp sym hp)))
+  (define safe-floor (flmax 400.0 (fl* 0.60 mhp)))
+  (max 1 (+ 1 (max 0 (exact-floor (fl/ (flmax 0.0 (fl- hp safe-floor)) 200.0)))))) ; physics: 200.0 HP max drain per Viper Consume
 
 (define APPROACH-CAST-ORDER-ABILITY-IDS
   ;; 74 Fungal, 140 Feedback, 1036 Psi Storm, 1526 Force Field, 1628 EMP,
@@ -1610,6 +1654,8 @@
                                #:push-target-xy [push-target-xy #f]
                                #:harass-anchor-xy [harass-anchor-xy #f]
                                #:known-enemy-pts [known-enemy-pts '()]
+                               #:owm-tech-entropy [owm-tech-entropy 0.0]
+                               #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
                                #:max-batches [max-batches 2]
                                #:max-offscreen-batches [max-offscreen-batches #f])
   (define frame (fairplay-tactical-budget-frame budget))
@@ -1800,6 +1846,30 @@
                       urgent-transfuse-ally?))
              (begin (hash-set! seen-onscreen qid #t) (cons qu acc))
              acc)])))
+  ;; Augment onscreen-units with viewport-visible held Vipers & Sentries so on-screen
+  ;; <75e/<110e home/rear Consume, pre-impact GuardianShield, and peacetime Hallucination
+  ;; recon always service visible casters regardless of primary squad slice.
+  (define caster-onscreen-units
+    (for/fold ([acc queen-onscreen-units])
+              ([ce (in-list (frame-perception-ally-spellcasters fp))])
+      (define cu (if (fp-entry? ce) (fp-entry-unit ce) ce))
+      (define cid (if (hash? cu) (uh-tag cu) 0))
+      (cond
+        [(or (<= cid 0)
+             (not (memq (uh-sym cu) '(viper sentry)))
+             (hash-has-key? seen-onscreen cid)
+             (hash-has-key? acted-tags cid)
+             (eq? (hash-ref cu 'hallucination? (hash-ref cu 'is-hallucination #f)) #t)
+             (eq? (resolved-batch-owner cid sid) 'recon-scout))
+         acc]
+        [(unit-channel-or-swing-locked? st oledger cu frame)
+         (hash-set! acted-tags cid #t)
+         acc]
+        [else
+         (define-values (cx0 cy0) (uh-xy cu cam-x cam-y))
+         (if (point-in-budget-viewport? budget cx0 cy0)
+             (begin (hash-set! seen-onscreen cid #t) (cons cu acc))
+             acc)])))
   ;; Include up to 6 healthy (hp >= 25) on-screen mining SCVs when a friendly Bunker, PF, Tank, or Thor is damaged or threatened <=18t
   (define repair-anchor-xy
     (let ([ag0 (frame-perception-ally-all-grid fp)]
@@ -1821,7 +1891,7 @@
              (cons (fp-entry-x ae) (fp-entry-y ae))))))
   (define onscreen-units
     (if (not repair-anchor-xy)
-        queen-onscreen-units
+        caster-onscreen-units
         (let* ([rax (car repair-anchor-xy)] [ray (cdr repair-anchor-xy)]
                [sorted-ws
                 (sort (for/fold ([wacc '()]) ([we (in-list (frame-perception-ally-workers fp))])
@@ -1829,7 +1899,7 @@
                         (if (and (hash? wu) (eq? (uh-sym wu) 'scv)) (cons wu wacc) wacc))
                       <
                       #:key (lambda (wu) (let-values ([(wx wy) (uh-xy wu rax ray)]) (dist2d wx wy rax ray))))])
-          (for/fold ([acc queen-onscreen-units] [added 0] #:result acc) ([wu (in-list sorted-ws)])
+          (for/fold ([acc caster-onscreen-units] [added 0] #:result acc) ([wu (in-list sorted-ws)])
             (define wid (uh-tag wu))
             (define-values (wx wy) (uh-xy wu cam-x cam-y))
             (define constructing?
@@ -4032,6 +4102,16 @@
                                  lurker lurker-mp lurker-burrowed lurker-mp-burrowed))
                          (cons (uh-tag u) acc)
                          acc))))
+         (when (pair? (fp-grid-query-radius (frame-perception-ally-all-grid fp)
+                                            map-enemy-x map-enemy-y 14.0)) ; physics: 14.0t live friendly vision of enemy main
+           (hash-set! mode-ht-sp 'last-enemy-main-seen-frame frame))
+         (define eff-enemy-staleness-sec
+           (let ([explicit-st (to-fl owm-enemy-staleness-sec -1.0)])
+             (if (fl>= explicit-st 0.0)
+                 explicit-st
+                 (fl/ (exact->inexact
+                       (max 0 (- frame (hash-ref mode-ht-sp 'last-enemy-main-seen-frame -9999))))
+                      22.4)))) ; sc2-constant: 22.4 Faster frames per game second
          (define trial-claims (clone-spell-claims claims))
          (define raw-s-dirs
            (step-pro-spellcaster-micro!
@@ -4056,7 +4136,9 @@
             #:enemy-base-y map-enemy-y
             #:inject-queen-tags inject-queen-tags
             #:exclude-tags dedicated-excl-tags
-            #:perception fp))
+            #:perception fp
+            #:owm-tech-entropy owm-tech-entropy
+            #:owm-enemy-staleness-sec eff-enemy-staleness-sec))
          (define-values (rep-dirs combat-s-dirs)
            (partition (lambda (sd) (eq? (spell-directive-ability sd) 'repair)) raw-s-dirs))
          (set! deferred-repair-dirs rep-dirs)
@@ -4065,6 +4147,7 @@
            (define tm (spell-directive-target-mode sd))
            (define ab0 (spell-directive-ability sd))
            (cond
+             [(eq? ab0 'guardian-shield) -1] ; governor-param: pre-impact Guardian Shield wins first batch slot
              [(memq tm '(move kite)) 2]
              [(and (fl<= min-enemy-dist 11.5) ; physics: <=11.5t active contact prioritizes Corrosive Bile & direct spells
                    (memq ab0 '(spawn-changeling hallucination-oracle hallucination-phoenix)))
@@ -4186,14 +4269,44 @@
                             (lock-ghost-snipe-channel! claims cid frame))
                           ok?)])]
                     [(and (eq? ab 'viper-consume) te-u (not target-onscreen?))
-                     (define-values (tx0 ty0) (uh-xy te-u cam-x cam-y))
-                     (define qtx (quantize-minimap tx0))
-                     (define qty (quantize-minimap ty0))
-                     (emit-batch!
-                      (tactical-command-batch csid 'control-group #f
-                                              'batch-move 'move
-                                              (list cid) 0 qtx qty #f))
-                     #f]
+                     (define cu-v (fp-ally-unit-by-tag fp cid))
+                     (define-values (vx0 vy0) (if cu-v (uh-xy cu-v cam-x cam-y) (values cam-x cam-y)))
+                     (define-values (alt-bldg _alt-sc)
+                       (for/fold ([bb #f] [bs -1.0e9])
+                                 ([bh (in-list ally-bldgs)] #:when (hash? bh))
+                         (define btag (uh-tag bh))
+                         (define bsc0 (zerg-healthy-consume-bldg-score bh))
+                         (cond
+                           [(or (<= btag 0) (fl<= bsc0 0.0)) (values bb bs)]
+                           [else
+                            (define-values (bx0 by0) (uh-xy bh cam-x cam-y))
+                            (define bd (dist2d vx0 vy0 bx0 by0))
+                            (define ccnt (spell-unit-claim-count trial-claims 'viper-consume btag frame))
+                            (define bcap (zerg-healthy-consume-bldg-max-casters bh))
+                            (if (and (point-in-budget-viewport? budget bx0 by0)
+                                     (fl<= bd 36.0) ; physics: 36.0t Consume structure reach
+                                     (< ccnt bcap)
+                                     (not (fp-active-enemy-combat-within? fp bx0 by0 10.0))) ; physics: 10.0t safe Consume radius
+                                (let ([sc (fl- bsc0 (fl+ (fl* 2.0 bd) (fl* 35.0 (exact->inexact ccnt))))])
+                                  (if (fl> sc bs) (values bh sc) (values bb bs)))
+                                (values bb bs))])))
+                     (if alt-bldg
+                         (let* ([alt-tag (uh-tag alt-bldg)]
+                                [alt-cap (zerg-healthy-consume-bldg-max-casters alt-bldg)]
+                                [_claimed (spell-claim-unit?! trial-claims 'viper-consume alt-tag frame 45
+                                                              #:caster-tag cid #:max-casters alt-cap)])
+                           (emit-batch!
+                            (tactical-command-batch csid 'single-caster #t
+                                                    'cast-unit 'viper-consume
+                                                    (list cid) alt-tag #f #f #f)))
+                         (let-values ([(tx0 ty0) (uh-xy te-u cam-x cam-y)])
+                           (define qtx (quantize-minimap tx0))
+                           (define qty (quantize-minimap ty0))
+                           (emit-batch!
+                            (tactical-command-batch csid 'control-group #f
+                                                    'batch-move 'move
+                                                    (list cid) 0 qtx qty #f))
+                           #f))]
                     [else #f])]
                  [(pair)
                   (define ttag (spell-directive-target-tag sd))
@@ -4956,45 +5069,81 @@
                           out)))]
            [else (void)])))
 
-     ;; 1a0. Recharging Vipers (<150e in detectors-support): steer via minimap-coarse Move (16) to nearest safe >500 HP allied Zerg building
-     (when (and (pair? viper-consume-units) (> rem-off-det 0))
+     ;; 1a0. Recharging Vipers (<150e in detectors-support): cast on-screen Consume (2073/290) when
+     ;;      both Viper & healthy Zerg structure (HP >= 400 & ratio >= 0.60) are in viewport, else steer <= 5.5t
+     (when (pair? viper-consume-units)
        (define ag-vc (frame-perception-ally-all-grid fp))
        (define av-vc (spatial-grid-entries ag-vc))
+       (define det-claims (squad-ability-state-claims st))
        (define safe-consume-bldgs
          (for/fold ([acc '()]) ([i (in-range (spatial-grid-count ag-vc))])
            (define ae (vector-ref av-vc i))
            (define bh (fp-entry-unit ae))
-           (if (and (fp-entry-bldg? ae)
-                    (hash? bh)
-                    (fl>= (to-fl (hash-ref bh 'build-progress 1.0) 1.0) 0.999)
-                    (fl> (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health 0.0)) 0.0) 500.0) ; physics: >500 HP safe Zerg building
+           (define bsc (if (and (fp-entry-bldg? ae) (hash? bh)) (zerg-healthy-consume-bldg-score bh) 0.0))
+           (if (and (fl> bsc 0.0)
+                    (> (uh-tag bh) 0)
                     (not (fp-active-enemy-combat-within? fp (fp-entry-x ae) (fp-entry-y ae) 12.0))) ; physics: 12.0t enemy-free Consume zone
-               (cons (cons (fp-entry-x ae) (fp-entry-y ae)) acc)
+               (cons (list bh (fp-entry-x ae) (fp-entry-y ae) bsc) acc)
                acc)))
        (when (pair? safe-consume-bldgs)
-         (for ([vu (in-list viper-consume-units)] #:when (> rem-off-det 0))
+         (for ([vu (in-list viper-consume-units)])
            (define vid (uh-tag vu))
            (define ven (to-fl (hash-ref vu 'energy 0.0) 0.0))
            (define v-channeling?
-             (or (memv (hash-ref vu 'order-ability-id 0) '(2069 2073)) ; physics: SC2 2069/2073 ViperConsume
+             (or (memv (hash-ref vu 'order-ability-id 0) '(290 2069 2073)) ; physics: SC2 290/2069/2073 ViperConsume
                  (for/or ([o (in-list (let ([v (hash-ref vu 'orders '())]) (if (list? v) v '())))])
-                   (and (hash? o) (memv (hash-ref o 'ability-id 0) '(2069 2073))))))
+                   (and (hash? o) (memv (hash-ref o 'ability-id 0) '(290 2069 2073))))))
            (when (and (> vid 0) (fl< ven 150.0) (not v-channeling?)) ; physics: <150.0e target recharge threshold
              (define-values (vx vy) (uh-xy vu map-home-x map-home-y))
-             (define best-b (argmin (lambda (bp) (dist2d vx vy (car bp) (cdr bp))) safe-consume-bldgs))
-             (define qbx (quantize-minimap (car best-b)))
-             (define qby (quantize-minimap (cdr best-b)))
-             (define act-mv (resolve-unit-active-move-target vu fp oledger))
-             (define already-en-route?
-               (and act-mv (fl<= (dist2d (car act-mv) (cdr act-mv) qbx qby) 4.0))) ; physics: 4.0t minimap-quantized target match
-             (when (and (fl> (dist2d vx vy (car best-b) (cdr best-b)) 10.0) ; physics: >10.0t outside Consume cast range
-                        (not already-en-route?))
-               (set! rem-off-det (- rem-off-det 1))
-               (set! out
-                     (cons (tactical-command-batch 'detectors-support 'control-group #f
-                                                   'batch-move 'move
-                                                   (list vid) 0 qbx qby #f)
-                           out)))))))
+             (define safe-lull?
+               (or (fl< ven 75.0) ; physics: <75.0e zero castable offensive spells
+                   (and (fl< ven 110.0) (not (fp-active-enemy-combat-within? fp vx vy 16.0))) ; physics: 16.0t non-combat lull
+                   (not (fp-active-enemy-combat-within? fp vx vy 20.0)))) ; physics: 20.0t safe-home recharge
+             (define on-bldg
+               (and safe-lull?
+                    (fairplay-tactical-budget-camera-fixated? budget)
+                    (< (onscreen-batches-used) (fairplay-tactical-budget-max-onscreen-batches budget))
+                    (point-in-budget-viewport? budget vx vy)
+                    (not (fp-active-enemy-combat-within? fp vx vy 10.0))
+                    (for/fold ([bb #f] [bs -1.0e9] #:result bb) ([be (in-list safe-consume-bldgs)])
+                      (define bh (first be)) (define bx (second be)) (define by (third be)) (define bsc0 (fourth be))
+                      (define btag (uh-tag bh))
+                      (define ccnt (spell-unit-claim-count det-claims 'viper-consume btag frame))
+                      (if (and (point-in-budget-viewport? budget bx by)
+                               (< ccnt (zerg-healthy-consume-bldg-max-casters bh)))
+                          (let ([sc (fl- bsc0 (fl+ (fl* 2.0 (dist2d vx vy bx by)) (fl* 35.0 (exact->inexact ccnt))))])
+                            (if (fl> sc bs) (values bh sc) (values bb bs)))
+                          (values bb bs)))))
+             (cond
+               [on-bldg
+                (define btag (uh-tag on-bldg))
+                (spell-claim-unit?! det-claims 'viper-consume btag frame 45
+                                    #:caster-tag vid #:max-casters (zerg-healthy-consume-bldg-max-casters on-bldg))
+                (when already-acted (hash-set! already-acted vid #t))
+                (set! out
+                      (cons (tactical-command-batch 'detectors-support 'single-caster #t
+                                                    'cast-unit 'viper-consume
+                                                    (list vid) btag #f #f #f)
+                            out))]
+               [(> rem-off-det 0)
+                (define best-b
+                  (argmax (lambda (be) (fl- (fourth be) (fl* 2.0 (dist2d vx vy (second be) (third be)))))
+                          safe-consume-bldgs))
+                (define bx (second best-b))
+                (define by (third best-b))
+                (define qbx (quantize-minimap bx))
+                (define qby (quantize-minimap by))
+                (define act-mv (resolve-unit-active-move-target vu fp oledger))
+                (define already-en-route?
+                  (and act-mv (fl<= (dist2d (car act-mv) (cdr act-mv) qbx qby) 4.0))) ; physics: 4.0t minimap-quantized target match
+                (when (and (fl> (dist2d vx vy bx by) 5.5) ; physics: <=5.5t sits inside SC2 6.0t Viper Consume cast range
+                           (not already-en-route?))
+                  (set! rem-off-det (- rem-off-det 1))
+                  (set! out
+                        (cons (tactical-command-batch 'detectors-support 'control-group #f
+                                                      'batch-move 'move
+                                                      (list vid) 0 qbx qby #f)
+                              out)))])))))
 
      ;; 1a. Fragile Flyer <=11.0t Enemy AA / Recent-HP-Loss Retreat Reflex (Observer/Overseer/Raven)
      (define retreating-flyer-pts '())

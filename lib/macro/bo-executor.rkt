@@ -60,6 +60,13 @@
 (define BO-CROSS-MAP-TH-RADIUS-SQ  3025.0); physics: 55.0t^2 half-map threat perimeter around allied TownHalls
 (define BO-PT-1BASE-PAD-CONFIRM-FR 3360)  ; pro-data: >= 2:30 (3360f) P/T 1-base empty-nat confirm after HG CC/2-Gate FE
 (define BO-PAD-CLEAR-FRESH-FRAMES  1680)  ; physics: 75s fresh pad-clear verification horizon at 22.4 fps
+(define BO-ZERG-EARLY-RW-MAX-FRAME 4368)  ; pro-data: <= 3:15 (195s) early Zerg Roach Warren start window
+(define BO-ZERG-FLOOD-MIN-FRAME    5712)  ; pro-data: >= 4:15 (255s) cut-economy Zerg flood detection onset
+(define BO-ZERG-FLOOD-MAX-FRAME    7392)  ; pro-data: <= 5:30 (330s) Zerg Roach-Speedling flood horizon
+(define BO-ZERG-FLOOD-MAX-DRONES   38)    ; pro-data: < 38 believed Drones at 4:15..5:30 signals cut-economy flood
+(define BO-ZERG-FLOOD-ARMY-VAL     900.0) ; physics: >= 900.0 believed enemy army value pre-5:30 with early Roach Warren
+(define BO-ST-ZERG-EARLY-RW-HT     (make-weak-hasheq))
+(define BO-ST-FIRST-STEP-FR-HT     (make-weak-hasheq))
 
 (define BO-BREACH-COMBAT-UNIT-SYMS
   '(marine marauder hellion cyclone siege-tank widow-mine viking-fighter viking
@@ -525,6 +532,70 @@
                 (and (<= conf-b 1) (or (>= obs-prod-cnt 3) proxy-bldg-1b?)) ; pro-data: >= 3 1-base prod = all-in
                 early-multi-unit-attack?))))
 
+(define (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame)
+  (define prev-f0 (hash-ref BO-ST-FIRST-STEP-FR-HT st #f))
+  (when (or (not prev-f0) (< frame prev-f0))
+    (hash-set! BO-ST-FIRST-STEP-FR-HT st frame)
+    (hash-remove! BO-ST-ZERG-EARLY-RW-HT st))
+  (define first-f0 (hash-ref BO-ST-FIRST-STEP-FR-HT st frame))
+  (and (eq? enemy-race 'Zerg)
+       (let* ([kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
+              [rw-now? (> (max (if (frame-perception? fp) (fp-enemy-count fp 'roach-warren) 0)
+                               (ht-int kb 'roach-warren 0))
+                          0)]
+              [owm-early-rw?
+               (and (opponent-world-model? owm)
+                    (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                      (and (eq? (tracked-enemy-bldg-canon-type rec) 'roach-warren)
+                           (<= (tracked-enemy-bldg-start-frame rec) BO-ZERG-EARLY-RW-MAX-FRAME))))])
+         (when (and (or (and (<= frame BO-ZERG-EARLY-RW-MAX-FRAME) rw-now?)
+                        owm-early-rw?)
+                    (not (hash-ref BO-ST-ZERG-EARLY-RW-HT st #f)))
+           (hash-set! BO-ST-ZERG-EARLY-RW-HT st #t))
+         (define early-rw?
+           (or (hash-ref BO-ST-ZERG-EARLY-RW-HT st #f)
+               owm-early-rw?
+               (and (not (opponent-world-model? owm))
+                    rw-now?
+                    (> first-f0 BO-ZERG-EARLY-RW-MAX-FRAME))))
+         (define bel-drones
+           (max (owm-control-signals-estimated-workers sig)
+                (if sum (opponent-world-summary-estimated-workers sum) 0)))
+         (define bel-army-val
+           (max (if (frame-perception? fp) (exact->inexact (fp-enemy-visible-army-val fp)) 0.0)
+                (exact->inexact (owm-control-signals-believed-army-value sig))
+                (exact->inexact (if sum (opponent-world-summary-believed-total-army-value sum) 0))))
+         (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
+              (<= frame BO-ZERG-FLOOD-MAX-FRAME)
+              early-rw?
+              (or (and (>= frame BO-ZERG-FLOOD-MIN-FRAME)
+                       (> bel-drones 0)
+                       (< bel-drones BO-ZERG-FLOOD-MAX-DRONES))
+                  (>= bel-army-val BO-ZERG-FLOOD-ARMY-VAL))))))
+
+(define (collect-enemy-air-or-cloak-tech? owm sum fp anchors)
+  (define kb0 (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define ku0 (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define owm-stl
+    (if (opponent-world-model? owm)
+        (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+          (if (eq? (tracked-enemy-bldg-canon-type rec) 'starport-techlab) 1 0))
+        0))
+  (define kb-m
+    (for/fold ([h (hash-set kb0 'starport-techlab (max owm-stl (ht-int kb0 'starport-techlab 0)))])
+              ([bs (in-list '(starport-techlab fusion-core spire greater-spire dark-shrine stargate fleet-beacon))])
+      (hash-set h bs (max (ht-int h bs 0) (if (frame-perception? fp) (fp-enemy-count fp bs) 0)))))
+  (define ku-m
+    (for/fold ([h ku0])
+              ([us (in-list '(banshee battlecruiser mutalisk brood-lord dark-templar oracle void-ray carrier tempest))])
+      (hash-set h us (max (ht-int h us 0) (if (frame-perception? fp) (fp-enemy-count fp us) 0)))))
+  (define upgs
+    (append (let ([cu (owm-calibrated-upgrades owm)]) (if (list? cu) cu '()))
+            (if (and (hash? anchors) (list? (hash-ref anchors 'enemy-upgrades #f)))
+                (hash-ref anchors 'enemy-upgrades)
+                '())))
+  (enemy-air-or-cloak-tech-confirmed? #:known-buildings kb-m #:known-units ku-m #:known-upgrades upgs))
+
 (define (build-bo-eval-world-and-scouts st input)
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
@@ -606,20 +677,23 @@
   (define anchors (macro-step-input-anchors-xy input))
   (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
     (fp-inner-home-threat-values fp anchors))
+  (define home-breach-threat?
+    (and near-home-26? real-home-threat? (>= home-val-34 BO-HOME-THREAT-VAL-34)))
   (define nat-xy (and (hash? anchors) (hash-ref anchors 'natural #f)))
   (define nat-blocked?
-    (cond
-      [(and (frame-perception? fp) (pair? nat-xy)
-            (real? (car nat-xy)) (real? (cdr nat-xy)))
-       (fp-pad-contested? fp (exact->inexact (car nat-xy)) (exact->inexact (cdr nat-xy)))]
-      [(refusal-active? (macro-step-input-physical-refusals input)
-                        (race-expand-sym race)
-                        frame)
-       #t]
-      [else #f]))
+    (and (not home-breach-threat?)
+         (cond
+           [(and (frame-perception? fp) (pair? nat-xy)
+                 (real? (car nat-xy)) (real? (cdr nat-xy)))
+            (fp-pad-contested? fp (exact->inexact (car nat-xy)) (exact->inexact (cdr nat-xy)))]
+           [(refusal-active? (macro-step-input-physical-refusals input)
+                             (race-expand-sym race)
+                             frame)
+            #t]
+           [else #f])))
   (define nat-safe?
     (and (not nat-blocked?)
-         (not (and near-home-26? real-home-threat? (>= home-val-34 BO-HOME-THREAT-VAL-34)))))
+         (not home-breach-threat?)))
 
   (define workers
     (+ (macro-step-input-mineral-harvesters input)
@@ -675,9 +749,12 @@
              (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
                (if (hash-ref BO-OBS-PROD-SYMS (tracked-enemy-bldg-canon-type rec) #f) 1 0))
              0)))
+  (define zerg-rl-flood?
+    (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame))
   (define multi-fac-rush-flood?
     (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
-         (or (and (<= est-enemy-bases 1)
+         (or zerg-rl-flood?
+             (and (<= est-enemy-bases 1)
                   (>= believed-enemy-prod 3)) ; pro-data: >= 3 1-base production facilities after 115s = all-in
              (and (= est-enemy-bases 2)
                   (or (and (<= frame 3920) (>= believed-enemy-prod 3)) ; pro-data: <= 2:55 2-base 3+ Rax/Gate rush
@@ -742,10 +819,16 @@
          (let ([kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))])
            (> (+ (ht-int kb 'factory 0)
                  (ht-int kb 'starport 0)
+                 (ht-int kb 'starport-techlab 0)
+                 (ht-int kb 'fusion-core 0)
                  (ht-int kb 'robotics-facility 0)
                  (ht-int kb 'stargate 0)
                  (ht-int kb 'twilight-council 0)
-                 (ht-int kb 'dark-shrine 0))
+                 (ht-int kb 'dark-shrine 0)
+                 (ht-int kb 'lair 0)
+                 (ht-int kb 'spire 0)
+                 (ht-int kb 'greater-spire 0)
+                 (ht-int kb 'nydus-network 0))
               0))))
   (define one-base-2gas?
     (and (<= conf-enemy-bases 1)
@@ -756,14 +839,16 @@
              enemy-1b-2gas-tech-fac?)))
 
   (define scouts
-    (bo-scout-signals
-     worker-rush?
-     early-pool?
-     proxy-or-missing-prod?
-     cannon-rush?
-     one-base-allin?
-     one-base-2gas?
-     nat-blocked?))
+    (register-bo-scout-air-or-cloak-tech!
+     (bo-scout-signals
+      worker-rush?
+      early-pool?
+      proxy-or-missing-prod?
+      cannon-rush?
+      one-base-allin?
+      one-base-2gas?
+      nat-blocked?)
+     (collect-enemy-air-or-cloak-tech? owm sum fp anchors)))
 
   (values world scouts))
 
@@ -984,10 +1069,13 @@
     (hash-set! BO-ST-WR-LATCH-UNTIL-HT st
                (max (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1)
                     (+ frame BO-WR-POSTURE-LATCH-HOLD-FRAMES))))
+  (define raw-air-cloak? (bo-scout-enemy-air-or-cloak-tech? raw-scouts))
   (define scouts
     (if (and (not (bo-scout-signals-enemy-worker-rush? raw-scouts))
              (<= frame (hash-ref BO-ST-WR-LATCH-UNTIL-HT st -1)))
-        (struct-copy bo-scout-signals raw-scouts [enemy-worker-rush? #t])
+        (register-bo-scout-air-or-cloak-tech!
+         (struct-copy bo-scout-signals raw-scouts [enemy-worker-rush? #t])
+         raw-air-cloak?)
         raw-scouts))
 
   ;; 1. Initialize per-match playbook + Law E immediate cheese-override release & deflection graduation
@@ -1039,7 +1127,7 @@
       [(and (bo-playbook? cur-active-pb)
             (not (bo-cheese-meta? (bo-playbook-cheese-meta cur-active-pb)))
             (memq (macro-engine-state-bo-branched-reason st)
-                  '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend))
+                  '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend enemy-air-or-cloak-tech?))
             (memq enemy-race '(Zerg Terran Protoss))
             (let ([def-pb (lookup-default-playbook race enemy-race)])
               (not (eq? (bo-playbook-matchup cur-active-pb) (bo-playbook-matchup def-pb)))))
@@ -1171,43 +1259,51 @@
   (define est-eg-grad
     (max (owm-estimated-enemy-gases owm)
          (if sum (opponent-world-summary-confirmed-geysers sum) 0)))
+  (define enemy-air-or-cloak-tech-grad?
+    (or (bo-scout-enemy-air-or-cloak-tech? scouts)
+        (collect-enemy-air-or-cloak-tech? owm sum fp anchors-bo)))
   (define scouted-cheese-countered?
     (and (bo-cheese-meta? prelim-cm)
          (bo-playbook? prelim-pb)
-         (case (bo-playbook-id prelim-pb)
-           [(tvt-proxy-2rax-reaper)
-            (or (and (<= conf-eb-grad 1)
-                     (or (bo-scout-signals-enemy-1base-double-gas? scouts)
-                         (>= est-eg-grad 2)) ; physics: 1-base 2-Refinery tech opening
-                     (> (+ (ebldg-grad 'factory) (ebldg-grad 'starport)) 0))
-                (and (>= sec 145.0) ; pro-data: >= 2:25 enemy fast-expand or multi-Rax Marine flood pivots to Home Bunker + Factory
-                     (or (and (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases (fast expand)
-                              (or (>= (eunit-grad 'marine) 6) ; pro-data: >= 6 Marines holding 2 bases
-                                  (> (ebldg-grad 'bunker) 0)
-                                  (>= sec 175.0))) ; pro-data: >= 2:55 confirmed 2-base opponent pivots to Factory + Natural CC
-                         (>= (ebldg-grad 'barracks) 3) ; pro-data: >= 3 enemy Barracks pure-Marine flood
-                         (>= (eunit-grad 'marine) 8))) ; pro-data: >= 8 enemy Marines shuts down proxy Reaper harass
-                (and (>= sec 190.0) ; pro-data: >= 3:10 (190s) zero-kill Reaper proxy shut down by Bunker/Hellion/Factory
-                     (<= ew-killed-grad 0)
-                     (> (+ (ebldg-grad 'bunker) (ebldg-grad 'factory) (ebldg-grad 'starport)
-                           (eunit-grad 'hellion) (eunit-grad 'siege-tank)
-                           (eunit-grad 'siege-tank-sieged) (eunit-grad 'cyclone))
-                        0)))]
-           [(tvp-proxy-2rax-marauder)
-            (or (> (ebldg-grad 'photon-cannon) 0)
-                (and (>= conf-eb-grad 2) ; physics: 2-base Protoss defensive hold
-                     (> (+ (ebldg-grad 'shield-battery) (eunit-grad 'immortal) (eunit-grad 'void-ray)) 0)
-                     (or (>= sec 150.0) ; pro-data: >= 2:30 2-base Battery/Immortal defense holds 19-SCV Marauder proxy
-                         (and (>= sec 120.0) (<= ew-killed-grad 0)))))] ; pro-data: >= 2:00 early 2-base Battery with 0 kills
-           [(zvp-19d-speedling-roach-ravager)
-            (and (>= (bo-eval-world-ready-bases world) 2)
-                 (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
-                 (not (bo-scout-signals-enemy-cannon-rush? scouts))
-                 (or (>= sec 285.0) ; pro-data: >= 4:45 (285.0s) post-spike 2-base transition window releases 19-Drone cap
-                     (and (>= sec 180.0) ; pro-data: >= 3:00 wiped enemy proxy production transitions immediately to macro
-                          (<= conf-eb-grad 1)
-                          (>= (if sum (opponent-world-summary-destroyed-min sum) 0) 200))))] ; physics: >= 200M enemy proxy destroyed
-           [else #f])))
+         (or (and (playbook-ground-only-cheese? prelim-pb)
+                  enemy-air-or-cloak-tech-grad?)
+             (case (bo-playbook-id prelim-pb)
+               [(tvt-proxy-2rax-reaper)
+                (or (and (<= conf-eb-grad 1)
+                         (or (bo-scout-signals-enemy-1base-double-gas? scouts)
+                             (>= est-eg-grad 2)) ; physics: 1-base 2-Refinery tech opening
+                         (> (+ (ebldg-grad 'factory) (ebldg-grad 'starport)) 0))
+                    (and (>= sec 145.0) ; pro-data: >= 2:25 enemy fast-expand or multi-Rax Marine flood pivots to Home Bunker + Factory
+                         (or (and (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases (fast expand)
+                                  (or (>= (eunit-grad 'marine) 6) ; pro-data: >= 6 Marines holding 2 bases
+                                      (> (ebldg-grad 'bunker) 0)
+                                      (>= sec 175.0))) ; pro-data: >= 2:55 confirmed 2-base opponent pivots to Factory + Natural CC
+                             (>= (ebldg-grad 'barracks) 3) ; pro-data: >= 3 enemy Barracks pure-Marine flood
+                             (>= (eunit-grad 'marine) 8))) ; pro-data: >= 8 enemy Marines shuts down proxy Reaper harass
+                    (and (>= sec 190.0) ; pro-data: >= 3:10 (190s) zero-kill Reaper proxy shut down by Bunker/Hellion/Factory
+                         (<= ew-killed-grad 0)
+                         (> (+ (ebldg-grad 'bunker) (ebldg-grad 'factory) (ebldg-grad 'starport)
+                               (eunit-grad 'hellion) (eunit-grad 'siege-tank)
+                               (eunit-grad 'siege-tank-sieged) (eunit-grad 'cyclone))
+                            0)))]
+               [(tvp-proxy-2rax-marauder)
+                (or (> (ebldg-grad 'photon-cannon) 0)
+                    (> (eunit-grad 'void-ray) 0)
+                    (and (>= conf-eb-grad 2) ; physics: 2-base Protoss defensive hold
+                         (> (+ (ebldg-grad 'shield-battery) (eunit-grad 'immortal) (eunit-grad 'void-ray)) 0)
+                         (or (>= sec 150.0) ; pro-data: >= 2:30 2-base Battery/Immortal defense holds 19-SCV Marauder proxy
+                             (and (>= sec 120.0) (<= ew-killed-grad 0)))))] ; pro-data: >= 2:00 early 2-base Battery with 0 kills
+               [(zvp-19d-speedling-roach-ravager)
+                (and (>= (bo-eval-world-ready-bases world) 2)
+                     (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+                     (not (bo-scout-signals-enemy-cannon-rush? scouts))
+                     (or (>= sec 320.0) ; pro-data: >= 5:20 (320.0s) post-spike window gives 225s push full walk + fight time
+                         (and (>= sec 275.0) ; pro-data: >= 4:35 decisively held push (<0.85x enemy army) pivots early
+                              (< ally-army-val (* 0.85 (max 250.0 bel-enemy-army-val)))) ; physics: <0.85x army parity floor
+                         (and (>= sec 180.0) ; pro-data: >= 3:00 wiped enemy proxy production transitions immediately to macro
+                              (<= conf-eb-grad 1)
+                              (>= (if sum (opponent-world-summary-destroyed-min sum) 0) 200))))] ; physics: >= 200M enemy proxy destroyed
+               [else #f]))))
   (define cheese-deflected?
     (or scouted-cheese-countered?
         (and (bo-cheese-meta? prelim-cm)
@@ -1256,30 +1352,32 @@
                      [total-buildings (hash-set (bo-eval-world-total-buildings world) 'spine-crawler 1)])
         world))
   (define scouts-for-front
-    (cond
-      [reactive-deescalate-to-macro?
-       (struct-copy bo-scout-signals scouts
-                    [enemy-cannon-rush? #f]
-                    [enemy-early-pool? #f]
-                    [enemy-proxy-or-missing-prod? #f]
-                    [enemy-1base-allin? #f]
-                    [enemy-1base-double-gas? #f])]
-      [(and (eq? (macro-engine-state-bo-branched-reason st) 'cheese-deflected-followup)
-            (not rht-grad?)
-            (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
-            (not (bo-scout-signals-enemy-cannon-rush? scouts)))
-       (struct-copy bo-scout-signals scouts [enemy-1base-allin? #f])]
-      [else scouts]))
+    (register-bo-scout-air-or-cloak-tech!
+     (cond
+       [reactive-deescalate-to-macro?
+        (struct-copy bo-scout-signals scouts
+                     [enemy-cannon-rush? #f]
+                     [enemy-early-pool? #f]
+                     [enemy-proxy-or-missing-prod? #f]
+                     [enemy-1base-allin? #f]
+                     [enemy-1base-double-gas? #f])]
+       [(and (eq? (macro-engine-state-bo-branched-reason st) 'cheese-deflected-followup)
+             (not rht-grad?)
+             (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+             (not (bo-scout-signals-enemy-cannon-rush? scouts)))
+        (struct-copy bo-scout-signals scouts [enemy-1base-allin? #f])]
+       [else scouts])
+     enemy-air-or-cloak-tech-grad?))
   (define raw-front0 (evaluate-bo-step-front init-pb world-for-front scouts-for-front))
   (define raw-front
-    (if (and (eq? (bo-front-result-branched-reason raw-front0) 'cheese-fallback-followup)
+    (if (and (memq (bo-front-result-branched-reason raw-front0) '(cheese-fallback-followup enemy-air-or-cloak-tech?))
              (memq enemy-race '(Zerg Terran Protoss))
              (bo-playbook? std-macro-pb)
              (not (eq? (bo-playbook-matchup (bo-front-result-active-playbook raw-front0))
                        (bo-playbook-matchup std-macro-pb))))
         (struct-copy bo-front-result
                      (evaluate-bo-step-front std-macro-pb world-for-front scouts-for-front)
-                     [branched-reason 'cheese-fallback-followup])
+                     [branched-reason (bo-front-result-branched-reason raw-front0)])
         raw-front0))
   (define next-pb (bo-front-result-active-playbook raw-front))
   (define prev-pb-id (and (bo-playbook? cur-active-pb) (bo-playbook-id cur-active-pb)))
@@ -1300,7 +1398,7 @@
     (or (bo-front-result-branched-reason raw-front)
         (macro-engine-state-bo-branched-reason st)))
   (define cheese-followup-active?
-    (not (not (memq eff-branch-reason '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend)))))
+    (not (not (memq eff-branch-reason '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend enemy-air-or-cloak-tech?)))))
   (define core-prereqs-ok?
     (core-opening-prereqs-satisfied? race world))
 
@@ -1317,6 +1415,8 @@
     (and cheese-followup-active?
          core-prereqs-ok?
          (or (eq? eff-branch-reason 'cheese-rush-defend)
+             (memq eff-branch-reason '(enemy-air-or-cloak-tech?))
+             enemy-air-or-cloak-tech-grad?
              (>= frame BO-CHEESE-REC-HANDOFF-FR))))
   (define reactive-recovery-handoff?
     (and reactive-deescalate-to-macro?
@@ -1357,7 +1457,8 @@
   (define enemy-flood-rush?
     (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
          (< (bo-eval-world-ready-bases world) 3)
-         (or (and (<= est-eb 1)
+         (or (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame)
+             (and (<= est-eb 1)
                   (>= bel-eprod 3)) ; pro-data: >= 3 1-base production facilities after 115s = all-in
              (and (= est-eb 2)
                   (or (and (<= frame 3920) (>= bel-eprod 3)) ; pro-data: <= 2:55 2-base 3+ Rax/Gate rush

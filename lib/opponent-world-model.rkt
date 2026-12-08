@@ -121,6 +121,8 @@
          owm-anti-counter-t3-recommendation
          owm-epistemic-fog-uncertainty
          owm-upper-quantile-fog-army-value
+         owm-enemy-production-staleness-sec
+         owm-real-phoenix-verified?
          owm-capital-and-siege-breakdown
          owm-causal-timing-residuals
          owm-forward-threat-etas
@@ -342,6 +344,11 @@
   (hash-set! ht 'owm-unseen-decay-mult 1.0) ; physics: initial 1.0 unseen decay multiplier
   (hash-set! ht 'last-home-seen-frame -9999) ; physics: uninitialized enemy home sighting sentinel
   (hash-set! ht 'last-combat-seen-frame -9999) ; physics: uninitialized enemy combat sighting sentinel
+  (hash-set! ht 'dt-home-stale-sec 0.0) ; physics: initial enemy home fog staleness in seconds
+  (hash-set! ht 'dt-prod-stale-sec 0.0) ; physics: initial enemy production fog staleness in seconds
+  (hash-set! ht 'ally-flyer-hp-ht (make-hasheqv))
+  (hash-set! ht 'real-phoenix-verified? #f)
+  (hash-set! ht 'unverified-lone-phoenix? #f)
   (hash-set! ht 'ever-completed-th-pts '())
   (hash-set! ht 'ghost-nat-cancelled-1base? #f)
   (hash-set! ht 'ghost-decayed-pad-labels '())
@@ -2031,6 +2038,78 @@
                            '(hatchery lair hive creep-tumor creep-tumor-burrowed creep-tumor-queen))
                      (<= (dist2 ux uy (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec)) 256.0))))))
 
+  ;; Bayesian verification of real Stargate Phoenix vs undetected Sentry Hallucination scout
+  (define vis-phoenix-pts
+    (for/list ([eu (in-list enemy-units)]
+               #:when (and (hash? eu)
+                           (eq? (unit-type-sym eu) 'phoenix)
+                           (not (or (hash-ref eu 'is-hallucination #f) (hash-ref eu 'hallucination #f)))
+                           (not (equal? (hash-ref eu 'display-type 1) 2))))
+      (cons (exact->inexact (hash-ref eu 'x enemy-x))
+            (exact->inexact (hash-ref eu 'y enemy-y)))))
+  (define vis-other-sg-air?
+    (or (for/or ([eu (in-list enemy-units)])
+          (and (hash? eu)
+               (not (or (hash-ref eu 'is-hallucination #f) (hash-ref eu 'hallucination #f)))
+               (memq (unit-type-sym eu) '(oracle void-ray voidray carrier tempest mothership))))
+        (for/or ([rec (in-hash-values known-units)])
+          (memq (tracked-enemy-unit-type rec) '(oracle void-ray voidray carrier tempest mothership)))))
+  (define obs-stargate-bldg?
+    (for/or ([rec (in-hash-values known-bldgs)])
+      (memq (tracked-enemy-bldg-canon-type rec) '(stargate fleet-beacon))))
+  (define ally-flyer-hp-ht (hash-ref! ring-st 'ally-flyer-hp-ht (lambda () (make-hasheqv))))
+  (define graviton-or-phoenix-air-dmg?
+    (for/fold ([hit? #f]) ([au (in-list ally-units)] #:when (hash? au))
+      (define abuffs (hash-ref au 'buffs '()))
+      (define grav?
+        (and (pair? abuffs)
+             (for/or ([bf (in-list abuffs)])
+               (or (memq bf '(graviton-beam gravitonbeam))
+                   (equal? bf 28) ; sc2-constant: BuffId 28 GravitonBeam
+                   (and (string? bf) (member (string-downcase bf) '("graviton-beam" "gravitonbeam")))))))
+      (define fly? (ally-flying-scout? au))
+      (define atag (hash-ref au 'id 0))
+      (define cur-hp (exact->inexact (hash-ref au 'hp 100.0)))
+      (define cur-sh (exact->inexact (hash-ref au 'shield 0.0)))
+      (define cur-ehp (+ cur-hp cur-sh))
+      (define prev-ehp (and (exact-integer? atag) (> atag 0) (hash-ref ally-flyer-hp-ht atag #f)))
+      (when (and fly? (exact-integer? atag) (> atag 0))
+        (hash-set! ally-flyer-hp-ht atag cur-ehp))
+      (define near-phx?
+        (and fly? (pair? vis-phoenix-pts)
+             (let ([ax (exact->inexact (hash-ref au 'x base-x))]
+                   [ay (exact->inexact (hash-ref au 'y base-y))])
+               (for/or ([pt (in-list vis-phoenix-pts)])
+                 (<= (dist2 ax ay (car pt) (cdr pt)) 72.25))))) ; physics: <= 8.5t^2 Anion Phoenix weapon envelope
+      (define took-air-dmg?
+        (and near-phx?
+             (or (and (real? prev-ehp) (< cur-ehp (- prev-ehp 0.5)))
+                 (and (hash-has-key? au 'max-hp)
+                      (< cur-hp (- (exact->inexact (hash-ref au 'max-hp cur-hp)) 0.5))))))
+      (or hit? grav? took-air-dmg?)))
+  (define real-phoenix-verified?
+    (and (or (hash-ref ring-st 'real-phoenix-verified? #f)
+             obs-stargate-bldg?
+             (>= (length vis-phoenix-pts) 2)
+             vis-other-sg-air?
+             graviton-or-phoenix-air-dmg?)
+         #t))
+  (hash-set! ring-st 'real-phoenix-verified? real-phoenix-verified?)
+  (define sentry-or-stalker-seen?
+    (or (for/or ([eu (in-list enemy-units)])
+          (and (hash? eu) (memq (unit-type-sym eu) '(sentry stalker))))
+        (for/or ([rec (in-hash-values known-units)])
+          (memq (tracked-enemy-unit-type rec) '(sentry stalker)))
+        (> (+ (hash-ref killed-unit-counts-ht 'sentry 0)
+              (hash-ref killed-unit-counts-ht 'stalker 0))
+           0)))
+  (define unverified-lone-phoenix-suspect?
+    (and (eq? erace 'Protoss)
+         (not real-phoenix-verified?)
+         (<= (length vis-phoenix-pts) 1)
+         sentry-or-stalker-seen?))
+  (hash-set! ring-st 'unverified-lone-phoenix? unverified-lone-phoenix-suspect?)
+
   (for ([u (in-list enemy-units)] #:when (hash? u))
     (define utype (unit-type-sym u))
     (define halluc? (or (hash-ref u 'is-hallucination #f) (hash-ref u 'hallucination #f)))
@@ -2203,8 +2282,14 @@
            (set-add! implied-set p)))]
       [else
        (define tag (hash-ref u 'id 0))
-       (for ([p (in-list (implied-tech-prereqs (if is-morph-cocoon? graph-utype utype)))])
+       (define imp-ut (if is-morph-cocoon? graph-utype utype))
+       (for ([p (in-list (implied-tech-prereqs imp-ut))]
+             #:unless (and unverified-lone-phoenix-suspect?
+                           (eq? imp-ut 'phoenix)
+                           (eq? p 'stargate)))
          (set-add! implied-set p))
+       (when (and real-phoenix-verified? (eq? imp-ut 'phoenix))
+         (set-add! implied-set 'stargate))
        (when (and (exact-integer? tag) (> tag 0) (not (set-member? dead-tags tag)))
          (set-add! seen-unit-tags-now tag)
          (define prev-u (hash-ref known-units tag #f))
@@ -2212,6 +2297,14 @@
          (define ux (exact->inexact (hash-ref u 'x enemy-x)))
          (define uy (exact->inexact (hash-ref u 'y enemy-y)))
          (define uhp (max 1 (exact-round (hash-ref u 'hp 45))))
+         (when (and unverified-lone-phoenix-suspect? (not prev-u) (eq? ctype 'phoenix))
+           (for ([okv (in-list (hash->list known-units))]
+                 #:when (and (not (= (car okv) tag))
+                             (not (set-member? seen-unit-tags-now (car okv)))
+                             (eq? (tracked-enemy-unit-type (cdr okv)) 'phoenix)))
+             (hash-remove! known-units (car okv))
+             (hash-remove! raw-unit-types (car okv))
+             (hash-remove! kinematic-anchors (car okv))))
          ;; Snapshot worker ghost eviction: when a scouting worker crosses fog boundaries,
          ;; SC2 assigns a fresh Snapshot tag ID. Evict at most ONE prior unseen (`< frame`)
          ;; enemy worker within physical worker travel radius (`max(3.5, 4.0 * dt_sec)`)
@@ -2268,15 +2361,21 @@
   (for ([kv (in-list (hash->list known-units))])
     (define tag (car kv))
     (define rec (cdr kv))
+    (define unverified-phx-rec?
+      (and unverified-lone-phoenix-suspect?
+           (eq? (tracked-enemy-unit-type rec) 'phoenix)))
+    (define max-age-f
+      (if unverified-phx-rec? 960 2464)) ; physics: 960f (42.9s) LotV Hallucination lifespan vs 2464f (110s)
     (when (and (not (set-member? seen-unit-tags-now tag))
-               (> (- frame (tracked-enemy-unit-last-seen-frame rec)) 2464))
+               (> (- frame (tracked-enemy-unit-last-seen-frame rec)) max-age-f))
       (hash-remove! known-units tag)
       (hash-remove! raw-unit-types tag)
       (hash-remove! kinematic-anchors tag)
-      (set-opponent-world-model-expired-sunk-min!
-       owm (+ (opponent-world-model-expired-sunk-min owm) (tracked-enemy-unit-min-cost rec)))
-      (set-opponent-world-model-expired-sunk-gas!
-       owm (+ (opponent-world-model-expired-sunk-gas owm) (tracked-enemy-unit-gas-cost rec)))))
+      (unless unverified-phx-rec?
+        (set-opponent-world-model-expired-sunk-min!
+         owm (+ (opponent-world-model-expired-sunk-min owm) (tracked-enemy-unit-min-cost rec)))
+        (set-opponent-world-model-expired-sunk-gas!
+         owm (+ (opponent-world-model-expired-sunk-gas owm) (tracked-enemy-unit-gas-cost rec))))))
 
   ;; L48-WR: First-class purely physical early worker-rush detector:
   ;; Count recently observed (<= 5s = 112f) enemy workers within 32t of our main/natural
@@ -4113,6 +4212,18 @@
     (if (>= last-combat-seen-f 0)
         (/ (exact->inexact (max 0 (- frame last-combat-seen-f))) 22.4) ; physics: 22.4 Faster fps
         f-sec))
+  (define last-prod-bldg-seen-f
+    (for/fold ([best -9999]) ([rec (in-hash-values known-bldgs)])
+      (define ct (tracked-enemy-bldg-canon-type rec))
+      (if (or (hash-has-key? TOWNHALL-SYM-SET ct)
+              (hash-has-key? GEYSER-BLDG-SYM-SET ct))
+          best
+          (max best (tracked-enemy-bldg-last-seen-frame rec)))))
+  (define last-prod-intel-f (max last-home-seen-f last-prod-bldg-seen-f))
+  (define dt-prod-stale-sec
+    (if (>= last-prod-intel-f 0)
+        (/ (exact->inexact (max 0 (- frame last-prod-intel-f))) 22.4) ; physics: 22.4 Faster fps
+        f-sec))
 
   ;; Narrow unseen gas profile & persistent building counts (needed for causal neural features + summary)
   (define known-bldg-counts-mut (make-hasheq))
@@ -4668,7 +4779,8 @@
                              #:unit-counts raw-combat-unit-counts-ht
                              #:known-unit-counts known-unit-counts-mut
                              #:killed-unit-counts killed-unit-counts-ht
-                             #:recent-comp recent-comp-ht))
+                             #:recent-comp recent-comp-ht
+                             #:unverified-lone-phoenix? unverified-lone-phoenix-suspect?))
 
   ;; Unweighted (`1.0*M + 1.0*G`) `believed-army-val` matching SC2 ActiveForces,
   ;; deducting unseen inferred production surplus and rolling destroyed combat value.
@@ -4884,6 +4996,8 @@
   (hash-set! ring-st 'owm-state-pred owm-net-pred)
   (hash-set! ring-st 'owm-net-blend net-blend)
   (hash-set! ring-st 'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale))
+  (hash-set! ring-st 'dt-home-stale-sec dt-home-stale-sec)
+  (hash-set! ring-st 'dt-prod-stale-sec dt-prod-stale-sec)
 
   (define ring-snapshot-ht
     (hasheq 'frame frame
@@ -4935,7 +5049,11 @@
             'enemy-recent-60s-killed-val enemy-recent-60s-killed-val
             'owm-state-pred owm-net-pred
             'owm-net-blend net-blend
-            'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale)))
+            'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale)
+            'dt-home-stale-sec dt-home-stale-sec
+            'dt-prod-stale-sec dt-prod-stale-sec
+            'real-phoenix-verified? real-phoenix-verified?
+            'unverified-lone-phoenix? unverified-lone-phoenix-suspect?))
   (hash-set! owm-summary-l86-ring-state-table summary ring-snapshot-ht)
   (set-opponent-world-model-last-summary! owm summary)
   summary)
@@ -4983,7 +5101,8 @@
                                  #:unit-counts [unit-counts (hasheq)]
                                  #:known-unit-counts [known-unit-counts #f]
                                  #:killed-unit-counts [killed-unit-counts #f]
-                                 #:recent-comp [recent-comp #f])
+                                 #:recent-comp [recent-comp #f]
+                                 #:unverified-lone-phoenix? [unverified-lone-phoenix? #f])
   (define non-zerg-clusters (make-hasheq)) ; psym -> list of (cons x y)
   (define zerg-th-clusters '())            ; list of (vector x y tier sym)
   (define obs-rax-reactors 0)
@@ -5143,7 +5262,9 @@
        (define sg-birth-lb
          (min 6 ; pro-data: 6-Stargate upper sanity clamp
               (exact-ceiling
-               (+ (clade-slot-load '(phoenix) 560 1.10 2912) ; physics: 25s Phoenix from 130s
+               (+ (if unverified-lone-phoenix?
+                      0.0 ; physics: lone unverified Phoenix with 0 Stargates does not imply Stargate slot
+                      (clade-slot-load '(phoenix) 560 1.10 2912)) ; physics: 25s Phoenix from 130s
                   (clade-slot-load '(oracle) 829 1.10 2912) ; physics: 37s Oracle from 130s
                   (clade-slot-load '(void-ray voidray) 963 1.10 2912) ; physics: 43s Void Ray from 130s
                   (clade-slot-load '(tempest) 963 1.10 3987) ; physics: 43s Tempest from 178s
@@ -6736,6 +6857,45 @@
 ;; =============================================================================
 ;; Continuous Epistemic Fog Uncertainty, Upper-Quantile Tail & Capital/Siege Envelope
 ;; =============================================================================
+
+;; Returns `#t` when real Stargate/Phoenix activity has been physically verified
+;; (`stargate`/`fleet-beacon` observed, >= 2 simultaneous Phoenixes, other Stargate flyers,
+;; `GravitonBeam` buff, or direct Phoenix air-weapon damage).
+(define (owm-real-phoenix-verified? belief)
+  (cond
+    [(not belief) #f]
+    [else
+     (define ring-st (owm-resolve-ring-state belief))
+     (cond
+       [(and (hash? ring-st) (hash-has-key? ring-st 'real-phoenix-verified?))
+        (and (hash-ref ring-st 'real-phoenix-verified? #f) #t)]
+       [(hash? belief)
+        (and (hash-ref belief 'real-phoenix-verified? #f) #t)]
+       [else #f])]))
+
+;; Returns seconds elapsed since enemy home/production infrastructure was directly scouted.
+(define (owm-enemy-production-staleness-sec belief [cur-frame #f])
+  (cond
+    [(not belief) 0.0]
+    [else
+     (define ring-st (owm-resolve-ring-state belief))
+     (cond
+       [(and (hash? ring-st) (real? (hash-ref ring-st 'dt-prod-stale-sec #f)))
+        (max 0.0 (exact->inexact (hash-ref ring-st 'dt-prod-stale-sec)))]
+       [(and (hash? belief)
+             (real? (hash-ref belief 'enemy-prod-staleness-sec
+                              (hash-ref belief 'dt-prod-stale-sec #f))))
+        (max 0.0 (exact->inexact
+                  (hash-ref belief 'enemy-prod-staleness-sec
+                            (hash-ref belief 'dt-prod-stale-sec 0.0))))]
+       [(and (opponent-world-model? belief) (real? cur-frame))
+        (define last-b
+          (for/fold ([best -9999]) ([rec (in-hash-values (opponent-world-model-known-bldgs belief))])
+            (max best (tracked-enemy-bldg-last-seen-frame rec))))
+        (if (>= last-b 0)
+            (/ (exact->inexact (max 0 (- (exact-round cur-frame) last-b))) 22.4) ; physics: 22.4 Faster fps
+            (/ (exact->inexact (max 0 (exact-round cur-frame))) 22.4))]
+       [else 0.0])]))
 
 ;; Continuous epistemic fog uncertainty `sigma_fog` in `[0.0, 1.0]` derived from:
 ;;   - unseen army fraction `(believed_val - known_val) / max(400.0, believed_val)`

@@ -963,7 +963,47 @@
          (>= bel-enemy-val-raw (* WE-DEFICIT-SURGE-ARMY-RATIO ally-val-est))))
   (define mass-prod-or-deficit-timing-surge?
     (or enemy-mass-prim-prod-surge? enemy-army-deficit-surge?))
-  (define w-timing-regime
+  (define enemy-conf-bases-we
+    (max (if sum (opponent-world-summary-confirmed-bases sum) 0)
+         (owm-control-signals-confirmed-bases sig)))
+  (define enemy-prod-stale-sec
+    (max (owm-enemy-production-staleness-sec owm frame)
+         (if (hash? anchors-ht) (ht-fl anchors-ht 'enemy-prod-staleness-sec 0.0) 0.0)))
+  (define enemy-confirmed-t23-cnt
+    (+ (for/sum ([bs (in-list '(lair hive hydralisk-den lurker-den lurker-den-mp spire greater-spire
+                                infestation-pit ultralisk-cavern nydus-network factory factory-flying
+                                starport starport-flying armory ghost-academy fusion-core
+                                twilight-council robotics-facility robotics-bay stargate fleet-beacon
+                                templar-archive dark-shrine))])
+         (enemy-bldg-cnt-we bs))
+       (for/sum ([us (in-list '(hydralisk lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                mutalisk corruptor swarm-host infestor viper ultralisk brood-lord overseer
+                                hellion hellbat widow-mine widow-mine-burrowed cyclone siege-tank
+                                siege-tank-sieged thor medivac viking viking-fighter liberator
+                                liberator-ag banshee raven battlecruiser immortal warp-prism observer
+                                colossus disruptor oracle void-ray carrier tempest
+                                high-templar dark-templar archon mothership))])
+         (enemy-unit-cnt us))
+       (if (and (> (enemy-unit-cnt 'phoenix) 0)
+                (or (owm-real-phoenix-verified? owm) (>= (enemy-unit-cnt 'phoenix) 2)))
+           (enemy-unit-cnt 'phoenix)
+           0)))
+  (define epistemic-unseen-prod-caution
+    (if (and owm-present?
+             (not cap-air-turtle-regime?)
+             (>= sec 210.0) ; pro-data: >= 3:30 opening scout expiry timing window
+             (<= sec 380.0) ; pro-data: <= 6:20 1-to-2-base unseen flood arrival window
+             (<= enemy-conf-bases-we 2) ; pro-data: <= 2 confirmed enemy bases
+             (= enemy-confirmed-t23-cnt 0) ; physics: 0 confirmed T2/T3 tech implies mineral/T1 production focus
+             (> enemy-prod-stale-sec 90.0)) ; pro-data: > 90s production fog blackout
+        (let* ([stale-r (clamp-fl (/ (- enemy-prod-stale-sec 90.0) 75.0) 0.0 1.0)]
+               [win-r (min (clamp-fl (/ (- sec 210.0) 20.0) 0.0 1.0)
+                           (clamp-fl (/ (- 395.0 sec) 25.0) 0.0 1.0))]
+               [sig-f (owm-epistemic-fog-uncertainty
+                       owm #:fog-staleness (clamp-fl (/ enemy-prod-stale-sec 150.0) 0.0 1.0))])
+          (clamp-fl (* win-r (+ 0.60 (* 0.24 stale-r) (* 0.16 sig-f))) 0.0 0.92)) ; governor-param: continuous epistemic timing caution
+        0.0))
+  (define base-w-timing-regime
     (cond
       [mass-prod-or-deficit-timing-surge? 1.0]
       [(and stalled-2base-timing? army-upg-density-surge?) 1.0]
@@ -977,6 +1017,7 @@
                     (* 0.35 (clamp-fl (/ (- bel-enemy-val-raw 900.0) 1500.0) 0.0 1.0))) ; pro-data: 900->2400 army ramp
                  0.0 1.0)]
       [else 0.0]))
+  (define w-timing-regime (max base-w-timing-regime epistemic-unseen-prod-caution))
   (define eff-fog-army-weight
     (cond
       [mass-prod-or-deficit-timing-surge? 1.0] ; physics: 100% fog-army weight under confirmed mass-prod or >=1.65x deficit
@@ -996,9 +1037,17 @@
          (* 0.94 w-timing-regime) ; pro-data: sharp 2-base / +2 timing marches across map with high certainty
          sat-ramp))
   (define s-prim-prod-cap
-    (if enemy-mass-prim-prod-surge?
-        (* 4.5 (exact->inexact enemy-prim-prod)) ; physics: ~4.5 active combat supply output per mass Rax/Gateway wave
-        0.0))
+    (max (if enemy-mass-prim-prod-surge?
+             (* 4.5 (exact->inexact enemy-prim-prod)) ; physics: ~4.5 active combat supply output per mass Rax/Gateway wave
+             0.0)
+         (if (> epistemic-unseen-prod-caution 0.0)
+             (* epistemic-unseen-prod-caution
+                (max (/ (owm-upper-quantile-fog-army-value
+                         owm #:risk-weight 0.75
+                         #:fog-staleness (clamp-fl (/ enemy-prod-stale-sec 150.0) 0.0 1.0))
+                        75.0) ; physics: ~75 resource value per unseen T1 combat supply
+                     (+ 14.0 (* 0.16 (max 0.0 (- sec 210.0)))))) ; pro-data: 1-2 base unseen T1 production supply curve
+             0.0)))
   (define s-enemy-eff
     (if enemy-active-pressure?
         (max vis-near-sup imm-enemy-sup s-prim-prod-cap (* (max WE-ACTIVE-ARMY-WEIGHT eff-fog-army-weight) bel-enemy-sup))
@@ -1577,9 +1626,22 @@
          (>= workers 42) ; pro-data: >= 42w saturated 2-base economy needs 3rd TownHall
          (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 450) ; physics: >= 450M covers 400M Nexus/CC + worker buffer
          (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
+  (define blind-air-cloak-3rd-hold?
+    (and (>= t-bases 2)
+         (or under-attack? (>= home-val-34 BO-HOME-THREAT-VAL-34))
+         (or (owm-control-signals-requires-detection? sig)
+             (and sum (opponent-world-summary-requires-detection? sum))
+             (owm-control-signals-requires-anti-air? sig)
+             (and sum (opponent-world-summary-requires-anti-air? sum)))
+         (= (count-equivalent-units (macro-step-input-unit-counts input)
+                                    (case race [(Zerg) 'overseer] [(Protoss) 'observer] [else 'raven]))
+            0)
+         (< workers (+ (* 2 SC2-IDEAL-WORKERS-PER-MINERAL-LINE) SC2-IDEAL-WORKERS-PER-GEYSER))
+         (not bank-surge-due?)))
   (define expand-safe?
     (or mined-out-expand-safe?
-        (and (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
+        (and (not blind-air-cloak-3rd-hold?)
+             (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
                  (and (eq? posture 'defend-rush)
                       (or high-bank-expand-override?
                           one-base-stabilized-nat-due?
@@ -1857,9 +1919,23 @@
                   (>= g-workers-prelim 0.50)) ; governor-param: >= 0.50 neural worker activation
              (max base-pro-ceil (min w-phys terran-multi-base-floor))
              base-pro-ceil)))
+  (define active-home-siege-or-overrun?
+    (and under-attack?
+         (or (> home-val-18 0.0) ; physics: <= 18.0t inner TownHall/mineral-line siege fire (e.g. 13t Sieged Tanks)
+             (> vis-near-sup ally-army-sup) ; physics: visible <= 34t siege force outnumbers standing army
+             (not (frame-perception? fp)))))
+  (define besieged-army-depleted?
+    (and active-home-siege-or-overrun?
+         (< ally-army-sup (* 0.45 s-safe)))) ; physics: < 0.45x safety floor under active siege pauses worker replacement
+  (define besieged-w-cap
+    (if besieged-army-depleted?
+        (inexact->exact (floor (max (exact->inexact SC2-IDEAL-WORKERS-PER-MINERAL-LINE)
+                                    (exact->inexact workers))))
+        race-macro-cap))
   (define w-star
     (max SC2-STARTING-WORKERS
          (min (or bo-w-cap race-macro-cap)
+              besieged-w-cap
               end-w-cap
               eff-pro-ceil
               (+ w-phys w-buf))))
@@ -1867,6 +1943,7 @@
   ;; Continuous Neural Larva Split (`zerg-worker-frac` in [0.0, 1.0])
   (define zerg-acute-breach?
     (or (eq? posture 'defend-worker-rush)
+        (and besieged-army-depleted? (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
         (and under-attack? (< ally-army-sup 6.0)) ; physics: < 6 army supply during active in-base attack
         (> imm-home-thr 0.70))) ; governor-param: > 0.70 imminent home threat yields 100% Larvae to defenders
   (define peaceful-drone-surge-cap 53) ; pro-data: 53w 3-base opening ceiling before blended 53->64w Drone+Army ramp
@@ -2017,7 +2094,9 @@
       [else 0]))
 
   (define catchup-nat-urgent?
-    (or (and post-pressure-catchup? (< t-bases 2) (= pend-bases 0))
+    (or (and (or post-pressure-catchup? one-base-stabilized-nat-due?)
+             (< t-bases 2)
+             (= pend-bases 0))
         mined-out-emergency-expand?))
   (define (try-commit-or-reserve-expansion!)
     (when (and want-expand-now?
@@ -2076,6 +2155,7 @@
          (if (goal-activations? goals) (goal-activations-workers goals) 0.80))) ; governor-param: default 0.80 worker activation
   (define pt-acute-survival-deficit?
     (or (eq? posture 'defend-worker-rush)
+        (and besieged-army-depleted? (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
         (and under-attack?
              (< (resource-ledger-avail-min ledger) WE-PT-SURVIVAL-MIN-CUTOFF)
              (< ally-army-sup s-safe))))

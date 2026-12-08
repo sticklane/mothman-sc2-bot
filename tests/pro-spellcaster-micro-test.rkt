@@ -567,7 +567,146 @@
                                (= (spell-directive-caster-tag d) 720301)
                                (= (spell-directive-target-tag d) 720302)))
                         dirs-emp)
-                 "EMP'd < 50e HighTemplar pair (<= 14.0t apart) must promptly merge into Archon (1766) instead of lingering"))))
+                 "EMP'd < 50e HighTemplar pair (<= 14.0t apart) must promptly merge into Archon (1766) instead of lingering"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 8. Wave 44 Lane 5 Target 1 (W44-P1-3): Pre-Impact Sentry GuardianShield
+   ;; --------------------------------------------------------------------------
+   (test-case "W44-P1-3: >= 75e rear-leashed Sentry + >= 1 combat ally <= 5.0t triggers pre-impact GuardianShield <= 11.5t"
+     (define sen-80 (mk-unit 'sentry 50.0 50.0 #:id 740101 #:energy 80.0))
+     (define stalk-48 (mk-unit 'stalker 54.8 50.0 #:id 740102)) ; 4.8t <= 5.0t
+     (define stalk-62 (mk-unit 'stalker 56.2 50.0 #:id 740103)) ; 6.2t > 5.0t
+     (define mar-a (mk-unit 'marine 61.2 49.6 #:id 740901))     ; 11.21t <= 11.5t (> old 10.0t!)
+     (define mar-b (mk-unit 'marine 61.2 50.4 #:id 740902))     ; 11.21t <= 11.5t
+     (define cyc-1 (mk-unit 'cyclone 61.3 50.0 #:id 740903))    ; 11.3t high-burst solo threat
+     (define tank-1 (mk-unit 'siege-tank-sieged 61.4 50.0 #:id 740904))
+     (define bunk-manned (mk-bldg 'bunker 61.2 50.0 #:id 740905 #:hp 400.0 #:max-hp 400.0))
+     (define bunk-empty (hash-set bunk-manned 'empty? #t))
+     (define hyd-front (mk-unit 'hydralisk 61.3 50.0 #:id 740906))
+     (define hyd-rear (mk-unit 'hydralisk 63.5 50.0 #:id 740907))
+
+     ;; (a) 1 combat ally at 4.8t + 2 Marines at 11.21t -> fires guardian-shield pre-impact!
+     (define d-gs-bio
+       (plan-protoss-spellcaster-micro (list sen-80 stalk-48) (list mar-a mar-b) #:current-frame 4000))
+     (check-equal? (map spell-directive-ability d-gs-bio) '(guardian-shield))
+     ;; (b) Solo high-burst threats (Cyclone, SiegeTank, manned Bunker) and lead Hydralisk pack at 11.3t trigger GS
+     (check-equal? (map spell-directive-ability
+                        (plan-protoss-spellcaster-micro (list sen-80 stalk-48) (list cyc-1) #:current-frame 4000))
+                   '(guardian-shield))
+     (check-equal? (map spell-directive-ability
+                        (plan-protoss-spellcaster-micro (list sen-80 stalk-48) (list tank-1) #:current-frame 4000))
+                   '(guardian-shield))
+     (check-equal? (map spell-directive-ability
+                        (plan-protoss-spellcaster-micro (list sen-80 stalk-48) '()
+                                                        #:enemy-buildings (list bunk-manned) #:current-frame 4000))
+                   '(guardian-shield))
+     (check-equal? (map spell-directive-ability
+                        (plan-protoss-spellcaster-micro (list sen-80 stalk-48) (list hyd-front hyd-rear) #:current-frame 4000))
+                   '(guardian-shield))
+     ;; (c) Negative guards: 0 other combat allies <= 5.0t, empty Bunker, 1 lone Marine scout, or already shielded
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'guardian-shield))
+                         (plan-protoss-spellcaster-micro (list sen-80 stalk-62) (list mar-a mar-b) #:current-frame 4000)))
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'guardian-shield))
+                         (plan-protoss-spellcaster-micro (list sen-80 stalk-48) '()
+                                                         #:enemy-buildings (list bunk-empty) #:current-frame 4000)))
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'guardian-shield))
+                         (plan-protoss-spellcaster-micro (list sen-80 stalk-48) (list mar-a) #:current-frame 4000)))
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'guardian-shield))
+                         (plan-protoss-spellcaster-micro (list (hash-set sen-80 'buffs '(guardian-shield)) stalk-48)
+                                                         (list mar-a mar-b) #:current-frame 4000)))
+     ;; (d) On-screen Sentry in home-defense still wins 1-batch GuardianShield when main-army is stepped on camera
+     (define fp-gs-on
+       (build-frame-perception 4000 (list sen-80 stalk-48) '() (list mar-a mar-b) '() #:race 'Protoss))
+     (define bud-gs1
+       (make-default-fairplay-tactical-budget
+        #:frame 4000 #:cam-x 55.0 #:cam-y 50.0 #:camera-fixated? #t #:max-onscreen-batches 1))
+     (define-values (bs-gs1 _act-gs1)
+       (step-squad-abilities! (make-squad-ability-state) fp-gs-on
+                              (squad-view 'main-army 'commit '(740102) #f 54.8 50.0 3.0 #f)
+                              bud-gs1 (make-order-ledger)
+                              #:owner-lookup (lambda (uid) (if (= uid 740101) 'home-defense 'main-army))
+                              #:max-batches 1))
+     (check-equal? (map tactical-command-batch-ability-sym bs-gs1) '(guardian-shield)))
+
+   ;; --------------------------------------------------------------------------
+   ;; 9. Wave 44 Lane 5 Target 2 (W44-P0-3): Active Home/Rear < 75e Viper Consume
+   ;; --------------------------------------------------------------------------
+   (test-case "W44-P0-3: < 75e & < 110e lull Vipers Consume healthy >= 400 HP / >= 60% Zerg structures without starving buildings or interrupting >= 75e combat Vipers"
+     (define vip-50a (mk-unit 'viper 50.0 50.0 #:id 740201 #:energy 50.0 #:flying? #t))
+     (define vip-50b (mk-unit 'viper 50.5 50.0 #:id 740202 #:energy 50.0 #:flying? #t))
+     (define vip-90  (mk-unit 'viper 50.0 50.0 #:id 740203 #:energy 90.0 #:flying? #t))
+     (define ext-500 (mk-bldg 'extractor 53.0 50.0 #:id 740210 #:hp 500.0 #:max-hp 500.0))      ; 500 >= 400 & 1.00 >= 0.60, max-casters=1
+     (define spire-850 (mk-bldg 'spire 53.0 51.0 #:id 740211 #:hp 850.0 #:max-hp 850.0))        ; secondary tech fallback
+     (define hatch-low (mk-bldg 'hatchery 51.0 50.0 #:id 740212 #:hp 850.0 #:max-hp 1500.0))    ; 850/1500 = 0.567 < 0.60 -> skipped!
+     (define evo-low   (mk-bldg 'evolution-chamber 51.5 50.0 #:id 740213 #:hp 380.0 #:max-hp 750.0)) ; < 400 HP -> skipped!
+
+     ;; (a) 2x 50e Vipers skip <60% Hatchery & <400 HP Evo, preferring healthy Extractor first and spreading 2nd Viper to Spire
+     (define d-2vip
+       (plan-zerg-spellcaster-micro (list vip-50a vip-50b) '()
+                                    #:ally-buildings (list hatch-low evo-low ext-500 spire-850)
+                                    #:current-frame 7000))
+     (check-equal? (length d-2vip) 2)
+     (check-equal? (map spell-directive-ability d-2vip) '(viper-consume viper-consume))
+     (check-equal? (spell-directive-target-tag (first d-2vip)) 740210 "First Viper must prefer healthy Extractor over Spire & skip <60% Hatchery")
+     (check-equal? (spell-directive-target-tag (second d-2vip)) 740211 "Second Viper must spread to Spire without starving 500-HP Extractor")
+
+     ;; (b) 90e Viper Consumes during safe lull, NEVER interrupts live Abduct target in range, and s2protocol 290 protects Consume channel
+     (check-equal? (map spell-directive-ability
+                        (plan-zerg-spellcaster-micro (list vip-90) '() #:ally-buildings (list ext-500) #:current-frame 7100))
+                   '(viper-consume))
+     (define roach-pair (list (mk-unit 'roach 54.0 49.5 #:id 740220) (mk-unit 'roach 54.0 50.5 #:id 740221)))
+     (define live-tank (mk-unit 'siege-tank-sieged 58.5 50.0 #:id 740290))
+     (check-equal? (map spell-directive-ability
+                        (plan-zerg-spellcaster-micro (cons vip-90 roach-pair) (list live-tank)
+                                                     #:ally-buildings (list ext-500) #:current-frame 7100))
+                   '(abduct))
+     (check-true (spellcaster-channel-protected? (hash-set vip-50a 'order-ability-id 290)))
+
+     ;; (c) step-squad-abilities! & step-detector-support-tether! retarget onto on-screen healthy Zerg structure in 1 step
+     (define lair-off (mk-bldg 'lair 34.0 50.0 #:id 740214 #:hp 1800.0 #:max-hp 1800.0)) ; off-screen outside [42, 66]
+     (define fp-vip-on
+       (build-frame-perception 7200 (list vip-50a (first roach-pair)) (list lair-off ext-500) '() '() #:race 'Zerg))
+     (define bud-vip-on
+       (make-default-fairplay-tactical-budget
+        #:frame 7200 #:cam-x 54.0 #:cam-y 50.0 #:camera-fixated? #t #:max-onscreen-batches 3 #:max-offscreen-batches 1))
+     (define-values (bs-vip-on _act-vip-on)
+       (step-squad-abilities! (make-squad-ability-state) fp-vip-on
+                              (squad-view 'main-army 'stage '(740220) #f 54.0 49.5 3.0 #f)
+                              bud-vip-on (make-order-ledger) #:max-batches 3))
+     (define cons-b1 (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'viper-consume)) bs-vip-on))
+     (check-not-false cons-b1 "Held <75e Viper on camera must immediately cast viper-consume on on-screen healthy Extractor")
+     (check-equal? (tactical-command-batch-target-tag cons-b1) 740210)
+     (define bs-det-cons
+       (step-detector-support-tether! (make-squad-ability-state) fp-vip-on
+                                      (squad-view 'detectors-support 'stage '(740201) 'main-army 50.0 50.0 2.0 #f)
+                                      '() (make-hasheqv) bud-vip-on (make-order-ledger)))
+     (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-ability-sym b) 'viper-consume)
+                                              (= (tactical-command-batch-target-tag b) 740210)))
+                             bs-det-cons)))
+
+   ;; --------------------------------------------------------------------------
+   ;; 10. Wave 44 Lane 5 Target 3 (W44-P1-2): Peacetime Sentry Hallucination Recon
+   ;; --------------------------------------------------------------------------
+   (test-case "W44-P1-2: Peacetime Sentry (>= 155s, 0 armed enemies <= 20.0t) casts Hallucination air scout on 1680f cooldown & > 75.0s OWM staleness"
+     (define sen-105 (mk-unit 'sentry 50.0 50.0 #:id 740301 #:energy 105.0))
+     (define sen-80a (mk-unit 'sentry 50.0 50.0 #:id 740302 #:energy 80.0))
+     (define sen-80b (mk-unit 'sentry 51.0 50.0 #:id 740303 #:energy 80.0))
+     (define mar-19  (mk-unit 'marine 69.0 50.0 #:id 740390)) ; 19.0t <= 20.0t armed enemy
+     ;; Pre-155s (< 3472f), armed enemy <= 20.0t, solo < 100e, or OWM staleness <= 75.0s -> suppressed
+     (check-equal? (plan-protoss-spellcaster-micro (list sen-105) '() #:current-frame 3400) '())
+     (check-equal? (plan-protoss-spellcaster-micro (list sen-105) (list mar-19) #:current-frame 4000) '())
+     (check-equal? (plan-protoss-spellcaster-micro (list sen-80a) '() #:current-frame 4000) '())
+     (check-equal? (plan-protoss-spellcaster-micro (list sen-105) '() #:current-frame 4000 #:owm-enemy-staleness-sec 45.0) '())
+     ;; >= 155s (3500f & 9500f > 7200f), staleness > 75.0s -> fires hallucination-oracle (2114) and enforces 1680f global cooldown
+     (define cl-recon (make-spell-claims))
+     (define d-r1
+       (plan-protoss-spellcaster-micro (list sen-105) '() #:claims cl-recon #:current-frame 3500 #:owm-enemy-staleness-sec 80.0))
+     (check-equal? (map spell-directive-ability d-r1) '(hallucination-oracle))
+     (check-equal? (plan-protoss-spellcaster-micro (list sen-105) '() #:claims cl-recon #:current-frame 5179 #:owm-enemy-staleness-sec 90.0) '())
+     (define d-r2
+       (plan-protoss-spellcaster-micro (list sen-80a sen-80b) '() #:claims cl-recon #:current-frame 5180 #:owm-enemy-staleness-sec 90.0))
+     (check-equal? (map spell-directive-ability d-r2) '(hallucination-oracle)
+                   "At +1680f with 2x >=75e Sentries, exactly 1 Sentry casts recon Hallucination while 2nd Sentry stays >=75e ready"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

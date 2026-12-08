@@ -24,7 +24,11 @@
          bo-step-prereqs-ready?
          evaluate-bo-step-front
          opening-viability
-         register-bo-playbook-lookup!)
+         register-bo-playbook-lookup!
+         playbook-ground-only-cheese?
+         enemy-air-or-cloak-tech-confirmed?
+         register-bo-scout-air-or-cloak-tech!
+         bo-scout-enemy-air-or-cloak-tech?)
 
 ;; Populated statically by `builds/registry.rkt` on module load (static require only).
 (define *playbook-lookup-proc* (box (lambda (_id) #f)))
@@ -182,6 +186,64 @@
      (not (eval-world-guard sub world all-steps-started? all-steps-done?))]
     [_ #f]))
 
+(define SC2-ANTI-AIR-COMBAT-SYMS
+  (hasheq 'marine #t 'ghost #t 'cyclone #t 'widow-mine #t 'thor #t 'thor-ap #t
+          'viking-fighter #t 'viking #t 'liberator #t 'battlecruiser #t
+          'stalker #t 'sentry #t 'archon #t 'phoenix #t 'void-ray #t
+          'tempest #t 'carrier #t 'mothership #t
+          'queen #t 'hydralisk #t 'mutalisk #t 'corruptor #t 'infestor #t 'viper #t))
+
+(define (playbook-ground-only-cheese? pb)
+  (and (bo-playbook? pb)
+       (bo-cheese-meta? (bo-playbook-cheese-meta pb))
+       (let* ([ho (bo-playbook-handoff pb)]
+              [comp (and (bo-handoff-spec? ho) (bo-handoff-spec-base-comp ho))])
+         (and (hash? comp)
+              (<= (for/fold ([aa-w 0.0]) ([(u w) (in-hash comp)])
+                    (if (and (hash-ref SC2-ANTI-AIR-COMBAT-SYMS u #f) (real? w) (> w 0))
+                        (+ aa-w (exact->inexact w))
+                        aa-w))
+                  0.0)))))
+
+(define (enemy-air-or-cloak-tech-confirmed?
+         #:known-buildings [kb (hasheq)]
+         #:known-units [ku (hasheq)]
+         #:known-upgrades [upgs '()])
+  (define upg-list (if (list? upgs) upgs '()))
+  (not (not (or (>= (equiv-bldg-count kb 'starport-techlab) 1)
+                (>= (ht-nat ku 'banshee) 1)
+                (>= (ht-nat ku 'battlecruiser) 1)
+                (>= (ht-nat kb 'fusion-core) 1)
+                (memq 'cloaking-field upg-list)
+                (memq 'personal-cloaking upg-list)
+                (memq 'hyperflight-rotors upg-list)
+                (>= (equiv-bldg-count kb 'spire) 1)
+                (>= (ht-nat ku 'mutalisk) 1)
+                (>= (ht-nat ku 'brood-lord) 1)
+                (>= (ht-nat kb 'dark-shrine) 1)
+                (>= (ht-nat ku 'dark-templar) 1)
+                (>= (ht-nat kb 'stargate) 2)
+                (>= (ht-nat kb 'fleet-beacon) 1)
+                (>= (ht-nat ku 'void-ray) 1)
+                (>= (+ (ht-nat ku 'oracle)
+                       (ht-nat ku 'void-ray)
+                       (ht-nat ku 'carrier)
+                       (ht-nat ku 'tempest))
+                    2)))))
+
+(define BO-SCOUT-AIR-CLOAK-TECH-HT (make-weak-hasheq))
+
+(define (register-bo-scout-air-or-cloak-tech! scouts flag?)
+  (when (bo-scout-signals? scouts)
+    (if flag?
+        (hash-set! BO-SCOUT-AIR-CLOAK-TECH-HT scouts #t)
+        (hash-remove! BO-SCOUT-AIR-CLOAK-TECH-HT scouts)))
+  scouts)
+
+(define (bo-scout-enemy-air-or-cloak-tech? scouts)
+  (and (bo-scout-signals? scouts)
+       (hash-ref BO-SCOUT-AIR-CLOAK-TECH-HT scouts #f)))
+
 (define (eval-branch-pred expr world scouts)
   (define elapsed-sec (/ (exact->inexact (bo-eval-world-frame world)) 22.4))
   (if (not (bo-scout-signals? scouts))
@@ -210,6 +272,7 @@
          (and (bo-scout-signals-enemy-1base-allin? scouts)
               (>= elapsed-sec (parse-time-sec t)))]
         ['(enemy-1base-double-gas?) (bo-scout-signals-enemy-1base-double-gas? scouts)]
+        ['(enemy-air-or-cloak-tech?) (bo-scout-enemy-air-or-cloak-tech? scouts)]
         ['(natural-blocked?) (bo-scout-signals-natural-blocked? scouts)]
         [(cons 'and args)
          (for/and ([a (in-list args)]) (eval-branch-pred a world scouts))]
@@ -434,6 +497,16 @@
          (if (and (bo-playbook? next-pb)
                   (not (eq? (bo-playbook-id next-pb) (bo-playbook-id current-playbook))))
              (values next-pb 'cheese-fallback-followup #f #f)
+             (values current-playbook #f #f #f))]
+        [(and cmeta0
+              fu-id
+              (playbook-ground-only-cheese? current-playbook)
+              (bo-scout-enemy-air-or-cloak-tech? scouts))
+         (define lookup-fn (unbox *playbook-lookup-proc*))
+         (define next-pb (lookup-fn fu-id))
+         (if (and (bo-playbook? next-pb)
+                  (not (eq? (bo-playbook-id next-pb) (bo-playbook-id current-playbook))))
+             (values next-pb 'enemy-air-or-cloak-tech? #f #f)
              (values current-playbook #f #f #f))]
         [else
          (let check-branches ([rem (bo-playbook-branches current-playbook)])

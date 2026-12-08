@@ -52,7 +52,11 @@
          URGENT-ECON-GLANCE-MAX-SPM
          URGENT-ECON-GLANCE-DWELL-LOOPS
          NOVA-BALL-HOLD-MAX-LOOPS
-         NOVA-BALL-CRISIS-MIN-SALIENCE)
+         NOVA-BALL-CRISIS-MIN-SALIENCE
+         ACTIVE-BATTLE-CASTER-HOLD-LOOPS
+         HIGH-STAKES-BATTLE-CRISIS-MIN-SALIENCE
+         HIGH-STAKES-BATTLE-CRISIS-MIN-DWELL-LOOPS
+         high-stakes-battle-crisis-bid?)
 
 (define BASE-TOUR-INTERVAL-LOOPS 96) ; pro-data: ~4.3s periodic human base macro glance cadence
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
@@ -86,6 +90,9 @@
 (define STARVED-UNBOUND-SYNC-OVERRIDE-MAX-SPM 39.0) ; governor-param: <=39.0 rolling SPM ceiling for forced combat CG 5..8 bind glance
 (define NOVA-BALL-HOLD-MAX-LOOPS 50) ; physics: 2.23s (>= 48f SC2 DisruptorPhased lifetime) max Nova focus hold
 (define NOVA-BALL-CRISIS-MIN-SALIENCE 0.98) ; governor-param: P0 crisis salience threshold for active Nova ball
+(define ACTIVE-BATTLE-CASTER-HOLD-LOOPS 112) ; physics: 5.0s (112f) high-stakes spellcaster / >=1500-val battle crisis glance hold
+(define HIGH-STAKES-BATTLE-CRISIS-MIN-SALIENCE 1.12) ; governor-param: >=1.12 salience signals active spellcaster / >=1500-val battle crisis
+(define HIGH-STAKES-BATTLE-CRISIS-MIN-DWELL-LOOPS 36) ; pro-data: >=36f crisis request dwell signals high-stakes active battle
 (define FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 16) ; physics: FP-7 hard floor (>=16f between >=12.0t camera jumps so short-dwell-violations == 0)
 (define PERIMETER-WATCH-MIN-FRAME 5376) ; pro-data: >= 4.0m match duration before 1-base perimeter scout checks
 (define PERIMETER-WATCH-INTERVAL-LOOPS 160) ; pro-data: ~7.1s (~8.4 SPM) routine 1-base perimeter check interval
@@ -162,6 +169,12 @@
   (and (eq? (camera-bid-region-id b) 'nova-ball)
        (camera-bid-urgent-crisis? b)
        (>= (camera-bid-salience b) NOVA-BALL-CRISIS-MIN-SALIENCE)))
+
+(define (high-stakes-battle-crisis-bid? b)
+  (and (memq (camera-bid-region-id b) '(main-army home-defense))
+       (camera-bid-urgent-crisis? b)
+       (>= (camera-bid-salience b) HIGH-STAKES-BATTLE-CRISIS-MIN-SALIENCE)
+       (>= (camera-bid-min-dwell-loops b) HIGH-STAKES-BATTLE-CRISIS-MIN-DWELL-LOOPS)))
 
 (struct camera-scheduler
   (cam-x
@@ -355,7 +368,9 @@
 ;; and promoting overdue home-base macro/warp/saturation/tour bids when
 ;; rolling SPM <= 40.0 (allowing base-warp/expand/build glances during extended
 ;; home-defense once home-defense has dwelt >= 48 loops).
-(define (coalesce-camera-bids sched bids frame spm-now [last-townhall-dying? #f])
+(define (coalesce-camera-bids sched bids frame spm-now
+                              [last-townhall-dying? #f]
+                              [onscreen-high-stakes-kw? #f])
   (define by-reg (make-hasheq))
   (define overdue-regs (make-hasheq))
   (define producer-sync-regs (make-hasheq))
@@ -458,10 +473,21 @@
     (if (and active-combat-crisis? (>= (camera-scheduler-home-defense-since-frame sched) 0)) ; governor-param: nonnegative active timer
         (max 0 (- frame (camera-scheduler-home-defense-since-frame sched))) ; physics: nonnegative elapsed combat frames
         0)) ; physics: 0 elapsed combat frames when inactive
+  (define onscreen-high-stakes-battle?
+    (or onscreen-high-stakes-kw?
+        (for/or ([b (in-list bids)])
+          (and (high-stakes-battle-crisis-bid? b)
+               (in-fairplay-viewport? cx0 cy0
+                                      (camera-bid-focus-x b)
+                                      (camera-bid-focus-y b))))))
+  (define active-high-stakes-battle-hold?
+    (and onscreen-high-stakes-battle?
+         (< combat-elapsed ACTIVE-BATTLE-CASTER-HOLD-LOOPS)))
   (define req-combat-dwell
-    (if active-army-crisis?
-        ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS
-        HOME-DEFENSE-GLANCE-ALLOW-LOOPS))
+    (cond
+      [active-high-stakes-battle-hold? ACTIVE-BATTLE-CASTER-HOLD-LOOPS]
+      [active-army-crisis? ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS]
+      [else HOME-DEFENSE-GLANCE-ALLOW-LOOPS]))
   (define req-glance-cd
     (if active-combat-crisis?
         ACTIVE-COMBAT-GLANCE-CD-LOOPS
@@ -532,6 +558,7 @@
            (not active-nova-focus-hold?)
            (not offscreen-nova-crisis?)
            (not eff-last-th-dying?)
+           (not active-high-stakes-battle-hold?)
            (>= wait-loops STARVED-UNBOUND-SYNC-OVERRIDE-WAIT-LOOPS)
            (<= spm-now STARVED-UNBOUND-SYNC-OVERRIDE-MAX-SPM)
            (>= (- frame (camera-scheduler-last-unbound-sync-frame sched))
@@ -553,6 +580,7 @@
     (define combat-expand-glance-ready?
       (and (urgent-infra-or-warp-region? reg)
            (not onscreen?)
+           (not active-high-stakes-battle-hold?)
            (or active-combat-crisis? offscreen-combat-crisis?)
            combat-build-home-ok?
            (>= wait-loops combat-build-req-wait)
@@ -571,6 +599,7 @@
         [else OVERDUE-MACRO-WAIT-LOOPS]))
     (define reg-req-combat-dwell
       (cond
+        [active-high-stakes-battle-hold? ACTIVE-BATTLE-CASTER-HOLD-LOOPS]
         [starved-unbound-sync-ready? FAIRPLAY-MIN-SACCADE-DWELL-LOOPS]
         [active-army-crisis? ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS]
         [(unbound-sync-region? reg) FAIRPLAY-MIN-SACCADE-DWELL-LOOPS]
@@ -759,7 +788,8 @@
 ;; Evaluates all camera bids for the current step and returns either `#f` or a
 ;; single `fairplay-camera-move`. Never violates rolling SPM or dwell locks.
 (define (step-camera-scheduler! sched profile frame all-bids
-                                #:last-townhall-dying? [last-townhall-dying? #f])
+                                #:last-townhall-dying? [last-townhall-dying? #f]
+                                #:onscreen-high-stakes-battle? [onscreen-high-stakes-battle-kw? #f])
   ;; Handle match/rewind resets cleanly
   (when (and (< frame (camera-scheduler-last-jump-frame sched))
              (>= (camera-scheduler-last-jump-frame sched) 0))
@@ -784,7 +814,8 @@
 
   (define perim-bids (maybe-synthesize-perimeter-watch-bid sched frame spm-now))
   (define-values (ranked overdue-regs combat-glance-regs)
-    (coalesce-camera-bids sched (append all-bids perim-bids) frame spm-now last-townhall-dying?))
+    (coalesce-camera-bids sched (append all-bids perim-bids) frame spm-now
+                          last-townhall-dying? onscreen-high-stakes-battle-kw?))
   (define cam-mv
     (cond
       [(null? ranked) #f]
@@ -902,17 +933,28 @@
                                             (car th-pt)
                                             (cdr th-pt))
                            14.0))))) ; physics: <=14.0t active breach on sole surviving TownHall
+          (define onscreen-combat-elapsed
+            (if (and best-onscreen (>= (camera-scheduler-home-defense-since-frame sched) 0)) ; governor-param: nonnegative active combat timer
+                (max 0 (- frame (camera-scheduler-home-defense-since-frame sched))) ; physics: nonnegative elapsed combat frames
+                0)) ; physics: 0 elapsed combat frames when inactive
+          (define onscreen-high-stakes-hold?
+            (and (or onscreen-high-stakes-battle-kw?
+                     (and best-onscreen (high-stakes-battle-crisis-bid? best-onscreen)))
+                 (< onscreen-combat-elapsed ACTIVE-BATTLE-CASTER-HOLD-LOOPS)))
           (define starved-unbound-sync-beats-crisis?
             (and is-unbound-sync-glance?
                  (not eff-last-th-dying?)
+                 (not onscreen-high-stakes-hold?)
                  (>= best-wait-loops STARVED-UNBOUND-SYNC-OVERRIDE-WAIT-LOOPS)
                  (<= spm-now STARVED-UNBOUND-SYNC-OVERRIDE-MAX-SPM)))
           (define combat-glance-beats-crisis?
             (and (hash-ref combat-glance-regs best-reg #f)
                  (not eff-last-th-dying?)
+                 (not onscreen-high-stakes-hold?)
                  (<= spm-now COMBAT-EXPAND-GLANCE-MAX-SPM)))
           (define unbound-sync-override-ok?
             (and (not onscreen-nova-hold?)
+                 (not onscreen-high-stakes-hold?)
                  is-unbound-sync-glance?
                  (>= dt-last-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
           (define combat-glance-override-ok?
@@ -926,11 +968,17 @@
           (define crisis-override-ok?
             (and (not onscreen-nova-hold?)
                  (camera-bid-urgent-crisis? best-overall)
+                 (not (and onscreen-high-stakes-hold?
+                           (or (home-macro-or-base-region? best-reg)
+                               (eq? best-reg 'perimeter-watch))))
                  (>= dt-last-jump (fairplay-profile-min-crisis-dwell-loops profile))
                  (>= (- frame (camera-scheduler-last-crisis-override-frame sched))
                      (fairplay-profile-crisis-override-cd-loops profile))))
           (define beats-onscreen?
             (and (not onscreen-nova-hold?)
+                 (not (and onscreen-high-stakes-hold?
+                           (or (home-macro-or-base-region? best-reg)
+                               (eq? best-reg 'perimeter-watch))))
                  (or (not best-onscreen)
                      is-nova-crisis-jump?
                      starved-unbound-sync-beats-crisis?

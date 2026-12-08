@@ -306,7 +306,7 @@
 (define RANDOM-VS-UNKNOWN-CHEESE-BY-RACE
   (hasheq 'Zerg    (list zvz-13-12-ling-bane)
           'Terran  (list tvt-proxy-2rax-reaper)
-          'Protoss (list pvt-proxy-stargate-voidray)))
+          'Protoss (list pvz-32p-8gate-chargelot-prism)))
 
 (define (lookup-cheese-build-spec id)
   (define pb (lookup-playbook-by-id id))
@@ -330,7 +330,7 @@
      (define mu (resolve-matchup-symbol my-r (or enemy-race 'Unknown)))
      (define pool
        (cond
-         [(and started-as-random? er-unk?)
+         [er-unk?
           (hash-ref RANDOM-VS-UNKNOWN-CHEESE-BY-RACE my-r (list zvz-13-12-ling-bane))]
          [started-as-random?
           (hash-ref RANDOM-CHEESE-BY-MATCHUP mu '())]

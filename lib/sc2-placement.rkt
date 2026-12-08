@@ -5574,6 +5574,17 @@
           main-h))
     (list mcx mcy aux auy th-h tx ty)))
 
+(define (simcity-active-extractor-pts ally-bldgs)
+  (filter-map
+   (lambda (b)
+     (define vc (hash-ref b 'vespene-contents (hash-ref b 'vespene_contents #f)))
+     (define bx0 (hash-ref b 'x #f))
+     (define by0 (hash-ref b 'y #f))
+     (and (real? bx0) (real? by0)
+          (or (not (real? vc)) (> vc 0)) ; physics: >0 vespene remaining on active extractor
+          (cons (exact->inexact bx0) (exact->inexact by0))))
+   (filter-ally-structures-by-syms ally-bldgs '(extractor extractor-rich))))
+
 (define (simcity-critical-infra-anchors ally-bldgs infra-syms grids-ok? w h href default-h)
   (define ranked '())
   (for ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))])
@@ -6727,7 +6738,10 @@
          (define n-perp-x (- out-uy))
          (define n-perp-y out-ux)
          (define pwall-nat
-           (and (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+           (and allow-choke-wall?
+                (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
+                (or (eq? placement-dir 'natural-wall)
+                    (and (memq enemy-race '(Zerg zerg)) (<= nat-pylon-cnt 1))) ; pro-data: PvZ opening natural wall Pylons #1-#2
                 (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Zerg
                                             #:map-grids map-grids
                                             #:enemy-x ex-f #:enemy-y ey-f
@@ -6924,6 +6938,9 @@
        (define-values (raw-choke-cands exp-h _nat-def-cnt is-3rd-def?) (resolve-protoss-choke-context canon))
        (define wall-sb-cands
          (if (and allow-choke-wall?
+                  (eq? canon 'shield-battery)
+                  (or (eq? placement-dir 'natural-wall)
+                      (< (length existing-defs) 3)) ; pro-data: opening natural/ramp wall battery applies to 1st-3rd ShieldBattery
                   (not is-3rd-def?)
                   (> (dist2d bx-f by-f nx-f ny-f) 10.0) ; physics: distinct natural base
                   (not (memq placement-dir '(main in-main-safe proxy))))
@@ -7010,21 +7027,59 @@
                                    (* (- (cdr pt) dhy) cdy))
                                 6.0))) ; physics: strictly choke-facing half-plane (never behind mineral line)
                      (force pylon-ring-cands-p)))))
-       (or (and choke-needs-this?
-                (or (first-def-valid powered-choke-cands exp-h)
-                    (and (or (eq? canon 'shield-battery)
-                             (memq placement-dir '(natural natural-wall)))
-                         (or (first-def-valid (force front-powered-choke-ring-p) exp-h)
-                             (first-def-valid powered-choke-cands #f grids-ok?)
-                             (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)))))
-           (pick-mineral-line)
-           (pick-infra)
-           (first-def-valid powered-choke-cands exp-h)
-           (let ([prc (force pylon-ring-cands-p)])
-             (and (pair? prc)
-                  (or (first-def-valid prc exp-h)
-                      (first-def-valid prc main-h)
-                      (first-def-valid prc #f grids-ok?)))))]
+       (define ally-nexuses (filter-ally-structures-by-syms ally-bldgs '(nexus)))
+       (define ready-nexus-cnt
+         (count (lambda (b)
+                  (define bp (hash-ref b 'build-progress (hash-ref b 'build_progress #f)))
+                  (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS)))
+                ally-nexuses))
+       (define outer-nexus-pts
+         (let ([from-ths
+                (filter-map
+                 (lambda (b)
+                   (define tx (exact->inexact (hash-ref b 'x bx-f)))
+                   (define ty (exact->inexact (hash-ref b 'y by-f)))
+                   (and (> (dist2d tx ty bx-f by-f) 10.0) ; physics: >10.0t distinct non-Main Nexus
+                        (cons tx ty)))
+                 ally-nexuses)])
+           (if (and (null? from-ths) (> (dist2d nx-f ny-f bx-f by-f) 10.0)) ; physics: >10.0t distinct Natural pad
+               (list (cons nx-f ny-f))
+               from-ths)))
+       (define front-battery-no-main-fallback?
+         (and (eq? canon 'shield-battery)
+              choke-needs-this?
+              (not (memq placement-dir '(main in-main-safe proxy)))
+              (> (dist2d nx-f ny-f bx-f by-f) 10.0) ; physics: distinct Natural expansion frame
+              (or (>= ready-nexus-cnt 2) ; physics: >=2 ready Nexuses = multi-base front defense
+                  (memq placement-dir '(natural natural-wall third)))))
+       (define outer-nexus-power-cands-p
+         (delay
+           (filter (lambda (pt)
+                     (for/or ([npt (in-list outer-nexus-pts)])
+                       (<= (dist2d (car pt) (cdr pt) (car npt) (cdr npt)) 15.0))) ; physics: <=15.0t outer/natural Nexus power field
+                   (force pylon-ring-cands-p))))
+       (if front-battery-no-main-fallback?
+           (or (first-def-valid powered-choke-cands exp-h)
+               (first-def-valid (force front-powered-choke-ring-p) exp-h)
+               (first-def-valid powered-choke-cands #f grids-ok?)
+               (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)
+               (first-def-valid (force outer-nexus-power-cands-p) exp-h)
+               (first-def-valid (force outer-nexus-power-cands-p) #f grids-ok?))
+           (or (and choke-needs-this?
+                    (or (first-def-valid powered-choke-cands exp-h)
+                        (and (or (eq? canon 'shield-battery)
+                                 (memq placement-dir '(natural natural-wall)))
+                             (or (first-def-valid (force front-powered-choke-ring-p) exp-h)
+                                 (first-def-valid powered-choke-cands #f grids-ok?)
+                                 (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)))))
+               (pick-mineral-line)
+               (pick-infra)
+               (first-def-valid powered-choke-cands exp-h)
+               (let ([prc (force pylon-ring-cands-p)])
+                 (and (pair? prc)
+                      (or (first-def-valid prc exp-h)
+                          (first-def-valid prc main-h)
+                          (first-def-valid prc #f grids-ok?))))))]
       ;; 4. Gateway, CyberneticsCore, Forge, RoboticsFacility, TwilightCouncil:
       ;;    Dual-Pylon Matrix (`>= 2` pylons, `>= 2.0`-tile Immortal-safe avenues).
       ;;    Strictly exclude `robotics-facility`, `twilight-council`, and non-wall `forge` from `want-flank?` / `anchor-wedged`
@@ -7169,6 +7224,9 @@
                                 ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                 min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                 [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto])
+  (define phys-grid (build-aabb-spatial-grid phys-aabbs))
+  (define addon-grid (build-aabb-spatial-grid addon-aabbs))
+  (define res-grid (build-aabb-spatial-grid res-aabbs))
   (define-values (_has-mins? min-cx min-cy away-ux away-uy _local-mins local-geysers)
     (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts
                                    (/ (- nx-f bx-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))
@@ -7196,15 +7254,25 @@
                                                  grids-ok? w h pref bref href tgt-h
                                                  #:corridors corridors
                                                  #:corridor-min-dist corr-min
-                                                 #:require-terrain? req-terr?)))
+                                                 #:require-terrain? req-terr?
+                                                 #:phys-grid phys-grid
+                                                 #:addon-grid addon-grid
+                                                 #:res-grid res-grid)))
       (cons sx sy)))
   ;; Crept Main/Natural/Owned-Hatchery/Creep-Tumor ring fallback when Natural/3rd choke is not yet crept:
   (define (pick-crept-base-ring prefer-forward?)
-    (define ready-zerg-hubs
+    (define ready-ths
       (filter (lambda (b)
                 (define bp (hash-ref b 'build-progress #f))
                 (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS)))
-              (filter-ally-structures-by-syms ally-bldgs '(hatchery lair hive creep-tumor-burrowed creep-tumor creep-tumor-queen))))
+              (filter-ally-structures-by-syms ally-bldgs '(hatchery lair hive))))
+    (define ready-tumors
+      (let ([ts (filter (lambda (b)
+                          (define bp (hash-ref b 'build-progress #f))
+                          (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS)))
+                        (filter-ally-structures-by-syms ally-bldgs '(creep-tumor-burrowed creep-tumor creep-tumor-queen)))])
+        (if (> (length ts) 8) (take ts 8) ts))) ; governor-param: cap tumor hub fallback scan to <=8 hubs on 200-tumor maps
+    (define ready-zerg-hubs (append ready-ths ready-tumors))
     (define raw-hub-pts
       (append (list (cons bx-f by-f))
               (for/list ([b (in-list ready-zerg-hubs)])
@@ -7446,6 +7514,7 @@
       [(eq? canon 'spore-crawler)
        (define existing-spores (filter-ally-structures-by-syms ally-bldgs '(spore-crawler)))
        (define spore-pts (simcity-point-list existing-spores bx-f by-f))
+       (define active-ext-pts (simcity-active-extractor-pts ally-bldgs))
        (define base-loci
          (simcity-active-base-mineral-loci ally-bldgs '(hatchery lair hive)
                                            min-pts geyser-pts bx-f by-f nx-f ny-f grids-ok? w h href main-h))
@@ -7460,10 +7529,59 @@
              (define th-h (list-ref locus 4))
              (define tx0 (list-ref locus 5))
              (define ty0 (list-ref locus 6))
-             (and (not (simcity-locus-covered? mcx0 mcy0 spore-pts 9.0))
-                  (let ([mc (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)])
-                    (or (first-valid mc th-h)
-                        (first-valid mc #f grids-ok?)))))
+             (define base-exts
+               (filter (lambda (ep) (<= (dist2d (car ep) (cdr ep) tx0 ty0) 13.5)) ; physics: <=13.5t local TownHall geyser radius
+                       active-ext-pts))
+             (if (pair? base-exts)
+                 (let* ([ne (exact->inexact (length base-exts))]
+                        [ecx0 (/ (for/sum ([ep (in-list base-exts)]) (car ep)) ne)]
+                        [ecy0 (/ (for/sum ([ep (in-list base-exts)]) (cdr ep)) ne)]
+                        [jcx0 (+ (* 0.55 mcx0) (* 0.45 ecx0))] ; governor-param: 0.55/0.45 joint mineral+extractor harvest locus
+                        [jcy0 (+ (* 0.55 mcy0) (* 0.45 ecy0))]
+                        [jdx (- tx0 jcx0)]
+                        [jdy (- ty0 jcy0)]
+                        [jdn (sqrt (+ (* jdx jdx) (* jdy jdy)))]
+                        [jux0 (if (>= jdn 0.5) (/ jdx jdn) aux0)] ; physics: >=0.5t direction norm floor
+                        [juy0 (if (>= jdn 0.5) (/ jdy jdn) auy0)]
+                        [joint-covered?
+                         (or (simcity-locus-covered? jcx0 jcy0 spore-pts 9.0) ; physics: 9.0t joint harvest defense radius
+                             (and (simcity-locus-covered? mcx0 mcy0 spore-pts 9.0)
+                                  (for/and ([ep (in-list base-exts)])
+                                    (simcity-locus-covered? (car ep) (cdr ep) spore-pts 11.0))))]) ; physics: 11.0t Spore detection radius
+                   (and (not joint-covered?)
+                        (let ([jc (sort (append (simcity-mineral-line-def-cands jcx0 jcy0 jux0 juy0 tx0 ty0)
+                                                (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
+                                        < #:key (lambda (pt)
+                                                  (define px (snap-fn (car pt)))
+                                                  (define py (snap-fn (cdr pt)))
+                                                  (define dm (dist2d px py mcx0 mcy0))
+                                                  (define max-de
+                                                    (for/fold ([m 0.0]) ([ep (in-list base-exts)])
+                                                      (max m (dist2d px py (car ep) (cdr ep)))))
+                                                  (+ dm
+                                                     (* 0.90 max-de) ; governor-param: joint mineral+extractor coverage weight
+                                                     (if (> dm 9.5) 20.0 0.0) ; physics: >9.5t mineral blind-spot penalty
+                                                     (if (> max-de 10.5) 20.0 0.0))))]) ; physics: >10.5t extractor blind-spot penalty
+                          (or (first-valid jc th-h)
+                              (first-valid jc #f grids-ok?)))))
+                 (and (not (simcity-locus-covered? mcx0 mcy0 spore-pts 9.0))
+                      (let ([mc (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)])
+                        (or (first-valid mc th-h)
+                            (first-valid mc #f grids-ok?))))))
+           (for/or ([locus (in-list base-loci)])
+             (define th-h (list-ref locus 4))
+             (define tx0 (list-ref locus 5))
+             (define ty0 (list-ref locus 6))
+             (for/or ([ep (in-list active-ext-pts)]
+                      #:when (and (<= (dist2d (car ep) (cdr ep) tx0 ty0) 13.5) ; physics: <=13.5t local TownHall geyser radius
+                                  (not (simcity-locus-covered? (car ep) (cdr ep) spore-pts 11.0)))) ; physics: >11.0t uncovered active Extractor
+               (define ec
+                 (sort (simcity-anchor-def-cands (car ep) (cdr ep))
+                       < #:key (lambda (pt)
+                                 (+ (dist2d (snap-fn (car pt)) (snap-fn (cdr pt)) (car ep) (cdr ep))
+                                    (* 0.55 (dist2d (snap-fn (car pt)) (snap-fn (cdr pt)) tx0 ty0)))))) ; governor-param: tuck between Extractor and TH
+               (or (first-valid ec th-h)
+                   (first-valid ec #f grids-ok?))))
            (for/or ([anc (in-list anchors)])
              (define ax0 (car anc))
              (define ay0 (cadr anc))
@@ -7756,7 +7874,36 @@
   (define need-power? (and (eq? r-norm 'Protoss) (sc2-structure-requires-pylon-power? canon)))
   (define need-creep? (and (eq? r-norm 'Zerg) (procedure? cref)))
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
-  (define min-cands (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
+  (define outer-exts
+    (if (eq? canon 'spore-crawler)
+        (filter (lambda (ep) (<= (dist2d (car ep) (cdr ep) tx0 ty0) 13.5)) ; physics: <=13.5t local TownHall geyser radius
+                (simcity-active-extractor-pts ally-bldgs))
+        '()))
+  (define min-cands
+    (if (pair? outer-exts)
+        (let* ([ne (exact->inexact (length outer-exts))]
+               [ecx0 (/ (for/sum ([ep (in-list outer-exts)]) (car ep)) ne)]
+               [ecy0 (/ (for/sum ([ep (in-list outer-exts)]) (cdr ep)) ne)]
+               [jcx0 (+ (* 0.55 mcx0) (* 0.45 ecx0))] ; governor-param: 0.55/0.45 joint mineral+extractor harvest locus
+               [jcy0 (+ (* 0.55 mcy0) (* 0.45 ecy0))]
+               [jdx (- tx0 jcx0)]
+               [jdy (- ty0 jcy0)]
+               [jdn (sqrt (+ (* jdx jdx) (* jdy jdy)))]
+               [jux0 (if (>= jdn 0.5) (/ jdx jdn) aux0)] ; physics: >=0.5t direction norm floor
+               [juy0 (if (>= jdn 0.5) (/ jdy jdn) auy0)])
+          (sort (append (simcity-mineral-line-def-cands jcx0 jcy0 jux0 juy0 tx0 ty0)
+                        (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
+                < #:key (lambda (pt)
+                          (define px (snap-fn (car pt)))
+                          (define py (snap-fn (cdr pt)))
+                          (define dm (dist2d px py mcx0 mcy0))
+                          (define max-de
+                            (for/fold ([m 0.0]) ([ep (in-list outer-exts)])
+                              (max m (dist2d px py (car ep) (cdr ep)))))
+                          (+ dm (* 0.90 max-de) ; governor-param: joint mineral+extractor coverage weight
+                             (if (> dm 9.5) 20.0 0.0) ; physics: >9.5t mineral blind-spot penalty
+                             (if (> max-de 10.5) 20.0 0.0))))) ; physics: >10.5t extractor blind-spot penalty
+        (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)))
   (define perim-ang0 (atan euy eux))
   (define choke-x0 (+ tx0 (* 8.5 eux))) ; physics: 8.5t (7.5..9.5t) outer forward choke reference inside power/creep
   (define choke-y0 (+ ty0 (* 8.5 euy))) ; physics: 8.5t (7.5..9.5t) outer forward choke reference inside power/creep
@@ -8045,7 +8192,8 @@
                 ths)))
   (define-values (eff-ex-sim eff-ey-sim)
     (effective-enemy-wall-ref bx-f by-f nx-f ny-f ex-f ey-f))
-  (if (and (memq placement-dir '(main in-main-safe natural natural-wall))
+  (if (and (real? rx0) (real? ry0)
+           (memq placement-dir '(main in-main-safe natural natural-wall))
            (not outer-th-legal-exempt?)
            (not (home-wall-point-legal? rx0 ry0 bx-f by-f eff-ex-sim eff-ey-sim our-bfs)))
       (let* ([anc-pt (if (memq placement-dir '(natural natural-wall))

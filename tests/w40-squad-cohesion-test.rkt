@@ -886,6 +886,106 @@
     (step-squad-registry! reg-ld (build-frame-perception 20060 (append drones-52 fwd-64 rear-14) z-ths '() '() #:supply-used 132 #:supply-cap 200 #:race 'Zerg) owm-2600 intent-z3))
   (check-not-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) sv-ld14)) 'regroup
                     ">=14.0-sup batch releases out of 'regroup to march as cohesive convoy"))
+
+;; -----------------------------------------------------------------------------
+;; 13. W44-P0-2 & W44-P1-3: Proportional Vanguard Pullback & <8:30 >90s Blind Push Caution
+;; -----------------------------------------------------------------------------
+(test-case "W44-1: Proportional vanguard-pullback-to-reinforce? (<20 sup rear wave) & <8:30 >90s staleness >=44-sup push caution"
+  (define ths-2 (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
+  (define intent-p
+    (make-default-macro-tactical-intent
+     #:posture 'counter-timing
+     #:timing-attack-ready? #t
+     #:harass-enabled? #f
+     #:primary-objective-xy '(150.0 . 150.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  ;; 1a. Outnumbered 16-sup vanguard (4 Immortals @(132,132)) vs 24-sup Marauders @(144,144) pulls back for 8-sup rear Immortals!
+  (define reg-pb (make-squad-registry))
+  (define vg-16 (mk-many 'immortal 4 132.0 132.0 1.2))
+  (define e-24 (mk-many 'marauder 12 144.0 144.0 1.8))
+  (step-squad-registry! reg-pb
+                        (build-frame-perception 14000 (append vg-16 (mk-many 'immortal 5 131.0 131.0 1.2)) ths-2 '() '()
+                                                #:supply-used 76 #:supply-cap 114 #:race 'Protoss)
+                        #f intent-p)
+  (define rear-8 (mk-many 'immortal 2 56.0 34.0 0.8)) ; 8.0 sup >= min(14.0, 0.35 * 16.0 = 5.6), < old 20.0 cliff!
+  (define-values (sv-pb _ndpb _hbpb)
+    (step-squad-registry! reg-pb
+                          (build-frame-perception 14080 (append vg-16 rear-8) ths-2 e-24 '()
+                                                  #:supply-used 64 #:supply-cap 114 #:race 'Protoss)
+                          #f intent-p))
+  (define mv-pb (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) sv-pb))
+  (check-equal? (squad-view-state mv-pb) 'regroup
+                "Outnumbered 16-sup vanguard pulls back commit -> regroup to link up with 8-sup (<20) rear Immortals")
+  ;; 1b. Pre-8:30 (frame=8000 < 11424) vs >=2-base enemy with >90s production staleness blocks <44-sup blind cross-map commit!
+  (define owm-stale (make-opponent-world-model 'Terran))
+  (hash-set! (opponent-world-model-known-bldgs owm-stale) 77001
+             (tracked-enemy-bldg 77001 'command-center 'command-center 150.0 150.0 1500.0 1.0 0 0 0 #t #f 400 400 0))
+  (hash-set! (opponent-world-model-known-bldgs owm-stale) 77002
+             (tracked-enemy-bldg 77002 'command-center 'command-center 128.0 150.0 1500.0 1.0 200 200 0 #t #f 400 400 0))
+  (set-opponent-world-model-last-summary! owm-stale (mk-owm-summary 8000 'Terran 18.0 1100.0 (hasheq 'command-center 2) 0))
+  (define reg-f90 (make-squad-registry))
+  (define army-32 (append (mk-many 'stalker 12 90.0 90.0 1.5) (mk-many 'zealot 4 91.0 90.0 1.5))) ; 32.0 < 44.0 sup
+  (define-values (sv-32 _nd32 _hb32)
+    (step-squad-registry! reg-f90
+                          (build-frame-perception 8000 army-32 ths-2 '() '() #:supply-used 72 #:supply-cap 114 #:race 'Protoss)
+                          owm-stale intent-p))
+  (check-not-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) sv-32)) 'commit
+                    "<44-sup main-army holds pre-8:30 blind cross-map commit when 2+ base enemy prod staleness >90s")
+  (define army-46 (append army-32 (mk-many 'stalker 7 89.5 90.5 1.5))) ; 46.0 >= 44.0 sup
+  (define-values (sv-46 _nd46 _hb46)
+    (step-squad-registry! reg-f90
+                          (build-frame-perception 8040 army-46 ths-2 '() '() #:supply-used 86 #:supply-cap 114 #:race 'Protoss)
+                          owm-stale intent-p))
+  (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) sv-46)) 'commit
+                ">=44-sup main-army satisfies midgame blind push caution floor and commits"))
+
+;; -----------------------------------------------------------------------------
+;; 14. W44-P0-3, W44-P1-2 & W44-P1-3: <75e Viper/Corruptor Staging, >75s Recon & <=18t/Spore Home Leash
+;; -----------------------------------------------------------------------------
+(test-case "W44-2: <75e Viper home tether, <4 Corruptor BL staging at >=0.25 air share, >75s outer recon & <=18t/Spore leash"
+  ;; 2a. <75e Viper w/ safe >500 HP Hive holds out of main-army (home-defense tether), & <4 Corruptors stage even at >=0.25 air share
+  (define z-bldgs
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (mk-bldg 'greater-spire 36.0 35.0 #:hp 1000.0 #:sh 0.0)))
+  (define intent-z
+    (make-default-macro-tactical-intent #:posture 'macro-expand #:harass-enabled? #f
+                                        #:primary-objective-xy '(150.0 . 150.0)
+                                        #:defend-bases-xy '((32.0 . 32.0))))
+  (define vpr-50 (mk-unit 'viper 38.0 38.0 #:id 970101 #:energy 50.0 #:flying? #t))
+  (define corrs-2 (list (mk-unit 'corruptor 40.0 40.0 #:id 970201 #:flying? #t)
+                        (mk-unit 'corruptor 41.0 40.0 #:id 970202 #:flying? #t)))
+  (define roach-12 (mk-many 'roach 12 90.0 90.0 1.5))
+  (define e-voids (mk-many 'void-ray 4 148.0 148.0 1.5 #:flying? #t)) ; enemy-air-share = 1.0 >= 0.25!
+  (define reg-z (make-squad-registry))
+  (step-squad-registry! reg-z
+                        (build-frame-perception 20000 (append (cons vpr-50 corrs-2) roach-12) z-bldgs e-voids '()
+                                                #:supply-used 150 #:supply-cap 200 #:race 'Zerg)
+                        #f intent-z)
+  (check-equal? (squad-registry-owner-of reg-z 970101) 'detectors-support)
+  (check-equal? (hash-ref (squad-registry-tether-map reg-z) 970101 #f) 'home-defense
+                "<75e Viper with Consume building tethers safely to home-defense, never frontline main-army")
+  (check-equal? (squad-registry-owner-of reg-z 970201) 'reinforce-staging
+                "<4 live Corruptors under ready GreaterSpire stage for BL morph even when enemy-air-share >= 0.25")
+  (check-equal? (squad-registry-owner-of reg-z 970202) 'reinforce-staging)
+
+  ;; 2b. Observer #2 routes to outer 3rd/4th expansion-pad recon when OWM staleness >75s despite confirmed enemy Main Cannon
+  (define owm-aa (make-opponent-world-model 'Protoss))
+  (hash-set! (opponent-world-model-known-bldgs owm-aa) 78001
+             (tracked-enemy-bldg 78001 'photon-cannon 'photon-cannon 150.0 150.0 150.0 1.0 0 0 0 #t #f 500 150 0))
+  (set-opponent-world-model-last-summary! owm-aa (mk-owm-summary 9000 'Protoss 24.0 1600.0 (hasheq 'photon-cannon 1) 1))
+  (define obs-1 (mk-unit 'observer 90.0 90.0 #:id 970301 #:flying? #t))
+  (define obs-2 (mk-unit 'observer 50.0 50.0 #:id 970302 #:flying? #t))
+  (define reg-obs (make-squad-registry))
+  (step-squad-registry! reg-obs
+                        (build-frame-perception 9000 (append (list obs-1 obs-2) (mk-many 'stalker 10 90.0 90.0 1.5))
+                                                (list (mk-bldg 'nexus 32.0 32.0)) '() '()
+                                                #:supply-used 70 #:supply-cap 114 #:race 'Protoss)
+                        owm-aa intent-z)
+  (check-equal? (squad-registry-owner-of reg-obs 970302) 'recon-scout
+                "Observer #2 activates outer-pad perimeter recon when OWM staleness >75s despite Main static AA")
+  (define rsq-obs (hash-ref (squad-registry-squads reg-obs) 'recon-scout))
+  (check-true (> (dist2d (squad-record-objective-x rsq-obs) (squad-record-objective-y rsq-obs) 152.0 152.0) 22.0)
+              "Outer recon routes to 3rd/4th pads (>22t clear of enemy Main static AA)"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

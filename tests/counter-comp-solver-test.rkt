@@ -1217,6 +1217,348 @@
                    (not (orders-have-sym? (macro-step-output-orders out-fast-spire) 'bunker)))
               "w43-6c8: Fast 2-gas Lair/Spire triggers proactive EngineeringBay for Turrets and suppresses Bunkers"))
 
+;; -----------------------------------------------------------------------------
+;; 7. Wave 44 Regressions: Splash Supply/Larva Headroom, Hive-Gas-Guard Parity,
+;;    Bayesian Phoenix Discount, Geyser-Span Spore + Single-AA Gate, Anti-Mass-Stalker,
+;;    < 16w BO Geyser G*=3 Stoichiometry, Fog-Staleness Caution & Besieged W* Brake
+;; -----------------------------------------------------------------------------
+
+(let ()
+  (define (order-count-for orders sym)
+    (for/sum ([o (in-list orders)] #:when (eq? (macro-order-sym o) sym))
+      (macro-order-count o)))
+
+  ;; 7a1-7a2 (W44-P0-5): Splash-aware supply & Larva headroom blocks above-target 0-gas Zergling flushes
+  (define owm-archon-storm
+    (mk-owm-summary #:frame 18500 #:enemy-race 'Protoss #:confirmed-bases 4
+                    #:believed-army-sup 110 #:believed-army-val 7200
+                    #:known-units (hasheq 'archon 7 'high-templar 4 'zealot 24)))
+  (define rdy-z-t23
+    (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1
+            'hydralisk-den 1 'lurker-den 1 'evolution-chamber 2 'extractor 8))
+  (define st-splash-186 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-splash-186 #t)
+  (define out-splash-186
+    (step-macro-engine!
+     st-splash-186
+     (mk-step-input #:frame 18500 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 1800 #:gas 15 #:supply-used 186 #:supply-cap 200
+                    #:larva-count 8 #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs rdy-z-t23
+                    #:open-slots (hasheq 'larva 8 'hatchery 5 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 5 'zergling 60 'hydralisk 16 'lurker 6 'overlord 22)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                    #:owm owm-archon-storm)))
+  (check-equal? (order-count-for (macro-step-output-orders out-splash-186) 'zergling) 0
+                "w44-7a1: Splash supply headroom blocks above-target 0G Zergling bank-flush & larva-flush at 186/200 vs Archon/Storm")
+
+  (define st-splash-lv (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-splash-lv #t)
+  (define out-splash-lv
+    (step-macro-engine!
+     st-splash-lv
+     (mk-step-input #:frame 18500 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 900 #:gas 15 #:supply-used 150 #:supply-cap 200
+                    #:larva-count 8 #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs rdy-z-t23
+                    #:open-slots (hasheq 'larva 8 'hatchery 5 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 5 'zergling 44 'hydralisk 10 'lurker 4 'overlord 22)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                    #:owm owm-archon-storm)))
+  (check-true (<= (order-count-for (macro-step-output-orders out-splash-lv) 'zergling) 5)
+              "w44-7a2: Splash Larva headroom preserves >= 3 of 8 open Larvae against above-target 0G Zergling flush")
+
+  ;; 7a3-7a4 (W44-P0-5): hive-gas-guard reserves matching 300M + 6-supply + 1-Larva Ultralisk quantum
+  (define rdy-z-ultra
+    (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1
+            'infestation-pit 1 'ultralisk-cavern 1 'evolution-chamber 2 'extractor 8))
+  (define owm-pure-bio
+    (mk-owm-summary #:frame 19000 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 90 #:believed-army-val 4800
+                    #:known-units (hasheq 'marine 44 'marauder 16)))
+  (define st-ultra-195 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-ultra-195 #t)
+  (define out-ultra-195
+    (step-macro-engine!
+     st-ultra-195
+     (mk-step-input #:frame 19000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 1800 #:gas 175 #:supply-used 195 #:supply-cap 200
+                    #:larva-count 5 #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs rdy-z-ultra
+                    #:open-slots (hasheq 'larva 5 'hatchery 5 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 5 'zergling 40 'roach 10 'hydralisk 14 'viper 2 'ultralisk 0 'overlord 24)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments chitinous-plating anabolic-synthesis
+                                            zerg-melee-weapons-3 zerg-ground-armor-3 zergling-attackspeed burrow pneumatized-carapace)
+                    #:owm owm-pure-bio)))
+  (define ords-u195 (macro-step-output-orders out-ultra-195))
+  (check-true (and (= (order-count-for ords-u195 'zergling) 0)
+                   (= (order-count-for ords-u195 'roach) 0)
+                   (= (order-count-for ords-u195 'hydralisk) 0))
+              "w44-7a3: At 195/200 & 175G, hive-gas-guard parity blocks Roach/Hydra gas drain AND 0G Zerglings eating Ultralisk 6-supply slot")
+
+  (define st-ultra-1lv (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-ultra-1lv #t)
+  (define out-ultra-1lv
+    (step-macro-engine!
+     st-ultra-1lv
+     (mk-step-input #:frame 19000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 1800 #:gas 175 #:supply-used 170 #:supply-cap 200
+                    #:larva-count 1 #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs rdy-z-ultra
+                    #:open-slots (hasheq 'larva 1 'hatchery 5 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 5 'zergling 30 'roach 8 'hydralisk 10 'viper 2 'ultralisk 0 'overlord 24)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments chitinous-plating anabolic-synthesis
+                                            zerg-melee-weapons-3 zerg-ground-armor-3 zergling-attackspeed burrow pneumatized-carapace)
+                    #:owm owm-pure-bio)))
+  (check-equal? (order-count-for (macro-step-output-orders out-ultra-1lv) 'zergling) 0
+                "w44-7a4: With 1 open Larva at 175G, hive-gas-guard parity preserves that Larva for Ultralisk instead of flushing Zerglings")
+
+  ;; 7b1-7b2 (W44-P1-3 & W44-P1-4): Bayesian Sentry-Hallucinated Phoenix 0.25x discount vs GravitonBeam verification
+  (define owm-halluc-phx (make-opponent-world-model 'Protoss))
+  (define sum-halluc-phx
+    (step-opponent-world-model!
+     owm-halluc-phx
+     (hash 'frame 6200 'enemy-race 'Protoss 'our-race 'Zerg
+           'ally-units (list (hash 'id 10 'type 'overlord 'x 40.0 'y 40.0 'hp 200.0 'max-hp 200.0 'flying? #t))
+           'ally-buildings (list (hash 'id 11 'type 'hatchery 'x 32.0 'y 32.0))
+           'enemy-units (list (hash 'id 901 'type 'phoenix 'x 42.0 'y 40.0 'hp 120.0 'shield 60.0 'flying? #t)
+                              (hash 'id 902 'type 'sentry 'x 110.0 'y 110.0 'hp 40.0 'shield 40.0)
+                              (hash 'id 903 'type 'stalker 'x 112.0 'y 110.0 'hp 80.0 'shield 80.0))
+           'enemy-buildings (list (hash 'id 950 'type 'nexus 'x 160.0 'y 160.0)
+                                  (hash 'id 951 'type 'gateway 'x 152.0 'y 156.0)))))
+  (check-false (owm-real-phoenix-verified? owm-halluc-phx)
+               "w44-7b1a: Lone unverified Protoss Phoenix with Sentry/Stalker & 0 Stargates keeps owm-real-phoenix-verified? = #f")
+  (check-equal? (hash-ref (opponent-world-summary-known-bldg-counts sum-halluc-phx) 'stargate 0) 0
+                "w44-7b1b: Lone unverified Protoss Phoenix does not imply phantom Stargate in OWM")
+  (define st-phx-disc (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-phx-disc #t)
+  (define out-phx-disc
+    (step-macro-engine!
+     st-phx-disc
+     (mk-step-input #:frame 6200 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 400 #:gas 120 #:supply-used 52 #:supply-cap 76
+                    #:larva-count 4 #:mineral-harvesters 30 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 4 'hatchery 3 'worker 36)
+                    #:units (hasheq 'drone 36 'queen 3 'roach 4 'zergling 8 'overlord 8)
+                    #:owm owm-halluc-phx)))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-phx-disc) 'spore-crawler)
+                   (reservations-have-sym? (macro-step-output-reservations out-phx-disc) 'spore-crawler))
+               "w44-7b1c: 0.25x Bayesian discount on lone unverified Phoenix avoids ordering or reserving blind Spores")
+
+  (void (step-opponent-world-model!
+         owm-halluc-phx
+         (hash 'frame 6240 'enemy-race 'Protoss 'our-race 'Zerg
+               'ally-units (list (hash 'id 10 'type 'overlord 'x 40.0 'y 40.0 'hp 170.0 'max-hp 200.0
+                                       'flying? #t 'buffs '(graviton-beam)))
+               'ally-buildings (list (hash 'id 11 'type 'hatchery 'x 32.0 'y 32.0))
+               'enemy-units (list (hash 'id 901 'type 'phoenix 'x 42.0 'y 40.0 'hp 120.0 'shield 60.0 'flying? #t))
+               'enemy-buildings '())))
+  (check-true (owm-real-phoenix-verified? owm-halluc-phx)
+              "w44-7b2a: GravitonBeam / air-weapon damage immediately verifies real Phoenix in OWM")
+  (define out-phx-real
+    (step-macro-engine!
+     st-phx-disc
+     (mk-step-input #:frame 6240 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 480 #:gas 120 #:supply-used 52 #:supply-cap 76
+                    #:larva-count 4 #:mineral-harvesters 30 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 4 'hatchery 3 'worker 36)
+                    #:units (hasheq 'drone 36 'queen 3 'roach 4 'zergling 8 'overlord 8)
+                    #:owm owm-halluc-phx)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-phx-real) 'spore-crawler)
+                  (reservations-have-sym? (macro-step-output-reservations out-phx-real) 'spore-crawler))
+              "w44-7b2b: Verified real Phoenix immediately triggers mineral-line SporeCrawler")
+
+  ;; 7c1-7c2 (W44-P1-3): Geyser-span Spore (> 11.0t) + Detection-first single-AA gate under Cloaked Banshee rush
+  (define fp-wide-geyser
+    (build-frame-perception
+     6600
+     (list (mk-fp-unit 301 'drone 32.0 30.0) (mk-fp-unit 302 'queen 34.0 32.0))
+     (list (mk-fp-unit 311 'lair 32.0 32.0)
+           (mk-fp-unit 312 'spore-crawler 24.0 32.0) ; Main mineral Spore
+           (mk-fp-unit 313 'extractor 39.5 32.0 #:vespene 1400) ; 15.5t > 11.0t from Main mineral Spore!
+           (mk-fp-unit 314 'hatchery 64.0 32.0)
+           (mk-fp-unit 315 'spore-crawler 60.0 32.0)
+           (mk-fp-unit 316 'extractor 66.0 34.0 #:vespene 1400)) ; 6.3t <= 11.0t covered
+     (list (hash 'tag 991 'type 'banshee 'unit-type 'banshee
+                 'x 39.0 'y 32.0 'hp 140.0 'max-hp 140.0 'build-progress 1.0
+                 'flying? #t 'cloaked #t))
+     '() #:race 'Zerg #:minerals 380 #:vespene 260 #:supply-used 42 #:supply-cap 62))
+  (define owm-banshee-cloak
+    (mk-owm-summary #:frame 6600 #:enemy-race 'Terran #:confirmed-bases 1 #:req-aa? #t #:req-det? #t
+                    #:believed-army-sup 12 #:believed-army-val 750
+                    #:known-bldgs (hasheq 'starport 1 'starport-techlab 1)
+                    #:known-units (hasheq 'banshee 2)))
+  (define st-banshee (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-banshee #t)
+  (define out-banshee
+    (step-macro-engine!
+     st-banshee
+     (mk-step-input #:frame 6600 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 520 #:gas 280 #:supply-used 42 #:supply-cap 62
+                    #:larva-count 3 #:mineral-harvesters 18 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 1 'spawning-pool 1 'roach-warren 1
+                                          'spore-crawler 2 'extractor 2)
+                    #:open-slots (hasheq 'larva 3 'hatchery 2 'townhall-any 2 'overlord 5 'worker 24)
+                    #:units (hasheq 'drone 24 'queen 2 'roach 4 'overlord 5 'overseer 0)
+                    #:perception fp-wide-geyser
+                    #:owm owm-banshee-cloak)))
+  (define ords-banshee (macro-step-output-orders out-banshee))
+  (define resvs-banshee (macro-step-output-reservations out-banshee))
+  (define spore-ord (findf (lambda (o) (eq? (macro-order-sym o) 'spore-crawler)) ords-banshee))
+  (check-true (and (macro-order? spore-ord)
+                   (equal? (macro-order-hint-xy spore-ord) (cons 39.5 32.0)))
+              "w44-7c1: Active Extractor > 11.0t from mineral Spore under Banshee cloak authorizes +1 geyser-pocket Spore")
+  (check-true (and (orders-have-sym? ords-banshee 'overseer)
+                   (orders-have-sym? ords-banshee 'queen)
+                   (or (orders-have-sym? ords-banshee 'hydralisk-den)
+                       (reservations-have-sym? resvs-banshee 'hydralisk-den))
+                   (not (orders-have-sym? ords-banshee 'spire))
+                   (not (reservations-have-sym? resvs-banshee 'spire))
+                   (not (orders-have-sym? ords-banshee 'hatchery))
+                   (not (reservations-have-sym? resvs-banshee 'hatchery)))
+              "w44-7c2: Low-econ blind air/cloak siege commits Overseer + Queen + HydraDen while blocking Spire & 3rd Hatchery")
+
+  ;; 7d1-7d2 (W44-P1-4): Anti-mass-Blink-Stalker alignment & cumulative Zergling > 0.25 +1 Melee pairing
+  (define owm-mass-stalker
+    (mk-owm-summary #:frame 9600 #:enemy-race 'Protoss #:confirmed-bases 3
+                    #:believed-army-sup 52 #:believed-army-val 4400
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 7 'twilight-council 1)
+                    #:known-units (hasheq 'stalker 24 'zealot 2)))
+  (define st-anti-stalker (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-anti-stalker #t)
+  (define out-anti-stalker
+    (step-macro-engine!
+     st-anti-stalker
+     (mk-step-input #:frame 9600 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 650 #:gas 520 #:supply-used 78 #:supply-cap 114
+                    #:larva-count 4 #:mineral-harvesters 28 #:gas-harvesters 10
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 4)
+                    #:open-slots (hasheq 'larva 4 'hatchery 3 'evolution-chamber 2 'worker 38)
+                    #:units (hasheq 'drone 38 'queen 4 'roach 8 'hydralisk 4 'zergling 4 'overlord 12)
+                    #:produced-units (hasheq 'zergling 56 'roach 10 'hydralisk 4)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm owm-mass-stalker)))
+  (define mix-as (macro-step-output-comp-mix out-anti-stalker))
+  (define ords-as (macro-step-output-orders out-anti-stalker))
+  (define resvs-as (macro-step-output-reservations out-anti-stalker))
+  (check-true (and (<= (hash-ref mix-as 'roach 0.0) 0.13)
+                   (>= (+ (hash-ref mix-as 'hydralisk 0.0)
+                          (hash-ref mix-as 'lurker 0.0)
+                          (hash-ref mix-as 'zergling 0.0))
+                       0.80)
+                   (or (orders-have-sym? ords-as 'lurker-den)
+                       (reservations-have-sym? resvs-as 'lurker-den)))
+              "w44-7d1: >= 0.65 Stalker share on 3 bases damps un-upgraded Roach, boosts Hydra/Lurker/Ling, and promotes LurkerDen")
+  (check-true (and (or (orders-have-sym? ords-as 'zerg-melee-weapons-1)
+                       (reservations-have-sym? resvs-as 'zerg-melee-weapons-1))
+                   (or (orders-have-sym? ords-as 'zerg-ground-armor-1)
+                       (reservations-have-sym? resvs-as 'zerg-ground-armor-1)))
+              "w44-7d2: Cumulative Zergling share > 0.25 pairs zerg-melee-weapons-1 alongside zerg-ground-armor-1")
+
+  ;; 7e1 (W44-P1-2): < 16-worker BO geyser stoichiometry yields G* = 3 (not clamped to 1 at 13 harvesters!)
+  (define inp-13-12
+    (mk-step-input #:frame 1400 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 90 #:gas 40 #:supply-used 14 #:supply-cap 14
+                   #:larva-count 1 #:mineral-harvesters 12 #:gas-harvesters 1
+                   #:ready-bldgs (hasheq 'hatchery 1 'extractor 1 'spawning-pool 1)
+                   #:units (hasheq 'drone 13 'overlord 1)))
+  (define rep-13-bo
+    (compute-flow-stoichiometry (make-resource-ledger inp-13-12) inp-13-12
+                                #:bo-saturate-geysers? #t #:active-gas-pull-count 0))
+  (define rep-13-nobo
+    (compute-flow-stoichiometry (make-resource-ledger inp-13-12) inp-13-12
+                                #:bo-saturate-geysers? #f #:active-gas-pull-count 0))
+  (check-equal? (flow-stoichiometry-report-target-gas-workers rep-13-bo) 3
+                "w44-7e1a: At 13 harvesters with bo-saturate-geysers?=#t & pull=0, G* saturates 3/3")
+  (check-equal? (flow-stoichiometry-report-target-gas-workers rep-13-nobo) 1
+                "w44-7e1b: Without bo-saturate-geysers?, 13 harvesters preserves 12-mineral backbone (G* = 1)")
+
+  ;; 7f1-7f2 (W44-P1-2): Epistemic fog-staleness timing caution (> 90s in 210..380s) & Besieged W* brake
+  (define owm-stale-prod (make-opponent-world-model 'Terran))
+  (void (step-opponent-world-model!
+         owm-stale-prod
+         (hash 'frame 1800 'enemy-race 'Terran 'our-race 'Zerg
+               'ally-units (list (hash 'id 1 'type 'overlord 'x 155.0 'y 155.0 'flying? #t))
+               'enemy-buildings (list (hash 'id 801 'type 'command-center 'x 160.0 'y 160.0)
+                                      (hash 'id 802 'type 'barracks 'x 152.0 'y 154.0)))))
+  (void (step-opponent-world-model!
+         owm-stale-prod
+         (hash 'frame 6600 'enemy-race 'Terran 'our-race 'Zerg
+               'ally-units (list (hash 'id 1 'type 'overlord 'x 40.0 'y 40.0 'flying? #t))
+               'enemy-buildings '())))
+  (check-true (> (owm-enemy-production-staleness-sec owm-stale-prod 6600) 90.0)
+              "w44-7f1a: Unseen enemy production past 294s reports > 90s production staleness")
+  (define st-fog-caut (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-fog-caut #t)
+  (define out-fog-caut
+    (step-macro-engine!
+     st-fog-caut
+     (mk-step-input #:frame 6600 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 350 #:gas 100 #:supply-used 62 #:supply-cap 86
+                    #:larva-count 4 #:mineral-harvesters 38 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'baneling-nest 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 4 'hatchery 3 'worker 44)
+                    #:units (hasheq 'drone 44 'queen 3 'zergling 14 'overlord 9)
+                    #:owm owm-stale-prod)))
+  (define owm-fresh-prod (make-opponent-world-model 'Terran))
+  (void (step-opponent-world-model!
+         owm-fresh-prod
+         (hash 'frame 6400 'enemy-race 'Terran 'our-race 'Zerg
+               'ally-units (list (hash 'id 1 'type 'overlord 'x 155.0 'y 155.0 'flying? #t))
+               'enemy-buildings (list (hash 'id 801 'type 'command-center 'x 160.0 'y 160.0)
+                                      (hash 'id 802 'type 'barracks 'x 152.0 'y 154.0)))))
+  (define st-fresh-caut (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-fresh-caut #t)
+  (define out-fresh-caut
+    (step-macro-engine!
+     st-fresh-caut
+     (mk-step-input #:frame 6600 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 350 #:gas 100 #:supply-used 62 #:supply-cap 86
+                    #:larva-count 4 #:mineral-harvesters 38 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'baneling-nest 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 4 'hatchery 3 'worker 44)
+                    #:units (hasheq 'drone 44 'queen 3 'zergling 14 'overlord 9)
+                    #:owm owm-fresh-prod)))
+  (check-true (and (<= (macro-step-output-worker-target out-fog-caut) 44)
+                   (< (macro-step-output-worker-target out-fog-caut)
+                      (macro-step-output-worker-target out-fresh-caut))
+                   (not (orders-have-sym? (macro-step-output-orders out-fog-caut) 'drone))
+                   (> (macro-step-output-army-safety-floor out-fog-caut) 18.0))
+              "w44-7f1b: > 90s production fog staleness on <= 2 enemy bases with 0 T2/T3 raises s-safe & halts blind droning vs fresh scout")
+
+  (define fp-besieged-tanks
+    (build-frame-perception
+     11000
+     (list (mk-fp-unit 501 'probe 32.0 32.0) (mk-fp-unit 502 'stalker 48.0 32.0))
+     (list (mk-fp-unit 511 'nexus 32.0 32.0) (mk-fp-unit 512 'nexus 52.0 32.0))
+     (list (mk-fp-unit 591 'siege-tank-sieged 64.0 32.0) ; 12t <= 18t of Natural Nexus!
+           (mk-fp-unit 592 'siege-tank-sieged 65.0 33.0)
+           (mk-fp-unit 593 'marine 62.0 32.0)
+           (mk-fp-unit 594 'marine 63.0 31.0))
+     '() #:race 'Protoss #:minerals 550 #:vespene 180 #:supply-used 34 #:supply-cap 78))
+  (define st-besieged (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-besieged #t)
+  (define out-besieged
+    (step-macro-engine!
+     st-besieged
+     (mk-step-input #:frame 11000 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 550 #:gas 180 #:supply-used 34 #:supply-cap 78
+                    #:mineral-harvesters 20 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 6 'warp-gate 4 'cybernetics-core 1 'robotics-facility 1 'assimilator 2)
+                    #:open-slots (hasheq 'nexus 2 'townhall-any 2 'warp-gate 4 'robotics-facility 1 'worker 26)
+                    #:units (hasheq 'probe 26 'stalker 4)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:perception fp-besieged-tanks
+                    #:owm (mk-owm-summary #:frame 11000 #:enemy-race 'Terran #:confirmed-bases 2
+                                          #:believed-army-sup 42 #:believed-army-val 2600
+                                          #:known-units (hasheq 'siege-tank-sieged 3 'marine 18)))))
+  (check-true (and (<= (macro-step-output-worker-target out-besieged) 26)
+                   (not (orders-have-sym? (macro-step-output-orders out-besieged) 'probe)))
+              "w44-7f2: Besieged depleted army (< 0.45 * s-safe) clamps W* <= max(16, workers) and trains 0 Probes"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

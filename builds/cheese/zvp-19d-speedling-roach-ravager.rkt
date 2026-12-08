@@ -36,7 +36,7 @@
          (not (started? roach-warren)))
     -> (abort-to-handoff #:posture defend-rush)]
    [(and (>= ready-bases 2)
-         (time>= 285.0)
+         (time>= 320.0) ; pro-data: >= 5:20 post-spike window allows 225s commit full cross-map travel + fight
          (not (enemy-proxy-or-missing-prod?)))
     -> (abort-to-handoff #:posture macro-expand)])
 

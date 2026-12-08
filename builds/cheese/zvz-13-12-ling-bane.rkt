@@ -23,6 +23,9 @@
 
   #:branches
   ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
+   [(and (time>= 125.0)
+         (enemy-1base-double-gas?)) ; pro-data: >= 2:05 1-base 2-gas Lair/Spire tech pivots to macro Lair/AA
+    -> ZvZ-16-HATCH-BANE-ROACH]
    [(or (enemy-cannon-rush?)
         (enemy-proxy-or-missing-prod?)
         (not (natural-safe?))

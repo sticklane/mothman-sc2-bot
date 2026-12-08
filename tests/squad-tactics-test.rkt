@@ -17,6 +17,8 @@
          racket/list
          racket/math
          "../lib/perception/frame-perception.rkt"
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/camera-scheduler.rkt"
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/combat-sim.rkt"
@@ -896,6 +898,204 @@
      (check-not-false picked-min)
      (check-equal? (vector-ref picked-min 0) 13401
                    "Drill-patch filter selects only mineral patch <=13.5t of own Main/Nat and >19.5t from enemy TH"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 7. Wave 44 Lane 3: Mixed Convoy Pacing, Supply-Quantum Reinforce, Caster/Home Leash & 24x18 Camera
+   ;; --------------------------------------------------------------------------
+   (test-case "W44-7a: Mixed air/ground convoy anchors on ground core, ignores unarmed structures, & requires anchor/45% contact release"
+     (define gnd-core
+       (append (for/list ([i (in-range 8)]) (mk-unit (+ 14001 i) 'roach 70.0 (+ 79.0 (* 0.25 i))))
+               (for/list ([i (in-range 6)]) (mk-unit (+ 14021 i) 'hydralisk 71.0 (+ 79.0 (* 0.3 i))))))
+     (define cliff-flyers
+       (list (mk-unit 14051 'brood-lord 96.0 79.5 #:flying? #t)
+             (mk-unit 14052 'brood-lord 96.0 80.5 #:flying? #t)
+             (mk-unit 14053 'viper 95.0 80.0 #:energy 120.0 #:flying? #t)))
+     (define lone-ling (mk-unit 14061 'zergling 106.0 80.0))
+     (define mix-units (append gnd-core cliff-flyers (list lone-ling)))
+     (define mix-tags (map (lambda (u) (hash-ref u 'id)) mix-units))
+     ;; Unarmed Pylon/Nexus at 10..12t from ground core + armed Stalkers at 10t from lone Zergling (46t from ground core!)
+     (define e-stk-4 (for/list ([i (in-range 4)]) (mk-unit (+ 14901 i) 'stalker 116.0 (+ 79.0 (* 0.5 i)))))
+     (define e-unarmed (list (mk-bldg 14951 'pylon 80.0 80.0 #:hp 200.0 #:sh 200.0)
+                             (mk-bldg 14952 'nexus 82.0 80.0 #:hp 1000.0 #:sh 1000.0)))
+     (define fp-mix
+       (build-frame-perception 12000 mix-units (list (mk-bldg 14000 'hatchery 32.0 32.0)) e-stk-4 e-unarmed #:race 'Zerg))
+     (define pace-v
+       (compute-convoy-anchor-paced-target fp-mix 'main-army 'commit mix-tags 140.0 80.0 32.0 32.0))
+     (check-not-false pace-v "Unarmed Pylon/Nexus & 1 lone Zergling in 16t must NOT drop mixed air/ground convoy leash")
+     (check-true (< (abs (- (vector-ref pace-v 2) 70.43)) 1.5)
+                 "Mixed air/ground convoy anchors (anc-x, anc-y) on Roach/Hydra ground core, NOT cliff-flying BroodLords")
+     (check-true (vector-ref pace-v 4) "Cliff-flying BroodLords/Viper >9.0t ahead of ground core mark overextended? = #t")
+     ;; Once armed Stalkers close within <=18.0t of ground anchor core @(86, 80), convoy leash releases (#f)!
+     (define fp-close
+       (build-frame-perception 12020 mix-units (list (mk-bldg 14000 'hatchery 32.0 32.0))
+                               (for/list ([i (in-range 4)]) (mk-unit (+ 14901 i) 'stalker 86.0 (+ 79.0 (* 0.5 i))))
+                               e-unarmed #:race 'Zerg))
+     (check-false (compute-convoy-anchor-paced-target fp-close 'main-army 'commit mix-tags 140.0 80.0 32.0 32.0)
+                  "Anchor core within <=18.0t of armed enemy Stalkers releases convoy march leash"))
+
+   (test-case "W44-7b: Supply-quantum reinforce-staging dispatches >=6.0-sup 2..3-tag cohorts via batched Move while holding 1-tag/<6-sup"
+     (define main-stks (for/list ([i (in-range 8)]) (mk-unit (+ 15001 i) 'stalker 110.0 (+ 109.0 (* 0.25 i)))))
+     (define m-tags (map (lambda (u) (hash-ref u 'id)) main-stks))
+     (define immos-2 (list (mk-unit 15101 'immortal 40.0 40.0) (mk-unit 15102 'immortal 40.8 40.0))) ; 8.0 >= 6.0 sup!
+     (define fp-r2
+       (build-frame-perception 6000 (append main-stks immos-2) (list (mk-bldg 15000 'nexus 32.0 32.0)) '() '() #:race 'Protoss))
+     (define reg-r2 (make-squad-registry))
+     (define rsq (hash-ref (squad-registry-squads reg-r2) 'reinforce-staging))
+     (set-squad-record-state! rsq 'commit)
+     (set-squad-record-objective-x! rsq 45.0)
+     (set-squad-record-objective-y! rsq 40.0)
+     (for ([t (in-list m-tags)]) (hash-set! (squad-registry-tag-owner reg-r2) t 'main-army))
+     (for ([t (in-list '(15101 15102))]) (hash-set! (squad-registry-tag-owner reg-r2) t 'reinforce-staging))
+     (define sv-m (squad-view 'main-army 'stage m-tags #f 110.0 110.0 16.0 #f))
+     (define sv-r2 (squad-view 'reinforce-staging 'commit '(15101 15102) #f 40.4 40.0 8.0 #f))
+     (define bs-r2
+       (step-squad-micro! reg-r2 (make-squad-ability-state) fp-r2 (list sv-m sv-r2)
+                          (make-default-fairplay-tactical-budget
+                           #:frame 6000 #:cam-x 42.0 #:cam-y 40.0 #:camera-fixated? #t
+                           #:focused-squad-id 'reinforce-staging #:max-onscreen-batches 3 #:max-offscreen-batches 1)
+                          (make-order-ledger)))
+     (define rb-mv (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'reinforce-staging)) bs-r2))
+     (check-not-false rb-mv "2 Immortals (8.0 >= 6.0 sup) in reinforce-staging dispatch instead of freezing")
+     (check-equal? (tactical-command-batch-kind rb-mv) 'batch-move "Sub-4 high-supply reinforce dispatches via batched Move")
+     (check-equal? (length (tactical-command-batch-unit-tags rb-mv)) 2)
+     ;; 1 lone Immortal (1 < 2 tags) MUST hold so single_unit_combat_pct <= 10%!
+     (define fp-r1
+       (build-frame-perception 6020 (append main-stks (list (car immos-2))) (list (mk-bldg 15000 'nexus 32.0 32.0)) '() '() #:race 'Protoss))
+     (define bs-r1
+       (step-squad-micro! reg-r2 (make-squad-ability-state) fp-r1
+                          (list sv-m (squad-view 'reinforce-staging 'commit '(15101) #f 40.0 40.0 4.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 6020 #:cam-x 42.0 #:cam-y 40.0 #:camera-fixated? #t
+                           #:focused-squad-id 'reinforce-staging #:max-onscreen-batches 3 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (check-false (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'reinforce-staging)) bs-r1)
+                  "Single 1-tag non-exempt unit in reinforce-staging still holds to protect FP-8 single-unit cap"))
+
+   (test-case "W44-7c: Empty-enemy HT Attack-Move suppression, Sentry 2.5..3.5t aura pocket, <=18t TH leash & Queen <=9.5t Spore tether"
+     ;; (1) HT Attack-Move suppression even when enemy-entries within 28t is empty!
+     (define zlots-6 (for/list ([i (in-range 6)]) (mk-unit (+ 16001 i) 'zealot 70.0 (+ 79.0 (* 0.3 i)))))
+     (define ht-40 (mk-unit 16091 'high-templar 69.0 80.0 #:energy 40.0))
+     (check-true (high-templar-suppress-psi-blast? ht-40 (cons ht-40 zlots-6) '() '())
+                 "HighTemplar suppresses Psi-Blast Attack-Move even when enemy-entries is empty and Storm unresearched")
+     (define fp-htm (build-frame-perception 7000 (cons ht-40 zlots-6) (list (mk-bldg 16000 'nexus 32.0 32.0)) '() '() #:race 'Protoss))
+     (define reg-htm (make-squad-registry))
+     (define msq-htm (hash-ref (squad-registry-squads reg-htm) 'main-army))
+     (set-squad-record-state! msq-htm 'stage)
+     (set-squad-record-anchor-x! msq-htm 76.0)
+     (set-squad-record-anchor-y! msq-htm 80.0)
+     (set-squad-record-verdict! msq-htm (sim-verdict 100.0 0.0 2.0 0.9 0.0 0.0 #f 'commit 0))
+     (define htm-tags (map (lambda (u) (hash-ref u 'id)) (cons ht-40 zlots-6)))
+     (for ([t (in-list htm-tags)]) (hash-set! (squad-registry-tag-owner reg-htm) t 'main-army))
+     (define bs-htm
+       (step-squad-micro! reg-htm (make-squad-ability-state) fp-htm
+                          (list (squad-view 'main-army 'stage htm-tags #f 69.8 80.0 14.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 7000 #:cam-x 72.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (for ([b (in-list bs-htm)] #:when (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit)))
+       (check-false (memv 16091 (tactical-command-batch-unit-tags b))
+                    "HighTemplar never receives point Attack-Move even with 0 enemies in 28t"))
+
+     ;; (2) >=75e / GuardianShield-active Sentry held in 2.5..3.5t GuardianShield aura pocket behind front ground buffer (85.0 -> 82.0)
+     (define fg-zlots (for/list ([i (in-range 4)]) (mk-unit (+ 16101 i) 'zealot 85.0 (+ 79.4 (* 0.4 i)))))
+     (define sen-80 (hash-set (mk-unit 16191 'sentry 86.2 80.0 #:energy 80.0 #:cd 8.0) 'buffs '(18)))
+     (define e-mars (for/list ([i (in-range 4)]) (mk-unit (+ 16901 i) 'marine 90.0 (+ 79.4 (* 0.4 i)))))
+     (define reg-sn (make-squad-registry))
+     (define msq-sn (hash-ref (squad-registry-squads reg-sn) 'main-army))
+     (set-squad-record-state! msq-sn 'commit)
+     (set-squad-record-objective-x! msq-sn 90.0)
+     (set-squad-record-objective-y! msq-sn 80.0)
+     (define sn-tags '(16101 16102 16103 16104 16191))
+     (for ([t (in-list sn-tags)]) (hash-set! (squad-registry-tag-owner reg-sn) t 'main-army))
+     (define bs-sn
+       (step-squad-micro! reg-sn (make-squad-ability-state)
+                          (build-frame-perception 7100 (cons sen-80 fg-zlots) (list (mk-bldg 16000 'nexus 32.0 32.0)) e-mars '() #:race 'Protoss)
+                          (list (squad-view 'main-army 'commit sn-tags #f 85.2 80.0 10.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 7100 #:cam-x 86.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (define sn-mv (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                           (memv 16191 (tactical-command-batch-unit-tags b))))
+                          bs-sn))
+     (check-not-false sn-mv ">=75e Sentry ahead of Zealots pulls back into 2.5..3.5t GuardianShield aura pocket")
+     (check-true (<= 81.5 (tactical-command-batch-target-x sn-mv) 82.5)
+                 "Sentry pocket target sits 2.5..3.5t behind front Zealot buffer (85.0 - 3.0 = 82.0)")
+
+     ;; (3) Threatened-TownHall 18.0t combat leash & Queen <=9.5t Spore detection tether
+     (define sole-hat (mk-bldg 16200 'hatchery 32.0 32.0 #:hp 900.0))
+     (define spore-1 (mk-bldg 16201 'spore-crawler 35.0 32.0 #:hp 400.0))
+     (define lings-4 (for/list ([i (in-range 4)]) (mk-unit (+ 16211 i) 'zergling 46.0 (+ 31.6 (* 0.25 i)))))
+     (define probes-atk (for/list ([i (in-range 4)]) (mk-unit (+ 16921 i) 'probe 35.0 (+ 31.5 (* 0.3 i)))))
+     (define probe-flee (mk-unit 16929 'probe 54.5 32.0)) ; 19.5t from Spore & 22.5t from Hatchery (>18.0t), closer to Lings!
+     (define reg-th (make-squad-registry))
+     (define hsq-th (hash-ref (squad-registry-squads reg-th) 'home-defense))
+     (set-squad-record-state! hsq-th 'commit)
+     (set-squad-record-objective-x! hsq-th 35.0)
+     (set-squad-record-objective-y! hsq-th 32.0)
+     (for ([t (in-list '(16211 16212 16213 16214))]) (hash-set! (squad-registry-tag-owner reg-th) t 'home-defense))
+     (define bs-th
+       (step-squad-micro! reg-th (make-squad-ability-state)
+                          (build-frame-perception 2200 lings-4 (list sole-hat spore-1) (cons probe-flee probes-atk) '() #:race 'Zerg)
+                          (list (squad-view 'home-defense 'commit '(16211 16212 16213 16214) #f 46.0 32.0 2.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 2200 #:cam-x 44.0 #:cam-y 32.0 #:camera-fixated? #t
+                           #:focused-squad-id 'home-defense #:max-onscreen-batches 3 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (for ([b (in-list bs-th)])
+       (check-not-equal? (tactical-command-batch-target-tag b) 16929
+                         "Zerglings must NEVER chase fleeing Probe >18.0t from structures while sole Hatchery is attacked"))
+     (define queens-2 (list (mk-unit 16301 'queen 47.5 31.8) (mk-unit 16302 'queen 47.5 32.2))) ; 12.5t > 9.5t from Spore @(35,32)
+     (define cloak-banshee (hash-set (mk-unit 16941 'banshee 51.0 32.0 #:flying? #t) 'cloak 1))
+     (for ([t (in-list '(16301 16302))]) (hash-set! (squad-registry-tag-owner reg-th) t 'home-defense))
+     (define bs-qsp
+       (step-squad-micro! reg-th (make-squad-ability-state)
+                          (build-frame-perception 2300 queens-2 (list sole-hat spore-1) (list cloak-banshee) '() #:race 'Zerg)
+                          (list (squad-view 'home-defense 'commit '(16301 16302) #f 47.5 32.0 4.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 2300 #:cam-x 44.0 #:cam-y 32.0 #:camera-fixated? #t
+                           #:focused-squad-id 'home-defense #:max-onscreen-batches 3 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (define q-mv (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                          (memv 16301 (tactical-command-batch-unit-tags b))))
+                         bs-qsp))
+     (check-not-false q-mv "Defending Queens >9.5t from Spore pull back into Spore detection zone vs undetected Banshee")
+     (check-true (<= (d2 35.0 32.0 (tactical-command-batch-target-x q-mv) (tactical-command-batch-target-y q-mv)) 9.5)
+                 "Queen tether target lies strictly within <=9.5t of allied SporeCrawler"))
+
+   (test-case "W44-7d: Battle-span 24x18 caster co-framing & 112f high-stakes crisis dwell hold"
+     (define zl-2 (list (mk-unit 17001 'zealot 100.0 91.2) (mk-unit 17002 'zealot 100.4 91.2)))
+     (define ht-cast (mk-unit 17003 'high-templar 100.0 80.0 #:energy 80.0))
+     (define closer-pylon (mk-bldg 17901 'pylon 100.0 93.0))
+     (define armed-marines (list (mk-unit 17911 'marine 100.0 98.0) (mk-unit 17912 'marine 100.4 98.0)))
+     (define fp-cf (build-frame-perception 3000 (cons ht-cast zl-2) '() armed-marines (list closer-pylon) #:race 'Protoss))
+     (define sv-cf (squad-view 'main-army 'commit '(17001 17002 17003) #f 100.0 87.5 8.0 #f))
+     (define-values (fx fy) (squad-focus-xy fp-cf sv-cf))
+     (check-true (and (<= (abs (- fx 100.0)) 10.0) (<= (abs (- fy 80.0)) 7.001))
+                 "Caster medoid (100,80) stays clamped inside [cam_x +/- 10.0, cam_y +/- 7.0] inner 20x14 box")
+     (check-true (< (abs (- fy 87.0)) 0.5) "Midpoint (89.0) clamps down to 87.0 so rear HT at y=80.0 stays on-screen")
+     (define reqs-cf (compute-squad-camera-requests fp-cf (list sv-cf) #f))
+     (define bid-cf (findf (lambda (r) (eq? (camera-salience-request-squad-id r) 'main-army)) reqs-cf))
+     (check-not-false bid-cf "main-army emits camera request on active armed contact")
+     (check-true (and (>= (camera-salience-request-salience bid-cf) 1.12)
+                      (>= (camera-salience-request-min-dwell-frames bid-cf) 36))
+                 "Cast-ready spellcaster battle emits high-stakes >=1.12 salience and >=36f dwell")
+     (define prof (make-pro-fairplay-profile 'Protoss))
+     (define sched (make-camera-scheduler #:initial-x 100.0 #:initial-y 87.0 #:initial-region 'main-army))
+     (define battle-bid (make-camera-bid #:region-id 'main-army #:focus-x 100.0 #:focus-y 87.0
+                                         #:salience 1.14 #:urgent-crisis? #t #:min-dwell-loops 36))
+     (define exp-bid (make-camera-bid #:region-id 'base-expand #:focus-x 32.0 #:focus-y 32.0
+                                      #:salience 0.96 #:urgent-crisis? #f #:min-dwell-loops 16))
+     (define sync-bid (make-camera-bid #:region-id 'producer-bind-glance #:focus-x 32.0 #:focus-y 32.0
+                                       #:salience 0.95 #:urgent-crisis? #f #:min-dwell-loops 16))
+     (define mv-pre #f)
+     (for ([f (in-range 1000 1112 4)])
+       (define m (step-camera-scheduler! sched prof f (list battle-bid exp-bid sync-bid)))
+       (when m (set! mv-pre m)))
+     (check-false mv-pre "High-stakes caster battle suppresses base-expand & unbound-sync preemption for <112f (1000..1108)")
+     (define mv-post (step-camera-scheduler! sched prof 1116 (list battle-bid exp-bid sync-bid)))
+     (check-not-false mv-post "Once >=112f (5.0s) battle hold expires at f=1116, overdue glance is permitted"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

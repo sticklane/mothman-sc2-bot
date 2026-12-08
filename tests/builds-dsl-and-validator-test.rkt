@@ -907,13 +907,15 @@
                    (hasheq 'drone 19 'queen 1 'roach 7 'zergling 12) '(metabolic-boost) '() #t))
   (define w-zvp19-290
     (struct-copy bo-eval-world w-zvp19-240 [frame (inexact->exact (round (* 290.0 22.4)))]))
-  (check-false (eq? (bo-front-result-forced-posture (evaluate-bo-step-front zvp19-pb w-zvp19-240 CALM-SCOUTS))
+  (define w-zvp19-325
+    (struct-copy bo-eval-world w-zvp19-240 [frame (inexact->exact (round (* 325.0 22.4)))]))
+  (check-false (eq? (bo-front-result-forced-posture (evaluate-bo-step-front zvp19-pb w-zvp19-290 CALM-SCOUTS))
                     'macro-expand)
-               "w38-pb4: zvp-19d-speedling-roach-ravager stays active during 225..284s timing attack window")
-  (define res-zvp19-290 (evaluate-bo-step-front zvp19-pb w-zvp19-290 CALM-SCOUTS))
-  (check-true (and (bo-front-result-handoff-active? res-zvp19-290)
-                   (eq? (bo-front-result-forced-posture res-zvp19-290) 'macro-expand))
-              "w38-pb5: zvp-19d-speedling-roach-ravager aborts to macro-expand handoff at >= 285s on 2 bases"))
+               "w38-pb4: zvp-19d-speedling-roach-ravager stays active during 225..319s cross-map timing attack window")
+  (define res-zvp19-325 (evaluate-bo-step-front zvp19-pb w-zvp19-325 CALM-SCOUTS))
+  (check-true (and (bo-front-result-handoff-active? res-zvp19-325)
+                   (eq? (bo-front-result-forced-posture res-zvp19-325) 'macro-expand))
+              "w38-pb5: zvp-19d-speedling-roach-ravager aborts to macro-expand handoff at >= 320s on 2 bases"))
 
 (let ()
   (local-require "../lib/perception/frame-perception.rkt"
@@ -1222,6 +1224,80 @@
     (define req-surv (case (bo-playbook-race cpb) [(Terran) 'engineering-bay] [(Zerg) 'roach-warren] [else 'forge]))
     (check-true (not (not (memq req-surv ctc)))
                 (format "w39-ch-surv (~a): cheese #:handoff includes survival tech ~a" cid req-surv))))
+
+;; =============================================================================
+;; 9. Wave 44 Fixed-Race vs Random Cheese Selection, Pre-Commit Branch Guards,
+;;    Ground-Only Cheese Anti-Air/Cloak Graduation, & Hardened PvZ Stargate-Robo
+;; =============================================================================
+(let ()
+  ;; 9a. Fixed-race vc vs Random ('Unknown) uses RANDOM-VS-UNKNOWN-CHEESE-BY-RACE + safe home-defensible Protoss cheese
+  (define pc-vs-unk (select-cheese-build-spec 'Protoss 'Unknown 'auto 0 #:started-as-random? #f))
+  (define zc-vs-unk (select-cheese-build-spec 'Zerg 'Random 'auto 0 #:started-as-random? #f))
+  (define tc-vs-unk (select-cheese-build-spec 'Terran 'Unknown 'auto 0 #:started-as-random? #f))
+  (check-eq (cheese-build-spec-id pc-vs-unk) 'pvz-32p-8gate-chargelot-prism
+            "w44-reg1: Fixed-race Protoss vc vs Unknown selects home-defensible pvz-32p-8gate-chargelot-prism")
+  (check-eq (cheese-build-spec-proxy-worker-count pc-vs-unk) 0
+            "w44-reg2: Protoss anti-Unknown cheese keeps 0 proxy workers at frame 0 (home Gateway defense vs Random->Zerg)")
+  (check-eq (cheese-build-spec-id zc-vs-unk) 'zvz-13-12-ling-bane
+            "w44-reg3: Fixed-race Zerg vc vs Random selects zvz-13-12-ling-bane instead of ZvT fallback")
+  (check-eq (cheese-build-spec-id tc-vs-unk) 'tvt-proxy-2rax-reaper
+            "w44-reg4: Fixed-race Terran vc vs Unknown selects tvt-proxy-2rax-reaper instead of TvZ fallback")
+
+  ;; 9b. tvp-proxy-2rax-marauder & pvt-proxy-stargate-voidray pre-commit self-abort guards
+  (define maru-pb (lookup-playbook-by-id 'tvp-proxy-2rax-marauder))
+  (define dbl-gas-scouts (bo-scout-signals #f #f #f #f #f #t #f))
+  (define w-maru-early
+    (bo-eval-world 'Terran 'Protoss (* 90 22) 200 50 16 23 15 1 1
+                   (hasheq 'command-center 1 'supply-depot 1 'refinery 1)
+                   (hasheq 'command-center 1 'supply-depot 1 'refinery 1 'barracks 2)
+                   (hasheq 'scv 15) (hasheq 'scv 15) '() '() #t))
+  (define w-maru-committed
+    (bo-eval-world 'Terran 'Protoss (* 153 22) 180 60 22 31 19 1 1
+                   (hasheq 'orbital-command 1 'supply-depot 2 'refinery 1 'barracks 2 'barracks-techlab 2)
+                   (hasheq 'orbital-command 1 'supply-depot 2 'refinery 1 'barracks 2 'barracks-techlab 2)
+                   (hasheq 'scv 19 'marauder 2) (hasheq 'scv 19 'marauder 2) '() '(concussive-shells) #t))
+  (check-eq (bo-playbook-id (bo-front-result-active-playbook (evaluate-bo-step-front maru-pb w-maru-early dbl-gas-scouts)))
+            'TvP-REAPER-FE-3RAX-STIM
+            "w44-ch1: tvp-proxy-2rax-marauder pivots pre-TechLab <110s on 1-base double-gas")
+  (check-eq (bo-playbook-id (bo-front-result-active-playbook (evaluate-bo-step-front maru-pb w-maru-committed dbl-gas-scouts)))
+            'tvp-proxy-2rax-marauder
+            "w44-ch2: tvp-proxy-2rax-marauder NEVER self-aborts once barracks-techlab starts or >= 110s")
+
+  (define pvt-sg (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))
+  (define reaper-pad-poke (bo-scout-signals #f #f #f #f #f #f #t)) ; natural-blocked? = #t from 1 scouting Reaper
+  (define real-rush-scouts (bo-scout-signals #f #f #f #f #t #f #f))
+  (define w-sg-149
+    (bo-eval-world 'Protoss 'Terran (* 149 22) 200 160 22 23 20 1 1
+                   (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1)
+                   (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1)
+                   (hasheq 'probe 20) (hasheq 'probe 20) '() '() #f))
+  (check-false (bo-front-result-forced-posture (evaluate-bo-step-front pvt-sg w-sg-149 reaper-pad-poke))
+               "w44-ch3: pvt-proxy-stargate-voidray ignores lone Reaper/scout pad poke at 149s")
+  (check-eq (bo-front-result-forced-posture (evaluate-bo-step-front pvt-sg w-sg-149 real-rush-scouts))
+            'defend-rush
+            "w44-ch4: pvt-proxy-stargate-voidray still aborts pre-Stargate on genuine multi-unit rush")
+
+  ;; 9c. Ground-only cheese anti-air / anti-cloak graduation + hardened PvZ Stargate->Robo order & Main CyberCore
+  (check-true (and (playbook-ground-only-cheese? (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust))
+                   (playbook-ground-only-cheese? (lookup-playbook-by-id 'zvz-13-12-ling-bane))
+                   (not (playbook-ground-only-cheese? (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))))
+              "w44-aa1: playbook-ground-only-cheese? identifies 0-AA-weight cheeses strictly from #:comp")
+  (check-true (and (enemy-air-or-cloak-tech-confirmed? #:known-units (hasheq 'banshee 1) #:known-upgrades '(cloaking-field))
+                   (enemy-air-or-cloak-tech-confirmed? #:known-buildings (hasheq 'spire 1))
+                   (not (enemy-air-or-cloak-tech-confirmed? #:known-buildings (hasheq 'stargate 1) #:known-units (hasheq 'oracle 1))))
+              "w44-aa2: enemy-air-or-cloak-tech-confirmed? triggers on Banshee/Spire while sparing standard 1-Oracle PvZ")
+  (define pvz-sg (lookup-playbook-by-id 'PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON))
+  (define pvz-steps (bo-playbook-steps pvz-sg))
+  (define cyb-st (findf (lambda (s) (eq? (bo-step-target-sym s) 'cybernetics-core)) pvz-steps))
+  (define robo-st (findf (lambda (s) (eq? (bo-step-target-sym s) 'robotics-facility)) pvz-steps))
+  (define nex3-st (second (filter (lambda (s) (eq? (bo-step-kind s) 'expand)) pvz-steps)))
+  (define ora2-st (findf (lambda (s) (and (eq? (bo-step-target-sym s) 'oracle) (= (bo-step-target-count s) 2))) pvz-steps))
+  (check-eq (bo-step-directives-placement (bo-step-directives cyb-st)) 'in-main-safe
+            "w44-pvz1: PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON protects CyberneticsCore with in-main-safe placement")
+  (check-true (and robo-st nex3-st ora2-st
+                   (< (bo-step-index robo-st) (bo-step-index nex3-st))
+                   (< (bo-step-index robo-st) (bo-step-index ora2-st)))
+              "w44-pvz2: PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON starts RoboticsFacility before 3rd Nexus and Oracle #2"))
 
 ;; =============================================================================
 ;; Summary & Exit Gate

@@ -6345,6 +6345,90 @@
                    (equal? (macro-step-output-comp-mix out-b5-1) (macro-step-output-comp-mix out-b5-2)))
               "w40-c1..c5: Repower Pylon skips <=11t enemy fire, 74/70 block ignores pending Nexus supply, B*>=5 gates on >=8 facs/parity, 4b T3 enforces G*>=12 at <600G, and 4-frame memoization holds"))
 
+(let ()
+  ;; (w44-lane2) Ground-only cheese anti-air/cloak graduation, Zerg Roach-Ling flood detection,
+  ;;             >=2-base ShieldBattery non-Main fallback, & joint mineral+extractor Spore coverage
+  (define zvt-ch (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust))
+  (define st-banshee (make-macro-engine-state))
+  (define owm-banshee
+    (mk-owm-summary #:frame 5824 #:enemy-race 'Terran #:confirmed-bases 1 #:confirmed-geysers 2
+                    #:believed-army-sup 8 #:believed-army-val 500 #:req-aa? #t #:req-det? #t
+                    #:known-bldgs (hasheq 'barracks 2 'factory 1 'starport 1)
+                    #:known-units (hasheq 'banshee 1)))
+  (define out-banshee
+    (step-macro-engine! st-banshee
+      (mk-step-input #:frame 5824 #:race 'Zerg #:enemy-race 'Terran #:minerals 320 #:gas 140
+                     #:supply-used 42 #:supply-cap 52 #:larva-count 4 #:mineral-harvesters 20 #:gas-harvesters 6
+                     #:ready-bldgs (hasheq 'hatchery 2 'extractor 2 'spawning-pool 1 'roach-warren 1)
+                     #:open-slots (hasheq 'worker 20 'larva 4 'townhall-any 2)
+                     #:units (hasheq 'drone 26 'queen 2 'roach 6 'overlord 4)
+                     #:owm owm-banshee #:override-playbook zvt-ch
+                     #:anchors-xy (hasheq 'enemy-upgrades '(cloaking-field)))))
+  (define zvz-ch (lookup-playbook-by-id 'zvz-13-12-ling-bane))
+  (define st-spire (make-macro-engine-state))
+  (define out-spire
+    (step-macro-engine! st-spire
+      (mk-step-input #:frame 2900 #:race 'Zerg #:enemy-race 'Zerg #:minerals 340 #:gas 120
+                     #:supply-used 22 #:supply-cap 28 #:larva-count 3 #:mineral-harvesters 12 #:gas-harvesters 3
+                     #:ready-bldgs (hasheq 'hatchery 1 'extractor 1 'spawning-pool 1 'baneling-nest 1)
+                     #:open-slots (hasheq 'worker 12 'larva 3 'townhall-any 1)
+                     #:units (hasheq 'drone 15 'zergling 10 'overlord 2)
+                     #:owm (mk-owm-summary #:frame 2900 #:enemy-race 'Zerg #:confirmed-bases 1 #:confirmed-geysers 2
+                                           #:known-bldgs (hasheq 'lair 1 'spire 1 'spine-crawler 1))
+                     #:override-playbook zvz-ch)))
+  (define pvz-pb (lookup-playbook-by-id 'PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON))
+  (define st-zflood (make-macro-engine-state))
+  (define out-zflood
+    (step-macro-engine! st-zflood
+      (mk-step-input #:frame 5824 #:race 'Protoss #:enemy-race 'Zerg #:minerals 420 #:gas 150
+                     #:supply-used 46 #:supply-cap 54 #:mineral-harvesters 30 #:gas-harvesters 6
+                     #:ready-bldgs (hasheq 'nexus 2 'pylon 4 'gateway 2 'assimilator 2 'cybernetics-core 1 'stargate 1 'robotics-facility 1)
+                     #:open-slots (hasheq 'worker 30 'townhall-any 2 'gateway 2 'robotics-facility 1)
+                     #:units (hasheq 'probe 36 'adept 1 'oracle 1 'zealot 2)
+                     #:owm (mk-owm-summary #:frame 5824 #:enemy-race 'Zerg #:confirmed-bases 3 #:est-workers 35
+                                           #:believed-army-sup 26 #:believed-army-val 1200
+                                           #:known-bldgs (hasheq 'hatchery 3 'roach-warren 1)
+                                           #:known-units (hasheq 'roach 10 'zergling 16))
+                     #:override-playbook pvz-pb)))
+  (define-values (sb-unpow-x sb-unpow-y)
+    (solve-pro-simcity-layout-placement
+     'shield-battery 'Protoss 28.0 150.0 65.0 149.0 #:enemy-x 140.0 #:enemy-y 36.0
+     #:ally-bldgs (list (mk-fp-unit 1 'nexus 28.0 150.0) (mk-fp-unit 2 'nexus 65.0 149.0)
+                        (mk-fp-unit 3 'pylon 29.0 145.0))
+     #:placement-dir 'natural))
+  (define-values (sb-nat-x sb-nat-y)
+    (solve-pro-simcity-layout-placement
+     'shield-battery 'Protoss 28.0 150.0 65.0 149.0 #:enemy-x 140.0 #:enemy-y 36.0
+     #:ally-bldgs (list (mk-fp-unit 1 'nexus 28.0 150.0) (mk-fp-unit 2 'nexus 65.0 149.0)
+                        (mk-fp-unit 3 'pylon 29.0 145.0) (mk-fp-unit 4 'pylon 62.0 142.0))
+     #:placement-dir 'natural))
+  (define z-mins (list (hasheq 'x 36.0 'y 38.0) (hasheq 'x 37.0 'y 35.0) (hasheq 'x 40.0 'y 35.0)))
+  (define z-geys (list (hasheq 'x 49.0 'y 37.0) (hasheq 'x 46.0 'y 33.0)))
+  (define-values (sp1-x sp1-y)
+    (solve-pro-simcity-layout-placement
+     'spore-crawler 'Zerg 42.0 40.0 42.0 70.0 #:enemy-x 140.0 #:enemy-y 140.0
+     #:ally-bldgs (list (mk-fp-unit 10 'hatchery 42.0 40.0)
+                        (mk-fp-unit 11 'extractor 49.0 37.0) (mk-fp-unit 12 'extractor 46.0 33.0))
+     #:mineral-patches z-mins #:geysers z-geys))
+  (define-values (sp2-x sp2-y)
+    (solve-pro-simcity-layout-placement
+     'spore-crawler 'Zerg 42.0 40.0 42.0 70.0 #:enemy-x 140.0 #:enemy-y 140.0
+     #:ally-bldgs (list (mk-fp-unit 10 'hatchery 42.0 40.0)
+                        (mk-fp-unit 11 'extractor 49.0 37.0) (mk-fp-unit 12 'extractor 46.0 33.0)
+                        (mk-fp-unit 13 'spore-crawler 35.0 43.0))
+     #:mineral-patches z-mins #:geysers z-geys))
+  (check-true (and (eq? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-banshee))) 'ZvT-16-HATCH-MACRO)
+                   (bo-front-result-handoff-active? (macro-step-output-bo-front out-banshee))
+                   (eq? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-spire))) 'ZvZ-16-HATCH-BANE-ROACH)
+                   (bo-front-result-handoff-active? (macro-step-output-bo-front out-spire))
+                   (eq? (macro-step-output-posture out-zflood) 'defend-rush)
+                   (not (orders-have-sym? (macro-step-output-orders out-zflood) 'nexus))
+                   (not sb-unpow-x) (not sb-unpow-y)
+                   (real? sb-nat-x) (<= (sqrt (+ (sqr (- sb-nat-x 65.0)) (sqr (- sb-nat-y 149.0)))) 15.0)
+                   (real? sp1-x) (<= (sqrt (+ (sqr (- sp1-x 49.0)) (sqr (- sp1-y 37.0)))) 10.5)
+                   (real? sp2-x) (<= (sqrt (+ (sqr (- sp2-x 49.0)) (sqr (- sp2-y 37.0)))) 11.0))
+              "w44-lane2: Ground-only cheese AA/cloak graduation, Zerg Roach-Ling flood defend-rush, >=2b ShieldBattery non-Main guard, and joint Spore coverage"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

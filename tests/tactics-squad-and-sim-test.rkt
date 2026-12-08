@@ -3276,20 +3276,35 @@
   (check-false (active-ally-nova-camera-request fp-empty st-b) "Nova cast state must NEVER leak across instances"))
 
 (test-case "Wave 37 (1): FP8 Sentry Hallucination Oracle (2114), live-combat>=8 cohort guard & recon-scout 3.5t Move dedup"
-  ;; (a) Sentry air-recon cast emits hallucination-oracle (2114), never hallucination-phoenix (154)
-  (define st-ho (make-squad-ability-state))
-  (define sentry-u (mk-unit 91001 'sentry 55.0 55.0 #:energy 85.0))
+  ;; (a) Peacetime Sentry air-recon cast: solo 85e preserves GS energy, solo >=100e (or 2x >=75e) emits hallucination-oracle (2114), never 154
+  (define sentry-85 (mk-unit 91001 'sentry 55.0 55.0 #:energy 85.0))
+  (define sentry-85b (mk-unit 91002 'sentry 55.8 55.0 #:energy 85.0))
+  (define sentry-105 (mk-unit 91001 'sentry 55.0 55.0 #:energy 105.0))
   (define stalk-4 (for/list ([i (in-range 4)]) (mk-unit (+ 91010 i) 'stalker 56.0 (+ 54.0 i))))
-  (define fp-ho (build-frame-perception 6000 (cons sentry-u stalk-4)
-                                        (list (mk-bldg 91000 'nexus 32.5 32.5))
-                                        '() '() #:race 'Protoss))
   (define bud-ho (make-default-fairplay-tactical-budget
                   #:frame 6000 #:cam-x 55.5 #:cam-y 55.5 #:camera-fixated? #t #:max-onscreen-batches 4))
   (define sv-ho (squad-view 'main-army 'stage '(91001 91010 91011 91012 91013) #f 55.5 55.5 10.0 #f))
-  (define-values (ho-bs _ho-act) (step-squad-abilities! st-ho fp-ho sv-ho bud-ho #f #:max-batches 4))
+  (define-values (ho-bs-85 _ho-act85)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 6000 (cons sentry-85 stalk-4) (list (mk-bldg 91000 'nexus 32.5 32.5)) '() '() #:race 'Protoss)
+                           sv-ho bud-ho #f #:max-batches 4))
+  (check-false (ormap (lambda (b) (memq (tactical-command-batch-ability-sym b) '(hallucination-oracle hallucination-phoenix))) ho-bs-85)
+               "Solo <100e peacetime Sentry must preserve energy toward GuardianShield/ForceField")
+  (define st-ho (make-squad-ability-state))
+  (define-values (ho-bs _ho-act)
+    (step-squad-abilities! st-ho
+                           (build-frame-perception 6000 (cons sentry-105 stalk-4) (list (mk-bldg 91000 'nexus 32.5 32.5)) '() '() #:race 'Protoss)
+                           sv-ho bud-ho #f #:max-batches 4))
   (check-true (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'hallucination-oracle)) ho-bs)
               "Sentry recon cast must emit hallucination-oracle (2114)")
   (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'hallucination-phoenix)) ho-bs))
+  (define-values (ho-bs-pair _ho-act-pair)
+    (step-squad-abilities! (make-squad-ability-state)
+                           (build-frame-perception 9000 (append (list sentry-85 sentry-85b) stalk-4) (list (mk-bldg 91000 'nexus 32.5 32.5)) '() '() #:race 'Protoss)
+                           (squad-view 'main-army 'stage '(91001 91002 91010 91011 91012 91013) #f 55.5 55.5 10.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-ho [frame 9000]) #f #:max-batches 4))
+  (check-equal? (length (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'hallucination-oracle)) ho-bs-pair)) 1
+                "2x >=75e Sentries past 7200f cast exactly 1 hallucination-oracle (leaving 1 GS ready)")
   ;; (b) unit-caster-or-scout-exempt? drops recon-scout/harass/home-defense for combat types when live-combat >= 8
   (check-false (unit-caster-or-scout-exempt? (mk-unit 91101 'zealot 50.0 50.0) 'recon-scout 8))
   (check-false (unit-caster-or-scout-exempt? (mk-unit 91102 'reaper 50.0 50.0) 'harass-prong-a 10))

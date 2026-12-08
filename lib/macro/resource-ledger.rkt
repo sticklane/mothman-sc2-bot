@@ -810,8 +810,11 @@
         is-bo-expand?
         (let* ([missing-m (max 0.0 (- (exact->inexact (ledger-request-min-cost req))
                                       (exact->inexact (resource-ledger-avail-min ledger))))]
-               [eff-m-rate (max 4.0 (resource-ledger-m-rate-sec ledger))]) ; physics: 4.0 M/s harvest floor
-          (<= (/ missing-m eff-m-rate) MACRO-EXPAND-RESERVE-HORIZON))))
+               [eff-m-rate (max 4.0 (resource-ledger-m-rate-sec ledger))] ; physics: 4.0 M/s harvest floor
+               [exp-horizon (if (eq? tier 'T0-survival)
+                                MACRO-BO-EXPAND-RESERVE-HORIZON
+                                MACRO-EXPAND-RESERVE-HORIZON)])
+          (<= (/ missing-m eff-m-rate) exp-horizon))))
   (define req-sup (ledger-request-supply-cost req))
   (define supply-ok-for-resv?
     (or (<= req-sup 0)
@@ -1160,6 +1163,9 @@
       [(>= w-alive 16) ; pro-data: 16..19w guarantees up to 3 gas slots remain unblocked
        (min w-alive
             (max MACRO-MIN-BACKBONE-FLOOR (- w-alive (min 3 max-gas-slots))))] ; physics: >= 12 mineral workers + 3 gas slots
+      [(and bo-saturate-geysers? (<= active-gas-pull-count 0))
+       (min w-alive
+            (max 8 (- w-alive (min 3 max-gas-slots))))] ; physics: >= 8 mineral workers + 3/3 opening BO geyser saturation
       [allow-zero-gas-floor?
        (min w-alive MACRO-MIN-BACKBONE-FLOOR)]
       [else

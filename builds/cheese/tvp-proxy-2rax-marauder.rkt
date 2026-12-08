@@ -27,7 +27,10 @@
   #:branches
   ([(enemy-worker-rush?)      -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-cannon-rush?)      -> TvP-REAPER-FE-3RAX-STIM]
-   [(enemy-1base-double-gas?) -> TvP-REAPER-FE-3RAX-STIM]
+   [(and (enemy-1base-double-gas?)
+         (not (started? barracks-techlab))
+         (not (time>= 110.0))) ; pro-data: never abort proxy Marauder once TechLab starts or >= 1:50
+    -> TvP-REAPER-FE-3RAX-STIM]
    [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach pulls back to defend-rush
     -> (abort-to-handoff #:posture defend-rush)])
 
