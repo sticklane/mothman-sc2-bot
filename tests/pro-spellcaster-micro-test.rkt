@@ -1031,7 +1031,89 @@
          (plan-zerg-spellcaster-micro (cons vip-80 hyds-12t) (list tgt) #:current-frame 11100))
        (check-equal? (map spell-directive-ability dirs) '(abduct)
                      (format "W52-P1-5: 80e Viper with <=12t allied DPS must Abduct ~a at 10.2t (<=11.0t)" esym))
-       (check-equal? (spell-directive-target-tag (first dirs)) eid)))))
+       (check-equal? (spell-directive-target-tag (first dirs)) eid)))
+
+   ;; --------------------------------------------------------------------------
+   ;; 17. Wave 55 Lane 3: W55-P1-5A Distant 20t Queen Dynamic Walk Dedup &
+   ;;     W55-P1-5B 3-4 Vipers <165e Spread Consume + Tank/Colossus Abduct/BC
+   ;; --------------------------------------------------------------------------
+   (test-case "W55-P1-5A: Distant 20t Queen en-route with 251 is NOT double-commanded mid-walk & dynamic claim TTL holds >=140f"
+     (define h-far (mk-bldg 'hatchery 52.0 32.0 #:id 790101 #:hp 1500.0 #:max-hp 1500.0))
+     (define q-far1 (mk-unit 'queen 32.0 32.0 #:id 790111 #:energy 35.0)) ; 20.0t away
+     (define q-far2 (mk-unit 'queen 31.0 32.0 #:id 790112 #:energy 35.0)) ; 21.0t away
+     (define cl-inj (make-spell-claims))
+     ;; Initial dispatch at f=16000 claims Hatchery 790101 for dynamic TTL = min(168, ceil(20/0.14)+32) = 168f
+     (define d0 (plan-zerg-spellcaster-micro (list q-far1 q-far2) '()
+                                             #:ally-buildings (list h-far)
+                                             #:claims cl-inj
+                                             #:current-frame 16000))
+     (check-equal? (map spell-directive-ability d0) '(inject-larva)
+                   "W55-P1-5A: Exactly 1 distant Queen claims uninjected Hatchery at f=16000")
+     ;; At f=16100 (+100f > old 64f TTL!), Hatchery is still claimed by dynamic 168f TTL AND q-far1 has order 251 -> 0 dup!
+     (define q-far1-walk (hash-set* q-far1 'x 46.0 'order-ability-id 251 'order-target-id 790101))
+     (check-equal? (plan-zerg-spellcaster-micro (list q-far1-walk q-far2) '()
+                                                #:ally-buildings (list h-far)
+                                                #:claims cl-inj
+                                                #:current-frame 16100)
+                   '()
+                   "W55-P1-5A: Distant 20t Queen walking at +100f with order 251 must NOT be double-commanded or duplicated by 2nd Queen")
+     ;; Even with fresh claims (e.g. >168f off-creep walk), active order-ability-id 251 targeting 790101 blocks 2nd Queen!
+     (check-equal? (plan-zerg-spellcaster-micro (list q-far1-walk q-far2) '()
+                                                #:ally-buildings (list h-far)
+                                                #:current-frame 16200)
+                   '()
+                   "W55-P1-5A: Any live Queen actively walking with order 251 targeting Hatchery 790101 blocks duplicate 251"))
+
+   (test-case "W55-P1-5B: 3-4 Vipers <165e behind friendly army (>8.5t AA) spread Consume across distinct >350 HP structures & dismantle Tank/Colossus lines"
+     ;; (a) 4 Vipers at 155e (<165e) behind friendly Hydras at 9.2t (>8.5t) from enemy Marine AA:
+     ;;     must proactively Consume 4 DISTINCT healthy >350 HP structures (Hatchery, Evo, Extractor, 400-HP Spore)!
+     (define v1 (mk-unit 'viper 50.0 50.0 #:id 790201 #:energy 155.0 #:flying? #t))
+     (define v2 (mk-unit 'viper 50.5 50.0 #:id 790202 #:energy 158.0 #:flying? #t))
+     (define v3 (mk-unit 'viper 50.0 50.5 #:id 790203 #:energy 160.0 #:flying? #t))
+     (define v4 (mk-unit 'viper 50.5 50.5 #:id 790204 #:energy 162.0 #:flying? #t))
+     (define screen-hyds (list (mk-unit 'hydralisk 54.0 49.5 #:id 790220)
+                               (mk-unit 'hydralisk 54.0 50.5 #:id 790221)))
+     (define mar-92 (mk-unit 'marine 59.2 50.0 #:id 790290)) ; 9.2t from Vipers (>8.5t behind friendly army, <10.0t solo)
+     (define h-1500 (mk-bldg 'hatchery 20.0 50.0 #:id 790211 #:hp 1500.0 #:max-hp 1500.0))
+     (define e-750  (mk-bldg 'evolution-chamber 18.0 50.0 #:id 790212 #:hp 750.0 #:max-hp 750.0))
+     (define x-500  (mk-bldg 'extractor 16.0 50.0 #:id 790213 #:hp 500.0 #:max-hp 500.0))
+     (define s-400  (mk-bldg 'spore-crawler 14.0 50.0 #:id 790214 #:hp 400.0 #:max-hp 400.0)) ; 36t <= 52t, >350 HP
+     (define d-4v
+       (plan-zerg-spellcaster-micro (append (list v1 v2 v3 v4) screen-hyds) (list mar-92)
+                                    #:ally-buildings (list h-1500 e-750 x-500 s-400)
+                                    #:current-frame 14000))
+     (check-equal? (length d-4v) 4
+                   "W55-P1-5B: All 4 <165e Vipers behind friendly army (>8.5t AA) must proactively Consume within 52t")
+     (check-equal? (map spell-directive-ability d-4v) '(viper-consume viper-consume viper-consume viper-consume))
+     (check-equal? (length (remove-duplicates (map spell-directive-target-tag d-4v))) 4
+                   (format "W55-P1-5B: 4 Vipers must spread across 4 distinct structures (Hatch/Evo/Extractor/Spore), got ~s"
+                           (map spell-directive-target-tag d-4v)))
+
+     ;; (b) Solo unscreened Viper (0 friendly combat units) at 9.2t (<10.0t) from Marine AA must STILL hold off Consume!
+     (check-equal? (plan-zerg-spellcaster-micro (list v1) (list mar-92)
+                                                #:ally-buildings (list h-1500)
+                                                #:current-frame 14010)
+                   '()
+                   "W55-P1-5B: Solo unscreened Viper without friendly army still respects 10.0t AA clearance")
+
+     ;; (c) 3 Vipers vs 2 clumped Sieged Tanks + 1 Colossus at 11.2t (<=11.5t) cleanly cast Blinding Cloud + Abduct!
+     (define vc1 (mk-unit 'viper 50.0 50.0 #:id 790301 #:energy 175.0 #:flying? #t))
+     (define vc2 (mk-unit 'viper 50.5 50.0 #:id 790302 #:energy 175.0 #:flying? #t))
+     (define vc3 (mk-unit 'viper 50.0 50.5 #:id 790303 #:energy 100.0 #:flying? #t))
+     (define hyds-3 (list (mk-unit 'hydralisk 44.0 49.0 #:id 790320)
+                          (mk-unit 'hydralisk 44.0 50.0 #:id 790321)
+                          (mk-unit 'hydralisk 44.0 51.0 #:id 790322)))
+     (define tank-a (mk-unit 'siege-tank-sieged 60.0 49.0 #:id 790381)) ; 10.0t, clumped with tank-b (2.0t apart)
+     (define tank-b (mk-unit 'siege-tank-sieged 60.0 51.0 #:id 790382))
+     (define col-c  (mk-unit 'colossus 61.2 50.0 #:id 790383)) ; 11.2t (<=11.5t high-value Abduct envelope!)
+     (define d-3v-fight
+       (plan-zerg-spellcaster-micro (append (list vc1 vc2 vc3) hyds-3) (list tank-a tank-b col-c)
+                                    #:current-frame 14100))
+     (define fight-abs (map spell-directive-ability d-3v-fight))
+     (check-true (and (memq 'blinding-cloud fight-abs) #t)
+                 (format "W55-P1-5B: 3 Vipers vs clumped Sieged Tanks + Colossus must cast Blinding Cloud (got ~s)" fight-abs))
+     (check-true (and (memq 'abduct fight-abs) #t)
+                 (format "W55-P1-5B: 3 Vipers vs clumped Sieged Tanks + Colossus must Abduct high-value Colossus/Tank (got ~s)" fight-abs)))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

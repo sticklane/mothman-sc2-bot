@@ -1946,34 +1946,104 @@
            (append zerg-casters vanguards)]))
       (define eff-vanguards
         (remove-duplicates (filter (lambda (u) (not (memq u anchors))) raw-vanguards) eq?))
+      (define eg (frame-perception-enemy-all-grid fp))
+      (define (armed-convoy-threat-in-rad? x0 y0 rad)
+        (for/or ([ee (in-list (fp-grid-query-radius eg x0 y0 rad))])
+          (define es (fp-entry-sym ee))
+          (define uh (fp-entry-unit ee))
+          (and (not (hash-ref MICRO-ENDGAME-NOISE-SYMS es #f))
+               (not (entry-is-creep-tumor? ee))
+               (not (memq es '(scv probe drone drone-burrowed mule)))
+               (not (and (hash? uh)
+                         (or (eqv? (hash-ref uh 'alliance #f) 3)
+                             (eq? (hash-ref uh 'alliance #f) 'neutral)
+                             (eq? (hash-ref uh 'destructible? #f) #t))))
+               (if (fp-entry-bldg? ee)
+                   (and (memq es '(photon-cannon bunker planetary-fortress spine-crawler spore-crawler auto-turret autoturret))
+                        (fl>= (uh-progress uh) 0.999)) ; physics: >=99.9% completed armed enemy fortification
+                   (let ([ep (lookup-sim-unit-profile es)])
+                     (or (> (sim-unit-profile-gnd-hits ep) 0)
+                         (> (sim-unit-profile-air-hits ep) 0)
+                         (memq es '(high-templar viper infestor infestor-burrowed ghost raven
+                                    disruptor disruptor-phased oracle baneling
+                                    widow-mine widow-mine-burrowed
+                                    swarm-host swarm-host-mp swarm-host-burrowed
+                                    lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                    siege-tank siege-tank-sieged))))))))
+      (define (rec-entry-xy obj)
+        (if (fp-entry? obj)
+            (values (fp-entry-x obj) (fp-entry-y obj))
+            (uh-xy obj home-x home-y)))
+      (define enemy-breaching-th-10t?
+        (let ([ally-ths (frame-perception-ally-ths fp)])
+          (or (for/or ([th (in-list ally-ths)])
+                (define-values (thx thy) (rec-entry-xy th))
+                (armed-convoy-threat-in-rad? thx thy 10.0)) ; physics: <=10.0t active TownHall attack
+              (for/or ([we (in-list (frame-perception-ally-workers fp))])
+                (define-values (wx wy) (rec-entry-xy we))
+                (and (for/or ([th (in-list ally-ths)])
+                       (define-values (thx thy) (rec-entry-xy th))
+                       (fl<= (dist2d wx wy thx thy) 11.0)) ; physics: <=11.0t active mineral-line worker
+                     (armed-convoy-threat-in-rad? wx wy 6.5)))))) ; physics: <=6.5t active mineral-line attack
+      (define obj-home-d (dist2d raw-tx raw-ty home-x home-y))
+      ;; W55-P0-2B: Universal All-Race Pre-Contact <=18.0t Diameter Cohesion Pacing (Protoss, Zerg, Terran)
+      ;; Works for BOTH mixed and homogeneous armies (pure Stalker/Roach/Bio/etc.): when >=16.0 supply
+      ;; is in the 14.0..28.0t pre-contact enemy/target approach band and p80 spread >9.0t (>18.0t diameter)
+      ;; or forward vanguard stretches >9.0t ahead of cohort median, pace leaders back toward cohort median!
+      (define (compute-all-race-precontact-pace-vec inner-scope?)
+        (and (eq? sid 'main-army)
+             (memq st '(commit stage))
+             (not enemy-breaching-th-10t?)
+             (not (and (hash? nav-meta) (eq? (hash-ref nav-meta 'precontact-coh-timed-out? #f) #t)))
+             (or (not inner-scope?)
+                 (fl> obj-home-d 28.0)) ; physics: allow counter-attack / rally-to-front pacing when objective is >28.0t forward
+             (fl>= total-combat-sup 16.0) ; pro-data: >=16.0 supply real combat army (never delays early skirmish)
+             (>= (length combat-units-sup) 4) ; pro-data: >=4 combat units required for cohort median pacing
+             (let* ([c-us (map car combat-units-sup)]
+                    [nc (length c-us)]
+                    [c-med-x (fl-median (map (lambda (u) (let-values ([(ux _uy) (uh-xy u home-x home-y)]) ux)) c-us))]
+                    [c-med-y (fl-median (map (lambda (u) (let-values ([(_ux uy) (uh-xy u home-x home-y)]) uy)) c-us))]
+                    [c-med-obj-d (dist2d c-med-x c-med-y raw-tx raw-ty)]
+                    [c-vg-obj-d
+                     (for/fold ([md 999.0]) ([u (in-list c-us)])
+                       (define-values (ux uy) (uh-xy u c-med-x c-med-y))
+                       (flmin md (dist2d ux uy raw-tx raw-ty)))]
+                    [nearest-armed-ed
+                     (for/fold ([md 999.0]) ([u (in-list c-us)])
+                       (define-values (ux uy) (uh-xy u c-med-x c-med-y))
+                       (for/fold ([md2 md]) ([ee (in-list (fp-grid-query-radius eg ux uy 28.5))]) ; physics: 28.5t pre-contact enemy scan
+                         (if (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee))
+                             (flmin md2 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+                             md2)))]
+                    [c-dists (sort (map (lambda (u)
+                                          (define-values (ux uy) (uh-xy u c-med-x c-med-y))
+                                          (dist2d ux uy c-med-x c-med-y))
+                                        c-us)
+                                   fl<)]
+                    [p80-idx (min (sub1 nc) (inexact->exact (floor (* 0.80 (exact->inexact nc)))))] ; physics: p80 radius around cohort median
+                    [p80-d (list-ref c-dists p80-idx)]
+                    [c-overext-9t?
+                     (for/or ([u (in-list c-us)])
+                       (define-values (ux uy) (uh-xy u c-med-x c-med-y))
+                       (and (fl> (dist2d ux uy c-med-x c-med-y) 9.0) ; physics: >9.0t vanguard stretched ahead of cohort median (>18t diameter)
+                            (fl< (dist2d ux uy raw-tx raw-ty) c-med-obj-d)))])
+               (and (fl> nearest-armed-ed 14.0) ; physics: >14.0t outside immediate weapon contact
+                    (or (fl<= nearest-armed-ed 28.0) ; physics: <=28.0t pre-contact visible enemy approach band
+                        (and (fl>= c-vg-obj-d 14.0) ; physics: 14..28t rally-to-front / counter-attack target approach
+                             (fl<= c-vg-obj-d 28.0)))
+                    (or (fl> p80-d 9.0) c-overext-9t?) ; physics: >9.0t p80 radius (>18.0t combat diameter) compresses before commit
+                    (let* ([dx (fl- raw-tx c-med-x)]
+                           [dy (fl- raw-ty c-med-y)]
+                           [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
+                           [step (flmin d 5.5)] ; physics: 5.5t lead (+ <=2.12t snap <= 7.62t <= 9.0t cohort median)
+                           [px (if (fl<= d 0.01) c-med-x (clamp-playable (fl+ c-med-x (fl* step (fl/ dx d)))))]
+                           [py (if (fl<= d 0.01) c-med-y (clamp-playable (fl+ c-med-y (fl* step (fl/ dy d)))))])
+                      (vector px py c-med-x c-med-y #t))))))
      (cond
-       [(or (null? anchors) (null? eff-vanguards)) #f]
+       [(or (null? anchors) (null? eff-vanguards))
+        (compute-all-race-precontact-pace-vec (fl<= obj-home-d 28.0))]
        [else
         (define-values (anc-x anc-y) (units-centroid-xy anchors))
-        (define eg (frame-perception-enemy-all-grid fp))
-        (define (armed-convoy-threat-in-rad? x0 y0 rad)
-          (for/or ([ee (in-list (fp-grid-query-radius eg x0 y0 rad))])
-            (define es (fp-entry-sym ee))
-            (define uh (fp-entry-unit ee))
-            (and (not (hash-ref MICRO-ENDGAME-NOISE-SYMS es #f))
-                 (not (entry-is-creep-tumor? ee))
-                 (not (memq es '(scv probe drone drone-burrowed mule)))
-                 (not (and (hash? uh)
-                           (or (eqv? (hash-ref uh 'alliance #f) 3)
-                               (eq? (hash-ref uh 'alliance #f) 'neutral)
-                               (eq? (hash-ref uh 'destructible? #f) #t))))
-                 (if (fp-entry-bldg? ee)
-                     (and (memq es '(photon-cannon bunker planetary-fortress spine-crawler spore-crawler auto-turret autoturret))
-                          (fl>= (uh-progress uh) 0.999)) ; physics: >=99.9% completed armed enemy fortification
-                     (let ([ep (lookup-sim-unit-profile es)])
-                       (or (> (sim-unit-profile-gnd-hits ep) 0)
-                           (> (sim-unit-profile-air-hits ep) 0)
-                           (memq es '(high-templar viper infestor infestor-burrowed ghost raven
-                                      disruptor disruptor-phased oracle baneling
-                                      widow-mine widow-mine-burrowed
-                                      swarm-host swarm-host-mp swarm-host-burrowed
-                                      lurker lurker-mp lurker-burrowed lurker-mp-burrowed
-                                      siege-tank siege-tank-sieged))))))))
         (define (armed-convoy-threat-in-18t? x0 y0)
           (armed-convoy-threat-in-rad? x0 y0 18.0)) ; physics: <=18.0t armed threat contact release window
         (define max-vg-home-d
@@ -2006,7 +2076,6 @@
                    (fl> total-combat-sup 0.0)
                    (fl>= (fl/ contact-sup-18t total-combat-sup) 0.45)))) ; pro-data: >=0.45 squad combat supply in <=18.0t armed contact
         (define anc-home-d (dist2d anc-x anc-y home-x home-y))
-        (define obj-home-d (dist2d raw-tx raw-ty home-x home-y))
         (define anc-obj-d (dist2d anc-x anc-y raw-tx raw-ty))
         (define overextended?
           (for/or ([vu (in-list eff-vanguards)])
@@ -2017,21 +2086,6 @@
             (define-values (vx vy) (uh-xy vu anc-x anc-y))
             (and (fl> (dist2d vx vy anc-x anc-y) 9.0) ; physics: >9.0t ahead of slower anchors
                  (fl< (dist2d vx vy raw-tx raw-ty) anc-obj-d))))
-        (define (rec-entry-xy obj)
-          (if (fp-entry? obj)
-              (values (fp-entry-x obj) (fp-entry-y obj))
-              (uh-xy obj home-x home-y)))
-        (define enemy-breaching-th-10t?
-          (let ([ally-ths (frame-perception-ally-ths fp)])
-            (or (for/or ([th (in-list ally-ths)])
-                  (define-values (thx thy) (rec-entry-xy th))
-                  (armed-convoy-threat-in-rad? thx thy 10.0)) ; physics: <=10.0t active TownHall attack
-                (for/or ([we (in-list (frame-perception-ally-workers fp))])
-                  (define-values (wx wy) (rec-entry-xy we))
-                  (and (for/or ([th (in-list ally-ths)])
-                         (define-values (thx thy) (rec-entry-xy th))
-                         (fl<= (dist2d wx wy thx thy) 11.0)) ; physics: <=11.0t active mineral-line worker
-                       (armed-convoy-threat-in-rad? wx wy 6.5)))))) ; physics: <=6.5t active mineral-line attack
         ;; W51-P1-5 (#5185645/#5186376): Terran Bio-Tank Push Synchronization Tether
         ;; In 'main-army with Bio + >=2 Siege Tanks (not breaching TH <=10t), NEVER let Bio alone release
         ;; the convoy leash via 18t contact while Tanks remain outside their 13.0t firing umbrella!
@@ -2081,56 +2135,15 @@
                   (fl<= anc-obj-d 7.5)) ; physics: <=7.5t anchor arrival at objective releases march leash
               (or majority-contact-18t?
                   (fl<= anc-obj-d 7.5))))
-        ;; W52-P0-3 & W54-P1-5B: Terran Pre-Contact & Rally/Counter-Attack Cohesion Pacing (14..28t / 16..28t, <=9.5t median)
-        ;; Harmonizes with W51 Bio-Tank 10.5t tether so Bio+Tank/Bio+Mech/Bio+Medivac armies hold
-        ;; within <=9.5t of cohort median during pre-contact & rally/counter-attack transitions before entering enemy fire!
-        (define terran-precontact-pace-vec
+        (define all-race-precontact-pace-vec
           (and (not bio-tank-sync-vec)
-               (eq? sid 'main-army)
-               (memq st '(commit stage))
-               (memq (frame-perception-race fp) '(Terran terran))
-               (not enemy-breaching-th-10t?)
-               (or (not inner-or-home-scope?)
-                   (fl> obj-home-d 28.0)) ; physics: allow counter-attack / rally-to-front pacing when objective is >28.0t forward
-               (>= (length combat-units-sup) 4) ; pro-data: >=4 Terran combat units required for cohort median pacing
-               (let* ([t-us (map car combat-units-sup)]
-                      [t-med-x (fl-median (map (lambda (u) (let-values ([(ux _uy) (uh-xy u home-x home-y)]) ux)) t-us))]
-                      [t-med-y (fl-median (map (lambda (u) (let-values ([(_ux uy) (uh-xy u home-x home-y)]) uy)) t-us))]
-                      [t-med-obj-d (dist2d t-med-x t-med-y raw-tx raw-ty)]
-                      [t-vg-obj-d
-                       (for/fold ([md 999.0]) ([u (in-list t-us)])
-                         (define-values (ux uy) (uh-xy u t-med-x t-med-y))
-                         (flmin md (dist2d ux uy raw-tx raw-ty)))]
-                      [nearest-armed-ed
-                       (for/fold ([md 999.0]) ([u (in-list t-us)])
-                         (define-values (ux uy) (uh-xy u t-med-x t-med-y))
-                         (for/fold ([md2 md]) ([ee (in-list (fp-grid-query-radius eg ux uy 28.5))]) ; physics: 28.5t pre-contact enemy scan
-                           (if (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee))
-                               (flmin md2 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
-                               md2)))]
-                      [t-overext-95t?
-                       (for/or ([u (in-list t-us)])
-                         (define-values (ux uy) (uh-xy u t-med-x t-med-y))
-                         (and (fl> (dist2d ux uy t-med-x t-med-y) 9.5) ; physics: >9.5t vanguard stretched ahead of cohort median
-                              (fl< (dist2d ux uy raw-tx raw-ty) t-med-obj-d)))])
-                 (and (fl> nearest-armed-ed 14.0) ; physics: >14.0t outside immediate weapon contact
-                      (or (fl<= nearest-armed-ed 28.0) ; physics: <=28.0t pre-contact visible enemy approach band
-                          (and (fl>= t-vg-obj-d 16.0) ; physics: 16..28t rally-to-front / counter-attack target approach
-                               (fl<= t-vg-obj-d 28.0)))
-                      t-overext-95t?
-                      (let* ([dx (fl- raw-tx t-med-x)]
-                             [dy (fl- raw-ty t-med-y)]
-                             [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
-                             [step (flmin d 5.5)] ; physics: 5.5t lead (+ <=2.12t snap <= 7.62t <= 9.5t cohort median)
-                             [px (if (fl<= d 0.01) t-med-x (clamp-playable (fl+ t-med-x (fl* step (fl/ dx d)))))]
-                             [py (if (fl<= d 0.01) t-med-y (clamp-playable (fl+ t-med-y (fl* step (fl/ dy d)))))])
-                        (vector px py t-med-x t-med-y #t))))))
+               (compute-all-race-precontact-pace-vec inner-or-home-scope?)))
         (cond
           [(and bio-tank-sync-vec
                 (not inner-or-home-scope?))
            bio-tank-sync-vec]
-          [terran-precontact-pace-vec
-           terran-precontact-pace-vec]
+          [all-race-precontact-pace-vec
+           all-race-precontact-pace-vec]
           [(or release-on-contact?
                (and inner-or-home-scope? (not home-inner-cohesion-bypass?)))
            #f]

@@ -48,6 +48,7 @@
 (define BO-CHEESE-REC-HANDOFF-FR   5376)  ; pro-data: >= 4:00 post-prereq cheese recovery hands off to macro
 (define BO-CHEESE-DEFLECT-HOLD-SEC 45.0)  ; pro-data: >= 45s after cheese hit-min-sec checks deflection deficit
 (define BO-CHEESE-DEFLECT-NET-W    10.0)  ; physics: >= 10 net uncompensated worker deficit marks deflected cheese
+(define BO-VC-PZ-ZERO-DMG-BAIL-FR  3360)  ; pro-data: >= 2:30 (3360f) vc Protoss/Zerg zero-damage stabilized-opponent bailout
 (define BO-VC-PZ-BAILOUT-TRADE-FR  5040)  ; pro-data: >= 3:45 (5040f) vc Protoss/Zerg post-contact bailout horizon
 (define BO-VC-PZ-BAILOUT-HARD-FR   5712)  ; pro-data: >= 4:15 (5712f) vc Protoss/Zerg unconditional macro graduation horizon
 (define BO-VC-T-BAILOUT-TRADE-FR   3696)  ; pro-data: >= 2:45 (3696f) vc Terran post-contact/stabilized bailout horizon
@@ -1448,9 +1449,68 @@
                      (or (>= ew-killed 6.0) ; pro-data: >= 6 confirmed enemy worker kills marks decisive econ wipe
                          (and (> destroyed-min-eq 0.0)
                               (>= ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val)))))] ; pro-data: >= 1.60x army wipe after damage
+                    [pz-vis-enemy-army-val
+                     (if (frame-perception? fp)
+                         (exact->inexact (fp-enemy-visible-army-val fp))
+                         0.0)]
                     [pz-vis-enemy-army?
-                     (and (frame-perception? fp)
-                          (> (fp-enemy-visible-army-val fp) 0.0))]
+                     (> pz-vis-enemy-army-val 0.0)]
+                    [anchor-enemy-dmg-val
+                     (if (hash? anchors-bo)
+                         (max (ht-int anchors-bo 'enemy-total-resources-lost 0)
+                              (* 50 (ht-int anchors-bo 'enemy-workers-killed 0))) ; physics: 50M per killed enemy worker
+                         0)]
+                    [destroyed-enemy-val
+                     (max anchor-enemy-dmg-val
+                          (+ (if sum
+                                 (+ (opponent-world-summary-destroyed-min sum)
+                                    (opponent-world-summary-destroyed-gas sum))
+                                 0)
+                             (* 50 ew-killed-grad)))] ; physics: 50M per killed enemy worker plus destroyed enemy structures/units
+                    [pz-enemy-static-def-cnt
+                     (+ (ebldg-grad 'bunker)
+                        (ebldg-grad 'photon-cannon)
+                        (ebldg-grad 'shield-battery)
+                        (ebldg-grad 'spine-crawler)
+                        (ebldg-grad 'planetary-fortress))]
+                    [pz-enemy-wall-bldg-cnt
+                     (+ pz-enemy-static-def-cnt
+                        (ebldg-grad 'gateway)
+                        (ebldg-grad 'warp-gate)
+                        (ebldg-grad 'cybernetics-core)
+                        (ebldg-grad 'barracks)
+                        (ebldg-grad 'supply-depot)
+                        (ebldg-grad 'factory))]
+                    [pz-known-enemy-army-val
+                     (max pz-vis-enemy-army-val
+                          (exact->inexact (if sum (opponent-world-summary-known-army-value sum) 0)))]
+                    [pz-enemy-equal-or-larger-def?
+                     (and (> pz-known-enemy-army-val 0.0)
+                          (>= pz-known-enemy-army-val (max 150.0 ally-army-val)))] ; physics: confirmed defending army >= our standing army
+                    [pz-enemy-walled-2base-or-defended?
+                     (and (not enemy-dying-1base?)
+                          (or (>= pz-enemy-static-def-cnt 2) ; pro-data: >= 2 static-defense structures (Bunker/Battery/Cannon/Spine/PF)
+                              pz-enemy-equal-or-larger-def?
+                              (and (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases walled/defended at Natural/ramp
+                                   (or (>= pz-enemy-static-def-cnt 1) ; physics: >= 1 static-defense structure holding 2nd base
+                                       (>= pz-enemy-wall-bldg-cnt 2) ; pro-data: >= 2 ramp/wall/prod structures defending 2nd base
+                                       (> pz-known-enemy-army-val 0.0)))))]
+                    [pz-def-equiv-val
+                     (+ (max 150.0 bel-enemy-army-val pz-known-enemy-army-val)
+                        (* 200.0 (exact->inexact pz-enemy-static-def-cnt)))] ; physics: static-defense structure adds ~200 resource-equiv defensive combat value
+                    ;; W55-P1-4A: vc Protoss/Zerg >= 2:30 (3360f) zero-damage stabilized-opponent bailout.
+                    ;; Preserves W48-OPEN-1 while a proxy is actively building its first un-scouted signature unit
+                    ;; (`sig-unit-ready?` required) and preserves active cheeses dealing damage or killing a 1-base enemy.
+                    [vc-pz-zero-dmg-bailout?
+                     (and (memq race '(Protoss Zerg))
+                          (>= frame BO-VC-PZ-ZERO-DMG-BAIL-FR) ; pro-data: >= 2:30 (3360f) zero-damage stabilized bailout horizon
+                          sig-unit-ready?
+                          (= destroyed-enemy-val 0)
+                          (or pz-vis-enemy-army?
+                              (>= pz-enemy-static-def-cnt 1)) ; physics: confirmed live defender or static-def prevents fog-only abort before hit-min-sec
+                          pz-enemy-walled-2base-or-defended?
+                          (not pz-decisive-wipe?)
+                          (< ally-army-val (* BO-VC-PZ-WIPE-RATIO pz-def-equiv-val)))]
                     [pz-fog-march-window?
                      (and sig-unit-ready?
                           (= ew-killed 0.0)
@@ -1464,16 +1524,17 @@
                          (and (>= conf-eb-grad 2) ; physics: opponent established >= 2 bases
                               (not pz-fog-march-window?)))]
                     [vc-pz-bailout?
-                     (and (memq race '(Protoss Zerg))
-                          (not pz-fog-march-window?)
-                          (or (and (>= frame BO-VC-PZ-BAILOUT-TRADE-FR) ; pro-data: >= 3:45 post-signature contact/stabilized graduation
-                                   sig-unit-ready?
-                                   pz-contact-or-stabilized?
-                                   (not pz-decisive-wipe?)
-                                   (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
-                              (and (>= frame BO-VC-PZ-BAILOUT-HARD-FR) ; pro-data: >= 4:15 unconditional graduation unless opponent dying on 1 base
-                                   (not enemy-dying-1base?)
-                                   (or enemy-intel-or-trade-seen? (not sig-unit-ready?)))))]
+                     (or vc-pz-zero-dmg-bailout?
+                         (and (memq race '(Protoss Zerg))
+                              (not pz-fog-march-window?)
+                              (or (and (>= frame BO-VC-PZ-BAILOUT-TRADE-FR) ; pro-data: >= 3:45 post-signature contact/stabilized graduation
+                                       sig-unit-ready?
+                                       pz-contact-or-stabilized?
+                                       (not pz-decisive-wipe?)
+                                       (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
+                                  (and (>= frame BO-VC-PZ-BAILOUT-HARD-FR) ; pro-data: >= 4:15 unconditional graduation unless opponent dying on 1 base
+                                       (not enemy-dying-1base?)
+                                       (or enemy-intel-or-trade-seen? (not sig-unit-ready?))))))]
                     ;; W54-P0-3B: Extend vc macro bailout cleanly to Terran proxy/cheese openings once
                     ;; elapsed >= 2:45 (3696f) and opening pressure traded/stalled without decisive wipe,
                     ;; keeping lethal 2:00..2:45 proxy pressure 100% intact while landing Natural CC promptly.
@@ -1622,7 +1683,9 @@
              (memq eff-branch-reason '(enemy-air-or-cloak-tech?))
              enemy-air-or-cloak-tech-grad?
              (and (memq race '(Protoss Zerg))
-                  (>= frame BO-VC-PZ-BAILOUT-TRADE-FR)) ; pro-data: >= 3:45 vc Protoss/Zerg followup hands off immediately to unclamped macro
+                  (or (>= frame BO-VC-PZ-BAILOUT-TRADE-FR) ; pro-data: >= 3:45 vc Protoss/Zerg followup hands off immediately to unclamped macro
+                      (and (eq? eff-branch-reason 'cheese-deflected-followup)
+                           (>= frame BO-VC-PZ-ZERO-DMG-BAIL-FR)))) ; pro-data: >= 2:30 zero-damage deflected vc P/Z cheese hands off immediately to macro
              (and (eq? race 'Terran)
                   (>= frame BO-VC-T-BAILOUT-TRADE-FR)) ; pro-data: >= 2:45 vc Terran followup hands off immediately to unclamped macro for Natural CC
              (and (>= frame 4032) ; pro-data: >= 3:00 (4032f) post-fallback 2-base recovery hands off to full macro scaling (#5185025)

@@ -2641,6 +2641,271 @@
     (define main-rc2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-rc2))
     (check-equal? (squad-view-state main-rc2) 'commit
                   "W54-P1-5B: Tightened Terran counter-attack (<=9.5t p80) commits cleanly onto target"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 26. Wave 55 Lane 4 (W55-P0-2A, W55-P0-2B, W55-P0-3):
+  ;;     Multi-Base Main-TH <0.55x Muster Retreat & OWN_BASE_RETREAT Dwell Clamp,
+  ;;     Universal All-Race <=18t Pre-Contact Muster Gate + 5.0s Timeout, &
+  ;;     Late-Game (>=8:00, no 11:30 cutoff) 6-8 Supply Batched Counter-Harass
+  ;; ---------------------------------------------------------------------------
+  (test-case "W55-P0-2A (#5186458): Multi-base >=2 THs <0.55x Main-TH breach retreats to intact base & exits OWN_BASE_RETREAT cleanly; final TH still fights"
+    ;; 1a. 4-Nexus Protoss defending Main Nexus @(32, 32) at 0.30x parity (<0.55x, enemy 7.0t <=10t from Main!)
+    ;; MUST retreat toward intact adjacent base (NOT feed 5 straight 100% wipes!) and keep fresh spawns pooled!
+    (define reg-mb (make-squad-registry))
+    (define p-ths-4 (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                          (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                          (mk-bldg 'nexus 78.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                          (mk-bldg 'nexus 32.0 82.0 #:hp 1000.0 #:sh 1000.0)))
+    (define probes-52 (mk-many 'probe 52 78.0 34.0 2.5))
+    ;; 6 Stalkers + 1 Immortal = 1400v vs 24 Marines + 16 Marauders + 4 Siege Tanks = 4300v (0.32x < 0.55x!)
+    (define hd-mb (append (mk-many 'stalker 6 35.0 32.0 1.4)
+                          (mk-many 'immortal 1 34.5 32.5 1.0)))
+    (for ([u (in-list hd-mb)]) (hash-set! (squad-registry-tag-owner reg-mb) (hash-ref u 'id) 'home-defense))
+    (define hsq-mb (hash-ref (squad-registry-squads reg-mb) 'home-defense))
+    (set-squad-record-state! hsq-mb 'commit)
+    (set-squad-record-state-entered-frame! hsq-mb 17000)
+    (define fresh-mb (mk-many 'stalker 3 78.0 34.0 1.2))
+    (for ([u (in-list fresh-mb)]) (hash-set! (squad-registry-tag-owner reg-mb) (hash-ref u 'id) 'reinforce-staging))
+    (define hubert-main
+      (append (mk-many 'marine 24 39.0 32.0 1.8) ; 7.0t <= 10.0t from Main Nexus @(32, 32)!
+              (mk-many 'marauder 16 39.5 32.5 1.8)
+              (mk-many 'siege-tank 4 40.0 32.0 1.2)))
+    (define intent-mb
+      (make-default-macro-tactical-intent
+       #:posture 'defend-rush #:harass-enabled? #f
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (78.0 . 32.0) (32.0 . 82.0))))
+    (define-values (svs-mb1 _ndmb1 _hbmb1)
+      (step-squad-registry! reg-mb
+                            (build-frame-perception 17060 (append probes-52 hd-mb fresh-mb) p-ths-4 hubert-main '()
+                                                    #:supply-used 74 #:supply-cap 120 #:race 'Protoss)
+                            #f intent-mb))
+    (define hd-mb1 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-mb1))
+    (check-not-false hd-mb1)
+    (check-equal? (squad-view-state hd-mb1) 'retreat
+                  "W55-P0-2A (#5186458): Multi-base (>=2 THs) <0.55x defense near Main TH transitions cleanly to 'retreat")
+    (check-true (> (dist2d (squad-record-anchor-x hsq-mb) (squad-record-anchor-y hsq-mb) 32.0 32.0) 30.0)
+                "W55-P0-2A: Multi-base Main breach retreat anchor targets farthest intact Nexus away from breached Main")
+    (check-equal? (length (squad-registry-tags-for reg-mb 'reinforce-staging)) 3
+                  "W55-P0-2A: Fresh reinforcements remain pooled in 'reinforce-staging while outnumbered retreat is latched")
+
+    ;; 1b. OWN_BASE_RETREAT exit check: once retreating squad arrives <=10t of intact muster anchor with zero lethal fire
+    ;; (no enemy <=10t), it exits 'retreat -> 'stage cleanly instead of oscillating 468f!
+    (define anc-x-mb (squad-record-anchor-x hsq-mb))
+    (define anc-y-mb (squad-record-anchor-y hsq-mb))
+    (define hd-mb-arrived
+      (for/list ([u (in-list hd-mb)] [i (in-naturals)])
+        (hash-set (hash-set u 'x (+ anc-x-mb (* 0.3 i))) 'y anc-y-mb)))
+    (define-values (svs-mb2 _ndmb2 _hbmb2)
+      (step-squad-registry! reg-mb
+                            (build-frame-perception 17120 (append probes-52 hd-mb-arrived fresh-mb) p-ths-4 hubert-main '()
+                                                    #:supply-used 74 #:supply-cap 120 #:race 'Protoss)
+                            #f intent-mb))
+    (define hd-mb2 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-mb2))
+    (check-not-false hd-mb2)
+    (check-equal? (squad-view-state hd-mb2) 'stage
+                  "W55-P0-2A: Arriving <=10t of intact inner muster with zero lethal fire exits 'retreat -> 'stage (no 468f OWN_BASE_RETREAT)")
+
+    ;; 1c. Once pooled reinforcements restore >=0.72x parity (add 14 Stalkers + 4 Immortals + 2 Colossi), re-commits cleanly!
+    (define pooled-reinf-mb
+      (append (mk-many 'stalker 14 anc-x-mb anc-y-mb 2.0)
+              (mk-many 'immortal 4 anc-x-mb (+ anc-y-mb 1.0) 1.5)
+              (mk-many 'colossus 2 anc-x-mb (- anc-y-mb 1.0) 1.2)))
+    (define-values (svs-mb3 _ndmb3 _hbmb3)
+      (step-squad-registry! reg-mb
+                            (build-frame-perception 17200 (append probes-52 hd-mb-arrived fresh-mb pooled-reinf-mb) p-ths-4 hubert-main '()
+                                                    #:supply-used 130 #:supply-cap 160 #:race 'Protoss)
+                            #f intent-mb))
+    (define hd-mb3 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-mb3))
+    (check-not-false hd-mb3)
+    (check-equal? (squad-view-state hd-mb3) 'commit
+                  "W55-P0-2A: Once pooled parity recovers >=0.72x, home-defense cleanly transitions to 'commit")
+
+    ;; 1d. True last-TownHall existential breach (grounded-th-cnt = 1 & enemy <=10t) MUST still fight ('commit) even at 0.30x!
+    (define reg-final (make-squad-registry))
+    (define p-th-final (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define hd-final (append (mk-many 'stalker 6 35.0 32.0 1.4) (mk-many 'immortal 1 34.5 32.5 1.0)))
+    (for ([u (in-list hd-final)]) (hash-set! (squad-registry-tag-owner reg-final) (hash-ref u 'id) 'home-defense))
+    (define hsq-final (hash-ref (squad-registry-squads reg-final) 'home-defense))
+    (set-squad-record-state! hsq-final 'commit)
+    (set-squad-record-state-entered-frame! hsq-final 17000)
+    (define-values (svs-final _ndf _hbf)
+      (step-squad-registry! reg-final
+                            (build-frame-perception 17060 (append probes-52 hd-final) p-th-final hubert-main '()
+                                                    #:supply-used 68 #:supply-cap 100 #:race 'Protoss)
+                            #f (make-default-macro-tactical-intent
+                                #:posture 'defend-rush #:harass-enabled? #f
+                                #:primary-objective-xy '(150.0 . 150.0)
+                                #:defend-bases-xy '((32.0 . 32.0)))))
+    (define hd-fsv (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-final))
+    (check-not-false hd-fsv)
+    (check-equal? (squad-view-state hd-fsv) 'commit
+                  "W55-P0-2A negative guard: Final grounded TH (cnt=1) breached <=10t MUST still fight ('commit)"))
+
+  (test-case "W55-P0-2B: Universal <=18t diameter pre-contact muster gate across Protoss, Zerg, & Terran (+ 5.0s / 112f max-wait timeout)"
+    ;; 1a. Strung-out Protoss main-army (diameter >18t, p80 >9t) in 14..28t approach band holds 'stage, then commits once compressed!
+    (define reg-pc (make-squad-registry))
+    (define p-ths-pc (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define probes-48 (mk-many 'probe 48 34.0 34.0 2.5))
+    (define p-spread
+      (append (mk-many 'colossus 2 70.0 80.0 1.0)
+              (mk-many 'immortal 3 72.0 80.0 1.2)
+              (mk-many 'stalker 8 92.0 80.0 1.5))) ; 40 sup, p80 > 9.0t (22t spread!), lead 20t from target @(112, 80)
+    (for ([u (in-list p-spread)]) (hash-set! (squad-registry-tag-owner reg-pc) (hash-ref u 'id) 'main-army))
+    (define msq-pc (hash-ref (squad-registry-squads reg-pc) 'main-army))
+    (set-squad-record-state! msq-pc 'commit)
+    (set-squad-record-state-entered-frame! msq-pc 15000)
+    (define e-pc (mk-many 'marine 12 112.0 80.0 1.5)) ; 20t from lead Stalkers (in 14..28t band)
+    (define intent-pc
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+       #:primary-objective-xy '(112.0 . 80.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define-values (svs-pc1 _ndpc1 _hbpc1)
+      (step-squad-registry! reg-pc
+                            (build-frame-perception 15040 (append probes-48 p-spread) p-ths-pc e-pc '()
+                                                    #:supply-used 88 #:supply-cap 130 #:race 'Protoss)
+                            #f intent-pc))
+    (define main-pc1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pc1))
+    (check-equal? (squad-view-state main-pc1) 'stage
+                  "W55-P0-2B: Strung-out Protoss main-army (p80 >9t, 20t approach) holds 'stage to compress <=18t")
+    (define p-tight
+      (append (mk-many 'colossus 2 80.0 80.0 1.0)
+              (mk-many 'immortal 3 82.0 80.0 1.2)
+              (mk-many 'stalker 8 84.0 80.0 1.5))) ; compressed <= 4t!
+    (for ([u (in-list p-tight)]) (hash-set! (squad-registry-tag-owner reg-pc) (hash-ref u 'id) 'main-army))
+    (define-values (svs-pc2 _ndpc2 _hbpc2)
+      (step-squad-registry! reg-pc
+                            (build-frame-perception 15080 (append probes-48 p-tight) p-ths-pc e-pc '()
+                                                    #:supply-used 88 #:supply-cap 130 #:race 'Protoss)
+                            #f intent-pc))
+    (define main-pc2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pc2))
+    (check-equal? (squad-view-state main-pc2) 'commit
+                  "W55-P0-2B: Compressed Protoss main-army (<=18t diameter) commits cleanly in one concave")
+
+    ;; 1b. Strung-out Zerg main-army (diameter >18t) in 14..28t approach band holds 'stage, then timeout releases!
+    (define reg-zc (make-squad-registry))
+    (define z-ths-zc (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define drones-48 (mk-many 'drone 48 34.0 34.0 2.5))
+    (define e-zc (mk-many 'marine 8 112.0 80.0 1.5)) ; 20t from lead Roaches (in 14..28t band)
+    (define z-spread
+      (append (mk-many 'hydralisk 6 70.0 80.0 1.2)
+              (mk-many 'roach 6 72.0 80.0 1.5)
+              (mk-many 'roach 8 92.0 80.0 1.5))) ; 40 sup, p80 > 9.0t (20t spread!), strong vanguard wins sim
+    (for ([u (in-list z-spread)]) (hash-set! (squad-registry-tag-owner reg-zc) (hash-ref u 'id) 'main-army))
+    (define msq-zc (hash-ref (squad-registry-squads reg-zc) 'main-army))
+    (set-squad-record-state! msq-zc 'commit)
+    (set-squad-record-state-entered-frame! msq-zc 15000)
+    (define-values (svs-zc1 _ndzc1 _hbzc1)
+      (step-squad-registry! reg-zc
+                            (build-frame-perception 15040 (append drones-48 z-spread) z-ths-zc e-zc '()
+                                                    #:supply-used 88 #:supply-cap 130 #:race 'Zerg)
+                            #f intent-pc))
+    (define main-zc1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-zc1))
+    (check-equal? (squad-view-state main-zc1) 'stage
+                  "W55-P0-2B: Strung-out Zerg main-army (p80 >9t, 20t approach) holds 'stage to compress <=18t")
+    ;; 1c. Timeout guard: if Zerg army remains spread past 5.0s (112f), timeout releases cleanly into 'commit!
+    (define-values (svs-zc-to _ndzct _hbzct)
+      (step-squad-registry! reg-zc
+                            (build-frame-perception 15160 (append drones-48 z-spread) z-ths-zc e-zc '()
+                                                    #:supply-used 88 #:supply-cap 130 #:race 'Zerg)
+                            #f intent-pc))
+    (define main-zc-to (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-zc-to))
+    (check-equal? (squad-view-state main-zc-to) 'commit
+                  "W55-P0-2B: 5.0s (112f) max-wait timeout cleanly releases pre-contact hold so armies never freeze"))
+
+  (test-case "W55-P0-3: Late-game (>=8:00, 14:00 past 11:30 cutoff) >=44-sup unbreached army detaches 6-8 sup batched CG 2 counter-harass onto enemy outer expansion"
+    (define owm-lh (make-opponent-world-model 'Terran))
+    (set-opponent-world-model-pads!
+     owm-lh
+     (list (pad-belief-entry 'enemy-main 150.0 150.0 'confirmed-base #f -9999 16000)
+           (pad-belief-entry 'enemy-natural 126.0 150.0 'confirmed-base #f -9999 16000)
+           (pad-belief-entry 'enemy-third 150.0 100.0 'confirmed-base #f -9999 16000)
+           (pad-belief-entry 'enemy-fourth 110.0 150.0 'confirmed-base #f -9999 16000)))
+    (set-opponent-world-model-pads-initialized?! owm-lh #t)
+    ;; Strong 4-base macro opponent (92 sup / 7200v) where Cortex push < 0.58 so W55-P0-3 low-commitment 6-8 sup counter-harass fires!
+    (set-opponent-world-model-last-summary! owm-lh (mk-owm-summary 18816 'Terran 92.0 7200.0 (hasheq 'command-center 4) 4))
+    (define e-nat-lh (append (mk-many 'marine 12 126.0 150.0 1.8) (mk-many 'marauder 6 125.0 149.0 1.5)))
+    (define intent-lh
+      (make-default-macro-tactical-intent
+       #:posture 'macro-expand #:harass-enabled? #t
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (78.0 . 32.0))))
+
+    ;; 1a. Protoss @ 14:00 (18816f > 15456f 11:30 cutoff!), 52 sup army -> detaches 4 Zealot/Adept/DT (8.0 sup, >=4 FP-8 batched)!
+    (define reg-plh (make-squad-registry))
+    (define p-ths-lh (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 78.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define p-army-lh
+      (append (mk-many 'stalker 12 64.0 38.0 2.0)  ; 24 sup
+              (mk-many 'immortal 4 63.0 38.0 1.5)  ; 16 sup
+              (mk-many 'zealot 4 65.0 39.0 1.5)    ; 8 sup
+              (mk-many 'dark-templar 2 65.5 39.5 1.0))) ; 4 sup -> total 52 sup >= 44.0!
+    (for ([u (in-list p-army-lh)]) (hash-set! (squad-registry-tag-owner reg-plh) (hash-ref u 'id) 'main-army))
+    (define-values (svs-plh _ndplh _hbplh)
+      (step-squad-registry! reg-plh
+                            (build-frame-perception 18816 (append (mk-many 'probe 66 34.0 34.0 2.5) p-army-lh)
+                                                    p-ths-lh e-nat-lh '()
+                                                    #:supply-used 118 #:supply-cap 150 #:race 'Protoss)
+                            owm-lh intent-lh))
+    (define hp-plh (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-plh))
+    (check-not-false hp-plh "W55-P0-3: Late-game 14:00 Protoss >=48-sup army detaches batched 'harass-prong-a counter-harass")
+    (check-true (>= (length (squad-view-unit-tags hp-plh)) 4)
+                "W55-P0-3: Protoss late counter-harass has >=4 units (100% FP-8 batched)")
+    (check-true (and (>= (squad-view-supply hp-plh) 6.0) (<= (squad-view-supply hp-plh) 8.0))
+                "W55-P0-3: Protoss late counter-harass is bounded within 6..8 supply")
+    (define hsq-plh (hash-ref (squad-registry-squads reg-plh) 'harass-prong-a))
+    (check-true (< (dist2d (squad-record-objective-x hsq-plh) (squad-record-objective-y hsq-plh) 150.0 100.0) 10.0)
+                "W55-P0-3: Protoss late counter-harass targets enemy's exposed outer expansion @(150, 100)")
+
+    ;; 1b. Terran Bio @ 14:00 (18816f), 50 sup army -> detaches 6..8 Marines (6..8 sup, >=4 FP-8 batched)!
+    (define reg-tlh (make-squad-registry))
+    (define t-ths-lh (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 78.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define t-army-lh
+      (append (mk-many 'siege-tank 4 62.0 38.0 1.5) ; 12 sup
+              (mk-many 'marauder 10 63.0 38.0 2.0)  ; 20 sup
+              (mk-many 'marine 18 65.0 39.0 2.0)))  ; 18 sup -> total 50 sup >= 44.0!
+    (for ([u (in-list t-army-lh)]) (hash-set! (squad-registry-tag-owner reg-tlh) (hash-ref u 'id) 'main-army))
+    (define-values (svs-tlh _ndtlh _hbtlh)
+      (step-squad-registry! reg-tlh
+                            (build-frame-perception 18816 (append (mk-many 'scv 64 34.0 34.0 2.5) t-army-lh)
+                                                    t-ths-lh e-nat-lh '()
+                                                    #:supply-used 114 #:supply-cap 150 #:race 'Terran)
+                            owm-lh intent-lh))
+    (define hp-tlh (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-tlh))
+    (check-not-false hp-tlh "W55-P0-3: Late-game 14:00 Terran Bio >=48-sup army detaches batched 'harass-prong-a counter-harass")
+    (check-true (>= (length (squad-view-unit-tags hp-tlh)) 6)
+                "W55-P0-3: Terran late Bio counter-harass detaches >=6 Marines (>=4 FP-8 batched)")
+    (check-true (and (>= (squad-view-supply hp-tlh) 6.0) (<= (squad-view-supply hp-tlh) 8.0))
+                "W55-P0-3: Terran late counter-harass is bounded within 6..8 supply")
+
+    ;; 1c. Zerg @ 14:00 (18816f), 50 sup army -> detaches 12..16 Zerglings (6..8 sup, >=4 FP-8 batched)!
+    (define reg-zlh (make-squad-registry))
+    (define z-ths-lh (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 78.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define z-army-lh
+      (append (mk-many 'roach 12 62.0 38.0 2.0)      ; 24 sup
+              (mk-many 'hydralisk 8 63.0 38.0 1.8)   ; 16 sup
+              (mk-many 'zergling 20 65.0 39.0 1.8))) ; 10 sup -> total 50 sup >= 44.0!
+    (for ([u (in-list z-army-lh)]) (hash-set! (squad-registry-tag-owner reg-zlh) (hash-ref u 'id) 'main-army))
+    (define-values (svs-zlh _ndzlh _hbzlh)
+      (step-squad-registry! reg-zlh
+                            (build-frame-perception 18816 (append (mk-many 'drone 66 34.0 34.0 2.5) z-army-lh)
+                                                    z-ths-lh e-nat-lh '()
+                                                    #:supply-used 116 #:supply-cap 150 #:race 'Zerg)
+                            owm-lh intent-lh))
+    (define hp-zlh (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-zlh))
+    (check-not-false hp-zlh "W55-P0-3: Late-game 14:00 Zerg >=48-sup army detaches batched 'harass-prong-a counter-harass")
+    (check-true (>= (length (squad-view-unit-tags hp-zlh)) 12)
+                "W55-P0-3: Zerg late counter-harass detaches >=12 Zerglings (>=4 FP-8 batched)")
+    (check-true (and (>= (squad-view-supply hp-zlh) 6.0) (<= (squad-view-supply hp-zlh) 8.0))
+                "W55-P0-3: Zerg late counter-harass is bounded within 6..8 supply"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

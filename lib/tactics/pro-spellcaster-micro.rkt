@@ -3254,6 +3254,7 @@
         [(roach-warren baneling-nest hydralisk-den infestation-pit lurker-den lurker-den-mp spire ultralisk-cavern nydus-network) 850.0]
         [(evolution-chamber) 750.0]
         [(extractor extractor-rich) 500.0]
+        [(spore-crawler) 400.0]
         [else (max 1.0 (uh-max-total-hp b))])))
 
 (: zerg-consume-structure-weight (-> Any Float))
@@ -3264,7 +3265,7 @@
   (define prog (safe-fl (dyn-hash-ref b 'build-progress (dyn-hash-ref b 'progress 1.0)) 1.0))
   (cond
     [(or (< prog 0.999)
-         (< hp 400.0) ; physics: >=400.0 HP healthy Zerg Consume floor (200 HP drain leaves >=200 HP)
+         (<= hp 350.0) ; physics: >350.0 HP healthy Zerg Consume floor (200 HP drain leaves >150 HP)
          (< (/ hp mhp) 0.60)) ; governor-param: >=0.60 HP ratio prevents starving damaged Zerg structures
      0.0]
     [(memq t '(creep-tumor creep-tumor-burrowed creep-tumor-queen
@@ -3277,15 +3278,15 @@
                spire greater-spire ultralisk-cavern nydus-network))
      (+ 75.0 (* 0.03 hp))]
     [(and (memq t '(spine-crawler spore-crawler))
-          (> hp 450.0)) ; physics: only consume crawlers if healthy >450 HP (never cripple 300-400 HP static D)
-     (+ 60.0 (* 0.02 hp))]
+          (> hp 350.0)) ; physics: healthy >350 HP Spore Crawler (400 max HP) safe fallback Consume target
+     (+ 55.0 (* 0.02 hp))]
     [else 0.0]))
 
 (: zerg-consume-structure-max-casters (-> Any Positive-Integer))
 (define (zerg-consume-structure-max-casters b)
   (define hp (uh-total-hp b))
   (define mhp (max 1.0 (zerg-structure-max-hp b)))
-  (define safe-floor (max 400.0 (* 0.60 mhp)))
+  (define safe-floor (max 350.0 (* 0.60 mhp))) ; physics: preserve >350 HP and >=60% max HP after Consume drain
   (define extra (max 0 (exact-floor (/ (max 0.0 (- hp safe-floor)) 200.0)))) ; physics: 200.0 HP max drain per Viper Consume
   (define tot (+ 1 extra))
   (if (> tot 0) tot 1))
@@ -3489,7 +3490,20 @@
                                   (< (hatch-larva-cnt b) 19) ; sc2-constant: LotV 19-larva per Hatchery cap
                                   (< (hatch-stack-cnt b) 2))))] ; sc2-constant: LotV <=2 queued inject stacks
                          [already-injecting? : Boolean
-                          (dyn-u-has-order-ability? u 251)]) ; physics: 251 = EFFECT_INJECTLARVA
+                          (dyn-u-has-order-ability? u 251)] ; physics: 251 = EFFECT_INJECTLARVA
+                         [any-queen-enroute-to-hatch? : (-> Integer Boolean)
+                          (lambda ([htag : Integer]) : Boolean
+                            (for/or : Boolean ([a (in-list ally-units)])
+                              (and (eq? (uh-type a) 'queen)
+                                   (dyn-u-has-order-ability? a 251) ; physics: 251 = EFFECT_INJECTLARVA
+                                   (let ([tid0 (safe-int (dyn-hash-ref a 'order-target-id
+                                                                       (dyn-hash-ref a 'order-target-tag 0))
+                                                         0)])
+                                     (= tid0 htag)))))]
+                         [inject-walk-ttl : (-> Any Integer)
+                          (lambda ([th : Any]) : Integer
+                            (define d (dist2 ux uy (uh-x th) (uh-y th)))
+                            (min 168 (max 48 (+ (exact-ceiling (/ d 0.14)) 32))))]) ; physics: 0.14t/f creep Queen speed + 32f cast margin, clamped [48f, 168f]
                     (or
                      ;; 2a. Priority Uninjected Ready Hatchery (`>= 25.0e`, `<= 24.0t`, `< 19` larvae)
                      (and (not already-injecting?)
@@ -3498,15 +3512,17 @@
                                         (best-unit-target
                                          ux uy 24.0 ally-buildings ; physics: <=24.0t assist inject reach
                                          (lambda ([b : Any])
+                                           (define bt (uh-tag b))
                                            (and (ready-zerg-hatch? b)
                                                 (< (hatch-larva-cnt b) 19) ; sc2-constant: <19 larva cap
                                                 (not (hatch-injected? b))
-                                                (= (spell-unit-claim-count claims 'inject-larva (uh-tag b) current-frame) 0)))
+                                                (not (any-queen-enroute-to-hatch? bt))
+                                                (= (spell-unit-claim-count claims 'inject-larva bt current-frame) 0)))
                                          (lambda ([b : Any])
                                            (- 100.0 (dist2 ux uy (uh-x b) (uh-y b)))))])
                             (and ok?
                                  (let ([btag (uh-tag th)])
-                                   (and (spell-claim-unit?! claims 'inject-larva btag current-frame 64 #:caster-tag tag)
+                                   (and (spell-claim-unit?! claims 'inject-larva btag current-frame (inject-walk-ttl th) #:caster-tag tag)
                                         (spell-directive tag 'queen 'inject-larva 'unit btag
                                                          (uh-x th) (uh-y th) 'queen-inject-larva))))))
                      ;; 2b. LotV Stacked Inject (`<= 2` stacks) when Queen has `>= 50.0e` and Hatchery has `< 19` larvae
@@ -3526,7 +3542,7 @@
                                            (- 100.0 (dist2 ux uy (uh-x b) (uh-y b)))))])
                             (and ok?
                                  (let ([btag (uh-tag th)])
-                                   (and (spell-claim-unit?! claims 'inject-larva btag current-frame 64 #:caster-tag tag)
+                                   (and (spell-claim-unit?! claims 'inject-larva btag current-frame (inject-walk-ttl th) #:caster-tag tag)
                                         (spell-directive tag 'queen 'inject-larva 'unit btag
                                                          (uh-x th) (uh-y th) 'queen-inject-larva))))))
                      ;; 3. Creep Tumor spread: Pinned Inject Queens MUST keep >=50e and yield completely
@@ -4212,13 +4228,13 @@
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
                  (: try-viper-immediate-9t-abduct! (-> (Option spell-directive)))
                  (define (try-viper-immediate-9t-abduct!)
-                   ;; W52-P1-5: Aggressive 11.0t scan-envelope Abduct onto high-value siege/capital/armored
+                   ;; W52-P1-5 / W55-P1-5B: Aggressive 11.5t scan-envelope Abduct onto high-value siege/capital/armored
                    ;; units whenever friendly allied DPS sits within <=12.0t (or 14.5t) behind the Viper,
-                   ;; yielding 9.01..11.0t solo engaged Siege Tanks to Priority 1 Blinding Cloud when >=100e
+                   ;; yielding 9.01..11.5t solo engaged Siege Tanks to Priority 1 Blinding Cloud when >=100e
                    ;; & >=4 ground allies engage (preserving W41-P0-4b).
                    (define abduct-en0 (sc2-spell-energy 'abduct 75.0))
                    (define abduct-rng0 (sc2-spell-cast-range 'abduct 9.0))
-                   (define abduct-scan-r (+ abduct-rng0 2.0)) ; physics: 11.0t aggressive high-value Abduct scan envelope
+                   (define abduct-scan-r (+ abduct-rng0 2.5)) ; physics: 11.5t aggressive high-value Tank/Colossus Abduct scan envelope
                    (and (>= en abduct-en0)
                         (or (>= allies-12-cnt 2) (>= allies-145-cnt 2))
                         (not cap-ship-pbomb-ready?)
@@ -4263,33 +4279,40 @@
                                             tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
                                  (spell-directive tag 'viper 'abduct 'unit (uh-tag tgt)
                                                   (uh-x tgt) (uh-y tgt) 'viper-abduct))))))
+                 (define viper-behind-army? : Boolean
+                   (or (>= allies-12-cnt 2) (>= allies-145-cnt 2))) ; physics: >=2 friendly combat units screening Viper behind army
+                 (define viper-consume-aa-clear-r : Float
+                   (if viper-behind-army? 8.5 10.0)) ; physics: >8.5t AA clearance when screened by friendly army vs >10.0t solo
                  (: try-viper-safe-consume! (->* (Float) (Float) (Option spell-directive)))
-                 (define (try-viper-safe-consume! max-search-r [min-hp 400.0])
+                 (define (try-viper-safe-consume! max-search-r [min-hp 350.0])
                    (let-values ([(ok? bldg _w)
                                  (best-unit-target
                                   ux uy max-search-r all-allies ; physics: energy-gated Consume structure search radius
                                   (lambda ([b : Any])
                                     (and (> (zerg-consume-structure-weight b) 0.0)
-                                         (>= (uh-total-hp b) min-hp)
-                                         (not (any-unit-within? all-enemies (uh-x b) (uh-y b) 10.0 enemy-anti-air-or-air-threat?))
+                                         (> (uh-total-hp b) min-hp)
+                                         (not (any-unit-within? all-enemies (uh-x b) (uh-y b) viper-consume-aa-clear-r enemy-anti-air-or-air-threat?))
                                          (< (spell-unit-claim-count claims 'viper-consume (uh-tag b) current-frame)
                                             (zerg-consume-structure-max-casters b))))
                                   (lambda ([b : Any])
-                                    (- (zerg-consume-structure-weight b)
-                                       (* 2.0 (dist2 ux uy (uh-x b) (uh-y b)))
-                                       (* 35.0 (->float (spell-unit-claim-count claims 'viper-consume (uh-tag b) current-frame))))))])
+                                    (max 1.0
+                                         (- (+ 300.0 (zerg-consume-structure-weight b))
+                                            (* 1.5 (dist2 ux uy (uh-x b) (uh-y b)))
+                                            (* 160.0 (->float (spell-unit-claim-count claims 'viper-consume (uh-tag b) current-frame)))))))]) ; governor-param: +300 baseline keeps 36..52t Spores positive while -160 spreads Vipers
                      (and ok?
-                          (spell-claim-unit?! claims 'viper-consume (uh-tag bldg) current-frame UNIT-SPELL-CLAIM-TTL
-                                              #:caster-tag tag
-                                              #:max-casters (zerg-consume-structure-max-casters bldg))
-                          (spell-directive tag 'viper 'viper-consume 'unit (uh-tag bldg)
-                                           (uh-x bldg) (uh-y bldg) 'viper-safe-consume))))
+                          (let* ([d-b (dist2 ux uy (uh-x bldg) (uh-y bldg))]
+                                 [c-ttl (min 112 (max UNIT-SPELL-CLAIM-TTL (+ (exact-ceiling (/ d-b 0.18)) 36)))]) ; physics: 0.18t/f Viper speed flight+channel claim TTL [36f, 112f]
+                            (and (spell-claim-unit?! claims 'viper-consume (uh-tag bldg) current-frame c-ttl
+                                                     #:caster-tag tag
+                                                     #:max-casters (zerg-consume-structure-max-casters bldg))
+                                 (spell-directive tag 'viper 'viper-consume 'unit (uh-tag bldg)
+                                                  (uh-x bldg) (uh-y bldg) 'viper-safe-consume))))))
                  (or
                   ;; 0. Safe Consume FIRST strictly when energy < 75.0 (0 castable offensive spells)
-                  ;;    and clear of <=10.0t enemy anti-air threats.
+                  ;;    and clear of enemy anti-air threats (>8.5t behind friendly army / >10.0t solo).
                   (and (< en 75.0) ; physics: <75.0e Viper lacks Abduct (75e), BlindingCloud (100e) & ParasiticBomb (125e)
-                       (not (any-unit-within? all-enemies ux uy 10.0 enemy-anti-air-or-air-threat?)) ; physics: 10.0t AA-free Consume channel
-                       (try-viper-safe-consume! 64.0))
+                       (not (any-unit-within? all-enemies ux uy viper-consume-aa-clear-r enemy-anti-air-or-air-threat?))
+                       (try-viper-safe-consume! 64.0 350.0))
                   ;; 0b. W45 Pro Abduct Priority: Immediate <=9.0t Abduct on SiegeTankSieged / Colossus /
                   ;;     Carrier / Tempest / Thor / Immortal before generic Blinding Cloud (yielding only to
                   ;;     >=2 clumped stationary siege units for multi-Tank Blinding Cloud!).
@@ -4596,18 +4619,24 @@
                                                   tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
                                        (spell-directive tag 'viper 'abduct 'unit (uh-tag tgt)
                                                         (uh-x tgt) (uh-y tgt) 'viper-abduct)))))))))
-                  ;; 4. W52-P1-5 Proactive Out-of-Combat Consume: whenever energy < 150.0 (not just < 75.0!)
-                  ;;    and clear of immediate enemy AA fire (> 10.0t) with no live Abduct/BC/PBomb target in range,
-                  ;;    immediately Consume a healthy (HP > 450) friendly Zerg structure so Vipers enter every
-                  ;;    fight at 150-200e (2 Abducts ready!).
-                  (or (and (< en 150.0) ; governor-param: <150.0e proactive out-of-combat recharge for 2x Abduct readiness
-                           (not (any-unit-within? all-enemies ux uy 10.0 enemy-anti-air-or-air-threat?)) ; physics: >10.0t AA-clear Consume channel
-                           (try-viper-safe-consume! 48.0 450.0)) ; physics: <=48.0t healthy >450 HP Zerg structure recharge
+                  ;; 4. W52-P1-5 / W55-P1-5B Proactive Out-of-Combat Consume: whenever energy < 165.0
+                  ;;    and clear of enemy AA (>8.5t behind friendly army / >10.0t solo) with no live
+                  ;;    Abduct/BC/PBomb target in range, immediately Consume a distinct healthy (HP > 350)
+                  ;;    friendly Zerg structure within <=52t so 3-4 Vipers sustain >=5.0 Consume/built!
+                  (or (and (< en 165.0) ; governor-param: <165.0e proactive recharge keeps 2x Abduct / BC+Abduct ready
+                           (or (< en 125.0) ; physics: >=125.0e spell-ready Viper never abandons live <=14.0t high-value/air fight
+                               (not (any-unit-within? enemy-units ux uy 14.0
+                                                      (lambda ([e : Any])
+                                                        (and (sc2-enemy-unit-targetable? e)
+                                                             (or (> (viper-abduct-weight (uh-mode-sym e)) 0.0)
+                                                                 (uh-flying? e)))))))
+                           (not (any-unit-within? all-enemies ux uy viper-consume-aa-clear-r enemy-anti-air-or-air-threat?))
+                           (try-viper-safe-consume! 52.0 350.0)) ; physics: <=52.0t healthy >350 HP Zerg structure recharge
                       (and (< en 185.0) ; physics: <185.0e full-tank home top-up toward 200e Pro cadence
                            (not (any-unit-within? all-enemies ux uy 18.0 enemy-armed-combat-threat?)) ; physics: 18.0t safe-home recharge clearance
                            (try-viper-safe-consume!
                             (if (any-unit-within? all-enemies ux uy 28.0 enemy-armed-combat-threat?) 10.0 64.0) ; physics: 64.0t peacetime recharge vs 10.0t adjacent-only near combat
-                            450.0))))])]
+                            350.0))))])]
 
              ;; --- CORRUPTOR ---
              [(corruptor)

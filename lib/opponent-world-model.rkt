@@ -564,6 +564,10 @@
 ;; 2. Domain Constants: Summons, Speeds, Build Times, DAG Prereqs & Happy Path
 ;; -----------------------------------------------------------------------------
 
+(define OWM-NEG-SCOUT-NAT-MIN-FRAME   6048) ; pro-data: >= 4:30 (6048f) empty Natural anchors 1-base belief
+(define OWM-NEG-SCOUT-THIRD-MIN-FRAME 9408) ; pro-data: >= 7:00 (9408f) empty 3rd anchors <= 2-base belief
+(define OWM-NEG-SCOUT-FRESH-FRAMES    2016) ; physics: 90.0s (2016f at 22.4 fps) negative-scout pad-clear freshness
+
 (define FREE-SUMMON-SET
   (hasheq 'locust #t 'locust-mp #t 'locustmp #t 'locust-flying #t 'locust-mp-flying #t
           'locust-precursor #t 'locustmpprecursor #t
@@ -3476,6 +3480,27 @@
   (define overdue-pad-clear-verified?
     (and overdue-pad-confirmed-empty?
          (hash-ref pad-clear-verified-ht (pad-belief-entry-label next-overdue-pad) #f)))
+  ;; W55-P1-5: Direct negative-scout pad clearance at enemy Natural (>= 4:30 / 6048f)
+  ;; and enemy 3rd (>= 7:00 / 9408f), refreshed within 90s (2016f at 22.4 fps).
+  (define (pad-neg-scout-cleared-fresh? pd min-frame)
+    (and pd
+         (>= frame min-frame)
+         (eq? (pad-belief-entry-state pd) 'confirmed-empty)
+         (>= (pad-belief-entry-last-cleared-frame pd) (- min-frame 1344)) ; physics: cleared within 60s before or after cutoff
+         (>= frame (pad-belief-entry-last-cleared-frame pd))
+         (<= (- frame (pad-belief-entry-last-cleared-frame pd)) OWM-NEG-SCOUT-FRESH-FRAMES)
+         (hash-ref pad-clear-verified-ht (pad-belief-entry-label pd) #f)))
+  (define nat-neg-scout-empty?
+    (and (<= confirmed-bases 1)
+         (pad-neg-scout-cleared-fresh? nat-pad OWM-NEG-SCOUT-NAT-MIN-FRAME)))
+  (define third-neg-scout-empty?
+    (and (<= confirmed-bases 2)
+         (pad-neg-scout-cleared-fresh? third-pad OWM-NEG-SCOUT-THIRD-MIN-FRAME)))
+  (define neg-scout-base-cap
+    (cond
+      [nat-neg-scout-empty? 1] ; physics: confirmed empty Natural >= 4:30 caps unobserved phantom bases at 1
+      [third-neg-scout-empty? (max 1 (min 2 confirmed-bases))] ; physics: confirmed empty 3rd >= 7:00 caps unobserved bases at <= 2
+      [else #f]))
 
   ;; L86C Track A: Past 6:00 (`8064f`), do NOT let main/nat production density (`>= 3 * confirmed-bases`)
   ;; freeze `eff-bases` when `>= 3` outer ring pads are stale/unscouted! Keep `stopped-expanding?`
@@ -3525,6 +3550,7 @@
         ghost-nat-1base-latched?
         (and (< confirmed-bases happy-bases)
              (or overdue-pad-clear-verified?
+                 (and neg-scout-base-cap #t)
                  prod-surge-blocks-expand?
                  one-base-double-gas-blocks-expand?))))
 
@@ -3589,10 +3615,14 @@
            '())]
       [(and unscouted-expansion-ambiguity? (< (length confirmed-base-ready-frames) happy-bases))
        (let* ([cur-cnt (length confirmed-base-ready-frames)]
-              [eff-happy-cap
+              [eff-happy-cap0
                (if endgame-silence-ninja-cap?
                    (min happy-bases (+ confirmed-bases 1)) ; physics: <= +1 potential ninja base under silence
                    happy-bases)]
+              [eff-happy-cap
+               (if neg-scout-base-cap
+                   (min eff-happy-cap0 neg-scout-base-cap)
+                   eff-happy-cap0)]
               [happy-rfs
                (for/fold ([acc '()])
                          ([b-idx (in-range (add1 cur-cnt) (add1 eff-happy-cap))]
@@ -4599,16 +4629,57 @@
      third-delay-net
      early-aggro-net
      scouted-enemy-main?))
+  ;; W55-P1-5: Fuse direct negative-scout pad clearance (empty Natural >= 4:30, empty 3rd >= 7:00,
+  ;; refreshed within 90s) smoothly into post-neural owm-bases/owm-workers while keeping army_MAE intact!
+  (define neg-scout-anchor-age-f
+    (cond
+      [nat-neg-scout-empty?
+       (max 0 (- frame (pad-belief-entry-last-cleared-frame nat-pad)))]
+      [third-neg-scout-empty?
+       (max 0 (- frame (pad-belief-entry-last-cleared-frame third-pad)))]
+      [else OWM-NEG-SCOUT-FRESH-FRAMES]))
+  (define neg-scout-anchor-wt
+    (if neg-scout-base-cap
+        (max 0.65 (min 1.0 (- 1.0 (* 0.35 (/ (max 0.0 (- (exact->inexact neg-scout-anchor-age-f) 1120.0)) 896.0))))) ; governor-param: smooth 50s..90s negative-scout anchor weight
+        0.0))
+  (define neg-scout-net-cap-b
+    (cond
+      [ghost-nat-1base-latched? 1.0] ; physics: decayed ghost natural caps at 1 base
+      [neg-scout-base-cap (exact->inexact neg-scout-base-cap)] ; physics: direct empty-pad clearance past 4:30/7:00
+      [(or uncompleted-outer-th-blocks-b3?
+           (and (= confirmed-bases 1) stopped-expanding? (>= prod-bldg-cnt 4))) ; pro-data: >= 4 1-base flood facilities
+       (exact->inexact (min 2 confirmed-bases))]
+      [else #f]))
   (define owm-net-pred
     (if (and (owm-state-prediction? raw-owm-net-pred)
-             (or ghost-nat-1base-latched?
-                 uncompleted-outer-th-blocks-b3?
-                 (and (= confirmed-bases 1) stopped-expanding? (>= prod-bldg-cnt 4)))) ; pro-data: >= 4 1-base flood facilities
-        (let ([max-b (if ghost-nat-1base-latched? 1.0 (exact->inexact (min 2 confirmed-bases)))])
+             neg-scout-net-cap-b)
+        (let* ([raw-w (owm-state-prediction-workers raw-owm-net-pred)]
+               [raw-b (owm-state-prediction-bases raw-owm-net-pred)]
+               [raw-g (owm-state-prediction-gases raw-owm-net-pred)]
+               [max-b neg-scout-net-cap-b]
+               [phys-w-cap
+                (if neg-scout-base-cap
+                    (exact->inexact
+                     (max seen-workers-pre
+                          (+ (* 16 neg-scout-base-cap) ; physics: 16 optimal mineral harvesters per confirmed base
+                             (* 3 (min (* 2 neg-scout-base-cap) estimated-enemy-gases))))) ; physics: 3 harvesters per active geyser
+                    (* 26.0 max-b))] ; physics: <= 26 workers per confirmed base on flood/uncompleted cap
+               [eff-w-cap (if (and neg-scout-base-cap (not ghost-nat-1base-latched?))
+                              (+ (* neg-scout-anchor-wt phys-w-cap)
+                                 (* (- 1.0 neg-scout-anchor-wt) raw-w))
+                              phys-w-cap)]
+               [eff-b-cap (if (and neg-scout-base-cap (not ghost-nat-1base-latched?))
+                              (+ (* neg-scout-anchor-wt max-b)
+                                 (* (- 1.0 neg-scout-anchor-wt) raw-b))
+                              max-b)]
+               [eff-g-cap (if (and neg-scout-base-cap (not ghost-nat-1base-latched?))
+                              (+ (* neg-scout-anchor-wt (* 2.0 max-b))
+                                 (* (- 1.0 neg-scout-anchor-wt) raw-g))
+                              (* 2.0 max-b))])
           (owm-state-prediction
-           (min (owm-state-prediction-workers raw-owm-net-pred) (* 26.0 max-b)) ; physics: <= 26 workers per confirmed base
-           (min (owm-state-prediction-bases raw-owm-net-pred) max-b)
-           (min (owm-state-prediction-gases raw-owm-net-pred) (* 2.0 max-b)) ; physics: <= 2 geysers per confirmed base
+           (min raw-w eff-w-cap)
+           (min raw-b eff-b-cap)
+           (min raw-g eff-g-cap)
            (owm-state-prediction-army-val-p50 raw-owm-net-pred)
            (owm-state-prediction-army-val-p80 raw-owm-net-pred)
            (owm-state-prediction-army-val-unweighted-p50 raw-owm-net-pred)
@@ -4624,6 +4695,38 @@
              (not early-worker-rush-active?))
         (max 0.0 (min 1.0 (/ (- f-sec 70.0) 50.0))) ; governor-param: smooth 70s..120s neural activation ramp
         0.0))
+  (define final-estimated-enemy-bases
+    (if neg-scout-base-cap
+        (max confirmed-bases (min estimated-enemy-bases neg-scout-base-cap))
+        estimated-enemy-bases))
+  (define final-estimated-enemy-gases
+    (if neg-scout-base-cap
+        (max confirmed-geyser-cnt (min estimated-enemy-gases (* 2 final-estimated-enemy-bases))) ; physics: <= 2 geysers per confirmed base
+        estimated-enemy-gases))
+  (define neg-scout-worker-ceiling
+    (and neg-scout-base-cap
+         (max seen-workers-pre
+              (+ (* 16 final-estimated-enemy-bases) ; physics: 16 optimal mineral harvesters per confirmed base
+                 (* 3 (min (* 2 final-estimated-enemy-bases) final-estimated-enemy-gases)))))) ; physics: 3 harvesters per geyser
+  (define final-est-workers
+    (if neg-scout-worker-ceiling
+        (let* ([capped-w (min est-workers neg-scout-worker-ceiling)]
+               [blended-w
+                (if (and (> net-blend 0.0) (owm-state-prediction? owm-net-pred))
+                    (let ([nw (min (exact->inexact neg-scout-worker-ceiling)
+                                   (owm-state-prediction-workers owm-net-pred))])
+                      (exact-round (+ (* (- 1.0 (* 0.50 net-blend)) (exact->inexact capped-w)) ; governor-param: smooth post-neural worker anchor blend
+                                      (* (* 0.50 net-blend) nw))))
+                    capped-w)])
+          (max seen-workers-pre (min capped-w blended-w)))
+        est-workers))
+  (define final-est-min-rate
+    (if (and neg-scout-base-cap (> est-workers 0) (< final-est-workers est-workers))
+        (exact-round (* (exact->inexact est-min-rate)
+                        (/ (exact->inexact final-est-workers) (exact->inexact est-workers)))) ; physics: mineral-rate scales linearly with anchored workers
+        est-min-rate))
+  (hash-set! ring-st 'estimated-enemy-bases final-estimated-enemy-bases)
+  (hash-set! ring-st 'estimated-enemy-gases final-estimated-enemy-gases)
   (define fresh-wipe-deduct-val
     (max 0.0 (- (exact->inexact recent-destroyed-val) 250.0))) ; governor-param: >250 fresh combat wipe overhang
   (define net-p50-target-val
@@ -4751,7 +4854,7 @@
      confirmed-bases
      confirmed-geyser-cnt
      happy-bases
-     est-workers
+     final-est-workers
      eff-workers-killed
      (not (not stopped-expanding?))
      (not (not unscouted-expansion-ambiguity?))
@@ -4900,7 +5003,7 @@
 
   ;; Econ-scaled + unit-birth-rate lower-bounded production facility counts
   (define prod-counts-ht
-    (compute-owm-prod-counts known-bldgs implied-set destroyed-tech erace estimated-enemy-bases
+    (compute-owm-prod-counts known-bldgs implied-set destroyed-tech erace final-estimated-enemy-bases
                              #:frame frame
                              #:stopped-expanding? stopped-expanding?
                              #:early-worker-rush? early-worker-rush-active?
@@ -4972,7 +5075,7 @@
                                  recent-comp-ht
                                  erace
                                  frame
-                                 estimated-enemy-bases
+                                 final-estimated-enemy-bases
                                  believed-army-val-unweighted
                                  early-worker-rush-active?
                                  #:off-pad-hatcheries off-pad-hatcheries
@@ -4988,8 +5091,8 @@
                                   erace)
      erace
      frame
-     estimated-enemy-bases
-     estimated-enemy-gases
+     final-estimated-enemy-bases
+     final-estimated-enemy-gases
      known-bldg-counts-mut
      implied-set
      raw-combat-unit-counts-ht
@@ -5089,7 +5192,7 @@
   (hash-set! ring-st 'frame frame)
   (hash-set! ring-st 'enemy-race erace)
   (hash-set! ring-st 'our-race our-race-obs)
-  (hash-set! ring-st 'min-rate-per-min est-min-rate)
+  (hash-set! ring-st 'min-rate-per-min final-est-min-rate)
   (hash-set! ring-st 'gas-rate-per-min est-gas-rate)
   (hash-set! ring-st 'seen-workers seen-workers-cnt)
   (hash-set! ring-st 'prod-counts prod-counts-ht)
@@ -5139,9 +5242,9 @@
                                 (vector-ref rp 4) (vector-ref rp 5)))
             'confirmed-enemy-base-pts confirmed-enemy-base-pts
             'turtle-breakdown turtle-breakdown-ht
-            'estimated-enemy-bases estimated-enemy-bases
-            'estimated-enemy-gases estimated-enemy-gases
-            'min-rate-per-min est-min-rate
+            'estimated-enemy-bases final-estimated-enemy-bases
+            'estimated-enemy-gases final-estimated-enemy-gases
+            'min-rate-per-min final-est-min-rate
             'gas-rate-per-min est-gas-rate
             'seen-workers seen-workers-cnt
             'prod-counts prod-counts-ht

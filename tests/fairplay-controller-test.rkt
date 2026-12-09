@@ -7340,7 +7340,258 @@
                    (memv 95401 (fairplay-unit-cmd-unit-tags c)))
           (set! saw-bootstrap-tumor? #t))))
     (check-true saw-bootstrap-tumor?
-                "W54-P0-3C: >=50e Queen must drop 1st bootstrap Creep Tumor when active-tumor-count < 2 and all ready Hatcheries are injected"))))
+                "W54-P0-3C: >=50e Queen must drop 1st bootstrap Creep Tumor when active-tumor-count < 2 and all ready Hatcheries are injected"))
+
+  ;; ===========================================================================
+  ;; Wave 55 Phase 2 Lane 3:
+  ;;   W55-P0-3 (Universal >=7:00 Mineral-Line Worker Evac),
+  ;;   W55-P1-4 (vc Protoss/Zerg >=2:30 Zero-Damage Walled-2-Base Bailout),
+  ;;   W55-P1-5A (Distant 20t Assist Queen Dynamic-TTL Walk Dedup, 0 Dup Jitter)
+  ;; ===========================================================================
+  (test-case "W55-P0-3: Mid/late (>=7:00) Roach/Bio/Zealot raid (<10t, <1.0x 14t defense) triggers clean batched worker evac to adjacent safe base & resumes mining (0 FP-4 / 0 FP-8)"
+    (define open-grids-55 (hash 'width 200 'height 200 'placement-pred (lambda (_x _y) #t) 'pathing-pred (lambda (_x _y) #t)))
+    (define third-probe-tags (for/list ([i (in-range 10)]) (+ 94101 i)))
+    (define third-probe-set (list->seteqv third-probe-tags))
+    (define (mk-w55-evac-obs f enemies probe-x probe-ab #:extra-def [extra-def '()])
+      (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg
+            'minerals 400 'gas 200 'supply-used 95 'supply-cap 120
+            'base-x 32.0 'base-y 32.0 'natural-x 64.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids open-grids-55
+            'mineral-patches (append
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 94901 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500))
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 94931 i) 'type 'mineral-field 'x 64.0 'y (+ 38.0 (* 1.2 i)) 'mineral-contents 1500))
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 94961 i) 'type 'mineral-field 'x 102.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+            'ally-buildings (list (hash 'id 94001 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                                  (hash 'id 94002 'type 'nexus 'x 64.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                                  (hash 'id 94003 'type 'nexus 'x 96.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+            'ally-units (append
+                         (for/list ([i (in-range 8)])
+                           (hash 'id (+ 94020 i) 'type 'probe 'x 27.0 'y (+ 29.5 (* 0.8 i)) 'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666))
+                         (for/list ([i (in-range 8)])
+                           (hash 'id (+ 94040 i) 'type 'probe 'x 64.0 'y (+ 35.5 (* 0.6 i)) 'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666))
+                         (for/list ([t (in-list third-probe-tags)] [i (in-naturals)])
+                           (hash 'id t 'type 'probe 'x probe-x 'y (+ 29.5 (* 0.6 i)) 'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id probe-ab))
+                         extra-def)
+            'enemy-units enemies))
+    ;; (a) >=7:00 (f=9500) Roach+Marauder+Zealot raid (6.0 supply, <10.0t of 3rd Nexus at 96,32) with <1.0x local 14t defense
+    ;;     (1 lone Stalker = 200 val < 337.5 raid val) triggers clean batched MOVE (16) toward safe Natural (64,32)!
+    (define rt-w55e (make-live-bot-runtime #:race 'Protoss))
+    (void (step-live-bot-runtime! rt-w55e (mk-w55-evac-obs 9460 '() 99.5 3666)))
+    (define raid-enemies-55
+      (list (hash 'id 94801 'type 'roach 'x 104.5 'y 32.0 'hp 145 'max-hp 145)
+            (hash 'id 94802 'type 'roach 'x 104.8 'y 33.0 'hp 145 'max-hp 145)
+            (hash 'id 94803 'type 'zealot 'x 104.2 'y 31.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)))
+    (define weak-def-55
+      (list (hash 'id 94090 'type 'stalker 'x 95.0 'y 35.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+    (define ev55-pairs '())
+    (define ev55-cmd #f)
+    (for ([f (in-range 9500 9560 4)])
+      (define r (step-live-bot-runtime! rt-w55e (mk-w55-evac-obs f raid-enemies-55 99.5 (if ev55-cmd 16 3666) #:extra-def weak-def-55)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! ev55-pairs (cons (cons f fp-r) ev55-pairs))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ps (filter (lambda (t) (set-member? third-probe-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (pair? ps)
+          (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 3666
+                            "W55-P0-3: Must not gather back into mid/late Roach/Zealot raid")
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16)
+            (check-true (>= (length ps) 4)
+                        "W55-P0-3: Evac MOVE (16) must be a single human box-select batch (>=4 Probes)")
+            (check-true (<= (abs (- (fairplay-unit-cmd-target-x cmd) 64.0)) 2.0)
+                        "W55-P0-3: Evac destination must target safest adjacent Natural Nexus (64,32)")
+            (set! ev55-cmd cmd)))))
+    (check-true (and ev55-cmd #t)
+                "W55-P0-3: Mid/late (>=7:00) Roach/Zealot raid (<10t, >=3.0 supply, <1.0x defense) must trigger batched Probe evac")
+    ;; Threat clears >13.0t for >=48f -> evac clears and Probes resume HARVEST_GATHER (3666) cleanly!
+    (define saw-w55-resume? #f)
+    (for ([f (in-range 9560 9660 4)])
+      (define r (step-live-bot-runtime! rt-w55e (mk-w55-evac-obs f '() 97.5 (if (< f 9608) 16 0) #:extra-def weak-def-55)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! ev55-pairs (cons (cons f fp-r) ev55-pairs))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 3666)
+                   (ormap (lambda (t) (set-member? third-probe-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+          (set! saw-w55-resume? #t))))
+    (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-w55e) 'v2-raid-evac-state-ht) 94003)
+                 "W55-P0-3: Raid evac must clear once mid/late raiders stay >13.0t for >=48f")
+    (check-true saw-w55-resume?
+                "W55-P0-3: Evacuated Probes must cleanly resume HARVEST_GATHER (3666) after threat clears")
+    (define aud-w55e
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse ev55-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       9664 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags third-probe-set #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-w55e 'metrics) 'drill_stack_violations) 0
+                  "W55-P0-3: 0 FP-4 drill stack violations")
+    (check-equal? (hash-ref (hash-ref aud-w55e 'metrics) 'offscreen_viewport_violations) 0
+                  "W55-P0-3: 0 FP-8 off-screen viewport violations")
+    (check-equal? (hash-ref (hash-ref aud-w55e 'metrics) 'short_dwell_violations) 0
+                  "W55-P0-3: 0 FP-7 short dwell violations")
+    ;; (b) Strong local defense (>=1.0x within 14t: 3 Immortals = 1275 val >> 325 raid val) must NOT falsely pull workers!
+    (define rt-w55-def (make-live-bot-runtime #:race 'Protoss))
+    (define strong-def-55
+      (list (hash 'id 94091 'type 'immortal 'x 94.0 'y 34.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100)
+            (hash 'id 94092 'type 'immortal 'x 94.5 'y 34.5 'hp 200 'max-hp 200 'shield 100 'max-shield 100)
+            (hash 'id 94093 'type 'immortal 'x 95.0 'y 34.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100)))
+    (void (step-live-bot-runtime! rt-w55-def (mk-w55-evac-obs 9500 raid-enemies-55 99.5 3666 #:extra-def strong-def-55)))
+    (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-w55-def) 'v2-raid-evac-state-ht (hasheqv)) 94003)
+                 "W55-P0-3: >=1.0x local 14t defense must hold line without falsely pulling workers"))
+
+  (test-case "W55-P1-4: vc Protoss/Zerg >=2:30 (3360f) zero-damage walled-2-base bailout graduates cleanly while preserving damaging cheese & pre-signature proxy grace"
+    (define mps-55c
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 93600 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    ;; (a) vc Zerg committed with 0 damage against confirmed walled 2-base Protoss at 2:35 (f=3472) -> graduates to 'follow-up!
+    (define rt-z55 (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvp-12pool-ling-flood))
+    (define z55-bldgs
+      (list (hash 'id 93610 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 93611 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)))
+    (define z55-drones
+      (for/list ([i (in-range 14)])
+        (hash 'id (+ 93620 i) 'type 'drone 'x (+ 29.0 (* 0.3 i)) 'y 31.0 'hp 40 'max-hp 40)))
+    (define z55-lings
+      (for/list ([i (in-range 10)])
+        (hash 'id (+ 93650 i) 'type 'zergling 'x (+ 130.0 (* 0.3 i)) 'y 144.0 'hp 35 'max-hp 35)))
+    (define e-walled-2b-p
+      (list (hash 'id 93680 'type 'nexus 'x 160.0 'y 160.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 93681 'type 'nexus 'x 138.0 'y 152.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 93682 'type 'gateway 'x 141.0 'y 148.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 93683 'type 'cybernetics-core 'x 144.0 'y 148.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
+            (hash 'id 93684 'type 'shield-battery 'x 140.0 'y 150.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)))
+    (define e-walled-2b-u
+      (list (hash 'id 93690 'type 'zealot 'x 142.0 'y 149.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)
+            (hash 'id 93691 'type 'stalker 'x 143.0 'y 149.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+    ;; Commit at 1:40 (f=2252), then at 2:35 (f=3472) with 0 damage vs walled 2-base Protoss -> bailout to 'follow-up!
+    (void (step-live-bot-runtime!
+           rt-z55
+           (hash 'frame 2252 'race 'Zerg 'enemy-race 'Protoss
+                 'minerals 180 'gas 0 'supply-used 20 'supply-cap 28
+                 'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'ally-buildings z55-bldgs 'ally-units (append z55-drones z55-lings)
+                 'mineral-patches mps-55c)))
+    (check-equal? (rt-cheese-phase rt-z55) 'commit
+                  "W55-P1-4: 12-pool commits cleanly at 1:40")
+    (void (step-live-bot-runtime!
+           rt-z55
+           (hash 'frame 3472 'race 'Zerg 'enemy-race 'Protoss
+                 'minerals 320 'gas 0 'supply-used 22 'supply-cap 28
+                 'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'ally-buildings z55-bldgs 'ally-units (append z55-drones z55-lings)
+                 'enemy-buildings e-walled-2b-p 'enemy-units e-walled-2b-u
+                 'mineral-patches mps-55c)))
+    (check-true (and (memq (rt-cheese-phase rt-z55) '(follow-up fallback)) #t)
+                (format "W55-P1-4: vc Zerg at 2:35 with 0 damage vs walled 2-base Protoss must graduate immediately (got ~a)"
+                        (rt-cheese-phase rt-z55)))
+    (check-false (eq? (live-bot-runtime-posture rt-z55) 'cheese-commit)
+                 "W55-P1-4: Graduated vc Zerg at 2:35 must exit 'cheese-commit immediately")
+    ;; (b) Active damaging vc Zerg cheese at 2:35 (killing enemy workers) stays committed!
+    (define rt-z55-dmg (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvp-12pool-ling-flood))
+    (void (step-live-bot-runtime!
+           rt-z55-dmg
+           (hash 'frame 2252 'race 'Zerg 'enemy-race 'Protoss
+                 'minerals 180 'gas 0 'supply-used 20 'supply-cap 28
+                 'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'ally-buildings z55-bldgs 'ally-units (append z55-drones z55-lings)
+                 'mineral-patches mps-55c)))
+    (void (step-live-bot-runtime!
+           rt-z55-dmg
+           (hash 'frame 3472 'race 'Zerg 'enemy-race 'Protoss
+                 'minerals 200 'gas 0 'supply-used 22 'supply-cap 28
+                 'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'enemy-workers-killed 3 'enemy-total-resources-lost 250
+                 'ally-buildings z55-bldgs 'ally-units (append z55-drones z55-lings)
+                 'enemy-buildings e-walled-2b-p 'enemy-units e-walled-2b-u
+                 'mineral-patches mps-55c)))
+    (check-equal? (rt-cheese-phase rt-z55-dmg) 'commit
+                  "W55-P1-4: Active damaging vc Zerg cheese at 2:35 (3 Probes killed) must stay in 'commit")
+    ;; (c) vc Protoss committed with signature Immortal at 2:35 with 0 damage vs walled 2-base Protoss -> graduates to 'follow-up!
+    (define rt-p55 (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvp-proxy-robo-immortal))
+    (define p55-bldgs
+      (list (hash 'id 93710 'type 'nexus 'x 34.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 93711 'type 'pylon 'x 39.0 'y 38.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 93712 'type 'gateway 'x 42.0 'y 38.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 93713 'type 'cybernetics-core 'x 37.0 'y 42.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
+            (hash 'id 93714 'type 'pylon 'x 96.0 'y 96.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 93715 'type 'robotics-facility 'x 99.0 'y 96.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450 'build-progress 1.0)))
+    (define p55-probes
+      (for/list ([i (in-range 20)])
+        (hash 'id (+ 93720 i) 'type 'probe 'x (+ 31.0 (* 0.25 i)) 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)))
+    (void (step-live-bot-runtime!
+           rt-p55
+           (hash 'frame 3472 'race 'Protoss 'enemy-race 'Protoss
+                 'minerals 400 'gas 120 'supply-used 34 'supply-cap 47
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'ally-buildings p55-bldgs
+                 'ally-units (append p55-probes
+                                     (list (hash 'id 93750 'type 'immortal 'x 134.0 'y 146.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100)
+                                           (hash 'id 93751 'type 'stalker 'x 133.0 'y 146.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+                 'enemy-buildings e-walled-2b-p
+                 'enemy-units e-walled-2b-u
+                 'mineral-patches mps-55c)))
+    (check-equal? (rt-cheese-phase rt-p55) 'follow-up
+                  "W55-P1-4: vc Protoss at 2:35 with 0 damage vs walled 2-base Protoss must graduate immediately to 'follow-up")
+    (check-false (eq? (live-bot-runtime-posture rt-p55) 'cheese-commit)
+                 "W55-P1-4: Graduated vc Protoss at 2:35 must exit 'cheese-commit immediately"))
+
+  (test-case "W55-P1-5A: Distant 20t assist Queen walking to inject (251) is NOT double-commanded across 120f walk (0 dup jitter)"
+    (define rt-w55z (make-live-bot-runtime #:race 'Zerg))
+    (define w55z-grids
+      (hash 'width 200 'height 200
+            'pathing-ref (lambda (_x _y) 1)
+            'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 1)
+            'visibility-ref (lambda (_x _y) 2)))
+    (define w55z-mps
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 92500 i) 'type 'mineral-field 'x (+ 55.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    ;; Seed camera on uninjected Natural Hatchery (52.0, 32.0) while 35e assist Queen starts 20.0t away at (32.0, 32.0)
+    ;; plus a 2nd 35e Queen at (30.0, 32.0) that must NOT duplicate-inject while Queen 1 is walking!
+    (void (step-live-bot-runtime!
+           rt-w55z
+           (hash 'frame 15976 'race 'Zerg 'enemy-race 'Terran
+                 'map-grids w55z-grids 'map-width 200.0 'map-height 200.0
+                 'minerals 200 'gas 100 'supply-used 90 'supply-cap 120
+                 'base-x 52.0 'base-y 32.0 'natural-x 32.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'mineral-patches w55z-mps
+                 'ally-buildings (list (hash 'id 92301 'type 'hatchery 'x 52.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '(inject-larva))
+                                       (hash 'id 92302 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '(inject-larva))
+                                       (hash 'id 92303 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+                 'ally-units (list (hash 'id 92401 'type 'queen 'x 32.0 'y 32.0 'hp 175 'max-hp 175 'energy 10.0)
+                                   (hash 'id 92402 'type 'queen 'x 30.0 'y 32.0 'hp 175 'max-hp 175 'energy 10.0)))))
+    (define inj-cmds-w55 0)
+    (define q1-walking? #f)
+    ;; Walk 20t over 128 frames (f=16000..16128, WELL past the old 48f TTL!) with Hatchery 92301 uninjected during transit!
+    (for ([f (in-range 16000 16132 4)])
+      (define q1-x (min 50.0 (+ 32.0 (* 0.14 (exact->inexact (- f 16000))))))
+      (define r
+        (step-live-bot-runtime!
+         rt-w55z
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+               'map-grids w55z-grids 'map-width 200.0 'map-height 200.0
+               'minerals 200 'gas 100 'supply-used 90 'supply-cap 120
+               'base-x 52.0 'base-y 32.0 'natural-x 32.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'mineral-patches w55z-mps
+               'ally-buildings (list (hash 'id 92301 'type 'hatchery 'x 52.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '())
+                                     (hash 'id 92302 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '(inject-larva))
+                                     (hash 'id 92303 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+               'ally-units (list (hash 'id 92401 'type 'queen 'x q1-x 'y 32.0 'hp 175 'max-hp 175 'energy 35.0
+                                       'order-ability-id (if q1-walking? 251 0)
+                                       'order-target-id (if q1-walking? 92301 0))
+                                 (hash 'id 92402 'type 'queen 'x 30.0 'y 32.0 'hp 175 'max-hp 175 'energy 35.0)))))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 251)
+                   (= (fairplay-unit-cmd-target-unit-tag c) 92301))
+          (set! inj-cmds-w55 (add1 inj-cmds-w55))
+          (set! q1-walking? #t))))
+    (check-equal? inj-cmds-w55 1
+                  (format "W55-P1-5A: Distant 20t assist Queen en-route across 128f walk must emit exactly 1 inject (251) with 0 dup jitter (got ~a)"
+                          inj-cmds-w55)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

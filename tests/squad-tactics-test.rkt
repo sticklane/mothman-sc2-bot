@@ -1879,6 +1879,82 @@
      (check-true (vector-ref pace-rally54 4) "W54-P1-5B: Overextended lead Marines mark overextended?=#t")
      (check-true (<= (abs (- (vector-ref pace-rally54 0) 73.0)) 9.5)
                  "W54-P1-5B: Paced rally target holds <=9.5t of cohort median @(73, 80)"))
+
+   ;; -------------------------------------------------------------------------
+   ;; 31. Wave 55 Lane 4 (W55-P0-2B & W55-P0-3):
+   ;;     All-Race <=18t Pre-Contact Cohesion Pacing (incl. Homogeneous Squads
+   ;;     & Timeout Sync) + Late-Game Counter-Harass Outer-Flank Shift-Queue
+   ;; -------------------------------------------------------------------------
+   (test-case "W55-P0-2B & W55-P0-3: Protoss/Zerg <=18t pre-contact pacing (incl. pure Stalkers & timeout release) + late-game counter-harass shift-queue"
+     ;; Part A (W55-P0-2B): Homogeneous Protoss Stalker army (10 Stalkers = 20 sup, 0 heavy anchors) spread >18t at 20t approach paces <=9.0t!
+     (define stk-rear (for/list ([i (in-range 6)]) (mk-unit (+ 29001 i) 'stalker 72.0 (+ 79.0 (* 0.4 i)))))
+     (define stk-lead (for/list ([i (in-range 4)]) (mk-unit (+ 29011 i) 'stalker 92.0 (+ 79.0 (* 0.4 i))))) ; 20t ahead of rear median @(72, 80)!
+     (define p-homog (append stk-rear stk-lead))
+     (define e-p20 (for/list ([i (in-range 8)]) (mk-unit (+ 29901 i) 'marine 112.0 (+ 79.0 (* 0.4 i))))) ; 20t from lead Stalkers (in 14..28t band)
+     (define fp-pcoh (build-frame-perception 15000 p-homog (list (mk-bldg 29000 'nexus 32.0 32.0)) e-p20 '() #:race 'Protoss))
+     (define pace-p55
+       (compute-convoy-anchor-paced-target fp-pcoh 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) p-homog)
+                                           112.0 80.0 32.0 32.0))
+     (check-not-false pace-p55 "W55-P0-2B: Homogeneous strung-out Protoss Stalker army activates <=18t pre-contact cohesion pacing")
+     (check-true (vector-ref pace-p55 4) "W55-P0-2B: Overextended lead Stalkers mark overextended?=#t")
+     (check-true (<= (abs (- (vector-ref pace-p55 0) 72.0)) 9.0)
+                 "W55-P0-2B: Paced Protoss target stays <=9.0t of cohort median @(72, 80)")
+     ;; Timeout sync: when nav-meta reports precontact-coh-timed-out? = #t, homogeneous army releases cleanly!
+     (check-false
+      (compute-convoy-anchor-paced-target fp-pcoh 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) p-homog)
+                                          112.0 80.0 32.0 32.0
+                                          #:nav-meta (hasheq 'precontact-coh-timed-out? #t))
+      "W55-P0-2B: Pre-contact cohesion pacing respects 5.0s timeout release from nav-meta")
+
+     ;; Part B (W55-P0-2B): Strung-out Zerg Roach/Hydra/Ling army at 20t approach activates <=18t cohesion pacing!
+     (define z-rear (append (for/list ([i (in-range 5)]) (mk-unit (+ 29101 i) 'hydralisk 70.0 (+ 79.0 (* 0.4 i))))
+                            (for/list ([i (in-range 5)]) (mk-unit (+ 29111 i) 'roach 72.0 (+ 79.0 (* 0.4 i))))))
+     (define z-lead (for/list ([i (in-range 8)]) (mk-unit (+ 29121 i) 'zergling 91.0 (+ 79.0 (* 0.3 i)))))
+     (define z-mix55 (append z-rear z-lead))
+     (define fp-zcoh (build-frame-perception 15000 z-mix55 (list (mk-bldg 29100 'hatchery 32.0 32.0)) e-p20 '() #:race 'Zerg))
+     (define pace-z55
+       (compute-convoy-anchor-paced-target fp-zcoh 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) z-mix55)
+                                           112.0 80.0 32.0 32.0))
+     (check-not-false pace-z55 "W55-P0-2B: Strung-out Zerg Roach/Hydra/Ling army activates <=18t pre-contact cohesion pacing")
+     (check-true (<= (abs (- (vector-ref pace-z55 0) 72.0)) 9.0)
+                 "W55-P0-2B: Paced Zerg target stays <=9.0t of cohort median @(72, 80)")
+
+     ;; Part C (W55-P0-3): Late-game (14:00 = 18816f) 4-Zealot (8 sup) 'harass-prong-a routes via outer-flank waypoint + shift-queues attack!
+     (define reg-ch55 (make-squad-registry))
+     (define zlt-4 (for/list ([i (in-range 4)]) (mk-unit (+ 29201 i) 'zealot 64.0 (+ 38.0 (* 0.4 i)))))
+     (define zlt-tags (map (lambda (u) (hash-ref u 'id)) zlt-4))
+     (for ([t (in-list zlt-tags)]) (hash-set! (squad-registry-tag-owner reg-ch55) t 'harass-prong-a))
+     (define hsq-ch55 (hash-ref (squad-registry-squads reg-ch55) 'harass-prong-a))
+     (set-squad-record-state! hsq-ch55 'commit)
+     (set-squad-record-state-entered-frame! hsq-ch55 18816)
+     (set-squad-record-objective-x! hsq-ch55 150.0)
+     (set-squad-record-objective-y! hsq-ch55 100.0)
+     (hash-set! (squad-registry-tether-map reg-ch55) 0 (hasheq 'harass-flank-wp '(106.0 . 50.0)))
+     (define fp-ch55 (build-frame-perception 18816 zlt-4 (list (mk-bldg 29200 'nexus 32.0 32.0)) '() '() #:race 'Protoss))
+     (define sv-ch55 (squad-view 'harass-prong-a 'commit zlt-tags #f 64.0 38.5 8.0 #f))
+     (define oledger-ch55 (make-order-ledger))
+     (define bs-ch1
+       (step-squad-micro! reg-ch55 (make-squad-ability-state) fp-ch55 (list sv-ch55)
+                          (make-default-fairplay-tactical-budget #:frame 18816 #:cam-x 32.0 #:cam-y 32.0
+                                                                 #:camera-fixated? #t #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+                          oledger-ch55))
+     (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-squad-id b) 'harass-prong-a)
+                                              (eq? (tactical-command-batch-kind b) 'batch-move)
+                                              (not (tactical-command-batch-queue? b))))
+                             bs-ch1)
+                      "W55-P0-3: Late-game 4-Zealot counter-harass emits outer-flank batch-move waypoint first")
+     (define bs-ch2
+       (step-squad-micro! reg-ch55 (make-squad-ability-state)
+                          (build-frame-perception 18820 zlt-4 (list (mk-bldg 29200 'nexus 32.0 32.0)) '() '() #:race 'Protoss)
+                          (list sv-ch55)
+                          (make-default-fairplay-tactical-budget #:frame 18820 #:cam-x 32.0 #:cam-y 32.0
+                                                                 #:camera-fixated? #t #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+                          oledger-ch55))
+     (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-squad-id b) 'harass-prong-a)
+                                              (eq? (tactical-command-batch-kind b) 'batch-attack-pos)
+                                              (eq? (tactical-command-batch-queue? b) #t)))
+                             bs-ch2)
+                      "W55-P0-3: Late-game 4-Zealot counter-harass shift-queues (queue?=#t) batch-attack-pos onto enemy outer expansion"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

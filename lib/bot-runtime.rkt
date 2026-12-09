@@ -1119,8 +1119,27 @@
                 (fl>= cheese-trade-ratio-sync 1.60) ; pro-data: >=1.60x decisive trade ratio
                 (fl>= my-army-val (fl* 1.35 (flmax 150.0 enemy-army-val)))) ; pro-data: >=1.35x standing army after decisive trade
            (>= enemy-workers-killed 6))) ; pro-data: >=6 confirmed enemy worker kills = decisive econ wipe
-     ;; W51-P1-4: Prevent vc Protoss/Zerg 5.2m cheese-commit economic lockout while preserving
-     ;; W48-OPEN-1 pre-signature-unit grace window, W44-P0-1 (c) fog-march arrival window, and Terran TC 2.7-2.9m timing.
+     ;; W51-P1-4 / W55-P1-4: Prevent vc Protoss/Zerg economic lockout (mirroring bo-executor.rkt
+     ;; >=2:30 zero-damage stabilized-opponent bailout) while preserving W48-OPEN-1 pre-signature-unit
+     ;; grace window, W44-P0-1 (c) fog-march arrival window, and active damaging cheeses.
+     (define enemy-b-sync (hash-ref obs 'enemy-buildings '()))
+     (define enemy-kb-sync (if owm-sum-sync (opponent-world-summary-known-bldg-counts owm-sum-sync) (hasheq)))
+     (define enemy-static-def-cnt-sync
+       (max (for/sum ([b (in-list enemy-b-sync)]
+                      #:when (and (hash? b)
+                                  (memq (fast-canonical-structure-sym (unit-type-sym b))
+                                        '(bunker photon-cannon shield-battery spine-crawler planetary-fortress))))
+              1)
+            (for/sum ([s (in-list '(bunker photon-cannon shield-battery spine-crawler planetary-fortress))])
+              (safe-nonneg-int (hash-ref enemy-kb-sync s 0) 0)))) ; physics: confirmed enemy static-def count
+     (define enemy-wall-bldg-cnt-sync
+       (max (for/sum ([b (in-list enemy-b-sync)]
+                      #:when (and (hash? b)
+                                  (memq (fast-canonical-structure-sym (unit-type-sym b))
+                                        '(supply-depot supply-depot-lowered barracks gateway cybernetics-core pylon evolution-chamber roach-warren))))
+              1)
+            (for/sum ([s (in-list '(supply-depot supply-depot-lowered barracks gateway cybernetics-core pylon evolution-chamber roach-warren))])
+              (safe-nonneg-int (hash-ref enemy-kb-sync s 0) 0)))) ; physics: confirmed enemy wall/production count
      (define fresh-fog-march-in-flight?
        (and (or committed-now? hit-trigger-met-now?)
             (= own-res-lost-sync 0)
@@ -1129,25 +1148,47 @@
             (fl<= visible-enemy-army-val 0.0)
             (not vanguard-near-enemy-base-26t?)
             (fl< post-commit-sec 50.0))) ; pro-data: preserve W44-P0-1 (c) 50s fog-march arrival window before contact
+     (define vc-pz-def-equiv-val
+       (fl+ (flmax 150.0 enemy-army-val)
+            (fl* 200.0 (exact->inexact enemy-static-def-cnt-sync)))) ; physics: static-defense structure adds ~200 resource-equiv defensive combat value
+     (define vc-pz-zero-dmg-stabilized-230?
+       (and (>= frame 3360) ; pro-data: >=2:30 (3360f) vc Protoss/Zerg zero-damage stabilized-opponent bailout
+            (or sig-unit-ever-spawned? committed-now?)
+            (= enemy-combat-or-struct-lost-sync 0)
+            (= enemy-workers-killed 0)
+            (or (fl> visible-enemy-army-val 0.0)
+                (>= enemy-static-def-cnt-sync 1)) ; physics: confirmed live defender or static-def prevents fog-only abort before hit-min-sec
+            (not enemy-dying-1base-now?)
+            (not cheese-decisive-wipe?)
+            (fl< my-army-val (fl* 1.60 vc-pz-def-equiv-val)) ; pro-data: <1.60x wipe cannot break stabilized defense
+            (or (and (>= enemy-confirmed-bases 2) ; physics: opponent stabilized >=2 bases
+                     (or (>= enemy-static-def-cnt-sync 1) ; physics: >=1 static defense on 2-base wall
+                         (>= enemy-wall-bldg-cnt-sync 2) ; physics: >=2 wall/production structures on 2 bases
+                         (fl>= visible-enemy-army-val (fl* 0.65 (flmax 100.0 my-army-val))))) ; physics: defending army holding 2-base wall
+                (>= enemy-static-def-cnt-sync 2) ; physics: >=2 confirmed static-defense structures
+                (and vanguard-near-enemy-base-26t?
+                     (fl> visible-enemy-army-val 0.0)
+                     (fl>= visible-enemy-army-val (flmax 150.0 my-army-val)))))) ; physics: equal-or-larger defending army at enemy base/ramp
      (define vc-pz-macro-bailout-followup?
        (and (memq our-race '(Protoss Zerg))
             (hash? fplan)
             (not in-followup0?)
-            (not fresh-fog-march-in-flight?)
-            (or (and (>= frame 5040) ; pro-data: >=3:45 (5040f) vc Protoss/Zerg post-contact graduation horizon
-                     (or sig-unit-ever-spawned? committed-now?)
-                     (or (hash-ref cst 'cheese-traded-or-stabilized? #f)
-                         (and (or vanguard-near-enemy-base-26t? (fl>= post-commit-sec 50.0))
-                              (>= enemy-confirmed-bases 2)) ; physics: opponent stabilized >=2 bases on arrival
-                         (and (or vanguard-near-enemy-base-26t? committed-now?)
-                              (fl> visible-enemy-army-val 0.0)))
-                     (not cheese-decisive-wipe?)
-                     (fl< my-army-val (fl* 1.60 (flmax 150.0 enemy-army-val)))) ; pro-data: <1.60x wipe cannot break stabilized defense
-                (and (>= frame 5712) ; pro-data: >=4:15 (5712f) vc Protoss/Zerg unconditional macro graduation horizon
-                     (not enemy-dying-1base-now?)
-                     (not (and (or committed-now? hit-trigger-met-now?)
-                               (not enemy-intel-or-trade-seen-sync?)
-                               (fl< post-commit-sec 35.0))))))) ; pro-data: preserve fog-blind fresh-commit arrival window
+            (or vc-pz-zero-dmg-stabilized-230?
+                (and (not fresh-fog-march-in-flight?)
+                     (or (and (>= frame 5040) ; pro-data: >=3:45 (5040f) vc Protoss/Zerg post-contact graduation horizon
+                              (or sig-unit-ever-spawned? committed-now?)
+                              (or (hash-ref cst 'cheese-traded-or-stabilized? #f)
+                                  (and (or vanguard-near-enemy-base-26t? (fl>= post-commit-sec 50.0))
+                                       (>= enemy-confirmed-bases 2)) ; physics: opponent stabilized >=2 bases on arrival
+                                  (and (or vanguard-near-enemy-base-26t? committed-now?)
+                                       (fl> visible-enemy-army-val 0.0)))
+                              (not cheese-decisive-wipe?)
+                              (fl< my-army-val (fl* 1.60 (flmax 150.0 enemy-army-val)))) ; pro-data: <1.60x wipe cannot break stabilized defense
+                         (and (>= frame 5712) ; pro-data: >=4:15 (5712f) vc Protoss/Zerg unconditional macro graduation horizon
+                              (not enemy-dying-1base-now?)
+                              (not (and (or committed-now? hit-trigger-met-now?)
+                                        (not enemy-intel-or-trade-seen-sync?)
+                                        (fl< post-commit-sec 35.0))))))))) ; pro-data: preserve fog-blind fresh-commit arrival window
      ;; W54-P0-3B: Extend vc macro bailout cleanly to Terran cheeses once elapsed >= 2:45 (3696f)
      ;; and opening proxy pressure traded/stalled without decisive worker wipe, landing Natural CC
      ;; promptly while preserving lethal 2:00..2:45 proxy pressure 100% intact.
@@ -1190,10 +1231,11 @@
             (fl>= elapsed-sec fallback-sec)))
      (define no-fplan-float-fallback?
        (and (not (hash? fplan))
-            committed-now?
-            (fl>= elapsed-sec 240.0)
-            (fl>= cur-min-ch 450.0)
-            (not prism-wave-bank?)))
+            (or (and (memq our-race '(Protoss Zerg)) vc-pz-zero-dmg-stabilized-230?)
+                (and committed-now?
+                     (fl>= elapsed-sec 240.0)
+                     (fl>= cur-min-ch 450.0)
+                     (not prism-wave-bank?)))))
      ;; Loop 87F (Track 2 #2): Cannon Rush deadlock early-abort -> pivot smoothly into 'fallback
      ;; macro instead of floating 570..1305M in ph=build with 0 proxy cannons until 180s!
      (define has-proxy-cannon-sync?
@@ -8215,13 +8257,17 @@
                'own-workers-lost (hash-ref step-bilateral-attrition 'own-workers-lost 0) ; physics: 0 default
                'own-army-val-lost (hash-ref step-bilateral-attrition 'own-army-val-lost 0) ; physics: 0 default
                'own-struct-val-lost (hash-ref step-bilateral-attrition 'own-struct-val-lost 0) ; physics: 0 default
-               'own-total-resources-lost (hash-ref step-bilateral-attrition 'own-total-resources-lost 0) ; physics: 0 default
+               'own-total-resources-lost (max (hash-ref step-bilateral-attrition 'own-total-resources-lost 0)
+                                              (safe-nonneg-int (hash-ref obs 'own-total-resources-lost 0) 0)) ; physics: 0 default
                'own-recent-60s-lost-val (hash-ref step-bilateral-attrition 'own-recent-60s-lost-val 0) ; physics: 0 default
                'own-recent-60s-lost (hash-ref step-bilateral-attrition 'own-recent-60s-lost-val 0) ; physics: 0 default
-               'enemy-workers-killed (hash-ref step-bilateral-attrition 'enemy-workers-killed 0) ; physics: 0 default
+               'enemy-workers-killed (max (hash-ref step-bilateral-attrition 'enemy-workers-killed 0)
+                                          (safe-nonneg-int (hash-ref obs 'enemy-workers-killed 0) 0)
+                                          (safe-nonneg-int (hash-ref (rt-cheese-state rt) 'enemy-workers-killed-est 0) 0)) ; physics: 0 default
                'enemy-army-val-killed (hash-ref step-bilateral-attrition 'enemy-army-val-killed 0) ; physics: 0 default
                'enemy-struct-val-destroyed (hash-ref step-bilateral-attrition 'enemy-struct-val-destroyed 0) ; physics: 0 default
-               'enemy-total-resources-lost (hash-ref step-bilateral-attrition 'enemy-total-resources-lost 0) ; physics: 0 default
+               'enemy-total-resources-lost (max (hash-ref step-bilateral-attrition 'enemy-total-resources-lost 0)
+                                                (safe-nonneg-int (hash-ref obs 'enemy-total-resources-lost 0) 0)) ; physics: 0 default
                'enemy-recent-60s-killed-val (hash-ref step-bilateral-attrition 'enemy-recent-60s-killed-val 0) ; physics: 0 default
                'enemy-recent-60s-killed (hash-ref step-bilateral-attrition 'enemy-recent-60s-killed-val 0) ; physics: 0 default
                'net-workers-killed-diff (hash-ref step-bilateral-attrition 'net-workers-killed-diff 0) ; physics: 0 default
@@ -12270,12 +12316,83 @@
            (hash-ref! (rt-l2-scratch rt) 'v2-hatch-inject-queue-ht (lambda () (make-hasheqv))))
          (define q-stack-ht
            (hash-ref! (rt-l2-scratch rt) 'v2-queen-stack-followup-ht (lambda () (make-hasheqv))))
-         ;; W52-P0-2: Per-Hatchery & per-Queen in-flight non-stacked inject dedup maps (`48f` TTL)
-         ;; prevent re-issuing duplicate `251` orders while a Queen is walking to cast on an uninjected Hatchery.
+         ;; W52-P0-2 / W55-P1-5A: Per-Hatchery & per-Queen dynamic travel-time in-flight inject dedup maps
+         ;; (`max(48f, ceil(dist / 0.14) + 32f)`, up to `168f` = 7.5s) prevent re-issuing duplicate `251`
+         ;; orders while a distant 12..24t assist Queen walks across a late-game 6-base map.
          (define inj-inflight-ht
            (hash-ref! (rt-l2-scratch rt) 'v2-inject-inflight-ht (lambda () (make-hasheqv))))
          (define q-inj-inflight-ht
            (hash-ref! (rt-l2-scratch rt) 'v2-queen-inject-inflight-ht (lambda () (make-hasheqv))))
+         (define ally-by-tag-z (frame-perception-ally-by-tag step-fp))
+         (define (queen-rec-injecting? qrec)
+           (and (hash? qrec)
+                (or (= (safe-nonneg-int (hash-ref qrec 'order-ability-id 0) 0) 251) ; physics: 251 = EFFECT_INJECTLARVA
+                    (let ([oids (hash-ref qrec 'order-ability-ids '())])
+                      (and (list? oids) (memv 251 oids) #t))
+                    (let ([ords (hash-ref qrec 'orders '())])
+                      (and (list? ords)
+                           (ormap (lambda (o)
+                                    (or (eqv? o 251)
+                                        (and (hash? o)
+                                             (or (eqv? (hash-ref o 'ability-id 0) 251)
+                                                 (eqv? (hash-ref o 'ability_id 0) 251)))))
+                                  ords))))))
+         (define (queen-rec-inject-target-tag qrec)
+           (and (queen-rec-injecting? qrec)
+                (let ([tid0 (safe-nonneg-int (hash-ref qrec 'order-target-id
+                                                       (hash-ref qrec 'order-target-tag 0))
+                                             0)]) ; physics: 0 null target tag
+                  (if (> tid0 0) tid0 #f))))
+         (define (inject-walk-dedup-ttl qrec hrec)
+           (if (and (hash? qrec) (hash? hrec))
+               (let* ([qx (exact->inexact (hash-ref qrec 'x base-x))]
+                      [qy (exact->inexact (hash-ref qrec 'y base-y))]
+                      [hx (exact->inexact (hash-ref hrec 'x base-x))]
+                      [hy (exact->inexact (hash-ref hrec 'y base-y))]
+                      [d (fast-dist2d qx qy hx hy)])
+                 (min 168 (max 48 (+ (exact-ceiling (/ d 0.14)) 32)))) ; physics: 0.14t/f creep Queen speed + 32f cast margin, clamped [48f, 168f]
+               48)) ; governor-param: 48f default close-range dedup
+         ;; Track any Hatchery that ANY live Queen is currently walking to inject (`order-ability-id == 251`)
+         (define active-inject-target-hatches (mutable-seteqv))
+         (for ([u (in-list ally-units)]
+               #:when (and (hash? u) (eq? (unit-type-sym u) 'queen)))
+           (define t-htag (queen-rec-inject-target-tag u))
+           (when t-htag (set-add! active-inject-target-hatches t-htag)))
+         ;; Prune expired/rewound per-Hatchery and per-Queen dynamic-TTL in-flight dedup maps first
+         ;; so `inj-q-ht` preserves en-route multi-base assist Queens until they arrive!
+         (for ([hk (in-list (hash-keys inj-inflight-ht))])
+           (define inf-v (hash-ref inj-inflight-ht hk #f))
+           (define hrec (hash-ref bldg-by-tag hk #f))
+           (define emit-f (cond [(vector? inf-v) (vector-ref inf-v 0)] [(exact-integer? inf-v) inf-v] [else -9999]))
+           (define exp-f (cond [(and (vector? inf-v) (>= (vector-length inf-v) 2)) (vector-ref inf-v 1)]
+                               [(exact-integer? inf-v) (+ inf-v 48)]
+                               [else -9999]))
+           (define qtag-inf (and (vector? inf-v) (>= (vector-length inf-v) 3) (vector-ref inf-v 2)))
+           (define qrec-inf (and (exact-integer? qtag-inf) (hash-ref ally-by-tag-z qtag-inf #f)))
+           (when (or (< emit-f 0)
+                     (< frame emit-f)
+                     (and (exact-integer? qtag-inf) (not (hash? qrec-inf)))
+                     (and (>= frame exp-f) (not (queen-rec-injecting? qrec-inf)))
+                     (and (hash? hrec) (hatch-rec-injected? hrec)))
+             (hash-remove! inj-inflight-ht hk)))
+         (for ([qk (in-list (hash-keys q-inj-inflight-ht))])
+           (define inf-v (hash-ref q-inj-inflight-ht qk #f))
+           (define qrec-inf (hash-ref ally-by-tag-z qk #f))
+           (define emit-f (cond [(vector? inf-v) (vector-ref inf-v 0)] [(exact-integer? inf-v) inf-v] [else -9999]))
+           (define exp-f (cond [(and (vector? inf-v) (>= (vector-length inf-v) 2)) (vector-ref inf-v 1)]
+                               [(exact-integer? inf-v) (+ inf-v 48)]
+                               [else -9999]))
+           (define htag-inf (and (vector? inf-v) (>= (vector-length inf-v) 3) (vector-ref inf-v 2)))
+           (define hrec-inf (and (exact-integer? htag-inf) (hash-ref bldg-by-tag htag-inf #f)))
+           (when (or (< emit-f 0)
+                     (< frame emit-f)
+                     (not (hash? qrec-inf))
+                     (and (>= frame exp-f) (not (queen-rec-injecting? qrec-inf)))
+                     (and (hash? hrec-inf)
+                          (hatch-rec-injected? hrec-inf)
+                          (>= (- frame emit-f) 18) ; pro-data: >=18f clears FP-6 stack spacing after inject lands
+                          (not (queen-rec-injecting? qrec-inf))))
+             (hash-remove! q-inj-inflight-ht qk)))
          ;; Prune expired/rewound Hatchery stacked-inject trackers and Queen repeat-inject follow-ups
          (for ([hk (in-list (hash-keys inj-q-ht))])
            (define hrec (hash-ref bldg-by-tag hk #f))
@@ -12283,26 +12400,14 @@
                                     (hash-ref inj-q-ht hk '())))
            (define live-exps
              (if (and (hash? hrec) (not (hatch-rec-injected? hrec)) (pair? raw-exps)
-                      (< (- (apply max raw-exps) 650) (- frame 48))) ; physics: 650f (29.0s) LotV inject expired after >=48f walk grace
+                      (not (hash-has-key? inj-inflight-ht hk))
+                      (not (set-member? active-inject-target-hatches hk))
+                      (< (- (apply max raw-exps) 650) (- frame 48))) ; physics: 650f (29.0s) LotV inject expired after walk dedup
                  '()
                  raw-exps))
            (if (pair? live-exps)
                (hash-set! inj-q-ht hk live-exps)
                (hash-remove! inj-q-ht hk)))
-         (for ([hk (in-list (hash-keys inj-inflight-ht))])
-           (define inf-f (hash-ref inj-inflight-ht hk -9999))
-           (define hrec (hash-ref bldg-by-tag hk #f))
-           (when (or (not (exact-integer? inf-f))
-                     (< frame inf-f)
-                     (>= (- frame inf-f) 48) ; pro-data: 48f (~2.1s) Queen walk-to-Hatchery dedup window
-                     (and (hash? hrec) (hatch-rec-injected? hrec)))
-             (hash-remove! inj-inflight-ht hk)))
-         (for ([qk (in-list (hash-keys q-inj-inflight-ht))])
-           (define inf-f (hash-ref q-inj-inflight-ht qk -9999))
-           (when (or (not (exact-integer? inf-f))
-                     (< frame inf-f)
-                     (>= (- frame inf-f) 48)) ; pro-data: 48f (~2.1s) per-Queen non-stacked inject dedup window
-             (hash-remove! q-inj-inflight-ht qk)))
          (for ([qk (in-list (hash-keys q-stack-ht))])
            (define sv (hash-ref q-stack-ht qk #f))
            (when (or (not (vector? sv))
@@ -12330,7 +12435,6 @@
                                                         (exact->inexact (hash-ref u 'y -999.0)))
                                            8.0))) ; physics: 8.0t Hatchery larva ring
                    1))))
-         (define ally-by-tag-z (frame-perception-ally-by-tag step-fp))
          (define qdec (hash-ref ab-decs 'queen-decision #f))
          (define uninjected-inj-pairs '())
          (define stacked-inj-pairs '())
@@ -12343,19 +12447,20 @@
              (define htag (cdr pr))
              (define hrec (hash-ref bldg-by-tag htag #f))
              (define qrec (hash-ref ally-by-tag-z qtag #f))
-             (define q-already-injecting?
-               (and (hash? qrec)
-                    (= (safe-nonneg-int (hash-ref qrec 'order-ability-id 0) 0) 251))) ; physics: 251 = EFFECT_INJECTLARVA
+             (define q-already-injecting? (queen-rec-injecting? qrec))
              (define is-injected-now? (hatch-rec-injected? hrec))
              (define non-stack-inflight?
                (and (not is-injected-now?)
                     (or q-already-injecting?
+                        (set-member? active-inject-target-hatches htag)
                         (hash-has-key? inj-inflight-ht htag)
                         (hash-has-key? q-inj-inflight-ht qtag))))
              (define stack-dup-cool?
                (and is-injected-now?
-                    (let ([qf (hash-ref q-inj-inflight-ht qtag -9999)])
-                      (and (>= frame qf) (< (- frame qf) 18))))) ; pro-data: >=18f (~0.8s) human shift-click spacing avoids <=16f FP-6 dup-spam
+                    (or q-already-injecting?
+                        (let* ([qv (hash-ref q-inj-inflight-ht qtag #f)]
+                               [qf (cond [(vector? qv) (vector-ref qv 0)] [(exact-integer? qv) qv] [else -9999])])
+                          (and (>= frame qf) (< (- frame qf) 18)))))) ; pro-data: >=18f (~0.8s) human shift-click spacing avoids <=16f FP-6 dup-spam
              (when (and (< (hatch-active-inject-count htag hrec) 2) ; sc2-constant: <=2 stacked injects per Hatchery
                         (not non-stack-inflight?)
                         (not stack-dup-cool?))
@@ -12431,9 +12536,10 @@
              (define q-en (exact->inexact (if (hash? qrec) (hash-ref qrec 'energy 0.0) 0.0))) ; physics: 0.0e fallback
              (define hx (exact->inexact (if (hash? hrec) (hash-ref hrec 'x base-x) base-x)))
              (define hy (exact->inexact (if (hash? hrec) (hash-ref hrec 'y base-y) base-y)))
+             (define walk-ttl (inject-walk-dedup-ttl qrec hrec))
              (set-add! step-macro-inject-qtags qtag)
              (set! pending-inject-commits
-                   (cons (vector qtag htag stacked? q-en) pending-inject-commits))
+                   (cons (vector qtag htag stacked? q-en walk-ttl) pending-inject-commits))
              (set! macro-intents
                    (cons (fp2:make-intent-cmd
                           #:source 'macro-ability
@@ -14003,6 +14109,10 @@
            (>= eff-home-def-sup 4.0))) ; physics: >=4.0 combat supply (not early worker-vs-ground defense)
      (define adept-shade-window?
        (and (>= frame 4032) (<= frame 9408))) ; pro-data: 3:00..7:00 (4032..9408f) Adept-Shade mineral-line raid window
+     ;; W55-P0-3: Universal mid/late (>=7:00 / 9408f) mineral-line evacuation against ANY hostile combat raid
+     ;; (>=3.0 supply ground/air, <10.0t from mineral centroid/TH, <1.0x local 14t defense, >=1 safer allied base)
+     (define midlate-univ-evac-window?
+       (>= frame 9408)) ; pro-data: >=7:00 (9408f) mid/late universal mineral-line worker evacuation
      (define (adept-shade-rec? e)
        (and (hash? e)
             (not (eq? (hash-ref e 'is-hallucination #f) #t))
@@ -14014,11 +14124,32 @@
        (if adept-shade-window?
            (filter adept-shade-rec? enemy-units)
            '()))
+     ;; Scan enemy-buildings once at >=7:00 for lethal Raven Auto-Turrets (Structure attribute may exclude from unit grid)
+     (define enemy-auto-turrets-midlate
+       (if midlate-univ-evac-window?
+           (filter (lambda (b)
+                     (and (hash? b)
+                          (eq? (fast-canonical-unit-sym (unit-type-sym b)) 'auto-turret)))
+                   enemy-bldgs)
+           '()))
      (define (raid-air-sym? esym)
        (memq esym '(oracle banshee mutalisk liberator liberator-ag void-ray voidray warp-prism-phasing)))
      (define (raid-gnd-sym? esym)
        (memq esym '(stalker hellion hellbat adept adept-phase-shift marine reaper dark-templar
                     lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))
+     (define (univ-hostile-raider? e esym)
+       (and (hash? e)
+            (not (eq? (hash-ref e 'is-hallucination #f) #t))
+            (not (eq? (hash-ref e 'hallucination? #f) #t))
+            (not (eq? (hash-ref e 'hallucination #f) #t))
+            (or (combat-unit-record? e #t)
+                (memq esym '(auto-turret locust locust-mp locust-mp-flying broodling)))))
+     (define (univ-raider-supply esym)
+       (cond
+         [(eq? esym 'auto-turret) 2.0] ; physics: Raven Auto-Turret worker-killer supply equivalent
+         [(memq esym '(locust locust-mp locust-mp-flying)) 1.0] ; physics: Swarm Host Locust ground threat
+         [(eq? esym 'broodling) 0.5] ; physics: Broodling melee threat
+         [else (max 0.5 (exact->inexact (sc2-supply-cost esym 1)))])) ; physics: SC2 unit supply cost
      (define (raid-unit-val esym)
        (define val-sym (if (eq? esym 'adept-phase-shift) 'adept esym))
        (define cp (sc2-unit-total-cost-pair val-sym '(100 . 0))) ; sc2-constant: default cost pair
@@ -14027,6 +14158,34 @@
        (memq asym '(marine viking-fighter cyclone thor ghost widow-mine battlecruiser
                     queen hydralisk corruptor mutalisk
                     stalker phoenix void-ray archon carrier tempest sentry high-templar)))
+     (define (ally-air-only-combat-sym? asym)
+       (memq asym '(viking-fighter phoenix corruptor))) ; physics: air-to-air fighters cannot engage ground raiders
+     (define (safer-adj-ths-for tid thx thy)
+       (filter (lambda (oth)
+                 (define otid (hash-ref oth 'id 0))
+                 (define ox (exact->inexact (hash-ref oth 'x base-x)))
+                 (define oy (exact->inexact (hash-ref oth 'y base-y)))
+                 (and (not (= otid tid))
+                      (not (hash-has-key? raid-evac-state-ht otid))
+                      (> (fast-dist2d ox oy thx thy) 10.0) ; physics: >10.0t distinct adjacent base
+                      (not (ormap (lambda (e)
+                                    (and (hash? e)
+                                         (or (combat-unit-record? e #t)
+                                             (adept-shade-rec? e)
+                                             (memq (fast-canonical-unit-sym (unit-type-sym e))
+                                                   '(auto-turret locust locust-mp locust-mp-flying broodling)))
+                                         (<= (fast-dist2d ox oy
+                                                          (exact->inexact (hash-ref e 'x 9999.0))
+                                                          (exact->inexact (hash-ref e 'y 9999.0)))
+                                             14.0))) ; physics: <=14.0t safe base threat exclusion
+                                  enemy-units))
+                      (not (ormap (lambda (at)
+                                    (<= (fast-dist2d ox oy
+                                                     (exact->inexact (hash-ref at 'x 9999.0))
+                                                     (exact->inexact (hash-ref at 'y 9999.0)))
+                                        14.0)) ; physics: <=14.0t Auto-Turret exclusion on safe base
+                                  enemy-auto-turrets-midlate))))
+               ready-gnd-ths))
      (define (release-raid-base-workers! tid)
        (hash-remove! raid-evac-state-ht tid)
        (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
@@ -14053,7 +14212,7 @@
        (define thy (exact->inexact (hash-ref th 'y base-y)))
        (define prev-st (hash-ref raid-evac-state-ht tid #f))
        ;; Collect only enemy units within 25.0t of TownHall (covers 12t mineral line + 13t raider exit band) via O(1) spatial grid,
-       ;; plus raw AdeptPhaseShift shades during 3:00..7:00 so 0-HP invulnerable shades are never skipped!
+       ;; plus raw AdeptPhaseShift shades (3:00..7:00) and Auto-Turrets (>=7:00).
        (define local-e-units '())
        (define local-e-seen-tags (mutable-seteqv))
        (fp-grid-for-each-within
@@ -14073,6 +14232,14 @@
                     (not (and (> stag 0) (set-member? local-e-seen-tags stag))))
            (when (> stag 0) (set-add! local-e-seen-tags stag))
            (set! local-e-units (cons sh local-e-units))))
+       (for ([at (in-list enemy-auto-turrets-midlate)])
+         (define atag (hash-ref at 'id 0))
+         (define ax (exact->inexact (hash-ref at 'x 9999.0)))
+         (define ay (exact->inexact (hash-ref at 'y 9999.0)))
+         (when (and (<= (fast-dist2d ax ay thx thy) 25.0) ; physics: <=25.0t TH + mineral-line Auto-Turret watch radius
+                    (not (and (> atag 0) (set-member? local-e-seen-tags atag))))
+           (when (> atag 0) (set-add! local-e-seen-tags atag))
+           (set! local-e-units (cons at local-e-units))))
        (when (or prev-st (pair? local-e-units))
          (define nuke-near-th?
            (and (pair? active-nuke-pts)
@@ -14112,12 +14279,12 @@
                     (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
                     (<= (- frame (hash-ref ally-dmg-frame-ht wid -9999)) 48)) ; physics: <=48f (~2.1s) active worker HP loss
                   local-ws))
-         (define-values (raiders-9.5 raiders-13.0)
-           (for/fold ([r9 '()] [r13 '()]) ([e (in-list local-e-units)])
+         (define-values (raiders-9.5 univ-raiders-10 raiders-13.0)
+           (for/fold ([r9 '()] [ur10 '()] [r13 '()]) ([e (in-list local-e-units)])
              (cond
                [(or (eq? (hash-ref e 'is-hallucination #f) #t)
                     (eq? (hash-ref e 'hallucination? #f) #t))
-                (values r9 r13)]
+                (values r9 ur10 r13)]
                [else
                 (define esym
                   (if (adept-shade-rec? e)
@@ -14125,22 +14292,32 @@
                       (fast-canonical-unit-sym (unit-type-sym e))))
                 (define is-adept-or-shade?
                   (and adept-shade-window? (memq esym '(adept adept-phase-shift))))
-                (if (or (raid-air-sym? esym)
-                        (and (eq? esym 'warp-prism) local-worker-dmg-48f?)
-                        (and allow-gnd-raid-evac?
-                             (raid-gnd-sym? esym)
-                             (or (not (eq? esym 'adept-phase-shift)) adept-shade-window?)))
+                (define narrow-match?
+                  (or (raid-air-sym? esym)
+                      (and (eq? esym 'warp-prism) local-worker-dmg-48f?)
+                      (and allow-gnd-raid-evac?
+                           (raid-gnd-sym? esym)
+                           (or (not (eq? esym 'adept-phase-shift)) adept-shade-window?))))
+                (define univ-match?
+                  (and midlate-univ-evac-window?
+                       (univ-hostile-raider? e esym)))
+                (if (or narrow-match? univ-match?)
                     (let* ([ex (exact->inexact (hash-ref e 'x 9999.0))]
                            [ey (exact->inexact (hash-ref e 'y 9999.0))]
                            [d (min (fast-dist2d ex ey mcx mcy) (fast-dist2d ex ey thx thy))]
                            [enter-r (if is-adept-or-shade? 12.0 9.5)] ; pro-data: <=12.0t early Adept/Shade pre-completion trigger vs <=9.5t standard
-                           [exit-r (if is-adept-or-shade? 14.0 13.0)]) ; physics: >14.0t Adept/Shade exit hysteresis vs >13.0t standard
-                      (cond
-                        [(<= d enter-r) (values (cons e r9) (cons e r13))]
-                        [(<= d exit-r) (values r9 (cons e r13))]
-                        [else (values r9 r13)]))
-                    (values r9 r13))])))
-         (hash-set! base-meta-ht tid (vector thx thy mcx mcy local-ws raiders-9.5 raiders-13.0))
+                           [exit-r (if is-adept-or-shade? 14.0 13.0)] ; physics: >14.0t Adept/Shade exit hysteresis vs >13.0t standard
+                           [add-r9? (and narrow-match? (<= d enter-r))]
+                           [add-ur10? (and univ-match? (< d 10.0))] ; physics: <10.0t mid/late universal mineral-line raid trigger
+                           [add-r13? (or (and narrow-match? (<= d exit-r))
+                                         (and univ-match? (<= d 13.0)))]) ; physics: >13.0t universal raid exit hysteresis
+                      (values (if add-r9? (cons e r9) r9)
+                              (if add-ur10? (cons e ur10) ur10)
+                              (if add-r13? (cons e r13) r13)))
+                    (values r9 ur10 r13))])))
+         (define raiders-enter-now
+           (if (pair? raiders-9.5) raiders-9.5 univ-raiders-10))
+         (hash-set! base-meta-ht tid (vector thx thy mcx mcy local-ws raiders-enter-now raiders-13.0))
          (cond
            [nuke-near-th?
             (when prev-st (release-raid-base-workers! tid))]
@@ -14154,7 +14331,8 @@
                (if (>= (- frame clr-since) 48) ; governor-param: 48f (~2.1s) raider-clear >13.0t resume hysteresis
                    (release-raid-base-workers! tid)
                    (hash-set! raid-evac-state-ht tid (vector (vector-ref prev-st 0) clr-since (vector-ref prev-st 2) (vector-ref prev-st 3))))])]
-           [(and (pair? raiders-9.5) (>= (length local-ws) 4)) ; pro-data: >=4 mineral-line workers for batched evac cohort
+           [(and (or (pair? raiders-9.5) (pair? univ-raiders-10))
+                 (>= (length local-ws) 4)) ; pro-data: >=4 mineral-line workers for batched evac cohort
             (define air-rs
               (filter (lambda (e)
                         (define es (fast-canonical-unit-sym (unit-type-sym e)))
@@ -14182,32 +14360,58 @@
                        (memq (fast-canonical-unit-sym (unit-type-sym e))
                              '(dark-templar lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))
                      gnd-rs))
-            (define local-aa-def-val 0.0) ; physics: 0.0 initial AA defense
-            (define local-gnd-def-val 0.0) ; physics: 0.0 initial ground defense
+            (define local-aa-def-val 0.0) ; physics: 0.0 initial 12t AA defense
+            (define local-gnd-def-val 0.0) ; physics: 0.0 initial 12t ground defense
+            (define local-aa-def-val-14t 0.0) ; physics: 0.0 initial 14t AA defense
+            (define local-gnd-def-val-14t 0.0) ; physics: 0.0 initial 14t ground defense
+            (define local-any-def-val-14t 0.0) ; physics: 0.0 initial 14t combined defense (no double-count)
             (define local-detector? #f)
             (for ([ab (in-list non-tumor-ally-bldgs)] #:when (hash? ab))
               (when (>= (exact->inexact (hash-ref ab 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
                 (define ax (exact->inexact (hash-ref ab 'x -9999.0)))
                 (define ay (exact->inexact (hash-ref ab 'y -9999.0)))
-                (when (or (<= (fast-dist2d ax ay mcx mcy) 12.0) (<= (fast-dist2d ax ay thx thy) 12.0)) ; physics: <=12.0t local static cover
+                (define dab (min (fast-dist2d ax ay mcx mcy) (fast-dist2d ax ay thx thy)))
+                (when (<= dab 14.0) ; physics: <=14.0t local allied static defense value
                   (define asym (fast-canonical-structure-sym (unit-type-sym ab)))
+                  (define in-12t? (<= dab 12.0)) ; physics: <=12.0t narrow static cover
                   (when (memq asym '(missile-turret spore-crawler photon-cannon))
-                    (set! local-aa-def-val (+ local-aa-def-val 400.0)) ; physics: 1 static AA turret holds 1 non-damaging fly-by raider
-                    (set! local-detector? #t))
+                    (set! local-aa-def-val-14t (+ local-aa-def-val-14t 400.0)) ; physics: static AA cover
+                    (when in-12t?
+                      (set! local-aa-def-val (+ local-aa-def-val 400.0)) ; physics: 1 static AA turret holds 1 non-damaging fly-by raider
+                      (set! local-detector? #t)))
                   (cond
-                    [(eq? asym 'planetary-fortress) (set! local-gnd-def-val (+ local-gnd-def-val 500.0))] ; physics: PF ground cover (0 AA!)
-                    [(memq asym '(bunker photon-cannon)) (set! local-gnd-def-val (+ local-gnd-def-val 250.0))] ; physics: ground static defense
-                    [(eq? asym 'spine-crawler) (set! local-gnd-def-val (+ local-gnd-def-val 200.0))])))) ; physics: Spine Crawler ground cover
+                    [(eq? asym 'planetary-fortress)
+                     (set! local-gnd-def-val-14t (+ local-gnd-def-val-14t 500.0)) ; physics: PF ground cover (0 AA!)
+                     (set! local-any-def-val-14t (+ local-any-def-val-14t 500.0))
+                     (when in-12t? (set! local-gnd-def-val (+ local-gnd-def-val 500.0)))]
+                    [(memq asym '(bunker photon-cannon))
+                     (set! local-gnd-def-val-14t (+ local-gnd-def-val-14t 250.0)) ; physics: ground static defense
+                     (set! local-any-def-val-14t (+ local-any-def-val-14t (if (eq? asym 'photon-cannon) 400.0 250.0)))
+                     (when in-12t? (set! local-gnd-def-val (+ local-gnd-def-val 250.0)))]
+                    [(eq? asym 'spine-crawler)
+                     (set! local-gnd-def-val-14t (+ local-gnd-def-val-14t 200.0)) ; physics: Spine Crawler ground cover
+                     (set! local-any-def-val-14t (+ local-any-def-val-14t 200.0))
+                     (when in-12t? (set! local-gnd-def-val (+ local-gnd-def-val 200.0)))]
+                    [(memq asym '(missile-turret spore-crawler))
+                     (set! local-any-def-val-14t (+ local-any-def-val-14t 400.0))]))))
             (for ([au (in-list ally-units)] #:when (and (hash? au) (combat-unit-record? au #f)))
               (define ax (exact->inexact (hash-ref au 'x -9999.0)))
               (define ay (exact->inexact (hash-ref au 'y -9999.0)))
-              (when (or (<= (fast-dist2d ax ay mcx mcy) 12.0) (<= (fast-dist2d ax ay thx thy) 12.0)) ; physics: <=12.0t local army cover
+              (define dau (min (fast-dist2d ax ay mcx mcy) (fast-dist2d ax ay thx thy)))
+              (when (<= dau 14.0) ; physics: <=14.0t local allied army defense value
                 (define asym (fast-canonical-unit-sym (unit-type-sym au)))
                 (define aval (raid-unit-val asym))
-                (set! local-gnd-def-val (+ local-gnd-def-val aval))
+                (define in-12t? (<= dau 12.0)) ; physics: <=12.0t narrow army cover
+                (set! local-any-def-val-14t (+ local-any-def-val-14t aval))
+                (unless (ally-air-only-combat-sym? asym)
+                  (set! local-gnd-def-val-14t (+ local-gnd-def-val-14t aval)))
+                (when in-12t?
+                  (set! local-gnd-def-val (+ local-gnd-def-val aval)))
                 (when (ally-aa-combat-sym? asym)
-                  (set! local-aa-def-val (+ local-aa-def-val aval)))
-                (when (memq asym '(raven observer overseer))
+                  (set! local-aa-def-val-14t (+ local-aa-def-val-14t aval))
+                  (when in-12t?
+                    (set! local-aa-def-val (+ local-aa-def-val aval))))
+                (when (and in-12t? (memq asym '(raven observer overseer)))
                   (set! local-detector? #t))))
             (define air-enter?
               (and (pair? air-rs)
@@ -14221,29 +14425,35 @@
                        (and adept-shade-window? (> shade-r-val 0.0) (< local-gnd-def-val (* 2.5 shade-r-val))) ; pro-data: pull workers before Shade completes unless >=2.5x local defense
                        (and adept-shade-window? (> adept-r-val 0.0) (< local-gnd-def-val (* 1.5 adept-r-val))) ; pro-data: 2-shot worker threat pulls unless >=1.5x local defense
                        (> gnd-r-val (* 0.85 local-gnd-def-val))))) ; governor-param: >0.85x ground defense parity triggers evac
-            (when (or air-enter? gnd-enter?)
+            (define midlate-univ-enter?
+              (and midlate-univ-evac-window?
+                   (pair? univ-raiders-10)
+                   (pair? (safer-adj-ths-for tid thx thy)) ; physics: require >=1 safer allied base to evacuate to
+                   (let-values ([(u-sup u-air-val u-gnd-val)
+                                 (for/fold ([sup 0.0] [av 0.0] [gv 0.0]) ([e (in-list univ-raiders-10)])
+                                   (define es (fast-canonical-unit-sym (unit-type-sym e)))
+                                   (define ev (raid-unit-val es))
+                                   (define efly? (or (eq? (hash-ref e 'flying? #f) #t)
+                                                     (fast-unit-is-flying-sym? es)))
+                                   (values (+ sup (univ-raider-supply es))
+                                           (if efly? (+ av ev) av)
+                                           (if efly? gv (+ gv ev))))])
+                     (define u-tot-val (+ u-air-val u-gnd-val))
+                     (and (>= u-sup 3.0) ; pro-data: >=3.0 supply mid/late hostile raid enters <10.0t
+                          (> u-tot-val 0.0)
+                          (cond
+                            [(= u-gnd-val 0.0) (< local-aa-def-val-14t u-air-val)] ; physics: pure air raid vs <1.0x 14t AA defense
+                            [(= u-air-val 0.0) (< local-gnd-def-val-14t u-gnd-val)] ; physics: pure ground raid vs <1.0x 14t ground defense
+                            [else (or (< local-any-def-val-14t u-tot-val) ; physics: mixed raid vs <1.0x 14t combined defense
+                                      (< local-gnd-def-val-14t u-gnd-val)
+                                      (< local-aa-def-val-14t u-air-val))])))))
+            (when (or air-enter? gnd-enter? midlate-univ-enter?)
               (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])))
      ;; Dispatch batched box-select MOVE (16) for each actively evacuated mineral line
      (define vp-fix-raid? (fp2:attention-feedback-fixation-ready? fb-pre))
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy)
        ;; 1. Safest adjacent allied ready grounded TownHall (not raided, 0 enemy combat/shade <=14.0t)
-       (define safe-adj-ths
-         (filter (lambda (oth)
-                   (define otid (hash-ref oth 'id 0))
-                   (define ox (exact->inexact (hash-ref oth 'x base-x)))
-                   (define oy (exact->inexact (hash-ref oth 'y base-y)))
-                   (and (not (= otid tid))
-                        (not (hash-has-key? raid-evac-state-ht otid))
-                        (> (fast-dist2d ox oy thx thy) 10.0) ; physics: >10.0t distinct adjacent base
-                        (not (ormap (lambda (e)
-                                      (and (hash? e)
-                                           (or (combat-unit-record? e #f) (adept-shade-rec? e))
-                                           (<= (fast-dist2d ox oy
-                                                            (exact->inexact (hash-ref e 'x 9999.0))
-                                                            (exact->inexact (hash-ref e 'y 9999.0)))
-                                               14.0))) ; physics: <=14.0t safe base threat exclusion
-                                    enemy-units))))
-                 ready-gnd-ths))
+       (define safe-adj-ths (safer-adj-ths-for tid thx thy))
        (cond
          [(pair? safe-adj-ths)
           (define best-th
@@ -17484,6 +17694,7 @@
         (define ihtag (vector-ref ivec 1)) ; governor-param: Hatchery tag slot
         (define istacked? (vector-ref ivec 2)) ; governor-param: stacked inject flag slot
         (define iqen (vector-ref ivec 3)) ; governor-param: Queen pre-cast energy slot
+        (define ittl (if (> (vector-length ivec) 4) (vector-ref ivec 4) 48)) ; physics: travel-scaled walk dedup TTL
         (when (fp2:emitted-cmd-sig-present? emitted-sigs iqtag 251) ; physics: 251 = EFFECT_INJECTLARVA
           (define exp-f (+ frame 650)) ; physics: 650f (29.0s) LotV Spawn Larva duration
           (define prev-exps (hash-ref inj-q-ht-post ihtag '()))
@@ -17494,8 +17705,8 @@
                   (if (> (length xs) 2) (take xs 2) xs)))) ; sc2-constant: <=2 stacked injects tracked
           (hash-set! inj-q-ht-post ihtag next-exps)
           (unless istacked?
-            (hash-set! inj-inflight-ht-post ihtag frame)
-            (hash-set! q-inj-inflight-ht-post iqtag frame))
+            (hash-set! inj-inflight-ht-post ihtag (vector frame (+ frame ittl) iqtag)))
+          (hash-set! q-inj-inflight-ht-post iqtag (vector frame (+ frame ittl) ihtag))
           (cond
             [istacked?
              (hash-remove! q-stack-ht-post iqtag)]

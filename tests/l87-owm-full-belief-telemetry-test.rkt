@@ -29,6 +29,10 @@
 (require racket/list
          racket/string
          "../lib/opponent-world-model.rkt"
+         (only-in "../lib/neural/owm-state-net.rkt"
+                  owm-state-prediction?
+                  owm-state-prediction-bases
+                  owm-state-prediction-workers)
          "../lib/sc2-logging.rkt"
          (only-in "../lib/mirror-mind-predictor.rkt"
                   make-mirror-mind-state
@@ -770,6 +774,98 @@
   (check-true "l87c-confirmed-ling-bane-synergy-fires-ling-speed"
               (and (member 'zergling-movementspeed u-lb) #t)
               (format "u-lb=~s" u-lb)))
+
+;; =============================================================================
+;; Group 8: Wave 55 W55-P1-5 -- OWM Negative-Scout Base & Worker Anchoring
+;; =============================================================================
+(printf "\n=== Group 8: Wave 55 W55-P1-5 Negative-Scout Base & Worker Anchoring ===\n")
+
+(let* ([mk-macro-obs
+        (lambda (f erace ally-units enemy-bldgs enemy-units)
+          (hash-set* (mk-obs f erace ally-units enemy-bldgs enemy-units)
+                     'our-race 'Protoss
+                     'our-workers 44
+                     'our-bases 2
+                     'our-army-val 1200))]
+       [main-cc (list (hasheq 'id 5501 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'build-progress 1.0)
+                      (hasheq 'id 5502 'type 'refinery        'x 165.0 'y 155.0 'hp 500  'build-progress 1.0))]
+       [two-ccs (append main-cc
+                        (list (hasheq 'id 5503 'type 'command-center 'x 142.0 'y 150.0 'hp 1500 'build-progress 1.0)
+                              (hasheq 'id 5504 'type 'refinery       'x 147.0 'y 148.0 'hp 500  'build-progress 1.0)))]
+       [three-ccs (append two-ccs
+                          (list (hasheq 'id 5505 'type 'command-center 'x 125.0 'y 155.0 'hp 1500 'build-progress 1.0)))]
+       [scout-home (list (hasheq 'id 5510 'type 'stalker 'x 40.0 'y 40.0))]
+       [scout-nat  (list (hasheq 'id 5511 'type 'observer 'x 142.0 'y 150.0 'flying? #t))]
+       [scout-3rd  (list (hasheq 'id 5512 'type 'observer 'x 125.0 'y 155.0 'flying? #t))]
+       [mid-army   (append (for/list ([i (in-range 10)])
+                             (hasheq 'id (+ 5520 i) 'type 'marine 'x 135.0 'y 145.0 'hp 45 'max-hp 45))
+                           (for/list ([i (in-range 3)])
+                             (hasheq 'id (+ 5540 i) 'type 'siege-tank 'x 136.0 'y 146.0 'hp 175 'max-hp 175)))]
+       ;; (8a) Unscouted Natural vs directly observed EMPTY Natural at 5:00 (6720f) & 80s later (8512f <= 90s fresh)
+       [owm-unsc (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-unsc (mk-macro-obs 6720 'Terran scout-home main-cc '()))]
+       [snap-unsc (owm-belief-telemetry-snapshot owm-unsc #f 6720)]
+       [owm-emp-nat (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-emp-nat (mk-macro-obs 6720 'Terran scout-nat main-cc '()))]
+       [snap-emp-nat (owm-belief-telemetry-snapshot owm-emp-nat #f 6720)]
+       [pred-emp-nat (owm-learned-state-prediction owm-emp-nat)]
+       ;; 80s later (8512f = 6720 + 1792 <= 2016f = 90s freshness window), scout moved away
+       [_ (step-opponent-world-model! owm-emp-nat (mk-macro-obs 8512 'Terran scout-home main-cc '()))]
+       [snap-emp-nat-80s (owm-belief-telemetry-snapshot owm-emp-nat #f 8512)]
+       ;; (8b) Confirmed 2-base enemy with directly observed EMPTY 3rd at 7:30 (10080f)
+       [owm-emp-3rd (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-emp-3rd (mk-macro-obs 4480 'Terran scout-home two-ccs '()))]
+       [_ (step-opponent-world-model! owm-emp-3rd (mk-macro-obs 10080 'Terran scout-3rd two-ccs mid-army))]
+       [snap-emp-3rd (owm-belief-telemetry-snapshot owm-emp-3rd #f 10080)]
+       [pred-emp-3rd (owm-learned-state-prediction owm-emp-3rd)]
+       ;; (8c) Standard 3-base macro opponent at 7:30 (10080f) -> bases/workers/army completely intact!
+       [owm-3b (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-3b (mk-macro-obs 4480 'Terran scout-home two-ccs '()))]
+       [_ (step-opponent-world-model! owm-3b (mk-macro-obs 8064 'Terran scout-home three-ccs '()))]
+       [sum-3b (step-opponent-world-model! owm-3b (mk-macro-obs 10080 'Terran scout-home three-ccs mid-army))]
+       [snap-3b (owm-belief-telemetry-snapshot owm-3b #f 10080)])
+  (check-true "w55-p1-5-empty-nat-5m-anchors-bases-and-workers-below-unscouted"
+              (and (= (hash-ref snap-emp-nat 'estimated-bases) 1)
+                   (>= (hash-ref snap-unsc 'estimated-bases) 2)
+                   (<= (hash-ref snap-emp-nat 'est-workers) 22)
+                   (< (hash-ref snap-emp-nat 'est-workers) (hash-ref snap-unsc 'est-workers)))
+              (format "empty-nat=(b=~a w=~a) unscouted=(b=~a w=~a)"
+                      (hash-ref snap-emp-nat 'estimated-bases)
+                      (hash-ref snap-emp-nat 'est-workers)
+                      (hash-ref snap-unsc 'estimated-bases)
+                      (hash-ref snap-unsc 'est-workers)))
+  (check-true "w55-p1-5-empty-nat-5m-clamps-neural-bases-and-workers"
+              (and (owm-state-prediction? pred-emp-nat)
+                   (<= (owm-state-prediction-bases pred-emp-nat) 1.05)
+                   (<= (owm-state-prediction-workers pred-emp-nat) 22.5))
+              (format "pred-b=~a pred-w=~a"
+                      (and (owm-state-prediction? pred-emp-nat) (owm-state-prediction-bases pred-emp-nat))
+                      (and (owm-state-prediction? pred-emp-nat) (owm-state-prediction-workers pred-emp-nat))))
+  (check-true "w55-p1-5-empty-nat-stays-anchored-within-90s-freshness"
+              (and (= (hash-ref snap-emp-nat-80s 'estimated-bases) 1)
+                   (<= (hash-ref snap-emp-nat-80s 'est-workers) 22))
+              (format "80s-later=(b=~a w=~a)"
+                      (hash-ref snap-emp-nat-80s 'estimated-bases)
+                      (hash-ref snap-emp-nat-80s 'est-workers)))
+  (check-true "w55-p1-5-empty-3rd-7m30-anchors-2base-and-workers"
+              (and (= (hash-ref snap-emp-3rd 'estimated-bases) 2)
+                   (<= (hash-ref snap-emp-3rd 'est-workers) 44)
+                   (owm-state-prediction? pred-emp-3rd)
+                   (<= (owm-state-prediction-bases pred-emp-3rd) 2.05)
+                   (<= (owm-state-prediction-workers pred-emp-3rd) 44.5))
+              (format "empty-3rd=(b=~a w=~a pred-b=~a pred-w=~a)"
+                      (hash-ref snap-emp-3rd 'estimated-bases)
+                      (hash-ref snap-emp-3rd 'est-workers)
+                      (and (owm-state-prediction? pred-emp-3rd) (owm-state-prediction-bases pred-emp-3rd))
+                      (and (owm-state-prediction? pred-emp-3rd) (owm-state-prediction-workers pred-emp-3rd))))
+  (check-true "w55-p1-5-3base-macro-army-and-econ-beliefs-intact"
+              (and (>= (hash-ref snap-3b 'estimated-bases) 3)
+                   (>= (hash-ref snap-3b 'est-workers) 45)
+                   (>= (opponent-world-summary-believed-total-army-value sum-3b) 1500))
+              (format "3b=(b=~a w=~a arm=~a)"
+                      (hash-ref snap-3b 'estimated-bases)
+                      (hash-ref snap-3b 'est-workers)
+                      (opponent-world-summary-believed-total-army-value sum-3b))))
 
 (printf "\n=== Results: ~a/~a passed (~a failed) ===\n"
         pass-count (+ pass-count fail-count) fail-count)

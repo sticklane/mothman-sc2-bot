@@ -8253,6 +8253,218 @@
                      (resource-ledger-reservations ldg-p-4m20-29w-100m))
               "w54-l3-3b: Protoss at 4:20 with 1 ready + 1 constructing Nexus, 29 Probes, & 100M reserves Forge at T1-core"))
 
+;; =============================================================================
+;; Wave 55 Lane 2: W55-P1-4A (vc Protoss/Zerg <= 2:30 Zero-Damage Stabilized Bailout)
+;;                 & W55-P1-4B (Terran / All-Race Fast 4th/5th Expansion Parity Past 8:00)
+;; =============================================================================
+(printf "[W55-L2] Verifying Wave 55 Lane 2 vc P/Z 2:30 Zero-Damage Bailout & >= 8:00 4th/5th Expansion Parity...\n")
+(let ()
+  ;; (1a) W55-P1-4A Protoss: vc Proxy 4-Gate at 2:35 (f=3472) with 0 damage against confirmed walled
+  ;;      2-base Terran (2 CCs + Bunker + Marines) graduates cleanly to :follow-up macro!
+  (define pb-p4g (lookup-playbook-by-id 'pvt-proxy-4gate-zealot-stalker))
+  (define fp-p4g-walled
+    (build-frame-perception
+     3472
+     (list (mk-fp-unit 5501 'zealot 128.0 140.0) (mk-fp-unit 5502 'zealot 129.0 140.0)
+           (mk-fp-unit 5503 'zealot 130.0 140.0) (mk-fp-unit 5504 'stalker 131.0 140.0))
+     (list (mk-fp-unit 5511 'nexus 32.0 32.0)
+           (mk-fp-unit 5512 'gateway 96.0 96.0)
+           (mk-fp-unit 5513 'gateway 99.0 96.0)
+           (mk-fp-unit 5514 'cybernetics-core 36.0 36.0))
+     (list (mk-fp-unit 5581 'marine 136.0 146.0) (mk-fp-unit 5582 'marine 137.0 146.0)
+           (mk-fp-unit 5583 'marine 138.0 146.0) (mk-fp-unit 5584 'marine 139.0 146.0))
+     (list (mk-fp-unit 5591 'orbital-command 160.0 160.0)
+           (mk-fp-unit 5592 'command-center 142.0 150.0)
+           (mk-fp-unit 5593 'bunker 138.0 148.0)
+           (mk-fp-unit 5594 'barracks 150.0 152.0))
+     #:race 'Protoss #:minerals 420 #:vespene 50 #:supply-used 28 #:supply-cap 39))
+  (define owm-t-walled-2b
+    (mk-owm-summary #:frame 3472 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:est-workers 26 #:workers-killed 0 #:prod-cnt 1
+                    #:believed-army-sup 8 #:believed-army-val 450
+                    #:known-units (hasheq 'marine 4)
+                    #:known-bldgs (hasheq 'orbital-command 1 'command-center 1 'bunker 1 'barracks 1)))
+  (define st-p4g (make-macro-engine-state))
+  (define inp-p4g-bail
+    (mk-step-input #:frame 3472 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 420 #:gas 50 #:supply-used 28 #:supply-cap 39
+                   #:mineral-harvesters 18 #:gas-harvesters 0
+                   #:ready-bldgs (hasheq 'nexus 1 'pylon 4 'gateway 4 'cybernetics-core 1)
+                   #:open-slots (hasheq 'worker 18 'townhall-any 1 'gateway 2)
+                   #:units (hasheq 'probe 18 'zealot 3 'stalker 1)
+                   #:perception fp-p4g-walled
+                   #:owm owm-t-walled-2b
+                   #:override-playbook pb-p4g))
+  (define out-p4g-bail (step-macro-engine! st-p4g inp-p4g-bail))
+  (check-true (and (eq? (macro-engine-state-bo-branched-reason st-p4g) 'cheese-deflected-followup)
+                   (not (eq? (macro-step-output-posture out-p4g-bail) 'cheese-commit))
+                   (>= (macro-step-output-target-bases out-p4g-bail) 2))
+              (format "w55-l2-1a: vc Protoss at 2:35 with 0 damage vs walled 2-base defender graduates cleanly to macro (posture=~a B*=~a reason=~a)"
+                      (macro-step-output-posture out-p4g-bail)
+                      (macro-step-output-target-bases out-p4g-bail)
+                      (macro-engine-state-bo-branched-reason st-p4g)))
+
+  ;; (1b) W55-P1-4A Zerg: vc 12-Pool at 2:35 (f=3472) with 0 damage against confirmed walled
+  ;;      2-base Protoss (2 Nexuses + Shield Battery + Wall + defenders) graduates cleanly to macro!
+  (define pb-12p (lookup-playbook-by-id 'zvp-12pool-ling-flood))
+  (define fp-12p-walled
+    (build-frame-perception
+     3472
+     (for/list ([i (in-range 10)]) (mk-fp-unit (+ 5600 i) 'zergling (+ 130.0 (* 0.4 i)) 142.0))
+     (list (mk-fp-unit 5620 'hatchery 32.0 32.0)
+           (mk-fp-unit 5621 'spawning-pool 36.0 34.0))
+     (list (mk-fp-unit 5681 'zealot 138.0 148.0) (mk-fp-unit 5682 'zealot 139.0 148.0)
+           (mk-fp-unit 5683 'adept 140.0 148.0))
+     (list (mk-fp-unit 5691 'nexus 160.0 160.0)
+           (mk-fp-unit 5692 'nexus 142.0 150.0)
+           (mk-fp-unit 5693 'gateway 139.0 147.0)
+           (mk-fp-unit 5694 'cybernetics-core 141.0 147.0)
+           (mk-fp-unit 5695 'shield-battery 140.0 149.0))
+     #:race 'Zerg #:minerals 300 #:vespene 40 #:supply-used 22 #:supply-cap 28))
+  (define owm-p-walled-2b
+    (mk-owm-summary #:frame 3472 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:est-workers 28 #:workers-killed 0 #:prod-cnt 1
+                    #:believed-army-sup 6 #:believed-army-val 325
+                    #:known-units (hasheq 'zealot 2 'adept 1)
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 1 'cybernetics-core 1 'shield-battery 1)))
+  (define st-12p-bail (make-macro-engine-state))
+  (define inp-12p-bail
+    (mk-step-input #:frame 3472 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 300 #:gas 40 #:supply-used 22 #:supply-cap 28 #:larva-count 3
+                   #:mineral-harvesters 14 #:gas-harvesters 0
+                   #:ready-bldgs (hasheq 'hatchery 1 'spawning-pool 1)
+                   #:open-slots (hasheq 'larva 3 'townhall-any 1 'worker 14)
+                   #:units (hasheq 'drone 14 'zergling 10 'overlord 2)
+                   #:perception fp-12p-walled
+                   #:owm owm-p-walled-2b
+                   #:override-playbook pb-12p))
+  (define out-12p-bail (step-macro-engine! st-12p-bail inp-12p-bail))
+  (check-true (and (eq? (macro-engine-state-bo-branched-reason st-12p-bail) 'cheese-deflected-followup)
+                   (not (eq? (macro-step-output-posture out-12p-bail) 'cheese-commit)))
+              (format "w55-l2-1b: vc Zerg at 2:35 with 0 damage vs walled 2-base Protoss graduates cleanly to macro (posture=~a reason=~a)"
+                      (macro-step-output-posture out-12p-bail)
+                      (macro-engine-state-bo-branched-reason st-12p-bail)))
+
+  ;; (1c) Converse: active damaging cheese (workers-killed = 3 -> destroyed-enemy-val > 0) stays committed!
+  (define owm-p-damaged
+    (mk-owm-summary #:frame 3472 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:est-workers 22 #:workers-killed 3 #:prod-cnt 1
+                    #:believed-army-sup 4 #:believed-army-val 225
+                    #:known-units (hasheq 'zealot 2)
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 1 'cybernetics-core 1 'shield-battery 1)))
+  (define st-12p-dmg (make-macro-engine-state))
+  (define out-12p-dmg
+    (step-macro-engine! st-12p-dmg
+                        (struct-copy macro-step-input inp-12p-bail [owm owm-p-damaged])))
+  (check-equal? (macro-step-output-posture out-12p-dmg) 'cheese-commit
+                "w55-l2-1c: Active damaging vc Zerg cheese at 2:35 (3 Probes killed) stays in cheese-commit")
+
+  ;; (1d) Converse: W48-OPEN-1 pre-signature proxy grace preserved while proxy Robo builds 1st Immortal!
+  (define pb-probo (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
+  (define st-probo (make-macro-engine-state))
+  (define inp-probo-pre
+    (mk-step-input #:frame 3696 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 260 #:gas 110 #:supply-used 28 #:supply-cap 39
+                   #:mineral-harvesters 16 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 1 'pylon 4 'assimilator 2 'gateway 2
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 2 'robotics-facility 1)
+                   #:units (hasheq 'probe 22 'stalker 2) ; 0 Immortals yet -> sig-unit-ready? = #f!
+                   #:perception fp-p4g-walled
+                   #:owm owm-p-walled-2b
+                   #:override-playbook pb-probo))
+  (define out-probo-pre (step-macro-engine! st-probo inp-probo-pre))
+  (check-equal? (macro-step-output-posture out-probo-pre) 'cheese-commit
+                "w55-l2-1d: Proxy Robo before 1st signature Immortal preserves W48-OPEN-1 grace at 2:45")
+
+  ;; (2a) W55-P1-4B (#5185274): Unbreached Terran at 9:00 (f=12096) on 3 bases with healthy >= 38 sup
+  ;;      standing army facing OWM 5 enemy bases raises B* >= 5 and commits funded 4th CC cleanly!
+  (define fp-t-9m-unbreached
+    (build-frame-perception
+     12096
+     (append (for/list ([i (in-range 18)]) (mk-fp-unit (+ 5700 i) 'marine (+ 62.0 (* 0.3 i)) 34.0))
+             (for/list ([i (in-range 6)])  (mk-fp-unit (+ 5730 i) 'marauder (+ 62.0 (* 0.4 i)) 36.0))
+             (for/list ([i (in-range 4)])  (mk-fp-unit (+ 5740 i) 'siege-tank (+ 60.0 (* 0.8 i)) 32.0))
+             (for/list ([i (in-range 2)])  (mk-fp-unit (+ 5750 i) 'medivac (+ 61.0 (* 1.0 i)) 35.0)))
+     (list (mk-fp-unit 5760 'orbital-command 32.0 32.0)
+           (mk-fp-unit 5761 'orbital-command 52.0 32.0)
+           (mk-fp-unit 5762 'orbital-command 72.0 32.0)
+           (mk-fp-unit 5763 'barracks 42.0 36.0)
+           (mk-fp-unit 5764 'barracks 45.0 36.0)
+           (mk-fp-unit 5765 'barracks 48.0 36.0)
+           (mk-fp-unit 5766 'factory 42.0 40.0)
+           (mk-fp-unit 5767 'starport 46.0 40.0))
+     (list (mk-fp-unit 5790 'siege-tank 140.0 144.0) ; distant enemy across map
+           (mk-fp-unit 5791 'viking-fighter 142.0 144.0))
+     '()
+     #:race 'Terran #:minerals 460 #:vespene 220 #:supply-used 108 #:supply-cap 134))
+  (define owm-slowpoke-5b
+    (mk-owm-summary #:frame 12096 #:enemy-race 'Terran #:confirmed-bases 5 #:happy-bases 5
+                    #:est-workers 78 #:believed-army-sup 68 #:believed-army-val 5100
+                    #:imminent-sup 18
+                    #:known-units (hasheq 'siege-tank 6 'viking-fighter 8 'cyclone 4)
+                    #:known-bldgs (hasheq 'orbital-command 3 'planetary-fortress 2 'factory 3 'starport 2)))
+  (define inp-t-9m-3v5
+    (mk-step-input #:frame 12096 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 460 #:gas 220 #:supply-used 108 #:supply-cap 134
+                   #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'refinery 5
+                                         'barracks 3 'barracks-reactor 2 'barracks-techlab 1
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 2 'armory 1)
+                   #:open-slots (hasheq 'worker 44 'townhall-any 3 'barracks-reactor 1 'factory-techlab 0)
+                   #:units (hasheq 'scv 58 'marine 18 'marauder 6 'siege-tank 4 'medivac 2) ; 46 sup army >= 38!
+                   #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1)
+                   #:perception fp-t-9m-unbreached
+                   #:owm owm-slowpoke-5b))
+  (define ldg-t-9m-3v5 (make-resource-ledger inp-t-9m-3v5))
+  (define plan-t-9m-3v5
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-t-9m-3v5 inp-t-9m-3v5 #f))
+  (check-true (>= (worker-expand-plan-target-bases plan-t-9m-3v5) 5)
+              (format "w55-l2-2a: Unbreached 9:00 Terran on 3b facing OWM 5b raises B* >= 5 (got ~a)"
+                      (worker-expand-plan-target-bases plan-t-9m-3v5)))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'command-center)
+                                      (eq? (ledger-request-action-kind r) 'expand)))
+                     (ledger-committed-requests ldg-t-9m-3v5))
+              "w55-l2-2b: Unbreached 9:00 Terran with 460M commits funded 4th CC toward 5-base parity")
+
+  ;; (2b) Mineral-patch depletion (< 60% remaining mineral slots/base) at 9:00 also raises B* >= 4!
+  (define inp-t-9m-depl
+    (struct-copy macro-step-input inp-t-9m-3v5
+                 [owm (mk-owm-summary #:frame 12096 #:enemy-race 'Terran #:confirmed-bases 3 #:happy-bases 3
+                                      #:est-workers 56 #:believed-army-sup 60 #:believed-army-val 4500)]
+                 [anchors-xy (hasheq 'optimal-mineral-slots 24)])) ; 24 / 48 = 50% < 60% saturation!
+  (define ldg-t-9m-depl (make-resource-ledger inp-t-9m-depl))
+  (define plan-t-9m-depl
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-t-9m-depl inp-t-9m-depl #f))
+  (check-true (>= (worker-expand-plan-target-bases plan-t-9m-depl) 4)
+              (format "w55-l2-2c: Unbreached 9:00 Terran with < 60%% remaining mineral slots/base raises B* >= 4 (got ~a)"
+                      (worker-expand-plan-target-bases plan-t-9m-depl)))
+
+  ;; (2c) Converse safety check: breached home (enemy combat inside 24t of bases) holds parity expansion!
+  (define fp-t-9m-breached
+    (build-frame-perception
+     12096
+     (append (for/list ([i (in-range 18)]) (mk-fp-unit (+ 5800 i) 'marine (+ 62.0 (* 0.3 i)) 34.0))
+             (for/list ([i (in-range 6)])  (mk-fp-unit (+ 5830 i) 'marauder (+ 62.0 (* 0.4 i)) 36.0))
+             (for/list ([i (in-range 4)])  (mk-fp-unit (+ 5840 i) 'siege-tank (+ 60.0 (* 0.8 i)) 32.0)))
+     (list (mk-fp-unit 5860 'orbital-command 32.0 32.0)
+           (mk-fp-unit 5861 'orbital-command 52.0 32.0)
+           (mk-fp-unit 5862 'orbital-command 72.0 32.0))
+     (append (for/list ([i (in-range 8)]) (mk-fp-unit (+ 5880 i) 'marauder (+ 54.0 (* 0.4 i)) 34.0))
+             (for/list ([i (in-range 3)]) (mk-fp-unit (+ 5890 i) 'siege-tank-sieged (+ 56.0 (* 0.6 i)) 35.0)))
+     '()
+     #:race 'Terran #:minerals 460 #:vespene 220 #:supply-used 104 #:supply-cap 134))
+  (define inp-t-9m-breached
+    (struct-copy macro-step-input inp-t-9m-3v5 [perception fp-t-9m-breached]))
+  (define ldg-t-9m-breached (make-resource-ledger inp-t-9m-breached))
+  (define _plan-t-9m-breached
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-t-9m-breached inp-t-9m-breached #f))
+  (check-false (ormap (lambda (r) (and (eq? (ledger-request-id r) 'command-center)
+                                       (eq? (ledger-request-action-kind r) 'expand)))
+                      (ledger-committed-requests ldg-t-9m-breached))
+               "w55-l2-2d: Breached 9:00 Terran does NOT greedily commit 4th CC while defending active base breach"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

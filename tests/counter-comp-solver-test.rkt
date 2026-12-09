@@ -4632,7 +4632,334 @@
               "w54-p1-5d: ZvZ vs >= 4 confirmed Mutalisks fast-tracks Spore Crawler for uncovered saturated mineral lines")
   (check-true (or (orders-have-sym? ords-w54-zvz 'hydralisk)
                   (orders-have-sym? ords-w54-zvz 'corruptor))
-              "w54-p1-5e: ZvZ vs >= 4 confirmed Mutalisks with ready HydraDen+Spire fast-tracks Hydralisk/Corruptor"))
+              "w54-p1-5e: ZvZ vs >= 4 confirmed Mutalisks with ready HydraDen+Spire fast-tracks Hydralisk/Corruptor")
+
+  ;; ============================================================================
+  ;; Wave-55 Regression Suite (W55-P0-1A, W55-P0-1B, W55-P0-1C, W55-P1-4)
+  ;; ============================================================================
+
+  ;; (w55-p0-1a) Break Templar Archive -> Psi Storm 5-minute circular deadlock (#5185902/#5186458)
+  (define ed-w55-pvt-bio
+    (hasheq 'marine 24.0 'marauder 12.0 'medivac 4.0))
+  (define p-w55-ta-rdy
+    (hasheq 'nexus 4 'pylon 14 'gateway 7 'warp-gate 7 'cybernetics-core 1
+            'twilight-council 1 'templar-archive 1 'robotics-facility 1 'robotics-bay 1
+            'stargate 1 'forge 1 'assimilator 6))
+  (define inp-w55-storm-0ht
+    (mk-step-input #:frame 11200 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 260 #:gas 240 #:supply-used 112 #:supply-cap 156
+                   #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs p-w55-ta-rdy
+                   #:open-slots (hasheq 'warp-gate 6 'robotics-facility 1 'stargate 1 'templar-archive 1 'twilight-council 1 'forge 1 'worker 58)
+                   #:units (hasheq 'probe 58 'zealot 12 'stalker 8 'colossus 1 'observer 1) ; 0 HTs, 0 Archons!
+                   #:researched-upgrades '(warp-gate-research charge protoss-ground-weapons-1)
+                   #:owm (mk-owm-summary #:frame 11200 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 56 #:believed-army-val 3500
+                                         #:known-units (hasheq 'marine 24 'marauder 12 'medivac 4))))
+  (define upg-sc-w55-storm
+    (score-candidate-upgrades inp-w55-storm-0ht (hasheq 'zealot 0.45 'colossus 0.35 'stalker 0.20)
+                              #:enemy-dist ed-w55-pvt-bio))
+  (check-true (> (hash-ref upg-sc-w55-storm 'psi-storm 0.0) 0.0)
+              "w55-p0-1a1: Ready Templar Archive scores psi-storm > 0 with 0 HTs / 0 Archons & 0 HT comp-mix weight")
+  (define st-w55-storm-now (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-storm-now #t)
+  (define out-w55-storm-now (step-macro-engine! st-w55-storm-now inp-w55-storm-0ht))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w55-storm-now) 'psi-storm)
+              "w55-p0-1a2: Ready Templar Archive with 0 HTs immediately starts psi-storm at T1-core ahead of Gateway/Robo/SG filler")
+  (define st-w55-storm-resv (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-storm-resv #t)
+  (define out-w55-storm-resv
+    (step-macro-engine! st-w55-storm-resv
+                        (struct-copy macro-step-input inp-w55-storm-0ht [minerals 140] [gas 160])))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w55-storm-resv) 'psi-storm)
+                  (reservations-have-sym? (macro-step-output-reservations out-w55-storm-resv) 'psi-storm))
+              "w55-p0-1a3: Ready Templar Archive at 140M/160G reserves psi-storm at T1-core ahead of filler spend")
+
+  ;; (w55-p0-1b-bio) PvT Bio Core Discipline: 0 Void Rays vs pure Bio, Stalker decay, Charge + Splash priority (#5186458)
+  (define inp-w55-pvt-bio-core
+    (mk-step-input #:frame 11800 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 520 #:gas 360 #:supply-used 124 #:supply-cap 172
+                   #:mineral-harvesters 46 #:gas-harvesters 14
+                   #:ready-bldgs p-w55-ta-rdy
+                   #:open-slots (hasheq 'warp-gate 6 'robotics-facility 1 'stargate 1 'twilight-council 1 'templar-archive 1 'worker 60)
+                   #:units (hasheq 'probe 60 'stalker 12 'zealot 6 'colossus 1 'observer 1) ; 24 sup Stalkers > anti-drop coverage
+                   #:researched-upgrades '(warp-gate-research psi-storm extended-thermal-lance)
+                   #:owm (mk-owm-summary #:frame 11800 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 56 #:believed-army-val 3500
+                                         #:known-units (hasheq 'marine 24 'marauder 12 'medivac 4))))
+  (define sc-w55-pvt-bio (score-candidate-combat-units inp-w55-pvt-bio-core ed-w55-pvt-bio))
+  (define sc-w55-pvt-bio-charge
+    (score-candidate-combat-units
+     (struct-copy macro-step-input inp-w55-pvt-bio-core
+                  [researched-upgrades '(warp-gate-research charge psi-storm extended-thermal-lance)])
+     ed-w55-pvt-bio))
+  (check-true (<= (hash-ref sc-w55-pvt-bio 'void-ray 0.0) 1e-6)
+              "w55-p0-1b1: Pure Terran Bio (Marines+Marauders+Medivacs, 0 BC/cap-air) suppresses Void Ray score to 0.0")
+  (check-true (and (> (hash-ref sc-w55-pvt-bio 'colossus 0.0) (hash-ref sc-w55-pvt-bio 'stalker 0.0))
+                   (> (hash-ref sc-w55-pvt-bio 'archon 0.0) (hash-ref sc-w55-pvt-bio 'stalker 0.0))
+                   (> (hash-ref sc-w55-pvt-bio 'high-templar 0.0) (hash-ref sc-w55-pvt-bio 'stalker 0.0))
+                   (> (hash-ref sc-w55-pvt-bio-charge 'zealot 0.0) (hash-ref sc-w55-pvt-bio-charge 'stalker 0.0)))
+              "w55-p0-1b2: Past anti-drop Stalker coverage vs Terran Bio, Colossus/Archon/HT & Charge Zealot outrank excess Stalkers")
+  (define st-w55-pvt-bio (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-pvt-bio #t)
+  (define out-w55-pvt-bio (step-macro-engine! st-w55-pvt-bio inp-w55-pvt-bio-core))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w55-pvt-bio) 'void-ray)
+                   (reservations-have-sym? (macro-step-output-reservations out-w55-pvt-bio) 'void-ray))
+               "w55-p0-1b3: PvT pure Bio with ready Stargate emits 0 Void Ray orders or reservations")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w55-pvt-bio) 'charge)
+                  (reservations-have-sym? (macro-step-output-reservations out-w55-pvt-bio) 'charge))
+              "w55-p0-1b4: PvT pure Bio with ready Twilight Council promptly unlocks Charge")
+
+  ;; (w55-p0-1b-tank) PvT >= 8 Siege Tanks past 10:00 unlocks Stargate -> Fleet Beacon -> Tempest/Carrier wing (#5185902)
+  (define ed-w55-pvt-10tanks
+    (hasheq 'siege-tank-sieged 8.0 'siege-tank 2.0 'marine 18.0 'marauder 6.0 'viking-fighter 2.0))
+  (define owm-w55-pvt-10tanks
+    (mk-owm-summary #:frame 14600 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 64 #:believed-army-val 5100
+                    #:known-units (hasheq 'siege-tank-sieged 8 'siege-tank 2 'marine 18 'marauder 6 'viking-fighter 2)))
+  (define p-w55-no-sg-rdy
+    (hasheq 'nexus 4 'pylon 16 'gateway 8 'warp-gate 8 'cybernetics-core 1
+            'twilight-council 1 'templar-archive 1 'robotics-facility 2 'robotics-bay 1
+            'forge 2 'assimilator 8))
+  (define st-w55-pvt-sg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-pvt-sg #t)
+  (define out-w55-pvt-sg
+    (step-macro-engine!
+     st-w55-pvt-sg
+     (mk-step-input #:frame 14600 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 640 #:gas 420 #:supply-used 136 #:supply-cap 184
+                    #:mineral-harvesters 50 #:gas-harvesters 18
+                    #:ready-bldgs p-w55-no-sg-rdy
+                    #:open-slots (hasheq 'warp-gate 8 'robotics-facility 2 'worker 68)
+                    #:units (hasheq 'probe 68 'zealot 12 'immortal 4 'colossus 2 'high-templar 4 'archon 2)
+                    #:researched-upgrades '(warp-gate-research charge blink psi-storm extended-thermal-lance
+                                            protoss-ground-weapons-2 protoss-ground-armor-2)
+                    #:owm owm-w55-pvt-10tanks)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w55-pvt-sg) 'stargate)
+                  (reservations-have-sym? (macro-step-output-reservations out-w55-pvt-sg) 'stargate))
+              "w55-p0-1b5: PvT >= 8 Siege Tanks past 10:00 promotes Stargate at T1-core for anti-Tank air wing")
+  (define p-w55-fb-rdy (hash-set (hash-set (hash-set p-w55-no-sg-rdy 'nexus 5) 'stargate 2) 'fleet-beacon 1))
+  (define inp-w55-pvt-cap-wing
+    (mk-step-input #:frame 15200 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 960 #:gas 640 #:supply-used 138 #:supply-cap 188
+                   #:mineral-harvesters 50 #:gas-harvesters 18
+                   #:ready-bldgs p-w55-fb-rdy
+                   #:open-slots (hasheq 'warp-gate 8 'robotics-facility 2 'stargate 2 'worker 68)
+                   #:units (hasheq 'probe 68 'zealot 12 'immortal 4 'colossus 2 'high-templar 4 'archon 2 'observer 1)
+                   #:researched-upgrades '(warp-gate-research charge blink psi-storm extended-thermal-lance
+                                           protoss-ground-weapons-1 protoss-ground-weapons-2 protoss-ground-weapons-3
+                                           protoss-ground-armor-1 protoss-ground-armor-2 protoss-ground-armor-3)
+                   #:owm owm-w55-pvt-10tanks))
+  (define sc-w55-pvt-wing-0 (score-candidate-combat-units inp-w55-pvt-cap-wing ed-w55-pvt-10tanks))
+  (define sc-w55-pvt-wing-sat
+    (score-candidate-combat-units
+     (struct-copy macro-step-input inp-w55-pvt-cap-wing
+                  [unit-counts (hasheq 'probe 68 'zealot 12 'immortal 4 'colossus 2 'tempest 6 'carrier 2)]) ; 36 sup capital wing
+     ed-w55-pvt-10tanks))
+  (check-true (> (+ (hash-ref sc-w55-pvt-wing-0 'tempest 0.0) (hash-ref sc-w55-pvt-wing-0 'carrier 0.0))
+                 (* 1.5 (+ (hash-ref sc-w55-pvt-wing-sat 'tempest 0.0) (hash-ref sc-w55-pvt-wing-sat 'carrier 0.0))))
+              "w55-p0-1b6: PvT anti-Tank Tempest/Carrier wing scores high at 0 ships and saturates smoothly at 36 supply")
+  (define st-w55-pvt-wing (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-pvt-wing #t)
+  (define out-w55-pvt-wing (step-macro-engine! st-w55-pvt-wing inp-w55-pvt-cap-wing))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w55-pvt-wing) 'tempest)
+                  (orders-have-sym? (macro-step-output-orders out-w55-pvt-wing) 'carrier))
+              "w55-p0-1b7: PvT >= 8 Siege Tanks past 10:00 with ready Stargate+FleetBeacon trains Tempest/Carrier wing")
+
+  ;; (w55-p0-1c-zvt) ZvT >= 6 Siege Tanks past 9:00 escalates Hive->Spire->GreaterSpire & 6-8 BL + 3-4 Viper core (#5186613)
+  (define owm-w55-zvt-8tanks
+    (mk-owm-summary #:frame 13200 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 68 #:believed-army-val 4900
+                    #:known-units (hasheq 'siege-tank-sieged 6 'siege-tank 2 'marine 20 'marauder 6 'medivac 4)))
+  (define z-w55-lair-rdy
+    (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1
+            'hydralisk-den 1 'evolution-chamber 2 'extractor 8))
+  (define st-w55-zvt-tech (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-zvt-tech #t)
+  (define out-w55-zvt-tech
+    (step-macro-engine!
+     st-w55-zvt-tech
+     (mk-step-input #:frame 13200 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 580 #:gas 420 #:supply-used 132 #:supply-cap 184
+                    #:larva-count 8 #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs z-w55-lair-rdy
+                    #:open-slots (hasheq 'larva 8 'hatchery 4 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 6 'hydralisk 14 'roach 8 'zergling 20 'overlord 20)
+                    #:researched-upgrades '(metabolic-boost muscular-augments grooved-spines zerg-missile-weapons-1 zerg-ground-armors-1)
+                    #:owm owm-w55-zvt-8tanks)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w55-zvt-tech) 'infestation-pit)
+                  (orders-have-sym? (macro-step-output-orders out-w55-zvt-tech) 'spire)
+                  (reservations-have-sym? (macro-step-output-reservations out-w55-zvt-tech) 'infestation-pit)
+                  (reservations-have-sym? (macro-step-output-reservations out-w55-zvt-tech) 'spire))
+              "w55-p0-1c1: ZvT >= 6 Siege Tanks past 9:00 promotes InfestationPit/Spire at T1-core")
+  (define z-w55-gspire-rdy
+    (hash-set (hash-set (hash-set z-w55-lair-rdy 'infestation-pit 1) 'hive 1) 'greater-spire 1))
+  (define st-w55-zvt-bl (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-zvt-bl #t)
+  (define out-w55-zvt-bl
+    (step-macro-engine!
+     st-w55-zvt-bl
+     (mk-step-input #:frame 15600 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 720 #:gas 640 #:supply-used 148 #:supply-cap 200
+                    #:larva-count 8 #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs z-w55-gspire-rdy
+                    #:open-slots (hasheq 'larva 8 'corruptor 2 'hatchery 4 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 6 'brood-lord 4 'viper 2 'corruptor 2 'hydralisk 10 'zergling 16 'overlord 22)
+                    #:researched-upgrades '(metabolic-boost muscular-augments grooved-spines
+                                            zerg-missile-weapons-2 zerg-ground-armors-2
+                                            zerg-missile-weapons-3 zerg-ground-armors-3)
+                    #:owm owm-w55-zvt-8tanks)))
+  (define cm-w55-zvt-bl (macro-step-output-comp-mix out-w55-zvt-bl))
+  (check-true (and (>= (hash-ref cm-w55-zvt-bl 'brood-lord 0.0) 0.24)
+                   (>= (hash-ref cm-w55-zvt-bl 'viper 0.0) 0.09))
+              "w55-p0-1c2: ZvT >= 6 Siege Tanks past 9:00 targets >= 24% Brood Lord + >= 9% Viper core mix")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w55-zvt-bl) 'brood-lord)
+                  (orders-have-sym? (macro-step-output-orders out-w55-zvt-bl) 'viper)
+                  (orders-have-sym? (macro-step-output-orders out-w55-zvt-bl) 'corruptor))
+              "w55-p0-1c3: ZvT heavy Tanks at 4 BL / 2 Viper keeps scaling Brood Lord + Viper + Corruptor parents past 4 BL / 2 Viper")
+
+  ;; (w55-p0-1c-hive3) Hive +3/+3 continuous chaining exempt from < 2 Ultralisk / < 2 Viper 500G hold
+  (define z-w55-hive-evo-rdy
+    (hasheq 'hatchery 5 'lair 1 'hive 1 'spawning-pool 1 'baneling-nest 1 'infestation-pit 1
+            'ultralisk-cavern 1 'hydralisk-den 1 'spire 1 'evolution-chamber 2 'extractor 8))
+  (define st-w55-hive3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-hive3 #t)
+  (define out-w55-hive3
+    (step-macro-engine!
+     st-w55-hive3
+     (mk-step-input #:frame 14200 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 320 #:supply-used 136 #:supply-cap 184
+                    #:larva-count 6 #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs z-w55-hive-evo-rdy
+                    #:open-slots (hasheq 'larva 6 'evolution-chamber 2 'hatchery 5 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 6 'zergling 28 'baneling 12 'hydralisk 14 'overlord 20 'overseer 2) ; 0 Ultralisks, 0 Vipers!
+                    #:researched-upgrades '(metabolic-boost centrifical-hooks muscular-augments grooved-spines
+                                            zerg-melee-weapons-1 zerg-melee-weapons-2
+                                            zerg-ground-armor-1 zerg-ground-armor-2)
+                    #:owm (mk-owm-summary #:frame 14200 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 58 #:believed-army-val 3600
+                                          #:known-units (hasheq 'marine 24 'marauder 10 'medivac 4 'siege-tank 2)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w55-hive3) 'zerg-melee-weapons-3)
+                  (orders-have-sym? (macro-step-output-orders out-w55-hive3) 'zerg-ground-armor-3))
+              "w55-p0-1c4: Ready Hive + completed +2 chains +3 Melee/Armor immediately at 320G even with 0 Ultralisks / 0 Vipers")
+
+  ;; (w55-p0-1c-zvp) ZvP >= 3 Colossus/Tempest/VoidRay/Carrier Spire promotion + 1.5x Corruptor AA floor + low-gas escrow guard (#5185745)
+  (define owm-w55-zvp-4col
+    (mk-owm-summary #:frame 12800 #:enemy-race 'Protoss #:confirmed-bases 4
+                    #:believed-army-sup 72 #:believed-army-val 5200
+                    #:known-units (hasheq 'colossus 4 'stalker 14 'zealot 10))) ; 4 Colossi = 24 sup -> 1.5x = 36 sup (18 Corruptors)
+  (define st-w55-zvp-spire (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-zvp-spire #t)
+  (define out-w55-zvp-spire
+    (step-macro-engine!
+     st-w55-zvp-spire
+     (mk-step-input #:frame 12800 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 520 #:gas 340 #:supply-used 124 #:supply-cap 176
+                    #:larva-count 8 #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs z-w55-lair-rdy ; 0 Spire
+                    #:open-slots (hasheq 'larva 8 'hatchery 4 'worker 64)
+                    #:units (hasheq 'drone 64 'queen 6 'hydralisk 14 'roach 10 'overlord 18)
+                    #:researched-upgrades '(metabolic-boost muscular-augments grooved-spines zerg-missile-weapons-1)
+                    #:owm owm-w55-zvp-4col)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w55-zvp-spire) 'spire)
+                  (reservations-have-sym? (macro-step-output-reservations out-w55-zvp-spire) 'spire))
+              "w55-p0-1c5: ZvP >= 3 Colossi promotes Spire at T1-core")
+  (define z-w55-spire-rdy
+    (hasheq 'hatchery 5 'lair 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1
+            'hydralisk-den 1 'lurker-den 1 'spire 1 'evolution-chamber 2 'extractor 8))
+  (define st-w55-zvp-cor (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-zvp-cor #t)
+  (define out-w55-zvp-cor
+    (step-macro-engine!
+     st-w55-zvp-cor
+     (mk-step-input #:frame 13400 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 640 #:gas 380 #:supply-used 132 #:supply-cap 184
+                    #:larva-count 8 #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs z-w55-spire-rdy
+                    #:open-slots (hasheq 'larva 8 'hatchery 5 'worker 64)
+                    #:units (hasheq 'drone 64 'queen 6 'corruptor 10 'lurker 2 'hydralisk 10 'roach 6 'overlord 20 'overseer 2) ; 20 sup Corruptors < 36 sup 1.5x floor
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution muscular-augments grooved-spines
+                                            zerg-missile-weapons-1 zerg-missile-weapons-2 zerg-ground-armor-1 zerg-ground-armor-2
+                                            zerg-flyer-weapons-1 zerg-flyer-armor-1)
+                    #:owm owm-w55-zvp-4col)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w55-zvp-cor) 'corruptor)
+              "w55-p0-1c6: ZvP vs 4 Colossi (24 sup -> 36 sup 1.5x floor) with 10 Corruptors & ready Spire+280G trains Corruptors")
+  (define st-w55-zvp-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-zvp-lowg #t)
+  (define out-w55-zvp-lowg
+    (step-macro-engine!
+     st-w55-zvp-lowg
+     (mk-step-input #:frame 13400 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 540 #:gas 45 #:supply-used 132 #:supply-cap 184
+                    #:larva-count 8 #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs z-w55-spire-rdy
+                    #:open-slots (hasheq 'larva 8 'hatchery 4 'worker 64)
+                    #:units (hasheq 'drone 64 'queen 6 'corruptor 6 'hydralisk 14 'roach 8 'overlord 20 'overseer 1)
+                    #:researched-upgrades '(metabolic-boost muscular-augments grooved-spines zerg-missile-weapons-1 zerg-missile-weapons-2 zerg-ground-armor-1 zerg-ground-armor-2)
+                    #:owm owm-w55-zvp-4col)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w55-zvp-lowg) 'corruptor)
+               "w55-p0-1c7: ZvP 1.5x Corruptor floor at 45G (< 75G) strictly respects corruptor-escrow-legal? (0 sav=corruptor lock)")
+
+  ;; (w55-p1-4) TvT transport-only Medivac discount (0.0 when 0 enemy combat flyers) & 0.20 * ally_bio_sup Medivac floor (#5185274)
+  (define ed-w55-tvt-med-only
+    (hasheq 'siege-tank-sieged 6.0 'marine 24.0 'marauder 8.0 'medivac 6.0)) ; 0 enemy Vikings/Liberators/Banshees/BCs/Ravens
+  (define t-w55-tvt-units
+    (hasheq 'scv 60 'marine 40 'marauder 15 'siege-tank 4 'medivac 3 'viking-fighter 2)) ; 70 Bio sup -> 14.0 Medivac sup target (7 Medivacs)
+  (define t-w55-tvt-rdy
+    (hasheq 'orbital-command 5 'supply-depot 22 'barracks 7 'barracks-reactor 4 'barracks-techlab 3
+            'factory 2 'factory-techlab 2 'starport 3 'starport-reactor 2 'starport-techlab 1
+            'engineering-bay 2 'armory 2 'refinery 8))
+  (define-values (vik-threat-w55-med _air-w55-med _col-w55-med _av-w55-med _naa-w55-med _rat-w55-med vik-cap-w55-med)
+    (compute-terran-aa-parity-metrics ed-w55-tvt-med-only t-w55-tvt-units t-w55-tvt-rdy))
+  (check-true (and (<= vik-threat-w55-med 1e-6) (<= vik-cap-w55-med 1e-6))
+              "w55-p1-4a: TvT transport-only Medivacs with 0 enemy combat flyers discount strictly to 0.0 Viking threat/cap")
+  (define st-w55-tvt-med (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-tvt-med #t)
+  (define out-w55-tvt-med
+    (step-macro-engine!
+     st-w55-tvt-med
+     (mk-step-input #:frame 13800 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 680 #:gas 380 #:supply-used 152 #:supply-cap 200
+                    #:mineral-harvesters 46 #:gas-harvesters 14
+                    #:ready-bldgs t-w55-tvt-rdy
+                    #:open-slots (hasheq 'starport-reactor 4 'starport-techlab 1 'barracks-reactor 4 'barracks-techlab 3 'factory-techlab 2 'worker 60)
+                    #:units t-w55-tvt-units
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                            terran-infantry-weapons-1 terran-infantry-weapons-2 terran-infantry-weapons-3
+                                            terran-infantry-armor-1 terran-infantry-armor-2 terran-infantry-armor-3
+                                            terran-vehicle-weapons-1 terran-vehicle-weapons-2 terran-vehicle-weapons-3
+                                            terran-ship-weapons-1 terran-ship-weapons-2 terran-ship-weapons-3
+                                            terran-vehicle-and-ship-plating-1 terran-vehicle-and-ship-plating-2 terran-vehicle-and-ship-plating-3)
+                    #:owm (mk-owm-summary #:frame 13800 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 70 #:believed-army-val 4600
+                                          #:known-units (hasheq 'siege-tank-sieged 6 'marine 24 'marauder 8 'medivac 6)))))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w55-tvt-med) 'viking-fighter)
+                   (reservations-have-sym? (macro-step-output-reservations out-w55-tvt-med) 'viking-fighter))
+               "w55-p1-4b: TvT vs Tanks+Bio+6 transport Medivacs (0 combat flyers) emits 0 Viking orders/reservations")
+  (check-true (orders-have-sym? (macro-step-output-orders out-w55-tvt-med) 'medivac)
+              "w55-p1-4c: TvT 70-supply Bio army at 3 Medivacs actively trains Medivacs toward 0.20 * ally_bio_sup floor (7 Medivacs)")
+  ;; TvT WITH enemy Vikings + Tanks while Terran has 70 Bio supply and only 3 Medivacs (< 50% of 7-Medivac floor) + 6 Vikings:
+  (define st-w55-tvt-interleave (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w55-tvt-interleave #t)
+  (define out-w55-tvt-interleave
+    (step-macro-engine!
+     st-w55-tvt-interleave
+     (mk-step-input #:frame 14400 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 560 #:gas 320 #:supply-used 160 #:supply-cap 200
+                    #:mineral-harvesters 46 #:gas-harvesters 14
+                    #:ready-bldgs t-w55-tvt-rdy
+                    #:open-slots (hasheq 'starport-reactor 4 'starport-techlab 1 'barracks-reactor 4 'barracks-techlab 3 'factory-techlab 2 'worker 60)
+                    #:units (hash-set t-w55-tvt-units 'viking-fighter 6)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                            terran-infantry-weapons-1 terran-infantry-weapons-2 terran-infantry-weapons-3
+                                            terran-infantry-armor-1 terran-infantry-armor-2 terran-infantry-armor-3
+                                            terran-vehicle-weapons-1 terran-vehicle-weapons-2 terran-vehicle-weapons-3
+                                            terran-vehicle-and-ship-plating-1 terran-vehicle-and-ship-plating-2 terran-vehicle-and-ship-plating-3)
+                    #:owm (mk-owm-summary #:frame 14400 #:enemy-race 'Terran #:confirmed-bases 4 #:req-aa? #t
+                                          #:believed-army-sup 78 #:believed-army-val 5200
+                                          #:known-units (hasheq 'siege-tank-sieged 6 'marine 24 'marauder 8 'medivac 4 'viking-fighter 8)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w55-tvt-interleave) 'medivac)
+              "w55-p1-4d: TvT 70-Bio army at 3 Medivacs & 6 Vikings vs enemy Vikings+Tanks interleaves Medivac ahead of Viking starvation"))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

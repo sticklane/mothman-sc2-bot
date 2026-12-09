@@ -103,6 +103,9 @@
 (define WE-ZVZ-SAFE-DRONE-MIN-CAP     38)     ; pro-data: 38 Drones saturates 2 mineral lines + 2 Extractors in safe ZvZ
 (define WE-ZVZ-SAFE-DRONE-MAX-CAP     44)     ; pro-data: 44 Drones saturates 2-to-3-base ZvZ economy before army surge
 (define WE-ZVZ-SAFE-DRONE-FRAC-FLOOR  0.55)   ; governor-param: >= 0.55 Larva Drone floor prevents 1-Larva floor(0.5+f)=0 freeze
+(define WE-LATE-PARITY-EXPAND-FRAME   10752)  ; pro-data: >= 8:00 (10752f) late-game expansion parity onset
+(define WE-LATE-PARITY-MIN-ARMY-SUP   38.0)   ; pro-data: >= 38.0 standing army supply secures 4th/5th/6th expansion
+(define WE-LATE-PATCH-DEPLETION-RATIO 0.60)   ; physics: < 60% remaining optimal mineral slots per active base requires expansion
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -1388,7 +1391,7 @@
        (bo-cheese-meta-max-bases cheese-meta)]
       [(and handoff (bo-handoff-spec-max-bases handoff) (not handoff-cap-expired?))
        (bo-handoff-spec-max-bases handoff)]
-      [else 8])) ; sc2-constant: max practical expansion pads per side
+      [else (max 8 (min 12 enemy-est-bases))])) ; sc2-constant: 8-base standard map cap, up to 12 to match split-map opponent
 
   (define threat-covered?
     (and (>= ally-army-sup (* 0.85 s-safe)) ; governor-param: >= 0.85x safety supply parity
@@ -1548,11 +1551,35 @@
              (and (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 400) ; physics: >= 400M funded CC with saturated 2 bases
                   (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))
          (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
+  ;; W55-P1-4B (#5185274 6 vs 12 bases): Past 8:00 (10752f), whenever unbreached at home
+  ;; with healthy standing army (ally-army-sup >= 38), boost 4th/5th/6th+ expansion target B*
+  ;; to match max(pro-bases, enemy-est-bases) or replace depleted mineral lines (< 60% slots/base).
+  (define active-base-mineral-slot-ratio
+    (/ (exact->inexact optimal-live-mineral-slots)
+       (exact->inexact (max 1 (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases))))))
+  (define late-patches-below-60pct?
+    (and (>= r-bases 2)
+         (< active-base-mineral-slot-ratio WE-LATE-PATCH-DEPLETION-RATIO)))
+  (define late-expansion-parity-due?
+    (and (>= frame WE-LATE-PARITY-EXPAND-FRAME)
+         (not active-base-perim-rush-threat?)
+         (not (memq posture '(defend-worker-rush cheese-commit)))
+         (>= ally-army-sup WE-LATE-PARITY-MIN-ARMY-SUP)
+         (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY) ; sc2-constant: < 200 max supply
+         (or (and owm-present? (> enemy-est-bases t-bases))
+             late-patches-below-60pct?)))
+  (define late-parity-target-bases
+    (if late-expansion-parity-due?
+        (max pro-bases
+             enemy-est-bases
+             (if late-patches-below-60pct? (add1 t-bases) t-bases))
+        1))
   (define desired-bases-unclamped0
     (max 1
          pro-bases
          cap-air-proactive-bases
          catchup-desired-bases
+         late-parity-target-bases
          (if unbreached-terran-3rd-cc-due? 3 1)
          (if threat-covered? owm-match-bases 1)
          (if (or mined-out-emergency-expand? patch-halving-due? sat-expand-due? bank-surge-due?)
@@ -1626,6 +1653,7 @@
             (>= desired-bases-unclamped0 4)
             (not mined-out-emergency-expand?)
             (not patch-halving-due?)
+            (not late-expansion-parity-due?)
             (< (- (resource-ledger-avail-min ledger) larva-spend-headroom) WE-DUAL-EXPAND-BANK-MIN))
        (max 3 t-bases)]
       [else desired-bases-unclamped0]))
@@ -1744,6 +1772,8 @@
                   (or (>= sec 345.0) ; pro-data: >= 5:45 proactive 4th+ base unlock vs passive capital-air turtle
                       (>= workers 42) ; pro-data: >= 42w 3-base mineral saturation unlocks anti-turtle 4th+ base
                       bank-surge-due?))
+             (and late-expansion-parity-due?
+                  (or (eq? race 'Zerg) b3-backbone-ok?)) ; pro-data: >= 8:00 unbreached >= 38 sup with >= 3 combat facilities matches enemy 4th+ base
              (and b4-backbone-ok?
                   b4-drain-ok?
                   (or (eq? race 'Zerg)
@@ -1773,6 +1803,9 @@
     (or (and (eq? race 'Zerg) b4-unlocked? threat-covered?) ; physics: Zerg Hatcheries scale Larva production directly once home threat covered
         mined-out-emergency-expand?
         b5-bank-escape?
+        (and late-expansion-parity-due?
+             b4-unlocked?
+             (or (eq? race 'Zerg) (>= have-prod-slots-b5 6))) ; pro-data: >= 6 production slots unlocks 5th base parity past 8:00
         (and b4-patches-low?
              (or (eq? race 'Zerg) (>= have-prod-slots-b5 8))) ; pro-data: >= 8 production slots required before P/T 5th base
         (and b4-unlocked?
@@ -1782,6 +1815,9 @@
     (or (and (eq? race 'Zerg) b5-unlocked?)
         mined-out-emergency-expand?
         b5-bank-escape?
+        (and late-expansion-parity-due?
+             b5-unlocked?
+             (or (eq? race 'Zerg) (>= have-prod-slots-b5 8))) ; pro-data: >= 8 production slots unlocks 6th+ base parity past 8:00
         (and b5-unlocked?
              (or cap-air-turtle-regime?
                  (>= have-prod-slots-b5 10))))) ; pro-data: >= 10 production slots required before P/T 6th+ non-turtle base
@@ -1912,6 +1948,7 @@
                           one-base-stabilized-nat-due?
                           saturated-3rd-expand-override?
                           unbreached-terran-3rd-cc-ok?
+                          (and late-expansion-parity-due? (not contested-inner-breach?))
                           (and post-pressure-catchup? (not active-base-perim-rush-threat?)))))
              (or (not cheese-followup?) root-tech-ready-for-expand?)
              (or (= t-bases 0)
@@ -1938,7 +1975,8 @@
                  one-base-stabilized-nat-due?
                  high-bank-expand-override?
                  saturated-3rd-expand-override?
-                 unbreached-terran-3rd-cc-ok?))))
+                 unbreached-terran-3rd-cc-ok?
+                 (and late-expansion-parity-due? (not contested-inner-breach?))))))
   (define want-expand-now?
     (or (= t-bases 0)
         (and (or handoff-active? cheese-followup? post-pressure-catchup? cheese-nat-pivot-due?
@@ -2469,8 +2507,9 @@
                    mined-out-emergency-expand?
                    patch-halving-due?
                    bank-surge-due?
-                   (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
-                        (>= (resource-ledger-avail-min ledger) 400)) ; physics: >= 400M funded 3rd CC commits immediately without spike deadlock
+                   (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? late-expansion-parity-due?)
+                        (>= (resource-ledger-avail-min ledger)
+                            (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: funded 3rd/parity expand commits immediately without spike deadlock
                    (>= (resource-ledger-avail-min ledger)
                        (+ (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym))
                           urgent-combat-spike-min-headroom))))
@@ -2539,6 +2578,7 @@
                           [catchup-nat-urgent?         'expand-catchup-natural]
                           [catchup-3rd-urgent?         'expand-catchup-midgame]
                           [unbreached-terran-3rd-cc-ok? 'expand-terran-3rd-cc]
+                          [late-expansion-parity-due?  'expand-late-base-parity]
                           [patch-halving-due?          'expand-patch-depletion]
                           [bank-surge-due?             'expand-bank-surge]
                           [sat-expand-due?             'expand-saturation]
@@ -2547,7 +2587,7 @@
         (or (ledger-try-commit! ledger exp-req)
             ;; Release competing non-T0-survival mineral reservations once >= 400M is funded
             ;; for an unbreached Natural/3rd CC or catchup expansion so CC/Nexus commits immediately!
-            (and (or catchup-nat-urgent? catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
+            (and (or catchup-nat-urgent? catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? late-expansion-parity-due?)
                  (>= (resource-ledger-avail-min ledger) exp-cost)
                  (> (ledger-open-slot-count ledger 'worker) 0)
                  (not (refusal-active? (resource-ledger-physical-refusals ledger) exp-sym frame))
@@ -2580,6 +2620,7 @@
                   patch-halving-due?
                   (and catchup-mid-escrow? (<= missing-sec 30.0)) ; governor-param: <= 30.0s catchup / unbreached 3rd CC expand save window
                   (and cap-air-turtle-regime? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 5th-7th base vs turtle
+                  (and late-expansion-parity-due? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 4th/5th/6th parity expand
                   (<= missing-sec 12.0)) ; governor-param: <= 12.0s bounded midgame expansion save window
           (ledger-reserve! ledger exp-req)))))
 
@@ -2602,8 +2643,9 @@
     (and want-expand-now?
          (or catchup-nat-urgent?
              one-base-stabilized-nat-due?
-             (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
-                  (>= (resource-ledger-avail-min ledger) 400)) ; physics: commit funded 400M 3rd/4th CC before SCV top-off nibbles bank
+             (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? late-expansion-parity-due?)
+                  (>= (resource-ledger-avail-min ledger)
+                      (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: commit funded 3rd/parity expand before worker top-off nibbles bank
              (and econ-lead-consolidating?
                   (>= (resource-ledger-avail-min ledger)
                       (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: funded econ-lead expand commits before top-off
