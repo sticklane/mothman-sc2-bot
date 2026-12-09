@@ -1564,6 +1564,43 @@
      (check-true (tactical-command-batch-queue? b-flk2) "W49-OPEN-5: Follow-up mineral-line attack uses Shift+Queue (queue? = #t)")
      (check-true (<= (abs (- (tactical-command-batch-target-x b-flk2) 150.0)) 3.0)
                  "W49-OPEN-5: Shift-queued runby attack targets enemy 3rd expansion @(150, 100)"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 13. Wave 50 Lane 4: Early-Wipe Latched Hard-Disengage Micro (#5187141)
+   ;; --------------------------------------------------------------------------
+   (test-case "W50-P1-5A (#5187141): Early-wipe latched 'retreat executes pure zero-fire batched hard-disengage move"
+     (define reg-hd (make-squad-registry))
+     (define stks-hd (for/list ([i (in-range 8)]) (mk-unit (+ 23001 i) 'stalker 90.0 (+ 88.0 (* 0.4 i)) #:cd 0.0)))
+     (define tags-hd (map (lambda (u) (hash-ref u 'id)) stks-hd))
+     (for ([t (in-list tags-hd)]) (hash-set! (squad-registry-tag-owner reg-hd) t 'main-army))
+     (define sq-hd (hash-ref (squad-registry-squads reg-hd) 'main-army))
+     (set-squad-record-state! sq-hd 'retreat)
+     (set-squad-record-state-entered-frame! sq-hd 10080)
+     (set-squad-record-anchor-x! sq-hd 54.0)
+     (set-squad-record-anchor-y! sq-hd 32.0)
+     ;; Even with a nominally equal sim-verdict (0.95x) and close slow enemy Zealots (range advantage!),
+     ;; an active early-wipe-disengage-until latch MUST force pure zero-fire hard-disengage batch-move!
+     (set-squad-record-verdict! sq-hd (sim-verdict 0.0 0.0 0.95 0.65 0.0 0.0 #f 'retreat 0))
+     (hash-set! (squad-registry-visited-sweep-pads reg-hd) '(early-wipe-disengage-until . main-army) 10192)
+     (define e-hd (for/list ([i (in-range 6)]) (mk-unit (+ 23901 i) 'zealot 94.5 (+ 88.5 (* 0.4 i)) #:cd 0.0)))
+     (define fp-hd
+       (build-frame-perception 10100 stks-hd (list (mk-bldg 23000 'nexus 32.0 32.0)) e-hd '()
+                               #:supply-used 60 #:supply-cap 110 #:race 'Protoss))
+     (define sv-hd (squad-view 'main-army 'retreat tags-hd #f 90.0 89.4 16.0 (squad-record-verdict sq-hd)))
+     (define bs-hd
+       (step-squad-micro! reg-hd (make-squad-ability-state) fp-hd (list sv-hd)
+                          (make-default-fairplay-tactical-budget #:frame 10100 #:cam-x 90.0 #:cam-y 89.4
+                                                                 #:camera-fixated? #t #:focused-squad-id 'main-army
+                                                                 #:max-onscreen-batches 3 #:max-offscreen-batches 1)
+                          (make-order-ledger)))
+     (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))) bs-hd)
+                  "W50-P1-5A (#5187141): Hard-disengage must emit ZERO attack/stop-and-shoot batches")
+     (define mv-hd (findf (lambda (b) (and (eq? (tactical-command-batch-squad-id b) 'main-army)
+                                           (eq? (tactical-command-batch-kind b) 'batch-move)))
+                          bs-hd))
+     (check-not-false mv-hd "W50-P1-5A: Hard-disengage emits clean batched Move pullback toward rear anchor")
+     (check-true (< (tactical-command-batch-target-x mv-hd) 88.0)
+                 "W50-P1-5A: Hard-disengage Move pulls survivors away from enemies toward rear anchor"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

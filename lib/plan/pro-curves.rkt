@@ -19,6 +19,7 @@
          lookup-pro-matchup-curve
          pro-curve-interpolate
          pro-target-workers-at
+         pro-macro-target-workers-at
          pro-target-army-supply-at
          pro-target-army-value-at
          pro-target-bases-at
@@ -84,13 +85,18 @@
 
 (define (pro-terran-target-barracks active-bases workers frame-sec)
   (cond
-    [(and (>= active-bases 4)
+    [(and (>= active-bases 5)
           (or (>= workers PRO-INFRA-WORKERS-KNOT-3)
               (>= frame-sec 540.0)))
-     8]
+     10]
     [(and (>= active-bases 4)
-          (>= workers PRO-INFRA-WORKERS-KNOT-2))
-     7]
+          (or (>= workers PRO-INFRA-WORKERS-KNOT-2)
+              (>= frame-sec 480.0)))
+     8]
+    [(and (>= active-bases 3)
+          (or (>= workers PRO-INFRA-WORKERS-KNOT-3)
+              (and (>= workers PRO-INFRA-WORKERS-KNOT-2) (>= frame-sec 450.0))))
+     8]
     [(and (>= active-bases 3)
           (>= workers PRO-INFRA-WORKERS-KNOT-2))
      6]
@@ -170,6 +176,48 @@
     [else
      (define c (lookup-pro-matchup-curve race enemy-race))
      (pro-curve-interpolate (pro-matchup-curve-worker-curve c) sec)]))
+
+;; Unclamped macro-economy physical saturation worker target for safe unbreached
+;; TownHalls (free from 1-base cheese & harass-loss skew in `pro-target-workers-at`).
+;; Preserves the exact `pro-target-workers-at` contract for scorer/curve tests.
+(define (pro-macro-target-workers-at race enemy-race frame
+                                     #:active-bases [active-bases #f]
+                                     #:active-geysers [active-geysers 0]
+                                     #:rich-geysers [rich-geysers 0]
+                                     #:pretrain-pend [pretrain-pend 0]
+                                     #:macro-cap [macro-cap #f])
+  (define sec (frame->sec frame))
+  (define curve-default (pro-target-workers-at race enemy-race frame))
+  (define curve-3b (pro-target-workers-at race enemy-race frame #:scenario 'macro-3base))
+  (define race-cap
+    (if (real? macro-cap)
+        (exact->inexact macro-cap)
+        (case race
+          [(Zerg)    76.0] ; pro-data: Zerg macro economy ceiling
+          [(Protoss) 70.0] ; pro-data: Protoss macro economy ceiling
+          [else      66.0]))) ; pro-data: Terran macro economy ceiling (MULE-adjusted)
+  (if (and (exact-integer? active-bases) (> active-bases 0))
+      (let* ([std-g (max 0 (- active-geysers rich-geysers))]
+             [pt-builder-buf
+              (if (and (memq race '(Terran Protoss)) (>= sec 240.0) (= active-bases 2))
+                  (* 2 active-bases) ; physics: +2 builders/pre-transfer buffer per active P/T base on 2 bases (42 on 2b+2g)
+                  0)]
+             [phys-sat
+              (+ (* 16 active-bases) ; sc2-constant: 16 optimal mineral harvesters per base
+                 (* 3 std-g) ; sc2-constant: 3 optimal harvesters per standard Vespene geyser
+                 (* 2 (max 0 rich-geysers)) ; physics: 2 optimal harvesters per rich Vespene geyser
+                 (max 0 pretrain-pend)
+                 pt-builder-buf)])
+        (min race-cap
+             (max curve-default
+                  curve-3b
+                  (exact->inexact phys-sat))))
+      (let ([cont-ramp
+             (cond
+               [(<= sec 120.0) (+ 12.0 (/ sec 12.0))] ; physics: 1 TownHall continuous 12s worker train (12->22)
+               [(<= sec 300.0) (+ 22.0 (* (/ 1.0 8.5) (- sec 120.0)))] ; physics: 1->2 TownHall ramp (22@2m -> ~43@5m)
+               [else           (+ 43.0 (* (/ 1.0 6.0) (- sec 300.0)))])]) ; physics: 2->3 TownHall ramp (43@5m -> 63@7m -> cap)
+        (min race-cap (max curve-default curve-3b cont-ramp)))))
 
 (define (pro-target-army-supply-at race enemy-race frame
                                    #:scenario [scenario #f]

@@ -4354,6 +4354,49 @@
   (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'guardian-shield)) bs-gs-mr)
                "O8e: Pass 0d Sentry must NOT pop GuardianShield for a single short-range Marine at 13.0t"))
 
+(test-case "Wave 50 Lane 4: W50-P1-4 TvT Tank pre-siege at 13..16.5t & 403f dwell hold without morph churn (#5186369)"
+  ;; (1) On-screen mobile Tanks at 15.5t approaching stationary enemy Sieged Tanks proactively pre-siege BEFORE 13.0t range!
+  (define st-w50 (make-squad-ability-state))
+  (define my-mob-tks (list (mk-unit 120101 'siege-tank 74.5 79.5)
+                           (mk-unit 120102 'siege-tank 74.5 80.5)))
+  (define e-sieged-tks (list (mk-unit 120901 'siege-tank-sieged 90.0 79.5)
+                             (mk-unit 120902 'siege-tank-sieged 90.0 80.5))) ; 15.5t away, vx=0 vy=0!
+  (define bud-w50 (make-default-fairplay-tactical-budget
+                   #:frame 8000 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 3 #:max-offscreen-batches 2))
+  (define-values (bs-pre50 _a50)
+    (step-squad-abilities! st-w50 (build-frame-perception 8000 my-mob-tks '() e-sieged-tks '() #:race 'Terran)
+                           (squad-view 'main-army 'stage '(120101 120102) #f 74.5 80.0 6.0 #f)
+                           bud-w50 (make-order-ledger) #:max-batches 3))
+  (define sg-b50 (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'siege-mode)) bs-pre50))
+  (check-not-false sg-b50 "W50-P1-4 (#5186369): Mobile Tanks at 15.5t vs stationary enemy Sieged Tanks must proactively pre-siege")
+  (check-equal? (sort (tactical-command-batch-unit-tags sg-b50) <) '(120101 120102))
+
+  ;; (2) Off-screen Pass 0d also pre-sieges mobile Tank at 16.0t approaching enemy Sieged Tank!
+  (define off-tk50 (list (mk-unit 120201 'siege-tank 74.0 80.0))) ; 16.0t from enemy Sieged Tank @(90, 80)
+  (define bud-off50 (make-default-fairplay-tactical-budget
+                     #:frame 8050 #:cam-x 25.0 #:cam-y 25.0 #:camera-fixated? #t #:max-onscreen-batches 2 #:max-offscreen-batches 3))
+  (define-values (bs-off50 _b50)
+    (step-squad-abilities! (make-squad-ability-state) (build-frame-perception 8050 off-tk50 '() e-sieged-tks '() #:race 'Terran)
+                           (squad-view 'main-army 'stage '(120201) #f 74.0 80.0 3.0 #f)
+                           bud-off50 (make-order-ledger) #:max-offscreen-batches 3))
+  (check-true (not (not (findf (lambda (b) (and (eq? (tactical-command-batch-ability-sym b) 'siege-mode)
+                                                (not (tactical-command-batch-requires-viewport? b))))
+                               bs-off50)))
+              "W50-P1-4: Off-screen Pass 0d pre-sieges mobile Tank at 16.0t vs enemy Sieged Tanks")
+
+  ;; (3) Once sieged in pre-siege line at 15.5t (both 'stage and 'commit), Tanks hold steady with ZERO unsiege churn at +80f and +200f!
+  (define my-sg-tks (list (mk-unit 120101 'siege-tank-sieged 74.5 79.5)
+                          (mk-unit 120102 'siege-tank-sieged 74.5 80.5)))
+  (for ([f (in-list '(8080 8200 8350))]
+        [st-sym (in-list '(stage commit stage))])
+    (define-values (bs-hold _h50)
+      (step-squad-abilities! st-w50 (build-frame-perception f my-sg-tks '() e-sieged-tks '() #:race 'Terran)
+                             (squad-view 'main-army st-sym '(120101 120102) #f 74.5 80.0 6.0 #f)
+                             (struct-copy fairplay-tactical-budget bud-w50 [frame f])
+                             (make-order-ledger) #:max-batches 3))
+    (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-hold)
+                 (format "W50-P1-4 (#5186369): Pre-sieged Tank line at 15.5t must NOT unsiege/churn at f=~a (~a)" f st-sym))))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

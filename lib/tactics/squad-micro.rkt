@@ -2912,7 +2912,8 @@
                               #:ally-upgrades [ally-upgrades '()]
                               #:known-enemy-pts [known-enemy-pts '()]
                               #:nav-meta [nav-meta #f]
-                              #:main-sv [main-sv #f])
+                              #:main-sv [main-sv #f]
+                              #:early-wipe-disengage? [early-wipe-disengage-arg? #f])
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
   (define st (squad-view-state sv))
@@ -4463,8 +4464,12 @@
                        (and (eq? (uh-sym u0) 'siege-tank) (hash-has-key? acted-tags t)))
                    (let-values ([(ux0 uy0) (uh-xy u0 scx scy)])
                      (fl<= (dist2d ux0 uy0 scx scy) 10.0))))) ; physics: 10.0t friendly artillery screen leash
+          (define early-wipe-disengage-latched? early-wipe-disengage-arg?)
           (cond
-            [(and has-anchored-siege? (not bio-melee-retreat?) (pair? enemy-entries))
+            [(and has-anchored-siege?
+                  (not early-wipe-disengage-latched?)
+                  (not bio-melee-retreat?)
+                  (pair? enemy-entries))
              (emit-stutter-engage! rem-units)]
             [else
              ;; Short 2.2t stutter-retreat step under <=12.0t mobile pursuit; full 7.5t step out of >=9.0t artillery range!
@@ -4521,7 +4526,8 @@
                    (and (fl> ret-enemy-sup 0.0)
                         (fl> ret-enemy-sup (fl* 1.35 (flmax 1.0 ret-ally-sup)))))) ; physics: >1.35x outnumbered forces hard-disengage
              (define hard-disengage?
-               (or (and bio-melee-retreat?
+               (or early-wipe-disengage-latched? ; W50-P1-5A: 6s early-wipe disengage forces pure zero-fire batch-move pullback!
+                   (and bio-melee-retreat?
                         (or (not ret-near-own-th-18t?) ret-genuinely-losing?)) ; physics: winning/equal near own TH fights back
                    (and ret-has-home-base?
                         (not kite-back-speed-range-adv?)
@@ -5423,7 +5429,13 @@
                                 #:ally-upgrades ally-upgrades
                                 #:known-enemy-pts known-e-pts
                                 #:nav-meta nav-meta
-                                #:main-sv main-sv))
+                                #:main-sv main-sv
+                                #:early-wipe-disengage?
+                                (and (squad-registry? reg)
+                                     (<= (fairplay-tactical-budget-frame budget)
+                                         (hash-ref (squad-registry-visited-sweep-pads reg)
+                                                   (cons 'early-wipe-disengage-until sid)
+                                                   -9999)))))
         (for ([mb (in-list m-batches)])
           (for ([mt (in-list (tactical-command-batch-unit-tags mb))])
             (hash-set! global-acted-tags mt #t)))
@@ -5449,7 +5461,13 @@
                               #:ally-upgrades ally-upgrades
                               #:known-enemy-pts known-e-pts
                               #:nav-meta nav-meta
-                              #:main-sv main-sv))
+                              #:main-sv main-sv
+                              #:early-wipe-disengage?
+                              (and (squad-registry? reg)
+                                   (<= (fairplay-tactical-budget-frame budget)
+                                       (hash-ref (squad-registry-visited-sweep-pads reg)
+                                                 (cons 'early-wipe-disengage-until (squad-view-id sv))
+                                                 -9999)))))
       (for ([cb (in-list c-batches)])
         (for ([ct (in-list (tactical-command-batch-unit-tags cb))])
           (hash-set! global-acted-tags ct #t)))

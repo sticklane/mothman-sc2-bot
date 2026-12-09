@@ -126,6 +126,24 @@
 (define MIDGAME-RUNBY-MAX-COHORT-SUP 8.0)    ; pro-data: <=8.0 supply bounded midgame runby prong preserves main-army core
 (define MIDGAME-RUNBY-MIN-RETAIN-SUP 24.0)   ; pro-data: >=24.0 supply retained in main-army after detaching runby prong
 (define MIDGAME-RUNBY-RETREAT-PARITY 0.50)   ; governor-param: <0.50x local combat parity triggers runby retreat
+;; W50-P1-5: Early-Wipe 6s Tactical Disengage & Anti-Deathball Engagement Hold Constants
+(define EARLY-WIPE-WINDOW-FRAMES 134)         ; physics: 6.0s (134f at 22.4 fps) rolling local combat loss window
+(define EARLY-WIPE-LOSS-FRAC 0.30)            ; governor-param: >=30% local squad value lost in 6s triggers hard-disengage
+(define EARLY-WIPE-MAX-EXCHANGE 0.50)         ; governor-param: <0.50x local kill/loss exchange ratio confirms losing wipe
+(define EARLY-WIPE-DISENGAGE-HYST-FRAMES 112) ; governor-param: 5.0s (112f) hard-disengage retreat hysteresis
+(define EARLY-WIPE-MIN-START-VAL 400.0)       ; physics: >=400 resource value floor prevents 1-unit skirmish false disengage
+(define EARLY-WIPE-CORE-TH-BREACH-DIST 10.0)  ; physics: <=10.0t critically breached core Main TH forbids wipe disengage
+(define DEATHBALL-HOLD-MIN-PARITY 0.75)       ; governor-param: <0.75x local parity holds ground army outside splash deathball
+(define DEATHBALL-COHESION-RADIUS 10.0)       ; physics: 10.0t cohesion clustering radius around squad centroid
+(define DEATHBALL-MIN-COHESION-FRAC 0.55)     ; governor-param: >=55% squad combat supply clustered within 10t before engaging deathball
+(define DEATHBALL-SAFE-STANDOFF-TILES 15.0)   ; physics: >=15.0t safe staging standoff outside deathball splash range
+(define DEATHBALL-TECH-SUP-MIN 6.0)           ; pro-data: >=6.0 supply of splash/high-tech core units marks deathball
+(define DEATHBALL-TOTAL-ENEMY-SUP-MIN 14.0)   ; pro-data: >=14.0 total local enemy combat supply confirms deathball army
+
+(define DEATHBALL-SPLASH-TECH-SYMS
+  (hasheq 'colossus #t 'immortal #t 'archon #t 'high-templar #t 'disruptor #t
+          'siege-tank #t 'siege-tank-sieged #t
+          'lurker #t 'lurker-mp #t 'lurker-burrowed #t 'lurker-mp-burrowed #t))
 
 (define CHANGELING-SYMS
   (hasheq 'changeling #t 'changeling-zealot #t 'changeling-marine #t
@@ -3039,6 +3057,14 @@
                (and (fl<= d-main 14.0) ; physics: <=14.0t Main TownHall siege perimeter
                     (or (fl< main-th-hp-frac-pre 0.60) ; physics: <60% Main TownHall HP+shield critical breach
                         (<= (length grounded-ally-ths-pre) 1))))))) ; physics: final grounded TownHall under direct breach
+  (define core-main-th-breached-10t?
+    (or core-th-critically-breached?
+        (and home-breach?
+             (pair? real-home-combat-enemies)
+             (for/or ([he (in-list real-home-combat-enemies)])
+               (fl<= (dist2d (rec-x he (car home-xy)) (rec-y he (cdr home-xy))
+                             (car home-xy) (cdr home-xy))
+                     EARLY-WIPE-CORE-TH-BREACH-DIST)))))
   (define last-stand-breach?
     (and home-breach?
          (for/or ([he (in-list real-home-combat-enemies)])
@@ -4256,7 +4282,10 @@
   (define main-now-own? (point-in-own-territory? mcx0 mcy0 base-pts))
   (when (or (< frame prev-f) (zero? prev-f))
     (hash-remove! v-sweep-ht 'main-retreat-wipe-lock-until)
-    (hash-remove! v-sweep-ht 'army-sup-history))
+    (hash-remove! v-sweep-ht 'army-sup-history)
+    (for ([k (in-list (hash-keys v-sweep-ht))])
+      (when (and (pair? k) (memq (car k) '(combat-loss-6s early-wipe-disengage-until)))
+        (hash-remove! v-sweep-ht k))))
   (when (and (not skirmish-mode?)
              (not home-breach?)
              (or (and (eq? main-prev-order 'retreat) (not main-now-own?))
@@ -6394,6 +6423,16 @@
                                 liberator liberator-ag disruptor swarm-host swarm-host-mp)))
                (fl+ sbv (sim-unit-profile-value (lookup-sim-unit-profile asym)))
                sbv)))
+       ;; W50-P1-4: Identify Tank-backed squads so TvT Tank lines hold 'stage at 14.5t pre-siege line
+       ;; instead of snapping into 'retreat at <=13.5t and unsieging/churning (#5186369).
+       (define sq-own-tank-val
+         (for/fold ([tv 0.0]) ([ae (in-list ents)])
+           (if (memq (fp-entry-sym ae) '(siege-tank siege-tank-sieged))
+               (fl+ tv (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ae))))
+               tv)))
+       (define sq-own-tank-backed?
+         (and (fl> sq-own-tank-val 0.0)
+              (fl>= sq-own-tank-val (fl* 0.12 (flmax 1.0 raw-squad-val))))) ; governor-param: >=12% Siege Tank value marks Tank-backed line
        (define sq-has-air-or-siege-breaker-dom?
          (fl>= sq-siege-breaker-or-air-val (fl* 0.45 (flmax 1.0 raw-squad-val)))) ; governor-param: >=45% air/siege-breaker dominance
        (define raw-tank-line-suicide?
@@ -6574,6 +6613,201 @@
        (define pf-melee-suicide-hold?
          (and raw-pf-melee-suicide? (not fortified-redirect-xy)))
 
+       ;; W50-P1-5A: Rolling 6-second (134f) local combat loss & exchange ratio tracker (#5187141)
+       ;; Immediately triggers batched hard-disengage ('retreat for 5.0s hysteresis) whenever a committed
+       ;; main-army loses >=30% local value in 6s at <0.50x local exchange ratio (unless core Main TH <=10t breached).
+       (define early-wipe-disengage-active?
+         (if (not (and (eq? sid 'main-army) (not skirmish-mode?)))
+             #f
+             (let* ([trk-k (cons 'combat-loss-6s sid)]
+                    [latch-k (cons 'early-wipe-disengage-until sid)]
+                    [prev-trk (hash-ref v-sweep-ht trk-k #f)]
+                    [prev-ally-ht (if (vector? prev-trk) (vector-ref prev-trk 0) #f)]
+                    [prev-enemy-ht (if (vector? prev-trk) (vector-ref prev-trk 1) #f)]
+                    [prev-events (if (vector? prev-trk) (vector-ref prev-trk 2) '())]
+                    [prev-vhist (if (vector? prev-trk) (vector-ref prev-trk 3) '())]
+                    [prev-bilat-ek (if (vector? prev-trk) (vector-ref prev-trk 4) bilat-enemy-army-killed)]
+                    [prev-in-fight? (and (vector? prev-trk) (>= (vector-length prev-trk) 6) (eq? (vector-ref prev-trk 5) #t))]
+                    [cur-ally-ht (make-hasheqv)]
+                    [cur-combat-val
+                     (for/fold ([cv 0.0]) ([ae (in-list ents)])
+                       (define asym (fp-entry-sym ae))
+                       (if (or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
+                               (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
+                           cv
+                           (let ([uval (sim-unit-profile-value (lookup-sim-unit-profile asym))])
+                             (hash-set! cur-ally-ht (fp-entry-tag ae) uval)
+                             (fl+ cv uval))))]
+                    [eg-6s (frame-perception-enemy-all-grid fp)]
+                    [cur-all-vis-e (make-hasheqv)]
+                    [cur-enemy-ht (make-hasheqv)])
+               (let ([ev-6s (spatial-grid-entries eg-6s)])
+                 (for ([i (in-range (spatial-grid-count eg-6s))])
+                   (define ee (vector-ref ev-6s i))
+                   (when (not (fp-entry-bldg? ee))
+                     (hash-set! cur-all-vis-e (fp-entry-tag ee) #t))))
+               (for ([ee (in-list (fp-grid-query-radius eg-6s cx cy 26.0))]) ; physics: 26.0t local combat enemy tracking radius
+                 (when (and (not (fp-entry-bldg? ee))
+                            (fp-entry-combat? ee)
+                            (not (entry-is-hallucination? ee)))
+                   (define eval0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))
+                   (hash-set! cur-enemy-ht (fp-entry-tag ee) (vector eval0 (fp-entry-x ee) (fp-entry-y ee)))))
+               (define in-fight-6s? (or active-combat-contact? (fl<= vanguard-enemy-dist 22.0))) ; physics: 22.0t active engagement attribution band
+               (define-values (step-my-lost step-e-killed)
+                 (if (and (hash? prev-ally-ht) prev-in-fight? in-fight-6s? (eq? prev-state 'commit))
+                     (let* ([ml (for/fold ([s 0.0]) ([(utag uval) (in-hash prev-ally-ht)])
+                                  (if (not (fp-ally-unit-by-tag fp utag)) (fl+ s uval) s))]
+                            [tag-ek (if (hash? prev-enemy-ht)
+                                        (for/fold ([s 0.0]) ([(etag erec) (in-hash prev-enemy-ht)])
+                                          (if (and (not (hash-has-key? cur-all-vis-e etag))
+                                                   (fl<= (dist2d (vector-ref erec 1) (vector-ref erec 2) cx cy) 24.0)) ; physics: <=24.0t visible combat kill radius
+                                              (fl+ s (vector-ref erec 0))
+                                              s))
+                                        0.0)]
+                            [bilat-ek (if bilat-present? (flmax 0.0 (fl- bilat-enemy-army-killed prev-bilat-ek)) 0.0)])
+                       (values ml (flmax tag-ek bilat-ek)))
+                     (values 0.0 0.0)))
+               (define events-pruned
+                 (filter (lambda (ev)
+                           (define dt (- frame (vector-ref ev 0)))
+                           (and (>= dt 0) (<= dt EARLY-WIPE-WINDOW-FRAMES)))
+                         (if (or (fl> step-my-lost 0.0) (fl> step-e-killed 0.0))
+                             (cons (vector frame step-my-lost step-e-killed) prev-events)
+                             prev-events)))
+               (define vhist-pruned
+                 (filter (lambda (hv)
+                           (define dt (- frame (car hv)))
+                           (and (>= dt 0) (<= dt EARLY-WIPE-WINDOW-FRAMES)))
+                         (cons (cons frame cur-combat-val) prev-vhist)))
+               (define-values (lost-6s killed-6s)
+                 (for/fold ([ml 0.0] [ek 0.0]) ([ev (in-list events-pruned)])
+                   (values (fl+ ml (vector-ref ev 1)) (fl+ ek (vector-ref ev 2)))))
+               (define start-val-6s
+                 (for/fold ([mv (fl+ cur-combat-val lost-6s)]) ([hv (in-list vhist-pruned)])
+                   (flmax mv (cdr hv))))
+               (define loss-frac-6s (fl/ lost-6s (flmax 1.0 start-val-6s)))
+               (define exchange-6s (fl/ killed-6s (flmax 1.0 lost-6s)))
+               (define own-sieged-tank-cnt
+                 (for/fold ([c 0]) ([ae (in-list ents)])
+                   (if (eq? (fp-entry-sym ae) 'siege-tank-sieged) (+ c 1) c)))
+               (define local-e-val-6s
+                 (for/fold ([ev 0.0]) ([(_etag erec) (in-hash cur-enemy-ht)])
+                   (fl+ ev (vector-ref erec 0))))
+               (define dominant-siege-line?
+                 (and (>= own-sieged-tank-cnt 3) ; physics: >=3 anchored friendly Sieged Tanks hold firing line
+                      (fl>= cur-combat-val (fl* 2.0 (flmax 1.0 local-e-val-6s))))) ; physics: >=2.0x remaining army value over local enemies
+               (define newly-triggered?
+                 (and (eq? prev-state 'commit)
+                      (not core-main-th-breached-10t?)
+                      (not winning-sweep-force-commit?)
+                      (not dominant-siege-line?)
+                      (fl>= start-val-6s EARLY-WIPE-MIN-START-VAL)
+                      (fl>= loss-frac-6s EARLY-WIPE-LOSS-FRAC)
+                      (fl< exchange-6s EARLY-WIPE-MAX-EXCHANGE)))
+               (when newly-triggered?
+                 (hash-set! v-sweep-ht latch-k (+ frame EARLY-WIPE-DISENGAGE-HYST-FRAMES)))
+               (hash-set! v-sweep-ht trk-k
+                          (vector cur-ally-ht
+                                  cur-enemy-ht
+                                  (if newly-triggered? '() events-pruned)
+                                  vhist-pruned
+                                  bilat-enemy-army-killed
+                                  in-fight-6s?))
+               (and (not core-main-th-breached-10t?)
+                    (<= frame (hash-ref v-sweep-ht latch-k -9999))))))
+
+       ;; W50-P1-5B: Anti-Deathball Engagement Hold (#5186971)
+       ;; Hold Zerg/ground main-army in 'stage at >=15.0t standoff when facing a Protoss/splash high-tech
+       ;; deathball at <0.75x local parity OR <0.55 cohort cohesion within 10t (unless Main TH <=10t breached).
+       (define-values (db-coh-10t-sup db-tot-combat-sup db-gnd-combat-sup)
+         (for/fold ([in10 0.0] [tot 0.0] [gnd 0.0]) ([ae (in-list ents)])
+           (define asym (fp-entry-sym ae))
+           (if (or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
+                   (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
+               (values in10 tot gnd)
+               (let ([usup (flmax 0.5 (fp-entry-sup ae))]
+                     [d-c (dist2d (fp-entry-x ae) (fp-entry-y ae) cx cy)])
+                 (values (if (fl<= d-c DEATHBALL-COHESION-RADIUS) (fl+ in10 usup) in10)
+                         (fl+ tot usup)
+                         (if (fp-entry-air? ae) gnd (fl+ gnd usup)))))))
+       (define sq-cohesion-10t-frac
+         (if (fl> db-tot-combat-sup 0.0) (fl/ db-coh-10t-sup db-tot-combat-sup) 1.0))
+       (define sq-ground-army?
+         (and (fl> db-tot-combat-sup 0.0)
+              (fl>= db-gnd-combat-sup (fl* 0.50 db-tot-combat-sup)))) ; physics: >=50% ground combat supply
+       (define-values (db-enemy-tech-sup db-enemy-tot-sup db-enemy-tot-val)
+         (let ([eg-db (frame-perception-enemy-all-grid fp)]
+               [seen-db (make-hasheqv)])
+           (define (scan-db! sx sy acc-ts acc-as acc-av)
+             (for/fold ([ts acc-ts] [as acc-as] [av acc-av])
+                       ([ee (in-list (fp-grid-query-radius eg-db sx sy 24.0))]) ; physics: 24.0t deathball engagement cluster radius
+               (define etag (fp-entry-tag ee))
+               (define esym (fp-entry-sym ee))
+               (if (or (hash-has-key? seen-db etag)
+                       (fp-entry-bldg? ee)
+                       (not (fp-entry-combat? ee))
+                       (entry-is-hallucination? ee))
+                   (values ts as av)
+                   (let ([esup (flmax 0.5 (fp-entry-sup ee))]
+                         [eval0 (sim-unit-profile-value (lookup-sim-unit-profile esym))])
+                     (hash-set! seen-db etag #t)
+                     (values (if (hash-ref DEATHBALL-SPLASH-TECH-SYMS esym #f) (fl+ ts esup) ts)
+                             (fl+ as esup)
+                             (fl+ av eval0))))))
+           (let-values ([(ts1 as1 av1) (scan-db! eval-x eval-y 0.0 0.0 0.0)])
+             (if active-combat-contact?
+                 (scan-db! cx cy ts1 as1 av1)
+                 (values ts1 as1 av1)))))
+       (define enemy-splash-deathball-present?
+         (or (fl>= db-enemy-tech-sup 10.0) ; pro-data: >=10.0 supply pure splash/tech core (e.g. 2 Colossi / 3 Immortals / 4 Tanks)
+             (and (fl>= db-enemy-tech-sup DEATHBALL-TECH-SUP-MIN)
+                  (fl>= db-enemy-tot-sup DEATHBALL-TOTAL-ENEMY-SUP-MIN))))
+       (define db-local-val-parity
+         (if (fl> db-enemy-tot-val 0.0)
+             (fl/ (flmax 1.0 raw-squad-val) db-enemy-tot-val)
+             9.9)) ; physics: 9.9 sentinel when 0 enemy deathball value visible
+       (define deathball-engagement-hold?
+         (and (eq? sid 'main-army)
+              (not skirmish-mode?)
+              (not core-main-th-breached-10t?)
+              (not enemy-ths-cleared?)
+              (not winning-sweep-force-commit?)
+              (not (eq? posture 'cheese-commit))
+              (not fortified-redirect-xy)
+              sq-ground-army?
+              enemy-splash-deathball-present?
+              (or (fl< sq-cohesion-10t-frac DEATHBALL-MIN-COHESION-FRAC) ; governor-param: <0.55 fragmented cohort groups before engaging deathball
+                  (and (< sup-used-int 192) ; pro-data: <192 supply holds sub-0.75x ground wave outside deathball
+                       (or (fl< db-local-val-parity DEATHBALL-HOLD-MIN-PARITY)
+                           (and (fl< db-local-val-parity 1.25) ; governor-param: do not block >=1.25x overwhelming army crushing small screen
+                                (fl< sim-trade-ratio DEATHBALL-HOLD-MIN-PARITY)))))))
+
+       ;; W50-P1-4 (#5186369): Tank-backed armies facing enemy Sieged Tanks while our Tanks are
+       ;; intact (nearest enemy >=5.5t from our Tanks, i.e. Bio screen holds front!) with
+       ;; non-catastrophic parity (>=0.50x) hold a sieged Tank line in 'stage ('standoff) instead of
+       ;; flipping to 'retreat (which force-unsieges every Tank and drives 12.5/t morph churn!).
+       (define sq-own-tank-min-enemy-dist
+         (if (not sq-own-tank-backed?)
+             999.0
+             (let ([eg-tk (frame-perception-enemy-all-grid fp)])
+               (for/fold ([md 999.0]) ([ae (in-list ents)]
+                                       #:when (memq (fp-entry-sym ae) '(siege-tank siege-tank-sieged)))
+                 (define tx (fp-entry-x ae))
+                 (define ty (fp-entry-y ae))
+                 (for/fold ([md2 md]) ([ee (in-list (fp-grid-query-radius eg-tk tx ty 18.0))] ; physics: 18.0t Tank threat check
+                                       #:when (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                   (flmin md2 (dist2d tx ty (fp-entry-x ee) (fp-entry-y ee))))))))
+       (define tvt-tank-line-stage-hold?
+         (and (eq? sid 'main-army)
+              (not skirmish-mode?)
+              (not early-wipe-disengage-active?)
+              sq-own-tank-backed?
+              (fl>= sq-own-tank-min-enemy-dist 5.5) ; physics: >=5.5t enemy clearance from our Tanks (not overrun)
+              (fl>= sim-trade-ratio 0.50) ; governor-param: >=0.50x trade holds Tank line; <0.50x wipe still retreats
+              (or tank-line-suicide-hold?
+                  (and (eq? raw-rec 'retreat)
+                       (>= eval-vis-sieged-tanks 1))))) ; physics: enemy Sieged Tanks present -> hold sieged line instead of unsiege-retreat
+
        ;; W48-OPEN-1: Active 'cheese-commit with viable early aggression (>=4.0 combat supply OR
        ;; >=0.55 push/win confidence with >=2.0 supply) and unbreached Main immediately commits
        ;; toward enemy Natural/Main instead of idling in 'stage (pos=hold) against OWM fog!
@@ -6607,6 +6841,8 @@
             'retreat]
            [(or winning-sweep-force-commit? energized-oracle-harass? air-corner-hunter-commit?)
             'commit]
+           [early-wipe-disengage-active?
+            'retreat]
            [pure-weaponless-caster-squad?
             (if caster-retreat-latched? 'retreat 'standoff)]
            [(and outer-siege-regroup?
@@ -6614,8 +6850,12 @@
                  (memq sid '(home-defense main-army))
                  (fl< sim-trade-ratio 0.78)) ; governor-param: <0.78x outnumbered outer-base siege pulls back to spine
             (if (fl> dist-to-stage-anchor 11.0) 'retreat 'standoff)]
+           [tvt-tank-line-stage-hold?
+            'standoff]
            [tank-line-suicide-hold?
-            (if (and can-retreat-here? (fl<= vanguard-enemy-dist 13.5)) ; physics: <=13.5t inside Tank fire pulls back
+            (if (and can-retreat-here?
+                     (not sq-own-tank-backed?)
+                     (fl<= vanguard-enemy-dist 13.5)) ; physics: <=13.5t inside Tank fire pulls non-Tank ground back
                 'retreat
                 'standoff)]
            [(or ling-cannon-wall-hold? pf-melee-suicide-hold?)
@@ -6625,6 +6865,12 @@
            [(and fortified-redirect-xy
                  (not (sim-verdict-blocked-by-stealth? verdict0)))
             'commit]
+           [deathball-engagement-hold?
+            (if (and can-retreat-here?
+                     (eq? raw-rec 'retreat)
+                     (fl<= vanguard-enemy-dist 11.0)) ; physics: <=11.0t inside deathball splash pulls back; >11.0t holds 'stage to group concave
+                'retreat
+                'standoff)]
            [cheese-commit-launch-ok?
             'commit]
            [attrition-circuit-breaker?
@@ -7049,6 +7295,8 @@
             (define own-terr-intercept-ok?
               (and own-terr?
                    (not outer-siege-regroup?)
+                   (not early-wipe-disengage-active?)
+                   (not deathball-engagement-hold?)
                    (not (and is-harass-prong? harass-threat-outranges-or-outguns?))
                    (pair? squad-home-enemies)
                    (or last-stand-breach?
@@ -7068,6 +7316,7 @@
               [(regroup)
                (cond
                  [pulling-back-to-linkup? 'regroup]
+                 [early-wipe-disengage-active? 'retreat]
                  [(or (and (eq? eff-rec 'commit)
                            expedition-mass-ok?
                            (not safety-hold-lock?)
@@ -7087,6 +7336,7 @@
                  [else 'regroup])]
               [(stage)
                (cond
+                 [early-wipe-disengage-active? 'retreat]
                  [(and pulling-back-to-linkup? (>= dwell SQUAD-STAGE-DWELL-FRAMES))
                   'regroup]
                  [(or own-terr-intercept-ok?
@@ -7119,7 +7369,8 @@
                        (not close-lethal-retreat?)
                        (>= dwell req-commit-dwell))
                   'regroup]
-                 [(or tank-line-suicide-hold? ling-cannon-wall-hold? pf-melee-suicide-hold?)
+                 [early-wipe-disengage-active? 'retreat]
+                 [(or tvt-tank-line-stage-hold? tank-line-suicide-hold? ling-cannon-wall-hold? pf-melee-suicide-hold? deathball-engagement-hold?)
                   (if (and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat 'stage)]
                  [(and (eq? eff-rec 'retreat)
                        can-retreat-here?
@@ -7143,6 +7394,7 @@
                  [else 'commit])]
               [(retreat)
                (cond
+                 [early-wipe-disengage-active? 'retreat]
                  ;; W47-OPEN-6: Winning/equal combat army near own active TH (<=18t) immediately exits false 'retreat!
                  [own-base-winning-or-equal?
                   (if (and (eq? eff-rec 'commit) (not safety-hold-lock?))
@@ -7216,7 +7468,12 @@
                   (and owm (not obj-in-own-terr?)))))
        (define eff-standoff-r
          (cond
-           [tank-line-suicide-hold? (flmax standoff-r 15.5)] ; physics: >=15.5t safe staging outside 13.0t Siege Tank range
+           [tvt-tank-line-stage-hold?
+            (flmax standoff-r 14.5)] ; physics: >=14.5t TvT pre-siege Tank-line staging standoff
+           [tank-line-suicide-hold?
+            (flmax standoff-r (if sq-own-tank-backed? 14.5 15.5))] ; physics: 14.5t TvT pre-siege Tank line vs >=15.5t non-Tank safe staging
+           [deathball-engagement-hold?
+            (flmax standoff-r DEATHBALL-SAFE-STANDOFF-TILES)] ; physics: >=15.0t safe staging outside deathball splash range
            [ling-cannon-wall-hold?  (flmax standoff-r 12.0)] ; physics: >=12.0t safe staging outside 7.0t Photon Cannon range
            [pf-melee-suicide-hold?  (flmax standoff-r 10.5)] ; physics: >=10.5t safe staging outside 7.0t Planetary Fortress range
            [else standoff-r]))
@@ -7309,6 +7566,11 @@
        (set-squad-record-objective-y! sq (if (eq? next-state 'commit) commit-obj-y (cdr eff-obj-xy)))
        (define eff-verdict
          (cond
+           [early-wipe-disengage-active?
+            (struct-copy sim-verdict verdict0
+                         [recommended-action 'retreat]
+                         [trade-ratio (flmin (sim-verdict-trade-ratio verdict0) 0.45)] ; governor-param: <0.50x realized 6s wipe ratio forces hard-disengage
+                         [surviving-value-frac (flmin (sim-verdict-surviving-value-frac verdict0) 0.25)])] ; governor-param: forced disengage survival ceiling
            [(and (eq? sid 'home-defense) home-def-trickle-muster-hold?)
             (struct-copy sim-verdict verdict0
                          [recommended-action 'standoff]

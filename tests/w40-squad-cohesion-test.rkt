@@ -1794,6 +1794,189 @@
                           #f intent-om)
     (check-false (hash-ref (squad-registry-visited-sweep-pads reg-om) 'offensive-rally-muster-hold? #t)
                  "W49-OPEN-5: Offensive rally muster hold releases cleanly once cohesive >=6.0-sup convoy forms"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 21. Wave 50 Lane 4: TvT Tank-Backed Hold (#5186369), 6s Early-Wipe
+  ;;     Hard-Disengage (#5187141), & Zerg Anti-Deathball Hold (#5186971)
+  ;; ---------------------------------------------------------------------------
+  (test-case "W50-P1-4 (#5186369): TvT Tank-backed army holds 'stage at 14.5t pre-siege line instead of snapping into 'retreat churn"
+    (define reg-tvt (make-squad-registry))
+    (define t-ths (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                        (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define scvs-44 (mk-many 'scv 44 34.0 34.0 2.5))
+    ;; Tank-backed Terran army (4 Siege Tanks + 12 Marines + 4 Marauders) at 13.0t from 7 enemy Sieged Tanks
+    (define my-tvt-army
+      (append (mk-many 'siege-tank-sieged 4 105.0 100.0 1.2)
+              (mk-many 'marine 12 105.5 100.0 1.8)
+              (mk-many 'marauder 4 105.5 100.5 1.5)))
+    (for ([u (in-list my-tvt-army)]) (hash-set! (squad-registry-tag-owner reg-tvt) (hash-ref u 'id) 'main-army))
+    (define msq-tvt (hash-ref (squad-registry-squads reg-tvt) 'main-army))
+    (set-squad-record-state! msq-tvt 'commit)
+    (set-squad-record-state-entered-frame! msq-tvt 15000)
+    (define enemy-tvt-line
+      (append (mk-many 'siege-tank-sieged 7 118.0 100.0 2.5)
+              (mk-many 'marauder 10 116.5 100.0 2.0)
+              (mk-many 'marine 12 116.0 100.5 2.0)))
+    (define e-cc-tvt (list (mk-bldg 'command-center 122.0 100.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-tvt
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(122.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define fp-tvt
+      (build-frame-perception 15050 (append scvs-44 my-tvt-army) t-ths enemy-tvt-line e-cc-tvt
+                              #:minerals 400 #:vespene 200 #:supply-used 76 #:supply-cap 110 #:race 'Terran))
+    (define-values (svs-tvt _nd-tvt _hb-tvt) (step-squad-registry! reg-tvt fp-tvt #f intent-tvt))
+    (define main-tvt (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tvt))
+    (check-not-false main-tvt)
+    (check-equal? (squad-view-state main-tvt) 'stage
+                  "W50-P1-4 (#5186369): Tank-backed TvT army holds 'stage at pre-siege line instead of snapping into 'retreat unsiege churn")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict main-tvt)) 14.5)
+                "W50-P1-4: Tank-backed TvT line stages at >=14.5t pre-siege standoff"))
+
+  (test-case "W50-P1-5A (#5187141): Committed squad losing >=30% value in 6s at <0.50x exchange triggers 'retreat hard-disengage unless core Main TH <=10t breached"
+    ;; 1a. Equal-army mid-map fight (~3200 vs ~3325): losing >=30% value in 3.6s (80f <= 134f) at <0.50x kills triggers 'retreat!
+    (define reg-wp (make-squad-registry))
+    (define p-ths-wp (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define probes-44 (mk-many 'probe 44 34.0 34.0 2.5))
+    (define stks-12 (mk-many 'stalker 12 95.0 95.0 1.8))  ; 12 * 175 = 2100
+    (define imms-3  (mk-many 'immortal 3 94.5 95.0 1.2))  ; 3 * 375 = 1125 -> total 3225
+    (define my-p-start (append stks-12 imms-3))
+    (for ([u (in-list my-p-start)]) (hash-set! (squad-registry-tag-owner reg-wp) (hash-ref u 'id) 'main-army))
+    (define msq-wp (hash-ref (squad-registry-squads reg-wp) 'main-army))
+    (set-squad-record-state! msq-wp 'commit)
+    (set-squad-record-state-entered-frame! msq-wp 10000)
+    (define e-p-start
+      (append (mk-many 'stalker 11 102.0 95.0 1.8)   ; 1925
+              (mk-many 'immortal 3 102.5 95.0 1.2)   ; 1125
+              (mk-many 'zealot 3 101.0 95.0 1.2)))   ; 300 -> total 3350
+    (define intent-wp
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(102.0 . 95.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (step-squad-registry! reg-wp
+                          (build-frame-perception 10000 (append probes-44 my-p-start) p-ths-wp e-p-start '()
+                                                  #:supply-used 80 #:supply-cap 110 #:race 'Protoss)
+                          #f intent-wp)
+    ;; At f=10080 (+80f = 3.6s <= 134f): lose 5 Stalkers + 1 Immortal (1250 / 3225 = 38.8% >= 30%) while killing only 1 Zealot (100 / 1250 = 0.08x < 0.50x)!
+    (define my-p-after (append (drop stks-12 5) (drop imms-3 1)))
+    (define e-p-after (take e-p-start (- (length e-p-start) 1)))
+    (define-values (svs-wp _nd-wp _hb-wp)
+      (step-squad-registry! reg-wp
+                            (build-frame-perception 10080 (append probes-44 my-p-after) p-ths-wp e-p-after '()
+                                                    #:supply-used 66 #:supply-cap 110 #:race 'Protoss)
+                            #f intent-wp))
+    (define main-wp (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-wp))
+    (check-not-false main-wp)
+    (check-equal? (squad-view-state main-wp) 'retreat
+                  "W50-P1-5A (#5187141): >=30% value lost in 6s at <0.50x exchange immediately triggers 'retreat hard-disengage")
+    (check-true (> (hash-ref (squad-registry-visited-sweep-pads reg-wp) '(early-wipe-disengage-until . main-army) -9999) 10150)
+                "W50-P1-5A: Hard-disengage latches >=4-5s (112f) retreat hysteresis")
+    ;; At f=10140 (+60f < 112f): stays cleanly in 'retreat hysteresis!
+    (define-values (svs-wp-hyst _nd-wph _hb-wph)
+      (step-squad-registry! reg-wp
+                            (build-frame-perception 10140 (append probes-44 my-p-after) p-ths-wp e-p-after '()
+                                                    #:supply-used 66 #:supply-cap 110 #:race 'Protoss)
+                            #f intent-wp))
+    (define main-wp-hyst (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-wp-hyst))
+    (check-equal? (squad-view-state main-wp-hyst) 'retreat
+                  "W50-P1-5A: Squad holds 'retreat during 5.0s hard-disengage hysteresis")
+
+    ;; 1b. Critically breached core Main TH (enemy <=10t from Main @(32, 32)): must STILL fight ('commit), NOT disengage!
+    (define reg-br (make-squad-registry))
+    (define br-stks (mk-many 'stalker 12 36.0 34.0 1.5))
+    (define br-imms (mk-many 'immortal 3 35.5 34.0 1.2))
+    (define br-start (append br-stks br-imms))
+    (for ([u (in-list br-start)]) (hash-set! (squad-registry-tag-owner reg-br) (hash-ref u 'id) 'main-army))
+    (define msq-br (hash-ref (squad-registry-squads reg-br) 'main-army))
+    (set-squad-record-state! msq-br 'commit)
+    (set-squad-record-state-entered-frame! msq-br 10000)
+    (define e-br (append (mk-many 'stalker 11 38.0 34.0 1.5)
+                         (mk-many 'immortal 3 38.5 34.0 1.2))) ; 6.3t <= 10.0t from Main Nexus @(32, 32)!
+    (step-squad-registry! reg-br
+                          (build-frame-perception 10000 (append probes-44 br-start) p-ths-wp e-br '()
+                                                  #:supply-used 80 #:supply-cap 110 #:race 'Protoss)
+                          #f intent-wp)
+    (define br-after (append (drop br-stks 5) (drop br-imms 1)))
+    (define-values (svs-br _nd-br _hb-br)
+      (step-squad-registry! reg-br
+                            (build-frame-perception 10080 (append probes-44 br-after) p-ths-wp e-br '()
+                                                    #:supply-used 66 #:supply-cap 110 #:race 'Protoss)
+                            #f intent-wp))
+    (define main-br
+      (or (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-br)
+          (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-br)))
+    (check-not-false main-br)
+    (check-equal? (squad-view-state main-br) 'commit
+                  "W50-P1-5A: Critically breached Main TH (<=10t) forbids early-wipe disengage and keeps army fighting")
+    (check-false (hash-has-key? (squad-registry-visited-sweep-pads reg-br) '(early-wipe-disengage-until . main-army))
+                 "W50-P1-5A: Critically breached Main TH (<=10t) must NOT latch early-wipe-disengage-until"))
+
+  (test-case "W50-P1-5B (#5186971): Fragmented or <0.75x Zerg army holds 'stage >=15t outside Protoss deathball instead of streaming piecemeal"
+    (define reg-db (make-squad-registry))
+    (define z-ths-db (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define drones-54 (mk-many 'drone 54 34.0 34.0 2.5))
+    ;; Protoss Stalker/Immortal/Colossus deathball (~6750 val) at (120, 100)
+    (define p-deathball
+      (append (mk-many 'colossus 3 121.0 100.0 1.5)   ; 1500
+              (mk-many 'immortal 6 120.0 100.0 1.8)   ; 2250
+              (mk-many 'stalker 16 119.0 100.0 2.2)   ; 2800
+              (mk-many 'archon 2 118.5 100.0 1.2)))   ; 700 -> total ~7250
+    (define p-nex-db (list (mk-bldg 'nexus 125.0 100.0 #:hp 1000.0 #:sh 1000.0)))
+    (define intent-db
+      (make-default-macro-tactical-intent
+       #:posture 'macro-expand
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(125.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    ;; 1a. Sub-0.75x fragmented Zerg stream (~2600 val spread 34t across map: cohesion <0.55 & parity ~0.36x < 0.75x) -> holds 'stage >=15t!
+    (define z-stream
+      (append (mk-many 'roach 8 102.0 100.0 1.5)
+              (mk-many 'hydralisk 8 82.0 100.0 1.5)
+              (mk-many 'zergling 16 68.0 100.0 1.5)))
+    (for ([u (in-list z-stream)]) (hash-set! (squad-registry-tag-owner reg-db) (hash-ref u 'id) 'main-army))
+    (define msq-db (hash-ref (squad-registry-squads reg-db) 'main-army))
+    (set-squad-record-state! msq-db 'commit)
+    (set-squad-record-state-entered-frame! msq-db 14000)
+    (define-values (svs-db _nd-db _hb-db)
+      (step-squad-registry! reg-db
+                            (build-frame-perception 14050 (append drones-54 z-stream) z-ths-db p-deathball p-nex-db
+                                                    #:supply-used 94 #:supply-cap 130 #:race 'Zerg)
+                            #f intent-db))
+    (define main-db (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-db))
+    (check-not-false main-db)
+    (check-true (and (memq (squad-view-state main-db) '(stage retreat)) #t)
+                "W50-P1-5B (#5186971): Fragmented <0.75x Zerg cohort does NOT stay in 'commit streaming into Protoss deathball")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict main-db)) 15.0)
+                "W50-P1-5B: Anti-deathball hold enforces >=15.0t safe staging standoff")
+
+    ;; 1b. Even with >=1.0x value, a severely fragmented Zerg stream (<55% within 10t of centroid) holds 'stage to group concave!
+    (define reg-frag (make-squad-registry))
+    (define z-big-frag
+      (append (mk-many 'roach 16 104.0 100.0 1.5)
+              (mk-many 'hydralisk 16 80.0 100.0 1.5)
+              (mk-many 'ravager 12 62.0 100.0 1.5))) ; ~7200 val, but 3 dispersed clusters >10t from centroid!
+    (for ([u (in-list z-big-frag)]) (hash-set! (squad-registry-tag-owner reg-frag) (hash-ref u 'id) 'main-army))
+    (define msq-frag (hash-ref (squad-registry-squads reg-frag) 'main-army))
+    (set-squad-record-state! msq-frag 'commit)
+    (set-squad-record-state-entered-frame! msq-frag 14100)
+    (define-values (svs-frag _nd-fr _hb-fr)
+      (step-squad-registry! reg-frag
+                            (build-frame-perception 14150 (append drones-54 z-big-frag) z-ths-db p-deathball p-nex-db
+                                                    #:supply-used 154 #:supply-cap 200 #:race 'Zerg)
+                            #f intent-db))
+    (define main-frag (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-frag))
+    (check-not-false main-frag)
+    (check-equal? (squad-view-state main-frag) 'stage
+                  "W50-P1-5B: Fragmented (<0.55 cohesion within 10t) Zerg army holds 'stage to form concave before engaging deathball"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

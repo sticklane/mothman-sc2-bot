@@ -3129,6 +3129,352 @@
   (check-true (> (hash-ref sc-heavy-hv 'ghost 0.0) (* 3.0 (hash-ref sc-no-hv 'ghost 0.001)))
               "w49-open4c: Ghost score scales smoothly >3x higher vs Lurker/Ultra/Viper/Infestor than vs Roach/Ling/Muta"))
 
+;; =============================================================================
+;; Wave 50 Lane 3: Live Archon 0M/0G, Medivac Bio-Support Ratio, TvT Upgrades &
+;; Viking Lock Fix, PvP Charge/Blink+Robo Before HT, Zerg <5:30 Macro Harmony
+;; =============================================================================
+(let ()
+  ;; (w50-p1-5a) Eliminate Residual sav=archon Escrow Leak Under Live SC2 UnitTypeData (#5186020/#5185987):
+  ;; Simulate live SC2 protobuf UnitTypeData reporting Archon composite cost 175M/275G/4-supply.
+  (dynamic-wind
+    (lambda ()
+      (register-sc2-live-unit-data! 'archon 175 275 4 268 0 #f 3.94 0.0 3.0 3.0 #f #f)
+      (finalize-sc2-live-unit-costs!))
+    (lambda ()
+      (define owm-pvz-ling-hydra
+        (mk-owm-summary #:frame 14500 #:enemy-race 'Zerg #:confirmed-bases 4
+                        #:believed-army-sup 68 #:believed-army-val 4200
+                        #:known-units (hasheq 'zergling 32 'baneling 12 'hydralisk 14 'roach 8)
+                        #:known-bldgs (hasheq 'hatchery 4 'lair 1 'baneling-nest 1 'hydralisk-den 1)))
+      ;; 1a: Low minerals/gas (<175M, <275G) with 0 open HT slots NEVER locks sav=archon!
+      (define st-arch-0 (make-macro-engine-state))
+      (set-macro-engine-state-bo-handoff-active?! st-arch-0 #t)
+      (define out-arch-0
+        (step-macro-engine!
+         st-arch-0
+         (mk-step-input #:frame 14500 #:race 'Protoss #:enemy-race 'Zerg
+                        #:minerals 120 #:gas 90 #:supply-used 118 #:supply-cap 150
+                        #:mineral-harvesters 44 #:gas-harvesters 14
+                        #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'warp-gate 8 'gateway 8
+                                              'cybernetics-core 1 'twilight-council 1
+                                              'templar-archive 1 'robotics-facility 1 'forge 1 'assimilator 6)
+                        #:open-slots (hasheq 'warp-gate 4 'high-templar 0 'worker 58)
+                        #:units (hasheq 'probe 58 'zealot 14 'stalker 8 'immortal 3 'high-templar 0)
+                        #:researched-upgrades '(warp-gate-research charge blink)
+                        #:owm owm-pvz-ling-hydra)))
+      (check-false (reservations-have-sym? (macro-step-output-reservations out-arch-0) 'archon)
+                   "w50-p1-5a1: Live SC2 Archon 175M/275G cost with 0 HTs NEVER locks sav=archon escrow")
+
+      ;; 1b: With 2 live High Templars and only 100M/40G (<175M, <275G), Archon merges at 0M/0G with zero escrow!
+      (define st-arch-2 (make-macro-engine-state))
+      (set-macro-engine-state-bo-handoff-active?! st-arch-2 #t)
+      (define out-arch-2
+        (step-macro-engine!
+         st-arch-2
+         (mk-step-input #:frame 14500 #:race 'Protoss #:enemy-race 'Zerg
+                        #:minerals 100 #:gas 40 #:supply-used 122 #:supply-cap 150
+                        #:mineral-harvesters 44 #:gas-harvesters 14
+                        #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'warp-gate 8 'gateway 8
+                                              'cybernetics-core 1 'twilight-council 1
+                                              'templar-archive 1 'robotics-facility 1 'forge 1 'assimilator 6)
+                        #:open-slots (hasheq 'warp-gate 4 'high-templar 2 'worker 58)
+                        #:units (hasheq 'probe 58 'zealot 14 'stalker 8 'immortal 3 'high-templar 2)
+                        #:researched-upgrades '(warp-gate-research charge blink)
+                        #:owm owm-pvz-ling-hydra)))
+      (check-false (reservations-have-sym? (macro-step-output-reservations out-arch-2) 'archon)
+                   "w50-p1-5a2: Live SC2 Archon 175M/275G cost with 2 HTs NEVER locks sav=archon escrow")
+      (check-true (orders-have-sym? (macro-step-output-orders out-arch-2) 'archon)
+                  "w50-p1-5a3: Live SC2 Archon merges 2 HTs at 0M/0G even when bank is 100M/40G (<175M/275G)"))
+    (lambda ()
+      (reset-sc2-live-game-data!)))
+
+  ;; (w50-p1-4a) Terran Medivac Continuous Bio-Support Ratio (ZERO Arbitrary Integer Caps, #5185646):
+  (define owm-tvz-bio
+    (mk-owm-summary #:frame 12500 #:enemy-race 'Zerg #:confirmed-bases 3
+                    #:believed-army-sup 60 #:believed-army-val 3600
+                    #:known-units (hasheq 'zergling 28 'baneling 10 'roach 12 'hydralisk 8)
+                    #:known-bldgs (hasheq 'hatchery 3 'lair 1 'baneling-nest 1 'roach-warren 1)))
+  (define inp-med-low
+    (mk-step-input #:frame 12500 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 420 #:gas 260 #:supply-used 112 #:supply-cap 150
+                   #:mineral-harvesters 44 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'barracks 5
+                                         'barracks-reactor 3 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 2 'armory 1 'refinery 6)
+                   #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 1
+                                        'factory-techlab 1 'starport-reactor 2 'worker 56)
+                   #:units (hasheq 'scv 56 'marine 28 'marauder 6 'siege-tank 4 'medivac 2) ; 40 Bio sup, 2 Medivacs (ratio 0.10)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:owm owm-tvz-bio))
+  (define inp-med-sat
+    (mk-step-input #:frame 12500 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 420 #:gas 260 #:supply-used 118 #:supply-cap 150
+                   #:mineral-harvesters 44 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'barracks 5
+                                         'barracks-reactor 3 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 2 'armory 1 'refinery 6)
+                   #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 1
+                                        'factory-techlab 1 'starport-reactor 2 'worker 56)
+                   #:units (hasheq 'scv 56 'marine 20 'marauder 6 'siege-tank 4 'medivac 6) ; 32 Bio sup, 6 Medivacs (ratio 0.375)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:owm owm-tvz-bio))
+  (define inp-med-bigbio
+    (mk-step-input #:frame 16500 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 620 #:gas 360 #:supply-used 158 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 18 'barracks 8
+                                         'barracks-reactor 5 'barracks-techlab 3
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 2 'armory 1 'refinery 7)
+                   #:open-slots (hasheq 'barracks-reactor 6 'barracks-techlab 2
+                                        'factory-techlab 1 'starport-reactor 2 'worker 62)
+                   #:units (hasheq 'scv 62 'marine 60 'marauder 12 'siege-tank 4 'medivac 5) ; 84 Bio sup, 5 Medivacs (ratio 0.119)
+                   #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1 terran-infantry-armor-1)
+                   #:owm owm-tvz-bio))
+  (define ed-tvz-bio (hasheq 'zergling 28.0 'baneling 10.0 'roach 12.0 'hydralisk 8.0))
+  (define sc-med-low (score-candidate-combat-units inp-med-low ed-tvz-bio))
+  (define sc-med-sat (score-candidate-combat-units inp-med-sat ed-tvz-bio))
+  (define sc-med-big (score-candidate-combat-units inp-med-bigbio ed-tvz-bio))
+  (check-true (< (hash-ref sc-med-sat 'medivac 0.0) (* 0.35 (hash-ref sc-med-low 'medivac 0.001)))
+              "w50-p1-4a1: Saturated Medivac ratio (6 Medivacs / 32 Bio sup) decays score <0.35x vs 2 Medivacs / 40 Bio sup")
+  (check-true (> (hash-ref sc-med-big 'medivac 0.0) (* 2.5 (hash-ref sc-med-sat 'medivac 0.001)))
+              "w50-p1-4a2: Continuous Bio-support ratio scales smoothly at 84 Bio sup / 5 Medivacs (no arbitrary 4/6 cap)")
+  (define st-med-sat (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-med-sat #t)
+  (define out-med-sat (step-macro-engine! st-med-sat inp-med-sat))
+  (check-false (orders-have-sym? (macro-step-output-orders out-med-sat) 'medivac)
+               "w50-p1-4a3: Saturated 6 Medivacs / 32 Bio sup emits 0 extra Medivac orders")
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-med-sat) 'medivac)
+               "w50-p1-4a4: Saturated 6 Medivacs / 32 Bio sup NEVER locks sav=medivac escrow")
+
+  ;; (w50-p1-4b) TvT On-Schedule Upgrades + Break Residual sav=viking-fighter Lock (#5186369/#5186443):
+  (define owm-tvt-2b
+    (mk-owm-summary #:frame 7392 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:believed-army-sup 26 #:believed-army-val 1800
+                    #:known-units (hasheq 'marine 12 'siege-tank 2 'medivac 1 'viking-fighter 2)
+                    #:known-bldgs (hasheq 'orbital-command 2 'barracks 3 'factory 1 'starport 1)))
+  ;; 4b1: 2-base TvT at 5:30 (7392f, 36 SCVs) promotes EngineeringBay on schedule!
+  (define st-tvt-eb (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-tvt-eb #t)
+  (define out-tvt-eb
+    (step-macro-engine!
+     st-tvt-eb
+     (mk-step-input #:frame 7392 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 340 #:gas 160 #:supply-used 68 #:supply-cap 94
+                    #:mineral-harvesters 27 #:gas-harvesters 9
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 8 'barracks 3
+                                          'barracks-reactor 2 'barracks-techlab 1
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                          'refinery 3)
+                    #:open-slots (hasheq 'barracks-reactor 2 'barracks-techlab 1
+                                         'factory-techlab 1 'starport-reactor 2 'worker 36)
+                    #:units (hasheq 'scv 36 'marine 14 'marauder 2 'siege-tank 2 'medivac 2 'viking-fighter 2)
+                    #:researched-upgrades '(stimpack)
+                    #:owm owm-tvt-2b)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-tvt-eb) 'engineering-bay)
+                  (reservations-have-sym? (macro-step-output-reservations out-tvt-eb) 'engineering-bay))
+              "w50-p1-4b1: 2-base TvT at 5:30 (36 SCVs) promotes EngineeringBay on schedule")
+
+  ;; 4b2: 2-base TvT at 6:15 (8400f, 40 SCVs, 3rd CC building, ready EBay) starts +1 Infantry Weapons on schedule!
+  (define st-tvt-upg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-tvt-upg #t)
+  (define out-tvt-upg
+    (step-macro-engine!
+     st-tvt-upg
+     (mk-step-input #:frame 8400 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 360 #:gas 240 #:supply-used 78 #:supply-cap 110
+                    #:mineral-harvesters 28 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 10 'barracks 3
+                                          'barracks-reactor 2 'barracks-techlab 1
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                          'engineering-bay 1 'refinery 4)
+                    #:total-bldgs (hasheq 'orbital-command 2 'command-center 1 'supply-depot 10 'barracks 3
+                                          'barracks-reactor 2 'barracks-techlab 1
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                          'engineering-bay 1 'refinery 4)
+                    #:open-slots (hasheq 'barracks-reactor 2 'barracks-techlab 1
+                                         'factory-techlab 1 'starport-reactor 2
+                                         'engineering-bay 1 'worker 40)
+                    #:units (hasheq 'scv 40 'marine 18 'marauder 2 'siege-tank 3 'medivac 2 'viking-fighter 2)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:owm owm-tvt-2b)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-tvt-upg) 'terran-infantry-weapons-1)
+                  (orders-have-sym? (macro-step-output-orders out-tvt-upg) 'terran-infantry-armor-1)
+                  (reservations-have-sym? (macro-step-output-reservations out-tvt-upg) 'terran-infantry-weapons-1))
+              "w50-p1-4b2: 2-base TvT at 6:15 (40 SCVs) starts +1 Infantry Weapons/Armor on schedule")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-tvt-upg) 'armory)
+                  (reservations-have-sym? (macro-step-output-reservations out-tvt-upg) 'armory))
+              "w50-p1-4b2b: 2-base TvT at 6:15 (40 SCVs, 3 Tanks) promotes Armory on schedule")
+
+  ;; 4b3: Viking escrow NEVER locks when Starports are busy (0 open slots) OR when AA parity >= 1.15x
+  ;;      OR when floating >= 500M waiting on gas while enemy air share < 0.25 & Tanks/Bio are deficit!
+  (define owm-tvt-tank-heavy
+    (mk-owm-summary #:frame 12800 #:enemy-race 'Terran #:confirmed-bases 3 #:req-aa? #t
+                    #:believed-army-sup 68 #:believed-army-val 4600
+                    #:known-units (hasheq 'marine 24 'siege-tank 6 'medivac 2 'viking-fighter 2)
+                    #:known-bldgs (hasheq 'orbital-command 3 'barracks 5 'factory 2 'starport 1)))
+  (define st-vik-busy (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-vik-busy #t)
+  (define out-vik-busy
+    (step-macro-engine!
+     st-vik-busy
+     (mk-step-input #:frame 12800 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 340 #:gas 45 #:supply-used 98 #:supply-cap 134
+                    #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 12 'barracks 5
+                                          'barracks-reactor 3 'barracks-techlab 2
+                                          'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1
+                                          'engineering-bay 2 'armory 1 'refinery 6)
+                    #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 1
+                                         'factory-techlab 1 'starport-reactor 0 'starport 0 'worker 52)
+                    #:units (hasheq 'scv 52 'marine 14 'marauder 4 'siege-tank 2 'medivac 2 'viking-fighter 2)
+                    #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1)
+                    #:owm owm-tvt-tank-heavy)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-vik-busy) 'viking-fighter)
+               "w50-p1-4b3: 0 open Starport slots NEVER locks sav=viking-fighter escrow")
+
+  (define st-vik-float (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-vik-float #t)
+  (define out-vik-float
+    (step-macro-engine!
+     st-vik-float
+     (mk-step-input #:frame 12800 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 640 #:gas 45 #:supply-used 94 #:supply-cap 134
+                    #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 12 'barracks 5
+                                          'barracks-reactor 3 'barracks-techlab 2
+                                          'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1
+                                          'engineering-bay 2 'armory 1 'refinery 6)
+                    #:open-slots (hasheq 'barracks-reactor 6 'barracks-techlab 1
+                                         'factory-techlab 1 'starport-reactor 2 'worker 52)
+                    #:units (hasheq 'scv 52 'marine 10 'marauder 2 'siege-tank 1 'medivac 2 'viking-fighter 2)
+                    #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1)
+                    #:owm owm-tvt-tank-heavy)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-vik-float) 'viking-fighter)
+               "w50-p1-4b4: Floating 640M waiting on gas (<75G) with low air share & Tank/Bio deficit NEVER locks sav=viking-fighter")
+  (check-true (orders-have-sym? (macro-step-output-orders out-vik-float) 'marine)
+              "w50-p1-4b5: Floating 640M with broken Viking lock immediately spends minerals on Bio")
+
+  ;; 4b6: AA parity already met (>= 1.15x: 8 allied Vikings vs 5 enemy Vikings) NEVER locks sav=viking-fighter!
+  (define owm-tvt-air-parity
+    (mk-owm-summary #:frame 13400 #:enemy-race 'Terran #:confirmed-bases 3 #:req-aa? #t
+                    #:believed-army-sup 68 #:believed-army-val 4600
+                    #:known-units (hasheq 'marine 18 'siege-tank 5 'viking-fighter 5 'medivac 2)
+                    #:known-bldgs (hasheq 'orbital-command 3 'barracks 5 'factory 2 'starport 2)))
+  (define st-vik-parity (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-vik-parity #t)
+  (define out-vik-parity
+    (step-macro-engine!
+     st-vik-parity
+     (mk-step-input #:frame 13400 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 340 #:gas 45 #:supply-used 112 #:supply-cap 150
+                    #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'barracks 5
+                                          'barracks-reactor 3 'barracks-techlab 2
+                                          'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                          'engineering-bay 2 'armory 1 'refinery 6)
+                    #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 1
+                                         'factory-techlab 1 'starport-reactor 4 'worker 52)
+                    #:units (hasheq 'scv 52 'marine 18 'marauder 4 'siege-tank 4 'medivac 2 'viking-fighter 8)
+                    #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1)
+                    #:owm owm-tvt-air-parity)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-vik-parity) 'viking-fighter)
+               "w50-p1-4b6: >=1.15x allied AA parity (8 Vikings vs 5 enemy Vikings) NEVER locks sav=viking-fighter")
+
+  ;; (w50-p1-5b) PvP Midgame (<10:00) Charge/Blink + Robo Before HT (#5187141):
+  (define owm-pvp-6m
+    (mk-owm-summary #:frame 8568 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:believed-army-sup 30 #:believed-army-val 2100
+                    #:known-units (hasheq 'stalker 8 'zealot 4 'immortal 2)
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 4 'robotics-facility 1 'twilight-council 1)))
+  (define inp-pvp-6m
+    (mk-step-input #:frame 8568 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 260 #:supply-used 76 #:supply-cap 102
+                   #:mineral-harvesters 30 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 7 'warp-gate 4 'gateway 4
+                                         'cybernetics-core 1 'robotics-facility 1
+                                         'twilight-council 1 'assimilator 4)
+                   #:open-slots (hasheq 'warp-gate 4 'robotics-facility 1 'twilight-council 1 'worker 42)
+                   #:units (hasheq 'probe 42 'stalker 8 'zealot 2 'immortal 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-pvp-6m))
+  (define sc-pvp-6m (score-candidate-combat-units inp-pvp-6m (hasheq 'stalker 8.0 'zealot 4.0 'immortal 2.0)))
+  (check-true (> (hash-ref sc-pvp-6m 'immortal 0.0) (* 2.0 (hash-ref sc-pvp-6m 'high-templar 0.001)))
+              "w50-p1-5b1: PvP midgame <10:00 vs Stalker/Zealot/Immortal scores Immortal >2x above pre-Storm High Templar")
+  (define st-pvp-6m (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-pvp-6m #t)
+  (define out-pvp-6m (step-macro-engine! st-pvp-6m inp-pvp-6m))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-pvp-6m) 'templar-archive)
+                   (reservations-have-sym? (macro-step-output-reservations out-pvp-6m) 'templar-archive))
+               "w50-p1-5b2: PvP midgame <10:00 without Blink/Charge/RoboBay defers TemplarArchive")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-pvp-6m) 'blink)
+                  (orders-have-sym? (macro-step-output-orders out-pvp-6m) 'charge)
+                  (orders-have-sym? (macro-step-output-orders out-pvp-6m) 'robotics-bay)
+                  (reservations-have-sym? (macro-step-output-reservations out-pvp-6m) 'robotics-bay))
+              "w50-p1-5b3: PvP midgame <10:00 promotes Blink/Charge or RoboticsBay ahead of TemplarArchive")
+
+  ;; (w50-p0-1) Zerg Unpressured Early-Macro Harmony (<5:30):
+  ;; 5a: Unpressured Zerg at 4:30 (6048f, 32 Drones, 4 Queens, 8 Lings, 5 open Larvae) prioritizes Drones
+  ;;     and disables zerg-larva-flush army over-production!
+  (define owm-zvt-passive-4m30
+    (mk-owm-summary #:frame 6048 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:believed-army-sup 6 #:believed-army-val 300 #:imminent-sup 2
+                    #:known-units (hasheq 'marine 4 'reaper 1)
+                    #:known-bldgs (hasheq 'orbital-command 2 'barracks 1 'factory 1)))
+  (define st-z-early-macro (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-z-early-macro #t)
+  (define out-z-early-macro
+    (step-macro-engine!
+     st-z-early-macro
+     (mk-step-input #:frame 6048 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 120 #:supply-used 48 #:supply-cap 66
+                    #:larva-count 5 #:mineral-harvesters 29 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 1)
+                    #:open-slots (hasheq 'larva 5 'hatchery 3 'worker 32)
+                    #:units (hasheq 'drone 32 'queen 4 'zergling 8 'overlord 7)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm owm-zvt-passive-4m30)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-z-early-macro) 'drone)
+              "w50-p0-1a: Unpressured Zerg <5:30 with 4 Queens + 8 Lings routes open Larvae into Drones")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-z-early-macro) 'roach)
+                   (orders-have-sym? (macro-step-output-orders out-z-early-macro) 'zergling))
+               "w50-p0-1b: Unpressured Zerg <5:30 with safety floor covered does NOT larva-flush excess Roaches/Lings")
+
+  ;; 5b: Active rush threat at 4:30 immediately breaks out of early-macro Drone mode to produce defenders!
+  (define fp-zvt-rush-4m30
+    (build-frame-perception
+     6048
+     (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'queen 48.0 32.0))
+     (list (mk-fp-unit 10 'hatchery 32.0 32.0) (mk-fp-unit 11 'hatchery 52.0 32.0))
+     (list (mk-fp-unit 901 'hellion 68.0 32.0) (mk-fp-unit 902 'hellion 69.0 33.0)
+           (mk-fp-unit 903 'hellion 70.0 32.0) (mk-fp-unit 904 'marine 68.0 34.0)
+           (mk-fp-unit 905 'marine 69.0 34.0) (mk-fp-unit 906 'marine 70.0 34.0))
+     '() #:race 'Zerg #:minerals 420 #:vespene 120 #:supply-used 48 #:supply-cap 66))
+  (define owm-zvt-rush-4m30
+    (mk-owm-summary #:frame 6048 #:enemy-race 'Terran #:confirmed-bases 1 #:stopped-expanding? #t
+                    #:believed-army-sup 24 #:believed-army-val 1300 #:imminent-sup 20
+                    #:known-units (hasheq 'marine 14 'hellion 5)
+                    #:known-bldgs (hasheq 'orbital-command 1 'barracks 3 'factory 1)))
+  (define st-z-early-rush (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-z-early-rush #t)
+  (define out-z-early-rush
+    (step-macro-engine!
+     st-z-early-rush
+     (mk-step-input #:frame 6048 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 120 #:supply-used 48 #:supply-cap 66
+                    #:larva-count 5 #:mineral-harvesters 29 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 1)
+                    #:open-slots (hasheq 'larva 5 'hatchery 2 'worker 32)
+                    #:units (hasheq 'drone 32 'queen 3 'zergling 6 'overlord 7)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:perception fp-zvt-rush-4m30
+                    #:owm owm-zvt-rush-4m30)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-z-early-rush) 'roach)
+                  (orders-have-sym? (macro-step-output-orders out-z-early-rush) 'zergling))
+              "w50-p0-1c: Active rush at 4:30 immediately overrides early-macro Drone phase and produces defenders"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

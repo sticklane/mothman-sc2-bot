@@ -19,6 +19,18 @@
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/macro/macro-types.rkt"
          "../lib/plan/worker-saturation-policy.rkt"
+         (only-in "../lib/plan/macro-ability-policy.rkt"
+                  make-macro-policy-latch
+                  macro-oc-info
+                  macro-self-unit-info
+                  macro-enemy-info
+                  macro-th-info
+                  evaluate-terran-mule-policy
+                  terran-oc-mule-allowed?
+                  terran-mule-policy-result-uphill-scan-reserve?
+                  terran-mule-policy-result-oc-energy-floor-ht
+                  plan-zerg-queen-macro-abilities
+                  zerg-queen-ability-decision-inject-pairs)
          "../lib/tactics/tactics-types.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/sc2-game-constants.rkt"
@@ -5112,14 +5124,15 @@
       (check-false (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 1766))
                           (fairplay-step-result-wire-unit-commands (hash-ref r-hi 'fairplay-step-result)))
                    "Healthy HTs with >=50.0e and PsiStorm researched must NEVER Archon-merge (1766)"))
-    ;; (b) TvZ Creep-Edge Scan: Orbital >=100e with >=4 combat units <=14t from enemy creep edge emits Scanner Sweep (399)
-    (define rt-cs (make-live-bot-runtime #:race 'Terran))
+    ;; (b) W50-P0-2 TvZ Creep-Edge Scan: suppressed on <3 OCs / <12:00 normal bank to protect MULEs,
+    ;;     unlocked on >=3 Orbitals with >=150e overflow (or >=1500M / >=12:00) within 14t of enemy creep edge!
+    (define rt-cs-blk (make-live-bot-runtime #:race 'Terran))
     (define creep-grids
       (hash 'width 200 'height 200
             'placement-pred (lambda (_x _y) #t)
             'pathing-pred (lambda (_x _y) #t)
             'creep-pred (lambda (x y) (and (>= x 86) (<= x 110) (>= y 86) (<= y 110)))))
-    (define cs-obs
+    (define cs-obs-1oc
       (hash 'frame 9800 'race 'Terran 'enemy-race 'Zerg
             'minerals 200 'gas 100 'supply-used 70 'supply-cap 90
             'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
@@ -5127,13 +5140,27 @@
             'ally-buildings (list (hash 'id 89801 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 115.0 'build-progress 1.0))
             'ally-units (for/list ([i (in-range 6)])
                           (hash 'id (+ 89810 i) 'type 'marine 'x 80.0 'y (+ 80.0 (* 0.4 i)) 'hp 45 'max-hp 45))))
+    (define saw-creep-scan-1oc? #f)
+    (for ([f '(9800 9808 9816 9824)])
+      (define r-cs (step-live-bot-runtime! rt-cs-blk (hash-set cs-obs-1oc 'frame f)))
+      (when (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 399))
+                   (fairplay-step-result-wire-unit-commands (hash-ref r-cs 'fairplay-step-result)))
+        (set! saw-creep-scan-1oc? #t)))
+    (check-false saw-creep-scan-1oc? "W50-P0-2: <3 OCs / <12:00 normal bank must NOT burn OC energy on speculative TvZ creep scans")
+    (define rt-cs (make-live-bot-runtime #:race 'Terran))
+    (define cs-obs-3oc
+      (hash-set* cs-obs-1oc
+                 'minerals 1600
+                 'ally-buildings (list (hash 'id 89801 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 155.0 'build-progress 1.0)
+                                       (hash 'id 89802 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 80.0 'build-progress 1.0)
+                                       (hash 'id 89803 'type 'orbital-command 'x 32.0 'y 60.0 'hp 1500 'max-hp 1500 'energy 70.0 'build-progress 1.0))))
     (define saw-creep-scan? #f)
     (for ([f '(9800 9808 9816 9824)])
-      (define r-cs (step-live-bot-runtime! rt-cs (hash-set cs-obs 'frame f)))
+      (define r-cs (step-live-bot-runtime! rt-cs (hash-set cs-obs-3oc 'frame f)))
       (when (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 399))
                    (fairplay-step-result-wire-unit-commands (hash-ref r-cs 'fairplay-step-result)))
         (set! saw-creep-scan? #t)))
-    (check-true saw-creep-scan? "TvZ Orbital >=100e with >=4 combat units within 14t of enemy creep edge must emit Scanner Sweep (399)")
+    (check-true saw-creep-scan? "TvZ >=3 Orbitals with >=1500M / >=150e overflow and >=4 combat units within 14t of enemy creep edge must emit Scanner Sweep (399)")
     ;; (b) W45-R1 Runtime Telemetry: active BO goal, saving-for, and remembered-enemy-threat-supply populated
     (define rt-tel (make-live-bot-runtime #:race 'Terran))
     (define r-tel
@@ -5321,9 +5348,10 @@
                  "Unchanged enemy state after prior hallucination must back off past 65s (to 180s)")
     (check-true (has-ab? (step-live-bot-runtime! rt-hl1 (mk-hl-obs 8880 2 1 140.0 108.0)) 2114)
                 "After 180s (4032f) backoff, hallucination-oracle (2114) recasts cleanly")
-    ;; (d) W46-O8b: Terran >=2 Orbitals, enemy bases <=1 past 5:30 (7392f), max-oc-en >=100 -> scans stale expansion ring pad
-    (define rt-rs (make-live-bot-runtime #:race 'Terran))
-    (define rs-obs
+    ;; (d) W46-O8b + W50-P0-2: Stale-ring scan is gated off on 2 OCs <12:00 / <1500M to protect MULEs,
+    ;;     and fires once >=3 Orbitals + (>=12:00 or >=1500M or >=150e overflow) holds!
+    (define rt-rs-blk (make-live-bot-runtime #:race 'Terran))
+    (define rs-obs-2oc
       (hash 'frame 8000 'race 'Terran 'enemy-race 'Protoss
             'minerals 300 'gas 150 'supply-used 60 'supply-cap 90 'enemy-confirmed-bases 1
             'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
@@ -5331,6 +5359,20 @@
             'ally-buildings (list (hash 'id 96201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 110.0 'build-progress 1.0)
                                   (hash 'id 96202 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 80.0 'build-progress 1.0))
             'ally-units (for/list ([i (in-range 16)]) (hash 'id (+ 96210 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))))
+    (define saw-2oc-ring-scan? #f)
+    (for ([f '(8000 8008 8016 8024 8032)])
+      (define r (step-live-bot-runtime! rt-rs-blk (hash-set rs-obs-2oc 'frame f)))
+      (when (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 399))
+                   (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
+        (set! saw-2oc-ring-scan? #t)))
+    (check-false saw-2oc-ring-scan? "W50-P0-2: 2-OC Terran <12:00 / <1500M must NOT spend OC energy on speculative stale-ring scans")
+    (define rt-rs (make-live-bot-runtime #:race 'Terran))
+    (define rs-obs
+      (hash-set* rs-obs-2oc
+                 'minerals 1600
+                 'ally-buildings (list (hash 'id 96201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 155.0 'build-progress 1.0)
+                                       (hash 'id 96202 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 80.0 'build-progress 1.0)
+                                       (hash 'id 96203 'type 'orbital-command 'x 32.0 'y 60.0 'hp 1500 'max-hp 1500 'energy 60.0 'build-progress 1.0))))
     (define ring-scan-pt #f)
     (for ([f '(8000 8008 8016 8024 8032)])
       (define r (step-live-bot-runtime! rt-rs (hash-set rs-obs 'frame f)))
@@ -5339,7 +5381,7 @@
           (set! ring-scan-pt (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))))
     (check-true (and (pair? ring-scan-pt)
                      (<= (sqrt (+ (sqr (- (car ring-scan-pt) 136.0)) (sqr (- (cdr ring-scan-pt) 158.0)))) 8.0))
-                (format "Terran >=2 OCs past 5:30 with <=1 confirmed enemy base must scan stale ring pad (136,158), got ~a" ring-scan-pt)))
+                (format "Terran >=3 OCs with >=1500M / >=150e overflow & <=1 confirmed enemy base must scan stale ring pad (136,158), got ~a" ring-scan-pt)))
 
   (test-case "W46-O3b: OWM greed-punish override bypasses goal-net-defensive-hold? for cohesive >=32-sup army"
     (define rt-gp (make-live-bot-runtime #:race 'Protoss))
@@ -6076,7 +6118,299 @@
     (check-equal? (hash-ref (hash-ref sw-aud 'metrics) 'fixation_lock_violations) 0
                   "W49-OPEN-3 sweep must produce 0 fixation lock violations")
     (check-true (hash-ref (hash-ref sw-aud 'gates) 'FP8_SELECTION_COHESION #t)
-                "W49-OPEN-3 sweep must pass FP8_SELECTION_COHESION with 0 FP-8 violations"))))
+                "W49-OPEN-3 sweep must pass FP8_SELECTION_COHESION with 0 FP-8 violations"))
+
+  (test-case "W50-P0-2: Terran 2-3 OCs under uphill-scan-reserve? cap reserve to <=1 OC (<=100e) and drop MULEs on other >=50e OCs without <12:00 speculative scans"
+    ;; 1a. Pure policy check: 3 OCs under uphill-scan-reserve? (blind sieged tank on uphill enemy)
+    (define latch-w50 (make-macro-policy-latch))
+    (define tk-sieged-w50 (macro-self-unit-info 'siege-tank-sieged 32 70.0 70.0 8.0 #f #f #t))
+    (define e-uphill-w50 (macro-enemy-info 'marauder 51 70.0 82.0 10.0 0 #f #f))
+    (define scvs-w50
+      (for/list ([i (in-range 16)])
+        (macro-self-unit-info 'scv 45 (+ 28.0 (* 0.2 i)) 30.0 8.0 #f #t #t)))
+    (define ths3-w50
+      (list (macro-th-info 7101 'orbital-command 30.0 30.0 #t #f)
+            (macro-th-info 7102 'orbital-command 56.0 30.0 #t #f)
+            (macro-th-info 7103 'orbital-command 82.0 30.0 #t #f)))
+    (define pol-3oc-uphill
+      (evaluate-terran-mule-policy
+       #:latch latch-w50 #:loop 7500
+       #:ready-ocs (list (macro-oc-info 7101 30.0 30.0 95.0)
+                         (macro-oc-info 7102 56.0 30.0 60.0)
+                         (macro-oc-info 7103 82.0 30.0 55.0))
+       #:self-units (append (list (macro-self-unit-info 'barracks 21 36.0 34.0 8.0 #t #f #t) tk-sieged-w50) scvs-w50)
+       #:enemy-units (list e-uphill-w50)
+       #:townhalls ths3-w50
+       #:worker-count 40
+       #:known-enemy-race 'Terran))
+    (define fl-ht (terran-mule-policy-result-oc-energy-floor-ht pol-3oc-uphill))
+    (check-true (terran-mule-policy-result-uphill-scan-reserve? pol-3oc-uphill)
+                "Blind uphill sieged tank must set uphill-scan-reserve?")
+    (check-equal? (hash-ref fl-ht 7101) 100.0
+                  "Top-1 OC under >=2-OC uphill-scan-reserve? must cap reserve at 100.0e (never 150.0e!)")
+    (check-equal? (hash-ref fl-ht 7102) 50.0
+                  "OC #2 must keep 50.0e MULE floor under uphill-scan-reserve?")
+    (check-equal? (hash-ref fl-ht 7103) 50.0
+                  "OC #3 must keep 50.0e MULE floor under uphill-scan-reserve?")
+    (check-false (terran-oc-mule-allowed? pol-3oc-uphill 7101 95.0)
+                 "Top-1 OC at 95e holds <=100e uphill scan reserve")
+    (check-true (terran-oc-mule-allowed? pol-3oc-uphill 7101 100.0)
+                "Top-1 OC at 100e drops MULE while keeping 50e emergency scan")
+    (check-true (terran-oc-mule-allowed? pol-3oc-uphill 7102 60.0)
+                "OC #2 at 60e immediately drops MULE")
+    (check-true (terran-oc-mule-allowed? pol-3oc-uphill 7103 55.0)
+                "OC #3 at 55e immediately drops MULE")
+
+    ;; 1b. Closed-loop runtime check: 2 OCs (105e, 60e) at f=8000 (<12:00, 300M) drop MULEs (171) and fire 0 speculative Scans (399)
+    (define rt-m50 (make-live-bot-runtime #:race 'Terran))
+    (define mps-m50
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 71500 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define mule-obs-w50
+      (hash 'frame 8000 'race 'Terran 'enemy-race 'Protoss
+            'minerals 300 'gas 100 'supply-used 62 'supply-cap 90 'enemy-confirmed-bases 1
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+            'expansion-pads '((32.0 . 32.0) (54.0 . 34.0) (136.0 . 158.0) (160.0 . 160.0))
+            'mineral-patches mps-m50
+            'ally-buildings (list (hash 'id 71201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 105.0 'build-progress 1.0)
+                                  (hash 'id 71202 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 60.0 'build-progress 1.0)
+                                  (hash 'id 71203 'type 'barracks 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+            'ally-units (append (for/list ([i (in-range 16)]) (hash 'id (+ 71210 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+                                (list (hash 'id 71250 'type 'siege-tank-sieged 'x 70.0 'y 70.0 'z 8.0 'hp 175 'max-hp 175 'sieged #t)))
+            'enemy-units (list (hash 'id 71290 'type 'stalker 'x 70.0 'y 82.0 'z 10.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))))
+    (define mule-oc-tags-emitted (mutable-seteqv))
+    (define spec-scan-count 0)
+    (define m50-pairs '())
+    ;; Seed initial camera at Main (32.0, 32.0) with no distant tank combat so Main is fixated,
+    ;; then test 2 OCs (105e, 60e) under uphill-scan-reserve? (sieged tank + uphill enemy) at f=8000..8048
+    (define m50-init-res
+      (step-live-bot-runtime!
+       rt-m50
+       (hash-set* mule-obs-w50 'frame 7980 'enemy-units '()
+                  'ally-units (for/list ([i (in-range 16)]) (hash 'id (+ 71210 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+                  'ally-buildings (list (hash 'id 71201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 20.0 'build-progress 1.0)
+                                        (hash 'id 71202 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 20.0 'build-progress 1.0)
+                                        (hash 'id 71203 'type 'barracks 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)))))
+    (define m50-init-fb (fairplay-step-result-feedback (hash-ref m50-init-res 'fairplay-step-result)))
+    (define m50-cam0 (cons (attention-feedback-cam-x m50-init-fb) (attention-feedback-cam-y m50-init-fb)))
+    (for ([f (in-range 8000 8052 4)])
+      (define r (step-live-bot-runtime! rt-m50 (hash-set mule-obs-w50 'frame f)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! m50-pairs (cons (cons f fp-r) m50-pairs))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (= (fairplay-unit-cmd-ability-id c) 171) ; CALLDOWN_MULE
+          (for ([t (in-list (fairplay-unit-cmd-unit-tags c))])
+            (set-add! mule-oc-tags-emitted t)))
+        (when (= (fairplay-unit-cmd-ability-id c) 399) ; SCANNER_SWEEP
+          (set! spec-scan-count (add1 spec-scan-count)))))
+    (check-equal? spec-scan-count 0
+                  "W50-P0-2: 2-OC Terran <12:00 / <1500M must emit 0 speculative Scanner Sweeps (399)")
+    (check-true (and (set-member? mule-oc-tags-emitted 71201)
+                     (set-member? mule-oc-tags-emitted 71202))
+                (format "W50-P0-2: Both 105e OC #1 and 60e OC #2 must emit MULE (171) under uphill-scan-reserve? (got ~s)"
+                        (set->list mule-oc-tags-emitted)))
+    (define m50-aud
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse m50-pairs) #:initial-cam-xy m50-cam0)
+       8056 #:initial-cam-xy m50-cam0 #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref m50-aud 'metrics) 'offscreen_viewport_violations) 0
+                  "W50-P0-2 must produce 0 FP-8 off-screen viewport violations"))
+
+  (test-case "W50-P0-3: Zerg overdue uninjected Hatchery preempts creep glance (1.05 > 0.90), reaches 24t assist Queen, and queues <=2 stacked injects at >=50e"
+    ;; 2a. Pure policy check: 22t cross-base assist Queen reaches uninjected Hatchery (widened 18t -> 24t)
+    (define dec-24t
+      (plan-zerg-queen-macro-abilities
+       #:queens (list (hasheq 'id 72001 'type 'queen 'x 34.0 'y 32.0 'energy 30.0 'hp 175.0 'max-hp 175.0))
+       #:hatcheries (list (hasheq 'id 72101 'type 'hatchery 'x 56.0 'y 32.0 'build-progress 1.0)) ; 22.0t away!
+       #:loop 5000 #:active-tumor-count 2))
+    (check-equal? (zerg-queen-ability-decision-inject-pairs dec-24t) '((72001 . 72101))
+                  "W50-P0-3: Ready >=25e Queen at 22.0t (<=24.0t) must reach overdue uninjected Hatchery")
+    ;; 2b. Pure policy check: >=50e pinned Queen stacks 2nd inject onto already-injected Hatchery (capped at <=2!)
+    (define dec-stack-ok
+      (plan-zerg-queen-macro-abilities
+       #:queens (list (hasheq 'id 72002 'type 'queen 'x 34.0 'y 32.0 'energy 55.0 'hp 175.0 'max-hp 175.0))
+       #:hatcheries (list (hasheq 'id 72102 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0 'buffs '(inject-larva)))
+       #:loop 5000 #:active-tumor-count 2))
+    (check-equal? (zerg-queen-ability-decision-inject-pairs dec-stack-ok) '((72002 . 72102))
+                  "W50-P0-3: >=50e pinned Queen must queue stacked inject onto already-injected Hatchery (stack 1 -> 2)")
+    (define dec-stack-cap
+      (plan-zerg-queen-macro-abilities
+       #:queens (list (hasheq 'id 72002 'type 'queen 'x 34.0 'y 32.0 'energy 80.0 'hp 175.0 'max-hp 175.0))
+       #:hatcheries (list (hasheq 'id 72102 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0 'buffs '(inject-larva)))
+       #:hatch-inject-stacks (hasheqv 72102 2)
+       #:loop 5000 #:active-tumor-count 2))
+    (check-equal? (zerg-queen-ability-decision-inject-pairs dec-stack-cap) '()
+                  "W50-P0-3: Hatchery already at 2 stacked injects must NOT queue a 3rd inject")
+
+    ;; 2c. Closed-loop runtime check: off-screen overdue uninjected Natural Hatchery (62.5, 38.5) with 55e Queen
+    ;;     preempts overdue off-screen Creep Tumor (96.5, 96.5), emits initial 251 (queue?=#f), then stacked 251 (queue?=#t), and stops at <=2!
+    (define rt-z50 (make-live-bot-runtime #:race 'Zerg))
+    (define z50-grids
+      (hash 'width 200 'height 200
+            'pathing-ref (lambda (_x _y) 1)
+            'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 1)
+            'visibility-ref (lambda (_x _y) 2)))
+    (define z50-mps
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 72500 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define z50-tumor
+      (hash 'id 72901 'type 'creep-tumor-burrowed 'x 96.5 'y 96.5
+            'hp 50.0 'max-hp 50.0 'build-progress 1.0 'cooldown 0.0 'orders '() 'order-count 0))
+    (define z50-h1-injected? #f)
+    (define z50-q-en 55.0)
+    (define saw-nonq-inj? #f)
+    (define saw-queued-inj? #f)
+    (define total-inj-emitted 0)
+    (define creep-during-uninj 0)
+    (define z50-pairs '())
+    ;; Seed initial camera at Main (32.0, 32.0) before Natural Hatchery becomes overdue uninjected
+    (define z50-init-res
+      (step-live-bot-runtime!
+       rt-z50
+       (hash 'frame 5976 'race 'Zerg 'enemy-race 'Terran
+             'map-grids z50-grids 'map-width 200.0 'map-height 200.0
+             'minerals 100 'gas 50 'supply-used 44 'supply-cap 76
+             'base-x 32.0 'base-y 32.0 'natural-x 62.5 'natural-y 38.5 'enemy-x 160.0 'enemy-y 160.0
+             'mineral-patches z50-mps
+             'ally-buildings (list (hash 'id 72301 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '(inject-larva))
+                                   (hash 'id 72302 'type 'hatchery 'x 62.5 'y 38.5 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '(inject-larva))
+                                   (hash 'id 72303 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+             'ally-units (list (hash 'id 72401 'type 'queen 'x 63.5 'y 38.5 'hp 175 'max-hp 175 'energy 10.0)))))
+    (define z50-init-fb (fairplay-step-result-feedback (hash-ref z50-init-res 'fairplay-step-result)))
+    (define z50-cam0 (cons (attention-feedback-cam-x z50-init-fb) (attention-feedback-cam-y z50-init-fb)))
+    (for ([f '(6000 6004 6008 6012 6016 6020 6024 6028)])
+      (define obs-z
+        (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+              'map-grids z50-grids 'map-width 200.0 'map-height 200.0
+              'minerals 100 'gas 50 'supply-used 44 'supply-cap 76
+              'base-x 32.0 'base-y 32.0 'natural-x 62.5 'natural-y 38.5 'enemy-x 160.0 'enemy-y 160.0
+              'mineral-patches z50-mps
+              'ally-buildings (list (hash 'id 72301 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '(inject-larva))
+                                    (hash 'id 72302 'type 'hatchery 'x 62.5 'y 38.5 'hp 1500 'max-hp 1500 'build-progress 1.0
+                                          'buffs (if z50-h1-injected? '(inject-larva) '()))
+                                    (hash 'id 72303 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+                                    z50-tumor)
+              'ally-creep-tumors (list z50-tumor)
+              'ally-units (list (hash 'id 72401 'type 'queen 'x 63.5 'y 38.5 'hp 175 'max-hp 175 'energy z50-q-en))))
+      (define r (step-live-bot-runtime! rt-z50 obs-z))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! z50-pairs (cons (cons f fp-r) z50-pairs))
+      (define was-uninj? (not z50-h1-injected?))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and was-uninj? (= (fairplay-unit-cmd-ability-id c) 1733))
+          (set! creep-during-uninj (add1 creep-during-uninj)))
+        (when (and (= (fairplay-unit-cmd-ability-id c) 251)
+                   (= (fairplay-unit-cmd-target-unit-tag c) 72302))
+          (set! total-inj-emitted (add1 total-inj-emitted))
+          (if (fairplay-unit-cmd-queue? c)
+              (set! saw-queued-inj? #t)
+              (set! saw-nonq-inj? #t))
+          (set! z50-h1-injected? #t)
+          (set! z50-q-en (max 0.0 (- z50-q-en 25.0))))))
+    (check-equal? creep-during-uninj 0
+                  "W50-P0-3: Off-screen Creep Tumor glance (1733) must be suppressed while overdue Hatchery has ready >=25e Queen")
+    (check-true saw-nonq-inj?
+                "W50-P0-3: Overdue uninjected Hatchery (salience 1.05 > 0.90/0.99 creep) must pan camera and emit initial Inject (251)")
+    (check-true saw-queued-inj?
+                "W50-P0-3: >=50e Queen must emit stacked follow-up Inject (251, queue?=#t) on the same base cycle")
+    (check-equal? total-inj-emitted 2
+                  (format "W50-P0-3: Stacked injects must cap strictly at <=2 (got ~a)" total-inj-emitted))
+    (define z50-aud
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse z50-pairs) #:initial-cam-xy z50-cam0)
+       6032 #:initial-cam-xy z50-cam0 #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref z50-aud 'metrics) 'offscreen_viewport_violations) 0
+                  "W50-P0-3 must produce 0 FP-8 off-screen viewport violations"))
+
+  (test-case "W50-P1-4: Terran past 3:30 with 0 Reapers/Hellions and >=6 Marines dispatches 1 spare Marine on shift-queued CG 9 expansion-ring recon (0 FP-8 / 0 dup)"
+    (define exp-pads-t50
+      (list '(32.0 . 32.0) '(58.0 . 32.0)
+            '(140.0 . 145.0) '(120.0 . 160.0) '(160.0 . 118.0) '(160.0 . 160.0)))
+    (define mps-t50
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 73500 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define t50-bldgs
+      (list (hash 'id 73101 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 40.0)
+            (hash 'id 73102 'type 'orbital-command 'x 58.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 40.0)
+            (hash 'id 73103 'type 'barracks 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)))
+    (define t50-scvs
+      (for/list ([i (in-range 16)])
+        (hash 'id (+ 73200 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45)))
+    (define t50-marines-8
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 73300 i) 'type 'marine 'x (+ 35.0 (* 0.5 i)) 'y 35.0 'hp 45 'max-hp 45)))
+    (define t50-marine-tags (map (lambda (u) (hash-ref u 'id)) t50-marines-8))
+
+    ;; 3a. >=6 Marines (8 Marines, 0 Reapers/Hellions) past 3:30 (f=5400): dispatches exactly 1 spare Marine on shift-queued CG 9 route
+    (define rt-t50 (make-live-bot-runtime #:race 'Terran))
+    (define t50-pairs '())
+    (define nonq-m '())
+    (define queued-m '())
+    (define disp-m-tags (mutable-seteqv))
+    (for ([f (in-range 5400 5464 4)])
+      (define r
+        (step-live-bot-runtime!
+         rt-t50
+         (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+               'minerals 200 'gas 100 'supply-used 42 'supply-cap 60
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'expansion-pads exp-pads-t50
+               'ally-buildings t50-bldgs
+               'ally-units (append t50-scvs t50-marines-8)
+               'mineral-patches mps-t50)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! t50-pairs (cons (cons f fp-r) t50-pairs))
+      (define step-nonq (mutable-seteqv))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ab (fairplay-unit-cmd-ability-id cmd))
+        (define ts (fairplay-unit-cmd-unit-tags cmd))
+        (define q? (fairplay-unit-cmd-queue? cmd))
+        (unless (or q? (memv ab '(195 196 197 198 211 3673 3674 3690)))
+          (for ([t (in-list ts)])
+            (check-false (set-member? step-nonq t)
+                         (format "W50-P1-4 (f=~a): zero duplicate non-queued tag ~a collisions" f t))
+            (set-add! step-nonq t)))
+        (when (and (= ab 16) (= (length ts) 1) (memv (car ts) t50-marine-tags)
+                   (> (fairplay-unit-cmd-target-x cmd) 80.0))
+          (set-add! disp-m-tags (car ts))
+          (if q? (set! queued-m (cons cmd queued-m)) (set! nonq-m (cons cmd nonq-m))))))
+    (check-true (pair? nonq-m)
+                "W50-P1-4: Terran with >=6 Marines & 0 Reapers/Hellions must emit initial WP1 MOVE (16, queue?=#f)")
+    (check-true (pair? queued-m)
+                "W50-P1-4: Terran spare Marine must emit shift-queued WP2..3 MOVE (16, queue?=#t) along expansion ring")
+    (check-equal? (set-count disp-m-tags) 1
+                  (format "W50-P1-4: Must dispatch exactly 1 spare Marine while keeping main army intact (got ~a)" (set-count disp-m-tags)))
+    (define t50-aud
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse t50-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       5464 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref t50-aud 'metrics) 'offscreen_viewport_violations) 0
+                  "W50-P1-4: 0 FP-8 off-screen viewport violations")
+    (check-equal? (hash-ref (hash-ref t50-aud 'metrics) 'drill_stack_violations) 0
+                  "W50-P1-4: 0 drill stack violations")
+
+    ;; 3b. Negative guard: <6 Marines (only 4 Marines, 0 Reapers/Hellions) must NOT peel a Marine off small army
+    (define rt-t50-small (make-live-bot-runtime #:race 'Terran))
+    (define saw-small-m-scout? #f)
+    (for ([f (in-range 5400 5440 4)])
+      (define r
+        (step-live-bot-runtime!
+         rt-t50-small
+         (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+               'minerals 200 'gas 100 'supply-used 36 'supply-cap 60
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'expansion-pads exp-pads-t50
+               'ally-buildings t50-bldgs
+               'ally-units (append t50-scvs (take t50-marines-8 4))
+               'mineral-patches mps-t50)))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+                   (fairplay-unit-cmd-queue? cmd)
+                   (> (fairplay-unit-cmd-target-x cmd) 80.0))
+          (set! saw-small-m-scout? #t))))
+    (check-false saw-small-m-scout?
+                 "W50-P1-4: <6 Marines must NOT strip a Marine off small main army for ring recon"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

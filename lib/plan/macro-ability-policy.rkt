@@ -762,6 +762,14 @@
              sieged-tank-uphill-needs-scan?
              isolated-arena-scan-clash?)
          #t))
+  (define uphill-reserve-oc-tag
+    (and uphill-scan-reserve?
+         (pair? sorted-ready-ocs)
+         (macro-oc-info-tag (car sorted-ready-ocs))))
+  (define uphill-reserve-floor
+    ;; W50-P0-2: Scope uphill-scan-reserve? to at most ONE Orbital Command (`100.0e` when >= 2 OCs
+    ;; so every other >= 50e OC immediately drops MULEs; lone 1-OC retains 150.0e 2-scan clash buffer).
+    (if (<= (length sorted-ready-ocs) 1) 150.0 100.0)) ; sc2-constant: 100e top-1 OC reserve vs 150e lone-OC clash buffer
   (define oc-energy-floor-ht
     (for/hasheqv ([oc (in-list ready-ocs)]
                   #:when (macro-oc-info? oc))
@@ -770,9 +778,13 @@
         (cond
           [(and maxout-bank-scan-preserve? (< ready-ocs-at-100-cnt 2))
            250.0] ; sc2-constant: > 200e OC max energy blocks MULEs until >= 2 ready OCs hold >= 100e
-          [(or uphill-scan-reserve?
-               (and maxout-bank-scan-preserve? (memv tag top2-maxout-oc-tags)))
+          [(and maxout-bank-scan-preserve? (memv tag top2-maxout-oc-tags))
            150.0] ; sc2-constant: 150e floor ensures >= 100e remains after 50e MULE calldown
+          [(and uphill-reserve-oc-tag (= tag uphill-reserve-oc-tag))
+           (max uphill-reserve-floor
+                (if (and (pair? proactive-scan-oc-tags) (memv tag proactive-scan-oc-tags))
+                    proactive-scan-floor
+                    0.0))] ; sc2-constant: top-1 OC uphill reserve never blocks other OCs
           [(and (pair? proactive-scan-oc-tags)
                 (memv tag proactive-scan-oc-tags))
            proactive-scan-floor]
@@ -1722,7 +1734,7 @@
 (define (hatch-hash-needs-inject? h)
   (define timer0 (hash-ref h 'queen-spawn-larva-timer 0))
   (define timer (if (real? timer0) timer0 0))
-  (define bs (hash-ref h 'buffs '()))
+  (define bs (hash-ref h 'buffs (hash-ref h 'buff-ids '())))
   (and (<= timer 0)
        (not (and (list? bs)
                  (or (memq 'inject-larva bs)
@@ -1896,6 +1908,7 @@
          #:supply-used [supply-used #f]
          #:larva-units [larva-units '()]
          #:total-larva-count [total-larva-count #f]
+         #:hatch-inject-stacks [hatch-inject-stacks #f]
          #:live-game? [live-game? #t])
   (define q-infos
     (filter-map (lambda (q) (normalize-queen-info q enemy-units live-game?)) queens))
@@ -2027,11 +2040,12 @@
      (for ([q (in-list q-infos)] #:when (macro-queen-info-protected-order? q))
        (set-add! used-qids (macro-queen-info-tag q)))
      (define claimed-inject-hids (mutable-seteqv))
+     (define claimed-uninjected-hids (mutable-seteqv))
      (define inject-pairs-rev '())
      (define max-inj-reach
        (if reservoir-active?
            28.0  ; physics: <= 28.0t maxout reservoir macro-hatchery assist reach
-           18.0)) ; physics: <= 18.0t local base inject reach
+           24.0)) ; physics: <= 24.0t cross-base idle-assist Queen inject reach
 
      ;; Pinned Inject Queens cast `inject-larva` before any surplus creep; dedicated creepers also
      ;; assist on uninjected hatches within reach (and unconditionally during >=175-supply reservoir build).
@@ -2064,11 +2078,73 @@
        (when (and best-q best-h)
          (set-add! used-qids (macro-queen-info-tag best-q))
          (set-add! claimed-inject-hids (macro-hatchery-info-tag best-h))
+         (set-add! claimed-uninjected-hids (macro-hatchery-info-tag best-h))
          (set! inject-pairs-rev
                (cons (cons (macro-queen-info-tag best-q)
                            (macro-hatchery-info-tag best-h))
                      inject-pairs-rev))
          (loop-inj)))
+
+     ;; Step 2b (W50-P0-3): Allow stacked injects (`<= 2` queued) on already-injected <19-larva
+     ;; Hatcheries when a nearby pinned Inject Queen has >= 50.0e (standard LotV inject stacking).
+     (define stacked-inject-cap 2) ; sc2-constant: LotV max <= 2 queued injects per Hatchery
+     (define (hatch-stack-count h)
+       (define hid (macro-hatchery-info-tag h))
+       (define raw-h (findf (lambda (rh)
+                              (and (hash? rh)
+                                   (equal? (or (hash-ref rh 'id #f) (hash-ref rh 'tag 0)) hid)))
+                            hatcheries))
+       (define base-cnt (if (macro-hatchery-info-needs-inject? h) 0 1)) ; physics: active buff = 1 queued inject
+       (define explicit-cnt
+         (cond
+           [(and (hash? hatch-inject-stacks)
+                 (exact-nonnegative-integer? (hash-ref hatch-inject-stacks hid #f)))
+            (hash-ref hatch-inject-stacks hid 0)]
+           [(and (hash? raw-h)
+                 (exact-nonnegative-integer? (hash-ref raw-h 'inject-stack-count #f)))
+            (hash-ref raw-h 'inject-stack-count 0)]
+           [else base-cnt]))
+       (max base-cnt explicit-cnt))
+     (define stack-eligible-hs
+       (sort (filter (lambda (h)
+                       (define hid (macro-hatchery-info-tag h))
+                       (and (not (macro-hatchery-info-needs-inject? h))
+                            (not (set-member? claimed-inject-hids hid))
+                            (< (hash-ref hatch-larva-ht hid 0) SC2-LOTV-MAX-LARVA-PER-HATCHERY)
+                            (< (hatch-stack-count h) stacked-inject-cap)))
+                     inject-target-hs)
+             < #:key (lambda (h) (hash-ref hatch-larva-ht (macro-hatchery-info-tag h) 0))))
+     (let loop-stack ()
+       (define-values (best-q best-h _best-sc)
+         (for*/fold ([bq #f] [bh #f] [bsc +inf.0])
+                    ([q (in-list q-infos)]
+                     #:when (let ([qid (macro-queen-info-tag q)])
+                              (and (not (set-member? used-qids qid))
+                                   (not (and (= active-tumor-count 0) (equal? qid bootstrap-creep-qid)))
+                                   (not (macro-queen-info-close-combat? q))
+                                   (not (set-member? transfuse-hold-set qid))
+                                   (set-member? pinned-qids qid)
+                                   (>= (macro-queen-info-energy q)
+                                       (exact->inexact SC2-QUEEN-TUMOR-SURPLUS-ENERGY)))) ; sc2-constant: >= 50.0e for stacked inject
+                     [h (in-list stack-eligible-hs)]
+                     #:when (not (set-member? claimed-inject-hids (macro-hatchery-info-tag h))))
+           (define hid (macro-hatchery-info-tag h))
+           (define h-larva (hash-ref hatch-larva-ht hid 0))
+           (define d (dist2d (macro-queen-info-x q) (macro-queen-info-y q)
+                             (macro-hatchery-info-x h) (macro-hatchery-info-y h)))
+           (define cand-sc (+ (* 100.0 h-larva) d)) ; physics: lowest-larva Hatchery first, then nearest pinned Queen
+           (if (and (or (not live-game?) (<= d 14.0)) ; physics: <= 14.0t local base Queen stacks own Hatchery
+                    (< cand-sc bsc))
+               (values q h cand-sc)
+               (values bq bh bsc))))
+       (when (and best-q best-h)
+         (set-add! used-qids (macro-queen-info-tag best-q))
+         (set-add! claimed-inject-hids (macro-hatchery-info-tag best-h))
+         (set! inject-pairs-rev
+               (cons (cons (macro-queen-info-tag best-q)
+                           (macro-hatchery-info-tag best-h))
+                     inject-pairs-rev))
+         (loop-stack)))
 
      ;; Step 3: Guard uninjected Hatcheries with nearest < 50e pinned Queen within 14.0t
      (define guard-pairs-rev '())
@@ -2103,9 +2179,11 @@
      ;; When `reservoir-active?` holds and uninjected <19-larva Hatcheries still lack an inject cast,
      ;; hold 25..49e Queens off Creep Tumors so `inject-larva` strictly leads creep-tumor spend.
      (define all-hatches-injected-now?
-       (= (length inject-pairs-rev) (length uninjected-hs)))
+       (for/and ([h (in-list uninjected-hs)])
+         (set-member? claimed-uninjected-hids (macro-hatchery-info-tag h))))
      (define all-hatches-covered?
-       (= (set-count claimed-inject-hids) (length uninjected-hs)))
+       (for/and ([h (in-list uninjected-hs)])
+         (set-member? claimed-inject-hids (macro-hatchery-info-tag h))))
      (define reservoir-blocks-25e-creep?
        (and reservoir-active? (not all-hatches-injected-now?)))
      (define zero-tumor-catchup?

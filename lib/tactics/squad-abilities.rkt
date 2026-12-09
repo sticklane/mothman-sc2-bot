@@ -71,6 +71,7 @@
 (define STIMPACK-MIN-HP-FRAC 0.65)           ; governor-param: minimum HP fraction required to trigger Stim
 (define STIMPACK-TRIGGER-RANGE 8.5)          ; physics: 8.5t bio engage range to trigger batched Stimpack
 (define SIEGE-ENGAGE-MAX-RANGE 15.5)         ; physics: 15.5t pre-contact siege anticipation range (13.0t weapon + 2.5t closing lead)
+(define SIEGE-PRE-SIEGE-LINE-RANGE 16.5)     ; physics: 16.5t proactive pre-siege line range vs enemy Siege Tanks / Lurkers before entering 13.0t fire
 (define SIEGE-ENGAGE-STATIC-MAX-RANGE 13.2)  ; physics: 13.2t standoff re-siege threshold vs stationary structures/non-closing
 (define SIEGE-ENGAGE-MIN-RANGE 5.5)          ; physics: avoid sieging inside close melee surround
 (define LURKER-BURROW-TALONS-RANGE 7.8)      ; physics: <= 8.0t fast-burrow Lurker range with Adaptive Talons
@@ -1478,14 +1479,18 @@
         (cond
           [(and (eq? usym 'siege-tank)
                 (>= (- frame (hash-ref mode-ht0d (cons uid 'offscreen-siege-try) -9999)) 16)) ; physics: 16f off-screen retry cd
-           (define d-gnd
-             (for/fold ([md 999.0]) ([ee (in-list (fp-grid-query-radius eg-all ux uy 15.0))]) ; physics: 15.0t pre-siege contact envelope
+           (define-values (d-gnd has-e-siege?)
+             (for/fold ([md 999.0] [hs? #f])
+                       ([ee (in-list (fp-grid-query-radius eg-all ux uy SIEGE-PRE-SIEGE-LINE-RANGE))]) ; physics: 16.5t pre-siege Tank-line scan
+               (define esym (fp-entry-sym ee))
                (if (and (not (fp-entry-air? ee))
                         (or (fp-entry-combat? ee)
-                            (memq (fp-entry-sym ee) '(bunker photon-cannon spine-crawler planetary-fortress))))
-                   (flmin md (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
-                   md)))
-           (when (and (fl>= d-gnd SIEGE-ENGAGE-MIN-RANGE) (fl<= d-gnd 15.0))
+                            (memq esym '(bunker photon-cannon spine-crawler planetary-fortress))))
+                   (values (flmin md (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+                           (or hs? (memq esym '(siege-tank siege-tank-sieged lurker-burrowed lurker-mp-burrowed))))
+                   (values md hs?))))
+           (define off-max-r (if has-e-siege? SIEGE-PRE-SIEGE-LINE-RANGE SIEGE-ENGAGE-MAX-RANGE))
+           (when (and (fl>= d-gnd SIEGE-ENGAGE-MIN-RANGE) (fl<= d-gnd off-max-r))
              (hash-set! tank-cg-ht osid0 (cons uid (hash-ref tank-cg-ht osid0 '()))))]
           [(and (eq? usym 'widow-mine)
                 (not (eq? (hash-ref u 'burrowed #f) #t))
@@ -1498,6 +1503,7 @@
   (for ([(tsid ttags) (in-hash tank-cg-ht)] #:when (> (rem-off-fn) 0))
     (when (emit-batch! (tactical-command-batch tsid 'control-group #f 'batch-ability-no-target 'siege-mode (reverse ttags) 0 #f #f #f))
       (for ([tid (in-list ttags)] #:when (hash-has-key? acted-tags tid))
+        (hash-set! mode-ht0d tid frame)
         (hash-set! mode-ht0d (cons tid 'offscreen-siege-try) frame)
         (hash-set! mode-ht0d (cons tid 'tank-last-contact-f) frame))))
   (for ([(msid mtags) (in-hash mine-cg-ht)] #:when (> (rem-off-fn) 0))
@@ -1650,9 +1656,28 @@
                               (fl> (dist2d ux uy gx gy) vg-d)
                               (not (pass-0d-any-real-enemy-within? fp ux uy 15.0))))) ; physics: 15.0t zero-enemy unroot clearance
             (hash-set! by-ab unroot-ab (cons uid (hash-ref by-ab unroot-ab '()))))))
+      (define total-main-tanks
+        (for/fold ([c 0]) ([u (in-list main-us)])
+          (if (memq (uh-sym u) '(siege-tank siege-tank-sieged)) (+ c 1) c)))
+      (define any-enemy-combat-22-main?
+        (or (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) scx scy 26.0 ; physics: 26.0t active Tank-line engagement envelope
+                                  (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                  #:include-bldgs? #f)
+            (for/or ([u (in-list main-us)] #:when (eq? (uh-sym u) 'siege-tank-sieged))
+              (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+                (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 26.0 ; physics: 26.0t around sieged Tanks themselves
+                                      (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                      #:include-bldgs? #f)))))
       (for ([ab (in-list '(unsiege morph-liberator-aa lurker-unburrow widow-mine-unburrow))]
             #:when (and (> (rem-off-fn) 0) (pair? (hash-ref by-ab ab '()))))
-        (define tags (reverse (hash-ref by-ab ab '())))
+        (define raw-tags (reverse (hash-ref by-ab ab '())))
+        ;; Preserve <=50% covering fire whenever unsieging a >=4-Tank line offscreen (even if enemy Tank briefly fogs)
+        (define tags
+          (if (and (eq? ab 'unsiege)
+                   (>= total-main-tanks 4)
+                   (> (length raw-tags) (quotient total-main-tanks 2)))
+              (take raw-tags (max 1 (quotient total-main-tanks 2)))
+              raw-tags))
         (when (emit-batch!
                (tactical-command-batch 'main-army 'control-group #f
                                        'batch-ability-no-target ab tags 0 #f #f #f))
@@ -3331,15 +3356,19 @@
               (for/or ([u (in-list all-squad-tanks)])
                 (and (eq? (uh-sym u) 'siege-tank-sieged)
                      (>= (tank-blind-nofire-frames u) 160))))) ; pro-data: >=160f blind low-ground lock suppresses standoff pullback
-       (define (enemy-combat-closing-for-siege? ux uy)
-         (define-values (closing-v? army-cnt)
-           (for/fold ([cv? #f] [cnt 0])
-                     ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) ux uy SIEGE-ENGAGE-MAX-RANGE))]
+       (define (eff-siege-engage-max-r ux uy)
+         ;; W50-P1-4: Proactively pre-siege at 16.5t vs enemy Siege Tanks / Lurkers (before entering 13.0t fire)
+         ;; and at 15.5t vs closing enemy combat units or >=6.0 supply enemy ground combat armies!
+         (define-values (has-enemy-siege? closing-v? gnd-army-sup)
+           (for/fold ([hs? #f] [cv? #f] [gsup 0.0])
+                     ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) ux uy SIEGE-PRE-SIEGE-LINE-RANGE))]
                       #:when (and (not (fp-entry-air? ee))
                                   (not (fp-entry-bldg? ee))
                                   (fp-entry-combat? ee)
                                   (or (enemy-hash-live-visible? (fp-entry-unit ee))
                                       (point-has-spotter-or-scan-sight? (fp-entry-x ee) (fp-entry-y ee)))))
+             (define esym (fp-entry-sym ee))
+             (define is-siege? (memq esym '(siege-tank siege-tank-sieged lurker-burrowed lurker-mp-burrowed)))
              (define eu (fp-entry-unit ee))
              (define vx (if (hash? eu) (to-fl (hash-ref eu 'vx 0.0) 0.0) 0.0))
              (define vy (if (hash? eu) (to-fl (hash-ref eu 'vy 0.0) 0.0) 0.0))
@@ -3353,21 +3382,52 @@
                      (fl+ (fl* vx (fl/ dx d)) (fl* vy (fl/ dy d))))
                    0.0))
              (define closing-u? (and (fl> spd 0.0) (fl> proj (fl* 0.15 spd)))) ; physics: d_dist/dt < 0 closing velocity
-             (values (or cv? closing-u?)
-                     (if closing-u? (+ cnt 1) cnt))))
-         (or closing-v? (>= army-cnt 3))) ; pro-data: closing enemy unit or >=3 approaching ground units pre-siege at 15.5t (stationary stays 13.2t)
-       (define (eff-siege-engage-max-r ux uy)
-         (if (enemy-combat-closing-for-siege? ux uy) SIEGE-ENGAGE-MAX-RANGE SIEGE-ENGAGE-STATIC-MAX-RANGE))
+             (define d-e (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+             (values (or hs? is-siege?)
+                     (or cv? (and (fl<= d-e SIEGE-ENGAGE-MAX-RANGE) closing-u?))
+                     (if (fl<= d-e SIEGE-ENGAGE-MAX-RANGE) (fl+ gsup (flmax 0.5 (fp-entry-sup ee))) gsup))))
+         (cond
+           [has-enemy-siege? SIEGE-PRE-SIEGE-LINE-RANGE] ; physics: 16.5t pre-siege line before entering enemy 13.0t Tank/Lurker range
+           [(or closing-v? (fl>= gnd-army-sup 6.0)) SIEGE-ENGAGE-MAX-RANGE] ; pro-data: closing enemy or >=6.0 supply ground combat army pre-sieges at 15.5t
+           [else SIEGE-ENGAGE-STATIC-MAX-RANGE]))
+       (define (tank-holding-siege-line? u)
+         ;; W50-P1-4: Hold pre-sieged Tanks steady inside <=16.5t enemy Tank/Lurker line, or during 'stage
+         ;; while enemy combat is <=22.0t / <403f post-contact dwell, preventing TvT morph churn!
+         (define tid (uh-tag u))
+         (define-values (ux uy) (uh-xy u cam-x cam-y))
+         (define lcf (hash-ref mode-last-ht (cons tid 'tank-last-contact-f) -9999))
+         (define recent-c18?
+           (and (>= lcf 0) (>= frame lcf) (< (- frame lcf) SIEGE-CONTACT-HOLD-DWELL-FRAMES)))
+         (define enemy-tank-in-line?
+           (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy SIEGE-PRE-SIEGE-LINE-RANGE
+                                 (lambda (ee _d2)
+                                   (and (memq (fp-entry-sym ee) '(siege-tank siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
+                                        (or (enemy-hash-live-visible? (fp-entry-unit ee))
+                                            (point-has-spotter-or-scan-sight? (fp-entry-x ee) (fp-entry-y ee)))))
+                                 #:include-bldgs? #f))
+         (define enemy-combat-in-22?
+           (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 22.0 ; physics: 22.0t SiegeTank dwell hold envelope
+                                 (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                 #:include-bldgs? #f))
+         (or enemy-tank-in-line?
+             (and (eq? sstate 'stage) (or enemy-combat-in-22? recent-c18?))))
        (define (tank-in-resige-envelope? u)
          (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
            (if (eq? (uh-sym u) 'siege-tank)
-               (fl<= (nearest-live-or-spotted-ground-enemy-dist-to ux uy) (eff-siege-engage-max-r ux uy)) ; physics: 15.5t closing / 13.2t static re-siege
+               (fl<= (nearest-live-or-spotted-ground-enemy-dist-to ux uy) (eff-siege-engage-max-r ux uy)) ; physics: 16.5t Tank-line / 15.5t army / 13.2t static re-siege
                (or (fl<= (nearest-live-or-spotted-ground-enemy-dist-to ux uy) 13.0) ; physics: 13.0t live/spotted weapon range
+                   (tank-holding-siege-line? u)
                    (and (< (tank-blind-nofire-frames u) 160) ; pro-data: <160f pre-timeout fog-snapshot hold
                         (fl<= (nearest-ground-enemy-dist-to ux uy) 13.0))))))
+       (define stage-enemy-combat-22?
+         (and (eq? sstate 'stage)
+              (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) scx scy 22.0 ; physics: 22.0t staging Tank-line contact horizon
+                                    (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                    #:include-bldgs? #f)))
        (define tank-lf-plan
          (if (and (>= (length all-squad-tanks) 2)
                   (memq sstate '(stage commit))
+                  (not stage-enemy-combat-22?)
                   (not (eq? sid 'home-defense))
                   (or any-live-or-spotted-gnd-e?
                       (and (not any-blind-locked-tank?)
@@ -3413,21 +3473,23 @@
                            (and (memq (fp-entry-sym ee) '(zealot zergling baneling ultralisk dark-templar broodling probe drone scv))
                                 (>= f-bio-cnt 1)))))))) ; physics: never siege onto melee enemy hugging friendly Bio
        (define siege-up-tags
-         (for/list ([u (in-list onscreen-units)]
-                    #:when (let ([t (uh-tag u)]
-                                 [lf-act (hash-ref tank-lf-plan (uh-tag u) #f)])
-                             (and (not (hash-has-key? support-set t))
-                                  (not (hash-has-key? acted-tags t))
-                                  (eq? (uh-sym u) 'siege-tank)
-                                  (not (and (pair? lf-act) (eq? (car lf-act) 'step-forward)))
-                                  (reenter-siege-ready? t)
-                                  (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                                    (define nd (nearest-live-or-spotted-ground-enemy-dist-to ux uy))
-                                    (define smax (eff-siege-engage-max-r ux uy))
-                                    (and (fl>= nd SIEGE-ENGAGE-MIN-RANGE)
-                                         (fl<= nd smax)
-                                         (tank-has-splash-safe-siege-target? ux uy smax))))))
-           (uh-tag u)))
+         (if (eq? sstate 'retreat)
+             '()
+             (for/list ([u (in-list onscreen-units)]
+                        #:when (let ([t (uh-tag u)]
+                                     [lf-act (hash-ref tank-lf-plan (uh-tag u) #f)])
+                                 (and (not (hash-has-key? support-set t))
+                                      (not (hash-has-key? acted-tags t))
+                                      (eq? (uh-sym u) 'siege-tank)
+                                      (not (and (pair? lf-act) (eq? (car lf-act) 'step-forward)))
+                                      (reenter-siege-ready? t)
+                                      (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+                                        (define nd (nearest-live-or-spotted-ground-enemy-dist-to ux uy))
+                                        (define smax (eff-siege-engage-max-r ux uy))
+                                        (and (fl>= nd SIEGE-ENGAGE-MIN-RANGE)
+                                             (fl<= nd smax)
+                                             (tank-has-splash-safe-siege-target? ux uy smax))))))
+               (uh-tag u))))
        (when (pair? siege-up-tags)
          (when (emit-batch!
                 (tactical-command-batch sid 'viewport-type-click #t
@@ -3480,10 +3542,11 @@
                                           (and (mode-dwell-ready? tid)
                                                (or (eq? sstate 'retreat) (not recent-c18?))
                                                (fl> (nearest-tank-hold-dist-to ux uy) far-unsiege-thresh))
-                                          (and (>= (- frame (hash-ref mode-last-ht tid -9999)) 160) ; pro-data: 160f blind uphill siege timeout
+                                          (and (not (tank-holding-siege-line? u))
+                                               (>= (- frame (hash-ref mode-last-ht tid -9999)) 160) ; pro-data: 160f blind uphill siege timeout
                                                (>= (tank-blind-nofire-frames u) 160)
                                                (fl> (nearest-live-or-spotted-ground-enemy-dist-to ux uy)
-                                                    (if multi-tank-line? 18.0 13.0)) ; physics: live visible 13..18t Tank duel uses fractional leapfrog cap
+                                                    (if multi-tank-line? 18.0 SIEGE-PRE-SIEGE-LINE-RANGE)) ; physics: live visible 13..18t Tank duel uses fractional leapfrog cap
                                                (fl<= (nearest-ground-enemy-dist-to ux uy)
                                                      (if multi-tank-line? 14.5 18.0)))))))) ; physics: <=14.5t blind fog-snapshot cliff lock
              (uh-tag u)))
@@ -3495,6 +3558,7 @@
                           #:when (let ([tid (uh-tag u)])
                                    (and (owned-by-this-squad? tid)
                                         (not (memv tid base-far-idle-unsiege))
+                                        (not (tank-holding-siege-line? u))
                                         (>= (- frame (hash-ref mode-last-ht tid -9999)) 160) ; pro-data: >=160f no-fire dwell
                                         (>= (max (tank-blind-nofire-frames u) (tank-oor-frames u)) 160)
                                         (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
@@ -3503,16 +3567,18 @@
          (define enemy-threat-in-24t?
            (and (pair? commit-oor-160-tanks)
                 (for/or ([u (in-list commit-oor-160-tanks)])
-                  (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                    (fp-grid-ormap-within
-                     (frame-perception-enemy-all-grid fp) ux uy 28.0 ; physics: 28.0t enemy siege/threat overwatch horizon (covers full 26.5t leapfrog envelope)
-                     (lambda (ee _d2)
-                       (or (memq (fp-entry-sym ee)
-                                 '(siege-tank siege-tank-sieged planetary-fortress bunker photon-cannon
-                                   spine-crawler lurker lurker-mp lurker-burrowed lurker-mp-burrowed
-                                   colossus immortal thor thor-ap liberator-ag disruptor))
-                           (and (not (fp-entry-air? ee)) (fp-entry-combat? ee))))
-                     #:include-bldgs? #t)))))
+                  (define lcf (hash-ref mode-last-ht (cons (uh-tag u) 'tank-last-contact-f) -9999))
+                  (or (and (>= lcf 0) (>= frame lcf) (<= (- frame lcf) 448)) ; pro-data: 448f (20s) recent fog-contact overwatch retention
+                      (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+                        (fp-grid-ormap-within
+                         (frame-perception-enemy-all-grid fp) ux uy 28.0 ; physics: 28.0t enemy siege/threat overwatch horizon (covers full 26.5t leapfrog envelope)
+                         (lambda (ee _d2)
+                           (or (memq (fp-entry-sym ee)
+                                     '(siege-tank siege-tank-sieged planetary-fortress bunker photon-cannon
+                                       spine-crawler lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                       colossus immortal thor thor-ap liberator-ag disruptor))
+                               (and (not (fp-entry-air? ee)) (fp-entry-combat? ee))))
+                         #:include-bldgs? #t))))))
          (define commit-deadzone-unsiege
            (cond
              [(null? commit-oor-160-tanks) '()]
@@ -3529,7 +3595,16 @@
                 (sort commit-oor-160-tanks >
                       #:key (lambda (tu) (let-values ([(ux uy) (uh-xy tu cam-x cam-y)]) (dist2d ux uy lfx lfy)))))
               (map uh-tag (take rear-sorted (min slots (length rear-sorted))))]))
-         (define far-idle-unsiege (append base-far-idle-unsiege commit-deadzone-unsiege))
+         (define max-far-unsiege-cap
+           (max 1 (min (quotient (length all-squad-tanks) 2)
+                       (exact-ceiling (* 0.33 (length all-squad-tanks)))))) ; governor-param: <=33..50% fractional Tank unsiege preserves covering fire
+         (define raw-far-idle-unsiege (append base-far-idle-unsiege commit-deadzone-unsiege))
+         (define far-idle-unsiege
+           (if (and (or enemy-threat-in-24t? (pair? base-far-idle-unsiege))
+                    (>= (length all-squad-tanks) 4)
+                    (> (length raw-far-idle-unsiege) max-far-unsiege-cap))
+               (take raw-far-idle-unsiege max-far-unsiege-cap)
+               raw-far-idle-unsiege))
          (define far-unsiege-sel
            (cond
              [(= (length far-idle-unsiege) (length sieged-tanks)) 'viewport-type-click]
@@ -3550,9 +3625,11 @@
            [else
             (define unsiege-tags
               (for/list ([(tid act) (in-hash tank-lf-plan)]
-                         #:when (and (eq? act 'unsiege)
-                                     (hash-has-key? seen-onscreen tid)
-                                     (not (hash-has-key? acted-tags tid))))
+                         #:when (let ([tu (fp-ally-unit-by-tag fp tid)])
+                                  (and (eq? act 'unsiege)
+                                       (hash-has-key? seen-onscreen tid)
+                                       (not (hash-has-key? acted-tags tid))
+                                       (or (not tu) (not (tank-holding-siege-line? tu))))))
                 tid))
             (when (and (> rem-batches 0) (pair? unsiege-tags))
               (when (emit-batch!

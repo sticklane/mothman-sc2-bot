@@ -686,7 +686,7 @@
          (define tvt-sp-tl-upper
            (if (and (>= n-rdy 3) (not fusion-core-rdy?)) (- n-rdy 2) (sub1 n-rdy))) ; pro-data: keep >= 1..2 Starport Reactors in TvT air war
          (clamp-int raw-target-tl
-                    (if (or sp-need-detector-tl? (> sp-bc-tl-floor 0)) (max 1 sp-bc-tl-floor) 0)
+                    (if (or sp-need-detector-tl? fusion-core-rdy? (> sp-bc-tl-floor 0)) (max 1 sp-bc-tl-floor) 0)
                     (max sp-bc-tl-floor tvt-sp-tl-upper))]
         [multi-sp-mixed?
          (define sp-tl-upper
@@ -1692,11 +1692,40 @@
                   (>= workers 40)) ; pro-data: >= 40 SCVs on 3 bases
              2
              0))
+       (define enemy-air-combat-sup-inf
+         (+ enemy-cap-air-sup-inf
+            (* 2.0 (+ (en-u-max-inf 'viking-fighter) (en-u-max-inf 'viking))) ; sc2-constant: 2 supply per Viking
+            (* 3.0 (+ (en-u-max-inf 'liberator) (en-u-max-inf 'liberator-ag))) ; sc2-constant: 3 supply per Liberator
+            (* 3.0 (en-u-max-inf 'banshee)) ; sc2-constant: 3 supply per Banshee
+            (* 2.0 (en-u-max-inf 'mutalisk)) ; sc2-constant: 2 supply per Mutalisk
+            (* 2.0 (en-u-max-inf 'corruptor)) ; sc2-constant: 2 supply per Corruptor
+            (* 3.0 (en-u-max-inf 'viper)) ; sc2-constant: 3 supply per Viper
+            (* 2.0 (en-u-max-inf 'phoenix)) ; sc2-constant: 2 supply per Phoenix
+            (* 4.0 (en-u-max-inf 'void-ray)) ; sc2-constant: 4 supply per Void Ray
+            (* 3.0 (en-u-max-inf 'oracle)))) ; sc2-constant: 3 supply per Oracle
+       (define terran-heavy-air-war?
+         (and (eq? race 'Terran)
+              (or (>= enemy-air-combat-sup-inf 18.0) ; sc2-constant: >= 18 supply enemy air-combat fleet unlocks 3rd Starport
+                  (>= enemy-bc-cnt-inf 2.0) ; sc2-constant: >= 2 confirmed enemy Battlecruisers unlocks 3rd Starport
+                  (>= enemy-cap-ships-inf 2.0)))) ; sc2-constant: >= 2 confirmed enemy capital ships unlocks 3rd Starport
+       (define terran-mass-cap-air-war?
+         (and (eq? race 'Terran)
+              (or (>= enemy-cap-ships-inf 4.0) ; sc2-constant: >= 4 enemy capital ships scales 4..5 Starports
+                  enemy-cap-air-dominant-inf?)))
+       (define sp-combat-share
+         (max 0.0 (- sp-share (ht-fl comp-mix 'medivac 0.0)))) ; physics: exclude Bio-support Medivac from Mech/Air share
+       (define terran-bio-heavy?
+         (and (eq? race 'Terran)
+              (not enemy-cap-air-dominant-inf?)
+              (not terran-mass-cap-air-war?)
+              (>= rax-share 0.35))) ; pro-data: >= 35% Bio composition share marks Bio-centric Terran
        (define terran-mech-air-heavy?
          (and (eq? race 'Terran)
-              (or terran-cap-air-active?
+              (or terran-mass-cap-air-war?
                   enemy-cap-air-dominant-inf?
-                  (>= (+ fac-share sp-share) INFRA-MECH-AIR-HEAVY-SHARE))))
+                  (and terran-cap-air-active? (< rax-share 0.35))
+                  (and (not terran-bio-heavy?)
+                       (>= (+ fac-share sp-combat-share) INFRA-MECH-AIR-HEAVY-SHARE)))))
        (define protoss-tech-heavy?
          (and (eq? race 'Protoss)
               (or (> protoss-cap-sg-target 0)
@@ -1735,6 +1764,23 @@
                      (count-equivalent-structures tot 'twilight-council))
                   1) ; pro-data: >= 1 tech structure open requires >= 6 Gateways foundation before branching further
               (or (>= r-bases 3) (>= workers 34)))) ; pro-data: >= 3 bases or >= 34w 2-base economy sustains 6 Gateways
+       (define terran-bio-rax-surplus-floor
+         (if (and terran-bio-heavy?
+                  (>= r-bases 2)
+                  (or (>= r-bases 3) (>= workers 34) (>= avail-m 650.0)) ; pro-data: mature 2b (>=34w) or >=3b scales Bio Barracks
+                  (>= avail-m 450.0) ; physics: >= 450M mineral surplus converts bank into Bio production
+                  (not maxout-prim-amort-zero?))
+             (let ([base-bio-rax
+                    (cond
+                      [(>= r-bases 5) 10] ; pro-data: 5+ base Bio Terran scales to 10 Barracks
+                      [(= r-bases 4)  8] ; pro-data: 4-base Bio Terran scales to 8..10 Barracks
+                      [(and (= r-bases 3) (or (>= workers 52) (>= avail-m 600.0))) 8] ; pro-data: saturated/banked 3b Bio scales to 8 Barracks
+                      [else           5])] ; pro-data: 2-3 base banked Bio scales to 5 Barracks
+                   [surplus-extra
+                    (inexact->exact (floor (/ (max 0.0 (- avail-m 450.0)) 300.0)))]) ; physics: +1 Barracks per 300M above 450M
+               (min (if (>= r-bases 4) 10 8)
+                    (+ base-bio-rax surplus-extra)))
+             0))
        (define prim-backbone-floor0
          (if (and (>= r-bases 2)
                   (or (>= workers 28) (>= avail-m 400.0))) ; pro-data: >= 2 bases & >= 28w enforces Gate/Rax backbone
@@ -1759,11 +1805,18 @@
                       [amort (if maxout-prim-amort-zero?
                                  0
                                  (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0))))]) ; physics: +1 Rax/Gate per 350M > 600M
-                  (min INFRA-PRIM-PROD-BW-CAP
-                       (+ amort
-                          (if (and (>= r-bases 5) (>= workers 54)) ; pro-data: >= 5 bases lifts empirical cap to linear base scaling
-                              (max pro-prim-cap bb)
-                              (min pro-prim-cap bb)))))])
+                  (if maxout-prim-amort-zero?
+                      (min eff-prim-tot
+                           INFRA-PRIM-PROD-BW-CAP
+                           (if (and (>= r-bases 5) (>= workers 54)) ; pro-data: >= 5 bases lifts empirical cap to linear base scaling
+                               (max pro-prim-cap bb)
+                               (min pro-prim-cap bb)))
+                      (max terran-bio-rax-surplus-floor
+                           (min INFRA-PRIM-PROD-BW-CAP
+                                (+ amort
+                                   (if (and (>= r-bases 5) (>= workers 54)) ; pro-data: >= 5 bases lifts empirical cap to linear base scaling
+                                       (max pro-prim-cap bb)
+                                       (min pro-prim-cap bb)))))))])
              0))
        (define prim-backbone-floor
          (if protoss-midgame-gw-foundation?
@@ -1819,7 +1872,7 @@
          (define tot-fw
            (max 1e-6 (for/fold ([s 0.0]) ([v (in-hash-values family-min-weights)]) (+ s v))))
          (define high-min-overflow?
-           (>= avail-m 500.0)) ; physics: >= 500M unspent mineral float expands primary Gate/Rax sink
+           (>= avail-m 450.0)) ; physics: >= 450M unspent mineral float expands primary Gate/Rax sink
          (define surge-bank-flush?
            (and (>= avail-m 1800.0) ; physics: >= 1800M bank surge converts float into siege-breaker facilities
                 (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
@@ -1967,8 +2020,12 @@
                                  (max (* 3 r-bases) (+ prim-backbone-floor 2)) ; pro-data: >= 3-base Protoss scales Gateways to 3 * r_bases (8..10+ WarpGates)
                                  (max 6 (+ prim-backbone-floor 2))) ; pro-data: bounded 2-base Warp-Gate count when Air/Robo heavy
                              (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs))))]
-               [(and (eq? f 'starport) (or terran-mech-air-heavy? (> tvt-air-sp-target 0) (>= comp-f-share 0.35)))
-                (min 6 (+ r-bases 2))] ; pro-data: up to 5 Starports on 3b, 6 Starports on 4+b vs FastBC/Skytoss/TvT air war
+               [(and (eq? f 'starport) terran-mass-cap-air-war?)
+                (min 6 (+ r-bases 2))] ; pro-data: up to 5-6 Starports vs mass capital-air fleet (>= 4 capital ships / >= 60% cap-air)
+               [(and (eq? f 'starport) terran-heavy-air-war?)
+                3] ; pro-data: cap Terran Starports at 3 during heavy air-combat war (>= 18 air sup or >= 2 BCs/capital ships)
+               [(eq? f 'starport)
+                2] ; pro-data: cap Terran Starports at 2 outside heavy air-combat / capital-air war
                [(and (eq? f 'factory) (or terran-mech-air-heavy? (> terran-heavy-gnd-fac-target 0) (>= comp-f-share 0.30)))
                 (min 4 (add1 r-bases))] ; pro-data: up to 3..4 Factories for Thor/Tank production
                [(and (eq? f 'stargate) (or protoss-tech-heavy? (>= comp-f-share 0.35)))
@@ -1977,11 +2034,13 @@
                      (or (>= (resource-ledger-avail-gas ledger) 400)
                          (>= comp-f-share 0.45))) ; pro-data: 4+ bases & >= 400G or >= 45% share unlocks 4th tech fac
                 4]
-               [else (min 3 (max 2 r-bases))])) ; physics: cap Robo/Stargate/Factory/Starport at <=3 otherwise
+               [else (min 3 (max 2 r-bases))])) ; physics: cap Robo/Stargate/Factory at <=3 otherwise
            (define sit-fac-floor
              (if (and (>= r-bases 3) (>= workers 44) (or terran-mech-air-heavy? protoss-tech-heavy?)) ; pro-data: >= 3b & 44w unlocks empirical situation facility floor
                  (case f
-                   [(starport)          (inexact->exact (floor (ht-fl sit-fac-ht 'starport-count 0.0)))]
+                   [(starport)          (if terran-heavy-air-war?
+                                            (inexact->exact (floor (ht-fl sit-fac-ht 'starport-count 0.0)))
+                                            0)]
                    [(factory)           (inexact->exact (floor (ht-fl sit-fac-ht 'factory-count 0.0)))]
                    [(stargate)          (if (>= comp-f-share 0.25)
                                             (inexact->exact (floor (ht-fl sit-fac-ht 'stargate-count 0.0)))
@@ -1998,17 +2057,22 @@
                      (max (if (and terran-cap-air-active? (>= rdy-refineries 2)) 2 0) ; physics: >= 2 Refineries guarantees >= 2 Starports vs capital air
                           tvt-air-sp-target
                           (cond
-                            [(and (or terran-mech-air-heavy? (>= comp-f-share 0.42))
+                            [(and terran-mass-cap-air-war?
                                   (>= comp-f-share 0.30)
                                   (>= r-bases 4)
-                                  (>= workers 48)) ; pro-data: >= 48w on 4+ bases unlocks 4..5 Starports vs capital air
+                                  (>= workers 48)) ; pro-data: >= 48w on 4+ bases unlocks 4..5 Starports vs mass capital air
                              (if (>= comp-f-share 0.42) 5 4)]
-                            [(and (or terran-mech-air-heavy? (>= comp-f-share 0.35))
+                            [(and terran-mass-cap-air-war?
                                   (>= comp-f-share 0.25)
                                   (>= r-bases 3)
-                                  (>= workers 42)) ; pro-data: >= 42w on 3 bases unlocks 3..4 Starports vs capital air
+                                  (>= workers 42)) ; pro-data: >= 42w on 3 bases unlocks 3..4 Starports vs mass capital air
                              (if (>= comp-f-share 0.40) 4 3)]
-                            [(and (>= comp-f-share 0.30) (>= r-bases 2) (>= workers 34)) 2] ; pro-data: 2-base 2-Starport air counter
+                            [(and terran-heavy-air-war?
+                                  (>= comp-f-share 0.25)
+                                  (>= r-bases 3)
+                                  (>= workers 42)) ; pro-data: >= 42w on >= 3b unlocks 3rd Starport during heavy air-combat war
+                             3]
+                            [(and (>= comp-f-share 0.30) (>= r-bases 2) (>= workers 34)) 2] ; pro-data: 2-base 2-Starport air support
                             [(and (>= r-bases 3) (>= workers 48) (>= sec 390.0) (>= comp-f-share 0.22)
                                   (or (>= (resource-ledger-avail-gas ledger) 100) (>= (resource-ledger-g-rate-sec ledger) 3.0)))
                              2]
@@ -2041,12 +2105,14 @@
            (define f-min
              (cond
                [(memq f '(barracks gateway))
-                (max (if (> gw-proxy-disc 0) 2 0) ; pro-data: rebuild >= 2 home Gateways when unescorted proxies excluded
-                     (cond
-                       [(> prim-backbone-floor 0) prim-backbone-floor]
-                       [(> phi 0.10) 1] ; governor-param: > 0.10 comp share keeps >= 1 Gate/Rax pre-32w
-                       [else 0]))]
-               [else (min tech-fac-floor vespene-flow-cap)]))
+                (let ([raw-fmin
+                       (max (if (> gw-proxy-disc 0) 2 0) ; pro-data: rebuild >= 2 home Gateways when unescorted proxies excluded
+                            (cond
+                              [(> prim-backbone-floor 0) prim-backbone-floor]
+                              [(> phi 0.10) 1] ; governor-param: > 0.10 comp share keeps >= 1 Gate/Rax pre-32w
+                              [else 0]))])
+                  (if maxout-prim-have10? (min f-max raw-fmin) raw-fmin))]
+               [else (min f-max tech-fac-floor vespene-flow-cap)]))
            (define max-prim-cap
              (if (memq f '(barracks gateway))
                  (min INFRA-PRIM-PROD-BW-CAP (+ (* 4 r-bases) bank-amort-prim-facs 8))

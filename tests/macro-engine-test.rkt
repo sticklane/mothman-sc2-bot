@@ -29,6 +29,7 @@
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/plan/macro-ability-policy.rkt"
+         "../lib/plan/pro-curves.rkt"
          "../lib/plan/endgame-supply-cycling.rkt"
          "../lib/plan/worker-saturation-policy.rkt"
          "../lib/macro/macro-types.rkt"
@@ -7020,6 +7021,293 @@
   (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'spire))
                      (ledger-committed-requests ldg-af-z))
               "w49-l3-4c: Winning-endgame Zerg sweep (>=12m, >=90 sup, >=45s 0-vis vs T, 0 flyers) unlocks 1 Spire"))
+
+;; =============================================================================
+;; Wave 50 Lane 1: Unclamped Macro Worker Saturation (W50-P0-1) & Terran Bio
+;; Barracks 8-10 / Starport 2-3 Cap Infra Scaling (W50-P1-4)
+;; =============================================================================
+(printf "[W50-L1] Verifying Wave 50 Lane 1 Unclamped W*, Zerg 4:30 Drone Split, & Terran 8-10 Rax / <=2-3 Starport Cap...\n")
+(let ()
+  ;; (1) pro-curves contract preservation + pro-macro-target-workers-at physical saturation
+  (check-true (<= (pro-target-workers-at 'Terran 'Terran 6720) 35.0)
+              "w50-l1-1a: Legacy pro-target-workers-at preserves empirical curve contract")
+  (check-true (>= (pro-macro-target-workers-at 'Terran 'Terran 6720 #:active-bases 2 #:active-geysers 2) 42.0)
+              "w50-l1-1b: pro-macro-target-workers-at targets >= 42w on unbreached 2b+2g at 5:00")
+  (check-true (>= (pro-macro-target-workers-at 'Protoss 'Protoss 9408 #:active-bases 3 #:active-geysers 4) 60.0)
+              "w50-l1-1c: pro-macro-target-workers-at targets >= 60w on unbreached 3b+4g at 7:00")
+
+  ;; (2) Unbreached 2-3 base TvT / TvP / PvP / ZvP at 5:00 (6720f) and 7:00 (9408f)
+  (define fp-t-2b-5m
+    (build-frame-perception
+     6720
+     (for/list ([i (in-range 8)]) (mk-fp-unit (+ 701 i) 'marine (+ 44.0 (* 0.3 i)) 34.0))
+     (list (mk-fp-unit 801 'orbital-command 32.0 32.0) (mk-fp-unit 802 'orbital-command 52.0 32.0)
+           (mk-fp-unit 803 'barracks 38.0 36.0) (mk-fp-unit 804 'factory 38.0 40.0) (mk-fp-unit 805 'starport 38.0 44.0))
+     (list (mk-fp-unit 961 'marine 140.0 130.0) (mk-fp-unit 962 'marine 142.0 130.0))
+     '()
+     #:race 'Terran #:minerals 320 #:vespene 110 #:supply-used 46 #:supply-cap 62))
+  (define owm-t-5m
+    (mk-owm-summary #:frame 6720 #:enemy-race 'Terran #:confirmed-bases 2 #:confirmed-geysers 2
+                    #:believed-army-sup 12 #:believed-army-val 900 #:imminent-sup 4
+                    #:known-units (hasheq 'marine 8 'siege-tank 1)
+                    #:known-bldgs (hasheq 'orbital-command 2 'barracks 2 'factory 1)))
+  (define inp-tvt-5m
+    (mk-step-input #:frame 6720 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 320 #:gas 110 #:supply-used 46 #:supply-cap 62
+                   #:mineral-harvesters 26 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'refinery 2
+                                         'barracks 2 'barracks-techlab 1 'barracks-reactor 1
+                                         'factory 1 'factory-techlab 1 'starport 1)
+                   #:open-slots (hasheq 'worker 26 'townhall-any 2 'barracks-reactor 2)
+                   #:units (hasheq 'scv 32 'marine 8 'siege-tank 1)
+                   #:perception fp-t-2b-5m #:owm owm-t-5m))
+  (define plan-tvt-5m
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-tvt-5m) inp-tvt-5m #f))
+  (check-true (>= (worker-expand-plan-worker-target plan-tvt-5m) 42)
+              (format "w50-l1-2a: Unbreached 2b TvT at 5:00 targets W* >= 42 instead of 33 (got ~a)"
+                      (worker-expand-plan-worker-target plan-tvt-5m)))
+
+  (define inp-tvp-5m
+    (struct-copy macro-step-input inp-tvt-5m
+                 [enemy-race 'Protoss]
+                 [ready-bldg-counts (hasheq 'orbital-command 2 'supply-depot 5 'refinery 3
+                                            'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                            'factory 1 'starport 1)]
+                 [total-bldg-counts (hasheq 'orbital-command 2 'supply-depot 5 'refinery 3
+                                            'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                            'factory 1 'starport 1)]
+                 [owm (mk-owm-summary #:frame 6720 #:enemy-race 'Protoss #:confirmed-bases 2
+                                      #:believed-army-sup 12 #:believed-army-val 950 #:imminent-sup 4
+                                      #:known-units (hasheq 'stalker 4 'adept 2)
+                                      #:known-bldgs (hasheq 'nexus 2 'gateway 3 'robotics-facility 1))]))
+  (define plan-tvp-5m
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-tvp-5m) inp-tvp-5m #f))
+  (check-true (>= (worker-expand-plan-worker-target plan-tvp-5m) 45)
+              (format "w50-l1-2b: Unbreached 2b+3g TvP at 5:00 targets W* >= 45 instead of 34 (got ~a)"
+                      (worker-expand-plan-worker-target plan-tvp-5m)))
+
+  (define fp-p-2b-5m
+    (build-frame-perception
+     6720
+     (for/list ([i (in-range 5)]) (mk-fp-unit (+ 721 i) 'stalker (+ 44.0 (* 0.5 i)) 34.0))
+     (list (mk-fp-unit 821 'nexus 32.0 32.0) (mk-fp-unit 822 'nexus 52.0 32.0)
+           (mk-fp-unit 823 'gateway 38.0 36.0) (mk-fp-unit 824 'robotics-facility 38.0 40.0))
+     (list (mk-fp-unit 971 'stalker 142.0 132.0))
+     '()
+     #:race 'Protoss #:minerals 300 #:vespene 140 #:supply-used 46 #:supply-cap 62))
+  (define inp-pvp-5m
+    (mk-step-input #:frame 6720 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 300 #:gas 140 #:supply-used 46 #:supply-cap 62
+                   #:mineral-harvesters 24 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'assimilator 2 'gateway 3
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:open-slots (hasheq 'worker 24 'townhall-any 2 'gateway 3)
+                   #:units (hasheq 'probe 30 'stalker 6 'immortal 1)
+                   #:perception fp-p-2b-5m
+                   #:owm (mk-owm-summary #:frame 6720 #:enemy-race 'Protoss #:confirmed-bases 2
+                                         #:believed-army-sup 14 #:believed-army-val 1050 #:imminent-sup 4
+                                         #:known-units (hasheq 'stalker 6)
+                                         #:known-bldgs (hasheq 'nexus 2 'gateway 3 'robotics-facility 1))))
+  (define plan-pvp-5m
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-pvp-5m) inp-pvp-5m #f))
+  (check-true (>= (worker-expand-plan-worker-target plan-pvp-5m) 42)
+              (format "w50-l1-2c: Unbreached 2b PvP at 5:00 targets W* >= 42 instead of 32 (got ~a)"
+                      (worker-expand-plan-worker-target plan-pvp-5m)))
+
+  (define fp-t-3b-7m
+    (build-frame-perception
+     9408
+     (for/list ([i (in-range 14)]) (mk-fp-unit (+ 741 i) 'marine (+ 62.0 (* 0.3 i)) 34.0))
+     (list (mk-fp-unit 841 'orbital-command 32.0 32.0) (mk-fp-unit 842 'orbital-command 52.0 32.0)
+           (mk-fp-unit 843 'orbital-command 72.0 32.0)
+           (mk-fp-unit 844 'barracks 38.0 36.0) (mk-fp-unit 845 'factory 38.0 40.0) (mk-fp-unit 846 'starport 38.0 44.0))
+     (list (mk-fp-unit 981 'stalker 144.0 132.0))
+     '()
+     #:race 'Terran #:minerals 420 #:vespene 180 #:supply-used 76 #:supply-cap 102))
+  (define inp-tvt-7m
+    (mk-step-input #:frame 9408 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 420 #:gas 180 #:supply-used 76 #:supply-cap 102
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 10 'refinery 4
+                                         'barracks 5 'barracks-techlab 2 'barracks-reactor 3
+                                         'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 3)
+                   #:units (hasheq 'scv 48 'marine 14 'marauder 4 'siege-tank 4 'medivac 2)
+                   #:perception fp-t-3b-7m
+                   #:owm (mk-owm-summary #:frame 9408 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 26 #:believed-army-val 1950 #:imminent-sup 6
+                                         #:known-units (hasheq 'marine 14 'siege-tank 4)
+                                         #:known-bldgs (hasheq 'orbital-command 3 'barracks 5 'factory 2))))
+  (define plan-tvt-7m
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-tvt-7m) inp-tvt-7m #f))
+  (check-true (>= (worker-expand-plan-worker-target plan-tvt-7m) 60)
+              (format "w50-l1-2d: Unbreached 3b+4g TvT at 7:00 targets W* >= 60 instead of 42/48 (got ~a)"
+                      (worker-expand-plan-worker-target plan-tvt-7m)))
+
+  (define fp-p-3b-7m
+    (build-frame-perception
+     9408
+     (for/list ([i (in-range 10)]) (mk-fp-unit (+ 761 i) 'stalker (+ 62.0 (* 0.4 i)) 34.0))
+     (list (mk-fp-unit 861 'nexus 32.0 32.0) (mk-fp-unit 862 'nexus 52.0 32.0) (mk-fp-unit 863 'nexus 72.0 32.0)
+           (mk-fp-unit 864 'gateway 38.0 36.0) (mk-fp-unit 865 'robotics-facility 38.0 40.0))
+     (list (mk-fp-unit 985 'stalker 144.0 132.0))
+     '()
+     #:race 'Protoss #:minerals 420 #:vespene 180 #:supply-used 76 #:supply-cap 102))
+  (define inp-pvp-7m
+    (mk-step-input #:frame 9408 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 180 #:supply-used 76 #:supply-cap 102
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'assimilator 4 'warp-gate 6
+                                         'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 3)
+                   #:units (hasheq 'probe 48 'stalker 10 'immortal 2 'colossus 1)
+                   #:perception fp-p-3b-7m
+                   #:owm (mk-owm-summary #:frame 9408 #:enemy-race 'Protoss #:confirmed-bases 3
+                                         #:believed-army-sup 26 #:believed-army-val 1950 #:imminent-sup 6
+                                         #:known-units (hasheq 'stalker 10 'immortal 2)
+                                         #:known-bldgs (hasheq 'nexus 3 'gateway 6 'robotics-facility 1))))
+  (define plan-pvp-7m
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-pvp-7m) inp-pvp-7m #f))
+  (check-true (>= (worker-expand-plan-worker-target plan-pvp-7m) 60)
+              (format "w50-l1-2e: Unbreached 3b+4g PvP at 7:00 targets W* >= 60 instead of 42/48 (got ~a)"
+                      (worker-expand-plan-worker-target plan-pvp-7m)))
+
+  (define fp-z-3b-5m
+    (build-frame-perception
+     6720
+     (list (mk-fp-unit 781 'queen 34.0 32.0) (mk-fp-unit 782 'queen 54.0 32.0)
+           (mk-fp-unit 783 'zergling 56.0 33.0) (mk-fp-unit 784 'zergling 56.5 33.0)
+           (mk-fp-unit 785 'zergling 57.0 33.0) (mk-fp-unit 786 'zergling 57.5 33.0)
+           (mk-fp-unit 787 'roach 58.0 34.0) (mk-fp-unit 788 'roach 58.5 34.0))
+     (list (mk-fp-unit 881 'hatchery 32.0 32.0) (mk-fp-unit 882 'hatchery 52.0 32.0) (mk-fp-unit 883 'hatchery 72.0 32.0)
+           (mk-fp-unit 884 'spawning-pool 36.0 34.0))
+     (list (mk-fp-unit 988 'stalker 144.0 132.0) (mk-fp-unit 989 'stalker 146.0 132.0))
+     '()
+     #:race 'Zerg #:minerals 280 #:vespene 90 #:supply-used 46 #:supply-cap 62))
+  (define inp-zvp-5m
+    (mk-step-input #:frame 6720 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 280 #:gas 90 #:supply-used 46 #:supply-cap 62 #:larva-count 5
+                   #:mineral-harvesters 26 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:open-slots (hasheq 'worker 26 'larva 5 'townhall-any 3)
+                   #:units (hasheq 'drone 32 'queen 3 'zergling 4 'roach 2)
+                   #:perception fp-z-3b-5m
+                   #:owm (mk-owm-summary #:frame 6720 #:enemy-race 'Protoss #:confirmed-bases 2
+                                         #:believed-army-sup 10 #:believed-army-val 750 #:imminent-sup 6
+                                         #:known-units (hasheq 'stalker 3 'adept 2)
+                                         #:known-bldgs (hasheq 'nexus 2 'gateway 3 'cybernetics-core 1))))
+  (define plan-zvp-5m
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-zvp-5m) inp-zvp-5m #f))
+  (check-true (>= (worker-expand-plan-worker-target plan-zvp-5m) 54)
+              (format "w50-l1-2f: Unbreached 3b+2g ZvP at 5:00 targets W* >= 54 (got ~a)"
+                      (worker-expand-plan-worker-target plan-zvp-5m)))
+  ;; Zerg 4:30..5:00 unpressured Drone-vs-Army split vs real in-base breach
+  (check-true (>= (worker-expand-plan-zerg-worker-frac plan-zvp-5m) 0.82)
+              (format "w50-l1-2g: Unpressured 5:00 ZvP keeps zerg-worker-frac >= 0.82 instead of cutting Drones at 31 (got ~a)"
+                      (worker-expand-plan-zerg-worker-frac plan-zvp-5m)))
+  (define fp-z-breach
+    (build-frame-perception
+     6048
+     (list (mk-fp-unit 791 'zergling 50.0 32.0) (mk-fp-unit 792 'zergling 50.5 32.0))
+     (list (mk-fp-unit 891 'hatchery 32.0 32.0) (mk-fp-unit 892 'hatchery 52.0 32.0))
+     (list (mk-fp-unit 991 'adept 46.0 32.0) (mk-fp-unit 992 'adept 47.0 32.0)
+           (mk-fp-unit 993 'adept 48.0 32.0) (mk-fp-unit 994 'adept 49.0 32.0)
+           (mk-fp-unit 995 'stalker 48.0 33.0) (mk-fp-unit 996 'stalker 49.0 33.0))
+     '()
+     #:race 'Zerg #:minerals 250 #:vespene 60 #:supply-used 36 #:supply-cap 52))
+  (define inp-z-breach
+    (mk-step-input #:frame 6048 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 250 #:gas 60 #:supply-used 36 #:supply-cap 52 #:larva-count 5
+                   #:mineral-harvesters 24 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+                   #:open-slots (hasheq 'worker 24 'larva 5 'townhall-any 2)
+                   #:units (hasheq 'drone 27 'queen 2 'zergling 2)
+                   #:perception fp-z-breach
+                   #:owm (mk-owm-summary #:frame 6048 #:enemy-race 'Protoss #:confirmed-bases 1
+                                         #:stopped-expanding? #t
+                                         #:believed-army-sup 14 #:believed-army-val 1050 #:imminent-sup 14
+                                         #:known-units (hasheq 'adept 4 'stalker 2)
+                                         #:known-bldgs (hasheq 'nexus 1 'gateway 4))))
+  (define plan-z-breach
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-z-breach) inp-z-breach #f))
+  (check-true (<= (worker-expand-plan-zerg-worker-frac plan-z-breach) 0.10)
+              (format "w50-l1-2h: Active in-base rush breach immediately switches Zerg Larvae to defenders (got ~a)"
+                      (worker-expand-plan-zerg-worker-frac plan-z-breach)))
+  ;; Cheese commit still caps W* strictly via bo-w-cap
+  (define out-cheese-cap
+    (step-macro-engine! (make-macro-engine-state)
+                        (mk-step-input #:frame 3360 #:race 'Terran #:enemy-race 'Terran
+                                       #:minerals 250 #:gas 80 #:supply-used 24 #:supply-cap 31
+                                       #:mineral-harvesters 14 #:gas-harvesters 4
+                                       #:ready-bldgs (hasheq 'command-center 1 'supply-depot 2 'refinery 2 'barracks 2)
+                                       #:units (hasheq 'scv 18 'reaper 4)
+                                       #:override-playbook (lookup-playbook-by-id 'tvt-proxy-2rax-reaper))))
+  (check-true (<= (macro-step-output-worker-target out-cheese-cap) 22)
+              (format "w50-l1-2i: Cheese commit still respects bo-w-cap (got ~a)"
+                      (macro-step-output-worker-target out-cheese-cap)))
+
+  ;; (3) W50-P1-4 Terran Barracks 8-10 scaling & Starport <= 2 vs ground Protoss (3 only vs heavy air war)
+  (define owm-gnd-protoss
+    (mk-owm-summary #:frame 14500 #:enemy-race 'Protoss #:confirmed-bases 4 #:confirmed-geysers 6
+                    #:believed-army-sup 68 #:believed-army-val 5200 #:imminent-sup 20
+                    #:known-units (hasheq 'zealot 14 'stalker 14 'immortal 4 'colossus 3 'archon 2)
+                    #:known-bldgs (hasheq 'nexus 4 'warp-gate 10 'robotics-facility 2 'robotics-bay 1)))
+  (define sim-tvp-b
+    (make-hasheq '((orbital-command . 3) (planetary-fortress . 1) (supply-depot . 16)
+                   (refinery . 6) (barracks . 5) (barracks-reactor . 3) (barracks-techlab . 2)
+                   (factory . 2) (factory-techlab . 2) (starport . 2) (starport-reactor . 2)
+                   (engineering-bay . 2) (armory . 1))))
+  (define tvp-bio-mix (hasheq 'marine 0.35 'marauder 0.25 'siege-tank 0.20 'medivac 0.20))
+  (define tvp-min 950)
+  (for ([step-i (in-range 5)])
+    (define inp-tvp-s
+      (mk-step-input #:frame (+ 14500 (* step-i 44)) #:race 'Terran #:enemy-race 'Protoss
+                     #:minerals tvp-min #:gas 480 #:supply-used 136 #:supply-cap 186
+                     #:mineral-harvesters 48 #:gas-harvesters 18
+                     #:ready-bldgs (for/hasheq ([(k v) (in-hash sim-tvp-b)]) (values k v))
+                     #:open-slots (hasheq 'worker 48 'townhall-any 4)
+                     #:units (hasheq 'scv 66 'marine 24 'marauder 10 'siege-tank 4 'medivac 6)
+                     #:researched-upgrades '(stimpack combat-shield concussive-shells)
+                     #:owm owm-gnd-protoss))
+    (define ldg-s (make-resource-ledger inp-tvp-s))
+    (run-infra-scaler! ldg-s inp-tvp-s #f (worker-expand-plan 'macro-expand 66 5 30.0 64.0 1.0 #t 0.0 #f)
+                       tvp-bio-mix)
+    (for ([r (in-list (ledger-committed-requests ldg-s))]
+          #:when (memq (ledger-request-id r) '(barracks starport)))
+      (set! tvp-min (max 0 (- tvp-min (ledger-request-min-cost r))))
+      (hash-set! sim-tvp-b (ledger-request-id r)
+                 (+ (hash-ref sim-tvp-b (ledger-request-id r) 0) (ledger-request-count r))))
+    (set! tvp-min (min 700 (+ tvp-min 120))))
+  (check-true (and (>= (hash-ref sim-tvp-b 'barracks 0) 8)
+                   (<= (hash-ref sim-tvp-b 'barracks 0) 10))
+              (format "w50-l1-3a: 4-base Terran with >= 600M scales Barracks cleanly to 8-10 (got ~a)"
+                      (hash-ref sim-tvp-b 'barracks 0)))
+  (check-true (<= (hash-ref sim-tvp-b 'starport 0) 2)
+              (format "w50-l1-3b: 4-base Terran vs ground Protoss caps Starports <= 2 (got ~a)"
+                      (hash-ref sim-tvp-b 'starport 0)))
+
+  ;; Heavy air-combat war (>= 18 air combat supply, e.g. 10 Mutalisks = 20 sup) unlocks 3rd Starport cleanly!
+  (define inp-t-heavy-air
+    (mk-step-input #:frame 14500 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 800 #:gas 550 #:supply-used 130 #:supply-cap 180
+                   #:mineral-harvesters 44 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 16
+                                         'refinery 6 'barracks 5 'barracks-reactor 3 'barracks-techlab 2
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                         'engineering-bay 2 'armory 1)
+                   #:open-slots (hasheq 'worker 44 'townhall-any 4)
+                   #:units (hasheq 'scv 62 'marine 20 'siege-tank 4 'viking-fighter 6 'medivac 2)
+                   #:owm (mk-owm-summary #:frame 14500 #:enemy-race 'Zerg #:confirmed-bases 4 #:req-aa? #t
+                                         #:believed-army-sup 60 #:believed-army-val 4800
+                                         #:known-units (hasheq 'mutalisk 12 'zergling 20 'baneling 8)
+                                         #:known-bldgs (hasheq 'hatchery 4 'spire 1))))
+  (define ldg-t-hair (make-resource-ledger inp-t-heavy-air))
+  (run-infra-scaler! ldg-t-hair inp-t-heavy-air #f
+                     (worker-expand-plan 'macro-expand 66 4 30.0 54.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.35 'thor 0.25 'viking-fighter 0.30 'medivac 0.10))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'starport))
+                     (ledger-committed-requests ldg-t-hair))
+              "w50-l1-3c: Heavy air-combat war (>= 18 enemy air supply) unlocks 3rd Starport cleanly"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
