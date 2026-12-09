@@ -3475,6 +3475,333 @@
                   (orders-have-sym? (macro-step-output-orders out-z-early-rush) 'zergling))
               "w50-p0-1c: Active rush at 4:30 immediately overrides early-macro Drone phase and produces defenders"))
 
+;; =============================================================================
+;; Wave 51 Lane 2: Universal +1 Weapons-First Midgame Cadence (P/Z/T),
+;; Baneling Decay vs Siege Tanks, Robo Obs/WP Waste Cap, PvP Battery Cap,
+;; and Zero Residual sav=ghost Leak
+;; =============================================================================
+(let ()
+  ;; (w51-p0-1) +1 Weapons/Attack ALWAYS scores strictly higher than +1 Armor across P/Z/T,
+  ;; and starts on schedule at 4:45 (6384f) on 2 bases (>= 34 workers)!
+  (define owm-w51-pvp-2b
+    (mk-owm-summary #:frame 6384 #:enemy-race 'Zerg #:confirmed-bases 2
+                    #:believed-army-sup 18 #:believed-army-val 1050
+                    #:known-units (hasheq 'roach 6 'zergling 12)
+                    #:known-bldgs (hasheq 'hatchery 2 'roach-warren 1)))
+  (define inp-w51-p-upg
+    (mk-step-input #:frame 6384 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 420 #:gas 280 #:supply-used 60 #:supply-cap 86
+                   #:mineral-harvesters 28 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 6 'gateway 4 'warp-gate 4
+                                         'cybernetics-core 1 'robotics-facility 1 'forge 1 'assimilator 3)
+                   #:total-bldgs (hasheq 'nexus 3 'pylon 6 'gateway 4 'warp-gate 4
+                                         'cybernetics-core 1 'robotics-facility 1 'twilight-council 1 'forge 1 'assimilator 3)
+                   #:open-slots (hasheq 'warp-gate 2 'robotics-facility 1 'forge 1 'worker 36)
+                   #:units (hasheq 'probe 36 'stalker 6 'zealot 4 'immortal 1)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm owm-w51-pvp-2b))
+  (define p-upg-scores (score-candidate-upgrades inp-w51-p-upg (hasheq 'stalker 0.40 'zealot 0.35 'immortal 0.25)))
+  (check-true (> (hash-ref p-upg-scores 'protoss-ground-weapons-1 -1000.0)
+                 (hash-ref p-upg-scores 'protoss-ground-armor-1 -1000.0))
+              "w51-p0-1a1: Protoss +1 Ground Weapons strictly outscores +1 Ground Armor when both unresearched")
+  (define st-w51-p-upg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-p-upg #t)
+  (define out-w51-p-upg (step-macro-engine! st-w51-p-upg inp-w51-p-upg))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w51-p-upg) 'protoss-ground-weapons-1)
+              "w51-p0-1b1: 2-base Protoss at 4:45 (36w, ready Forge) starts +1 Ground Weapons on schedule")
+  (check-false (orders-have-sym? (macro-step-output-orders out-w51-p-upg) 'protoss-ground-armor-1)
+               "w51-p0-1b1b: 2-base Protoss starts +1 Ground Weapons BEFORE +1 Ground Armor")
+
+  ;; Terran TvP (the exact #5185645/#5186376 matchup where Armor beat Weapons!)
+  (define owm-w51-tvp-2b
+    (mk-owm-summary #:frame 6384 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:believed-army-sup 18 #:believed-army-val 1200
+                    #:known-units (hasheq 'stalker 6 'zealot 3)
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 3 'robotics-facility 1)))
+  (define inp-w51-t-upg
+    (mk-step-input #:frame 6384 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 280 #:gas 180 #:supply-used 62 #:supply-cap 86
+                   #:mineral-harvesters 28 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 7 'barracks 3
+                                         'barracks-reactor 2 'barracks-techlab 1
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 1 'armory 1 'refinery 3)
+                   #:total-bldgs (hasheq 'orbital-command 2 'command-center 1 'supply-depot 7 'barracks 3
+                                         'barracks-reactor 2 'barracks-techlab 1
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 1 'armory 1 'refinery 3)
+                   #:open-slots (hasheq 'barracks-reactor 2 'barracks-techlab 1 'factory-techlab 1
+                                        'starport-reactor 2 'engineering-bay 1 'armory 1 'worker 36)
+                   #:units (hasheq 'scv 36 'marine 12 'marauder 4 'siege-tank 1 'medivac 1)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:owm owm-w51-tvp-2b))
+  (define t-upg-scores
+    (score-candidate-upgrades inp-w51-t-upg (hasheq 'marine 0.40 'marauder 0.25 'siege-tank 0.20 'medivac 0.15)))
+  (check-true (> (hash-ref t-upg-scores 'terran-infantry-weapons-1 -1000.0)
+                 (hash-ref t-upg-scores 'terran-infantry-armor-1 -1000.0))
+              "w51-p0-1a2: Terran TvP +1 Infantry Weapons strictly outscores +1 Infantry Armor")
+  (check-true (> (hash-ref t-upg-scores 'terran-vehicle-weapons-1 -1000.0)
+                 (hash-ref t-upg-scores 'terran-vehicle-and-ship-plating-1 -1000.0))
+              "w51-p0-1a3: Terran +1 Vehicle Weapons strictly outscores +1 Vehicle & Ship Plating when Tanks active")
+  (define st-w51-t-upg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-t-upg #t)
+  (define out-w51-t-upg (step-macro-engine! st-w51-t-upg inp-w51-t-upg))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w51-t-upg) 'terran-infantry-weapons-1)
+              "w51-p0-1b2: 2-base Terran TvP at 4:45 (36w, ready EBay) starts +1 Infantry Weapons on schedule")
+  (check-false (orders-have-sym? (macro-step-output-orders out-w51-t-upg) 'terran-infantry-armor-1)
+               "w51-p0-1b2b: 2-base Terran TvP starts +1 Infantry Weapons BEFORE +1 Infantry Armor")
+
+  ;; Zerg ZvT mixed ground army at 4:45 (36 Drones, ready Evo)
+  (define owm-w51-zvt-2b
+    (mk-owm-summary #:frame 6384 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:believed-army-sup 16 #:believed-army-val 950
+                    #:known-units (hasheq 'marine 12 'hellion 2)
+                    #:known-bldgs (hasheq 'orbital-command 2 'barracks 2 'factory 1)))
+  (define inp-w51-z-upg
+    (mk-step-input #:frame 6384 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 300 #:gas 180 #:supply-used 62 #:supply-cap 86
+                   #:larva-count 4 #:mineral-harvesters 28 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                         'evolution-chamber 1 'extractor 3)
+                   #:total-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'baneling-nest 1 'evolution-chamber 1 'extractor 3)
+                   #:open-slots (hasheq 'larva 4 'hatchery 2 'evolution-chamber 1 'worker 36)
+                   #:units (hasheq 'drone 36 'queen 3 'roach 6 'zergling 10 'overlord 8)
+                   #:researched-upgrades '(metabolic-boost)
+                   #:owm owm-w51-zvt-2b))
+  (define z-upg-scores
+    (score-candidate-upgrades inp-w51-z-upg (hasheq 'roach 0.45 'ravager 0.15 'zergling 0.25 'baneling 0.15)))
+  (check-true (> (hash-ref z-upg-scores 'zerg-missile-weapons-1 -1000.0)
+                 (hash-ref z-upg-scores 'zerg-ground-armor-1 -1000.0))
+              "w51-p0-1a4: Zerg primary +1 Missile Weapons strictly outscores +1 Ground Armor even on mixed army")
+  (define st-w51-z-upg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-z-upg #t)
+  (define out-w51-z-upg (step-macro-engine! st-w51-z-upg inp-w51-z-upg))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w51-z-upg) 'zerg-missile-weapons-1)
+                  (orders-have-sym? (macro-step-output-orders out-w51-z-upg) 'zerg-melee-weapons-1))
+              "w51-p0-1b3: 2-base Zerg at 4:45 (36w, ready Evo) starts primary +1 Attack on schedule")
+  (check-false (orders-have-sym? (macro-step-output-orders out-w51-z-upg) 'zerg-ground-armor-1)
+               "w51-p0-1b3b: 2-base Zerg starts +1 Attack BEFORE +1 Ground Armor")
+
+  ;; On-schedule 4:45 upgrade-bay promotion (0 Forge / 0 EBay / 0 Evo)
+  (define st-w51-p-bay (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-p-bay #t)
+  (define out-w51-p-bay
+    (step-macro-engine!
+     st-w51-p-bay
+     (mk-step-input #:frame 6384 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 280 #:gas 140 #:supply-used 58 #:supply-cap 86
+                    #:mineral-harvesters 28 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 6 'gateway 4 'warp-gate 4
+                                          'cybernetics-core 1 'robotics-facility 1 'assimilator 3)
+                    #:open-slots (hasheq 'warp-gate 2 'robotics-facility 1 'worker 36)
+                    #:units (hasheq 'probe 36 'stalker 6 'zealot 4 'immortal 1)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:owm owm-w51-pvp-2b)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w51-p-bay) 'forge)
+                  (reservations-have-sym? (macro-step-output-reservations out-w51-p-bay) 'forge))
+              "w51-p0-1c1: 2-base Protoss at 4:45 (36w) promotes Forge on schedule")
+
+  (define st-w51-z-bay (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-z-bay #t)
+  (define out-w51-z-bay
+    (step-macro-engine!
+     st-w51-z-bay
+     (mk-step-input #:frame 6384 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 280 #:gas 120 #:supply-used 60 #:supply-cap 86
+                    #:larva-count 4 #:mineral-harvesters 28 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 4 'hatchery 2 'worker 36)
+                    #:units (hasheq 'drone 36 'queen 3 'roach 4 'zergling 10 'overlord 8)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm owm-w51-zvt-2b)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w51-z-bay) 'evolution-chamber)
+                  (reservations-have-sym? (macro-step-output-reservations out-w51-z-bay) 'evolution-chamber))
+              "w51-p0-1c2: 2-base Zerg at 4:45 (36w) promotes EvolutionChamber on schedule")
+
+  ;; (w51-p0-2) Zerg Baneling smooth decay vs >= 6 Sieged Tanks (#5185904)
+  (define inp-w51-z-tanks
+    (mk-step-input #:frame 14500 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 520 #:gas 360 #:supply-used 118 #:supply-cap 160
+                   #:larva-count 8 #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'baneling-nest 1
+                                         'roach-warren 1 'hydralisk-den 1 'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'larva 8 'hatchery 4 'zergling 18 'roach 6 'worker 58)
+                   #:units (hasheq 'drone 58 'queen 4 'zergling 18 'baneling 6 'roach 6 'ravager 2 'hydralisk 6 'overlord 18)
+                   #:researched-upgrades '(metabolic-boost centrifical-hooks zerg-missile-weapons-1 zerg-ground-armor-1)))
+  (define ed-bio-0tanks (hasheq 'marine 24.0 'marauder 4.0 'medivac 2.0))
+  (define ed-bio-8tanks (hasheq 'marine 24.0 'siege-tank-sieged 8.0 'medivac 2.0))
+  (define sc-z-0t (score-candidate-combat-units inp-w51-z-tanks ed-bio-0tanks))
+  (define sc-z-8t (score-candidate-combat-units inp-w51-z-tanks ed-bio-8tanks))
+  (check-true (< (hash-ref sc-z-8t 'baneling 0.0) (* 0.35 (hash-ref sc-z-0t 'baneling 0.001)))
+              "w51-p0-2a1: Baneling marginal utility decays <0.35x vs 8 Sieged Tanks compared to Tank-free Bio")
+  (define st-w51-z-8t (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-z-8t #t)
+  (define out-w51-z-8t
+    (step-macro-engine!
+     st-w51-z-8t
+     (mk-step-input #:frame 14500 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 520 #:gas 360 #:supply-used 118 #:supply-cap 160
+                    #:larva-count 8 #:mineral-harvesters 44 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'baneling-nest 1
+                                          'roach-warren 1 'hydralisk-den 1 'evolution-chamber 2 'extractor 6)
+                    #:open-slots (hasheq 'larva 8 'hatchery 4 'zergling 18 'roach 6 'worker 58)
+                    #:units (hasheq 'drone 58 'queen 4 'zergling 18 'baneling 6 'roach 6 'ravager 2 'hydralisk 6 'overlord 18)
+                    #:researched-upgrades '(metabolic-boost centrifical-hooks zerg-missile-weapons-1 zerg-ground-armor-1)
+                    #:owm (mk-owm-summary #:frame 14500 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 64 #:believed-army-val 4200
+                                          #:known-units (hasheq 'marine 24 'siege-tank-sieged 8 'medivac 2)
+                                          #:known-bldgs (hasheq 'orbital-command 3 'barracks 5 'factory 2 'starport 1)))))
+  (check-true (<= (hash-ref (macro-step-output-comp-mix out-w51-z-8t) 'baneling 0.0) 0.06)
+              "w51-p0-2a2: Counter-comp mix decays Baneling share <= 0.06 vs 8 Sieged Tanks")
+  (check-false (orders-have-sym? (macro-step-output-orders out-w51-z-8t) 'baneling)
+               "w51-p0-2b: Against 8 Sieged Tanks with 6 existing Banelings, Step 6 morphs 0 additional Banelings")
+
+  ;; (w51-p1-3) Robo non-combat waste cap: no 2nd Warp Prism & Observer Robo opp-cost damping (#5186972)
+  (define owm-w51-pvp-robo
+    (mk-owm-summary #:frame 15000 #:enemy-race 'Protoss #:confirmed-bases 4
+                    #:believed-army-sup 72 #:believed-army-val 4800
+                    #:known-units (hasheq 'stalker 18 'immortal 5 'colossus 2 'zealot 8)
+                    #:known-bldgs (hasheq 'nexus 4 'gateway 8 'robotics-facility 2 'robotics-bay 1)))
+  (define st-w51-wp1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-wp1 #t)
+  (define out-w51-wp1
+    (step-macro-engine!
+     st-w51-wp1
+     (mk-step-input #:frame 15000 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 680 #:gas 40 #:supply-used 130 #:supply-cap 170
+                    #:mineral-harvesters 46 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'nexus 4 'pylon 14 'warp-gate 8 'gateway 8
+                                          'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1
+                                          'twilight-council 1 'forge 1 'assimilator 6)
+                    #:open-slots (hasheq 'warp-gate 0 'robotics-facility 2 'worker 60)
+                    #:units (hasheq 'probe 60 'stalker 14 'zealot 8 'immortal 3 'colossus 2 'observer 2 'warp-prism 1)
+                    #:researched-upgrades '(warp-gate-research blink charge extended-thermal-lance
+                                            protoss-ground-weapons-1 protoss-ground-armor-1)
+                    #:owm owm-w51-pvp-robo)))
+  (check-false (orders-have-sym? (macro-step-output-orders out-w51-wp1) 'warp-prism)
+               "w51-p1-3a: With 1 live Warp Prism, solver NEVER queues a 2nd Warp Prism")
+  (check-false (orders-have-sym? (macro-step-output-orders out-w51-wp1) 'observer)
+               "w51-p1-3b: With 2 live Observers & 0 enemy cloak threats, solver queues 0 excess Observers")
+
+  (define inp-w51-obs-def
+    (mk-step-input #:frame 15000 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 260 #:supply-used 112 #:supply-cap 160
+                   #:mineral-harvesters 42 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'warp-gate 6 'gateway 6
+                                         'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1
+                                         'forge 1 'assimilator 6)
+                   #:open-slots (hasheq 'robotics-facility 1 'worker 56)
+                   #:units (hasheq 'probe 56 'stalker 12 'zealot 8 'immortal 1 'colossus 0 'observer 2)
+                   #:produced-units (hasheq 'observer 6)
+                   #:owm owm-w51-pvp-robo))
+  (check-true (< (compute-marginal-detector-net-value
+                  inp-w51-obs-def
+                  #:n-det 2 #:cloak-risk 0.0
+                  #:comp-mix (hasheq 'immortal 0.30 'colossus 0.25 'stalker 0.25 'zealot 0.20)
+                  #:enemy-dist (hasheq 'stalker 18.0 'immortal 5.0 'colossus 2.0))
+                 0.0)
+              "w51-p1-3c1: Observer NetValue is strictly negative at 2 Observers with 0 cloak threats & Robo combat deficit")
+  (check-true (< (compute-marginal-detector-net-value
+                  inp-w51-obs-def
+                  #:n-det 2 #:cloak-risk 0.55
+                  #:comp-mix (hasheq 'immortal 0.30 'colossus 0.25 'stalker 0.25 'zealot 0.20)
+                  #:enemy-dist (hasheq 'stalker 18.0 'immortal 5.0 'colossus 2.0))
+                 0.0)
+              "w51-p1-3c2: Observer NetValue is strictly negative at 2 Observers & 4 lost when Robo has high Immortal/Colossus deficit")
+  (check-true (> (compute-marginal-detector-net-value
+                  (mk-step-input #:frame 10000 #:race 'Protoss #:enemy-race 'Protoss
+                                 #:minerals 350 #:gas 200 #:supply-used 84 #:supply-cap 110
+                                 #:mineral-harvesters 34 #:gas-harvesters 10
+                                 #:ready-bldgs (hasheq 'nexus 2 'pylon 8 'warp-gate 4 'gateway 4
+                                                       'cybernetics-core 1 'robotics-facility 1 'assimilator 4)
+                                 #:units (hasheq 'probe 44 'stalker 10 'immortal 2 'observer 0)
+                                 #:owm owm-w51-pvp-robo)
+                  #:n-det 0 #:cloak-risk 0.0
+                  #:comp-mix (hasheq 'immortal 0.30 'stalker 0.45 'zealot 0.25)
+                  #:enemy-dist (hasheq 'stalker 12.0 'immortal 2.0))
+                 0.0)
+              "w51-p1-3c3: 1st Observer (0 live) still retains positive marginal NetValue for detection/recon")
+
+  ;; (w51-p1-4) PvP Shield Battery / Photon Cannon per-base density cap on 3 Gateways (#5186456)
+  (define st-w51-batt (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-batt #t)
+  (define out-w51-batt
+    (step-macro-engine!
+     st-w51-batt
+     (mk-step-input #:frame 10500 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 420 #:gas 120 #:supply-used 76 #:supply-cap 102
+                    #:mineral-harvesters 32 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'gateway 3 'warp-gate 3
+                                          'cybernetics-core 1 'robotics-facility 1 'stargate 1
+                                          'shield-battery 4 'assimilator 4)
+                    #:open-slots (hasheq 'warp-gate 2 'robotics-facility 1 'worker 40)
+                    #:units (hasheq 'probe 40 'stalker 8 'immortal 2 'sentry 2)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:owm (mk-owm-summary #:frame 10500 #:enemy-race 'Protoss #:confirmed-bases 2 #:req-aa? #t
+                                          #:believed-army-sup 42 #:believed-army-val 3400
+                                          #:known-units (hasheq 'stalker 10 'immortal 4 'void-ray 4)
+                                          #:known-bldgs (hasheq 'nexus 2 'gateway 3 'robotics-facility 1 'stargate 1)))))
+  (check-false (orders-have-sym? (macro-step-output-orders out-w51-batt) 'shield-battery)
+               "w51-p1-4a: 3-base Protoss on only 3 Gateways with 4 Batteries orders 0 additional Shield Batteries")
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w51-batt) 'shield-battery)
+               "w51-p1-4b: 3-base Protoss on only 3 Gateways with 4 Batteries NEVER locks sav=shield-battery")
+
+  ;; (w51-p1-5) Close residual 54-tick sav=ghost leak strictly to 0 (#5185645/#5186376/#5185876)
+  (define owm-w51-tvp-ht
+    (mk-owm-summary #:frame 17500 #:enemy-race 'Protoss #:confirmed-bases 4
+                    #:believed-army-sup 82 #:believed-army-val 5600
+                    #:known-units (hasheq 'high-templar 4 'archon 3 'stalker 14 'zealot 12 'immortal 3)
+                    #:known-bldgs (hasheq 'nexus 4 'gateway 8 'templar-archive 1 'robotics-facility 1)))
+  ;; 5a: < 125G gas (95G) with < 500M minerals (320M) previously leaked sav=ghost 54x!
+  (define st-w51-gh-gas (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-gh-gas #t)
+  (define out-w51-gh-gas
+    (step-macro-engine!
+     st-w51-gh-gas
+     (mk-step-input #:frame 17500 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 320 #:gas 95 #:supply-used 132 #:supply-cap 180
+                    #:mineral-harvesters 44 #:gas-harvesters 15
+                    #:ready-bldgs (hasheq 'orbital-command 4 'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                          'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                          'ghost-academy 1 'engineering-bay 2 'armory 1 'refinery 8)
+                    #:open-slots (hasheq 'barracks-reactor 6 'barracks-techlab 2 'factory-techlab 1
+                                         'starport-reactor 2 'worker 59)
+                    #:units (hasheq 'scv 59 'marine 24 'marauder 10 'siege-tank 4 'medivac 4 'ghost 0)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                            terran-infantry-weapons-1 terran-infantry-armor-1
+                                            terran-infantry-weapons-2 terran-infantry-armor-2)
+                    #:owm owm-w51-tvp-ht)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w51-gh-gas) 'ghost)
+               "w51-p1-5a: Gas < 125G (95G, 320M) NEVER locks sav=ghost escrow even with ready GhostAcademy & HT/Archons")
+
+  ;; 5b: Enemy HV caster/psionic threat supply < 10.0 (1 Archon = 4.0) with >= 125G gas (160G) & low minerals (90M)
+  (define owm-w51-tvp-low-hv
+    (mk-owm-summary #:frame 17500 #:enemy-race 'Protoss #:confirmed-bases 3
+                    #:believed-army-sup 60 #:believed-army-val 4000
+                    #:known-units (hasheq 'archon 1 'stalker 14 'zealot 12 'immortal 3)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 6 'robotics-facility 1)))
+  (define st-w51-gh-lowhv (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w51-gh-lowhv #t)
+  (define out-w51-gh-lowhv
+    (step-macro-engine!
+     st-w51-gh-lowhv
+     (mk-step-input #:frame 17500 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 90 #:gas 160 #:supply-used 124 #:supply-cap 180
+                    #:mineral-harvesters 44 #:gas-harvesters 15
+                    #:ready-bldgs (hasheq 'orbital-command 4 'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                          'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                          'ghost-academy 1 'engineering-bay 2 'armory 1 'refinery 8)
+                    #:open-slots (hasheq 'barracks-reactor 6 'barracks-techlab 2 'factory-techlab 1
+                                         'starport-reactor 2 'worker 59)
+                    #:units (hasheq 'scv 59 'marine 24 'marauder 10 'siege-tank 4 'medivac 4 'ghost 0)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                            terran-infantry-weapons-1 terran-infantry-armor-1
+                                            terran-infantry-weapons-2 terran-infantry-armor-2)
+                    #:owm owm-w51-tvp-low-hv)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w51-gh-lowhv) 'ghost)
+               "w51-p1-5b: Enemy HV caster/Armored-psionic supply < 10.0 (4.0) NEVER locks sav=ghost even with >= 125G"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

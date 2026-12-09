@@ -491,7 +491,8 @@
                       cannon-wall-spots cannon-wall-idx proxy-battery-xy
                       nydus-perch-xy bunker-choke-xy
                       proxy-xy-used-exps? proxy-xy-used-bfs?
-                      prev-wounded-enemy-wids enemy-workers-killed-est))])
+                      prev-wounded-enemy-wids enemy-workers-killed-est
+                      sig-unit-spawned? cheese-traded-or-stabilized?))])
     (hash-remove! cst k)))
 
 (define (cheese-canon-sym s)
@@ -1063,6 +1064,89 @@
                 (and (fl>= my-army-val (fl* 1.15 enemy-army-val)) ; governor-param: >=1.15x believed army parity required
                      (or (and (fl>= elapsed-sec 255.0) (<= enemy-confirmed-bases 1)) ; pro-data: >=255s opponent pinned on 1 base
                          (fl>= cur-min-ch 420.0)))))) ; pro-data: >=420M expansion bank ready while holding >=1.15x army parity
+     (define mst-sync (rt-macro-engine-state rt))
+     (define hit-ht-sync (cheese-build-spec-hit-trigger cspec))
+     (define sig-unit-sync (and (hash? hit-ht-sync) (hash-ref hit-ht-sync 'key-unit-req #f)))
+     (define sig-unit-present-now?
+       (or (not sig-unit-sync)
+           (cheese-obs-has-unit-or-bldg? obs sig-unit-sync)
+           (and (m2:macro-engine-state? mst-sync)
+                (> (hash-ref (m2:macro-engine-state-produced-units mst-sync) sig-unit-sync 0) 0)))) ; physics: >0 produced signature unit
+     (when sig-unit-present-now?
+       (hash-set! cst 'sig-unit-spawned? #t))
+     (define sig-unit-ever-spawned?
+       (or sig-unit-present-now? (hash-ref cst 'sig-unit-spawned? #f)))
+     (define hit-trigger-met-now?
+       (cheese-hit-trigger-met? cspec obs elapsed-sec live-combat-sup #:proxy-xy pxy))
+     (when (or (> own-res-lost-sync 0)
+               (> enemy-combat-or-struct-lost-sync 0)
+               (> enemy-workers-killed 0)
+               (and vanguard-near-enemy-base-26t?
+                    (or (fl> visible-enemy-army-val 0.0)
+                        (>= enemy-confirmed-bases 2)))) ; physics: >=2 confirmed enemy bases at contact
+       (hash-set! cst 'cheese-traded-or-stabilized? #t))
+     (define enemy-intel-or-trade-seen-sync?
+       (or (> own-res-lost-sync 0)
+           (> enemy-combat-or-struct-lost-sync 0)
+           (> enemy-workers-killed 0)
+           (>= enemy-confirmed-bases 2) ; physics: >=2 confirmed enemy bases
+           (fl> visible-enemy-army-val 0.0)
+           (pair? (frame-perception-enemy-ths fp-sync))
+           (pair? (frame-perception-enemy-workers fp-sync))
+           (and owm-sum-sync
+                (or (> (hash-count (opponent-world-summary-known-bldg-counts owm-sum-sync)) 0)
+                    (> (hash-count (opponent-world-summary-known-unit-counts owm-sum-sync)) 0)))))
+     (define enemy-seen-workers-sync (length (frame-perception-enemy-workers fp-sync)))
+     (define enemy-owm-est-workers-sync
+       (if owm-sum-sync (opponent-world-summary-estimated-workers owm-sum-sync) 0)) ; physics: 0 uninitialized OWM floor
+     (define enemy-est-workers-sync
+       (let ([explicit-ew (hash-ref obs 'enemy-estimated-workers
+                                    (hash-ref obs 'enemy-workers #f))])
+         (cond
+           [(real? explicit-ew) (safe-nonneg-int explicit-ew 0)] ; physics: 0 worker floor
+           [(> enemy-owm-est-workers-sync 0) (max enemy-seen-workers-sync enemy-owm-est-workers-sync)]
+           [else enemy-seen-workers-sync])))
+     (define enemy-dying-1base-now?
+       (and (<= enemy-confirmed-bases 1) ; physics: <=1 surviving enemy base
+            (< enemy-est-workers-sync 12) ; pro-data: <12 surviving enemy workers means opponent is dying now
+            (fl>= my-army-val (fl* 1.40 (flmax 100.0 enemy-army-val))))) ; governor-param: >=1.40x army dominance finishing dying enemy
+     (define cheese-trade-ratio-sync
+       (fl/ (exact->inexact (+ enemy-res-lost-sync 50)) ; physics: +50M Laplace floor
+            (exact->inexact (+ own-res-lost-sync 50)))) ; physics: +50M Laplace floor
+     (define cheese-decisive-wipe?
+       (or (and (> enemy-res-lost-sync 0)
+                (fl>= cheese-trade-ratio-sync 1.60) ; pro-data: >=1.60x decisive trade ratio
+                (fl>= my-army-val (fl* 1.35 (flmax 150.0 enemy-army-val)))) ; pro-data: >=1.35x standing army after decisive trade
+           (>= enemy-workers-killed 6))) ; pro-data: >=6 confirmed enemy worker kills = decisive econ wipe
+     ;; W51-P1-4: Prevent vc Protoss/Zerg 5.2m cheese-commit economic lockout while preserving
+     ;; W48-OPEN-1 pre-signature-unit grace window, W44-P0-1 (c) fog-march arrival window, and Terran TC 2.7-2.9m timing.
+     (define fresh-fog-march-in-flight?
+       (and (or committed-now? hit-trigger-met-now?)
+            (= own-res-lost-sync 0)
+            (= enemy-res-lost-sync 0)
+            (= enemy-workers-killed 0)
+            (fl<= visible-enemy-army-val 0.0)
+            (not vanguard-near-enemy-base-26t?)
+            (fl< post-commit-sec 50.0))) ; pro-data: preserve W44-P0-1 (c) 50s fog-march arrival window before contact
+     (define vc-pz-macro-bailout-followup?
+       (and (memq our-race '(Protoss Zerg))
+            (hash? fplan)
+            (not in-followup0?)
+            (not fresh-fog-march-in-flight?)
+            (or (and (>= frame 5040) ; pro-data: >=3:45 (5040f) vc Protoss/Zerg post-contact graduation horizon
+                     (or sig-unit-ever-spawned? committed-now?)
+                     (or (hash-ref cst 'cheese-traded-or-stabilized? #f)
+                         (and (or vanguard-near-enemy-base-26t? (fl>= post-commit-sec 50.0))
+                              (>= enemy-confirmed-bases 2)) ; physics: opponent stabilized >=2 bases on arrival
+                         (and (or vanguard-near-enemy-base-26t? committed-now?)
+                              (fl> visible-enemy-army-val 0.0)))
+                     (not cheese-decisive-wipe?)
+                     (fl< my-army-val (fl* 1.60 (flmax 150.0 enemy-army-val)))) ; pro-data: <1.60x wipe cannot break stabilized defense
+                (and (>= frame 5712) ; pro-data: >=4:15 (5712f) vc Protoss/Zerg unconditional macro graduation horizon
+                     (not enemy-dying-1base-now?)
+                     (not (and (or committed-now? hit-trigger-met-now?)
+                               (not enemy-intel-or-trade-seen-sync?)
+                               (fl< post-commit-sec 35.0))))))) ; pro-data: preserve fog-blind fresh-commit arrival window
      (define cheese-held-transition?
        (and (hash? fplan)
             (not prism-wave-bank?)
@@ -1358,12 +1442,12 @@
                 (hash-ref cst 'followup-build-id #f)
                 (not (eq? (hash-ref cst 'followup-build-id #f) fu-id-sync)))
        (hash-set! cst 'followup-build-id fu-id-sync))
-     (define mst-sync (rt-macro-engine-state rt))
      (define mst-act-pb (and (m2:macro-engine-state? mst-sync) (m2:macro-engine-state-active-playbook mst-sync)))
      (define mst-br-rsn (and (m2:macro-engine-state? mst-sync) (m2:macro-engine-state-bo-branched-reason mst-sync)))
      (define mst-post (and (m2:macro-engine-state? mst-sync) (m2:macro-engine-state-last-posture mst-sync)))
      (define bo-executor-aborted-cheese?
        (and (not in-followup0?)
+            (not vc-pz-macro-bailout-followup?)
             (bo-schema:bo-playbook? mst-act-pb)
             (or (and (eq? (hash-ref cst 'bo-seeded-spec-id #f) (cheese-build-spec-id cspec))
                      (not (eq? (bo-schema:bo-playbook-id mst-act-pb) (cheese-build-spec-id cspec))))
@@ -1418,7 +1502,8 @@
        [(hash-ref cst 'fallback-triggered? #f) #f]
        [else
         (when (and (not (hash-ref cst 'committed? #f))
-                   (cheese-hit-trigger-met? cspec obs elapsed-sec live-combat-sup #:proxy-xy pxy))
+                   (not vc-pz-macro-bailout-followup?)
+                   hit-trigger-met-now?)
           (hash-set! cst 'committed? #t)
           (hash-set! cst 'commit-frame frame)
           (hash-set! cst 'commit-sec elapsed-sec)
@@ -1426,12 +1511,14 @@
           (when (not (eq? (hash-ref cst 'cheese-phase 'build) 'follow-up))
             (hash-set! cst 'cheese-phase 'commit)))
         (when (and (not (eq? (hash-ref cst 'cheese-phase 'build) 'follow-up))
-                   (or cheese-edge-detected? cheese-held-transition?))
+                   (or cheese-edge-detected? cheese-held-transition? vc-pz-macro-bailout-followup?))
           (hash-set! cst 'cheese-phase 'follow-up)
           (hash-set! cst 'followup-frame frame)
           (when fu-id-sync (hash-set! cst 'followup-build-id fu-id-sync))
           (when cheese-edge-detected?
             (hash-set! cst 'edge-detected? #t))
+          (when (and vc-pz-macro-bailout-followup? (not cheese-edge-detected?))
+            (hash-set! cst 'committed? #f))
           ;; Release pulled workers and proxy workers cleanly in 'follow-up so Cannon Rush & proxies
           ;; stop spending minerals on extra proxy cannons and pivot immediately into 2-base army!
           (hash-set! cst 'pulled-worker-tags '())
@@ -7109,6 +7196,7 @@
       (and (memq (fast-canonical-structure-sym (unit-type-sym b))
                  '(refinery assimilator extractor refinery-rich assimilator-rich extractor-rich))
            (> (safe-nonneg-int (or (hash-ref b 'vespene-contents #f)
+                                   (hash-ref b 'vespene_contents #f)
                                    (hash-ref b 'vespene 0)) ; physics: 0 unpopulated default
                                0) ; physics: 0 floor
               0)))) ; physics: >0 live vespene reserve observed on allied gas structure
@@ -7119,8 +7207,10 @@
          (not (eq? (hash-ref b 'is-flying #f) #t))
          (memq (fast-canonical-structure-sym (unit-type-sym b))
                '(refinery assimilator extractor refinery-rich assimilator-rich extractor-rich))
-         (let ([vc (hash-ref b 'vespene-contents (hash-ref b 'vespene #f))]
-               [ih (hash-ref b 'ideal-harvesters #f)])
+         (let ([vc (hash-ref b 'vespene-contents
+                             (hash-ref b 'vespene_contents
+                                       (hash-ref b 'vespene #f)))]
+               [ih (hash-ref b 'ideal-harvesters (hash-ref b 'ideal_harvesters #f))])
            (and (real? vc)
                 (<= vc 0) ; physics: <=0 explicit vespene contents on geyser
                 (or any-ally-gas-bldg-has-vespene?
@@ -14410,6 +14500,7 @@
          thr?
          near-mp-tags)))
 
+    (define obs-gas-sat (safe-nonneg-int (hash-ref obs 'gas 0) 0)) ; physics: 0 gas floor
     (define sat-gases
       (for/list ([b (in-list non-tumor-ally-bldgs)]
                  #:when (and (hash? b)
@@ -14427,6 +14518,8 @@
           (and (pair? active-nuke-pts)
                (ormap (lambda (np) (<= (fast-dist2d bx by (car np) (cdr np)) 13.0)) ; physics: <=13.0t gas geyser Nuke threat
                       active-nuke-pts)))
+        ;; W51-P1-3: Keep live non-depleted gas buildings staffable across transient non-lethal pokes
+        ;; when gas < 400G so a brief poke never freezes gas harvesting at 0 workers.
         (define gas-thr-val
           (cond
             [gas-nuke-thr? 9000.0] ; physics: >=5000.0 lethal Nuke keep-out blocks gas refill and zero-gas rescue
@@ -14434,7 +14527,10 @@
                   (wsat:sat-base-info-enemy-threat-near? near-th)
                   (<= (fast-dist2d bx by (wsat:sat-base-info-x near-th) (wsat:sat-base-info-y near-th)) 14.5)) ; physics: <=14.5t threatened base geyser
              (define nth-thr (wsat:sat-base-info-enemy-threat-near? near-th))
-             (if (eq? nth-thr 'lethal) 6000.0 nth-thr)] ; physics: >=5000.0 lethal siege keep-out blocks gas refill/rescue
+             (cond
+               [(eq? nth-thr 'lethal) 6000.0] ; physics: >=5000.0 lethal siege keep-out blocks gas refill/rescue
+               [(and (not dep?) (< obs-gas-sat 400)) #f] ; pro-data: <400G non-lethal poke preserves gas staffing
+               [else nth-thr])]
             [else #f]))
         (wsat:sat-gas-info
          (hash-ref b 'id 0) ; physics: 0 null tag
@@ -14444,12 +14540,16 @@
          (if dep?
              0 ; physics: 0G remaining on depleted gas building
              (safe-nonneg-int (or (hash-ref b 'vespene-contents #f)
+                                  (hash-ref b 'vespene_contents #f)
                                   (hash-ref b 'vespene 1500)) ; physics: 1500G default live geyser contents
                               1500)) ; physics: default live geyser contents
-         (safe-nonneg-int (hash-ref b 'assigned-harvesters 0) 0) ; physics: 0 assigned floor
+         (safe-nonneg-int (or (hash-ref b 'assigned-harvesters #f)
+                              (hash-ref b 'assigned_harvesters 0)) ; physics: 0 assigned floor
+                          0) ; physics: 0 assigned floor
          (if dep?
              0 ; physics: 0 ideal harvesters on depleted gas building
-             (safe-nonneg-int (hash-ref b 'ideal-harvesters SC2-IDEAL-WORKERS-PER-GEYSER)
+             (safe-nonneg-int (or (hash-ref b 'ideal-harvesters #f)
+                                  (hash-ref b 'ideal_harvesters SC2-IDEAL-WORKERS-PER-GEYSER))
                               SC2-IDEAL-WORKERS-PER-GEYSER))
          (if near-th (wsat:sat-base-info-tag near-th) 0) ; physics: 0 unowned base tag
          gas-thr-val)))
@@ -14549,24 +14649,92 @@
          excl?)))
 
     (define fr-rep (and m-out (m2:macro-step-output-flow-report m-out)))
+    (define bo-front-sat (and m-out (m2:macro-step-output-bo-front m-out)))
+    (define heavy-wr-sat?
+      (or zerg-prepool-kite-preserve? (>= (length leased-def-worker-tags) 6))) ; physics: >=6 workers pulled or Zerg pre-Pool kite-preserve
+    (define early-bo-gas-pull-sat?
+      (and (< frame 4032) ; pro-data: <3:00 (4032f) opening Metabolic Boost / Fast-Factory gas-pull window
+           (< (length workers) 19) ; pro-data: <19 workers opening speed/CC pull window
+           (bo-schema:bo-front-result? bo-front-sat)
+           (> (bo-schema:bo-front-result-active-gas-pull-count bo-front-sat) 0))) ; physics: >0 explicit BO gas pull count
+    ;; W51-P1-3: Prevent GAS_ZERO_HARVEST_FREEZE whenever a completed, non-depleted, non-lethal
+    ;; gas building has 0 harvesters while gas < 400G and total workers >= 16 (outside active
+    ;; < 3:00 worker-rush/pre-Pool kite or explicit < 3:00 BO gas pull).
+    (define live-nonlethal-gases-sat
+      (filter (lambda (sg)
+                (and (wsat:sat-gas-info-ready? sg)
+                     (> (wsat:sat-gas-info-vespene-contents sg) 0) ; physics: >0G live vespene reserve
+                     (let ([thr (wsat:sat-gas-info-enemy-threat-near? sg)])
+                       (not (and (real? thr) (>= thr 5000.0)))))) ; physics: exclude >=5000.0 lethal siege/Nuke keep-out
+              sat-gases))
+    (define live-gas-tag-set-sat
+      (for/seteqv ([sg (in-list live-nonlethal-gases-sat)]) (wsat:sat-gas-info-tag sg)))
+    (define inflight-gas-by-tag-sat (make-hasheqv))
+    (for ([sw (in-list sat-workers)]
+          #:when (and (not (wsat:sat-worker-info-excluded? sw))
+                      (set-member? live-gas-tag-set-sat (wsat:sat-worker-info-order-target-tag sw))))
+      (define tt (wsat:sat-worker-info-order-target-tag sw))
+      (hash-set! inflight-gas-by-tag-sat tt (add1 (hash-ref inflight-gas-by-tag-sat tt 0)))) ; physics: +1 in-flight gas worker
+    (define (sg-eff-harv-sat sg)
+      (max (wsat:sat-gas-info-assigned-harvesters sg)
+           (hash-ref inflight-gas-by-tag-sat (wsat:sat-gas-info-tag sg) 0))) ; physics: 0 in-flight floor
+    (define total-live-gas-harv-sat
+      (for/sum ([sg (in-list live-nonlethal-gases-sat)]) (sg-eff-harv-sat sg)))
+    (define any-zero-harv-live-gas-sat?
+      (ormap (lambda (sg) (= (sg-eff-harv-sat sg) 0)) live-nonlethal-gases-sat))
+    (define raw-des-gas-w-sat
+      (and fr-rep (m2:flow-stoichiometry-report-target-gas-workers fr-rep)))
+    (define zero-gas-freeze-guard-sat?
+      (and (pair? live-nonlethal-gases-sat)
+           any-zero-harv-live-gas-sat?
+           (< obs-gas-sat 400) ; pro-data: <400G low-bank gas staffing floor
+           (>= (length workers) 16) ; pro-data: >=16 workers sustains >=1 full gas geyser cleanly
+           (not (and (< frame 4032) heavy-wr-sat?)) ; pro-data: preserve <3:00 active worker-rush / pre-Pool kite
+           (not heavy-wr-sat?)
+           (not early-bo-gas-pull-sat?)))
+    (define max-live-gas-slots-sat
+      (min (* SC2-IDEAL-WORKERS-PER-GEYSER (length live-nonlethal-gases-sat))
+           (max 0 (- (length workers) 8)))) ; physics: preserve >=8 mineral backbone workers
+    (define min-gas-guard-w-sat
+      (cond
+        [(not zero-gas-freeze-guard-sat?) 0] ; physics: 0 when zero-gas guard inactive
+        [(= total-live-gas-harv-sat 0)
+         (min max-live-gas-slots-sat SC2-IDEAL-WORKERS-PER-GEYSER)] ; physics: >=3 workers (1 full geyser) breaks 0-harvester freeze
+        [(and (< obs-gas-sat 300) (>= (length workers) 20)) ; pro-data: <300G & >=20w staffs empty 2nd live geyser
+         (min max-live-gas-slots-sat
+              (min (* 2 SC2-IDEAL-WORKERS-PER-GEYSER) ; physics: up to 2 saturated geysers (6 workers) floor
+                   (+ total-live-gas-harv-sat SC2-IDEAL-WORKERS-PER-GEYSER)))]
+        [else 0])) ; physics: 0 floor otherwise
+    (define eff-desired-gas-workers-sat
+      (cond
+        [(and (real? raw-des-gas-w-sat) (rational? raw-des-gas-w-sat))
+         (max raw-des-gas-w-sat min-gas-guard-w-sat)]
+        [(> min-gas-guard-w-sat 0) min-gas-guard-w-sat]
+        [else #f]))
+    (define eff-gas-starvation-boost-sat?
+      (and zero-gas-freeze-guard-sat?
+           (< obs-gas-sat 300) ; governor-param: <300G promotes empty live geyser refill to P1 & bypasses 112f pull->fill cooldown
+           (or (= total-live-gas-harv-sat 0)
+               (and (real? eff-desired-gas-workers-sat)
+                    (< total-live-gas-harv-sat eff-desired-gas-workers-sat)))))
     (define raw-sat-dirs
       (wsat:evaluate-worker-saturation-policy!
        (rt-worker-sat-state rt)
        #:loop frame
        #:race race
        #:minerals (safe-nonneg-int (hash-ref obs 'minerals 0) 0) ; physics: 0 mineral floor
-       #:gas (safe-nonneg-int (hash-ref obs 'gas 0) 0) ; physics: 0 gas floor
+       #:gas obs-gas-sat
        #:workers sat-workers
        #:bases sat-bases
        #:gas-buildings sat-gases
        #:minerals-fields sat-mins
        #:mules sat-mules
-       #:heavy-worker-rush-active? (or zerg-prepool-kite-preserve? (>= (length leased-def-worker-tags) 6)) ; physics: >=6 workers pulled or Zerg pre-Pool kite-preserve
-       #:gas-starvation-boost? #f
+       #:heavy-worker-rush-active? heavy-wr-sat?
+       #:gas-starvation-boost? eff-gas-starvation-boost-sat?
        #:apm-pressure-backoff? #f
        #:mineral-demand-rate (and fr-rep (m2:flow-stoichiometry-report-mineral-demand-rate fr-rep))
        #:gas-demand-rate (and fr-rep (m2:flow-stoichiometry-report-gas-demand-rate fr-rep))
-       #:desired-gas-workers (and fr-rep (m2:flow-stoichiometry-report-target-gas-workers fr-rep))
+       #:desired-gas-workers eff-desired-gas-workers-sat
        #:closed-loop? #t
        #:th-rally-targets (and (> (hash-count th-rally-targets-ht) 0) th-rally-targets-ht) ; physics: >0 ground-truth rally records
        #:enemy-base-coords known-enemy-th-pts))
@@ -15245,10 +15413,12 @@
                               ally-units))
                     (define elig-marines (filter unit-safe-for-ring-scout? all-marines))
                     (cond
-                      [(pair? elig-reapers) (pick-closest-to-wp1 elig-reapers)]
-                      [(pair? elig-hellions) (pick-closest-to-wp1 elig-hellions)]
+                      [(not (fp8-combat-recon-headroom-ok? 0.19)) #f] ; governor-param: keep all Terran CG 9 ring-recon strictly <19% FP-8b 1u share (<20% cap) with zero fallthrough
+                      [(pair? elig-reapers)
+                       (pick-closest-to-wp1 elig-reapers)]
+                      [(pair? elig-hellions)
+                       (pick-closest-to-wp1 elig-hellions)]
                       [(and (>= (length all-marines) 6) ; pro-data: >=6 Marines spare 1 Marine for CG 9 ring recon
-                            (fp8-combat-recon-headroom-ok? 0.195) ; governor-param: keep spare Marine ring-recon strictly <19.5% FP-8b 1u share (<20% cap)
                             (pair? elig-marines))
                        (pick-closest-to-wp1 elig-marines)]
                       [else #f])]))
@@ -15540,18 +15710,33 @@
                                     [abk (atan (- base-y ty0) (- base-x tx0))]
                                     [etx (if (> (fast-dist2d tx0 ty0 base-x base-y) 5.0) (+ tx0 (* 3.5 (cos abk))) tx0)] ; physics: 3.5t rear caster escort
                                     [ety (if (> (fast-dist2d tx0 ty0 base-x base-y) 5.0) (+ ty0 (* 3.5 (sin abk))) ty0)] ; physics: 3.5t rear caster escort
-                                    [ok-pt? (placement:placement-in-playable-bounds? etx ety)])
-                               (cons (fp2:make-intent-cmd
-                                      #:source (fp2:intent-cmd-source ic)
-                                      #:priority (fp2:intent-cmd-priority ic)
-                                      #:squad-or-group-id 'caster-escort-cg6
-                                      #:unit-tags esc-c
-                                      #:ability-id 16 ; physics: AbilityId.MOVE = 16
-                                      #:target-kind 'point
-                                      #:target-x (if ok-pt? etx tx0)
-                                      #:target-y (if ok-pt? ety ty0)
-                                      #:queue? (fp2:intent-cmd-queue? ic))
-                                     acc1))))))))))))
+                                    [ok-pt? (placement:placement-in-playable-bounds? etx ety)]
+                                    [ftx (if ok-pt? etx tx0)]
+                                    [fty (if ok-pt? ety ty0)]
+                                    ;; FP-8b: Suppress redundant short-step (<=14t) 1-caster escort nudges when >=8 combat army exists
+                                    [skip-1u-nudge?
+                                     (and (= (length esc-c) 1)
+                                          (>= (length (frame-perception-ally-combat-units step-fp)) 8)
+                                          (let ([cu (and (hash? (frame-perception-ally-by-tag step-fp))
+                                                         (hash-ref (frame-perception-ally-by-tag step-fp) (car esc-c) #f))])
+                                            (and (hash? cu)
+                                                 (<= (fast-dist2d (exact->inexact (hash-ref cu 'x ftx))
+                                                                  (exact->inexact (hash-ref cu 'y fty))
+                                                                  ftx fty)
+                                                     14.0))))]) ; physics: <=14.0t skip 1-unit caster nudge; follow once army moves >14.0t ahead
+                               (if skip-1u-nudge?
+                                   acc1
+                                   (cons (fp2:make-intent-cmd
+                                          #:source (fp2:intent-cmd-source ic)
+                                          #:priority (fp2:intent-cmd-priority ic)
+                                          #:squad-or-group-id 'caster-escort-cg6
+                                          #:unit-tags esc-c
+                                          #:ability-id 16 ; physics: AbilityId.MOVE = 16
+                                          #:target-kind 'point
+                                          #:target-x ftx
+                                          #:target-y fty
+                                          #:queue? (fp2:intent-cmd-queue? ic))
+                                         acc1)))))))))))))
   (define tactical-cam-bids
     (map fp2:salience-req->camera-bid (t2:tactics-step-result-camera-requests t-out)))
   (define high-stakes-battle-crisis?

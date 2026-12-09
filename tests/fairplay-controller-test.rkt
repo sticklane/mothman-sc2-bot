@@ -6410,7 +6410,236 @@
                    (> (fairplay-unit-cmd-target-x cmd) 80.0))
           (set! saw-small-m-scout? #t))))
     (check-false saw-small-m-scout?
-                 "W50-P1-4: <6 Marines must NOT strip a Marine off small main army for ring recon"))))
+                 "W50-P1-4: <6 Marines must NOT strip a Marine off small main army for ring recon"))
+
+  ;; ===========================================================================
+  ;; Wave 51 Phase 2 Lane 1: W51-P1-4 (vc Protoss/Zerg 3:45..4:15 Cheese Bailout)
+  ;;                         & W51-P1-3 (Runtime Zero-Gas-Harvest Freeze Guard)
+  ;; ===========================================================================
+  (test-case "W51-P1-4: vc Protoss/Zerg cheese-commit preserves W48-OPEN-1 grace (2:02..3:15) & graduates to :follow-up by 3:45..4:15"
+    (define mps-w51
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 99600 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    ;; (a) Protoss pvp-proxy-robo-immortal (#5186459 / #5186456 repro):
+    ;;     stays alive through 2:02..3:15 pre-signature window, then graduates cleanly to 'follow-up
+    ;;     at 3:45 (f=5040) once Immortal spawned & opponent stabilized without a >=1.6x wipe.
+    (define rt-pc (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvp-proxy-robo-immortal))
+    (define p-base-bldgs
+      (list (hash 'id 99610 'type 'nexus 'x 34.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 99611 'type 'pylon 'x 39.0 'y 38.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 99612 'type 'gateway 'x 42.0 'y 38.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 99613 'type 'gateway 'x 45.0 'y 38.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 99614 'type 'cybernetics-core 'x 37.0 'y 42.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
+            (hash 'id 99615 'type 'assimilator 'x 30.0 'y 36.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450
+                  'build-progress 1.0 'vespene-contents 1800 'assigned-harvesters 3 'ideal-harvesters 3)
+            (hash 'id 99616 'type 'assimilator 'x 38.0 'y 27.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450
+                  'build-progress 1.0 'vespene-contents 1800 'assigned-harvesters 3 'ideal-harvesters 3)
+            (hash 'id 99617 'type 'pylon 'x 96.0 'y 96.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 99618 'type 'robotics-facility 'x 99.0 'y 96.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450 'build-progress 1.0)))
+    (define p-probes-22
+      (for/list ([i (in-range 22)])
+        (hash 'id (+ 99620 i) 'type 'probe 'x (+ 31.0 (* 0.25 i)) 'y 32.0
+              'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id 99600)))
+    (define e-pvp-stab-bldgs
+      (list (hash 'id 99680 'type 'nexus 'x 160.0 'y 160.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 99681 'type 'nexus 'x 138.0 'y 152.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 99682 'type 'gateway 'x 144.0 'y 148.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 99683 'type 'shield-battery 'x 141.0 'y 149.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)))
+    (define e-pvp-stab-units
+      (list (hash 'id 99690 'type 'stalker 'x 142.0 'y 148.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+            (hash 'id 99691 'type 'stalker 'x 143.0 'y 148.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+            (hash 'id 99692 'type 'stalker 'x 144.0 'y 147.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+            (hash 'id 99693 'type 'immortal 'x 145.0 'y 148.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100)))
+    ;; Pre-signature grace at 2:02 (f=2736) & 3:15 (f=4368): must stay active in cheese opening!
+    (for ([f '(2736 4368)])
+      (void (step-live-bot-runtime!
+             rt-pc
+             (hash 'frame f 'race 'Protoss 'enemy-race 'Protoss
+                   'minerals 250 'gas 120 'supply-used 28 'supply-cap 39
+                   'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                   'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                   'ally-buildings p-base-bldgs
+                   'ally-units (append p-probes-22
+                                       (list (hash 'id 99650 'type 'stalker 'x 98.0 'y 98.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                             (hash 'id 99651 'type 'stalker 'x 99.0 'y 98.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+                   'enemy-buildings e-pvp-stab-bldgs
+                   'enemy-units e-pvp-stab-units
+                   'mineral-patches mps-w51))))
+    (check-true (cheese-mode-active? rt-pc)
+                "W51-P1-4: pvp-proxy-robo-immortal must preserve W48-OPEN-1 pre-signature grace through 3:15")
+    (check-equal? (rt-cheese-phase rt-pc) 'build
+                  "W51-P1-4: pvp-proxy-robo-immortal must remain in 'build at 3:15 before Immortal spawns")
+    ;; At 3:45 (f=5040): signature Immortal spawned & traded into stabilized 2-base PvP defense (<1.6x wipe)
+    ;; -> graduates cleanly into 'follow-up macro and immediately releases 22-Probe / 1-base caps!
+    (void (step-live-bot-runtime!
+           rt-pc
+           (hash 'frame 5040 'race 'Protoss 'enemy-race 'Protoss
+                 'minerals 420 'gas 140 'supply-used 36 'supply-cap 47
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'own-total-resources-lost 300 'enemy-total-resources-lost 250
+                 'ally-buildings p-base-bldgs
+                 'ally-units (append p-probes-22
+                                     (list (hash 'id 99650 'type 'stalker 'x 132.0 'y 144.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 99651 'type 'stalker 'x 133.0 'y 144.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 99652 'type 'immortal 'x 134.0 'y 145.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100)))
+                 'enemy-buildings e-pvp-stab-bldgs
+                 'enemy-units e-pvp-stab-units
+                 'mineral-patches mps-w51)))
+    (check-equal? (rt-cheese-phase rt-pc) 'follow-up
+                  "W51-P1-4: Stabilized PvP defense after signature Immortal contact at 3:45 must graduate to 'follow-up")
+    (check-false (eq? (live-bot-runtime-posture rt-pc) 'cheese-commit)
+                 "W51-P1-4: Graduated PvP cheese at 3:45 must exit 'cheese-commit immediately")
+
+    ;; (b) Zerg zvt-26d-roach-ravager-bust (#5186442 / #5185904 repro):
+    ;;     stays alive through 3:15 (f=4368), then graduates cleanly to 'follow-up at 4:15 (f=5712)
+    ;;     against a healthy 2-base Terran instead of staying locked until 5:18!
+    (define rt-zc (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvt-26d-roach-ravager-bust))
+    (define z-bldgs-w51
+      (list (hash 'id 99701 'type 'hatchery 'x 34.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 99702 'type 'hatchery 'x 60.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 99703 'type 'spawning-pool 'x 37.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+            (hash 'id 99704 'type 'roach-warren 'x 39.0 'y 36.0 'hp 850 'max-hp 850 'build-progress 1.0)
+            (hash 'id 99705 'type 'extractor 'x 30.0 'y 36.0 'hp 500 'max-hp 500 'build-progress 1.0
+                  'vespene-contents 1800 'assigned-harvesters 3 'ideal-harvesters 3)))
+    (define z-drones-26
+      (for/list ([i (in-range 26)])
+        (hash 'id (+ 99710 i) 'type 'drone 'x (+ 31.0 (* 0.25 i)) 'y 32.0 'hp 40 'max-hp 40)))
+    (define e-zvt-2b-bldgs
+      (list (hash 'id 99780 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 99781 'type 'command-center 'x 138.0 'y 152.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 99782 'type 'bunker 'x 135.0 'y 148.0 'hp 400 'max-hp 400 'build-progress 1.0)))
+    (define e-zvt-units
+      (list (hash 'id 99790 'type 'marine 'x 136.0 'y 149.0 'hp 45 'max-hp 45)
+            (hash 'id 99791 'type 'marine 'x 137.0 'y 149.0 'hp 45 'max-hp 45)
+            (hash 'id 99792 'type 'marauder 'x 136.0 'y 148.0 'hp 125 'max-hp 125)))
+    (void (step-live-bot-runtime!
+           rt-zc
+           (hash 'frame 4368 'race 'Zerg 'enemy-race 'Terran
+                 'minerals 200 'gas 100 'supply-used 42 'supply-cap 52
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'ally-buildings z-bldgs-w51
+                 'ally-units (append z-drones-26
+                                     (for/list ([i (in-range 6)])
+                                       (hash 'id (+ 99750 i) 'type 'roach 'x 62.0 'y 36.0 'hp 145 'max-hp 145)))
+                 'enemy-buildings e-zvt-2b-bldgs
+                 'enemy-units e-zvt-units
+                 'mineral-patches mps-w51)))
+    (check-equal? (rt-cheese-phase rt-zc) 'build
+                  "W51-P1-4: zvt-26d-roach-ravager-bust must stay active at 3:15 before signature Ravagers")
+    (void (step-live-bot-runtime!
+           rt-zc
+           (hash 'frame 5712 'race 'Zerg 'enemy-race 'Terran
+                 'minerals 350 'gas 120 'supply-used 50 'supply-cap 60
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'enemy-estimated-workers 30
+                 'ally-buildings z-bldgs-w51
+                 'ally-units (append z-drones-26
+                                     (for/list ([i (in-range 8)])
+                                       (hash 'id (+ 99750 i) 'type 'roach 'x 80.0 'y 80.0 'hp 145 'max-hp 145)))
+                 'enemy-buildings e-zvt-2b-bldgs
+                 'enemy-units e-zvt-units
+                 'mineral-patches mps-w51)))
+    (check-equal? (rt-cheese-phase rt-zc) 'follow-up
+                  "W51-P1-4: zvt-26d-roach-ravager-bust must graduate to 'follow-up by 4:15 (f=5712) instead of locking to 5:18")
+    (check-false (eq? (live-bot-runtime-posture rt-zc) 'cheese-commit)
+                 "W51-P1-4: Graduated Zerg cheese at 4:15 must exit 'cheese-commit immediately")
+
+    ;; (c) Dying 1-base opponent exception at 4:15 (<=1 base, <12 workers, overwhelming army): stays in 'commit!
+    (define rt-pc-kill (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvp-proxy-robo-immortal))
+    (void (step-live-bot-runtime!
+           rt-pc-kill
+           (hash 'frame 5712 'race 'Protoss 'enemy-race 'Protoss
+                 'minerals 200 'gas 100 'supply-used 42 'supply-cap 47
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0
+                 'enemy-confirmed-bases 1 'enemy-estimated-workers 7
+                 'enemy-workers-killed 10 'enemy-total-resources-lost 900 'own-total-resources-lost 100
+                 'ally-buildings p-base-bldgs
+                 'ally-units (append p-probes-22
+                                     (list (hash 'id 99850 'type 'immortal 'x 152.0 'y 152.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100)
+                                           (hash 'id 99851 'type 'immortal 'x 153.0 'y 152.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100)
+                                           (hash 'id 99852 'type 'stalker 'x 151.0 'y 152.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 99853 'type 'stalker 'x 151.0 'y 153.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 99854 'type 'stalker 'x 152.0 'y 153.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 99855 'type 'stalker 'x 153.0 'y 153.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+                 'enemy-buildings (list (hash 'id 99880 'type 'nexus 'x 160.0 'y 160.0 'hp 400 'max-hp 1000 'shield 0 'max-shield 1000 'build-progress 1.0))
+                 'enemy-units (list (hash 'id 99890 'type 'zealot 'x 158.0 'y 158.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50))
+                 'mineral-patches mps-w51)))
+    (check-equal? (rt-cheese-phase rt-pc-kill) 'commit
+                  "W51-P1-4: Dying 1-base enemy (<12 workers) at 4:15 must stay in 'commit to finish the kill"))
+
+  (test-case "W51-P1-3: Completed non-depleted Assimilator with 0 harvesters (gas < 300, workers >= 20) is immediately re-staffed by wsat with 0 FP violations"
+    (define rt-gas51 (make-live-bot-runtime #:race 'Protoss))
+    (define mps-g51
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 99900 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'mineral-contents 1500)))
+    (define bldgs-g51
+      (list (hash 'id 99910 'type 'nexus 'x 34.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000
+                  'build-progress 1.0 'assigned-harvesters 20 'ideal-harvesters 16)
+            (hash 'id 99911 'type 'assimilator 'x 30.0 'y 37.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450
+                  'build-progress 1.0 'vespene-contents 1800 'assigned-harvesters 0 'ideal-harvesters 3)
+            (hash 'id 99912 'type 'assimilator 'x 38.0 'y 27.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450
+                  'build-progress 1.0 'vespene-contents 0 'assigned-harvesters 0 'ideal-harvesters 0)
+            (hash 'id 99913 'type 'pylon 'x 39.0 'y 38.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 99914 'type 'gateway 'x 42.0 'y 38.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 99915 'type 'cybernetics-core 'x 37.0 'y 42.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)))
+    (define probes-22-g51
+      (for/list ([i (in-range 22)])
+        (hash 'id (+ 99920 i) 'type 'probe 'x (+ 28.0 (* 0.25 i)) 'y 32.5
+              'hp 20 'max-hp 20 'shield 20 'max-shield 20
+              'order-ability-id 298 'order-target-id (+ 99900 (modulo i 8)))))
+    (define g51-pairs '())
+    (define staffed-live-count 0)
+    (define targeted-depleted? #f)
+    (for ([f (in-range 18000 18040 4)])
+      (define r
+        (step-live-bot-runtime!
+         rt-gas51
+         (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg
+               'minerals 60 'gas 120 'supply-used 42 'supply-cap 60
+               'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'ally-buildings bldgs-g51
+               'ally-units probes-22-g51
+               ;; Minor transient non-lethal poke near base must NOT freeze live Assimilator staffing!
+               'enemy-units (list (hash 'id 99990 'type 'zergling 'x 44.0 'y 42.0 'hp 35 'max-hp 35))
+               'mineral-patches mps-g51)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! g51-pairs (cons (cons f fp-r) g51-pairs))
+      (define step-nonq (mutable-seteqv))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ab (fairplay-unit-cmd-ability-id cmd))
+        (define ts (fairplay-unit-cmd-unit-tags cmd))
+        (define ttag (fairplay-unit-cmd-target-unit-tag cmd))
+        (unless (or (fairplay-unit-cmd-queue? cmd) (memv ab '(195 196 197 198 211 3673 3674 3690)))
+          (for ([t (in-list ts)])
+            (check-false (set-member? step-nonq t)
+                         (format "W51-P1-3 (f=~a): zero duplicate non-queued tag ~a collisions" f t))
+            (set-add! step-nonq t)))
+        (when (and (= ab 3666) (= ttag 99911))
+          (set! staffed-live-count (max staffed-live-count (length ts))))
+        (when (and (= ab 3666) (= ttag 99912))
+          (set! targeted-depleted? #t))))
+    (check-true (>= staffed-live-count 3)
+                (format "W51-P1-3: Completed non-depleted Assimilator 99911 must be immediately re-staffed with 3 Probes (got ~a)" staffed-live-count))
+    (check-false targeted-depleted?
+                 "W51-P1-3: Depleted Assimilator 99912 (vespene=0) must NEVER receive HARVEST_GATHER")
+    (define g51-aud
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse g51-pairs) #:initial-cam-xy '(34.0 . 32.0))
+       18040 #:initial-cam-xy '(34.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref g51-aud 'metrics) 'offscreen_viewport_violations) 0
+                  "W51-P1-3: 0 FP-8 off-screen viewport violations")
+    (check-equal? (hash-ref (hash-ref g51-aud 'metrics) 'drill_stack_violations) 0
+                  "W51-P1-3: 0 FP-4 drill stack violations")
+    (check-equal? (hash-ref (hash-ref g51-aud 'metrics) 'decel_skips) 0
+                  "W51-P1-3: 0 mineral decel skips")
+    (check-equal? (hash-ref (hash-ref g51-aud 'metrics) 'fixation_lock_violations) 0
+                  "W51-P1-3: 0 fixation lock violations")
+    (check-true (hash-ref (hash-ref g51-aud 'gates) 'FP8_SELECTION_COHESION #t)
+                "W51-P1-3: must pass FP8_SELECTION_COHESION with 0 FP-8 violations"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

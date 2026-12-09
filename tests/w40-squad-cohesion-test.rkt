@@ -1977,6 +1977,130 @@
     (check-not-false main-frag)
     (check-equal? (squad-view-state main-frag) 'stage
                   "W50-P1-5B: Fragmented (<0.55 cohesion within 10t) Zerg army holds 'stage to form concave before engaging deathball"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 22. Wave 51 Lane 4: Generalized Anti-PF (#5186464/#5186744), >=3 Sieged
+  ;;     Tank Wall Guard (#5185904), & Terran Bio-Tank Push Sync (#5185645/#5186376)
+  ;; ---------------------------------------------------------------------------
+  (test-case "W51-P0-2 (#5186464/#5186744/#5185904): Mixed Roach/Ling/Bane cohort holds/redirects vs SCV-repaired PF and >=3 Sieged Tanks"
+    ;; 1a. Mixed Zerg cohort (8 Roaches + 16 Zerglings + 4 Banelings -> only 38% melee-light, NOT >=70%, and 0% >=9t siege-breakers!)
+    ;; facing an SCV-repaired Planetary Fortress holds >=10.5t standoff instead of feeding into PF splash!
+    (define reg-mpf (make-squad-registry))
+    (define z-ths-mpf (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define drones-48 (mk-many 'drone 48 34.0 34.0 2.5))
+    (define mixed-zerg-pf
+      (append (mk-many 'roach 8 106.0 100.0 1.8)
+              (mk-many 'zergling 16 105.5 100.0 1.8)
+              (mk-many 'baneling 4 105.0 100.0 1.5))) ; 26 sup ground, <70% melee-light, 0% >=9t siege-breakers
+    (for ([u (in-list mixed-zerg-pf)]) (hash-set! (squad-registry-tag-owner reg-mpf) (hash-ref u 'id) 'main-army))
+    (define msq-mpf (hash-ref (squad-registry-squads reg-mpf) 'main-army))
+    (set-squad-record-state! msq-mpf 'commit)
+    (set-squad-record-state-entered-frame! msq-mpf 15000)
+    (define pf-repaired (list (mk-bldg 'planetary-fortress 120.0 100.0 #:hp 1400.0 #:sh 0.0)))
+    (define pf-scv-bio
+      (append (mk-many 'scv 6 121.0 100.0 1.5)
+              (mk-many 'marine 12 119.0 100.0 1.8)
+              (mk-many 'marauder 4 119.5 100.5 1.5)))
+    (define intent-mpf
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(120.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define fp-mpf
+      (build-frame-perception 15050 (append drones-48 mixed-zerg-pf) z-ths-mpf pf-scv-bio pf-repaired
+                              #:minerals 400 #:vespene 200 #:supply-used 74 #:supply-cap 110 #:race 'Zerg))
+    (define-values (svs-mpf _nd-mpf _hb-mpf) (step-squad-registry! reg-mpf fp-mpf #f intent-mpf))
+    (define main-mpf (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-mpf))
+    (check-not-false main-mpf)
+    (check-true (and (memq (squad-view-state main-mpf) '(stage retreat)) #t)
+                "W51-P0-2 (#5186464/#5186744): Mixed Roach/Ling/Bane cohort holds/backs off from SCV-repaired PF instead of suicide-committing")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict main-mpf)) 10.5)
+                "W51-P0-2: Generalized Anti-PF guard enforces >=10.5t standoff outside PF 7t splash range")
+
+    ;; 1b. With an unprotected outer Terran OC @(120, 48) available, mixed Zerg cohort redirects cleanly!
+    (define pf-plus-outer-mpf
+      (cons (mk-bldg 'orbital-command 120.0 48.0 #:hp 1500.0 #:sh 0.0) pf-repaired))
+    (define fp-mpf2
+      (build-frame-perception 15100 (append drones-48 mixed-zerg-pf) z-ths-mpf pf-scv-bio pf-plus-outer-mpf
+                              #:minerals 400 #:vespene 200 #:supply-used 74 #:supply-cap 110 #:race 'Zerg))
+    (define-values (svs-mpf2 _nd-mpf2 _hb-mpf2) (step-squad-registry! reg-mpf fp-mpf2 #f intent-mpf))
+    (define main-mpf2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-mpf2))
+    (check-equal? (squad-view-state main-mpf2) 'commit
+                  "W51-P0-2: Mixed Zerg cohort redirects to unprotected outer OC instead of feeding into SCV-repaired PF")
+    (check-true (< (abs (- (squad-record-objective-y msq-mpf) 48.0)) 5.0)
+                "W51-P0-2: Redirected mixed Zerg cohort targets unprotected outer OC @(120, 48)")
+
+    ;; 2a. Non-Tank Zerg ground cohort (10 Banelings + 16 Zerglings + 6 Roaches) facing 3 Sieged Tanks within 16t (#5185904)
+    ;; holds >=15.5t standoff instead of frontal-feeding (extended from >=5 down to >=3 Sieged Tanks)!
+    (define reg-tk3 (make-squad-registry))
+    (define z-bane-tk3
+      (append (mk-many 'baneling 10 103.0 100.0 1.8)
+              (mk-many 'zergling 16 102.5 100.0 1.8)
+              (mk-many 'roach 6 102.0 100.0 1.5)))
+    (for ([u (in-list z-bane-tk3)]) (hash-set! (squad-registry-tag-owner reg-tk3) (hash-ref u 'id) 'main-army))
+    (define msq-tk3 (hash-ref (squad-registry-squads reg-tk3) 'main-army))
+    (set-squad-record-state! msq-tk3 'commit)
+    (set-squad-record-state-entered-frame! msq-tk3 16000)
+    (define tanks-3-wall
+      (append (mk-many 'siege-tank-sieged 3 118.0 100.0 2.0)
+              (mk-many 'marine 12 116.5 100.0 2.0)
+              (mk-many 'marauder 4 116.5 100.5 1.5)))
+    (define e-cc-tk3 (list (mk-bldg 'command-center 122.0 100.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-tk3
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(122.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define fp-tk3
+      (build-frame-perception 16050 (append drones-48 z-bane-tk3) z-ths-mpf tanks-3-wall e-cc-tk3
+                              #:minerals 400 #:vespene 200 #:supply-used 73 #:supply-cap 110 #:race 'Zerg))
+    (define-values (svs-tk3 _nd-tk3 _hb-tk3) (step-squad-registry! reg-tk3 fp-tk3 #f intent-tk3))
+    (define main-tk3 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tk3))
+    (check-not-false main-tk3)
+    (check-true (and (memq (squad-view-state main-tk3) '(stage retreat)) #t)
+                "W51-P0-2 (#5185904): Non-Tank Zerg Baneling/Roach cohort does NOT feed into >=3 Sieged Tanks")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict main-tk3)) 15.5)
+                "W51-P0-2: >=3 Sieged Tank wall guard enforces >=15.5t standoff outside Tank fire"))
+
+  (test-case "W51-P1-5 (#5185645/#5186376): Terran Bio+6 Tank 'main-army caps commit objective <=10.5t of friendly Tank centroid"
+    (define reg-bt (make-squad-registry))
+    (define t-ths-bt (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define scvs-52 (mk-many 'scv 52 34.0 34.0 2.5))
+    ;; 6 Siege Tanks @(80, 80) + 12 Marines + 8 Marauders stretched 15t ahead @(95, 80) facing Protoss @(108, 80)!
+    (define t-bio-tank
+      (append (mk-many 'siege-tank 6 80.0 80.0 1.2)
+              (mk-many 'marine 12 95.0 80.0 1.5)
+              (mk-many 'marauder 8 95.5 80.5 1.5)))
+    (for ([u (in-list t-bio-tank)]) (hash-set! (squad-registry-tag-owner reg-bt) (hash-ref u 'id) 'main-army))
+    (define msq-bt (hash-ref (squad-registry-squads reg-bt) 'main-army))
+    (set-squad-record-state! msq-bt 'commit)
+    (set-squad-record-state-entered-frame! msq-bt 17000)
+    (define p-army-bt
+      (append (mk-many 'stalker 8 108.0 80.0 1.5)
+              (mk-many 'immortal 2 108.5 80.5 1.2)))
+    (define intent-bt
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(108.0 . 80.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define fp-bt
+      (build-frame-perception 17050 (append scvs-52 t-bio-tank) t-ths-bt p-army-bt '()
+                              #:minerals 400 #:vespene 200 #:supply-used 98 #:supply-cap 130 #:race 'Terran))
+    (define-values (svs-bt _nd-bt _hb-bt) (step-squad-registry! reg-bt fp-bt #f intent-bt))
+    (define main-bt (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-bt))
+    (check-not-false main-bt)
+    (check-equal? (squad-view-state main-bt) 'commit
+                  "W51-P1-5: Dominant 1.5x+ Bio+6 Tank army stays in 'commit while synchronizing advance")
+    (check-true (<= (abs (- (squad-record-objective-x msq-bt) 80.0)) 10.5)
+                "W51-P1-5 (#5185645/#5186376): Commit objective is tethered <=10.5t of friendly 6-Tank centroid @(80, 80)"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

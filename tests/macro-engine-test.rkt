@@ -4143,7 +4143,7 @@
                    #:ready-bldgs (hasheq 'nexus 3 'pylon 11 'assimilator 6 'forge 2
                                          'warp-gate 6 'cybernetics-core 1 'twilight-council 1
                                          'robotics-facility 2 'robotics-bay 1)
-                   #:open-slots (hasheq 'worker 48 'townhall-any 3 'warp-gate 2 'gateway 2 'robotics-facility 2)
+                   #:open-slots (hasheq 'worker 48 'townhall-any 3 'warp-gate 2 'gateway 2 'robotics-facility 2 'forge 0)
                    #:units (hasheq 'probe 58 'observer 1 'zealot 8 'stalker 8 'immortal 2 'colossus 1 'warp-prism 0)
                    #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance)
                    #:owm owm-1front-lowcloak))
@@ -7308,6 +7308,277 @@
   (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'starport))
                      (ledger-committed-requests ldg-t-hair))
               "w50-l1-3c: Heavy air-combat war (>= 18 enemy air supply) unlocks 3rd Starport cleanly"))
+
+;; =============================================================================
+;; Wave 51 Lane 3: Universal Midgame Upgrade-Building Cadence (4:15..4:45 P/Z/T),
+;;                 2nd Parallel Upgrade Bays (~6:00 on 3b), & +2/+2 / +3/+3 Prereqs
+;; =============================================================================
+(printf "[W51-L3] Verifying Wave 51 Lane 3 Universal Upgrade Cadence, Dual Bays, & +2/+2 / +3/+3 Prereqs...\n")
+(let ()
+  ;; (1) Protoss at 4:30 (6048f, 2b, 36w): schedules `forge` at `'T1-core` without being pruned by
+  ;;     `prune-midgame-tech-bloat!`, while still pruning redundant `stargate` on < 6 Gateways!
+  (define fp-p-4m30
+    (build-frame-perception
+     6048
+     (for/list ([i (in-range 6)]) (mk-fp-unit (+ 901 i) 'stalker (+ 44.0 (* 0.5 i)) 34.0))
+     (list (mk-fp-unit 921 'nexus 32.0 32.0) (mk-fp-unit 922 'nexus 52.0 32.0)
+           (mk-fp-unit 923 'gateway 38.0 36.0) (mk-fp-unit 924 'robotics-facility 38.0 40.0))
+     (list (mk-fp-unit 991 'roach 142.0 132.0))
+     '()
+     #:race 'Protoss #:minerals 280 #:vespene 140 #:supply-used 52 #:supply-cap 70))
+  (define inp-p-4m30
+    (mk-step-input #:frame 6048 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 280 #:gas 140 #:supply-used 52 #:supply-cap 70
+                   #:mineral-harvesters 30 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 6 'assimilator 2 'warp-gate 3
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:open-slots (hasheq 'worker 30 'townhall-any 2 'warp-gate 3 'robotics-facility 1)
+                   #:units (hasheq 'probe 36 'stalker 6 'immortal 1)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:perception fp-p-4m30
+                   #:owm (mk-owm-summary #:frame 6048 #:enemy-race 'Zerg #:confirmed-bases 3
+                                         #:believed-army-sup 24 #:believed-army-val 1800
+                                         #:known-units (hasheq 'roach 6 'zergling 12)
+                                         #:known-bldgs (hasheq 'hatchery 3 'roach-warren 1))))
+  (define ldg-p-4m30 (make-resource-ledger inp-p-4m30))
+  ;; Pre-commit a redundant `stargate` to confirm `prune-midgame-tech-bloat!` still prunes it while keeping `forge`!
+  (ledger-try-commit!
+   ldg-p-4m30
+   (ledger-request 'stargate 'counter-comp 'T1-core 'build 150 150 0 'worker 0.0 1 #f 'redundant-sg))
+  (run-infra-scaler! ldg-p-4m30 inp-p-4m30 #f
+                     (worker-expand-plan 'macro-expand 46 3 14.0 16.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.45 'zealot 0.25 'immortal 0.30))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'forge)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-4m30))
+              "w51-l3-1a: Protoss at 4:30 (2b, 36w) schedules 1st Forge at T1-core")
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'stargate))
+                      (ledger-committed-requests ldg-p-4m30))
+               "w51-l3-1b: Protoss at 4:30 below parity still prunes redundant Stargate on < 6 Gateways")
+
+  ;; Explicit exemption when Stage 4 pre-commits `forge` alongside redundant `stargate`
+  (define ldg-p-exempt (make-resource-ledger (struct-copy macro-step-input inp-p-4m30 [minerals 420])))
+  (ledger-try-commit!
+   ldg-p-exempt
+   (ledger-request 'forge 'counter-comp 'T1-core 'build 150 0 0 'worker 0.0 1 #f 'precommitted-forge))
+  (ledger-try-commit!
+   ldg-p-exempt
+   (ledger-request 'stargate 'counter-comp 'T1-core 'build 150 150 0 'worker 0.0 1 #f 'redundant-sg))
+  (run-infra-scaler! ldg-p-exempt (struct-copy macro-step-input inp-p-4m30 [minerals 420]) #f
+                     (worker-expand-plan 'macro-expand 46 3 14.0 16.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.45 'zealot 0.25 'immortal 0.30))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'forge))
+                     (ledger-committed-requests ldg-p-exempt))
+              "w51-l3-1c: prune-midgame-tech-bloat! explicitly exempts pre-committed Forge")
+
+  ;; Protoss +2/+2 Twilight Council prereq when +1 Ground Weapons is > 40% done & 2nd Forge on 3b/54w
+  (define inp-p-t2-dual
+    (mk-step-input #:frame 8288 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 420 #:gas 180 #:supply-used 94 #:supply-cap 126
+                   #:mineral-harvesters 42 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'assimilator 4 'warp-gate 6
+                                         'cybernetics-core 1 'robotics-facility 1 'forge 1)
+                   #:open-slots (hasheq 'worker 42 'townhall-any 3 'warp-gate 6 'robotics-facility 1)
+                   #:units (hasheq 'probe 54 'stalker 10 'zealot 8 'immortal 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:pending-upgrades '(protoss-ground-weapons-1)
+                   #:in-progress-etas-sec (hasheq 'protoss-ground-weapons-1 60.0) ; 53% done of 128.6s
+                   #:perception fp-p-4m30))
+  (define ldg-p-t2-dual (make-resource-ledger inp-p-t2-dual))
+  (run-infra-scaler! ldg-p-t2-dual inp-p-t2-dual #f
+                     (worker-expand-plan 'macro-expand 66 4 24.0 44.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.40 'zealot 0.30 'immortal 0.30))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'twilight-council)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-t2-dual))
+              "w51-l3-1d: Protoss schedules Twilight Council at T1-core when +1 Ground Weapons > 40% done")
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'forge)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-t2-dual))
+              "w51-l3-1e: Protoss on 3b/54w with >= 6 Gateways schedules 2nd Forge at T1-core")
+
+  ;; (2) Zerg at 4:30 (6048f, 2b, 38w): schedules `evolution-chamber` at `'T1-core`,
+  ;;     +2/+2 `lair` when +1 > 40%, 2nd `evolution-chamber` on 3b/52w, and +3/+3 `infestation-pit` -> `hive`!
+  (define fp-z-4m30
+    (build-frame-perception
+     6048
+     (list (mk-fp-unit 931 'queen 34.0 32.0) (mk-fp-unit 932 'queen 54.0 32.0)
+           (mk-fp-unit 933 'roach 56.0 34.0) (mk-fp-unit 934 'roach 57.0 34.0)
+           (mk-fp-unit 935 'roach 58.0 34.0) (mk-fp-unit 936 'roach 59.0 34.0))
+     (list (mk-fp-unit 941 'hatchery 32.0 32.0) (mk-fp-unit 942 'hatchery 52.0 32.0)
+           (mk-fp-unit 943 'spawning-pool 36.0 34.0))
+     (list (mk-fp-unit 993 'marine 144.0 132.0))
+     '()
+     #:race 'Zerg #:minerals 220 #:vespene 110 #:supply-used 54 #:supply-cap 72))
+  (define inp-z-4m30
+    (mk-step-input #:frame 6048 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 220 #:gas 110 #:supply-used 54 #:supply-cap 72 #:larva-count 4
+                   #:mineral-harvesters 32 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:open-slots (hasheq 'worker 32 'larva 4 'townhall-any 2)
+                   #:units (hasheq 'drone 38 'queen 4 'zergling 8 'roach 4)
+                   #:perception fp-z-4m30
+                   #:owm (mk-owm-summary #:frame 6048 #:enemy-race 'Terran #:confirmed-bases 2
+                                         #:believed-army-sup 20 #:believed-army-val 1500
+                                         #:known-units (hasheq 'marine 12 'siege-tank 1)
+                                         #:known-bldgs (hasheq 'orbital-command 2 'barracks 3 'factory 1))))
+  (define ldg-z-4m30 (make-resource-ledger inp-z-4m30))
+  (run-infra-scaler! ldg-z-4m30 inp-z-4m30 #f
+                     (worker-expand-plan 'macro-expand 52 3 12.0 16.0 0.85 #t 0.0 #f)
+                     (hasheq 'roach 0.50 'zergling 0.30 'ravager 0.20))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'evolution-chamber)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-z-4m30))
+              "w51-l3-2a: Zerg at 4:30 (2b, 38w) schedules 1st Evolution Chamber at T1-core")
+
+  ;; Zerg +2/+2 Lair prereq (>40% +1), 2nd Evo on 3b/52w, and +3/+3 Infestation Pit -> Hive chain
+  (define inp-z-lair-dual
+    (mk-step-input #:frame 8288 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 340 #:gas 160 #:supply-used 94 #:supply-cap 120 #:larva-count 6
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'extractor 4
+                                         'roach-warren 1 'evolution-chamber 1)
+                   #:open-slots (hasheq 'worker 40 'larva 6 'townhall-any 3 'townhall-hatch 3)
+                   #:units (hasheq 'drone 52 'queen 6 'roach 10 'zergling 16)
+                   #:pending-upgrades '(zerg-missile-weapons-1)
+                   #:in-progress-etas-sec (hasheq 'zerg-missile-weapons-1 55.0) ; 52% done of 114.3s
+                   #:perception fp-z-4m30))
+  (define ldg-z-lair-dual (make-resource-ledger inp-z-lair-dual))
+  (run-infra-scaler! ldg-z-lair-dual inp-z-lair-dual #f
+                     (worker-expand-plan 'macro-expand 66 4 20.0 34.0 0.50 #t 0.0 #f)
+                     (hasheq 'roach 0.50 'ravager 0.25 'zergling 0.25))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'lair)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-z-lair-dual))
+              "w51-l3-2b: Zerg schedules Lair at T1-core when +1 Missile is > 40% done")
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'evolution-chamber)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-z-lair-dual))
+              "w51-l3-2c: Zerg on 3b/52w schedules 2nd Evolution Chamber at T1-core")
+
+  (define inp-z-hive-pit
+    (mk-step-input #:frame 10752 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 340 #:gas 220 #:supply-used 114 #:supply-cap 140 #:larva-count 6
+                   #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 6
+                                         'roach-warren 1 'hydralisk-den 1 'evolution-chamber 2)
+                   #:open-slots (hasheq 'worker 44 'larva 6 'townhall-any 3 'townhall-lair 1)
+                   #:units (hasheq 'drone 58 'queen 6 'roach 10 'hydralisk 12)
+                   #:researched-upgrades '(zerg-missile-weapons-1 zerg-ground-armor-1)
+                   #:pending-upgrades '(zerg-missile-weapons-2)
+                   #:in-progress-etas-sec (hasheq 'zerg-missile-weapons-2 70.0) ; 48% done of 135.7s
+                   #:perception fp-z-4m30))
+  (define ldg-z-pit (make-resource-ledger inp-z-hive-pit))
+  (run-infra-scaler! ldg-z-pit inp-z-hive-pit #f
+                     (worker-expand-plan 'macro-expand 66 4 24.0 44.0 0.30 #t 0.0 #f)
+                     (hasheq 'roach 0.40 'hydralisk 0.40 'zergling 0.20))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'infestation-pit)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-z-pit))
+              "w51-l3-2d: Zerg schedules Infestation Pit at T1-core when +2 Missile is underway")
+  (define inp-z-hive
+    (struct-copy macro-step-input inp-z-hive-pit
+                 [ready-bldg-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 6
+                                            'roach-warren 1 'hydralisk-den 1 'infestation-pit 1
+                                            'evolution-chamber 2)]
+                 [total-bldg-counts (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 6
+                                            'roach-warren 1 'hydralisk-den 1 'infestation-pit 1
+                                            'evolution-chamber 2)]))
+  (define ldg-z-hive (make-resource-ledger inp-z-hive))
+  (run-infra-scaler! ldg-z-hive inp-z-hive #f
+                     (worker-expand-plan 'macro-expand 66 4 24.0 44.0 0.30 #t 0.0 #f)
+                     (hasheq 'roach 0.40 'hydralisk 0.40 'zergling 0.20))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'hive)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-z-hive))
+              "w51-l3-2e: Zerg schedules Hive at T1-core once Infestation Pit is ready for +3/+3")
+
+  ;; (3) Terran at 4:30 (6048f, 2b, 36w): schedules `engineering-bay` at `'T1-core`;
+  ;;     and on 3b/52w once +1 is underway, schedules BOTH `armory` and 2nd `engineering-bay` at `'T1-core`!
+  (define fp-t-4m30
+    (build-frame-perception
+     6048
+     (for/list ([i (in-range 10)]) (mk-fp-unit (+ 951 i) 'marine (+ 44.0 (* 0.3 i)) 34.0))
+     (list (mk-fp-unit 961 'orbital-command 32.0 32.0) (mk-fp-unit 962 'orbital-command 52.0 32.0)
+           (mk-fp-unit 963 'barracks 38.0 36.0) (mk-fp-unit 964 'factory 38.0 40.0))
+     (list (mk-fp-unit 995 'stalker 142.0 132.0))
+     '()
+     #:race 'Terran #:minerals 260 #:vespene 110 #:supply-used 52 #:supply-cap 70))
+  (define inp-t-4m30
+    (mk-step-input #:frame 6048 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 260 #:gas 110 #:supply-used 52 #:supply-cap 70
+                   #:mineral-harvesters 30 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 2
+                                         'barracks 3 'barracks-techlab 1 'barracks-reactor 2
+                                         'factory 1 'factory-techlab 1)
+                   #:open-slots (hasheq 'worker 30 'townhall-any 2 'barracks-reactor 2)
+                   #:units (hasheq 'scv 36 'marine 10 'marauder 2 'siege-tank 1)
+                   #:perception fp-t-4m30
+                   #:owm (mk-owm-summary #:frame 6048 #:enemy-race 'Protoss #:confirmed-bases 2
+                                         #:believed-army-sup 18 #:believed-army-val 1350
+                                         #:known-units (hasheq 'stalker 6 'immortal 1)
+                                         #:known-bldgs (hasheq 'nexus 2 'gateway 3 'robotics-facility 1))))
+  (define ldg-t-4m30 (make-resource-ledger inp-t-4m30))
+  (run-infra-scaler! ldg-t-4m30 inp-t-4m30 #f
+                     (worker-expand-plan 'macro-expand 46 3 14.0 17.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.45 'marauder 0.25 'siege-tank 0.15 'medivac 0.15))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'engineering-bay)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-t-4m30))
+              "w51-l3-3a: Terran at 4:30 (2b, 36w) schedules 1st Engineering Bay at T1-core")
+
+  (define inp-t-3b-52w
+    (mk-step-input #:frame 8288 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 380 #:gas 180 #:supply-used 96 #:supply-cap 126
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 10 'refinery 4
+                                         'barracks 5 'barracks-techlab 2 'barracks-reactor 3
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 1)
+                   #:open-slots (hasheq 'worker 40 'townhall-any 3 'barracks-reactor 4)
+                   #:units (hasheq 'scv 52 'marine 18 'marauder 6 'siege-tank 3 'medivac 2)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:pending-upgrades '(terran-infantry-weapons-1)
+                   #:in-progress-etas-sec (hasheq 'terran-infantry-weapons-1 55.0) ; 52% done of 114.3s
+                   #:perception fp-t-4m30))
+  (define ldg-t-3b-52w (make-resource-ledger inp-t-3b-52w))
+  (run-infra-scaler! ldg-t-3b-52w inp-t-3b-52w #f
+                     (worker-expand-plan 'macro-expand 66 4 24.0 43.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.45 'marauder 0.25 'siege-tank 0.15 'medivac 0.15))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'armory)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-t-3b-52w))
+              "w51-l3-3b: Terran on 3b/52w schedules Armory at T1-core once +1 Infantry is > 40% underway")
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'engineering-bay)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-t-3b-52w))
+              "w51-l3-3c: Terran on 3b/52w schedules 2nd Engineering Bay at T1-core once +1 is underway")
+
+  ;; (4) Negative crisis & cheese-commit guards: active < 12-sup Main breach or cheese-commit does NOT force bay!
+  (define fp-t-breach
+    (build-frame-perception
+     6048
+     (list (mk-fp-unit 971 'marine 34.0 32.0) (mk-fp-unit 972 'marine 35.0 32.0))
+     (list (mk-fp-unit 975 'orbital-command 32.0 32.0) (mk-fp-unit 976 'orbital-command 52.0 32.0))
+     (list (mk-fp-unit 996 'stalker 36.0 32.0) (mk-fp-unit 997 'stalker 37.0 32.0)
+           (mk-fp-unit 998 'stalker 38.0 32.0) (mk-fp-unit 999 'stalker 39.0 32.0)) ; inside 14t of Main!
+     '()
+     #:race 'Terran #:minerals 200 #:vespene 60 #:supply-used 42 #:supply-cap 54))
+  (define inp-t-breach (struct-copy macro-step-input inp-t-4m30 [minerals 200] [perception fp-t-breach]))
+  (define ldg-t-breach (make-resource-ledger inp-t-breach))
+  (run-infra-scaler! ldg-t-breach inp-t-breach #f
+                     (worker-expand-plan 'defend-rush 36 2 16.0 6.0 1.0 #t 0.85 #f)
+                     (hasheq 'marine 0.60 'marauder 0.25 'siege-tank 0.15))
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'engineering-bay))
+                      (ledger-committed-requests ldg-t-breach))
+               "w51-l3-4a: Active < 12-sup Main breach suppresses on-schedule 1st upgrade bay")
+  (define ldg-t-cheese (make-resource-ledger inp-t-4m30))
+  (run-infra-scaler! ldg-t-cheese inp-t-4m30 #f
+                     (worker-expand-plan 'cheese-commit 36 2 14.0 17.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.60 'marauder 0.25 'siege-tank 0.15))
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'engineering-bay))
+                      (ledger-committed-requests ldg-t-cheese))
+               "w51-l3-4b: Active cheese-commit suppresses on-schedule 1st upgrade bay"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

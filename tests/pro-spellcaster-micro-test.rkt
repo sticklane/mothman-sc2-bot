@@ -30,7 +30,8 @@
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/pro-spellcaster-micro.rkt"
          "../lib/tactics/squad-abilities.rkt"
-         "../lib/tactics/squad-registry.rkt")
+         "../lib/tactics/squad-registry.rkt"
+         "../lib/tactics/squad-micro.rkt")
 
 (define next-id 710000)
 (define (fresh-id!)
@@ -846,7 +847,96 @@
      (check-equal? (map spell-directive-ability
                         (plan-protoss-spellcaster-micro (list sen-lr ally-lr) (list e-temp-13) #:current-frame 7000))
                    '(guardian-shield)
-                   "Sentry must pop pre-impact GuardianShield at 13.0t (<=13.5t) against long-range Tempest"))))
+                   "Sentry must pop pre-impact GuardianShield at 13.0t (<=13.5t) against long-range Tempest"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 14. Wave 51 Lane 4 (W51-P1-3): Sentry 75e GS Reserve & <=14t On/Off-Screen
+   ;;     GS Cast + High Templar <=10.5t PsiStorm Priority Before Feedback/Retreat
+   ;; --------------------------------------------------------------------------
+   (test-case "W51-P1-3: Sentry reserves 75e for GS ahead of Hallucination, fires GS <=14t on/off-screen, & >=75e HT Storms Bio <=10.5t before Feedback/retreat (#5186379)"
+     ;; (a) 105e Sentry in active 'commit/'home-defense combat squad (#:combat-squad-active? #t) reserves 75e
+     ;;     for GuardianShield ahead of peacetime/entropy Hallucination even when enemies are momentarily in fog!
+     (define sen-105-c (mk-unit 'sentry 60.0 60.0 #:id 770101 #:energy 105.0))
+     (define stk-c     (mk-unit 'stalker 63.0 60.0 #:id 770102))
+     (check-equal? (plan-protoss-spellcaster-micro (list sen-105-c stk-c) '()
+                                                   #:current-frame 6000
+                                                   #:owm-enemy-staleness-sec 90.0
+                                                   #:owm-tech-entropy 0.95
+                                                   #:combat-squad-active? #t)
+                   '()
+                   "W51-P1-3: 105e Sentry in active commit/home-defense squad must reserve 75e for GS ahead of Hallucination")
+     ;; (b) 80e Sentry with combat ally <=5t fires GuardianShield cleanly when ranged Marines sit at 13.2t (<=14.0t)!
+     (define sen-80-14 (mk-unit 'sentry 60.0 60.0 #:id 770103 #:energy 80.0))
+     (define mars-132 (list (mk-unit 'marine 73.2 59.6 #:id 770901)
+                            (mk-unit 'marine 73.2 60.4 #:id 770902)))
+     (check-equal? (map spell-directive-ability
+                        (plan-protoss-spellcaster-micro (list sen-80-14 stk-c) mars-132 #:current-frame 6100))
+                   '(guardian-shield)
+                   "W51-P1-3: Sentry fires GuardianShield cleanly when >=2 ranged Marines sit at 13.2t (<=14.0t)")
+     ;; (c) Off-screen bound-CG NoTarget 76 (guardian-shield) fires via step-squad-micro! at 13.2t (<=14.0t)
+     (define reg-gs-off (make-squad-registry))
+     (hash-set! (squad-registry-tag-owner reg-gs-off) 770103 'main-army)
+     (hash-set! (squad-registry-tag-owner reg-gs-off) 770102 'main-army)
+     (define fp-gs-off (build-frame-perception 6150 (list sen-80-14 stk-c) '() mars-132 '() #:race 'Protoss))
+     (define sv-gs-off (squad-view 'main-army 'commit '(770103 770102) #f 61.5 60.0 4.0 #f))
+     ;; Camera is parked far away at (32, 32) so Sentry @(60, 60) is off-screen!
+     (define bud-gs-off
+       (make-default-fairplay-tactical-budget
+        #:frame 6150 #:cam-x 32.0 #:cam-y 32.0 #:camera-fixated? #t #:max-onscreen-batches 3 #:max-offscreen-batches 2))
+     (define bs-gs-off
+       (step-squad-micro! reg-gs-off (make-squad-ability-state) fp-gs-off (list sv-gs-off) bud-gs-off (make-order-ledger)))
+     (define off-gs-b (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'guardian-shield)) bs-gs-off))
+     (check-not-false off-gs-b
+                      "W51-P1-3: Off-screen bound-CG Sentry must emit NoTarget guardian-shield (76) at 13.2t (<=14.0t)")
+     (check-false (tactical-command-batch-requires-viewport? off-gs-b)
+                  "W51-P1-3: Off-screen Sentry GuardianShield uses bound-CG NoTarget (requires-viewport?=#f)")
+     ;; (d) Open-field 65e Sentry facing ranged Bio (no close melee dive) holds ForceField to reach 75e for GS
+     (define sen-65-hold (mk-unit 'sentry 60.0 60.0 #:id 770104 #:energy 65.0))
+     (define bio-9t (list (mk-unit 'marine 69.0 59.5 #:id 770911)
+                          (mk-unit 'marine 69.0 60.0 #:id 770912)
+                          (mk-unit 'marauder 69.0 60.5 #:id 770913)))
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'force-field))
+                         (plan-protoss-spellcaster-micro (list sen-65-hold stk-c) bio-9t
+                                                         #:home-x 20.0 #:home-y 20.0 #:natural-x 35.0 #:natural-y 20.0
+                                                         #:current-frame 6200))
+                  "W51-P1-3: Open-field 65e Sentry facing ranged Bio holds ForceField so energy reaches 75e for GuardianShield")
+     ;; (e) HT PsiStorm priority (#5186379): 80e HT casts PsiStorm on >=3 Bio at 9.8t (<=10.5t) BEFORE Feedback on Medivac or Archon merge!
+     (define ht-80-a (mk-unit 'high-templar 60.0 60.0 #:id 770201 #:energy 80.0))
+     (define ht-30-b (mk-unit 'high-templar 61.0 60.0 #:id 770202 #:energy 30.0))
+     (define bio-98t (list (mk-unit 'marine 69.8 59.5 #:id 770921)
+                           (mk-unit 'marine 69.8 60.0 #:id 770922)
+                           (mk-unit 'marauder 69.8 60.5 #:id 770923)
+                           (hash-set* (mk-unit 'medivac 71.0 60.0 #:id 770924 #:energy 120.0) 'flying? #t)))
+     (define d-ht-st
+       (plan-protoss-spellcaster-micro (list ht-80-a ht-30-b) bio-98t
+                                       #:psi-storm-researched? #t #:current-frame 12000))
+     (check-true (ormap (lambda (d) (and (= (spell-directive-caster-tag d) 770201)
+                                         (eq? (spell-directive-ability d) 'psi-storm)))
+                        d-ht-st)
+                 "W51-P1-3 (#5186379): Healthy 80e HT must immediately cast PsiStorm on Bio cluster at 9.8t (<=10.5t) ahead of Medivac Feedback/Archon")
+     ;; (f) Even during active 'retreat disengagement, on-screen 80e HT casts PsiStorm on Bio cluster <=10.5t before stepping back!
+     (define reg-ht-ret (make-squad-registry))
+     (define zeals-ret (for/list ([i (in-range 4)]) (mk-unit 'zealot 62.0 (+ 59.0 (* 0.5 i)) #:id (+ 770210 i))))
+     (define ret-pool (cons ht-80-a zeals-ret))
+     (define ret-tags (map (lambda (u) (hash-ref u 'id)) ret-pool))
+     (for ([t (in-list ret-tags)]) (hash-set! (squad-registry-tag-owner reg-ht-ret) t 'main-army))
+     (define sq-ht-ret (hash-ref (squad-registry-squads reg-ht-ret) 'main-army))
+     (set-squad-record-state! sq-ht-ret 'retreat)
+     (set-squad-record-anchor-x! sq-ht-ret 32.0)
+     (set-squad-record-anchor-y! sq-ht-ret 32.0)
+     (define fp-ht-ret (build-frame-perception 12100 ret-pool '() bio-98t '() #:race 'Protoss))
+     (define sv-ht-ret (squad-view 'main-army 'retreat ret-tags #f 61.5 60.0 10.0 #f))
+     (define bud-ht-ret
+       (make-default-fairplay-tactical-budget
+        #:frame 12100 #:cam-x 65.0 #:cam-y 60.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 3 #:max-offscreen-batches 1))
+     (define bs-ht-ret
+       (step-squad-micro! reg-ht-ret (make-squad-ability-state) fp-ht-ret (list sv-ht-ret) bud-ht-ret (make-order-ledger)
+                          #:ally-upgrades '(psi-storm)))
+     (check-not-false (ormap (lambda (b) (and (eq? (tactical-command-batch-ability-sym b) 'psi-storm)
+                                              (memv 770201 (tactical-command-batch-unit-tags b))))
+                             bs-ht-ret)
+                      "W51-P1-3 (#5186379): 80e HT in 'retreat disengagement casts PsiStorm on Bio cluster <=10.5t before walking away"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

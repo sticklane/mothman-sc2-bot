@@ -5891,7 +5891,8 @@
    (->* ((Listof Any) (Listof Any) (Listof Any) (Listof Any)
          spell-claims Integer (Listof Any) (Listof Any) (Listof Any) (Listof Any)
          Boolean Float Float Float Float Float Float (Listof (Pairof Real Real)) (Listof Integer))
-        (Symbol #:perception Any #:owm-tech-entropy Real #:owm-enemy-staleness-sec Real #:enemy-ranged-known? Boolean)
+        (Symbol #:perception Any #:owm-tech-entropy Real #:owm-enemy-staleness-sec Real
+                #:enemy-ranged-known? Boolean #:combat-squad-active? Boolean)
         (Listof spell-directive)))
 (define (run-protoss-spellcaster-micro
          caster-units friendly-hts ally-units enemy-units
@@ -5903,7 +5904,8 @@
          #:perception [fp #f]
          #:owm-tech-entropy [owm-tech-entropy 0.0]
          #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
-         #:enemy-ranged-known? [enemy-ranged-known? #f])
+         #:enemy-ranged-known? [enemy-ranged-known? #f]
+         #:combat-squad-active? [combat-squad-active? #f])
   (define all-enemies (if (null? enemy-buildings) enemy-units (append enemy-units enemy-buildings)))
   (define all-allies (if (null? ally-buildings) ally-units (append ally-units ally-buildings)))
   (parameterize ([current-spell-fp-ctx
@@ -6151,15 +6153,45 @@
                              (or (<= (dist2 cpx cpy home-x home-y) 22.0)
                                  (<= (dist2 cpx cpy natural-x natural-y) 22.0)))))))
               (define sentry-at-home-choke? : Boolean (near-home-or-nat-18? ux uy))
+              (define gs-already-active? : Boolean
+                (or (uh-has-buff? u 'guardian-shield)
+                    (any-effect-within? effects 'guardian-shield ux uy 7.5 effect-friendly?) ; physics: avoid overlapping 4.5t+4.5t=9.0t friendly Guardian Shield bubbles
+                    (any-unit-within? ally-units ux uy 4.2 ; physics: 4.5t active friendly Guardian Shield overlap
+                                      (lambda ([a : Any]) (uh-has-buff? a 'guardian-shield)))))
+              (define ally-near-5? : Boolean
+                (any-unit-within? ally-units ux uy 5.0 (sentry-gs-combat-ally? tag))) ; physics: >=1 other combat ally inside/entering 4.5t aura
+              (define ranged-14-cnt : Integer
+                (count-units-within enemy-units ux uy 14.0 sentry-gs-ranged-attacker?)) ; physics: <=14.0t pre-impact ranged combat cohort horizon
+              (define burst-14? : Boolean
+                (any-unit-within? all-enemies ux uy 14.0 sentry-gs-high-burst-threat?)) ; physics: <=14.0t high-burst ranged threat horizon
+              (define cohort-ranged-14? : Boolean
+                (or (>= ranged-14-cnt 2)
+                    burst-14?
+                    (and ally-near-5?
+                         (any-unit-within?
+                          ally-units ux uy 5.0
+                          (lambda ([a : Any])
+                            (and ((sentry-gs-combat-ally? tag) a)
+                                 (or (>= (count-units-within enemy-units (uh-x a) (uh-y a) 14.0 sentry-gs-ranged-attacker?) 2)
+                                     (any-unit-within? all-enemies (uh-x a) (uh-y a) 14.0 sentry-gs-high-burst-threat?))))))))
+              (define defer-gs-for-150e-archon-tank? : Boolean
+                (and (>= en 150.0) ; physics: >=150.0e affords both Hallucination Archon soak (75e) + GS reserve (75e)
+                     (not (any-unit-within? all-enemies ux uy 11.5 ; physics: outside 11.5t immediate volley allows pre-fight Hallucination Archon first
+                                            (lambda ([e : Any])
+                                              (or (sentry-gs-ranged-attacker? e)
+                                                  (sentry-gs-high-burst-threat? e)))))
+                     (any-unit-within? enemy-units ux uy 16.0 ; physics: 16.0t heavy siege/armored approach soak window
+                                       (lambda ([e : Any])
+                                         (and (memq (uh-type e) '(siege-tank siege-tank-sieged immortal thor thor-ap
+                                                                  marauder colossus lurker-burrowed lurker-mp-burrowed
+                                                                  disruptor widow-mine widow-mine-burrowed))
+                                              #t)))))
               (or
                ;; 1. Pre-impact Guardian Shield (r=4.5t ttl=246f: >=1 other combat ally <=5.0t,
-               ;;    >=2 ranged attackers <=11.5t or >=1 high-burst ranged threat / Hydra pack <=11.5t)
+               ;;    W51-P1-3: fires cleanly whenever ranged enemies are within <=14.0t of Sentry or allied cohort)
                (and (>= en SC2-SENTRY-GUARDIAN-SHIELD-ENERGY)
-                    (not (uh-has-buff? u 'guardian-shield))
-                    (not (any-effect-within? effects 'guardian-shield ux uy 7.5 effect-friendly?)) ; physics: avoid overlapping 4.5t+4.5t=9.0t friendly Guardian Shield bubbles
-                    (not (any-unit-within? ally-units ux uy 4.2 ; physics: 4.5t active friendly Guardian Shield overlap
-                                           (lambda ([a : Any]) (uh-has-buff? a 'guardian-shield))))
-                    (any-unit-within? ally-units ux uy 5.0 (sentry-gs-combat-ally? tag)) ; physics: >=1 other combat ally inside/entering 4.5t aura
+                    (not gs-already-active?)
+                    ally-near-5?
                     (or (>= (count-units-within enemy-units ux uy 11.5 sentry-gs-ranged-attacker?) 2) ; physics: 11.5t pre-impact trigger (1.5t ahead of Stim Marine volley)
                         (any-unit-within? enemy-units ux uy 7.5 ; physics: <=7.5t active ranged weapon fire from >=2-supply combat unit
                                           (lambda ([e : Any])
@@ -6174,7 +6206,9 @@
                                                (lambda ([e : Any])
                                                  (and (sentry-gs-ranged-attacker? e)
                                                       (eq? (uh-type e) 'hydralisk))))
-                             (>= (count-units-within enemy-units ux uy 14.5 sentry-gs-ranged-attacker?) 2)))
+                             (>= (count-units-within enemy-units ux uy 14.5 sentry-gs-ranged-attacker?) 2))
+                        (and cohort-ranged-14?
+                             (not defer-gs-for-150e-archon-tank?)))
                     (spell-claim-point?! claims 'guardian-shield ux uy
                                          (flmax GUARDIAN-SHIELD-CLAIM-RADIUS 7.5) current-frame GUARDIAN-SHIELD-CLAIM-TTL)
                     (begin
@@ -6182,13 +6216,25 @@
                       (hash-set! sentry-gs-ht tag current-frame)
                       (spell-directive tag 'sentry 'guardian-shield 'none 0 ux uy 'sentry-guardian-shield)))
                ;; 2. Force Field (`energy >= 50`, `~27f` PER-SENTRY post-GS stagger; includes defensive
-               ;;    Main/Natural ramp/choke block vs `<= 6.5t`-range Marine/Marauder/Roach/Hydra pushes!)
+               ;;    Main/Natural ramp/choke block vs `<= 6.5t`-range Marine/Marauder/Roach/Hydra pushes!
+               ;;    W51-P1-3: open-field 50..74.9e Sentry facing >=2 ranged threats without close melee dive holds for 75e GS!)
                (let* ([last-self-gs (hash-ref sentry-gs-ht tag (lambda () -10000))]
                       [gs-stagger-ok? (or (< last-self-gs 0)
                                           (< current-frame last-self-gs)
-                                          (>= (- current-frame last-self-gs) SENTRY-FORCE-FIELD-POST-GS-DELAY-FRAMES))])
+                                          (>= (- current-frame last-self-gs) SENTRY-FORCE-FIELD-POST-GS-DELAY-FRAMES))]
+                      [hold-ff-for-gs-75e?
+                       (and (< en SC2-SENTRY-GUARDIAN-SHIELD-ENERGY)
+                            (not sentry-at-home-choke?)
+                            (not gs-already-active?)
+                            ally-near-5?
+                            (or (>= ranged-14-cnt 2) burst-14?)
+                            (not (any-unit-within? enemy-units ux uy 6.5 ; physics: <=6.5t melee dive keeps emergency ForceField wall
+                                                   (lambda ([e : Any])
+                                                     (and (sc2-enemy-unit-targetable? e)
+                                                          (not (enemy-ranged-threat? e)))))))])
                  (and (>= en SC2-SENTRY-FORCE-FIELD-ENERGY)
                       gs-stagger-ok?
+                      (not hold-ff-for-gs-75e?)
                       (let-values ([(ok? mx my _s)
                                     (best-enemy-cluster
                                      ux uy 10.5 enemy-units 3.5 0.0
@@ -6224,7 +6270,7 @@
                                       (spell-directive tag 'sentry 'force-field 'point 0 fx fy 'sentry-force-field))))))))
                ;; 3. Hallucination Archon (tank soak vs siege/armored/combat <= 16.0t) /
                ;;    Peacetime air-recon scout (>= 155.0s, 0 armed enemies <= 20.0t, 2016f / 90s Pro cooldown,
-               ;;    strict 1-Sentry 75e GuardianShield reserve whenever enemy ranged units are known!)
+               ;;    W51-P1-3: strict 75e GuardianShield reserve ahead of Hallucination whenever ranged <=16.0t or active commit/home-defense!)
                (and (>= en 75.0)
                     (let* ([last-halluc-f (spell-claims-last-hallucination-phoenix-frame claims)]
                            [peacetime-recon-cd-ok?
@@ -6239,18 +6285,6 @@
                            [ranged-known-now?
                             (or enemy-ranged-known?
                                 (any-unit-within? all-enemies ux uy 250.0 enemy-ranged-threat?))]
-                           [gs-reserve-halluc-ok?
-                            (or (not ranged-known-now?)
-                                (>= ready-75e-sentry-cnt 2) ; governor-param: >=2 >=75e Sentries keeps 1 GuardianShield reserved
-                                (>= en 150.0))] ; physics: >=150e leaves 75e GuardianShield reserve on solo Sentry
-                           [peacetime-recon-energy-ok?
-                            (and gs-reserve-halluc-ok?
-                                 (or (>= en 100.0) ; physics: >=100.0e solo Sentry leaves >=25.0e regenerating toward ForceField/GS
-                                     (and (>= en 75.0)
-                                          (>= ready-75e-sentry-cnt 2))))]
-                           [owm-stale-75s?
-                            (let ([st-sec (real->double-flonum owm-enemy-staleness-sec)])
-                              (or (< st-sec 0.0) (> st-sec 75.0)))] ; pro-data: >75.0s OWM enemy main/natural staleness trigger
                            [enemy-combat-16?
                             (any-unit-within? enemy-units ux uy 16.0
                                               (lambda ([e : Any])
@@ -6281,12 +6315,32 @@
                            [active-home-defense?
                             (or under-home-nexus-attack?
                                 (and armed-enemy-20? sentry-at-home-choke?))]
+                           [gs-reserve-halluc-ok?
+                            (or (and (not ranged-known-now?)
+                                     (not enemy-ranged-16?)
+                                     (not combat-squad-active?)
+                                     (not active-home-defense?))
+                                (and (not enemy-ranged-16?)
+                                     (not combat-squad-active?)
+                                     (not active-home-defense?)
+                                     (>= ready-75e-sentry-cnt 2)) ; governor-param: >=2 >=75e peacetime Sentries keeps 1 GuardianShield reserved
+                                (>= en 150.0))] ; physics: >=150e leaves 75e GuardianShield reserve on Sentry
+                           [peacetime-recon-energy-ok?
+                            (and gs-reserve-halluc-ok?
+                                 (or (>= en 100.0) ; physics: >=100.0e solo Sentry leaves >=25.0e regenerating toward ForceField/GS
+                                     (and (>= en 75.0)
+                                          (not combat-squad-active?)
+                                          (>= ready-75e-sentry-cnt 2))))]
+                           [owm-stale-75s?
+                            (let ([st-sec (real->double-flonum owm-enemy-staleness-sec)])
+                              (or (< st-sec 0.0) (> st-sec 75.0)))] ; pro-data: >75.0s OWM enemy main/natural staleness trigger
                            [def-energy-reserve
                             (cond
-                              [(and enemy-ranged-16? (not gs-active-45?))
-                               SC2-SENTRY-GUARDIAN-SHIELD-ENERGY] ; physics: 75.0e Guardian Shield reserve
+                              [(and (or enemy-ranged-16? combat-squad-active? active-home-defense?)
+                                    (not gs-active-45?))
+                               SC2-SENTRY-GUARDIAN-SHIELD-ENERGY] ; physics: 75.0e strict Guardian Shield reserve
                               [active-home-defense?
-                               SC2-SENTRY-FORCE-FIELD-ENERGY] ; physics: 50.0e Force Field reserve during active home defense
+                               SC2-SENTRY-FORCE-FIELD-ENERGY] ; physics: 50.0e Force Field reserve during active home defense once GS active
                               [else 0.0])]
                            [combat-halluc-gs-ok?
                             (>= en (+ 75.0 def-energy-reserve))] ; physics: 75.0e Hallucination + defensive GS/FF reserve
@@ -6306,7 +6360,8 @@
                               (spell-claim-unit?! claims 'hallucination-archon tag current-frame 24 #:caster-tag tag))
                          (spell-directive tag 'sentry 'hallucination-archon 'none 0 ux uy 'sentry-hallucination-archon-tank)]
                         [(and entropy-phoenix-ready?
-                              gs-reserve-halluc-ok?
+                              peacetime-recon-energy-ok?
+                              (not combat-squad-active?)
                               (not armed-enemy-20?))
                          (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
                          (spell-directive tag 'sentry 'hallucination-oracle 'none 0 ux uy 'sentry-owm-entropy-hallucination-scout)]
@@ -6314,6 +6369,7 @@
                               peacetime-recon-cd-ok?
                               peacetime-recon-energy-ok?
                               owm-stale-75s?
+                              (not combat-squad-active?)
                               (not armed-enemy-20?))
                          (set-spell-claims-last-hallucination-phoenix-frame! claims current-frame)
                          (spell-directive tag 'sentry 'hallucination-oracle 'none 0 ux uy 'sentry-hallucination-oracle-scout)]
@@ -6330,10 +6386,11 @@
                 [(spellcaster-channel-protected? u) #f]
                 [else
                  (or
-                  ;; 1. Psi Storm (friendly-value guard inside 1.75t + 1.85t back-shift onto enemy
-                  ;;    ranged units behind melee contact edge + 3.0t non-stacking claim radius so
-                  ;;    two HTs never double-stack overlapping Storms on the same cluster on the same frame!)
+                  ;; 1. Psi Storm (W51-P1-3: scan up to 10.5t approach envelope so rear-leashed >=75e HTs step <=1.5t
+                  ;;    to Storm clusters of >=2-3 enemy ground combat units BEFORE Feedback/Archon/retreat;
+                  ;;    protects high-value allies while allowing backline 1.55..2.25t shift onto enemy ranged units!)
                   (let* ([storm-rng (sc2-spell-cast-range 'psi-storm 9.0)]
+                         [storm-scan-rng (max storm-rng 10.5)] ; physics: 10.5t step-in approach envelope for 9.0t Psi Storm (#5186379)
                          [storm-rad (sc2-spell-effect-radius 'psi-storm 1.5)]
                          [storm-claim-r (sc2-spell-claim-radius 'psi-storm PSI-STORM-CLAIM-RADIUS)]
                          ;; Non-stacking SC2 Psi Storm diameter is 2 * 1.5t = 3.0t
@@ -6348,7 +6405,7 @@
                                [shift-best-s : Float 0.0])
                            (let-values ([(ok? sx sy raw-s)
                                          (best-enemy-cluster
-                                          ux uy storm-rng enemy-units storm-claim-r 0.25
+                                          ux uy storm-scan-rng enemy-units storm-claim-r 0.25
                                           (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
                                             (define-values (non-int int-cnt e-val)
                                               (for/fold ([ni : (Listof Any) '()] [ic : Integer 0] [ev : Float 0.0])
@@ -6366,9 +6423,12 @@
                                                  (storm-ally-ff-stats cx cy ff-rad))
                                                (define eff-ev (+ e-val (if burn-int-ok? (* 25.0 (->float int-cnt)) 0.0)))
                                                (define direct-ff-ok?
-                                                 (and (<= acnt 1)
-                                                      (not ahv?)
-                                                      (<= aval (* 0.50 eff-ev))))
+                                                 (and (not ahv?)
+                                                      (or (and (<= acnt 1)
+                                                               (<= aval (* 0.50 eff-ev)))
+                                                          (and (>= (length non-int) 3) ; pro-data: >=3 enemy ground cluster overrides <=2 cheap ally FF
+                                                               (<= acnt 2)
+                                                               (<= aval (* 0.35 eff-ev))))))
                                                (define direct-unclaimed?
                                                  (and (not (spell-point-claimed? claims 'psi-storm cx cy eff-storm-claim-r current-frame))
                                                       (not (any-effect-within? effects 'psi-storm cx cy eff-storm-claim-r
@@ -6385,8 +6445,8 @@
                                                            (* 0.08 (protoss-cached-hp e)))))
                                                      (if burn-int-ok? (* 28.0 (->float int-cnt)) 0.0))]
                                                  [(> acnt 0)
-                                                  ;; Friendly melee/Archons sit inside 1.75t -> try shifting Storm 1.85t
-                                                  ;; (1.5-2.0t) away from friendly centroid onto backline enemy ranged units!
+                                                  ;; Friendly melee/Archons sit inside 1.75t -> try shifting Storm 1.55..2.25t
+                                                  ;; away from friendly centroid onto backline enemy ranged units!
                                                   (define acx (/ asx (exact->inexact acnt)))
                                                   (define acy (/ asy (exact->inexact acnt)))
                                                   (define sdx0 (- cx acx))
@@ -6403,10 +6463,10 @@
                                                         (values fux0 fuy0)))
                                                   (for* ([dir : (Pairof Float Float)
                                                               (list (cons sux suy) (cons fux0 fuy0))]
-                                                         [off : Float (in-list '(1.55 1.85))]) ; physics: 1.55..1.85t backline Storm shift clears 1.75t melee edge
+                                                         [off : Float (in-list '(1.55 1.85 2.25))]) ; physics: 1.55..2.25t backline Storm shift clears 1.75t melee edge
                                                     (define sx2 (clamp-coord (+ cx (* off (car dir)))))
                                                     (define sy2 (clamp-coord (+ cy (* off (cdr dir)))))
-                                                    (when (and (<= (dist2 ux uy sx2 sy2) storm-rng)
+                                                    (when (and (<= (dist2 ux uy sx2 sy2) storm-scan-rng)
                                                                (not (spell-point-claimed? claims 'psi-storm sx2 sy2 eff-storm-claim-r current-frame))
                                                                (not (any-effect-within? effects 'psi-storm sx2 sy2 eff-storm-claim-r
                                                                                         (lambda ([_ef : Any]) #t))))
@@ -6417,9 +6477,12 @@
                                                         (define-values (ac2 av2 ahv2? _asx2 _asy2)
                                                           (storm-ally-ff-stats sx2 sy2 ff-rad))
                                                         (define eff-ev2 (+ ev2 (if burn2? (* 25.0 (->float ic2)) 0.0)))
-                                                        (when (and (<= ac2 1)
-                                                                   (not ahv2?)
-                                                                   (<= av2 (* 0.50 eff-ev2)))
+                                                        (when (and (not ahv2?)
+                                                                   (or (and (<= ac2 1)
+                                                                            (<= av2 (* 0.50 eff-ev2)))
+                                                                       (and (>= ni2 3)
+                                                                            (<= ac2 2)
+                                                                            (<= av2 (* 0.35 eff-ev2)))))
                                                           (define tot-sc2 (+ sc2 (if burn2? (* 28.0 (->float ic2)) 0.0)))
                                                           (when (> tot-sc2 shift-best-s)
                                                             (set! shift-best-ok? #t)
@@ -6442,21 +6505,36 @@
                                     (hash-set! (spell-claims-ht-storm-frame claims) tag current-frame)
                                     (spell-directive tag 'high-templar 'psi-storm 'point 0 pick-x pick-y 'ht-psi-storm)))))))
                   ;; 2. Feedback (`Infestor -> Viper -> Ghost -> Medivac -> HT -> Raven -> Oracle`, 1/target)
-                  ;; L58-P3 (`sc2-ab-p03`): Scan up to `feedback-rng + 3.0` (`13.0t` on 5.0.14) so HTs step 1..3t
-                  ;; forward to Feedback backline Vipers/Infestors behind front Roaches instead of rear-leashing away!
+                  ;; W51-P1-3 (#5186379): Reserve 75e for imminent Psi Storm when >=3 enemy ground combat units
+                  ;; sit within 12.5t and en < 125e, unless the Feedback target is a lethal spellcaster (Ghost/HT/Infestor/Viper)!
                   (and (>= en (sc2-spell-energy 'feedback 50.0))
-                       (let-values ([(ok? tgt _w)
-                                     (best-unit-target
-                                      ux uy (+ (sc2-spell-cast-range 'feedback 10.0) 3.0) enemy-units
-                                      (lambda ([e : Any])
-                                        (and (> (ht-feedback-priority e) 0.0)
-                                             (= (spell-unit-claim-count claims 'feedback (uh-tag e) current-frame) 0)))
-                                      (lambda ([e : Any]) (ht-feedback-priority e)))])
-                         (and ok?
-                              (spell-claim-unit?! claims 'feedback (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
-                                                  #:caster-tag tag)
-                              (spell-directive tag 'high-templar 'feedback 'unit (uh-tag tgt)
-                                               (uh-x tgt) (uh-y tgt) 'ht-feedback)))))])]
+                       (let* ([hold-storm-over-medivac-fb?
+                               (and storm-ok?
+                                    (>= en 75.0) ; physics: >=75.0e Storm-ready HT
+                                    (< en 125.0) ; physics: <125.0e cannot cast both 50e Feedback + 75e Storm
+                                    (>= (count-units-within
+                                         enemy-units ux uy 12.5 ; physics: 12.5t approaching ground combat pack
+                                         (lambda ([e : Any])
+                                           (and (sc2-enemy-unit-targetable? e)
+                                                (not (uh-flying? e))
+                                                (unit-combat-relevant? e))))
+                                        3))] ; pro-data: >=3 enemy ground combat units approaching -> preserve Storm over Medivac Feedback
+                              [fb-ok-target?
+                               (lambda ([e : Any])
+                                 (and (> (ht-feedback-priority e) 0.0)
+                                      (= (spell-unit-claim-count claims 'feedback (uh-tag e) current-frame) 0)
+                                      (or (not hold-storm-over-medivac-fb?)
+                                          (and (memq (uh-type e) '(ghost high-templar infestor infestor-burrowed viper)) #t))))])
+                         (let-values ([(ok? tgt _w)
+                                       (best-unit-target
+                                        ux uy (+ (sc2-spell-cast-range 'feedback 10.0) 3.0) enemy-units
+                                        fb-ok-target?
+                                        (lambda ([e : Any]) (ht-feedback-priority e)))])
+                           (and ok?
+                                (spell-claim-unit?! claims 'feedback (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
+                                                    #:caster-tag tag)
+                                (spell-directive tag 'high-templar 'feedback 'unit (uh-tag tgt)
+                                                 (uh-x tgt) (uh-y tgt) 'ht-feedback))))))])]
 
              ;; --- ORACLE (#115 [P0] Strict 1-command-per-frame mutex + >=60f Pulsar dwell) ---
              [(oracle)
@@ -7212,7 +7290,8 @@
          #:perception Any
          #:owm-tech-entropy Real
          #:owm-enemy-staleness-sec Real
-         #:enemy-ranged-known? Boolean)
+         #:enemy-ranged-known? Boolean
+         #:combat-squad-active? Boolean)
         (Listof spell-directive)))
 (define (plan-protoss-spellcaster-micro
          ally-units enemy-units
@@ -7235,7 +7314,8 @@
          #:perception [fp #f]
          #:owm-tech-entropy [owm-tech-entropy 0.0]
          #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
-         #:enemy-ranged-known? [enemy-ranged-known? #f])
+         #:enemy-ranged-known? [enemy-ranged-known? #f]
+         #:combat-squad-active? [combat-squad-active? #f])
   (define-values (casters friendly-hts)
     (for/fold ([cs : (Listof Any) '()]
                [hts : (Listof Any) '()]
@@ -7259,7 +7339,8 @@
        #:perception fp
        #:owm-tech-entropy owm-tech-entropy
        #:owm-enemy-staleness-sec owm-enemy-staleness-sec
-       #:enemy-ranged-known? enemy-ranged-known?)))
+       #:enemy-ranged-known? enemy-ranged-known?
+       #:combat-squad-active? combat-squad-active?)))
 
 ;; -----------------------------------------------------------------------------
 ;; 9. Unified Multi-Race Spellcaster Entrypoints
@@ -7295,7 +7376,8 @@
          #:perception Any
          #:owm-tech-entropy Real
          #:owm-enemy-staleness-sec Real
-         #:enemy-ranged-known? Boolean)
+         #:enemy-ranged-known? Boolean
+         #:combat-squad-active? Boolean)
         (Listof spell-directive)))
 (define (step-pro-spellcaster-micro!
          ally-units enemy-units
@@ -7325,7 +7407,8 @@
          #:perception [fp #f]
          #:owm-tech-entropy [owm-tech-entropy 0.0]
          #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
-         #:enemy-ranged-known? [enemy-ranged-known? #f])
+         #:enemy-ranged-known? [enemy-ranged-known? #f]
+         #:combat-squad-active? [combat-squad-active? #f])
   (prune-spell-claims! claims current-frame)
   (define-values (z-casters t-casters t-scvs dmg-units p-casters p-hts)
     (for/fold ([zs : (Listof Any) '()]
@@ -7402,7 +7485,8 @@
                  #:perception fp
                  #:owm-tech-entropy owm-tech-entropy
                  #:owm-enemy-staleness-sec owm-enemy-staleness-sec
-                 #:enemy-ranged-known? enemy-ranged-known?)))))
+                 #:enemy-ranged-known? enemy-ranged-known?
+                 #:combat-squad-active? combat-squad-active?)))))
        (cond
          [(and (null? z-dirs) (null? t-dirs)) p-dirs]
          [(and (null? t-dirs) (null? p-dirs)) z-dirs]

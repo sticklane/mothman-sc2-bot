@@ -1934,6 +1934,10 @@
                 (if (armed-convoy-threat-in-18t? ux uy)
                     (fl+ cs (cdr up))
                     cs))))
+        (define own-siege-tanks
+          (filter (lambda (u) (memq (uh-sym u) '(siege-tank siege-tank-sieged))) ground-heavy-anchors))
+        (define own-bio-units
+          (filter (lambda (u) (memq (uh-sym u) '(marine marauder))) vanguards))
         (define own-sieged-tank-line?
           (>= (count (lambda (u) (eq? (uh-sym u) 'siege-tank-sieged)) ground-heavy-anchors) 2)) ; physics: >=2 friendly sieged Tanks forming leapfrog line
         (define enemy-siege-line-ahead?
@@ -1973,6 +1977,38 @@
                          (define-values (thx thy) (rec-entry-xy th))
                          (fl<= (dist2d wx wy thx thy) 11.0)) ; physics: <=11.0t active mineral-line worker
                        (armed-convoy-threat-in-rad? wx wy 6.5)))))) ; physics: <=6.5t active mineral-line attack
+        ;; W51-P1-5 (#5185645/#5186376): Terran Bio-Tank Push Synchronization Tether
+        ;; In 'main-army with Bio + >=2 Siege Tanks (not breaching TH <=10t), NEVER let Bio alone release
+        ;; the convoy leash via 18t contact while Tanks remain outside their 13.0t firing umbrella!
+        (define bio-tank-sync-vec
+          (and (eq? sid 'main-army)
+               (memq st '(commit stage))
+               (not enemy-breaching-th-10t?)
+               (not enemy-siege-line-ahead?)
+               (>= (length own-siege-tanks) 2) ; physics: >=2 friendly Siege Tanks establish 13.0t fire umbrella
+               (pair? own-bio-units)
+               (let-values ([(tk-x tk-y) (units-centroid-xy own-siege-tanks)])
+                 (define tk-obj-d (dist2d tk-x tk-y raw-tx raw-ty))
+                 (define tk-umbrella-13t? (armed-convoy-threat-in-rad? tk-x tk-y 13.0)) ; physics: 13.0t Siege Tank fire umbrella
+                 (define enemy-sieged-tank-18t?
+                   (for/or ([ee (in-list (fp-grid-query-radius eg tk-x tk-y 18.0))]) ; physics: <=18.0t enemy Sieged Tank line (preserve W50 TvT pre-siege)
+                     (eq? (fp-entry-sym ee) 'siege-tank-sieged)))
+                 (define bio-overext-105t?
+                   (for/or ([bu (in-list own-bio-units)])
+                     (define-values (bx by) (uh-xy bu tk-x tk-y))
+                     (and (fl> (dist2d bx by tk-x tk-y) 10.5) ; physics: >10.5t Bio separation ahead of friendly Tanks
+                          (fl< (dist2d bx by raw-tx raw-ty) tk-obj-d))))
+                 (and (not enemy-sieged-tank-18t?)
+                      (fl> tk-obj-d 10.5) ; physics: objective lies >10.5t ahead of friendly Tank centroid
+                      (or bio-overext-105t?
+                          (not tk-umbrella-13t?))
+                      (let* ([dx (fl- raw-tx tk-x)]
+                             [dy (fl- raw-ty tk-y)]
+                             [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
+                             [step (flmin d 6.8)] ; physics: 6.8t lead (+ <=2.12t grid snap <= 8.92t <= 10.5t Tank umbrella)
+                             [px (if (fl<= d 0.01) tk-x (clamp-playable (fl+ tk-x (fl* step (fl/ dx d)))))]
+                             [py (if (fl<= d 0.01) tk-y (clamp-playable (fl+ tk-y (fl* step (fl/ dy d)))))])
+                        (vector px py tk-x tk-y bio-overext-105t?))))))
         (define home-inner-cohesion-bypass?
           (and speed-tier-fallback? ; physics: only speed-tier fast-melee vs slower-ranged-core pacing applies inside home-defense/inner-28t
                vg-ahead-9t?
@@ -1989,6 +2025,9 @@
               (or majority-contact-18t?
                   (fl<= anc-obj-d 7.5))))
         (cond
+          [(and bio-tank-sync-vec
+                (not inner-or-home-scope?))
+           bio-tank-sync-vec]
           [(or release-on-contact?
                (and inner-or-home-scope? (not home-inner-cohesion-bypass?)))
            #f]
@@ -4746,6 +4785,80 @@
                          [py (clamp-playable (fl+ hy (fl* 14.5 (fl/ dy dd))))]
                          [long-u (filter (lambda (u) (not (memq u short-gnd-u))) rem-units)])
                     (values short-gnd-u long-u (cons px py))))))
+          ;; W51-P1-5 (#5185645/#5186376): On-screen Terran Bio-Tank Umbrella Tether
+          ;; Keep Bio tethered <=10.5t of friendly Siege Tank centroid (inside 13.0t Tank fire umbrella)
+          ;; while unsieged Tanks leapfrog forward instead of letting Bio charge 18t ahead solo!
+          (define bio-tank-tether-c
+            (and (eq? sid 'main-army)
+                 (pair? enemy-entries)
+                 (for/or ([ee (in-list enemy-entries)])
+                   (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee))) ; physics: tether against live enemy combat army, not empty sweep buildings
+                 (not (and (hash? nav-meta) (eq? (hash-ref nav-meta 'winning-endgame-sweep-active? #f) #t)))
+                 (not (and (eq? (if (hash? nav-meta) (hash-ref nav-meta 'zero-army-endgame-cleanup? #t) #t) #t)
+                           (fl< (fp-visible-enemy-combat-supply fp) 6.0) ; pro-data: <6.0 enemy combat supply zero-army endgame sweep
+                           (fl>= (fp-ally-army-supply fp) 40.0))) ; pro-data: >=40.0 ally supply bypasses convoy leash during cleanup
+                 (not (for/or ([th (in-list (frame-perception-ally-ths fp))])
+                        (define-values (thx thy)
+                          (if (fp-entry? th) (values (fp-entry-x th) (fp-entry-y th)) (uh-xy th home-x home-y)))
+                        (for/or ([ee (in-list enemy-entries)] #:when (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                          (fl<= (dist2d thx thy (fp-entry-x ee) (fp-entry-y ee)) 10.0)))) ; physics: <=10.0t breached TH releases tether
+                 (let* ([sq-tanks
+                         (for/fold ([acc '()]) ([t (in-list (squad-view-unit-tags sv))])
+                           (define u0 (fp-ally-unit-by-tag fp t))
+                           (if (and u0 (memq (uh-sym u0) '(siege-tank siege-tank-sieged)))
+                               (cons u0 acc)
+                               acc))]
+                        [bio-rem (filter (lambda (u) (memq (uh-sym u) '(marine marauder))) rem-units)]
+                        [other-rem (filter (lambda (u) (not (memq (uh-sym u) '(marine marauder)))) rem-units)])
+                   (and (>= (length sq-tanks) 2) ; physics: >=2 friendly Siege Tanks establish 13.0t fire umbrella
+                        (pair? bio-rem)
+                        (or (>= (length bio-rem) 4) (< total-combat-cnt 8)) ; pro-data: >=4 FP-8b cohort guard avoids <4-Bio 1u splits
+                        (let* ([lead-tk
+                                (argmin (lambda (tu)
+                                          (define-values (tx0 ty0) (uh-xy tu scx scy))
+                                          (dist2d tx0 ty0 ex ey))
+                                        sq-tanks)]
+                               [lead-xy (let-values ([(lx ly) (uh-xy lead-tk scx scy)]) (cons lx ly))]
+                               [primary-tks
+                                (filter (lambda (tu)
+                                          (define-values (tx0 ty0) (uh-xy tu scx scy))
+                                          (fl<= (dist2d tx0 ty0 (car lead-xy) (cdr lead-xy)) 22.0)) ; physics: <=22.0t primary Tank cluster
+                                        sq-tanks)]
+                               [eff-tks (if (pair? primary-tks) primary-tks sq-tanks)]
+                               [ntk (exact->inexact (length eff-tks))]
+                               [tk-cx (fl/ (for/fold ([s 0.0]) ([tu (in-list eff-tks)])
+                                             (define-values (tx0 _ty0) (uh-xy tu scx scy))
+                                             (fl+ s tx0))
+                                           ntk)]
+                               [tk-cy (fl/ (for/fold ([s 0.0]) ([tu (in-list eff-tks)])
+                                             (define-values (_tx0 ty0) (uh-xy tu scx scy))
+                                             (fl+ s ty0))
+                                           ntk)]
+                               [d-tk-e (dist2d tk-cx tk-cy ex ey)]
+                               [tvt-enemy-sieged-tank-18t?
+                                (for/or ([ee (in-list enemy-entries)])
+                                  (and (eq? (fp-entry-sym ee) 'siege-tank-sieged)
+                                       (fl<= (dist2d tk-cx tk-cy (fp-entry-x ee) (fp-entry-y ee)) 18.0)))] ; physics: <=18.0t enemy Sieged Tank line (preserve W50 TvT pre-siege)
+                               [tk-umbrella-enemy-13t?
+                                (for/or ([ee (in-list enemy-entries)] #:when (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                                  (fl<= (dist2d tk-cx tk-cy (fp-entry-x ee) (fp-entry-y ee)) 13.0))] ; physics: 13.0t Tank firing umbrella
+                               [any-bio-overext-105t?
+                                (for/or ([bu (in-list bio-rem)])
+                                  (define-values (bx by) (uh-xy bu scx scy))
+                                  (and (fl> (dist2d bx by tk-cx tk-cy) 10.5) ; physics: >10.5t Bio overextension past Tank umbrella
+                                       (fl< (dist2d bx by ex ey) d-tk-e)))]
+                               [enemy-outside-umbrella?
+                                (and (not tk-umbrella-enemy-13t?)
+                                     (fl> d-tk-e 10.5))]) ; physics: enemy sits >10.5t past Tanks outside 13.0t Tank umbrella
+                          (and (not tvt-enemy-sieged-tank-18t?)
+                               (or any-bio-overext-105t? enemy-outside-umbrella?)
+                               (let* ([dx (fl- ex tk-cx)]
+                                      [dy (fl- ey tk-cy)]
+                                      [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                                      [step (flmin dd 8.0)] ; physics: 8.0t Bio screen stays strictly <=10.5t inside 13.0t Tank umbrella
+                                      [btx (clamp-playable (fl+ tk-cx (fl* step (fl/ dx dd))))]
+                                      [bty (clamp-playable (fl+ tk-cy (fl* step (fl/ dy dd))))])
+                                 (vector bio-rem other-rem btx bty any-bio-overext-105t?))))))))
           (cond
             [ramp-hold-pt
              (when (pair? ramp-hold-gnd-u)
@@ -4756,6 +4869,26 @@
              (try-emit-point! 'batch-move 'move (map uh-tag rem-units)
                               (clamp-playable (car uphill-hold-pt-c))
                               (clamp-playable (cdr uphill-hold-pt-c)))]
+            [bio-tank-tether-c
+             (define bt-bio (vector-ref bio-tank-tether-c 0))
+             (define bt-other (vector-ref bio-tank-tether-c 1))
+             (define btx (vector-ref bio-tank-tether-c 2))
+             (define bty (vector-ref bio-tank-tether-c 3))
+             (define bt-overext? (vector-ref bio-tank-tether-c 4))
+             (define bt-mobile-other (filter (lambda (u) (not (immobile-rooted-siege-unit? u))) bt-other))
+             (cond
+               [(and (not bt-overext?) (pair? bt-mobile-other) (< (length bt-mobile-other) 4)) ; pro-data: >=4 FP-8b cohort guard merges small mobile remainder
+                (try-emit-point! 'batch-attack-pos 'attack
+                                 (map uh-tag (append bt-bio bt-mobile-other))
+                                 btx bty)]
+               [else
+                (try-emit-point! (if bt-overext? 'batch-move 'batch-attack-pos)
+                                 (if bt-overext? 'move 'attack)
+                                 (map uh-tag bt-bio)
+                                 btx bty)
+                (when (and (> rem 0) (pair? bt-mobile-other)
+                           (or (>= (length bt-mobile-other) 4) (< total-combat-cnt 8))) ; pro-data: >=4 FP-8b cohort guard avoids 1-unit combat splits
+                  (emit-stutter-engage! bt-mobile-other pos-ctx-c))])]
             [convoy-pace-c
              (define overext-c? (vector-ref convoy-pace-c 4))
              (define-values (ht-cp non-ht-cp)
@@ -5526,6 +5659,103 @@
     (set! rem-on (max 0 (- rem-on det-on-cnt)))
     (set! rem-off (max 0 (- rem-off det-off-cnt)))
     (set! all-batches (append all-batches safe-det-ab-batches)))
+
+  ;; 1c. W51-P1-3: On-screen & off-screen bound-CG NoTarget 76 (guardian-shield) guarantee at <=14.0t
+  ;; Catches any unacted >=75e Sentry facing ranged enemy combat units within <=14.0t of its allied cohort
+  ;; (closing the 11.6..14.0t off-screen/on-screen gap that contributed to 0/10 GS in Wave 49!).
+  (when (and (frame-perception? fp)
+             (or (> rem-on 0) (> rem-off 0)))
+    (define eg-gs (frame-perception-enemy-all-grid fp))
+    (define ag-gs (frame-perception-ally-all-grid fp))
+    (define mode-ht-gs (and (squad-ability-state? ability-st)
+                            (squad-ability-state-mode-last-frame-ht ability-st)))
+    (define gs-cam-x (fairplay-tactical-budget-cam-x budget))
+    (define gs-cam-y (fairplay-tactical-budget-cam-y budget))
+    (define gs-fixated? (fairplay-tactical-budget-camera-fixated? budget))
+    (define (unit-has-gs-buff? uh0)
+      (and (hash? uh0)
+           (let ([bs (hash-ref uh0 'buffs '())])
+             (or (and (list? bs) (or (memq 'guardian-shield bs) (memv 18 bs))) ; physics: SC2 buff 18 GuardianShield
+                 (and (vector? bs)
+                      (for/or ([b (in-vector bs)])
+                        (or (eq? b 'guardian-shield) (eqv? b 18))))))))
+    (define (ranged-enemy-for-gs? ee)
+      (define es (fp-entry-sym ee))
+      (define uh (fp-entry-unit ee))
+      (and (not (and (hash? uh)
+                     (or (eq? (hash-ref uh 'snapshot? #f) #t)
+                         (eq? (hash-ref uh 'hallucination? (hash-ref uh 'is-hallucination #f)) #t))))
+           (if (fp-entry-bldg? ee)
+               (and (memq es '(bunker photon-cannon planetary-fortress auto-turret spine-crawler))
+                    (fl>= (uh-progress uh) 0.99) ; physics: completed enemy static defense
+                    (not (and (eq? es 'bunker) (eq? (hash-ref uh 'empty? #f) #t))))
+               (let ([ep (lookup-sim-unit-profile es)])
+                 (or (fl>= (sim-unit-profile-gnd-range ep) 2.0) ; physics: >=2.0t ranged ground attack
+                     (fl>= (sim-unit-profile-air-range ep) 2.0)))))) ; physics: >=2.0t ranged air attack
+    (define (high-burst-enemy-for-gs? ee)
+      (and (ranged-enemy-for-gs? ee)
+           (not (not (memq (fp-entry-sym ee)
+                           '(cyclone siege-tank siege-tank-sieged immortal colossus
+                             thor thor-ap battlecruiser carrier tempest liberator-ag
+                             banshee void-ray bunker photon-cannon planetary-fortress
+                             auto-turret spine-crawler))))))
+    (define (ranged-14t-at? px py)
+      (define-values (rc burst?)
+        (for/fold ([c 0] [b? #f])
+                  ([ee (in-list (fp-grid-query-radius eg-gs px py 14.0))]) ; physics: <=14.0t ranged combat horizon
+          (if (ranged-enemy-for-gs? ee)
+              (values (+ c 1) (or b? (high-burst-enemy-for-gs? ee)))
+              (values c b?))))
+      (or (>= rc 2) burst?))
+    (for ([ce (in-list (frame-perception-ally-spellcasters fp))]
+          #:when (or (> rem-on 0) (> rem-off 0)))
+      (define su (if (fp-entry? ce) (fp-entry-unit ce) ce))
+      (define cid (if (hash? su) (uh-tag su) 0))
+      (when (and (> cid 0)
+                 (eq? (uh-sym su) 'sentry)
+                 (not (eq? (hash-ref su 'hallucination? (hash-ref su 'is-hallucination #f)) #t))
+                 (not (hash-has-key? global-acted-tags cid))
+                 (fl>= (to-fl (hash-ref su 'energy 0.0) 0.0) 75.0) ; physics: 75.0e Guardian Shield energy cost
+                 (not (unit-has-gs-buff? su))
+                 (or (not mode-ht-gs)
+                     (>= (- b-frame (hash-ref mode-ht-gs (cons cid 'offscreen-gs-try) -9999)) 48))) ; pro-data: 48f GS retry debounce
+        (define osid (or (and (squad-registry? reg) (squad-registry-owner-of reg cid)) 'main-army))
+        (unless (eq? osid 'recon-scout)
+          (define-values (sx0 sy0) (uh-xy su gs-cam-x gs-cam-y))
+          (define gs-on-vp? (and gs-fixated? (point-in-budget-viewport? budget sx0 sy0)))
+          (when (and (if gs-on-vp? (> rem-on 0) (> rem-off 0))
+                     (not (for/or ([eff (in-list effects)] #:when (hash? eff))
+                            (and (eq? (or (hash-ref eff 'type #f) (hash-ref eff 'sym 'unknown)) 'guardian-shield)
+                                 (fl<= (dist2d sx0 sy0 (to-fl (hash-ref eff 'x sx0) sx0) (to-fl (hash-ref eff 'y sy0) sy0)) 7.5)))) ; physics: 7.5t GS bubble overlap guard
+                     (not (fp-grid-ormap-within ag-gs sx0 sy0 4.2 ; physics: 4.5t active friendly GS overlap
+                                                (lambda (ae _d2) (unit-has-gs-buff? (fp-entry-unit ae)))
+                                                #:include-bldgs? #f)))
+            (define nearby-allies
+              (filter (lambda (ae)
+                        (and (not (= (fp-entry-tag ae) cid))
+                             (not (fp-entry-bldg? ae))
+                             (fp-entry-combat? ae)
+                             (not (memq (fp-entry-sym ae) '(observer observer-siege-mode overseer overseer-siege-mode)))))
+                      (fp-grid-query-radius ag-gs sx0 sy0 5.0))) ; physics: 5.0t combat allies entering 4.5t GS aura
+            (when (and (pair? nearby-allies)
+                       (or (ranged-14t-at? sx0 sy0)
+                           (for/or ([ae (in-list nearby-allies)])
+                             (ranged-14t-at? (fp-entry-x ae) (fp-entry-y ae)))))
+              (define gs-batch
+                (if gs-on-vp?
+                    (tactical-command-batch osid 'single-caster #t
+                                            'batch-ability-no-target 'guardian-shield
+                                            (list cid) 0 #f #f #f)
+                    (tactical-command-batch osid 'control-group #f
+                                            'batch-ability-no-target 'guardian-shield
+                                            (list cid) 0 #f #f #f)))
+              (unless (and oledger (batch-redundant-in-ledger? oledger fp gs-batch b-frame))
+                (hash-set! global-acted-tags cid #t)
+                (when mode-ht-gs (hash-set! mode-ht-gs (cons cid 'offscreen-gs-try) b-frame))
+                (if gs-on-vp?
+                    (set! rem-on (max 0 (- rem-on 1)))
+                    (set! rem-off (max 0 (- rem-off 1))))
+                (set! all-batches (append all-batches (list gs-batch))))))))))
 
   ;; 2. Execute off-camera combat squads via CG + minimap macro-orders (>= 45f routine, 16f urgent retreat, 3.0t grid)
   (for ([sv (in-list squad-views)])

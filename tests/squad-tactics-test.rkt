@@ -1601,6 +1601,67 @@
      (check-not-false mv-hd "W50-P1-5A: Hard-disengage emits clean batched Move pullback toward rear anchor")
      (check-true (< (tactical-command-batch-target-x mv-hd) 88.0)
                  "W50-P1-5A: Hard-disengage Move pulls survivors away from enemies toward rear anchor"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 27. Wave 51 Lane 4 (W51-P1-5): Terran Bio-Tank Push Synchronization Tether
+   ;; --------------------------------------------------------------------------
+   (test-case "W51-P1-5 (#5185645/#5186376): Terran Bio+6 Tank push tethers Bio <=10.5t of friendly Tank umbrella instead of charging ahead solo"
+     ;; 1. Convoy pacing tether: 6 Tanks @(75, 80) + 16 Bio @(93, 80) (18t ahead!) + Protoss @(104, 80)
+     ;;    Even though Protoss is 11t (<18t) from Bio, Tanks are 29t (>13t) from Protoss -> tether holds on Tank centroid!
+     (define tks-6 (for/list ([i (in-range 6)]) (mk-unit (+ 24001 i) 'siege-tank 75.0 (+ 78.5 (* 0.5 i)))))
+     (define bio-16
+       (append (for/list ([i (in-range 10)]) (mk-unit (+ 24011 i) 'marine 93.0 (+ 78.0 (* 0.4 i))))
+               (for/list ([i (in-range 6)])  (mk-unit (+ 24031 i) 'marauder 93.5 (+ 78.5 (* 0.4 i))))))
+     (define bt-all (append tks-6 bio-16))
+     (define bt-tags (map (lambda (u) (hash-ref u 'id)) bt-all))
+     (define t-ths-bt (list (mk-bldg 24000 'orbital-command 32.0 32.0)))
+     (define p-force (append (for/list ([i (in-range 8)]) (mk-unit (+ 24901 i) 'stalker 104.0 (+ 78.0 (* 0.5 i))))
+                             (for/list ([i (in-range 2)]) (mk-unit (+ 24921 i) 'colossus 105.0 (+ 79.5 (* 0.6 i))))))
+     (define fp-bt1 (build-frame-perception 17000 bt-all t-ths-bt p-force '() #:race 'Terran))
+     (define pace-bt (compute-convoy-anchor-paced-target fp-bt1 'main-army 'commit bt-tags 104.0 80.0 32.0 32.0))
+     (check-not-false pace-bt "W51-P1-5 (#5185645/#5186376): Bio+6 Tank push keeps convoy tether active when Bio runs ahead of Tank umbrella")
+     (check-true (vector-ref pace-bt 4) "W51-P1-5: Bio 18t ahead of 6 Tanks marks overextended?=#t")
+     (check-true (<= (abs (- (vector-ref pace-bt 0) 75.0)) 10.5)
+                 "W51-P1-5: Tethered target stays strictly <=10.5t of friendly Siege Tank centroid @(75, 80)")
+
+     ;; 2. On-screen 'commit micro: 6 Tanks @(75, 80) + 12 Bio @(89, 80) (14t ahead!) + Protoss @(97, 80)
+     ;;    Bio is pulled back inside <=10.5t of Tank centroid instead of charging to x=97 solo!
+     (define reg-bt (make-squad-registry))
+     (define bio-12
+       (append (for/list ([i (in-range 8)]) (mk-unit (+ 24111 i) 'marine 89.0 (+ 78.5 (* 0.4 i)) #:cd 0.0))
+               (for/list ([i (in-range 4)]) (mk-unit (+ 24131 i) 'marauder 89.5 (+ 79.0 (* 0.4 i)) #:cd 0.0))))
+     (define bt-on (append tks-6 bio-12))
+     (define bt-on-tags (map (lambda (u) (hash-ref u 'id)) bt-on))
+     (for ([t (in-list bt-on-tags)]) (hash-set! (squad-registry-tag-owner reg-bt) t 'main-army))
+     (define sq-bt (hash-ref (squad-registry-squads reg-bt) 'main-army))
+     (set-squad-record-state! sq-bt 'commit)
+     (set-squad-record-state-entered-frame! sq-bt 17050)
+     (set-squad-record-objective-x! sq-bt 97.0)
+     (set-squad-record-objective-y! sq-bt 80.0)
+     (define p-on (append (for/list ([i (in-range 6)]) (mk-unit (+ 24941 i) 'stalker 97.0 (+ 78.5 (* 0.5 i))))
+                          (for/list ([i (in-range 2)]) (mk-unit (+ 24951 i) 'immortal 97.5 (+ 79.5 (* 0.5 i))))))
+     (define fp-bt2 (build-frame-perception 17100 bt-on t-ths-bt p-on '() #:supply-used 96 #:supply-cap 130 #:race 'Terran))
+     (define sv-bt2 (squad-view 'main-army 'commit bt-on-tags #f 84.5 80.0 34.0 #f))
+     (define bs-bt2
+       (step-squad-micro! reg-bt (make-squad-ability-state) fp-bt2 (list sv-bt2)
+                          (make-default-fairplay-tactical-budget
+                           #:frame 17100 #:cam-x 85.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 1)
+                          (make-order-ledger)))
+     (define bio-b
+       (findf (lambda (b)
+                (and (memq (tactical-command-batch-kind b) '(batch-move batch-attack-pos))
+                     (ormap (lambda (t) (<= 24111 t 24134)) (tactical-command-batch-unit-tags b))))
+              bs-bt2))
+     (check-not-false bio-b "W51-P1-5: On-screen Bio+Tank commit emits tethered Bio cohort command")
+     (check-true (<= (abs (- (tactical-command-batch-target-x bio-b) 75.0)) 10.5)
+                 "W51-P1-5 (#5185645/#5186376): Bio advance/pullback target stays <=10.5t of friendly 6-Tank centroid @(75, 80)")
+
+     ;; 3. Negative guard: Active Main TH breach (<=10t of Main OC @(32, 32)) immediately releases Bio-Tank tether!
+     (define p-breach (for/list ([i (in-range 6)]) (mk-unit (+ 24981 i) 'zealot 37.0 (+ 31.0 (* 0.5 i)))))
+     (define fp-bt-br (build-frame-perception 17150 bt-all t-ths-bt p-breach '() #:race 'Terran))
+     (check-false (compute-convoy-anchor-paced-target fp-bt-br 'main-army 'commit bt-tags 37.0 32.0 32.0 32.0)
+                  "W51-P1-5 negative guard: Active <=10t Main TH breach immediately releases Bio-Tank tether"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

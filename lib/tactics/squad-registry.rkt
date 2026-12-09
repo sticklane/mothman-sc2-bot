@@ -6410,11 +6410,18 @@
               (not harass-threat-outranges-or-outguns?)
               (for/and ([ee (in-list ents)]) (fp-entry-air? ee))))
 
-       ;; W48-OPEN-4B & W48-OPEN-2: Anti-Tank-Line (#5185911) & Anti-Cannon-Wall Ling (#5186147) Suicide Guards
+       ;; W48-OPEN-4B, W48-OPEN-2 & W51-P0-2: Anti-Tank-Line (#5185911/#5185904) & Anti-Cannon-Wall Ling (#5186147) Suicide Guards
        (define eval-vis-sieged-tanks
-         (for/sum ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
-                                                      eval-x eval-y 16.0))]) ; physics: 16.0t entrenched Tank-line radius
-           (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) 1 0)))
+         (let* ([eg-st (frame-perception-enemy-all-grid fp)]
+                [cnt-obj
+                 (for/sum ([ee (in-list (fp-grid-query-radius eg-st eval-x eval-y 16.0))]) ; physics: 16.0t entrenched Tank-line radius
+                   (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) 1 0))]
+                [cnt-cx
+                 (if active-combat-contact?
+                     (for/sum ([ee (in-list (fp-grid-query-radius eg-st cx cy 16.0))]) ; physics: 16.0t active contact Tank-line radius
+                       (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) 1 0))
+                     0)])
+           (max cnt-obj cnt-cx)))
        (define sq-siege-breaker-or-air-val
          (for/fold ([sbv 0.0]) ([ae (in-list ents)])
            (define asym (fp-entry-sym ae))
@@ -6435,15 +6442,22 @@
               (fl>= sq-own-tank-val (fl* 0.12 (flmax 1.0 raw-squad-val))))) ; governor-param: >=12% Siege Tank value marks Tank-backed line
        (define sq-has-air-or-siege-breaker-dom?
          (fl>= sq-siege-breaker-or-air-val (fl* 0.45 (flmax 1.0 raw-squad-val)))) ; governor-param: >=45% air/siege-breaker dominance
+       (define sq-has-non-tank-air-or-sb-35?
+         (fl>= sq-siege-breaker-or-air-val (fl* 0.35 (flmax 1.0 raw-squad-val)))) ; governor-param: >=35% air/siege-breaker share breaks >=3 Sieged Tanks
        (define raw-tank-line-suicide?
          (and (memq sid '(main-army harass-prong-a harass-prong-b))
               (not skirmish-mode?)
               (not obj-in-own-terr?)
               (not own-base-winning-or-equal?)
               (not enemy-ths-cleared?)
-              (>= eval-vis-sieged-tanks 5) ; pro-data: >=5 visible entrenched Sieged Tanks within 16.0t of target
-              (not sq-has-air-or-siege-breaker-dom?)
-              (fl< sim-trade-ratio 0.90))) ; governor-param: <0.90x local parity forbids frontal ground feed into Tank line
+              (or (and (not sq-own-tank-backed?)
+                       (>= eval-vis-sieged-tanks 3) ; pro-data: >=3 visible Sieged Tanks within 16.0t block non-Tank ground feed (#5185904)
+                       (not sq-has-non-tank-air-or-sb-35?)
+                       (fl< sim-trade-ratio 1.15)) ; governor-param: <1.15x parity forbids non-Tank ground feed into >=3 Sieged Tanks
+                  (and sq-own-tank-backed?
+                       (>= eval-vis-sieged-tanks 5) ; pro-data: >=5 visible Sieged Tanks within 16.0t stages TvT Tank line (#5186369)
+                       (not sq-has-air-or-siege-breaker-dom?)
+                       (fl< sim-trade-ratio 0.90))))) ; governor-param: <0.90x local parity stages friendly Tank line
 
        (define eval-vis-static-wall-cnt
          (for/sum ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
@@ -6486,13 +6500,37 @@
               (>= eval-static-wall-cnt 4) ; pro-data: >=4 PhotonCannons/PlanetaryFortresses/SpineCrawlers within 12.0t
               (fl< sim-trade-ratio 1.25))) ; governor-param: <1.25x parity forbids melee Zergling charge into dense static wall
 
-       ;; W49-OPEN-1: Anti-Planetary-Fortress Melee Suicide Guard (#5186380)
-       ;; Pure melee light cohorts (Zergling/Baneling/Zealot) lacking siege/heavy anti-armor backing
-       ;; must NOT repeatedly charge >=1 Planetary Fortress within 12.0t unless parity >= 1.60x!
-       (define eval-vis-pf-cnt
-         (for/sum ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
-                                                      eval-x eval-y 12.0))]) ; physics: 12.0t Planetary Fortress splash zone
-           (if (eq? (fp-entry-sym ee) 'planetary-fortress) 1 0)))
+       ;; W49-OPEN-1 & W51-P0-2: Generalized Anti-Planetary-Fortress Suicide Guard (#5186380/#5186464/#5186744)
+       ;; (1) Pure melee light cohorts (Zergling/Baneling/Zealot) lacking siege/heavy anti-armor backing
+       ;;     must NOT charge >=1 Planetary Fortress within 12.0t unless parity >= 1.60x.
+       ;; (2) ALL ground cohorts lacking >=25% >=9t siege-breakers (Ravager/Lurker/BroodLord/SiegeTank/Tempest/Disruptor)
+       ;;     must NOT feed into an SCV-repaired (>=2 nearby SCVs) or healthy (>50% HP) visible Planetary Fortress
+       ;;     within 12.0t unless parity >= 1.50x -> hold >=10.5t standoff (outside 7t PF splash) OR redirect!
+       (define-values (eval-vis-pf-cnt eval-vis-repaired-or-healthy-pf?)
+         (let* ([eg-pf0 (frame-perception-enemy-all-grid fp)]
+                [pf-scan
+                 (lambda (sx sy)
+                   (for/fold ([cnt 0] [hard? #f])
+                             ([ee (in-list (fp-grid-query-radius eg-pf0 sx sy 12.0))]) ; physics: 12.0t Planetary Fortress splash zone
+                     (if (eq? (fp-entry-sym ee) 'planetary-fortress)
+                         (let* ([uh (fp-entry-unit ee)]
+                                [prog (if (hash? uh) (to-fl (hash-ref uh 'build-progress 1.0) 1.0) 1.0)]
+                                [hp (if (hash? uh) (to-fl (hash-ref uh 'hp 1500.0) 1500.0) 1500.0)]
+                                [mhp (flmax 1.0 (if (hash? uh) (to-fl (hash-ref uh 'max-hp 1500.0) 1500.0) 1500.0))]
+                                [near-scv-cnt
+                                 (for/sum ([se (in-list (fp-grid-query-radius eg-pf0 (fp-entry-x ee) (fp-entry-y ee) 8.0))]) ; physics: 8.0t SCV repair perimeter around PF
+                                   (if (eq? (fp-entry-sym se) 'scv) 1 0))]
+                                [this-hard?
+                                 (and (fl>= prog 0.99) ; physics: completed Planetary Fortress
+                                      (or (>= near-scv-cnt 2) ; physics: >=2 repairing SCVs sustain PF
+                                          (fl> hp (fl* 0.50 mhp))))]) ; physics: >50% HP healthy PF
+                           (values (+ cnt 1) (or hard? this-hard?)))
+                         (values cnt hard?))))])
+           (let-values ([(c1 h1) (pf-scan eval-x eval-y)])
+             (if active-combat-contact?
+                 (let-values ([(c2 h2) (pf-scan cx cy)])
+                   (values (max c1 c2) (or h1 h2)))
+                 (values c1 h1)))))
        (define eval-owm-pf-cnt
          (if (not (opponent-world-model? owm))
              0
@@ -6501,36 +6539,48 @@
                         (fl<= (dist2d (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) eval-x eval-y) 12.0)) ; physics: 12.0t OWM PF scan
                    1 0))))
        (define eval-pf-cnt (max eval-vis-pf-cnt eval-owm-pf-cnt))
-       (define-values (pf-melee-light-sup pf-anti-armor-sup pf-combat-sup)
-         (for/fold ([mls 0.0] [aas 0.0] [cs 0.0]) ([ae (in-list ents)])
+       (define-values (pf-melee-light-sup pf-anti-armor-sup pf-siege-breaker-sup pf-gnd-combat-sup pf-combat-sup)
+         (for/fold ([mls 0.0] [aas 0.0] [sbs 0.0] [gs 0.0] [cs 0.0]) ([ae (in-list ents)])
            (define asym (fp-entry-sym ae))
            (define usup (flmax 0.5 (fp-entry-sup ae))) ; physics: >=0.5 minimum unit supply quantum
+           (define is-gnd? (not (fp-entry-air? ae)))
+           (define is-sb9?
+             (not (not (memq asym '(ravager lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                    brood-lord broodlord siege-tank siege-tank-sieged
+                                    tempest disruptor disruptor-phased swarm-host swarm-host-mp)))))
            (cond
              [(or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
                   (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
-              (values mls aas cs)]
+              (values mls aas sbs gs cs)]
              [(memq asym '(zergling baneling zealot))
-              (values (fl+ mls usup) aas (fl+ cs usup))]
+              (values (fl+ mls usup) aas sbs (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup))]
              [(memq asym '(ravager roach lurker lurker-mp lurker-burrowed lurker-mp-burrowed
                            brood-lord broodlord ultralisk immortal colossus disruptor tempest
                            carrier void-ray siege-tank siege-tank-sieged marauder thor thor-ap
                            liberator liberator-ag battlecruiser))
-              (values mls (fl+ aas usup) (fl+ cs usup))]
+              (values mls (fl+ aas usup) (if is-sb9? (fl+ sbs usup) sbs) (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup))]
              [else
-              (values mls aas (fl+ cs usup))])))
+              (values mls aas (if is-sb9? (fl+ sbs usup) sbs) (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup))])))
        (define melee-light-pf-cohort?
          (and (fl> pf-melee-light-sup 0.0)
               (fl>= pf-melee-light-sup (fl* 0.70 (flmax 1.0 pf-combat-sup))) ; pro-data: >=70% melee light (Ling/Bane/Zealot) supply
               (fl< pf-anti-armor-sup (flmax 6.0 (fl* 0.25 (flmax 1.0 pf-combat-sup)))))) ; pro-data: lacks >=6.0 sup / >=25% anti-armor backing
+       (define ground-no-siege-pf-cohort?
+         (and (fl> pf-combat-sup 0.0)
+              (fl>= pf-gnd-combat-sup (fl* 0.50 pf-combat-sup)) ; physics: >=50% ground combat cohort
+              (fl< pf-siege-breaker-sup (fl* 0.25 (flmax 1.0 pf-combat-sup))))) ; governor-param: <25% >=9t siege-breaker share
        (define raw-pf-melee-suicide?
          (and (memq sid '(main-army harass-prong-a harass-prong-b))
               (not skirmish-mode?)
               (not last-stand-breach?)
               (not core-th-critically-breached?)
               (not enemy-ths-cleared?)
-              melee-light-pf-cohort?
-              (>= eval-pf-cnt 1) ; physics: >=1 Planetary Fortress within 12.0t of target
-              (fl< sim-trade-ratio 1.60))) ; governor-param: <1.60x overwhelming parity forbids melee light charge into PF splash
+              (or (and melee-light-pf-cohort?
+                       (>= eval-pf-cnt 1) ; physics: >=1 Planetary Fortress within 12.0t of target
+                       (fl< sim-trade-ratio 1.60)) ; governor-param: <1.60x overwhelming parity forbids melee light charge into PF splash
+                  (and ground-no-siege-pf-cohort?
+                       eval-vis-repaired-or-healthy-pf?
+                       (fl< sim-trade-ratio 1.50))))) ; governor-param: <1.50x parity forbids ground cohort feed into SCV-repaired/healthy PF
 
        (define alt-undefended-base-xy
          (and (or raw-tank-line-suicide? raw-ling-cannon-wall-suicide? raw-pf-melee-suicide?)
@@ -6786,27 +6836,40 @@
        ;; intact (nearest enemy >=5.5t from our Tanks, i.e. Bio screen holds front!) with
        ;; non-catastrophic parity (>=0.50x) hold a sieged Tank line in 'stage ('standoff) instead of
        ;; flipping to 'retreat (which force-unsieges every Tank and drives 12.5/t morph churn!).
-       (define sq-own-tank-min-enemy-dist
+       (define-values (sq-own-tank-min-enemy-dist sq-own-tank-vis-sieged-18t sq-own-tank-vis-enemy-val-18t)
          (if (not sq-own-tank-backed?)
-             999.0
-             (let ([eg-tk (frame-perception-enemy-all-grid fp)])
-               (for/fold ([md 999.0]) ([ae (in-list ents)]
-                                       #:when (memq (fp-entry-sym ae) '(siege-tank siege-tank-sieged)))
+             (values 999.0 0 0.0)
+             (let ([eg-tk (frame-perception-enemy-all-grid fp)]
+                   [seen-tk-e (make-hasheqv)])
+               (for/fold ([md 999.0] [st-cnt 0] [eval-sum 0.0])
+                         ([ae (in-list ents)]
+                          #:when (memq (fp-entry-sym ae) '(siege-tank siege-tank-sieged)))
                  (define tx (fp-entry-x ae))
                  (define ty (fp-entry-y ae))
-                 (for/fold ([md2 md]) ([ee (in-list (fp-grid-query-radius eg-tk tx ty 18.0))] ; physics: 18.0t Tank threat check
-                                       #:when (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
-                   (flmin md2 (dist2d tx ty (fp-entry-x ee) (fp-entry-y ee))))))))
+                 (for/fold ([md2 md] [sc2 st-cnt] [ev2 eval-sum])
+                           ([ee (in-list (fp-grid-query-radius eg-tk tx ty 18.0))] ; physics: 18.0t Tank threat check
+                            #:when (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                   (define d2 (dist2d tx ty (fp-entry-x ee) (fp-entry-y ee)))
+                   (define etag (fp-entry-tag ee))
+                   (if (hash-has-key? seen-tk-e etag)
+                       (values (flmin md2 d2) sc2 ev2)
+                       (begin
+                         (hash-set! seen-tk-e etag #t)
+                         (values (flmin md2 d2)
+                                 (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) (+ sc2 1) sc2)
+                                 (fl+ ev2 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))))))))))
        (define tvt-tank-line-stage-hold?
          (and (eq? sid 'main-army)
               (not skirmish-mode?)
               (not early-wipe-disengage-active?)
               sq-own-tank-backed?
               (fl>= sq-own-tank-min-enemy-dist 5.5) ; physics: >=5.5t enemy clearance from our Tanks (not overrun)
-              (fl>= sim-trade-ratio 0.50) ; governor-param: >=0.50x trade holds Tank line; <0.50x wipe still retreats
+              (or (fl>= sim-trade-ratio 0.50) ; governor-param: >=0.50x trade holds Tank line; <0.50x wipe still retreats
+                  (and (fl> sq-own-tank-vis-enemy-val-18t 0.0)
+                       (fl>= raw-squad-val (fl* 0.85 sq-own-tank-vis-enemy-val-18t)))) ; governor-param: >=0.85x raw army value parity holds sieged line instead of panic-retreating
               (or tank-line-suicide-hold?
-                  (and (eq? raw-rec 'retreat)
-                       (>= eval-vis-sieged-tanks 1))))) ; physics: enemy Sieged Tanks present -> hold sieged line instead of unsiege-retreat
+                  (and (memq raw-rec '(retreat standoff))
+                       (>= (max eval-vis-sieged-tanks sq-own-tank-vis-sieged-18t) 1))))) ; physics: enemy Sieged Tanks present -> hold sieged line instead of unsiege-retreat
 
        ;; W48-OPEN-1: Active 'cheese-commit with viable early aggression (>=4.0 combat supply OR
        ;; >=0.55 push/win confidence with >=2.0 supply) and unbreached Main immediately commits
@@ -6845,13 +6908,13 @@
             'retreat]
            [pure-weaponless-caster-squad?
             (if caster-retreat-latched? 'retreat 'standoff)]
+           [tvt-tank-line-stage-hold?
+            'standoff]
            [(and outer-siege-regroup?
                  (not own-base-winning-or-equal?)
                  (memq sid '(home-defense main-army))
                  (fl< sim-trade-ratio 0.78)) ; governor-param: <0.78x outnumbered outer-base siege pulls back to spine
             (if (fl> dist-to-stage-anchor 11.0) 'retreat 'standoff)]
-           [tvt-tank-line-stage-hold?
-            'standoff]
            [tank-line-suicide-hold?
             (if (and can-retreat-here?
                      (not sq-own-tank-backed?)
@@ -7225,7 +7288,7 @@
               [(eq? eff-rec 'commit) 'commit]
               [(and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat]
               [else 'stage])]
-           [(and (eq? sid 'main-army) outer-siege-regroup? (not own-base-winning-or-equal?))
+           [(and (eq? sid 'main-army) outer-siege-regroup? (not own-base-winning-or-equal?) (not tvt-tank-line-stage-hold?))
             (if (and (fl<= enemy-dist 24.0) (fl> dist-to-stage-anchor 11.0)) ; physics: <=24t of outer siege & >11t from spine
                 'retreat
                 'stage)]
@@ -7540,9 +7603,7 @@
            [else
             (values (car stage-anchor) (cdr stage-anchor))]))
 
-       (set-squad-record-anchor-x! sq ax)
-       (set-squad-record-anchor-y! sq ay)
-       (define commit-obj-x
+       (define raw-commit-obj-x
          (cond
            [(and (eq? sid 'home-defense) queen-spore-home-pt) (car queen-spore-home-pt)]
            [(and (eq? sid 'home-defense) battery-leash-enemy-xy) (car battery-leash-enemy-xy)]
@@ -7550,7 +7611,7 @@
            [cliff-reaper-breach-xy (car cliff-reaper-breach-xy)]
            [fortified-redirect-xy (car fortified-redirect-xy)]
            [else eval-x]))
-       (define commit-obj-y
+       (define raw-commit-obj-y
          (cond
            [(and (eq? sid 'home-defense) queen-spore-home-pt) (cdr queen-spore-home-pt)]
            [(and (eq? sid 'home-defense) battery-leash-enemy-xy) (cdr battery-leash-enemy-xy)]
@@ -7558,6 +7619,67 @@
            [cliff-reaper-breach-xy (cdr cliff-reaper-breach-xy)]
            [fortified-redirect-xy (cdr fortified-redirect-xy)]
            [else eval-y]))
+       ;; W51-P1-5 (#5185645/#5186376): Terran Bio-Tank Push Synchronization Tether
+       ;; When 'main-army holds BOTH Bio (marine/marauder) AND >=2 Siege Tanks in 'commit (non-breach, non-sweep),
+       ;; cap the forward commit point within <=10.5t (9.5t target) of the friendly Siege Tank cluster centroid
+       ;; whenever Bio stretches >10.5t ahead of Tanks or enemies sit outside the Tanks' 13.0t fire umbrella!
+       (define bio-tank-tether-xy
+         (and (eq? sid 'main-army)
+              (eq? next-state 'commit)
+              (not skirmish-mode?)
+              (not core-main-th-breached-10t?)
+              (not winning-sweep-force-commit?)
+              (not zero-army-endgame-cleanup?)
+              (let-values ([(tk-ents bio-ents)
+                            (for/fold ([tks '()] [bios '()]) ([ae (in-list ents)])
+                              (define asym (fp-entry-sym ae))
+                              (cond
+                                [(memq asym '(siege-tank siege-tank-sieged)) (values (cons ae tks) bios)]
+                                [(memq asym '(marine marauder)) (values tks (cons ae bios))]
+                                [else (values tks bios)]))])
+                (and (>= (length tk-ents) 2) ; physics: >=2 friendly Siege Tanks establish fire-support umbrella
+                     (pair? bio-ents)
+                     (let* ([lead-tk (argmin (lambda (te) (dist2d (fp-entry-x te) (fp-entry-y te) raw-commit-obj-x raw-commit-obj-y))
+                                             tk-ents)]
+                            [lead-tx (fp-entry-x lead-tk)]
+                            [lead-ty (fp-entry-y lead-tk)]
+                            [primary-tks
+                             (filter (lambda (te) (fl<= (dist2d (fp-entry-x te) (fp-entry-y te) lead-tx lead-ty) 22.0)) ; physics: <=22.0t primary forward Tank cluster
+                                     tk-ents)]
+                            [eff-tks (if (pair? primary-tks) primary-tks tk-ents)]
+                            [ntk (exact->inexact (length eff-tks))]
+                            [tk-cx (fl/ (for/fold ([s 0.0]) ([te (in-list eff-tks)]) (fl+ s (fp-entry-x te))) ntk)]
+                            [tk-cy (fl/ (for/fold ([s 0.0]) ([te (in-list eff-tks)]) (fl+ s (fp-entry-y te))) ntk)]
+                            [nbio (exact->inexact (length bio-ents))]
+                            [bio-cx (fl/ (for/fold ([s 0.0]) ([be (in-list bio-ents)]) (fl+ s (fp-entry-x be))) nbio)]
+                            [bio-cy (fl/ (for/fold ([s 0.0]) ([be (in-list bio-ents)]) (fl+ s (fp-entry-y be))) nbio)]
+                            [d-tk-obj (dist2d tk-cx tk-cy raw-commit-obj-x raw-commit-obj-y)]
+                            [d-bio-tk (dist2d bio-cx bio-cy tk-cx tk-cy)]
+                            [eg-bt (frame-perception-enemy-all-grid fp)]
+                            [tvt-enemy-sieged-tank-18t?
+                             (for/or ([ee (in-list (fp-grid-query-radius eg-bt tk-cx tk-cy 18.0))]) ; physics: <=18.0t enemy Sieged Tank line (preserve W50 TvT pre-siege)
+                               (and (eq? (fp-entry-sym ee) 'siege-tank-sieged)
+                                    (not (entry-is-hallucination? ee))))]
+                            [tank-umbrella-enemy-13t?
+                             (for/or ([ee (in-list (fp-grid-query-radius eg-bt tk-cx tk-cy 13.0))]) ; physics: 13.0t Siege Tank firing umbrella
+                               (and (not (fp-entry-bldg? ee))
+                                    (fp-entry-combat? ee)
+                                    (not (entry-is-hallucination? ee))))])
+                       (and (not tvt-enemy-sieged-tank-18t?)
+                            (fl> d-tk-obj 10.5) ; physics: <=10.5t Bio tether inside friendly Siege Tank 13.0t fire umbrella
+                            (or (fl> d-bio-tk 10.5) ; physics: Bio already stretched >10.5t ahead of Tanks
+                                (and (not tank-umbrella-enemy-13t?)
+                                     (or active-combat-contact?
+                                         (fl<= vanguard-enemy-dist 28.0)))) ; physics: approaching enemy <=28.0t stays synced with Tank leapfrog
+                            (let* ([dx (fl- raw-commit-obj-x tk-cx)]
+                                   [dy (fl- raw-commit-obj-y tk-cy)]
+                                   [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+                              (cons (fl+ tk-cx (fl* 9.5 (fl/ dx dd))) ; physics: 9.5t tethered advance point stays strictly <=10.5t of Tank centroid
+                                    (fl+ tk-cy (fl* 9.5 (fl/ dy dd)))))))))))
+       (define commit-obj-x (if bio-tank-tether-xy (car bio-tank-tether-xy) raw-commit-obj-x))
+       (define commit-obj-y (if bio-tank-tether-xy (cdr bio-tank-tether-xy) raw-commit-obj-y))
+       (set-squad-record-anchor-x! sq (if (and (eq? next-state 'commit) bio-tank-tether-xy) commit-obj-x ax))
+       (set-squad-record-anchor-y! sq (if (and (eq? next-state 'commit) bio-tank-tether-xy) commit-obj-y ay))
        (define eff-obj-xy
          (if (and (eq? next-state 'regroup) vanguard-pullback-to-reinforce?)
              regroup-linkup-xy

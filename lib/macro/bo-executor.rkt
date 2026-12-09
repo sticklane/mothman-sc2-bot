@@ -48,6 +48,10 @@
 (define BO-CHEESE-REC-HANDOFF-FR   5376)  ; pro-data: >= 4:00 post-prereq cheese recovery hands off to macro
 (define BO-CHEESE-DEFLECT-HOLD-SEC 45.0)  ; pro-data: >= 45s after cheese hit-min-sec checks deflection deficit
 (define BO-CHEESE-DEFLECT-NET-W    10.0)  ; physics: >= 10 net uncompensated worker deficit marks deflected cheese
+(define BO-VC-PZ-BAILOUT-TRADE-FR  5040)  ; pro-data: >= 3:45 (5040f) vc Protoss/Zerg post-contact bailout horizon
+(define BO-VC-PZ-BAILOUT-HARD-FR   5712)  ; pro-data: >= 4:15 (5712f) vc Protoss/Zerg unconditional macro graduation horizon
+(define BO-VC-PZ-DYING-MAX-W       12.0)  ; physics: < 12 enemy workers on <= 1 base marks dying opponent
+(define BO-VC-PZ-WIPE-RATIO        1.60)  ; pro-data: >= 1.60x decisive army/trade dominance threshold
 (define BO-EARLY-ATTACK-MIN-VAL    200.0) ; physics: >= 200.0 visible enemy army value = real multi-unit attack
 (define BO-EARLY-RUSH-UNIT-MAX-FR  5040)  ; pro-data: <= 3:45 (5040f) early tech/raider rush unit arrival window
 (define BO-LATE-SCOUT-RETIRE-FRAME 3360)  ; pro-data: >= 2:30 retire unproduced opening Reaper under attack
@@ -1408,10 +1412,12 @@
                                      (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
                                      150.0)]
                     [sig-unit (and (hash? hit-ht) (hash-ref hit-ht 'key-unit-req #f))]
-                    [sig-unit-ready-or-expired?
+                    [sig-unit-ready?
                      (or (not sig-unit)
                          (> (ht-int (bo-eval-world-produced-units world) sig-unit 0) 0)
-                         (> (count-equivalent-units (bo-eval-world-live-units world) sig-unit) 0)
+                         (> (count-equivalent-units (bo-eval-world-live-units world) sig-unit) 0))]
+                    [sig-unit-ready-or-expired?
+                     (or sig-unit-ready?
                          (>= sec (+ hit-min-sec 75.0)))] ; pro-data: +75.0s failsafe upper bound if signature unit never completes
                     [est-ew (exact->inexact
                              (max (owm-control-signals-estimated-workers sig)
@@ -1419,11 +1425,58 @@
                     [ally-w (exact->inexact (bo-eval-world-workers world))]
                     [ew-killed (exact->inexact ew-killed-grad)]
                     [destroyed-min-eq (/ (exact->inexact (if sum (opponent-world-summary-destroyed-min sum) 0)) 50.0)] ; physics: 50M per worker equivalent
-                    [eff-damage-credit (max (* 2.5 ew-killed) destroyed-min-eq)]) ; physics: 2.5x worker-kill or destroyed structure value credit
-               (and sig-unit-ready-or-expired?
-                    (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
-                    (>= (- (- est-ew ally-w) eff-damage-credit) BO-CHEESE-DEFLECT-NET-W)
-                    (< ally-army-val (* 1.15 (max 1.0 bel-enemy-army-val)))))))) ; physics: < 1.15x army ratio cannot break defender
+                    [eff-damage-credit (max (* 2.5 ew-killed) destroyed-min-eq)] ; physics: 2.5x worker-kill or destroyed structure value credit
+                    ;; W51-P1-4: Prevent vc Protoss/Zerg 5.2m cheese-commit lockout while preserving
+                    ;; W48-OPEN-1 pre-signature-unit grace and leaving Terran TC 2.7-2.9m timing untouched.
+                    [enemy-intel-or-trade-seen?
+                     (or (> (hash-count kb-grad) 0)
+                         (> (hash-count ku-grad) 0)
+                         (>= conf-eb-grad 2) ; physics: >= 2 confirmed enemy bases
+                         (> ew-killed 0.0)
+                         (> destroyed-min-eq 0.0)
+                         (and (frame-perception? fp)
+                              (or (> (fp-enemy-visible-army-val fp) 0.0)
+                                  (pair? (frame-perception-enemy-ths fp))
+                                  (pair? (frame-perception-enemy-workers fp)))))]
+                    [enemy-dying-1base?
+                     (and (<= conf-eb-grad 1)
+                          (< est-ew BO-VC-PZ-DYING-MAX-W)
+                          (>= ally-army-val (* 1.40 (max 100.0 bel-enemy-army-val))))] ; governor-param: >=1.40x army advantage finishing dying 1-base enemy
+                    [pz-decisive-wipe?
+                     (or (>= ew-killed 6.0) ; pro-data: >= 6 confirmed enemy worker kills marks decisive econ wipe
+                         (and (> destroyed-min-eq 0.0)
+                              (>= ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val)))))] ; pro-data: >= 1.60x army wipe after damage
+                    [pz-vis-enemy-army?
+                     (and (frame-perception? fp)
+                          (> (fp-enemy-visible-army-val fp) 0.0))]
+                    [pz-fog-march-window?
+                     (and sig-unit-ready?
+                          (= ew-killed 0.0)
+                          (not pz-vis-enemy-army?)
+                          (or (< sec (+ hit-min-sec 70.0)) ; pro-data: preserve W44-P0-1 (c) fog-march arrival window through post-30s commit
+                              (< frame 6048)))] ; pro-data: <4:30 (6048f) zero-contact fog-blind commit guard
+                    [pz-contact-or-stabilized?
+                     (or (> ew-killed 0.0)
+                         (> destroyed-min-eq 0.0)
+                         pz-vis-enemy-army?
+                         (and (>= conf-eb-grad 2) ; physics: opponent established >= 2 bases
+                              (not pz-fog-march-window?)))]
+                    [vc-pz-bailout?
+                     (and (memq race '(Protoss Zerg))
+                          (not pz-fog-march-window?)
+                          (or (and (>= frame BO-VC-PZ-BAILOUT-TRADE-FR) ; pro-data: >= 3:45 post-signature contact/stabilized graduation
+                                   sig-unit-ready?
+                                   pz-contact-or-stabilized?
+                                   (not pz-decisive-wipe?)
+                                   (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
+                              (and (>= frame BO-VC-PZ-BAILOUT-HARD-FR) ; pro-data: >= 4:15 unconditional graduation unless opponent dying on 1 base
+                                   (not enemy-dying-1base?)
+                                   (or enemy-intel-or-trade-seen? (not sig-unit-ready?)))))])
+               (or vc-pz-bailout?
+                   (and sig-unit-ready-or-expired?
+                        (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
+                        (>= (- (- est-ew ally-w) eff-damage-credit) BO-CHEESE-DEFLECT-NET-W)
+                        (< ally-army-val (* 1.15 (max 1.0 bel-enemy-army-val))))))))) ; physics: < 1.15x army ratio cannot break defender
 
   (define init-pb
     (cond
@@ -1539,6 +1592,8 @@
          (or (eq? eff-branch-reason 'cheese-rush-defend)
              (memq eff-branch-reason '(enemy-air-or-cloak-tech?))
              enemy-air-or-cloak-tech-grad?
+             (and (memq race '(Protoss Zerg))
+                  (>= frame BO-VC-PZ-BAILOUT-TRADE-FR)) ; pro-data: >= 3:45 vc Protoss/Zerg followup hands off immediately to unclamped macro
              (and (>= frame 4032) ; pro-data: >= 3:00 (4032f) post-fallback 2-base recovery hands off to full macro scaling (#5185025)
                   (>= (bo-eval-world-total-bases world) 2))
              (>= frame BO-CHEESE-REC-HANDOFF-FR))))
