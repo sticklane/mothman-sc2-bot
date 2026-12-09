@@ -109,6 +109,9 @@
 (define WE-HYPER-MACRO-ENEMY-BASES    5)      ; pro-data: >= 5 OWM enemy bases confirms hyper-macro opponent
 (define WE-HYPER-MACRO-ENEMY-WORKERS  74)     ; pro-data: >= 74 OWM estimated enemy workers confirms hyper-macro opponent
 (define WE-HYPER-MACRO-OWN-MIN-BASES  4)      ; physics: >= 4 own bases can physically saturate 80..85 harvesters
+(define WE-ZERG-3RD-HATCH-EARLY-FRAME 3696)   ; pro-data: >= 2:45 (3696f) standard unbreached Zerg 3rd Hatchery window
+(define WE-ZERG-3RD-HATCH-BAIL-FRAME  5376)   ; pro-data: >= 4:00 (5376f) post-vc bailout/graduation Zerg 3rd Hatchery deadline
+(define WE-ZERG-3RD-HATCH-MIN-DRONES  26)     ; pro-data: >= 26 Drones on 2 Hatcheries sustains prompt Zerg 3rd Hatchery
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -1252,7 +1255,9 @@
          (not (eq? forced-p 'defend-worker-rush))
          (< home-val-34 WE-CATCHUP-SAFE-HOME-VAL)
          (or (< r-bases 2)
-             (< t-bases enemy-est-bases))))
+             (< t-bases (if (eq? race 'Zerg)
+                            (max enemy-est-bases (min 3 (+ enemy-est-bases 1))) ; pro-data: Zerg post-pressure catch-up targets 3rd Hatchery parity
+                            enemy-est-bases)))))
 
   (define bilat (extract-bilateral-attrition input))
   (define own-workers-lost (ht-int bilat 'own-workers-lost 0))
@@ -1539,7 +1544,10 @@
         1))
   (define catchup-desired-bases
     (if post-pressure-catchup?
-        (max 2 (min max-bases-cap enemy-est-bases))
+        (max 2 (min max-bases-cap
+                    (if (eq? race 'Zerg)
+                        (max enemy-est-bases (min 3 (+ enemy-est-bases 1))) ; pro-data: Zerg catch-up targets 3rd Hatchery parity
+                        enemy-est-bases)))
         1))
   (define unbreached-terran-3rd-cc-due?
     (and (eq? race 'Terran)
@@ -1555,6 +1563,27 @@
                   (>= workers (if (>= enemy-est-bases 3) 32 34))) ; pro-data: >= 32..34 SCVs on 2 bases sustains 3rd CC
              (and (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 400) ; physics: >= 400M funded CC with saturated 2 bases
                   (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))
+         (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
+  ;; W58-P1-4D (#5185277): Ensure unbreached Zerg on 2 Hatcheries (especially post-vc bailout/graduation)
+  ;; places its 3rd Hatchery promptly (<= 4:30) once >= 26 Drones or >= 4:00 post-bailout when safe at home.
+  (define unbreached-zerg-3rd-hatch-due?
+    (and (eq? race 'Zerg)
+         (= t-bases 2)
+         (= pend-bases 0)
+         (not (memq posture '(defend-worker-rush cheese-commit)))
+         (or (not cheese-meta) handoff-cap-expired?)
+         (not active-base-perim-rush-threat?)
+         (not (and under-attack? (>= home-val-18 100.0))) ; physics: < 100 inner-18t combat value confirms unbreached bases
+         (> (count-equivalent-structures tot 'spawning-pool) 0)
+         (or (and (not enemy-stopped-exp?)
+                  (or (not timing-hold-active?)
+                      (>= ally-army-sup (max 8.0 (* 0.55 s-safe))))) ; governor-param: >= 0.55x parity or no timing hold
+             (>= ally-army-sup (max 10.0 (* 0.85 s-safe)))) ; governor-param: >= 0.85x parity unlocks 3rd Hatch even vs stalled enemy
+         (or (and (>= workers WE-ZERG-3RD-HATCH-MIN-DRONES)
+                  (or graduated-early-pressure?
+                      (>= frame WE-ZERG-3RD-HATCH-EARLY-FRAME)))
+             (and graduated-early-pressure?
+                  (>= frame WE-ZERG-3RD-HATCH-BAIL-FRAME)))
          (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
   ;; W55-P1-4B (#5185274 6 vs 12 bases): Past 8:00 (10752f), whenever unbreached at home
   ;; with healthy standing army (ally-army-sup >= 38), boost 4th/5th/6th+ expansion target B*
@@ -1585,7 +1614,7 @@
          cap-air-proactive-bases
          catchup-desired-bases
          late-parity-target-bases
-         (if unbreached-terran-3rd-cc-due? 3 1)
+         (if (or unbreached-terran-3rd-cc-due? unbreached-zerg-3rd-hatch-due?) 3 1)
          (if threat-covered? owm-match-bases 1)
          (if (or mined-out-emergency-expand? patch-halving-due? sat-expand-due? bank-surge-due?)
              (add1 t-bases)
@@ -1637,6 +1666,7 @@
   (define hold-3rd-vs-2base-timing?
     (and (= t-bases 2)
          (not unbreached-terran-3rd-cc-due?)
+         (not unbreached-zerg-3rd-hatch-due?)
          (<= enemy-est-bases 2)
          (or timing-hold-active? two-base-tech-army-deficit?)
          (< ally-army-sup (* 0.85 eff-b3-s-safe)))) ; governor-param: >= 0.85x parity unlocks 3rd base vs 2-base push
@@ -1921,6 +1951,11 @@
     (and unbreached-terran-3rd-cc-due?
          b3-unlocked?
          (not contested-inner-breach?)))
+  (define unbreached-zerg-3rd-hatch-ok?
+    (and unbreached-zerg-3rd-hatch-due?
+         b3-unlocked?
+         (not hold-3rd-vs-1base?)
+         (not contested-inner-breach?)))
   (define saturated-3rd-expand-override?
     (and (= t-bases 2)
          (= pend-bases 0)
@@ -1953,6 +1988,7 @@
                           one-base-stabilized-nat-due?
                           saturated-3rd-expand-override?
                           unbreached-terran-3rd-cc-ok?
+                          unbreached-zerg-3rd-hatch-ok?
                           (and late-expansion-parity-due? (not contested-inner-breach?))
                           (and post-pressure-catchup? (not active-base-perim-rush-threat?)))))
              (or (not cheese-followup?) root-tech-ready-for-expand?)
@@ -1981,11 +2017,13 @@
                  high-bank-expand-override?
                  saturated-3rd-expand-override?
                  unbreached-terran-3rd-cc-ok?
+                 unbreached-zerg-3rd-hatch-ok?
                  (and late-expansion-parity-due? (not contested-inner-breach?))))))
   (define want-expand-now?
     (or (= t-bases 0)
         (and (or handoff-active? cheese-followup? post-pressure-catchup? cheese-nat-pivot-due?
-                 unbreached-early-nat-due? one-base-stabilized-nat-due? mined-out-emergency-expand?)
+                 unbreached-early-nat-due? one-base-stabilized-nat-due? unbreached-zerg-3rd-hatch-ok?
+                 mined-out-emergency-expand?)
              expand-safe?
              (< t-bases target-bases)
              (< pend-bases max-pend-exp))))
@@ -2532,7 +2570,7 @@
     (and post-pressure-catchup?
          (>= t-bases 2)
          (< t-bases 4) ; pro-data: post-vc-fallback catchup recovers smoothly to 3-4 bases
-         (< t-bases enemy-est-bases)
+         (< t-bases (+ enemy-est-bases (if (eq? race 'Zerg) 1 0))) ; pro-data: Zerg catch-up parity is enemy_bases+1
          (= pend-bases 0)
          (not active-base-perim-rush-threat?)))
   (define (try-commit-or-reserve-expansion!)
@@ -2541,7 +2579,7 @@
                    mined-out-emergency-expand?
                    patch-halving-due?
                    bank-surge-due?
-                   (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? late-expansion-parity-due?)
+                   (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? unbreached-zerg-3rd-hatch-ok? late-expansion-parity-due?)
                         (>= (resource-ledger-avail-min ledger)
                             (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: funded 3rd/parity expand commits immediately without spike deadlock
                    (>= (resource-ledger-avail-min ledger)
@@ -2589,10 +2627,22 @@
                           #:include-bldgs? #t))))
            #f]
           [else raw-exp-xy]))
+      (define zerg-idle-evo-lvl1-yield?
+        (and unbreached-zerg-3rd-hatch-ok?
+             (not graduated-early-pressure?)
+             (< (resource-ledger-avail-min ledger) exp-cost) ; physics: < 300M Hatchery yields T0-survival escrow to funded idle Evo +1 Weapons
+             (>= (resource-ledger-avail-min ledger) 100) ; sc2-constant: 100M +1 Weapons mineral cost
+             (>= (resource-ledger-avail-gas ledger) 100) ; sc2-constant: 100G +1 Weapons gas cost
+             (> (count-equivalent-structures rdy 'evolution-chamber) 0)
+             (> (ledger-open-slot-count ledger 'evolution-chamber) 0)
+             (not (or (memq 'zerg-missile-weapons-1 r-upgs) (memq 'zerg-missile-weapons-1 p-upgs)
+                      (memq 'zerg-melee-weapons-1 r-upgs) (memq 'zerg-melee-weapons-1 p-upgs)))))
       (define catchup-mid-escrow?
-        (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
-             (or (>= (macro-step-input-minerals input) 150) ; physics: >= 150M pre-topoff bank holds 32s 3rd CC escrow across SCV/Depot commits
-                 (>= (resource-ledger-avail-min ledger) 100)))) ; physics: >= 100M post-topoff bank retains 3rd CC escrow
+        (and (or catchup-3rd-urgent?
+                 unbreached-terran-3rd-cc-ok?
+                 (and unbreached-zerg-3rd-hatch-ok? (not zerg-idle-evo-lvl1-yield?)))
+             (or (>= (macro-step-input-minerals input) (if (eq? race 'Zerg) 100 150)) ; physics: >= 100M (Z) / 150M (P/T) pre-topoff bank holds 3rd TH escrow
+                 (>= (resource-ledger-avail-min ledger) (if (eq? race 'Zerg) 75 100))))) ; physics: >= 75M (Z) / 100M (P/T) post-topoff bank retains 3rd TH escrow
       (define exp-tier
         (if (or catchup-nat-urgent? catchup-mid-escrow?) 'T0-survival 'T1-core))
       (define exp-req
@@ -2612,6 +2662,7 @@
                           [catchup-nat-urgent?         'expand-catchup-natural]
                           [catchup-3rd-urgent?         'expand-catchup-midgame]
                           [unbreached-terran-3rd-cc-ok? 'expand-terran-3rd-cc]
+                          [unbreached-zerg-3rd-hatch-ok? 'expand-zerg-3rd-hatch]
                           [late-expansion-parity-due?  'expand-late-base-parity]
                           [patch-halving-due?          'expand-patch-depletion]
                           [bank-surge-due?             'expand-bank-surge]
@@ -2619,9 +2670,9 @@
                           [else                        'expand-pro-curve])))
       (define committed-exp
         (or (ledger-try-commit! ledger exp-req)
-            ;; Release competing non-T0-survival mineral reservations once >= 400M is funded
-            ;; for an unbreached Natural/3rd CC or catchup expansion so CC/Nexus commits immediately!
-            (and (or catchup-nat-urgent? catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? late-expansion-parity-due?)
+            ;; Release competing non-T0-survival mineral reservations once >= 400M/300M is funded
+            ;; for an unbreached Natural/3rd TH or catchup expansion so TH commits immediately!
+            (and (or catchup-nat-urgent? catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? unbreached-zerg-3rd-hatch-ok? late-expansion-parity-due?)
                  (>= (resource-ledger-avail-min ledger) exp-cost)
                  (> (ledger-open-slot-count ledger 'worker) 0)
                  (not (refusal-active? (resource-ledger-physical-refusals ledger) exp-sym frame))
@@ -2649,13 +2700,14 @@
         (define missing-sec
           (/ (max 0.0 (- (exact->inexact exp-cost) (exact->inexact avail-m)))
              (max 4.0 (resource-ledger-m-rate-sec ledger)))) ; physics: 4.0 M/s harvest floor
-        (when (or (<= r-bases 1)
-                  mined-out-emergency-expand?
-                  patch-halving-due?
-                  (and catchup-mid-escrow? (<= missing-sec 30.0)) ; governor-param: <= 30.0s catchup / unbreached 3rd CC expand save window
-                  (and cap-air-turtle-regime? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 5th-7th base vs turtle
-                  (and late-expansion-parity-due? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 4th/5th/6th parity expand
-                  (<= missing-sec 12.0)) ; governor-param: <= 12.0s bounded midgame expansion save window
+        (when (and (not zerg-idle-evo-lvl1-yield?) ; physics: let funded idle Evo Chamber start +1 Weapons on this tick before 300M 3rd Hatch escrow
+                   (or (<= r-bases 1)
+                       mined-out-emergency-expand?
+                       patch-halving-due?
+                       (and catchup-mid-escrow? (<= missing-sec 30.0)) ; governor-param: <= 30.0s catchup / unbreached 3rd CC expand save window
+                       (and cap-air-turtle-regime? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 5th-7th base vs turtle
+                       (and late-expansion-parity-due? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 4th/5th/6th parity expand
+                       (<= missing-sec 12.0))) ; governor-param: <= 12.0s bounded midgame expansion save window
           (ledger-reserve! ledger exp-req)))))
 
   (define g-workers
@@ -2677,7 +2729,7 @@
     (and want-expand-now?
          (or catchup-nat-urgent?
              one-base-stabilized-nat-due?
-             (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? late-expansion-parity-due?)
+             (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? unbreached-zerg-3rd-hatch-ok? late-expansion-parity-due?)
                   (>= (resource-ledger-avail-min ledger)
                       (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: commit funded 3rd/parity expand before worker top-off nibbles bank
              (and econ-lead-consolidating?

@@ -622,12 +622,24 @@
       (+ (ht-fl comp-mix 'siege-tank 0.0)
          (ht-fl comp-mix 'thor 0.0)
          (ht-fl comp-mix 'cyclone 0.0)))
+    (define enemy-tank-cnt-addon
+      (+ (en-cnt-cal-addon 'siege-tank) (en-cnt-cal-addon 'siege-tank-sieged)))
     (define fac-siege-tl-floor
       (if (and (eq? fac 'factory)
                (>= n-rdy 2)
                (>= enemy-armored-siege-gnd-sup-addon 12.0) ; sc2-constant: >= 12 supply heavy armored/siege ground scales Factory TechLabs
                (> tl-time 0.02))
           (min n-rdy (if (>= enemy-armored-siege-gnd-sup-addon 24.0) 3 2)) ; pro-data: 2..3 Factory TechLabs match heavy Roach/Hydra/Tank armies
+          0))
+    (define tvt-tank-fac-tl-floor
+      (if (and (eq? fac 'factory)
+               (eq? (macro-step-input-enemy-race input) 'Terran)
+               (< (en-cnt-cal-addon 'battlecruiser) 2.0) ; physics: preserve Starport BC focus vs >= 2 BCs
+               (>= n-rdy 2)
+               (or (>= enemy-tank-cnt-addon 4.0) ; physics: W58-P1-4C >= 4 enemy Siege Tanks scales TvT Factory TechLabs (#5185242)
+                   (and (>= (/ (exact->inexact (macro-step-input-frame input)) SC2-FASTER-FPS) 390.0) ; pro-data: >= 6:30 TvT Tank parity
+                        (>= fac-tl-share 0.14))))
+          (min n-rdy (if (>= enemy-tank-cnt-addon 8.0) 4 (if (>= enemy-tank-cnt-addon 4.0) 3 2))) ; pro-data: 2..4 Factory TechLabs in TvT Tank war
           0))
     (define cap-air-thor-fac-tl-floor
       (if (and (eq? fac 'factory)
@@ -719,6 +731,7 @@
               (max rax-marauder-tl-floor
                    sp-bc-tl-floor
                    fac-siege-tl-floor
+                   tvt-tank-fac-tl-floor
                    cap-air-thor-fac-tl-floor
                    (if dual-fac-tl? 2 0)
                    (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
@@ -830,6 +843,10 @@
           (and (eq? want-sym 'factory-techlab)
                (> cap-air-thor-fac-tl-floor 0)
                (< have-tl target-tl))) ; physics: W57-P0-1 prioritize 2-3 Factory TechLabs for nonstop HIP Thors vs heavy capital air
+        (define tvt-priority-fac-tl?
+          (and (eq? want-sym 'factory-techlab)
+               (> tvt-tank-fac-tl-floor 0)
+               (< have-tl target-tl))) ; physics: W58-P1-4C attach 2..4 Factory TechLabs in TvT Tank wars (#5185242)
         (when (or is-techlab?
                   tvt-priority-sp-rx?
                   cap-air-priority-sp-rx?
@@ -845,7 +862,8 @@
                      (or (and is-techlab? (= have-tl 0))
                          tvt-priority-sp-rx?
                          cap-air-priority-sp-rx?
-                         cap-air-priority-fac-tl?))
+                         cap-air-priority-fac-tl?
+                         tvt-priority-fac-tl?))
                 'T0-survival
                 'T1-core))
           (define areq-commit
@@ -878,6 +896,7 @@
                                 (< have-tl target-tl)
                                 (= existing-addon-resvs 0))
                            (and cap-air-priority-fac-tl? (<= existing-addon-resvs 1)) ; governor-param: <= 1 prior addon escrow secures 2nd-3rd Factory TechLab vs capital air
+                           (and tvt-priority-fac-tl? (<= existing-addon-resvs 1)) ; governor-param: <= 1 prior addon escrow secures TvT multi-Factory TechLabs
                            (and cap-air-priority-sp-rx? (<= existing-addon-resvs 1)) ; governor-param: <= 1 prior addon escrow secures 2nd-3rd Starport Reactor vs capital air
                            (and (eq? want-sym 'starport-reactor) (= (+ have-tl have-rx) 0))
                            (and tvt-priority-sp-rx? (<= existing-addon-resvs 1)) ; governor-param: <= 1 prior addon escrow secures TvT Starport Reactor
@@ -2046,23 +2065,67 @@
             (* 2.0 (en-u-max-inf 'stalker)) ; sc2-constant: 2 supply per Stalker
             (* 4.0 (en-u-max-inf 'immortal)) ; sc2-constant: 4 supply per Immortal
             (* 6.0 (+ (en-u-max-inf 'colossus) (en-u-max-inf 'ultralisk) (en-u-max-inf 'thor))))) ; sc2-constant: 6 supply per T3 heavy ground
-       (define terran-heavy-gnd-fac-target
+       (define enemy-siege-tank-cnt-inf
+         (+ (en-u-max-inf 'siege-tank) (en-u-max-inf 'siege-tank-sieged)))
+       ;; W58-P1-4C (#5185242): Continuous TvT multi-Factory Tank parity (>= 2 by 6:30 on >= 2b, 3 on 3b, 3..4 on >= 4b).
+       (define tvt-tank-parity-fac-target
          (cond
            [(and (eq? race 'Terran)
+                 (eq? enemy-race 'Terran)
                  (not enemy-cap-air-dominant-inf?)
-                 (>= r-bases 3) ; pro-data: >= 3 bases sustains 3 Factories vs heavy armored/siege ground
-                 (>= workers 44) ; pro-data: >= 44 SCVs on 3 bases funds 3-Factory Siege Tank throughput
-                 (>= rdy-refineries 4) ; physics: >= 4 Refineries sustains 3 Tank Factories + Bio/Starport
-                 (>= enemy-armored-siege-gnd-sup-inf 24.0)) ; sc2-constant: >= 24 supply armored/siege ground demands 3 Factories
+                 (< enemy-bc-cnt-inf 2.0) ; physics: preserve Starport BC/Viking focus vs >= 2 BCs
+                 (>= r-bases 4) ; pro-data: >= 4 bases scales 3..4 Factories in TvT Tank war (#5185242)
+                 (>= workers 52) ; pro-data: >= 52 SCVs on 4+ bases sustains 3..4 Tank Factories
+                 (>= rdy-refineries 5) ; physics: >= 5 Refineries sustains 3..4 Tank Factories + Bio/Starport
+                 (or (>= enemy-siege-tank-cnt-inf 4.0)
+                     (>= (ht-fl comp-mix 'siege-tank 0.0) 0.18)))
+            (if (or (>= enemy-siege-tank-cnt-inf 12.0) ; physics: >= 12 enemy Siege Tanks unlocks 4th Factory immediately
+                    (>= r-bases 5) ; pro-data: >= 5 bases sustains 4 Tank Factories alongside Bio/Starport (#5185242)
+                    (>= (count-equivalent-structures tot 'barracks) 8) ; pro-data: >= 8 Barracks (2*4b) Bio backbone complete before 4th Factory
+                    (< rax-share 0.20)) ; pro-data: Mech-dominant (< 20% Bio) scales straight to 4 Factories
+                (min 4 (max 3 (inexact->exact (floor (+ 2.0 (/ enemy-siege-tank-cnt-inf 4.0)))))) ; physics: continuous 3..4 Factories scaling with enemy Tanks
+                3)]
+           [(and (eq? race 'Terran)
+                 (eq? enemy-race 'Terran)
+                 (not enemy-cap-air-dominant-inf?)
+                 (< enemy-bc-cnt-inf 2.0)
+                 (>= r-bases 3) ; pro-data: >= 3 bases scales 3 Factories vs >= 4 Tanks in TvT
+                 (>= workers 42) ; pro-data: >= 42 SCVs sustains 3 Tank Factories
+                 (>= rdy-refineries 3) ; physics: >= 3 Refineries sustains 3 Tank Factories
+                 (or (>= enemy-siege-tank-cnt-inf 4.0)
+                     (>= (ht-fl comp-mix 'siege-tank 0.0) 0.16)))
             3]
            [(and (eq? race 'Terran)
+                 (eq? enemy-race 'Terran)
                  (not enemy-cap-air-dominant-inf?)
-                 (>= r-bases 2) ; pro-data: >= 2 bases sustains 2 Factories vs armored/siege ground
-                 (>= workers 36) ; pro-data: >= 36 SCVs on 2-3 bases funds 2nd Factory
+                 (< enemy-bc-cnt-inf 2.0)
+                 (>= r-bases 2) ; pro-data: >= 2 bases scales >= 2 Factories by 6:30 in TvT
+                 (>= workers 32) ; pro-data: >= 32 SCVs sustains 2 Tank Factories
                  (>= rdy-refineries 2) ; physics: >= 2 Refineries sustains 2 Tank Factories
-                 (>= enemy-armored-siege-gnd-sup-inf 12.0)) ; sc2-constant: >= 12 supply armored/siege ground demands 2nd Factory
+                 (or (>= enemy-siege-tank-cnt-inf 4.0)
+                     (and (>= sec 390.0) ; pro-data: >= 6:30 (390s) TvT 2-Factory Tank parity timing
+                          (or (>= enemy-siege-tank-cnt-inf 2.0)
+                              (>= (ht-fl comp-mix 'siege-tank 0.0) 0.14)))))
             2]
            [else 0]))
+       (define terran-heavy-gnd-fac-target
+         (max tvt-tank-parity-fac-target
+              (cond
+                [(and (eq? race 'Terran)
+                      (not enemy-cap-air-dominant-inf?)
+                      (>= r-bases 3) ; pro-data: >= 3 bases sustains 3 Factories vs heavy armored/siege ground
+                      (>= workers 44) ; pro-data: >= 44 SCVs on 3 bases funds 3-Factory Siege Tank throughput
+                      (>= rdy-refineries 4) ; physics: >= 4 Refineries sustains 3 Tank Factories + Bio/Starport
+                      (>= enemy-armored-siege-gnd-sup-inf 24.0)) ; sc2-constant: >= 24 supply armored/siege ground demands 3 Factories
+                 3]
+                [(and (eq? race 'Terran)
+                      (not enemy-cap-air-dominant-inf?)
+                      (>= r-bases 2) ; pro-data: >= 2 bases sustains 2 Factories vs armored/siege ground
+                      (>= workers 36) ; pro-data: >= 36 SCVs on 2-3 bases funds 2nd Factory
+                      (>= rdy-refineries 2) ; physics: >= 2 Refineries sustains 2 Tank Factories
+                      (>= enemy-armored-siege-gnd-sup-inf 12.0)) ; sc2-constant: >= 12 supply armored/siege ground demands 2nd Factory
+                 2]
+                [else 0])))
        (define enemy-air-control-sup-inf
          (+ (* 2.0 (+ (en-u-max-inf 'viking-fighter) (en-u-max-inf 'viking))) ; sc2-constant: 2 supply per Viking
             (* 3.0 (+ (en-u-max-inf 'liberator) (en-u-max-inf 'liberator-ag))) ; sc2-constant: 3 supply per Liberator

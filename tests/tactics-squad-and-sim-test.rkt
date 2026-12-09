@@ -4688,6 +4688,71 @@
   (check-true (and zlt-chg-b (not (not (memq (tactical-command-batch-kind zlt-chg-b) '(batch-attack-unit batch-attack-pos)))))
               "W57-P1-4: With live Observer coverage within 10.5t, Zealots charge normally"))
 
+(test-case "W58-P0-1C & W58-P0-2C: Ranged Reaper defenders always shoot, small unarmored Photon Cannon standoff, & Viking Assault Tank/Bio guard"
+  ;; 1. W58-P0-1C (#5185197): Mixed Zerglings + Queens + Roaches vs 10 cliff Reapers -> Lings hold via batch-move, Queens+Roaches shoot!
+  (define eng-rp58 (make-tactics-engine-state))
+  (define lings-6 (for/list ([i (in-range 6)]) (mk-unit (+ 131001 i) 'zergling 40.0 (+ 31.0 (* 0.4 i)) #:z 8.0)))
+  (define queens-3 (for/list ([i (in-range 3)]) (mk-unit (+ 131011 i) 'queen 40.5 (+ 31.5 (* 0.5 i)) #:z 8.0)))
+  (define roaches-2 (for/list ([i (in-range 2)]) (mk-unit (+ 131021 i) 'roach 40.5 (+ 33.0 (* 0.5 i)) #:z 8.0)))
+  (define reapers-10 (for/list ([i (in-range 10)]) (mk-unit (+ 131901 i) 'reaper 48.0 (+ 30.0 (* 0.4 i)) #:z 10.0)))
+  (define fp-rp58 (build-frame-perception 3600 (append lings-6 queens-3 roaches-2) (list (mk-bldg 131000 'hatchery 34.0 32.0)) reapers-10 '() #:race 'Zerg))
+  (define bud-rp58 (make-default-fairplay-tactical-budget
+                    #:frame 3600 #:cam-x 42.0 #:cam-y 32.0 #:camera-fixated? #t
+                    #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+  (define res-rp58 (step-tactics-engine! eng-rp58 fp-rp58 #f #f bud-rp58 #f))
+  (define bs-rp58 (tactics-step-result-command-batches res-rp58))
+  (define q-atk (findf (lambda (b) (and (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))
+                                        (memv 131011 (tactical-command-batch-unit-tags b))
+                                        (memv 131021 (tactical-command-batch-unit-tags b)))) bs-rp58))
+  (check-not-false q-atk "W58-P0-1C: Queens & Roaches must ALWAYS attack Reapers instead of being pulled into cliff hold-pool batch-move")
+  (define ling-mv (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                          (memv 131001 (tactical-command-batch-unit-tags b)))) bs-rp58))
+  (check-not-false ling-mv "W58-P0-1C: Melee Zerglings still hold perimeter cleanly via batch-move")
+
+  ;; 2. W58-P0-1C (#5187316): <=5 Marines without siege support stay outside completed (progress=1.0) Photon Cannon 7.5t range; warping (0.5) IS attacked!
+  (define reg-can (make-squad-registry))
+  (define mars-3 (for/list ([i (in-range 3)]) (mk-unit (+ 132001 i) 'marine 74.0 (+ 79.5 (* 0.5 i)))))
+  (define mar-tags (map (lambda (u) (hash-ref u 'id)) mars-3))
+  (for ([t (in-list mar-tags)]) (hash-set! (squad-registry-tag-owner reg-can) t 'home-defense))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-can) 'home-defense) 'commit)
+  (define done-can (list (hash-set* (mk-bldg 132901 'photon-cannon 80.0 80.0 #:harv 0) 'hp 150.0 'max-hp 150.0 'shield 150.0 'build-progress 1.0)))
+  (define fp-can-done (build-frame-perception 3000 mars-3 (list (mk-bldg 132000 'command-center 65.0 80.0)) '() done-can #:race 'Terran))
+  (define bs-can-done
+    (step-squad-micro! reg-can (make-squad-ability-state) fp-can-done
+                       (list (squad-view 'home-defense 'commit mar-tags #f 74.0 80.0 3.0 #f))
+                       (make-default-fairplay-tactical-budget #:frame 3000 #:cam-x 76.0 #:cam-y 80.0 #:camera-fixated? #t
+                                                              #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                       (make-order-ledger)))
+  (define mv-can (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-can-done))
+  (check-not-false mv-can "W58-P0-1C: <=5 Marines inside 7.5t of completed Photon Cannon pull out via batch-move")
+  (check-true (<= (tactical-command-batch-target-x mv-can) 72.5) "W58-P0-1C: Standoff target sits >=7.5t outside completed Cannon at x=80.0")
+  (define warp-can (list (hash-set* (mk-bldg 132902 'photon-cannon 80.0 80.0 #:harv 0) 'hp 75.0 'max-hp 150.0 'shield 75.0 'build-progress 0.5)))
+  (define fp-can-warp (build-frame-perception 3040 mars-3 (list (mk-bldg 132000 'command-center 65.0 80.0)) '() warp-can #:race 'Terran))
+  (define bs-can-warp
+    (step-squad-micro! reg-can (make-squad-ability-state) fp-can-warp
+                       (list (squad-view 'home-defense 'commit mar-tags #f 74.0 80.0 3.0 #f))
+                       (make-default-fairplay-tactical-budget #:frame 3040 #:cam-x 76.0 #:cam-y 80.0 #:camera-fixated? #t
+                                                              #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                       (make-order-ledger)))
+  (check-not-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-unit batch-attack-pos))) bs-can-warp)
+                   "W58-P0-1C negative control: Warping Photon Cannon (build_progress=0.5) MUST be attacked by Marines")
+
+  ;; 3. W58-P0-2C (#5185242): Viking Assault landing blocked by >=2 Siege Tanks OR >=8.0 Bio/AA supply within 18.0t
+  (define vk-f (hash 'tag 133001 'unit-type 'viking-fighter 'x 80.0 'y 80.0 'hp 135.0 'max-hp 135.0 'flying? #t))
+  (define ally-tanks (for/list ([i (in-range 6)]) (hash 'tag (+ 133010 i) 'unit-type 'marauder 'x 79.0 'y (+ 78.0 i) 'hp 125.0 'max-hp 125.0 'flying? #f)))
+  (define e-tanks-2 (list (hash 'tag 133901 'unit-type 'siege-tank 'x 94.0 'y 80.0 'hp 175.0 'max-hp 175.0 'flying? #f)
+                          (hash 'tag 133902 'unit-type 'siege-tank-sieged 'x 95.0 'y 81.0 'hp 175.0 'max-hp 175.0 'flying? #f)))
+  (check-false (evaluate-viking-mode vk-f e-tanks-2 (cons vk-f ally-tanks) #:current-frame 15000)
+               "W58-P0-2C: >=2 enemy Siege Tanks within 18.0t MUST block morph-viking-assault")
+  (define e-bio-8sup (append (for/list ([i (in-range 4)]) (hash 'tag (+ 133910 i) 'unit-type 'marine 'x 92.0 'y (+ 78.0 i) 'hp 45.0 'max-hp 45.0 'flying? #f))
+                             (for/list ([i (in-range 2)]) (hash 'tag (+ 133920 i) 'unit-type 'marauder 'x 92.5 'y (+ 79.0 i) 'hp 125.0 'max-hp 125.0 'flying? #f))))
+  (check-false (evaluate-viking-mode vk-f e-bio-8sup (cons vk-f ally-tanks) #:current-frame 15020)
+               "W58-P0-2C: >=8.0 supply hostile ground Bio/AA within 18.0t MUST block morph-viking-assault")
+  (define e-lone-scv (list (hash 'tag 133999 'unit-type 'scv 'x 88.0 'y 80.0 'hp 45.0 'max-hp 45.0 'flying? #f)))
+  (define d-land-ok (evaluate-viking-mode vk-f e-lone-scv (cons vk-f ally-tanks) #:current-frame 15040))
+  (check-true (and d-land-ok (eq? (unit-mode-directive-ability d-land-ok) 'morph-viking-assault))
+              "W58-P0-2C negative control: Safe cleanup vs lone SCV with 0 Tanks & <8 Bio/AA supply still lands cleanly"))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

@@ -4372,13 +4372,24 @@
      (void))
 
      ;; C. Proactive High Templar Exact 2-Tag Archon Pair Merge (`ability 1766` invariant, grouped by owner squad)
-     ;; Merges <= 8.0t friendly High Templars whenever `psi-storm` is unresearched OR both have `< 50.0` energy
-     ;; (and no >= 50.0 energy enemy Feedback target sits within 9.0t), across staging/hold/defend/attack!
+     ;; Merges <= 8.0t friendly High Templars whenever `psi-storm` is unresearched OR both have `< 50.0` energy,
+     ;; OR (W58-P1-4A) when `>= 4` HTs are alive and `>= 2` HTs have `< 75.0` energy (keeping `>= 2` HTs for Storm)!
      (when (> rem-batches 0)
        (define has-psi-storm-c?
          (for/or ([up (in-list ally-upgrades)])
            (not (not (memv up '(psi-storm psistorm psi-storm-tech psistorm-tech psionic-storm 1126 52))))))
+       (define-values (total-ally-ht-cnt high-en-ht-cnt)
+         (for/fold ([tc 0] [hc 0]) ([i (in-range (spatial-grid-count ally-all-g))])
+           (define ae (vector-ref ally-all-v i))
+           (if (eq? (fp-entry-sym ae) 'high-templar)
+               (let ([eu (fp-entry-unit ae)])
+                 (values (+ tc 1)
+                         (if (and (hash? eu) (fl>= (to-fl (hash-ref eu 'energy 0.0) 0.0) 75.0)) (+ hc 1) hc))) ; physics: >=75.0e Storm-ready HT
+               (values tc hc))))
+       (define excess-ht-4? (>= total-ally-ht-cnt 4)) ; pro-data: >=4 live HTs unlocks <75e excess Archon merge
+       (define excess-keep-cnt (max 0 (- 2 high-en-ht-cnt))) ; pro-data: reserve >=2 HTs for Psi Storm
        (define ht-by-owner (make-hasheq))
+       (define excess-by-owner (make-hasheq))
        (for ([u (in-list onscreen-units)]
              #:when (and (not (hash-has-key? acted-tags (uh-tag u)))
                          (eq? (uh-sym u) 'high-templar)
@@ -4395,12 +4406,23 @@
                 (for/or ([ee (in-list local-enemy-entries)] #:when (not (fp-entry-bldg? ee)))
                   (and (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 9.0) ; physics: 9.0t local Feedback window
                        (fl>= (to-fl (hash-ref (fp-entry-unit ee) 'energy 0.0) 0.0) 50.0))))) ; physics: >= 50.0e enemy caster
-         (when (and (not close-combat-85t?)
-                    (not fb-target-9t?)
-                    (or (not has-psi-storm-c?)
-                        (fl< u-en 50.0))) ; physics: < 50.0 energy cannot Storm or Feedback
-           (define osid (resolved-batch-owner tid sid))
-           (hash-set! ht-by-owner osid (cons (vector tid ux uy u-en) (hash-ref ht-by-owner osid '())))))
+         (define osid (resolved-batch-owner tid sid))
+         (cond
+           [(and (not close-combat-85t?)
+                 (not fb-target-9t?)
+                 (or (not has-psi-storm-c?)
+                     (fl< u-en 50.0))) ; physics: < 50.0 energy cannot Storm or Feedback
+            (hash-set! ht-by-owner osid (cons (vector tid ux uy u-en) (hash-ref ht-by-owner osid '())))]
+           [(and excess-ht-4?
+                 has-psi-storm-c?
+                 (not fb-target-9t?)
+                 (fl< u-en 75.0)) ; physics: < 75.0 energy excess HT merges into Archon
+            (hash-set! excess-by-owner osid (cons (vector tid ux uy u-en) (hash-ref excess-by-owner osid '())))]))
+       (for ([(osid ex-recs) (in-hash excess-by-owner)])
+         (define sorted-ex (sort ex-recs (lambda (a b) (fl< (vector-ref a 3) (vector-ref b 3)))))
+         (define take-n (max 0 (- (length sorted-ex) excess-keep-cnt)))
+         (when (> take-n 0)
+           (hash-set! ht-by-owner osid (append (reverse (take sorted-ex take-n)) (hash-ref ht-by-owner osid '())))))
        (for ([(osid rev-recs) (in-hash ht-by-owner)]
              #:when (and (> rem-batches 0) (>= (length rev-recs) 2))) ; physics: exact 2-Templar Archon pair
          (let loop-pairs ([rem (reverse rev-recs)] [used-p (make-hasheqv)])
@@ -4415,10 +4437,13 @@
                 (define y1 (vector-ref r1 2))
                 (define en1 (vector-ref r1 3))
                 (define-values (best-r2 _bd)
-                  (for/fold ([br #f] [bd 14.001]) ; physics: <= 14.0t prompt EMP'd / spent (< 50e) Templar Archon merge radius
+                  (for/fold ([br #f] [bd 14.001]) ; physics: <= 14.0t prompt EMP'd / spent / excess Templar Archon merge radius
                             ([r2 (in-list (cdr rem))]
                              #:when (not (hash-has-key? used-p (vector-ref r2 0))))
-                    (define max-pair-d (if (and (fl< en1 50.0) (fl< (vector-ref r2 3) 50.0)) 14.001 8.001)) ; physics: <= 14.0t dry (< 50e) vs <= 8.0t pre-Storm
+                    (define max-pair-d
+                      (if (or (and (fl< en1 50.0) (fl< (vector-ref r2 3) 50.0))
+                              (and excess-ht-4? (fl< en1 75.0) (fl< (vector-ref r2 3) 75.0)))
+                          14.001 8.001)) ; physics: <= 14.0t dry/excess vs <= 8.0t pre-Storm
                     (define d (dist2d x1 y1 (vector-ref r2 1) (vector-ref r2 2)))
                     (if (and (fl< d max-pair-d) (fl< d bd)) (values r2 d) (values br bd))))
                 (cond

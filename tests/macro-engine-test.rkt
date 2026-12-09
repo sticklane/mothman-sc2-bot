@@ -8837,6 +8837,84 @@
                       (worker-expand-plan-worker-target plan-5b-norm-t)
                       (worker-expand-plan-worker-target plan-5b-maxout-t))))
 
+;; =============================================================================
+;; Wave 58 Lane 4 (`W58-P1-4D`): Post-Bailout `vc` Zerg Prompt 3rd Hatchery (`#5185277`)
+;; =============================================================================
+(printf "[W58-L4] Verifying Wave 58 Lane 4 Post-Bailout vc Zerg Prompt 3rd Hatchery...\n")
+(let ()
+  ;; (1a) Unbreached post-bailout `vc` Zerg at 3:45 (5040f) with 2 Hatcheries, 26 Drones,
+  ;;      Roach army parity vs 2-base Terran (mirroring #5185277) commits 3rd Hatchery promptly!
+  (define rdy-z2b (hasheq 'hatchery 2 'extractor 2 'spawning-pool 1 'roach-warren 1))
+  (define fp-z2b-calm
+    (build-frame-perception
+     5040
+     (append (for/list ([i (in-range 8)]) (mk-fp-unit (+ 5800 i) 'roach (+ 52.0 (* 0.5 i)) 34.0))
+             (list (mk-fp-unit 5820 'queen 34.0 32.0) (mk-fp-unit 5821 'queen 52.0 32.0)))
+     (list (mk-fp-unit 5830 'hatchery 32.0 32.0) (mk-fp-unit 5831 'hatchery 52.0 32.0))
+     (list (mk-fp-unit 5840 'marine 142.0 150.0))
+     (list (mk-fp-unit 5850 'orbital-command 160.0 160.0) (mk-fp-unit 5851 'command-center 142.0 150.0))
+     #:race 'Zerg #:minerals 320 #:vespene 80 #:supply-used 46 #:supply-cap 52))
+  (define owm-t2b
+    (mk-owm-summary #:frame 5040 #:enemy-race 'Terran #:confirmed-bases 2 #:happy-bases 2
+                    #:est-workers 30 #:believed-army-sup 14 #:believed-army-val 1050
+                    #:imminent-sup 4 #:prod-cnt 3
+                    #:known-units (hasheq 'marine 6) #:known-bldgs (hasheq 'barracks 2 'factory 1)))
+  (define bf-vc-bail
+    (bo-front-result #f 'cheese-fallback-followup #t #f '() 0 '() #f))
+  (define inp-z-bail-320
+    (mk-step-input #:frame 5040 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 320 #:gas 80 #:supply-used 46 #:supply-cap 52 #:larva-count 4
+                   #:mineral-harvesters 20 #:gas-harvesters 6
+                   #:ready-bldgs rdy-z2b #:total-bldgs rdy-z2b
+                   #:open-slots (hasheq 'larva 4 'worker 20 'townhall-any 2)
+                   #:units (hasheq 'drone 26 'queen 2 'roach 8 'overlord 5)
+                   #:perception fp-z2b-calm #:owm owm-t2b))
+  (define led-z-320 (make-resource-ledger inp-z-bail-320))
+  (define plan-z-320 (plan-worker-and-expand! (make-macro-engine-state) led-z-320 inp-z-bail-320 bf-vc-bail))
+  (check-true (and (>= (worker-expand-plan-target-bases plan-z-320) 3)
+                   (for/or ([r (in-list (ledger-committed-requests led-z-320))])
+                     (eq? (ledger-request-id r) 'hatchery)))
+              (format "w58-l4-1a: Unbreached post-bailout vc Zerg (26 Drones @ 3:45) commits 3rd Hatchery immediately (B*=~a)"
+                      (worker-expand-plan-target-bases plan-z-320)))
+
+  ;; (1b) Post-bailout `vc` Zerg at 4:05 (5488f >= 4:00) with 22 Drones & 160M escrows 3rd Hatchery at T0-survival!
+  (define inp-z-bail-160
+    (struct-copy macro-step-input inp-z-bail-320
+                 [frame 5488] [minerals 160] [mineral-harvesters 16]
+                 [unit-counts (hasheq 'drone 22 'queen 2 'roach 8 'overlord 5)]))
+  (define led-z-160 (make-resource-ledger inp-z-bail-160))
+  (define plan-z-160 (plan-worker-and-expand! (make-macro-engine-state) led-z-160 inp-z-bail-160 bf-vc-bail))
+  (check-true (and (>= (worker-expand-plan-target-bases plan-z-160) 3)
+                   (for/or ([rv (in-list (resource-ledger-reservations led-z-160))])
+                     (define rq (ledger-reservation-req rv))
+                     (and (eq? (ledger-request-id rq) 'hatchery)
+                          (eq? (ledger-request-tier rq) 'T0-survival))))
+              (format "w58-l4-1b: Post-bailout vc Zerg (>= 4:00, 160M) reserves 3rd Hatchery at T0-survival (B*=~a)"
+                      (worker-expand-plan-target-bases plan-z-160)))
+
+  ;; (1c) Converse acute-rush guard: actively breached 2-base Zerg (Reapers/Hellions inside Main) holds 3rd Hatchery!
+  (define fp-z2b-breached
+    (build-frame-perception
+     5488
+     (list (mk-fp-unit 5860 'drone 32.0 32.0) (mk-fp-unit 5861 'queen 34.0 32.0))
+     (list (mk-fp-unit 5862 'hatchery 32.0 32.0) (mk-fp-unit 5863 'hatchery 52.0 32.0))
+     (for/list ([i (in-range 6)]) (mk-fp-unit (+ 5870 i) 'reaper (+ 35.0 (* 0.5 i)) 33.0))
+     (list (mk-fp-unit 5880 'orbital-command 160.0 160.0))
+     #:race 'Zerg #:minerals 320 #:vespene 40 #:supply-used 34 #:supply-cap 44))
+  (define inp-z-breached
+    (mk-step-input #:frame 5488 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 320 #:gas 40 #:supply-used 34 #:supply-cap 44 #:larva-count 4
+                   #:mineral-harvesters 20 #:gas-harvesters 6
+                   #:ready-bldgs rdy-z2b #:total-bldgs rdy-z2b
+                   #:open-slots (hasheq 'larva 4 'worker 20 'townhall-any 2)
+                   #:units (hasheq 'drone 26 'queen 2 'zergling 4 'overlord 4)
+                   #:perception fp-z2b-breached #:owm owm-t2b))
+  (define led-z-br (make-resource-ledger inp-z-breached))
+  (define _plan-z-br (plan-worker-and-expand! (make-macro-engine-state) led-z-br inp-z-breached bf-vc-bail))
+  (check-false (for/or ([r (in-list (ledger-committed-requests led-z-br))])
+                 (eq? (ledger-request-id r) 'hatchery))
+               "w58-l4-1c: Actively breached 2-base Zerg under Main Reaper rush holds greedy 3rd Hatchery"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

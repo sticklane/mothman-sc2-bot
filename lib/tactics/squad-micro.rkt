@@ -37,6 +37,8 @@
  compute-convoy-anchor-paced-target
  viking-tempest-cannon-standoff-pt
  viking-air-kite-step-pt
+ tempest-kite-step-pt
+ tempest-outnumbered-standoff-pt
  undetected-burrowed-mines-near
  select-idle-staging-destructible-rock
  select-squad-focus-enemy
@@ -60,6 +62,17 @@
 (define VIKING-AIR-KITE-STANDOFF-TILES 8.5) ; physics: 8.5t air-kite standoff inside 9.0t Viking AA range, outside 6.0t BC/VR/Corruptor/Banshee
 (define VIKING-AIR-KITE-SHORTER-ENEMY-SYMS
   '(battlecruiser void-ray mutalisk corruptor phoenix banshee))
+(define TEMPEST-AIR-KITE-MIN-CD-FRAMES 6.0) ; physics: >= 6.0f remaining cooldown steps cooling Tempests back during 74f reload
+(define TEMPEST-AIR-KITE-STANDOFF-MIN-TILES 13.5) ; physics: 13.5..14.0t Tempest cooldown kite standoff outside 6.0t Stalker range
+(define TEMPEST-AIR-KITE-STANDOFF-MAX-TILES 14.0) ; physics: 14.0t Tempest Kinetic Overload air range
+(define TEMPEST-OUTNUMBERED-STANDOFF-TILES 16.0) ; physics: >= 15.5t rear muster standoff for outnumbered Tempests
+(define CLIFF-REAPER-RANGED-DEFENDER-SYMS
+  '(queen roach stalker marine hydralisk adept marauder cyclone))
+(define COMPLETED-CANNON-SMALL-DEFENDER-SYMS
+  '(marine zergling zealot))
+(define COMPLETED-CANNON-SIEGE-SUPPORT-SYMS
+  '(siege-tank siege-tank-sieged ravager immortal colossus disruptor tempest
+    brood-lord broodlord ultralisk archon thor thor-ap marauder))
 (define MELEE-MINE-CHARGE-GATED-SYMS
   '(zealot zergling baneling))
 (define MOBILE-DETECTOR-COVER-SYMS
@@ -164,7 +177,10 @@
 
 (define (uh-progress u)
   (if (hash? u)
-      (to-fl (or (hash-ref u 'build-progress #f) (hash-ref u 'progress 1.0)) 1.0)
+      (to-fl (or (hash-ref u 'build-progress #f)
+                 (hash-ref u 'build_progress #f)
+                 (hash-ref u 'progress 1.0))
+             1.0)
       1.0))
 
 (define (clamp-fl v lo hi)
@@ -1749,7 +1765,7 @@
                  (values ee sc)
                  (values best-entry best-score))])]))))]))
 
-(define (viking-tempest-cannon-standoff-pt fp vx vy target-te [squad-state #f])
+(define (viking-tempest-cannon-standoff-pt fp vx vy target-te [squad-state #f] #:unit-sym [unit-sym 'viking])
   (and (frame-perception? fp)
        (fp-entry? target-te)
        (memq (fp-entry-sym target-te) '(tempest battlecruiser carrier))
@@ -1757,6 +1773,7 @@
               [ty0 (fp-entry-y target-te)]
               [eg (frame-perception-enemy-all-grid fp)]
               [ag (frame-perception-ally-all-grid fp)]
+              [is-corruptor? (eq? unit-sym 'corruptor)]
               [cannons-85t
                (if (eq? (fp-entry-sym target-te) 'tempest)
                    (filter (lambda (ce)
@@ -1779,27 +1796,29 @@
                                  (when (> etag 0) (hash-set! seen-cap etag #t))
                                  (values (+ cc 1) (fl+ cs (flmax 4.0 (fp-entry-sup ee))))))))]) ; physics: >=4.0 capital-air supply quantum
            (define heavy-capital-air?
-             (or (>= cap-cnt 3) ; pro-data: >=3 enemy Tempests/BCs/Carriers requires cohesive Viking mass
-                 (fl>= cap-sup 16.0))) ; pro-data: >=16.0 enemy capital-air supply requires cohesive Viking mass
+             (or (>= cap-cnt 3) ; pro-data: >=3 enemy Tempests/BCs/Carriers requires cohesive Viking/Corruptor mass
+                 (fl>= cap-sup 16.0))) ; pro-data: >=16.0 enemy capital-air supply requires cohesive Viking/Corruptor mass
            (and (or cannons-4? heavy-capital-air?)
-                (let-values ([(ally-vbc-val ally-vbc-cnt near-thor-cnt near-gnd-aa-sup)
-                              (for/fold ([av 0.0] [ac 0] [tc 0] [gas 0.0])
+                (let-values ([(ally-vbc-val ally-vbc-cnt near-thor-cnt near-gnd-aa-sup near-zerg-aa-sup near-zerg-aa-val)
+                              (for/fold ([av 0.0] [ac 0] [tc 0] [gas 0.0] [zas 0.0] [zav 0.0])
                                         ([ae (in-list (fp-grid-query-radius ag vx vy 16.0))]) ; physics: 16.0t local air mass radius
                                 (define asym (fp-entry-sym ae))
                                 (define d-ae (dist2d vx vy (fp-entry-x ae) (fp-entry-y ae)))
-                                (define in-12? (fl<= d-ae 12.0)) ; physics: <=12.0t nearby Thor/Marine AA cover radius
+                                (define in-12? (fl<= d-ae 12.0)) ; physics: <=12.0t nearby ground AA cover radius
                                 (define next-tc (if (and in-12? (memq asym '(thor thor-ap))) (+ tc 1) tc))
                                 (define next-gas
                                   (if (and in-12? (memq asym '(marine thor thor-ap cyclone ghost)))
                                       (fl+ gas (flmax 1.0 (fp-entry-sup ae)))
                                       gas))
-                                (if (or (eq? asym 'battlecruiser)
+                                (define is-zaa? (and in-12? (memq asym '(hydralisk queen spore-crawler))))
+                                (define next-zas (if is-zaa? (fl+ zas (flmax 1.0 (fp-entry-sup ae))) zas))
+                                (define next-zav (if is-zaa? (fl+ zav (sim-unit-profile-value (lookup-sim-unit-profile asym))) zav))
+                                (if (or (memq asym '(battlecruiser corruptor))
                                         (and (fp-entry-air? ae) (memq asym '(viking viking-fighter))))
                                     (values (fl+ av (sim-unit-profile-value (lookup-sim-unit-profile asym)))
                                             (+ ac 1)
-                                            next-tc
-                                            next-gas)
-                                    (values av ac next-tc next-gas)))])
+                                            next-tc next-gas next-zas next-zav)
+                                    (values av ac next-tc next-gas next-zas next-zav)))])
                   (let* ([seen-e (make-hasheqv)]
                          [enemy-air-aa-val
                           (for/fold ([ev 0.0])
@@ -1818,13 +1837,17 @@
                                       ev))))]
                          [has-ground-aa-cover?
                           (or (>= near-thor-cnt 1) ; pro-data: >=1 nearby Thor (<=12t) anchors AA push
-                              (fl>= near-gnd-aa-sup 10.0))] ; pro-data: >=10.0 nearby Marine/Thor/Cyclone AA supply covers Vikings
+                              (fl>= near-gnd-aa-sup 10.0) ; pro-data: >=10.0 nearby Marine/Thor/Cyclone AA supply covers Vikings
+                              (and is-corruptor?
+                                   (fl>= near-zerg-aa-sup 16.0) ; pro-data: >=16.0 Hydra/Queen/Spore AA supply covers Corruptors
+                                   (fl>= (fl+ ally-vbc-val near-zerg-aa-val)
+                                         (fl* 0.85 (flmax 1.0 enemy-air-aa-val)))))] ; governor-param: >=0.85x combined Zerg AA parity unlocks commit
                          [critical-vbc-commit?
                           (if cannons-4?
-                              (or (fl>= ally-vbc-val (fl* 1.15 (flmax 1.0 enemy-air-aa-val))) ; governor-param: >=1.15x Viking/BC value commits
+                              (or (fl>= ally-vbc-val (fl* 1.15 (flmax 1.0 enemy-air-aa-val))) ; governor-param: >=1.15x Viking/BC/Corruptor value commits
                                   (and (eq? squad-state 'commit)
-                                       (>= ally-vbc-cnt 14))) ; pro-data: >=14 committed Vikings+BCs focus-fire Tempests over Cannons
-                              (or (>= ally-vbc-cnt 12) ; pro-data: >=12 Vikings cohesive volley mass vs heavy capital air
+                                       (>= ally-vbc-cnt 14))) ; pro-data: >=14 committed air AA focus-fire Tempests over Cannons
+                              (or (>= ally-vbc-cnt 12) ; pro-data: >=12 Vikings/Corruptors cohesive volley mass vs heavy capital air
                                   (fl>= ally-vbc-val (fl* 1.15 (flmax 1.0 enemy-air-aa-val))) ; governor-param: >=1.15x local capital-air parity
                                   has-ground-aa-cover?))])
                     (and (not critical-vbc-commit?)
@@ -1838,12 +1861,12 @@
                                 [dx (fl- vx tx0)] [dy (fl- vy ty0)]
                                 [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
                                 [ux0 (fl/ dx d)] [uy0 (fl/ dy d)])
-                           (if (and heavy-capital-air? (not cannons-4?))
-                               ;; W57-P0-1: General outnumbered Viking standoff >=16.5t outside 14.0t Tempest range!
+                           (if (or is-corruptor? (and heavy-capital-air? (not cannons-4?)))
+                               ;; W57-P0-1 & W58-P0-2A: General outnumbered Viking/Corruptor standoff >=16.5t outside 14.0t Tempest range!
                                (vector (clamp-playable (fl+ tx0 (fl* 16.5 ux0))) ; physics: 16.5t >= 16.0t safe staging outside 14.0t Tempest range
                                        (clamp-playable (fl+ ty0 (fl* 16.5 uy0)))
                                        #f
-                                       '())
+                                       near-cannons)
                                (let loop ([r 8.9]) ; physics: 8.9t <= 9.0t max Viking AA edge standoff
                                  (define sx (clamp-playable (fl+ tx0 (fl* r ux0))))
                                  (define sy (clamp-playable (fl+ ty0 (fl* r uy0))))
@@ -1886,6 +1909,106 @@
                              (fl+ d SHARED-KITE-STEP-TILES))]) ; physics: >=8.5t standoff & >=2.2t smooth step-back while chasing enemy air closes
          (cons (clamp-playable (fl+ ex0 (fl* r-kite ux)))
                (clamp-playable (fl+ ey0 (fl* r-kite uy)))))))
+
+;; W58-P0-2B: Tempest 14t cooldown kite step-back point (steps cooling Tempests back toward 13.5..14.0t
+;; from enemy Stalkers/Tempests/AA so they never drift into 6t Stalker range during 74f reload).
+(define (tempest-kite-step-pt tx ty enemy-entries)
+  (define near-aa
+    (for/fold ([best #f] [bd 999.0] #:result best) ([ee (in-list enemy-entries)])
+      (define es (fp-entry-sym ee))
+      (define ep (lookup-sim-unit-profile es))
+      (if (and (not (fp-entry-bldg? ee))
+               (or (eq? es 'tempest)
+                   (fl> (sim-unit-profile-air-range ep) 0.0)))
+          (let ([d0 (dist2d tx ty (fp-entry-x ee) (fp-entry-y ee))])
+            (if (and (fl<= d0 14.5) (fl< d0 bd)) ; physics: <=14.5t Tempest AA threat kite horizon
+                (values ee d0)
+                (values best bd)))
+          (values best bd))))
+  (and near-aa
+       (let* ([ex0 (fp-entry-x near-aa)]
+              [ey0 (fp-entry-y near-aa)]
+              [dx (fl- tx ex0)]
+              [dy (fl- ty ey0)]
+              [d (flmax 0.5 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+              [ux (fl/ dx d)]
+              [uy (fl/ dy d)]
+              [r-kite (flmin TEMPEST-AIR-KITE-STANDOFF-MAX-TILES
+                             (flmax TEMPEST-AIR-KITE-STANDOFF-MIN-TILES
+                                    (fl+ d SHARED-KITE-STEP-TILES)))]) ; physics: 13.5..14.0t Tempest cooldown standoff
+         (and (fl< d (fl- TEMPEST-AIR-KITE-STANDOFF-MAX-TILES 0.05)) ; physics: only step back when inside 13.95t
+              (cons (clamp-playable (fl+ ex0 (fl* r-kite ux)))
+                    (clamp-playable (fl+ ey0 (fl* r-kite uy))))))))
+
+;; W58-P0-2B: Outnumbered Tempest rear muster standoff (<0.85x parity vs >=3 enemy capital air or heavy Stalkers/AA)
+;; Holds at >=15.5t away from threat, biased toward nearby friendly Stalker / Shield Battery cover when available.
+(define (tempest-outnumbered-standoff-pt fp tx ty enemy-entries [squad-state #f])
+  (and (frame-perception? fp)
+       (pair? enemy-entries)
+       (let* ([eg (frame-perception-enemy-all-grid fp)]
+              [ag (frame-perception-ally-all-grid fp)])
+         (define-values (cap-cnt cap-sup stalk-cnt gnd-aa-sup enemy-aa-val near-e _near-d)
+           (for/fold ([cc 0] [cs 0.0] [sc 0] [gas 0.0] [ev 0.0] [ne #f] [nd 999.0])
+                     ([ee (in-list (fp-grid-query-radius eg tx ty 22.0))]) ; physics: 22.0t capital-air & Stalker threat scan
+             (define es (fp-entry-sym ee))
+             (define ep (lookup-sim-unit-profile es))
+             (define air-threat? (or (and (fp-entry-air? ee) (entry-is-armed-or-tactical-threat? ee))
+                                     (> (sim-unit-profile-air-hits ep) 0)))
+             (if (or (hash-ref MICRO-ENDGAME-NOISE-SYMS es #f) (not air-threat?))
+                 (values cc cs sc gas ev ne nd)
+                 (let ([d0 (dist2d tx ty (fp-entry-x ee) (fp-entry-y ee))]
+                       [cap? (memq es '(tempest battlecruiser carrier))]
+                       [stk? (eq? es 'stalker)])
+                   (values (if cap? (+ cc 1) cc)
+                           (if cap? (fl+ cs (flmax 4.0 (fp-entry-sup ee))) cs)
+                           (if stk? (+ sc 1) sc)
+                           (if (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)))
+                               (fl+ gas (flmax 1.0 (fp-entry-sup ee)))
+                               gas)
+                           (fl+ ev (sim-unit-profile-value ep))
+                           (if (fl< d0 nd) ee ne)
+                           (if (fl< d0 nd) d0 nd))))))
+         (define heavy-aa-threat?
+           (or (>= cap-cnt 3) ; pro-data: >=3 enemy capital air ships requires parity before Tempest commit
+               (fl>= cap-sup 16.0) ; pro-data: >=16.0 enemy capital-air supply
+               (>= stalk-cnt 6) ; pro-data: >=6 enemy Blink Stalkers hunt outnumbered Tempests
+               (fl>= gnd-aa-sup 12.0))) ; pro-data: >=12.0 enemy ground AA supply
+         (and heavy-aa-threat?
+              near-e
+              (let-values ([(ally-val cover-x cover-y cover-cnt)
+                            (for/fold ([av 0.0] [cx 0.0] [cy 0.0] [cn 0])
+                                      ([ae (in-list (fp-grid-query-radius ag tx ty 22.0))]) ; physics: 22.0t ally cover & parity scan
+                              (define as (fp-entry-sym ae))
+                              (define d-ae (dist2d tx ty (fp-entry-x ae) (fp-entry-y ae)))
+                              (define is-bat? (and (eq? as 'shield-battery)
+                                                   (fl>= (uh-progress (fp-entry-unit ae)) 0.999))) ; physics: completed Shield Battery
+                              (define next-av
+                                (cond
+                                  [(and is-bat? (fl<= d-ae 12.0)) (fl+ av 200.0)] ; governor-param: completed Shield Battery cover value
+                                  [(and (fl<= d-ae 16.0) (fp-entry-combat? ae) (not (fp-entry-bldg? ae)))
+                                   (fl+ av (sim-unit-profile-value (lookup-sim-unit-profile as)))]
+                                  [else av]))
+                              (define d-ce (dist2d (fp-entry-x ae) (fp-entry-y ae) (fp-entry-x near-e) (fp-entry-y near-e)))
+                              (if (and (or is-bat? (eq? as 'stalker))
+                                       (fl>= d-ce 15.5)) ; physics: >=15.5t safe Stalker/Battery cover behind Tempest range
+                                  (values next-av (fl+ cx (fp-entry-x ae)) (fl+ cy (fp-entry-y ae)) (+ cn 1))
+                                  (values next-av cx cy cn)))])
+                (and (fl< ally-val (fl* 0.85 (flmax 1.0 enemy-aa-val))) ; governor-param: <0.85x parity holds Tempests at rear muster
+                     (let* ([ex0 (fp-entry-x near-e)]
+                            [ey0 (fp-entry-y near-e)]
+                            [dx (fl- tx ex0)] [dy (fl- ty ey0)]
+                            [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                            [bx (clamp-playable (fl+ ex0 (fl* TEMPEST-OUTNUMBERED-STANDOFF-TILES (fl/ dx d))))]
+                            [by (clamp-playable (fl+ ey0 (fl* TEMPEST-OUTNUMBERED-STANDOFF-TILES (fl/ dy d))))])
+                       (if (> cover-cnt 0)
+                           (let* ([cn (exact->inexact cover-cnt)]
+                                  [mx (fl* 0.5 (fl+ bx (fl/ cover-x cn)))]
+                                  [my (fl* 0.5 (fl+ by (fl/ cover-y cn)))]
+                                  [dm (dist2d mx my ex0 ey0)])
+                             (if (fl>= dm 15.5) ; physics: preserve >=15.5t clearance from enemy threat
+                                 (cons (clamp-playable mx) (clamp-playable my))
+                                 (cons bx by)))
+                           (cons bx by)))))))))
 
 ;; W57-P1-4: Collect known/remembered enemy burrowed Widow Mines within scan-r (10.0t) of (ref-x, ref-y)
 ;; that are NOT covered by a live mobile detector (Observer/Overseer/Raven) within 10.5t.
@@ -4000,7 +4123,7 @@
          ;; Only peel air-only units into a separate batch when justified by >=4-unit cohorts, pure air-only squad, or separate air target
          (define merge-air-into-main?
            (or (null? enemy-entries)
-               (null? gnd-enemies)
+               (and (null? gnd-enemies) (pair? base-main-u))
                (and (pair? air-enemies)
                     (or (and (< (length air-only-cands) 4) ; pro-data: <4 air-only units merge with dual-domain AA focus
                              (ormap unit-can-hit-air? base-main-u))
@@ -4009,16 +4132,19 @@
                              (andmap unit-can-hit-air? base-main-u))))))
          (define peel-air-only?
            (and (not merge-air-into-main?)
-                (pair? gnd-enemies)
-                (or (null? base-main-u)
-                    (pair? air-enemies)
-                    (and (>= (length air-only-cands) 4) ; pro-data: >=4 air-only & >=4 ground units required for standoff peel
-                         (>= (length base-main-u) 4)))))
+                (pair? air-only-cands)
+                (or (and (null? base-main-u) (pair? air-enemies))
+                    (and (pair? gnd-enemies)
+                         (or (null? base-main-u)
+                             (pair? air-enemies)
+                             (and (>= (length air-only-cands) 4) ; pro-data: >=4 air-only & >=4 ground units required for standoff peel
+                                  (>= (length base-main-u) 4)))))))
          (define air-only-u (if peel-air-only? air-only-cands '()))
          (define main-u
            (cond
              [(null? enemy-entries) non-tank-u]
-             [(null? gnd-enemies) (filter unit-can-hit-air? non-tank-u)]
+             [(null? gnd-enemies)
+              (filter unit-can-hit-air? (if peel-air-only? base-main-u non-tank-u))]
              [merge-air-into-main? (append air-only-cands base-main-u)]
              [else base-main-u]))
 
@@ -4142,14 +4268,20 @@
            (define raw-air-fe (select-squad-focus-enemy air-only-u air-enemies scx scy #:nuke-points active-nuke-pts))
            (define any-viking-ao?
              (for/or ([au (in-list air-only-u)]) (eq? (uh-mode-sym au) 'viking)))
+           (define any-corruptor-ao?
+             (for/or ([au (in-list air-only-u)]) (eq? (uh-sym au) 'corruptor)))
+           (define ao-standoff-sym (if any-viking-ao? 'viking 'corruptor))
            (define raw-vk-st
-             (and any-viking-ao? raw-air-fe (viking-tempest-cannon-standoff-pt fp scx scy raw-air-fe st)))
+             (and (or any-viking-ao? any-corruptor-ao?)
+                  raw-air-fe
+                  (viking-tempest-cannon-standoff-pt fp scx scy raw-air-fe st #:unit-sym ao-standoff-sym)))
            (define edge-tempest-fe
              (and raw-vk-st
+                  any-viking-ao?
                   (not (vector-ref raw-vk-st 2))
                   (for/or ([te2 (in-list air-enemies)])
                     (and (eq? (fp-entry-sym te2) 'tempest)
-                         (let ([st2 (viking-tempest-cannon-standoff-pt fp scx scy te2 st)])
+                         (let ([st2 (viking-tempest-cannon-standoff-pt fp scx scy te2 st #:unit-sym 'viking)])
                            (and (or (not st2) (vector-ref st2 2)) te2))))))
            (define air-fe (or edge-tempest-fe raw-air-fe))
            (define deep-cannon-hold-st
@@ -4225,9 +4357,49 @@
                                (fl- scx (fl* 3.0 fux)) ; physics: 3.0t air-only rear standoff
                                (fl- scy (fl* 3.0 fuy)))]))
 
-         ;; 1b. W56-P1-4: Tempest Artillery Focus-Fire (range 14t air / 10t ground) on high-value siege/capital/armored targets
+         ;; 1b. W56-P1-4 & W58-P0-2B: Tempest Outnumbered Standoff, 14t Cooldown Kite & High-Value Artillery Focus-Fire
          (define raw-tempest-u (filter (lambda (u) (eq? (uh-sym u) 'tempest)) main-u))
          (define non-tempest-main-u (filter (lambda (u) (not (eq? (uh-sym u) 'tempest))) main-u))
+         (define tp-outnum-st-pt
+           (and (> rem 0)
+                (pair? raw-tempest-u)
+                (or (null? non-tempest-main-u)
+                    (and (>= (length raw-tempest-u) (if (>= total-combat-cnt 8) 4 2)) ; pro-data: FP-8 cohort floor
+                         (>= (length non-tempest-main-u) 2)))
+                (tempest-outnumbered-standoff-pt fp scx scy enemy-entries st)))
+         (cond
+           [tp-outnum-st-pt
+            (try-emit-point! 'batch-move 'move (map uh-tag raw-tempest-u)
+                             (car tp-outnum-st-pt) (cdr tp-outnum-st-pt))
+            (set! raw-tempest-u '())
+            (set! main-u non-tempest-main-u)]
+           [(and (> rem 0) (pair? raw-tempest-u))
+            (define-values (tp-cool tp-rdy tp-kpts)
+              (for/fold ([cool '()] [rdy '()] [kpts '()]) ([tu (in-list raw-tempest-u)])
+                (define-values (tx0 ty0) (uh-xy tu scx scy))
+                (define kpt
+                  (and (fl>= (uh-weapon-cooldown-frames tu) TEMPEST-AIR-KITE-MIN-CD-FRAMES)
+                       (tempest-kite-step-pt tx0 ty0 enemy-entries)))
+                (if kpt
+                    (values (cons tu cool) rdy (cons kpt kpts))
+                    (values cool (cons tu rdy) kpts))))
+            (define tp-kite-min (if (>= total-combat-cnt 8) 4 2)) ; pro-data: >=4 FP-8 cohort when live-combat >= 8
+            (define tp-split-kite?
+              (and (pair? tp-cool)
+                   (null? non-tempest-main-u)
+                   (or (null? tp-rdy)
+                       (< (length raw-tempest-u) 4)
+                       (and (>= (length tp-cool) tp-kite-min)
+                            (>= (length tp-rdy) tp-kite-min)))))
+            (when tp-split-kite?
+              (define kn (exact->inexact (max 1 (length tp-kpts))))
+              (define-values (ksx ksy)
+                (for/fold ([sx 0.0] [sy 0.0]) ([kp (in-list tp-kpts)])
+                  (values (fl+ sx (car kp)) (fl+ sy (cdr kp)))))
+              (try-emit-point! 'batch-move 'move (map uh-tag tp-cool)
+                               (clamp-playable (fl/ ksx kn)) (clamp-playable (fl/ ksy kn)))
+              (set! raw-tempest-u tp-rdy)
+              (set! main-u (append non-tempest-main-u tp-rdy)))])
          (define tempest-hv-in-rng
            (if (null? raw-tempest-u)
                '()
@@ -4624,6 +4796,8 @@
                     4)))) ; pro-data: >=4 enemy hunters within 14.5t forces capital-artillery rear kite
        (define viking-cannon-standoff-ht (make-hasheqv))
        (define viking-air-kite-ht (make-hasheqv))
+       (define tempest-standoff-ht (make-hasheqv))
+       (define tempest-kite-ht (make-hasheqv))
        (define ht-rear-leash-ht (make-hasheqv))
        (define-values (fg-buf-x fg-buf-y has-fg-buf?)
          (let ()
@@ -4759,9 +4933,11 @@
                          [else (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))]))
                      (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
                      (if (and (fl< d best-d)
-                              (not (and (eq? (uh-mode-sym u) 'viking)
+                              (not (and (or (eq? (uh-mode-sym u) 'viking)
+                                            (eq? sym 'corruptor))
                                         (memq esym '(tempest battlecruiser carrier))
-                                        (viking-tempest-cannon-standoff-pt fp ux uy ee st)))
+                                        (viking-tempest-cannon-standoff-pt fp ux uy ee st
+                                                                           #:unit-sym (if (eq? sym 'corruptor) 'corruptor 'viking))))
                               (or (fl> e-rng-vs-u (fl+ rng 0.5)) ; physics: enemy siege/capital outranges unit
                                   (and (can-unit-attack-entry? u ee ux uy)
                                        (fl> e-max-rng (fl+ rng 0.5))))) ; physics: anti-artillery unit diving long-range siege/capital
@@ -4782,13 +4958,16 @@
                    (set! ready-non-casters (cons u ready-non-casters)))]
               [else
                (define vk-cannon-pullback?
-                 (and (eq? (uh-mode-sym u) 'viking)
+                 (and (or (eq? (uh-mode-sym u) 'viking)
+                          (eq? sym 'corruptor))
                       (let ([te (for/fold ([bt #f] [bd 999.0] #:result bt)
                                           ([ee (in-list enemy-entries)]
                                            #:when (memq (fp-entry-sym ee) '(tempest battlecruiser carrier)))
                                   (define d0 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
                                   (if (fl< d0 bd) (values ee d0) (values bt bd)))])
-                        (define vk-st (and te (viking-tempest-cannon-standoff-pt fp ux uy te st)))
+                        (define vk-st (and te (viking-tempest-cannon-standoff-pt
+                                               fp ux uy te st
+                                               #:unit-sym (if (eq? sym 'corruptor) 'corruptor 'viking))))
                         (and vk-st
                              (begin
                                (hash-set! viking-cannon-standoff-ht (uh-tag u) vk-st)
@@ -4807,9 +4986,27 @@
                              (begin
                                (hash-set! viking-air-kite-ht (uh-tag u) kpt)
                                #t)))))
+               (define tp-standoff-pullback?
+                 (and (eq? sym 'tempest)
+                      (let ([spt (tempest-outnumbered-standoff-pt fp ux uy enemy-entries st)])
+                        (and spt
+                             (begin
+                               (hash-set! tempest-standoff-ht (uh-tag u) spt)
+                               #t)))))
+               (define tp-kite-pullback?
+                 (and (not tp-standoff-pullback?)
+                      (eq? sym 'tempest)
+                      (fl>= cd TEMPEST-AIR-KITE-MIN-CD-FRAMES)
+                      (let ([kpt (tempest-kite-step-pt ux uy enemy-entries)])
+                        (and kpt
+                             (begin
+                               (hash-set! tempest-kite-ht (uh-tag u) kpt)
+                               #t)))))
                (define backline-rear-leash-needed?
                  (or vk-cannon-pullback?
                      vk-air-kite-pullback?
+                     tp-standoff-pullback?
+                     tp-kite-pullback?
                      (hunted-cooling-cap-art? u)
                      (and (memq sym BACKLINE-REAR-LEASH-SYMS)
                           (pair? enemy-entries)
@@ -4864,6 +5061,8 @@
                (if (and (not (eq? sym 'siege-tank-sieged))
                         (or vk-cannon-pullback?
                             vk-air-kite-pullback?
+                            tp-standoff-pullback?
+                            tp-kite-pullback?
                             (and (fl> rng 1.5)
                                  (fl> cd unit-ready-cd-thresh)
                                  kite-worthy-threat?
@@ -4918,14 +5117,19 @@
               (for/or ([ru (in-list eff-ready)])
                 (and (not (uh-flying? ru))
                      (fl< (unit-max-range ru) 7.5)))) ; physics: <7.5t ground shooter (e.g. 5t Marine)
-            (define vk-air-kite-cnt (hash-count viking-air-kite-ht))
+            (define vk-air-kite-cnt
+              (+ (hash-count viking-air-kite-ht)
+                 (hash-count tempest-kite-ht)
+                 (hash-count tempest-standoff-ht)))
             (define-values (sep-fly-kiters mergeable-cooling)
               (partition (lambda (cu)
                            (or (memq (uh-sym cu) BACKLINE-REAR-LEASH-SYMS)
                                (hunted-cooling-cap-art? cu)
                                (hash-has-key? viking-cannon-standoff-ht (uh-tag cu))
-                               (and (hash-has-key? viking-air-kite-ht (uh-tag cu))
-                                    (or (< rem-nc 4) (>= vk-air-kite-cnt 4))) ; pro-data: >=4 cooling Vikings kite as cohesive FP-8 cohort
+                               (hash-has-key? tempest-standoff-ht (uh-tag cu))
+                               (and (or (hash-has-key? viking-air-kite-ht (uh-tag cu))
+                                        (hash-has-key? tempest-kite-ht (uh-tag cu)))
+                                    (or (< rem-nc 4) (>= vk-air-kite-cnt 4))) ; pro-data: >=4 cooling Vikings/Tempests kite as cohesive FP-8 cohort
                                (and has-short-ground-ready?
                                     (uh-flying? cu)
                                     (or (fl>= (unit-max-range cu) 8.5) ; physics: >=8.5t long-range flyer kiter
@@ -4961,7 +5165,9 @@
          (let* ([has-hunted-or-cannon-kite?
                  (for/or ([cu (in-list cooling-units)])
                    (or (hunted-cooling-cap-art? cu)
-                       (hash-has-key? viking-cannon-standoff-ht (uh-tag cu))))]
+                       (hash-has-key? viking-cannon-standoff-ht (uh-tag cu))
+                       (hash-has-key? tempest-standoff-ht (uh-tag cu))
+                       (hash-has-key? tempest-kite-ht (uh-tag cu))))]
                 [has-backline-leash?
                  (or has-hunted-or-cannon-kite?
                      (for/or ([cu (in-list cooling-units)])
@@ -5059,6 +5265,8 @@
               (for/and ([u (in-list final-cooling-units)])
                 (or (hash-has-key? viking-cannon-standoff-ht (uh-tag u))
                     (hash-has-key? viking-air-kite-ht (uh-tag u))
+                    (hash-has-key? tempest-standoff-ht (uh-tag u))
+                    (hash-has-key? tempest-kite-ht (uh-tag u))
                     (hash-has-key? ht-rear-leash-ht (uh-tag u))
                     (unit-fragile-caster-leash? u))))
             (define-values (ccx ccy lsx lsy lcnt)
@@ -5067,11 +5275,15 @@
                 (define-values (ux uy) (uh-xy u scx scy))
                 (define vk-st0 (hash-ref viking-cannon-standoff-ht (uh-tag u) #f))
                 (define vk-ak0 (hash-ref viking-air-kite-ht (uh-tag u) #f))
+                (define tp-st0 (hash-ref tempest-standoff-ht (uh-tag u) #f))
+                (define tp-ak0 (hash-ref tempest-kite-ht (uh-tag u) #f))
                 (define ht-l0 (hash-ref ht-rear-leash-ht (uh-tag u) #f))
                 (define-values (lx0 ly0)
                   (cond
                     [vk-st0 (values (vector-ref vk-st0 0) (vector-ref vk-st0 1))]
                     [vk-ak0 (values (car vk-ak0) (cdr vk-ak0))]
+                    [tp-st0 (values (car tp-st0) (cdr tp-st0))]
+                    [tp-ak0 (values (car tp-ak0) (cdr tp-ak0))]
                     [ht-l0  (values (car ht-l0) (cdr ht-l0))]
                     [else
                      (compute-caster-rear-leash-pt eff-pos-ctx u
@@ -5262,37 +5474,78 @@
                (try-emit-point! 'batch-move 'move (map uh-tag (reverse pull-qs))
                                 (fl/ ptx-s pfn) (fl/ pty-s pfn)))
              (append (reverse keep-qs) non-qs-us))))
-     (define rem-units
+     (define raw-rem-after-reaper
        (if (not cliff-reaper-hold-pt)
            raw-rem-after-spore
-           (let-values ([(melee-hold ranged-keep)
+           (let-values ([(melee-hold raw-non-melee)
                          (partition (lambda (u)
                                       (memq (uh-sym u) '(zergling zealot baneling ultralisk dark-templar broodling)))
                                     raw-rem-after-spore)])
+             ;; W58-P0-1C (#5185197): Never pull ranged defenders (Queen/Roach/Stalker/Marine/Hydra/Adept/Marauder/Cyclone)
+             ;; into cliff-reaper hold-pool batch-move; ranged defenders always shoot Reapers!
+             (define-values (ranged-def-keep other-keep)
+               (partition (lambda (u) (memq (uh-sym u) CLIFF-REAPER-RANGED-DEFENDER-SYMS)) raw-non-melee))
              (define local-threat-val
                (for/fold ([sv 0.0]) ([ee (in-list real-enemy-entries)])
                  (if (or (fp-entry-bldg? ee)
                          (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed)))
                      sv
                      (fl+ sv (flmax 25.0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))))))
-             (define ranged-val
-               (for/fold ([rv 0.0]) ([u (in-list ranged-keep)])
+             (define other-val
+               (for/fold ([rv 0.0]) ([u (in-list other-keep)])
                  (fl+ rv (sim-unit-profile-value (lookup-sim-unit-profile (uh-sym u))))))
-             (define ranged-in-range-now?
-               (for/or ([u (in-list ranged-keep)])
-                 (define rng (unit-max-range u))
-                 (define-values (ux uy) (uh-xy u scx scy))
-                 (for/or ([ee (in-list real-enemy-entries)] #:when (not (fp-entry-bldg? ee)))
-                   (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) (fl+ rng 0.5))))) ; physics: enemy already within weapon range
-             (define ranged-can-poke-alone?
-               (or ranged-in-range-now?
-                   (fl>= ranged-val (fl* 0.55 (flmax 1.0 local-threat-val))))) ; governor-param: >=0.55x ranged pack engages cliff raiders while holding lone 1-2 trickle
+             (define other-can-poke-alone?
+               (fl>= other-val (fl* 0.55 (flmax 1.0 local-threat-val)))) ; governor-param: >=0.55x non-ranged backup engages
              (define hold-pool
-               (if ranged-can-poke-alone? melee-hold (append melee-hold ranged-keep)))
+               (if other-can-poke-alone? melee-hold (append melee-hold other-keep)))
              (when (and (> rem 0) (pair? hold-pool))
                (try-emit-point! 'batch-move 'move (map uh-tag hold-pool)
                                 (car cliff-reaper-hold-pt) (cdr cliff-reaper-hold-pt)))
-             (if ranged-can-poke-alone? ranged-keep '()))))
+             (append ranged-def-keep (if other-can-poke-alone? other-keep '())))))
+     ;; W58-P0-1C (#5187316): Keep small unarmored ground defenders (<=5 Marines/Zerglings/Zealots without
+     ;; Tank/Ravager/Immortal siege support) outside completed (build_progress >= 1.0) enemy Photon Cannon 7.5t range!
+     (define rem-units
+       (let* ([eg-can (frame-perception-enemy-all-grid fp)]
+              [ag-can (frame-perception-ally-all-grid fp)]
+              [done-cannons
+               (filter (lambda (ce)
+                         (and (eq? (fp-entry-sym ce) 'photon-cannon)
+                              (fl>= (uh-progress (fp-entry-unit ce)) 0.999))) ; physics: completed Photon Cannon (build_progress >= 1.0)
+                       (fp-grid-query-radius eg-can scx scy 15.0))] ; physics: 15.0t completed Cannon scan horizon
+              [has-siege-sup?
+               (for/or ([ae (in-list (fp-grid-query-radius ag-can scx scy 16.0))]) ; physics: 16.0t allied siege support scan
+                 (memq (fp-entry-sym ae) COMPLETED-CANNON-SIEGE-SUPPORT-SYMS))]
+              [small-unarm?
+               (and (pair? done-cannons)
+                    (not has-siege-sup?)
+                    (pair? raw-rem-after-reaper)
+                    (<= (length raw-rem-after-reaper) 5) ; pro-data: <=5 small unarmored ground defenders feed 1-by-1 into Cannon
+                    (for/and ([u (in-list raw-rem-after-reaper)])
+                      (memq (uh-sym u) COMPLETED-CANNON-SMALL-DEFENDER-SYMS)))])
+         (if (not small-unarm?)
+             raw-rem-after-reaper
+             (let* ([in-75t?
+                     (for/or ([u (in-list raw-rem-after-reaper)])
+                       (define-values (ux uy) (uh-xy u scx scy))
+                       (for/or ([ce (in-list done-cannons)])
+                         (fl<= (dist2d ux uy (fp-entry-x ce) (fp-entry-y ce)) 7.5)))] ; physics: <=7.5t completed Photon Cannon danger zone
+                    [only-cannon-guarded-es?
+                     (and (pair? enemy-entries)
+                          (for/and ([ee (in-list enemy-entries)])
+                            (for/or ([ce (in-list done-cannons)])
+                              (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) (fp-entry-x ce) (fp-entry-y ce)) 7.5))))]) ; physics: all enemies under 7.5t Cannon umbrella
+               (if (or in-75t? only-cannon-guarded-es?)
+                   (let* ([nce (argmin (lambda (ce) (dist2d scx scy (fp-entry-x ce) (fp-entry-y ce))) done-cannons)]
+                          [cx0 (fp-entry-x nce)] [cy0 (fp-entry-y nce)]
+                          [dx (fl- (if (fl> (dist2d scx scy cx0 cy0) 0.5) scx home-x) cx0)]
+                          [dy (fl- (if (fl> (dist2d scx scy cx0 cy0) 0.5) scy home-y) cy0)]
+                          [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                          [sx (clamp-playable (fl+ cx0 (fl* 8.5 (fl/ dx d))))] ; physics: 8.5t safe standoff outside 7.0t Cannon range
+                          [sy (clamp-playable (fl+ cy0 (fl* 8.5 (fl/ dy d))))])
+                     (when (> rem 0)
+                       (try-emit-point! 'batch-move 'move (map uh-tag raw-rem-after-reaper) sx sy))
+                     '())
+                   raw-rem-after-reaper)))))
 
      ;; Idle Staging Destructible Rock Clearing (main-army stage/defend, 0 enemies in 20t, >=4 ground combat units)
      (when (and (> rem 0)

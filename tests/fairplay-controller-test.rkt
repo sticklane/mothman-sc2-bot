@@ -4948,8 +4948,8 @@
                                 'x (if (< i 5) 26.5 (+ 33.5 (* 0.35 (- i 5))))
                                 'y (if (< i 5) (+ 29.5 (* 1.0 i)) 33.0)
                                 'z 12.0 'hp 40.0 'max-hp 40.0))
-            'enemy-units (for/list ([i (in-range 13)])
-                           (hash 'id (+ 88201 i) 'type 'probe 'x (+ 35.5 (* 0.25 i)) 'y 33.5 'z 12.0
+            'enemy-units (for/list ([i (in-range 15)])
+                           (hash 'id (+ 88201 i) 'type 'probe 'x (+ 35.5 (* 0.20 i)) 'y 33.5 'z 12.0
                                  'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
     (define step-pairs '())
     (define kite-move-batches 0)
@@ -4998,8 +4998,8 @@
                                         'z 12.0 'hp 40.0 'max-hp 40.0))
                                 (for/list ([i (in-range n-lings)])
                                   (hash 'id (+ 89101 i) 'type 'zergling 'x 34.0 'y 31.5 'z 12.0 'hp 35.0 'max-hp 35.0)))
-            'enemy-units (for/list ([i (in-range 13)])
-                           (hash 'id (+ 89201 i) 'type 'probe 'x (+ 35.5 (* 0.25 i)) 'y 33.5 'z 12.0
+            'enemy-units (for/list ([i (in-range 15)])
+                           (hash 'id (+ 89201 i) 'type 'probe 'x (+ 35.5 (* 0.20 i)) 'y 33.5 'z 12.0
                                  'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
     ;; (a) Pre-Pool with NO SpawningPool yet (zerg-has-pool? = #f): MUST kite immediately with 4+ MOVE (16) and >=5 miners!
     (define no-pool-kites 0)
@@ -5205,9 +5205,9 @@
                                   (hash 'id 93999 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 450.0 'max-hp 900.0 'build-progress 0.45))
             'ally-units (for/list ([t (in-list (take drone-tags n-drones))] [i (in-naturals)])
                           (hash 'id t 'type 'drone 'x (+ 33.5 (* 0.25 i)) 'y 32.5 'z 12.0 'hp 40.0 'max-hp 40.0))
-            'enemy-units (for/list ([i (in-range 12)])
+            'enemy-units (for/list ([i (in-range 15)])
                            (hash 'id (+ 94201 i) 'type 'probe
-                                 'x (if (and probes-in-min? (< i 6)) (+ 25.5 (* 0.3 i)) (+ 35.5 (* 0.25 i)))
+                                 'x (if (and probes-in-min? (< i 6)) (+ 25.5 (* 0.3 i)) (+ 35.5 (* 0.20 i)))
                                  'y (if (and probes-in-min? (< i 6)) (+ 30.0 (* 0.8 i)) 33.5)
                                  'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
     ;; (a) Pool started + 110M (>=100M) -> zerg-min-keep-target=0 (all 14 Drones kite) + wide 8.5..12.0t open-side loop
@@ -8278,7 +8278,253 @@
                    'enemy-buildings '()
                    'mineral-patches mps-57s))))
     (check-false (hash-ref (rt-endgame-sweep-state rt-sw57-neg) 'sweep-active? #f)
-                 "W57-P1-5: >=12.0 visible enemy combat supply (14 Marines) must NOT falsely activate overwhelming sweep"))))
+                 "W57-P1-5: >=12.0 visible enemy combat supply (14 Marines) must NOT falsely activate overwhelming sweep"))
+
+  ;; ===========================================================================
+  ;; Wave 58 Phase 2 Lane 1:
+  ;;   W58-P0-1A (Pre-Pool >=4-Waypoint >=5t Ring + Equal/Ahead Surround-Attack),
+  ;;   W58-P0-1B (Proxy Pylon/Warping Cannon Strict Worker-Pull Priority),
+  ;;   W58-P0-1D (Never Full-Evac 1-Base Sole Mineral Line),
+  ;;   W58-P1-4B (Per-Hatchery 650f Single-Queen Zerg Inject Dedup Latch)
+  ;; ===========================================================================
+  (test-case "W58-P0-1A: Equal/ahead pre-Pool Drones (15 vs 12 Probes) or <4 open ring waypoints surround-attack (>20 HP) & pull injured (<20 HP) with 0 FP-4/FP-8"
+    (define mps-58a
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 98101 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+    (define (mk-58a-obs f n-healthy n-inj grids)
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+            'minerals 140 'gas 0 'supply-used (+ n-healthy n-inj) 'supply-cap 22
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+            'map-grids grids 'mineral-patches mps-58a
+            'ally-buildings (list (hash 'id 98100 'type 'hatchery 'x 32.0 'y 32.0 'z 12.0 'hp 1450.0 'max-hp 1500.0 'build-progress 1.0)
+                                  (hash 'id 98099 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 450.0 'max-hp 900.0 'build-progress 0.35))
+            'ally-units (append
+                         (for/list ([i (in-range n-healthy)])
+                           (hash 'id (+ 98120 i) 'type 'drone 'x (+ 33.5 (* 0.25 i)) 'y 32.5 'z 12.0 'hp 40.0 'max-hp 40.0))
+                         (for/list ([i (in-range n-inj)])
+                           (hash 'id (+ 98150 i) 'type 'drone 'x (+ 34.0 (* 0.3 i)) 'y 33.2 'z 12.0 'hp 15.0 'max-hp 40.0)))
+            'enemy-units (for/list ([i (in-range 12)])
+                           (hash 'id (+ 98200 i) 'type 'probe 'x (+ 35.5 (* 0.25 i)) 'y 33.5 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
+    ;; (a) 15 Drones (13 healthy >20 HP + 2 injured <20 HP) vs 12 Probes: must surround-attack with healthy & pull injured via MOVE (16)!
+    (define rt-58a1 (make-live-bot-runtime #:race 'Zerg))
+    (define healthy-set-58a (for/seteqv ([i (in-range 13)]) (+ 98120 i)))
+    (define inj-set-58a (for/seteqv ([i (in-range 2)]) (+ 98150 i)))
+    (define healthy-atk-batches 0)
+    (define inj-move-batches 0)
+    (define pairs-58a '())
+    (for ([f (in-range 960 1020 4)])
+      (define r (step-live-bot-runtime! rt-58a1 (mk-58a-obs f 13 2 #f)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-58a (cons (cons f fp-r) pairs-58a))
+      (define leased (hash-ref (hash-ref r 'telemetry) 'leased-def-worker-tags))
+      (check-true (>= (length leased) 12) "W58-P0-1A: Equal/ahead healthy Drones must lease for surround-attack")
+      (for ([it (in-set inj-set-58a)])
+        (check-false (and (memv it leased) #t) "W58-P0-1A: Injured <20 HP Drones must NOT be leased into surround-attack"))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define hs (filter (lambda (t) (set-member? healthy-set-58a t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (define is (filter (lambda (t) (set-member? inj-set-58a t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 23) (>= (length hs) 4))
+          (set! healthy-atk-batches (add1 healthy-atk-batches)))
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 16) (pair? is) (null? hs))
+          (set! inj-move-batches (add1 inj-move-batches)))))
+    (check-true (>= healthy-atk-batches 1) "W58-P0-1A: Healthy >20 HP Drones (>= rushers) must emit batched ATTACK (23) surround")
+    (check-true (>= inj-move-batches 1) "W58-P0-1A: Injured <20 HP Drones must emit MOVE (16) pullback")
+    (define aud-58a
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse pairs-58a) #:initial-cam-xy '(32.0 . 32.0))
+       1030 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags (set-union healthy-set-58a inj-set-58a) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-58a 'metrics) 'drill_stack_violations) 0 "W58-P0-1A: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-58a 'metrics) 'offscreen_viewport_violations) 0 "W58-P0-1A: 0 FP-8 off-screen")
+    ;; (b) Strictly outnumbered (10 Drones vs 12 Probes) on constrained 2-point map (<4 open ring waypoints): NEVER 2-point ping-pong!
+    (define rt-58a2 (make-live-bot-runtime #:race 'Zerg))
+    (define tight-2pt-grids
+      (hash 'width 200 'height 200 'placement-pred (lambda (_x _y) #t)
+            'pathing-pred (lambda (x y) (and (<= x 43.0) (>= y 29.0) (<= y 35.0)))))
+    (define tight-atk-cnt 0)
+    (define tight-move-cnt 0)
+    (for ([f (in-range 960 1012 4)])
+      (define r (step-live-bot-runtime! rt-58a2 (mk-58a-obs f 10 0 tight-2pt-grids)))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (ormap (lambda (t) (and (>= t 98120) (< t 98130))) (fairplay-unit-cmd-unit-tags cmd))
+          (when (= (fairplay-unit-cmd-ability-id cmd) 23) (set! tight-atk-cnt (add1 tight-atk-cnt)))
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16) (set! tight-move-cnt (add1 tight-move-cnt))))))
+    (check-true (>= tight-atk-cnt 1) "W58-P0-1A: <4 open ring waypoints must fall back to batched surround ATTACK (23)")
+    (check-equal? tight-move-cnt 0 "W58-P0-1A: <4 open ring waypoints must emit ZERO 2-point ping-pong MOVE (16) commands"))
+
+  (test-case "W58-P0-1B: Proxy Pylon/Cannon rush worker-pull strictly prioritizes warping Cannon (4) -> proxy Pylon (4) -> Probe (1) and never pulls into completed Cannon (7.5t)"
+    (define mps-58b
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 98301 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+    (define scv-tags-58b (for/list ([i (in-range 14)]) (+ 98320 i)))
+    (define scv-set-58b (list->seteqv scv-tags-58b))
+    (define (mk-58b-obs f ebldgs eunits)
+      (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+            'minerals 120 'gas 0 'supply-used 14 'supply-cap 23
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'mineral-patches mps-58b
+            'ally-buildings (list (hash 'id 98300 'type 'command-center 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+            'ally-units (for/list ([t (in-list scv-tags-58b)] [i (in-naturals)])
+                          (hash 'id t 'type 'scv 'x (+ 28.0 (* 0.3 i)) 'y (+ 30.0 (* 0.25 i)) 'hp 45 'max-hp 45 'order-ability-id 3666))
+            'enemy-buildings ebldgs 'enemy-units eunits))
+    ;; (a) Proxy Pylon (13t from CC) + Probe at 1:23 (f=1864): NOT lone-harass; pulls 4 SCVs on Pylon + 1 SCV on Probe!
+    (define rt-58b1 (make-live-bot-runtime #:race 'Terran))
+    (define proxy-pylon-58b (hash 'id 98381 'type 'pylon 'x 44.0 'y 36.0 'hp 100 'max-hp 200 'shield 100 'max-shield 200 'build-progress 0.40))
+    (define proxy-probe-58b (hash 'id 98382 'type 'probe 'x 45.0 'y 36.5 'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 0))
+    (define pylon-atk-n 0)
+    (for ([f '(1864 1868 1872 1876 1880)])
+      (define r (step-live-bot-runtime! rt-58b1 (mk-58b-obs f (list proxy-pylon-58b) (list proxy-probe-58b))))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 23) (= (fairplay-unit-cmd-target-unit-tag c) 98381))
+          (set! pylon-atk-n (max pylon-atk-n (length (fairplay-unit-cmd-unit-tags c)))))))
+    (check-true (>= pylon-atk-n 3) (format "W58-P0-1B: In-base proxy Pylon must pull 3..4 SCVs onto Pylon (got ~a)" pylon-atk-n))
+    ;; (b) Warping Photon Cannon (bp=0.25) + Proxy Pylon + Probe at 1:48 (f=2436): P1 Cannon (4) -> P2 Pylon (4) -> P3 Probe (1)!
+    (define rt-58b2 (make-live-bot-runtime #:race 'Terran))
+    (define warp-cannon-58b (hash 'id 98383 'type 'photon-cannon 'x 42.5 'y 35.0 'hp 60 'max-hp 150 'shield 60 'max-shield 150 'build-progress 0.25))
+    (define cannon-atk-n 0)
+    (define pylon-atk-n2 0)
+    (define probe-atk-n2 0)
+    (for ([f '(2436 2440 2444 2448 2452)])
+      (define r (step-live-bot-runtime! rt-58b2 (mk-58b-obs f (list proxy-pylon-58b warp-cannon-58b) (list proxy-probe-58b))))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (= (fairplay-unit-cmd-ability-id c) 23)
+          (define n (length (fairplay-unit-cmd-unit-tags c)))
+          (cond [(= (fairplay-unit-cmd-target-unit-tag c) 98383) (set! cannon-atk-n (max cannon-atk-n n))]
+                [(= (fairplay-unit-cmd-target-unit-tag c) 98381) (set! pylon-atk-n2 (max pylon-atk-n2 n))]
+                [(= (fairplay-unit-cmd-target-unit-tag c) 98382) (set! probe-atk-n2 (max probe-atk-n2 n))]))))
+    (check-equal? cannon-atk-n 4 "W58-P0-1B: Priority 1 warping Photon Cannon must pull 4 SCVs")
+    (check-true (>= pylon-atk-n2 3) "W58-P0-1B: Priority 2 proxy Pylon must pull 3..4 SCVs")
+    (check-equal? probe-atk-n2 1 "W58-P0-1B: Priority 3 enemy Probe must pull 1 SCV")
+    ;; (c) Completed Photon Cannon (bp=1.0) at 13t + Pylon/Probe inside its 7.5t kill zone: ZERO SCVs pulled!
+    (define rt-58b3 (make-live-bot-runtime #:race 'Terran))
+    (define done-cannon-58b (hash 'id 98384 'type 'photon-cannon 'x 42.5 'y 35.0 'hp 150 'max-hp 150 'shield 150 'max-shield 150 'build-progress 1.0))
+    (for ([f '(2900 2904 2908)])
+      (define r (step-live-bot-runtime! rt-58b3 (mk-58b-obs f (list proxy-pylon-58b done-cannon-58b) (list proxy-probe-58b))))
+      (check-equal? (length (hash-ref (hash-ref r 'telemetry) 'leased-def-worker-tags)) 0
+                    "W58-P0-1B: Completed Photon Cannon (bp>=1.0) & targets inside its 7.5t kill zone must pull ZERO workers")
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (ormap (lambda (t) (set-member? scv-set-58b t)) (fairplay-unit-cmd-unit-tags c))
+          (check-not-equal? (fairplay-unit-cmd-ability-id c) 23 "W58-P0-1B: ZERO worker ATTACK (23) into completed Photon Cannon")))))
+
+  (test-case "W58-P0-1D: 1-base Protoss under mass Reapers NEVER full-evacs sole mineral line; keeps >=20 HP Probes mining & pulls only <20 HP wounded Probes (0 FP-4/FP-8)"
+    (define open-grids-58d (hash 'width 200 'height 200 'placement-pred (lambda (_x _y) #t) 'pathing-pred (lambda (_x _y) #t)))
+    (define mps-58d
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 98401 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+    (define healthy-ptags (for/list ([i (in-range 13)]) (+ 98420 i)))
+    (define wounded-ptags '(98450 98451))
+    (define healthy-pset (list->seteqv healthy-ptags))
+    (define wounded-pset (list->seteqv wounded-ptags))
+    (define reapers-58d
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 98480 i) 'type 'reaper 'x (+ 34.0 (* 0.3 i)) 'y 32.5 'hp 60 'max-hp 60)))
+    (define (mk-58d-obs f enemies)
+      (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+            'minerals 160 'gas 80 'supply-used 22 'supply-cap 31
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids open-grids-58d 'mineral-patches mps-58d
+            'ally-buildings (list (hash 'id 98400 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                                  (hash 'id 98409 'type 'gateway 'x 38.0 'y 36.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0))
+            'ally-units (append
+                         (for/list ([t (in-list healthy-ptags)] [i (in-naturals)])
+                           (hash 'id t 'type 'probe 'x 27.0 'y (+ 29.0 (* 0.45 i)) 'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666))
+                         (for/list ([t (in-list wounded-ptags)] [i (in-naturals)])
+                           (hash 'id t 'type 'probe 'x 28.0 'y (+ 31.0 (* 0.8 i)) 'hp 12 'max-hp 20 'shield 0 'max-shield 20 'order-ability-id 3666))
+                         (list (hash 'id 98470 'type 'stalker 'x 35.0 'y 34.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                               (hash 'id 98471 'type 'stalker 'x 35.5 'y 34.5 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+            'enemy-units enemies))
+    (define rt-58d (make-live-bot-runtime #:race 'Protoss))
+    (void (step-live-bot-runtime! rt-58d (mk-58d-obs 5340 '())))
+    (define pairs-58d '())
+    (define wounded-move-hits 0)
+    (for ([f (in-range 5376 5420 4)])
+      (define r (step-live-bot-runtime! rt-58d (mk-58d-obs f reapers-58d)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-58d (cons (cons f fp-r) pairs-58d))
+      (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-58d) 'v2-raid-evac-state-ht (hasheqv)) 98400)
+                   "W58-P0-1D: 1-base player (grounded-th-cnt <= 1) must NEVER latch full-base raid-evac-state-ht")
+      (define evac-wht-58d (hash-ref (rt-l2-scratch rt-58d) 'v2-raid-evac-worker-ht (hasheqv)))
+      (for ([ht (in-set healthy-pset)])
+        (check-false (hash-has-key? evac-wht-58d ht)
+                     "W58-P0-1D: Healthy >=20 HP Probes on 1 base must NEVER be entered into raid-evac-worker-ht"))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define hs (filter (lambda (t) (set-member? healthy-pset t)) (fairplay-unit-cmd-unit-tags c)))
+        (define ws (filter (lambda (t) (set-member? wounded-pset t)) (fairplay-unit-cmd-unit-tags c)))
+        (when (and (= (fairplay-unit-cmd-ability-id c) 16) (>= (length hs) 2))
+          (fail "W58-P0-1D: Healthy >=20 HP Probes on 1 base must NEVER receive batched full-evac MOVE (16)"))
+        (when (and (= (fairplay-unit-cmd-ability-id c) 16) (pair? ws) (null? hs))
+          (set! wounded-move-hits (add1 wounded-move-hits)))))
+    (check-true (>= wounded-move-hits 1) "W58-P0-1D: Critically wounded <20 HP Probes on 1 base must still pull briefly via MOVE (16)")
+    (define aud-58d
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse pairs-58d) #:initial-cam-xy '(32.0 . 32.0))
+       5424 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags (set-union healthy-pset wounded-pset) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-58d 'metrics) 'drill_stack_violations) 0 "W58-P0-1D: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-58d 'metrics) 'offscreen_viewport_violations) 0 "W58-P0-1D: 0 FP-8 off-screen"))
+
+  (test-case "W58-P1-4B: Per-Hatchery 650f single-Queen Zerg Inject latch blocks cross-Queen double-clicks while allowing owner >=50e stack and early clear on owner death or buff expiry"
+    (define w58z-grids
+      (hash 'width 200 'height 200 'pathing-ref (lambda (_x _y) 1) 'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 1) 'visibility-ref (lambda (_x _y) 2)))
+    (define w58z-mps
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 98500 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define (mk-58z-obs f h-buffs queens)
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+            'map-grids w58z-grids 'map-width 200.0 'map-height 200.0
+            'minerals 200 'gas 100 'supply-used 60 'supply-cap 90
+            'base-x 32.0 'base-y 32.0 'natural-x 62.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'mineral-patches w58z-mps
+            'ally-buildings (list (hash 'id 98501 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs h-buffs)
+                                  (hash 'id 98503 'type 'hatchery 'x 48.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '(inject-larva))
+                                  (hash 'id 98502 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+                                  (hash 'id 98504 'type 'creep-tumor-burrowed 'x 90.0 'y 90.0 'hp 50 'max-hp 50 'build-progress 1.0))
+            'ally-creep-tumors (list (hash 'id 98504 'type 'creep-tumor-burrowed 'x 90.0 'y 90.0 'hp 50 'max-hp 50 'build-progress 1.0))
+            'ally-units queens))
+    ;; (a) Q1 (35e) injects H1 at f=6000; Q2 (65e >=50e) must emit ZERO duplicate 251 on H1 during 650f window (before AND after buff lands)!
+    (define rt-58z (make-live-bot-runtime #:race 'Zerg))
+    (void (step-live-bot-runtime! rt-58z (mk-58z-obs 5976 '(inject-larva)
+                                                     (list (hash 'id 98511 'type 'queen 'x 34.0 'y 32.0 'hp 175 'max-hp 175 'energy 10.0)
+                                                           (hash 'id 98512 'type 'queen 'x 35.0 'y 33.0 'hp 175 'max-hp 175 'energy 10.0)))))
+    (define q1-injs 0)
+    (define q2-injs 0)
+    (for ([f (in-range 6000 6220 4)])
+      (define h-buffs (if (>= f 6040) '(inject-larva) '()))
+      (define r (step-live-bot-runtime!
+                 rt-58z
+                 (mk-58z-obs f h-buffs
+                             (list (hash 'id 98511 'type 'queen 'x 34.0 'y 32.0 'hp 175 'max-hp 175 'energy (if (>= f 6040) 10.0 35.0))
+                                   (hash 'id 98512 'type 'queen 'x 35.0 'y 33.0 'hp 175 'max-hp 175 'energy 65.0)))))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 251) (= (fairplay-unit-cmd-target-unit-tag c) 98501))
+          (when (memv 98511 (fairplay-unit-cmd-unit-tags c)) (set! q1-injs (add1 q1-injs)))
+          (when (memv 98512 (fairplay-unit-cmd-unit-tags c)) (set! q2-injs (add1 q2-injs))))))
+    (check-equal? q1-injs 1 "W58-P1-4B: Owner Q1 must emit exactly 1 Inject (251) on H1")
+    (check-equal? q2-injs 0 "W58-P1-4B: Second Queen Q2 (>=50e) must emit ZERO duplicate 251 on H1 within Q1's 650f latch")
+    ;; (b) Early clear when H1 loses buff after landing: Q2 immediately injects H1 once buff expires!
+    (define q2-after-clear 0)
+    (for ([f '(6240 6244 6248)])
+      (define r (step-live-bot-runtime!
+                 rt-58z
+                 (mk-58z-obs f '() (list (hash 'id 98511 'type 'queen 'x 34.0 'y 32.0 'hp 175 'max-hp 175 'energy 10.0)
+                                         (hash 'id 98512 'type 'queen 'x 35.0 'y 33.0 'hp 175 'max-hp 175 'energy 65.0)))))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 251) (= (fairplay-unit-cmd-target-unit-tag c) 98501)
+                   (memv 98512 (fairplay-unit-cmd-unit-tags c)))
+          (set! q2-after-clear (add1 q2-after-clear)))))
+    (check-equal? q2-after-clear 1 "W58-P1-4B: Once buff clears after landing, 650f latch clears so Q2 injects H1 cleanly")
+    ;; (c) Early clear if assigned owner Queen dies before buff lands: backup Queen immediately takes over!
+    (define rt-58zd (make-live-bot-runtime #:race 'Zerg))
+    (void (step-live-bot-runtime! rt-58zd (mk-58z-obs 7000 '()
+                                                      (list (hash 'id 98521 'type 'queen 'x 34.0 'y 32.0 'hp 175 'max-hp 175 'energy 35.0)
+                                                            (hash 'id 98522 'type 'queen 'x 35.0 'y 33.0 'hp 175 'max-hp 175 'energy 35.0)))))
+    (define backup-inj 0)
+    (for ([f '(7008 7012 7016)])
+      (define r (step-live-bot-runtime! rt-58zd (mk-58z-obs f '() (list (hash 'id 98522 'type 'queen 'x 35.0 'y 33.0 'hp 175 'max-hp 175 'energy 35.0)))))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 251) (= (fairplay-unit-cmd-target-unit-tag c) 98501)
+                   (memv 98522 (fairplay-unit-cmd-unit-tags c)))
+          (set! backup-inj (add1 backup-inj)))))
+    (check-equal? backup-inj 1 "W58-P1-4B: When assigned owner Queen dies before buff lands, latch clears early so backup Queen takes over"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

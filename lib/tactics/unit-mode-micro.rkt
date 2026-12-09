@@ -561,6 +561,15 @@
 (: VIKING-LAND-MECH-POWER-RATIO Float)
 (define VIKING-LAND-MECH-POWER-RATIO 0.55)
 
+(: VIKING-LAND-TANK-BIO-GUARD-RADIUS Float)
+(define VIKING-LAND-TANK-BIO-GUARD-RADIUS 18.0) ; physics: 18.0t Tank+Bio landing danger scan (>13.0t Siege Tank range)
+
+(: VIKING-LAND-BLOCK-TANK-COUNT Integer)
+(define VIKING-LAND-BLOCK-TANK-COUNT 2) ; pro-data: >=2 enemy Siege Tanks within 18.0t blocks VikingAssault landing
+
+(: VIKING-LAND-BLOCK-BIO-AA-SUPPLY Float)
+(define VIKING-LAND-BLOCK-BIO-AA-SUPPLY 8.0) ; pro-data: >=8.0 hostile ground Bio/AA supply within 18.0t blocks VikingAssault landing
+
 (: VIKING-AIR-MEMORY-TTL-FRAMES Integer)
 (define VIKING-AIR-MEMORY-TTL-FRAMES 336)
 ;; Loop 89B (`#3141` `sc2-ab-t01`): 44f (~2.0s) short-term Colossus/enemy-air fog-flicker
@@ -1713,6 +1722,11 @@
   '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
     baneling immortal archon ultralisk disruptor disruptor-phased))
 
+(define VIKING-HOSTILE-GROUND-BIO-AA-SYMS : (Listof Symbol)
+  '(marine marauder ghost reaper cyclone thor thor-ap
+    widow-mine widow-mine-burrowed stalker archon sentry
+    high-templar hydralisk queen ravager))
+
 ;; Mechanical ground units where Viking Assault deals `+8 vs Mechanical` bonus damage.
 (define VIKING-MECHANICAL-GROUND-SYMS : (Listof Symbol)
   '(stalker probe scv mule hellion hellbat cyclone widow-mine widow-mine-burrowed
@@ -1790,7 +1804,9 @@
    [ground-tgt? : Boolean]
    [mech-ground? : Boolean]
    [ground-pwr? : Boolean]
-   [gstr : Float]))
+   [gstr : Float]
+   [tank? : Boolean]
+   [bio-aa-sup : Float]))
 
 (struct v-ally-pwr
   ([x : Float]
@@ -1961,14 +1977,18 @@
             (< dwell VIKING-GROUND-DWELL-FRAMES))
         #f]
        [else
-        (define scan-r (max safe-air-r (max sp-land-r (max g-tgt-r local-r))))
+        (define guard-r VIKING-LAND-TANK-BIO-GUARD-RADIUS)
+        (define guard-r2 (* guard-r guard-r))
+        (define scan-r (max safe-air-r (max sp-land-r (max g-tgt-r (max local-r guard-r)))))
         (define-values (unsafe? best-g _best-gd2 enemy-pwr has-mech-tgt?)
           (let loop : (Values Boolean Any Float Float Boolean)
             ([rem : (Listof v-enemy-rec) e-recs]
              [bg : Any #f]
              [bgd2 : Float +inf.0]
              [epwr : Float 0.0]
-             [mech? : Boolean #f])
+             [mech? : Boolean #f]
+             [tank-cnt : Integer 0]
+             [bio-aa-sup : Float 0.0])
             (cond
               [(null? rem) (values #f bg bgd2 epwr mech?)]
               [else
@@ -1982,9 +2002,14 @@
                   ;; Any living visible capital air / Colossus across all enemies blocks Viking landing.
                   (values #t #f +inf.0 0.0 #f)]
                  [(and (<= adx scan-r) (<= ady scan-r))
-                  (let ([d2 (+ (* dx dx) (* dy dy))])
+                  (let* ([d2 (+ (* dx dx) (* dy dy))]
+                         [in-guard? (and (<= adx guard-r) (<= ady guard-r) (<= d2 guard-r2))]
+                         [n-tanks (if (and in-guard? (v-enemy-rec-tank? r)) (+ tank-cnt 1) tank-cnt)]
+                         [n-bio-sup (if in-guard? (+ bio-aa-sup (v-enemy-rec-bio-aa-sup r)) bio-aa-sup)])
                     (if (or (and (v-enemy-rec-ca? r) (<= adx safe-air-r) (<= ady safe-air-r) (<= d2 safe-air-r2))
-                            (and (v-enemy-rec-sp? r) (<= adx sp-land-r) (<= ady sp-land-r) (<= d2 sp-land-r2)))
+                            (and (v-enemy-rec-sp? r) (<= adx sp-land-r) (<= ady sp-land-r) (<= d2 sp-land-r2))
+                            (>= n-tanks VIKING-LAND-BLOCK-TANK-COUNT)
+                            (>= n-bio-sup VIKING-LAND-BLOCK-BIO-AA-SUPPLY))
                         (values #t #f +inf.0 0.0 #f)
                         (let-values ([(nbg nbgd2)
                                       (if (and (v-enemy-rec-ground-tgt? r)
@@ -2005,10 +2030,33 @@
                                      (<= adx local-r) (<= ady local-r) (<= d2 local-r2))
                                 (+ epwr (v-enemy-rec-gstr r))
                                 epwr))
-                          (loop (cdr rem) nbg nbgd2 n-epwr n-mech?))))]
+                          (loop (cdr rem) nbg nbgd2 n-epwr n-mech? n-tanks n-bio-sup))))]
                  [else
-                  (loop (cdr rem) bg bgd2 epwr mech?)])])))
-        (if (or unsafe? (not best-g))
+                  (loop (cdr rem) bg bgd2 epwr mech? tank-cnt bio-aa-sup)])])))
+        (define target-cluster-unsafe? : Boolean
+          (if (or unsafe? (not best-g))
+              #t
+              (let ([bgx (u-x best-g)]
+                    [bgy (u-y best-g)]
+                    [cr2 (* 14.0 14.0)]) ; physics: >13.0t Siege Tank umbrella around landing target
+                (let cloop : Boolean ([rem : (Listof v-enemy-rec) e-recs]
+                                      [t-cnt : Integer 0]
+                                      [b-sup : Float 0.0])
+                  (cond
+                    [(or (>= t-cnt VIKING-LAND-BLOCK-TANK-COUNT)
+                         (>= b-sup VIKING-LAND-BLOCK-BIO-AA-SUPPLY))
+                     #t]
+                    [(null? rem) #f]
+                    [else
+                     (define r (car rem))
+                     (define dx (- bgx (v-enemy-rec-x r)))
+                     (define dy (- bgy (v-enemy-rec-y r)))
+                     (if (<= (+ (* dx dx) (* dy dy)) cr2)
+                         (cloop (cdr rem)
+                                (if (v-enemy-rec-tank? r) (+ t-cnt 1) t-cnt)
+                                (+ b-sup (v-enemy-rec-bio-aa-sup r)))
+                         (cloop (cdr rem) t-cnt b-sup))])))))
+        (if (or unsafe? (not best-g) target-cluster-unsafe?)
             #f
             (let* ([ally-pwr
                     (for/fold ([acc : Float 0.0]) ([a (in-list a-pwrs)])
@@ -2111,7 +2159,11 @@
                          (and (not fly?) (not (memq et '(larva egg))))
                          (and (not fly?) (not (not (memq et VIKING-MECHANICAL-GROUND-SYMS))))
                          ground-pwr?
-                         (if ground-pwr? (local-ground-unit-strength e et) 0.0))))
+                         (if ground-pwr? (local-ground-unit-strength e et) 0.0)
+                         (and (not fly?) (not (not (memq et '(siege-tank siege-tank-sieged)))))
+                         (if (and (not fly?) (memq et VIKING-HOSTILE-GROUND-BIO-AA-SYMS))
+                             (->float (max 1 (sc2-supply-cost et 1)))
+                             0.0))))
         (define a-pwrs
           (for/list : (Listof v-ally-pwr)
                     ([a (in-list ally-units)]
@@ -2172,7 +2224,11 @@
                          (and (not fly?) (not (memq et '(larva egg))))
                          (and (not fly?) (not (not (memq et VIKING-MECHANICAL-GROUND-SYMS))))
                          ground-pwr?
-                         (if ground-pwr? (local-ground-unit-strength e et) 0.0))))
+                         (if ground-pwr? (local-ground-unit-strength e et) 0.0)
+                         (and (not fly?) (not (not (memq et '(siege-tank siege-tank-sieged)))))
+                         (if (and (not fly?) (memq et VIKING-HOSTILE-GROUND-BIO-AA-SYMS))
+                             (->float (max 1 (sc2-supply-cost et 1)))
+                             0.0))))
         (define a-pwrs
           (for/list : (Listof v-ally-pwr)
                     ([a (in-list ally-units)]

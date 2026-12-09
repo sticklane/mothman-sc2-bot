@@ -7547,7 +7547,7 @@
        ;; With >=2 grounded THs: outer-base <0.68x OR Main-proximity <0.55x retreats cleanly behind an intact base
        ;; and exits 'retreat -> 'stage once arriving <=10t of muster with zero lethal fire OR after <=8.0s (180f) dwell,
        ;; or re-commits cleanly once pooled parity recovers >=0.72x!
-       (define def-retreat-anchor
+       (define base-def-retreat-anchor
          (compute-rear-muster-behind-intact-base (or siege-locus-xy (cons eval-x eval-y))))
        (define defend-outnumbered-disengage?
          (let* ([latch-k (cons 'defend-outnumbered-retreat sid)]
@@ -7560,7 +7560,7 @@
                      DEFEND-OUTNUMBERED-ENTER-PARITY)]
                 [in-scope?
                  (and (memq sid '(home-defense main-army))
-                      ;; W57-P0-2: Universal <0.55x outnumbered 'main-army disengage on >=2 grounded THs regardless of posture!
+                      ;; W57-P0-2 & W58-P0-3A: Universal <0.55x outnumbered 'main-army disengage on >=2 grounded THs regardless of posture!
                       (not skirmish-mode?)
                       (not (eq? posture 'cheese-commit))
                       (> grounded-th-cnt 1) ; physics: retreating behind an intact inner base requires >=2 grounded TownHalls
@@ -7569,7 +7569,9 @@
                           (fl>= raw-squad-val EARLY-WIPE-MIN-START-VAL)
                           (>= grounded-th-cnt 3)) ; pro-data: >=3 bases or >=400v squad musters behind intact base instead of feeding wipes
                       (not winning-sweep-force-commit?)
-                      (not hd-has-leased-workers?)
+                      (not fortified-redirect-xy)
+                      (or (eq? sid 'main-army) ; W58-P0-3A: leased home-defense workers never block 'main-army disengage
+                          (not hd-has-leased-workers?))
                       (fl>= local-vis-enemy-threat-sup 6.0) ; pro-data: >=6.0 enemy combat supply (ignore 1..2 unit scout harass)
                       (fl>= local-vis-enemy-val 300.0))] ; physics: >=300 enemy value real attack force
                 [near-threat?
@@ -7581,7 +7583,8 @@
                          (fl<= vanguard-enemy-dist 18.0)))] ; physics: <=18.0t active combat contact band for non-defend-rush 'main-army
                 [outnumbered-enter?
                  (and (fl< def-local-val-parity eff-enter-parity)
-                      (fl< sim-trade-ratio (if (or core-breach-near-main? (not defensive-posture-or-hd?)) 0.72 0.85)))] ; governor-param: <0.55x universal/Main-breach or <0.68x hd/defend-rush parity
+                      (or (fl< def-local-val-parity 0.48) ; governor-param: <0.48x raw value deficit overrides optimistic combat-sim veto
+                          (fl< sim-trade-ratio (if (or core-breach-near-main? (not defensive-posture-or-hd?)) 0.72 0.85))))] ; governor-param: <0.55x universal/Main-breach or <0.68x hd/defend-rush parity
                 [pooled-restored?
                  (or (and defensive-posture-or-hd?
                           home-breach?
@@ -7608,14 +7611,45 @@
                 [active? (or enter? stay?)])
            (hash-set! v-sweep-ht latch-k active?)
            active?))
-       (define def-at-muster-10t?
-         (fl<= (dist2d cx cy (car def-retreat-anchor) (cdr def-retreat-anchor)) 10.0)) ; physics: <=10.0t arrival at intact inner muster anchor
-       (define def-under-lethal-fire?
-         (and active-combat-contact?
-              (fl<= vanguard-enemy-dist 10.0))) ; physics: <=10.0t close lethal fire requires continuing pullback
        (define def-retreat-dwell-capped?
          (and (eq? prev-state 'retreat)
               (>= dwell OWN-BASE-RETREAT-MAX-DWELL-FRAMES)))
+       (define def-at-base-muster-10t?
+         (fl<= (dist2d cx cy (car base-def-retreat-anchor) (cdr base-def-retreat-anchor)) 10.0)) ; physics: <=10.0t arrival at initial muster anchor
+       (define def-close-enemy-14t?
+         (or (fl<= vanguard-enemy-dist 14.0) ; physics: <=14.0t close enemy fire while at muster
+             (fl<= enemy-dist 14.0)))
+       (define def-retreat-anchor
+         (if (and defend-outnumbered-disengage?
+                  def-at-base-muster-10t?
+                  def-close-enemy-14t?
+                  (> grounded-th-cnt 1) ; physics: >=2 grounded THs shifts rear muster behind intact inner Main TH
+                  (not def-retreat-dwell-capped?))
+             (let* ([t-xy (or siege-locus-xy (cons eval-x eval-y))]
+                    [tx0 (car t-xy)] [ty0 (cdr t-xy)]
+                    [cand-ths (if (pair? live-th-pts) live-th-pts base-pts)]
+                    [d-home-t (dist2d (car home-xy) (cdr home-xy) tx0 ty0)]
+                    [inner-th
+                     (cond
+                       [(and (fl>= d-home-t 14.0) ; physics: prefer intact Main TH >=14.0t clear of close threat
+                             (fl> (dist2d cx cy (car home-xy) (cdr home-xy)) 10.0))
+                        home-xy]
+                       [(pair? cand-ths)
+                        (argmax (lambda (bp) (dist2d (car bp) (cdr bp) tx0 ty0)) cand-ths)]
+                       [else home-xy])]
+                    [bx (car inner-th)] [by (cdr inner-th)]
+                    [vx (fl- bx tx0)] [vy (fl- by ty0)]
+                    [vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))])
+               (cons (clamp-fl (fl+ bx (fl* 6.0 (fl/ vx vd))) 8.0 248.0) ; physics: 6.0t rear-of-inner-TH muster pocket
+                     (clamp-fl (fl+ by (fl* 6.0 (fl/ vy vd))) 8.0 248.0)))
+             base-def-retreat-anchor))
+       (define def-at-muster-10t?
+         (fl<= (dist2d cx cy (car def-retreat-anchor) (cdr def-retreat-anchor)) 10.0)) ; physics: <=10.0t arrival at intact inner muster anchor
+       (define def-under-lethal-fire?
+         (or (and active-combat-contact?
+                  (fl<= vanguard-enemy-dist 14.0)) ; physics: <=14.0t close enemy fire requires continuing pullback
+             (and def-at-base-muster-10t?
+                  def-close-enemy-14t?)))
        (define defend-outnumbered-next-state
          (if (or (and def-at-muster-10t? (not def-under-lethal-fire?))
                  def-retreat-dwell-capped?)
@@ -7826,63 +7860,76 @@
                            (and (fl< db-local-val-parity 1.25) ; governor-param: do not block >=1.25x overwhelming army crushing small screen
                                 (fl< sim-trade-ratio DEATHBALL-HOLD-MIN-PARITY)))))))
 
-       ;; W57-P0-1: General Capital-Air Viking Muster / Standoff Gate
+       ;; W57-P0-1 & W58-P0-2A: General Capital-Air Viking & Corruptor Muster / Standoff Gate
        ;; Whenever enemy has heavy capital air (Tempest + Battlecruiser + Carrier >= 16 supply or >= 3 capitals),
-       ;; do NOT fly outnumbered Viking packs (<12 Vikings AND <1.15x local capital-air parity, without nearby
-       ;; Thor/Marine AA cover within 12t) into Tempests/BCs; hold cleanly at >=16.5t staging standoff!
+       ;; do NOT fly outnumbered Viking/Corruptor packs (<12 AND <1.15x local capital-air parity, without strong
+       ;; ally AA cover within 12t) into Tempests/BCs; hold cleanly at >=16.5t staging standoff!
        (define viking-capital-air-muster-hold?
          (and (memq sid '(main-army home-defense))
               (not skirmish-mode?)
               (not last-th-existential-breach?)
               (not winning-sweep-force-commit?)
               (not (eq? posture 'cheese-commit))
-              (let-values ([(vk-cnt vk-val tot-c-cnt gnd-aa-cover?)
-                            (for/fold ([vc 0] [vv 0.0] [tc 0] [gac? #f]) ([ae (in-list ents)])
+              (let-values ([(vk-cnt vk-val tot-c-cnt has-corr? has-vk?)
+                            (for/fold ([vc 0] [vv 0.0] [tc 0] [hc? #f] [hv? #f]) ([ae (in-list ents)])
                               (define asym (fp-entry-sym ae))
                               (cond
                                 [(or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
                                      (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
-                                 (values vc vv tc gac?)]
-                                [(or (eq? asym 'battlecruiser)
+                                 (values vc vv tc hc? hv?)]
+                                [(or (memq asym '(battlecruiser corruptor))
                                      (and (fp-entry-air? ae) (memq asym '(viking viking-fighter))))
                                  (values (+ vc 1)
                                          (fl+ vv (sim-unit-profile-value (lookup-sim-unit-profile asym)))
                                          (+ tc 1)
-                                         gac?)]
+                                         (or hc? (eq? asym 'corruptor))
+                                         (or hv? (and (fp-entry-air? ae) (memq asym '(viking viking-fighter)))))]
                                 [else
-                                 (values vc vv (+ tc 1) gac?)]))])
+                                 (values vc vv (+ tc 1) hc? hv?)]))])
                 (and (> vk-cnt 0)
-                     (< vk-cnt 12) ; pro-data: <12 Vikings below cohesive focus-fire volley mass
-                     (>= (* 5 vk-cnt) (* 3 (max 1 tot-c-cnt))) ; governor-param: >=60% Viking-dominant pack without ground core
+                     (< vk-cnt 12) ; pro-data: <12 Vikings/Corruptors below cohesive focus-fire volley mass
+                     (>= (* 5 vk-cnt) (* 3 (max 1 tot-c-cnt))) ; governor-param: >=60% Viking/Corruptor-dominant pack without ground core
                      (let* ([ag-vk (frame-perception-ally-all-grid fp)]
-                            [eg-vk (frame-perception-enemy-all-grid fp)]
-                            [near-gnd-aa?
-                             (let-values ([(th-c mar-s)
-                                           (for/fold ([tc 0] [ms 0.0]) ([ae (in-list (fp-grid-query-radius ag-vk cx cy 12.0))]) ; physics: 12.0t Thor/Marine AA cover radius
-                                             (define as (fp-entry-sym ae))
-                                             (values (if (memq as '(thor thor-ap)) (+ tc 1) tc)
-                                                     (if (memq as '(marine thor thor-ap cyclone ghost))
-                                                         (fl+ ms (flmax 1.0 (fp-entry-sup ae)))
-                                                         ms)))])
-                               (or (>= th-c 1) (fl>= mar-s 10.0)))]) ; pro-data: >=1 Thor or >=10.0 Marine/AA supply within 12t unlocks commit
-                       (and (not near-gnd-aa?)
-                            (let-values ([(cap-cnt cap-sup cap-val)
-                                          (let ([seen-c (make-hasheqv)])
-                                            (for/fold ([cc 0] [cs 0.0] [cv 0.0])
-                                                      ([ee (in-list (append (fp-grid-query-radius eg-vk eval-x eval-y 24.0) ; physics: 24.0t enemy capital-air cluster
-                                                                            (fp-grid-query-radius eg-vk cx cy 24.0)))])
-                                              (define etag (fp-entry-tag ee))
-                                              (define es (fp-entry-sym ee))
-                                              (if (or (and (> etag 0) (hash-has-key? seen-c etag))
-                                                      (not (memq es '(tempest battlecruiser carrier))))
-                                                  (values cc cs cv)
-                                                  (begin
-                                                    (when (> etag 0) (hash-set! seen-c etag #t))
-                                                    (values (+ cc 1)
-                                                            (fl+ cs (flmax 4.0 (fp-entry-sup ee))) ; physics: >=4.0 supply per capital ship
-                                                            (fl+ cv (sim-unit-profile-value (lookup-sim-unit-profile es))))))))])
-                              (and (or (>= cap-cnt 3) (fl>= cap-sup 16.0)) ; pro-data: >=3 capitals or >=16.0 capital-air supply
-                                   (fl< vk-val (fl* 1.15 (flmax 1.0 cap-val))))))))))) ; governor-param: <1.15x local capital-air parity holds muster standoff
+                            [eg-vk (frame-perception-enemy-all-grid fp)])
+                       (let-values ([(th-c mar-s zerg-s zerg-v)
+                                     (for/fold ([tc 0] [ms 0.0] [zs 0.0] [zv 0.0]) ([ae (in-list (fp-grid-query-radius ag-vk cx cy 12.0))]) ; physics: 12.0t AA cover radius
+                                       (define as (fp-entry-sym ae))
+                                       (define za? (memq as '(hydralisk queen spore-crawler)))
+                                       (values (if (memq as '(thor thor-ap)) (+ tc 1) tc)
+                                               (if (memq as '(marine thor thor-ap cyclone ghost))
+                                                   (fl+ ms (flmax 1.0 (fp-entry-sup ae)))
+                                                   ms)
+                                               (if za? (fl+ zs (flmax 1.0 (fp-entry-sup ae))) zs)
+                                               (if za? (fl+ zv (sim-unit-profile-value (lookup-sim-unit-profile as))) zv)))])
+                         (let-values ([(cap-cnt cap-sup cap-val enemy-aa-val)
+                                       (let ([seen-c (make-hasheqv)])
+                                         (for/fold ([cc 0] [cs 0.0] [cv 0.0] [eav 0.0])
+                                                   ([ee (in-list (append (fp-grid-query-radius eg-vk eval-x eval-y 24.0) ; physics: 24.0t enemy capital-air cluster
+                                                                         (fp-grid-query-radius eg-vk cx cy 24.0)))])
+                                           (define etag (fp-entry-tag ee))
+                                           (define es (fp-entry-sym ee))
+                                           (if (and (> etag 0) (hash-has-key? seen-c etag))
+                                               (values cc cs cv eav)
+                                               (let* ([ep (lookup-sim-unit-profile es)]
+                                                      [cap? (memq es '(tempest battlecruiser carrier))]
+                                                      [aa? (or cap?
+                                                               (and (fp-entry-air? ee) (fp-entry-combat? ee))
+                                                               (> (sim-unit-profile-air-hits ep) 0))])
+                                                 (when (> etag 0) (hash-set! seen-c etag #t))
+                                                 (values (if cap? (+ cc 1) cc)
+                                                         (if cap? (fl+ cs (flmax 4.0 (fp-entry-sup ee))) cs)
+                                                         (if cap? (fl+ cv (sim-unit-profile-value ep)) cv)
+                                                         (if aa? (fl+ eav (sim-unit-profile-value ep)) eav))))))])
+                           (define ref-val (if has-corr? (flmax cap-val enemy-aa-val) cap-val))
+                           (define near-gnd-aa?
+                             (or (>= th-c 1)
+                                 (fl>= mar-s 10.0) ; pro-data: >=1 Thor or >=10.0 Terran AA supply within 12t unlocks commit
+                                 (and has-corr? (not has-vk?)
+                                      (fl>= zerg-s 16.0) ; pro-data: >=16.0 Hydra/Queen/Spore AA supply covers Corruptors
+                                      (fl>= (fl+ vk-val zerg-v) (fl* 0.85 (flmax 1.0 ref-val)))))) ; governor-param: >=0.85x combined Zerg AA parity
+                           (and (not near-gnd-aa?)
+                                (or (>= cap-cnt 3) (fl>= cap-sup 16.0)) ; pro-data: >=3 capitals or >=16.0 capital-air supply
+                                (fl< vk-val (fl* 1.15 (flmax 1.0 ref-val))))))))))) ; governor-param: <1.15x local capital-air parity holds muster standoff
 
        ;; W57-P1-4: Burrowed Widow-Mine Melee Charge Gate (pure/dominant melee squad without detector holds >=8.5t)
        (define burrowed-mine-melee-hold?
@@ -8189,6 +8236,10 @@
 
        (define reinf-pullback-sup-floor
          (flmin 14.0 (fl* 0.35 (flmax 16.0 local-vanguard-sup)))) ; pro-data: proportional 0.35 * max(16, vg_sup) capped at 14.0 sup
+       (define anchored-siege-line-winning?
+         (and (>= (count (lambda (ee) (eq? (fp-entry-sym ee) 'siege-tank-sieged)) ents) 3) ; physics: >=3 sieged Tanks form an anchored leapfrog line
+              (fl>= sim-trade-ratio 1.15) ; governor-param: winning visible front trade holds Tank line instead of pulling leapfrog Tanks home
+              (fl>= local-vanguard-sup (flmax 12.0 local-vis-enemy-threat-sup))))
        (define vanguard-pullback-to-reinforce?
          (and (eq? sid 'main-army)
               can-retreat-here?
@@ -8196,6 +8247,7 @@
               (not skirmish-mode?)
               (not (eq? posture 'cheese-commit))
               (not enemy-ths-cleared?)
+              (not anchored-siege-line-winning?)
               (fl>= reinf-pending-sup reinf-pullback-sup-floor)
               (or (fl< local-vanguard-sup (fl* 0.85 local-enemy-threat-sup)) ; governor-param: <0.85x outnumbered outside own territory
                   (and (fl< sim-trade-ratio 0.85) ; governor-param: <0.85x losing sim trade while outnumbered outside own territory

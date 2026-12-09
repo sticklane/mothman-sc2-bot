@@ -2284,6 +2284,91 @@
               (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vk6-thor) 90.0 80.0 6.0)))
      (check-false (viking-tempest-cannon-standoff-pt fp-vk6-thor 81.0 80.0 te-thor 'commit)
                   "W57-P0-1: Nearby Thor AA cover within 12t unlocks Viking commit vs 4 Tempests"))
+
+   ;; --------------------------------------------------------------------------
+   ;; Wave 58 Lane 2 (W58-P0-2A & W58-P0-2B):
+   ;;   - Corruptor capital-air muster standoff (>=16.0t rear muster when <12)
+   ;;   - Tempest 14t cooldown kiting (13.5..14.0t) & outnumbered <0.85x standoff
+   ;; --------------------------------------------------------------------------
+   (test-case "W58-P0-2A (micro): Outnumbered Zerg Corruptors hold >=16.0t standoff vs BCs+Vikings; >=12 Corruptors unlocks commit"
+     (define corrs-5
+       (for/list ([i (in-range 5)])
+         (mk-unit (+ 37001 i) 'corruptor 81.0 (+ 78.5 (* 0.6 i)) #:cd 0.0 #:flying? #t)))
+     (define e-bcs-vk
+       (append (for/list ([i (in-range 4)]) (mk-unit (+ 37901 i) 'battlecruiser 90.0 (+ 78.5 (* 0.9 i)) #:flying? #t))
+               (for/list ([i (in-range 6)]) (mk-unit (+ 37911 i) 'viking-fighter 91.0 (+ 78.0 (* 0.6 i)) #:flying? #t))))
+     (define fp-cr5
+       (build-frame-perception 17500 corrs-5 (list (mk-bldg 37000 'hive 32.0 32.0)) e-bcs-vk '() #:race 'Zerg))
+     (define bc-e0
+       (findf (lambda (e) (= (fp-entry-tag e) 37901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-cr5) 90.0 80.0 6.0)))
+     (define st-cr5 (viking-tempest-cannon-standoff-pt fp-cr5 81.0 80.0 bc-e0 'commit #:unit-sym 'corruptor))
+     (check-not-false st-cr5 "W58-P0-2A: 5 Corruptors vs 4 BCs + 6 Vikings triggers capital-air muster standoff")
+     (check-true (>= (d2 90.0 78.5 (vector-ref st-cr5 0) (vector-ref st-cr5 1)) 16.0)
+                 "W58-P0-2A: Corruptor standoff target sits >=16.0t away from BCs")
+     (define reg-cr5 (make-squad-registry))
+     (define cr5-tags (map (lambda (u) (hash-ref u 'id)) corrs-5))
+     (for ([t (in-list cr5-tags)]) (hash-set! (squad-registry-tag-owner reg-cr5) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-cr5) 'main-army) 'commit)
+     (define bud-cr5
+       (make-default-fairplay-tactical-budget
+        #:frame 17500 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define bs-cr5
+       (step-squad-micro! reg-cr5 (make-squad-ability-state) fp-cr5
+                          (list (squad-view 'main-army 'commit cr5-tags #f 81.0 80.0 10.0 #f))
+                          bud-cr5 (make-order-ledger)))
+     (define mv-cr5 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-cr5))
+     (check-not-false mv-cr5 "W58-P0-2A: 5 outnumbered Corruptors pull back via batch-move instead of feeding into BCs")
+     (check-true (>= (d2 90.0 80.0 (tactical-command-batch-target-x mv-cr5) (tactical-command-batch-target-y mv-cr5)) 16.0)
+                 "W58-P0-2A: Corruptors pull back >=16.0t from BCs")
+     ;; Negative control: 12 Corruptors unlocks commit cleanly
+     (define corrs-12
+       (for/list ([i (in-range 12)])
+         (mk-unit (+ 37101 i) 'corruptor 81.0 (+ 77.5 (* 0.4 i)) #:cd 0.0 #:flying? #t)))
+     (define fp-cr12
+       (build-frame-perception 17540 corrs-12 (list (mk-bldg 37000 'hive 32.0 32.0)) e-bcs-vk '() #:race 'Zerg))
+     (define bc-e12
+       (findf (lambda (e) (= (fp-entry-tag e) 37901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-cr12) 90.0 80.0 6.0)))
+     (check-false (viking-tempest-cannon-standoff-pt fp-cr12 81.0 80.0 bc-e12 'commit #:unit-sym 'corruptor)
+                  "W58-P0-2A: >=12 Corruptors unlocks cohesive commit vs BCs"))
+
+   (test-case "W58-P0-2B: Tempest 14t cooldown kiting (13.5..14.0t FP-8 cohort, 0 decel HOLD) & outnumbered <0.85x >=15.5t standoff"
+     ;; Part A: 4 cooling Tempests (cd=45f) + 4 ready Tempests (cd=0f) at 10.0t from enemy Stalkers+Tempests -> clean 4+4 split!
+     (define tp-cool-4 (for/list ([i (in-range 4)]) (mk-unit (+ 38001 i) 'tempest 80.0 (+ 78.5 (* 0.7 i)) #:cd 45.0 #:flying? #t)))
+     (define tp-rdy-4  (for/list ([i (in-range 4)]) (mk-unit (+ 38011 i) 'tempest 80.5 (+ 78.5 (* 0.7 i)) #:cd 0.0 #:flying? #t)))
+     (define e-stks-tp (append (for/list ([i (in-range 4)]) (mk-unit (+ 38901 i) 'stalker 90.0 (+ 78.5 (* 0.7 i))))
+                               (for/list ([i (in-range 4)]) (mk-unit (+ 38911 i) 'tempest 91.0 (+ 78.5 (* 0.7 i)) #:flying? #t))))
+     (define fp-tpk (build-frame-perception 18000 (append tp-cool-4 tp-rdy-4) (list (mk-bldg 38000 'nexus 32.0 32.0)) e-stks-tp '() #:race 'Protoss))
+     (define reg-tpk (make-squad-registry))
+     (define tpk-tags (map (lambda (u) (hash-ref u 'id)) (append tp-cool-4 tp-rdy-4)))
+     (for ([t (in-list tpk-tags)]) (hash-set! (squad-registry-tag-owner reg-tpk) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-tpk) 'main-army) 'commit)
+     (define bs-tpk
+       (step-squad-micro! reg-tpk (make-squad-ability-state) fp-tpk
+                          (list (squad-view 'main-army 'commit tpk-tags #f 80.2 79.5 32.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 18000 #:cam-x 84.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (define mv-tpk (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                            (memv 38001 (tactical-command-batch-unit-tags b)))) bs-tpk))
+     (check-not-false mv-tpk "W58-P0-2B: Cooling Tempests (cd>=6f) step back via batch-move")
+     (check-true (>= (length (tactical-command-batch-unit-tags mv-tpk)) 4) "W58-P0-2B: >=4-unit FP-8 cooling cohort")
+     (check-true (<= (tactical-command-batch-target-x mv-tpk) 77.0)
+                 "W58-P0-2B: Cooling Tempests step back toward 13.5..14.0t from enemy at x=90.0")
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-hold)) bs-tpk)
+                  "W58-P0-2B: Zero FP-2 decel HOLD_POSITION skips during Tempest cooldown kiting")
+     ;; Part B: 3 outnumbered Tempests (<0.85x vs 5 enemy Tempests + 6 Stalkers) hold at >=15.5t rear muster
+     (define tp-out-3 (for/list ([i (in-range 3)]) (mk-unit (+ 38101 i) 'tempest 80.0 (+ 79.0 (* 0.8 i)) #:cd 0.0 #:flying? #t)))
+     (define e-heavy-tp (append (for/list ([i (in-range 5)]) (mk-unit (+ 38921 i) 'tempest 90.0 (+ 78.0 (* 0.8 i)) #:flying? #t))
+                                (for/list ([i (in-range 6)]) (mk-unit (+ 38931 i) 'stalker 89.5 (+ 78.0 (* 0.6 i))))))
+     (define fp-tpo (build-frame-perception 18060 tp-out-3 (list (mk-bldg 38000 'nexus 32.0 32.0)) e-heavy-tp '() #:race 'Protoss))
+     (define st-tpo (tempest-outnumbered-standoff-pt fp-tpo 80.0 79.8 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tpo) 80.0 79.8 20.0) 'commit))
+     (check-not-false st-tpo "W58-P0-2B: 3 outnumbered Tempests (<0.85x vs 5 Tempests + 6 Stalkers) trigger rear muster standoff")
+     (check-true (>= (d2 89.5 79.8 (car st-tpo) (cdr st-tpo)) 15.5)
+                 "W58-P0-2B: Outnumbered Tempest standoff target sits >=15.5t away from threat"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

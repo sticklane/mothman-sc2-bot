@@ -964,6 +964,133 @@
                       (hash-ref snap-healthy 'est-workers)
                       (hash-ref snap-healthy 'est-min-rate))))
 
+;; =============================================================================
+;; Group 10: Wave 58 W58-P1-5A & W58-P1-5B -- T1 Rush Cap, Post-Fight Decay, & 10b/100w Ceiling
+;; =============================================================================
+(printf "\n=== Group 10: Wave 58 W58-P1-5A & W58-P1-5B OWM Calibration ===\n")
+
+;; 10a. W58-P1-5A: Early single-branch 3-Rax pure-Reaper rush (#5185197/#5185198)
+;;      Must NOT fabricate phantom Factory/Starport or inflate unseen tech army!
+(let* ([mk-macro-obs
+        (lambda (f erace ally-units enemy-bldgs enemy-units #:dead-tags [dt '()])
+          (hash-set* (mk-obs f erace ally-units enemy-bldgs enemy-units #:dead-tags dt)
+                     'our-race 'Protoss 'our-workers 34 'our-bases 2 'our-army-val 900))]
+       [scout-home (list (hasheq 'id 10001 'type 'stalker 'x 40.0 'y 40.0))]
+       [rax-only (list (hasheq 'id 10101 'type 'command-center 'x 160.0 'y 160.0 'hp 1500 'build-progress 1.0)
+                       (hasheq 'id 10102 'type 'refinery       'x 165.0 'y 155.0 'hp 500  'build-progress 1.0)
+                       (hasheq 'id 10103 'type 'barracks       'x 152.0 'y 152.0 'hp 1000 'build-progress 1.0))]
+       [reapers-16 (for/list ([i (in-range 16)])
+                     (hasheq 'id (+ 10200 i) 'type 'reaper 'x (+ 55.0 (* 0.5 i)) 'y 44.0 'hp 60 'max-hp 60))]
+       [owm-r (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-r (mk-macro-obs 4032 'Terran scout-home rax-only (take reapers-16 4)))]
+       [sum-r (step-opponent-world-model! owm-r (mk-macro-obs 7168 'Terran scout-home rax-only reapers-16))]
+       [snap-r (owm-belief-telemetry-snapshot owm-r #f 7168)]
+       [prod-r (hash-ref snap-r 'prod)]
+       [unseen-w-r (- (opponent-world-summary-believed-total-army-value sum-r)
+                      (opponent-world-summary-known-army-value sum-r))]
+       [known-unw-r (* 16 100)]
+       [unseen-unw-r (- (hash-ref snap-r 'believed-army-val) known-unw-r)])
+  (check-true "w58-p1-5a-reaper-rush-no-phantom-factory-or-starport"
+              (and (>= (hash-ref prod-r 'barracks 0) 3)
+                   (= (hash-ref prod-r 'factory 0) 0)
+                   (= (hash-ref prod-r 'starport 0) 0))
+              (format "prod=~s" prod-r))
+  (check-true "w58-p1-5a-reaper-rush-clamps-unseen-army-overinference"
+              (and (<= unseen-w-r 425)
+                   (<= unseen-unw-r 350))
+              (format "unseen-w=~a unseen-unw=~a arm=~a"
+                      unseen-w-r unseen-unw-r (hash-ref snap-r 'believed-army-val))))
+
+;; 10b. W58-P1-5A: Post-fight enemy army decay after verified heavy combat kills (#5186435/#5185249)
+(let* ([mk-macro-obs
+        (lambda (f erace ally-units enemy-bldgs enemy-units #:dead-tags [dt '()])
+          (hash-set* (mk-obs f erace ally-units enemy-bldgs enemy-units #:dead-tags dt)
+                     'our-race 'Zerg 'our-workers 66 'our-bases 4 'our-army-val 4500))]
+       [scout-home (list (hasheq 'id 10301 'type 'roach 'x 60.0 'y 60.0))]
+       [two-ccs (list (hasheq 'id 10310 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'build-progress 1.0)
+                      (hasheq 'id 10311 'type 'command-center  'x 142.0 'y 150.0 'hp 1500 'build-progress 1.0)
+                      (hasheq 'id 10312 'type 'barracks        'x 152.0 'y 152.0 'hp 1000 'build-progress 1.0)
+                      (hasheq 'id 10313 'type 'factory         'x 150.0 'y 148.0 'hp 1250 'build-progress 1.0))]
+       [full-army
+        (append (for/list ([i (in-range 16)])
+                  (hasheq 'id (+ 10400 i) 'type 'marine 'x 110.0 'y 110.0 'hp 45 'max-hp 45))
+                (for/list ([i (in-range 6)])
+                  (hasheq 'id (+ 10420 i) 'type 'marauder 'x 112.0 'y 110.0 'hp 125 'max-hp 125))
+                (for/list ([i (in-range 3)])
+                  (hasheq 'id (+ 10430 i) 'type 'siege-tank 'x 114.0 'y 110.0 'hp 175 'max-hp 175)))]
+       [dead-ids (append (for/list ([i (in-range 14)]) (+ 10400 i))
+                         (for/list ([i (in-range 5)]) (+ 10420 i))
+                         (for/list ([i (in-range 3)]) (+ 10430 i)))]
+       [survivors (list (hasheq 'id 10414 'type 'marine 'x 110.0 'y 110.0 'hp 45 'max-hp 45)
+                        (hasheq 'id 10415 'type 'marine 'x 110.5 'y 110.0 'hp 45 'max-hp 45)
+                        (hasheq 'id 10425 'type 'marauder 'x 112.0 'y 110.0 'hp 125 'max-hp 125))]
+       [owm-f (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-f (mk-macro-obs 4480 'Terran scout-home two-ccs '()))]
+       [s-pre (step-opponent-world-model! owm-f (mk-macro-obs 10752 'Terran scout-home two-ccs full-army))]
+       [snap-pre (owm-belief-telemetry-snapshot owm-f #f 10752)]
+       [s-post (step-opponent-world-model! owm-f (mk-macro-obs 11200 'Terran scout-home two-ccs survivors #:dead-tags dead-ids))]
+       [snap-post (owm-belief-telemetry-snapshot owm-f #f 11200)])
+  (check-true "w58-p1-5a-post-fight-heavy-kills-decay-believed-army-sharply"
+              (and (< (opponent-world-summary-believed-total-army-value s-post)
+                      (* 0.45 (opponent-world-summary-believed-total-army-value s-pre)))
+                   (<= (hash-ref snap-post 'believed-army-val) 1100))
+              (format "pre=(w=~a unw=~a) post=(w=~a unw=~a)"
+                      (opponent-world-summary-believed-total-army-value s-pre)
+                      (hash-ref snap-pre 'believed-army-val)
+                      (opponent-world-summary-believed-total-army-value s-post)
+                      (hash-ref snap-post 'believed-army-val))))
+
+;; 10c. W58-P1-5B: Hyper-Macro Ceiling Lift (64w/6b -> 100w/10b vs Slowpoke; <=5b intact!)
+(let* ([mk-ccs
+        (lambda (n)
+          (for/list ([i (in-range n)])
+            (hasheq 'id (+ 10500 i)
+                    'type (if (< i 4) 'orbital-command 'planetary-fortress)
+                    'x (- 160.0 (* 18.0 (modulo i 5)))
+                    'y (- 160.0 (* 22.0 (quotient i 5)))
+                    'hp 1500 'build-progress 1.0)))]
+       [owm-8b (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-8b (mk-obs 4480  'Terran '() (mk-ccs 2) '()))]
+       [_ (step-opponent-world-model! owm-8b (mk-obs 10752 'Terran '() (mk-ccs 4) '()))]
+       [_ (step-opponent-world-model! owm-8b (mk-obs 16128 'Terran '() (mk-ccs 6) '()))]
+       [_ (step-opponent-world-model! owm-8b (mk-obs 21504 'Terran '() (mk-ccs 8) '()))]
+       [snap-8b (owm-belief-telemetry-snapshot owm-8b #f 21504)]
+       [_ (step-opponent-world-model! owm-8b (mk-obs 26880 'Terran '() (mk-ccs 10) '()))]
+       [snap-10b (owm-belief-telemetry-snapshot owm-8b #f 26880)]
+       ;; Converse control: 5 scouted Terran bases preserves normal <= 64w ceiling
+       [owm-5b (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-5b (mk-obs 4480  'Terran '() (mk-ccs 2) '()))]
+       [_ (step-opponent-world-model! owm-5b (mk-obs 10752 'Terran '() (mk-ccs 4) '()))]
+       [_ (step-opponent-world-model! owm-5b (mk-obs 21504 'Terran '() (mk-ccs 5) '()))]
+       [snap-5b (owm-belief-telemetry-snapshot owm-5b #f 21504)])
+  (check-true "w58-p1-5b-8base-hyper-macro-lifts-bases-workers-and-income"
+              (and (>= (hash-ref snap-8b 'confirmed-bases) 8)
+                   (>= (hash-ref snap-8b 'estimated-bases) 8)
+                   (>= (hash-ref snap-8b 'est-workers) 85)
+                   (>= (hash-ref snap-8b 'est-min-rate) 3000))
+              (format "8b=(cb=~a eb=~a w=~a inc=~aM)"
+                      (hash-ref snap-8b 'confirmed-bases)
+                      (hash-ref snap-8b 'estimated-bases)
+                      (hash-ref snap-8b 'est-workers)
+                      (hash-ref snap-8b 'est-min-rate)))
+  (check-true "w58-p1-5b-10base-hyper-macro-reaches-10b-and-near-100w"
+              (and (= (hash-ref snap-10b 'confirmed-bases) 10)
+                   (= (hash-ref snap-10b 'estimated-bases) 10)
+                   (>= (hash-ref snap-10b 'est-workers) 95)
+                   (<= (hash-ref snap-10b 'est-workers) 100))
+              (format "10b=(cb=~a eb=~a w=~a inc=~aM)"
+                      (hash-ref snap-10b 'confirmed-bases)
+                      (hash-ref snap-10b 'estimated-bases)
+                      (hash-ref snap-10b 'est-workers)
+                      (hash-ref snap-10b 'est-min-rate)))
+  (check-true "w58-p1-5b-5base-normal-terran-preserves-64w-ceiling"
+              (and (= (hash-ref snap-5b 'confirmed-bases) 5)
+                   (<= (hash-ref snap-5b 'est-workers) 64))
+              (format "5b=(cb=~a eb=~a w=~a)"
+                      (hash-ref snap-5b 'confirmed-bases)
+                      (hash-ref snap-5b 'estimated-bases)
+                      (hash-ref snap-5b 'est-workers))))
+
 (printf "\n=== Results: ~a/~a passed (~a failed) ===\n"
         pass-count (+ pass-count fail-count) fail-count)
 (unless (= fail-count 0)

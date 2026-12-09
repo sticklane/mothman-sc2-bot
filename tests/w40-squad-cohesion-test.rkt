@@ -3144,6 +3144,105 @@
     (check-true (< (sqrt (+ (sqr (- ox-cg2 150.0)) (sqr (- oy-cg2 95.0)))) 10.0)
                 (format "W57-P1-5: CG 2 counter-harass targets undefended 4th @(150, 95) (got ~a, ~a), NOT Cannon/army-defended 3rd @(120, 150)"
                         ox-cg2 oy-cg2)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 29. Wave 58 Lane 2 (W58-P0-2A, W58-P0-3A):
+  ;;     - Zerg Corruptor capital-air muster standoff in squad-registry
+  ;;     - Close live W57 pos_ret=0 disengage bypasses (<0.48x sim override,
+  ;;       hd-has-leased-workers? main-army carveout, muster-10t shift behind Main)
+  ;; ---------------------------------------------------------------------------
+  (test-case "W58-P0-2A (registry): Outnumbered Zerg Corruptor pack (<12) holds >=16.5t standoff vs >=3 BCs; >=12 unlocks commit"
+    (define reg-cr (make-squad-registry))
+    (define z-ths-cr (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define corrs-6 (for/list ([i (in-range 6)])
+                      (mk-unit 'corruptor 78.0 (+ 78.0 (* 0.6 i)) #:flying? #t)))
+    (define bcs-4 (for/list ([i (in-range 4)])
+                    (mk-unit 'battlecruiser 95.0 (+ 78.0 (* 1.0 i)) #:flying? #t)))
+    (for ([u (in-list corrs-6)]) (hash-set! (squad-registry-tag-owner reg-cr) (hash-ref u 'id) 'main-army))
+    (define-values (svs-cr _ndcr _hbcr)
+      (step-squad-registry! reg-cr
+                            (build-frame-perception 17000 (append (mk-many 'drone 55 34.0 34.0 2.5) corrs-6)
+                                                    z-ths-cr bcs-4 '()
+                                                    #:supply-used 67 #:supply-cap 110 #:race 'Zerg)
+                            #f
+                            (make-default-macro-tactical-intent
+                             #:posture 'attack
+                             #:primary-objective-xy '(95.0 . 80.0)
+                             #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0)))))
+    (define msv-cr (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-cr))
+    (check-true (and msv-cr (not (not (memq (squad-view-state msv-cr) '(stage retreat)))))
+                "W58-P0-2A: 6 outnumbered Corruptors hold 'stage/'retreat vs 4 BCs instead of drip-feeding in 'commit"))
+
+  (test-case "W58-P0-3A: Close all 3 live W57 pos_ret=0 disengage bypasses (<0.48x sim override, leased-workers carveout, muster-10t Main shift)"
+    ;; (a) <0.48x raw value deficit overrides optimistic Immortal/Zealot sim-trade-ratio >=0.72 vs 37 Roaches (#5187317)
+    (define reg-ov (make-squad-registry))
+    (define p-ths-ov (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 32.0 54.0 #:hp 1000.0 #:sh 1000.0)))
+    (define p-small (append (mk-many 'immortal 3 92.0 75.0 1.0)
+                            (mk-many 'stalker 2 91.5 75.5 1.0))) ; 1475v vs 37 Roaches = 3700v (~0.40x < 0.48x!)
+    (define e-roaches-37 (mk-many 'roach 37 99.0 75.0 2.8))
+    (for ([u (in-list p-small)]) (hash-set! (squad-registry-tag-owner reg-ov) (hash-ref u 'id) 'main-army))
+    ;; Also lease 4 Probes to 'home-defense to verify hd-has-leased-workers? never blocks 'main-army disengage!
+    (define pulled-probes (mk-many 'probe 4 53.0 32.0 0.8))
+    (for ([u (in-list pulled-probes)]) (hash-set! (squad-registry-tag-owner reg-ov) (hash-ref u 'id) 'home-defense))
+    (define msq-ov (hash-ref (squad-registry-squads reg-ov) 'main-army))
+    (set-squad-record-state! msq-ov 'commit)
+    (set-squad-record-state-entered-frame! msq-ov 9000)
+    (define-values (svs-ov _ndov _hbov)
+      (step-squad-registry! reg-ov
+                            (build-frame-perception 9060 (append (mk-many 'probe 40 34.0 34.0 2.5) pulled-probes p-small)
+                                                    p-ths-ov e-roaches-37 '()
+                                                    #:supply-used 60 #:supply-cap 90 #:race 'Protoss)
+                            #f
+                            (make-default-macro-tactical-intent
+                             #:posture 'macro
+                             #:primary-objective-xy '(150.0 . 150.0)
+                             #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 54.0)))))
+    (define msv-ov (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ov))
+    (check-not-false msv-ov)
+    (check-equal? (squad-view-state msv-ov) 'retreat
+                  "W58-P0-3A: <0.48x Immortal+Stalker force vs 37 Roaches retreats despite optimistic sim & leased home-defense workers")
+
+    ;; (b) Squad sitting <=10t from Natural muster anchor while taking close enemy fire (<=14t) shifts rear muster
+    ;; behind intact inner Main TH @(32, 32) and stays 'retreat instead of dropping to 'stage; 180f cap still exits!
+    (define reg-sh (make-squad-registry))
+    (define z-ths-sh (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define z-sub-sh (mk-many 'roach 8 53.0 32.0 1.2)) ; sitting at Natural @(53, 32)
+    (define e-stks-sh (mk-many 'stalker 24 64.0 32.0 2.0)) ; 11.0t <= 14.0t close fire, 800v vs 4200v (0.19x!)
+    (for ([u (in-list z-sub-sh)]) (hash-set! (squad-registry-tag-owner reg-sh) (hash-ref u 'id) 'home-defense))
+    (define hsq-sh (hash-ref (squad-registry-squads reg-sh) 'home-defense))
+    (set-squad-record-state! hsq-sh 'commit)
+    (set-squad-record-state-entered-frame! hsq-sh 12000)
+    (define intent-sh (make-default-macro-tactical-intent
+                       #:posture 'macro
+                       #:primary-objective-xy '(150.0 . 150.0)
+                       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define-values (svs-sh1 _ndsh1 _hbsh1)
+      (step-squad-registry! reg-sh
+                            (build-frame-perception 12040 (append (mk-many 'drone 40 34.0 34.0 2.5) z-sub-sh)
+                                                    z-ths-sh e-stks-sh '()
+                                                    #:supply-used 56 #:supply-cap 90 #:race 'Zerg)
+                            #f intent-sh))
+    (define msv-sh1 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-sh1))
+    (check-not-false msv-sh1)
+    (check-equal? (squad-view-state msv-sh1) 'retreat
+                  "W58-P0-3A: Outnumbered squad at Natural taking <=14t enemy fire shifts behind Main TH in 'retreat (not 'stage)")
+    (check-true (< (squad-record-anchor-x hsq-sh) 32.0)
+                "W58-P0-3A: Shifted rear muster anchor sits behind intact inner Main TH (x < 32.0)")
+    ;; After >=180f OWN_BASE_RETREAT dwell, cap exits 'retreat -> 'stage cleanly
+    (define-values (svs-sh2 _ndsh2 _hbsh2)
+      (step-squad-registry! reg-sh
+                            (build-frame-perception 12260 (append (mk-many 'drone 40 34.0 34.0 2.5) z-sub-sh)
+                                                    z-ths-sh e-stks-sh '()
+                                                    #:supply-used 56 #:supply-cap 90 #:race 'Zerg)
+                            #f intent-sh))
+    (define msv-sh2 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-sh2))
+    (check-not-false msv-sh2)
+    (check-equal? (squad-view-state msv-sh2) 'stage
+                  "W58-P0-3A: Preserves 180f OWN_BASE_RETREAT dwell cap cleanly"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

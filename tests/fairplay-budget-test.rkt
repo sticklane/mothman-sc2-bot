@@ -663,7 +663,7 @@
                                    (hash 'id (+ 94101 i) 'type 'drone 'x (+ 30.0 (* 0.4 i)) 'y 32.0 'z 12.0 'hp 40.0 'max-hp 40.0))
                                  ;; 94112 is within 9.0t 2D (41.0, 32.0) but down-ramp at z=10.0 (|dz|=2.0 >= 0.45)!
                                  (list (hash 'id off-plat-drone 'type 'drone 'x 41.0 'y 32.0 'z 10.0 'hp 40.0 'max-hp 40.0)))
-             'enemy-units (for/list ([i (in-range 9)])
+             'enemy-units (for/list ([i (in-range 13)])
                             (hash 'id (+ 94201 i) 'type 'probe 'x (+ probes-x (* 0.3 i)) 'y 32.5 'z (if (< probes-x 42.0) 12.0 10.0)
                                   'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
      (define r-pre-pool (step-live-bot-runtime! rt-zwr (mk-zwr-obs 700 #f 35.0 120)))

@@ -7352,6 +7352,17 @@
        (and (sc2-enemy-unit-targetable? e)
             (not (not (memq (uh-type e)
                             '(zealot zergling baneling dark-templar ultralisk broodling hellbat))))))))
+  (define total-live-ht-cnt : Integer (length friendly-hts))
+  (define high-en-ht-cnt : Integer
+    (for/fold ([c : Integer 0]) ([u (in-list friendly-hts)])
+      (if (>= (uh-energy u) 75.0) (add1 c) c))) ; physics: >=75.0e Psi Storm cast-ready HTs
+  (define excess-ht-stockpile? : Boolean (>= total-live-ht-cnt 4)) ; pro-data: >=4 live HTs unlocks <75e excess Archon merge
+  (define excess-reserve-cnt : Integer (max 0 (- 2 high-en-ht-cnt))) ; pro-data: reserve >=2 HTs for Psi Storm
+  (: ht-feedback-threat-9t? (-> Any Float Boolean))
+  (define (ht-feedback-threat-9t? u en)
+    (and (>= en 50.0) ; physics: >=50.0e retains HT when enemy Feedback caster is within 9.0t
+         (any-unit-within? enemy-units (uh-x u) (uh-y u) 9.0
+                           (lambda ([e : Any]) (> (ht-feedback-priority e) 0.0)))))
   (: ht-merge-eligible? (-> Any Boolean))
   (define (ht-merge-eligible? u)
     (and (hash? u)
@@ -7380,19 +7391,39 @@
                      combat-85t? ; physics: active <=8.5t combat emergency merge for pre-Storm HTs (<=74e)
                      (<= en 74.0))) ; physics: <=74.0e pre-Storm HT in close combat merges into Archon
             (not (and (not (and real-unresearched-storm? combat-85t? (<= en 74.0)))
-                      (>= en 50.0) ; physics: >=50.0e retains HT when enemy Feedback caster is within 9.0t
-                      (any-unit-within? enemy-units (uh-x u) (uh-y u) 9.0
-                                        (lambda ([e : Any]) (> (ht-feedback-priority e) 0.0)))))))))
+                      (ht-feedback-threat-9t? u en)))))))
   (define dry-hts : (Listof Any)
     (if (null? friendly-hts)
         '()
-        (for/list ([u (in-list friendly-hts)]
-                   #:when (and (ht-merge-eligible? u)
-                               (not (memv (uh-tag u) used-tags))))
-          u)))
+        (let* ([base-dry
+                (for/list : (Listof Any)
+                          ([u (in-list friendly-hts)]
+                           #:when (and (ht-merge-eligible? u)
+                                       (not (memv (uh-tag u) used-tags))))
+                  u)]
+               [base-tags (map uh-tag base-dry)]
+               [excess-cands
+                (if (not excess-ht-stockpile?)
+                    '()
+                    (sort
+                     (for/list : (Listof Any)
+                               ([u (in-list friendly-hts)]
+                                #:when (and (hash? u)
+                                            (eq? (uh-type u) 'high-templar)
+                                            (> (uh-tag u) 0)
+                                            (not (uh-hallucination? u))
+                                            (not (spellcaster-channel-protected? u))
+                                            (not (memv (uh-tag u) used-tags))
+                                            (not (memv (uh-tag u) base-tags))
+                                            (< (uh-energy u) 75.0) ; physics: <75.0e cannot cast Psi Storm
+                                            (not (ht-feedback-threat-9t? u (uh-energy u)))))
+                       u)
+                     (lambda ([a : Any] [b : Any]) (< (uh-energy a) (uh-energy b)))))]
+               [excess-take (max 0 (- (length excess-cands) excess-reserve-cnt))])
+          (append base-dry (take excess-cands excess-take)))))
   (define dry-lt50-cnt : Integer
     (for/fold ([c : Integer 0]) ([u (in-list dry-hts)])
-      (if (< (uh-energy u) 50.0) (add1 c) c))) ; physics: < 50.0 energy EMP'd or spent High Templar count
+      (if (< (uh-energy u) (if excess-ht-stockpile? 75.0 50.0)) (add1 c) c))) ; physics: <50e (or <75e excess) mergeable HT count
   (define-values (recharge-dirs-rev mergeable-dry-hts)
     (if (or (null? recharge-ready-nexuses)
             under-home-nexus-attack?
@@ -7466,6 +7497,10 @@
                                     (or (and (<= best-d 14.0) ; physics: <= 14.0t EMP'd / post-Storm (< 50e) Templars merge promptly in all postures
                                              (< (uh-energy ht1) 50.0) ; physics: < 50.0 energy dry Templar
                                              (< (uh-energy partner) 50.0)) ; physics: < 50.0 energy dry partner
+                                        (and excess-ht-stockpile? ; W58-P1-4A: excess >=4 HT stockpile merges <75e pairs promptly
+                                             (<= best-d 14.0) ; physics: <= 14.0t Archon pair merge radius
+                                             (< (uh-energy ht1) 75.0)
+                                             (< (uh-energy partner) 75.0))
                                         (and real-unresearched-storm? ; physics: pre-Storm (<= 74e) HT pair merges in <= 8.5t combat
                                              (<= (uh-energy ht1) 74.0)
                                              (<= (uh-energy partner) 74.0))

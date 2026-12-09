@@ -1456,11 +1456,11 @@
                    (or (orders-have-sym? ords-as 'lurker-den)
                        (reservations-have-sym? resvs-as 'lurker-den)))
               "w44-7d1: >= 0.65 Stalker share on 3 bases damps un-upgraded Roach, boosts Hydra/Lurker/Ling, and promotes LurkerDen")
-  (check-true (and (or (orders-have-sym? ords-as 'zerg-melee-weapons-1)
-                       (reservations-have-sym? resvs-as 'zerg-melee-weapons-1))
+  (check-true (and (or (orders-have-sym? ords-as 'zerg-missile-weapons-1)
+                       (reservations-have-sym? resvs-as 'zerg-missile-weapons-1))
                    (or (orders-have-sym? ords-as 'zerg-ground-armor-1)
                        (reservations-have-sym? resvs-as 'zerg-ground-armor-1)))
-              "w44-7d2: Cumulative Zergling share > 0.25 pairs zerg-melee-weapons-1 alongside zerg-ground-armor-1")
+              "w44-7d2: W58-P0-3C(v) live Roach+Hydra supply (24) > Zergling supply (2) pairs zerg-missile-weapons-1 alongside zerg-ground-armor-1")
 
   ;; 7e1 (W44-P1-2): < 16-worker BO geyser stoichiometry yields G* = 3 (not clamped to 1 at 13 harvesters!)
   (define inp-13-12
@@ -1973,8 +1973,9 @@
                                          #:known-units (hasheq 'tempest 15 'stalker 8)
                                          #:known-bldgs (hasheq 'stargate 4 'fleet-beacon 1))))
   (define sc-temp15 (score-candidate-combat-units inp-tempest15 (hasheq 'tempest 15.0 'stalker 8.0)))
-  (check-true (> (hash-ref sc-temp15 'void-ray 0.0) (hash-ref sc-temp15 'carrier 0.0))
-              "w46-o2a: Non-Massive Void Ray strictly outscores Massive Carrier against 15 Tempests")
+  (check-true (and (> (hash-ref sc-temp15 'stalker 0.0) (hash-ref sc-temp15 'carrier 0.0))
+                   (<= (hash-ref sc-temp15 'void-ray 0.0) 1e-6))
+              "w46-o2a: W58-P0-3C(iii) PvP vs 15 Tempests zeroes Void Ray and ranks non-Massive Stalker strictly above Massive Carrier")
 
   ;; (w46-o4) GreaterSpire Brood Lord protection under mixed Air+Ground (#5183112):
   (define st-bl4 (make-macro-engine-state))
@@ -5268,6 +5269,324 @@
   (check-false (or (orders-have-sym? (macro-step-output-orders out-w57-obs) 'observer)
                    (reservations-have-sym? (macro-step-output-reservations out-w57-obs) 'observer))
                "w57-p1-4d4: Protoss with 2 live Observers vs Widow-Mine-only Terran emits 0 extra Observer orders"))
+
+;; -----------------------------------------------------------------------------
+;; Wave 58 Lane 3 Regressions: Brood Lord Morph Priority, Anti-Reaper/Cannon,
+;; 3rd-Branch TA Parity Gate, PvP Zero-Void-Ray, Yamato BC Gate, Zerg Missile
+;; vs Melee Upgrade Selection, & TvT Multi-Factory Tank Parity
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; (W58-P0-3B) Ready GreaterSpire + live Corruptor vs >= 8 Tanks commits/reserves Brood Lord ahead of Hydra/Corruptor
+  (define z-w58-gspire-rdy
+    (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1
+            'infestation-pit 1 'greater-spire 1 'evolution-chamber 2 'extractor 8))
+  (define owm-w58-14tanks
+    (mk-owm-summary #:frame 16500 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 86 #:believed-army-val 6800
+                    #:known-units (hasheq 'siege-tank-sieged 12 'siege-tank 4 'marine 16 'viking-fighter 4)
+                    #:known-bldgs (hasheq 'orbital-command 4 'factory 5 'starport 2)))
+  (define st-w58-bl1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-bl1 #t)
+  (define out-w58-bl1
+    (step-macro-engine!
+     st-w58-bl1
+     (mk-step-input #:frame 16500 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 220 #:gas 170 #:supply-used 132 #:supply-cap 180 #:larva-count 8
+                    #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs z-w58-gspire-rdy
+                    #:open-slots (hasheq 'larva 8 'corruptor 3 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 5 'corruptor 3 'hydralisk 6 'zergling 12 'overlord 20)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                    #:owm owm-w58-14tanks)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w58-bl1) 'brood-lord)
+              "w58-p0-3b1: Ready GreaterSpire + live Corruptors vs >= 8 Tanks immediately morphs Brood Lord at 220M/170G")
+  (define st-w58-bl2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-bl2 #t)
+  (define out-w58-bl2
+    (step-macro-engine!
+     st-w58-bl2
+     (mk-step-input #:frame 16500 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 190 #:gas 115 #:supply-used 132 #:supply-cap 180 #:larva-count 8
+                    #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs z-w58-gspire-rdy
+                    #:open-slots (hasheq 'larva 8 'corruptor 3 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 5 'corruptor 3 'hydralisk 6 'zergling 12 'overlord 20)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                    #:owm owm-w58-14tanks)))
+  (check-true (reservations-have-sym? (macro-step-output-reservations out-w58-bl2) 'brood-lord)
+              "w58-p0-3b2: Ready GreaterSpire + live Corruptor at 115G places short T1-core Brood Lord reservation")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w58-bl2) 'hydralisk)
+                   (orders-have-sym? (macro-step-output-orders out-w58-bl2) 'corruptor))
+               "w58-p0-3b3: Short Brood Lord gas guard blocks Hydralisk/Corruptor from draining 115G away from BL morph")
+  (define inp-w58-h-decay
+    (mk-step-input #:frame 16500 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 500 #:gas 400 #:supply-used 130 #:supply-cap 180 #:larva-count 6
+                   #:mineral-harvesters 48 #:gas-harvesters 18 #:ready-bldgs z-w58-gspire-rdy
+                   #:units (hasheq 'drone 66 'queen 5 'corruptor 4 'hydralisk 8 'overlord 20)))
+  (define sc-w58-t4 (score-candidate-combat-units inp-w58-h-decay (hasheq 'siege-tank-sieged 4.0 'marine 16.0)))
+  (define sc-w58-t16 (score-candidate-combat-units inp-w58-h-decay (hasheq 'siege-tank-sieged 16.0 'marine 16.0)))
+  (check-true (< (hash-ref sc-w58-t16 'hydralisk 0.0) (* 0.72 (hash-ref sc-w58-t4 'hydralisk 1.0)))
+              "w58-p0-3b4: >= 12 Siege Tanks smoothly decays Hydralisk weight (~0.55x) vs 4 Tanks")
+
+  ;; (W58-P0-3C(i)) < 6:00 Mass-Reaper Protoss Gateway Surge + Robo/Nexus Block, Zerg Warren+Spine, Terran Anti-Cannon Tank Fast-Track
+  (define owm-w58-rpr3
+    (mk-owm-summary #:frame 4800 #:enemy-race 'Terran #:confirmed-bases 1
+                    #:believed-army-sup 6 #:believed-army-val 450 #:imminent-sup 8
+                    #:known-units (hasheq 'reaper 4) #:known-bldgs (hasheq 'orbital-command 1 'barracks 3)))
+  (define inp-w58-p-rpr
+    (mk-step-input #:frame 4800 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 420 #:gas 140 #:supply-used 24 #:supply-cap 39
+                   #:mineral-harvesters 18 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 1 'cybernetics-core 1 'shield-battery 1 'assimilator 2)
+                   #:open-slots (hasheq 'gateway 1 'townhall-any 1 'worker 24)
+                   #:units (hasheq 'probe 24 'stalker 1) #:owm owm-w58-rpr3))
+  (define ldg-w58-p-rpr (make-resource-ledger inp-w58-p-rpr))
+  (ledger-reserve! ldg-w58-p-rpr (ledger-request 'nexus 'worker-expand 'T1-core 'expand 400 0 0 'worker 0.0 1 #f 'test-nat))
+  (define st-w58-p-rpr (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-p-rpr #t)
+  (void (run-counter-comp-solver! st-w58-p-rpr ldg-w58-p-rpr inp-w58-p-rpr #f
+                                  (worker-expand-plan 'defend-rush 24 1 6.0 12.0 0.0 #f 0.0 #f)))
+  (check-true (and (for/or ([r (in-list (ledger-committed-requests ldg-w58-p-rpr))]) (eq? (ledger-request-id r) 'gateway))
+                   (not (for/or ([rv (in-list (resource-ledger-reservations ldg-w58-p-rpr))])
+                          (memq (ledger-request-id (ledger-reservation-req rv)) '(nexus robotics-facility)))))
+              "w58-p0-3c1a: Protoss < 6:00 vs >= 3 Reapers prunes Nexus/Robo escrow and builds 2nd Gateway")
+
+  (define st-w58-z-rpr (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-z-rpr #t)
+  (define out-w58-z-rpr
+    (step-macro-engine!
+     st-w58-z-rpr
+     (mk-step-input #:frame 5200 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 60 #:supply-used 28 #:supply-cap 44 #:larva-count 4
+                    #:mineral-harvesters 18 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+                    #:open-slots (hasheq 'townhall-any 2 'larva 4 'worker 21)
+                    #:units (hasheq 'drone 21 'queen 2 'zergling 8)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm owm-w58-rpr3)))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-w58-z-rpr) 'roach-warren)
+                   (orders-have-sym? (macro-step-output-orders out-w58-z-rpr) 'spine-crawler))
+              "w58-p0-3c1b: Zerg < 6:00 vs >= 3 Reapers promotes RoachWarren + mineral-line SpineCrawler")
+
+  (define fp-w58-cannon
+    (build-frame-perception
+     4200
+     (list (mk-fp-unit 1 'scv 32.0 32.0) (mk-fp-unit 2 'marine 36.0 32.0))
+     (list (mk-fp-unit 10 'command-center 32.0 32.0) (mk-fp-unit 11 'barracks 36.0 35.0) (mk-fp-unit 12 'refinery 30.0 36.0))
+     '() (list (mk-fp-unit 900 'photon-cannon 48.0 34.0) (mk-fp-unit 901 'pylon 50.0 34.0))
+     #:race 'Terran #:minerals 300 #:vespene 140 #:supply-used 22 #:supply-cap 31))
+  (define st-w58-t-can (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-t-can #t)
+  (define out-w58-t-can
+    (step-macro-engine!
+     st-w58-t-can
+     (mk-step-input #:frame 4200 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 300 #:gas 140 #:supply-used 22 #:supply-cap 31
+                    #:mineral-harvesters 15 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'command-center 1 'supply-depot 2 'barracks 1 'refinery 1)
+                    #:open-slots (hasheq 'barracks 1 'worker 18)
+                    #:units (hasheq 'scv 18 'marine 3)
+                    #:perception fp-w58-cannon
+                    #:owm (mk-owm-summary #:frame 4200 #:enemy-race 'Protoss #:confirmed-bases 1
+                                          #:believed-army-sup 4 #:believed-army-val 300
+                                          #:known-bldgs (hasheq 'forge 1 'photon-cannon 1 'pylon 1)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w58-t-can) 'factory)
+                  (reservations-have-sym? (macro-step-output-reservations out-w58-t-can) 'factory))
+              "w58-p0-3c1c: Terran < 8:00 with proxy Photon Cannon near home fast-tracks Factory at T0-survival")
+
+  ;; (W58-P0-3C(ii)) Gate 3rd Protoss tech branch (TemplarArchive) on >= 0.65x army parity during 4:00..7:30 (#5187317)
+  (define owm-w58-pvz-flood
+    (mk-owm-summary #:frame 7800 #:enemy-race 'Zerg #:confirmed-bases 3
+                    #:believed-army-sup 42 #:believed-army-val 2600
+                    #:known-units (hasheq 'roach 14 'hydralisk 8 'zergling 12)
+                    #:known-bldgs (hasheq 'hatchery 3 'lair 1 'roach-warren 1 'hydralisk-den 1)))
+  (define p-w58-2br-rdy
+    (hasheq 'nexus 3 'pylon 8 'gateway 4 'warp-gate 4 'cybernetics-core 1
+            'stargate 1 'twilight-council 1 'assimilator 6))
+  (define st-w58-ta-hold (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-ta-hold #t)
+  (define out-w58-ta-hold
+    (step-macro-engine!
+     st-w58-ta-hold
+     (mk-step-input #:frame 7800 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 520 #:gas 460 #:supply-used 62 #:supply-cap 94
+                    #:mineral-harvesters 36 #:gas-harvesters 12
+                    #:ready-bldgs p-w58-2br-rdy
+                    #:open-slots (hasheq 'warp-gate 4 'stargate 1 'worker 48)
+                    #:units (hasheq 'probe 48 'stalker 4 'zealot 2) ; ~900 army val < 0.65 * 2600 (1690)
+                    #:researched-upgrades '(warp-gate-research charge)
+                    #:owm owm-w58-pvz-flood)))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w58-ta-hold) 'templar-archive)
+                   (reservations-have-sym? (macro-step-output-reservations out-w58-ta-hold) 'templar-archive))
+               "w58-p0-3c2a: Protoss at 5:48 with 2 tech branches and < 0.65x army holds TemplarArchive")
+  ;; Preserve W55 unconditional ready-TemplarArchive -> PsiStorm even when army < 0.65x
+  (define st-w58-ta-storm (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-ta-storm #t)
+  (define out-w58-ta-storm
+    (step-macro-engine!
+     st-w58-ta-storm
+     (mk-step-input #:frame 7800 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 420 #:gas 360 #:supply-used 62 #:supply-cap 94
+                    #:mineral-harvesters 36 #:gas-harvesters 12
+                    #:ready-bldgs (hash-set p-w58-2br-rdy 'templar-archive 1)
+                    #:open-slots (hasheq 'warp-gate 4 'templar-archive 1 'worker 48)
+                    #:units (hasheq 'probe 48 'stalker 4 'zealot 2)
+                    #:researched-upgrades '(warp-gate-research charge)
+                    #:owm owm-w58-pvz-flood)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w58-ta-storm) 'psi-storm)
+                  (reservations-have-sym? (macro-step-output-reservations out-w58-ta-storm) 'psi-storm))
+              "w58-p0-3c2b: Ready TemplarArchive still immediately promotes PsiStorm even at < 0.65x army")
+
+  ;; (W58-P0-3C(iii)) PvP Zero-Void-Ray & Suppress Flux Vanes vs >= 4 Tempests or >= 12 Stalkers (#5185752)
+  (define inp-w58-pvp-stk
+    (mk-step-input #:frame 14500 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 720 #:gas 560 #:supply-used 116 #:supply-cap 170
+                   #:mineral-harvesters 44 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 14 'gateway 8 'warp-gate 8 'cybernetics-core 1
+                                         'twilight-council 1 'robotics-facility 2 'stargate 2 'fleet-beacon 1 'assimilator 8)
+                   #:open-slots (hasheq 'stargate 2 'fleet-beacon 1 'robotics-facility 2 'warp-gate 8 'worker 60)
+                   #:units (hasheq 'probe 60 'stalker 12 'immortal 3 'void-ray 2)
+                   #:researched-upgrades '(warp-gate-research blink charge)
+                   #:owm (mk-owm-summary #:frame 14500 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                                         #:believed-army-sup 68 #:believed-army-val 5200
+                                         #:known-units (hasheq 'stalker 16 'tempest 4 'archon 2)
+                                         #:known-bldgs (hasheq 'stargate 2 'fleet-beacon 1))))
+  (define sc-w58-pvp-stk (score-candidate-combat-units inp-w58-pvp-stk (hasheq 'stalker 16.0 'tempest 4.0 'archon 2.0)))
+  (check-true (<= (hash-ref sc-w58-pvp-stk 'void-ray 0.0) 1e-6)
+              "w58-p0-3c3a: PvP vs >= 4 Tempests / >= 12 Stalkers zeroes Void Ray score to 0.0")
+  (define st-w58-pvp-stk (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-pvp-stk #t)
+  (define out-w58-pvp-stk (step-macro-engine! st-w58-pvp-stk inp-w58-pvp-stk))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w58-pvp-stk) 'void-ray)
+                   (reservations-have-sym? (macro-step-output-reservations out-w58-pvp-stk) 'void-ray)
+                   (orders-have-sym? (macro-step-output-orders out-w58-pvp-stk) 'flux-vanes)
+                   (reservations-have-sym? (macro-step-output-reservations out-w58-pvp-stk) 'flux-vanes))
+               "w58-p0-3c3b: PvP vs >= 4 Tempests / >= 12 Stalkers emits 0 Void Ray and 0 Flux Vanes orders/reservations")
+
+  ;; (W58-P0-3C(iv)) Strictly gate weapon-refit (Yamato) on >= 1 live or building Battlecruiser (#5185242)
+  (define t-w58-fc-rdy
+    (hasheq 'orbital-command 4 'supply-depot 14 'barracks 6 'barracks-reactor 3 'barracks-techlab 3
+            'factory 3 'factory-techlab 3 'starport 2 'starport-techlab 1 'starport-reactor 1
+            'fusion-core 1 'engineering-bay 2 'armory 2 'refinery 6))
+  (define owm-w58-tvt-fc
+    (mk-owm-summary #:frame 14500 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 72 #:believed-army-val 5400
+                    #:known-units (hasheq 'siege-tank-sieged 10 'marine 24 'viking-fighter 8)
+                    #:known-bldgs (hasheq 'orbital-command 4 'factory 4 'starport 2)))
+  (define st-w58-yam0 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-yam0 #t)
+  (define out-w58-yam0
+    (step-macro-engine!
+     st-w58-yam0
+     (mk-step-input #:frame 14500 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 720 #:gas 540 #:supply-used 136 #:supply-cap 186
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs t-w58-fc-rdy
+                    #:open-slots (hasheq 'fusion-core 1 'starport-techlab 1 'factory-techlab 3 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 20 'siege-tank 8 'viking-fighter 8) ; 0 BCs!
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:owm owm-w58-tvt-fc)))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w58-yam0) 'weapon-refit)
+                   (reservations-have-sym? (macro-step-output-reservations out-w58-yam0) 'weapon-refit))
+               "w58-p0-3c4a: Ready FusionCore with 0 live/building Battlecruisers never researches weapon-refit")
+  (define st-w58-yam1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-yam1 #t)
+  (define out-w58-yam1
+    (step-macro-engine!
+     st-w58-yam1
+     (mk-step-input #:frame 14500 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 720 #:gas 540 #:supply-used 142 #:supply-cap 186
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs t-w58-fc-rdy
+                    #:open-slots (hasheq 'fusion-core 1 'starport-techlab 1 'factory-techlab 3 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 20 'siege-tank 8 'viking-fighter 8 'battlecruiser 1) ; 1 live BC!
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:owm owm-w58-tvt-fc)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w58-yam1) 'weapon-refit)
+              "w58-p0-3c4b: Ready FusionCore with >= 1 live Battlecruiser immediately researches weapon-refit")
+
+  ;; (W58-P0-3C(v)) Zerg live Missile supply > Melee supply selects zerg-missile-weapons-* over zerg-melee-weapons-* (#5187318)
+  (define st-w58-z-mis (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-z-mis #t)
+  (define out-w58-z-mis
+    (step-macro-engine!
+     st-w58-z-mis
+     (mk-step-input #:frame 10800 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 520 #:gas 420 #:supply-used 132 #:supply-cap 170 #:larva-count 4
+                    #:mineral-harvesters 42 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 1 'extractor 6)
+                    #:open-slots (hasheq 'larva 4 'evolution-chamber 1 'worker 54)
+                    #:units (hasheq 'drone 54 'queen 4 'roach 21 'ravager 14 'hydralisk 7 'zergling 20 'overlord 18)
+                    #:produced-units (hasheq 'zergling 120 'roach 24 'ravager 14 'hydralisk 8)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm (mk-owm-summary #:frame 10800 #:enemy-race 'Protoss #:confirmed-bases 3
+                                          #:believed-army-sup 60 #:believed-army-val 4400
+                                          #:known-units (hasheq 'stalker 18 'immortal 4 'zealot 8)))))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-w58-z-mis) 'zerg-missile-weapons-1)
+                   (not (orders-have-sym? (macro-step-output-orders out-w58-z-mis) 'zerg-melee-weapons-1)))
+              "w58-p0-3c5a: 21 Roaches+14 Ravagers+7 Hydras (98 sup) > 20 Lings (10 sup) researches zerg-missile-weapons-1 despite 120 cumulative Lings")
+  (define st-w58-z-mel (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w58-z-mel #t)
+  (define out-w58-z-mel
+    (step-macro-engine!
+     st-w58-z-mel
+     (mk-step-input #:frame 9600 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 520 #:gas 420 #:supply-used 98 #:supply-cap 140 #:larva-count 4
+                    #:mineral-harvesters 38 #:gas-harvesters 10
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'baneling-nest 1
+                                          'roach-warren 1 'evolution-chamber 1 'extractor 5)
+                    #:open-slots (hasheq 'larva 4 'evolution-chamber 1 'worker 48)
+                    #:units (hasheq 'drone 48 'queen 4 'zergling 44 'baneling 12 'roach 4 'overlord 14) ; 28 Melee > 8 Missile
+                    #:produced-units (hasheq 'zergling 90 'baneling 16 'roach 4)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm (mk-owm-summary #:frame 9600 #:enemy-race 'Protoss #:confirmed-bases 3
+                                          #:believed-army-sup 44 #:believed-army-val 3200
+                                          #:known-units (hasheq 'stalker 12 'zealot 10)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w58-z-mel) 'zerg-melee-weapons-1)
+              "w58-p0-3c5b: Negative control - 44 Zerglings+12 Banelings (28 sup) > 4 Roaches (8 sup) researches zerg-melee-weapons-1")
+
+  ;; (W58-P1-4C) TvT Multi-Factory Tank Parity (>= 2 by 6:30 on >= 2b, 4 on >= 5b vs >= 12 Tanks + TechLabs) (#5185242)
+  (define inp-w58-tvt-2b
+    (mk-step-input #:frame 9000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 420 #:gas 260 #:supply-used 64 #:supply-cap 86
+                   #:mineral-harvesters 28 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 8 'barracks 3 'barracks-techlab 1
+                                         'barracks-reactor 2 'factory 1 'factory-techlab 1 'starport 1 'refinery 3)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 2)
+                   #:units (hasheq 'scv 36 'marine 14 'siege-tank 3 'viking-fighter 2)
+                   #:owm (mk-owm-summary #:frame 9000 #:enemy-race 'Terran #:confirmed-bases 2
+                                         #:believed-army-sup 36 #:believed-army-val 2800
+                                         #:known-units (hasheq 'siege-tank-sieged 4 'marine 12 'viking-fighter 4))))
+  (define ldg-w58-tvt-2b (make-resource-ledger inp-w58-tvt-2b))
+  (run-infra-scaler! ldg-w58-tvt-2b inp-w58-tvt-2b #f
+                     (worker-expand-plan 'macro-expand 44 2 24.0 36.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.35 'siege-tank 0.35 'viking-fighter 0.20 'medivac 0.10))
+  (check-true (for/or ([r (in-list (ledger-committed-requests ldg-w58-tvt-2b))])
+                (eq? (ledger-request-id r) 'factory))
+              "w58-p1-4c1: 2-base TvT at 6:41 vs 4 Siege Tanks scales 1 -> 2 Factories")
+  (define inp-w58-tvt-5b
+    (mk-step-input #:frame 18000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 520 #:gas 360 #:supply-used 148 #:supply-cap 200
+                   #:mineral-harvesters 50 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'orbital-command 4 'planetary-fortress 1 'supply-depot 20
+                                         'barracks 8 'barracks-reactor 4 'barracks-techlab 4
+                                         'factory 3 'factory-techlab 3 'starport 2 'starport-reactor 1
+                                         'starport-techlab 1 'refinery 8 'armory 2 'engineering-bay 2)
+                   #:open-slots (hasheq 'worker 68 'townhall-any 5)
+                   #:units (hasheq 'scv 68 'marine 20 'siege-tank 10 'viking-fighter 10)
+                   #:owm (mk-owm-summary #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 4
+                                         #:believed-army-sup 92 #:believed-army-val 7200
+                                         #:known-units (hasheq 'siege-tank-sieged 14 'marine 18 'viking-fighter 10))))
+  (define ldg-w58-tvt-5b (make-resource-ledger inp-w58-tvt-5b))
+  (define addon-w58-tvt-5b
+    (run-infra-scaler! ldg-w58-tvt-5b inp-w58-tvt-5b #f
+                       (worker-expand-plan 'macro-expand 68 5 45.0 68.0 1.0 #t 0.0 #f)
+                       (hasheq 'marine 0.25 'siege-tank 0.40 'viking-fighter 0.25 'medivac 0.10)))
+  (check-true (and (for/or ([r (in-list (ledger-committed-requests ldg-w58-tvt-5b))])
+                     (eq? (ledger-request-id r) 'factory))
+                   (>= (hash-ref addon-w58-tvt-5b 'factory-techlab 0) 3))
+              "w58-p1-4c2: 5-base TvT vs 14 Siege Tanks scales 3 -> 4 Factories with >= 3 Factory TechLabs"))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

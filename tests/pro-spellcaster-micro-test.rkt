@@ -1204,7 +1204,65 @@
                                                       #:researched-upgrades '(metabolic-boost)
                                                       #:neural-parasite-researched? #f
                                                       #:current-frame 18110))
-                  "W56-P1-5C: Infestor without neural-parasite upgrade must not cast NeuralParasite"))))
+                  "W56-P1-5C: Infestor without neural-parasite upgrade must not cast NeuralParasite"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 14. Wave 58 Lane 2 (W58-P1-4A): Excess High Templar (<75e) Archon Merge
+   ;; --------------------------------------------------------------------------
+   (test-case "W58-P1-4A (#5185752): >=4 HTs with >=2 <75e merge excess pairs into Archon (1766) while preserving >=2 >=75e Storm HTs"
+     ;; (a) 4 HTs (2 at 85e + 2 at 60e) + Bio clump -> 85e HTs cast Psi Storm FIRST, 60e pair merges into Archon!
+     (define ht-hi1 (mk-unit 'high-templar 60.0 60.0 #:id 803001 #:energy 85.0))
+     (define ht-hi2 (mk-unit 'high-templar 61.0 60.0 #:id 803002 #:energy 85.0))
+     (define ht-lo1 (mk-unit 'high-templar 60.0 62.0 #:id 803003 #:energy 60.0))
+     (define ht-lo2 (mk-unit 'high-templar 61.5 62.0 #:id 803004 #:energy 55.0))
+     (define e-bio-clump (list (mk-unit 'marine 69.0 59.5 #:id 803901)
+                               (mk-unit 'marine 69.0 60.0 #:id 803902)
+                               (mk-unit 'marauder 69.0 60.5 #:id 803903)))
+     (define d-ht58
+       (plan-protoss-spellcaster-micro (list ht-hi1 ht-hi2 ht-lo1 ht-lo2) e-bio-clump
+                                       #:psi-storm-researched? #t #:current-frame 19000))
+     (check-not-false (ormap (lambda (d) (and (eq? (spell-directive-ability d) 'psi-storm)
+                                              (memv (spell-directive-caster-tag d) '(803001 803002)))) d-ht58)
+                      "W58-P1-4A: >=75e High Templars cast Psi Storm FIRST (Storm-before-Archon invariant preserved)")
+     (check-not-false (ormap (lambda (d) (and (eq? (spell-directive-ability d) 'morph-archon)
+                                              (memv (spell-directive-caster-tag d) '(803003 803004))
+                                              (memv (spell-directive-target-tag d) '(803003 803004)))) d-ht58)
+                      "W58-P1-4A: Excess <75e HT pair merges into Archon when >=4 HTs are alive")
+     (check-false (ormap (lambda (d) (and (eq? (spell-directive-ability d) 'morph-archon)
+                                          (or (memv (spell-directive-caster-tag d) '(803001 803002))
+                                              (memv (spell-directive-target-tag d) '(803001 803002))))) d-ht58)
+                  "W58-P1-4A: >=75e Storm HTs are NEVER merged into Archon")
+
+     ;; (b) 4 HTs all <75e (70e, 65e, 55e, 50e) -> merges lowest pair (50e+55e), reserves 65e+70e to reach 75e for Storm!
+     (define ht-c1 (mk-unit 'high-templar 60.0 60.0 #:id 803011 #:energy 70.0))
+     (define ht-c2 (mk-unit 'high-templar 61.0 60.0 #:id 803012 #:energy 65.0))
+     (define ht-c3 (mk-unit 'high-templar 60.0 62.0 #:id 803013 #:energy 55.0))
+     (define ht-c4 (mk-unit 'high-templar 61.0 62.0 #:id 803014 #:energy 50.0))
+     (define d-ht58b
+       (plan-protoss-spellcaster-micro (list ht-c1 ht-c2 ht-c3 ht-c4) '()
+                                       #:psi-storm-researched? #t #:current-frame 19040))
+     (define merges-b (filter (lambda (d) (eq? (spell-directive-ability d) 'morph-archon)) d-ht58b))
+     (check-equal? (length merges-b) 1 "W58-P1-4A: Merges 1 excess pair while keeping 2 highest-energy HTs charging for Storm")
+     (check-not-false (and (memv (spell-directive-caster-tag (first merges-b)) '(803013 803014))
+                           (memv (spell-directive-target-tag (first merges-b)) '(803013 803014)))
+                      "W58-P1-4A: Merges lowest-energy pair (50e+55e) first")
+
+     ;; (c) Section C proactive batch merge in squad-abilities.rkt: 4 idle HTs (2x85e + 2x58e) emits exact 2-tag 'archon-warp (1766)!
+     (define fp-ht58 (build-frame-perception 19100 (list ht-hi1 ht-hi2 ht-lo1 ht-lo2)
+                                             (list (mk-bldg 'nexus 32.0 32.0 #:id 803000)) '() '() #:race 'Protoss))
+     (define sv-ht58 (squad-view 'main-army 'stage '(803001 803002 803003 803004) #f 60.5 61.0 8.0 #f))
+     (define bud-ht58 (make-default-fairplay-tactical-budget
+                       #:frame 19100 #:cam-x 60.5 #:cam-y 61.0 #:camera-fixated? #t
+                       #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define-values (ab-bs _ab-acted)
+       (step-squad-abilities! (make-squad-ability-state) fp-ht58 sv-ht58 bud-ht58 (make-order-ledger)
+                              #:ally-upgrades '(psi-storm)))
+     (define aw-b (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'archon-warp)) ab-bs))
+     (check-not-false aw-b "W58-P1-4A (squad-abilities): Emits batched 'archon-warp (1766) for excess <75e HT pair")
+     (check-equal? (length (tactical-command-batch-unit-tags aw-b)) 2 "W58-P1-4A: Exact 2-tag Archon warp pair")
+     (check-not-false (and (memv 803003 (tactical-command-batch-unit-tags aw-b))
+                           (memv 803004 (tactical-command-batch-unit-tags aw-b)))
+                      "W58-P1-4A: Merges the two <75e HTs while preserving both 85e Storm HTs"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)
