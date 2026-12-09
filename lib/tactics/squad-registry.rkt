@@ -150,6 +150,24 @@
           'siege-tank #t 'siege-tank-sieged #t
           'lurker #t 'lurker-mp #t 'lurker-burrowed #t 'lurker-mp-burrowed #t))
 
+;; W53-P0-3: Only true long-range (>=9t) / anti-siege siege-breakers count toward breaking
+;; an entrenched >=3 Sieged Tank wall or SCV-repaired Planetary Fortress.
+;; Short-range ground units (Roach 4t, Hydra 6t, Queen 5t, Ling/Bane/Bio/Zealot/Stalker) and
+;; air-only/support flyers (Overlord, Overseer, Corruptor, Viking, Medivac, Phoenix) never count!
+(define TRUE-TANK-SIEGE-BREAKER-SYMS
+  (hasheq 'ravager #t 'lurker #t 'lurker-mp #t 'lurker-burrowed #t 'lurker-mp-burrowed #t
+          'brood-lord #t 'broodlord #t 'viper #t 'tempest #t 'colossus #t
+          'disruptor #t 'disruptor-phased #t 'carrier #t 'battlecruiser #t
+          'liberator #t 'liberator-ag #t 'banshee #t 'void-ray #t
+          'swarm-host #t 'swarm-host-mp #t))
+
+(define TRUE-PF-SIEGE-BREAKER-SYMS
+  (hasheq 'ravager #t 'lurker #t 'lurker-mp #t 'lurker-burrowed #t 'lurker-mp-burrowed #t
+          'brood-lord #t 'broodlord #t 'viper #t 'siege-tank #t 'siege-tank-sieged #t
+          'tempest #t 'colossus #t 'disruptor #t 'disruptor-phased #t 'immortal #t
+          'carrier #t 'battlecruiser #t 'liberator #t 'liberator-ag #t
+          'banshee #t 'void-ray #t 'swarm-host #t 'swarm-host-mp #t))
+
 (define CHANGELING-SYMS
   (hasheq 'changeling #t 'changeling-zealot #t 'changeling-marine #t
           'changeling-marine-shield #t 'changeling-zergling #t 'changeling-zergling-wings #t))
@@ -2179,43 +2197,84 @@
              base-pts)))
   (hash-set! v-ht 'base-center-cands base-center-cands)
 
-  (define (fortification-equiv-near px py)
-    (define vis-fort
-      (for/fold ([feq 0.0]) ([ee (in-list (fp-grid-query-radius enemy-g px py 15.0))]) ; physics: 15.0t Siege Tank / PF / Cannon choke radius
-        (fl+ feq
-             (case (fp-entry-sym ee)
-               [(planetary-fortress) 2.2] ; governor-param: Planetary Fortress choke weight
-               [(siege-tank-sieged) 1.3]  ; governor-param: Sieged Tank choke weight
-               [(lurker-burrowed lurker-mp-burrowed) 1.2]
-               [(liberator-ag) 1.0]
-               [(bunker) 1.0]
-               [(photon-cannon) 0.9]
-               [(siege-tank) 0.75]
-               [(spine-crawler) 0.75]
-               [(shield-battery) 0.65]
-               [else 0.0]))))
-    (define owm-fort
-      (if (not (opponent-world-model? owm))
-          0.0
-          (for/fold ([ofeq 0.0]) ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+  ;; W53-P1-4: Pre-extract visible + non-visible OWM fortifications once into flat flvectors
+  ;; so `fortification-equiv-near` runs in O(|forts|) with zero grid/hash allocations per enemy.
+  (define-values (fort-x-fv fort-y-fv fort-w-fv fort-n)
+    (let ()
+      (define fx-rev '())
+      (define fy-rev '())
+      (define fw-rev '())
+      (for ([i (in-range enemy-n)])
+        (define ee (vector-ref enemy-v i))
+        (define w
+          (case (fp-entry-sym ee)
+            [(planetary-fortress) 2.2] ; governor-param: Planetary Fortress choke weight
+            [(siege-tank-sieged) 1.3]  ; governor-param: Sieged Tank choke weight
+            [(lurker-burrowed lurker-mp-burrowed) 1.2]
+            [(liberator-ag) 1.0]
+            [(bunker) 1.0]
+            [(photon-cannon) 0.9]
+            [(siege-tank) 0.75]
+            [(spine-crawler) 0.75]
+            [(shield-battery) 0.65]
+            [else 0.0]))
+        (when (fl> w 0.0)
+          (set! fx-rev (cons (fp-entry-x ee) fx-rev))
+          (set! fy-rev (cons (fp-entry-y ee) fy-rev))
+          (set! fw-rev (cons w fw-rev))))
+      (when (opponent-world-model? owm)
+        (for ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+          (define bsym (tracked-enemy-bldg-canon-type rec))
+          (define w
+            (case bsym
+              [(planetary-fortress) 2.2]
+              [(bunker) 1.0]
+              [(photon-cannon) 0.9]
+              [(spine-crawler) 0.75]
+              [(shield-battery) 0.65]
+              [else 0.0]))
+          (when (fl> w 0.0)
             (define bx (tracked-enemy-bldg-x rec))
             (define by (tracked-enemy-bldg-y rec))
-            (define bsym (tracked-enemy-bldg-canon-type rec))
-            (define w
-              (case bsym
-                [(planetary-fortress) 2.2]
-                [(bunker) 1.0]
-                [(photon-cannon) 0.9]
-                [(spine-crawler) 0.75]
-                [(shield-battery) 0.65]
-                [else 0.0]))
-            (if (and (fl> w 0.0)
-                     (fl<= (dist2d px py bx by) 15.0) ; physics: 15.0t known static fortification radius
-                     (not (fp-grid-ormap-within enemy-g bx by 2.0
-                                                (lambda (ve _d2) (eq? (fp-entry-sym ve) bsym)))))
-                (fl+ ofeq w)
-                ofeq))))
-    (fl+ vis-fort owm-fort))
+            (unless (fp-grid-ormap-within enemy-g bx by 2.0
+                                          (lambda (ve _d2) (eq? (fp-entry-sym ve) bsym)))
+              (set! fx-rev (cons bx fx-rev))
+              (set! fy-rev (cons by fy-rev))
+              (set! fw-rev (cons w fw-rev))))))
+      (define n (length fx-rev))
+      (define fxs (make-flvector n 0.0))
+      (define fys (make-flvector n 0.0))
+      (define fws (make-flvector n 0.0))
+      (for ([idx (in-range n)] [x (in-list fx-rev)] [y (in-list fy-rev)] [w (in-list fw-rev)])
+        (flvector-set! fxs idx x)
+        (flvector-set! fys idx y)
+        (flvector-set! fws idx w))
+      (values fxs fys fws n)))
+
+  (define (fortification-equiv-near px py)
+    (for/fold ([feq 0.0]) ([i (in-range fort-n)])
+      (define dx (fl- px (flvector-ref fort-x-fv i)))
+      (if (fl<= (flabs dx) 15.0) ; physics: 15.0t Siege Tank / PF / Cannon choke radius
+          (let ([dy (fl- py (flvector-ref fort-y-fv i))])
+            (if (and (fl<= (flabs dy) 15.0)
+                     (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 225.0)) ; physics: 15.0^2 = 225.0
+                (fl+ feq (flvector-ref fort-w-fv i))
+                feq))
+          feq)))
+
+  (define ab-n (length ally-bldg-pts))
+  (define ab-x-fv (make-flvector ab-n 0.0))
+  (define ab-y-fv (make-flvector ab-n 0.0))
+  (for ([i (in-range ab-n)] [abp (in-list ally-bldg-pts)])
+    (flvector-set! ab-x-fv i (car abp))
+    (flvector-set! ab-y-fv i (cdr abp)))
+  (define (point-near-ally-bldg? ex ey rad rad2)
+    (for/or ([i (in-range ab-n)])
+      (define dx (fl- ex (flvector-ref ab-x-fv i)))
+      (and (fl<= (flabs dx) rad)
+           (let ([dy (fl- ey (flvector-ref ab-y-fv i))])
+             (and (fl<= (flabs dy) rad)
+                  (fl<= (fl+ (fl* dx dx) (fl* dy dy)) rad2))))))
 
   (define max-vis-th-fort
     (for/fold ([mf 0.0]) ([eth (in-list obj-eths)])
@@ -2277,17 +2336,13 @@
               999.0
               (for/fold ([md 999.0]) ([bp (in-list base-pts)])
                 (flmin md (dist2d ex ey (car bp) (cdr bp))))))
-        (define near-own-bldg-18?
-          (for/or ([abp (in-list ally-bldg-pts)])
-            (fl<= (dist2d ex ey (car abp) (cdr abp)) 18.0))) ; physics: <=18.0t owned structure combat leash
-        (define near-own-bldg?
-          (for/or ([abp (in-list ally-bldg-pts)])
-            (fl<= (dist2d ex ey (car abp) (cdr abp)) 16.0))) ; physics: 16.0t owned structure threat perimeter
         (define threatens-own-terr?
           (and (pair? base-pts)
+               army-near-home?
                (if th-18t-obj-leash?
-                   near-own-bldg-18?
-                   (or (fl<= d-own-base 28.0) near-own-bldg?)))) ; physics: <=28.0t owned-base threat perimeter
+                   (point-near-ally-bldg? ex ey 18.0 324.0) ; physics: <=18.0t owned structure combat leash
+                   (or (fl<= d-own-base 28.0) ; physics: <=28.0t owned-base threat perimeter
+                       (point-near-ally-bldg? ex ey 16.0 256.0))))) ; physics: 16.0t owned structure threat perimeter
         (define is-worker? (not (not (memq sym '(scv probe drone drone-burrowed)))))
         (define is-bldg? (or (entry-is-real-enemy-bldg? ee) (entry-is-flying-enemy-bldg? ee)))
         (define is-th?
@@ -5199,11 +5254,130 @@
              (hash-set! v-sweep-ht 'active-sweep-is-air-corner? #t)
              (values #f h-tgt)])])]))
 
+  ;; W53-P1-4: Partition tags/entries once and pre-extract real & active-combat enemy flvectors
+  ;; before the per-squad evaluation loop to eliminate repeated O(N) hash scans and O(N*M) grid queries.
+  (define final-tags-by-sid (make-hasheq))
+  (for ([(t sid0) (in-hash (squad-registry-tag-owner reg))])
+    (hash-set! final-tags-by-sid sid0 (cons t (hash-ref final-tags-by-sid sid0 '()))))
+  (define final-ents-by-sid (make-hasheq))
+  (for ([sid0 (in-list REGISTRY-SQUAD-IDS)])
+    (define stags (sort (hash-ref final-tags-by-sid sid0 '()) <))
+    (hash-set! final-tags-by-sid sid0 stags)
+    (hash-set! final-ents-by-sid sid0
+               (for/fold ([acc '()]) ([t (in-list stags)])
+                 (define ee (hash-ref alive-map t #f))
+                 (if ee (cons ee acc) acc))))
+
+  (define-values (re-x-fv re-y-fv re-wkr-vec re-geyser-vec re-n re-any-geyser? ac-x-fv ac-y-fv ac-n)
+    (let* ([eg0 (frame-perception-enemy-all-grid fp)]
+           [ev0 (spatial-grid-entries eg0)]
+           [en0 (spatial-grid-count eg0)])
+      (define rxs '()) (define rys '()) (define rwks '()) (define rgys '())
+      (define any-g? #f)
+      (define axs '()) (define ays '())
+      (for ([i (in-range en0)])
+        (define ee (vector-ref ev0 i))
+        (define sym (fp-entry-sym ee))
+        (define ex (fp-entry-x ee))
+        (define ey (fp-entry-y ee))
+        (unless (hash-ref ENDGAME-NOISE-SYMS sym #f)
+          (define is-g? (and (hash-ref GAS-GEYSER-BLDG-SYMS sym #f) #t))
+          (define is-nwkr?
+            (and (not (entry-is-real-enemy-bldg? ee))
+                 (not (not (memq sym '(scv probe drone drone-burrowed))))))
+          (when is-g? (set! any-g? #t))
+          (set! rxs (cons ex rxs))
+          (set! rys (cons ey rys))
+          (set! rwks (cons is-nwkr? rwks))
+          (set! rgys (cons is-g? rgys)))
+        (when (and (not (fp-entry-bldg? ee))
+                   (fp-entry-combat? ee)
+                   (not (entry-is-hallucination? ee)))
+          (set! axs (cons ex axs))
+          (set! ays (cons ey ays))))
+      (define rn (length rxs))
+      (define rxfv (make-flvector rn 0.0))
+      (define ryfv (make-flvector rn 0.0))
+      (define rwv (make-vector rn #f))
+      (define rgv (make-vector rn #f))
+      (for ([i (in-range rn)] [x (in-list rxs)] [y (in-list rys)] [w (in-list rwks)] [g (in-list rgys)])
+        (flvector-set! rxfv i x)
+        (flvector-set! ryfv i y)
+        (vector-set! rwv i w)
+        (vector-set! rgv i g))
+      (define an (length axs))
+      (define axfv (make-flvector an 0.0))
+      (define ayfv (make-flvector an 0.0))
+      (for ([i (in-range an)] [x (in-list axs)] [y (in-list ays)])
+        (flvector-set! axfv i x)
+        (flvector-set! ayfv i y))
+      (values rxfv ryfv rwv rgv rn any-g? axfv ayfv an)))
+
+  (define (entries-have-active-combat-within? es rad)
+    (if (or (null? es) (= ac-n 0))
+        #f
+        (let ()
+          (define rad2 (fl* rad rad))
+          (define-values (min-x max-x min-y max-y)
+            (for/fold ([mnx 1e9] [mxx -1e9] [mny 1e9] [mxy -1e9]) ([ee (in-list es)])
+              (define x (fp-entry-x ee)) (define y (fp-entry-y ee))
+              (values (flmin mnx x) (flmax mxx x) (flmin mny y) (flmax mxy y))))
+          (define bx0 (fl- min-x rad)) (define bx1 (fl+ max-x rad))
+          (define by0 (fl- min-y rad)) (define by1 (fl+ max-y rad))
+          (define cands-x '()) (define cands-y '())
+          (for ([i (in-range ac-n)])
+            (define ex (flvector-ref ac-x-fv i))
+            (define ey (flvector-ref ac-y-fv i))
+            (when (and (fl>= ex bx0) (fl<= ex bx1) (fl>= ey by0) (fl<= ey by1))
+              (set! cands-x (cons ex cands-x))
+              (set! cands-y (cons ey cands-y))))
+          (define cn (length cands-x))
+          (if (= cn 0)
+              #f
+              (let ([cxfv (make-flvector cn 0.0)]
+                    [cyfv (make-flvector cn 0.0)])
+                (for ([i (in-range cn)] [x (in-list cands-x)] [y (in-list cands-y)])
+                  (flvector-set! cxfv i x)
+                  (flvector-set! cyfv i y))
+                (for/or ([ee (in-list es)])
+                  (define ux (fp-entry-x ee))
+                  (define uy (fp-entry-y ee))
+                  (for/or ([i (in-range cn)])
+                    (define dx (fl- ux (flvector-ref cxfv i)))
+                    (and (fl<= (flabs dx) rad)
+                         (let ([dy (fl- uy (flvector-ref cyfv i))])
+                           (and (fl<= (flabs dy) rad)
+                                (fl<= (fl+ (fl* dx dx) (fl* dy dy)) rad2)))))))))))
+
+  ;; Hoist main-army / reinforce-staging invariants once outside the per-squad loop
+  (define main-ents-now (hash-ref final-ents-by-sid 'main-army '()))
+  (define-values (mx my msup _ms)
+    (entries-centroid-and-supply main-ents-now (car stage-anchor) (cdr stage-anchor)))
+  (define-values (mvx mvy mvsup)
+    (compute-vanguard-locus-and-supply main-ents-now (car obj-xy) (cdr obj-xy) mx my))
+  (define reinf-ents-now (hash-ref final-ents-by-sid 'reinforce-staging '()))
+  (define-values (rcx-now rcy-now reinf-pending-sup _rsp-now)
+    (entries-centroid-and-supply reinf-ents-now (car stage-anchor) (cdr stage-anchor)))
+  (define main-engaged-now?
+    (entries-have-active-combat-within? main-ents-now 22.0)) ; physics: 22.0t active enemy engagement horizon
+  (define convoy-rear-stage-xy
+    (let* ([sdx (fl- (car stage-anchor) mvx)]
+           [sdy (fl- (cdr stage-anchor) mvy)]
+           [sd (flsqrt (fl+ (fl* sdx sdx) (fl* sdy sdy)))]
+           [cand-xy
+            (if (fl<= sd CONVOY-REAR-STAGING-OFFSET-TILES)
+                stage-anchor
+                (cons (fl+ mvx (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdx sd)))
+                      (fl+ mvy (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdy sd)))))])
+      (if (fp-active-enemy-combat-within? fp (car cand-xy) (cdr cand-xy) 18.0) ; physics: 18.0t flank ambush fallback to safe stage-anchor
+          stage-anchor
+          cand-xy)))
+
   (define views-rev '())
   (for ([sid (in-list REGISTRY-SQUAD-IDS)])
     (define sq (hash-ref (squad-registry-squads reg) sid))
-    (define tags (squad-registry-tags-for reg sid))
-    (define ents (entries-for sid))
+    (define tags (hash-ref final-tags-by-sid sid '()))
+    (define ents (hash-ref final-ents-by-sid sid '()))
     (cond
       [(null? ents)
        (set-squad-record-state! sq 'regroup)
@@ -5229,33 +5403,10 @@
        (define cohere-r
          (clamp-fl (fl+ COHERE-BASE-RADIUS (fl* COHERE-PER-UNIT-SLOPE (exact->inexact (length ents))))
                    COHERE-MIN-RADIUS COHERE-MAX-RADIUS))
-       (define main-ents-now (entries-for 'main-army))
-       (define-values (mx my msup _ms)
-         (entries-centroid-and-supply main-ents-now (car stage-anchor) (cdr stage-anchor)))
-       (define-values (mvx mvy mvsup)
-         (compute-vanguard-locus-and-supply main-ents-now (car obj-xy) (cdr obj-xy) mx my))
-       (define reinf-ents-now (entries-for 'reinforce-staging))
-       (define-values (rcx-now rcy-now reinf-pending-sup _rsp-now)
-         (entries-centroid-and-supply reinf-ents-now (car stage-anchor) (cdr stage-anchor)))
        (define main-cur-order
          (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)))
-       (define main-engaged-now?
-         (for/or ([ee (in-list main-ents-now)])
-           (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 22.0))) ; physics: 22.0t active enemy engagement horizon
        (define main-active-front?
          (or (memq main-cur-order '(commit retreat)) main-engaged-now?))
-       (define convoy-rear-stage-xy
-         (let* ([sdx (fl- (car stage-anchor) mvx)]
-                [sdy (fl- (cdr stage-anchor) mvy)]
-                [sd (flsqrt (fl+ (fl* sdx sdx) (fl* sdy sdy)))]
-                [cand-xy
-                 (if (fl<= sd CONVOY-REAR-STAGING-OFFSET-TILES)
-                     stage-anchor
-                     (cons (fl+ mvx (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdx sd)))
-                           (fl+ mvy (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdy sd)))))])
-           (if (fp-active-enemy-combat-within? fp (car cand-xy) (cdr cand-xy) 18.0) ; physics: 18.0t flank ambush fallback to safe stage-anchor
-               stage-anchor
-               cand-xy)))
        (define convoy-staged-at-rear-pocket?
          (and (fl<= sp80 cohere-r)
               (fl<= (dist2d cx cy (car convoy-rear-stage-xy) (cdr convoy-rear-stage-xy)) 9.0))) ; physics: <=9.0t arrived at 23.0t rear pocket
@@ -5463,17 +5614,83 @@
          (flmax (fl* sup 62.5) raw-squad-val)) ; physics: 62.5 fallback floor per supply
        (define ally-aa-share-fl
          (clamp-fl (fl/ raw-squad-aa-val (flmax 1.0 raw-squad-val)) 0.0 1.0))
+       ;; W53-P1-4: Bbox-filtered shrinking-d2 scan over pre-extracted real enemy flvectors (eliminates 14k+ grid queries/tick)
        (define vanguard-enemy-dist
-         (for/fold ([md 999.0]) ([ee (in-list ents)])
-           (define ne (nearest-real-enemy-entry fp (fp-entry-x ee) (fp-entry-y ee) 26.0
-                                                #:building-hunt-only? bldg-hunt-mode?
-                                                #:ally-has-aa? #t))
-           (if ne
-               (flmin md (dist2d (fp-entry-x ee) (fp-entry-y ee) (fp-entry-x ne) (fp-entry-y ne)))
-               md)))
+         (if (or (null? ents) (= re-n 0))
+             999.0
+             (let ()
+               (define-values (mnx mxx mny mxy)
+                 (for/fold ([a 1e9] [b -1e9] [c 1e9] [d -1e9]) ([ee (in-list ents)])
+                   (define x (fp-entry-x ee)) (define y (fp-entry-y ee))
+                   (values (flmin a x) (flmax b x) (flmin c y) (flmax d y))))
+               (define bx0 (fl- mnx 26.0)) (define bx1 (fl+ mxx 26.0)) ; physics: 26.0t vanguard proximity scan
+               (define by0 (fl- mny 26.0)) (define by1 (fl+ mxy 26.0))
+               (define cxs '()) (define cys '()) (define cgys '())
+               (define has-g? #f)
+               (for ([i (in-range re-n)])
+                 (define ex (flvector-ref re-x-fv i))
+                 (define ey (flvector-ref re-y-fv i))
+                 (when (and (fl>= ex bx0) (fl<= ex bx1)
+                            (fl>= ey by0) (fl<= ey by1)
+                            (not (and bldg-hunt-mode? (vector-ref re-wkr-vec i))))
+                   (define g? (and re-any-geyser? (vector-ref re-geyser-vec i)))
+                   (when g? (set! has-g? #t))
+                   (set! cxs (cons ex cxs))
+                   (set! cys (cons ey cys))
+                   (when re-any-geyser? (set! cgys (cons g? cgys)))))
+               (define cn (length cxs))
+               (cond
+                 [(= cn 0) 999.0]
+                 [(not has-g?)
+                  (define cxfv (make-flvector cn 0.0))
+                  (define cyfv (make-flvector cn 0.0))
+                  (for ([i (in-range cn)] [x (in-list cxs)] [y (in-list cys)])
+                    (flvector-set! cxfv i x)
+                    (flvector-set! cyfv i y))
+                  (define-values (best-d best-d2)
+                    (for/fold ([md 26.0001] [md2 676.0052]) ([ee (in-list ents)])
+                      (define ax (fp-entry-x ee))
+                      (define ay (fp-entry-y ee))
+                      (for/fold ([d1 md] [d12 md2]) ([i (in-range cn)])
+                        (define dx (fl- ax (flvector-ref cxfv i)))
+                        (if (fl< (flabs dx) d1)
+                            (let ([dy (fl- ay (flvector-ref cyfv i))])
+                              (if (fl< (flabs dy) d1)
+                                  (let ([d2 (fl+ (fl* dx dx) (fl* dy dy))])
+                                    (if (fl< d2 d12)
+                                        (values (flsqrt d2) d2)
+                                        (values d1 d12)))
+                                  (values d1 d12)))
+                            (values d1 d12)))))
+                  (if (fl<= best-d 26.0) best-d 999.0)]
+                 [else
+                  (define cxfv (make-flvector cn 0.0))
+                  (define cyfv (make-flvector cn 0.0))
+                  (define cgv (make-vector cn #f))
+                  (for ([i (in-range cn)] [x (in-list cxs)] [y (in-list cys)] [g (in-list cgys)])
+                    (flvector-set! cxfv i x)
+                    (flvector-set! cyfv i y)
+                    (vector-set! cgv i g))
+                  (for/fold ([md 999.0]) ([ee (in-list ents)])
+                    (define ax (fp-entry-x ee))
+                    (define ay (fp-entry-y ee))
+                    (define-values (beff braw)
+                      (for/fold ([be 1e9] [br 999.0]) ([i (in-range cn)])
+                        (define dx (fl- ax (flvector-ref cxfv i)))
+                        (if (fl<= (flabs dx) 26.0)
+                            (let ([dy (fl- ay (flvector-ref cyfv i))])
+                              (if (fl<= (flabs dy) 26.0)
+                                  (let ([d2 (fl+ (fl* dx dx) (fl* dy dy))])
+                                    (if (fl<= d2 676.0) ; physics: 26.0^2 = 676.0
+                                        (let* ([rd (flsqrt d2)]
+                                               [ed (if (vector-ref cgv i) (fl+ rd 16.0) rd)])
+                                          (if (fl< ed be) (values ed rd) (values be br)))
+                                        (values be br)))
+                                  (values be br)))
+                            (values be br))))
+                    (if (fl< beff 1e8) (flmin md braw) md))]))))
        (define active-combat-contact?
-         (for/or ([ee (in-list ents)])
-           (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 18.0))) ; physics: 18.0t active combat / Tempest shell contact
+         (entries-have-active-combat-within? ents 18.0)) ; physics: 18.0t active combat / Tempest shell contact
 
        ;; Harass Prong Dual-Threshold Schmitt Hysteresis (`enter <= 16.0t`, `exit >= 24.0t`) + `>= 64f` Mode Dwell
        (define-values (harass-threat-outranges-or-outguns? harass-min-threat-dist harass-latch-frame)
@@ -6244,7 +6461,7 @@
               (fl> ally-air-ground-dps 0.0))) ; physics: positive allied air-to-ground DPS
        (define raw-can-reinforce-army?
          (or (pair? (frame-perception-ally-tech-bldgs fp))
-             (pair? (entries-for 'reinforce-staging))
+             (pair? reinf-ents-now)
              (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
                (define psym (if (fp-entry? pe) (fp-entry-sym pe) (rec-sym pe)))
                (not (memq psym '(command-center orbital-command planetary-fortress
@@ -6475,51 +6692,93 @@
               (not harass-threat-outranges-or-outguns?)
               (for/and ([ee (in-list ents)]) (fp-entry-air? ee))))
 
-       ;; W48-OPEN-4B, W48-OPEN-2 & W51-P0-2: Anti-Tank-Line (#5185911/#5185904) & Anti-Cannon-Wall Ling (#5186147) Suicide Guards
+       ;; Shared squad cohesion & ground-ratio metrics (reused by Anti-Tank, Anti-PF, and Anti-Deathball guards)
+       (define-values (db-coh-10t-sup db-tot-combat-sup db-gnd-combat-sup)
+         (for/fold ([in10 0.0] [tot 0.0] [gnd 0.0]) ([ae (in-list ents)])
+           (define asym (fp-entry-sym ae))
+           (if (or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
+                   (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
+               (values in10 tot gnd)
+               (let ([usup (flmax 0.5 (fp-entry-sup ae))]
+                     [d-c (dist2d (fp-entry-x ae) (fp-entry-y ae) cx cy)])
+                 (values (if (fl<= d-c DEATHBALL-COHESION-RADIUS) (fl+ in10 usup) in10)
+                         (fl+ tot usup)
+                         (if (fp-entry-air? ae) gnd (fl+ gnd usup)))))))
+       (define sq-cohesion-10t-frac
+         (if (fl> db-tot-combat-sup 0.0) (fl/ db-coh-10t-sup db-tot-combat-sup) 1.0))
+       (define sq-ground-army?
+         (and (fl> db-tot-combat-sup 0.0)
+              (fl>= db-gnd-combat-sup (fl* 0.50 db-tot-combat-sup)))) ; physics: >=50% ground combat supply
+       (define sq-cohesive-surround?
+         (and (fl>= sq-cohesion-10t-frac DEATHBALL-MIN-COHESION-FRAC) ; governor-param: >=55% supply clustered within 10t
+              (fl<= sp80 (flmax cohere-r 12.0)))) ; physics: <=max(cohere-r, 12.0t) concave surround, never single-file trickle
+
+       ;; W48-OPEN-4B, W48-OPEN-2, W51-P0-2 & W53-P0-3: Anti-Tank-Line (#5185911/#5185904/#5186374) & Anti-Cannon-Wall Suicide Guards
        (define eval-vis-sieged-tanks
          (let* ([eg-st (frame-perception-enemy-all-grid fp)]
-                [cnt-obj
-                 (for/sum ([ee (in-list (fp-grid-query-radius eg-st eval-x eval-y 16.0))]) ; physics: 16.0t entrenched Tank-line radius
-                   (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) 1 0))]
-                [cnt-cx
-                 (if active-combat-contact?
-                     (for/sum ([ee (in-list (fp-grid-query-radius eg-st cx cy 16.0))]) ; physics: 16.0t active contact Tank-line radius
-                       (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) 1 0))
-                     0)])
-           (max cnt-obj cnt-cx)))
-       (define sq-siege-breaker-or-air-val
-         (for/fold ([sbv 0.0]) ([ae (in-list ents)])
+                [ev-st (spatial-grid-entries eg-st)]
+                [en-st (spatial-grid-count eg-st)])
+           (define-values (c-obj c-cx c-vg)
+             (for/fold ([co 0] [cc 0] [cv 0]) ([i (in-range en-st)])
+               (define ee (vector-ref ev-st i))
+               (if (eq? (fp-entry-sym ee) 'siege-tank-sieged)
+                   (let ([ex (fp-entry-x ee)] [ey (fp-entry-y ee)])
+                     (define d-obj (let ([dx (fl- ex eval-x)] [dy (fl- ey eval-y)]) (fl+ (fl* dx dx) (fl* dy dy))))
+                     (define d-cx  (let ([dx (fl- ex cx)] [dy (fl- ey cy)]) (fl+ (fl* dx dx) (fl* dy dy))))
+                     (define d-vg  (let ([dx (fl- ex sq-vx)] [dy (fl- ey sq-vy)]) (fl+ (fl* dx dx) (fl* dy dy))))
+                     (values (if (fl<= d-obj 256.0) (+ co 1) co) ; physics: 16.0^2 entrenched Tank-line radius at eval-xy
+                             (if (fl<= d-cx 324.0) (+ cc 1) cc)  ; physics: 18.0^2 Tank-line approach radius at squad centroid
+                             (if (fl<= d-vg 256.0) (+ cv 1) cv))) ; physics: 16.0^2 Tank-line approach radius at vanguard
+                   (values co cc cv))))
+           (max c-obj c-cx c-vg)))
+       (define-values (sq-true-tank-sb-val sq-own-tank-val sq-energized-viper-cnt)
+         (for/fold ([sbv 0.0] [tv 0.0] [evc 0]) ([ae (in-list ents)])
            (define asym (fp-entry-sym ae))
-           (if (or (fp-entry-air? ae)
-                   (memq asym '(tempest brood-lord broodlord viper carrier battlecruiser
-                                liberator liberator-ag disruptor swarm-host swarm-host-mp)))
-               (fl+ sbv (sim-unit-profile-value (lookup-sim-unit-profile asym)))
-               sbv)))
+           (define uh (fp-entry-unit ae))
+           (define is-sb? (hash-ref TRUE-TANK-SIEGE-BREAKER-SYMS asym #f))
+           (define is-tk? (not (not (memq asym '(siege-tank siege-tank-sieged)))))
+           (define is-ev?
+             (and (eq? asym 'viper)
+                  (or (not (hash? uh))
+                      (not (hash-has-key? uh 'energy))
+                      (fl>= (to-fl (hash-ref uh 'energy 0.0) 0.0) 75.0)))) ; physics: >=75.0e Viper Abduct/BlindingCloud ready
+           (if (or is-sb? is-tk? is-ev?)
+               (let ([uv (sim-unit-profile-value (lookup-sim-unit-profile asym))])
+                 (values (if is-sb? (fl+ sbv uv) sbv)
+                         (if is-tk? (fl+ tv uv) tv)
+                         (if is-ev? (+ evc 1) evc)))
+               (values sbv tv evc))))
        ;; W50-P1-4: Identify Tank-backed squads so TvT Tank lines hold 'stage at 14.5t pre-siege line
        ;; instead of snapping into 'retreat at <=13.5t and unsieging/churning (#5186369).
-       (define sq-own-tank-val
-         (for/fold ([tv 0.0]) ([ae (in-list ents)])
-           (if (memq (fp-entry-sym ae) '(siege-tank siege-tank-sieged))
-               (fl+ tv (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ae))))
-               tv)))
        (define sq-own-tank-backed?
          (and (fl> sq-own-tank-val 0.0)
               (fl>= sq-own-tank-val (fl* 0.12 (flmax 1.0 raw-squad-val))))) ; governor-param: >=12% Siege Tank value marks Tank-backed line
        (define sq-has-air-or-siege-breaker-dom?
-         (fl>= sq-siege-breaker-or-air-val (fl* 0.45 (flmax 1.0 raw-squad-val)))) ; governor-param: >=45% air/siege-breaker dominance
-       (define sq-has-non-tank-air-or-sb-35?
-         (fl>= sq-siege-breaker-or-air-val (fl* 0.35 (flmax 1.0 raw-squad-val)))) ; governor-param: >=35% air/siege-breaker share breaks >=3 Sieged Tanks
+         (fl>= sq-true-tank-sb-val (fl* 0.45 (flmax 1.0 raw-squad-val)))) ; governor-param: >=45% true >=9t siege-breaker dominance
+       ;; W53-P0-3: Only true >=9t siege-breakers (>=25% value) or cast-ready Vipers break >=3 Sieged Tanks;
+       ;; short-range Roach/Hydra/Queen/Ling/Bane cohorts must hold >=15.5t / redirect or wait for >=1.45x cohesive surround!
+       (define sq-has-true-tank-sb?
+         (or (fl>= sq-true-tank-sb-val (fl* 0.25 (flmax 1.0 raw-squad-val))) ; governor-param: >=25% true >=9t siege-breaker share
+             (>= sq-energized-viper-cnt 1))) ; pro-data: >=1 cast-ready Viper (Abduct/BlindingCloud) unlocks anti-Tank engage
+       (define sq-overwhelming-tank-surround?
+         (and sq-cohesive-surround?
+              (or (fl>= sim-trade-ratio 1.45) ; governor-param: >=1.45x sim trade-ratio cohesive concave surround
+                  (and (eq? raw-rec 'commit)
+                       (fl>= (sim-verdict-surviving-value-frac verdict0) 0.55) ; physics: >=55% surviving value after wiping Tank line
+                       (fl>= raw-squad-val (fl* 1.85 (flmax 1.0 local-vis-enemy-val))))))) ; governor-param: >=1.85x local value surround crushes unsupported Tanks
        (define raw-tank-line-suicide?
-         (and (memq sid '(main-army harass-prong-a harass-prong-b))
+         (and (memq sid '(main-army home-defense harass-prong-a harass-prong-b))
               (not skirmish-mode?)
-              (not obj-in-own-terr?)
-              (not own-base-winning-or-equal?)
+              (not last-stand-breach?)
+              (not core-th-critically-breached?)
               (not enemy-ths-cleared?)
               (or (and (not sq-own-tank-backed?)
-                       (>= eval-vis-sieged-tanks 3) ; pro-data: >=3 visible Sieged Tanks within 16.0t block non-Tank ground feed (#5185904)
-                       (not sq-has-non-tank-air-or-sb-35?)
-                       (fl< sim-trade-ratio 1.15)) ; governor-param: <1.15x parity forbids non-Tank ground feed into >=3 Sieged Tanks
+                       (>= eval-vis-sieged-tanks 3) ; pro-data: >=3 visible Sieged Tanks block short-range ground feed (#5185904/#5186374)
+                       (not sq-has-true-tank-sb?)
+                       (not sq-overwhelming-tank-surround?))
                   (and sq-own-tank-backed?
+                       (not obj-in-own-terr?)
+                       (not own-base-winning-or-equal?)
                        (>= eval-vis-sieged-tanks 5) ; pro-data: >=5 visible Sieged Tanks within 16.0t stages TvT Tank line (#5186369)
                        (not sq-has-air-or-siege-breaker-dom?)
                        (fl< sim-trade-ratio 0.90))))) ; governor-param: <0.90x local parity stages friendly Tank line
@@ -6565,37 +6824,44 @@
               (>= eval-static-wall-cnt 4) ; pro-data: >=4 PhotonCannons/PlanetaryFortresses/SpineCrawlers within 12.0t
               (fl< sim-trade-ratio 1.25))) ; governor-param: <1.25x parity forbids melee Zergling charge into dense static wall
 
-       ;; W49-OPEN-1 & W51-P0-2: Generalized Anti-Planetary-Fortress Suicide Guard (#5186380/#5186464/#5186744)
+       ;; W49-OPEN-1, W51-P0-2 & W53-P0-3: Generalized Anti-Planetary-Fortress Suicide Guard (#5186380/#5186464/#5186744/#5186449)
        ;; (1) Pure melee light cohorts (Zergling/Baneling/Zealot) lacking siege/heavy anti-armor backing
        ;;     must NOT charge >=1 Planetary Fortress within 12.0t unless parity >= 1.60x.
-       ;; (2) ALL ground cohorts lacking >=25% >=9t siege-breakers (Ravager/Lurker/BroodLord/SiegeTank/Tempest/Disruptor)
+       ;; (2) ALL ground cohorts lacking >=25% true >=9t siege-breakers (Ravager/Lurker/BroodLord/Viper/SiegeTank/Tempest/Colossus/Disruptor/Immortal)
        ;;     must NOT feed into an SCV-repaired (>=2 nearby SCVs) or healthy (>50% HP) visible Planetary Fortress
-       ;;     within 12.0t unless parity >= 1.50x -> hold >=10.5t standoff (outside 7t PF splash) OR redirect!
+       ;;     within 12..15t unless cohesive surround with parity >= 1.50x -> hold >=10.5t standoff OR redirect!
        (define-values (eval-vis-pf-cnt eval-vis-repaired-or-healthy-pf?)
          (let* ([eg-pf0 (frame-perception-enemy-all-grid fp)]
-                [pf-scan
-                 (lambda (sx sy)
-                   (for/fold ([cnt 0] [hard? #f])
-                             ([ee (in-list (fp-grid-query-radius eg-pf0 sx sy 12.0))]) ; physics: 12.0t Planetary Fortress splash zone
-                     (if (eq? (fp-entry-sym ee) 'planetary-fortress)
+                [ev-pf0 (spatial-grid-entries eg-pf0)]
+                [en-pf0 (spatial-grid-count eg-pf0)])
+           (define-values (c-obj c-cx c-vg hard?)
+             (for/fold ([co 0] [cc 0] [cv 0] [hd? #f]) ([i (in-range en-pf0)])
+               (define ee (vector-ref ev-pf0 i))
+               (if (eq? (fp-entry-sym ee) 'planetary-fortress)
+                   (let* ([ex (fp-entry-x ee)]
+                          [ey (fp-entry-y ee)]
+                          [in-obj? (let ([dx (fl- ex eval-x)] [dy (fl- ey eval-y)]) (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 144.0))] ; physics: 12.0^2 PF zone at eval-xy
+                          [in-cx?  (let ([dx (fl- ex cx)] [dy (fl- ey cy)]) (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 225.0))] ; physics: 15.0^2 PF approach at centroid
+                          [in-vg?  (let ([dx (fl- ex sq-vx)] [dy (fl- ey sq-vy)]) (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 169.0))]) ; physics: 13.0^2 PF approach at vanguard
+                     (if (or in-obj? in-cx? in-vg?)
                          (let* ([uh (fp-entry-unit ee)]
                                 [prog (if (hash? uh) (to-fl (hash-ref uh 'build-progress 1.0) 1.0) 1.0)]
                                 [hp (if (hash? uh) (to-fl (hash-ref uh 'hp 1500.0) 1500.0) 1500.0)]
                                 [mhp (flmax 1.0 (if (hash? uh) (to-fl (hash-ref uh 'max-hp 1500.0) 1500.0) 1500.0))]
                                 [near-scv-cnt
-                                 (for/sum ([se (in-list (fp-grid-query-radius eg-pf0 (fp-entry-x ee) (fp-entry-y ee) 8.0))]) ; physics: 8.0t SCV repair perimeter around PF
+                                 (for/sum ([se (in-list (fp-grid-query-radius eg-pf0 ex ey 8.0))]) ; physics: 8.0t SCV repair perimeter around PF
                                    (if (eq? (fp-entry-sym se) 'scv) 1 0))]
                                 [this-hard?
                                  (and (fl>= prog 0.99) ; physics: completed Planetary Fortress
                                       (or (>= near-scv-cnt 2) ; physics: >=2 repairing SCVs sustain PF
                                           (fl> hp (fl* 0.50 mhp))))]) ; physics: >50% HP healthy PF
-                           (values (+ cnt 1) (or hard? this-hard?)))
-                         (values cnt hard?))))])
-           (let-values ([(c1 h1) (pf-scan eval-x eval-y)])
-             (if active-combat-contact?
-                 (let-values ([(c2 h2) (pf-scan cx cy)])
-                   (values (max c1 c2) (or h1 h2)))
-                 (values c1 h1)))))
+                           (values (if in-obj? (+ co 1) co)
+                                   (if in-cx? (+ cc 1) cc)
+                                   (if in-vg? (+ cv 1) cv)
+                                   (or hd? this-hard?)))
+                         (values co cc cv hd?)))
+                   (values co cc cv hd?))))
+           (values (max c-obj c-cx c-vg) hard?)))
        (define eval-owm-pf-cnt
          (if (not (opponent-world-model? owm))
              0
@@ -6609,10 +6875,7 @@
            (define asym (fp-entry-sym ae))
            (define usup (flmax 0.5 (fp-entry-sup ae))) ; physics: >=0.5 minimum unit supply quantum
            (define is-gnd? (not (fp-entry-air? ae)))
-           (define is-sb9?
-             (not (not (memq asym '(ravager lurker lurker-mp lurker-burrowed lurker-mp-burrowed
-                                    brood-lord broodlord siege-tank siege-tank-sieged
-                                    tempest disruptor disruptor-phased swarm-host swarm-host-mp)))))
+           (define is-sb9? (hash-ref TRUE-PF-SIEGE-BREAKER-SYMS asym #f))
            (cond
              [(or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
                   (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
@@ -6633,9 +6896,10 @@
        (define ground-no-siege-pf-cohort?
          (and (fl> pf-combat-sup 0.0)
               (fl>= pf-gnd-combat-sup (fl* 0.50 pf-combat-sup)) ; physics: >=50% ground combat cohort
-              (fl< pf-siege-breaker-sup (fl* 0.25 (flmax 1.0 pf-combat-sup))))) ; governor-param: <25% >=9t siege-breaker share
+              (< sq-energized-viper-cnt 1) ; pro-data: cast-ready Viper support unlocks PF approach
+              (fl< pf-siege-breaker-sup (fl* 0.25 (flmax 1.0 pf-combat-sup))))) ; governor-param: <25% true >=9t siege-breaker share
        (define raw-pf-melee-suicide?
-         (and (memq sid '(main-army harass-prong-a harass-prong-b))
+         (and (memq sid '(main-army home-defense harass-prong-a harass-prong-b))
               (not skirmish-mode?)
               (not last-stand-breach?)
               (not core-th-critically-breached?)
@@ -6645,10 +6909,12 @@
                        (fl< sim-trade-ratio 1.60)) ; governor-param: <1.60x overwhelming parity forbids melee light charge into PF splash
                   (and ground-no-siege-pf-cohort?
                        eval-vis-repaired-or-healthy-pf?
-                       (fl< sim-trade-ratio 1.50))))) ; governor-param: <1.50x parity forbids ground cohort feed into SCV-repaired/healthy PF
+                       (not (and (fl>= sim-trade-ratio 1.50) ; governor-param: >=1.50x cohesive surround required without >=9t siege-breakers
+                                 sq-cohesive-surround?))))))
 
        (define alt-undefended-base-xy
-         (and (or raw-tank-line-suicide? raw-ling-cannon-wall-suicide? raw-pf-melee-suicide?)
+         (and (not (eq? sid 'home-defense))
+              (or raw-tank-line-suicide? raw-ling-cannon-wall-suicide? raw-pf-melee-suicide?)
               (let* ([eg-pf (frame-perception-enemy-all-grid fp)]
                      [point-heavy-fortified?
                       (lambda (px py)
@@ -6717,7 +6983,7 @@
               (not attrition-circuit-breaker?)
               (fl<= vanguard-enemy-dist 28.0) ; physics: <=28.0t approaching fortified line redirects to confirmed undefended enemy base
               (or (and raw-tank-line-suicide?
-                       (fl> vanguard-enemy-dist 13.5)) ; physics: >13.5t outside Tank range redirects to undefended base
+                       (fl> vanguard-enemy-dist 9.0)) ; physics: >9.0t clear of close bio/melee brawl (Marine screen ahead of 13t Tanks) redirects cleanly
                   (and (or raw-ling-cannon-wall-suicide? raw-pf-melee-suicide?)
                        (fl> vanguard-enemy-dist 9.0))) ; physics: >9.0t outside Cannon/PF range redirects to unprotected runby
               alt-undefended-base-xy))
@@ -6884,22 +7150,7 @@
        ;; W50-P1-5B: Anti-Deathball Engagement Hold (#5186971)
        ;; Hold Zerg/ground main-army in 'stage at >=15.0t standoff when facing a Protoss/splash high-tech
        ;; deathball at <0.75x local parity OR <0.55 cohort cohesion within 10t (unless Main TH <=10t breached).
-       (define-values (db-coh-10t-sup db-tot-combat-sup db-gnd-combat-sup)
-         (for/fold ([in10 0.0] [tot 0.0] [gnd 0.0]) ([ae (in-list ents)])
-           (define asym (fp-entry-sym ae))
-           (if (or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
-                   (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
-               (values in10 tot gnd)
-               (let ([usup (flmax 0.5 (fp-entry-sup ae))]
-                     [d-c (dist2d (fp-entry-x ae) (fp-entry-y ae) cx cy)])
-                 (values (if (fl<= d-c DEATHBALL-COHESION-RADIUS) (fl+ in10 usup) in10)
-                         (fl+ tot usup)
-                         (if (fp-entry-air? ae) gnd (fl+ gnd usup)))))))
-       (define sq-cohesion-10t-frac
-         (if (fl> db-tot-combat-sup 0.0) (fl/ db-coh-10t-sup db-tot-combat-sup) 1.0))
-       (define sq-ground-army?
-         (and (fl> db-tot-combat-sup 0.0)
-              (fl>= db-gnd-combat-sup (fl* 0.50 db-tot-combat-sup)))) ; physics: >=50% ground combat supply
+       ;; (`sq-cohesion-10t-frac` and `sq-ground-army?` hoisted above to share single O(N) pass with Anti-Tank/PF)
        (define-values (db-enemy-tech-sup db-enemy-tot-sup db-enemy-tot-val)
          (let ([eg-db (frame-perception-enemy-all-grid fp)]
                [seen-db (make-hasheqv)])
@@ -6954,25 +7205,49 @@
        (define-values (sq-own-tank-min-enemy-dist sq-own-tank-vis-sieged-18t sq-own-tank-vis-enemy-val-18t)
          (if (not sq-own-tank-backed?)
              (values 999.0 0 0.0)
-             (let ([eg-tk (frame-perception-enemy-all-grid fp)]
-                   [seen-tk-e (make-hasheqv)])
-               (for/fold ([md 999.0] [st-cnt 0] [eval-sum 0.0])
-                         ([ae (in-list ents)]
-                          #:when (memq (fp-entry-sym ae) '(siege-tank siege-tank-sieged)))
-                 (define tx (fp-entry-x ae))
-                 (define ty (fp-entry-y ae))
-                 (for/fold ([md2 md] [sc2 st-cnt] [ev2 eval-sum])
-                           ([ee (in-list (fp-grid-query-radius eg-tk tx ty 18.0))] ; physics: 18.0t Tank threat check
-                            #:when (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
-                   (define d2 (dist2d tx ty (fp-entry-x ee) (fp-entry-y ee)))
-                   (define etag (fp-entry-tag ee))
-                   (if (hash-has-key? seen-tk-e etag)
-                       (values (flmin md2 d2) sc2 ev2)
-                       (begin
-                         (hash-set! seen-tk-e etag #t)
-                         (values (flmin md2 d2)
-                                 (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) (+ sc2 1) sc2)
-                                 (fl+ ev2 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))))))))))
+             (let ()
+               (define txs '()) (define tys '())
+               (define mnx 1e9) (define mxx -1e9) (define mny 1e9) (define mxy -1e9)
+               (for ([ae (in-list ents)]
+                     #:when (memq (fp-entry-sym ae) '(siege-tank siege-tank-sieged)))
+                 (define tx (fp-entry-x ae)) (define ty (fp-entry-y ae))
+                 (set! txs (cons tx txs)) (set! tys (cons ty tys))
+                 (when (fl< tx mnx) (set! mnx tx)) (when (fl> tx mxx) (set! mxx tx))
+                 (when (fl< ty mny) (set! mny ty)) (when (fl> ty mxy) (set! mxy ty)))
+               (define tn (length txs))
+               (if (= tn 0)
+                   (values 999.0 0 0.0)
+                   (let ([txfv (make-flvector tn 0.0)]
+                         [tyfv (make-flvector tn 0.0)]
+                         [eg-tk (frame-perception-enemy-all-grid fp)])
+                     (for ([i (in-range tn)] [x (in-list txs)] [y (in-list tys)])
+                       (flvector-set! txfv i x)
+                       (flvector-set! tyfv i y))
+                     (define ev-tk (spatial-grid-entries eg-tk))
+                     (define en-tk (spatial-grid-count eg-tk))
+                     (define bx0 (fl- mnx 18.0)) (define bx1 (fl+ mxx 18.0)) ; physics: 18.0t Tank threat check
+                     (define by0 (fl- mny 18.0)) (define by1 (fl+ mxy 18.0))
+                     (for/fold ([md 999.0] [st-cnt 0] [eval-sum 0.0]) ([i (in-range en-tk)])
+                       (define ee (vector-ref ev-tk i))
+                       (if (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee))
+                           (let ([ex (fp-entry-x ee)] [ey (fp-entry-y ee)])
+                             (if (and (fl>= ex bx0) (fl<= ex bx1) (fl>= ey by0) (fl<= ey by1))
+                                 (let ([min-d2
+                                        (for/fold ([d2m 999999.0]) ([ti (in-range tn)])
+                                          (define dx (fl- ex (flvector-ref txfv ti)))
+                                          (if (fl<= (flabs dx) 18.0)
+                                              (let ([dy (fl- ey (flvector-ref tyfv ti))])
+                                                (if (fl<= (flabs dy) 18.0)
+                                                    (flmin d2m (fl+ (fl* dx dx) (fl* dy dy)))
+                                                    d2m))
+                                              d2m))])
+                                   (if (fl<= min-d2 324.0) ; physics: 18.0^2 = 324.0
+                                       (values (flmin md (flsqrt min-d2))
+                                               (if (eq? (fp-entry-sym ee) 'siege-tank-sieged) (+ st-cnt 1) st-cnt)
+                                               (fl+ eval-sum (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee)))))
+                                       (values md st-cnt eval-sum)))
+                                 (values md st-cnt eval-sum)))
+                           (values md st-cnt eval-sum))))))))
        (define tvt-tank-line-stage-hold?
          (and (eq? sid 'main-army)
               (not skirmish-mode?)
@@ -7398,6 +7673,12 @@
                 (if (fl> (dist2d cx cy (car rear-muster-anchor) (cdr rear-muster-anchor)) 10.0) ; physics: >10.0t pull back to rear muster
                     'regroup
                     'stage)]
+               ;; W53-P0-3 (#5186374/#5186449): Outer-base home-defense without >=9t siege-breakers
+               ;; holds >=15.5t standoff vs >=3 Sieged Tanks or SCV-repaired PF (never bypassing into commit).
+               [(or tank-line-suicide-hold? pf-melee-suicide-hold?)
+                (if (and (fl<= enemy-dist 15.5) can-retreat-here?) ; physics: <=15.5t inside Tank/PF kill envelope pulls back
+                    'retreat
+                    'stage)]
                [battery-leash-anchor-xy
                 (if battery-leash-enemy-xy 'commit 'stage)]
                [(and (pair? squad-home-enemies)
@@ -7485,6 +7766,9 @@
                    (not outer-siege-regroup?)
                    (not early-wipe-disengage-active?)
                    (not deathball-engagement-hold?)
+                   (or last-stand-breach?
+                       (and (not tank-line-suicide-hold?)
+                            (not pf-melee-suicide-hold?))) ; W53-P0-3: never bypass Tank-line/PF guard inside outer-base 38t ring
                    (not (and is-harass-prong? harass-threat-outranges-or-outguns?))
                    (pair? squad-home-enemies)
                    (or last-stand-breach?

@@ -2219,6 +2219,186 @@
                 "W52-P0-3 (#5186444): Waiting 82-sup 'reinforce-staging merges into stalled 'retreat main-army instead of 10m home stall")
     (check-true (not (eq? (squad-view-state main-dom) 'retreat))
                 "W52-P0-3 (#5186444): Dominant >=2.5x high-supply army immediately exits 'retreat instead of latching OWN_TERR_RETREAT"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 24. Wave 53 Lane 3 (W53-P0-3): Roach+Hydra+Queen Anti-Siege-Tank (#5186374)
+  ;;     & Anti-PF (#5186449) True >=9t Siege-Breaker & >=1.45x Surround Guards
+  ;; ---------------------------------------------------------------------------
+  (test-case "W53-P0-3 (1): #5186374 Roach+Hydra+Queen army without >=9t siege-breakers holds >=15.5t or redirects vs >=4 Sieged Tanks; Viper/Ravager/BL or >=1.5x surround engages"
+    ;; 1a. Roach+Hydra+Queen + Overseer/Corruptor (0 true >=9t siege-breakers; Overseer/Corruptor must NOT count as siege-breakers!)
+    ;; facing 4 Sieged Tanks + Bio (even near an outer 4th Hatchery within 38t!) holds >=15.5t standoff instead of feeding!
+    (define reg-rhq (make-squad-registry))
+    (define z-ths-rhq (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'hatchery 86.0 96.0 #:hp 1500.0 #:sh 0.0))) ; outer 3rd within 38t of Tank line!
+    (define drones-54 (mk-many 'drone 54 34.0 34.0 2.5))
+    (define rhq-no-sb
+      (append (mk-many 'roach 14 102.0 100.0 2.0)
+              (mk-many 'hydralisk 8 101.0 100.0 2.0)
+              (mk-many 'queen 4 100.5 100.0 1.5)
+              (map (lambda (u) (hash-set u 'flying? #t)) (mk-many 'overseer 2 101.0 100.0 1.0))
+              (map (lambda (u) (hash-set u 'flying? #t)) (mk-many 'corruptor 2 101.5 100.0 1.0))))
+    (for ([u (in-list rhq-no-sb)])
+      (unless (eq? (hash-ref u 'type) 'overseer)
+        (hash-set! (squad-registry-tag-owner reg-rhq) (hash-ref u 'id) 'main-army)))
+    (define msq-rhq (hash-ref (squad-registry-squads reg-rhq) 'main-army))
+    (set-squad-record-state! msq-rhq 'commit)
+    (set-squad-record-state-entered-frame! msq-rhq 18000)
+    (define tanks-4-wall
+      (append (mk-many 'siege-tank-sieged 4 118.0 100.0 2.0)
+              (mk-many 'marine 14 116.5 100.0 2.0)
+              (mk-many 'marauder 6 116.5 100.5 1.5)))
+    (define e-cc-rhq (list (mk-bldg 'command-center 122.0 100.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-rhq
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(122.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (86.0 . 96.0))))
+    (define fp-rhq
+      (build-frame-perception 18050 (append drones-54 rhq-no-sb) z-ths-rhq tanks-4-wall e-cc-rhq
+                              #:minerals 500 #:vespene 250 #:supply-used 110 #:supply-cap 140 #:race 'Zerg))
+    (define-values (svs-rhq _nd-rhq _hb-rhq) (step-squad-registry! reg-rhq fp-rhq #f intent-rhq))
+    (define main-rhq (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-rhq))
+    (check-not-false main-rhq)
+    (check-true (and (memq (squad-view-state main-rhq) '(stage retreat)) #t)
+                "W53-P0-3 (#5186374): Roach+Hydra+Queen army without >=9t siege-breakers holds/backs off from >=4 Sieged Tanks (even near outer 3rd)")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict main-rhq)) 15.5)
+                "W53-P0-3: Anti-Tank guard enforces >=15.5t standoff outside 13t Sieged Tank range")
+
+    ;; 1b. With an unprotected outer Terran OC @(120, 48), Roach+Hydra+Queen redirects cleanly!
+    (define e-cc-plus-outer
+      (cons (mk-bldg 'orbital-command 120.0 48.0 #:hp 1500.0 #:sh 0.0) e-cc-rhq))
+    (define fp-rhq-redir
+      (build-frame-perception 18100 (append drones-54 rhq-no-sb) z-ths-rhq tanks-4-wall e-cc-plus-outer
+                              #:minerals 500 #:vespene 250 #:supply-used 110 #:supply-cap 140 #:race 'Zerg))
+    (define-values (svs-rhq-r _nd-rhq-r _hb-rhq-r) (step-squad-registry! reg-rhq fp-rhq-redir #f intent-rhq))
+    (define main-rhq-r (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-rhq-r))
+    (check-equal? (squad-view-state main-rhq-r) 'commit
+                  "W53-P0-3: Roach+Hydra+Queen redirects to unprotected outer expansion instead of feeding into 4 Sieged Tanks")
+    (check-true (< (abs (- (squad-record-objective-y msq-rhq) 48.0)) 5.0)
+                "W53-P0-3: Redirected Roach+Hydra+Queen targets unprotected outer OC @(120, 48)")
+
+    ;; 1c. Positive Control A: Viper + Ravager + Brood Lord siege-breaker backing engages cleanly!
+    (define z-ths-off (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-rhq-off
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(122.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define reg-sb (make-squad-registry))
+    (define z-with-sb
+      (append (mk-many 'roach 10 102.0 100.0 1.8)
+              (mk-many 'ravager 8 101.5 100.0 1.8)
+              (map (lambda (u) (hash-set (hash-set u 'flying? #t) 'energy 125.0))
+                   (mk-many 'viper 2 100.5 100.0 1.2))
+              (map (lambda (u) (hash-set u 'flying? #t))
+                   (mk-many 'brood-lord 4 100.0 100.0 1.5))))
+    (for ([u (in-list z-with-sb)]) (hash-set! (squad-registry-tag-owner reg-sb) (hash-ref u 'id) 'main-army))
+    (define msq-sb (hash-ref (squad-registry-squads reg-sb) 'main-army))
+    (set-squad-record-state! msq-sb 'commit)
+    (set-squad-record-state-entered-frame! msq-sb 18000)
+    (define fp-sb
+      (build-frame-perception 18050 (append drones-54 z-with-sb) z-ths-off tanks-4-wall e-cc-rhq
+                              #:minerals 500 #:vespene 250 #:supply-used 120 #:supply-cap 150 #:race 'Zerg))
+    (define-values (svs-sb _nd-sb _hb-sb) (step-squad-registry! reg-sb fp-sb #f intent-rhq-off))
+    (define main-sb (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sb))
+    (check-not-false main-sb)
+    (check-equal? (squad-view-state main-sb) 'commit
+                  "W53-P0-3 positive control: Viper+Ravager+BroodLord siege-breaker army commits cleanly against 4 Sieged Tanks")
+
+    ;; 1d. Positive Control B: Cohesive overwhelming (>=1.85x value / >=1.5x surround) breaks 4 Sieged Tanks cleanly!
+    (define reg-sur (make-squad-registry))
+    (define z-surround
+      (append (mk-many 'roach 24 108.0 100.0 2.5)
+              (mk-many 'hydralisk 16 107.5 100.0 2.5)
+              (mk-many 'zergling 24 109.0 100.0 2.5)))
+    (for ([u (in-list z-surround)]) (hash-set! (squad-registry-tag-owner reg-sur) (hash-ref u 'id) 'main-army))
+    (define msq-sur (hash-ref (squad-registry-squads reg-sur) 'main-army))
+    (set-squad-record-state! msq-sur 'commit)
+    (set-squad-record-state-entered-frame! msq-sur 18000)
+    (define tanks-4-light
+      (append (mk-many 'siege-tank-sieged 4 118.0 100.0 2.0)
+              (mk-many 'marine 6 116.5 100.0 1.5)))
+    (define fp-sur
+      (build-frame-perception 18050 (append drones-54 z-surround) z-ths-off tanks-4-light e-cc-rhq
+                              #:minerals 500 #:vespene 250 #:supply-used 158 #:supply-cap 200 #:race 'Zerg))
+    (define-values (svs-sur _nd-sur _hb-sur) (step-squad-registry! reg-sur fp-sur #f intent-rhq-off))
+    (define main-sur (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sur))
+    (check-not-false main-sur)
+    (check-equal? (squad-view-state main-sur) 'commit
+                  "W53-P0-3 positive control: Cohesive >=1.5x surround commits cleanly against 4 Sieged Tanks"))
+
+  (test-case "W53-P0-3 (2): #5186449 Roach+Hydra+Queen cohort holds >=10.5t or redirects vs SCV-repaired PF, while Ravager/BL/Viper commits cleanly"
+    (define reg-pfz (make-squad-registry))
+    (define z-ths-pfz (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define drones-52 (mk-many 'drone 52 34.0 34.0 2.5))
+    (define rhq-pf
+      (append (mk-many 'roach 12 106.0 100.0 1.8)
+              (mk-many 'hydralisk 8 105.0 100.0 1.8)
+              (mk-many 'queen 4 104.5 100.0 1.5)))
+    (for ([u (in-list rhq-pf)]) (hash-set! (squad-registry-tag-owner reg-pfz) (hash-ref u 'id) 'main-army))
+    (define msq-pfz (hash-ref (squad-registry-squads reg-pfz) 'main-army))
+    (set-squad-record-state! msq-pfz 'commit)
+    (set-squad-record-state-entered-frame! msq-pfz 19000)
+    (define pf-bldg (list (mk-bldg 'planetary-fortress 120.0 100.0 #:hp 1500.0 #:sh 0.0)))
+    (define pf-defenders
+      (append (mk-many 'scv 8 121.0 100.0 1.5)
+              (mk-many 'marine 12 119.0 100.0 1.8)
+              (mk-many 'marauder 6 119.5 100.5 1.5)))
+    (define intent-pfz
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(120.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define fp-pfz
+      (build-frame-perception 19050 (append drones-52 rhq-pf) z-ths-pfz pf-defenders pf-bldg
+                              #:minerals 400 #:vespene 200 #:supply-used 100 #:supply-cap 130 #:race 'Zerg))
+    (define-values (svs-pfz _nd-pfz _hb-pfz) (step-squad-registry! reg-pfz fp-pfz #f intent-pfz))
+    (define main-pfz (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pfz))
+    (check-not-false main-pfz)
+    (check-true (and (memq (squad-view-state main-pfz) '(stage retreat)) #t)
+                "W53-P0-3 (#5186449): Roach+Hydra+Queen army without >=9t siege-breakers holds/backs off from SCV-repaired PF")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict main-pfz)) 10.5)
+                "W53-P0-3 (#5186449): Anti-PF guard enforces >=10.5t standoff outside PF 7t splash range")
+
+    ;; Redirect to unprotected outer OC @(120, 48)
+    (define pf-plus-oc (cons (mk-bldg 'orbital-command 120.0 48.0 #:hp 1500.0 #:sh 0.0) pf-bldg))
+    (define fp-pfz2
+      (build-frame-perception 19100 (append drones-52 rhq-pf) z-ths-pfz pf-defenders pf-plus-oc
+                              #:minerals 400 #:vespene 200 #:supply-used 100 #:supply-cap 130 #:race 'Zerg))
+    (define-values (svs-pfz2 _nd-pfz2 _hb-pfz2) (step-squad-registry! reg-pfz fp-pfz2 #f intent-pfz))
+    (define main-pfz2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pfz2))
+    (check-equal? (squad-view-state main-pfz2) 'commit
+                  "W53-P0-3 (#5186449): Roach+Hydra+Queen redirects to unprotected outer OC instead of feeding into SCV-repaired PF")
+    (check-true (< (abs (- (squad-record-objective-y msq-pfz) 48.0)) 5.0)
+                "W53-P0-3 (#5186449): Redirected squad targets unprotected outer OC @(120, 48)")
+
+    ;; Positive Control: Ravager + Brood Lord siege-breaker backing commits cleanly vs PF!
+    (define reg-pfsb (make-squad-registry))
+    (define z-pf-sb
+      (append (mk-many 'roach 8 106.0 100.0 1.8)
+              (mk-many 'ravager 8 105.5 100.0 1.8)
+              (map (lambda (u) (hash-set u 'flying? #t))
+                   (mk-many 'brood-lord 4 104.5 100.0 1.5))))
+    (for ([u (in-list z-pf-sb)]) (hash-set! (squad-registry-tag-owner reg-pfsb) (hash-ref u 'id) 'main-army))
+    (define msq-pfsb (hash-ref (squad-registry-squads reg-pfsb) 'main-army))
+    (set-squad-record-state! msq-pfsb 'commit)
+    (set-squad-record-state-entered-frame! msq-pfsb 19000)
+    (define fp-pfsb
+      (build-frame-perception 19050 (append drones-52 z-pf-sb) z-ths-pfz pf-defenders pf-bldg
+                              #:minerals 400 #:vespene 200 #:supply-used 108 #:supply-cap 140 #:race 'Zerg))
+    (define-values (svs-pfsb _nd-pfsb _hb-pfsb) (step-squad-registry! reg-pfsb fp-pfsb #f intent-pfz))
+    (define main-pfsb (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pfsb))
+    (check-equal? (squad-view-state main-pfsb) 'commit
+                  "W53-P0-3 positive control: Ravager+BroodLord siege-breaker army commits cleanly against SCV-repaired PF"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

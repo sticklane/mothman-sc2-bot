@@ -1557,36 +1557,41 @@
               (hash-set! mode-ht0d 'offscreen-changeling-global-f frame))))))))
 
 (define (sync-remembered-enemy-combat-pts! mode-ht fp frame)
-  (define rem-ht (hash-ref! mode-ht 'remembered-enemy-combat-pts make-hash))
-  (define eg (frame-perception-enemy-all-grid fp))
-  (define ag (frame-perception-ally-all-grid fp))
-  (define ev (spatial-grid-entries eg))
-  (for ([i (in-range (spatial-grid-count eg))])
-    (define ee (vector-ref ev i))
-    (when (and (not (fp-entry-bldg? ee))
-               (fp-entry-combat? ee)
-               (let ([uh (fp-entry-unit ee)])
-                 (not (and (hash? uh)
-                           (or (eq? (hash-ref uh 'hallucination? (hash-ref uh 'is-hallucination #f)) #t)
-                               (eq? (hash-ref uh 'snapshot? #f) #t)
-                               (eqv? (hash-ref uh 'display-type 1) 2))))) ; physics: 2 = fog snapshot
-               (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed larva egg))))
-      (define ex0 (fp-entry-x ee))
-      (define ey0 (fp-entry-y ee))
-      (define bkey (cons (exact-round (fl/ ex0 2.0)) ; physics: 2.0t spatial bucket for remembered enemy combat
-                         (exact-round (fl/ ey0 2.0))))
-      (hash-set! rem-ht bkey (vector ex0 ey0 frame))))
-  (for ([bkey (in-list (hash-keys rem-ht))])
-    (define rec (hash-ref rem-ht bkey #f))
-    (when (vector? rec)
-      (define rx (vector-ref rec 0))
-      (define ry (vector-ref rec 1))
-      (define lf (vector-ref rec 2))
-      (when (or (< frame lf)
-                (> (- frame lf) SIEGE-REMEMBERED-ENEMY-TTL-FRAMES)
-                (and (pair? (fp-grid-query-radius ag rx ry 8.5)) ; physics: <=8.5t allied sight clears empty memory bucket
-                     (null? (fp-grid-query-radius eg rx ry 2.5)))) ; physics: 2.5t cleared bucket tolerance
-        (hash-remove! rem-ht bkey)))))
+  ;; W53-P1-4: Skip redundant same-frame same-fp re-sync and skip sight-clear queries on freshly observed buckets.
+  (define prev-sync (hash-ref mode-ht 'remembered-enemy-combat-sync #f))
+  (unless (and (pair? prev-sync) (= (car prev-sync) frame) (eq? (cdr prev-sync) fp))
+    (hash-set! mode-ht 'remembered-enemy-combat-sync (cons frame fp))
+    (define rem-ht (hash-ref! mode-ht 'remembered-enemy-combat-pts make-hash))
+    (define eg (frame-perception-enemy-all-grid fp))
+    (define ag (frame-perception-ally-all-grid fp))
+    (define ev (spatial-grid-entries eg))
+    (for ([i (in-range (spatial-grid-count eg))])
+      (define ee (vector-ref ev i))
+      (when (and (not (fp-entry-bldg? ee))
+                 (fp-entry-combat? ee)
+                 (let ([uh (fp-entry-unit ee)])
+                   (not (and (hash? uh)
+                             (or (eq? (hash-ref uh 'hallucination? (hash-ref uh 'is-hallucination #f)) #t)
+                                 (eq? (hash-ref uh 'snapshot? #f) #t)
+                                 (eqv? (hash-ref uh 'display-type 1) 2))))) ; physics: 2 = fog snapshot
+                 (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed larva egg))))
+        (define ex0 (fp-entry-x ee))
+        (define ey0 (fp-entry-y ee))
+        (define bkey (cons (exact-round (fl/ ex0 2.0)) ; physics: 2.0t spatial bucket for remembered enemy combat
+                           (exact-round (fl/ ey0 2.0))))
+        (hash-set! rem-ht bkey (vector ex0 ey0 frame))))
+    (for ([bkey (in-list (hash-keys rem-ht))])
+      (define rec (hash-ref rem-ht bkey #f))
+      (when (vector? rec)
+        (define lf (vector-ref rec 2))
+        (unless (= lf frame)
+          (define rx (vector-ref rec 0))
+          (define ry (vector-ref rec 1))
+          (when (or (< frame lf)
+                    (> (- frame lf) SIEGE-REMEMBERED-ENEMY-TTL-FRAMES)
+                    (and (fp-grid-ormap-within ag rx ry 8.5 (lambda (_ae _d2) #t)) ; physics: <=8.5t allied sight clears empty memory bucket
+                         (not (fp-grid-ormap-within eg rx ry 2.5 (lambda (_ee _d2) #t))))) ; physics: 2.5t cleared bucket tolerance
+            (hash-remove! rem-ht bkey)))))))
 
 (define (enemy-combat-within-22t-or-mem15? mode-ht fp frame ux uy
                                            [known-enemy-pts '()]
@@ -2682,10 +2687,43 @@
          (let-values ([(bx by) (uh-xy eb ux uy)])
            (flmin md (dist2d ux uy bx by)))))
 
+     ;; W53-P1-4: Compute min-enemy-dist over onscreen-units with one bbox-filtered enemy scan
      (define min-enemy-dist
-       (for/fold ([md 999.0]) ([u (in-list onscreen-units)])
-         (define-values (ux uy) (uh-xy u cam-x cam-y))
-         (flmin md (nearest-enemy-dist-to ux uy))))
+       (if (null? onscreen-units)
+           999.0
+           (let ()
+             (define no (length onscreen-units))
+             (define ox-fv (make-flvector no 0.0))
+             (define oy-fv (make-flvector no 0.0))
+             (define mnx 1e9) (define mxx -1e9) (define mny 1e9) (define mxy -1e9)
+             (for ([i (in-range no)] [u (in-list onscreen-units)])
+               (define-values (ux uy) (uh-xy u cam-x cam-y))
+               (flvector-set! ox-fv i ux)
+               (flvector-set! oy-fv i uy)
+               (when (fl< ux mnx) (set! mnx ux)) (when (fl> ux mxx) (set! mxx ux))
+               (when (fl< uy mny) (set! mny uy)) (when (fl> uy mxy) (set! mxy uy)))
+             (define eg-me (frame-perception-enemy-all-grid fp))
+             (define ev-me (spatial-grid-entries eg-me))
+             (define en-me (spatial-grid-count eg-me))
+             (define bx0 (fl- mnx 28.0)) (define bx1 (fl+ mxx 28.0)) ; physics: 28.0t scan horizon
+             (define by0 (fl- mny 28.0)) (define by1 (fl+ mxy 28.0))
+             (define md 28.0001)
+             (define md2 784.0056)
+             (for ([i (in-range en-me)])
+               (define ee (vector-ref ev-me i))
+               (define ex (fp-entry-x ee))
+               (define ey (fp-entry-y ee))
+               (when (and (fl>= ex bx0) (fl<= ex bx1) (fl>= ey by0) (fl<= ey by1))
+                 (for ([oi (in-range no)])
+                   (define dx (fl- ex (flvector-ref ox-fv oi)))
+                   (when (fl< (flabs dx) md)
+                     (define dy (fl- ey (flvector-ref oy-fv oi)))
+                     (when (fl< (flabs dy) md)
+                       (define d2 (fl+ (fl* dx dx) (fl* dy dy)))
+                       (when (fl< d2 md2)
+                         (set! md2 d2)
+                         (set! md (flsqrt d2))))))))
+             (if (fl<= md 28.0) md 999.0))))
 
      (define (effect-friendly-alliance? eff)
        (or (eq? (hash-ref eff 'friendly? #f) #t)
@@ -2726,6 +2764,11 @@
          (define vp-ally-hashes
            (for/list ([ae (in-list vp-ally-entries)] #:when (not (fp-entry-bldg? ae)))
              (fp-entry-unit ae)))
+         ;; W53-P1-4: Hoist local enemy list once outside the per-transport loop instead of rebuilding
+         ;; `(append enemy-units enemy-bldgs)` across the entire map for every Medivac/Prism!
+         (define vp-enemies-a0
+           (for/list ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) cam-x cam-y 32.0))]) ; physics: 32.0t viewport + transport threat envelope
+             (fp-entry-unit ee)))
          (for ([tr-u (in-list tr-cands)] #:when (> rem-batches 0))
            (define tr-id (uh-tag tr-u))
            (define tr-sym (uh-sym tr-u))
@@ -2754,7 +2797,7 @@
                    (let ([ps (hash-ref tr-u 'passengers #f)]) (if (pair? ps) 1.0 0.0))))
               (define dir
                 (evaluate-transport-micro
-                 tr-u vp-ally-hashes (append enemy-units enemy-bldgs)
+                 tr-u vp-ally-hashes vp-enemies-a0
                  #:tracker (squad-ability-state-transport-tracker st)
                  #:current-frame frame
                  #:effects effects
@@ -3296,7 +3339,8 @@
        (define rem-siege-pts-ht
          (hash-ref! mode-last-ht 'remembered-enemy-siege-pts make-hash))
        (let ([eg-all (frame-perception-enemy-all-grid fp)]
-             [ag-all (frame-perception-ally-all-grid fp)])
+             [ag-all (frame-perception-ally-all-grid fp)]
+             [fresh-siege-bkeys (make-hash)])
          (define ev-all (spatial-grid-entries eg-all))
          (for ([i (in-range (spatial-grid-count eg-all))])
            (define ee (vector-ref ev-all i))
@@ -3305,13 +3349,15 @@
                            '(siege-tank siege-tank-sieged lurker-burrowed lurker-mp-burrowed)))
              (define bkey (cons (exact-round (fl/ (fp-entry-x ee) 2.0)) ; physics: 2.0t spatial bucket for remembered enemy siege/structures
                                 (exact-round (fl/ (fp-entry-y ee) 2.0))))
-             (hash-set! rem-siege-pts-ht bkey (cons (fp-entry-x ee) (fp-entry-y ee)))))
+             (hash-set! rem-siege-pts-ht bkey (cons (fp-entry-x ee) (fp-entry-y ee)))
+             (hash-set! fresh-siege-bkeys bkey #t)))
          (for ([bkey (in-list (hash-keys rem-siege-pts-ht))])
-           (define pt (hash-ref rem-siege-pts-ht bkey #f))
-           (when (and (pair? pt)
-                      (pair? (fp-grid-query-radius ag-all (car pt) (cdr pt) 8.5)) ; physics: <=8.5t clear allied vision prunes cleared memory
-                      (null? (fp-grid-query-radius eg-all (car pt) (cdr pt) 2.5))) ; physics: 2.5t cleared bucket tolerance
-             (hash-remove! rem-siege-pts-ht bkey))))
+           (unless (hash-has-key? fresh-siege-bkeys bkey)
+             (define pt (hash-ref rem-siege-pts-ht bkey #f))
+             (when (and (pair? pt)
+                        (fp-grid-ormap-within ag-all (car pt) (cdr pt) 8.5 (lambda (_ae _d2) #t)) ; physics: <=8.5t clear allied vision prunes cleared memory
+                        (not (fp-grid-ormap-within eg-all (car pt) (cdr pt) 2.5 (lambda (_ee _d2) #t)))) ; physics: 2.5t cleared bucket tolerance
+               (hash-remove! rem-siege-pts-ht bkey)))))
        (define all-known-enemy-pts
          (append (for/fold ([acc '()]) ([p (in-list known-enemy-pts)])
                    (if (and (pair? p) (real? (car p)) (real? (cdr p)))
@@ -3364,14 +3410,75 @@
               ally-all-g px py 11.0 ; physics: 11.0t air spotter high-ground vision radius
               (lambda (ae _d2) (and (not (fp-entry-bldg? ae)) (fp-entry-air? ae)))
               #:include-bldgs? #f)))
+       ;; W53-P1-4: Pre-partition ground, live/spotted ground, enemy siege, and enemy combat coordinates
+       ;; around all-squad-tanks bbox once into flat flvectors (eliminates 60+ per-Tank grid queries/tick).
+       (define-values (tk-live-gnd-x tk-live-gnd-y tk-live-gnd-n
+                       tk-siege-live-x tk-siege-live-y tk-siege-live-n
+                       tk-combat-x tk-combat-y tk-combat-n)
+         (if (null? all-squad-tanks)
+             (values (make-flvector 0 0.0) (make-flvector 0 0.0) 0
+                     (make-flvector 0 0.0) (make-flvector 0 0.0) 0
+                     (make-flvector 0 0.0) (make-flvector 0 0.0) 0)
+             (let ()
+               (define mnx 1e9) (define mxx -1e9) (define mny 1e9) (define mxy -1e9)
+               (for ([u (in-list all-squad-tanks)])
+                 (define-values (ux uy) (uh-xy u cam-x cam-y))
+                 (when (fl< ux mnx) (set! mnx ux)) (when (fl> ux mxx) (set! mxx ux))
+                 (when (fl< uy mny) (set! mny uy)) (when (fl> uy mxy) (set! mxy uy)))
+               (define bx0 (fl- mnx 28.0)) (define bx1 (fl+ mxx 28.0)) ; physics: 28.0t leapfrog scan horizon
+               (define by0 (fl- mny 28.0)) (define by1 (fl+ mxy 28.0))
+               (define eg-tk0 (frame-perception-enemy-all-grid fp))
+               (define ev-tk0 (spatial-grid-entries eg-tk0))
+               (define en-tk0 (spatial-grid-count eg-tk0))
+               (define lgx '()) (define lgy '())
+               (define slx '()) (define sly '())
+               (define cmx '()) (define cmy '())
+               (for ([i (in-range en-tk0)])
+                 (define ee (vector-ref ev-tk0 i))
+                 (define ex (fp-entry-x ee)) (define ey (fp-entry-y ee))
+                 (when (and (fl>= ex bx0) (fl<= ex bx1) (fl>= ey by0) (fl<= ey by1))
+                   (when (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee))
+                     (set! cmx (cons ex cmx)) (set! cmy (cons ey cmy)))
+                   (when (and (not (fp-entry-air? ee))
+                              (or (enemy-hash-live-visible? (fp-entry-unit ee))
+                                  (point-has-spotter-or-scan-sight? ex ey)))
+                     (set! lgx (cons ex lgx)) (set! lgy (cons ey lgy))
+                     (when (memq (fp-entry-sym ee) '(siege-tank siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
+                       (set! slx (cons ex slx)) (set! sly (cons ey sly))))))
+               (define (mk-pair xs ys)
+                 (define n (length xs))
+                 (define xfv (make-flvector n 0.0))
+                 (define yfv (make-flvector n 0.0))
+                 (for ([i (in-range n)] [x (in-list xs)] [y (in-list ys)])
+                   (flvector-set! xfv i x) (flvector-set! yfv i y))
+                 (values xfv yfv n))
+               (define-values (lgxf lgyf lgn) (mk-pair lgx lgy))
+               (define-values (slxf slyf sln) (mk-pair slx sly))
+               (define-values (cmxf cmyf cmn) (mk-pair cmx cmy))
+               (values lgxf lgyf lgn slxf slyf sln cmxf cmyf cmn))))
+       (define (flvec-any-within? xfv yfv n ux uy rad rad2)
+         (for/or ([i (in-range n)])
+           (define dx (fl- ux (flvector-ref xfv i)))
+           (and (fl<= (flabs dx) rad)
+                (let ([dy (fl- uy (flvector-ref yfv i))])
+                  (and (fl<= (flabs dy) rad)
+                       (fl<= (fl+ (fl* dx dx) (fl* dy dy)) rad2))))))
        (define (nearest-live-or-spotted-ground-enemy-dist-to ux uy)
-         (for/fold ([md 999.0])
-                   ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) ux uy 28.0))] ; physics: 28.0t leapfrog scan horizon
-                    #:when (not (fp-entry-air? ee)))
-           (if (or (enemy-hash-live-visible? (fp-entry-unit ee))
-                   (point-has-spotter-or-scan-sight? (fp-entry-x ee) (fp-entry-y ee)))
-               (flmin md (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
-               md)))
+         (if (= tk-live-gnd-n 0)
+             999.0
+             (let ()
+               (define md 28.0001)
+               (define md2 784.0056) ; physics: 28.0^2 leapfrog scan horizon
+               (for ([i (in-range tk-live-gnd-n)])
+                 (define dx (fl- ux (flvector-ref tk-live-gnd-x i)))
+                 (when (fl< (flabs dx) md)
+                   (define dy (fl- uy (flvector-ref tk-live-gnd-y i)))
+                   (when (fl< (flabs dy) md)
+                     (define d2 (fl+ (fl* dx dx) (fl* dy dy)))
+                     (when (fl< d2 md2)
+                       (set! md2 d2)
+                       (set! md (flsqrt d2))))))
+               (if (fl<= md 28.0) md 999.0))))
        (for ([u (in-list all-squad-tanks)] #:when (eq? (uh-sym u) 'siege-tank-sieged))
          (define tid (uh-tag u))
          (define-values (ux uy) (uh-xy u cam-x cam-y))
@@ -3484,16 +3591,11 @@
          (define recent-c18?
            (and (>= lcf 0) (>= frame lcf) (< (- frame lcf) SIEGE-CONTACT-HOLD-DWELL-FRAMES)))
          (define enemy-tank-in-line?
-           (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy SIEGE-PRE-SIEGE-LINE-RANGE
-                                 (lambda (ee _d2)
-                                   (and (memq (fp-entry-sym ee) '(siege-tank siege-tank-sieged lurker-burrowed lurker-mp-burrowed))
-                                        (or (enemy-hash-live-visible? (fp-entry-unit ee))
-                                            (point-has-spotter-or-scan-sight? (fp-entry-x ee) (fp-entry-y ee)))))
-                                 #:include-bldgs? #f))
+           (flvec-any-within? tk-siege-live-x tk-siege-live-y tk-siege-live-n
+                              ux uy SIEGE-PRE-SIEGE-LINE-RANGE
+                              (fl* SIEGE-PRE-SIEGE-LINE-RANGE SIEGE-PRE-SIEGE-LINE-RANGE)))
          (define enemy-combat-in-22?
-           (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 22.0 ; physics: 22.0t SiegeTank dwell hold envelope
-                                 (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
-                                 #:include-bldgs? #f))
+           (flvec-any-within? tk-combat-x tk-combat-y tk-combat-n ux uy 22.0 484.0)) ; physics: 22.0t SiegeTank dwell hold envelope
          (or enemy-tank-in-line?
              (and (eq? sstate 'stage) (or enemy-combat-in-22? recent-c18?))))
        (define (tank-in-resige-envelope? u)
@@ -3609,9 +3711,9 @@
            (define tid (uh-tag u))
            (define-values (ux uy) (uh-xy u cam-x cam-y))
            (when (or (fl> (uh-weapon-cd-frames u) 0.05) ; physics: >0.05f active cannon cd records combat contact
-                     (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy SIEGE-THREAT-HOLD-RADIUS-TILES
-                                           (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
-                                           #:include-bldgs? #f))
+                     (flvec-any-within? tk-combat-x tk-combat-y tk-combat-n ux uy
+                                        SIEGE-THREAT-HOLD-RADIUS-TILES
+                                        (fl* SIEGE-THREAT-HOLD-RADIUS-TILES SIEGE-THREAT-HOLD-RADIUS-TILES)))
              (hash-set! mode-last-ht (cons tid 'tank-last-contact-f) frame)))
          (define fallback-empty-view? (null? (squad-view-unit-tags squad-view)))
          (define (owned-by-this-squad? tid)

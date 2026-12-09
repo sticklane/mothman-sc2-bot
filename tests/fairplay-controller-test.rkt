@@ -45,9 +45,11 @@
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-tech-graph.rkt"
          "../lib/sc2-typed-commands.rkt"
+         (prefix-in placement: "../lib/sc2-placement.rkt")
          (only-in "../lib/bot-runtime.rkt"
                   make-live-bot-runtime
                   step-live-bot-runtime!
+                  current-step-stage-profiler
                   set-rt-skip-build-order?!
                   mothman-engine-v2-mode?
                   rt-scout-state
@@ -6827,7 +6829,215 @@
         (when (= (fairplay-unit-cmd-ability-id c) 399)
           (set! saw-dt-scan-rt? #t))))
     (check-true saw-dt-scan-rt?
-                "W52-P1-4: Closed-loop bot-runtime must fire immediate Scanner Sweep (399) on active cloaked DT at 55e even <12:00 / 300M"))))
+                "W52-P1-4: Closed-loop bot-runtime must fire immediate Scanner Sweep (399) on active cloaked DT at 55e even <12:00 / 300M"))
+
+   (test-case "W53-P1-4: Terran placement & 200-supply TvT late-game step latency budget"
+     (define w 176)
+     (define h 176)
+     (define total (* w h))
+     (define path-b (make-bytes total 0))
+     (define place-b (make-bytes total 0))
+     (define height-b (make-bytes total 10))
+     (for* ([y (in-range h)]
+            [x (in-range w)])
+       (define idx (+ (* y w) x))
+       (define in-b (and (>= x 8) (< x (- w 8)) (>= y 8) (< y (- h 8))))
+       (define am (and (>= x 18) (<= x 44) (>= y 18) (<= y 44)))
+       (define ar (and (>= x 44) (<= x 47) (>= y 32) (<= y 35)))
+       (define ac (and (not ar)
+                       (or (and (>= x 45) (<= x 46) (>= y 18) (<= y 46))
+                           (and (>= y 45) (<= y 46) (>= x 18) (<= x 46))
+                           (and (>= y 16) (<= y 17) (>= x 16) (<= x 46))
+                           (and (>= x 16) (<= x 17) (>= y 16) (<= y 46)))))
+       (define p? (and in-b (not ac)))
+       (bytes-set! path-b idx (if p? 1 0))
+       (bytes-set! place-b idx (if (and p? (not ar)) 1 0))
+       (bytes-set! height-b idx (cond [am 12] [ar 11] [else 10])))
+     (define (mk-ref b)
+       (lambda (ix iy)
+         (define x (if (exact-integer? ix) ix (inexact->exact (floor ix))))
+         (define y (if (exact-integer? iy) iy (inexact->exact (floor iy))))
+         (if (and (>= x 0) (< x w) (>= y 0) (< y h))
+             (bytes-ref b (+ (* y w) x))
+             0)))
+     (define mg (hash 'width w 'height h
+                      'pathing-ref (mk-ref path-b)
+                      'placement-ref (mk-ref place-b)
+                      'height-ref (mk-ref height-b)))
+     ;; 1. Cold Terran ramp wall correctness & fast witness-path BFS latency
+     (collect-garbage)
+     (define t-rw0 (current-inexact-monotonic-milliseconds))
+     (define rwall (placement:solve-terran-ramp-wall 32.5 32.5 52.5 36.5 #:map-grids mg))
+     (define dt-rw (- (current-inexact-monotonic-milliseconds) t-rw0))
+     (check-true (hash? rwall) "W53-P1-4: ramp wall returns hash")
+     (check-true (pair? (hash-ref rwall 'barracks #f)) "W53-P1-4: ramp wall places barracks slot")
+     (check-true (pair? (hash-ref rwall 'depot-1 #f)) "W53-P1-4: ramp wall places depot-1 slot")
+     (check-true (pair? (hash-ref rwall 'depot-2 #f)) "W53-P1-4: ramp wall places depot-2 slot")
+     (check-true (< dt-rw 40.0)
+                 (format "W53-P1-4: cold solve-terran-ramp-wall must be < 40ms, got ~a ms" dt-rw))
+
+     ;; 2. Realistic 7-base 200-supply Terran TvT state (65 SCVs, 16 Tanks, 60 Bio, 14 Vikings, 6 Medivacs, 45+ bldgs vs 160 enemies & 40 bldgs)
+     (define ally-bases
+       '((32.5 32.5 12 orbital-command 110)
+         (52.5 36.5 10 orbital-command 85)
+         (74.5 52.5 10 planetary-fortress 0)
+         (36.5 64.5 10 orbital-command 65)
+         (96.5 68.5 10 planetary-fortress 0)
+         (56.5 82.5 10 orbital-command 55)
+         (28.5 92.5 10 command-center 0)))
+     (define enemy-bases
+       '((144.5 144.5 12 orbital-command)
+         (124.5 138.5 10 orbital-command)
+         (106.5 120.5 10 planetary-fortress)
+         (140.5 110.5 10 orbital-command)
+         (86.5 108.5 10 planetary-fortress)
+         (120.5 94.5 10 orbital-command)))
+     (define pads
+       (append (map (lambda (b) (cons (first b) (second b))) ally-bases)
+               (map (lambda (b) (cons (first b) (second b))) enemy-bases)))
+     (define mins
+       (for*/list ([b (in-list (append ally-bases enemy-bases))]
+                   [k (in-range 8)])
+         (define ang (+ 2.3 (* k 0.25)))
+         (hash 'id (+ 90000 (* (exact-round (first b)) 10) k) 'type 'mineral-field
+               'x (+ (first b) (* 6.5 (cos ang))) 'y (+ (second b) (* 6.5 (sin ang)))
+               'mineral-contents 900)))
+     (define geys
+       (for*/list ([b (in-list (append ally-bases enemy-bases))]
+                   [k (in-list '(-1 1))])
+         (define ang (+ 2.3 (* k 1.15)))
+         (hash 'id (+ 95000 (* (exact-round (first b)) 10) (+ k 2)) 'type 'vespene-geyser
+               'x (+ (first b) (* 7.0 (cos ang))) 'y (+ (second b) (* 7.0 (sin ang)))
+               'vespene-contents 1500)))
+     (define (mk-u id tp x y [hp 55] [fly? #f])
+       (hash 'id id 'type tp 'x x 'y y 'z 10 'hp hp 'max-hp hp 'shield 0 'max-shield 0
+             'energy 0 'max-energy 0 'weapon-cooldown 0.0 'is-flying fly? 'flying? fly?
+             'burrowed #f 'cloaked #f 'build-progress 1.0 'orders '()))
+     (define (mk-b id tp x y [hp 1000] [z 12] [en 0])
+       (hash 'id id 'type tp 'x x 'y y 'z z 'hp hp 'max-hp hp 'shield 0 'max-shield 0
+             'energy en 'max-energy (if (> en 0) 200 0) 'build-progress 1.0
+             'is-flying #f 'flying? #f 'orders '()))
+     (define ally-u
+       (append
+        (for/list ([i (in-range 65)])
+          (define b (list-ref ally-bases (modulo i 7)))
+          (mk-u (+ 81001 i) 'scv (+ (first b) (* 3.2 (cos (* 0.45 i)))) (+ (second b) (* 3.2 (sin (* 0.45 i)))) 45 #f))
+        (for/list ([i (in-range 16)])
+          (mk-u (+ 82001 i) (if (< i 10) 'siege-tank-sieged 'siege-tank) (+ 82.0 (* 2.4 (modulo i 4))) (+ 76.0 (* 2.4 (quotient i 4))) 175 #f))
+        (for/list ([i (in-range 46)])
+          (mk-u (+ 82101 i) 'marine (+ 86.0 (* 0.9 (modulo i 8))) (+ 80.0 (* 0.9 (quotient i 8))) 55 #f))
+        (for/list ([i (in-range 14)])
+          (mk-u (+ 82201 i) 'marauder (+ 88.0 (* 1.2 (modulo i 5))) (+ 83.0 (* 1.2 (quotient i 5))) 125 #f))
+        (for/list ([i (in-range 14)])
+          (mk-u (+ 82301 i) 'viking-fighter (+ 84.0 (* 1.3 (modulo i 5))) (+ 86.0 (* 1.3 (quotient i 5))) 135 #t))
+        (for/list ([i (in-range 6)])
+          (mk-u (+ 82401 i) 'medivac (+ 83.0 (* 1.8 i)) (+ 82.0 (* 1.2 (modulo i 2))) 150 #t))))
+     (define ally-b
+       (append
+        (for/list ([b (in-list ally-bases)] [i (in-naturals)])
+          (mk-b (+ 83001 i) (fourth b) (first b) (second b) 1500 (third b) (fifth b)))
+        (for/list ([i (in-range 10)])
+          (mk-b (+ 83101 i) 'barracks (+ 23.5 (* 7.0 (modulo i 3))) (+ 23.5 (* 5.0 (quotient i 3))) 1000 12 0))
+        (for/list ([i (in-range 4)])
+          (mk-b (+ 83151 i) 'factory (+ 48.5 (* 7.0 (modulo i 2))) (+ 27.5 (* 5.0 (quotient i 2))) 1250 10 0))
+        (for/list ([i (in-range 2)])
+          (mk-b (+ 83171 i) 'starport 62.5 (+ 27.5 (* 5.0 i)) 1300 10 0))
+        (for/list ([i (in-range 18)])
+          (mk-b (+ 83201 i) (if (even? i) 'supply-depot-lowered 'supply-depot)
+                (+ 19.0 (* 2.0 (modulo i 6))) (+ 19.0 (* 2.0 (quotient i 6))) 400 12 0))
+        (for/list ([i (in-range 8)])
+          (define b (list-ref ally-bases (modulo i 7)))
+          (mk-b (+ 83301 i) 'missile-turret (- (first b) 5.0) (- (second b) 4.0) 250 (third b) 0))
+        (list (mk-b 83401 'sensor-tower 66.0 46.0 200 10 0)
+              (mk-b 83402 'sensor-tower 44.0 74.0 200 10 0))))
+     (define enemy-u
+       (append
+        (for/list ([i (in-range 60)])
+          (define b (list-ref enemy-bases (modulo i 6)))
+          (mk-u (+ 85001 i) 'scv (+ (first b) 3.0) (+ (second b) (* 0.3 (modulo i 10))) 45 #f))
+        (for/list ([i (in-range 16)])
+          (mk-u (+ 85101 i) 'siege-tank-sieged (+ 96.0 (* 2.3 (modulo i 4))) (+ 90.0 (* 2.3 (quotient i 4))) 175 #f))
+        (for/list ([i (in-range 64)])
+          (mk-u (+ 85201 i) 'marine (+ 92.0 (* 0.9 (modulo i 8))) (+ 87.0 (* 0.9 (quotient i 8))) 55 #f))
+        (for/list ([i (in-range 20)])
+          (mk-u (+ 85401 i) 'viking-fighter (+ 95.0 (* 1.3 (modulo i 5))) (+ 92.0 (* 1.3 (quotient i 5))) 135 #t))))
+     (define enemy-b
+       (append
+        (for/list ([b (in-list enemy-bases)] [i (in-naturals)])
+          (mk-b (+ 86001 i) (fourth b) (first b) (second b) 1500 (third b) 0))
+        (for/list ([i (in-range 34)])
+          (mk-b (+ 86101 i) (if (< i 14) 'barracks 'supply-depot)
+                (+ 126.5 (* 3.0 (modulo i 7))) (+ 126.5 (* 3.0 (quotient i 7))) 600 10 0))))
+     ;; Verify spatial-grid SimCity placement correctness & < 10ms per query
+     (collect-garbage)
+     (for ([bsym (in-list '(barracks starport supply-depot missile-turret sensor-tower))])
+       (define t0 (current-inexact-monotonic-milliseconds))
+       (define-values (px py)
+         (placement:solve-pro-simcity-layout-placement
+          bsym 'Terran 32.5 32.5 52.5 36.5
+          #:enemy-x 144.5 #:enemy-y 144.5
+          #:ally-bldgs ally-b #:mineral-patches mins #:geysers geys
+          #:expansion-pads pads #:map-grids mg #:frame 21000
+          #:enemy-race 'Terran #:placement-dir 'auto))
+       (define dt (- (current-inexact-monotonic-milliseconds) t0))
+       (check-true (and (real? px) (real? py) (placement:placement-in-playable-bounds? px py))
+                   (format "W53-P1-4: simcity(~a) must return playable coordinates" bsym))
+       (check-true (< dt 10.0)
+                   (format "W53-P1-4: simcity(~a) must stay < 10ms, got ~a ms" bsym dt)))
+     ;; Verify terran-addon-pad-clear? accuracy (clear vs blocked by building)
+     (define addon-obs-clear
+       (hash 'map-grids mg 'ally-buildings (list (mk-b 89001 'barracks 30.5 30.5 1000 12 0))
+             'enemy-buildings '() 'enemy-units '() 'mineral-patches '() 'geysers '()))
+     (define addon-obs-blocked
+       (hash 'map-grids mg
+             'ally-buildings (list (mk-b 89001 'barracks 30.5 30.5 1000 12 0)
+                                   (mk-b 89002 'supply-depot 33.0 30.0 400 12 0))
+             'enemy-buildings '() 'enemy-units '() 'mineral-patches '() 'geysers '()))
+     (check-true (placement:terran-addon-pad-clear? 30.5 30.5 addon-obs-clear)
+                 "W53-P1-4: terran-addon-pad-clear? detects clear east addon pad")
+     (check-false (placement:terran-addon-pad-clear? 30.5 30.5 addon-obs-blocked)
+                  "W53-P1-4: terran-addon-pad-clear? detects blocked east addon pad")
+
+     ;; 3. Full 200-supply TvT step-live-bot-runtime! budget check (p95 <= 25ms, max <= 100ms)
+     (define rt-perf (make-live-bot-runtime #:bot-name 'w53-tvt-perf #:race 'Terran))
+     (define (mk-tvt-obs f)
+       (hash 'frame f 'race 'Terran 'enemy-race 'Terran 'opponent-requested-race 'Terran
+             'minerals 1850 'gas 980 'supply-used 186 'supply-cap 200 'supply-left 14
+             'pending-supply 0 'pending-workers 0 'depleting-bases 1 'busy-facilities 6 'busy-townhalls 2
+             'enemy-workers-killed 40 'mineral-patch-id 90000 'mineral-harvesters 53 'ideal-mineral-harvesters 64
+             'gas-harvesters 12 'ideal-gas-harvesters 12 'army-supply 140 'our-terrain-z 12 'enemy-terrain-z 12
+             'base-x 32.5 'base-y 32.5 'natural-x 52.5 'natural-y 36.5 'third-x 74.5 'third-y 52.5
+             'enemy-x 144.5 'enemy-y 144.5 'enemy-expand-x 124.5 'enemy-expand-y 138.5
+             'ally-units ally-u 'ally-buildings ally-b 'enemy-units enemy-u 'enemy-buildings enemy-b
+             'mineral-patches mins 'geysers geys 'effects '() 'visible-sectors '(0 1 2 3 9 10 18 19)
+             'researched-upgrades '(terran-stimpack terran-combat-shield) 'pending-upgrades '()
+             'expansion-candidates pads 'map-grids mg))
+     (for ([w-i (in-range 4)])
+       (void (step-live-bot-runtime! rt-perf (mk-tvt-obs (+ 20000 (* w-i 4))))))
+     (collect-garbage)
+     (define last-prof (make-hasheq))
+     (define step-dts
+       (for/list ([i (in-range 12)])
+         (define prof (make-hasheq))
+         (define t0 (current-inexact-monotonic-milliseconds))
+         (parameterize ([current-step-stage-profiler prof])
+           (void (step-live-bot-runtime! rt-perf (mk-tvt-obs (+ 20020 (* i 4))))))
+         (set! last-prof prof)
+         (- (current-inexact-monotonic-milliseconds) t0)))
+     (define sorted-dts (sort step-dts <))
+     (define p95-dt (list-ref sorted-dts (min (sub1 (length sorted-dts))
+                                              (max 0 (sub1 (inexact->exact (ceiling (* 0.95 (length sorted-dts)))))))))
+     (define max-dt (last sorted-dts))
+     (check-true (and (hash-has-key? last-prof 'stage0-perception)
+                      (hash-has-key? last-prof 'stage2c-placement-exec)
+                      (hash-has-key? last-prof 'stage3-wsat-defense)
+                      (hash-has-key? last-prof 'stage4-tactics)
+                      (hash-has-key? last-prof 'stage5-fairplay))
+                 "W53-P1-4: current-step-stage-profiler records all stage timings")
+     (check-true (<= p95-dt 25.0)
+                 (format "W53-P1-4: 200-supply TvT step p95 must be <= 25ms, got ~a ms" p95-dt))
+     (check-true (<= max-dt 100.0)
+                 (format "W53-P1-4: 200-supply TvT step max must be <= 100ms, got ~a ms" max-dt)))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

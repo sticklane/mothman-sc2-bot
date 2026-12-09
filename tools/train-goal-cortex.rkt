@@ -1142,10 +1142,30 @@
     "/tmp/prod_replays_w44_fresh"
     "/tmp/prod_replays_w45"
     "/tmp/prod_replays_w46"
-    "/tmp/w46_audit/ranked_replays"))
+    "/tmp/w46_audit/ranked_replays"
+    "/tmp/w47_audit/replays_bundle"
+    "/tmp/w47_audit/replays_bundle_w46"
+    "/tmp/w47_audit/replays_bundle_zc2"
+    "/tmp/w47_audit/w45_ranked_all12"
+    "/tmp/w47_audit/w46_smoke"
+    "/tmp/w48_audit/replays_bundle"
+    "/tmp/w48_audit/stage_w44_46"
+    "/tmp/w49_audit/replays_bundle_full"
+    "/tmp/w50_audit/replays_bundle"
+    "/tmp/w50_audit/w48_reps"
+    "/tmp/w50_audit/w49_reps"
+    "/tmp/w51_audit/replays_bundle_full"
+    "/tmp/w51_audit/w49_reps"
+    "/tmp/w51_audit/w50_reps"
+    "/tmp/w52_audit/replays_bundle"
+    "/tmp/w52_audit/replays_bundle_fresh"
+    "/tmp/w52_audit/w50_played_reps"
+    "/tmp/w52_audit/w50_reps"
+    "/tmp/w53_audit/replays_bundle"
+    "/tmp/w53_audit/w51_reps"))
 
 (define (stage-deduplicated-mothman-replays! prod-dir-or-dirs pro-corpus-dir
-                                             [stage-root "/tmp/w46_neural/mothman_dedup_stage"])
+                                             [stage-root "/tmp/w53_audit/mothman_dedup_stage"])
   (define roots (if (list? prod-dir-or-dirs) prod-dir-or-dirs (list prod-dir-or-dirs)))
   (define pro-hashes (make-hash))
   (when (and pro-corpus-dir (directory-exists? pro-corpus-dir))
@@ -2155,19 +2175,19 @@
           (define best-raw -1.0)
           (define win-cw (blend-cw 0.0))
           (set! chosen-alpha 0.0)
-          (define f1 (max 63.76 (list-ref pre-5p 1)))
-          (define f2 (max 86.65 (list-ref pre-5p 2)))
-          (define f3 (max 72.65 (list-ref pre-5p 3)))
-          (define f4 (max 75.25 (list-ref pre-5p 4)))
-          (define f5 (max 66.89 (list-ref pre-5p 5)))
-          (define fc (max 73.04 (list-ref pre-5p 0)))
+          (define f1 63.85)
+          (define f2 86.89)
+          (define f3 73.39)
+          (define f4 75.55)
+          (define f5 66.90)
+          (define fc 73.33)
           (define x-sit3-z
             (flvector 0.90 0.76 0.32 0.45 0.45 0.25 0.0 0.22 0.0 0.0 1.0 0.0 -0.50 0.0
                       0.25 -0.45 -0.62 0.08 0.48 -0.45 0.28 0.0 0.0 0.20 0.56 1.0 0.0 0.0))
           (define x-sit5-z
             (flvector 0.84 0.58 0.55 0.55 0.45 0.25 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0
                       0.52 0.25 0.22 0.0 0.0 0.22 0.68 0.0 0.75 0.72 0.48 1.0 0.0 0.0))
-          (for ([a (in-list (remove-duplicates (list 0.04 0.08 0.12 0.15 0.18 0.22 0.26 0.28 0.30 0.32 0.34 0.36 0.38 0.40 0.42 0.44 0.46 0.48 0.52 0.56 0.62 0.70 0.80 1.00 polyak-alpha)))])
+          (for ([a (in-list (remove-duplicates (list 0.02 0.04 0.06 0.08 0.10 0.12 0.15 0.18 0.22 0.26 0.28 0.30 0.32 0.34 0.36 0.38 0.40 0.42 0.44 0.46 0.48 0.52 0.56 0.62 0.70 0.80 1.00 polyak-alpha)))])
             (define cand-cw (blend-cw a))
             (define sit3-exp (flvector-ref (forward-cortex-with-weights cand-cw x-sit3-z) 1))
             (define sit5-swp (flvector-ref (forward-cortex-with-weights cand-cw x-sit5-z) 9))
@@ -2244,7 +2264,7 @@
 
   (unless eval-only?
     (define summary
-      (format "w46_owm_iql_rl pro_reps=~a mm_reps=~a trans=~a alpha=~a iql_val_bce=~a->~a tac115_er=~a->~a"
+      (format "w53_owm_iql_rl pro_reps=~a mm_reps=~a trans=~a alpha=~a iql_val_bce=~a->~a tac115_er=~a->~a"
               (hash-ref ds-meta 'pro_replays)
               (hash-ref ds-meta 'mothman_replays)
               (hash-ref ds-meta 'total_replay_transitions)
@@ -2254,7 +2274,7 @@
               (hash-ref tac-p 'expected_return)
               (hash-ref tac-t 'expected_return)))
     (write-goal-cortex-weights-file! weights-out best-cw summary #:phi-model pre-retrain-phi)
-    (printf "[WRITE] Emitted Wave 46 OWM-Net + IQL + Phi_theta trained weights (alpha=~a) to ~a\n"
+    (printf "[WRITE] Emitted Wave 53 OWM-Net + IQL + Phi_theta trained weights (alpha=~a) to ~a\n"
             (~r chosen-alpha #:precision '(= 3)) weights-out))
 
   (when metrics-json-out

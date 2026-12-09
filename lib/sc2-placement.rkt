@@ -273,9 +273,13 @@
                     (if (and ok? (grid-cell-positive? (bref ix iy))) 2 0)))
      (define nat-mask
        (let ()
-         (define acc 0)
+         ;; Dual 50-bit fixnum rolling hash (0 bignum allocations vs 800-bit bignum shift).
+         (define h1 2166136261) ; governor-param: FNV-1a 32-bit offset basis
+         (define h2 1469598103) ; governor-param: secondary 32-bit mixing seed
          (define-syntax-rule (push-pt! fx fy)
-           (set! acc (+ (* acc 4) (cell-sig fx fy))))
+           (let ([v (cell-sig fx fy)])
+             (set! h1 (bitwise-and (+ (* h1 31) v) #x3fffffff)) ; governor-param: 30-bit fixnum mask
+             (set! h2 (bitwise-and (bitwise-xor (* h2 131) (+ v 7)) #x3fffffff)))) ; governor-param: 30-bit fixnum mask
          (for ([off (in-range -12 13)])
            (push-pt! (+ nat-x off) nat-y)
            (push-pt! (+ nat-x off) (+ nat-y 6.0))
@@ -293,7 +297,7 @@
            (push-pt! (- nat-x 12.0) (+ nat-y off))
            (push-pt! (+ nat-x off) (+ nat-y off))
            (push-pt! (+ nat-x off) (- nat-y off)))
-         acc))
+         (cons h1 h2)))
      (define mx (+ base-x (* 0.35 (- nat-x base-x))))
      (define my (+ base-y (* 0.35 (- nat-y base-y))))
      (list eff-w eff-h
@@ -601,6 +605,174 @@
            'h-nat 0.0
            'grid-solved? #f)]))
 
+;; Fast exact witness-path + generation-stamped zero-alloc 4-connected wall sealer.
+;; Preserves 100% identical semantics to `(hash-ref bfs-ctx 'seals-cleanly?)` while rejecting
+;; non-sealing candidate walls in O(path-len) via cached escape-path witnesses and avoiding
+;; per-call `(bytes-copy base-pass)` allocations across the Typed Racket boundary.
+(define (make-fast-local-4conn-sealer bfs-ctx pref)
+  (define fallback-seals (hash-ref bfs-ctx 'seals-cleanly?))
+  (define win-x0 (hash-ref bfs-ctx 'win-x0 #f))
+  (define win-y0 (hash-ref bfs-ctx 'win-y0 #f))
+  (define win-w (hash-ref bfs-ctx 'win-w 0))
+  (define win-h (hash-ref bfs-ctx 'win-h 0))
+  (define src-pt (hash-ref bfs-ctx 'src-pt #f))
+  (define dst-pt (hash-ref bfs-ctx 'dst-pt #f))
+  (cond
+    [(not (and (exact-integer? win-x0) (exact-integer? win-y0)
+               (> win-w 0) (> win-h 0)
+               (pair? src-pt) (pair? dst-pt)
+               (procedure? pref)))
+     fallback-seals]
+    [else
+     (define n-cells (* win-w win-h))
+     (define base-pass (make-bytes n-cells 0))
+     (for* ([ly (in-range win-h)]
+            [lx (in-range win-w)])
+       (when (grid-cell-positive? (pref (+ win-x0 lx) (+ win-y0 ly)))
+         (bytes-set! base-pass (+ (* ly win-w) lx) 1)))
+     (define s-lx (car src-pt))
+     (define s-ly (cdr src-pt))
+     (define g-lx (car dst-pt))
+     (define g-ly (cdr dst-pt))
+     (define s-wx (+ (exact->inexact (+ win-x0 s-lx)) 0.5)) ; physics: 0.5t tile center offset
+     (define s-wy (+ (exact->inexact (+ win-y0 s-ly)) 0.5)) ; physics: 0.5t tile center offset
+     (define g-wx (+ (exact->inexact (+ win-x0 g-lx)) 0.5)) ; physics: 0.5t tile center offset
+     (define g-wy (+ (exact->inexact (+ win-y0 g-ly)) 0.5)) ; physics: 0.5t tile center offset
+     (define s-idx (+ (* s-ly win-w) s-lx))
+     (define g-idx (+ (* g-ly win-w) g-lx))
+     (define vis-gen (make-vector n-cells 0))
+     (define parent (make-vector n-cells -1))
+     (define qbuf (make-vector n-cells 0))
+     (define cur-gen 0)
+     (define witness-cap 12) ; governor-param: 12-slot escape-path witness ring
+     (define witnesses (make-vector witness-cap #f))
+     (define witness-cnt 0)
+     (define witness-next 0)
+     ;; Reusable rect-bounds scratch vectors (up to 16 rects per candidate wall).
+     (define max-r 16) ; governor-param: 16 max wall pieces per candidate
+     (define rx0-v (make-vector max-r 0))
+     (define rx1-v (make-vector max-r 0))
+     (define ry0-v (make-vector max-r 0))
+     (define ry1-v (make-vector max-r 0))
+     (define (record-witness!)
+       ;; Reconstruct path from g-idx back to s-idx as flat (x0 y0 x1 y1 ...) vector.
+       (define len
+         (let loop ([c g-idx] [n 1])
+           (if (= c s-idx) n (loop (vector-ref parent c) (add1 n)))))
+       (define pv (make-vector (* len 2) 0))
+       (let loop ([c g-idx] [i (sub1 len)])
+         (define py (quotient c win-w))
+         (define px (- c (* py win-w)))
+         (vector-set! pv (* i 2) px)
+         (vector-set! pv (add1 (* i 2)) py)
+         (unless (= c s-idx)
+           (loop (vector-ref parent c) (sub1 i))))
+       (vector-set! witnesses witness-next pv)
+       (set! witness-next (modulo (add1 witness-next) witness-cap))
+       (when (< witness-cnt witness-cap)
+         (set! witness-cnt (add1 witness-cnt))))
+     (define (witness-unblocked? pv rn)
+       (define plen (vector-length pv))
+       (let ploop ([i 0])
+         (cond
+           [(>= i plen) #t]
+           [else
+            (define px (vector-ref pv i))
+            (define py (vector-ref pv (add1 i)))
+            (define hit?
+              (let rloop ([ri 0])
+                (and (< ri rn)
+                     (or (and (>= px (vector-ref rx0-v ri))
+                              (< px (vector-ref rx1-v ri))
+                              (>= py (vector-ref ry0-v ri))
+                              (< py (vector-ref ry1-v ri)))
+                         (rloop (add1 ri))))))
+            (if hit? #f (ploop (+ i 2)))])))
+     (lambda (blocked-rects)
+       (cond
+         [(not (list? blocked-rects)) #f]
+         [(> (length blocked-rects) max-r) (fallback-seals blocked-rects)]
+         [else
+          (define rn 0)
+          (define endpoint-covered? #f)
+          (for ([r (in-list blocked-rects)] #:break endpoint-covered?)
+            (define rcx (exact->inexact (car r)))
+            (define rcy (exact->inexact (cadr r)))
+            (define rhw (exact->inexact (caddr r)))
+            (define rhh (exact->inexact (cadddr r)))
+            (if (or (not (footprints-disjoint? s-wx s-wy 0.5 0.5 rcx rcy rhw rhh)) ; physics: 0.5t cell half-width
+                    (not (footprints-disjoint? g-wx g-wy 0.5 0.5 rcx rcy rhw rhh))) ; physics: 0.5t cell half-width
+                (set! endpoint-covered? #t)
+                (begin
+                  (vector-set! rx0-v rn (max 0 (- (exact-round (- rcx rhw)) win-x0)))
+                  (vector-set! rx1-v rn (min win-w (- (exact-round (+ rcx rhw)) win-x0)))
+                  (vector-set! ry0-v rn (max 0 (- (exact-round (- rcy rhh)) win-y0)))
+                  (vector-set! ry1-v rn (min win-h (- (exact-round (+ rcy rhh)) win-y0)))
+                  (set! rn (add1 rn)))))
+          (cond
+            [endpoint-covered? #f]
+            [(let wloop ([wi 0])
+               (and (< wi witness-cnt)
+                    (or (witness-unblocked? (vector-ref witnesses wi) rn)
+                        (wloop (add1 wi)))))
+             #f]
+            [else
+             (when (>= cur-gen 500000000) ; governor-param: generation overflow reset
+               (vector-fill! vis-gen 0)
+               (set! cur-gen 0))
+             (define blk-mark (+ cur-gen 1))
+             (define vis-mark (+ cur-gen 2))
+             (set! cur-gen vis-mark)
+             (for ([ri (in-range rn)])
+               (define x0 (vector-ref rx0-v ri))
+               (define x1 (vector-ref rx1-v ri))
+               (define y0 (vector-ref ry0-v ri))
+               (define y1 (vector-ref ry1-v ri))
+               (for ([ly (in-range y0 y1)])
+                 (define row-off (* ly win-w))
+                 (for ([lx (in-range x0 x1)])
+                   (vector-set! vis-gen (+ row-off lx) blk-mark))))
+             (cond
+               [(or (= (bytes-ref base-pass s-idx) 0)
+                    (= (bytes-ref base-pass g-idx) 0)
+                    (= (vector-ref vis-gen s-idx) blk-mark)
+                    (= (vector-ref vis-gen g-idx) blk-mark))
+                #t]
+               [(= s-idx g-idx) #f]
+               [else
+                (vector-set! vis-gen s-idx vis-mark)
+                (vector-set! qbuf 0 s-idx)
+                (define reached?
+                  (let loop ([head 0] [tail 1])
+                    (cond
+                      [(>= head tail) #f]
+                      [else
+                       (define cur (vector-ref qbuf head))
+                       (define cy (quotient cur win-w))
+                       (define cx (- cur (* cy win-w)))
+                       (define tail1 tail)
+                       (define hit? #f)
+                       (define-syntax-rule (try-step! nx ny)
+                         (when (and (not hit?) (>= nx 0) (< nx win-w) (>= ny 0) (< ny win-h))
+                           (define nidx (+ (* ny win-w) nx))
+                           (when (and (= (bytes-ref base-pass nidx) 1)
+                                      (< (vector-ref vis-gen nidx) blk-mark))
+                             (vector-set! parent nidx cur)
+                             (if (= nidx g-idx)
+                                 (set! hit? #t)
+                                 (begin
+                                   (vector-set! vis-gen nidx vis-mark)
+                                   (vector-set! qbuf tail1 nidx)
+                                   (set! tail1 (add1 tail1)))))))
+                       (try-step! (add1 cx) cy)
+                       (try-step! (sub1 cx) cy)
+                       (try-step! cx (add1 cy))
+                       (try-step! cx (sub1 cy))
+                       (if hit? #t (loop (add1 head) tail1))])))
+                (when reached?
+                  (record-witness!))
+                (not reached?)])])]))]))
+
 (define TERRAN-RAMP-WALL-CACHE (make-hash))
 
 ;; Computes an analytical Barracks + 2 Supply Depot ramp wall layout when grids are absent.
@@ -701,7 +873,7 @@
                [(not (hash-ref bfs-ctx 'valid? #f))
                 (solve-terran-ramp-wall-analytical base-x base-y nat-x nat-y)]
                [else
-                (define seals-cleanly? (hash-ref bfs-ctx 'seals-cleanly?))
+                (define seals-cleanly? (make-fast-local-4conn-sealer bfs-ctx pref))
                 (define (strict-hg-footprint? cx cy hw hh)
                   (and (footprint-buildable-at-height? cx cy hw hh w h bref href h-main #t pref)
                        (let ([x0 (exact-round (- cx hw))]
@@ -746,121 +918,163 @@
                                           (strict-hg-footprint? dx0 dy0 1.0 1.0)))
                     (list dx0 dy0 (tangent-proj dx0 dy0))))
 
-                (define best-bare-score -1e9)
+                (define sorted-rax-cands
+                  (sort rax-cands <
+                        #:key (lambda (rc) (dist2d (first rc) (second rc) rx ry))))
+                (define best-bare-score -1e9) ; physics: -1e9 initial score floor
                 (define best-bare-sol #f)
-                (define best-addon-score -1e9)
+                (define best-addon-score -1e9) ; physics: -1e9 initial score floor
                 (define best-addon-sol #f)
                 (define addon-out-delta
                   (+ (* SC2-TERRAN-ADDON-OFFSET-X rdx)
                      (* SC2-TERRAN-ADDON-OFFSET-Y rdy)))
-                (for ([rc (in-list rax-cands)])
+                (define (depot-rax-edge-score dkx dky bx by)
+                  (define adx (abs (- dkx bx)))
+                  (define ady (abs (- dky by)))
+                  (define full-2t-edge?
+                    (or (and (<= (abs (- adx 2.5)) 0.05) (<= ady 0.55)) ; physics: 2.5t center delta with <=0.55t tangent = full 2.0t edge
+                        (and (<= (abs (- ady 2.5)) 0.05) (<= adx 0.55)))) ; physics: 2.5t center delta with <=0.55t tangent = full 2.0t edge
+                  (define shared-1t-edge?
+                    (footprints-share-edge? dkx dky 1.0 1.0 bx by 1.5 1.5)) ; physics: 2x2 Depot vs 3x3 Barracks shared edge
+                  (define flush-corner?
+                    (and (<= (abs (- adx 2.5)) 0.05) ; physics: 2.5t exact flush corner X delta
+                         (<= (abs (- ady 2.5)) 0.05))) ; physics: 2.5t exact flush corner Y delta
+                  (define tracker-zero-gap?
+                    (<= (dist2d dkx dky (floor bx) (floor by)) 2.55)) ; pro-data: <=2.55t SUnitInitEvent integer-tile center delta -> 0.00t gap
+                  (+ (cond
+                       [full-2t-edge?   80.0] ; pro-data: full 2.0t flush shared-edge preference
+                       [shared-1t-edge? 60.0] ; pro-data: 1.0t shared-edge preference
+                       [flush-corner?   20.0] ; physics: 0.00t flush diagonal corner seal
+                       [else             0.0]) ; physics: 0.0 fallback bonus
+                     (if tracker-zero-gap? 24.0 0.0) ; pro-data: eliminate 0.50t SUnitInitEvent half-tile truncation offset
+                     (* -25.0 ; pro-data: prefer 0.00t..0.05t flush edge alignment over corner-only diagonal touch
+                        (max 0.0 (- (dist2d dkx dky bx by) 2.55))))) ; physics: 2.55t flush 2x2+3x3 center distance
+                ;; Pass 1: Bare 3-piece Depot + Barracks + Depot seals (touch-prefiltered + exact score branch-and-bound).
+                (for ([rc (in-list sorted-rax-cands)])
                   (match-define (list bx by ax ay addon-hg? r-proj) rc)
                   (define addon-out-proj (+ (* (- ax rx) rdx) (* (- ay ry) rdy)))
                   (define addon-exposed-front?
                     (and (>= rdx 0.0)
-                         (> addon-out-delta 0.15)
-                         (> addon-out-proj -1.25)))
-                  (define left-depots
-                    (filter (lambda (dc)
-                              (match-define (list d1x d1y d1-proj) dc)
-                              (and (< d1-proj (- r-proj 0.25))
-                                   (<= (dist2d d1x d1y bx by) 5.6)
-                                   (footprints-disjoint? d1x d1y 1.0 1.0 bx by 1.5 1.5)))
-                            depot-cands))
-                  (define right-depots
-                    (filter (lambda (dc)
-                              (match-define (list d2x d2y d2-proj) dc)
-                              (and (> d2-proj (+ r-proj 0.25))
-                                   (<= (dist2d d2x d2y bx by) 5.6)
-                                   (footprints-disjoint? d2x d2y 1.0 1.0 bx by 1.5 1.5)))
-                            depot-cands))
-                  (for* ([d1 (in-list left-depots)]
-                         [d2 (in-list right-depots)])
-                    (match-define (list d1x d1y _) d1)
-                    (match-define (list d2x d2y _) d2)
+                         (> addon-out-delta 0.15) ; physics: >0.15t outward addon projection
+                         (> addon-out-proj -1.25))) ; physics: >-1.25t front-facing addon exposure
+                  (define rax-d-crest (dist2d bx by rx ry))
+                  (define left-touch-rax
+                    (for/list ([dc (in-list depot-cands)]
+                               #:do [(define d1x (first dc))
+                                     (define d1y (second dc))
+                                     (define d1-proj (third dc))]
+                               #:when (and (< d1-proj (- r-proj 0.25)) ; physics: 0.25t left tangent split
+                                           (<= (dist2d d1x d1y bx by) 5.6) ; physics: 5.6t max Depot-Barracks span
+                                           (footprints-disjoint? d1x d1y 1.0 1.0 bx by 1.5 1.5)
+                                           (<= (footprints-touch-gap d1x d1y 1.0 1.0 bx by 1.5 1.5) 0.05))) ; physics: 0.05t flush seal gap
+                      (list d1x d1y
+                            (depot-rax-edge-score d1x d1y bx by)
+                            (* 0.65 (dist2d d1x d1y rx ry)) ; governor-param: depot crest distance weight
+                            (and addon-hg? (footprints-disjoint? d1x d1y 1.0 1.0 ax ay 1.0 1.0)))))
+                  (define right-touch-rax
+                    (if (null? left-touch-rax)
+                        '()
+                        (for/list ([dc (in-list depot-cands)]
+                                   #:do [(define d2x (first dc))
+                                         (define d2y (second dc))
+                                         (define d2-proj (third dc))]
+                                   #:when (and (> d2-proj (+ r-proj 0.25)) ; physics: 0.25t right tangent split
+                                               (<= (dist2d d2x d2y bx by) 5.6) ; physics: 5.6t max Depot-Barracks span
+                                               (footprints-disjoint? d2x d2y 1.0 1.0 bx by 1.5 1.5)
+                                               (<= (footprints-touch-gap d2x d2y 1.0 1.0 bx by 1.5 1.5) 0.05))) ; physics: 0.05t flush seal gap
+                          (list d2x d2y
+                                (depot-rax-edge-score d2x d2y bx by)
+                                (* 0.65 (dist2d d2x d2y rx ry)) ; governor-param: depot crest distance weight
+                                (and addon-hg? (footprints-disjoint? d2x d2y 1.0 1.0 ax ay 1.0 1.0))))))
+                  (for* ([d1 (in-list left-touch-rax)]
+                         [d2 (in-list right-touch-rax)])
+                    (define d1x (first d1))
+                    (define d1y (second d1))
+                    (define d2x (first d2))
+                    (define d2y (second d2))
                     (when (footprints-disjoint? d1x d1y 1.0 1.0 d2x d2y 1.0 1.0)
-                      (define addon-clear?
-                        (and addon-hg?
-                             (footprints-disjoint? d1x d1y 1.0 1.0 ax ay 1.0 1.0)
-                             (footprints-disjoint? d2x d2y 1.0 1.0 ax ay 1.0 1.0)))
+                      (define addon-clear? (and (fifth d1) (fifth d2)))
                       (define addon-safe-inside? (and addon-clear? (not addon-exposed-front?)))
-                      (define d1-touches-rax?
-                        (<= (footprints-touch-gap d1x d1y 1.0 1.0 bx by 1.5 1.5) 0.05))
-                      (define d2-touches-rax?
-                        (<= (footprints-touch-gap d2x d2y 1.0 1.0 bx by 1.5 1.5) 0.05))
-                      (define d1-touches-addon?
-                        (and addon-clear?
-                             (<= (footprints-touch-gap d1x d1y 1.0 1.0 ax ay 1.0 1.0) 0.05)))
-                      (define d2-touches-addon?
-                        (and addon-clear?
-                             (<= (footprints-touch-gap d2x d2y 1.0 1.0 ax ay 1.0 1.0) 0.05)))
-                      (define bare-rects
-                        (list (list d1x d1y 1.0 1.0)
-                              (list bx by 1.5 1.5)
-                              (list d2x d2y 1.0 1.0)))
-                      (define seals-bare?
-                        (and d1-touches-rax?
-                             d2-touches-rax?
-                             (seals-cleanly? bare-rects)))
-                      (define (depot-rax-edge-score dkx dky)
-                        (define adx (abs (- dkx bx)))
-                        (define ady (abs (- dky by)))
-                        (define full-2t-edge?
-                          (or (and (<= (abs (- adx 2.5)) 0.05) (<= ady 0.55)) ; physics: 2.5t center delta with <=0.55t tangent = full 2.0t edge
-                              (and (<= (abs (- ady 2.5)) 0.05) (<= adx 0.55)))) ; physics: 2.5t center delta with <=0.55t tangent = full 2.0t edge
-                        (define shared-1t-edge?
-                          (footprints-share-edge? dkx dky 1.0 1.0 bx by 1.5 1.5)) ; physics: 2x2 Depot vs 3x3 Barracks shared edge
-                        (define flush-corner?
-                          (and (<= (abs (- adx 2.5)) 0.05) ; physics: 2.5t exact flush corner X delta
-                               (<= (abs (- ady 2.5)) 0.05))) ; physics: 2.5t exact flush corner Y delta
-                        (define tracker-zero-gap?
-                          (<= (dist2d dkx dky (floor bx) (floor by)) 2.55)) ; pro-data: <=2.55t SUnitInitEvent integer-tile center delta -> 0.00t gap
-                        (+ (cond
-                             [full-2t-edge?   80.0] ; pro-data: full 2.0t flush shared-edge preference
-                             [shared-1t-edge? 60.0] ; pro-data: 1.0t shared-edge preference
-                             [flush-corner?   20.0] ; physics: 0.00t flush diagonal corner seal
-                             [else             0.0]) ; physics: 0.0 fallback bonus
-                           (if tracker-zero-gap? 24.0 0.0) ; pro-data: eliminate 0.50t SUnitInitEvent half-tile truncation offset
-                           (* -25.0 ; pro-data: prefer 0.00t..0.05t flush edge alignment over corner-only diagonal touch
-                              (max 0.0 (- (dist2d dkx dky bx by) 2.55))))) ; physics: 2.55t flush 2x2+3x3 center distance
-                      (define edge-bonus
-                        (+ (depot-rax-edge-score d1x d1y)
-                           (depot-rax-edge-score d2x d2y)))
-                      (define dist-pen
-                        (+ (dist2d bx by rx ry)
-                           (* 0.65 (dist2d d1x d1y rx ry)) ; governor-param: depot crest distance weight
-                           (* 0.65 (dist2d d2x d2y rx ry)))) ; governor-param: depot crest distance weight
-                      (cond
-                        [seals-bare?
-                         ;; On east-facing ramps (`rdx >= 0`), heavily prefer bare 3-piece
-                         ;; Depot + Barracks + Depot seals where the fragile 400 HP add-on
-                         ;; is NOT exposed on the outer front face of the wall.
-                         (define tier-bonus
-                           (cond
-                             [(< rdx 0.0)
-                              (if addon-clear? 2000.0 1200.0)]
-                             [addon-safe-inside? 2000.0]
-                             [(not addon-clear?) 1800.0]
-                             [else               1100.0]))
-                         (define sc (+ tier-bonus edge-bonus (- (* 10.0 dist-pen))))
-                         (when (> sc best-bare-score)
-                           (set! best-bare-score sc)
-                           (set! best-bare-sol
-                                 (list d1x d1y d2x d2y bx by ax ay
-                                       addon-clear? #f addon-safe-inside? addon-exposed-front?)))]
-                        [(and (not best-bare-sol)
-                              addon-clear?
-                              (>= rdx 0.0)
-                              (or d1-touches-rax? d1-touches-addon?)
-                              (or d2-touches-rax? d2-touches-addon?)
-                              (seals-cleanly? (cons (list ax ay 1.0 1.0) bare-rects)))
-                         ;; Strictly last-resort fallback ONLY when zero bare 3-piece seal exists.
-                         (define sc (+ 400.0 edge-bonus (- (* 10.0 dist-pen))))
-                         (when (> sc best-addon-score)
-                           (set! best-addon-score sc)
-                           (set! best-addon-sol
-                                 (list d1x d1y d2x d2y bx by ax ay
-                                       addon-clear? #t addon-safe-inside? addon-exposed-front?)))]))))
+                      (define tier-bonus
+                        (cond
+                          [(< rdx 0.0)
+                           (if addon-clear? 2000.0 1200.0)]
+                          [addon-safe-inside? 2000.0]
+                          [(not addon-clear?) 1800.0]
+                          [else               1100.0]))
+                      (define sc (+ tier-bonus
+                                    (+ (third d1) (third d2))
+                                    (- (* 10.0 (+ rax-d-crest (fourth d1) (fourth d2))))))
+                      (when (> sc best-bare-score)
+                        (define bare-rects
+                          (list (list d1x d1y 1.0 1.0)
+                                (list bx by 1.5 1.5)
+                                (list d2x d2y 1.0 1.0)))
+                        (when (seals-cleanly? bare-rects)
+                          (set! best-bare-score sc)
+                          (set! best-bare-sol
+                                (list d1x d1y d2x d2y bx by ax ay
+                                      addon-clear? #f addon-safe-inside? addon-exposed-front?)))))))
+                ;; Pass 2: Strictly last-resort east-facing addon-assisted seal ONLY when zero bare 3-piece seal exists.
+                (when (and (not best-bare-sol) (>= rdx 0.0))
+                  (for ([rc (in-list sorted-rax-cands)]
+                        #:when (fifth rc))
+                    (match-define (list bx by ax ay _addon-hg? r-proj) rc)
+                    (define addon-out-proj (+ (* (- ax rx) rdx) (* (- ay ry) rdy)))
+                    (define addon-exposed-front?
+                      (and (> addon-out-delta 0.15) ; physics: >0.15t outward addon projection
+                           (> addon-out-proj -1.25))) ; physics: >-1.25t front-facing addon exposure
+                    (define rax-d-crest (dist2d bx by rx ry))
+                    (define left-touch-any
+                      (for/list ([dc (in-list depot-cands)]
+                                 #:do [(define d1x (first dc))
+                                       (define d1y (second dc))
+                                       (define d1-proj (third dc))]
+                                 #:when (and (< d1-proj (- r-proj 0.25)) ; physics: 0.25t left tangent split
+                                             (<= (dist2d d1x d1y bx by) 5.6) ; physics: 5.6t max Depot-Barracks span
+                                             (footprints-disjoint? d1x d1y 1.0 1.0 bx by 1.5 1.5)
+                                             (footprints-disjoint? d1x d1y 1.0 1.0 ax ay 1.0 1.0)
+                                             (or (<= (footprints-touch-gap d1x d1y 1.0 1.0 bx by 1.5 1.5) 0.05) ; physics: 0.05t flush seal gap
+                                                 (<= (footprints-touch-gap d1x d1y 1.0 1.0 ax ay 1.0 1.0) 0.05)))) ; physics: 0.05t flush addon seal gap
+                        (list d1x d1y
+                              (depot-rax-edge-score d1x d1y bx by)
+                              (* 0.65 (dist2d d1x d1y rx ry))))) ; governor-param: depot crest distance weight
+                    (define right-touch-any
+                      (if (null? left-touch-any)
+                          '()
+                          (for/list ([dc (in-list depot-cands)]
+                                     #:do [(define d2x (first dc))
+                                           (define d2y (second dc))
+                                           (define d2-proj (third dc))]
+                                     #:when (and (> d2-proj (+ r-proj 0.25)) ; physics: 0.25t right tangent split
+                                                 (<= (dist2d d2x d2y bx by) 5.6) ; physics: 5.6t max Depot-Barracks span
+                                                 (footprints-disjoint? d2x d2y 1.0 1.0 bx by 1.5 1.5)
+                                                 (footprints-disjoint? d2x d2y 1.0 1.0 ax ay 1.0 1.0)
+                                                 (or (<= (footprints-touch-gap d2x d2y 1.0 1.0 bx by 1.5 1.5) 0.05) ; physics: 0.05t flush seal gap
+                                                     (<= (footprints-touch-gap d2x d2y 1.0 1.0 ax ay 1.0 1.0) 0.05)))) ; physics: 0.05t flush addon seal gap
+                            (list d2x d2y
+                                  (depot-rax-edge-score d2x d2y bx by)
+                                  (* 0.65 (dist2d d2x d2y rx ry)))))) ; governor-param: depot crest distance weight
+                    (for* ([d1 (in-list left-touch-any)]
+                           [d2 (in-list right-touch-any)])
+                      (define d1x (first d1))
+                      (define d1y (second d1))
+                      (define d2x (first d2))
+                      (define d2y (second d2))
+                      (when (footprints-disjoint? d1x d1y 1.0 1.0 d2x d2y 1.0 1.0)
+                        (define sc (+ 400.0 ; governor-param: last-resort addon-seal score base
+                                      (+ (third d1) (third d2))
+                                      (- (* 10.0 (+ rax-d-crest (fourth d1) (fourth d2))))))
+                        (when (> sc best-addon-score)
+                          (when (seals-cleanly?
+                                 (list (list ax ay 1.0 1.0)
+                                       (list d1x d1y 1.0 1.0)
+                                       (list bx by 1.5 1.5)
+                                       (list d2x d2y 1.0 1.0)))
+                            (set! best-addon-score sc)
+                            (set! best-addon-sol
+                                  (list d1x d1y d2x d2y bx by ax ay
+                                        #t #t (not addon-exposed-front?) addon-exposed-front?))))))))
 
                 (define best-sol (or best-bare-sol best-addon-sol))
                 (cond
@@ -1807,7 +2021,7 @@
     [(not (hash-ref bfs-ctx 'valid? #f)) #f]
     [else
      (define bfs-reach? (hash-ref bfs-ctx 'bfs-reachable?))
-     (define seals-cleanly? (hash-ref bfs-ctx 'seals-cleanly?))
+     (define seals-cleanly? (make-fast-local-4conn-sealer bfs-ctx pref))
      (define win-x0 (hash-ref bfs-ctx 'win-x0))
      (define win-y0 (hash-ref bfs-ctx 'win-y0))
      (define src-pt (hash-ref bfs-ctx 'src-pt))
@@ -3263,7 +3477,7 @@
   (cond
     [(not (hash-ref bfs-ctx 'valid? #f)) #f]
     [else
-     (define seals-cleanly? (hash-ref bfs-ctx 'seals-cleanly?))
+     (define seals-cleanly? (make-fast-local-4conn-sealer bfs-ctx pref))
      (define win-x0 (hash-ref bfs-ctx 'win-x0))
      (define win-y0 (hash-ref bfs-ctx 'win-y0))
      (define src-pt (hash-ref bfs-ctx 'src-pt))
@@ -3912,65 +4126,70 @@
        (and (list? bldgs)
             (ormap (lambda (b)
                      (and (hash? b)
-                          (not (eq? (hash-ref b 'flying? #f) #t))
-                          (not (eq? (hash-ref b 'is-flying #f) #t))
-                          (let* ([raw-t (unit-type-sym b)]
-                                 [canon-t (if (symbol? raw-t) (sc2-canonical-structure-sym raw-t) raw-t)]
-                                 [sx (exact->inexact (hash-ref b 'x -999.0))] ; physics: off-map sentinel
-                                 [sy (exact->inexact (hash-ref b 'y -999.0))]) ; physics: off-map sentinel
-                            (and (not (memq raw-t '(barracks-flying factory-flying starport-flying
-                                                    command-center-flying orbital-command-flying
-                                                    spine-crawler-uprooted spore-crawler-uprooted)))
-                                 (not (and skip-parent?
-                                           (memq canon-t '(barracks factory starport))
-                                           (<= (abs (- sx bx-f)) 0.6) ; physics: skip parent 3x3 facility itself
-                                           (<= (abs (- sy by-f)) 0.6))) ; physics: skip parent 3x3 facility itself
-                                 (let-values ([(shw shh)
-                                               (if (symbol? canon-t)
-                                                   (sc2-structure-half-dims canon-t)
-                                                   (values 1.5 1.5))]) ; physics: default 3x3 half-dims
-                                   (and (< (abs (- ax sx)) (- (+ 1.0 shw) 1e-3)) ; physics: strict AABB X overlap
-                                        (< (abs (- ay sy)) (- (+ 1.0 shh) 1e-3)))))))) ; physics: strict AABB Y overlap
+                          (let ([sx (exact->inexact (hash-ref b 'x -999.0))] ; physics: off-map sentinel
+                                [sy (exact->inexact (hash-ref b 'y -999.0))]) ; physics: off-map sentinel
+                            ;; Bounding-box fast-reject: max structure half-dim is 2.5t + 1.0t addon = 3.5t.
+                            (and (fl< (flabs (fl- ax sx)) 3.5) ; physics: 2.5t max 5x5 half-width + 1.0t addon half-width
+                                 (fl< (flabs (fl- ay sy)) 3.5) ; physics: 2.5t max 5x5 half-height + 1.0t addon half-height
+                                 (not (eq? (hash-ref b 'flying? #f) #t))
+                                 (not (eq? (hash-ref b 'is-flying #f) #t))
+                                 (let* ([raw-t (unit-type-sym b)]
+                                        [canon-t (if (symbol? raw-t) (sc2-canonical-structure-sym raw-t) raw-t)])
+                                   (and (not (memq raw-t '(barracks-flying factory-flying starport-flying
+                                                           command-center-flying orbital-command-flying
+                                                           spine-crawler-uprooted spore-crawler-uprooted)))
+                                        (not (and skip-parent?
+                                                  (memq canon-t '(barracks factory starport))
+                                                  (fl<= (flabs (fl- sx bx-f)) 0.6) ; physics: skip parent 3x3 facility itself
+                                                  (fl<= (flabs (fl- sy by-f)) 0.6))) ; physics: skip parent 3x3 facility itself
+                                        (let-values ([(shw shh)
+                                                      (if (symbol? canon-t)
+                                                          (sc2-structure-half-dims canon-t)
+                                                          (values 1.5 1.5))]) ; physics: default 3x3 half-dims
+                                          (and (fl< (flabs (fl- ax sx)) (fl- (fl+ 1.0 (exact->inexact shw)) 1e-3)) ; physics: strict AABB X overlap
+                                               (fl< (flabs (fl- ay sy)) (fl- (fl+ 1.0 (exact->inexact shh)) 1e-3)))))))))) ; physics: strict AABB Y overlap
                    bldgs)))
      (define res-blocked?
        (or (and (list? min-patches)
                 (ormap (lambda (m)
                          (and (hash? m)
-                              (let ([mx (exact->inexact (hash-ref m 'x -999.0))] ; physics: off-map sentinel
-                                    [my (exact->inexact (hash-ref m 'y -999.0))]) ; physics: off-map sentinel
-                                (and (< (abs (- ax mx)) (- 2.0 1e-3)) ; physics: 1.0 addon + 1.0 mineral half-width
-                                     (< (abs (- ay my)) (- 1.5 1e-3)))))) ; physics: 1.0 addon + 0.5 mineral half-height
+                              (let ([mx (exact->inexact (hash-ref m 'x -999.0))]) ; physics: off-map sentinel
+                                (and (fl< (flabs (fl- ax mx)) 1.999) ; physics: 1.0 addon + 1.0 mineral half-width - 1e-3
+                                     (fl< (flabs (fl- ay (exact->inexact (hash-ref m 'y -999.0)))) 1.499))))) ; physics: 1.0 addon + 0.5 mineral half-height - 1e-3
                        min-patches))
            (and (list? geysers)
                 (ormap (lambda (g)
                          (and (hash? g)
-                              (let ([gx (exact->inexact (hash-ref g 'x -999.0))] ; physics: off-map sentinel
-                                    [gy (exact->inexact (hash-ref g 'y -999.0))]) ; physics: off-map sentinel
-                                (and (< (abs (- ax gx)) (- 2.5 1e-3)) ; physics: 1.0 addon + 1.5 geyser half-width
-                                     (< (abs (- ay gy)) (- 2.5 1e-3)))))) ; physics: 1.0 addon + 1.5 geyser half-height
+                              (let ([gx (exact->inexact (hash-ref g 'x -999.0))]) ; physics: off-map sentinel
+                                (and (fl< (flabs (fl- ax gx)) 2.499) ; physics: 1.0 addon + 1.5 geyser half-width - 1e-3
+                                     (fl< (flabs (fl- ay (exact->inexact (hash-ref g 'y -999.0)))) 2.499))))) ; physics: 1.0 addon + 1.5 geyser half-height - 1e-3
                        geysers))
            (and (list? neutral-units)
                 (ormap (lambda (nu)
                          (and (hash? nu)
-                              (not (eq? (hash-ref nu 'is-flying #f) #t))
-                              (not (eq? (hash-ref nu 'flying? #f) #t))
-                              (let ([nx (exact->inexact (hash-ref nu 'x -999.0))] ; physics: off-map sentinel
-                                    [ny (exact->inexact (hash-ref nu 'y -999.0))] ; physics: off-map sentinel
-                                    [nr (max 0.5 (exact->inexact (hash-ref nu 'radius 1.0)))]) ; physics: neutral blocker radius
-                                (and (< (abs (- ax nx)) (- (+ 1.0 nr) 1e-3))
-                                     (< (abs (- ay ny)) (- (+ 1.0 nr) 1e-3))))))
+                              (let ([nx (exact->inexact (hash-ref nu 'x -999.0))]) ; physics: off-map sentinel
+                                (and (fl< (flabs (fl- ax nx)) 3.5) ; physics: max neutral blocker bounding-box fast-reject
+                                     (let ([ny (exact->inexact (hash-ref nu 'y -999.0))]) ; physics: off-map sentinel
+                                       (and (fl< (flabs (fl- ay ny)) 3.5) ; physics: max neutral blocker bounding-box fast-reject
+                                            (not (eq? (hash-ref nu 'is-flying #f) #t))
+                                            (not (eq? (hash-ref nu 'flying? #f) #t))
+                                            (let ([lim (fl- (fl+ 1.0 (flmax 0.5 (exact->inexact (hash-ref nu 'radius 1.0)))) 1e-3)]) ; physics: neutral blocker radius
+                                              (and (fl< (flabs (fl- ax nx)) lim)
+                                                   (fl< (flabs (fl- ay ny)) lim)))))))))
                        neutral-units))))
      (define enemy-unit-blocked?
        (and (list? enemy-units)
             (ormap (lambda (eu)
                      (and (hash? eu)
-                          (not (eq? (hash-ref eu 'flying? #f) #t))
-                          (not (eq? (hash-ref eu 'is-flying #f) #t))
-                          (let ([ex (exact->inexact (hash-ref eu 'x -999.0))] ; physics: off-map sentinel
-                                [ey (exact->inexact (hash-ref eu 'y -999.0))] ; physics: off-map sentinel
-                                [er (max 0.375 (exact->inexact (hash-ref eu 'radius 0.5)))]) ; physics: ground unit radius
-                            (and (< (abs (- ax ex)) (- (+ 1.0 er) 1e-3))
-                                 (< (abs (- ay ey)) (- (+ 1.0 er) 1e-3))))))
+                          (let ([ex (exact->inexact (hash-ref eu 'x -999.0))]) ; physics: off-map sentinel
+                            (and (fl< (flabs (fl- ax ex)) 2.75) ; physics: max ground unit radius (1.75t) + 1.0t addon fast-reject
+                                 (let ([ey (exact->inexact (hash-ref eu 'y -999.0))]) ; physics: off-map sentinel
+                                   (and (fl< (flabs (fl- ay ey)) 2.75) ; physics: max ground unit radius + 1.0t addon fast-reject
+                                        (not (eq? (hash-ref eu 'flying? #f) #t))
+                                        (not (eq? (hash-ref eu 'is-flying #f) #t))
+                                        (let ([lim (fl- (fl+ 1.0 (flmax 0.375 (exact->inexact (hash-ref eu 'radius 0.5)))) 1e-3)]) ; physics: ground unit radius
+                                          (and (fl< (flabs (fl- ax ex)) lim)
+                                               (fl< (flabs (fl- ay ey)) lim)))))))))
                    enemy-units)))
      (and in-bounds?
           (not blocked-by-wire-cache?)
@@ -5159,22 +5378,63 @@
      (define t (max 0.0 (min 1.0 (/ (+ (* (- px ax) vx) (* (- py ay) vy)) len2))))
      (dist2d px py (+ ax (* t vx)) (+ ay (* t vy)))]))
 
+;; Fast bounding-box pre-rejected distance check from `(px, py)` to segment `(ax, ay)-(bx, by)`.
+(define (point-within-segment-dist2d? px py ax ay bx by min-dist)
+  (define fpx (exact->inexact px))
+  (define fpy (exact->inexact py))
+  (define fax (exact->inexact ax))
+  (define fay (exact->inexact ay))
+  (define fbx (exact->inexact bx))
+  (define fby (exact->inexact by))
+  (define fm (exact->inexact min-dist))
+  (and (fl>= fpx (fl- (flmin fax fbx) fm))
+       (fl<= fpx (fl+ (flmax fax fbx) fm))
+       (fl>= fpy (fl- (flmin fay fby) fm))
+       (fl<= fpy (fl+ (flmax fay fby) fm))
+       (let* ([vx (fl- fbx fax)]
+              [vy (fl- fby fay)]
+              [len2 (fl+ (fl* vx vx) (fl* vy vy))]
+              [m2 (fl* fm fm)])
+         (if (fl<= len2 1e-6) ; physics: 1e-6 degenerate segment threshold
+             (let ([dx (fl- fpx fax)] [dy (fl- fpy fay)])
+               (fl< (fl+ (fl* dx dx) (fl* dy dy)) m2))
+             (let* ([t (flmax 0.0 (flmin 1.0 (fl/ (fl+ (fl* (fl- fpx fax) vx) (fl* (fl- fpy fay) vy)) len2)))]
+                    [dx (fl- fpx (fl+ fax (fl* t vx)))]
+                    [dy (fl- fpy (fl+ fay (fl* t vy)))])
+               (fl< (fl+ (fl* dx dx) (fl* dy dy)) m2))))))
+
+(define SIMCITY-RES-GEOM-LAST-BOX (box #f))
+
+;; Collects resource avoidance AABBs, `(x . y)` point lists, and cached spatial grid (1-slot eq? memo).
+(define (collect-simcity-resource-geometry+grid mineral-patches geysers)
+  (define prev (unbox SIMCITY-RES-GEOM-LAST-BOX))
+  (if (and (vector? prev)
+           (eq? (vector-ref prev 0) mineral-patches)
+           (eq? (vector-ref prev 1) geysers))
+      (values (vector-ref prev 2) (vector-ref prev 3) (vector-ref prev 4) (vector-ref prev 5))
+      (let ([aabbs '()] [min-pts '()] [geyser-pts '()])
+        (for ([m (in-list (if (list? mineral-patches) mineral-patches '()))])
+          (define-values (ok? mx my) (simcity-record->xy m))
+          (when ok?
+            (set! min-pts (cons (cons mx my) min-pts))
+            (set! aabbs (cons (reserved-aabb mx my 1.15 0.90 'mineral-patch 0 0) aabbs))))
+        (for ([g (in-list (if (list? geysers) geysers '()))])
+          (define-values (ok? gx gy) (simcity-record->xy g))
+          (when ok?
+            (set! geyser-pts (cons (cons gx gy) geyser-pts))
+            (set! aabbs (cons (reserved-aabb gx gy 1.65 1.65 'geyser 0 0) aabbs))))
+        (define r-mins (reverse min-pts))
+        (define r-geys (reverse geyser-pts))
+        (define r-grid (build-aabb-spatial-grid aabbs))
+        (when (or (pair? mineral-patches) (pair? geysers))
+          (set-box! SIMCITY-RES-GEOM-LAST-BOX (vector mineral-patches geysers aabbs r-mins r-geys r-grid)))
+        (values aabbs r-mins r-geys r-grid))))
+
 ;; Collects resource avoidance AABBs and `(x . y)` point lists for mineral patches and geysers.
 (define (collect-simcity-resource-geometry mineral-patches geysers)
-  (define aabbs '())
-  (define min-pts '())
-  (define geyser-pts '())
-  (for ([m (in-list (if (list? mineral-patches) mineral-patches '()))])
-    (define-values (ok? mx my) (simcity-record->xy m))
-    (when ok?
-      (set! min-pts (cons (cons mx my) min-pts))
-      (set! aabbs (cons (reserved-aabb mx my 1.15 0.90 'mineral-patch 0 0) aabbs))))
-  (for ([g (in-list (if (list? geysers) geysers '()))])
-    (define-values (ok? gx gy) (simcity-record->xy g))
-    (when ok?
-      (set! geyser-pts (cons (cons gx gy) geyser-pts))
-      (set! aabbs (cons (reserved-aabb gx gy 1.65 1.65 'geyser 0 0) aabbs))))
-  (values aabbs (reverse min-pts) (reverse geyser-pts)))
+  (define-values (aabbs min-pts geyser-pts _rgrid)
+    (collect-simcity-resource-geometry+grid mineral-patches geysers))
+  (values aabbs min-pts geyser-pts))
 
 ;; Computes local mineral/geyser centroid and unit away-from-minerals vector `(away-ux, away-uy)` at a base.
 (define (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts fallback-ux fallback-uy)
@@ -5391,8 +5651,8 @@
                 (or (not addon-fac?)
                     (if phys-grid (not (spatial-grid-edge-gap-lt? phys-grid ax ay 1.0 1.0 min-bldg-gap))
                         (not (ormap (lambda (b) (aabb-edge-gap-lt? ax ay 1.0 1.0 b min-bldg-gap)) phys-aabbs))))))
-       (not (ormap (lambda (seg) (< (point-to-segment-dist2d cx cy (car seg) (cadr seg) (caddr seg) (cadddr seg)) corridor-min-dist)) corridors))
-       (not (ormap (lambda (seg) (< (point-to-segment-dist2d cx cy (car seg) (cadr seg) (caddr seg) (cadddr seg)) egress-min-dist)) egress-corridors))))
+       (not (ormap (lambda (seg) (point-within-segment-dist2d? cx cy (car seg) (cadr seg) (caddr seg) (cadddr seg) corridor-min-dist)) corridors))
+       (not (ormap (lambda (seg) (point-within-segment-dist2d? cx cy (car seg) (cadr seg) (caddr seg) (cadddr seg) egress-min-dist)) egress-corridors))))
 
 ;; Builds Drone/SCV/Probe mining-lane segments around townhalls and local minerals/geysers.
 (define (collect-mining-corridors base-x base-y min-pts geyser-pts [extra-townhalls '()])
@@ -5544,7 +5804,10 @@
                                          ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                          grids-ok? w h pref bref href main-h corridors
                                          [egress-corridors '()]
-                                         [excl-pts '()])
+                                         [excl-pts '()]
+                                         #:phys-grid [phys-grid #f]
+                                         #:addon-grid [addon-grid #f]
+                                         #:res-grid [res-grid #f])
   (define wall-bx (and (hash? ramp-wall) (pair? (hash-ref ramp-wall 'barracks #f))
                        (car (hash-ref ramp-wall 'barracks #f))))
   (define wall-by (and (hash? ramp-wall) (pair? (hash-ref ramp-wall 'barracks #f))
@@ -5613,7 +5876,10 @@
                                                 #:corridor-min-dist 2.3
                                                 #:egress-corridors egress-corridors
                                                 #:egress-min-dist 3.0
-                                                #:min-bldg-gap 2.0)])
+                                                #:min-bldg-gap 2.0
+                                                #:phys-grid phys-grid
+                                                #:addon-grid addon-grid
+                                                #:res-grid res-grid)])
                     (hash-set! slot-cache k v)
                     v)))))
      (define slot-coords
@@ -5782,9 +6048,15 @@
                                           #:corridor-min-dist [corridor-min-dist 2.0]
                                           #:egress-corridors [egress-corridors '()]
                                           #:egress-min-dist [egress-min-dist 3.0]
-                                          #:min-bldg-gap [min-bldg-gap 0.0])
+                                          #:min-bldg-gap [min-bldg-gap 0.0]
+                                          #:phys-grid [phys-grid-arg #f]
+                                          #:addon-grid [addon-grid-arg #f]
+                                          #:res-grid [res-grid-arg #f])
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
   (define is-addon-fac? (memq canon '(barracks factory starport)))
+  (define phys-grid (or phys-grid-arg (build-aabb-spatial-grid phys-aabbs)))
+  (define addon-grid (or addon-grid-arg (build-aabb-spatial-grid addon-aabbs)))
+  (define res-grid (or res-grid-arg (build-aabb-spatial-grid res-aabbs)))
   (define (search-pass allow-addon? req-terr? eval-cap gap-v eg-corr ep-list)
     (define evals 0)
     (define seen (make-hash))
@@ -5812,7 +6084,10 @@
                                              #:egress-min-dist egress-min-dist
                                              #:min-bldg-gap gap-v
                                              #:require-terrain? req-terr?
-                                             #:allow-addon-overlap? allow-addon?))
+                                             #:allow-addon-overlap? allow-addon?
+                                             #:phys-grid phys-grid
+                                             #:addon-grid addon-grid
+                                             #:res-grid res-grid))
       (cons sx sy)))
   (define half-evals (max 40 (quotient max-evals 2)))
   (define found
@@ -5946,34 +6221,47 @@
 (define (solve-terran-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                   min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h map-grids corridors
-                                  [enemy-race 'Unknown] [placement-dir 'auto])
+                                  [enemy-race 'Unknown] [placement-dir 'auto]
+                                  [allow-choke-wall? #t]
+                                  #:res-grid [res-grid-arg #f])
+  (define phys-grid (build-aabb-spatial-grid phys-aabbs))
+  (define addon-grid (build-aabb-spatial-grid addon-aabbs))
+  (define res-grid (or res-grid-arg (build-aabb-spatial-grid res-aabbs)))
   (define-values (has-mins? min-cx min-cy away-ux away-uy _lm _lg)
     (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts
                                    (/ (- nx-f bx-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))
                                    (/ (- ny-f by-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))))
-  (define ramp-wall (solve-terran-ramp-wall bx-f by-f nx-f ny-f #:map-grids map-grids))
+  (define ramp-wall
+    (if allow-choke-wall?
+        (solve-terran-ramp-wall bx-f by-f nx-f ny-f #:map-grids map-grids)
+        #f))
   (define ramp-pt (and (hash? ramp-wall) (hash-ref ramp-wall 'barracks #f)))
   (define rampx (if (pair? ramp-pt) (car ramp-pt) (+ bx-f (* 0.35 (- nx-f bx-f)))))
   (define rampy (if (pair? ramp-pt) (cdr ramp-pt) (+ by-f (* 0.35 (- ny-f by-f)))))
   (define terran-egress-corridors (list (list bx-f by-f rampx rampy)))
   ;; Never stack non-wall Factory/Starport/Barracks/Tech within <= 4.5t of main-ramp wall structures!
   (define terran-ramp-wall-pts
-    (append
-     (filter pair?
-             (list (cons rampx rampy)
-                   (and (hash? ramp-wall) (hash-ref ramp-wall 'barracks #f))
-                   (and (hash? ramp-wall) (hash-ref ramp-wall 'depot-1 #f))
-                   (and (hash? ramp-wall) (hash-ref ramp-wall 'depot-2 #f))))
-     (for/list ([b (in-list (filter-ally-structures-by-syms ally-bldgs '(barracks supply-depot)))]
-                #:do [(define bxp (exact->inexact (hash-ref b 'x -9999.0)))
-                      (define byp (exact->inexact (hash-ref b 'y -9999.0)))]
-                #:when (<= (dist2d bxp byp rampx rampy) 5.5))
-       (cons bxp byp))))
+    (if allow-choke-wall?
+        (append
+         (filter pair?
+                 (list (cons rampx rampy)
+                       (and (hash? ramp-wall) (hash-ref ramp-wall 'barracks #f))
+                       (and (hash? ramp-wall) (hash-ref ramp-wall 'depot-1 #f))
+                       (and (hash? ramp-wall) (hash-ref ramp-wall 'depot-2 #f))))
+         (for/list ([b (in-list (filter-ally-structures-by-syms ally-bldgs '(barracks supply-depot)))]
+                    #:do [(define bxp (exact->inexact (hash-ref b 'x -9999.0)))
+                          (define byp (exact->inexact (hash-ref b 'y -9999.0)))]
+                    #:when (<= (dist2d bxp byp rampx rampy) 5.5))
+           (cons bxp byp)))
+        '()))
   (define-values (mx0 my0 cd rd)
     (resolve-terran-2x5-matrix-frame bx-f by-f away-ux away-uy rampx rampy ramp-wall
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                      grids-ok? w h pref bref href main-h corridors
-                                     terran-egress-corridors terran-ramp-wall-pts))
+                                     terran-egress-corridors terran-ramp-wall-pts
+                                     #:phys-grid phys-grid
+                                     #:addon-grid addon-grid
+                                     #:res-grid res-grid))
   (define matrix-aabb (make-terran-matrix-exclusion-aabb mx0 my0 cd rd))
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
   (define (first-valid cands [tgt-h main-h] [disallow '()] [req-terr? #t]
@@ -5993,7 +6281,10 @@
                                             #:egress-corridors egress
                                             #:egress-min-dist egress-min-dist
                                             #:min-bldg-gap min-gap
-                                            #:require-terrain? req-terr?))
+                                            #:require-terrain? req-terr?
+                                            #:phys-grid phys-grid
+                                            #:addon-grid addon-grid
+                                            #:res-grid res-grid))
       (cons sx sy)))
   (define picked
     (cond
@@ -6027,7 +6318,10 @@
                                           #:egress-corridors '()
                                           #:min-bldg-gap 0.0 ; physics: 0.0t tight Depot+Barracks+Depot seal
                                           #:require-terrain? grids-ok?
-                                          #:allow-addon-overlap? (not wall-addon-ok?))
+                                          #:allow-addon-overlap? (not wall-addon-ok?)
+                                          #:phys-grid phys-grid
+                                          #:addon-grid addon-grid
+                                          #:res-grid res-grid)
                      (cons rx0 ry0)))))
        (define (slot-in-base-or-nat? pt)
          (or (<= (dist2d (car pt) (cdr pt) bx-f by-f) 22.0) ; physics: 22.0t main plateau radius
@@ -6056,6 +6350,7 @@
        (define (best-scored-prod cands tgt-h gap-v allow-addon?)
          (define best-pt #f)
          (define best-sc -1e9) ; physics: -1e9 initial score floor
+         (define eff-corridors (if (> gap-v 0.0) corridors '())) ; physics: preserve mining lanes
          (for ([pt (in-list cands)])
            (define sx (car pt))
            (define sy (cdr pt))
@@ -6064,11 +6359,14 @@
                                       #:disallow-aabbs '()
                                       #:excl-pts terran-ramp-wall-pts
                                       #:excl-radius 4.5 ; physics: 4.5t main-ramp wall exclusion
-                                      #:corridors (if (> gap-v 0.0) corridors '()) ; physics: preserve mining lanes
+                                      #:corridors eff-corridors
                                       #:egress-corridors terran-egress-corridors
                                       #:min-bldg-gap gap-v
                                       #:require-terrain? grids-ok?
-                                      #:allow-addon-overlap? allow-addon?)
+                                      #:allow-addon-overlap? allow-addon?
+                                      #:phys-grid phys-grid
+                                      #:addon-grid addon-grid
+                                      #:res-grid res-grid)
              (define addon-ok?
                (or (not allow-addon?)
                    (simcity-site-valid? canon sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
@@ -6076,11 +6374,14 @@
                                         #:disallow-aabbs '()
                                         #:excl-pts terran-ramp-wall-pts
                                         #:excl-radius 4.5 ; physics: 4.5t main-ramp wall exclusion
-                                        #:corridors (if (> gap-v 0.0) corridors '()) ; physics: preserve mining lanes
+                                        #:corridors eff-corridors
                                         #:egress-corridors terran-egress-corridors
                                         #:min-bldg-gap 0.0 ; physics: check pure +x addon pad clearance
                                         #:require-terrain? grids-ok?
-                                        #:allow-addon-overlap? #f)))
+                                        #:allow-addon-overlap? #f
+                                        #:phys-grid phys-grid
+                                        #:addon-grid addon-grid
+                                        #:res-grid res-grid)))
              (define sc0
                (score-pro-deep-terran-prod-potential sx sy existing-prod-pts addon-ok?
                                                      bx-f by-f rampx rampy))
@@ -6098,13 +6399,15 @@
                (set! best-sc sc)
                (set! best-pt pt))))
          best-pt)
+       (define distinct-nat-h?
+         (not (and (real? main-h) (real? nat-h) (<= (abs (- main-h nat-h)) 0.1)))) ; physics: skip duplicate nat-h passes on flat plateaus
        (or ramp-rax-pick
            (best-scored-prod all-prod-cands main-h 2.0 #f) ; physics: 2.0t Tank-safe gap
            (best-scored-prod all-prod-cands main-h 1.75 #f) ; physics: 1.75t compact gap
            (best-scored-prod all-prod-cands main-h 1.25 #f) ; physics: 1.25t compact gap
-           (best-scored-prod all-prod-cands nat-h 2.0 #f) ; physics: 2.0t natural overflow gap
-           (best-scored-prod all-prod-cands nat-h 1.75 #f) ; physics: 1.75t natural overflow gap
-           (best-scored-prod all-prod-cands nat-h 1.25 #f) ; physics: 1.25t natural overflow gap
+           (and distinct-nat-h? (best-scored-prod all-prod-cands nat-h 2.0 #f)) ; physics: 2.0t natural overflow gap
+           (and distinct-nat-h? (best-scored-prod all-prod-cands nat-h 1.75 #f)) ; physics: 1.75t natural overflow gap
+           (and distinct-nat-h? (best-scored-prod all-prod-cands nat-h 1.25 #f)) ; physics: 1.25t natural overflow gap
            (for*/or ([gap-v (in-list '(0.0))] ; physics: 0.0t tight collinear (x, y +/- 3) fallback
                      [allow-addon? (in-list '(#f #t))])
              (best-scored-prod
@@ -6189,7 +6492,10 @@
                                          #:disallow-aabbs (list matrix-aabb)
                                          #:corridors corridors
                                          #:egress-corridors eg-corr
-                                         #:min-bldg-gap gap-v))
+                                         #:min-bldg-gap gap-v
+                                         #:phys-grid phys-grid
+                                         #:addon-grid addon-grid
+                                         #:res-grid res-grid))
                   (define sc
                     (if (not valid?)
                         -99999.0 ; physics: invalid candidate sentinel
@@ -6420,7 +6726,10 @@
          #:egress-corridors (if (memq canon '(bunker missile-turret)) '() terran-egress-corridors)
          #:egress-min-dist 3.0
          #:min-bldg-gap (if (memq canon '(bunker missile-turret)) 0.0 2.0)
-         #:fallback-pt (cons (+ bx-f (* 8.0 away-ux)) (+ by-f (* 8.0 away-uy)))))))
+         #:fallback-pt (cons (+ bx-f (* 8.0 away-ux)) (+ by-f (* 8.0 away-uy)))
+         #:phys-grid phys-grid
+         #:addon-grid addon-grid
+         #:res-grid res-grid))))
 
 (define PROTOSS-SIMCITY-RAMP-CACHE (make-hash))
 
@@ -8153,6 +8462,9 @@
   (define local-phys-aabbs (filter aabb-within-22? phys-aabbs))
   (define local-addon-aabbs (filter aabb-within-22? addon-aabbs))
   (define local-res-aabbs (filter aabb-within-22? res-aabbs))
+  (define local-phys-grid (build-aabb-spatial-grid local-phys-aabbs))
+  (define local-addon-grid (build-aabb-spatial-grid local-addon-aabbs))
+  (define local-res-grid (build-aabb-spatial-grid local-res-aabbs))
   (define local-exp-pads
     (filter (lambda (p)
               (define xy (pad->xy p tx0 ty0))
@@ -8177,7 +8489,10 @@
                                                  #:corridor-min-dist (if (memq canon '(pylon supply-depot)) 2.0 1.6) ; physics: mining lane clearance
                                                  #:min-bldg-gap (if (memq canon '(pylon supply-depot)) 1.25 0.0) ; physics: static defense may abut
                                                  #:require-terrain? req-terr?
-                                                 #:creep-ref cref)))
+                                                 #:creep-ref cref
+                                                 #:phys-grid local-phys-grid
+                                                 #:addon-grid local-addon-grid
+                                                 #:res-grid local-res-grid)))
       (cons sx sy)))
   (or (and (eq? canon 'pylon) (pick-from ordered-cands th-h grids-ok? #t))
       (pick-from ordered-cands th-h grids-ok? #f)
@@ -8272,8 +8587,8 @@
                                       #:reserved-sites reserved-sites
                                       #:ally-bldgs ally-bldgs
                                       #:frame frame))
-  (define-values (res-aabbs min-pts geyser-pts)
-    (collect-simcity-resource-geometry mineral-patches geysers))
+  (define-values (res-aabbs min-pts geyser-pts cached-res-grid)
+    (collect-simcity-resource-geometry+grid mineral-patches geysers))
   (define main-h
     (and grids-ok?
          (simcity-grid-height-or-false
@@ -8336,7 +8651,8 @@
           (solve-terran-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                     ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                     min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h map-grids corridors
-                                    enemy-race placement-dir)]
+                                    enemy-race placement-dir allow-choke-wall?
+                                    #:res-grid cached-res-grid)]
          [(Protoss)
           (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads

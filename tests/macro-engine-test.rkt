@@ -7812,6 +7812,187 @@
                       (ledger-committed-requests ldg-low-econ))
                "w52-l1-2e: Collapsed 18-SCV economy on 5 CCs caps Barracks by active mineral-base income (0 bloat)"))
 
+;; =============================================================================
+;; Wave 53 Lane 2: W53-P0-2A (4:15 1st Upgrade Bay Under Non-Critical defend-rush)
+;;                 & W53-P0-2B (3-Base >= 38w Protoss Double-Forge +1/+1 Cadence)
+;; =============================================================================
+(printf "[W53-L2] Verifying Wave 53 Lane 2 4:15 Bay Under Non-Critical defend-rush & 38w 3b 2nd Forge...\n")
+(let ()
+  ;; (1a) Terran at 4:20 (5824f, t-bases=2 with 2nd CC constructing, 32w) under non-critical
+  ;;      defend-rush (distant enemy army, zero Main/Nat breach) schedules 1st engineering-bay at T1-core!
+  (define fp-t-4m20-dist
+    (build-frame-perception
+     5824
+     (for/list ([i (in-range 8)]) (mk-fp-unit (+ 5301 i) 'marine (+ 44.0 (* 0.4 i)) 34.0))
+     (list (mk-fp-unit 5311 'orbital-command 32.0 32.0)
+           (mk-fp-unit 5312 'command-center 52.0 32.0 #:build-progress 0.70)
+           (mk-fp-unit 5313 'barracks 38.0 36.0)
+           (mk-fp-unit 5314 'barracks 38.0 40.0))
+     (list (mk-fp-unit 5391 'stalker 142.0 132.0)
+           (mk-fp-unit 5392 'stalker 144.0 132.0)) ; distant army across map (0 within 14t/26t)
+     '()
+     #:race 'Terran #:minerals 260 #:vespene 100 #:supply-used 46 #:supply-cap 62))
+  (define inp-t-4m20-def
+    (mk-step-input #:frame 5824 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 260 #:gas 100 #:supply-used 46 #:supply-cap 62
+                   #:mineral-harvesters 26 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 5 'refinery 2
+                                         'barracks 2 'barracks-techlab 1 'barracks-reactor 1
+                                         'factory 1 'factory-techlab 1)
+                   #:total-bldgs (hasheq 'orbital-command 1 'command-center 1 'supply-depot 5 'refinery 2
+                                         'barracks 2 'barracks-techlab 1 'barracks-reactor 1
+                                         'factory 1 'factory-techlab 1)
+                   #:open-slots (hasheq 'worker 26 'townhall-any 1 'barracks-reactor 1)
+                   #:units (hasheq 'scv 32 'marine 8 'marauder 1)
+                   #:perception fp-t-4m20-dist
+                   #:owm (mk-owm-summary #:frame 5824 #:enemy-race 'Protoss #:confirmed-bases 2
+                                         #:believed-army-sup 18 #:believed-army-val 1350
+                                         #:known-units (hasheq 'stalker 6)
+                                         #:known-bldgs (hasheq 'nexus 2 'gateway 3))))
+  (define ldg-t-4m20-def (make-resource-ledger inp-t-4m20-def))
+  (run-infra-scaler! ldg-t-4m20-def inp-t-4m20-def #f
+                     (worker-expand-plan 'defend-rush 42 2 14.0 10.0 1.0 #t 0.75 #f)
+                     (hasheq 'marine 0.50 'marauder 0.25 'siege-tank 0.15 'medivac 0.10))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'engineering-bay)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-t-4m20-def))
+              "w53-l2-1a: Terran at 4:20 (t-bases=2, 32w) under non-critical defend-rush schedules 1st EBay at T1-core")
+
+  ;; (1b) Protoss at 4:20 (5824f, 2b, 32w) under non-critical defend-rush (zero Main/Nat breach)
+  ;;      schedules 1st forge at T1-core!
+  (define fp-p-4m20-dist
+    (build-frame-perception
+     5824
+     (for/list ([i (in-range 5)]) (mk-fp-unit (+ 5321 i) 'stalker (+ 44.0 (* 0.5 i)) 34.0))
+     (list (mk-fp-unit 5331 'nexus 32.0 32.0)
+           (mk-fp-unit 5332 'nexus 52.0 32.0)
+           (mk-fp-unit 5333 'gateway 38.0 36.0)
+           (mk-fp-unit 5334 'robotics-facility 38.0 40.0))
+     (list (mk-fp-unit 5393 'roach 142.0 132.0)
+           (mk-fp-unit 5394 'roach 144.0 132.0)) ; distant army across map (0 within 14t/26t)
+     '()
+     #:race 'Protoss #:minerals 320 #:vespene 120 #:supply-used 46 #:supply-cap 62))
+  (define inp-p-4m20-def
+    (mk-step-input #:frame 5824 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 320 #:gas 120 #:supply-used 46 #:supply-cap 62
+                   #:mineral-harvesters 26 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'assimilator 2 'warp-gate 3
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:open-slots (hasheq 'worker 26 'townhall-any 2 'warp-gate 3 'robotics-facility 1)
+                   #:units (hasheq 'probe 32 'stalker 5)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:perception fp-p-4m20-dist
+                   #:owm (mk-owm-summary #:frame 5824 #:enemy-race 'Zerg #:confirmed-bases 3
+                                         #:believed-army-sup 20 #:believed-army-val 1500
+                                         #:known-units (hasheq 'roach 6 'zergling 12)
+                                         #:known-bldgs (hasheq 'hatchery 3 'roach-warren 1))))
+  (define ldg-p-4m20-def (make-resource-ledger inp-p-4m20-def))
+  (run-infra-scaler! ldg-p-4m20-def inp-p-4m20-def #f
+                     (worker-expand-plan 'defend-rush 42 2 14.0 10.0 1.0 #t 0.75 #f)
+                     (hasheq 'stalker 0.45 'zealot 0.25 'immortal 0.30))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'forge)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-4m20-def))
+              "w53-l2-1b: Protoss at 4:20 (2b, 32w) under non-critical defend-rush schedules 1st Forge at T1-core")
+
+  ;; (1c) Negative acute Main breach guard: enemy combat within 14t of Main STILL defers Forge & EBay!
+  (define fp-p-4m20-breach
+    (build-frame-perception
+     5824
+     (list (mk-fp-unit 5341 'stalker 34.0 32.0) (mk-fp-unit 5342 'stalker 35.0 32.0))
+     (list (mk-fp-unit 5345 'nexus 32.0 32.0) (mk-fp-unit 5346 'nexus 52.0 32.0))
+     (list (mk-fp-unit 5395 'roach 37.0 32.0) (mk-fp-unit 5396 'roach 38.0 32.0)
+           (mk-fp-unit 5397 'roach 39.0 32.0)) ; inside 14t of Main Nexus!
+     '()
+     #:race 'Protoss #:minerals 320 #:vespene 120 #:supply-used 40 #:supply-cap 62))
+  (define inp-p-4m20-breach (struct-copy macro-step-input inp-p-4m20-def [perception fp-p-4m20-breach]))
+  (define ldg-p-4m20-breach (make-resource-ledger inp-p-4m20-breach))
+  (run-infra-scaler! ldg-p-4m20-breach inp-p-4m20-breach #f
+                     (worker-expand-plan 'defend-rush 42 2 14.0 10.0 1.0 #t 0.85 #f)
+                     (hasheq 'stalker 0.45 'zealot 0.25 'immortal 0.30))
+  (check-false (or (ormap (lambda (r) (eq? (ledger-request-id r) 'forge))
+                          (ledger-committed-requests ldg-p-4m20-breach))
+                   (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'forge))
+                          (resource-ledger-reservations ldg-p-4m20-breach)))
+               "w53-l2-1c: Acute Main breach (< 14t enemy) still defers 1st Forge at 4:20")
+
+  ;; (1d) Negative < 12-sup perimeter crisis guard (enemy inside 26t + ally-sup < 12) STILL defers Forge!
+  (define fp-p-4m20-crisis26
+    (build-frame-perception
+     5824
+     (list (mk-fp-unit 5351 'stalker 34.0 32.0) (mk-fp-unit 5352 'stalker 35.0 32.0))
+     (list (mk-fp-unit 5355 'nexus 32.0 32.0) (mk-fp-unit 5356 'nexus 52.0 32.0))
+     (list (mk-fp-unit 5398 'roach 70.0 32.0) (mk-fp-unit 5399 'roach 71.0 32.0)) ; 18t from Natural (inside 26t, outside 14t)
+     '()
+     #:race 'Protoss #:minerals 320 #:vespene 120 #:supply-used 40 #:supply-cap 62))
+  (define inp-p-4m20-crisis26 (struct-copy macro-step-input inp-p-4m20-def [perception fp-p-4m20-crisis26]))
+  (define ldg-p-4m20-crisis26 (make-resource-ledger inp-p-4m20-crisis26))
+  (run-infra-scaler! ldg-p-4m20-crisis26 inp-p-4m20-crisis26 #f
+                     (worker-expand-plan 'defend-rush 42 2 14.0 6.0 1.0 #t 0.70 #f)
+                     (hasheq 'stalker 0.45 'zealot 0.25 'immortal 0.30))
+  (check-false (or (ormap (lambda (r) (eq? (ledger-request-id r) 'forge))
+                          (ledger-committed-requests ldg-p-4m20-crisis26))
+                   (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'forge))
+                          (resource-ledger-reservations ldg-p-4m20-crisis26)))
+               "w53-l2-1d: Active < 12-sup perimeter crisis (enemy inside 26t) defers 1st Forge at 4:20")
+
+  ;; (2a) W53-P0-2B: 3-base Protoss at 40w with 6 Gateways & +1 Weapons active schedules 2nd Forge at T1-core!
+  (define inp-p-3b-40w-f2
+    (mk-step-input #:frame 7392 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 320 #:gas 150 #:supply-used 76 #:supply-cap 102
+                   #:mineral-harvesters 32 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 9 'assimilator 4 'warp-gate 6
+                                         'cybernetics-core 1 'robotics-facility 1 'forge 1)
+                   #:open-slots (hasheq 'worker 32 'townhall-any 3 'warp-gate 6 'robotics-facility 1)
+                   #:units (hasheq 'probe 40 'stalker 8 'zealot 6 'immortal 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:pending-upgrades '(protoss-ground-weapons-1)
+                   #:in-progress-etas-sec (hasheq 'protoss-ground-weapons-1 80.0)
+                   #:perception fp-p-4m20-dist))
+  (define ldg-p-3b-40w-f2 (make-resource-ledger inp-p-3b-40w-f2))
+  (run-infra-scaler! ldg-p-3b-40w-f2 inp-p-3b-40w-f2 #f
+                     (worker-expand-plan 'macro-expand 62 3 22.0 36.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.40 'zealot 0.30 'immortal 0.30))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'forge)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-3b-40w-f2))
+              "w53-l2-2a: 3-base Protoss at 40w with 6 Gateways & +1 Weapons active schedules 2nd Forge at T1-core")
+
+  ;; (2b) 3-total-base Protoss (2 ready + 1 constructing Nexus, 38w, 5 Gateways, +1 active) also schedules 2nd Forge!
+  (define inp-p-t3b-38w-f2
+    (struct-copy macro-step-input inp-p-3b-40w-f2
+                 [mineral-harvesters 30] [gas-harvesters 8]
+                 [ready-bldg-counts (hasheq 'nexus 2 'pylon 8 'assimilator 4 'warp-gate 5
+                                            'cybernetics-core 1 'robotics-facility 1 'forge 1)]
+                 [total-bldg-counts (hasheq 'nexus 3 'pylon 8 'assimilator 4 'warp-gate 5
+                                            'cybernetics-core 1 'robotics-facility 1 'forge 1)]
+                 [unit-counts (hasheq 'probe 38 'stalker 8 'zealot 6 'immortal 2)]))
+  (define ldg-p-t3b-38w-f2 (make-resource-ledger inp-p-t3b-38w-f2))
+  (run-infra-scaler! ldg-p-t3b-38w-f2 inp-p-t3b-38w-f2 #f
+                     (worker-expand-plan 'macro-expand 62 3 22.0 36.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.40 'zealot 0.30 'immortal 0.30))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'forge)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-t3b-38w-f2))
+              "w53-l2-2b: 3-total-base Protoss at 38w with 5 Gateways & +1 active schedules 2nd Forge at T1-core")
+
+  ;; (2c) Gateway backbone guard preserved: 3-base Protoss at 40w with only 3 Gateways does NOT build 2nd Forge!
+  (define inp-p-3b-3gw
+    (struct-copy macro-step-input inp-p-3b-40w-f2
+                 [ready-bldg-counts (hasheq 'nexus 3 'pylon 8 'assimilator 4 'warp-gate 3
+                                            'cybernetics-core 1 'robotics-facility 1 'forge 1)]
+                 [total-bldg-counts (hasheq 'nexus 3 'pylon 8 'assimilator 4 'warp-gate 3
+                                            'cybernetics-core 1 'robotics-facility 1 'forge 1)]))
+  (define ldg-p-3b-3gw (make-resource-ledger inp-p-3b-3gw))
+  (run-infra-scaler! ldg-p-3b-3gw inp-p-3b-3gw #f
+                     (worker-expand-plan 'macro-expand 62 3 22.0 36.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.40 'zealot 0.30 'immortal 0.30))
+  (check-false (or (ormap (lambda (r) (eq? (ledger-request-id r) 'forge))
+                          (ledger-committed-requests ldg-p-3b-3gw))
+                   (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'forge))
+                          (resource-ledger-reservations ldg-p-3b-3gw)))
+               "w53-l2-2c: 3-base Protoss at 40w with only 3 Gateways preserves >= 5 Gateway backbone before 2nd Forge"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

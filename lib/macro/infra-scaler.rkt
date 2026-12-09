@@ -64,10 +64,10 @@
 (define INFRA-DUAL-BAY-MIN-WORKERS   46)    ; pro-data: >= 46 workers on >= 3 bases unlocks 2nd P/T upgrade bay
 (define INFRA-DUAL-BAY-MATURE-W      50)    ; pro-data: >= 50 workers unlocks Zerg 2nd bay & unsafe-army dual bay
 (define INFRA-FIRST-BAY-CADENCE-FRAME  5712) ; pro-data: 4:15 (5712f @ 22.4fps) universal 1st upgrade bay cadence start
-(define INFRA-FIRST-BAY-MIN-WORKERS    34)   ; pro-data: >= 34 workers on >= 2 unbreached bases funds 1st upgrade bay
+(define INFRA-FIRST-BAY-MIN-WORKERS    30)   ; pro-data: >= 30 workers on >= 2 bases (ready or constructing) funds 4:15 1st upgrade bay
 (define INFRA-SECOND-BAY-CADENCE-SEC   360.0) ; pro-data: 6:00 (360.0s) 2nd parallel upgrade bay cadence on >= 3 bases
 (define INFRA-SECOND-BAY-MIN-WORKERS   50)   ; pro-data: >= 50 workers on >= 3 bases sustains 2nd EBay / Evo Chamber
-(define INFRA-SECOND-FORGE-MIN-WORKERS 54)   ; pro-data: >= 54 workers on >= 3 bases sustains 2nd Forge
+(define INFRA-SECOND-FORGE-MIN-WORKERS 38)   ; pro-data: >= 38 Probes on >= 3 bases sustains double-Forge +1/+1 cadence
 (define INFRA-UPG2-PREREQ-MIN-WORKERS  46)   ; pro-data: >= 46 workers on >= 2 bases unlocks +2/+2 tech prerequisite
 (define INFRA-UPG2-PREREQ-MIN-PROG     0.40) ; physics: >= 40% +1 progress leaves ~68s for 36-57s +2/+2 prerequisite
 (define INFRA-UPG3-PREREQ-MIN-PROG     0.20) ; physics: >= 20% +2 progress leaves ~108s for 36s Pit + 71s Hive chain
@@ -1688,24 +1688,26 @@
 
   ;; 2d. Universal Midgame Upgrade-Bay Cadence & +2/+2 / +3/+3 Prerequisite Unlocks (P/Z/T):
   ;;     Runs ahead of Stage 3 T2-macro production-facility expansion so T1-core 1st Forge/Evo/EBay
-  ;;     (4:15..4:45 on >= 2 unbreached bases, >= 34w), +2/+2 tech unlocks (> 40% +1 progress), and
-  ;;     2nd parallel upgrade bays (~6:00 on >= 3 bases, >= 50w / >= 54w Protoss) are never starved
-  ;;     by T2-macro Gateways/Barracks/Macro Hatches.
-  (define home-breached-inf?
-    (or (and (frame-perception? fp) (fp-enemy-near-th-14? fp))
-        (and (eq? posture 'defend-rush)
-             (or (and (frame-perception? fp) (fp-enemy-near-th-26? fp))
-                 (>= (worker-expand-plan-imminent-home-threat we-plan) 0.70))))) ; governor-param: >= 0.70 imminent home threat under defend-rush marks breach
-  (define active-low-sup-main-crisis?
+  ;;     (4:15 on >= 2 ready/constructing bases, >= 30w, even under non-critical defend-rush),
+  ;;     +2/+2 tech unlocks (> 40% +1 progress), and 2nd parallel upgrade bays (>= 3 bases,
+  ;;     >= 38w Protoss with >= 5 Gates / >= 50w T/Z) are never starved by T2-macro facilities.
+  (define enemy-near-14-inf?
+    (and (frame-perception? fp) (fp-enemy-near-th-14? fp)))
+  (define enemy-near-26-inf?
+    (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
+  (define acute-main-breach?
     (or (eq? posture 'defend-worker-rush)
-        (and (< ally-sup 12.0) ; pro-data: < 12 standing combat supply during active home rush/breach = Main crisis
-             (or home-breached-inf?
-                 (eq? posture 'defend-rush)
-                 (>= (worker-expand-plan-imminent-home-threat we-plan) 0.55))))) ; governor-param: >= 0.55 imminent threat with < 12 sup
+        enemy-near-14-inf?
+        (and (< ally-sup 12.0) ; pro-data: < 12 standing combat supply during active perimeter breach = Main crisis
+             (if (frame-perception? fp)
+                 (and enemy-near-26-inf?
+                      (or (eq? posture 'defend-rush)
+                          (>= (worker-expand-plan-imminent-home-threat we-plan) 0.55))) ; governor-param: >= 0.55 imminent threat inside 26t with < 12 sup
+                 (and (eq? posture 'defend-rush)
+                      (>= (worker-expand-plan-imminent-home-threat we-plan) 0.70)))))) ; governor-param: fallback when fp absent: >= 0.70 imminent threat under defend-rush with < 12 sup
   (define unbreached-upgrade-cadence-ok?
     (and (not (memq posture '(defend-worker-rush cheese-commit)))
-         (not home-breached-inf?)
-         (not active-low-sup-main-crisis?)))
+         (not acute-main-breach?)))
   (define-values (bio-w mech-air-w p-ground-w)
     (compute-race-comp-shares race comp-mix units tot ally-sup))
   (define protoss-gnd-1-prog40?
@@ -1793,14 +1795,12 @@
            (and (or tvt-sp2-urgent? cap-sp2-urgent?)
                 (tech-prereqs-ready? 'starport rdy units r-upgs)))]
       [else #f]))
-  ;; 2d-i. On-Schedule 1st Upgrade Structure (`4:15..4:45` / `>= 5712f`, `>= 2` bases, `workers >= 34`, unbreached)
+  ;; 2d-i. On-Schedule 1st Upgrade Structure (`4:15` / `>= 5712f`, `t-bases >= 2`, `workers >= 30`, not acutely breached)
   (when (and unbreached-upgrade-cadence-ok?
              (not defer-bay-after-urgent-stage3?)
              (>= frame INFRA-FIRST-BAY-CADENCE-FRAME)
-             (>= r-bases 2)
+             (>= t-bases 2)
              (>= workers INFRA-FIRST-BAY-MIN-WORKERS)
-             (or handoff-active?
-                 (>= sec 270.0)) ; pro-data: >= 4:30 (270.0s) guarantees 1st upgrade bay even during extended macro BO
              (= (+ (count-equivalent-structures tot primary-bay-sym)
                    (same-step-sym-count ledger primary-bay-sym))
                 0))
@@ -1849,10 +1849,12 @@
            [else #f])]))
     (when upg-prereq-sym
       (schedule-upgrade-infra-t1! upg-prereq-sym 'upgrade-tier-prereq-unlock)))
-  ;; 2d-iii. 2nd Parallel Upgrade Structure (`~6:00` on `>= 3` bases / `workers >= 50`, Protoss `>= 54`)
+  ;; 2d-iii. 2nd Parallel Upgrade Structure (`~6:00` on `>= 3` bases / `workers >= 50`, Protoss `>= 38` on `t-bases >= 3`)
   (when (and unbreached-upgrade-cadence-ok?
              (not defer-bay-after-urgent-stage3?)
-             (>= r-bases 3)
+             (if (eq? race 'Protoss)
+                 (>= t-bases 3)
+                 (>= r-bases 3))
              (or handoff-active?
                  (>= sec INFRA-SECOND-BAY-CADENCE-SEC))
              (>= (count-equivalent-structures rdy primary-bay-sym) 1)
@@ -1885,9 +1887,11 @@
         [else
          (define eff-gw-2d (max 0 (- (count-equivalent-structures tot 'gateway) proxy-gw-discount)))
          (and (>= workers INFRA-SECOND-FORGE-MIN-WORKERS)
-              (>= eff-gw-2d (if protoss-midgame-below-parity? 6 5)) ; pro-data: preserve 5-6 Gateway foundation before 2nd Forge
+              (>= eff-gw-2d 5) ; pro-data: preserve >= 5 Gateway backbone before 2nd Forge
               (or (= (hash-count comp-mix) 0) (>= p-ground-w 0.45)) ; pro-data: >= 45% ground share scales 2nd Forge
-              (or (>= sec INFRA-SECOND-BAY-CADENCE-SEC) any-t1-upg-active-or-done?))]))
+              (or any-t1-upg-active-or-done?
+                  (and (>= sec INFRA-SECOND-BAY-CADENCE-SEC)
+                       (>= workers INFRA-SECOND-BAY-MIN-WORKERS))))]))
     (when second-bay-on-schedule?
       (schedule-upgrade-infra-t1! primary-bay-sym 'on-schedule-second-upgrade-bay)))
 
@@ -2752,8 +2756,15 @@
                  two-base-bay-rebuild-ok?
                  (and (eq? race 'Zerg) (> frame 8176) (>= t-bases 3) (>= workers 35))) ; pro-data: > 6:05 3b >=35w Zerg unlocks 2nd Evo pre-handoff
              (not (memq posture '(defend-worker-rush cheese-commit)))
-             (or (not (eq? posture 'defend-rush)) mature-bay-under-pressure?)
-             (>= r-bases 2)
+             (or (not (eq? posture 'defend-rush))
+                 mature-bay-under-pressure?
+                 (and unbreached-upgrade-cadence-ok?
+                      (>= frame INFRA-FIRST-BAY-CADENCE-FRAME)
+                      (>= workers INFRA-FIRST-BAY-MIN-WORKERS)))
+             (or (>= r-bases 2)
+                 (and (>= t-bases 2)
+                      (>= frame INFRA-FIRST-BAY-CADENCE-FRAME)
+                      (>= workers INFRA-FIRST-BAY-MIN-WORKERS)))
              (>= workers INFRA-SINGLE-BAY-MIN-WORKERS))
     (define g-upg-bay
       (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: default 0.45 upgrade activation
@@ -2812,8 +2823,7 @@
                            (max 2 pro-bays)
                            1)))]
         [(Protoss)
-         (define protoss-gw-floor-bay
-           (if (>= r-bases 2) (+ 1 (* 2 (sub1 r-bases))) 1)) ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b
+         (define eff-gw-bay (max 0 (- (count-equivalent-structures tot 'gateway) proxy-gw-discount)))
          (define forge1-active-or-upgraded?
            (or (and (list? p-upgs)
                     (ormap (lambda (u)
@@ -2827,12 +2837,12 @@
          (list (vector 'forge
                        (cond
                          [(and (>= p-ground-w 0.45)
-                               (>= r-bases 3)
-                               (>= (count-equivalent-structures tot 'gateway) protoss-gw-floor-bay)
+                               (>= t-bases 3)
+                               (>= eff-gw-bay 5) ; pro-data: >= 5 Gateway backbone guard before 2nd Forge
                                forge1-active-or-upgraded?
-                               (>= workers (if (>= sec 370.0) INFRA-DUAL-BAY-MIN-WORKERS 52)) ; pro-data: >= 52w pre-6:10 preserves 6:00 army spike
-                               safe?)
-                          (min 2 (max 2 pro-bays))] ; pro-data: >= 45% ground share on 3b with active Forge #1 unlocks 2nd Forge (<= 2)
+                               (>= workers INFRA-SECOND-FORGE-MIN-WORKERS)
+                               (or safe? unbreached-upgrade-cadence-ok?))
+                          (min 2 (max 2 pro-bays))] ; pro-data: >= 45% ground share on >= 3 bases with active Forge #1 unlocks 2nd Forge (<= 2)
                          [(or (>= p-ground-w 0.15)
                               two-base-bay-rebuild-ok?
                               (and (>= r-bases 3) (>= workers 36))) ; pro-data: >= 3b 36w promptly rebuilds/unlocks Forge #1
@@ -2927,7 +2937,7 @@
                      (and unbreached-upgrade-cadence-ok?
                           (memq bay-sym '(forge evolution-chamber engineering-bay))
                           (>= frame INFRA-FIRST-BAY-CADENCE-FRAME)
-                          (>= r-bases 2)
+                          (>= t-bases 2)
                           (>= workers INFRA-FIRST-BAY-MIN-WORKERS))
                      (and (>= r-bases 3) ; pro-data: >= 3 bases promptly rebuilds destroyed primary upgrade bay at T1-core
                           (>= workers 36) ; pro-data: >= 36w 3-base economy sustains primary upgrade bay rebuild
@@ -2948,12 +2958,14 @@
                  (= eff-want-bays 2)
                  (or (not (eq? bay-sym 'armory)) armory-mech-air-t1?)
                  (or (>= r-bases 3)
+                     (and (eq? bay-sym 'forge) (>= t-bases 3))
                      (and zerg-combat-evo-due?
                           (or (>= t-bases 3)
                               (and (>= r-bases 2) (not (eq? enemy-race 'Zerg)))))) ; pro-data: >= 2 bases ZvT/ZvP war or >= 3 total bases sustains 2nd bay escrow
                  (>= workers (cond [zerg-combat-evo-due? (if (eq? enemy-race 'Zerg) 35 24)]
+                                   [(eq? bay-sym 'forge) INFRA-SECOND-FORGE-MIN-WORKERS] ; pro-data: >= 38w 3-base Protoss unlocks 2nd Forge escrow
                                    [armory-mech-air-t1? 44] ; pro-data: >= 44w 3-base Mech/Air unlocks 2nd Armory escrow
-                                   [else 48])) ; pro-data: >= 24w ZvT/ZvP combat, >= 35w ZvZ, >= 48w standard
+                                   [else 48])) ; pro-data: >= 24w ZvT/ZvP combat, >= 35w ZvZ, >= 38w Protoss, >= 48w standard
                  (>= (resource-ledger-avail-min ledger) (if zerg-combat-evo-due? 0 75)) ; physics: >= 0M combat Evo escrow, >= 75M standard
                  (>= r-m 8.0))) ; physics: >= 8.0 M/s mineral collection rate
           (define b-tier

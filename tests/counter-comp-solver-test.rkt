@@ -4036,7 +4036,344 @@
                     #:researched-upgrades z-w52-upgs
                     #:owm owm-w52-skytoss)))
   (check-true (reservations-have-sym? (macro-step-output-reservations out-w52-skytoss-85g) 'corruptor)
-              "w52-p1-5c2: Zerg vs mass Carriers+Tempests at near-ready 85G (>= 75G) with ready Spire + Larva escrows Corruptor"))
+              "w52-p1-5c2: Zerg vs mass Carriers+Tempests at near-ready 85G (>= 75G) with ready Spire + Larva escrows Corruptor")
+
+  ;; ===========================================================================
+  ;; Wave 53 P0 Tests: Protoss Static-Def Cap / Anti-Lurker / 800M Flush,
+  ;; Ready Idle-Bay +1 Weapons, Universal High-Gas Escrow, Zerg Queen/Bane/Tank
+  ;; ===========================================================================
+
+  ;; (w53-p0-1a) Protoss continuous static-defense cap & outnumbered sav=photon-cannon block (#5186469)
+  (define owm-w53-pvz-lurker
+    (mk-owm-summary #:frame 14500 #:enemy-race 'Zerg #:confirmed-bases 4 #:req-det? #t
+                    #:believed-army-sup 95 #:believed-army-val 6200 #:imminent-sup 42
+                    #:known-units (hasheq 'lurker-burrowed 4 'lurker 2 'hydralisk 14 'roach 10 'ravager 4)
+                    #:known-bldgs (hasheq 'hatchery 4 'hive 1 'hydralisk-den 1 'lurker-den 1)))
+  (define st-w53-p-static (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-p-static #t)
+  (define out-w53-p-static
+    (step-macro-engine!
+     st-w53-p-static
+     (mk-step-input #:frame 14500 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 110 #:gas 140 #:supply-used 112 #:supply-cap 150
+                    #:mineral-harvesters 42 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'gateway 6 'warp-gate 6
+                                          'cybernetics-core 1 'forge 1 'twilight-council 1
+                                          'robotics-facility 2 'robotics-bay 1 'assimilator 5
+                                          'shield-battery 4 'photon-cannon 4)
+                    #:open-slots (hasheq 'warp-gate 4 'robotics-facility 2 'worker 56)
+                    #:units (hasheq 'probe 56 'stalker 8 'immortal 3 'colossus 1 'observer 1 'zealot 6)
+                    #:researched-upgrades '(warp-gate-research charge blink protoss-ground-weapons-1)
+                    #:owm owm-w53-pvz-lurker)))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w53-p-static) 'photon-cannon)
+                   (orders-have-sym? (macro-step-output-orders out-w53-p-static) 'shield-battery))
+               "w53-p0-1a1: Protoss with 4 Batteries + 4 Cannons on 3 bases caps static defense (0 extra built)")
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w53-p-static) 'photon-cannon)
+               "w53-p0-1a2: Outnumbered Protoss at 110M NEVER locks sav=photon-cannon escrow")
+
+  ;; (w53-p0-1b) PvZ Anti-Lurker comp scoring, Disruptor depin, & T1-core RoboBay/TemplarArchive promotion
+  (define inp-w53-pvz-lurker
+    (mk-step-input #:frame 12500 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 340 #:gas 260 #:supply-used 98 #:supply-cap 130
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 8 'gateway 5 'warp-gate 5
+                                         'cybernetics-core 1 'forge 1 'twilight-council 1
+                                         'robotics-facility 1 'stargate 1 'assimilator 4)
+                   #:open-slots (hasheq 'warp-gate 4 'robotics-facility 1 'stargate 1 'worker 48)
+                   #:units (hasheq 'probe 48 'stalker 8 'zealot 6 'immortal 2 'observer 1)
+                   #:researched-upgrades '(warp-gate-research charge protoss-ground-weapons-1)
+                   #:owm owm-w53-pvz-lurker))
+  (define ed-pvz-0lurk (hasheq 'hydralisk 14.0 'roach 10.0 'ravager 4.0))
+  (define ed-pvz-6lurk (hasheq 'lurker-burrowed 4.0 'lurker 2.0 'hydralisk 14.0 'roach 10.0 'ravager 4.0))
+  (define sc-pvz-0l (score-candidate-combat-units inp-w53-pvz-lurker ed-pvz-0lurk))
+  (define sc-pvz-6l (score-candidate-combat-units inp-w53-pvz-lurker ed-pvz-6lurk))
+  (check-true (> (hash-ref sc-pvz-6l 'immortal 0.0) (hash-ref sc-pvz-0l 'immortal 0.0))
+              "w53-p0-1b1: PvZ vs 6 Lurkers boosts Immortal score")
+  (check-true (> (hash-ref sc-pvz-6l 'colossus 0.0) (hash-ref sc-pvz-0l 'colossus 0.0))
+              "w53-p0-1b2: PvZ vs 6 Lurkers boosts Colossus score")
+  (check-true (> (hash-ref sc-pvz-6l 'high-templar 0.0) (hash-ref sc-pvz-0l 'high-templar 0.0))
+              "w53-p0-1b3: PvZ vs 6 Lurkers boosts High Templar (Storm) score")
+  (check-true (< (hash-ref sc-pvz-6l 'disruptor 0.0) (* 0.65 (hash-ref sc-pvz-0l 'disruptor 0.001)))
+              "w53-p0-1b4: PvZ vs 6 Lurkers decays fragile Disruptor score (< 0.65x)")
+  (check-true (< (hash-ref sc-pvz-6l 'zealot 0.0) (* 0.70 (hash-ref sc-pvz-0l 'zealot 0.001)))
+              "w53-p0-1b5: PvZ vs 6 Lurkers decays melee Zealot score (< 0.70x)")
+  (define st-w53-pvz-tech (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-pvz-tech #t)
+  (define out-w53-pvz-tech (step-macro-engine! st-w53-pvz-tech inp-w53-pvz-lurker))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w53-pvz-tech) 'robotics-bay)
+                  (orders-have-sym? (macro-step-output-orders out-w53-pvz-tech) 'templar-archive)
+                  (reservations-have-sym? (macro-step-output-reservations out-w53-pvz-tech) 'robotics-bay)
+                  (reservations-have-sym? (macro-step-output-reservations out-w53-pvz-tech) 'templar-archive))
+              "w53-p0-1b6: 2-base PvZ vs 6 confirmed Lurkers promotes RoboticsBay or TemplarArchive at T1-core")
+  (check-true (<= (hash-ref (macro-step-output-comp-mix out-w53-pvz-tech) 'disruptor 0.0) 0.06)
+              "w53-p0-1b7: PvZ vs 6 Lurkers does not pin Disruptor in target comp-mix")
+
+  ;; (w53-p0-1c) Protoss >= 800M PROD_IDLE_BANK_FREEZE flush (low-gas Zealots & open Robo/WG)
+  (define st-w53-p-flush (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-p-flush #t)
+  (define out-w53-p-flush
+    (step-macro-engine!
+     st-w53-p-flush
+     (mk-step-input #:frame 13800 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 920 #:gas 45 #:supply-used 118 #:supply-cap 164
+                    #:mineral-harvesters 48 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 14 'gateway 7 'warp-gate 7
+                                          'cybernetics-core 1 'forge 1 'twilight-council 1
+                                          'robotics-facility 2 'robotics-bay 1 'assimilator 4)
+                    #:open-slots (hasheq 'warp-gate 5 'robotics-facility 2 'worker 60)
+                    #:units (hasheq 'probe 60 'stalker 10 'immortal 3 'colossus 1 'zealot 6 'observer 1)
+                    #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance
+                                            protoss-ground-weapons-1 protoss-ground-armor-1)
+                    #:owm (mk-owm-summary #:frame 13800 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 72 #:believed-army-val 4600
+                                          #:known-units (hasheq 'marine 24 'marauder 10 'siege-tank-sieged 4 'medivac 3)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w53-p-flush) 'zealot)
+              "w53-p0-1c: Protoss at 920M/45G with open WarpGates flushes Zealots immediately (no PROD_IDLE_BANK_FREEZE)")
+
+  ;; (w53-p0-2) Ready idle Forge/EBay/Evo starts +1 Weapons immediately at >= 26w (#5186469)
+  (define st-w53-p-bay28 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-p-bay28 #t)
+  (define out-w53-p-bay28
+    (step-macro-engine!
+     st-w53-p-bay28
+     (mk-step-input #:frame 5200 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 220 #:gas 130 #:supply-used 46 #:supply-cap 70
+                    #:mineral-harvesters 22 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'gateway 3 'warp-gate 3
+                                          'cybernetics-core 1 'forge 1 'assimilator 2)
+                    #:open-slots (hasheq 'warp-gate 2 'forge 1 'worker 28)
+                    #:units (hasheq 'probe 28 'stalker 5 'zealot 4)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:owm (mk-owm-summary #:frame 5200 #:enemy-race 'Zerg #:confirmed-bases 2
+                                          #:believed-army-sup 18 #:believed-army-val 1050 #:imminent-sup 14
+                                          #:known-units (hasheq 'roach 5 'zergling 12)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w53-p-bay28) 'protoss-ground-weapons-1)
+              "w53-p0-2a: Protoss with ready idle Forge at 28w & >= 100M/100G post-Probe immediately starts +1 Ground Weapons")
+
+  (define st-w53-t-bay28 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-t-bay28 #t)
+  (define out-w53-t-bay28
+    (step-macro-engine!
+     st-w53-t-bay28
+     (mk-step-input #:frame 5400 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 220 #:gas 130 #:supply-used 48 #:supply-cap 70
+                    #:mineral-harvesters 22 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'barracks 3
+                                          'barracks-reactor 1 'barracks-techlab 1
+                                          'engineering-bay 1 'refinery 2)
+                    #:open-slots (hasheq 'barracks-reactor 1 'barracks-techlab 1 'engineering-bay 1 'worker 28)
+                    #:units (hasheq 'scv 28 'marine 10 'marauder 3)
+                    #:researched-upgrades '(stimpack)
+                    #:owm (mk-owm-summary #:frame 5400 #:enemy-race 'Protoss #:confirmed-bases 2
+                                          #:believed-army-sup 16 #:believed-army-val 1100
+                                          #:known-units (hasheq 'stalker 5 'zealot 3)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w53-t-bay28) 'terran-infantry-weapons-1)
+              "w53-p0-2b: Terran with ready idle EBay at 28w & >= 100M/100G post-SCV immediately starts +1 Infantry Weapons")
+
+  (define st-w53-z-bay28 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-z-bay28 #t)
+  (define out-w53-z-bay28
+    (step-macro-engine!
+     st-w53-z-bay28
+     (mk-step-input #:frame 5400 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 190 #:gas 130 #:supply-used 48 #:supply-cap 70
+                    #:larva-count 4 #:mineral-harvesters 22 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                          'evolution-chamber 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 4 'hatchery 2 'evolution-chamber 1 'worker 28)
+                    #:units (hasheq 'drone 28 'queen 3 'roach 5 'zergling 8 'overlord 7)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm (mk-owm-summary #:frame 5400 #:enemy-race 'Terran #:confirmed-bases 2
+                                          #:believed-army-sup 14 #:believed-army-val 850
+                                          #:known-units (hasheq 'marine 10 'hellion 2)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w53-z-bay28) 'zerg-missile-weapons-1)
+                  (orders-have-sym? (macro-step-output-orders out-w53-z-bay28) 'zerg-melee-weapons-1))
+              "w53-p0-2c: Zerg with ready idle Evo at 28w & 190M/130G immediately starts +1 Weapons (bypassing <34w larva guard)")
+
+  ;; (w53-p0-3a) Universal high-gas tech escrow legality gate (Thor, Tempest, Lurker, BroodLord) (#5185512)
+  (define owm-w53-muta-air
+    (mk-owm-summary #:frame 14200 #:enemy-race 'Zerg #:confirmed-bases 4 #:req-aa? #t
+                    #:believed-army-sup 70 #:believed-army-val 5200
+                    #:known-units (hasheq 'mutalisk 18 'zergling 20 'baneling 6)
+                    #:known-bldgs (hasheq 'hatchery 4 'lair 1 'spire 1)))
+  (define st-w53-thor-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-thor-lowg #t)
+  (define t-w53-rdy
+    (hasheq 'orbital-command 6 'supply-depot 16 'barracks 5
+            'barracks-reactor 3 'barracks-techlab 2
+            'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1
+            'engineering-bay 2 'armory 2 'ghost-academy 1 'missile-turret 6 'refinery 8))
+  (define t-w53-upgs
+    '(stimpack combat-shield
+      terran-infantry-weapons-1 terran-infantry-armor-1
+      terran-infantry-weapons-2 terran-infantry-armor-2
+      terran-infantry-weapons-3 terran-infantry-armor-3
+      terran-vehicle-weapons-1 terran-vehicle-and-ship-plating-1
+      terran-vehicle-weapons-2 terran-vehicle-and-ship-plating-2
+      terran-vehicle-weapons-3 terran-vehicle-and-ship-plating-3))
+  (define out-w53-thor-lowg
+    (step-macro-engine!
+     st-w53-thor-lowg
+     (mk-step-input #:frame 14200 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 420 #:gas 75 #:supply-used 124 #:supply-cap 180
+                    #:mineral-harvesters 50 #:gas-harvesters 18
+                    #:ready-bldgs t-w53-rdy
+                    #:open-slots (hasheq 'barracks-reactor 3 'barracks-techlab 2
+                                         'factory-techlab 2 'starport-reactor 0 'worker 68)
+                    #:units (hasheq 'scv 68 'marine 22 'marauder 6 'medivac 3 'thor 1)
+                    #:researched-upgrades t-w53-upgs
+                    #:owm owm-w53-muta-air)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w53-thor-lowg) 'thor)
+               "w53-p0-3a1: Terran at 75G (< 65% of 200G = 130G) NEVER locks sav=thor escrow")
+  (check-true (orders-have-sym? (macro-step-output-orders out-w53-thor-lowg) 'marine)
+              "w53-p0-3a2: Terran at 420M/75G spends freely on Marines instead of freezing for Thor")
+  (define st-w53-thor-okg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-thor-okg #t)
+  (define out-w53-thor-okg
+    (step-macro-engine!
+     st-w53-thor-okg
+     (mk-step-input #:frame 14200 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 260 #:gas 150 #:supply-used 124 #:supply-cap 180
+                    #:mineral-harvesters 50 #:gas-harvesters 18
+                    #:ready-bldgs t-w53-rdy
+                    #:open-slots (hasheq 'barracks-reactor 3 'barracks-techlab 2
+                                         'factory-techlab 2 'starport-reactor 0 'worker 68)
+                    #:units (hasheq 'scv 68 'marine 22 'marauder 6 'medivac 3 'thor 1)
+                    #:researched-upgrades t-w53-upgs
+                    #:owm owm-w53-muta-air)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w53-thor-okg) 'thor)
+                  (reservations-have-sym? (macro-step-output-reservations out-w53-thor-okg) 'thor))
+              "w53-p0-3a6: Terran at 260M/150G (>= 65% of 200G = 130G) with ready Armory + open FactoryTechLab legally escrows Thor")
+
+  (define st-w53-tempest-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-tempest-lowg #t)
+  (define out-w53-tempest-lowg
+    (step-macro-engine!
+     st-w53-tempest-lowg
+     (mk-step-input #:frame 17500 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 340 #:gas 70 #:supply-used 120 #:supply-cap 170
+                    #:mineral-harvesters 46 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 14 'gateway 6 'warp-gate 6
+                                          'cybernetics-core 1 'forge 1 'twilight-council 1
+                                          'stargate 3 'fleet-beacon 1 'assimilator 5)
+                    #:open-slots (hasheq 'warp-gate 4 'stargate 3 'worker 60)
+                    #:units (hasheq 'probe 60 'stalker 12 'zealot 6 'void-ray 3 'tempest 1)
+                    #:researched-upgrades '(warp-gate-research blink charge protoss-air-weapons-1)
+                    #:owm (mk-owm-summary #:frame 17500 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-aa? #t
+                                          #:believed-army-sup 82 #:believed-army-val 6400
+                                          #:known-units (hasheq 'carrier 5 'tempest 3 'stalker 8)
+                                          #:known-bldgs (hasheq 'nexus 3 'stargate 3 'fleet-beacon 1)))))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w53-tempest-lowg) 'tempest)
+               "w53-p0-3a3: Protoss at 70G (< 65% of 175G = 114G) NEVER locks sav=tempest escrow")
+
+  (define st-w53-lurker-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-lurker-lowg #t)
+  (define out-w53-lurker-lowg
+    (step-macro-engine!
+     st-w53-lurker-lowg
+     (mk-step-input #:frame 15200 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 320 #:gas 40 #:supply-used 118 #:supply-cap 170
+                    #:larva-count 6 #:mineral-harvesters 48 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'lurker-den 1 'evolution-chamber 2 'extractor 6)
+                    #:open-slots (hasheq 'larva 6 'hydralisk 8 'hatchery 4 'worker 62)
+                    #:units (hasheq 'drone 62 'queen 5 'roach 8 'hydralisk 8 'lurker 1 'zergling 10 'overlord 18)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments
+                                            zerg-missile-weapons-1 zerg-ground-armor-1)
+                    #:owm (mk-owm-summary #:frame 15200 #:enemy-race 'Protoss #:confirmed-bases 3
+                                          #:believed-army-sup 76 #:believed-army-val 5200
+                                          #:known-units (hasheq 'stalker 12 'zealot 12 'immortal 4 'colossus 2)))))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w53-lurker-lowg) 'lurker)
+               "w53-p0-3a4: Zerg at 40G (< 65% of 100G = 65G) NEVER locks sav=lurker escrow")
+
+  (define st-w53-bl-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-bl-lowg #t)
+  (define out-w53-bl-lowg
+    (step-macro-engine!
+     st-w53-bl-lowg
+     (mk-step-input #:frame 18800 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 360 #:gas 55 #:supply-used 132 #:supply-cap 180
+                    #:larva-count 6 #:mineral-harvesters 50 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'spire 1 'greater-spire 1 'evolution-chamber 2 'extractor 6)
+                    #:open-slots (hasheq 'larva 6 'corruptor 6 'hatchery 4 'worker 64)
+                    #:units (hasheq 'drone 64 'queen 5 'corruptor 6 'hydralisk 6 'roach 6 'zergling 12 'overlord 20)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments
+                                            zerg-missile-weapons-2 zerg-ground-armor-2)
+                    #:owm (mk-owm-summary #:frame 18800 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 84 #:believed-army-val 5600
+                                          #:known-units (hasheq 'siege-tank-sieged 8 'marine 24 'marauder 10)))))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w53-bl-lowg) 'brood-lord)
+               "w53-p0-3a5: Zerg at 55G (< 65% of 150G = 98G) NEVER locks sav=brood-lord escrow")
+
+  ;; (w53-p0-3b) Continuous Zerg Queen & Baneling proportionality (#5186378, #5186382)
+  (define st-w53-z-queen (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w53-z-queen #t)
+  (define out-w53-z-queen
+    (step-macro-engine!
+     st-w53-z-queen
+     (mk-step-input #:frame 13200 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 520 #:gas 240 #:supply-used 118 #:supply-cap 170
+                    #:larva-count 6 #:mineral-harvesters 46 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 5)
+                    #:open-slots (hasheq 'larva 6 'hatchery 3 'townhall-any 3 'worker 60)
+                    #:units (hasheq 'drone 60 'queen 9 'roach 8 'ravager 4 'hydralisk 6 'zergling 12 'overlord 18)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines
+                                            zerg-missile-weapons-1 zerg-ground-armor-1)
+                    #:owm (mk-owm-summary #:frame 13200 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 68 #:believed-army-val 4400
+                                          #:known-units (hasheq 'siege-tank-sieged 6 'marine 22 'medivac 2)))))
+  (check-false (orders-have-sym? (macro-step-output-orders out-w53-z-queen) 'queen)
+               "w53-p0-3b1: 3-base Zerg with 9 Queens vs ground Bio+Tank orders 0 extra Queens (no 20-40 Queen spam)")
+
+  (define inp-w53-zvp-bane-low
+    (mk-step-input #:frame 13800 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 540 #:gas 260 #:supply-used 124 #:supply-cap 170
+                   #:larva-count 6 #:mineral-harvesters 48 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'baneling-nest 1
+                                         'roach-warren 1 'hydralisk-den 1 'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'larva 6 'zergling 24 'hatchery 4 'worker 62)
+                   #:units (hasheq 'drone 62 'queen 5 'roach 8 'hydralisk 8 'zergling 24 'baneling 4 'overlord 18)
+                   #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines muscular-augments)))
+  (define inp-w53-zvp-bane-hi
+    (mk-step-input #:frame 13800 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 540 #:gas 260 #:supply-used 132 #:supply-cap 170
+                   #:larva-count 6 #:mineral-harvesters 48 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'baneling-nest 1
+                                         'roach-warren 1 'hydralisk-den 1 'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'larva 6 'zergling 24 'hatchery 4 'worker 62)
+                   #:units (hasheq 'drone 62 'queen 5 'roach 8 'hydralisk 8 'zergling 24 'baneling 26 'overlord 18)
+                   #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines muscular-augments)))
+  (define ed-zvp-gnd (hasheq 'zealot 14.0 'stalker 10.0 'immortal 3.0 'archon 2.0))
+  (define sc-zvp-bl (score-candidate-combat-units inp-w53-zvp-bane-low ed-zvp-gnd))
+  (define sc-zvp-bh (score-candidate-combat-units inp-w53-zvp-bane-hi ed-zvp-gnd))
+  (check-true (< (hash-ref sc-zvp-bh 'baneling 0.0) (* 0.70 (hash-ref sc-zvp-bl 'baneling 0.001)))
+              "w53-p0-3b2: ZvP Baneling marginal utility smoothly decays (< 0.70x) once live Banelings exceed ground-supply share")
+
+  ;; (w53-p0-3c) ZvT Anti-Tank Tech Comp: boost Ravager/Viper/BroodLord, never boost pure Roach/Hydra (#5186374)
+  (define inp-w53-zvt-tank
+    (mk-step-input #:frame 16200 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 480 #:gas 360 #:supply-used 128 #:supply-cap 180
+                   #:larva-count 8 #:mineral-harvesters 48 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'infestation-pit 1 'spire 1 'greater-spire 1
+                                         'baneling-nest 1 'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'larva 8 'roach 6 'corruptor 4 'zergling 14 'hatchery 4 'worker 64)
+                   #:units (hasheq 'drone 64 'queen 5 'roach 6 'ravager 2 'hydralisk 6 'corruptor 4 'zergling 14 'overlord 18)
+                   #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments)))
+  (define sc-zvt-0t (score-candidate-combat-units inp-w53-zvt-tank (hasheq 'marine 24.0 'marauder 4.0 'medivac 2.0)))
+  (define sc-zvt-8t (score-candidate-combat-units inp-w53-zvt-tank (hasheq 'marine 24.0 'siege-tank-sieged 8.0 'medivac 2.0)))
+  (check-true (> (hash-ref sc-zvt-8t 'ravager 0.0) (* 1.15 (hash-ref sc-zvt-0t 'ravager 0.001)))
+              "w53-p0-3c1: ZvT vs 8 Sieged Tanks boosts Ravager (> 1.15x)")
+  (check-true (> (hash-ref sc-zvt-8t 'viper 0.0) (* 1.25 (hash-ref sc-zvt-0t 'viper 0.001)))
+              "w53-p0-3c2: ZvT vs 8 Sieged Tanks boosts Viper (> 1.25x)")
+  (check-true (> (hash-ref sc-zvt-8t 'brood-lord 0.0) (* 1.30 (hash-ref sc-zvt-0t 'brood-lord 0.001)))
+              "w53-p0-3c3: ZvT vs 8 Sieged Tanks boosts Brood Lord (> 1.30x)")
+  (check-true (<= (hash-ref sc-zvt-8t 'roach 0.0) (* 1.05 (hash-ref sc-zvt-0t 'roach 0.001)))
+              "w53-p0-3c4: ZvT vs 8 Sieged Tanks does NOT boost pure Roach spam")
+  (check-true (< (hash-ref sc-zvt-8t 'baneling 0.0) (* 0.35 (hash-ref sc-zvt-0t 'baneling 0.001)))
+              "w53-p0-3c5: ZvT vs 8 Sieged Tanks preserves W51-P0-2 Baneling decay (< 0.35x)"))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

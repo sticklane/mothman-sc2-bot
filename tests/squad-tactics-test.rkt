@@ -1748,6 +1748,63 @@
                               (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
      (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-cov50)
                   "W52-P0-3: Leapfrog unsiege oscillation is blocked when <50% of our Tanks (1/4) are covering the line"))
+
+   ;; -------------------------------------------------------------------------
+   ;; 29. Wave 53 Lane 3 (W53-P0-3 & W53-P1-4): Roach+Hydra+Queen Anti-Tank/PF
+   ;;     End-to-End Micro Hold & Spread-Squad `squad-focus-xy` Accuracy
+   ;; -------------------------------------------------------------------------
+   (test-case "W53-P0-3 & W53-P1-4: Roach+Hydra+Queen holds standoff outside 4 Sieged Tanks in micro & spread-squad squad-focus-xy pins frontline"
+     ;; Part A: End-to-end registry + micro with Roach+Hydra+Queen facing 4 Sieged Tanks
+     (define reg-w53 (make-squad-registry))
+     (define ab-w53 (make-squad-ability-state))
+     (define z-ths-53 (list (mk-bldg 27001 'hatchery 32.0 32.0) (mk-bldg 27002 'hatchery 54.0 32.0)))
+     (define rhq-53
+       (append (for/list ([i (in-range 12)]) (mk-unit (+ 27100 i) 'roach (+ 101.0 (* 0.4 (modulo i 4))) (+ 99.0 (* 0.4 (quotient i 4)))))
+               (for/list ([i (in-range 8)])  (mk-unit (+ 27140 i) 'hydralisk (+ 100.0 (* 0.4 (modulo i 4))) (+ 99.0 (* 0.4 (quotient i 4)))))
+               (for/list ([i (in-range 4)])  (mk-unit (+ 27160 i) 'queen (+ 99.5 (* 0.4 i)) 100.0))))
+     (for ([u (in-list rhq-53)]) (hash-set! (squad-registry-tag-owner reg-w53) (hash-ref u 'id) 'main-army))
+     (define msq-53 (hash-ref (squad-registry-squads reg-w53) 'main-army))
+     (set-squad-record-state! msq-53 'commit)
+     (set-squad-record-state-entered-frame! msq-53 20000)
+     (define tanks-53
+       (append (for/list ([i (in-range 4)]) (mk-unit (+ 27500 i) 'siege-tank-sieged (+ 118.0 (* 0.5 i)) 100.0))
+               (for/list ([i (in-range 12)]) (mk-unit (+ 27520 i) 'marine (+ 116.5 (* 0.3 (modulo i 4))) (+ 99.0 (* 0.4 (quotient i 4)))))))
+     (define e-cc-53 (list (mk-bldg 27600 'command-center 122.0 100.0)))
+     (define intent-53
+       (make-default-macro-tactical-intent
+        #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+        #:primary-objective-xy '(122.0 . 100.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+     (define fp-53 (build-frame-perception 20050 rhq-53 z-ths-53 tanks-53 e-cc-53 #:supply-used 100 #:supply-cap 130 #:race 'Zerg))
+     (define-values (svs-53 _nd-53 _hb-53) (step-squad-registry! reg-w53 fp-53 #f intent-53))
+     (define main-53 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-53))
+     (check-not-false main-53)
+     (check-true (and (memq (squad-view-state main-53) '(stage retreat)) #t)
+                 "W53-P0-3: Roach+Hydra+Queen without >=9t siege-breakers drops out of 'commit facing 4 Sieged Tanks")
+     (define bud-53
+       (make-default-fairplay-tactical-budget
+        #:frame 20050 #:cam-x 101.0 #:cam-y 100.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4))
+     (define bs-53 (step-squad-micro! reg-w53 ab-w53 fp-53 svs-53 bud-53 (make-order-ledger)))
+     (check-false (ormap (lambda (b)
+                           (and (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))
+                                (real? (tactical-command-batch-target-x b))
+                                (> (tactical-command-batch-target-x b) 110.0)))
+                         bs-53)
+                  "W53-P0-3: Held Roach+Hydra+Queen micro must NOT A-move forward into the 4-Tank kill zone @(118, 100)")
+
+     ;; Part B: W53-P1-4 spread-out squad (>24t span) `squad-focus-xy` pins frontline armed contact (ignoring creep tumor / distant noise)
+     (define spread-ally
+       (append (for/list ([i (in-range 10)]) (mk-unit (+ 27800 i) 'marine (+ 50.0 (* 0.5 i)) 50.0)) ; rear wave @(52, 50)
+               (for/list ([i (in-range 10)]) (mk-unit (+ 27820 i) 'marauder (+ 102.0 (* 0.5 i)) 100.0)))) ; front wave @(104, 100)
+     (define spread-enemy
+       (list (mk-unit 27901 'creep-tumor-burrowed 52.5 50.0) ; noise right next to rear wave (must be ignored!)
+             (mk-unit 27902 'siege-tank-sieged 114.0 100.0))) ; armed Tank 10t from front wave
+     (define fp-sp (build-frame-perception 21000 spread-ally '() spread-enemy '() #:race 'Terran))
+     (define sv-sp (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) spread-ally) #f 78.0 75.0 30.0 #f))
+     (define-values (fx-sp fy-sp) (squad-focus-xy fp-sp sv-sp))
+     (check-true (> fx-sp 98.0) "W53-P1-4: Spread-squad (>24t) `squad-focus-xy` pins frontline armed contact X @(104..107), ignoring rear tumor")
+     (check-true (> fy-sp 95.0) "W53-P1-4: Spread-squad (>24t) `squad-focus-xy` pins frontline armed contact Y @(100)"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

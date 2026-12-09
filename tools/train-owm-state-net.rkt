@@ -485,7 +485,27 @@
     "/tmp/prod_replays_w44_fresh"
     "/tmp/prod_replays_w45"
     "/tmp/prod_replays_w46"
-    "/tmp/w46_audit/ranked_replays"))
+    "/tmp/w46_audit/ranked_replays"
+    "/tmp/w47_audit/replays_bundle"
+    "/tmp/w47_audit/replays_bundle_w46"
+    "/tmp/w47_audit/replays_bundle_zc2"
+    "/tmp/w47_audit/w45_ranked_all12"
+    "/tmp/w47_audit/w46_smoke"
+    "/tmp/w48_audit/replays_bundle"
+    "/tmp/w48_audit/stage_w44_46"
+    "/tmp/w49_audit/replays_bundle_full"
+    "/tmp/w50_audit/replays_bundle"
+    "/tmp/w50_audit/w48_reps"
+    "/tmp/w50_audit/w49_reps"
+    "/tmp/w51_audit/replays_bundle_full"
+    "/tmp/w51_audit/w49_reps"
+    "/tmp/w51_audit/w50_reps"
+    "/tmp/w52_audit/replays_bundle"
+    "/tmp/w52_audit/replays_bundle_fresh"
+    "/tmp/w52_audit/w50_played_reps"
+    "/tmp/w52_audit/w50_reps"
+    "/tmp/w53_audit/replays_bundle"
+    "/tmp/w53_audit/w51_reps"))
 
 (define (replay-content-fingerprint path)
   (with-handlers ([exn:fail? (lambda (_) #f)])
@@ -2577,12 +2597,12 @@
 ;; -----------------------------------------------------------------------------
 
 (module+ main
-  (define epochs 12)
-  (define lr 0.00110)
-  (define l2 0.00010)
+  (define epochs 8)
+  (define lr 0.00055)
+  (define l2 0.00060)
   (define warm-start? #t)
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/owm-state-weights.rkt")
-  (define eval-json-out "/tmp/w46_audit/owm_w46_eval.json")
+  (define eval-json-out "/tmp/w53_audit/owm_w53_eval.json")
   (define pre-retrain-wts
     (owm-net-weights OWM-STATE-W-SKIP OWM-STATE-B-OUT OWM-STATE-W1 OWM-STATE-B1
                      OWM-STATE-W2 OWM-STATE-B2 OWM-STATE-W3))
