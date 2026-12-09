@@ -32,6 +32,7 @@
          fp-home-threat-values
          fp-inner-home-threat-values
          fp-in-progress-th-morph-counts
+         dedup-in-progress-th-morph-bldgs
          verified-proxy-or-missing-prod?
          verified-enemy-stopped-expanding?
          update-monotonic-produced-units!
@@ -331,6 +332,70 @@
           (when morph-sym
             (hash-set! acc morph-sym (add1 (hash-ref acc morph-sym 0)))))
         (for/hasheq ([(k v) (in-hash acc)]) (values k v)))))
+
+;; W60-P0-3A/3C: Deduplicate live-SC2 in-progress TownHall morphs (`orbital-command` /
+;; `planetary-fortress` from `command-center`, `lair` from `hatchery`, `hive` from `lair`)
+;; so parent + child are never double-counted in `tot` (preventing false `total-bases`
+;; spikes during OC or Lair morphs) while preserving callers that already decremented parent.
+(define (dedup-in-progress-th-morph-bldgs rdy tot fp [etas #f])
+  (define rdy0 (if (hash? rdy) rdy (hasheq)))
+  (define tot0
+    (cond
+      [(not (hash? tot)) (hasheq)]
+      [(immutable? tot) tot]
+      [else (for/hasheq ([(k v) (in-hash tot)]) (values k v))]))
+  (define fp-th-morphs (fp-in-progress-th-morph-counts fp))
+  (define (in-prog-child msym)
+    (max 0 (- (ht-int tot0 msym 0) (ht-int rdy0 msym 0))))
+  (define (already-deducted-parent psym)
+    (max 0 (- (ht-int rdy0 psym 0) (ht-int tot0 psym 0))))
+  (define (parent-building? psym)
+    (and (hash? etas) (hash-has-key? etas psym)))
+  (define (pair-adjust psym children)
+    (define fp-sum (for/sum ([c (in-list children)]) (ht-int fp-th-morphs c 0)))
+    (define tot-ip-sum (for/sum ([c (in-list children)]) (in-prog-child c)))
+    (define alr-ded (already-deducted-parent psym))
+    (define fp-dup (max 0 (- (min fp-sum tot-ip-sum) alr-ded)))
+    (define no-fp-dup
+      (if (and (= fp-sum 0)
+               (> tot-ip-sum alr-ded)
+               (not (parent-building? psym))
+               (= (ht-int tot0 psym 0) (ht-int rdy0 psym 0))
+               (> (ht-int tot0 psym 0) 0))
+          (- tot-ip-sum alr-ded)
+          0))
+    (define dup-ded (min (ht-int tot0 psym 0) (max fp-dup no-fp-dup)))
+    (values dup-ded
+            (for/hasheq ([c (in-list children)])
+              (values c (max 0 (- (ht-int fp-th-morphs c 0) (in-prog-child c)))))))
+  (define-values (dup-cc extra-cc-ht) (pair-adjust 'command-center '(orbital-command planetary-fortress)))
+  (define-values (dup-ha extra-ha-ht) (pair-adjust 'hatchery '(lair)))
+  (define-values (dup-la extra-la-ht) (pair-adjust 'lair '(hive)))
+  (define extra-oc   (hash-ref extra-cc-ht 'orbital-command 0))
+  (define extra-pf   (hash-ref extra-cc-ht 'planetary-fortress 0))
+  (define extra-lair (hash-ref extra-ha-ht 'lair 0))
+  (define extra-hive (hash-ref extra-la-ht 'hive 0))
+  (define m1
+    (if (> (+ dup-cc extra-oc extra-pf) 0)
+        (hash-set (hash-set (hash-set tot0
+                                      'orbital-command
+                                      (+ (ht-int tot0 'orbital-command 0) extra-oc))
+                            'planetary-fortress
+                            (+ (ht-int tot0 'planetary-fortress 0) extra-pf))
+                  'command-center
+                  (max 0 (- (ht-int tot0 'command-center 0) dup-cc extra-oc extra-pf)))
+        tot0))
+  (define m2
+    (if (> (+ dup-ha extra-lair) 0)
+        (hash-set (hash-set m1 'lair (+ (ht-int m1 'lair 0) extra-lair))
+                  'hatchery
+                  (max 0 (- (ht-int m1 'hatchery 0) dup-ha extra-lair)))
+        m1))
+  (if (> (+ dup-la extra-hive) 0)
+      (hash-set (hash-set m2 'hive (+ (ht-int m2 'hive 0) extra-hive))
+                'lair
+                (max 0 (- (ht-int m2 'lair 0) dup-la extra-hive)))
+      m2))
 
 ;; True ONLY on `<= 1` confirmed enemy base with verified physical proxy or scouted empty P/T main:
 ;;   1. `(and ts (threat-summary-proxy? ts))`, OR
@@ -674,6 +739,11 @@
   (define sig (owm-build-control-signals owm))
   (define ts (and (frame-perception? fp) (frame-perception-threat-summary fp)))
 
+  ;; Equivalence-augmented building maps so `lair` satisfies `hatchery`, `orbital-command`
+  ;; satisfies `command-center`, and `warp-gate` satisfies `gateway` inside `builds/evaluator.rkt`,
+  ;; including live-SC2 in-progress TownHall morph orders (`1516`/`1450`/`1216`/`1218`) without double-counting.
+  (define dedup-tot
+    (dedup-in-progress-th-morph-bldgs rdy tot fp (macro-step-input-in-progress-etas-sec input)))
   (define r-bases
     (case race
       [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
@@ -681,22 +751,9 @@
       [else      (count-equivalent-structures rdy 'command-center)]))
   (define t-bases
     (case race
-      [(Zerg)    (count-equivalent-structures tot 'hatchery)]
-      [(Protoss) (count-equivalent-structures tot 'nexus)]
-      [else      (count-equivalent-structures tot 'command-center)]))
-
-  ;; Equivalence-augmented building maps so `lair` satisfies `hatchery`, `orbital-command`
-  ;; satisfies `command-center`, and `warp-gate` satisfies `gateway` inside `builds/evaluator.rkt`,
-  ;; including live-SC2 in-progress TownHall morph orders (`1516`/`1450`/`1216`/`1218`) without double-counting.
-  (define fp-th-morphs (fp-in-progress-th-morph-counts fp))
-  (define (uncounted-th-morph msym)
-    (define fp-m (ht-int fp-th-morphs msym 0))
-    (define tot-in-prog (max 0 (- (ht-int tot msym 0) (ht-int rdy msym 0))))
-    (max 0 (- fp-m tot-in-prog)))
-  (define extra-oc   (uncounted-th-morph 'orbital-command))
-  (define extra-pf   (uncounted-th-morph 'planetary-fortress))
-  (define extra-lair (uncounted-th-morph 'lair))
-  (define extra-hive (uncounted-th-morph 'hive))
+      [(Zerg)    (count-equivalent-structures dedup-tot 'hatchery)]
+      [(Protoss) (count-equivalent-structures dedup-tot 'nexus)]
+      [else      (count-equivalent-structures dedup-tot 'command-center)]))
 
   (define rdy-aug
     (let* ([h0 (if (hash? rdy) rdy (hasheq))]
@@ -707,27 +764,7 @@
            [h5 (hash-set h4 'gateway (count-equivalent-structures h4 'gateway))])
       h5))
   (define tot-aug
-    (let* ([base0 (if (hash? tot) tot (hasheq))]
-           [m1 (if (> (+ extra-oc extra-pf) 0)
-                   (hash-set (hash-set (hash-set base0
-                                                 'orbital-command
-                                                 (+ (ht-int base0 'orbital-command 0) extra-oc))
-                                       'planetary-fortress
-                                       (+ (ht-int base0 'planetary-fortress 0) extra-pf))
-                             'command-center
-                             (max 0 (- (ht-int base0 'command-center 0) extra-oc extra-pf)))
-                   base0)]
-           [m2 (if (> extra-lair 0)
-                   (hash-set (hash-set m1 'lair (+ (ht-int m1 'lair 0) extra-lair))
-                             'hatchery
-                             (max 0 (- (ht-int m1 'hatchery 0) extra-lair)))
-                   m1)]
-           [m3 (if (> extra-hive 0)
-                   (hash-set (hash-set m2 'hive (+ (ht-int m2 'hive 0) extra-hive))
-                             'lair
-                             (max 0 (- (ht-int m2 'lair 0) extra-hive)))
-                   m2)]
-           [h1 (hash-set m3 'hatchery (count-equivalent-structures m3 'hatchery))]
+    (let* ([h1 (hash-set dedup-tot 'hatchery (count-equivalent-structures dedup-tot 'hatchery))]
            [h2 (hash-set h1 'lair (count-equivalent-structures h1 'lair))]
            [h3 (hash-set h2 'spire (count-equivalent-structures h2 'spire))]
            [h4 (hash-set h3 'command-center (count-equivalent-structures h3 'command-center))]
@@ -2721,12 +2758,29 @@
                  (ledger-reserve! ledger req)
                  (unless (eq? slot 'worker)
                    (hash-set! blocked-slots slot #t))
+                 ;; W60-P0-3A: Never let a pending non-cheese Natural Expand (`total-bases == 1`)
+                 ;; be starved by later non-survival disjoint-slot BO tech/gas steps; only allow
+                 ;; supply providers (`supply-depot`/`pylon`/`overlord`) or `orbital-command` past it.
+                 (define hold-nat-expand-escrow?
+                   (and (eq? (bo-step-kind step) 'expand)
+                        (= (bo-eval-world-total-bases w-step) 1) ; physics: 1-base Natural expansion priority
+                        (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+                        (not (memq eff-forced-posture '(defend-worker-rush defend-rush)))
+                        (not contested-base-breach?)))
                  ;; Advance to subsequent step if `parallel?` OR if next step uses a disjoint slot
                  (when (pair? (cdr steps))
-                   (define next-step (cadr steps))
-                   (define next-slot (resolve-producer-slot-for-node ledger (bo-step-target-sym next-step)))
-                   (when (or par? (not (eq? next-slot slot)))
-                     (loop-steps (cdr steps) blocked-slots)))])])]))))
+                   (define next-steps
+                     (if hold-nat-expand-escrow?
+                         (filter (lambda (s)
+                                   (memq (bo-step-target-sym s)
+                                         '(supply-depot pylon overlord orbital-command)))
+                                 (cdr steps))
+                         (cdr steps)))
+                   (when (pair? next-steps)
+                     (define next-step (car next-steps))
+                     (define next-slot (resolve-producer-slot-for-node ledger (bo-step-target-sym next-step)))
+                     (when (or par? (not (eq? next-slot slot)))
+                       (loop-steps next-steps blocked-slots))))])])]))))
 
   (define final-handoff? (macro-engine-state-bo-handoff-active? st))
   (define final-front

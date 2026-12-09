@@ -14,14 +14,14 @@
    [@rax reaper]                                      ; 1:27 Scouting Reaper
    [@rax orbital-command]                             ; 1:28 Orbital Command #1
    [@started:orbital-command expand]                  ; 1:41 Natural Command Center (#2)
-   [20  factory]                                      ; 1:54 Factory
-   [21  barracks-techlab]                             ; 1:58 TechLab on Barracks #1 for ~265s Stim
+   [20  factory              #:when (>= total-bases 2)] ; 1:54 Factory (strictly after Natural CC started)
+   [21  barracks-techlab     #:when (>= total-bases 2)] ; 1:58 TechLab on Barracks #1 for ~265s Stim
    [22  supply-depot #:placement natural-wall]
-   [23  refinery #:total 2]                           ; 2:15 Refinery #2 (@20 workers, after CC #2)
-   [@barracks-techlab stimpack]                       ; 2:22 Stimpack start -> ~265s completion
+   [23  refinery #:total 2   #:when (>= total-bases 2)] ; 2:15 Refinery #2 (@20 workers, after CC #2)
+   [@barracks-techlab stimpack #:when (>= total-bases 2)] ; 2:22 Stimpack start -> ~265s completion
    [@command-center orbital-command #:total 2]
-   [@fac factory-reactor]                             ; 2:38 Reactor on Factory #1
-   [@fac starport]                                    ; 2:42 1-1-1 Starport
+   [@fac factory-reactor     #:when (>= total-bases 2)] ; 2:38 Reactor on Factory #1
+   [@fac starport            #:when (>= total-bases 2)] ; 2:42 1-1-1 Starport
    [@factory-reactor hellion 4]                       ; 3:00 4 Reactor Hellions for map control
    [34  barracks +2]                                  ; Converge to 3-Rax Bio
    [36  barracks-reactor]

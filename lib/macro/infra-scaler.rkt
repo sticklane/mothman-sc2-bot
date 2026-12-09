@@ -34,8 +34,11 @@
                   threat-summary-enemy-prod-bldg-cnt
                   spatial-grid-count
                   fp-grid-for-each-within
+                  fp-grid-ormap-within
                   fp-entry-combat?
+                  fp-entry-air?
                   fp-entry-bldg?
+                  fp-entry-sym
                   fp-entry-val
                   fp-ally-army-val
                   fp-enemy-count
@@ -47,6 +50,8 @@
          "macro-types.rkt"
          "tech-dag.rkt"
          "resource-ledger.rkt"
+         (only-in "bo-executor.rkt"
+                  dedup-in-progress-th-morph-bldgs)
          "worker-and-expand-governor.rkt")
 
 (provide plan-terran-addons!
@@ -907,6 +912,74 @@
   (for/hasheq ([(k v) (in-hash out)]) (values k v)))
 
 (define *antifloat-zero-vis-since-table* (make-weak-hasheq))
+(define *fac-escrow-stall-table* (make-weak-hasheq))
+
+(define INFRA-FAC-SPILLOVER-STALL-FR 134) ; physics: 6.0s (134f @ 22.4fps) Factory stall triggers non-Main spillover pad
+(define INFRA-FAC-ESCROW-STALL-FR    336) ; physics: 15.0s (336f @ 22.4fps) continuous Factory stall breaks T1-core escrow lock
+(define INFRA-FAC-ESCROW-COOLDOWN-FR 336) ; physics: 15.0s (336f @ 22.4fps) cooldown before re-escrowing stalled Factory
+(define INFRA-FAC-ESCROW-MAX-ETA-SEC 18.0) ; governor-param: <= 18.0s mineral/gas ETA required to hold T1-core Factory escrow
+
+;; W60-P0-3B (#5188631): Pick a non-Main landed expansion anchor `(x . y)` for Terran
+;; Factory #2/#3+ spillover so crowded Main bases never deadlock `sav=factory` for 140+ ticks.
+(define (resolve-terran-factory-spillover-xy input fp have-tot stall-frames)
+  (define anc (macro-step-input-anchors-xy input))
+  (define main-xy (and (hash? anc) (hash-ref anc 'main #f)))
+  (define (far-from-main? xy)
+    (and (pair? xy)
+         (real? (car xy))
+         (real? (cdr xy))
+         (or (not (and (pair? main-xy) (real? (car main-xy)) (real? (cdr main-xy))))
+             (>= (+ (sqr (- (exact->inexact (car xy)) (exact->inexact (car main-xy))))
+                    (sqr (- (exact->inexact (cdr xy)) (exact->inexact (cdr main-xy)))))
+                 324.0)))) ; physics: >= 18.0t^2 separates Natural/3rd/4th expansion pad from Main
+  (define th-cands
+    (if (frame-perception? fp)
+        (for/fold ([acc '()]) ([th (in-list (frame-perception-ally-ths fp))])
+          (if (and (hash? th)
+                   (not (eq? (hash-ref th 'flying? #f) #t))
+                   (not (eq? (hash-ref th 'is-flying #f) #t))
+                   (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                   (real? (hash-ref th 'x #f))
+                   (real? (hash-ref th 'y #f)))
+              (let ([pt (cons (exact->inexact (hash-ref th 'x))
+                              (exact->inexact (hash-ref th 'y)))])
+                (if (far-from-main? pt) (cons pt acc) acc))
+              acc))
+        '()))
+  (define anc-cands
+    (if (hash? anc)
+        (filter far-from-main?
+                (filter-map (lambda (k) (hash-ref anc k #f))
+                            '(natural third fourth)))
+        '()))
+  (define all-cands (if (pair? th-cands) (reverse th-cands) anc-cands))
+  (if (pair? all-cands)
+      (let* ([rot (+ (max 0 (- have-tot 1))
+                     (quotient (max 0 stall-frames) INFRA-FAC-SPILLOVER-STALL-FR))]
+             [idx (modulo rot (length all-cands))])
+        (list-ref all-cands idx))
+      #f))
+
+;; Track continuous Terran Factory stall at unchanged `have-tot` -> `(values stall-frames in-cooldown?)`.
+(define (track-terran-fac-stall! tkey have-tot frame)
+  (if (or (not tkey) (< have-tot 1))
+      (values 0 #f)
+      (let ([prev (hash-ref *fac-escrow-stall-table* tkey #f)])
+        (cond
+          [(or (not prev) (not (= (car prev) have-tot)) (< frame (cadr prev)))
+           (hash-set! *fac-escrow-stall-table* tkey (list have-tot frame 0))
+           (values 0 #f)]
+          [(> (caddr prev) frame)
+           (values (- frame (cadr prev)) #t)]
+          [(and (> (caddr prev) 0) (<= (caddr prev) frame))
+           (hash-set! *fac-escrow-stall-table* tkey (list have-tot frame 0))
+           (values 0 #f)]
+          [(>= (- frame (cadr prev)) INFRA-FAC-ESCROW-STALL-FR)
+           (hash-set! *fac-escrow-stall-table* tkey
+                      (list have-tot (cadr prev) (+ frame INFRA-FAC-ESCROW-COOLDOWN-FR)))
+           (values (- frame (cadr prev)) #t)]
+          [else
+           (values (- frame (cadr prev)) #f)]))))
 
 (define ZERG-MIDGAME-TECH-BLDG-SYMS
   '(roach-warren baneling-nest hydralisk-den lurker-den lurker-den-mp infestation-pit spire ultralisk-cavern))
@@ -1251,6 +1324,64 @@
        (rebuild-ledger-reservations! ledger kept-rs-ordered))]
     [else (void)]))
 
+;; W60-P0-3C (#5188705): Cap Zerg static `spore-crawler` ahead of 3rd Hatchery (`<= 1` Spore
+;; per existing base) and never allow `sav=spore-crawler` escrow to preempt 3rd Hatchery when
+;; no active enemy air/cloak raid is threatening Drones at home.
+(define (prune-zerg-pre3rd-spore-panic! ledger fp tot race r-bases t-bases posture we-plan)
+  (when (and (eq? race 'Zerg)
+             (< t-bases 3) ; pro-data: pre-3rd Hatchery Spore discipline window
+             (not (memq posture '(defend-worker-rush cheese-commit))))
+    (define active-air-raid-near-home?
+      (and (frame-perception? fp)
+           (let ([egrid (frame-perception-enemy-all-grid fp)]
+                 [ths (frame-perception-ally-ths fp)])
+             (for/or ([th (in-list ths)]
+                      #:when (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+               (fp-grid-ormap-within
+                egrid
+                (exact->inexact (hash-ref th 'x))
+                (exact->inexact (hash-ref th 'y))
+                28.0 ; physics: 28.0t air/cloak raider threat radius around allied Hatcheries
+                (lambda (e _d2)
+                  (and (fp-entry-combat? e)
+                       (or (fp-entry-air? e)
+                           (memq (fp-entry-sym e)
+                                 '(dark-templar banshee oracle mutalisk liberator liberator-ag
+                                                void-ray phoenix battlecruiser))))))))))
+    (unless active-air-raid-near-home?
+      (define existing-spores (count-equivalent-structures tot 'spore-crawler))
+      (define exp-resv?
+        (ormap (lambda (rv) (eq? (ledger-request-action-kind (ledger-reservation-req rv)) 'expand))
+               (resource-ledger-reservations ledger)))
+      (define want-3rd-hatch?
+        (or exp-resv?
+            (and (worker-expand-plan? we-plan)
+                 (>= (worker-expand-plan-target-bases we-plan) 3))))
+      (define max-new-spores
+        (if exp-resv?
+            0 ; physics: do not drain minerals into static Spores while 3rd Hatchery is actively saving
+            (max 0 (- r-bases existing-spores)))) ; pro-data: <= 1 Spore per existing base before 3rd Hatchery starts
+      (define rev-orders (reverse (resource-ledger-committed-orders ledger)))
+      (define-values (kept-orders kept-spore-cnt)
+        (for/fold ([acc '()] [scnt 0]) ([rq (in-list rev-orders)])
+          (cond
+            [(eq? (ledger-request-id rq) 'spore-crawler)
+             (if (< scnt max-new-spores)
+                 (values (cons rq acc) (+ scnt (ledger-request-count rq)))
+                 (begin
+                   (refund-ledger-pruned-build! ledger rq)
+                   (values acc scnt)))]
+            [else (values (cons rq acc) scnt)])))
+      (set-resource-ledger-committed-orders! ledger kept-orders)
+      (when (or (>= (+ existing-spores kept-spore-cnt) r-bases) want-3rd-hatch?)
+        (define cur-resvs (resource-ledger-reservations ledger))
+        (define kept-rs
+          (filter (lambda (rv)
+                    (not (eq? (ledger-request-id (ledger-reservation-req rv)) 'spore-crawler)))
+                  cur-resvs))
+        (when (< (length kept-rs) (length cur-resvs))
+          (rebuild-ledger-reservations! ledger kept-rs))))))
+
 ;; W49-OPEN-3 Endgame Anti-Float Air-Tech Unlock (`#5186446`):
 ;; In winning-endgame sweep (`elapsed >= 12:00`, `ally-army-sup >= 90`, `0` visible enemies
 ;; for `>= 45s`, enemy is Terran) with 0 air-to-air/flying combat units, unlock 1 `starport` /
@@ -1361,6 +1492,9 @@
     (max (+ (macro-step-input-mineral-harvesters input)
             (macro-step-input-gas-harvesters input))
          (count-equivalent-units units (race-worker-sym race))))
+  (define fp (macro-step-input-perception input))
+  (define dedup-tot
+    (dedup-in-progress-th-morph-bldgs rdy tot fp (macro-step-input-in-progress-etas-sec input)))
   (define r-bases
     (max 1
          (case race
@@ -1370,15 +1504,14 @@
   (define t-bases
     (max r-bases
          (case race
-           [(Zerg)    (count-equivalent-structures tot 'hatchery)]
-           [(Protoss) (count-equivalent-structures tot 'nexus)]
-           [else      (count-equivalent-structures tot 'command-center)])))
+           [(Zerg)    (count-equivalent-structures dedup-tot 'hatchery)]
+           [(Protoss) (count-equivalent-structures dedup-tot 'nexus)]
+           [else      (count-equivalent-structures dedup-tot 'command-center)])))
 
   ;; 1. Multi-Facility Rush Defense Scaling (Law D):
   ;; Under `'defend-rush`, scale primary defensive production (`barracks`/`gateway`) at `>= 150M`
   ;; up to `clamp(believed_enemy_prod - 1, 2, 4)` so 2-base 7-Rax Reaper & 3-Rax Marauder floods
   ;; never overwhelm a lone 1-Gate / 1-Rax defender!
-  (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
   (define sum
     (cond
@@ -1414,6 +1547,8 @@
   (prune-midgame-tech-bloat! ledger input fp owm sum sig rdy tot units
                              race r-bases sec ally-sup ally-val-inf enemy-p50-val-inf
                              posture proxy-gw-discount)
+  ;; 0a2. W60-P0-3C (#5188705): Pre-3rd-Hatchery Zerg SporeCrawler Panic Pruner
+  (prune-zerg-pre3rd-spore-panic! ledger fp tot race r-bases t-bases posture we-plan)
   ;; 0b. W49-OPEN-3 Winning-Endgame Anti-Float Air-Tech Unlock vs Terran
   (run-endgame-antifloat-air-tech-unlock! ledger input bo-front fp owm rdy tot units r-upgs
                                           race enemy-race frame sec ally-sup reserve-air-hunter-supply?)
@@ -2108,24 +2243,45 @@
                               (>= (ht-fl comp-mix 'siege-tank 0.0) 0.14)))))
             2]
            [else 0]))
+       ;; W60-P0-3B (#5187909): In Bio-Tank TvZ/TvP (excluding pure TvT Tank parity and
+       ;; heavy-capital-air Thor surge), cap Factories at <= 2 until >= 5 Barracks and <= 3
+       ;; until >= 7 Barracks so Terran never builds 5 Factories on 4 Barracks!
+       (define terran-bio-tank-fac-cap
+         (if (and (eq? race 'Terran)
+                  (not (eq? enemy-race 'Terran)) ; pro-data: preserve W58-P1-4C TvT multi-Factory Tank parity
+                  (not enemy-cap-air-dominant-inf?)
+                  (not (and (>= r-bases 3)
+                            (or (>= enemy-cap-air-sup-inf 18.0) ; sc2-constant: preserve W57-P0-1 heavy capital-air Thor surge
+                                (>= enemy-cap-ships-inf 3.0))))
+                  (or (>= rax-share 0.25) (>= bio-w 0.20))) ; pro-data: Bio/Bio-Tank Terran, not pure Mech
+             (let ([have-rax-tot (count-equivalent-structures tot 'barracks)])
+               (cond
+                 [(< have-rax-tot 5) 2] ; pro-data: <= 2 Factories until >= 5 Barracks Bio backbone
+                 [(< have-rax-tot 7) 3] ; pro-data: <= 3 Factories until >= 7 Barracks Bio backbone
+                 [else 4])) ; pro-data: <= 4 Factories on >= 7 Barracks Bio-Tank
+             #f))
        (define terran-heavy-gnd-fac-target
-         (max tvt-tank-parity-fac-target
-              (cond
-                [(and (eq? race 'Terran)
-                      (not enemy-cap-air-dominant-inf?)
-                      (>= r-bases 3) ; pro-data: >= 3 bases sustains 3 Factories vs heavy armored/siege ground
-                      (>= workers 44) ; pro-data: >= 44 SCVs on 3 bases funds 3-Factory Siege Tank throughput
-                      (>= rdy-refineries 4) ; physics: >= 4 Refineries sustains 3 Tank Factories + Bio/Starport
-                      (>= enemy-armored-siege-gnd-sup-inf 24.0)) ; sc2-constant: >= 24 supply armored/siege ground demands 3 Factories
-                 3]
-                [(and (eq? race 'Terran)
-                      (not enemy-cap-air-dominant-inf?)
-                      (>= r-bases 2) ; pro-data: >= 2 bases sustains 2 Factories vs armored/siege ground
-                      (>= workers 36) ; pro-data: >= 36 SCVs on 2-3 bases funds 2nd Factory
-                      (>= rdy-refineries 2) ; physics: >= 2 Refineries sustains 2 Tank Factories
-                      (>= enemy-armored-siege-gnd-sup-inf 12.0)) ; sc2-constant: >= 12 supply armored/siege ground demands 2nd Factory
-                 2]
-                [else 0])))
+         (let ([raw-gnd-fac
+                (max tvt-tank-parity-fac-target
+                     (cond
+                       [(and (eq? race 'Terran)
+                             (not enemy-cap-air-dominant-inf?)
+                             (>= r-bases 3) ; pro-data: >= 3 bases sustains 3 Factories vs heavy armored/siege ground
+                             (>= workers 44) ; pro-data: >= 44 SCVs on 3 bases funds 3-Factory Siege Tank throughput
+                             (>= rdy-refineries 4) ; physics: >= 4 Refineries sustains 3 Tank Factories + Bio/Starport
+                             (>= enemy-armored-siege-gnd-sup-inf 24.0)) ; sc2-constant: >= 24 supply armored/siege ground demands 3 Factories
+                        3]
+                       [(and (eq? race 'Terran)
+                             (not enemy-cap-air-dominant-inf?)
+                             (>= r-bases 2) ; pro-data: >= 2 bases sustains 2 Factories vs armored/siege ground
+                             (>= workers 36) ; pro-data: >= 36 SCVs on 2-3 bases funds 2nd Factory
+                             (>= rdy-refineries 2) ; physics: >= 2 Refineries sustains 2 Tank Factories
+                             (>= enemy-armored-siege-gnd-sup-inf 12.0)) ; sc2-constant: >= 12 supply armored/siege ground demands 2nd Factory
+                        2]
+                       [else 0]))])
+           (if terran-bio-tank-fac-cap
+               (min terran-bio-tank-fac-cap raw-gnd-fac)
+               raw-gnd-fac)))
        (define enemy-air-control-sup-inf
          (+ (* 2.0 (+ (en-u-max-inf 'viking-fighter) (en-u-max-inf 'viking))) ; sc2-constant: 2 supply per Viking
             (* 3.0 (+ (en-u-max-inf 'liberator) (en-u-max-inf 'liberator-ag))) ; sc2-constant: 3 supply per Liberator
@@ -2454,7 +2610,9 @@
               '(gateway robotics-facility stargate)]
              [(or terran-mech-air-heavy? terran-heavy-cap-air-infra?) '(starport factory barracks)]
              [(> tvt-air-sp-target 0) '(starport factory barracks)]
-             [(> terran-heavy-gnd-fac-target 0) '(factory starport barracks)]
+             [(and (> terran-heavy-gnd-fac-target 0)
+                   (< (count-equivalent-structures tot 'factory) terran-heavy-gnd-fac-target))
+              '(factory starport barracks)]
              [protoss-tech-heavy?    '(stargate robotics-facility gateway)]
              [else                   families]))
 
@@ -2591,7 +2749,11 @@
                [(eq? f 'starport)
                 2] ; pro-data: cap Terran Starports at 2 outside heavy air-combat / capital-air war
                [(and (eq? f 'factory) (or terran-mech-air-heavy? (> terran-heavy-gnd-fac-target 0) (> terran-cap-air-fac-target 0) (>= comp-f-share 0.30)))
-                (min 4 (add1 r-bases))] ; pro-data: up to 3..4 Factories for Thor/Tank production
+                (let ([raw-fm (min 4 (add1 r-bases))]) ; pro-data: up to 3..4 Factories for Thor/Tank production
+                  (if terran-bio-tank-fac-cap (min terran-bio-tank-fac-cap raw-fm) raw-fm))]
+               [(eq? f 'factory)
+                (let ([raw-fm (min 3 (max 2 r-bases))]) ; physics: cap Factory at <= 3 outside heavy Mech/Tank/Air
+                  (if terran-bio-tank-fac-cap (min terran-bio-tank-fac-cap raw-fm) raw-fm))]
                [(and (eq? f 'stargate) (or protoss-tech-heavy? (>= comp-f-share 0.35)))
                 (min 5 (add1 r-bases))] ; pro-data: up to 4 Stargates on 3b, 5 on 4+b vs capital air
                [(and (>= r-bases 4)
@@ -2643,17 +2805,27 @@
                              2]
                             [else 0]))]
                     [(factory)
-                     (max terran-heavy-gnd-fac-target
-                          terran-cap-air-fac-target
-                          (cond
-                            [(and terran-mech-air-heavy? (>= comp-f-share 0.28) (>= r-bases 4) (>= workers 48)) 3] ; pro-data: 3 Factories on 4+b
-                            [(and terran-mech-air-heavy? (>= comp-f-share 0.42) (>= r-bases 3) (>= workers 46)) 3] ; pro-data: 3 Factories heavy Thor/Mech
-                            [(and (or terran-mech-air-heavy? (>= comp-f-share 0.22))
-                                  (>= comp-f-share 0.16)
-                                  (>= r-bases 3)
-                                  (>= workers 42)) ; pro-data: >= 42w on 3+ bases unlocks 2nd Factory for Thor/Tank
-                             2]
-                            [else 0]))]
+                     (let ([raw-fac-floor
+                            (max terran-heavy-gnd-fac-target
+                                 terran-cap-air-fac-target
+                                 (cond
+                                   [(and terran-mech-air-heavy? (>= comp-f-share 0.28) (>= r-bases 4) (>= workers 48)) 3] ; pro-data: 3 Factories on 4+b
+                                   [(and terran-mech-air-heavy? (>= comp-f-share 0.42) (>= r-bases 3) (>= workers 46)) 3] ; pro-data: 3 Factories heavy Thor/Mech
+                                   [(and (>= comp-f-share 0.18) ; pro-data: >= 18% Tank/Factory share on 4+b Bio-Tank with >= 5 Rax unlocks 3rd Factory
+                                         (>= r-bases 4)
+                                         (>= workers 52) ; pro-data: >= 52 SCVs on 4+ bases sustains 3 Tank Factories + Bio/Starport
+                                         (>= rdy-refineries 5)
+                                         (>= (count-equivalent-structures tot 'barracks) 5))
+                                    3]
+                                   [(and (or terran-mech-air-heavy? (>= comp-f-share 0.18)) ; pro-data: >= 18% Tank/Factory share unlocks 2nd Factory on 3+b
+                                         (>= comp-f-share 0.16)
+                                         (>= r-bases 3)
+                                         (>= workers 42)) ; pro-data: >= 42w on 3+ bases unlocks 2nd Factory for Thor/Tank
+                                    2]
+                                   [else 0]))])
+                       (if terran-bio-tank-fac-cap
+                           (min terran-bio-tank-fac-cap raw-fac-floor)
+                           raw-fac-floor))]
                     [(stargate)
                      (max protoss-cap-sg-target
                           (cond
@@ -2778,6 +2950,18 @@
                             (and (>= avail-m 300.0) (>= avail-g 300.0)))))) ; physics: >= 300M/300G funds concurrent Stargate #2-#3 vs BC/capital air
              (when (or (and gas-liquidity-ok? min-liquidity-ok?)
                        want-cap-sp2-early?)
+               (define-values (fac-stall-fr fac-escrow-cooldown?)
+                 (if (eq? f 'factory)
+                     (track-terran-fac-stall!
+                      (or owm bo-front (and (hash? (macro-step-input-anchors-xy input))
+                                            (macro-step-input-anchors-xy input)))
+                      have-tot frame)
+                     (values 0 #f)))
+               (define fac-spillover-xy
+                 (and (eq? f 'factory)
+                      (or (and (>= r-bases 3) (>= have-tot 2)) ; physics: spill Factory #3+ out of crowded Main onto Natural/3rd
+                          (>= fac-stall-fr INFRA-FAC-SPILLOVER-STALL-FR))
+                      (resolve-terran-factory-spillover-xy input fp have-tot fac-stall-fr)))
                (define tier (if (or want-cap-sp2-early? (and (> gw-proxy-disc 0) (< have-tot 2))) 'T1-core 'T2-macro))
                (define freq
                  (ledger-request f
@@ -2790,7 +2974,8 @@
                                  'worker
                                  0.0
                                  1
-                                 (and (> gw-proxy-disc 0) home-gw-hint-xy)
+                                 (or (and (> gw-proxy-disc 0) home-gw-hint-xy)
+                                     fac-spillover-xy)
                                  'facility-throughput-scale))
                (unless (ledger-try-commit! ledger freq)
                  ;; Law D: Reserve missing backbone `gateway`/`barracks` at `'T1-core` (`<= 15s`)
@@ -2809,6 +2994,20 @@
                                            (exact->inexact (resource-ledger-avail-min ledger))))
                                (max 4.0 r-m))
                             INFRA-BACKBONE-RESERVE-SEC)))
+                 (define fac-escrow-ok?
+                   (and (not fac-escrow-cooldown?)
+                        (not (refusal-active? (resource-ledger-physical-refusals ledger) 'factory frame))
+                        (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
+                                           (exact->inexact (resource-ledger-avail-min ledger))))
+                               (max 4.0 r-m))
+                            INFRA-FAC-ESCROW-MAX-ETA-SEC)
+                        (or (= gas-cost 0)
+                            (>= (resource-ledger-avail-gas ledger) gas-cost)
+                            (and (> (resource-ledger-g-rate-sec ledger) 0.5) ; physics: > 0.5 G/s confirms active gas mining
+                                 (<= (/ (max 0.0 (- (exact->inexact gas-cost)
+                                                    (exact->inexact (resource-ledger-avail-gas ledger))))
+                                        (resource-ledger-g-rate-sec ledger))
+                                     INFRA-FAC-ESCROW-MAX-ETA-SEC)))))
                  (define want-cap-sp2-res?
                    (and (= pend 0)
                         (or (and (eq? f 'starport)
@@ -2819,6 +3018,7 @@
                                      (and (> tvt-air-sp-target 0)
                                           (< have-tot tvt-air-sp-target))))
                             (and (eq? f 'factory)
+                                 fac-escrow-ok?
                                  (<= (length (resource-ledger-reservations ledger)) 2)
                                  (> terran-heavy-gnd-fac-target 0)
                                  (< have-tot terran-heavy-gnd-fac-target))

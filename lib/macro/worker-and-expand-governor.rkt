@@ -36,6 +36,7 @@
                   BO-HOME-THREAT-VAL-34
                   fp-home-threat-values
                   fp-inner-home-threat-values
+                  dedup-in-progress-th-morph-bldgs
                   verified-proxy-or-missing-prod?
                   verified-enemy-stopped-expanding?))
 
@@ -786,6 +787,8 @@
   (define gw (max 0 (macro-step-input-gas-harvesters input)))
   (define workers (effective-worker-count-with-th-orders input))
 
+  (define dedup-tot
+    (dedup-in-progress-th-morph-bldgs rdy tot fp (macro-step-input-in-progress-etas-sec input)))
   (define r-bases
     (case race
       [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
@@ -793,9 +796,9 @@
       [else      (count-equivalent-structures rdy 'command-center)]))
   (define t-bases
     (case race
-      [(Zerg)    (count-equivalent-structures tot 'hatchery)]
-      [(Protoss) (count-equivalent-structures tot 'nexus)]
-      [else      (count-equivalent-structures tot 'command-center)]))
+      [(Zerg)    (count-equivalent-structures dedup-tot 'hatchery)]
+      [(Protoss) (count-equivalent-structures dedup-tot 'nexus)]
+      [else      (count-equivalent-structures dedup-tot 'command-center)]))
   (define pend-bases (max 0 (- t-bases r-bases)))
 
   (define geyser-sym (race-geyser-sym race))
@@ -1939,10 +1942,30 @@
          (or (< home-val-18 BO-HOME-THREAT-VAL-34)
              (>= ally-army-sup 18.0) ; physics: >= 18 standing 1-base defender supply breaks cliff-Reaper lock
              (>= ally-army-sup (* 1.25 (max 1.0 imm-enemy-sup)))))) ; physics: >= 1.25x defender overmatch breaks 1-base harass lock
-  (define target-bases
+  ;; W60-P0-3C (#5188432): Clamp post-collapse `B*` (`<= live-bases + 1`, and `<= live-bases` once
+  ;; >= 3 live bases already cover >= 48 worker slots) whenever `workers < 32` under active home
+  ;; deficit, while preserving `W59-P1-4B` (`mined-out-emergency-expand?`) when < 12 patches remain.
+  (define active-home-deficit-bstar?
+    (or (memq posture '(defend-rush defend-worker-rush))
+        under-attack?
+        active-base-perim-rush-threat?
+        (and (>= sec 360.0) ; pro-data: >= 6:00 mid/late-game collapse check
+             (>= s-safe 12.0) ; physics: >= 12.0 reachable enemy army supply
+             (< ally-army-sup (* 0.85 s-safe))))) ; governor-param: < 0.85x home defense parity
+  (define post-collapse-bstar-clamp?
+    (and (< workers (* 2 SC2-IDEAL-WORKERS-PER-MINERAL-LINE)) ; physics: < 32 workers = < 2 saturated mineral lines
+         active-home-deficit-bstar?
+         (not mined-out-emergency-expand?)))
+  (define target-bases-pre-collapse
     (min max-bases-cap
          (max desired-bases-raw
               (if (or unbreached-early-nat-due? vc-terran-post-bailout-nat-due? one-base-stabilized-nat-due? cheese-nat-pivot-due?) 2 1)))) ; pro-data: unlock Natural B*>=2 on unbreached 105..118s schedule, post-bailout Terran, 1-base stabilization, or 200s cheese pivot
+  (define target-bases
+    (if post-collapse-bstar-clamp?
+        (let ([live-b (max 1 live-mining-bases)])
+          (min target-bases-pre-collapse
+               (if (>= live-b 3) live-b (add1 live-b)))) ; physics: 3+ live bases (>= 48 slots) needs 0 extra THs at < 32 workers under deficit
+        target-bases-pre-collapse))
 
   (define max-pend-exp
     (if (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN) 2 1))
@@ -2010,6 +2033,7 @@
   (define expand-safe?
     (or mined-out-expand-safe?
         (and (not blind-air-cloak-3rd-hold?)
+             (not (and post-collapse-bstar-clamp? (>= t-bases 3))) ; physics: never expand to 4th+ base with < 32 workers under active deficit
              (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
                  (and (eq? posture 'defend-rush)
                       (or high-bank-expand-override?
@@ -2704,7 +2728,10 @@
         (and (or catchup-3rd-urgent?
                  unbreached-terran-3rd-cc-ok?
                  (and unbreached-zerg-3rd-hatch-ok? (not zerg-idle-evo-lvl1-yield?)))
-             (or (>= (macro-step-input-minerals input) (if (eq? race 'Zerg) 100 150)) ; physics: >= 100M (Z) / 150M (P/T) pre-topoff bank holds 3rd TH escrow
+             (or (and unbreached-zerg-3rd-hatch-ok?
+                      (or (>= (macro-step-input-minerals input) 50) ; physics: >= 50M pre-topoff holds Zerg 3rd Hatchery escrow ahead of Spore panic
+                          (>= (resource-ledger-avail-min ledger) 25))) ; physics: >= 25M post-topoff retains Zerg 3rd Hatchery escrow
+                 (>= (macro-step-input-minerals input) (if (eq? race 'Zerg) 100 150)) ; physics: >= 100M (Z) / 150M (P/T) pre-topoff bank holds 3rd TH escrow
                  (>= (resource-ledger-avail-min ledger) (if (eq? race 'Zerg) 75 100))))) ; physics: >= 75M (Z) / 100M (P/T) post-topoff bank retains 3rd TH escrow
       (define exp-tier
         (if (or catchup-nat-urgent? catchup-mid-escrow?) 'T0-survival 'T1-core))

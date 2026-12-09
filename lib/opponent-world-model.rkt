@@ -1354,7 +1354,7 @@
         0.0)) ; physics: zero elapsed time
   (define dest-decay-mult
     (if (> dest-dt-sec 0.0) ; physics: exponential decay over elapsed time
-        (exp (- (/ dest-dt-sec 75.0))) ; physics: 75.0s rolling combat-loss decay time constant
+        (exp (- (/ dest-dt-sec 45.0))) ; physics: 45.0s rebuild-adjusted combat-loss decay time constant
         1.0)) ; physics: identity decay at dt=0
   (define cur-rec-dest-min
     (* dest-decay-mult (exact->inexact (hash-ref ring-st 'recent-destroyed-min 0.0)))) ; physics: decayed mineral losses
@@ -3131,7 +3131,7 @@
                    (>= (- frame (tracked-enemy-bldg-ready-frame m-th)) 672)))) ; physics: >= 30s post-completion mature base
         (if (and (>= frame OWM-BASE-WORKER-SCOUT-MIN-FRAME)
                  mature-base?
-                 (ally-or-scan-sees-point? bx by 144.0)) ; physics: 12.0t direct sight/scan over mineral line
+                 (ally-or-scan-sees-point? bx by 64.0)) ; physics: 8.0t direct sight/scan inside mineral line
             (let ([local-w
                    (for/sum ([wpt (in-list vis-enemy-worker-pts)]
                              #:when (<= (dist2 (car wpt) (cdr wpt) bx by) 256.0)) ; physics: 16.0t mineral-line radius
@@ -3582,15 +3582,27 @@
       [(and (< confirmed-bases 4) (>= happy-bases 4)) fourth-pad]
       [else #f]))
 
+  ;; L86C Track A: Count stale/unscouted outer expansion pads on the opponent half of the map.
+  (define stale-ring-pads-now
+    (let ([own-ref-pts (list (cons base-x base-y) (cons nat-x nat-y))])
+      (for/sum ([rp (in-list cur-ring-pads)])
+        (if (and (vector? rp)
+                 (>= (vector-length rp) 6)
+                 (not (pad-near-own-base? (vector-ref rp 0) (vector-ref rp 1) own-ref-pts))
+                 (pad-is-stale? rp frame 1344))
+            1 0))))
   (define overdue-pad-confirmed-empty?
     (and next-overdue-pad
          (eq? (pad-belief-entry-state next-overdue-pad) 'confirmed-empty)
          (<= (- frame (pad-belief-entry-last-cleared-frame next-overdue-pad)) 1680))) ; physics: cleared within 75s
   (define overdue-pad-clear-verified?
     (and overdue-pad-confirmed-empty?
+         (or (< frame OWM-NEG-SCOUT-THIRD-MIN-FRAME) ; pro-data: < 7:00 empty overdue pad verifies stopped-expanding
+             (< stale-ring-pads-now 2)) ; physics: >= 7:00 with >= 2 unscouted outer pads, one empty pad does not rule out alt 3rd/4th
          (hash-ref pad-clear-verified-ht (pad-belief-entry-label next-overdue-pad) #f)))
-  ;; W55-P1-5: Direct negative-scout pad clearance at enemy Natural (>= 4:30 / 6048f)
-  ;; and enemy 3rd (>= 7:00 / 9408f), refreshed within 90s (2016f at 22.4 fps).
+  ;; W55-P1-5 + W60-P0-1C: Direct negative-scout pad clearance at enemy Natural (>= 4:30 / 6048f)
+  ;; and enemy 3rd (>= 7:00 / 9408f), refreshed within 90s (2016f at 22.4 fps). Past 7:00, do NOT
+  ;; hard-cap bases/workers from one empty pad while >= 2 outer expansion pads remain unscouted.
   (define (pad-neg-scout-cleared-fresh? pd min-frame)
     (and pd
          (>= frame min-frame)
@@ -3601,9 +3613,12 @@
          (hash-ref pad-clear-verified-ht (pad-belief-entry-label pd) #f)))
   (define nat-neg-scout-empty?
     (and (<= confirmed-bases 1)
+         (or (< frame OWM-NEG-SCOUT-THIRD-MIN-FRAME) ; pro-data: < 7:00 empty Natural always anchors 1-base
+             (< stale-ring-pads-now 2)) ; physics: >= 7:00 require < 2 unscouted outer pads before 1-base cap
          (pad-neg-scout-cleared-fresh? nat-pad OWM-NEG-SCOUT-NAT-MIN-FRAME)))
   (define third-neg-scout-empty?
     (and (<= confirmed-bases 2)
+         (< stale-ring-pads-now 2) ; physics: >= 2 unscouted outer pads may hold alternate 3rd/4th base
          (pad-neg-scout-cleared-fresh? third-pad OWM-NEG-SCOUT-THIRD-MIN-FRAME)))
   (define neg-scout-base-cap
     (cond
@@ -3614,14 +3629,6 @@
   ;; L86C Track A: Past 6:00 (`8064f`), do NOT let main/nat production density (`>= 3 * confirmed-bases`)
   ;; freeze `eff-bases` when `>= 3` outer ring pads are stale/unscouted! Keep `stopped-expanding?`
   ;; active `< 6:00` OR when `overdue-pad-clear-verified?` is genuinely true.
-  (define stale-ring-pads-now
-    (let ([own-ref-pts (list (cons base-x base-y) (cons nat-x nat-y))])
-      (for/sum ([rp (in-list cur-ring-pads)])
-        (if (and (vector? rp)
-                 (>= (vector-length rp) 6)
-                 (not (pad-near-own-base? (vector-ref rp 0) (vector-ref rp 1) own-ref-pts))
-                 (pad-is-stale? rp frame 1344))
-            1 0))))
   (define prod-surge-blocks-expand?
     (and (>= prod-bldg-cnt (* 3 confirmed-bases))
          (not unscouted-1base-clamp-forbidden-past-4m?)
@@ -4370,11 +4377,19 @@
     (if stopped-expanding?
         confirmed-bases
         (max eff-bases happy-bases)))
+  ;; W60-P0-1B: Smooth post-7:00 (420s..660s) saturation ramp for >= 3-base mid/late armies
+  ;; so analytic ceilings scale cleanly to real 5,000..8,000+ 3..5-base standing armies.
+  (define midlate-sat-ramp
+    (if (and (>= eff-prod-bases 3) (> f-sec 420.0))
+        (min 1.0 (/ (- f-sec 420.0) 240.0)) ; physics: smooth 7:00..11:00 worker-saturation shift into army
+        0.0))
   (define prod-window-max-sec
     (cond
       [(<= eff-prod-bases 1) 125.0] ; pro-data: 1-base standing-army saturation horizon
       [(= eff-prod-bases 2)  145.0] ; pro-data: 2-base standing-army saturation horizon
-      [else                  175.0])) ; pro-data: 3+ base standing-army saturation horizon
+      [else
+       (+ 175.0 (* midlate-sat-ramp
+                   (+ 45.0 (* 15.0 (min 3.0 (exact->inexact (- eff-prod-bases 3)))))))])) ; pro-data: 3..6+ base mid/late standing-army horizon
   (define eff-prod-window-sec
     (if (<= t-combat 110.0) ; pro-data: 110s quadratic production ramp horizon
         (* 0.5 (/ (* t-combat t-combat) 110.0)) ; physics: quadratic ramp integral
@@ -4387,15 +4402,19 @@
        (if stopped-expanding-strong? 15.0 13.0)] ; pro-data: 2-base net army spend rate/sec
       [else
        (define rate-b-cap (if hyper-macro-scouted? 7.5 3.5)) ; pro-data: up to 10b hyper-macro army spend scaling
+       (define extra-b-rate (+ 7.5 (* 3.5 midlate-sat-ramp))) ; pro-data: post-7:00 saturated per-base army rate
        (* (if stopped-expanding-strong? 1.12 1.0) ; pro-data: stopped-expanding rate multiplier
-          (+ 13.0 (* 7.5 (min rate-b-cap (exact->inexact (- eff-prod-bases 2))))))])) ; physics: 3+ base net army spend rate/sec
-  ;; When enemy main/production is scouted (non-Zerg) and no unscouted bases are ambiguous,
-  ;; also bound rate by corroborated observed production infrastructure headroom.
+          (+ 13.0
+             (* 4.5 midlate-sat-ramp) ; pro-data: base-1+2 worker-saturation army surplus
+             (* extra-b-rate (min rate-b-cap (exact->inexact (- eff-prod-bases 2))))))])) ; physics: 3+ base net army spend rate/sec
+  ;; When enemy main/production is scouted early (non-Zerg, < 7:00 or <= 2 bases) and no unscouted
+  ;; bases are ambiguous, also bound rate by corroborated observed production infrastructure headroom.
   (define corroborated-prod-rate-cap
     (if (and scouted-enemy-main?
              (> prod-bldg-cnt 0) ; physics: observed >= 1 production structure
              (not (eq? erace 'Zerg))
-             (not unscouted-expansion-ambiguity?))
+             (not unscouted-expansion-ambiguity?)
+             (or (< frame 9408) (<= eff-prod-bases 2))) ; pro-data: < 7:00 or <= 2b main-concentrated production
         (min econ-funded-army-rate-cap
              (+ 5.5 (* 3.2 (exact->inexact prod-bldg-cnt)))) ; physics: observed production building throughput ceiling
         econ-funded-army-rate-cap))
@@ -4403,8 +4422,11 @@
     (min corroborated-prod-rate-cap
          (max (* 4.5 (exact->inexact prod-bldg-cnt)) ; physics: per-building production throughput
               (* (if stopped-expanding-strong? 1.15 1.0) ; pro-data: all-in production focus
-                 (+ 9.5 (* 5.5 (min (if hyper-macro-scouted? 7.5 3.5) ; pro-data: up to 10b hyper-macro rate cap
-                                    (exact->inexact (max 0 (- eff-prod-bases 1)))))))))) ; physics: per-base army rate
+                 (+ 9.5
+                    (* 3.0 midlate-sat-ramp) ; pro-data: post-7:00 saturated baseline army rate
+                    (* (+ 5.5 (* 3.0 midlate-sat-ramp)) ; pro-data: post-7:00 saturated per-base army rate
+                       (min (if hyper-macro-scouted? 7.5 3.5) ; pro-data: up to 10b hyper-macro rate cap
+                            (exact->inexact (max 0 (- eff-prod-bases 1)))))))))) ; physics: per-base army rate
   (define prod-window-cap-val
     (exact-round (* prod-rate-per-sec eff-prod-window-sec)))
   (define unseen-prod-headroom-val
@@ -4442,13 +4464,6 @@
          (>= t1-rush-max-branch OWM-EARLY-T1-RUSH-MIN-UNITS)
          (not any-higher-tech-seen?)
          (>= (* 5 t1-rush-max-branch) (* 4 (max 1 known-combat-unit-cnt))))) ; pro-data: >= 80% single-branch T1 rush share
-  (define post-fight-decay-mult
-    (if (<= recent-destroyed-val 300) ; governor-param: <= 300 skirmish deadzone preserves peaceful hidden-tech belief
-        1.0
-        (let ([wipe-frac
-               (min 1.0 (/ (- (exact->inexact recent-destroyed-val) 300.0)
-                           (max 900.0 (* 0.55 (exact->inexact prod-window-cap-val)))))]) ; governor-param: kill volume vs rolling army window
-          (max 0.20 (- 1.0 (* 0.80 wipe-frac)))))) ; governor-param: smooth 1.0 -> 0.20 post-fight unseen decay
   (define t1-rush-unseen-cap-w
     (min 400 (exact-round (* 0.25 (exact->inexact known-army-val))))) ; pro-data: <= 1 T1 rush wave unseen weighted margin
   (define raw-unseen-army-val0
@@ -4574,10 +4589,19 @@
     (for/or ([g (in-list dedup-geyser-vecs)])
       (> (vector-ref g 4) 0))) ; physics: positive vespene_contents observed on >= 1 geyser
 
+  ;; W60-P0-1A: Total standing-army wipe guard (<= 200 known army remaining after >= 2400 recent
+  ;; combat losses) prevents instant phantom refill immediately post-wipe without affecting skirmishes.
+  (define army-wipe-confirmed?
+    (and (<= known-army-val 200) ; physics: <= 200 known enemy army remaining (complete standing army wipe)
+         (>= recent-destroyed-val 2400))) ; pro-data: >= 2400 weighted recent combat losses confirms major army wipe
+  (define army-wipe-unseen-scale
+    (if army-wipe-confirmed?
+        (max 0.15 (min 1.0 (/ 450.0 (max 450.0 (exact->inexact recent-destroyed-val))))) ; physics: smooth 1.0 -> 0.15 post-wipe unseen decay
+        1.0))
   (define unseen-army-val
-    (exact-round (* unseen-decay-mult post-fight-decay-mult (exact->inexact raw-unseen-army-val))))
+    (exact-round (* unseen-decay-mult army-wipe-unseen-scale (exact->inexact raw-unseen-army-val))))
   (define eff-prod-implied-army-val
-    (let ([raw-pi (exact-round (* unseen-decay-mult post-fight-decay-mult (exact->inexact prod-implied-army-val)))])
+    (let ([raw-pi (exact-round (* unseen-decay-mult army-wipe-unseen-scale (exact->inexact prod-implied-army-val)))])
       (if early-t1-single-branch-rush?
           (min raw-pi (+ known-army-val t1-rush-unseen-cap-w))
           raw-pi)))
@@ -4920,8 +4944,14 @@
     (max 0 (- total-bel-bases-w scouted-zero-w-bases scouted-pos-w-bases)))
   (define post-wipe-worker-ceiling
     (cond
-      [(>= scouted-zero-w-bases 1)
-       (let* ([obs-live-w (max vis-workers-now scouted-pos-w-sum)]
+      [(and (>= scouted-zero-w-bases 1)
+            (or wipe-confirmed?
+                (>= recent-180s-workers-killed 8) ; pro-data: require >= 8 recent worker kills before single empty base caps workers
+                (= (+ unscouted-worker-bases scouted-pos-w-bases) 0))) ; physics: all known bases directly observed empty
+       (let* ([obs-live-w
+               (if wipe-confirmed?
+                   (max vis-workers-now scouted-pos-w-sum)
+                   (max vis-workers-now scouted-pos-w-sum (* 18 scouted-pos-w-bases)))] ; physics: active non-empty bases remain saturated when unwiped
               [empty-rebuild-trickle
                (if wipe-confirmed?
                    0
@@ -4975,10 +5005,14 @@
         (owm-state-prediction-upgrades owm-net-pred)
         (owm-state-prediction-clade-shares owm-net-pred))]
       [else owm-net-pred]))
+  ;; W60-P0-1C: Keep post-wipe decay intact, avoid downward-only neural bias under neg-scout-worker-ceiling,
+  ;; and reconcile late-discovered midgame (>= 6:00, >= 2b) worker estimates smoothly with neural prediction.
   (define final-est-workers
     (cond
       [(and post-wipe-worker-ceiling (< post-wipe-worker-ceiling est-workers))
-       (max vis-workers-now (min est-workers eff-worker-ceiling))]
+       (if wipe-confirmed?
+           (max vis-workers-now (min est-workers eff-worker-ceiling))
+           (max vis-workers-now seen-workers-pre (min est-workers eff-worker-ceiling)))]
       [neg-scout-worker-ceiling
        (let* ([capped-w (min est-workers neg-scout-worker-ceiling)]
               [blended-w
@@ -4988,16 +5022,30 @@
                      (exact-round (+ (* (- 1.0 (* 0.50 net-blend)) (exact->inexact capped-w)) ; governor-param: smooth post-neural worker anchor blend
                                      (* (* 0.50 net-blend) nw))))
                    capped-w)])
-         (max seen-workers-pre (min capped-w blended-w)))]
+         (max seen-workers-pre (min neg-scout-worker-ceiling blended-w)))]
+      [(and (> net-blend 0.0)
+            (owm-state-prediction? final-owm-net-pred)
+            (>= frame 8064) ; pro-data: >= 6:00 mid/late macro worker reconciliation
+            (>= final-estimated-enemy-bases 2)
+            (not hyper-macro-scouted?)
+            (< recent-180s-workers-killed 6)) ; pro-data: preserve crisp worker-harass drops when >= 6 killed recently
+       (let* ([race-w-cap (case erace [(Zerg) 70.0] [(Protoss) 68.0] [else 64.0])] ; pro-data: standard macro worker ceiling by race
+              [nw (min race-w-cap (owm-state-prediction-workers final-owm-net-pred))]
+              [blended-w (exact-round (+ (* (- 1.0 (* 0.50 net-blend)) (exact->inexact est-workers)) ; governor-param: smooth mid/late worker reconciliation
+                                         (* (* 0.50 net-blend) nw)))])
+         (max est-workers blended-w))]
       [else est-workers]))
   (define worker-rate-scale
-    (if (and (or neg-scout-base-cap post-wipe-worker-ceiling)
-             (> est-workers 0)
-             (< final-est-workers est-workers))
-        (/ (exact->inexact final-est-workers) (exact->inexact est-workers))
-        1.0))
+    (cond
+      [(and (or neg-scout-base-cap post-wipe-worker-ceiling)
+            (> est-workers 0)
+            (< final-est-workers est-workers))
+       (/ (exact->inexact final-est-workers) (exact->inexact est-workers))]
+      [(and (> est-workers 0) (> final-est-workers est-workers))
+       (min 1.75 (/ (exact->inexact final-est-workers) (exact->inexact est-workers)))] ; physics: scale mineral rate with reconciled mid/late workers
+      [else 1.0]))
   (define final-est-min-rate
-    (if (< worker-rate-scale 1.0)
+    (if (not (= worker-rate-scale 1.0))
         (exact-round (* (exact->inexact est-min-rate) worker-rate-scale)) ; physics: mineral-rate scales linearly with anchored living workers
         est-min-rate))
   (define final-est-gas-rate
@@ -5006,23 +5054,31 @@
         est-gas-rate))
   (hash-set! ring-st 'estimated-enemy-bases final-estimated-enemy-bases)
   (hash-set! ring-st 'estimated-enemy-gases final-estimated-enemy-gases)
-  ;; W58-P1-5A: Full post-fight combat-loss deduction + conservation/production headroom cap
-  ;; on neural unseen residual (eliminates post-fight phantom spikes & T1 rush over-inference).
+  ;; W60-P0-1A: Single 45s rebuild-adjusted combat-loss deduction on the neural residual;
+  ;; restrict production-window headroom clamping strictly to early T1 single-branch rushes
+  ;; (< 8:00) or confirmed total wipes so mid/late 3..6-base armies are never crushed.
   (define fresh-wipe-deduct-val
-    (max 0.0 (- (exact->inexact recent-destroyed-val) 100.0))) ; governor-param: > 100 verified combat loss deduction
+    (max 0.0 (- (exact->inexact recent-destroyed-val) 150.0))) ; governor-param: > 150 single combat-loss deduction (45s decay)
+  (define clamp-net-by-prod-window?
+    (or (< frame 9408) ; pro-data: < 7:00 (9408f) prod-window headroom prevents early-mid neural over-inference; unclamped >= 7:00 mid/late 2..6b
+        (< final-estimated-enemy-bases 2) ; physics: 0..1-base or wiped opponent cannot exceed production-window headroom
+        early-t1-single-branch-rush?
+        wipe-confirmed?
+        army-wipe-confirmed?))
   (define net-unseen-headroom-w
-    (let* ([phys-hr (max (exact->inexact unseen-army-val)
-                         (* (if (> recent-destroyed-val 300) 1.0 1.25) ; governor-param: 1.25x peaceful hidden-tech margin, 1.0x post-fight
-                            (exact->inexact (min unseen-prod-headroom-val sup-headroom-val))))]
+    (let* ([base-hr
+            (if clamp-net-by-prod-window?
+                (max (exact->inexact unseen-army-val)
+                     (exact->inexact (min unseen-prod-headroom-val sup-headroom-val)))
+                (exact->inexact sup-headroom-val))]
            [rush-hr (if early-t1-single-branch-rush?
-                        (min phys-hr (exact->inexact t1-rush-unseen-cap-w))
-                        phys-hr)])
-      (* unseen-decay-mult lost-exp-scale post-fight-decay-mult rush-hr)))
+                        (min base-hr (exact->inexact t1-rush-unseen-cap-w))
+                        base-hr)])
+      (* unseen-decay-mult lost-exp-scale army-wipe-unseen-scale rush-hr)))
   (define net-unseen-w
     (min net-unseen-headroom-w
          (max 0.0 (* unseen-decay-mult
                      lost-exp-scale
-                     post-fight-decay-mult
                      (- (owm-state-prediction-army-val-p50 final-owm-net-pred)
                         (exact->inexact known-army-val)
                         fresh-wipe-deduct-val)))))
@@ -5162,9 +5218,9 @@
      tot-destroyed-gas
      known-army-sup
      known-army-val
-     (let ([um (exact-round (* unseen-decay-mult post-fight-decay-mult (exact->inexact unaccounted-min)))])
+     (let ([um (exact-round (* unseen-decay-mult (exact->inexact unaccounted-min)))])
        (if early-t1-single-branch-rush? (min um t1-rush-unseen-cap-w) um))
-     (exact-round (* unseen-decay-mult post-fight-decay-mult (exact->inexact unaccounted-gas)))
+     (exact-round (* unseen-decay-mult (exact->inexact unaccounted-gas)))
      believed-total-army-sup
      believed-total-army-val
      imminent-reachable-sup
@@ -5345,25 +5401,26 @@
     (let ([u0 (min cons-unseen-unweighted prod-window-cap-unweighted sup-headroom-unweighted)])
       (if early-t1-single-branch-rush? (min u0 t1-rush-unseen-cap-unw) u0)))
   (define unseen-army-unweighted
-    (exact-round (* unseen-decay-mult post-fight-decay-mult (exact->inexact raw-unseen-army-unw))))
+    (exact-round (* unseen-decay-mult (exact->inexact raw-unseen-army-unw))))
   (define analytic-army-val-unweighted
     (min analytic-total-army-val
          (+ known-army-unweighted unseen-army-unweighted)))
   (define fresh-wipe-deduct-unw
-    (max 0.0 (- (exact->inexact recent-destroyed-unweighted) 100.0))) ; governor-param: > 100 unweighted combat kill deduction
+    (max 0.0 (- (exact->inexact recent-destroyed-unweighted) 150.0))) ; governor-param: > 150 single unweighted combat-loss deduction (45s decay)
   (define net-unseen-headroom-unw
-    (let* ([phys-hr (max (exact->inexact unseen-army-unweighted)
-                         (* (if (> recent-destroyed-unweighted 250) 1.0 1.20) ; governor-param: 1.20x peaceful hidden-tech margin, 1.0x post-fight
-                            (exact->inexact (min prod-window-cap-unweighted sup-headroom-unweighted))))]
+    (let* ([base-hr
+            (if clamp-net-by-prod-window?
+                (max (exact->inexact unseen-army-unweighted)
+                     (exact->inexact (min prod-window-cap-unweighted sup-headroom-unweighted)))
+                (exact->inexact sup-headroom-unweighted))]
            [rush-hr (if early-t1-single-branch-rush?
-                        (min phys-hr (exact->inexact t1-rush-unseen-cap-unw))
-                        phys-hr)])
-      (* unseen-decay-mult lost-exp-scale post-fight-decay-mult rush-hr)))
+                        (min base-hr (exact->inexact t1-rush-unseen-cap-unw))
+                        base-hr)])
+      (* unseen-decay-mult lost-exp-scale rush-hr)))
   (define net-unseen-unw
     (min net-unseen-headroom-unw
          (max 0.0 (* unseen-decay-mult
                      lost-exp-scale
-                     post-fight-decay-mult
                      (- (owm-state-prediction-army-val-unweighted-p50 final-owm-net-pred)
                         (exact->inexact known-army-unweighted)
                         fresh-wipe-deduct-unw)))))
@@ -5538,7 +5595,7 @@
   (hash-set! ring-st 'enemy-recent-60s-killed-val enemy-recent-60s-killed-val)
   (hash-set! ring-st 'owm-state-pred final-owm-net-pred)
   (hash-set! ring-st 'owm-net-blend net-blend)
-  (hash-set! ring-st 'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale post-fight-decay-mult))
+  (hash-set! ring-st 'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale))
   (hash-set! ring-st 'dt-home-stale-sec dt-home-stale-sec)
   (hash-set! ring-st 'dt-prod-stale-sec dt-prod-stale-sec)
 
@@ -5592,7 +5649,7 @@
             'enemy-recent-60s-killed-val enemy-recent-60s-killed-val
             'owm-state-pred final-owm-net-pred
             'owm-net-blend net-blend
-            'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale post-fight-decay-mult)
+            'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale)
             'dt-home-stale-sec dt-home-stale-sec
             'dt-prod-stale-sec dt-prod-stale-sec
             'real-phoenix-verified? real-phoenix-verified?

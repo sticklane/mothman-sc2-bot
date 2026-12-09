@@ -5833,6 +5833,248 @@
                    (> (hash-ref mix-w59-2d-pure 'void-ray 0.0) 0.10))
               "w59-p0-2d3: Negative control - PvT vs pure early 2 BCs (0 Thors/Vikings/CVW) preserves Void Ray priority"))
 
+;; =============================================================================
+;; Wave 60 P0-2: Terran Bio Combat Shield/Concussive Shells, TvP Ghost EMP,
+;; Zerg Opening-Ling Melee Latch Fix, ZvZ Zergling Decay vs Roach/Hydra/Lurker,
+;; & Zero-Cooldown Emergency Mobile Detector Rebuild
+;; =============================================================================
+(let ()
+  ;; (W60-P0-2A) Explicit cap-unlock-gain for Stimpack/CombatShield/ConcussiveShells & E-Bay starvation exemption (#5188638)
+  (define owm-w60-tvp-bio
+    (mk-owm-summary #:frame 7800 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:believed-army-sup 26 #:believed-army-val 1800
+                    #:known-units (hasheq 'stalker 8 'zealot 4 'immortal 1)
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 4 'robotics-facility 1)))
+  (define inp-w60-2a-cs
+    (mk-step-input #:frame 7800 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 220 #:gas 160 #:supply-used 74 #:supply-cap 102
+                   #:mineral-harvesters 30 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 9 'barracks 4
+                                         'barracks-reactor 2 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 1 'refinery 4)
+                   #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 2 'factory-techlab 1
+                                        'starport-reactor 2 'engineering-bay 1 'worker 40)
+                   #:units (hasheq 'scv 40 'marine 14 'marauder 4 'siege-tank 1 'medivac 2)
+                   #:researched-upgrades '(stimpack)
+                   #:owm owm-w60-tvp-bio))
+  (define roi-w60-2a
+    (score-candidate-upgrades
+     (struct-copy macro-step-input inp-w60-2a-cs [researched-upgrades '()])
+     (hasheq 'marine 0.45 'marauder 0.25 'siege-tank 0.15 'medivac 0.15)
+     #:enemy-dist (hasheq 'stalker 8.0 'zealot 4.0 'immortal 1.0)
+     #:m-rate-sec 30.0 #:g-rate-sec 10.0))
+  (check-true (and (>= (hash-ref roi-w60-2a 'stimpack -1000.0) 400.0)
+                   (>= (hash-ref roi-w60-2a 'combat-shield -1000.0) 350.0)
+                   (>= (hash-ref roi-w60-2a 'concussive-shells -1000.0) 300.0)
+                   (> (hash-ref roi-w60-2a 'stimpack -1000.0)
+                      (hash-ref roi-w60-2a 'combat-shield -1000.0)))
+              "w60-p0-2a1a: Ready BarracksTechLab gives strong positive ROI for Stimpack > Combat Shield & Concussive Shells")
+  (define st-w60-2a-cs (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2a-cs #t)
+  (define out-w60-2a-cs (step-macro-engine! st-w60-2a-cs inp-w60-2a-cs))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w60-2a-cs) 'combat-shield)
+                  (reservations-have-sym? (macro-step-output-reservations out-w60-2a-cs) 'combat-shield))
+              "w60-p0-2a1b: Once Stimpack is done, ready BarracksTechLab starts Combat Shield without E-Bay/Tank starvation")
+  (define st-w60-2a-conc (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2a-conc #t)
+  (define out-w60-2a-conc
+    (step-macro-engine!
+     st-w60-2a-conc
+     (struct-copy macro-step-input inp-w60-2a-cs
+                  [minerals 340] [gas 180]
+                  [total-bldg-counts (hash-set (macro-step-input-ready-bldg-counts inp-w60-2a-cs) 'command-center 1)]
+                  [researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1)])))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w60-2a-conc) 'concussive-shells)
+                  (reservations-have-sym? (macro-step-output-reservations out-w60-2a-conc) 'concussive-shells))
+              "w60-p0-2a1c: Ready BarracksTechLab with >= 2 Marauders researches Concussive Shells after Stimpack+Shield")
+
+  ;; (W60-P0-2B) TvP Ghost EMP transition (HT/Archon/Batteries/Shield-Ball without TemplarArchive sighting or <50% air cap) (#5188742/#5188638)
+  (define owm-w60-tvp-ht-car
+    (mk-owm-summary #:frame 14000 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                    #:believed-army-sup 82 #:believed-army-val 6400
+                    #:known-units (hasheq 'high-templar 6 'carrier 4 'stalker 8 'zealot 6)
+                    #:known-bldgs (hasheq 'nexus 4 'shield-battery 8 'stargate 2 'fleet-beacon 1)))
+  (define st-w60-2b1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2b1 #t)
+  (define out-w60-2b1
+    (step-macro-engine!
+     st-w60-2b1
+     (mk-step-input #:frame 14000 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 520 #:gas 360 #:supply-used 118 #:supply-cap 160
+                    #:mineral-harvesters 42 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'barracks 4 'barracks-reactor 2
+                                          'barracks-techlab 2 'factory 1 'factory-techlab 1 'starport 2
+                                          'starport-reactor 2 'armory 1 'engineering-bay 1 'refinery 6)
+                    #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 2 'factory-techlab 1 'starport-reactor 4 'worker 56)
+                    #:units (hasheq 'scv 56 'marine 18 'marauder 8 'medivac 4 'viking-fighter 8 'thor 2)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells)
+                    #:owm owm-w60-tvp-ht-car)))
+  (check-true (and (>= (hash-ref (macro-step-output-comp-mix out-w60-2b1) 'ghost 0.0) 0.15)
+                   (or (orders-have-sym? (macro-step-output-orders out-w60-2b1) 'ghost-academy)
+                       (reservations-have-sym? (macro-step-output-reservations out-w60-2b1) 'ghost-academy)))
+              "w60-p0-2b1: TvP vs 6 HT + 8 Batteries + 4 Carriers (no TemplarArchive sighted) sets ghost>=0.15 & promotes GhostAcademy")
+
+  (define st-w60-2b2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2b2 #t)
+  (define out-w60-2b2
+    (step-macro-engine!
+     st-w60-2b2
+     (mk-step-input #:frame 12800 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 480 #:gas 260 #:supply-used 110 #:supply-cap 154
+                    #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'barracks 5 'barracks-reactor 3
+                                          'barracks-techlab 2 'factory 1 'factory-techlab 1 'starport 1
+                                          'starport-reactor 1 'engineering-bay 1 'refinery 6)
+                    #:open-slots (hasheq 'barracks-reactor 6 'barracks-techlab 2 'worker 52)
+                    #:units (hasheq 'scv 52 'marine 18 'marauder 10 'siege-tank 2 'medivac 4)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells)
+                    #:owm (mk-owm-summary #:frame 12800 #:enemy-race 'Protoss #:confirmed-bases 3
+                                          #:believed-army-sup 56 #:believed-army-val 4200
+                                          #:known-units (hasheq 'stalker 14 'immortal 4)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w60-2b2) 'ghost-academy)
+                  (reservations-have-sym? (macro-step-output-reservations out-w60-2b2) 'ghost-academy))
+              "w60-p0-2b2: 5-Rax TvP on 3 bases vs >= 24 supply Stalker+Immortal shield ball promotes GhostAcademy")
+
+  (define st-w60-2b3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2b3 #t)
+  (define inp-w60-2b3
+    (mk-step-input #:frame 14600 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 320 #:gas 240 #:supply-used 132 #:supply-cap 180
+                   #:mineral-harvesters 50 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 5 'supply-depot 18 'barracks 5 'barracks-reactor 3
+                                         'barracks-techlab 2 'ghost-academy 1 'factory 1 'factory-techlab 1
+                                         'starport 1 'starport-reactor 1 'engineering-bay 1 'refinery 6)
+                   #:open-slots (hasheq 'townhall-any 0 'barracks-reactor 6 'barracks-techlab 2 'worker 66)
+                   #:units (hasheq 'scv 66 'marine 18 'marauder 10 'medivac 4 'ghost 3)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells personal-cloaking terran-infantry-weapons-1 terran-infantry-armor-1)
+                   #:owm (mk-owm-summary #:frame 14600 #:enemy-race 'Protoss #:confirmed-bases 3
+                                         #:believed-army-sup 62 #:believed-army-val 4800
+                                         #:known-units (hasheq 'high-templar 4 'archon 2 'stalker 10))))
+  (define out-w60-2b3 (step-macro-engine! st-w60-2b3 inp-w60-2b3))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w60-2b3) 'ghost)
+              "w60-p0-2b3: Ready GhostAcademy + BarracksTechLab trains 4th EMP Ghost ahead of Marauders when >= 125G")
+  (define st-w60-2b4 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2b4 #t)
+  (define out-w60-2b4 (step-macro-engine! st-w60-2b4 (struct-copy macro-step-input inp-w60-2b3 [gas 60])))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w60-2b4) 'ghost)
+               "w60-p0-2b4: Negative control - low gas (60G < 125G) preserves zero sav=ghost gas-wait lock")
+
+  ;; (W60-P0-2C) Zerg opening defensive Lings (< 7:00) do not latch Roach/Hydra onto Melee +1/+2 (#5187484)
+  (define inp-w60-2c-roach
+    (mk-step-input #:frame 7200 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 340 #:gas 220 #:supply-used 74 #:supply-cap 102 #:larva-count 4
+                   #:mineral-harvesters 30 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1
+                                         'evolution-chamber 1 'extractor 4)
+                   #:open-slots (hasheq 'larva 4 'evolution-chamber 1 'worker 40)
+                   #:units (hasheq 'drone 40 'queen 4 'zergling 16 'roach 3 'overlord 10) ; 8.0 sup Lings > 6.0 sup Roaches
+                   #:produced-units (hasheq 'zergling 18 'roach 5)
+                   #:researched-upgrades '(metabolic-boost)
+                   #:owm (mk-owm-summary #:frame 7200 #:enemy-race 'Terran #:confirmed-bases 2
+                                         #:believed-army-sup 22 #:believed-army-val 1500
+                                         #:known-units (hasheq 'marine 12 'hellion 4 'siege-tank 1))))
+  (define roi-w60-2c-r
+    (score-candidate-upgrades inp-w60-2c-roach
+                              (hasheq 'roach 0.45 'ravager 0.20 'zergling 0.25 'baneling 0.10)
+                              #:enemy-dist (hasheq 'marine 12.0 'hellion 4.0 'siege-tank 1.0)
+                              #:m-rate-sec 30.0 #:g-rate-sec 10.0))
+  (check-true (> (hash-ref roi-w60-2c-r 'zerg-missile-weapons-1 -1000.0)
+                 (hash-ref roi-w60-2c-r 'zerg-melee-weapons-1 -1000.0))
+              "w60-p0-2c1a: < 7:00 Zerg with ready RoachWarren & >= 40% Missile share / >= 4 produced Roaches scores Missile+1 > Melee+1")
+  (define st-w60-2c1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2c1 #t)
+  (define out-w60-2c1 (step-macro-engine! st-w60-2c1 inp-w60-2c-roach))
+  (check-true (and (or (orders-have-sym? (macro-step-output-orders out-w60-2c1) 'zerg-missile-weapons-1)
+                       (reservations-have-sym? (macro-step-output-reservations out-w60-2c1) 'zerg-missile-weapons-1))
+                   (not (orders-have-sym? (macro-step-output-orders out-w60-2c1) 'zerg-melee-weapons-1)))
+              "w60-p0-2c1b: < 7:00 opening Lings do not latch Roach/Ravager Zerg onto Melee+1")
+  (define inp-w60-2c-melee
+    (mk-step-input #:frame 8600 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 340 #:gas 220 #:supply-used 78 #:supply-cap 106 #:larva-count 4
+                   #:mineral-harvesters 30 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'baneling-nest 1
+                                         'evolution-chamber 1 'extractor 4)
+                   #:open-slots (hasheq 'larva 4 'evolution-chamber 1 'worker 40)
+                   #:units (hasheq 'drone 40 'queen 4 'zergling 20 'baneling 10 'overlord 10)
+                   #:produced-units (hasheq 'zergling 32 'baneling 10)
+                   #:researched-upgrades '(metabolic-boost)
+                   #:owm (mk-owm-summary #:frame 8600 #:enemy-race 'Terran #:confirmed-bases 2
+                                         #:believed-army-sup 26 #:believed-army-val 1700
+                                         #:known-units (hasheq 'marine 18 'marauder 4))))
+  (define roi-w60-2c-m
+    (score-candidate-upgrades inp-w60-2c-melee
+                              (hasheq 'zergling 0.45 'baneling 0.35 'hydralisk 0.15 'roach 0.05)
+                              #:enemy-dist (hasheq 'marine 18.0 'marauder 4.0)
+                              #:m-rate-sec 30.0 #:g-rate-sec 10.0))
+  (check-true (> (hash-ref roi-w60-2c-m 'zerg-melee-weapons-1 -1000.0)
+                 (hash-ref roi-w60-2c-m 'zerg-missile-weapons-1 -1000.0))
+              "w60-p0-2c2: Negative control - pure Ling/Bane melee Zerg stays on Melee+1")
+
+  ;; (W60-P0-2D) ZvZ Zergling decay vs >= 8 Roaches+Hydras or >= 2 Lurkers (preserving early < 5:00 Ling defense) (#5188432)
+  (define dist-w60-zvz-rhl (hasheq 'roach 12.0 'hydralisk 4.0 'lurker 3.0))
+  (define dist-w60-zvz-ling (hasheq 'zergling 18.0 'baneling 4.0))
+  (define inp-w60-2d-rhl
+    (mk-step-input #:frame 12000 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 520 #:gas 260 #:supply-used 104 #:supply-cap 140 #:larva-count 6
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'lurker-den 1 'extractor 5)
+                   #:open-slots (hasheq 'larva 6 'worker 48)
+                   #:units (hasheq 'drone 48 'queen 4 'roach 10 'hydralisk 6 'lurker 2 'overlord 14)))
+  (define sc-w60-2d-rhl  (score-candidate-combat-units inp-w60-2d-rhl dist-w60-zvz-rhl))
+  (define sc-w60-2d-ling (score-candidate-combat-units inp-w60-2d-rhl dist-w60-zvz-ling))
+  (check-true (< (hash-ref sc-w60-2d-rhl 'zergling 0.0)
+                 (* 0.45 (hash-ref sc-w60-2d-ling 'zergling 1.0)))
+              "w60-p0-2d1: ZvZ with RoachWarren/HydraDen vs 12 Roaches+4 Hydras+3 Lurkers decays Zergling score < 0.45x")
+  (define inp-w60-2d-early
+    (struct-copy macro-step-input inp-w60-2d-rhl
+                 [frame 5400]
+                 [ready-bldg-counts (hasheq 'hatchery 2 'spawning-pool 1 'baneling-nest 1 'extractor 1)]
+                 [total-bldg-counts (hasheq 'hatchery 2 'spawning-pool 1 'baneling-nest 1 'extractor 1)]))
+  (define sc-w60-2d-early (score-candidate-combat-units inp-w60-2d-early dist-w60-zvz-rhl))
+  (check-true (> (hash-ref sc-w60-2d-early 'zergling 0.0)
+                 (* 2.0 (hash-ref sc-w60-2d-rhl 'zergling 0.0)))
+              "w60-p0-2d2: Negative control - early ZvZ without RoachWarren/HydraDen/LurkerDen preserves Zergling score")
+
+  ;; (W60-P0-2E) Zero-cooldown emergency mobile detector rebuild at have-det == 0 vs >= 2 confirmed cloak threats (#5187484)
+  (define (mk-w60-det-inp fr live-ov prod-ov ghost-cnt)
+    (mk-step-input #:frame fr #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 480 #:gas 260 #:supply-used 130 #:supply-cap 170 #:larva-count 4
+                   #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hive 1 'hatchery 3 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'infestation-pit 1 'extractor 6)
+                   #:open-slots (hasheq 'larva 4 'overlord 8 'worker 58)
+                   #:units (hasheq 'drone 58 'queen 4 'roach 12 'hydralisk 10 'overlord 14 'overseer live-ov)
+                   #:produced-units (hasheq 'overseer prod-ov)
+                   #:owm (mk-owm-summary #:frame fr #:enemy-race 'Terran #:confirmed-bases 4 #:req-det? #t
+                                         #:believed-army-sup 68 #:believed-army-val 5200
+                                         #:known-units (if (> ghost-cnt 0)
+                                                           (hasheq 'ghost ghost-cnt 'marine 16 'siege-tank-sieged 6)
+                                                           (hasheq 'marine 20 'siege-tank-sieged 6))
+                                         #:known-bldgs (hasheq 'orbital-command 4 'ghost-academy 1 'barracks 6 'factory 2))))
+  (define st-w60-2e1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2e1 #t)
+  (void (step-macro-engine! st-w60-2e1 (mk-w60-det-inp 31900 1 5 4))) ; seed live overseer=1, prod=5 (4 deaths)
+  (define out-w60-2e1 (step-macro-engine! st-w60-2e1 (mk-w60-det-inp 32000 0 5 4))) ; drops to 0 live within 100f < 1008f cd!
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w60-2e1) 'overseer)
+                  (reservations-have-sym? (macro-step-output-reservations out-w60-2e1) 'overseer))
+              "w60-p0-2e1: 0 live Overseers within 1008f death cooldown vs 4 Ghosts immediately rebuilds emergency Overseer")
+  (define st-w60-2e2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2e2 #t)
+  (void (step-macro-engine! st-w60-2e2 (mk-w60-det-inp 31900 2 5 4))) ; seed live overseer=2, prod=5
+  (define out-w60-2e2 (step-macro-engine! st-w60-2e2 (mk-w60-det-inp 32000 1 5 4))) ; drops 2 -> 1 (>= 1 alive) within 1008f cd
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w60-2e2) 'overseer)
+                   (reservations-have-sym? (macro-step-output-reservations out-w60-2e2) 'overseer))
+               "w60-p0-2e2: Negative control - >= 1 live Overseer preserves 1008f multi-death backoff cooldown")
+  (define st-w60-2e3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w60-2e3 #t)
+  (void (step-macro-engine! st-w60-2e3 (mk-w60-det-inp 31900 1 5 0))) ; 0 confirmed Ghosts
+  (define out-w60-2e3 (step-macro-engine! st-w60-2e3 (mk-w60-det-inp 32000 0 5 0))) ; drops 1 -> 0 with 0 confirmed cloak threats
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w60-2e3) 'overseer)
+                   (reservations-have-sym? (macro-step-output-reservations out-w60-2e3) 'overseer))
+               "w60-p0-2e3: Negative control - 0 confirmed enemy cloak threats preserves 1008f detector rebuild cooldown"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

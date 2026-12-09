@@ -16411,12 +16411,19 @@
          (<= enemy-active-bases-sw 1) ; pro-data: <=1 active enemy base remaining
          (or (= vis-enemy-th-cnt-sw 1) ; physics: confirmed lone visible enemy TownHall
              (<= (if owm-sum-step (owm-estimated-enemy-bases owm-sum-step) 2) 1)))) ; pro-data: OWM confirms <=1 base (not unscouted mid-map contact)
+  ;; W60-P1-4A (#5189593): Past 28:00 (37632f), unlock 3.0x multi-base closeout sweep regardless of enemy
+  ;; base count whenever enemy mobile combat force is exhausted (<12.0 mobile sup OR <=1500.0 mobile val).
+  (define late-multibase-closeout-sweep-sw?
+    (and (>= frame 37632) ; pro-data: >=28:00 (37632f) late-game multi-base closeout sweep horizon (#5189593)
+         (or (< vis-enemy-combat-sup-sw 12.0) ; pro-data: <12.0 visible mobile enemy combat supply (mined-out Cannon turtle)
+             (<= vis-enemy-combat-val-sw 1500.0)))) ; pro-data: <=1500.0 visible mobile enemy combat value
   (define eff-overwhelming-ratio-sw
-    (if late-1base-closeout-sweep-sw? 3.0 5.0)) ; governor-param: >=3.0x past 20:00 vs <=1-base turtle, else >=5.0x
+    (if (or late-1base-closeout-sweep-sw? late-multibase-closeout-sweep-sw?) 3.0 5.0)) ; governor-param: >=3.0x past 20:00 vs <=1-base or >=28:00 multi-base turtle, else >=5.0x
   (define overwhelming-quiet-now?
     (and (>= ally-combat-sup 80.0) ; pro-data: >=80.0 allied combat supply decisive endgame army
          (or (< vis-enemy-combat-sup-sw 12.0) ; pro-data: <12.0 visible enemy combat supply (stray Marine/SCV/poke)
-             late-1base-closeout-sweep-sw?) ; pro-data: <=1-base enemy turtled past 20:00 unlocks 3.0x closeout sweep
+             late-1base-closeout-sweep-sw? ; pro-data: <=1-base enemy turtled past 20:00 unlocks 3.0x closeout sweep
+             late-multibase-closeout-sweep-sw?) ; pro-data: >=28:00 multi-base turtle (<12 mobile sup or <=1500 mobile val) unlocks 3.0x sweep
          (fl>= ally-army-val-step
                (fl* eff-overwhelming-ratio-sw (flmax 100.0 vis-enemy-combat-val-sw))))) ; pro-data: >=3.0x/5.0x overwhelming army ratio
   (define overwhelming-quiet-since-f

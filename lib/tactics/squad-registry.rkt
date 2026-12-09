@@ -3572,22 +3572,27 @@
         (define ee (vector-ref ev0 i))
         (and (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))
              (not (entry-is-fog-snapshot? ee))))))
-  (define-values (vis-enemy-combat-sup vis-enemy-combat-val)
+  (define-values (vis-enemy-combat-sup vis-enemy-combat-val vis-enemy-mobile-sup vis-enemy-mobile-val)
     (let* ([eg0 (frame-perception-enemy-all-grid fp)]
            [ev0 (spatial-grid-entries eg0)])
-      (for/fold ([esup 0.0] [eval0 0.0]) ([i (in-range (spatial-grid-count eg0))])
+      (for/fold ([esup 0.0] [eval0 0.0] [msup 0.0] [mval 0.0]) ([i (in-range (spatial-grid-count eg0))])
         (define ee (vector-ref ev0 i))
         (define esym (fp-entry-sym ee))
+        (define bldg? (fp-entry-bldg? ee))
         (if (and (not (hash-ref ENDGAME-NOISE-SYMS esym #f))
                  (not (entry-is-fog-snapshot? ee))
                  (not (entry-is-hallucination? ee))
                  (not (memq esym '(scv probe drone drone-burrowed)))
-                 (or (not (fp-entry-bldg? ee))
+                 (or (not bldg?)
                      (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
                                   spore-crawler missile-turret auto-turret))))
-            (values (fl+ esup (if (fp-entry-bldg? ee) 2.0 (flmax 0.5 (fp-entry-sup ee)))) ; physics: >=0.5 unit / 2.0 static defense supply
-                    (fl+ eval0 (sim-unit-profile-value (lookup-sim-unit-profile esym))))
-            (values esup eval0)))))
+            (let ([usup (if bldg? 2.0 (flmax 0.5 (fp-entry-sup ee)))] ; physics: >=0.5 unit / 2.0 static defense supply
+                  [uval (sim-unit-profile-value (lookup-sim-unit-profile esym))])
+              (values (fl+ esup usup)
+                      (fl+ eval0 uval)
+                      (if bldg? msup (fl+ msup usup))
+                      (if bldg? mval (fl+ mval uval))))
+            (values esup eval0 msup mval)))))
   (define zero-vis-enemy-frames
     (cond
       [(or any-vis-real-enemy? home-breach? skirmish-mode?)
@@ -3629,17 +3634,24 @@
               [else 0])])
       (max vis-cnt owm-cnt)))
   ;; W59-P0-1C: Past 20:00 (26880f) vs <=1 active enemy base, lower closeout sweep ratio from 5.0x to 3.0x
+  ;; W60-P1-4A (#5189593): Past 28:00 (37632f), unlock 3.0x multi-base closeout sweep regardless of enemy
+  ;; base count whenever enemy mobile combat force is exhausted (<12.0 mobile sup OR <=1500.0 mobile val).
   (define late-1base-closeout-sweep?
     (and (>= frame 26880) ; pro-data: >=20:00 (26880f) late-game 1-base closeout sweep horizon
          (<= enemy-active-bases-sweep 1))) ; pro-data: <=1 active enemy base remaining
+  (define late-multibase-closeout-sweep?
+    (and (>= frame 37632) ; pro-data: >=28:00 (37632f) late-game multi-base closeout sweep horizon (#5189593)
+         (or (fl< vis-enemy-mobile-sup 12.0) ; pro-data: <12.0 visible mobile enemy combat supply (mined-out Cannon turtle)
+             (fl<= vis-enemy-mobile-val 1500.0)))) ; pro-data: <=1500.0 visible mobile enemy combat value
   (define eff-overwhelming-ratio
-    (if late-1base-closeout-sweep? 3.0 5.0)) ; governor-param: >=3.0x past 20:00 vs <=1-base turtle, else >=5.0x
+    (if (or late-1base-closeout-sweep? late-multibase-closeout-sweep?) 3.0 5.0)) ; governor-param: >=3.0x past 20:00 vs <=1-base or >=28:00 multi-base turtle, else >=5.0x
   (define overwhelming-no-major-engage-now?
     (and (not skirmish-mode?)
          (not home-breach?)
          (fl>= ally-army-sup-sweep WINNING-SWEEP-MIN-ARMY-SUP) ; pro-data: >=80.0 allied combat supply
          (or (fl< vis-enemy-combat-sup 12.0) ; pro-data: <12.0 visible enemy combat supply ignores stray unit
-             late-1base-closeout-sweep?) ; pro-data: <=1-base enemy turtled past 20:00 unlocks 3.0x closeout sweep
+             late-1base-closeout-sweep? ; pro-data: <=1-base enemy turtled past 20:00 unlocks 3.0x closeout sweep
+             late-multibase-closeout-sweep?) ; pro-data: >=28:00 multi-base turtle (<12 mobile sup or <=1500 mobile val) unlocks 3.0x sweep
          (fl>= ally-army-val-sweep
                (fl* eff-overwhelming-ratio
                     (flmax 100.0 (flmax vis-enemy-combat-val (fp-enemy-visible-army-val fp))))))) ; governor-param: >=3.0x/5.0x overwhelming army ratio

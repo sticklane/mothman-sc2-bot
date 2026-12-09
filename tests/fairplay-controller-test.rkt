@@ -8595,7 +8595,63 @@
     (check-true saw-59c2-inj?
                 "W59-P1-4C: Uninjected local Hatchery still gets Inject #1 (251) priority-0")
     (check-false saw-59c2-tumor?
-                 "W59-P1-4C: Queen next to uninjected Hatchery emits 0 Creep Tumors before Inject #1"))))
+                 "W59-P1-4C: Queen next to uninjected Hatchery emits 0 Creep Tumors before Inject #1"))
+
+  (test-case "W60-P1-4A (#5189593): Past 28:00 (37632f) >=3.0x multi-base Cannon turtle activates sweep with 0 FP violations; intact >1500v mobile army does not"
+    (define exp-pads-60 '((32.0 . 32.0) (58.0 . 32.0) (160.0 . 160.0) (132.0 . 160.0) (160.0 . 128.0)))
+    (define ally-bldgs-60
+      (list (hash 'id 99501 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 99502 'type 'nexus 'x 58.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)))
+    (define mps-60
+      (for/list ([i (in-range 6)]) (hash 'id (+ 99510 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'mineral-contents 1500)))
+    (define ally-army-60
+      (append (for/list ([i (in-range 12)])
+                (hash 'id (+ 99520 i) 'type 'tempest 'x (+ 92.0 (* 0.4 i)) 'y 92.0 'hp 200 'max-hp 200 'shield 125 'max-shield 125 'flying? #t))
+              (for/list ([i (in-range 20)])
+                (hash 'id (+ 99550 i) 'type 'stalker 'x (+ 90.0 (* 0.3 i)) 'y 94.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))))
+    (define e-3nex-6can
+      (append (list (hash 'id 99801 'type 'nexus 'x 160.0 'y 160.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                    (hash 'id 99802 'type 'nexus 'x 132.0 'y 160.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                    (hash 'id 99803 'type 'nexus 'x 160.0 'y 128.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))
+              (for/list ([i (in-range 6)])
+                (hash 'id (+ 99810 i) 'type 'photon-cannon 'x (+ 154.0 (* 1.0 i)) 'y 154.0 'hp 150 'max-hp 150 'shield 150 'max-shield 150 'build-progress 1.0))))
+    ;; (a) Positive: f=38000..38700 (>=28:00), 3 Nexuses + 6 Cannons + 14 Marines (14 sup >=12, 700v <=1500) -> sweep activates with 0 FP violations!
+    (define rt-60p (make-live-bot-runtime #:race 'Protoss))
+    (define e-14-m60 (for/list ([i (in-range 14)]) (hash 'id (+ 99830 i) 'type 'marine 'x (+ 150.0 (* 0.4 i)) 'y 150.0 'hp 45 'max-hp 45)))
+    (define pairs-60p '())
+    (for ([f (in-range 38000 38700 32)])
+      (define r (step-live-bot-runtime!
+                 rt-60p
+                 (hash 'frame f 'race 'Protoss 'enemy-race 'Protoss
+                       'minerals 2000 'gas 1000 'supply-used 168 'supply-cap 200
+                       'map-width 200.0 'map-height 200.0
+                       'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                       'expansion-pads exp-pads-60 'ally-buildings ally-bldgs-60 'ally-units ally-army-60
+                       'enemy-units e-14-m60 'enemy-buildings e-3nex-6can 'mineral-patches mps-60)))
+      (set! pairs-60p (cons (cons f (hash-ref r 'fairplay-step-result)) pairs-60p)))
+    (check-true (hash-ref (rt-endgame-sweep-state rt-60p) 'sweep-active? #f)
+                "W60-P1-4A: Past 28:00 multi-base turtle (<=1500 mobile val, >=3.0x) activates winning-endgame-sweep-active?")
+    (define aud-60p
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse pairs-60p) #:initial-cam-xy '(32.0 . 32.0))
+       38732 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-60p 'metrics) 'offscreen_viewport_violations) 0 "W60-P1-4A Sweep: 0 FP-8 off-screen")
+    (check-equal? (hash-ref (hash-ref aud-60p 'metrics) 'drill_stack_violations) 0 "W60-P1-4A Sweep: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-60p 'metrics) 'decel_skips) 0 "W60-P1-4A Sweep: 0 decel skips")
+    ;; (b) Negative guard: Past 28:00 vs 3-base enemy with intact 16 Stalkers (32 sup >=12, 2800v > 1500) must NOT sweep!
+    (define rt-60n (make-live-bot-runtime #:race 'Protoss))
+    (define e-16-stk (for/list ([i (in-range 16)]) (hash 'id (+ 99860 i) 'type 'stalker 'x (+ 150.0 (* 0.4 i)) 'y 150.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+    (for ([f (in-range 38000 38700 32)])
+      (void (step-live-bot-runtime!
+             rt-60n
+             (hash 'frame f 'race 'Protoss 'enemy-race 'Protoss
+                   'minerals 2000 'gas 1000 'supply-used 168 'supply-cap 200
+                   'map-width 200.0 'map-height 200.0
+                   'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                   'expansion-pads exp-pads-60 'ally-buildings ally-bldgs-60 'ally-units ally-army-60
+                   'enemy-units e-16-stk 'enemy-buildings e-3nex-6can 'mineral-patches mps-60))))
+    (check-false (hash-ref (rt-endgame-sweep-state rt-60n) 'sweep-active? #f)
+                 "W60-P1-4A negative guard: Past 28:00 3-base enemy with >=12 mobile sup and >1500 mobile val does NOT falsely sweep"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

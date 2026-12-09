@@ -714,6 +714,54 @@
          (* 4.0 (ht-fl enemy-dist 'archon 0.0)) ; sc2-constant: 4.0 supply per Archon
          (* 4.0 (ht-fl enemy-dist 'brood-lord 0.0))))) ; sc2-constant: 4.0 supply per Brood Lord
 
+;; W60-P0-2B (#5188742/#5188638/#5188716): Continuous Protoss shield-ball supply (Stalker/Immortal/Carrier)
+;; and TvP Ghost EMP trigger (no TemplarArchive sighting or < 50% air-share requirement).
+(define (tvp-emp-shield-ball-supply enemy-dist)
+  (if (not (hash? enemy-dist))
+      0.0
+      (+ (* 2.0 (ht-fl enemy-dist 'stalker 0.0))  ; sc2-constant: 2.0 supply per Stalker
+         (* 4.0 (ht-fl enemy-dist 'immortal 0.0)) ; sc2-constant: 4.0 supply per Immortal
+         (* 6.0 (ht-fl enemy-dist 'carrier 0.0))))) ; sc2-constant: 6.0 supply per Carrier
+
+(define (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases)
+  (and (eq? (macro-step-input-race input) 'Terran)
+       (eq? (macro-step-input-enemy-race input) 'Protoss)
+       (or (>= r-bases 3) ; pro-data: >= 3 bases funds Ghost Academy + 4..8 EMP Ghost complement
+           (>= (macro-step-input-frame input) 10752)) ; pro-data: >= 8:00 (10752f @ 22.4fps) mid/late TvP Ghost EMP window
+       (let* ([owm (macro-step-input-owm input)]
+              [sum (cond [(opponent-world-summary? owm) owm]
+                         [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
+                         [else #f])]
+              [fp (macro-step-input-perception input)]
+              [sb-cnt
+               (max (ht-fl enemy-dist 'shield-battery 0.0)
+                    (exact->inexact (if sum (ht-int (opponent-world-summary-known-bldg-counts sum) 'shield-battery 0) 0))
+                    (exact->inexact (if (frame-perception? fp) (fp-enemy-count fp 'shield-battery) 0)))])
+         (or (>= (ht-fl enemy-dist 'high-templar 0.0) 2.0) ; physics: >= 2 High Templars demand EMP energy drain before Storm
+             (>= (ht-fl enemy-dist 'archon 0.0) 2.0)       ; physics: >= 2 Archons lose 100/350 shields per EMP
+             (>= sb-cnt 4.0)                               ; physics: >= 4 Shield Batteries lose 100 energy per EMP
+             (>= (ht-fl enemy-dist 'carrier 0.0) 2.0)))))  ; physics: >= 2 Carriers lose 150 shields per EMP
+
+(define (tvp-ghost-emp-trigger? input enemy-dist r-bases)
+  (and (eq? (macro-step-input-race input) 'Terran)
+       (eq? (macro-step-input-enemy-race input) 'Protoss)
+       (or (>= r-bases 3) ; pro-data: >= 3 bases funds Ghost Academy + 4..8 EMP Ghost complement
+           (>= (macro-step-input-frame input) 10752)) ; pro-data: >= 8:00 (10752f @ 22.4fps) mid/late TvP Ghost EMP window
+       (or (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases)
+           (>= (tvp-emp-shield-ball-supply enemy-dist) 24.0)))) ; physics: >= 24.0 supply Stalker/Immortal/Carrier shield ball
+
+;; W60-P0-2E (#5187484): Confirmed enemy mobile cloak/burrow threats (excluding stationary Widow Mines).
+(define (confirmed-mobile-cloak-threat-cnt enemy-dist fp)
+  (define (cnt . syms)
+    (max (for/fold ([c 0.0]) ([s (in-list syms)]) (+ c (ht-fl enemy-dist s 0.0)))
+         (if (frame-perception? fp)
+             (exact->inexact (for/sum ([s (in-list syms)]) (fp-enemy-count fp s)))
+             0.0)))
+  (+ (cnt 'ghost)
+     (cnt 'dark-templar)
+     (cnt 'banshee)
+     (cnt 'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed)))
+
 ;; Counts ready Terran parent production buildings (`barracks`/`factory`/`starport`) in `fp`
 ;; that already have an attached addon (via `addon-tag` or spatial proximity at `(x+2.5, y-0.5)`).
 (define (count-fp-terran-attached-parents fp pfac)
@@ -1643,19 +1691,29 @@
             (< enemy-pvp-heavy-archon-air-sup-sc 8.0) ; physics: < 8.0 enemy Archon/Phoenix/VoidRay supply
             (>= enemy-pvp-gnd-sup-sc 8.0))) ; physics: >= 8.0 Protoss ground army supply
      (define ghost-hv-sup-sc (enemy-ghost-high-value-threat-sup enemy-dist))
+     (define tvp-emp-trig-sc? (tvp-ghost-emp-trigger? input enemy-dist r-bases-est))
+     (define e-sb-cnt-sc
+       (if (eq? (macro-step-input-enemy-race input) 'Protoss)
+           (max (ht-fl enemy-dist 'shield-battery 0.0)
+                (exact->inexact (ht-int eb-sc-pre 'shield-battery 0))
+                (if (frame-perception? fp-sc-pre) (exact->inexact (fp-enemy-count fp-sc-pre 'shield-battery)) 0.0))
+           0.0))
      (define tvp-shield-sup-sc
        (if (eq? (macro-step-input-enemy-race input) 'Protoss)
            (+ (* 2.0 (ht-fl enemy-dist 'zealot 0.0)) ; sc2-constant: 2.0 supply per Zealot
               (* 2.0 (ht-fl enemy-dist 'stalker 0.0)) ; sc2-constant: 2.0 supply per Stalker
               (* 4.0 (ht-fl enemy-dist 'immortal 0.0)) ; sc2-constant: 4.0 supply per Immortal
-              (* 2.0 (ht-fl enemy-dist 'sentry 0.0))) ; sc2-constant: 2.0 supply per Sentry
+              (* 6.0 (ht-fl enemy-dist 'carrier 0.0)) ; sc2-constant: 6.0 supply per Carrier
+              (* 2.0 (ht-fl enemy-dist 'sentry 0.0)) ; sc2-constant: 2.0 supply per Sentry
+              (* 2.0 e-sb-cnt-sc)) ; physics: Shield Battery energy drain EMP value equivalent
            0.0))
      (define ghost-queen-sup-sc
        (if (>= queen-sustain-share 0.25) (* 2.0 (ht-fl enemy-dist 'queen 0.0)) 0.0)) ; sc2-constant: 2.0 supply per mass Transfuse Queen
      (define ghost-target-sup-sc
-       (+ (* 0.55 ghost-hv-sup-sc) ; physics: continuous Ghost supply vs HT/Infestor/Viper/Lurker/Ultra/Archon/BL
-          (* 0.18 tvp-shield-sup-sc) ; physics: continuous TvP EMP shield-strip complement
-          (* 0.22 ghost-queen-sup-sc))) ; physics: continuous mass-Queen Steady Targeting complement
+       (max (if tvp-emp-trig-sc? 8.0 0.0) ; physics: W60-P0-2B >= 4 Ghosts (8.0 sup floor, scaling to 4..8 Ghosts) vs TvP HT/Archon/Battery/Shield-Ball
+            (+ (* 0.55 ghost-hv-sup-sc) ; physics: continuous Ghost supply vs HT/Infestor/Viper/Lurker/Ultra/Archon/BL
+               (* 0.22 tvp-shield-sup-sc) ; physics: continuous TvP EMP shield-strip complement
+               (* 0.22 ghost-queen-sup-sc)))) ; physics: continuous mass-Queen Steady Targeting complement
      (define live-ghost-sup-sc
        (* 2.0 (exact->inexact (count-equivalent-units units 'ghost)))) ; sc2-constant: 2.0 supply per Ghost
 
@@ -2897,6 +2955,19 @@
              (+ (* 2.0 (ht-fl enemy-dist 'roach 0.0)) ; sc2-constant: 2.0 supply per Roach
                 (* 3.0 (ht-fl enemy-dist 'ravager 0.0))) ; sc2-constant: 3.0 supply per Ravager
              0.0))
+       (define enemy-zvz-roach-hydra-cnt-sc
+         (if (and (eq? race 'Zerg) (eq? enemy-race-sc 'Zerg))
+             (+ (ht-fl enemy-dist 'roach 0.0)
+                (ht-fl enemy-dist 'ravager 0.0)
+                (ht-fl enemy-dist 'hydralisk 0.0))
+             0.0))
+       (define zvz-ranged-tech-online-sc?
+         (and (eq? race 'Zerg)
+              (eq? enemy-race-sc 'Zerg)
+              (> (+ (count-equivalent-structures rdy 'roach-warren)
+                    (count-equivalent-structures rdy 'hydralisk-den)
+                    (count-equivalent-structures rdy 'lurker-den))
+                 0))) ; physics: W60-P0-2D preserve < 5:00 Ling/Bane defense before RoachWarren/HydraDen/LurkerDen ready
        (define zvz-roach-muta-mult
          (if (and (eq? race 'Zerg) (eq? enemy-race-sc 'Zerg))
              (let ([roach-m
@@ -2909,6 +2980,16 @@
                             [(hydralisk) (+ 1.0 (* 0.45 rl))] ; physics: high ranged DPS behind Roach frontline + AA cover
                             [(lurker)    (+ 1.0 (* 0.60 rl))] ; physics: Armored-bonus linear spines shred Roach/Ravager balls
                             [else        1.0]))
+                        1.0)]
+                   [ling-rhl-m
+                    (if (and (eq? u 'zergling)
+                             zvz-ranged-tech-online-sc?
+                             (or (>= enemy-zvz-roach-hydra-cnt-sc 8.0) ; physics: W60-P0-2D >= 8 Roaches+Ravagers+Hydras shred 35-HP Zerglings (#5188432)
+                                 (>= e-lurker-cnt-sc 2.0))) ; physics: >= 2 burrowed Lurkers vaporize melee Zerglings in overlapping spine lines
+                        (let ([rhl-load (clamp-fl (max (/ enemy-zvz-roach-hydra-cnt-sc 8.0)
+                                                       (/ e-lurker-cnt-sc 2.0))
+                                                  1.0 2.50)]) ; physics: continuous ZvZ Roach+Hydra+Lurker anti-Ling lethality ramp
+                          (/ 1.0 (+ 1.0 (* 1.95 rhl-load)))) ; physics: steep ~0.34x at 8 Roach/Hydra or 2 Lurkers down to ~0.17x vs mass Roach+Hydra+Lurker
                         1.0)]
                    [muta-m
                     (if (>= e-muta-cnt-sc 4.0) ; physics: >= 4 Mutalisks forms raiding flock demanding Hydra+Corruptor AA
@@ -2925,7 +3006,7 @@
                             [(zergling)  (/ 1.0 (+ 1.0 (* 0.35 ml)))] ; physics: 0-AA ground kited freely by Mutalisk flocks
                             [else        1.0]))
                         1.0)])
-               (* roach-m muta-m))
+               (* roach-m ling-rhl-m muta-m))
              1.0))
        ;; W55-P0-1B (#5186458/#5185902): PvT Bio Core Discipline (Charge Zealot + Colossus + Storm/Archon).
        ;; Smoothly decays Armored Stalker over-allocation past anti-drop/anti-Medivac coverage and suppresses
@@ -3406,11 +3487,12 @@
               [(Terran)
                (define v-protoss-emp
                  (for/fold ([acc 0.0]) ([(e cnt) (in-hash enemy-dist)])
-                   (if (memq e '(archon high-templar immortal zealot stalker sentry adept))
+                   (if (memq e '(archon high-templar immortal zealot stalker sentry adept carrier))
                        (+ acc (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))
                        acc)))
                (define ghost-hv-sup-rc (enemy-ghost-high-value-threat-sup enemy-dist))
                (and (or (>= ghost-hv-sup-rc 4.0) ; physics: >= 4.0 high-value spellcaster/armored-bio-psi supply warrants Ghost complement
+                        (>= (tvp-emp-shield-ball-supply enemy-dist) 24.0) ; physics: W60-P0-2B >= 24.0 supply Stalker/Immortal/Carrier shield ball reserves Ghost EMP slot
                         (>= (/ v-protoss-emp v-e) 0.50)) ; pro-data: >= 50% Protoss shield/psionic mass reserves Ghost EMP slot
                     (let ([gp (assq 'ghost combat-pos-pairs)])
                       (and gp (> (cdr gp) 0.05) gp)))]
@@ -3632,7 +3714,7 @@
      (define ghost-hv-sup-cm (enemy-ghost-high-value-threat-sup enemy-dist))
      (define v-protoss-emp-cm
        (for/fold ([acc 0.0]) ([(e cnt) (in-hash enemy-dist)])
-         (if (memq e '(archon high-templar immortal zealot stalker sentry adept))
+         (if (memq e '(archon high-templar immortal zealot stalker sentry adept carrier))
              (+ acc (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))
              acc)))
      (define e-pf-cnt-cm (ht-fl enemy-dist 'planetary-fortress 0.0))
@@ -4497,6 +4579,45 @@
        (* 6.0 (exact->inexact (count-equivalent-units units 'ultralisk))))) ; sc2-constant: 6.0 supply per Ultralisk
   (values missile-sup melee-sup))
 
+;; W60-P0-2C (#5187484/#5188705/#5188706): Prevent < 7:00 opening defensive Zerglings from latching
+;; Roach/Ravager/Hydra armies onto Melee +1 -> +2 while keeping pure Ling/Bane/Ultra comps on Melee.
+(define (zerg-missile-track-preferred? input comp-mix)
+  (if (not (eq? (macro-step-input-race input) 'Zerg))
+      #f
+      (let* ([rdy (macro-step-input-ready-bldg-counts input)]
+             [units (macro-step-input-unit-counts input)]
+             [pu (or (macro-step-input-produced-unit-counts input) (hasheq))]
+             [frame (macro-step-input-frame input)]
+             [z-mis-sh (+ (ht-fl comp-mix 'roach 0.0)
+                          (ht-fl comp-mix 'ravager 0.0)
+                          (ht-fl comp-mix 'hydralisk 0.0)
+                          (ht-fl comp-mix 'lurker 0.0))]
+             [z-mis-tech? (> (+ (count-equivalent-structures rdy 'roach-warren)
+                                (count-equivalent-structures rdy 'hydralisk-den))
+                             0)]
+             [z-prod-mis (+ (max (count-equivalent-units units 'roach) (ht-int pu 'roach 0))
+                            (max (count-equivalent-units units 'ravager) (ht-int pu 'ravager 0))
+                            (max (count-equivalent-units units 'hydralisk) (ht-int pu 'hydralisk 0))
+                            (max (count-equivalent-units units 'lurker) (ht-int pu 'lurker 0)))]
+             [bane-ultra-sup (+ (* 0.5 (exact->inexact (count-equivalent-units units 'baneling))) ; sc2-constant: 0.5 supply per Baneling
+                                (* 6.0 (exact->inexact (count-equivalent-units units 'ultralisk))))]) ; sc2-constant: 6.0 supply per Ultralisk
+        (define-values (live-mis live-mel) (zerg-live-missile-vs-melee-supply units))
+        (define melee-core-committed?
+          (or (>= bane-ultra-sup 4.0) ; physics: >= 8 Banelings or >= 1 Ultralisk confirms committed Melee core
+              (and (> (count-equivalent-structures rdy 'baneling-nest) 0)
+                   (>= (ht-fl comp-mix 'baneling 0.0) 0.15)) ; pro-data: ready BanelingNest + >= 15% Baneling share commits to Melee
+              (and (>= frame 9408) ; pro-data: >= 7:00 (9408f @ 22.4fps) past early opening-Ling defense window
+                   (> live-mel (* 1.5 (max 4.0 live-mis))) ; physics: live Melee supply strictly dominates Missile by > 1.5x
+                   (< z-mis-sh 0.55)))) ; physics: non-Missile-dominant target comp
+        (or (> live-mis live-mel) ; physics: W58-P0-3C(v) live Missile supply strictly exceeds live Melee supply
+            (and z-mis-tech?
+                 (not melee-core-committed?)
+                 (or (>= z-mis-sh 0.40) ; pro-data: W60-P0-2C >= 40% Missile target share with ready Warren/HydraDen
+                     (>= z-prod-mis 4)) ; physics: >= 4 produced Roaches/Ravagers/Hydras/Lurkers commits to Missile track
+                 (or (< frame 9408) ; pro-data: < 7:00 opening defensive Zerglings never latch Melee +1/+2
+                     (>= z-mis-sh 0.40)
+                     (>= live-mis (* 0.50 live-mel))))))))
+
 ;; Affected-Mass Upgrade ROI (`#5174561` continuous upgrade valuation without magic % cutoffs):
 ;;   Delta_Phi(u) = (sum_{v in live_army + pipeline_flow} V_v * rel_combat_gain(u, v))
 ;;                  * exp(-dt_fund(u) / tau_horizon) - (c_M * lam_M + c_G * lam_G)
@@ -4620,10 +4741,11 @@
     (if (eq? race 'Zerg)
         (zerg-live-missile-vs-melee-supply units)
         (values 0.0 0.0)))
-  ;; W58-P0-3C(v) (#5187318): Select Zerg Missile upgrades ahead of Melee whenever live
-  ;; (Roach + Ravager + Hydralisk + Lurker) supply strictly exceeds (Zergling + Baneling + Ultralisk) supply!
+  ;; W58-P0-3C(v) + W60-P0-2C (#5187318/#5187484): Select Zerg Missile upgrades ahead of Melee
+  ;; whenever live Missile supply exceeds Melee OR ready RoachWarren/HydraDen + (>= 40% Missile share
+  ;; or >= 4 produced Roaches/Ravagers/Hydras) prevents < 7:00 opening Lings from latching Melee +1/+2!
   (define z-missile-dominant-live-upg?
-    (and (eq? race 'Zerg) (> z-live-missile-sup-upg z-live-melee-sup-upg)))
+    (zerg-missile-track-preferred? input comp-mix))
   (define affected-mass-ht2
     (if (and (eq? race 'Zerg)
              (not z-missile-dominant-live-upg?)
@@ -4778,6 +4900,8 @@
     (if (or (not unode)
             (and (eq? up 'weapon-refit)
                  (not (has-live-or-building-battlecruiser? input units ledger))) ; physics: W58-P0-3C(iv) never research Yamato with 0 live/building BCs (#5185242)
+            (and (eq? up 'personal-cloaking)
+                 (< (count-equivalent-units units 'ghost) 1)) ; physics: W60-P0-2B train >= 1 live Ghost before sinking 150M/150G into Personal Cloaking
             (and (eq? up 'flux-vanes) suppress-flux-vanes-upg?) ; physics: W58-P0-3C(iii) suppress Void Ray speed upgrade whenever Void Rays are zeroed (#5185752)
             (and (eq? up 'blink)
                  (< e-bc-confirmed-upg 1.0) ; physics: confirmed Battlecruiser unlocks Blink Stalker intercept priority
@@ -4793,6 +4917,29 @@
                [cap-unlock-gain
                 (case up
                   [(warp-gate-research) 180.0] ; physics: intrinsic Warp-Gate reinforce-anywhere mobility value
+                  [(stimpack)
+                   (if (and (eq? race 'Terran)
+                            (> (count-equivalent-structures rdy 'barracks-techlab) 0)
+                            (or (>= (+ (count-equivalent-units units 'marine)
+                                       (count-equivalent-units units 'marauder))
+                                    4) ; physics: >= 4 Bio troopers immediately leverage +50% Stimpack fire & move speed
+                                (>= t-bio-sh-upg 0.15))) ; governor-param: >= 15% Bio share unlocks Stimpack on ready BarracksTechLab
+                       580.0 ; physics: W60-P0-2A explicit Stimpack cap-unlock fallback on ready BarracksTechLab
+                       0.0)]
+                  [(combat-shield)
+                   (if (and (eq? race 'Terran)
+                            (> (count-equivalent-structures rdy 'barracks-techlab) 0)
+                            (or (>= (count-equivalent-units units 'marine) 4) ; physics: >= 4 Marines gain +22% EHP (45->55 HP)
+                                (>= (ht-fl comp-mix 'marine 0.0) 0.15))) ; governor-param: >= 15% Marine share unlocks Combat Shield
+                       540.0 ; physics: W60-P0-2A 45->55 HP Marine survival breakpoint on ready BarracksTechLab (#5188638)
+                       0.0)]
+                  [(concussive-shells)
+                   (if (and (eq? race 'Terran)
+                            (> (count-equivalent-structures rdy 'barracks-techlab) 0)
+                            (or (>= (count-equivalent-units units 'marauder) 2) ; physics: >= 2 Marauders leverage 50% slow kiting/catch
+                                (>= (ht-fl comp-mix 'marauder 0.0) 0.10))) ; governor-param: >= 10% Marauder share unlocks Concussive Shells
+                       480.0 ; physics: W60-P0-2A 50% movement slow locks down Stalkers/Zealots/Roaches (#5188638)
+                       0.0)]
                   [(charge)
                    (cond
                      [(and (> (count-equivalent-structures rdy 'twilight-council) 0)
@@ -5418,17 +5565,20 @@
                                (and (>= enemy-tot-val 600.0) ; physics: >= 600 confirmed enemy ground army value
                                     (>= entrenched-gnd-siege-anchors-cnt 1.0) ; physics: >= 1 ground siege/heavy anchor present
                                     (>= entrenched-gnd-share 0.55))))))))) ; pro-data: >= 55% entrenched ground siege/Armored share
+  (define tvp-ghost-emp-triggered?
+    (tvp-ghost-emp-trigger? input enemy-dist r-bases))
   (define tvp-templar-or-ghost-ready?
-    (and (eq? race 'Terran)
-         (eq? enemy-race 'Protoss)
-         (< air-share 0.50) ; physics: ground/mixed TvP engagement
-         (or (and sum (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'templar-archive 0) 0))
-             (and (> (count-equivalent-structures rdy 'ghost-academy) 0)
-                  (or (not sum)
-                      (> (+ (ht-int (opponent-world-summary-known-bldg-counts sum) 'twilight-council 0)
-                            (ht-int (opponent-world-summary-known-bldg-counts sum) 'templar-archive 0)
-                            (ht-int (opponent-world-summary-known-bldg-counts sum) 'dark-shrine 0))
-                         0))))))
+    (or tvp-ghost-emp-triggered? ; physics: W60-P0-2B TvP >= 2 HT / >= 2 Archon / >= 4 Batteries / >= 24 sup Stalker+Immortal+Carrier on >= 3b or >= 8:00
+        (and (eq? race 'Terran)
+             (eq? enemy-race 'Protoss)
+             (< air-share 0.50) ; physics: ground/mixed TvP engagement
+             (or (and sum (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'templar-archive 0) 0))
+                 (and (> (count-equivalent-structures rdy 'ghost-academy) 0)
+                      (or (not sum)
+                          (> (+ (ht-int (opponent-world-summary-known-bldg-counts sum) 'twilight-council 0)
+                                (ht-int (opponent-world-summary-known-bldg-counts sum) 'templar-archive 0)
+                                (ht-int (opponent-world-summary-known-bldg-counts sum) 'dark-shrine 0))
+                             0)))))))
   (define comp-mix0
     (cond
       [(and suspect-corner-float? (< ally-flyer-aa-sup 8.0)) ; physics: prioritize mobile air hunter until >= 8.0 supply
@@ -5567,22 +5717,30 @@
                (values k (if (> gnd-sum 1e-6) (* gnd-budget (/ v gnd-sum)) 0.0)))))]
       [else comp-mix0]))
   (define comp-mix
-    (if (and terran-anti-turtle-pin-main?
-             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))) ; physics: hoist siegebreaker anti-turtle floor
-        (if (eq? enemy-race 'Protoss)
-            ;; W52-P0-1 (#5186383): Never trigger an anti-turtle Battlecruiser pivot vs Protoss;
-            ;; break Protoss Cannon+HT+Stalker walls with Siege Tank + Liberator + Bio + Medivac + Ghost!
-            (enforce-comp-share-floors
-             comp-mix-pre
-             (append (if (< air-share 0.55) ; physics: ground/mixed Protoss turtle broken by 13t Siege Tanks
-                         (list (cons 'siege-tank CC-ANTI-TURTLE-LIB-MIN-SHARE))
-                         '())
-                     (list (cons 'liberator CC-ANTI-TURTLE-LIB-MIN-SHARE))))
-            (enforce-comp-share-floors
-             comp-mix-pre
-             (list (cons 'battlecruiser CC-ANTI-TURTLE-BC-MIN-SHARE)
-                   (cons 'liberator CC-ANTI-TURTLE-LIB-MIN-SHARE))))
-        comp-mix-pre))
+    (cond
+      [(and terran-anti-turtle-pin-main?
+            (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))) ; physics: hoist siegebreaker anti-turtle floor
+       (if (eq? enemy-race 'Protoss)
+           ;; W52-P0-1 (#5186383) + W60-P0-2B: Never trigger an anti-turtle Battlecruiser pivot vs Protoss;
+           ;; break Protoss Cannon+HT+Stalker walls with Siege Tank + Liberator + Ghost + Bio + Medivac!
+           (enforce-comp-share-floors
+            comp-mix-pre
+            (append (if (< air-share 0.55) ; physics: ground/mixed Protoss turtle broken by 13t Siege Tanks
+                        (list (cons 'siege-tank CC-ANTI-TURTLE-LIB-MIN-SHARE))
+                        '())
+                    (list (cons 'liberator CC-ANTI-TURTLE-LIB-MIN-SHARE))
+                    (if tvp-ghost-emp-triggered?
+                        (list (cons 'ghost 0.15)) ; governor-param: W60-P0-2B co-enforce >= 15% Ghost EMP floor alongside SiegeTank+Liberator
+                        '())))
+           (enforce-comp-share-floors
+            comp-mix-pre
+            (list (cons 'battlecruiser CC-ANTI-TURTLE-BC-MIN-SHARE)
+                  (cons 'liberator CC-ANTI-TURTLE-LIB-MIN-SHARE))))]
+      [(and tvp-ghost-emp-triggered?
+            (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
+            (< (ht-fl comp-mix-pre 'ghost 0.0) 0.15)) ; governor-param: W60-P0-2B preserve >= 15% TvP Ghost EMP share
+       (enforce-comp-share-floors comp-mix-pre (list (cons 'ghost 0.15)))]
+      [else comp-mix-pre]))
   (set-macro-engine-state-last-comp-mix! st comp-mix)
   (define upg-roi-ht
     (if memo-hit-vec
@@ -5679,10 +5837,9 @@
         [(Zerg)    (if (or (tech-satisfied? 'zerg-missile-weapons-1 rdy tot units r-upgs p-upgs 1)
                            (tech-satisfied? 'zerg-melee-weapons-1 rdy tot units r-upgs p-upgs 1))
                        '() ; physics: already have +1 Ground Weapons; pair +1 Ground Armor next, never dual-weapons
-                       (let-values ([(ms me) (zerg-live-missile-vs-melee-supply units)])
-                         (if (> ms me) ; physics: W58-P0-3C(v) live Missile supply > Melee supply selects +1 Missile first
-                             '(zerg-missile-weapons-1)
-                             '(zerg-melee-weapons-1 zerg-missile-weapons-1))))]
+                       (if (zerg-missile-track-preferred? input comp-mix) ; physics: W58-P0-3C(v) + W60-P0-2C Missile dominance / ready Warren+HydraDen selects +1 Missile first
+                           '(zerg-missile-weapons-1)
+                           '(zerg-melee-weapons-1 zerg-missile-weapons-1)))]
         [else      '()]))
     (define-values (best-lvl1-1a _best-roi-1a)
       (for/fold ([best #f] [best-roi 0.0]) ([up (in-list lvl1-wep-cands-1a)])
@@ -6168,6 +6325,8 @@
   (define zerg-overseer-in-cd?
     (and (eq? race 'Zerg)
          (let* ([have-ov (count-equivalent-units units 'overseer)]
+                [etas-ov (macro-step-input-in-progress-etas-sec input)]
+                [ov-in-prog (if (and (hash? etas-ov) (real? (hash-ref etas-ov 'overseer #f))) 1 0)]
                 [pr (hash-ref *detector-loss-cooldown-table* st (vector 0 0 0))]
                 [pc (if (vector? pr) (vector-ref pr 0) (car pr))]
                 [plf0 (if (vector? pr) (vector-ref pr 1) (cdr pr))]
@@ -6178,10 +6337,16 @@
                 [llf (if (> sdl 0) frame plf)]
                 [td (max (+ pcl sdl)
                          (max 0 (- (ht-int (macro-step-input-produced-unit-counts input) 'overseer 0) have-ov)))]
+                [ov-clk-cnt (confirmed-mobile-cloak-threat-cnt enemy-dist fp)]
+                [zero-ov-cloak-emerg?
+                 (and (= (+ have-ov ov-in-prog) 0) ; physics: W60-P0-2E zero live/in-progress Overseers bypasses cooldown vs cloak army
+                      (or (>= ov-clk-cnt 3.0) ; physics: >= 3 confirmed Ghosts/DTs/Banshees/Lurkers overrides multi-death backoff (#5187484)
+                          (and (>= ov-clk-cnt 2.0) (< td 2))))] ; physics: >= 2 confirmed cloak threats overrides single-death cooldown (preserves 2+ death backoff on 2-unit harass)
                 [act-clk? (or (and ts (> (threat-summary-cloak-unit-cnt ts) 0))
                               (and (frame-perception? fp)
                                    (pair? (frame-perception-enemy-cloaked-or-burrowed fp))))])
-           (and (> llf 0)
+           (and (not zero-ov-cloak-emerg?)
+                (> llf 0)
                 (<= llf frame)
                 (< (- frame llf) CC-DETECTOR-REBUILD-CD-FRAMES)
                 (or (>= td 2) (not act-clk?))))))
@@ -6204,20 +6369,29 @@
     (* 2.0 (exact->inexact (count-equivalent-units units 'medivac)))) ; sc2-constant: 2.0 supply per Medivac
   ;; W49-OPEN-4: Continuous threat-proportional Terran Ghost supply target (#5185023)
   (define enemy-ghost-hv-sup-main (enemy-ghost-high-value-threat-sup enemy-dist))
+  (define enemy-sb-cnt-main
+    (if (eq? enemy-race 'Protoss)
+        (max (ht-fl enemy-dist 'shield-battery 0.0)
+             (exact->inexact (if sum (ht-int (opponent-world-summary-known-bldg-counts sum) 'shield-battery 0) 0))
+             (exact->inexact (if (frame-perception? fp) (fp-enemy-count fp 'shield-battery) 0)))
+        0.0))
   (define tvp-ghost-emp-sup-main
     (if (eq? enemy-race 'Protoss)
         (+ (* 2.0 (ht-fl enemy-dist 'zealot 0.0)) ; sc2-constant: 2.0 supply per Zealot
            (* 2.0 (ht-fl enemy-dist 'stalker 0.0)) ; sc2-constant: 2.0 supply per Stalker
            (* 4.0 (ht-fl enemy-dist 'immortal 0.0)) ; sc2-constant: 4.0 supply per Immortal
-           (* 2.0 (ht-fl enemy-dist 'sentry 0.0))) ; sc2-constant: 2.0 supply per Sentry
+           (* 6.0 (ht-fl enemy-dist 'carrier 0.0)) ; sc2-constant: 6.0 supply per Carrier
+           (* 2.0 (ht-fl enemy-dist 'sentry 0.0)) ; sc2-constant: 2.0 supply per Sentry
+           (* 2.0 enemy-sb-cnt-main)) ; physics: Shield Battery EMP energy-drain equivalent
         0.0))
   (define mass-queen-ghost-sup-main
     (if (>= (ht-fl enemy-dist 'queen 0.0) 5.0) (* 2.0 (ht-fl enemy-dist 'queen 0.0)) 0.0)) ; sc2-constant: 2.0 supply per mass Transfuse Queen
   (define ghost-target-sup-main
-    (+ (* 0.55 enemy-ghost-hv-sup-main) ; physics: proportional Ghost supply vs HT/Infestor/Viper/Lurker/Ultra/Archon/BL
-       (* 0.18 tvp-ghost-emp-sup-main) ; physics: TvP EMP shield-strip complement
-       (* 0.22 mass-queen-ghost-sup-main) ; physics: mass-Queen Steady Targeting complement
-       (if tvp-templar-or-ghost-ready? 4.0 0.0))) ; physics: 2-Ghost EMP opener when TemplarArchive/GhostAcademy active in TvP
+    (max (if tvp-ghost-emp-triggered? 8.0 0.0) ; physics: W60-P0-2B >= 4 Ghosts (8.0 sup floor, scaling to 4..8 Ghosts) vs TvP EMP targets
+         (+ (* 0.55 enemy-ghost-hv-sup-main) ; physics: proportional Ghost supply vs HT/Infestor/Viper/Lurker/Ultra/Archon/BL
+            (* 0.22 tvp-ghost-emp-sup-main) ; physics: TvP EMP shield-strip complement
+            (* 0.22 mass-queen-ghost-sup-main) ; physics: mass-Queen Steady Targeting complement
+            (if tvp-templar-or-ghost-ready? 4.0 0.0)))) ; physics: 2-Ghost EMP opener when TemplarArchive/GhostAcademy active in TvP
   (define ally-ghost-sup-main
     (* 2.0 (exact->inexact (count-equivalent-units units 'ghost)))) ; sc2-constant: 2.0 supply per Ghost
   ;; W52-P0-1 (#5186383/#5186448): Battlecruiser escrow legality (eliminates 36..62-tick sav=battlecruiser lock).
@@ -6243,7 +6417,8 @@
   ;; W49-OPEN-4 + W51-P1-5 + W54-P0-4B (#5186373): Close residual 95-tick sav=ghost leak strictly to 0!
   (define (ghost-escrow-legal?)
     (and (eq? race 'Terran)
-         (>= enemy-ghost-hv-sup-main 10.0) ; physics: >= 10.0 enemy HV spellcaster/Armored-psionic supply required before Ghost escrow
+         (or (>= enemy-ghost-hv-sup-main 10.0) ; physics: >= 10.0 enemy HV spellcaster/Armored-psionic supply required before Ghost escrow
+             tvp-ghost-emp-triggered?) ; physics: W60-P0-2B TvP HT/Archon/Battery/Shield-Ball EMP trigger allows ready-bank Ghost priority (zero gas-wait!)
          (tech-prereqs-ready? 'ghost rdy units r-upgs) ; physics: all Ghost tech prereqs must be READY
          (> (count-equivalent-structures rdy 'ghost-academy) 0) ; physics: ready Ghost Academy required
          (> (count-equivalent-structures rdy 'barracks-techlab) 0) ; physics: ready Barracks TechLab required
@@ -6256,8 +6431,20 @@
   ;; all upgrade prerequisites are READY, AND avail-gas >= 0.65 * upg_gas_cost!
   (define (upgrade-escrow-legal? up-sym u-slot u-node)
     (define upg-gas (if u-node (step-cmd-gas-cost up-sym u-node) 0))
+    (define zerg-3base-evo-pair-gas-ok?
+      (and (eq? race 'Zerg)
+           (eq? u-slot 'evolution-chamber)
+           (eq? up-sym 'zerg-ground-armor-2) ; physics: 225G +2 Carapace pairing active +2 Weapons needs lower than 146G (65%) threshold under combat drain
+           (or (memq 'zerg-missile-weapons-2 r-upgs) (memq 'zerg-missile-weapons-2 p-upgs)
+               (memq 'zerg-melee-weapons-2 r-upgs) (memq 'zerg-melee-weapons-2 p-upgs))
+           (>= r-bases 3) ; pro-data: >= 3 ready bases with active gas mining sustains open-Evo +2 Carapace pairing
+           (>= workers 38) ; pro-data: >= 38w 3-base Zerg economy avoids gas-starve lock
+           (>= (resource-ledger-g-rate-sec ledger) 5.0) ; physics: >= 5.0 G/s funds 225G in <= 30s
+           (>= (resource-ledger-avail-gas ledger)
+               (inexact->exact (ceiling (* 0.35 (exact->inexact upg-gas))))))) ; physics: >= 35% (79G) prevents Step-6 drain starving paired +2 Carapace without <=65G deadlock
     (define gas-65-ok?
       (or (<= upg-gas 0)
+          zerg-3base-evo-pair-gas-ok?
           (>= (resource-ledger-avail-gas ledger)
               (inexact->exact (ceiling (* 0.65 (exact->inexact upg-gas))))))) ; physics: >= 65% of upgrade gas cost prevents 111-tick gas-starve lock
     (and u-node
@@ -7272,8 +7459,18 @@
     (or (and ts (> (threat-summary-cloak-unit-cnt ts) 0))
         (and (frame-perception? fp)
              (pair? (frame-perception-enemy-cloaked-or-burrowed fp)))))
+  (define confirmed-cloak-threat-cnt-det
+    (confirmed-mobile-cloak-threat-cnt enemy-dist fp))
+  (define det-in-prog-cnt
+    (let ([etas-det (macro-step-input-in-progress-etas-sec input)])
+      (if (and (hash? etas-det) (real? (hash-ref etas-det det-sym #f))) 1 0)))
+  (define zero-det-cloak-emerg?
+    (and (= (+ have-det det-in-prog-cnt) 0) ; physics: W60-P0-2E zero live or in-progress mobile detectors
+         (or (>= confirmed-cloak-threat-cnt-det 3.0) ; physics: >= 3 confirmed Ghosts/DTs/Banshees/Lurkers overrides multi-death backoff (#5187484)
+             (and (>= confirmed-cloak-threat-cnt-det 2.0) (< total-det-deaths 2))))) ; physics: >= 2 confirmed cloak threats overrides single-death cooldown
   (define in-det-multi-death-backoff?
-    (and (>= total-det-deaths 2) ; physics: >= 2 Observer/Overseer/Raven deaths triggers 1008f (45.0s) backoff
+    (and (not zero-det-cloak-emerg?) ; physics: W60-P0-2E never throttle at 0 detectors vs >= 2 confirmed cloak threats
+         (>= total-det-deaths 2) ; physics: >= 2 Observer/Overseer/Raven deaths triggers 1008f (45.0s) backoff
          (> last-loss-frame 0)
          (<= last-loss-frame frame)
          (< (- frame last-loss-frame) CC-DETECTOR-REBUILD-CD-FRAMES))) ; governor-param: 1008f (45.0s) detector multi-death backoff
@@ -7281,22 +7478,23 @@
     (inexact->exact
      (round (compute-mobile-detector-role-cap
              input
-             (if active-cloaked-enemy-seen? (max cloak-risk 0.95) cloak-risk)
+             (if (or active-cloaked-enemy-seen? zero-det-cloak-emerg?) (max cloak-risk 0.95) cloak-risk)
              enemy-dist))))
   (define det-live-cap
     (if (>= total-det-deaths 2) ; physics: >= 2 mobile detector deaths tightens active fleet exposure during backoff
-        (if (or active-cloaked-enemy-seen? (>= cloak-risk 0.90))
+        (if (or active-cloaked-enemy-seen? zero-det-cloak-emerg? (>= cloak-risk 0.90))
             (if (and (>= r-bases 4) (not in-det-multi-death-backoff?))
                 (max 2 (sub1 dyn-det-role-cap-int)) ; physics: >= 4-base cloak wars recover 4..5 detectors after 45s backoff
                 2)
             1)
         dyn-det-role-cap-int))
   (define in-det-rebuild-cooldown?
-    (or in-det-multi-death-backoff?
-        (and (> last-loss-frame 0)
-             (<= last-loss-frame frame)
-             (< (- frame last-loss-frame) CC-DETECTOR-REBUILD-CD-FRAMES)
-             (not active-cloaked-enemy-seen?))))
+    (and (not zero-det-cloak-emerg?) ; physics: W60-P0-2E zero-cd emergency detector rebuild when have-det == 0 vs >= 2 confirmed cloak threats
+         (or in-det-multi-death-backoff?
+             (and (> last-loss-frame 0)
+                  (<= last-loss-frame frame)
+                  (< (- frame last-loss-frame) CC-DETECTOR-REBUILD-CD-FRAMES)
+                  (not active-cloaked-enemy-seen?)))))
   (define det-net-val0
     (compute-marginal-detector-net-value input
                                          #:n-det have-det
@@ -7325,7 +7523,8 @@
     (define det-tier
       (cond
         [(>= have-det 3) 'T2-macro] ; physics: 4th..6th outer-prong detectors scale at T2-macro after core T1 reservations
-        [(or active-cloaked-enemy-seen?
+        [(or zero-det-cloak-emerg? ; physics: W60-P0-2E emergency T0-survival rebuild at 0 detectors vs >= 2 confirmed cloak threats
+             active-cloaked-enemy-seen?
              (and (= last-loss-frame 0) (>= cloak-risk CC-DETECTOR-URGENT-THRESH)))
          'T0-survival]
         [(>= cloak-risk CC-DETECTOR-CLOAK-LO)
@@ -7369,9 +7568,9 @@
                          (< total-det-deaths 2) ; physics: never batch multiple detectors after >= 2 deaths
                          (> (ledger-open-slot-count ledger dslot) 0))
                 (loop-det (add1 cur-n)))]
-             [(and (= cur-n have-det) (>= cloak-risk CC-DETECTOR-CLOAK-LO))
+             [(and (= cur-n have-det) (or zero-det-cloak-emerg? (>= cloak-risk CC-DETECTOR-CLOAK-LO)))
               (ledger-reserve! ledger dreq)])))]
-      [(>= cloak-risk CC-DETECTOR-CLOAK-LO)
+      [(or zero-det-cloak-emerg? (>= cloak-risk CC-DETECTOR-CLOAK-LO))
        (try-promote-tech! det-sym det-tier 'detector-prereq)]))
 
   ;; Per-base mineral-line static AA/detection (`spore-crawler` / `photon-cannon` / `missile-turret`)
@@ -8420,7 +8619,8 @@
                 (ht-fl enemy-dist 'lurker-burrowed 0.0))
              0.05))) ; physics: 0 enemy Colossus / Lurker
   (define tvp-real-emp-targets?
-    (or (>= (+ (ht-fl enemy-dist 'archon 0.0) (ht-fl enemy-dist 'high-templar 0.0)) 1.0) ; physics: >= 1 Archon/HT demands EMP
+    (or tvp-ghost-emp-triggered? ; physics: W60-P0-2B >= 2 HT / >= 2 Archon / >= 4 Batteries / >= 24 sup Stalker+Immortal+Carrier on >= 3b or >= 8:00
+        (>= (+ (ht-fl enemy-dist 'archon 0.0) (ht-fl enemy-dist 'high-templar 0.0)) 1.0) ; physics: >= 1 Archon/HT demands EMP
         (>= (ht-fl enemy-dist 'zealot 0.0) 8.0) ; pro-data: >= 8 Chargelots demands AoE EMP shield strip
         (and sum (> (ht-int (opponent-world-summary-known-bldg-counts sum) 'templar-archive 0) 0))
         (>= (macro-step-input-supply-used input) 130))) ; pro-data: >= 130 supply late-game TvP Ghost transition
@@ -8431,11 +8631,15 @@
              (>= (+ (ht-fl enemy-dist 'archon 0.0) (ht-fl enemy-dist 'high-templar 0.0)) 1.0) ; physics: >= 1 Archon/HT demands EMP
              (>= (ht-fl enemy-dist 'zealot 0.0) 8.0) ; pro-data: >= 8 Chargelots demands AoE EMP shield strip
              (>= (ht-fl comp-mix 'ghost 0.0) CC-COUNTER-TECH-WEIGHT-MIN))))
+  (define tvp-ghost-emp-urgent?
+    (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases))
   (define tvp-ghost-emp-econ-ok?
     (and tvp-ghost-emp-due?
          tvp-real-emp-targets?
-         (>= (count-equivalent-structures (live-total-bldg-counts) 'barracks) 5) ; pro-data: >= 5 Barracks backbone before GhostAcademy
+         (>= (count-equivalent-structures (live-total-bldg-counts) 'barracks)
+             (if tvp-ghost-emp-urgent? 3 5)) ; pro-data: W60-P0-2B >= 3 Rax for urgent HT/Archon/Battery/Carrier EMP, >= 5 Rax backbone for pure Stalker/Immortal shield-ball
          (or (and (>= r-bases 3) (>= workers 38)) ; pro-data: >= 3 bases unlocks TvP GhostAcademy
+             (and tvp-ghost-emp-triggered? (>= frame 10752) (>= workers 38) (>= (resource-ledger-avail-gas ledger) 100)) ; pro-data: >= 8:00 pinned TvP unlocks GhostAcademy
              (and (>= r-bases 2)
                   (>= workers 44) ; pro-data: >= 44w 2-base pinned TvP economy unlocks GhostAcademy
                   (>= (resource-ledger-avail-gas ledger) 150))))) ; physics: >= 150G funds GhostAcademy + Ghost gas without starving Bio
@@ -9023,6 +9227,12 @@
                                 'T1-core]
                                [else 'T2-macro])
                              'counter-unit-tech))))
+    ;; W60-P0-2B (#5188742/#5188638/#5188716): Promote Ghost Academy at T1-core on TvP EMP triggers
+    (when (and tvp-ghost-emp-triggered?
+               tvp-ghost-emp-econ-ok?
+               (> (count-equivalent-structures rdy 'barracks) 0)
+               (= (count-equivalent-structures (live-total-bldg-counts) 'ghost-academy) 0))
+      (try-promote-tech! 'ghost-academy 'T1-core 'tvp-ghost-emp-academy))
     ;; W55-P0-1B (#5185902): Against >= 8 Siege Tanks past 10:00, promote Stargate -> Fleet Beacon at T1-core for Tempest/Carrier wing!
     (when (and pvt-late-heavy-tank-main?
                (>= r-bases 3)
@@ -9682,6 +9892,17 @@
          (>= (count-equivalent-units units 'lurker) 2) ; physics: >= 2 standing Lurkers unlock Seismic Spines & Adaptive Talons at T1-core
          (or (upg-not-started-or-higher? 'seismic-spines)
              (upg-not-started-or-higher? 'adaptive-talons))))
+  ;; W60-P0-2A (#5188638/#5187909): Once Stimpack is done/in-progress and BarracksTechLab is ready & open,
+  ;; exempt Combat Shield from E-Bay starvation & concurrent-upgrade caps so Marines hit 55 HP on time!
+  (define ready-terran-combat-shield-uncond?
+    (and (eq? race 'Terran)
+         (not (eq? posture 'defend-worker-rush))
+         (not acute-main-breach-upg?)
+         (tech-satisfied? 'stimpack rdy tot units r-upgs p-upgs 1)
+         (not (tech-satisfied? 'combat-shield rdy tot units r-upgs p-upgs 1))
+         (> (count-equivalent-structures rdy 'barracks-techlab) 0)
+         (> (ledger-open-slot-count ledger 'barracks-techlab) 0)
+         (> (ht-fl upg-roi-ht 'combat-shield -1000.0) 0.0)))
   (define step5-idle-bay-only-under-pressure?
     (and idle-ready-bay-lvl1-start?
          imminent-home-danger?
@@ -9689,6 +9910,7 @@
          (not foundational-pressure-ready?)
          (not ready-ta-psi-storm-uncond?)
          (not ready-hive-lurker-upg-uncond?)
+         (not ready-terran-combat-shield-uncond?)
          (not step5-zerg-evo-push-ok?)))
   (when (and (not (and suspect-corner-float?
                        (< ally-flyer-aa-sup 8.0)
@@ -9698,17 +9920,20 @@
                  idle-ready-bay-lvl1-start?
                  ready-ta-psi-storm-uncond?
                  ready-hive-lurker-upg-uncond?
+                 ready-terran-combat-shield-uncond?
                  (and post-opening-or-handoff? (> best-foundational-upg-roi 0.0)))
              (or (not imminent-home-danger?)
                  mature-econ-upg-override?
                  foundational-pressure-ready?
                  ready-ta-psi-storm-uncond?
                  ready-hive-lurker-upg-uncond?
+                 ready-terran-combat-shield-uncond?
                  step5-zerg-evo-push-ok?
                  idle-ready-bay-lvl1-start?)
              (or (> best-foundational-upg-roi 0.0) ; physics: positive ROI on Stimpack/Shield/Charge/Storm/Hooks schedules immediately!
                  ready-ta-psi-storm-uncond?
                  ready-hive-lurker-upg-uncond?
+                 ready-terran-combat-shield-uncond?
                  (>= ally-sup s-safe)
                  (>= workers 34) ; pro-data: >= 34w unlocks +1/+2 & secondary unit upgrades when home is safe
                  step5-zerg-evo-push-ok?
@@ -9791,7 +10016,7 @@
           (zerg-live-missile-vs-melee-supply units)
           (values 0.0 0.0)))
     (define z-missile-dominant-s5?
-      (and (eq? race 'Zerg) (> z-live-missile-s5 z-live-melee-s5))) ; physics: W58-P0-3C(v) Missile supply > Melee supply strictly prefers Missile track (#5187318)
+      (zerg-missile-track-preferred? input comp-mix)) ; physics: W58-P0-3C(v) + W60-P0-2C Missile dominance / ready Warren+HydraDen prefers Missile track (#5187318/#5187484)
     (define zerg-melee1-extra-upgs
       (if (eq? race 'Zerg)
           (append
@@ -9822,10 +10047,13 @@
                      (or (not (eq? up 'blink)) blink-allowed?)
                      (or (not (eq? up 'stimpack)) (not defer-stim-defend-rush-s5?))
                      (or (not (eq? up 'weapon-refit)) (has-live-or-building-battlecruiser? input units ledger)) ; physics: W58-P0-3C(iv) never research Yamato with 0 live/building BCs
+                     (or (not (eq? up 'personal-cloaking)) (>= (count-equivalent-units units 'ghost) 1)) ; physics: W60-P0-2B never research Personal Cloaking with 0 live Ghosts
+                     (or (not (eq? up 'concussive-shells)) (not capital-or-heavy-air-active?) (>= (resource-ledger-avail-gas ledger) 250)) ; physics: W60-P0-2A ground Marauder slow never drains <250G AA gas vs capital/heavy air
                      (or (not (eq? up 'flux-vanes)) (not (or pvt-cvw-mech-main? pvp-zero-void-ray-main?))))) ; physics: W58-P0-3C(iii) suppress VoidRay speed upgrade when VoidRays zeroed
               (remove-duplicates
                (append (if ready-ta-psi-storm-uncond? '(psi-storm) '())
                        (if ready-hive-lurker-upg-uncond? '(seismic-spines adaptive-talons) '())
+                       (if ready-terran-combat-shield-uncond? '(combat-shield) '())
                        (if capital-or-heavy-air-active?
                            (append pos-roi-upgs comp-upgs live-army-upgs filtered-chain-upgs)
                            (append zerg-melee1-extra-upgs pos-roi-upgs live-army-upgs comp-upgs chain-upgs))))))
@@ -9925,6 +10153,17 @@
          (if (and ready-ta-psi-storm-uncond? (eq? up 'psi-storm))
              1800.0 ; physics: W55-P0-1A ready TemplarArchive starts Psi Storm ahead of filler upgrades
              0.0)
+         (if (and ready-terran-combat-shield-uncond? (eq? up 'combat-shield))
+             1200.0 ; physics: W60-P0-2A ready BarracksTechLab starts Combat Shield ahead of E-Bay starvation once Stimpack done/in-progress
+             0.0)
+         (if (and (eq? race 'Terran)
+                  (eq? up 'concussive-shells)
+                  (not idle-ready-bay-lvl1-start?) ; physics: keep E-Bay +1 Weapons on schedule ahead of Concussive Shells
+                  (not capital-or-heavy-air-active?) ; physics: ground Marauder slow never preempts anti-air upgrades
+                  (> (ledger-open-slot-count ledger 'barracks-techlab) 0)
+                  (> (ht-fl upg-roi-ht 'concussive-shells -1000.0) 0.0))
+             420.0 ; physics: W60-P0-2A keep open BarracksTechLab researching 50M/50G Concussive Shells for Marauders once +1 Weapons started
+             0.0)
          (if (and (memq up '(protoss-ground-weapons-2 protoss-ground-weapons-3
                              protoss-air-weapons-2 protoss-air-weapons-3))
                   (tech-prereqs-ready? up rdy units r-upgs))
@@ -9984,8 +10223,8 @@
         [(< workers 42) 2] ; pro-data: <= 2 concurrent upgrades below 42w preserves 6m army/worker curve
         [else 3])) ; pro-data: <= 3 concurrent upgrades at >= 42w on 2 bases
     (define max-concurrent-upgs
-      (if (or ready-ta-psi-storm-uncond? ready-hive-lurker-upg-uncond?)
-          (max max-concurrent-upgs0 (add1 (length p-upgs))) ; physics: W55-P0-1A + W59-P0-2B ready TA / Hive+LurkerDen never waits for Forge/Evo queue cap
+      (if (or ready-ta-psi-storm-uncond? ready-hive-lurker-upg-uncond? ready-terran-combat-shield-uncond?)
+          (max max-concurrent-upgs0 (add1 (length p-upgs))) ; physics: W55-P0-1A + W59-P0-2B + W60-P0-2A ready TA / Hive+LurkerDen / CombatShield never waits for Forge/Evo/EBay cap
           max-concurrent-upgs0))
     (define open-cap-aa-slots-step5
       (+ (ledger-open-slot-count ledger 'stargate)
@@ -10028,7 +10267,8 @@
                  (or (not step5-idle-bay-only-under-pressure?)
                      (idle-ready-bay-lvl1-weapons-sym? up)
                      (and ready-ta-psi-storm-uncond? (eq? up 'psi-storm))
-                     (and ready-hive-lurker-upg-uncond? (memq up '(seismic-spines adaptive-talons)))) ; physics: under pressure, fast-track +1 Weapons / Psi Storm / Hive Lurker upgs
+                     (and ready-hive-lurker-upg-uncond? (memq up '(seismic-spines adaptive-talons)))
+                     (and ready-terran-combat-shield-uncond? (eq? up 'combat-shield))) ; physics: under pressure, fast-track +1 Weapons / Psi Storm / Hive Lurker / Combat Shield
                  (or (null? scheduled-upgs-rev)
                      (>= (resource-ledger-avail-min ledger) 200)) ; physics: keep mineral liquidity for army after 1st upg
                  (not (tech-satisfied? up rdy tot units r-upgs p-upgs 1))
@@ -10066,6 +10306,8 @@
             (and ready-ta-psi-storm-uncond? (eq? up 'psi-storm)))
           (define ready-hive-lurker-this-upg?
             (and ready-hive-lurker-upg-uncond? (memq up '(seismic-spines adaptive-talons))))
+          (define ready-terran-combat-shield-this-upg?
+            (and ready-terran-combat-shield-uncond? (eq? up 'combat-shield)))
           (define zerg-hive-plus3-chain?
             (and (eq? race 'Zerg)
                  (> (count-equivalent-structures rdy 'hive) 0)
@@ -10116,6 +10358,7 @@
           (define upg-tier
             (if (or ready-ta-psi-storm-this-upg? ; physics: W55-P0-1A unconditional T1-core Psi Storm on ready TemplarArchive
                     ready-hive-lurker-this-upg? ; physics: W59-P0-2B unconditional T1-core Seismic Spines / Adaptive Talons on ready Hive+LurkerDen (#5187910)
+                    ready-terran-combat-shield-this-upg? ; physics: W60-P0-2A unconditional T1-core Combat Shield once Stimpack done/in-progress (#5188638)
                     zerg-dual-evo-open-slot-save?
                     on-schedule-bay-scaling-upg?
                     (and (not zerg-peaceful-drone-ramp-guard?)
@@ -10158,7 +10401,9 @@
           (define step5-core-hm
             (if (or ready-ta-psi-storm-this-upg? ; physics: W55-P0-1A ready TemplarArchive schedules Psi Storm ahead of Robo/Stargate filler
                     ready-hive-lurker-this-upg? ; physics: W59-P0-2B ready Hive+LurkerDen schedules Seismic Spines / Adaptive Talons at T1-core (#5187910)
+                    ready-terran-combat-shield-this-upg? ; physics: W60-P0-2A ready BarracksTechLab schedules Combat Shield exempt from E-Bay/headroom starvation
                     (and capital-or-heavy-air-active?
+                         (not (memq up '(concussive-shells personal-cloaking))) ; physics: ground side-upgrades never starve open FactoryTechLab Thor / Starport AA
                          (>= ally-sup (* 0.75 s-safe)) ; governor-param: >= 0.75x AA parity unlocks dual-Armory ship/vehicle upgrades
                          (>= r-bases 3)) ; pro-data: >= 3 bases anti-capital upgrade scaling
                     on-schedule-bay-scaling-upg? ; physics: W51-P0-1 idle Forge/EBay/Evo/Armory +1/+2/+3 scaling does not stall behind 275-300M headroom
@@ -10178,6 +10423,7 @@
           (define starving-open-first-splash-slot?
             (and (not ready-ta-psi-storm-this-upg?) ; physics: W55-P0-1A ready TemplarArchive never stalls Psi Storm behind Robo/Gateway filler
                  (not ready-hive-lurker-this-upg?) ; physics: W59-P0-2B ready Hive+LurkerDen never stalls Seismic/Talons behind Evo/Viper reserves (#5187910)
+                 (not ready-terran-combat-shield-this-upg?) ; physics: W60-P0-2A ready BarracksTechLab never stalls Combat Shield behind E-Bay/Tank reserves (#5188638)
                  (or (and (> step5-core-hm 0)
                           (not (memq up '(warp-gate-research charge psi-storm stimpack combat-shield metabolic-boost)))
                           (< (resource-ledger-avail-min ledger)
@@ -10285,6 +10531,7 @@
                           (< (ledger-open-slot-count ledger 'townhall) 2)) ; physics: keep >= 1 TownHall slot free for Lair -> Hive morph
                      (and (eq? race 'Zerg)
                           (eq? up 'zerg-missile-weapons-1)
+                          (not z-missile-dominant-s5?) ; physics: W60-P0-2C never lock Missile+1 behind early-Ling Melee+1/+2 once Missile track preferred
                           (or (memq 'zerg-melee-weapons-1 r-upgs)
                               (memq 'zerg-melee-weapons-1 p-upgs))
                           (or (and (not (memq 'zerg-ground-armor-1 r-upgs))
@@ -10306,9 +10553,7 @@
                                    (or (and (not (memq 'zerg-ground-armor-2 r-upgs))
                                             (not (memq 'zerg-ground-armor-2 p-upgs)))
                                        (and (not (memq 'zerg-missile-weapons-2 r-upgs))
-                                            (not (memq 'zerg-missile-weapons-2 p-upgs))))))
-                          (or (< avail-g-now 325) ; physics: < 325G (100G +1 Melee + 225G +2 Missile/Armor)
-                              (<= (ledger-open-slot-count ledger 'evolution-chamber) 1))) ; physics: <= 1 open Evo finishes active Missile+Armor +2 track first
+                                            (not (memq 'zerg-missile-weapons-2 p-upgs))))))) ; physics: finish active Missile+Armor +2/+2 pair before cross-track Melee +1
                      (and (eq? race 'Zerg)
                           (let* ([cur-open-evo-slots (ledger-open-slot-count ledger 'evolution-chamber)]
                                  [total-rdy-evos-lp (count-equivalent-structures rdy 'evolution-chamber)]
@@ -10529,6 +10774,7 @@
                   (when (and (not (slot-has-active-reservation? ledger uslot))
                              (or ready-ta-psi-storm-this-upg?
                                  ready-hive-lurker-this-upg?
+                                 ready-terran-combat-shield-this-upg?
                                  (and (< existing-upg-resvs max-upg-resvs)
                                       (<= (length (resource-ledger-reservations ledger)) max-tot-resvs)))
                              (not (and (eq? race 'Zerg)
@@ -10545,15 +10791,18 @@
                                        (>= (resource-ledger-avail-gas ledger) 250))) ; physics: >= 250G gas float feeds Larva units instead of locking minerals
                              (or ready-ta-psi-storm-this-upg?
                                  ready-hive-lurker-this-upg?
+                                 ready-terran-combat-shield-this-upg?
                                  mature-scaling-save-ok?
                                  (>= upg-w-fund CC-FUND-RES-DISCOUNT-FLOOR))
                              (or ready-ta-psi-storm-this-upg?
                                  ready-hive-lurker-this-upg?
+                                 ready-terran-combat-shield-this-upg?
                                  foundational-combat-upg?
                                  mature-scaling-save-ok?
                                  (< eff-raid-anchor-urg 450.0)) ; physics: protect early <3b gas vs mobile raiders
                              (or ready-ta-psi-storm-this-upg?
                                  ready-hive-lurker-this-upg?
+                                 ready-terran-combat-shield-this-upg?
                                  (and foundational-combat-upg? (> u-roi 0.0))
                                  mature-scaling-save-ok?
                                  (and (>= g-upgrades CC-GOAL-UPG-RESERVE-FLOOR)
@@ -10565,7 +10814,7 @@
                                  (and (>= workers 36) (<= w-def 5)) ; pro-data: >= 36w & <= 5w deficit reserves upgrades
                                  (>= workers (if zerg-peaceful-6m-guard? zerg-peaceful-resv-w-floor 46)) ; pro-data: >= 38w/50w peaceful Zerg / >= 46w P/T reserves +1/+2/+3 continuously
                                  (and (>= workers 34) (>= frame 8176) (not has-level1-upg?)) ; pro-data: >= 6:05 overdue +1 catchup
-                                 (memq up '(stimpack combat-shield warp-gate-research blink metabolic-boost))
+                                 (memq up '(stimpack combat-shield concussive-shells warp-gate-research blink metabolic-boost))
                                  (and (eq? up 'charge)
                                       (>= (ht-fl comp-mix 'zealot 0.0) 0.15) ; pro-data: >= 15% Zealot share before forcing Charge
                                       (< air-share 0.50)))) ; physics: skip forced Charge vs >= 50% flying enemy
@@ -11321,9 +11570,9 @@
               (= (count-equivalent-units units 'battlecruiser) 0)))
        (define open-first-splash-u?
          (or (and (eq? u 'ghost)
-                  tvp-ghost-emp-due?
+                  (or tvp-ghost-emp-due? tvp-ghost-emp-triggered?)
                   (> w 0.10) ; governor-param: > 0.10 active TvP Ghost EMP share
-                  (< have-cnt 3)) ; pro-data: first 3 Ghosts take BarracksTechLab priority ahead of extra Marauders
+                  (< have-cnt (if tvp-ghost-emp-triggered? 4 3))) ; pro-data: W60-P0-2B first 4 TvP EMP Ghosts (3 default) take BarracksTechLab priority ahead of extra Marauders
              (and pvp-midgame-robo-splash-due?
                   pvp-robo-splash-frontline-ready?
                   (memq u '(colossus disruptor))
@@ -11447,6 +11696,8 @@
            [(and terran-tvt-air-ctrl-deficit? (memq u '(viking viking-fighter)))
             (max raw-def (min (max 0.0 (- viking-target-sup-cap-main have-sup))
                               (+ 5.0 (* 0.25 s-army-target))))] ; physics: TvT Tank-line air-control Viking parity ahead of excess Medivac/Liberator
+           [(and (eq? u 'ghost) open-first-splash-u?)
+            (max raw-def (+ 4.5 (* 0.24 s-army-target)))] ; physics: W60-P0-2B EMP Ghosts stay prioritized on BarracksTechLab even alongside Carrier air
            [(and (or capital-or-heavy-air-active? flying-enemy-bldg? suspect-corner-float?)
                  (aa-capable-combat-unit? u)
                  (or imminent-home-danger? (not (eq? u 'queen))))
@@ -11695,10 +11946,14 @@
           emergency-aa-order))
        (define all-aa (append existing-aa extra-aa))
        (define ordered-aa
-         (if (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)) ; physics: mobile air hunters first until >= 8.0 supply
-             (append (filter (lambda (v) (mobile-air-hunter-unit? (vector-ref v 0))) all-aa)
-                     (filter (lambda (v) (not (mobile-air-hunter-unit? (vector-ref v 0)))) all-aa))
-             all-aa))
+         (cond
+           [(and suspect-corner-float? (< ally-flyer-aa-sup 8.0)) ; physics: mobile air hunters first until >= 8.0 supply
+            (append (filter (lambda (v) (mobile-air-hunter-unit? (vector-ref v 0))) all-aa)
+                    (filter (lambda (v) (not (mobile-air-hunter-unit? (vector-ref v 0)))) all-aa))]
+           [(and thor-needs-open-fac-tl? (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main)))
+            (append (filter (lambda (v) (eq? (vector-ref v 0) 'thor)) all-aa)
+                    (filter (lambda (v) (not (eq? (vector-ref v 0) 'thor))) all-aa))] ; physics: W57-P0-1 keep 11t HIP Thor ahead of Ghost/Viking when Thor comes from extra-aa
+           [else all-aa]))
        (define existing-gnd
          (filter (lambda (v) (not (aa-capable-combat-unit? (vector-ref v 0)))) deficit-ranked-with-med))
        (define interleave-bl-ahead-of-aa?
@@ -12015,9 +12270,9 @@
     (define aa-u? (aa-capable-combat-unit? u))
     (define first-splash-prio?
       (or (and (eq? u 'ghost)
-               tvp-ghost-emp-due?
+               (or tvp-ghost-emp-due? tvp-ghost-emp-triggered?)
                (ghost-escrow-legal?)
-               (< (count-equivalent-units units 'ghost) 3)) ; pro-data: first 3 TvP Ghosts train at T1-core on ready GhostAcademy
+               (< (count-equivalent-units units 'ghost) (if tvp-ghost-emp-triggered? 4 3))) ; pro-data: W60-P0-2B first 4 TvP EMP Ghosts (3 default) train at T1-core on ready GhostAcademy
           (and pvp-midgame-robo-splash-due?
                pvp-robo-splash-frontline-ready?
                (memq u '(colossus disruptor))
@@ -12187,7 +12442,7 @@
                  (and ghost-demands-rax-tl?
                       (>= (resource-ledger-avail-gas ledger) 125) ; physics: >= 125G Ghost gas ready right now
                       (< (resource-ledger-avail-min ledger) 150) ; physics: < 150M holds minerals so Marauder cannot Zeno-steal Ghost
-                      (or (< (count-equivalent-units units 'ghost) 3) ; pro-data: protect first 3 EMP Ghosts
+                      (or (< (count-equivalent-units units 'ghost) (if tvp-ghost-emp-triggered? 4 3)) ; pro-data: W60-P0-2B protect first 4 EMP Ghosts (3 default)
                           (<= (ledger-open-slot-count ledger 'barracks-techlab) 1))))))
       (define filler-on-demanded-techlab?
         (and (not allow-early-hellion-vs-reapers?)
@@ -13297,6 +13552,17 @@
          (max 0 (min (resource-ledger-avail-supply ledger)
                      (- (- SC2-MAX-SUPPLY eff-resv)
                         (+ (inexact->exact (ceiling (macro-step-input-supply-used input))) com-sup)))))]))
+  ;; W60-P0-2D (#5188432): In ZvZ once Roach/Hydra/Lurker tech is online and enemy fields
+  ;; >= 8 Roaches+Ravagers+Hydras or >= 2 Lurkers, block Larva/high-bank Zergling dumps while gas flows.
+  (define zvz-enemy-rhl-anti-ling-main?
+    (and (eq? race 'Zerg)
+         (eq? enemy-race 'Zerg)
+         (> (+ (count-equivalent-structures rdy 'roach-warren)
+               (count-equivalent-structures rdy 'hydralisk-den)
+               (count-equivalent-structures rdy 'lurker-den))
+            0) ; physics: preserve < 5:00 Ling/Bane defense before RoachWarren/HydraDen/LurkerDen ready
+         (or (>= enemy-roach-hydra-cnt-main 8.0) ; physics: >= 8 Roaches+Ravagers+Hydras shred 35-HP Zerglings (#5188432)
+             (>= enemy-lurker-cnt-main 2.0)))) ; physics: >= 2 burrowed Lurkers vaporize melee Zerglings
   (when (and (eq? race 'Zerg)
              handoff-active?
              allow-larva-flush?
@@ -13307,6 +13573,10 @@
                       (not (and (eq? flush-u 'zergling)
                                 (or (and zerg-fort-cap-air-endgame-pre?
                                          (< (ht-fl comp-mix 'zergling 0.0) 0.05)) ; physics: stop feeding Zerglings into >= 6 Cannons + capital air past 8:00
+                                    (and zvz-enemy-rhl-anti-ling-main?
+                                         ready-gas-larva-sink?
+                                         (or (< (resource-ledger-avail-min ledger) 900) ; physics: W60-P0-2D < 900M avoids dumping Larvae into Zerglings vs ZvZ Roach+Hydra+Lurker (#5188432)
+                                             (>= (resource-ledger-avail-gas ledger) 50))) ; physics: >= 50G gas bank routes Larvae to Roaches/Hydras
                                     (and (>= enemy-pf-cnt-pre 1.0)
                                          ready-gas-larva-sink?
                                          (or (< (resource-ledger-avail-min ledger) 900) ; physics: <900M avoids dumping Larvae into Zerglings vs PF while Roach/Hydra ready
@@ -13488,6 +13758,9 @@
                       (not (and (eq? bu 'zergling)
                                 (or (and zerg-fort-cap-air-endgame-pre?
                                          (< (ht-fl comp-mix 'zergling 0.0) 0.05)) ; physics: stop dumping banked minerals into Zerglings vs Cannon+Tempest walls
+                                    (and zvz-enemy-rhl-anti-ling-main?
+                                         ready-gas-larva-sink?
+                                         (>= (resource-ledger-avail-gas ledger) 50)) ; physics: W60-P0-2D >= 50G bank avoids dumping Zerglings into ZvZ Roach+Hydra+Lurker (#5188432)
                                     (and (>= enemy-pf-cnt-pre 1.0)
                                          ready-gas-larva-sink?
                                          (< (ht-fl comp-mix 'zergling 0.0) 0.08))))) ; physics: stop dumping banked minerals into Zerglings vs Planetary Fortress

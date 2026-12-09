@@ -9108,6 +9108,267 @@
                       (macro-step-output-posture out-vct-act)
                       (macro-step-output-target-bases out-vct-act))))
 
+;; =============================================================================
+;; Wave 60 Lane 3: W60-P0-3A..C (TvZ NatCC Gate + TH Morph Dedup, Terran
+;; Factory-vs-Barracks Balance & sav=factory Deadlock Fix, Zerg Pre-3rd Spore
+;; Panic Pruner & Post-Collapse B* Clamp)
+;; =============================================================================
+(printf "[W60-L3] Verifying Wave 60 Lane 3 TvZ NatCC Gate, Terran Fac/Rax & sav=factory, Zerg 3rd/Spore & B* Clamp...\n")
+(let ()
+  ;; (1a-1b) W60-P0-3A (#5188631): TvZ opening during live OrbitalCommand morph (`tot` has both
+  ;; command-center=1 and orbital-command=1 + fp order 1516) dedups total-bases=1, holds Natural
+  ;; CC escrow ahead of [20 factory]/[21 barracks-techlab]/[23 refinery], commits CC at 410M, and
+  ;; unlocks Factory + BarracksTechLab once total-bases=2!
+  (define morphing-cc-60
+    (hash-set (hash-set (mk-fp-unit 60101 'command-center 32.0 32.0) 'order-ability-id 1516)
+              'orders (list (hasheq 'ability-id 1516))))
+  (define fp-tvz-oc-60
+    (build-frame-perception
+     2688
+     (list (mk-fp-unit 60102 'scv 32.0 32.0) (mk-fp-unit 60103 'reaper 80.0 80.0))
+     (list morphing-cc-60 (mk-fp-unit 60104 'supply-depot 36.0 32.0)
+           (mk-fp-unit 60105 'barracks 38.0 34.0) (mk-fp-unit 60106 'refinery 30.0 36.0))
+     '() '() #:race 'Terran #:minerals 300 #:vespene 100 #:supply-used 20 #:supply-cap 23))
+  (define inp-tvz-300
+    (mk-step-input #:frame 2688 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 300 #:gas 100 #:supply-used 20 #:supply-cap 23
+                   #:mineral-harvesters 15 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'command-center 1 'supply-depot 1 'barracks 1 'refinery 1)
+                   #:total-bldgs (hasheq 'command-center 1 'orbital-command 1 'supply-depot 1 'barracks 1 'refinery 1)
+                   #:open-slots (hasheq 'worker 15 'barracks-bare 1)
+                   #:units (hasheq 'scv 19 'reaper 1)
+                   #:produced-units (hasheq 'reaper 1)
+                   #:perception fp-tvz-oc-60))
+  (define-values (w-tvz-oc _sc-tvz-oc) (build-bo-eval-world-and-scouts (make-macro-engine-state) inp-tvz-300))
+  (check-equal? (bo-eval-world-total-bases w-tvz-oc) 1
+                "w60-l3-1a: Live OC morph with tot={cc:1, oc:1} dedups total-bases to 1 (never inflated to 2)")
+  (define out-tvz-300 (step-macro-engine! (make-macro-engine-state) inp-tvz-300))
+  (define ords-tvz-300 (macro-step-output-orders out-tvz-300))
+  (check-true (and (reservations-have-sym? (macro-step-output-reservations out-tvz-300) 'command-center)
+                   (not (orders-have-sym? ords-tvz-300 'factory))
+                   (not (orders-have-sym? ords-tvz-300 'barracks-techlab))
+                   (not (orders-have-sym? ords-tvz-300 'refinery)))
+              (format "w60-l3-1b: TvZ at 20sup/300M during OC morph holds Natural CC escrow and blocks Factory/TechLab/Gas2 (ords=~a resv=~a)"
+                      (map macro-order-sym ords-tvz-300) (macro-step-output-reservations out-tvz-300)))
+  (define out-tvz-410
+    (step-macro-engine! (make-macro-engine-state)
+                        (struct-copy macro-step-input inp-tvz-300 [minerals 410] [supply-used 19])))
+  (define out-tvz-2base
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (struct-copy macro-step-input inp-tvz-300
+                  [minerals 250] [supply-used 21] [supply-cap 31]
+                  [total-bldg-counts (hasheq 'command-center 2 'orbital-command 1 'supply-depot 1 'barracks 1 'refinery 1)])))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-tvz-410) 'command-center)
+                   (orders-have-sym? (macro-step-output-orders out-tvz-2base) 'factory))
+              (format "w60-l3-1c: TvZ commits Natural CC at 410M and unlocks [20 factory] once Natural CC started (410=~a 2b=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-tvz-410))
+                      (map macro-order-sym (macro-step-output-orders out-tvz-2base))))
+
+  ;; (2a-2d) W60-P0-3B (#5187909 & #5188631): Bio-Tank TvZ caps Factories <= 2 until >= 5 Rax
+  ;; (preserving TvT Tank parity), spills Factory #3+ to non-Main expansion pad, and breaks
+  ;; sav=factory refusal/15s stall deadlocks cleanly!
+  (define owm-60-z-armored
+    (mk-owm-summary #:frame 11200 #:enemy-race 'Zerg #:confirmed-bases 4
+                    #:believed-army-sup 46 #:believed-army-val 3000
+                    #:known-units (hasheq 'roach 10 'hydralisk 8 'lurker 4)))
+  (define inp-60-4rax
+    (mk-step-input #:frame 11200 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 450 #:gas 250 #:supply-used 100 #:supply-cap 130
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 10 'refinery 4
+                                         'barracks 4 'barracks-techlab 2 'barracks-reactor 2
+                                         'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 3 'factory-techlab 0)
+                   #:units (hasheq 'scv 48 'marine 24 'marauder 6 'siege-tank 4 'medivac 4)
+                   #:owm owm-60-z-armored))
+  (define ldg-60-4rax (make-resource-ledger inp-60-4rax))
+  (run-infra-scaler! ldg-60-4rax inp-60-4rax #f (worker-expand-plan 'macro-expand 60 4 24.0 44.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.45 'marauder 0.15 'siege-tank 0.30 'medivac 0.10))
+  (check-true (and (not (ormap (lambda (r) (eq? (ledger-request-id r) 'factory)) (ledger-committed-requests ldg-60-4rax)))
+                   (not (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'factory)) (resource-ledger-reservations ldg-60-4rax)))
+                   (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks)) (ledger-committed-requests ldg-60-4rax)))
+              "w60-l3-2a: 3-base TvZ Bio-Tank with 4 Barracks caps Factories <= 2 and adds Barracks #5 first (#5187909)")
+  (define owm-60-tvt-tanks
+    (mk-owm-summary #:frame 11200 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 42 #:believed-army-val 3000
+                    #:known-units (hasheq 'siege-tank 6 'marine 24)))
+  (define inp-60-tvt (struct-copy macro-step-input inp-60-4rax [enemy-race 'Terran] [owm owm-60-tvt-tanks]))
+  (define ldg-60-tvt (make-resource-ledger inp-60-tvt))
+  (run-infra-scaler! ldg-60-tvt inp-60-tvt #f (worker-expand-plan 'macro-expand 60 3 24.0 40.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.40 'siege-tank 0.40 'viking-fighter 0.20))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'factory)) (ledger-committed-requests ldg-60-tvt))
+              "w60-l3-2b: TvT Tank parity (W58-P1-4C) remains exempt from TvZ/TvP Bio-Tank Factory cap")
+  (define anc-60-spill (hasheq 'main '(32.0 . 32.0) 'natural '(56.0 . 32.0) 'third '(80.0 . 40.0)))
+  (define inp-60-4b-fac3
+    (mk-step-input #:frame 14000 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 450 #:gas 260 #:supply-used 120 #:supply-cap 154
+                   #:mineral-harvesters 40 #:gas-harvesters 15
+                   #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 12 'refinery 5
+                                         'barracks 5 'barracks-techlab 2 'barracks-reactor 3
+                                         'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 40 'townhall-any 4 'factory-techlab 0)
+                   #:units (hasheq 'scv 55 'marine 34 'marauder 8 'siege-tank 5 'medivac 4)
+                   #:anchors-xy anc-60-spill #:owm (mk-owm-summary #:frame 14000 #:enemy-race 'Zerg #:confirmed-bases 4)))
+  (define ldg-60-fac3 (make-resource-ledger inp-60-4b-fac3))
+  (run-infra-scaler! ldg-60-fac3 inp-60-4b-fac3 #f (worker-expand-plan 'macro-expand 68 4 20.0 54.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.50 'marauder 0.15 'siege-tank 0.20 'medivac 0.15))
+  (define fac3-req (findf (lambda (r) (eq? (ledger-request-id r) 'factory)) (ledger-committed-requests ldg-60-fac3)))
+  (check-true (and fac3-req (pair? (ledger-request-hint-xy fac3-req))
+                   (not (equal? (ledger-request-hint-xy fac3-req) '(32.0 . 32.0))))
+              (format "w60-l3-2c: 4-base Bio-Tank with >= 5 Rax scales 3rd Factory with non-Main spillover hint-xy (~a)"
+                      (and fac3-req (ledger-request-hint-xy fac3-req))))
+  ;; (2d) sav=factory deadlock break: refused Factory skips T1-core escrow, and >= 15s continuous
+  ;; stall at unchanged have-tot releases blocking sav=factory while still committing once funded!
+  (define owm-60-stall
+    (mk-owm-summary #:frame 12000 #:enemy-race 'Zerg #:confirmed-bases 4
+                    #:believed-army-sup 46 #:believed-army-val 3000
+                    #:known-units (hasheq 'roach 10 'hydralisk 8 'lurker 4)))
+  (define inp-60-stall0
+    (mk-step-input #:frame 12000 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals 80 #:gas 60 #:supply-used 105 #:supply-cap 130
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 10 'refinery 4
+                                         'barracks 5 'barracks-techlab 2 'barracks-reactor 3
+                                         'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 36 'townhall-any 3 'factory-techlab 0)
+                   #:units (hasheq 'scv 48 'marine 30 'siege-tank 4 'medivac 4)
+                   #:anchors-xy anc-60-spill #:owm owm-60-stall))
+  (define ldg-60-ref (make-resource-ledger (struct-copy macro-step-input inp-60-stall0
+                                                        [physical-refusals (hasheq 'factory 12200)])))
+  (run-infra-scaler! ldg-60-ref (struct-copy macro-step-input inp-60-stall0 [physical-refusals (hasheq 'factory 12200)])
+                     #f (worker-expand-plan 'macro-expand 60 4 24.0 48.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.45 'marauder 0.15 'siege-tank 0.30 'medivac 0.10))
+  (define ldg-60-s1 (make-resource-ledger inp-60-stall0))
+  (run-infra-scaler! ldg-60-s1 inp-60-stall0 #f (worker-expand-plan 'macro-expand 60 4 24.0 48.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.45 'marauder 0.15 'siege-tank 0.30 'medivac 0.10))
+  (define inp-60-s2 (struct-copy macro-step-input inp-60-stall0 [frame 12360]))
+  (define ldg-60-s2 (make-resource-ledger inp-60-s2))
+  (run-infra-scaler! ldg-60-s2 inp-60-s2 #f (worker-expand-plan 'macro-expand 60 4 24.0 48.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.45 'marauder 0.15 'siege-tank 0.30 'medivac 0.10))
+  (check-true (and (not (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'factory))
+                               (resource-ledger-reservations ldg-60-ref)))
+                   (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'factory))
+                          (resource-ledger-reservations ldg-60-s1))
+                   (not (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'factory))
+                               (resource-ledger-reservations ldg-60-s2))))
+              "w60-l3-2d: sav=factory skips escrow under physical refusal and breaks deadlock after 15s stall (#5188631)")
+
+  ;; (3a-3b) W60-P0-3C (#5188705): Zerg on 2 Hatcheries during Lair morph (`tot={hatchery:2, lair:1}`)
+  ;; dedups t-bases=2, holds 3rd Hatchery escrow ahead of SporeCrawler panic when 0 air raiders are
+  ;; near home, and converse guard preserves SporeCrawler when an active Oracle raids home!
+  (define morphing-hatch-60
+    (hash-set (hash-set (mk-fp-unit 60301 'hatchery 32.0 32.0) 'order-ability-id 1216)
+              'orders (list (hasheq 'ability-id 1216))))
+  (define fp-z-lair-calm
+    (build-frame-perception
+     5600 (list (mk-fp-unit 60302 'drone 32.0 32.0) (mk-fp-unit 60303 'queen 36.0 32.0))
+     (list morphing-hatch-60 (mk-fp-unit 60304 'hatchery 54.0 32.0)
+           (mk-fp-unit 60305 'spawning-pool 28.0 34.0))
+     '() '() #:race 'Zerg #:minerals 160 #:vespene 80 #:supply-used 46 #:supply-cap 58))
+  (define owm-z-sg-far
+    (mk-owm-summary #:frame 5600 #:enemy-race 'Protoss #:confirmed-bases 2
+                    #:believed-army-sup 10 #:believed-army-val 700
+                    #:known-bldgs (hasheq 'stargate 1)))
+  (define st-z-3rd (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-z-3rd #t)
+  (define inp-z-lair-3rd
+    (mk-step-input #:frame 5600 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 160 #:gas 80 #:supply-used 46 #:supply-cap 58 #:larva-count 2
+                   #:mineral-harvesters 26 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:total-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:units (hasheq 'drone 32 'queen 3 'zergling 8 'roach 4 'overlord 7)
+                   #:perception fp-z-lair-calm #:owm owm-z-sg-far))
+  (define out-z-lair-3rd (step-macro-engine! st-z-3rd inp-z-lair-3rd))
+  (check-true (and (>= (macro-step-output-target-bases out-z-lair-3rd) 3)
+                   (reservations-have-sym? (macro-step-output-reservations out-z-lair-3rd) 'hatchery)
+                   (not (reservations-have-sym? (macro-step-output-reservations out-z-lair-3rd) 'spore-crawler))
+                   (not (orders-have-sym? (macro-step-output-orders out-z-lair-3rd) 'spore-crawler)))
+              (format "w60-l3-3a: 2-Hatch Zerg during Lair morph dedups t-bases=2, reserves 3rd Hatchery, and blocks Spore panic (#5188705 B*=~a ords=~a resv=~a)"
+                      (macro-step-output-target-bases out-z-lair-3rd)
+                      (map macro-order-sym (macro-step-output-orders out-z-lair-3rd))
+                      (macro-step-output-reservations out-z-lair-3rd)))
+  ;; Converse: active Oracle raid within 28t of Main Hatchery preserves SporeCrawler!
+  (define fp-z-oracle-raid
+    (build-frame-perception
+     5600 (list (mk-fp-unit 60312 'drone 32.0 32.0))
+     (list (mk-fp-unit 60311 'hatchery 32.0 32.0) (mk-fp-unit 60314 'hatchery 54.0 32.0)
+           (mk-fp-unit 60315 'spawning-pool 28.0 34.0))
+     (list (mk-fp-unit 60399 'oracle 36.0 34.0 #:hp 100.0 #:max-hp 100.0))
+     '() #:race 'Zerg #:minerals 160 #:vespene 80 #:supply-used 46 #:supply-cap 58))
+  (define ldg-z-raid (make-resource-ledger (struct-copy macro-step-input inp-z-lair-3rd [perception fp-z-oracle-raid])))
+  (ledger-try-commit! ldg-z-raid (ledger-request 'spore-crawler 'counter 'T0-survival 'build 75 0 0 'worker 0.0 1 #f 'test-raid-spore))
+  (run-infra-scaler! ldg-z-raid (struct-copy macro-step-input inp-z-lair-3rd [perception fp-z-oracle-raid])
+                     #f (worker-expand-plan 'macro-expand 44 3 14.0 12.0 1.0 #t 0.0 #f) (hasheq 'roach 0.60 'zergling 0.40))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'spore-crawler)) (ledger-committed-requests ldg-z-raid))
+              "w60-l3-3b: Converse active Oracle raid within 28t of Main Hatchery preserves SporeCrawler")
+
+  ;; (3c-3d) W60-P0-3C (#5188432): 12:30 ZvZ collapse (22 Drones, 3 live Hatcheries, >= 12 patches,
+  ;; active home deficit / defend-rush) clamps B* <= 3 with zero Hatchery commit/escrow, while
+  ;; converse W59-P1-4B (< 12 patches & home-val-18 == 0.0) still commits replacement Hatchery!
+  (define st-z-col (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-z-col #t)
+  (define fp-z-col
+    (build-frame-perception
+     16800
+     (list (mk-fp-unit 60401 'drone 32.0 32.0))
+     (list (mk-fp-unit 60402 'lair 32.0 32.0) (mk-fp-unit 60403 'hatchery 56.0 32.0)
+           (mk-fp-unit 60404 'hatchery 80.0 32.0) (mk-fp-unit 60405 'spawning-pool 28.0 36.0))
+     (list (mk-fp-unit 60491 'roach 68.0 32.0 #:hp 145.0 #:max-hp 145.0)
+           (mk-fp-unit 60492 'roach 69.0 32.0 #:hp 145.0 #:max-hp 145.0)
+           (mk-fp-unit 60493 'roach 70.0 32.0 #:hp 145.0 #:max-hp 145.0)
+           (mk-fp-unit 60494 'roach 71.0 32.0 #:hp 145.0 #:max-hp 145.0))
+     '() #:race 'Zerg #:minerals 340 #:vespene 140 #:supply-used 30 #:supply-cap 66))
+  (define owm-z-col
+    (mk-owm-summary #:frame 16800 #:enemy-race 'Zerg #:confirmed-bases 5 #:est-workers 52
+                    #:believed-army-sup 42 #:believed-army-val 2800 #:imminent-sup 38.5
+                    #:known-units (hasheq 'roach 16 'ravager 4)))
+  (define patches-24-ok
+    (append (for/list ([i (in-range 8)]) (hasheq 'x (+ 26.0 i) 'y 28.0 'mineral-contents 900))
+            (for/list ([i (in-range 8)]) (hasheq 'x (+ 50.0 i) 'y 28.0 'mineral-contents 1100))
+            (for/list ([i (in-range 8)]) (hasheq 'x (+ 74.0 i) 'y 28.0 'mineral-contents 1400))))
+  (define out-z-col
+    (step-macro-engine!
+     st-z-col
+     (mk-step-input #:frame 16800 #:race 'Zerg #:enemy-race 'Zerg
+                    #:minerals 340 #:gas 140 #:supply-used 30 #:supply-cap 66 #:larva-count 4
+                    #:mineral-harvesters 18 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 3)
+                    #:units (hasheq 'drone 22 'queen 2 'overlord 6)
+                    #:perception fp-z-col #:owm owm-z-col
+                    #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(56.0 . 32.0) 'third '(80.0 . 32.0)
+                                         'mineral-patches patches-24-ok 'live-mining-bases 3))))
+  (check-true (and (<= (macro-step-output-target-bases out-z-col) 3)
+                   (not (orders-have-sym? (macro-step-output-orders out-z-col) 'hatchery))
+                   (not (reservations-have-sym? (macro-step-output-reservations out-z-col) 'hatchery)))
+              (format "w60-l3-3c: Post-collapse 12:30 ZvZ (22 Drones, 3 live bases, defend-rush) clamps B*<=3 & holds Hatchery (#5188432 B*=~a ords=~a resv=~a)"
+                      (macro-step-output-target-bases out-z-col)
+                      (map macro-order-sym (macro-step-output-orders out-z-col))
+                      (macro-step-output-reservations out-z-col)))
+  ;; Converse: W59-P1-4B mined-out emergency expand (< 12 patches, home-val-18 == 0.0) stays preserved!
+  (define fp-z-mined
+    (build-frame-perception
+     16800 (list (mk-fp-unit 60451 'drone 32.0 32.0))
+     (list (mk-fp-unit 60452 'lair 32.0 32.0) (mk-fp-unit 60453 'hatchery 56.0 32.0))
+     '() '() #:race 'Zerg #:minerals 340 #:vespene 140 #:supply-used 28 #:supply-cap 52))
+  (define st-z-mined (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-z-mined #t)
+  (define out-z-mined
+    (step-macro-engine!
+     st-z-mined
+     (mk-step-input #:frame 16800 #:race 'Zerg #:enemy-race 'Zerg
+                    #:minerals 340 #:gas 140 #:supply-used 28 #:supply-cap 52 #:larva-count 4
+                    #:mineral-harvesters 16 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 1 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                    #:units (hasheq 'drone 20 'queen 2 'overlord 5)
+                    #:perception fp-z-mined #:owm owm-z-col
+                    #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(56.0 . 32.0) 'third '(80.0 . 32.0)
+                                         'mineral-patches (for/list ([i (in-range 6)]) (hasheq 'x (+ 50.0 i) 'y 28.0 'mineral-contents 400))
+                                         'live-mining-bases 1))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-z-mined) 'hatchery)
+              "w60-l3-3d: Converse W59-P1-4B mined-out emergency expand (< 12 patches, home-val-18 == 0) still commits Hatchery"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

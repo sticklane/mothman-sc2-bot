@@ -3456,6 +3456,59 @@
     (define tmeta-2b (hash-ref (squad-registry-tether-map reg-2b) 0 (hasheq)))
     (check-false (hash-ref tmeta-2b 'winning-endgame-sweep-active? #f)
                  "W59-P0-1C negative guard: 2-base enemy at 3.65x (<5.0x) keeps 5.0x sweep threshold"))
+
+  (test-case "W60-P1-4A (#5189593): Past 28:00 (37632f) >=3.0x multi-base Cannon turtle (<12 mobile sup or <=1500 mobile val) activates sweep"
+    (define p-ths-60 (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define army-p90 (append (mk-many 'tempest 10 70.0 70.0 2.5)   ; 50 sup, 4250v
+                             (mk-many 'stalker 20 72.0 72.0 2.5))) ; 40 sup, 3500v -> 90 sup, 7750v
+    (define e-3base-ths (list (mk-bldg 'nexus 150.0 150.0 #:hp 1000.0 #:sh 1000.0)
+                              (mk-bldg 'nexus 125.0 150.0 #:hp 1000.0 #:sh 1000.0)
+                              (mk-bldg 'nexus 150.0 120.0 #:hp 1000.0 #:sh 1000.0)))
+    (define e-8-cannons
+      (for/list ([i (in-range 8)]) (mk-bldg 'photon-cannon (+ 144.0 (* 1.0 i)) 144.0 #:hp 150.0 #:sh 150.0))) ; 16 static sup, 1200v, 0 mobile!
+    (define intent-60
+      (make-default-macro-tactical-intent #:posture 'macro #:primary-objective-xy '(150.0 . 150.0)
+                                          #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define owm-3b (struct-copy opponent-world-summary (mk-owm-summary 38000 'Protoss 0.0 1000.0 (hasheq 'nexus 3) 3) [confirmed-bases 3]))
+    ;; (a) Positive: >=28:00 (38000->38460), 3 Nexuses + 8 Cannons + 0 mobile combat units -> MUST activate sweep!
+    (define reg-mb1 (make-squad-registry))
+    (for ([u (in-list army-p90)]) (hash-set! (squad-registry-tag-owner reg-mb1) (hash-ref u 'id) 'main-army))
+    (step-squad-registry! reg-mb1
+                          (build-frame-perception 38000 (append (mk-many 'probe 50 34.0 34.0 2.0) army-p90)
+                                                  p-ths-60 '() (append e-3base-ths e-8-cannons) #:supply-used 140 #:supply-cap 200 #:race 'Protoss)
+                          owm-3b intent-60)
+    (define-values (svs-mb1 _nd1 _hb1)
+      (step-squad-registry! reg-mb1
+                            (build-frame-perception 38460 (append (mk-many 'probe 50 34.0 34.0 2.0) army-p90)
+                                                    p-ths-60 '() (append e-3base-ths e-8-cannons) #:supply-used 140 #:supply-cap 200 #:race 'Protoss)
+                            owm-3b intent-60))
+    (check-true (hash-ref (hash-ref (squad-registry-tether-map reg-mb1) 0 (hasheq)) 'winning-endgame-sweep-active? #f)
+                "W60-P1-4A: >=28:00 3-base Cannon turtle (0 mobile units, >=3.0x) activates winning-endgame-sweep-active?")
+    (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-mb1)) 'commit
+                  "W60-P1-4A: Multi-base closeout sweep commits 'main-army")
+    ;; (b) Positive: >=28:00 with 14 Marines (14 sup >=12, 700 val <=1500) on 3 bases -> MUST activate sweep!
+    (define reg-mb2 (make-squad-registry))
+    (for ([u (in-list army-p90)]) (hash-set! (squad-registry-tag-owner reg-mb2) (hash-ref u 'id) 'main-army))
+    (define e-14-m (mk-many 'marine 14 146.0 146.0 2.0))
+    (for ([f '(38000 38460)])
+      (step-squad-registry! reg-mb2
+                            (build-frame-perception f (append (mk-many 'probe 50 34.0 34.0 2.0) army-p90)
+                                                    p-ths-60 e-14-m e-3base-ths #:supply-used 140 #:supply-cap 200 #:race 'Protoss)
+                            owm-3b intent-60))
+    (check-true (hash-ref (hash-ref (squad-registry-tether-map reg-mb2) 0 (hasheq)) 'winning-endgame-sweep-active? #f)
+                "W60-P1-4A: >=28:00 3-base turtle with <=1500 mobile val (14 Marines = 700v) activates 3.0x sweep")
+    ;; (c) Negative guard: >=28:00 with intact mobile army (24 sup >=12 AND 2200v > 1500v, 3.5x < 5.0x) on 3 bases must NOT sweep!
+    (define reg-mb-neg (make-squad-registry))
+    (for ([u (in-list army-p90)]) (hash-set! (squad-registry-tag-owner reg-mb-neg) (hash-ref u 'id) 'main-army))
+    (define e-intact (append (mk-many 'siege-tank-sieged 6 146.0 146.0 2.0) (mk-many 'marine 12 145.0 145.0 2.0))) ; 30 sup, 2250v (>1500v)
+    (for ([f '(38000 38460)])
+      (step-squad-registry! reg-mb-neg
+                            (build-frame-perception f (append (mk-many 'probe 50 34.0 34.0 2.0) army-p90)
+                                                    p-ths-60 e-intact e-3base-ths #:supply-used 140 #:supply-cap 200 #:race 'Protoss)
+                            owm-3b intent-60))
+    (check-false (hash-ref (hash-ref (squad-registry-tether-map reg-mb-neg) 0 (hasheq)) 'winning-endgame-sweep-active? #f)
+                 "W60-P1-4A negative guard: >=28:00 3-base enemy with >1500 mobile val and >=12 mobile sup does NOT falsely sweep"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

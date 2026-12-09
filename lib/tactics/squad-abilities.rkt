@@ -3794,7 +3794,9 @@
          (if (and (>= (length all-squad-tanks) 2)
                   (memq sstate '(stage commit))
                   (not stage-enemy-combat-22?)
-                  (not (eq? sid 'home-defense))
+                  (or (not (eq? sid 'home-defense))
+                      (and enemy-siege-or-standoff-130?
+                           (fl> (dist2d scx scy lfx lfy) 14.5))) ; physics: allow outer-base home-defense Tanks >14.5t from enemy Sieged Tanks to leapfrog
                   (or any-live-or-spotted-gnd-e?
                       (and (not any-blind-locked-tank?)
                            (or (not lf-tgt-e)
@@ -3808,7 +3810,9 @@
               #:min-standoff-dist (if enemy-siege-or-standoff-130? 13.0 10.2) ; physics: 13.0t TvT standoff at enemy Tank range
               #:max-leapfrog-dist 26.5 ; physics: 26.5t fractional leapfrog approach envelope
               #:cadence-frames SIEGE-LEAPFROG-OOR-MIN-FRAMES
-              #:defending-home? (eq? sid 'home-defense)
+              #:defending-home? (and (eq? sid 'home-defense)
+                                     (not (and enemy-siege-or-standoff-130?
+                                               (fl> (dist2d scx scy lfx lfy) 14.5))))
               #:state-ht (squad-ability-state-leapfrog-ht st))
              (hasheqv)))
        (define (tank-has-splash-safe-siege-target? ux uy [max-r SIEGE-ENGAGE-STATIC-MAX-RANGE])
@@ -3901,9 +3905,13 @@
                      (let ([ow (owner-lookup tid)])
                        (and ow (not (eq? ow sid)))))))
          (define main-commit-push?
-           (and (not (eq? sid 'home-defense))
-                (or (and (eq? sid 'main-army) (eq? sstate 'commit))
-                    (and main-squad-view (eq? (squad-view-state main-squad-view) 'commit)))))
+           (or (and (not (eq? sid 'home-defense))
+                    (or (and (eq? sid 'main-army) (eq? sstate 'commit))
+                        (and main-squad-view (eq? (squad-view-state main-squad-view) 'commit))))
+               (and (eq? sid 'home-defense)
+                    (eq? sstate 'commit)
+                    enemy-siege-or-standoff-130?
+                    (fl> (dist2d scx scy lfx lfy) 14.5)))) ; physics: outer-base home-defense Tanks >14.5t from enemy Siege line use fractional commit leapfrog
          (define far-unsiege-thresh (if multi-tank-line? 26.5 22.0)) ; physics: 26.5t multi-Tank leapfrog vs 22.0t solo clear unsiege
          (define base-far-idle-unsiege
            (for/list ([u (in-list sieged-tanks)]

@@ -4817,6 +4817,64 @@
   (check-true (and msv-p28 (not (eq? (squad-view-state msv-p28) 'retreat)))
               "W59-P0-1C: Pooled 28t allied value >=0.85x suppresses 'main-army OWN_TERR_RETREAT"))
 
+(test-case "Wave 60 Lane 4 (W60-P1-4A/4B): Multi-base >=28:00 3.0x closeout sweep + Anti-Cannon+Battery siege standoff & Viking discipline"
+  ;; 1. W60-P1-4A end-to-end: >=28:00 (38000->38460) vs 3 Nexuses + 6 Cannons (0 mobile units) activates sweep & commits main-army
+  (define reg-60a (make-squad-registry))
+  (define p-army-60 (append (for/list ([i (in-range 10)]) (hash-set (mk-unit (+ 145001 i) 'tempest (+ 70.0 (* 0.3 i)) 70.0) 'flying? #t))
+                            (for/list ([i (in-range 20)]) (mk-unit (+ 145020 i) 'stalker (+ 72.0 (* 0.2 i)) 72.0))))
+  (for ([u (in-list p-army-60)]) (hash-set! (squad-registry-tag-owner reg-60a) (hash-ref u 'id) 'main-army))
+  (define p-ths-60 (list (mk-bldg 145000 'nexus 32.0 32.0) (mk-bldg 145090 'nexus 54.0 32.0)))
+  (define e-bldgs-60 (append (list (mk-bldg 145901 'nexus 150.0 150.0)
+                                   (mk-bldg 145902 'nexus 125.0 150.0)
+                                   (mk-bldg 145903 'nexus 150.0 120.0))
+                             (for/list ([i (in-range 6)]) (mk-bldg (+ 145910 i) 'photon-cannon (+ 144.0 (* 0.8 i)) 145.0))))
+  (define owm-60a (make-opponent-world-model 'Protoss))
+  (for ([b (in-list (take e-bldgs-60 3))])
+    (hash-set! (opponent-world-model-known-bldgs owm-60a) (hash-ref b 'id)
+               (tracked-enemy-bldg (hash-ref b 'id) 'nexus 'nexus (hash-ref b 'x) (hash-ref b 'y) 1000.0 1.0 0 0 0 #t #f 38000 38000 0)))
+  (define int-60a (make-default-macro-tactical-intent #:posture 'macro #:primary-objective-xy '(150.0 . 150.0)
+                                                      #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (step-squad-registry! reg-60a (build-frame-perception 38000 p-army-60 p-ths-60 '() e-bldgs-60 #:supply-used 140.0 #:supply-cap 200.0 #:race 'Protoss) owm-60a int-60a)
+  (define-values (svs-60a _nd60 _hb60)
+    (step-squad-registry! reg-60a (build-frame-perception 38460 p-army-60 p-ths-60 '() e-bldgs-60 #:supply-used 140.0 #:supply-cap 200.0 #:race 'Protoss) owm-60a int-60a))
+  (check-true (hash-ref (hash-ref (squad-registry-tether-map reg-60a) 0 (hasheq)) 'winning-endgame-sweep-active? #f)
+              "W60-P1-4A: >=28:00 3-base Cannon-walled turtle with 0 mobile units activates winning-endgame-sweep-active?")
+  (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-60a)) 'commit
+                "W60-P1-4A: Multi-base closeout sweep commits 'main-army")
+
+  ;; 2. W60-P1-4B end-to-end: Marines + Sieged Tanks + Vikings vs 4 Cannons + 2 Batteries + 4 Phoenixes
+  (define reg-60b (make-squad-registry))
+  (define m-12 (for/list ([i (in-range 12)]) (mk-unit (+ 146001 i) 'marine (+ 81.5 (* 0.08 i)) (+ 78.5 (* 0.25 i)))))
+  (define tk-3 (for/list ([i (in-range 3)]) (mk-unit (+ 146021 i) 'siege-tank-sieged 77.5 (+ 79.0 (* 0.8 i)))))
+  (define vk-4 (for/list ([i (in-range 4)]) (hash-set (mk-unit (+ 146031 i) 'viking-fighter 83.5 (+ 79.0 (* 0.5 i))) 'flying? #t)))
+  (define all-60b (append m-12 tk-3 vk-4))
+  (define tags-60b (map (lambda (u) (hash-ref u 'id)) all-60b))
+  (for ([t (in-list tags-60b)]) (hash-set! (squad-registry-tag-owner reg-60b) t 'main-army))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-60b) 'main-army) 'commit)
+  (define e-can-bat (append (for/list ([i (in-range 4)]) (mk-bldg (+ 146901 i) 'photon-cannon 90.0 (+ 78.5 (* 1.0 i))))
+                            (for/list ([i (in-range 2)]) (mk-bldg (+ 146911 i) 'shield-battery 92.0 (+ 79.0 (* 1.5 i))))))
+  (define e-phx-4 (for/list ([i (in-range 4)]) (hash-set (mk-unit (+ 146921 i) 'phoenix 89.5 (+ 78.5 (* 1.0 i))) 'flying? #t)))
+  (define fp-60b (build-frame-perception 24000 all-60b (list (mk-bldg 146000 'orbital-command 32.0 32.0)) e-phx-4 e-can-bat #:race 'Terran))
+  (define bs-60b
+    (step-squad-micro! reg-60b (make-squad-ability-state) fp-60b
+                       (list (squad-view 'main-army 'commit tags-60b #f 81.5 79.8 29.0 #f))
+                       (make-default-fairplay-tactical-budget
+                        #:frame 24000 #:cam-x 85.0 #:cam-y 80.0 #:camera-fixated? #t
+                        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                       (make-order-ledger)))
+  (check-true (ormap (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                      (not (not (memv 146001 (tactical-command-batch-unit-tags b))))))
+                     bs-60b)
+              "W60-P1-4B: Marines hold via batch-move outside 7.5t Cannon+Battery wall while Sieged Tanks shell")
+  (check-true (ormap (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                                      (not (not (memv 146021 (tactical-command-batch-unit-tags b))))))
+                     bs-60b)
+              "W60-P1-4B: Allied Sieged Tanks focus-shell the Cannon+Battery wall from out of range")
+  (check-true (ormap (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                      (not (not (memv 146031 (tactical-command-batch-unit-tags b))))))
+                     bs-60b)
+              "W60-P1-4B: Vikings pull out of 7.5t Cannon+Phoenix pocket via batch-move"))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

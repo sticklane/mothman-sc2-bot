@@ -2446,6 +2446,101 @@
                                (memv 39511 (tactical-command-batch-unit-tags b))))
               bs-tp59))
      (check-not-false tp-kite-b "W59-P1-5C: Cooling Tempests (cd>=6f) preserve Wave 58 cooldown kite batch-move"))
+
+   (test-case "W60-P1-4B (1): Dense Static-Defense Fortress 8.5..9.5t Siege Standoff preserves >=2.0x wraps and >=3.0x 0-siege sweeps"
+     (define bio-16 (for/list ([i (in-range 16)]) (mk-unit (+ 41001 i) 'marine (+ 81.5 (* 0.08 i)) (+ 78.0 (* 0.25 i)))))
+     (define tanks-3 (for/list ([i (in-range 3)]) (mk-unit (+ 41031 i) 'siege-tank-sieged 77.5 (+ 79.0 (* 1.0 i)))))
+     (define cannons-4 (for/list ([i (in-range 4)]) (mk-bldg (+ 41901 i) 'photon-cannon 90.0 (+ 78.5 (* 1.0 i)) #:hp 150.0 #:sh 150.0)))
+     (define bats-2 (for/list ([i (in-range 2)]) (mk-bldg (+ 41911 i) 'shield-battery 92.0 (+ 79.0 (* 1.5 i)) #:hp 150.0 #:sh 150.0)))
+     ;; (a) 16 Marines + 3 Sieged Tanks approaching 4 Cannons within 10.0t -> Marines hold 8.5..9.5t while Tanks shell wall!
+     (define mix-19 (append bio-16 tanks-3))
+     (define fp-sd1 (build-frame-perception 22000 mix-19 (list (mk-bldg 41000 'orbital-command 32.0 32.0)) '() cannons-4 #:race 'Terran))
+     (define reg-sd1 (make-squad-registry))
+     (define tags-sd1 (map (lambda (u) (hash-ref u 'id)) mix-19))
+     (for ([t (in-list tags-sd1)]) (hash-set! (squad-registry-tag-owner reg-sd1) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-sd1) 'main-army) 'commit)
+     (define bs-sd1
+       (step-squad-micro! reg-sd1 (make-squad-ability-state) fp-sd1
+                          (list (squad-view 'main-army 'commit tags-sd1 #f 81.5 79.8 25.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 22000 #:cam-x 85.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (define mv-sd1 (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                            (memv 41001 (tactical-command-batch-unit-tags b))))
+                           bs-sd1))
+     (check-not-false mv-sd1 "W60-P1-4B: Bio screen holds via batch-move outside 4-Cannon wall while allied Tanks shell")
+     (define sd-d1 (d2 90.0 79.5 (tactical-command-batch-target-x mv-sd1) (tactical-command-batch-target-y mv-sd1)))
+     (check-true (and (>= sd-d1 8.4) (<= sd-d1 9.8))
+                 (format "W60-P1-4B: Bio screen standoff sits in 8.5..9.5t band outside 7.5t Cannon range (got ~a)" sd-d1))
+     ;; (b) 16 Zerglings vs 3 Cannons + 2 Shield Batteries (0 siege, <2.0x parity) -> holds at 8.5..9.5t!
+     (define lings-16 (for/list ([i (in-range 16)]) (mk-unit (+ 41101 i) 'zergling (+ 82.0 (* 0.08 i)) (+ 78.0 (* 0.25 i)))))
+     (define can3-bat2 (append (take cannons-4 3) bats-2))
+     (define fp-sd2 (build-frame-perception 22020 lings-16 (list (mk-bldg 41100 'hatchery 32.0 32.0)) '() can3-bat2 #:race 'Zerg))
+     (define sd-v2 (compute-static-defense-fortress-standoff-pt
+                    fp-sd2 'main-army 'commit 82.0 79.8 lings-16
+                    (fp-grid-query-radius (frame-perception-enemy-all-grid fp-sd2) 82.0 79.8 18.0) 32.0 32.0))
+     (check-not-false sd-v2 "W60-P1-4B: 3 Cannons + 2 Shield Batteries triggers 8.5..9.5t standoff for short-range Lings")
+     ;; (c) Negative guards: >=2.0x overwhelming wrap (0 siege), >=3.0x closeout sweep (0 siege), and <4 Cannons w/ <2 Batteries!
+     (define bio-30 (for/list ([i (in-range 30)]) (mk-unit (+ 41201 i) 'marine (+ 81.5 (* 0.05 i)) (+ 77.5 (* 0.15 i))))) ; 1500v >= 2.0x 600v
+     (define fp-sd3 (build-frame-perception 22040 bio-30 (list (mk-bldg 41000 'orbital-command 32.0 32.0)) '() cannons-4 #:race 'Terran))
+     (check-false (compute-static-defense-fortress-standoff-pt
+                   fp-sd3 'main-army 'commit 81.5 79.8 bio-30
+                   (fp-grid-query-radius (frame-perception-enemy-all-grid fp-sd3) 81.5 79.8 18.0) 32.0 32.0)
+                  "W60-P1-4B negative guard: >=2.0x local parity with 0 allied siege preserves overwhelming wrap")
+     (define bio-40 (for/list ([i (in-range 40)]) (mk-unit (+ 41301 i) 'marine (+ 81.5 (* 0.04 i)) (+ 77.0 (* 0.12 i))))) ; 2000v >= 3.0x 600v
+     (define fp-sd4 (build-frame-perception 22060 bio-40 (list (mk-bldg 41000 'orbital-command 32.0 32.0)) '() cannons-4 #:race 'Terran))
+     (check-false (compute-static-defense-fortress-standoff-pt
+                   fp-sd4 'main-army 'commit 81.5 79.8 bio-40
+                   (fp-grid-query-radius (frame-perception-enemy-all-grid fp-sd4) 81.5 79.8 18.0) 32.0 32.0
+                   #:nav-meta (hasheq 'winning-endgame-sweep-active? #t))
+                  "W60-P1-4B negative guard: 0 allied-siege >=3.0x closeout sweep clears Cannons directly")
+     (define fp-sd5 (build-frame-perception 22080 bio-16 (list (mk-bldg 41000 'orbital-command 32.0 32.0)) '() (append (take cannons-4 3) (take bats-2 1)) #:race 'Terran))
+     (check-false (compute-static-defense-fortress-standoff-pt
+                   fp-sd5 'main-army 'commit 81.5 79.8 bio-16
+                   (fp-grid-query-radius (frame-perception-enemy-all-grid fp-sd5) 81.5 79.8 18.0) 32.0 32.0)
+                  "W60-P1-4B negative guard: 3 Cannons + 1 Battery (<4 static def, <2 Batteries) does not over-hold"))
+
+   (test-case "W60-P1-4B (2): Viking TvP air discipline holds outside 7.5t Cannon+Phoenix kill pockets unless priority capital air with >=1.0x parity"
+     (define cannons-vk (for/list ([i (in-range 4)]) (mk-bldg (+ 42901 i) 'photon-cannon 90.0 (+ 78.5 (* 1.0 i)) #:hp 150.0 #:sh 150.0)))
+     (define phx-4 (for/list ([i (in-range 4)]) (mk-unit (+ 42911 i) 'phoenix 89.5 (+ 78.5 (* 1.0 i)) #:flying? #t)))
+     (define viks-6 (for/list ([i (in-range 6)]) (mk-unit (+ 42001 i) 'viking-fighter 83.5 (+ 78.5 (* 0.5 i)) #:cd 0.0 #:flying? #t))) ; 6.5t inside 7.5t Cannon!
+     ;; (a) 6 Vikings inside 7.5t of 4 Cannons + 4 Phoenixes (0 capital air) -> MUST pull outside >=8.5t via batch-move!
+     (define fp-vkcp1 (build-frame-perception 22200 viks-6 (list (mk-bldg 42000 'orbital-command 32.0 32.0)) phx-4 cannons-vk #:race 'Terran))
+     (define es-vkcp1 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vkcp1) 83.5 80.0 18.0))
+     (define st-vkcp1 (viking-cannon-phoenix-standoff-pt fp-vkcp1 83.5 80.0 es-vkcp1 0.0 32.0 32.0))
+     (check-not-false st-vkcp1 "W60-P1-4B: Vikings inside 7.5t Cannon+Phoenix pocket (0 capital air) trigger standoff")
+     (check-true (>= (d2 90.0 79.5 (vector-ref st-vkcp1 0) (vector-ref st-vkcp1 1)) 8.4)
+                 "W60-P1-4B: Viking standoff target clears >=8.5t outside 7.5t Photon Cannon AA range")
+     (define reg-vkcp1 (make-squad-registry))
+     (define tags-vkcp1 (map (lambda (u) (hash-ref u 'id)) viks-6))
+     (for ([t (in-list tags-vkcp1)]) (hash-set! (squad-registry-tag-owner reg-vkcp1) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-vkcp1) 'main-army) 'commit)
+     (define bs-vkcp1
+       (step-squad-micro! reg-vkcp1 (make-squad-ability-state) fp-vkcp1
+                          (list (squad-view 'main-army 'commit tags-vkcp1 #f 83.5 80.0 12.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 22200 #:cam-x 85.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (define mv-vkcp1 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-vkcp1))
+     (check-not-false mv-vkcp1 "W60-P1-4B: 6 Vikings in Cannon+Phoenix pocket emit batch-move retreat outside 7.5t Cannons")
+     (check-true (>= (d2 90.0 79.5 (tactical-command-batch-target-x mv-vkcp1) (tactical-command-batch-target-y mv-vkcp1)) 8.4)
+                 "W60-P1-4B: batch-move target sits >=8.5t away from Cannon wall")
+     ;; (b) Under-parity (<1.0x): 4 Vikings (900v) vs 1 Carrier + 4 Cannons + 4 Phoenixes (2200v) -> MUST hold outside 7.5t!
+     (define car-1 (list (mk-unit 42951 'carrier 91.0 80.0 #:flying? #t)))
+     (define fp-vkcp2 (build-frame-perception 22220 (take viks-6 4) (list (mk-bldg 42000 'orbital-command 32.0 32.0))
+                                              (append car-1 phx-4) cannons-vk #:race 'Terran))
+     (check-not-false (viking-cannon-phoenix-standoff-pt
+                       fp-vkcp2 83.5 80.0 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vkcp2) 83.5 80.0 18.0) 0.0 32.0 32.0)
+                      "W60-P1-4B: <1.0x parity Vikings vs Carrier+Cannons+Phoenixes stay outside 7.5t Cannon pocket")
+     ;; (c) Negative control: 10 Vikings (2250v >= 1.0x 1700v) vs 1 Carrier + 4 Cannons + 2 Phoenixes unlocks commit!
+     (define viks-10 (for/list ([i (in-range 10)]) (mk-unit (+ 42101 i) 'viking-fighter 83.5 (+ 77.5 (* 0.4 i)) #:cd 0.0 #:flying? #t)))
+     (define fp-vkcp3 (build-frame-perception 22240 viks-10 (list (mk-bldg 42000 'orbital-command 32.0 32.0))
+                                              (append car-1 (take phx-4 2)) cannons-vk #:race 'Terran))
+     (check-false (viking-cannon-phoenix-standoff-pt
+                   fp-vkcp3 83.5 80.0 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vkcp3) 83.5 80.0 18.0) 0.0 32.0 32.0)
+                  "W60-P1-4B negative guard: >=1.0x parity Vikings engaging priority Carrier unlock Cannon+Phoenix commit"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

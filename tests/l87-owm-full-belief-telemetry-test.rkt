@@ -1091,6 +1091,116 @@
                       (hash-ref snap-5b 'estimated-bases)
                       (hash-ref snap-5b 'est-workers))))
 
+;; =============================================================================
+;; Group 11: Wave 60 W60-P0-1 -- Mid/Late Army Unclamping, Single-Deduction Rebuild, & 7..11m Workers
+;; =============================================================================
+(printf "\n=== Group 11: Wave 60 W60-P0-1 OWM Mid/Late Army & Worker Calibration ===\n")
+
+;; 11a + 11b. 4-base mid/late Protoss at 9:00..11:00 + single-deduction skirmish & 50s rebuild
+(let* ([mk-macro-obs
+        (lambda (f erace ally-units enemy-bldgs enemy-units
+                   #:dead-tags [dt '()] #:ow [ow 66] #:ob [ob 4] #:oa [oa 4500])
+          (hash-set* (mk-obs f erace ally-units enemy-bldgs enemy-units #:dead-tags dt)
+                     'our-race 'Terran 'our-workers ow 'our-bases ob 'our-army-val oa))]
+       [p-bldgs
+        (list (hasheq 'id 11001 'type 'nexus             'x 160.0 'y 160.0 'hp 2000 'build-progress 1.0)
+              (hasheq 'id 11002 'type 'nexus             'x 142.0 'y 150.0 'hp 2000 'build-progress 1.0)
+              (hasheq 'id 11003 'type 'nexus             'x 125.0 'y 155.0 'hp 2000 'build-progress 1.0)
+              (hasheq 'id 11004 'type 'nexus             'x 155.0 'y 120.0 'hp 2000 'build-progress 1.0)
+              (hasheq 'id 11005 'type 'gateway           'x 152.0 'y 154.0 'hp 1000 'build-progress 1.0)
+              (hasheq 'id 11006 'type 'gateway           'x 150.0 'y 154.0 'hp 1000 'build-progress 1.0)
+              (hasheq 'id 11007 'type 'robotics-facility 'x 154.0 'y 152.0 'hp 900  'build-progress 1.0))]
+       [p-army
+        (append (for/list ([i (in-range 10)])
+                  (hasheq 'id (+ 11100 i) 'type 'stalker  'x 100.0 'y 100.0 'hp 160 'max-hp 160))
+                (for/list ([i (in-range 3)])
+                  (hasheq 'id (+ 11120 i) 'type 'immortal 'x 102.0 'y 100.0 'hp 300 'max-hp 300)))]
+       [dead-sk (list 11100 11101 11102 11103 11104 11105 11120)]
+       [surv-sk (append (for/list ([i (in-range 6 10)])
+                          (hasheq 'id (+ 11100 i) 'type 'stalker  'x 100.0 'y 100.0 'hp 160 'max-hp 160))
+                        (for/list ([i (in-range 1 3)])
+                          (hasheq 'id (+ 11120 i) 'type 'immortal 'x 102.0 'y 100.0 'hp 300 'max-hp 300)))]
+       [owm-4b (make-opponent-world-model 'Protoss)]
+       [_ (step-opponent-world-model! owm-4b (mk-macro-obs 4480  'Protoss '() (take p-bldgs 2) '() #:ow 36 #:ob 2 #:oa 800))]
+       [_ (step-opponent-world-model! owm-4b (mk-macro-obs 9408  'Protoss '() (take p-bldgs 3) (take p-army 8) #:ow 54 #:ob 3 #:oa 2400))]
+       [s-9m   (step-opponent-world-model! owm-4b (mk-macro-obs 12096 'Protoss '() p-bldgs p-army #:ow 64 #:ob 4 #:oa 3800))]
+       [sn-9m  (owm-belief-telemetry-snapshot owm-4b #f 12096)]
+       [s-11m  (step-opponent-world-model! owm-4b (mk-macro-obs 14784 'Protoss '() p-bldgs p-army #:ow 68 #:ob 4 #:oa 5200))]
+       [sn-11m (owm-belief-telemetry-snapshot owm-4b #f 14784)]
+       [s-post (step-opponent-world-model! owm-4b (mk-macro-obs 15008 'Protoss '() p-bldgs surv-sk #:dead-tags dead-sk #:ow 68 #:ob 4 #:oa 5000))]
+       [sn-post (owm-belief-telemetry-snapshot owm-4b #f 15008)]
+       [s-reb  (step-opponent-world-model! owm-4b (mk-macro-obs 16128 'Protoss '() p-bldgs surv-sk #:ow 68 #:ob 4 #:oa 5400))]
+       [sn-reb (owm-belief-telemetry-snapshot owm-4b #f 16128)])
+  (check-true "w60-p0-1a-4base-midlate-9m-11m-no-army-clamp-collapse"
+              (and (>= (opponent-world-summary-believed-total-army-value s-9m) 4000)
+                   (>= (hash-ref sn-9m 'believed-army-val) 3300)
+                   (>= (opponent-world-summary-believed-total-army-value s-11m) 4800)
+                   (>= (hash-ref sn-11m 'believed-army-val) 3900))
+              (format "9m=(w=~a unw=~a) 11m=(w=~a unw=~a)"
+                      (opponent-world-summary-believed-total-army-value s-9m)
+                      (hash-ref sn-9m 'believed-army-val)
+                      (opponent-world-summary-believed-total-army-value s-11m)
+                      (hash-ref sn-11m 'believed-army-val)))
+  (check-true "w60-p0-1a-post-fight-single-deduction-and-45s-rebuild"
+              (and (< (opponent-world-summary-believed-total-army-value s-post)
+                      (opponent-world-summary-believed-total-army-value s-11m))
+                   (> (opponent-world-summary-believed-total-army-value s-post)
+                      (+ (opponent-world-summary-known-army-value s-post) 1200))
+                   (> (hash-ref sn-post 'believed-army-val) 2400)
+                   (>= (opponent-world-summary-believed-total-army-value s-reb) 4800)
+                   (>= (hash-ref sn-reb 'believed-army-val) 3800))
+              (format "post=(w=~a unw=~a known=~a) reb=(w=~a unw=~a)"
+                      (opponent-world-summary-believed-total-army-value s-post)
+                      (hash-ref sn-post 'believed-army-val)
+                      (opponent-world-summary-known-army-value s-post)
+                      (opponent-world-summary-believed-total-army-value s-reb)
+                      (hash-ref sn-reb 'believed-army-val))))
+
+;; 11c. W60-P0-1C: 7..11m unscouted outer pads must NOT let one empty candidate 3rd pad
+;;      drag workers/bases down to 2-base, and zero-kill edge flyby must NOT collapse 3b workers!
+(let* ([exp-pads (list (cons 142.0 150.0) (cons 125.0 155.0)
+                       (cons 155.0 120.0) (cons 110.0 138.0) (cons 135.0 110.0))]
+       [mk-ring-obs
+        (lambda (f erace ally-u enemy-b enemy-u #:ow [ow 60] #:ob [ob 3] #:oa [oa 3000])
+          (hash-set* (mk-obs f erace ally-u enemy-b enemy-u)
+                     'our-race 'Terran 'our-workers ow 'our-bases ob 'our-army-val oa
+                     'expansion-pads exp-pads))]
+       [two-nex (list (hasheq 'id 11201 'type 'nexus   'x 160.0 'y 160.0 'hp 2000 'build-progress 1.0)
+                      (hasheq 'id 11202 'type 'nexus   'x 142.0 'y 150.0 'hp 2000 'build-progress 1.0)
+                      (hasheq 'id 11203 'type 'gateway 'x 152.0 'y 152.0 'hp 1000 'build-progress 1.0))]
+       [three-nex (append two-nex
+                          (list (hasheq 'id 11204 'type 'nexus 'x 125.0 'y 155.0 'hp 2000 'build-progress 1.0)))]
+       [scout-3rd (list (hasheq 'id 11210 'type 'viking-fighter 'x 125.0 'y 155.0 'flying? #t))]
+       [flyby-10t (list (hasheq 'id 11211 'type 'overlord 'x 115.0 'y 155.0 'flying? #t))]
+       [scout-on-3rd (list (hasheq 'id 11212 'type 'overlord 'x 125.0 'y 154.0 'flying? #t))]
+       [owm-unsc (make-opponent-world-model 'Protoss)]
+       [_ (step-opponent-world-model! owm-unsc (mk-ring-obs 4480 'Protoss '() two-nex '() #:ow 34 #:ob 2 #:oa 800))]
+       [_ (step-opponent-world-model! owm-unsc (mk-ring-obs 12096 'Protoss scout-3rd two-nex '() #:ow 62 #:ob 3 #:oa 3200))]
+       [sn-unsc-9m (owm-belief-telemetry-snapshot owm-unsc #f 12096)]
+       [_ (step-opponent-world-model! owm-unsc (mk-ring-obs 14784 'Protoss scout-3rd two-nex '() #:ow 66 #:ob 4 #:oa 4400))]
+       [sn-unsc-11m (owm-belief-telemetry-snapshot owm-unsc #f 14784)]
+       ;; 3-base opponent with 0 worker kills: edge flyby (10t) or direct pass over 1 base stays >= 50w
+       [owm-3b (make-opponent-world-model 'Protoss)]
+       [_ (step-opponent-world-model! owm-3b (mk-ring-obs 4480 'Protoss '() two-nex '() #:ow 34 #:ob 2 #:oa 800))]
+       [_ (step-opponent-world-model! owm-3b (mk-ring-obs 8064 'Protoss '() three-nex '() #:ow 52 #:ob 3 #:oa 1800))]
+       [_ (step-opponent-world-model! owm-3b (mk-ring-obs 10752 'Protoss flyby-10t three-nex '() #:ow 60 #:ob 3 #:oa 2800))]
+       [sn-flyby (owm-belief-telemetry-snapshot owm-3b #f 10752)]
+       [_ (step-opponent-world-model! owm-3b (mk-ring-obs 11200 'Protoss scout-on-3rd three-nex '() #:ow 62 #:ob 3 #:oa 3000))]
+       [sn-0kill (owm-belief-telemetry-snapshot owm-3b #f 11200)])
+  (check-true "w60-p0-1c-empty-3rd-with-unscouted-outer-pads-preserves-9m-11m-workers"
+              (and (>= (hash-ref sn-unsc-9m 'estimated-bases) 3)
+                   (>= (hash-ref sn-unsc-9m 'est-workers) 52)
+                   (>= (hash-ref sn-unsc-11m 'est-workers) 56))
+              (format "9m=(b=~a w=~a) 11m=(b=~a w=~a)"
+                      (hash-ref sn-unsc-9m 'estimated-bases) (hash-ref sn-unsc-9m 'est-workers)
+                      (hash-ref sn-unsc-11m 'estimated-bases) (hash-ref sn-unsc-11m 'est-workers)))
+  (check-true "w60-p0-1c-zero-kill-flyby-does-not-collapse-3base-workers"
+              (and (>= (hash-ref sn-flyby 'est-workers) 54)
+                   (>= (hash-ref sn-0kill 'est-workers) 54))
+              (format "flyby-w=~a direct-0kill-w=~a"
+                      (hash-ref sn-flyby 'est-workers)
+                      (hash-ref sn-0kill 'est-workers))))
+
 (printf "\n=== Results: ~a/~a passed (~a failed) ===\n"
         pass-count (+ pass-count fail-count) fail-count)
 (unless (= fail-count 0)
