@@ -18,10 +18,10 @@
    [@gas>=100 metabolic-boost]                        ; 2:10 Ling Speed
    [28  expand]                                       ; 2:40 3rd Hatchery (#3)
    [30  queen 3]
-   [31  baneling-nest]                                ; 3:05 Baneling Nest safety
-   [33  roach-warren]                                 ; 3:18 Roach Warren
-   [35  extractor #:total 2]                          ; 3:25 Gas #2 after Drone saturation
-   [@roach-warren roach 3]                            ; 3:45 Safety Roaches without starving Drones
+   [31  baneling-nest]                                ; 3:05 Baneling Nest safety vs Ling/Bane
+   [35  roach-warren]                                 ; 3:25 Safety Roach Warren after 3rd Hatch & Bane Nest
+   [37  extractor #:total 2]                          ; 3:32 Gas #2 after Drone saturation
+   [@roach-warren roach 3]                            ; 3:50 Safety Roaches without starving Drones
    [41  evolution-chamber]                            ; 4:00 +1 Missile timing
    [44  lair]
    [50  extractor #:total 3])

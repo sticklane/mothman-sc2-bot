@@ -66,7 +66,9 @@
                   squad-record-state
                   set-squad-record-state!
                   squad-record-objective-x
-                  squad-record-objective-y)
+                  squad-record-objective-y
+                  set-squad-record-objective-x!
+                  set-squad-record-objective-y!)
          (only-in "../builds/registry.rkt"
                   cheese-build-spec?
                   cheese-build-spec-id)
@@ -87,6 +89,7 @@
          "audit-human-fairplay.rkt")
 
 (provide
+ CANONICAL-CANARY52-SCENARIOS
  CANONICAL-CANARY50-SCENARIOS
  CANONICAL-CANARY48-SCENARIOS
  CANONICAL-CANARY46-SCENARIOS
@@ -148,7 +151,7 @@
 (define CANARY-MAP-W 200)
 (define CANARY-MAP-H 200)
 
-(define CANONICAL-CANARY50-SCENARIOS
+(define CANONICAL-CANARY52-SCENARIOS
   '(zvt_210_marine_33_bane_lurker
     pvp_26_tempest_and_offscreen_robo
     tvt_8base_siege_tank_line
@@ -198,7 +201,11 @@
     w54_fp7_corner_pan_adept_shade_evac_gas_floor_vc_terran_and_zvz_drone
     w54_defend_retreat_upg_margin_tvt_closeout_8nx_static_cap_escrow_and_zvz_muta
     w55_ta_storm_uncond_pvt_bio_core_zvt_bl_viper_tvt_medivac_parity_and_owm_neg
-    w55_multibase_breach_retreat_allrace_cohesion_midlate_evac_harass_inject_viper))
+    w55_multibase_breach_retreat_allrace_cohesion_midlate_evac_harass_inject_viper
+    w56_p0_aoe_dodge_stimmed_marine_kite_tempest_bane_and_closeout_no_yoyo
+    w56_pro_openings_forward_warpin_prism_widow_mine_dwell_bile_snipe_and_neural))
+
+(define CANONICAL-CANARY50-SCENARIOS CANONICAL-CANARY52-SCENARIOS)
 
 (define CANONICAL-CANARY48-SCENARIOS CANONICAL-CANARY50-SCENARIOS)
 
@@ -1492,8 +1499,12 @@
                                        (if (memq (canary-unit-type pu) '(immortal siege-tank siege-tank-sieged archon)) 4 2))
                                      0)
               'cargo-space-max (if (memq ut '(warp-prism warp-prism-phasing medivac overlord-transport)) 8 0)
-              'buffs (append (if (> (canary-unit-stim-rem-sec u) 0.0) '(stimpack) '())
-                             (if gs-buff? '(guardian-shield) '()))
+              'buffs (append (if (> (canary-unit-stim-rem-sec u) 0.0)
+                                 (if (eq? ut 'marauder) '(stimpack-marauder) '(stimpack))
+                                 '())
+                             (if gs-buff? '(guardian-shield) '())
+                             (let ([eb-ht (hash-ref (canary-world-script-state w) 'unit-extra-buffs-ht #f)])
+                               (if (hash? eb-ht) (hash-ref eb-ht (canary-unit-tag u) '()) '())))
               'build-progress 1.0)))
 
   ;; Synthesize in-transit building records + unpaid mineral/gas escrow for workers walking to build sites
@@ -1898,6 +1909,7 @@
     (for ([b (in-list (canary-world-buildings w))] #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
       (hash-set! bldg-by-tag (canary-bldg-tag b) b))
 
+    (define step-cmd-seen-tags (make-hasheqv))
     (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-res))])
       (define ab-id (fairplay-unit-cmd-ability-id cmd))
       (define tk (fairplay-unit-cmd-target-kind cmd))
@@ -1905,6 +1917,11 @@
       (define ty (fairplay-unit-cmd-target-y cmd))
       (define ttag (fairplay-unit-cmd-target-unit-tag cmd))
       (define tags (fairplay-unit-cmd-unit-tags cmd))
+      (when (hash-ref (canary-world-script-state w) 'w56-watch-aoe-dodge #f)
+        (for ([t (in-list tags)])
+          (if (hash-has-key? step-cmd-seen-tags t)
+              (hash-update! (canary-world-script-state w) 'w56-s51-aoe-dup-tag-violations add1 0)
+              (hash-set! step-cmd-seen-tags t #t))))
 
       (cond
         ;; 1. Smart / Move / Patrol / Attack / Hold / Stop / Gather / Repair
@@ -2008,6 +2025,41 @@
            (define scvs55 (hash-ref sst-w 'w55-evac-3rd-scv-tags '()))
            (when (for/or ([t (in-list tags)]) (memv t scvs55))
              (hash-update! sst-w 'w55-s50-evac-resume add1 0)))
+         ;; Wave 56 Scenario 51 micro watchers
+         (when (and (= ab-id 16) (hash-ref sst-w 'w56-watch-aoe-dodge #f))
+           (when (for/or ([t (in-list tags)]) (memv t (hash-ref sst-w 'w56-p0-storm-mar-tags '())))
+             (hash-update! sst-w 'w56-s51-storm-dodge-mv16 add1 0))
+           (when (for/or ([t (in-list tags)]) (memv t (hash-ref sst-w 'w56-p0-vanguard-tags '())))
+             (hash-update! sst-w 'w56-s51-vanguard-bile-dodge-mv16 add1 0))
+           (when (for/or ([t (in-list tags)]) (memv t (hash-ref sst-w 'w56-p0-lib-ground-tags '())))
+             (hash-update! sst-w 'w56-s51-lib-ground-dodge-mv16 add1 0))
+           ;; Air Viking only violates Liberator ground-only filter if it flees outward away from the circle (tx < 96.5)
+           (when (and (< tx 96.5)
+                      (for/or ([t (in-list tags)]) (memv t (hash-ref sst-w 'w56-p0-lib-air-tags '()))))
+             (hash-update! sst-w 'w56-s51-lib-air-dodge-violations add1 0))
+           (when (for/or ([t (in-list tags)]) (memv t (hash-ref sst-w 'w56-p0-pbomb-bombed-tags '())))
+             (when (or (< tx 98.0) (> (dist2d tx ty 101.0 100.0) 2.5))
+               (hash-update! sst-w 'w56-s51-pbomb-peel-mv16 add1 0)))
+           ;; Ground Marines only violate air-only Parasitic Bomb filter if they flee backward away from Viper (tx < 97.5)
+           (when (and (< tx 97.5)
+                      (for/or ([t (in-list tags)]) (memv t (hash-ref sst-w 'w56-p0-pbomb-ground-tags '()))))
+             (hash-update! sst-w 'w56-s51-pbomb-ground-violations add1 0)))
+         (when (and (= ab-id 16) (hash-ref sst-w 'w56-watch-stim-kite #f))
+           (when (for/or ([t (in-list tags)]) (memv t (hash-ref sst-w 'w56-p0-stim-mar-tags '())))
+             (if (eq? (hash-ref sst-w 'w56-stim-kite-phase 'cool) 'windup)
+                 (hash-update! sst-w 'w56-s51-stim-windup-cancel-violations add1 0)
+                 (hash-update! sst-w 'w56-s51-stim-kite-mv16 add1 0))))
+         (when (and (= ab-id 23) (eq? tk 'unit) (hash-ref sst-w 'w56-watch-tempest-focus #f))
+           (when (and (for/or ([t (in-list tags)]) (memv t (hash-ref sst-w 'w56-p1-tempest-tags '())))
+                      (memv ttag (hash-ref sst-w 'w56-p1-tempest-hv-tags '())))
+             (hash-update! sst-w 'w56-s51-tempest-hv-focus-cmds add1 0)))
+         (when (and (memv ab-id '(16 23)) (hash-ref sst-w 'w56-watch-sub4-bane #f))
+           (define b-tags56 (hash-ref sst-w 'w56-p1-bane-tags '()))
+           (when (and (<= (length tags) 2)
+                      (for/or ([t (in-list tags)]) (memv t b-tags56))
+                      (or (and (eq? tk 'point) (>= tx 103.0))
+                          (and (eq? tk 'unit) (memv ttag (hash-ref sst-w 'w56-p1-bane-light-tags '())))))
+             (hash-update! sst-w 'w56-s51-sub4-bane-light-cmds add1 0)))
          (when (and (or (= ab-id 3666) (= ab-id 1)) (eq? tk 'unit) (> ttag 0)
                     (hash-ref sst-w 'w51-watch-gas-freeze #f))
            (define gb-gf (hash-ref bldg-by-tag ttag #f))
@@ -2823,6 +2875,32 @@
                    (when (and (hash-ref sst-b 'w55-watch-pvt-late-tank #f)
                               (memq bsym '(fleet-beacon stargate)))
                      (hash-update! sst-b 'w55-s49-pvt-late-tank-air-cmds add1 0))
+                   ;; Wave 56 Scenario 52 opening build watchers
+                   (when (hash-ref sst-b 'w56-watch-t-opening #f)
+                     (define-values (su56 _sc56) (recompute-ally-supply w))
+                     (when (and (eq? bsym 'barracks) (< (hash-ref sst-b 'w56-s52-t-rax-frame -1) 0))
+                       (hash-set! sst-b 'w56-s52-t-rax-frame (canary-world-frame w)))
+                     (when (and (eq? bsym 'refinery) (< (hash-ref sst-b 'w56-s52-t-ref-frame -1) 0))
+                       (hash-set! sst-b 'w56-s52-t-ref-frame (canary-world-frame w)))
+                     (when (and (eq? bsym 'command-center) (< (hash-ref sst-b 'w56-s52-t-nat-sup -1) 0))
+                       (hash-set! sst-b 'w56-s52-t-nat-sup su56)
+                       (hash-set! sst-b 'w56-s52-t-nat-frame (canary-world-frame w)))
+                     (when (and (eq? bsym 'factory) (< (hash-ref sst-b 'w56-s52-t-fac-frame -1) 0))
+                       (hash-set! sst-b 'w56-s52-t-fac-frame (canary-world-frame w))))
+                   (when (hash-ref sst-b 'w56-watch-p-opening #f)
+                     (define-values (su56 _sc56) (recompute-ally-supply w))
+                     (when (and (eq? bsym 'nexus) (< (hash-ref sst-b 'w56-s52-p-nat-sup -1) 0))
+                       (hash-set! sst-b 'w56-s52-p-nat-sup su56)))
+                   (when (hash-ref sst-b 'w56-watch-z-opening #f)
+                     (define cur-hs56
+                       (count (lambda (b) (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)
+                                               (memq (canary-bldg-type b) '(hatchery lair hive))))
+                              (canary-world-buildings w)))
+                     (when (and (eq? bsym 'hatchery) (>= cur-hs56 2)
+                                (< (hash-ref sst-b 'w56-s52-z-3rd-hatch-frame -1) 0))
+                       (hash-set! sst-b 'w56-s52-z-3rd-hatch-frame (canary-world-frame w)))
+                     (when (and (eq? bsym 'roach-warren) (< (hash-ref sst-b 'w56-s52-z-rw-frame -1) 0))
+                       (hash-set! sst-b 'w56-s52-z-rw-frame (canary-world-frame w))))
                    (when (and (eq? bsym 'nexus) (hash-ref sst-b 'watch-4nexus-6fac #f))
                      (define cur-nxs
                        (count (lambda (b) (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)
@@ -2977,6 +3055,16 @@
                   (when (and (hash-ref (canary-world-script-state w) 'w55-watch-pvt-bio-core #f)
                              (memq wsym '(zealot high-templar stalker)))
                     (hash-update! (canary-world-script-state w) 'w55-s49-pvt-bio-core-cmds add1 0))
+                  (let ([sst-fw (canary-world-script-state w)])
+                    (when (hash-ref sst-fw 'w56-watch-fwd-prism-warp #f)
+                      (when (<= (dist2d tx ty 98.0 102.0) 5.0)
+                        (hash-update! sst-fw 'w56-s52-prism-warps add1 0)))
+                    (when (hash-ref sst-fw 'w56-watch-fwd-pylon-warp #f)
+                      (when (<= (dist2d tx ty 92.0 60.0) 6.5)
+                        (hash-update! sst-fw 'w56-s52-fwd-pylon-warps add1 0)))
+                    (when (hash-ref sst-fw 'w56-watch-main-breach-warp #f)
+                      (when (<= (dist2d tx ty 32.5 32.5) 22.0)
+                        (hash-update! sst-fw 'w56-s52-main-breach-warps add1 0))))
                   (set-canary-world-pending-warps!
                    w (cons (vector wsym tx ty 112) (canary-world-pending-warps w))))))]
 
@@ -3627,9 +3715,17 @@
                [(2364) (when (eq? (canary-unit-type u) 'thor-ap) (set-canary-unit-type! u 'thor))]
                [(2095) (when (eq? (canary-unit-type u) 'widow-mine)
                          (set-canary-unit-type! u 'widow-mine-burrowed)
+                         (when (hash-ref sst-md 'w56-watch-wm-dwell #f)
+                           (hash-update! sst-md 'w56-s52-wm-burrow-2095 add1 0)
+                           (when (< (hash-ref sst-md 'w56-s52-wm-burrow-frame -1) 0)
+                             (hash-set! sst-md 'w56-s52-wm-burrow-frame (canary-world-frame w))))
                          (when off-vp?
                            (hash-update! sst-md 'w45-offscreen-mine-2095-burrows add1 0)))]
                [(2097) (when (eq? (canary-unit-type u) 'widow-mine-burrowed)
+                         (when (hash-ref sst-md 'w56-watch-wm-dwell #f)
+                           (define bf56 (hash-ref sst-md 'w56-s52-wm-burrow-frame -1))
+                           (when (and (>= bf56 0) (< (- (canary-world-frame w) bf56) 358))
+                             (hash-update! sst-md 'w56-s52-wm-premature-2097-violations add1 0)))
                          (set-canary-unit-type! u 'widow-mine)
                          (when off-vp?
                            (hash-update! sst-md 'offscreen-mine-2097-unroots add1 0)))]
@@ -3688,14 +3784,21 @@
 
         [(memv ab-id '(3675 380 253)) ;; STIMPACK
          (when (memq 'stimpack (canary-world-researched-upgrades w))
+           (define sst-st (canary-world-script-state w))
            (for ([t (in-list tags)])
              (define u (hash-ref unit-by-tag t #f))
-             (when (and u (memq (canary-unit-type u) '(marine marauder))
-                        (<= (canary-unit-stim-rem-sec u) 1.0)
-                        (> (canary-unit-hp u) 15.0))
-               (define cost (if (eq? (canary-unit-type u) 'marauder) 20.0 10.0))
-               (set-canary-unit-hp! u (max 1.0 (- (canary-unit-hp u) cost)))
-               (set-canary-unit-stim-rem-sec! u 11.0))))]
+             (when (and u (memq (canary-unit-type u) '(marine marauder)))
+               (when (hash-ref sst-st 'w56-watch-stim-antispam #f)
+                 (define min-hp56 (if (eq? (canary-unit-type u) 'marauder) 50.0 20.0))
+                 (when (or (> (canary-unit-stim-rem-sec u) 0.5)
+                           (<= (canary-unit-hp u) min-hp56)
+                           (< (/ (canary-unit-hp u) (max 1.0 (canary-unit-max-hp u))) 0.45))
+                   (hash-update! sst-st 'w56-s51-stim-spam-violations add1 0)))
+               (when (and (<= (canary-unit-stim-rem-sec u) 1.0)
+                          (> (canary-unit-hp u) 15.0))
+                 (define cost (if (eq? (canary-unit-type u) 'marauder) 20.0 10.0))
+                 (set-canary-unit-hp! u (max 1.0 (- (canary-unit-hp u) cost)))
+                 (set-canary-unit-stim-rem-sec! u 11.0)))))]
 
         [(memv ab-id '(3687 1442)) ;; BLINK
          (when (memq 'blink (canary-world-researched-upgrades w))
@@ -4318,6 +4421,8 @@
            (hash-update! sst-bl 'w45-ravager-bile-2338-casts add1 0)
            (when (hash-ref sst-bl 'w46-watch-bile-with-lings #f)
              (hash-update! sst-bl 'w46-ravager-bile-with-lings-casts add1 0))
+           (when (hash-ref sst-bl 'w56-watch-ravager-bile #f)
+             (hash-update! sst-bl 'w56-s52-ravager-bile-2338 add1 0))
            (for ([eu (in-list (canary-world-units w))]
                  #:when (and (= (canary-unit-owner eu) 2) (> (canary-unit-hp eu) 0.0)
                              (<= (dist2d tx ty (canary-unit-x eu) (canary-unit-y eu)) 1.5)))
@@ -4335,7 +4440,24 @@
          (when (and gh eu (<= (dist2d (canary-unit-x gh) (canary-unit-y gh) (canary-unit-x eu) (canary-unit-y eu)) 10.5))
            (set-canary-unit-energy! gh (- (canary-unit-energy gh) 50.0))
            (apply-damage-to-unit! eu 170.0)
-           (hash-update! sst-sn 'w45-ghost-snipe-2714-casts add1 0))]
+           (hash-update! sst-sn 'w45-ghost-snipe-2714-casts add1 0)
+           (when (hash-ref sst-sn 'w56-watch-ghost-snipe #f)
+             (hash-update! sst-sn 'w56-s52-ghost-snipe-2714 add1 0)))]
+
+        [(= ab-id 249) ;; NEURAL_PARASITE (INFESTOR)
+         (when (memq 'neural-parasite (canary-world-researched-upgrades w))
+           (define sst-np (canary-world-script-state w))
+           (define inf
+             (for/or ([t (in-list tags)])
+               (define u0 (hash-ref unit-by-tag t #f))
+               (and u0 (memq (canary-unit-type u0) '(infestor infestor-burrowed))
+                    (>= (canary-unit-energy u0) 100.0) u0)))
+           (define eu
+             (findf (lambda (u0) (and (= (canary-unit-owner u0) 2) (= (canary-unit-tag u0) ttag) (> (canary-unit-hp u0) 0.0)))
+                    (canary-world-units w)))
+           (when (and inf eu (<= (dist2d (canary-unit-x inf) (canary-unit-y inf) (canary-unit-x eu) (canary-unit-y eu)) 9.5))
+             (set-canary-unit-energy! inf (- (canary-unit-energy inf) 100.0))
+             (hash-update! sst-np 'w56-s52-neural-249 add1 0)))]
 
         [else (void)]))))
 
@@ -6416,10 +6538,17 @@
                          (memq (canary-bldg-type b) '(command-center orbital-command planetary-fortress))
                          (<= (dist2d (canary-bldg-x b) (canary-bldg-y b) 56.5 34.5) 8.0)))
             (spawn-bldg! w 1 'orbital-command 56.5 34.5 #:ready? #t))
-          (define sp1 (spawn-bldg! w 1 'starport 36.5 28.5 #:ready? #t))
-          (define srx (spawn-bldg! w 1 'starport-reactor 39.0 28.0 #:ready? #t))
-          (set-canary-bldg-addon-tag! sp1 (canary-bldg-tag srx))
-          (set-canary-bldg-addon-kind! sp1 'reactor)
+          (define sp1
+            (or (findf (lambda (b)
+                         (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)
+                              (eq? (canary-bldg-type b) 'starport)))
+                       (canary-world-buildings w))
+                (spawn-bldg! w 1 'starport 36.5 28.5 #:ready? #t)))
+          (set-canary-bldg-build-progress! sp1 1.0)
+          (unless (> (canary-bldg-addon-tag sp1) 0)
+            (define srx (spawn-bldg! w 1 'starport-reactor (+ (canary-bldg-x sp1) 2.5) (- (canary-bldg-y sp1) 0.5) #:ready? #t))
+            (set-canary-bldg-addon-tag! sp1 (canary-bldg-tag srx))
+            (set-canary-bldg-addon-kind! sp1 'reactor))
           (spawn-bldg! w 1 'barracks 95.0 95.0 #:ready? #t)
           (for ([k (in-range 6)]) (spawn-bldg! w 1 'supply-depot (+ 22.0 (* 2.2 k)) 22.0 #:ready? #t))
           (hash-set! sst 'pre-obs-vikings
@@ -6494,10 +6623,17 @@
           (unless (ally-has-prereq? w 'engineering-bay) (spawn-bldg! w 1 'engineering-bay 27.5 35.5 #:ready? #t))
           (unless (ally-has-prereq? w 'armory) (spawn-bldg! w 1 'armory 27.5 31.5 #:ready? #t))
           (for ([k (in-range 11)]) (spawn-bldg! w 1 'supply-depot (+ 22.0 (* 2.1 k)) 22.0 #:ready? #t))
-          (define sp1 (spawn-bldg! w 1 'starport 36.5 28.5 #:ready? #t))
-          (define srx (spawn-bldg! w 1 'starport-reactor 39.0 28.0 #:ready? #t))
-          (set-canary-bldg-addon-tag! sp1 (canary-bldg-tag srx))
-          (set-canary-bldg-addon-kind! sp1 'reactor)
+          (define sp1
+            (or (findf (lambda (b)
+                         (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)
+                              (eq? (canary-bldg-type b) 'starport)))
+                       (canary-world-buildings w))
+                (spawn-bldg! w 1 'starport 36.5 28.5 #:ready? #t)))
+          (set-canary-bldg-build-progress! sp1 1.0)
+          (unless (> (canary-bldg-addon-tag sp1) 0)
+            (define srx (spawn-bldg! w 1 'starport-reactor (+ (canary-bldg-x sp1) 2.5) (- (canary-bldg-y sp1) 0.5) #:ready? #t))
+            (set-canary-bldg-addon-tag! sp1 (canary-bldg-tag srx))
+            (set-canary-bldg-addon-kind! sp1 'reactor))
           (set-canary-world-enemy-upgrades! w '(cloaking-field))
           (for ([i (in-range 2)])
             (define bn (spawn-unit! w 2 'banshee (+ 72.0 (* 1.4 i)) 42.0 #:order-ab 18))
@@ -7049,6 +7185,12 @@
 
     [(w55_multibase_breach_retreat_allrace_cohesion_midlate_evac_harass_inject_viper)
      (script-w55-scen50! w sst frame sec)]
+
+    [(w56_p0_aoe_dodge_stimmed_marine_kite_tempest_bane_and_closeout_no_yoyo)
+     (script-w56-scen51! w sst frame sec)]
+
+    [(w56_pro_openings_forward_warpin_prism_widow_mine_dwell_bile_snipe_and_neural)
+     (script-w56-scen52! w sst frame sec)]
 
     [else (void)]))
 
@@ -14670,6 +14812,652 @@
     (hash-set! sst 'w55-watch-z-coh #t)))
 
 ;; =============================================================================
+;; Wave 56 Scenario 51 & Scenario 52 Scripts (Canary-52)
+;; =============================================================================
+
+(define (script-w56-scen51! w sst frame sec)
+  (case (canary-world-subrun-id w)
+    [(terran_w56_aoe_dodge_pbomb_stim_kite_and_closeout)
+     (script-w56-scen51-terran-aoe-stim-closeout! w sst frame sec)]
+    [(protoss_w56_tempest_hv_focus_fire)
+     (script-w56-scen51-protoss-tempest-focus! w sst frame sec)]
+    [(zerg_w56_sub4_baneling_light_peel)
+     (script-w56-scen51-zerg-sub4-bane-peel! w sst frame sec)]
+    [else (void)]))
+
+(define (script-w56-scen51-terran-aoe-stim-closeout! w sst frame sec)
+  ;; Window A (10.0s .. 24.0s):
+  ;; W56-P0-1: Priority-0 PsiStorm dodge runs BEFORE Stimpack/abilities with 0 duplicate unit tags
+  ;; and re-splits cleanly on overlapping 2nd Storm.
+  (when (fire-once? sst 'w56-s51-t-win-a sec 10.0)
+    (for ([b (in-list (canary-world-buildings w))] #:when (= (canary-bldg-owner b) 1))
+      (when (and (eq? (canary-bldg-type b) 'command-center)
+                 (<= (dist2d (canary-bldg-x b) (canary-bldg-y b) 32.5 32.5) 8.0))
+        (set-canary-bldg-type! b 'orbital-command)))
+    (for ([k (in-range 14)])
+      (spawn-bldg! w 1 'supply-depot-lowered (+ 18.0 (* 1.3 k)) 20.5 #:ready? #t))
+    (spawn-bldg! w 1 'barracks 24.0 24.5 #:ready? #t)
+    (spawn-bldg! w 1 'factory 28.0 24.5 #:ready? #t)
+    (set-canary-world-researched-upgrades! w '(stimpack combat-shield concussive-shells))
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 100) (set-canary-world-gas! w 40)
+    (script-w40-clear-combat-units! w)
+    (define mar-tags
+      (for/list ([i (in-range 6)])
+        (define u (spawn-unit! w 1 'marine (+ 99.4 (* 0.25 i)) 100.0))
+        (set-canary-unit-max-hp! u 180.0) (set-canary-unit-hp! u 180.0)
+        (canary-unit-tag u)))
+    (for ([i (in-range 4)])
+      (define es (spawn-unit! w 2 'stalker 105.5 (+ 99.0 (* 0.5 i)) #:order-ab 18))
+      (set-canary-unit-max-hp! es 500.0) (set-canary-unit-hp! es 500.0)
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag es) (+ frame 800)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 101.0 100.0 16.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list mar-tags)]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-p0-storm-mar-tags mar-tags)
+    (hash-set! sst 'w56-watch-aoe-dodge #t))
+  (when (fire-once? sst 'w56-s51-t-storm1 sec 14.0)
+    (set-canary-world-effects!
+     w (cons (canary-effect 'psi-storm 2 100.0 100.0 2.0 4.0 3.0) (canary-world-effects w))))
+  (when (fire-once? sst 'w56-s51-t-storm2 sec 15.5)
+    (set-canary-world-effects!
+     w (cons (canary-effect 'psi-storm 2 102.0 100.0 2.0 4.0 3.0) (canary-world-effects w))))
+
+  ;; Window B1 (24.0s .. 32.0s):
+  ;; W56-P0-1: Visible-unit bbox scan detects Corrosive Bile on vanguard >16t from squad centroid.
+  (when (fire-once? sst 'w56-s51-t-win-b1 sec 24.0)
+    (set-canary-world-effects! w '())
+    (for ([eu (in-list (canary-world-units w))] #:when (= (canary-unit-owner eu) 2))
+      (set-canary-unit-hp! eu 0.0))
+    (script-w40-clear-combat-units! w)
+    (hash-set! sst 'w56-p0-storm-mar-tags '())
+    (define rear-tags
+      (for/list ([i (in-range 8)])
+        (define u (spawn-unit! w 1 'marine 72.0 (+ 98.8 (* 0.35 i))))
+        (canary-unit-tag u)))
+    (define vg-tags
+      (for/list ([i (in-range 2)])
+        (define u (spawn-unit! w 1 'marine 97.0 (+ 99.8 (* 0.4 i))))
+        (set-canary-unit-max-hp! u 180.0) (set-canary-unit-hp! u 180.0)
+        (canary-unit-tag u)))
+    (define erav (spawn-unit! w 2 'ravager 103.5 100.0 #:order-ab 18))
+    (set-canary-unit-max-hp! erav 600.0) (set-canary-unit-hp! erav 600.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag erav) (+ frame 600))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 96.0 100.0 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (append rear-tags vg-tags))]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-p0-vanguard-tags vg-tags))
+  (when (fire-once? sst 'w56-s51-t-bile sec 27.0)
+    (set-canary-world-effects!
+     w (list (canary-effect 'corrosive-bile 2 97.0 100.0 1.5 0.0 3.0))))
+
+  ;; Window B2 (33.0s .. 40.0s):
+  ;; W56-P0-1: Ground Marines dodge ground-only Liberator Defender Zone while air Vikings ignore it.
+  (when (fire-once? sst 'w56-s51-t-win-b2 sec 33.0)
+    (set-canary-world-effects! w '())
+    (for ([eu (in-list (canary-world-units w))] #:when (= (canary-unit-owner eu) 2))
+      (set-canary-unit-hp! eu 0.0))
+    (script-w40-clear-combat-units! w)
+    (hash-set! sst 'w56-p0-vanguard-tags '())
+    (define air-tags
+      (for/list ([i (in-range 6)])
+        (define u (spawn-unit! w 1 'viking-fighter (+ 100.0 (* 0.25 i)) 100.0))
+        (set-canary-unit-max-hp! u 300.0) (set-canary-unit-hp! u 300.0)
+        (canary-unit-tag u)))
+    (define gnd-tags
+      (for/list ([i (in-range 4)])
+        (define u (spawn-unit! w 1 'marine (+ 100.0 (* 0.3 i)) 100.5))
+        (set-canary-unit-max-hp! u 180.0) (set-canary-unit-hp! u 180.0)
+        (canary-unit-tag u)))
+    (define elib (spawn-unit! w 2 'liberator-ag 114.0 100.0 #:order-ab 18))
+    (set-canary-unit-max-hp! elib 1800.0) (set-canary-unit-hp! elib 1800.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag elib) (+ frame 600))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 106.0 100.0 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (append air-tags gnd-tags))]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-p0-lib-air-tags air-tags)
+    (hash-set! sst 'w56-p0-lib-ground-tags gnd-tags)
+    (set-canary-world-effects!
+     w (list (canary-effect 'liberator-defender-zone 2 100.5 100.0 5.0 0.0 5.0))))
+
+  ;; Window B3 (41.0s .. 48.0s):
+  ;; W56-P0-1: Parasitic-Bombed (buff-132) Viking peels away from allied air flock while ground ignores it.
+  (when (fire-once? sst 'w56-s51-t-win-b3 sec 41.0)
+    (set-canary-world-effects! w '())
+    (for ([eu (in-list (canary-world-units w))] #:when (= (canary-unit-owner eu) 2))
+      (set-canary-unit-hp! eu 0.0))
+    (script-w40-clear-combat-units! w)
+    (hash-set! sst 'w56-p0-lib-air-tags '())
+    (hash-set! sst 'w56-p0-lib-ground-tags '())
+    (define v-bombed (spawn-unit! w 1 'viking-fighter 100.0 100.0))
+    (set-canary-unit-max-hp! v-bombed 300.0) (set-canary-unit-hp! v-bombed 300.0)
+    (define v-ok-tags
+      (for/list ([i (in-range 5)])
+        (define u (spawn-unit! w 1 'viking-fighter (+ 100.8 (* 0.25 i)) 100.0))
+        (set-canary-unit-max-hp! u 300.0) (set-canary-unit-hp! u 300.0)
+        (canary-unit-tag u)))
+    (define m-under-tags
+      (for/list ([i (in-range 10)])
+        (define u (spawn-unit! w 1 'marine (+ 100.4 (* 0.2 (modulo i 5))) (+ 99.8 (* 0.3 (quotient i 5)))))
+        (set-canary-unit-max-hp! u 180.0) (set-canary-unit-hp! u 180.0)
+        (canary-unit-tag u)))
+    (define evip (spawn-unit! w 2 'viper 114.0 100.0 #:order-ab 18))
+    (set-canary-unit-max-hp! evip 1800.0) (set-canary-unit-hp! evip 1800.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag evip) (+ frame 600))
+    (define eh-b3 (spawn-bldg! w 2 'hatchery 116.0 100.0 #:ready? #t))
+    (set-canary-bldg-max-hp! eh-b3 4000.0) (set-canary-bldg-hp! eh-b3 4000.0)
+    (set-canary-bldg-ever-seen-by-ally?! eh-b3 #t)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 108.0 100.0 20.0)
+    (define eb-ht (hash-ref! sst 'unit-extra-buffs-ht (lambda () (make-hasheqv))))
+    (hash-clear! eb-ht)
+    (hash-set! eb-ht (canary-unit-tag v-bombed) '(parasitic-bomb 132))
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (hash-remove! (squad-registry-visited-sweep-pads sreg) (cons 'combat-loss-6s 'main-army))
+      (hash-remove! (squad-registry-visited-sweep-pads sreg) (cons 'early-wipe-disengage-until 'main-army))
+      (hash-remove! (squad-registry-visited-sweep-pads sreg) (cons 'defend-outnumbered-retreat 'main-army))
+      (for ([t (in-list (cons (canary-unit-tag v-bombed) (append v-ok-tags m-under-tags)))])
+        (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma
+        (set-squad-record-state! ma 'commit)
+        (set-squad-record-objective-x! ma 116.0)
+        (set-squad-record-objective-y! ma 100.0)))
+    (hash-set! sst 'w56-p0-pbomb-bombed-tags (list (canary-unit-tag v-bombed)))
+    (hash-set! sst 'w56-p0-pbomb-ground-tags m-under-tags))
+
+  ;; Window C (50.0s .. 65.0s):
+  ;; W56-P0-2: Stimmed Marines (cd=7.0f) with >=3 Marauders stutter-step cleanly (0 decel skips),
+  ;; windup cd=2.0f never cancels, and already-Stimmed / low-HP Bio NEVER re-spams Stim.
+  (when (fire-once? sst 'w56-s51-t-win-c sec 50.0)
+    (hash-set! sst 'w56-watch-aoe-dodge #f)
+    (hash-set! sst 'w56-p0-pbomb-bombed-tags '())
+    (hash-set! sst 'w56-p0-pbomb-ground-tags '())
+    (define eb-ht (hash-ref sst 'unit-extra-buffs-ht #f))
+    (when (hash? eb-ht) (hash-clear! eb-ht))
+    (for ([eb (in-list (canary-world-buildings w))]
+          #:when (and (= (canary-bldg-owner eb) 2) (eq? (canary-bldg-type eb) 'hatchery)))
+      (set-canary-bldg-hp! eb 0.0))
+    (for ([eu (in-list (canary-world-units w))] #:when (= (canary-unit-owner eu) 2))
+      (set-canary-unit-hp! eu 0.0))
+    (script-w40-clear-combat-units! w)
+    (define mrd-tags
+      (for/list ([i (in-range 4)])
+        (define u (spawn-unit! w 1 'marauder 95.0 (+ 99.0 (* 0.4 i))))
+        (set-canary-unit-stim-rem-sec! u 10.0)
+        (canary-unit-tag u)))
+    (define smar-tags
+      (for/list ([i (in-range 6)])
+        (define u (spawn-unit! w 1 'marine 94.5 (+ 98.8 (* 0.4 i))))
+        (set-canary-unit-stim-rem-sec! u 10.0)
+        (canary-unit-tag u)))
+    (define low-tags
+      (for/list ([i (in-range 2)])
+        (define u (spawn-unit! w 1 'marine 94.2 (+ 99.5 (* 0.4 i))))
+        (set-canary-unit-hp! u 18.0) ; <=20 HP low-HP guard
+        (canary-unit-tag u)))
+    (for ([i (in-range 5)])
+      (define es (spawn-unit! w 2 'stalker 99.8 (+ 99.0 (* 0.4 i)) #:order-ab 18))
+      (set-canary-unit-max-hp! es 900.0) (set-canary-unit-hp! es 900.0)
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag es) (+ frame 800)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 97.0 100.0 16.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (append mrd-tags smar-tags low-tags))])
+        (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-p0-stim-mar-tags smar-tags)
+    (hash-set! sst 'w56-stim-kite-phase 'cool)
+    (hash-set! sst 'w56-watch-stim-kite #t)
+    (hash-set! sst 'w56-watch-stim-antispam #t))
+  ;; Maintain cd=7.0f + stim buff on cooling Stimmed Marines during 50.0..59.0s, then cd=2.0f windup during 60.0..64.0s
+  (when (and (hash-ref sst 'w56-watch-stim-kite #f) (< sec 65.0))
+    (define wcd-ht (hash-ref! sst 'unit-weapon-cd-ht (lambda () (make-hasheqv))))
+    (define windup? (>= sec 60.0))
+    (hash-set! sst 'w56-stim-kite-phase (if windup? 'windup 'cool))
+    (for ([t (in-list (hash-ref sst 'w56-p0-stim-mar-tags '()))])
+      (hash-set! wcd-ht t (if windup? 2 7)))
+    (for ([u (in-list (canary-world-units w))]
+          #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)))
+      (when (memv (canary-unit-tag u) (hash-ref sst 'w56-p0-stim-mar-tags '()))
+        (set-canary-unit-stim-rem-sec! u 9.0)
+        (set-canary-unit-hp! u (max 40.0 (canary-unit-hp u))))
+      (when (eq? (canary-unit-type u) 'marauder)
+        (set-canary-unit-stim-rem-sec! u 9.0)
+        (set-canary-unit-hp! u (max 110.0 (canary-unit-hp u))))))
+
+  ;; Window D (67.0s .. 100.0s):
+  ;; W56-P0-2B (#5185188): Decisive >=1.5x closeout 'main-army (76 sup, 4 grounded OCs) pushing enemy base
+  ;; does NOT recall home for a 6-Marine outer perimeter poke; fresh 'reinforce-staging spawns defend!
+  (when (fire-once? sst 'w56-s51-t-win-d sec 67.0)
+    (hash-set! sst 'w56-watch-stim-kite #f)
+    (hash-set! sst 'w56-watch-stim-antispam #f)
+    (define wcd-ht (hash-ref sst 'unit-weapon-cd-ht #f))
+    (when (hash? wcd-ht) (hash-clear! wcd-ht))
+    (for ([eu (in-list (canary-world-units w))] #:when (= (canary-unit-owner eu) 2))
+      (set-canary-unit-hp! eu 0.0))
+    (script-w40-clear-combat-units! w)
+    (for ([pt (in-list (take (cdr PLAYER-BASE-SITES) 3))])
+      (spawn-bldg! w 1 'orbital-command (car pt) (cdr pt) #:ready? #t))
+    (for ([k (in-range 16)])
+      (spawn-bldg! w 1 'supply-depot-lowered (+ 18.0 (* 1.3 k)) 22.5 #:ready? #t))
+    (define cur-scvs
+      (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'scv)))
+             (canary-world-units w)))
+    (for ([i (in-range (max 0 (- 56 cur-scvs)))])
+      (define pt (list-ref (take PLAYER-BASE-SITES 4) (modulo i 4)))
+      (spawn-unit! w 1 'scv (+ (car pt) 1.0) (+ (cdr pt) 1.0)))
+    (define main-tags '())
+    (for ([i (in-range 12)])
+      (define u (spawn-unit! w 1 'siege-tank (+ 126.0 (* 0.5 (modulo i 4))) (+ 132.0 (* 0.5 (quotient i 4)))))
+      (set! main-tags (cons (canary-unit-tag u) main-tags)))
+    (for ([i (in-range 24)])
+      (define u (spawn-unit! w 1 'marine (+ 128.0 (* 0.35 (modulo i 6))) (+ 134.0 (* 0.35 (quotient i 6)))))
+      (set! main-tags (cons (canary-unit-tag u) main-tags)))
+    (for ([i (in-range 8)])
+      (define u (spawn-unit! w 1 'marauder (+ 127.0 (* 0.45 (modulo i 4))) (+ 133.0 (* 0.45 (quotient i 4)))))
+      (set! main-tags (cons (canary-unit-tag u) main-tags)))
+    (define reinf-tags
+      (for/list ([i (in-range 6)])
+        (define u (spawn-unit! w 1 'marine (+ 44.0 (* 0.4 i)) 36.0))
+        (canary-unit-tag u)))
+    ;; Enemy Main base @(148, 148) with 12 Marines + small 6-Marine perimeter poke at our 3rd & 4th
+    (define eoc (spawn-bldg! w 2 'orbital-command 148.0 148.0 #:ready? #t))
+    (set-canary-bldg-max-hp! eoc 30000.0) (set-canary-bldg-hp! eoc 30000.0)
+    (set-canary-bldg-ever-seen-by-ally?! eoc #t)
+    (for ([i (in-range 12)])
+      (define em (spawn-unit! w 2 'marine (+ 145.0 (* 0.4 (modulo i 4))) (+ 145.0 (* 0.4 (quotient i 4))) #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag em) (+ frame 1200)))
+    (for ([i (in-range 4)])
+      (define ep (spawn-unit! w 2 'marine (+ 42.0 (* 0.4 i)) 66.5 #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag ep) (+ frame 1200)))
+    (for ([i (in-range 2)])
+      (define ep (spawn-unit! w 2 'marine (+ 82.5 (* 0.4 i)) 42.0 #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag ep) (+ frame 1200)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 136.0 140.0 24.0)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 42.0 66.5 12.0)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 82.5 42.0 12.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list main-tags)]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (for ([t (in-list reinf-tags)]) (hash-set! (squad-registry-tag-owner sreg) t 'reinforce-staging))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma
+        (set-squad-record-state! ma 'commit)
+        (set-squad-record-objective-x! ma 148.0)
+        (set-squad-record-objective-y! ma 148.0)))
+    (hash-set! sst 'w56-watch-closeout-no-yoyo #t)))
+
+(define (script-w56-scen51-protoss-tempest-focus! w sst frame sec)
+  ;; Window A (10.0s .. 34.0s):
+  ;; W56-P1-4: Tempests focus-fire high-value Sieged Tank / Battlecruiser via batch-attack-unit (23)
+  ;; instead of generic ground Marines!
+  (when (fire-once? sst 'w56-s51-p-win-a sec 10.0)
+    (for ([k (in-range 8)])
+      (spawn-bldg! w 1 'pylon (+ 20.0 (* 2.2 k)) 22.0 #:ready? #t))
+    (spawn-bldg! w 1 'cybernetics-core 28.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'stargate 32.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'fleet-beacon 36.0 28.0 #:ready? #t)
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 80) (set-canary-world-gas! w 40)
+    (script-w40-clear-combat-units! w)
+    (define tp-tags
+      (for/list ([i (in-range 4)])
+        (define u (spawn-unit! w 1 'tempest 90.0 (+ 99.0 (* 0.5 i))))
+        (set-canary-unit-max-hp! u 400.0) (set-canary-unit-hp! u 400.0)
+        (canary-unit-tag u)))
+    (define zlt-tags
+      (for/list ([i (in-range 6)])
+        (define u (spawn-unit! w 1 'zealot 94.0 (+ 98.5 (* 0.4 i))))
+        (set-canary-unit-max-hp! u 260.0) (set-canary-unit-hp! u 260.0)
+        (canary-unit-tag u)))
+    (define etk (spawn-unit! w 2 'siege-tank-sieged 99.5 100.0 #:order-ab 18))
+    (set-canary-unit-max-hp! etk 700.0) (set-canary-unit-hp! etk 700.0)
+    (define ebc (spawn-unit! w 2 'battlecruiser 102.0 100.0 #:order-ab 18))
+    (set-canary-unit-max-hp! ebc 900.0) (set-canary-unit-hp! ebc 900.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag etk) (+ frame 900))
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag ebc) (+ frame 900))
+    (for ([i (in-range 6)])
+      (define em (spawn-unit! w 2 'marine 96.0 (+ 98.5 (* 0.4 i)) #:order-ab 18))
+      (set-canary-unit-max-hp! em 200.0) (set-canary-unit-hp! em 200.0)
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag em) (+ frame 900)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 96.0 100.0 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (append tp-tags zlt-tags))]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-p1-tempest-tags tp-tags)
+    (hash-set! sst 'w56-p1-tempest-hv-tags (list (canary-unit-tag etk) (canary-unit-tag ebc)))
+    (hash-set! sst 'w56-watch-tempest-focus #t)))
+
+(define (script-w56-scen51-zerg-sub4-bane-peel! w sst frame sec)
+  ;; Warmup at 8.0s brings camera onto (98, 100) before spawning the 2 Banelings at 12.0s!
+  ;; W56-P1-5: Sub-4 Banelings (2 Banelings + 8 Roaches) peel past front Armored Marauders
+  ;; onto clustered Light Marines behind them!
+  (when (fire-once? sst 'w56-s51-z-warm sec 8.0)
+    (for ([_ (in-range 8)]) (spawn-unit! w 1 'overlord 30.0 30.0))
+    (spawn-bldg! w 1 'spawning-pool 29.0 35.0 #:ready? #t)
+    (spawn-bldg! w 1 'baneling-nest 27.0 33.0 #:ready? #t)
+    (spawn-bldg! w 1 'roach-warren 27.0 36.0 #:ready? #t)
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 80) (set-canary-world-gas! w 40)
+    (script-w40-clear-combat-units! w)
+    (define rch-tags
+      (for/list ([i (in-range 8)])
+        (define u (spawn-unit! w 1 'roach 95.0 (+ 98.5 (* 0.4 i))))
+        (set-canary-unit-max-hp! u 360.0) (set-canary-unit-hp! u 360.0)
+        (canary-unit-tag u)))
+    (define em0 (spawn-unit! w 2 'marauder 101.0 100.0 #:order-ab 18))
+    (set-canary-unit-max-hp! em0 800.0) (set-canary-unit-hp! em0 800.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag em0) (+ frame 900))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 99.0 100.0 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list rch-tags)]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit))))
+  (when (fire-once? sst 'w56-s51-z-win-a sec 12.0)
+    (for ([eu (in-list (canary-world-units w))] #:when (= (canary-unit-owner eu) 2))
+      (set-canary-unit-hp! eu 0.0))
+    (define bn-tags
+      (for/list ([i (in-range 2)])
+        (define u (spawn-unit! w 1 'baneling (+ 97.8 (* 0.2 i)) (+ 100.0 (* 0.4 i))))
+        (set-canary-unit-max-hp! u 220.0) (set-canary-unit-hp! u 220.0)
+        (canary-unit-tag u)))
+    (for ([i (in-range 4)])
+      (define emr (spawn-unit! w 2 'marauder 100.5 (+ 99.2 (* 0.4 i)) #:order-ab 18))
+      (set-canary-unit-max-hp! emr 500.0) (set-canary-unit-hp! emr 500.0)
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag emr) (+ frame 900)))
+    (define light-tags
+      (for/list ([i (in-range 6)])
+        (define em (spawn-unit! w 2 'marine 104.5 (+ 99.0 (* 0.35 i)) #:order-ab 18))
+        (set-canary-unit-max-hp! em 300.0) (set-canary-unit-hp! em 300.0)
+        (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag em) (+ frame 900))
+        (canary-unit-tag em)))
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list bn-tags)]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-p1-bane-tags bn-tags)
+    (hash-set! sst 'w56-p1-bane-light-tags light-tags)
+    (hash-set! sst 'w56-watch-sub4-bane #t)))
+
+(define (script-w56-scen52! w sst frame sec)
+  (case (canary-world-subrun-id w)
+    [(terran_w56_opening_widow_mine_dwell_and_ghost_snipe)
+     (script-w56-scen52-terran-open-wm-snipe! w sst frame sec)]
+    [(protoss_w56_opening_and_forward_warpin_prism_breach)
+     (script-w56-scen52-protoss-open-fwd-warp! w sst frame sec)]
+    [(zerg_w56_opening_ravager_bile_and_infestor_neural)
+     (script-w56-scen52-zerg-open-bile-neural! w sst frame sec)]
+    [else (void)]))
+
+(define (script-w56-scen52-terran-open-wm-snipe! w sst frame sec)
+  ;; Window A (0.0s .. 135.0s):
+  ;; W56-P0-3: TvT Rax-first opening (Barracks <= Refinery) and <=20 sup Natural CC.
+  (when (fire-once? sst 'w56-s52-t-init sec 0.5)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 56.5 34.5 10.0)
+    (hash-set! sst 'w56-watch-t-opening #t))
+  ;; Window B (138.0s .. 180.0s):
+  ;; W56-P1-5A: Widow Mines burrow cleanly (2095) and hold >=358f (16s) dwell while enemies <=18t
+  ;; with ZERO premature 2097 unburrow churn!
+  (when (fire-once? sst 'w56-s52-t-win-b sec 138.0)
+    (hash-set! sst 'w56-watch-t-opening #f)
+    (for ([k (in-range 10)])
+      (spawn-bldg! w 1 'supply-depot-lowered (+ 18.0 (* 1.3 k)) 20.5 #:ready? #t))
+    (spawn-bldg! w 1 'factory 28.0 24.5 #:ready? #t)
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 100) (set-canary-world-gas! w 40)
+    (script-w40-clear-combat-units! w)
+    (define wm-tags
+      (for/list ([i (in-range 2)])
+        (define u (spawn-unit! w 1 'widow-mine 72.0 (+ 71.5 (* 1.0 i))))
+        (set-canary-unit-max-hp! u 220.0) (set-canary-unit-hp! u 220.0)
+        (canary-unit-tag u)))
+    (define mar-tags
+      (for/list ([i (in-range 6)])
+        (define u (spawn-unit! w 1 'marine 70.0 (+ 70.5 (* 0.4 i))))
+        (set-canary-unit-max-hp! u 200.0) (set-canary-unit-hp! u 200.0)
+        (canary-unit-tag u)))
+    ;; Enemy Stalkers at 14.5t (<=18t threat hold!)
+    (for ([i (in-range 3)])
+      (define es (spawn-unit! w 2 'stalker 86.5 (+ 71.0 (* 0.8 i)) #:order-ab 18))
+      (set-canary-unit-max-hp! es 900.0) (set-canary-unit-hp! es 900.0)
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag es) (+ frame 1200)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 78.0 72.0 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (append wm-tags mar-tags))]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'stage)))
+    (hash-set! sst 'w56-p1-wm-tags wm-tags)
+    (hash-set! sst 'w56-watch-wm-dwell #t))
+  ;; Keep enemy Stalkers at 14..16t during dwell window (142.0..176.0s) so mines hold >=358f
+  (when (and (hash-ref sst 'w56-watch-wm-dwell #f) (>= sec 142.0) (< sec 178.0))
+    (for ([eu (in-list (canary-world-units w))]
+          #:when (and (= (canary-unit-owner eu) 2) (> (canary-unit-hp eu) 0.0)))
+      (set-canary-unit-x! eu 86.5)))
+
+  ;; Window C (182.0s .. 206.0s):
+  ;; W56-P1-5C: Ghost casts Steady Targeting Snipe (2714) on Ultralisk / Brood Lord even near Creep Tumor!
+  (when (fire-once? sst 'w56-s52-t-win-c sec 182.0)
+    (hash-set! sst 'w56-watch-wm-dwell #f)
+    (for ([eu (in-list (canary-world-units w))] #:when (= (canary-unit-owner eu) 2))
+      (set-canary-unit-hp! eu 0.0))
+    (script-w40-clear-combat-units! w)
+    (spawn-bldg! w 1 'ghost-academy 24.0 28.0 #:ready? #t)
+    (define gh-tags
+      (for/list ([i (in-range 2)])
+        (define g (spawn-unit! w 1 'ghost 90.0 (+ 89.5 (* 1.0 i))))
+        (set-canary-unit-energy! g 125.0)
+        (set-canary-unit-max-hp! g 240.0) (set-canary-unit-hp! g 240.0)
+        (canary-unit-tag g)))
+    (define screen-tags
+      (for/list ([i (in-range 6)])
+        (define m (spawn-unit! w 1 'marine 94.0 (+ 88.8 (* 0.45 i))))
+        (set-canary-unit-max-hp! m 200.0) (set-canary-unit-hp! m 200.0)
+        (canary-unit-tag m)))
+    (define e-tum (spawn-bldg! w 2 'creep-tumor-burrowed 91.5 90.0 #:ready? #t))
+    (set-canary-bldg-ever-seen-by-ally?! e-tum #t)
+    (define e-ult (spawn-unit! w 2 'ultralisk 98.5 89.5 #:order-ab 18))
+    (set-canary-unit-max-hp! e-ult 800.0) (set-canary-unit-hp! e-ult 800.0)
+    (define e-bl (spawn-unit! w 2 'brood-lord 98.5 91.0 #:order-ab 18))
+    (set-canary-unit-max-hp! e-bl 600.0) (set-canary-unit-hp! e-bl 600.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag e-ult) (+ frame 900))
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag e-bl) (+ frame 900))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 94.0 90.0 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (append gh-tags screen-tags))]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-watch-ghost-snipe #t)))
+
+(define (script-w56-scen52-protoss-open-fwd-warp! w sst frame sec)
+  ;; Window A (0.0s .. 126.0s):
+  ;; W56-P0-3: PvT 19-Nexus opening (<=20 sup Natural Nexus + continuous Probes >=20 by 2:05).
+  (when (fire-once? sst 'w56-s52-p-init sec 0.5)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 56.5 34.5 10.0)
+    (hash-set! sst 'w56-watch-p-opening #t))
+  (when (fire-once? sst 'w56-s52-p-2m05 sec 125.0)
+    (define p-cnt
+      (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'probe)))
+             (canary-world-units w)))
+    (hash-set! sst 'w56-s52-p-probes-2m05 p-cnt))
+
+  ;; Window B (130.0s .. 154.0s):
+  ;; W56-P1-4: Off-screen safe Phasing Warp Prism @(98, 102) triggers >=16f camera glance,
+  ;; waits 4f fixation, and warps in forward instead of Main Pylon @(40, 36).
+  (when (fire-once? sst 'w56-s52-p-win-b sec 130.0)
+    (hash-set! sst 'w56-watch-p-opening #f)
+    (for ([b (in-list (canary-world-buildings w))] #:when (= (canary-bldg-owner b) 1))
+      (unless (and (eq? (canary-bldg-type b) 'nexus)
+                   (<= (dist2d (canary-bldg-x b) (canary-bldg-y b) 32.5 32.5) 8.0))
+        (set-canary-bldg-hp! b 0.0)))
+    (spawn-bldg! w 1 'nexus 56.5 34.5 #:ready? #t)
+    (spawn-bldg! w 1 'pylon 40.0 36.0 #:ready? #t)
+    (spawn-bldg! w 1 'pylon 36.0 32.0 #:ready? #t)
+    (spawn-bldg! w 1 'pylon 44.0 36.0 #:ready? #t)
+    (spawn-bldg! w 1 'cybernetics-core 37.0 38.0 #:ready? #t)
+    (for ([i (in-range 4)])
+      (spawn-bldg! w 1 'warp-gate (+ 38.0 (* 2.0 i)) 34.0 #:ready? #t))
+    (set-canary-world-researched-upgrades! w '(warp-gate-research))
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (script-w40-clear-combat-units! w)
+    (for ([i (in-range 6)])
+      (spawn-unit! w 1 'stalker (+ 104.0 (* 0.8 i)) 105.0))
+    (define prm (spawn-unit! w 1 'warp-prism-phasing 98.0 102.0))
+    (hash-set! sst 'w56-s52-prism-tag (canary-unit-tag prm))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 98.0 102.0 16.0)
+    (set-canary-world-minerals! w 900) (set-canary-world-gas! w 400)
+    (hash-set! sst 'w56-watch-fwd-prism-warp #t))
+
+  ;; Window C (156.0s .. 176.0s):
+  ;; W56-P1-4: No Prism -> safe off-screen outer forward Pylon @(92, 60) (>22t from Main)
+  ;; triggers camera glance & warps forward instead of Main!
+  (when (fire-once? sst 'w56-s52-p-win-c sec 156.0)
+    (hash-set! sst 'w56-watch-fwd-prism-warp #f)
+    (for ([u (in-list (canary-world-units w))]
+          #:when (and (= (canary-unit-owner u) 1) (memq (canary-unit-type u) '(warp-prism warp-prism-phasing))))
+      (set-canary-unit-hp! u 0.0))
+    (spawn-bldg! w 1 'pylon 92.0 60.0 #:ready? #t)
+    (for ([b (in-list (canary-world-buildings w))]
+          #:when (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'warp-gate)))
+      (set-canary-bldg-warp-cd-sec! b 0.0))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 92.0 60.0 14.0)
+    (set-canary-world-minerals! w 900) (set-canary-world-gas! w 400)
+    (hash-set! sst 'w56-watch-fwd-pylon-warp #t))
+
+  ;; Window D (178.0s .. 196.0s):
+  ;; W56-P1-4 Converse: Acute Main breach (<=14t) reinforces Main immediately instead of distant Prism!
+  (when (fire-once? sst 'w56-s52-p-win-d sec 178.0)
+    (hash-set! sst 'w56-watch-fwd-pylon-warp #f)
+    (spawn-unit! w 1 'warp-prism-phasing 98.0 102.0)
+    (for ([b (in-list (canary-world-buildings w))]
+          #:when (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'warp-gate)))
+      (set-canary-bldg-warp-cd-sec! b 0.0))
+    (for ([i (in-range 4)])
+      (define ez (spawn-unit! w 2 'zealot (+ 22.0 (* 0.5 i)) 30.0 #:order-ab 18))
+      (set-canary-unit-max-hp! ez 300.0) (set-canary-unit-hp! ez 300.0)
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag ez) (+ frame 600)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 28.0 31.0 16.0)
+    (set-canary-world-minerals! w 900) (set-canary-world-gas! w 400)
+    (hash-set! sst 'w56-watch-main-breach-warp #t)))
+
+(define (script-w56-scen52-zerg-open-bile-neural! w sst frame sec)
+  ;; Window A (0.0s .. 224.0s):
+  ;; W56-P0-3: ZvP 3rd Hatchery ordered BEFORE 3:33 Roach Warren.
+  (when (fire-once? sst 'w56-s52-z-init sec 0.5)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 56.5 34.5 10.0)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 38.5 66.5 10.0)
+    (hash-set! sst 'w56-watch-z-opening #t))
+  ;; Simulate SC2 A* ramp pathing around the Main plateau cliff when pre-walking a Drone to 3rd base (38.5, 66.5)
+  (when (and (hash-ref sst 'w56-watch-z-opening #f) (< sec 224.0))
+    (for ([u (in-list (canary-world-units w))]
+          #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)
+                      (eq? (canary-unit-type u) 'drone)
+                      (= (canary-unit-order-ab-id u) 16)
+                      (<= (dist2d (canary-unit-order-tx u) (canary-unit-order-ty u) 38.5 66.5) 4.0)
+                      (<= (canary-unit-x u) 46.0) (>= (canary-unit-y u) 42.5) (< (canary-unit-y u) 50.0)))
+      (set-canary-unit-x! u 50.5)
+      (set-canary-unit-y! u 51.0)))
+  ;; Window B (228.0s .. 250.0s):
+  ;; W56-P1-5B: >=4 ready Ravagers unload multi-volley Corrosive Bile (2338) cleanly!
+  (when (fire-once? sst 'w56-s52-z-win-b sec 228.0)
+    (hash-set! sst 'w56-watch-z-opening #f)
+    (for ([_ (in-range 8)]) (spawn-unit! w 1 'overlord 30.0 30.0))
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 80) (set-canary-world-gas! w 40)
+    (script-w40-clear-combat-units! w)
+    (define rav-tags
+      (for/list ([i (in-range 5)])
+        (define r (spawn-unit! w 1 'ravager 90.0 (+ 88.0 (* 1.0 i))))
+        (set-canary-unit-max-hp! r 320.0) (set-canary-unit-hp! r 320.0)
+        (canary-unit-tag r)))
+    (define etk (spawn-unit! w 2 'siege-tank-sieged 97.5 90.0 #:order-ab 18))
+    (set-canary-unit-max-hp! etk 700.0) (set-canary-unit-hp! etk 700.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag etk) (+ frame 800))
+    (define ebk (spawn-bldg! w 2 'bunker 97.5 92.5 #:ready? #t))
+    (set-canary-bldg-ever-seen-by-ally?! ebk #t)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 94.0 90.5 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list rav-tags)]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-watch-ravager-bile #t))
+
+  ;; Window C (254.0s .. 278.0s):
+  ;; W56-P1-5C: Infestor (>=100e, neural-parasite researched) behind Hydralisks casts Neural Parasite (249)
+  ;; on enemy Battlecruiser / Thor / Colossus!
+  (when (fire-once? sst 'w56-s52-z-win-c sec 254.0)
+    (hash-set! sst 'w56-watch-ravager-bile #f)
+    (for ([eu (in-list (canary-world-units w))] #:when (= (canary-unit-owner eu) 2))
+      (set-canary-unit-hp! eu 0.0))
+    (for ([eb (in-list (canary-world-buildings w))]
+          #:when (and (= (canary-bldg-owner eb) 2) (eq? (canary-bldg-type eb) 'bunker)))
+      (set-canary-bldg-hp! eb 0.0))
+    (script-w40-clear-combat-units! w)
+    (spawn-bldg! w 1 'infestation-pit 28.0 30.0 #:ready? #t)
+    (set-canary-world-researched-upgrades!
+     w (remove-duplicates (cons 'neural-parasite (canary-world-researched-upgrades w))))
+    (define inf-tags
+      (for/list ([i (in-range 2)])
+        (define inf (spawn-unit! w 1 'infestor 88.0 (+ 89.5 (* 1.0 i))))
+        (set-canary-unit-energy! inf 140.0)
+        (set-canary-unit-max-hp! inf 240.0) (set-canary-unit-hp! inf 240.0)
+        (canary-unit-tag inf)))
+    (define hyd-tags
+      (for/list ([i (in-range 6)])
+        (define h (spawn-unit! w 1 'hydralisk 99.0 (+ 88.8 (* 0.45 i))))
+        (set-canary-unit-max-hp! h 240.0) (set-canary-unit-hp! h 240.0)
+        (canary-unit-tag h)))
+    (define ebc (spawn-unit! w 2 'battlecruiser 95.8 89.5 #:order-ab 18))
+    (set-canary-unit-max-hp! ebc 900.0) (set-canary-unit-hp! ebc 900.0)
+    (define ecol (spawn-unit! w 2 'colossus 95.8 91.0 #:order-ab 18))
+    (set-canary-unit-max-hp! ecol 700.0) (set-canary-unit-hp! ecol 700.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag ebc) (+ frame 800))
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag ecol) (+ frame 800))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 94.0 90.0 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (append inf-tags hyd-tags))]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit)))
+    (hash-set! sst 'w56-watch-neural #t)))
+
+;; =============================================================================
 ;; 10. Closed-Loop Step & Subrun Runner
 ;; =============================================================================
 
@@ -14994,7 +15782,7 @@
                        (canary-world-buildings w)))
     (define nxs (count (lambda (b) (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0) (eq? (canary-bldg-type b) 'nexus)))
                        (canary-world-buildings w)))
-    (when (and (<= eb1 1) (or (< gws 3) (> nxs 2)) (> nxs 2))
+    (when (and (<= eb1 1) (or (< gws 3) (< sec 350.0)) (> nxs 2))
       (hash-update! sst 'protoss-3rd-nexus-under-1base-violations add1 0)))
 
   ;; Wave 39 Canary-18 metrics:
@@ -16327,7 +17115,11 @@
       (when (hash? cmix)
         (define v-sh (hash-ref cmix 'viking-fighter 0.0))
         (define m-sh (hash-ref cmix 'medivac 0.0))
-        (when (> v-sh (hash-ref sst 'w55-s49-tvt-viking-share-peak 0.0))
+        (define e-meds-alive55
+          (count (lambda (u) (and (= (canary-unit-owner u) 2) (> (canary-unit-hp u) 0.0)
+                                  (eq? (canary-unit-type u) 'medivac)))
+                 (canary-world-units w)))
+        (when (and (> e-meds-alive55 0) (> v-sh (hash-ref sst 'w55-s49-tvt-viking-share-peak 0.0)))
           (hash-set! sst 'w55-s49-tvt-viking-share-peak v-sh))
         (when (> m-sh (hash-ref sst 'w55-s49-tvt-medivac-share-peak 0.0))
           (hash-set! sst 'w55-s49-tvt-medivac-share-peak m-sh))))
@@ -16389,7 +17181,45 @@
     (define sreg (tactics-engine-state-registry teng))
     (define hp-ts (squad-registry-tags-for sreg 'harass-prong-a))
     (when (>= (length hp-ts) 4)
-      (hash-update! sst 'w55-s50-harass-detach-ticks add1 0))))
+      (hash-update! sst 'w55-s50-harass-detach-ticks add1 0)))
+  ;; Wave 56 Scenario 51 & 52 watchers
+  (when (and (hash-ref sst 'w56-watch-closeout-no-yoyo #f) (tactics-engine-state? teng))
+    (define sreg (tactics-engine-state-registry teng))
+    (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+    (define ma-ts (squad-registry-tags-for sreg 'main-army))
+    (define hd-ts (squad-registry-tags-for sreg 'home-defense))
+    (when (pair? hd-ts)
+      (hash-update! sst 'w56-s51-closeout-hd-defend-samples add1 0))
+    (when ma
+      (if (and (eq? (squad-record-state ma) 'commit)
+               (>= (length ma-ts) 32)
+               (> (squad-record-objective-x ma) 115.0))
+          (hash-update! sst 'w56-s51-closeout-commit-samples add1 0)
+          (when (< (squad-record-objective-x ma) 95.0)
+            (hash-update! sst 'w56-s51-closeout-yoyo-violations add1 0)))))
+  (when (hash-ref sst 'w56-watch-wm-dwell #f)
+    (define bf56 (hash-ref sst 'w56-s52-wm-burrow-frame -1))
+    (when (>= bf56 0)
+      (define wm-tags56 (hash-ref sst 'w56-p1-wm-tags '()))
+      (define bur-cnt56
+        (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)
+                                (memv (canary-unit-tag u) wm-tags56)
+                                (eq? (canary-unit-type u) 'widow-mine-burrowed)))
+               (canary-world-units w)))
+      (when (> bur-cnt56 0)
+        (hash-update! sst 'w56-s52-wm-dwell-hold-samples add1 0)
+        (define d56 (- frame bf56))
+        (when (> d56 (hash-ref sst 'w56-s52-wm-dwell-max-frames 0))
+          (hash-set! sst 'w56-s52-wm-dwell-max-frames d56)))))
+  (when (hash-ref sst 'w56-watch-fwd-prism-warp #f)
+    (define fp-r56 (hash-ref step-res 'fairplay-step-result #f))
+    (define cm56 (and fp-r56 (fairplay-step-result-wire-camera-action fp-r56)))
+    (define fb56 (and fp-r56 (fairplay-step-result-feedback fp-r56)))
+    (when (and (fairplay-camera-move? cm56)
+               (<= (dist2d (fairplay-camera-move-cam-x cm56) (fairplay-camera-move-cam-y cm56) 98.0 102.0) 6.0))
+      (hash-update! sst 'w56-s52-prism-cam-jumps add1 0)
+      (when (and fb56 (>= (attention-feedback-dwell-remaining-loops fb56) 16))
+        (hash-update! sst 'w56-s52-prism-cam-ge16f-dwell add1 0)))))
 
 (define (world-has-active-combat-proximity? w)
   (define enemies
@@ -16553,7 +17383,13 @@
                    terran_w55_tvt_medivac_discount_and_8m_fast_expand_parity
                    protoss_w55_multibase_breach_retreat_180f_cap_last_th_and_coh
                    terran_w55_midlate_evac_cg2_harass_and_coh
-                   zerg_w55_inject_walk_dedup_viper_spread_abduct_and_coh))
+                   zerg_w55_inject_walk_dedup_viper_spread_abduct_and_coh
+                   terran_w56_aoe_dodge_pbomb_stim_kite_and_closeout
+                   protoss_w56_tempest_hv_focus_fire
+                   zerg_w56_sub4_baneling_light_peel
+                   terran_w56_opening_widow_mine_dwell_and_ghost_snipe
+                   protoss_w56_opening_and_forward_warpin_prism_breach
+                   zerg_w56_opening_ravager_bile_and_infestor_neural))
            (and (eq? (canary-world-subrun-id w)
                      'terran_w50_tvt_presiege_16_5t_dwell_and_no_churn)
                 (>= (/ (exact->inexact (canary-world-frame w)) SC2-FASTER-FPS) 164.0))
@@ -17403,6 +18239,42 @@
    (let ([bs (hash-ref sst-end 'w55-s50-viper-consume-bldg-set #f)])
      (if (set-mutable? bs) (set-count bs) 0))
    'w55_s50_viper_abduct_casts (hash-ref sst-end 'w55-s50-viper-abduct-casts 0)
+   'w56_s51_storm_dodge_mv16 (hash-ref sst-end 'w56-s51-storm-dodge-mv16 0)
+   'w56_s51_aoe_dup_tag_violations (hash-ref sst-end 'w56-s51-aoe-dup-tag-violations 0)
+   'w56_s51_vanguard_bile_dodge_mv16 (hash-ref sst-end 'w56-s51-vanguard-bile-dodge-mv16 0)
+   'w56_s51_lib_ground_dodge_mv16 (hash-ref sst-end 'w56-s51-lib-ground-dodge-mv16 0)
+   'w56_s51_lib_air_dodge_violations (hash-ref sst-end 'w56-s51-lib-air-dodge-violations 0)
+   'w56_s51_pbomb_peel_mv16 (hash-ref sst-end 'w56-s51-pbomb-peel-mv16 0)
+   'w56_s51_pbomb_ground_violations (hash-ref sst-end 'w56-s51-pbomb-ground-violations 0)
+   'w56_s51_stim_kite_mv16 (hash-ref sst-end 'w56-s51-stim-kite-mv16 0)
+   'w56_s51_stim_windup_cancel_violations (hash-ref sst-end 'w56-s51-stim-windup-cancel-violations 0)
+   'w56_s51_stim_spam_violations (hash-ref sst-end 'w56-s51-stim-spam-violations 0)
+   'w56_s51_closeout_commit_samples (hash-ref sst-end 'w56-s51-closeout-commit-samples 0)
+   'w56_s51_closeout_yoyo_violations (hash-ref sst-end 'w56-s51-closeout-yoyo-violations 0)
+   'w56_s51_closeout_hd_defend_samples (hash-ref sst-end 'w56-s51-closeout-hd-defend-samples 0)
+   'w56_s51_tempest_hv_focus_cmds (hash-ref sst-end 'w56-s51-tempest-hv-focus-cmds 0)
+   'w56_s51_sub4_bane_light_cmds (hash-ref sst-end 'w56-s51-sub4-bane-light-cmds 0)
+   'w56_s52_t_rax_frame (hash-ref sst-end 'w56-s52-t-rax-frame -1)
+   'w56_s52_t_ref_frame (hash-ref sst-end 'w56-s52-t-ref-frame -1)
+   'w56_s52_t_nat_sup (hash-ref sst-end 'w56-s52-t-nat-sup -1)
+   'w56_s52_t_nat_frame (hash-ref sst-end 'w56-s52-t-nat-frame -1)
+   'w56_s52_t_fac_frame (hash-ref sst-end 'w56-s52-t-fac-frame -1)
+   'w56_s52_p_nat_sup (hash-ref sst-end 'w56-s52-p-nat-sup -1)
+   'w56_s52_p_probes_2m05 (hash-ref sst-end 'w56-s52-p-probes-2m05 0)
+   'w56_s52_z_3rd_hatch_frame (hash-ref sst-end 'w56-s52-z-3rd-hatch-frame -1)
+   'w56_s52_z_rw_frame (hash-ref sst-end 'w56-s52-z-rw-frame -1)
+   'w56_s52_prism_cam_jumps (hash-ref sst-end 'w56-s52-prism-cam-jumps 0)
+   'w56_s52_prism_cam_ge16f_dwell (hash-ref sst-end 'w56-s52-prism-cam-ge16f-dwell 0)
+   'w56_s52_prism_warps (hash-ref sst-end 'w56-s52-prism-warps 0)
+   'w56_s52_fwd_pylon_warps (hash-ref sst-end 'w56-s52-fwd-pylon-warps 0)
+   'w56_s52_main_breach_warps (hash-ref sst-end 'w56-s52-main-breach-warps 0)
+   'w56_s52_wm_burrow_2095 (hash-ref sst-end 'w56-s52-wm-burrow-2095 0)
+   'w56_s52_wm_dwell_hold_samples (hash-ref sst-end 'w56-s52-wm-dwell-hold-samples 0)
+   'w56_s52_wm_dwell_max_frames (hash-ref sst-end 'w56-s52-wm-dwell-max-frames 0)
+   'w56_s52_wm_premature_2097_violations (hash-ref sst-end 'w56-s52-wm-premature-2097-violations 0)
+   'w56_s52_ravager_bile_2338 (hash-ref sst-end 'w56-s52-ravager-bile-2338 0)
+   'w56_s52_ghost_snipe_2714 (hash-ref sst-end 'w56-s52-ghost-snipe-2714 0)
+   'w56_s52_neural_249 (hash-ref sst-end 'w56-s52-neural-249 0)
    'fairplay
    (hasheq 'strict_wire_pass strict-wire-fp-ok?
            'trace_audit_pass (hash-ref fp-audit 'pass #f)
@@ -17607,6 +18479,14 @@
      (list (list scenario-id 'protoss_w55_multibase_breach_retreat_180f_cap_last_th_and_coh 'Protoss 'Terran 82.0)
            (list scenario-id 'terran_w55_midlate_evac_cg2_harass_and_coh 'Terran 'Zerg 604.0)
            (list scenario-id 'zerg_w55_inject_walk_dedup_viper_spread_abduct_and_coh 'Zerg 'Terran 92.0))]
+    [(w56_p0_aoe_dodge_stimmed_marine_kite_tempest_bane_and_closeout_no_yoyo)
+     (list (list scenario-id 'terran_w56_aoe_dodge_pbomb_stim_kite_and_closeout 'Terran 'Protoss 100.0)
+           (list scenario-id 'protoss_w56_tempest_hv_focus_fire 'Protoss 'Terran 34.0)
+           (list scenario-id 'zerg_w56_sub4_baneling_light_peel 'Zerg 'Terran 34.0))]
+    [(w56_pro_openings_forward_warpin_prism_widow_mine_dwell_bile_snipe_and_neural)
+     (list (list scenario-id 'terran_w56_opening_widow_mine_dwell_and_ghost_snipe 'Terran 'Terran 208.0)
+           (list scenario-id 'protoss_w56_opening_and_forward_warpin_prism_breach 'Protoss 'Terran 198.0)
+           (list scenario-id 'zerg_w56_opening_ravager_bile_and_infestor_neural 'Zerg 'Protoss 278.0))]
     [else (error 'scenario-subrun-specs "Unknown scenario: ~a" scenario-id)]))
 
 (define (hget h k [def 0])
@@ -19428,7 +20308,100 @@
            (and (>= ij-i 1) (= ij-dv 0)
                 (>= vp-c 2) (>= vp-db 2) (>= vp-ab 1) fp-ok?)
            (format "inject20t=(init:~a dup_v:~a) viper=(consume:~a distinct_b:~a abduct:~a) fp=~a"
-                   ij-i ij-dv vp-c vp-db vp-ab fp-ok?))])
+                   ij-i ij-dv vp-c vp-db vp-ab fp-ok?))]
+
+    [(w56_p0_aoe_dodge_stimmed_marine_kite_tempest_bane_and_closeout_no_yoyo)
+     (define sr-t (first subruns))
+     (define sr-p (second subruns))
+     (define sr-z (third subruns))
+     (define fp-t (hget sr-t 'fairplay (hasheq)))
+     (define fp-p (hget sr-p 'fairplay (hasheq)))
+     (define fp-z (hget sr-z 'fairplay (hasheq)))
+     (define fp-ok?
+       (and (hget fp-t 'strict_wire_pass #f)
+            (hget fp-p 'strict_wire_pass #f)
+            (hget fp-z 'strict_wire_pass #f)))
+     (define st-mv (hget sr-t 'w56_s51_storm_dodge_mv16 0))
+     (define aoe-dup (hget sr-t 'w56_s51_aoe_dup_tag_violations 99))
+     (define vg-mv (hget sr-t 'w56_s51_vanguard_bile_dodge_mv16 0))
+     (define lg-mv (hget sr-t 'w56_s51_lib_ground_dodge_mv16 0))
+     (define la-v (hget sr-t 'w56_s51_lib_air_dodge_violations 99))
+     (define pb-mv (hget sr-t 'w56_s51_pbomb_peel_mv16 0))
+     (define pb-gv (hget sr-t 'w56_s51_pbomb_ground_violations 99))
+     (define sk-mv (hget sr-t 'w56_s51_stim_kite_mv16 0))
+     (define sk-wv (hget sr-t 'w56_s51_stim_windup_cancel_violations 99))
+     (define sk-sv (hget sr-t 'w56_s51_stim_spam_violations 99))
+     (define decel-t (hget fp-t 'decel_skips 99))
+     (define co-cm (hget sr-t 'w56_s51_closeout_commit_samples 0))
+     (define co-yv (hget sr-t 'w56_s51_closeout_yoyo_violations 99))
+     (define co-hd (hget sr-t 'w56_s51_closeout_hd_defend_samples 0))
+     (define tp-fc (hget sr-p 'w56_s51_tempest_hv_focus_cmds 0))
+     (define bn-lt (hget sr-z 'w56_s51_sub4_bane_light_cmds 0))
+     (chk! 'w56_p0_1_aoe_dodge_before_abilities_zero_dup_tags_vanguard_bbox_domain_and_pbomb_peel
+           (and (>= st-mv 1) (= aoe-dup 0) (>= vg-mv 1)
+                (>= lg-mv 1) (= la-v 0) (>= pb-mv 1) (= pb-gv 0) fp-ok?)
+           (format "storm=~a dup_v=~a vanguard_bile=~a lib=(gnd:~a air_v:~a) pbomb=(peel:~a gnd_v:~a) fp=~a"
+                   st-mv aoe-dup vg-mv lg-mv la-v pb-mv pb-gv fp-ok?))
+     (chk! 'w56_p0_2_stimmed_marine_stutter_step_zero_spam_and_decisive_closeout_no_yoyo
+           (and (>= sk-mv 1) (= sk-wv 0) (= sk-sv 0) (= decel-t 0)
+                (>= co-cm 4) (= co-yv 0) (>= co-hd 1) fp-ok?)
+           (format "stim_kite=(mv16:~a windup_v:~a spam_v:~a decel:~a) closeout=(cm:~a yoyo_v:~a hd:~a) fp=~a"
+                   sk-mv sk-wv sk-sv decel-t co-cm co-yv co-hd fp-ok?))
+     (chk! 'w56_p1_4_5_tempest_hv_focus_fire_and_sub4_baneling_light_target_peel
+           (and (>= tp-fc 1) (>= bn-lt 1) fp-ok?)
+           (format "tempest_hv_focus=~a sub4_bane_light=~a fp=~a" tp-fc bn-lt fp-ok?))]
+
+    [(w56_pro_openings_forward_warpin_prism_widow_mine_dwell_bile_snipe_and_neural)
+     (define sr-t (first subruns))
+     (define sr-p (second subruns))
+     (define sr-z (third subruns))
+     (define fp-t (hget sr-t 'fairplay (hasheq)))
+     (define fp-p (hget sr-p 'fairplay (hasheq)))
+     (define fp-z (hget sr-z 'fairplay (hasheq)))
+     (define fp-ok?
+       (and (hget fp-t 'strict_wire_pass #f)
+            (hget fp-p 'strict_wire_pass #f)
+            (hget fp-z 'strict_wire_pass #f)))
+     (define t-rax (hget sr-t 'w56_s52_t_rax_frame -1))
+     (define t-ref (hget sr-t 'w56_s52_t_ref_frame -1))
+     (define t-nat (hget sr-t 'w56_s52_t_nat_sup -1))
+     (define t-nat-f (hget sr-t 'w56_s52_t_nat_frame -1))
+     (define t-fac-f (hget sr-t 'w56_s52_t_fac_frame -1))
+     (define p-nat (hget sr-p 'w56_s52_p_nat_sup -1))
+     (define p-prb (hget sr-p 'w56_s52_p_probes_2m05 0))
+     (define z-h3 (hget sr-z 'w56_s52_z_3rd_hatch_frame -1))
+     (define z-rw (hget sr-z 'w56_s52_z_rw_frame -1))
+     (define pr-jp (hget sr-p 'w56_s52_prism_cam_jumps 0))
+     (define pr-dw (hget sr-p 'w56_s52_prism_cam_ge16f_dwell 0))
+     (define pr-wp (hget sr-p 'w56_s52_prism_warps 0))
+     (define py-wp (hget sr-p 'w56_s52_fwd_pylon_warps 0))
+     (define mb-wp (hget sr-p 'w56_s52_main_breach_warps 0))
+     (define p-sd (hget fp-p 'short_dwell_violations 99))
+     (define p-off (hget fp-p 'offscreen_28x22_violations 99))
+     (define wm-b (hget sr-t 'w56_s52_wm_burrow_2095 0))
+     (define wm-hs (hget sr-t 'w56_s52_wm_dwell_hold_samples 0))
+     (define wm-dm (hget sr-t 'w56_s52_wm_dwell_max_frames 0))
+     (define wm-pv (hget sr-t 'w56_s52_wm_premature_2097_violations 99))
+     (define rv-bl (hget sr-z 'w56_s52_ravager_bile_2338 0))
+     (define gh-sn (hget sr-t 'w56_s52_ghost_snipe_2714 0))
+     (define in-np (hget sr-z 'w56_s52_neural_249 0))
+     (chk! 'w56_p0_3_pro_openings_terran_rax_first_protoss_19_nexus_probes_and_zerg_3rd_before_rw
+           (and (> t-rax 0) (> t-ref 0) (<= t-rax t-ref) (> t-nat 0) (<= t-nat 21)
+                (> t-nat-f 0) (or (< t-fac-f 0) (< t-nat-f t-fac-f))
+                (> p-nat 0) (<= p-nat 20) (>= p-prb 20)
+                (> z-h3 0) (or (< z-rw 0) (< z-h3 z-rw)) fp-ok?)
+           (format "T=(rax:~a ref:~a nat_sup:~a nat_f:~a fac_f:~a) P=(nat_sup:~a probes@2:05:~a) Z=(3rd_h:~a rw:~a) fp=~a"
+                   t-rax t-ref t-nat t-nat-f t-fac-f p-nat p-prb z-h3 z-rw fp-ok?))
+     (chk! 'w56_p1_4_forward_prism_and_outer_pylon_camera_glance_warpin_plus_main_breach_defense
+           (and (>= pr-jp 1) (>= pr-dw 1) (>= pr-wp 2) (>= py-wp 2) (>= mb-wp 2)
+                (= p-sd 0) (= p-off 0) fp-ok?)
+           (format "prism=(jmp:~a dw16:~a warps:~a) fwd_pylon_warps=~a main_breach_warps=~a fp7_sd=~a fp8_off=~a fp=~a"
+                   pr-jp pr-dw pr-wp py-wp mb-wp p-sd p-off fp-ok?))
+     (chk! 'w56_p1_5_widow_mine_358f_dwell_ravager_multi_bile_ghost_snipe_and_infestor_neural
+           (and (>= wm-b 1) (>= wm-hs 8) (>= wm-dm 358) (= wm-pv 0)
+                (>= rv-bl 3) (>= gh-sn 1) (>= in-np 1) fp-ok?)
+           (format "wm=(bur:~a hold_s:~a max_dwell:~af pre2097_v:~a) bile=~a snipe=~a neural=~a fp=~a"
+                   wm-b wm-hs wm-dm wm-pv rv-bl gh-sn in-np fp-ok?))])
 
   (define ordered (reverse checks))
   (define passed? (andmap (lambda (c) (hget c 'passed #f)) ordered))
@@ -19536,7 +20509,7 @@
   (define n-pass (count (lambda (r) (hget r 'passed #f)) scen-reports))
   (define tot-checks (for/sum ([r (in-list scen-reports)]) (hget r 'checks_total 0)))
   (define pass-checks (for/sum ([r (in-list scen-reports)]) (hget r 'checks_passed 0)))
-  (hasheq 'suite "closed_loop_canary50"
+  (hasheq 'suite "closed_loop_canary52"
           'dt_frames dt-frames
           'elapsed_ms elapsed-ms
           'scenarios_run (length scen-reports)
@@ -19550,7 +20523,7 @@
 
 (define (format-canary-suite-report rep)
   (define out (open-output-string))
-  (fprintf out "=== CLOSED-LOOP CANARY-50 RUNTIME & FAIRPLAY AUDIT (~a ms, dt=~af) ===\n"
+  (fprintf out "=== CLOSED-LOOP CANARY-52 RUNTIME & FAIRPLAY AUDIT (~a ms, dt=~af) ===\n"
            (hget rep 'elapsed_ms 0.0)
            (hget rep 'dt_frames CANARY-DEFAULT-DT-FRAMES))
   (fprintf out "Scenarios Passed: ~a / ~a | Checks Passed: ~a / ~a\n\n"

@@ -68,8 +68,13 @@
 ;; -----------------------------------------------------------------------------
 
 (define STIMPACK-DURATION-FRAMES 246)        ; physics: 11.0s LotV Stimpack buff duration (246 frames)
-(define STIMPACK-MIN-HP-FRAC 0.65)           ; governor-param: minimum HP fraction required to trigger Stim
-(define STIMPACK-TRIGGER-RANGE 8.5)          ; physics: 8.5t bio engage range to trigger batched Stimpack
+(define STIMPACK-MIN-HP-FRAC 0.45)           ; physics: >=45% HP floor prevents self-lethal Stim (10 HP Marine / 20 HP Marauder)
+(define STIMPACK-MARINE-MIN-HP 20.0)         ; physics: >20 HP Marine floor leaves >10 HP post-Stim
+(define STIMPACK-MARAUDER-MIN-HP 50.0)       ; physics: >50 HP Marauder floor leaves >30 HP post-Stim
+(define STIMPACK-TRIGGER-RANGE 11.0)         ; physics: <=11.0t active enemy-combat engagement range for Bio Stimpack
+(define STIMPACK-RETREAT-PURSUIT-RANGE 8.0)  ; physics: <=8.0t lethal pursuit range permitting Stimpack during retreat
+(define STIMPACK-SQUAD-RECAST-CADENCE-FRAMES 120) ; pro-data: 120f (~5.4s) squad-level Stim re-cast cadence unless >=40% un-Stimmed
+(define STIMPACK-UNSTIMMED-BYPASS-FRAC 0.40) ; governor-param: >=40% un-Stimmed active Bio cohort bypasses 120f cadence
 (define SIEGE-ENGAGE-MAX-RANGE 15.5)         ; physics: 15.5t pre-contact siege anticipation range (13.0t weapon + 2.5t closing lead)
 (define SIEGE-PRE-SIEGE-LINE-RANGE 16.5)     ; physics: 16.5t proactive pre-siege line range vs enemy Siege Tanks / Lurkers before entering 13.0t fire
 (define SIEGE-ENGAGE-STATIC-MAX-RANGE 13.2)  ; physics: 13.2t standoff re-siege threshold vs stationary structures/non-closing
@@ -80,6 +85,9 @@
 (define LURKER-BURROW-ENGAGE-RANGE 10.0)     ; physics: upgraded Lurker spine range compatibility alias
 (define SIEGE-MODE-DWELL-MIN-FRAMES 224)     ; physics: 10.0s minimum siege/burrow/AG dwell under steady threat
 (define SIEGE-CONTACT-HOLD-DWELL-FRAMES 403) ; pro-data: 18.0s (403f) post-contact SiegeTank dwell before non-emergency unsiege
+(define WIDOW-MINE-DWELL-MIN-FRAMES 358)     ; pro-data: 16.0s (358f) minimum burrowed Widow Mine dwell before non-reload unburrow
+(define WIDOW-MINE-THREAT-HOLD-RADIUS-TILES 18.0) ; physics: <=18.0t visible/remembered enemy combat locks loaded Widow Mine burrowed
+(define WIDOW-MINE-UNBURROW-CLEAR-RADIUS-TILES 20.0) ; physics: >20.0t genuine enemy combat clearance before unburrowing loaded Widow Mine
 (define SIEGE-REMEMBERED-ENEMY-TTL-FRAMES 336) ; physics: 15.0s (336f at 22.4 fps) OWM/memory enemy combat retention window
 (define SIEGE-THREAT-HOLD-RADIUS-TILES 22.0) ; physics: <=22.0t visible/remembered enemy combat radius enforcing 403f siege dwell
 (define SIEGE-REENTER-DWELL-MIN-FRAMES 36)   ; physics: 1.6s re-siege/re-burrow debounce after leapfrog step
@@ -409,13 +417,41 @@
          raw)]))
 
 (define (uh-has-stim-buff? u)
+  (define (buffs-have-stim? bs)
+    (and (list? bs)
+         (not (not (or (memq 'stimpack bs)
+                       (memq 'stimpack-marauder bs)
+                       (memv 27 bs)   ; sc2-constant: BuffId Stimpack = 27
+                       (memv 24 bs)))))) ; sc2-constant: BuffId StimpackMarauder = 24
   (and (hash? u)
-       (let ([buffs (hash-ref u 'buffs '())])
-         (and (list? buffs)
-              (or (memq 'stimpack buffs)
-                  (memq 'stimpack-marauder buffs)
-                  (memv 27 buffs)   ; sc2-constant: BuffId Stimpack = 27
-                  (memv 28 buffs)))))) ; sc2-constant: BuffId StimpackMarauder = 28
+       (or (buffs-have-stim? (hash-ref u 'buffs '()))
+           (buffs-have-stim? (hash-ref u 'buff-ids '())))))
+
+(define (uh-stim-hp-ok? u sym)
+  (if (not (hash? u))
+      #f
+      (let ([raw-hp (or (hash-ref u 'hp #f) (hash-ref u 'health #f))])
+        (if (real? raw-hp)
+            (let ([hp (to-fl raw-hp 0.0)]
+                  [min-abs (if (eq? sym 'marauder) STIMPACK-MARAUDER-MIN-HP STIMPACK-MARINE-MIN-HP)])
+              (and (fl>= (uh-hp-frac u) STIMPACK-MIN-HP-FRAC)
+                   (fl> hp min-abs)))
+            #t))))
+
+(define (real-enemy-combat-fp-entry? ee)
+  (and (not (fp-entry-bldg? ee))
+       (fp-entry-combat? ee)
+       (not (memq (fp-entry-sym ee)
+                  '(scv probe drone drone-burrowed mule larva egg
+                    overlord overlord-transport observer observer-siege-mode
+                    overseer overseer-siege-mode changeling changeling-zealot
+                    changeling-zergling changeling-zergling-wings
+                    changeling-marine changeling-marine-shield)))
+       (let ([uh (fp-entry-unit ee)])
+         (not (and (hash? uh)
+                   (or (eq? (hash-ref uh 'hallucination? (hash-ref uh 'is-hallucination #f)) #t)
+                       (eq? (hash-ref uh 'snapshot? #f) #t)
+                       (eqv? (hash-ref uh 'display-type 1) 2))))))) ; physics: 2 = fog snapshot
 
 (define ACTIVE-CHANNEL-ORDER-ABILITY-IDS
   ;; 173 Graviton Beam, 249 Neural Parasite, 290/2069/2073 Viper Consume, 401 Yamato Cannon,
@@ -1511,6 +1547,7 @@
   (for ([(msid mtags) (in-hash mine-cg-ht)] #:when (> (rem-off-fn) 0))
     (when (emit-batch! (tactical-command-batch msid 'control-group #f 'batch-ability-no-target 'widow-mine-burrow (reverse mtags) 0 #f #f #f))
       (for ([mid (in-list mtags)] #:when (hash-has-key? acted-tags mid))
+        (hash-set! mode-ht0d mid frame)
         (hash-set! mode-ht0d (cons mid 'offscreen-wm-burrow-try) frame)))))
 
 (define (pass-0d-offscreen-overseer-changeling!
@@ -1593,11 +1630,11 @@
                          (not (fp-grid-ormap-within eg rx ry 2.5 (lambda (_ee _d2) #t))))) ; physics: 2.5t cleared bucket tolerance
             (hash-remove! rem-ht bkey)))))))
 
-(define (enemy-combat-within-22t-or-mem15? mode-ht fp frame ux uy
-                                           [known-enemy-pts '()]
-                                           [owm-stale-sec -1.0])
-  (or (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy SIEGE-THREAT-HOLD-RADIUS-TILES
-                            (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+(define (enemy-combat-within-r-or-mem15? mode-ht fp frame ux uy radius
+                                         [known-enemy-pts '()]
+                                         [owm-stale-sec -1.0])
+  (or (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy radius
+                            (lambda (ee _d2) (real-enemy-combat-fp-entry? ee))
                             #:include-bldgs? #f)
       (let ([rem-ht (hash-ref mode-ht 'remembered-enemy-combat-pts #f)])
         (and (hash? rem-ht)
@@ -1606,14 +1643,47 @@
                     (>= frame (vector-ref rec 2))
                     (<= (- frame (vector-ref rec 2)) SIEGE-REMEMBERED-ENEMY-TTL-FRAMES)
                     (fl<= (dist2d ux uy (vector-ref rec 0) (vector-ref rec 1))
-                          SIEGE-THREAT-HOLD-RADIUS-TILES)))))
+                          radius)))))
       (and (fl>= owm-stale-sec 0.0)
            (fl<= owm-stale-sec 15.0) ; physics: <=15.0s OWM enemy combat memory window
            (pair? known-enemy-pts)
            (for/or ([pt (in-list known-enemy-pts)])
              (and (pair? pt) (real? (car pt)) (real? (cdr pt))
                   (fl<= (dist2d ux uy (to-fl (car pt) -999.0) (to-fl (cdr pt) -999.0))
-                        SIEGE-THREAT-HOLD-RADIUS-TILES))))))
+                        radius))))))
+
+(define (collect-remembered-enemy-combat-pts mode-ht frame [known-enemy-pts '()] [owm-stale-sec -1.0])
+  (define rem-ht (hash-ref mode-ht 'remembered-enemy-combat-pts #f))
+  (define mem-pts
+    (if (hash? rem-ht)
+        (for/fold ([acc '()]) ([rec (in-hash-values rem-ht)])
+          (if (and (vector? rec)
+                   (>= frame (vector-ref rec 2))
+                   (<= (- frame (vector-ref rec 2)) SIEGE-REMEMBERED-ENEMY-TTL-FRAMES))
+              (cons (cons (vector-ref rec 0) (vector-ref rec 1)) acc)
+              acc))
+        '()))
+  (if (and (fl>= owm-stale-sec 0.0) (fl<= owm-stale-sec 15.0) (pair? known-enemy-pts)) ; physics: <=15.0s OWM enemy combat memory window
+      (for/fold ([acc mem-pts]) ([pt (in-list known-enemy-pts)])
+        (if (and (pair? pt) (real? (car pt)) (real? (cdr pt)))
+            (cons (cons (to-fl (car pt) 0.0) (to-fl (cdr pt) 0.0)) acc)
+            acc))
+      mem-pts))
+
+(define (enemy-combat-within-22t-or-mem15? mode-ht fp frame ux uy
+                                           [known-enemy-pts '()]
+                                           [owm-stale-sec -1.0])
+  (enemy-combat-within-r-or-mem15? mode-ht fp frame ux uy SIEGE-THREAT-HOLD-RADIUS-TILES
+                                   known-enemy-pts owm-stale-sec))
+
+(define (widow-mine-358f-dwell-ok? mode-ht sw-ht uid frame)
+  (define last-burrow-f
+    (max (hash-ref mode-ht uid -9999)
+         (if (hash? sw-ht) (hash-ref sw-ht uid -9999) -9999)
+         (hash-ref mode-ht (cons uid 'offscreen-wm-burrow-try) -9999)))
+  (or (< last-burrow-f 0)
+      (< frame last-burrow-f)
+      (>= (- frame last-burrow-f) WIDOW-MINE-DWELL-MIN-FRAMES)))
 
 (define (tank-siege-403f-dwell-ok? mode-ht sw-ht tid frame)
   (define last-siege-f
@@ -1635,7 +1705,8 @@
 
 (define (pass-0d-offscreen-unroot-main!
          fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
-         push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch! rem-off-fn)
+         push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch! rem-off-fn
+         [owm-stale-sec -1.0])
   (define sid (squad-view-id squad-view))
   (define sstate (squad-view-state squad-view))
   (define scx (squad-view-centroid-x squad-view))
@@ -1689,9 +1760,32 @@
         (define pf (max (hash-ref mode-ht0d uid -9999)
                         (hash-ref sw-ht0d uid -9999)
                         (hash-ref mode-ht0d (cons uid 'offscreen-siege-try) -9999)
+                        (hash-ref mode-ht0d (cons uid 'offscreen-wm-burrow-try) -9999)
                         (hash-ref mode-ht0d (cons uid 'offscreen-burrow-try) -9999)))
         (define-values (ux uy) (uh-xy u cam-x cam-y))
         (define retreating-main? (and (eq? sid 'main-army) (eq? sstate 'retreat)))
+        (define wm-reloading? (and (eq? unroot-ab 'widow-mine-unburrow) (widow-mine-reloading? u)))
+        (define wm-enemy-18?
+          (and (eq? unroot-ab 'widow-mine-unburrow)
+               (enemy-combat-within-r-or-mem15? mode-ht0d fp frame ux uy
+                                                WIDOW-MINE-THREAT-HOLD-RADIUS-TILES
+                                                known-enemy-pts owm-stale-sec)))
+        (define wm-enemy-20?
+          (and (eq? unroot-ab 'widow-mine-unburrow)
+               (or wm-enemy-18?
+                   (enemy-combat-within-r-or-mem15? mode-ht0d fp frame ux uy
+                                                    WIDOW-MINE-UNBURROW-CLEAR-RADIUS-TILES
+                                                    known-enemy-pts owm-stale-sec))))
+        ;; W56-P1-5A: Loaded Widow Mine MUST hold burrowed whenever enemy combat (visible or <=15s
+        ;; remembered/OWM) is within <=20.0t (strictly <=18.0t dwell lock) and NEVER unburrow mid-fight
+        ;; just because squad stance toggled ('retreat/'stage/'commit); only allow unburrow when
+        ;; reloading after firing Sentinel Missile OR genuinely >20.0t clear after dwell!
+        (define hold-wm-burrowed?
+          (and (eq? unroot-ab 'widow-mine-unburrow)
+               (not wm-reloading?)
+               (or wm-enemy-20?
+                   (and retreating-main?
+                        (not (widow-mine-358f-dwell-ok? mode-ht0d sw-ht0d uid frame))))))
         (define vis-enemy-combat-22?
           (and (eq? unroot-ab 'unsiege)
                (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy SIEGE-THREAT-HOLD-RADIUS-TILES
@@ -1700,7 +1794,7 @@
         (define enemy-combat-22?
           (and (eq? unroot-ab 'unsiege)
                (or vis-enemy-combat-22?
-                   (enemy-combat-within-22t-or-mem15? mode-ht0d fp frame ux uy known-enemy-pts))))
+                   (enemy-combat-within-22t-or-mem15? mode-ht0d fp frame ux uy known-enemy-pts owm-stale-sec))))
         (when (and (eq? unroot-ab 'unsiege)
                    (or vis-enemy-combat-22? (fl> (uh-weapon-cd-frames u) 0.05))) ; physics: only live visible threat / active cannon cd refreshes contact timer
           (hash-set! mode-ht0d (cons uid 'tank-last-contact-f) frame))
@@ -1730,14 +1824,24 @@
         (when (and unroot-ab
                    (not (hash-has-key? acted-tags uid))
                    (not hold-tank-sieged?)
-                   (or melee-overrun? retreating-main? (< pf 0) (< frame pf) (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
+                   (not hold-wm-burrowed?)
+                   (or melee-overrun?
+                       wm-reloading?
+                       (and retreating-main? (not (eq? unroot-ab 'widow-mine-unburrow)))
+                       (< pf 0)
+                       (< frame pf)
+                       (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
                    (>= (- frame (hash-ref mode-ht0d (cons uid 'offscreen-unroot-try) -9999)) 16)) ; physics: 16f off-screen retry cd
           (when (and (not (and fix0d? (point-in-budget-viewport? budget ux uy)))
                      (or melee-overrun?
-                         retreating-main?
+                         wm-reloading?
+                         (and retreating-main? (not (eq? unroot-ab 'widow-mine-unburrow)))
                          (and (fl> (dist2d ux uy vg-x vg-y) 20.0) ; physics: >20.0t stranded behind advancing squad vanguard
                               (fl> (dist2d ux uy gx gy) vg-d)
-                              (not (pass-0d-any-real-enemy-within? fp ux uy 15.0))))) ; physics: 15.0t zero-enemy unroot clearance
+                              (not (pass-0d-any-real-enemy-within? fp ux uy
+                                                                   (if (eq? unroot-ab 'widow-mine-unburrow)
+                                                                       WIDOW-MINE-UNBURROW-CLEAR-RADIUS-TILES
+                                                                       15.0)))))) ; physics: 15.0t / 20.0t zero-enemy unroot clearance
             (hash-set! by-ab unroot-ab (cons uid (hash-ref by-ab unroot-ab '()))))))
       (define total-main-tanks
         (for/fold ([c 0]) ([u (in-list main-us)])
@@ -2628,7 +2732,8 @@
       (pass-0d-offscreen-unroot-main!
        fp squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
        push-target-xy known-enemy-pts owner-lookup mode-ht0d sw-ht0d acted-tags emit-batch!
-       (lambda () rem-off-batches)))
+       (lambda () rem-off-batches)
+       owm-enemy-staleness-sec))
     (when (> rem-off-batches 0)
       (pass-0d-offscreen-prism-phase!
        fp squad-view main-squad-view budget frame cam-x cam-y map-home-x map-home-y map-enemy-x map-enemy-y
@@ -3290,35 +3395,61 @@
 
      ;; Execute High-Impact Combat Abilities (D Disruptor, E2 Spellcasters, E1 Blink, C Archon) FIRST!
      (define (run-stim-modes-and-low-priority!)
-     ;; A. Batched Stimpack (1 command for all eligible bio in viewport across commit, stage & fighting retreat!)
+     (define mode-last-ht (squad-ability-state-mode-last-frame-ht st))
+     ;; A. W56-P0-2 Gated Batched Stimpack:
+     ;;    - NEVER in 'stage (only active 'commit <=11.0t or lethal pursuit 'retreat <=8.0t vs real enemy combat!)
+     ;;    - Strictly non-Stimmed Marines/Marauders, HP >= 45% (>20 HP Marine / >50 HP Marauder)
+     ;;    - 120f (~5.4s) squad-level re-cast cadence unless >=40% of active Bio cohort is un-Stimmed!
      (define stim-known?
        (not (not (or (memq 'stimpack ally-upgrades) (memq 'stim ally-upgrades)))))
      (when (and (> rem-batches 0)
-                (memq sstate '(commit stage retreat))
+                (memq sstate '(commit retreat))
                 stim-known?
                 (fl<= min-enemy-dist STIMPACK-TRIGGER-RANGE))
        (define stim-ht (squad-ability-state-stim-until-ht st))
-       (define stim-tags
-         (for/list ([u (in-list onscreen-units)]
-                    #:when (let ([t (uh-tag u)]
-                                 [sym (uh-sym u)])
-                             (and (> t 0)
-                                  (not (hash-has-key? support-set t))
+       (define eg-stim (frame-perception-enemy-all-grid fp))
+       (define stim-engage-r
+         (if (eq? sstate 'retreat) STIMPACK-RETREAT-PURSUIT-RANGE STIMPACK-TRIGGER-RANGE))
+       (define-values (active-bio-total active-bio-unstimmed stim-tags-rev)
+         (for/fold ([tot 0] [unst 0] [tags '()]) ([u (in-list onscreen-units)])
+           (define t (uh-tag u))
+           (define sym (uh-sym u))
+           (if (and (> t 0)
+                    (not (hash-has-key? support-set t))
+                    (memq sym '(marine marauder))
+                    (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+                      (fp-grid-ormap-within eg-stim ux uy stim-engage-r
+                                            (lambda (ee _d2) (real-enemy-combat-fp-entry? ee))
+                                            #:include-bldgs? #f)))
+               (let ([unstimmed? (and (not (uh-has-stim-buff? u))
+                                      (>= frame (hash-ref stim-ht t -9999)))])
+                 (values (+ tot 1)
+                         (if unstimmed? (+ unst 1) unst)
+                         (if (and unstimmed?
                                   (not (hash-has-key? acted-tags t))
-                                  (memq sym '(marine marauder))
-                                  (fl>= (uh-hp-frac u) STIMPACK-MIN-HP-FRAC)
-                                  (not (uh-has-stim-buff? u))
-                                  (>= frame (hash-ref stim-ht t -9999)))))
-           (uh-tag u)))
-       (when (pair? stim-tags)
+                                  (uh-stim-hp-ok? u sym))
+                             (cons t tags)
+                             tags)))
+               (values tot unst tags))))
+       (define stim-tags (reverse stim-tags-rev))
+       (define last-squad-stim-f (hash-ref mode-last-ht (cons sid 'stim-last-frame) -9999))
+       (define squad-cadence-ok?
+         (or (< frame last-squad-stim-f)
+             (>= (- frame last-squad-stim-f) STIMPACK-SQUAD-RECAST-CADENCE-FRAMES)))
+       (define unstimmed-frac
+         (if (> active-bio-total 0)
+             (fl/ (exact->inexact active-bio-unstimmed) (exact->inexact active-bio-total))
+             0.0))
+       (when (and (pair? stim-tags)
+                  (or squad-cadence-ok?
+                      (fl>= unstimmed-frac STIMPACK-UNSTIMMED-BYPASS-FRAC)))
          (when (emit-batch!
                 (tactical-command-batch sid 'viewport-type-click #t
                                         'batch-ability-no-target 'stimpack
                                         stim-tags 0 #f #f #f))
+           (hash-set! mode-last-ht (cons sid 'stim-last-frame) frame)
            (for ([t (in-list stim-tags)] #:when (hash-has-key? acted-tags t))
              (hash-set! stim-ht t (+ frame STIMPACK-DURATION-FRAMES))))))
-
-     (define mode-last-ht (squad-ability-state-mode-last-frame-ht st))
      (define (mode-dwell-ready? uid)
        (>= (- frame (hash-ref mode-last-ht uid -9999)) SIEGE-MODE-DWELL-MIN-FRAMES))
      (define (reenter-siege-ready? uid)
@@ -3907,10 +4038,17 @@
                         (memq (uh-sym u) '(widow-mine widow-mine-burrowed liberator liberator-ag))))
                  onscreen-units))
        (when (pair? wm-lib-pool)
+         (sync-remembered-enemy-combat-pts! mode-last-ht fp frame)
          (define m-trk (squad-ability-state-mode-tracker st))
          (sync-unit-mode-tracker! m-trk wm-lib-pool enemy-units frame)
+         (define wm-allies (append onscreen-units ally-bldgs))
+         (define wm-rem-pts
+           (collect-remembered-enemy-combat-pts mode-last-ht frame known-enemy-pts owm-enemy-staleness-sec))
          (define wm-dirs
-           (plan-widow-mine-modes wm-lib-pool enemy-units #:tracker m-trk #:current-frame frame))
+           (plan-widow-mine-modes wm-allies enemy-units
+                                  #:tracker m-trk
+                                  #:current-frame frame
+                                  #:remembered-enemy-pts wm-rem-pts))
          (define has-adv-bal?
            (not (not (for/or ([u (in-list ally-upgrades)])
                        (or (memq u '(advanced-ballistics liberator-ag-range-upgrade))
@@ -3956,7 +4094,8 @@
          (attach-unit-mode-sexps! sid scx scy wl-sexps acted-tags emit-batch! (lambda () rem-batches)
                                   #:budget budget
                                   #:mode-last-ht mode-last-ht
-                                  #:frame frame))
+                                  #:frame frame
+                                  #:onscreen-units onscreen-units))
        ;; Burrowed Widow Mine (`2099` `widow-mine-attack`) dense-clump & friendly-Bio-safe retargeting
        (when (and (> rem-batches 0) (>= (length enemy-units) 2))
          (define wm-retargets 0)
@@ -4007,14 +4146,34 @@
                                     'batch-ability-no-target 'morph-liberator-aa
                                     idle-lib-ags 0 #f #f #f))))
        (when (> rem-batches 0)
+         (sync-remembered-enemy-combat-pts! mode-last-ht fp frame)
+         (define m-trk-wm (squad-ability-state-mode-tracker st))
+         (define wm-allies-idle (append onscreen-units ally-bldgs))
+         (define has-bio-cover?
+           (for/or ([a (in-list onscreen-units)])
+             (and (not (hash-has-key? support-set (uh-tag a)))
+                  (not (memq (uh-sym a) '(widow-mine widow-mine-burrowed scv probe drone mule))))))
          (define idle-burr-wms
            (for/list ([u (in-list onscreen-units)]
-                      #:when (and (not (hash-has-key? support-set (uh-tag u)))
-                                  (not (hash-has-key? acted-tags (uh-tag u)))
-                                  (eq? (uh-sym u) 'widow-mine-burrowed)
-                                  (mode-dwell-ready? (uh-tag u))
-                                  (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                                    (fl> (nearest-enemy-dist-to ux uy) 15.0)))) ; physics: >15.0t clear Widow Mine unburrows
+                      #:when (let ([wid (uh-tag u)])
+                               (and (not (hash-has-key? support-set wid))
+                                    (not (hash-has-key? acted-tags wid))
+                                    (eq? (uh-sym u) 'widow-mine-burrowed)
+                                    (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
+                                      (define reloading? (widow-mine-reloading? u))
+                                      (define trk-dwell (unit-mode-tracker-widow-mine-dwell-elapsed m-trk-wm wid frame))
+                                      (define ht-dwell (- frame (hash-ref mode-last-ht wid -9999)))
+                                      (if reloading?
+                                          (and has-bio-cover?
+                                               (>= (min trk-dwell ht-dwell) 22)) ; physics: 22f debounce before post-shot reload unburrow
+                                          (and (widow-mine-358f-dwell-ok? mode-last-ht #f wid frame)
+                                               (>= trk-dwell WIDOW-MINE-DWELL-MIN-FRAMES)
+                                               (not (enemy-combat-within-r-or-mem15?
+                                                     mode-last-ht fp frame ux uy
+                                                     WIDOW-MINE-UNBURROW-CLEAR-RADIUS-TILES
+                                                     known-enemy-pts owm-enemy-staleness-sec))
+                                               (fl> (nearest-enemy-dist-to ux uy) WIDOW-MINE-UNBURROW-CLEAR-RADIUS-TILES)
+                                               (not (widow-mine-holding-defense? ux uy u wm-allies-idle '()))))))))
              (uh-tag u)))
          (when (pair? idle-burr-wms)
            (mark-mode-toggled! idle-burr-wms)
@@ -4721,7 +4880,7 @@
          (define eff-upgs (if (null? ally-upgrades) '(none) ally-upgrades))
          (define psi-ok? (has-upg-any? '(psi-storm psistorm psi-storm-tech psistorm-tech 1126 52)))
          (define ghost-clk-ok? (has-upg-any? '(personal-cloaking ghost-cloak 820 25)))
-         (define neural-ok? (has-upg-any? '(neural-parasite 1455 101)))
+         (define neural-ok? (has-upg-any? '(neural-parasite research-neural-parasite neural 1455 101)))
          (define raven-matrix-ok? #t) ; physics: LotV 5.0.11+/5.0.14 baseline Raven Interference Matrix (3747)
          (define yamato-ok?
            (or (has-upg-any? '(weapon-refit yamato-cannon 1532 76))
@@ -4805,8 +4964,10 @@
          (define ready-bile-dir-cnt
            (for/sum ([sd (in-list s-dirs)])
              (if (eq? (spell-directive-ability sd) 'corrosive-bile) 1 0)))
-         (when (and (>= ready-bile-dir-cnt 3) (>= max-batches 2) (< rem-batches 3))
-           (set! rem-batches 3)) ; pro-data: allow up to 3 rapid Ravager Bile casts per step when >=3 Ravagers ready in range
+         (when (and (>= ready-bile-dir-cnt 3) (>= max-batches 2))
+           (define bile-slot-cap (min ready-bile-dir-cnt (max 3 (+ max-batches 2)))) ; pro-data: lift rapid Ravager Bile volley slots when >=4 Ravagers ready
+           (when (< rem-batches bile-slot-cap)
+             (set! rem-batches bile-slot-cap)))
          (define caster-leash-rev '())
          (define caster-atk-by-ttag (make-hasheqv))
          (define caustic-spray-by-ttag (make-hasheqv))
@@ -5275,9 +5436,21 @@
             (for/and ([eu (in-list enemy-units)])
               (and (not (uh-flying? eu)) (not (eq? (uh-sym eu) 'colossus))))]
            [else #f])))
+  (define (onscreen-unit-by-tag uid)
+    (for/or ([u (in-list onscreen-units)])
+      (and (hash? u) (= (uh-tag u) uid) u)))
   (define (dwell-ok? uid ab)
     (cond
       [(not (or eff-mode-ht switch-ht)) #t]
+      [(memq ab '(widow-mine-unburrow unburrow-widow-mine))
+       (define pf (if eff-mode-ht (hash-ref eff-mode-ht uid -9999) -9999))
+       (define wu (onscreen-unit-by-tag uid))
+       (or (< frame pf)
+           (and wu (widow-mine-reloading? wu) (>= (- frame pf) 22)) ; physics: 22f debounce before post-shot reload unburrow
+           (>= (- frame pf) WIDOW-MINE-DWELL-MIN-FRAMES))]
+      [(memq ab '(widow-mine-burrow burrow-widow-mine))
+       (define pf (if eff-mode-ht (hash-ref eff-mode-ht uid -9999) -9999))
+       (or (< frame pf) (>= (- frame pf) SIEGE-REENTER-DWELL-MIN-FRAMES))]
       [(memq ab '(morph-liberator-ag morph-liberator-aa liberator-ag liberator-aa
                   siege-mode unsiege lurker-burrow lurker-unburrow))
        (define pf (if eff-mode-ht (hash-ref eff-mode-ht uid -9999) -9999))
@@ -5292,7 +5465,9 @@
       [else #t]))
   (define (record-dwell! uid ab)
     (when (memq ab '(morph-liberator-ag morph-liberator-aa liberator-ag liberator-aa
-                     siege-mode unsiege lurker-burrow lurker-unburrow))
+                     siege-mode unsiege lurker-burrow lurker-unburrow
+                     widow-mine-burrow widow-mine-unburrow
+                     burrow-widow-mine unburrow-widow-mine))
       (when eff-mode-ht (hash-set! eff-mode-ht uid frame)))
     (when (memq ab UNIT-MODE-MORPH-SYMS)
       (when eff-mode-ht (hash-set! eff-mode-ht uid frame))

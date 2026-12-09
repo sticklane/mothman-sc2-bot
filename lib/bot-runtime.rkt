@@ -6324,7 +6324,10 @@
           (hash-remove! l2s 'v2-last-nuke-alert-scan-frame)
           (hash-remove! l2s 'nuke-alert-active?)
           (hash-remove! l2s 'v2-det-unbound-since-ht)
-          (hash-remove! l2s 'v2-det-bind-last-frame-ht)))
+          (hash-remove! l2s 'v2-det-bind-last-frame-ht)
+          (hash-remove! l2s 'v2-last-main-army-xy)
+          (hash-remove! l2s 'v2-fwd-warp-wait-since)
+          (hash-remove! l2s 'v2-fwd-warp-wait-last-seen)))
       (let ([pb (rt-prev-ally-bldgs rt)])
         (when (hash? pb) (hash-clear! pb)))
       (let ([pe (rt-prev-unit-ehp rt)])
@@ -11160,6 +11163,20 @@
          (when (pair? wgs)
            (define ht-safe-warp? (eq? (fast-canonical-unit-sym sym) 'high-templar))
            (define cur-warp-cache-box (if ht-safe-warp? step-ht-warp-cache-box step-warp-cache-box))
+           (define total-ready-wgs
+             (count (lambda (b)
+                      (and (bldg-ready? b)
+                           (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'warp-gate)
+                           (zero? (bldg-order-cnt b))
+                           (<= (exact->inexact (hash-ref b 'warp-cooldown (hash-ref b 'cooldown 0.0))) 0.0) ; physics: 0.0s ready WarpGate
+                           (not (eq? (hash-ref b 'powered? #t) #f))))
+                    non-tumor-ally-bldgs))
+           (define warp-surge-sal?
+             (and (>= total-ready-wgs 3) ; governor-param: >=3 ready off-cooldown WarpGates
+                  (>= avail-min-after-escrow 300))) ; pro-data: >=300M banked for multi-WarpGate warp cycle
+           (define fix-ready? (fp2:attention-feedback-fixation-ready? fb-pre))
+           (define fb-dwell-rem (fp2:attention-feedback-dwell-remaining-loops fb-pre))
+           (define fb-focused-reg (fp2:attention-feedback-focused-region-id fb-pre))
            (define warp-st
              (or (unbox cur-warp-cache-box)
                  (let* ([obs-ps (let ([ps (hash-ref obs 'power-sources '())]) (if (list? ps) (filter hash? ps) '()))]
@@ -11196,12 +11213,30 @@
                                        (memq esym '(phoenix void-ray oracle carrier tempest mothership
                                                     mutalisk corruptor brood-lord viper viking-fighter viking
                                                     banshee liberator liberator-ag raven battlecruiser medivac warp-prism))))
+                                 (define aa?
+                                   (not (memq esym '(zealot zergling baneling roach immortal colossus disruptor
+                                                     reaper hellion hellbat marauder siege-tank banshee lurker
+                                                     ultralisk brood-lord broodling adept dark-templar
+                                                     swarm-host locust oracle))))
                                  (define cp (sc2-unit-total-cost-pair esym '(100 . 0))) ; physics: 100M fallback unit cost
                                  (define ev (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp)))))) ; physics: 1.5x gas combat weight
                                  (cons (vector (exact->inexact (hash-ref eu 'x 9999.0))
                                                (exact->inexact (hash-ref eu 'y 9999.0))
-                                               ev (not fly?) siege14?)
+                                               ev (not fly?) siege14? aa?)
                                        acc))]
+                              [enemy-static-recs
+                               (for/fold ([acc '()])
+                                         ([eb (in-list enemy-bldgs)]
+                                          #:when (and (hash? eb) (bldg-ready? eb)
+                                                      (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))))
+                                 (define es (fast-canonical-structure-sym (unit-type-sym eb)))
+                                 (if (memq es '(photon-cannon missile-turret spore-crawler bunker spine-crawler planetary-fortress))
+                                     (cons (vector (exact->inexact (hash-ref eb 'x 9999.0))
+                                                   (exact->inexact (hash-ref eb 'y 9999.0))
+                                                   (and (memq es '(photon-cannon bunker spine-crawler planetary-fortress)) #t)
+                                                   (and (memq es '(photon-cannon missile-turret spore-crawler bunker)) #t))
+                                           acc)
+                                     acc))]
                               [ally-warp-recs
                                (for/fold ([acc '()])
                                          ([au (in-list ally-units)]
@@ -11215,240 +11250,457 @@
                                                av)
                                        acc))]
                               [ally-by-tag-w (frame-perception-ally-by-tag step-fp)]
-                              [rear-ht-ps?
-                               (lambda (ps)
-                                 (define px (exact->inexact (hash-ref ps 'x nat-x)))
-                                 (define py (exact->inexact (hash-ref ps 'y nat-y)))
-                                 (define raw-rad (exact->inexact (hash-ref ps 'radius 6.5))) ; physics: 6.5t Pylon / 3.75t Prism
-                                 (define ps-tid (safe-nonneg-int (hash-ref ps 'tag (hash-ref ps 'id 0)) 0)) ; physics: 0 null tag
-                                 (define ps-rec (and (> ps-tid 0) (hash? ally-by-tag-w) (hash-ref ally-by-tag-w ps-tid #f)))
-                                 (define is-p?
-                                   (or (memq (unit-type-sym ps) '(warp-prism-phasing warpprismphasing))
-                                       (<= raw-rad 4.5) ; physics: 3.75t Prism power field
-                                       (and (hash? ps-rec) (memq (unit-type-sym ps-rec) '(warp-prism-phasing warpprismphasing)))))
-                                 (and (not is-p?)
-                                      (or (<= (fast-dist2d px py base-x base-y) 20.0) ; physics: <=20.0t Main base Pylon
-                                          (<= (fast-dist2d px py nat-x nat-y) 18.0)) ; physics: <=18.0t Natural base Pylon
-                                      (for/and ([ev (in-list enemy-warp-recs)])
-                                        (>= (fast-dist2d px py (vector-ref ev 0) (vector-ref ev 1)) 22.0))))] ; physics: >=22.0t enemy combat clearance
-                              [any-rear-ht-ps? (and ht-safe-warp? (ormap rear-ht-ps? power-sources))]
-                              [any-ps-near-vp?
-                               (and (fp2:attention-feedback-fixation-ready? fb-pre)
-                                    (for/or ([ps (in-list power-sources)])
-                                      (and (or (not any-rear-ht-ps?) (rear-ht-ps? ps))
-                                           (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
-                                                                      (exact->inexact (hash-ref ps 'x nat-x))
-                                                                      (exact->inexact (hash-ref ps 'y nat-y))
-                                                                      34.0 27.0))))]) ; physics: 22x15 inner viewport + 2*6.0t Pylon field reach
-                         (vector 'init power-sources enemy-warp-recs ally-warp-recs ally-by-tag-w any-ps-near-vp?))))))
+                              [acute-main-breach?
+                               (for/or ([ev (in-list enemy-warp-recs)])
+                                 (<= (fast-dist2d base-x base-y (vector-ref ev 0) (vector-ref ev 1)) 14.0))]) ; physics: <=14.0t acute Main TH breach
+                         (vector 'init power-sources enemy-warp-recs enemy-static-recs ally-warp-recs ally-by-tag-w acute-main-breach?))))))
            (when (eq? (vector-ref warp-st 0) 'init)
              (define power-sources (vector-ref warp-st 1))
              (define enemy-warp-recs (vector-ref warp-st 2))
-             (define ally-warp-recs (vector-ref warp-st 3))
-             (define ally-by-tag-w (vector-ref warp-st 4))
-             (define any-ps-near-vp? (vector-ref warp-st 5))
+             (define enemy-static-recs (vector-ref warp-st 3))
+             (define ally-warp-recs (vector-ref warp-st 4))
+             (define ally-by-tag-w (vector-ref warp-st 5))
+             (define acute-main-breach? (vector-ref warp-st 6))
              (define (local-vals-14t qx qy)
                (values
                 (for/sum ([av (in-list ally-warp-recs)])
                   (if (<= (fast-dist2d qx qy (vector-ref av 0) (vector-ref av 1)) 14.0) (vector-ref av 2) 0.0)) ; physics: 14.0t support radius
                 (for/sum ([ev (in-list enemy-warp-recs)])
                   (if (<= (fast-dist2d qx qy (vector-ref ev 0) (vector-ref ev 1)) 14.0) (vector-ref ev 2) 0.0)))) ; physics: 14.0t threat radius
+             (define (ps-is-prism? ps raw-rad)
+               (define ps-tid (safe-nonneg-int (hash-ref ps 'tag (hash-ref ps 'id 0)) 0)) ; physics: 0 null tag
+               (define ps-rec (and (> ps-tid 0) (hash? ally-by-tag-w) (hash-ref ally-by-tag-w ps-tid #f)))
+               (values
+                (or (memq (unit-type-sym ps) '(warp-prism-phasing warpprismphasing))
+                    (<= raw-rad 4.5) ; physics: 3.75t WarpPrismPhasing power field vs 6.5t Pylon
+                    (and (hash? ps-rec) (memq (unit-type-sym ps-rec) '(warp-prism-phasing warpprismphasing))))
+                ps-rec))
              (define warp-posture (and m-out (m2:macro-step-output-posture m-out)))
+             (define l2s-w (rt-l2-scratch rt))
+             ;; Compute strategic front anchor: threatened outer Nexus -> cached/live forward army -> army centroid -> Natural
+             (define def-front-xy
+               (and (not acute-main-breach?)
+                    (let ([threatened-outer
+                           (for/fold ([best #f])
+                                     ([th (in-list (frame-perception-ally-ths step-fp))]
+                                      #:when (and (bldg-ready? th)
+                                                  (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+                             (define thx (exact->inexact (hash-ref th 'x base-x)))
+                             (define thy (exact->inexact (hash-ref th 'y base-y)))
+                             (if (<= (fast-dist2d thx thy base-x base-y) 18.0) ; physics: >18.0t outer Nexus only
+                                 best
+                                 (let ([min-ed
+                                        (for/fold ([md 99.0]) ([ev (in-list enemy-warp-recs)]) ; physics: 99.0t clear sentinel
+                                          (min md (fast-dist2d thx thy (vector-ref ev 0) (vector-ref ev 1))))])
+                                   (if (and (<= min-ed 22.0) ; physics: <=22.0t active outer-base defensive threat
+                                            (or (not best) (< min-ed (car best))))
+                                       (list min-ed thx thy)
+                                       best))))])
+                      (and threatened-outer (cons (second threatened-outer) (third threatened-outer))))))
+             (define cached-main-xy
+               (let ([v (and (hash? l2s-w) (hash-ref l2s-w 'v2-last-main-army-xy #f))])
+                 (and (vector? v)
+                      (>= frame (vector-ref v 2))
+                      (<= (- frame (vector-ref v 2)) 16) ; pro-data: <=16f fresh previous-tick main-army centroid
+                      (cons (vector-ref v 0) (vector-ref v 1)))))
+             (define fwd-army-recs
+               (filter (lambda (av)
+                         (> (fast-dist2d (vector-ref av 0) (vector-ref av 1) base-x base-y) 22.0)) ; physics: >22.0t forward combat unit outside Main
+                       ally-warp-recs))
+             (define (weighted-centroid recs)
+               (define tot-w (max 1.0 (for/sum ([av (in-list recs)]) (vector-ref av 2)))) ; physics: >=1.0 weight denominator
+               (cons (/ (for/sum ([av (in-list recs)]) (* (vector-ref av 0) (vector-ref av 2))) tot-w)
+                     (/ (for/sum ([av (in-list recs)]) (* (vector-ref av 1) (vector-ref av 2))) tot-w)))
+             (define has-fwd-army?
+               (or (pair? fwd-army-recs)
+                   (and cached-main-xy
+                        (> (fast-dist2d (car cached-main-xy) (cdr cached-main-xy) base-x base-y) 22.0)))) ; physics: >22.0t main-army outside Main
+             (define front-xy
+               (cond
+                 [def-front-xy def-front-xy]
+                 [(and cached-main-xy (> (fast-dist2d (car cached-main-xy) (cdr cached-main-xy) base-x base-y) 18.0)) ; physics: >18.0t outside Main
+                  cached-main-xy]
+                 [(pair? fwd-army-recs) (weighted-centroid fwd-army-recs)]
+                 [(pair? ally-warp-recs) (weighted-centroid ally-warp-recs)]
+                 [else (cons nat-x nat-y)]))
+             (define front-x (car front-xy))
+             (define front-y (cdr front-xy))
+             (define main-dist-front (fast-dist2d base-x base-y front-x front-y))
+             (define has-live-prism?
+               (for/or ([ps (in-list power-sources)])
+                 (define-values (is-p? _rec) (ps-is-prism? ps (exact->inexact (hash-ref ps 'radius 6.5)))) ; physics: 6.5t Pylon fallback radius
+                 is-p?))
+             (define want-forward-warp?
+               (and (not ht-safe-warp?)
+                    (not acute-main-breach?)
+                    (or (>= total-ready-wgs 2) ; governor-param: >=2 ready WarpGates justify forward camera glance
+                        has-fwd-army?
+                        has-live-prism?
+                        (and def-front-xy #t)
+                        (eq? warp-posture 'cheese-commit))))
+             (define (warp-pt-enemy-safe? wx wy)
+               (define in-static-killzone?
+                 (for/or ([es (in-list enemy-static-recs)])
+                   (and (vector-ref es 2)
+                        (<= (fast-dist2d wx wy (vector-ref es 0) (vector-ref es 1)) 7.5)))) ; physics: <=7.5t enemy static ground defense danger
+               (define direct-melee-overlap?
+                 (for/or ([ev (in-list enemy-warp-recs)])
+                   (and (vector-ref ev 3)
+                        (<= (fast-dist2d wx wy (vector-ref ev 0) (vector-ref ev 1)) 5.5)))) ; physics: <=5.5t direct melee/ground warp-in deletion radius
+               (define in-killzone?
+                 (for/or ([ev (in-list enemy-warp-recs)])
+                   (define d (fast-dist2d wx wy (vector-ref ev 0) (vector-ref ev 1)))
+                   (or (and (vector-ref ev 4) (<= d 14.0)) ; physics: 14.0t Sieged Tank / Burrowed Lurker range + splash
+                       (and (vector-ref ev 3) (<= d 11.5))))) ; physics: 11.5t enemy ground combat warp-in danger zone
+               (and (not in-static-killzone?)
+                    (not direct-melee-overlap?)
+                    (or (not in-killzone?)
+                        (let-values ([(av14 ev14) (local-vals-14t wx wy)])
+                          (> av14 (* 1.35 ev14)))))) ; governor-param: >1.35x local allied value supremacy override
+             (define (valid-warp-pt? wx wy)
+               (and (point-clear-of-obstacles? wx wy 0.65) ; physics: 0.65t ground unit radius clearance
+                    (grid-pos? pathing-ref-fn wx wy #t)
+                    (grid-pos? placement-ref-fn wx wy #t)
+                    (for/and ([rp (in-list step-reserved-pts)])
+                      (> (fast-dist2d wx wy (car rp) (cdr rp)) 1.35)))) ; physics: >1.35t same-step warp/build spoke separation
+             (define (gen-ps-spokes px py raw-rad is-prism?)
+               (define max-r (min 6.0 (max 2.5 raw-rad))) ; physics: <=6.0t safe interior of power field
+               (define rings (if is-prism? '(1.2 2.2 3.1) '(2.2 3.4 4.6 5.7))) ; physics: concentric warp-in rings inside Prism (3.75t) / Pylon (6.5t) field
+               (for*/list ([r (in-list rings)]
+                           #:when (<= r max-r)
+                           [i (in-range 12)] ; physics: 12-spoke 30-degree ring lattice
+                           [ang (in-value (* 0.5236 (exact->inexact i)))] ; physics: pi/6 = 0.5236 rad spoke spacing
+                           [wx (in-value (+ px (* r (cos ang))))]
+                           [wy (in-value (+ py (* r (sin ang))))]
+                           #:when (and (valid-warp-pt? wx wy) (warp-pt-enemy-safe? wx wy)))
+                 (cons wx wy)))
              (define (ps-meta ps px py raw-rad)
                (define-values (ps-av14 ps-ev14) (local-vals-14t px py))
                (define on-cam? (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 15.0)) ; physics: strict 24x16 inner viewport margin
-               (define ps-tid (safe-nonneg-int (hash-ref ps 'tag (hash-ref ps 'id 0)) 0)) ; physics: 0 null tag
-               (define ps-rec (and (> ps-tid 0) (hash? ally-by-tag-w) (hash-ref ally-by-tag-w ps-tid #f)))
-               (define is-prism?
-                 (or (memq (unit-type-sym ps) '(warp-prism-phasing warpprismphasing))
-                     (<= raw-rad 4.5) ; physics: 3.75t WarpPrismPhasing power field vs 6.5t Pylon
-                     (and (hash? ps-rec) (memq (unit-type-sym ps-rec) '(warp-prism-phasing warpprismphasing)))))
+               (define-values (is-prism? ps-rec) (ps-is-prism? ps raw-rad))
                (define dist-home (fast-dist2d px py base-x base-y))
                (define dist-nat (fast-dist2d px py nat-x nat-y))
-               (define is-fwd? (> dist-home 18.0)) ; physics: >18.0t outside Main base
-               (define fwd-pylon-ok?
-                 (and is-fwd?
-                      (or (eq? warp-posture 'cheese-commit)
-                          (<= dist-nat 18.0) ; physics: <=18.0t Natural base Pylon
-                          (>= ps-av14 400.0)))) ; governor-param: >=400.0 allied combat escort within 14.0t
-               (define unescorted-proxy-pen
-                 (if (and (not is-prism?)
-                          (not fwd-pylon-ok?)
-                          (> dist-home 30.0) ; physics: >30.0t forward proxy Pylon outside home perimeter
-                          (> (min-dist-to-own-th px py) 20.0)) ; physics: >20.0t outside any owned ready Nexus
-                     4000.0 ; governor-param: +4000.0 unescorted post-proxy Pylon penalty
-                     0.0)) ; physics: 0.0 safe home/Natural/Nexus or escorted Pylon
-               (define flank-prism?
-                 (and (not ht-safe-warp?)
-                      is-prism? (> dist-home 32.0) (<= ps-ev14 ps-av14) ; physics: >32.0t forward flank Phasing Prism
-                      (<= (fp2:attention-feedback-spm-rolling-60s fb-pre) 38.0))) ; pro-data: <=38.0 SPM headroom ceiling
+               (define dist-front (fast-dist2d px py front-x front-y))
+               (define own-th-d (min-dist-to-own-th px py))
                (define min-enemy-d
                  (for/fold ([md 99.0]) ([ev (in-list enemy-warp-recs)]) ; physics: 99.0t clear sentinel
                    (min md (fast-dist2d px py (vector-ref ev 0) (vector-ref ev 1)))))
+               (define-values (prism-aa-ev12 min-aa-d)
+                 (if (not is-prism?)
+                     (values 0.0 99.0) ; physics: 99.0t clear sentinel for non-Prism
+                     (let-values ([(u-aa u-md)
+                                   (for/fold ([tot 0.0] [md 99.0]) ([ev (in-list enemy-warp-recs)] #:when (vector-ref ev 5))
+                                     (define d (fast-dist2d px py (vector-ref ev 0) (vector-ref ev 1)))
+                                     (values (if (<= d 12.0) (+ tot (vector-ref ev 2)) tot) (min md d)))] ; physics: 12.0t enemy AA threat radius
+                                  [(s-aa s-md)
+                                   (for/fold ([tot 0.0] [md 99.0]) ([es (in-list enemy-static-recs)] #:when (vector-ref es 3))
+                                     (define d (fast-dist2d px py (vector-ref es 0) (vector-ref es 1)))
+                                     (values (if (<= d 10.0) (+ tot 200.0) tot) (min md d)))]) ; physics: 10.0t static AA turret/spore/cannon radius
+                       (values (+ u-aa s-aa) (min u-md s-md)))))
+               (define prism-dying-under-aa?
+                 (and is-prism?
+                      (> prism-aa-ev12 0.0)
+                      (hash? ps-rec)
+                      (let* ([hp (exact->inexact (hash-ref ps-rec 'hp 80.0))] ; physics: 80 HP full WarpPrism
+                             [sh (exact->inexact (hash-ref ps-rec 'shield 100.0))] ; physics: 100 Shield full WarpPrism
+                             [mhp (max 1.0 (exact->inexact (hash-ref ps-rec 'max-hp 80.0)))]
+                             [msh (exact->inexact (hash-ref ps-rec 'max-shield 100.0))])
+                        (< (/ (+ hp sh) (+ mhp msh)) 0.40)))) ; governor-param: <40% EHP WarpPrism under active AA is unsafe
+               (define prism-safe?
+                 (and is-prism?
+                      (<= ps-ev14 ps-av14)
+                      (not prism-dying-under-aa?)
+                      (<= prism-aa-ev12 (* 0.85 (max 200.0 ps-av14))) ; governor-param: AA threat bounded by allied escort cover
+                      (or (> min-aa-d 8.0) (>= ps-av14 (* 1.35 prism-aa-ev12))))) ; physics: >8.0t AA clearance unless >1.35x escort supremacy
+               (define ps-safe?
+                 (and (<= ps-ev14 ps-av14)
+                      (if is-prism? prism-safe? #t)))
+               (define fwd-outer-pylon?
+                 (and (not is-prism?)
+                      ps-safe?
+                      (> dist-home 22.0) ; physics: >22.0t outside Main TownHall
+                      (or (<= own-th-d 20.0) ; physics: <=20.0t outer-base Nexus Pylon (Natural/3rd/4th)
+                          (<= dist-nat 18.0) ; physics: <=18.0t Natural base Pylon
+                          (>= ps-av14 250.0) ; governor-param: >=250.0 allied combat escort within 14.0t
+                          (and has-fwd-army? (< dist-front main-dist-front)) ; physics: forward Pylon closer to active army than Main
+                          (eq? warp-posture 'cheese-commit))))
+               (define unescorted-proxy-pen
+                 (if (and (not is-prism?)
+                          (not fwd-outer-pylon?)
+                          (> dist-home 30.0) ; physics: >30.0t forward proxy Pylon outside home perimeter
+                          (> own-th-d 20.0)) ; physics: >20.0t outside any owned ready Nexus
+                     4000.0 ; governor-param: +4000.0 unescorted stranded proxy Pylon penalty
+                     0.0)) ; physics: 0.0 safe home/Natural/Nexus or qualified forward Pylon
+               (define fwd-target?
+                 (and want-forward-warp? (or prism-safe? fwd-outer-pylon?)))
                (define rear-ht-safe?
                  (and (not is-prism?)
                       (or (<= dist-home 20.0) (<= dist-nat 18.0)) ; physics: Main (<=20t) / Natural (<=18t) rear Pylon
                       (>= min-enemy-d 22.0))) ; physics: >=22.0t clear of enemy combat units for 50e HighTemplar spawn
                (define base-sc
-                 (if ht-safe-warp?
-                     (+ (if (> ps-ev14 ps-av14) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
-                        (cond
-                          [rear-ht-safe?
-                           (+ -40000.0 ; governor-param: safe rear Main/Natural Pylon strictly outranks frontline/Prisms
-                              (if on-cam? 0.0 2000.0) ; governor-param: prefer co-screen rear Pylon when both >=22t clear
-                              (if (<= dist-home 20.0) 0.0 300.0))] ; governor-param: Main rear tie-break ahead of Natural
-                          [(and (not is-prism?) (>= min-enemy-d 22.0))
-                           (+ -15000.0 (if on-cam? 0.0 2000.0))] ; governor-param: other >=22t uncamped Pylon ahead of frontline
-                          [is-prism?
-                           (+ 22000.0 (if on-cam? 0.0 5000.0))] ; governor-param: frontline Prism ranked behind safe rear Pylons
-                          [else
-                           (+ 18000.0 (- 2200.0 (* 100.0 (min 22.0 min-enemy-d))) (if on-cam? 0.0 5000.0))]) ; governor-param: frontline Pylon last
-                        (* 0.01 dist-home)) ; governor-param: closer-to-Main tie-breaker
-                     (+ (if (> ps-ev14 ps-av14) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
-                        (if (or on-cam? flank-prism?) 0.0 10000.0) ; governor-param: on-screen or uncontested flank Prism
-                        (cond [flank-prism? -500.0]
-                              [is-prism? 0.0]
-                              [fwd-pylon-ok? 500.0]
-                              [else (+ 1500.0 unescorted-proxy-pen)]) ; governor-param: flank Prism first, safe home/Nat ahead of proxy
-                        (* 0.01 (fast-dist2d px py eff-cam-x eff-cam-y))))) ; governor-param: proximity tie-breaker
-               (values on-cam? flank-prism? base-sc))
+                 (cond
+                   [ht-safe-warp?
+                    (+ (if (> ps-ev14 ps-av14) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
+                       (cond
+                         [rear-ht-safe?
+                          (+ -40000.0 ; governor-param: safe rear Main/Natural Pylon strictly outranks frontline/Prisms
+                             (if on-cam? 0.0 2000.0) ; governor-param: prefer co-screen rear Pylon when both >=22t clear
+                             (if (<= dist-home 20.0) 0.0 300.0))] ; governor-param: Main rear tie-break ahead of Natural
+                         [(and (not is-prism?) (>= min-enemy-d 22.0))
+                          (+ -15000.0 (if on-cam? 0.0 2000.0))] ; governor-param: other >=22t uncamped Pylon ahead of frontline
+                         [is-prism?
+                          (+ 22000.0 (if on-cam? 0.0 5000.0))] ; governor-param: frontline Prism ranked behind safe rear Pylons
+                         [else
+                          (+ 18000.0 (- 2200.0 (* 100.0 (min 22.0 min-enemy-d))) (if on-cam? 0.0 5000.0))]) ; governor-param: frontline Pylon last
+                       (* 0.01 dist-home))] ; governor-param: closer-to-Main tie-breaker
+                   [acute-main-breach?
+                    (+ (if (not ps-safe?) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
+                       (cond
+                         [(and (not is-prism?) (<= dist-home 22.0)) ; physics: <=22.0t Main base Pylon
+                          (+ -10000.0 (if on-cam? 0.0 500.0))] ; governor-param: reinforce Main breach immediately
+                         [(and (not is-prism?) (<= dist-nat 18.0)) ; physics: <=18.0t Natural Pylon secondary defense
+                          (+ -5000.0 (if on-cam? 0.0 500.0))]
+                         [else 5000.0]) ; governor-param: distant forward Pylons/Prisms deprioritized during acute Main breach
+                       dist-home)]
+                   [want-forward-warp?
+                    (cond
+                      [(not ps-safe?)
+                       (+ 25000.0 dist-front)] ; governor-param: +25000.0 contested/lethal-AA penalty
+                      [prism-safe?
+                       (+ -10000.0 dist-front (if on-cam? -2.0 0.0))] ; governor-param: Tier 1 live safe Phasing Warp Prism (0 off-screen penalty)
+                      [fwd-outer-pylon?
+                       (+ -5000.0 (* 2.0 dist-front) (if on-cam? -3.0 0.0))] ; governor-param: Tier 2 closest safe outer/forward Pylon toward front
+                      [else
+                       (+ (if on-cam? 0.0 500.0) unescorted-proxy-pen dist-front)])] ; governor-param: Tier 3 Main/Natural fallback only when no safe Prism/outer Pylon
+                   [else
+                    (+ (if (not ps-safe?) 25000.0 0.0) ; governor-param: +25000.0 contested Pylon/Prism penalty
+                       (if on-cam? -1000.0 0.0) ; governor-param: routine single-gate warp prefers co-screen power field
+                       (if prism-safe? -500.0 0.0)
+                       unescorted-proxy-pen
+                       dist-front)]))
+               (values on-cam? is-prism? fwd-target? ps-safe? base-sc))
+             ;; Rank all power sources O(P) by strategic score, then validate spokes lazily from best candidate down
+             (define ranked-meta
+               (sort
+                (for/list ([ps (in-list power-sources)])
+                  (define px (exact->inexact (hash-ref ps 'x nat-x)))
+                  (define py (exact->inexact (hash-ref ps 'y nat-y)))
+                  (define raw-rad (exact->inexact (hash-ref ps 'radius 6.5))) ; physics: 6.5t Pylon / 3.75t Prism radius
+                  (define-values (on-cam? is-prism? fwd-target? ps-safe? bsc) (ps-meta ps px py raw-rad))
+                  (vector bsc px py raw-rad on-cam? is-prism? fwd-target? ps-safe?))
+                < #:key (lambda (v) (vector-ref v 0))))
+             (define (build-entry m)
+               (define px (vector-ref m 1))
+               (define py (vector-ref m 2))
+               (define raw-rad (vector-ref m 3))
+               (define on-cam? (vector-ref m 4))
+               (define is-prism? (vector-ref m 5))
+               (define fwd-target? (vector-ref m 6))
+               (define cpts (gen-ps-spokes px py raw-rad is-prism?))
+               (and (pair? cpts)
+                    (let ([in-vp-pts
+                           (if on-cam?
+                               (filter (lambda (pt)
+                                         (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (car pt) (cdr pt) 22.0 15.0)) ; physics: strict inner viewport margin
+                                       cpts)
+                               '())])
+                      (vector (- (vector-ref m 0) (exact->inexact (min 48 (length cpts))))
+                              px py (and on-cam? (pair? in-vp-pts)) (if (pair? in-vp-pts) in-vp-pts cpts) is-prism? fwd-target?))))
+             (define best-cand
+               (for/or ([m (in-list ranked-meta)])
+                 (build-entry m)))
+             (define (collect-onscreen-entries lead-ent)
+               (define extra
+                 (filter-map
+                  (lambda (m)
+                    (and (vector-ref m 7) ; safe power source only
+                         (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (vector-ref m 1) (vector-ref m 2) 34.0 27.0) ; physics: co-screen field reach
+                         (or (not lead-ent)
+                             (not (and (= (vector-ref m 1) (vector-ref lead-ent 1))
+                                       (= (vector-ref m 2) (vector-ref lead-ent 2)))))
+                         (let ([ent (build-entry m)])
+                           (and ent (vector-ref ent 3) ent))))
+                  ranked-meta))
+               (if lead-ent (cons lead-ent extra) extra))
+             (define (clear-fwd-wait!)
+               (when (hash? l2s-w)
+                 (hash-remove! l2s-w 'v2-fwd-warp-wait-since)
+                 (hash-remove! l2s-w 'v2-fwd-warp-wait-last-seen)))
              (cond
-               [(not any-ps-near-vp?)
-                ;; Off-screen short-circuit: O(P) center selection for `'base-warp` camera bid (0 spoke points generated!)
-                (define best-off
-                  (argmin car
-                          (for/list ([ps (in-list power-sources)])
-                            (define px (exact->inexact (hash-ref ps 'x nat-x)))
-                            (define py (exact->inexact (hash-ref ps 'y nat-y)))
-                            (define raw-rad (exact->inexact (hash-ref ps 'radius 6.5))) ; physics: 6.5t Pylon / 3.75t Prism radius
-                            (define-values (_on? flank-p? bsc) (ps-meta ps px py raw-rad))
-                            (list bsc px py flank-p?))))
-                (set! warp-st (vector 'offscreen (second best-off) (third best-off) (fourth best-off)))
-                (set-box! cur-warp-cache-box warp-st)]
+               [(not best-cand)
+                ;; Emergency Main-base fallback when every power field is surrounded by enemies
+                (clear-fwd-wait!)
+                (define fb-entries
+                  (filter-map
+                   (lambda (ps)
+                     (define px (exact->inexact (hash-ref ps 'x nat-x)))
+                     (define py (exact->inexact (hash-ref ps 'y nat-y)))
+                     (and (<= (fast-dist2d px py base-x base-y) 18.0) ; physics: <=18.0t emergency Main-base Pylon fallback
+                          (let* ([raw-rad (exact->inexact (hash-ref ps 'radius 6.5))]
+                                 [max-r (min 6.0 (max 2.5 raw-rad))]
+                                 [fb-pts
+                                  (sort
+                                   (for*/list ([r (in-list '(2.2 3.4 4.6 5.7))] #:when (<= r max-r)
+                                               [i (in-range 12)]
+                                               [ang (in-value (* 0.5236 (exact->inexact i)))]
+                                               [wx (in-value (+ px (* r (cos ang))))]
+                                               [wy (in-value (+ py (* r (sin ang))))]
+                                               #:when (valid-warp-pt? wx wy))
+                                     (cons wx wy))
+                                   > #:key (lambda (pt)
+                                             (for/fold ([md 99.0]) ([ev (in-list enemy-warp-recs)])
+                                               (min md (fast-dist2d (car pt) (cdr pt) (vector-ref ev 0) (vector-ref ev 1))))))]
+                                 [on-vp-fb
+                                  (filter (lambda (pt)
+                                            (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (car pt) (cdr pt) 22.0 15.0))
+                                          fb-pts)])
+                            (and (pair? fb-pts)
+                                 (vector 50000.0 px py (and (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 15.0) (pair? on-vp-fb))
+                                         (if (pair? on-vp-fb) on-vp-fb fb-pts) #f #f)))))
+                   power-sources))
+                (cond
+                  [(null? fb-entries)
+                   (set! warp-st (vector 'empty))]
+                  [(and (vector-ref (car fb-entries) 3) fix-ready?)
+                   (set! warp-st (vector 'onscreen fb-entries #f acute-main-breach?))]
+                  [(vector-ref (car fb-entries) 3)
+                   (set! warp-st (vector 'wait-fixation (vector-ref (car fb-entries) 1) (vector-ref (car fb-entries) 2) #f))]
+                  [else
+                   (set! warp-st (vector 'offscreen (vector-ref (car fb-entries) 1) (vector-ref (car fb-entries) 2) #f))])]
+               [(vector-ref best-cand 6)
+                ;; Forward Warp-In target (safe Phasing Warp Prism or safe forward/outer Pylon >22t)
+                (define bpx (vector-ref best-cand 1))
+                (define bpy (vector-ref best-cand 2))
+                (define b-onscreen? (vector-ref best-cand 3))
+                (define b-prism? (vector-ref best-cand 5))
+                (cond
+                  [(and b-onscreen? fix-ready?)
+                   (clear-fwd-wait!)
+                   (set! warp-st (vector 'onscreen (collect-onscreen-entries best-cand) #t #f))]
+                  [b-onscreen?
+                   ;; Camera has landed on forward Prism/Pylon; wait strictly for 4f post-jump fixation!
+                   (when (hash? l2s-w)
+                     (hash-set! l2s-w 'v2-fwd-warp-wait-last-seen frame))
+                   (set! warp-st (vector 'wait-fixation bpx bpy #t))]
+                  [else
+                   ;; Off-screen forward target: bounded <=24f wait while 'warp-in-forward camera jump completes
+                   (define prev-last-seen (if (hash? l2s-w) (hash-ref l2s-w 'v2-fwd-warp-wait-last-seen -1000) -1000)) ; governor-param: -1000 never-seen sentinel
+                   (define prev-since (if (hash? l2s-w) (hash-ref l2s-w 'v2-fwd-warp-wait-since #f) #f))
+                   (define fwd-since
+                     (if (and (exact-integer? prev-since)
+                              (>= frame prev-since)
+                              (>= frame prev-last-seen)
+                              (<= (- frame prev-last-seen) 16)) ; pro-data: <=16f wait continuity across warp steps
+                         prev-since
+                         frame))
+                   (when (hash? l2s-w)
+                     (hash-set! l2s-w 'v2-fwd-warp-wait-since fwd-since)
+                     (hash-set! l2s-w 'v2-fwd-warp-wait-last-seen frame))
+                   (define fwd-waited (max 0 (- frame fwd-since)))
+                   (define fwd-wait-ok?
+                     (or (<= fwd-waited 24) ; pro-data: <=24f (~1.1s) bounded wait so WarpGates do not dump back to Main
+                         (and (<= fwd-waited 36) ; pro-data: <=36f finish non-combat dwell when <=12f remaining
+                              (> fb-dwell-rem 0)
+                              (<= fb-dwell-rem 12) ; pro-data: <=12f remaining non-combat dwell before jump fires
+                              (not (memq fb-focused-reg '(main-army home-defense nova-ball))))))
+                   (cond
+                     [fwd-wait-ok?
+                      (set! warp-st (vector 'wait-forward bpx bpy b-prism?))]
+                     [else
+                      ;; Bounded wait expired (e.g. battle crisis or SPM cap held camera): use safe on-screen field if fixated, else overdue forward glance
+                      (define onscr-fb (and fix-ready? (collect-onscreen-entries #f)))
+                      (if (pair? onscr-fb)
+                          (begin
+                            (clear-fwd-wait!)
+                            (set! warp-st (vector 'onscreen onscr-fb #f acute-main-breach?)))
+                          (set! warp-st (vector 'offscreen bpx bpy #t)))])])]
                [else
-                (define (warp-pt-enemy-safe? wx wy)
-                  (define in-killzone?
-                    (for/or ([ev (in-list enemy-warp-recs)])
-                      (define d (fast-dist2d wx wy (vector-ref ev 0) (vector-ref ev 1)))
-                      (or (and (vector-ref ev 4) (<= d 14.0)) ; physics: 14.0t Sieged Tank / Burrowed Lurker range + splash
-                          (and (vector-ref ev 3) (<= d 11.5))))) ; physics: 11.5t enemy ground combat warp-in danger zone
-                  (or (not in-killzone?)
-                      (let-values ([(av14 ev14) (local-vals-14t wx wy)])
-                        (> av14 (* 1.35 ev14))))) ; governor-param: >1.35x local allied value supremacy override
-                (define (valid-warp-pt? wx wy)
-                  (and (point-clear-of-obstacles? wx wy 0.65) ; physics: 0.65t ground unit radius clearance
-                       (grid-pos? pathing-ref-fn wx wy #t)
-                       (grid-pos? placement-ref-fn wx wy #t)
-                       (for/and ([rp (in-list step-reserved-pts)])
-                         (> (fast-dist2d wx wy (car rp) (cdr rp)) 1.35)))) ; physics: >1.35t same-step warp/build spoke separation
-                (define (score-ps-pool ps-pool)
-                  (sort
-                   (filter-map
-                    (lambda (ps)
-                      (define px (exact->inexact (hash-ref ps 'x nat-x)))
-                      (define py (exact->inexact (hash-ref ps 'y nat-y)))
-                      (define raw-rad (exact->inexact (hash-ref ps 'radius 6.5))) ; physics: 6.5t Pylon / 3.75t Prism radius
-                      (define max-r (min 6.0 (max 2.5 raw-rad))) ; physics: <=6.0t safe interior of power field
-                      (define-values (on-cam? flank-prism? bsc) (ps-meta ps px py raw-rad))
-                      (and (or (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 34.0 27.0) flank-prism?) ; physics: co-screen or flank Prism only
-                           (let ([cand-pts
-                                  (for*/list ([r (in-list '(2.2 3.4 4.6 5.7))] ; physics: concentric warp-in rings inside power field
-                                              #:when (<= r max-r)
-                                              [i (in-range 12)] ; physics: 12-spoke 30-degree ring lattice
-                                              [ang (in-value (* 0.5236 (exact->inexact i)))] ; physics: pi/6 = 0.5236 rad spoke spacing
-                                              [wx (in-value (+ px (* r (cos ang))))]
-                                              [wy (in-value (+ py (* r (sin ang))))]
-                                              #:when (and (valid-warp-pt? wx wy) (warp-pt-enemy-safe? wx wy)))
-                                    (cons wx wy))])
-                             (and (pair? cand-pts)
-                                  (vector (- bsc (exact->inexact (min 48 (length cand-pts)))) px py on-cam? cand-pts flank-prism?)))))
-                    ps-pool)
-                   < #:key (lambda (v) (vector-ref v 0))))
-                (define scored-ps (score-ps-pool power-sources))
-                (define eff-scored-ps
-                  (if (pair? scored-ps)
-                      scored-ps
-                      (filter-map
-                       (lambda (ps)
-                         (define px (exact->inexact (hash-ref ps 'x nat-x)))
-                         (define py (exact->inexact (hash-ref ps 'y nat-y)))
-                         (and (<= (fast-dist2d px py base-x base-y) 18.0) ; physics: <=18.0t emergency Main-base Pylon fallback
-                              (let* ([raw-rad (exact->inexact (hash-ref ps 'radius 6.5))]
-                                     [max-r (min 6.0 (max 2.5 raw-rad))]
-                                     [fb-pts
-                                      (sort
-                                       (for*/list ([r (in-list '(2.2 3.4 4.6 5.7))] #:when (<= r max-r)
-                                                   [i (in-range 12)]
-                                                   [ang (in-value (* 0.5236 (exact->inexact i)))]
-                                                   [wx (in-value (+ px (* r (cos ang))))]
-                                                   [wy (in-value (+ py (* r (sin ang))))]
-                                                   #:when (valid-warp-pt? wx wy))
-                                         (cons wx wy))
-                                       > #:key (lambda (pt)
-                                                 (for/fold ([md 99.0]) ([ev (in-list enemy-warp-recs)])
-                                                   (min md (fast-dist2d (car pt) (cdr pt) (vector-ref ev 0) (vector-ref ev 1))))))])
-                                (and (pair? fb-pts)
-                                     (vector 50000.0 px py (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y px py 22.0 15.0) fb-pts #f)))))
-                       power-sources)))
-                (set! warp-st (vector 'onscreen eff-scored-ps))
-                (set-box! cur-warp-cache-box warp-st)]))
-           (define total-ready-wgs
-             (count (lambda (b)
-                      (and (bldg-ready? b)
-                           (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'warp-gate)
-                           (zero? (bldg-order-cnt b))
-                           (<= (exact->inexact (hash-ref b 'warp-cooldown (hash-ref b 'cooldown 0.0))) 0.0) ; physics: 0.0s ready WarpGate
-                           (not (eq? (hash-ref b 'powered? #t) #f))))
-                    non-tumor-ally-bldgs))
-           (define warp-surge-sal?
-             (and (>= total-ready-wgs 3) ; governor-param: >=3 ready off-cooldown WarpGates
-                  (>= avail-min-after-escrow 300))) ; pro-data: >=300M banked for multi-WarpGate warp cycle
+                ;; Routine / Main-breach / HT-safe warp target
+                (clear-fwd-wait!)
+                (define bpx (vector-ref best-cand 1))
+                (define bpy (vector-ref best-cand 2))
+                (define b-onscreen? (vector-ref best-cand 3))
+                (cond
+                  [(and b-onscreen? fix-ready?)
+                   (set! warp-st (vector 'onscreen (collect-onscreen-entries best-cand) #f acute-main-breach?))]
+                  [b-onscreen?
+                   (set! warp-st (vector 'wait-fixation bpx bpy #f))]
+                  [else
+                   (set! warp-st (vector 'offscreen bpx bpy #f))])])
+             (set-box! cur-warp-cache-box warp-st))
            (case (vector-ref warp-st 0)
+             [(wait-forward)
+              (define p0x (vector-ref warp-st 1))
+              (define p0y (vector-ref warp-st 2))
+              (unless (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'warp-in-forward)) macro-cam-bids)
+                (set! macro-cam-bids
+                      (cons (fp2:camera-bid 'warp-in-forward p0x p0y 0.97 #f 16) ; governor-param: 0.97 (>idle macro, <1.12 crisis) / 16f FP-7 dwell
+                            macro-cam-bids)))]
+             [(wait-fixation)
+              (define p0x (vector-ref warp-st 1))
+              (define p0y (vector-ref warp-st 2))
+              (define fwd-fix? (vector-ref warp-st 3))
+              (define hold-reg (if fwd-fix? 'warp-in-forward 'base-warp))
+              (define hold-sal (if fwd-fix? 0.97 (if warp-surge-sal? 0.92 0.84))) ; governor-param: hold viewport cleanly during 4f fixation
+              (unless (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) hold-reg)) macro-cam-bids)
+                (set! macro-cam-bids
+                      (cons (fp2:camera-bid hold-reg eff-cam-x eff-cam-y hold-sal #f 16) ; governor-param: 16f FP-7 dwell floor
+                            macro-cam-bids)))]
              [(offscreen)
               (define p0x (vector-ref warp-st 1))
               (define p0y (vector-ref warp-st 2))
-              (define p0-flank? (vector-ref warp-st 3))
+              (define p0-fwd? (vector-ref warp-st 3))
               (define warp-sal
-                (cond [warp-surge-sal? 0.92] [p0-flank? 0.89] [else 0.78])) ; governor-param: 0.92 multi-WG bank surge vs 0.89 flank Prism vs 0.78 routine
+                (cond [p0-fwd? 0.92] [warp-surge-sal? 0.92] [else 0.78])) ; governor-param: 0.92 surge/overdue-forward vs 0.78 routine
+              (when (and p0-fwd?
+                         (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'warp-in-forward)) macro-cam-bids)))
+                (set! macro-cam-bids
+                      (cons (fp2:camera-bid 'warp-in-forward p0x p0y 0.97 #f 16) ; governor-param: 0.97 / 16f forward warp-in glance
+                            macro-cam-bids)))
               (unless (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'base-warp)) macro-cam-bids)
                 (set! macro-cam-bids
-                      (cons (fp2:camera-bid 'base-warp p0x p0y warp-sal #f 8) ; governor-param: 8f warp-in glance
+                      (cons (fp2:camera-bid 'base-warp p0x p0y warp-sal #f 16) ; governor-param: 16f warp-in glance dwell
                             macro-cam-bids)))
               (define icmds (fp2:macro-order->intent-cmds ord (map (lambda (b) (hash-ref b 'id 0)) wgs) #:target-xy (cons p0x p0y))) ; physics: 0 null tag
               (set! macro-intents (append (reverse icmds) macro-intents))]
              [(onscreen)
               (define active-ps (filter (lambda (v) (pair? (vector-ref v 4))) (vector-ref warp-st 1)))
+              (define fwd-on? (vector-ref warp-st 2))
+              (define breach-on? (vector-ref warp-st 3))
               (when (pair? active-ps)
                 (define ps0 (car active-ps))
                 (define p0x (vector-ref ps0 1))
                 (define p0y (vector-ref ps0 2))
-                (define p0-on-cam? (vector-ref ps0 3))
-                (define scr-cx (if p0-on-cam? eff-cam-x p0x))
-                (define scr-cy (if p0-on-cam? eff-cam-y p0y))
                 (define need-n (length wgs))
                 (define pooled-rev
                   (for*/fold ([acc '()])
                              ([entry (in-list active-ps)]
                               [pt (in-list (vector-ref entry 4))]
                               #:break (>= (length acc) need-n))
-                    (if (and (fp2:in-fairplay-viewport? scr-cx scr-cy (car pt) (cdr pt) 22.0 15.0) ; physics: strict 24x16 inner viewport margin
+                    (if (and (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (car pt) (cdr pt) 22.0 15.0) ; physics: strict 24x16 inner viewport margin
                              (for/and ([rp (in-list step-reserved-pts)]) (> (fast-dist2d (car pt) (cdr pt) (car rp) (cdr rp)) 1.35)) ; physics: >1.35t cross-cache clearance
                              (for/and ([prev (in-list acc)]) (> (fast-dist2d (car pt) (cdr pt) (car prev) (cdr prev)) 1.35))) ; physics: >1.35t spoke clearance
                         (cons pt acc)
                         acc)))
-                (define valid-pts (let ([pts (reverse pooled-rev)]) (if (pair? pts) pts (vector-ref ps0 4))))
-                (define use-wgs (take wgs (min need-n (length valid-pts))))
-                (define wpts (take valid-pts (length use-wgs)))
-                (set! step-reserved-pts (append wpts step-reserved-pts))
-                (for ([ent (in-list (vector-ref warp-st 1))])
-                  (vector-set! ent 4 (filter (lambda (pt) (for/and ([wp (in-list wpts)]) (> (fast-dist2d (car pt) (cdr pt) (car wp) (cdr wp)) 1.35))) (vector-ref ent 4))))
-                (define p0-flank-prism? (vector-ref ps0 5))
-                (define warp-sal-on
-                  (cond [warp-surge-sal? 0.92] [p0-flank-prism? 0.89] [else 0.78])) ; governor-param: 0.92 multi-WG bank surge vs 0.89 flank Prism vs 0.78 routine
-                (unless (or p0-on-cam? (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'base-warp)) macro-cam-bids))
-                  (set! macro-cam-bids (cons (fp2:camera-bid 'base-warp p0x p0y warp-sal-on #f 8) macro-cam-bids)))
-                (define icmds (fp2:macro-order->intent-cmds ord (map (lambda (b) (hash-ref b 'id 0)) use-wgs) #:target-xy (cons p0x p0y) #:warp-points wpts))
-                (set! macro-intents (append (reverse icmds) macro-intents)))]))]
+                (define valid-pts (reverse pooled-rev))
+                (when (pair? valid-pts)
+                  (define use-wgs (take wgs (min need-n (length valid-pts))))
+                  (define wpts (take valid-pts (length use-wgs)))
+                  (set! step-reserved-pts (append wpts step-reserved-pts))
+                  (for ([ent (in-list (vector-ref warp-st 1))])
+                    (vector-set! ent 4 (filter (lambda (pt) (for/and ([wp (in-list wpts)]) (> (fast-dist2d (car pt) (cdr pt) (car wp) (cdr wp)) 1.35))) (vector-ref ent 4))))
+                  (when (and breach-on?
+                             (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'home-defense)) macro-cam-bids)))
+                    (set! macro-cam-bids
+                          (cons (fp2:camera-bid 'home-defense eff-cam-x eff-cam-y 1.19 #t 16) ; governor-param: hold Main viewport for immediate breach defense warp-in
+                                macro-cam-bids)))
+                  (when (and fwd-on?
+                             (not (ormap (lambda (cb) (eq? (fp2:camera-bid-region-id cb) 'warp-in-forward)) macro-cam-bids)))
+                    (set! macro-cam-bids
+                          (cons (fp2:camera-bid 'warp-in-forward eff-cam-x eff-cam-y 0.97 #f 16) ; governor-param: hold viewport during forward warp-in emission
+                                macro-cam-bids)))
+                  (define icmds (fp2:macro-order->intent-cmds ord (map (lambda (b) (hash-ref b 'id 0)) use-wgs) #:target-xy (cons p0x p0y) #:warp-points wpts))
+                  (set! macro-intents (append (reverse icmds) macro-intents))))]))]
 
         [(research)
          (define r-slot
@@ -12850,13 +13102,16 @@
          (define cdec
            (and has-ally-crawlers?
                 (or (not (set-empty? live-up-ids))
-                    (>= (- frame eff-last-ce-f) 16)) ; governor-param: 16-frame rooted crawler poll; every step while uprooted in transit/rooting
+                    (eq? (fp2:attention-feedback-focused-region-id fb-pre) 'crawler-reposition)
+                    (>= (- frame eff-last-ce-f) 16)) ; governor-param: 16-frame rooted crawler poll; every step while uprooted or fixated on crawler-reposition
                 (begin
                   (hash-set! (rt-l2-scratch rt) 'v2-last-crawler-eval-frame frame)
                   (evaluate-zerg-crawler-reposition
                    #:loop frame #:base-x base-x #:base-y base-y #:nat-x nat-x #:nat-y nat-y
                    #:enemy-x eff-creep-ex #:enemy-y eff-creep-ey #:map-width map-w-z #:map-height map-h-z
-                   #:spm (fp2:attention-feedback-spm-rolling-60s fb-pre)
+                   #:spm (if (eq? (fp2:attention-feedback-focused-region-id fb-pre) 'crawler-reposition)
+                             0.0
+                             (fp2:attention-feedback-spm-rolling-60s fb-pre))
                    #:ally-bldgs ally-bldgs #:ally-units ally-units #:enemy-units enemy-units #:enemy-bldgs enemy-bldgs
                    #:mineral-patches step-mps #:geysers step-geysers #:expansion-pads expansion-pads
                    #:map-grids map-grids #:uproot-state-ht crawler-up-ht))))
@@ -17925,6 +18180,14 @@
        'retreat]
       [else 'hold]))
   (hash-set! (rt-l2-scratch rt) 'v2-last-tac-pos (if zero-econ-last-stand? 'attack v2-fap-posture))
+  (if (and main-nonempty?
+           (real? (t2:squad-view-centroid-x main-sv))
+           (real? (t2:squad-view-centroid-y main-sv)))
+      (hash-set! (rt-l2-scratch rt) 'v2-last-main-army-xy
+                 (vector (exact->inexact (t2:squad-view-centroid-x main-sv))
+                         (exact->inexact (t2:squad-view-centroid-y main-sv))
+                         frame))
+      (hash-remove! (rt-l2-scratch rt) 'v2-last-main-army-xy))
 
   (define v2-bo-active-goal
     (let* ([bf (and m-out (m2:macro-step-output-bo-front m-out))]

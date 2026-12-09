@@ -22,10 +22,10 @@
    [31  gateway           #:placement natural-wall]   ; 2:58 Safety Gateway #2 at Natural wall
    [32  robotics-facility #:placement in-main-safe]   ; 3:15 Early Robotics Facility before 3rd Nexus / Oracle #2
    [34  shield-battery    #:placement natural]        ; 3:22 Front Natural Shield Battery vs Roach/Ling pressure
-   [@robo immortal        #:chrono #t]                ; 3:50 Chrono Immortal #1 before 5:45 Roach-Ling floods
-   [36  expand            #:when (natural-safe?)]     ; 3:55 Safe 3rd Nexus (#3)
-   [38  oracle 2          #:chrono #t]                ; 4:05 Safety / Stasis Oracle #2
-   [40  assimilator       #:total 3]                  ; 4:15 Geyser #3
+   [36  expand            #:when (natural-safe?)]     ; 3:50 Safe 3rd Nexus (#3) while Robo finishes
+   [@robo immortal        #:chrono #t]                ; 3:58 Chrono Immortal #1 before 5:45 Roach-Ling floods
+   [38  assimilator       #:total 3]                  ; 4:00 Geyser #3 ahead of Oracle #2
+   [40  oracle 2          #:chrono #t]                ; 4:08 Safety / Stasis Oracle #2
    [41  gateway])                                     ; 3-Gate convergence into Charge/Archon handoff
 
   #:energy

@@ -10,12 +10,12 @@
   #:steps
   ([14  pylon       #:placement main]
    [16  gateway]                                      ; 0:41 Gateway #1
-   [@started:gateway assimilator]                     ; 0:48 Assimilator #1
+   [17  assimilator]                                  ; 0:48 Assimilator #1
    [17  gateway]                                      ; 1:00 Gateway #2
    [18  cybernetics-core]                             ; 1:12 Cybernetics Core before 2nd gas
-   [19  pylon]
-   [20  expand]                                       ; 1:38 Fast Natural Nexus (#2) before 2nd gas
-   [20  assimilator #:total 2]                        ; 1:46 Assimilator #2 right after Nexus (< 2:00)
+   [19  expand]                                       ; 1:35 Fast Natural Nexus (#2 ahead of Pylon #2 & Gas #2)
+   [20  assimilator #:total 2]                        ; 1:44 Assimilator #2 right after Nexus (< 2:00)
+   [21  pylon]                                        ; 1:48 Pylon #2 ahead of Stalker pair
    [@cyber stalker 2 #:chrono #t]                     ; 1:52 2x Stalkers for PvP safety
    [@cyber warp-gate-research]                        ; 1:58 Warp Gate
    [25  sentry]                                       ; Hallucination scout / ramp Force Field
@@ -27,7 +27,7 @@
    [40  assimilator #:total 3])
 
   #:energy
-  (#:chrono-targets (stalker immortal blink warp-gate-research protoss-ground-weapons-1)
+  (#:chrono-targets (stalker immortal blink probe warp-gate-research protoss-ground-weapons-1)
    #:recall-reserve-under-attack? #t)
 
   #:branches

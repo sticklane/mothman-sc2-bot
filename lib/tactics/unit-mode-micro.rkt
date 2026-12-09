@@ -300,9 +300,13 @@
  WIDOW-MINE-UNBURROW-ABILITY-ID
  WIDOW-MINE-BURROW-ENEMY-RANGE
  WIDOW-MINE-MIN-STAGGER-SPACING
+ WIDOW-MINE-THREAT-HOLD-RADIUS
  WIDOW-MINE-UNBURROW-CLEAR-RADIUS
  WIDOW-MINE-UNBURROW-ARMY-DIST
  WIDOW-MINE-MODE-COOLDOWN-FRAMES
+ WIDOW-MINE-BURROW-DWELL-MIN-FRAMES
+ widow-mine-reloading?
+ widow-mine-holding-defense?
  UNIT-MODE-TRANSPORT-LOAD-COOLDOWN-FRAMES
  SIEGE-TANK-SPLASH-RADIUS
  SIEGE-TANK-EMERGENCY-UNSIEGE-ABILITY-ID
@@ -406,14 +410,20 @@
 (: WIDOW-MINE-MIN-STAGGER-SPACING Float)
 (define WIDOW-MINE-MIN-STAGGER-SPACING 3.8)
 
+(: WIDOW-MINE-THREAT-HOLD-RADIUS Float)
+(define WIDOW-MINE-THREAT-HOLD-RADIUS 18.0) ; physics: <=18.0t visible/remembered enemy combat locks loaded Widow Mine burrowed
+
 (: WIDOW-MINE-UNBURROW-CLEAR-RADIUS Float)
-(define WIDOW-MINE-UNBURROW-CLEAR-RADIUS 15.5)
+(define WIDOW-MINE-UNBURROW-CLEAR-RADIUS 20.0) ; physics: >20.0t genuine enemy combat clearance before unburrowing loaded Widow Mine
 
 (: WIDOW-MINE-UNBURROW-ARMY-DIST Float)
 (define WIDOW-MINE-UNBURROW-ARMY-DIST 18.0)
 
 (: WIDOW-MINE-MODE-COOLDOWN-FRAMES Integer)
 (define WIDOW-MINE-MODE-COOLDOWN-FRAMES 44)
+
+(: WIDOW-MINE-BURROW-DWELL-MIN-FRAMES Integer)
+(define WIDOW-MINE-BURROW-DWELL-MIN-FRAMES 358) ; pro-data: 16.0s (358f) minimum burrowed Widow Mine dwell before non-reload unburrow
 
 (: UNIT-MODE-TRANSPORT-LOAD-COOLDOWN-FRAMES Integer)
 (define UNIT-MODE-TRANSPORT-LOAD-COOLDOWN-FRAMES 44)
@@ -3153,20 +3163,34 @@
            (<= (dist-2d wx wy (u-x a) (u-y a)) 7.5)]
           [else #f]))))
 
-;; Evaluates a WidowMine (`498` / `500`) mode decision with strict hysteresis:
-;; - Burrow (`2095`) when enemy `<= 11.5` tiles or holding defensive choke/mineral line;
-;; - Once burrowed, do NOT Unburrow (`2097`) unless `>= 44f` cooldown elapsed AND
-;;   no enemy within `15.5` tiles AND main army anchor `> 18.0` tiles away.
+(: widow-mine-reloading? (-> Any Boolean))
+(define (widow-mine-reloading? wm-u)
+  (or (eq? (dyn-hash-ref wm-u 'sentinel-reloading? #f) #t)
+      (let ([wcf (dyn-hash-ref wm-u 'weapon-cooldown-frames #f)])
+        (and (real? wcf) (> (->float wcf) 2.0))) ; physics: >2.0f Sentinel Missile reload cooldown active
+      (let ([wc (or (dyn-hash-ref wm-u 'weapon-cooldown #f)
+                    (dyn-hash-ref wm-u 'weapon_cooldown #f))])
+        (and (real? wc) (> (->float wc) 0.5))))) ; physics: >0.5s (or >0.5f) Sentinel Missile 29s reload window
+
+;; Evaluates a WidowMine (`498` / `500`) mode decision with strict W56-P1-5A dwell discipline:
+;; - Burrow (`2095`) when enemy `<= 13.5` tiles or holding defensive choke/mineral line;
+;; - Once burrowed, enforce `>= 358f` (`16s`) minimum burrow dwell whenever any enemy combat unit
+;;   (visible or OWM-remembered within `15s`) is within `<= 18.0` tiles, and ONLY unburrow (`2097`)
+;;   when: (a) enemy combat is genuinely `> 20.0` tiles away AND `>= 358f` dwell elapsed AND main army
+;;   moved `> 18.0` tiles away (not holding defense), OR (b) the Mine just fired its Sentinel Missile
+;;   (on 29s reload cooldown) and friendly Bio/army is available to reposition behind.
 (: evaluate-widow-mine-mode
    (->* (Any (Listof Any) (Listof Any))
         (#:tracker (Option unit-mode-tracker)
          #:current-frame Integer
-         #:defensive-anchors (Listof (Pairof Float Float)))
+         #:defensive-anchors (Listof (Pairof Float Float))
+         #:remembered-enemy-pts (Listof (Pairof Float Float)))
         (Option unit-mode-directive)))
 (define (evaluate-widow-mine-mode wm-u ally-units enemy-units
                                   #:tracker [tr #f]
                                   #:current-frame [current-frame 0]
-                                  #:defensive-anchors [anchors '()])
+                                  #:defensive-anchors [anchors '()]
+                                  #:remembered-enemy-pts [rem-enemy-pts '()])
   (define wt (exact-unit-type wm-u))
   (cond
     [(or (not (u-alive? wm-u))
@@ -3178,7 +3202,8 @@
      (define wy (u-y wm-u))
      (define burrowed?
        (or (eq? wt 'widow-mine-burrowed)
-           (eq? (dyn-hash-ref wm-u 'burrowed #f) #t)))
+           (eq? (dyn-hash-ref wm-u 'burrowed #f) #t)
+           (eq? (dyn-hash-ref wm-u 'is-burrowed #f) #t)))
      (define wm-tbl (and tr (unit-mode-tracker-widow-mine-modes tr)))
      (when (and wm-tbl (> wtag 0))
        (sync-unit-mode-entry! wm-tbl wtag current-frame (if burrowed? 'burrowed 'mobile)))
@@ -3187,12 +3212,25 @@
            (mode-dwell-elapsed wm-tbl wtag current-frame)
            10000))
      (define cooldown-ok? (>= dwell WIDOW-MINE-MODE-COOLDOWN-FRAMES))
-     (define near-enemy-dist
-       (for/fold ([best : Float 1e9])
+     (define dwell-358-ok? (>= dwell WIDOW-MINE-BURROW-DWELL-MIN-FRAMES))
+     (define-values (near-enemy-dist near-vis-combat-dist)
+       (for/fold ([best-all : Float 1e9] [best-cbt : Float 1e9])
                  ([e (in-list enemy-units)]
                   #:when (and (u-alive? e)
                               (not (eq? (dyn-hash-ref e 'is-hallucination? #f) #t))))
-         (min best (dist-2d wx wy (u-x e) (u-y e)))))
+         (define d (dist-2d wx wy (u-x e) (u-y e)))
+         (define et (exact-unit-type e))
+         (define is-cbt?
+           (and (not (u-structure? e))
+                (not (memq et '(scv probe drone drone-burrowed mule larva egg
+                                overlord overlord-transport observer observer-siege-mode
+                                overseer overseer-siege-mode)))))
+         (values (min best-all d)
+                 (if is-cbt? (min best-cbt d) best-cbt))))
+     (define near-combat-dist
+       (for/fold ([best : Float near-vis-combat-dist])
+                 ([pt (in-list rem-enemy-pts)])
+         (min best (dist-2d wx wy (car pt) (cdr pt)))))
      (define hold-def? (widow-mine-holding-defense? wx wy wm-u ally-units anchors))
      (cond
        [(not burrowed?)
@@ -3209,14 +3247,35 @@
           [else #f])]
        [else
         (define-values (has-army? acx acy) (widow-mine-main-army-anchor ally-units))
+        (define army-dist (if has-army? (dist-2d wx wy acx acy) 0.0))
         (define army-far?
           (and has-army?
-               (> (dist-2d wx wy acx acy) WIDOW-MINE-UNBURROW-ARMY-DIST)))
-        (define clear-15.5? (> near-enemy-dist WIDOW-MINE-UNBURROW-CLEAR-RADIUS))
+               (> army-dist WIDOW-MINE-UNBURROW-ARMY-DIST)))
+        (define reloading? (widow-mine-reloading? wm-u))
+        (define enemy-within-18? (<= near-combat-dist WIDOW-MINE-THREAT-HOLD-RADIUS))
+        (define clear-20?
+          (and (> near-combat-dist WIDOW-MINE-UNBURROW-CLEAR-RADIUS)
+               (> near-enemy-dist WIDOW-MINE-UNBURROW-CLEAR-RADIUS)))
+        (define bio-cover-available?
+          (and has-army? (<= army-dist 24.0))) ; physics: friendly Bio/army within 24.0t reload retreat reach
         (cond
-          ;; Keep home/choke defensive Widow Mines burrowed cleanly (`not hold-def?`)
-          ;; to prevent 44f burrow/unburrow oscillation when the main army pushes out!
-          [(and cooldown-ok? clear-15.5? army-far? (not hold-def?))
+          ;; (b) Post-shot reload reposition behind friendly Bio during 29s Sentinel Missile cooldown
+          [(and reloading?
+                (>= dwell 22) ; physics: 22f (~1.0s) post-burrow debounce before reload unburrow
+                (or bio-cover-available? army-far?))
+           (when (and wm-tbl (> wtag 0))
+             (record-mode-switch! wm-tbl wtag current-frame 'mobile))
+           (unit-mode-directive wtag wt 'cast-spell 'widow-mine-unburrow
+                                WIDOW-MINE-UNBURROW-ABILITY-ID wtag wx wy
+                                'widow-mine-unburrow-post-shot-reload)]
+          ;; (a) Loaded mine: strictly hold burrowed while any enemy combat <= 18.0t OR < 358f dwell
+          ;; OR enemy <= 20.0t; only unburrow to march when > 20.0t clear after >= 358f dwell & army far
+          [(and (not reloading?)
+                (not enemy-within-18?)
+                clear-20?
+                dwell-358-ok?
+                army-far?
+                (not hold-def?))
            (when (and wm-tbl (> wtag 0))
              (record-mode-switch! wm-tbl wtag current-frame 'mobile))
            (unit-mode-directive wtag wt 'cast-spell 'widow-mine-unburrow
@@ -3257,14 +3316,18 @@
                   (loop (+ k 1) best best-min-d)))))))
 
 (: plan-widow-mine-modes/list
-   (-> (Listof Any) (Listof Any) (Listof Any) (Option unit-mode-tracker) Integer
-       (Listof (Pairof Float Float)) (Listof unit-mode-directive)))
-(define (plan-widow-mine-modes/list wms ally-units enemy-units tr current-frame anchors)
+   (->* ((Listof Any) (Listof Any) (Listof Any) (Option unit-mode-tracker) Integer
+         (Listof (Pairof Float Float)))
+        (#:remembered-enemy-pts (Listof (Pairof Float Float)))
+        (Listof unit-mode-directive)))
+(define (plan-widow-mine-modes/list wms ally-units enemy-units tr current-frame anchors
+                                    #:remembered-enemy-pts [rem-enemy-pts '()])
   (define init-claimed : (Listof (Pairof Float Float))
     (for/fold ([pts : (Listof (Pairof Float Float)) '()])
               ([wm (in-list wms)])
       (if (or (eq? (exact-unit-type wm) 'widow-mine-burrowed)
-              (eq? (dyn-hash-ref wm 'burrowed #f) #t))
+              (eq? (dyn-hash-ref wm 'burrowed #f) #t)
+              (eq? (dyn-hash-ref wm 'is-burrowed #f) #t))
           (cons (cons (u-x wm) (u-y wm)) pts)
           pts)))
   (define-values (rev-dirs _final-claimed)
@@ -3275,13 +3338,15 @@
       (define wt (exact-unit-type wm))
       (define burrowed?
         (or (eq? wt 'widow-mine-burrowed)
-            (eq? (dyn-hash-ref wm 'burrowed #f) #t)))
+            (eq? (dyn-hash-ref wm 'burrowed #f) #t)
+            (eq? (dyn-hash-ref wm 'is-burrowed #f) #t)))
       (cond
         [burrowed?
          (define d (evaluate-widow-mine-mode wm ally-units enemy-units
                                              #:tracker tr
                                              #:current-frame current-frame
-                                             #:defensive-anchors anchors))
+                                             #:defensive-anchors anchors
+                                             #:remembered-enemy-pts rem-enemy-pts))
          (values (if d (cons d acc) acc) claimed)]
         [else
          (define wx (u-x wm))
@@ -3319,7 +3384,8 @@
             (define d (evaluate-widow-mine-mode wm ally-units enemy-units
                                                 #:tracker tr
                                                 #:current-frame current-frame
-                                                #:defensive-anchors anchors))
+                                                #:defensive-anchors anchors
+                                                #:remembered-enemy-pts rem-enemy-pts))
             (if d
                 (values (cons d acc) (cons (cons wx wy) claimed))
                 (values acc claimed))])])))
@@ -3329,12 +3395,14 @@
    (->* ((Listof Any) (Listof Any))
         (#:tracker (Option unit-mode-tracker)
          #:current-frame Integer
-         #:defensive-anchors (Listof (Pairof Float Float)))
+         #:defensive-anchors (Listof (Pairof Float Float))
+         #:remembered-enemy-pts (Listof (Pairof Float Float)))
         (Listof unit-mode-directive)))
 (define (plan-widow-mine-modes ally-units enemy-units
                                #:tracker [tr #f]
                                #:current-frame [current-frame 0]
-                               #:defensive-anchors [anchors '()])
+                               #:defensive-anchors [anchors '()]
+                               #:remembered-enemy-pts [rem-enemy-pts '()])
   (define wms
     (for/fold ([rev : (Listof Any) '()] #:result (reverse rev))
               ([a (in-list ally-units)]
@@ -3343,7 +3411,8 @@
       (cons a rev)))
   (if (null? wms)
       '()
-      (plan-widow-mine-modes/list wms ally-units enemy-units tr current-frame anchors)))
+      (plan-widow-mine-modes/list wms ally-units enemy-units tr current-frame anchors
+                                  #:remembered-enemy-pts rem-enemy-pts)))
 
 ;; L43-P0-1c (Widow Mine Optimal Worker-Cluster Target Fire):
 ;; For a burrowed Widow Mine, select the targetable enemy within `<= 5.25t` whose `1.5t` splash

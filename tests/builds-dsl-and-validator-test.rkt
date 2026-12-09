@@ -1312,6 +1312,84 @@
               "w45-pvz1: PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON aborts immediately to defend-rush handoff on Roach/Speedling flood"))
 
 ;; =============================================================================
+;; 10. Wave 56 Lane 1 (`W56-P0-3`): Pro-Grade 0:00..4:30 Opening Sharpness
+;; =============================================================================
+(let ()
+  ;; 10a. Terran v2 macro openings: Rax-first (barracks before refinery), Natural CC before Factory,
+  ;;      and timely 3rd CC included in opening steps across TvT, TvP, and TvZ.
+  (for ([tid (in-list '(TvT-DOUBLE-GAS-111-RAVEN-TANK TvP-REAPER-FE-3RAX-STIM TvZ-REAPER-FE-111-BIO-TANK))])
+    (define pb (lookup-playbook-by-id tid))
+    (define steps (bo-playbook-steps pb))
+    (define rax1 (findf (lambda (s) (eq? (bo-step-target-sym s) 'barracks)) steps))
+    (define gas1 (findf (lambda (s) (eq? (bo-step-target-sym s) 'refinery)) steps))
+    (define fac1 (findf (lambda (s) (eq? (bo-step-target-sym s) 'factory)) steps))
+    (define expands (filter (lambda (s) (eq? (bo-step-kind s) 'expand)) steps))
+    (define nat-exp (and (pair? expands) (first expands)))
+    (define third-exp (and (>= (length expands) 2) (second expands)))
+    (check-true (and rax1 gas1 (< (bo-step-index rax1) (bo-step-index gas1)))
+                (format "w56-t1 (~a): places barracks #1 strictly before refinery #1 (Rax-first)" tid))
+    (check-true (and nat-exp fac1 (< (bo-step-index nat-exp) (bo-step-index fac1)))
+                (format "w56-t2 (~a): places Natural CC strictly before factory" tid))
+    (check-true (and nat-exp
+                     (or (eq? (bo-trigger-kind (bo-step-trigger nat-exp)) 'milestone-started)
+                         (and (eq? (bo-trigger-kind (bo-step-trigger nat-exp)) 'supply)
+                              (<= (bo-trigger-threshold (bo-step-trigger nat-exp)) 20))))
+                (format "w56-t3 (~a): Natural CC triggers at <= 20 supply / @started:orbital-command" tid))
+    (check-true (and third-exp
+                     (eq? (bo-trigger-kind (bo-step-trigger third-exp)) 'supply)
+                     (<= (bo-trigger-threshold (bo-step-trigger third-exp)) 48))
+                (format "w56-t4 (~a): includes timely 3rd CC step (<= 48 supply)" tid)))
+
+  ;; 10b. Protoss v2 macro openings: Gate before Assimilator, Natural Nexus at <= 20 supply,
+  ;;      Probe Chrono enabled, and timely 3rd Nexus (<= 38 supply) in PvZ & PvT.
+  (for ([pid (in-list '(PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON PvT-19-NEXUS-BLINK-COLOSSUS PvP-2GATE-EXPAND-BLINK-IMMORTAL))])
+    (define pb (lookup-playbook-by-id pid))
+    (define steps (bo-playbook-steps pb))
+    (define gw1 (findf (lambda (s) (eq? (bo-step-target-sym s) 'gateway)) steps))
+    (define gas1 (findf (lambda (s) (eq? (bo-step-target-sym s) 'assimilator)) steps))
+    (define expands (filter (lambda (s) (eq? (bo-step-kind s) 'expand)) steps))
+    (define nat-exp (and (pair? expands) (first expands)))
+    (check-true (and gw1 gas1 (< (bo-step-index gw1) (bo-step-index gas1)))
+                (format "w56-p1 (~a): places gateway #1 before assimilator #1" pid))
+    (check-true (and nat-exp
+                     (eq? (bo-trigger-kind (bo-step-trigger nat-exp)) 'supply)
+                     (<= (bo-trigger-threshold (bo-step-trigger nat-exp)) 20))
+                (format "w56-p2 (~a): Natural Nexus triggers at <= 20 supply" pid))
+    (check-true (not (not (memq 'probe (bo-energy-hints-chrono-targets (bo-playbook-energy-hints pb)))))
+                (format "w56-p3 (~a): includes probe in #:chrono-targets for zero-gap early Probes" pid))
+    (when (memq pid '(PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON PvT-19-NEXUS-BLINK-COLOSSUS))
+      (define third-exp (and (>= (length expands) 2) (second expands)))
+      (check-true (and third-exp
+                       (eq? (bo-trigger-kind (bo-step-trigger third-exp)) 'supply)
+                       (<= (bo-trigger-threshold (bo-step-trigger third-exp)) 38))
+                  (format "w56-p4 (~a): places 3rd Nexus cleanly at <= 38 supply" pid))))
+
+  ;; 10c. Zerg v2 macro openings: 3rd Hatchery at 28..32 supply strictly before Roach Warren;
+  ;;      ZvP/ZvT delay safety Roach Warren to >= 38 supply; ZvZ preserves early Baneling Nest safety.
+  (for ([zid (in-list '(ZvP-16-HATCH-ROACH-HYDRA ZvT-16-HATCH-MACRO ZvZ-16-HATCH-BANE-ROACH))])
+    (define pb (lookup-playbook-by-id zid))
+    (define steps (bo-playbook-steps pb))
+    (define expands (filter (lambda (s) (eq? (bo-step-kind s) 'expand)) steps))
+    (define third-exp (and (>= (length expands) 2) (second expands)))
+    (define rw-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'roach-warren)) steps))
+    (check-true (and third-exp
+                     (eq? (bo-trigger-kind (bo-step-trigger third-exp)) 'supply)
+                     (<= 28 (bo-trigger-threshold (bo-step-trigger third-exp)) 32))
+                (format "w56-z1 (~a): takes 3rd Hatchery at 28..32 supply (2:42..2:50)" zid))
+    (check-true (and third-exp rw-step (< (bo-step-index third-exp) (bo-step-index rw-step)))
+                (format "w56-z2 (~a): takes 3rd Hatchery strictly before safety Roach Warren" zid))
+    (when (memq zid '(ZvP-16-HATCH-ROACH-HYDRA ZvT-16-HATCH-MACRO))
+      (check-true (and rw-step
+                       (eq? (bo-trigger-kind (bo-step-trigger rw-step)) 'supply)
+                       (>= (bo-trigger-threshold (bo-step-trigger rw-step)) 38))
+                  (format "w56-z3 (~a): delays safety Roach Warren to >= 38 supply (3:25..3:35)" zid))))
+  (let* ([zvz (lookup-playbook-by-id 'ZvZ-16-HATCH-BANE-ROACH)]
+         [bn-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'baneling-nest)) (bo-playbook-steps zvz))]
+         [rw-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'roach-warren)) (bo-playbook-steps zvz))])
+    (check-true (and bn-step rw-step (< (bo-step-index bn-step) (bo-step-index rw-step)))
+                "w56-z4: ZvZ keeps early Baneling Nest safety before Roach Warren")))
+
+;; =============================================================================
 ;; Summary & Exit Gate
 ;; =============================================================================
 

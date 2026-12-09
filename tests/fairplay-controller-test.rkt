@@ -7591,7 +7591,380 @@
           (set! q1-walking? #t))))
     (check-equal? inj-cmds-w55 1
                   (format "W55-P1-5A: Distant 20t assist Queen en-route across 128f walk must emit exactly 1 inject (251) with 0 dup jitter (got ~a)"
-                          inj-cmds-w55)))))
+                          inj-cmds-w55)))
+
+  (test-case "W56-P1-4 (a): Forward Phasing Warp Prism & outer Pylon (>22t) trigger >=16f camera jump + 4f fixation and warp forward (0 FP-7/FP-8 violations)"
+    (define w56-grids
+      (hash 'width 200 'height 200
+            'pathing-ref (lambda (_x _y) 1)
+            'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 0)
+            'visibility-ref (lambda (_x _y) 2)))
+    (define w56-mps
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 95000 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define w56-probes
+      (for/list ([i (in-range 16)])
+        (hash 'id (+ 95100 i) 'type 'probe 'x (+ 28.0 (* 0.25 i)) 'y 31.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20
+              'order-ability-id 3666 'order-target-id (+ 95000 (modulo i 8)))))
+    (define w56-fwd-stalkers
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 95200 i) 'type 'stalker 'x (+ 104.0 (* 0.8 i)) 'y 105.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+    (define (w56-warp-aid? aid)
+      (and (memv aid '(1413 1414 1416 1417 1418 1419)) #t))
+    (define (mk-w56-base-bldgs extra-bldgs [wg-cd 0.0])
+      (append
+       (list (hash 'id 95301 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0 'energy 20.0)
+             (hash 'id 95302 'type 'nexus 'x 60.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0 'energy 20.0)
+             (hash 'id 95303 'type 'pylon 'x 40.0 'y 36.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+             (hash 'id 95304 'type 'cybernetics-core 'x 37.0 'y 38.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
+             (hash 'id 95311 'type 'warp-gate 'x 42.0 'y 38.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)
+             (hash 'id 95312 'type 'warp-gate 'x 44.0 'y 36.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)
+             (hash 'id 95313 'type 'warp-gate 'x 42.0 'y 34.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)
+             (hash 'id 95314 'type 'warp-gate 'x 40.0 'y 32.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd))
+       extra-bldgs))
+
+    ;; (1) Live safe Phasing Warp Prism at (98, 102) off-screen while Main Pylon (40, 36) is ON-SCREEN:
+    ;;     Must bid >=16f-dwell 'warp-in-forward camera jump to Prism, wait 4f fixation, then warp at Prism!
+    (define rt-prism (make-live-bot-runtime #:race 'Protoss))
+    (define prism-unit
+      (hash 'id 95401 'type 'warp-prism-phasing 'x 98.0 'y 102.0 'hp 80 'max-hp 80 'shield 100 'max-shield 100 'is-flying #t 'radius 3.75))
+    (define prism-ps
+      (list (hash 'tag 95303 'id 95303 'type 'pylon 'x 40.0 'y 36.0 'radius 6.5)
+            (hash 'tag 95401 'id 95401 'type 'warp-prism-phasing 'x 98.0 'y 102.0 'radius 3.75)))
+    ;; Warmup at f=5960 then place camera in Main (32, 32) as after a routine Main macro glance
+    (void (step-live-bot-runtime!
+           rt-prism
+           (hash 'frame 5960 'race 'Protoss 'enemy-race 'Terran
+                 'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+                 'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+                 'researched-upgrades '(warp-gate-research)
+                 'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'mineral-patches w56-mps
+                 'power-sources prism-ps
+                 'ally-buildings (mk-w56-base-bldgs '() 10.0)
+                 'ally-units (append w56-probes w56-fwd-stalkers (list prism-unit))
+                 'enemy-units '())))
+    (reset-human-attention-controller! (rt-attention-controller rt-prism) #:initial-cam-x 32.0 #:initial-cam-y 32.0)
+    (define prism-pairs '())
+    (define prism-jump-f #f)
+    (define prism-jump-dwell #f)
+    (define prism-jump-reg #f)
+    (define prism-warp-during-fix 0)
+    (define prism-warp-cmds '())
+    (for ([f (in-list '(6000 6001 6002 6003 6004 6005 6006 6008 6012 6016))])
+      (define obs-p
+        (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+              'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+              'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+              'researched-upgrades '(warp-gate-research)
+              'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+              'mineral-patches w56-mps
+              'power-sources prism-ps
+              'ally-buildings (mk-w56-base-bldgs '() (if (pair? prism-warp-cmds) 20.0 0.0))
+              'ally-units (append w56-probes w56-fwd-stalkers (list prism-unit))
+              'enemy-units '()))
+      (define r (step-live-bot-runtime! rt-prism obs-p))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (define fb (fairplay-step-result-feedback fp-r))
+      (set! prism-pairs (cons (cons f fp-r) prism-pairs))
+      (define cm (fairplay-step-result-wire-camera-action fp-r))
+      (when (and (not prism-jump-f)
+                 (fairplay-camera-move? cm)
+                 (<= (fairplay-dist2d (fairplay-camera-move-cam-x cm) (fairplay-camera-move-cam-y cm) 98.0 102.0) 4.0))
+        (set! prism-jump-f f)
+        (set! prism-jump-dwell (attention-feedback-dwell-remaining-loops fb))
+        (set! prism-jump-reg (attention-feedback-focused-region-id fb)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))]
+            #:when (w56-warp-aid? (fairplay-unit-cmd-ability-id c)))
+        (when (and prism-jump-f (< (- f prism-jump-f) 4))
+          (set! prism-warp-during-fix (add1 prism-warp-during-fix)))
+        (set! prism-warp-cmds (cons (list f (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c)) prism-warp-cmds))))
+    (check-true (integer? prism-jump-f)
+                "W56-P1-4: Camera must jump to off-screen safe Phasing Warp Prism at (98, 102)")
+    (check-equal? prism-jump-reg 'warp-in-forward
+                  "W56-P1-4: Forward Warp Prism camera glance must bid 'warp-in-forward")
+    (check-true (and (integer? prism-jump-dwell) (>= prism-jump-dwell 16))
+                (format "W56-P1-4: Forward warp-in camera jump must enforce >=16f dwell (got ~a)" prism-jump-dwell))
+    (check-equal? prism-warp-during-fix 0
+                  "W56-P1-4: Zero warp-in commands allowed during 4f post-jump fixation window")
+    (check-true (>= (length prism-warp-cmds) 2)
+                (format "W56-P1-4: Expected >=2 batched Warp-Ins after 4f fixation at Prism (got ~a)" (length prism-warp-cmds)))
+    (for ([wc (in-list prism-warp-cmds)])
+      (check-true (>= (- (first wc) prism-jump-f) 4)
+                  "W56-P1-4: Warp-In must fire only after >=4f fixation")
+      (check-true (<= (fairplay-dist2d (second wc) (third wc) 98.0 102.0) 4.5)
+                  (format "W56-P1-4: Warp-In target (~a, ~a) must land inside Phasing Warp Prism (98, 102) field, not Main"
+                          (second wc) (third wc)))
+      (check-true (> (fairplay-dist2d (second wc) (third wc) 32.0 32.0) 22.0)
+                  "W56-P1-4: Forward Prism Warp-In must be >22t from Main TH"))
+    (define aud-prism
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse prism-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       6020 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (define m-prism (hash-ref aud-prism 'metrics))
+    (check-equal? (hash-ref m-prism 'short_dwell_violations) 0 "W56-P1-4 Prism: 0 FP-7 short dwell violations")
+    (check-equal? (hash-ref m-prism 'fixation_lock_violations) 0 "W56-P1-4 Prism: 0 fixation lock violations")
+    (check-equal? (hash-ref m-prism 'offscreen_viewport_violations) 0 "W56-P1-4 Prism: 0 FP-8 off-screen violations")
+    (check-equal? (hash-ref m-prism 'drill_stack_violations) 0 "W56-P1-4 Prism: 0 FP-4 drill stack violations")
+
+    ;; (2) No Prism -- Safe forward outer Pylon at (92, 60) (>22t from Main) vs on-screen Main Pylon (40, 36):
+    ;;     Must jump cleanly to forward outer Pylon (>=16f dwell), wait 4f fixation, and warp there instead of Main!
+    (define rt-fwdp (make-live-bot-runtime #:race 'Protoss))
+    (define fwd-pylon-b (hash 'id 95390 'type 'pylon 'x 92.0 'y 60.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define fwdp-ps
+      (list (hash 'tag 95303 'id 95303 'type 'pylon 'x 40.0 'y 36.0 'radius 6.5)
+            (hash 'tag 95390 'id 95390 'type 'pylon 'x 92.0 'y 60.0 'radius 6.5)))
+    (void (step-live-bot-runtime!
+           rt-fwdp
+           (hash 'frame 6460 'race 'Protoss 'enemy-race 'Terran
+                 'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+                 'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+                 'researched-upgrades '(warp-gate-research)
+                 'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'mineral-patches w56-mps
+                 'power-sources fwdp-ps
+                 'ally-buildings (mk-w56-base-bldgs (list fwd-pylon-b) 10.0)
+                 'ally-units (append w56-probes w56-fwd-stalkers)
+                 'enemy-units '())))
+    (reset-human-attention-controller! (rt-attention-controller rt-fwdp) #:initial-cam-x 32.0 #:initial-cam-y 32.0)
+    (define fwdp-pairs '())
+    (define fwdp-jump-f #f)
+    (define fwdp-jump-dwell #f)
+    (define fwdp-warp-cmds '())
+    (for ([f (in-list '(6500 6501 6502 6503 6504 6505 6506 6508 6512))])
+      (define obs-fp
+        (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+              'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+              'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+              'researched-upgrades '(warp-gate-research)
+              'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+              'mineral-patches w56-mps
+              'power-sources fwdp-ps
+              'ally-buildings (mk-w56-base-bldgs (list fwd-pylon-b) (if (pair? fwdp-warp-cmds) 20.0 0.0))
+              'ally-units (append w56-probes w56-fwd-stalkers)
+              'enemy-units '()))
+      (define r (step-live-bot-runtime! rt-fwdp obs-fp))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (define fb (fairplay-step-result-feedback fp-r))
+      (set! fwdp-pairs (cons (cons f fp-r) fwdp-pairs))
+      (define cm (fairplay-step-result-wire-camera-action fp-r))
+      (when (and (not fwdp-jump-f)
+                 (fairplay-camera-move? cm)
+                 (<= (fairplay-dist2d (fairplay-camera-move-cam-x cm) (fairplay-camera-move-cam-y cm) 92.0 60.0) 4.0))
+        (set! fwdp-jump-f f)
+        (set! fwdp-jump-dwell (attention-feedback-dwell-remaining-loops fb)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))]
+            #:when (w56-warp-aid? (fairplay-unit-cmd-ability-id c)))
+        (set! fwdp-warp-cmds (cons (list f (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c)) fwdp-warp-cmds))))
+    (check-true (integer? fwdp-jump-f)
+                "W56-P1-4: Camera must jump to off-screen forward outer Pylon at (92, 60)")
+    (check-true (and (integer? fwdp-jump-dwell) (>= fwdp-jump-dwell 16))
+                (format "W56-P1-4: Forward Pylon camera jump must enforce >=16f dwell (got ~a)" fwdp-jump-dwell))
+    (check-true (>= (length fwdp-warp-cmds) 2)
+                (format "W56-P1-4: Expected >=2 Warp-Ins at forward outer Pylon (got ~a)" (length fwdp-warp-cmds)))
+    (for ([wc (in-list fwdp-warp-cmds)])
+      (check-true (>= (- (first wc) fwdp-jump-f) 4)
+                  "W56-P1-4: Forward Pylon Warp-In must wait >=4f fixation")
+      (check-true (<= (fairplay-dist2d (second wc) (third wc) 92.0 60.0) 6.5)
+                  (format "W56-P1-4: Warp-In (~a, ~a) must land at forward outer Pylon (92, 60), not Main"
+                          (second wc) (third wc))))
+    (define aud-fwdp
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse fwdp-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       6516 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (define m-fwdp (hash-ref aud-fwdp 'metrics))
+    (check-equal? (hash-ref m-fwdp 'short_dwell_violations) 0 "W56-P1-4 FwdPylon: 0 FP-7 short dwell violations")
+    (check-equal? (hash-ref m-fwdp 'fixation_lock_violations) 0 "W56-P1-4 FwdPylon: 0 fixation lock violations")
+    (check-equal? (hash-ref m-fwdp 'offscreen_viewport_violations) 0 "W56-P1-4 FwdPylon: 0 FP-8 off-screen violations")
+
+    ;; (3a) Unsafe AA-trapped Phasing Prism at (102, 102) with enemy Missile Turret (108, 102):
+    ;;      Even while camera inspects/rescues the Prism on-screen, ZERO Warp-Ins may land under enemy AA!
+    (define rt-aa (make-live-bot-runtime #:race 'Protoss))
+    (define aa-prism (hash 'id 95411 'type 'warp-prism-phasing 'x 102.0 'y 102.0 'hp 80 'max-hp 80 'shield 100 'max-shield 100 'is-flying #t 'radius 3.75))
+    (define safe-fwd-pylon (hash 'id 95395 'type 'pylon 'x 76.0 'y 60.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define enemy-aa-turret
+      (list (hash 'id 95801 'type 'missile-turret 'x 108.0 'y 102.0 'hp 250 'max-hp 250 'build-progress 1.0)))
+    (define aa-ps
+      (list (hash 'tag 95303 'id 95303 'type 'pylon 'x 40.0 'y 36.0 'radius 6.5)
+            (hash 'tag 95395 'id 95395 'type 'pylon 'x 76.0 'y 60.0 'radius 6.5)
+            (hash 'tag 95411 'id 95411 'type 'warp-prism-phasing 'x 102.0 'y 102.0 'radius 3.75)))
+    (void (step-live-bot-runtime!
+           rt-aa
+           (hash 'frame 6960 'race 'Protoss 'enemy-race 'Terran
+                 'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+                 'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+                 'researched-upgrades '(warp-gate-research)
+                 'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'mineral-patches w56-mps
+                 'power-sources aa-ps
+                 'ally-buildings (mk-w56-base-bldgs (list safe-fwd-pylon) 10.0)
+                 'ally-units (append w56-probes
+                                     (list (hash 'id 95290 'type 'stalker 'x 74.0 'y 62.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 95291 'type 'stalker 'x 75.0 'y 62.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           aa-prism))
+                 'enemy-buildings enemy-aa-turret
+                 'enemy-units '())))
+    (reset-human-attention-controller! (rt-attention-controller rt-aa) #:initial-cam-x 102.0 #:initial-cam-y 102.0)
+    (define aa-prism-warps 0)
+    (for ([f (in-list '(7000 7004 7008))])
+      (define r
+        (step-live-bot-runtime!
+         rt-aa
+         (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+               'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+               'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+               'researched-upgrades '(warp-gate-research)
+               'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'mineral-patches w56-mps
+               'power-sources aa-ps
+               'ally-buildings (mk-w56-base-bldgs (list safe-fwd-pylon) 0.0)
+               'ally-units (append w56-probes
+                                   (list (hash 'id 95290 'type 'stalker 'x 74.0 'y 62.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                         (hash 'id 95291 'type 'stalker 'x 75.0 'y 62.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                         aa-prism))
+               'enemy-buildings enemy-aa-turret
+               'enemy-units '())))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))]
+            #:when (w56-warp-aid? (fairplay-unit-cmd-ability-id c)))
+        (when (<= (fairplay-dist2d (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c) 102.0 102.0) 10.0)
+          (set! aa-prism-warps (add1 aa-prism-warps)))))
+    (check-equal? aa-prism-warps 0
+                  "W56-P1-4: Must emit ZERO Warp-Ins on AA-trapped Prism (102, 102) even while on-screen")
+
+    ;; (3b) Forward Pylon at (102, 102) camped by enemy Sieged Tank (108, 102) + Zealots (103, 102)
+    ;;      is skipped in favor of safe forward outer Pylon at (76, 60)!
+    (define rt-tank (make-live-bot-runtime #:race 'Protoss))
+    (define camped-pylon (hash 'id 95396 'type 'pylon 'x 102.0 'y 102.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define camp-enemies
+      (list (hash 'id 95805 'type 'siege-tank-sieged 'x 108.0 'y 102.0 'hp 175 'max-hp 175 'sieged #t)
+            (hash 'id 95806 'type 'zealot 'x 103.0 'y 102.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)))
+    (define tank-ps
+      (list (hash 'tag 95303 'id 95303 'type 'pylon 'x 40.0 'y 36.0 'radius 6.5)
+            (hash 'tag 95395 'id 95395 'type 'pylon 'x 76.0 'y 60.0 'radius 6.5)
+            (hash 'tag 95396 'id 95396 'type 'pylon 'x 102.0 'y 102.0 'radius 6.5)))
+    (void (step-live-bot-runtime!
+           rt-tank
+           (hash 'frame 7460 'race 'Protoss 'enemy-race 'Terran
+                 'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+                 'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+                 'researched-upgrades '(warp-gate-research)
+                 'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'mineral-patches w56-mps
+                 'power-sources tank-ps
+                 'ally-buildings (mk-w56-base-bldgs (list safe-fwd-pylon camped-pylon) 10.0)
+                 'ally-units (append w56-probes
+                                     (list (hash 'id 95292 'type 'stalker 'x 74.0 'y 62.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 95293 'type 'stalker 'x 75.0 'y 62.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+                 'enemy-units camp-enemies)))
+    (reset-human-attention-controller! (rt-attention-controller rt-tank) #:initial-cam-x 32.0 #:initial-cam-y 32.0)
+    (define tank-warp-cmds '())
+    (for ([f (in-list '(7500 7504 7508))])
+      (define r
+        (step-live-bot-runtime!
+         rt-tank
+         (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+               'map-grids w56-grids 'map-width 200.0 'map-height 200.0
+               'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+               'researched-upgrades '(warp-gate-research)
+               'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'mineral-patches w56-mps
+               'power-sources tank-ps
+               'ally-buildings (mk-w56-base-bldgs (list safe-fwd-pylon camped-pylon) (if (pair? tank-warp-cmds) 20.0 0.0))
+               'ally-units (append w56-probes
+                                   (list (hash 'id 95292 'type 'stalker 'x 74.0 'y 62.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                         (hash 'id 95293 'type 'stalker 'x 75.0 'y 62.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+               'enemy-units camp-enemies)))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))]
+            #:when (w56-warp-aid? (fairplay-unit-cmd-ability-id c)))
+        (set! tank-warp-cmds (cons (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c)) tank-warp-cmds))))
+    (check-true (>= (length tank-warp-cmds) 2)
+                "W56-P1-4: Must warp cleanly at safe forward Pylon (76, 60) when closer Pylon is Tank/melee-camped")
+    (for ([pt (in-list tank-warp-cmds)])
+      (check-true (<= (fairplay-dist2d (car pt) (cdr pt) 76.0 60.0) 6.5)
+                  (format "W56-P1-4: Warp-In (~a, ~a) must skip Tank/melee-camped Pylon (102, 102) and land at safe forward Pylon (76, 60)"
+                          (car pt) (cdr pt)))))
+
+  (test-case "W56-P1-4 (b): Acute Main breach (<=14t) reinforces Main Pylon immediately instead of distant forward Prism"
+    (define w56b-grids
+      (hash 'width 200 'height 200
+            'pathing-ref (lambda (_x _y) 1)
+            'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 0)
+            'visibility-ref (lambda (_x _y) 2)))
+    (define w56b-mps
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 95500 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define w56b-probes
+      (for/list ([i (in-range 16)])
+        (hash 'id (+ 95600 i) 'type 'probe 'x (+ 28.0 (* 0.25 i)) 'y 31.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20
+              'order-ability-id 3666 'order-target-id (+ 95500 (modulo i 8)))))
+    (define w56b-fwd-stalkers
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 95700 i) 'type 'stalker 'x (+ 104.0 (* 0.8 i)) 'y 105.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+    (define w56b-prism
+      (hash 'id 95750 'type 'warp-prism-phasing 'x 98.0 'y 102.0 'hp 80 'max-hp 80 'shield 100 'max-shield 100 'is-flying #t 'radius 3.75))
+    (define w56b-breach-enemies
+      (list (hash 'id 95901 'type 'zealot 'x 22.0 'y 30.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)
+            (hash 'id 95902 'type 'zealot 'x 22.5 'y 31.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)
+            (hash 'id 95903 'type 'zealot 'x 23.0 'y 29.5 'hp 100 'max-hp 100 'shield 50 'max-shield 50)))
+    (define (mk-w56b-bldgs wg-cd)
+      (list (hash 'id 95811 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0 'energy 20.0)
+            (hash 'id 95812 'type 'nexus 'x 60.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0 'energy 20.0)
+            (hash 'id 95813 'type 'pylon 'x 40.0 'y 36.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 95814 'type 'cybernetics-core 'x 37.0 'y 38.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
+            (hash 'id 95821 'type 'warp-gate 'x 42.0 'y 38.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)
+            (hash 'id 95822 'type 'warp-gate 'x 44.0 'y 36.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)
+            (hash 'id 95823 'type 'warp-gate 'x 42.0 'y 34.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)
+            (hash 'id 95824 'type 'warp-gate 'x 40.0 'y 32.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0 'powered? #t 'cooldown wg-cd)))
+    (define w56b-ps
+      (list (hash 'tag 95813 'id 95813 'type 'pylon 'x 40.0 'y 36.0 'radius 6.5)
+            (hash 'tag 95750 'id 95750 'type 'warp-prism-phasing 'x 98.0 'y 102.0 'radius 3.75)))
+    (define rt-breach (make-live-bot-runtime #:race 'Protoss))
+    (void (step-live-bot-runtime!
+           rt-breach
+           (hash 'frame 5960 'race 'Protoss 'enemy-race 'Protoss
+                 'map-grids w56b-grids 'map-width 200.0 'map-height 200.0
+                 'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+                 'researched-upgrades '(warp-gate-research)
+                 'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'mineral-patches w56b-mps
+                 'power-sources w56b-ps
+                 'ally-buildings (mk-w56b-bldgs 10.0)
+                 'ally-units (append w56b-probes w56b-fwd-stalkers (list w56b-prism))
+                 'enemy-units '())))
+    (reset-human-attention-controller! (rt-attention-controller rt-breach) #:initial-cam-x 32.0 #:initial-cam-y 32.0)
+    (define r-b0
+      (step-live-bot-runtime!
+       rt-breach
+       (hash 'frame 6000 'race 'Protoss 'enemy-race 'Protoss
+             'map-grids w56b-grids 'map-width 200.0 'map-height 200.0
+             'minerals 900 'gas 400 'supply-used 60 'supply-cap 110
+             'researched-upgrades '(warp-gate-research)
+             'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+             'mineral-patches w56b-mps
+             'power-sources w56b-ps
+             'ally-buildings (mk-w56b-bldgs 0.0)
+             'ally-units (append w56b-probes w56b-fwd-stalkers (list w56b-prism))
+             'enemy-units w56b-breach-enemies)))
+    (define fp-b0 (hash-ref r-b0 'fairplay-step-result))
+    (define b0-warps
+      (filter (lambda (c) (memv (fairplay-unit-cmd-ability-id c) '(1413 1414 1416 1417 1418 1419)))
+              (fairplay-step-result-wire-unit-commands fp-b0)))
+    (check-true (>= (length b0-warps) 2)
+                (format "W56-P1-4 (b): Acute Main breach (<=14t) must reinforce Main immediately on tick 1 (got ~a warps)" (length b0-warps)))
+    (for ([c (in-list b0-warps)])
+      (check-true (<= (fairplay-dist2d (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c) 32.0 32.0) 22.0)
+                  (format "W56-P1-4 (b): Acute Main breach warp (~a, ~a) must reinforce Main (<=22t), not distant Prism"
+                          (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c))))
+    (define aud-b0
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (list (cons 6000 fp-b0)) #:initial-cam-xy '(32.0 . 32.0))
+       6004 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-b0 'metrics) 'short_dwell_violations) 0
+                  "W56-P1-4 (b): 0 FP-7 short dwell violations")
+    (check-equal? (hash-ref (hash-ref aud-b0 'metrics) 'offscreen_viewport_violations) 0
+                  "W56-P1-4 (b): 0 FP-8 off-screen violations"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

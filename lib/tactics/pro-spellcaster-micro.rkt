@@ -3069,15 +3069,17 @@
 
 (: ravager-try-bile-point!
    (->* (spell-claims Integer Float Float Float Float Float Boolean Integer Symbol)
-        (#:allies (Listof Any) #:ignore-expendable-lings? Boolean)
+        (#:allies (Listof Any) #:ignore-expendable-lings? Boolean #:max-volley Integer)
         (Option spell-directive)))
 (define (ravager-try-bile-point! claims r-tag rx ry bx by cluster-hp force-field? current-frame pattern
                                #:allies [allies (current-bile-allies)]
-                               #:ignore-expendable-lings? [ignore-lings? #f])
+                               #:ignore-expendable-lings? [ignore-lings? #f]
+                               #:max-volley [max-volley 3])
+  (define eff-cap (max 1 max-volley))
   (define max-biles : Integer
     (if force-field?
         1
-        (min 3 (max 1 (safe-ceil-div (max 60.0 cluster-hp) 60.0)))))
+        (min eff-cap (max 1 (safe-ceil-div (max 60.0 cluster-hp) 60.0)))))
   (define existing-near (count-active-bile-claims-near claims bx by current-frame))
   (cond
     [(or (>= existing-near max-biles)
@@ -3092,7 +3094,9 @@
              (cons 0.0 d-off)
              (cons 0.0 (- d-off))
              (cons (* 0.707 d-off) (* 0.707 d-off))
-             (cons (* -0.707 d-off) (* 0.707 d-off))))
+             (cons (* -0.707 d-off) (* 0.707 d-off))
+             (cons (* 0.707 d-off) (* -0.707 d-off))
+             (cons (* -0.707 d-off) (* -0.707 d-off))))
      (define bile-rng (sc2-spell-cast-range 'corrosive-bile 9.0))
      (define bile-claim-r (sc2-spell-claim-radius 'corrosive-bile CORROSIVE-BILE-CLAIM-RADIUS))
      (define bile-ttl (sc2-spell-claim-ttl 'corrosive-bile CORROSIVE-BILE-CLAIM-TTL))
@@ -3114,7 +3118,7 @@
 
 (: infestor-neural-weight (-> Symbol Float))
 (define (infestor-neural-weight sym)
-  ;; Strictly requires not 'frenzied (rejects Ultralisk) and not 'heroic/'structure
+  ;; Strictly requires not 'frenzied (rejects Ultralisk) and not 'heroic/'structure (rejects Mothership)
   (if (not (spell-valid-for-target-attrs? 'neural-parasite sym))
       0.0
       (case sym
@@ -3126,7 +3130,11 @@
         [(siege-tank-sieged siege-tank) 108.0]
         [(archon) 105.0]
         [(immortal) 102.0]
+        [(brood-lord broodlord) 100.0]
+        [(lurker-burrowed lurker-mp-burrowed lurker lurker-mp) 98.0]
         [(liberator-ag liberator) 96.0]
+        [(void-ray) 92.0]
+        [(disruptor) 90.0]
         [(high-templar ghost viper) 88.0]
         [else 0.0])))
 
@@ -3308,7 +3316,12 @@
       fallback-flag
       (or fallback-flag
           (for/or : Boolean ([up (in-list upgrades)])
-            (eq? (safe-sym up 'unknown) target-sym)))))
+            (or (eq? (safe-sym up 'unknown) target-sym)
+                (and (eq? target-sym 'neural-parasite)
+                     (or (eqv? up 101) ; sc2-constant: NeuralParasite upgrade ID 101
+                         (eqv? up 1455) ; sc2-constant: ResearchNeuralParasite ability ID 1455
+                         (eq? (safe-sym up 'unknown) 'research-neural-parasite)
+                         (eq? (safe-sym up 'unknown) 'neural))))))))
 
 (: lurker-seismic-spines-researched? (-> (Listof Any) Boolean))
 (define (lurker-seismic-spines-researched? upgrades)
@@ -3624,9 +3637,10 @@
                        ;; Priority 2b: Enemy Siege / Static Defense targets
                        ;; Preserves raw siege mode (`uh-mode-sym`), skips already-saturated
                        ;; targets (`>= max-biles`, so Ravager #4+ cleanly kills Tank #2 instead
-                       ;; of falling through to moving bio!), focus-fires in-progress 3-Bile
-                       ;; (`180` dmg) instant kills, and ignores expendable Zerglings next to
-                       ;; high-value stationary siege units.
+                       ;; of falling through to moving bio!), focus-fires in-progress kills,
+                       ;; allows up to 5-Bile volleys on high-HP static structures (PF/Bunker/
+                       ;; Cannon/Battery/Pylon) & 4-Bile volleys on 200 HP Lurkers, and ignores
+                       ;; expendable Zerglings next to high-value stationary siege units.
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
                                       ux uy bile-rng all-enemies
@@ -3640,7 +3654,12 @@
                                                          (protoss-pylon-powers-defense-or-artosis? ex0 ey0 (uh-tag e) all-enemies)
                                                          (< (count-units-within ground-enemies ux uy bile-rng sc2-enemy-unit-targetable?) 2))]
                                                     [hv-siege? (and (memq msym '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed)) #t)]
-                                                    [max-b (min 3 (max 1 (safe-ceil-div (max 60.0 (uh-total-hp e)) 60.0)))]
+                                                    [static-cap : Integer
+                                                     (cond
+                                                       [(memq msym '(planetary-fortress bunker photon-cannon shield-battery pylon)) 5] ; physics: 300..1500 EHP static structures take up to 5-Bile volley
+                                                       [(memq msym '(lurker-burrowed lurker-mp-burrowed)) 4] ; physics: 200 HP Lurker takes 4 Biles (240 dmg)
+                                                       [else 3])] ; physics: 175 HP Tank / 180 HP Lib takes 3 Biles (180 dmg)
+                                                    [max-b (min static-cap (max 1 (safe-ceil-div (max 60.0 (uh-total-hp e)) 60.0)))]
                                                     [cur-b (count-active-bile-claims-near claims ex0 ey0 current-frame)])
                                                (and pylon-ok?
                                                     (< cur-b max-b)
@@ -3661,7 +3680,7 @@
                                              (if (protoss-pylon-powers-defense-or-artosis? (uh-x e) (uh-y e) (uh-tag e) all-enemies)
                                                  112.0
                                                  85.0)]
-                                            [(bunker photon-cannon shield-battery) 100.0]
+                                            [(bunker photon-cannon shield-battery planetary-fortress) 104.0]
                                             [else 85.0]))
                                         (define cur-b (count-active-bile-claims-near claims (uh-x e) (uh-y e) current-frame))
                                         (define finish-bonus (if (> cur-b 0) 18.0 0.0))
@@ -3671,30 +3690,64 @@
                                      [ty (uh-y tgt)]
                                      [msym (uh-mode-sym tgt)]
                                      [hv-siege? (and (memq msym '(siege-tank-sieged liberator-ag lurker-burrowed lurker-mp-burrowed)) #t)]
+                                     [static-cap : Integer
+                                      (cond
+                                        [(memq msym '(planetary-fortress bunker photon-cannon shield-battery pylon)) 5]
+                                        [(memq msym '(lurker-burrowed lurker-mp-burrowed)) 4]
+                                        [else 3])]
                                      [ign-lings? (or hv-siege?
                                                      (>= (count-units-within all-enemies tx ty 1.6 bile-high-value-enemy?) 2))])
                                 (ravager-try-bile-point! claims tag ux uy tx ty (uh-total-hp tgt) #f
                                                          current-frame 'ravager-siege-static-bile
-                                                         #:ignore-expendable-lings? ign-lings?))))
+                                                         #:ignore-expendable-lings? ign-lings?
+                                                         #:max-volley static-cap))))
                        ;; Priority 3: Velocity-led clumps (>= 2 within 1.5 tiles, ground or air!)
-                       (let-values ([(ok? bx by _s)
-                                     (best-enemy-cluster
-                                      ux uy bile-rng enemy-units 1.5 1.1
-                                      (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
-                                        (define hv-cnt (count-high-value-enemies-in cl))
-                                        (if (and (>= (length cl) 2)
-                                                 (corrosive-bile-target-safe? cx cy all-allies
-                                                                              #:ignore-expendable-lings? (>= hv-cnt 2)))
-                                            (+ (* 30.0 (->float (length cl)))
-                                               (* 10.0 (->float hv-cnt))
-                                               (* 0.1 (sum-units-fl cl uh-total-hp)))
-                                            0.0)))])
-                         (and ok?
-                              (let ([hp-sum (sum-hp-within enemy-units bx by 1.6)]
-                                    [ign-lings? (>= (count-units-within enemy-units bx by 2.6 bile-high-value-enemy?) 2)])
-                                (ravager-try-bile-point! claims tag ux uy bx by hp-sum #f current-frame
-                                                         'ravager-clump-bile
-                                                         #:ignore-expendable-lings? ign-lings?))))
+                       ;; Captures real cluster HP/size directly (fixing un-led sum-hp=0 on moving packs)
+                       ;; and skips already-saturated clusters so >=4 ready Ravagers split volleys cleanly.
+                       (let ([best-cl-hp : Float 0.0]
+                             [best-cl-hv : Integer 0]
+                             [best-cl-cnt : Integer 0]
+                             [best-cl-sc : Float 0.0])
+                         (let-values ([(ok? bx by _s)
+                                       (best-enemy-cluster
+                                        ux uy bile-rng enemy-units 1.5 1.1 ; physics: <=1.1t velocity lead hits moving ranged clumps inside 9.0t
+                                        (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
+                                          (define cl-cnt (length cl))
+                                          (define hv-cnt (count-high-value-enemies-in cl))
+                                          (define ranged-cnt
+                                            (for/sum : Integer ([e (in-list cl)])
+                                              (if (memq (uh-type e)
+                                                        '(marine marauder stalker blink-stalker roach hydralisk
+                                                          immortal ravager adept ghost high-templar cyclone))
+                                                  1 0)))
+                                          (define cl-hp (sum-units-fl cl uh-total-hp))
+                                          (define cl-volley : Integer (if (>= cl-cnt 3) 5 3)) ; pro-data: >=3-unit clump supports up to 5 staggered Biles
+                                          (define cl-max-b (min cl-volley (max 1 (safe-ceil-div (max 60.0 cl-hp) 60.0))))
+                                          (define sc
+                                            (if (and (>= cl-cnt 2)
+                                                     (< (count-active-bile-claims-near claims cx cy current-frame) cl-max-b)
+                                                     (corrosive-bile-target-safe? cx cy all-allies
+                                                                                  #:ignore-expendable-lings? (>= hv-cnt 2)))
+                                                (+ (* 30.0 (->float cl-cnt))
+                                                   (* 10.0 (->float hv-cnt))
+                                                   (* 8.0 (->float ranged-cnt))
+                                                   (* 0.1 cl-hp))
+                                                0.0))
+                                          (when (> sc best-cl-sc)
+                                            (set! best-cl-sc sc)
+                                            (set! best-cl-hp cl-hp)
+                                            (set! best-cl-hv hv-cnt)
+                                            (set! best-cl-cnt cl-cnt))
+                                          sc))])
+                           (and ok?
+                                (let ([hp-sum (max best-cl-hp (sum-hp-within enemy-units bx by 1.6))]
+                                      [ign-lings? (or (>= best-cl-hv 2)
+                                                      (>= (count-units-within enemy-units bx by 2.6 bile-high-value-enemy?) 2))]
+                                      [cl-volley : Integer (if (>= best-cl-cnt 3) 5 3)])
+                                  (ravager-try-bile-point! claims tag ux uy bx by hp-sum #f current-frame
+                                                           'ravager-clump-bile
+                                                           #:ignore-expendable-lings? ign-lings?
+                                                           #:max-volley cl-volley)))))
                        ;; Priority 4 (Loop 62B): Single high-HP ground target (`hp >= 120`:
                        ;; Roach/Ravager/Stalker/Immortal/Tank/Queen) when no `>= 2`-unit clump exists!
                        (let-values ([(ok? tgt _w)
@@ -3792,12 +3845,13 @@
                                                        (not (uh-hallucination? a))
                                                        (not (uh-flying? a))
                                                        (not (eq? (uh-type a) 'zergling)))))))
-                                        (define cl-hp (max (uh-total-hp e) (sum-hp-within enemy-units bx by 1.8)))
+                                        (define cl-hp (max (uh-total-hp e) (sum-hp-within enemy-units ex0 ey0 1.8)))
+                                        (define cl-cap : Integer (if wall-or-static? 5 3))
                                         (and (or engaged-combat? wall-or-static?)
                                              ally-clear-12?
                                              (corrosive-bile-target-safe? bx by all-allies #:ignore-expendable-lings? #t)
                                              (< (count-active-bile-claims-near claims bx by current-frame)
-                                                (min 3 (max 1 (safe-ceil-div (max 60.0 cl-hp) 60.0))))))
+                                                (min cl-cap (max 1 (safe-ceil-div (max 60.0 cl-hp) 60.0))))))
                                       (lambda ([e : Any])
                                         (define ex0 (uh-x e))
                                         (define ey0 (uh-y e))
@@ -3826,10 +3880,18 @@
                                                                                  #:ignore-expendable-lings? #t))]
                                      [fx (if use-led? tx0 ex0)]
                                      [fy (if use-led? ty0 ey0)]
-                                     [cl-hp (max (uh-total-hp tgt) (sum-hp-within enemy-units fx fy 1.8))])
+                                     [cl-hp (max (uh-total-hp tgt) (sum-hp-within enemy-units ex0 ey0 1.8))]
+                                     [cl-cap : Integer
+                                      (if (memq (uh-mode-sym tgt)
+                                                '(supply-depot supply-depot-lowered barracks factory starport
+                                                  gateway warp-gate cybernetics-core planetary-fortress
+                                                  bunker photon-cannon shield-battery spine-crawler spore-crawler))
+                                          5
+                                          3)])
                                 (ravager-try-bile-point! claims tag ux uy fx fy cl-hp #f
                                                          current-frame 'ravager-cooldown-volley-bile
-                                                         #:ignore-expendable-lings? #t))))
+                                                         #:ignore-expendable-lings? #t
+                                                         #:max-volley cl-cap))))
                        ;; Priority 4b: Remaining enemy Pylons in range once ground combat clumps/targets are handled
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
@@ -3856,19 +3918,22 @@
                 [(spellcaster-channel-protected? u) #f]
                 [(eq? sym 'infestor-burrowed)
                  ;; Burrowed Infestor can still safely channel Neural Parasite
+                 (define neural-rng (max 8.5 SC2-INFESTOR-NEURAL-CAST-RANGE)) ; physics: >=8.5t Neural cast envelope (8.0t edge-to-edge + unit radii)
                  (define friendly-army-near?
-                   (any-unit-within? ally-units ux uy 11.0
+                   (any-unit-within? ally-units ux uy 16.0 ; physics: <=16.0t friendly army cover allows safe rear Infestor Neural
                                      (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))
                  (and neural-ok?
                       (>= en SC2-INFESTOR-NEURAL-ENERGY)
-                      friendly-army-near?
                       (let-values ([(ok? tgt _w)
                                     (best-unit-target
-                                     ux uy SC2-INFESTOR-NEURAL-CAST-RANGE enemy-units
+                                     ux uy neural-rng enemy-units
                                      (lambda ([e : Any])
                                        (and (not (uh-has-buff? e 'neural-parasite))
                                             (= (spell-unit-claim-count claims 'neural-parasite (uh-tag e) current-frame) 0)
-                                            (> (infestor-neural-weight (uh-type e)) 0.0)))
+                                            (> (infestor-neural-weight (uh-type e)) 0.0)
+                                            (or friendly-army-near?
+                                                (any-unit-within? ally-units (uh-x e) (uh-y e) 12.0 ; physics: <=12.0t friendly army engaging Neural target
+                                                                  (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))))
                                      (lambda ([e : Any]) (infestor-neural-weight (uh-type e))))])
                         (and ok?
                              (spell-claim-unit?! claims 'neural-parasite (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
@@ -3876,8 +3941,9 @@
                              (spell-directive tag sym 'neural-parasite 'unit (uh-tag tgt)
                                               (uh-x tgt) (uh-y tgt) 'infestor-neural))))]
                 [else
+                 (define neural-rng (max 8.5 SC2-INFESTOR-NEURAL-CAST-RANGE))
                  (define friendly-army-near?
-                   (any-unit-within? ally-units ux uy 11.0
+                   (any-unit-within? ally-units ux uy 16.0 ; physics: <=16.0t friendly army cover allows safe rear Infestor Neural
                                      (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))
                  ;; L39-P0-1d + L40-P0-1e (`z14` + `novel-116`): If ANOTHER Infestor already claimed a
                  ;; Neural (or Neural-approach) on this tick AND THIS Infestor does NOT already hold an
@@ -3933,21 +3999,23 @@
                                              0.0)))])
                           ok?)))
                  (or
-                  ;; 1. L39-P0-1d (`z14`): Evaluate Neural Parasite (`100e`, ab `249`, range `9.0`,
-                  ;;    requires 'neural-parasite upgrade + friendly army `< 11.0`) STRICTLY BEFORE
-                  ;;    Fungal Growth so loaded Infestors hijack Sieged Tanks/Thors/Colossi/Capitals
+                  ;; 1. L39-P0-1d + W56-P1-5C: Evaluate Neural Parasite (`100e`, ab `249`, range `8.5..9.0t`,
+                  ;;    requires 'neural-parasite upgrade + friendly army support <= 16t or <= 12t of target)
+                  ;;    STRICTLY BEFORE Fungal Growth so loaded Infestors hijack Sieged Tanks/Thors/Colossi/Capitals
                   ;;    instead of dropping below 100e on an opening Bio Fungal!
                   (and neural-ok?
                        (not defer-second-neural-for-opening-fungal?)
                        (>= en SC2-INFESTOR-NEURAL-ENERGY)
-                       friendly-army-near?
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
-                                      ux uy SC2-INFESTOR-NEURAL-CAST-RANGE enemy-units
+                                      ux uy neural-rng enemy-units
                                       (lambda ([e : Any])
                                         (and (not (uh-has-buff? e 'neural-parasite))
                                              (= (spell-unit-claim-count claims 'neural-parasite (uh-tag e) current-frame) 0)
-                                             (> (infestor-neural-weight (uh-type e)) 0.0)))
+                                             (> (infestor-neural-weight (uh-type e)) 0.0)
+                                             (or friendly-army-near?
+                                                 (any-unit-within? ally-units (uh-x e) (uh-y e) 12.0
+                                                                   (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))))
                                       (lambda ([e : Any]) (infestor-neural-weight (uh-type e))))])
                          (and ok?
                               (spell-claim-unit?! claims 'neural-parasite (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
@@ -3956,7 +4024,7 @@
                                                (uh-x tgt) (uh-y tgt) 'infestor-neural))))
                   ;; 1b. L39-P0-1d + L40-P0-1e (`z14`): When an unclaimed (or self-claimed!) high-value
                   ;;     Neural target (`>= 102.0`: SiegeTankSieged/Thor/Colossus/Carrier/BC/Tempest/Archon/Immortal)
-                  ;;     sits just outside cast range (`9.0..14.0t`), reserve 1 approaching Infestor per target
+                  ;;     sits just outside cast range (`8.5..14.0t`), reserve 1 approaching Infestor per target
                   ;;     and ALLOW the same `caster-tag` to renew and continue its own `neural-approach` claim
                   ;;     on tick 2..N instead of self-blocking and falling through to Fungal!
                   (and neural-ok?
@@ -5004,15 +5072,19 @@
         [(lurker-burrowed lurker-mp-burrowed lurker lurker-mp) 130.0]
         [(viper) 128.0]
         [(ultralisk ultralisk-burrowed) 126.0]
-        [(brood-lord) 125.0]
+        [(brood-lord broodlord) 125.0]
         [(infestor infestor-burrowed)
          (if (or (>= (uh-energy e) 50.0) (>= (uh-total-hp e) 110.0)) 122.0 80.0)]
         [(ravager ravager-burrowed) 105.0]
         [(high-templar ghost) 100.0]
+        [(overseer overseer-siege-mode) 98.0]
         [(queen queen-burrowed) 95.0]
         [(corruptor swarm-host swarm-host-mp swarm-host-burrowed) 85.0]
         [(mutalisk marauder) 75.0]
-        [else 0.0])))
+        [else
+         (if (and (<= (uh-shields e) 0.0) (>= (uh-total-hp e) 120.0)) ; physics: >=120 HP unshielded Zerg bio (Roach/etc.)
+             72.0
+             0.0)])))
 
 (: raven-matrix-weight (-> Any Float))
 (define (raven-matrix-weight e)
@@ -5127,7 +5199,7 @@
                  ;; away/home when melee closes `< snipe-danger-r` so Ghosts land `6-8` Snipes (`2714`)!
                  (define ghost-bio-screened?
                    (>= (count-units-within
-                        ally-units ux uy 4.5
+                        ally-units ux uy 5.5 ; physics: <=5.5t Bio screen behind Marines/Marauders
                         (lambda ([a : Any])
                           (and (not (= (uh-tag a) tag))
                                (not (eq? (uh-type a) 'medivac))
@@ -5140,11 +5212,14 @@
                          (lambda ([e : Any])
                            (and (not (uh-hallucination? e))
                                 (<= (uh-shields e) 0.0)
-                                (not (eq? (memq (uh-type e)
-                                                '(ultralisk ultralisk-burrowed brood-lord broodlord
-                                                  lurker lurker-burrowed lurker-mp lurker-mp-burrowed
-                                                  ravager ravager-burrowed viper infestor infestor-burrowed corruptor))
-                                          #f))
+                                (or (not (eq? (memq (uh-type e)
+                                                    '(ultralisk ultralisk-burrowed brood-lord broodlord
+                                                      lurker lurker-burrowed lurker-mp lurker-mp-burrowed
+                                                      ravager ravager-burrowed viper infestor infestor-burrowed
+                                                      queen queen-burrowed overseer overseer-siege-mode
+                                                      corruptor swarm-host swarm-host-mp swarm-host-burrowed))
+                                              #f))
+                                    (and (>= (uh-total-hp e) 120.0) (> (ghost-snipe-weight e) 0.0)))
                                 (< (spell-unit-claim-count claims 'steady-targeting (uh-tag e) current-frame)
                                    (unit-claim-effective-cap 'steady-targeting (uh-total-hp e) 0.0 #f #t
                                                              #:target-sym (uh-type e))))))))
@@ -5159,6 +5234,17 @@
                      [ghost-bio-screened? 1.8]
                      [(and heavy-bio-target-in-10? (not ghost-can-cloak-now?)) 2.0]
                      [else 4.499]))
+                 (define (enemy-snipe-interrupter? [e : Any]) : Boolean
+                   (and (sc2-enemy-unit-targetable? e)
+                        (not (memq (uh-type e)
+                                   '(scv probe drone drone-burrowed mule larva egg
+                                     overlord overlord-transport observer observer-siege-mode
+                                     overseer overseer-siege-mode changeling changeling-zealot
+                                     changeling-zergling changeling-zergling-wings
+                                     changeling-marine changeling-marine-shield)))
+                        (not (memq (uh-type e) SC2-ALL-STRUCTURE-SYMS))
+                        (let ([st (cached-unit-combat-stats (uh-type e))])
+                          (> (safe-fl (hash-ref st 'ground-dps (lambda () 0.0)) 0.0) 0.0))))
                  (define (enemy-melee-threat? [e : Any]) : Boolean
                    (and (sc2-enemy-unit-targetable? e)
                         (let ([st (cached-unit-combat-stats (uh-type e))])
@@ -5211,7 +5297,7 @@
                                                            'ghost-melee-step-back)))))))))
                  (define heavy-bio-snipe-near?
                    (and heavy-bio-target-in-10?
-                        (not (any-unit-within? all-enemies ux uy snipe-danger-r sc2-enemy-unit-targetable?))))
+                        (not (any-unit-within? enemy-units ux uy snipe-danger-r enemy-snipe-interrupter?))))
                  (define (try-ghost-emp [require-heavy-shields? : Boolean]) : (Option spell-directive)
                    (define emp-rng (sc2-spell-cast-range 'emp-round 10.0))
                    (define emp-rad (sc2-spell-effect-radius 'emp-round 1.5))
@@ -5264,7 +5350,7 @@
                    (define snipe-bonus (sc2-spell-bonus-damage 'steady-targeting SNIPE-PSIONIC-BONUS))
                    (define snipe-lock (sc2-spell-lockout-frames 'steady-targeting SNIPE-CHANNEL-LOCKOUT-FRAMES))
                    (and (>= en snipe-en)
-                        (not (any-unit-within? all-enemies ux uy snipe-danger-r sc2-enemy-unit-targetable?))
+                        (not (any-unit-within? enemy-units ux uy snipe-danger-r enemy-snipe-interrupter?))
                         (let-values ([(ok? tgt _w)
                                       (best-unit-target
                                        ux uy snipe-rng enemy-units

@@ -5,30 +5,31 @@
 (define-build TvT-DOUBLE-GAS-111-RAVEN-TANK
   #:matchup TvT
   #:archetype macro-3base
-  #:summary "15 Rax Double-Gas Reaper into Factory, Natural CC, 1-1-1 Tank/Viking/Raven control, and 3-Rax Bio-Tank"
+  #:summary "16 Rax Reaper FE into fast 1:45 Natural CC, Factory Hellion safety, 1-1-1 Tank/Viking/Raven control, and 4:35 3rd CC"
 
   #:steps
   ([14  supply-depot #:placement main]
-   [15  refinery]                                     ; 0:28 Gas-First Refinery #1 for fast 1:47 Factory
-   [16  barracks]                                     ; 0:41 Barracks #1
-   [@rax reaper]
+   [16  barracks]                                     ; 0:41 Rax-First Barracks #1 (before Refinery #1)
+   [16  refinery]                                     ; 0:43 Refinery #1 after Barracks #1
+   [@rax reaper]                                      ; 1:27 Scouting Reaper
    [@rax orbital-command]                             ; 1:28 Orbital Command #1
-   [18  factory #:pull-off-gas 3]                     ; 1:47 Fast Factory before CC (TvT Reaper safety)
-   [19  expand]                                       ; 1:54 Natural Command Center (#2 < 116.6s)
-   [20  refinery #:total 2]                           ; 1:59 Refinery #2 (completes 2:20 before Factory @ 2:23!)
-   [21  barracks-techlab #:resaturate-gas #t]         ; 2:02 TechLab on Barracks #1 for ~265s Stim
+   [@started:orbital-command expand]                  ; 1:44 Natural Command Center (#2 on Pro GM timing)
+   [20  factory]                                      ; 1:55 Fast Factory right after Natural CC
+   [21  refinery #:total 2]                           ; 2:00 Refinery #2 (completes ahead of Starport)
+   [22  barracks-techlab]                             ; 2:05 TechLab on Barracks #1 for ~265s Stim
    [22  supply-depot]
    [@barracks-techlab stimpack]                       ; 2:25 Stimpack start -> ~265s completion
-   [@fac hellion 2]                                   ; 2:23 Pair of Hellions before TechLab for Reaper/map safety
+   [@command-center orbital-command #:total 2]
+   [@fac hellion 2]                                   ; 2:28 Pair of Hellions before TechLab for Reaper/map safety
    [@fac starport]                                    ; 2:45 1-1-1 Starport in parallel with Hellions
    [@starport factory-techlab]                        ; TechLab after 2 Hellions are out
    [@factory-techlab siege-tank]                      ; Defensive Siege Tank #1
    [@starport viking-fighter]                         ; 3:10 Air control Viking #1
-   [@command-center orbital-command #:total 2]
    [30  starport-techlab]
    [@starport-techlab raven]                          ; 4:05 Anti-cloak / Interference Matrix Raven
    [34  barracks +2]
-   [46  engineering-bay])
+   [44  engineering-bay]
+   [46  expand #:placement in-main-safe])             ; 4:45 3rd Command Center (#3 on Pro GM timing)
 
   #:energy
   (#:mule-policy hold-one-scan-on-cloak-risk #:scan-reserve-sec 215.0)

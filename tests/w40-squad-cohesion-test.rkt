@@ -2906,6 +2906,73 @@
                 "W55-P0-3: Zerg late counter-harass detaches >=12 Zerglings (>=4 FP-8 batched)")
     (check-true (and (>= (squad-view-supply hp-zlh) 6.0) (<= (squad-view-supply hp-zlh) 8.0))
                 "W55-P0-3: Zerg late counter-harass is bounded within 6..8 supply"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 27. Wave 56 Lane 3 (W56-P0-2B): Stop #5185188 Winning-Army Home-Recall Yo-Yo
+  ;; ---------------------------------------------------------------------------
+  (test-case "W56-P0-2B (#5185188): Decisive >=1.5x late-game closeout 'main-army does NOT recall home for <=12-sup perimeter poke; fresh spawns defend"
+    (define reg-co (make-squad-registry))
+    (define t-ths-co
+      (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+            (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+            (mk-bldg 'orbital-command 78.0 32.0 #:hp 1500.0 #:sh 0.0)
+            (mk-bldg 'orbital-command 32.0 82.0 #:hp 1500.0 #:sh 0.0))) ; 4 grounded THs (>=3)
+    (define scvs-co (mk-many 'scv 62 34.0 34.0 2.5))
+    ;; Decisive 76-sup main-army pushing enemy base @(145, 145)
+    (define main-co
+      (append (mk-many 'siege-tank 12 126.0 132.0 2.5) ; 36 sup
+              (mk-many 'marine 24 128.0 134.0 2.5)     ; 24 sup
+              (mk-many 'marauder 8 127.0 133.0 2.0)))  ; 16 sup -> 76 sup (>=60)
+    (define reinf-co (mk-many 'marine 6 44.0 36.0 1.5)) ; 6 fresh spawns at home in 'reinforce-staging
+    (for ([u (in-list main-co)]) (hash-set! (squad-registry-tag-owner reg-co) (hash-ref u 'id) 'main-army))
+    (for ([u (in-list reinf-co)]) (hash-set! (squad-registry-tag-owner reg-co) (hash-ref u 'id) 'reinforce-staging))
+    (define msq-co (hash-ref (squad-registry-squads reg-co) 'main-army))
+    (set-squad-record-state! msq-co 'commit)
+    (set-squad-record-state-entered-frame! msq-co 31800)
+    (set-squad-record-objective-x! msq-co 145.0)
+    (set-squad-record-objective-y! msq-co 145.0)
+    ;; Small 6-Marine outer perimeter poke (4 at 4th @(32, 82) + 2 at 3rd @(78, 32), triggering secondary-home-breach-pt too!)
+    ;; plus 14 Marines sitting at enemy Main @(145, 145) (total enemy ~20 Marines = 1000v vs ally ~6000v -> 6x parity!)
+    (define e-poke-6
+      (append (mk-many 'marine 4 36.0 82.0 1.0)
+              (mk-many 'marine 2 79.0 37.0 1.0)))
+    (define e-home-def (mk-many 'marine 14 145.0 145.0 2.0))
+    (define e-th-co (list (mk-bldg 'orbital-command 148.0 148.0 #:hp 1500.0 #:sh 0.0)))
+    (define owm-co (mk-owm-summary 32000 'Terran 20.0 1000.0 (hasheq 'orbital-command 2 'barracks 4) 2))
+    (define intent-co
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(145.0 . 145.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (78.0 . 32.0) (32.0 . 82.0))))
+    (define fp-co
+      (build-frame-perception 32000 (append scvs-co main-co reinf-co) t-ths-co (append e-poke-6 e-home-def) e-th-co
+                              #:minerals 4000 #:vespene 1500 #:supply-used 144 #:supply-cap 200 #:race 'Terran))
+    (define-values (svs-co _ndco hb-co) (step-squad-registry! reg-co fp-co owm-co intent-co))
+    (check-true hb-co "W56-P0-2B: Outer base poke still flags home-breach? for fresh home spawns")
+    (define main-sv-co (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-co))
+    (define hd-sv-co (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-co))
+    (check-not-false main-sv-co)
+    (check-equal? (length (squad-view-unit-tags main-sv-co)) (length main-co)
+                  "W56-P0-2B: Decisive closeout 'main-army must NOT lose a single unit to 'home-defense for a 6-Marine poke")
+    (check-equal? (squad-view-state main-sv-co) 'commit
+                  "W56-P0-2B: tvt-late-closeout-push? stays in 'commit instead of aborting on 6-Marine perimeter poke")
+    (check-true (> (squad-record-objective-x msq-co) 120.0)
+                "W56-P0-2B: 'main-army objective remains on enemy base @(145, 145), NOT yanked to secondary-home-breach-pt")
+    (check-not-false hd-sv-co "W56-P0-2B: Fresh 'reinforce-staging spawns route to 'home-defense to clear the 6-Marine poke")
+    (check-equal? (length (squad-view-unit-tags hd-sv-co)) (length reinf-co)
+                  "W56-P0-2B: All 6 home spawns route into 'home-defense without pulling from 'main-army")
+
+    ;; Negative control: large 24-sup army attacking Main TH DOES trigger normal home defense response!
+    (define e-heavy-poke (mk-many 'marauder 12 36.0 34.0 2.0)) ; 24 sup directly on Main TH!
+    (define fp-co-big
+      (build-frame-perception 32060 (append scvs-co main-co reinf-co) t-ths-co (append e-heavy-poke e-home-def) e-th-co
+                              #:minerals 4000 #:vespene 1500 #:supply-used 144 #:supply-cap 200 #:race 'Terran))
+    (define-values (svs-big _ndbig _hbbig) (step-squad-registry! reg-co fp-co-big owm-co intent-co))
+    (define hd-big (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-big))
+    (check-true (and hd-big (> (length (squad-view-unit-tags hd-big)) (length reinf-co)))
+                "W56-P0-2B negative control: 24-sup Main TH breach (>12-sup cap) still peels defenders from 'main-army"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

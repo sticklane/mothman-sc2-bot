@@ -16,12 +16,12 @@
    [@pool     queen 2]                                ; 2:00 Queens at Main + Natural
    [@pool     zergling 4]                             ; 2:00 4 Lings vs Reaper
    [@gas>=100 metabolic-boost #:pull-off-gas 2]       ; 2:18 Ling Speed; leave 1 on gas for fast 3rd Hatch
-   [28  expand]                                       ; 2:42 3rd Hatchery (#3)
+   [28  expand]                                       ; 2:42 3rd Hatchery (#3 on Pro GM 2:43 timing)
    [31  queen 3]
    [34  queen 4]
-   [35  roach-warren]                                 ; 3:20 Roach Warren vs Hellions
-   [36  extractor #:total 2 #:resaturate-gas #t]      ; 3:25 Resaturate gas + Gas #2
-   [@roach-warren roach 3]                            ; 3:48 Safety Roaches after 33+ Drones
+   [36  extractor #:total 2 #:resaturate-gas #t]      ; 3:18 Resaturate gas + Gas #2
+   [39  roach-warren]                                 ; 3:30 Safety Roach Warren (~3:25..3:35 vs Pro GM 3:36)
+   [@roach-warren roach 3]                            ; 3:55 Safety Roaches after 31+ Drones
    [44  lair])
 
   #:energy

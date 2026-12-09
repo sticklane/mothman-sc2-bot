@@ -41,6 +41,8 @@
 
 (define BO-PROXY-FLOOR-THRESH      0.55)  ; pro-data: >= 0.55 OWM proxy posterior triggers anti-proxy branch
 (define BO-EARLY-POOL-MAX-FRAME    3800)  ; pro-data: <= 2:50 early Zergling sighting marks early pool
+(define BO-EARLY-POOL-2BASE-MAX-FR 2800)  ; pro-data: <= 2:05 (2800f) >= 4 Lings on 2 bases precedes standard 17-Pool
+(define BO-EARLY-POOL-2BASE-FLOOD  10)    ; pro-data: >= 10 Zerglings <= 2:50 on 2 bases confirms Speedling flood
 (define BO-CANNON-RUSH-MAX-FRAME   4500)  ; pro-data: <= 3:20 enemy Pylon/Cannon/Bunker near home marks rush
 (define BO-ALLIN-DETECT-MIN-FRAME  2576)  ; pro-data: >= 115s (1:55) multi-facility / 1-base rush window
 (define BO-EARLY-111-MAX-FRAME     3808)  ; pro-data: < 170s (2:50) >= 3 prod on 2 bases precedes normal 1-1-1
@@ -773,7 +775,9 @@
         (and (<= frame BO-EARLY-POOL-MAX-FRAME) ; pro-data: <= 2:50 early pool window
              (> obs-zergling-cnt 0)
              (or (< conf-enemy-bases 2) ; physics: 1-base Zerglings <= 2:50 confirm early pool
-                 (>= obs-zergling-cnt 4) ; pro-data: < 4 Zerglings on >= 2 bases is anti-scout pair, not early pool
+                 (and (<= frame BO-EARLY-POOL-2BASE-MAX-FR)
+                      (>= obs-zergling-cnt 4)) ; pro-data: >= 4 Lings <= 2:05 on 2 bases precedes standard 17-Pool
+                 (>= obs-zergling-cnt BO-EARLY-POOL-2BASE-FLOOD) ; pro-data: >= 10 Lings <= 2:50 on 2 bases = Speedling flood
                  real-home-threat?))))
   (define est-enemy-bases
     (max conf-enemy-bases
@@ -788,15 +792,17 @@
   (define zerg-rl-flood?
     (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame #:anchors anchors))
   (define multi-fac-rush-flood?
-    (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
-         (or zerg-rl-flood?
-             (and (<= est-enemy-bases 1)
-                  (>= believed-enemy-prod 3)) ; pro-data: >= 3 1-base production facilities after 115s = all-in
-             (and (= est-enemy-bases 2)
-                  (or (and (<= frame 3920) (>= believed-enemy-prod 3)) ; pro-data: <= 2:55 2-base 3+ Rax/Gate rush
-                      (and (<= frame 5152) (>= believed-enemy-prod 4)) ; pro-data: <= 3:50 2-base 4+ Rax/Gate flood
-                      (and (>= believed-enemy-prod 4)
-                           (owm-control-signals-stopped-expanding? sig)))))))
+    (or (and (>= frame 2240) ; pro-data: >= 1:40 (2240f) after opening Rax/Gate+Gas, before 1:44 Natural CC
+             (<= conf-enemy-bases 1)
+             (<= est-enemy-bases 1)
+             (>= believed-enemy-prod 3)) ; pro-data: >= 3 confirmed 1-base production facilities (e.g., 3-Rax Reaper / 3-Gate) = immediate all-in
+        (and (>= frame BO-ALLIN-DETECT-MIN-FRAME)
+             (or zerg-rl-flood?
+                 (and (= est-enemy-bases 2)
+                      (or (and (<= frame 3920) (>= believed-enemy-prod 3)) ; pro-data: <= 2:55 2-base 3+ Rax/Gate rush
+                          (and (<= frame 5152) (>= believed-enemy-prod 4)) ; pro-data: <= 3:50 2-base 4+ Rax/Gate flood
+                          (and (>= believed-enemy-prod 4)
+                               (owm-control-signals-stopped-expanding? sig))))))))
   (define verified-1base-ev?
     (and (<= conf-enemy-bases 1)
          (verified-enemy-stopped-expanding? owm fp race enemy-race frame)))
@@ -1790,13 +1796,26 @@
        (and (opponent-world-summary-stopped-expanding? owm)
             (not (opponent-world-summary-unscouted-expansion-ambiguity? owm)))]
       [else #f]))
+  (define peaceful-unscouted-b3-ok?
+    (and (not enemy-nat-pad-verified-empty?)
+         (not under-home-pressure?)
+         (not enemy-flood-rush?)
+         (not (memq eff-forced-posture '(defend-rush defend-worker-rush)))
+         (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+         (not (bo-scout-signals-enemy-1base-allin? scouts))
+         (not (bo-scout-signals-enemy-1base-double-gas? scouts))
+         (not (and (<= est-eb 1) (>= bel-eprod 3))))) ; pro-data: >= 3 1-base enemy production facilities is NOT peaceful unscouted
   (define b3-hold-max-sec
-    (if (and (eq? race 'Terran)
-             (not enemy-nat-pad-verified-empty?)
-             (not under-home-pressure?)
-             (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)))
-        270.0 ; pro-data: >= 270.0s (4:30) releases Terran 3rd CC when enemy Natural is merely unscouted
-        390.0)) ; pro-data: >= 390.0s (6:30) safety timer unlocks 3rd base vs verified 1-base / PvP
+    (cond
+      [(and (eq? race 'Protoss)
+            (not (eq? enemy-race 'Protoss))
+            peaceful-unscouted-b3-ok?)
+       260.0] ; pro-data: >= 260.0s (4:20) releases Protoss PvZ/PvT 3rd Nexus when enemy Natural is unscouted
+      [(and (eq? race 'Terran)
+            peaceful-unscouted-b3-ok?)
+       270.0] ; pro-data: >= 270.0s (4:30) releases Terran 3rd CC when enemy Natural is unscouted
+      [else
+       390.0])) ; pro-data: >= 390.0s (6:30) safety timer unlocks 3rd base vs verified 1-base / proxy / rush / unscouted PvP (#5178582)
   (define unscouted-pvp-b3-hold?
     (and (not (eq? race 'Zerg)) ; pro-data: P/T hold 3rd Nexus/CC vs 1-base opponent; Zerg 3rd Hatch gated in WE governor
          (<= scouted-eb-bo 1) ; physics: <= 1 scouted enemy base
@@ -2518,6 +2537,92 @@
                  (when (pair? (cdr steps))
                    (loop-steps (cdr steps) blocked-slots))]
                 [else
+                 ;; W56-P0-3: Opening Disjoint TownHall Worker Continuity (Protoss/Terran):
+                 ;; Never allow a non-cheese macro BO structure/expand/tech reservation to starve
+                 ;; idle TownHalls of continuous 50M Probe/SCV training on >= 2 bases or gas-gated
+                 ;; steps, while preserving exact combat-train cycles and final mineral sprints!
+                 (when (and (memq race '(Protoss Terran))
+                            (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+                            (not (memq eff-forced-posture '(defend-worker-rush defend-rush)))
+                            (not contested-base-breach?)
+                            (not (memq (bo-playbook-archetype next-pb)
+                                       '(reactive-defense anti-rush defend-rush defensive-anti-allin)))
+                            (not (eq? (bo-step-kind step) 'train))
+                            (not (eq? eff-sym 'orbital-command))
+                            (not (and (memq eff-sym '(pylon supply-depot))
+                                      (<= (resource-ledger-avail-supply ledger) 2)))) ; physics: <= 2 free supply prioritizes supply provider
+                   (define w-sym-bo (race-worker-sym race))
+                   (define w-node-bo (lookup-sc2-tech-node w-sym-bo))
+                   (when w-node-bo
+                     (define w-cost-bo (max 1 (sc2-tech-node-min-cost w-node-bo)))
+                     (define avail-m-bo (resource-ledger-avail-min ledger))
+                     (define avail-g-bo (resource-ledger-avail-gas ledger))
+                     (define avail-s-bo (resource-ledger-avail-supply ledger))
+                     (define miss-m-bo (max 0 (- (ledger-request-min-cost req) avail-m-bo)))
+                     (define miss-g-bo (max 0 (- (ledger-request-gas-cost req) avail-g-bo)))
+                     (define tot-b-bo (max 1 (bo-eval-world-total-bases w-step)))
+                     (define cur-w-bo
+                       (+ (bo-eval-world-workers w-step)
+                          (for/sum ([cr (in-list (ledger-committed-requests ledger))]
+                                    #:when (eq? (ledger-request-id cr) w-sym-bo))
+                            (ledger-request-count cr))))
+                     (define g-sym-bo (if (eq? race 'Protoss) 'assimilator 'refinery))
+                     (define tot-g-bo (max 1 (count-equivalent-structures tot-step g-sym-bo)))
+                     (define sat-ceil-bo
+                       (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE tot-b-bo)
+                          (* SC2-IDEAL-WORKERS-PER-GEYSER tot-g-bo))) ; physics: 16 mineral/base + 3 gas/geyser
+                     (define open-th-bo (ledger-open-slot-count ledger 'townhall-any))
+                     (define open-bare-bo (ledger-open-slot-count ledger 'townhall-bare))
+                     (define hold-oc-bare-bo?
+                       (and (eq? race 'Terran)
+                            (> open-bare-bo 0)
+                            (> (count-equivalent-structures rdy 'barracks) 0)
+                            (< (count-equivalent-structures tot-step 'orbital-command)
+                               (count-equivalent-structures rdy 'command-center))
+                            (>= avail-m-bo 100))) ; physics: >= 100M preserves bare CC slot for 150M Orbital Command
+                     (define usable-th-bo
+                       (if hold-oc-bare-bo?
+                           (max 0 (- open-th-bo open-bare-bo))
+                           open-th-bo))
+                     (define expand-sprint-bo?
+                       (and (eq? (bo-step-kind step) 'expand)
+                            (or (<= miss-m-bo (* 2 w-cost-bo)) ; physics: <= 100M away from 400M/300M TownHall finishes expand sprint
+                                (and (>= avail-m-bo 250) ; physics: >= 250M is within ~6-8s of 400M Natural/3rd TownHall
+                                     (or (>= tot-b-bo 2)
+                                         (eq? race 'Terran)
+                                         (>= cur-w-bo (+ SC2-IDEAL-WORKERS-PER-MINERAL-LINE SC2-IDEAL-WORKERS-PER-GEYSER))))))) ; physics: 19-Probe 1-base saturation sprint
+                     (define mineral-bldg-sprint-bo?
+                       (and (not (eq? (bo-step-kind step) 'expand))
+                            (<= miss-g-bo 0)
+                            (<= miss-m-bo (* 2 w-cost-bo)))) ; physics: <= 100M away from mineral-ready BO structure
+                     (define allow-w-bo?
+                       (and (> usable-th-bo 0)
+                            (< cur-w-bo sat-ceil-bo)
+                            (>= avail-m-bo w-cost-bo)
+                            (>= avail-s-bo 1)
+                            (not expand-sprint-bo?)
+                            (not mineral-bldg-sprint-bo?)))
+                     (when allow-w-bo?
+                       (define w-batch-bo
+                         (min usable-th-bo
+                              (quotient avail-m-bo w-cost-bo)
+                              avail-s-bo
+                              (max 0 (- sat-ceil-bo cur-w-bo))))
+                       (when (> w-batch-bo 0)
+                         (ledger-try-commit!
+                          ledger
+                          (ledger-request w-sym-bo
+                                          'bo
+                                          'T1-core
+                                          'train
+                                          (* w-batch-bo w-cost-bo)
+                                          0
+                                          (* w-batch-bo (sc2-tech-node-supply-cost w-node-bo))
+                                          'townhall-any
+                                          (tech-node-slot-duration-sec w-node-bo)
+                                          w-batch-bo
+                                          #f
+                                          'bo-opening-worker-continuity))))))
                  (ledger-reserve! ledger req)
                  (unless (eq? slot 'worker)
                    (hash-set! blocked-slots slot #t))

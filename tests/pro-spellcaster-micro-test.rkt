@@ -1113,7 +1113,97 @@
      (check-true (and (memq 'blinding-cloud fight-abs) #t)
                  (format "W55-P1-5B: 3 Vipers vs clumped Sieged Tanks + Colossus must cast Blinding Cloud (got ~s)" fight-abs))
      (check-true (and (memq 'abduct fight-abs) #t)
-                 (format "W55-P1-5B: 3 Vipers vs clumped Sieged Tanks + Colossus must Abduct high-value Colossus/Tank (got ~s)" fight-abs)))))
+                 (format "W55-P1-5B: 3 Vipers vs clumped Sieged Tanks + Colossus must Abduct high-value Colossus/Tank (got ~s)" fight-abs)))
+
+   ;; --------------------------------------------------------------------------
+   ;; W56-P1-5B & W56-P1-5C: Ravager Bile Cadence, Ghost Snipe, Infestor Neural
+   ;; --------------------------------------------------------------------------
+   (test-case "W56-P1-5B: Ready >=4 Ravager cohort fires full static & velocity-led CorrosiveBile volleys cleanly"
+     ;; (a) 5 ready Ravagers vs 400 HP Bunker + 175 HP Sieged Tank within 9.0t: all 5 fire Biles in 1 step
+     (define ravs-5
+       (for/list ([i (in-range 5)])
+         (mk-unit 'ravager 50.0 (+ 48.0 (* 1.0 i)) #:id (+ 801001 i))))
+     (define e-tank-bunk
+       (list (hash 'id 801051 'type 'siege-tank-sieged 'x 57.5 'y 50.0 'hp 175.0 'max-hp 175.0)
+             (hash 'id 801052 'type 'bunker 'x 57.5 'y 52.5 'hp 400.0 'max-hp 400.0)))
+     (define d-rav5 (plan-zerg-spellcaster-micro ravs-5 e-tank-bunk #:current-frame 17000))
+     (check-equal? (length (filter (lambda (d) (eq? (spell-directive-ability d) 'corrosive-bile)) d-rav5)) 5
+                   (format "W56-P1-5B: 5 ready Ravagers vs Tank + Bunker must emit 5 CorrosiveBiles, got ~s"
+                           (map spell-directive-ability d-rav5)))
+     ;; (b) 4 ready Ravagers vs 2 distinct moving ranged clusters (3 Marauders + 3 Stalkers): all 4 emit velocity-led Biles
+     (define ravs-4 (take ravs-5 4))
+     (define e-moving-2cl
+       (list (hash 'id 801061 'type 'marauder 'x 56.5 'y 48.0 'vx 3.0 'vy 0.0 'hp 125.0 'max-hp 125.0)
+             (hash 'id 801062 'type 'marauder 'x 56.8 'y 48.4 'vx 3.0 'vy 0.0 'hp 125.0 'max-hp 125.0)
+             (hash 'id 801063 'type 'marauder 'x 56.5 'y 48.8 'vx 3.0 'vy 0.0 'hp 125.0 'max-hp 125.0)
+             (hash 'id 801064 'type 'stalker  'x 56.5 'y 53.0 'vx 3.2 'vy 0.0 'hp 80.0 'max-hp 80.0 'shields 80.0 'max-shields 80.0)
+             (hash 'id 801065 'type 'stalker  'x 56.8 'y 53.4 'vx 3.2 'vy 0.0 'hp 80.0 'max-hp 80.0 'shields 80.0 'max-shields 80.0)
+             (hash 'id 801066 'type 'stalker  'x 56.5 'y 53.8 'vx 3.2 'vy 0.0 'hp 80.0 'max-hp 80.0 'shields 80.0 'max-shields 80.0)))
+     (define d-rav4-mv (plan-zerg-spellcaster-micro ravs-4 e-moving-2cl #:current-frame 17020))
+     (check-equal? (length (filter (lambda (d) (eq? (spell-directive-ability d) 'corrosive-bile)) d-rav4-mv)) 4
+                   (format "W56-P1-5B: 4 ready Ravagers vs moving Marauder+Stalker clumps must emit 4 velocity-led Biles, got ~s"
+                           (map spell-directive-ability d-rav4-mv)))
+     (check-true (> (/ (apply + (map spell-directive-target-x d-rav4-mv)) (length d-rav4-mv)) 57.1)
+                 "W56-P1-5B: Moving ranged clump Biles must lead forward along positive vx"))
+
+   (test-case "W56-P1-5C: Ghost Snipe vs Zerg bio (Ultralisk/BroodLord/Lurker/Overseer) & Infestor NeuralParasite vs Capitals/Siege"
+     ;; (a) Ghost >= 50e behind Marines casts Snipe on Ultralisk, BroodLord, Lurker (even with nearby Creep Tumor!)
+     (define gh-55 (mk-unit 'ghost 60.0 60.0 #:id 802001 #:energy 55.0))
+     (define gh-100 (mk-unit 'ghost 60.0 60.0 #:id 802002 #:energy 100.0))
+     (define screen-mars (list (mk-unit 'marine 64.0 59.5 #:id 802010)
+                               (mk-unit 'marine 64.0 60.5 #:id 802011)))
+     (define e-tumor-near (mk-bldg 'creep-tumor-burrowed 61.5 60.0 #:id 802080 #:hp 50.0 #:max-hp 50.0))
+     (for ([t-spec (in-list '((ultralisk 500.0 #f) (brood-lord 225.0 #t) (lurker-burrowed 200.0 #f) (overseer 200.0 #t)))])
+       (define tsym (first t-spec))
+       (define thp (second t-spec))
+       (define tfly? (third t-spec))
+       (define e-tgt (hash 'id 802090 'type tsym 'x 68.5 'y 60.0 'hp thp 'max-hp thp 'shields 0.0 'energy 100.0 'flying? tfly?))
+       (define d-sn (plan-terran-spellcaster-micro (cons gh-100 screen-mars) (list e-tgt)
+                                                   #:enemy-buildings (list e-tumor-near)
+                                                   #:current-frame 18000))
+       (check-equal? (map spell-directive-ability d-sn) '(steady-targeting)
+                     (format "W56-P1-5C: Ghost must Snipe ~a even near enemy Creep Tumor (got ~s)" tsym d-sn))
+       (check-equal? (spell-directive-target-tag (first d-sn)) 802090))
+     ;; Ghost at 55e (below 75e EMP) still casts Snipe cleanly on Ultralisk
+     (define e-ultra-55 (hash 'id 802091 'type 'ultralisk 'x 68.0 'y 60.0 'hp 500.0 'max-hp 500.0 'shields 0.0))
+     (check-equal? (map spell-directive-ability (plan-terran-spellcaster-micro (list gh-55) (list e-ultra-55) #:current-frame 18010))
+                   '(steady-targeting)
+                   "W56-P1-5C: 55e Ghost (>=50e) casts Snipe on Ultralisk")
+     ;; (b) Ghost at 100e STILL prioritizes EMP against Protoss shielded High Templars
+     (define e-hts-2 (list (hash 'id 802095 'type 'high-templar 'x 68.0 'y 60.0 'hp 40.0 'max-hp 40.0 'shields 80.0 'max-shields 80.0 'energy 100.0)
+                           (hash 'id 802096 'type 'high-templar 'x 68.5 'y 60.4 'hp 40.0 'max-hp 40.0 'shields 80.0 'max-shields 80.0 'energy 100.0)))
+     (check-equal? (map spell-directive-ability (plan-terran-spellcaster-micro (cons gh-100 screen-mars) e-hts-2 #:current-frame 18020))
+                   '(emp-round)
+                   "W56-P1-5C: Ghost prioritizes EMP vs Protoss shielded High Templar cluster")
+
+     ;; (c) Infestor >= 100e safely behind army (13.5t behind Hydras) casts NeuralParasite on BC/Thor/Colossus/SiegedTank
+     (define inf-110 (mk-unit 'infestor 50.0 50.0 #:id 802101 #:energy 110.0))
+     (define hyds-front (list (mk-unit 'hydralisk 63.5 50.0 #:id 802110) ; 13.5t ahead of safe rear Infestor
+                              (mk-unit 'hydralisk 63.5 51.0 #:id 802111)))
+     (for ([n-spec (in-list '((battlecruiser 550.0 #t (neural-parasite))
+                              (thor 400.0 #f (101))
+                              (colossus 200.0 #f (neural-parasite))
+                              (siege-tank-sieged 175.0 #f (1455))))])
+       (define nsym (first n-spec))
+       (define nhp (second n-spec))
+       (define nfly? (third n-spec))
+       (define nupgs (fourth n-spec))
+       (define e-cap (hash 'id 802190 'type nsym 'x 58.0 'y 50.0 'hp nhp 'max-hp nhp 'flying? nfly?)) ; 8.0t <= 8.5t
+       (define d-np (plan-zerg-spellcaster-micro (cons inf-110 hyds-front) (list e-cap)
+                                                 #:researched-upgrades nupgs
+                                                 #:neural-parasite-researched? #f
+                                                 #:current-frame 18100))
+       (check-equal? (map spell-directive-ability d-np) '(neural-parasite)
+                     (format "W56-P1-5C: Infestor with upgrades ~s must Neural ~a at 8.0t (got ~s)" nupgs nsym d-np))
+       (check-equal? (spell-directive-target-tag (first d-np)) 802190))
+     ;; Without Neural researched (empty/other upgrades + flag=#f), Infestor does NOT cast Neural
+     (define e-bc-no-upg (hash 'id 802195 'type 'battlecruiser 'x 58.0 'y 50.0 'hp 550.0 'max-hp 550.0 'flying? #t))
+     (check-false (ormap (lambda (d) (eq? (spell-directive-ability d) 'neural-parasite))
+                         (plan-zerg-spellcaster-micro (cons inf-110 hyds-front) (list e-bc-no-upg)
+                                                      #:researched-upgrades '(metabolic-boost)
+                                                      #:neural-parasite-researched? #f
+                                                      #:current-frame 18110))
+                  "W56-P1-5C: Infestor without neural-parasite upgrade must not cast NeuralParasite"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

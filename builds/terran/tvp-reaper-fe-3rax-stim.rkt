@@ -24,10 +24,9 @@
    [@fac factory-techlab]                             ; 2:45 Cyclone / Tank safety vs Blink/Prism
    [32  barracks +2]                                  ; 3-Rax Bio convergence
    [34  barracks-reactor]
-   [42  engineering-bay]                              ; 4:44 +1 Infantry Weapons & Turret unlock
-   [44  refinery #:total 3]
-   [52  expand #:placement in-main-safe]              ; 5:35 3rd Command Center (#3) after Bio-Medivac spike
-   [58  barracks +2])                                 ; 5-Rax macro infrastructure before GhostAcademy handoff
+   [42  engineering-bay]                              ; 4:35 +1 Infantry Weapons & Turret unlock
+   [44  expand #:placement in-main-safe]              ; 4:45 3rd Command Center (#3 on Pro GM timing)
+   [46  refinery #:total 3])                          ; 4:50 Gas #3 into 5-Rax Bio/Medivac handoff
 
   #:energy
   (#:mule-policy hold-one-scan-on-cloak-risk #:scan-reserve-sec 220.0)

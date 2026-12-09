@@ -2726,7 +2726,7 @@
                   (< (/ air-val (max 1.0 tot-e-val)) 0.55)) ; physics: ground-dominant Lurker siege
              (let ([lurker-load (clamp-fl (/ (- e-lurker-cnt-sc 3.0) 6.0) 0.25 2.50)]) ; physics: continuous Lurker density ramp
                (case u
-                 [(disruptor)    (/ 1.0 (+ 1.0 (* 2.60 lurker-load)))] ; physics: fragile Disruptor dies to burrowed Lurker spines & misses spread Lurkers
+                 [(disruptor)    (/ 1.0 (+ 1.0 (* 3.80 lurker-load)))] ; physics: fragile Disruptor dies to burrowed Lurker spines & misses spread Lurkers
                  [(zealot)       (/ 1.0 (+ 1.0 (* 1.15 lurker-load)))] ; physics: melee Zealot melts crossing 9-10t Lurker spine zones
                  [(immortal)     (+ 1.0 (* 0.55 lurker-load))] ; physics: 50 Armored dmg + Barrier absorbs burrowed Lurker spines
                  [(colossus)     (+ 1.0 (* 0.55 lurker-load))] ; physics: 9t Extended Thermal Lance cleaves Hydra+Lurker lines safely

@@ -9,11 +9,11 @@
 
   #:steps
   ([14  pylon]
-   [16  gateway]                                      ; 0:36 Gateway #1
-   [@started:gateway assimilator]                     ; 0:47 Assimilator #1
-   [20  expand]                                       ; 1:33 20-Nexus (#2)
+   [16  gateway]                                      ; 0:38 Gateway #1
+   [17  assimilator]                                  ; 0:47 Assimilator #1
+   [19  expand]                                       ; 1:29 19-Nexus (#2 on Pro GM timing)
    [20  cybernetics-core]                             ; 1:36 Cybernetics Core
-   [21  assimilator #:total 2]                        ; 1:48 Assimilator #2
+   [21  assimilator #:total 2]                        ; 1:46 Assimilator #2
    [22  pylon]
    [@cyber adept    #:chrono #t]                      ; 2:05 Scouting/Reaper-defense Adept
    [@cyber warp-gate-research]                        ; 2:08 Warp Gate
@@ -25,9 +25,9 @@
    [34  gateway]                                      ; Gateway #3 (3-Gate Blink convergence before 3rd Nexus)
    [@robo observer]                                   ; 3:55 Observer #1
    [38  expand]                                       ; 4:02 3rd Nexus (#3)
-   [46  assimilator +2]
-   [54  robotics-bay]                                 ; 5:05 Colossus tech
-   [58  forge])
+   [44  assimilator +2]
+   [50  robotics-bay]                                 ; 4:50 Colossus tech
+   [52  forge])
 
   #:energy
   (#:chrono-targets (blink probe warp-gate-research colossus charge protoss-ground-weapons-1)

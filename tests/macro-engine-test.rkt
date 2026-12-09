@@ -1790,13 +1790,16 @@
   (check-equal? (hash-ref (bo-eval-world-total-buildings w-oc-dup) 'orbital-command 0) 1
                 "w24-p2-7: When tot already includes in-progress orbital-command=1, tot-aug does not double-count to 2")
 
-  ;; 2. Verify TvT orders `[18 factory]` and `[19 refinery #:total 2]` strictly BEFORE `[20 expand]`
+  ;; 2. Verify TvT orders Rax-first (`[16 barracks]` before `[16 refinery]`) and Natural CC before `[20 factory]`
   (define tvt-pb (lookup-playbook-by-id 'TvT-DOUBLE-GAS-111-RAVEN-TANK))
   (define tvt-step-syms (map bo-step-target-sym (bo-playbook-steps tvt-pb)))
+  (define rax-idx (index-of tvt-step-syms 'barracks))
+  (define gas-idx (index-of tvt-step-syms 'refinery))
   (define fac-idx (index-of tvt-step-syms 'factory))
   (define exp-idx (index-of tvt-step-syms 'command-center))
-  (check-true (and (integer? fac-idx) (integer? exp-idx) (< fac-idx exp-idx))
-              "w24-p2-8: TvT-DOUBLE-GAS-111-RAVEN-TANK places [18 factory] strictly before [20 expand]")
+  (check-true (and (integer? rax-idx) (integer? gas-idx) (< rax-idx gas-idx)
+                   (integer? fac-idx) (integer? exp-idx) (< exp-idx fac-idx))
+              "w56-p0-3: TvT-DOUBLE-GAS-111-RAVEN-TANK places [16 barracks] before [16 refinery] and Natural CC before [20 factory]")
 
   ;; 3. `#15` Contested base breach `sav=bunker` starvation guard (`< 150M` + open `barracks`/`factory` slots)
   (define anti-proxy-pb (lookup-playbook-by-id 'TvX-ANTI-PROXY-BUNKER-TANK))
@@ -8464,6 +8467,157 @@
                                        (eq? (ledger-request-action-kind r) 'expand)))
                       (ledger-committed-requests ldg-t-9m-breached))
                "w55-l2-2d: Breached 9:00 Terran does NOT greedily commit 4th CC while defending active base breach"))
+
+;; =============================================================================
+;; Wave 56 Lane 1 (`W56-P0-3`): Opening Sharpness, Zero-Gap P/T Worker Continuity,
+;;   Peaceful 3rd-Nexus Release, & Precision 2-Base Zerg `early-pool?` Gate
+;; =============================================================================
+(printf "[W56-L1] Verifying Wave 56 Lane 1 Opening Sharpness (Worker Continuity, PvZ/PvT 3rd Release, & ZvZ 2-Base Ling Gate)...\n")
+(let ()
+  ;; (1) Pre-handoff Protoss saving for 400M 3rd Nexus at 180M commits Probes on idle Nexuses instead of stalling!
+  (define st-p-cont (make-macro-engine-state))
+  (define pvz-pb-w56 (lookup-playbook-by-id 'PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON))
+  (define rdy-pvz-2b
+    (hasheq 'nexus 2 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1
+            'stargate 1 'robotics-facility 1 'shield-battery 1))
+  (define out-p-cont
+    (step-macro-engine!
+     st-p-cont
+     (mk-step-input #:frame 4900 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 180 #:gas 90 #:supply-used 36 #:supply-cap 54
+                    #:mineral-harvesters 24 #:gas-harvesters 6
+                    #:ready-bldgs rdy-pvz-2b #:total-bldgs rdy-pvz-2b
+                    #:open-slots (hasheq 'worker 24 'townhall-any 2 'gateway 1 'stargate 1)
+                    #:units (hasheq 'probe 30 'adept 1 'oracle 1)
+                    #:produced-units (hasheq 'probe 30 'adept 1 'oracle 1)
+                    #:pending-upgrades '(warp-gate-research)
+                    #:override-playbook pvz-pb-w56
+                    #:owm (mk-owm-summary #:frame 4900 #:enemy-race 'Zerg #:confirmed-bases 2))))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-p-cont) 'probe)
+                   (reservations-have-sym? (macro-step-output-reservations out-p-cont) 'nexus))
+              "w56-l1-1a: Pre-handoff 2-base Protoss at 180M keeps training Probes while reserving 400M 3rd Nexus")
+
+  ;; (2) Pre-handoff cheese playbook preserves its worker-cap and NEVER triggers macro worker continuity!
+  (define st-ch-cap (make-macro-engine-state))
+  (define p4g-pb-w56 (lookup-playbook-by-id 'pvt-proxy-4gate-zealot-stalker))
+  (define rdy-p4g
+    (hasheq 'nexus 1 'pylon 2 'gateway 2 'assimilator 1 'cybernetics-core 1))
+  (define out-ch-cap
+    (step-macro-engine!
+     st-ch-cap
+     (mk-step-input #:frame 2200 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 110 #:gas 40 #:supply-used 22 #:supply-cap 31
+                    #:mineral-harvesters 16 #:gas-harvesters 3
+                    #:ready-bldgs rdy-p4g #:total-bldgs rdy-p4g
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 1)
+                    #:units (hasheq 'probe 19 'stalker 1)
+                    #:produced-units (hasheq 'probe 19 'stalker 1)
+                    #:override-playbook p4g-pb-w56)))
+  (check-false (orders-have-sym? (macro-step-output-orders out-ch-cap) 'probe)
+               "w56-l1-1b: Cheese playbook at worker-cap=19 does NOT trigger bo-opening-worker-continuity")
+
+  ;; (3) Peaceful unscouted PvT releases 3rd Nexus at 4:25 (265s >= 260s) instead of holding until 6:30 (390s)!
+  (define st-pvt-b3 (make-macro-engine-state))
+  (define pvt-pb-w56 (lookup-playbook-by-id 'PvT-19-NEXUS-BLINK-COLOSSUS))
+  (define rdy-pvt-2b
+    (hasheq 'nexus 2 'pylon 4 'gateway 3 'assimilator 2 'cybernetics-core 1
+            'twilight-council 1 'robotics-facility 1))
+  (define owm-unscouted-t
+    (mk-owm-summary #:frame 5936 #:enemy-race 'Terran #:confirmed-bases 1 #:prod-cnt 1
+                    #:stopped-expanding? #f))
+  (define out-pvt-b3
+    (step-macro-engine!
+     st-pvt-b3
+     (mk-step-input #:frame 5936 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 420 #:gas 120 #:supply-used 42 #:supply-cap 62
+                    #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs rdy-pvt-2b #:total-bldgs rdy-pvt-2b
+                    #:open-slots (hasheq 'worker 28 'townhall-any 0 'gateway 2)
+                    #:units (hasheq 'probe 34 'adept 1 'stalker 3 'observer 1)
+                    #:produced-units (hasheq 'probe 34 'adept 1 'stalker 3 'observer 1)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:pending-upgrades '(blink)
+                    #:override-playbook pvt-pb-w56
+                    #:owm owm-unscouted-t)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-pvt-b3) 'nexus)
+              "w56-l1-2a: Peaceful unscouted PvT at 4:25 (5936f) commits 3rd Nexus instead of 6:30 hold")
+
+  ;; (4) Verified 1-base Terran (confirmed-empty Natural) STILL holds Protoss 3rd Nexus at 4:25!
+  (define st-pvt-1b (make-macro-engine-state))
+  (define owm-ver-1b-t
+    (mk-owm-summary #:frame 5936 #:enemy-race 'Terran #:confirmed-bases 1 #:prod-cnt 1
+                    #:stopped-expanding? #t))
+  (define out-pvt-1b
+    (step-macro-engine!
+     st-pvt-1b
+     (mk-step-input #:frame 5936 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 420 #:gas 120 #:supply-used 42 #:supply-cap 62
+                    #:mineral-harvesters 28 #:gas-harvesters 6
+                    #:ready-bldgs rdy-pvt-2b #:total-bldgs rdy-pvt-2b
+                    #:open-slots (hasheq 'worker 28 'townhall-any 0 'gateway 2)
+                    #:units (hasheq 'probe 34 'adept 1 'stalker 3 'observer 1)
+                    #:produced-units (hasheq 'probe 34 'adept 1 'stalker 3 'observer 1)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:pending-upgrades '(blink)
+                    #:override-playbook pvt-pb-w56
+                    #:owm owm-ver-1b-t)))
+  (check-false (orders-have-sym? (macro-step-output-orders out-pvt-1b) 'nexus)
+               "w56-l1-2b: Verified 1-base Terran (stopped-expanding) still holds Protoss 3rd Nexus at 4:25")
+
+  ;; (5) Zerg early-pool? precision: 2-base Zerg opponent with 6 standard 2:25 Lings does NOT abort ZvZ 3rd Hatch,
+  ;;     while 1-base Lings (<=2:50) and 2-base >=10 Speedling flood STILL trigger early-pool?!
+  (define rdy-zvz-2b (hasheq 'hatchery 2 'extractor 1 'spawning-pool 1))
+  (define fp-zvz-calm-6lings
+    (build-frame-perception
+     3248
+     (list (mk-fp-unit 1 'drone 32.0 32.0) (mk-fp-unit 2 'queen 36.0 32.0))
+     (list (mk-fp-unit 10 'hatchery 32.0 32.0) (mk-fp-unit 11 'hatchery 52.0 32.0))
+     (for/list ([i (in-range 6)])
+       (mk-fp-unit (+ 800 i) 'zergling (+ 105.0 (* 0.5 i)) 95.0 #:hp 35.0 #:max-hp 35.0))
+     (list (mk-fp-unit 901 'hatchery 160.0 160.0) (mk-fp-unit 902 'hatchery 140.0 160.0))
+     #:race 'Zerg #:minerals 320 #:vespene 20 #:supply-used 28 #:supply-cap 36))
+  (define owm-zvz-2b-6l
+    (mk-owm-summary #:frame 3248 #:enemy-race 'Zerg #:confirmed-bases 2 #:prod-cnt 1
+                    #:known-units (hasheq 'zergling 6)))
+  (define st-zvz-calm (make-macro-engine-state))
+  (define inp-zvz-calm
+    (mk-step-input #:frame 3248 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 320 #:gas 20 #:supply-used 28 #:supply-cap 44
+                   #:mineral-harvesters 18 #:gas-harvesters 3
+                   #:ready-bldgs rdy-zvz-2b #:total-bldgs rdy-zvz-2b
+                   #:units (hasheq 'drone 21 'queen 2 'zergling 6 'overlord 4)
+                   #:produced-units (hasheq 'drone 21 'queen 2 'zergling 6 'overlord 4)
+                   #:pending-upgrades '(metabolic-boost)
+                   #:perception fp-zvz-calm-6lings #:owm owm-zvz-2b-6l))
+  (define-values (_w-zcalm sc-zcalm) (build-bo-eval-world-and-scouts st-zvz-calm inp-zvz-calm))
+  (define out-zvz-calm (step-macro-engine! st-zvz-calm inp-zvz-calm))
+  (check-false (bo-scout-signals-enemy-early-pool? sc-zcalm)
+               "w56-l1-3a: 2-base Zerg opponent with 6 standard mid-map Lings at 2:25 does NOT false-trigger early-pool?")
+  (check-true (and (eq? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-zvz-calm)))
+                        'ZvZ-16-HATCH-BANE-ROACH)
+                   (orders-have-sym? (macro-step-output-orders out-zvz-calm) 'hatchery))
+              "w56-l1-3b: Standard 2-base ZvZ stays on ZvZ-16-HATCH-BANE-ROACH and commits 28-supply 3rd Hatchery")
+
+  ;; Positive controls: 1-base Lings at 2:00 AND 2-base >=10 Ling flood at 2:25 STILL trigger early-pool? = #t!
+  (define-values (_w-z1b sc-z1b)
+    (build-bo-eval-world-and-scouts
+     (make-macro-engine-state)
+     (mk-step-input #:frame 2688 #:race 'Zerg #:enemy-race 'Zerg
+                    #:minerals 180 #:gas 20 #:supply-used 20 #:supply-cap 22
+                    #:ready-bldgs rdy-zvz-2b #:total-bldgs rdy-zvz-2b
+                    #:owm (mk-owm-summary #:frame 2688 #:enemy-race 'Zerg #:confirmed-bases 1
+                                          #:known-units (hasheq 'zergling 4)))))
+  (define-values (_w-zflood sc-zflood)
+    (build-bo-eval-world-and-scouts
+     (make-macro-engine-state)
+     (mk-step-input #:frame 3248 #:race 'Zerg #:enemy-race 'Zerg
+                    #:minerals 180 #:gas 20 #:supply-used 24 #:supply-cap 36
+                    #:ready-bldgs rdy-zvz-2b #:total-bldgs rdy-zvz-2b
+                    #:owm (mk-owm-summary #:frame 3248 #:enemy-race 'Zerg #:confirmed-bases 2
+                                          #:known-units (hasheq 'zergling 10)))))
+  (check-true (and (bo-scout-signals-enemy-early-pool? sc-z1b)
+                   (bo-scout-signals-enemy-early-pool? sc-zflood))
+              "w56-l1-3c: Genuine 1-base early pool and 2-base >=10 Speedling flood still trigger early-pool?"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

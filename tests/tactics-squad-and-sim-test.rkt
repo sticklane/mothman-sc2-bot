@@ -4456,6 +4456,153 @@
   (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-off52)
                "W52-P0-3: Off-screen Pass 0d enforces strict 403f siege dwell (+200f < 403f) when enemy combat is <=22.0t"))
 
+(test-case "W56-P0-2: Bio Stimpack anti-spam (non-Stimmed, >=45% HP, <=11t enemy combat, 120f cadence w/ 40% bypass)"
+  (define st-s56 (make-squad-ability-state))
+  (define bud-s56 (make-default-fairplay-tactical-budget
+                   #:frame 2000 #:cam-x 60.0 #:cam-y 60.0 #:viewport-w 28.0 #:viewport-h 20.0
+                   #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 3))
+  ;; (a) Never Stim in 'stage or against buildings only
+  (define bio-stage (for/list ([i (in-range 6)]) (mk-unit (+ 126001 i) 'marine (+ 58.0 (* 0.4 i)) 60.0)))
+  (define e-zel-near (list (mk-unit 126901 'zealot 64.0 60.0)))
+  (define-values (bs-stage _a0)
+    (step-squad-abilities! st-s56 (build-frame-perception 2000 bio-stage '() e-zel-near '() #:race 'Terran)
+                           (squad-view 'main-army 'stage (map (lambda (u) (hash-ref u 'id)) bio-stage) #f 59.0 60.0 8.0 #f)
+                           bud-s56 (make-order-ledger) #:ally-upgrades '(stimpack)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-stage)
+               "W56-P0-2: Must NEVER fire Stimpack in 'stage")
+  (define e-bldg-only (list (mk-bldg 126902 'pylon 64.0 60.0)))
+  (define-values (bs-bldg _a1)
+    (step-squad-abilities! st-s56 (build-frame-perception 2004 bio-stage '() '() e-bldg-only #:race 'Terran)
+                           (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) bio-stage) #f 59.0 60.0 8.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-s56 [frame 2004])
+                           (make-order-ledger) #:ally-upgrades '(stimpack)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-bldg)
+               "W56-P0-2: Must NOT fire Stimpack against structures with 0 real enemy combat")
+
+  ;; (b) Exclude already-Stimmed (Marine 'stimpack/27, Marauder 'stimpack-marauder/24), <45% HP (<=20 Marine / <=50 Marauder), and >11t Bio
+  (define bio-mixed
+    (list (mk-unit 126101 'marine 58.0 60.0 #:hp 45.0 #:max-hp 45.0)                                         ; eligible
+          (hash-set (mk-unit 126102 'marine 58.5 60.0 #:hp 45.0 #:max-hp 45.0) 'buffs '(stimpack))          ; already stimmed
+          (hash-set (mk-unit 126103 'marauder 58.5 60.5 #:hp 125.0 #:max-hp 125.0) 'buffs '(24))            ; BuffId 24 Marauder stimmed
+          (mk-unit 126104 'marine 59.0 60.0 #:hp 20.0 #:max-hp 45.0)                                        ; <45% HP Marine
+          (mk-unit 126105 'marauder 59.0 60.5 #:hp 50.0 #:max-hp 125.0)                                     ; <45% HP Marauder
+          (mk-unit 126106 'marine 50.0 60.0 #:hp 45.0 #:max-hp 45.0)                                        ; 14.0t > 11.0t from enemy
+          (mk-unit 126107 'marauder 58.0 60.5 #:hp 90.0 #:max-hp 125.0)))                                   ; eligible
+  (define-values (bs-mix _a2)
+    (step-squad-abilities! st-s56 (build-frame-perception 2010 bio-mixed '() e-zel-near '() #:race 'Terran)
+                           (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) bio-mixed) #f 58.0 60.0 10.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-s56 [frame 2010])
+                           (make-order-ledger) #:ally-upgrades '(stimpack)))
+  (define stim-b-mix (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-mix))
+  (check-not-false stim-b-mix "W56-P0-2: Eligible fresh healthy Bio <=11t must Stim")
+  (check-equal? (sort (tactical-command-batch-unit-tags stim-b-mix) <) '(126101 126107)
+                "W56-P0-2: Only non-Stimmed, >=45% HP, <=11t Bio tags may receive Stimpack")
+
+  ;; (c) 120f squad-level cadence blocks 1-2 reinforcement re-spam (<40% un-Stimmed), allows >=40% fresh wave
+  (define st-cad (make-squad-ability-state))
+  (define wave1 (for/list ([i (in-range 8)]) (mk-unit (+ 126201 i) 'marine (+ 58.0 (* 0.3 i)) 60.0)))
+  (define-values (bs-w1 _ac1)
+    (step-squad-abilities! st-cad (build-frame-perception 2200 wave1 '() e-zel-near '() #:race 'Terran)
+                           (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) wave1) #f 59.0 60.0 8.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-s56 [frame 2200])
+                           (make-order-ledger) #:ally-upgrades '(stimpack)))
+  (check-not-false (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-w1))
+  ;; +30f later (<120f): 2 fresh reinforcements join 8 already-Stimmed (2/10 = 20% < 40%) -> NO Stim spam!
+  (define wave1-plus2
+    (append (map (lambda (u) (hash-set u 'buffs '(stimpack))) wave1)
+            (list (mk-unit 126221 'marine 59.0 60.5) (mk-unit 126222 'marine 59.3 60.5))))
+  (define-values (bs-w1p2 _ac2)
+    (step-squad-abilities! st-cad (build-frame-perception 2230 wave1-plus2 '() e-zel-near '() #:race 'Terran)
+                           (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) wave1-plus2) #f 59.0 60.0 8.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-s56 [frame 2230])
+                           (make-order-ledger) #:ally-upgrades '(stimpack)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-w1p2)
+               "W56-P0-2: 120f squad cadence must suppress Stim re-spam when <40% of Bio cohort is un-Stimmed")
+  ;; +40f later (<120f): 7 fresh Marines arrive (7/15 = 46.7% >= 40%) -> Stim ONLY the 7 un-Stimmed Marines!
+  (define wave2-fresh (for/list ([i (in-range 7)]) (mk-unit (+ 126231 i) 'marine (+ 58.0 (* 0.3 i)) 61.0)))
+  (define wave1-plus7 (append (map (lambda (u) (hash-set u 'buffs '(stimpack))) wave1) wave2-fresh))
+  (define-values (bs-w1p7 _ac3)
+    (step-squad-abilities! st-cad (build-frame-perception 2240 wave1-plus7 '() e-zel-near '() #:race 'Terran)
+                           (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) wave1-plus7) #f 59.0 60.0 8.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-s56 [frame 2240])
+                           (make-order-ledger) #:ally-upgrades '(stimpack)))
+  (define stim-b-w2 (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'stimpack)) bs-w1p7))
+  (check-not-false stim-b-w2 "W56-P0-2: >=40% un-Stimmed active Bio cohort bypasses 120f cadence")
+  (check-equal? (length (tactical-command-batch-unit-tags stim-b-w2)) 7
+                "W56-P0-2: Wave-bypass Stim must include ONLY the 7 un-Stimmed Marines"))
+
+(test-case "W56-P1-5A: Widow Mine >=358f burrow dwell under <=18t visible/remembered enemies & post-shot reload reposition"
+  (define st-wm56 (make-squad-ability-state))
+  (define wm-bur (mk-unit 127001 'widow-mine-burrowed 60.0 60.0 #:burrowed? #t))
+  (define far-bio (list (mk-unit 127010 'marine 82.0 60.0) (mk-unit 127011 'marine 82.5 60.0))) ; 22t away
+  (define e-17t (list (mk-unit 127901 'stalker 77.0 60.0))) ; 17.0t <= 18.0t
+  (define bud-wm56 (make-default-fairplay-tactical-budget
+                    #:frame 5000 #:cam-x 60.0 #:cam-y 60.0 #:viewport-w 24.0 #:viewport-h 18.0
+                    #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 3))
+  ;; Stamp burrow at f=5000
+  (hash-set! (squad-ability-state-mode-last-frame-ht st-wm56) 127001 5000)
+  (sync-unit-mode-tracker! (squad-ability-state-mode-tracker st-wm56) (list wm-bur) e-17t 5000)
+  ;; (a) At f=5200 (+200f < 358f) with enemy at 17t across 'stage/'commit/'retreat: NEVER unburrow loaded mine!
+  (for ([st-sym (in-list '(stage commit retreat))])
+    (define-values (bs-hold _aw)
+      (step-squad-abilities! st-wm56
+                             (build-frame-perception 5200 (cons wm-bur far-bio) '() e-17t '() #:race 'Terran)
+                             (squad-view 'main-army st-sym '(127001 127010 127011) #f 60.0 60.0 12.0 #f)
+                             (struct-copy fairplay-tactical-budget bud-wm56 [frame 5200])
+                             (make-order-ledger)))
+    (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-hold)
+                 (format "W56-P1-5A: Loaded Widow Mine must hold burrowed during ~a with enemy <=18t" st-sym)))
+  ;; (b) Enemy steps into fog at f=5240 (remembered <=15s!): STILL holds burrowed!
+  (define-values (bs-mem _awm)
+    (step-squad-abilities! st-wm56
+                           (build-frame-perception 5240 (cons wm-bur far-bio) '() '() '() #:race 'Terran)
+                           (squad-view 'main-army 'stage '(127001 127010 127011) #f 60.0 60.0 12.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-wm56 [frame 5240])
+                           (make-order-ledger)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-mem)
+               "W56-P1-5A: Burrowed Widow Mine must hold while remembered enemy <=18t within 15s and <358f dwell")
+  ;; (c) After >=358f dwell & >15s memory expiry (f=5600, 0 enemies within 20t, army 22t away): unburrows cleanly!
+  (define-values (bs-clr _awc)
+    (step-squad-abilities! st-wm56
+                           (build-frame-perception 5600 (cons wm-bur far-bio) '() '() '() #:race 'Terran)
+                           (squad-view 'main-army 'stage '(127001 127010 127011) #f 60.0 60.0 12.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-wm56 [frame 5600])
+                           (make-order-ledger)))
+  (check-true (not (not (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-clr)))
+              "W56-P1-5A: Widow Mine unburrows cleanly once >=358f dwell elapsed and enemies >20t clear")
+  ;; (d) Post-shot reload (Sentinel Missile on 29s cd) with nearby friendly Bio -> unburrows to reposition!
+  (define st-wm-rel (make-squad-ability-state))
+  (hash-set! (squad-ability-state-mode-last-frame-ht st-wm-rel) 127002 6000)
+  (define wm-reloading (hash-set (mk-unit 127002 'widow-mine-burrowed 60.0 60.0 #:burrowed? #t) 'weapon-cooldown 25.0))
+  (define near-bio (list (mk-unit 127020 'marine 56.0 60.0) (mk-unit 127021 'marine 56.0 60.5)))
+  (define-values (bs-rel _awr)
+    (step-squad-abilities! st-wm-rel
+                           (build-frame-perception 6040 (cons wm-reloading near-bio) '() e-17t '() #:race 'Terran)
+                           (squad-view 'main-army 'commit '(127002 127020 127021) #f 58.0 60.0 6.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-wm56 [frame 6040])
+                           (make-order-ledger)))
+  (check-true (not (not (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-rel)))
+              "W56-P1-5A: Widow Mine on 29s post-shot Sentinel Missile reload unburrows to reposition behind Bio"))
+
+(test-case "W56-P1-5B: step-squad-abilities! lifts rem-batches so >=4 ready Ravagers emit 4 CorrosiveBiles in one step"
+  (define st-rb56 (make-squad-ability-state))
+  (define ravs-4
+    (for/list ([i (in-range 4)]) (mk-unit (+ 128001 i) 'ravager 60.0 (+ 58.5 (* 1.0 i)))))
+  (define e-bunk-tank
+    (list (mk-unit 128901 'siege-tank-sieged 67.5 59.5 #:hp 175.0 #:max-hp 175.0)
+          (hash-set* (mk-bldg 128902 'bunker 67.5 61.5) 'hp 400.0 'max-hp 400.0)))
+  (define bud-rb56 (make-default-fairplay-tactical-budget
+                    #:frame 7000 #:cam-x 64.0 #:cam-y 60.0 #:viewport-w 24.0 #:viewport-h 18.0
+                    #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 2))
+  (define-values (bs-rb56 _arb)
+    (step-squad-abilities! st-rb56
+                           (build-frame-perception 7000 ravs-4 '() (list (first e-bunk-tank)) (list (second e-bunk-tank)) #:race 'Zerg)
+                           (squad-view 'main-army 'commit '(128001 128002 128003 128004) #f 60.0 60.0 8.0 #f)
+                           bud-rb56 (make-order-ledger) #:max-batches 2))
+  (define bile-bs (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'corrosive-bile)) bs-rb56))
+  (check-equal? (length bile-bs) 4
+                (format "W56-P1-5B: 4 ready Ravagers must emit 4 CorrosiveBiles cleanly (got ~a)" (length bile-bs))))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

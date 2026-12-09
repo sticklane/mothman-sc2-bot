@@ -257,8 +257,9 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 50 canonical Canary-50 scenarios are registered and Wave 34..55 physics + telemetry pass"
-  (check-equal? (length CANONICAL-CANARY50-SCENARIOS) 50)
+(test-case "all 52 canonical Canary-52 scenarios are registered and Wave 34..56 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY52-SCENARIOS) 52)
+  (check-equal? CANONICAL-CANARY50-SCENARIOS CANONICAL-CANARY52-SCENARIOS)
   (check-equal? CANONICAL-CANARY48-SCENARIOS CANONICAL-CANARY50-SCENARIOS)
   (check-equal? CANONICAL-CANARY46-SCENARIOS CANONICAL-CANARY48-SCENARIOS)
   (check-equal? CANONICAL-CANARY44-SCENARIOS CANONICAL-CANARY48-SCENARIOS)
@@ -587,6 +588,24 @@
   (check-equal? (hash-ref (canary-world-script-state w46) 'w46-hatch-rally-211-cmds 0) 1)
   (check-equal? (canary-bldg-rally-x h46) 50.0)
   (check-equal? (canary-bldg-rally-y h46) 36.0)
+
+  ;; Wave 56 Canary-52 physics check: CANONICAL-CANARY52-SCENARIOS = 52, Infestor Neural 249, & extra buffs
+  (check-equal? (length CANONICAL-CANARY52-SCENARIOS) 52)
+  (define w56 (make-canary-world 'w56_pro_openings_forward_warpin_prism_widow_mine_dwell_bile_snipe_and_neural
+                                 'unit_w56 'Zerg 'Terran))
+  (set-canary-world-researched-upgrades! w56 '(neural-parasite))
+  (define inf56 (spawn-unit! w56 1 'infestor 90.0 90.0))
+  (set-canary-unit-energy! inf56 125.0)
+  (define ebc56 (spawn-unit! w56 2 'battlecruiser 97.5 90.0 #:order-ab 18))
+  (execute-wire-commands!
+   w56
+   (fairplay-step-result
+    #f
+    (list (fairplay-unit-cmd 249 'unit 97.5 90.0 (canary-unit-tag ebc56) (list (canary-unit-tag inf56)) #f))
+    (mk-fb 240 94.0 90.0)
+    (fairplay-telemetry 1 0 1 1 0 0 0 0.0 0.0 0.0)))
+  (check-equal? (hash-ref (canary-world-script-state w56) 'w56-s52-neural-249 0) 1)
+  (check-true (<= (canary-unit-energy inf56) 26.0))
 
   (define sr
     (run-canary-subrun 'all_scout_peel_and_poke_harvest_parity 'short_smoke 'Zerg 'Zerg 85.0 #:dt-frames 8))

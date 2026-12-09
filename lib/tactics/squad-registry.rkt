@@ -4147,6 +4147,52 @@
          (for/and ([he (in-list home-enemies)])
            (enemy-rec-flying? he))))
 
+  ;; W56-P0-2B (#5185188): Prevent winning late-game closeout 'main-army home-recall yo-yo on tiny perimeter pokes.
+  ;; When >=1.50x global army value, >=60 supply, >=3 grounded THs (>=2 unbreached), and home poke <=12.0 sup
+  ;; (<0.25x main-army sup), route fresh 'reinforce-staging / 'home-defense spawns to clear the poke while
+  ;; 'main-army stays committed on finishing the opponent!
+  (define decisive-closeout-small-home-poke?
+    (and home-breach?
+         (not skirmish-mode?)
+         (not last-th-existential-breach?)
+         (not core-th-critically-breached?)
+         (>= grounded-th-cnt 3) ; pro-data: >=3 grounded TownHalls ensures >=2 safe bases during perimeter poke
+         (let* ([main-dcp (filter (lambda (ee) (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed))))
+                                  (entries-for 'main-army))]
+                [msup-dcp (for/fold ([ms 0.0]) ([ee (in-list main-dcp)]) (fl+ ms (flmax 0.5 (fp-entry-sup ee))))]
+                [enemy-home-poke-sup
+                 (if (null? real-home-combat-enemies)
+                     (exact->inexact (length home-enemies))
+                     (for/fold ([es 0.0]) ([he (in-list real-home-combat-enemies)])
+                       (define esym (rec-sym he))
+                       (define uh (rec-hash he))
+                       (define base-s
+                         (if (fp-entry? he)
+                             (flmax 0.5 (fp-entry-sup he))
+                             (flmax 0.5 (to-fl (sc2-supply-cost esym 1) 1.0)))) ; physics: >=0.5 min unit supply
+                       (define cargo-s
+                         (if (memq esym '(medivac warp-prism warp-prism-phasing overlord-transport))
+                             (to-fl (and (hash? uh) (hash-ref uh 'cargo-space-taken 0)) 0.0) ; physics: loaded drop supply
+                             0.0))
+                       (fl+ es (fl+ base-s cargo-s))))]
+                [unbreached-th-cnt
+                 (for/sum ([th (in-list grounded-ally-ths-pre)])
+                   (define tx0 (rec-x th (car home-xy)))
+                   (define ty0 (rec-y th (cdr home-xy)))
+                   (if (for/or ([he (in-list real-home-combat-enemies)])
+                         (fl<= (dist2d tx0 ty0 (rec-x he tx0) (rec-y he ty0)) 16.0)) ; physics: <=16.0t TownHall breach radius
+                       0 1))]
+                [ally-val-dcp (flmax (fp-ally-army-val fp) (fl* total-combat-sup 62.5))] ; physics: 62.5 res/supply army value floor
+                [enemy-val-dcp (flmax 150.0 (flmax (fp-enemy-visible-army-val fp)
+                                                   (flmax 0.0 (owm-tactical-context-believed-army-val owm-ctx))))]
+                [global-parity-dcp (fl/ ally-val-dcp enemy-val-dcp)])
+           (and (pair? main-dcp)
+                (>= unbreached-th-cnt 2) ; physics: >=2 unbreached TownHalls (not threatening last 2 THs)
+                (fl>= (flmax msup-dcp total-combat-sup) TVT-LATE-CLOSEOUT-MIN-SUPPLY) ; pro-data: >=60.0 combat supply
+                (fl>= global-parity-dcp 1.50) ; governor-param: >=1.50x global army value decisive closeout lead
+                (fl<= enemy-home-poke-sup 12.0) ; pro-data: <=12.0 enemy supply small perimeter poke
+                (fl< enemy-home-poke-sup (fl* 0.25 (flmax 1.0 msup-dcp))))))) ; governor-param: <0.25x main-army supply
+
   (when home-breach?
     (define (non-worker-def-entry? ee)
       (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed))))
@@ -4205,7 +4251,8 @@
                                       #:chokes chokes
                                       #:allow-orbital-scan? (macro-tactical-intent-allow-orbital-scan? intent)
                                       #:posture 'defend-rush))
-    (when (and (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
+    (when (and (not decisive-closeout-small-home-poke?) ; W56-P0-2B: never yank winning late-game main-army for <=12-sup poke
+               (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
                (or (null? hd-tags)
                    (fl< (sim-verdict-trade-ratio hd-verdict) 1.0) ; governor-param: 1.0x parity floor
                    (fl< (sim-verdict-surviving-value-frac hd-verdict) 0.35))) ; governor-param: home defense emergency threshold
@@ -4223,7 +4270,7 @@
                        (entries-for 'reinforce-staging)))
            (filter non-worker-def-entry? (entries-for 'main-army)))))
     ;; When two own bases are breached > 24t apart by real combat raiders, split closer defenders into MainArmy
-    (when (and secondary-home-breach-pt (not outer-siege-regroup?) (not home-def-trickle-muster-hold?))
+    (when (and secondary-home-breach-pt (not decisive-closeout-small-home-poke?) (not outer-siege-regroup?) (not home-def-trickle-muster-hold?))
       (define hx2 (car secondary-home-breach-pt))
       (define hy2 (cdr secondary-home-breach-pt))
       (for ([ee (in-list (entries-for 'home-defense))])
@@ -4599,7 +4646,7 @@
           (pair? reinf-entries0)
           (fl>= rsup0 (if last-stand-breach? 2.0 4.0))) ; pro-data: counter-wave / last-stand release into active defense
      (define release-sid
-       (if (pair? (entries-for 'home-defense)) 'home-defense 'main-army))
+       (if (or decisive-closeout-small-home-poke? (pair? (entries-for 'home-defense))) 'home-defense 'main-army))
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) release-sid frame))]
     [(fl< msup0 CONVOY-MIN-SUPPLY)
@@ -5727,9 +5774,10 @@
             (owm-tactical-context-urgent-scout-xy owm-ctx)]
            [(and (eq? sid 'main-army) outer-siege-regroup?)
             stage-anchor]
-           [(and (eq? sid 'main-army) secondary-home-breach-pt)
+           [(and (eq? sid 'main-army) secondary-home-breach-pt (not decisive-closeout-small-home-poke?))
             secondary-home-breach-pt]
            [(and (eq? sid 'main-army)
+                 (not decisive-closeout-small-home-poke?)
                  squad-in-own-terr?
                  squad-home-raider-26?
                  (pair? squad-home-enemies))
@@ -7676,7 +7724,7 @@
               (or (memq erace '(Terran terran))
                   (>= (max eval-vis-sieged-tanks sq-own-tank-vis-sieged-18t) 1)) ; physics: TvT or Tank-line late-game standoff
               (not skirmish-mode?)
-              (not home-breach?)
+              (or (not home-breach?) decisive-closeout-small-home-poke?) ; W56-P0-2B: tiny <=12-sup perimeter poke never aborts closeout push
               (not core-main-th-breached-10t?)
               (not winning-endgame-sweep-active?) ; preserve W49-OPEN-3 0-vis pad/corner sweep rotation
               (not zero-army-endgame-cleanup?)
