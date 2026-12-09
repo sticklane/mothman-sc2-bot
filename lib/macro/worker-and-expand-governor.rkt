@@ -94,6 +94,11 @@
 (define WE-ATTRITION-BLEED-LOST-VAL   750.0)  ; physics: >= 750 own resources lost in rolling 60s marks heavy bleed
 (define WE-ATTRITION-BLEED-MAX-RATIO  0.55)   ; governor-param: < 0.55x rolling-60s trade ratio triggers circuit-breaker
 (define WE-WORKER-LOSS-RECOVERY-MIN   6)      ; physics: >= 6 own workers lost triggers replacement priority when safe
+(define WE-CONFIRMED-RUSH-COMBAT-SUP  4.0)    ; physics: >= 4.0 enemy combat supply near home bases confirms real early rush
+(define WE-UNBREACHED-NAT-MAX-COMBAT  3.0)    ; physics: < 3.0 local enemy combat supply allows on-schedule Natural expansion
+(define WE-EARLY-PROXY-CHECK-RADIUS   36.0)   ; physics: 36.0t confirmed early proxy production / cannon-rush perimeter
+(define WE-EARLY-NAT-REACTIVE-SEC     105.0)  ; pro-data: 1:45 (105s) unbreached P/T Natural expansion recovery horizon
+(define WE-EARLY-NAT-SCHEDULE-SEC     118.0)  ; pro-data: 1:58 (118s) universal unbreached P/T Natural expansion safeguard
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -832,6 +837,12 @@
   (define (enemy-bldg-cnt-we sym)
     (max (ht-int enemy-kb-we sym 0)
          (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define enemy-est-bases
+    (max 1
+         (owm-estimated-enemy-bases owm)
+         (owm-control-signals-estimated-bases sig)
+         (if sum (opponent-world-summary-confirmed-bases sum) 1)))
   (define raw-owm-rush-floor
     (max (owm-inferred-proxy-rush-floor owm)
          (owm-control-signals-inferred-proxy-rush-floor sig)
@@ -839,9 +850,85 @@
   (define confirmed-reaper-rush?
     (and (>= (enemy-unit-cnt 'reaper) 2) ; pro-data: >= 2 observed Reapers confirms multi-Reaper pressure
          (>= raw-owm-rush-floor 0.78)))  ; pro-data: >= 0.78 calibrated Reaper rush floor
+  ;; W52-P0-1A: Distinguish real confirmed early proxy/rush (>= 4.0 enemy combat supply near bases,
+  ;; confirmed proxy production/cannon building <= 36t, worker rush, or confirmed 1-base high-prod scout)
+  ;; from a harmless 1-worker scout or unconfirmed fog prior so Natural CC/Nexus/Hatch never stalls to 305s.
+  (define home-combat-sup-36
+    (if (frame-perception? fp)
+        (let ([egrid (frame-perception-enemy-all-grid fp)]
+              [seen (make-hasheq)]
+              [sup-acc 0.0])
+          (define (accum-combat-within! qx qy rad)
+            (fp-grid-for-each-within
+             egrid qx qy rad
+             (lambda (e _d2)
+               (when (and (fp-entry-combat? e)
+                          (not (fp-entry-bldg? e))
+                          (not (hash-has-key? seen e)))
+                 (hash-set! seen e #t)
+                 (set! sup-acc (+ sup-acc (max 0.5 (fp-entry-sup e))))))
+             #:include-bldgs? #f))
+          (for ([th (in-list (frame-perception-ally-ths fp))]
+                #:when (and (hash? th)
+                            (not (eq? (hash-ref th 'flying? #f) #t))
+                            (not (eq? (hash-ref th 'is-flying #f) #t))
+                            (real? (hash-ref th 'x #f))
+                            (real? (hash-ref th 'y #f))))
+            (accum-combat-within! (exact->inexact (hash-ref th 'x))
+                                  (exact->inexact (hash-ref th 'y))
+                                  WE-EARLY-PROXY-CHECK-RADIUS))
+          (define nat-pt (and (hash? anchors-ht) (hash-ref anchors-ht 'natural #f)))
+          (when (and (pair? nat-pt) (real? (car nat-pt)) (real? (cdr nat-pt)))
+            (accum-combat-within! (exact->inexact (car nat-pt))
+                                  (exact->inexact (cdr nat-pt))
+                                  20.0)) ; physics: 20.0t Natural expansion pad combat check radius
+          sup-acc)
+        home-sup-34))
+  (define confirmed-proxy-bldg-36?
+    (or (and (frame-perception? fp)
+             (let ([ts (frame-perception-threat-summary fp)])
+               (and ts (threat-summary-proxy? ts))))
+        (and (opponent-world-model? owm)
+             (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+               (and (tracked-enemy-bldg-is-proxy? rec)
+                    (not (memq (tracked-enemy-bldg-canon-type rec)
+                               '(pylon engineering-bay))))))))
+  (define worker-rush-confirmed?
+    (or (and (bo-front-result? bo-front)
+             (eq? (bo-front-result-forced-posture bo-front) 'defend-worker-rush))
+        (and (frame-perception? fp)
+             (let ([ts (frame-perception-threat-summary fp)])
+               (and ts (threat-summary-worker-rush? ts))))))
+  (define early-enemy-prim-prod-obs
+    (+ (enemy-bldg-cnt-we 'barracks)
+       (enemy-bldg-cnt-we 'barracks-flying)
+       (enemy-bldg-cnt-we 'gateway)
+       (enemy-bldg-cnt-we 'warp-gate)))
+  (define confirmed-1base-high-prod?
+    (and (<= enemy-est-bases 1)
+         (or (>= early-enemy-prim-prod-obs 3) ; pro-data: >= 3 confirmed 1-base Rax/Gateways marks real 1-base rush
+             (and (eq? enemy-race 'Zerg)
+                  (< sec 240.0) ; pro-data: < 4:00 1-base Zergling/Roach rush confirmation
+                  (or (>= (enemy-unit-cnt 'zergling) 6) ; physics: >= 6 Zerglings on 1 base = 12-Pool rush
+                      (>= (enemy-unit-cnt 'roach) 2)))))) ; physics: >= 2 Roaches on 1 base = 1-base Roach rush
+  (define confirmed-early-proxy-or-rush?
+    (or worker-rush-confirmed?
+        confirmed-proxy-bldg-36?
+        confirmed-reaper-rush?
+        (>= home-combat-sup-36 WE-CONFIRMED-RUSH-COMBAT-SUP)
+        confirmed-1base-high-prod?))
+  (define unconfirmed-early-false-rush?
+    (and (frame-perception? fp)
+         (<= t-bases 1) ; pro-data: strictly 1-base early opening Natural expansion safeguard
+         (< frame 6720) ; pro-data: < 5:00 early opening window (stale-blind-defend-rush? handles >= 5:00)
+         (not confirmed-early-proxy-or-rush?)
+         (< home-combat-sup-36 WE-UNBREACHED-NAT-MAX-COMBAT)
+         (< imm-enemy-sup WE-CONFIRMED-RUSH-COMBAT-SUP)
+         (not under-attack?)))
   (define proxy-p
     (cond
       [confirmed-reaper-rush? raw-owm-rush-floor]
+      [unconfirmed-early-false-rush? 0.0] ; physics: 0 proxy bldgs & <3 combat sup near home never pins rush=0.99 from fog prior
       [(verified-proxy-or-missing-prod? owm fp enemy-race frame)
        (max 0.70 ; pro-data: >= 0.70 arrival probability on verified physical/scouted proxy
             raw-owm-rush-floor)]
@@ -857,7 +944,6 @@
   (define sat-ramp (clamp-fl (/ (exact->inexact (- workers 20)) 40.0) 0.15 0.85)) ; pro-data: 20->60 worker safety ramp
 
   ;; Situation Regime Inference from OWM (2-base/sharp timing vs capital-air/passive turtle)
-  (define anchors-ht (macro-step-input-anchors-xy input))
   (define enemy-static-fort-cnt
     (+ (enemy-bldg-cnt-we 'photon-cannon)
        (enemy-bldg-cnt-we 'shield-battery)
@@ -868,11 +954,6 @@
     (max (owm-control-signals-enemy-siege-or-turtle-count sig)
          (if sum (opponent-world-summary-enemy-siege-or-turtle-count sum) 0)
          (quotient enemy-static-fort-cnt 2))) ; pro-data: >= 6 static fortifications (>= 3 pairs) marks fortified turtle wall
-  (define enemy-est-bases
-    (max 1
-         (owm-estimated-enemy-bases owm)
-         (owm-control-signals-estimated-bases sig)
-         (if sum (opponent-world-summary-confirmed-bases sum) 1)))
   (define cap-breakdown (owm-capital-and-siege-breakdown owm))
   (define cap-air-cnt
     (max (ht-fl cap-breakdown 'capital-air-count 0.0)
@@ -1258,6 +1339,7 @@
                      (< ally-army-sup (* 0.85 s-safe)))) ; governor-param: uncovered rush deficit
             (or (and (eq? forced-p 'defend-rush)
                      (not stale-blind-defend-rush?)
+                     (not unconfirmed-early-false-rush?)
                      (or (<= r-bases 3) ; pro-data: <= 3 bases allows forced BO rush posture
                          (< sec 600.0) ; pro-data: < 10:00 allows forced BO rush posture
                          (>= home-val-34 BO-HOME-THREAT-VAL-34)))
@@ -1710,6 +1792,40 @@
       [(and (>= desired-bases-unclamped 6) (not b6-unlocked?))
        (max 5 t-bases)]
       [else desired-bases-unclamped]))
+  (define root-tech-ready-for-expand?
+    (case race
+      [(Zerg)    (> (count-equivalent-structures tot 'spawning-pool) 0)]
+      [(Protoss) (> (count-equivalent-structures tot 'cybernetics-core) 0)]
+      [else      (> (count-equivalent-structures tot 'barracks) 0)]))
+  (define same-step-exp-cnt
+    (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                 #:when (eq? (ledger-request-action-kind r) 'expand))
+         (ledger-request-count r))
+       (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
+                 #:when (eq? (ledger-request-action-kind (ledger-reservation-req rv)) 'expand))
+         (ledger-request-count (ledger-reservation-req rv)))))
+  (define reactive-anti-allin-pb?
+    (and (bo-playbook? pb)
+         (eq? (bo-playbook-archetype pb) 'defensive-anti-allin)))
+  (define early-nat-min-sec
+    (cond
+      [(eq? race 'Zerg) (min own-nat-pro-sec 70.0)] ; pro-data: unbreached Zerg Natural Hatchery <= 70s
+      [(or handoff-active? reactive-anti-allin-pb?) WE-EARLY-NAT-REACTIVE-SEC]
+      [else WE-EARLY-NAT-SCHEDULE-SEC]))
+  ;; W52-P0-1A: Unbreached 1-base Natural expansion safeguard (`~105-125s`, never stalling to 208..305s)
+  ;; when 0 proxy buildings lie within <= 36t and < 3.0 enemy combat supply threatens home.
+  (define unbreached-early-nat-due?
+    (and (= t-bases 1)
+         (= pend-bases 0)
+         (= same-step-exp-cnt 0)
+         (not (memq posture '(cheese-commit defend-worker-rush)))
+         (or (not cheese-meta) handoff-cap-expired?)
+         (not confirmed-early-proxy-or-rush?)
+         (< home-combat-sup-36 WE-UNBREACHED-NAT-MAX-COMBAT)
+         (not (and under-attack? (>= home-val-18 100.0))) ; physics: >= 100 inner-18t combat value = main mineral-line breach
+         (>= sec early-nat-min-sec)
+         (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE) ; physics: >= 16 workers ready for Natural expansion
+         root-tech-ready-for-expand?))
   (define one-base-stabilized-nat-due?
     (and (= t-bases 1)
          (= pend-bases 0)
@@ -1722,15 +1838,10 @@
   (define target-bases
     (min max-bases-cap
          (max desired-bases-raw
-              (if (or one-base-stabilized-nat-due? cheese-nat-pivot-due?) 2 1)))) ; pro-data: unlock Natural B*>=2 on 1-base stabilization or 200s cheese pivot
+              (if (or unbreached-early-nat-due? one-base-stabilized-nat-due? cheese-nat-pivot-due?) 2 1)))) ; pro-data: unlock Natural B*>=2 on unbreached 105..118s schedule, 1-base stabilization, or 200s cheese pivot
 
   (define max-pend-exp
     (if (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN) 2 1))
-  (define root-tech-ready-for-expand?
-    (case race
-      [(Zerg)    (> (count-equivalent-structures tot 'spawning-pool) 0)]
-      [(Protoss) (> (count-equivalent-structures tot 'cybernetics-core) 0)]
-      [else      (> (count-equivalent-structures tot 'barracks) 0)]))
   (define high-bank-expand-override?
     (and (or (and (>= t-bases 2)
                   (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom)
@@ -1793,6 +1904,7 @@
              (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
                  (and (eq? posture 'defend-rush)
                       (or high-bank-expand-override?
+                          unbreached-early-nat-due?
                           one-base-stabilized-nat-due?
                           saturated-3rd-expand-override?
                           unbreached-terran-3rd-cc-ok?
@@ -1800,6 +1912,7 @@
              (or (not cheese-followup?) root-tech-ready-for-expand?)
              (or (= t-bases 0)
                  (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
+                 unbreached-early-nat-due?
                  (and post-pressure-catchup?
                       (or (< t-bases 2)
                           (and (< t-bases enemy-est-bases)
@@ -1825,7 +1938,7 @@
   (define want-expand-now?
     (or (= t-bases 0)
         (and (or handoff-active? cheese-followup? post-pressure-catchup? cheese-nat-pivot-due?
-                 one-base-stabilized-nat-due? mined-out-emergency-expand?)
+                 unbreached-early-nat-due? one-base-stabilized-nat-due? mined-out-emergency-expand?)
              expand-safe?
              (< t-bases target-bases)
              (< pend-bases max-pend-exp))))
@@ -2320,7 +2433,7 @@
       [else 0]))
 
   (define catchup-nat-urgent?
-    (or (and (or post-pressure-catchup? one-base-stabilized-nat-due?)
+    (or (and (or post-pressure-catchup? unbreached-early-nat-due? one-base-stabilized-nat-due?)
              (< t-bases 2)
              (= pend-bases 0))
         mined-out-emergency-expand?))
@@ -2352,20 +2465,38 @@
                [(= t-bases 2) (hash-ref anchors 'third #f)]
                [else #f])))
       (define exp-xy
-        (if (and (pair? raw-exp-xy)
-                 (real? (car raw-exp-xy))
-                 (real? (cdr raw-exp-xy))
-                 (or (and (eq? race 'Terran) (= t-bases 2) (eq? posture 'defend-rush)) ; pro-data: build in-base 3rd CC under defend-rush
-                     (and (frame-perception? fp)
-                          (fp-grid-ormap-within
-                           (frame-perception-enemy-all-grid fp)
-                           (exact->inexact (car raw-exp-xy))
-                           (exact->inexact (cdr raw-exp-xy))
-                           16.0 ; physics: 16.0t visibly camped expansion pad clears rigid hint to pick alternate safe pad
-                           (lambda (e _d2) (not (fp-entry-true-worker? e)))
-                           #:include-bldgs? #t))))
-            #f
-            raw-exp-xy))
+        (cond
+          ;; W52-P0-1A: When an early Reaper/Ling/Stalker poke (<3 sup) contests Terran low ground,
+          ;; drop Natural CC safely in-base on high ground instead of stalling to 305s!
+          [(and (eq? race 'Terran)
+                (= t-bases 1)
+                (or (> home-combat-sup-36 0.0)
+                    (and (pair? raw-exp-xy)
+                         (real? (car raw-exp-xy))
+                         (real? (cdr raw-exp-xy))
+                         (frame-perception? fp)
+                         (fp-grid-ormap-within
+                          (frame-perception-enemy-all-grid fp)
+                          (exact->inexact (car raw-exp-xy))
+                          (exact->inexact (cdr raw-exp-xy))
+                          16.0 ; physics: 16.0t early poke on Natural pad redirects Terran CC to main high ground
+                          (lambda (e _d2) (not (fp-entry-true-worker? e)))
+                          #:include-bldgs? #t))))
+           (and (hash? anchors) (hash-ref anchors 'main #f))]
+          [(and (pair? raw-exp-xy)
+                (real? (car raw-exp-xy))
+                (real? (cdr raw-exp-xy))
+                (or (and (eq? race 'Terran) (= t-bases 2) (eq? posture 'defend-rush)) ; pro-data: build in-base 3rd CC under defend-rush
+                    (and (frame-perception? fp)
+                         (fp-grid-ormap-within
+                          (frame-perception-enemy-all-grid fp)
+                          (exact->inexact (car raw-exp-xy))
+                          (exact->inexact (cdr raw-exp-xy))
+                          16.0 ; physics: 16.0t visibly camped expansion pad clears rigid hint to pick alternate safe pad
+                          (lambda (e _d2) (not (fp-entry-true-worker? e)))
+                          #:include-bldgs? #t))))
+           #f]
+          [else raw-exp-xy]))
       (define catchup-mid-escrow?
         (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
              (or (>= (macro-step-input-minerals input) 150) ; physics: >= 150M pre-topoff bank holds 32s 3rd CC escrow across SCV/Depot commits
@@ -2396,8 +2527,8 @@
       (define committed-exp
         (or (ledger-try-commit! ledger exp-req)
             ;; Release competing non-T0-survival mineral reservations once >= 400M is funded
-            ;; for an unbreached Terran 3rd CC or catchup 3rd so 3rd CC commits instead of looping sav=command-center!
-            (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
+            ;; for an unbreached Natural/3rd CC or catchup expansion so CC/Nexus commits immediately!
+            (and (or catchup-nat-urgent? catchup-3rd-urgent? unbreached-terran-3rd-cc-ok?)
                  (>= (resource-ledger-avail-min ledger) exp-cost)
                  (> (ledger-open-slot-count ledger 'worker) 0)
                  (not (refusal-active? (resource-ledger-physical-refusals ledger) exp-sym frame))

@@ -4395,7 +4395,66 @@
                              (struct-copy fairplay-tactical-budget bud-w50 [frame f])
                              (make-order-ledger) #:max-batches 3))
     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-hold)
-                 (format "W50-P1-4 (#5186369): Pre-sieged Tank line at 15.5t must NOT unsiege/churn at f=~a (~a)" f st-sym))))
+                 (format "W50-P1-4 (#5186369): Pre-sieged Tank line at 15.5t must NOT unsiege/churn at f=~a (~a)" f st-sym)))
+
+  ;; (4) W52-P0-3 End-to-End: Terran 14..24t pre-contact cohesion staging (>9.5t holds 'stage, <=9.5t commits)
+  ;;     + Pass 0d off-screen 403f Tank dwell under remembered enemy <=22t!
+  (define reg-tc52 (make-squad-registry))
+  (define t-th52 (list (mk-bldg 125000 'orbital-command 32.0 32.0)))
+  (define scv52 (for/list ([i (in-range 40)]) (mk-unit (+ 125010 i) 'scv 34.0 34.0)))
+  ;; Spread-out Terran Bio+Tank cohort: Tanks @(70, 80), Marauders @(72, 80), Marines stretched 14t ahead @(86, 80)
+  ;; Enemy at (104, 80) -> vanguard-enemy-dist = 18.0t (inside 14..24t pre-contact band!), p80 spread > 9.5t!
+  (define t-spread52
+    (append (for/list ([i (in-range 3)]) (mk-unit (+ 125101 i) 'siege-tank 70.0 (+ 79.0 (* 0.6 i))))
+            (for/list ([i (in-range 6)]) (mk-unit (+ 125111 i) 'marauder 72.0 (+ 78.5 (* 0.5 i))))
+            (for/list ([i (in-range 6)]) (mk-unit (+ 125121 i) 'marine 86.0 (+ 78.5 (* 0.5 i))))))
+  (for ([u (in-list t-spread52)]) (hash-set! (squad-registry-tag-owner reg-tc52) (hash-ref u 'id) 'main-army))
+  (define msq52 (hash-ref (squad-registry-squads reg-tc52) 'main-army))
+  (set-squad-record-state! msq52 'commit)
+  (set-squad-record-state-entered-frame! msq52 15000)
+  (define e-coh52 (for/list ([i (in-range 5)]) (mk-unit (+ 125901 i) 'stalker 104.0 (+ 78.5 (* 0.5 i)))))
+  (define intent52
+    (make-default-macro-tactical-intent
+     #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+     #:primary-objective-xy '(104.0 . 80.0) #:defend-bases-xy '((32.0 . 32.0))))
+  (define-values (svs-sp52 _nd52a _hb52a)
+    (step-squad-registry! reg-tc52
+                          (build-frame-perception 15040 (append scv52 t-spread52) t-th52 e-coh52 '()
+                                                  #:supply-used 67 #:supply-cap 100 #:race 'Terran)
+                          #f intent52))
+  (define main-sp52 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sp52))
+  (check-not-false main-sp52)
+  (check-equal? (squad-view-state main-sp52) 'stage
+                "W52-P0-3: Spread-out Terran Bio+Tank army (>9.5t p80) holds 'stage at 18t pre-contact to tighten cohort")
+  ;; Once Marines tighten within <=9.5t of cohort median @(78, 80) -> commits cleanly!
+  (define t-tight52
+    (append (for/list ([i (in-range 3)]) (mk-unit (+ 125101 i) 'siege-tank 76.0 (+ 79.0 (* 0.6 i))))
+            (for/list ([i (in-range 6)]) (mk-unit (+ 125111 i) 'marauder 78.0 (+ 78.5 (* 0.5 i))))
+            (for/list ([i (in-range 6)]) (mk-unit (+ 125121 i) 'marine 81.0 (+ 78.5 (* 0.5 i))))))
+  (define-values (svs-tg52 _nd52b _hb52b)
+    (step-squad-registry! reg-tc52
+                          (build-frame-perception 15080 (append scv52 t-tight52) t-th52 e-coh52 '()
+                                                  #:supply-used 67 #:supply-cap 100 #:race 'Terran)
+                          #f intent52))
+  (define main-tg52 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tg52))
+  (check-equal? (squad-view-state main-tg52) 'commit
+                "W52-P0-3: Cohesive Terran Bio+Tank army (<=9.5t p80) commits cleanly once tightened")
+
+  ;; Off-screen Pass 0d: newly sieged Tank (f=9000) with enemy <=22t holds >=403f dwell even on non-emergency 'retreat flicker!
+  (define st-off52 (make-squad-ability-state))
+  (hash-set! (squad-ability-state-mode-last-frame-ht st-off52) 125301 9000)
+  (define tk-off52 (list (mk-unit 125301 'siege-tank-sieged 62.0 80.0)
+                         (mk-unit 125302 'marine 92.0 80.0)))
+  (define e-off52 (list (mk-unit 125391 'marauder 82.0 80.0))) ; 20.0t <= 22.0t
+  (define bud-off52 (make-default-fairplay-tactical-budget
+                     #:frame 9200 #:cam-x 150.0 #:cam-y 150.0 #:camera-fixated? #t
+                     #:max-onscreen-batches 2 #:max-offscreen-batches 4))
+  (define-values (bs-off52 _ao52)
+    (step-squad-abilities! st-off52 (build-frame-perception 9200 tk-off52 '() e-off52 '() #:race 'Terran)
+                           (squad-view 'main-army 'retreat '(125301 125302) #f 77.0 80.0 4.0 #f)
+                           bud-off52 (make-order-ledger) #:push-target-xy '(140.0 . 80.0) #:max-offscreen-batches 4))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-off52)
+               "W52-P0-3: Off-screen Pass 0d enforces strict 403f siege dwell (+200f < 403f) when enemy combat is <=22.0t"))
 
 ))
 

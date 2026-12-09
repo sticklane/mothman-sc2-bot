@@ -133,6 +133,11 @@
 (define EARLY-WIPE-DISENGAGE-HYST-FRAMES 112) ; governor-param: 5.0s (112f) hard-disengage retreat hysteresis
 (define EARLY-WIPE-MIN-START-VAL 400.0)       ; physics: >=400 resource value floor prevents 1-unit skirmish false disengage
 (define EARLY-WIPE-CORE-TH-BREACH-DIST 10.0)  ; physics: <=10.0t critically breached core Main TH forbids wipe disengage
+(define EARLY-WIPE-CORE-TH-HP-FRAC 0.45)      ; physics: <45% Main TownHall HP+shield critical breach forbids wipe disengage
+(define TERRAN-PRECONTACT-MIN-DIST 14.0)      ; physics: >14.0t pre-contact approach band outside immediate weapon fire
+(define TERRAN-PRECONTACT-MAX-DIST 24.0)      ; physics: <=24.0t pre-contact Terran cohesion staging horizon
+(define TERRAN-PRECONTACT-MAX-SPREAD 9.5)     ; physics: <=9.5t Terran Bio/Mech cohort median spread before committing
+(define DOMINANT-ARMY-NO-RETREAT-PARITY 2.50) ; governor-param: >=2.50x global believed parity suppresses false retreat/stall latch
 (define DEATHBALL-HOLD-MIN-PARITY 0.75)       ; governor-param: <0.75x local parity holds ground army outside splash deathball
 (define DEATHBALL-COHESION-RADIUS 10.0)       ; physics: 10.0t cohesion clustering radius around squad centroid
 (define DEATHBALL-MIN-COHESION-FRAC 0.55)     ; governor-param: >=55% squad combat supply clustered within 10t before engaging deathball
@@ -3057,14 +3062,18 @@
                (and (fl<= d-main 14.0) ; physics: <=14.0t Main TownHall siege perimeter
                     (or (fl< main-th-hp-frac-pre 0.60) ; physics: <60% Main TownHall HP+shield critical breach
                         (<= (length grounded-ally-ths-pre) 1))))))) ; physics: final grounded TownHall under direct breach
+  ;; W52-P0-3: Bypass 6s early-wipe hard-disengage ONLY when the core Main TH itself is critically
+  ;; breached (<=10.0t AND final grounded TH, <45% HP, or <=8.0t directly inside Main core).
   (define core-main-th-breached-10t?
-    (or core-th-critically-breached?
-        (and home-breach?
-             (pair? real-home-combat-enemies)
-             (for/or ([he (in-list real-home-combat-enemies)])
-               (fl<= (dist2d (rec-x he (car home-xy)) (rec-y he (cdr home-xy))
-                             (car home-xy) (cdr home-xy))
-                     EARLY-WIPE-CORE-TH-BREACH-DIST)))))
+    (and home-breach?
+         (pair? real-home-combat-enemies)
+         (for/or ([he (in-list real-home-combat-enemies)])
+           (define d-main (dist2d (rec-x he (car home-xy)) (rec-y he (cdr home-xy))
+                                  (car home-xy) (cdr home-xy)))
+           (and (fl<= d-main EARLY-WIPE-CORE-TH-BREACH-DIST)
+                (or (fl<= d-main 8.0) ; physics: <=8.0t enemy directly on core Main TownHall
+                    (<= (length grounded-ally-ths-pre) 1) ; physics: final grounded TownHall under <=10t breach
+                    (fl< main-th-hp-frac-pre EARLY-WIPE-CORE-TH-HP-FRAC))))))
   (define last-stand-breach?
     (and home-breach?
          (for/or ([he (in-list real-home-combat-enemies)])
@@ -3953,8 +3962,11 @@
            (not (fl> invading-home-val (fl* 0.45 main-val-pre0))))) ; governor-param: >0.45x main-army marks full-army breach
     (define home-breach-ground-only?
       (and (fl> invading-home-val 0.0) (fl<= invading-fly-val 0.0)))
+    (define hd-early-wipe-latched-pre?
+      (and (not core-main-th-breached-10t?)
+           (<= frame (hash-ref v-sweep-ht '(early-wipe-disengage-until . home-defense) -9999))))
     ;; Pull home ReinforceStaging into HomeDefense first (keeping forward >38t convoy near MainArmy intact)
-    (unless (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?)
+    (unless (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold? hd-early-wipe-latched-pre?)
       (for ([ee (in-list (entries-for 'reinforce-staging))]
             #:when (and (not (unit-staging-hold? ee))
                         (or (not home-breach-flying-only?) (ally-entry-has-aa-dps? ee))
@@ -4013,7 +4025,18 @@
         (assign-tag! reg t (if (unit-staging-hold? ee) 'reinforce-staging 'main-army) frame))))
 
   ;; 4. Convoy Merge Law ('reinforce-staging -> 'main-army, eliminating DRIP_FEED_COLLAPSE)
-  (define active-siege-xy (and (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?) siege-locus-xy))
+  (define hd-early-wipe-latched?
+    (and (not skirmish-mode?)
+         (not core-main-th-breached-10t?)
+         (<= frame (hash-ref v-sweep-ht '(early-wipe-disengage-until . home-defense) -9999))))
+  (define main-early-wipe-latched?
+    (and (not skirmish-mode?)
+         (not core-main-th-breached-10t?)
+         (<= frame (hash-ref v-sweep-ht '(early-wipe-disengage-until . main-army) -9999))))
+  (define active-siege-xy
+    (and (or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?
+             hd-early-wipe-latched? main-early-wipe-latched?)
+         siege-locus-xy))
   (define stage-anchor0
     (compute-safe-staging-anchor fp base-pts SC2-DEFAULT-ENEMY-BASE-X SC2-DEFAULT-ENEMY-BASE-Y
                                  #:home-xy home-xy
@@ -4029,12 +4052,12 @@
     (compute-safe-staging-anchor fp base-pts (car obj-xy) (cdr obj-xy)
                                  #:home-xy home-xy
                                  #:under-siege-xy active-siege-xy))
-  ;; Safe rear-of-base muster anchor behind safest owned TownHall away from siege-locus-xy (W47-OPEN-6)
-  (define rear-muster-anchor
-    (if (not (and home-def-trickle-muster-hold? (pair? siege-locus-xy)))
+  ;; Safe rear-of-base muster anchor behind safest owned TownHall away from siege-locus-xy (W47-OPEN-6 & W52-P0-3)
+  (define (compute-rear-muster-behind-intact-base threat-xy)
+    (if (not (pair? threat-xy))
         stage-anchor
-        (let* ([sx0 (car siege-locus-xy)]
-               [sy0 (cdr siege-locus-xy)]
+        (let* ([sx0 (car threat-xy)]
+               [sy0 (cdr threat-xy)]
                [d-stage-siege (dist2d (car stage-anchor) (cdr stage-anchor) sx0 sy0)]
                [d-home-siege (dist2d (car home-xy) (cdr home-xy) sx0 sy0)])
           (if (and safe-main-nat-unbreached?
@@ -4042,7 +4065,7 @@
                    (fl>= d-stage-siege d-home-siege))
               stage-anchor
               (let* ([safe-th
-                      (if (or (null? base-pts) (fl>= d-home-siege 18.0)) ; physics: prefer Main TH when >=18.0t clear
+                      (if (or (null? base-pts) (fl>= d-home-siege 14.0)) ; physics: prefer Main TH when >=14.0t clear of outer breach
                           home-xy
                           (argmax (lambda (bp) (dist2d (car bp) (cdr bp) sx0 sy0)) base-pts))]
                      [bx (car safe-th)]
@@ -4052,6 +4075,11 @@
                      [vd (flmax 1.0 (flsqrt (fl+ (fl* vx vx) (fl* vy vy))))])
                 (cons (clamp-fl (fl+ bx (fl* 5.0 (fl/ vx vd))) 8.0 248.0) ; physics: 5.0t rear-of-base muster pocket
                       (clamp-fl (fl+ by (fl* 5.0 (fl/ vy vd))) 8.0 248.0)))))))
+  (define rear-muster-anchor
+    (if (and (or home-def-trickle-muster-hold? hd-early-wipe-latched? main-early-wipe-latched?)
+             (pair? siege-locus-xy))
+        (compute-rear-muster-behind-intact-base siege-locus-xy)
+        stage-anchor))
 
   (define (corridor-interdicted-3pt? rx ry mx my)
     (and (fl> (dist2d rx ry mx my) CONVOY-LINK-DIST-TILES)
@@ -4280,6 +4308,11 @@
   (define prev-ms-sup (to-fl (hash-ref v-sweep-ht 'prev-main-sup 0.0) 0.0))
   (define prev-ms-own? (eq? (hash-ref v-sweep-ht 'prev-main-own-terr? #t) #t))
   (define main-now-own? (point-in-own-territory? mcx0 mcy0 base-pts))
+  (define global-army-dom-pre?
+    (and (fl>= total-combat-sup 40.0) ; pro-data: >=40.0 standing combat supply dominant macro army
+         (fl>= (fl/ (flmax (fp-ally-army-val fp) (fl* total-combat-sup 62.5)) ; physics: 62.5 res/supply army value floor
+                    (flmax 150.0 enemy-believed-val-0))
+               DOMINANT-ARMY-NO-RETREAT-PARITY)))
   (when (or (< frame prev-f) (zero? prev-f))
     (hash-remove! v-sweep-ht 'main-retreat-wipe-lock-until)
     (hash-remove! v-sweep-ht 'army-sup-history)
@@ -4288,6 +4321,8 @@
         (hash-remove! v-sweep-ht k))))
   (when (and (not skirmish-mode?)
              (not home-breach?)
+             (not global-army-dom-pre?) ; W52-P0-3 (#5186444): >=2.5x dominant army must never re-arm rally-hold deadlock!
+             (< sup-used-0 184) ; pro-data: near-maxout army does not re-arm rally-hold lockout
              (or (and (eq? main-prev-order 'retreat) (not main-now-own?))
                  (and (fl>= prev-ms-sup CONVOY-MIN-SUPPLY)
                       (fl< msup0 CONVOY-MIN-SUPPLY)
@@ -4298,13 +4333,19 @@
   (define post-retreat-rally-hold?
     (and (not home-breach?)
          (not skirmish-mode?)
+         (not global-army-dom-pre?)
          (< sup-used-0 184) ; pro-data: near-maxout releases rally-hold immediately
          (<= frame (hash-ref v-sweep-ht 'main-retreat-wipe-lock-until -9999))))
 
-  ;; During outer-siege-regroup?, home-camp-counter-wave-hold?, home-def-trickle-muster-hold?, or offensive-rally-muster-hold?, hold ReinforceStaging pooled!
+  ;; During outer-siege-regroup?, home-camp-counter-wave-hold?, home-def-trickle-muster-hold?, hd-early-wipe-latched?, or offensive-rally-muster-hold?, hold ReinforceStaging pooled!
   ;; During 15s post-retreat/wipe rally-hold, block promotion/trickle-advance EXCEPT physical <=14t cohesive link-up!
+  (define main-sq-pre (hash-ref (squad-registry-squads reg) 'main-army))
+  (define main-retreat-dwell-pre
+    (if (eq? main-prev-order 'retreat)
+        (max 0 (- frame (squad-record-state-entered-frame main-sq-pre)))
+        0))
   (cond
-    [(or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold? offensive-rally-muster-hold?)
+    [(or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold? hd-early-wipe-latched? offensive-rally-muster-hold?)
      (void)]
     [(and post-retreat-rally-hold?
           (not (and (null? main-entries0)
@@ -4385,6 +4426,20 @@
           (not corridor-blocked?)
           (fl<= (dist2d rcx0 rcy0 mvx0 mvy0) CONVOY-LINK-DIST-TILES)
           (fl<= rspread0 (fl+ reinf-cohere-r 6.0))) ; physics: <=14.0t cohesive physical rendezvous links up even from retreat
+     (for ([ee (in-list reinf-entries0)])
+       (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
+    ;; W52-P0-3 (#5186444): Break 'reinforce-staging vs 'retreat main-army deadlock when a dominant (>=2.5x)
+    ;; macro army sits waiting at home while a small/stalled main-army remnant has been in 'retreat >=112f (5s).
+    [(and (eq? main-prev-order 'retreat)
+          (not main-early-wipe-latched?)
+          (not home-breach?)
+          (not skirmish-mode?)
+          (not corridor-blocked?)
+          (pair? reinf-entries0)
+          global-army-dom-pre?
+          (>= main-retreat-dwell-pre EARLY-WIPE-DISENGAGE-HYST-FRAMES)
+          (or (fl>= rsup0 (flmax 24.0 (fl* 2.0 (flmax 1.0 msup0)))) ; pro-data: >=24 sup & >=2x remnant waiting at home
+              (and (>= sup-used-0 184) (fl>= rsup0 CONVOY-MIN-SUPPLY)))) ; pro-data: near-maxout army breaks retreat-stall
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
     [(and main-commit-or-engaged?
@@ -5286,7 +5341,7 @@
               [else stage-anchor])]
            [(eq? sid 'reinforce-staging)
             (cond
-              [home-def-trickle-muster-hold? rear-muster-anchor]
+              [(or home-def-trickle-muster-hold? hd-early-wipe-latched?) rear-muster-anchor]
               [(or post-retreat-rally-hold? offensive-rally-muster-hold?) stage-anchor]
               [(and convoy-ready?
                     (not main-active-front?))
@@ -6297,8 +6352,18 @@
                        (not outer-siege-regroup?)
                        (not home-def-trickle-muster-hold?)
                        (fl>= pooled-siege-parity 0.85))))) ; governor-param: >=0.85x pooled allied base defense wins split AA peel
+       (define global-army-dom-base?
+         (and (eq? sid 'main-army)
+              (not skirmish-mode?)
+              (not pure-weaponless-caster-squad?)
+              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (fl>= total-combat-sup 40.0) ; pro-data: >=40.0 standing combat supply dominant macro army
+              (fl>= global-believed-parity DOMINANT-ARMY-NO-RETREAT-PARITY)))
        (define can-retreat-here?
          (and (not own-base-winning-or-equal?)
+              (not (and global-army-dom-base?
+                        (or own-terr?
+                            (fl>= local-vanguard-sup (flmax 32.0 (fl* 1.50 local-vis-enemy-threat-sup)))))) ; W52-P0-3 (#5186444): suppress false retreat when >=2.5x dominant
               (or (not own-terr?)
                   (and outer-siege-regroup?
                        (not last-stand-breach?)
@@ -6663,11 +6728,12 @@
        (define pf-melee-suicide-hold?
          (and raw-pf-melee-suicide? (not fortified-redirect-xy)))
 
-       ;; W50-P1-5A: Rolling 6-second (134f) local combat loss & exchange ratio tracker (#5187141)
+       ;; W50-P1-5A & W52-P0-3: Rolling 6-second (134f) local combat loss & exchange ratio tracker (#5187141, #5186383, #5186386)
        ;; Immediately triggers batched hard-disengage ('retreat for 5.0s hysteresis) whenever a committed
-       ;; main-army loses >=30% local value in 6s at <0.50x local exchange ratio (unless core Main TH <=10t breached).
+       ;; 'main-army OR 'home-defense squad (including 'defend-rush/'defend) loses >=30% local value in 6s
+       ;; at <0.50x local exchange ratio, bypassing ONLY when core Main TH is critically breached (<=10t).
        (define early-wipe-disengage-active?
-         (if (not (and (eq? sid 'main-army) (not skirmish-mode?)))
+         (if (not (and (memq sid '(main-army home-defense)) (not skirmish-mode?)))
              #f
              (let* ([trk-k (cons 'combat-loss-6s sid)]
                     [latch-k (cons 'early-wipe-disengage-until sid)]
@@ -6703,8 +6769,12 @@
                    (define eval0 (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym ee))))
                    (hash-set! cur-enemy-ht (fp-entry-tag ee) (vector eval0 (fp-entry-x ee) (fp-entry-y ee)))))
                (define in-fight-6s? (or active-combat-contact? (fl<= vanguard-enemy-dist 22.0))) ; physics: 22.0t active engagement attribution band
+               (define wipe-eligible-prev-state?
+                 (or (eq? prev-state 'commit)
+                     (and (eq? sid 'home-defense)
+                          (memq prev-state '(stage regroup)))))
                (define-values (step-my-lost step-e-killed)
-                 (if (and (hash? prev-ally-ht) prev-in-fight? in-fight-6s? (eq? prev-state 'commit))
+                 (if (and (hash? prev-ally-ht) prev-in-fight? in-fight-6s? wipe-eligible-prev-state?)
                      (let* ([ml (for/fold ([s 0.0]) ([(utag uval) (in-hash prev-ally-ht)])
                                   (if (not (fp-ally-unit-by-tag fp utag)) (fl+ s uval) s))]
                             [tag-ek (if (hash? prev-enemy-ht)
@@ -6747,7 +6817,7 @@
                  (and (>= own-sieged-tank-cnt 3) ; physics: >=3 anchored friendly Sieged Tanks hold firing line
                       (fl>= cur-combat-val (fl* 2.0 (flmax 1.0 local-e-val-6s))))) ; physics: >=2.0x remaining army value over local enemies
                (define newly-triggered?
-                 (and (eq? prev-state 'commit)
+                 (and wipe-eligible-prev-state?
                       (not core-main-th-breached-10t?)
                       (not winning-sweep-force-commit?)
                       (not dominant-siege-line?)
@@ -6765,6 +6835,51 @@
                                   in-fight-6s?))
                (and (not core-main-th-breached-10t?)
                     (<= frame (hash-ref v-sweep-ht latch-k -9999))))))
+
+       (define global-army-dom-2.5x?
+         (and global-army-dom-base?
+              (not early-wipe-disengage-active?)))
+
+       ;; W52-P0-3: Terran Pre-Contact Cohesion Staging (14..24t from enemy)
+       ;; Hold spread-out Terran Bio/Mech cohorts (>9.5t p80 spread around cohort median) in 'stage
+       ;; at 14..24t pre-contact so fast Bio and slower Tanks/Marauders/reinforcements arrive together!
+       (define-values (terran-precontact-cohesion-hold? terran-precontact-anchor)
+         (if (not (and (eq? sid 'main-army)
+                       (memq my-race '(Terran terran))
+                       (not skirmish-mode?)
+                       (not core-main-th-breached-10t?)
+                       (not winning-sweep-force-commit?)
+                       (not zero-army-endgame-cleanup?)
+                       (not early-wipe-disengage-active?)
+                       (not (eq? posture 'cheese-commit))
+                       (fl>= sup 14.0) ; pro-data: >=14.0 supply real Terran army (never delays early 1..4 unit skirmish)
+                       (fl> vanguard-enemy-dist TERRAN-PRECONTACT-MIN-DIST)
+                       (fl<= vanguard-enemy-dist TERRAN-PRECONTACT-MAX-DIST)))
+             (values #f #f)
+             (let ([t-combat
+                    (filter (lambda (ae)
+                              (define asym (fp-entry-sym ae))
+                              (and (not (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f))
+                                   (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))))
+                            ents)])
+               (if (< (length t-combat) 4) ; pro-data: >=4 Terran combat units required for cohort median spread
+                   (values #f #f)
+                   (let* ([xs (sort (map fp-entry-x t-combat) fl<)]
+                          [ys (sort (map fp-entry-y t-combat) fl<)]
+                          [nc (length t-combat)]
+                          [mid (quotient nc 2)]
+                          [med-x (if (odd? nc)
+                                     (list-ref xs mid)
+                                     (fl* 0.5 (fl+ (list-ref xs (sub1 mid)) (list-ref xs mid))))]
+                          [med-y (if (odd? nc)
+                                     (list-ref ys mid)
+                                     (fl* 0.5 (fl+ (list-ref ys (sub1 mid)) (list-ref ys mid))))]
+                          [dists (sort (map (lambda (ae) (dist2d (fp-entry-x ae) (fp-entry-y ae) med-x med-y)) t-combat) fl<)]
+                          [p80-idx (min (sub1 nc) (inexact->exact (floor (* 0.80 (exact->inexact nc)))))] ; physics: p80 spread around cohort median
+                          [p80-d (list-ref dists p80-idx)])
+                     (if (fl> p80-d TERRAN-PRECONTACT-MAX-SPREAD)
+                         (values #t (cons med-x med-y))
+                         (values #f #f)))))))
 
        ;; W50-P1-5B: Anti-Deathball Engagement Hold (#5186971)
        ;; Hold Zerg/ground main-army in 'stage at >=15.0t standoff when facing a Protoss/splash high-tech
@@ -6934,6 +7049,12 @@
                      (fl<= vanguard-enemy-dist 11.0)) ; physics: <=11.0t inside deathball splash pulls back; >11.0t holds 'stage to group concave
                 'retreat
                 'standoff)]
+           [terran-precontact-cohesion-hold?
+            'standoff]
+           [(and global-army-dom-2.5x?
+                 own-terr?
+                 (fl>= local-vanguard-sup (fl* 1.25 local-vis-enemy-threat-sup))) ; W52-P0-3 (#5186444): winning >=2.5x army inside own territory never retreats
+            (if (fl>= sim-trade-ratio 0.90) 'commit 'standoff)]
            [cheese-commit-launch-ok?
             'commit]
            [attrition-circuit-breaker?
@@ -7246,7 +7367,7 @@
              (void convoy-staged-at-rear-pocket?)
              (cond
                [abandoned-proxy-reinforce? 'retreat]
-               [(or post-retreat-rally-hold? home-def-trickle-muster-hold? offensive-rally-muster-hold?) 'regroup]
+               [(or post-retreat-rally-hold? home-def-trickle-muster-hold? hd-early-wipe-latched? offensive-rally-muster-hold?) 'regroup]
                [(and convoy-ready?
                      (not main-active-front?)
                      (not (memq main-cur-order '(retreat regroup)))
@@ -7261,6 +7382,10 @@
                [else 'regroup])]
             [(eq? sid 'home-defense)
              (cond
+               ;; W52-P0-3 (#5186383/#5186386): Close 'home-defense / 'defend-rush bypass on 6s early-wipe hard-disengage!
+               ;; Pull back behind the next intact inner base/ramp unless core Main TH itself is critically breached (<=10t).
+               [early-wipe-disengage-active?
+                'retreat]
                ;; Law 1: Outnumbered outer-base siege (<0.78x parity, >=14t clear of Main core) -> retreat forward
                ;; defenders to rearward Main/Nat spine and stage there until pooled parity >=0.80x or >=18 sup!
                [outer-siege-regroup?
@@ -7433,7 +7558,7 @@
                        (>= dwell req-commit-dwell))
                   'regroup]
                  [early-wipe-disengage-active? 'retreat]
-                 [(or tvt-tank-line-stage-hold? tank-line-suicide-hold? ling-cannon-wall-hold? pf-melee-suicide-hold? deathball-engagement-hold?)
+                 [(or tvt-tank-line-stage-hold? tank-line-suicide-hold? ling-cannon-wall-hold? pf-melee-suicide-hold? deathball-engagement-hold? terran-precontact-cohesion-hold?)
                   (if (and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat 'stage)]
                  [(and (eq? eff-rec 'retreat)
                        can-retreat-here?
@@ -7461,6 +7586,21 @@
                  ;; W47-OPEN-6: Winning/equal combat army near own active TH (<=18t) immediately exits false 'retreat!
                  [own-base-winning-or-equal?
                   (if (and (eq? eff-rec 'commit) (not safety-hold-lock?))
+                      'commit
+                      'stage)]
+                 ;; W52-P0-3 (#5186444): Globally dominant (>=2.5x, >=40 sup) main-army NEVER latches into OWN_TERR_RETREAT
+                 ;; or 10m ENDGAME_STALL; exit 'retreat cleanly once inside own-terr? or >=224f (10s) dwell!
+                 [(and global-army-dom-2.5x?
+                       (not caster-retreat-latched?)
+                       (or own-terr?
+                           (>= dwell 224) ; governor-param: 10.0s (224f) max non-wipe retreat dwell for >=2.5x dominant army
+                           (fl>= local-vanguard-sup (flmax 32.0 (fl* 1.50 local-vis-enemy-threat-sup))))) ; pro-data: dominant local vanguard exits retreat
+                  (if (and (not safety-hold-lock?)
+                           (not tank-line-suicide-hold?)
+                           (not ling-cannon-wall-hold?)
+                           (not pf-melee-suicide-hold?)
+                           (not terran-precontact-cohesion-hold?)
+                           (fl>= sim-trade-ratio 0.90)) ; governor-param: >=0.90x trade commits cleanly; else stages to group
                       'commit
                       'stage)]
                  [(and pulling-back-to-linkup? (>= dwell 8)) ; governor-param: 8f fast link-up pullback into regroup
@@ -7551,9 +7691,15 @@
               [else
                (values (car stage-anchor) (cdr stage-anchor))])]
            [(retreat)
-            (if (and is-harass-prong? (fl<= dist-to-stage-anchor 14.0)) ; physics: retreat deep to Main when AA chases past Natural
-                (values (car home-xy) (cdr home-xy))
-                (values (car stage-anchor) (cdr stage-anchor)))]
+            (cond
+              [early-wipe-disengage-active?
+               (define ew-anchor
+                 (compute-rear-muster-behind-intact-base (or siege-locus-xy (cons eval-x eval-y))))
+               (values (car ew-anchor) (cdr ew-anchor))]
+              [(and is-harass-prong? (fl<= dist-to-stage-anchor 14.0)) ; physics: retreat deep to Main when AA chases past Natural
+               (values (car home-xy) (cdr home-xy))]
+              [else
+               (values (car stage-anchor) (cdr stage-anchor))])]
            [(stage)
             (define-values (tx ty)
               (if (and near-armed-e
@@ -7581,6 +7727,8 @@
               [(or outer-siege-regroup?
                    (and (eq? sid 'home-defense) (not (pair? home-enemies))))
                (values (car stage-anchor) (cdr stage-anchor))]
+              [(and terran-precontact-cohesion-hold? terran-precontact-anchor)
+               (values (car terran-precontact-anchor) (cdr terran-precontact-anchor))]
               [hold-home-pocket?
                (values (car stage-anchor) (cdr stage-anchor))]
               [else

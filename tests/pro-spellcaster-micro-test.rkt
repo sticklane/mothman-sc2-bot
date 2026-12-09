@@ -936,7 +936,102 @@
      (check-not-false (ormap (lambda (b) (and (eq? (tactical-command-batch-ability-sym b) 'psi-storm)
                                               (memv 770201 (tactical-command-batch-unit-tags b))))
                              bs-ht-ret)
-                      "W51-P1-3 (#5186379): 80e HT in 'retreat disengagement casts PsiStorm on Bio cluster <=10.5t before walking away"))))
+                      "W51-P1-3 (#5186379): 80e HT in 'retreat disengagement casts PsiStorm on Bio cluster <=10.5t before walking away"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 16. Wave 52 Lane 3: W52-P0-2 Queen Stacked Injects + Creep Protection &
+   ;;     W52-P1-5 Viper Proactive <150e Consume + 11.0t High-Value Abduct
+   ;; --------------------------------------------------------------------------
+   (test-case "W52-P0-2: Queen >=50e stacks inject (<=2) on already-injected Hatchery and blocks Creep Tumor theft while nearby Hatchery <=24t is unstacked"
+     ;; (a) 55e Inject Queen next to ALREADY-injected Hatchery (buff queen-spawn-larva-timer, <19 larvae, stack 1)
+     ;;     must cast stacked inject-larva (NOT blocked by queen-spawn-larva-timer and NOT casting spawn-creep-tumor)!
+     (define h-inj1 (hash-set* (mk-bldg 'hatchery 32.0 32.0 #:id 780101 #:hp 1500.0 #:max-hp 1500.0)
+                               'buffs '(queen-spawn-larva-timer)))
+     (define q-55 (mk-unit 'queen 34.0 32.0 #:id 780111 #:energy 55.0))
+     (define d-q55
+       (plan-zerg-spellcaster-micro (list q-55) '()
+                                    #:ally-buildings (list h-inj1)
+                                    #:inject-queen-tags '(780111)
+                                    #:current-frame 6000))
+     (check-equal? (map spell-directive-ability d-q55) '(inject-larva)
+                   "W52-P0-2: >=50e Inject Queen must stack inject onto already-injected Hatchery (<2 stacks, <19 larvae)")
+     (check-equal? (spell-directive-target-tag (first d-q55)) 780101)
+
+     ;; (b) 75e Queen NOT in inject-queen-tags (simulating squad-abilities omitting >=75e Queens) next to
+     ;;     an injected stack-1 Hatchery must STILL stack inject-larva ahead of spawn-creep-tumor!
+     (define q-75 (mk-unit 'queen 34.0 32.0 #:id 780112 #:energy 75.0))
+     (define d-q75
+       (plan-zerg-spellcaster-micro (list q-75) '()
+                                    #:ally-buildings (list h-inj1)
+                                    #:inject-queen-tags '()
+                                    #:current-frame 6010))
+     (check-equal? (map spell-directive-ability d-q75) '(inject-larva)
+                   "W52-P0-2: >=75e home Queen must stack inject-larva ahead of spawn-creep-tumor")
+
+     ;; (c) 40e home Queen near injected stack-1 Hatchery holds energy (NO creep tumor theft!)
+     (define q-40 (mk-unit 'queen 34.0 32.0 #:id 780113 #:energy 40.0))
+     (check-equal? (plan-zerg-spellcaster-micro (list q-40) '()
+                                                #:ally-buildings (list h-inj1)
+                                                #:inject-queen-tags '(780113)
+                                                #:current-frame 6020)
+                   '()
+                   "W52-P0-2: 40e home Queen must hold energy for next/stacked inject instead of dumping Creep Tumor")
+
+     ;; (d) Once Hatchery is at 2 stacks: 55e Queen holds >=50e (no tumor), while 80e Queen (>=75e) CAN drop Creep Tumor!
+     (define h-inj2 (hash-set* h-inj1 'inject-stack-count 2))
+     (check-equal? (plan-zerg-spellcaster-micro (list q-55) '()
+                                                #:ally-buildings (list h-inj2)
+                                                #:inject-queen-tags '(780111)
+                                                #:current-frame 6030)
+                   '()
+                   "W52-P0-2: Hatchery at 2 stacks must NOT queue a 3rd inject, and 55e pinned Queen keeps >=50e reserve")
+     (define q-80 (mk-unit 'queen 34.0 32.0 #:id 780114 #:energy 80.0))
+     (check-equal? (map spell-directive-ability
+                        (plan-zerg-spellcaster-micro (list q-80) '()
+                                                     #:ally-buildings (list h-inj2)
+                                                     #:inject-queen-tags '(780114)
+                                                     #:current-frame 6040))
+                   '(spawn-creep-tumor)
+                   "W52-P0-2: >=75e Queen after all nearby Hatcheries are injected+stacked (>=2) may drop Creep Tumor"))
+
+   (test-case "W52-P1-5: <150e Viper proactively Consumes healthy (>450 HP) Hatchery/Evo out of AA fire (>10t) and Abducts high-value Tank/Colossus/Tempest/BC in 11.0t envelope"
+     ;; (a) 135e Viper (NOT <75e!) out of enemy AA (>10t from Marine at 14.0t) immediately Consumes healthy Evo Chamber (750 HP)
+     (define vip-135 (mk-unit 'viper 50.0 50.0 #:id 780201 #:energy 135.0 #:flying? #t))
+     (define evo-750 (mk-bldg 'evolution-chamber 30.0 50.0 #:id 780210 #:hp 750.0 #:max-hp 750.0)) ; 20.0t away, >450 HP
+     (define mar-14  (mk-unit 'marine 64.0 50.0 #:id 780290)) ; 14.0t away (>10.0t AA clearance)
+     (define d-v135
+       (plan-zerg-spellcaster-micro (list vip-135) (list mar-14)
+                                    #:ally-buildings (list evo-750)
+                                    #:current-frame 11000))
+     (check-equal? (map spell-directive-ability d-v135) '(viper-consume)
+                   "W52-P1-5: 135e (<150e) Viper >10t from enemy AA must proactively Consume healthy Evo Chamber to enter fights at 150-200e")
+     (check-equal? (spell-directive-target-tag (first d-v135)) 780210)
+
+     ;; (b) Same 135e Viper with enemy AA Marine inside <=10t (8.5t) must NOT Consume under AA fire
+     (define mar-85 (mk-unit 'marine 58.5 50.0 #:id 780291))
+     (check-equal? (plan-zerg-spellcaster-micro (list vip-135) (list mar-85)
+                                                #:ally-buildings (list evo-750)
+                                                #:current-frame 11020)
+                   '()
+                   "W52-P1-5: <150e Viper must NOT Consume when enemy AA sits <=10t away")
+
+     ;; (c) 80e Viper with allied DPS within <=12t aggressively Abducts high-value Sieged Tank, Colossus, Tempest & BC at 10.2t (<=11.0t envelope)!
+     (define vip-80 (mk-unit 'viper 50.0 50.0 #:id 780202 #:energy 80.0 #:flying? #t))
+     (define hyds-12t (list (mk-unit 'hydralisk 41.0 49.5 #:id 780220)
+                            (mk-unit 'hydralisk 41.0 50.5 #:id 780221))) ; 9.0t <= 12.0t behind Viper (ground+air DPS)
+     (for ([spec (in-list (list (list 'siege-tank-sieged #f 780281)
+                                (list 'colossus          #f 780282)
+                                (list 'tempest           #t 780283)
+                                (list 'battlecruiser     #t 780284)))])
+       (define esym (first spec))
+       (define efly? (second spec))
+       (define eid (third spec))
+       (define tgt (mk-unit esym 60.2 50.0 #:id eid #:flying? efly?)) ; 10.2t (<=11.0t scan envelope)
+       (define dirs
+         (plan-zerg-spellcaster-micro (cons vip-80 hyds-12t) (list tgt) #:current-frame 11100))
+       (check-equal? (map spell-directive-ability dirs) '(abduct)
+                     (format "W52-P1-5: 80e Viper with <=12t allied DPS must Abduct ~a at 10.2t (<=11.0t)" esym))
+       (check-equal? (spell-directive-target-tag (first dirs)) eid)))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

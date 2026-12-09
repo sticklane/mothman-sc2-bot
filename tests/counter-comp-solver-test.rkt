@@ -815,34 +815,35 @@
   (check-true (> (hash-ref sc-15rax 'hellbat 0.0) (hash-ref sc-15rax 'marauder 0.0))
               "w42-5b3: >= 65% Light ground lifts 1-Factory 0.38x Hellbat damper so Hellbat outscores Marauder")
 
-  ;; 5c (`W42-BUG-11`): Battlecruiser `fort-wall-mult` (1.85x vs cap-air>=0.25 fort wall) & 194/200 6-supply reserve
-  (define dist-tempest-nofort (hasheq 'tempest 8.0 'stalker 10.0))
-  (define dist-tempest-fort   (hasheq 'tempest 8.0 'stalker 10.0 'photon-cannon 8.0 'shield-battery 6.0))
-  (define in-tvp-bc
-    (mk-step-input #:frame 24000 #:race 'Terran #:enemy-race 'Protoss
+  ;; 5c (`W42-BUG-11`, updated W52-P0-1): Battlecruiser `fort-wall-mult` (1.85x vs TvT cap-air>=0.25 fort wall)
+  ;;    & 194/200 6-supply reserve (TvT Bunker+PF+BC turtle; Protoss Cannon+HT+Stalker uses Tank+Lib+Bio+Ghost!)
+  (define dist-tvt-cap-nofort (hasheq 'battlecruiser 6.0 'siege-tank-sieged 6.0))
+  (define dist-tvt-cap-fort   (hasheq 'battlecruiser 6.0 'siege-tank-sieged 6.0 'bunker 6.0 'planetary-fortress 3.0))
+  (define in-tvt-bc
+    (mk-step-input #:frame 24000 #:race 'Terran #:enemy-race 'Terran
                    #:minerals 600 #:gas 500 #:supply-used 160 #:supply-cap 200
                    #:mineral-harvesters 48 #:gas-harvesters 18
                    #:ready-bldgs (hasheq 'orbital-command 5 'barracks 4 'factory 2 'starport 5
                                          'starport-techlab 3 'starport-reactor 2 'armory 2 'fusion-core 1 'refinery 10)
                    #:units (hasheq 'scv 66 'marine 20 'viking-fighter 14 'raven 2 'battlecruiser 1)
                    #:researched-upgrades '(weapon-refit terran-ship-weapons-1 terran-ship-weapons-2)))
-  (define sc-bc-nofort (score-candidate-combat-units in-tvp-bc dist-tempest-nofort))
-  (define sc-bc-fort   (score-candidate-combat-units in-tvp-bc dist-tempest-fort))
+  (define sc-bc-nofort (score-candidate-combat-units in-tvt-bc dist-tvt-cap-nofort))
+  (define sc-bc-fort   (score-candidate-combat-units in-tvt-bc dist-tvt-cap-fort))
   (check-true (> (hash-ref sc-bc-fort 'battlecruiser 0.0)
                  (* 1.40 (hash-ref sc-bc-nofort 'battlecruiser 0.0)))
-              "w42-5c1: Battlecruiser receives 1.85x fort-wall-mult boost vs Tempest + Cannon/Battery turtle")
+              "w42-5c1: Battlecruiser receives 1.85x fort-wall-mult boost vs TvT capital-air + Bunker/PF turtle")
 
-  (define owm-tempest-fort
-    (mk-owm-summary #:frame 26000 #:enemy-race 'Protoss #:confirmed-bases 5 #:req-aa? #t
-                    #:siege-turtle-cnt 14 #:believed-army-sup 120 #:believed-army-val 9500
-                    #:known-units (hasheq 'tempest 18 'stalker 10)
-                    #:known-bldgs (hasheq 'nexus 5 'stargate 3 'fleet-beacon 1 'photon-cannon 12 'shield-battery 10)))
+  (define owm-tvt-bc-fort
+    (mk-owm-summary #:frame 26000 #:enemy-race 'Terran #:confirmed-bases 5 #:req-aa? #t
+                    #:siege-turtle-cnt 12 #:believed-army-sup 120 #:believed-army-val 9500
+                    #:known-units (hasheq 'battlecruiser 8 'siege-tank-sieged 8 'viking-fighter 10)
+                    #:known-bldgs (hasheq 'orbital-command 2 'planetary-fortress 3 'starport 3 'fusion-core 1 'bunker 8)))
   (define st-bc195 (make-macro-engine-state))
   (set-macro-engine-state-bo-handoff-active?! st-bc195 #t)
   (define out-bc195
     (step-macro-engine!
      st-bc195
-     (mk-step-input #:frame 26000 #:race 'Terran #:enemy-race 'Protoss
+     (mk-step-input #:frame 26000 #:race 'Terran #:enemy-race 'Terran
                     #:minerals 550 #:gas 450 #:supply-used 195 #:supply-cap 200
                     #:mineral-harvesters 48 #:gas-harvesters 18
                     #:ready-bldgs (hasheq 'orbital-command 5 'supply-depot 24 'barracks 4 'barracks-reactor 4
@@ -851,7 +852,7 @@
                     #:open-slots (hasheq 'barracks-reactor 8 'starport-reactor 4 'starport-techlab 2 'worker 66)
                     #:units (hasheq 'scv 66 'marine 21 'viking-fighter 38 'raven 3 'battlecruiser 2)
                     #:researched-upgrades '(weapon-refit terran-ship-weapons-1 terran-ship-weapons-2 terran-ship-weapons-3)
-                    #:owm owm-tempest-fort)))
+                    #:owm owm-tvt-bc-fort)))
   (check-false (or (orders-have-sym? (macro-step-output-orders out-bc195) 'viking-fighter)
                    (orders-have-sym? (macro-step-output-orders out-bc195) 'marine))
                "w42-5c2: At 195/200 with BC deficit >= 6.0, 1..2-supply Reactor filler holds 194/200 ceiling")
@@ -861,7 +862,7 @@
   (define out-bc194
     (step-macro-engine!
      st-bc194
-     (mk-step-input #:frame 26000 #:race 'Terran #:enemy-race 'Protoss
+     (mk-step-input #:frame 26000 #:race 'Terran #:enemy-race 'Terran
                     #:minerals 450 #:gas 350 #:supply-used 194 #:supply-cap 200
                     #:mineral-harvesters 48 #:gas-harvesters 18
                     #:ready-bldgs (hasheq 'orbital-command 6 'supply-depot 24 'barracks 4 'barracks-reactor 4
@@ -873,7 +874,7 @@
                     #:units (hasheq 'scv 66 'marine 20 'viking-fighter 38 'raven 3 'battlecruiser 2)
                     #:researched-upgrades '(weapon-refit terran-ship-weapons-1 terran-ship-weapons-2 terran-ship-weapons-3
                                             terran-vehicle-and-ship-plating-1)
-                    #:owm owm-tempest-fort)))
+                    #:owm owm-tvt-bc-fort)))
   (check-true (orders-have-sym? (macro-step-output-orders out-bc194) 'battlecruiser)
               "w42-5c3: At 194/200, reserved 6-supply slot trains Battlecruiser instead of Reactor Vikings")
 
@@ -946,7 +947,8 @@
 ;; -----------------------------------------------------------------------------
 
 (let ()
-  ;; 6a1 (`W43-P0-3`): 6-unit Protoss turtle (>= 6 static fort) pins battlecruiser >= 0.18 & liberator >= 0.12
+  ;; 6a1 (`W43-P0-3`, superseded by `W52-P0-1` #5186383): 6-unit Protoss Cannon+HT+Stalker+Tempest turtle
+  ;;     NEVER triggers an anti-turtle Battlecruiser pivot -- pins SiegeTank >= 0.12 & Liberator >= 0.12 instead!
   (define owm-6unit-turtle
     (mk-owm-summary #:frame 22000 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
                     #:siege-turtle-cnt 10 #:believed-army-sup 120 #:believed-army-val 9200
@@ -963,17 +965,19 @@
                     #:ready-bldgs (hasheq 'orbital-command 5 'supply-depot 24 'barracks 6 'barracks-reactor 4 'barracks-techlab 2
                                           'factory 2 'factory-techlab 2 'starport 3 'starport-techlab 2 'starport-reactor 1
                                           'engineering-bay 2 'armory 2 'fusion-core 1 'ghost-academy 1 'refinery 10)
-                    #:open-slots (hasheq 'starport-techlab 2 'starport-reactor 2 'barracks-reactor 4 'worker 66)
+                    #:open-slots (hasheq 'starport-techlab 2 'starport-reactor 2 'factory-techlab 2 'barracks-reactor 4 'worker 66)
                     #:units (hasheq 'scv 66 'marine 24 'marauder 10 'siege-tank 6 'medivac 4 'viking-fighter 6 'ghost 4)
                     #:researched-upgrades '(stimpack combat-shield weapon-refit)
                     #:owm owm-6unit-turtle)))
   (define mix-6u (macro-step-output-comp-mix out-6u-pin))
-  (check-true (>= (hash-ref mix-6u 'battlecruiser 0.0) 0.18)
-              "w43-6a1: 6-unit Protoss turtle pins battlecruiser >= 0.18 against Top-5 eviction")
-  (check-true (>= (hash-ref mix-6u 'liberator 0.0) 0.12)
-              "w43-6a2: 6-unit Protoss turtle pins liberator >= 0.12 against Top-5 eviction")
-  (check-true (orders-have-sym? (macro-step-output-orders out-6u-pin) 'battlecruiser)
-              "w43-6a3: 176/200 high bank with ready FusionCore + StarportTechLab trains Battlecruiser")
+  (check-equal? (hash-ref mix-6u 'battlecruiser 0.0) 0.0
+                "w43-6a1/w52: 6-unit Protoss Cannon+HT+Stalker+Tempest turtle NEVER pins battlecruiser")
+  (check-true (and (>= (hash-ref mix-6u 'liberator 0.0) 0.12)
+                   (>= (hash-ref mix-6u 'siege-tank 0.0) 0.12))
+              "w43-6a2/w52: 6-unit Protoss turtle pins liberator >= 0.12 and siege-tank >= 0.12")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-6u-pin) 'battlecruiser)
+                   (reservations-have-sym? (macro-step-output-reservations out-6u-pin) 'battlecruiser))
+               "w43-6a3/w52: Protoss Cannon+HT+Stalker+Tempest turtle produces 0 battlecruiser orders or sav=battlecruiser")
 
   ;; 6a2: high-bank-army-flush permits >100G siege/capital units (Thor/BC) at avail-gas >= 400 even if comp-mix < 0.02
   (define st-flush-cap (make-macro-engine-state))
@@ -3801,6 +3805,238 @@
                     #:owm owm-w51-tvp-low-hv)))
   (check-false (reservations-have-sym? (macro-step-output-reservations out-w51-gh-lowhv) 'ghost)
                "w51-p1-5b: Enemy HV caster/Armored-psionic supply < 10.0 (4.0) NEVER locks sav=ghost even with >= 125G"))
+
+;; =============================================================================
+;; Wave 52 Regression Suite: W52-P0-1 (Protoss Anti-Turtle BC Trap, sav=battlecruiser
+;; Lock & Medivac Floor) + W52-P1-5 (Corruptor/Viper Low-Gas & Ground-Deficit Locks)
+;; =============================================================================
+(let ()
+  ;; (w52-p0-1a) Terran vs Protoss Cannon+Stalker+HT wall (#5186383 CryptBotRevival):
+  ;; Steeply decays Battlecruiser, breaks wall with SiegeTank+Liberator+Bio+Medivac+Ghost,
+  ;; and produces 0 battlecruiser orders & 0 sav=battlecruiser escrow!
+  (define ed-w52-protoss-wall
+    (hasheq 'photon-cannon 8.0 'shield-battery 4.0 'high-templar 4.0
+            'stalker 10.0 'immortal 4.0 'zealot 8.0))
+  (define ed-w52-terran-wall
+    (hasheq 'bunker 8.0 'planetary-fortress 2.0 'siege-tank-sieged 8.0 'marine 12.0))
+  (define in-w52-tvp-score
+    (mk-step-input #:frame 19000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 650 #:gas 450 #:supply-used 140 #:supply-cap 200
+                   #:mineral-harvesters 46 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 4 'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-techlab 1 'starport-reactor 1
+                                         'ghost-academy 1 'fusion-core 1 'engineering-bay 2 'armory 1 'refinery 8)
+                   #:units (hasheq 'scv 62 'marine 30 'marauder 10 'siege-tank 4 'medivac 3 'ghost 2)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells weapon-refit)))
+  (define in-w52-tvt-score
+    (struct-copy macro-step-input in-w52-tvp-score [enemy-race 'Terran]))
+  (define sc-w52-tvp-wall (score-candidate-combat-units in-w52-tvp-score ed-w52-protoss-wall))
+  (define sc-w52-tvt-wall (score-candidate-combat-units in-w52-tvt-score ed-w52-terran-wall))
+  (check-true (< (hash-ref sc-w52-tvp-wall 'battlecruiser 0.0)
+                 (* 0.25 (hash-ref sc-w52-tvt-wall 'battlecruiser 0.001)))
+              "w52-p0-1a1: Protoss Cannon+HT+Stalker wall steeply decays Battlecruiser score (< 0.25x vs TvT wall)")
+  (check-true (and (> (hash-ref sc-w52-tvp-wall 'siege-tank 0.0) (hash-ref sc-w52-tvp-wall 'battlecruiser 0.0))
+                   (> (hash-ref sc-w52-tvp-wall 'liberator 0.0) (hash-ref sc-w52-tvp-wall 'battlecruiser 0.0)))
+              "w52-p0-1a2: SiegeTank & Liberator decisively outscore Battlecruiser vs Protoss Cannon+HT+Stalker wall")
+
+  (define owm-w52-crypt
+    (mk-owm-summary #:frame 19000 #:enemy-race 'Protoss #:confirmed-bases 4
+                    #:siege-turtle-cnt 12 #:believed-army-sup 86 #:believed-army-val 5800
+                    #:known-units (hasheq 'stalker 10 'high-templar 4 'immortal 4 'zealot 8 'colossus 2)
+                    #:known-bldgs (hasheq 'nexus 4 'photon-cannon 8 'shield-battery 4 'templar-archive 1)))
+  (define st-w52-tvp (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w52-tvp #t)
+  (define out-w52-tvp
+    (step-macro-engine!
+     st-w52-tvp
+     (mk-step-input #:frame 19000 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 900 #:gas 620 #:supply-used 142 #:supply-cap 200
+                    #:mineral-harvesters 50 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'orbital-command 6 'supply-depot 22 'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+                                          'factory 3 'factory-techlab 3 'starport 2 'starport-techlab 1 'starport-reactor 1
+                                          'ghost-academy 1 'fusion-core 1 'engineering-bay 2 'armory 2 'refinery 8)
+                    #:open-slots (hasheq 'barracks-reactor 8 'barracks-techlab 2 'factory-techlab 3
+                                         'starport-reactor 2 'starport-techlab 1 'worker 68)
+                    #:units (hasheq 'scv 68 'marine 32 'marauder 8 'siege-tank 3 'medivac 3 'ghost 1) ; 48 Bio sup, only 3 Medivacs
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells personal-cloaking
+                                            terran-infantry-weapons-1 terran-infantry-armor-1
+                                            terran-infantry-weapons-2 terran-infantry-armor-2
+                                            terran-infantry-weapons-3 terran-infantry-armor-3
+                                            terran-vehicle-weapons-1 terran-vehicle-weapons-2 terran-vehicle-weapons-3
+                                            terran-ship-weapons-1 terran-ship-weapons-2 terran-ship-weapons-3
+                                            terran-vehicle-and-ship-plating-1 terran-vehicle-and-ship-plating-2 terran-vehicle-and-ship-plating-3)
+                    #:owm owm-w52-crypt)))
+  (define mix-w52-tvp (macro-step-output-comp-mix out-w52-tvp))
+  (define ords-w52-tvp (macro-step-output-orders out-w52-tvp))
+  (define resv-w52-tvp (macro-step-output-reservations out-w52-tvp))
+  (check-equal? (hash-ref mix-w52-tvp 'battlecruiser 0.0) 0.0
+                "w52-p0-1a3: Terran vs Protoss Cannon+HT+Stalker wall keeps battlecruiser comp-mix at 0.0")
+  (check-true (and (>= (hash-ref mix-w52-tvp 'siege-tank 0.0) 0.12)
+                   (>= (hash-ref mix-w52-tvp 'liberator 0.0) 0.12))
+              "w52-p0-1a4: Terran vs Protoss Cannon+HT+Stalker wall pins SiegeTank >= 0.12 & Liberator >= 0.12")
+  (check-false (or (orders-have-sym? ords-w52-tvp 'battlecruiser)
+                   (reservations-have-sym? resv-w52-tvp 'battlecruiser))
+               "w52-p0-1a5: Zero battlecruiser orders and zero sav=battlecruiser deadlock vs Protoss wall")
+  (check-true (orders-have-sym? ords-w52-tvp 'medivac)
+              "w52-p0-1a6: 48 Bio supply with only 3 Medivacs actively trains Medivac without BC/Viking gas starvation")
+  (check-true (or (orders-have-sym? ords-w52-tvp 'siege-tank)
+                  (orders-have-sym? ords-w52-tvp 'liberator)
+                  (orders-have-sym? ords-w52-tvp 'marauder)
+                  (orders-have-sym? ords-w52-tvp 'ghost))
+              "w52-p0-1a7: Trains SiegeTank/Liberator/Bio/Ghost instead of locking behind sav=battlecruiser")
+
+  ;; (w52-p0-1b) TvT anti-turtle sav=battlecruiser gas-threshold gate (< 225G never locks!)
+  (define owm-w52-tvt-turtle
+    (mk-owm-summary #:frame 22000 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:siege-turtle-cnt 10 #:believed-army-sup 66 #:believed-army-val 4800
+                    #:known-units (hasheq 'siege-tank-sieged 10 'viking-fighter 6 'marine 12)
+                    #:known-bldgs (hasheq 'orbital-command 2 'planetary-fortress 2 'bunker 6 'missile-turret 6)))
+  (define st-w52-bc-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w52-bc-lowg #t)
+  (define out-w52-bc-lowg
+    (step-macro-engine!
+     st-w52-bc-lowg
+     (mk-step-input #:frame 22000 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 600 #:gas 140 #:supply-used 130 #:supply-cap 200
+                    #:mineral-harvesters 46 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 20 'barracks 4 'barracks-reactor 4
+                                          'factory 2 'factory-techlab 2 'starport 3 'starport-techlab 2 'starport-reactor 1
+                                          'fusion-core 1 'armory 2 'engineering-bay 2 'refinery 8)
+                    #:open-slots (hasheq 'starport-techlab 2 'starport-reactor 2 'factory-techlab 2 'barracks-reactor 6 'worker 62)
+                    #:units (hasheq 'scv 62 'marine 16 'siege-tank 6 'viking-fighter 8 'medivac 2 'liberator 2)
+                    #:researched-upgrades '(stimpack combat-shield weapon-refit)
+                    #:owm owm-w52-tvt-turtle)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w52-bc-lowg) 'battlecruiser)
+               "w52-p0-1b: TvT anti-turtle at 140G (< 225G) NEVER locks sav=battlecruiser gas-starve escrow")
+
+  ;; (w52-p1-5a) Zerg facing 5 Void Rays + superior ground army (< 0.70x ground, < 0.35 air share)
+  ;; with low gas (< 60G) (#5186386 PrismBot): ZERO sav=corruptor/sav=viper, spends freely on ground!
+  (define z-w52-rdy
+    (hasheq 'hatchery 5 'hive 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1 'hydralisk-den 1
+            'lurker-den 1 'ultralisk-cavern 1 'spire 1 'infestation-pit 1 'evolution-chamber 2
+            'spore-crawler 6 'extractor 8))
+  (define z-w52-upgs
+    '(metabolic-boost centrifical-hooks glial-reconstitution grooved-spines muscular-augments
+      adaptive-talons seismic-spines chitinous-plating anabolic-synthesis zergling-attackspeed
+      zerg-missile-weapons-1 zerg-missile-weapons-2 zerg-missile-weapons-3
+      zerg-ground-armor-1 zerg-ground-armor-2 zerg-ground-armor-3
+      zerg-flyer-weapons-1 zerg-flyer-weapons-2 zerg-flyer-weapons-3
+      zerg-flyer-armor-1 zerg-flyer-armor-2 zerg-flyer-armor-3))
+  (define owm-w52-5vr-gnd
+    (mk-owm-summary #:frame 14800 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                    #:believed-army-sup 102 #:believed-army-val 6700
+                    #:known-units (hasheq 'void-ray 5 'stalker 16 'immortal 5 'zealot 10) ; air=2000 (29.9% < 35%), gnd=4700
+                    #:known-bldgs (hasheq 'nexus 4 'stargate 2 'robotics-facility 2 'gateway 8)))
+  (define st-w52-z5vr (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w52-z5vr #t)
+  (define out-w52-z5vr
+    (step-macro-engine!
+     st-w52-z5vr
+     (mk-step-input #:frame 14800 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 520 #:gas 45 #:supply-used 116 #:supply-cap 180
+                    #:larva-count 8 #:mineral-harvesters 54 #:gas-harvesters 18
+                    #:ready-bldgs z-w52-rdy
+                    #:open-slots (hasheq 'larva 8 'hatchery 5 'worker 72)
+                    #:units (hasheq 'drone 72 'queen 6 'overlord 20 'overseer 2
+                                    'roach 6 'hydralisk 6 'zergling 8) ; ~1875 gnd (< 0.70 * 4700 = 3290)
+                    #:researched-upgrades z-w52-upgs
+                    #:owm owm-w52-5vr-gnd)))
+  (define ords-w52-z5vr (macro-step-output-orders out-w52-z5vr))
+  (define resv-w52-z5vr (macro-step-output-reservations out-w52-z5vr))
+  (check-false (reservations-have-sym? resv-w52-z5vr 'corruptor)
+               "w52-p1-5a1: Zerg vs 5 VoidRays + superior ground (< 0.70x) at 45G NEVER locks sav=corruptor")
+  (check-false (reservations-have-sym? resv-w52-z5vr 'viper)
+               "w52-p1-5a2: Zerg vs 5 VoidRays + superior ground (< 0.70x) at 45G NEVER locks sav=viper")
+  (check-true (or (orders-have-sym? ords-w52-z5vr 'hydralisk)
+                  (orders-have-sym? ords-w52-z5vr 'roach)
+                  (orders-have-sym? ords-w52-z5vr 'ravager)
+                  (orders-have-sym? ords-w52-z5vr 'zergling))
+              "w52-p1-5a3: Zerg spends freely on open Larvae (Hydralisk/Roach/Ravager/Zergling) instead of freezing")
+
+  ;; Same 5-VR + superior-ground scenario at 85G: still < 0.70x ground & < 35% air -> trains ground core, 0 sav=corruptor!
+  (define st-w52-z5vr-85g (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w52-z5vr-85g #t)
+  (define out-w52-z5vr-85g
+    (step-macro-engine!
+     st-w52-z5vr-85g
+     (mk-step-input #:frame 14800 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 480 #:gas 85 #:supply-used 116 #:supply-cap 180
+                    #:larva-count 8 #:mineral-harvesters 54 #:gas-harvesters 18
+                    #:ready-bldgs z-w52-rdy
+                    #:open-slots (hasheq 'larva 8 'hatchery 5 'worker 72)
+                    #:units (hasheq 'drone 72 'queen 6 'overlord 20 'overseer 2
+                                    'roach 6 'hydralisk 6 'zergling 8)
+                    #:researched-upgrades z-w52-upgs
+                    #:owm owm-w52-5vr-gnd)))
+  (check-false (or (reservations-have-sym? (macro-step-output-reservations out-w52-z5vr-85g) 'corruptor)
+                   (reservations-have-sym? (macro-step-output-reservations out-w52-z5vr-85g) 'viper))
+               "w52-p1-5a4: At 85G while ground < 0.70x & air < 35%, still 0 sav=corruptor/sav=viper lock")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w52-z5vr-85g) 'hydralisk)
+                  (orders-have-sym? (macro-step-output-orders out-w52-z5vr-85g) 'roach)
+                  (orders-have-sym? (macro-step-output-orders out-w52-z5vr-85g) 'ravager))
+              "w52-p1-5a5: At 85G while ground < 0.70x & air < 35%, Hydra/Roach/Ravager trains freely without hold-hydra-for-corruptor")
+
+  ;; (w52-p1-5b) Zerg vs FastBC at low gas (45G, #5186053): breaks 492-tick sav=corruptor / sav=viper lock!
+  (define owm-w52-fastbc
+    (mk-owm-summary #:frame 16500 #:enemy-race 'Terran #:confirmed-bases 4 #:req-aa? #t
+                    #:believed-army-sup 60 #:believed-army-val 4400
+                    #:known-units (hasheq 'battlecruiser 4 'marine 16 'siege-tank-sieged 2)
+                    #:known-bldgs (hasheq 'orbital-command 4 'starport 3 'starport-techlab 2 'fusion-core 1)))
+  (define st-w52-fastbc-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w52-fastbc-lowg #t)
+  (define out-w52-fastbc-lowg
+    (step-macro-engine!
+     st-w52-fastbc-lowg
+     (mk-step-input #:frame 16500 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 45 #:supply-used 130 #:supply-cap 190
+                    #:larva-count 6 #:mineral-harvesters 50 #:gas-harvesters 16
+                    #:ready-bldgs z-w52-rdy
+                    #:open-slots (hasheq 'larva 6 'hatchery 5 'worker 66)
+                    #:units (hasheq 'drone 66 'queen 7 'overlord 20 'overseer 2 'corruptor 6 'hydralisk 8 'viper 0)
+                    #:researched-upgrades z-w52-upgs
+                    #:owm owm-w52-fastbc)))
+  (check-false (or (reservations-have-sym? (macro-step-output-reservations out-w52-fastbc-lowg) 'corruptor)
+                   (reservations-have-sym? (macro-step-output-reservations out-w52-fastbc-lowg) 'viper))
+               "w52-p1-5b: Zerg vs FastBC at 45G (< 75G/< 150G) NEVER locks sav=corruptor or sav=viper")
+
+  ;; (w52-p1-5c) Zerg vs mass Carriers + Tempests with ready Spire + >= 100G still trains Corruptors cleanly!
+  (define z-w52-rdy7 (hash-set (hash-set z-w52-rdy 'hatchery 7) 'spore-crawler 7))
+  (define owm-w52-skytoss
+    (mk-owm-summary #:frame 18500 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                    #:believed-army-sup 88 #:believed-army-val 6800
+                    #:known-units (hasheq 'carrier 6 'tempest 4 'stalker 6)
+                    #:known-bldgs (hasheq 'nexus 4 'stargate 3 'fleet-beacon 1)))
+  (define st-w52-skytoss (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w52-skytoss #t)
+  (define out-w52-skytoss
+    (step-macro-engine!
+     st-w52-skytoss
+     (mk-step-input #:frame 18500 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 600 #:gas 350 #:supply-used 138 #:supply-cap 200
+                    #:larva-count 6 #:mineral-harvesters 62 #:gas-harvesters 18
+                    #:ready-bldgs z-w52-rdy7
+                    #:open-slots (hasheq 'larva 6 'hatchery 7 'worker 80)
+                    #:units (hasheq 'drone 80 'queen 9 'overlord 20 'overseer 2 'corruptor 6 'hydralisk 6 'viper 1)
+                    #:researched-upgrades z-w52-upgs
+                    #:owm owm-w52-skytoss)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w52-skytoss) 'corruptor)
+              "w52-p1-5c1: Zerg vs mass Carriers+Tempests with ready Spire + >= 100G cleanly trains Corruptors")
+  ;; Near-ready 85G (>= 75G) with ready Spire & open Larva vs mass Carriers+Tempests cleanly escrows Corruptor!
+  (define st-w52-skytoss-85g (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w52-skytoss-85g #t)
+  (define out-w52-skytoss-85g
+    (step-macro-engine!
+     st-w52-skytoss-85g
+     (mk-step-input #:frame 18500 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 300 #:gas 85 #:supply-used 138 #:supply-cap 200
+                    #:larva-count 4 #:mineral-harvesters 62 #:gas-harvesters 18
+                    #:ready-bldgs z-w52-rdy7
+                    #:open-slots (hasheq 'larva 4 'hatchery 7 'worker 80)
+                    #:units (hasheq 'drone 80 'queen 9 'overlord 20 'overseer 2 'corruptor 6 'hydralisk 6 'viper 1)
+                    #:researched-upgrades z-w52-upgs
+                    #:owm owm-w52-skytoss)))
+  (check-true (reservations-have-sym? (macro-step-output-reservations out-w52-skytoss-85g) 'corruptor)
+              "w52-p1-5c2: Zerg vs mass Carriers+Tempests at near-ready 85G (>= 75G) with ready Spire + Larva escrows Corruptor"))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

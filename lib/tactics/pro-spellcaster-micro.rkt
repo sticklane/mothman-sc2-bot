@@ -3229,7 +3229,7 @@
         [(immortal) 108.0]
         [(viper) 95.0]
         [(siege-tank) 90.0]
-        [(archon brood-lord disruptor void-ray) 88.0]
+        [(archon brood-lord broodlord disruptor void-ray voidray) 88.0]
         [else 0.0])))
 
 (: viper-ranged-ground? (-> Any Boolean))
@@ -3268,7 +3268,7 @@
          (< (/ hp mhp) 0.60)) ; governor-param: >=0.60 HP ratio prevents starving damaged Zerg structures
      0.0]
     [(memq t '(creep-tumor creep-tumor-burrowed creep-tumor-queen
-               larva egg cocoon spine-crawler spore-crawler
+               larva egg cocoon
                spine-crawler-uprooted spore-crawler-uprooted nydus-worm nydus-canal))
      0.0]
     [(memq t '(hatchery lair hive evolution-chamber extractor extractor-rich spawning-pool roach-warren))
@@ -3276,6 +3276,9 @@
     [(memq t '(baneling-nest hydralisk-den infestation-pit lurker-den lurker-den-mp
                spire greater-spire ultralisk-cavern nydus-network))
      (+ 75.0 (* 0.03 hp))]
+    [(and (memq t '(spine-crawler spore-crawler))
+          (> hp 450.0)) ; physics: only consume crawlers if healthy >450 HP (never cripple 300-400 HP static D)
+     (+ 60.0 (* 0.02 hp))]
     [else 0.0]))
 
 (: zerg-consume-structure-max-casters (-> Any Positive-Integer))
@@ -3449,44 +3452,115 @@
                                          (spell-directive tag 'queen 'transfusion 'unit ttag
                                                           (uh-x tgt) (uh-y tgt) 'queen-transfuse)))))))))
               (or transfuse-d
-                  ;; 2. Inject Larva for designated inject Queens when energy >= 25.0
-                  (and (not (not (memv tag inject-queen-tags)))
-                       (>= en 25.0)
-                       (let-values ([(ok? th _w)
-                                     (best-unit-target
-                                      ux uy 11.0 ally-buildings
-                                      (lambda ([b : Any])
-                                        (and (memq (uh-type b) SC2-TOWNHALL-STRUCTURE-SYMS)
-                                             (not (uh-has-buff? b 'queen-spawn-larva-timer))
-                                             (= (spell-unit-claim-count claims 'inject-larva (uh-tag b) current-frame) 0)))
-                                      (lambda ([b : Any])
-                                        (- 100.0 (dist2 ux uy (uh-x b) (uh-y b)))))])
-                         (and ok?
-                              (let ([btag (uh-tag th)])
-                                (and (spell-claim-unit?! claims 'inject-larva btag current-frame 64 #:caster-tag tag)
-                                     (spell-directive tag 'queen 'inject-larva 'unit btag
-                                                      (uh-x th) (uh-y th) 'queen-inject-larva))))))
-                  ;; 3. Creep Tumor spread (only off-inject or >= 100 energy, safe > 14 tiles)
-                  (let* ([inject? (and (memv tag inject-queen-tags) #t)]
-                         [tumor-en-min (if inject? 100.0 (->float SC2-QUEEN-TUMOR-ENERGY))])
-                    (and (>= en tumor-en-min)
-                         (not (any-unit-within? all-enemies ux uy 14.0 sc2-enemy-unit-targetable?))
-                         (let* ([dx (- enemy-base-x ux)]
-                                [dy (- enemy-base-y uy)]
-                                [dlen (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))]
-                                [tx (clamp-coord (+ ux (* 3.0 (/ dx dlen))))]
-                                [ty (clamp-coord (+ uy (* 3.0 (/ dy dlen))))]
-                                [tumor-nearby?
-                                 (any-unit-within?
-                                  all-allies tx ty 2.8
-                                  (lambda ([b : Any])
-                                    (and (memq (uh-type b)
-                                               '(creep-tumor creep-tumor-burrowed creep-tumor-queen))
-                                         #t)))])
-                           (and (not tumor-nearby?)
-                                (spell-claim-point?! claims 'spawn-creep-tumor tx ty 3.5 current-frame 64)
-                                (spell-directive tag 'queen 'spawn-creep-tumor 'point 0 tx ty
-                                                 'queen-creep-tumor))))))]
+                  ;; W52-P0-2: Unified LotV Queen Inject (uninjected >= 25e AND stacked <= 2 at >= 50e)
+                  ;; + strict Creep Tumor energy protection whenever any ready Hatchery <= 24t is
+                  ;; uninjected or has < 2 queued inject stacks!
+                  (let* ([ready-zerg-hatch? : (-> Any Boolean)
+                          (lambda ([b : Any]) : Boolean
+                            (and (not (not (memq (uh-type b) '(hatchery lair hive))))
+                                 (>= (safe-fl (dyn-hash-ref b 'build-progress (dyn-hash-ref b 'progress 1.0)) 1.0) 0.999)))]
+                         [hatch-injected? : (-> Any Boolean)
+                          (lambda ([b : Any]) : Boolean
+                            (or (uh-has-buff? b 'queen-spawn-larva-timer)
+                                (uh-has-buff? b 'inject-larva)
+                                (uh-has-buff? b 'queen-spawn-larva)
+                                (> (safe-fl (dyn-hash-ref b 'queen-spawn-larva-timer 0.0) 0.0) 0.0)))]
+                         [hatch-larva-cnt : (-> Any Integer)
+                          (lambda ([b : Any]) : Integer
+                            (define exp-l (safe-int (dyn-hash-ref b 'larva-count -1) -1))
+                            (if (>= exp-l 0)
+                                exp-l
+                                (count-units-within ally-units (uh-x b) (uh-y b) 8.0 ; physics: 8.0t Hatchery larva ring
+                                                    (lambda ([a : Any]) (eq? (uh-type a) 'larva)))))]
+                         [hatch-stack-cnt : (-> Any Integer)
+                          (lambda ([b : Any]) : Integer
+                            (define base-st
+                              (max (if (hatch-injected? b) 1 0) ; physics: active buff = >=1 queued inject
+                                   (safe-int (dyn-hash-ref b 'inject-stack-count 0) 0)))
+                            (+ base-st (spell-unit-claim-count claims 'inject-larva (uh-tag b) current-frame)))]
+                         [pinned-inject-queen? : Boolean
+                          (or (and (memv tag inject-queen-tags) #t)
+                              (any-unit-within? ally-buildings ux uy 14.0 ready-zerg-hatch?))] ; physics: <=14.0t home Hatchery inject Queen tether
+                         [any-nearby-hatch-needs-inject-or-stack? : Boolean
+                          (any-unit-within?
+                           ally-buildings ux uy 24.0 ; physics: <=24.0t cross-base inject protection horizon
+                           (lambda ([b : Any])
+                             (and (ready-zerg-hatch? b)
+                                  (< (hatch-larva-cnt b) 19) ; sc2-constant: LotV 19-larva per Hatchery cap
+                                  (< (hatch-stack-cnt b) 2))))] ; sc2-constant: LotV <=2 queued inject stacks
+                         [already-injecting? : Boolean
+                          (dyn-u-has-order-ability? u 251)]) ; physics: 251 = EFFECT_INJECTLARVA
+                    (or
+                     ;; 2a. Priority Uninjected Ready Hatchery (`>= 25.0e`, `<= 24.0t`, `< 19` larvae)
+                     (and (not already-injecting?)
+                          (>= en 25.0) ; sc2-constant: 25.0e Inject Larva cost
+                          (let-values ([(ok? th _w)
+                                        (best-unit-target
+                                         ux uy 24.0 ally-buildings ; physics: <=24.0t assist inject reach
+                                         (lambda ([b : Any])
+                                           (and (ready-zerg-hatch? b)
+                                                (< (hatch-larva-cnt b) 19) ; sc2-constant: <19 larva cap
+                                                (not (hatch-injected? b))
+                                                (= (spell-unit-claim-count claims 'inject-larva (uh-tag b) current-frame) 0)))
+                                         (lambda ([b : Any])
+                                           (- 100.0 (dist2 ux uy (uh-x b) (uh-y b)))))])
+                            (and ok?
+                                 (let ([btag (uh-tag th)])
+                                   (and (spell-claim-unit?! claims 'inject-larva btag current-frame 64 #:caster-tag tag)
+                                        (spell-directive tag 'queen 'inject-larva 'unit btag
+                                                         (uh-x th) (uh-y th) 'queen-inject-larva))))))
+                     ;; 2b. LotV Stacked Inject (`<= 2` stacks) when Queen has `>= 50.0e` and Hatchery has `< 19` larvae
+                     (and (not already-injecting?)
+                          pinned-inject-queen?
+                          (>= en 50.0) ; sc2-constant: >=50.0e allows LotV stacked inject without starving Transfuse/next cycle
+                          (let-values ([(ok? th _w)
+                                        (best-unit-target
+                                         ux uy (if (memv tag inject-queen-tags) 24.0 14.0) ally-buildings ; physics: 14.0t home stack vs 24.0t assigned inject Queen
+                                         (lambda ([b : Any])
+                                           (and (ready-zerg-hatch? b)
+                                                (< (hatch-larva-cnt b) 19) ; sc2-constant: <19 larva cap
+                                                (hatch-injected? b)
+                                                (< (hatch-stack-cnt b) 2) ; sc2-constant: <=2 LotV stacked inject cap
+                                                (= (spell-unit-claim-count claims 'inject-larva (uh-tag b) current-frame) 0)))
+                                         (lambda ([b : Any])
+                                           (- 100.0 (dist2 ux uy (uh-x b) (uh-y b)))))])
+                            (and ok?
+                                 (let ([btag (uh-tag th)])
+                                   (and (spell-claim-unit?! claims 'inject-larva btag current-frame 64 #:caster-tag tag)
+                                        (spell-directive tag 'queen 'inject-larva 'unit btag
+                                                         (uh-x th) (uh-y th) 'queen-inject-larva))))))
+                     ;; 3. Creep Tumor spread: Pinned Inject Queens MUST keep >=50e and yield completely
+                     ;;    whenever ANY ready Hatchery <=24t is uninjected or <2 inject stacks; only surplus
+                     ;;    creep Queens (or Queens with >=75e after all nearby Hatcheries are injected+stacked)
+                     ;;    drop Creep Tumors!
+                     (let* ([creep-ok?
+                             (cond
+                               [pinned-inject-queen?
+                                (and (not any-nearby-hatch-needs-inject-or-stack?)
+                                     (>= en 75.0))] ; sc2-constant: >=75.0e keeps >=50.0e reserve after 25e tumor
+                               [any-nearby-hatch-needs-inject-or-stack?
+                                (>= en 75.0)] ; sc2-constant: roaming Queen <=24t from unstacked Hatchery keeps >=50.0e
+                               [else
+                                (>= en (->float SC2-QUEEN-TUMOR-ENERGY))])])
+                       (and (not already-injecting?)
+                            creep-ok?
+                            (not (any-unit-within? all-enemies ux uy 14.0 sc2-enemy-unit-targetable?))
+                            (let* ([dx (- enemy-base-x ux)]
+                                   [dy (- enemy-base-y uy)]
+                                   [dlen (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))]
+                                   [tx (clamp-coord (+ ux (* 3.0 (/ dx dlen))))]
+                                   [ty (clamp-coord (+ uy (* 3.0 (/ dy dlen))))]
+                                   [tumor-nearby?
+                                    (any-unit-within?
+                                     all-allies tx ty 2.8
+                                     (lambda ([b : Any])
+                                       (and (memq (uh-type b)
+                                                  '(creep-tumor creep-tumor-burrowed creep-tumor-queen))
+                                            #t)))])
+                              (and (not tumor-nearby?)
+                                   (spell-claim-point?! claims 'spawn-creep-tumor tx ty 3.5 current-frame 64)
+                                   (spell-directive tag 'queen 'spawn-creep-tumor 'point 0 tx ty
+                                                    'queen-creep-tumor))))))))]
 
              ;; --- RAVAGER ---
              [(ravager)
@@ -4010,6 +4084,17 @@
                         current-frame))
                  #f]
                 [else
+                 (define allies-12-cnt : Integer
+                   (count-units-within
+                    ally-units ux uy 12.0 ; physics: <=12.0t friendly allied DPS kill-box behind Viper
+                    (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))
+                 (define aa-allies-12-cnt : Integer
+                   (count-units-within
+                    ally-units ux uy 12.0 ; physics: <=12.0t anti-air DPS kill-box behind Viper
+                    (lambda ([a : Any])
+                      (and (not (= (uh-tag a) tag))
+                           (unit-combat-relevant? a)
+                           (sc2-unit-can-attack-air? (uh-type a))))))
                  (define allies-145-cnt : Integer
                    (count-units-within
                     ally-units ux uy 14.5 ; physics: 14.5t standoff siege-breaker ally pull horizon
@@ -4021,6 +4106,10 @@
                       (and (not (= (uh-tag a) tag))
                            (unit-combat-relevant? a)
                            (sc2-unit-can-attack-air? (uh-type a))))))
+                 (define w52-hv-abduct-syms : (Listof Symbol)
+                   '(siege-tank-sieged colossus immortal tempest carrier battlecruiser
+                     thor thor-ap liberator-ag lurker-burrowed lurker-mp-burrowed
+                     disruptor archon brood-lord broodlord))
                  (define high-val-cap-ship? : (-> Any Boolean)
                    (lambda ([e : Any]) : Boolean
                      (and (uh-flying? e)
@@ -4100,41 +4189,65 @@
                                   (> (viper-abduct-weight ms) 0.0)
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
-                 ;; W43/W45: >=75e Viper Abduct priority on SiegeTankSieged, Colossus, Carrier, Tempest, Thor, Immortal.
+                 ;; W43/W45/W52-P1-5: >=75e Viper Abduct priority on high-value siege/capital/armored units
+                 ;; (SiegeTankSieged, Colossus, Immortal, Tempest, Carrier, Battlecruiser, Thor, LiberatorAG,
+                 ;;  LurkerBurrowed, Disruptor, Archon, BroodLord) with allied DPS <= 12t/14.5t!
                  (define protoss-abduct-anchor-ready? : Boolean
                    (let ([abduct-en0 (sc2-spell-energy 'abduct 75.0)]
                          [abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
                      (and (>= en abduct-en0)
-                          (>= allies-145-cnt 2) ; governor-param: >=2 allied DPS units within 14.5t for anchor pull
+                          (or (>= allies-12-cnt 2) (>= allies-145-cnt 2)) ; governor-param: >=2 allied DPS units within 12t/14.5t for anchor pull
                           (any-unit-within?
                            enemy-units ux uy (+ abduct-rng0 5.5) ; physics: 9.0t Abduct + 5.5t standoff approach (14.5t)
                            (lambda ([e : Any])
                              (define ms (uh-mode-sym e))
                              (and (sc2-enemy-unit-targetable? e)
-                                  (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
-                                  (memq ms '(siege-tank-sieged colossus carrier tempest thor thor-ap immortal))
+                                  (> (viper-abduct-weight ms) 0.0)
+                                  (memq ms w52-hv-abduct-syms)
                                   (or (not (uh-flying? e))
                                       (eq? ms 'colossus)
-                                      (>= aa-allies-145-cnt 1)) ; governor-param: >=1 anti-air ally required for air Tempest/Carrier pull
+                                      (>= aa-allies-12-cnt 1)
+                                      (>= aa-allies-145-cnt 1)) ; governor-param: >=1 anti-air ally required for air capital pull
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
                  (: try-viper-immediate-9t-abduct! (-> (Option spell-directive)))
                  (define (try-viper-immediate-9t-abduct!)
+                   ;; W52-P1-5: Aggressive 11.0t scan-envelope Abduct onto high-value siege/capital/armored
+                   ;; units whenever friendly allied DPS sits within <=12.0t (or 14.5t) behind the Viper,
+                   ;; yielding 9.01..11.0t solo engaged Siege Tanks to Priority 1 Blinding Cloud when >=100e
+                   ;; & >=4 ground allies engage (preserving W41-P0-4b).
                    (define abduct-en0 (sc2-spell-energy 'abduct 75.0))
                    (define abduct-rng0 (sc2-spell-cast-range 'abduct 9.0))
+                   (define abduct-scan-r (+ abduct-rng0 2.0)) ; physics: 11.0t aggressive high-value Abduct scan envelope
                    (and (>= en abduct-en0)
-                        (>= allies-145-cnt 2)
+                        (or (>= allies-12-cnt 2) (>= allies-145-cnt 2))
                         (not cap-ship-pbomb-ready?)
                         (let-values ([(ok? tgt _w)
                                       (best-unit-target
-                                       ux uy abduct-rng0 enemy-units
+                                       ux uy abduct-scan-r enemy-units
                                        (lambda ([e : Any])
                                          (define ms (uh-mode-sym e))
+                                         (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
+                                         (define yield-solo-tank-to-bc?
+                                           (and (eq? ms 'siege-tank-sieged)
+                                                (> d-e abduct-rng0) ; physics: >9.0t outside instant Abduct cast range
+                                                (>= en 100.0) ; sc2-constant: Blinding Cloud 100.0e cost
+                                                (>= (count-units-within
+                                                     ally-units (uh-x e) (uh-y e) 13.0 ; physics: 13.0t Sieged Tank active engagement radius
+                                                     (lambda ([a : Any])
+                                                       (and (not (= (uh-tag a) tag))
+                                                            (not (uh-flying? a))
+                                                            (unit-combat-relevant? a))))
+                                                    4) ; pro-data: >=4 allied ground combat units actively engaging solo Tank
+                                                (or (< en 125.0)
+                                                    (enemy-aa-screen-within-11t? (uh-x e) (uh-y e)))))
                                          (and (sc2-enemy-unit-targetable? e)
-                                              (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
-                                              (memq ms '(siege-tank-sieged colossus carrier tempest thor thor-ap immortal))
+                                              (> (viper-abduct-weight ms) 0.0)
+                                              (memq ms w52-hv-abduct-syms)
+                                              (not yield-solo-tank-to-bc?)
                                               (or (not (uh-flying? e))
                                                   (eq? ms 'colossus)
+                                                  (>= aa-allies-12-cnt 1)
                                                   (>= aa-allies-145-cnt 1))
                                               (not (uh-has-buff? e 'blinding-cloud))
                                               (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
@@ -4150,13 +4263,14 @@
                                             tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
                                  (spell-directive tag 'viper 'abduct 'unit (uh-tag tgt)
                                                   (uh-x tgt) (uh-y tgt) 'viper-abduct))))))
-                 (: try-viper-safe-consume! (-> Float (Option spell-directive)))
-                 (define (try-viper-safe-consume! max-search-r)
+                 (: try-viper-safe-consume! (->* (Float) (Float) (Option spell-directive)))
+                 (define (try-viper-safe-consume! max-search-r [min-hp 400.0])
                    (let-values ([(ok? bldg _w)
                                  (best-unit-target
                                   ux uy max-search-r all-allies ; physics: energy-gated Consume structure search radius
                                   (lambda ([b : Any])
                                     (and (> (zerg-consume-structure-weight b) 0.0)
+                                         (>= (uh-total-hp b) min-hp)
                                          (not (any-unit-within? all-enemies (uh-x b) (uh-y b) 10.0 enemy-anti-air-or-air-threat?))
                                          (< (spell-unit-claim-count claims 'viper-consume (uh-tag b) current-frame)
                                             (zerg-consume-structure-max-casters b))))
@@ -4450,14 +4564,17 @@
                                                (define ms (uh-mode-sym e))
                                                (define d-e (dist2 ux uy (uh-x e) (uh-y e)))
                                                (define max-d-e
-                                                 (if (memq ms '(siege-tank siege-tank-sieged immortal colossus tempest carrier thor thor-ap))
-                                                     (if (>= allies-145-cnt 2) (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank/Thor/Protoss pull
+                                                 (if (or (memq ms w52-hv-abduct-syms)
+                                                         (eq? ms 'siege-tank))
+                                                     (if (or (>= allies-12-cnt 2) (>= allies-145-cnt 2)) (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank/Thor/Capital/Protoss pull
                                                      (+ abduct-rng 4.0))) ; physics: 13.0t capital/artillery pull
                                                (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
                                                     (> (viper-abduct-weight ms) 0.0)
                                                     (<= d-e max-d-e)
-                                                    (or (not (memq ms '(tempest carrier)))
-                                                        (>= aa-allies-145-cnt 1)) ; governor-param: >=1 AA ally for air Tempest/Carrier pull
+                                                    (or (not (uh-flying? e))
+                                                        (eq? ms 'colossus)
+                                                        (>= aa-allies-12-cnt 1)
+                                                        (>= aa-allies-145-cnt 1)) ; governor-param: >=1 AA ally for air pull
                                                     (not (uh-has-buff? e 'blinding-cloud))
                                                     (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
                                                     (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
@@ -4468,7 +4585,7 @@
                                                (if (and cap-ship-abduct-ready?
                                                         (>= (+ (sc2-min-cost ms 0) (sc2-gas-cost ms 0)) 250) ; physics: >= 250 resource value capital ship
                                                         (or (uh-flying? e)
-                                                            (and (memq ms '(tempest carrier battlecruiser brood-lord liberator-ag)) #t)))
+                                                            (and (memq ms '(tempest carrier battlecruiser brood-lord broodlord liberator-ag)) #t)))
                                                    (+ base-w 30.0) ; governor-param: prioritize capital ship pull ahead of ground targets
                                                    base-w)))])
                                 (and ok?
@@ -4479,15 +4596,18 @@
                                                   tag (+ current-frame (sc2-spell-lockout-frames 'abduct VIPER-ABDUCT-LOCK-FRAMES)))
                                        (spell-directive tag 'viper 'abduct 'unit (uh-tag tgt)
                                                         (uh-x tgt) (uh-y tgt) 'viper-abduct)))))))))
-                  ;; 4. Non-combat / safe-rear lull Consume for <125.0e (AA-clear 11t, <=22t) or <185.0e (safe home 18t, <=10t adjacent)
-                  ;;    AFTER checking all live BlindingCloud / ParasiticBomb / Abduct targets in range.
-                  (or (and (< en 125.0) ; governor-param: <125.0e lull recharge toward ParasiticBomb/BlindingCloud
-                           (not (any-unit-within? all-enemies ux uy 11.0 enemy-anti-air-or-air-threat?)) ; physics: 11.0t AA-clear lull recharge
-                           (try-viper-safe-consume! 22.0)) ; physics: <=22.0t nearby rear structure avoids abandoning frontline
+                  ;; 4. W52-P1-5 Proactive Out-of-Combat Consume: whenever energy < 150.0 (not just < 75.0!)
+                  ;;    and clear of immediate enemy AA fire (> 10.0t) with no live Abduct/BC/PBomb target in range,
+                  ;;    immediately Consume a healthy (HP > 450) friendly Zerg structure so Vipers enter every
+                  ;;    fight at 150-200e (2 Abducts ready!).
+                  (or (and (< en 150.0) ; governor-param: <150.0e proactive out-of-combat recharge for 2x Abduct readiness
+                           (not (any-unit-within? all-enemies ux uy 10.0 enemy-anti-air-or-air-threat?)) ; physics: >10.0t AA-clear Consume channel
+                           (try-viper-safe-consume! 48.0 450.0)) ; physics: <=48.0t healthy >450 HP Zerg structure recharge
                       (and (< en 185.0) ; physics: <185.0e full-tank home top-up toward 200e Pro cadence
                            (not (any-unit-within? all-enemies ux uy 18.0 enemy-armed-combat-threat?)) ; physics: 18.0t safe-home recharge clearance
                            (try-viper-safe-consume!
-                            (if (any-unit-within? all-enemies ux uy 28.0 enemy-armed-combat-threat?) 10.0 64.0)))))])] ; physics: 64.0t peacetime recharge vs 10.0t adjacent-only near combat
+                            (if (any-unit-within? all-enemies ux uy 28.0 enemy-armed-combat-threat?) 10.0 64.0) ; physics: 64.0t peacetime recharge vs 10.0t adjacent-only near combat
+                            450.0))))])]
 
              ;; --- CORRUPTOR ---
              [(corruptor)

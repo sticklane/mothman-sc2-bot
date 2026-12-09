@@ -2101,6 +2101,124 @@
                   "W51-P1-5: Dominant 1.5x+ Bio+6 Tank army stays in 'commit while synchronizing advance")
     (check-true (<= (abs (- (squad-record-objective-x msq-bt) 80.0)) 10.5)
                 "W51-P1-5 (#5185645/#5186376): Commit objective is tethered <=10.5t of friendly 6-Tank centroid @(80, 80)"))
+
+  ;; --------------------------------------------------------------------------
+  ;; Wave 52 Lane 4 (W52-P0-3): Close 'defend-rush/'home-defense Wipe Disengage
+  ;; Bypass & Fix #5186444 Dominant-Army OWN_TERR_RETREAT / ENDGAME_STALL
+  ;; --------------------------------------------------------------------------
+  (test-case "W52-P0-3 (1): 'defend-rush 'home-defense losing >=30% in 6s at outer 3rd triggers 5s hard-disengage behind Main (while last-stand <=10t Main still fights)"
+    (define reg-dr (make-squad-registry))
+    (define t-ths-3 (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'orbital-command 78.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define scvs-50 (mk-many 'scv 50 34.0 34.0 2.5))
+    (define hd-mars (mk-many 'marine 14 75.0 32.0 1.5))
+    (define hd-mrds (mk-many 'marauder 8 75.5 33.0 1.5))
+    (define hd-start (append hd-mars hd-mrds))
+    (for ([u (in-list hd-start)]) (hash-set! (squad-registry-tag-owner reg-dr) (hash-ref u 'id) 'home-defense))
+    (define hsq-dr (hash-ref (squad-registry-squads reg-dr) 'home-defense))
+    (set-squad-record-state! hsq-dr 'commit)
+    (set-squad-record-state-entered-frame! hsq-dr 12000)
+    (define e-outer (mk-many 'stalker 8 80.0 32.0 1.8)) ; attacking 3rd @(78, 32), 48t from Main @(32, 32) (favorable parity -> fights on tick 1)
+    (define intent-dr
+      (make-default-macro-tactical-intent
+       #:posture 'defend-rush
+       #:harass-enabled? #f
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (78.0 . 32.0))))
+    (define-values (svs-dr0 _nd-dr0 _hb-dr0)
+      (step-squad-registry! reg-dr
+                            (build-frame-perception 12000 (append scvs-50 hd-start) t-ths-3 e-outer '()
+                                                    #:supply-used 74 #:supply-cap 110 #:race 'Terran)
+                            #f intent-dr))
+    (define hd-sv0 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-dr0))
+    (check-not-false hd-sv0)
+    (check-equal? (squad-view-state hd-sv0) 'commit
+                  "W52-P0-3: 'defend-rush 'home-defense initially commits at ~equal parity on outer 3rd")
+    ;; Lose 6 Marines + 3 Marauders (~675/1350 = 50% >= 30%) in 80f (3.6s <= 6s) with 0 enemy kills (<0.50x)!
+    (define hd-after (append (drop hd-mars 6) (drop hd-mrds 3)))
+    (define-values (svs-dr _nd-dr _hb-dr)
+      (step-squad-registry! reg-dr
+                            (build-frame-perception 12080 (append scvs-50 hd-after) t-ths-3 e-outer '()
+                                                    #:supply-used 62 #:supply-cap 110 #:race 'Terran)
+                            #f intent-dr))
+    (define hd-sv (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-dr))
+    (check-not-false hd-sv)
+    (check-equal? (squad-view-state hd-sv) 'retreat
+                  "W52-P0-3 (#5186383/#5186386): 'defend-rush 'home-defense losing >=30% in 6s at outer 3rd must hard-disengage ('retreat)")
+    (check-true (> (hash-ref (squad-registry-visited-sweep-pads reg-dr) '(early-wipe-disengage-until . home-defense) -9999) 12150)
+                "W52-P0-3: 'home-defense hard-disengage latches 5.0s (112f) retreat hysteresis")
+    (check-true (< (squad-record-anchor-x hsq-dr) 55.0)
+                "W52-P0-3: 'home-defense pullback targets safe rear muster behind intact inner Main/Nat, not doomed 3rd @(78, 32)")
+
+    ;; Last-stand negative guard: final grounded Main TH breached at 9.0t (<=10.0t) MUST still fight ('commit)!
+    (define reg-ls (make-squad-registry))
+    (define t-th-1 (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0))) ; final grounded TH!
+    (define ls-mars (mk-many 'marine 12 36.0 32.0 1.2))
+    (define ls-mrds (mk-many 'marauder 6 36.5 33.0 1.2))
+    (define ls-start (append ls-mars ls-mrds))
+    (for ([u (in-list ls-start)]) (hash-set! (squad-registry-tag-owner reg-ls) (hash-ref u 'id) 'home-defense))
+    (define hsq-ls (hash-ref (squad-registry-squads reg-ls) 'home-defense))
+    (set-squad-record-state! hsq-ls 'commit)
+    (set-squad-record-state-entered-frame! hsq-ls 12000)
+    (define e-main9 (append (mk-many 'stalker 12 41.0 32.0 1.5) (mk-many 'immortal 3 41.5 32.5 1.2))) ; 9.0t <= 10.0t from final Main TH!
+    (define intent-ls
+      (make-default-macro-tactical-intent
+       #:posture 'defend-rush #:harass-enabled? #f
+       #:primary-objective-xy '(150.0 . 150.0) #:defend-bases-xy '((32.0 . 32.0))))
+    (step-squad-registry! reg-ls
+                          (build-frame-perception 12000 (append scvs-50 ls-start) t-th-1 e-main9 '()
+                                                  #:supply-used 74 #:supply-cap 110 #:race 'Terran)
+                          #f intent-ls)
+    (define ls-after (append (drop ls-mars 6) (drop ls-mrds 3)))
+    (define-values (svs-ls _nd-ls _hb-ls)
+      (step-squad-registry! reg-ls
+                            (build-frame-perception 12080 (append scvs-50 ls-after) t-th-1 e-main9 '()
+                                                    #:supply-used 62 #:supply-cap 110 #:race 'Terran)
+                            #f intent-ls))
+    (define hd-ls (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-ls))
+    (check-not-false hd-ls)
+    (check-equal? (squad-view-state hd-ls) 'commit
+                  "W52-P0-3: Final grounded Main TH breached <=10.0t bypasses wipe disengage and keeps fighting")
+    (check-false (hash-has-key? (squad-registry-visited-sweep-pads reg-ls) '(early-wipe-disengage-until . home-defense))
+                 "W52-P0-3: Final grounded Main TH last-stand must NOT latch early-wipe-disengage-until"))
+
+  (test-case "W52-P0-3 (3): Dominant >=2.5x high-supply army (#5186444) breaks 'reinforce-staging vs 'retreat deadlock and never latches OWN_TERR_RETREAT"
+    (define reg-dom (make-squad-registry))
+    (define t-ths-dom (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'orbital-command 78.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define scvs-64 (mk-many 'scv 64 34.0 34.0 2.5))
+    ;; Tiny 6-sup main-army remnant stuck in 'retreat across map @(120, 120), while 80-sup army waits in 'reinforce-staging at home!
+    (define rem-main (mk-many 'marauder 3 120.0 120.0 1.0)) ; 6 supply
+    (define big-reinf (append (mk-many 'marine 32 42.0 36.0 3.0)
+                              (mk-many 'marauder 16 44.0 36.0 3.0)
+                              (mk-many 'siege-tank 6 43.0 38.0 2.0))) ; 82 supply waiting at home
+    (for ([u (in-list rem-main)]) (hash-set! (squad-registry-tag-owner reg-dom) (hash-ref u 'id) 'main-army))
+    (for ([u (in-list big-reinf)]) (hash-set! (squad-registry-tag-owner reg-dom) (hash-ref u 'id) 'reinforce-staging))
+    (define msq-dom (hash-ref (squad-registry-squads reg-dom) 'main-army))
+    (set-squad-record-state! msq-dom 'retreat)
+    (set-squad-record-state-entered-frame! msq-dom 28688)
+    (define owm-weak (mk-owm-summary 29000 'Terran 10.0 675.0 (hasheq 'command-center 2 'barracks 5) 2))
+    (define e-small (list (mk-unit 'siege-tank-sieged 142.0 142.0) (mk-unit 'marine 143.0 142.0)))
+    (define intent-dom
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing
+       #:timing-attack-ready? #t
+       #:harass-enabled? #f
+       #:primary-objective-xy '(142.0 . 142.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (78.0 . 32.0))))
+    (define-values (svs-dom _nd-dom _hb-dom)
+      (step-squad-registry! reg-dom
+                            (build-frame-perception 29000 (append scvs-64 rem-main big-reinf) t-ths-dom e-small '()
+                                                    #:minerals 4000 #:vespene 1500 #:supply-used 196 #:supply-cap 200 #:race 'Terran)
+                            owm-weak intent-dom))
+    (define main-dom (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-dom))
+    (check-not-false main-dom)
+    (check-true (> (length (squad-view-unit-tags main-dom)) 40)
+                "W52-P0-3 (#5186444): Waiting 82-sup 'reinforce-staging merges into stalled 'retreat main-army instead of 10m home stall")
+    (check-true (not (eq? (squad-view-state main-dom) 'retreat))
+                "W52-P0-3 (#5186444): Dominant >=2.5x high-supply army immediately exits 'retreat instead of latching OWN_TERR_RETREAT"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

@@ -111,6 +111,7 @@
 (define FP-PERIM-14-SQ 196.0) ; physics: 14.0t^2 immediate base-perimeter defense radius
 (define FP-PERIM-26-SQ 676.0) ; physics: 26.0t^2 natural/inner-base defense radius
 (define FP-PERIM-30-SQ 900.0) ; physics: 30.0t^2 forward fortification and local combat exclusion radius
+(define FP-PERIM-36-SQ 1296.0) ; physics: 36.0t^2 confirmed early proxy production / cannon-rush radius
 (define FP-PERIM-38-SQ 1444.0) ; physics: 38.0t^2 outer own-territory defense perimeter
 (define FP-PERIM-40-SQ 1600.0) ; physics: 40.0t^2 early-warning home threat radius
 (define FP-WORKER-RUSH-MAX-FRAME 4704) ; pro-data: <3:30 (4704f) early-game worker-rush horizon
@@ -179,6 +180,7 @@
 (define MASK-HOSTILE-COMBAT-EXCL   (fxior FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION FLAG-UNTARGETABLE))
 (define MASK-WEAPON-ATK-EXCL       (fxior FLAG-UNTARGETABLE FLAG-NON-COMBAT-SCOUT FLAG-NO-WEAPON))
 (define MASK-ENEMY-SUP-EXCL        (fxior FLAG-UNTARGETABLE FLAG-NON-COMBAT-SCOUT FLAG-COMBAT-EXCLUDED FLAG-HALLUCINATION))
+(define MASK-PROXY-THREAT-BLDG     (fxior FLAG-PROD-BLDG FLAG-ENEMY-PROD-BLDG FLAG-STATIC-DEF FLAG-DROP-THREAT))
 
 (struct fp-sym-meta (canon flags sup val))
 
@@ -1586,32 +1588,36 @@
                       (loop-fd (fx+ i 1) (if (fl< d2 m) d2 m))))))
             (when (fl<= f-best-d2 FP-PERIM-30-SQ)
               (set! enemy-fort-near-30? #t)))
-          ;; Proxy building near own TH (<= 38.0t) & Nydus home-perimeter threat check
+          ;; Confirmed proxy production / cannon-rush building near own TH (<= 36.0t) & Nydus perimeter check
           (when (and has-xy? (fx> th-xy-cnt 0)
-                     (fx= (fxand fl (fxior FLAG-TH FLAG-GAS-BLDG)) 0))
-            (define b-best-d2
-              (let loop-bd ([i 0] [m +inf.0])
-                (if (fx= i th-xy-cnt)
-                    m
-                    (let* ([dx (fl- x (flvector-ref th-xs i))]
-                           [dy (fl- y (flvector-ref th-ys i))]
-                           [d2 (fl+ (fl* dx dx) (fl* dy dy))])
-                      (loop-bd (fx+ i 1) (if (fl< d2 m) d2 m))))))
-            (when (fl<= b-best-d2 FP-PERIM-38-SQ)
-              (set! ts-proxy-bldg-cnt (fx+ ts-proxy-bldg-cnt 1)))
-            ;; Nydus Worm / Nydus Canal emerging near an owned TownHall is an immediate home threat!
-            (when (eq? sym 'nydus-canal)
-              (when (fl< b-best-d2 min-th-d2)
-                (set! min-th-d2 b-best-d2))
-              (when (fl<= b-best-d2 FP-PERIM-40-SQ)
-                (set! near-40? #t)
-                (when (fl<= b-best-d2 FP-PERIM-38-SQ)
-                  (set! near-38? #t)
-                  (set! within-38-rev (cons b within-38-rev))
-                  (when (fl<= b-best-d2 FP-PERIM-26-SQ)
-                    (set! near-26? #t)
-                    (when (fl<= b-best-d2 FP-PERIM-14-SQ)
-                      (set! near-14? #t)))))))))
+                     (fx= (fxand fl (fxior FLAG-TH FLAG-GAS-BLDG FLAG-CREEP-TUMOR)) 0))
+            (define proxy-threat-bldg?
+              (or (fx> (fxand fl MASK-PROXY-THREAT-BLDG) 0)
+                  (memq sym '(pylon forge cybernetics-core))))
+            (when (or proxy-threat-bldg? (eq? sym 'nydus-canal))
+              (define b-best-d2
+                (let loop-bd ([i 0] [m +inf.0])
+                  (if (fx= i th-xy-cnt)
+                      m
+                      (let* ([dx (fl- x (flvector-ref th-xs i))]
+                             [dy (fl- y (flvector-ref th-ys i))]
+                             [d2 (fl+ (fl* dx dx) (fl* dy dy))])
+                        (loop-bd (fx+ i 1) (if (fl< d2 m) d2 m))))))
+              (when (and proxy-threat-bldg? (fl<= b-best-d2 FP-PERIM-36-SQ))
+                (set! ts-proxy-bldg-cnt (fx+ ts-proxy-bldg-cnt 1)))
+              ;; Nydus Worm / Nydus Canal emerging near an owned TownHall is an immediate home threat!
+              (when (eq? sym 'nydus-canal)
+                (when (fl< b-best-d2 min-th-d2)
+                  (set! min-th-d2 b-best-d2))
+                (when (fl<= b-best-d2 FP-PERIM-40-SQ)
+                  (set! near-40? #t)
+                  (when (fl<= b-best-d2 FP-PERIM-38-SQ)
+                    (set! near-38? #t)
+                    (set! within-38-rev (cons b within-38-rev))
+                    (when (fl<= b-best-d2 FP-PERIM-26-SQ)
+                      (set! near-26? #t)
+                      (when (fl<= b-best-d2 FP-PERIM-14-SQ)
+                        (set! near-14? #t))))))))))
       (loop-eb (cdr bs))))
 
   ;; Early-game worker-rush TH perimeter promotion (W49-OPEN-1):

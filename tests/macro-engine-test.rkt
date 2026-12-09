@@ -7580,6 +7580,238 @@
                       (ledger-committed-requests ldg-t-cheese))
                "w51-l3-4b: Active cheese-commit suppresses on-schedule 1st upgrade bay"))
 
+;; =============================================================================
+;; Wave 52 Lane 1: False-Rush Terran Natural CC Unblock (`#5186383`) &
+;;                 Active-Mineral-Base Barracks Cap / Idle-Slot Guard (`<= 10-12`)
+;; =============================================================================
+(printf "[W52-L1] Verifying Wave 52 Lane 1 False-Rush Nat CC Unblock & Terran Barracks Active-Base/Idle-Slot Cap...\n")
+(let ()
+  ;; (1) W52-P0-1A: Terran at 122s (`f=2732`) facing a single scouting Probe (0 proxy bldgs,
+  ;;     0 enemy combat) + false OWM rush floor (`0.85`) / reactive BO branch MUST NOT stay
+  ;;     trapped in `defend-rush` or stall Natural CC past 130s!
+  (define fp-probe-scout-122s
+    (build-frame-perception
+     2732
+     (list (mk-fp-unit 5201 'scv 32.0 32.0) (mk-fp-unit 5202 'marine 36.0 32.0))
+     (list (mk-fp-unit 5210 'orbital-command 32.0 32.0)
+           (mk-fp-unit 5211 'barracks 38.0 34.0)
+           (mk-fp-unit 5212 'refinery 29.0 32.0))
+     (list (mk-fp-unit 5290 'probe 42.0 32.0 #:hp 20.0 #:max-hp 20.0)) ; lone scouting Probe only!
+     '()
+     #:race 'Terran #:minerals 420 #:vespene 60 #:supply-used 22 #:supply-cap 31))
+  (define owm-false-rush-122s
+    (make-opponent-world-model 'Protoss))
+  ;; Scout saw enemy Protoss main at 1:40 with 0 main Gateways (Protoss built natural-wall Gate -> fog prior!)
+  (step-opponent-world-model!
+   owm-false-rush-122s
+   (hasheq 'frame 2244 'enemy-race 'Protoss
+           'ally-units (list (mk-fp-unit 5201 'scv 158.0 158.0))
+           'ally-buildings (list (mk-fp-unit 5210 'orbital-command 32.0 32.0))
+           'enemy-units (list (mk-fp-unit 5290 'probe 42.0 32.0))
+           'enemy-buildings (list (mk-fp-unit 5295 'nexus 160.0 160.0)
+                                  (mk-fp-unit 5296 'assimilator 162.0 156.0))
+           'base-x 32.0 'base-y 32.0 'natural-x 52.0 'natural-y 32.0
+           'enemy-x 160.0 'enemy-y 160.0 'enemy-expand-x 140.0 'enemy-expand-y 156.0))
+  (define inp-nat-122s
+    (mk-step-input #:frame 2732 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 60 #:supply-used 22 #:supply-cap 31
+                   #:mineral-harvesters 16 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 1 'refinery 1)
+                   #:open-slots (hasheq 'worker 16 'townhall-any 1 'barracks-bare 1)
+                   #:units (hasheq 'scv 19 'marine 2)
+                   #:perception fp-probe-scout-122s
+                   #:owm owm-false-rush-122s))
+  (define bo-false-reactive
+    (bo-front-result (lookup-playbook-by-id 'TvX-ANTI-PROXY-BUNKER-TANK)
+                     'false-proxy-branch #f 'defend-rush '() 0 #f #f))
+  (define ldg-nat-122s (make-resource-ledger inp-nat-122s))
+  (define plan-nat-122s
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-nat-122s inp-nat-122s bo-false-reactive))
+  (check-false (eq? (worker-expand-plan-posture plan-nat-122s) 'defend-rush)
+               "w52-l1-1a: Lone scouting Probe + fog prior at 122s does NOT pin defend-rush")
+  (check-true (and (>= (worker-expand-plan-target-bases plan-nat-122s) 2)
+                   (ormap (lambda (r) (eq? (ledger-request-id r) 'command-center))
+                          (ledger-committed-requests ldg-nat-122s)))
+              "w52-l1-1b: Terran at 122s facing 1 scouting Probe commits Natural CC immediately (<130s)")
+
+  ;; Early single-Reaper poke (1.0 supply < 3.0) at 122s STILL drops Natural CC on high ground (`main`)!
+  (define fp-reaper-poke-122s
+    (build-frame-perception
+     2732
+     (list (mk-fp-unit 5201 'scv 32.0 32.0) (mk-fp-unit 5202 'marine 36.0 32.0))
+     (list (mk-fp-unit 5210 'orbital-command 32.0 32.0)
+           (mk-fp-unit 5211 'barracks 38.0 34.0)
+           (mk-fp-unit 5212 'refinery 29.0 32.0))
+     (list (mk-fp-unit 5291 'reaper 54.0 32.0 #:hp 60.0 #:max-hp 60.0)) ; 1.0 sup early Reaper poke
+     '()
+     #:race 'Terran #:minerals 420 #:vespene 60 #:supply-used 22 #:supply-cap 31))
+  (define inp-poke-122s
+    (struct-copy macro-step-input inp-nat-122s
+                 [enemy-race 'Terran] [perception fp-reaper-poke-122s] [owm #f]))
+  (define ldg-poke-122s (make-resource-ledger inp-poke-122s))
+  (define plan-poke-122s
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-poke-122s inp-poke-122s bo-false-reactive))
+  (define cc-poke-req
+    (findf (lambda (r) (eq? (ledger-request-id r) 'command-center))
+           (ledger-committed-requests ldg-poke-122s)))
+  (check-true (and cc-poke-req (equal? (ledger-request-hint-xy cc-poke-req) (cons 32.0 32.0)))
+              (format "w52-l1-1c: Early 1-Reaper poke at 122s builds Natural CC in-base on high ground (got ~s)"
+                      (and cc-poke-req (ledger-request-hint-xy cc-poke-req))))
+
+  ;; Converse safety check 1: Real Proxy 2-Rax (<= 36t from Main) sets threat-summary-proxy? & defends cleanly!
+  (define fp-proxy-2rax
+    (build-frame-perception
+     2732
+     (list (mk-fp-unit 5201 'scv 32.0 32.0) (mk-fp-unit 5202 'marine 36.0 32.0))
+     (list (mk-fp-unit 5210 'orbital-command 32.0 32.0) (mk-fp-unit 5211 'barracks 38.0 34.0))
+     (list (mk-fp-unit 5292 'reaper 48.0 32.0 #:hp 60.0 #:max-hp 60.0)
+           (mk-fp-unit 5293 'reaper 49.0 32.0 #:hp 60.0 #:max-hp 60.0))
+     (list (mk-fp-unit 5298 'barracks 56.0 32.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 5299 'barracks 58.0 35.0 #:hp 1000.0 #:max-hp 1000.0)) ; 24..26t <= 36t!
+     #:race 'Terran #:minerals 420 #:vespene 60 #:supply-used 22 #:supply-cap 31))
+  (define inp-proxy-2rax
+    (struct-copy macro-step-input inp-nat-122s
+                 [enemy-race 'Terran] [perception fp-proxy-2rax] [owm #f]))
+  (define ldg-proxy-2rax (make-resource-ledger inp-proxy-2rax))
+  (define plan-proxy-2rax
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-proxy-2rax inp-proxy-2rax bo-false-reactive))
+  (check-true (and (threat-summary-proxy? (frame-perception-threat-summary fp-proxy-2rax))
+                   (eq? (worker-expand-plan-posture plan-proxy-2rax) 'defend-rush)
+                   (not (ormap (lambda (r) (eq? (ledger-request-id r) 'command-center))
+                               (ledger-committed-requests ldg-proxy-2rax))))
+              "w52-l1-1d: Real Proxy 2-Rax within 36t stays in defend-rush and does not greedily expand")
+
+  ;; Converse safety check 2: Real 12-Pool Ling Rush (8 Zerglings = 4.0 supply at 14t) defends cleanly!
+  (define fp-12pool
+    (build-frame-perception
+     2732
+     (list (mk-fp-unit 5201 'scv 32.0 32.0) (mk-fp-unit 5202 'marine 36.0 32.0))
+     (list (mk-fp-unit 5210 'orbital-command 32.0 32.0) (mk-fp-unit 5211 'barracks 38.0 34.0))
+     (for/list ([i (in-range 8)])
+       (mk-fp-unit (+ 5300 i) 'zergling (+ 45.0 (* 0.3 i)) 32.0 #:hp 35.0 #:max-hp 35.0))
+     '()
+     #:race 'Terran #:minerals 420 #:vespene 60 #:supply-used 22 #:supply-cap 31))
+  (define inp-12pool
+    (struct-copy macro-step-input inp-nat-122s
+                 [enemy-race 'Zerg] [perception fp-12pool] [owm #f]))
+  (define ldg-12pool (make-resource-ledger inp-12pool))
+  (define plan-12pool
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-12pool inp-12pool bo-false-reactive))
+  (check-true (and (eq? (worker-expand-plan-posture plan-12pool) 'defend-rush)
+                   (not (ormap (lambda (r) (eq? (ledger-request-id r) 'command-center))
+                               (ledger-committed-requests ldg-12pool))))
+              "w52-l1-1e: Real 12-Pool 8-Ling rush at 14t stays in defend-rush and holds expansion")
+
+  ;; Frame-perception proxy hygiene: benign creep-tumor/supply-depot <= 36t does NOT false-fire proxy?
+  (define fp-benign-bldg
+    (build-frame-perception
+     2732
+     (list (mk-fp-unit 5201 'scv 32.0 32.0))
+     (list (mk-fp-unit 5210 'orbital-command 32.0 32.0))
+     '()
+     (list (mk-fp-unit 5310 'creep-tumor-burrowed 52.0 32.0 #:hp 50.0 #:max-hp 50.0)
+           (mk-fp-unit 5311 'engineering-bay 54.0 32.0 #:hp 850.0 #:max-hp 850.0))
+     #:race 'Terran #:minerals 200 #:vespene 50 #:supply-used 20 #:supply-cap 31))
+  (check-false (threat-summary-proxy? (frame-perception-threat-summary fp-benign-bldg))
+               "w52-l1-1f: Benign creep-tumor / engineering-bay within 36t does NOT false-trigger threat-summary-proxy?")
+
+  ;; (2) W52-P0-1B: Terran Barracks active-mineral-base cap (8-10 on 4b, <= 12 on 5+b),
+  ;;     idle open-slot freeze guard (>= 3 idle slots -> 0 new Barracks), & supply >= 188 guard!
+  (define w52-bio-mix (hasheq 'marine 0.40 'marauder 0.25 'siege-tank 0.20 'medivac 0.15))
+  ;; (a) 4-base saturated Terran with 0 idle Barracks slots scales 5 -> 8..10 cleanly!
+  (define sim-w52-rax
+    (make-hasheq '((orbital-command . 3) (planetary-fortress . 1) (supply-depot . 16)
+                   (refinery . 6) (barracks . 5) (barracks-reactor . 3) (barracks-techlab . 2)
+                   (factory . 2) (factory-techlab . 2) (starport . 2) (starport-reactor . 2)
+                   (engineering-bay . 2) (armory . 1))))
+  (for ([step-i (in-range 8)])
+    (define inp-sat
+      (mk-step-input #:frame (+ 15000 (* step-i 44)) #:race 'Terran #:enemy-race 'Protoss
+                     #:minerals 1100 #:gas 400 #:supply-used 138 #:supply-cap 186
+                     #:mineral-harvesters 52 #:gas-harvesters 14
+                     #:ready-bldgs (for/hasheq ([(k v) (in-hash sim-w52-rax)]) (values k v))
+                     #:open-slots (hasheq 'worker 52 'townhall-any 4 'barracks 0 'barracks-reactor 0 'barracks-techlab 0)
+                     #:units (hasheq 'scv 66 'marine 24 'marauder 10 'siege-tank 4 'medivac 6)
+                     #:researched-upgrades '(stimpack combat-shield concussive-shells)))
+    (define ldg-sat (make-resource-ledger inp-sat))
+    (run-infra-scaler! ldg-sat inp-sat #f (worker-expand-plan 'macro-expand 66 4 28.0 64.0 1.0 #t 0.0 #f)
+                       w52-bio-mix)
+    (for ([r (in-list (ledger-committed-requests ldg-sat))] #:when (eq? (ledger-request-id r) 'barracks))
+      (hash-set! sim-w52-rax 'barracks (+ (hash-ref sim-w52-rax 'barracks 0) (ledger-request-count r)))))
+  (check-true (and (>= (hash-ref sim-w52-rax 'barracks 0) 8)
+                   (<= (hash-ref sim-w52-rax 'barracks 0) 10))
+              (format "w52-l1-2a: Saturated 4-base Terran with 0 idle Rax slots scales cleanly to 8-10 Barracks (got ~a)"
+                      (hash-ref sim-w52-rax 'barracks 0)))
+
+  ;; (b) 5-base Terran at 12 Barracks with 1,600M & 0 idle slots STOPS at <= 12 (never 14..21 Rax bloat!)
+  (define inp-5b-12rax
+    (mk-step-input #:frame 22000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 1600 #:gas 450 #:supply-used 156 #:supply-cap 200
+                   #:mineral-harvesters 60 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 2 'supply-depot 18
+                                         'refinery 8 'barracks 12 'barracks-reactor 6 'barracks-techlab 6
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                         'engineering-bay 2 'armory 1)
+                   #:open-slots (hasheq 'worker 60 'townhall-any 5 'barracks 0 'barracks-reactor 0 'barracks-techlab 0)
+                   #:units (hasheq 'scv 66 'marine 30 'marauder 14 'siege-tank 4 'medivac 6)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells)))
+  (define ldg-5b-12rax (make-resource-ledger inp-5b-12rax))
+  (run-infra-scaler! ldg-5b-12rax inp-5b-12rax #f
+                     (worker-expand-plan 'macro-expand 66 5 30.0 74.0 1.0 #t 0.0 #f) w52-bio-mix)
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks))
+                      (ledger-committed-requests ldg-5b-12rax))
+               "w52-l1-2b: 5-base Terran with 12 Barracks stops adding Barracks even at 1,600M (0 21-Rax bloat)")
+
+  ;; (c) Existing Barracks with >= 3 idle open slots at 1,547M (`#5186383` PROD_IDLE_BANK_FREEZE) adds 0 Barracks!
+  (define inp-idle-slots
+    (mk-step-input #:frame 26000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 1547 #:gas 320 #:supply-used 144 #:supply-cap 200
+                   #:mineral-harvesters 52 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 2 'supply-depot 18
+                                         'refinery 8 'barracks 8 'barracks-reactor 4 'barracks-techlab 4
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                         'engineering-bay 2 'armory 1)
+                   #:open-slots (hasheq 'worker 52 'townhall-any 5 'barracks 4 'barracks-reactor 2 'barracks-techlab 2)
+                   #:units (hasheq 'scv 66 'marine 26 'marauder 12 'siege-tank 4 'medivac 5)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells)))
+  (define ldg-idle-slots (make-resource-ledger inp-idle-slots))
+  (run-infra-scaler! ldg-idle-slots inp-idle-slots #f
+                     (worker-expand-plan 'anti-turtle 66 5 32.0 68.0 1.0 #t 0.0 #f) w52-bio-mix)
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks))
+                      (ledger-committed-requests ldg-idle-slots))
+               "w52-l1-2c: Terran with >= 3 idle open Barracks slots at 1,547M adds 0 Barracks")
+
+  ;; (d) Near-maxout supply >= 188 with 8 Barracks and 2,200M adds 0 Barracks!
+  (define inp-sup188
+    (struct-copy macro-step-input inp-idle-slots
+                 [minerals 2200] [supply-used 188]
+                 [open-slots (hasheq 'worker 52 'townhall-any 5 'barracks 0 'barracks-reactor 0 'barracks-techlab 0)]))
+  (define ldg-sup188 (make-resource-ledger inp-sup188))
+  (run-infra-scaler! ldg-sup188 inp-sup188 #f
+                     (worker-expand-plan 'macro-expand 66 5 30.0 120.0 1.0 #t 0.0 #f) w52-bio-mix)
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks))
+                      (ledger-committed-requests ldg-sup188))
+               "w52-l1-2d: Near-maxout Terran at supply >= 188 adds 0 Barracks even at 2,200M")
+
+  ;; (e) Collapsed mineral economy (5 CCs, only 18 mineral SCVs, 6 Barracks) stops adding Barracks!
+  (define inp-low-econ
+    (mk-step-input #:frame 34000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 1500 #:gas 200 #:supply-used 110 #:supply-cap 200
+                   #:mineral-harvesters 18 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'planetary-fortress 3 'supply-depot 18
+                                         'refinery 4 'barracks 6 'barracks-reactor 3 'barracks-techlab 3
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                         'engineering-bay 2 'armory 1)
+                   #:open-slots (hasheq 'worker 18 'townhall-any 5 'barracks 0 'barracks-reactor 0 'barracks-techlab 0)
+                   #:units (hasheq 'scv 24 'marine 24 'marauder 10 'siege-tank 4 'medivac 4)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells)))
+  (define ldg-low-econ (make-resource-ledger inp-low-econ))
+  (run-infra-scaler! ldg-low-econ inp-low-econ #f
+                     (worker-expand-plan 'macro-expand 42 5 24.0 54.0 1.0 #t 0.0 #f) w52-bio-mix)
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks))
+                      (ledger-committed-requests ldg-low-econ))
+               "w52-l1-2e: Collapsed 18-SCV economy on 5 CCs caps Barracks by active mineral-base income (0 bloat)"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

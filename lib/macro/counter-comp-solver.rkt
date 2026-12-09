@@ -252,6 +252,25 @@
        (ht-fl sum-u 'battlecruiser 0.0)
        (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp 'battlecruiser)) 0.0)))
 
+;; W52-P0-1 (#5186383): Protoss enemy detection & Feedback / anti-Massive / Blink-AA threat supply.
+;; High Templars (Feedback/Storm), Void Rays (+6 vs Armored), Tempests (+22 vs Massive),
+;; and Stalkers (Blink focus-fire vs Armored air) shred unescorted 700-res Battlecruisers.
+(define (enemy-protoss-anti-bc-threat-sup enemy-dist)
+  (if (not (hash? enemy-dist))
+      0.0
+      (+ (* 3.5 (ht-fl enemy-dist 'high-templar 0.0)) ; physics: 10t Feedback + Psi Storm shreds Battlecruisers
+         (* 4.0 (ht-fl enemy-dist 'void-ray 0.0))     ; sc2-constant: 4.0 supply Prismatic Alignment anti-Armored flyer
+         (* 4.0 (ht-fl enemy-dist 'tempest 0.0))      ; sc2-constant: 4.0 supply 14t +22 vs Massive sniper
+         (* 1.5 (ht-fl enemy-dist 'stalker 0.0)))))   ; physics: Blink Armored-bonus ground AA focus fire
+
+(define (enemy-is-protoss-from-dist? enemy-dist [enemy-race #f])
+  (or (eq? enemy-race 'Protoss)
+      (and (hash? enemy-dist)
+           (for/or ([ps (in-list '(zealot stalker adept sentry immortal colossus disruptor
+                                   high-templar dark-templar archon phoenix void-ray oracle
+                                   tempest carrier mothership photon-cannon shield-battery))])
+             (> (ht-fl enemy-dist ps 0.0) 0.0)))))
+
 (define (enemy-combat-unit-value sym)
   (case sym
     [(queen)              175] ; physics: LotV Queen costs 175M
@@ -1682,8 +1701,8 @@
        ;;    saturating steeply once Medivac healing covers the standing Bio force.
        (define ally-medivac-sup-sc (* 2.0 (exact->inexact live-medivacs))) ; sc2-constant: 2.0 supply per Medivac
        (define medivac-bio-ratio-sc (/ ally-medivac-sup-sc (max 8.0 bio-sup))) ; physics: Medivac-to-Bio supply coverage ratio
-       (define medivac-excess-ratio-sc (max 0.0 (- medivac-bio-ratio-sc 0.185))) ; physics: ~1 Medivac (2 sup) per ~10.8 Bio supply
-       (define target-medivac-cnt (max 1.0 (/ bio-sup 11.0))) ; physics: 1 Medivac heals ~11 supply of Stimmed Bio
+       (define medivac-excess-ratio-sc (max 0.0 (- medivac-bio-ratio-sc 0.20))) ; physics: ~1 Medivac (2 sup) per 10 Bio supply (4-6 Medivacs for 40-60 Bio)
+       (define target-medivac-cnt (max 1.0 (/ bio-sup 10.0))) ; physics: 1 Medivac heals ~10 supply of Stimmed Bio
        (define medivac-synergy-dps
          (if (and (> (unit-capability-profile-bio-heal-per-sec cap-prof) 0.0)
                   (>= bio-sup 4.0)) ; physics: >= 4 bio supply utilizes Medivac healing & Stim sustain
@@ -2279,6 +2298,8 @@
             (ht-fl enemy-dist 'phoenix 0.0)
             (ht-fl enemy-dist 'banshee 0.0)
             (ht-fl enemy-dist 'oracle 0.0)))
+       (define enemy-protoss-sc?
+         (enemy-is-protoss-from-dist? enemy-dist (macro-step-input-enemy-race input)))
        (define fort-wall-mult
          (cond
            [zerg-fort-cap-air-endgame-sc?
@@ -2296,11 +2317,14 @@
             (case u
               [(tempest)       2.45] ; physics: 10-14t Kinetic Overload outranges 7t Photon Cannons & Shield Battery walls
               [(brood-lord)    2.15] ; physics: 10t Broodling volleys outrange ground static walls
-              [(battlecruiser) (if (>= cap-air-val-share 0.25) 1.85 1.35)] ; physics: 550-HP 3-armor hull + Yamato & Tactical Jump breaks Cannon+Tempest fort walls
+              [(battlecruiser) (if enemy-protoss-sc?
+                                   1.0 ; physics: W52-P0-1 Protoss Cannon+HT+Stalker walls punish unescorted Battlecruisers
+                                   (if (>= cap-air-val-share 0.25) 1.85 1.35))] ; physics: 550-HP 3-armor hull + Yamato breaks TvT/TvZ fort walls
               [(disruptor)     1.65] ; physics: 13.5t 145-dmg Purification Nova bypasses Shield Battery heal rate
-              [(siege-tank)    1.45] ; physics: 13t Sieged Crucio artillery outranges 7t Cannons/Spines & 6t PFs
+              [(siege-tank)    (if enemy-protoss-sc? 1.60 1.45)] ; physics: 13t Sieged Crucio artillery outranges 7t Cannons/Spines & 6t PFs
               [(ravager)       1.40] ; physics: 9t Corrosive Bile snipes 7t Cannons/Batteries/Bunkers without return fire
-              [(liberator)     1.35] ; physics: 10t Defender Mode zones entrenched fortification lines
+              [(liberator)     (if enemy-protoss-sc? 1.55 1.35)] ; physics: 10t Defender Mode zones entrenched fortification lines
+              [(ghost)         (if enemy-protoss-sc? 1.35 1.0)] ; physics: 10t EMP strips Photon Cannon/Battery/HT shields
               [(colossus)      1.28] ; physics: 9t Extended Thermal Lance outranges 7t static defense
               [else            1.0])]
            [else 1.0]))
@@ -2541,6 +2565,21 @@
                  [(brood-lord) (+ 1.0 (* 0.70 tank-splash-load))] ; physics: 10t Broodling volleys trigger Tank friendly-fire splash
                  [else         1.0]))
              1.0))
+       ;; W52-P0-1 (#5186383): Steeply decay Battlecruiser utility against Protoss Feedback /
+       ;; anti-Massive / Stalker + Cannon fortification armies so Terran breaks Protoss turtles
+       ;; with Siege Tank + Liberator + Bio + Medivac + Ghost (EMP) instead of BC suicide feeds.
+       (define protoss-anti-bc-sup-sc
+         (if enemy-protoss-sc?
+             (+ (enemy-protoss-anti-bc-threat-sup enemy-dist)
+                (* 0.85 (max (ht-fl enemy-dist 'photon-cannon 0.0)
+                             (exact->inexact (eb-cnt-sc 'photon-cannon))))) ; physics: static Photon Cannon AA focus
+             0.0))
+       (define terran-tvp-anti-bc-mult
+         (if (and (eq? race 'Terran) enemy-protoss-sc? (eq? u 'battlecruiser))
+             (if (> protoss-anti-bc-sup-sc 0.0)
+                 (/ 1.0 (+ 1.0 (* 0.35 protoss-anti-bc-sup-sc))) ; physics: steep continuous decay vs HT Feedback / Stalker / VoidRay / Tempest / Cannon
+                 0.60) ; physics: Protoss Warp-in Stalker/HT/Stargate access discourages unescorted BC pivots
+             1.0))
        (define lanchester-eff
          (/ (* w-fund (expt (max 0.0 (* (max 0.0 d-out) ehp-eff)) lanch-exp)) c-eff))
        (values u (* lanchester-eff caster-damp role-mult bio-infra-mult fort-wall-mult
@@ -2549,7 +2588,8 @@
                     terran-viking-parity-mult protoss-anti-bc-mult
                     protoss-anti-tank-mult sentry-dps-floor-mult
                     anti-pf-mult zerg-anti-tank-mult pvp-robo-splash-mult
-                    medivac-bio-sat-mult ghost-threat-parity-mult)))]))
+                    medivac-bio-sat-mult ghost-threat-parity-mult
+                    terran-tvp-anti-bc-mult)))]))
 
 (define (default-race-prior race)
   (case race
@@ -2733,14 +2773,23 @@
        (and (eq? race 'Zerg)
             (>= eff-static-fort-cm 6.0) ; pro-data: >= 6 static fortifications + capital air
             (> v-cap-air-cm 0.0)))
+     (define enemy-protoss-cm?
+       (enemy-is-protoss-from-dist? enemy-dist))
      (define terran-anti-turtle-pin-cm?
        (and (eq? race 'Terran)
             (or (eq? posture 'anti-turtle)
-                (>= eff-static-fort-cm 6.0) ; pro-data: >= 6 static fortifications pins Battlecruiser + Liberator vs Top-K eviction
-                (and (hash? ready-bldgs)
+                (>= eff-static-fort-cm 6.0) ; pro-data: >= 6 static fortifications pins siegebreakers vs Top-K eviction
+                (and (not enemy-protoss-cm?)
+                     (hash? ready-bldgs)
                      (> (count-equivalent-structures ready-bldgs 'fusion-core) 0)
-                     (>= avail-min 1200) ; physics: >= 1200M bank with ready FusionCore pins BC + Liberator
+                     (>= avail-min 1200) ; physics: >= 1200M bank with ready FusionCore pins BC + Liberator in TvT/TvZ
                      (>= avail-gas 600))))) ; physics: >= 600G bank funds 2x Battlecruisers
+     (define terran-anti-turtle-bc-pin-cm?
+       (and terran-anti-turtle-pin-cm?
+            (not enemy-protoss-cm?))) ; physics: W52-P0-1 never trigger anti-turtle BC pivot vs Protoss Cannon/HT/Stalker
+     (define terran-anti-turtle-tvp-pin-cm?
+       (and terran-anti-turtle-pin-cm?
+            enemy-protoss-cm?)) ; physics: W52-P0-1 break Protoss walls with Siege Tank + Liberator + Bio + Medivac + Ghost
      (define terran-anti-zealot-pin-cm?
        (and (eq? race 'Terran) (>= zealot-share-cm 0.45))) ; pro-data: >= 45% Chargelot share pins WidowMine + Hellbat screen
      (define marauder-pair
@@ -2866,7 +2915,7 @@
                            (not (assq 'corruptor l4b)))
                       (append l4b (list bl-corruptor-escort-pair)) ; physics: stage Corruptor morph-parents & escorts alongside Brood Lords
                       l4b)]
-              [bc-pin-p (and terran-anti-turtle-pin-cm?
+              [bc-pin-p (and terran-anti-turtle-bc-pin-cm?
                              (or (assq 'battlecruiser combat-pos-pairs)
                                  (and (> (ht-fl raw-scores 'battlecruiser 0.0) 0.0)
                                       (cons 'battlecruiser (ht-fl raw-scores 'battlecruiser 0.05)))))]
@@ -2874,12 +2923,20 @@
                               (or (assq 'liberator combat-pos-pairs)
                                   (and (> (ht-fl raw-scores 'liberator 0.0) 0.0)
                                        (cons 'liberator (ht-fl raw-scores 'liberator 0.05)))))]
+              [tank-tvp-pin-p (and terran-anti-turtle-tvp-pin-cm?
+                                   (< air-share 0.55) ; physics: ground/mixed Protoss turtle broken by 13t Sieged Tank + Liberator
+                                   (or (assq 'siege-tank combat-pos-pairs)
+                                       (and (> (ht-fl raw-scores 'siege-tank 0.0) 0.0)
+                                            (cons 'siege-tank (ht-fl raw-scores 'siege-tank 0.05)))))]
               [l6 (if (and bc-pin-p (not (assq 'battlecruiser l5)))
-                      (append l5 (list bc-pin-p)) ; physics: pin Battlecruiser against Top-K eviction vs fortified turtle
+                      (append l5 (list bc-pin-p)) ; physics: pin Battlecruiser against Top-K eviction vs TvT/TvZ turtle
                       l5)]
-              [l7 (if (and lib-pin-p (not (assq 'liberator l6)))
-                      (append l6 (list lib-pin-p)) ; physics: pin Liberator against Top-K eviction vs fortified turtle
-                      l6)]
+              [l6t (if (and tank-tvp-pin-p (not (assq 'siege-tank l6)))
+                       (append l6 (list tank-tvp-pin-p)) ; physics: pin Siege Tank against Top-K eviction vs Protoss turtle
+                       l6)]
+              [l7 (if (and lib-pin-p (not (assq 'liberator l6t)))
+                      (append l6t (list lib-pin-p)) ; physics: pin Liberator against Top-K eviction vs fortified turtle
+                      l6t)]
               [wm-pin-p (and terran-anti-zealot-pin-cm? (assq 'widow-mine combat-pos-pairs))]
               [hb-pin-p (and terran-anti-zealot-pin-cm?
                              (or (assq 'hellbat combat-pos-pairs)
@@ -3123,10 +3180,18 @@
                 [terran-pin-floors
                  (append
                   (if terran-anti-turtle-pin-cm?
-                      (append (if (or (> (ht-fl raw-scores 'battlecruiser 0.0) 0.0)
-                                      (and (hash? ready-bldgs)
-                                           (> (count-equivalent-structures ready-bldgs 'fusion-core) 0)))
+                      (append (if (and terran-anti-turtle-bc-pin-cm?
+                                       (or (> (ht-fl raw-scores 'battlecruiser 0.0) 0.0)
+                                           (and (hash? ready-bldgs)
+                                                (> (count-equivalent-structures ready-bldgs 'fusion-core) 0))))
                                   (list (cons 'battlecruiser CC-ANTI-TURTLE-BC-MIN-SHARE))
+                                  '())
+                              (if (and terran-anti-turtle-tvp-pin-cm?
+                                       (< air-share 0.55)
+                                       (or (> (ht-fl raw-scores 'siege-tank 0.0) 0.0)
+                                           (and (hash? ready-bldgs)
+                                                (> (count-equivalent-structures ready-bldgs 'factory) 0))))
+                                  (list (cons 'siege-tank CC-ANTI-TURTLE-LIB-MIN-SHARE))
                                   '())
                               (if (or (> (ht-fl raw-scores 'liberator 0.0) 0.0)
                                       (and (hash? ready-bldgs)
@@ -4405,7 +4470,8 @@
     (and (eq? race 'Terran)
          (or (eq? posture 'anti-turtle)
              (>= enemy-static-fort-pre 6) ; pro-data: >= 6 enemy static fortifications marks fortified turtle
-             (and (> (count-equivalent-structures rdy 'fusion-core) 0)
+             (and (not (eq? enemy-race 'Protoss))
+                  (> (count-equivalent-structures rdy 'fusion-core) 0)
                   (>= (resource-ledger-avail-min ledger) 1200) ; physics: >= 1200M bank with ready FusionCore
                   (>= (resource-ledger-avail-gas ledger) 600))))) ; physics: >= 600G bank funds 2x Battlecruisers
   (define base-mix
@@ -4636,11 +4702,20 @@
       [else comp-mix0]))
   (define comp-mix
     (if (and terran-anti-turtle-pin-main?
-             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))) ; physics: hoist BC/Liberator anti-turtle floor for Bio, Mech & SkyTerran
-        (enforce-comp-share-floors
-         comp-mix-pre
-         (list (cons 'battlecruiser CC-ANTI-TURTLE-BC-MIN-SHARE)
-               (cons 'liberator CC-ANTI-TURTLE-LIB-MIN-SHARE)))
+             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))) ; physics: hoist siegebreaker anti-turtle floor
+        (if (eq? enemy-race 'Protoss)
+            ;; W52-P0-1 (#5186383): Never trigger an anti-turtle Battlecruiser pivot vs Protoss;
+            ;; break Protoss Cannon+HT+Stalker walls with Siege Tank + Liberator + Bio + Medivac + Ghost!
+            (enforce-comp-share-floors
+             comp-mix-pre
+             (append (if (< air-share 0.55) ; physics: ground/mixed Protoss turtle broken by 13t Siege Tanks
+                         (list (cons 'siege-tank CC-ANTI-TURTLE-LIB-MIN-SHARE))
+                         '())
+                     (list (cons 'liberator CC-ANTI-TURTLE-LIB-MIN-SHARE))))
+            (enforce-comp-share-floors
+             comp-mix-pre
+             (list (cons 'battlecruiser CC-ANTI-TURTLE-BC-MIN-SHARE)
+                   (cons 'liberator CC-ANTI-TURTLE-LIB-MIN-SHARE))))
         comp-mix-pre))
   (set-macro-engine-state-last-comp-mix! st comp-mix)
   (define upg-roi-ht
@@ -5728,6 +5803,8 @@
          (try-promote-tech! 'armory 'T1-core 'urgent-aa-armory))
        (when (and cap-air-committed?
                   (not acute-home-siege?) ; physics: never start 46s Fusion Core + 64s BC lock under active home siege
+                  (not (and (eq? enemy-race 'Protoss)
+                            (>= (enemy-protoss-anti-bc-threat-sup enemy-dist) 10.0))) ; physics: W52-P0-1 never promote Fusion Core BC pivot into Protoss Feedback/Stalker/Tempest/VoidRay
                   (>= r-bases 3)
                   (>= workers 44) ; pro-data: >= 44w on 3+ bases (TvT pro curve) unlocks Starport TechLab + Fusion Core
                   (> (count-equivalent-structures rdy 'starport) 0))
@@ -9068,13 +9145,13 @@
     (+ (count-equivalent-units units 'marine)
        (* 2 (count-equivalent-units units 'marauder))
        (* 2 (count-equivalent-units units 'ghost))))
-  ;; W50-P1-4 (#5185646): Continuous Bio-support Medivac supply parity (ZERO arbitrary integer caps!)
-  ;; ~1 Medivac (2 supply) per ~11 Bio supply (`0.185 * ally_bio_sup`), saturating cleanly once Bio healing is covered.
+  ;; W50-P1-4 + W52-P0-1 (#5185646/#5186383): Continuous Bio-support Medivac supply parity (ZERO arbitrary integer caps!)
+  ;; ~1 Medivac (2 supply) per 10 Bio supply (`0.20 * ally_bio_sup` -> 4-6 Medivacs for 40-60 Bio), saturating cleanly past ratio.
   (define medivac-target-sup-main
     (if (< live-bio-sup-med-cc 4) ; physics: < 4 Bio supply needs no Medivac healing fleet
         0.0
         (max (if (and (memq 'stimpack r-upgs) (>= live-bio-sup-med-cc 10)) 4.0 2.0) ; physics: 1-2 Medivacs anchor initial Stim Bio
-             (* 0.185 (exact->inexact live-bio-sup-med-cc))))) ; physics: ~1 Medivac (2 sup) per ~11 Bio supply
+             (* 0.20 (exact->inexact live-bio-sup-med-cc))))) ; physics: ~1 Medivac (2 sup) per 10 Bio supply
   (define ally-medivac-sup-main
     (* 2.0 (exact->inexact (count-equivalent-units units 'medivac)))) ; sc2-constant: 2.0 supply per Medivac
   (define bio-stim-need-medivac?
@@ -9243,6 +9320,85 @@
            (inexact->exact (ceiling (* 1.25 (/ corruptor-threat-sup-main 2.0)))) ; physics: continuous 1.25x proportional Corruptor supply parity
            0)
        pending-bl-parents))
+  ;; W52-P0-1 (#5186383/#5186448): Battlecruiser escrow legality (eliminates 40..62-tick sav=battlecruiser lock).
+  ;; Requires ready Fusion Core, open Starport TechLab, >= 225G near-ready gas, absence of heavy Protoss
+  ;; Feedback/Stalker/Tempest/VoidRay counters, and unstarved Medivac healing floor for >= 40 Bio supply.
+  (define enemy-protoss-anti-bc-sup-main
+    (if (eq? enemy-race 'Protoss)
+        (enemy-protoss-anti-bc-threat-sup enemy-dist)
+        0.0))
+  (define protoss-anti-bc-heavy?
+    (and (eq? enemy-race 'Protoss)
+         (>= enemy-protoss-anti-bc-sup-main 10.0))) ; physics: >= 10.0 weighted HT/VoidRay/Tempest/Stalker anti-BC threat
+  (define (battlecruiser-escrow-legal?)
+    (and (eq? race 'Terran)
+         (not protoss-anti-bc-heavy?)
+         (not (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle))) ; physics: never anti-turtle BC escrow vs Protoss
+         (> (count-equivalent-structures rdy 'fusion-core) 0) ; physics: ready Fusion Core required
+         (> (count-equivalent-structures rdy 'starport-techlab) 0) ; physics: ready Starport TechLab required
+         (> (ledger-open-slot-count ledger 'starport-techlab) 0) ; physics: open idle Starport TechLab slot required
+         (>= (resource-ledger-avail-gas ledger) 225) ; physics: >= 225G (>= 75% of 300G BC) prevents 40-62 tick gas-starve lock
+         (not (and (>= live-bio-sup-med-cc 40)
+                   (< ally-medivac-sup-main (* 0.70 medivac-target-sup-main)))))) ; physics: protect Bio Medivac heal floor
+  ;; W52-P1-5 (#5186386/#5186053): Ground-army balance & Corruptor/Viper gas-escrow legality.
+  ;; Breaks 226..492-tick sav=corruptor / sav=viper gas-escrow locks when tech/Larva/gas are not near-ready
+  ;; or when Zerg ground army is heavily outnumbered (< 0.70x) with low enemy air share (< 0.35).
+  (define enemy-gnd-val-main
+    (max 0.0 (- enemy-tot-val enemy-air-val)))
+  (define ally-gnd-val-main
+    (for/fold ([gv 0.0]) ([au (in-list (solver-candidate-unit-syms race))])
+      (if (not (or (unit-stat-bool au 'flying?) (sc2-unit-is-flying-sym? au)))
+          (let* ([cnt-au (count-equivalent-units units au)]
+                 [eff-cnt-au (if (eq? au 'queen) (max 0 (- cnt-au r-bases)) cnt-au)]) ; physics: subtract stationary 1 inject Queen/base
+            (+ gv (* (exact->inexact eff-cnt-au)
+                     (exact->inexact (max 25 (sc2-combat-unit-resource-value au))))))
+          gv)))
+  (define zerg-gnd-outnumbered?
+    (and (eq? race 'Zerg)
+         (>= enemy-gnd-val-main 600.0) ; physics: >= 600 confirmed enemy ground army value
+         (< ally-gnd-val-main (* 0.70 enemy-gnd-val-main)))) ; physics: < 0.70x allied-to-enemy ground value
+  (define zerg-ground-outnumbered-low-air?
+    (and zerg-gnd-outnumbered?
+         (< air-share 0.35) ; physics: < 35% enemy air share means ground army is the lethal threat
+         (not cap-air-now?))) ; physics: keep capital-air (Carrier/Tempest/BC) emergency response active
+  (define zerg-aa-covered?
+    (and (eq? race 'Zerg)
+         (> enemy-air-sup-main 0.0)
+         (>= ally-aa-sup-main (* 0.90 enemy-air-sup-main)))) ; physics: allied Hydra/Queen/Corruptor AA covers >= 0.90x enemy air supply
+  (define (corruptor-escrow-legal? #:for-bl-morph? [for-bl-morph? #f])
+    (define spire-rdy?
+      (> (+ (count-equivalent-structures rdy 'spire)
+            (count-equivalent-structures rdy 'greater-spire))
+         0))
+    (define larva-open? (> (ledger-open-slot-count ledger 'larva) 0))
+    (define gas-near-ready? (>= (resource-ledger-avail-gas ledger) 75)) ; physics: >= 75G (>= 75% of 100G Corruptor) prevents 200+ tick low-gas lock
+    (define air-threat-genuine?
+      (or for-bl-morph?
+          (and (not zerg-low-share-air-harass-main?)
+               (or cap-air-now?
+                   suspect-corner-float?
+                   flying-enemy-bldg?
+                   (>= enemy-air-sup-main 12.0))))) ; physics: >= 12.0 enemy air-combat supply or capital air
+    (define blocked-by-ground-crisis?
+      (and (not for-bl-morph?)
+           (or zerg-ground-outnumbered-low-air?
+               (and zerg-gnd-outnumbered?
+                    zerg-aa-covered?)))) ; physics: never lock Corruptor escrow while ground < 0.70x and air < 35% or AA-covered
+    (and (eq? race 'Zerg)
+         spire-rdy?
+         larva-open?
+         gas-near-ready?
+         air-threat-genuine?
+         (not blocked-by-ground-crisis?)
+         (< (count-equivalent-units units 'corruptor) corruptor-max-cnt)))
+  (define (viper-escrow-legal?)
+    (and (eq? race 'Zerg)
+         (> (count-equivalent-structures rdy 'hive) 0) ; physics: ready Hive required before Viper escrow
+         (> (ledger-open-slot-count ledger 'larva) 0) ; physics: open Larva required before Viper escrow
+         (>= (resource-ledger-avail-gas ledger) 150) ; physics: >= 150G (>= 75% of 200G Viper) breaks 71..172-tick low-gas sav=viper lock
+         (or (not zerg-ground-outnumbered-low-air?)
+             (>= enemy-tank-cnt-main 4.0)) ; physics: never starve < 0.70x ground army vs non-Tank comp for Viper escrow
+         (< (count-equivalent-units units 'viper) 4))) ; physics: match energy-caster saturation cap
   (define hive-ultra-anchor-ready?
     (and (eq? race 'Zerg)
          (> (count-equivalent-structures rdy 'hive) 0)
@@ -9309,6 +9465,8 @@
            [else raw-def0]))
        (define yield-to-first-bc?
          (and (eq? u 'raven)
+              (not protoss-anti-bc-heavy?)
+              (not (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle)))
               (>= have-cnt 2) ; pro-data: after 2 Ravens, let ready Fusion Core start 1st Battlecruiser on TechLab
               (tech-prereqs-ready? 'battlecruiser rdy units r-upgs)
               (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.08) ; governor-param: >= 0.08 BC mix share
@@ -9361,6 +9519,8 @@
                              [else 150])))))) ; physics: >=150G claims open Stargate/TechLab queue
        (define first-bc-ready-u?
          (and (eq? u 'battlecruiser)
+              (not protoss-anti-bc-heavy?)
+              (not (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle)))
               (= have-cnt 0)
               (>= w 0.08) ; governor-param: >= 0.08 BC mix share
               (tech-prereqs-ready? 'battlecruiser rdy units r-upgs)
@@ -9418,7 +9578,7 @@
            [idle-gas-tech-queue-u?
             (max raw-def (+ 4.2 (* 0.22 s-army-target)))] ; physics: ready open Robo/TechLab/Stargate claims minerals before Marine/Zealot dump
            [(and bio-stim-need-medivac? (eq? u 'medivac))
-            (max raw-def (+ 2.0 (* 0.16 s-army-target)))] ; physics: rank 1st/2nd Medivac above 0.15-capped Widow Mine filler
+            (max raw-def (+ 3.5 (* 0.19 s-army-target)))] ; physics: keep Bio Medivac heal floor funded behind core SiegeTank/TechLab anchors & ahead of filler
            [(and (eq? u 'marauder) (not techlab-prio-active-cc?))
             (* 0.20 raw-def)] ; pro-data: peaceful pre-handoff <28w opening preserves gas for Factory/Starport & fast Marine cycle
            [else raw-def]))
@@ -9515,8 +9675,30 @@
          (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
          (not (and terran-tvt-air-ctrl-deficit?
                    (>= (count-equivalent-units units 'medivac) 2))) ; physics: past 2 Medivacs, prioritize Vikings to TvT air-control parity
-         (>= (count-equivalent-units units 'viking-fighter)
-             (max 2 (* 2 (count-equivalent-units units 'medivac)))))) ; pro-data: once Vikings >= max(2, 2*Medivacs), fill Bio Medivac floor
+         (or (< ally-medivac-sup-main (* 0.70 medivac-target-sup-main)) ; physics: severely under-healed Bio (< 70% Medivac heal parity) interleaves on open Starports
+             (>= (count-equivalent-units units 'viking-fighter)
+                 (max 2 (* 2 (count-equivalent-units units 'medivac))))))) ; pro-data: once Vikings >= max(2, 2*Medivacs), fill Bio Medivac floor
+  ;; W52-P0-1 (#5186383): Keep Medivac heal floor present in deficit-ranked when >= 10 Bio supply is under-healed
+  ;; even if comp-mix temporarily pruned Medivac weight below 0.02, sorted behind core SiegeTank/TechLab anchors!
+  (define deficit-ranked-with-med
+    (if (and bio-stim-need-medivac?
+             (< air-share 0.65) ; physics: ground/mixed Bio engagement utilizes Medivac healing
+             (not (memq 'medivac suppressed-units))
+             (tech-prereqs-ready? 'medivac rdy units r-upgs)
+             (not (ormap (lambda (v) (eq? (vector-ref v 0) 'medivac)) deficit-ranked)))
+        (let ([med-vec (vector 'medivac 0.12 2.0
+                               (max (- medivac-target-sup-main ally-medivac-sup-main)
+                                    (+ 3.5 (* 0.19 s-army-target))))])
+          (sort (cons med-vec deficit-ranked)
+                (lambda (a b)
+                  (cond
+                    [(not (= (vector-ref a 3) (vector-ref b 3)))
+                     (> (vector-ref a 3) (vector-ref b 3))]
+                    [(not (= (vector-ref a 1) (vector-ref b 1)))
+                     (> (vector-ref a 1) (vector-ref b 1))]
+                    [else
+                     (symbol<? (vector-ref b 0) (vector-ref a 0))]))))
+        deficit-ranked))
   (define candidate-vec-list
     (cond
       [(or capital-or-heavy-air-active? terran-tvt-air-ctrl-deficit? flying-enemy-bldg? suspect-corner-float?)
@@ -9536,11 +9718,14 @@
                    (and (aa-capable-combat-unit? (vector-ref v 0))
                         (not (and drop-light-phoenix? (eq? (vector-ref v 0) 'phoenix)))
                         (not (and drop-fragile-muta? (eq? (vector-ref v 0) 'mutalisk)))))
-                 deficit-ranked))
+                 deficit-ranked-with-med))
        (define extra-aa
          (filter-map
           (lambda (u)
             (and (not (memq u suppressed-units))
+                 (not (and (eq? u 'battlecruiser)
+                           (or protoss-anti-bc-heavy?
+                               (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle))))) ; physics: W52-P0-1 never fallback-train BCs vs Protoss HT/Stalker/VoidRay/Tempest
                  (not (and acute-home-siege?
                            (eq? u 'battlecruiser)
                            (< (resource-ledger-avail-gas ledger) 450))) ; physics: skip 64s Battlecruiser fallback under acute home siege
@@ -9584,7 +9769,7 @@
                      (filter (lambda (v) (not (mobile-air-hunter-unit? (vector-ref v 0)))) all-aa))
              all-aa))
        (define existing-gnd
-         (filter (lambda (v) (not (aa-capable-combat-unit? (vector-ref v 0)))) deficit-ranked))
+         (filter (lambda (v) (not (aa-capable-combat-unit? (vector-ref v 0)))) deficit-ranked-with-med))
        (define interleave-bl-ahead-of-aa?
          (and gspire-bl-aa-covered-ready?
               (> (count-equivalent-units units 'corruptor) 0)
@@ -9595,6 +9780,14 @@
        (cond
          [terran-gnd-ahead-of-sat-aa?
           (append existing-gnd ordered-aa)]
+         [zerg-ground-outnumbered-low-air?
+          ;; W52-P1-5 (#5186386): When Zerg ground army is < 0.70x enemy ground and air share < 0.35,
+          ;; fund Hydralisk/Roach/Ravager/Zergling ahead of Corruptor so open Larvae defend ground!
+          (let* ([gnd-core (filter (lambda (v) (memq (vector-ref v 0) '(hydralisk roach ravager zergling)))
+                                   deficit-ranked-with-med)]
+                 [rest-u (filter (lambda (v) (not (memq (vector-ref v 0) '(hydralisk roach ravager zergling))))
+                                 (append ordered-aa existing-gnd))])
+            (append gnd-core rest-u))]
          [interleave-medivac-ahead-of-vikings?
           (append (filter (lambda (v) (eq? (vector-ref v 0) 'medivac)) existing-gnd)
                   ordered-aa
@@ -9622,12 +9815,12 @@
               (> (ledger-open-slot-count ledger 'townhall-any) 0)
               (>= (resource-ledger-avail-min ledger)
                   (sc2-tech-node-min-cost (lookup-sc2-tech-node 'queen))) ; physics: >= 150M post-escrow avoids preempting Lair/HydraDen
-              (not (ormap (lambda (v) (eq? (vector-ref v 0) 'queen)) deficit-ranked))))
+              (not (ormap (lambda (v) (eq? (vector-ref v 0) 'queen)) deficit-ranked-with-med))))
        (define base-gnd-ranked
          (if prepend-home-aa-queen?
              (cons (vector 'queen 0.30 2.0 (* 2.0 (exact->inexact (- zerg-home-aa-queen-target have-q-step6))))
-                   deficit-ranked)
-             deficit-ranked))
+                   deficit-ranked-with-med)
+             deficit-ranked-with-med))
        (define fallback-def-sym
          (case race
            [(Zerg)    (if (and (>= enemy-pf-cnt-pre 1.0)
@@ -9662,7 +9855,13 @@
           (define u (vector-ref v 0))
           (define def-s (vector-ref v 3))
           (define n (lookup-sc2-tech-node u))
-          (if (and n (> def-s 0.5))
+          (if (and n
+                   (> def-s 0.5)
+                   (not (and (eq? u 'battlecruiser)
+                             (or protoss-anti-bc-heavy?
+                                 (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle))
+                                 (and (not (macro-engine-state-cap-air-latched? st))
+                                      (< (resource-ledger-avail-gas ledger) 225)))))) ; physics: countered/low-gas BC never locks StarportTechLab away from Medivac/Liberator
               (let* ([reqs (sc2-tech-node-prereqs n)]
                      [tl-s (cond
                              [(memq 'factory-techlab reqs)  'factory-techlab]
@@ -9689,6 +9888,10 @@
   (define step6-zero-gas-min-floor 0)
   (define bc-demands-starport-tl?
     (and (eq? race 'Terran)
+         (not protoss-anti-bc-heavy?)
+         (not (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle)))
+         (or (macro-engine-state-cap-air-latched? st) ; physics: active cap-air latch protects StarportTechLab from Viking hijack
+             (>= (resource-ledger-avail-gas ledger) 225)) ; physics: >= 225G near-ready gas avoids locking StarportTechLab from Medivac/Liberator
          (> (count-equivalent-structures rdy 'fusion-core) 0)
          (ormap (lambda (cv)
                   (and (eq? (vector-ref cv 0) 'battlecruiser)
@@ -9795,6 +9998,8 @@
           (exact->inexact (count-equivalent-units units 'battlecruiser)))))
   (define reserve-bc-cap-supply?
     (and (eq? race 'Terran)
+         (not protoss-anti-bc-heavy?)
+         (not (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle)))
          (not (memq 'battlecruiser suppressed-units))
          (> (count-equivalent-structures rdy 'fusion-core) 0)
          (> (count-equivalent-structures rdy 'starport-techlab) 0)
@@ -9916,6 +10121,7 @@
                (or (< (resource-ledger-avail-min ledger) 400) ; physics: < 400M holds minerals for Lair/Spire/Hydra/Corruptor
                    (< (resource-ledger-avail-supply ledger) 16))) ; physics: < 16 free supply keeps cap open for weapon AA
           (and (not aa-u?)
+               (not zerg-ground-outnumbered-low-air?) ; physics: W52-P1-5 < 0.70x Zerg ground with < 35% enemy air spends freely on ground units
                (not gspire-bl-aa-covered-exempt?)
                (not (and terran-aa-parity-met? (< air-share 0.45))) ; physics: once Terran AA >= 1.25x parity vs ground-majority army, fund Marauder/Tank/Bio
                (not (and (eq? u 'medivac) interleave-medivac-ahead-of-vikings? (not pure-or-dom-air?)))
@@ -9980,6 +10186,8 @@
       (define hold-hydra-for-corruptor?
         (and (eq? race 'Zerg)
              (eq? u 'hydralisk)
+             (not zerg-ground-outnumbered-low-air?) ; physics: W52-P1-5 never starve Hydralisks when ground < 0.70x & air < 35%
+             (corruptor-escrow-legal?) ; physics: only hold Hydra gas when Spire+Larva+>=75G Corruptor is genuinely near-ready
              (> (count-equivalent-structures rdy 'spire) 0)
              (>= enemy-armored-air-val 600.0) ; physics: >= 600 Armored air reserves Vespene for Spire Corruptors
              (< (resource-ledger-avail-gas ledger) 250) ; physics: < 250G cannot fund both Corruptor wave and Hydra
@@ -10214,6 +10422,9 @@
           (and (or handoff-active? (>= r-bases 2))
                (not (eq? u 'archon)) ; physics: 0M/0G Archon morph NEVER locks resource escrow
                (or (not (memq u '(viking viking-fighter))) (viking-escrow-legal? slot)) ; physics: break sav=viking-fighter lock when busy/at parity/ground-deficit
+               (or (not (eq? u 'battlecruiser)) (battlecruiser-escrow-legal?)) ; physics: W52-P0-1 gate sav=battlecruiser on ready FusionCore/TechLab + >=225G + non-countered
+               (or (not (eq? u 'corruptor)) (corruptor-escrow-legal?)) ; physics: W52-P1-5 break sav=corruptor low-gas/ground-deficit lock
+               (or (not (eq? u 'viper)) (viper-escrow-legal?)) ; physics: W52-P1-5 break sav=viper low-gas/ground-deficit lock
                (not (and zerg-unpressured-early-drone-phase?
                          (>= zerg-early-have-def-sup zerg-early-safety-sup-floor))) ; physics: never lock early Zerg army escrow ahead of Drones
                (or (not (eq? u 'ghost)) (ghost-escrow-legal?)) ; physics: never escrow Ghost without ready Academy + open RaxTechLab + gas pace
@@ -10327,6 +10538,7 @@
                      (< (+ (count-equivalent-units units 'ultralisk) (same-step-u-cnt 'ultralisk)) 2))
                 'ultralisk]
                [(and hive-viper-anchor-ready?
+                     (viper-escrow-legal?)
                      (< (+ (count-equivalent-units units 'viper) (same-step-u-cnt 'viper)) 2))
                 'viper]
                [else #f])))
@@ -10401,15 +10613,15 @@
                             (quotient (max 0 (- (resource-ledger-avail-gas ledger) hive-step6-gas-guard)) u-gas)
                             eff-raw-batch)]
                  [aff-s (if (> u-sup 0) (quotient eff-rem-sup-for-u u-sup) eff-raw-batch)])
-             (if (or bc-filler-capped-u?
-                     (> hive-step6-sup-guard 0)
+             (if (or (> hive-step6-sup-guard 0)
                      (> hive-step6-min-guard 0)
-                     (and (> ground-supply-reserve-cnt 0)
-                          (or (not (exempt-from-ground-supply-cap? u)) (> hive-step6-gas-guard 0))))
+                     (> hive-step6-gas-guard 0)
+                     (and (or bc-filler-capped-u?
+                              (and (> ground-supply-reserve-cnt 0)
+                                   (not (exempt-from-ground-supply-cap? u))))
+                          (<= aff-s 0)))
                  (min eff-raw-batch aff-m aff-g aff-s)
-                 (if (> hive-step6-gas-guard 0)
-                     (min eff-raw-batch aff-m aff-g aff-s)
-                     (max 1 (min eff-raw-batch aff-m aff-g aff-s)))))]))
+                 (max 1 (min eff-raw-batch aff-m aff-g aff-s))))]))
       (cond
         [(> batch 0)
          (define req
@@ -10461,6 +10673,9 @@
                      (not (eq? u 'archon)) ; physics: 0M/0G Archon morph never locks resource escrow
                      (not (eq? u 'ghost)) ; physics: 150M/125G Ghost never hijacks T1-core AA escrow ahead of Bio/Viking/Thor
                      (not (and (eq? u 'corruptor) zerg-low-share-air-harass-main?)) ; physics: low-share harass never locks sav=corruptor
+                     (or (not (eq? u 'battlecruiser)) (battlecruiser-escrow-legal?)) ; physics: W52-P0-1 gate sav=battlecruiser strictly
+                     (or (not (eq? u 'corruptor)) (corruptor-escrow-legal?)) ; physics: W52-P1-5 require ready Spire + Larva + >=75G + unstarved ground
+                     (or (not (eq? u 'viper)) (viper-escrow-legal?)) ; physics: W52-P1-5 require ready Hive + Larva + >=150G
                      (> def-sup 0.5) ; physics: never reserve AA unit with <= 0.5 supply deficit
                      (or (not (memq u '(viking viking-fighter))) (viking-escrow-legal? slot)) ; physics: never lock sav=viking-fighter when Starports busy/at >=1.15x parity/ground-deficit
                      (> max-by-slot 0)
@@ -10488,6 +10703,9 @@
                [(and handoff-active?
                      (not (eq? u 'archon)) ; physics: 0M/0G Archon morph NEVER locks gas/mineral escrow
                      (or (not (memq u '(viking viking-fighter))) (viking-escrow-legal? slot)) ; physics: break sav=viking-fighter lock when busy/at parity/ground-deficit
+                     (or (not (eq? u 'battlecruiser)) (battlecruiser-escrow-legal?)) ; physics: W52-P0-1 gate sav=battlecruiser on ready FusionCore/TechLab + >=225G + non-countered
+                     (or (not (eq? u 'corruptor)) (corruptor-escrow-legal?)) ; physics: W52-P1-5 break sav=corruptor low-gas/ground-deficit lock
+                     (or (not (eq? u 'viper)) (viper-escrow-legal?)) ; physics: W52-P1-5 break sav=viper low-gas/ground-deficit lock
                      (not (and zerg-unpressured-early-drone-phase?
                                (>= zerg-early-have-def-sup zerg-early-safety-sup-floor))) ; physics: never lock early Zerg army escrow ahead of Drones
                      (not (gas-starved-mineral-flush?)) ; physics: < 50G & < 1.2 G/s suppresses stale gas mineral locks
@@ -10566,6 +10784,7 @@
              (define mp-tier (if gspire-bl-core-prio? 'T1-core u-tier))
       (define hive-mp-gas-guard
         (if (and hive-200g-anchor-active?
+                 (or hive-ultra-anchor-ready? (viper-escrow-legal?)) ; physics: W52-P1-5 Viper guard active only when >= 150G near-ready
                  (not gspire-bl-core-prio?)
                  (memq mp '(roach hydralisk))
                  (not (and (eq? u 'lurker) (< (count-equivalent-units units 'lurker) 2)))
@@ -10647,6 +10866,7 @@
              (define res-cnt-mp (if mp-even-ht-only? 2 1))
              (when (and (not mp-ok?)
                         gspire-bl-core-prio?
+                        (or (not (eq? mp 'corruptor)) (corruptor-escrow-legal? #:for-bl-morph? #t)) ; physics: W52-P1-5 gate Corruptor morph-parent escrow
                         (>= raw-mp-batch res-cnt-mp)
                         (>= rem-sup-mp (* res-cnt-mp mp-sup))
                         handoff-active?
@@ -10664,6 +10884,7 @@
                                         'morph-parent-feed))
                    (set! step6-min-headroom-reserved? #t))))
              (when (and (not mp-ok?)
+                        (or (not (eq? mp 'corruptor)) (corruptor-escrow-legal? #:for-bl-morph? gspire-bl-core-prio?)) ; physics: W52-P1-5 never lock low-gas Corruptor parent escrow
                         (not (and (eq? u 'archon)
                                   (or (>= enemy-tank-cnt-main 4.0) ; physics: never lock HT-pair gas escrow for short-range Archons vs >= 4 Tanks
                                       (> (ht-fl comp-mix 'high-templar 0.0) 0.04)))) ; physics: high-templar funds itself directly without Archon escrow
@@ -10697,6 +10918,12 @@
   (when (and deferred-gas-res-req
              (not (eq? (ledger-request-id deferred-gas-res-req) 'archon)) ; physics: 0M/0G Archon morph NEVER locks resource escrow
              (not (eq? (ledger-request-id deferred-gas-res-req) 'ghost)) ; physics: W51-P1-5 Ghost NEVER locks deferred gas-wait escrow
+             (or (not (eq? (ledger-request-id deferred-gas-res-req) 'battlecruiser))
+                 (battlecruiser-escrow-legal?)) ; physics: W52-P0-1 gate deferred sav=battlecruiser strictly
+             (or (not (eq? (ledger-request-id deferred-gas-res-req) 'corruptor))
+                 (corruptor-escrow-legal? #:for-bl-morph? (eq? (ledger-request-reason deferred-gas-res-req) 'morph-parent-feed))) ; physics: W52-P1-5 gate deferred sav=corruptor strictly
+             (or (not (eq? (ledger-request-id deferred-gas-res-req) 'viper))
+                 (viper-escrow-legal?)) ; physics: W52-P1-5 gate deferred sav=viper strictly
              (not (gas-starved-mineral-flush?)) ; physics: never lock minerals when Vespene bank & flow are depleted
              (not (slot-has-active-reservation? ledger (ledger-request-producer-slot deferred-gas-res-req)))
              (<= (length (resource-ledger-reservations ledger))
@@ -10848,6 +11075,7 @@
   (define allow-larva-flush?
     (and (not zerg-unpressured-early-drone-phase?) ; physics: < 5:30 unpressured Zerg saturates Drones to 44+ before Larva-flushing army
          (not (and capital-or-heavy-air-active?
+                   (not zerg-ground-outnumbered-low-air?) ; physics: W52-P1-5 < 0.70x Zerg ground with < 35% enemy air flushes Larvae freely
                    (or (and ready-gas-aa?
                             (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G funds Hydra/Corruptor/Muta
                             (< (resource-ledger-avail-min ledger) 300)) ; physics: < 300M saves minerals for AA morph
@@ -10863,6 +11091,7 @@
            '(corruptor hydralisk roach zergling)
            '(corruptor mutalisk hydralisk roach zergling))]
       [(and (not enemy-bio-tank-confirmed?)
+            (not zerg-ground-outnumbered-low-air?) ; physics: W52-P1-5 < 0.70x Zerg ground with < 35% air spends Larvae on Hydra/Roach/Ling
             (or capital-or-heavy-air-active? (>= air-share 0.20))) ; physics: >= 20% non-Medivac enemy air prioritizes Corruptor
        '(corruptor hydralisk roach zergling)]
       [else
@@ -10915,6 +11144,7 @@
                  (not (resv-sym? 'ultralisk)))
             'ultralisk]
            [(and hive-viper-anchor-ready?
+                 (viper-escrow-legal?)
                  (< (+ (count-equivalent-units units 'viper) (com-cnt 'viper)) 2)
                  (not (resv-sym? 'viper)))
             'viper]
@@ -11136,6 +11366,9 @@
               (> (bank-flush-prio a) (bank-flush-prio b)))))
     (for ([bu (in-list bank-flush-units)]
           #:when (and (not (memq bu suppressed-units))
+                      (not (and (eq? bu 'battlecruiser)
+                                (or protoss-anti-bc-heavy?
+                                    (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle))))) ; physics: W52-P0-1 never flush BCs into Protoss Feedback/Stalker/Tempest/VoidRay
                       (not (and (eq? bu 'mutalisk) anti-muta-sat-main?))
                       (not (and (eq? bu 'zergling)
                                 (or (and zerg-fort-cap-air-endgame-pre?

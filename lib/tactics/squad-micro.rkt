@@ -2024,10 +2024,49 @@
                   (fl<= anc-obj-d 7.5)) ; physics: <=7.5t anchor arrival at objective releases march leash
               (or majority-contact-18t?
                   (fl<= anc-obj-d 7.5))))
+        ;; W52-P0-3: Terran Pre-Contact Cohesion Pacing (14..24t from enemy, <=9.5t cohort median spread)
+        ;; Harmonizes with W51 Bio-Tank 10.5t tether so Bio+1-Tank/Bio+Mech/Bio+Medivac armies hold
+        ;; within <=9.5t of cohort median during 14..24t pre-contact approach before committing!
+        (define terran-precontact-pace-vec
+          (and (not bio-tank-sync-vec)
+               (eq? sid 'main-army)
+               (memq st '(commit stage))
+               (memq (frame-perception-race fp) '(Terran terran))
+               (not enemy-breaching-th-10t?)
+               (not inner-or-home-scope?)
+               (>= (length combat-units-sup) 4) ; pro-data: >=4 Terran combat units required for cohort median pacing
+               (let* ([t-us (map car combat-units-sup)]
+                      [t-med-x (fl-median (map (lambda (u) (let-values ([(ux _uy) (uh-xy u home-x home-y)]) ux)) t-us))]
+                      [t-med-y (fl-median (map (lambda (u) (let-values ([(_ux uy) (uh-xy u home-x home-y)]) uy)) t-us))]
+                      [t-med-obj-d (dist2d t-med-x t-med-y raw-tx raw-ty)]
+                      [nearest-armed-ed
+                       (for/fold ([md 999.0]) ([u (in-list t-us)])
+                         (define-values (ux uy) (uh-xy u t-med-x t-med-y))
+                         (for/fold ([md2 md]) ([ee (in-list (fp-grid-query-radius eg ux uy 26.0))]) ; physics: 26.0t pre-contact enemy scan
+                           (if (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee))
+                               (flmin md2 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+                               md2)))]
+                      [t-overext-95t?
+                       (for/or ([u (in-list t-us)])
+                         (define-values (ux uy) (uh-xy u t-med-x t-med-y))
+                         (and (fl> (dist2d ux uy t-med-x t-med-y) 9.5) ; physics: >9.5t vanguard stretched ahead of cohort median
+                              (fl< (dist2d ux uy raw-tx raw-ty) t-med-obj-d)))])
+                 (and (fl> nearest-armed-ed 14.0) ; physics: >14.0t outside immediate weapon contact
+                      (fl<= nearest-armed-ed 24.0) ; physics: <=24.0t pre-contact approach band
+                      t-overext-95t?
+                      (let* ([dx (fl- raw-tx t-med-x)]
+                             [dy (fl- raw-ty t-med-y)]
+                             [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
+                             [step (flmin d 5.5)] ; physics: 5.5t lead (+ <=2.12t snap <= 7.62t <= 9.5t cohort median)
+                             [px (if (fl<= d 0.01) t-med-x (clamp-playable (fl+ t-med-x (fl* step (fl/ dx d)))))]
+                             [py (if (fl<= d 0.01) t-med-y (clamp-playable (fl+ t-med-y (fl* step (fl/ dy d)))))])
+                        (vector px py t-med-x t-med-y #t))))))
         (cond
           [(and bio-tank-sync-vec
                 (not inner-or-home-scope?))
            bio-tank-sync-vec]
+          [terran-precontact-pace-vec
+           terran-precontact-pace-vec]
           [(or release-on-contact?
                (and inner-or-home-scope? (not home-inner-cohesion-bypass?)))
            #f]
@@ -2161,7 +2200,8 @@
                                #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
                                #:all-squad-tags [all-squad-tags #f]
                                #:nav-meta [nav-meta #f]
-                               #:main-sv [main-sv #f])
+                               #:main-sv [main-sv #f]
+                               #:early-wipe-disengage? [early-wipe-disengage-off? #f])
   (define frame (fairplay-tactical-budget-frame budget))
   (define sid (squad-view-id sv))
   (define tags
@@ -2184,6 +2224,7 @@
            (and u (fragile-flyer-aa-retreat-target ability-st fp u nat-x nat-y frame)))))
   (define home-def-enemy-near-pre?
     (and (eq? sid 'home-defense)
+         (not early-wipe-disengage-off?) ; W52-P0-3: early-wipe hard-disengage MUST NOT flip 'home-defense retreat into A-move!
          fp
          (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp) home-x home-y 28.0)))) ; physics: <=28.0t home breach keeps weapons on
   (define urgent-retreat-off?
@@ -2349,6 +2390,7 @@
             (fl< (sim-verdict-trade-ratio v-off) 0.72))) ; governor-param: <0.72x outnumbered home-defense muster uses batch-move to rear pocket
      (define home-def-enemy-22t?
        (and (eq? sid 'home-defense)
+            (not early-wipe-disengage-off?) ; W52-P0-3: early-wipe hard-disengage enforces pure zero-fire batch-move!
             (not home-def-muster-move-only?)
             fp
             (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp) home-x home-y 28.0)))) ; physics: <=28.0t home breach keeps weapons on in all states
@@ -2397,9 +2439,10 @@
                      (>= (for/sum ([t (in-list tags)])
                            (define u0 (fp-ally-unit-by-tag fp t))
                            (if (or (not (unit-busy-in-fp? fp t))
-                                   (and (not force-pure-move?)
-                                        u0
-                                        (memv 16 (unit-order-ability-ids-micro u0)))) ; physics: SC2 16 MOVE passive in commit/home-breach
+                                   (and u0
+                                        (memv 16 (unit-order-ability-ids-micro u0)) ; physics: SC2 16 MOVE passive in commit/home-breach
+                                        (or (not force-pure-move?)
+                                            (not (unit-already-moving-within-3.5t? u0 qx qy))))) ; physics: dropped/stale move to wrong waypoint reissues after cadence
                                1 0))
                          (max 1 (quotient (length tags) 2)))) ; governor-param: >=50% idle/passive off-screen commit quorum reissues
                 (and (eq? sid 'home-defense)
@@ -4685,12 +4728,20 @@
                  [else
                   (set! retreat-shooters (filter (lambda (u) (eq? (uh-sym u) 'siege-tank-sieged)) rem-units))
                   (set! retreat-movers   (filter (lambda (u) (not (eq? (uh-sym u) 'siege-tank-sieged))) rem-units))]))
-             (when (pair? retreat-shooters)
-               (if (and fighting-retreat-beat? minority-retreat-shooters?)
-                   (try-emit-point! 'batch-attack-pos 'attack (map uh-tag retreat-shooters) ex ey)
-                   (emit-ready-attack-batches! retreat-shooters)))
-             (when (and (> rem 0) (pair? retreat-movers))
-               (try-emit-point! 'batch-move 'move (map uh-tag retreat-movers) tx ty))])]
+             (cond
+               [early-wipe-disengage-latched?
+                ;; W52-P0-3: Emit pure zero-fire batch-move pullback FIRST so mobile survivors never starve behind a sieged tank!
+                (when (pair? retreat-movers)
+                  (try-emit-point! 'batch-move 'move (map uh-tag retreat-movers) tx ty))
+                (when (and (> rem 0) (pair? retreat-shooters))
+                  (emit-ready-attack-batches! retreat-shooters))]
+               [else
+                (when (pair? retreat-shooters)
+                  (if (and fighting-retreat-beat? minority-retreat-shooters?)
+                      (try-emit-point! 'batch-attack-pos 'attack (map uh-tag retreat-shooters) ex ey)
+                      (emit-ready-attack-batches! retreat-shooters)))
+                (when (and (> rem 0) (pair? retreat-movers))
+                  (try-emit-point! 'batch-move 'move (map uh-tag retreat-movers) tx ty))])])]
 
          [(commit)
           (define enemy-hashes-c (map fp-entry-unit enemy-entries))
@@ -5795,7 +5846,13 @@
                                    #:home-y eff-home-y
                                    #:all-squad-tags (squad-view-unit-tags sv)
                                    #:nav-meta nav-meta
-                                   #:main-sv main-sv))
+                                   #:main-sv main-sv
+                                   #:early-wipe-disengage?
+                                   (and (squad-registry? reg)
+                                        (<= b-frame
+                                            (hash-ref (squad-registry-visited-sweep-pads reg)
+                                                      (cons 'early-wipe-disengage-until sid)
+                                                      -9999)))))
           (set! rem-off (- rem-off (length off-b)))
           (set! all-batches (append all-batches off-b))))))
 

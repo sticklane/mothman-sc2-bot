@@ -97,6 +97,9 @@
 ;; Weak per-state side-table tracking first loop of blind 0-enemy visibility for Siege Tank
 ;; `tank-unsiege-clear` dwell (`>= 16f`), preserving frozen `mode-stealth-state` struct ABI.
 (define tank-zero-enemy-clear-table (make-weak-hasheq))
+;; W52-P1-4: Weak per-state side-table tracking last non-cloak tactical scan loop
+;; (`>= 30s` cooldown), preserving frozen `mode-stealth-state` struct ABI.
+(define non-cloak-scan-last-loop-table (make-weak-hasheq))
 
 (define (make-mode-stealth-state)
   (mode-stealth-state
@@ -117,6 +120,7 @@
     (hash-clear! (mode-stealth-state-mine-last-type st))
     (hash-clear! (mode-stealth-state-scan-cell-cooldown st))
     (hash-remove! tank-zero-enemy-clear-table st)
+    (hash-remove! non-cloak-scan-last-loop-table st)
     (reset-arbiter-ledger! (mode-stealth-state-fallback-ledger st))))
 
 (define (clear-mode-stealth-depot-cooldown! st [tag #f])
@@ -335,6 +339,22 @@
 (define (active-raider-cloak-type? ut)
   (not (not (memv ut '(55 76 50)))))
 
+;; W52-P1-4: Active cloaked/burrowed combat or blocking threats that justify immediate
+;; emergency Scanner Sweep (399) at >= 50e without waiting on MULE-first OC reserve:
+;; DarkTemplar(76), Banshee(55), Ghost(50), Lurker(502/503/912), WidowMine(498/500),
+;; Observer(82/1911), burrowed combat/expansion-blocking Zerg (115/116/117/118/119/125/127/131/493/690),
+;; or any cloaked combat unit (e.g. Mothership-cloaked army).
+(define MS-ACTIVE-CLOAK-OR-BURROW-TYPES
+  '(76 55 50 502 503 912 498 500 82 1911 115 116 117 118 119 125 127 131 493 690))
+
+(define (active-cloak-or-burrow-combat-threat? se)
+  (define ut (ms-unit-info-unit-type se))
+  (and (not (stealth-ignored-type? ut))
+       (not (ms-unit-info-detected? se))
+       (or (and (memv ut MS-ACTIVE-CLOAK-OR-BURROW-TYPES) #t)
+           (and (or (ms-unit-info-cloaked? se) (ms-unit-info-burrowed? se))
+                (ms-unit-info-is-combat? se)))))
+
 (define (order-ability-transit-or-build? ab)
   (and (exact-integer? ab)
        (> ab 0)
@@ -418,7 +438,10 @@
          #:active-scan-pts [active-scan-pts '()]
          #:emitted-scan-pts [emitted-scan-pts '()]
          #:builder-worker-tags [builder-worker-tags (seteqv)]
-         #:already-heading-pts [initial-heading-pts '()])
+         #:already-heading-pts [initial-heading-pts '()]
+         #:uphill-reserve-oc-tag [uphill-reserve-oc-tag #f]
+         #:avail-min [avail-min 0]
+         #:non-cloak-scan-cooldown [non-cloak-scan-cooldown 672]) ; pro-data: >=30.0s (672f) non-cloak tactical scan cooldown
   (define fmin (to-fl map-min))
   (define fmax (to-fl map-max))
   (define prev-loop (mode-stealth-state-last-loop st))
@@ -881,9 +904,20 @@
                               det-proposals-rev))))))
 
           ;; (12a-ii) Emergency Terran Orbital Command Scanner Sweep (`399`, `prio 980`, `50e`)
+          ;; W52-P1-4: Always allow immediate scan at >= 50e for active cloaked/burrowed combat threats
+          ;; (DT, Banshee, Ghost, Lurker, Widow Mine, Observer, burrowed combat/blocker) with 0 local detector;
+          ;; gate non-cloak/non-combat tactical scans strictly behind Wave 50's MULE-first OC reserve + cooldown!
+          (define pending-scan-non-cloak? #f)
           (when (pair? ready-scan-ocs)
             (define sorted-ocs
               (sort ready-scan-ocs fl> #:key (lambda (u) (to-fl (ms-unit-info-energy u)))))
+            (define total-ready-oc-cnt
+              (for/sum ([u (in-list self-infos)])
+                (if (and (= (ms-unit-info-unit-type u) 132)
+                         (fl>= (to-fl (ms-unit-info-build-progress u)) SC2-BUILD-COMPLETE-PROGRESS)
+                         (not (ms-unit-info-flying? u)))
+                    1
+                    0)))
             (define threat-stealth
               (filter (lambda (se)
                         (define ex (to-fl (ms-unit-info-x se)))
@@ -895,7 +929,42 @@
                              (not (for/or ([pt (in-list emitted-scan-pts)])
                                     (fl<= (dist2d-fl ex ey (to-fl (car pt)) (to-fl (cdr pt))) 10.0)))))
                       uncovered-stealth-enemies))
-            (when (pair? threat-stealth)
+            (define active-cloak-threats
+              (filter active-cloak-or-burrow-combat-threat? threat-stealth))
+            (define has-active-cloak-threat? (pair? active-cloak-threats))
+            (define scan-targets
+              (if has-active-cloak-threat? active-cloak-threats threat-stealth))
+            (define last-nc-scan-loop (hash-ref non-cloak-scan-last-loop-table st -9999))
+            (define nc-scan-cd-ok?
+              (or (< cur-loop last-nc-scan-loop)
+                  (>= (- cur-loop last-nc-scan-loop) non-cloak-scan-cooldown)))
+            (define eligible-scan-oc
+              (cond
+                [has-active-cloak-threat?
+                 ;; Immediate emergency scan at >= 50e; prefer designated reserve OC if available
+                 (or (and (exact-integer? uphill-reserve-oc-tag)
+                          (findf (lambda (oc) (= (ms-unit-info-tag oc) uphill-reserve-oc-tag)) sorted-ocs))
+                     (first sorted-ocs))]
+                [(not nc-scan-cd-ok?) #f]
+                [else
+                 ;; Non-cloak tactical scan: require EITHER (a) designated reserve OC >= 100e,
+                 ;; OR (b) >= 3 OCs + (>= 12:00 / >= 1500M / >= 150e overflow) with >= 100e!
+                 (define late-or-rich?
+                   (or (>= cur-loop 16128) ; pro-data: >=12:00 (16128f) late-game tactical scan unlock
+                       (and (real? avail-min) (>= avail-min 1500)))) ; physics: >=1500M surplus mineral bank unlock
+                 (or (and (exact-integer? uphill-reserve-oc-tag)
+                          (findf (lambda (oc)
+                                   (and (= (ms-unit-info-tag oc) uphill-reserve-oc-tag)
+                                        (fl>= (to-fl (ms-unit-info-energy oc)) 100.0))) ; sc2-constant: 100e reserve OC preserves 50e
+                                 sorted-ocs))
+                     (and (>= total-ready-oc-cnt 3) ; physics: >=3 active OCs before non-reserve tactical scans
+                          (findf (lambda (oc)
+                                   (define en (to-fl (ms-unit-info-energy oc)))
+                                   (and (fl>= en 100.0) ; sc2-constant: >=100e leaves 50e reserve after scan
+                                        (or late-or-rich?
+                                            (fl>= en 150.0)))) ; physics: >=150e OC overflow unlocks tactical scan
+                                 sorted-ocs)))]))
+            (when (and (pair? scan-targets) eligible-scan-oc)
               (define (scan-threat-weight se)
                 (define se-ut (ms-unit-info-unit-type se))
                 (define sx (to-fl (ms-unit-info-x se)))
@@ -915,7 +984,7 @@
                        1.0)]
                   [else 1.0]))
               (define weighted-stealth
-                (for/list ([se (in-list threat-stealth)])
+                (for/list ([se (in-list scan-targets)])
                   (vector (to-fl (ms-unit-info-x se))
                           (to-fl (ms-unit-info-y se))
                           (scan-threat-weight se))))
@@ -961,8 +1030,9 @@
                 (list (quotient (inexact->exact (round ex)) 6)
                       (quotient (inexact->exact (round ey)) 6)))
               (when (>= cur-loop (hash-ref scan-cell-cd cell-key 0))
-                (define chosen-oc-tag (ms-unit-info-tag (first sorted-ocs)))
+                (define chosen-oc-tag (ms-unit-info-tag eligible-scan-oc))
                 (set! pending-scan-cell-key cell-key)
+                (set! pending-scan-non-cloak? (not has-active-cloak-threat?))
                 (set! scan-proposals
                       (list (make-proposal
                              (list 'emerg-scanner-sweep chosen-oc-tag)
@@ -1009,6 +1079,8 @@
                    (define sdir (third payload))
                    (when pending-scan-cell-key
                      (hash-set! scan-cell-cd pending-scan-cell-key (+ cur-loop 160)))
+                   (when pending-scan-non-cloak?
+                     (hash-set! non-cloak-scan-last-loop-table st cur-loop))
                    (set-add! scan-oc-tags-acc oc-tag)
                    (set! directives-rev (cons sdir directives-rev))]
                   [(ms-det)

@@ -6433,6 +6433,11 @@
   (define pending-tumor-spread-tids '())
   (define pending-queen-tumor-qtag #f)
   (define pending-inject-commits '())
+  (define pending-tactical-noncloak-scan-actors '())
+  (define step-uphill-reserve-oc-tag #f)
+  (define step-avail-min-scan (safe-nonneg-int (hash-ref obs 'minerals 0) 0)) ; physics: 0 mineral fallback
+  (define step-pinned-inject-qtags (seteqv))
+  (define step-macro-inject-qtags (mutable-seteqv))
   (define pending-prod-rally #f)
   (define pending-recon-cast #f)
   (define pending-released-def-wids '())
@@ -11464,23 +11469,30 @@
          (define eff-prev-na-scan-f (if (< frame prev-na-scan-f) -9999 prev-na-scan-f)) ; physics: rewind-safe alert scan frame
          (define prev-creep-scan-f (hash-ref scan-scratch 'v2-last-creep-scan-frame -9999)) ; pro-data: initial ready creep-edge scan frame
          (define eff-prev-creep-scan-f (if (< frame prev-creep-scan-f) -9999 prev-creep-scan-f)) ; physics: rewind-safe creep-edge scan frame
+         (define prev-nc-tac-scan-f (hash-ref scan-scratch 'v2-last-noncloak-tactical-scan-frame -9999)) ; pro-data: initial ready non-cloak tactical scan frame
+         (define eff-prev-nc-tac-scan-f (if (< frame prev-nc-tac-scan-f) -9999 prev-nc-tac-scan-f)) ; physics: rewind-safe non-cloak tactical scan frame
+         (set! step-avail-min-scan avail-min-after-escrow)
+         (define ready-ocs-sorted-en
+           (sort
+            (filter (lambda (b)
+                      (and (hash? b) (bldg-ready? b)
+                           (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)))
+                    ally-bldgs)
+            > #:key (lambda (b) (exact->inexact (hash-ref b 'energy 0.0)))))
+         (define uphill-reserve-oc-tag-rt
+           (and (pair? ready-ocs-sorted-en)
+                (hash-ref (car ready-ocs-sorted-en) 'id #f)))
+         (set! step-uphill-reserve-oc-tag uphill-reserve-oc-tag-rt)
          (define best-oc-100
-           (for/fold ([best #f]) ([b (in-list ally-bldgs)]
-                                  #:when (and (hash? b) (bldg-ready? b)
-                                              (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)
-                                              (>= (exact->inexact (hash-ref b 'energy 0.0)) 100.0))) ; physics: 50e scan + 50e reserve
+           (for/fold ([best #f]) ([b (in-list ready-ocs-sorted-en)]
+                                  #:when (>= (exact->inexact (hash-ref b 'energy 0.0)) 100.0)) ; physics: 50e scan + 50e reserve
              (if (or (not best) (> (exact->inexact (hash-ref b 'energy 0.0)) (exact->inexact (hash-ref best 'energy 0.0))))
                  b best)))
          (define max-oc-en
-           (for/fold ([me 0.0]) ([b (in-list ally-bldgs)]
-                                 #:when (and (hash? b) (bldg-ready? b)
-                                             (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)))
-             (flmax me (exact->inexact (hash-ref b 'energy 0.0)))))
-         (define ready-oc-cnt
-           (for/sum ([b (in-list ally-bldgs)]
-                     #:when (and (hash? b) (bldg-ready? b)
-                                 (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)))
-             1))
+           (if (pair? ready-ocs-sorted-en)
+               (exact->inexact (hash-ref (car ready-ocs-sorted-en) 'energy 0.0))
+               0.0))
+         (define ready-oc-cnt (length ready-ocs-sorted-en))
          ;; W50-P0-2: Gate non-emergency speculative Scans (stale-tech, creep-clear, advance/uphill, ring-scan)
          ;; so they NEVER fire before >=3 OCs or <12:00 unless >=1500M surplus or >=150e OC overflow!
          ;; Emergency active-cloak/Nuke scans and 1x unseen 1-base ~4:30 entropy check remain active.
@@ -11580,12 +11592,19 @@
                 (terran-scanner-sweep-decision-reason raw-scan-dec)))
          (define raw-scan-allowed?
            (and (terran-scanner-sweep-decision? raw-scan-dec)
-                (terran-scanner-sweep-decision-oc-tag raw-scan-dec)
-                (or (and (eq? raw-scan-reason 'uphill-sieged-tank-fog-scan)
-                         (>= (length (frame-perception-ally-combat-units step-fp)) 6)) ; physics: >=6-unit advancing force blind sieged Tank uphill/fog spotter scan (not lone defensive Tank)
-                    (and (eq? raw-scan-reason 'owm-entropy-tech-scan)
-                         (< eff-prev-scan-f 4816)) ; pro-data: 1x unseen 1-base all-in check in 3:35..4:30 window
-                    spec-scan-budget-ok?))) ; pro-data: W50-P0-2 gate 12s advance/uphill scans behind spec-scan-budget-ok?
+                (let* ([rot (terran-scanner-sweep-decision-oc-tag raw-scan-dec)]
+                       [orec (and rot (hash-ref bldg-by-tag rot #f))]
+                       [oen (exact->inexact (if (hash? orec) (hash-ref orec 'energy 0.0) 0.0))])
+                  (and rot
+                       (or (and (eq? raw-scan-reason 'uphill-sieged-tank-fog-scan)
+                                (>= (length (frame-perception-ally-combat-units step-fp)) 6) ; physics: >=6-unit advancing force blind sieged Tank uphill/fog spotter scan
+                                (or spec-scan-budget-ok?
+                                    (and uphill-reserve-oc-tag-rt
+                                         (= rot uphill-reserve-oc-tag-rt)
+                                         (>= oen 100.0)))) ; W52-P1-4: only designated reserve OC >=100e or spec-scan-budget-ok?
+                           (and (eq? raw-scan-reason 'owm-entropy-tech-scan)
+                                (< eff-prev-scan-f 4816)) ; pro-data: 1x unseen 1-base all-in check in 3:35..4:30 window
+                           spec-scan-budget-ok?))))) ; pro-data: W50-P0-2 gate advance/uphill scans behind spec-scan-budget-ok?
          (define scan-dec
            (cond
              [raw-scan-allowed?
@@ -11668,9 +11687,10 @@
                           (>= (- frame eff-prev-scan-f)
                               (if (and (< frame 9408) (< oc-en 100.0)) 1680 1008))] ; pro-data: 75s (<7:00 & <100e) protects MULEs (Pro 0.41 scan:MULE)
                          [is-pre-push-dec?
-                          (and (>= (- frame eff-prev-adv-scan-f) 268) ; pro-data: >=12.0s (268f) spacing between pre-push scans
+                          (and (>= (- frame eff-prev-adv-scan-f) (if (>= oc-en 150.0) 448 672)) ; pro-data: W52-P1-4 >=30.0s (672f) non-cloak pre-push scan cooldown (20s only on >=150e overflow)
+                               (>= (- frame eff-prev-nc-tac-scan-f) 672) ; pro-data: W52-P1-4 share >=30.0s cooldown with non-cloak tactical scans
                                (>= (- frame eff-prev-scan-f) 48))] ; pro-data: >=48f anti-double-cast spacing after tech scan
-                         [else (>= (- frame eff-prev-scan-f) 268)]) ; pro-data: >=12.0s (268f) minimum proactive scan spacing
+                         [else (>= (- frame eff-prev-scan-f) 560)]) ; pro-data: W52-P1-4 >=25.0s (560f) minimum non-cloak scan spacing
                        (if (or (not (or is-pre-push-dec? is-creep-edge-scan?)) (and (hash? orec) (bldg-admissible-now? orec)))
                            raw-ot
                            (let ([adm-oc
@@ -12129,6 +12149,12 @@
            (hash-ref! (rt-l2-scratch rt) 'v2-hatch-inject-queue-ht (lambda () (make-hasheqv))))
          (define q-stack-ht
            (hash-ref! (rt-l2-scratch rt) 'v2-queen-stack-followup-ht (lambda () (make-hasheqv))))
+         ;; W52-P0-2: Per-Hatchery & per-Queen in-flight non-stacked inject dedup maps (`48f` TTL)
+         ;; prevent re-issuing duplicate `251` orders while a Queen is walking to cast on an uninjected Hatchery.
+         (define inj-inflight-ht
+           (hash-ref! (rt-l2-scratch rt) 'v2-inject-inflight-ht (lambda () (make-hasheqv))))
+         (define q-inj-inflight-ht
+           (hash-ref! (rt-l2-scratch rt) 'v2-queen-inject-inflight-ht (lambda () (make-hasheqv))))
          ;; Prune expired/rewound Hatchery stacked-inject trackers and Queen repeat-inject follow-ups
          (for ([hk (in-list (hash-keys inj-q-ht))])
            (define hrec (hash-ref bldg-by-tag hk #f))
@@ -12136,12 +12162,26 @@
                                     (hash-ref inj-q-ht hk '())))
            (define live-exps
              (if (and (hash? hrec) (not (hatch-rec-injected? hrec)) (pair? raw-exps)
-                      (< (- (apply max raw-exps) 650) (- frame 24))) ; physics: 650f (29.0s) LotV inject expired on live Hatchery
+                      (< (- (apply max raw-exps) 650) (- frame 48))) ; physics: 650f (29.0s) LotV inject expired after >=48f walk grace
                  '()
                  raw-exps))
            (if (pair? live-exps)
                (hash-set! inj-q-ht hk live-exps)
                (hash-remove! inj-q-ht hk)))
+         (for ([hk (in-list (hash-keys inj-inflight-ht))])
+           (define inf-f (hash-ref inj-inflight-ht hk -9999))
+           (define hrec (hash-ref bldg-by-tag hk #f))
+           (when (or (not (exact-integer? inf-f))
+                     (< frame inf-f)
+                     (>= (- frame inf-f) 48) ; pro-data: 48f (~2.1s) Queen walk-to-Hatchery dedup window
+                     (and (hash? hrec) (hatch-rec-injected? hrec)))
+             (hash-remove! inj-inflight-ht hk)))
+         (for ([qk (in-list (hash-keys q-inj-inflight-ht))])
+           (define inf-f (hash-ref q-inj-inflight-ht qk -9999))
+           (when (or (not (exact-integer? inf-f))
+                     (< frame inf-f)
+                     (>= (- frame inf-f) 48)) ; pro-data: 48f (~2.1s) per-Queen non-stacked inject dedup window
+             (hash-remove! q-inj-inflight-ht qk)))
          (for ([qk (in-list (hash-keys q-stack-ht))])
            (define sv (hash-ref q-stack-ht qk #f))
            (when (or (not (vector? sv))
@@ -12151,26 +12191,64 @@
          (define (hatch-active-inject-count htag hrec)
            (max (if (hatch-rec-injected? hrec) 1 0) ; physics: active buff = >=1 queued inject
                 (length (hash-ref inj-q-ht htag '()))))
+         (define ready-zerg-hatches-w52
+           (filter (lambda (b)
+                     (and (hash? b) (bldg-ready? b)
+                          (memq (fast-canonical-structure-sym (unit-type-sym b)) '(hatchery lair hive))))
+                   ally-bldgs))
+         (define (hatch-larva-cnt-w52 hrec)
+           (define exp-l (and (hash? hrec) (hash-ref hrec 'larva-count #f)))
+           (if (exact-nonnegative-integer? exp-l)
+               exp-l
+               (let ([hx (exact->inexact (hash-ref hrec 'x base-x))]
+                     [hy (exact->inexact (hash-ref hrec 'y base-y))])
+                 (for/sum ([u (in-list ally-units)]
+                           #:when (and (hash? u) (eq? (unit-type-sym u) 'larva)
+                                       (<= (fast-dist2d hx hy
+                                                        (exact->inexact (hash-ref u 'x -999.0))
+                                                        (exact->inexact (hash-ref u 'y -999.0)))
+                                           8.0))) ; physics: 8.0t Hatchery larva ring
+                   1))))
          (define ally-by-tag-z (frame-perception-ally-by-tag step-fp))
          (define qdec (hash-ref ab-decs 'queen-decision #f))
          (define uninjected-inj-pairs '())
          (define stacked-inj-pairs '())
          (when (zerg-queen-ability-decision? qdec)
+           (define pinned-qset-w52 (zerg-queen-ability-decision-pinned-queen-tags qdec))
+           (set! step-pinned-inject-qtags pinned-qset-w52)
            (define claimed-inj-qtags (mutable-seteqv))
            (for ([pr (in-list (zerg-queen-ability-decision-inject-pairs qdec))])
              (define qtag (car pr))
              (define htag (cdr pr))
              (define hrec (hash-ref bldg-by-tag htag #f))
-             (when (< (hatch-active-inject-count htag hrec) 2) ; sc2-constant: <=2 stacked injects per Hatchery
+             (define qrec (hash-ref ally-by-tag-z qtag #f))
+             (define q-already-injecting?
+               (and (hash? qrec)
+                    (= (safe-nonneg-int (hash-ref qrec 'order-ability-id 0) 0) 251))) ; physics: 251 = EFFECT_INJECTLARVA
+             (define is-injected-now? (hatch-rec-injected? hrec))
+             (define non-stack-inflight?
+               (and (not is-injected-now?)
+                    (or q-already-injecting?
+                        (hash-has-key? inj-inflight-ht htag)
+                        (hash-has-key? q-inj-inflight-ht qtag))))
+             (define stack-dup-cool?
+               (and is-injected-now?
+                    (let ([qf (hash-ref q-inj-inflight-ht qtag -9999)])
+                      (and (>= frame qf) (< (- frame qf) 18))))) ; pro-data: >=18f (~0.8s) human shift-click spacing avoids <=16f FP-6 dup-spam
+             (when (and (< (hatch-active-inject-count htag hrec) 2) ; sc2-constant: <=2 stacked injects per Hatchery
+                        (not non-stack-inflight?)
+                        (not stack-dup-cool?))
                (set-add! claimed-inj-qtags qtag)
-               (if (hatch-rec-injected? hrec)
+               (if is-injected-now?
                    (set! stacked-inj-pairs (cons pr stacked-inj-pairs))
                    (set! uninjected-inj-pairs (cons pr uninjected-inj-pairs)))))
            (set! uninjected-inj-pairs (reverse uninjected-inj-pairs))
            (set! stacked-inj-pairs (reverse stacked-inj-pairs))
            ;; W50-P0-3: Follow-up stacked inject (`queue? = #t`, <=2 queued) after initial >=50e Queen inject
            (for ([(qtag sv) (in-hash q-stack-ht)]
-                 #:when (and (vector? sv) (not (set-member? claimed-inj-qtags qtag))))
+                 #:when (and (vector? sv)
+                             (>= (- frame (vector-ref sv 1)) 18) ; pro-data: >=18f (~0.8s) shift-click spacing clears <=16f FP-6 dup window
+                             (not (set-member? claimed-inj-qtags qtag))))
              (define htag (vector-ref sv 0))
              (define qrec (hash-ref ally-by-tag-z qtag #f))
              (define hrec (hash-ref bldg-by-tag htag #f))
@@ -12180,33 +12258,50 @@
                         (< (hatch-active-inject-count htag hrec) 2)) ; sc2-constant: <=2 stacked injects cap
                (set-add! claimed-inj-qtags qtag)
                (set! stacked-inj-pairs (append stacked-inj-pairs (list (cons qtag htag))))))
-           ;; W50-P0-3: Give overdue uninjected Hatcheries with a ready >=25e Queen camera salience 1.05 (>0.90/0.99 creep)
-           (when (pair? uninjected-inj-pairs)
-             (define pref-pr
-               (or (findf (lambda (pr)
-                            (define hr (hash-ref bldg-by-tag (cdr pr) #f))
-                            (and (hash? hr)
-                                 (fp2:attention-feedback-fixation-ready? fb-pre)
-                                 (fp2:in-fairplay-viewport?
-                                  eff-cam-x eff-cam-y
-                                  (exact->inexact (hash-ref hr 'x base-x))
-                                  (exact->inexact (hash-ref hr 'y base-y))
-                                  22.0 15.0))) ; physics: 22x15 safe viewport margin
-                          uninjected-inj-pairs)
-                   (car uninjected-inj-pairs)))
-             (define phrec (hash-ref bldg-by-tag (cdr pref-pr) #f))
-             (define phx (exact->inexact (if (hash? phrec) (hash-ref phrec 'x base-x) base-x)))
-             (define phy (exact->inexact (if (hash? phrec) (hash-ref phrec 'y base-y) base-y)))
-             (define p-on-vp?
-               (and (fp2:attention-feedback-fixation-ready? fb-pre)
-                    (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y phx phy 22.0 15.0))) ; physics: 22x15 safe viewport margin
-             (define pinj-grp (per-base-macro-id-at phx phy))
-             (set! macro-cam-bids
-                   (cons (fp2:camera-bid pinj-grp
-                                         (if p-on-vp? eff-cam-x phx)
-                                         (if p-on-vp? eff-cam-y phy)
-                                         1.05 #f 8) ; governor-param: 1.05 overdue Inject salience (>0.90/0.99 creep, <1.12 battle crisis)
-                         macro-cam-bids)))
+           ;; W50-P0-3 / W52-P0-2: Give overdue uninjected Hatcheries camera salience 1.05 (>0.90/0.99 creep)
+           ;; and off-screen stacked injects salience 0.95 (<=38.0 SPM) so stacked injects execute reliably too!
+           (cond
+             [(pair? uninjected-inj-pairs)
+              (define pref-pr
+                (or (findf (lambda (pr)
+                             (define hr (hash-ref bldg-by-tag (cdr pr) #f))
+                             (and (hash? hr)
+                                  (fp2:attention-feedback-fixation-ready? fb-pre)
+                                  (fp2:in-fairplay-viewport?
+                                   eff-cam-x eff-cam-y
+                                   (exact->inexact (hash-ref hr 'x base-x))
+                                   (exact->inexact (hash-ref hr 'y base-y))
+                                   22.0 15.0))) ; physics: 22x15 safe viewport margin
+                           uninjected-inj-pairs)
+                    (car uninjected-inj-pairs)))
+              (define phrec (hash-ref bldg-by-tag (cdr pref-pr) #f))
+              (define phx (exact->inexact (if (hash? phrec) (hash-ref phrec 'x base-x) base-x)))
+              (define phy (exact->inexact (if (hash? phrec) (hash-ref phrec 'y base-y) base-y)))
+              (define p-on-vp?
+                (and (fp2:attention-feedback-fixation-ready? fb-pre)
+                     (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y phx phy 22.0 15.0))) ; physics: 22x15 safe viewport margin
+              (define pinj-grp (per-base-macro-id-at phx phy))
+              (set! macro-cam-bids
+                    (cons (fp2:camera-bid pinj-grp
+                                          (if p-on-vp? eff-cam-x phx)
+                                          (if p-on-vp? eff-cam-y phy)
+                                          1.05 #f 8) ; governor-param: 1.05 overdue Inject salience (>0.90/0.99 creep, <1.12 battle crisis)
+                          macro-cam-bids))]
+             [(and (pair? stacked-inj-pairs)
+                   (< (safe-nonneg-int (hash-ref obs 'supply-used 0) 0) 185) ; pro-data: do not jump camera off combat/sweep for 2nd inject stack when near-maxed (>=185 sup)
+                   (<= (fp2:attention-feedback-spm-rolling-60s fb-pre) 34.0) ; pro-data: <=34.0 SPM headroom ceiling avoids starving combat/expand glances
+                   (not (fp-enemy-near-th-14? step-fp)))
+              (define spref-pr (car stacked-inj-pairs))
+              (define shrec (hash-ref bldg-by-tag (cdr spref-pr) #f))
+              (define shx (exact->inexact (if (hash? shrec) (hash-ref shrec 'x base-x) base-x)))
+              (define shy (exact->inexact (if (hash? shrec) (hash-ref shrec 'y base-y) base-y)))
+              (define s-on-vp?
+                (and (fp2:attention-feedback-fixation-ready? fb-pre)
+                     (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y shx shy 22.0 15.0)))
+              (unless s-on-vp?
+                (set! macro-cam-bids
+                      (cons (fp2:camera-bid (per-base-macro-id-at shx shy) shx shy 0.82 #f 8) ; governor-param: 0.82 stacked inject glance (yields to expand/combat, >idle)
+                            macro-cam-bids)))])
            (define (emit-inject-pair! pr stacked?)
              (define qtag (car pr))
              (define htag (cdr pr))
@@ -12215,6 +12310,7 @@
              (define q-en (exact->inexact (if (hash? qrec) (hash-ref qrec 'energy 0.0) 0.0))) ; physics: 0.0e fallback
              (define hx (exact->inexact (if (hash? hrec) (hash-ref hrec 'x base-x) base-x)))
              (define hy (exact->inexact (if (hash? hrec) (hash-ref hrec 'y base-y) base-y)))
+             (set-add! step-macro-inject-qtags qtag)
              (set! pending-inject-commits
                    (cons (vector qtag htag stacked? q-en) pending-inject-commits))
              (set! macro-intents
@@ -12233,6 +12329,36 @@
            (for ([pr (in-list uninjected-inj-pairs)]) (emit-inject-pair! pr #f))
            (for ([pr (in-list stacked-inj-pairs)]) (emit-inject-pair! pr #t))
            (define any-uninjected-hatch-ready? (pair? uninjected-inj-pairs))
+           ;; W52-P0-2: Curb 532-Tumor Creep Energy Theft -- pinned Inject Queens MUST keep >=50e and
+           ;; strictly prioritize Inject + 1 stack ahead of SpawnCreepTumor whenever ANY ready Hatchery
+           ;; within 24.0t is uninjected OR has <2 inject stacks (<19 larvae)! Only surplus creep Queens
+           ;; (or Queens with >=75e after all nearby Hatcheries are injected+stacked) drop Creep Tumors!
+           (define (queen-creep-energy-allowed-w52? qtag qx qy q-en)
+             (define pinned-q?
+               (or (set-member? pinned-qset-w52 qtag)
+                   (for/or ([hb (in-list ready-zerg-hatches-w52)])
+                     (<= (fast-dist2d qx qy
+                                      (exact->inexact (hash-ref hb 'x base-x))
+                                      (exact->inexact (hash-ref hb 'y base-y)))
+                         14.0)))) ; physics: <=14.0t home Hatchery inject Queen tether
+             (define nearby-hatch-needs-stack?
+               (for/or ([hb (in-list ready-zerg-hatches-w52)])
+                 (define hid (hash-ref hb 'id 0))
+                 (and (> hid 0)
+                      (<= (fast-dist2d qx qy
+                                       (exact->inexact (hash-ref hb 'x base-x))
+                                       (exact->inexact (hash-ref hb 'y base-y)))
+                          24.0) ; physics: <=24.0t cross-base inject protection horizon
+                      (< (hatch-larva-cnt-w52 hb) 19) ; sc2-constant: LotV 19-larva cap
+                      (< (hatch-active-inject-count hid hb) 2)))) ; sc2-constant: <=2 queued inject stacks
+             (cond
+               [(set-member? claimed-inj-qtags qtag) #f]
+               [pinned-q?
+                (and (not nearby-hatch-needs-stack?)
+                     (>= q-en 75.0))] ; sc2-constant: >=75.0e keeps >=50.0e reserve after 25e tumor
+               [nearby-hatch-needs-stack?
+                (>= q-en 75.0)] ; sc2-constant: surplus Queen <=24t from unstacked Hatchery keeps >=50.0e
+               [else #t]))
            (define cq-tags (zerg-queen-ability-decision-creep-queen-tags qdec))
            (when (and (pair? cq-tags) (not creep-cap-reached?) (< step-creep-spreads-emitted 4)) ; governor-param: <=4 creep spreads per step
              (define q-cd-ht
@@ -12250,7 +12376,9 @@
                  (when (hash? qrec)
                    (define qx (exact->inexact (hash-ref qrec 'x nat-x)))
                    (define qy (exact->inexact (hash-ref qrec 'y nat-y)))
-                   (when (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y qx qy 22.0 15.0) ; physics: 22x15 safe viewport margin
+                   (define q-en (exact->inexact (hash-ref qrec 'energy 0.0)))
+                   (when (and (queen-creep-energy-allowed-w52? qtag qx qy q-en)
+                              (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y qx qy 22.0 15.0)) ; physics: 22x15 safe viewport margin
                      (define t-xy (pick-creep-target qx qy '(6.5 5.0 3.5 2.5))) ; physics: Queen creep-edge tumor range
                      (when (and t-xy
                                 (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (car t-xy) (cdr t-xy) 22.0 15.0))
@@ -12274,7 +12402,7 @@
                                     #:target-y (cdr t-xy))
                                    macro-intents)))))))
              ;; 2. Off-screen Queen root tumor with explicit `'creep-front` camera glance when SPM headroom allows
-             ;;    (W50-P0-3: suppressed while ANY ready Hatchery with a >=25e nearby Queen is uninjected!)
+             ;;    (W50-P0-3 / W52-P0-2: suppressed while ANY ready Hatchery with a >=25e nearby Queen is uninjected!)
              (define last-oq-f (hash-ref (rt-l2-scratch rt) 'v2-last-off-q-tumor-f -1000)) ; governor-param: -1000 initial frame
              (when (and (not on-q-fired?)
                         (not any-uninjected-hatch-ready?)
@@ -12288,32 +12416,34 @@
                  (when (hash? qrec)
                    (define qx (exact->inexact (hash-ref qrec 'x nat-x)))
                    (define qy (exact->inexact (hash-ref qrec 'y nat-y)))
-                   (define t-xy (pick-creep-target qx qy '(6.5 5.0 3.5 2.5))) ; physics: Queen creep-edge tumor range
-                   (when t-xy
-                     (define mid-x (* 0.5 (+ qx (car t-xy))))
-                     (define mid-y (* 0.5 (+ qy (cdr t-xy))))
-                     (when (and (fp2:in-fairplay-viewport? mid-x mid-y qx qy 22.0 15.0)
-                                (fp2:in-fairplay-viewport? mid-x mid-y (car t-xy) (cdr t-xy) 22.0 15.0))
-                       (set! on-q-fired? #t)
-                       (set! step-creep-spreads-emitted (add1 step-creep-spreads-emitted))
-                       (set! pending-queen-tumor-qtag qtag)
-                       (set! step-creep-claimed-pts (cons t-xy step-creep-claimed-pts))
-                       (set! macro-cam-bids
-                             (cons (fp2:camera-bid 'creep-front mid-x mid-y
-                                                   (if overdue-creep-180? 0.99 0.86) ; governor-param: 0.99 overdue boost vs 0.86 standard glance
-                                                   #f 8) ; governor-param: 8f glance
-                                   macro-cam-bids))
-                       (set! macro-intents
-                             (cons (fp2:make-intent-cmd
-                                    #:source 'macro-ability
-                                    #:priority 2 ; governor-param: P2 off-screen Queen tumor
-                                    #:squad-or-group-id 'creep-front
-                                    #:unit-tags (list qtag)
-                                    #:ability-id 3691 ; physics: BUILD_CREEPTUMOR_QUEEN
-                                    #:target-kind 'point
-                                    #:target-x (car t-xy)
-                                    #:target-y (cdr t-xy))
-                                   macro-intents)))))))))
+                   (define q-en (exact->inexact (hash-ref qrec 'energy 0.0)))
+                   (when (queen-creep-energy-allowed-w52? qtag qx qy q-en)
+                     (define t-xy (pick-creep-target qx qy '(6.5 5.0 3.5 2.5))) ; physics: Queen creep-edge tumor range
+                     (when t-xy
+                       (define mid-x (* 0.5 (+ qx (car t-xy))))
+                       (define mid-y (* 0.5 (+ qy (cdr t-xy))))
+                       (when (and (fp2:in-fairplay-viewport? mid-x mid-y qx qy 22.0 15.0)
+                                  (fp2:in-fairplay-viewport? mid-x mid-y (car t-xy) (cdr t-xy) 22.0 15.0))
+                         (set! on-q-fired? #t)
+                         (set! step-creep-spreads-emitted (add1 step-creep-spreads-emitted))
+                         (set! pending-queen-tumor-qtag qtag)
+                         (set! step-creep-claimed-pts (cons t-xy step-creep-claimed-pts))
+                         (set! macro-cam-bids
+                               (cons (fp2:camera-bid 'creep-front mid-x mid-y
+                                                     (if overdue-creep-180? 0.99 0.86) ; governor-param: 0.99 overdue boost vs 0.86 standard glance
+                                                     #f 8) ; governor-param: 8f glance
+                                     macro-cam-bids))
+                         (set! macro-intents
+                               (cons (fp2:make-intent-cmd
+                                      #:source 'macro-ability
+                                      #:priority 2 ; governor-param: P2 off-screen Queen tumor
+                                      #:squad-or-group-id 'creep-front
+                                      #:unit-tags (list qtag)
+                                      #:ability-id 3691 ; physics: BUILD_CREEPTUMOR_QUEEN
+                                      #:target-kind 'point
+                                      #:target-x (car t-xy)
+                                      #:target-y (cdr t-xy))
+                                     macro-intents))))))))))
          ;; Frontier Creep Tumor highway spread (`1733`):
          ;;   - Retires `tid` into `used-tumors` immediately upon wire emission (`emitted-sigs`),
          ;;   - Puts boxed-in (`s-xy = #f`) tumors into a `160f` backoff map so Tumor #1 never blocks newer tumors,
@@ -16391,18 +16521,164 @@
   ;; ---------------------------------------------------------------------------
   ;; Stage 5: Layer 4.5 Fair-Play & Attention Controller (`fp2:step-human-attention-controller!`)
   ;; ---------------------------------------------------------------------------
+  ;; W52-P1-4: Enforce Wave 50's MULE-first OC budget & >=30s cooldown on non-cloak tactical Scans (399),
+  ;; while ALWAYS allowing immediate Scanner Sweep (399) against active cloaked/burrowed threats or Nukes!
+  (define stage5-ready-ocs
+    (filter (lambda (b)
+              (and (hash? b)
+                   (>= (exact->inexact (hash-ref b 'build-progress (hash-ref b 'progress 1.0))) 0.999) ; physics: completed OC
+                   (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)))
+            ally-bldgs))
+  (define stage5-oc-by-tag
+    (for/hasheqv ([b (in-list stage5-ready-ocs)] #:when (> (hash-ref b 'id 0) 0))
+      (values (hash-ref b 'id 0) b)))
+  (define stage5-ready-oc-cnt (length stage5-ready-ocs))
+  (define stage5-reserve-oc-tag
+    (or step-uphill-reserve-oc-tag
+        (and (pair? stage5-ready-ocs)
+             (hash-ref (argmax (lambda (b) (exact->inexact (hash-ref b 'energy 0.0))) stage5-ready-ocs)
+                       'id #f))))
+  (define stage5-l2s (rt-l2-scratch rt))
+  (define stage5-last-nc-tac-f
+    (let ([v (hash-ref stage5-l2s 'v2-last-noncloak-tactical-scan-frame -9999)])
+      (if (< frame v) -9999 v)))
+  (define stage5-last-adv-f
+    (let ([v (hash-ref stage5-l2s 'v2-last-advance-scan-frame -9999)])
+      (if (< frame v) -9999 v)))
+  (define stage5-ally-dets (frame-perception-ally-detectors step-fp))
+  (define stage5-enemy-stealth (frame-perception-enemy-cloaked-or-burrowed step-fp))
+  (define (tactical-scan-active-cloak-or-nuke? tx ty)
+    (or (and nuke-alert-active? (pair? active-nuke-pts))
+        (for/or ([np (in-list active-nuke-pts)])
+          (<= (fast-dist2d tx ty (car np) (cdr np)) 16.0)) ; physics: <=16.0t Nuke Ghost approach scan envelope
+        (for/or ([se (in-list stage5-enemy-stealth)])
+          (define sh (if (hash? se) se #f))
+          (and sh
+               (not (memq (unit-type-sym sh) '(creep-tumor creep-tumor-burrowed creep-tumor-queen larva)))
+               (or (eqv? (hash-ref sh 'cloak 0) 1)
+                   (eq? (hash-ref sh 'cloaked? #f) #t)
+                   (eq? (hash-ref sh 'burrowed #f) #t)
+                   (eq? (hash-ref sh 'burrowed? #f) #t)
+                   (eq? (hash-ref sh 'is-burrowed #f) #t))
+               (not (eq? (hash-ref sh 'detected? #f) #t))
+               (let ([sx (exact->inexact (hash-ref sh 'x -999.0))]
+                     [sy (exact->inexact (hash-ref sh 'y -999.0))])
+                 (and (<= (fast-dist2d tx ty sx sy) 14.0) ; physics: <=14.0t Scanner Sweep reveal radius around stealth unit
+                      (not (for/or ([d (in-list stage5-ally-dets)] #:when (hash? d))
+                             (<= (fast-dist2d sx sy
+                                              (exact->inexact (hash-ref d 'x -999.0))
+                                              (exact->inexact (hash-ref d 'y -999.0)))
+                                 10.5))))))))) ; physics: 11.0t detector aura minus 0.5t margin
+  (define raw-tactical-scans
+    (filter (lambda (ic) (= (fp2:intent-cmd-ability-id ic) 399)) tactical-intents)) ; physics: 399 = SCANNER_SWEEP
   (define urgent-tactical-scans
-    (filter (lambda (ic) (= (fp2:intent-cmd-ability-id ic) 399)) tactical-intents)) ; physics: 399 = SCANNER_SWEEP preempts same-OC train-scv/MULE
+    (let ([nc-admitted? #f])
+      (filter
+       (lambda (ic)
+         (define tx (exact->inexact (or (fp2:intent-cmd-target-x ic) 0.0)))
+         (define ty (exact->inexact (or (fp2:intent-cmd-target-y ic) 0.0)))
+         (cond
+           [(tactical-scan-active-cloak-or-nuke? tx ty)
+            #t] ; W52-P1-4: Active cloaked/burrowed threat or Nuke ALWAYS scans immediately!
+           [nc-admitted? #f]
+           [else
+            (define otags (fp2:intent-cmd-unit-tags ic))
+            (define otag (and (pair? otags) (car otags)))
+            (define orec (and otag (hash-ref stage5-oc-by-tag otag #f)))
+            (define oen (exact->inexact (if (hash? orec) (hash-ref orec 'energy 0.0) 0.0)))
+            (define cd-ok?
+              (and (>= (- frame stage5-last-nc-tac-f) 672) ; pro-data: >=30.0s (672f) non-cloak tactical scan cooldown
+                   (>= (- frame stage5-last-adv-f) 672))) ; pro-data: share >=30.0s cooldown with macro pre-push scans
+            (define budget-ok?
+              (or (and stage5-reserve-oc-tag
+                       (equal? otag stage5-reserve-oc-tag)
+                       (>= oen 100.0)) ; sc2-constant: ONLY designated reserve OC >=100e
+                  (and (>= stage5-ready-oc-cnt 3) ; physics: >=3 active OCs
+                       (>= oen 100.0) ; sc2-constant: preserve >=50e after scan
+                       (or (>= frame 16128) ; pro-data: >=12:00 late-game unlock
+                           (>= step-avail-min-scan 1500) ; physics: >=1500M surplus mineral bank
+                           (>= oen 150.0))))) ; physics: >=150e OC overflow
+            (if (and cd-ok? budget-ok?)
+                (begin
+                  (set! nc-admitted? #t)
+                  (when (exact-integer? otag)
+                    (set! pending-tactical-noncloak-scan-actors
+                          (cons otag pending-tactical-noncloak-scan-actors)))
+                  #t)
+                #f)]))
+       raw-tactical-scans)))
+  ;; W52-P0-2: Eliminate 40-54% duplicate Queen Inject (251) collisions between `pro-spellcaster-micro.rkt`
+  ;; and `bot-runtime.rkt` (single authoritative macro inject dispatcher when not `--no-macro`), AND curb
+  ;; tactical Queen Creep Tumor (1694/3691) energy theft while any nearby Hatchery <=24t needs inject/stack!
+  (define stage5-inj-q-ht (hash-ref stage5-l2s 'v2-hatch-inject-queue-ht #f))
+  (define stage5-ready-hatches
+    (if (eq? race 'Zerg)
+        (filter (lambda (b)
+                  (and (hash? b)
+                       (>= (exact->inexact (hash-ref b 'build-progress (hash-ref b 'progress 1.0))) 0.999)
+                       (memq (fast-canonical-structure-sym (unit-type-sym b)) '(hatchery lair hive))))
+                ally-bldgs)
+        '()))
+  (define stage5-ally-by-tag (frame-perception-ally-by-tag step-fp))
+  (define (stage5-tactical-queen-creep-blocked? qtag)
+    (define qrec (and (hash? stage5-ally-by-tag) (hash-ref stage5-ally-by-tag qtag #f)))
+    (and (hash? qrec)
+         (eq? (unit-type-sym qrec) 'queen)
+         (or (set-member? step-macro-inject-qtags qtag)
+             (let* ([qx (exact->inexact (hash-ref qrec 'x base-x))]
+                    [qy (exact->inexact (hash-ref qrec 'y base-y))]
+                    [qen (exact->inexact (hash-ref qrec 'energy 0.0))]
+                    [pinned? (or (set-member? step-pinned-inject-qtags qtag)
+                                 (for/or ([hb (in-list stage5-ready-hatches)])
+                                   (<= (fast-dist2d qx qy
+                                                    (exact->inexact (hash-ref hb 'x base-x))
+                                                    (exact->inexact (hash-ref hb 'y base-y)))
+                                       14.0)))]
+                    [nearby-needs?
+                     (for/or ([hb (in-list stage5-ready-hatches)])
+                       (define hid (hash-ref hb 'id 0))
+                       (define bfs (hash-ref hb 'buffs (hash-ref hb 'buff-ids '())))
+                       (define inj?
+                         (or (> (exact->inexact (hash-ref hb 'queen-spawn-larva-timer 0.0)) 0.0)
+                             (and (list? bfs)
+                                  (or (memv 11 bfs)
+                                      (memq 'inject-larva bfs)
+                                      (memq 'queen-spawn-larva bfs)
+                                      (memq 'queen-spawn-larva-timer bfs)))))
+                       (define st-cnt
+                         (max (if inj? 1 0)
+                              (if (hash? stage5-inj-q-ht) (length (hash-ref stage5-inj-q-ht hid '())) 0)))
+                       (and (> hid 0)
+                            (<= (fast-dist2d qx qy
+                                             (exact->inexact (hash-ref hb 'x base-x))
+                                             (exact->inexact (hash-ref hb 'y base-y)))
+                                24.0) ; physics: <=24.0t inject protection radius
+                            (< st-cnt 2)))]) ; sc2-constant: <=2 queued inject stacks
+               (if pinned?
+                   (or nearby-needs? (< qen 75.0)) ; sc2-constant: pinned Inject Queen holds >=75e + all nearby stacked
+                   (and nearby-needs? (< qen 75.0)))))))
   (define other-tactical-intents
     (filter-map
      (lambda (ic)
-       (and (not (= (fp2:intent-cmd-ability-id ic) 399)) ; physics: non-scan tactical intents
-            (if (set-empty? step-morphing-unit-tags)
-                ic
-                (let ([rem-tags (filter (lambda (t) (not (set-member? step-morphing-unit-tags t)))
-                                        (fp2:intent-cmd-unit-tags ic))])
-                  (and (pair? rem-tags)
-                       (struct-copy fp2:intent-cmd ic [unit-tags rem-tags]))))))
+       (define ab-id (fp2:intent-cmd-ability-id ic))
+       (cond
+         [(= ab-id 399) #f] ; physics: handled in urgent-tactical-scans above
+         ;; W52-P0-2: Stage 2 `bot-runtime.rkt` is the single authoritative Zerg Inject (251) dispatcher
+         [(and (eq? race 'Zerg) (not skip-bo?) (= ab-id 251)) #f]
+         ;; W52-P0-2: Block tactical Queen SpawnCreepTumor (1694/3691) that steals inject/stack energy
+         [(and (eq? race 'Zerg) (memv ab-id '(1694 3691)))
+          (define rem-q
+            (filter (lambda (t)
+                      (and (not (set-member? step-morphing-unit-tags t))
+                           (not (stage5-tactical-queen-creep-blocked? t))))
+                    (fp2:intent-cmd-unit-tags ic)))
+          (and (pair? rem-q) (struct-copy fp2:intent-cmd ic [unit-tags rem-q]))]
+         [(set-empty? step-morphing-unit-tags) ic]
+         [else
+          (let ([rem-tags (filter (lambda (t) (not (set-member? step-morphing-unit-tags t)))
+                                  (fp2:intent-cmd-unit-tags ic))])
+            (and (pair? rem-tags)
+                 (struct-copy fp2:intent-cmd ic [unit-tags rem-tags])))]))
      tactical-intents))
   (define urgent-macro-scans
     (filter (lambda (ic)
@@ -16878,13 +17154,19 @@
                (fp2:emitted-cmd-sig-present? emitted-sigs pending-scan-actor 399)) ; physics: 399 = SCANNER_SWEEP
       (hash-set! (rt-l2-scratch rt) 'v2-last-proactive-scan-frame frame)
       (when pending-scan-pre-push?
-        (hash-set! (rt-l2-scratch rt) 'v2-last-advance-scan-frame frame))
+        (hash-set! (rt-l2-scratch rt) 'v2-last-advance-scan-frame frame)
+        (hash-set! (rt-l2-scratch rt) 'v2-last-noncloak-tactical-scan-frame frame))
       (when pending-nuke-alert-scan?
         (hash-set! (rt-l2-scratch rt) 'v2-last-nuke-alert-scan-frame frame))
       (when pending-creep-edge-scan?
-        (hash-set! (rt-l2-scratch rt) 'v2-last-creep-scan-frame frame))
+        (hash-set! (rt-l2-scratch rt) 'v2-last-creep-scan-frame frame)
+        (hash-set! (rt-l2-scratch rt) 'v2-last-noncloak-tactical-scan-frame frame))
       (when (pair? pending-ring-scan-xy)
         (hash-set! (rt-l2-scratch rt) 'v2-last-ring-scan-xy pending-ring-scan-xy)))
+    (when (and (pair? pending-tactical-noncloak-scan-actors)
+               (ormap (lambda (oc-t) (fp2:emitted-cmd-sig-present? emitted-sigs oc-t 399)) ; physics: 399 = SCANNER_SWEEP
+                      pending-tactical-noncloak-scan-actors))
+      (hash-set! (rt-l2-scratch rt) 'v2-last-noncloak-tactical-scan-frame frame))
     (when (pair? pending-inflight-morphs)
       (define mttl-ht (hash-ref! (rt-l2-scratch rt) 'v2-inflight-morph-ttl-ht (lambda () (make-hasheq))))
       (for ([mv (in-list pending-inflight-morphs)] #:when (vector? mv))
@@ -16969,6 +17251,10 @@
         (hash-ref! (rt-l2-scratch rt) 'v2-hatch-inject-queue-ht (lambda () (make-hasheqv))))
       (define q-stack-ht-post
         (hash-ref! (rt-l2-scratch rt) 'v2-queen-stack-followup-ht (lambda () (make-hasheqv))))
+      (define inj-inflight-ht-post
+        (hash-ref! (rt-l2-scratch rt) 'v2-inject-inflight-ht (lambda () (make-hasheqv))))
+      (define q-inj-inflight-ht-post
+        (hash-ref! (rt-l2-scratch rt) 'v2-queen-inject-inflight-ht (lambda () (make-hasheqv))))
       (for ([ivec (in-list pending-inject-commits)] #:when (vector? ivec))
         (define iqtag (vector-ref ivec 0)) ; governor-param: Queen tag slot
         (define ihtag (vector-ref ivec 1)) ; governor-param: Hatchery tag slot
@@ -16983,11 +17269,14 @@
                 (let ([xs (cons exp-f prev-exps)])
                   (if (> (length xs) 2) (take xs 2) xs)))) ; sc2-constant: <=2 stacked injects tracked
           (hash-set! inj-q-ht-post ihtag next-exps)
+          (unless istacked?
+            (hash-set! inj-inflight-ht-post ihtag frame)
+            (hash-set! q-inj-inflight-ht-post iqtag frame))
           (cond
             [istacked?
              (hash-remove! q-stack-ht-post iqtag)]
             [(and (>= iqen 50.0) (< (length next-exps) 2)) ; sc2-constant: >=50.0e Queen queues 2nd stacked inject
-             (hash-set! q-stack-ht-post iqtag (vector ihtag frame (+ frame 24)))])))) ; governor-param: 24f (~1.1s) double-tap stack window
+             (hash-set! q-stack-ht-post iqtag (vector ihtag frame (+ frame 48)))])))) ; governor-param: 48f (~2.1s) spaced stack window (>=18f FP-6 clean)
     (when (pair? pending-tumor-spread-tids)
       ;; Never add `tid` to `used-tumors` solely on wire emission (`1733`); record `48f` retry backoff
       ;; with rotated candidate exclusion until active spread order, cooldown, or child tumor confirms!

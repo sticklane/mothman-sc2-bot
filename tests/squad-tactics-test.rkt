@@ -1662,6 +1662,92 @@
      (define fp-bt-br (build-frame-perception 17150 bt-all t-ths-bt p-breach '() #:race 'Terran))
      (check-false (compute-convoy-anchor-paced-target fp-bt-br 'main-army 'commit bt-tags 37.0 32.0 32.0 32.0)
                   "W51-P1-5 negative guard: Active <=10t Main TH breach immediately releases Bio-Tank tether"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 28. Wave 52 Lane 4 (W52-P0-3): Off-Screen 'home-defense Wipe Disengage,
+   ;;     Terran Pre-Contact Cohesion (<=9.5t) & TvT Tank 403f Dwell / 50% Cover
+   ;; --------------------------------------------------------------------------
+   (test-case "W52-P0-3 (1b): Off-screen 'home-defense during early-wipe disengage emits pure zero-fire 'batch-move even with enemies <=28t of home"
+     (define reg-hdw (make-squad-registry))
+     (define bio-hdw (for/list ([i (in-range 8)]) (mk-unit (+ 25001 i) 'marine 52.0 (+ 31.0 (* 0.4 i)) #:cd 0.0)))
+     (define tags-hdw (map (lambda (u) (hash-ref u 'id)) bio-hdw))
+     (for ([t (in-list tags-hdw)]) (hash-set! (squad-registry-tag-owner reg-hdw) t 'home-defense))
+     (define sq-hdw (hash-ref (squad-registry-squads reg-hdw) 'home-defense))
+     (set-squad-record-state! sq-hdw 'retreat)
+     (set-squad-record-state-entered-frame! sq-hdw 12080)
+     (set-squad-record-anchor-x! sq-hdw 27.0)
+     (set-squad-record-anchor-y! sq-hdw 32.0)
+     (set-squad-record-verdict! sq-hdw (sim-verdict -400.0 0.0 0.40 0.25 0.0 0.0 #f 'retreat 0))
+     (hash-set! (squad-registry-visited-sweep-pads reg-hdw) '(early-wipe-disengage-until . home-defense) 12192)
+     ;; Enemies at (56, 32) = 24t <= 28t from home (32, 32); camera is off-screen at (140, 140)!
+     (define e-hdw (for/list ([i (in-range 8)]) (mk-unit (+ 25901 i) 'stalker 56.0 (+ 31.0 (* 0.4 i)))))
+     (define fp-hdw (build-frame-perception 12100 bio-hdw (list (mk-bldg 25000 'orbital-command 32.0 32.0)) e-hdw '() #:race 'Terran))
+     (define sv-hdw (squad-view 'home-defense 'retreat tags-hdw #f 52.0 32.4 8.0 (squad-record-verdict sq-hdw)))
+     (define bs-hdw
+       (step-squad-micro! reg-hdw (make-squad-ability-state) fp-hdw (list sv-hdw)
+                          (make-default-fairplay-tactical-budget #:frame 12100 #:cam-x 140.0 #:cam-y 140.0
+                                                                 #:camera-fixated? #t #:max-onscreen-batches 3 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-hdw)
+                  "W52-P0-3: Off-screen 'home-defense hard-disengage must emit ZERO attack/A-move orders")
+     (define mv-hdw (findf (lambda (b) (and (eq? (tactical-command-batch-squad-id b) 'home-defense)
+                                            (eq? (tactical-command-batch-kind b) 'batch-move)))
+                           bs-hdw))
+     (check-not-false mv-hdw "W52-P0-3: Off-screen 'home-defense hard-disengage emits urgent zero-fire batch-move to rear muster")
+     (check-true (< (tactical-command-batch-target-x mv-hdw) 35.0)
+                 "W52-P0-3: Off-screen 'home-defense pullback routes cleanly toward rear muster @(27, 32)"))
+
+   (test-case "W52-P0-3 (2a): Terran 14..24t pre-contact pacing holds spread <=9.5t & Tank 403f dwell + 50% cover guard blocks TvT unsiege churn"
+     ;; Part A: Terran Bio + 1 Tank spread >9.5t ahead of cohort median at 18t pre-contact (14..24t) tightens <=9.5t!
+     (define tk-1 (list (mk-unit 26001 'siege-tank 72.0 80.0)))
+     (define bio-rear (for/list ([i (in-range 6)]) (mk-unit (+ 26011 i) 'marauder 73.0 (+ 79.0 (* 0.4 i)))))
+     (define bio-lead (for/list ([i (in-range 4)]) (mk-unit (+ 26031 i) 'marine 86.0 (+ 79.0 (* 0.4 i))))) ; 13t ahead of median @(73, 80)!
+     (define t-mix (append tk-1 bio-rear bio-lead))
+     (define t-tags (map (lambda (u) (hash-ref u 'id)) t-mix))
+     (define e-18t (for/list ([i (in-range 6)]) (mk-unit (+ 26901 i) 'stalker 104.0 (+ 79.0 (* 0.5 i))))) ; 18t from lead Marines (in 14..24t band)
+     (define fp-tcoh (build-frame-perception 14000 t-mix (list (mk-bldg 26000 'orbital-command 32.0 32.0)) e-18t '() #:race 'Terran))
+     (define pace-tc (compute-convoy-anchor-paced-target fp-tcoh 'main-army 'commit t-tags 104.0 80.0 32.0 32.0))
+     (check-not-false pace-tc "W52-P0-3: Terran 14..24t pre-contact spread >9.5t activates cohort median cohesion pacing")
+     (check-true (vector-ref pace-tc 4) "W52-P0-3: Spread-out leading Terran Bio marks overextended?=#t")
+     (check-true (<= (abs (- (vector-ref pace-tc 0) 73.0)) 9.5)
+                 "W52-P0-3: Paced Terran target stays <=9.5t of cohort median @(73, 80)")
+
+     ;; Part B: Newly sieged Tanks (f=8000) with enemy combat at 19t (<=22t) obey strict 403f dwell (both visible AND remembered <15s!)
+     (define (mk-idle-sg id x y) (hash-set (mk-unit id 'siege-tank-sieged x y) 'sieged-idle-frames 200))
+     (define sg-4 (list (mk-idle-sg 26101 70.0 79.0) (mk-idle-sg 26102 71.0 79.5)
+                        (mk-idle-sg 26103 73.0 80.0) (mk-idle-sg 26104 74.0 80.5)))
+     (define sg-tags '(26101 26102 26103 26104))
+     (define ab-403 (make-squad-ability-state))
+     (for ([tid (in-list sg-tags)])
+       (hash-set! (squad-ability-state-mode-last-frame-ht ab-403) tid 8000)) ; sieged at f=8000!
+     (define e-tk19 (list (mk-unit 26951 'siege-tank-sieged 91.0 80.0))) ; 17..21t <= 22.0t
+     (define bud-80 (make-default-fairplay-tactical-budget
+                     #:frame 8050 #:cam-x 74.0 #:cam-y 80.0 #:camera-fixated? #t
+                     #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define sv-sg4 (squad-view 'main-army 'commit sg-tags #f 72.0 79.75 12.0 #f))
+     ;; Step at f=8050 records visible enemy @(91, 80); at f=8220 (+220f < 403f) enemy steps into fog (<15s = 336f remembered!)
+     (step-squad-abilities! ab-403 (build-frame-perception 8050 sg-4 '() e-tk19 '() #:race 'Terran)
+                            sv-sg4 bud-80 (make-order-ledger) #:push-target-xy '(91.0 . 80.0))
+     (define-values (bs-mem220 _am220)
+       (step-squad-abilities! ab-403 (build-frame-perception 8220 sg-4 '() '() '() #:race 'Terran)
+                              sv-sg4 (struct-copy fairplay-tactical-budget bud-80 [frame 8220])
+                              (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-mem220)
+                  "W52-P0-3: Strict 403f dwell blocks non-emergency unsiege at +220f when enemy was seen <=15s ago within <=22t")
+
+     ;; Part C: Block leapfrog unsiege oscillation when <50% of Tanks are currently sieged covering the line!
+     (define mix-4 (list (mk-idle-sg 26201 70.0 79.0) ; only 1 of 4 sieged (25% < 50%!)
+                         (mk-unit 26202 'siege-tank 71.0 79.5)
+                         (mk-unit 26203 'siege-tank 73.0 80.0)
+                         (mk-unit 26204 'siege-tank 74.0 80.5)))
+     (define sv-m4 (squad-view 'main-army 'commit '(26201 26202 26203 26204) #f 72.0 79.75 12.0 #f))
+     (define-values (bs-cov50 _ac50)
+       (step-squad-abilities! (make-squad-ability-state)
+                              (build-frame-perception 9000 mix-4 '() e-tk19 '() #:race 'Terran)
+                              sv-m4 (struct-copy fairplay-tactical-budget bud-80 [frame 9000])
+                              (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-cov50)
+                  "W52-P0-3: Leapfrog unsiege oscillation is blocked when <50% of our Tanks (1/4) are covering the line"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

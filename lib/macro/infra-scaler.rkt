@@ -76,6 +76,10 @@
 (define INFRA-MECH-AIR-HEAVY-SHARE   0.45)  ; governor-param: >= 0.45 Fac+Starport or Robo+Stargate share shifts infra curve
 (define INFRA-PRIM-PROD-BW-CAP       (quotient (* 7 SC2-MAX-SUPPLY) 100)) ; physics: 14 primary Rax/Gate remaxes 140 combat supply within 200-cap bandwidth
 (define INFRA-MAXOUT-AMORT-HAVE-FLOOR (quotient SC2-MAX-SUPPLY 20))       ; physics: >= 10 active Rax/Gate at >= 192/200 supply needs zero bank-amort inflation
+(define INFRA-TERRAN-RAX-PER-SAT-BASE 2.4)                                ; physics: ~14.5 M/s saturated mineral base / ~6.0 M/s Reactor+TechLab Rax burn
+(define INFRA-TERRAN-RAX-BW-CAP       (quotient (* 6 SC2-MAX-SUPPLY) 100)) ; physics: 12 Terran Barracks (~18 Bio slots) remaxes full 140-sup Bio within 200-cap
+(define INFRA-TERRAN-RAX-MAXOUT-SUP   (- SC2-MAX-SUPPLY 12))              ; physics: >= 188/200 supply (<= 12 free supply) forbids adding new Barracks
+(define INFRA-TERRAN-RAX-IDLE-SLOTS   3)                                  ; physics: >= 3 idle open Barracks slots proves existing Bio capacity is unsaturated
 
 (define (ht-int ht k [d 0])
   (if (hash? ht)
@@ -2078,6 +2082,47 @@
        (define maxout-prim-amort-zero?
          (and (>= (macro-step-input-supply-used input) (- SC2-MAX-SUPPLY 8)) ; sc2-constant: >= 192/200 near-maxout cap
               (>= eff-prim-tot INFRA-MAXOUT-AMORT-HAVE-FLOOR)))
+       ;; W52-P0-1B: Bound Terran Barracks smoothly by active saturated mineral-base income
+       ;; (`<= ~2.4` Barracks per active saturated base + OC MULE equiv, plateauing 8-10 on 4b
+       ;; and 10-12 on 5+b) and halt adding Barracks when `>= 3` slots sit idle or `supply >= 188`.
+       (define rdy-ocs-inf (min 3 (count-equivalent-structures rdy 'orbital-command))) ; physics: bases 1..3 run Orbital Commands
+       (define active-sat-min-bases
+         (min (exact->inexact (max 1 r-bases))
+              (max 1.0
+                   (+ (/ (exact->inexact (max 0 (macro-step-input-mineral-harvesters input)))
+                         (exact->inexact SC2-IDEAL-WORKERS-PER-MINERAL-LINE)) ; physics: 16 SCVs = 1 saturated mineral line
+                      (* 0.25 (exact->inexact rdy-ocs-inf)))))) ; physics: ~0.25 base mineral flow per active Orbital Command MULE
+       (define terran-rax-income-cap
+         (if (eq? race 'Terran)
+             (clamp-int (inexact->exact (ceiling (* INFRA-TERRAN-RAX-PER-SAT-BASE active-sat-min-bases)))
+                        (if (>= r-bases 2) 3 2) ; pro-data: >= 2..3 baseline Barracks even after heavy worker losses
+                        INFRA-TERRAN-RAX-BW-CAP)
+             INFRA-PRIM-PROD-BW-CAP))
+       (define raw-open-inf (macro-step-input-open-slots input))
+       (define rax-slots-explicit?
+         (and (hash? raw-open-inf)
+              (or (hash-has-key? raw-open-inf 'barracks)
+                  (hash-has-key? raw-open-inf 'barracks-reactor)
+                  (hash-has-key? raw-open-inf 'barracks-techlab)
+                  (hash-has-key? raw-open-inf 'barracks-naked))))
+       (define idle-rax-open-slots
+         (if rax-slots-explicit?
+             (max (ledger-open-slot-count ledger 'barracks)
+                  (+ (ledger-open-slot-count ledger 'barracks-reactor)
+                     (ledger-open-slot-count ledger 'barracks-techlab)
+                     (ledger-open-slot-count ledger 'barracks-naked)))
+             0))
+       (define terran-rax-near-maxout?
+         (and (eq? race 'Terran)
+              (>= (macro-step-input-supply-used input) INFRA-TERRAN-RAX-MAXOUT-SUP)))
+       (define terran-rax-idle-saturated?
+         (and (eq? race 'Terran)
+              (>= eff-prim-tot 8) ; pro-data: preserve <=8 Rax 2b-4b Bio ramp before applying idle-slot stop on Rax 9..12
+              (>= idle-rax-open-slots INFRA-TERRAN-RAX-IDLE-SLOTS)
+              (< avail-m 2400.0))) ; physics: < 2400M normal/mid-bank stops Rax bloat when >= 3 slots sit idle
+       (define terran-rax-stop-adding?
+         (or terran-rax-near-maxout?
+             terran-rax-idle-saturated?))
        (define protoss-midgame-gw-foundation?
          (and protoss-midgame-below-parity?
               (>= (+ (count-equivalent-structures tot 'robotics-facility)
@@ -2090,7 +2135,8 @@
                   (>= r-bases 2)
                   (or (>= r-bases 3) (>= workers 34) (>= avail-m 650.0)) ; pro-data: mature 2b (>=34w) or >=3b scales Bio Barracks
                   (>= avail-m 450.0) ; physics: >= 450M mineral surplus converts bank into Bio production
-                  (not maxout-prim-amort-zero?))
+                  (not maxout-prim-amort-zero?)
+                  (not terran-rax-stop-adding?))
              (let ([base-bio-rax
                     (cond
                       [(>= r-bases 5) 10] ; pro-data: 5+ base Bio Terran scales to 10 Barracks
@@ -2099,7 +2145,8 @@
                       [else           5])] ; pro-data: 2-3 base banked Bio scales to 5 Barracks
                    [surplus-extra
                     (inexact->exact (floor (/ (max 0.0 (- avail-m 450.0)) 300.0)))]) ; physics: +1 Barracks per 300M above 450M
-               (min (if (>= r-bases 4) 10 8)
+               (min terran-rax-income-cap
+                    (if (>= r-bases 4) 10 8)
                     (+ base-bio-rax surplus-extra)))
              0))
        (define prim-backbone-floor0
@@ -2120,20 +2167,22 @@
                   [(= r-bases 3)  (max 5 (- 7 other-combat-facs))] ; pro-data: >= 5 Warp-Gates and >= 6..7 total production on 3 Nexuses
                   [else           3])]
                [else
-                (let ([bb (max (- total-backbone-floor other-combat-facs)
+                (let ([prim-cap (if (eq? race 'Terran) terran-rax-income-cap INFRA-PRIM-PROD-BW-CAP)]
+                      [stop-now? (or maxout-prim-amort-zero? terran-rax-stop-adding?)]
+                      [bb (max (- total-backbone-floor other-combat-facs)
                                3
                                (+ 1 (* 2 (sub1 r-bases))))] ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
-                      [amort (if maxout-prim-amort-zero?
+                      [amort (if (or maxout-prim-amort-zero? terran-rax-stop-adding?)
                                  0
                                  (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0))))]) ; physics: +1 Rax/Gate per 350M > 600M
-                  (if maxout-prim-amort-zero?
+                  (if stop-now?
                       (min eff-prim-tot
-                           INFRA-PRIM-PROD-BW-CAP
+                           prim-cap
                            (if (and (>= r-bases 5) (>= workers 54)) ; pro-data: >= 5 bases lifts empirical cap to linear base scaling
                                (max pro-prim-cap bb)
                                (min pro-prim-cap bb)))
                       (max terran-bio-rax-surplus-floor
-                           (min INFRA-PRIM-PROD-BW-CAP
+                           (min prim-cap
                                 (+ amort
                                    (if (and (>= r-bases 5) (>= workers 54)) ; pro-data: >= 5 bases lifts empirical cap to linear base scaling
                                        (max pro-prim-cap bb)
@@ -2280,15 +2329,18 @@
                   (ledger-request-count (ledger-reservation-req rv)))))
            (define have-tot (+ (max 0 (- (count-equivalent-structures tot f) gw-proxy-disc)) same-step-fac))
            (define maxout-prim-have10?
-             (and (memq f '(barracks gateway))
-                  (>= (macro-step-input-supply-used input) (- SC2-MAX-SUPPLY 8)) ; sc2-constant: >= 192/200 cap
-                  (>= have-tot INFRA-MAXOUT-AMORT-HAVE-FLOOR)))
+             (or (and (eq? f 'barracks) terran-rax-stop-adding?)
+                 (and (memq f '(barracks gateway))
+                      (>= (macro-step-input-supply-used input) (- SC2-MAX-SUPPLY 8)) ; sc2-constant: >= 192/200 cap
+                      (>= have-tot INFRA-MAXOUT-AMORT-HAVE-FLOOR))))
+           (define f-prim-bw-cap
+             (if (eq? f 'barracks) terran-rax-income-cap INFRA-PRIM-PROD-BW-CAP))
            (define bank-amort-prim-facs
              (if (and (memq f '(barracks gateway))
                       allow-prim-float-redirect?
                       (not maxout-prim-have10?))
-                 (min (max 0 (- INFRA-PRIM-PROD-BW-CAP have-tot))
-                      (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0)))) ; physics: +1 Rax/Gate per 350M > 600M within 200-cap bandwidth
+                 (min (max 0 (- f-prim-bw-cap have-tot))
+                      (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0)))) ; physics: +1 Rax/Gate per 350M > 600M within income/200-cap bandwidth
                  0))
            (define mineral-flow-cap
              (+ (inexact->exact
@@ -2320,6 +2372,7 @@
              (cond
                [(eq? f 'barracks)
                 (cond
+                  [terran-rax-stop-adding? have-tot] ; physics: >= 3 idle Rax slots or supply >= 188 never adds Barracks
                   [enemy-cap-air-dominant-inf?
                    (max 3 (min 5 (add1 prim-backbone-floor)))] ; pro-data: keep Barracks <= 5 when enemy capital-air value share >= 0.60
                   [(and terran-mech-air-heavy?
@@ -2330,7 +2383,7 @@
                   [else
                    (if maxout-prim-have10?
                        have-tot
-                       (min INFRA-PRIM-PROD-BW-CAP
+                       (min terran-rax-income-cap
                             (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs)))])]
                [(eq? f 'gateway)
                 (if maxout-prim-have10?
@@ -2436,8 +2489,8 @@
                [else (min f-max tech-fac-floor vespene-flow-cap)]))
            (define max-prim-cap
              (if (memq f '(barracks gateway))
-                 (min INFRA-PRIM-PROD-BW-CAP (+ (* 4 r-bases) bank-amort-prim-facs 8))
-                 (+ (* 4 r-bases) bank-amort-prim-facs 8))) ; physics: continuous base+bank facility bound within 200-cap bandwidth
+                 (min f-prim-bw-cap (+ (* 4 r-bases) bank-amort-prim-facs 8))
+                 (+ (* 4 r-bases) bank-amort-prim-facs 8))) ; physics: continuous base+bank facility bound within income/200-cap bandwidth
            (define protoss-secondary-tech-throttled?
              (and protoss-midgame-below-parity?
                   (< eff-prim-tot 6) ; pro-data: require >= 6 Gateways before 2nd Robo or 2nd independent tech branch
@@ -2458,6 +2511,7 @@
                [else 1]))
            (when (and (< have-tot n-star)
                       (< pend max-pend)
+                      (not (and (eq? f 'barracks) terran-rax-stop-adding?))
                       (tech-prereqs-ready? f rdy units r-upgs))
              (define fnode (lookup-sc2-tech-node f))
              (define skip-pure-gnd-sg-hold?

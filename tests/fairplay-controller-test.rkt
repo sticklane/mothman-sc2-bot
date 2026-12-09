@@ -32,6 +32,15 @@
                   plan-zerg-queen-macro-abilities
                   zerg-queen-ability-decision-inject-pairs)
          "../lib/tactics/tactics-types.rkt"
+         (only-in "../lib/tactics/concave-positioning.rkt"
+                  plan-high-ground-vision-actions)
+         (only-in "../lib/tactics/mode-and-stealth-safety.rkt"
+                  make-mode-stealth-state
+                  ms-unit-info
+                  ms-directive-ability-id
+                  ms-directive-unit-tags
+                  mode-stealth-plan-directives
+                  plan-mode-and-stealth-safety!)
          "../lib/perception/frame-perception.rkt"
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-tech-graph.rkt"
@@ -6639,7 +6648,186 @@
     (check-equal? (hash-ref (hash-ref g51-aud 'metrics) 'fixation_lock_violations) 0
                   "W51-P1-3: 0 fixation lock violations")
     (check-true (hash-ref (hash-ref g51-aud 'gates) 'FP8_SELECTION_COHESION #t)
-                "W51-P1-3: must pass FP8_SELECTION_COHESION with 0 FP-8 violations"))))
+                "W51-P1-3: must pass FP8_SELECTION_COHESION with 0 FP-8 violations"))
+
+  (test-case "W52-P0-2: Unified bot-runtime + pro-spellcaster-micro Queen stacked inject emits 0 duplicate 251 collisions and blocks Creep Tumor energy theft"
+    (define rt-w52z (make-live-bot-runtime #:race 'Zerg))
+    (define w52z-grids
+      (hash 'width 200 'height 200
+            'pathing-ref (lambda (_x _y) 1)
+            'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 1)
+            'visibility-ref (lambda (_x _y) 2)))
+    (define w52z-mps
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 78500 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define w52z-pairs '())
+    (define nonq-inj-cnt 0)
+    (define queued-inj-cnt 0)
+    (define q-tumor-cnt 0)
+    (define dup-q-tag-cnt 0)
+    (define h1-injected? #f)
+    (define q1-en 80.0)
+    ;; Seed camera right on Main Hatchery (32.0, 32.0) so BOTH macro and pro-spellcaster-micro see Queen 78401 on-screen!
+    (define init-r
+      (step-live-bot-runtime!
+       rt-w52z
+       (hash 'frame 5976 'race 'Zerg 'enemy-race 'Terran
+             'map-grids w52z-grids 'map-width 200.0 'map-height 200.0
+             'minerals 100 'gas 50 'supply-used 36 'supply-cap 60
+             'base-x 32.0 'base-y 32.0 'natural-x 62.5 'natural-y 38.5 'enemy-x 160.0 'enemy-y 160.0
+             'mineral-patches w52z-mps
+             'ally-buildings (list (hash 'id 78301 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'buffs '(inject-larva))
+                                   (hash 'id 78303 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+             'ally-units (list (hash 'id 78401 'type 'queen 'x 34.0 'y 32.0 'hp 175 'max-hp 175 'energy 10.0)))))
+    (define init-fb (fairplay-step-result-feedback (hash-ref init-r 'fairplay-step-result)))
+    (define w52z-cam0 (cons (attention-feedback-cam-x init-fb) (attention-feedback-cam-y init-fb)))
+    ;; Simulate realistic SC2 walk delay: Hatchery stays uninjected on f=6000..6004 (Queen walking 2t),
+    ;; then turns injected at f=6008 while Queen energy drops 80 -> 55 -> 30!
+    (for ([f '(6000 6004 6008 6012 6016 6020)])
+      (when (>= f 6008) (set! h1-injected? #t))
+      (define obs-z
+        (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+              'map-grids w52z-grids 'map-width 200.0 'map-height 200.0
+              'minerals 100 'gas 50 'supply-used 36 'supply-cap 60
+              'base-x 32.0 'base-y 32.0 'natural-x 62.5 'natural-y 38.5 'enemy-x 160.0 'enemy-y 160.0
+              'mineral-patches w52z-mps
+              'ally-buildings (list (hash 'id 78301 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0
+                                          'buffs (if h1-injected? '(inject-larva) '()))
+                                    (hash 'id 78303 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+              'ally-units (list (hash 'id 78401 'type 'queen 'x 34.0 'y 32.0 'hp 175 'max-hp 175 'energy q1-en))))
+      (define r (step-live-bot-runtime! rt-w52z obs-z))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! w52z-pairs (cons (cons f fp-r) w52z-pairs))
+      (define seen-nonq-q (mutable-seteqv))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ab (fairplay-unit-cmd-ability-id c))
+        (define ts (fairplay-unit-cmd-unit-tags c))
+        (unless (fairplay-unit-cmd-queue? c)
+          (for ([t (in-list ts)])
+            (when (set-member? seen-nonq-q t)
+              (set! dup-q-tag-cnt (add1 dup-q-tag-cnt)))
+            (set-add! seen-nonq-q t)))
+        (when (and (memv ab '(1694 3691)) (memv 78401 ts))
+          (set! q-tumor-cnt (add1 q-tumor-cnt)))
+        (when (and (= ab 251) (memv 78401 ts) (= (fairplay-unit-cmd-target-unit-tag c) 78301))
+          (if (fairplay-unit-cmd-queue? c)
+              (set! queued-inj-cnt (add1 queued-inj-cnt))
+              (set! nonq-inj-cnt (add1 nonq-inj-cnt)))
+          (set! q1-en (max 0.0 (- q1-en 25.0))))))
+    (check-equal? dup-q-tag-cnt 0
+                  "W52-P0-2: 0 duplicate non-queued unit-tag commands between pro-spellcaster-micro and bot-runtime")
+    (check-equal? nonq-inj-cnt 1
+                  (format "W52-P0-2: Uninjected Hatchery during Queen walk must emit exactly 1 non-queued 251 (got ~a)" nonq-inj-cnt))
+    (check-equal? queued-inj-cnt 1
+                  (format "W52-P0-2: >=50e Queen must emit exactly 1 stacked follow-up 251 (queue?=#t, got ~a)" queued-inj-cnt))
+    (check-equal? q-tumor-cnt 0
+                  "W52-P0-2: Pinned Inject Queen must emit 0 Creep Tumors while Hatchery needs inject/stack or energy <75e")
+    (define w52z-aud
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse w52z-pairs) #:initial-cam-xy w52z-cam0)
+       6024 #:initial-cam-xy w52z-cam0 #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref w52z-aud 'metrics) 'offscreen_viewport_violations) 0
+                  "W52-P0-2: 0 FP-8 off-screen viewport violations"))
+
+  (test-case "W52-P1-4: Tactical Scans in concave-positioning, mode-and-stealth-safety & bot-runtime enforce MULE-first OC reserve while active cloaked DT/Banshee scans fire immediately"
+    ;; (a) concave-positioning `plan-high-ground-vision-actions`:
+    ;;     2 OCs <100e at f=8000 (<12:00, 300M) -> 0 non-cloak uphill scans!
+    (define hg-ocs-low
+      (list (hasheq 'id 79001 'type 'orbital-command 'x 32.0 'y 32.0 'energy 80.0 'build-progress 1.0)
+            (hasheq 'id 79002 'type 'orbital-command 'x 60.0 'y 32.0 'energy 65.0 'build-progress 1.0)))
+    (check-equal? (plan-high-ground-vision-actions
+                   'Terran '() hg-ocs-low '()
+                   #:uphill-x 90.0 #:uphill-y 90.0
+                   #:uphill-reserve-oc-tag 79001 #:loop 8000 #:avail-min 300)
+                  '()
+                  "W52-P1-4: Non-cloak uphill scan must NOT drain <100e OCs below MULE-first reserve")
+    ;;     Designated reserve OC >=100e fires scan (leaving non-reserve OC for MULEs), and respects 30s (672f) cooldown!
+    (define hg-ocs-res
+      (list (hasheq 'id 79001 'type 'orbital-command 'x 32.0 'y 32.0 'energy 105.0 'build-progress 1.0)
+            (hasheq 'id 79002 'type 'orbital-command 'x 60.0 'y 32.0 'energy 120.0 'build-progress 1.0)))
+    (define hg-res-act
+      (plan-high-ground-vision-actions
+       'Terran '() hg-ocs-res '()
+       #:uphill-x 90.0 #:uphill-y 90.0
+       #:uphill-reserve-oc-tag 79001 #:loop 8000 #:avail-min 300 #:last-tactical-scan-loop 7000))
+    (check-equal? (length hg-res-act) 1
+                  "W52-P1-4: Designated reserve OC >=100e may cast uphill scan")
+    (check-equal? (second (first hg-res-act)) 79001
+                  "W52-P1-4: Non-cloak uphill scan must use ONLY designated reserve OC 79001 (leaving OC 79002 for MULEs)")
+    (check-equal? (plan-high-ground-vision-actions
+                   'Terran '() hg-ocs-res '()
+                   #:uphill-x 90.0 #:uphill-y 90.0
+                   #:uphill-reserve-oc-tag 79001 #:loop 8400 #:avail-min 300 #:last-tactical-scan-loop 8000)
+                  '()
+                  "W52-P1-4: Non-cloak uphill scan must obey >=30s (672f) tactical scan cooldown")
+    ;;     Active cloaked DT at uphill -> fires IMMEDIATELY even on 55e OC during cooldown!
+    (define hg-dt (hasheq 'id 79099 'type 'dark-templar 'x 90.0 'y 90.0 'cloak 1 'detected? #f))
+    (define hg-ocs-55
+      (list (hasheq 'id 79001 'type 'orbital-command 'x 32.0 'y 32.0 'energy 55.0 'build-progress 1.0)))
+    (define hg-cloak-act
+      (plan-high-ground-vision-actions
+       'Terran '() hg-ocs-55 (list hg-dt)
+       #:uphill-x 90.0 #:uphill-y 90.0
+       #:uphill-reserve-oc-tag 79001 #:loop 8400 #:avail-min 300 #:last-tactical-scan-loop 8000))
+    (check-equal? (length hg-cloak-act) 1
+                  "W52-P1-4: Active cloaked DT must trigger immediate Scanner Sweep at >=50e regardless of MULE reserve/cooldown")
+
+    ;; (b) mode-and-stealth-safety `plan-mode-and-stealth-safety!`:
+    (define st-ms52 (make-mode-stealth-state))
+    (define ms-oc1 (ms-unit-info 79101 132 30.0 30.0 0.0 0.0 2.75 #f #f #f #f 60.0 1.0 0 #f #f #t #f #t #f))
+    (define ms-oc2 (ms-unit-info 79102 132 60.0 30.0 0.0 0.0 2.75 #f #f #f #f 75.0 1.0 0 #f #f #t #f #t #f))
+    (define ms-mar (ms-unit-info 79110 48  40.0 30.0 0.0 0.0 0.375 #f #f #f #f 0.0 1.0 0 #f #f #f #f #f #t))
+    ;;     Non-combat cloaked unit (e.g. non-combat structure/unit 85 with combat?=#f) respects MULE-first <100e reserve
+    (define ms-noncombat-cloak (ms-unit-info 79190 85 45.0 30.0 0.0 0.0 0.5 #f #f #t #f 0.0 1.0 0 #f #f #f #f #f #f))
+    (define ms-p-nc
+      (plan-mode-and-stealth-safety!
+       st-ms52 #:loop 8000
+       #:self-units (list ms-oc1 ms-oc2 ms-mar)
+       #:enemy-units (list ms-noncombat-cloak)
+       #:uphill-reserve-oc-tag 79101 #:avail-min 300))
+    (check-equal? (mode-stealth-plan-directives ms-p-nc) '()
+                  "W52-P1-4: mode-and-stealth-safety must block non-cloak/non-combat tactical scan on <100e OCs")
+    ;;     Active cloaked Dark Templar (76) -> IMMEDIATELY scans at 60e!
+    (define ms-dt (ms-unit-info 79191 76 42.0 30.0 0.0 0.0 0.375 #f #f #t #f 0.0 1.0 0 #f #f #f #f #f #t))
+    (define ms-p-dt
+      (plan-mode-and-stealth-safety!
+       st-ms52 #:loop 8004
+       #:self-units (list ms-oc1 ms-oc2 ms-mar)
+       #:enemy-units (list ms-dt)
+       #:uphill-reserve-oc-tag 79101 #:avail-min 300))
+    (check-equal? (map ms-directive-ability-id (mode-stealth-plan-directives ms-p-dt)) '(399)
+                  "W52-P1-4: Active cloaked DT in mode-and-stealth-safety must fire immediate Scanner Sweep (399) at >=50e")
+    (check-equal? (ms-directive-unit-tags (first (mode-stealth-plan-directives ms-p-dt))) '(79101)
+                  "W52-P1-4: Emergency DT scan prefers designated reserve OC 79101 when >=50e")
+
+    ;; (c) Closed-loop bot-runtime: 2 OCs (75e, 60e) at f=8000 (<12:00, 300M) with active cloaked DT -> fires 399 immediately!
+    (define rt-w52t (make-live-bot-runtime #:race 'Terran))
+    (define w52t-mps
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 79500 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define saw-dt-scan-rt? #f)
+    (for ([f '(7996 8000 8004 8008 8012)])
+      (define r
+        (step-live-bot-runtime!
+         rt-w52t
+         (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+               'minerals 300 'gas 100 'supply-used 60 'supply-cap 100
+               'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'mineral-patches w52t-mps
+               'ally-buildings (list (hash 'id 79301 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 55.0 'build-progress 1.0)
+                                     (hash 'id 79302 'type 'orbital-command 'x 60.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 55.0 'build-progress 1.0))
+               'ally-units (list (hash 'id 79401 'type 'marine 'x 34.0 'y 34.0 'hp 45 'max-hp 45)
+                                 (hash 'id 79402 'type 'marine 'x 34.5 'y 34.0 'hp 45 'max-hp 45)
+                                 (hash 'id 79403 'type 'marine 'x 35.0 'y 34.0 'hp 45 'max-hp 45)
+                                 (hash 'id 79404 'type 'marine 'x 35.5 'y 34.0 'hp 45 'max-hp 45))
+               'enemy-units (list (hash 'id 79901 'type 'dark-templar 'x 36.0 'y 34.0 'hp 40 'max-hp 40 'shield 80 'max-shield 80 'cloak 1 'detected? #f)))))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (= (fairplay-unit-cmd-ability-id c) 399)
+          (set! saw-dt-scan-rt? #t))))
+    (check-true saw-dt-scan-rt?
+                "W52-P1-4: Closed-loop bot-runtime must fire immediate Scanner Sweep (399) on active cloaked DT at 55e even <12:00 / 300M"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

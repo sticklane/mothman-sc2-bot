@@ -80,6 +80,8 @@
 (define LURKER-BURROW-ENGAGE-RANGE 10.0)     ; physics: upgraded Lurker spine range compatibility alias
 (define SIEGE-MODE-DWELL-MIN-FRAMES 224)     ; physics: 10.0s minimum siege/burrow/AG dwell under steady threat
 (define SIEGE-CONTACT-HOLD-DWELL-FRAMES 403) ; pro-data: 18.0s (403f) post-contact SiegeTank dwell before non-emergency unsiege
+(define SIEGE-REMEMBERED-ENEMY-TTL-FRAMES 336) ; physics: 15.0s (336f at 22.4 fps) OWM/memory enemy combat retention window
+(define SIEGE-THREAT-HOLD-RADIUS-TILES 22.0) ; physics: <=22.0t visible/remembered enemy combat radius enforcing 403f siege dwell
 (define SIEGE-REENTER-DWELL-MIN-FRAMES 36)   ; physics: 1.6s re-siege/re-burrow debounce after leapfrog step
 (define SIEGE-LEAPFROG-OOR-MIN-FRAMES 72)    ; pro-data: 72f (3.2s) out-of-range dwell before rear 25-33% unsiege
 (define APPROACH-CAST-GUARD-FRAMES 24)       ; pro-data: <= 24f (~1.07s) approach-cast order protection window
@@ -1554,6 +1556,69 @@
                                                 (list oid) 0 #f #f #f)))
               (hash-set! mode-ht0d 'offscreen-changeling-global-f frame))))))))
 
+(define (sync-remembered-enemy-combat-pts! mode-ht fp frame)
+  (define rem-ht (hash-ref! mode-ht 'remembered-enemy-combat-pts make-hash))
+  (define eg (frame-perception-enemy-all-grid fp))
+  (define ag (frame-perception-ally-all-grid fp))
+  (define ev (spatial-grid-entries eg))
+  (for ([i (in-range (spatial-grid-count eg))])
+    (define ee (vector-ref ev i))
+    (when (and (not (fp-entry-bldg? ee))
+               (fp-entry-combat? ee)
+               (let ([uh (fp-entry-unit ee)])
+                 (not (and (hash? uh)
+                           (or (eq? (hash-ref uh 'hallucination? (hash-ref uh 'is-hallucination #f)) #t)
+                               (eq? (hash-ref uh 'snapshot? #f) #t)
+                               (eqv? (hash-ref uh 'display-type 1) 2))))) ; physics: 2 = fog snapshot
+               (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed larva egg))))
+      (define ex0 (fp-entry-x ee))
+      (define ey0 (fp-entry-y ee))
+      (define bkey (cons (exact-round (fl/ ex0 2.0)) ; physics: 2.0t spatial bucket for remembered enemy combat
+                         (exact-round (fl/ ey0 2.0))))
+      (hash-set! rem-ht bkey (vector ex0 ey0 frame))))
+  (for ([bkey (in-list (hash-keys rem-ht))])
+    (define rec (hash-ref rem-ht bkey #f))
+    (when (vector? rec)
+      (define rx (vector-ref rec 0))
+      (define ry (vector-ref rec 1))
+      (define lf (vector-ref rec 2))
+      (when (or (< frame lf)
+                (> (- frame lf) SIEGE-REMEMBERED-ENEMY-TTL-FRAMES)
+                (and (pair? (fp-grid-query-radius ag rx ry 8.5)) ; physics: <=8.5t allied sight clears empty memory bucket
+                     (null? (fp-grid-query-radius eg rx ry 2.5)))) ; physics: 2.5t cleared bucket tolerance
+        (hash-remove! rem-ht bkey)))))
+
+(define (enemy-combat-within-22t-or-mem15? mode-ht fp frame ux uy
+                                           [known-enemy-pts '()]
+                                           [owm-stale-sec -1.0])
+  (or (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy SIEGE-THREAT-HOLD-RADIUS-TILES
+                            (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
+                            #:include-bldgs? #f)
+      (let ([rem-ht (hash-ref mode-ht 'remembered-enemy-combat-pts #f)])
+        (and (hash? rem-ht)
+             (for/or ([rec (in-hash-values rem-ht)])
+               (and (vector? rec)
+                    (>= frame (vector-ref rec 2))
+                    (<= (- frame (vector-ref rec 2)) SIEGE-REMEMBERED-ENEMY-TTL-FRAMES)
+                    (fl<= (dist2d ux uy (vector-ref rec 0) (vector-ref rec 1))
+                          SIEGE-THREAT-HOLD-RADIUS-TILES)))))
+      (and (fl>= owm-stale-sec 0.0)
+           (fl<= owm-stale-sec 15.0) ; physics: <=15.0s OWM enemy combat memory window
+           (pair? known-enemy-pts)
+           (for/or ([pt (in-list known-enemy-pts)])
+             (and (pair? pt) (real? (car pt)) (real? (cdr pt))
+                  (fl<= (dist2d ux uy (to-fl (car pt) -999.0) (to-fl (cdr pt) -999.0))
+                        SIEGE-THREAT-HOLD-RADIUS-TILES))))))
+
+(define (tank-siege-403f-dwell-ok? mode-ht sw-ht tid frame)
+  (define last-siege-f
+    (max (hash-ref mode-ht tid -9999)
+         (if (hash? sw-ht) (hash-ref sw-ht tid -9999) -9999)
+         (hash-ref mode-ht (cons tid 'offscreen-siege-try) -9999)))
+  (or (< last-siege-f 0)
+      (< frame last-siege-f)
+      (>= (- frame last-siege-f) SIEGE-CONTACT-HOLD-DWELL-FRAMES)))
+
 (define (pass-0d-any-real-enemy-within? fp ux uy radius)
   (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) ux uy radius))])
     (define euh (fp-entry-unit ee))
@@ -1590,6 +1655,7 @@
       (define u (if (fp-entry? ae) (fp-entry-unit ae) ae))
       (define uid (if (hash? u) (uh-tag u) 0))
       (if (and (> uid 0) (in-main? uid)) (cons u acc) acc)))
+  (sync-remembered-enemy-combat-pts! mode-ht0d fp frame)
   (when (pair? main-us)
     (define-values (vg-x vg-y vg-d)
       (for/fold ([bx (if (eq? sid 'main-army) scx #f)]
@@ -1621,13 +1687,17 @@
                         (hash-ref mode-ht0d (cons uid 'offscreen-burrow-try) -9999)))
         (define-values (ux uy) (uh-xy u cam-x cam-y))
         (define retreating-main? (and (eq? sid 'main-army) (eq? sstate 'retreat)))
-        (define enemy-combat-22?
+        (define vis-enemy-combat-22?
           (and (eq? unroot-ab 'unsiege)
-               (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 22.0 ; physics: 22.0t SiegeTank inter-wave threat envelope
+               (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy SIEGE-THREAT-HOLD-RADIUS-TILES
                                      (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
                                      #:include-bldgs? #f)))
+        (define enemy-combat-22?
+          (and (eq? unroot-ab 'unsiege)
+               (or vis-enemy-combat-22?
+                   (enemy-combat-within-22t-or-mem15? mode-ht0d fp frame ux uy known-enemy-pts))))
         (when (and (eq? unroot-ab 'unsiege)
-                   (or enemy-combat-22? (fl> (uh-weapon-cd-frames u) 0.05))) ; physics: >0.05f active cannon cd records combat contact
+                   (or vis-enemy-combat-22? (fl> (uh-weapon-cd-frames u) 0.05))) ; physics: only live visible threat / active cannon cd refreshes contact timer
           (hash-set! mode-ht0d (cons uid 'tank-last-contact-f) frame))
         (define melee-overrun?
           (and (eq? unroot-ab 'unsiege)
@@ -1639,11 +1709,19 @@
         (define recent-contact-18s?
           (and (>= last-contact-f 0) (>= frame last-contact-f)
                (< (- frame last-contact-f) SIEGE-CONTACT-HOLD-DWELL-FRAMES)))
-        (define hold-tank-sieged?
+        ;; W52-P0-3: Strict 403f (18s) minimum siege dwell before ANY non-emergency unsiege
+        ;; whenever an enemy combat unit (visible or <=15s remembered) is within <=22.0t!
+        (define tank-403-blocked?
           (and (eq? unroot-ab 'unsiege)
-               (not retreating-main?)
                (not melee-overrun?)
-               (or enemy-combat-22? recent-contact-18s?)))
+               enemy-combat-22?
+               (not (tank-siege-403f-dwell-ok? mode-ht0d sw-ht0d uid frame))))
+        (define hold-tank-sieged?
+          (or tank-403-blocked?
+              (and (eq? unroot-ab 'unsiege)
+                   (not retreating-main?)
+                   (not melee-overrun?)
+                   (or enemy-combat-22? recent-contact-18s?))))
         (when (and unroot-ab
                    (not (hash-has-key? acted-tags uid))
                    (not hold-tank-sieged?)
@@ -1659,28 +1737,35 @@
       (define total-main-tanks
         (for/fold ([c 0]) ([u (in-list main-us)])
           (if (memq (uh-sym u) '(siege-tank siege-tank-sieged)) (+ c 1) c)))
+      (define sieged-main-tanks
+        (for/fold ([c 0]) ([u (in-list main-us)])
+          (if (eq? (uh-sym u) 'siege-tank-sieged) (+ c 1) c)))
+      (define offscreen-cover-slots-50
+        (if (>= total-main-tanks 2)
+            (max 0 (- sieged-main-tanks (exact-ceiling (* 0.50 (exact->inexact total-main-tanks))))) ; governor-param: keep >=50% Tanks sieged covering line
+            1))
       (define any-enemy-combat-22-main?
-        (or (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) scx scy 26.0 ; physics: 26.0t active Tank-line engagement envelope
-                                  (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
-                                  #:include-bldgs? #f)
+        (or (enemy-combat-within-22t-or-mem15? mode-ht0d fp frame scx scy known-enemy-pts)
             (for/or ([u (in-list main-us)] #:when (eq? (uh-sym u) 'siege-tank-sieged))
               (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 26.0 ; physics: 26.0t around sieged Tanks themselves
-                                      (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
-                                      #:include-bldgs? #f)))))
+                (enemy-combat-within-22t-or-mem15? mode-ht0d fp frame ux uy known-enemy-pts)))))
       (for ([ab (in-list '(unsiege morph-liberator-aa lurker-unburrow widow-mine-unburrow))]
             #:when (and (> (rem-off-fn) 0) (pair? (hash-ref by-ab ab '()))))
         (define raw-tags (reverse (hash-ref by-ab ab '())))
-        ;; Preserve <=50% covering fire whenever unsieging a >=4-Tank line offscreen (even if enemy Tank briefly fogs)
+        ;; W52-P0-3: Block non-emergency offscreen Tank unsiege when <50% of Tanks are covering the line!
         (define tags
-          (if (and (eq? ab 'unsiege)
-                   (>= total-main-tanks 4)
-                   (> (length raw-tags) (quotient total-main-tanks 2)))
-              (take raw-tags (max 1 (quotient total-main-tanks 2)))
-              raw-tags))
-        (when (emit-batch!
-               (tactical-command-batch 'main-army 'control-group #f
-                                       'batch-ability-no-target ab tags 0 #f #f #f))
+          (cond
+            [(and (eq? ab 'unsiege)
+                  (>= total-main-tanks 2)
+                  (or any-enemy-combat-22-main? (not (and (eq? sid 'main-army) (eq? sstate 'retreat)))))
+             (if (<= offscreen-cover-slots-50 0)
+                 '()
+                 (take raw-tags (min offscreen-cover-slots-50 (length raw-tags))))]
+            [else raw-tags]))
+        (when (and (pair? tags)
+                   (emit-batch!
+                    (tactical-command-batch 'main-army 'control-group #f
+                                            'batch-ability-no-target ab tags 0 #f #f #f)))
           (for ([uid (in-list tags)] #:when (hash-has-key? acted-tags uid))
             (hash-set! mode-ht0d (cons uid 'offscreen-unroot-try) frame)))))))
 
@@ -3499,6 +3584,21 @@
            (for ([tid (in-list siege-up-tags)])
              (hash-set! mode-last-ht (cons tid 'tank-last-contact-f) frame))))
        (when (> rem-batches 0)
+         (sync-remembered-enemy-combat-pts! mode-last-ht fp frame)
+         (define (tank-non-emerg-unsiege-ok? tid ux uy)
+           ;; W52-P0-3: Strict 403f (18s) minimum siege dwell before ANY non-emergency unsiege
+           ;; whenever any enemy combat unit (visible OR OWM-remembered within 15s) is <=22.0t!
+           (or (not (enemy-combat-within-22t-or-mem15? mode-last-ht fp frame ux uy
+                                                       known-enemy-pts owm-enemy-staleness-sec))
+               (tank-siege-403f-dwell-ok? mode-last-ht #f tid frame)))
+         (define total-sq-tanks (length all-squad-tanks))
+         (define sieged-sq-tanks
+           (for/fold ([c 0]) ([tu (in-list all-squad-tanks)])
+             (if (eq? (uh-sym tu) 'siege-tank-sieged) (+ c 1) c)))
+         (define cover-slots-50
+           (if (>= total-sq-tanks 2)
+               (max 0 (- sieged-sq-tanks (exact-ceiling (* 0.50 (exact->inexact total-sq-tanks))))) ; governor-param: >=50% Tanks must stay sieged covering line
+               1))
          (define sieged-tanks
            (for/list ([u (in-list onscreen-units)]
                       #:when (and (not (hash-has-key? support-set (uh-tag u)))
@@ -3509,7 +3609,7 @@
            (define tid (uh-tag u))
            (define-values (ux uy) (uh-xy u cam-x cam-y))
            (when (or (fl> (uh-weapon-cd-frames u) 0.05) ; physics: >0.05f active cannon cd records combat contact
-                     (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 22.0 ; physics: 22.0t SiegeTank threat horizon
+                     (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy SIEGE-THREAT-HOLD-RADIUS-TILES
                                            (lambda (ee _d2) (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
                                            #:include-bldgs? #f))
              (hash-set! mode-last-ht (cons tid 'tank-last-contact-f) frame)))
@@ -3539,18 +3639,19 @@
                                                                 (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
                                                               #:include-bldgs? #f))
                                       (or melee-ov?
-                                          (and (mode-dwell-ready? tid)
-                                               (or (eq? sstate 'retreat) (not recent-c18?))
-                                               (fl> (nearest-tank-hold-dist-to ux uy) far-unsiege-thresh))
-                                          (and (not (tank-holding-siege-line? u))
-                                               (>= (- frame (hash-ref mode-last-ht tid -9999)) 160) ; pro-data: 160f blind uphill siege timeout
-                                               (>= (tank-blind-nofire-frames u) 160)
-                                               (fl> (nearest-live-or-spotted-ground-enemy-dist-to ux uy)
-                                                    (if multi-tank-line? 18.0 SIEGE-PRE-SIEGE-LINE-RANGE)) ; physics: live visible 13..18t Tank duel uses fractional leapfrog cap
-                                               (fl<= (nearest-ground-enemy-dist-to ux uy)
-                                                     (if multi-tank-line? 14.5 18.0)))))))) ; physics: <=14.5t blind fog-snapshot cliff lock
+                                          (and (tank-non-emerg-unsiege-ok? tid ux uy)
+                                               (or (and (mode-dwell-ready? tid)
+                                                        (or (eq? sstate 'retreat) (not recent-c18?))
+                                                        (fl> (nearest-tank-hold-dist-to ux uy) far-unsiege-thresh))
+                                                   (and (not (tank-holding-siege-line? u))
+                                                        (>= (- frame (hash-ref mode-last-ht tid -9999)) 160) ; pro-data: 160f blind uphill siege timeout
+                                                        (>= (tank-blind-nofire-frames u) 160)
+                                                        (fl> (nearest-live-or-spotted-ground-enemy-dist-to ux uy)
+                                                             (if multi-tank-line? 18.0 SIEGE-PRE-SIEGE-LINE-RANGE)) ; physics: live visible 13..18t Tank duel uses fractional leapfrog cap
+                                                        (fl<= (nearest-ground-enemy-dist-to ux uy)
+                                                              (if multi-tank-line? 14.5 18.0)))))))))) ; physics: <=14.5t blind fog-snapshot cliff lock
              (uh-tag u)))
-         ;; W43-P0-2: Close 14.5..26.5t SiegeTankSieged commit dead-zone (>=160f no-fire, 0 targets <=13.2t).
+         ;; W43-P0-2 & W52-P0-3: Close 14.5..26.5t SiegeTankSieged commit dead-zone (>=160f clear, >=403f if enemy <=22t).
          (define commit-oor-160-tanks
            (if (not main-commit-push?)
                '()
@@ -3562,7 +3663,8 @@
                                         (>= (- frame (hash-ref mode-last-ht tid -9999)) 160) ; pro-data: >=160f no-fire dwell
                                         (>= (max (tank-blind-nofire-frames u) (tank-oor-frames u)) 160)
                                         (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                                          (fl> (nearest-live-or-spotted-ground-enemy-dist-to ux uy) 13.2))))) ; physics: >13.2t weapon range
+                                          (and (tank-non-emerg-unsiege-ok? tid ux uy)
+                                               (fl> (nearest-live-or-spotted-ground-enemy-dist-to ux uy) 13.2)))))) ; physics: >13.2t weapon range
                  u)))
          (define enemy-threat-in-24t?
            (and (pair? commit-oor-160-tanks)
@@ -3570,38 +3672,40 @@
                   (define lcf (hash-ref mode-last-ht (cons (uh-tag u) 'tank-last-contact-f) -9999))
                   (or (and (>= lcf 0) (>= frame lcf) (<= (- frame lcf) 448)) ; pro-data: 448f (20s) recent fog-contact overwatch retention
                       (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
-                        (fp-grid-ormap-within
-                         (frame-perception-enemy-all-grid fp) ux uy 28.0 ; physics: 28.0t enemy siege/threat overwatch horizon (covers full 26.5t leapfrog envelope)
-                         (lambda (ee _d2)
-                           (or (memq (fp-entry-sym ee)
-                                     '(siege-tank siege-tank-sieged planetary-fortress bunker photon-cannon
-                                       spine-crawler lurker lurker-mp lurker-burrowed lurker-mp-burrowed
-                                       colossus immortal thor thor-ap liberator-ag disruptor))
-                               (and (not (fp-entry-air? ee)) (fp-entry-combat? ee))))
-                         #:include-bldgs? #t))))))
+                        (or (enemy-combat-within-22t-or-mem15? mode-last-ht fp frame ux uy
+                                                               known-enemy-pts owm-enemy-staleness-sec)
+                            (fp-grid-ormap-within
+                             (frame-perception-enemy-all-grid fp) ux uy 28.0 ; physics: 28.0t enemy siege/threat overwatch horizon (covers full 26.5t leapfrog envelope)
+                             (lambda (ee _d2)
+                               (or (memq (fp-entry-sym ee)
+                                         '(siege-tank siege-tank-sieged planetary-fortress bunker photon-cannon
+                                           spine-crawler lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                           colossus immortal thor thor-ap liberator-ag disruptor))
+                                   (and (not (fp-entry-air? ee)) (fp-entry-combat? ee))))
+                             #:include-bldgs? #t)))))))
          (define commit-deadzone-unsiege
            (cond
              [(null? commit-oor-160-tanks) '()]
-             [(or (not enemy-threat-in-24t?) (<= (length all-squad-tanks) 1))
+             [(or (not enemy-threat-in-24t?) (<= total-sq-tanks 1))
               (map uh-tag commit-oor-160-tanks)]
+             [(<= cover-slots-50 0) '()] ; W52-P0-3: block leapfrog unsiege oscillation when <50% of Tanks cover the line!
              [(< (- frame (hash-ref mode-last-ht 'commit-oor-leapfrog-last-f -9999)) 96) '()] ; pro-data: 96f leapfrog wave cadence
              [else
-              (define total-t (length all-squad-tanks))
               (define mobile-t (for/fold ([c 0]) ([tu (in-list all-squad-tanks)])
                                  (if (eq? (uh-sym tu) 'siege-tank) (+ c 1) c)))
-              (define max-mob (max 1 (min (quotient total-t 2) (exact-ceiling (* 0.33 total-t))))) ; governor-param: <=33..50% fractional Tank leapfrog cap
-              (define slots (max 0 (- max-mob mobile-t)))
+              (define max-mob (max 1 (min (quotient total-sq-tanks 2) (exact-ceiling (* 0.33 total-sq-tanks))))) ; governor-param: <=33..50% fractional Tank leapfrog cap
+              (define slots (min cover-slots-50 (max 0 (- max-mob mobile-t))))
               (define rear-sorted
                 (sort commit-oor-160-tanks >
                       #:key (lambda (tu) (let-values ([(ux uy) (uh-xy tu cam-x cam-y)]) (dist2d ux uy lfx lfy)))))
               (map uh-tag (take rear-sorted (min slots (length rear-sorted))))]))
          (define max-far-unsiege-cap
-           (max 1 (min (quotient (length all-squad-tanks) 2)
-                       (exact-ceiling (* 0.33 (length all-squad-tanks)))))) ; governor-param: <=33..50% fractional Tank unsiege preserves covering fire
+           (max 1 (min (quotient total-sq-tanks 2)
+                       (exact-ceiling (* 0.33 total-sq-tanks))))) ; governor-param: <=33..50% fractional Tank unsiege preserves covering fire
          (define raw-far-idle-unsiege (append base-far-idle-unsiege commit-deadzone-unsiege))
          (define far-idle-unsiege
            (if (and (or enemy-threat-in-24t? (pair? base-far-idle-unsiege))
-                    (>= (length all-squad-tanks) 4)
+                    (>= total-sq-tanks 4)
                     (> (length raw-far-idle-unsiege) max-far-unsiege-cap))
                (take raw-far-idle-unsiege max-far-unsiege-cap)
                raw-far-idle-unsiege))
@@ -3623,14 +3727,23 @@
                 (hash-remove! mode-last-ht (cons tid 'tank-oor-since))
                 (hash-remove! mode-last-ht (cons tid 'tank-blind-nofire-since))))]
            [else
-            (define unsiege-tags
+            (define raw-unsiege-tags
               (for/list ([(tid act) (in-hash tank-lf-plan)]
                          #:when (let ([tu (fp-ally-unit-by-tag fp tid)])
                                   (and (eq? act 'unsiege)
                                        (hash-has-key? seen-onscreen tid)
                                        (not (hash-has-key? acted-tags tid))
-                                       (or (not tu) (not (tank-holding-siege-line? tu))))))
+                                       (or (not tu)
+                                           (and (not (tank-holding-siege-line? tu))
+                                                (let-values ([(ux uy) (uh-xy tu cam-x cam-y)])
+                                                  (tank-non-emerg-unsiege-ok? tid ux uy)))))))
                 tid))
+            ;; W52-P0-3: Block leapfrog unsiege oscillation when <50% of our Tanks are covering the line!
+            (define unsiege-tags
+              (cond
+                [(not multi-tank-line?) raw-unsiege-tags]
+                [(<= cover-slots-50 0) '()]
+                [else (take raw-unsiege-tags (min cover-slots-50 (length raw-unsiege-tags)))]))
             (when (and (> rem-batches 0) (pair? unsiege-tags))
               (when (emit-batch!
                      (tactical-command-batch sid (if (= (length unsiege-tags) 1) 'single-caster 'viewport-box) #t

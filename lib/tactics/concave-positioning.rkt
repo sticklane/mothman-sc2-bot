@@ -1896,7 +1896,12 @@
                                          #:home-x [home-x 32.5]
                                          #:home-y [home-y 32.5]
                                          #:map-width [map-w 200.0]
-                                         #:map-height [map-h 200.0])
+                                         #:map-height [map-h 200.0]
+                                         #:uphill-reserve-oc-tag [uphill-reserve-oc-tag #f]
+                                         #:loop [cur-loop #f]
+                                         #:avail-min [avail-min 0]
+                                         #:last-tactical-scan-loop [last-tactical-scan-loop -9999]
+                                         #:active-cloak-threat? [active-cloak-threat? #f])
   (define ux (fl->safe uphill-x 64.0))
   (define uy (fl->safe uphill-y 64.0))
   (define hx (fl->safe home-x 32.5))
@@ -1950,13 +1955,66 @@
             (list (list 'cast-spell (rec-id ready-sentry) 'hallucination-oracle))
             '())]
        [(Terran terran)
+        ;; W52-P1-4: Enforce MULE-first OC budget on non-cloak uphill tactical Scans
+        ;; while keeping active cloaked/burrowed threats immediate at >= 50.0e.
+        (define active-cloak-near?
+          (or (and active-cloak-threat? #t)
+              (for/or ([e (in-list (if (list? enemy-units) enemy-units '()))])
+                (and (hash? e)
+                     (rec-xy? e)
+                     (not (rec-snapshot? e))
+                     (not (memq (rec-canon-sym e) '(creep-tumor creep-tumor-burrowed creep-tumor-queen larva)))
+                     (or (eqv? (hash-ref e 'cloak 0) 1)
+                         (eq? (hash-ref e 'cloaked? #f) #t)
+                         (eq? (hash-ref e 'burrowed #f) #t)
+                         (eq? (hash-ref e 'burrowed? #f) #t)
+                         (eq? (hash-ref e 'is-burrowed #f) #t))
+                     (not (eq? (hash-ref e 'detected? #f) #t))
+                     (fl<= (dist2d-fl ux uy (rec-x e 0.0) (rec-y e 0.0)) 14.0))))) ; physics: <=14.0t uphill cloaked threat radius
+        (define ready-ocs
+          (sort
+           (for/fold ([acc '()]) ([b (in-list (if (list? ally-buildings) ally-buildings '()))])
+             (if (and (hash? b)
+                      (> (rec-id b) 0)
+                      (eq? (rec-canon-sym b) 'orbital-command)
+                      (fl>= (fl->safe (hash-ref b 'build-progress (hash-ref b 'progress 1.0)) 1.0) 0.999) ; physics: completed OC
+                      (fl>= (rec-energy b) 50.0)) ; sc2-constant: 50.0e Scanner Sweep cost
+                 (cons b acc)
+                 acc))
+           fl> #:key rec-energy))
+        (define non-cloak-cd-ok?
+          (or (not (exact-integer? cur-loop))
+              (not (exact-integer? last-tactical-scan-loop))
+              (< cur-loop last-tactical-scan-loop)
+              (>= (- cur-loop last-tactical-scan-loop) 672))) ; pro-data: >=30.0s (672f) non-cloak uphill tactical scan cooldown
         (define ready-oc
-          (for/or ([b (in-list (if (list? ally-buildings) ally-buildings '()))])
-            (and (hash? b)
-                 (> (rec-id b) 0)
-                 (eq? (rec-canon-sym b) 'orbital-command)
-                 (fl>= (rec-energy b) 50.0)
-                 b)))
+          (cond
+            [(null? ready-ocs) #f]
+            [active-cloak-near?
+             ;; Immediate emergency scan against active cloaked/burrowed threat; prefer reserve OC if >= 50e
+             (or (and (exact-integer? uphill-reserve-oc-tag)
+                      (findf (lambda (b) (= (rec-id b) uphill-reserve-oc-tag)) ready-ocs))
+                 (car ready-ocs))]
+            [(not non-cloak-cd-ok?) #f]
+            [else
+             ;; Non-cloak uphill tactical scan: require EITHER (a) designated reserve OC >= 100e,
+             ;; OR (b) >= 3 ready OCs + (>= 12:00 / >= 1500M / >= 150e overflow) while preserving >= 50e!
+             (define oc-cnt (length ready-ocs))
+             (define late-or-rich?
+               (or (and (exact-integer? cur-loop) (>= cur-loop 16128)) ; pro-data: >=12:00 (16128f) late-game scan unlock
+                   (and (real? avail-min) (>= avail-min 1500)))) ; physics: >=1500M surplus mineral bank unlock
+             (or (and (exact-integer? uphill-reserve-oc-tag)
+                      (findf (lambda (b)
+                               (and (= (rec-id b) uphill-reserve-oc-tag)
+                                    (fl>= (rec-energy b) 100.0))) ; sc2-constant: 100.0e reserve OC preserves 50e emergency scan
+                             ready-ocs))
+                 (and (>= oc-cnt 3) ; physics: >=3 active OCs before non-reserve tactical uphill scans
+                      (findf (lambda (b)
+                               (define en (rec-energy b))
+                               (and (fl>= en 100.0) ; sc2-constant: >=100.0e leaves 50e reserve after scan
+                                    (or late-or-rich?
+                                        (fl>= en 150.0)))) ; physics: >=150.0e OC overflow unlocks tactical scan
+                             ready-ocs)))]))
         (if ready-oc
             (list (list 'cast-spell (rec-id ready-oc) 'scanner-sweep ux uy))
             '())]
