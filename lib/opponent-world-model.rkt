@@ -353,6 +353,7 @@
   (hash-set! ht 'ghost-nat-cancelled-1base? #f)
   (hash-set! ht 'ghost-decayed-pad-labels '())
   (hash-set! ht 'decayed-ghost-th-pts '())
+  (hash-set! ht 'base-worker-obs '())
   ht)
 
 (define owm-l86-ring-state-table (make-weak-hasheq))
@@ -564,9 +565,14 @@
 ;; 2. Domain Constants: Summons, Speeds, Build Times, DAG Prereqs & Happy Path
 ;; -----------------------------------------------------------------------------
 
-(define OWM-NEG-SCOUT-NAT-MIN-FRAME   6048) ; pro-data: >= 4:30 (6048f) empty Natural anchors 1-base belief
-(define OWM-NEG-SCOUT-THIRD-MIN-FRAME 9408) ; pro-data: >= 7:00 (9408f) empty 3rd anchors <= 2-base belief
-(define OWM-NEG-SCOUT-FRESH-FRAMES    2016) ; physics: 90.0s (2016f at 22.4 fps) negative-scout pad-clear freshness
+(define OWM-NEG-SCOUT-NAT-MIN-FRAME        6048) ; pro-data: >= 4:30 (6048f) empty Natural anchors 1-base belief
+(define OWM-NEG-SCOUT-THIRD-MIN-FRAME      9408) ; pro-data: >= 7:00 (9408f) empty 3rd anchors <= 2-base belief
+(define OWM-NEG-SCOUT-FRESH-FRAMES         2016) ; physics: 90.0s (2016f at 22.4 fps) negative-scout pad-clear freshness
+(define OWM-BASE-WORKER-SCOUT-FRESH-FRAMES 1344) ; physics: 60.0s (1344f at 22.4 fps) direct mineral-line worker sighting freshness
+(define OWM-BASE-WORKER-SCOUT-MIN-FRAME    4032) ; pro-data: >= 3:00 (4032f) post-opening empty-mineral-line check horizon
+(define OWM-RECENT-WIPE-WK-WINDOW-FRAMES   4032) ; physics: 180.0s (4032f at 22.4 fps) rolling heavy worker-kill wipe window
+(define OWM-HEAVY-WIPE-WK-MIN              25)   ; pro-data: >= 25 enemy workers killed in 180s confirms economy wipe
+(define OWM-CUM-WIPE-WK-MIN                40)   ; pro-data: >= 40 cumulative enemy workers killed with 0 visible confirms wipe
 
 (define FREE-SUMMON-SET
   (hasheq 'locust #t 'locust-mp #t 'locustmp #t 'locust-flying #t 'locust-mp-flying #t
@@ -3044,6 +3050,64 @@
              dedup
              (cons pt dedup))))))
   (hash-set! ring-st 'confirmed-enemy-base-pts confirmed-enemy-base-pts)
+  ;; W57-P1-5A: Track directly-observed worker counts on mature scouted enemy TownHalls
+  ;; (refreshed within <= 60s) so wiped empty mineral lines cannot lock OWM at phantom saturation.
+  (define vis-enemy-worker-pts
+    (for/list ([u (in-list enemy-units)]
+               #:when (and (hash? u)
+                           (not (equal? (hash-ref u 'display-type 1) 2)) ; physics: live visible unit (not fog snapshot)
+                           (not (or (hash-ref u 'is-hallucination #f) (hash-ref u 'hallucination #f)))
+                           (hash-has-key? WORKER-SYM-SET (sc2-canonical-unit-sym (unit-type-sym u)))
+                           (real? (hash-ref u 'x #f))
+                           (real? (hash-ref u 'y #f))))
+      (cons (exact->inexact (hash-ref u 'x)) (exact->inexact (hash-ref u 'y)))))
+  (define vis-workers-now (length vis-enemy-worker-pts))
+  (define prev-base-w-obs (hash-ref ring-st 'base-worker-obs '()))
+  (define updated-base-w-obs
+    (let ([kept-obs
+           (filter
+            (lambda (rec)
+              (and (vector? rec)
+                   (>= (- frame (vector-ref rec 2)) 0)
+                   (<= (- frame (vector-ref rec 2)) OWM-BASE-WORKER-SCOUT-FRESH-FRAMES)
+                   (for/or ([bpt (in-list confirmed-enemy-base-pts)])
+                     (<= (dist2 (vector-ref rec 0) (vector-ref rec 1) (car bpt) (cdr bpt)) 196.0)))) ; physics: 14.0t^2 surviving base match
+            prev-base-w-obs)])
+      (for/fold ([acc kept-obs]) ([bpt (in-list confirmed-enemy-base-pts)])
+        (define bx (car bpt))
+        (define by (cdr bpt))
+        (define m-th
+          (for/first ([th (in-list th-bldgs)]
+                      #:when (<= (dist2 (tracked-enemy-bldg-x th) (tracked-enemy-bldg-y th) bx by) 196.0))
+            th))
+        (define mature-base?
+          (or (not m-th)
+              (and (>= (tracked-enemy-bldg-build-progress m-th) 0.99)
+                   (>= (- frame (tracked-enemy-bldg-ready-frame m-th)) 672)))) ; physics: >= 30s post-completion mature base
+        (if (and (>= frame OWM-BASE-WORKER-SCOUT-MIN-FRAME)
+                 mature-base?
+                 (ally-or-scan-sees-point? bx by 144.0)) ; physics: 12.0t direct sight/scan over mineral line
+            (let ([local-w
+                   (for/sum ([wpt (in-list vis-enemy-worker-pts)]
+                             #:when (<= (dist2 (car wpt) (cdr wpt) bx by) 256.0)) ; physics: 16.0t mineral-line radius
+                     1)])
+              (when (= local-w 0)
+                (for ([kv (in-list (hash->list known-units))]
+                      #:when (and (hash-has-key? WORKER-SYM-SET (tracked-enemy-unit-type (cdr kv)))
+                                  (< (tracked-enemy-unit-last-seen-frame (cdr kv)) frame)
+                                  (<= (dist2 (tracked-enemy-unit-x (cdr kv))
+                                             (tracked-enemy-unit-y (cdr kv))
+                                             bx by)
+                                      196.0))) ; physics: 14.0t^2 direct-vision ghost worker eviction
+                  (hash-remove! known-units (car kv))
+                  (hash-remove! raw-unit-types (car kv))
+                  (hash-remove! kinematic-anchors (car kv))))
+              (cons (vector bx by frame local-w)
+                    (filter (lambda (rec)
+                              (> (dist2 (vector-ref rec 0) (vector-ref rec 1) bx by) 196.0))
+                            acc)))
+            acc))))
+  (hash-set! ring-st 'base-worker-obs updated-base-w-obs)
   (define any-outer-th-completed?
     (for/or ([cpt (in-list ever-completed-th-pts)])
       (> (dist2 (car cpt) (cdr cpt) enemy-x enemy-y) 196.0))) ; physics: > 14.0t^2 outer TownHall observed complete
@@ -4708,23 +4772,116 @@
          (max seen-workers-pre
               (+ (* 16 final-estimated-enemy-bases) ; physics: 16 optimal mineral harvesters per confirmed base
                  (* 3 (min (* 2 final-estimated-enemy-bases) final-estimated-enemy-gases)))))) ; physics: 3 harvesters per geyser
+  ;; W57-P1-5A: Post-wipe phantom-economy clamp (`#5185190`).
+  ;; Smoothly decays `final-est-workers`, `final-est-min-rate`, and `final-est-gas-rate` down
+  ;; toward `(visible_enemy_workers + plausible_unscouted_base_workers)` whenever >= 1 mature
+  ;; enemy TownHall was directly observed with 0 workers within <= 60s OR >= 25 enemy workers
+  ;; were killed in the last 180s with <= 2 unscouted bases and 0 visible workers.
+  (define recent-180s-workers-killed
+    (for/sum ([ev (in-list cur-kill-events)]
+              #:when (and (pair? ev)
+                          (exact-integer? (car ev))
+                          (exact-integer? (cdr ev))
+                          (<= (- frame (car ev)) OWM-RECENT-WIPE-WK-WINDOW-FRAMES)))
+      (cdr ev)))
+  (define-values (scouted-zero-w-bases scouted-pos-w-bases scouted-pos-w-sum scouted-zero-max-age-f)
+    (for/fold ([z-cnt 0] [p-cnt 0] [p-sum 0] [z-age 0])
+              ([bpt (in-list confirmed-enemy-base-pts)])
+      (define obs-rec
+        (for/first ([rec (in-list updated-base-w-obs)]
+                    #:when (<= (dist2 (vector-ref rec 0) (vector-ref rec 1) (car bpt) (cdr bpt)) 196.0))
+          rec))
+      (cond
+        [(not obs-rec) (values z-cnt p-cnt p-sum z-age)]
+        [(= (vector-ref obs-rec 3) 0)
+         (values (add1 z-cnt) p-cnt p-sum (max z-age (max 0 (- frame (vector-ref obs-rec 2)))))]
+        [else
+         (values z-cnt (add1 p-cnt) (+ p-sum (vector-ref obs-rec 3)) z-age)])))
+  (define heavy-180s-wk-wipe? (>= recent-180s-workers-killed OWM-HEAVY-WIPE-WK-MIN))
+  (define cum-massive-wk-wipe? (and (>= eff-workers-killed OWM-CUM-WIPE-WK-MIN) (= vis-workers-now 0)))
+  (define wipe-confirmed? (or heavy-180s-wk-wipe? cum-massive-wk-wipe?))
+  (define conf-base-cnt-w (max 1 (length confirmed-enemy-base-pts)))
+  (define total-bel-bases-w
+    (if (and wipe-confirmed? (>= scouted-zero-w-bases 1))
+        conf-base-cnt-w ; physics: confirmed-wipe sweep anchors against surviving confirmed bases, not phantom happy-bases
+        (max 1 final-estimated-enemy-bases)))
+  (define unscouted-worker-bases
+    (max 0 (- total-bel-bases-w scouted-zero-w-bases scouted-pos-w-bases)))
+  (define post-wipe-worker-ceiling
+    (cond
+      [(>= scouted-zero-w-bases 1)
+       (let* ([obs-live-w (max vis-workers-now scouted-pos-w-sum)]
+              [empty-rebuild-trickle
+               (if wipe-confirmed?
+                   0
+                   (let ([age-sec (/ (exact->inexact scouted-zero-max-age-f) 22.4)]) ; physics: 22.4 fps
+                     (* scouted-zero-w-bases
+                        (inexact->exact (floor (max 0.0 (min 2.0 (/ (- age-sec 20.0) 15.0))))))))] ; physics: gradual rebuild after 20s fog when un-wiped
+              [per-unscouted-w
+               (cond
+                 [(= unscouted-worker-bases 0) 0]
+                 [wipe-confirmed?
+                  (let ([unsc-frac (/ (exact->inexact unscouted-worker-bases)
+                                      (exact->inexact total-bel-bases-w))])
+                    (min 8 (max 2 (exact-round (* 12.0 unsc-frac)))))] ; governor-param: decayed unscouted-base worker cap after confirmed wipe
+                 [else 20])] ; physics: 16 mineral + ~4 gas workers per remaining unscouted base
+              [plausible-unscouted (* unscouted-worker-bases per-unscouted-w)])
+         (+ obs-live-w empty-rebuild-trickle plausible-unscouted))]
+      [(and heavy-180s-wk-wipe?
+            (= vis-workers-now 0)
+            (<= unscouted-worker-bases 2)
+            (>= frame 6720)) ; pro-data: >= 5:00 mid/late heavy worker wipe with <= 2 unscouted bases
+       (let ([per-unscouted-w (max 4 (- 16 (min 12 (quotient recent-180s-workers-killed 3))))]) ; physics: decays 16 -> 4 workers/base with kill volume
+         (* unscouted-worker-bases per-unscouted-w))]
+      [else #f]))
+  (define eff-worker-ceiling
+    (cond
+      [(and neg-scout-worker-ceiling post-wipe-worker-ceiling)
+       (min neg-scout-worker-ceiling post-wipe-worker-ceiling)]
+      [post-wipe-worker-ceiling post-wipe-worker-ceiling]
+      [else neg-scout-worker-ceiling]))
+  (define final-owm-net-pred
+    (if (and post-wipe-worker-ceiling (owm-state-prediction? owm-net-pred))
+        (owm-state-prediction
+         (min (owm-state-prediction-workers owm-net-pred)
+              (exact->inexact post-wipe-worker-ceiling))
+         (owm-state-prediction-bases owm-net-pred)
+         (owm-state-prediction-gases owm-net-pred)
+         (owm-state-prediction-army-val-p50 owm-net-pred)
+         (owm-state-prediction-army-val-p80 owm-net-pred)
+         (owm-state-prediction-army-val-unweighted-p50 owm-net-pred)
+         (owm-state-prediction-upgrades owm-net-pred)
+         (owm-state-prediction-clade-shares owm-net-pred))
+        owm-net-pred))
   (define final-est-workers
-    (if neg-scout-worker-ceiling
-        (let* ([capped-w (min est-workers neg-scout-worker-ceiling)]
-               [blended-w
-                (if (and (> net-blend 0.0) (owm-state-prediction? owm-net-pred))
-                    (let ([nw (min (exact->inexact neg-scout-worker-ceiling)
-                                   (owm-state-prediction-workers owm-net-pred))])
-                      (exact-round (+ (* (- 1.0 (* 0.50 net-blend)) (exact->inexact capped-w)) ; governor-param: smooth post-neural worker anchor blend
-                                      (* (* 0.50 net-blend) nw))))
-                    capped-w)])
-          (max seen-workers-pre (min capped-w blended-w)))
-        est-workers))
+    (cond
+      [(and post-wipe-worker-ceiling (< post-wipe-worker-ceiling est-workers))
+       (max vis-workers-now (min est-workers eff-worker-ceiling))]
+      [neg-scout-worker-ceiling
+       (let* ([capped-w (min est-workers neg-scout-worker-ceiling)]
+              [blended-w
+               (if (and (> net-blend 0.0) (owm-state-prediction? final-owm-net-pred))
+                   (let ([nw (min (exact->inexact neg-scout-worker-ceiling)
+                                  (owm-state-prediction-workers final-owm-net-pred))])
+                     (exact-round (+ (* (- 1.0 (* 0.50 net-blend)) (exact->inexact capped-w)) ; governor-param: smooth post-neural worker anchor blend
+                                     (* (* 0.50 net-blend) nw))))
+                   capped-w)])
+         (max seen-workers-pre (min capped-w blended-w)))]
+      [else est-workers]))
+  (define worker-rate-scale
+    (if (and (or neg-scout-base-cap post-wipe-worker-ceiling)
+             (> est-workers 0)
+             (< final-est-workers est-workers))
+        (/ (exact->inexact final-est-workers) (exact->inexact est-workers))
+        1.0))
   (define final-est-min-rate
-    (if (and neg-scout-base-cap (> est-workers 0) (< final-est-workers est-workers))
-        (exact-round (* (exact->inexact est-min-rate)
-                        (/ (exact->inexact final-est-workers) (exact->inexact est-workers)))) ; physics: mineral-rate scales linearly with anchored workers
+    (if (< worker-rate-scale 1.0)
+        (exact-round (* (exact->inexact est-min-rate) worker-rate-scale)) ; physics: mineral-rate scales linearly with anchored living workers
         est-min-rate))
+  (define final-est-gas-rate
+    (if (and post-wipe-worker-ceiling (< worker-rate-scale 1.0))
+        (exact-round (* (exact->inexact est-gas-rate) worker-rate-scale)) ; physics: gas-rate scales down with post-wipe living workers
+        est-gas-rate))
   (hash-set! ring-st 'estimated-enemy-bases final-estimated-enemy-bases)
   (hash-set! ring-st 'estimated-enemy-gases final-estimated-enemy-gases)
   (define fresh-wipe-deduct-val
@@ -5193,7 +5350,7 @@
   (hash-set! ring-st 'enemy-race erace)
   (hash-set! ring-st 'our-race our-race-obs)
   (hash-set! ring-st 'min-rate-per-min final-est-min-rate)
-  (hash-set! ring-st 'gas-rate-per-min est-gas-rate)
+  (hash-set! ring-st 'gas-rate-per-min final-est-gas-rate)
   (hash-set! ring-st 'seen-workers seen-workers-cnt)
   (hash-set! ring-st 'prod-counts prod-counts-ht)
   (hash-set! ring-st 'combat-unit-counts combat-unit-counts-ht)
@@ -5225,7 +5382,7 @@
   (hash-set! ring-st 'enemy-struct-val-destroyed cur-enemy-struct-dest)
   (hash-set! ring-st 'enemy-kill-events pruned-enemy-kill-evs)
   (hash-set! ring-st 'enemy-recent-60s-killed-val enemy-recent-60s-killed-val)
-  (hash-set! ring-st 'owm-state-pred owm-net-pred)
+  (hash-set! ring-st 'owm-state-pred final-owm-net-pred)
   (hash-set! ring-st 'owm-net-blend net-blend)
   (hash-set! ring-st 'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale))
   (hash-set! ring-st 'dt-home-stale-sec dt-home-stale-sec)
@@ -5245,7 +5402,7 @@
             'estimated-enemy-bases final-estimated-enemy-bases
             'estimated-enemy-gases final-estimated-enemy-gases
             'min-rate-per-min final-est-min-rate
-            'gas-rate-per-min est-gas-rate
+            'gas-rate-per-min final-est-gas-rate
             'seen-workers seen-workers-cnt
             'prod-counts prod-counts-ht
             'combat-unit-counts combat-unit-counts-ht

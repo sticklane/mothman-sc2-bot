@@ -601,6 +601,22 @@
                   (+ (ht-fl comp-mix 'raven 0.0)
                      (ht-fl comp-mix 'banshee 0.0)
                      (ht-fl comp-mix 'battlecruiser 0.0))))))
+    (define enemy-cap-ships-addon
+      (+ (en-cnt-cal-addon 'tempest)
+         (en-cnt-cal-addon 'carrier)
+         (en-cnt-cal-addon 'battlecruiser)
+         (en-cnt-cal-addon 'brood-lord)
+         (en-cnt-cal-addon 'broodlord)
+         (en-cnt-cal-addon 'mothership)))
+    (define enemy-cap-air-sup-addon
+      (+ (* 6.0 (en-cnt-cal-addon 'battlecruiser)) ; sc2-constant: 6 supply per Battlecruiser
+         (* 6.0 (en-cnt-cal-addon 'carrier)) ; sc2-constant: 6 supply per Carrier
+         (* 5.0 (en-cnt-cal-addon 'tempest)) ; sc2-constant: 5 supply per Tempest
+         (* 4.0 (+ (en-cnt-cal-addon 'brood-lord) (en-cnt-cal-addon 'broodlord))) ; sc2-constant: 4 supply per Brood Lord
+         (* 8.0 (en-cnt-cal-addon 'mothership)))) ; sc2-constant: 8 supply per Mothership
+    (define heavy-cap-air-addon?
+      (or (>= enemy-cap-air-sup-addon 18.0) ; sc2-constant: W57-P0-1 >= 18 supply capital air scales 2-3 TechLab Factories & 2-3 Reactor Starports
+          (>= enemy-cap-ships-addon 3.0))) ; sc2-constant: >= 3 enemy Tempests/BCs/Carriers/BroodLords
     (define rho-tl (if (> tot-time 1e-6) (/ tl-time tot-time) 0.0))
     (define fac-tl-share
       (+ (ht-fl comp-mix 'siege-tank 0.0)
@@ -612,6 +628,12 @@
                (>= enemy-armored-siege-gnd-sup-addon 12.0) ; sc2-constant: >= 12 supply heavy armored/siege ground scales Factory TechLabs
                (> tl-time 0.02))
           (min n-rdy (if (>= enemy-armored-siege-gnd-sup-addon 24.0) 3 2)) ; pro-data: 2..3 Factory TechLabs match heavy Roach/Hydra/Tank armies
+          0))
+    (define cap-air-thor-fac-tl-floor
+      (if (and (eq? fac 'factory)
+               (>= n-rdy 2)
+               heavy-cap-air-addon?)
+          (min n-rdy (if (or (>= enemy-cap-air-sup-addon 24.0) (>= enemy-cap-ships-addon 5.0)) 3 2)) ; pro-data: W57-P0-1 2-3 TechLab Factories for nonstop HIP Thor output
           0))
     (define dual-fac-tl?
       (and (eq? fac 'factory)
@@ -632,6 +654,11 @@
       (or (>= sp1-cloak-risk 0.40) ; governor-param: >= 0.40 cloak risk guarantees >= 1 StarportTechLab on >= 2 Starports
           (owm-control-signals-requires-detection? sig-addon)
           (and sum-in (opponent-world-summary-requires-detection? sum-in))))
+    (define cap-air-viking-surge-addon?
+      (and (eq? fac 'starport)
+           (>= n-rdy 2)
+           heavy-cap-air-addon?
+           (>= (+ (ht-fl comp-mix 'viking-fighter 0.0) (ht-fl comp-mix 'viking 0.0) sp-rx-share) 0.10))) ; physics: W57-P0-1 multi-Starport Reactor Viking surge vs heavy capital air
     (define multi-sp-mixed?
       (and (eq? fac 'starport)
            (>= n-rdy 2)
@@ -692,6 +719,7 @@
               (max rax-marauder-tl-floor
                    sp-bc-tl-floor
                    fac-siege-tl-floor
+                   cap-air-thor-fac-tl-floor
                    (if dual-fac-tl? 2 0)
                    (if (or (> tl-time 0.02) need-bio-tl-upg?) 1 0)
                    (inexact->exact (round (* (exact->inexact n-rdy) rho-tl)))))]))
@@ -704,6 +732,20 @@
          (clamp-int raw-target-tl
                     (if (or sp-need-detector-tl? fusion-core-rdy? (> sp-bc-tl-floor 0)) (max 1 sp-bc-tl-floor) 0)
                     (max sp-bc-tl-floor tvt-sp-tl-upper))]
+        [cap-air-viking-surge-addon?
+         ;; W57-P0-1 (#5185742/#5185744/#5185276): Guarantee 2-3 Reactor Starports (4-6 concurrent Vikings)
+         ;; against heavy capital air (>= 18 sup or >= 3 Tempests/BCs/Carriers/BLs) so Vikings hit >= 12 muster parity,
+         ;; while preserving 1 StarportTechLab when FusionCore or cloak detection requires it!
+         (define cap-need-sp-tl? (or sp-need-detector-tl? fusion-core-rdy? (> sp-bc-tl-floor 0)))
+         (define cap-want-sp-rx
+           (min n-rdy
+                (if (and (>= n-rdy 3)
+                         (or (>= enemy-cap-air-sup-addon 24.0) (>= enemy-cap-ships-addon 5.0)))
+                    (if cap-need-sp-tl? (min 3 (sub1 n-rdy)) 3) ; pro-data: 3 Reactor Starports (6 concurrent Vikings) vs >= 24 cap-air sup
+                    (if cap-need-sp-tl? (max 1 (sub1 n-rdy)) 2)))) ; pro-data: 2 Reactor Starports (4 concurrent Vikings) vs 18..23 cap-air sup
+         (define cap-sp-tl-upper (max 0 (- n-rdy cap-want-sp-rx)))
+         (define cap-sp-tl-lower (if (and cap-need-sp-tl? (> cap-sp-tl-upper 0)) 1 0))
+         (clamp-int raw-target-tl cap-sp-tl-lower cap-sp-tl-upper)]
         [multi-sp-mixed?
          (define sp-tl-upper
            (cond
@@ -720,7 +762,7 @@
       (if (and (not hold-fac1-for-hellions?)
                (not hold-other-addon-for-viking1?)
                (not bc-inbound-hold-sp1-addon?)
-               (> (+ tot-time (if (or need-bio-tl-upg? starport1-prefer-reactor? tvt-air-control-war-addon?) 1.0 0.0)) 1e-6))
+               (> (+ tot-time (if (or need-bio-tl-upg? starport1-prefer-reactor? tvt-air-control-war-addon? cap-air-viking-surge-addon?) 1.0 0.0)) 1e-6))
           (max 0 (- n-rdy target-tl))
           0))
 
@@ -780,8 +822,17 @@
           (and (eq? want-sym 'starport-reactor)
                tvt-air-control-war-addon?
                (= have-rx 0)))
+        (define cap-air-priority-sp-rx?
+          (and (eq? want-sym 'starport-reactor)
+               cap-air-viking-surge-addon?
+               (< have-rx target-rx))) ; physics: W57-P0-1 prioritize 2-3 Starport Reactors for 4-6 concurrent Vikings vs heavy capital air
+        (define cap-air-priority-fac-tl?
+          (and (eq? want-sym 'factory-techlab)
+               (> cap-air-thor-fac-tl-floor 0)
+               (< have-tl target-tl))) ; physics: W57-P0-1 prioritize 2-3 Factory TechLabs for nonstop HIP Thors vs heavy capital air
         (when (or is-techlab?
                   tvt-priority-sp-rx?
+                  cap-air-priority-sp-rx?
                   (not open-tech-slot-needs-gas?)
                   (>= (resource-ledger-avail-gas ledger) 150)) ; physics: 50G Reactor + 100G reserve for Tank/Medivac/Viking
           (define anode (lookup-sc2-tech-node want-sym))
@@ -792,7 +843,9 @@
           (define commit-tier
             (if (and (>= r-ths 2) ; pro-data: >= 2 bases unlocks 1st TechLab or TvT Starport Reactor ahead of 400M 3rd CC
                      (or (and is-techlab? (= have-tl 0))
-                         tvt-priority-sp-rx?))
+                         tvt-priority-sp-rx?
+                         cap-air-priority-sp-rx?
+                         cap-air-priority-fac-tl?))
                 'T0-survival
                 'T1-core))
           (define areq-commit
@@ -824,6 +877,8 @@
                                 rax-armored-50pct?
                                 (< have-tl target-tl)
                                 (= existing-addon-resvs 0))
+                           (and cap-air-priority-fac-tl? (<= existing-addon-resvs 1)) ; governor-param: <= 1 prior addon escrow secures 2nd-3rd Factory TechLab vs capital air
+                           (and cap-air-priority-sp-rx? (<= existing-addon-resvs 1)) ; governor-param: <= 1 prior addon escrow secures 2nd-3rd Starport Reactor vs capital air
                            (and (eq? want-sym 'starport-reactor) (= (+ have-tl have-rx) 0))
                            (and tvt-priority-sp-rx? (<= existing-addon-resvs 1)) ; governor-param: <= 1 prior addon escrow secures TvT Starport Reactor
                            rx-reserve-ok?))
@@ -1345,15 +1400,20 @@
                                           race enemy-race frame sec ally-sup reserve-air-hunter-supply?)
   (define en-known-u
     (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define en-reaper-cnt-inf
+    (max (ht-int en-known-u 'reaper 0)
+         (if (frame-perception? fp) (fp-enemy-count fp 'reaper) 0)))
   (define early-reaper-or-marauder-rush?
     (and handoff-active?
-         (< sec 330.0) ; pro-data: < 5:30 early Reaper / Concussive Marauder rush window
+         (< frame 8064) ; pro-data: W57-P0-3 < 6:00 (8064f @ 22.4fps) early Reaper / Concussive Marauder rush window
          (< ally-sup (max 8.0 s-safe))
-         (or (>= (owm-inferred-proxy-rush-floor owm) 0.78) ; pro-data: >= 0.78 calibrated Reaper/proxy rush floor
-             (and (<= (if sum (opponent-world-summary-confirmed-bases sum) 2) 1)
-                  (>= (+ (ht-int en-known-u 'reaper 0)
-                         (ht-int en-known-u 'marauder 0))
-                      2))))) ; pro-data: >= 2 1-base Reapers/Marauders requires 2-3 Gateways/Barracks
+         (or (>= en-reaper-cnt-inf 3) ; physics: >= 3 confirmed Reapers (< 6:00) demands 2-3 defensive Gateways/Barracks even on 2 enemy bases
+             (and (< sec 330.0) ; pro-data: < 5:30 early proxy/1-base rush window
+                  (or (>= (owm-inferred-proxy-rush-floor owm) 0.78) ; pro-data: >= 0.78 calibrated Reaper/proxy rush floor
+                      (and (<= (if sum (opponent-world-summary-confirmed-bases sum) 2) 1)
+                           (>= (+ en-reaper-cnt-inf
+                                  (ht-int en-known-u 'marauder 0))
+                               2))))))) ; pro-data: >= 2 1-base Reapers/Marauders requires 2-3 Gateways/Barracks
   (define pvz-2b-rush-def-gw-target
     (if (and (eq? race 'Protoss)
              (eq? enemy-race 'Zerg)
@@ -2041,6 +2101,35 @@
               (or (>= enemy-air-combat-sup-inf 18.0) ; sc2-constant: >= 18 supply enemy air-combat fleet unlocks 3rd Starport
                   (>= enemy-bc-cnt-inf 2.0) ; sc2-constant: >= 2 confirmed enemy Battlecruisers unlocks 3rd Starport
                   (>= enemy-cap-ships-inf 2.0)))) ; sc2-constant: >= 2 confirmed enemy capital ships unlocks 3rd Starport
+       (define terran-heavy-cap-air-infra?
+         (and (eq? race 'Terran)
+              (>= r-bases 3) ; pro-data: W57-P0-1 >= 3 bases sustains 2-3 TechLab Factories + 2-3 Reactor Starports vs heavy capital air
+              (or (>= enemy-cap-air-sup-inf 18.0) ; sc2-constant: >= 18 supply enemy capital air
+                  (>= enemy-cap-ships-inf 3.0)))) ; sc2-constant: >= 3 Tempests/BCs/Carriers/BroodLords
+       (define terran-cap-air-fac-target
+         (cond
+           [(and terran-heavy-cap-air-infra?
+                 (>= workers 46) ; pro-data: >= 46 SCVs on >= 3 bases funds 3 TechLab Factories for nonstop HIP Thor output
+                 (>= rdy-refineries 4) ; physics: >= 4 Refineries sustains 3 Thor Factories + Starports
+                 (or (>= enemy-cap-air-sup-inf 24.0) (>= enemy-cap-ships-inf 5.0))) ; sc2-constant: >= 24 cap-air sup or >= 5 capital ships
+            3]
+           [(and terran-heavy-cap-air-infra?
+                 (>= workers 36) ; pro-data: >= 36 SCVs on >= 3 bases funds 2 TechLab Factories for Thor output
+                 (>= rdy-refineries 2)) ; physics: >= 2 Refineries sustains 2 Thor Factories
+            2]
+           [else 0]))
+       (define terran-cap-air-sp-target
+         (cond
+           [(and terran-heavy-cap-air-infra?
+                 (>= workers 44) ; pro-data: >= 44 SCVs on >= 3 bases funds 3 Starports (2-3 Reactors -> 4-6 concurrent Vikings)
+                 (>= rdy-refineries 4) ; physics: >= 4 Refineries sustains 3 Starports + Thor Factories
+                 (or (>= enemy-cap-air-sup-inf 24.0) (>= enemy-cap-ships-inf 4.0))) ; sc2-constant: >= 24 cap-air sup or >= 4 capital ships
+            3]
+           [(and terran-heavy-cap-air-infra?
+                 (>= workers 36) ; pro-data: >= 36 SCVs on >= 3 bases funds 2 Reactor Starports (4 concurrent Vikings)
+                 (>= rdy-refineries 2)) ; physics: >= 2 Refineries sustains 2 Starports
+            2]
+           [else 0]))
        (define terran-mass-cap-air-war?
          (and (eq? race 'Terran)
               (or (>= enemy-cap-ships-inf 4.0) ; sc2-constant: >= 4 enemy capital ships scales 4..5 Starports
@@ -2233,6 +2322,10 @@
                   (< (count-equivalent-structures tot 'stargate) protoss-cap-sg-target))
              (and (> terran-heavy-gnd-fac-target 0)
                   (< (count-equivalent-structures tot 'factory) terran-heavy-gnd-fac-target))
+             (and (> terran-cap-air-fac-target 0)
+                  (< (count-equivalent-structures tot 'factory) terran-cap-air-fac-target))
+             (and (> terran-cap-air-sp-target 0)
+                  (< (count-equivalent-structures tot 'starport) terran-cap-air-sp-target))
              (and (> tvt-air-sp-target 0)
                   (< (count-equivalent-structures tot 'starport) tvt-air-sp-target))
              (and terran-mech-air-heavy?
@@ -2296,7 +2389,7 @@
            (cond
              [(and protoss-midgame-below-parity? (< eff-prim-tot 6)) ; pro-data: build >= 6 Gateways foundation before secondary tech
               '(gateway robotics-facility stargate)]
-             [terran-mech-air-heavy? '(starport factory barracks)]
+             [(or terran-mech-air-heavy? terran-heavy-cap-air-infra?) '(starport factory barracks)]
              [(> tvt-air-sp-target 0) '(starport factory barracks)]
              [(> terran-heavy-gnd-fac-target 0) '(factory starport barracks)]
              [protoss-tech-heavy?    '(stargate robotics-facility gateway)]
@@ -2392,8 +2485,8 @@
              (if (and (memq f '(factory starport robotics-facility stargate))
                       (>= g-single INFRA-LOW-GAS-DRAIN-FLOOR))
                  (max (if (and (eq? f 'starport) terran-cap-air-active? (>= rdy-refineries 2)) 2 0) ; physics: >= 2 Refineries sustains >= 2 Starports vs capital air
-                      (if (eq? f 'starport) tvt-air-sp-target 0)
-                      (if (eq? f 'factory) terran-heavy-gnd-fac-target 0)
+                      (if (eq? f 'starport) (max tvt-air-sp-target terran-cap-air-sp-target) 0)
+                      (if (eq? f 'factory) (max terran-heavy-gnd-fac-target terran-cap-air-fac-target) 0)
                       (if (eq? f 'stargate) protoss-cap-sg-target 0)
                       (if (>= comp-f-share 0.08) 1 0) ; physics: >= 8% share unlocks 1st facility if >= 1 geyser active
                       (inexact->exact
@@ -2430,11 +2523,11 @@
                              (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs))))]
                [(and (eq? f 'starport) terran-mass-cap-air-war?)
                 (min 6 (+ r-bases 2))] ; pro-data: up to 5-6 Starports vs mass capital-air fleet (>= 4 capital ships / >= 60% cap-air)
-               [(and (eq? f 'starport) terran-heavy-air-war?)
-                3] ; pro-data: cap Terran Starports at 3 during heavy air-combat war (>= 18 air sup or >= 2 BCs/capital ships)
+               [(and (eq? f 'starport) (or terran-heavy-air-war? (> terran-cap-air-sp-target 2)))
+                3] ; pro-data: cap Terran Starports at 3 during heavy air-combat / capital-air war
                [(eq? f 'starport)
                 2] ; pro-data: cap Terran Starports at 2 outside heavy air-combat / capital-air war
-               [(and (eq? f 'factory) (or terran-mech-air-heavy? (> terran-heavy-gnd-fac-target 0) (>= comp-f-share 0.30)))
+               [(and (eq? f 'factory) (or terran-mech-air-heavy? (> terran-heavy-gnd-fac-target 0) (> terran-cap-air-fac-target 0) (>= comp-f-share 0.30)))
                 (min 4 (add1 r-bases))] ; pro-data: up to 3..4 Factories for Thor/Tank production
                [(and (eq? f 'stargate) (or protoss-tech-heavy? (>= comp-f-share 0.35)))
                 (min 5 (add1 r-bases))] ; pro-data: up to 4 Stargates on 3b, 5 on 4+b vs capital air
@@ -2464,6 +2557,7 @@
                     [(starport)
                      (max (if (and terran-cap-air-active? (>= rdy-refineries 2)) 2 0) ; physics: >= 2 Refineries guarantees >= 2 Starports vs capital air
                           tvt-air-sp-target
+                          terran-cap-air-sp-target
                           (cond
                             [(and terran-mass-cap-air-war?
                                   (>= comp-f-share 0.30)
@@ -2487,6 +2581,7 @@
                             [else 0]))]
                     [(factory)
                      (max terran-heavy-gnd-fac-target
+                          terran-cap-air-fac-target
                           (cond
                             [(and terran-mech-air-heavy? (>= comp-f-share 0.28) (>= r-bases 4) (>= workers 48)) 3] ; pro-data: 3 Factories on 4+b
                             [(and terran-mech-air-heavy? (>= comp-f-share 0.42) (>= r-bases 3) (>= workers 46)) 3] ; pro-data: 3 Factories heavy Thor/Mech

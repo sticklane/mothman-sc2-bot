@@ -99,6 +99,10 @@
 (define EMERGENCY-SAVE-EHP-FRAC 0.45)        ; physics: <= 45% EHP qualifies as emergency life-saving rescue
 (define OVERLORD-VISION-CADENCE-FRAMES 90)   ; governor-param: 4.0s coarse Overlord pillar check cadence
 (define DETECTOR-ESCORT-REAR-TILES 2.5)      ; physics: safe rear tether distance behind parent squad
+(define OBSERVER-ESCORT-REAR-TILES 4.0)      ; physics: 4.0t (3.0..5.0t band) Observer rear escort standoff (11.0t detector covers front)
+(define OBSERVER-ESCORT-AA-REAR-TILES 4.5)   ; physics: 4.5t deeper rear standoff behind centroid when enemy AA is within 18.0t
+(define OBSERVER-AA-THREAT-SYMS
+  '(viking-fighter viking cyclone missile-turret widow-mine widow-mine-burrowed))
 (define DETECTOR-STEALTH-STEP-TILES 8.5)     ; physics: stand 8.5t from stealth enemy (inside 11t sight)
 (define DETECTOR-STEALTH-FRONT-CLAMP-TILES 0.5) ; physics: max +0.5t detector lead ahead of front allies
 (define DETECTOR-LEASH-DEADBAND-TILES 3.0)   ; physics: 3.0t arrival deadband eliminates <2.5t detector leash jitter
@@ -6130,32 +6134,75 @@
            (try-emit-det-pos! 'batch-move 'move lag-prisms etx ety
                               #:pcx pcx #:pcy pcy #:escort-role 'transport-prism)))
        (define (escort-mobile-dets-and-ravens!)
-         ;; Clamp near-stealth detector target so Observer/Overseer NEVER exceeds front_ally_proj + 0.5t
+         ;; W57-P1-4: Partition army-escort Observers separately so they hold 3.0..5.0t behind main-army centroid
+         ;; away from enemy AA (Viking/Cyclone/Turret/WidowMine) while 11.0t detector radius covers the frontline!
          (when (pair? mobile-det-tags)
-           (define max-det-proj
-             (if (and near-stealth (fp-enemy-aa-within? fp (car near-stealth) (cdr near-stealth) 12.0))
-                 front-ally-proj ; physics: never lead ahead of front allies when AA covers stealth threat
-                 (fl+ front-ally-proj DETECTOR-STEALTH-FRONT-CLAMP-TILES)))
-           (define det-step
-             (if (and near-stealth (not (eq? (squad-view-state parent-view) 'retreat)))
-                 (flmin (fl- d DETECTOR-STEALTH-STEP-TILES) max-det-proj)
-                 (fl- 0.0 DETECTOR-ESCORT-REAR-TILES)))
-           (define tx (clamp-playable-xy (fl+ pcx (fl* det-step ux0))))
-           (define ty (clamp-playable-xy (fl+ pcy (fl* det-step uy0))))
-           (define lagging-det-tags
-             (filter (lambda (t)
-                       (define u (fp-ally-unit-by-tag fp t))
-                       (and u
-                            (let-values ([(ux uy) (uh-xy u pcx pcy)])
-                              (or (fl>= (dist2d ux uy tx ty) DETECTOR-LEASH-DEADBAND-TILES)
-                                  (and near-stealth
-                                       (fl> (fl+ (fl* (fl- ux pcx) ux0) (fl* (fl- uy pcy) uy0))
-                                            (fl+ max-det-proj 0.1))))))) ; physics: pull back detector ahead of front_ally + 0.5t
-                     (reverse mobile-det-tags)))
-           (try-emit-det-pos! 'batch-move 'move lagging-det-tags tx ty
-                              #:max-proj (and near-stealth max-det-proj)
-                              #:pcx pcx #:pcy pcy #:ux0 ux0 #:uy0 uy0
-                              #:escort-role 'detector #:is-true-detector? #t))
+           (define-values (obs-det-tags other-det-tags)
+             (partition (lambda (t)
+                          (define u (fp-ally-unit-by-tag fp t))
+                          (and u (memq (uh-sym u) '(observer observer-siege-mode))))
+                        mobile-det-tags))
+           (when (pair? obs-det-tags)
+             (define near-obs-aa
+               (for/fold ([best #f] [bd 18.0] #:result best) ; physics: 18.0t enemy AA scan around main-army centroid
+                         ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) pcx pcy 18.0))])
+                 (define es (fp-entry-sym ee))
+                 (if (or (memq es OBSERVER-AA-THREAT-SYMS)
+                         (hash-has-key? ENEMY-AA-THREAT-SYMS es))
+                     (let ([d0 (dist2d pcx pcy (fp-entry-x ee) (fp-entry-y ee))])
+                       (if (fl< d0 bd) (values ee d0) (values best bd)))
+                     (values best bd))))
+             (define-values (obs-ux obs-uy)
+               (if near-obs-aa
+                   (let* ([adx (fl- (fp-entry-x near-obs-aa) pcx)]
+                          [ady (fl- (fp-entry-y near-obs-aa) pcy)]
+                          [ad (flmax 1.0 (flsqrt (fl+ (fl* adx adx) (fl* ady ady))))])
+                     (values (fl/ adx ad) (fl/ ady ad)))
+                   (values ux0 uy0)))
+             (define obs-rear-d
+               (if near-obs-aa OBSERVER-ESCORT-AA-REAR-TILES OBSERVER-ESCORT-REAR-TILES))
+             (define otx (clamp-playable-xy (fl- pcx (fl* obs-rear-d obs-ux))))
+             (define oty (clamp-playable-xy (fl- pcy (fl* obs-rear-d obs-uy))))
+             (define lagging-obs-tags
+               (filter (lambda (t)
+                         (define u (fp-ally-unit-by-tag fp t))
+                         (and u
+                              (let-values ([(ux uy) (uh-xy u pcx pcy)])
+                                (define obs-proj (fl+ (fl* (fl- ux pcx) obs-ux) (fl* (fl- uy pcy) obs-uy)))
+                                (or (fl>= (dist2d ux uy otx oty) DETECTOR-LEASH-DEADBAND-TILES)
+                                    (and near-obs-aa
+                                         (fl> obs-proj -3.0)))))) ; physics: pull Observer drifting ahead of -3.0t rear pocket away from AA
+                       (reverse obs-det-tags)))
+             (try-emit-det-pos! 'batch-move 'move lagging-obs-tags otx oty
+                                #:max-proj (and near-obs-aa -3.0) ; physics: keep Observer >=3.0t behind centroid when AA present
+                                #:pcx pcx #:pcy pcy #:ux0 obs-ux #:uy0 obs-uy
+                                #:escort-role 'detector #:is-true-detector? #t))
+           ;; Clamp near-stealth Overseer/other detector target so it NEVER exceeds front_ally_proj + 0.5t
+           (when (pair? other-det-tags)
+             (define max-det-proj
+               (if (and near-stealth (fp-enemy-aa-within? fp (car near-stealth) (cdr near-stealth) 12.0))
+                   front-ally-proj ; physics: never lead ahead of front allies when AA covers stealth threat
+                   (fl+ front-ally-proj DETECTOR-STEALTH-FRONT-CLAMP-TILES)))
+             (define det-step
+               (if (and near-stealth (not (eq? (squad-view-state parent-view) 'retreat)))
+                   (flmin (fl- d DETECTOR-STEALTH-STEP-TILES) max-det-proj)
+                   (fl- 0.0 DETECTOR-ESCORT-REAR-TILES)))
+             (define tx (clamp-playable-xy (fl+ pcx (fl* det-step ux0))))
+             (define ty (clamp-playable-xy (fl+ pcy (fl* det-step uy0))))
+             (define lagging-det-tags
+               (filter (lambda (t)
+                         (define u (fp-ally-unit-by-tag fp t))
+                         (and u
+                              (let-values ([(ux uy) (uh-xy u pcx pcy)])
+                                (or (fl>= (dist2d ux uy tx ty) DETECTOR-LEASH-DEADBAND-TILES)
+                                    (and near-stealth
+                                         (fl> (fl+ (fl* (fl- ux pcx) ux0) (fl* (fl- uy pcy) uy0))
+                                              (fl+ max-det-proj 0.1))))))) ; physics: pull back detector ahead of front_ally + 0.5t
+                       (reverse other-det-tags)))
+             (try-emit-det-pos! 'batch-move 'move lagging-det-tags tx ty
+                                #:max-proj (and near-stealth max-det-proj)
+                                #:pcx pcx #:pcy pcy #:ux0 ux0 #:uy0 uy0
+                                #:escort-role 'detector #:is-true-detector? #t)))
          ;; Position >=75e Ravens 1.5t behind vanguard during commit (<=10.5t of enemy Tempests/Tanks/Colossi
          ;; for 13.5t Matrix & 10.0t AAM acquisition); <75e or non-commit Ravens stay 3.5t behind vanguard.
          (when (pair? raven-tags)

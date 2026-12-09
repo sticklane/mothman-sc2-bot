@@ -867,6 +867,103 @@
                       (hash-ref snap-3b 'est-workers)
                       (opponent-world-summary-believed-total-army-value sum-3b))))
 
+;; =============================================================================
+;; Group 9: Wave 57 W57-P1-5A -- OWM Post-Wipe Phantom-Economy Clamp
+;; =============================================================================
+(printf "\n=== Group 9: Wave 57 W57-P1-5A OWM Post-Wipe Phantom-Economy Clamp ===\n")
+
+(let* ([mk-macro-obs
+        (lambda (f erace ally-units enemy-bldgs enemy-units #:workers-killed [wk 0])
+          (hash-set* (mk-obs f erace ally-units enemy-bldgs enemy-units #:workers-killed wk)
+                     'our-race 'Terran
+                     'our-workers 66
+                     'our-bases 4
+                     'our-army-val 4500))]
+       [four-ccs
+        (list (hasheq 'id 9101 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'build-progress 1.0)
+              (hasheq 'id 9102 'type 'orbital-command 'x 142.0 'y 150.0 'hp 1500 'build-progress 1.0)
+              (hasheq 'id 9103 'type 'command-center  'x 125.0 'y 155.0 'hp 1500 'build-progress 1.0)
+              (hasheq 'id 9104 'type 'command-center  'x 110.0 'y 140.0 'hp 1500 'build-progress 1.0)
+              (hasheq 'id 9105 'type 'refinery        'x 165.0 'y 155.0 'hp 500  'build-progress 1.0)
+              (hasheq 'id 9106 'type 'refinery        'x 147.0 'y 148.0 'hp 500  'build-progress 1.0))]
+       [sweep-all-4
+        (list (hasheq 'id 9201 'type 'viking-fighter 'x 160.0 'y 158.0 'flying? #t)
+              (hasheq 'id 9202 'type 'viking-fighter 'x 142.0 'y 149.0 'flying? #t)
+              (hasheq 'id 9203 'type 'viking-fighter 'x 125.0 'y 154.0 'flying? #t)
+              (hasheq 'id 9204 'type 'viking-fighter 'x 110.0 'y 139.0 'flying? #t))]
+       [sweep-2-of-4
+        (list (hasheq 'id 9201 'type 'viking-fighter 'x 160.0 'y 158.0 'flying? #t)
+              (hasheq 'id 9202 'type 'viking-fighter 'x 142.0 'y 149.0 'flying? #t))]
+       [scout-home (list (hasheq 'id 9210 'type 'marine 'x 40.0 'y 40.0))]
+       ;; (9a) All 4 surviving enemy CCs directly swept with 0 SCVs after massive worker kills (#5185190)
+       [owm-wiped (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-wiped (mk-macro-obs 10080 'Terran scout-home four-ccs '() #:workers-killed 12))]
+       [_ (step-opponent-world-model! owm-wiped (mk-macro-obs 20160 'Terran scout-home four-ccs '() #:workers-killed 120))]
+       ;; At 25:00 (33600f), cumulative 313 SCVs killed and sweeping all 4 CCs sees 0 living SCVs
+       [_ (step-opponent-world-model! owm-wiped (mk-macro-obs 33600 'Terran sweep-all-4 four-ccs '() #:workers-killed 313))]
+       [snap-wiped-now (owm-belief-telemetry-snapshot owm-wiped #f 33600)]
+       ;; 45s later (34608f <= 60s freshness) after sweepers fly away: stays decayed near 0 (not w=64 inc=2028M!)
+       [_ (step-opponent-world-model! owm-wiped (mk-macro-obs 34608 'Terran scout-home four-ccs '() #:workers-killed 313))]
+       [snap-wiped-45s (owm-belief-telemetry-snapshot owm-wiped #f 34608)]
+       ;; (9b) Partial sweep: 2 of 4 CCs confirmed empty within 60s after heavy kills -> decays far below w=64/2028M
+       [owm-part (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-part (mk-macro-obs 10080 'Terran scout-home four-ccs '() #:workers-killed 10))]
+       [_ (step-opponent-world-model! owm-part (mk-macro-obs 24000 'Terran sweep-2-of-4 four-ccs '() #:workers-killed 85))]
+       [snap-part (owm-belief-telemetry-snapshot owm-part #f 24000)]
+       ;; (9c) Recent 180s heavy worker wipe (>= 25 killed in 180s) on <= 2 unscouted bases with 0 visible workers
+       [two-ccs (take four-ccs 2)]
+       [owm-180s (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-180s (mk-macro-obs 9000 'Terran scout-home two-ccs '() #:workers-killed 2))]
+       [_ (step-opponent-world-model! owm-180s (mk-macro-obs 10752 'Terran scout-home two-ccs '() #:workers-killed 32))]
+       [snap-180s (owm-belief-telemetry-snapshot owm-180s #f 10752)]
+       ;; (9d) Converse normal-game control: 3-base macro with active SCVs observed on scouted bases stays intact
+       [three-ccs (take four-ccs 3)]
+       [active-scvs
+        (append (for/list ([i (in-range 12)])
+                  (hasheq 'id (+ 9300 i) 'type 'scv 'x (+ 158.0 (* 0.4 i)) 'y 162.0 'hp 45 'max-hp 45))
+                (for/list ([i (in-range 12)])
+                  (hasheq 'id (+ 9320 i) 'type 'scv 'x (+ 140.0 (* 0.4 i)) 'y 152.0 'hp 45 'max-hp 45)))]
+       [owm-healthy (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-healthy (mk-macro-obs 4480 'Terran scout-home two-ccs '()))]
+       [_ (step-opponent-world-model! owm-healthy (mk-macro-obs 8064 'Terran scout-home three-ccs '()))]
+       [_ (step-opponent-world-model! owm-healthy (mk-macro-obs 10752 'Terran sweep-2-of-4 three-ccs active-scvs))]
+       [snap-healthy (owm-belief-telemetry-snapshot owm-healthy #f 10752)])
+  (check-true "w57-p1-5a-wiped-4base-all-empty-collapses-workers-and-income"
+              (and (<= (hash-ref snap-wiped-now 'est-workers) 2)
+                   (<= (hash-ref snap-wiped-now 'est-min-rate) 80)
+                   (<= (hash-ref snap-wiped-now 'est-gas-rate) 80))
+              (format "wiped-now=(w=~a m=~a g=~a)"
+                      (hash-ref snap-wiped-now 'est-workers)
+                      (hash-ref snap-wiped-now 'est-min-rate)
+                      (hash-ref snap-wiped-now 'est-gas-rate)))
+  (check-true "w57-p1-5a-wiped-4base-stays-decayed-within-60s-freshness"
+              (and (<= (hash-ref snap-wiped-45s 'est-workers) 2)
+                   (<= (hash-ref snap-wiped-45s 'est-min-rate) 80))
+              (format "wiped-45s=(w=~a m=~a)"
+                      (hash-ref snap-wiped-45s 'est-workers)
+                      (hash-ref snap-wiped-45s 'est-min-rate)))
+  (check-true "w57-p1-5a-partial-sweep-2of4-empty-decays-below-phantom-64w"
+              (and (<= (hash-ref snap-part 'est-workers) 18)
+                   (<= (hash-ref snap-part 'est-min-rate) 700))
+              (format "part=(w=~a m=~a g=~a)"
+                      (hash-ref snap-part 'est-workers)
+                      (hash-ref snap-part 'est-min-rate)
+                      (hash-ref snap-part 'est-gas-rate)))
+  (check-true "w57-p1-5a-heavy-180s-worker-wipe-2base-decays-without-direct-sweep"
+              (and (<= (hash-ref snap-180s 'est-workers) 18)
+                   (<= (hash-ref snap-180s 'est-min-rate) 800))
+              (format "180s-wipe=(w=~a m=~a)"
+                      (hash-ref snap-180s 'est-workers)
+                      (hash-ref snap-180s 'est-min-rate)))
+  (check-true "w57-p1-5a-healthy-3base-active-scvs-stays-completely-intact"
+              (and (>= (hash-ref snap-healthy 'estimated-bases) 3)
+                   (>= (hash-ref snap-healthy 'est-workers) 44)
+                   (>= (hash-ref snap-healthy 'est-min-rate) 1500))
+              (format "healthy=(b=~a w=~a m=~a)"
+                      (hash-ref snap-healthy 'estimated-bases)
+                      (hash-ref snap-healthy 'est-workers)
+                      (hash-ref snap-healthy 'est-min-rate))))
+
 (printf "\n=== Results: ~a/~a passed (~a failed) ===\n"
         pass-count (+ pass-count fail-count) fail-count)
 (unless (= fail-count 0)

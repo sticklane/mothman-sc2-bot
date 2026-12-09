@@ -106,6 +106,9 @@
 (define WE-LATE-PARITY-EXPAND-FRAME   10752)  ; pro-data: >= 8:00 (10752f) late-game expansion parity onset
 (define WE-LATE-PARITY-MIN-ARMY-SUP   38.0)   ; pro-data: >= 38.0 standing army supply secures 4th/5th/6th expansion
 (define WE-LATE-PATCH-DEPLETION-RATIO 0.60)   ; physics: < 60% remaining optimal mineral slots per active base requires expansion
+(define WE-HYPER-MACRO-ENEMY-BASES    5)      ; pro-data: >= 5 OWM enemy bases confirms hyper-macro opponent
+(define WE-HYPER-MACRO-ENEMY-WORKERS  74)     ; pro-data: >= 74 OWM estimated enemy workers confirms hyper-macro opponent
+(define WE-HYPER-MACRO-OWN-MIN-BASES  4)      ; physics: >= 4 own bases can physically saturate 80..85 harvesters
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -1256,7 +1259,9 @@
   (define enemy-happy-bases
     (max 1 (if sum (opponent-world-summary-happy-expected-bases sum) enemy-est-bases)))
   (define enemy-est-workers
-    (max 0 (if sum (opponent-world-summary-estimated-workers sum) 0)))
+    (max 0
+         (owm-control-signals-estimated-workers sig)
+         (if sum (opponent-world-summary-estimated-workers sum) 0)))
   (define enemy-workers-killed
     (max (ht-int bilat 'enemy-workers-killed 0)
          (if sum (opponent-world-summary-workers-killed sum) 0)))
@@ -1278,7 +1283,7 @@
          (< rolling-60s-trade-ratio WE-ATTRITION-BLEED-MAX-RATIO)
          (not under-attack?)
          (< imm-home-thr WE-PASSIVE-TURTLE-THREAT-MAX)))
-  (void enemy-happy-bases enemy-est-workers)
+  (void enemy-happy-bases)
 
   (define spike-eta-sec (compute-imminent-power-spike-eta-sec input))
   (define pre-spike-hold-active?
@@ -2162,11 +2167,38 @@
             (not handoff-cap-expired?))
        (bo-handoff-spec-worker-cap handoff)]
       [else #f]))
-  (define race-macro-cap
+  ;; W57-P1-5B: When unbreached on >= 4 bases against a confirmed >= 5-base (or >= 74-worker)
+  ;; hyper-macro opponent, stretch continuous physical saturation smoothly up to 80..85 workers
+  ;; (preserving 115..120 supply headroom for high-tech army below 180/200).
+  (define hyper-macro-enemy?
+    (or (>= enemy-est-bases WE-HYPER-MACRO-ENEMY-BASES)
+        (>= enemy-est-workers WE-HYPER-MACRO-ENEMY-WORKERS)))
+  (define hyper-macro-stretch-active?
+    (and hyper-macro-enemy?
+         (not active-rush-threat?)
+         (not under-attack?)
+         (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
+         (>= t-bases WE-HYPER-MACRO-OWN-MIN-BASES)
+         (< (macro-step-input-supply-used input) 180))) ; physics: < 180/200 preserves 115..120 high-tech army supply
+  (define hyper-macro-stretch-t
+    (if hyper-macro-stretch-active?
+        (clamp-fl
+         (max (/ (exact->inexact (- enemy-est-bases WE-HYPER-MACRO-ENEMY-BASES)) 3.0) ; governor-param: 5..8 enemy bases ramp
+              (/ (exact->inexact (- enemy-est-workers WE-HYPER-MACRO-ENEMY-WORKERS)) 20.0)) ; governor-param: 74..94 enemy workers ramp
+         0.0 1.0)
+        0.0))
+  (define base-race-macro-cap
     (case race
       [(Zerg)    76] ; pro-data: Zerg macro worker cap (<= 78 ceiling)
       [(Protoss) 70] ; pro-data: Protoss macro worker cap (<= 72 ceiling)
       [else      66])) ; pro-data: Terran macro worker cap (<= 68 ceiling, MULE-adjusted)
+  (define race-macro-cap
+    (if hyper-macro-stretch-active?
+        (case race
+          [(Zerg)    (+ 82 (inexact->exact (round (* 3.0 hyper-macro-stretch-t))))] ; pro-data: 82..85w hyper-macro Zerg stretch (115..118 army supply)
+          [(Protoss) (+ 80 (inexact->exact (round (* 4.0 hyper-macro-stretch-t))))] ; pro-data: 80..84w hyper-macro Protoss stretch (116..120 army supply)
+          [else      (+ 80 (inexact->exact (round (* 3.0 hyper-macro-stretch-t))))]) ; pro-data: 80..83w hyper-macro Terran stretch (117..120 army supply)
+        base-race-macro-cap))
   (define raw-end-w-cap
     (compute-endgame-worker-cap
      race
@@ -2185,6 +2217,8 @@
     (cond
       [(and (>= (macro-step-input-supply-used input) 180) (>= workers 54)) ; physics: >=180/200 near-maxout army with >=54w preserves late-game army/splash headroom
        (min race-macro-cap workers)]
+      [hyper-macro-stretch-active?
+       race-macro-cap]
       [(or (>= frame 14784) ; pro-data: >= 11:00 endgame worker shedding window
            (>= (macro-step-input-supply-used input) 192)) ; physics: >= 192 maxout supply pinch
        (min race-macro-cap
@@ -3065,16 +3099,27 @@
          [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
          [(Protoss) (count-equivalent-structures rdy 'nexus)]
          [else      (count-equivalent-structures rdy 'command-center)]))
+     (define idle-combat-slots-w
+       (+ (ledger-open-slot-count ledger 'robotics-facility)
+          (ledger-open-slot-count ledger 'stargate)
+          (ledger-open-slot-count ledger 'factory-techlab)
+          (ledger-open-slot-count ledger 'starport-techlab)
+          (ledger-open-slot-count ledger 'starport-reactor)
+          (ledger-open-slot-count ledger 'barracks-reactor)
+          (ledger-open-slot-count ledger 'barracks-techlab)
+          (ledger-open-slot-count ledger 'warp-gate)))
      (define saturated-3b-idle-tech-throttle?
        (and (memq race '(Terran Protoss))
             (>= r-bases-any 3)
-            (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases-any)) ; physics: >= 16*r_bases mineral lines already full
-            (< (resource-ledger-avail-min ledger) 500) ; physics: < 500M preserves 250-300M for idle tech slot before multi-worker batch
-            (> (+ (ledger-open-slot-count ledger 'robotics-facility)
-                  (ledger-open-slot-count ledger 'stargate)
-                  (ledger-open-slot-count ledger 'factory-techlab)
-                  (ledger-open-slot-count ledger 'starport-techlab))
-               0)))
+            (or (and (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases-any)) ; physics: >= 16*r_bases mineral lines already full
+                     (< (resource-ledger-avail-min ledger) 500) ; physics: < 500M preserves 250-300M for idle tech slot before multi-worker batch
+                     (> (+ (ledger-open-slot-count ledger 'robotics-facility)
+                           (ledger-open-slot-count ledger 'stargate)
+                           (ledger-open-slot-count ledger 'factory-techlab)
+                           (ledger-open-slot-count ledger 'starport-techlab))
+                        0))
+                (and (>= workers 60) ; pro-data: >= 60w already has 3-base+ economy; pace 1 worker/step when combat slots are idle
+                     (> idle-combat-slots-w 0)))))
      (define batch
        (let ([raw-b (min deficit (max 0 capped-open))])
          (if saturated-3b-idle-tech-throttle? (min 1 raw-b) raw-b)))

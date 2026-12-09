@@ -50,6 +50,9 @@
 (define BO-CHEESE-REC-HANDOFF-FR   5376)  ; pro-data: >= 4:00 post-prereq cheese recovery hands off to macro
 (define BO-CHEESE-DEFLECT-HOLD-SEC 45.0)  ; pro-data: >= 45s after cheese hit-min-sec checks deflection deficit
 (define BO-CHEESE-DEFLECT-NET-W    10.0)  ; physics: >= 10 net uncompensated worker deficit marks deflected cheese
+(define BO-VC-PRE-SPAWN-STALL-FR   3024)  ; pro-data: >= 2:15 (3024f) vc pre-spawn proxy-stall / home-invasion bailout
+(define BO-VC-PROXY-DISPATCH-MAX-S 90.0)  ; pro-data: <= 90.0s dispatch distinguishes early proxy from late Nydus timing
+(define BO-VC-HOME-INVADE-MIN-CNT  2)     ; physics: >= 2 enemy combat units inside Main/Natural perimeter = real invasion
 (define BO-VC-PZ-ZERO-DMG-BAIL-FR  3360)  ; pro-data: >= 2:30 (3360f) vc Protoss/Zerg zero-damage stabilized-opponent bailout
 (define BO-VC-PZ-BAILOUT-TRADE-FR  5040)  ; pro-data: >= 3:45 (5040f) vc Protoss/Zerg post-contact bailout horizon
 (define BO-VC-PZ-BAILOUT-HARD-FR   5712)  ; pro-data: >= 4:15 (5712f) vc Protoss/Zerg unconditional macro graduation horizon
@@ -257,6 +260,29 @@
 
 (define (fp-home-threat-values fp)
   (fp-inner-home-threat-values fp #f))
+
+;; Counts distinct live enemy combat units (excluding workers & non-combat scouts)
+;; inside `BO-HOME-PERIM-34-SQ` (`34.0t`) of our inner Main/Natural TownHalls.
+(define (fp-inner-home-enemy-combat-count fp [anchors-xy #f])
+  (if (not (frame-perception? fp))
+      0
+      (let ([th-pts (resolve-inner-home-th-pts fp anchors-xy)])
+        (if (null? th-pts)
+            0
+            (let* ([grid (frame-perception-enemy-all-grid fp)]
+                   [entries (spatial-grid-entries grid)]
+                   [n (spatial-grid-count grid)])
+              (for/sum ([i (in-range n)])
+                (define e (vector-ref entries i))
+                (if (and (fp-entry-combat? e)
+                         (not (fp-entry-bldg? e))
+                         (let ([ex (fp-entry-x e)]
+                               [ey (fp-entry-y e)])
+                           (for/or ([pt (in-list th-pts)])
+                             (<= (+ (sqr (- ex (car pt))) (sqr (- ey (cdr pt))))
+                                 BO-HOME-PERIM-34-SQ))))
+                    1
+                    0)))))))
 
 ;; Scans `(frame-perception-ally-ths fp)` for active TownHall morph orders that retain their
 ;; base `unit-type` in live SC2 protobuf until morph completion (`1516 -> orbital-command`,
@@ -1566,8 +1592,48 @@
                                    (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
                               (and (>= frame BO-VC-T-BAILOUT-HARD-FR) ; pro-data: >= 3:15 (4368f) Terran unconditional macro graduation unless enemy dying
                                    (not enemy-dying-1base?)
-                                   (or enemy-intel-or-trade-seen? (not sig-unit-ready?)))))])
-               (or vc-pz-bailout?
+                                   (or enemy-intel-or-trade-seen? (not sig-unit-ready?)))))]
+                    ;; W57-P0-3: >= 2:15 (3024f) pre-spawn proxy-stall & Main/Natural invasion bailout.
+                    ;; Fires even when `(not sig-unit-ready?)` if (a) an early proxy's signature
+                    ;; tech/production structure has not even started by 2:15, OR (b) >= 2 enemy combat
+                    ;; units invade our Main/Natural perimeter before the proxy produces, while preserving
+                    ;; W48-OPEN-1 whenever the proxy structure is actively building/alive and home is unbreached.
+                    [proxy-kind (bo-cheese-meta-proxy-kind prelim-cm)]
+                    [proxy-dispatch-sec (exact->inexact (bo-cheese-meta-proxy-dispatch-sec prelim-cm))]
+                    [proxy-bldgs (bo-cheese-meta-proxy-buildings prelim-cm)]
+                    [early-proxy-cheese?
+                     (and (not (memq proxy-kind '(none nydus-main)))
+                          (<= proxy-dispatch-sec BO-VC-PROXY-DISPATCH-MAX-S)
+                          (pair? proxy-bldgs))]
+                    [proxy-sig-bldgs
+                     (filter (lambda (sym)
+                               (not (memq sym '(pylon shield-battery supply-depot))))
+                             proxy-bldgs)]
+                    [proxy-sig-bldg (and (pair? proxy-sig-bldgs) (car proxy-sig-bldgs))]
+                    [proxy-sig-req-cnt
+                     (cond
+                       [(not proxy-sig-bldg) 0]
+                       [(memq proxy-sig-bldg '(barracks gateway))
+                        (min 2 (for/sum ([s (in-list proxy-sig-bldgs)] #:when (eq? s proxy-sig-bldg)) 1))] ; physics: 2-Rax / multi-Gate proxy requires >= 2 started
+                       [else 1])] ; physics: single-tech proxy (Stargate/Robo/Cannon/Spine) requires >= 1 started
+                    [proxy-tech-unstarted?
+                     (and early-proxy-cheese?
+                          proxy-sig-bldg
+                          (> proxy-sig-req-cnt 0)
+                          (< (count-equivalent-structures (bo-eval-world-total-buildings world) proxy-sig-bldg)
+                             proxy-sig-req-cnt))]
+                    [home-invade-combat-cnt (fp-inner-home-enemy-combat-count fp anchors-bo)]
+                    [vc-pre-spawn-proxy-stall-bailout?
+                     (and (>= frame BO-VC-PRE-SPAWN-STALL-FR) ; pro-data: >= 2:15 (3024f) pre-spawn proxy-stall / invasion bailout
+                          early-proxy-cheese?
+                          (not enemy-dying-1base?)
+                          (not pz-decisive-wipe?)
+                          (or (and proxy-tech-unstarted?
+                                   (or (not sig-unit) (not sig-unit-ready?)))
+                              (and (not sig-unit-ready?)
+                                   (>= home-invade-combat-cnt BO-VC-HOME-INVADE-MIN-CNT))))]) ; physics: >= 2 invading combat units before proxy produces
+               (or vc-pre-spawn-proxy-stall-bailout?
+                   vc-pz-bailout?
                    vc-t-bailout?
                    (and sig-unit-ready-or-expired?
                         (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
@@ -1691,9 +1757,11 @@
              (and (memq race '(Protoss Zerg))
                   (or (>= frame BO-VC-PZ-BAILOUT-TRADE-FR) ; pro-data: >= 3:45 vc Protoss/Zerg followup hands off immediately to unclamped macro
                       (and (eq? eff-branch-reason 'cheese-deflected-followup)
-                           (>= frame BO-VC-PZ-ZERO-DMG-BAIL-FR)))) ; pro-data: >= 2:30 zero-damage deflected vc P/Z cheese hands off immediately to macro
+                           (>= frame BO-VC-PRE-SPAWN-STALL-FR)))) ; pro-data: >= 2:15 stalled/deflected vc P/Z cheese hands off immediately once core prereqs ready
              (and (eq? race 'Terran)
-                  (>= frame BO-VC-T-BAILOUT-TRADE-FR)) ; pro-data: >= 2:45 vc Terran followup hands off immediately to unclamped macro for Natural CC
+                  (or (>= frame BO-VC-T-BAILOUT-TRADE-FR) ; pro-data: >= 2:45 vc Terran followup hands off immediately to unclamped macro for Natural CC
+                      (and (eq? eff-branch-reason 'cheese-deflected-followup)
+                           (>= frame BO-VC-PRE-SPAWN-STALL-FR)))) ; pro-data: >= 2:15 stalled/deflected vc Terran proxy hands off immediately once Barracks ready
              (and (>= frame 4032) ; pro-data: >= 3:00 (4032f) post-fallback 2-base recovery hands off to full macro scaling (#5185025)
                   (>= (bo-eval-world-total-bases world) 2))
              (>= frame BO-CHEESE-REC-HANDOFF-FR))))

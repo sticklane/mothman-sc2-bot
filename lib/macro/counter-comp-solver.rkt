@@ -601,10 +601,25 @@
   (define enemy-air-combat-sup (max raw-enemy-air-combat-sup (max 0.0 (exact->inexact extra-air-sup))))
   (define enemy-colossus-sup (* 6.0 (ht-fl enemy-dist 'colossus 0.0))) ; sc2-constant: 6.0 supply per Colossus (air-targetable)
   (define eff-enemy-viking-threat-sup (+ enemy-air-combat-sup enemy-colossus-sup))
-  ;; W48-OPEN-3: Across a Siege Tank line (`siege-tank >= 2` + real Viking/Liberator/Banshee air-control),
-  ;; short-range ground Marines/Cyclones cannot provide air-superiority vision against Vikings/Liberators!
-  ;; Mass Battlecruisers (`>= 4` BCs) retain full Thor AA credit so Thors are never starved by Vikings.
+  ;; W48-OPEN-3 + W57-P0-1 (#5185742/#5185744/#5185276): Across a Siege Tank line (`siege-tank >= 2`
+  ;; + real Viking/Liberator/Banshee air-control), short-range ground Marines/Cyclones cannot contest
+  ;; flying Tank vision. Against heavy capital air (`tempest + carrier + battlecruiser + brood-lord >= 12`
+  ;; supply), scale total AA parity smoothly from 1.25x to 1.80x, discount short-range Marine/Cyclone AA
+  ;; credit against 10-14t / 3-armor capital hulls while retaining full 11t Thor HIP credit, and cap
+  ;; non-Viking credit at 50% so multi-Starport Vikings surge to >= 12 muster parity alongside Thors!
   (define enemy-bc-cnt-aa (ht-fl enemy-dist 'battlecruiser 0.0))
+  (define enemy-cap-air-sup-aa
+    (+ (* 4.0 (ht-fl enemy-dist 'tempest 0.0)) ; sc2-constant: 4.0 supply per Tempest
+       (* 6.0 (ht-fl enemy-dist 'carrier 0.0)) ; sc2-constant: 6.0 supply per Carrier
+       (* 6.0 enemy-bc-cnt-aa) ; sc2-constant: 6.0 supply per Battlecruiser
+       (* 4.0 (+ (ht-fl enemy-dist 'brood-lord 0.0) (ht-fl enemy-dist 'broodlord 0.0))) ; sc2-constant: 4.0 supply per Brood Lord
+       (* 8.0 (ht-fl enemy-dist 'mothership 0.0)))) ; sc2-constant: 8.0 supply per Mothership
+  (define heavy-cap-air-aa?
+    (>= enemy-cap-air-sup-aa 12.0)) ; physics: W57-P0-1 >= 12 supply capital air demands 1.39x..1.80x Thor+Viking AA parity
+  (define aa-parity-target-aa
+    (if heavy-cap-air-aa?
+        (+ 1.25 (* 0.55 (clamp-fl (/ (- enemy-cap-air-sup-aa 8.0) 16.0) 0.0 1.0))) ; physics: smooth ramp 1.39x at 12 sup -> 1.80x at >= 24 cap-air sup
+        1.25)) ; physics: 1.25x baseline proportional AA parity target
   (define tank-line-air-war?
     (and (>= enemy-tank-cnt 2.0) ; physics: >= 2 Siege Tanks form 13t ground-denial splash zone
          (>= enemy-air-combat-sup 4.0) ; physics: >= 4.0 enemy air-control supply contests Tank-line vision
@@ -613,18 +628,24 @@
     (if tank-line-air-war?
         (/ 1.0 (+ 1.0 (* 0.65 enemy-tank-cnt))) ; physics: continuous Siege Tank ground-AA lockout decay
         1.0))
+  (define cap-air-short-gnd-aa-mult
+    (if heavy-cap-air-aa? 0.35 1.0)) ; physics: 5t Marines/Cyclones discounted vs 10-14t / 3-armor capital air fleets
   (define raw-non-viking-aa-sup
     (+ (if ignore-ground-aa?
            0.0
-           (+ (* tank-line-gnd-aa-mult (+ ally-marine-aa-base ally-cyclone-aa-base))
-              (* (if tank-line-air-war? 0.55 1.0) ally-thor-aa-base))) ; physics: slow Thor cannot contest flying Tank vision
+           (+ (* tank-line-gnd-aa-mult cap-air-short-gnd-aa-mult (+ ally-marine-aa-base ally-cyclone-aa-base))
+              (* (if (and tank-line-air-war? (not heavy-cap-air-aa?)) 0.55 1.0) ally-thor-aa-base))) ; physics: full 11t Thor HIP AA credit vs capital air
        ally-bc-aa-base))
-  ;; Non-Viking AA credits up to 65% of flying air-combat supply normally, dropping to <= 20%
-  ;; in Tank-line air-superiority wars (`enemy-air-combat-sup >= 6.0` + `siege-tank >= 2`), 0% for Colossus.
+  ;; Non-Viking AA credits up to 65% normally, <= 50% vs >= 12 supply capital air (preserving Viking muster mass
+  ;; alongside Thors), <= 20% in Tank-line air-superiority wars, 0% for Colossus.
   (define non-viking-aa-cap-frac
-    (if (and tank-line-air-war? (>= enemy-air-combat-sup 6.0))
-        0.20 ; physics: flying Viking air-control required to hold Tank-line vision parity
-        0.65)) ; physics: continuous ground+BC AA share against flying targets
+    (cond
+      [(and tank-line-air-war? (>= enemy-air-combat-sup 6.0))
+       0.20] ; physics: flying Viking air-control required to hold Tank-line vision parity
+      [heavy-cap-air-aa?
+       0.50] ; physics: W57-P0-1 reserve >= 50%+ of capital-air AA parity for flying Viking surge alongside Thors
+      [else
+       0.65])) ; physics: continuous ground+BC AA share against flying targets
   (define non-viking-aa-credit-sup
     (min (* non-viking-aa-cap-frac enemy-air-combat-sup) raw-non-viking-aa-sup))
   (define ally-total-aa-eff-sup (+ ally-viking-sup non-viking-aa-credit-sup))
@@ -636,7 +657,7 @@
     (* 2.5 eff-enemy-viking-threat-sup)) ; physics: W54-P0-4B strict <= 2.5x enemy capital-air + Colossus + air-combat supply ceiling
   (define viking-target-sup-cap
     (min hard-viking-sup-ceiling
-         (max 0.0 (- (* 1.25 eff-enemy-viking-threat-sup) non-viking-aa-credit-sup)))) ; physics: 1.25x proportional AA parity target minus non-Viking AA share, strictly <= 2.5x threat supply
+         (max 0.0 (- (* aa-parity-target-aa eff-enemy-viking-threat-sup) non-viking-aa-credit-sup)))) ; physics: proportional AA parity target minus non-Viking AA share, strictly <= 2.5x threat supply
   (values eff-enemy-viking-threat-sup
           enemy-air-combat-sup
           enemy-colossus-sup
@@ -2202,9 +2223,23 @@
               (>= (macro-step-input-frame input) 12096) ; pro-data: >= 9:00 (12096f @ 22.4fps) ZvT heavy-Tank BroodLord+Viper escalation window
               (>= e-tank-cnt-sc 6.0) ; physics: >= 6 Siege Tanks form overlapping 13t splash walls requiring BroodLord+Viper
               (< (/ air-val (max 1.0 tot-e-val)) 0.55))) ; physics: ground/mixed Tank army (never override pure air emergency)
+       (define e-reaper-cnt-sc
+         (max (ht-fl enemy-dist 'reaper 0.0)
+              (if (frame-perception? fp-sc-all)
+                  (exact->inexact (fp-enemy-count fp-sc-all 'reaper))
+                  0.0)))
+       (define early-mass-reaper-sc?
+         (and (< (macro-step-input-frame input) 8064) ; pro-data: W57-P0-3 < 6:00 (8064f @ 22.4fps) early mass-Reaper response window (#5185191)
+              (>= e-reaper-cnt-sc 3.0))) ; physics: >= 3 confirmed Reapers demand immediate ranged/fast anti-Reaper defense
+       (define enemy-cap-air-sup-sc
+         (+ (* 4.0 (ht-fl enemy-dist 'tempest 0.0)) ; sc2-constant: 4.0 supply per Tempest
+            (* 6.0 (ht-fl enemy-dist 'carrier 0.0)) ; sc2-constant: 6.0 supply per Carrier
+            (* 6.0 (ht-fl enemy-dist 'battlecruiser 0.0)) ; sc2-constant: 6.0 supply per Battlecruiser
+            (* 4.0 (+ (ht-fl enemy-dist 'brood-lord 0.0) (ht-fl enemy-dist 'broodlord 0.0))) ; sc2-constant: 4.0 supply per Brood Lord
+            (* 8.0 (ht-fl enemy-dist 'mothership 0.0)))) ; sc2-constant: 8.0 supply per Mothership
        (define role-mult
          (cond
-           [(and (eq? u 'reaper) (> tot-e-val 250.0)) 0.20] ; pro-data: Reaper scout role past opening
+           [(and (eq? u 'reaper) (> tot-e-val 250.0) (not early-mass-reaper-sc?)) 0.20] ; pro-data: Reaper scout role past opening (lifted vs early mass Reapers)
            [pvzt-1sg-zero-air-void-suppress? 0.0] ; physics: unconditionally suppress 1-Stargate VoidRay vs 0-air Zerg/Terran
            [pvp-pure-gnd-void-suppress?
             (if (= n-sg-sc 1) 0.05 0.28)] ; physics: suppress lone 1-Stargate Void Ray into Hydralisk/Marine/Stalker AA
@@ -2324,8 +2359,13 @@
                        (= veh-upg-cnt-sc 0)
                        (or (not (memq u '(hellbat hellion)))
                            (and (< zealot-val-share-sc 0.45)
-                                (< light-gnd-share-sc 0.65))) ; physics: >= 65% Light ground or >= 45% Zealot lifts 0.38x flame damper
-                       (or (not (eq? u 'thor)) (< cap-air-val-share 0.20)))
+                                (< light-gnd-share-sc 0.65)
+                                (not early-mass-reaper-sc?))) ; physics: >= 65% Light ground / >= 45% Zealot / <6:00 mass Reapers lifts 0.38x damper
+                       (or (not (eq? u 'cyclone))
+                           (not early-mass-reaper-sc?)) ; physics: W57-P0-3 early mass Reapers lifts Cyclone Lock-On damper
+                       (or (not (eq? u 'thor))
+                           (and (< cap-air-val-share 0.20)
+                                (< enemy-cap-air-sup-sc 12.0)))) ; physics: W57-P0-1 >= 12 supply capital air lifts 0.38x Thor damper
                   0.38] ; governor-param: prevent 1 un-upgraded Factory from evicting 3..8 Barracks Bio + Ghost
                  [else 1.0]))))
 
@@ -2473,13 +2513,21 @@
                       (and (eq? u 'battlecruiser) (>= e-tempest-cnt-sc 10.0)))) ; physics: >= 10 Tempests volley-1-shot even Tactical Jump BCs
              0.59 ; physics: base Lanchester exponent for Massive capitals outranged by Tempests
              (+ 0.59 (* 0.07 cap-air-val-share)))) ; physics: 0.59..0.66 Lanchester exponent vs capital air
+       (define terran-aa-parity-tgt-sc
+         (if (>= enemy-cap-air-sup-sc 12.0)
+             (+ 1.25 (* 0.55 (clamp-fl (/ (- enemy-cap-air-sup-sc 8.0) 16.0) 0.0 1.0))) ; physics: W57-P0-1 scales AA parity target smoothly from 1.39x to 1.80x vs heavy capital air
+             1.25)) ; physics: baseline 1.25x proportional AA parity target
        (define terran-viking-parity-mult
          (if (and (eq? race 'Terran) (memq u '(viking viking-fighter)))
              (cond
                [(<= t-vik-threat-sup 0.1)
                 0.05] ; physics: zero enemy air-combat + Colossus threat decays air-only Viking
-               [(> t-aa-parity-ratio 1.25)
-                (exp (- (* 4.5 (- t-aa-parity-ratio 1.25))))] ; physics: smooth exponential decay once allied AA >= 1.25x proportional parity
+               [(> t-aa-parity-ratio terran-aa-parity-tgt-sc)
+                (exp (- (* 4.5 (- t-aa-parity-ratio terran-aa-parity-tgt-sc))))] ; physics: smooth exponential decay once allied AA >= proportional parity target
+               [(>= enemy-cap-air-sup-sc 12.0) ; physics: W57-P0-1 heavy capital air boosts Viking muster surge smoothly below parity
+                (let ([cap-def (clamp-fl (/ (- terran-aa-parity-tgt-sc t-aa-parity-ratio) terran-aa-parity-tgt-sc) 0.0 1.0)]
+                      [cap-load (clamp-fl (/ (- enemy-cap-air-sup-sc 8.0) 16.0) 0.25 1.80)]) ; physics: continuous capital-air fleet intensity
+                  (+ 1.0 (* 1.10 cap-def (+ 0.55 (* 0.45 cap-load)))))]
                [(and (>= t-vik-threat-sup 4.0) ; physics: real air-combat/air-control threat below parity boosts Viking air superiority
                      (< (ht-fl enemy-dist 'battlecruiser 0.0) 4.0) ; physics: mass BCs (>= 4) keep Thor HIP parity alongside Vikings
                      (or (>= e-tank-cnt-sc 2.0) (>= t-vik-threat-sup 6.0)))
@@ -2487,6 +2535,29 @@
                       [tank-vis-w (clamp-fl (/ e-tank-cnt-sc 4.0) 0.0 1.0)]) ; physics: Siege Tank lines amplify flying vision priority
                   (+ 1.0 (* 1.35 air-ctrl-def (+ 0.45 (* 0.85 tank-vis-w)))))]
                [else 1.0])
+             1.0))
+       ;; W57-P0-1 (#5185742/#5185744/#5185276): Terran Anti-Capital-Air Thor High-Impact Payload (11t vs Massive)
+       ;; + Viking Surge. Against >= 12 supply Tempests/BCs/Carriers/BroodLords, scales Thor target supply
+       ;; smoothly to ~36-60 supply (6-10 Thors at >= 24 cap-air supply) with continuous exponential saturation
+       ;; above proportional target, while keeping Battlecruisers from starving Thors!
+       (define terran-anti-cap-air-mult
+         (if (and (eq? race 'Terran) (>= enemy-cap-air-sup-sc 12.0)) ; physics: >= 12 supply capital air activates Thor HIP + Viking surge
+             (let* ([cap-load-t (clamp-fl (/ (- enemy-cap-air-sup-sc 8.0) 16.0) 0.25 2.25)] ; physics: continuous capital-air intensity (1.0 at 24 sup)
+                    [thor-tgt-sup-sc (clamp-fl (* 1.50 enemy-cap-air-sup-sc) 18.0 60.0)] ; physics: continuous supply-proportional Thor target (~36-60 sup at >= 24 cap-air)
+                    [live-thor-sup-sc (* 6.0 (exact->inexact (count-equivalent-units units 'thor)))] ; sc2-constant: 6.0 supply per Thor
+                    [thor-sat-decay
+                     (exp (- (* 2.2 (max 0.0 (/ (- live-thor-sup-sc thor-tgt-sup-sc)
+                                                (max 18.0 thor-tgt-sup-sc))))))] ; physics: smooth saturation above proportional Thor supply
+                    [thor-underbuilt? (< live-thor-sup-sc (* 0.65 thor-tgt-sup-sc))])
+               (case u
+                 [(thor)
+                  (* (+ 1.85 (* 0.90 cap-load-t)) thor-sat-decay)] ; physics: 11t High-Impact Payload +25 vs Massive crushes Tempests/BCs/Carriers/BLs
+                 [(battlecruiser)
+                  (if (or (>= e-tempest-cnt-sc 3.0)
+                          (and (not (eq? (macro-step-input-enemy-race input) 'Terran)) thor-underbuilt?))
+                      0.55 ; physics: do not starve 11t HIP Thors into 14t anti-Massive Tempests or non-TvT capital air before Thor core forms
+                      1.0)]
+                 [else 1.0]))
              1.0))
        (define protoss-anti-bc-mult
          (if (and (eq? race 'Protoss) (>= e-bc-confirmed-sc 1.0)) ; physics: >= 1 confirmed Battlecruiser prioritizes VoidRay+Tempest+BlinkStalker
@@ -2856,19 +2927,97 @@
                    (+ 1.25 (clamp-fl (/ cor-def-sc 12.0) 0.0 1.40)) ; physics: smooth ramp proportional to 1.5x Corruptor floor deficit
                    1.0))
              1.0))
+       ;; W57-P1-4 (#5185275): PvT Zero-Void-Ray Discipline vs Terran Cyclone/Viking/WidowMine Mech.
+       ;; Lock-On Cyclones + 9t Armored-bonus Vikings + Widow Mine AoE splash annihilate 250M/150G Armored Void Rays;
+       ;; suppress Void Rays to 0 whenever Cyclone+Viking+WidowMine >= 8 supply with < 2 Battlecruisers and favor
+       ;; Immortal + Blink Stalker + Disruptor + Archon/Colossus instead!
+       (define enemy-terran-vik-cnt-sc
+         (+ (ht-fl enemy-dist 'viking-fighter 0.0)
+            (ht-fl enemy-dist 'viking 0.0)
+            (ht-fl enemy-dist 'viking-assault 0.0)))
+       (define enemy-terran-cvw-mech-sup-sc
+         (if (eq? enemy-race-sc 'Terran)
+             (+ (* 3.0 (ht-fl enemy-dist 'cyclone 0.0)) ; sc2-constant: 3.0 supply per Cyclone
+                (* 2.0 enemy-terran-vik-cnt-sc) ; sc2-constant: 2.0 supply per Viking
+                (* 2.0 (+ (ht-fl enemy-dist 'widow-mine 0.0)
+                          (ht-fl enemy-dist 'widow-mine-burrowed 0.0)))) ; sc2-constant: 2.0 supply per Widow Mine
+             0.0))
+       (define pvt-cvw-mech-active-sc?
+         (and (eq? race 'Protoss)
+              (eq? enemy-race-sc 'Terran)
+              (< e-bc-confirmed-sc 2.0) ; physics: < 2 Battlecruisers (Cyclone/Viking/Mine Mech shreds Void Rays)
+              (>= enemy-terran-cvw-mech-sup-sc 8.0))) ; physics: >= 8 supply Cyclone+Viking+WidowMine Mech demands zero Void Rays (#5185275)
+       (define pvt-cvw-mech-mult
+         (if pvt-cvw-mech-active-sc?
+             (let ([mech-load (clamp-fl (/ (- enemy-terran-cvw-mech-sup-sc 6.0) 20.0) 0.25 1.80)]) ; physics: continuous Mech threat intensity
+               (case u
+                 [(void-ray)  0.0] ; physics: W57-P1-4 zero Void Rays vs Cyclone+Viking+WidowMine Mech (#5185275)
+                 [(immortal)  (+ 1.0 (* 0.65 mech-load))] ; physics: 50 Armored dmg + 100-HP Barrier crushes Cyclones & Mech ground
+                 [(stalker)   (+ 1.0 (* 0.55 mech-load) (if (memq 'blink r-upgs) 0.25 0.12))] ; physics: Blink cancels Lock-On, outranges Mines & kills Vikings
+                 [(disruptor) (+ 1.0 (* 0.60 mech-load))] ; physics: 13.5t Purification Nova deletes Cyclones + burrowed Widow Mines safely
+                 [(archon)    (+ 1.0 (* 0.35 mech-load))] ; physics: non-Armored 350-shield splash tanks Widow Mine bursts
+                 [(colossus)  (if (>= enemy-terran-vik-cnt-sc 10.0) ; physics: >= 10 Vikings air-snipes tall Colossi -> lean Immortal/Stalker/Disruptor/Archon
+                                  1.0
+                                  (+ 1.0 (* 0.35 mech-load)))] ; physics: 9t Thermal Lance clears Mines & light Mech support
+                 [else        1.0]))
+             1.0))
+       ;; W57-P0-3 (#5185191): Early (< 6:00 / 8064f) Anti-Mass-Reaper Response (>= 3 Confirmed Reapers).
+       ;; Cliff-jumping 5.25-speed Combat Drugs Reapers shred workers and slow/greedy tech; prioritize immediate
+       ;; ranged/mobile home defenders across all three races (Protoss Stalker; Terran Hellion/Cyclone/Marauder/Reaper;
+       ;; Zerg Queen + Speedling/Roach) ahead of greedy T2/T3 tech!
+       (define early-mass-reaper-mult
+         (if early-mass-reaper-sc?
+             (let ([reaper-ramp (clamp-fl (* 0.12 (- e-reaper-cnt-sc 3.0)) 0.0 0.65)]) ; physics: continuous mass-Reaper pressure ramp
+               (case race
+                 [(Protoss)
+                  (case u
+                    [(stalker) (+ 1.65 reaper-ramp)] ; physics: 6t 4.13-spd Stalker shuts down cliff-jumping Reapers
+                    [(adept)   1.20] ; physics: ranged Light bonus secondary anti-Reaper cover
+                    [(zealot)  0.05] ; physics: slow 2.25-spd melee Zealot kited indefinitely across cliffs
+                    [(sentry)  0.10] ; physics: low-DPS Sentry fails against mass Reaper bursts
+                    [(immortal) 0.05] ; physics: slow 3.15-spd Armored walker kited by Light Reapers
+                    [(oracle void-ray phoenix tempest carrier colossus disruptor high-templar dark-templar archon)
+                     0.05] ; physics: greedy Stargate/Robo/Templar tech starves Stalkers during < 6:00 Reaper flood
+                    [else      1.0])]
+                 [(Terran)
+                  (case u
+                    [(hellion)  (+ 1.70 reaper-ramp)] ; physics: 5.95-spd +6 vs Light linear flame intercepts & melts Reapers
+                    [(cyclone)  (+ 1.55 reaper-ramp)] ; physics: 4.72-spd 7t Lock-On chases cliff-jumping Reapers
+                    [(marauder) (+ 1.45 (* 0.60 reaper-ramp))] ; physics: Armored hull + Concussive Shells stops Reaper dives
+                    [(reaper)   (if (or (> (count-equivalent-structures tot 'factory) 0)
+                                        (>= (macro-step-input-gas input) 150)) ; physics: do not burn 50G on home Reaper before 100G Factory starts
+                                    1.35
+                                    0.75)] ; physics: preserve Vespene for Factory Hellions/Cyclones while naked Barracks trains 0G Marines
+                    [(widow-mine banshee liberator raven battlecruiser thor)
+                     0.25] ; physics: slow/greedy tech starves fast anti-Reaper home defense (keep ready Siege Tank intact)
+                    [else       1.0])]
+                 [(Zerg)
+                  (case u
+                    [(queen)    (+ 1.65 reaper-ramp)] ; physics: 5t ranged anti-Reaper + Transfuse + 0-Larva creep defense
+                    [(zergling) (if (or (memq 'metabolic-boost r-upgs) (memq 'metabolic-boost p-upgs))
+                                    (+ 1.55 reaper-ramp) ; physics: Metabolic Boost Speedlings surround & kill Reapers
+                                    1.20)]
+                    [(roach)    (+ 1.50 reaper-ramp)] ; physics: 145-HP 1-armor ranged hull shrugs off 4x2 Reaper pistols
+                    [(baneling mutalisk lurker hydralisk corruptor infestor swarm-host)
+                     0.20] ; physics: greedy tech starves Queen + Speedling/Roach home defense
+                    [else       1.0])]
+                 [else 1.0]))
+             1.0))
        (define lanchester-eff
          (/ (* w-fund (expt (max 0.0 (* (max 0.0 d-out) ehp-eff)) lanch-exp)) c-eff))
        (values u (* lanchester-eff caster-damp role-mult bio-infra-mult fort-wall-mult
                     protoss-overprod-clamp-mult terran-anti-zealot-mult
                     terran-anti-phoenix-mult terran-anti-muta-mult
-                    terran-viking-parity-mult protoss-anti-bc-mult
+                    terran-viking-parity-mult terran-anti-cap-air-mult
+                    protoss-anti-bc-mult
                     protoss-anti-tank-mult sentry-dps-floor-mult
                     anti-pf-mult zerg-anti-tank-mult zerg-baneling-ratio-sat-mult
                     zvz-roach-muta-mult
                     pvz-anti-lurker-mult pvp-robo-splash-mult
                     medivac-bio-sat-mult ghost-threat-parity-mult
                     terran-tvp-anti-bc-mult
-                    pvt-bio-core-mult zvp-corruptor-floor-mult)))]))
+                    pvt-bio-core-mult pvt-cvw-mech-mult
+                    early-mass-reaper-mult zvp-corruptor-floor-mult)))]))
 
 (define (default-race-prior race)
   (case race
@@ -3039,9 +3188,30 @@
             (>= enemy-tvt-air-ctrl-sup-cm 4.0) ; physics: >= 4.0 enemy Viking/Liberator/Banshee/vision air-control supply
             (let ([vp (assq 'viking-fighter combat-pos-pairs)])
               (and vp (> (cdr vp) 0.15) vp)))) ; physics: skip parity-decayed Vikings once AA parity is met
+     (define enemy-cap-air-sup-cm
+       (+ (* 4.0 (ht-fl enemy-dist 'tempest 0.0)) ; sc2-constant: 4.0 supply per Tempest
+          (* 6.0 (ht-fl enemy-dist 'carrier 0.0)) ; sc2-constant: 6.0 supply per Carrier
+          (* 6.0 e-bc-cnt-cm) ; sc2-constant: 6.0 supply per Battlecruiser
+          (* 4.0 (+ (ht-fl enemy-dist 'brood-lord 0.0) (ht-fl enemy-dist 'broodlord 0.0))) ; sc2-constant: 4.0 supply per Brood Lord
+          (* 8.0 (ht-fl enemy-dist 'mothership 0.0)))) ; sc2-constant: 8.0 supply per Mothership
+     (define terran-heavy-cap-air-pin-cm?
+       (and (eq? race 'Terran)
+            (>= enemy-cap-air-sup-cm 12.0))) ; physics: W57-P0-1 >= 12 supply capital air pins Thor HIP + Viking surge
+     (define enemy-terran-cvw-mech-sup-cm
+       (+ (* 3.0 (ht-fl enemy-dist 'cyclone 0.0)) ; sc2-constant: 3.0 supply per Cyclone
+          (* 2.0 (+ (ht-fl enemy-dist 'viking-fighter 0.0)
+                    (ht-fl enemy-dist 'viking 0.0)
+                    (ht-fl enemy-dist 'viking-assault 0.0))) ; sc2-constant: 2.0 supply per Viking
+          (* 2.0 (+ (ht-fl enemy-dist 'widow-mine 0.0)
+                    (ht-fl enemy-dist 'widow-mine-burrowed 0.0))))) ; sc2-constant: 2.0 supply per Widow Mine
+     (define pvt-cvw-mech-cm?
+       (and (eq? race 'Protoss)
+            (< e-bc-cnt-cm 2.0) ; physics: W57-P1-4 < 2 BCs with Cyclone+Viking+Mine Mech suppresses Void Rays
+            (>= enemy-terran-cvw-mech-sup-cm 8.0))) ; physics: >= 8 supply Cyclone+Viking+WidowMine Mech
      (define protoss-anti-bc-pin-cm?
        (and (eq? race 'Protoss)
-            (>= e-bc-cnt-cm 1.0))) ; physics: >= 1 Battlecruiser pins VoidRay+Tempest+Stalker into comp-mix
+            (>= e-bc-cnt-cm 1.0)
+            (not pvt-cvw-mech-cm?))) ; physics: >= 1 Battlecruiser pins VoidRay+Tempest+Stalker unless Cyclone/Viking/Mine Mech dominates with < 2 BCs
      (define protoss-late-anti-tank-wing-cm?
        (and (eq? race 'Protoss)
             (>= e-tank-cnt-cm 8.0) ; physics: W55-P0-1B >= 8 Siege Tanks past 10:00 pins Tempest/Carrier wing (#5185902)
@@ -3339,8 +3509,20 @@
                        l16)]
               [l18 (if (and ptk-cr-p (not (assq 'carrier l17)))
                        (append l17 (list ptk-cr-p)) ; physics: W55-P0-1B pin Carrier wing against >= 8 Siege Tanks past 10:00
-                       l17)])
-         l18))
+                       l17)]
+              [tcap-thor-p (and terran-heavy-cap-air-pin-cm?
+                                (let ([thp (assq 'thor combat-pos-pairs)])
+                                  (and thp (> (cdr thp) 0.05) thp)))] ; physics: W57-P0-1 pin 11t HIP Thor against >= 12 supply capital air
+              [tcap-vik-p (and terran-heavy-cap-air-pin-cm?
+                               (let ([vp (assq 'viking-fighter combat-pos-pairs)])
+                                 (and vp (> (cdr vp) 0.15) vp)))] ; physics: W57-P0-1 pin Viking surge alongside Thors (skips parity-saturated Vikings)
+              [l19 (if (and tcap-thor-p (not (assq 'thor l18)))
+                       (append l18 (list tcap-thor-p))
+                       l18)]
+              [l20 (if (and tcap-vik-p (not (assq 'viking-fighter l19)))
+                       (append l19 (list tcap-vik-p))
+                       l19)])
+         l20))
      (define max-sc (cdar top-k))
      (define ghost-hv-sup-cm (enemy-ghost-high-value-threat-sup enemy-dist))
      (define v-protoss-emp-cm
@@ -3378,6 +3560,10 @@
          (define raw-norm (/ (cdr p) (max 1e-6 max-sc)))
          (define norm
            (cond
+             [(and terran-heavy-cap-air-pin-cm? (eq? u 'thor))
+              (max raw-norm (clamp-fl (+ 0.86 (* 0.004 (- enemy-cap-air-sup-cm 12.0))) 0.86 0.96))] ; physics: W57-P0-1 scale 11t HIP Thor share smoothly (~36-60 sup at >= 24 cap-air)
+             [(and terran-heavy-cap-air-pin-cm? (eq? u 'viking-fighter) (>= raw-norm 0.18))
+              (max raw-norm (clamp-fl (+ 0.84 (* 0.004 (- enemy-cap-air-sup-cm 12.0))) 0.84 0.94))] ; physics: W57-P0-1 surge multi-Starport Vikings alongside Thors below AA parity
              [(and top-aa-air-pair (eq? u (car top-aa-air-pair)))
               (max raw-norm (* 0.85 (min 1.0 (* 1.6 air-share))))] ; physics: anchor air-superiority counter vs mixed capital air
              [(and terran-tvt-air-ctrl-pair (eq? u 'viking-fighter) (>= raw-norm 0.25))
@@ -3879,12 +4065,14 @@
          (if (frame-perception? fp)
              (exact->inexact (for/sum ([s (in-list syms)]) (fp-enemy-count fp s)))
              0.0)))
-  (define stealth-val
+  (define mobile-cloak-stealth-val
     (+ (* 275.0 (stealth-u-cnt 'ghost)) ; physics: 150M+125G Ghost stealth/nuke value
-       (* 100.0 (stealth-u-cnt 'widow-mine 'widow-mine-burrowed)) ; physics: 75M+25G Widow Mine burrow value
        (* 250.0 (stealth-u-cnt 'banshee)) ; physics: 150M+100G Banshee cloak value
        (* 250.0 (stealth-u-cnt 'dark-templar)) ; physics: 125M+125G Dark Templar cloak value
        (* 300.0 (stealth-u-cnt 'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed)))) ; physics: 150M+150G Lurker burrow value
+  (define mine-stealth-val
+    (* 100.0 (stealth-u-cnt 'widow-mine 'widow-mine-burrowed))) ; physics: 75M+25G stationary ambush Widow Mine value
+  (define stealth-val (+ mobile-cloak-stealth-val mine-stealth-val))
   (define det-active-cloak?
     (or (>= cloak-risk 0.90) (>= stealth-val 400.0))) ; physics: >= 0.90 cloak posterior or >= 400 stealth/burrow value
   (define workers-det-cap
@@ -3902,6 +4090,8 @@
     (/ stealth-val (+ stealth-val 1200.0))) ; physics: smooth Michaelis-Menten stealth density saturation [0..1)
   (cond
     [(not det-active-cloak?) 2.0] ; physics: main + flank non-stealth vision roles saturate at 2.0 detectors
+    [(and (eq? race 'Protoss) (< mobile-cloak-stealth-val 100.0))
+     2.0] ; physics: W57-P1-4 stationary Widow-Mine-only / light-stealth Terran (0 Ghosts/Banshees/DTs/Lurkers) saturates at <= 2 live Observers (#5185275)
     [(eq? race 'Zerg)
      (max 2.0
           (+ 1.40
@@ -3982,12 +4172,14 @@
             (if (frame-perception? fp)
                 (exact->inexact (for/sum ([s (in-list syms)]) (fp-enemy-count fp s)))
                 0.0)))
-     (define enemy-stealth-val-det
+     (define mobile-cloak-val-det
        (+ (* 275.0 (det-stealth-cnt 'ghost)) ; physics: 150M+125G Ghost stealth value
-          (* 100.0 (det-stealth-cnt 'widow-mine 'widow-mine-burrowed)) ; physics: 75M+25G Widow Mine burrow value
           (* 250.0 (det-stealth-cnt 'banshee)) ; physics: 150M+100G Banshee cloak value
           (* 250.0 (det-stealth-cnt 'dark-templar)) ; physics: 125M+125G Dark Templar cloak value
           (* 300.0 (det-stealth-cnt 'lurker 'lurker-mp 'lurker-burrowed 'lurker-mp-burrowed)))) ; physics: 150M+150G Lurker burrow value
+     (define enemy-stealth-val-det
+       (+ mobile-cloak-val-det
+          (* 100.0 (det-stealth-cnt 'widow-mine 'widow-mine-burrowed)))) ; physics: 75M+25G Widow Mine burrow value
      (define ally-combat-sup-det (max 0.0 (- sup-used (exact->inexact workers-det))))
      (define active-army-cohorts-det (clamp-fl (/ ally-combat-sup-det 36.0) 0.75 2.75)) ; physics: ~1 mobile detection cohort per 36 combat supply
      (define enemy-cloak-pressure-det
@@ -3999,7 +4191,7 @@
        (if (eq? det-sym 'overseer)
            (exp (- (* 3.2 (max 0.0 (- overseer-cov-ratio 0.90))))) ; physics: smooth coverage-parity decay prevents 11-Overseer over-morph
            1.0))
-     ;; W51-P1-3 (#5186972): Smooth Observer loss-rate damping when Observers are repeatedly sniped
+     ;; W51-P1-3 (#5186972) + W57-P1-4 (#5185275): Smooth Observer loss-rate damping when Observers are repeatedly sniped
      (define prod-obs-det
        (if (eq? det-sym 'observer)
            (ht-int (macro-step-input-produced-unit-counts input) 'observer 0)
@@ -4011,6 +4203,8 @@
          [(<= lost-obs-det 0) 1.0]
          [(and (< enemy-stealth-val-det 200.0) (< cloak-risk 0.75))
           (/ 1.0 (+ 1.0 (* 0.85 (exact->inexact lost-obs-det))))] ; physics: strong loss-rate damping curbs Observer spam without confirmed cloak
+         [(and (>= have-det 1.0) (< mobile-cloak-val-det 100.0))
+          (/ 1.0 (+ 1.0 (* 0.55 (exact->inexact lost-obs-det))))] ; physics: W57-P1-4 Widow-Mine-only (0 Ghosts/Banshees/DTs) damps 2nd+ Observer re-buy losses while keeping 1st live Observer
          [(>= have-det 1.0)
           (/ 1.0 (+ 1.0 (* 0.28 (exact->inexact lost-obs-det))))] ; physics: preserve 1st Observer under real cloak while damping excess replacements
          [else 1.0]))
@@ -4079,8 +4273,8 @@
                        (<= open-robos 2))
                   (* 18.0 robo-heavy-deficit-ratio (max 1.0 have-det)) ; physics: Robo slot displacement cost vs needed Immortals/Colossi/Disruptors
                   0.0)
-              (if (and zero-cloak-threat-det? (>= have-det 2.0))
-                  (+ 24.0 (* 16.0 (- have-det 1.0))) ; physics: >= 2 Observers with 0 cloak/burrow threats saturates mobile recon
+              (if (and (or zero-cloak-threat-det? (< mobile-cloak-val-det 100.0)) (>= have-det 2.0))
+                  (+ 24.0 (* 16.0 (- have-det 1.0))) ; physics: W57-P1-4 >= 2 Observers with 0 Ghosts/Banshees/DTs/Lurkers saturates mine/recon detection (#5185275)
                   0.0)
               (if (and (>= have-det 2.0) ; physics: >= 2 live Observers cover main+flank before #3+ competes with Robo combat units
                        (> robo-heavy-deficit-ratio 0.25) ; physics: active Immortal/Colossus/Disruptor deficit raises Robo shadow price
@@ -5654,6 +5848,41 @@
                       (and sum (opponent-world-summary-requires-anti-air? sum))))
              (and ts (> (threat-summary-air-combat-cnt ts) 0)))))
 
+  (define enemy-reaper-cnt-main
+    (max (ht-fl enemy-dist 'reaper 0.0) (obs-enemy-unit-cnt-pre 'reaper)))
+  (define early-mass-reaper-threat?
+    (and (< frame 8064) ; pro-data: W57-P0-3 < 6:00 (8064f @ 22.4fps) early mass-Reaper pressure window (#5185191)
+         (>= enemy-reaper-cnt-main 3.0))) ; physics: >= 3 confirmed Reapers require immediate home CyberCore/Battery/Stalker or Hellion/Cyclone or Queen/Ling/Roach
+  (define enemy-tempest-cnt-main
+    (max (ht-fl enemy-dist 'tempest 0.0) (obs-enemy-unit-cnt-pre 'tempest)))
+  (define enemy-cap-air-sup-main
+    (+ (* 4.0 enemy-tempest-cnt-main) ; sc2-constant: 4.0 supply per Tempest
+       (* 6.0 (max (ht-fl enemy-dist 'carrier 0.0) (obs-enemy-unit-cnt-pre 'carrier))) ; sc2-constant: 6.0 supply per Carrier
+       (* 6.0 confirmed-bc-cnt-main) ; sc2-constant: 6.0 supply per Battlecruiser
+       (* 4.0 (max (+ (ht-fl enemy-dist 'brood-lord 0.0) (ht-fl enemy-dist 'broodlord 0.0))
+                   (+ (obs-enemy-unit-cnt-pre 'brood-lord) (obs-enemy-unit-cnt-pre 'broodlord)))) ; sc2-constant: 4.0 supply per Brood Lord
+       (* 8.0 (max (ht-fl enemy-dist 'mothership 0.0) (obs-enemy-unit-cnt-pre 'mothership))))) ; sc2-constant: 8.0 supply per Mothership
+  (define terran-heavy-cap-air-main?
+    (and (eq? race 'Terran)
+         (>= enemy-cap-air-sup-main 12.0))) ; physics: W57-P0-1 >= 12 supply capital air activates Thor HIP + multi-Starport Viking surge
+  (define thor-target-sup-main
+    (if terran-heavy-cap-air-main?
+        (clamp-fl (* 1.50 enemy-cap-air-sup-main) 18.0 60.0) ; physics: smooth supply-proportional Thor target (~36-60 sup / 6-10 Thors at >= 24 cap-air sup)
+        0.0))
+  (define enemy-terran-cvw-mech-sup-main
+    (if (eq? enemy-race 'Terran)
+        (+ (* 3.0 (max (ht-fl enemy-dist 'cyclone 0.0) (obs-enemy-unit-cnt-pre 'cyclone))) ; sc2-constant: 3.0 supply per Cyclone
+           (* 2.0 (max (+ (ht-fl enemy-dist 'viking-fighter 0.0) (ht-fl enemy-dist 'viking 0.0) (ht-fl enemy-dist 'viking-assault 0.0))
+                       (+ (obs-enemy-unit-cnt-pre 'viking-fighter) (obs-enemy-unit-cnt-pre 'viking) (obs-enemy-unit-cnt-pre 'viking-assault)))) ; sc2-constant: 2.0 supply per Viking
+           (* 2.0 (max (+ (ht-fl enemy-dist 'widow-mine 0.0) (ht-fl enemy-dist 'widow-mine-burrowed 0.0))
+                       (+ (obs-enemy-unit-cnt-pre 'widow-mine) (obs-enemy-unit-cnt-pre 'widow-mine-burrowed))))) ; sc2-constant: 2.0 supply per Widow Mine
+        0.0))
+  (define pvt-cvw-mech-main?
+    (and (eq? race 'Protoss)
+         (eq? enemy-race 'Terran)
+         (< confirmed-bc-cnt-main 2.0) ; physics: W57-P1-4 < 2 Battlecruisers with Cyclone+Viking+Mine Mech suppresses Void Rays (#5185275)
+         (>= enemy-terran-cvw-mech-sup-main 8.0))) ; physics: >= 8 supply Cyclone+Viking+WidowMine Mech
+
   (define cloak-risk (compute-cloak-threat-posterior input))
   (define promoted-tech-rev '())
   (define STRICT-SINGLETON-TECH-BLDG-SET
@@ -6159,6 +6388,48 @@
              (> (bo-cheese-meta-fallback-macro-sec cm-cc) 0.0)
              (>= (/ (exact->inexact frame) SC2-FASTER-FPS)
                  (bo-cheese-meta-fallback-macro-sec cm-cc))))) ; pro-data: post-cheese graduation unlocks root upgrades
+  ;; W57-P0-3 (#5185191): Unconditional < 6:00 Anti-Mass-Reaper Response (>= 3 Confirmed Reapers).
+  ;; Protoss immediately promotes home Gateway -> CyberneticsCore ('T0-survival) -> 1 mineral-line
+  ;; Shield Battery ('T0-survival) ahead of greedy tech/expand so continuous Stalkers shut down Reapers.
+  ;; Zerg accelerates Metabolic Boost on ready Spawning Pool; Terran accelerates Factory for Hellions/Cyclones.
+  (when (and early-mass-reaper-threat?
+             (not (eq? posture 'defend-worker-rush)))
+    (define eff-tot-mr (live-total-bldg-counts))
+    (case race
+      [(Protoss)
+       (cond
+         [(= (count-equivalent-structures eff-tot-mr 'gateway) 0)
+          (try-promote-tech! 'gateway 'T0-survival 'anti-mass-reaper-gateway)]
+         [(= (count-equivalent-structures eff-tot-mr 'cybernetics-core) 0)
+          (try-promote-tech! 'cybernetics-core 'T0-survival 'anti-mass-reaper-cybercore)]
+         [(and (> (count-equivalent-structures rdy 'cybernetics-core) 0)
+               (= (count-equivalent-structures eff-tot-mr 'shield-battery) 0)
+               (tech-prereqs-ready? 'shield-battery rdy units r-upgs))
+          (define sb-node (lookup-sc2-tech-node 'shield-battery))
+          (define anc-mr (macro-step-input-anchors-xy input))
+          (define minline-xy
+            (and (hash? anc-mr)
+                 (or (hash-ref anc-mr 'main #f) (hash-ref anc-mr 'base #f))))
+          (when sb-node
+            (define sb-req
+              (ledger-request 'shield-battery 'counter-comp 'T0-survival 'build
+                              (sc2-tech-node-min-cost sb-node) 0 0 'worker 0.0 1
+                              minline-xy 'anti-mass-reaper-mineral-battery))
+            (unless (ledger-try-commit! ledger sb-req)
+              (ledger-reserve! ledger sb-req)))])]
+      [(Terran)
+       (when (and (> (count-equivalent-structures rdy 'barracks) 0)
+                  (= (count-equivalent-structures eff-tot-mr 'factory) 0)
+                  (or (>= r-bases 2)
+                      (and (>= (resource-ledger-avail-min ledger) 150) ; sc2-constant: 150M Factory cost
+                           (>= (resource-ledger-avail-gas ledger) 100)))) ; sc2-constant: 100G Factory cost
+         (try-promote-tech! 'factory 'T1-core 'anti-mass-reaper-factory))]
+      [(Zerg)
+       (when (and (> (count-equivalent-structures rdy 'spawning-pool) 0)
+                  (not (tech-satisfied? 'metabolic-boost rdy tot units r-upgs p-upgs 1))
+                  (tech-prereqs-ready? 'metabolic-boost rdy units r-upgs))
+         (try-promote-tech! 'metabolic-boost 'T0-survival 'anti-mass-reaper-ling-speed))]))
+
   ;; Unconditional `'T1-core` Warp Gate research as soon as CyberneticsCore is ready (even pre-handoff, `#5183558`),
   ;; and `'T1-core` WeaponRefit (Yamato Cannon) on a ready FusionCore whenever BC is alive or in comp-mix (`#5183472`).
   (when (and (eq? race 'Protoss)
@@ -7663,6 +7934,19 @@
     (try-promote-tech! 'lair 'T1-core 'zvp-anti-colossus-skytoss-spire)
     (when (> (count-equivalent-structures rdy 'lair) 0)
       (try-promote-tech! 'spire 'T1-core 'zvp-anti-colossus-skytoss-spire)))
+  ;; W57-P0-1 (#5185742/#5185744/#5185276): Against >= 12 supply capital air (Tempest/BC/Carrier/BL),
+  ;; promote Factory -> Armory + Factory TechLab at T1-core so 11t HIP Thors unlock promptly alongside Vikings!
+  (when (and terran-heavy-cap-air-main?
+             (not (eq? posture 'defend-worker-rush))
+             (>= r-bases 2)) ; pro-data: >= 2 bases unlocks Armory + FactoryTechLab for anti-capital Thors
+    (define eff-tot-tcap (live-total-bldg-counts))
+    (when (= (count-equivalent-structures eff-tot-tcap 'factory) 0)
+      (try-promote-tech! 'factory 'T1-core 'terran-anti-cap-air-thor))
+    (when (> (count-equivalent-structures rdy 'factory) 0)
+      (when (= (count-equivalent-structures eff-tot-tcap 'armory) 0)
+        (try-promote-tech! 'armory 'T1-core 'terran-anti-cap-air-thor))
+      (when (= (count-equivalent-structures eff-tot-tcap 'factory-techlab) 0)
+        (try-promote-tech! 'factory-techlab 'T1-core 'terran-anti-cap-air-thor))))
   (define enemy-clump-gnd-cnt
     (for/fold ([bc 0.0]) ([(e cnt) (in-hash enemy-dist)])
       (if (and (not (or (unit-stat-bool e 'flying?) (sc2-unit-is-flying-sym? e)))
@@ -8122,7 +8406,15 @@
                                                (* 2.0 (exact->inexact (count-equivalent-units units 'corruptor)))) ; sc2-constant: 2.0 supply per Corruptor
                                             (* 2.0 zvz-muta-cnt-main)))))))) ; sc2-constant: 2.0 supply per Mutalisk -> defer ground-only T3 until AA covers flock
                (bo-handoff-spec-tech-chain handoff)))
+      (define protoss-reaper-hold-greedy-tech?
+        (and (eq? race 'Protoss)
+             early-mass-reaper-threat?
+             (< (count-equivalent-units units 'stalker)
+                (max 4 (inexact->exact (ceiling (* 0.65 enemy-reaper-cnt-main))))))) ; physics: W57-P0-3 defer greedy tech until Stalker defense covers Reapers
       (when (and next-tech
+                 (not (and protoss-reaper-hold-greedy-tech?
+                           (memq next-tech '(stargate robotics-facility twilight-council forge
+                                             fleet-beacon robotics-bay templar-archive dark-shrine))))
                  (tech-stage-econ-ready? next-tech)
                  (or (not imminent-home-danger?)
                      (let-values ([(act-s _m) (resolve-prereq-chain next-tech rdy eff-tot-hc units r-upgs p-upgs)])
@@ -8191,6 +8483,7 @@
                    (memq prereq-act-s '(lurker-den lurker-den-mp infestation-pit hive)))))
         (define hold-thor-armory-before-viking1?
           (and (eq? race 'Terran)
+               (not terran-heavy-cap-air-main?) ; physics: W57-P0-1 >= 12 supply capital air never delays Armory/FactoryTechLab for Thors
                (memq u '(thor raven battlecruiser))
                (> (count-equivalent-structures rdy 'starport) 0)
                (= (+ (count-equivalent-units units 'viking-fighter)
@@ -8198,6 +8491,15 @@
                   0)
                (or (< (resource-ledger-avail-min ledger) 450) ; physics: < 450M starts Viking #1 + 2nd Starport before Armory/TechLab
                    (< (resource-ledger-avail-gas ledger) 225)))) ; physics: < 225G preserves 75G Viking #1 + 100G Starport #2
+        (define block-protoss-reaper-greedy-tech?
+          (and (eq? race 'Protoss)
+               early-mass-reaper-threat?
+               (< (count-equivalent-units units 'stalker)
+                  (max 4 (inexact->exact (ceiling (* 0.65 enemy-reaper-cnt-main))))) ; physics: W57-P0-3 keep gas/minerals in Stalkers until Reaper flood covered
+               (or (memq u '(void-ray oracle phoenix tempest carrier immortal colossus disruptor high-templar dark-templar archon))
+                   (and prereq-act-s
+                        (memq prereq-act-s '(stargate robotics-facility twilight-council forge
+                                             fleet-beacon robotics-bay templar-archive dark-shrine))))))
         (define block-protoss-pvp-early-ht?
           (and (eq? race 'Protoss)
                (or (memq u '(high-templar archon))
@@ -8208,6 +8510,7 @@
               (and (not block-pure-gnd-stargate?)
                    (not block-zvz-early-hydra-lurker?)
                    (not block-protoss-t3-before-gw?)
+                   (not block-protoss-reaper-greedy-tech?)
                    (not block-protoss-pvp-early-ht?)
                    (not block-zerg-deficit-t3?)
                    (not hold-thor-armory-before-viking1?)
@@ -8858,10 +9161,10 @@
         (sc2-unit-can-attack-air? (if (eq? u 'viking-fighter) 'viking u))))
 
   (define scheduled-upgs-rev '())
-  (define enemy-reaper-cnt-main (ht-fl enemy-dist 'reaper 0.0))
+  (define enemy-reaper-dist-cnt-main (ht-fl enemy-dist 'reaper 0.0))
   (define reaper-share-main
     (if (> enemy-tot-val 0.0)
-        (/ (* enemy-reaper-cnt-main (exact->inexact (max 25 (enemy-combat-unit-value 'reaper)))) enemy-tot-val)
+        (/ (* enemy-reaper-dist-cnt-main (exact->inexact (max 25 (enemy-combat-unit-value 'reaper)))) enemy-tot-val)
         0.0))
   (define FOUNDATIONAL-COMBAT-UPGS
     '(stimpack combat-shield concussive-shells interference-matrix weapon-refit
@@ -9808,6 +10111,7 @@
          (< workers (worker-expand-plan-worker-target we-plan)) ; physics: still below W* worker target
          (not home-under-attack?)
          (not imminent-home-danger?)
+         (not early-mass-reaper-threat?) ; physics: W57-P0-3 < 6:00 >= 3 Reapers demands Queen/Speedling/Roach home defense
          (not contested-inner-breach?)
          (not (memq posture '(defend-rush defend-worker-rush cheese-commit)))
          (not capital-or-heavy-air-active?)
@@ -10161,10 +10465,29 @@
                              0.0)
          #:ignore-ground-aa? (or suspect-corner-float? flying-enemy-bldg?))
         (values 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+  (define terran-aa-parity-target-main
+    (if terran-heavy-cap-air-main?
+        (+ 1.25 (* 0.55 (clamp-fl (/ (- enemy-cap-air-sup-main 8.0) 16.0) 0.0 1.0))) ; physics: W57-P0-1 scales AA parity target smoothly from 1.39x to 1.80x vs heavy capital air
+        1.25)) ; physics: 1.25x baseline proportional AA parity target
   (define terran-aa-parity-met?
     (and (eq? race 'Terran)
-         (>= terran-aa-parity-ratio-main 1.25) ; physics: >= 1.25x proportional allied AA parity vs enemy air-combat + Colossus supply
+         (>= terran-aa-parity-ratio-main terran-aa-parity-target-main) ; physics: proportional allied AA parity vs enemy air-combat + Colossus supply
          (not (and (or suspect-corner-float? flying-enemy-bldg?) (< ally-flyer-aa-sup 8.0)))))
+  (define ally-thor-sup-main
+    (if (eq? race 'Terran)
+        (* 6.0 (exact->inexact (count-equivalent-units units 'thor))) ; sc2-constant: 6.0 supply per Thor
+        0.0))
+  (define thor-needs-open-fac-tl?
+    (and terran-heavy-cap-air-main?
+         (not (memq 'thor suppressed-units))
+         (not (and (eq? enemy-race 'Terran)
+                   (<= (resource-ledger-avail-supply ledger) 6) ; sc2-constant: final 6-supply 194/200 Battlecruiser slot in TvT
+                   (> (count-equivalent-structures rdy 'fusion-core) 0)
+                   (> (ledger-open-slot-count ledger 'starport-techlab) 0)
+                   (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.08))) ; physics: yield final 194/200 6-supply TvT BC slot when FusionCore+StarportTechLab ready
+         (tech-prereqs-ready? 'thor rdy units r-upgs)
+         (> (ledger-open-slot-count ledger 'factory-techlab) 0)
+         (< ally-thor-sup-main thor-target-sup-main))) ; physics: W57-P0-1 open FactoryTechLab + Armory keeps 11t HIP Thors building nonstop vs heavy capital air
   (define enemy-tank-cnt-main
     (+ (ht-fl enemy-dist 'siege-tank 0.0) (ht-fl enemy-dist 'siege-tank-sieged 0.0)))
   (define terran-tvt-air-ctrl-deficit?
@@ -10484,14 +10807,37 @@
        (define first-bc-ready-u?
          (and (eq? u 'battlecruiser)
               (not protoss-anti-bc-heavy?)
+              (not (and terran-heavy-cap-air-main?
+                        (or (>= enemy-tempest-cnt-main 3.0) ; physics: W57-P0-1 >= 3 Tempests outrange/volley BCs; never starve 11t HIP Thors
+                            (and (not (eq? enemy-race 'Terran))
+                                 (< ally-thor-sup-main (* 0.50 thor-target-sup-main)))))) ; physics: build Thor HIP core before BC vs non-TvT capital air
               (not (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle)))
-              (= have-cnt 0)
               (>= w 0.08) ; governor-param: >= 0.08 BC mix share
               (tech-prereqs-ready? 'battlecruiser rdy units r-upgs)
               (> (ledger-open-slot-count ledger 'starport-techlab) 0)
-              (>= (+ (count-equivalent-units units 'viking-fighter)
-                     (count-equivalent-units units 'thor))
-                  4))) ; physics: >= 4 standing Vikings/Thors unlocked -> start 1st Battlecruiser on ready Fusion Core
+              (or (and (= have-cnt 0)
+                       (>= (+ (count-equivalent-units units 'viking-fighter)
+                              (count-equivalent-units units 'thor))
+                           4)) ; physics: >= 4 standing Vikings/Thors unlocked -> start 1st Battlecruiser on ready Fusion Core
+                  (and (eq? enemy-race 'Terran)
+                       (<= (resource-ledger-avail-supply ledger) 6) ; sc2-constant: final 6-supply 194/200 Battlecruiser slot in TvT
+                       (>= raw-def 6.0) ; sc2-constant: >= 6.0 supply BC deficit
+                       (>= (resource-ledger-avail-min ledger) 400) ; sc2-constant: 400M Battlecruiser cost
+                       (>= (resource-ledger-avail-gas ledger) 300))))) ; sc2-constant: 300G Battlecruiser cost
+       (define thor-cap-air-interleave-u?
+         (and (eq? u 'thor)
+              thor-needs-open-fac-tl?
+              (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main)))) ; physics: W57-P0-1 interleave 11t HIP Thors ahead of Viking drain on open FactoryTechLab
+       (define early-reaper-core-def-u?
+         (and early-mass-reaper-threat?
+              (case race
+                [(Protoss) (eq? u 'stalker)]
+                [(Terran)  (or (memq u '(hellion cyclone marauder))
+                               (and (eq? u 'reaper)
+                                    (or (> (count-equivalent-structures tot 'factory) 0)
+                                        (>= (resource-ledger-avail-gas ledger) 150))))] ; physics: preserve 100G Factory gas before home Reaper
+                [(Zerg)    (memq u '(queen zergling roach))]
+                [else      #f])))
        (define first-4-bl-u?
          (and (eq? u 'brood-lord)
               (< have-cnt bl-core-target-cnt) ; physics: W55-P0-1C first 6-8 Brood Lords vs >= 6 Tanks (4 default) break siege lines ahead of ground filler
@@ -10509,6 +10855,10 @@
               (> (count-equivalent-units units 'hydralisk) 0)))
        (define def-sup
          (cond
+           [early-reaper-core-def-u?
+            (max raw-def (+ 9.0 (* 0.36 s-army-target)))] ; physics: W57-P0-3 prioritize core anti-Reaper defenders ahead of greedy tech/filler
+           [thor-cap-air-interleave-u?
+            (max raw-def (- thor-target-sup-main ally-thor-sup-main) (+ 7.5 (* 0.33 s-army-target)))] ; physics: W57-P0-1 nonstop 11t HIP Thor production vs capital air
            [yield-to-first-bc?
             (min raw-def 1.5)] ; physics: yield starport-techlab ahead of 6.0-supply 1st Battlecruiser
            [first-bc-ready-u?
@@ -10543,7 +10893,9 @@
            [open-first-splash-u?
             (max raw-def (+ 4.5 (* 0.24 s-army-target)))] ; physics: first 2 Colossi / Storm-Archons / Lurkers anchor anti-clump splash
            [(and (eq? u 'siege-tank) (< have-cnt 4) (> w 0.08))
-            (max raw-def (+ 4.0 (* 0.22 s-army-target)))] ; physics: first 4 Siege Tanks anchor splash/13t zone ahead of 2nd Medivac / Widow Mine
+            (max raw-def (+ 4.4 (* 0.23 s-army-target)))] ; physics: first 4 Siege Tanks anchor splash/13t zone ahead of 2nd Medivac / Widow Mine
+           [(and bio-stim-need-medivac? (eq? u 'medivac) (< have-sup (* 0.55 medivac-target-sup-main)))
+            (max raw-def (+ 4.3 (* 0.225 s-army-target)))] ; physics: < 55% Bio Medivac heal floor claims Starport gas ahead of Tank #5+ drain
            [idle-gas-tech-queue-u?
             (max raw-def (+ 4.2 (* 0.22 s-army-target)))] ; physics: ready open Robo/TechLab/Stargate claims minerals before Marine/Zealot dump
            [(and bio-stim-need-medivac? (eq? u 'medivac))
@@ -10628,6 +10980,8 @@
                        [else
                         '(corruptor hydralisk mutalisk)])]
           [(Protoss) (cond
+                       [pvt-cvw-mech-main?
+                        '(stalker archon tempest carrier)] ; physics: W57-P1-4 zero Void Rays vs Cyclone+Viking+WidowMine Mech (#5185275)
                        [(>= confirmed-bc-cnt-main 1.0)
                         '(void-ray tempest stalker carrier archon)] ; physics: confirmed Battlecruiser prioritizes VoidRay+Tempest+BlinkStalker
                        [prefer-armored-aa?
@@ -10636,9 +10990,21 @@
                             '(tempest void-ray stalker archon carrier phoenix))]
                        [else
                         '(phoenix void-ray tempest stalker archon carrier)])]
-          [else      (if prefer-armored-aa?
-                         '(viking-fighter thor battlecruiser raven marine)
-                         '(viking-fighter thor marine cyclone raven battlecruiser))])))
+          [else      (cond
+                       [(and (eq? enemy-race 'Terran)
+                             (<= (resource-ledger-avail-supply ledger) 6) ; sc2-constant: final 6-supply 194/200 Battlecruiser slot in TvT
+                             (> (count-equivalent-structures rdy 'fusion-core) 0)
+                             (> (ledger-open-slot-count ledger 'starport-techlab) 0)
+                             (>= (ht-fl comp-mix 'battlecruiser 0.0) 0.08)
+                             (>= (resource-ledger-avail-min ledger) 400) ; sc2-constant: 400M Battlecruiser cost
+                             (>= (resource-ledger-avail-gas ledger) 300)) ; sc2-constant: 300G Battlecruiser cost
+                        '(battlecruiser viking-fighter thor raven marine)]
+                       [(and thor-needs-open-fac-tl? (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main)))
+                        '(thor viking-fighter raven marine battlecruiser)] ; physics: W57-P0-1 keep 11t HIP Thors interleaved ahead of Viking drain on open FactoryTechLab
+                       [prefer-armored-aa?
+                        '(viking-fighter thor battlecruiser raven marine)]
+                       [else
+                        '(viking-fighter thor marine cyclone raven battlecruiser)])])))
   (define interleave-medivac-ahead-of-vikings?
     (and bio-stim-need-medivac?
          (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
@@ -10915,14 +11281,19 @@
     (define high-bank-gas-wait?
       (and (>= (resource-ledger-avail-min ledger) 500) ; physics: >= 500M mineral bank spends into Barracks/Factory instead of Viking gas lock
            (< (resource-ledger-avail-gas ledger) 75))) ; sc2-constant: 75G Viking gas cost
+    (define yield-viking-escrow-to-thor?
+      (and thor-needs-open-fac-tl?
+           (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main))
+           (>= (resource-ledger-avail-gas ledger) 130))) ; physics: W57-P0-1 >= 130G (65% of 200G Thor) stops sav=viking-fighter from starving ready open FactoryTechLab Thor
     (and (eq? race 'Terran)
          open-sp-now?
          (>= (resource-ledger-avail-gas ledger) 50) ; physics: W54-P0-4B >= 50G (>= 65% of 75G Viking) prevents low-gas sav=viking-fighter lock
          (not low-air-ground-crisis?)
          (not high-bank-gas-wait?)
+         (not yield-viking-escrow-to-thor?)
          (or corner-float-hunt?
              (and (not terran-aa-parity-met?)
-                  (< terran-aa-parity-ratio-main 1.15) ; physics: >= 1.15x enemy air-control parity releases Viking escrow lock
+                  (< terran-aa-parity-ratio-main (max 1.15 (- terran-aa-parity-target-main 0.10))) ; physics: parity release scales smoothly with heavy capital-air target
                   (< ally-viking-sup-main (* 2.5 terran-vik-threat-sup-main)) ; physics: strict <= 2.5x enemy air+Colossus supply bound
                   (< ally-viking-sup-main (- viking-target-sup-cap-main 0.5))))))
   (define ghost-demands-rax-tl?
@@ -11011,6 +11382,10 @@
   (define reserve-bc-cap-supply?
     (and (eq? race 'Terran)
          (not protoss-anti-bc-heavy?)
+         (not (and terran-heavy-cap-air-main?
+                   (or (>= enemy-tempest-cnt-main 3.0) ; physics: W57-P0-1 >= 3 Tempests outrange/volley BCs; reserve supply for Thors+Vikings
+                       (and (not (eq? enemy-race 'Terran))
+                            (< ally-thor-sup-main (* 0.50 thor-target-sup-main)))))) ; physics: never reserve BC supply ahead of Thor HIP core vs non-TvT capital air
          (not (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle)))
          (not (memq 'battlecruiser suppressed-units))
          (> (count-equivalent-structures rdy 'fusion-core) 0)
@@ -11076,8 +11451,22 @@
            (eq? u 'corruptor)
            (< (* 2.0 (exact->inexact (count-equivalent-units units 'corruptor))) zvp-corruptor-floor-sup) ; sc2-constant: 2.0 supply per Corruptor
            (corruptor-escrow-legal?)))
+    (define thor-cap-air-core-prio?
+      (and (eq? u 'thor) thor-needs-open-fac-tl?)) ; physics: W57-P0-1 nonstop 11t HIP Thors at T1-core vs >= 12 supply capital air
+    (define early-reaper-t0-prio?
+      (and early-mass-reaper-threat?
+           (case race
+             [(Protoss) (eq? u 'stalker)]
+             [(Terran)  (or (memq u '(hellion cyclone marauder))
+                            (and (eq? u 'reaper)
+                                 (or (> (count-equivalent-structures tot 'factory) 0)
+                                     (>= (resource-ledger-avail-gas ledger) 150))))] ; physics: preserve 100G Factory gas before home Reaper
+             [(Zerg)    (memq u '(queen zergling roach))]
+             [else      #f])))
     (define u-tier
       (cond
+        [early-reaper-t0-prio?
+         'T0-survival] ; physics: W57-P0-3 prioritize anti-Reaper home defenders ahead of greedy tech/expand
         [(and imminent-home-danger? capital-or-heavy-air-active? aa-u?)
          ;; Respect `'T1-core` AA tech/upgrade reservations while saving for Spire/Starport/Stargate/+1..+3,
          ;; otherwise commit emergency AA defenders at `'T0-survival`!
@@ -11096,7 +11485,7 @@
                   (not contested-inner-breach?)) ; pro-data: >= 3b or unbreached dual-Evo standoff protects T1-core escrow
              'T1-core
              'T0-survival)]
-        [(or first-splash-prio? gspire-bl-core-prio? hive-anchor-core-prio? zvp-corruptor-floor-prio?)
+        [(or first-splash-prio? gspire-bl-core-prio? hive-anchor-core-prio? zvp-corruptor-floor-prio? thor-cap-air-core-prio?)
          'T1-core]
         [(or handoff-active? (>= r-bases 2))
          'T2-macro]
@@ -11214,8 +11603,11 @@
              (ormap (lambda (cv) (and (eq? (vector-ref cv 0) 'corruptor) (> (vector-ref cv 3) 1.0)))
                     candidate-vec-list)))
       (define suppress-anti-marauder-unit?
-        (and anti-marauder-no-charge-cc?
-             (or (and (eq? u 'sentry) (>= (count-equivalent-units units 'sentry) 1)) ; physics: 1 Guardian Shield aura saturates
+        (and (or anti-marauder-no-charge-cc?
+                 (and (eq? race 'Protoss) early-mass-reaper-threat?)) ; physics: W57-P0-3 suppress slow Zealots/excess Sentries for continuous Stalkers vs < 6:00 mass Reapers
+             (or (and (eq? u 'sentry)
+                      (or (>= (count-equivalent-units units 'sentry) 1) ; physics: 1 Guardian Shield aura saturates
+                          (and (eq? race 'Protoss) early-mass-reaper-threat?))) ; physics: skip Sentries completely vs mass Reapers
                  (and (eq? u 'zealot)
                       (tech-prereqs-ready? 'stalker rdy units r-upgs)
                       (or (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G trains Stalker/Immortal immediately
@@ -11235,36 +11627,39 @@
           (hash-set! (resource-ledger-open-slots ledger) 'high-templar tot-templar-slots)))
       (define hold-voidray-for-robo-battery?
         (and (eq? u 'void-ray)
-             (< confirmed-bc-cnt-main 1.0) ; physics: confirmed Battlecruiser never suppresses VoidRay production
-             (or (and (memq enemy-race '(Zerg Terran))
+             (or (and pvt-cvw-mech-main?
                       (not suspect-corner-float?)
-                      (not flying-enemy-bldg?)
-                      (<= (count-equivalent-structures (live-total-bldg-counts) 'stargate) 1)
-                      (<= enemy-air-val 1e-6)
-                      (<= fp-vis-air-val 1e-6)
-                      (= (+ (enemy-bldg-cnt 'spire)
-                            (enemy-bldg-cnt 'greater-spire)
-                            (enemy-bldg-cnt 'fusion-core)
-                            (enemy-bldg-cnt 'fleet-beacon))
-                         0))
-                 (and (eq? race 'Protoss)
-                      (eq? enemy-race 'Terran)
-                      (not suspect-corner-float?)
-                      (not flying-enemy-bldg?)
-                      (not cap-air-now?)
-                      (< air-share 0.30) ; physics: W55-P0-1B pure Terran Bio (+ Medivacs, 0 capital air/BC) suppresses Void Rays to 0 (#5186458)
-                      (>= (+ (* 1.0 (ht-fl enemy-dist 'marine 0.0)) ; sc2-constant: 1.0 supply per Marine
-                             (* 2.0 (ht-fl enemy-dist 'marauder 0.0))) ; sc2-constant: 2.0 supply per Marauder
-                          16.0) ; physics: >= 16 Terran Bio supply shreds Void Rays
-                      (= (enemy-bldg-cnt 'fusion-core) 0)
-                      (< (ht-fl enemy-dist 'liberator 0.0) 3.0) ; physics: < 3 Liberators (Bio + Medivacs, not mass air)
-                      (< (ht-fl enemy-dist 'banshee 0.0) 3.0)) ; physics: < 3 Banshees
-                 (and pvz-2b-roach-rush-robo-prio?
-                      (or (= (count-equivalent-structures (live-total-bldg-counts) 'robotics-facility) 0)
-                          (< (count-equivalent-structures (live-total-bldg-counts) 'shield-battery) 1)
-                          (and (< (count-equivalent-units units 'immortal) 3) ; physics: < 3 Immortals keeps Robo funded even while busy training Immortal #1-#2
-                               (or (< (resource-ledger-avail-min ledger) 525) ; physics: 275M Immortal + 250M VoidRay
-                                   (< (resource-ledger-avail-gas ledger) 250)))))))) ; physics: 100G Immortal + 150G VoidRay
+                      (not flying-enemy-bldg?)) ; physics: W57-P1-4 zero Void Rays vs Terran Cyclone+Viking+WidowMine Mech with < 2 BCs (#5185275)
+                 (and (< confirmed-bc-cnt-main 1.0) ; physics: confirmed Battlecruiser never suppresses VoidRay production
+                      (or (and (memq enemy-race '(Zerg Terran))
+                               (not suspect-corner-float?)
+                               (not flying-enemy-bldg?)
+                               (<= (count-equivalent-structures (live-total-bldg-counts) 'stargate) 1)
+                               (<= enemy-air-val 1e-6)
+                               (<= fp-vis-air-val 1e-6)
+                               (= (+ (enemy-bldg-cnt 'spire)
+                                     (enemy-bldg-cnt 'greater-spire)
+                                     (enemy-bldg-cnt 'fusion-core)
+                                     (enemy-bldg-cnt 'fleet-beacon))
+                                  0))
+                          (and (eq? race 'Protoss)
+                               (eq? enemy-race 'Terran)
+                               (not suspect-corner-float?)
+                               (not flying-enemy-bldg?)
+                               (not cap-air-now?)
+                               (< air-share 0.30) ; physics: W55-P0-1B pure Terran Bio (+ Medivacs, 0 capital air/BC) suppresses Void Rays to 0 (#5186458)
+                               (>= (+ (* 1.0 (ht-fl enemy-dist 'marine 0.0)) ; sc2-constant: 1.0 supply per Marine
+                                      (* 2.0 (ht-fl enemy-dist 'marauder 0.0))) ; sc2-constant: 2.0 supply per Marauder
+                                   16.0) ; physics: >= 16 Terran Bio supply shreds Void Rays
+                               (= (enemy-bldg-cnt 'fusion-core) 0)
+                               (< (ht-fl enemy-dist 'liberator 0.0) 3.0) ; physics: < 3 Liberators (Bio + Medivacs, not mass air)
+                               (< (ht-fl enemy-dist 'banshee 0.0) 3.0)) ; physics: < 3 Banshees
+                          (and pvz-2b-roach-rush-robo-prio?
+                               (or (= (count-equivalent-structures (live-total-bldg-counts) 'robotics-facility) 0)
+                                   (< (count-equivalent-structures (live-total-bldg-counts) 'shield-battery) 1)
+                                   (and (< (count-equivalent-units units 'immortal) 3) ; physics: < 3 Immortals keeps Robo funded even while busy training Immortal #1-#2
+                                        (or (< (resource-ledger-avail-min ledger) 525) ; physics: 275M Immortal + 250M VoidRay
+                                            (< (resource-ledger-avail-gas ledger) 250)))))))))) ; physics: 100G Immortal + 150G VoidRay
       (define hold-stargate-for-pvz-charge-splash?
         (and pvz-roach-hydra-timing-due?
              (< confirmed-bc-cnt-main 1.0) ; physics: confirmed Battlecruiser never holds Stargate output
@@ -12456,8 +12851,10 @@
                       (not (and (eq? bu 'high-templar)
                                 (or (not psi-storm-75-ready?)
                                     (>= (count-equivalent-units units 'high-templar) 8)))) ; physics: flush HT only when Storm >= 75% & below standing Archon merge cap
+                      (not (and (eq? bu 'void-ray) pvt-cvw-mech-main?)) ; physics: W57-P1-4 never flush Void Rays into Cyclone+Viking+WidowMine Mech
                       (not (and (eq? bu 'battlecruiser)
                                 (or protoss-anti-bc-heavy?
+                                    (and terran-heavy-cap-air-main? (>= enemy-tempest-cnt-main 3.0)) ; physics: W57-P0-1 never flush BCs into >= 3 anti-Massive Tempests
                                     (and (eq? enemy-race 'Protoss) (eq? posture 'anti-turtle))))) ; physics: W52-P0-1 never flush BCs into Protoss Feedback/Stalker/Tempest/VoidRay
                       (not (and (eq? bu 'mutalisk) anti-muta-sat-main?))
                       (not (and (eq? bu 'zergling)

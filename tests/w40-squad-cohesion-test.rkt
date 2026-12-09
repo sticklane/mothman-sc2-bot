@@ -2973,6 +2973,177 @@
     (define hd-big (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-big))
     (check-true (and hd-big (> (length (squad-view-unit-tags hd-big)) (length reinf-co)))
                 "W56-P0-2B negative control: 24-sup Main TH breach (>12-sup cap) still peels defenders from 'main-army"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 28. Wave 57 Lane 4 (W57-P0-1, W57-P0-2, W57-P1-5):
+  ;;     - Universal <0.55x outnumbered 'main-army disengage regardless of posture
+  ;;     - Generalized capital-air Viking standoff gate in squad-registry
+  ;;     - >=5.0x overwhelming army sweep (<12 vis enemy sup) & undefended CG 2 runby target
+  ;; ---------------------------------------------------------------------------
+  (test-case "W57-P0-2: Outnumbered <0.55x 'main-army under 'macro, 'defend, and 'attack postures on >=2 bases cleanly disengages behind intact inner base"
+    (for ([post (in-list '(macro defend attack))])
+      (define reg-u57 (make-squad-registry))
+      ;; 3 grounded Terran TownHalls: Main @(32, 32), Nat @(54, 32), 3rd @(32, 54)
+      (define t-ths-u57
+        (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+              (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+              (mk-bldg 'orbital-command 32.0 54.0 #:hp 1500.0 #:sh 0.0)))
+      ;; Outnumbered 10-Marine 'main-army (500v) under active combat at @(85, 75) vs huge enemy army (20 Stalkers + 4 Immortals = 4600v -> 0.11x < 0.55x!)
+      (define allies-u57 (mk-many 'marine 10 85.0 75.0 1.5))
+      (for ([u (in-list allies-u57)]) (hash-set! (squad-registry-tag-owner reg-u57) (hash-ref u 'id) 'main-army))
+      (define msq-u57 (hash-ref (squad-registry-squads reg-u57) 'main-army))
+      (set-squad-record-state! msq-u57 'commit)
+      (set-squad-record-state-entered-frame! msq-u57 12000)
+      (define enemies-u57
+        (append (mk-many 'stalker 20 95.0 75.0 2.0)
+                (mk-many 'immortal 4 95.0 73.0 1.5)))
+      (define intent-u57
+        (make-default-macro-tactical-intent
+         #:posture post
+         #:primary-objective-xy '(150.0 . 150.0)
+         #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 54.0))))
+      (define fp-u57
+        (build-frame-perception 12060 (append (mk-many 'scv 48 34.0 34.0 2.0) allies-u57)
+                                t-ths-u57 enemies-u57 '()
+                                #:supply-used 58 #:supply-cap 90 #:race 'Terran))
+      (define-values (svs-u57 _ndu _hbu) (step-squad-registry! reg-u57 fp-u57 #f intent-u57))
+      (define msv-u57 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-u57))
+      (check-not-false msv-u57 (format "W57-P0-2 (~a): 'main-army view exists" post))
+      (check-equal? (squad-view-state msv-u57) 'retreat
+                    (format "W57-P0-2 (~a): Outnumbered <0.55x 'main-army on >=2 bases cleanly transitions to 'retreat" post))
+      (check-true (< (squad-record-anchor-x msq-u57) 65.0)
+                  (format "W57-P0-2 (~a): Retreat anchor pulls behind intact inner base (<65.0), not drip-feeding at @(85, 75)" post)))
+
+    ;; Negative guard: single final grounded TH (cnt=1) breached <=10t STILL fights ('commit)
+    (define reg-last57 (make-squad-registry))
+    (define t-th-1 (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define allies-last (mk-many 'marine 10 34.0 34.0 1.5))
+    (for ([u (in-list allies-last)]) (hash-set! (squad-registry-tag-owner reg-last57) (hash-ref u 'id) 'main-army))
+    (set-squad-record-state! (hash-ref (squad-registry-squads reg-last57) 'main-army) 'commit)
+    (define enemies-last (append (mk-many 'stalker 18 37.0 36.0 1.5) (mk-many 'immortal 3 38.0 37.0 1.0)))
+    (define fp-last57
+      (build-frame-perception 12100 (append (mk-many 'scv 16 32.0 34.0 1.5) allies-last)
+                              t-th-1 enemies-last '()
+                              #:supply-used 26 #:supply-cap 40 #:race 'Terran))
+    (define-values (svs-last _ndl _hbl)
+      (step-squad-registry! reg-last57 fp-last57 #f
+                            (make-default-macro-tactical-intent
+                             #:posture 'macro
+                             #:defend-bases-xy '((32.0 . 32.0)))))
+    (define def-last
+      (or (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-last)
+          (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-last)))
+    (check-equal? (squad-view-state def-last) 'commit
+                  "W57-P0-2 negative guard: Final grounded TH (cnt=1) breached <=10t MUST still fight ('commit)"))
+
+  (test-case "W57-P0-1 (registry): Small <12 Viking pack holds >=16t standoff vs 4 Tempests (0 Cannons) instead of drip-feeding"
+    (define reg-vk-r (make-squad-registry))
+    (define t-ths-vk (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define vks-6 (for/list ([i (in-range 6)])
+                    (mk-unit 'viking-fighter 78.0 (+ 78.0 (* 0.6 i)) #:flying? #t)))
+    (for ([u (in-list vks-6)]) (hash-set! (squad-registry-tag-owner reg-vk-r) (hash-ref u 'id) 'main-army))
+    (define msq-vk (hash-ref (squad-registry-squads reg-vk-r) 'main-army))
+    (set-squad-record-state! msq-vk 'commit)
+    (set-squad-record-state-entered-frame! msq-vk 18000)
+    (define e-temps-4 (for/list ([i (in-range 4)])
+                        (mk-unit 'tempest 95.0 (+ 78.0 (* 1.0 i)) #:flying? #t)))
+    (define fp-vk-r
+      (build-frame-perception 18060 (append (mk-many 'scv 44 34.0 34.0 2.0) vks-6)
+                              t-ths-vk e-temps-4 '() #:supply-used 56 #:supply-cap 90 #:race 'Terran))
+    (define-values (svs-vk-r _ndv _hbv)
+      (step-squad-registry! reg-vk-r fp-vk-r #f
+                            (make-default-macro-tactical-intent
+                             #:posture 'attack
+                             #:primary-objective-xy '(95.0 . 80.0)
+                             #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0)))))
+    (define msv-vk (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-vk-r))
+    (check-true (not (not (memq (squad-view-state msv-vk) '(stage retreat))))
+                "W57-P0-1: 6 outnumbered Vikings hold 'stage/'retreat vs 4 Tempests (0 Cannons), never drip-feeding in 'commit")
+    (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict msv-vk)) 16.0)
+                "W57-P0-1: Viking standoff radius is >=16.0t outside 14.0t Tempest range"))
+
+  (test-case "W57-P1-5: >=5.0x overwhelming army (<12 vis enemy sup) triggers winning-endgame-sweep-active? AND CG 2 picks undefended outer expansion"
+    ;; Part A: >=80-sup allied army with 1 stray visible Marine + 1 SCV (<12 vis combat sup, >=5.0x value ratio)
+    ;; activates winning-endgame-sweep-active? after >=448f (20s) and forces 'commit!
+    (define reg-sw57 (make-squad-registry))
+    (define t-ths-sw (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define army-84
+      (append (mk-many 'siege-tank 14 70.0 70.0 2.5) ; 42 sup
+              (mk-many 'marine 30 72.0 72.0 2.5)     ; 30 sup
+              (mk-many 'marauder 6 71.0 71.0 2.0)))  ; 12 sup -> 84 sup (>=80), >5000v!
+    (for ([u (in-list army-84)]) (hash-set! (squad-registry-tag-owner reg-sw57) (hash-ref u 'id) 'main-army))
+    (define stray-enemy (list (mk-unit 'marine 140.0 140.0)
+                              (mk-unit 'scv 142.0 140.0))) ; 1.0 vis combat sup < 12.0, ~50v (<< 5000/5)
+    (define stale-owm (mk-owm-summary 35000 'Terran 40.0 2500.0 (hasheq 'orbital-command 4 'barracks 4) 4))
+    (define intent-sw57
+      (make-default-macro-tactical-intent
+       #:posture 'macro
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    ;; Tick 1 (f=35000): starts overwhelming-sweep timer
+    (step-squad-registry! reg-sw57
+                          (build-frame-perception 35000 (append (mk-many 'scv 50 34.0 34.0 2.0) army-84)
+                                                  t-ths-sw stray-enemy '()
+                                                  #:supply-used 134 #:supply-cap 200 #:race 'Terran)
+                          stale-owm intent-sw57)
+    ;; Tick 2 (f=35460, +460f >= 448f = 20s): winning-endgame-sweep-active? activates EVEN WITH 1 stray Marine + 1 SCV visible!
+    (define-values (svs-sw57 _ndsw _hbsw)
+      (step-squad-registry! reg-sw57
+                            (build-frame-perception 35460 (append (mk-many 'scv 50 34.0 34.0 2.0) army-84)
+                                                    t-ths-sw stray-enemy '()
+                                                    #:supply-used 134 #:supply-cap 200 #:race 'Terran)
+                            stale-owm intent-sw57))
+    (define tmeta-sw57 (hash-ref (squad-registry-tether-map reg-sw57) 0 (hasheq)))
+    (check-true (hash-ref tmeta-sw57 'winning-endgame-sweep-active? #f)
+                "W57-P1-5: >=5.0x overwhelming >=80-sup army (<12 vis enemy sup) activates winning-endgame-sweep-active? despite 1 stray Marine+SCV")
+    (define msv-sw57 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sw57))
+    (check-equal? (squad-view-state msv-sw57) 'commit
+                  "W57-P1-5: Overwhelming sweep forces 'main-army into 'commit to close out game")
+
+    ;; Part B: CG 2 counter-harass (midgame-runby-target-xy) picks undefended outer expansion (0 static def & >=18t from enemy army)
+    ;; over a defended 3rd base with Photon Cannons + main enemy army!
+    (define reg-cg2 (make-squad-registry))
+    (define p-ths-cg2 (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                            (mk-bldg 'nexus 52.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                            (mk-bldg 'nexus 32.0 62.0 #:hp 1000.0 #:sh 1000.0)))
+    (define p-army-cg2
+      (append (mk-many 'stalker 18 62.0 38.0 2.0) ; 36 sup
+              (mk-many 'zealot 8 65.0 39.0 1.5))) ; 16 sup -> 52 sup (>=48)
+    (for ([u (in-list p-army-cg2)]) (hash-set! (squad-registry-tag-owner reg-cg2) (hash-ref u 'id) 'main-army))
+    ;; Enemy Main @(155, 155), defended 3rd @(120, 150) with 2 Photon Cannons + enemy army @(120, 145),
+    ;; AND undefended 4th outer expansion @(150, 95) with 0 static defense and >55t from enemy army!
+    (define e-bldgs-cg2
+      (list (mk-bldg 'nexus 155.0 155.0 #:hp 1000.0 #:sh 1000.0)
+            (mk-bldg 'nexus 120.0 150.0 #:hp 1000.0 #:sh 1000.0)
+            (mk-bldg 'photon-cannon 120.0 148.0 #:hp 150.0 #:sh 150.0)
+            (mk-bldg 'photon-cannon 122.0 150.0 #:hp 150.0 #:sh 150.0)
+            (mk-bldg 'nexus 150.0 95.0 #:hp 1000.0 #:sh 1000.0)))
+    (define e-units-cg2
+      (append (mk-many 'stalker 10 120.0 145.0 2.0) ; main enemy army guarding 3rd @(120, 150)
+              (mk-many 'probe 8 150.0 93.0 1.5)))   ; undefended workers at outer 4th @(150, 95)
+    (define owm-cg2 (mk-owm-summary 18816 'Protoss 20.0 1750.0 (hasheq 'nexus 3 'gateway 6) 3))
+    (define intent-cg2
+      (make-default-macro-tactical-intent
+       #:posture 'macro
+       #:harass-enabled? #t
+       #:primary-objective-xy '(155.0 . 155.0)
+       #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0) (32.0 . 62.0))))
+    (define-values (svs-cg2 _ndcg _hbcg)
+      (step-squad-registry! reg-cg2
+                            (build-frame-perception 18816 (append (mk-many 'probe 66 34.0 34.0 2.5) p-army-cg2)
+                                                    p-ths-cg2 e-units-cg2 e-bldgs-cg2
+                                                    #:supply-used 118 #:supply-cap 160 #:race 'Protoss)
+                            owm-cg2 intent-cg2))
+    (define hp-cg2 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-cg2))
+    (check-not-false hp-cg2 "W57-P1-5: CG 2 counter-harass prong detaches cleanly")
+    (define hsq-cg2 (hash-ref (squad-registry-squads reg-cg2) 'harass-prong-a))
+    (define ox-cg2 (squad-record-objective-x hsq-cg2))
+    (define oy-cg2 (squad-record-objective-y hsq-cg2))
+    (check-true (< (sqrt (+ (sqr (- ox-cg2 150.0)) (sqr (- oy-cg2 95.0)))) 10.0)
+                (format "W57-P1-5: CG 2 counter-harass targets undefended 4th @(150, 95) (got ~a, ~a), NOT Cannon/army-defended 3rd @(120, 150)"
+                        ox-cg2 oy-cg2)))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

@@ -270,7 +270,8 @@
 
      ;; Step 3 (+50f, f=3060, main-army STILL stationary -> target-delta = 0.0 < 3.0t!):
      ;; Second home-spawned Observer (80, 170) (>= 14.0t from target) MUST bypass target-delta deadband!
-     (define obs-front (mk-unit 'observer 140.4 89.0 #:id 710351 #:flying? #t))
+     ;; First Observer (710351) is already parked in the Wave 57 4.5t rear escort pocket behind main-army.
+     (define obs-front (mk-unit 'observer 136.2 91.2 #:id 710351 #:flying? #t))
      (define obs-home2 (mk-unit 'observer 80.0 170.0 #:id 710352 #:flying? #t))
      (define fp-step3
        (build-frame-perception 3060 (append (list obs-front obs-home2) stalkers-main)

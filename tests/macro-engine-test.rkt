@@ -8619,6 +8619,224 @@
                    (bo-scout-signals-enemy-early-pool? sc-zflood))
               "w56-l1-3c: Genuine 1-base early pool and 2-base >=10 Speedling flood still trigger early-pool?"))
 
+;; =============================================================================
+;; Wave 57 Lane 2 (`W57-P0-3` & `W57-P1-5B`):
+;;   1. >= 2:15 Pre-Spawn Proxy-Stall & Main/Natural Invasion Bailout (`#5185191`, `#5184886`)
+;;   2. Hyper-Macro `W*` 80..85 Stretch vs Confirmed >= 5-Base / >= 74-Worker Opponents (`#5185276`)
+;; =============================================================================
+(printf "[W57-L2] Verifying Wave 57 Lane 2 Pre-Spawn Proxy-Stall Bailout & Hyper-Macro W* 80..85 Stretch...\n")
+(let ()
+  ;; (1a) W57-P0-3: Proxy Stargate at 2:20 (3136f) with 0 Stargate started & 0 Void Rays
+  ;;      graduates immediately to :follow-up and unlocks home Cybernetics Core!
+  (define pb-psg (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))
+  (define fp-psg-stalled
+    (build-frame-perception
+     3136
+     (list (mk-fp-unit 5701 'probe 30.0 30.0))
+     (list (mk-fp-unit 5711 'nexus 32.0 32.0)
+           (mk-fp-unit 5712 'gateway 36.0 35.0)
+           (mk-fp-unit 5713 'pylon 35.0 32.0))
+     '()
+     '()
+     #:race 'Protoss #:minerals 220 #:vespene 60 #:supply-used 22 #:supply-cap 31))
+  (define st-psg-stall (make-macro-engine-state))
+  (define out-psg-stall
+    (step-macro-engine!
+     st-psg-stall
+     (mk-step-input #:frame 3136 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 220 #:gas 60 #:supply-used 22 #:supply-cap 31
+                    #:mineral-harvesters 16 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2) ; 0 stargate, 0 cyber!
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 1)
+                    #:units (hasheq 'probe 22) ; 0 void-ray -> sig-unit-ready? = #f
+                    #:perception fp-psg-stalled
+                    #:override-playbook pb-psg)))
+  (check-true (and (eq? (macro-engine-state-bo-branched-reason st-psg-stall) 'cheese-deflected-followup)
+                   (not (eq? (macro-step-output-posture out-psg-stall) 'cheese-commit))
+                   (orders-have-sym? (macro-step-output-orders out-psg-stall) 'cybernetics-core))
+              (format "w57-l2-1a: Stalled 2:20 proxy Stargate (0 Stargate, 0 Void Rays) bails to :follow-up & builds home CyberCore (posture=~a reason=~a)"
+                      (macro-step-output-posture out-psg-stall)
+                      (macro-engine-state-bo-branched-reason st-psg-stall)))
+
+  ;; (1b) W57-P0-3: Proxy Robo at 2:20 (3136f) with 0 Robotics Facility started (#5184886)
+  ;;      graduates immediately to :follow-up and unlocks >= 2 bases!
+  (define pb-probo-w57 (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
+  (define st-probo-stall (make-macro-engine-state))
+  (define out-probo-stall
+    (step-macro-engine!
+     st-probo-stall
+     (mk-step-input #:frame 3136 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 420 #:gas 100 #:supply-used 24 #:supply-cap 31
+                    #:mineral-harvesters 16 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1) ; 0 robo!
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 2)
+                    #:units (hasheq 'probe 22 'stalker 1) ; 0 immortals -> sig-unit-ready? = #f
+                    #:perception fp-psg-stalled
+                    #:override-playbook pb-probo-w57)))
+  (check-true (and (eq? (macro-engine-state-bo-branched-reason st-probo-stall) 'cheese-deflected-followup)
+                   (not (eq? (macro-step-output-posture out-probo-stall) 'cheese-commit))
+                   (>= (macro-step-output-target-bases out-probo-stall) 2))
+              (format "w57-l2-1b: Stalled 2:20 proxy Robo (0 Robo, 0 Immortals) bails to :follow-up with B*>=2 (posture=~a B*=~a)"
+                      (macro-step-output-posture out-probo-stall)
+                      (macro-step-output-target-bases out-probo-stall)))
+
+  ;; (1c) W57-P0-3: Proxy Stargate at 2:20 (3136f) WITH Stargate started (0 Void Rays yet)
+  ;;      invaded by >= 2 enemy Reapers in Main/Natural perimeter (#5185191) bails immediately!
+  (define fp-psg-2reapers
+    (build-frame-perception
+     3136
+     (list (mk-fp-unit 5721 'probe 30.0 30.0))
+     (list (mk-fp-unit 5722 'nexus 32.0 32.0)
+           (mk-fp-unit 5723 'gateway 36.0 35.0)
+           (mk-fp-unit 5724 'cybernetics-core 38.0 35.0)
+           (mk-fp-unit 5725 'stargate 96.0 96.0 #:build-progress 0.35))
+     (list (mk-fp-unit 5781 'reaper 38.0 31.0)
+           (mk-fp-unit 5782 'reaper 40.0 33.0))
+     '()
+     #:race 'Protoss #:minerals 220 #:vespene 100 #:supply-used 24 #:supply-cap 31))
+  (define st-psg-inv (make-macro-engine-state))
+  (define out-psg-inv
+    (step-macro-engine!
+     st-psg-inv
+     (mk-step-input #:frame 3136 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 220 #:gas 100 #:supply-used 24 #:supply-cap 31
+                    #:mineral-harvesters 16 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 1 'assimilator 2 'cybernetics-core 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 1 'assimilator 2 'cybernetics-core 1 'stargate 1)
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 1)
+                    #:units (hasheq 'probe 22) ; 0 void-rays yet
+                    #:perception fp-psg-2reapers
+                    #:override-playbook pb-psg)))
+  (define out-psg-inv-pb (bo-front-result-active-playbook (macro-step-output-bo-front out-psg-inv)))
+  (check-true (and (not (bo-cheese-meta? (bo-playbook-cheese-meta out-psg-inv-pb)))
+                   (not (eq? (macro-step-output-posture out-psg-inv) 'cheese-commit)))
+              (format "w57-l2-1c: Proxy Stargate at 2:20 with >= 2 invading Reapers in Main bails out to :follow-up/defend (pb=~a posture=~a reason=~a)"
+                      (bo-playbook-id out-psg-inv-pb)
+                      (macro-step-output-posture out-psg-inv)
+                      (macro-engine-state-bo-branched-reason st-psg-inv)))
+
+  ;; (1d) Converse W48-OPEN-1 preservation: healthy active proxy Stargate at 2:20 with only 1 lone scout Reaper
+  ;;      (stargate=1 started, < 2 invading combat units) stays cleanly in cheese-commit!
+  (define fp-psg-1reaper
+    (build-frame-perception
+     3136
+     (list (mk-fp-unit 5721 'probe 30.0 30.0))
+     (list (mk-fp-unit 5722 'nexus 32.0 32.0)
+           (mk-fp-unit 5723 'gateway 36.0 35.0)
+           (mk-fp-unit 5724 'cybernetics-core 38.0 35.0)
+           (mk-fp-unit 5725 'stargate 96.0 96.0 #:build-progress 0.50))
+     (list (mk-fp-unit 5781 'reaper 38.0 31.0)) ; lone scout Reaper only (< 2)
+     '()
+     #:race 'Protoss #:minerals 220 #:vespene 100 #:supply-used 24 #:supply-cap 31))
+  (define st-psg-ok (make-macro-engine-state))
+  (define out-psg-ok
+    (step-macro-engine!
+     st-psg-ok
+     (mk-step-input #:frame 3136 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 220 #:gas 100 #:supply-used 24 #:supply-cap 31
+                    #:mineral-harvesters 16 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 1 'assimilator 2 'cybernetics-core 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 1 'assimilator 2 'cybernetics-core 1 'stargate 1)
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 1)
+                    #:units (hasheq 'probe 22)
+                    #:perception fp-psg-1reaper
+                    #:override-playbook pb-psg)))
+  (check-equal? (macro-step-output-posture out-psg-ok) 'cheese-commit
+                "w57-l2-1d: Active proxy Stargate at 2:20 with lone scout Reaper preserves W48-OPEN-1 cheese-commit")
+
+  ;; (2a) W57-P1-5B (#5185276): Unbreached 5-base economy facing confirmed 6-base hyper-macro
+  ;;      opponent stretches W* smoothly into 80..85 across Terran, Protoss, and Zerg!
+  (define owm-hyper-6b
+    (mk-owm-summary #:frame 17472 #:enemy-race 'Terran #:confirmed-bases 6 #:happy-bases 6
+                    #:est-workers 88 #:believed-army-sup 72 #:believed-army-val 5600
+                    #:imminent-sup 16
+                    #:known-units (hasheq 'siege-tank 4 'viking-fighter 10 'battlecruiser 4)
+                    #:known-bldgs (hasheq 'orbital-command 4 'planetary-fortress 2 'starport 3)))
+  (define fp-5b-unbreached-t
+    (build-frame-perception
+     17472
+     (append (for/list ([i (in-range 20)]) (mk-fp-unit (+ 5900 i) 'marine (+ 62.0 (* 0.3 i)) 34.0))
+             (for/list ([i (in-range 10)]) (mk-fp-unit (+ 5930 i) 'viking-fighter (+ 64.0 (* 0.5 i)) 36.0))
+             (for/list ([i (in-range 4)])  (mk-fp-unit (+ 5950 i) 'thor (+ 60.0 (* 1.0 i)) 32.0)))
+     (list (mk-fp-unit 5960 'orbital-command 32.0 32.0)
+           (mk-fp-unit 5961 'orbital-command 52.0 32.0)
+           (mk-fp-unit 5962 'orbital-command 72.0 32.0)
+           (mk-fp-unit 5963 'planetary-fortress 92.0 32.0)
+           (mk-fp-unit 5964 'orbital-command 112.0 32.0))
+     (list (mk-fp-unit 5990 'viking-fighter 152.0 152.0)) ; distant enemy across map
+     '()
+     #:race 'Terran #:minerals 520 #:vespene 320 #:supply-used 148 #:supply-cap 200))
+  (define inp-5b-hyper-t
+    (mk-step-input #:frame 17472 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 520 #:gas 320 #:supply-used 148 #:supply-cap 200
+                   #:mineral-harvesters 56 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'orbital-command 4 'planetary-fortress 1 'supply-depot 18 'refinery 8
+                                         'barracks 6 'factory 3 'starport 3 'engineering-bay 2 'armory 2)
+                   #:open-slots (hasheq 'worker 56 'townhall-any 5 'barracks 2 'starport 2)
+                   #:units (hasheq 'scv 74 'marine 20 'viking-fighter 10 'thor 4 'medivac 4)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:perception fp-5b-unbreached-t
+                   #:owm owm-hyper-6b))
+  (define plan-5b-hyper-t
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-t) inp-5b-hyper-t #f))
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-t) 80)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-t) 85))
+              (format "w57-l2-2a: Unbreached 5-base Terran vs 6-base hyper-macro stretches W* into 80..85 (got ~a)"
+                      (worker-expand-plan-worker-target plan-5b-hyper-t)))
+
+  ;; Protoss 5-base vs 6-base hyper-macro
+  (define inp-5b-hyper-p
+    (mk-step-input #:frame 17472 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 520 #:gas 320 #:supply-used 148 #:supply-cap 200
+                   #:mineral-harvesters 56 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'nexus 5 'pylon 18 'assimilator 8 'warp-gate 10
+                                         'cybernetics-core 1 'robotics-facility 2 'twilight-council 1 'forge 2)
+                   #:open-slots (hasheq 'worker 56 'townhall-any 5 'warp-gate 4)
+                   #:units (hasheq 'probe 74 'stalker 18 'immortal 6 'archon 4)
+                   #:researched-upgrades '(warp-gate-research blink)
+                   #:owm owm-hyper-6b))
+  (define plan-5b-hyper-p
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-p) inp-5b-hyper-p #f))
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-p) 80)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-p) 85))
+              (format "w57-l2-2b: Unbreached 5-base Protoss vs 6-base hyper-macro stretches W* into 80..85 (got ~a)"
+                      (worker-expand-plan-worker-target plan-5b-hyper-p)))
+
+  ;; Zerg 5-base vs 6-base hyper-macro
+  (define inp-5b-hyper-z
+    (mk-step-input #:frame 17472 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 520 #:gas 320 #:supply-used 148 #:supply-cap 200 #:larva-count 10
+                   #:mineral-harvesters 56 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'hatchery 4 'hive 1 'extractor 8 'spawning-pool 1
+                                         'roach-warren 1 'hydralisk-den 1 'spire 1 'evolution-chamber 2)
+                   #:open-slots (hasheq 'larva 10 'townhall-any 5 'worker 56)
+                   #:units (hasheq 'drone 74 'queen 6 'hydralisk 16 'corruptor 10 'brood-lord 4 'overlord 18)
+                   #:owm owm-hyper-6b))
+  (define plan-5b-hyper-z
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-z) inp-5b-hyper-z #f))
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-z) 80)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-z) 85))
+              (format "w57-l2-2c: Unbreached 5-base Zerg vs 6-base hyper-macro stretches W* into 80..85 (got ~a)"
+                      (worker-expand-plan-worker-target plan-5b-hyper-z)))
+
+  ;; (2b) Converse guards: normal 3-base opponent keeps Terran W* <= 66, and near-maxout (>= 180 sup) stops stretching!
+  (define owm-norm-3b
+    (mk-owm-summary #:frame 17472 #:enemy-race 'Terran #:confirmed-bases 3 #:happy-bases 3
+                    #:est-workers 60 #:believed-army-sup 68 #:believed-army-val 5000))
+  (define inp-5b-norm-t (struct-copy macro-step-input inp-5b-hyper-t [owm owm-norm-3b]))
+  (define plan-5b-norm-t
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-norm-t) inp-5b-norm-t #f))
+  (define inp-5b-maxout-t (struct-copy macro-step-input inp-5b-hyper-t [supply-used 186]))
+  (define plan-5b-maxout-t
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-maxout-t) inp-5b-maxout-t #f))
+  (check-true (and (<= (worker-expand-plan-worker-target plan-5b-norm-t) 66)
+                   (<= (worker-expand-plan-worker-target plan-5b-maxout-t) 66))
+              (format "w57-l2-2d: Standard 3-base opponent & >= 180 near-maxout keep Terran W* <= 66 (norm=~a maxout=~a)"
+                      (worker-expand-plan-worker-target plan-5b-norm-t)
+                      (worker-expand-plan-worker-target plan-5b-maxout-t))))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

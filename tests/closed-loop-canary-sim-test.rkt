@@ -257,8 +257,9 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 52 canonical Canary-52 scenarios are registered and Wave 34..56 physics + telemetry pass"
-  (check-equal? (length CANONICAL-CANARY52-SCENARIOS) 52)
+(test-case "all 54 canonical Canary-54 scenarios are registered and Wave 34..57 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY54-SCENARIOS) 54)
+  (check-equal? CANONICAL-CANARY52-SCENARIOS CANONICAL-CANARY54-SCENARIOS)
   (check-equal? CANONICAL-CANARY50-SCENARIOS CANONICAL-CANARY52-SCENARIOS)
   (check-equal? CANONICAL-CANARY48-SCENARIOS CANONICAL-CANARY50-SCENARIOS)
   (check-equal? CANONICAL-CANARY46-SCENARIOS CANONICAL-CANARY48-SCENARIOS)
@@ -326,6 +327,10 @@
   (check-not-false (memq 'w54_defend_retreat_upg_margin_tvt_closeout_8nx_static_cap_escrow_and_zvz_muta CANONICAL-CANARY48-SCENARIOS))
   (check-not-false (memq 'w55_ta_storm_uncond_pvt_bio_core_zvt_bl_viper_tvt_medivac_parity_and_owm_neg CANONICAL-CANARY50-SCENARIOS))
   (check-not-false (memq 'w55_multibase_breach_retreat_allrace_cohesion_midlate_evac_harass_inject_viper CANONICAL-CANARY50-SCENARIOS))
+  (check-not-false (memq 'w56_p0_aoe_dodge_stimmed_marine_kite_tempest_bane_and_closeout_no_yoyo CANONICAL-CANARY52-SCENARIOS))
+  (check-not-false (memq 'w56_pro_openings_forward_warpin_prism_widow_mine_dwell_bile_snipe_and_neural CANONICAL-CANARY52-SCENARIOS))
+  (check-not-false (memq 'w57_viking_air_kite_capital_muster_thor_surge_and_universal_disengage_evac CANONICAL-CANARY54-SCENARIOS))
+  (check-not-false (memq 'w57_proxy_215_bailout_reaper_def_pvt_mech_obs_mine_gate_owm_wipe_and_5x_sweep CANONICAL-CANARY54-SCENARIOS))
 
   ;; Quick physics check on Wave 35 abilities (76 GS, 2346 Nova, 3757 Recall, 2544/2594 Adept, 1725/1729 Spine)
   (define wp (make-canary-world 'pvp_robo_headroom_gs_nova_and_recall 'unit_w35 'Protoss 'Protoss))
@@ -589,8 +594,11 @@
   (check-equal? (canary-bldg-rally-x h46) 50.0)
   (check-equal? (canary-bldg-rally-y h46) 36.0)
 
-  ;; Wave 56 Canary-52 physics check: CANONICAL-CANARY52-SCENARIOS = 52, Infestor Neural 249, & extra buffs
-  (check-equal? (length CANONICAL-CANARY52-SCENARIOS) 52)
+  ;; Wave 56 Canary-52 physics check: CANONICAL-CANARY54-SCENARIOS = 54, Infestor Neural 249, & extra buffs
+  (check-equal? (length CANONICAL-CANARY54-SCENARIOS) 54)
+  (check-equal? (length CANONICAL-CANARY52-SCENARIOS) 54)
+  (check-true (and (memq 'w57_viking_air_kite_capital_muster_thor_surge_and_universal_disengage_evac CANONICAL-CANARY54-SCENARIOS) #t))
+  (check-true (and (memq 'w57_proxy_215_bailout_reaper_def_pvt_mech_obs_mine_gate_owm_wipe_and_5x_sweep CANONICAL-CANARY54-SCENARIOS) #t))
   (define w56 (make-canary-world 'w56_pro_openings_forward_warpin_prism_widow_mine_dwell_bile_snipe_and_neural
                                  'unit_w56 'Zerg 'Terran))
   (set-canary-world-researched-upgrades! w56 '(neural-parasite))

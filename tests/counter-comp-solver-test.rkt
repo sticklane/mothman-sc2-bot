@@ -4961,6 +4961,314 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-w55-tvt-interleave) 'medivac)
               "w55-p1-4d: TvT 70-Bio army at 3 Medivacs & 6 Vikings vs enemy Vikings+Tanks interleaves Medivac ahead of Viking starvation"))
 
+;; -----------------------------------------------------------------------------
+;; Wave 57 Regressions (`W57-P0-1`, `W57-P0-3`, `W57-P1-4`)
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; (W57-P0-1) Terran Anti-Capital-Air: Thor High-Impact Payload + Multi-Starport Reactor Viking Surge
+  (define ed-w57-tempests
+    (hasheq 'tempest 8.0 'stalker 8.0 'high-templar 2.0 'photon-cannon 4.0))
+  (define in-w57-tvp-cap
+    (mk-step-input #:frame 16800 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 260 #:supply-used 130 #:supply-cap 200
+                   #:mineral-harvesters 46 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 20 'barracks 4 'barracks-reactor 3 'barracks-techlab 1
+                                         'factory 2 'factory-techlab 2 'starport 3 'starport-reactor 3
+                                         'armory 1 'engineering-bay 2 'refinery 8)
+                   #:open-slots (hasheq 'factory-techlab 2 'starport-reactor 6 'barracks-reactor 6 'barracks-techlab 1 'worker 62)
+                   #:units (hasheq 'scv 62 'marine 18 'marauder 6 'viking-fighter 6 'thor 0)
+                   #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1 terran-vehicle-weapons-1)
+                   #:owm (mk-owm-summary #:frame 16800 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                                         #:believed-army-sup 68 #:believed-army-val 5800
+                                         #:known-units (hasheq 'tempest 8 'stalker 8 'high-templar 2)
+                                         #:known-bldgs (hasheq 'nexus 4 'stargate 3 'fleet-beacon 1 'photon-cannon 4))))
+  (define sc-w57-cap (score-candidate-combat-units in-w57-tvp-cap ed-w57-tempests #:m-rate-sec 34.0 #:g-rate-sec 14.0))
+  (check-true (> (hash-ref sc-w57-cap 'thor 0.0) (hash-ref sc-w57-cap 'marine 0.0))
+              "w57-p0-1a1: Terran vs 8 Tempests scores 11t HIP Thor strictly above Marine")
+  (check-true (> (hash-ref sc-w57-cap 'thor 0.0) (hash-ref sc-w57-cap 'battlecruiser 0.0))
+              "w57-p0-1a2: Terran vs 8 Tempests scores 11t HIP Thor strictly above Battlecruiser")
+  (define mix-w57-cap
+    (compute-target-comp-mix 'Terran sc-w57-cap ed-w57-tempests (hasheq 'marine 0.50 'marauder 0.25 'medivac 0.25)))
+  (check-true (>= (+ (hash-ref mix-w57-cap 'thor 0.0) (hash-ref mix-w57-cap 'viking-fighter 0.0)) 0.50)
+              (format "w57-p0-1a3: Terran comp-mix allocates >= 50% to Thor+Viking vs 8 Tempests (got ~a)"
+                      (+ (hash-ref mix-w57-cap 'thor 0.0) (hash-ref mix-w57-cap 'viking-fighter 0.0))))
+  (check-true (>= (hash-ref mix-w57-cap 'thor 0.0) 0.20)
+              (format "w57-p0-1a4: Terran comp-mix allocates >= 20% to Thor vs 8 Tempests (got ~a)"
+                      (hash-ref mix-w57-cap 'thor 0.0)))
+
+  ;; Smooth Thor saturation: 10 live Thors (60 sup) decays Thor score vs 0 live Thors (no runaway monoball)
+  (define in-w57-tvp-cap-sat
+    (mk-step-input #:frame 16800 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 260 #:supply-used 170 #:supply-cap 200
+                   #:mineral-harvesters 46 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 20 'barracks 4 'barracks-reactor 3 'barracks-techlab 1
+                                         'factory 2 'factory-techlab 2 'starport 3 'starport-reactor 3
+                                         'armory 1 'engineering-bay 2 'refinery 8)
+                   #:units (hasheq 'scv 62 'marine 10 'viking-fighter 6 'thor 10)))
+  (define sc-w57-cap-sat (score-candidate-combat-units in-w57-tvp-cap-sat ed-w57-tempests #:m-rate-sec 34.0 #:g-rate-sec 14.0))
+  (check-true (< (hash-ref sc-w57-cap-sat 'thor 0.0) (* 0.85 (hash-ref sc-w57-cap 'thor 0.001)))
+              "w57-p0-1a5: Thor score saturates smoothly once live Thor supply exceeds proportional capital-air target")
+
+  ;; Missing Armory + FactoryTechLab vs 6 Tempests -> promotes Armory / FactoryTechLab at T1-core
+  (define st-w57-armory (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-armory #t)
+  (define out-w57-armory
+    (step-macro-engine!
+     st-w57-armory
+     (mk-step-input #:frame 14200 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 380 #:gas 220 #:supply-used 110 #:supply-cap 160
+                    #:mineral-harvesters 44 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'barracks 4 'barracks-reactor 3 'barracks-techlab 1
+                                          'factory 1 'starport 2 'starport-reactor 2 'engineering-bay 1 'refinery 6)
+                    #:open-slots (hasheq 'factory 1 'starport-reactor 4 'barracks-reactor 6 'barracks-techlab 1 'worker 56)
+                    #:units (hasheq 'scv 56 'marine 24 'marauder 8 'medivac 2 'viking-fighter 4)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:owm (mk-owm-summary #:frame 14200 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-aa? #t
+                                          #:believed-army-sup 52 #:believed-army-val 4400
+                                          #:known-units (hasheq 'tempest 6 'stalker 8)
+                                          #:known-bldgs (hasheq 'nexus 3 'stargate 2 'fleet-beacon 1)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w57-armory) 'armory)
+                  (reservations-have-sym? (macro-step-output-reservations out-w57-armory) 'armory))
+              "w57-p0-1b1: Terran vs 6 Tempests missing Armory promotes Armory at T1-core")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w57-armory) 'factory-techlab)
+                  (reservations-have-sym? (macro-step-output-reservations out-w57-armory) 'factory-techlab))
+              "w57-p0-1b2: Terran vs 6 Tempests missing FactoryTechLab promotes FactoryTechLab at T1-core")
+
+  ;; Ready Armory + open FactoryTechLab + open StarportReactor vs 8 Tempests -> trains Thor without Viking starvation
+  (define in-w57-tvp-thor-train
+    (mk-step-input #:frame 16800 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 480 #:gas 280 #:supply-used 130 #:supply-cap 200
+                   #:mineral-harvesters 46 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 7 'supply-depot 20 'barracks 4 'barracks-reactor 3 'barracks-techlab 1
+                                         'factory 3 'factory-techlab 3 'starport 3 'starport-reactor 3
+                                         'armory 2 'engineering-bay 2 'ghost-academy 1 'missile-turret 6 'refinery 10)
+                   #:open-slots (hasheq 'townhall-any 0 'armory 0 'engineering-bay 0
+                                        'factory-techlab 3 'starport-reactor 6 'barracks-reactor 6 'barracks-techlab 1 'worker 62)
+                   #:units (hasheq 'scv 62 'marine 18 'marauder 6 'medivac 4 'viking-fighter 6 'thor 0)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells terran-infantry-weapons-1 terran-infantry-armor-1
+                                           terran-vehicle-weapons-1 terran-ship-weapons-1 terran-vehicle-and-ship-plating-1)
+                   #:owm (mk-owm-summary #:frame 16800 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                                         #:believed-army-sup 68 #:believed-army-val 5800
+                                         #:known-units (hasheq 'tempest 8 'stalker 8 'high-templar 2)
+                                         #:known-bldgs (hasheq 'nexus 4 'stargate 3 'fleet-beacon 1 'photon-cannon 4))))
+  (define st-w57-thor (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-thor #t)
+  (define out-w57-thor (step-macro-engine! st-w57-thor in-w57-tvp-thor-train))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w57-thor) 'thor)
+              "w57-p0-1c1: Ready Armory + open FactoryTechLab vs 8 Tempests immediately trains Thor (not starved by Vikings)")
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w57-thor) 'viking-fighter)
+               "w57-p0-1c2: Viking escrow does not starve ready open FactoryTechLab Thor at >= 130G")
+
+  ;; Infra scaling vs 6 Tempests on 4+ bases: scales Factories + Starports toward 2-3 each and pairs TechLab/Reactor addons
+  (define st-w57-infra (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-infra #t)
+  (define out-w57-infra
+    (step-macro-engine!
+     st-w57-infra
+     (mk-step-input #:frame 15600 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 900 #:gas 500 #:supply-used 118 #:supply-cap 170
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'orbital-command 7 'supply-depot 18 'barracks 4 'barracks-reactor 3 'barracks-techlab 1
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                          'armory 2 'engineering-bay 2 'ghost-academy 1 'missile-turret 6 'refinery 10)
+                    #:open-slots (hasheq 'townhall-any 0 'armory 0 'engineering-bay 0
+                                         'factory-techlab 0 'starport-reactor 0 'barracks-reactor 0 'barracks-techlab 0 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 20 'marauder 6 'medivac 4 'viking-fighter 4 'thor 1)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells terran-infantry-weapons-1 terran-infantry-armor-1
+                                            terran-vehicle-weapons-1 terran-ship-weapons-1 terran-vehicle-and-ship-plating-1)
+                    #:owm (mk-owm-summary #:frame 15600 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                                          #:believed-army-sup 60 #:believed-army-val 5200
+                                          #:known-units (hasheq 'tempest 6 'stalker 8)
+                                          #:known-bldgs (hasheq 'nexus 4 'stargate 3 'fleet-beacon 1)))))
+  (check-true (and (or (orders-have-sym? (macro-step-output-orders out-w57-infra) 'factory)
+                       (reservations-have-sym? (macro-step-output-reservations out-w57-infra) 'factory))
+                   (or (orders-have-sym? (macro-step-output-orders out-w57-infra) 'starport)
+                       (reservations-have-sym? (macro-step-output-reservations out-w57-infra) 'starport)))
+              "w57-p0-1d1: 4+ base Terran with 1 Factory + 1 Starport vs 6 Tempests scales extra Factories & Starports")
+
+  ;; Addon planner: 3 naked Factories + 3 naked Starports vs 6 Tempests commits FactoryTechLab + StarportReactor
+  (define st-w57-addons (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-addons #t)
+  (define out-w57-addons
+    (step-macro-engine!
+     st-w57-addons
+     (mk-step-input #:frame 16200 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 640 #:gas 360 #:supply-used 120 #:supply-cap 170
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 16 'barracks 4 'barracks-reactor 3 'barracks-techlab 1
+                                          'factory 3 'starport 3 'armory 1 'engineering-bay 2 'refinery 8)
+                    #:open-slots (hasheq 'factory 3 'starport 3 'barracks-reactor 6 'barracks-techlab 1 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 20 'viking-fighter 4 'thor 1)
+                    #:researched-upgrades '(stimpack combat-shield)
+                    #:owm (mk-owm-summary #:frame 16200 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                                          #:believed-army-sup 60 #:believed-army-val 5200
+                                          #:known-units (hasheq 'tempest 6 'stalker 8)
+                                          #:known-bldgs (hasheq 'nexus 4 'stargate 3 'fleet-beacon 1)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w57-addons) 'factory-techlab)
+              "w57-p0-1d2: Terran vs 6 Tempests equips FactoryTechLab on naked Factories for nonstop Thors")
+  (check-true (orders-have-sym? (macro-step-output-orders out-w57-addons) 'starport-reactor)
+              "w57-p0-1d3: Terran vs 6 Tempests equips StarportReactor on naked Starports for concurrent Vikings")
+
+  ;; (W57-P0-3) Early < 6:00 Anti-Mass-Reaper Response (>= 3 Confirmed Reapers)
+  (define owm-w57-reapers
+    (mk-owm-summary #:frame 3200 #:enemy-race 'Terran #:confirmed-bases 1
+                    #:believed-army-sup 6 #:believed-army-val 500 #:imminent-sup 12
+                    #:known-units (hasheq 'reaper 5)
+                    #:known-bldgs (hasheq 'orbital-command 1 'barracks 3)))
+  ;; Protoss missing CyberneticsCore at 2:22 (< 6:00) -> immediately builds CyberneticsCore at T0-survival
+  (define st-w57-p-cc (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-p-cc #t)
+  (define out-w57-p-cc
+    (step-macro-engine!
+     st-w57-p-cc
+     (mk-step-input #:frame 3200 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 180 #:gas 60 #:supply-used 22 #:supply-cap 31
+                    #:mineral-harvesters 15 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1)
+                    #:open-slots (hasheq 'gateway 1 'townhall-any 1 'worker 18)
+                    #:units (hasheq 'probe 18 'zealot 1)
+                    #:owm owm-w57-reapers)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w57-p-cc) 'cybernetics-core)
+              "w57-p0-3a: Protoss < 6:00 vs 5 Reapers missing CyberCore immediately builds CyberCore at T0-survival")
+
+  ;; Protoss with ready CyberCore + 0 Batteries -> builds 1 mineral-line ShieldBattery + Stalker (no Zealot/greedy tech)
+  (define st-w57-p-bat (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-p-bat #t)
+  (define out-w57-p-bat
+    (step-macro-engine!
+     st-w57-p-bat
+     (mk-step-input #:frame 5376 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 340 #:gas 150 #:supply-used 28 #:supply-cap 47
+                    #:mineral-harvesters 18 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 3 'gateway 2 'cybernetics-core 1 'assimilator 2)
+                    #:open-slots (hasheq 'gateway 2 'townhall-any 2 'worker 24)
+                    #:units (hasheq 'probe 24 'stalker 1)
+                    #:owm owm-w57-reapers)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w57-p-bat) 'shield-battery)
+              "w57-p0-3b1: Protoss < 6:00 vs 5 Reapers with ready CyberCore builds 1 mineral-line Shield Battery")
+  (check-true (orders-have-sym? (macro-step-output-orders out-w57-p-bat) 'stalker)
+              "w57-p0-3b2: Protoss < 6:00 vs 5 Reapers prioritizes continuous Stalker production")
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w57-p-bat) 'zealot)
+                   (orders-have-sym? (macro-step-output-orders out-w57-p-bat) 'stargate)
+                   (orders-have-sym? (macro-step-output-orders out-w57-p-bat) 'robotics-facility))
+               "w57-p0-3b3: Protoss < 6:00 vs 5 Reapers suppresses slow Zealots and greedy Stargate/Robo until covered")
+
+  ;; Terran < 6:00 vs 5 Reapers -> scores Hellion/Cyclone/Marauder strictly above Marine & Banshee
+  (define in-w57-t-rpr
+    (mk-step-input #:frame 6048 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 280 #:gas 160 #:supply-used 34 #:supply-cap 47
+                   #:mineral-harvesters 20 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'barracks 1 'barracks-techlab 1
+                                         'factory 1 'factory-techlab 1 'refinery 2)
+                   #:open-slots (hasheq 'barracks-techlab 1 'factory-techlab 1 'worker 26)
+                   #:units (hasheq 'scv 26 'marine 4)
+                   #:owm owm-w57-reapers))
+  (define sc-w57-t-rpr (score-candidate-combat-units in-w57-t-rpr (hasheq 'reaper 5.0)))
+  (check-true (and (> (hash-ref sc-w57-t-rpr 'hellion 0.0) (hash-ref sc-w57-t-rpr 'marine 0.0))
+                   (> (hash-ref sc-w57-t-rpr 'cyclone 0.0) (hash-ref sc-w57-t-rpr 'marine 0.0))
+                   (> (hash-ref sc-w57-t-rpr 'marauder 0.0) (hash-ref sc-w57-t-rpr 'marine 0.0)))
+              "w57-p0-3c: Terran < 6:00 vs 5 Reapers prioritizes Hellion/Cyclone/Marauder strictly above Marine")
+
+  ;; Zerg < 6:00 vs 5 Reapers -> promotes Metabolic Boost at T0-survival & trains Queen/Ling/Roach
+  (define st-w57-z-rpr (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-z-rpr #t)
+  (define in-w57-z-rpr
+    (mk-step-input #:frame 6048 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 340 #:gas 150 #:supply-used 30 #:supply-cap 44 #:larva-count 4
+                   #:mineral-harvesters 20 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 1)
+                   #:open-slots (hasheq 'townhall-any 2 'larva 4 'spawning-pool 1 'worker 23)
+                   #:units (hasheq 'drone 23 'queen 1 'zergling 4)
+                   #:owm owm-w57-reapers))
+  (define out-w57-z-rpr (step-macro-engine! st-w57-z-rpr in-w57-z-rpr))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w57-z-rpr) 'metabolic-boost)
+              "w57-p0-3d1: Zerg < 6:00 vs 5 Reapers immediately promotes Metabolic Boost at T0-survival")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w57-z-rpr) 'queen)
+                  (orders-have-sym? (macro-step-output-orders out-w57-z-rpr) 'zergling)
+                  (orders-have-sym? (macro-step-output-orders out-w57-z-rpr) 'roach))
+              "w57-p0-3d2: Zerg < 6:00 vs 5 Reapers trains Queen/Zergling/Roach home defenders")
+
+  ;; (W57-P1-4) PvT Zero-Void-Ray vs Cyclone/Viking/WidowMine Mech & Tighter Non-Cloak Observer Cap
+  (define ed-w57-cvw-mech
+    (hasheq 'cyclone 8.0 'viking-fighter 10.0 'widow-mine-burrowed 12.0 'siege-tank-sieged 2.0))
+  (define in-w57-pvt-cvw
+    (mk-step-input #:frame 14800 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 640 #:gas 420 #:supply-used 124 #:supply-cap 180
+                   #:mineral-harvesters 48 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 16 'gateway 8 'warp-gate 8 'cybernetics-core 1
+                                         'twilight-council 1 'robotics-facility 2 'robotics-bay 1
+                                         'stargate 1 'templar-archive 1 'forge 2 'assimilator 8)
+                   #:open-slots (hasheq 'stargate 1 'robotics-facility 2 'warp-gate 8 'worker 62)
+                   #:units (hasheq 'probe 62 'stalker 12 'immortal 3 'zealot 6 'observer 2)
+                   #:researched-upgrades '(warp-gate-research blink charge protoss-ground-weapons-1)
+                   #:owm (mk-owm-summary #:frame 14800 #:enemy-race 'Terran #:confirmed-bases 4 #:req-aa? #t #:req-det? #t
+                                         #:believed-army-sup 74 #:believed-army-val 5600
+                                         #:known-units (hasheq 'cyclone 8 'viking-fighter 10 'widow-mine-burrowed 12 'siege-tank-sieged 2)
+                                         #:known-bldgs (hasheq 'orbital-command 4 'factory 3 'starport 2))))
+  (define sc-w57-cvw (score-candidate-combat-units in-w57-pvt-cvw ed-w57-cvw-mech #:m-rate-sec 34.0 #:g-rate-sec 14.0))
+  (check-true (<= (hash-ref sc-w57-cvw 'void-ray 0.0) 1e-6)
+              "w57-p1-4a1: PvT vs Terran Cyclone+Viking+WidowMine Mech (< 2 BCs) suppresses Void Ray score to 0.0")
+  (define mix-w57-cvw
+    (compute-target-comp-mix 'Protoss sc-w57-cvw ed-w57-cvw-mech (hasheq 'stalker 0.50 'immortal 0.30 'zealot 0.20)))
+  (check-true (<= (hash-ref mix-w57-cvw 'void-ray 0.0) 1e-6)
+              "w57-p1-4a2: PvT comp-mix allocates 0.0% to Void Ray vs Cyclone+Viking+WidowMine Mech")
+  (check-true (>= (+ (hash-ref mix-w57-cvw 'immortal 0.0)
+                     (hash-ref mix-w57-cvw 'stalker 0.0)
+                     (hash-ref mix-w57-cvw 'disruptor 0.0)
+                     (hash-ref mix-w57-cvw 'archon 0.0))
+                  0.50)
+              "w57-p1-4a3: PvT comp-mix favors Immortal+Stalker+Disruptor+Archon (>= 50%) vs Cyclone/Viking/Mine Mech")
+
+  (define st-w57-cvw (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-cvw #t)
+  (define out-w57-cvw (step-macro-engine! st-w57-cvw in-w57-pvt-cvw))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w57-cvw) 'void-ray)
+                   (reservations-have-sym? (macro-step-output-reservations out-w57-cvw) 'void-ray))
+               "w57-p1-4b: PvT with ready Stargate vs Cyclone+Viking+WidowMine Mech emits 0 Void Ray orders/reservations")
+
+  ;; Negative control: >= 2 Battlecruisers retains positive Void Ray score
+  (define sc-w57-bc-ctrl
+    (score-candidate-combat-units in-w57-pvt-cvw (hasheq 'battlecruiser 3.0 'cyclone 4.0) #:m-rate-sec 34.0 #:g-rate-sec 14.0))
+  (check-true (> (hash-ref sc-w57-bc-ctrl 'void-ray 0.0) 0.0)
+              "w57-p1-4c: Negative control - PvT vs >= 2 Battlecruisers preserves positive Void Ray score")
+
+  ;; Tighter Non-Cloak Observer Cap vs Widow-Mine-only Terran (0 Ghosts/Banshees/DTs/Lurkers) on 6 Nexuses
+  (define ed-w57-mines-only
+    (hasheq 'widow-mine-burrowed 16.0 'cyclone 8.0 'viking-fighter 10.0))
+  (define rdy-w57-6n
+    (hasheq 'nexus 6 'pylon 20 'gateway 10 'warp-gate 10 'cybernetics-core 1
+            'robotics-facility 2 'robotics-bay 1 'twilight-council 1 'forge 2 'assimilator 10))
+  (define in-w57-obs-mine
+    (mk-step-input #:frame 18000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 520 #:gas 340 #:supply-used 138 #:supply-cap 200
+                   #:mineral-harvesters 50 #:gas-harvesters 16
+                   #:ready-bldgs rdy-w57-6n
+                   #:open-slots (hasheq 'robotics-facility 2 'warp-gate 10 'worker 66)
+                   #:units (hasheq 'probe 66 'stalker 16 'immortal 4 'disruptor 2 'observer 2)
+                   #:researched-upgrades '(warp-gate-research blink charge)
+                   #:owm (mk-owm-summary #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 5 #:req-det? #t
+                                         #:believed-army-sup 76 #:believed-army-val 5800
+                                         #:known-units (hasheq 'widow-mine-burrowed 16 'cyclone 8 'viking-fighter 10))))
+  (define cap-w57-obs-mine
+    (compute-mobile-detector-role-cap in-w57-obs-mine 0.90 ed-w57-mines-only))
+  (check-true (<= cap-w57-obs-mine 2.0)
+              (format "w57-p1-4d1: 6-Nexus Protoss vs Widow-Mine-only Terran (0 cloak) caps Observer role-cap <= 2.0 (got ~a)"
+                      cap-w57-obs-mine))
+  (define obs-val-0 (compute-marginal-detector-net-value in-w57-obs-mine #:enemy-dist ed-w57-mines-only #:n-det 0 #:cloak-risk 0.90))
+  (define obs-val-1 (compute-marginal-detector-net-value in-w57-obs-mine #:enemy-dist ed-w57-mines-only #:n-det 1 #:cloak-risk 0.90))
+  (define obs-val-2 (compute-marginal-detector-net-value in-w57-obs-mine #:enemy-dist ed-w57-mines-only #:n-det 2 #:cloak-risk 0.90))
+  (check-true (and (> obs-val-0 0.0) (> obs-val-1 0.0))
+              "w57-p1-4d2: Protoss vs Widow Mines still values Observers #1 and #2 positively")
+  (check-true (< obs-val-2 0.0)
+              (format "w57-p1-4d3: Protoss vs Widow-Mine-only Terran values 3rd Observer strictly negative (got ~a)"
+                      obs-val-2))
+  (define st-w57-obs (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w57-obs #t)
+  (define out-w57-obs (step-macro-engine! st-w57-obs in-w57-obs-mine))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w57-obs) 'observer)
+                   (reservations-have-sym? (macro-step-output-reservations out-w57-obs) 'observer))
+               "w57-p1-4d4: Protoss with 2 live Observers vs Widow-Mine-only Terran emits 0 extra Observer orders"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

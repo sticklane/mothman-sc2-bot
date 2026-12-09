@@ -4603,6 +4603,91 @@
   (check-equal? (length bile-bs) 4
                 (format "W56-P1-5B: 4 ready Ravagers must emit 4 CorrosiveBiles cleanly (got ~a)" (length bile-bs))))
 
+(test-case "W57-P1-4: Army-escort Observer stays 3..5t behind centroid away from AA AND melee Zealots hold outside undetected burrowed Widow Mines"
+  ;; Part A: Observer in 'detectors-support drifting ahead of main-army centroid with enemy Viking/Cyclone/WidowMine AA
+  ;; is pulled cleanly 3.0..5.0t behind centroid away from AA (still covering frontline with 11.0t detector radius)!
+  (define st-obs57 (make-squad-ability-state))
+  (define p-stalkers-6
+    (for/list ([i (in-range 6)]) (mk-unit (+ 129001 i) 'stalker 80.0 (+ 78.8 (* 0.4 i)))))
+  (define obs-ahead (hash-set (mk-unit 129099 'observer 81.5 80.0 #:z 10.0) 'flying? #t))
+  ;; Enemy Vikings + Cyclones at x=94.0 (14t from centroid -> inside 18t AA awareness, outside 11t emergency flee!)
+  (define e-aa-mech
+    (list (hash-set (mk-unit 129901 'viking-fighter 94.0 79.5 #:z 10.0) 'flying? #t)
+          (mk-unit 129902 'cyclone 94.0 80.5)
+          (mk-unit 129903 'widow-mine-burrowed 89.0 80.0 #:burrowed? #t)))
+  (define fp-obs57
+    (build-frame-perception 8000 (cons obs-ahead p-stalkers-6)
+                            (list (mk-bldg 129000 'nexus 32.0 32.0))
+                            e-aa-mech '() #:race 'Protoss))
+  (define sv-main-obs (squad-view 'main-army 'commit '(129001 129002 129003 129004 129005 129006) #f 80.0 79.8 12.0 #f))
+  (define sv-det-obs  (squad-view 'detectors-support 'stage '(129099) 'main-army 81.5 80.0 1.0 #f))
+  (define bud-obs57
+    (make-default-fairplay-tactical-budget
+     #:frame 8000 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t #:max-onscreen-batches 3))
+  (define obs57-bs
+    (step-detector-support-tether! st-obs57 fp-obs57 sv-det-obs (list sv-main-obs sv-det-obs)
+                                   (make-hasheqv) bud-obs57 (make-order-ledger)))
+  (define obs57-mv (findf (lambda (b) (memv 129099 (tactical-command-batch-unit-tags b))) obs57-bs))
+  (check-not-false obs57-mv "W57-P1-4: Drifting escort Observer receives rear standoff move away from enemy AA")
+  (define obs-tx (tactical-command-batch-target-x obs57-mv))
+  (check-true (and (<= obs-tx 77.0) (>= obs-tx 74.8))
+              (format "W57-P1-4: Escort Observer target-x (~a) sits 3.0..5.0t behind centroid x=80.0 away from AA at x=94.0" obs-tx))
+  (check-true (<= (abs (- 89.0 obs-tx)) 14.0)
+              "W57-P1-4: Rear Observer pocket remains close enough to cover advancing frontline")
+
+  ;; Part B: Burrowed Widow-Mine Melee Charge Gate
+  ;; 6 Zealots + 6 Stalkers approaching 2 known widow-mine-burrowed within 10.0t WITHOUT mobile detector within 10.5t:
+  ;; Zealots MUST hold/pull back outside 6.5t mine trigger radius while Stalkers engage!
+  (define reg-wm57 (make-squad-registry))
+  (define zealots-6 (for/list ([i (in-range 6)]) (mk-unit (+ 130001 i) 'zealot 82.0 (+ 78.8 (* 0.4 i)))))
+  (define stalkers-6 (for/list ([i (in-range 6)]) (mk-unit (+ 130011 i) 'stalker 80.0 (+ 78.8 (* 0.4 i)))))
+  (define p-mix-12 (append zealots-6 stalkers-6))
+  (define p-mix-tags (map (lambda (u) (hash-ref u 'id)) p-mix-12))
+  (for ([t (in-list p-mix-tags)]) (hash-set! (squad-registry-tag-owner reg-wm57) t 'main-army))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-wm57) 'main-army) 'commit)
+  (define e-mines-2
+    (list (mk-unit 130901 'widow-mine-burrowed 87.0 79.2 #:burrowed? #t)
+          (mk-unit 130902 'widow-mine-burrowed 87.0 80.8 #:burrowed? #t)
+          (mk-unit 130903 'marine 88.0 80.0)))
+  (define fp-wm-nodet
+    (build-frame-perception 9000 p-mix-12 (list (mk-bldg 130000 'nexus 32.0 32.0))
+                            e-mines-2 '() #:race 'Protoss))
+  (check-equal? (length (undetected-burrowed-mines-near fp-wm-nodet 81.0 80.0 10.0)) 2
+                "W57-P1-4: Detects 2 uncovered burrowed Widow Mines within 10.0t")
+  (define sv-wm-nodet (squad-view 'main-army 'commit p-mix-tags #f 81.0 79.8 24.0 #f))
+  (define bud-wm57
+    (make-default-fairplay-tactical-budget
+     #:frame 9000 #:cam-x 83.0 #:cam-y 80.0 #:camera-fixated? #t
+     #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+  (define bs-wm-nodet
+    (step-squad-micro! reg-wm57 (make-squad-ability-state) fp-wm-nodet (list sv-wm-nodet) bud-wm57 (make-order-ledger)))
+  (define zlt-hold-b (findf (lambda (b) (memv 130001 (tactical-command-batch-unit-tags b))) bs-wm-nodet))
+  (check-not-false zlt-hold-b "W57-P1-4: Zealots receive command batch under uncovered burrowed Widow Mines")
+  (check-equal? (tactical-command-batch-kind zlt-hold-b) 'batch-move
+                "W57-P1-4: Zealots inside/near uncovered minefield pull back via batch-move, never attack-charging mines")
+  (check-true (<= (tactical-command-batch-target-x zlt-hold-b) 80.0)
+              (format "W57-P1-4: Zealot hold target-x (~a) is >=7.0t (>6.5t trigger) away from mines at x=87.0"
+                      (tactical-command-batch-target-x zlt-hold-b)))
+  ;; Stalkers still engage without being blocked!
+  (define stk-atk-b (findf (lambda (b) (memv 130011 (tactical-command-batch-unit-tags b))) bs-wm-nodet))
+  (check-not-false stk-atk-b "W57-P1-4: Ranged Stalkers still engage while Zealots hold outside mine radius")
+  (check-true (not (not (memq (tactical-command-batch-kind stk-atk-b) '(batch-attack-unit batch-attack-pos))))
+              "W57-P1-4: Stalkers attack instead of pulling back with melee Zealots")
+
+  ;; Negative control: once live Observer covers mines within <=10.5t, gate opens and Zealots charge!
+  (define obs-cover (hash-set (mk-unit 130099 'observer 78.5 80.0 #:z 10.0) 'flying? #t)) ; 8.5t <= 10.5t from mines at x=87.0!
+  (define fp-wm-det
+    (build-frame-perception 9040 (cons obs-cover p-mix-12) (list (mk-bldg 130000 'nexus 32.0 32.0))
+                            e-mines-2 '() #:race 'Protoss))
+  (check-equal? (length (undetected-burrowed-mines-near fp-wm-det 81.0 80.0 10.0)) 0
+                "W57-P1-4: Live Observer within 10.5t clears undetected mine count to 0")
+  (define bs-wm-det
+    (step-squad-micro! reg-wm57 (make-squad-ability-state) fp-wm-det (list sv-wm-nodet)
+                       (struct-copy fairplay-tactical-budget bud-wm57 [frame 9040]) (make-order-ledger)))
+  (define zlt-chg-b (findf (lambda (b) (memv 130001 (tactical-command-batch-unit-tags b))) bs-wm-det))
+  (check-true (and zlt-chg-b (not (not (memq (tactical-command-batch-kind zlt-chg-b) '(batch-attack-unit batch-attack-pos)))))
+              "W57-P1-4: With live Observer coverage within 10.5t, Zealots charge normally"))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

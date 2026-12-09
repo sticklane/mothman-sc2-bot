@@ -2184,6 +2184,106 @@
                    "W56-P1-5: Sub-4 Banelings >2.2t from Marines move-roll past Armored Marauders toward Light Marine clump")
      (check-true (> (tactical-command-batch-target-x bn-b) 103.5)
                  "W56-P1-5: Sub-4 Baneling move-roll targets Light Marine clump @(104.5, 100), past front Marauders @(100.5, 100)"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 19. Wave 57 Lane 4 (W57-P0-1): Viking 9t vs 6t Air-Kiting & General Capital-Air Standoff
+   ;; --------------------------------------------------------------------------
+   (test-case "W57-P0-1: Viking cohort kites Battlecruisers (9t vs 6t, lowest-HP focus, >=4 batched, 0 dup tags) & <12 Vikings hold >=16t standoff vs >=4 Tempests (0 Cannons)"
+     ;; Part A: 8 Vikings (4 ready cd=0, 4 cooling cd=14) at 6.0t from 2 Battlecruisers (one injured lowest-HP!)
+     ;; Ready 4 Vikings focus lowest-HP BC; cooling 4 Vikings step cleanly back to >=8.5t standoff!
+     (define reg-vk57 (make-squad-registry))
+     (define ready-vk-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 35001 i) 'viking-fighter 84.0 (+ 79.0 (* 0.5 i)) #:cd 0.0 #:flying? #t)))
+     (define cool-vk-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 35011 i) 'viking-fighter 84.0 (+ 79.2 (* 0.5 i)) #:cd 14.0 #:flying? #t)))
+     (define vk-8-all (append ready-vk-4 cool-vk-4))
+     (define vk-8-tags (map (lambda (u) (hash-ref u 'id)) vk-8-all))
+     (for ([t (in-list vk-8-tags)]) (hash-set! (squad-registry-tag-owner reg-vk57) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-vk57) 'main-army) 'commit)
+     (define bc-full (hash-set (mk-unit 35901 'battlecruiser 90.0 79.5 #:hp 550.0 #:flying? #t) 'max-hp 550.0))
+     (define bc-low  (hash-set (mk-unit 35902 'battlecruiser 90.0 80.5 #:hp 180.0 #:flying? #t) 'max-hp 550.0))
+     (define fp-vk57
+       (build-frame-perception 16000 vk-8-all (list (mk-bldg 35000 'command-center 32.0 32.0))
+                               (list bc-full bc-low) '() #:race 'Terran))
+     (define sv-vk57 (squad-view 'main-army 'commit vk-8-tags #f 84.0 80.0 16.0 #f))
+     (define bud-vk57
+       (make-default-fairplay-tactical-budget
+        #:frame 16000 #:cam-x 86.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define bs-vk57 (step-squad-micro! reg-vk57 (make-squad-ability-state) fp-vk57 (list sv-vk57) bud-vk57 (make-order-ledger)))
+     (define vk-atk-b (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-unit)) bs-vk57))
+     (define vk-mv-b  (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-vk57))
+     (check-not-false vk-atk-b "W57-P0-1: Ready 4-Viking cohort emits batch-attack-unit")
+     (check-equal? (tactical-command-batch-target-tag vk-atk-b) 35902
+                   "W57-P0-1: Ready Vikings focus injured lowest-HP Battlecruiser")
+     (check-equal? (length (tactical-command-batch-unit-tags vk-atk-b)) 4
+                   "W57-P0-1: Ready cohort is cleanly batched (>=4 units)")
+     (check-not-false vk-mv-b "W57-P0-1: Cooling 4-Viking cohort emits batch-move step-back")
+     (check-equal? (length (tactical-command-batch-unit-tags vk-mv-b)) 4
+                   "W57-P0-1: Cooling cohort is cleanly batched (>=4 units)")
+     (check-true (>= (d2 90.0 80.0 (tactical-command-batch-target-x vk-mv-b) (tactical-command-batch-target-y vk-mv-b)) 8.4)
+                 "W57-P0-1: Cooling Vikings step back cleanly to >=8.5t standoff outside 6.0t BC range")
+     (define all-vk-issued (append (tactical-command-batch-unit-tags vk-atk-b) (tactical-command-batch-unit-tags vk-mv-b)))
+     (check-equal? (length all-vk-issued) (length (remove-duplicates all-vk-issued =))
+                   "W57-P0-1: Zero duplicate unit-tag commands across ready/cooling Viking cohorts")
+
+     ;; Part B: General Capital-Air Viking Standoff Gate (0 Photon Cannons!)
+     ;; 6 Vikings (<12 and <1.15x, 0 Thor/Marine cover) vs 4 Tempests (0 Cannons!) MUST hold >=16.0t standoff!
+     (define tempests-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 36901 i) 'tempest 90.0 (+ 78.5 (* 1.0 i)) #:flying? #t)))
+     (define vikings-6-sub
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 36001 i) 'viking-fighter 81.0 (+ 78.5 (* 0.6 i)) #:cd 0.0 #:flying? #t)))
+     (define fp-vk6-nocan
+       (build-frame-perception 17000 vikings-6-sub (list (mk-bldg 36000 'command-center 32.0 32.0))
+                               tempests-4 '() #:race 'Terran))
+     (define te-nocan
+       (findf (lambda (e) (= (fp-entry-tag e) 36901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vk6-nocan) 90.0 80.0 6.0)))
+     (define st-nocan (viking-tempest-cannon-standoff-pt fp-vk6-nocan 81.0 80.0 te-nocan 'commit))
+     (check-not-false st-nocan "W57-P0-1: <12 Vikings vs 4 Tempests (0 Cannons!) triggers generalized capital-air standoff")
+     (check-false (vector-ref st-nocan 2) "W57-P0-1: Outnumbered Vikings must NOT edge-snipe into 4 Tempests")
+     (check-true (>= (d2 90.0 78.5 (vector-ref st-nocan 0) (vector-ref st-nocan 1)) 16.0)
+                 "W57-P0-1: Standoff anchor sits >=16.0t outside 14.0t Tempest range")
+     (define reg-vk6 (make-squad-registry))
+     (define vk6-tags (map (lambda (u) (hash-ref u 'id)) vikings-6-sub))
+     (for ([t (in-list vk6-tags)]) (hash-set! (squad-registry-tag-owner reg-vk6) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-vk6) 'main-army) 'commit)
+     (define bs-vk6
+       (step-squad-micro! reg-vk6 (make-squad-ability-state) fp-vk6-nocan
+                          (list (squad-view 'main-army 'commit vk6-tags #f 81.0 80.0 12.0 #f))
+                          (struct-copy fairplay-tactical-budget bud-vk57 [frame 17000] [cam-x 82.0])
+                          (make-order-ledger)))
+     (define mv-vk6 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-vk6))
+     (check-not-false mv-vk6 "W57-P0-1: 6 outnumbered Vikings pull back via batch-move instead of diving 4 Tempests")
+     (check-true (>= (d2 90.0 80.0 (tactical-command-batch-target-x mv-vk6) (tactical-command-batch-target-y mv-vk6)) 16.0)
+                 "W57-P0-1: 6 Vikings move target sits >=16.0t away from Tempests")
+
+     ;; Part C: >=12 Vikings OR Thor-backed cover unlocks commit cleanly!
+     (define vikings-12-mass
+       (for/list ([i (in-range 12)])
+         (mk-unit (+ 36101 i) 'viking-fighter 81.0 (+ 77.5 (* 0.4 i)) #:cd 0.0 #:flying? #t)))
+     (define fp-vk12
+       (build-frame-perception 17100 vikings-12-mass (list (mk-bldg 36000 'command-center 32.0 32.0))
+                               tempests-4 '() #:race 'Terran))
+     (define te-vk12
+       (findf (lambda (e) (= (fp-entry-tag e) 36901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vk12) 90.0 80.0 6.0)))
+     (check-false (viking-tempest-cannon-standoff-pt fp-vk12 81.0 80.0 te-vk12 'commit)
+                  "W57-P0-1: >=12 Vikings unlocks unified focus-fire commit vs 4 Tempests")
+     (define vikings-6-with-thor
+       (append vikings-6-sub (list (mk-unit 36201 'thor 82.0 80.0 #:hp 400.0))))
+     (define fp-vk6-thor
+       (build-frame-perception 17200 vikings-6-with-thor (list (mk-bldg 36000 'command-center 32.0 32.0))
+                               tempests-4 '() #:race 'Terran))
+     (define te-thor
+       (findf (lambda (e) (= (fp-entry-tag e) 36901))
+              (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vk6-thor) 90.0 80.0 6.0)))
+     (check-false (viking-tempest-cannon-standoff-pt fp-vk6-thor 81.0 80.0 te-thor 'commit)
+                  "W57-P0-1: Nearby Thor AA cover within 12t unlocks Viking commit vs 4 Tempests"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

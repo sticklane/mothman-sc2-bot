@@ -7964,7 +7964,321 @@
     (check-equal? (hash-ref (hash-ref aud-b0 'metrics) 'short_dwell_violations) 0
                   "W56-P1-4 (b): 0 FP-7 short dwell violations")
     (check-equal? (hash-ref (hash-ref aud-b0 'metrics) 'offscreen_viewport_violations) 0
-                  "W56-P1-4 (b): 0 FP-8 off-screen violations"))))
+                  "W56-P1-4 (b): 0 FP-8 off-screen violations"))
+
+  ;; ===========================================================================
+  ;; Wave 57 Phase 2 Lane 3:
+  ;;   W57-P0-2 (Long-Range <=14.5t Worker Evac, Min Cohort 2, First-Death Trigger)
+  ;;   W57-P0-3 (>=2:15 Pre-Spawn Proxy-Stall & Home-Invasion Bailout)
+  ;;   W57-P1-5 (>=5.0x Overwhelming Army Endgame Sweep Override)
+  ;; ===========================================================================
+  (test-case "W57-P0-2: Tempest & Sieged Tank at 13.5t from 3-SCV outer base + first-worker-death trigger emit clean batched MOVE (16) evac (0 FP-4 / 0 FP-8)"
+    (define w57-grids
+      (hash 'width 200 'height 200
+            'pathing-ref (lambda (_x _y) 1)
+            'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 0)
+            'visibility-ref (lambda (_x _y) 2)))
+    (define outer-3-scvs '(97101 97102 97103))
+    (define outer-3-set (list->seteqv outer-3-scvs))
+    (define (mk-w57-evac-obs f th2-type enemies scv-tags-now scv-ab #:dead-tags [dead-tags '()])
+      (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+            'minerals 200 'gas 100 'supply-used 70 'supply-cap 110
+            'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids w57-grids 'map-width 200.0 'map-height 200.0
+            'dead-unit-tags dead-tags
+            'mineral-patches (append
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 97201 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500))
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 97251 i) 'type 'mineral-field 'x 99.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+            'ally-buildings (list (hash 'id 97001 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 97002 'type th2-type 'x 92.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+            'ally-units (append
+                         (for/list ([i (in-range 8)])
+                           (hash 'id (+ 97020 i) 'type 'scv 'x 27.0 'y (+ 29.5 (* 0.8 i)) 'hp 45 'max-hp 45 'order-ability-id 3666))
+                         (for/list ([t (in-list scv-tags-now)] [i (in-naturals)])
+                           (hash 'id t 'type 'scv 'x 96.5 'y (+ 30.5 (* 0.8 i)) 'hp 45 'max-hp 45 'order-ability-id scv-ab)))
+            'enemy-units enemies))
+
+    ;; (a) Tempest at 13.5t (x=112.5 vs mineral centroid x=99.0) raiding a 3-SCV outer mineral line:
+    ;;     Must trigger evac immediately (<=14.5t enter, min cohort 2), emit ONE batched MOVE (16)
+    ;;     of all 3 SCVs toward safe Main (32,32), stay latched at 15.5t (<=17.0t), and clear >17.0t!
+    (define rt-tmp (make-live-bot-runtime #:race 'Terran))
+    (void (step-live-bot-runtime! rt-tmp (mk-w57-evac-obs 11960 'orbital-command '() outer-3-scvs 3666)))
+    (define tmp-pairs '())
+    (define tmp-evac-cmd #f)
+    (define tempest-13.5t
+      (list (hash 'id 97801 'type 'tempest 'x 112.5 'y 32.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100 'flying? #t)))
+    (for ([f (in-range 12000 12044 4)])
+      (define r (step-live-bot-runtime! rt-tmp (mk-w57-evac-obs f 'orbital-command tempest-13.5t outer-3-scvs (if tmp-evac-cmd 16 3666))))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! tmp-pairs (cons (cons f fp-r) tmp-pairs))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ss (filter (lambda (t) (set-member? outer-3-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (pair? ss)
+          (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 3666 "W57-P0-2: Must not send SCVs back to gather under Tempest at 13.5t")
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16)
+            (check-equal? (length ss) 3 "W57-P0-2: 3-SCV outer mineral line evac MOVE (16) must be ONE batched cohort")
+            (set! tmp-evac-cmd cmd)))))
+    (check-true (and tmp-evac-cmd #t)
+                "W57-P0-2: Tempest at 13.5t from 3-SCV outer mineral line must emit batched MOVE (16) evacuation")
+    (check-true (< (fairplay-unit-cmd-target-x tmp-evac-cmd) 45.0)
+                (format "W57-P0-2: Evacuated SCVs must target safe adjacent Main (32,32), got (~a,~a)"
+                        (fairplay-unit-cmd-target-x tmp-evac-cmd) (fairplay-unit-cmd-target-y tmp-evac-cmd)))
+    ;; Tempest drifts to 15.5t (x=114.5, still <=17.0t long-range clear radius): evac MUST stay latched!
+    (define tempest-15.5t
+      (list (hash 'id 97801 'type 'tempest 'x 114.5 'y 32.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100 'flying? #t)))
+    (for ([f (in-range 12044 12104 4)])
+      (define r (step-live-bot-runtime! rt-tmp (mk-w57-evac-obs f 'orbital-command tempest-15.5t outer-3-scvs 16)))
+      (set! tmp-pairs (cons (cons f (hash-ref r 'fairplay-step-result)) tmp-pairs)))
+    (check-true (hash-has-key? (hash-ref (rt-l2-scratch rt-tmp) 'v2-raid-evac-state-ht) 97002)
+                "W57-P0-2: Tempest at 15.5t (<=17.0t) must keep evac latched past 48f")
+    ;; Tempest leaves to 19.0t (x=118.0, >17.0t): clears after 48f hysteresis!
+    (define tempest-19.0t
+      (list (hash 'id 97801 'type 'tempest 'x 118.0 'y 32.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100 'flying? #t)))
+    (for ([f (in-range 12104 12164 4)])
+      (define r (step-live-bot-runtime! rt-tmp (mk-w57-evac-obs f 'orbital-command tempest-19.0t outer-3-scvs 0)))
+      (set! tmp-pairs (cons (cons f (hash-ref r 'fairplay-step-result)) tmp-pairs)))
+    (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-tmp) 'v2-raid-evac-state-ht) 97002)
+                 "W57-P0-2: Tempest >17.0t away for >=48f must clear evac cleanly")
+    (define aud-tmp
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse tmp-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       12164 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags outer-3-set #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-tmp 'metrics) 'drill_stack_violations) 0 "W57-P0-2 Tempest: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-tmp 'metrics) 'offscreen_viewport_violations) 0 "W57-P0-2 Tempest: 0 FP-8 off-screen leaks")
+    (check-equal? (hash-ref (hash-ref aud-tmp 'metrics) 'short_dwell_violations) 0 "W57-P0-2 Tempest: 0 FP-7 short dwell")
+
+    ;; (b) Sieged Tank at 13.5t (x=112.5) shelling a 3-SCV outer Planetary Fortress at 4:00 (f=5376 >= 3:30):
+    ;;     PF (6t range) is outranged by Sieged Tank (13t range), so evac MUST fire cleanly!
+    (define rt-tk (make-live-bot-runtime #:race 'Terran))
+    (void (step-live-bot-runtime! rt-tk (mk-w57-evac-obs 5340 'planetary-fortress '() outer-3-scvs 3666)))
+    (define tk-evac-cmd #f)
+    (define sieged-tank-13.5t
+      (list (hash 'id 97810 'type 'siege-tank-sieged 'x 112.5 'y 32.0 'hp 175 'max-hp 175 'sieged #t)))
+    (for ([f (in-range 5376 5424 4)])
+      (define r (step-live-bot-runtime! rt-tk (mk-w57-evac-obs f 'planetary-fortress sieged-tank-13.5t outer-3-scvs (if tk-evac-cmd 16 3666))))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (define ss (filter (lambda (t) (set-member? outer-3-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 16) (>= (length ss) 2))
+          (set! tk-evac-cmd cmd))))
+    (check-true (and tk-evac-cmd #t)
+                "W57-P0-2: Sieged Tank at 13.5t shelling 3-SCV outer PF at 4:00 must emit batched MOVE (16) evacuation")
+
+    ;; (c) First-worker-death immediate trigger: SCV 97103 dies within <=14.5t of mineral line while
+    ;;     a standard Marine sits at 13.0t (outside <10t standard enter radius, <=16.0t death watch)
+    ;;     with <1.0x local defense -> immediately evacuates remaining 2 SCVs as a batched MOVE (16)!
+    (define rt-fd (make-live-bot-runtime #:race 'Terran))
+    (void (step-live-bot-runtime! rt-fd (mk-w57-evac-obs 10000 'orbital-command '() outer-3-scvs 3666)))
+    (define fd-pairs '())
+    (define fd-evac-cmd #f)
+    (define rem-2-scvs '(97101 97102))
+    (define rem-2-set (list->seteqv rem-2-scvs))
+    (define marine-13.0t
+      (list (hash 'id 97820 'type 'marine 'x 112.0 'y 32.0 'hp 45 'max-hp 45)))
+    (for ([f (in-range 10004 10048 4)])
+      (define dtags (if (= f 10004) '(97103) '()))
+      (define r (step-live-bot-runtime! rt-fd (mk-w57-evac-obs f 'orbital-command marine-13.0t rem-2-scvs (if fd-evac-cmd 16 3666) #:dead-tags dtags)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! fd-pairs (cons (cons f fp-r) fd-pairs))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ss (filter (lambda (t) (set-member? rem-2-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 16) (= (length ss) 2))
+          (set! fd-evac-cmd cmd))))
+    (check-true (and fd-evac-cmd #t)
+                "W57-P0-2: First worker death within <=14.5t with enemy combat <=16.0t & <1.0x defense must immediately evacuate remaining 2 SCVs")
+    (define aud-fd
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse fd-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       10048 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags rem-2-set #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-fd 'metrics) 'drill_stack_violations) 0 "W57-P0-2 First-Death: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-fd 'metrics) 'offscreen_viewport_violations) 0 "W57-P0-2 First-Death: 0 FP-8 off-screen leaks"))
+
+  (test-case "W57-P0-3: >=2:15 pre-spawn proxy-stall bailout graduates unstarted proxy tech OR >=2 invading Reapers even when (not sig-unit-ever-spawned?) while preserving healthy active proxy"
+    (define mps-w57p
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 97300 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define base-p-bldgs
+      (list (hash 'id 97310 'type 'nexus 'x 37.0 'y 34.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 97311 'type 'pylon 'x 41.0 'y 44.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 97312 'type 'gateway 'x 46.0 'y 42.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 97313 'type 'cybernetics-core 'x 35.0 'y 45.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)))
+    (define proxy-pylon-57
+      (hash 'id 97317 'type 'pylon 'x 37.0 'y 103.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define proxy-sg-57
+      (hash 'id 97318 'type 'stargate 'x 40.0 'y 103.0 'hp 600 'max-hp 600 'shield 600 'max-shield 600 'build-progress 0.45))
+    (define probes-20-57
+      (for/list ([i (in-range 20)])
+        (hash 'id (+ 97330 i) 'type 'probe 'x (+ 34.0 (* 0.3 i)) 'y 33.0
+              'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666)))
+
+    ;; (a) #5185191/#5184886 stalled proxy at 2:20 (f=3136 >= 3024f) with proxy Stargate NOT started
+    ;;     (even with proxy Pylon placed and 0 Void Rays spawned / uncommitted): must graduate to 'follow-up!
+    (define rt-stall (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+    (void (step-live-bot-runtime!
+           rt-stall
+           (hash 'frame 3136 'race 'Protoss 'enemy-race 'Terran
+                 'minerals 280 'gas 140 'supply-used 22 'supply-cap 31
+                 'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+                 'ally-buildings (append base-p-bldgs (list proxy-pylon-57))
+                 'ally-units probes-20-57
+                 'enemy-units '()
+                 'mineral-patches mps-w57p)))
+    (check-equal? (rt-cheese-phase rt-stall) 'follow-up
+                  "W57-P0-3: Stalled proxy at 2:20 without started Stargate must graduate immediately to 'follow-up")
+    (check-false (hash-ref (rt-cheese-state rt-stall) 'committed? #f)
+                 "W57-P0-3: Stalled proxy bailout must keep cst 'committed? = #f")
+    (check-false (eq? (live-bot-runtime-posture rt-stall) 'cheese-commit)
+                 "W57-P0-3: Stalled proxy bailout must exit 'cheese-commit immediately")
+
+    ;; (b) #5185191 >=2 invading Reapers inside Main perimeter at 2:20 (f=3136) BEFORE proxy produces
+    ;;     (even when proxy Stargate IS constructing): must graduate immediately to 'follow-up!
+    (define rt-reap (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+    (define invading-reapers
+      (list (hash 'id 97390 'type 'reaper 'x 33.0 'y 35.0 'hp 60 'max-hp 60)
+            (hash 'id 97391 'type 'reaper 'x 35.0 'y 36.0 'hp 60 'max-hp 60)))
+    (void (step-live-bot-runtime!
+           rt-reap
+           (hash 'frame 3136 'race 'Protoss 'enemy-race 'Terran
+                 'minerals 260 'gas 140 'supply-used 22 'supply-cap 39
+                 'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+                 'ally-buildings (append base-p-bldgs (list proxy-pylon-57 proxy-sg-57))
+                 'ally-units probes-20-57
+                 'enemy-units invading-reapers
+                 'mineral-patches mps-w57p)))
+    (check-equal? (rt-cheese-phase rt-reap) 'follow-up
+                  "W57-P0-3: >=2 invading Reapers in Main before proxy produces must graduate immediately to 'follow-up")
+    (check-false (eq? (live-bot-runtime-posture rt-reap) 'cheese-commit)
+                 "W57-P0-3: Home-invasion pre-spawn bailout must exit 'cheese-commit immediately")
+
+    ;; (c) Preserves W48-OPEN-1: healthy active proxy Stargate constructing at 2:20 with safe home stays in 'build!
+    (define rt-ok (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+    (void (step-live-bot-runtime!
+           rt-ok
+           (hash 'frame 3136 'race 'Protoss 'enemy-race 'Terran
+                 'minerals 260 'gas 140 'supply-used 22 'supply-cap 39
+                 'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+                 'ally-buildings (append base-p-bldgs (list proxy-pylon-57 proxy-sg-57))
+                 'ally-units probes-20-57
+                 'enemy-units '()
+                 'mineral-patches mps-w57p)))
+    (check-equal? (rt-cheese-phase rt-ok) 'build
+                  "W57-P0-3: Healthy active proxy Stargate constructing at 2:20 with safe home must preserve W48-OPEN-1 'build"))
+
+  (test-case "W57-P1-5: 9,750 (sup >= 90) winning army with 1 visible enemy Marine (sup=1 < 12, >=5.0x ratio) activates winning-endgame-sweep-active? and keeps advancing (#5185190)"
+    (define exp-pads-57
+      '((32.0 . 32.0) (58.0 . 32.0) (32.0 . 60.0)
+        (160.0 . 160.0) (134.0 . 160.0) (34.0 . 74.0)))
+    (define mps-57s
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 97400 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define ally-bldgs-57s
+      (list (hash 'id 97410 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 20.0)
+            (hash 'id 97411 'type 'orbital-command 'x 58.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0 'energy 20.0)))
+    (define (mk-w57-winning-army ax ay)
+      (append
+       (for/list ([i (in-range 12)])
+         (hash 'id (+ 97420 i) 'type 'scv 'x (+ 29.0 (* 0.3 i)) 'y 32.0 'hp 45 'max-hp 45))
+       (for/list ([i (in-range 30)])
+         (hash 'id (+ 97500 i) 'type 'marauder
+               'x (+ ax (* 0.3 (modulo i 6))) 'y (+ ay (* 0.3 (quotient i 6)))
+               'hp 125 'max-hp 125))
+       (for/list ([i (in-range 30)])
+         (hash 'id (+ 97600 i) 'type 'marine
+               'x (+ ax 2.5 (* 0.3 (modulo i 6))) 'y (+ ay (* 0.3 (quotient i 6)))
+               'hp 45 'max-hp 45))
+       (for/list ([i (in-range 10)])
+         (hash 'id (+ 97700 i) 'type 'medivac
+               'x (+ ax 1.0 (* 0.5 i)) 'y (+ ay 2.0)
+               'hp 150 'max-hp 150 'energy 100 'flying? #t))
+       (for/list ([i (in-range 8)])
+         (hash 'id (+ 97750 i) 'type 'siege-tank
+               'x (+ ax 1.5 (* 0.5 i)) 'y (+ ay 3.5)
+               'hp 175 'max-hp 175))))
+    ;; 1 stray visible enemy Marine (sup=1.0 < 12.0, val=50, army ratio > 19x >= 5.0x)
+    (define stray-marine
+      (list (hash 'id 97901 'type 'marine 'x 80.0 'y 90.0 'hp 45 'max-hp 45)))
+    (define rt-sw57 (make-live-bot-runtime #:race 'Terran))
+    (define step-pairs-57 '())
+    (define seen-wps-57 (mutable-set))
+    (define atk-cmds-57 0)
+    (define atk-tgts-57 (mutable-set))
+    (define ax-57 134.0)
+    (define ay-57 160.0)
+    (define moved-first-57? #f)
+    (define sweep-on-57? #f)
+    (for ([f (in-range 28000 29776 16)])
+      (define r
+        (step-live-bot-runtime!
+         rt-sw57
+         (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+               'minerals 2000 'gas 1000 'supply-used 168 'supply-cap 200
+               'map-width 200.0 'map-height 200.0
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+               'enemy-x 160.0 'enemy-y 160.0
+               'expansion-pads exp-pads-57
+               'ally-buildings ally-bldgs-57s
+               'ally-units (mk-w57-winning-army ax-57 ay-57)
+               'enemy-units stray-marine
+               'enemy-buildings '()
+               'mineral-patches mps-57s)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! step-pairs-57 (cons (cons f fp-r) step-pairs-57))
+      (define sw-st (rt-endgame-sweep-state rt-sw57))
+      (when (hash-ref sw-st 'sweep-active? #f)
+        (set! sweep-on-57? #t)
+        (define awp (hash-ref sw-st 'active-wp #f))
+        (when (pair? awp)
+          (set-add! seen-wps-57 (cons (exact-round (car awp)) (exact-round (cdr awp))))
+          (when (and (not moved-first-57?) (>= f 28640))
+            (set! moved-first-57? #t)
+            (set! ax-57 (car awp))
+            (set! ay-57 (cdr awp)))))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (>= f 28560)
+                   (memv (fairplay-unit-cmd-ability-id cmd) '(16 23))
+                   (>= (length (fairplay-unit-cmd-unit-tags cmd)) 4))
+          (set! atk-cmds-57 (add1 atk-cmds-57))
+          (set-add! atk-tgts-57
+                    (cons (exact-round (fairplay-unit-cmd-target-x cmd))
+                          (exact-round (fairplay-unit-cmd-target-y cmd)))))))
+    (check-true sweep-on-57?
+                "W57-P1-5: 9,750 (sup>=90) winning army with 1 visible Marine (<12 sup, >=5.0x) must activate winning-endgame-sweep-active?")
+    (check-true (>= (set-count seen-wps-57) 2)
+                (format "W57-P1-5: Overwhelming sweep must advance across >=2 distinct waypoints (got ~a)" (set-count seen-wps-57)))
+    (check-true (>= atk-cmds-57 2)
+                (format "W57-P1-5: Overwhelming sweep must keep emitting batched army orders (got ~a)" atk-cmds-57))
+    (define aud-57s
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse step-pairs-57) #:initial-cam-xy '(32.0 . 32.0))
+       29776 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-57s 'metrics) 'offscreen_viewport_violations) 0 "W57-P1-5 Sweep: 0 FP-8 off-screen")
+    (check-equal? (hash-ref (hash-ref aud-57s 'metrics) 'drill_stack_violations) 0 "W57-P1-5 Sweep: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-57s 'metrics) 'decel_skips) 0 "W57-P1-5 Sweep: 0 decel skips")
+    (check-equal? (hash-ref (hash-ref aud-57s 'metrics) 'fixation_lock_violations) 0 "W57-P1-5 Sweep: 0 fixation locks")
+
+    ;; Negative guard: >=12.0 visible enemy combat supply (14 Marines = 14 sup) must NOT trigger overwhelming sweep!
+    (define rt-sw57-neg (make-live-bot-runtime #:race 'Terran))
+    (define enemy-14-marines
+      (for/list ([i (in-range 14)])
+        (hash 'id (+ 97920 i) 'type 'marine 'x (+ 80.0 (* 0.4 i)) 'y 90.0 'hp 45 'max-hp 45)))
+    (for ([f (in-range 28000 28700 32)])
+      (void (step-live-bot-runtime!
+             rt-sw57-neg
+             (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+                   'minerals 2000 'gas 1000 'supply-used 168 'supply-cap 200
+                   'map-width 200.0 'map-height 200.0
+                   'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+                   'enemy-x 160.0 'enemy-y 160.0
+                   'expansion-pads exp-pads-57
+                   'ally-buildings ally-bldgs-57s
+                   'ally-units (mk-w57-winning-army 134.0 160.0)
+                   'enemy-units enemy-14-marines
+                   'enemy-buildings '()
+                   'mineral-patches mps-57s))))
+    (check-false (hash-ref (rt-endgame-sweep-state rt-sw57-neg) 'sweep-active? #f)
+                 "W57-P1-5: >=12.0 visible enemy combat supply (14 Marines) must NOT falsely activate overwhelming sweep"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))
