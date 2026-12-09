@@ -99,6 +99,10 @@
 (define WE-EARLY-PROXY-CHECK-RADIUS   36.0)   ; physics: 36.0t confirmed early proxy production / cannon-rush perimeter
 (define WE-EARLY-NAT-REACTIVE-SEC     105.0)  ; pro-data: 1:45 (105s) unbreached P/T Natural expansion recovery horizon
 (define WE-EARLY-NAT-SCHEDULE-SEC     118.0)  ; pro-data: 1:58 (118s) universal unbreached P/T Natural expansion safeguard
+(define WE-ZVZ-SAFE-LARVA-MAX-S-SAFE  15.0)   ; governor-param: < 15.0 moderate ZvZ safety floor permits >= 0.55 Drone Larva split
+(define WE-ZVZ-SAFE-DRONE-MIN-CAP     38)     ; pro-data: 38 Drones saturates 2 mineral lines + 2 Extractors in safe ZvZ
+(define WE-ZVZ-SAFE-DRONE-MAX-CAP     44)     ; pro-data: 44 Drones saturates 2-to-3-base ZvZ economy before army surge
+(define WE-ZVZ-SAFE-DRONE-FRAC-FLOOR  0.55)   ; governor-param: >= 0.55 Larva Drone floor prevents 1-Larva floor(0.5+f)=0 freeze
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -2306,6 +2310,12 @@
          (not under-attack?)
          (< imm-home-thr 0.35) ; governor-param: < 0.35 perimeter threat allows immediate worker replacement
          (< workers (- w-star 2)))) ; physics: active worker deficit after worker losses
+  (define zvz-safe-drone-cap
+    (max WE-ZVZ-SAFE-DRONE-MIN-CAP
+         (min WE-ZVZ-SAFE-DRONE-MAX-CAP
+              (+ (* 2 SC2-IDEAL-WORKERS-PER-MINERAL-LINE)
+                 (* SC2-IDEAL-WORKERS-PER-GEYSER (min 4 r-geysers))
+                 (if (>= t-bases 3) 6 0))))) ; physics: 2 mineral lines (32) + active geysers + 3rd Hatch transfer lead
   (define raw-goal-larva-frac
     (if (goal-activations? goals)
         (goal-larva-worker-fraction goals)
@@ -2348,6 +2358,15 @@
             (<= frame 7952) ; pro-data: <= 5:55 (7952f) 6:00 Zerg pro Drone ramp window
             (< workers (if (eq? enemy-race 'Zerg) 43 50))) ; pro-data: 43w ZvZ mirror vs 50w ZvP/ZvT 6m Drone target
        (max 0.82 raw-goal-larva-frac)] ; governor-param: >= 0.82 Drone Larva share hits 6:00 pro Drone benchmark without idle safety army bloat
+      ;; W54-P0-3 (`#5185883` 20->22 Drone freeze fix): in safe unbreached ZvZ (`s-safe < 15.0`),
+      ;; keep >= 0.55 Drone Larva share until saturating 2 mineral lines (`38..44` Drones).
+      [(and (eq? enemy-race 'Zerg)
+            (not active-rush-threat?)
+            (not under-attack?)
+            (not (eq? posture 'cheese-commit))
+            (< s-safe WE-ZVZ-SAFE-LARVA-MAX-S-SAFE)
+            (< workers zvz-safe-drone-cap))
+       (max WE-ZVZ-SAFE-DRONE-FRAC-FLOOR raw-goal-larva-frac)] ; governor-param: safe ZvZ keeps >= 0.55 Drone Larva split up to 38..44 Drones
       [(and (>= workers peaceful-drone-surge-cap) (not worker-loss-recovery-active?))
        (min (cond
               [(>= frame 10800) 0.55] ; governor-param: post-8:02 climbs 64w -> 72w+ for 10m saturation

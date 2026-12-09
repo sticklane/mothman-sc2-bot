@@ -508,7 +508,7 @@
     (step-macro-engine!
      st-1b-p
      (mk-step-input #:frame 5000 #:race 'Protoss #:enemy-race 'Terran
-                    #:minerals 320 #:gas 80 #:supply-used 34 #:supply-cap 46
+                    #:minerals 320 #:gas 85 #:supply-used 34 #:supply-cap 46 ; post-50G BO Stalker leaves 35G >= 65% of 50G WarpGateResearch (W54-P0-4B)
                     #:mineral-harvesters 16 #:gas-harvesters 3
                     #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 3 'cybernetics-core 1 'assimilator 1)
                     #:open-slots (hasheq 'cybernetics-core-research 1 'cybernetics-core 1
@@ -4373,7 +4373,266 @@
   (check-true (<= (hash-ref sc-zvt-8t 'roach 0.0) (* 1.05 (hash-ref sc-zvt-0t 'roach 0.001)))
               "w53-p0-3c4: ZvT vs 8 Sieged Tanks does NOT boost pure Roach spam")
   (check-true (< (hash-ref sc-zvt-8t 'baneling 0.0) (* 0.35 (hash-ref sc-zvt-0t 'baneling 0.001)))
-              "w53-p0-3c5: ZvT vs 8 Sieged Tanks preserves W51-P0-2 Baneling decay (< 0.35x)"))
+              "w53-p0-3c5: ZvT vs 8 Sieged Tanks preserves W51-P0-2 Baneling decay (< 0.35x)")
+
+  ;; ===========================================================================
+  ;; Wave 54 Lane 2 Regression Suite:
+  ;;   (1) W54-P0-4A: 8-Nexus Protoss sub-linear frontier static-def & Observer cap + 800M flush priority (#5186450)
+  ;;   (2) W54-P0-4B: Universal upgrade-escrow legality + zero residual sav=ghost/sav=battlecruiser (#5186466/#5186373)
+  ;;   (3) W54-P0-4B: TvP Viking supply cap <= 2.5x enemy air+Colossus + Phoenix saturation (#5186373)
+  ;;   (4) W54-P0-2: PvP excess Oracle decay & Blink Stalker/Immortal/Archon/Colossus core over Disruptors (#5185655)
+  ;;   (5) W54-P1-5: ZvZ anti-Roach Baneling decay & anti-Muta Hydra/Corruptor/Spore fast-track (#5185032)
+  ;; ===========================================================================
+
+  ;; (w54-p0-4a) 8-Nexus Protoss saturates Cannons/Batteries/Observers via sub-linear active-frontier scaling
+  (define owm-w54-8nex-pvt
+    (mk-owm-summary #:frame 24000 #:enemy-race 'Terran #:confirmed-bases 5 #:req-det? #t #:req-aa? #t
+                    #:believed-army-sup 108 #:believed-army-val 7800
+                    #:known-units (hasheq 'marine 30 'marauder 16 'siege-tank-sieged 8 'ghost 2 'widow-mine 4 'liberator 3 'medivac 6)
+                    #:known-bldgs (hasheq 'orbital-command 3 'planetary-fortress 2 'barracks 8 'factory 3 'starport 3 'ghost-academy 1)))
+  (define inp-w54-8nex-p
+    (mk-step-input #:frame 24000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 1400 #:gas 420 #:supply-used 158 #:supply-cap 200
+                   #:mineral-harvesters 56 #:gas-harvesters 20
+                   #:ready-bldgs (hasheq 'nexus 8 'pylon 22 'gateway 12 'warp-gate 12
+                                         'cybernetics-core 1 'forge 2 'twilight-council 1
+                                         'templar-archive 1 'robotics-facility 3 'robotics-bay 1
+                                         'stargate 3 'fleet-beacon 1 'assimilator 10
+                                         'shield-battery 4 'photon-cannon 5)
+                   #:open-slots (hasheq 'warp-gate 8 'robotics-facility 3 'stargate 3 'worker 76)
+                   #:units (hasheq 'probe 76 'stalker 18 'zealot 12 'immortal 6 'colossus 2 'tempest 4 'observer 3)
+                   #:produced-units (hasheq 'observer 4)
+                   #:researched-upgrades '(warp-gate-research blink charge extended-thermal-lance psi-storm
+                                           protoss-ground-weapons-1 protoss-ground-weapons-2 protoss-ground-weapons-3
+                                           protoss-ground-armor-1 protoss-ground-armor-2 protoss-ground-armor-3)
+                   #:owm owm-w54-8nex-pvt))
+  (define ed-w54-8nex (build-believed-enemy-distribution inp-w54-8nex-p))
+  (check-true (<= (compute-mobile-detector-role-cap inp-w54-8nex-p 0.95 ed-w54-8nex) 3.0)
+              "w54-p0-4a1: 8-Nexus Protoss vs 2 Ghosts + 4 Widow Mines saturates Observer role cap <= 3.0 (sub-linear frontier)")
+  (check-true (< (compute-marginal-detector-net-value inp-w54-8nex-p #:n-det 3 #:cloak-risk 0.95 #:enemy-dist ed-w54-8nex) 0.0)
+              "w54-p0-4a2: 8-Nexus Protoss values 4th Observer negatively under moderate stealth (no 5-9 Observer leak)")
+  (define st-w54-8nex (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w54-8nex #t)
+  (define out-w54-8nex (step-macro-engine! st-w54-8nex inp-w54-8nex-p))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w54-8nex) 'shield-battery)
+                   (orders-have-sym? (macro-step-output-orders out-w54-8nex) 'photon-cannon)
+                   (orders-have-sym? (macro-step-output-orders out-w54-8nex) 'observer))
+               "w54-p0-4a3: 8-Nexus Protoss at 1400M with 4 Batteries + 5 Cannons + 3 Observers builds 0 extra static def / Observers")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w54-8nex) 'stalker)
+                  (orders-have-sym? (macro-step-output-orders out-w54-8nex) 'zealot)
+                  (orders-have-sym? (macro-step-output-orders out-w54-8nex) 'immortal)
+                  (orders-have-sym? (macro-step-output-orders out-w54-8nex) 'tempest)
+                  (orders-have-sym? (macro-step-output-orders out-w54-8nex) 'colossus))
+              "w54-p0-4a4: 8-Nexus Protoss >= 800M flush spends minerals on open combat production slots instead of static defense")
+
+  ;; (w54-p0-4b) Universal upgrade-escrow legality + zero residual sav=ghost / sav=battlecruiser (#5186466, #5186373)
+  (define owm-w54-tvt-mech
+    (mk-owm-summary #:frame 16000 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:siege-turtle-cnt 8 #:believed-army-sup 74 #:believed-army-val 5200
+                    #:known-units (hasheq 'siege-tank-sieged 8 'viking-fighter 6 'marine 20 'medivac 2)
+                    #:known-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'factory 3 'starport 2)))
+  (define t-w54-upg-rdy
+    (hasheq 'orbital-command 4 'supply-depot 18 'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+            'factory 3 'factory-techlab 3 'starport 2 'starport-techlab 1 'starport-reactor 1
+            'engineering-bay 2 'armory 1 'refinery 8))
+  (define t-w54-upg-done
+    '(stimpack combat-shield concussive-shells
+      terran-infantry-weapons-1 terran-infantry-armor-1
+      terran-infantry-weapons-2 terran-infantry-armor-2
+      terran-infantry-weapons-3 terran-infantry-armor-3))
+  ;; (4b1) 0 open Armory slots -> NEVER emits sav=terran-vehicle-and-ship-plating-1 (or any Armory upgrade escrow)
+  (define st-w54-arm0 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w54-arm0 #t)
+  (define out-w54-arm0
+    (step-macro-engine!
+     st-w54-arm0
+     (mk-step-input #:frame 16000 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 420 #:gas 180 #:supply-used 124 #:supply-cap 180
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs t-w54-upg-rdy
+                    #:open-slots (hasheq 'armory 0 'engineering-bay 0 'barracks-reactor 4 'factory-techlab 2 'worker 64)
+                    #:slot-next-free-sec (hasheq 'armory 15.0)
+                    #:units (hasheq 'scv 64 'marine 20 'siege-tank 6 'viking-fighter 6 'medivac 2)
+                    #:researched-upgrades t-w54-upg-done
+                    #:pending-upgrades '(terran-vehicle-weapons-1)
+                    #:owm owm-w54-tvt-mech)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w54-arm0) 'terran-vehicle-and-ship-plating-1)
+               "w54-p0-4b1: Busy Armory (0 open slots) NEVER emits sav=terran-vehicle-and-ship-plating-1")
+  ;; (4b2) Open Armory slot with < 65% gas (50G < 65G of 100G) -> NEVER emits sav=terran-vehicle-and-ship-plating-1
+  (define st-w54-arm-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w54-arm-lowg #t)
+  (define out-w54-arm-lowg
+    (step-macro-engine!
+     st-w54-arm-lowg
+     (mk-step-input #:frame 16000 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 420 #:gas 50 #:supply-used 124 #:supply-cap 180
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs t-w54-upg-rdy
+                    #:open-slots (hasheq 'armory 1 'engineering-bay 0 'barracks-reactor 4 'factory-techlab 2 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 20 'siege-tank 6 'viking-fighter 6 'medivac 2)
+                    #:researched-upgrades (cons 'terran-vehicle-weapons-1 t-w54-upg-done)
+                    #:owm owm-w54-tvt-mech)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w54-arm-lowg) 'terran-vehicle-and-ship-plating-1)
+               "w54-p0-4b2: Idle Armory at 50G (< 65% of 100G = 65G) NEVER emits sav=terran-vehicle-and-ship-plating-1")
+  ;; (4b3) Residual sav=ghost = 0 when GhostAcademy is still constructing (in tot, not rdy) OR supply < 2
+  (define owm-w54-tvp-ht
+    (mk-owm-summary #:frame 18500 #:enemy-race 'Protoss #:confirmed-bases 4
+                    #:believed-army-sup 90 #:believed-army-val 6800
+                    #:known-units (hasheq 'high-templar 6 'archon 4 'stalker 14 'zealot 12 'immortal 4)
+                    #:known-bldgs (hasheq 'nexus 4 'templar-archive 1 'gateway 8)))
+  (define st-w54-gh-inprog (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w54-gh-inprog #t)
+  (define out-w54-gh-inprog
+    (step-macro-engine!
+     st-w54-gh-inprog
+     (mk-step-input #:frame 18500 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 420 #:gas 260 #:supply-used 130 #:supply-cap 180
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 18 'barracks 6 'barracks-reactor 4
+                                          'barracks-techlab 2 'factory 2 'factory-techlab 2 'starport 2
+                                          'starport-reactor 2 'engineering-bay 2 'armory 1 'refinery 8)
+                    #:total-bldgs (hasheq 'orbital-command 4 'supply-depot 18 'barracks 6 'barracks-reactor 4
+                                          'barracks-techlab 2 'factory 2 'factory-techlab 2 'starport 2
+                                          'starport-reactor 2 'engineering-bay 2 'armory 1 'ghost-academy 1 'refinery 8)
+                    #:open-slots (hasheq 'barracks-techlab 2 'barracks-reactor 4 'factory-techlab 2 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 24 'marauder 10 'siege-tank 4 'medivac 4 'ghost 0)
+                    #:researched-upgrades t-w54-upg-done
+                    #:owm owm-w54-tvp-ht)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w54-gh-inprog) 'ghost)
+               "w54-p0-4b3: Constructing GhostAcademy (tot=1, rdy=0) NEVER leaks sav=ghost via try-promote-tech!")
+  ;; (4b4) Residual sav=battlecruiser = 0 when FusionCore is still constructing (tot=1, rdy=0) OR StarportTechLab busy
+  (define st-w54-bc-inprog (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w54-bc-inprog #t)
+  (define out-w54-bc-inprog
+    (step-macro-engine!
+     st-w54-bc-inprog
+     (mk-step-input #:frame 22000 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 520 #:gas 340 #:supply-used 130 #:supply-cap 200
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 20 'barracks 6 'barracks-reactor 4
+                                          'barracks-techlab 2 'factory 2 'factory-techlab 2 'starport 3
+                                          'starport-techlab 1 'starport-reactor 2 'engineering-bay 2 'armory 2 'refinery 8)
+                    #:total-bldgs (hasheq 'orbital-command 4 'supply-depot 20 'barracks 6 'barracks-reactor 4
+                                          'barracks-techlab 2 'factory 2 'factory-techlab 2 'starport 3
+                                          'starport-techlab 1 'starport-reactor 2 'fusion-core 1
+                                          'engineering-bay 2 'armory 2 'refinery 8)
+                    #:open-slots (hasheq 'starport-techlab 1 'starport-reactor 2 'factory-techlab 2 'barracks-reactor 4 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 20 'siege-tank 6 'viking-fighter 6 'medivac 2)
+                    #:researched-upgrades t-w54-upg-done
+                    #:owm owm-w54-tvt-mech)))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w54-bc-inprog) 'battlecruiser)
+               "w54-p0-4b4: Constructing FusionCore (tot=1, rdy=0) NEVER leaks sav=battlecruiser via try-promote-tech!")
+
+  ;; (w54-p0-4b-vik) TvP Viking supply cap strictly <= 2.5x enemy air+Colossus & sub-linear Phoenix saturation (#5186373)
+  (define ed-w54-tvp-phx-car
+    (hasheq 'carrier 2.0 'phoenix 12.0 'stalker 20.0 'zealot 12.0)) ; 12 sup Carriers + 24 raw Phoenix sup
+  (define t-w54-vik-units
+    (hasheq 'scv 64 'marine 28 'marauder 10 'thor 2 'siege-tank 4 'viking-fighter 10 'medivac 4))
+  (define t-w54-vik-rdy
+    (hasheq 'orbital-command 4 'supply-depot 20 'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+            'factory 2 'factory-techlab 2 'starport 3 'starport-reactor 2 'starport-techlab 1
+            'engineering-bay 2 'armory 2 'missile-turret 4 'refinery 8))
+  (define-values (vik-threat-w54 _air-w54 _col-w54 ally-vik-w54 _naa-w54 aa-rat-w54 vik-cap-w54)
+    (compute-terran-aa-parity-metrics ed-w54-tvp-phx-car t-w54-vik-units t-w54-vik-rdy))
+  (check-true (<= vik-cap-w54 (* 2.5 vik-threat-w54))
+              "w54-p0-4b5: TvP viking-target-sup-cap strictly <= 2.5x enemy air+Colossus threat supply")
+  (check-true (< vik-cap-w54 20.0)
+              "w54-p0-4b6: Marine+Thor+Turret AA + sub-linear Phoenix saturation keeps Viking cap bounded (< 20 sup, no 100-Viking spam)")
+  (define st-w54-tvp-vik (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w54-tvp-vik #t)
+  (define out-w54-tvp-vik
+    (step-macro-engine!
+     st-w54-tvp-vik
+     (mk-step-input #:frame 18000 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 520 #:gas 260 #:supply-used 154 #:supply-cap 200
+                    #:mineral-harvesters 48 #:gas-harvesters 16
+                    #:ready-bldgs t-w54-vik-rdy
+                    #:open-slots (hasheq 'starport-reactor 4 'starport-techlab 1 'barracks-reactor 5 'factory-techlab 2 'worker 64)
+                    #:units t-w54-vik-units
+                    #:researched-upgrades t-w54-upg-done
+                    #:owm (mk-owm-summary #:frame 18000 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                                          #:believed-army-sup 96 #:believed-army-val 7200
+                                          #:known-units (hasheq 'carrier 2 'phoenix 12 'stalker 20 'zealot 12)))))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w54-tvp-vik) 'viking-fighter)
+                   (reservations-have-sym? (macro-step-output-reservations out-w54-tvp-vik) 'viking-fighter))
+               "w54-p0-4b7: TvP at 10 Vikings with Marine+Thor+Turret coverage orders 0 extra Vikings & 0 sav=viking-fighter")
+
+  ;; (w54-p0-2-pvp) PvP excess Oracle decay & Blink Stalker/Immortal/Archon/Colossus core over Disruptors (#5185655)
+  (define ed-w54-pvp-stalk-imm
+    (hasheq 'stalker 32.0 'immortal 8.0 'zealot 8.0))
+  (define inp-w54-pvp-core
+    (mk-step-input #:frame 11800 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 580 #:gas 380 #:supply-used 108 #:supply-cap 160
+                   #:mineral-harvesters 42 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'gateway 7 'warp-gate 7
+                                         'cybernetics-core 1 'forge 1 'twilight-council 1
+                                         'robotics-facility 2 'robotics-bay 1 'stargate 1
+                                         'templar-archive 1 'assimilator 6)
+                   #:open-slots (hasheq 'warp-gate 6 'robotics-facility 2 'stargate 1 'worker 56)
+                   #:units (hasheq 'probe 56 'stalker 8 'immortal 3 'zealot 6 'oracle 1 'observer 1)
+                   #:produced-units (hasheq 'oracle 2)
+                   #:researched-upgrades '(warp-gate-research blink charge protoss-ground-weapons-1)
+                   #:owm (mk-owm-summary #:frame 11800 #:enemy-race 'Protoss #:confirmed-bases 4
+                                         #:believed-army-sup 112 #:believed-army-val 9400
+                                         #:known-units (hasheq 'stalker 32 'immortal 8 'zealot 8))))
+  (define sc-w54-pvp (score-candidate-combat-units inp-w54-pvp-core ed-w54-pvp-stalk-imm))
+  (check-true (and (> (hash-ref sc-w54-pvp 'immortal 0.0) (hash-ref sc-w54-pvp 'disruptor 0.0))
+                   (> (hash-ref sc-w54-pvp 'stalker 0.0) (hash-ref sc-w54-pvp 'disruptor 0.0))
+                   (> (hash-ref sc-w54-pvp 'colossus 0.0) (hash-ref sc-w54-pvp 'disruptor 0.0)))
+              "w54-p0-2a: PvP outnumbered by Stalkers+Immortals boosts Stalker/Immortal/Colossus decisively over Disruptor")
+  (define st-w54-pvp (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w54-pvp #t)
+  (define out-w54-pvp (step-macro-engine! st-w54-pvp inp-w54-pvp-core))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w54-pvp) 'oracle)
+                   (reservations-have-sym? (macro-step-output-reservations out-w54-pvp) 'oracle))
+               "w54-p0-2b: PvP vs 32 Stalkers with 1 live / 2 built Oracles emits 0 extra Oracle orders or reservations")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w54-pvp) 'stalker)
+                  (orders-have-sym? (macro-step-output-orders out-w54-pvp) 'immortal)
+                  (orders-have-sym? (macro-step-output-orders out-w54-pvp) 'colossus)
+                  (reservations-have-sym? (macro-step-output-reservations out-w54-pvp) 'colossus)
+                  (reservations-have-sym? (macro-step-output-reservations out-w54-pvp) 'immortal))
+              "w54-p0-2c: PvP outnumbered by Stalkers+Immortals actively trains or reserves Stalker/Immortal/Colossus core")
+  (check-true (< (hash-ref (macro-step-output-comp-mix out-w54-pvp) 'disruptor 0.0)
+                 (hash-ref (macro-step-output-comp-mix out-w54-pvp) 'stalker 0.0))
+              "w54-p0-2d: PvP outnumbered by Stalkers+Immortals keeps Stalker share strictly above fragile Disruptor share")
+
+  ;; (w54-p1-5-zvz) ZvZ anti-Roach Baneling decay & anti-Muta Hydra/Corruptor/Spore fast-track (#5185032)
+  (define inp-w54-zvz-score
+    (mk-step-input #:frame 13400 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 520 #:gas 320 #:supply-used 118 #:supply-cap 170
+                   #:larva-count 8 #:mineral-harvesters 46 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'baneling-nest 1
+                                         'roach-warren 1 'hydralisk-den 1 'spire 1
+                                         'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'larva 8 'zergling 24 'hatchery 4 'worker 60)
+                   #:units (hasheq 'drone 60 'queen 5 'zergling 24 'baneling 4 'roach 8 'hydralisk 4 'overlord 18)
+                   #:researched-upgrades '(metabolic-boost centrifical-hooks glial-reconstitution grooved-spines)))
+  (define sc-zvz-ling (score-candidate-combat-units inp-w54-zvz-score (hasheq 'zergling 36.0 'baneling 6.0)))
+  (define sc-zvz-roach-muta (score-candidate-combat-units inp-w54-zvz-score (hasheq 'roach 16.0 'ravager 4.0 'mutalisk 6.0)))
+  (check-true (< (hash-ref sc-zvz-roach-muta 'baneling 0.0) (* 0.30 (hash-ref sc-zvz-ling 'baneling 0.001)))
+              "w54-p1-5a: ZvZ vs 16 Roaches + 4 Ravagers + 6 Mutas steeply decays Baneling score (< 0.30x vs Ling/Bane)")
+  (check-true (and (> (hash-ref sc-zvz-roach-muta 'hydralisk 0.0) (hash-ref sc-zvz-roach-muta 'baneling 0.0))
+                   (> (hash-ref sc-zvz-roach-muta 'corruptor 0.0) (hash-ref sc-zvz-roach-muta 'baneling 0.0))
+                   (> (hash-ref sc-zvz-roach-muta 'ravager 0.0) (hash-ref sc-zvz-roach-muta 'baneling 0.0)))
+              "w54-p1-5b: ZvZ vs Roaches+Mutas with ready Spire+HydraDen ranks Hydra/Corruptor/Ravager above Baneling")
+  (define st-w54-zvz-rm (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w54-zvz-rm #t)
+  (define out-w54-zvz-rm
+    (step-macro-engine!
+     st-w54-zvz-rm
+     (struct-copy macro-step-input inp-w54-zvz-score
+                  [owm (mk-owm-summary #:frame 13400 #:enemy-race 'Zerg #:confirmed-bases 4 #:req-aa? #t
+                                       #:believed-army-sup 56 #:believed-army-val 3600
+                                       #:known-units (hasheq 'roach 16 'ravager 4 'mutalisk 6)
+                                       #:known-bldgs (hasheq 'hatchery 4 'lair 1 'roach-warren 1 'spire 1))])))
+  (define ords-w54-zvz (macro-step-output-orders out-w54-zvz-rm))
+  (check-false (orders-have-sym? ords-w54-zvz 'baneling)
+               "w54-p1-5c: ZvZ vs 16 Roaches + 6 Mutalisks emits 0 Baneling morph orders (stops 122-Baneling burn)")
+  (check-true (orders-have-sym? ords-w54-zvz 'spore-crawler)
+              "w54-p1-5d: ZvZ vs >= 4 confirmed Mutalisks fast-tracks Spore Crawler for uncovered saturated mineral lines")
+  (check-true (or (orders-have-sym? ords-w54-zvz 'hydralisk)
+                  (orders-have-sym? ords-w54-zvz 'corruptor))
+              "w54-p1-5e: ZvZ vs >= 4 confirmed Mutalisks with ready HydraDen+Spire fast-tracks Hydralisk/Corruptor"))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

@@ -109,6 +109,7 @@
 (define PERIMETER-COORD-MAX 140.0) ; physics: safe camera margin inside map bounds
 (define SNAPSHOT-GAP-RESET-LOOPS 64) ; physics: > 64f step jump marks synthetic scenario/snapshot teleport
 (define LOCAL-PAN-MIN-DIST 4.5) ; physics: ignore sub-4.5t jitter when target is already centered
+(define LOCAL-PAN-MAX-DIST 11.5) ; physics: <11.5t ceiling for local smooth pan so SC2 fixed-point quantization never crosses 12.0t SPM jump threshold
 (define SWITCH-HYSTERESIS-MARGIN 0.08) ; governor-param: salience margin required to leave active screen
 
 (define (base-macro-region? reg)
@@ -854,7 +855,9 @@
        (define by (camera-bid-focus-y best-overall))
        (define dist (fairplay-dist2d cx cy bx by))
        (cond
-         ;; 1. Best target is already inside viewport (or < 12t local pan):
+         ;; 1. Best target is already inside viewport (< 12.0t):
+         ;;    W54-P0-1: Any local pan with raw dist >= 11.5t requires >= 16f dwell since last jump,
+         ;;    and pans >= 11.85t trim to 11.80t so SC2 fixed-point quantization NEVER crosses 12.0t!
          [(< dist FAIRPLAY-SPM-MIN-JUMP-TILES)
           (set-camera-scheduler-focused-region-id! sched (camera-bid-region-id best-overall))
           (when (active-nova-ball-crisis-bid? best-overall)
@@ -871,13 +874,20 @@
                 (set-camera-scheduler-dwell-until-frame! sched nova-end))))
           (define pan-box-w (if (camera-bid-urgent-crisis? best-overall) 9.0 16.0)) ; physics: 9.0t crisis co-frame box vs 16.0t routine comfort box
           (define pan-box-h (if (camera-bid-urgent-crisis? best-overall) 7.0 12.0)) ; physics: 7.0t crisis co-frame box vs 12.0t routine comfort box
+          (define dt-pan-jump (- frame (camera-scheduler-last-jump-frame sched)))
           (define do-local-pan?
             (and (>= dist LOCAL-PAN-MIN-DIST)
+                 (or (< dist LOCAL-PAN-MAX-DIST)
+                     (>= dt-pan-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS))
                  (not (in-fairplay-viewport? cx cy bx by pan-box-w pan-box-h))
                  (>= (- frame (camera-scheduler-last-pan-frame sched))
                      FAIRPLAY-SMOOTH-PAN-CD-LOOPS)))
-          (define eff-cx (if do-local-pan? bx cx))
-          (define eff-cy (if do-local-pan? by cy))
+          (define pan-scale
+            (if (and do-local-pan? (>= dist 11.85)) (/ 11.80 dist) 1.0)) ; physics: 11.80t trim stays 0.20t below 12.0t SC2 quantization threshold
+          (define pan-tx (if do-local-pan? (+ cx (* (- bx cx) pan-scale)) cx))
+          (define pan-ty (if do-local-pan? (+ cy (* (- by cy) pan-scale)) cy))
+          (define eff-cx pan-tx)
+          (define eff-cy pan-ty)
           (unless (for/or ([b (in-list all-bids)])
                     (and (if (unbound-sync-region? (camera-bid-region-id best-overall))
                              (unbound-sync-region? (camera-bid-region-id b))
@@ -894,15 +904,15 @@
               (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) 'unbound-macro-sync)
               (hash-remove! (camera-scheduler-offscreen-wait-since-ht sched) 'producer-bind-glance)))
           (cond
-            ;; Smooth local edge-pan when target drifted near viewport edge (4.5..11.9t)
+            ;; Smooth local edge-pan when target drifted near viewport edge (4.5..11.8t)
             [do-local-pan?
-             (set-camera-scheduler-cam-x! sched bx)
-             (set-camera-scheduler-cam-y! sched by)
+             (set-camera-scheduler-cam-x! sched pan-tx)
+             (set-camera-scheduler-cam-y! sched pan-ty)
              (set-camera-scheduler-last-pan-frame! sched frame)
-             (mark-bases-in-viewport-visited! sched bx by frame)
+             (mark-bases-in-viewport-visited! sched pan-tx pan-ty frame)
              (set-camera-scheduler-total-emitted-cam-moves!
               sched (add1 (camera-scheduler-total-emitted-cam-moves sched)))
-             (fairplay-camera-move bx by #f)]
+             (fairplay-camera-move pan-tx pan-ty #f)]
             [else #f])]
 
          ;; 2. Best target requires an off-screen saccade jump (>= 12.0t):
@@ -1000,7 +1010,9 @@
                  (not (and onscreen-high-stakes-hold?
                            (or (home-macro-or-base-region? best-reg)
                                (eq? best-reg 'perimeter-watch))))
-                 (>= dt-last-jump (fairplay-profile-min-crisis-dwell-loops profile))
+                 (>= dt-last-jump
+                     (max FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
+                          (fairplay-profile-min-crisis-dwell-loops profile)))
                  (>= (- frame (camera-scheduler-last-crisis-override-frame sched))
                      (fairplay-profile-crisis-override-cd-loops profile))))
           (define beats-onscreen?
@@ -1009,6 +1021,13 @@
                            (or (home-macro-or-base-region? best-reg)
                                (eq? best-reg 'perimeter-watch))))
                  (or (not best-onscreen)
+                     (and (eq? best-overall best-onscreen)
+                          (camera-bid-urgent-crisis? best-overall)
+                          (hash-empty? overdue-regs)
+                          (not has-pending-unbound-sync?)
+                          (not (for/or ([b (in-list all-bids)])
+                                 (not (eq? (camera-bid-region-id b) best-reg))))
+                          (not (in-fairplay-viewport? cx cy bx by 20.0 14.0))) ; physics: recenter isolated urgent >=12.0t rim target outside 20x14 after dwell
                      is-nova-crisis-jump?
                      starved-unbound-sync-beats-crisis?
                      combat-glance-beats-crisis?
@@ -1022,6 +1041,7 @@
           (cond
             [(and spm-headroom?
                   debounce-ok?
+                  (>= dt-last-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS) ; physics: W54-P0-1 unconditional 16f FP-7 dwell floor on every >=11.5t move
                   (or routine-dwell-done?
                       crisis-override-ok?
                       unbound-sync-override-ok?

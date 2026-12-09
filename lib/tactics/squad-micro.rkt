@@ -2053,7 +2053,9 @@
                      (define-values (bx by) (uh-xy bu tk-x tk-y))
                      (and (fl> (dist2d bx by tk-x tk-y) 10.5) ; physics: >10.5t Bio separation ahead of friendly Tanks
                           (fl< (dist2d bx by raw-tx raw-ty) tk-obj-d))))
-                 (and (not enemy-sieged-tank-18t?)
+                 (and (or (not enemy-sieged-tank-18t?)
+                          (and (eq? st 'commit)
+                               (>= (frame-perception-frame fp) 29568))) ; pro-data: >=22:00 (29568f) TvT closeout keeps Bio tethered to Tanks
                       (fl> tk-obj-d 10.5) ; physics: objective lies >10.5t ahead of friendly Tank centroid
                       (or bio-overext-105t?
                           (not tk-umbrella-13t?))
@@ -2079,25 +2081,30 @@
                   (fl<= anc-obj-d 7.5)) ; physics: <=7.5t anchor arrival at objective releases march leash
               (or majority-contact-18t?
                   (fl<= anc-obj-d 7.5))))
-        ;; W52-P0-3: Terran Pre-Contact Cohesion Pacing (14..24t from enemy, <=9.5t cohort median spread)
-        ;; Harmonizes with W51 Bio-Tank 10.5t tether so Bio+1-Tank/Bio+Mech/Bio+Medivac armies hold
-        ;; within <=9.5t of cohort median during 14..24t pre-contact approach before committing!
+        ;; W52-P0-3 & W54-P1-5B: Terran Pre-Contact & Rally/Counter-Attack Cohesion Pacing (14..28t / 16..28t, <=9.5t median)
+        ;; Harmonizes with W51 Bio-Tank 10.5t tether so Bio+Tank/Bio+Mech/Bio+Medivac armies hold
+        ;; within <=9.5t of cohort median during pre-contact & rally/counter-attack transitions before entering enemy fire!
         (define terran-precontact-pace-vec
           (and (not bio-tank-sync-vec)
                (eq? sid 'main-army)
                (memq st '(commit stage))
                (memq (frame-perception-race fp) '(Terran terran))
                (not enemy-breaching-th-10t?)
-               (not inner-or-home-scope?)
+               (or (not inner-or-home-scope?)
+                   (fl> obj-home-d 28.0)) ; physics: allow counter-attack / rally-to-front pacing when objective is >28.0t forward
                (>= (length combat-units-sup) 4) ; pro-data: >=4 Terran combat units required for cohort median pacing
                (let* ([t-us (map car combat-units-sup)]
                       [t-med-x (fl-median (map (lambda (u) (let-values ([(ux _uy) (uh-xy u home-x home-y)]) ux)) t-us))]
                       [t-med-y (fl-median (map (lambda (u) (let-values ([(_ux uy) (uh-xy u home-x home-y)]) uy)) t-us))]
                       [t-med-obj-d (dist2d t-med-x t-med-y raw-tx raw-ty)]
+                      [t-vg-obj-d
+                       (for/fold ([md 999.0]) ([u (in-list t-us)])
+                         (define-values (ux uy) (uh-xy u t-med-x t-med-y))
+                         (flmin md (dist2d ux uy raw-tx raw-ty)))]
                       [nearest-armed-ed
                        (for/fold ([md 999.0]) ([u (in-list t-us)])
                          (define-values (ux uy) (uh-xy u t-med-x t-med-y))
-                         (for/fold ([md2 md]) ([ee (in-list (fp-grid-query-radius eg ux uy 26.0))]) ; physics: 26.0t pre-contact enemy scan
+                         (for/fold ([md2 md]) ([ee (in-list (fp-grid-query-radius eg ux uy 28.5))]) ; physics: 28.5t pre-contact enemy scan
                            (if (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee))
                                (flmin md2 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
                                md2)))]
@@ -2107,7 +2114,9 @@
                          (and (fl> (dist2d ux uy t-med-x t-med-y) 9.5) ; physics: >9.5t vanguard stretched ahead of cohort median
                               (fl< (dist2d ux uy raw-tx raw-ty) t-med-obj-d)))])
                  (and (fl> nearest-armed-ed 14.0) ; physics: >14.0t outside immediate weapon contact
-                      (fl<= nearest-armed-ed 24.0) ; physics: <=24.0t pre-contact approach band
+                      (or (fl<= nearest-armed-ed 28.0) ; physics: <=28.0t pre-contact visible enemy approach band
+                          (and (fl>= t-vg-obj-d 16.0) ; physics: 16..28t rally-to-front / counter-attack target approach
+                               (fl<= t-vg-obj-d 28.0)))
                       t-overext-95t?
                       (let* ([dx (fl- raw-tx t-med-x)]
                              [dy (fl- raw-ty t-med-y)]
@@ -2277,9 +2286,16 @@
          (for/or ([t (in-list tags)])
            (define u (fp-ally-unit-by-tag fp t))
            (and u (fragile-flyer-aa-retreat-target ability-st fp u nat-x nat-y frame)))))
+  (define v-off-pre (squad-record-verdict sq))
+  (define home-def-outnumbered-retreat-pre?
+    (and (eq? sid 'home-defense)
+         (eq? st 'retreat)
+         v-off-pre
+         (fl< (sim-verdict-trade-ratio v-off-pre) 0.72))) ; governor-param: <0.72x outnumbered home-defense retreat keeps urgent zero-fire pullback
   (define home-def-enemy-near-pre?
     (and (eq? sid 'home-defense)
          (not early-wipe-disengage-off?) ; W52-P0-3: early-wipe hard-disengage MUST NOT flip 'home-defense retreat into A-move!
+         (not home-def-outnumbered-retreat-pre?) ; W54-P0-2A: outnumbered <0.72x home-defense retreat MUST NOT flip into A-move!
          fp
          (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp) home-x home-y 28.0)))) ; physics: <=28.0t home breach keeps weapons on
   (define urgent-retreat-off?
@@ -2438,11 +2454,11 @@
      (define v-off (squad-record-verdict sq))
      (define home-def-muster-move-only?
        (and (eq? sid 'home-defense)
-            (memq st '(regroup stage))
+            (memq st '(retreat regroup stage))
             (not home-def-worker-rush-clamp?)
             v-off
             (not (eq? (sim-verdict-recommended-action v-off) 'commit))
-            (fl< (sim-verdict-trade-ratio v-off) 0.72))) ; governor-param: <0.72x outnumbered home-defense muster uses batch-move to rear pocket
+            (fl< (sim-verdict-trade-ratio v-off) 0.72))) ; governor-param: <0.72x outnumbered home-defense retreat/muster uses batch-move to rear pocket
      (define home-def-enemy-22t?
        (and (eq? sid 'home-defense)
             (not early-wipe-disengage-off?) ; W52-P0-3: early-wipe hard-disengage enforces pure zero-fire batch-move!
@@ -4956,7 +4972,8 @@
                                [enemy-outside-umbrella?
                                 (and (not tk-umbrella-enemy-13t?)
                                      (fl> d-tk-e 10.5))]) ; physics: enemy sits >10.5t past Tanks outside 13.0t Tank umbrella
-                          (and (not tvt-enemy-sieged-tank-18t?)
+                          (and (or (not tvt-enemy-sieged-tank-18t?)
+                                   (>= frame 29568)) ; pro-data: >=22:00 (29568f) TvT closeout keeps Bio tethered to Tanks
                                (or any-bio-overext-105t? enemy-outside-umbrella?)
                                (let* ([dx (fl- ex tk-cx)]
                                       [dy (fl- ey tk-cy)]
@@ -5671,10 +5688,11 @@
                                 #:main-sv main-sv
                                 #:early-wipe-disengage?
                                 (and (squad-registry? reg)
-                                     (<= (fairplay-tactical-budget-frame budget)
-                                         (hash-ref (squad-registry-visited-sweep-pads reg)
-                                                   (cons 'early-wipe-disengage-until sid)
-                                                   -9999)))))
+                                     (let ([vht (squad-registry-visited-sweep-pads reg)])
+                                       (or (<= (fairplay-tactical-budget-frame budget)
+                                               (hash-ref vht (cons 'early-wipe-disengage-until sid) -9999))
+                                           (and (eq? (squad-view-state sv) 'retreat)
+                                                (eq? (hash-ref vht (cons 'defend-outnumbered-retreat sid) #f) #t)))))))
         (for ([mb (in-list m-batches)])
           (for ([mt (in-list (tactical-command-batch-unit-tags mb))])
             (hash-set! global-acted-tags mt #t)))
@@ -5703,10 +5721,11 @@
                               #:main-sv main-sv
                               #:early-wipe-disengage?
                               (and (squad-registry? reg)
-                                   (<= (fairplay-tactical-budget-frame budget)
-                                       (hash-ref (squad-registry-visited-sweep-pads reg)
-                                                 (cons 'early-wipe-disengage-until (squad-view-id sv))
-                                                 -9999)))))
+                                   (let ([vht (squad-registry-visited-sweep-pads reg)])
+                                     (or (<= (fairplay-tactical-budget-frame budget)
+                                             (hash-ref vht (cons 'early-wipe-disengage-until (squad-view-id sv)) -9999))
+                                         (and (eq? (squad-view-state sv) 'retreat)
+                                              (eq? (hash-ref vht (cons 'defend-outnumbered-retreat (squad-view-id sv)) #f) #t)))))))
       (for ([cb (in-list c-batches)])
         (for ([ct (in-list (tactical-command-batch-unit-tags cb))])
           (hash-set! global-acted-tags ct #t)))
@@ -5904,10 +5923,11 @@
                                    #:main-sv main-sv
                                    #:early-wipe-disengage?
                                    (and (squad-registry? reg)
-                                        (<= b-frame
-                                            (hash-ref (squad-registry-visited-sweep-pads reg)
-                                                      (cons 'early-wipe-disengage-until sid)
-                                                      -9999)))))
+                                        (let ([vht (squad-registry-visited-sweep-pads reg)])
+                                          (or (<= b-frame
+                                                  (hash-ref vht (cons 'early-wipe-disengage-until sid) -9999))
+                                              (and (eq? (squad-view-state sv) 'retreat)
+                                                   (eq? (hash-ref vht (cons 'defend-outnumbered-retreat sid) #f) #t)))))))
           (set! rem-off (- rem-off (length off-b)))
           (set! all-batches (append all-batches off-b))))))
 

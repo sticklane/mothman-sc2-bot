@@ -7037,7 +7037,310 @@
      (check-true (<= p95-dt 25.0)
                  (format "W53-P1-4: 200-supply TvT step p95 must be <= 25ms, got ~a ms" p95-dt))
      (check-true (<= max-dt 100.0)
-                 (format "W53-P1-4: 200-supply TvT step max must be <= 100ms, got ~a ms" max-dt)))))
+                 (format "W53-P1-4: 200-supply TvT step max must be <= 100ms, got ~a ms" max-dt)))
+
+  ;; ===========================================================================
+  ;; Wave 54 Phase 2 Lane 1: W54-P0-1 (FP7 Diagonal Pan Guard),
+  ;;   W54-P0-3A (Adept-Shade Worker Evac), W54-P0-3B (vc Terran 2:45 Bailout),
+  ;;   W54-P0-3C (14+ Workers Gas Floor & Zerg 1-Bootstrap-Tumor Guard)
+  ;; ===========================================================================
+  (test-case "W54-P0-1: Diagonal 12.5t viewport corner pan and 11.98t edge shift enforce 16f dwell & last-jump-frame (0 FP7 short_dwell_violations)"
+    (define prof (make-pro-fairplay-profile 'Zerg))
+    (define sched (make-camera-scheduler #:initial-x 75.3 #:initial-y 85.9))
+    (define cam-evs '())
+    (define (rec-move! f mv)
+      (when (fairplay-camera-move? mv)
+        (set! cam-evs
+              (cons (fairplay-trace-ev f 1 'cam-update
+                                       (list (fairplay-camera-move-cam-x mv)
+                                             (fairplay-camera-move-cam-y mv)))
+                    cam-evs))))
+    ;; 1. Saccade jump at f=1000 from (75.3, 85.9) -> (84.2, 105.4) (dist ~21.3t)
+    (define mv1
+      (step-camera-scheduler!
+       sched prof 1000
+       (list (camera-bid 'main-army 84.2 105.4 0.98 #t 16))))
+    (check-true (fairplay-camera-move? mv1)
+                "W54-P0-1: Initial off-screen saccade jump at f=1000 must fire")
+    (rec-move! 1000 mv1)
+    ;; 2. At f=1008 (+8f < 16f!), request BOTH a 12.5t diagonal viewport-corner move (+10.0, +7.5)
+    ;;    and the exact #5185032 gl=19622 11.98t edge move (+3.0, +11.6): NEITHER may bypass 16f dwell!
+    (define mv-corner-early
+      (step-camera-scheduler!
+       sched prof 1008
+       (list (camera-bid 'main-army 94.2 112.9 0.99 #t 16)))) ; dist = 12.5t inside 24x18 corner!
+    (check-false mv-corner-early
+                 "W54-P0-1: 12.5t diagonal viewport-corner pan at +8f MUST NOT bypass 16f dwell")
+    (define mv-edge-early
+      (step-camera-scheduler!
+       sched prof 1008
+       (list (camera-bid 'main-army 87.2 117.0 0.99 #t 16)))) ; dist = 11.98t (#5185032 gl=19622 repro!)
+    (check-false mv-edge-early
+                 "W54-P0-1: 11.98t edge pan at +8f MUST NOT bypass 16f dwell")
+    ;; 3. After >=16f dwell (f=1020), diagonal 12.5t corner jump fires AND updates last-jump-frame=1020,
+    ;;    so a follow-up 33t jump at f=1032 (+12f < 16f after 1020!) is ALSO blocked!
+    (define mv-corner-ok
+      (step-camera-scheduler!
+       sched prof 1020
+       (list (camera-bid 'main-army 94.2 112.9 0.99 #t 16))))
+    (check-true (fairplay-camera-move? mv-corner-ok)
+                "W54-P0-1: 12.5t corner jump after >=16f dwell must execute cleanly")
+    (rec-move! 1020 mv-corner-ok)
+    (check-true (>= (camera-scheduler-dwell-remaining-loops sched 1020) 16)
+                "W54-P0-1: 12.5t corner jump must lock >=16f dwell & update last-jump-frame")
+    (check-false (camera-scheduler-fixation-ready? sched prof 1020)
+                 "W54-P0-1: 12.5t corner jump must reset fixation lock via last-jump-frame")
+    (define mv-followup-early
+      (step-camera-scheduler!
+       sched prof 1032
+       (list (camera-bid 'home-defense 75.3 86.1 1.15 #t 16))))
+    (check-false mv-followup-early
+                 "W54-P0-1: Follow-up jump +12f after corner jump must be blocked by 16f dwell")
+    (define mv-followup-ok
+      (step-camera-scheduler!
+       sched prof 1040
+       (list (camera-bid 'home-defense 75.3 86.1 1.15 #t 16))))
+    (check-true (fairplay-camera-move? mv-followup-ok)
+                "W54-P0-1: Follow-up jump +20f after corner jump must succeed")
+    (rec-move! 1040 mv-followup-ok)
+    (define aud-fp7
+      (audit-event-trace-fairplay
+       (reverse cam-evs) 1100 #:initial-cam-xy '(75.3 . 85.9) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-fp7 'metrics) 'short_dwell_violations) 0
+                  "W54-P0-1: FP7 audit must report exactly 0 short_dwell_violations"))
+
+  (test-case "W54-P0-3A: adept-phase-shift within 12t of mineral line at 4:00 triggers clean batched SCV evac before Shade completes (0 FP-4 / 0 FP-8)"
+    (define open-grids (hash 'width 200 'height 200 'placement-pred (lambda (_x _y) #t) 'pathing-pred (lambda (_x _y) #t)))
+    (define nat-scv-tags (for/list ([i (in-range 10)]) (+ 97101 i)))
+    (define nat-scv-set (list->seteqv nat-scv-tags))
+    (define (mk-shade-obs f enemies scv-x scv-ab)
+      (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+            'minerals 200 'gas 80 'supply-used 40 'supply-cap 54
+            'base-x 32.0 'base-y 32.0 'natural-x 64.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+            'map-grids open-grids
+            'mineral-patches (append
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 97901 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500))
+                              (for/list ([i (in-range 6)])
+                                (hash 'id (+ 97951 i) 'type 'mineral-field 'x 71.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+            'ally-buildings (list (hash 'id 97001 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                                  (hash 'id 97002 'type 'command-center 'x 64.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+            'ally-units (append
+                         (for/list ([i (in-range 8)])
+                           (hash 'id (+ 97020 i) 'type 'scv 'x 27.0 'y (+ 29.5 (* 0.8 i)) 'hp 45 'max-hp 45 'order-ability-id 3666))
+                         (for/list ([t (in-list nat-scv-tags)] [i (in-naturals)])
+                           (hash 'id t 'type 'scv 'x scv-x 'y (+ 29.5 (* 0.6 i)) 'hp 45 'max-hp 45 'order-ability-id scv-ab))
+                         ;; 2 defending Marines at Natural (100 val < 2.5 * 275 Shade threat -> must still pull SCVs!)
+                         (list (hash 'id 97090 'type 'marine 'x 63.0 'y 34.0 'hp 45 'max-hp 45)
+                               (hash 'id 97091 'type 'marine 'x 63.5 'y 34.5 'hp 45 'max-hp 45)))
+            'enemy-units enemies))
+    (define rt-sh (make-live-bot-runtime #:race 'Terran))
+    (void (step-live-bot-runtime! rt-sh (mk-shade-obs 5340 '() 68.5 3666)))
+    ;; Two invulnerable 0-HP Adept Shades (unit-type 801) at 11.2t from Natural TH (between 9.5t and 12.0t!) at 4:00 (f=5376)
+    (define shade-enemies
+      (list (hash 'id 97801 'type 'adept-phase-shift 'unit-type 801 'x 75.2 'y 32.0 'hp 0 'max-hp 0 'shield 0 'max-shield 0)
+            (hash 'id 97802 'type 'adept-phase-shift 'unit-type 801 'x 75.4 'y 33.0 'hp 0 'max-hp 0 'shield 0 'max-shield 0)))
+    (define sh-pairs '())
+    (define sh-evac-cmd #f)
+    (for ([f (in-range 5376 5424 4)])
+      (define r (step-live-bot-runtime! rt-sh (mk-shade-obs f shade-enemies 68.5 (if sh-evac-cmd 16 3666))))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! sh-pairs (cons (cons f fp-r) sh-pairs))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define ss (filter (lambda (t) (set-member? nat-scv-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (pair? ss)
+          (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 3666
+                            "W54-P0-3A: Must not gather back into incoming Adept Shade")
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16)
+            (check-true (>= (length ss) 4)
+                        "W54-P0-3A: Adept-Shade evac MOVE (16) must be a single human box-select batch (4+ SCVs)")
+            (set! sh-evac-cmd cmd)))))
+    (check-true (and sh-evac-cmd #t)
+                "W54-P0-3A: adept-phase-shift within 12.0t at 4:00 must trigger batched SCV evacuation BEFORE Shade completes")
+    ;; Once Shades disappear/die, SCVs exit evac after 48f hysteresis and resume mining cleanly!
+    (define saw-sh-resume? #f)
+    (for ([f (in-range 5424 5508 4)])
+      (define r (step-live-bot-runtime! rt-sh (mk-shade-obs f '() 66.0 (if (< f 5472) 16 0))))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! sh-pairs (cons (cons f fp-r) sh-pairs))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 3666)
+                   (ormap (lambda (t) (set-member? nat-scv-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+          (set! saw-sh-resume? #t))))
+    (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-sh) 'v2-raid-evac-state-ht) 97002)
+                 "W54-P0-3A: Raid evac must clear once Adept Shades leave/die for >=48f")
+    (check-true saw-sh-resume?
+                "W54-P0-3A: Evacuated SCVs must cleanly resume HARVEST_GATHER (3666) after Adepts clear")
+    (define aud-sh
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse sh-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       5512 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags nat-scv-set #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-sh 'metrics) 'drill_stack_violations) 0
+                  "W54-P0-3A: 0 FP-4 drill stack violations")
+    (check-equal? (hash-ref (hash-ref aud-sh 'metrics) 'offscreen_viewport_violations) 0
+                  "W54-P0-3A: 0 FP-8 off-screen viewport violations")
+    (check-equal? (hash-ref (hash-ref aud-sh 'metrics) 'short_dwell_violations) 0
+                  "W54-P0-3A: 0 FP-7 short dwell violations"))
+
+  (test-case "W54-P0-3B: vc Terran cheese preserves 2:00..2:40 proxy pressure & graduates cleanly to :follow-up by 2:45..3:15 once held"
+    (define mps-t
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 96600 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define t-base-bldgs
+      (list (hash 'id 96610 'type 'orbital-command 'x 34.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+            (hash 'id 96611 'type 'supply-depot 'x 39.0 'y 38.0 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 96612 'type 'refinery 'x 30.0 'y 36.0 'hp 500 'max-hp 500
+                  'build-progress 1.0 'vespene-contents 1800 'assigned-harvesters 3 'ideal-harvesters 3)
+            (hash 'id 96613 'type 'barracks 'x 96.0 'y 96.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+            (hash 'id 96614 'type 'barracks-techlab 'x 98.5 'y 95.5 'hp 400 'max-hp 400 'build-progress 1.0)
+            (hash 'id 96615 'type 'barracks 'x 96.0 'y 100.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+            (hash 'id 96616 'type 'barracks-techlab 'x 98.5 'y 99.5 'hp 400 'max-hp 400 'build-progress 1.0)))
+    (define t-scvs-18
+      (for/list ([i (in-range 18)])
+        (hash 'id (+ 96620 i) 'type 'scv 'x (+ 31.0 (* 0.25 i)) 'y 32.0 'hp 45 'max-hp 45 'order-ability-id 295 'order-target-id 96600)))
+    (define e-stab-bldgs
+      (list (hash 'id 96680 'type 'nexus 'x 160.0 'y 160.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 96681 'type 'nexus 'x 138.0 'y 152.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 96682 'type 'gateway 'x 144.0 'y 148.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 96683 'type 'cybernetics-core 'x 141.0 'y 149.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)))
+    (define e-stab-units
+      (list (hash 'id 96690 'type 'stalker 'x 142.0 'y 148.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+            (hash 'id 96691 'type 'stalker 'x 143.0 'y 148.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+            (hash 'id 96692 'type 'stalker 'x 144.0 'y 147.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+            (hash 'id 96693 'type 'zealot 'x 145.0 'y 148.0 'hp 100 'max-hp 100 'shield 50 'max-shield 50)))
+    (define rt-tc (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvp-proxy-2rax-marauder))
+    ;; (a) At 2:20 (f=3136): lethal proxy pressure stays active (< 2:45 bailout horizon!)
+    (void (step-live-bot-runtime!
+           rt-tc
+           (hash 'frame 3136 'race 'Terran 'enemy-race 'Protoss
+                 'minerals 220 'gas 75 'supply-used 30 'supply-cap 39
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'ally-buildings t-base-bldgs
+                 'ally-units (append t-scvs-18
+                                     (list (hash 'id 96650 'type 'marauder 'x 132.0 'y 144.0 'hp 125 'max-hp 125)
+                                           (hash 'id 96651 'type 'marauder 'x 133.0 'y 144.0 'hp 125 'max-hp 125)
+                                           (hash 'id 96652 'type 'marauder 'x 134.0 'y 145.0 'hp 125 'max-hp 125)
+                                           (hash 'id 96653 'type 'marauder 'x 135.0 'y 145.0 'hp 125 'max-hp 125)))
+                 'enemy-buildings e-stab-bldgs
+                 'enemy-units e-stab-units
+                 'mineral-patches mps-t)))
+    (check-true (cheese-mode-active? rt-tc)
+                "W54-P0-3B: vc Terran proxy must remain active at 2:20 (< 2:45)")
+    (check-true (not (not (memq (rt-cheese-phase rt-tc) '(build commit))))
+                "W54-P0-3B: vc Terran proxy must preserve lethal 2:00..2:45 pressure before 2:45")
+    ;; (b) At 2:45 (f=3696): opening proxy traded against stabilized 2-base Protoss (<1.6x wipe)
+    ;;     -> graduates cleanly into 'follow-up macro and exits 'cheese-commit so Natural CC lands promptly!
+    (void (step-live-bot-runtime!
+           rt-tc
+           (hash 'frame 3696 'race 'Terran 'enemy-race 'Protoss
+                 'minerals 420 'gas 90 'supply-used 30 'supply-cap 39
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'own-total-resources-lost 250 'enemy-total-resources-lost 175
+                 'ally-buildings t-base-bldgs
+                 'ally-units (append t-scvs-18
+                                     (list (hash 'id 96650 'type 'marauder 'x 132.0 'y 144.0 'hp 125 'max-hp 125)
+                                           (hash 'id 96651 'type 'marauder 'x 133.0 'y 144.0 'hp 125 'max-hp 125)))
+                 'enemy-buildings e-stab-bldgs
+                 'enemy-units e-stab-units
+                 'mineral-patches mps-t)))
+    (check-equal? (rt-cheese-phase rt-tc) 'follow-up
+                  "W54-P0-3B: Held vc Terran proxy at 2:45 (f=3696) must graduate cleanly to 'follow-up")
+    (check-false (eq? (live-bot-runtime-posture rt-tc) 'cheese-commit)
+                 "W54-P0-3B: Graduated vc Terran cheese at 2:45 must exit 'cheese-commit immediately"))
+
+  (test-case "W54-P0-3C: 16 Probes + 33 gas + 1 ready Assimilator staffs >=3 gas harvesters (0 GAS_ZERO_HARVEST_FREEZE) & Zerg 1-bootstrap-tumor guard"
+    ;; (a) 16 Probes + 33 gas + 1 ready non-depleted Assimilator at 0 harvesters (midgame f=14000,
+    ;;     mirroring #5185511 low-worker / low-gas state): must staff >=3 gas harvesters cleanly!
+    (define rt-g54 (make-live-bot-runtime #:race 'Protoss))
+    (define g54-mps
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 95800 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define g54-bldgs
+      (list (hash 'id 95901 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000
+                  'build-progress 1.0 'assigned-harvesters 16 'ideal-harvesters 16)
+            (hash 'id 95902 'type 'gateway 'x 38.0 'y 36.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 95903 'type 'cybernetics-core 'x 40.0 'y 32.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
+            (hash 'id 95911 'type 'assimilator 'x 29.0 'y 38.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450
+                  'build-progress 1.0 'vespene-contents 1600 'assigned-harvesters 0 'ideal-harvesters 3)))
+    (define g54-probes
+      (for/list ([i (in-range 16)])
+        (hash 'id (+ 95920 i) 'type 'probe 'x (+ 28.0 (* 0.3 i)) 'y 32.5
+              'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 298 'order-target-id (+ 95800 (modulo i 8)))))
+    (define g54-assigned (mutable-seteqv))
+    (define g54-pairs '())
+    (for ([f '(14000 14008 14016 14024 14032)])
+      (define probes-now
+        (for/list ([p (in-list g54-probes)])
+          (define pid (hash-ref p 'id))
+          (if (set-member? g54-assigned pid)
+              (hash-set (hash-set p 'order-ability-id 298) 'order-target-id 95911)
+              p)))
+      (define bldgs-now
+        (for/list ([b (in-list g54-bldgs)])
+          (if (= (hash-ref b 'id) 95911)
+              (hash-set b 'assigned-harvesters (set-count g54-assigned))
+              b)))
+      (define r
+        (step-live-bot-runtime!
+         rt-g54
+         (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+               'minerals 240 'gas 33 'supply-used 28 'supply-cap 46
+               'base-x 32.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'ally-buildings bldgs-now 'ally-units probes-now 'mineral-patches g54-mps)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! g54-pairs (cons (cons f fp-r) g54-pairs))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (memv (fairplay-unit-cmd-ability-id c) '(298 3666))
+                   (= (fairplay-unit-cmd-target-unit-tag c) 95911))
+          (for ([t (in-list (fairplay-unit-cmd-unit-tags c))])
+            (set-add! g54-assigned t)))))
+    (check-true (>= (set-count g54-assigned) 3)
+                (format "W54-P0-3C: 16 Probes + 33 gas + 1 ready Assimilator must staff >=3 gas harvesters (got ~a)"
+                        (set-count g54-assigned)))
+    (define aud-g54
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse g54-pairs) #:initial-cam-xy '(32.0 . 32.0))
+       14040 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-g54 'metrics) 'offscreen_viewport_violations) 0
+                  "W54-P0-3C: 0 FP-8 off-screen viewport violations")
+    (check-equal? (hash-ref (hash-ref aud-g54 'metrics) 'drill_stack_violations) 0
+                  "W54-P0-3C: 0 FP-4 drill stack violations")
+
+    ;; (b) Zerg 1-bootstrap-tumor guard: when active-tumor-count < 2 and all ready Hatcheries have
+    ;;     an active inject (queen-spawn-larva-timer present), a >=50e Queen drops the 1st bootstrap Creep Tumor!
+    (define rt-zt (make-live-bot-runtime #:race 'Zerg))
+    (define zt-grids
+      (hash 'width 200 'height 200
+            'pathing-ref (lambda (_x _y) 1)
+            'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 1)
+            'visibility-ref (lambda (_x _y) 2)))
+    (define zt-mps
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 95500 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    (define saw-bootstrap-tumor? #f)
+    (for ([f '(6100 6108 6116 6124)])
+      (define r
+        (step-live-bot-runtime!
+         rt-zt
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Zerg
+               'map-grids zt-grids 'map-width 200.0 'map-height 200.0
+               'minerals 150 'gas 50 'supply-used 40 'supply-cap 60
+               'base-x 32.0 'base-y 32.0 'natural-x 62.5 'natural-y 38.5 'enemy-x 160.0 'enemy-y 160.0
+               'mineral-patches zt-mps
+               'ally-buildings (list (hash 'id 95301 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500
+                                           'build-progress 1.0 'buffs '(queen-spawn-larva-timer))
+                                     (hash 'id 95302 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+               'ally-units (list (hash 'id 95401 'type 'queen 'x 35.0 'y 32.0 'hp 175 'max-hp 175 'energy 55.0)))))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (memv (fairplay-unit-cmd-ability-id c) '(1694 3691))
+                   (memv 95401 (fairplay-unit-cmd-unit-tags c)))
+          (set! saw-bootstrap-tumor? #t))))
+    (check-true saw-bootstrap-tumor?
+                "W54-P0-3C: >=50e Queen must drop 1st bootstrap Creep Tumor when active-tumor-count < 2 and all ready Hatcheries are injected"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

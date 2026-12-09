@@ -257,9 +257,10 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 46 canonical Canary-46 scenarios are registered and Wave 34..53 physics + telemetry pass"
-  (check-equal? (length CANONICAL-CANARY46-SCENARIOS) 46)
-  (check-equal? CANONICAL-CANARY44-SCENARIOS CANONICAL-CANARY46-SCENARIOS)
+(test-case "all 48 canonical Canary-48 scenarios are registered and Wave 34..54 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY48-SCENARIOS) 48)
+  (check-equal? CANONICAL-CANARY46-SCENARIOS CANONICAL-CANARY48-SCENARIOS)
+  (check-equal? CANONICAL-CANARY44-SCENARIOS CANONICAL-CANARY48-SCENARIOS)
   (check-equal? CANONICAL-CANARY42-SCENARIOS CANONICAL-CANARY46-SCENARIOS)
   (check-equal? CANONICAL-CANARY40-SCENARIOS CANONICAL-CANARY46-SCENARIOS)
   (check-equal? CANONICAL-CANARY38-SCENARIOS CANONICAL-CANARY46-SCENARIOS)
@@ -319,6 +320,8 @@
   (check-not-false (memq 'w52_tvp_no_bc_corruptor_escrow_viper_defend_wipe_terran_coh_and_endgame_untrap CANONICAL-CANARY44-SCENARIOS))
   (check-not-false (memq 'w53_protoss_static_cap_lurker_splash_800m_flush_415_bays_and_idle_forge CANONICAL-CANARY46-SCENARIOS))
   (check-not-false (memq 'w53_universal_high_gas_escrow_queen_cap_anti_tank_pf_and_200sup_tvt_perf CANONICAL-CANARY46-SCENARIOS))
+  (check-not-false (memq 'w54_fp7_corner_pan_adept_shade_evac_gas_floor_vc_terran_and_zvz_drone CANONICAL-CANARY48-SCENARIOS))
+  (check-not-false (memq 'w54_defend_retreat_upg_margin_tvt_closeout_8nx_static_cap_escrow_and_zvz_muta CANONICAL-CANARY48-SCENARIOS))
 
   ;; Quick physics check on Wave 35 abilities (76 GS, 2346 Nova, 3757 Recall, 2544/2594 Adept, 1725/1729 Spine)
   (define wp (make-canary-world 'pvp_robo_headroom_gs_nova_and_recall 'unit_w35 'Protoss 'Protoss))

@@ -50,6 +50,8 @@
 (define BO-CHEESE-DEFLECT-NET-W    10.0)  ; physics: >= 10 net uncompensated worker deficit marks deflected cheese
 (define BO-VC-PZ-BAILOUT-TRADE-FR  5040)  ; pro-data: >= 3:45 (5040f) vc Protoss/Zerg post-contact bailout horizon
 (define BO-VC-PZ-BAILOUT-HARD-FR   5712)  ; pro-data: >= 4:15 (5712f) vc Protoss/Zerg unconditional macro graduation horizon
+(define BO-VC-T-BAILOUT-TRADE-FR   3696)  ; pro-data: >= 2:45 (3696f) vc Terran post-contact/stabilized bailout horizon
+(define BO-VC-T-BAILOUT-HARD-FR    4368)  ; pro-data: >= 3:15 (4368f) vc Terran unconditional macro graduation horizon
 (define BO-VC-PZ-DYING-MAX-W       12.0)  ; physics: < 12 enemy workers on <= 1 base marks dying opponent
 (define BO-VC-PZ-WIPE-RATIO        1.60)  ; pro-data: >= 1.60x decisive army/trade dominance threshold
 (define BO-EARLY-ATTACK-MIN-VAL    200.0) ; physics: >= 200.0 visible enemy army value = real multi-unit attack
@@ -1471,8 +1473,35 @@
                                    (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
                               (and (>= frame BO-VC-PZ-BAILOUT-HARD-FR) ; pro-data: >= 4:15 unconditional graduation unless opponent dying on 1 base
                                    (not enemy-dying-1base?)
+                                   (or enemy-intel-or-trade-seen? (not sig-unit-ready?)))))]
+                    ;; W54-P0-3B: Extend vc macro bailout cleanly to Terran proxy/cheese openings once
+                    ;; elapsed >= 2:45 (3696f) and opening pressure traded/stalled without decisive wipe,
+                    ;; keeping lethal 2:00..2:45 proxy pressure 100% intact while landing Natural CC promptly.
+                    [t-fog-march-window?
+                     (and (eq? race 'Terran)
+                          sig-unit-ready?
+                          (= ew-killed 0.0)
+                          (= destroyed-min-eq 0.0)
+                          (not pz-vis-enemy-army?)
+                          (< conf-eb-grad 2) ; physics: enemy not yet confirmed on >= 2 bases
+                          (< sec (+ hit-min-sec 40.0)) ; pro-data: preserve 40.0s Terran proxy arrival window
+                          (< frame BO-VC-T-BAILOUT-HARD-FR))] ; pro-data: never hold fog-blind past 3:15 (4368f)
+                    [vc-t-bailout?
+                     (and (eq? race 'Terran)
+                          (not t-fog-march-window?)
+                          (or (and (>= frame BO-VC-T-BAILOUT-TRADE-FR) ; pro-data: >= 2:45 (3696f) Terran post-contact/stabilized graduation
+                                   sig-unit-ready?
+                                   (or (> ew-killed 0.0)
+                                       (> destroyed-min-eq 0.0)
+                                       pz-vis-enemy-army?
+                                       (>= conf-eb-grad 2)) ; physics: enemy stabilized >= 2 bases or held ramp
+                                   (not pz-decisive-wipe?)
+                                   (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
+                              (and (>= frame BO-VC-T-BAILOUT-HARD-FR) ; pro-data: >= 3:15 (4368f) Terran unconditional macro graduation unless enemy dying
+                                   (not enemy-dying-1base?)
                                    (or enemy-intel-or-trade-seen? (not sig-unit-ready?)))))])
                (or vc-pz-bailout?
+                   vc-t-bailout?
                    (and sig-unit-ready-or-expired?
                         (>= sec (+ hit-min-sec BO-CHEESE-DEFLECT-HOLD-SEC))
                         (>= (- (- est-ew ally-w) eff-damage-credit) BO-CHEESE-DEFLECT-NET-W)
@@ -1594,6 +1623,8 @@
              enemy-air-or-cloak-tech-grad?
              (and (memq race '(Protoss Zerg))
                   (>= frame BO-VC-PZ-BAILOUT-TRADE-FR)) ; pro-data: >= 3:45 vc Protoss/Zerg followup hands off immediately to unclamped macro
+             (and (eq? race 'Terran)
+                  (>= frame BO-VC-T-BAILOUT-TRADE-FR)) ; pro-data: >= 2:45 vc Terran followup hands off immediately to unclamped macro for Natural CC
              (and (>= frame 4032) ; pro-data: >= 3:00 (4032f) post-fallback 2-base recovery hands off to full macro scaling (#5185025)
                   (>= (bo-eval-world-total-bases world) 2))
              (>= frame BO-CHEESE-REC-HANDOFF-FR))))

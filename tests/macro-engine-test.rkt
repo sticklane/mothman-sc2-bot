@@ -41,6 +41,7 @@
          "../lib/macro/counter-comp-solver.rkt"
          "../lib/macro/infra-scaler.rkt"
          "../lib/macro/engine.rkt"
+         (only-in "../lib/neural/goal-cortex.rkt" goal-activations goal-larva-worker-fraction)
          (only-in "../lib/sc2-placement.rkt" solve-pro-simcity-layout-placement select-uncamped-expansion-pad)
          "../lib/headless-macro-sim.rkt")
 
@@ -4451,9 +4452,29 @@
     (mk-owm-summary #:frame 11200 #:enemy-race 'Terran #:confirmed-bases 3
                     #:believed-army-sup 42 #:believed-army-val 3000 #:imminent-sup 28
                     #:known-units (hasheq 'marine 20 'siege-tank 4 'medivac 2)))
-  (define inp-upg-escrow
+  (define inp-upg-escrow-lowg
     (mk-step-input #:frame 11200 #:race 'Zerg #:enemy-race 'Terran
                    #:minerals 320 #:gas 65 #:supply-used 118 #:supply-cap 148 #:larva-count 6
+                   #:mineral-harvesters 44 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'baneling-nest 1 'hydralisk-den 1 'lurker-den 1
+                                         'infestation-pit 1 'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'worker 44 'townhall-any 4 'larva 6
+                                        'evolution-chamber 2 'evolution-chamber-research 2)
+                   #:units (hasheq 'drone 56 'queen 4 'zergling 8 'roach 12 'hydralisk 10 'ravager 3 'lurker 2)
+                   #:researched-upgrades '(metabolic-boost zerg-missile-weapons-1 zerg-ground-armor-1
+                                           grooved-spines muscular-augments glial-reconstitution
+                                           centrifical-hooks adaptive-talons)
+                   #:owm owm-standoff))
+  (define st-b1-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-b1-lowg #t)
+  (define res-upg-lowg (macro-step-output-reservations (step-macro-engine! st-b1-lowg inp-upg-escrow-lowg)))
+  (check-false (or (reservations-have-sym? res-upg-lowg 'zerg-missile-weapons-2)
+                   (reservations-have-sym? res-upg-lowg 'zerg-ground-armor-2))
+               "w32-b1-w54: 65G (< 65% of 150G +2 upgrade) never deadlocks sav=<upgrade> escrow")
+  (define inp-upg-escrow
+    (mk-step-input #:frame 11200 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 320 #:gas 100 #:supply-used 118 #:supply-cap 148 #:larva-count 6
                    #:mineral-harvesters 44 #:gas-harvesters 12
                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
                                          'baneling-nest 1 'hydralisk-den 1 'lurker-den 1
@@ -4471,9 +4492,9 @@
   (define res-upg-escrow (macro-step-output-reservations out-upg-escrow))
   (check-true (or (reservations-have-sym? res-upg-escrow 'zerg-missile-weapons-2)
                   (reservations-have-sym? res-upg-escrow 'zerg-ground-armor-2))
-              "w32-b1: 3+-base Zerg at 65G (< 80G) places T1-core reservation for +2 weapon/armor upgrade")
+              "w32-b1: 3+-base Zerg at 100G (>= 65% of 150G) places T1-core reservation for +2 weapon/armor upgrade")
   (check-equal? (orders-count-for-sym (macro-step-output-orders out-upg-escrow) 'roach) 0
-                "w32-b2: T1-core +2 upgrade reservation blocks gas-draining Roach commits at 65G")
+                "w32-b2: T1-core +2 upgrade reservation blocks gas-draining Roach commits at 100G")
 
   ;; 2) Terran Bio-Tank (bio share >= 0.35 alongside Siege Tank + Medivac) builds EngineeringBay #2
   ;;    AND proactively starts Armory #1 once +1 Infantry reaches >= 55% progress!
@@ -7992,6 +8013,245 @@
                    (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'forge))
                           (resource-ledger-reservations ldg-p-3b-3gw)))
                "w53-l2-2c: 3-base Protoss at 40w with only 3 Gateways preserves >= 5 Gateway backbone before 2nd Forge"))
+
+;; =============================================================================
+;; Wave 54 Lane 3: W54-P0-3 ZvZ Safe Drone-Larva Floor (`#5185883`),
+;;                 W54-P0-4 Terran Active-Base Bio Barracks Floor (`#5186466`),
+;;                 & 4:15 1st Upgrade Bay on 2 Started-or-Ready Bases (`#5186450`)
+;; =============================================================================
+(printf "[W54-L3] Verifying Wave 54 Lane 3 ZvZ Safe Drone Floor, Terran Active-Base Rax Floor, & 4:15 28w Bay...\n")
+(let ()
+  ;; (1) W54-P0-3 (`#5185883`): Safe ZvZ at 22 Drones (`s-safe < 15.0`, distant opponent Roaches/Banelings,
+  ;;     raw neural goal-larva-worker-fraction < 0.50) maintains zerg-worker-frac >= 0.50 toward 38..44 Drones,
+  ;;     while an active 12-Pool Ling breach at our Natural STILL cuts zerg-worker-frac to 0.0!
+  (define goals-zvz-5185883
+    (goal-activations 0.86 0.12 0.88 0.50 0.03 0.82 0.14 0.85 0.06 0.11))
+  (check-true (< (goal-larva-worker-fraction goals-zvz-5185883) 0.50)
+              "w54-l3-1pre: Verify #5185883 goal-net raw larva share is < 0.50 (reproducing 1-Larva freeze)")
+  (define fp-zvz-safe-22w
+    (build-frame-perception
+     5600
+     (list (mk-fp-unit 5401 'drone 32.0 32.0)
+           (mk-fp-unit 5402 'queen 44.0 32.0)
+           (mk-fp-unit 5403 'roach 48.0 32.0)
+           (mk-fp-unit 5404 'roach 49.0 32.0)
+           (mk-fp-unit 5405 'zergling 50.0 32.0)
+           (mk-fp-unit 5406 'zergling 50.5 32.0)
+           (mk-fp-unit 5407 'zergling 51.0 32.0)
+           (mk-fp-unit 5408 'zergling 51.5 32.0))
+     (list (mk-fp-unit 5411 'hatchery 32.0 32.0)
+           (mk-fp-unit 5412 'hatchery 52.0 32.0)
+           (mk-fp-unit 5413 'hatchery 72.0 32.0 #:build-progress 0.50)
+           (mk-fp-unit 5414 'spawning-pool 36.0 34.0))
+     (list (mk-fp-unit 5491 'roach 135.0 132.0)
+           (mk-fp-unit 5492 'roach 136.0 132.0)) ; distant opponent across map (0 breach!)
+     '()
+     #:race 'Zerg #:minerals 220 #:vespene 80 #:supply-used 34 #:supply-cap 46))
+  (define owm-zvz-safe-mod
+    (mk-owm-summary #:frame 5600 #:enemy-race 'Zerg #:confirmed-bases 2
+                    #:believed-army-sup 14 #:believed-army-val 1050
+                    #:imminent-sup 10
+                    #:known-units (hasheq 'roach 4 'baneling 4 'zergling 8)
+                    #:known-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'baneling-nest 1)))
+  (define inp-zvz-safe-22w
+    (mk-step-input #:frame 5600 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 220 #:gas 80 #:supply-used 34 #:supply-cap 46
+                   #:mineral-harvesters 19 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1 'roach-warren 1)
+                   #:total-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'extractor 1 'roach-warren 1)
+                   #:open-slots (hasheq 'larva 3 'townhall-any 2 'worker 19)
+                   #:units (hasheq 'drone 22 'queen 2 'roach 2 'zergling 8)
+                   #:perception fp-zvz-safe-22w
+                   #:owm owm-zvz-safe-mod))
+  (define ldg-zvz-safe-22w (make-resource-ledger inp-zvz-safe-22w))
+  (define plan-zvz-safe-22w
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-zvz-safe-22w inp-zvz-safe-22w #f
+                             #:goals goals-zvz-5185883))
+  (check-true (and (< (worker-expand-plan-army-safety-floor plan-zvz-safe-22w) 15.0)
+                   (>= (worker-expand-plan-zerg-worker-frac plan-zvz-safe-22w) 0.50))
+              (format "w54-l3-1a: Safe ZvZ at 22 Drones (s-safe=~a < 15) keeps zerg-worker-frac >= 0.50 (got ~a)"
+                      (worker-expand-plan-army-safety-floor plan-zvz-safe-22w)
+                      (worker-expand-plan-zerg-worker-frac plan-zvz-safe-22w)))
+
+  ;; (1b) Safe ZvZ at 36 Drones (< 41..44 cap on 3 started bases) STILL maintains zerg-worker-frac >= 0.50!
+  (define inp-zvz-safe-36w
+    (struct-copy macro-step-input inp-zvz-safe-22w
+                 [mineral-harvesters 30] [gas-harvesters 6]
+                 [ready-bldg-counts (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)]
+                 [total-bldg-counts (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2 'roach-warren 1)]
+                 [unit-counts (hasheq 'drone 36 'queen 2 'roach 4 'zergling 8)]))
+  (define ldg-zvz-safe-36w (make-resource-ledger inp-zvz-safe-36w))
+  (define plan-zvz-safe-36w
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-zvz-safe-36w inp-zvz-safe-36w #f
+                             #:goals goals-zvz-5185883))
+  (check-true (>= (worker-expand-plan-zerg-worker-frac plan-zvz-safe-36w) 0.50)
+              (format "w54-l3-1b: Safe ZvZ at 36 Drones continues >= 0.50 Drone split toward 38..44 Drones (got ~a)"
+                      (worker-expand-plan-zerg-worker-frac plan-zvz-safe-36w)))
+
+  ;; (1c) Converse safety check: actual 12-Pool Ling flood at Natural Hatchery STILL cuts zerg-worker-frac to 0.0!
+  (define fp-zvz-ling-flood
+    (build-frame-perception
+     3360
+     (list (mk-fp-unit 5421 'drone 32.0 32.0) (mk-fp-unit 5422 'zergling 50.0 32.0)
+           (mk-fp-unit 5423 'zergling 50.5 32.0) (mk-fp-unit 5424 'zergling 51.0 32.0)
+           (mk-fp-unit 5425 'zergling 51.5 32.0))
+     (list (mk-fp-unit 5431 'hatchery 32.0 32.0) (mk-fp-unit 5432 'hatchery 52.0 32.0))
+     (for/list ([i (in-range 12)])
+       (mk-fp-unit (+ 5450 i) 'zergling (+ 54.0 (* 0.3 i)) 32.0 #:hp 35.0 #:max-hp 35.0)) ; 12 Lings right on Natural!
+     '()
+     #:race 'Zerg #:minerals 180 #:vespene 40 #:supply-used 24 #:supply-cap 36))
+  (define inp-zvz-ling-flood
+    (mk-step-input #:frame 3360 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 180 #:gas 40 #:supply-used 24 #:supply-cap 36
+                   #:mineral-harvesters 18 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+                   #:open-slots (hasheq 'larva 4 'townhall-any 2 'worker 18)
+                   #:units (hasheq 'drone 21 'zergling 4)
+                   #:perception fp-zvz-ling-flood
+                   #:owm (mk-owm-summary #:frame 3360 #:enemy-race 'Zerg #:confirmed-bases 1
+                                         #:believed-army-sup 6 #:believed-army-val 300
+                                         #:imminent-sup 6
+                                         #:known-units (hasheq 'zergling 12)
+                                         #:known-bldgs (hasheq 'hatchery 1 'spawning-pool 1))))
+  (define ldg-zvz-ling-flood (make-resource-ledger inp-zvz-ling-flood))
+  (define plan-zvz-ling-flood
+    (plan-worker-and-expand! (make-macro-engine-state) ldg-zvz-ling-flood inp-zvz-ling-flood #f
+                             #:goals goals-zvz-5185883))
+  (check-true (<= (worker-expand-plan-zerg-worker-frac plan-zvz-ling-flood) 0.0)
+              (format "w54-l3-1c: Active 12-Pool Ling flood at Natural still cuts zerg-worker-frac to 0.0 (got ~a)"
+                      (worker-expand-plan-zerg-worker-frac plan-zvz-ling-flood)))
+
+  ;; (2) W54-P0-4 Half A (`#5186466`): 3-4 base Bio+Tank+Viking TvT Terran starting at 4 Barracks
+  ;;     (even when rax-share < 0.35 and opponent built 1 BC) scales to ~2 * active_sat_min_bases (6 on 3b, 8 on 4b),
+  ;;     while still capping cleanly at <= 10-12!
+  (define w54-tvt-biotank-mix
+    (hasheq 'marine 0.15 'marauder 0.13 'siege-tank 0.35 'viking-fighter 0.27 'medivac 0.10))
+  (define owm-tvt-5186466
+    (mk-owm-summary #:frame 16128 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 86 #:believed-army-val 6450
+                    #:known-units (hasheq 'marine 36 'marauder 10 'siege-tank 10 'viking-fighter 12 'battlecruiser 1)
+                    #:known-bldgs (hasheq 'orbital-command 4 'barracks 8 'factory 2 'starport 2)))
+  ;; (2a) 4-base saturated TvT Bio+Tank at 12:00 with 4 Barracks & 380M scales 4 -> 8 Barracks!
+  (define sim-w54-tvt-4b
+    (make-hasheq '((orbital-command . 3) (planetary-fortress . 1) (supply-depot . 18)
+                   (refinery . 6) (barracks . 4) (barracks-reactor . 2) (barracks-techlab . 2)
+                   (factory . 3) (factory-techlab . 3) (starport . 2) (starport-reactor . 1) (starport-techlab . 1)
+                   (engineering-bay . 2) (armory . 2))))
+  (for ([step-i (in-range 8)])
+    (define inp-tvt-4b
+      (mk-step-input #:frame (+ 16128 (* step-i 44)) #:race 'Terran #:enemy-race 'Terran
+                     #:minerals 380 #:gas 260 #:supply-used 132 #:supply-cap 186
+                     #:mineral-harvesters 52 #:gas-harvesters 14
+                     #:ready-bldgs (for/hasheq ([(k v) (in-hash sim-w54-tvt-4b)]) (values k v))
+                     #:open-slots (hasheq 'worker 52 'townhall-any 4 'barracks 0 'barracks-reactor 0 'barracks-techlab 0)
+                     #:units (hasheq 'scv 66 'marine 14 'marauder 10 'siege-tank 8 'viking-fighter 10 'medivac 4)
+                     #:researched-upgrades '(stimpack combat-shield)
+                     #:owm owm-tvt-5186466))
+    (define ldg-tvt-4b (make-resource-ledger inp-tvt-4b))
+    (run-infra-scaler! ldg-tvt-4b inp-tvt-4b #f
+                       (worker-expand-plan 'macro-expand 66 4 40.0 66.0 1.0 #t 0.0 #f)
+                       w54-tvt-biotank-mix)
+    (for ([r (in-list (ledger-committed-requests ldg-tvt-4b))] #:when (eq? (ledger-request-id r) 'barracks))
+      (hash-set! sim-w54-tvt-4b 'barracks (+ (hash-ref sim-w54-tvt-4b 'barracks 0) (ledger-request-count r)))))
+  (check-true (and (>= (hash-ref sim-w54-tvt-4b 'barracks 0) 8)
+                   (<= (hash-ref sim-w54-tvt-4b 'barracks 0) 10))
+              (format "w54-l3-2a: 4-base Bio+Tank TvT at 12:00 scales 4 -> 8..10 Barracks (2*active_sat_min_bases, got ~a)"
+                      (hash-ref sim-w54-tvt-4b 'barracks 0)))
+
+  ;; (2b) 3-base saturated TvT Bio+Tank at 10:00 with 4 Barracks & 380M scales 4 -> 6 Barracks!
+  (define sim-w54-tvt-3b
+    (make-hasheq '((orbital-command . 3) (supply-depot . 14)
+                   (refinery . 6) (barracks . 4) (barracks-reactor . 2) (barracks-techlab . 2)
+                   (factory . 3) (factory-techlab . 3) (starport . 2) (starport-reactor . 1) (starport-techlab . 1)
+                   (engineering-bay . 2) (armory . 1))))
+  (for ([step-i (in-range 6)])
+    (define inp-tvt-3b
+      (mk-step-input #:frame (+ 13440 (* step-i 44)) #:race 'Terran #:enemy-race 'Terran
+                     #:minerals 380 #:gas 240 #:supply-used 112 #:supply-cap 154
+                     #:mineral-harvesters 42 #:gas-harvesters 14
+                     #:ready-bldgs (for/hasheq ([(k v) (in-hash sim-w54-tvt-3b)]) (values k v))
+                     #:open-slots (hasheq 'worker 42 'townhall-any 3 'barracks 0 'barracks-reactor 0 'barracks-techlab 0)
+                     #:units (hasheq 'scv 56 'marine 14 'marauder 8 'siege-tank 6 'viking-fighter 8 'medivac 3)
+                     #:researched-upgrades '(stimpack combat-shield)
+                     #:owm owm-tvt-5186466))
+    (define ldg-tvt-3b (make-resource-ledger inp-tvt-3b))
+    (run-infra-scaler! ldg-tvt-3b inp-tvt-3b #f
+                       (worker-expand-plan 'macro-expand 62 3 34.0 56.0 1.0 #t 0.0 #f)
+                       w54-tvt-biotank-mix)
+    (for ([r (in-list (ledger-committed-requests ldg-tvt-3b))] #:when (eq? (ledger-request-id r) 'barracks))
+      (hash-set! sim-w54-tvt-3b 'barracks (+ (hash-ref sim-w54-tvt-3b 'barracks 0) (ledger-request-count r)))))
+  (check-true (and (>= (hash-ref sim-w54-tvt-3b 'barracks 0) 6)
+                   (<= (hash-ref sim-w54-tvt-3b 'barracks 0) 8))
+              (format "w54-l3-2b: 3-base Bio+Tank TvT at 10:00 scales 4 -> 6..8 Barracks (2*active_sat_min_bases, got ~a)"
+                      (hash-ref sim-w54-tvt-3b 'barracks 0)))
+
+  ;; (2c) Upper cap preserved: 5-base Bio+Tank TvT at 12 Barracks with 1,600M adds 0 Barracks (<= 12)!
+  (define inp-tvt-5b-cap12
+    (mk-step-input #:frame 22000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 1600 #:gas 400 #:supply-used 150 #:supply-cap 200
+                   #:mineral-harvesters 60 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 2 'supply-depot 18
+                                         'refinery 8 'barracks 12 'barracks-reactor 6 'barracks-techlab 6
+                                         'factory 3 'factory-techlab 3 'starport 2 'starport-reactor 1 'starport-techlab 1
+                                         'engineering-bay 2 'armory 2)
+                   #:open-slots (hasheq 'worker 60 'townhall-any 5 'barracks 0 'barracks-reactor 0 'barracks-techlab 0)
+                   #:units (hasheq 'scv 66 'marine 24 'marauder 12 'siege-tank 8 'viking-fighter 10 'medivac 4)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:owm owm-tvt-5186466))
+  (define ldg-tvt-5b-cap12 (make-resource-ledger inp-tvt-5b-cap12))
+  (run-infra-scaler! ldg-tvt-5b-cap12 inp-tvt-5b-cap12 #f
+                     (worker-expand-plan 'macro-expand 66 5 42.0 80.0 1.0 #t 0.0 #f)
+                     w54-tvt-biotank-mix)
+  (check-false (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks))
+                      (ledger-committed-requests ldg-tvt-5b-cap12))
+               "w54-l3-2c: 5-base Bio+Tank TvT at 12 Barracks still stops at <= 12 even at 1,600M")
+
+  ;; (3) W54-P0-4 Half B (`#5186450`): Protoss at 4:20 (5824f) with 1 ready + 1 constructing Nexus
+  ;;     and 29 Probes (26 harvesting + 3 scouting/building/transferring) schedules Forge #1 at T1-core!
+  (define fp-p-4m20-late-nat
+    (build-frame-perception
+     5824
+     (list (mk-fp-unit 5461 'stalker 44.0 34.0) (mk-fp-unit 5462 'stalker 45.0 34.0)
+           (mk-fp-unit 5463 'stalker 46.0 34.0) (mk-fp-unit 5464 'adept 47.0 34.0))
+     (list (mk-fp-unit 5471 'nexus 32.0 32.0)
+           (mk-fp-unit 5472 'nexus 52.0 32.0 #:build-progress 0.72) ; constructing Natural Nexus!
+           (mk-fp-unit 5473 'gateway 38.0 36.0)
+           (mk-fp-unit 5474 'robotics-facility 38.0 40.0)
+           (mk-fp-unit 5475 'twilight-council 38.0 44.0 #:build-progress 0.40))
+     (list (mk-fp-unit 5495 'marine 144.0 132.0) (mk-fp-unit 5496 'marauder 145.0 132.0))
+     '()
+     #:race 'Protoss #:minerals 220 #:vespene 110 #:supply-used 40 #:supply-cap 54))
+  (define inp-p-4m20-29w
+    (mk-step-input #:frame 5824 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 220 #:gas 110 #:supply-used 40 #:supply-cap 54
+                   #:mineral-harvesters 23 #:gas-harvesters 3 ; 26 harvesting, 29 total live Probes!
+                   #:ready-bldgs (hasheq 'nexus 1 'pylon 4 'assimilator 2 'warp-gate 2
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:total-bldgs (hasheq 'nexus 2 'pylon 4 'assimilator 2 'warp-gate 2
+                                         'cybernetics-core 1 'robotics-facility 1 'twilight-council 1)
+                   #:open-slots (hasheq 'worker 23 'townhall-any 1 'warp-gate 2 'robotics-facility 1)
+                   #:units (hasheq 'probe 29 'stalker 3 'adept 1)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:perception fp-p-4m20-late-nat))
+  (define ldg-p-4m20-29w (make-resource-ledger inp-p-4m20-29w))
+  (run-infra-scaler! ldg-p-4m20-29w inp-p-4m20-29w #f
+                     (worker-expand-plan 'macro-expand 38 2 4.5 8.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.45 'zealot 0.25 'immortal 0.30))
+  (check-true (ormap (lambda (r) (and (eq? (ledger-request-id r) 'forge)
+                                      (eq? (ledger-request-tier r) 'T1-core)))
+                     (ledger-committed-requests ldg-p-4m20-29w))
+              "w54-l3-3a: Protoss at 4:20 with 1 ready + 1 constructing Nexus & 29 Probes schedules Forge at T1-core")
+
+  ;; (3b) Even with only 100M in hand (below 150M Forge cost), Stage 2d-i reserves Forge #1 at T1-core!
+  (define inp-p-4m20-29w-100m (struct-copy macro-step-input inp-p-4m20-29w [minerals 100]))
+  (define ldg-p-4m20-29w-100m (make-resource-ledger inp-p-4m20-29w-100m))
+  (run-infra-scaler! ldg-p-4m20-29w-100m inp-p-4m20-29w-100m #f
+                     (worker-expand-plan 'macro-expand 38 2 4.5 8.0 1.0 #t 0.0 #f)
+                     (hasheq 'stalker 0.45 'zealot 0.25 'immortal 0.30))
+  (check-true (ormap (lambda (rv) (and (eq? (ledger-request-id (ledger-reservation-req rv)) 'forge)
+                                       (eq? (ledger-request-tier (ledger-reservation-req rv)) 'T1-core)))
+                     (resource-ledger-reservations ldg-p-4m20-29w-100m))
+              "w54-l3-3b: Protoss at 4:20 with 1 ready + 1 constructing Nexus, 29 Probes, & 100M reserves Forge at T1-core"))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

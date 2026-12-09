@@ -64,7 +64,7 @@
 (define INFRA-DUAL-BAY-MIN-WORKERS   46)    ; pro-data: >= 46 workers on >= 3 bases unlocks 2nd P/T upgrade bay
 (define INFRA-DUAL-BAY-MATURE-W      50)    ; pro-data: >= 50 workers unlocks Zerg 2nd bay & unsafe-army dual bay
 (define INFRA-FIRST-BAY-CADENCE-FRAME  5712) ; pro-data: 4:15 (5712f @ 22.4fps) universal 1st upgrade bay cadence start
-(define INFRA-FIRST-BAY-MIN-WORKERS    30)   ; pro-data: >= 30 workers on >= 2 bases (ready or constructing) funds 4:15 1st upgrade bay
+(define INFRA-FIRST-BAY-MIN-WORKERS    28)   ; pro-data: >= 28 workers on >= 2 bases (ready or constructing) funds 4:15 1st upgrade bay
 (define INFRA-SECOND-BAY-CADENCE-SEC   360.0) ; pro-data: 6:00 (360.0s) 2nd parallel upgrade bay cadence on >= 3 bases
 (define INFRA-SECOND-BAY-MIN-WORKERS   50)   ; pro-data: >= 50 workers on >= 3 bases sustains 2nd EBay / Evo Chamber
 (define INFRA-SECOND-FORGE-MIN-WORKERS 38)   ; pro-data: >= 38 Probes on >= 3 bases sustains double-Forge +1/+1 cadence
@@ -77,6 +77,7 @@
 (define INFRA-PRIM-PROD-BW-CAP       (quotient (* 7 SC2-MAX-SUPPLY) 100)) ; physics: 14 primary Rax/Gate remaxes 140 combat supply within 200-cap bandwidth
 (define INFRA-MAXOUT-AMORT-HAVE-FLOOR (quotient SC2-MAX-SUPPLY 20))       ; physics: >= 10 active Rax/Gate at >= 192/200 supply needs zero bank-amort inflation
 (define INFRA-TERRAN-RAX-PER-SAT-BASE 2.4)                                ; physics: ~14.5 M/s saturated mineral base / ~6.0 M/s Reactor+TechLab Rax burn
+(define INFRA-TERRAN-RAX-FLOOR-PER-SAT-BASE 2.0)                          ; physics: >= 2.0 Barracks per active saturated mineral base prevents 4-Rax starvation
 (define INFRA-TERRAN-RAX-BW-CAP       (quotient (* 6 SC2-MAX-SUPPLY) 100)) ; physics: 12 Terran Barracks (~18 Bio slots) remaxes full 140-sup Bio within 200-cap
 (define INFRA-TERRAN-RAX-MAXOUT-SUP   (- SC2-MAX-SUPPLY 12))              ; physics: >= 188/200 supply (<= 12 free supply) forbids adding new Barracks
 (define INFRA-TERRAN-RAX-IDLE-SLOTS   3)                                  ; physics: >= 3 idle open Barracks slots proves existing Bio capacity is unsaturated
@@ -167,7 +168,8 @@
   (when (frame-perception? fp)
     (define fp-seen (make-hasheq))
     (define fp-unpow-or-inprog (make-hasheq))
-    (for ([bl (in-list (list (frame-perception-ally-tech-bldgs fp)
+    (for ([bl (in-list (list (frame-perception-ally-ths fp)
+                             (frame-perception-ally-tech-bldgs fp)
                              (frame-perception-ally-prod-bldgs fp)
                              (frame-perception-ally-in-prog-bldgs fp)))]
           #:when (list? bl))
@@ -1281,8 +1283,10 @@
     (or (not (bo-front-result? bo-front))
         (bo-front-result-handoff-active? bo-front)))
 
-  (define workers (+ (macro-step-input-mineral-harvesters input)
-                     (macro-step-input-gas-harvesters input)))
+  (define workers
+    (max (+ (macro-step-input-mineral-harvesters input)
+            (macro-step-input-gas-harvesters input))
+         (count-equivalent-units units (race-worker-sym race))))
   (define r-bases
     (max 1
          (case race
@@ -1688,7 +1692,7 @@
 
   ;; 2d. Universal Midgame Upgrade-Bay Cadence & +2/+2 / +3/+3 Prerequisite Unlocks (P/Z/T):
   ;;     Runs ahead of Stage 3 T2-macro production-facility expansion so T1-core 1st Forge/Evo/EBay
-  ;;     (4:15 on >= 2 ready/constructing bases, >= 30w, even under non-critical defend-rush),
+  ;;     (4:15 on >= 2 ready/constructing bases, >= 28w, even under non-critical defend-rush),
   ;;     +2/+2 tech unlocks (> 40% +1 progress), and 2nd parallel upgrade bays (>= 3 bases,
   ;;     >= 38w Protoss with >= 5 Gates / >= 50w T/Z) are never starved by T2-macro facilities.
   (define enemy-near-14-inf?
@@ -1795,7 +1799,7 @@
            (and (or tvt-sp2-urgent? cap-sp2-urgent?)
                 (tech-prereqs-ready? 'starport rdy units r-upgs)))]
       [else #f]))
-  ;; 2d-i. On-Schedule 1st Upgrade Structure (`4:15` / `>= 5712f`, `t-bases >= 2`, `workers >= 30`, not acutely breached)
+  ;; 2d-i. On-Schedule 1st Upgrade Structure (`4:15` / `>= 5712f`, `t-bases >= 2`, `workers >= 28`, not acutely breached)
   (when (and unbreached-upgrade-cadence-ok?
              (not defer-bay-after-urgent-stage3?)
              (>= frame INFRA-FIRST-BAY-CADENCE-FRAME)
@@ -2127,6 +2131,28 @@
        (define terran-rax-stop-adding?
          (or terran-rax-near-maxout?
              terran-rax-idle-saturated?))
+       ;; W54-P0-4 (`#5186466` 4-Barracks 45m lock fix): non-pure-Mech Terran (`bio-w >= 0.20` or
+       ;; `factories <= 3`, excluding mass/dominant capital-air wars) maintains a continuous
+       ;; active-base Barracks floor `>= floor(2.0 * active_sat_min_bases)` (~6 on 3b, ~8 on 4b),
+       ;; capped cleanly by `terran-rax-income-cap` (<= 12).
+       (define terran-non-pure-mech?
+         (and (eq? race 'Terran)
+              (not enemy-cap-air-dominant-inf?)
+              (not terran-mass-cap-air-war?)
+              (or (>= bio-w 0.20) ; pro-data: >= 20% Bio composition/standing-army share marks non-pure-Mech Terran
+                  (<= (count-equivalent-structures tot 'factory) 3)))) ; pro-data: <= 3 Factories is Bio/Bio-Tank, not pure Mech
+       (define terran-active-base-rax-floor
+         (if (and terran-non-pure-mech?
+                  (>= r-bases 2)
+                  (or (>= workers 28) (>= avail-m 400.0)) ; pro-data: >= 2 bases & >= 28w or 400M sustains active-base Barracks floor
+                  (not maxout-prim-amort-zero?)
+                  (not terran-rax-stop-adding?))
+             (let ([sat-floor (inexact->exact (floor (* INFRA-TERRAN-RAX-FLOOR-PER-SAT-BASE active-sat-min-bases)))])
+               (min terran-rax-income-cap
+                    (if (>= r-bases 3)
+                        sat-floor ; physics: ~2.0 Barracks per active saturated mineral base (~6 on 3b, ~8 on 4b)
+                        (min 3 sat-floor)))) ; pro-data: 2-base Terran holds 3-Rax backbone before 3rd CC
+             0))
        (define protoss-midgame-gw-foundation?
          (and protoss-midgame-below-parity?
               (>= (+ (count-equivalent-structures tot 'robotics-facility)
@@ -2193,9 +2219,12 @@
                                        (min pro-prim-cap bb)))))))])
              0))
        (define prim-backbone-floor
-         (if protoss-midgame-gw-foundation?
-             (max 6 prim-backbone-floor0) ; pro-data: enforce >= 6 Gateways production foundation before 2nd tech branch
-             prim-backbone-floor0))
+         (cond
+           [protoss-midgame-gw-foundation?
+            (max 6 prim-backbone-floor0)] ; pro-data: enforce >= 6 Gateways production foundation before 2nd tech branch
+           [(> terran-active-base-rax-floor 0)
+            (max terran-active-base-rax-floor prim-backbone-floor0)]
+           [else prim-backbone-floor0]))
        (define prim-backbone-deficit?
          (or (and (eq? prim-sym 'gateway) (> proxy-gw-discount 0) (< eff-prim-tot 2))
              (< eff-prim-tot prim-backbone-floor)))
@@ -2380,10 +2409,11 @@
                   [enemy-cap-air-dominant-inf?
                    (max 3 (min 5 (add1 prim-backbone-floor)))] ; pro-data: keep Barracks <= 5 when enemy capital-air value share >= 0.60
                   [(and terran-mech-air-heavy?
+                        (not terran-non-pure-mech?)
                         (or terran-cap-air-active? (< rax-share 0.25))
                         (not surge-bank-flush?)
-                        (not gas-starved-min-surplus?)) ; physics: cap Barracks at <= 3..4 when capital air or Mech/Air dominates
-                   (max 3 (min 4 prim-backbone-floor))] ; pro-data: cap Barracks at <= 3..4 when >= 75% Vespene-fed Fac+Starport or vs capital air
+                        (not gas-starved-min-surplus?)) ; physics: cap Barracks at <= 3..4 only when pure-Mech or mass capital-air dominates
+                   (max 3 (min 4 prim-backbone-floor))] ; pro-data: cap Barracks at <= 3..4 when >= 75% pure-Mech or mass capital air
                   [else
                    (if maxout-prim-have10?
                        have-tot

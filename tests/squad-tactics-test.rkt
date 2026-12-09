@@ -1805,6 +1805,80 @@
      (define-values (fx-sp fy-sp) (squad-focus-xy fp-sp sv-sp))
      (check-true (> fx-sp 98.0) "W53-P1-4: Spread-squad (>24t) `squad-focus-xy` pins frontline armed contact X @(104..107), ignoring rear tumor")
      (check-true (> fy-sp 95.0) "W53-P1-4: Spread-squad (>24t) `squad-focus-xy` pins frontline armed contact Y @(100)"))
+
+   ;; -------------------------------------------------------------------------
+   ;; 30. Wave 54 Lane 4 (W54-P0-2A, W54-P1-5A, W54-P1-5B):
+   ;;     Outnumbered home-defense Zero-Fire Hard-Disengage, Late TvT Bio-Tank
+   ;;     Closeout Tether, & Terran Rally/Counter-Attack Cohesion Pacing
+   ;; -------------------------------------------------------------------------
+   (test-case "W54-P0-2A & W54-P1-5A/5B: Outnumbered home-defense emits pure zero-fire batch-move, >=22m TvT tethers Bio to Tanks, & Terran rally paces <=9.5t"
+     ;; Part A (W54-P0-2A): Outnumbered 'home-defense in 'retreat (defend-outnumbered-retreat latched) emits pure zero-fire batch-move both on-screen & off-screen!
+     (define reg-w54 (make-squad-registry))
+     (define stks-54 (for/list ([i (in-range 6)]) (mk-unit (+ 28001 i) 'stalker 54.0 (+ 31.0 (* 0.4 i)) #:cd 0.0)))
+     (define tags-54 (map (lambda (u) (hash-ref u 'id)) stks-54))
+     (for ([t (in-list tags-54)]) (hash-set! (squad-registry-tag-owner reg-w54) t 'home-defense))
+     (define sq-54 (hash-ref (squad-registry-squads reg-w54) 'home-defense))
+     (set-squad-record-state! sq-54 'retreat)
+     (set-squad-record-state-entered-frame! sq-54 11040)
+     (set-squad-record-anchor-x! sq-54 27.0)
+     (set-squad-record-anchor-y! sq-54 32.0)
+     (set-squad-record-verdict! sq-54 (sim-verdict -600.0 0.0 0.45 0.25 0.0 0.0 #f 'retreat 0))
+     (hash-set! (squad-registry-visited-sweep-pads reg-w54) '(defend-outnumbered-retreat . home-defense) #t)
+     (define e-54 (for/list ([i (in-range 14)]) (mk-unit (+ 28901 i) 'stalker 58.0 (+ 30.0 (* 0.35 i)))))
+     (define fp-54 (build-frame-perception 11060 stks-54 (list (mk-bldg 28000 'nexus 32.0 32.0)) e-54 '() #:race 'Protoss))
+     (define sv-54 (squad-view 'home-defense 'retreat tags-54 #f 54.0 32.0 12.0 (squad-record-verdict sq-54)))
+     ;; Off-screen check (even with enemy 26t <=28t of home Nexus!)
+     (define bs-off54
+       (step-squad-micro! reg-w54 (make-squad-ability-state) fp-54 (list sv-54)
+                          (make-default-fairplay-tactical-budget #:frame 11060 #:cam-x 140.0 #:cam-y 140.0
+                                                                 #:camera-fixated? #t #:max-onscreen-batches 3 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-off54)
+                  "W54-P0-2A: Off-screen outnumbered home-defense retreat emits ZERO A-move orders")
+     (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-squad-id b) 'home-defense)
+                                              (eq? (tactical-command-batch-kind b) 'batch-move)))
+                             bs-off54)
+                      "W54-P0-2A: Off-screen outnumbered home-defense retreat emits pure zero-fire batch-move behind Main")
+     ;; On-screen check
+     (define bs-on54
+       (step-squad-micro! reg-w54 (make-squad-ability-state) fp-54 (list sv-54)
+                          (make-default-fairplay-tactical-budget #:frame 11080 #:cam-x 54.0 #:cam-y 32.0
+                                                                 #:camera-fixated? #t #:focused-squad-id 'home-defense
+                                                                 #:max-onscreen-batches 3 #:max-offscreen-batches 1)
+                          (make-order-ledger)))
+     (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-on54)
+                  "W54-P0-2A: On-screen outnumbered home-defense retreat emits ZERO stop-and-shoot attack batches")
+     (define mv-on54 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-on54))
+     (check-not-false mv-on54 "W54-P0-2A: On-screen outnumbered home-defense emits pure batch-move pullback")
+     (check-true (< (tactical-command-batch-target-x mv-on54) 50.0)
+                 "W54-P0-2A: Pullback move routes survivors rearward toward intact Main Nexus")
+
+     ;; Part B (W54-P1-5A): Past 22:00 (f=30200 >= 29568), TvT Bio+Tank 'commit keeps Bio tethered <=10.5t of friendly Tanks even vs enemy Sieged Tanks!
+     (define tks-tvt54 (for/list ([i (in-range 4)]) (mk-unit (+ 28101 i) 'siege-tank-sieged 96.0 (+ 99.0 (* 0.6 i)))))
+     (define bio-tvt54 (for/list ([i (in-range 10)]) (mk-unit (+ 28111 i) 'marine 110.0 (+ 98.5 (* 0.4 i))))) ; 14t ahead of Tanks!
+     (define tvt-all54 (append tks-tvt54 bio-tvt54))
+     (define e-tvt-sg54 (for/list ([i (in-range 3)]) (mk-unit (+ 28951 i) 'siege-tank-sieged 112.0 (+ 99.0 (* 0.6 i))))) ; 16t <= 18t from friendly Tanks!
+     (define fp-tvt54 (build-frame-perception 30200 tvt-all54 (list (mk-bldg 28100 'orbital-command 32.0 32.0)) e-tvt-sg54 '() #:race 'Terran))
+     (define pace-tvt54
+       (compute-convoy-anchor-paced-target fp-tvt54 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) tvt-all54)
+                                           118.0 100.0 32.0 32.0))
+     (check-not-false pace-tvt54 "W54-P1-5A: >=22:00 TvT closeout push keeps Bio-Tank tether active even with enemy Sieged Tanks <=18t")
+     (check-true (<= (abs (- (vector-ref pace-tvt54 0) 96.0)) 10.5)
+                 "W54-P1-5A: Bio stays tethered <=10.5t inside friendly Tank umbrella @(96, 100)")
+
+     ;; Part C (W54-P1-5B): Strung-out Terran rally/counter-attack with 0 visible enemies at 22t from target paces <=9.5t of cohort median!
+     (define rally-tks (for/list ([i (in-range 2)]) (mk-unit (+ 28201 i) 'siege-tank 72.0 (+ 79.5 (* 0.6 i)))))
+     (define rally-mrd (for/list ([i (in-range 5)]) (mk-unit (+ 28211 i) 'marauder 73.0 (+ 79.0 (* 0.4 i)))))
+     (define rally-mar (for/list ([i (in-range 5)]) (mk-unit (+ 28231 i) 'marine 88.0 (+ 79.0 (* 0.4 i))))) ; 15t ahead of median @(73, 80)!
+     (define rally-all (append rally-tks rally-mrd rally-mar))
+     (define fp-rally54 (build-frame-perception 16000 rally-all (list (mk-bldg 28200 'orbital-command 32.0 32.0)) '() '() #:race 'Terran))
+     (define pace-rally54
+       (compute-convoy-anchor-paced-target fp-rally54 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) rally-all)
+                                           110.0 80.0 32.0 32.0)) ; 22t from lead Marines (in 16..28t target band!)
+     (check-not-false pace-rally54 "W54-P1-5B: Strung-out Terran rally/counter-attack at 22t from fog target activates cohesion pacing")
+     (check-true (vector-ref pace-rally54 4) "W54-P1-5B: Overextended lead Marines mark overextended?=#t")
+     (check-true (<= (abs (- (vector-ref pace-rally54 0) 73.0)) 9.5)
+                 "W54-P1-5B: Paced rally target holds <=9.5t of cohort median @(73, 80)"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

@@ -2399,6 +2399,248 @@
     (define main-pfsb (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pfsb))
     (check-equal? (squad-view-state main-pfsb) 'commit
                   "W53-P0-3 positive control: Ravager+BroodLord siege-breaker army commits cleanly against SCV-repaired PF"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 25. Wave 54 Lane 4 (W54-P0-2A/2B, W54-P1-5A/5B):
+  ;;     Outnumbered defend-rush/home-defense Retreat (<0.68x & 25%/<0.60x 6s),
+  ;;     Upgrade-Deficit Commit Margin (+0.30x at -4 vs Terran Mech/Bio-Tank),
+  ;;     >=22:00 Ahead-Army TvT Closeout Push (#5186466), & Rally/Counter Cohesion
+  ;; ---------------------------------------------------------------------------
+  (test-case "W54-P0-2A (#5185655/#5186745/#5186451): Outnumbered (<0.68x or 25%/<0.60x 6s) defend-rush/home-defense retreats behind intact inner base until >=0.78x (core Main TH last-stand still fights)"
+    ;; 1a. Outnumbered (<0.68x local parity) home-defense at Natural @(54, 32) immediately transitions to 'retreat behind intact Main @(32, 32)!
+    (define reg-on (make-squad-registry))
+    (define p-ths-on (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define probes-44 (mk-many 'probe 44 34.0 34.0 2.5))
+    ;; 6 Stalkers + 1 Immortal = 1400v (16 sup) vs 14 Stalkers + 3 Immortals = 3500v (40 sup) -> 0.40x < 0.68x!
+    (define hd-outnum (append (mk-many 'stalker 6 54.0 32.0 1.5)
+                              (mk-many 'immortal 1 53.5 32.5 1.0)))
+    (for ([u (in-list hd-outnum)]) (hash-set! (squad-registry-tag-owner reg-on) (hash-ref u 'id) 'home-defense))
+    (define hsq-on (hash-ref (squad-registry-squads reg-on) 'home-defense))
+    (set-squad-record-state! hsq-on 'commit)
+    (set-squad-record-state-entered-frame! hsq-on 11000)
+    (define e-nat-push (append (mk-many 'stalker 14 58.0 32.0 2.0)
+                               (mk-many 'immortal 3 59.0 32.5 1.5)))
+    (define intent-on
+      (make-default-macro-tactical-intent
+       #:posture 'defend-rush #:harass-enabled? #f
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define-values (svs-on1 _ndon1 _hbon1)
+      (step-squad-registry! reg-on
+                            (build-frame-perception 11040 (append probes-44 hd-outnum) p-ths-on e-nat-push '()
+                                                    #:supply-used 60 #:supply-cap 90 #:race 'Protoss)
+                            #f intent-on))
+    (define hd-on1 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-on1))
+    (check-not-false hd-on1)
+    (check-equal? (squad-view-state hd-on1) 'retreat
+                  "W54-P0-2A: Outnumbered (<0.68x) home-defense at Natural must immediately transition to 'retreat")
+    (check-true (< (squad-record-anchor-x hsq-on) 32.0)
+                "W54-P0-2A: Retreat anchor targets rear pocket behind intact inner Main Nexus (x < 32.0)")
+    ;; Reinforcements restore >=0.78x parity (add 10 Stalkers + 4 Immortals -> 4550v / 3500v = 1.30x >= 0.78x) -> commits!
+    (define reinf-restore (append (mk-many 'stalker 10 30.0 32.0 1.8)
+                                  (mk-many 'immortal 4 30.5 32.5 1.5)))
+    (define-values (svs-on2 _ndon2 _hbon2)
+      (step-squad-registry! reg-on
+                            (build-frame-perception 11200 (append probes-44 hd-outnum reinf-restore) p-ths-on e-nat-push '()
+                                                    #:supply-used 96 #:supply-cap 120 #:race 'Protoss)
+                            #f intent-on))
+    (define hd-on2 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-on2))
+    (check-not-false hd-on2)
+    (check-equal? (squad-view-state hd-on2) 'commit
+                  "W54-P0-2A: Once pooled reinforcements restore >=0.78x parity, home-defense cleanly re-commits")
+
+    ;; 1b. Tightened 6s early-wipe disengage: losing 27% (>=25%!) in 6s at 0.55x (<0.60x!) exchange triggers 'retreat!
+    (define reg-25 (make-squad-registry))
+    (define t-ths-25 (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 78.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define scvs-46 (mk-many 'scv 46 34.0 34.0 2.5))
+    ;; 16 Marines (800v) + 10 Marauders (1250v) = 2050v vs 10 Stalkers (1750v) -> starts favorable (1.17x) and commits!
+    (define hd-m16 (mk-many 'marine 16 75.0 32.0 1.8))
+    (define hd-r10 (mk-many 'marauder 10 75.5 33.0 1.8))
+    (for ([u (in-list (append hd-m16 hd-r10))])
+      (hash-set! (squad-registry-tag-owner reg-25) (hash-ref u 'id) 'home-defense))
+    (define hsq-25 (hash-ref (squad-registry-squads reg-25) 'home-defense))
+    (set-squad-record-state! hsq-25 'commit)
+    (set-squad-record-state-entered-frame! hsq-25 13000)
+    (define e-stk10 (mk-many 'stalker 10 80.0 32.0 1.8))
+    (define intent-25
+      (make-default-macro-tactical-intent
+       #:posture 'defend-rush #:harass-enabled? #f
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (78.0 . 32.0))))
+    (step-squad-registry! reg-25
+                          (build-frame-perception 13000 (append scvs-46 hd-m16 hd-r10) t-ths-25 e-stk10 '()
+                                                  #:supply-used 82 #:supply-cap 110 #:race 'Terran)
+                          #f intent-25)
+    ;; Lose 6 Marines + 2 Marauders = 550 / 2050 = 26.8% (>=25%, <30%!) while killing 1 Stalker (175 / 550 = 0.32x < 0.60x)!
+    (define-values (svs-25 _nd25 _hb25)
+      (step-squad-registry! reg-25
+                            (build-frame-perception 13090 (append scvs-46 (drop hd-m16 6) (drop hd-r10 2))
+                                                    t-ths-25 (drop e-stk10 1) '()
+                                                    #:supply-used 72 #:supply-cap 110 #:race 'Terran)
+                            #f intent-25))
+    (define hd-25 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-25))
+    (check-equal? (squad-view-state hd-25) 'retreat
+                  "W54-P0-2A: Losing 26.8% (>=25%) in 6s at <0.60x exchange triggers 'retreat at outer 3rd")
+
+    ;; 1c. Core Main TH last-stand guard: enemy at 7.5t <=10t of Main Nexus STILL fights ('commit) even at 0.40x!
+    (define reg-ls54 (make-squad-registry))
+    (define p-th-main (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define ls-def (mk-many 'stalker 5 34.0 32.0 1.2))
+    (for ([u (in-list ls-def)]) (hash-set! (squad-registry-tag-owner reg-ls54) (hash-ref u 'id) 'home-defense))
+    (define e-main-75 (append (mk-many 'stalker 12 39.5 32.0 1.5) (mk-many 'immortal 2 40.0 32.5 1.0)))
+    (define-values (svs-ls54 _ndls _hbls)
+      (step-squad-registry! reg-ls54
+                            (build-frame-perception 11500 (append probes-44 ls-def) p-th-main e-main-75 '()
+                                                    #:supply-used 54 #:supply-cap 90 #:race 'Protoss)
+                            #f (make-default-macro-tactical-intent
+                                #:posture 'defend-rush #:harass-enabled? #f
+                                #:primary-objective-xy '(150.0 . 150.0)
+                                #:defend-bases-xy '((32.0 . 32.0)))))
+    (define hd-ls54 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-ls54))
+    (check-equal? (squad-view-state hd-ls54) 'commit
+                  "W54-P0-2A negative guard: Core Main TH breached <=10t MUST stay in 'commit last-stand"))
+
+  (test-case "W54-P0-2B (#5186745): -4 upgrade deficit vs Terran Mech/Bio-Tank adds +0.30x commit parity margin (holds 1.25x, commits at parity or >=1.55x)"
+    (define reg-up (make-squad-registry))
+    (define p-ths-up (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 78.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+    (define probes-58 (mk-many 'probe 58 34.0 34.0 2.5))
+    ;; Protoss army ~3700v (1.28x of Terran 2900v Marine+Thor+Tank) at 0/0 upgrades vs Terran 2/2 (-4 deficit -> requires >=1.35x!)
+    (define p-army-128
+      (append (mk-many 'stalker 8 112.0 100.0 1.8)      ; 1400v
+              (mk-many 'immortal 4 111.5 100.0 1.5)     ; 1400v
+              (mk-many 'colossus 2 111.0 100.0 1.2)))   ; 1000v -> total 3800v (44 sup)
+    (for ([u (in-list p-army-128)]) (hash-set! (squad-registry-tag-owner reg-up) (hash-ref u 'id) 'main-army))
+    (define msq-up (hash-ref (squad-registry-squads reg-up) 'main-army))
+    (set-squad-record-state! msq-up 'commit)
+    (set-squad-record-state-entered-frame! msq-up 14500)
+    (define (with-terran-22 u) (hash-set (hash-set u 'attack-upgrade-level 2) 'armor-upgrade-level 2))
+    (define t-mech-22
+      (map with-terran-22
+           (append (mk-many 'marine 24 126.0 100.0 2.0)        ; 1200v
+                   (mk-many 'siege-tank 2 127.0 100.0 1.2)     ; 550v
+                   (mk-many 'thor 2 127.5 100.5 1.5))))        ; 1000v -> total 2750v (wait: 3800/2950 = 1.29x with 28 Marines)
+    (define t-mech-22-full
+      (append t-mech-22 (map with-terran-22 (mk-many 'marine 4 126.5 100.5 1.2)))) ; total 2950v -> 3800/2950 = 1.29x (<1.35x at -4!)
+    (define e-cc-up (list (mk-bldg 'orbital-command 132.0 100.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-up
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+       #:primary-objective-xy '(132.0 . 100.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (78.0 . 32.0))))
+    (define fp-up-lag
+      (build-frame-perception 14560 (append probes-58 p-army-128) p-ths-up t-mech-22-full e-cc-up
+                              #:minerals 600 #:vespene 300 #:supply-used 108 #:supply-cap 150 #:race 'Protoss))
+    (define-values (svs-uplag _ndul _hbul)
+      (step-squad-registry! reg-up fp-up-lag #f intent-up #:ally-upgrades '()))
+    (define main-uplag (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-uplag))
+    (check-not-false main-uplag)
+    (check-true (and (memq (squad-view-state main-uplag) '(stage retreat)) #t)
+                "W54-P0-2B (#5186745): 1.29x Protoss army at -4 upgrade deficit holds 'stage instead of suiciding into 2/2 Marine+Thor+Tank")
+
+    ;; Positive control: Same 1.29x Protoss army WITH 2/2 upgrades (deficit = 0) commits cleanly!
+    (define reg-upeq (make-squad-registry))
+    (for ([u (in-list p-army-128)]) (hash-set! (squad-registry-tag-owner reg-upeq) (hash-ref u 'id) 'main-army))
+    (define msq-upeq (hash-ref (squad-registry-squads reg-upeq) 'main-army))
+    (set-squad-record-state! msq-upeq 'commit)
+    (set-squad-record-state-entered-frame! msq-upeq 14500)
+    (define-values (svs-upeq _ndue _hbue)
+      (step-squad-registry! reg-upeq fp-up-lag #f intent-up
+                            #:ally-upgrades '(protoss-ground-weapons-1 protoss-ground-weapons-2
+                                              protoss-ground-armor-1 protoss-ground-armor-2)))
+    (define main-upeq (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-upeq))
+    (check-equal? (squad-view-state main-upeq) 'commit
+                  "W54-P0-2B positive control: Once upgrades catch up (deficit 0), 1.29x Protoss army commits cleanly"))
+
+  (test-case "W54-P1-5A (#5186466): >=22:00 (29568f) TvT ahead army (>=1.35x & >=60 sup) breaks passive standoff into active closeout push with Bio-Tank tether"
+    (define reg-co (make-squad-registry))
+    (define t-ths-co (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 78.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define scvs-55 (mk-many 'scv 55 34.0 34.0 2.5))
+    ;; Decisive 2.2x TvT lead (~4900v, 72 sup): 8 Siege Tanks + 16 Marauders + 16 Marines (cohesive <=9.5t)
+    (define xc-army
+      (append (mk-many 'siege-tank-sieged 4 98.0 100.0 1.5)
+              (mk-many 'siege-tank 4 99.0 100.0 1.5)
+              (mk-many 'marauder 16 101.0 100.0 2.0)
+              (mk-many 'marine 16 102.0 100.0 2.0)))
+    (for ([u (in-list xc-army)]) (hash-set! (squad-registry-tag-owner reg-co) (hash-ref u 'id) 'main-army))
+    (define msq-co (hash-ref (squad-registry-squads reg-co) 'main-army))
+    (set-squad-record-state! msq-co 'stage)
+    (set-squad-record-state-entered-frame! msq-co 30000)
+    ;; Smaller enemy TvT army (~2150v): 5 Sieged Tanks + 12 Marines + 2 Marauders defending enemy CC @(124, 100)
+    (define opp-tvt
+      (append (mk-many 'siege-tank-sieged 5 117.0 100.0 1.8)
+              (mk-many 'marine 12 115.5 100.0 1.8)
+              (mk-many 'marauder 2 116.0 100.5 1.2)))
+    (define opp-bldgs (list (mk-bldg 'orbital-command 124.0 100.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'barracks 122.0 104.0 #:hp 1000.0 #:sh 0.0)))
+    (define owm-tvt (mk-owm-summary 30200 'Terran 34.0 2150.0 (hasheq 'orbital-command 3 'barracks 6 'factory 2) 3))
+    (define intent-co
+      (make-default-macro-tactical-intent
+       #:posture 'anti-turtle #:harass-enabled? #f
+       #:primary-objective-xy '(148.0 . 148.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (78.0 . 32.0))))
+    ;; Past 22:00 (f=30200 >= 29568): breaks passive 'stage / tvt-tank-line-stage-hold? into 'commit!
+    (define-values (svs-co _ndco _hbco)
+      (step-squad-registry! reg-co
+                            (build-frame-perception 30200 (append scvs-55 xc-army) t-ths-co opp-tvt opp-bldgs
+                                                    #:minerals 900 #:vespene 450 #:supply-used 130 #:supply-cap 170 #:race 'Terran)
+                            owm-tvt intent-co))
+    (define main-co (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-co))
+    (check-not-false main-co)
+    (check-equal? (squad-view-state main-co) 'commit
+                  "W54-P1-5A (#5186466): >=22:00 ahead TvT army (>=1.35x, >=60 sup) breaks passive standoff into 'commit closeout push")
+    (check-true (<= (abs (- (squad-record-objective-x msq-co) 98.5)) 10.5)
+                "W54-P1-5A: Bio-Tank closeout push keeps commit objective tethered <=10.5t inside friendly Tank cover"))
+
+  (test-case "W54-P1-5B: Strung-out Terran rally/counter-attack (>9.5t p80 at 16..28t from target in fog) holds 'stage to group before contact"
+    (define reg-rc (make-squad-registry))
+    (define t-ths-rc (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define scvs-44 (mk-many 'scv 44 34.0 34.0 2.5))
+    ;; Counter-attacking Terran Bio+Tank army approaching fog target @(112, 80):
+    ;; Tanks @(72, 80) + Marauders @(74, 80) + fast Marines stretched 16t ahead @(90, 80) -> vg-target-dist = 22t (in 16..28t!), 0 visible enemies!
+    (define t-rally-spread
+      (append (mk-many 'siege-tank 3 72.0 80.0 1.2)
+              (mk-many 'marauder 6 74.0 80.0 1.5)
+              (mk-many 'marine 8 90.0 80.0 1.5)))
+    (for ([u (in-list t-rally-spread)]) (hash-set! (squad-registry-tag-owner reg-rc) (hash-ref u 'id) 'main-army))
+    (define msq-rc (hash-ref (squad-registry-squads reg-rc) 'main-army))
+    (set-squad-record-state! msq-rc 'commit)
+    (set-squad-record-state-entered-frame! msq-rc 16000)
+    (define intent-rc
+      (make-default-macro-tactical-intent
+       #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+       #:primary-objective-xy '(112.0 . 80.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define-values (svs-rc1 _ndrc1 _hbrc1)
+      (step-squad-registry! reg-rc
+                            (build-frame-perception 16060 (append scvs-44 t-rally-spread) t-ths-rc '() '()
+                                                    #:supply-used 74 #:supply-cap 110 #:race 'Terran)
+                            #f intent-rc))
+    (define main-rc1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-rc1))
+    (check-not-false main-rc1)
+    (check-equal? (squad-view-state main-rc1) 'stage
+                  "W54-P1-5B: Strung-out Terran counter-attack (>9.5t p80 at 22t from fog target) stages to group before entering enemy fire")
+    ;; Once Tanks & Marauders catch up within <=9.5t of cohort median @(82, 80) -> commits cleanly!
+    (define t-rally-tight
+      (append (mk-many 'siege-tank 3 80.0 80.0 1.2)
+              (mk-many 'marauder 6 82.0 80.0 1.5)
+              (mk-many 'marine 8 84.0 80.0 1.5)))
+    (for ([u (in-list t-rally-tight)]) (hash-set! (squad-registry-tag-owner reg-rc) (hash-ref u 'id) 'main-army))
+    (define-values (svs-rc2 _ndrc2 _hbrc2)
+      (step-squad-registry! reg-rc
+                            (build-frame-perception 16120 (append scvs-44 t-rally-tight) t-ths-rc '() '()
+                                                    #:supply-used 74 #:supply-cap 110 #:race 'Terran)
+                            #f intent-rc))
+    (define main-rc2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-rc2))
+    (check-equal? (squad-view-state main-rc2) 'commit
+                  "W54-P1-5B: Tightened Terran counter-attack (<=9.5t p80) commits cleanly onto target"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

@@ -1148,6 +1148,28 @@
                      (not (and (or committed-now? hit-trigger-met-now?)
                                (not enemy-intel-or-trade-seen-sync?)
                                (fl< post-commit-sec 35.0))))))) ; pro-data: preserve fog-blind fresh-commit arrival window
+     ;; W54-P0-3B: Extend vc macro bailout cleanly to Terran cheeses once elapsed >= 2:45 (3696f)
+     ;; and opening proxy pressure traded/stalled without decisive worker wipe, landing Natural CC
+     ;; promptly while preserving lethal 2:00..2:45 proxy pressure 100% intact.
+     (define vc-t-macro-bailout-followup?
+       (and (eq? our-race 'Terran)
+            (hash? fplan)
+            (not in-followup0?)
+            (or (and (>= frame 3696) ; pro-data: >=2:45 (3696f) vc Terran post-contact/stabilized graduation horizon
+                     (or sig-unit-ever-spawned? committed-now?)
+                     (or (hash-ref cst 'cheese-traded-or-stabilized? #f)
+                         (>= enemy-confirmed-bases 2) ; physics: opponent stabilized >=2 bases while proxy stalled
+                         (and (or vanguard-near-enemy-base-26t? committed-now?)
+                              (fl> visible-enemy-army-val 0.0)))
+                     (not cheese-decisive-wipe?)
+                     (fl< my-army-val (fl* 1.60 (flmax 150.0 enemy-army-val)))) ; pro-data: <1.60x wipe cannot break stabilized defense
+                (and (>= frame 4368) ; pro-data: >=3:15 (4368f) vc Terran unconditional macro graduation unless enemy dying
+                     (not enemy-dying-1base-now?)
+                     (not (and (or committed-now? hit-trigger-met-now?)
+                               (not enemy-intel-or-trade-seen-sync?)
+                               (fl< post-commit-sec 30.0))))))) ; pro-data: preserve brief fog-blind proxy arrival window
+     (define vc-macro-bailout-followup?
+       (or vc-pz-macro-bailout-followup? vc-t-macro-bailout-followup?))
      (define cheese-held-transition?
        (and (hash? fplan)
             (not prism-wave-bank?)
@@ -1448,7 +1470,7 @@
      (define mst-post (and (m2:macro-engine-state? mst-sync) (m2:macro-engine-state-last-posture mst-sync)))
      (define bo-executor-aborted-cheese?
        (and (not in-followup0?)
-            (not vc-pz-macro-bailout-followup?)
+            (not vc-macro-bailout-followup?)
             (bo-schema:bo-playbook? mst-act-pb)
             (or (and (eq? (hash-ref cst 'bo-seeded-spec-id #f) (cheese-build-spec-id cspec))
                      (not (eq? (bo-schema:bo-playbook-id mst-act-pb) (cheese-build-spec-id cspec))))
@@ -1503,7 +1525,7 @@
        [(hash-ref cst 'fallback-triggered? #f) #f]
        [else
         (when (and (not (hash-ref cst 'committed? #f))
-                   (not vc-pz-macro-bailout-followup?)
+                   (not vc-macro-bailout-followup?)
                    hit-trigger-met-now?)
           (hash-set! cst 'committed? #t)
           (hash-set! cst 'commit-frame frame)
@@ -1512,13 +1534,13 @@
           (when (not (eq? (hash-ref cst 'cheese-phase 'build) 'follow-up))
             (hash-set! cst 'cheese-phase 'commit)))
         (when (and (not (eq? (hash-ref cst 'cheese-phase 'build) 'follow-up))
-                   (or cheese-edge-detected? cheese-held-transition? vc-pz-macro-bailout-followup?))
+                   (or cheese-edge-detected? cheese-held-transition? vc-macro-bailout-followup?))
           (hash-set! cst 'cheese-phase 'follow-up)
           (hash-set! cst 'followup-frame frame)
           (when fu-id-sync (hash-set! cst 'followup-build-id fu-id-sync))
           (when cheese-edge-detected?
             (hash-set! cst 'edge-detected? #t))
-          (when (and vc-pz-macro-bailout-followup? (not cheese-edge-detected?))
+          (when (and vc-macro-bailout-followup? (not cheese-edge-detected?))
             (hash-set! cst 'committed? #f))
           ;; Release pulled workers and proxy workers cleanly in 'follow-up so Cannon Rush & proxies
           ;; stop spending minerals on extra proxy cannons and pivot immediately into 2-base army!
@@ -10693,7 +10715,7 @@
                                                #:focus-y by
                                                #:salience (if (= prio 0) 0.98 0.80) ; governor-param: P0/P1 build camera salience
                                                #:urgent-crisis? (= prio 0) ; governor-param: P0 crisis flag
-                                               #:min-dwell-loops (if (= prio 0) 12 32)) ; pro-data: 12f emergency / 32f routine dwell
+                                               #:min-dwell-loops (if (= prio 0) 16 32)) ; pro-data: 16f emergency (>= FP-7 dwell floor) / 32f routine dwell
                           macro-cam-bids))
               (set! macro-intents (append (reverse icmds) macro-intents)))]
            [else
@@ -12428,10 +12450,16 @@
            (for ([pr (in-list uninjected-inj-pairs)]) (emit-inject-pair! pr #f))
            (for ([pr (in-list stacked-inj-pairs)]) (emit-inject-pair! pr #t))
            (define any-uninjected-hatch-ready? (pair? uninjected-inj-pairs))
-           ;; W52-P0-2: Curb 532-Tumor Creep Energy Theft -- pinned Inject Queens MUST keep >=50e and
-           ;; strictly prioritize Inject + 1 stack ahead of SpawnCreepTumor whenever ANY ready Hatchery
-           ;; within 24.0t is uninjected OR has <2 inject stacks (<19 larvae)! Only surplus creep Queens
-           ;; (or Queens with >=75e after all nearby Hatcheries are injected+stacked) drop Creep Tumors!
+           ;; W52-P0-2 / W54-P0-3C: Curb Creep Energy Theft while allowing a >=50e Queen to drop
+           ;; the 1st bootstrap Creep Tumor when active-tumor-count < 2 and all ready Hatcheries
+           ;; already have an active inject timer (and Queen is not mid-18f stacked-inject follow-up).
+           (define all-ready-hatches-injected-w54?
+             (and (pair? ready-zerg-hatches-w52)
+                  (andmap hatch-rec-injected? ready-zerg-hatches-w52)))
+           (define bootstrap-tumor-needed-w54?
+             (and (>= frame 3024) ; pro-data: >=2:15 (3024f) earliest real SC2 Queen 50e bootstrap tumor horizon
+                  (< total-live-map-tumors 2) ; pro-data: <2 live tumors needs 1st bootstrap Creep Tumor
+                  all-ready-hatches-injected-w54?)) ; physics: all ready Hatcheries have active inject timer
            (define (queen-creep-energy-allowed-w52? qtag qx qy q-en)
              (define pinned-q?
                (or (set-member? pinned-qset-w52 qtag)
@@ -12452,6 +12480,10 @@
                       (< (hatch-active-inject-count hid hb) 2)))) ; sc2-constant: <=2 queued inject stacks
              (cond
                [(set-member? claimed-inj-qtags qtag) #f]
+               [(and bootstrap-tumor-needed-w54?
+                     (not (hash-has-key? q-stack-ht qtag))
+                     (>= q-en 50.0)) ; sc2-constant: >=50.0e keeps >=25.0e next-inject reserve after 1st bootstrap tumor
+                #t]
                [pinned-q?
                 (and (not nearby-hatch-needs-stack?)
                      (>= q-en 75.0))] ; sc2-constant: >=75.0e keeps >=50.0e reserve after 25e tumor
@@ -13969,13 +14001,27 @@
        (or (>= frame 4032) ; pro-data: >=4032f (3:00) post-early-rush ground raid evacuation
            (>= (length ready-gnd-ths) 2) ; physics: >=2 bases midgame raid pull
            (>= eff-home-def-sup 4.0))) ; physics: >=4.0 combat supply (not early worker-vs-ground defense)
+     (define adept-shade-window?
+       (and (>= frame 4032) (<= frame 9408))) ; pro-data: 3:00..7:00 (4032..9408f) Adept-Shade mineral-line raid window
+     (define (adept-shade-rec? e)
+       (and (hash? e)
+            (not (eq? (hash-ref e 'is-hallucination #f) #t))
+            (not (eq? (hash-ref e 'hallucination? #f) #t))
+            (or (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'adept-phase-shift)
+                (= (safe-nonneg-int (hash-ref e 'unit-type 0) 0) 801)))) ; sc2-constant: SC2 UnitType 801 = AdeptPhaseShift
+     ;; Scan raw enemy-units once for AdeptPhaseShift (invulnerable 0-HP dummy may be filtered out of enemy-all-grid!)
+     (define enemy-adept-shades
+       (if adept-shade-window?
+           (filter adept-shade-rec? enemy-units)
+           '()))
      (define (raid-air-sym? esym)
        (memq esym '(oracle banshee mutalisk liberator liberator-ag void-ray voidray warp-prism-phasing)))
      (define (raid-gnd-sym? esym)
-       (memq esym '(stalker hellion hellbat adept marine reaper dark-templar
+       (memq esym '(stalker hellion hellbat adept adept-phase-shift marine reaper dark-templar
                     lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))
      (define (raid-unit-val esym)
-       (define cp (sc2-unit-total-cost-pair esym '(100 . 0))) ; sc2-constant: default cost pair
+       (define val-sym (if (eq? esym 'adept-phase-shift) 'adept esym))
+       (define cp (sc2-unit-total-cost-pair val-sym '(100 . 0))) ; sc2-constant: default cost pair
        (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp)))))) ; physics: 1.5x vespene weight
      (define (ally-aa-combat-sym? asym)
        (memq asym '(marine viking-fighter cyclone thor ghost widow-mine battlecruiser
@@ -14006,14 +14052,27 @@
        (define thx (exact->inexact (hash-ref th 'x base-x)))
        (define thy (exact->inexact (hash-ref th 'y base-y)))
        (define prev-st (hash-ref raid-evac-state-ht tid #f))
-       ;; Collect only enemy units within 25.0t of TownHall (covers 12t mineral line + 13t raider exit band) via O(1) spatial grid.
+       ;; Collect only enemy units within 25.0t of TownHall (covers 12t mineral line + 13t raider exit band) via O(1) spatial grid,
+       ;; plus raw AdeptPhaseShift shades during 3:00..7:00 so 0-HP invulnerable shades are never skipped!
        (define local-e-units '())
+       (define local-e-seen-tags (mutable-seteqv))
        (fp-grid-for-each-within
         raid-enemy-grid thx thy 25.0 ; physics: 12.0t mineral-line offset + 13.0t raider exit radius
         (lambda (ee _d2)
           (define e (fp-entry-unit ee))
-          (when (hash? e) (set! local-e-units (cons e local-e-units))))
+          (when (hash? e)
+            (define etag (hash-ref e 'id 0))
+            (when (> etag 0) (set-add! local-e-seen-tags etag))
+            (set! local-e-units (cons e local-e-units))))
         #:include-bldgs? #f)
+       (for ([sh (in-list enemy-adept-shades)])
+         (define stag (hash-ref sh 'id 0))
+         (define sx (exact->inexact (hash-ref sh 'x 9999.0)))
+         (define sy (exact->inexact (hash-ref sh 'y 9999.0)))
+         (when (and (<= (fast-dist2d sx sy thx thy) 25.0) ; physics: <=25.0t TH + mineral-line shade watch radius
+                    (not (and (> stag 0) (set-member? local-e-seen-tags stag))))
+           (when (> stag 0) (set-add! local-e-seen-tags stag))
+           (set! local-e-units (cons sh local-e-units))))
        (when (or prev-st (pair? local-e-units))
          (define nuke-near-th?
            (and (pair? active-nuke-pts)
@@ -14060,16 +14119,25 @@
                     (eq? (hash-ref e 'hallucination? #f) #t))
                 (values r9 r13)]
                [else
-                (define esym (fast-canonical-unit-sym (unit-type-sym e)))
+                (define esym
+                  (if (adept-shade-rec? e)
+                      'adept-phase-shift
+                      (fast-canonical-unit-sym (unit-type-sym e))))
+                (define is-adept-or-shade?
+                  (and adept-shade-window? (memq esym '(adept adept-phase-shift))))
                 (if (or (raid-air-sym? esym)
                         (and (eq? esym 'warp-prism) local-worker-dmg-48f?)
-                        (and allow-gnd-raid-evac? (raid-gnd-sym? esym)))
+                        (and allow-gnd-raid-evac?
+                             (raid-gnd-sym? esym)
+                             (or (not (eq? esym 'adept-phase-shift)) adept-shade-window?)))
                     (let* ([ex (exact->inexact (hash-ref e 'x 9999.0))]
                            [ey (exact->inexact (hash-ref e 'y 9999.0))]
-                           [d (min (fast-dist2d ex ey mcx mcy) (fast-dist2d ex ey thx thy))])
+                           [d (min (fast-dist2d ex ey mcx mcy) (fast-dist2d ex ey thx thy))]
+                           [enter-r (if is-adept-or-shade? 12.0 9.5)] ; pro-data: <=12.0t early Adept/Shade pre-completion trigger vs <=9.5t standard
+                           [exit-r (if is-adept-or-shade? 14.0 13.0)]) ; physics: >14.0t Adept/Shade exit hysteresis vs >13.0t standard
                       (cond
-                        [(<= d 9.5) (values (cons e r9) (cons e r13))] ; physics: <=9.5t mineral-line raid trigger
-                        [(<= d 13.0) (values r9 (cons e r13))] ; physics: >13.0t raider exit band
+                        [(<= d enter-r) (values (cons e r9) (cons e r13))]
+                        [(<= d exit-r) (values r9 (cons e r13))]
                         [else (values r9 r13)]))
                     (values r9 r13))])))
          (hash-set! base-meta-ht tid (vector thx thy mcx mcy local-ws raiders-9.5 raiders-13.0))
@@ -14093,9 +14161,22 @@
                         (or (raid-air-sym? es) (eq? es 'warp-prism)))
                       raiders-9.5))
             (define gnd-rs
-              (filter (lambda (e) (raid-gnd-sym? (fast-canonical-unit-sym (unit-type-sym e)))) raiders-9.5))
+              (filter (lambda (e)
+                        (or (adept-shade-rec? e)
+                            (raid-gnd-sym? (fast-canonical-unit-sym (unit-type-sym e)))))
+                      raiders-9.5))
             (define air-r-val (for/sum ([e (in-list air-rs)]) (raid-unit-val (fast-canonical-unit-sym (unit-type-sym e)))))
-            (define gnd-r-val (for/sum ([e (in-list gnd-rs)]) (raid-unit-val (fast-canonical-unit-sym (unit-type-sym e)))))
+            (define gnd-r-val
+              (for/sum ([e (in-list gnd-rs)])
+                (raid-unit-val (if (adept-shade-rec? e) 'adept-phase-shift (fast-canonical-unit-sym (unit-type-sym e))))))
+            (define shade-r-val
+              (for/sum ([e (in-list gnd-rs)] #:when (adept-shade-rec? e))
+                (raid-unit-val 'adept-phase-shift)))
+            (define adept-r-val
+              (for/sum ([e (in-list gnd-rs)]
+                        #:when (or (adept-shade-rec? e)
+                                   (eq? (fast-canonical-unit-sym (unit-type-sym e)) 'adept)))
+                (raid-unit-val 'adept)))
             (define has-stealth-raider?
               (ormap (lambda (e)
                        (memq (fast-canonical-unit-sym (unit-type-sym e))
@@ -14137,13 +14218,15 @@
                    (pair? gnd-rs)
                    (or local-worker-dmg-48f?
                        (and has-stealth-raider? (not local-detector?))
+                       (and adept-shade-window? (> shade-r-val 0.0) (< local-gnd-def-val (* 2.5 shade-r-val))) ; pro-data: pull workers before Shade completes unless >=2.5x local defense
+                       (and adept-shade-window? (> adept-r-val 0.0) (< local-gnd-def-val (* 1.5 adept-r-val))) ; pro-data: 2-shot worker threat pulls unless >=1.5x local defense
                        (> gnd-r-val (* 0.85 local-gnd-def-val))))) ; governor-param: >0.85x ground defense parity triggers evac
             (when (or air-enter? gnd-enter?)
               (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])))
      ;; Dispatch batched box-select MOVE (16) for each actively evacuated mineral line
      (define vp-fix-raid? (fp2:attention-feedback-fixation-ready? fb-pre))
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy)
-       ;; 1. Safest adjacent allied ready grounded TownHall (not raided, 0 enemy combat <=14.0t)
+       ;; 1. Safest adjacent allied ready grounded TownHall (not raided, 0 enemy combat/shade <=14.0t)
        (define safe-adj-ths
          (filter (lambda (oth)
                    (define otid (hash-ref oth 'id 0))
@@ -14154,7 +14237,7 @@
                         (> (fast-dist2d ox oy thx thy) 10.0) ; physics: >10.0t distinct adjacent base
                         (not (ormap (lambda (e)
                                       (and (hash? e)
-                                           (combat-unit-record? e #f)
+                                           (or (combat-unit-record? e #f) (adept-shade-rec? e))
                                            (<= (fast-dist2d ox oy
                                                             (exact->inexact (hash-ref e 'x 9999.0))
                                                             (exact->inexact (hash-ref e 'y 9999.0)))
@@ -14314,7 +14397,7 @@
                           macro-intents))]
              [else
               (set! macro-cam-bids
-                    (cons (fp2:camera-bid 'raid-evac wcx wcy 1.24 #t 10) ; governor-param: 1.24 urgent glance to raided mineral line
+                    (cons (fp2:camera-bid 'raid-evac wcx wcy 1.24 #t 16) ; governor-param: 1.24 urgent glance to raided mineral line (>= 16f FP-7 dwell)
                           macro-cam-bids))]))))])
   (when (> (hash-count rel-def-ht) 0)
     (define rel-onscreen-wids '())
@@ -14903,14 +14986,19 @@
     (define bo-front-sat (and m-out (m2:macro-step-output-bo-front m-out)))
     (define heavy-wr-sat?
       (or zerg-prepool-kite-preserve? (>= (length leased-def-worker-tags) 6))) ; physics: >=6 workers pulled or Zerg pre-Pool kite-preserve
+    (define early-wr-or-kite-sat?
+      (and (< frame 4032) ; pro-data: <3:00 (4032f) early worker-rush / pre-Pool kite window
+           (or heavy-wr-sat? pre-combat-worker-rush? active-worker-rush-hold?)))
     (define early-bo-gas-pull-sat?
       (and (< frame 4032) ; pro-data: <3:00 (4032f) opening Metabolic Boost / Fast-Factory gas-pull window
            (< (length workers) 19) ; pro-data: <19 workers opening speed/CC pull window
            (bo-schema:bo-front-result? bo-front-sat)
            (> (bo-schema:bo-front-result-active-gas-pull-count bo-front-sat) 0))) ; physics: >0 explicit BO gas pull count
-    ;; W51-P1-3: Prevent GAS_ZERO_HARVEST_FREEZE whenever a completed, non-depleted, non-lethal
-    ;; gas building has 0 harvesters while gas < 400G and total workers >= 16 (outside active
-    ;; < 3:00 worker-rush/pre-Pool kite or explicit < 3:00 BO gas pull).
+    ;; W51-P1-3 / W54-P0-3C: Unconditional runtime gas-staffing floor + zero-gas-harvest freeze guard.
+    ;; Whenever workers >= 14, ready-non-depleted-gas >= 1, gas < 200, and outside < 3:00 early
+    ;; worker-rush/pre-Pool kite (or explicit < 3:00 BO gas pull), NEVER allow desired-gas-workers
+    ;; to drop below 3 (at least 1 full gas building), and never let post-3:00 defense worker pulls
+    ;; pass heavy-worker-rush-active?=#t to wsat and stall gas refill!
     (define live-nonlethal-gases-sat
       (filter (lambda (sg)
                 (and (wsat:sat-gas-info-ready? sg)
@@ -14935,23 +15023,33 @@
       (ormap (lambda (sg) (= (sg-eff-harv-sat sg) 0)) live-nonlethal-gases-sat))
     (define raw-des-gas-w-sat
       (and fr-rep (m2:flow-stoichiometry-report-target-gas-workers fr-rep)))
+    (define unconditional-gas-floor-sat?
+      (and (pair? live-nonlethal-gases-sat)
+           (< obs-gas-sat 200) ; pro-data: <200G unconditional 1-geyser staffing floor
+           (>= (length workers) 14) ; pro-data: >=14 workers sustains >=1 full gas geyser cleanly
+           (not early-wr-or-kite-sat?)
+           (not early-bo-gas-pull-sat?)))
     (define zero-gas-freeze-guard-sat?
       (and (pair? live-nonlethal-gases-sat)
            any-zero-harv-live-gas-sat?
            (< obs-gas-sat 400) ; pro-data: <400G low-bank gas staffing floor
-           (>= (length workers) 16) ; pro-data: >=16 workers sustains >=1 full gas geyser cleanly
-           (not (and (< frame 4032) heavy-wr-sat?)) ; pro-data: preserve <3:00 active worker-rush / pre-Pool kite
-           (not heavy-wr-sat?)
+           (>= (length workers) 14) ; pro-data: >=14 workers sustains >=1 full gas geyser cleanly
+           (not early-wr-or-kite-sat?)
            (not early-bo-gas-pull-sat?)))
     (define max-live-gas-slots-sat
       (min (* SC2-IDEAL-WORKERS-PER-GEYSER (length live-nonlethal-gases-sat))
            (max 0 (- (length workers) 8)))) ; physics: preserve >=8 mineral backbone workers
     (define min-gas-guard-w-sat
       (cond
-        [(not zero-gas-freeze-guard-sat?) 0] ; physics: 0 when zero-gas guard inactive
-        [(= total-live-gas-harv-sat 0)
-         (min max-live-gas-slots-sat SC2-IDEAL-WORKERS-PER-GEYSER)] ; physics: >=3 workers (1 full geyser) breaks 0-harvester freeze
-        [(and (< obs-gas-sat 300) (>= (length workers) 20)) ; pro-data: <300G & >=20w staffs empty 2nd live geyser
+        [(and (not zero-gas-freeze-guard-sat?) (not unconditional-gas-floor-sat?)) 0] ; physics: 0 when both guards inactive
+        [(or (= total-live-gas-harv-sat 0) unconditional-gas-floor-sat?)
+         (max (min max-live-gas-slots-sat SC2-IDEAL-WORKERS-PER-GEYSER) ; physics: >=3 workers (1 full geyser) unconditional floor
+              (if (and zero-gas-freeze-guard-sat? (> total-live-gas-harv-sat 0) (< obs-gas-sat 300) (>= (length workers) 20)) ; pro-data: <300G & >=20w staffs empty 2nd live geyser
+                  (min max-live-gas-slots-sat
+                       (min (* 2 SC2-IDEAL-WORKERS-PER-GEYSER) ; physics: up to 2 saturated geysers (6 workers) floor
+                            (+ total-live-gas-harv-sat SC2-IDEAL-WORKERS-PER-GEYSER)))
+                  0))] ; physics: 0 when 2nd-geyser boost inactive
+        [(and zero-gas-freeze-guard-sat? (< obs-gas-sat 300) (>= (length workers) 20)) ; pro-data: <300G & >=20w staffs empty 2nd live geyser
          (min max-live-gas-slots-sat
               (min (* 2 SC2-IDEAL-WORKERS-PER-GEYSER) ; physics: up to 2 saturated geysers (6 workers) floor
                    (+ total-live-gas-harv-sat SC2-IDEAL-WORKERS-PER-GEYSER)))]
@@ -14963,11 +15061,17 @@
         [(> min-gas-guard-w-sat 0) min-gas-guard-w-sat]
         [else #f]))
     (define eff-gas-starvation-boost-sat?
-      (and zero-gas-freeze-guard-sat?
+      (and (or zero-gas-freeze-guard-sat?
+               (and unconditional-gas-floor-sat?
+                    (< total-live-gas-harv-sat SC2-IDEAL-WORKERS-PER-GEYSER))) ; physics: promote to P1 only when <3 gas harvesters or empty live geyser
            (< obs-gas-sat 300) ; governor-param: <300G promotes empty live geyser refill to P1 & bypasses 112f pull->fill cooldown
            (or (= total-live-gas-harv-sat 0)
                (and (real? eff-desired-gas-workers-sat)
                     (< total-live-gas-harv-sat eff-desired-gas-workers-sat)))))
+    (define eff-heavy-wr-sat?
+      (if (or unconditional-gas-floor-sat? zero-gas-freeze-guard-sat?)
+          early-wr-or-kite-sat?
+          heavy-wr-sat?))
     (define raw-sat-dirs
       (wsat:evaluate-worker-saturation-policy!
        (rt-worker-sat-state rt)
@@ -14980,7 +15084,7 @@
        #:gas-buildings sat-gases
        #:minerals-fields sat-mins
        #:mules sat-mules
-       #:heavy-worker-rush-active? heavy-wr-sat?
+       #:heavy-worker-rush-active? eff-heavy-wr-sat?
        #:gas-starvation-boost? eff-gas-starvation-boost-sat?
        #:apm-pressure-backoff? #f
        #:mineral-demand-rate (and fr-rep (m2:flow-stoichiometry-report-mineral-demand-rate fr-rep))
