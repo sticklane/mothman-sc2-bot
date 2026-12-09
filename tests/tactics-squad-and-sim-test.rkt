@@ -4753,6 +4753,70 @@
   (check-true (and d-land-ok (eq? (unit-mode-directive-ability d-land-ok) 'morph-viking-assault))
               "W58-P0-2C negative control: Safe cleanup vs lone SCV with 0 Tanks & <8 Bio/AA supply still lands cleanly"))
 
+(test-case "Wave 59 Lane 1 (W59-P0-1A/1B/1C): Zerg Roach CG 2 runby, Terran CG 9 recon offscreen steer, pooled-28t guard & 3.0x 1-base sweep"
+  ;; 1. W59-P0-1B end-to-end: Terran Hellion >=6:00 assigned to 'recon-scout emits off-screen batch-move across stale ring
+  (define eng-tr (make-tactics-engine-state))
+  (define owm-tr (make-opponent-world-model 'Zerg))
+  (hash-set! (opponent-world-model-known-bldgs owm-tr) 140901
+             (tracked-enemy-bldg 140901 'hatchery 'hatchery 150.0 150.0 1500.0 1.0 0 0 0 #t #f 9000 9000 0))
+  (define t-units-tr (append (list (mk-unit 140001 'hellion 52.0 34.0))
+                             (for/list ([i (in-range 8)]) (mk-unit (+ 140010 i) 'marine 46.0 (+ 31.0 (* 0.5 i))))))
+  (define t-ths-tr (list (mk-bldg 140000 'orbital-command 32.0 32.0) (mk-bldg 140002 'orbital-command 54.0 32.0)))
+  (define fp-tr (build-frame-perception 10000 t-units-tr t-ths-tr '() '() #:supply-used 52.0 #:supply-cap 78.0 #:race 'Terran))
+  (define bud-tr (make-default-fairplay-tactical-budget #:frame 10000 #:cam-x 46.0 #:cam-y 32.0 #:camera-fixated? #t
+                                                        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 4
+                                                        #:assigned-control-groups (hasheq 'main-army 1 'home-defense 3 'harass-prong-a 2 'recon-scout 9)))
+  (define res-tr (step-tactics-engine! eng-tr fp-tr owm-tr
+                                       (make-default-macro-tactical-intent #:posture 'macro #:primary-objective-xy '(150.0 . 150.0)
+                                                                           #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0)))
+                                       bud-tr (make-order-ledger)))
+  (check-equal? (squad-registry-owner-of (tactics-engine-state-registry eng-tr) 140001) 'recon-scout
+                "W59-P0-1B: Terran Hellion enters 'recon-scout (CG 9) when OWM >=25s stale")
+  (check-true (ormap (lambda (b) (and (eq? (tactical-command-batch-squad-id b) 'recon-scout)
+                                      (eq? (tactical-command-batch-kind b) 'batch-move)))
+                     (tactics-step-result-command-batches res-tr))
+              "W59-P0-1B: Terran CG 9 recon scout emits off-screen batch-move across expansion ring")
+
+  ;; 2. W59-P0-1A end-to-end: Zerg pure Roach+Hydra army detaches >=4 Roaches into 'harass-prong-a
+  (define reg-zr (make-squad-registry))
+  (define z-ro (for/list ([i (in-range 16)]) (mk-unit (+ 141001 i) 'roach (+ 62.0 (* 0.3 i)) 38.0)))
+  (define z-hy (for/list ([i (in-range 10)]) (mk-unit (+ 141030 i) 'hydralisk (+ 60.0 (* 0.3 i)) 36.0)))
+  (for ([u (in-list (append z-ro z-hy))]) (hash-set! (squad-registry-tag-owner reg-zr) (hash-ref u 'id) 'main-army))
+  (define z-ths (list (mk-bldg 141000 'hive 32.0 32.0) (mk-bldg 141090 'hatchery 52.0 32.0)))
+  (define fp-zr (build-frame-perception 18816 (append z-ro z-hy) z-ths
+                                        (list (mk-unit 141901 'probe 150.0 95.0))
+                                        (list (mk-bldg 141910 'nexus 155.0 155.0) (mk-bldg 141911 'nexus 150.0 95.0))
+                                        #:supply-used 112.0 #:supply-cap 160.0 #:race 'Zerg))
+  (define-values (svs-zr _ndzr _hbzr)
+    (step-squad-registry! reg-zr fp-zr #f
+                          (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                                              #:primary-objective-xy '(155.0 . 155.0)
+                                                              #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0)))))
+  (define hp-zr (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-zr))
+  (check-true (and hp-zr (>= (length (squad-view-unit-tags hp-zr)) 4))
+              "W59-P0-1A: Zerg Roach/Hydra detaches >=4 Roaches into CG 2 harass-prong-a")
+
+  ;; 3. W59-P0-1C end-to-end: Pooled 28t allied value suppresses 'main-army OWN_TERR_RETREAT
+  (define reg-p28 (make-squad-registry))
+  (define ma-4 (for/list ([i (in-range 4)]) (mk-unit (+ 142001 i) 'stalker (+ 85.0 (* 0.3 i)) 32.0)))
+  (define rf-10 (for/list ([i (in-range 10)]) (mk-unit (+ 142020 i) 'stalker (+ 70.0 (* 0.3 i)) 32.0)))
+  (for ([u (in-list ma-4)]) (hash-set! (squad-registry-tag-owner reg-p28) (hash-ref u 'id) 'main-army))
+  (for ([u (in-list rf-10)]) (hash-set! (squad-registry-tag-owner reg-p28) (hash-ref u 'id) 'reinforce-staging))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-p28) 'main-army) 'commit)
+  (set-squad-record-state-entered-frame! (hash-ref (squad-registry-squads reg-p28) 'main-army) 11000)
+  (define e-16r (for/list ([i (in-range 16)]) (mk-unit (+ 142901 i) 'roach (+ 93.0 (* 0.2 i)) 32.0)))
+  (define fp-p28 (build-frame-perception 11060 (append ma-4 rf-10)
+                                         (list (mk-bldg 142000 'nexus 32.0 32.0) (mk-bldg 142090 'nexus 54.0 32.0))
+                                         e-16r '() #:supply-used 72.0 #:supply-cap 110.0 #:race 'Protoss))
+  (define-values (svs-p28 _ndp _hbp)
+    (step-squad-registry! reg-p28 fp-p28 #f
+                          (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                                              #:primary-objective-xy '(150.0 . 150.0)
+                                                              #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0)))))
+  (define msv-p28 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-p28))
+  (check-true (and msv-p28 (not (eq? (squad-view-state msv-p28) 'retreat)))
+              "W59-P0-1C: Pooled 28t allied value >=0.85x suppresses 'main-army OWN_TERR_RETREAT"))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

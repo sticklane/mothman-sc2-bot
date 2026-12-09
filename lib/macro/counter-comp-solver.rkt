@@ -176,27 +176,59 @@
                          (ht-fl enemy-dist 'viking 0.0)
                          (ht-fl enemy-dist 'viking-assault 0.0))]
              [bc-cnt (ht-fl enemy-dist 'battlecruiser 0.0)]
-             [thor-cnt (ht-fl enemy-dist 'thor 0.0)]
+             [thor-cnt (+ (ht-fl enemy-dist 'thor 0.0)
+                          (ht-fl enemy-dist 'thor-ap 0.0))]
              [lib-cnt (+ (ht-fl enemy-dist 'liberator 0.0)
                          (ht-fl enemy-dist 'liberator-ag 0.0))]
              [arch-cnt (ht-fl enemy-dist 'archon 0.0)]
              [phx-cnt (ht-fl enemy-dist 'phoenix 0.0)]
+             [stk-cnt (ht-fl enemy-dist 'stalker 0.0)]
              [static-aa-cnt (+ (ht-fl enemy-dist 'spore-crawler 0.0)
                                (ht-fl enemy-dist 'missile-turret 0.0)
                                (ht-fl enemy-dist 'photon-cannon 0.0))])
          (or bio-tank-confirmed?
              (>= (* 2.0 phx-cnt) 6.0) ; physics: >= 6.0 Phoenix supply (3+ Phoenixes) hard-counters 0-armor Mutalisks
              (>= (ht-fl enemy-dist 'marine 0.0) 12.0) ; physics: >= 12.0 Marine supply shreds clumped 120-HP Mutalisks
+             (>= stk-cnt 10.0) ; physics: W59-P0-2A >= 10 Stalkers (20 supply) 6t Blink focus-fire shreds 0-armor Mutalisks (#5185751)
              (>= wm-cnt 6.0) ; physics: >= 6 Widow Mines AoE Sentinel Missiles one-shot clumped Mutalisk flocks
              (>= vik-cnt 8.0) ; physics: >= 8 Vikings ranged air superiority locks out 3t Mutalisks
              (>= bc-cnt 2.0) ; physics: >= 2 Battlecruisers moving-shot 3-armor air superiority crushes Mutalisks
              (>= (+ (* 6.0 thor-cnt)
                     (* 3.0 lib-cnt)
                     (* 4.0 arch-cnt)
+                    (* 2.0 phx-cnt)
                     (* 1.5 wm-cnt)
                     (* 1.25 vik-cnt)
+                    (* 0.80 stk-cnt) ; physics: W59-P0-2A Blink Stalkers contribute to combined Protoss AA saturation
                     (* 1.25 static-aa-cnt))
                  8.0))))) ; physics: >= 8.0 combined AoE/ranged anti-air saturation supply
+
+(define (enemy-terran-cvw-mech-supply enemy-dist)
+  (if (hash? enemy-dist)
+      (+ (* 3.0 (ht-fl enemy-dist 'cyclone 0.0)) ; sc2-constant: 3.0 supply per Cyclone
+         (* 2.0 (+ (ht-fl enemy-dist 'viking-fighter 0.0)
+                   (ht-fl enemy-dist 'viking 0.0)
+                   (ht-fl enemy-dist 'viking-assault 0.0))) ; sc2-constant: 2.0 supply per Viking
+         (* 2.0 (+ (ht-fl enemy-dist 'widow-mine 0.0)
+                   (ht-fl enemy-dist 'widow-mine-burrowed 0.0)))) ; sc2-constant: 2.0 supply per Widow Mine
+      0.0))
+
+;; W57-P1-4 + W59-P0-2D (#5185275/#5185284): Suppress 250M/150G Armored Void Rays to 0.0 in PvT whenever
+;; Terran fields heavy AA/Mech (>= 3 Thors OR >= 8 Vikings OR >= 14.0 supply Cyclone/Viking/Mine, even with BCs)
+;; OR >= 8.0 supply Cyclone/Viking/Mine with < 2 BCs; preserve Void Rays only vs pure early BC rushes.
+(define (pvt-void-ray-suppressed-by-terran-aa? enemy-dist e-bc-cnt)
+  (and (hash? enemy-dist)
+       (let ([thor-cnt (+ (ht-fl enemy-dist 'thor 0.0)
+                          (ht-fl enemy-dist 'thor-ap 0.0))]
+             [vik-cnt (+ (ht-fl enemy-dist 'viking-fighter 0.0)
+                         (ht-fl enemy-dist 'viking 0.0)
+                         (ht-fl enemy-dist 'viking-assault 0.0))]
+             [cvw-sup (enemy-terran-cvw-mech-supply enemy-dist)])
+         (or (>= thor-cnt 3.0) ; physics: W59-P0-2D >= 3 Thors Javelin/HIP AA shreds Void Rays even alongside BCs (#5185284)
+             (>= vik-cnt 8.0) ; physics: >= 8 Vikings 9t Armored-bonus volleys vaporize Void Rays even alongside BCs
+             (>= cvw-sup 14.0) ; physics: >= 14.0 supply Cyclone/Viking/Mine shreds Void Rays even alongside BCs
+             (and (< e-bc-cnt 2.0) ; physics: W57-P1-4 < 2 BCs with >= 8.0 supply CVW Mech suppresses Void Rays (#5185275)
+                  (>= cvw-sup 8.0))))))
 
 ;; W48-OPEN-2: Distinguishes low-share harass air (`air_share < 0.25`, 0 capital air, >= 70% ground)
 ;; from genuine air armies (`>= 0.25` air share, capital air, or mass VoidRay/Muta/Liberator),
@@ -2563,14 +2595,23 @@
                       1.0)]
                  [else 1.0]))
              1.0))
+       (define pvt-vr-suppressed-bc-sc?
+         (and (eq? race 'Protoss)
+              (eq? (macro-step-input-enemy-race input) 'Terran)
+              (pvt-void-ray-suppressed-by-terran-aa? enemy-dist e-bc-confirmed-sc)))
        (define protoss-anti-bc-mult
-         (if (and (eq? race 'Protoss) (>= e-bc-confirmed-sc 1.0)) ; physics: >= 1 confirmed Battlecruiser prioritizes VoidRay+Tempest+BlinkStalker
+         (if (and (eq? race 'Protoss) (>= e-bc-confirmed-sc 1.0)) ; physics: >= 1 confirmed Battlecruiser prioritizes anti-BC core
              (case u
-               [(void-ray) (+ 1.55 (clamp-fl (* 0.12 e-bc-confirmed-sc) 0.0 0.65))] ; physics: Prismatic Alignment +6 vs Armored shreds Battlecruisers
-               [(tempest)  (+ 1.65 (clamp-fl (* 0.15 e-bc-confirmed-sc) 0.0 0.75))] ; physics: 14t +22 vs Massive forces BC Tactical Jump
-               [(stalker)  (+ 1.35 (if (memq 'blink r-upgs) 0.25 0.10))] ; physics: Blink Stalkers intercept Tactical Jump & focus low-HP BCs
+               [(void-ray) (if pvt-vr-suppressed-bc-sc?
+                               0.0 ; physics: W59-P0-2D zero Void Rays vs BC + >= 3 Thors / >= 8 Vikings / >= 14 CVW Mech (#5185284)
+                               (+ 1.55 (clamp-fl (* 0.12 e-bc-confirmed-sc) 0.0 0.65)))] ; physics: Prismatic Alignment +6 vs Armored shreds pure early BCs
+               [(tempest)  (+ (if pvt-vr-suppressed-bc-sc? 2.05 1.65)
+                              (clamp-fl (* 0.15 e-bc-confirmed-sc) 0.0 0.75))] ; physics: 14t +22 vs Massive forces BC Tactical Jump & dominates Mech AA
+               [(stalker)  (+ (if pvt-vr-suppressed-bc-sc? 1.50 1.35)
+                              (if (memq 'blink r-upgs) 0.25 0.10))] ; physics: Blink Stalkers intercept Tactical Jump & focus low-HP BCs
                [(sentry)   0.20] ; physics: 5-dmg beam is negated by 3-armor Battlecruiser hull
-               [(archon)   0.55] ; physics: 3t range kited over dead space by flying Battlecruisers
+               [(archon)   (if pvt-vr-suppressed-bc-sc? 1.15 0.55)] ; physics: non-Armored 350-shield Archons tank Thors/Vikings/Mines alongside Tempests
+               [(high-templar) (if pvt-vr-suppressed-bc-sc? 1.25 1.0)] ; physics: Feedback + Storm punishes BCs & Thor/Viking clumps
                [(zealot immortal colossus disruptor)
                 (if (>= cap-air-val-share 0.30) 0.35 0.65)] ; physics: 0-AA ground shifts gas to Stargate/Blink counters vs BCs
                [else       1.0])
@@ -2639,7 +2680,9 @@
                     [(zergling)   (/ 1.0 (+ 1.0 (* 2.60 pf-load)))] ; physics: 35-HP melee melts to 40-dmg 1.25t splash + 3-armor PF
                     [(baneling)   (/ 1.0 (+ 1.0 (* 3.00 pf-load)))] ; physics: 30-HP kamikaze splashes off 1500-HP Armored PF
                     [(ravager)    (+ 1.0 (* 1.05 pf-load))] ; physics: 9t Corrosive Bile ignores 3..5 armor and kills repairing SCVs
-                    [(roach)      (+ 1.0 (* 0.55 pf-load))] ; physics: 145-HP Armored ranged parent survives PF splash & morphs Ravagers
+                    [(roach)      (if (>= e-tank-cnt-sc 8.0) ; physics: W59-P0-2C >= 8 Siege Tanks behind PF shreds 4t Armored Roaches (#5188704)
+                                      1.0
+                                      (+ 1.0 (* 0.55 pf-load)))] ; physics: 145-HP Armored ranged parent survives PF splash & morphs Ravagers
                     [(lurker)     (+ 1.0 (* 0.78 pf-load))] ; physics: 9-10t Armored-bonus linear spines outrange PF & cleave repairing SCVs
                     [(brood-lord) (+ 1.0 (* 0.90 pf-load))] ; physics: 10t Broodling artillery dismantles PF with zero return fire
                     [(viper)      (+ 1.0 (* 0.35 pf-load))] ; physics: Blinding Cloud / siege support vs PF+Tank lines
@@ -2743,6 +2786,13 @@
        (define bio-tank-marine-screen-sc?
          (and (eq? enemy-race-sc 'Terran)
               (>= e-marine-cnt-sc 12.0))) ; physics: >= 12 Marines form a Bio screen around Siege Tanks
+       (define zerg-anti-tank-tech-unlocked-sc?
+         (or (> (count-equivalent-structures eff-bldgs-sc 'hive) 0)
+             (> (count-equivalent-structures eff-bldgs-sc 'greater-spire) 0)
+             (> (count-equivalent-structures eff-bldgs-sc 'spire) 0)
+             (> (count-equivalent-structures eff-bldgs-sc 'lurker-den) 0)
+             (> (count-equivalent-structures eff-bldgs-sc 'infestation-pit) 0)
+             (> (count-equivalent-structures eff-bldgs-sc 'lair) 0))) ; physics: W59-P0-2C higher anti-Tank tech unlocked (preserves Hatch-tech early Roach defense)
        (define zerg-anti-tank-mult
          (if (and (eq? race 'Zerg)
                   (>= e-tank-cnt-sc 4.0) ; physics: >= 4 Siege Tanks reach overlapping 13t splash kill-zone density
@@ -2758,7 +2808,11 @@
                                    (+ 1.0 (* 0.22 (clamp-fl (/ e-marine-cnt-sc 24.0) 0.20 1.0))) ; physics: modest flanking Zerglings wrap Bio-Tank Marine screen
                                    (/ 1.0 (+ 1.0 (* 0.35 tank-splash-load))))] ; physics: pure Mech Tanks shred Zerglings
                  [(ravager)    (+ 1.0 (* 0.90 tank-splash-load))] ; physics: 9t Corrosive Bile forces Tank unsiege or kills Sieged Tanks
-                 [(roach)      (/ 1.0 (+ 1.0 (* 0.14 (max 0.0 (- tank-splash-load 0.40)))))] ; physics: stop pure Roach spam into 70-Armored Tank shells (Ravagers pull parents)
+                 [(roach)      (if (and (>= e-tank-cnt-sc 8.0) ; physics: W59-P0-2C >= 8 Siege Tanks vaporize 4t Armored Roaches -> ~0.40x decay (#5188704)
+                                        zerg-anti-tank-tech-unlocked-sc?)
+                                   (/ 1.0 (+ 1.0 (* 0.85 (clamp-fl (/ (- e-tank-cnt-sc 4.0) 4.0) 1.0 2.20))
+                                                 (* 0.55 e-tank-sieged-share-sc))) ; physics: steep continuous decay (~0.42x at 8 sieged Tanks -> ~0.30x at 16+ Tanks)
+                                   (/ 1.0 (+ 1.0 (* 0.14 (max 0.0 (- tank-splash-load 0.40))))))] ; physics: preserve early Roach defense < 8 Tanks or Hatch-tech only
                  [(hydralisk)  (if (>= e-tank-cnt-sc 12.0) ; physics: W58-P0-3B >= 12 Siege Tanks vaporize 90-HP Hydras -> decay ~0.55x (#5185283)
                                    (/ 1.0 (+ 1.0 (* 0.82 (clamp-fl (/ (- e-tank-cnt-sc 6.0) 6.0) 0.50 1.25))))
                                    1.0)] ; physics: neutral Hydralisk weight below 12 Tanks
@@ -2949,29 +3003,30 @@
             (ht-fl enemy-dist 'viking-assault 0.0)))
        (define enemy-terran-cvw-mech-sup-sc
          (if (eq? enemy-race-sc 'Terran)
-             (+ (* 3.0 (ht-fl enemy-dist 'cyclone 0.0)) ; sc2-constant: 3.0 supply per Cyclone
-                (* 2.0 enemy-terran-vik-cnt-sc) ; sc2-constant: 2.0 supply per Viking
-                (* 2.0 (+ (ht-fl enemy-dist 'widow-mine 0.0)
-                          (ht-fl enemy-dist 'widow-mine-burrowed 0.0)))) ; sc2-constant: 2.0 supply per Widow Mine
+             (enemy-terran-cvw-mech-supply enemy-dist)
              0.0))
        (define pvt-cvw-mech-active-sc?
          (and (eq? race 'Protoss)
               (eq? enemy-race-sc 'Terran)
-              (< e-bc-confirmed-sc 2.0) ; physics: < 2 Battlecruisers (Cyclone/Viking/Mine Mech shreds Void Rays)
-              (>= enemy-terran-cvw-mech-sup-sc 8.0))) ; physics: >= 8 supply Cyclone+Viking+WidowMine Mech demands zero Void Rays (#5185275)
+              (pvt-void-ray-suppressed-by-terran-aa? enemy-dist e-bc-confirmed-sc)))
        (define pvt-cvw-mech-mult
          (if pvt-cvw-mech-active-sc?
-             (let ([mech-load (clamp-fl (/ (- enemy-terran-cvw-mech-sup-sc 6.0) 20.0) 0.25 1.80)]) ; physics: continuous Mech threat intensity
+             (let* ([thor-sup-sc (* 6.0 (+ (ht-fl enemy-dist 'thor 0.0) (ht-fl enemy-dist 'thor-ap 0.0)))] ; sc2-constant: 6.0 supply per Thor
+                    [mech-sup-sc (max enemy-terran-cvw-mech-sup-sc thor-sup-sc)]
+                    [mech-load (clamp-fl (/ (- mech-sup-sc 6.0) 20.0) 0.25 1.80)] ; physics: continuous Mech AA threat intensity
+                    [bc-present? (>= e-bc-confirmed-sc 2.0)])
                (case u
-                 [(void-ray)  0.0] ; physics: W57-P1-4 zero Void Rays vs Cyclone+Viking+WidowMine Mech (#5185275)
-                 [(immortal)  (+ 1.0 (* 0.65 mech-load))] ; physics: 50 Armored dmg + 100-HP Barrier crushes Cyclones & Mech ground
-                 [(stalker)   (+ 1.0 (* 0.55 mech-load) (if (memq 'blink r-upgs) 0.25 0.12))] ; physics: Blink cancels Lock-On, outranges Mines & kills Vikings
-                 [(disruptor) (+ 1.0 (* 0.60 mech-load))] ; physics: 13.5t Purification Nova deletes Cyclones + burrowed Widow Mines safely
-                 [(archon)    (+ 1.0 (* 0.35 mech-load))] ; physics: non-Armored 350-shield splash tanks Widow Mine bursts
-                 [(colossus)  (if (>= enemy-terran-vik-cnt-sc 10.0) ; physics: >= 10 Vikings air-snipes tall Colossi -> lean Immortal/Stalker/Disruptor/Archon
-                                  1.0
-                                  (+ 1.0 (* 0.35 mech-load)))] ; physics: 9t Thermal Lance clears Mines & light Mech support
-                 [else        1.0]))
+                 [(void-ray)     0.0] ; physics: W57-P1-4 + W59-P0-2D zero Void Rays vs Thor/Viking/CVW Mech even alongside BCs (#5185275/#5185284)
+                 [(tempest)      (if bc-present? (+ 1.0 (* 0.55 mech-load)) 1.0)] ; physics: 14t Tempests route anti-BC Stargate output safely over Thors/Vikings/Mines
+                 [(immortal)     (if bc-present? 1.0 (+ 1.0 (* 0.65 mech-load)))] ; physics: 50 Armored dmg + 100-HP Barrier crushes Cyclones & Mech ground
+                 [(stalker)      (+ 1.0 (* 0.55 mech-load) (if (memq 'blink r-upgs) 0.25 0.12))] ; physics: Blink cancels Lock-On, outranges Mines & kills Vikings
+                 [(disruptor)    (if bc-present? 1.0 (+ 1.0 (* 0.60 mech-load)))] ; physics: 13.5t Purification Nova deletes Cyclones + burrowed Widow Mines safely
+                 [(archon)       (+ 1.0 (* 0.35 mech-load))] ; physics: non-Armored 350-shield splash tanks Widow Mine bursts & Thor/Viking AA
+                 [(high-templar) (if bc-present? (+ 1.0 (* 0.30 mech-load)) 1.0)] ; physics: Feedback + Storm supports Tempest+Stalker vs BC+Mech
+                 [(colossus)     (if (or bc-present? (>= enemy-terran-vik-cnt-sc 10.0)) ; physics: >= 10 Vikings or BCs air-snipe tall Colossi
+                                     1.0
+                                     (+ 1.0 (* 0.35 mech-load)))] ; physics: 9t Thermal Lance clears Mines & light Mech support
+                 [else           1.0]))
              1.0))
        ;; W58-P0-3C(iii) (#5185752): PvP Zero-Void-Ray Discipline vs >= 4 Tempests OR >= 12 Stalkers.
        ;; 14t anti-Massive Tempests and Blink Stalker focus-fire vaporize 250M/150G Armored Void Rays;
@@ -3243,12 +3298,10 @@
        (and (eq? race 'Terran)
             (>= enemy-cap-air-sup-cm 12.0))) ; physics: W57-P0-1 >= 12 supply capital air pins Thor HIP + Viking surge
      (define enemy-terran-cvw-mech-sup-cm
-       (+ (* 3.0 (ht-fl enemy-dist 'cyclone 0.0)) ; sc2-constant: 3.0 supply per Cyclone
-          (* 2.0 (+ (ht-fl enemy-dist 'viking-fighter 0.0)
-                    (ht-fl enemy-dist 'viking 0.0)
-                    (ht-fl enemy-dist 'viking-assault 0.0))) ; sc2-constant: 2.0 supply per Viking
-          (* 2.0 (+ (ht-fl enemy-dist 'widow-mine 0.0)
-                    (ht-fl enemy-dist 'widow-mine-burrowed 0.0))))) ; sc2-constant: 2.0 supply per Widow Mine
+       (enemy-terran-cvw-mech-supply enemy-dist))
+     (define pvt-vr-suppressed-cm?
+       (and (eq? race 'Protoss)
+            (pvt-void-ray-suppressed-by-terran-aa? enemy-dist e-bc-cnt-cm)))
      (define pvt-cvw-mech-cm?
        (and (eq? race 'Protoss)
             (< e-bc-cnt-cm 2.0) ; physics: W57-P1-4 < 2 BCs with Cyclone+Viking+Mine Mech suppresses Void Rays
@@ -3256,7 +3309,7 @@
      (define protoss-anti-bc-pin-cm?
        (and (eq? race 'Protoss)
             (>= e-bc-cnt-cm 1.0)
-            (not pvt-cvw-mech-cm?))) ; physics: >= 1 Battlecruiser pins VoidRay+Tempest+Stalker unless Cyclone/Viking/Mine Mech dominates with < 2 BCs
+            (not pvt-cvw-mech-cm?))) ; physics: >= 1 Battlecruiser pins anti-BC core (drops VoidRay when Terran Thor/Viking/CVW Mech active)
      (define protoss-late-anti-tank-wing-cm?
        (and (eq? race 'Protoss)
             (>= e-tank-cnt-cm 8.0) ; physics: W55-P0-1B >= 8 Siege Tanks past 10:00 pins Tempest/Carrier wing (#5185902)
@@ -3492,12 +3545,19 @@
               [l9 (if (and hb-pin-p (not (assq (car hb-pin-p) l8)))
                       (append l8 (list hb-pin-p))
                       l8)]
-              [pbc-vr (and protoss-anti-bc-pin-cm? (assq 'void-ray combat-pos-pairs))]
+              [pbc-vr (and protoss-anti-bc-pin-cm?
+                           (not pvt-vr-suppressed-cm?) ; physics: W59-P0-2D drop void-ray from anti-BC pin vs >= 3 Thors / >= 8 Vikings / >= 14 CVW Mech (#5185284)
+                           (assq 'void-ray combat-pos-pairs))]
               [pbc-tp (and protoss-anti-bc-pin-cm? (assq 'tempest combat-pos-pairs))]
               [pbc-st (and protoss-anti-bc-pin-cm? (assq 'stalker combat-pos-pairs))]
+              [pbc-ar (and protoss-anti-bc-pin-cm?
+                           pvt-vr-suppressed-cm?
+                           (or (assq 'archon combat-pos-pairs)
+                               (assq 'high-templar combat-pos-pairs)))]
               [l10 (if (and pbc-vr (not (assq 'void-ray l9))) (append l9 (list pbc-vr)) l9)]
               [l11 (if (and pbc-tp (not (assq 'tempest l10))) (append l10 (list pbc-tp)) l10)]
-              [l12 (if (and pbc-st (not (assq 'stalker l11))) (append l11 (list pbc-st)) l11)]
+              [l11a (if (and pbc-st (not (assq 'stalker l11))) (append l11 (list pbc-st)) l11)]
+              [l12 (if (and pbc-ar (not (assq (car pbc-ar) l11a))) (append l11a (list pbc-ar)) l11a)]
               [pvp-gnd-sup-cm
                (+ (* 2.0 (ht-fl enemy-dist 'stalker 0.0)) ; sc2-constant: 2.0 supply per Stalker
                   (* 2.0 (ht-fl enemy-dist 'zealot 0.0)) ; sc2-constant: 2.0 supply per Zealot
@@ -3613,8 +3673,11 @@
               (max raw-norm (* 0.85 (min 1.0 (* 1.6 air-share))))] ; physics: anchor air-superiority counter vs mixed capital air
              [(and terran-tvt-air-ctrl-pair (eq? u 'viking-fighter) (>= raw-norm 0.25))
               (max raw-norm (clamp-fl (+ 0.58 (* 0.012 enemy-tvt-air-ctrl-sup-cm)) 0.62 0.92))] ; physics: anchor TvT Tank-line Viking air-control share
-             [(and protoss-anti-bc-pin-cm? (memq u '(void-ray tempest stalker)))
-              (max raw-norm (case u [(void-ray) 0.86] [(tempest) 0.84] [else 0.80]))] ; physics: anchor VoidRay+Tempest+Stalker anti-BC core
+             [(and protoss-anti-bc-pin-cm?
+                   (or (memq u '(tempest stalker))
+                       (and (eq? u 'void-ray) (not pvt-vr-suppressed-cm?))
+                       (and pvt-vr-suppressed-cm? (memq u '(archon high-templar)))))
+              (max raw-norm (case u [(void-ray) 0.86] [(tempest) (if pvt-vr-suppressed-cm? 0.90 0.84)] [(stalker) 0.82] [else 0.74]))] ; physics: anchor Tempest+Stalker(+Archon/HT) vs BC+Mech; VoidRay only vs pure early BCs
              [(and protoss-late-anti-tank-wing-cm? (memq u '(tempest carrier)) (>= raw-norm 0.22))
               (max raw-norm (if (eq? u 'tempest) 0.84 0.80))] ; physics: W55-P0-1B anchor ~4-6 Tempest/Carrier wing vs >= 8 Siege Tanks past 10:00
              [(and marauder-pair (eq? u 'marauder))
@@ -4704,11 +4767,7 @@
                   (or (>= (ht-fl enemy-dist-upg 'tempest 0.0) 4.0) ; physics: W58-P0-3C(iii) >= 4 Tempests suppresses Void Ray & Flux Vanes (#5185752)
                       (>= (ht-fl enemy-dist-upg 'stalker 0.0) 12.0))) ; physics: >= 12 Stalkers suppresses Void Ray & Flux Vanes
              (and (eq? (macro-step-input-enemy-race input) 'Terran)
-                  (< e-bc-confirmed-upg 2.0)
-                  (>= (+ (* 3.0 (ht-fl enemy-dist-upg 'cyclone 0.0)) ; sc2-constant: 3.0 supply per Cyclone
-                         (* 2.0 (+ (ht-fl enemy-dist-upg 'viking-fighter 0.0) (ht-fl enemy-dist-upg 'viking 0.0))) ; sc2-constant: 2.0 supply per Viking
-                         (* 2.0 (+ (ht-fl enemy-dist-upg 'widow-mine 0.0) (ht-fl enemy-dist-upg 'widow-mine-burrowed 0.0)))) ; sc2-constant: 2.0 supply per Widow Mine
-                      8.0)))))
+                  (pvt-void-ray-suppressed-by-terran-aa? enemy-dist-upg e-bc-confirmed-upg)))))
   (for/hasheq ([up (in-list all-race-upgs)]
                #:when (let ([prev-up (hash-ref SEQUENTIAL-UPGRADE-PREV up #f)])
                         (and (not (memq up r-upgs))
@@ -4730,6 +4789,7 @@
                           (< (ht-fl comp-mix 'infestor 0.0) 0.04))))) ; governor-param: requires active Infestor or >= 4% mix share
         (values up -1000.0)
         (let* ([prod-banes-upg (ht-int (macro-step-input-produced-unit-counts input) 'baneling 0)]
+               [prod-hydras-upg (ht-int (macro-step-input-produced-unit-counts input) 'hydralisk 0)]
                [cap-unlock-gain
                 (case up
                   [(warp-gate-research) 180.0] ; physics: intrinsic Warp-Gate reinforce-anywhere mobility value
@@ -4792,17 +4852,18 @@
                        0.0)]
                   [(grooved-spines muscular-augments)
                    (if (and (> (count-equivalent-structures rdy 'hydralisk-den) 0)
-                            (or (>= (count-equivalent-units units 'hydralisk) 4) ; physics: >= 4 standing Hydralisks justify immediate range/speed
-                                (and (>= (ht-fl comp-mix 'hydralisk 0.0) 0.12)
-                                     (>= workers 50)))) ; pro-data: >= 50w post-3-base Drone ramp pre-researches Hydra upgrades
-                       340.0 ; physics: +1 range / +25% speed unlocks Hydralisk firing-arc & kiting retention
+                            (or (>= (count-equivalent-units units 'hydralisk) 2) ; physics: W59-P0-2B >= 2 live Hydralisks start range/speed promptly (#5185751)
+                                (>= prod-hydras-upg 4) ; physics: >= 4 produced Hydralisks preserves Hydra upgrades through midgame attrition
+                                (and (>= (ht-fl comp-mix 'hydralisk 0.0) 0.10)
+                                     (>= workers 50)))) ; pro-data: >= 50w post-3-base Drone ramp pre-researches Hydra upgrades before Hydras spawn
+                       (if (eq? up 'grooved-spines) 520.0 490.0) ; physics: +1 range (520) & +25% speed (490) unlocks Hydralisk firing-arc & kiting
                        0.0)]
                   [(adaptive-talons seismic-spines)
                    (if (and (> (count-equivalent-structures rdy 'lurker-den) 0)
                             (> (count-equivalent-structures rdy 'hive) 0)
-                            (or (>= (count-equivalent-units units 'lurker) 2)
-                                (>= (ht-fl comp-mix 'lurker 0.0) 0.08)))
-                       (if (eq? up 'seismic-spines) 500.0 480.0) ; physics: 8->10 spine range & 0.7s rapid burrow
+                            (or (>= (count-equivalent-units units 'lurker) 2) ; physics: W59-P0-2B >= 2 standing Lurkers unlock Hive Lurker upgrades (#5187910)
+                                (>= (ht-fl comp-mix 'lurker 0.0) 0.08))) ; governor-param: >= 8% Lurker mix share unlocks Seismic/Talons
+                       (if (eq? up 'seismic-spines) 620.0 560.0) ; physics: 8->10 spine range (620) & 0.7s rapid burrow (560) T1-core priority
                        0.0)]
                   [(glial-reconstitution)
                    (if (and (> (count-equivalent-structures rdy 'roach-warren) 0)
@@ -5902,8 +5963,11 @@
     (and (eq? race 'Zerg)
          (>= t-bases 3)
          (>= enemy-tot-val 400.0)
-         (>= e-stalker-share-main 0.65)
-         (< theta-splash 0.15)))
+         (or (and (>= e-stalker-share-main 0.65)
+                  (< theta-splash 0.15))
+             (and (eq? enemy-race 'Protoss)
+                  (>= (ht-fl enemy-dist 'stalker 0.0) 12.0) ; physics: W59-P0-2A >= 12 Blink Stalkers with Colossus splash still demands Lurker+Hive+Viper (#5185751)
+                  (>= e-stalker-share-main 0.35))))) ; physics: >= 35% Stalker core alongside Colossi/Immortals
 
   (define cal-obs-units-pre (owm-calibrated-unit-counts owm))
   (define sum-obs-units-pre (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
@@ -5980,11 +6044,24 @@
            (* 2.0 (max (+ (ht-fl enemy-dist 'widow-mine 0.0) (ht-fl enemy-dist 'widow-mine-burrowed 0.0))
                        (+ (obs-enemy-unit-cnt-pre 'widow-mine) (obs-enemy-unit-cnt-pre 'widow-mine-burrowed))))) ; sc2-constant: 2.0 supply per Widow Mine
         0.0))
+  (define enemy-terran-thor-cnt-main
+    (if (eq? enemy-race 'Terran)
+        (max (+ (ht-fl enemy-dist 'thor 0.0) (ht-fl enemy-dist 'thor-ap 0.0))
+             (+ (obs-enemy-unit-cnt-pre 'thor) (obs-enemy-unit-cnt-pre 'thor-ap)))
+        0.0))
+  (define enemy-terran-vik-cnt-main
+    (if (eq? enemy-race 'Terran)
+        (max (+ (ht-fl enemy-dist 'viking-fighter 0.0) (ht-fl enemy-dist 'viking 0.0) (ht-fl enemy-dist 'viking-assault 0.0))
+             (+ (obs-enemy-unit-cnt-pre 'viking-fighter) (obs-enemy-unit-cnt-pre 'viking) (obs-enemy-unit-cnt-pre 'viking-assault)))
+        0.0))
   (define pvt-cvw-mech-main?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Terran)
-         (< confirmed-bc-cnt-main 2.0) ; physics: W57-P1-4 < 2 Battlecruisers with Cyclone+Viking+Mine Mech suppresses Void Rays (#5185275)
-         (>= enemy-terran-cvw-mech-sup-main 8.0))) ; physics: >= 8 supply Cyclone+Viking+WidowMine Mech
+         (or (>= enemy-terran-thor-cnt-main 3.0) ; physics: W59-P0-2D >= 3 Thors shreds Void Rays even with BCs (#5185284)
+             (>= enemy-terran-vik-cnt-main 8.0) ; physics: >= 8 Vikings shreds Void Rays even with BCs
+             (>= enemy-terran-cvw-mech-sup-main 14.0) ; physics: >= 14.0 supply Cyclone/Viking/Mine shreds Void Rays even with BCs
+             (and (< confirmed-bc-cnt-main 2.0) ; physics: W57-P1-4 < 2 BCs with Cyclone+Viking+Mine Mech suppresses Void Rays (#5185275)
+                  (>= enemy-terran-cvw-mech-sup-main 8.0))))) ; physics: >= 8 supply Cyclone+Viking+WidowMine Mech
   (define enemy-stalker-cnt-main
     (max (ht-fl enemy-dist 'stalker 0.0) (obs-enemy-unit-cnt-pre 'stalker)))
   (define pvp-zero-void-ray-main?
@@ -6032,48 +6109,51 @@
             'cybernetics-core #t 'twilight-council #t 'templar-archive #t 'dark-shrine #t
             'robotics-bay #t 'fleet-beacon #t
             'ghost-academy #t 'fusion-core #t))
+  (define live-total-bldg-counts-base
+    (let ([m (make-hasheq)])
+      (when (hash? rdy)
+        (for ([(k v) (in-hash rdy)])
+          (when (and (symbol? k) (real? v))
+            (hash-set! m k (max 0 (inexact->exact (floor v)))))))
+      (when (hash? tot)
+        (for ([(k v) (in-hash tot)])
+          (when (and (symbol? k) (real? v))
+            (hash-set! m k (max (hash-ref m k 0) (max 0 (inexact->exact (floor v))))))))
+      (when (frame-perception? fp)
+        (define fp-seen (make-hasheq))
+        (define fp-unpow-or-inprog (make-hasheq))
+        (for ([bl (in-list (list (frame-perception-ally-tech-bldgs fp)
+                                 (frame-perception-ally-prod-bldgs fp)
+                                 (frame-perception-ally-in-prog-bldgs fp)))]
+              #:when (list? bl))
+          (for ([b (in-list bl)] #:when (hash? b))
+            (define btag (or (hash-ref b 'tag #f) (hash-ref b 'id #f) b))
+            (unless (hash-has-key? fp-seen btag)
+              (hash-set! fp-seen btag #t)
+              (define bsym (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f)))
+              (define bp-raw (or (hash-ref b 'build-progress #f) (hash-ref b 'build_progress 1.0)))
+              (define bp (if (real? bp-raw) (exact->inexact bp-raw) 1.0))
+              (define in-prog?
+                (or (< bp SC2-BUILD-COMPLETE-PROGRESS)
+                    (eq? (hash-ref b 'under-construction #f) #t)
+                    (eq? (hash-ref b 'is-completed #t) #f)))
+              (define unpowered?
+                (or (eq? (hash-ref b 'powered? #t) #f)
+                    (eq? (hash-ref b 'is-powered #t) #f)))
+              (when (and (symbol? bsym) (or in-prog? unpowered?))
+                (hash-set! fp-unpow-or-inprog bsym (add1 (hash-ref fp-unpow-or-inprog bsym 0)))))))
+        (for ([(k cnt) (in-hash fp-unpow-or-inprog)])
+          (hash-set! m k (max (hash-ref m k 0) (+ (ht-int rdy k 0) cnt)))))
+      (define in-prog-etas-lt (macro-step-input-in-progress-etas-sec input))
+      (when (hash? in-prog-etas-lt)
+        (for ([(k eta-v) (in-hash in-prog-etas-lt)])
+          (when (and (symbol? k) (real? eta-v) (>= eta-v 0.0))
+            (define nd (lookup-sc2-tech-node k))
+            (when (and nd (memq (sc2-tech-node-kind nd) '(build morph-bldg addon expand)))
+              (hash-set! m k (max (hash-ref m k 0) (+ (ht-int rdy k 0) 1)))))))
+      m))
   (define (live-total-bldg-counts)
-    (define m (make-hasheq))
-    (when (hash? rdy)
-      (for ([(k v) (in-hash rdy)])
-        (when (and (symbol? k) (real? v))
-          (hash-set! m k (max 0 (inexact->exact (floor v)))))))
-    (when (hash? tot)
-      (for ([(k v) (in-hash tot)])
-        (when (and (symbol? k) (real? v))
-          (hash-set! m k (max (hash-ref m k 0) (max 0 (inexact->exact (floor v))))))))
-    (when (frame-perception? fp)
-      (define fp-seen (make-hasheq))
-      (define fp-unpow-or-inprog (make-hasheq))
-      (for ([bl (in-list (list (frame-perception-ally-tech-bldgs fp)
-                               (frame-perception-ally-prod-bldgs fp)
-                               (frame-perception-ally-in-prog-bldgs fp)))]
-            #:when (list? bl))
-        (for ([b (in-list bl)] #:when (hash? b))
-          (define btag (or (hash-ref b 'tag #f) (hash-ref b 'id #f) b))
-          (unless (hash-has-key? fp-seen btag)
-            (hash-set! fp-seen btag #t)
-            (define bsym (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f)))
-            (define bp-raw (or (hash-ref b 'build-progress #f) (hash-ref b 'build_progress 1.0)))
-            (define bp (if (real? bp-raw) (exact->inexact bp-raw) 1.0))
-            (define in-prog?
-              (or (< bp SC2-BUILD-COMPLETE-PROGRESS)
-                  (eq? (hash-ref b 'under-construction #f) #t)
-                  (eq? (hash-ref b 'is-completed #t) #f)))
-            (define unpowered?
-              (or (eq? (hash-ref b 'powered? #t) #f)
-                  (eq? (hash-ref b 'is-powered #t) #f)))
-            (when (and (symbol? bsym) (or in-prog? unpowered?))
-              (hash-set! fp-unpow-or-inprog bsym (add1 (hash-ref fp-unpow-or-inprog bsym 0)))))))
-      (for ([(k cnt) (in-hash fp-unpow-or-inprog)])
-        (hash-set! m k (max (hash-ref m k 0) (+ (ht-int rdy k 0) cnt)))))
-    (define in-prog-etas-lt (macro-step-input-in-progress-etas-sec input))
-    (when (hash? in-prog-etas-lt)
-      (for ([(k eta-v) (in-hash in-prog-etas-lt)])
-        (when (and (symbol? k) (real? eta-v) (>= eta-v 0.0))
-          (define nd (lookup-sc2-tech-node k))
-          (when (and nd (memq (sc2-tech-node-kind nd) '(build morph-bldg addon expand)))
-            (hash-set! m k (max (hash-ref m k 0) (+ (ht-int rdy k 0) 1)))))))
+    (define m (hash-copy live-total-bldg-counts-base))
     (for ([req (in-list (ledger-committed-requests ledger))])
       (when (memq (ledger-request-action-kind req) '(build morph-bldg addon expand))
         (define id (ledger-request-id req))
@@ -6232,7 +6312,7 @@
                      2.0))
             (and (eq? race 'Zerg)
                  (not (eq? enemy-race 'Zerg))
-                 (not (and zerg-anti-mass-stalker-main? (eq? raw-act-sym 'lurker-den)))
+                 (not (and zerg-anti-mass-stalker-main? (memq raw-act-sym '(lurker-den infestation-pit hive)))) ; physics: W59-P0-2A keep ZvP Lurker+Hive active vs Blink Stalker+Colossus (#5185751)
                  (not (and zvt-heavy-tank-hive-escalation? (memq raw-act-sym '(infestation-pit hive)))) ; physics: W55-P0-1C >= 6 Siege Tanks past 9:00 never defers Hive behind +2 Evo
                  (memq raw-act-sym '(lurker-den ultralisk-cavern infestation-pit hive))
                  (or (> (ledger-open-slot-count ledger 'evolution-chamber) 0) ; physics: >= 1 idle Evolution Chamber waiting for +2
@@ -8154,7 +8234,17 @@
     (try-promote-tech! 'hydralisk-den 'T1-core 'anti-storm-lurker-tech)
     (try-promote-tech! 'lurker-den 'T1-core 'anti-storm-lurker-tech)
     (when (or (and (>= r-bases 4) (>= workers 60)) ; pro-data: >= 4 bases & >= 60w chains Hive -> Ultralisk Cavern
-              (and enemy-bio-tank-confirmed? (>= e-tank-cnt-main 3.0) (>= r-bases 3) (>= workers 52))) ; pro-data: >= 52w unlocks Viper + Seismic Spines vs Tank lines
+              (and enemy-bio-tank-confirmed? (>= e-tank-cnt-main 3.0) (>= r-bases 3) (>= workers 52)) ; pro-data: >= 52w unlocks Viper + Seismic Spines vs Tank lines
+              (and (eq? enemy-race 'Protoss)
+                   (>= t-bases 3)
+                   (>= workers 42) ; pro-data: W59-P0-2A >= 42w on 3+ bases chains InfestationPit -> Hive for Lurker range + Viper Abduct vs Colossus/Storm/Stalker (#5185751)
+                   (or (and (> (count-equivalent-structures rdy 'lurker-den) 0)
+                            (or (>= (count-equivalent-units units 'lurker) 2) ; physics: >= 2 Lurkers justify Hive for Seismic Spines + Viper without starving initial defense
+                                (>= (ht-fl enemy-dist 'colossus 0.0) 2.0) ; physics: >= 2 Colossi demand Viper Abduct once Lurker Den is ready
+                                (>= e-storm-cnt-main 2.0) ; physics: >= 2 High Templars demand 10t Seismic Spines + Viper
+                                zerg-anti-mass-stalker-main?)) ; physics: >= 12 Blink Stalkers (+ Colossus) chains Hive once Lurker Den is ready
+                       (and (>= (ht-fl enemy-dist 'colossus 0.0) 2.0)
+                            (>= workers 50))))) ; pro-data: >= 50w vs >= 2 Colossi chains InfestationPit -> Hive for Viper Abduct directly
       (try-promote-tech! 'infestation-pit 'T1-core 'anti-storm-hive-tech)
       (when (> (count-equivalent-structures rdy 'infestation-pit) 0)
         (try-promote-tech! 'hive 'T1-core 'anti-storm-hive-tech))
@@ -8182,7 +8272,12 @@
     (try-promote-tech! 'hydralisk-den 'T1-core 'anti-stalker-lurker-tech)
     (when (and (> (count-equivalent-structures rdy 'hydralisk-den) 0)
                (>= workers (+ (* 2 SC2-IDEAL-WORKERS-PER-MINERAL-LINE) 4))) ; pro-data: >= 36w morphs Lurker Den once Hydralisk Den is ready
-      (try-promote-tech! 'lurker-den 'T1-core 'anti-stalker-lurker-tech)))
+      (try-promote-tech! 'lurker-den 'T1-core 'anti-stalker-lurker-tech))
+    (when (and (> (count-equivalent-structures rdy 'lurker-den) 0)
+               (>= workers 42)) ; pro-data: W59-P0-2A >= 42w with ready Lurker Den chains InfestationPit -> Hive for Seismic Spines + Viper (#5185751)
+      (try-promote-tech! 'infestation-pit 'T1-core 'anti-storm-hive-tech)
+      (when (> (count-equivalent-structures rdy 'infestation-pit) 0)
+        (try-promote-tech! 'hive 'T1-core 'anti-storm-hive-tech))))
   (define hold-broodlord-tech-for-seismic-or-lurker1?
     (and (> (count-equivalent-structures rdy 'lurker-den) 0)
          (> (count-equivalent-structures rdy 'hive) 0)
@@ -8811,8 +8906,8 @@
         (define block-zerg-deficit-t3?
           (and zerg-t1-pressure-deficit?
                (not (and zerg-anti-mass-stalker-main?
-                         (or (eq? u 'lurker)
-                             (memq prereq-act-s '(lurker-den lurker-den-mp)))))
+                         (or (memq u '(lurker viper))
+                             (memq prereq-act-s '(lurker-den lurker-den-mp infestation-pit hive)))))
                (or (memq u '(lurker viper infestor ultralisk brood-lord))
                    (memq prereq-act-s '(lurker-den lurker-den-mp infestation-pit hive)))))
         (define hold-thor-armory-before-viking1?
@@ -9575,12 +9670,25 @@
          (not (memq 'psi-storm p-upgs))
          (not (memq 'psistorm-tech p-upgs))
          (> (- enemy-tot-val enemy-air-val) 0.0))) ; physics: non-empty enemy ground army schedules Psi Storm immediately on ready TemplarArchive
+  ;; W59-P0-2B (#5187910): Hive + LurkerDen ready with >= 2 live Lurkers unconditionally promotes
+  ;; Seismic Spines & Adaptive Talons to T1-core regardless of low worker count in defensive Lurker holds!
+  (define ready-hive-lurker-upg-uncond?
+    (and (eq? race 'Zerg)
+         (not (eq? posture 'defend-worker-rush))
+         (not acute-main-breach-upg?)
+         (> (count-equivalent-structures rdy 'hive) 0)
+         (> (count-equivalent-structures rdy 'lurker-den) 0)
+         (> (ledger-open-slot-count ledger 'lurker-den) 0)
+         (>= (count-equivalent-units units 'lurker) 2) ; physics: >= 2 standing Lurkers unlock Seismic Spines & Adaptive Talons at T1-core
+         (or (upg-not-started-or-higher? 'seismic-spines)
+             (upg-not-started-or-higher? 'adaptive-talons))))
   (define step5-idle-bay-only-under-pressure?
     (and idle-ready-bay-lvl1-start?
          imminent-home-danger?
          (not mature-econ-upg-override?)
          (not foundational-pressure-ready?)
          (not ready-ta-psi-storm-uncond?)
+         (not ready-hive-lurker-upg-uncond?)
          (not step5-zerg-evo-push-ok?)))
   (when (and (not (and suspect-corner-float?
                        (< ally-flyer-aa-sup 8.0)
@@ -9589,15 +9697,18 @@
                  mature-econ-upg-override?
                  idle-ready-bay-lvl1-start?
                  ready-ta-psi-storm-uncond?
+                 ready-hive-lurker-upg-uncond?
                  (and post-opening-or-handoff? (> best-foundational-upg-roi 0.0)))
              (or (not imminent-home-danger?)
                  mature-econ-upg-override?
                  foundational-pressure-ready?
                  ready-ta-psi-storm-uncond?
+                 ready-hive-lurker-upg-uncond?
                  step5-zerg-evo-push-ok?
                  idle-ready-bay-lvl1-start?)
              (or (> best-foundational-upg-roi 0.0) ; physics: positive ROI on Stimpack/Shield/Charge/Storm/Hooks schedules immediately!
                  ready-ta-psi-storm-uncond?
+                 ready-hive-lurker-upg-uncond?
                  (>= ally-sup s-safe)
                  (>= workers 34) ; pro-data: >= 34w unlocks +1/+2 & secondary unit upgrades when home is safe
                  step5-zerg-evo-push-ok?
@@ -9714,6 +9825,7 @@
                      (or (not (eq? up 'flux-vanes)) (not (or pvt-cvw-mech-main? pvp-zero-void-ray-main?))))) ; physics: W58-P0-3C(iii) suppress VoidRay speed upgrade when VoidRays zeroed
               (remove-duplicates
                (append (if ready-ta-psi-storm-uncond? '(psi-storm) '())
+                       (if ready-hive-lurker-upg-uncond? '(seismic-spines adaptive-talons) '())
                        (if capital-or-heavy-air-active?
                            (append pos-roi-upgs comp-upgs live-army-upgs filtered-chain-upgs)
                            (append zerg-melee1-extra-upgs pos-roi-upgs live-army-upgs comp-upgs chain-upgs))))))
@@ -9742,6 +9854,7 @@
                (and (> (count-equivalent-structures tot 'lair) 0)
                     (or (and zerg-any-wep1-started? (not zerg-any-wep2-started?))
                         (and zerg-arm1-started? (not zerg-arm2-started?)))))))
+    (define ally-air-sup-s5 (if (eq? race 'Zerg) (ally-air-combat-supply race units) 0.0))
     (define (zerg-evo-scaling-bonus up)
       (+ (cond
            [(and (eq? up 'seismic-spines)
@@ -9755,7 +9868,14 @@
                      (and (>= (ht-fl comp-mix 'lurker 0.0) 0.08)
                           (or (not (and (> zerg-open-evo-slots 0) zerg-plus12-pair-unstarted?))
                               (>= (resource-ledger-avail-gas ledger) 375))))) ; physics: standing Lurkers or funded +2 ranks Seismic/Talons #1
-            (if (eq? up 'seismic-spines) 2250.0 2050.0)]
+            (cond
+              [(eq? up 'seismic-spines) 2250.0] ; physics: Range 10 Seismic Spines ranks #1 on ready Hive+LurkerDen
+              [(and (>= workers 42) ; pro-data: finish open-Evo +2/+2 alongside Seismic Spines before Adaptive Talons on >=42w macro
+                    (> zerg-open-evo-slots 0)
+                    zerg-plus12-pair-unstarted?
+                    (< (resource-ledger-avail-gas ledger) 375)) ; physics: < 375G (225G +2 Armor + 150G Talons) starts open Evo +2 first
+               0.0]
+              [else 2050.0])]
            [else 0.0])
          (if (and (or (> zerg-open-evo-slots 0) ; physics: >= 1 open Evolution Chamber slot
                       (and (> (slot-busy-wait-sec ledger 'evolution-chamber) 0.0)
@@ -9793,7 +9913,7 @@
                      0) ; physics: >= 1 open Spire / Greater Spire research slot
                   (memq up '(zerg-flyer-weapons-1 zerg-flyer-weapons-2 zerg-flyer-weapons-3
                              zerg-flyer-armor-1 zerg-flyer-armor-2 zerg-flyer-armor-3))
-                  (>= (ally-air-combat-supply race units) 8.0)) ; physics: >= 8.0 allied flyer supply justifies parallel Spire upgrades
+                  (>= ally-air-sup-s5 8.0)) ; physics: >= 8.0 allied flyer supply justifies parallel Spire upgrades
              420.0 ; governor-param: keep open Spire researching Flyer +1/+2/+3 in parallel with Evolution Chambers
              0.0)
          (if (and (eq? race 'Zerg)
@@ -9833,15 +9953,12 @@
              140.0 ; governor-param: keep idle Forge/EBay/Armory scaling upgrades active on schedule (preserves Weapons > Armor order)
              0.0)))
     (define candidate-upgs
-      (sort raw-candidate-upgs
-            (lambda (a b)
-              (define roi-a (+ (ht-fl upg-roi-ht a -250.0)
-                               (if (memq a filtered-chain-upgs) 25.0 0.0)
-                               (zerg-evo-scaling-bonus a)))
-              (define roi-b (+ (ht-fl upg-roi-ht b -250.0)
-                               (if (memq b filtered-chain-upgs) 25.0 0.0)
-                               (zerg-evo-scaling-bonus b)))
-              (> roi-a roi-b))))
+      (sort raw-candidate-upgs >
+            #:key (lambda (a)
+                    (+ (ht-fl upg-roi-ht a -250.0)
+                       (if (memq a filtered-chain-upgs) 25.0 0.0)
+                       (zerg-evo-scaling-bonus a)))
+            #:cache-keys? #t))
 
     (define max-concurrent-upgs0
       (cond
@@ -9867,8 +9984,8 @@
         [(< workers 42) 2] ; pro-data: <= 2 concurrent upgrades below 42w preserves 6m army/worker curve
         [else 3])) ; pro-data: <= 3 concurrent upgrades at >= 42w on 2 bases
     (define max-concurrent-upgs
-      (if ready-ta-psi-storm-uncond?
-          (max max-concurrent-upgs0 (add1 (length p-upgs))) ; physics: W55-P0-1A ready TemplarArchive never waits for Forge/Twilight queue cap
+      (if (or ready-ta-psi-storm-uncond? ready-hive-lurker-upg-uncond?)
+          (max max-concurrent-upgs0 (add1 (length p-upgs))) ; physics: W55-P0-1A + W59-P0-2B ready TA / Hive+LurkerDen never waits for Forge/Evo queue cap
           max-concurrent-upgs0))
     (define open-cap-aa-slots-step5
       (+ (ledger-open-slot-count ledger 'stargate)
@@ -9910,7 +10027,8 @@
       (when (and (or prev-done? prev-finishing-soon?)
                  (or (not step5-idle-bay-only-under-pressure?)
                      (idle-ready-bay-lvl1-weapons-sym? up)
-                     (and ready-ta-psi-storm-uncond? (eq? up 'psi-storm))) ; physics: under pressure with idle ready bay/TA, fast-track +1 Weapons / Psi Storm
+                     (and ready-ta-psi-storm-uncond? (eq? up 'psi-storm))
+                     (and ready-hive-lurker-upg-uncond? (memq up '(seismic-spines adaptive-talons)))) ; physics: under pressure, fast-track +1 Weapons / Psi Storm / Hive Lurker upgs
                  (or (null? scheduled-upgs-rev)
                      (>= (resource-ledger-avail-min ledger) 200)) ; physics: keep mineral liquidity for army after 1st upg
                  (not (tech-satisfied? up rdy tot units r-upgs p-upgs 1))
@@ -9946,6 +10064,8 @@
                                  zerg-ground-armor-1 zerg-ground-armor-2 zerg-ground-armor-3)))))
           (define ready-ta-psi-storm-this-upg?
             (and ready-ta-psi-storm-uncond? (eq? up 'psi-storm)))
+          (define ready-hive-lurker-this-upg?
+            (and ready-hive-lurker-upg-uncond? (memq up '(seismic-spines adaptive-talons))))
           (define zerg-hive-plus3-chain?
             (and (eq? race 'Zerg)
                  (> (count-equivalent-structures rdy 'hive) 0)
@@ -9995,6 +10115,7 @@
                  (< (resource-ledger-avail-min ledger) 350))) ; physics: >= 350M surplus funds both T2 upgrade and Drone wave
           (define upg-tier
             (if (or ready-ta-psi-storm-this-upg? ; physics: W55-P0-1A unconditional T1-core Psi Storm on ready TemplarArchive
+                    ready-hive-lurker-this-upg? ; physics: W59-P0-2B unconditional T1-core Seismic Spines / Adaptive Talons on ready Hive+LurkerDen (#5187910)
                     zerg-dual-evo-open-slot-save?
                     on-schedule-bay-scaling-upg?
                     (and (not zerg-peaceful-drone-ramp-guard?)
@@ -10036,6 +10157,7 @@
                0))
           (define step5-core-hm
             (if (or ready-ta-psi-storm-this-upg? ; physics: W55-P0-1A ready TemplarArchive schedules Psi Storm ahead of Robo/Stargate filler
+                    ready-hive-lurker-this-upg? ; physics: W59-P0-2B ready Hive+LurkerDen schedules Seismic Spines / Adaptive Talons at T1-core (#5187910)
                     (and capital-or-heavy-air-active?
                          (>= ally-sup (* 0.75 s-safe)) ; governor-param: >= 0.75x AA parity unlocks dual-Armory ship/vehicle upgrades
                          (>= r-bases 3)) ; pro-data: >= 3 bases anti-capital upgrade scaling
@@ -10055,6 +10177,7 @@
                                                   #:suppressed-units suppressed-units)))
           (define starving-open-first-splash-slot?
             (and (not ready-ta-psi-storm-this-upg?) ; physics: W55-P0-1A ready TemplarArchive never stalls Psi Storm behind Robo/Gateway filler
+                 (not ready-hive-lurker-this-upg?) ; physics: W59-P0-2B ready Hive+LurkerDen never stalls Seismic/Talons behind Evo/Viper reserves (#5187910)
                  (or (and (> step5-core-hm 0)
                           (not (memq up '(warp-gate-research charge psi-storm stimpack combat-shield metabolic-boost)))
                           (< (resource-ledger-avail-min ledger)
@@ -10219,6 +10342,15 @@
                                       (and gas-or-busy-evo-ok?
                                            (memq up '(adaptive-talons seismic-spines))
                                            (>= lurker-sup-lp 6.0)) ; physics: >= 6.0 standing Lurker supply exempts Hive Lurker upgrades
+                                      (and gas-or-busy-evo-ok?
+                                           (memq up '(grooved-spines muscular-augments))
+                                           (or (not zerg-plus12-pair-unstarted?)
+                                               (= cur-open-evo-slots 0)
+                                               (>= avail-g-now (+ ug-cost 150))) ; physics: start open Evo +1/+2 first unless gas funds both
+                                           (or (>= hydra-sup-lp 4.0) ; physics: W59-P0-2B >= 2 live Hydralisks (4.0 supply) exempts Range/Speed (#5185751)
+                                               (>= (ht-int (macro-step-input-produced-unit-counts input) 'hydralisk 0) 4) ; physics: >= 4 produced Hydras survives attrition
+                                               (and (>= (ht-fl comp-mix 'hydralisk 0.0) 0.10)
+                                                    (>= workers 50)))) ; pro-data: >= 50w post-3-base Drone ramp pre-researches Hydra upgrades before Hydras spawn
                                       (and gas-or-busy-evo-ok?
                                            (memq up '(zerg-flyer-weapons-1 zerg-flyer-weapons-2 zerg-flyer-weapons-3
                                                       zerg-flyer-armor-1 zerg-flyer-armor-2 zerg-flyer-armor-3))
@@ -10395,8 +10527,10 @@
                         4 ; governor-param: <= 4 total escrows keeps idle Evolution Chamber funded alongside Hive/T3 tech
                         (if (>= workers dual-upg-w) 3 1))) ; governor-param: <= 1 total escrow early; <= 3 on mature economy
                   (when (and (not (slot-has-active-reservation? ledger uslot))
-                             (< existing-upg-resvs max-upg-resvs)
-                             (<= (length (resource-ledger-reservations ledger)) max-tot-resvs)
+                             (or ready-ta-psi-storm-this-upg?
+                                 ready-hive-lurker-this-upg?
+                                 (and (< existing-upg-resvs max-upg-resvs)
+                                      (<= (length (resource-ledger-reservations ledger)) max-tot-resvs)))
                              (not (and (eq? race 'Zerg)
                                        (or (not foundational-combat-upg?)
                                            (and (eq? up 'glial-reconstitution)
@@ -10410,13 +10544,16 @@
                                        (< (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost unode))
                                        (>= (resource-ledger-avail-gas ledger) 250))) ; physics: >= 250G gas float feeds Larva units instead of locking minerals
                              (or ready-ta-psi-storm-this-upg?
+                                 ready-hive-lurker-this-upg?
                                  mature-scaling-save-ok?
                                  (>= upg-w-fund CC-FUND-RES-DISCOUNT-FLOOR))
                              (or ready-ta-psi-storm-this-upg?
+                                 ready-hive-lurker-this-upg?
                                  foundational-combat-upg?
                                  mature-scaling-save-ok?
                                  (< eff-raid-anchor-urg 450.0)) ; physics: protect early <3b gas vs mobile raiders
                              (or ready-ta-psi-storm-this-upg?
+                                 ready-hive-lurker-this-upg?
                                  (and foundational-combat-upg? (> u-roi 0.0))
                                  mature-scaling-save-ok?
                                  (and (>= g-upgrades CC-GOAL-UPG-RESERVE-FLOOR)
@@ -11368,11 +11505,15 @@
            (if heavy-armored-capital-air?
                (case race
                  [(Zerg)    '(corruptor)]
-                 [(Protoss) '(tempest void-ray carrier)]
+                 [(Protoss) (if (or pvt-cvw-mech-main? pvp-zero-void-ray-main?)
+                                '(tempest carrier) ; physics: W59-P0-2D suppressed VoidRay does not satisfy armored anti-BC AA -> chains FleetBeacon for Tempest (#5185284)
+                                '(tempest void-ray carrier))]
                  [else      '(viking-fighter thor battlecruiser)])
                (case race
                  [(Zerg)    '(corruptor hydralisk mutalisk)]
-                 [(Protoss) '(stalker phoenix void-ray tempest carrier)]
+                 [(Protoss) (if (or pvt-cvw-mech-main? pvp-zero-void-ray-main?)
+                                '(stalker phoenix tempest carrier) ; physics: W59-P0-2D exclude suppressed VoidRay from ready AA check
+                                '(stalker phoenix void-ray tempest carrier))]
                  [else      '(viking-fighter thor battlecruiser cyclone ghost)]))))
   ;; Step 4b Anti-Capital-Air Tech Escrow (`#382` Rank 3.3): when `enemy-armored-air-val >= 800`
   ;; and dedicated anti-capital air (`corruptor` / `void-ray`+`tempest` / `viking-fighter`) is NOT yet ready,
@@ -11400,7 +11541,9 @@
           [(Zerg)    (if anti-muta-sat-main?
                          '(corruptor hydralisk queen)
                          '(corruptor mutalisk hydralisk queen))]
-          [(Protoss) '(void-ray phoenix tempest carrier stalker archon)]
+          [(Protoss) (if (or pvt-cvw-mech-main? pvp-zero-void-ray-main?)
+                         '(tempest phoenix carrier stalker archon) ; physics: W59-P0-2D do not build suppressed VoidRays even for corner-float sweep
+                         '(void-ray phoenix tempest carrier stalker archon))]
           [else      '(viking-fighter liberator battlecruiser thor marine)])
         (case race
           [(Zerg)    (cond
@@ -11416,9 +11559,11 @@
                        [pvp-zero-void-ray-main?
                         '(tempest stalker archon carrier)] ; physics: W58-P0-3C(iii) zero Void Rays in PvP vs >= 4 Tempests or >= 12 Stalkers (#5185752)
                        [pvt-cvw-mech-main?
-                        '(stalker archon tempest carrier)] ; physics: W57-P1-4 zero Void Rays vs Cyclone+Viking+WidowMine Mech (#5185275)
+                        (if (>= confirmed-bc-cnt-main 1.0)
+                            '(tempest stalker archon high-templar carrier) ; physics: W59-P0-2D anti-BC vs Thor/Viking/CVW Mech routes Stargate strictly to Tempest (#5185284)
+                            '(stalker archon tempest carrier))] ; physics: W57-P1-4 zero Void Rays vs Cyclone+Viking+WidowMine Mech (#5185275)
                        [(>= confirmed-bc-cnt-main 1.0)
-                        '(void-ray tempest stalker carrier archon)] ; physics: confirmed Battlecruiser prioritizes VoidRay+Tempest+BlinkStalker
+                        '(void-ray tempest stalker carrier archon)] ; physics: pure early Battlecruiser prioritizes VoidRay+Tempest+BlinkStalker
                        [prefer-armored-aa?
                         (if (<= enemy-light-air-val (* 0.25 (max 1.0 enemy-armored-air-val))) ; physics: omit Light-only Phoenix vs pure Armored air
                             '(tempest void-ray stalker archon carrier)
@@ -11492,7 +11637,8 @@
               prefer-armored-aa?
               (<= enemy-light-air-val (* 0.25 (max 1.0 enemy-armored-air-val))) ; physics: <= 25% Light air -> use VoidRay/Tempest
               (or (tech-prereqs-ready? 'tempest rdy units r-upgs)
-                  (tech-prereqs-ready? 'void-ray rdy units r-upgs))))
+                  (and (not (or pvt-cvw-mech-main? pvp-zero-void-ray-main?))
+                       (tech-prereqs-ready? 'void-ray rdy units r-upgs)))))
        (define drop-fragile-muta?
          (and (eq? race 'Zerg)
               (or anti-muta-sat-main?
@@ -11810,6 +11956,13 @@
             (> (count-equivalent-structures rdy 'greater-spire) 0) ; physics: ready GreaterSpire required
             (> (count-equivalent-units units 'corruptor) 0) ; physics: live Corruptor morph parent required
             (> (ledger-open-slot-count ledger 'corruptor) 0) ; physics: open Corruptor morph slot required
+            gas-65-ok?)]
+      [(mutalisk)
+       (and (eq? race 'Zerg)
+            (> (+ (count-equivalent-structures rdy 'spire)
+                  (count-equivalent-structures rdy 'greater-spire)) 0) ; physics: ready Spire/GreaterSpire required
+            (> (ledger-open-slot-count ledger 'larva) 0) ; physics: open Larva slot required
+            (< (macro-step-input-supply-used input) 196) ; physics: never lock Mutalisk gas escrow at near-200 maxout
             gas-65-ok?)]
       [(tempest)
        (and (eq? race 'Protoss)

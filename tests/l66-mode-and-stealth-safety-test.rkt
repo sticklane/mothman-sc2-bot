@@ -147,7 +147,8 @@
               (null? (mode-stealth-plan-directives p2))
               (format "got=~a" (mode-stealth-plan-directives p2)))
 
-  ;; Widow Mine (498 -> 2095 burrow <= 11.0t; 500 -> 2097 unburrow needs >= 66f clear AND > 12t from TH)
+  ;; W59-P0-3A: Widow Mine (498 -> 2095 burrow <= 11.0t; 500 -> 2097 unburrow strictly requires
+  ;; >= 358f dwell, > 20.0t clear of both visible & 15s remembered enemies, > 12t from TH, & army > 18t)
   (define wm-unbur (mk-info 303 498 100.0 100.0 #:combat? #t))
   (define e-near-wm (mk-info 403 48 108.0 100.0 #:combat? #t)) ;; 8.0t <= 11.0t
   (define pw1 (plan-mode-and-stealth-safety!
@@ -156,24 +157,44 @@
               (and (= (length (mode-stealth-plan-directives pw1)) 1)
                    (= (ms-directive-ability-id (first (mode-stealth-plan-directives pw1))) 2095)))
 
-  ;; Now burrowed (500), enemy gone at loop 1150 (only 50f < 66f clear) -> holds burrowed!
+  ;; Now burrowed (500), enemy gone at loop 1300 (200f < 358f dwell AND remembered <= 15s!) -> holds burrowed!
   (define wm-bur (mk-info 303 500 100.0 100.0 #:burrowed? #t #:combat? #t))
   (define pw2 (plan-mode-and-stealth-safety!
-               st #:loop 1150 #:self-units (list wm-bur) #:enemy-units '()))
-  (check-true "L66-MS-2d-widow-mine-holds-before-66f-clear"
+               st #:loop 1300 #:self-units (list wm-bur) #:enemy-units '()))
+  (check-true "L66-MS-2d-widow-mine-holds-before-358f-dwell"
               (null? (mode-stealth-plan-directives pw2)))
 
-  ;; At loop 1170 (>= 66f clear), friendly TownHall 8.0t away (<= 12.0t) -> STILL holds mineral-line defense!
+  ;; Visible enemy at 18.0t (<= 20.0t clear radius) at loop 1460 (>= 358f) -> STILL holds burrowed!
+  (define e-18t-wm (mk-info 404 48 118.0 100.0 #:combat? #t)) ;; 18.0t <= 20.0t
+  (define pw2b (plan-mode-and-stealth-safety!
+                st #:loop 1460 #:self-units (list wm-bur) #:enemy-units (list e-18t-wm)))
+  (check-true "W59-P0-3A-widow-mine-holds-visible-enemy-within-20t"
+              (null? (mode-stealth-plan-directives pw2b)))
+
+  ;; Enemy steps into fog at loop 1560 (100f < 336f remembered TTL & < 358f since refresh) -> STILL holds burrowed!
+  (define pw2c (plan-mode-and-stealth-safety!
+                st #:loop 1560 #:self-units (list wm-bur) #:enemy-units '()))
+  (check-true "W59-P0-3A-widow-mine-holds-remembered-enemy-15s"
+              (null? (mode-stealth-plan-directives pw2c)))
+
+  ;; At loop 1830 (>= 358f clear since 1460 & > 336f memory expiry), friendly TownHall 8.0t away (<= 12.0t) -> holds!
   (define th-near (mk-info 310 132 108.0 100.0 #:structure? #t #:townhall? #t))
   (define pw3 (plan-mode-and-stealth-safety!
-               st #:loop 1170 #:self-units (list wm-bur th-near) #:enemy-units '()))
+               st #:loop 1830 #:self-units (list wm-bur th-near) #:enemy-units '()))
   (check-true "L66-MS-2e-widow-mine-holds-near-townhall-12t"
               (null? (mode-stealth-plan-directives pw3)))
 
-  ;; Without nearby TownHall at loop 1170 (>= 66f clear) -> unburrows (2097)!
+  ;; At loop 1830 with nearby allied combat army (8.0t <= 18.0t) -> holds burrowed covering army!
+  (define ally-mar (mk-info 311 48 108.0 100.0 #:combat? #t))
+  (define pw3b (plan-mode-and-stealth-safety!
+                st #:loop 1830 #:self-units (list wm-bur ally-mar) #:enemy-units '()))
+  (check-true "W59-P0-3A-widow-mine-holds-near-allied-army-18t"
+              (null? (mode-stealth-plan-directives pw3b)))
+
+  ;; Without nearby TownHall/army at loop 1830 (>= 358f dwell & > 20.0t clear of visible/remembered) -> unburrows (2097)!
   (define pw4 (plan-mode-and-stealth-safety!
-               st #:loop 1170 #:self-units (list wm-bur) #:enemy-units '()))
-  (check-true "L66-MS-2f-widow-mine-unburrows-2097-after-66f-far-from-th"
+               st #:loop 1830 #:self-units (list wm-bur) #:enemy-units '()))
+  (check-true "L66-MS-2f-widow-mine-unburrows-2097-after-358f-far-from-th"
               (and (= (length (mode-stealth-plan-directives pw4)) 1)
                    (= (ms-directive-ability-id (first (mode-stealth-plan-directives pw4))) 2097))))
 

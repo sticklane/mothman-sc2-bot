@@ -1004,12 +1004,27 @@
                           (= (sc2-raw-unit-command-ability-id c) 2110)
                           (equal? (sc2-raw-unit-command-unit-tags c) '(905))))
                    uu-cmds))
-(check-true "widow-mine-burrowed-500-auto-unburrows-2097-when-clear"
-            (ormap (lambda (c)
-                     (and (sc2-raw-unit-command? c)
-                          (= (sc2-raw-unit-command-ability-id c) 2097)
-                          (equal? (sc2-raw-unit-command-unit-tags c) '(906))))
-                   uu-cmds))
+(check-true "widow-mine-burrowed-500-holds-0f-then-auto-unburrows-2097-after-358f-clear"
+            (let* ([held-at-0f?
+                    (not (ormap (lambda (c)
+                                  (and (sc2-raw-unit-command? c)
+                                       (= (sc2-raw-unit-command-ability-id c) 2097)
+                                       (equal? (sc2-raw-unit-command-unit-tags c) '(906))))
+                                uu-cmds))]
+                   [obs-370f (make-test-obs
+                              2770 400 300
+                              (list (make-test-unit 900 86 1 32.0 32.0)
+                                    (make-test-unit 906 500 1 44.0 40.0)
+                                    (make-test-unit 911 48 1 60.0 60.0)
+                                    (make-test-unit 999 110 4 120.0 120.0)))]
+                   [cmds-370f (translate-bot-actions->sc2-raw-commands '() obs-370f)]
+                   [unburrowed-at-370f?
+                    (ormap (lambda (c)
+                             (and (sc2-raw-unit-command? c)
+                                  (= (sc2-raw-unit-command-ability-id c) 2097)
+                                  (equal? (sc2-raw-unit-command-unit-tags c) '(906))))
+                           cmds-370f)])
+              (and held-at-0f? unburrowed-at-370f?)))
 (check-true "four-marine-attack-unit-commands-coalesced-into-single-multi-tag-wire-cmd"
             (ormap (lambda (c)
                      (and (sc2-raw-unit-command? c)

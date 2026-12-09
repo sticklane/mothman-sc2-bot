@@ -7731,19 +7731,32 @@
             (cons hp acc))))
     (define dir-ux (if prefer-forward? away-ux rear-ux))
     (define dir-uy (if prefer-forward? away-uy rear-uy))
-    (define ring-cands
-      (for*/list ([hp (in-list hub-pts)]
-                  #:do [(define hx (car hp))
-                        (define hy (cdr hp))]
-                  [r (in-list '(5.5 6.5 7.5 8.5 9.5 4.5 11.0))] ; physics: Hatchery creep radius 8..12t concentric rings
-                  [ang-deg (in-list '(0 30 -30 60 -60 90 -90 120 -120 150 -150 180))]) ; physics: 12-way angular scan
-        (define base-ang (atan dir-uy dir-ux))
+    (define base-ang (atan dir-uy dir-ux))
+    (define ang-vecs
+      (for/list ([ang-deg (in-list '(0 30 -30 60 -60 90 -90 120 -120 150 -150 180))]) ; physics: 12-way angular scan
         (define ang (+ base-ang (* ang-deg (/ pi 180.0)))) ; physics: degrees to radians
-        (cons (+ hx (* r (cos ang)))
-              (+ hy (* r (sin ang))))))
-    (or (first-valid ring-cands main-h grids-ok? 2.1) ; physics: 2.1t mining lane clearance on main plateau
-        (first-valid ring-cands nat-h grids-ok? 2.1) ; physics: 2.1t mining lane clearance on natural plateau
-        (first-valid ring-cands #f grids-ok? 1.5) ; physics: 1.5t tight crept ring clearance
+        (cons (cos ang) (sin ang))))
+    (define (first-valid-hubs tgt-h req-terr? corr-min)
+      (for*/first ([hp (in-list hub-pts)]
+                   #:do [(define hx (car hp))
+                         (define hy (cdr hp))]
+                   [r (in-list '(5.5 6.5 7.5 8.5 9.5 4.5 11.0))] ; physics: Hatchery creep radius 8..12t concentric rings
+                   [av (in-list ang-vecs)]
+                   #:do [(define sx (snap-fn (+ hx (* r (car av)))))
+                         (define sy (snap-fn (+ hy (* r (cdr av)))))]
+                   #:when (and (site-creep-ok? sx sy)
+                               (simcity-site-valid? canon sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
+                                                    grids-ok? w h pref bref href tgt-h
+                                                    #:corridors corridors
+                                                    #:corridor-min-dist corr-min
+                                                    #:require-terrain? req-terr?
+                                                    #:phys-grid phys-grid
+                                                    #:addon-grid addon-grid
+                                                    #:res-grid res-grid)))
+        (cons sx sy)))
+    (or (first-valid-hubs main-h grids-ok? 2.1) ; physics: 2.1t mining lane clearance on main plateau
+        (first-valid-hubs nat-h grids-ok? 2.1) ; physics: 2.1t mining lane clearance on natural plateau
+        (first-valid-hubs #f grids-ok? 1.5) ; physics: 1.5t tight crept ring clearance
         (for*/first ([hp (in-list hub-pts)]
                      #:do [(define hx (car hp))
                            (define hy (cdr hp))]
@@ -7757,7 +7770,10 @@
                                                       grids-ok? w h pref bref href #f
                                                       #:corridors corridors
                                                       #:corridor-min-dist 1.2 ; physics: emergency crept lane clearance
-                                                      #:require-terrain? grids-ok?)))
+                                                      #:require-terrain? grids-ok?
+                                                      #:phys-grid phys-grid
+                                                      #:addon-grid addon-grid
+                                                      #:res-grid res-grid)))
           (cons sx sy))))
   ;; Resolve Natural/3rd choke frame strictly in the choke/spine branches that actually use it.
   (define (resolve-zerg-choke)
@@ -7824,7 +7840,10 @@
                                    (simcity-site-valid? canon sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
                                                         grids-ok? w h pref bref href main-h
                                                         #:corridors corridors
-                                                        #:corridor-min-dist 2.1))) ; physics: 2.1t mining lane clearance
+                                                        #:corridor-min-dist 2.1 ; physics: 2.1t mining lane clearance
+                                                        #:phys-grid phys-grid
+                                                        #:addon-grid addon-grid
+                                                        #:res-grid res-grid)))
              (cons sx sy))
            (pick-crept-base-ring #f))]
       ;; 2. EvolutionChamber: ZvP defaults to safe crept base ring unless `'natural-wall` is requested (pro 15.4% ZvP wall rate);

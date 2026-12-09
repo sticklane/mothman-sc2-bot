@@ -80,6 +80,7 @@
 (define BO-ZERG-FLOOD-ARMY-VAL     700.0) ; physics: >= 700.0 believed enemy army value pre-5:30 with early Roach/Speedling flood
 (define BO-ST-ZERG-EARLY-RW-HT     (make-weak-hasheq))
 (define BO-ST-FIRST-STEP-FR-HT     (make-weak-hasheq))
+(define BO-ST-CHEESE-GRADUATED-HT  (make-weak-hasheq))
 
 (define BO-BREACH-COMBAT-UNIT-SYMS
   '(marine marauder hellion cyclone siege-tank widow-mine viking-fighter viking
@@ -1731,11 +1732,28 @@
   (when (bo-front-result-branched-reason raw-front)
     (set-macro-engine-state-bo-branched-reason! st (bo-front-result-branched-reason raw-front)))
 
+  (define graduated-from-cheese-now?
+    (and (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+         (or override-released-cheese?
+             cheese-rush-emergency-grad?
+             cheese-deflected?
+             (and (bo-playbook? cur-active-pb)
+                  (bo-cheese-meta? (bo-playbook-cheese-meta cur-active-pb)))
+             (and (bo-playbook? prelim-pb)
+                  (bo-cheese-meta? (bo-playbook-cheese-meta prelim-pb))))))
+  (cond
+    [graduated-from-cheese-now?
+     (hash-set! BO-ST-CHEESE-GRADUATED-HT st #t)]
+    [(and was-uninitialized? (< frame 224)) ; physics: < 10.0s fresh match init clears stale weak-table entry
+     (hash-remove! BO-ST-CHEESE-GRADUATED-HT st)])
   (define eff-branch-reason
     (or (bo-front-result-branched-reason raw-front)
         (macro-engine-state-bo-branched-reason st)))
   (define cheese-followup-active?
-    (not (not (memq eff-branch-reason '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend enemy-air-or-cloak-tech?)))))
+    (and (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+         (or (not (not (memq eff-branch-reason
+                             '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend enemy-air-or-cloak-tech?))))
+             (hash-ref BO-ST-CHEESE-GRADUATED-HT st #f))))
   (define core-prereqs-ok?
     (core-opening-prereqs-satisfied? race world))
 
@@ -1760,8 +1778,10 @@
                            (>= frame BO-VC-PRE-SPAWN-STALL-FR)))) ; pro-data: >= 2:15 stalled/deflected vc P/Z cheese hands off immediately once core prereqs ready
              (and (eq? race 'Terran)
                   (or (>= frame BO-VC-T-BAILOUT-TRADE-FR) ; pro-data: >= 2:45 vc Terran followup hands off immediately to unclamped macro for Natural CC
-                      (and (eq? eff-branch-reason 'cheese-deflected-followup)
-                           (>= frame BO-VC-PRE-SPAWN-STALL-FR)))) ; pro-data: >= 2:15 stalled/deflected vc Terran proxy hands off immediately once Barracks ready
+                      (and (or (memq eff-branch-reason '(cheese-deflected-followup cheese-fallback-followup))
+                               (and (hash-ref BO-ST-CHEESE-GRADUATED-HT st #f)
+                                    (not (eq? eff-branch-reason 'cheese-rush-defend))))
+                           (>= frame BO-VC-PRE-SPAWN-STALL-FR)))) ; pro-data: >= 2:15 graduated/stalled vc Terran hands off once Barracks+OC ready
              (and (>= frame 4032) ; pro-data: >= 3:00 (4032f) post-fallback 2-base recovery hands off to full macro scaling (#5185025)
                   (>= (bo-eval-world-total-bases world) 2))
              (>= frame BO-CHEESE-REC-HANDOFF-FR))))
@@ -1909,7 +1929,8 @@
     (if cross-reactive-deescalated-ho? std-macro-pb next-pb))
   (when (and cross-reactive-deescalated-ho? eff-handoff?)
     (set-macro-engine-state-active-playbook! st std-macro-pb)
-    (set-macro-engine-state-bo-branched-reason! st #f))
+    (unless cheese-followup-active?
+      (set-macro-engine-state-bo-branched-reason! st #f)))
   (define synth-backbone-chain
     (if (and eff-handoff?
              (or cheese-followup-active? reactive-recovery-handoff?)
@@ -1972,11 +1993,17 @@
                                    (if orig-mb (min orig-mb cap-b) cap-b)))
                 (bo-handoff-spec #t (hasheq) synth-backbone-chain '() #f b3-hold-max-sec cap-b))))))
 
+  (define front-branch-reason
+    (let ([raw-br (or (bo-front-result-branched-reason raw-front)
+                      (macro-engine-state-bo-branched-reason st))])
+      (if (and cheese-followup-active?
+               (not (memq raw-br '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend))))
+          'cheese-fallback-followup
+          raw-br)))
   (define front
     (bo-front-result
      (if (and cross-reactive-deescalated-ho? eff-handoff?) std-macro-pb next-pb)
-     (or (bo-front-result-branched-reason raw-front)
-         (macro-engine-state-bo-branched-reason st))
+     front-branch-reason
      eff-handoff?
      eff-forced-posture
      (if eff-handoff? '() (bo-front-result-frontier-steps raw-front))

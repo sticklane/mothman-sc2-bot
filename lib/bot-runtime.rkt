@@ -7255,7 +7255,7 @@
     (when (and (> e-uid 0) (> e-res 0)) ; physics: non-zero SC2 ActionResult error
       (set-add! any-error-actor-ids e-uid)))
   (define all-ally-tumor-recs
-    (let* ([seen-tids (mutable-seteqv)]
+    (let* ([seen-tids (make-hasheqv)]
            [already-sanitized? (eq? (hash-ref obs '__sanitized? #f) #t)]
            [raw-ct (hash-ref raw-obs 'ally-creep-tumors (hash-ref obs 'ally-creep-tumors '()))]
            [extra-tumors
@@ -7271,11 +7271,15 @@
                  #:when (and (hash? r)
                              (memq (unit-type-sym r) '(creep-tumor creep-tumor-queen creep-tumor-burrowed))))
         (define tid (hash-ref r 'id 0)) ; physics: 0 null tag
-        (if (and (> tid 0) (not (set-member? seen-tids tid)))
-            (begin (set-add! seen-tids tid) (cons r acc))
+        (if (and (> tid 0) (not (hash-has-key? seen-tids tid)))
+            (begin (hash-set! seen-tids tid #t) (cons r acc))
             acc))))
   (let ([used-tumors (live-bot-runtime-used-creep-tumors rt)])
-    (when (set-mutable? used-tumors)
+    (when (and (set-mutable? used-tumors)
+               (or (<= (length all-ally-tumor-recs) 96) ; governor-param: <=96 active tumors tracks every step; >96 capped tumors cadence every 16f
+                   (not (hash-empty? tumor-attempt-ht))
+                   (not (set-empty? any-error-actor-ids))
+                   (= (modulo frame 16) 0))) ; governor-param: 16f (~0.71s) >96-tumor bookkeeping cadence
       (for ([b (in-list all-ally-tumor-recs)])
         (define tid (hash-ref b 'id 0)) ; physics: 0 null tag
         (define tsym (unit-type-sym b))
@@ -8538,8 +8542,6 @@
                            (+ (* 131 (exact-round (exact->inexact (hash-ref b 'x 0.0)))) ; governor-param: 131 hash prime
                               (exact-round (exact->inexact (hash-ref b 'y 0.0)))))) ; physics: 0.0 fallback coord
             (hash-count rej-sites-ht)
-            (hash-count ctable)
-            (length (in-progress-order-ledger-reserved-sites oledger))
             (length recent-bldg-death-sites)))
     (define simcity-memo-ht
       (let* ([l2s-sc (rt-l2-scratch rt)]
@@ -9065,11 +9067,22 @@
                              (<= (fast-dist2d ax ay nat-x nat-y) 14.0)))))) ; physics: <=14.0t Natural SimCity zone
          (define allow-choke-wall?
            (<= (fast-dist2d sim-bx sim-by base-x base-y) 10.0)) ; physics: <=10.0t Main/Natural frame only; never choke-wall 3rd..8th spillover
+         (define (near-sim-site? px py)
+           (or (<= (fast-dist2d sim-bx sim-by px py) 28.0) ; physics: <=28.0t local Main/base SimCity radius
+               (<= (fast-dist2d sim-nx sim-ny px py) 24.0))) ; physics: <=24.0t local Natural/choke SimCity radius
          (define local-reserved-pts
-           (filter (lambda (pt)
-                     (or (<= (fast-dist2d sim-bx sim-by (car pt) (cdr pt)) 28.0) ; physics: <=28.0t local Main/base SimCity radius
-                         (<= (fast-dist2d sim-nx sim-ny (car pt) (cdr pt)) 24.0))) ; physics: <=24.0t local Natural/choke SimCity radius
-                   step-reserved-pts))
+           (append
+            (filter (lambda (pt) (near-sim-site? (car pt) (cdr pt))) step-reserved-pts)
+            (for/list ([(_ck crec) (in-hash ctable)]
+                       #:when (and (vector? crec)
+                                   (memq (vector-ref crec 0) '(walking-to-reveal issued-build))
+                                   (near-sim-site? (vector-ref crec 5) (vector-ref crec 6))))
+              (cons (exact-round (* 2.0 (exact->inexact (vector-ref crec 5)))) ; physics: 0.5t lattice key
+                    (exact-round (* 2.0 (exact->inexact (vector-ref crec 6)))))) ; physics: 0.5t lattice key
+            (for/list ([rs (in-list (in-progress-order-ledger-reserved-sites oledger))]
+                       #:when (near-sim-site? (reserved-build-site-x rs) (reserved-build-site-y rs)))
+              (cons (exact-round (* 2.0 (exact->inexact (reserved-build-site-x rs)))) ; physics: 0.5t lattice key
+                    (exact-round (* 2.0 (exact->inexact (reserved-build-site-y rs)))))))) ; physics: 0.5t lattice key
          (define memo-key
            (list canon-b0 placement-dir allow-choke-wall?
                  (exact-round (* 2.0 sim-bx)) ; physics: 0.5t lattice key
@@ -12817,6 +12830,14 @@
            (set! step-pinned-inject-qtags pinned-qset-w52)
            (define claimed-inj-qtags (mutable-seteqv))
            (define claimed-inj-htags (mutable-seteqv))
+           ;; W59-P1-4C (#5187910 43.9m CreepQ=0/0 fix): When >= 3:00 (4032f) and 0 live Creep Tumors
+           ;; exist on the map, reserve at most 1 >=50e Queen on an already-injected Hatchery (never
+           ;; skipping Inject #1 on un-injected Hatcheries) to drop a bootstrap Creep Tumor.
+           (define zero-tumor-bootstrap-relief-w59?
+             (and (>= frame 4032) ; pro-data: >=3:00 (4032f) zero-tumor ZvZ/post-cheese bootstrap Creep Tumor relief
+                  (= total-live-map-tumors 0)))
+           (define raw-cq-tags-w59 (zerg-queen-ability-decision-creep-queen-tags qdec))
+           (define spared-bootstrap-creep-q? #f)
            (for ([pr (in-list (zerg-queen-ability-decision-inject-pairs qdec))])
              (define qtag (car pr))
              (define htag (cdr pr))
@@ -12853,15 +12874,28 @@
                         (let* ([qv (hash-ref q-inj-inflight-ht qtag #f)]
                                [qf (cond [(vector? qv) (vector-ref qv 0)] [(exact-integer? qv) qv] [else -9999])])
                           (and (>= frame qf) (< (- frame qf) 18)))))) ; pro-data: >=18f (~0.8s) human shift-click spacing avoids <=16f FP-6 dup-spam
+             (define spare-for-bootstrap-tumor-w59?
+               (and is-injected-now?
+                    zero-tumor-bootstrap-relief-w59?
+                    (not spared-bootstrap-creep-q?)
+                    (null? raw-cq-tags-w59)
+                    (not (hash-has-key? q-stack-ht qtag))
+                    (>= q-en 50.0) ; sc2-constant: >=50.0e preserves >=25.0e next-inject reserve after 1st tumor
+                    (hash? qrec)
+                    (not (eq? (hash-ref qrec 'close-combat? #f) #t))))
              (when (and (< (hatch-active-inject-count htag hrec) 2) ; sc2-constant: <=2 stacked injects per Hatchery
                         (not (set-member? claimed-inj-qtags qtag))
                         (not non-stack-inflight?)
                         (not stack-blocked?))
-               (set-add! claimed-inj-qtags qtag)
-               (set-add! claimed-inj-htags htag)
-               (if is-injected-now?
-                   (set! stacked-inj-pairs (cons pr stacked-inj-pairs))
-                   (set! uninjected-inj-pairs (cons pr uninjected-inj-pairs)))))
+               (cond
+                 [spare-for-bootstrap-tumor-w59?
+                  (set! spared-bootstrap-creep-q? #t)]
+                 [else
+                  (set-add! claimed-inj-qtags qtag)
+                  (set-add! claimed-inj-htags htag)
+                  (if is-injected-now?
+                      (set! stacked-inj-pairs (cons pr stacked-inj-pairs))
+                      (set! uninjected-inj-pairs (cons pr uninjected-inj-pairs)))])))
            (set! uninjected-inj-pairs (reverse uninjected-inj-pairs))
            (set! stacked-inj-pairs (reverse stacked-inj-pairs))
            ;; W50-P0-3 / W58-P1-4B: Follow-up stacked inject (`queue? = #t`, <=2 queued) ONLY by dedicated owner Queen after buff lands
@@ -12974,6 +13008,20 @@
                                       (exact->inexact (hash-ref hb 'x base-x))
                                       (exact->inexact (hash-ref hb 'y base-y)))
                          14.0)))) ; physics: <=14.0t home Hatchery inject Queen tether
+             (define near-injected-hatch-w59?
+               (for/or ([hb (in-list ready-zerg-hatches-w52)])
+                 (and (hatch-rec-injected? hb)
+                      (<= (fast-dist2d qx qy
+                                       (exact->inexact (hash-ref hb 'x base-x))
+                                       (exact->inexact (hash-ref hb 'y base-y)))
+                          18.0)))) ; physics: <=18.0t Queen near an already-injected Hatchery
+             (define near-uninjected-hatch-w59?
+               (for/or ([hb (in-list ready-zerg-hatches-w52)])
+                 (and (not (hatch-rec-injected? hb))
+                      (<= (fast-dist2d qx qy
+                                       (exact->inexact (hash-ref hb 'x base-x))
+                                       (exact->inexact (hash-ref hb 'y base-y)))
+                          14.0)))) ; physics: <=14.0t un-injected Hatchery keeps Inject #1 priority-0
              (define nearby-hatch-needs-stack?
                (for/or ([hb (in-list ready-zerg-hatches-w52)])
                  (define hid (hash-ref hb 'id 0))
@@ -12986,7 +13034,10 @@
                       (< (hatch-active-inject-count hid hb) 2)))) ; sc2-constant: <=2 queued inject stacks
              (cond
                [(set-member? claimed-inj-qtags qtag) #f]
-               [(and bootstrap-tumor-needed-w54?
+               [(and (or bootstrap-tumor-needed-w54?
+                         (and zero-tumor-bootstrap-relief-w59?
+                              near-injected-hatch-w59?
+                              (not near-uninjected-hatch-w59?)))
                      (not (hash-has-key? q-stack-ht qtag))
                      (>= q-en 50.0)) ; sc2-constant: >=50.0e keeps >=25.0e next-inject reserve after 1st bootstrap tumor
                 #t]
@@ -12996,7 +13047,25 @@
                [nearby-hatch-needs-stack?
                 (>= q-en 75.0)] ; sc2-constant: surplus Queen <=24t from unstacked Hatchery keeps >=50.0e
                [else #t]))
-           (define cq-tags (zerg-queen-ability-decision-creep-queen-tags qdec))
+           (define cq-tags
+             (if (and zero-tumor-bootstrap-relief-w59?
+                      (null? raw-cq-tags-w59)
+                      (not any-uninjected-hatch-ready?))
+                 (filter-map
+                  (lambda (u)
+                    (and (hash? u)
+                         (eq? (unit-type-sym u) 'queen)
+                         (not (eq? (hash-ref u 'close-combat? #f) #t))
+                         (not (queen-rec-injecting? u))
+                         (let ([qt (hash-ref u 'id 0)]
+                               [qx (exact->inexact (hash-ref u 'x nat-x))]
+                               [qy (exact->inexact (hash-ref u 'y nat-y))]
+                               [qe (exact->inexact (hash-ref u 'energy 0.0))])
+                           (and (> qt 0)
+                                (queen-creep-energy-allowed-w52? qt qx qy qe)
+                                qt))))
+                  ally-units)
+                 raw-cq-tags-w59))
            (when (and (pair? cq-tags) (not creep-cap-reached?) (< step-creep-spreads-emitted 4)) ; governor-param: <=4 creep spreads per step
              (define q-cd-ht
                (or (hash-ref (rt-l2-scratch rt) 'v2-queen-tumor-cd-ht #f)
@@ -16327,10 +16396,29 @@
     (for/sum ([eu (in-list (frame-perception-enemy-combat-units step-fp))] #:when (hash? eu))
       (define esym (fast-canonical-unit-sym (unit-type-sym eu)))
       (max 0.5 (exact->inexact (sc2-supply-cost esym 1))))) ; physics: SC2 supply cost of visible real enemy combat unit
+  (define vis-enemy-th-cnt-sw
+    (count (lambda (eb)
+             (and (hash? eb)
+                  (memq (fast-canonical-unit-sym (unit-type-sym eb))
+                        '(nexus command-center command-center-flying orbital-command orbital-command-flying
+                          planetary-fortress hatchery lair hive))))
+           enemy-bldgs))
+  (define enemy-active-bases-sw
+    (max vis-enemy-th-cnt-sw
+         (if owm-sum-step (opponent-world-summary-confirmed-bases owm-sum-step) 0)))
+  (define late-1base-closeout-sweep-sw?
+    (and (>= frame 26880) ; pro-data: >=20:00 (26880f) late-game 1-base closeout sweep horizon
+         (<= enemy-active-bases-sw 1) ; pro-data: <=1 active enemy base remaining
+         (or (= vis-enemy-th-cnt-sw 1) ; physics: confirmed lone visible enemy TownHall
+             (<= (if owm-sum-step (owm-estimated-enemy-bases owm-sum-step) 2) 1)))) ; pro-data: OWM confirms <=1 base (not unscouted mid-map contact)
+  (define eff-overwhelming-ratio-sw
+    (if late-1base-closeout-sweep-sw? 3.0 5.0)) ; governor-param: >=3.0x past 20:00 vs <=1-base turtle, else >=5.0x
   (define overwhelming-quiet-now?
     (and (>= ally-combat-sup 80.0) ; pro-data: >=80.0 allied combat supply decisive endgame army
-         (< vis-enemy-combat-sup-sw 12.0) ; pro-data: <12.0 visible enemy combat supply (stray Marine/SCV/poke)
-         (fl>= ally-army-val-step (fl* 5.0 (flmax 100.0 vis-enemy-combat-val-sw))))) ; pro-data: >=5.0x overwhelming army ratio (#5185190)
+         (or (< vis-enemy-combat-sup-sw 12.0) ; pro-data: <12.0 visible enemy combat supply (stray Marine/SCV/poke)
+             late-1base-closeout-sweep-sw?) ; pro-data: <=1-base enemy turtled past 20:00 unlocks 3.0x closeout sweep
+         (fl>= ally-army-val-step
+               (fl* eff-overwhelming-ratio-sw (flmax 100.0 vis-enemy-combat-val-sw))))) ; pro-data: >=3.0x/5.0x overwhelming army ratio
   (define overwhelming-quiet-since-f
     (cond
       [(not overwhelming-quiet-now?)

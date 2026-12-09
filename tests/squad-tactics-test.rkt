@@ -2369,6 +2369,83 @@
      (check-not-false st-tpo "W58-P0-2B: 3 outnumbered Tempests (<0.85x vs 5 Tempests + 6 Stalkers) trigger rear muster standoff")
      (check-true (>= (d2 89.5 79.8 (car st-tpo) (cdr st-tpo)) 15.5)
                  "W58-P0-2B: Outnumbered Tempest standoff target sits >=15.5t away from threat"))
+
+   (test-case "W59-P1-5B: Tank Siege-Line 13.5..14.5t approach standoff vs >=4 Sieged Tanks (bypassed on <0.48x retreat, >=1.8x parity, <4 Tanks, or allied siege cover)"
+     (define bio-18 (for/list ([i (in-range 18)]) (mk-unit (+ 39001 i) 'marine (+ 79.5 (* 0.05 i)) (+ 77.0 (* 0.3 i)))))
+     (define e-tanks-5 (for/list ([i (in-range 5)]) (mk-unit (+ 39901 i) 'siege-tank-sieged 91.0 (+ 78.0 (* 0.8 i)))))
+     (define fp-ts1 (build-frame-perception 19000 bio-18 (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-5 '() #:race 'Terran))
+     (define reg-ts1 (make-squad-registry))
+     (define bio-tags (map (lambda (u) (hash-ref u 'id)) bio-18))
+     (for ([t (in-list bio-tags)]) (hash-set! (squad-registry-tag-owner reg-ts1) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-ts1) 'main-army) 'commit)
+     (define bs-ts1
+       (step-squad-micro! reg-ts1 (make-squad-ability-state) fp-ts1
+                          (list (squad-view 'main-army 'commit bio-tags #f 80.0 79.8 10.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 19000 #:cam-x 84.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 3 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (define mv-ts1 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-ts1))
+     (check-not-false mv-ts1 "W59-P1-5B: Ground Bio vs >=4 Sieged Tanks without cover holds via batch-move")
+     (define st-d1 (d2 91.0 79.6 (tactical-command-batch-target-x mv-ts1) (tactical-command-batch-target-y mv-ts1)))
+     (check-true (and (>= st-d1 13.4) (<= st-d1 15.0))
+                 (format "W59-P1-5B: Standoff target sits in 13.5..14.5t band outside 13t Tank fire (got ~a)" st-d1))
+     (check-false (ormap (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-ts1)
+                  "W59-P1-5B: Bio must not march single-file via attack-move into 5 overlapping Sieged Tanks")
+     (define e-tanks-3 (take e-tanks-5 3))
+     (define fp-ts3 (build-frame-perception 19020 bio-18 (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-3 '() #:race 'Terran))
+     (check-false (compute-tank-siege-line-standoff-pt fp-ts3 'main-army 'commit 80.0 79.8 bio-18
+                                                       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-ts3) 80.0 79.8 20.0) 32.0 32.0)
+                  "W59-P1-5B: <4 enemy Sieged Tanks preserves normal ground close")
+     (define ally-cov (cons (mk-unit 39099 'siege-tank-sieged 79.0 80.0) bio-18))
+     (define fp-tsc (build-frame-perception 19040 ally-cov (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-5 '() #:race 'Terran))
+     (check-false (compute-tank-siege-line-standoff-pt fp-tsc 'main-army 'commit 80.0 79.8 ally-cov
+                                                       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tsc) 80.0 79.8 20.0) 32.0 32.0)
+                  "W59-P1-5B: Allied Sieged Tank cover in range preserves normal engage")
+     (define bio-6 (take bio-18 6))
+     (define fp-tslow (build-frame-perception 19050 bio-6 (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-5 '() #:race 'Terran))
+     (check-false (compute-tank-siege-line-standoff-pt fp-tslow 'main-army 'commit 80.0 79.8 bio-6
+                                                       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tslow) 80.0 79.8 20.0) 32.0 32.0)
+                  "W59-P1-5B: <0.48x hopeless parity defers to W58-P0-3A full retreat to home")
+     (define bio-60 (for/list ([i (in-range 60)]) (mk-unit (+ 39101 i) 'marine (+ 79.0 (* 0.05 i)) (+ 77.0 (* 0.1 i)))))
+     (define fp-tsp (build-frame-perception 19060 bio-60 (list (mk-bldg 39000 'orbital-command 32.0 32.0)) (take e-tanks-5 4) '() #:race 'Terran))
+     (check-false (compute-tank-siege-line-standoff-pt fp-tsp 'main-army 'commit 80.0 79.8 bio-60
+                                                       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tsp) 80.0 79.8 20.0) 32.0 32.0)
+                  "W59-P1-5B: >=1.8x local parity preserves overwhelming wrap into Sieged Tanks"))
+
+   (test-case "W59-P1-5C: >=2 ready Tempests (cd<6f) in mixed army enforce batch-attack-unit focus-fire within 14.0t while preserving cooldown kite"
+     (define tp-rdy-3 (for/list ([i (in-range 3)]) (mk-unit (+ 39501 i) 'tempest 80.0 (+ 79.0 (* 0.6 i)) #:cd 0.0 #:flying? #t)))
+     (define tp-cool-2 (for/list ([i (in-range 2)]) (mk-unit (+ 39511 i) 'tempest 79.5 (+ 79.0 (* 0.8 i)) #:cd 45.0 #:flying? #t)))
+     (define zlt-8 (for/list ([i (in-range 8)]) (mk-unit (+ 39521 i) 'zealot 84.0 (+ 77.5 (* 0.5 i)) #:cd 0.0)))
+     (define e-thors-mars
+       (append (list (mk-unit 39951 'thor 92.5 79.5)
+                     (mk-unit 39952 'thor-ap 92.5 80.5))
+               (for/list ([i (in-range 6)]) (mk-unit (+ 39961 i) 'marine 89.5 (+ 78.0 (* 0.5 i))))))
+     (define all-tp59 (append tp-rdy-3 tp-cool-2 zlt-8))
+     (define tags-tp59 (map (lambda (u) (hash-ref u 'id)) all-tp59))
+     (define fp-tp59 (build-frame-perception 19200 all-tp59 (list (mk-bldg 39500 'nexus 32.0 32.0)) e-thors-mars '() #:race 'Protoss))
+     (define reg-tp59 (make-squad-registry))
+     (for ([t (in-list tags-tp59)]) (hash-set! (squad-registry-tag-owner reg-tp59) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-tp59) 'main-army) 'commit)
+     (define bs-tp59
+       (step-squad-micro! reg-tp59 (make-squad-ability-state) fp-tp59
+                          (list (squad-view 'main-army 'commit tags-tp59 #f 82.0 79.5 36.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 19200 #:cam-x 86.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (define tp-ff-b
+       (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                               (memv 39501 (tactical-command-batch-unit-tags b))))
+              bs-tp59))
+     (check-not-false tp-ff-b "W59-P1-5C: >=2 ready Tempests in mixed army emit batch-attack-unit focus-fire (not batch-attack-pos)")
+     (check-true (not (not (memv (tactical-command-batch-target-tag tp-ff-b) '(39951 39952))))
+                 "W59-P1-5C: Ready Tempests focus-fire Thor/ThorAP at 12.5t (<=14.0t) over frontline Marines")
+     (define tp-kite-b
+       (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                               (memv 39511 (tactical-command-batch-unit-tags b))))
+              bs-tp59))
+     (check-not-false tp-kite-b "W59-P1-5C: Cooling Tempests (cd>=6f) preserve Wave 58 cooldown kite batch-move"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

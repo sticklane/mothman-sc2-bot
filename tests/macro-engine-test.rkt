@@ -8915,6 +8915,199 @@
                  (eq? (ledger-request-id r) 'hatchery))
                "w58-l4-1c: Actively breached 2-base Zerg under Main Reaper rush holds greedy 3rd Hatchery"))
 
+;; =============================================================================
+;; Wave 59 Lane 4 (`W59-P1-4A`, `W59-P1-4B`, `W59-P1-5A`):
+;;   1. Post-10m `defend-rush` Economy Recovery Floor (`W* >= 42`, Larva >= 0.35, Gas recovery)
+;;   2. Mined-Out Emergency Expansion (`< 12` live patches & `>= 300M` & `home-val-18 == 0`)
+;;   3. `vc` Terran Post-Bailout Natural CC Timing (`<= 2:45..3:15`, no 4:15 `TERRAN_111_STALL`)
+;; =============================================================================
+(printf "[W59-L4] Verifying Wave 59 Lane 4 Post-10m Defend-Rush Econ Floor, Mined-Out Expand, & vc Terran Nat CC...\n")
+(let ()
+  ;; (1a) W59-P1-4A: Zerg at 15:00 (20160f) under defend-rush with 20 Drones, 3 Hatcheries
+  ;;      (2 live mining bases, 1 active Extractor), burrowed Lurkers holding choke cleanly
+  ;;      (home-val-18 == 0.0, enemy army 26t outside Natural) lifts W* >= 42, Larva >= 0.35,
+  ;;      and commits replacement Extractor!
+  (define rdy-z3b-59 (hasheq 'hatchery 2 'lair 1 'extractor 1 'spawning-pool 1 'hydralisk-den 1 'lurker-den 1))
+  (define mps-z3b-10p
+    (append
+     (for/list ([i (in-range 4)]) (hash 'id (+ 59010 i) 'x (+ 56.0 (* 0.8 i)) 'y 32.0 'minerals 700))
+     (for/list ([i (in-range 6)]) (hash 'id (+ 59020 i) 'x (+ 78.0 (* 0.8 i)) 'y 32.0 'minerals 900))))
+  (define fp-z3b-choke-hold
+    (build-frame-perception
+     20160
+     (append (for/list ([i (in-range 5)]) (mk-fp-unit (+ 59100 i) 'lurker-mp-burrowed (+ 60.0 (* 0.5 i)) 34.0))
+             (list (mk-fp-unit 59110 'queen 34.0 32.0) (mk-fp-unit 59111 'queen 52.0 32.0)))
+     (list (mk-fp-unit 59120 'lair 32.0 32.0)
+           (mk-fp-unit 59121 'hatchery 52.0 32.0)
+           (mk-fp-unit 59122 'hatchery 74.0 32.0)
+           (hash-set (mk-fp-unit 59123 'extractor 50.0 38.0) 'vespene 1200))
+     (for/list ([i (in-range 14)]) (mk-fp-unit (+ 59150 i) 'roach (+ 76.0 (* 0.4 i)) 58.0)) ; 26t outside Nat/3rd -> home-val-18 = 0
+     (list (mk-fp-unit 59190 'hive 160.0 160.0))
+     #:race 'Zerg #:minerals 320 #:vespene 80 #:supply-used 62 #:supply-cap 110))
+  (define owm-z-59
+    (mk-owm-summary #:frame 20160 #:enemy-race 'Zerg #:confirmed-bases 6 #:happy-bases 6
+                    #:est-workers 80 #:believed-army-sup 85 #:believed-army-val 6400
+                    #:imminent-sup 42 #:prod-cnt 6))
+  (define inp-z-59a
+    (mk-step-input #:frame 20160 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 320 #:gas 80 #:supply-used 62 #:supply-cap 110 #:larva-count 6
+                   #:mineral-harvesters 17 #:gas-harvesters 3
+                   #:ready-bldgs rdy-z3b-59 #:total-bldgs rdy-z3b-59
+                   #:open-slots (hasheq 'larva 6 'worker 17 'townhall-any 3)
+                   #:units (hasheq 'drone 20 'queen 2 'lurker 5 'overlord 12)
+                   #:perception fp-z3b-choke-hold #:owm owm-z-59
+                   #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(52.0 . 32.0) 'third '(74.0 . 32.0)
+                                        'mineral-patches mps-z3b-10p)))
+  (define bf-def-59 (bo-front-result #f #f #t 'defend-rush '() 0 '() #f))
+  (define led-z-59a (make-resource-ledger inp-z-59a))
+  (define plan-z-59a (plan-worker-and-expand! (make-macro-engine-state) led-z-59a inp-z-59a bf-def-59))
+  (check-true (and (eq? (worker-expand-plan-posture plan-z-59a) 'defend-rush)
+                   (>= (worker-expand-plan-worker-target plan-z-59a) 42)
+                   (>= (worker-expand-plan-zerg-worker-frac plan-z-59a) 0.35))
+              (format "w59-l4-1a: Post-10m unbreached defend-rush lifts W*>=42 & Larva>=0.35 (post=~a W*=~a frac=~a)"
+                      (worker-expand-plan-posture plan-z-59a)
+                      (worker-expand-plan-worker-target plan-z-59a)
+                      (worker-expand-plan-zerg-worker-frac plan-z-59a)))
+  (check-true (and (>= (worker-expand-plan-target-bases plan-z-59a) 4)
+                   (for/or ([r (in-list (ledger-committed-requests led-z-59a))])
+                     (and (eq? (ledger-request-id r) 'hatchery)
+                          (eq? (ledger-request-tier r) 'T0-survival)
+                          (not (ledger-request-hint-xy r)))))
+              (format "w59-l4-2a: <12 remaining patches (10) & >=300M commits mined-out Hatchery at T0-survival even under defend-rush (B*=~a)"
+                      (worker-expand-plan-target-bases plan-z-59a)))
+
+  ;; (1b) Post-10m unbreached defend-rush with 20w, 1 active Extractor & 150M/80G commits replacement Extractor
+  (define mps-z3b-16p
+    (append
+     (for/list ([i (in-range 8)]) (hash 'id (+ 59030 i) 'x (+ 56.0 (* 0.8 i)) 'y 32.0 'minerals 1000))
+     (for/list ([i (in-range 8)]) (hash 'id (+ 59040 i) 'x (+ 78.0 (* 0.8 i)) 'y 32.0 'minerals 1000))))
+  (define inp-z-59g
+    (struct-copy macro-step-input inp-z-59a
+                 [minerals 150]
+                 [anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(52.0 . 32.0) 'third '(74.0 . 32.0)
+                                     'mineral-patches mps-z3b-16p)]))
+  (define led-z-59g (make-resource-ledger inp-z-59g))
+  (define _plan-z-59g (plan-worker-and-expand! (make-macro-engine-state) led-z-59g inp-z-59g bf-def-59))
+  (check-true (for/or ([r (in-list (ledger-committed-requests led-z-59g))])
+                (eq? (ledger-request-id r) 'extractor))
+              "w59-l4-1b: Post-10m unbreached defend-rush with 1 Extractor & 80G commits replacement Extractor")
+  (check-false (for/or ([r (in-list (ledger-committed-requests led-z-59g))])
+                 (eq? (ledger-request-id r) 'hatchery))
+               "w59-l4-2b: >=12 remaining patches (16) does NOT false-trigger mined-out emergency expand")
+
+  ;; (1c) Converse guards: early (< 10:00) OR active mineral-line breach (home-val-18 > 0) keeps strict caps!
+  (define fp-z3b-breach18
+    (build-frame-perception
+     20160
+     (list (mk-fp-unit 59200 'queen 34.0 32.0))
+     (list (mk-fp-unit 59220 'lair 32.0 32.0)
+           (mk-fp-unit 59221 'hatchery 52.0 32.0)
+           (mk-fp-unit 59222 'hatchery 74.0 32.0))
+     (for/list ([i (in-range 10)]) (mk-fp-unit (+ 59250 i) 'roach (+ 35.0 (* 0.3 i)) 33.0)) ; 4t inside Main -> home-val-18 > 0!
+     (list (mk-fp-unit 59290 'hive 160.0 160.0))
+     #:race 'Zerg #:minerals 320 #:vespene 80 #:supply-used 42 #:supply-cap 110))
+  (define inp-z-59br
+    (struct-copy macro-step-input inp-z-59a [perception fp-z3b-breach18]))
+  (define led-z-59br (make-resource-ledger inp-z-59br))
+  (define plan-z-59br (plan-worker-and-expand! (make-macro-engine-state) led-z-59br inp-z-59br bf-def-59))
+  (check-true (and (< (worker-expand-plan-worker-target plan-z-59br) 40)
+                   (= (worker-expand-plan-zerg-worker-frac plan-z-59br) 0.0)
+                   (not (for/or ([r (in-list (ledger-committed-requests led-z-59br))])
+                          (eq? (ledger-request-id r) 'hatchery))))
+              (format "w59-l4-1c: Active home-val-18>0 mineral-line breach preserves strict W*<40, Larva=0.0, & blocks expand (W*=~a frac=~a)"
+                      (worker-expand-plan-worker-target plan-z-59br)
+                      (worker-expand-plan-zerg-worker-frac plan-z-59br)))
+  (define inp-z-59early (struct-copy macro-step-input inp-z-59a [frame 10752])) ; 8:00 < 10:00
+  (define plan-z-59early
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-z-59early) inp-z-59early bf-def-59))
+  (check-true (< (worker-expand-plan-worker-target plan-z-59early) 40)
+              (format "w59-l4-1d: Pre-10:00 (8:00) defend-rush keeps strict outgunned W*<40 cap (W*=~a)"
+                      (worker-expand-plan-worker-target plan-z-59early)))
+
+  ;; (3a) W59-P1-5A (#5188717 / #5187320): vc Terran opens tvt-proxy-2rax-reaper, branches out
+  ;;      on enemy-1base-double-gas?, then encounters missing-prod reactive TvX-ANTI-PROXY-BUNKER-TANK
+  ;;      with unbreached home at 2:25 (3248f) -> hands off & commits Natural CC promptly!
+  (define pb-tvt-prx (lookup-playbook-by-id 'tvt-proxy-2rax-reaper))
+  (define st-vct-59 (make-macro-engine-state))
+  (define fp-t-calm-78
+    (build-frame-perception
+     1748
+     (list (mk-fp-unit 59301 'scv 30.0 32.0))
+     (list (mk-fp-unit 59310 'command-center 32.0 32.0)
+           (mk-fp-unit 59311 'barracks 92.0 92.0 #:build-progress 0.7))
+     '()
+     (list (mk-fp-unit 59380 'command-center 160.0 160.0)
+           (mk-fp-unit 59381 'refinery 156.0 156.0)
+           (mk-fp-unit 59382 'refinery 164.0 156.0))
+     #:race 'Terran #:minerals 180 #:vespene 60 #:supply-used 18 #:supply-cap 23))
+  (define owm-t-2gas
+    (mk-owm-summary #:frame 1748 #:enemy-race 'Terran #:confirmed-bases 1 #:confirmed-geysers 2
+                    #:est-workers 17 #:believed-army-sup 0 #:believed-army-val 0 #:prod-cnt 0))
+  (void (step-macro-engine!
+         st-vct-59
+         (mk-step-input #:frame 1748 #:race 'Terran #:enemy-race 'Terran
+                        #:minerals 180 #:gas 60 #:supply-used 18 #:supply-cap 23
+                        #:mineral-harvesters 14 #:gas-harvesters 3
+                        #:ready-bldgs (hasheq 'command-center 1 'supply-depot 1 'refinery 1)
+                        #:total-bldgs (hasheq 'command-center 1 'supply-depot 1 'refinery 2 'barracks 2)
+                        #:open-slots (hasheq 'worker 14 'townhall-any 1)
+                        #:units (hasheq 'scv 17)
+                        #:perception fp-t-calm-78 #:owm owm-t-2gas
+                        #:override-playbook pb-tvt-prx)))
+  (define fp-t-calm-145
+    (build-frame-perception
+     3248
+     (list (mk-fp-unit 59301 'scv 30.0 32.0) (mk-fp-unit 59302 'marine 38.0 32.0))
+     (list (mk-fp-unit 59310 'orbital-command 32.0 32.0)
+           (mk-fp-unit 59311 'barracks 92.0 92.0)
+           (mk-fp-unit 59312 'barracks 95.0 92.0)
+           (mk-fp-unit 59313 'factory 38.0 36.0))
+     '()
+     (list (mk-fp-unit 59380 'orbital-command 160.0 160.0))
+     #:race 'Terran #:minerals 420 #:vespene 100 #:supply-used 24 #:supply-cap 39))
+  (define owm-t-missprod
+    (mk-owm-summary #:frame 3248 #:enemy-race 'Terran #:confirmed-bases 1 #:confirmed-geysers 2
+                    #:est-workers 20 #:believed-army-sup 4 #:believed-army-val 300 #:prod-cnt 0))
+  (define out-vct-145
+    (step-macro-engine!
+     st-vct-59
+     (mk-step-input #:frame 3248 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 420 #:gas 100 #:supply-used 24 #:supply-cap 39
+                    #:mineral-harvesters 16 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'refinery 2 'barracks 2 'factory 1 'bunker 1)
+                    #:total-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'refinery 2 'barracks 2 'factory 1 'bunker 1)
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'barracks 2 'factory 1)
+                    #:units (hasheq 'scv 22 'marine 2)
+                    #:perception fp-t-calm-145 #:owm owm-t-missprod
+                    #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(52.0 . 32.0) 'rush-posterior 0.98))))
+  (check-true (and (bo-front-result-handoff-active? (macro-step-output-bo-front out-vct-145))
+                   (>= (macro-step-output-target-bases out-vct-145) 2)
+                   (orders-have-sym? (macro-step-output-orders out-vct-145) 'command-center))
+              (format "w59-l4-3a: Graduated vc Terran at 2:25 (unbreached) hands off & commits Natural CC promptly (ho=~a B*=~a orders=~a)"
+                      (bo-front-result-handoff-active? (macro-step-output-bo-front out-vct-145))
+                      (macro-step-output-target-bases out-vct-145)
+                      (map macro-order-sym (macro-step-output-orders out-vct-145))))
+
+  ;; (3b) Converse W48-OPEN-1 preservation: active tvt-proxy-2rax-reaper at 2:10 (2912f) with
+  ;;      unbreached home and no enemy 2-gas stays cleanly in cheese-commit (B*=1, no premature CC)!
+  (define st-vct-act (make-macro-engine-state))
+  (define out-vct-act
+    (step-macro-engine!
+     st-vct-act
+     (mk-step-input #:frame 2912 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 420 #:gas 100 #:supply-used 21 #:supply-cap 31
+                    #:mineral-harvesters 13 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'refinery 2 'barracks 2)
+                    #:total-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'refinery 2 'barracks 2)
+                    #:open-slots (hasheq 'worker 13 'townhall-any 1 'barracks 2)
+                    #:units (hasheq 'scv 19 'reaper 2)
+                    #:override-playbook pb-tvt-prx)))
+  (check-true (and (eq? (macro-step-output-posture out-vct-act) 'cheese-commit)
+                   (= (macro-step-output-target-bases out-vct-act) 1))
+              (format "w59-l4-3b: Active vc Terran proxy at 2:10 preserves W48-OPEN-1 cheese-commit (post=~a B*=~a)"
+                      (macro-step-output-posture out-vct-act)
+                      (macro-step-output-target-bases out-vct-act))))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

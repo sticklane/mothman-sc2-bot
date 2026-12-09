@@ -5588,6 +5588,251 @@
                    (>= (hash-ref addon-w58-tvt-5b 'factory-techlab 0) 3))
               "w58-p1-4c2: 5-base TvT vs 14 Siege Tanks scales 3 -> 4 Factories with >= 3 Factory TechLabs"))
 
+;; =============================================================================
+;; Wave 59 P0-2: ZvP Blink-Stalker+Colossus Lurker/Hive Escalation, Zerg Hydra &
+;; Lurker Upgrade Promotion, ZvT Roach-vs-Tank Mass Decay, & PvT Void Ray
+;; Suppression vs BC + Thor/Viking/CVW Mech
+;; =============================================================================
+(let ()
+  ;; (W59-P0-2A) ZvP >= 12 Blink Stalkers + Colossi (`theta-splash >= 0.15`) unlocks LurkerDen -> InfestationPit -> Hive (#5185751)
+  (define owm-w59-zvp-bs-col
+    (mk-owm-summary #:frame 11200 #:enemy-race 'Protoss #:confirmed-bases 3
+                    #:believed-army-sup 58 #:believed-army-val 4400
+                    #:known-units (hasheq 'stalker 14 'colossus 2 'immortal 2 'zealot 6)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 8 'twilight-council 1
+                                          'robotics-facility 1 'robotics-bay 1)))
+  (define st-w59-2a1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w59-2a1 #t)
+  (define out-w59-2a1
+    (step-macro-engine!
+     st-w59-2a1
+     (mk-step-input #:frame 11200 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 540 #:gas 360 #:supply-used 98 #:supply-cap 140 #:larva-count 5
+                    #:mineral-harvesters 34 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'extractor 5)
+                    #:open-slots (hasheq 'larva 5 'worker 46 'townhall-any 3)
+                    #:units (hasheq 'drone 46 'queen 4 'roach 10 'ravager 4 'hydralisk 8 'overlord 14)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution)
+                    #:owm owm-w59-zvp-bs-col)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w59-2a1) 'lurker-den)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2a1) 'lurker-den))
+              "w59-p0-2a1: ZvP vs 14 Blink Stalkers + 2 Colossi (theta-splash >= 0.15) still promotes Lurker Den on 3 bases / 46w")
+
+  (define st-w59-2a2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w59-2a2 #t)
+  (define out-w59-2a2
+    (step-macro-engine!
+     st-w59-2a2
+     (mk-step-input #:frame 12400 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 560 #:gas 380 #:supply-used 112 #:supply-cap 154 #:larva-count 5
+                    #:mineral-harvesters 34 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'lurker-den 1 'extractor 6)
+                    #:open-slots (hasheq 'larva 5 'worker 46 'townhall-any 3 'hydralisk 8)
+                    #:units (hasheq 'drone 46 'queen 4 'roach 8 'ravager 4 'hydralisk 8 'lurker 4 'overlord 16)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments)
+                    #:owm owm-w59-zvp-bs-col)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w59-2a2) 'infestation-pit)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2a2) 'infestation-pit))
+              "w59-p0-2a2: ZvP with ready Lurker Den on 3 bases / 46w vs Blink Stalkers + Colossi chains Infestation Pit")
+
+  (define st-w59-2a3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w59-2a3 #t)
+  (define out-w59-2a3
+    (step-macro-engine!
+     st-w59-2a3
+     (mk-step-input #:frame 13000 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 580 #:gas 400 #:supply-used 116 #:supply-cap 154 #:larva-count 5
+                    #:mineral-harvesters 34 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'lurker-den 1 'infestation-pit 1 'extractor 6)
+                    #:open-slots (hasheq 'larva 5 'worker 46 'townhall-any 3 'lair 1 'hydralisk 8)
+                    #:units (hasheq 'drone 46 'queen 4 'roach 8 'ravager 4 'hydralisk 8 'lurker 5 'overlord 16)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments)
+                    #:owm owm-w59-zvp-bs-col)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w59-2a3) 'hive)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2a3) 'hive))
+              "w59-p0-2a3: ZvP with ready Lurker Den + Infestation Pit on 3 bases / 46w chains Hive without waiting for 4b/60w")
+
+  ;; (W59-P0-2B) Hydra upgrades at >= 2 live / >= 4 produced Hydras (exempt from Evo starvation),
+  ;;             and unconditional Hive+LurkerDen -> Seismic Spines / Adaptive Talons at T1-core (#5185751/#5187910)
+  (define owm-w59-2b-zvp
+    (mk-owm-summary #:frame 9800 #:enemy-race 'Protoss #:confirmed-bases 3
+                    #:believed-army-sup 42 #:believed-army-val 3000
+                    #:known-units (hasheq 'stalker 10 'immortal 2 'zealot 8)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 6 'twilight-council 1 'robotics-facility 1)))
+  (define inp-w59-2b-hydra2
+    (mk-step-input #:frame 9800 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 460 #:gas 320 #:supply-used 84 #:supply-cap 118 #:larva-count 4
+                   #:mineral-harvesters 32 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                         'baneling-nest 1 'hydralisk-den 1 'lurker-den 1
+                                         'evolution-chamber 1 'extractor 5)
+                   #:open-slots (hasheq 'larva 4 'worker 44 'hydralisk-den 1 'evolution-chamber 1)
+                   #:units (hasheq 'drone 44 'queen 4 'roach 10 'hydralisk 2 'lurker 1 'overlord 12) ; only 2 live Hydras, < 50w, open Evo!
+                   #:produced-units (hasheq 'roach 16 'hydralisk 2)
+                   #:researched-upgrades '(metabolic-boost glial-reconstitution)
+                   #:owm owm-w59-2b-zvp))
+  (define roi-w59-2b-h2
+    (score-candidate-upgrades inp-w59-2b-hydra2
+                              (hasheq 'roach 0.30 'ravager 0.25 'hydralisk 0.25 'lurker 0.20)
+                              #:enemy-dist (hasheq 'stalker 10.0 'immortal 2.0 'zealot 8.0)
+                              #:m-rate-sec 32.0
+                              #:g-rate-sec 12.0))
+  (check-true (and (>= (hash-ref roi-w59-2b-h2 'grooved-spines -1000.0) 200.0)
+                   (>= (hash-ref roi-w59-2b-h2 'muscular-augments -1000.0) 180.0)
+                   (> (hash-ref roi-w59-2b-h2 'grooved-spines -1000.0)
+                      (hash-ref roi-w59-2b-h2 'muscular-augments -1000.0)))
+              "w59-p0-2b1a: >= 2 live Hydralisks yields high positive net ROI for Grooved Spines > Muscular Augments")
+  (define st-w59-2b1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w59-2b1 #t)
+  (define out-w59-2b1 (step-macro-engine! st-w59-2b1 inp-w59-2b-hydra2))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w59-2b1) 'grooved-spines)
+                  (orders-have-sym? (macro-step-output-orders out-w59-2b1) 'muscular-augments)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2b1) 'grooved-spines)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2b1) 'muscular-augments))
+              "w59-p0-2b1b: 2 live Hydras at 44w with open Evolution Chamber schedules Hydra upgrade without Evo starvation")
+
+  (define st-w59-2b2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w59-2b2 #t)
+  (define out-w59-2b2
+    (step-macro-engine!
+     st-w59-2b2
+     (mk-step-input #:frame 10400 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 460 #:gas 320 #:supply-used 76 #:supply-cap 118 #:larva-count 4
+                    #:mineral-harvesters 32 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'lair 1 'hatchery 2 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 1 'extractor 5)
+                    #:open-slots (hasheq 'larva 4 'worker 44 'hydralisk-den 1 'evolution-chamber 1)
+                    #:units (hasheq 'drone 44 'queen 4 'roach 10 'overlord 12) ; 0 live Hydras after skirmish
+                    #:produced-units (hasheq 'roach 18 'hydralisk 5) ; >= 4 produced Hydras survives attrition!
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution)
+                    #:owm owm-w59-2b-zvp)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w59-2b2) 'grooved-spines)
+                  (orders-have-sym? (macro-step-output-orders out-w59-2b2) 'muscular-augments)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2b2) 'grooved-spines)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2b2) 'muscular-augments))
+              "w59-p0-2b2: 0 live Hydras with >= 4 produced Hydralisks still schedules Grooved Spines / Muscular Augments")
+
+  (define st-w59-2b3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w59-2b3 #t)
+  (define out-w59-2b3
+    (step-macro-engine!
+     st-w59-2b3
+     (mk-step-input #:frame 14200 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 340 #:gas 260 #:supply-used 70 #:supply-cap 110 #:larva-count 3
+                    #:mineral-harvesters 22 #:gas-harvesters 10
+                    #:ready-bldgs (hasheq 'hive 1 'hatchery 1 'spawning-pool 1 'hydralisk-den 1
+                                          'lurker-den 1 'infestation-pit 1 'extractor 4)
+                    #:open-slots (hasheq 'larva 3 'worker 32 'lurker-den 1 'hydralisk 4)
+                    #:units (hasheq 'drone 32 'queen 3 'hydralisk 4 'lurker 3 'overlord 12) ; low-worker defensive Lurker hold!
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                    #:owm (mk-owm-summary #:frame 14200 #:enemy-race 'Protoss #:confirmed-bases 3
+                                          #:believed-army-sup 46 #:believed-army-val 3400 #:imminent-sup 18
+                                          #:known-units (hasheq 'stalker 12 'immortal 3 'zealot 6 'high-templar 2)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w59-2b3) 'seismic-spines)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2b3) 'seismic-spines))
+              "w59-p0-2b3: Ready Hive + Lurker Den with >= 2 live Lurkers promotes Seismic Spines at T1-core even on 32w defensive hold")
+
+  ;; (W59-P0-2C) ZvT Roach-vs-Tank Mass Decay (>= 8 Siege Tanks with higher tech unlocked, preserving Hatch/<8 Tank defense) (#5188704)
+  (define inp-w59-2c-lair
+    (mk-step-input #:frame 13440 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 520 #:gas 360 #:supply-used 118 #:supply-cap 160 #:larva-count 5
+                   #:mineral-harvesters 44 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'hive 1 'hatchery 3 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'lurker-den 1 'infestation-pit 1 'spire 1 'greater-spire 1 'extractor 8)
+                   #:units (hasheq 'drone 60 'queen 4 'roach 10 'ravager 4 'hydralisk 8 'corruptor 6 'overlord 18)))
+  (define dist-w59-2c-4t  (hasheq 'siege-tank-sieged 4.0 'marine 16.0 'medivac 3.0))
+  (define dist-w59-2c-12t (hasheq 'siege-tank-sieged 10.0 'siege-tank 2.0 'marine 16.0 'medivac 3.0))
+  (define sc-w59-2c-4t  (score-candidate-combat-units inp-w59-2c-lair dist-w59-2c-4t))
+  (define sc-w59-2c-12t (score-candidate-combat-units inp-w59-2c-lair dist-w59-2c-12t))
+  (check-true (< (hash-ref sc-w59-2c-12t 'roach 0.0)
+                 (* 0.55 (hash-ref sc-w59-2c-4t 'roach 1.0)))
+              "w59-p0-2c1: ZvT with Hive/Spire/LurkerDen vs 12 Siege Tanks decays Roach score < 0.55x of 4-Tank baseline")
+  (check-true (and (> (hash-ref sc-w59-2c-12t 'ravager 0.0) (hash-ref sc-w59-2c-12t 'roach 0.0))
+                   (> (hash-ref sc-w59-2c-12t 'brood-lord 0.0) (hash-ref sc-w59-2c-12t 'roach 0.0)))
+              "w59-p0-2c2: Against 12 Siege Tanks, Ravager and Brood Lord score strictly above decayed Roach")
+  (define inp-w59-2c-hatch
+    (mk-step-input #:frame 7200 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 400 #:gas 180 #:supply-used 60 #:supply-cap 86 #:larva-count 4
+                   #:mineral-harvesters 30 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 3)
+                   #:units (hasheq 'drone 36 'queen 4 'roach 10 'zergling 12 'overlord 10)))
+  (define sc-w59-2c-hatch (score-candidate-combat-units inp-w59-2c-hatch dist-w59-2c-12t))
+  (check-true (> (hash-ref sc-w59-2c-hatch 'roach 0.0)
+                 (* 1.40 (hash-ref sc-w59-2c-12t 'roach 0.0)))
+              "w59-p0-2c3: Negative control - Hatchery-only Zerg (no higher anti-Tank tech) preserves early Roach viability")
+
+  ;; (W59-P0-2D) PvT Void Ray Suppression vs BC + Thor/Viking/CVW Mech (preserving pure early BC VoidRay response) (#5185284)
+  (define dist-w59-bc-thor (hasheq 'battlecruiser 2.0 'thor 3.0 'viking-fighter 4.0 'siege-tank-sieged 4.0))
+  (define dist-w59-bc-vik  (hasheq 'battlecruiser 2.0 'viking-fighter 8.0 'cyclone 2.0 'hellion 4.0))
+  (define dist-w59-bc-pure (hasheq 'battlecruiser 2.0 'marine 8.0 'siege-tank 2.0))
+  (define inp-w59-2d-thor
+    (mk-step-input #:frame 15600 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 820 #:gas 640 #:supply-used 132 #:supply-cap 186
+                   #:mineral-harvesters 46 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 16 'gateway 8 'warp-gate 8 'cybernetics-core 1
+                                         'twilight-council 1 'templar-archive 1 'stargate 2 'fleet-beacon 1 'assimilator 8)
+                   #:open-slots (hasheq 'stargate 2 'fleet-beacon 1 'warp-gate 8 'worker 62)
+                   #:units (hasheq 'probe 62 'stalker 14 'tempest 2 'archon 2 'void-ray 1)
+                   #:researched-upgrades '(warp-gate-research blink charge psi-storm)
+                   #:owm (mk-owm-summary #:frame 15600 #:enemy-race 'Terran #:confirmed-bases 4 #:req-aa? #t
+                                         #:believed-army-sup 78 #:believed-army-val 6200
+                                         #:known-units (hasheq 'battlecruiser 2 'thor 3 'viking-fighter 4 'siege-tank-sieged 4)
+                                         #:known-bldgs (hasheq 'orbital-command 4 'factory 3 'starport 2 'fusion-core 1))))
+  (define sc-w59-2d-thor (score-candidate-combat-units inp-w59-2d-thor dist-w59-bc-thor))
+  (define mix-w59-2d-thor (compute-target-comp-mix 'Protoss sc-w59-2d-thor dist-w59-bc-thor (hasheq)))
+  (check-true (and (<= (hash-ref sc-w59-2d-thor 'void-ray 0.0) 1e-6)
+                   (<= (hash-ref mix-w59-2d-thor 'void-ray 0.0) 1e-6)
+                   (> (hash-ref mix-w59-2d-thor 'tempest 0.0) 0.10)
+                   (> (hash-ref mix-w59-2d-thor 'stalker 0.0) 0.10))
+              "w59-p0-2d1a: PvT vs 2 BCs + 3 Thors + 4 Vikings zeroes Void Ray score/mix and routes AA to Tempest+Stalker")
+  (define st-w59-2d-thor (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w59-2d-thor #t)
+  (define out-w59-2d-thor (step-macro-engine! st-w59-2d-thor inp-w59-2d-thor))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w59-2d-thor) 'void-ray)
+                   (reservations-have-sym? (macro-step-output-reservations out-w59-2d-thor) 'void-ray)
+                   (orders-have-sym? (macro-step-output-orders out-w59-2d-thor) 'flux-vanes)
+                   (reservations-have-sym? (macro-step-output-reservations out-w59-2d-thor) 'flux-vanes))
+               "w59-p0-2d1b: PvT vs 2 BCs + 3 Thors emits 0 Void Ray and 0 Flux Vanes orders/reservations")
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w59-2d-thor) 'tempest)
+                  (reservations-have-sym? (macro-step-output-reservations out-w59-2d-thor) 'tempest))
+              "w59-p0-2d1c: PvT vs 2 BCs + 3 Thors routes ready Stargate+FleetBeacon output to Tempest")
+
+  (define sc-w59-2d-vik (score-candidate-combat-units inp-w59-2d-thor dist-w59-bc-vik))
+  (check-true (<= (hash-ref sc-w59-2d-vik 'void-ray 0.0) 1e-6)
+              "w59-p0-2d2a: PvT vs 2 BCs + 8 Vikings zeroes Void Ray score to 0.0")
+  ;; Stargate ready (no Fleet Beacon yet) vs 2 BCs + 8 Vikings must NOT treat suppressed VoidRay as ready AA -> promotes FleetBeacon!
+  (define st-w59-2d-fb (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w59-2d-fb #t)
+  (define out-w59-2d-fb
+    (step-macro-engine!
+     st-w59-2d-fb
+     (mk-step-input #:frame 14400 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 640 #:gas 480 #:supply-used 108 #:supply-cap 154
+                    #:mineral-harvesters 40 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'gateway 6 'warp-gate 6 'cybernetics-core 1
+                                          'twilight-council 1 'stargate 2 'assimilator 6)
+                    #:open-slots (hasheq 'stargate 2 'warp-gate 6 'worker 54)
+                    #:units (hasheq 'probe 54 'stalker 14 'zealot 6)
+                    #:researched-upgrades '(warp-gate-research blink charge)
+                    #:owm (mk-owm-summary #:frame 14400 #:enemy-race 'Terran #:confirmed-bases 3 #:req-aa? #t
+                                          #:believed-army-sup 64 #:believed-army-val 5000
+                                          #:known-units (hasheq 'battlecruiser 2 'viking-fighter 8 'cyclone 2)
+                                          #:known-bldgs (hasheq 'orbital-command 3 'factory 2 'starport 2 'fusion-core 1)))))
+  (check-true (and (or (orders-have-sym? (macro-step-output-orders out-w59-2d-fb) 'fleet-beacon)
+                       (reservations-have-sym? (macro-step-output-reservations out-w59-2d-fb) 'fleet-beacon))
+                   (not (orders-have-sym? (macro-step-output-orders out-w59-2d-fb) 'void-ray)))
+              "w59-p0-2d2b: PvT vs 2 BCs + 8 Vikings chains Fleet Beacon for Tempest instead of training suppressed Void Rays")
+
+  ;; Negative control: Pure early 2 BCs (0 Thors, 0 Vikings, 0 CVW) preserves Void Ray anti-BC priority
+  (define sc-w59-2d-pure (score-candidate-combat-units inp-w59-2d-thor dist-w59-bc-pure))
+  (define mix-w59-2d-pure (compute-target-comp-mix 'Protoss sc-w59-2d-pure dist-w59-bc-pure (hasheq)))
+  (check-true (and (> (hash-ref sc-w59-2d-pure 'void-ray 0.0) 0.0)
+                   (> (hash-ref mix-w59-2d-pure 'void-ray 0.0) 0.10))
+              "w59-p0-2d3: Negative control - PvT vs pure early 2 BCs (0 Thors/Vikings/CVW) preserves Void Ray priority"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

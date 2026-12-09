@@ -3601,13 +3601,48 @@
     (flmax total-combat-sup (fp-ally-army-supply fp)))
   (define ally-army-val-sweep
     (flmax (fl* ally-army-sup-sweep 62.5) (fp-ally-army-val fp))) ; physics: 62.5 res/supply army value floor
+  (define enemy-active-bases-sweep
+    (let* ([vis-ths (filter (lambda (ee) (not (entry-is-fog-snapshot? ee)))
+                            (fp-all-enemy-townhall-entries fp))]
+           [vis-cnt (length vis-ths)]
+           [th-syms '(nexus command-center command-center-flying orbital-command orbital-command-flying
+                      planetary-fortress hatchery lair hive)]
+           [owm-cnt
+            (cond
+              [(opponent-world-model? owm)
+               (define b-cnt
+                 (for/sum ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                   (if (and (memq (tracked-enemy-bldg-canon-type rec) th-syms)
+                            (not (sweep-pad-cleared? v-sweep-ht (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) frame)))
+                       1 0)))
+               (define p-cnt
+                 (for/sum ([p (in-list (opponent-world-model-pads owm))])
+                   (if (and (eq? (pad-belief-entry-state p) 'confirmed-base)
+                            (not (sweep-pad-cleared? v-sweep-ht (pad-belief-entry-x p) (pad-belief-entry-y p) frame)))
+                       1 0)))
+               (define strict-cnt (max b-cnt p-cnt))
+               (if (or (> strict-cnt 0) (opponent-world-model-pads-initialized? owm))
+                   strict-cnt
+                   (owm-tactical-context-confirmed-bases owm-ctx))]
+              [(opponent-world-summary? owm)
+               (opponent-world-summary-confirmed-bases owm)]
+              [else 0])])
+      (max vis-cnt owm-cnt)))
+  ;; W59-P0-1C: Past 20:00 (26880f) vs <=1 active enemy base, lower closeout sweep ratio from 5.0x to 3.0x
+  (define late-1base-closeout-sweep?
+    (and (>= frame 26880) ; pro-data: >=20:00 (26880f) late-game 1-base closeout sweep horizon
+         (<= enemy-active-bases-sweep 1))) ; pro-data: <=1 active enemy base remaining
+  (define eff-overwhelming-ratio
+    (if late-1base-closeout-sweep? 3.0 5.0)) ; governor-param: >=3.0x past 20:00 vs <=1-base turtle, else >=5.0x
   (define overwhelming-no-major-engage-now?
     (and (not skirmish-mode?)
          (not home-breach?)
          (fl>= ally-army-sup-sweep WINNING-SWEEP-MIN-ARMY-SUP) ; pro-data: >=80.0 allied combat supply
-         (fl< vis-enemy-combat-sup 12.0) ; pro-data: <12.0 visible enemy combat supply ignores stray unit
+         (or (fl< vis-enemy-combat-sup 12.0) ; pro-data: <12.0 visible enemy combat supply ignores stray unit
+             late-1base-closeout-sweep?) ; pro-data: <=1-base enemy turtled past 20:00 unlocks 3.0x closeout sweep
          (fl>= ally-army-val-sweep
-               (fl* 5.0 (flmax 100.0 (flmax vis-enemy-combat-val (fp-enemy-visible-army-val fp))))))) ; governor-param: >=5.0x overwhelming army ratio
+               (fl* eff-overwhelming-ratio
+                    (flmax 100.0 (flmax vis-enemy-combat-val (fp-enemy-visible-army-val fp))))))) ; governor-param: >=3.0x/5.0x overwhelming army ratio
   (define overwhelming-sweep-frames
     (cond
       [(not overwhelming-no-major-engage-now?)
@@ -3838,6 +3873,62 @@
              has-proxy-rax?
              (and (macro-tactical-intent-harass-enabled? intent)
                   (< frame 6720))))) ; pro-data: <5:00 (6720f) opening/proxy Reaper harass window
+  ;; W59-P0-1B: Terran active CG 9 recon scout (Reaper <6:00, or Hellion / 2nd+ Viking-Fighter >=6:00)
+  (define terran-has-active-recon?
+    (or (> (hash-count extra-recon-set) 0)
+        (for/or ([ee (in-list eligible-entries)]) (recon-only-entry? ee))))
+  (define terran-ring-pad-needs-recon?
+    (or (and (or (opponent-world-model? owm) (opponent-world-summary? owm))
+             (> (owm-stale-ring-pad-count owm frame #:own-base-pts base-pts #:min-stale-frames 1008) 0)) ; pro-data: >45.0s (1008f) stale enemy expansion ring pad
+        (and (opponent-world-model? owm)
+             (for/or ([p (in-list (opponent-world-model-pads owm))])
+               (define lf (max (pad-belief-entry-last-seen-frame p) (pad-belief-entry-last-cleared-frame p)))
+               (or (< lf 0) (>= (- frame lf) 1008)))))) ; pro-data: >=45.0s (1008f) stale OWM expansion pad
+  (define terran-recon-needed?
+    (and (memq (frame-perception-race fp) '(Terran terran))
+         (not skirmish-mode?)
+         (not home-breach?)
+         (not (eq? step-posture 'cheese-commit))
+         (not has-proxy-rax?)
+         owm
+         (or (fl>= owm-stale-sec-for-recon 25.0) ; pro-data: >=25.0s OWM staleness triggers Terran CG 9 recon
+             terran-ring-pad-needs-recon?
+             (and (owm-tactical-context-urgent-scout-xy owm-ctx) #t))))
+  (when (and terran-recon-needed? (not terran-has-active-recon?))
+    (define terran-combat-cnt
+      (for/sum ([ee (in-list eligible-entries)])
+        (define s (fp-entry-sym ee))
+        (if (and (not (recon-only-entry? ee)) (not (hash-ref DETECTOR-OR-SUPPORT-SYMS s #f))
+                 (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS s #f))
+                 (not (memq s '(scv probe drone medivac warp-prism warp-prism-phasing overlord-transport))))
+            1 0)))
+    (when (>= terran-combat-cnt 2) ; physics: never pull sole early combat unit into recon-scout
+      (define (t-recon-free? ee)
+        (define t (fp-entry-tag ee))
+        (define sid0 (squad-registry-owner-of reg t))
+        (and (not (recon-only-entry? ee)) (not (hash-has-key? leased-set t))
+             (or (not (memq sid0 '(harass-prong-a harass-prong-b)))
+                 (< (length (squad-registry-tags-for reg sid0)) 3)) ; pro-data: preserve >=3-unit active harass cohort
+             (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 14.0)))) ; physics: 14.0t active combat guard
+      (define (t-pref-recon? first? a b)
+        (define ar? (eq? (squad-registry-owner-of reg a) 'recon-scout))
+        (define br? (eq? (squad-registry-owner-of reg b) 'recon-scout))
+        (if (eq? ar? br?) (< a b) (if first? ar? br?)))
+      (define t-reapers (sort (for/list ([ee (in-list eligible-entries)] #:when (and (eq? (fp-entry-sym ee) 'reaper) (t-recon-free? ee))) (fp-entry-tag ee))
+                              (lambda (a b) (t-pref-recon? #t a b))))
+      (define t-hellions (sort (for/list ([ee (in-list eligible-entries)] #:when (and (eq? (fp-entry-sym ee) 'hellion) (t-recon-free? ee))) (fp-entry-tag ee))
+                               (lambda (a b) (t-pref-recon? #t a b))))
+      (define t-vikings (sort (for/list ([ee (in-list eligible-entries)] #:when (and (not (recon-only-entry? ee)) (memq (fp-entry-sym ee) '(viking-fighter viking)))) (fp-entry-tag ee))
+                              (lambda (a b) (t-pref-recon? #f a b))))
+      (define t-vik-extra
+        (if (> (length t-vikings) 1)
+            (filter (lambda (t) (define ee (hash-ref alive-map t #f)) (and ee (t-recon-free? ee) (or air-corner-sweep-active? (det-tag-clear-of-local-aa? t)))) (cdr t-vikings))
+            '()))
+      (define chosen-tr-tag
+        (if (< frame 8064) ; pro-data: <6:00 (8064f) early Terran recon uses Reaper
+            (and (pair? t-reapers) (car t-reapers))
+            (or (and (pair? t-hellions) (car t-hellions)) (and (pair? t-vik-extra) (car t-vik-extra)) (and (pair? t-reapers) (car t-reapers)))))
+      (when chosen-tr-tag (hash-set! extra-recon-set chosen-tr-tag #t))))
   (define has-safe-consume-bldg?
     (let ([ag0 (frame-perception-ally-all-grid fp)])
       (define av0 (spatial-grid-entries ag0))
@@ -4073,7 +4164,7 @@
       ;; Leased workers strictly stay in 'home-defense
       [(hash-has-key? leased-set tag)
        (assign-tag! reg tag 'home-defense frame)]
-      ;; Hallucinations, Changelings, and Observer/Overseer #2+ -> 'recon-scout (CG 9)
+      ;; Hallucinations, Changelings, Observer/Overseer #2+, and Terran CG 9 recon scout -> 'recon-scout (CG 9)
       [(or (recon-only-entry? ee)
            (hash-has-key? extra-recon-set tag))
        (assign-tag! reg tag 'recon-scout frame)]
@@ -5504,6 +5595,11 @@
           (and late-counter-harass-ok?
                (or (pick-runby-group '(zergling) LATE-COUNTER-HARASS-MIN-UNITS
                                      LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP)
+                   ;; W59-P0-1A: Unlock Zerg Roach/Ling & Roach outer-base CG 2 runbys (4 Roaches = 8 sup or Roach+Ling mix)
+                   (pick-runby-group '(zergling roach) LATE-COUNTER-HARASS-MIN-UNITS
+                                     LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP)
+                   (pick-runby-group '(roach) LATE-COUNTER-HARASS-MIN-UNITS
+                                     LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP)
                    (pick-runby-group '(hellion) LATE-COUNTER-HARASS-MIN-UNITS
                                      LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP)
                    (pick-runby-group '(hellion marine) LATE-COUNTER-HARASS-MIN-UNITS
@@ -5514,6 +5610,11 @@
           (and (not late-chosen)
                midgame-runby-ok?
                (or (pick-runby-group '(zergling) LATE-COUNTER-HARASS-MIN-UNITS
+                                     MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)
+                   ;; W59-P0-1A: Unlock midgame Zerg Roach/Ling & Roach outer-base CG 2 runbys
+                   (pick-runby-group '(zergling roach) LATE-COUNTER-HARASS-MIN-UNITS
+                                     MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)
+                   (pick-runby-group '(roach) LATE-COUNTER-HARASS-MIN-UNITS
                                      MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)
                    (pick-runby-group '(hellion) LATE-COUNTER-HARASS-MIN-UNITS
                                      MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)
@@ -6972,6 +7073,46 @@
                          (zero? (sim-unit-profile-air-hits p)))
                     (and (eq? s 'high-templar)
                          (fl< (if (hash? uh) (to-fl (hash-ref uh 'energy 0.0) 0.0) 0.0) 75.0)))))) ; physics: <75e spent HT lacks Psi Storm
+       ;; W59-P0-1C: Pooled 28.0t allied combat value parity suppresses 'main-army OWN_TERR_RETREAT oscillation
+       ;; when nearby home-defense / reinforce-staging allies already achieve >=0.85x vs visible local enemies.
+       (define (ally-combat-val-within-28t px py)
+         (for/fold ([av 0.0])
+                   ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) px py 28.0))]) ; physics: 28.0t pooled allied combat support radius
+           (define asym (fp-entry-sym ae))
+           (cond
+             [(or (recon-only-entry? ae)
+                  (hash-ref SQUAD-EXCLUDED-SYMS asym #f)
+                  (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
+                  (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f)
+                  (memq asym '(scv probe drone drone-burrowed)))
+              av]
+             [(fp-entry-bldg? ae)
+              (if (memq asym '(planetary-fortress photon-cannon spine-crawler bunker))
+                  (fl+ av (sim-unit-profile-value (lookup-sim-unit-profile asym)))
+                  av)]
+             [(fp-entry-combat? ae)
+              (fl+ av (sim-unit-profile-value (lookup-sim-unit-profile asym)))]
+             [else av])))
+       (define pooled-ally-val-28t
+         (if (and (eq? sid 'main-army) own-terr? (fl> local-vis-enemy-val 0.0))
+             (flmax raw-squad-val
+                    (ally-combat-val-within-28t eval-x eval-y)
+                    (if (fl<= (dist2d cx cy eval-x eval-y) 28.0) ; physics: <=28.0t combat locus includes nearby squad allies
+                        (ally-combat-val-within-28t cx cy)
+                        0.0))
+             raw-squad-val))
+       (define pooled-28t-val-parity
+         (if (fl> local-vis-enemy-val 0.0)
+             (fl/ (flmax 1.0 pooled-ally-val-28t) local-vis-enemy-val)
+             9.9)) ; physics: 9.9 sentinel when 0 visible enemy value
+       (define main-own-terr-pooled-winning?
+         (and (eq? sid 'main-army)
+              own-terr?
+              (not skirmish-mode?)
+              (not pure-weaponless-caster-squad?)
+              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (fl> local-vis-enemy-val 0.0)
+              (fl>= pooled-28t-val-parity 0.85))) ; governor-param: >=0.85x pooled 28.0t allied combat value suppresses OWN_TERR_RETREAT oscillation
        (define near-own-active-th-18t?
          (and (not skirmish-mode?)
               (not is-harass-prong?)
@@ -7002,6 +7143,7 @@
               (fl>= global-believed-parity DOMINANT-ARMY-NO-RETREAT-PARITY)))
        (define can-retreat-here?
          (and (not own-base-winning-or-equal?)
+              (not main-own-terr-pooled-winning?)
               (not (and global-army-dom-base?
                         (or own-terr?
                             (fl>= local-vanguard-sup (flmax 32.0 (fl* 1.50 local-vis-enemy-threat-sup)))))) ; W52-P0-3 (#5186444): suppress false retreat when >=2.5x dominant
@@ -7561,6 +7703,8 @@
                 [in-scope?
                  (and (memq sid '(home-defense main-army))
                       ;; W57-P0-2 & W58-P0-3A: Universal <0.55x outnumbered 'main-army disengage on >=2 grounded THs regardless of posture!
+                      ;; W59-P0-1C: Suppress 'main-army own-terr retreat when pooled allied combat value within 28.0t is >=0.85x.
+                      (not main-own-terr-pooled-winning?)
                       (not skirmish-mode?)
                       (not (eq? posture 'cheese-commit))
                       (> grounded-th-cnt 1) ; physics: retreating behind an intact inner base requires >=2 grounded TownHalls
@@ -7586,7 +7730,8 @@
                       (or (fl< def-local-val-parity 0.48) ; governor-param: <0.48x raw value deficit overrides optimistic combat-sim veto
                           (fl< sim-trade-ratio (if (or core-breach-near-main? (not defensive-posture-or-hd?)) 0.72 0.85))))] ; governor-param: <0.55x universal/Main-breach or <0.68x hd/defend-rush parity
                 [pooled-restored?
-                 (or (and defensive-posture-or-hd?
+                 (or main-own-terr-pooled-winning?
+                     (and defensive-posture-or-hd?
                           home-breach?
                           (pair? siege-locus-xy)
                           (fl>= pooled-siege-parity DEFEND-OUTNUMBERED-EXIT-PARITY))
@@ -8756,8 +8901,8 @@
                (cond
                  [early-wipe-disengage-active? 'retreat]
                  [defend-outnumbered-disengage? defend-outnumbered-next-state]
-                 ;; W47-OPEN-6: Winning/equal combat army near own active TH (<=18t) immediately exits false 'retreat!
-                 [own-base-winning-or-equal?
+                 ;; W47-OPEN-6 & W59-P0-1C: Winning/equal combat army near own active TH (<=18t) or pooled 28t >=0.85x exits false 'retreat!
+                 [(or own-base-winning-or-equal? main-own-terr-pooled-winning?)
                   (if (and (eq? eff-rec 'commit) (not safety-hold-lock?))
                       'commit
                       'stage)]

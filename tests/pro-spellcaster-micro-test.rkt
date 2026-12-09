@@ -1262,7 +1262,58 @@
      (check-equal? (length (tactical-command-batch-unit-tags aw-b)) 2 "W58-P1-4A: Exact 2-tag Archon warp pair")
      (check-not-false (and (memv 803003 (tactical-command-batch-unit-tags aw-b))
                            (memv 803004 (tactical-command-batch-unit-tags aw-b)))
-                      "W58-P1-4A: Merges the two <75e HTs while preserving both 85e Storm HTs"))))
+                      "W58-P1-4A: Merges the two <75e HTs while preserving both 85e Storm HTs"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 15. Wave 59 Lane 3 (W59-P0-3B): Ravager Corrosive Bile Cadence Restoration
+   ;; --------------------------------------------------------------------------
+   (test-case "W59-P0-3B: Auto-attacking Ravagers fire multi-volley Corrosive Bile even under attack-swing lock & tight batch budget"
+     (define st-rv59 (make-squad-ability-state))
+     (define ravs-swing-4
+       (for/list ([i (in-range 4)])
+         (hash-set* (mk-unit 'ravager 60.0 (+ 58.5 (* 1.0 i)) #:id (+ 804001 i))
+                    'order-ability-id 23
+                    'engaged-target-tag 804901
+                    'weapon-cooldown 0.05)))
+     (define e-rv59
+       (list (mk-unit 'siege-tank-sieged 67.5 59.5 #:id 804901 #:hp 175.0)
+             (mk-unit 'stalker 66.5 61.5 #:id 804902 #:hp 160.0)
+             (mk-unit 'immortal 66.8 61.8 #:id 804903 #:hp 300.0)))
+     (define eff-ff (list (hasheq 'type 'force-field 'x 64.5 'y 60.0 'friendly? #f)))
+     (define fp-rv59 (build-frame-perception 20000 ravs-swing-4
+                                             (list (mk-bldg 'hatchery 32.0 32.0 #:id 804000))
+                                             e-rv59 '() #:race 'Zerg))
+     (define sv-rv59 (squad-view 'main-army 'commit '(804001 804002 804003 804004) #f 60.0 60.0 12.0 #f))
+     (define bud-rv59 (make-default-fairplay-tactical-budget
+                       #:frame 20000 #:cam-x 64.0 #:cam-y 60.0 #:viewport-w 24.0 #:viewport-h 18.0
+                       #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 2))
+     (define-values (bs-rv59 _acted-rv59)
+       (step-squad-abilities! st-rv59 fp-rv59 sv-rv59 bud-rv59 (make-order-ledger)
+                              #:effects eff-ff #:max-batches 1))
+     (define bile-bs (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'corrosive-bile)) bs-rv59))
+     (check-true (>= (length bile-bs) 3)
+                 (format "W59-P0-3B: Swing-locked Ravagers must fire >=3 multi-volley Corrosive Biles (got ~a)" (length bile-bs)))
+     (define bile-tags (apply append (map tactical-command-batch-unit-tags bile-bs)))
+     (check-equal? (length bile-tags) (length (remove-duplicates bile-tags =))
+                   "W59-P0-3B: Zero duplicate Ravager tags across Corrosive Bile volley")
+
+     ;; Co-located on-screen Ravager outside primary squad slice still fires Corrosive Bile on Burrowed Lurker
+     (define st-rv59b (make-squad-ability-state))
+     (define rav-extra (mk-unit 'ravager 60.0 60.0 #:id 804101))
+     (define roach-main (mk-unit 'roach 60.5 60.5 #:id 804102))
+     (define e-lurk (list (hash-set (mk-unit 'lurker-burrowed 67.0 60.0 #:id 804910 #:hp 200.0) 'burrowed #t)))
+     (define fp-rv59b (build-frame-perception 20100 (list rav-extra roach-main)
+                                              (list (mk-bldg 'hatchery 32.0 32.0 #:id 804100))
+                                              e-lurk '() #:race 'Zerg))
+     (define sv-rv59b (squad-view 'main-army 'commit '(804102) #f 60.5 60.5 2.0 #f))
+     (define-values (bs-rv59b _acted-rv59b)
+       (step-squad-abilities! st-rv59b fp-rv59b sv-rv59b
+                              (struct-copy fairplay-tactical-budget bud-rv59 [frame 20100])
+                              (make-order-ledger) #:max-batches 2))
+     (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-ability-sym b) 'corrosive-bile)
+                                              (memv 804101 (tactical-command-batch-unit-tags b))))
+                             bs-rv59b)
+                      "W59-P0-3B: Co-located on-screen Ravager outside primary slice fires Corrosive Bile on Burrowed Lurker"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

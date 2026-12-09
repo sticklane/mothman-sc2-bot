@@ -616,6 +616,17 @@
                             u)])
              (order-ledger-unit-in-attack-swing? oledger u-sec)))))
 
+;; W59-P0-3B: Ready unchanneled Ravager must NOT be excluded from Pass E2 Corrosive Bile
+;; casts solely because its Plasma Discharge auto-attack is mid-swing!
+(define (ravager-bile-ready-unchanneled? st oledger u frame)
+  (and (hash? u)
+       (eq? (uh-sym u) 'ravager)
+       (not (unit-channel-only-locked? st oledger u frame))
+       (not (eq? (hash-ref u 'bile-ready? #t) #f))
+       (fl<= (to-fl (hash-ref u 'corrosive-bile-cooldown 0) 0.0) 0.0)
+       (>= frame (hash-ref (spell-claims-ravager-bile-ready-frame (squad-ability-state-claims st))
+                           (uh-tag u) -1))))
+
 ;; Keep transport helper symbol linked cleanly for drop-evac support.
 (define _transport-link step-transport-drop-micro!)
 (void _transport-link)
@@ -2225,6 +2236,7 @@
   (define combined-tags
     (remove-duplicates (append (squad-view-unit-tags squad-view) support-tags) =))
   (define seen-onscreen (make-hasheqv))
+  (define swing-locked-ravagers (make-hasheqv))
   (define base-onscreen-units
     (for/fold ([acc '()]) ([t (in-list combined-tags)])
       (define u (fp-ally-unit-by-tag fp t))
@@ -2233,9 +2245,18 @@
              (eq? (hash-ref u 'hallucination? (hash-ref u 'is-hallucination #f)) #t))
          acc]
         [(unit-channel-or-swing-locked? st oledger u frame)
-         (unless (cooling-artillery-backswing-only? st oledger u frame)
-           (hash-set! acted-tags t #t))
-         acc]
+         (cond
+           [(ravager-bile-ready-unchanneled? st oledger u frame)
+            (define-values (ux uy) (uh-xy u cam-x cam-y))
+            (if (point-in-budget-viewport? budget ux uy)
+                (begin (hash-set! swing-locked-ravagers t #t)
+                       (hash-set! seen-onscreen t #t)
+                       (cons u acc))
+                (begin (hash-set! acted-tags t #t) acc))]
+           [else
+            (unless (cooling-artillery-backswing-only? st oledger u frame)
+              (hash-set! acted-tags t #t))
+            acc])]
         [else
          (define-values (ux uy) (uh-xy u cam-x cam-y))
          (if (point-in-budget-viewport? budget ux uy)
@@ -2269,11 +2290,33 @@
                       urgent-transfuse-ally?))
              (begin (hash-set! seen-onscreen qid #t) (cons qu acc))
              acc)])))
-  ;; Augment onscreen-units with viewport-visible held Vipers & Sentries so on-screen
-  ;; <75e/<110e home/rear Consume, pre-impact GuardianShield, and peacetime Hallucination
-  ;; recon always service visible casters regardless of primary squad slice.
+  ;; Augment onscreen-units with viewport-visible held Vipers, Sentries, & Bile-ready Ravagers
+  ;; so on-screen Consume, GuardianShield, and Corrosive Bile always service visible casters
+  ;; regardless of primary squad slice.
   (define caster-onscreen-units
-    (for/fold ([acc queen-onscreen-units])
+    (for/fold ([acc
+                (for/fold ([racc queen-onscreen-units])
+                          ([ce (in-list (frame-perception-ally-combat-units fp))])
+                  (define cu (if (fp-entry? ce) (fp-entry-unit ce) ce))
+                  (define cid (if (hash? cu) (uh-tag cu) 0))
+                  (cond
+                    [(or (<= cid 0)
+                         (not (eq? (uh-sym cu) 'ravager))
+                         (hash-has-key? seen-onscreen cid)
+                         (hash-has-key? acted-tags cid)
+                         (eq? (hash-ref cu 'hallucination? (hash-ref cu 'is-hallucination #f)) #t)
+                         (eq? (resolved-batch-owner cid sid) 'recon-scout)
+                         (not (ravager-bile-ready-unchanneled? st oledger cu frame)))
+                     racc]
+                    [else
+                     (define-values (cx0 cy0) (uh-xy cu cam-x cam-y))
+                     (if (point-in-budget-viewport? budget cx0 cy0)
+                         (begin
+                           (when (unit-channel-or-swing-locked? st oledger cu frame)
+                             (hash-set! swing-locked-ravagers cid #t))
+                           (hash-set! seen-onscreen cid #t)
+                           (cons cu racc))
+                         racc)]))])
               ([ce (in-list (frame-perception-ally-spellcasters fp))])
       (define cu (if (fp-entry? ce) (fp-entry-unit ce) ce))
       (define cid (if (hash? cu) (uh-tag cu) 0))
@@ -3329,7 +3372,8 @@
            (cond
              [(and (< frame h-until)
                    (fl<= (uh-weapon-cd-frames u) 0.05) ; physics: release hold immediately once weapon engages
-                   (fl> (nearest-enemy-dist-to ux uy) 6.5) ; physics: release hold in close combat contact
+                   (fl> (nearest-enemy-dist-to ux uy)
+                        (if (ravager-bile-ready-unchanneled? st oledger u frame) 10.5 6.5)) ; physics: release Ravager <=10.5t for 9.0t Bile volley
                    (fl> (dist2d ux uy hbx hby) KINEMATIC-WATCHDOG-MIN-PROGRESS-TILES))
               (hash-set! acted-tags uid #t)]
              [else
@@ -4993,8 +5037,8 @@
          (define ready-bile-dir-cnt
            (for/sum ([sd (in-list s-dirs)])
              (if (eq? (spell-directive-ability sd) 'corrosive-bile) 1 0)))
-         (when (and (>= ready-bile-dir-cnt 3) (>= max-batches 2))
-           (define bile-slot-cap (min ready-bile-dir-cnt (max 3 (+ max-batches 2)))) ; pro-data: lift rapid Ravager Bile volley slots when >=4 Ravagers ready
+         (when (and (>= ready-bile-dir-cnt 2) (>= max-batches 1)) ; pro-data: lift rapid Ravager Bile volley slots for >=2 ready Ravagers
+           (define bile-slot-cap (min ready-bile-dir-cnt (max 3 (+ max-batches 2)))) ; pro-data: multi-volley Bile burst cap
            (when (< rem-batches bile-slot-cap)
              (set! rem-batches bile-slot-cap)))
          (define caster-leash-rev '())
@@ -5240,6 +5284,10 @@
                  (when (eq? (spell-directive-pattern-name sd0) 'oracle-route-proactive-stasis-ward)
                    (hash-set! mode-ht-sp (cons (second e) 'oracle-proactive-route) frame))
                  (commit-admitted-spell-directive! claims trial-claims sd0 frame)))))
+         ;; W59-P0-3B: Re-lock attack-swing protection for any swing-locked Ravager that did not cast Bile
+         (for ([rtid (in-hash-keys swing-locked-ravagers)])
+           (unless (hash-has-key? acted-tags rtid)
+             (hash-set! acted-tags rtid #t)))
          (run-pass-e1!)
          (run-pass-e0!)
          ;; Post-E2 fragile-flyer <=11.0t enemy AA / recent-HP-loss retreat reflex for unacted on-screen casters/detectors

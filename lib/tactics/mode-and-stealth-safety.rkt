@@ -13,8 +13,8 @@
 ;; Encapsulates:
 ;;   - Section 12: Terran Supply Depot raise/lower hysteresis (with urgent
 ;;     friendly-transit multi-tag batch lower), Siege Tank auto-unsiege,
-;;     Lurker auto-unburrow, and Widow Mine burrow/unburrow (`66f` clear window
-;;     + TownHall mineral-line defense guard).
+;;     Lurker auto-unburrow, and Widow Mine burrow/unburrow (`358f` dwell,
+;;     `> 20.0t` visible/remembered enemy clear, & defense/army guard).
 ;;   - Section 12a: Pre-translation Emergency Mobile Detector Intercept
 ;;     (`Overseer 129`, `Observer 82`, unmorph `1912 -> 3745` / `1911 -> 3739`)
 ;;     and Emergency Terran OC Scanner Sweep (`399`) arbitrated through
@@ -100,6 +100,9 @@
 ;; W52-P1-4: Weak per-state side-table tracking last non-cloak tactical scan loop
 ;; (`>= 30s` cooldown), preserving frozen `mode-stealth-state` struct ABI.
 (define non-cloak-scan-last-loop-table (make-weak-hasheq))
+;; W59-P0-3A: Weak per-state side-table tracking recently-seen enemy positions (15s TTL)
+;; so Widow Mine unburrow aligns strictly with `unit-mode-micro.rkt` (`>= 358f` dwell, `> 20.0t` clear).
+(define mine-remembered-enemies-table (make-weak-hasheq))
 
 (define (make-mode-stealth-state)
   (mode-stealth-state
@@ -121,6 +124,7 @@
     (hash-clear! (mode-stealth-state-scan-cell-cooldown st))
     (hash-remove! tank-zero-enemy-clear-table st)
     (hash-remove! non-cloak-scan-last-loop-table st)
+    (hash-remove! mine-remembered-enemies-table st)
     (reset-arbiter-ledger! (mode-stealth-state-fallback-ledger st))))
 
 (define (clear-mode-stealth-depot-cooldown! st [tag #f])
@@ -182,6 +186,11 @@
 (define MS-RAVEN-MINERAL-CLOSE-MAX 5.0)     ; physics: <= 5.0t direct Raven closure keeps entire 6-7t mineral line inside 11.0t detection
 (define MS-RAVEN-MINERAL-CLOSE-TARGET 3.5)  ; physics: nominal 3.5t closure standoff over breached mineral line (0 AA)
 (define MS-RAVEN-UNSEEN-ENEMY-CLEAR 10.0)   ; physics: no visible non-cloaked combat enemy within 10.0t implies unseen cloak damage
+(define MS-WIDOW-MINE-DWELL-MIN-FRAMES 358) ; pro-data: 16.0s (358f) minimum burrowed Widow Mine dwell matching unit-mode-micro.rkt
+(define MS-WIDOW-MINE-UNBURROW-CLEAR-RADIUS 20.0) ; physics: >20.0t clear of visible & remembered enemies before Widow Mine unburrow
+(define MS-WIDOW-MINE-MEMORY-TTL-FRAMES 336) ; physics: 15.0s (336f) remembered enemy combat memory window
+(define MS-WIDOW-MINE-UNBURROW-ARMY-DIST 18.0) ; physics: >18.0t main army separation before loaded Widow Mine unburrows
+(define MS-WIDOW-MINE-DEFENSE-STRUCT-TYPES '(24 23 25 19 47)) ; physics: Bunker, MissileTurret, SensorTower, SupplyDepot(raised/lowered)
 
 ;; Ground-attacking combat unit type IDs eligible for active-scan DT focus-fire lock
 ;; (never includes workers, structures, detectors, sieged/burrowed units, or weaponless casters).
@@ -462,12 +471,21 @@
   (define mine-clear-since (mode-stealth-state-mine-clear-since-loop st))
   (define mine-last-type (mode-stealth-state-mine-last-type st))
   (define scan-cell-cd (mode-stealth-state-scan-cell-cooldown st))
+  (define mine-rem-enemies
+    (hash-ref! mine-remembered-enemies-table st make-hasheqv))
+  (for ([k (in-list (hash-keys mine-rem-enemies))])
+    (define rec (hash-ref mine-rem-enemies k #f))
+    (when (or (not (vector? rec))
+              (< cur-loop (vector-ref rec 2))
+              (> (- cur-loop (vector-ref rec 2)) MS-WIDOW-MINE-MEMORY-TTL-FRAMES))
+      (hash-remove! mine-rem-enemies k)))
 
   ;; Single-pass partition of `self-infos`
   (define self-mode-units '())
   (define self-ground-nonstruct '())
   (define workers '())
   (define townhalls '())
+  (define mine-def-structs '())
   (define combat-units '())
   (define ally-detectors '())
   (define mobile-or-sieged-detectors '())
@@ -485,6 +503,8 @@
       (set! workers (cons u workers)))
     (when (ms-unit-info-is-townhall? u)
       (set! townhalls (cons u townhalls)))
+    (when (memv ut MS-WIDOW-MINE-DEFENSE-STRUCT-TYPES)
+      (set! mine-def-structs (cons u mine-def-structs)))
     (when (ms-unit-info-is-combat? u)
       (set! combat-units (cons u combat-units)))
     (when (and complete? (ally-detector-type? ut))
@@ -510,6 +530,10 @@
   (define scanned-dt-enemies '())
   (for ([e (in-list enemy-infos)])
     (define et (ms-unit-info-unit-type e))
+    (when (and (not (non-combat-tumor-or-ephemeral? et))
+               (or (ms-unit-info-is-combat? e) (not (ms-unit-info-is-structure? e))))
+      (hash-set! mine-rem-enemies (ms-unit-info-tag e)
+                 (vector (to-fl (ms-unit-info-x e)) (to-fl (ms-unit-info-y e)) cur-loop)))
     (when (and (not (ms-unit-info-flying? e))
                (not (non-combat-tumor-or-ephemeral? et)))
       (set! enemy-ground-units (cons e enemy-ground-units))
@@ -675,24 +699,28 @@
                 (set! directives-rev
                       (cons (ms-directive 2110 (list utag) #f #f #f 'lurker-unburrow-clear)
                             directives-rev))))
-            ;; (d) Widow Mine (498 -> 2095 burrow <= 11.0t; 500 -> 2097 unburrow > 15.5t for >= 66f & > 12.0t from TH)
+            ;; (d) W59-P0-3A: Widow Mine (498 -> 2095 burrow <= 11.0t; 500 -> 2097 unburrow
+            ;;     strictly aligned with `unit-mode-micro.rkt`: >= 358f dwell, > 20.0t clear of
+            ;;     both visible and 15s remembered enemies, not defending TH/choke, army > 18.0t)
             (when (or (= ut 498) (= ut 500))
               (define prev-mt (hash-ref mine-last-type utag #f))
               (hash-set! mine-last-type utag ut)
               (define min-enemy-dist
                 (for/fold ([best +inf.0]) ([e (in-list enemy-infos)])
                   (flmin best (dist2d-fl ux uy (to-fl (ms-unit-info-x e)) (to-fl (ms-unit-info-y e))))))
+              (define min-rem-enemy-dist
+                (for/fold ([best +inf.0]) ([rec (in-hash-values mine-rem-enemies)])
+                  (flmin best (dist2d-fl ux uy (vector-ref rec 0) (vector-ref rec 1)))))
               (when (and (= ut 500)
-                         (or (fl<= min-enemy-dist 15.5)
-                             (and (eqv? prev-mt 498)
-                                  (not (hash-has-key? mine-clear-since utag)))))
+                         (or (fl<= min-enemy-dist MS-WIDOW-MINE-UNBURROW-CLEAR-RADIUS)
+                             (not (hash-has-key? mine-clear-since utag))))
                 (hash-set! mine-clear-since utag cur-loop))
               (cond
                 [(and (= ut 498)
                       (not (set-member? explicit-tags utag))
                       (>= cur-loop (hash-ref mode-cd utag -1))
-                      (fl<= min-enemy-dist 11.0))
-                 (hash-set! mode-cd utag (+ cur-loop 44))
+                      (fl<= min-enemy-dist 11.0)) ; physics: <=11.0t enemy proximity burrow safety net
+                 (hash-set! mode-cd utag (+ cur-loop 44)) ; physics: 44f mode toggle cooldown
                  (hash-set! mine-clear-since utag cur-loop)
                  (set-add! mode-tags-acc utag)
                  (set! directives-rev
@@ -701,15 +729,34 @@
                 [(and (= ut 500)
                       (not (set-member? explicit-tags utag))
                       (>= cur-loop (hash-ref mode-cd utag -1))
-                      (fl> min-enemy-dist 15.5))
+                      (fl> min-enemy-dist MS-WIDOW-MINE-UNBURROW-CLEAR-RADIUS)
+                      (fl> min-rem-enemy-dist MS-WIDOW-MINE-UNBURROW-CLEAR-RADIUS))
                  (define clear-since (hash-ref mine-clear-since utag #f))
-                 (define clear-duration-ok? (or (not clear-since) (>= (- cur-loop clear-since) 66)))
-                 (define defending-mineral-line?
-                   (for/or ([th (in-list townhalls)])
-                     (fl<= (dist2d-fl ux uy (to-fl (ms-unit-info-x th)) (to-fl (ms-unit-info-y th))) 12.0)))
-                 (when (and clear-duration-ok? (not defending-mineral-line?))
-                   (hash-set! mode-cd utag (+ cur-loop 44))
-                   (hash-set! mine-clear-since utag cur-loop)
+                 (define clear-duration-ok?
+                   (and clear-since
+                        (>= (- cur-loop clear-since) MS-WIDOW-MINE-DWELL-MIN-FRAMES)))
+                 (define defending-position?
+                   (or (for/or ([th (in-list townhalls)])
+                         (fl<= (dist2d-fl ux uy (to-fl (ms-unit-info-x th)) (to-fl (ms-unit-info-y th))) 12.0)) ; physics: <=12.0t TH mineral-line defense
+                       (for/or ([ds (in-list mine-def-structs)])
+                         (fl<= (dist2d-fl ux uy (to-fl (ms-unit-info-x ds)) (to-fl (ms-unit-info-y ds))) 7.5)))) ; physics: <=7.5t defensive choke structure
+                 (define-values (asx asy acnt)
+                   (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([cu (in-list combat-units)])
+                     (define cut (ms-unit-info-unit-type cu))
+                     (if (or (= cut 498) (= cut 500))
+                         (values sx sy n)
+                         (values (fl+ sx (to-fl (ms-unit-info-x cu)))
+                                 (fl+ sy (to-fl (ms-unit-info-y cu)))
+                                 (+ n 1)))))
+                 (define army-far-or-absent?
+                   (or (= acnt 0)
+                       (fl> (dist2d-fl ux uy
+                                       (fl/ asx (exact->inexact acnt))
+                                       (fl/ asy (exact->inexact acnt)))
+                            MS-WIDOW-MINE-UNBURROW-ARMY-DIST)))
+                 (when (and clear-duration-ok? (not defending-position?) army-far-or-absent?)
+                   (hash-set! mode-cd utag (+ cur-loop 44)) ; physics: 44f mode toggle cooldown
+                   (hash-remove! mine-clear-since utag)
                    (set-add! mode-tags-acc utag)
                    (set! directives-rev
                          (cons (ms-directive 2097 (list utag) #f #f #f 'widow-mine-unburrow-clear)

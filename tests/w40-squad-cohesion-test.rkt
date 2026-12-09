@@ -3243,6 +3243,219 @@
     (check-not-false msv-sh2)
     (check-equal? (squad-view-state msv-sh2) 'stage
                   "W58-P0-3A: Preserves 180f OWN_BASE_RETREAT dwell cap cleanly"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 30. Wave 59 Phase 2 Lane 1 (W59-P0-1A, W59-P0-1B, W59-P0-1C):
+  ;;     - W59-P0-1A: Zerg Roach/Ling & pure Roach CG 2 outer-base runbys
+  ;;     - W59-P0-1B: Terran active CG 9 recon scout (Reaper <6:00, Hellion/2nd+ Viking >=6:00)
+  ;;     - W59-P0-1C: Pooled-28t OWN_TERR_RETREAT guard & 3.0x 1-base closeout sweep past 20:00
+  ;; ---------------------------------------------------------------------------
+  (test-case "W59-P0-1A: Zerg Roach/Ling and pure Roach armies detach CG 2 outer runbys targeting undefended enemy expansions"
+    ;; (a) Pure Roach/Hydra (0 Zerglings) at 14:00 detaches 4 Roaches (8 sup) onto undefended outer 4th
+    (define reg-zr (make-squad-registry))
+    (define z-ths-zr (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'hatchery 32.0 62.0 #:hp 1500.0 #:sh 0.0)))
+    (define z-army-zr (append (mk-many 'hydralisk 10 60.0 38.0 2.0) ; 20 sup
+                              (mk-many 'roach 16 64.0 39.0 2.0)))   ; 32 sup -> 52 sup, 0 Zerglings!
+    (for ([u (in-list z-army-zr)]) (hash-set! (squad-registry-tag-owner reg-zr) (hash-ref u 'id) 'main-army))
+    (define e-bldgs-zr (list (mk-bldg 'nexus 155.0 155.0 #:hp 1000.0 #:sh 1000.0)
+                             (mk-bldg 'nexus 120.0 150.0 #:hp 1000.0 #:sh 1000.0)
+                             (mk-bldg 'photon-cannon 122.0 148.0 #:hp 150.0 #:sh 150.0)
+                             (mk-bldg 'nexus 150.0 95.0 #:hp 1000.0 #:sh 1000.0)))
+    (define e-units-zr (append (mk-many 'stalker 12 120.0 145.0 2.0)
+                               (mk-many 'probe 12 152.0 95.0 1.5)))
+    (define owm-zr (make-opponent-world-model 'Protoss))
+    (set-opponent-world-model-last-summary! owm-zr (mk-owm-summary 18816 'Protoss 66.0 2400.0 (hasheq 'nexus 3) 3))
+    (define intent-zr
+      (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                          #:primary-objective-xy '(155.0 . 155.0)
+                                          #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0) (32.0 . 62.0))))
+    (define-values (svs-zr _ndzr _hbzr)
+      (step-squad-registry! reg-zr
+                            (build-frame-perception 18816 (append (mk-many 'drone 66 34.0 34.0 2.5) z-army-zr)
+                                                    z-ths-zr e-units-zr e-bldgs-zr
+                                                    #:supply-used 118 #:supply-cap 160 #:race 'Zerg)
+                            owm-zr intent-zr))
+    (define hp-zr (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-zr))
+    (check-not-false hp-zr "W59-P0-1A: Pure Roach/Hydra Zerg (0 Lings) detaches CG 2 Roach runby prong")
+    (check-true (>= (length (squad-view-unit-tags hp-zr)) 4) "W59-P0-1A: Roach runby cohort has >=4 units (FP-8b compliant)")
+    (define hsq-zr (hash-ref (squad-registry-squads reg-zr) 'harass-prong-a))
+    (check-true (< (dist2d (squad-record-objective-x hsq-zr) (squad-record-objective-y hsq-zr) 150.0 95.0) 10.0)
+                "W59-P0-1A: Zerg Roach runby targets undefended outer 4th @(150, 95)")
+    ;; (b) Midgame (7:00) mixed 6 Lings (3 sup < 4 sup solo) + 16 Roaches detaches Roach+Ling runby
+    (define reg-zm (make-squad-registry))
+    (define z-army-zm (append (mk-many 'zergling 6 65.0 39.0 1.2) ; 3 sup
+                              (mk-many 'roach 16 63.0 39.0 2.0))) ; 32 sup -> 35 sup (>=34 midgame)
+    (for ([u (in-list z-army-zm)]) (hash-set! (squad-registry-tag-owner reg-zm) (hash-ref u 'id) 'main-army))
+    (define-values (svs-zm _ndzm _hbzm)
+      (step-squad-registry! reg-zm
+                            (build-frame-perception 9408 (append (mk-many 'drone 52 34.0 34.0 2.5) z-army-zm)
+                                                    z-ths-zr e-units-zr e-bldgs-zr
+                                                    #:supply-used 87 #:supply-cap 120 #:race 'Zerg)
+                            owm-zr intent-zr))
+    (define hp-zm (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-zm))
+    (check-not-false hp-zm "W59-P0-1A: Midgame mixed Ling+Roach Zerg detaches CG 2 runby cleanly")
+    (check-true (>= (length (squad-view-unit-tags hp-zm)) 4) "W59-P0-1A: Midgame mixed runby has >=4 units"))
+
+  (test-case "W59-P0-1B: Terran assigns active CG 9 recon scout (Reaper <6:00, Hellion/2nd+ Viking >=6:00) with AA & sole-unit guards"
+    (define t-ths-rc (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-rc
+      (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                          #:primary-objective-xy '(150.0 . 150.0)
+                                          #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define (mk-stale-owm f-now f-seen)
+      (define owm0 (make-opponent-world-model 'Zerg))
+      (hash-set! (opponent-world-model-known-bldgs owm0) 9901
+                 (tracked-enemy-bldg 9901 'hatchery 'hatchery 150.0 150.0 1500.0 1.0 0 0 0 #t #f f-seen f-seen 0))
+      (set-opponent-world-model-last-summary! owm0 (mk-owm-summary f-now 'Zerg 40.0 1200.0 (hasheq 'hatchery 2) 2))
+      owm0)
+    ;; (a) <6:00 (f=4500) with stale OWM (>=25s) + Reaper + 4 Marines -> Reaper enters 'recon-scout (CG 9)
+    (define reg-r1 (make-squad-registry))
+    (define rep-u (mk-unit 'reaper 50.0 34.0))
+    (define rep-tag (hash-ref rep-u 'id))
+    (step-squad-registry! reg-r1
+                          (build-frame-perception 4500 (cons rep-u (mk-many 'marine 4 46.0 32.0 1.2))
+                                                  t-ths-rc '() '() #:supply-used 28 #:supply-cap 46 #:race 'Terran)
+                          (mk-stale-owm 4500 3800) intent-rc)
+    (check-equal? (squad-registry-owner-of reg-r1 rep-tag) 'recon-scout
+                  "W59-P0-1B: <6:00 Terran Reaper enters 'recon-scout when OWM stale >=25s and not sole combat unit")
+    ;; (b) Sole early combat unit (1 Reaper, 0 Marines) OR acute home-breach MUST NOT enter 'recon-scout
+    (define reg-rsole (make-squad-registry))
+    (step-squad-registry! reg-rsole
+                          (build-frame-perception 4500 (list rep-u) t-ths-rc '() '()
+                                                  #:supply-used 20 #:supply-cap 31 #:race 'Terran)
+                          (mk-stale-owm 4500 3800) intent-rc)
+    (check-not-equal? (squad-registry-owner-of reg-rsole rep-tag) 'recon-scout
+                      "W59-P0-1B guard: Sole early combat unit never pulled into 'recon-scout")
+    ;; (c) >=6:00 (f=10000) with 2 Hellions + Marines -> 1 Hellion enters 'recon-scout
+    (define reg-r2 (make-squad-registry))
+    (define h1 (mk-unit 'hellion 52.0 34.0))
+    (define h2 (mk-unit 'hellion 53.0 34.0))
+    (step-squad-registry! reg-r2
+                          (build-frame-perception 10000 (append (list h1 h2) (mk-many 'marine 10 46.0 32.0 1.5))
+                                                  t-ths-rc '() '() #:supply-used 62 #:supply-cap 90 #:race 'Terran)
+                          (mk-stale-owm 10000 9200) intent-rc)
+    (check-equal? (length (squad-registry-tags-for reg-r2 'recon-scout)) 1
+                  "W59-P0-1B: >=6:00 Terran assigns exactly 1 Hellion to 'recon-scout")
+    ;; (d) >=6:00 (0 Hellions): 1 Viking stays in army; 2nd Viking enters 'recon-scout unless enemy AA <=24t
+    (define reg-v1 (make-squad-registry))
+    (define v1 (mk-unit 'viking-fighter 52.0 34.0 #:flying? #t))
+    (define v2 (mk-unit 'viking-fighter 54.0 34.0 #:flying? #t))
+    (step-squad-registry! reg-v1
+                          (build-frame-perception 10000 (cons v1 (mk-many 'marine 10 46.0 32.0 1.5))
+                                                  t-ths-rc '() '() #:supply-used 60 #:supply-cap 90 #:race 'Terran)
+                          (mk-stale-owm 10000 9200) intent-rc)
+    (check-equal? (squad-registry-tags-for reg-v1 'recon-scout) '()
+                  "W59-P0-1B guard: Sole Viking-Fighter is NOT pulled into 'recon-scout")
+    (define reg-v2 (make-squad-registry))
+    (step-squad-registry! reg-v2
+                          (build-frame-perception 10000 (append (list v1 v2) (mk-many 'marine 10 46.0 32.0 1.5))
+                                                  t-ths-rc '() '() #:supply-used 62 #:supply-cap 90 #:race 'Terran)
+                          (mk-stale-owm 10000 9200) intent-rc)
+    (check-equal? (squad-registry-tags-for reg-v2 'recon-scout) (list (hash-ref v2 'id))
+                  "W59-P0-1B: 2nd+ Viking-Fighter enters 'recon-scout when clear of local air-AA")
+    (define reg-vaa (make-squad-registry))
+    (step-squad-registry! reg-vaa
+                          (build-frame-perception 10000 (append (list v1 v2) (mk-many 'marine 10 46.0 32.0 1.5))
+                                                  t-ths-rc (list (mk-unit 'corruptor 70.0 34.0 #:flying? #t)) '()
+                                                  #:supply-used 62 #:supply-cap 90 #:race 'Terran)
+                          (mk-stale-owm 10000 9200) intent-rc)
+    (check-equal? (squad-registry-tags-for reg-vaa 'recon-scout) '()
+                  "W59-P0-1B air-AA guard: 2nd Viking-Fighter stays out of 'recon-scout when enemy Corruptor is within 24t"))
+
+  (test-case "W59-P0-1C (1): Pooled-28t >=0.85x allied value suppresses 'main-army OWN_TERR_RETREAT while preserving <0.48x/<0.55x retreats"
+    (define p-ths-ot (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 32.0 54.0 #:hp 1000.0 #:sh 1000.0)))
+    (define intent-ot
+      (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                          #:primary-objective-xy '(150.0 . 150.0)
+                                          #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 54.0))))
+    ;; (a) Main-army slice (4 Stalkers = 700v) inside own-terr @(86, 32) (32t <=38t from Nat @(54, 32)) vs 16 Roaches (1600v = 0.44x narrow),
+    ;;     BUT pooled allies (8 Stalkers + 2 Immortals = 2150v) sit 16t away @(70, 32) -> pooled 28t = 2850/1600 = 1.78x >= 0.85x!
+    (define reg-pool (make-squad-registry))
+    (define ma-slice (mk-many 'stalker 4 86.0 32.0 1.2))
+    (define hd-pool (append (mk-many 'stalker 8 70.0 32.0 1.5) (mk-many 'immortal 2 69.0 33.0 1.0)))
+    (for ([u (in-list ma-slice)]) (hash-set! (squad-registry-tag-owner reg-pool) (hash-ref u 'id) 'main-army))
+    (for ([u (in-list hd-pool)]) (hash-set! (squad-registry-tag-owner reg-pool) (hash-ref u 'id) 'reinforce-staging))
+    (define msq-pool (hash-ref (squad-registry-squads reg-pool) 'main-army))
+    (set-squad-record-state! msq-pool 'commit)
+    (set-squad-record-state-entered-frame! msq-pool 11000)
+    (define e-r16 (mk-many 'roach 16 93.0 32.0 1.8))
+    (define-values (svs-pool _ndp _hbp)
+      (step-squad-registry! reg-pool
+                            (build-frame-perception 11060 (append (mk-many 'probe 44 34.0 34.0 2.5) ma-slice hd-pool)
+                                                    p-ths-ot e-r16 '() #:supply-used 76 #:supply-cap 120 #:race 'Protoss)
+                            #f intent-ot))
+    (define msv-pool (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pool))
+    (check-not-false msv-pool)
+    (check-not-equal? (squad-view-state msv-pool) 'retreat
+                      "W59-P0-1C: Pooled 28t >=0.85x allied combat value suppresses 'main-army OWN_TERR_RETREAT oscillation")
+    ;; (b) Negative guard: Without pooled 28t allies (genuine 0.44x < 0.48x outnumbered!), 'main-army MUST still retreat!
+    (define reg-out (make-squad-registry))
+    (for ([u (in-list ma-slice)]) (hash-set! (squad-registry-tag-owner reg-out) (hash-ref u 'id) 'main-army))
+    (define msq-out (hash-ref (squad-registry-squads reg-out) 'main-army))
+    (set-squad-record-state! msq-out 'commit)
+    (set-squad-record-state-entered-frame! msq-out 11000)
+    (define-values (svs-out _ndo _hbo)
+      (step-squad-registry! reg-out
+                            (build-frame-perception 11060 (append (mk-many 'probe 44 34.0 34.0 2.5) ma-slice)
+                                                    p-ths-ot e-r16 '() #:supply-used 52 #:supply-cap 90 #:race 'Protoss)
+                            #f intent-ot))
+    (define msv-out (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-out))
+    (check-not-false msv-out)
+    (check-equal? (squad-view-state msv-out) 'retreat
+                  "W59-P0-1C negative guard: Genuine <0.48x outnumbered 'main-army with no pooled 28t allies still retreats"))
+
+  (test-case "W59-P0-1C (2): Past 20:00 (26880f) vs <=1-base enemy lowers overwhelming sweep ratio from 5.0x to 3.0x"
+    (define t-ths-co (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                           (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define army-86 (append (mk-many 'siege-tank 14 70.0 70.0 2.5) ; 42 sup, 3850v
+                            (mk-many 'marine 32 72.0 72.0 2.5)     ; 32 sup, 1600v
+                            (mk-many 'marauder 6 71.0 71.0 2.0)))  ; 12 sup, 750v -> 86 sup, ~6200v (or >6200v)
+    (define e-1base-turt (append (mk-many 'siege-tank-sieged 4 148.0 148.0 2.0) ; 12 sup, 1100v
+                                 (mk-many 'marine 12 146.0 148.0 2.0)))         ; 12 sup, 600v -> 24 sup, 1700v (~3.65x >= 3.0x, < 5.0x!)
+    (define e-th-1 (list (mk-bldg 'orbital-command 150.0 150.0 #:hp 1500.0 #:sh 0.0)))
+    (define e-th-2 (list (mk-bldg 'orbital-command 150.0 150.0 #:hp 1500.0 #:sh 0.0)
+                         (mk-bldg 'orbital-command 125.0 150.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-co
+      (make-default-macro-tactical-intent #:posture 'macro #:primary-objective-xy '(150.0 . 150.0)
+                                          #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    ;; (a) Past 20:00 (30000 -> 30460) vs 1-base turtle at ~3.65x (>=3.0x, <5.0x) activates winning-endgame-sweep-active?
+    (define reg-1b (make-squad-registry))
+    (for ([u (in-list army-86)]) (hash-set! (squad-registry-tag-owner reg-1b) (hash-ref u 'id) 'main-army))
+    (define owm-1b (struct-copy opponent-world-summary (mk-owm-summary 30000 'Terran 18.0 1700.0 (hasheq 'orbital-command 1) 1) [confirmed-bases 1]))
+    (step-squad-registry! reg-1b
+                          (build-frame-perception 30000 (append (mk-many 'scv 50 34.0 34.0 2.0) army-86)
+                                                  t-ths-co e-1base-turt e-th-1 #:supply-used 136 #:supply-cap 200 #:race 'Terran)
+                          owm-1b intent-co)
+    (define-values (svs-1b _nd1b _hb1b)
+      (step-squad-registry! reg-1b
+                            (build-frame-perception 30460 (append (mk-many 'scv 50 34.0 34.0 2.0) army-86)
+                                                    t-ths-co e-1base-turt e-th-1 #:supply-used 136 #:supply-cap 200 #:race 'Terran)
+                            owm-1b intent-co))
+    (define tmeta-1b (hash-ref (squad-registry-tether-map reg-1b) 0 (hasheq)))
+    (check-true (hash-ref tmeta-1b 'winning-endgame-sweep-active? #f)
+                "W59-P0-1C: Past 20:00 vs 1-base turtle at 3.65x (>=3.0x) activates winning-endgame-sweep-active?")
+    (define msv-1b (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-1b))
+    (check-equal? (squad-view-state msv-1b) 'commit "W59-P0-1C: 3.0x 1-base closeout sweep forces 'main-army into 'commit")
+    ;; (b) Negative guard: Enemy with 2 active bases at same 3.65x (<5.0x) does NOT trigger 1-base sweep!
+    (define reg-2b (make-squad-registry))
+    (for ([u (in-list army-86)]) (hash-set! (squad-registry-tag-owner reg-2b) (hash-ref u 'id) 'main-army))
+    (define owm-2b (struct-copy opponent-world-summary (mk-owm-summary 30000 'Terran 36.0 1700.0 (hasheq 'orbital-command 2) 2) [confirmed-bases 2]))
+    (step-squad-registry! reg-2b
+                          (build-frame-perception 30000 (append (mk-many 'scv 50 34.0 34.0 2.0) army-86)
+                                                  t-ths-co e-1base-turt e-th-2 #:supply-used 136 #:supply-cap 200 #:race 'Terran)
+                          owm-2b intent-co)
+    (step-squad-registry! reg-2b
+                          (build-frame-perception 30460 (append (mk-many 'scv 50 34.0 34.0 2.0) army-86)
+                                                  t-ths-co e-1base-turt e-th-2 #:supply-used 136 #:supply-cap 200 #:race 'Terran)
+                          owm-2b intent-co)
+    (define tmeta-2b (hash-ref (squad-registry-tether-map reg-2b) 0 (hasheq)))
+    (check-false (hash-ref tmeta-2b 'winning-endgame-sweep-active? #f)
+                 "W59-P0-1C negative guard: 2-base enemy at 3.65x (<5.0x) keeps 5.0x sweep threshold"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

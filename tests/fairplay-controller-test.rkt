@@ -8524,7 +8524,78 @@
         (when (and (= (fairplay-unit-cmd-ability-id c) 251) (= (fairplay-unit-cmd-target-unit-tag c) 98501)
                    (memv 98522 (fairplay-unit-cmd-unit-tags c)))
           (set! backup-inj (add1 backup-inj)))))
-    (check-equal? backup-inj 1 "W58-P1-4B: When assigned owner Queen dies before buff lands, latch clears early so backup Queen takes over"))))
+    (check-equal? backup-inj 1 "W58-P1-4B: When assigned owner Queen dies before buff lands, latch clears early so backup Queen takes over"))
+
+  (test-case "W59-P1-4C: >=3:00 with 0 live Creep Tumors lets a >=50e Queen near an already-injected Hatchery drop 1 bootstrap Tumor even when another Hatchery is uninjected (keeping Inject #1 priority-0 & 0 FP violations)"
+    (define w59z-grids
+      (hash 'width 200 'height 200 'pathing-ref (lambda (_x _y) 1) 'placement-ref (lambda (_x _y) 1)
+            'creep-ref (lambda (_x _y) 1) 'visibility-ref (lambda (_x _y) 2)))
+    (define w59z-mps
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 99100 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    ;; (a) Main H1 injected (Q1=55e), distant Natural H2 UNINJECTED (no nearby Queen -> all-ready-hatches-injected-w54?=#f),
+    ;;     0 live tumors at f=5000 (>=4032): Q1 must drop 1 bootstrap Creep Tumor with 0 FP violations!
+    (define rt-59c (make-live-bot-runtime #:race 'Zerg))
+    (define saw-59c-tumor? #f)
+    (define pairs-59c '())
+    (for ([f '(5000 5008 5016 5024)])
+      (define r
+        (step-live-bot-runtime!
+         rt-59c
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Zerg
+               'map-grids w59z-grids 'map-width 200.0 'map-height 200.0
+               'minerals 180 'gas 60 'supply-used 46 'supply-cap 68
+               'base-x 32.0 'base-y 32.0 'natural-x 62.0 'natural-y 38.0 'third-x 86.0 'third-y 52.0
+               'enemy-x 160.0 'enemy-y 160.0
+               'mineral-patches w59z-mps
+               'ally-buildings (list (hash 'id 99101 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500
+                                           'build-progress 1.0 'buffs '(queen-spawn-larva-timer))
+                                     (hash 'id 99102 'type 'hatchery 'x 62.0 'y 38.0 'hp 1500 'max-hp 1500
+                                           'build-progress 1.0 'buffs '()) ; uninjected Natural!
+                                     (hash 'id 99103 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+               'ally-units (list (hash 'id 99111 'type 'queen 'x 35.0 'y 32.0 'hp 175 'max-hp 175 'energy 55.0)))))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-59c (cons (cons f fp-r) pairs-59c))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (memv (fairplay-unit-cmd-ability-id c) '(1694 3691))
+                   (memv 99111 (fairplay-unit-cmd-unit-tags c)))
+          (set! saw-59c-tumor? #t))))
+    (check-true saw-59c-tumor?
+                "W59-P1-4C: >=50e Queen near injected Hatchery at >=3:00 with 0 live tumors must drop 1 bootstrap Creep Tumor even when another Hatchery is uninjected")
+    (define aud-59c
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse pairs-59c) #:initial-cam-xy '(32.0 . 32.0))
+       5032 #:initial-cam-xy '(32.0 . 32.0) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-59c 'metrics) 'offscreen_viewport_violations) 0
+                  "W59-P1-4C: 0 FP-8 off-screen viewport violations")
+    (check-equal? (hash-ref (hash-ref aud-59c 'metrics) 'drill_stack_violations) 0
+                  "W59-P1-4C: 0 FP-4 drill stack violations")
+    ;; (b) Converse Inject #1 priority-0 guard: when Q1's own Hatchery H1 is UNINJECTED, Q1 injects FIRST (0 tumors)!
+    (define rt-59c2 (make-live-bot-runtime #:race 'Zerg))
+    (define saw-59c2-inj? #f)
+    (define saw-59c2-tumor? #f)
+    (for ([f '(5000 5008 5016)])
+      (define r-59c2
+        (step-live-bot-runtime!
+         rt-59c2
+         (hash 'frame f 'race 'Zerg 'enemy-race 'Zerg
+               'map-grids w59z-grids 'map-width 200.0 'map-height 200.0
+               'minerals 180 'gas 60 'supply-used 46 'supply-cap 68
+               'base-x 32.0 'base-y 32.0 'natural-x 62.0 'natural-y 38.0 'enemy-x 160.0 'enemy-y 160.0
+               'mineral-patches w59z-mps
+               'ally-buildings (list (hash 'id 99201 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500
+                                           'build-progress 1.0 'buffs '()) ; uninjected!
+                                     (hash 'id 99203 'type 'spawning-pool 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+               'ally-units (list (hash 'id 99211 'type 'queen 'x 35.0 'y 32.0 'hp 175 'max-hp 175 'energy 55.0)))))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r-59c2 'fairplay-step-result)))])
+        (when (and (= (fairplay-unit-cmd-ability-id c) 251) (memv 99211 (fairplay-unit-cmd-unit-tags c)))
+          (set! saw-59c2-inj? #t))
+        (when (and (memv (fairplay-unit-cmd-ability-id c) '(1694 3691)) (memv 99211 (fairplay-unit-cmd-unit-tags c)))
+          (set! saw-59c2-tumor? #t))))
+    (check-true saw-59c2-inj?
+                "W59-P1-4C: Uninjected local Hatchery still gets Inject #1 (251) priority-0")
+    (check-false saw-59c2-tumor?
+                 "W59-P1-4C: Queen next to uninjected Hatchery emits 0 Creep Tumors before Inject #1"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))
