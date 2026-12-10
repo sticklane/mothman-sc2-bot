@@ -810,10 +810,16 @@
            (>= n-rdy 2)
            heavy-cap-air-addon?
            (>= (+ (ht-fl comp-mix 'viking-fighter 0.0) (ht-fl comp-mix 'viking 0.0) sp-rx-share) 0.10))) ; physics: W57-P0-1 multi-Starport Reactor Viking surge vs heavy capital air
+    (define tvt-4base-dual-sp-addon?
+      (and (eq? fac 'starport)
+           (eq? (macro-step-input-enemy-race input) 'Terran)
+           (>= (count-equivalent-structures rdy 'command-center) 4) ; pro-data: W66-P1-4 >= 4-base TvT maintains >= 1 Reactor + >= 1 TechLab Starport (#5187394)
+           (>= n-rdy 2)))
     (define multi-sp-mixed?
       (and (eq? fac 'starport)
            (>= n-rdy 2)
-           (or (and cap-air-addon?
+           (or tvt-4base-dual-sp-addon?
+               (and cap-air-addon?
                     (or (> (count-equivalent-structures tot 'fusion-core) 0)
                         (>= sp-tl-share 0.05))) ; physics: W62-P0-2A cap-air only demands StarportTechLab when FusionCore/Raven/BC/Banshee active
                sp-need-detector-tl?
@@ -908,7 +914,7 @@
          (define tvt-sp-tl-upper
            (if (and (>= n-rdy 3) (not fusion-core-rdy?)) (- n-rdy 2) (sub1 n-rdy))) ; pro-data: keep >= 1..2 Starport Reactors in TvT air war
          (clamp-int raw-target-tl
-                    (if (or sp-need-detector-tl? fusion-core-rdy? (> sp-bc-tl-floor 0)) (max 1 sp-bc-tl-floor) 0)
+                    (if (or sp-need-detector-tl? fusion-core-rdy? (> sp-bc-tl-floor 0) tvt-4base-dual-sp-addon?) (max 1 sp-bc-tl-floor) 0)
                     (max sp-bc-tl-floor tvt-sp-tl-upper))]
         [cap-air-viking-surge-addon?
          ;; W57-P0-1 (#5185742/#5185744/#5185276): Guarantee 2-3 Reactor Starports (4-6 concurrent Vikings)
@@ -928,7 +934,7 @@
          (define sp-tl-upper
            (cond
              [(and (>= n-rdy 4) (>= sp-rx-share 0.20)) (- n-rdy 2)] ; pro-data: >= 4 Starports with >= 20% Viking/Medivac keeps >= 2 Reactors
-             [(>= sp-rx-share 0.08) (sub1 n-rdy)] ; governor-param: >= 8% Reactor share keeps >= 1 Starport Reactor
+             [(or (>= sp-rx-share 0.08) tvt-4base-dual-sp-addon?) (sub1 n-rdy)] ; governor-param: >= 8% Reactor share or 4b TvT keeps >= 1 Starport Reactor
              [else n-rdy]))
          (clamp-int raw-target-tl
                     (max 1 sp-bc-tl-floor)
@@ -944,7 +950,7 @@
         [(and (not hold-fac1-for-hellions?)
               (not hold-other-addon-for-viking1?)
               (not bc-inbound-hold-sp1-addon?)
-              (> (+ tot-time (if (or need-bio-tl-upg? starport1-prefer-reactor? tvt-air-control-war-addon? cap-air-viking-surge-addon?) 1.0 0.0)) 1e-6))
+              (> (+ tot-time (if (or need-bio-tl-upg? starport1-prefer-reactor? tvt-air-control-war-addon? tvt-4base-dual-sp-addon? cap-air-viking-surge-addon?) 1.0 0.0)) 1e-6))
          (max 0 (- n-rdy target-tl))]
         [else 0]))
 
@@ -1000,7 +1006,7 @@
                (= have-tl 0)))
         (define tvt-priority-sp-rx?
           (and (eq? want-sym 'starport-reactor)
-               tvt-air-control-war-addon?
+               (or tvt-air-control-war-addon? tvt-4base-dual-sp-addon?)
                (= have-rx 0)))
         (define cap-air-priority-sp-rx?
           (and (eq? want-sym 'starport-reactor)
@@ -2923,11 +2929,20 @@
               (< enemy-bc-cnt-inf 1.0) ; physics: Mass BC uses capital-air Starport curve, not TvT Tank-Viking war
               (or (>= enemy-air-control-sup-inf 4.0) ; sc2-constant: >= 4 supply Viking/Liberator/Banshee triggers TvT air war
                   (>= enemy-sp-cnt-inf 2)))) ; pro-data: >= 2 enemy Starports triggers TvT air war
+       (define tvt-4base-dual-sp-inf?
+         (and (eq? race 'Terran)
+              (eq? enemy-race 'Terran)
+              (>= r-bases 4) ; pro-data: W66-P1-4 >= 4-base TvT scales to >= 2 Starports (1 Reactor + 1 TechLab) (#5187394)
+              (not (memq posture '(defend-worker-rush cheese-commit)))
+              (or (>= rdy-refineries 4) ; physics: >= 4 active Refineries supplies healthy TvT gas income
+                  (>= (resource-ledger-g-rate-sec ledger) 4.0) ; physics: >= 4.0 G/s healthy Vespene income
+                  (>= avail-g 250.0)))) ; physics: >= 250G Vespene bank sustains 2nd Starport
        (define tvt-air-sp-target
-         (if (and tvt-air-control-war-inf?
-                  (>= r-bases 3) ; pro-data: >= 3 bases scales 2nd Starport in TvT air-control war
-                  (>= rdy-refineries 3) ; physics: >= 3 Refineries sustains 2 Starports + Tanks
-                  (>= workers 40)) ; pro-data: >= 40 SCVs on 3 bases
+         (if (or (and tvt-air-control-war-inf?
+                      (>= r-bases 3) ; pro-data: >= 3 bases scales 2nd Starport in TvT air-control war
+                      (>= rdy-refineries 3) ; physics: >= 3 Refineries sustains 2 Starports + Tanks
+                      (>= workers 40)) ; pro-data: >= 40 SCVs on 3 bases
+                 tvt-4base-dual-sp-inf?)
              2
              0))
        (define enemy-air-combat-sup-inf
@@ -3311,7 +3326,9 @@
              [(and protoss-midgame-below-parity? (< eff-prim-tot 6)) ; pro-data: build >= 6 Gateways foundation before secondary tech
               '(gateway robotics-facility stargate)]
              [(or terran-mech-air-heavy? terran-heavy-cap-air-infra?) '(starport factory barracks)]
-             [(> tvt-air-sp-target 0) '(starport factory barracks)]
+             [(and (> tvt-air-sp-target 0)
+                   (< (count-equivalent-structures tot 'starport) tvt-air-sp-target))
+              '(starport factory barracks)]
              [(and (> terran-heavy-gnd-fac-target 0)
                    (< (count-equivalent-structures tot 'factory) terran-heavy-gnd-fac-target))
               '(factory starport barracks)]

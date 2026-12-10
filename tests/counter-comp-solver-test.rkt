@@ -7311,6 +7311,247 @@
               (format "w65-p1-4d4: TvT vs 8 Cloaked Banshees boosts and trains both Vikings and detector Raven (mix=~a, ords=~a)"
                       mix-w65-bsh (map macro-order-sym (macro-step-output-orders out-w65-bsh)))))
 
+;; =============================================================================
+;; Wave 66 Lane W66-P1-4: ZvT Hive Anti-Viking Ultra/Bane/Lurker/Viper Pivot,
+;; ZvT Midgame Anti-Marauder Ling/Bane/Hydra, TvT Raven Cap=2 & Escrow Guard,
+;; & PvZ Anti-Roach/Hydra Immortal/Splash/Zealot Priority over Stalker Escrow
+;; =============================================================================
+(let ()
+  ;; 1a. ZvT Hive vs 24 Vikings + 40 Marines + 6 Tanks (#5187393):
+  ;;     Zero Corruptor/BroodLord demand & escrow, redirect Hive gas into Ultralisk+Baneling+Lurker+Viper!
+  (define z-w66-hive-rdy
+    (hasheq 'hatchery 5 'hive 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1
+            'hydralisk-den 1 'lurker-den 1 'infestation-pit 1 'ultralisk-cavern 1
+            'spire 1 'greater-spire 1 'evolution-chamber 2 'extractor 8 'spore-crawler 5))
+  (define z-w66-upgs
+    '(metabolic-boost zergling-attackspeed centrifical-hooks glial-reconstitution
+      muscular-augments grooved-spines adaptive-talons seismic-spines
+      chitinous-plating anabolic-synthesis
+      zerg-melee-weapons-3 zerg-ground-armor-3 zerg-missile-weapons-3))
+  (define owm-w66-mass-vik
+    (mk-owm-summary #:frame 24000 #:enemy-race 'Terran #:confirmed-bases 5 #:req-aa? #t
+                    #:believed-army-sup 120 #:believed-army-val 9400
+                    #:known-units (hasheq 'marine 40 'viking-fighter 24 'siege-tank-sieged 6 'medivac 4)
+                    #:known-bldgs (hasheq 'orbital-command 5 'barracks 8 'factory 2 'starport 3)))
+  (define st-w66-vik (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w66-vik #t)
+  (define out-w66-vik
+    (step-macro-engine!
+     st-w66-vik
+     (mk-step-input #:frame 24000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 900 #:gas 450 #:supply-used 154 #:supply-cap 200 #:larva-count 10
+                    #:mineral-harvesters 48 #:gas-harvesters 20
+                    #:ready-bldgs z-w66-hive-rdy
+                    #:open-slots (hasheq 'larva 10 'townhall-any 5 'worker 68 'hydralisk 6 'zergling 16 'corruptor 2)
+                    #:units (hasheq 'drone 68 'queen 5 'zergling 24 'hydralisk 10 'lurker 4 'corruptor 2 'viper 1 'ultralisk 0)
+                    #:researched-upgrades z-w66-upgs
+                    #:owm owm-w66-mass-vik)))
+  (define mix-w66-vik (macro-step-output-comp-mix out-w66-vik))
+  (define ords-w66-vik (macro-step-output-orders out-w66-vik))
+  (define resv-w66-vik (macro-step-output-reservations out-w66-vik))
+  (check-true (and (= (hash-ref mix-w66-vik 'corruptor 0.0) 0.0)
+                   (= (hash-ref mix-w66-vik 'brood-lord 0.0) 0.0)
+                   (>= (hash-ref mix-w66-vik 'ultralisk 0.0) 0.20)
+                   (>= (hash-ref mix-w66-vik 'lurker 0.0) 0.12)
+                   (>= (hash-ref mix-w66-vik 'viper 0.0) 0.08)
+                   (>= (hash-ref mix-w66-vik 'baneling 0.0) 0.10))
+              (format "w66-p1-4a1: ZvT Hive vs 24 Vikings zeroes Corruptor/BL and pivots to Ultra+Bane+Lurker+Viper (mix=~a)"
+                      mix-w66-vik))
+  (check-true (and (orders-have-sym? ords-w66-vik 'ultralisk)
+                   (not (orders-have-sym? ords-w66-vik 'corruptor))
+                   (not (orders-have-sym? ords-w66-vik 'brood-lord))
+                   (not (reservations-have-sym? resv-w66-vik 'corruptor))
+                   (not (reservations-have-sym? resv-w66-vik 'brood-lord)))
+              (format "w66-p1-4a2: ZvT Hive vs 24 Vikings trains Ultralisk with zero Corruptor/BL orders or escrow (ords=~a, resv=~a)"
+                      (map macro-order-sym ords-w66-vik) resv-w66-vik))
+  ;; Even at tight gas (100M / 90G), never locks sav=corruptor into 24 Vikings!
+  (define st-w66-vik-low (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w66-vik-low #t)
+  (define out-w66-vik-low
+    (step-macro-engine!
+     st-w66-vik-low
+     (mk-step-input #:frame 24000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 160 #:gas 90 #:supply-used 154 #:supply-cap 200 #:larva-count 6
+                    #:mineral-harvesters 48 #:gas-harvesters 20
+                    #:ready-bldgs z-w66-hive-rdy
+                    #:open-slots (hasheq 'larva 6 'townhall-any 5 'worker 68)
+                    #:units (hasheq 'drone 68 'queen 5 'zergling 24 'hydralisk 10 'lurker 4 'ultralisk 0)
+                    #:researched-upgrades z-w66-upgs
+                    #:owm owm-w66-mass-vik)))
+  (check-false (or (reservations-have-sym? (macro-step-output-reservations out-w66-vik-low) 'corruptor)
+                   (reservations-have-sym? (macro-step-output-reservations out-w66-vik-low) 'brood-lord))
+               (format "w66-p1-4a3: ZvT Hive vs 24 Vikings at tight gas never locks sav=corruptor or sav=brood-lord (resv=~a)"
+                       (macro-step-output-reservations out-w66-vik-low)))
+  ;; Negative control: 16 Vikings + 6 Battlecruisers (dominant capital air!) STILL retains Corruptor AA!
+  (define st-w66-vik-bc (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w66-vik-bc #t)
+  (define out-w66-vik-bc
+    (step-macro-engine!
+     st-w66-vik-bc
+     (mk-step-input #:frame 24000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 900 #:gas 600 #:supply-used 154 #:supply-cap 200 #:larva-count 10
+                    #:mineral-harvesters 48 #:gas-harvesters 20
+                    #:ready-bldgs z-w66-hive-rdy
+                    #:open-slots (hasheq 'larva 10 'townhall-any 5 'worker 68)
+                    #:units (hasheq 'drone 68 'queen 5 'zergling 24 'hydralisk 10 'corruptor 2 'ultralisk 0)
+                    #:researched-upgrades z-w66-upgs
+                    #:owm (mk-owm-summary #:frame 24000 #:enemy-race 'Terran #:confirmed-bases 5 #:req-aa? #t
+                                          #:believed-army-sup 120 #:believed-army-val 11000
+                                          #:known-units (hasheq 'battlecruiser 6 'viking-fighter 16 'marine 20)
+                                          #:known-bldgs (hasheq 'orbital-command 5 'starport 3 'fusion-core 1)))))
+  (check-true (> (hash-ref (macro-step-output-comp-mix out-w66-vik-bc) 'corruptor 0.0) 0.10)
+              (format "w66-p1-4a4: Negative control - ZvT Hive vs 6 Battlecruisers + 16 Vikings keeps Corruptor AA (mix=~a)"
+                      (macro-step-output-comp-mix out-w66-vik-bc)))
+
+  ;; 1b. Midgame ZvT vs 14 Marauders + 12 Marines (#5188710):
+  ;;     Attenuate Armored Roach share and boost Zergling + Baneling + Hydralisk share!
+  (define z-w66-mid-rdy
+    (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1
+            'hydralisk-den 1 'evolution-chamber 2 'extractor 5))
+  (define ed-w66-marauder (hasheq 'marauder 14.0 'marine 12.0 'medivac 3.0))
+  (define inp-w66-mrd
+    (mk-step-input #:frame 11200 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 550 #:gas 260 #:supply-used 98 #:supply-cap 130 #:larva-count 8
+                   #:mineral-harvesters 40 #:gas-harvesters 14
+                   #:ready-bldgs z-w66-mid-rdy
+                   #:open-slots (hasheq 'larva 8 'townhall-any 3 'worker 54 'zergling 12)
+                   #:units (hasheq 'drone 54 'queen 4 'zergling 18 'baneling 4 'roach 6 'hydralisk 6)
+                   #:researched-upgrades '(metabolic-boost centrifical-hooks muscular-augments)
+                   #:owm (mk-owm-summary #:frame 11200 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 46 #:believed-army-val 3000
+                                         #:known-units (hasheq 'marauder 14 'marine 12 'medivac 3)
+                                         #:known-bldgs (hasheq 'orbital-command 3 'barracks 5 'barracks-techlab 3 'starport 1))))
+  (define sc-w66-mrd (score-candidate-combat-units inp-w66-mrd ed-w66-marauder #:m-rate-sec 30.0 #:g-rate-sec 9.0))
+  (define mix-w66-mrd (compute-target-comp-mix 'Zerg sc-w66-mrd ed-w66-marauder
+                                               (hasheq 'roach 0.45 'zergling 0.30 'hydralisk 0.25)
+                                               #:ready-bldgs z-w66-mid-rdy #:frame 11200))
+  (define lbh-sh-w66 (+ (hash-ref mix-w66-mrd 'zergling 0.0)
+                        (hash-ref mix-w66-mrd 'baneling 0.0)
+                        (hash-ref mix-w66-mrd 'hydralisk 0.0)))
+  (check-true (and (< (hash-ref mix-w66-mrd 'roach 0.0) 0.18)
+                   (> lbh-sh-w66 0.65)
+                   (> (hash-ref mix-w66-mrd 'hydralisk 0.0) (hash-ref mix-w66-mrd 'roach 0.0)))
+              (format "w66-p1-4b1: Midgame ZvT vs 14 Marauders attenuates Roach and boosts Ling+Bane+Hydra (lbh=~a, mix=~a)"
+                      lbh-sh-w66 mix-w66-mrd))
+
+  ;; 2a. TvT Raven Hard Cap = 2 & Escrow Guard (#5187394):
+  ;;     Once 2 Ravens are alive in TvT (even under high cloak risk & 4 bases), 0 Raven orders & 0 sav=raven!
+  ;;     And with 1 live Raven at 150G (< 200G) + open FactoryTechLab/StarportReactor, never locks sav=raven!
+  (define t-w66-4b-rdy
+    (hasheq 'orbital-command 4 'planetary-fortress 1 'supply-depot 18 'refinery 6
+            'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+            'factory 3 'factory-techlab 3 'starport 2 'starport-reactor 1 'starport-techlab 1
+            'engineering-bay 2 'armory 2 'missile-turret 5))
+  (define owm-w66-tvt-cloak
+    (mk-owm-summary #:frame 22000 #:enemy-race 'Terran #:confirmed-bases 4 #:req-det? #t #:req-aa? #t
+                    #:believed-army-sup 90 #:believed-army-val 7200
+                    #:known-units (hasheq 'marine 30 'siege-tank-sieged 8 'banshee 5 'widow-mine-burrowed 6 'medivac 6)
+                    #:known-bldgs (hasheq 'orbital-command 4 'barracks 6 'factory 2 'starport 2 'starport-techlab 2)))
+  (define inp-w66-tvt-2rav
+    (mk-step-input #:frame 22000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 450 #:gas 260 #:supply-used 148 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 18
+                   #:ready-bldgs t-w66-4b-rdy
+                   #:open-slots (hasheq 'barracks-reactor 4 'factory-techlab 2 'starport-reactor 2 'starport-techlab 1 'worker 66)
+                   #:units (hasheq 'scv 66 'marine 32 'marauder 8 'siege-tank 4 'medivac 3 'viking-fighter 6 'raven 2)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells interference-matrix
+                                           terran-infantry-weapons-3 terran-infantry-armor-3
+                                           terran-vehicle-weapons-3 terran-ship-weapons-3
+                                           terran-vehicle-and-ship-plating-3)
+                   #:owm owm-w66-tvt-cloak))
+  (check-true (<= (compute-mobile-detector-role-cap inp-w66-tvt-2rav 0.95) 2.0)
+              (format "w66-p1-4c1: TvT mobile detector role cap is hard-capped <= 2.0 Ravens (got ~a)"
+                      (compute-mobile-detector-role-cap inp-w66-tvt-2rav 0.95)))
+  (define st-w66-2rav (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w66-2rav #t)
+  (define out-w66-2rav (step-macro-engine! st-w66-2rav inp-w66-tvt-2rav))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-w66-2rav) 'raven))
+                   (not (reservations-have-sym? (macro-step-output-reservations out-w66-2rav) 'raven))
+                   (or (orders-have-sym? (macro-step-output-orders out-w66-2rav) 'siege-tank)
+                       (orders-have-sym? (macro-step-output-orders out-w66-2rav) 'medivac)))
+              (format "w66-p1-4c2: TvT with 2 live Ravens emits 0 Raven orders/escrow and funds Tank/Medivac (ords=~a, resv=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w66-2rav))
+                      (macro-step-output-reservations out-w66-2rav)))
+  ;; With 1 live Raven at 150G (< 200G) and open FactoryTechLab + StarportReactor, never locks sav=raven!
+  (define st-w66-1rav (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w66-1rav #t)
+  (define out-w66-1rav
+    (step-macro-engine!
+     st-w66-1rav
+     (struct-copy macro-step-input inp-w66-tvt-2rav
+                  [minerals 380]
+                  [gas 150]
+                  [unit-counts (hasheq 'scv 66 'marine 32 'marauder 8 'siege-tank 4 'medivac 2 'viking-fighter 6 'raven 1)])))
+  (check-true (and (not (reservations-have-sym? (macro-step-output-reservations out-w66-1rav) 'raven))
+                   (or (orders-have-sym? (macro-step-output-orders out-w66-1rav) 'siege-tank)
+                       (orders-have-sym? (macro-step-output-orders out-w66-1rav) 'medivac)))
+              (format "w66-p1-4c3: TvT with 1 live Raven at 150G never locks sav=raven ahead of Tank/Medivac (ords=~a, resv=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w66-1rav))
+                      (macro-step-output-reservations out-w66-1rav)))
+
+  ;; 3b. PvZ Anti-Roach/Hydra Immortal + Colossus/Disruptor + Chargelot Priority over Stalker Escrow (#5190070):
+  (define p-w66-pvz-rdy
+    (hasheq 'nexus 4 'pylon 12 'gateway 6 'warp-gate 6 'cybernetics-core 1
+            'twilight-council 1 'robotics-facility 2 'robotics-bay 1 'forge 2 'assimilator 6))
+  (define owm-w66-pvz-rh
+    (mk-owm-summary #:frame 13440 #:enemy-race 'Zerg #:confirmed-bases 4
+                    #:believed-army-sup 104 #:believed-army-val 6800
+                    #:known-units (hasheq 'roach 28 'hydralisk 24)
+                    #:known-bldgs (hasheq 'hatchery 4 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1)))
+  (define st-w66-pvz (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w66-pvz #t)
+  (define out-w66-pvz
+    (step-macro-engine!
+     st-w66-pvz
+     (mk-step-input #:frame 13440 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 110 #:gas 220 #:supply-used 112 #:supply-cap 160
+                    #:mineral-harvesters 44 #:gas-harvesters 16
+                    #:ready-bldgs p-w66-pvz-rdy
+                    #:open-slots (hasheq 'warp-gate 4 'robotics-facility 2 'worker 60)
+                    #:units (hasheq 'probe 60 'zealot 8 'stalker 8 'immortal 2 'colossus 1 'observer 1)
+                    #:researched-upgrades '(warp-gate-research charge extended-thermal-lance blink
+                                            protoss-ground-weapons-3 protoss-ground-armor-3 protoss-shields-3)
+                    #:owm owm-w66-pvz-rh)))
+  (define mix-w66-pvz (macro-step-output-comp-mix out-w66-pvz))
+  (define ords-w66-pvz (macro-step-output-orders out-w66-pvz))
+  (define resv-w66-pvz (macro-step-output-reservations out-w66-pvz))
+  (define core-pvz-sh (+ (hash-ref mix-w66-pvz 'immortal 0.0)
+                         (hash-ref mix-w66-pvz 'colossus 0.0)
+                         (hash-ref mix-w66-pvz 'disruptor 0.0)
+                         (hash-ref mix-w66-pvz 'zealot 0.0)))
+  (check-true (and (> core-pvz-sh 0.65)
+                   (< (hash-ref mix-w66-pvz 'stalker 0.0) 0.18)
+                   (> (hash-ref mix-w66-pvz 'immortal 0.0) (hash-ref mix-w66-pvz 'stalker 0.0)))
+              (format "w66-p1-4d1: PvZ vs 28 Roaches + 24 Hydras prioritizes Immortal+Splash+Zealot over Stalker (core=~a, mix=~a)"
+                      core-pvz-sh mix-w66-pvz))
+  (check-true (and (not (reservations-have-sym? resv-w66-pvz 'stalker))
+                   (or (reservations-have-sym? resv-w66-pvz 'immortal)
+                       (reservations-have-sym? resv-w66-pvz 'colossus)
+                       (reservations-have-sym? resv-w66-pvz 'disruptor)
+                       (orders-have-sym? ords-w66-pvz 'zealot)))
+              (format "w66-p1-4d2: PvZ vs Roach/Hydra at 110M/220G suppresses sav=stalker and funds Immortal/Splash/Zealot (ords=~a, resv=~a)"
+                      (map macro-order-sym ords-w66-pvz) resv-w66-pvz))
+  ;; Negative control: PvZ vs 12 Roaches + 8 Mutalisks preserves Stalker anti-air!
+  (define st-w66-pvz-muta (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w66-pvz-muta #t)
+  (define out-w66-pvz-muta
+    (step-macro-engine!
+     st-w66-pvz-muta
+     (mk-step-input #:frame 13440 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 400 #:gas 260 #:supply-used 112 #:supply-cap 160
+                    #:mineral-harvesters 44 #:gas-harvesters 16
+                    #:ready-bldgs p-w66-pvz-rdy
+                    #:open-slots (hasheq 'warp-gate 4 'robotics-facility 2 'worker 60)
+                    #:units (hasheq 'probe 60 'zealot 8 'stalker 4 'immortal 3 'observer 1)
+                    #:researched-upgrades '(warp-gate-research charge)
+                    #:owm (mk-owm-summary #:frame 13440 #:enemy-race 'Zerg #:confirmed-bases 4 #:req-aa? #t
+                                          #:believed-army-sup 60 #:believed-army-val 4000
+                                          #:known-units (hasheq 'roach 12 'mutalisk 8)
+                                          #:known-bldgs (hasheq 'hatchery 4 'roach-warren 1 'spire 1)))))
+  (check-true (>= (hash-ref (macro-step-output-comp-mix out-w66-pvz-muta) 'stalker 0.0) 0.20)
+              (format "w66-p1-4d3: Negative control - PvZ vs 12 Roaches + 8 Mutalisks keeps Stalker AA >= 0.20 (mix=~a)"
+                      (macro-step-output-comp-mix out-w66-pvz-muta))))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

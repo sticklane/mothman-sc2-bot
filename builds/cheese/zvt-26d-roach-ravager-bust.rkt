@@ -57,7 +57,7 @@
    #:proxy-dispatch-sec 0.0
    #:proxy-workers 0
    #:proxy-buildings ()
-   #:hit-trigger (#:min-combat-supply 28 #:min-sec 280.0 #:unit ravager #:upgrade #f)
+   #:hit-trigger (#:min-combat-supply 22 #:min-sec 245.0 #:unit ravager #:upgrade #f)
    #:pull-workers 0
    #:fallback-sec 390.0
    #:followup ZvT-16-HATCH-MACRO))

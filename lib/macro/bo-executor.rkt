@@ -1523,12 +1523,31 @@
   (define enemy-air-or-cloak-tech-grad?
     (or (bo-scout-enemy-air-or-cloak-tech? scouts)
         (collect-enemy-air-or-cloak-tech? owm sum fp anchors-bo)))
+  (define cheese-committed-bo?
+    (and (hash? anchors-bo) (eq? (hash-ref anchors-bo 'cheese-committed? #f) #t)))
+  (define cheese-post-commit-sec-bo
+    (if (and (hash? anchors-bo) (real? (hash-ref anchors-bo 'cheese-post-commit-sec #f)))
+        (exact->inexact (hash-ref anchors-bo 'cheese-post-commit-sec))
+        99999.0)) ; physics: unprovided post-commit sec sentinel
+  (define attack-force-wiped-bo?
+    (and cheese-committed-bo? (< ally-army-val 150.0))) ; physics: <150M+G army value means committed force wiped
+  (define vc-commit-hold-bo?
+    (and cheese-committed-bo?
+         (< cheese-post-commit-sec-bo 35.0) ; pro-data: >=35.0s post-commit execution window before bailout
+         (not rht-grad?)
+         (not attack-force-wiped-bo?)))
+  (define prelim-hit-min-sec
+    (if (and (bo-cheese-meta? prelim-cm) (hash? (bo-cheese-meta-hit-trigger prelim-cm)))
+        (exact->inexact (hash-ref (bo-cheese-meta-hit-trigger prelim-cm) 'min-sec 150.0)) ; pro-data: 150.0s default hit timing
+        150.0)) ; pro-data: 150.0s default hit timing
+  (define vc-grad-min-sec-bo (+ prelim-hit-min-sec 40.0)) ; pro-data: +40.0s post-hit-trigger graduation floor
   (define scouted-cheese-countered?
     (and (bo-cheese-meta? prelim-cm)
          (bo-playbook? prelim-pb)
          (or (and (playbook-ground-only-cheese? prelim-pb)
                   enemy-air-or-cloak-tech-grad?)
-             (case (bo-playbook-id prelim-pb)
+             (and (not vc-commit-hold-bo?)
+                  (case (bo-playbook-id prelim-pb)
                [(tvt-proxy-2rax-reaper)
                 (or (and (<= conf-eb-grad 1)
                          (or (bo-scout-signals-enemy-1base-double-gas? scouts)
@@ -1566,9 +1585,9 @@
                          (>= (eunit-grad 'zergling) 6) ; pro-data: >= 6 Zerglings defending natural
                          (>= sec 150.0)))] ; pro-data: >= 2:30 (150s) zero-kill 2-base hold pivots to Natural CC + Factory
                [(zvt-26d-roach-ravager-bust)
-                ;; W62-P0-1B (#5187700): Lift 26-Drone stall & take <=4:00 3rd Hatchery as soon as
-                ;; Terran 2-base natural defense holds at >=3:45 (preserving <=3:15 build window).
-                (and (>= sec 225.0) ; pro-data: >= 3:45 (225s) bust resistance check before 4:00 3rd Hatchery
+                ;; W62-P0-1B + W66-P0-2: Respect spec-hit-min-sec + 40.0s runway before lifting
+                ;; 26-Drone bust so Ravager wave actually hits before graduating to 3-base macro.
+                (and (>= sec (max 225.0 vc-grad-min-sec-bo)) ; pro-data: max(3:45, hit-min+40s) post-hit bust resistance check
                      (>= (bo-eval-world-ready-bases world) 2)
                      (>= conf-eb-grad 2) ; physics: Terran holds >= 2 confirmed bases
                      (<= ew-killed-grad 2) ; pro-data: <= 2 SCV kills means bust did not break economy
@@ -1577,7 +1596,7 @@
                                (ebldg-grad 'factory) (eunit-grad 'siege-tank)
                                (eunit-grad 'siege-tank-sieged) (eunit-grad 'marauder))
                             0)
-                         (>= sec 240.0)))] ; pro-data: >= 4:00 (240s) held 2-base opponent lifts 26-Drone cap
+                         (>= sec (max 240.0 vc-grad-min-sec-bo))))] ; pro-data: max(4:00, hit-min+40s) held 2-base opponent lifts 26-Drone cap
                [(zvp-19d-speedling-roach-ravager)
                 (and (>= (bo-eval-world-ready-bases world) 2)
                      (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
@@ -1588,7 +1607,7 @@
                          (and (>= sec 180.0) ; pro-data: >= 3:00 wiped enemy proxy production transitions immediately to macro
                               (<= conf-eb-grad 1)
                               (>= (if sum (opponent-world-summary-destroyed-min sum) 0) 200))))] ; physics: >= 200M enemy proxy destroyed
-               [else #f]))))
+               [else #f])))))
   (define cheese-deflected?
     (or scouted-cheese-countered?
         (and (bo-cheese-meta? prelim-cm)
@@ -1685,11 +1704,13 @@
                     ;; (`sig-unit-ready?` required) and preserves active cheeses dealing damage or killing a 1-base enemy.
                     [vc-pz-zero-dmg-bailout?
                      (and (memq race '(Protoss Zerg))
+                          (not vc-commit-hold-bo?)
                           (>= frame BO-VC-PZ-ZERO-DMG-BAIL-FR) ; pro-data: >= 2:30 (3360f) zero-damage stabilized bailout horizon
                           sig-unit-ready?
                           (= destroyed-enemy-val 0)
                           (or pz-vis-enemy-army?
-                              (>= pz-enemy-static-def-cnt 1)) ; physics: confirmed live defender or static-def prevents fog-only abort before hit-min-sec
+                              (and (>= pz-enemy-static-def-cnt 1)
+                                   (>= sec vc-grad-min-sec-bo))) ; physics: fog-remembered static-def only bails past spec-hit-min-sec+40s
                           pz-enemy-walled-2base-or-defended?
                           (not pz-decisive-wipe?)
                           (< ally-army-val (* BO-VC-PZ-WIPE-RATIO pz-def-equiv-val)))]
@@ -1717,26 +1738,28 @@
                           (> (+ (count-equivalent-structures (bo-eval-world-total-buildings world) 'twilight-council)
                                 (count-equivalent-structures (bo-eval-world-total-buildings world) 'robotics-facility))
                              0))]
-                    [pz-hard-bail-fr
-                     (if pz-two-base-timing-staging?
-                         (max BO-VC-PZ-BAILOUT-HARD-FR
-                              (inexact->exact (round (* (+ hit-min-sec 45.0) SC2-FASTER-FPS)))) ; pro-data: +45.0s post-hit staging grace
-                         BO-VC-PZ-BAILOUT-HARD-FR)]
+                    [pz-hard-bail-sec
+                     (max (+ hit-min-sec 40.0) ; pro-data: +40.0s post-hit-trigger graduation floor
+                          (/ (exact->inexact
+                              (if pz-two-base-timing-staging?
+                                  (max BO-VC-PZ-BAILOUT-HARD-FR
+                                       (inexact->exact (round (* (+ hit-min-sec 45.0) SC2-FASTER-FPS)))) ; pro-data: +45.0s post-hit staging grace
+                                  BO-VC-PZ-BAILOUT-HARD-FR))
+                             SC2-FASTER-FPS))]
                     [vc-pz-bailout?
                      (or vc-pz-zero-dmg-bailout?
                          (and (memq race '(Protoss Zerg))
                               (not pz-fog-march-window?)
-                              (or (and (>= frame BO-VC-PZ-BAILOUT-TRADE-FR) ; pro-data: >= 3:45 post-signature contact/stabilized graduation
+                              (not vc-commit-hold-bo?)
+                              (or (and (>= sec (max 225.0 (+ hit-min-sec 40.0))) ; pro-data: max(3:45, hit-min+40s) post-signature contact graduation
                                        sig-unit-ready?
                                        pz-contact-or-stabilized?
                                        (not pz-decisive-wipe?)
                                        (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
-                                  (and (>= frame pz-hard-bail-fr) ; pro-data: >= 4:15 (or 2-base timing grace) unconditional graduation unless opponent dying on 1 base
+                                  (and (>= sec pz-hard-bail-sec) ; pro-data: max(4:15, hit-min+40s) unconditional graduation unless opponent dying on 1 base
                                        (not enemy-dying-1base?)
                                        (or enemy-intel-or-trade-seen? (not sig-unit-ready?))))))]
-                    ;; W54-P0-3B: Extend vc macro bailout cleanly to Terran proxy/cheese openings once
-                    ;; elapsed >= 2:45 (3696f) and opening pressure traded/stalled without decisive wipe,
-                    ;; keeping lethal 2:00..2:45 proxy pressure 100% intact while landing Natural CC promptly.
+                    ;; W54-P0-3B + W66-P0-2: Gate Terran graduation on max(2:45/3:15, hit-min+40s) and >=35s post-commit hold.
                     [t-fog-march-window?
                      (and (eq? race 'Terran)
                           sig-unit-ready?
@@ -1749,7 +1772,8 @@
                     [vc-t-bailout?
                      (and (eq? race 'Terran)
                           (not t-fog-march-window?)
-                          (or (and (>= frame BO-VC-T-BAILOUT-TRADE-FR) ; pro-data: >= 2:45 (3696f) Terran post-contact/stabilized graduation
+                          (not vc-commit-hold-bo?)
+                          (or (and (>= sec (max 165.0 (+ hit-min-sec 40.0))) ; pro-data: max(2:45, hit-min+40s) Terran post-contact graduation
                                    sig-unit-ready?
                                    (or (> ew-killed 0.0)
                                        (> destroyed-min-eq 0.0)
@@ -1757,7 +1781,7 @@
                                        (>= conf-eb-grad 2)) ; physics: enemy stabilized >= 2 bases or held ramp
                                    (not pz-decisive-wipe?)
                                    (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
-                              (and (>= frame BO-VC-T-BAILOUT-HARD-FR) ; pro-data: >= 3:15 (4368f) Terran unconditional macro graduation unless enemy dying
+                              (and (>= sec (max 195.0 (+ hit-min-sec 40.0))) ; pro-data: max(3:15, hit-min+40s) Terran unconditional graduation unless enemy dying
                                    (not enemy-dying-1base?)
                                    (or enemy-intel-or-trade-seen? (not sig-unit-ready?)))))]
                     ;; W57-P0-3: >= 2:15 (3024f) pre-spawn proxy-stall & Main/Natural invasion bailout.

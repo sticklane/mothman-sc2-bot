@@ -13,7 +13,7 @@
    [16  assimilator]
    [@gateway cybernetics-core]
    [@started:cybernetics-core pylon #:placement proxy #:parallel #t]
-   [@started:cybernetics-core assimilator #:total 2]
+   [@started:cybernetics-core assimilator #:total 2 #:parallel #t]
    [@cyber stargate      #:placement proxy]
    [@cyber stalker 1]
    [@started:stargate shield-battery #:placement proxy #:parallel #t]
@@ -39,7 +39,7 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 22
-   #:release-at 390.0
+   #:release-at 340.0
    #:max-bases 1
    #:comp ([void-ray 0.50] [stalker 0.30] [adept 0.10] [zealot 0.10])
    #:tech-chain (stargate robotics-facility forge fleet-beacon)
@@ -49,10 +49,10 @@
   (#:worker-cap 22
    #:max-bases 1
    #:proxy-kind off-path-mid
-   #:proxy-dispatch-sec 55.0
+   #:proxy-dispatch-sec 42.0
    #:proxy-workers 1
    #:proxy-buildings (pylon stargate shield-battery shield-battery)
-   #:hit-trigger (#:min-combat-supply 10 #:min-sec 190.0 #:unit void-ray #:upgrade #f)
+   #:hit-trigger (#:min-combat-supply 6 #:min-sec 190.0 #:unit void-ray #:upgrade #f)
    #:pull-workers 0
-   #:fallback-sec 390.0
+   #:fallback-sec 340.0
    #:followup PvT-19-NEXUS-BLINK-COLOSSUS))

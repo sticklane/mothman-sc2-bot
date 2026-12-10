@@ -917,7 +917,7 @@
 ;; -----------------------------------------------------------------------------
 (test-case "W39: vc 'follow-up switches to followup-build-id & releases cheese-commit posture, and defend-worker-rush retains healthy defenders"
   (define vc-rt (make-live-bot-runtime #:race 'Terran))
-  (set-rt-cheese-mode?! vc-rt #t)
+  (set-rt-cheese-mode?! vc-rt #t 'tvz-proxy-2rax-bunker)
   (define vc-cc (hash 'id 9101 'type 'command-center 'x 36.5 'y 36.5 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0 'order-count 0))
   (define vc-dep (hash 'id 9102 'type 'supply-depot-lowered 'x 40.0 'y 36.0 'hp 400.0 'max-hp 400.0 'build-progress 1.0))
   (define vc-rax (hash 'id 9103 'type 'barracks 'x 112.5 'y 112.5 'hp 1000.0 'max-hp 1000.0 'build-progress 1.0 'order-count 0))

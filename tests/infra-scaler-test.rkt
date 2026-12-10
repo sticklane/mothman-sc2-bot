@@ -19,7 +19,8 @@
          "../lib/macro/tech-dag.rkt"
          "../lib/macro/resource-ledger.rkt"
          "../lib/macro/worker-and-expand-governor.rkt"
-         "../lib/macro/infra-scaler.rkt")
+         "../lib/macro/infra-scaler.rkt"
+         (only-in "../lib/macro/engine.rkt" make-macro-engine-state))
 
 (define *is-test-passed* 0)
 (define *is-test-failed* 0)
@@ -78,7 +79,7 @@
    frame race enemy-race minerals gas supply-used supply-cap 0
    0 mineral-harvesters gas-harvesters ready-bldgs
    (or total-bldgs ready-bldgs) units #f researched-upgrades
-   '() open-slots (hasheq) (hasheq) #f #f owm perception
+   '() open-slots (hasheq) (hasheq) #f perception owm #f
    (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0)
            'wall (cons 44.0 34.0) 'third (cons 72.0 32.0) 'fourth (cons 96.0 32.0))))
 
@@ -602,6 +603,150 @@
   (check-false (or (ledger-has-commit? l-p-clean 'photon-cannon)
                    (ledger-has-commit? l-p-clean 'shield-battery))
                "w65-is13: Negative control - 3-base Protoss builds 0 premature Cannons/Batteries when opponent has 0 drop/air/cloak threat"))
+
+;; -----------------------------------------------------------------------------
+;; 6. Wave 66 Lane W66-P1-4: TvT 4-Base Dual-Starport Scaling (1 Reactor + 1 TechLab)
+;;    & defend-rush >= 1.30x Enemy Army Expansion Escrow Suppression (#5187394 / #5190069)
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 6a. TvT on >= 4 bases with healthy gas income scales cleanly from 1 -> 2 Starports
+  ;;     even without enemy Viking air-war, and configures 1 StarportReactor + 1 StarportTechLab!
+  (define owm-tvt-4b-gnd
+    (mk-owm #:frame 14500 #:enemy-race 'Terran #:confirmed-bases 4
+            #:believed-army-sup 68 #:believed-army-val 5200
+            #:known-units (hasheq 'marine 28 'marauder 10 'siege-tank-sieged 6 'medivac 4)
+            #:known-bldgs (hasheq 'orbital-command 4 'barracks 6 'factory 2 'starport 1)))
+  (define inp-tvt-4b-1sp
+    (mk-input #:frame 14500 #:race 'Terran #:enemy-race 'Terran
+              #:minerals 520 #:gas 260 #:supply-used 132 #:supply-cap 170
+              #:mineral-harvesters 48 #:gas-harvesters 18
+              #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 6
+                                    'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+                                    'factory 2 'factory-techlab 2 'starport 1 'starport-reactor 1
+                                    'engineering-bay 2 'armory 2)
+              #:units (hasheq 'scv 66 'marine 26 'marauder 10 'siege-tank 6 'medivac 4 'raven 2)
+              #:open-slots (hasheq 'worker 48 'barracks 0 'factory-techlab 0 'starport 0)
+              #:owm owm-tvt-4b-gnd))
+  (define l-tvt-1sp (make-resource-ledger inp-tvt-4b-1sp))
+  (run-infra-scaler! l-tvt-1sp inp-tvt-4b-1sp #f (mk-we-plan #:posture 'macro #:target-bases 4 #:ally-sup 66.0)
+                     (hasheq 'marine 0.35 'marauder 0.20 'siege-tank 0.30 'medivac 0.15))
+  (check-true (or (ledger-has-commit? l-tvt-1sp 'starport)
+                  (ledger-has-resv? l-tvt-1sp 'starport))
+              "w66-is1: 4-base TvT with healthy gas scales cleanly from 1 to >= 2 Starports (#5187394)")
+
+  (define inp-tvt-4b-2sp
+    (struct-copy macro-step-input inp-tvt-4b-1sp
+                 [ready-bldg-counts (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 6
+                                            'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+                                            'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 1
+                                            'engineering-bay 2 'armory 2)]
+                 [total-bldg-counts (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 6
+                                            'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+                                            'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 1
+                                            'engineering-bay 2 'armory 2)]
+                 [open-slots (hasheq 'worker 48 'starport-bare 1 'barracks 0 'factory-techlab 0)]))
+  (define l-tvt-2sp (make-resource-ledger inp-tvt-4b-2sp))
+  (define addons-tvt-2sp
+    (plan-terran-addons! l-tvt-2sp inp-tvt-4b-2sp
+                         (hasheq 'marine 0.35 'marauder 0.20 'siege-tank 0.30 'medivac 0.15) #t))
+  (check-true (and (= (hash-ref addons-tvt-2sp 'starport-reactor 0) 1)
+                   (= (hash-ref addons-tvt-2sp 'starport-techlab 0) 1)
+                   (ledger-has-commit? l-tvt-2sp 'starport-techlab))
+              (format "w66-is2: 4-base TvT with 2 ready Starports configures 1 Reactor + 1 TechLab (addons=~a)"
+                      addons-tvt-2sp))
+
+  ;; 6b. defend-rush >= 1.30x enemy army suppresses command-center / nexus / hatchery expansion escrow (#5190069)!
+  (define (mk-fp-u id sym x y) (hasheq 'id id 'type sym 'x x 'y y 'z 12.0 'hp 200.0 'max-hp 200.0 'build-progress 1.0))
+  (define fp-t-defend-outnum
+    (build-frame-perception
+     12000
+     (list (mk-fp-u 66101 'marine 48.0 32.0) (mk-fp-u 66102 'marauder 49.0 32.0))
+     (list (mk-fp-u 66110 'orbital-command 32.0 32.0) (mk-fp-u 66111 'orbital-command 52.0 32.0))
+     (list (mk-fp-u 66201 'colossus 70.0 32.0) (mk-fp-u 66202 'colossus 71.0 33.0)
+           (mk-fp-u 66203 'tempest 72.0 34.0) (mk-fp-u 66204 'tempest 73.0 34.0)
+           (mk-fp-u 66205 'high-templar 71.0 35.0) (mk-fp-u 66206 'high-templar 72.0 35.0))
+     '() #:race 'Terran #:minerals 280 #:vespene 140 #:supply-used 68 #:supply-cap 94))
+  (define owm-t-defend-outnum
+    (mk-owm #:frame 12000 #:enemy-race 'Protoss #:confirmed-bases 4
+            #:believed-army-sup 64 #:believed-army-val 5200
+            #:imminent-sup 48
+            #:known-units (hasheq 'tempest 6 'colossus 3 'high-templar 6)
+            #:known-bldgs (hasheq 'nexus 4 'stargate 2 'robotics-facility 1)))
+  (define inp-t-defend-outnum
+    (mk-input #:frame 12000 #:race 'Terran #:enemy-race 'Protoss
+              #:minerals 280 #:gas 140 #:supply-used 68 #:supply-cap 94
+              #:mineral-harvesters 28 #:gas-harvesters 10
+              #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 10 'refinery 3
+                                    'barracks 4 'barracks-reactor 2 'barracks-techlab 2
+                                    'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+              #:units (hasheq 'scv 38 'marine 14 'marauder 6 'medivac 2) ; 30 army sup (~1850 val) vs 64 sup / 5200 val (> 2.1x!)
+              #:open-slots (hasheq 'worker 28 'townhall-any 2 'barracks-reactor 2 'starport-reactor 1)
+              #:owm owm-t-defend-outnum #:perception fp-t-defend-outnum))
+  (define l-t-dr (make-resource-ledger inp-t-defend-outnum))
+  ;; Even if Stage-2 BO pre-placed a command-center reservation, Stage 3 suppresses & evicts it!
+  (ledger-reserve! l-t-dr (ledger-request 'command-center 'bo 'T1-core 'expand 400 0 0 'worker 0.0 1 #f 'bo-3rd-cc))
+  (define plan-t-dr (plan-worker-and-expand! (make-macro-engine-state) l-t-dr inp-t-defend-outnum #f))
+  (check-true (and (eq? (worker-expand-plan-posture plan-t-dr) 'defend-rush)
+                   (not (ledger-has-resv? l-t-dr 'command-center)))
+              (format "w66-is3: Terran defend-rush with >= 1.30x enemy army suppresses all command-center escrow (post=~a, resv=~a)"
+                      (worker-expand-plan-posture plan-t-dr) (resource-ledger-reservations l-t-dr)))
+
+  ;; Also verify Protoss nexus escrow suppression under defend-rush >= 1.30x enemy army!
+  (define fp-p-defend-outnum
+    (build-frame-perception
+     12000
+     (list (mk-fp-u 66301 'stalker 48.0 32.0))
+     (list (mk-fp-u 66310 'nexus 32.0 32.0) (mk-fp-u 66311 'nexus 52.0 32.0))
+     (list (mk-fp-u 66401 'roach 70.0 32.0) (mk-fp-u 66402 'roach 71.0 33.0)
+           (mk-fp-u 66403 'hydralisk 72.0 34.0) (mk-fp-u 66404 'hydralisk 73.0 34.0))
+     '() #:race 'Protoss #:minerals 280 #:vespene 140 #:supply-used 68 #:supply-cap 94))
+  (define inp-p-defend-outnum
+    (mk-input #:frame 12000 #:race 'Protoss #:enemy-race 'Zerg
+              #:minerals 280 #:gas 140 #:supply-used 68 #:supply-cap 94
+              #:mineral-harvesters 28 #:gas-harvesters 10
+              #:ready-bldgs (hasheq 'nexus 2 'pylon 10 'assimilator 3 'gateway 5 'warp-gate 5
+                                    'cybernetics-core 1 'robotics-facility 1)
+              #:units (hasheq 'probe 38 'stalker 8 'immortal 2) ; 24 army sup vs 64 sup (> 2.6x!)
+              #:open-slots (hasheq 'worker 28 'warp-gate 3 'robotics-facility 1)
+              #:owm (mk-owm #:frame 12000 #:enemy-race 'Zerg #:confirmed-bases 4
+                            #:believed-army-sup 64 #:believed-army-val 4800 #:imminent-sup 48
+                            #:known-units (hasheq 'roach 16 'hydralisk 16))
+              #:perception fp-p-defend-outnum))
+  (define l-p-dr (make-resource-ledger inp-p-defend-outnum))
+  (ledger-reserve! l-p-dr (ledger-request 'nexus 'bo 'T1-core 'expand 400 0 0 'worker 0.0 1 #f 'bo-3rd-nx))
+  (define plan-p-dr (plan-worker-and-expand! (make-macro-engine-state) l-p-dr inp-p-defend-outnum #f))
+  (check-true (and (eq? (worker-expand-plan-posture plan-p-dr) 'defend-rush)
+                   (not (ledger-has-resv? l-p-dr 'nexus)))
+              (format "w66-is4: Protoss defend-rush with >= 1.30x enemy army suppresses all nexus escrow (post=~a, resv=~a)"
+                      (worker-expand-plan-posture plan-p-dr) (resource-ledger-reservations l-p-dr)))
+
+  ;; Also verify Zerg hatchery escrow suppression under defend-rush >= 1.30x enemy army!
+  (define fp-z-defend-outnum
+    (build-frame-perception
+     12000
+     (list (mk-fp-u 66501 'roach 48.0 32.0))
+     (list (mk-fp-u 66510 'lair 32.0 32.0) (mk-fp-u 66511 'hatchery 52.0 32.0))
+     (list (mk-fp-u 66601 'marine 70.0 32.0) (mk-fp-u 66602 'marauder 71.0 33.0)
+           (mk-fp-u 66603 'siege-tank-sieged 72.0 34.0) (mk-fp-u 66604 'medivac 73.0 34.0))
+     '() #:race 'Zerg #:minerals 220 #:vespene 120 #:supply-used 68 #:supply-cap 94))
+  (define inp-z-defend-outnum
+    (mk-input #:frame 12000 #:race 'Zerg #:enemy-race 'Terran
+              #:minerals 220 #:gas 120 #:supply-used 68 #:supply-cap 94
+              #:mineral-harvesters 28 #:gas-harvesters 10
+              #:ready-bldgs (hasheq 'lair 1 'hatchery 1 'extractor 3 'spawning-pool 1 'roach-warren 1)
+              #:units (hasheq 'drone 38 'queen 4 'roach 8 'zergling 12) ; 22 army sup vs 64 sup (> 2.9x!)
+              #:open-slots (hasheq 'larva 6 'worker 28)
+              #:owm (mk-owm #:frame 12000 #:enemy-race 'Terran #:confirmed-bases 4
+                            #:believed-army-sup 64 #:believed-army-val 4800 #:imminent-sup 48
+                            #:known-units (hasheq 'marine 24 'marauder 10 'siege-tank-sieged 4 'medivac 4))
+              #:perception fp-z-defend-outnum))
+  (define l-z-dr (make-resource-ledger inp-z-defend-outnum))
+  (ledger-reserve! l-z-dr (ledger-request 'hatchery 'bo 'T1-core 'expand 300 0 0 'worker 0.0 1 #f 'bo-3rd-hatch))
+  (define plan-z-dr (plan-worker-and-expand! (make-macro-engine-state) l-z-dr inp-z-defend-outnum #f))
+  (check-true (and (eq? (worker-expand-plan-posture plan-z-dr) 'defend-rush)
+                   (not (ledger-has-resv? l-z-dr 'hatchery)))
+              (format "w66-is5: Zerg defend-rush with >= 1.30x enemy army suppresses all hatchery escrow (post=~a, resv=~a)"
+                      (worker-expand-plan-posture plan-z-dr) (resource-ledger-reservations l-z-dr))))
 
 (printf "infra-scaler-test: ~a/~a passed (~a failed)\n"
         *is-test-passed*

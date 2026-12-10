@@ -42,7 +42,7 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 32
-   #:release-at 405.0
+   #:release-at 340.0
    #:max-bases 2
    #:comp ([zealot 0.70] [stalker 0.15] [adept 0.10] [warp-prism 0.05])
    #:tech-chain (twilight-council robotics-facility forge templar-archive)
@@ -57,5 +57,5 @@
    #:proxy-buildings ()
    #:hit-trigger (#:min-combat-supply 16 #:min-sec 285.0 #:unit warp-prism #:upgrade charge)
    #:pull-workers 0
-   #:fallback-sec 405.0
+   #:fallback-sec 360.0
    #:followup PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON))

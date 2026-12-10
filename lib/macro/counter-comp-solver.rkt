@@ -277,6 +277,88 @@
               (< muta-sup 8.0) ; physics: < 8.0 Mutalisk supply (< 4 Mutalisk raiding flock)
               (< lib-sup 12.0))))) ; physics: < 12.0 Liberator supply (< 4 Liberator fleet)
 
+;; W66-P1-4 (#5187393): In ZvT Hive against >= 14 enemy Vikings (>= 28 Viking supply) without
+;; dominant Battlecruiser/Liberator capital air, Vikings shred Brood Lords and trade into Corruptors
+;; while turning into dead supply against a Hive ground pivot (Ultralisk + Baneling + Lurker + Viper).
+(define (zvt-mass-viking-ground-pivot? race enemy-dist [bldgs #f])
+  (and (eq? race 'Zerg)
+       (hash? enemy-dist)
+       (let* ([vik-cnt (+ (ht-fl enemy-dist 'viking-fighter 0.0)
+                          (ht-fl enemy-dist 'viking 0.0)
+                          (ht-fl enemy-dist 'viking-assault 0.0))]
+              [vik-sup (* 2.0 vik-cnt)] ; sc2-constant: 2.0 supply per Viking
+              [bc-cnt (ht-fl enemy-dist 'battlecruiser 0.0)]
+              [lib-cnt (+ (ht-fl enemy-dist 'liberator 0.0)
+                          (ht-fl enemy-dist 'liberator-ag 0.0))]
+              [cap-air-sup (+ (* 6.0 bc-cnt) (* 3.0 lib-cnt))] ; sc2-constant: 6.0 sup BC, 3.0 sup Liberator
+              [hive-or-late?
+               (or (not (hash? bldgs))
+                   (> (count-equivalent-structures bldgs 'hive) 0)
+                   (> (count-equivalent-structures bldgs 'ultralisk-cavern) 0)
+                   (> (count-equivalent-structures bldgs 'infestation-pit) 0))])
+         (and hive-or-late?
+              (>= vik-sup 28.0) ; sc2-constant: >= 14 Vikings (>= 28 Viking supply) triggers Hive ground pivot
+              (< bc-cnt 3.0) ; physics: >= 3 Battlecruisers demands Corruptors instead of ground pivot
+              (< lib-cnt 6.0) ; physics: >= 6 Liberators shreds ground Ultralisk/Lurker without Corruptors
+              (< cap-air-sup (* 0.50 vik-sup)))))) ; physics: Vikings (not BC/Liberator) dominate enemy air fleet
+
+;; W66-P1-4 (#5188710): In midgame ZvT against >= 10 Marauders (or heavy >= 35% Marauder Bio share),
+;; Armored-bonus Concussive Marauders shred 4t Roaches; pivot into Zergling + Baneling + Hydralisk.
+(define (zvt-heavy-marauder-comp? race enemy-race enemy-dist)
+  (and (eq? race 'Zerg)
+       (or (eq? enemy-race 'Terran)
+           (and (not enemy-race) (hash? enemy-dist) (> (ht-fl enemy-dist 'marauder 0.0) 0.0)))
+       (hash? enemy-dist)
+       (let* ([mrd-cnt (ht-fl enemy-dist 'marauder 0.0)]
+              [mrd-val (* 125.0 mrd-cnt)] ; sc2-constant: 100M+25G = 125 resource value per Marauder
+              [tot-v (for/fold ([tv 0.0]) ([(e cnt) (in-hash enemy-dist)])
+                       (+ tv (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e))))))]
+              [air-v (for/fold ([av 0.0]) ([(e cnt) (in-hash enemy-dist)])
+                       (if (and (> cnt 0.0)
+                                (not (hash-ref WEAPONLESS-SUPPORT-FLYER-SYMS e #f))
+                                (or (unit-stat-bool e 'flying?) (sc2-unit-is-flying-sym? e)))
+                           (+ av (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))
+                           av))]
+              [mrd-sh (if (> tot-v 0.0) (/ mrd-val tot-v) 0.0)]
+              [air-sh (if (> tot-v 0.0) (/ air-v tot-v) 0.0)])
+         (and (< air-sh 0.55) ; physics: ground/mixed Bio engagement (never override pure air emergency)
+              (or (>= mrd-cnt 10.0) ; sc2-constant: >= 10 Marauders shreds Armored Roaches
+                  (and (>= mrd-cnt 6.0) (>= mrd-sh 0.35))))))) ; physics: >= 6 Marauders at >= 35% enemy value share
+
+;; W66-P1-4 (#5190070): In PvZ against Roach/Hydra ground armies (0 Mutalisks / low air share, no Spire),
+;; prioritize Immortal + Colossus/Disruptor + Chargelot over Stalker share and Stalker escrow.
+(define (pvz-anti-roach-hydra-ground? race enemy-race enemy-dist [e-spire-cnt 0])
+  (and (eq? race 'Protoss)
+       (or (eq? enemy-race 'Zerg)
+           (and (not enemy-race)
+                (hash? enemy-dist)
+                (> (+ (ht-fl enemy-dist 'roach 0.0)
+                      (ht-fl enemy-dist 'ravager 0.0)
+                      (ht-fl enemy-dist 'hydralisk 0.0))
+                   0.0)))
+       (hash? enemy-dist)
+       (let* ([muta-cnt (ht-fl enemy-dist 'mutalisk 0.0)]
+              [cor-cnt (ht-fl enemy-dist 'corruptor 0.0)]
+              [bl-cnt (+ (ht-fl enemy-dist 'brood-lord 0.0) (ht-fl enemy-dist 'broodlord 0.0))]
+              [rh-sup (+ (* 2.0 (ht-fl enemy-dist 'roach 0.0)) ; sc2-constant: 2.0 supply per Roach
+                         (* 3.0 (ht-fl enemy-dist 'ravager 0.0)) ; sc2-constant: 3.0 supply per Ravager
+                         (* 2.0 (ht-fl enemy-dist 'hydralisk 0.0)))] ; sc2-constant: 2.0 supply per Hydralisk
+              [tot-v (for/fold ([tv 0.0]) ([(e cnt) (in-hash enemy-dist)])
+                       (+ tv (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e))))))]
+              [air-v (for/fold ([av 0.0]) ([(e cnt) (in-hash enemy-dist)])
+                       (if (and (> cnt 0.0)
+                                (not (hash-ref WEAPONLESS-SUPPORT-FLYER-SYMS e #f))
+                                (or (unit-stat-bool e 'flying?) (sc2-unit-is-flying-sym? e)))
+                           (+ av (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))
+                           av))]
+              [air-sh (if (> tot-v 0.0) (/ air-v tot-v) 0.0)])
+         (and (< muta-cnt 1.0) ; physics: 0 confirmed Mutalisks
+              (= e-spire-cnt 0) ; physics: 0 confirmed Spire/GreaterSpire air switch
+              (< bl-cnt 1.0) ; physics: 0 confirmed Brood Lords
+              (< cor-cnt 3.0) ; physics: < 3 Corruptors (low air share)
+              (< air-sh 0.15) ; physics: < 15% enemy air share confirms ground Roach/Hydra army
+              (>= rh-sup 16.0))))) ; sc2-constant: >= 16 supply Roach+Ravager+Hydralisk (>= 8 Roaches/Hydras)
+
 ;; W48-OPEN-4: Confirmed enemy Battlecruiser count across believed distribution, OWM, and perception.
 (define (confirmed-enemy-bc-count input enemy-dist)
   (define owm (macro-step-input-owm input))
@@ -2885,8 +2967,19 @@
                  [(raven)
                   (if (< live-ravens 2)
                       (+ 1.40 (if (>= e-banshee-cnt-sc 4.0) 0.45 0.20)) ; physics: 1-2 detector Ravens reveal cloaked Banshees & debuff Medivac fleets
-                      (/ 1.0 (+ 1.0 (* 3.0 (exact->inexact (- live-ravens 1))))))] ; physics: saturate cleanly past 2 Ravens
+                      (if (eq? (macro-step-input-enemy-race input) 'Terran)
+                          0.0 ; physics: W66-P1-4 hard live cap <= 2 Ravens in TvT (#5187394)
+                          (/ 1.0 (+ 1.0 (* 3.0 (exact->inexact (- live-ravens 1)))))))] ; physics: saturate cleanly past 2 Ravens
                  [else 1.0]))
+             1.0))
+       ;; W66-P1-4 (#5187394): Enforce hard live cap of <= 2 Ravens in TvT so Raven scoring/escrow
+       ;; never starves Siege Tanks or Medivacs once 2 Ravens are alive!
+       (define tvt-raven-live-cap-mult
+         (if (and (eq? race 'Terran)
+                  (eq? (macro-step-input-enemy-race input) 'Terran)
+                  (eq? u 'raven)
+                  (>= live-ravens 2)) ; physics: hard live cap <= 2 Ravens in TvT
+             0.0
              1.0))
        ;; W57-P0-1 (#5185742/#5185744/#5185276): Terran Anti-Capital-Air Thor High-Impact Payload (11t vs Massive)
        ;; + Viking Surge. Against >= 12 supply Tempests/BCs/Carriers/BroodLords, scales Thor target supply
@@ -3146,17 +3239,28 @@
              (> (count-equivalent-structures eff-bldgs-sc 'hydralisk-den) 0)
              (> (count-equivalent-structures eff-bldgs-sc 'infestation-pit) 0)
              (> (count-equivalent-structures eff-bldgs-sc 'lair) 0))) ; physics: W59-P0-2C higher anti-Tank tech unlocked (preserves Hatch-tech early Roach defense)
+       (define zvt-mass-viking-pivot-sc?
+         (zvt-mass-viking-ground-pivot? race enemy-dist eff-bldgs-sc))
+       (define zvt-heavy-marauder-sc?
+         (zvt-heavy-marauder-comp? race enemy-race-sc enemy-dist))
+       (define pvz-anti-roach-hydra-sc?
+         (pvz-anti-roach-hydra-ground?
+          race enemy-race-sc enemy-dist
+          (+ (eb-cnt-sc 'spire) (eb-cnt-sc 'greater-spire))))
        (define zerg-anti-tank-mult
          (if (and (eq? race 'Zerg)
                   (>= e-tank-cnt-sc 4.0) ; physics: >= 4 Siege Tanks reach overlapping 13t splash kill-zone density
                   (or (< (/ air-val (max 1.0 tot-e-val)) 0.55) ; physics: ground/mixed engagement (never override pure air emergency)
+                      zvt-mass-viking-pivot-sc? ; physics: W66-P1-4 ground pivot vs 14+ Vikings keeps Lurker/Viper active
                       (and (>= e-tank-cnt-sc 12.0) ; physics: W58-P0-3B >= 12 Siege Tanks still shreds Hydras even alongside air escorts (#5185283)
                            (< (/ air-val (max 1.0 tot-e-val)) 0.78)))) ; physics: never override pure air (>78%) emergency
              (let ([tank-splash-load
                     (* (clamp-fl (/ (- e-tank-cnt-sc 3.0) 5.0) 0.20 2.40) ; physics: continuous Siege Tank splash-line intensity
                        (+ 1.0 (* 0.60 e-tank-sieged-share-sc)))]) ; physics: sieged Tanks amplify overlapping splash lethality
                (case u
-                 [(baneling)   (/ 1.0 (+ 1.0 (* 3.20 tank-splash-load)))] ; physics: 30-HP Banelings vaporize to 13t Tank splash before contact
+                 [(baneling)   (if (and zvt-mass-viking-pivot-sc? bio-tank-marine-screen-sc?)
+                                   0.70 ; physics: W66-P1-4 keep Banelings viable vs mass Marine+Viking screens even alongside 4..8 Tanks
+                                   (/ 1.0 (+ 1.0 (* 3.20 tank-splash-load))))] ; physics: 30-HP Banelings vaporize to 13t Tank splash before contact
                  [(zergling)   (if bio-tank-marine-screen-sc?
                                    (+ 1.0 (* 0.22 (clamp-fl (/ e-marine-cnt-sc 24.0) 0.20 1.0))) ; physics: modest flanking Zerglings wrap Bio-Tank Marine screen
                                    (/ 1.0 (+ 1.0 (* 0.35 tank-splash-load))))] ; physics: pure Mech Tanks shred Zerglings
@@ -3172,7 +3276,8 @@
                  [(hydralisk)  (if (>= e-tank-cnt-sc 12.0) ; physics: W58-P0-3B >= 12 Siege Tanks vaporize 90-HP Hydras -> decay ~0.55x (#5185283)
                                    (/ 1.0 (+ 1.0 (* 0.82 (clamp-fl (/ (- e-tank-cnt-sc 6.0) 6.0) 0.50 1.25))))
                                    1.0)] ; physics: neutral Hydralisk weight below 12 Tanks
-                 [(corruptor)  (if (and (>= e-tank-cnt-sc 12.0) ; physics: W58-P0-3B favor Corruptor AA + Brood Lord morph parents over Hydras vs >= 12 Tanks
+                 [(corruptor)  (if (and (not zvt-mass-viking-pivot-sc?)
+                                        (>= e-tank-cnt-sc 12.0) ; physics: W58-P0-3B favor Corruptor AA + Brood Lord morph parents over Hydras vs >= 12 Tanks
                                         (or (> air-val 0.0) (> (count-equivalent-structures eff-bldgs-sc 'greater-spire) 0)))
                                    (+ 1.0 (* 0.25 tank-splash-load))
                                    1.0)]
@@ -3182,15 +3287,60 @@
                  [(viper)      (if zvt-heavy-tank-late-sc?
                                    (+ 1.35 (* 1.30 tank-splash-load)) ; physics: W55-P0-1C >= 6 Tanks past 9:00 demands 3-4 Vipers (Abduct+BlindingCloud)
                                    (+ 1.0 (* 1.05 tank-splash-load)))] ; physics: 9t Abduct + Blinding Cloud dismantle Sieged Tank lines
-                 [(brood-lord) (if zvt-heavy-tank-late-sc?
-                                   (+ 1.35 (* 1.45 tank-splash-load)) ; physics: W55-P0-1C >= 6 Tanks past 9:00 demands 6-8 Brood Lord siegebreaker core
-                                   (+ 1.0 (* 1.15 tank-splash-load)))] ; physics: 10t Broodling volleys trigger Tank friendly-fire splash
+                 [(brood-lord) (cond
+                                 [zvt-mass-viking-pivot-sc? 1.0] ; physics: W66-P1-4 zeroed by zvt-mass-viking-pivot-mult vs >= 14 Vikings
+                                 [zvt-heavy-tank-late-sc?
+                                  (+ 1.35 (* 1.45 tank-splash-load))] ; physics: W55-P0-1C >= 6 Tanks past 9:00 demands 6-8 Brood Lord siegebreaker core
+                                 [else (+ 1.0 (* 1.15 tank-splash-load))])] ; physics: 10t Broodling volleys trigger Tank friendly-fire splash
                  [(ultralisk)  (if (and bio-tank-marine-screen-sc?
                                         (< e-tank-cnt-sc 10.0) ; physics: Bio-Tank (< 10 Tanks) crushed by 500-HP Chitinous Ultralisks forcing Tank splash onto Marines
                                         (> (count-equivalent-structures eff-bldgs-sc 'hive) 0))
                                    1.20
                                    1.0)]
                  [else         1.0]))
+             1.0))
+       ;; W66-P1-4 (#5187393): ZvT Hive Anti-Viking Ultralisk/Baneling/Lurker/Viper Pivot.
+       (define zvt-mass-viking-pivot-mult
+         (if zvt-mass-viking-pivot-sc?
+             (let* ([vik-sup-sc (* 2.0 (+ (ht-fl enemy-dist 'viking-fighter 0.0)
+                                          (ht-fl enemy-dist 'viking 0.0)
+                                          (ht-fl enemy-dist 'viking-assault 0.0)))] ; sc2-constant: 2.0 supply per Viking
+                    [vik-load (clamp-fl (/ (- vik-sup-sc 24.0) 32.0) 0.25 1.80)]) ; physics: continuous mass-Viking density ramp
+               (case u
+                 [(corruptor)  0.0] ; physics: W66-P1-4 stop feeding 150M/100G Corruptors into 14..50 anti-air Vikings
+                 [(brood-lord) 0.0] ; physics: W66-P1-4 14..50 Vikings annihilate 4-supply Brood Lords from 9t range
+                 [(ultralisk)  (+ 2.15 (* 0.45 vik-load))] ; physics: 500-HP Chitinous Ultralisks render enemy Vikings dead supply & crush Marines
+                 [(baneling)   (if (or (>= e-marine-cnt-sc 8.0) (< e-tank-cnt-sc 8.0))
+                                   (+ 1.65 (* 0.35 vik-load)) ; physics: Banelings vaporize Marine Bio screens behind mass Vikings
+                                   1.0)]
+                 [(lurker)     (+ 1.45 (* 0.30 vik-load))] ; physics: 9-10t Lurker spines lock down Terran ground behind Vikings
+                 [(viper)      (+ 1.45 (* 0.30 vik-load))] ; physics: Parasitic Bomb + Blinding Cloud + Abduct complement Ultra/Bane/Lurker
+                 [(zergling)   1.20] ; physics: mineral-sink Zerglings wrap Bio & feed Baneling morphs
+                 [(hydralisk)  1.05] ; physics: ground AA cover vs stray Liberators/Medivacs
+                 [else         1.0]))
+             1.0))
+       ;; W66-P1-4 (#5188710): Midgame ZvT Anti-Marauder Ling/Bane/Hydra Pivot.
+       (define zvt-anti-marauder-mult
+         (if zvt-heavy-marauder-sc?
+             (let* ([e-mrd-cnt-sc (ht-fl enemy-dist 'marauder 0.0)]
+                    [mrd-load (clamp-fl (max (/ (- e-mrd-cnt-sc 4.0) 7.5)
+                                             (/ (- e-marauder-sh 0.25) 0.35))
+                                        0.50 2.00)]) ; physics: continuous Marauder Armored-breaker density ramp
+               (case u
+                 [(roach)     (/ 1.0 (+ 1.0 (* 1.85 mrd-load)))] ; physics: Marauders deal 20 Armored dmg + Concussive slow shredding 4t Roaches
+                 [(ravager)   (if (< e-tank-cnt-sc 4.0)
+                                  (/ 1.0 (+ 1.0 (* 0.40 mrd-load))) ; physics: curb Roach->Ravager drain when no Siege Tanks require Bile
+                                  1.0)]
+                 [(zergling)  (+ 1.0 (* 0.80 mrd-load))] ; physics: Light Zerglings take 50% reduced Marauder dmg & surround Bio
+                 [(baneling)  (if (< e-tank-cnt-sc 6.0)
+                                  (+ 1.0 (* 0.65 mrd-load)) ; physics: Baneling splash melts Bio Marine+Marauder clumps
+                                  1.0)]
+                 [(hydralisk) (+ 1.0 (* 0.75 mrd-load))] ; physics: Light high-DPS Hydralisks shred Marauders + Medivacs
+                 [(ultralisk) (if (and (> (count-equivalent-structures eff-bldgs-sc 'hive) 0)
+                                       (>= e-marine-cnt-sc 12.0))
+                                  (+ 1.0 (* 0.40 mrd-load)) ; physics: Hive 500-HP Chitinous Ultralisk anchors Bio Marine+Marauder frontline
+                                  1.0)]
+                 [else        1.0]))
              1.0))
        ;; W53-P0-3 (#5186378/#5186382): Continuous ZvP/ZvZ Baneling Ground-Supply Saturation Decay
        ;; Volatile 0.5-supply kamikaze Banelings have diminishing marginal value past ~16-20% of ground combat supply.
@@ -3286,6 +3436,32 @@
                  [(tempest)      (+ 1.0 (* 0.70 lurker-load))] ; physics: 10-14t air siege snipes burrowed Lurkers with Revelation/Observer
                  [(oracle)       (+ 1.0 (* 0.35 lurker-load))] ; physics: Revelation grants mobile 12t detection over burrowed Lurker lines
                  [else           1.0]))
+             1.0))
+       ;; W66-P1-4 (#5190070): PvZ Anti-Roach/Hydra Immortal + Colossus/Disruptor + Chargelot Priority.
+       (define pvz-anti-roach-hydra-mult
+         (if pvz-anti-roach-hydra-sc?
+             (let* ([rh-sup-sc (+ (* 2.0 (ht-fl enemy-dist 'roach 0.0)) ; sc2-constant: 2.0 supply per Roach
+                                  (* 3.0 (ht-fl enemy-dist 'ravager 0.0)) ; sc2-constant: 3.0 supply per Ravager
+                                  (* 2.0 (ht-fl enemy-dist 'hydralisk 0.0)))] ; sc2-constant: 2.0 supply per Hydralisk
+                    [rh-load (clamp-fl (/ (- rh-sup-sc 12.0) 28.0) 0.45 2.00)] ; physics: continuous Roach/Hydra army mass ramp
+                    [charge-or-tc-rh?
+                     (or (memq 'charge r-upgs)
+                         (memq 'charge p-upgs)
+                         (> (count-equivalent-structures rdy 'twilight-council) 0)
+                         (>= r-bases-est 2))])
+               (case u
+                 [(stalker)   (* (/ 1.0 (+ 1.0 (* 1.65 rh-load)))
+                                 (exp (- (* 5.0 (max 0.0 (- cur-share-pre 0.06))))))] ; physics: Hydralisks + Roaches out-trade Armored Stalkers; shift to Immortal+Splash+Zealot
+                 [(immortal)  (+ 1.0 (* 0.90 rh-load))] ; physics: 50 Armored dmg + 100-HP Barrier dominates Roaches
+                 [(colossus)  (+ 1.0 (* 0.90 rh-load))] ; physics: 9t Extended Thermal Lance melts Light Hydralisks
+                 [(disruptor) (if (< e-lurker-cnt-sc 4.0)
+                                  (+ 1.0 (* 0.75 rh-load)) ; physics: 145-dmg Purification Nova obliterates Roach/Hydra clumps
+                                  1.0)]
+                 [(zealot)    (if charge-or-tc-rh?
+                                  (+ 1.0 (* 0.70 rh-load)) ; physics: 0-gas Chargelots tank Roach/Hydra fire & collapse Hydralisks
+                                  (+ 1.0 (* 0.30 rh-load)))]
+                 [(archon)    (+ 1.0 (* 0.35 rh-load))] ; physics: 350-shield splash tank vs Bio Hydras/Lings
+                 [else        1.0]))
              1.0))
        ;; W52-P0-1 (#5186383): Steeply decay Battlecruiser utility against Protoss Feedback /
        ;; anti-Massive / Stalker + Cannon fortification armies so Terran breaks Protoss turtles
@@ -3637,7 +3813,8 @@
                     0))
             (+ 1.0 (* 0.42 army-t3-ramp-sc (+ 0.35 (* 0.65 gas-absorb-gate-sc))))] ; physics: stackable 6-supply 250G air core
            [(and (eq? u 'ultralisk)
-                 (< (/ air-val (max 1.0 tot-e-val)) 0.50) ; physics: ground/mixed engagement
+                 (or zvt-mass-viking-pivot-sc?
+                     (< (/ air-val (max 1.0 tot-e-val)) 0.50)) ; physics: ground/mixed engagement (or W66-P1-4 ZvT ground pivot vs >= 14 Vikings)
                  (or (> (count-equivalent-structures rdy 'ultralisk-cavern) 0)
                      (and (> army-t3-ramp-sc 0.0) (> (count-equivalent-structures eff-bldgs-sc 'hive) 0))))
             (let ([ultra-sat (exp (- (* 3.5 (max 0.0 (- cur-share-pre 0.26)))))]) ; pro-data: smooth saturation past ~26% Ultralisk share
@@ -3646,6 +3823,7 @@
                     (if (> (count-equivalent-structures rdy 'ultralisk-cavern) 0) 0.18 0.0)) ; physics: ready Cavern unlocks 6-supply 500-HP Chitinous frontline
                  ultra-sat))]
            [(and (eq? u 'brood-lord)
+                 (not zvt-mass-viking-pivot-sc?) ; physics: W66-P1-4 never boost Brood Lords into >= 14 Vikings
                  (< (/ air-val (max 1.0 tot-e-val)) 0.55)
                  (> army-t3-ramp-sc 0.0)
                  (> (count-equivalent-structures eff-bldgs-sc 'hive) 0))
@@ -3702,7 +3880,8 @@
                                    (+ (* 16.0 excess-fp-cr) 0.30 (* 4.5 (max 0.0 (- cur-share-pre 0.06))))))))]
                [(immortal)
                 (/ 1.0 (+ 1.0 (* gnd-crowd-load-sc
-                                 (+ (* 10.0 excess-fp-cr) (* 5.0 (max 0.0 (- cur-share-pre 0.10)))))))] ; physics: 0.75r single-target Immortal tapers smoothly above 10% share
+                                 (+ (* 10.0 excess-fp-cr)
+                                    (* 5.0 (max 0.0 (- cur-share-pre (if pvz-anti-roach-hydra-sc? 0.22 0.10))))))))] ; physics: 0.75r single-target Immortal tapers smoothly above 10% share (22% vs PvZ Roach/Hydra)
                [(siege-tank)
                 (if (and (not (eq? enemy-race-sc 'Terran)) ; physics: TvT preserves Tank range wars
                          (< e-static-fort-cnt-sc 6.0) ; physics: anti-turtle preserves Tank siege vs static forts
@@ -3721,13 +3900,14 @@
        (values u (* lanchester-eff caster-damp role-mult bio-infra-mult fort-wall-mult
                     protoss-overprod-clamp-mult terran-anti-zealot-mult
                     terran-anti-phoenix-mult terran-anti-muta-mult protoss-anti-muta-mult
-                    terran-viking-parity-mult terran-anti-banshee-medivac-mult terran-anti-cap-air-mult
+                    terran-viking-parity-mult terran-anti-banshee-medivac-mult tvt-raven-live-cap-mult terran-anti-cap-air-mult
                     protoss-anti-bc-mult
                     protoss-anti-tank-mult sentry-dps-floor-mult
-                    anti-pf-mult zerg-anti-tank-mult zerg-baneling-ratio-sat-mult
+                    anti-pf-mult zerg-anti-tank-mult zvt-mass-viking-pivot-mult zvt-anti-marauder-mult
+                    zerg-baneling-ratio-sat-mult
                     zvp-anti-immortal-archon-mult
                     zvz-roach-muta-mult
-                    pvz-anti-lurker-mult pvp-robo-splash-mult
+                    pvz-anti-lurker-mult pvz-anti-roach-hydra-mult pvp-robo-splash-mult
                     medivac-bio-sat-mult ghost-threat-parity-mult
                     terran-tvp-anti-bc-mult
                     pvt-bio-core-mult pvt-cvw-mech-mult pvp-zero-void-ray-mult
@@ -3860,10 +4040,17 @@
      (define zerg-harass-air-only-cm?
        (and (eq? race 'Zerg)
             (enemy-low-share-air-harass-only? enemy-dist)))
+     (define zvt-mass-viking-pivot-cm?
+       (zvt-mass-viking-ground-pivot? race enemy-dist ready-bldgs))
+     (define zvt-heavy-marauder-cm?
+       (zvt-heavy-marauder-comp? race #f enemy-dist))
+     (define pvz-anti-roach-hydra-cm?
+       (pvz-anti-roach-hydra-ground? race #f enemy-dist enemy-spire-cnt))
      (define top-aa-air-pair
        (and (>= air-share 0.22) ; physics: >= 22% flying enemy value requires dedicated anti-air slot
             (not (and (eq? race 'Zerg) bio-tank-confirmed?)) ; physics: Zerg stays on Hydra/Lurker/Viper vs Bio-Tank
             (not zerg-harass-air-only-cm?) ; physics: < 25% harass air handled by Queens/Hydralisks/Spores, not Spire flyers
+            (not zvt-mass-viking-pivot-cm?) ; physics: W66-P1-4 never pin Corruptor into >= 14 Vikings (#5187393)
             (findf (lambda (p)
                      (define cu (if (eq? (car p) 'viking-fighter) 'viking (car p)))
                      (and (sc2-unit-can-attack-air? cu)
@@ -3979,6 +4166,7 @@
                 (>= enemy-spire-cnt 1)))) ; physics: >= 1 scouted Spire/GreaterSpire pins Phoenix + Stalker before Mutas hatch
      (define zvt-heavy-tank-bl-cm?
        (and (eq? race 'Zerg)
+            (not zvt-mass-viking-pivot-cm?) ; physics: W66-P1-4 never pin BroodLord/Corruptor vs >= 14 Vikings (#5187393)
             (>= e-tank-cnt-cm 6.0) ; physics: W55-P0-1C >= 6 Siege Tanks past 9:00 pins BroodLord+Viper+Corruptor (#5186613)
             (< air-share 0.55) ; physics: ground/mixed Tank army
             (or (= frame 0) (>= frame 12096)))) ; pro-data: >= 9:00 (12096f @ 22.4fps) ZvT heavy-Tank Hive escalation window
@@ -4121,6 +4309,7 @@
              acc)))
      (define zerg-gnd-siege-bl-anchor?
        (and (eq? race 'Zerg)
+            (not zvt-mass-viking-pivot-cm?) ; physics: W66-P1-4 pivot to Ultra+Bane+Lurker+Viper instead of BroodLord vs >= 14 Vikings
             (or zerg-fort-cap-air-cm? ; physics: >= 6 static forts + capital air unlocks Brood Lord alongside Corruptor+Viper
                 zvt-heavy-tank-bl-cm? ; physics: W55-P0-1C >= 6 Siege Tanks past 9:00 unlocks Brood Lord+Viper core (#5186613)
                 (and (>= v-e 1200.0) ; physics: >= 1200 enemy army value marks entrenched siege/deathball
@@ -4305,15 +4494,33 @@
                        l21)]
               [ultra-rdy-p
                (and (eq? race 'Zerg)
-                    (< air-share 0.50) ; physics: ground/mixed engagement utilizes Ultralisks
-                    (< e-tank-cnt-cm 12.0) ; physics: < 12 pure Tank wall keeps Ultralisk frontline viable
-                    (hash? ready-bldgs)
-                    (> (count-equivalent-structures ready-bldgs 'ultralisk-cavern) 0)
+                    (or zvt-mass-viking-pivot-cm?
+                        (and (< air-share 0.50) ; physics: ground/mixed engagement utilizes Ultralisks
+                             (< e-tank-cnt-cm 12.0))) ; physics: < 12 pure Tank wall keeps Ultralisk frontline viable
+                    (or zvt-mass-viking-pivot-cm?
+                        (and (hash? ready-bldgs)
+                             (> (count-equivalent-structures ready-bldgs 'ultralisk-cavern) 0)))
                     (let ([up (assq 'ultralisk combat-pos-pairs)])
-                      (and up (>= (cdr up) (* 0.25 (cdar combat-pos-pairs))) up)))] ; physics: pin ready-Cavern Ultralisk against Top-K eviction
+                      (and up (>= (cdr up) (* (if zvt-mass-viking-pivot-cm? 0.05 0.25) (cdar combat-pos-pairs))) up)))] ; physics: pin Ultralisk against Top-K eviction
               [l23 (if (and ultra-rdy-p (not (assq 'ultralisk l22)))
                        (append l22 (list ultra-rdy-p))
                        l22)]
+              [zvik-lurk-p (and zvt-mass-viking-pivot-cm? (assq 'lurker combat-pos-pairs))]
+              [zvik-vip-p  (and zvt-mass-viking-pivot-cm? (assq 'viper combat-pos-pairs))]
+              [zvik-bane-p (and zvt-mass-viking-pivot-cm? (assq 'baneling combat-pos-pairs))]
+              [l23a (if (and zvik-lurk-p (not (assq 'lurker l23))) (append l23 (list zvik-lurk-p)) l23)]
+              [l23b (if (and zvik-vip-p (not (assq 'viper l23a))) (append l23a (list zvik-vip-p)) l23a)]
+              [l23c (if (and zvik-bane-p (not (assq 'baneling l23b))) (append l23b (list zvik-bane-p)) l23b)]
+              [pvz-rh-imm-p (and pvz-anti-roach-hydra-cm? (assq 'immortal combat-pos-pairs))]
+              [pvz-rh-spl-p
+               (and pvz-anti-roach-hydra-cm?
+                    (let ([cp (assq 'colossus combat-pos-pairs)]
+                          [dp (assq 'disruptor combat-pos-pairs)])
+                      (cond [(and cp dp) (if (>= (cdr cp) (cdr dp)) cp dp)]
+                            [cp cp]
+                            [else dp])))]
+              [l23d (if (and pvz-rh-imm-p (not (assq 'immortal l23c))) (append l23c (list pvz-rh-imm-p)) l23c)]
+              [l23e (if (and pvz-rh-spl-p (not (assq (car pvz-rh-spl-p) l23d))) (append l23d (list pvz-rh-spl-p)) l23d)]
               [archon-rdy-p
                (and (eq? race 'Protoss)
                     (< e-tank-cnt-cm 8.0) ; physics: < 8 Siege Tanks keeps 3t Archon frontline viable
@@ -4321,9 +4528,9 @@
                     (> (count-equivalent-structures ready-bldgs 'templar-archive) 0)
                     (let ([ap (assq 'archon combat-pos-pairs)])
                       (and ap (>= (cdr ap) (* 0.20 (cdar combat-pos-pairs))) ap)))] ; physics: pin ready-Archive Archon gas-dense frontline against Top-K eviction
-              [l24 (if (and archon-rdy-p (not (assq 'archon l23)))
-                       (append l23 (list archon-rdy-p))
-                       l23)])
+              [l24 (if (and archon-rdy-p (not (assq 'archon l23e)))
+                       (append l23e (list archon-rdy-p))
+                       l23e)])
          l24))
      (define max-sc (cdar top-k))
      (define ghost-hv-sup-cm (enemy-ghost-high-value-threat-sup enemy-dist))
@@ -4414,7 +4621,11 @@
              [else raw-norm]))
          (define aa-mult
            (cond
+             [(and zvt-mass-viking-pivot-cm?
+                   (memq u '(ultralisk baneling lurker viper zergling hydralisk)))
+              1.0] ; physics: W66-P1-4 enemy anti-air Vikings never penalize Hive ground pivot units (#5187393)
              [(and (>= air-share 0.22)
+                   (not zvt-mass-viking-pivot-cm?)
                    (or (sc2-unit-can-attack-air? cu)
                        (memq u '(raven viper high-templar archon))))
               (+ 1.0 (* 0.85 air-share))] ; physics: boost anti-air weight proportionally to enemy air value share
@@ -4457,7 +4668,9 @@
        (min tank-bane-max-w
             zvz-roach-bane-max-w
             zvz-muta-bane-max-w
-            (if (or (and (>= armored-gnd-share 0.55) (< light-gnd-share 0.20)) ; pro-data: >= 55% Armored with < 20% Light ground suppresses Banelings
+            (if (or (and (>= armored-gnd-share 0.55)
+                         (< light-gnd-share 0.20)
+                         (not (and zvt-heavy-marauder-cm? (< e-tank-tot-cm 6.0) (< e-pf-cnt-cm 1.0)))) ; physics: W66-P1-4 keep Bio Banelings viable vs heavy Marauder Bio (#5188710)
                     (and (>= e-pf-cnt-cm 1.0) (< light-gnd-share 0.50))) ; physics: Planetary Fortress 3-armor 1.25t splash suppresses Baneling feeds
                 CC-BANELING-ARMORED-MAX-WEIGHT
                 CC-BANELING-MIXED-MAX-WEIGHT)))
@@ -4518,6 +4731,7 @@
          ;; while keeping Medivac support prior alive whenever Bio can engage (< 65% enemy air).
          (define can-engage?
            (and (or (< air-share 0.65) ; physics: >= 65% enemy air zeroes 0-AA ground base-comp prior
+                    (and zvt-mass-viking-pivot-cm? (memq u-canon '(ultralisk baneling lurker viper zergling hydralisk)))
                     (sc2-unit-can-attack-air? u-canon)
                     (memq u-canon '(raven viper high-templar archon)))
                 (not (and (memq u-canon '(zealot immortal zergling))
@@ -4529,6 +4743,12 @@
                          (> (ht-fl raw-scores 'medivac 0.0) (* 0.10 max-sc)))))) ; physics: decay Medivac prior once Bio healing is saturated
          (define pf-prior-decay
            (cond
+             [(and zvt-mass-viking-pivot-cm? (memq u-canon '(corruptor brood-lord)))
+              0.0] ; physics: W66-P1-4 zero Corruptor/BroodLord opening prior vs >= 14 Vikings (#5187393)
+             [(and zvt-heavy-marauder-cm? (eq? u-canon 'roach))
+              0.25] ; physics: W66-P1-4 decay Armored Roach opening prior vs >= 10 Marauders (#5188710)
+             [(and pvz-anti-roach-hydra-cm? (eq? u-canon 'stalker))
+              0.20] ; physics: W66-P1-4 decay Stalker opening prior vs PvZ ground Roach/Hydra (#5190070)
              [(and (eq? race 'Zerg)
                    (>= e-pf-cnt-cm 1.0)
                    (< air-share 0.55)
@@ -4610,7 +4830,7 @@
                        (for/hasheq ([(k v) (in-hash norm-ht2)])
                          (values k (if (eq? k ck) CC-CASTER-MAX-WEIGHT (* v scale)))))
                      norm-ht2)]
-                [norm-ht4
+                [norm-ht4a
                  (if (and (eq? race 'Zerg)
                           (enemy-anti-muta-saturation? enemy-dist bio-tank-confirmed?)
                           (> (ht-fl norm-ht3 'mutalisk 0.0) 0.0)
@@ -4620,6 +4840,15 @@
                        (for/hasheq ([(k v) (in-hash norm-ht3)] #:unless (eq? k 'mutalisk))
                          (values k (/ v rem-s))))
                      norm-ht3)]
+                [norm-ht4
+                 (if (and zvt-mass-viking-pivot-cm?
+                          (> (+ (ht-fl norm-ht4a 'corruptor 0.0) (ht-fl norm-ht4a 'brood-lord 0.0)) 0.0)
+                          (> (for/sum ([(k _v) (in-hash norm-ht4a)] #:unless (memq k '(corruptor brood-lord))) 1) 0))
+                     (let* ([drop-w (+ (ht-fl norm-ht4a 'corruptor 0.0) (ht-fl norm-ht4a 'brood-lord 0.0))]
+                            [rem-s (max 1e-6 (- 1.0 drop-w))])
+                       (for/hasheq ([(k v) (in-hash norm-ht4a)] #:unless (memq k '(corruptor brood-lord)))
+                         (values k (/ v rem-s))))
+                     norm-ht4a)]
                 [terran-pin-floors
                  (append
                   (if terran-anti-turtle-pin-cm?
@@ -4964,6 +5193,8 @@
     (/ stealth-val (+ stealth-val 1200.0))) ; physics: smooth Michaelis-Menten stealth density saturation [0..1)
   (cond
     [(not det-active-cloak?) 2.0] ; physics: main + flank non-stealth vision roles saturate at 2.0 detectors
+    [(and (eq? race 'Terran) (eq? (macro-step-input-enemy-race input) 'Terran))
+     2.0] ; physics: W66-P1-4 hard live cap <= 2 Ravens in TvT (prevents sav=raven gas starvation of Tanks & Medivacs #5187394)
     [(and (eq? race 'Protoss) (< mobile-cloak-stealth-val 100.0))
      2.0] ; physics: W57-P1-4 stationary Widow-Mine-only / light-stealth Terran (0 Ghosts/Banshees/DTs/Lurkers) saturates at <= 2 live Observers (#5185275)
     [(eq? race 'Zerg)
@@ -5980,7 +6211,7 @@
                 (if (and (memq slot '(robotics-facility factory-techlab starport-techlab starport))
                          (> (ledger-open-slot-count ledger slot) 0)
                          (> def-sup 0.5) ; physics: > 0.5 supply deficit on idle tech queue
-                         (not (and (eq? u 'raven) (>= have-cnt 4))) ; physics: caster saturation guard
+                         (not (and (eq? u 'raven) (>= have-cnt (if (eq? enemy-race 'Terran) 2 4)))) ; physics: W66-P1-4 TvT <= 2 Raven cap, other matchups <= 4 caster cap
                          (or (>= (resource-ledger-avail-supply ledger) u-sup)
                              (> (macro-step-input-pending-supply input) 0))
                          (or (>= avail-g u-gas)
@@ -6239,9 +6470,16 @@
             0.4)))
   (define e-tank-cnt-pre
     (+ (ht-fl enemy-dist 'siege-tank 0.0) (ht-fl enemy-dist 'siege-tank-sieged 0.0)))
+  (define zvt-mass-viking-pivot-main?
+    (zvt-mass-viking-ground-pivot? race enemy-dist tot))
+  (define zvt-heavy-marauder-main?
+    (zvt-heavy-marauder-comp? race enemy-race enemy-dist))
+  (define pvz-anti-roach-hydra-main?
+    (pvz-anti-roach-hydra-ground? race enemy-race enemy-dist e-spire-cnt-pre))
   (define zvt-heavy-tank-hive-escalation?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Terran)
+         (not zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 pivot to Ultra+Bane+Lurker+Viper instead of BroodLord vs >= 14 Vikings (#5187393)
          (>= frame 12096) ; pro-data: >= 9:00 (12096f @ 22.4fps) ZvT heavy-Tank Hive BroodLord+Viper escalation window (#5186613)
          (>= e-tank-cnt-pre 6.0) ; physics: >= 6 Siege Tanks form overlapping 13t splash walls requiring BroodLord+Viper
          (< air-share 0.55) ; physics: ground/mixed Tank army (never override pure air emergency)
@@ -6292,6 +6530,7 @@
                                (and (>= e-factory-cnt-pre 2) (>= e-tank-cnt-pre 4.0)))))))))
   (define zerg-hive-broodlord-escalation?
     (and (eq? race 'Zerg)
+         (not zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 never escalate to Brood Lords into >= 14 enemy Vikings (#5187393)
          (> (count-equivalent-structures rdy 'hive) 0)
          (or (and zvt-heavy-tank-hive-escalation? (>= workers 44)) ; pro-data: W55-P0-1C >= 6 Siege Tanks past 9:00 with ready Hive escalates to 6-8 Brood Lords
              (and (>= workers 50) ; pro-data: >= 50w Hive economy funds Brood Lord morphs even under 52w timing clamp
@@ -6339,6 +6578,19 @@
        (define boosted (hash-set base-mix hunter-u (+ 0.55 (ht-fl base-mix hunter-u 0.0))))
        (define bsum (for/fold ([s 0.0]) ([v (in-hash-values boosted)]) (+ s v)))
        (for/hasheq ([(k v) (in-hash boosted)]) (values k (/ v bsum)))]
+      [(and zvt-mass-viking-pivot-main?
+            (> (count-equivalent-structures tot 'hive) 0))
+       ;; W66-P1-4 (#5187393): Against >= 14 Terran Vikings without dominant BC/Liberator capital air,
+       ;; drop Corruptor/BroodLord and redirect Hive gas into Ultralisk + Baneling + Lurker + Viper!
+       (define cleaned-mix
+         (for/hasheq ([(k v) (in-hash base-mix)] #:unless (memq k '(corruptor brood-lord)))
+           (values k v)))
+       (define pivot-floors
+         (append (list (cons 'ultralisk 0.26) (cons 'lurker 0.16) (cons 'viper 0.10)) ; governor-param: Hive Ultra+Lurker+Viper anti-Viking ground core
+                 (if (>= (ht-fl enemy-dist 'marine 0.0) 8.0) ; physics: >= 8 Marines warrant Baneling splash alongside Ultralisks
+                     (list (cons 'baneling 0.14))
+                     '())))
+       (enforce-comp-share-floors cleaned-mix pivot-floors)]
       [(and zvt-heavy-tank-hive-escalation?
             (> (count-equivalent-structures tot 'hive) 0))
        ;; W55-P0-1C (#5186613): Continuously scale Brood Lord (~24-32 supply = 6-8 BLs) & Viper (~9-12 supply = 3-4 Vipers)
@@ -7396,18 +7648,20 @@
              (< (resource-ledger-avail-gas ledger) 700) ; physics: >= 700G surplus allows dual-T3 transition
              (cond
                [(eq? act-sym 'ultralisk-cavern)
-                (or (and have-gspire-t3? (< fielded-bls-t3 3)) ; physics: field >= 3 Brood Lords before starting Ultralisk Cavern
-                    (and (not have-ucav-t3?) (not have-gspire-t3?) prefer-bl-first-t3?))]
+                (and (not zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 never block Ultralisk Cavern when enemy fields >= 14 Vikings (#5187393)
+                     (or (and have-gspire-t3? (< fielded-bls-t3 3)) ; physics: field >= 3 Brood Lords before starting Ultralisk Cavern
+                         (and (not have-ucav-t3?) (not have-gspire-t3?) prefer-bl-first-t3?)))]
                [(or (eq? act-sym 'greater-spire)
                     (and (eq? act-sym 'spire)
                          (memq target-sym '(greater-spire brood-lord))
                          (not req-aa?)
                          (not sig-air-threat?)))
-                (and have-ucav-t3?
-                     (< fielded-ultras-t3 3)
-                     (not (and zerg-hive-broodlord-escalation?
-                               entrenched-fort-siege-line?
-                               (> (count-equivalent-structures rdy 'spire) 0))))] ; physics: ready Spire morphs GreaterSpire vs heavy Tank/PF fort line
+                (or zvt-mass-viking-pivot-main? ; physics: W66-P1-4 block GreaterSpire/BroodLord tech into >= 14 Vikings (#5187393)
+                    (and have-ucav-t3?
+                         (< fielded-ultras-t3 3)
+                         (not (and zerg-hive-broodlord-escalation?
+                                   entrenched-fort-siege-line?
+                                   (> (count-equivalent-structures rdy 'spire) 0)))))] ; physics: ready Spire morphs GreaterSpire vs heavy Tank/PF fort line
                [else #f])))
       (define have-hden-aa? (> (count-equivalent-structures eff-tot 'hydralisk-den) 0))
       (define have-spire-aa?
@@ -7553,6 +7807,10 @@
                        (ghost-escrow-legal?)) ; physics: W54-P0-4B close residual sav=ghost leak
                    (or (not (eq? act-sym 'battlecruiser))
                        (battlecruiser-escrow-legal?)) ; physics: W54-P0-4B close residual sav=battlecruiser leak
+                   (or (not (eq? act-sym 'raven))
+                       (and (< (count-equivalent-units units 'raven) 2) ; physics: W66-P1-4 hard cap <= 2 Ravens (#5187394)
+                            (> (ledger-open-slot-count ledger slot) 0)
+                            (>= (resource-ledger-avail-gas ledger) 130))) ; physics: >= 130G (>= 65% of 200G Raven) prevents Tank/Medivac starvation
                    (or (not unit-act?)
                        (and (> (ledger-open-slot-count ledger slot) 0)
                             (>= (resource-ledger-avail-supply ledger) req-s))) ; physics: never reserve unit with busy slot or insufficient supply
@@ -8401,7 +8659,7 @@
              input
              (if (or active-cloaked-enemy-seen? zero-det-cloak-emerg?) (max cloak-risk 0.95) cloak-risk)
              enemy-dist))))
-  (define det-live-cap
+  (define raw-det-live-cap
     (if (>= total-det-deaths 2) ; physics: >= 2 mobile detector deaths tightens active fleet exposure during backoff
         (if (or active-cloaked-enemy-seen? zero-det-cloak-emerg? (>= cloak-risk 0.90))
             (if (and (>= r-bases 4) (not in-det-multi-death-backoff?))
@@ -8409,6 +8667,10 @@
                 2)
             1)
         dyn-det-role-cap-int))
+  (define det-live-cap
+    (if (and (eq? race 'Terran) (eq? enemy-race 'Terran))
+        (min 2 raw-det-live-cap) ; physics: W66-P1-4 hard live cap <= 2 Ravens in TvT (#5187394)
+        raw-det-live-cap))
   (define in-det-rebuild-cooldown?
     (and (not zero-det-cloak-emerg?) ; physics: W60-P0-2E zero-cd emergency detector rebuild when have-det == 0 vs >= 2 confirmed cloak threats
          (or in-det-multi-death-backoff?
@@ -8437,7 +8699,7 @@
              (and (> (count-equivalent-structures rdy 'infestation-pit) 0)
                   (>= (ht-fl comp-mix 'viper 0.0) 0.06)
                   (< (count-equivalent-units units 'viper) 2)))))
-  (when (and (< have-det det-live-cap)
+  (when (and (< (+ have-det det-in-prog-cnt) det-live-cap)
              (> det-net-val0 0.0)
              (not hold-4th-det-for-hive-anchor?)
              (not in-det-rebuild-cooldown?))
@@ -8458,7 +8720,7 @@
        (define dslot (resolve-producer-slot-for-node ledger det-sym))
        (let loop-det ([cur-n have-det])
          (define cur-nv
-           (if (>= cur-n det-live-cap)
+           (if (>= (+ cur-n det-in-prog-cnt) det-live-cap)
                -1000.0 ; physics: mobile detector roles saturated at det-live-cap across Observer/Overseer/Raven
                (compute-marginal-detector-net-value input
                                                     #:n-det cur-n
@@ -8482,14 +8744,33 @@
                              1
                              #f
                              'mobile-detector))
+           (define tvt-2nd-raven-chokes-core-gas?
+             (and (eq? det-sym 'raven)
+                  (eq? enemy-race 'Terran)
+                  (>= (+ cur-n det-in-prog-cnt) 1) ; physics: >= 1 Raven already covers army detection in TvT
+                  (< (resource-ledger-avail-gas ledger) 250) ; physics: < 250G preserves Siege Tank (125G) + Medivac (100G) gas ahead of 2nd Raven (150G)
+                  (or (> (ledger-open-slot-count ledger 'factory-techlab) 0)
+                      (> (ledger-open-slot-count ledger 'starport-reactor) 0))))
+           (define raven-det-reserve-ok?
+             (or (not (eq? det-sym 'raven))
+                 (and (> (ledger-open-slot-count ledger dslot) 0) ; physics: never lock sav=raven on busy StarportTechLab
+                      (< (+ cur-n det-in-prog-cnt) 2) ; physics: W66-P1-4 hard live cap <= 2 Ravens (#5187394)
+                      (not tvt-2nd-raven-chokes-core-gas?)
+                      (or (and (= (+ cur-n det-in-prog-cnt) 0)
+                               active-cloaked-enemy-seen?
+                               (>= (resource-ledger-avail-gas ledger) 90)) ; physics: >= 90G allows 1st emergency detector Raven vs visible cloak
+                          (>= (resource-ledger-avail-gas ledger) 100))))) ; physics: >= 100G (>= 65% of 150G Raven) prevents low-gas sav=raven loop
            (cond
-             [(ledger-try-commit! ledger dreq)
+             [(and (not tvt-2nd-raven-chokes-core-gas?)
+                   (ledger-try-commit! ledger dreq))
               (when (and (>= cloak-risk CC-DETECTOR-URGENT-THRESH)
-                         (< (add1 cur-n) det-live-cap)
+                         (< (+ (add1 cur-n) det-in-prog-cnt) det-live-cap)
                          (< total-det-deaths 2) ; physics: never batch multiple detectors after >= 2 deaths
                          (> (ledger-open-slot-count ledger dslot) 0))
                 (loop-det (add1 cur-n)))]
-             [(and (= cur-n have-det) (or zero-det-cloak-emerg? (>= cloak-risk CC-DETECTOR-CLOAK-LO)))
+             [(and (= cur-n have-det)
+                   raven-det-reserve-ok?
+                   (or zero-det-cloak-emerg? (>= cloak-risk CC-DETECTOR-CLOAK-LO)))
               (ledger-reserve! ledger dreq)])))]
       [(or zero-det-cloak-emerg? (>= cloak-risk CC-DETECTOR-CLOAK-LO))
        (try-promote-tech! det-sym det-tier 'detector-prereq)]))
@@ -9454,6 +9735,12 @@
     (try-promote-tech! 'spire bl-esc-tier 'hive-broodlord-escalation)
     (when (> (count-equivalent-structures rdy 'spire) 0)
       (try-promote-tech! 'greater-spire bl-esc-tier 'hive-broodlord-escalation)))
+  ;; W66-P1-4 (#5187393): ZvT Hive vs >= 14 enemy Vikings promotes Ultralisk Cavern (+ Baneling Nest) at T1-core!
+  (when (and zvt-mass-viking-pivot-main?
+             (> (count-equivalent-structures rdy 'hive) 0))
+    (try-promote-tech! 'ultralisk-cavern 'T1-core 'zvt-anti-viking-ultra-pivot)
+    (when (>= (ht-fl enemy-dist 'marine 0.0) 8.0) ; physics: >= 8 Marines pairs Banelings with Ultralisks
+      (try-promote-tech! 'baneling-nest 'T1-core 'zvt-anti-viking-ultra-pivot)))
   ;; W55-P0-1C (#5186613): >= 6 Siege Tanks past 9:00 promotes full InfestationPit -> Hive -> Spire -> GreaterSpire chain at T1-core!
   (when (and zvt-heavy-tank-hive-escalation?
              (not zerg-t1-pressure-deficit?))
@@ -12451,6 +12738,7 @@
   ;; immediately promotes Brood Lord morphs (corruptor -> brood-lord) to T1-core with short gas reservation!
   (define gspire-heavy-tank-fort-target-active?
     (and (eq? race 'Zerg)
+         (not zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 never force Brood Lord morphs into >= 14 Vikings (#5187393)
          (> (count-equivalent-structures rdy 'greater-spire) 0)
          (or (>= e-tank-cnt-pre 8.0) ; physics: >= 8 Siege Tanks demand immediate Brood Lord morphs on ready Greater Spire (#5185283)
              (>= enemy-static-fort-pre 6) ; physics: >= 6 static fortifications demand Brood Lord siegebreakers
@@ -12465,11 +12753,12 @@
          (> (count-equivalent-units units 'corruptor) 0) ; physics: >= 1 live Corruptor ready to morph into Brood Lord
          (> (ledger-open-slot-count ledger 'corruptor) 0)))
   (define viper-anchor-target-cnt
-    (if zvt-heavy-tank-hive-escalation?
-        (min 4 (max 3 (inexact->exact (round (+ 3.0 (* 0.25 (- e-tank-cnt-pre 6.0))))))) ; physics: W55-P0-1C 3..4 Vipers (~9-12 supply) vs >= 6 Siege Tanks past 9:00 (#5186613)
+    (if (or zvt-heavy-tank-hive-escalation? zvt-mass-viking-pivot-main?)
+        (min 4 (max 3 (inexact->exact (round (+ 3.0 (* 0.25 (max 0.0 (- e-tank-cnt-pre 6.0)))))))) ; physics: W55-P0-1C/W66-P1-4 3..4 Vipers vs Tanks or >= 14 Vikings
         2)) ; physics: default 2-Viper Abduct / Blinding Cloud core
   (define pending-bl-parents
     (if (and (eq? race 'Zerg)
+             (not zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 zero Corruptor/BL staging into >= 14 Vikings (#5187393)
              (or (> (count-equivalent-structures eff-tot-step6 'greater-spire) 0)
                  zvt-heavy-tank-hive-escalation?
                  (> (ht-fl comp-mix 'brood-lord 0.0) 0.04)))
@@ -12481,6 +12770,8 @@
   ;; W48-OPEN-2 + W54-P1-5 + W55-P0-1C: Continuous supply-proportional Corruptor demand + ZvP 1.5x Colossus/Capital-Air AA floor!
   (define corruptor-threat-sup-main
     (cond
+      [zvt-mass-viking-pivot-main?
+       0.0] ; physics: W66-P1-4 stop training Corruptors into >= 14 anti-air Vikings without dominant BC/Liberator (#5187393)
       [zvz-muta-flock-main?
        enemy-air-sup-main] ; physics: W54-P1-5 >= 4 ZvZ Mutalisks fast-tracks Corruptors on ready Spire
       [zvp-corruptor-floor-active?
@@ -12546,6 +12837,7 @@
                (and zerg-gnd-outnumbered?
                     zerg-aa-covered?)))) ; physics: never lock Corruptor escrow while ground < 0.70x and air < 35% or AA-covered
     (and (eq? race 'Zerg)
+         (not zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 zero sav=corruptor escrow into >= 14 Vikings (#5187393)
          spire-rdy?
          larva-open?
          gas-near-ready?
@@ -12575,7 +12867,7 @@
          (>= (ht-fl comp-mix 'viper 0.0) 0.06) ; governor-param: >= 0.06 Viper Hive caster anchor share
          (< (count-equivalent-units units 'viper) viper-anchor-target-cnt))) ; physics: W55-P0-1C 3-4 Vipers vs >= 6 Tanks past 9:00 (2 default)
   (define hive-200g-anchor-active?
-    (or (and (not capital-or-heavy-air-active?)
+    (or (and (or (not capital-or-heavy-air-active?) zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 enemy anti-air Vikings never suppress Ultra/Viper Hive anchor
              (or hive-ultra-anchor-ready? hive-viper-anchor-ready?))
         (and zerg-fort-cap-air-endgame-pre? hive-viper-anchor-ready?))) ; physics: Viper Abduct/ParaBomb stays prioritized in Cannon+Tempest endgame
   (define (zerg-gas-rich-min-starved?)
@@ -12657,6 +12949,8 @@
             (min raw-def0 (- oracle-target-sup-main have-sup))] ; physics: continuous diminishing Oracle supply target vs ground AA
            [(eq? u 'ghost)
             (min raw-def0 (- ghost-target-sup-main have-sup))] ; physics: continuous threat-proportional Ghost supply target
+           [(eq? u 'raven)
+            (min raw-def0 (- 4.0 have-sup))] ; sc2-constant: W66-P1-4 hard live cap <= 2 Ravens (4.0 supply) (#5187394)
            [(eq? u 'medivac)
             (if bio-stim-need-medivac?
                 (- medivac-target-sup-main have-sup) ; physics: W55-P1-4 enforce 0.20 * ally_bio_sup Medivac floor (6-8 Medivacs for 60-80 Bio)
@@ -12680,6 +12974,11 @@
                   (memq u '(colossus disruptor))
                   (> w 0.08) ; governor-param: > 0.08 active PvP Robo splash share
                   (< ally-robo-splash-sup-main (* 0.18 s-army-target))) ; physics: supply-proportional PvP Robo splash floor
+             (and pvz-anti-roach-hydra-main?
+                  (> w 0.08) ; governor-param: W66-P1-4 prioritize Immortal + Colossus/Disruptor over Stalkers vs PvZ Roach/Hydra (#5190070)
+                  (or (and (eq? u 'immortal) (< have-cnt 4)) ; physics: first 4 Immortals anchor PvZ anti-Roach core
+                      (and (eq? u 'colossus) (< have-cnt 2)) ; physics: first 2 Colossi melt Light Hydralisks
+                      (and (eq? u 'disruptor) (< enemy-lurker-cnt-main 4.0) (< have-cnt 2)))) ; physics: first 2 Disruptors punish Roach/Hydra clumps
              (and (> enemy-clump-gnd-cnt CC-SPLASH-CLUMP-MIN-BODIES)
                   (> w 0.10) ; governor-param: > 0.10 active splash share
                   (or (and (eq? u 'colossus)
@@ -13371,6 +13670,19 @@
       [(corruptor) (corruptor-escrow-legal? #:for-bl-morph? for-bl-morph?)]
       [(viper) (viper-escrow-legal?)]
       [(viking viking-fighter) (viking-escrow-legal? u-slot)]
+      [(raven)
+       (and (eq? race 'Terran)
+            (> (count-equivalent-structures rdy 'starport-techlab) 0) ; physics: ready StarportTechLab required for Raven escrow
+            (> (ledger-open-slot-count ledger 'starport-techlab) 0) ; physics: open idle StarportTechLab required
+            (< (count-equivalent-units units 'raven) 2) ; physics: W66-P1-4 hard live cap <= 2 Ravens (#5187394)
+            (not (and (eq? enemy-race 'Terran)
+                      (>= (count-equivalent-units units 'raven) 1) ; physics: in TvT, 2nd Raven never chokes Siege Tank or Medivac gas
+                      (< (resource-ledger-avail-gas ledger) 250) ; physics: < 250G reserves Siege Tank (125G) + Medivac (100G) gas ahead of 2nd Raven (150G)
+                      (or (> (ledger-open-slot-count ledger 'factory-techlab) 0)
+                          (> (ledger-open-slot-count ledger 'starport-reactor) 0))))
+            gas-65-ok?)] ; physics: >= 98G (>= 65% of 150G Raven) prevents low-gas sav=raven starvation of Tanks & Medivacs
+      [(stalker)
+       (not pvz-anti-roach-hydra-main?)] ; physics: W66-P1-4 suppress sav=stalker vs PvZ Roach/Hydra ground armies (#5190070)
       [(thor)
        (and (eq? race 'Terran)
             (> (count-equivalent-structures rdy 'armory) 0) ; physics: ready Armory required for Thor escrow
@@ -13385,6 +13697,7 @@
             gas-65-ok?)]
       [(brood-lord)
        (and (eq? race 'Zerg)
+            (not zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 zero BroodLord escrow into >= 14 Vikings (#5187393)
             (> (count-equivalent-structures rdy 'greater-spire) 0) ; physics: ready GreaterSpire required
             (> (count-equivalent-units units 'corruptor) 0) ; physics: live Corruptor morph parent required
             (> (ledger-open-slot-count ledger 'corruptor) 0) ; physics: open Corruptor morph slot required
@@ -13988,7 +14301,8 @@
               0] ; physics: hold 25G Baneling morphs until Lair + HydraliskDen/Spire AA tech is secured
              [(and (>= enemy-tot-val 200.0) ; physics: >= 200 confirmed enemy army value
                    (>= enemy-armored-gnd-share-cc 0.55) ; pro-data: >= 55% Armored ground
-                   (< enemy-light-gnd-share-cc 0.20)) ; physics: < 20% Light ground stops Baneling suicide
+                   (< enemy-light-gnd-share-cc 0.20) ; physics: < 20% Light ground stops Baneling suicide
+                   (not (and zvt-heavy-marauder-main? (< e-tank-cnt-main 6.0) (< enemy-pf-cnt-pre 1.0)))) ; physics: W66-P1-4 keep Bio Banelings active vs heavy Marauder Bio (#5188710)
               (if hooks-done-cc?
                   (max 0 (min (quotient open-cnt 2)
                               (- 4 (count-equivalent-units units 'baneling)))) ; physics: <= 4 post-Hooks Banelings vs >= 55% Armored ground
@@ -14192,7 +14506,7 @@
       (define hive-step6-guard-sym0
         (cond
           [bl-morph-guard-active? 'brood-lord]
-          [(and (not capital-or-heavy-air-active?)
+          [(and (or (not capital-or-heavy-air-active?) zvt-mass-viking-pivot-main?) ; physics: W66-P1-4 enemy Vikings never suppress Ultra/Viper Hive anchor
                 (not hive-anchor-core-prio?)
                 (not gspire-bl-core-prio?)
                 (or (> (macro-step-input-gas-harvesters input) 0)
@@ -14945,6 +15259,11 @@
                       (not (and (eq? flush-u 'mutalisk) anti-muta-sat-main?))
                       (not (and (eq? flush-u 'roach)
                                 (or zvt-heavy-tank-roach-cap-main? ; physics: W61-P0-2A stop Larva-flushing Roaches into >= 8 Siege Tanks once Lair+ online (#5188636)
+                                    (and zvt-heavy-marauder-main?
+                                         (> (+ (count-equivalent-structures rdy 'hydralisk-den)
+                                               (count-equivalent-structures rdy 'baneling-nest)
+                                               (count-equivalent-structures rdy 'lurker-den))
+                                            0)) ; physics: W66-P1-4 stop Larva-flushing Roaches into >= 10 Marauders once Hydra/Bane/Lurker ready (#5188710)
                                     zvp-anti-immortal-roach-block-main?))) ; physics: W61-P0-2B stop Larva-flushing Roaches into >= 4 Immortals once Hydra/Lurker/Spire ready (#5188649)
                       (not (and (eq? flush-u 'zergling)
                                 (or (and zerg-fort-cap-air-endgame-pre?
@@ -15137,6 +15456,11 @@
                       (not (and (eq? bu 'mutalisk) anti-muta-sat-main?))
                       (not (and (eq? bu 'roach)
                                 (or zvt-heavy-tank-roach-cap-main? ; physics: W61-P0-2A stop high-bank flushing Roaches into >= 8 Siege Tanks once Lair+ online (#5188636)
+                                    (and zvt-heavy-marauder-main?
+                                         (> (+ (count-equivalent-structures rdy 'hydralisk-den)
+                                               (count-equivalent-structures rdy 'baneling-nest)
+                                               (count-equivalent-structures rdy 'lurker-den))
+                                            0)) ; physics: W66-P1-4 stop high-bank flushing Roaches into >= 10 Marauders (#5188710)
                                     zvp-anti-immortal-roach-block-main?))) ; physics: W61-P0-2B stop high-bank flushing Roaches into >= 4 Immortals once Hydra/Lurker/Spire ready (#5188649)
                       (not (and (eq? bu 'zergling)
                                 (or (and zerg-fort-cap-air-endgame-pre?
@@ -15151,6 +15475,7 @@
                                     (and (>= enemy-pf-cnt-pre 1.0)
                                          ready-gas-larva-sink?
                                          (< (ht-fl comp-mix 'zergling 0.0) 0.08))))) ; physics: stop dumping banked minerals into Zerglings vs Planetary Fortress
+                      (not (and (eq? bu 'brood-lord) zvt-mass-viking-pivot-main?)) ; physics: W66-P1-4 never flush Brood Lords into >= 14 Vikings (#5187393)
                       (or (not (eq? bu 'corruptor))
                           (< (count-equivalent-units units 'corruptor) corruptor-max-cnt))
                       (or (not (memq bu '(viking viking-fighter)))

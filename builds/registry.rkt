@@ -150,11 +150,11 @@
   (hasheq 'ZvZ (list zvz-13-12-ling-bane zvz-12pool-proxy-spine)
           'ZvP (list zvp-19d-speedling-roach-ravager zvp-12pool-ling-flood)
           'ZvT (list zvt-26d-roach-ravager-bust zvt-42d-queen-ling-nydus)
-          'TvP (list tvp-proxy-2rax-marauder tvp-1base-2gas-cyclone)
-          'TvT (list tvt-proxy-2rax-reaper tvt-1base-111-tank-bunker)
-          'TvZ (list tvz-proxy-2rax-bunker tvz-reaper-fe-hellion-banshee)
+          'TvP (list tvp-1base-2gas-cyclone tvp-proxy-2rax-marauder)
+          'TvT (list tvt-1base-111-tank-bunker tvt-proxy-2rax-reaper)
+          'TvZ (list tvz-reaper-fe-hellion-banshee tvz-proxy-2rax-bunker)
           'PvZ (list pvz-32p-8gate-chargelot-prism pvz-cannon-rush)
-          'PvT (list pvt-proxy-stargate-voidray)
+          'PvT (list pvt-proxy-stargate-voidray pvz-32p-8gate-chargelot-prism)
           'PvP (list pvp-proxy-robo-immortal pvp-cannon-rush)))
 
 (define PLAYBOOKS-BY-ID
@@ -295,12 +295,12 @@
 (define RANDOM-CHEESE-BY-MATCHUP
   (hasheq 'ZvZ (list zvz-12pool-proxy-spine zvz-13-12-ling-bane)
           'ZvP (list zvp-12pool-ling-flood zvp-19d-speedling-roach-ravager)
-          'ZvT (list zvt-26d-roach-ravager-bust)
-          'TvP (list tvp-proxy-2rax-marauder tvp-1base-2gas-cyclone)
-          'TvT (list tvt-proxy-2rax-reaper)
-          'TvZ (list tvz-proxy-2rax-bunker)
+          'ZvT (list zvt-26d-roach-ravager-bust zvt-42d-queen-ling-nydus)
+          'TvP (list tvp-1base-2gas-cyclone tvp-proxy-2rax-marauder)
+          'TvT (list tvt-1base-111-tank-bunker tvt-proxy-2rax-reaper)
+          'TvZ (list tvz-reaper-fe-hellion-banshee tvz-proxy-2rax-bunker)
           'PvZ (list pvz-cannon-rush pvz-32p-8gate-chargelot-prism)
-          'PvT (list pvt-proxy-stargate-voidray)
+          'PvT (list pvt-proxy-stargate-voidray pvz-32p-8gate-chargelot-prism)
           'PvP (list pvp-cannon-rush pvp-proxy-robo-immortal)))
 
 (define RANDOM-VS-UNKNOWN-CHEESE-BY-RACE

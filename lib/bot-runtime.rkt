@@ -142,6 +142,8 @@
  rt-cheese-proxy-xy
  rt-cheese-opening-viability
  rt-cheese-proxy-worker-tags
+ derive-vc-auto-match-seed
+ fairplay-step-result->bot-sexps
  ally-forward-or-proxy-structure?
  rt-record-physical-refusal!
  rt-clear-physical-refusal!
@@ -497,7 +499,8 @@
                       nydus-perch-xy bunker-choke-xy
                       proxy-xy-used-exps? proxy-xy-used-bfs?
                       prev-wounded-enemy-wids enemy-workers-killed-est
-                      sig-unit-spawned? cheese-traded-or-stabilized?))])
+                      sig-unit-spawned? cheese-traded-or-stabilized?
+                      derived-auto-seed))])
     (hash-remove! cst k)))
 
 (define (cheese-canon-sym s)
@@ -777,6 +780,37 @@
                  [else #f]))))
       'Unknown))
 
+;; W66-P0-2: Derive a match-varying non-negative integer seed for live `vc` `'auto` playbook
+;; rotation from `(opponent-id, map-name, start-xy, minute-bucket)` whenever `cheese-seed` is
+;; default `0` (preserving explicit non-zero seeds deterministically for unit tests).
+(define (derive-vc-auto-match-seed obs)
+  (define opp-id
+    (or (hash-ref obs 'opponent-id #f)
+        (hash-ref obs 'opponent_id #f)
+        (getenv "OPPONENT_ID")
+        (getenv "SC2_OPPONENT_ID")
+        ""))
+  (define map-nm
+    (or (hash-ref obs 'map-name #f)
+        (hash-ref obs 'map_name #f)
+        ""))
+  (define bx
+    (exact-round (exact->inexact (fast-finite-real (hash-ref obs 'base-x SC2-DEFAULT-HOME-BASE-X)
+                                                   SC2-DEFAULT-HOME-BASE-X))))
+  (define by
+    (exact-round (exact->inexact (fast-finite-real (hash-ref obs 'base-y SC2-DEFAULT-HOME-BASE-Y)
+                                                   SC2-DEFAULT-HOME-BASE-Y))))
+  (define min-bucket
+    (let ([ov (hash-ref obs 'match-seed-minute #f)])
+      (if (exact-integer? ov) ov (quotient (current-seconds) 60)))) ; physics: 60s per minute bucket
+  (define h0
+    (for/fold ([acc 2166136261]) ; governor-param: FNV-1a 32-bit offset basis
+              ([b (in-bytes (string->bytes/utf-8 (format "~a|~a|~a,~a|~a" opp-id map-nm bx by min-bucket)))])
+      (bitwise-and #x7fffffff (* (bitwise-xor acc b) 16777619)))) ; governor-param: FNV-1a 32-bit prime
+  (define h1 (bitwise-and #x7fffffff (bitwise-xor h0 (arithmetic-shift h0 -16)))) ; governor-param: bit-avalanche shift 16
+  (define h2 (bitwise-and #x7fffffff (* h1 2246822519))) ; governor-param: avalanche mix prime
+  (bitwise-and #x7fffffff (bitwise-xor h2 (arithmetic-shift h2 -13)))) ; governor-param: final bit-avalanche shift 13
+
 ;; Synchronize Version C cheese state for the current step.
 ;; Fast `#f` path when `(not (rt-cheese-mode? rt))` (ZERO overhead on normal macro).
 (define (cheese-sync-state! rt obs [ctx-eff-er #f])
@@ -804,7 +838,11 @@
              'Zerg)))
      (define eff-er (cheese-infer-enemy-race-from-obs rt obs ctx-eff-er))
      (define req-prof (hash-ref cst 'requested-profile 'auto))
-     (define seed (hash-ref cst 'seed 0))
+     (define raw-seed (hash-ref cst 'seed 0))
+     (define seed
+       (if (and (eq? req-prof 'auto) (exact-integer? raw-seed) (= raw-seed 0)) ; physics: 0 default seed activates live rotation
+           (hash-ref! cst 'derived-auto-seed (lambda () (derive-vc-auto-match-seed obs)))
+           raw-seed))
      (define started-rand? (rt-cheese-started-as-random? rt))
      (define cur-spec (hash-ref cst 'active-spec #f))
      (define prev-our-r (hash-ref cst 'resolved-our-race #f))
@@ -1379,9 +1417,31 @@
                      (not proxy-sig-bldg-started?))
                 (and (>= frame 2240) ; pro-data: >=1:40 (2240f) early invasion horizon before proxy produces
                      (>= home-invading-enemy-combat-cnt-sync 2))))) ; pro-data: >=2 invading enemy combat units in Main/Natural (#5185191)
+     ;; W66-P0-2: Derive playbook-specific hit-trigger floor (`spec-hit-min-sec + 40.0s`) and
+     ;; >= 35.0s post-commit hold so late-timing playbooks (`zvt-26d`, `pvz-32p`, `pvt-proxy-stargate`)
+     ;; and freshly committed proxies (`tvt-proxy-2rax-reaper`) NEVER self-abort before attacking!
+     (define spec-hit-min-sec
+       (exact->inexact
+        (if (hash? hit-ht-sync)
+            (hash-ref hit-ht-sync 'min-sec 120.0) ; pro-data: 120.0s default hit-trigger floor
+            120.0))) ; pro-data: 120.0s default hit-trigger floor
+     (define vc-grad-min-sec (fl+ spec-hit-min-sec 40.0)) ; pro-data: +40.0s post-hit-trigger graduation runway
+     (define home-breached-sync?
+       (>= home-invading-enemy-combat-cnt-sync 2)) ; pro-data: >=2 invading enemy combat units in Main/Natural
+     (define attack-force-wiped-sync?
+       (and committed-now?
+            (fl<= live-combat-sup 2.0) ; physics: <=2.0 surviving combat supply after commit
+            (fl< my-army-val 150.0))) ; physics: <150M+G standing army value means attack force wiped
+     (define vc-commit-hold-active?
+       (and (or committed-now? hit-trigger-met-now?)
+            (fl< (if committed-now? post-commit-sec 0.0) 35.0) ; pro-data: >=35.0s post-commit execution window (including fresh commit tick)
+            (not home-breached-sync?)
+            (not attack-force-wiped-sync?)))
      (define vc-pz-zero-dmg-stabilized-230?
        (and (>= frame 3360) ; pro-data: >=2:30 (3360f) vc Protoss/Zerg zero-damage stabilized-opponent bailout
+            (not vc-commit-hold-active?)
             (or sig-unit-ever-spawned? committed-now?)
+            (or vanguard-near-enemy-base-26t? (fl>= elapsed-sec vc-grad-min-sec)) ; physics: require contact or post-hit runway before 0-dmg abort
             (= enemy-combat-or-struct-lost-sync 0)
             (= enemy-workers-killed 0)
             (or (fl> visible-enemy-army-val 0.0)
@@ -1404,7 +1464,8 @@
             (or vc-pre-spawn-proxy-stall-bailout?
                 vc-pz-zero-dmg-stabilized-230?
                 (and (not fresh-fog-march-in-flight?)
-                     (or (and (>= frame 5040) ; pro-data: >=3:45 (5040f) vc Protoss/Zerg post-contact graduation horizon
+                     (not vc-commit-hold-active?)
+                     (or (and (fl>= elapsed-sec (flmax 225.0 vc-grad-min-sec)) ; pro-data: max(3:45, hit-min+40s) vc Protoss/Zerg post-contact graduation horizon
                               (or sig-unit-ever-spawned? committed-now?)
                               (or (hash-ref cst 'cheese-traded-or-stabilized? #f)
                                   (and (or vanguard-near-enemy-base-26t? (fl>= post-commit-sec 50.0))
@@ -1413,32 +1474,32 @@
                                        (fl> visible-enemy-army-val 0.0)))
                               (not cheese-decisive-wipe?)
                               (fl< my-army-val (fl* 1.60 (flmax 150.0 enemy-army-val)))) ; pro-data: <1.60x wipe cannot break stabilized defense
-                         (and (>= frame 5712) ; pro-data: >=4:15 (5712f) vc Protoss/Zerg unconditional macro graduation horizon
+                         (and (fl>= elapsed-sec (flmax 255.0 vc-grad-min-sec)) ; pro-data: max(4:15, hit-min+40s) vc Protoss/Zerg unconditional graduation horizon
                               (not enemy-dying-1base-now?)
                               (not (and (or committed-now? hit-trigger-met-now?)
                                         (not enemy-intel-or-trade-seen-sync?)
                                         (fl< post-commit-sec 35.0))))))))) ; pro-data: preserve fog-blind fresh-commit arrival window
-     ;; W54-P0-3B: Extend vc macro bailout cleanly to Terran cheeses once elapsed >= 2:45 (3696f)
-     ;; and opening proxy pressure traded/stalled without decisive worker wipe, landing Natural CC
-     ;; promptly while preserving lethal 2:00..2:45 proxy pressure 100% intact.
+     ;; W54-P0-3B + W66-P0-2: Gate vc Terran graduation on max(2:45/3:15, spec-hit-min-sec + 40s)
+     ;; and >= 35.0s post-commit hold so committed Reapers/Cyclones/Tanks finish their attack window.
      (define vc-t-macro-bailout-followup?
        (and (eq? our-race 'Terran)
             (hash? fplan)
             (not in-followup0?)
             (or vc-pre-spawn-proxy-stall-bailout?
-                (and (>= frame 3696) ; pro-data: >=2:45 (3696f) vc Terran post-contact/stabilized graduation horizon
-                     (or sig-unit-ever-spawned? committed-now?)
-                     (or (hash-ref cst 'cheese-traded-or-stabilized? #f)
-                         (>= enemy-confirmed-bases 2) ; physics: opponent stabilized >=2 bases while proxy stalled
-                         (and (or vanguard-near-enemy-base-26t? committed-now?)
-                              (fl> visible-enemy-army-val 0.0)))
-                     (not cheese-decisive-wipe?)
-                     (fl< my-army-val (fl* 1.60 (flmax 150.0 enemy-army-val)))) ; pro-data: <1.60x wipe cannot break stabilized defense
-                (and (>= frame 4368) ; pro-data: >=3:15 (4368f) vc Terran unconditional macro graduation unless enemy dying
-                     (not enemy-dying-1base-now?)
-                     (not (and (or committed-now? hit-trigger-met-now?)
-                               (not enemy-intel-or-trade-seen-sync?)
-                               (fl< post-commit-sec 30.0))))))) ; pro-data: preserve brief fog-blind proxy arrival window
+                (and (not vc-commit-hold-active?)
+                     (or (and (fl>= elapsed-sec (flmax 165.0 vc-grad-min-sec)) ; pro-data: max(2:45, hit-min+40s) vc Terran post-contact/stabilized graduation horizon
+                              (or sig-unit-ever-spawned? committed-now?)
+                              (or (hash-ref cst 'cheese-traded-or-stabilized? #f)
+                                  (>= enemy-confirmed-bases 2) ; physics: opponent stabilized >=2 bases while proxy stalled
+                                  (and (or vanguard-near-enemy-base-26t? committed-now?)
+                                       (fl> visible-enemy-army-val 0.0)))
+                              (not cheese-decisive-wipe?)
+                              (fl< my-army-val (fl* 1.60 (flmax 150.0 enemy-army-val)))) ; pro-data: <1.60x wipe cannot break stabilized defense
+                         (and (fl>= elapsed-sec (flmax 195.0 vc-grad-min-sec)) ; pro-data: max(3:15, hit-min+40s) vc Terran unconditional graduation unless enemy dying
+                              (not enemy-dying-1base-now?)
+                              (not (and (or committed-now? hit-trigger-met-now?)
+                                        (not enemy-intel-or-trade-seen-sync?)
+                                        (fl< post-commit-sec 35.0))))))))) ; pro-data: preserve fog-blind proxy arrival window
      (define vc-macro-bailout-followup?
        (or vc-pz-macro-bailout-followup? vc-t-macro-bailout-followup?))
      (define cheese-held-transition?
@@ -1556,12 +1617,14 @@
             (fl< live-combat-sup (flmax 8.0 (fl* 0.80 imm-sup-sync))))) ; physics: < max(8.0, 0.80 * imminent_sup) defender deficit
      (define stalled-cheese-macro-abort?
        (and (not prism-wave-bank?)
-            (or (and (fl>= elapsed-sec 245.0) ; pro-data: 4:05 1-base cheese stall horizon
+            (not vc-commit-hold-active?)
+            (not vc-macro-bailout-followup?)
+            (or (and (fl>= elapsed-sec (flmax 245.0 vc-grad-min-sec)) ; pro-data: max(4:05, hit-min+40s) 1-base cheese stall horizon
                      (<= cur-th-cnt-sync 1) ; physics: still on <= 1 townhall
                      (>= enemy-confirmed-bases 2) ; pro-data: opponent established >= 2 bases
                      (< enemy-workers-killed 4) ; pro-data: < 4 worker kills indicates held opening
                      (fl< my-army-val (flmax 250.0 (fl* 0.85 enemy-army-val)))) ; pro-data: < 0.85x enemy army or < 250M+G floor
-                (and (fl>= elapsed-sec 285.0) ; pro-data: 4:45 held follow-up army deficit horizon
+                (and (fl>= elapsed-sec (flmax 285.0 vc-grad-min-sec)) ; pro-data: max(4:45, hit-min+40s) held follow-up army deficit horizon
                      (<= cur-th-cnt-sync 2) ; physics: <= 2 townhalls in held follow-up
                      (fl>= enemy-army-val 550.0) ; pro-data: >= 550M+G defending enemy army
                      (fl< my-army-val (fl* 0.65 enemy-army-val)))))) ; pro-data: < 0.65x army value deficit
@@ -5190,7 +5253,9 @@
      (652 . terran-infantry-weapons-1) (653 . terran-infantry-weapons-2) (654 . terran-infantry-weapons-3)
      (656 . terran-infantry-armor-1) (657 . terran-infantry-armor-2) (658 . terran-infantry-armor-3)
      (855 . terran-vehicle-weapons-1) (856 . terran-vehicle-weapons-2) (857 . terran-vehicle-weapons-3)
-     (864 . terran-vehicle-plating-1) (865 . terran-vehicle-plating-2) (866 . terran-vehicle-plating-3)
+     (864 . terran-vehicle-and-ship-plating-1) (865 . terran-vehicle-and-ship-plating-2) (866 . terran-vehicle-and-ship-plating-3)
+     (2297 . terran-vehicle-and-ship-plating-1) (2298 . terran-vehicle-and-ship-plating-2) (2299 . terran-vehicle-and-ship-plating-3)
+     (3700 . terran-vehicle-and-ship-plating-1)
      (861 . terran-ship-weapons-1) (862 . terran-ship-weapons-2) (863 . terran-ship-weapons-3)
      (1568 . warp-gate-research) (1571 . hallucination)
      (1592 . charge) (1593 . blink) (1594 . resonating-glaives)
@@ -8499,6 +8564,20 @@
                'proxy (if proxy-in-base-redir-now? (cons base-x base-y) proxy-pt)
                'proxy-foundation-active? (and (rt-cheese-mode? rt)
                                               (eq? (hash-ref (rt-cheese-state rt) 'proxy-foundation-active? #f) #t))
+               'cheese-committed? (and (rt-cheese-mode? rt)
+                                       (eq? (hash-ref (rt-cheese-state rt) 'committed? #f) #t))
+               'cheese-post-commit-sec
+               (if (and (rt-cheese-mode? rt)
+                        (eq? (hash-ref (rt-cheese-state rt) 'committed? #f) #t))
+                   (let* ([cst-a (rt-cheese-state rt)]
+                          [cs-a (hash-ref cst-a 'commit-sec #f)]
+                          [cf-a (hash-ref cst-a 'commit-frame #f)]
+                          [csec-a (cond
+                                    [(real? cs-a) (exact->inexact cs-a)]
+                                    [(real? cf-a) (/ (exact->inexact cf-a) SC2-FASTER-FPS)]
+                                    [else 0.0])]) ; physics: 0.0s fallback commit sec
+                     (max 0.0 (- sec-now-step csec-a))) ; physics: >=0.0s elapsed post-commit window
+                   99999.0) ; physics: non-committed sentinel
                'opening-viability opening-viability-now
                'cheese-window-rem smooth-cheese-window-rem
                'rush-posterior (let ([lt (live-bot-runtime-last-telemetry rt)])

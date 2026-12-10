@@ -6486,8 +6486,8 @@
                 "W51-P1-4: pvp-proxy-robo-immortal must preserve W48-OPEN-1 pre-signature grace through 3:15")
     (check-equal? (rt-cheese-phase rt-pc) 'build
                   "W51-P1-4: pvp-proxy-robo-immortal must remain in 'build at 3:15 before Immortal spawns")
-    ;; At 3:45 (f=5040): signature Immortal spawned & traded into stabilized 2-base PvP defense (<1.6x wipe)
-    ;; -> graduates cleanly into 'follow-up macro and immediately releases 22-Probe / 1-base caps!
+    ;; W66-P0-2: At 3:45 (f=5040 = 225s = spec-hit-min-sec < 265s), pvp-proxy-robo-immortal holds
+    ;; its +40s post-hit window, then graduates cleanly to 'follow-up at 4:25 (f=5936 = 265s)!
     (void (step-live-bot-runtime!
            rt-pc
            (hash 'frame 5040 'race 'Protoss 'enemy-race 'Protoss
@@ -6503,10 +6503,27 @@
                  'enemy-buildings e-pvp-stab-bldgs
                  'enemy-units e-pvp-stab-units
                  'mineral-patches mps-w51)))
+    (check-true (not (not (memq (rt-cheese-phase rt-pc) '(build commit))))
+                "W66-P0-2: pvp-proxy-robo-immortal (min-sec=225s) must NOT bail out before 225+40=265s")
+    (void (step-live-bot-runtime!
+           rt-pc
+           (hash 'frame 5936 'race 'Protoss 'enemy-race 'Protoss
+                 'minerals 420 'gas 140 'supply-used 36 'supply-cap 47
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'own-total-resources-lost 300 'enemy-total-resources-lost 250
+                 'ally-buildings p-base-bldgs
+                 'ally-units (append p-probes-22
+                                     (list (hash 'id 99650 'type 'stalker 'x 132.0 'y 144.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 99651 'type 'stalker 'x 133.0 'y 144.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+                                           (hash 'id 99652 'type 'immortal 'x 134.0 'y 145.0 'hp 200 'max-hp 200 'shield 100 'max-shield 100)))
+                 'enemy-buildings e-pvp-stab-bldgs
+                 'enemy-units e-pvp-stab-units
+                 'mineral-patches mps-w51)))
     (check-equal? (rt-cheese-phase rt-pc) 'follow-up
-                  "W51-P1-4: Stabilized PvP defense after signature Immortal contact at 3:45 must graduate to 'follow-up")
+                  "W51-P1-4/W66-P0-2: Stabilized PvP defense past spec-hit-min-sec+40s (4:25) must graduate to 'follow-up")
     (check-false (eq? (live-bot-runtime-posture rt-pc) 'cheese-commit)
-                 "W51-P1-4: Graduated PvP cheese at 3:45 must exit 'cheese-commit immediately")
+                 "W51-P1-4/W66-P0-2: Graduated PvP cheese past spec-hit-min-sec+40s must exit 'cheese-commit immediately")
 
     ;; (b) Zerg zvt-26d-roach-ravager-bust (#5186442 / #5185904 repro):
     ;;     stays alive through 3:15 (f=4368), then graduates cleanly to 'follow-up at 4:15 (f=5712)
@@ -6545,6 +6562,8 @@
                  'mineral-patches mps-w51)))
     (check-equal? (rt-cheese-phase rt-zc) 'build
                   "W51-P1-4: zvt-26d-roach-ravager-bust must stay active at 3:15 before signature Ravagers")
+    ;; W66-P0-2: At 4:15 (f=5712 = 255s < spec-hit-min-sec+40s), zvt-26d MUST survive to hit its
+    ;; Ravager timing instead of aborting before commit, then graduate cleanly past spec-hit-min-sec+40s (f=7280 = 325s)!
     (void (step-live-bot-runtime!
            rt-zc
            (hash 'frame 5712 'race 'Zerg 'enemy-race 'Terran
@@ -6559,10 +6578,26 @@
                  'enemy-buildings e-zvt-2b-bldgs
                  'enemy-units e-zvt-units
                  'mineral-patches mps-w51)))
+    (check-equal? (rt-cheese-phase rt-zc) 'build
+                  "W66-P0-2: zvt-26d-roach-ravager-bust must survive past 4:15 (f=5712) before spec-hit-min-sec+40s")
+    (void (step-live-bot-runtime!
+           rt-zc
+           (hash 'frame 7280 'race 'Zerg 'enemy-race 'Terran
+                 'minerals 350 'gas 120 'supply-used 50 'supply-cap 60
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'enemy-estimated-workers 30
+                 'ally-buildings z-bldgs-w51
+                 'ally-units (append z-drones-26
+                                     (for/list ([i (in-range 8)])
+                                       (hash 'id (+ 99750 i) 'type 'roach 'x 80.0 'y 80.0 'hp 145 'max-hp 145)))
+                 'enemy-buildings e-zvt-2b-bldgs
+                 'enemy-units e-zvt-units
+                 'mineral-patches mps-w51)))
     (check-equal? (rt-cheese-phase rt-zc) 'follow-up
-                  "W51-P1-4: zvt-26d-roach-ravager-bust must graduate to 'follow-up by 4:15 (f=5712) instead of locking to 5:18")
+                  "W51-P1-4/W66-P0-2: zvt-26d-roach-ravager-bust must graduate to 'follow-up past spec-hit-min-sec+40s (f=7280)")
     (check-false (eq? (live-bot-runtime-posture rt-zc) 'cheese-commit)
-                 "W51-P1-4: Graduated Zerg cheese at 4:15 must exit 'cheese-commit immediately")
+                 "W51-P1-4/W66-P0-2: Graduated Zerg cheese past spec-hit-min-sec+40s must exit 'cheese-commit immediately")
 
     ;; (c) Dying 1-base opponent exception at 4:15 (<=1 base, <12 workers, overwhelming army): stays in 'commit!
     (define rt-pc-kill (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvp-proxy-robo-immortal))
@@ -7235,8 +7270,8 @@
                 "W54-P0-3B: vc Terran proxy must remain active at 2:20 (< 2:45)")
     (check-true (not (not (memq (rt-cheese-phase rt-tc) '(build commit))))
                 "W54-P0-3B: vc Terran proxy must preserve lethal 2:00..2:45 pressure before 2:45")
-    ;; (b) At 2:45 (f=3696): opening proxy traded against stabilized 2-base Protoss (<1.6x wipe)
-    ;;     -> graduates cleanly into 'follow-up macro and exits 'cheese-commit so Natural CC lands promptly!
+    ;; (b) W66-P0-2: tvp-proxy-2rax-marauder (spec-hit-min-sec=195s) holds at 2:45 (f=3696 = 165s < 235s)
+    ;;     and graduates cleanly to 'follow-up past spec-hit-min-sec+40s at 3:55 (f=5264 = 235s)!
     (void (step-live-bot-runtime!
            rt-tc
            (hash 'frame 3696 'race 'Terran 'enemy-race 'Protoss
@@ -7251,10 +7286,26 @@
                  'enemy-buildings e-stab-bldgs
                  'enemy-units e-stab-units
                  'mineral-patches mps-t)))
+    (check-true (not (not (memq (rt-cheese-phase rt-tc) '(build commit))))
+                "W66-P0-2: tvp-proxy-2rax-marauder (min-sec=195s) must NOT bail out before 195+40=235s")
+    (void (step-live-bot-runtime!
+           rt-tc
+           (hash 'frame 5264 'race 'Terran 'enemy-race 'Protoss
+                 'minerals 420 'gas 90 'supply-used 30 'supply-cap 39
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'own-total-resources-lost 250 'enemy-total-resources-lost 175
+                 'ally-buildings t-base-bldgs
+                 'ally-units (append t-scvs-18
+                                     (list (hash 'id 96650 'type 'marauder 'x 132.0 'y 144.0 'hp 125 'max-hp 125)
+                                           (hash 'id 96651 'type 'marauder 'x 133.0 'y 144.0 'hp 125 'max-hp 125)))
+                 'enemy-buildings e-stab-bldgs
+                 'enemy-units e-stab-units
+                 'mineral-patches mps-t)))
     (check-equal? (rt-cheese-phase rt-tc) 'follow-up
-                  "W54-P0-3B: Held vc Terran proxy at 2:45 (f=3696) must graduate cleanly to 'follow-up")
+                  "W54-P0-3B/W66-P0-2: Held vc Terran proxy past spec-hit-min-sec+40s (3:55) must graduate cleanly to 'follow-up")
     (check-false (eq? (live-bot-runtime-posture rt-tc) 'cheese-commit)
-                 "W54-P0-3B: Graduated vc Terran cheese at 2:45 must exit 'cheese-commit immediately"))
+                 "W54-P0-3B/W66-P0-2: Graduated vc Terran cheese past spec-hit-min-sec+40s must exit 'cheese-commit immediately"))
 
   (test-case "W54-P0-3C: 16 Probes + 33 gas + 1 ready Assimilator staffs >=3 gas harvesters (0 GAS_ZERO_HARVEST_FREEZE) & Zerg 1-bootstrap-tumor guard"
     ;; (a) 16 Probes + 33 gas + 1 ready non-depleted Assimilator at 0 harvesters (midgame f=14000,
@@ -8898,7 +8949,8 @@
                             (ledger-committed-requests ldg-tvz2))
                      #t)
                 "W62-P0-1B: post-bailout Terran with 2nd CC + Refinery must immediately commit Factory <=3:10")
-    ;;     (iii) zvt-26d-roach-ravager-bust bails cleanly at 3:50 vs defended 2-base Terran Bunker
+    ;;     (iii) W62-P0-1B / W66-P0-2: zvt-26d-roach-ravager-bust stays active at 3:50 (f=5152 < spec-hit-min-sec+40s)
+    ;;           and graduates cleanly to ZvT-16-HATCH-MACRO once past spec-hit-min-sec+40s (f=7280 = 325s) vs held Terran 2-base Bunker!
     (define st-zvt26 (make-macro-engine-state))
     (define inp-zvt26
       (mk-62b-inp 5152 'Zerg 'Terran 340 120 46 56 3 20 6
@@ -8912,8 +8964,22 @@
     (define-values (w-zvt26 sc-zvt26) (build-bo-eval-world-and-scouts st-zvt26 inp-zvt26))
     (define bo-zvt26 (run-bo-executor! st-zvt26 ldg-zvt26 inp-zvt26 w-zvt26 sc-zvt26))
     (check-equal? (bo-playbook-id (bo-front-result-active-playbook (bo-exec-outcome-front-result bo-zvt26)))
+                  'zvt-26d-roach-ravager-bust
+                  "W66-P0-2: zvt-26d-roach-ravager-bust must NOT self-abort at 3:50 (f=5152) before spec-hit-min-sec+40s")
+    (define inp-zvt26-late
+      (mk-62b-inp 7280 'Zerg 'Terran 340 120 46 56 3 20 6
+                  (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                  (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                  (hasheq 'drone 26 'queen 2 'roach 8 'ravager 2) (hasheq 'roach 8 'ravager 2) '()
+                  (hasheq 'worker 20 'larva 3 'townhall-any 2)
+                  (mk-62b-owm 7280 'Terran 2 2 38 14 900 (hasheq 'orbital-command 2 'bunker 1 'factory 1) (hasheq 'marine 8 'marauder 2))
+                  pb-zvt26 (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0) 'third '(32.0 . 68.0))))
+    (define ldg-zvt26-late (make-resource-ledger inp-zvt26-late))
+    (define-values (w-zvt26-late sc-zvt26-late) (build-bo-eval-world-and-scouts st-zvt26 inp-zvt26-late))
+    (define bo-zvt26-late (run-bo-executor! st-zvt26 ldg-zvt26-late inp-zvt26-late w-zvt26-late sc-zvt26-late))
+    (check-equal? (bo-playbook-id (bo-front-result-active-playbook (bo-exec-outcome-front-result bo-zvt26-late)))
                   'ZvT-16-HATCH-MACRO
-                  "W62-P0-1B: zvt-26d-roach-ravager-bust must graduate by 3:50 when Terran 2-base Bunker holds"))
+                  "W62-P0-1B/W66-P0-2: zvt-26d-roach-ravager-bust must graduate cleanly past spec-hit-min-sec+40s (f=7280) when Terran 2-base Bunker holds"))
 
   ;; ===========================================================================
   ;; Wave 62 Lane 1: W62-P0-1C (#5188648) Post-12m Terran MULE-First OC Budget
@@ -8998,16 +9064,16 @@
   ;;      AUDIT-COMBAT-ARMY-FLOOR=6 protection, SMART=1 combat batching, & <=16t coalescing
   ;;   3. Zerg Pre-Pool Probe-Rush Single-Drone Trickle Fix (#5190050)
   ;; ===========================================================================
-  (test-case "W64-P0-2 (#5188635): Armory Vehicle & Ship Plating resolves to LotV 2297/2298/2299 as 'global-hotkey & dispatches off-screen"
-    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-1) 2297)
-    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-2) 2298)
-    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-3) 2299)
-    (for ([ab-id '(2297 2298 2299)])
+  (test-case "W64-P0-2/W66-P0-2 (#5188635/#5187627): Armory Vehicle & Ship Plating resolves to SC2 4.10.0 864/865/866 primary, keeps BOTH 864..866 & 2297..2299 as 'global-hotkey, & dispatches off-screen"
+    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-1) 864)
+    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-2) 865)
+    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-3) 866)
+    (for ([ab-id '(864 865 866 2297 2298 2299 3700)])
       (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id)
-                  (format "W64-P0-2: LotV Armory Plating ~a must be in GLOBAL-HOTKEY-NONE-IDS" ab-id))
+                  (format "W66-P0-2: Armory Plating ~a must be in GLOBAL-HOTKEY-NONE-IDS" ab-id))
       (check-equal? (classify-ability-locality ab-id 'none) 'global-hotkey
-                    (format "W64-P0-2: LotV Armory Plating ~a must classify as 'global-hotkey (not 'viewport-screen)" ab-id)))
-    ;; Bound Armory off-screen at (32, 32) while camera is at (120, 120) dispatches 2297 immediately!
+                    (format "W66-P0-2: Armory Plating ~a must classify as 'global-hotkey (not 'viewport-screen)" ab-id)))
+    ;; Bound Armory off-screen at (32, 32) while camera is at (120, 120) dispatches 864 immediately!
     (define ctrl-arm (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
                                                       #:initial-cam-x 120.0 #:initial-cam-y 120.0))
     (attention-controller-bind-control-group! ctrl-arm 5 '(96401))
@@ -9019,12 +9085,12 @@
     (define ord-arm (macro-order 'research 'terran-vehicle-and-ship-plating-1 1 'T2-macro 'armory #f 100 100 0))
     (define icmds-arm (macro-order->intent-cmds ord-arm '(96401) #:target-xy '(32.0 . 32.0)))
     (check-equal? (length icmds-arm) 1)
-    (check-equal? (intent-cmd-ability-id (car icmds-arm)) 2297)
+    (check-equal? (intent-cmd-ability-id (car icmds-arm)) 864)
     (define step-arm (step-human-attention-controller! ctrl-arm fp-arm 12000 icmds-arm))
-    (check-true (and (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 2297))
+    (check-true (and (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 864))
                             (fairplay-step-result-wire-unit-commands step-arm))
                      #t)
-                "W64-P0-2: Off-screen CG-bound Armory must emit LotV plating 2297 via global hotkey"))
+                "W66-P0-2: Off-screen CG-bound Armory must emit SC2 4.10.0 plating 864 via global hotkey"))
 
   (test-case "W64-P0-2 (#5190051): FP8 live-combat-army-count parity, >=6 sub-4 batch guard, SMART=1 combat batching & <=16t coalescing"
     ;; (a) live-combat-army-count 1-for-1 parity with audit-human-fairplay.rkt true-combat-type-names:

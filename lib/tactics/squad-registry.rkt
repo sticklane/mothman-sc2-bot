@@ -175,6 +175,12 @@
 (define OFFBASE-MUSTER-SAFE-STANDOFF 15.5) ; physics: 15.5t safe forward muster standoff outside 14.0t enemy weapon range
 (define OFFBASE-DRIP-FEED-MAX-WAIT-FRAMES 134) ; governor-param: 6.0s (134f) max off-base drip-feed muster timeout prevents stall
 (define OFFBASE-DRIP-FEED-COOLDOWN-FRAMES 112) ; governor-param: 5.0s (112f) post-timeout release window before re-gating
+(define SIEGE-REGROUP-COHESION-RADIUS 10.0)    ; physics: 10.0t cohesion clustering radius around vanguard/centroid
+(define SIEGE-REGROUP-MIN-COHESION-FRAC 0.65)  ; governor-param: >=65% main-army mobile combat supply within 10.0t before crossing into siege fire
+(define SIEGE-REGROUP-MAX-WAIT-FRAMES 78)      ; governor-param: 3.5s (78f at 22.4 fps) max siege-approach staging hold before release
+(define SIEGE-REGROUP-COOLDOWN-FRAMES 90)      ; governor-param: 4.0s (90f) post-timeout release window before re-gating
+(define SIEGE-REGROUP-SCAN-RADIUS 28.0)        ; physics: 28.0t confirmed Siege Tank / Widow Mine / Cyclone / Lurker scan radius
+(define SIEGE-REGROUP-SAFE-STANDOFF 15.5)      ; physics: 15.5t safe staging rally outside Tank (13t) / Cyclone (15t) / Mine (5t) range
 (define ZERG-FLANK-MIN-ARMY-SUP 36.0) ; pro-data: >=36.0 main combat army supply unlocks Zerg non-Mutalisk cg2 flank pack
 (define ZERG-FLANK-MIN-COHORT-SUP 6.0) ; pro-data: >=6.0 supply minimum Zerg mobile Ling/Roach/Baneling flank cohort
 (define OBSERVER-CLOAK-STANDOFF-TILES 8.5)     ; physics: >=8.5t Observer standoff behind frontline outside Ghost/Viking AA inside 11t detect
@@ -8504,6 +8510,7 @@
                                (and (fl> p80-d PRECONTACT-COHESION-MAX-P80-RADIUS)
                                     (cons med-x med-y))))))]
                 [timeout-until (hash-ref v-sweep-ht 'precontact-coh-timeout-until -9999)]
+                [siege-rel-until (hash-ref v-sweep-ht 'siege-regroup-timeout-until -9999)]
                 [hold-since (hash-ref v-sweep-ht 'precontact-coh-hold-since #f)])
            (cond
              [(not (eq? sid 'main-army))
@@ -8511,7 +8518,7 @@
              [(not raw-spread-anchor)
               (hash-remove! v-sweep-ht 'precontact-coh-hold-since)
               (values #f #f)]
-             [(<= frame timeout-until)
+             [(or (<= frame timeout-until) (<= frame siege-rel-until))
               (values #f #f)]
              [else
               (define eff-since
@@ -8907,46 +8914,148 @@
                   (and (memq raw-rec '(retreat standoff))
                        (>= (max eval-vis-sieged-tanks sq-own-tank-vis-sieged-18t) 1))))) ; physics: enemy Sieged Tanks present -> hold sieged line instead of unsiege-retreat
 
-       ;; W63-P1-3 (#5189677/#5190008) & W65-P0-1 (#5187373/#5187628): Midgame Off-Base Drip-Feed Cohesion Guard
-       ;; When off-base 'main-army is moving into a nearby enemy combat force (>=6.0 sup, or >=4.0 vs Tank/Cyclone/Mine
-       ;; within 28.0t) while local allied combat supply at the front (<12.0t of vanguard) is fragmented (<0.75 of total
-       ;; mobile combat supply OR trailing >=4.0..6.0-sup reinforcements sit >12.0t behind) and does not already
-       ;; overwhelm the nearby enemy (>=1.35x), hold in 'stage at the forward muster point to regroup!
-       ;; Home defense, early cheese-commit, skirmish-mode, and endgame/stalemate closeouts stay 100% unblocked.
-       (define enemy-siege-cyclone-mine-28t?
-         (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) sq-vx sq-vy 28.0))]) ; physics: 28.0t Tank/Cyclone/Mine kill-zone scan
-           (and (not (entry-is-hallucination? ee))
-                (memq (fp-entry-sym ee)
-                      '(siege-tank-sieged siege-tank cyclone widow-mine-burrowed widow-mine
-                        lurker-burrowed lurker-mp-burrowed)))))
+       ;; W63-P1-3 (#5189677/#5190008), W65-P0-1 (#5187373/#5187628) & W66-P0-1:
+       ;; Off-Base Siege-Line Regroup Gate (>=65% mobile combat supply within 10.0t of vanguard/centroid,
+       ;; holding up to 3.5s / 78f strictly outside Siege Tank / Widow Mine / Cyclone weapon range) +
+       ;; Midgame Off-Base Drip-Feed Cohesion Guard.
+       ;; Home defense, retreat, cheese-commit, skirmish-mode, and #5188633/#5188634 endgame/stalemate closeouts stay 100% unblocked.
+       (define nearest-siege-cyclone-mine-28t
+         (for/fold ([best #f] [bd SIEGE-REGROUP-SCAN-RADIUS] #:result best)
+                   ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) sq-vx sq-vy SIEGE-REGROUP-SCAN-RADIUS))])
+           (if (and (not (entry-is-hallucination? ee))
+                    (memq (fp-entry-sym ee)
+                          '(siege-tank-sieged siege-tank cyclone widow-mine-burrowed widow-mine
+                            lurker-burrowed lurker-mp-burrowed)))
+               (let ([d0 (dist2d sq-vx sq-vy (fp-entry-x ee) (fp-entry-y ee))])
+                 (if (fl< d0 bd) (values ee d0) (values best bd)))
+               (values best bd))))
+       (define enemy-siege-cyclone-mine-28t? (and nearest-siege-cyclone-mine-28t #t))
+       (define offbase-regroup-common-ok?
+         (and (eq? sid 'main-army)
+              (not skirmish-mode?)
+              (or (not own-terr?)
+                  (and (not squad-home-raider-26?)
+                       (pair? base-pts)
+                       (fl> (min-dist-to-own-bases sq-vx sq-vy) 24.0))) ; physics: >24.0t forward approach outside home base
+              (not obj-in-own-terr?)
+              (not home-breach?)
+              (not last-th-existential-breach?)
+              (not core-main-th-breached-10t?)
+              (not winning-endgame-sweep-active?)
+              (not winning-sweep-force-commit?)
+              (not zero-army-endgame-cleanup?)
+              (not late-zero-mobile-closeout?)
+              (not enemy-ths-cleared?)
+              (not prolonged-mined-out-silence?)
+              (not tvt-late-closeout-push?)
+              (not universal-stalemate-closeout-push?)
+              (not early-wipe-disengage-active?)
+              (not defend-outnumbered-disengage?)
+              (not burrowed-mine-melee-hold?)
+              (not (eq? posture 'cheese-commit))
+              (< sup-used-int 188))) ; governor-param: midgame <188/200 supply off-base cohesion guard; maxout armies commit freely
+       (define-values (siege-approach-regroup-hold? siege-approach-regroup-anchor)
+         (if (not (and offbase-regroup-common-ok?
+                       enemy-siege-cyclone-mine-28t?
+                       (not (eq? raw-rec 'retreat))))
+             (begin
+               (when (eq? sid 'main-army)
+                 (hash-remove! v-sweep-ht 'siege-regroup-hold-since))
+               (values #f #f))
+             (let* ([mobile-main-ents
+                     (filter (lambda (ae)
+                               (define asym (fp-entry-sym ae))
+                               (and (not (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f))
+                                    (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
+                                    (not (memq asym '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag)))))
+                             ents)]
+                    [mobile-cnt (length mobile-main-ents)]
+                    [mobile-main-sup
+                     (for/fold ([ms 0.0]) ([ae (in-list mobile-main-ents)])
+                       (fl+ ms (flmax 0.5 (fp-entry-sup ae))))] ; physics: >=0.5 minimum unit supply quantum
+                    [anchored-tank-win-s?
+                     (and (>= (count (lambda (ee) (eq? (fp-entry-sym ee) 'siege-tank-sieged)) ents) 3) ; physics: >=3 sieged Tanks anchored line
+                          (fl>= sim-trade-ratio 1.15))]) ; governor-param: winning anchored Tank line holds front
+               (if (or (zero? mobile-cnt)
+                       anchored-tank-win-s?
+                       (fl< mobile-main-sup OFFBASE-DRIP-FEED-MIN-MOBILE-SUP))
+                   (begin
+                     (hash-remove! v-sweep-ht 'siege-regroup-hold-since)
+                     (values #f #f))
+                   (let*-values ([(msx msy)
+                                  (for/fold ([sx 0.0] [sy 0.0]) ([ae (in-list mobile-main-ents)])
+                                    (values (fl+ sx (fp-entry-x ae)) (fl+ sy (fp-entry-y ae))))]
+                                 [(mob-cx mob-cy)
+                                  (values (fl/ msx (exact->inexact mobile-cnt))
+                                          (fl/ msy (exact->inexact mobile-cnt)))]
+                                 [(in10-cx-sup in10-vg-sup)
+                                  (for/fold ([cs 0.0] [vs 0.0]) ([ae (in-list mobile-main-ents)])
+                                    (define usup (flmax 0.5 (fp-entry-sup ae)))
+                                    (define ax0 (fp-entry-x ae))
+                                    (define ay0 (fp-entry-y ae))
+                                    (values (if (fl<= (dist2d ax0 ay0 mob-cx mob-cy) SIEGE-REGROUP-COHESION-RADIUS)
+                                                (fl+ cs usup) cs)
+                                            (if (fl<= (dist2d ax0 ay0 sq-vx sq-vy) SIEGE-REGROUP-COHESION-RADIUS)
+                                                (fl+ vs usup) vs)))])
+                     (define coh-10t-min-frac
+                       (flmin (fl/ in10-cx-sup mobile-main-sup)
+                              (fl/ in10-vg-sup mobile-main-sup)))
+                     (define siege-timeout-until (hash-ref v-sweep-ht 'siege-regroup-timeout-until -9999))
+                     (define siege-hold-since (hash-ref v-sweep-ht 'siege-regroup-hold-since #f))
+                     (cond
+                       [(fl>= coh-10t-min-frac SIEGE-REGROUP-MIN-COHESION-FRAC)
+                        (hash-remove! v-sweep-ht 'siege-regroup-hold-since)
+                        (values #f #f)]
+                       [(<= frame siege-timeout-until)
+                        (values #f #f)]
+                       [else
+                        (define xs (sort (map fp-entry-x mobile-main-ents) fl<))
+                        (define ys (sort (map fp-entry-y mobile-main-ents) fl<))
+                        (define mid (quotient mobile-cnt 2))
+                        (define med-x
+                          (if (odd? mobile-cnt)
+                              (list-ref xs mid)
+                              (fl* 0.5 (fl+ (list-ref xs (sub1 mid)) (list-ref xs mid)))))
+                        (define med-y
+                          (if (odd? mobile-cnt)
+                              (list-ref ys mid)
+                              (fl* 0.5 (fl+ (list-ref ys (sub1 mid)) (list-ref ys mid)))))
+                        (define sx0 (fp-entry-x nearest-siege-cyclone-mine-28t))
+                        (define sy0 (fp-entry-y nearest-siege-cyclone-mine-28t))
+                        (define step1-xy
+                          (if (fl< (dist2d med-x med-y sx0 sy0) SIEGE-REGROUP-SAFE-STANDOFF)
+                              (let* ([dx (fl- (car stage-anchor) sx0)]
+                                     [dy (fl- (cdr stage-anchor) sy0)]
+                                     [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+                                (cons (clamp-fl (fl+ sx0 (fl* SIEGE-REGROUP-SAFE-STANDOFF (fl/ dx dd))) 8.0 248.0)
+                                      (clamp-fl (fl+ sy0 (fl* SIEGE-REGROUP-SAFE-STANDOFF (fl/ dy dd))) 8.0 248.0)))
+                              (cons med-x med-y)))
+                        (define safe-siege-anchor (clamp-muster-outside-enemy-14t step1-xy stage-anchor))
+                        (define eff-since
+                          (if (and (exact-integer? siege-hold-since)
+                                   (<= siege-hold-since frame)
+                                   (<= (- frame siege-hold-since) 120)) ; governor-param: 120f stale-timer reset guard
+                              siege-hold-since
+                              (begin
+                                (hash-set! v-sweep-ht 'siege-regroup-hold-since frame)
+                                frame)))
+                        (if (>= (- frame eff-since) SIEGE-REGROUP-MAX-WAIT-FRAMES)
+                            (begin
+                              (hash-remove! v-sweep-ht 'siege-regroup-hold-since)
+                              (hash-set! v-sweep-ht 'siege-regroup-timeout-until
+                                         (+ frame SIEGE-REGROUP-COOLDOWN-FRAMES))
+                              (values #f #f))
+                            (values #t safe-siege-anchor))]))))))
+       (define siege-regroup-timed-out?
+         (and (eq? sid 'main-army)
+              (<= frame (hash-ref v-sweep-ht 'siege-regroup-timeout-until -9999))))
        (define offbase-drip-min-enemy-sup
          (if enemy-siege-cyclone-mine-28t? 4.0 OFFBASE-DRIP-FEED-MIN-ENEMY-SUP)) ; pro-data: >=4.0 sup vs Tank/Cyclone/Mine, else >=6.0
        (define offbase-drip-min-trail-reinf-sup
          (if enemy-siege-cyclone-mine-28t? 4.0 CONVOY-MIN-SUPPLY)) ; pro-data: >=4.0 sup Zerg Hatchery / Protoss Warp-In wave vs Tank/Cyclone/Mine
        (define-values (offbase-drip-feed-muster-hold? offbase-drip-feed-muster-anchor)
-         (if (not (and (eq? sid 'main-army)
-                       (not skirmish-mode?)
-                       (or (not own-terr?)
-                           (and (not squad-home-raider-26?)
-                                (pair? base-pts)
-                                (fl> (min-dist-to-own-bases sq-vx sq-vy) 24.0))) ; physics: >24.0t forward approach outside home base
-                       (not obj-in-own-terr?)
-                       (not home-breach?)
-                       (not last-th-existential-breach?)
-                       (not core-main-th-breached-10t?)
-                       (not winning-endgame-sweep-active?)
-                       (not winning-sweep-force-commit?)
-                       (not zero-army-endgame-cleanup?)
-                       (not late-zero-mobile-closeout?)
-                       (not enemy-ths-cleared?)
-                       (not prolonged-mined-out-silence?)
-                       (not tvt-late-closeout-push?)
-                       (not universal-stalemate-closeout-push?)
-                       (not early-wipe-disengage-active?)
-                       (not defend-outnumbered-disengage?)
-                       (not burrowed-mine-melee-hold?)
-                       (not (eq? posture 'cheese-commit))
-                       (< sup-used-int 188) ; pro-data: midgame <188/200 supply off-base drip-feed guard; maxout armies commit freely
+         (if (not (and offbase-regroup-common-ok?
+                       (not siege-regroup-timed-out?)
                        (fl<= vanguard-enemy-dist PRECONTACT-COHESION-MAX-DIST)
                        (fl>= local-vis-enemy-threat-sup offbase-drip-min-enemy-sup)))
              (begin
@@ -9045,7 +9154,9 @@
          (define tm-df (hash-ref (squad-registry-tether-map reg) 0 #f))
          (when (hash? tm-df)
            (hash-set! (squad-registry-tether-map reg) 0
-                      (hash-set tm-df 'offbase-drip-feed-muster-hold? offbase-drip-feed-muster-hold?))))
+                      (hash-set* tm-df
+                                 'offbase-drip-feed-muster-hold? offbase-drip-feed-muster-hold?
+                                 'siege-approach-regroup-hold? siege-approach-regroup-hold?))))
 
        ;; W48-OPEN-1: Active 'cheese-commit with viable early aggression (>=4.0 combat supply OR
        ;; >=0.55 push/win confidence with >=2.0 supply) and unbreached Main immediately commits
@@ -9090,7 +9201,7 @@
             'commit]
            [tvt-late-closeout-push?
             'commit]
-           [precontact-cohesion-hold?
+           [(and precontact-cohesion-hold? (not siege-regroup-timed-out?))
             'standoff]
            [tvt-tank-line-stage-hold?
             'standoff]
@@ -9124,6 +9235,11 @@
             (if (and can-retreat-here?
                      (eq? raw-rec 'retreat)
                      (fl<= vanguard-enemy-dist 11.0)) ; physics: <=11.0t inside deathball splash pulls back; >11.0t holds 'stage to group concave
+                'retreat
+                'standoff)]
+           [siege-approach-regroup-hold?
+            (if (and can-retreat-here?
+                     (eq? raw-rec 'retreat))
                 'retreat
                 'standoff)]
            [offbase-drip-feed-muster-hold?
@@ -9587,7 +9703,7 @@
                                 (and (eq? raw-rec 'commit)
                                      (fl>= sim-trade-ratio turtle-schmitt-thresh))))
                        midmap-favorable-contact?
-                       (and precontact-coh-timed-out?
+                       (and (or precontact-coh-timed-out? siege-regroup-timed-out?)
                             (fl>= sup min-expedition-sup)
                             (fl>= sup safety-expedition-sup))
                        (and (fl>= local-vanguard-sup min-expedition-sup)
@@ -9606,6 +9722,7 @@
                    (not early-wipe-disengage-active?)
                    (not defend-outnumbered-disengage?)
                    (not precontact-cohesion-hold?) ; W55-P0-2B: do not bypass all-race pre-contact cohesion inside 38t own-terr ring
+                   (not siege-approach-regroup-hold?)
                    (not deathball-engagement-hold?)
                    (not viking-capital-air-muster-hold?)
                    (not burrowed-mine-melee-hold?)
@@ -9696,7 +9813,8 @@
                       (and viking-capital-air-muster-hold? (not universal-stalemate-closeout-push?))
                       (and burrowed-mine-melee-hold? (not universal-stalemate-closeout-push?))
                       (and upgrade-deficit-commit-hold? (not universal-stalemate-closeout-push?))
-                      (and precontact-cohesion-hold? (not tvt-late-closeout-push?) (not universal-stalemate-closeout-push?))
+                      (and precontact-cohesion-hold? (not siege-regroup-timed-out?) (not tvt-late-closeout-push?) (not universal-stalemate-closeout-push?))
+                      siege-approach-regroup-hold?
                       offbase-drip-feed-muster-hold?)
                   (if (and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat 'stage)]
                  [(and (eq? eff-rec 'retreat)
@@ -9839,6 +9957,8 @@
             (flmax standoff-r 8.5)] ; physics: >=8.5t safe melee hold outside 6.5t Widow Mine trigger radius
            [deathball-engagement-hold?
             (flmax standoff-r DEATHBALL-SAFE-STANDOFF-TILES)] ; physics: >=15.0t safe staging outside deathball splash range
+           [siege-approach-regroup-hold?
+            (flmax standoff-r SIEGE-REGROUP-SAFE-STANDOFF)] ; physics: >=15.5t safe staging rally outside Siege Tank / Cyclone / Mine range
            [upgrade-deficit-commit-hold?
             (flmax standoff-r 15.0)] ; physics: >=15.0t safe staging outside upgraded Tank/Thor/Bio firing line
            [ling-cannon-wall-hold?  (flmax standoff-r 12.0)] ; physics: >=12.0t safe staging outside 7.0t Photon Cannon range
@@ -9893,7 +10013,11 @@
               [(or outer-siege-regroup?
                    (and (eq? sid 'home-defense) (not (pair? home-enemies))))
                (values (car stage-anchor) (cdr stage-anchor))]
-              [(and precontact-cohesion-hold? precontact-cohesion-anchor)
+              [(and (not burrowed-mine-melee-hold?)
+                    siege-approach-regroup-hold?
+                    siege-approach-regroup-anchor)
+               (values (car siege-approach-regroup-anchor) (cdr siege-approach-regroup-anchor))]
+              [(and precontact-cohesion-hold? (not siege-regroup-timed-out?) precontact-cohesion-anchor)
                (values (car precontact-cohesion-anchor) (cdr precontact-cohesion-anchor))]
               [(and (not burrowed-mine-melee-hold?)
                     offbase-drip-feed-muster-hold?

@@ -1594,15 +1594,15 @@
           (research-vehicle-weapons-2 856 #f)
           (research-terran-vehicle-weapons-3 857 #t)
           (research-vehicle-weapons-3 857 #f)
-          (research-terran-vehicle-plating-1 2297 #t)
-          (research-terran-vehicle-and-ship-plating-1 2297 #f)
-          (research-vehicle-and-ship-plating-1 2297 #f)
-          (research-terran-vehicle-plating-2 2298 #t)
-          (research-terran-vehicle-and-ship-plating-2 2298 #f)
-          (research-vehicle-and-ship-plating-2 2298 #f)
-          (research-terran-vehicle-plating-3 2299 #t)
-          (research-terran-vehicle-and-ship-plating-3 2299 #f)
-          (research-vehicle-and-ship-plating-3 2299 #f)
+          (research-terran-vehicle-and-ship-plating-1 864 #t)
+          (research-terran-vehicle-plating-1 864 #f)
+          (research-vehicle-and-ship-plating-1 864 #f)
+          (research-terran-vehicle-and-ship-plating-2 865 #t)
+          (research-terran-vehicle-plating-2 865 #f)
+          (research-vehicle-and-ship-plating-2 865 #f)
+          (research-terran-vehicle-and-ship-plating-3 866 #t)
+          (research-terran-vehicle-plating-3 866 #f)
+          (research-vehicle-and-ship-plating-3 866 #f)
           (research-terran-ship-weapons-1 861 #t)
           (research-ship-weapons-1 861 #f)
           (research-terran-ship-weapons-2 862 #t)
@@ -1666,13 +1666,14 @@
   (register-id-pair! SC2-ABILITY-SYM->ID SC2-ABILITY-ID->SYM sym id #:primary? prim?))
 
 ;; Decode-only variant ability ID aliases observed in `#115` pro-replay telemetry
-;; (preserve canonical outbound IDs 4111 / 1764 / 2297..2299 in SC2-ABILITY-SYM->ID).
+;; (preserve canonical outbound IDs 4111 / 1764 / 864..866 in SC2-ABILITY-SYM->ID).
 (hash-set! SC2-ABILITY-ID->SYM 3807 'microbial-shroud)
 (hash-set! SC2-ABILITY-ID->SYM 3829 'microbial-shroud)
 (hash-set! SC2-ABILITY-ID->SYM 379 'auto-turret)
-(hash-set! SC2-ABILITY-ID->SYM 864 'research-terran-vehicle-and-ship-plating-1)
-(hash-set! SC2-ABILITY-ID->SYM 865 'research-terran-vehicle-and-ship-plating-2)
-(hash-set! SC2-ABILITY-ID->SYM 866 'research-terran-vehicle-and-ship-plating-3)
+(hash-set! SC2-ABILITY-ID->SYM 2297 'research-terran-vehicle-and-ship-plating-1)
+(hash-set! SC2-ABILITY-ID->SYM 2298 'research-terran-vehicle-and-ship-plating-2)
+(hash-set! SC2-ABILITY-ID->SYM 2299 'research-terran-vehicle-and-ship-plating-3)
+(hash-set! SC2-ABILITY-ID->SYM 3700 'research-terran-vehicle-and-ship-plating-1)
 
 ;; L35-P0-1: Precomputed O(1) `ability-id -> canonical structure symbol` table for all `build-*`
 ;; abilities so hot per-worker/per-candidate loops NEVER allocate `(symbol->string ...)` per step!
@@ -1995,11 +1996,18 @@
         (hash-ref SC2-ABILITY-SYM->ID norm #f))))
 
 (define (research-symbol->ability-id upg-sym)
-  (with-symbol-cache RESEARCH-ABILITY-CACHE upg-sym
-    (define norm (normalize-sc2-name->symbol upg-sym))
-    (define prefixed (string->symbol (format "research-~a" norm)))
-    (or (hash-ref SC2-ABILITY-SYM->ID prefixed #f)
-        (hash-ref SC2-ABILITY-SYM->ID norm #f))))
+  (define norm (normalize-sc2-name->symbol upg-sym))
+  (define live-id
+    (or (sc2-upgrade-research-ability-id norm)
+        (let ([s (symbol->string norm)])
+          (and (> (string-length s) 9) ; physics: strip "research-" prefix length 9
+               (string=? (substring s 0 9) "research-") ; physics: prefix slice 0..9
+               (sc2-upgrade-research-ability-id (string->symbol (substring s 9))))))) ; physics: suffix after prefix 9
+  (or live-id
+      (with-symbol-cache RESEARCH-ABILITY-CACHE upg-sym
+        (define prefixed (string->symbol (format "research-~a" norm)))
+        (or (hash-ref SC2-ABILITY-SYM->ID prefixed #f)
+            (hash-ref SC2-ABILITY-SYM->ID norm #f)))))
 
 (define (morph-symbol->ability-id target-sym)
   (with-symbol-cache MORPH-ABILITY-CACHE target-sym
@@ -3888,9 +3896,9 @@
         (define raw-uab (sc2-upgrade-data-entry-ability-id e))
         (define uab
           (case raw-uab
-            [(864) (if (or (hash-ref live-avail-ab-ht 2297 #f) (not (hash-ref live-avail-ab-ht 864 #f))) 2297 864)] ; sc2-constant: LotV Armory Plating L1
-            [(865) (if (or (hash-ref live-avail-ab-ht 2298 #f) (not (hash-ref live-avail-ab-ht 865 #f))) 2298 865)] ; sc2-constant: LotV Armory Plating L2
-            [(866) (if (or (hash-ref live-avail-ab-ht 2299 #f) (not (hash-ref live-avail-ab-ht 866 #f))) 2299 866)] ; sc2-constant: LotV Armory Plating L3
+            [(864 2297) (if (or (hash-ref live-avail-ab-ht 864 #f) (not (hash-ref live-avail-ab-ht 2297 #f))) 864 2297)] ; sc2-constant: prefer live SC2 4.10.0 Armory Plating L1 (864), fallback 2297
+            [(865 2298) (if (or (hash-ref live-avail-ab-ht 865 #f) (not (hash-ref live-avail-ab-ht 2298 #f))) 865 2298)] ; sc2-constant: prefer live SC2 4.10.0 Armory Plating L2 (865), fallback 2298
+            [(866 2299) (if (or (hash-ref live-avail-ab-ht 866 #f) (not (hash-ref live-avail-ab-ht 2299 #f))) 866 2299)] ; sc2-constant: prefer live SC2 4.10.0 Armory Plating L3 (866), fallback 2299
             [else raw-uab]))
         (for ([usym (in-list upg-syms)])
           (register-sc2-live-upgrade-data! usym umin ugas urt uab))))
@@ -7218,6 +7226,7 @@
   (hash 'frame clean-loop
         'race actual-race
         'opponent-requested-race opponent-requested-race
+        'map-name (if (sc2-game-info? game-info) (sc2-game-info-map-name game-info) "")
         'map-grids map-grids
         'map-width map-width
         'map-height map-height

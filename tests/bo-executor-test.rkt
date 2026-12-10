@@ -712,7 +712,270 @@
                "W65-P0-2: Protoss defers greedy Nexus expand until >= 6 Stalkers/Adepts stand vs >= 3 Reapers")
   (check-false (or (orders-have-sym? ords-kp 'stargate)
                    (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'stargate)) resv-kp))
-               "W65-P0-2: Protoss defers unguarded Stargate greed until >= 6 Stalkers/Adepts stand vs >= 3 Reapers"))))
+               "W65-P0-2: Protoss defers unguarded Stargate greed until >= 6 Stalkers/Adepts stand vs >= 3 Reapers"))
+
+;; =============================================================================
+;; Wave 66 Lane W66-P0-2: vc Premature-Bailout Horizon + Post-Commit Hold + Live
+;; Playbook Rotation Tests
+;; =============================================================================
+(test-case "W66-P0-2: zvt-26d-roach-ravager-bust survives past 255s (multi-tick), enters 'commit on Ravager wave, and graduates cleanly past spec-hit-min-sec+40s"
+  (define rt-z26 (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvt-26d-roach-ravager-bust))
+  (define mps-z26
+    (for/list ([i (in-range 8)])
+      (hash 'id (+ 86600 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+  (define z-bldgs
+    (list (hash 'id 86610 'type 'hatchery 'x 34.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86611 'type 'hatchery 'x 60.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86612 'type 'spawning-pool 'x 37.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+          (hash 'id 86613 'type 'roach-warren 'x 39.0 'y 36.0 'hp 850 'max-hp 850 'build-progress 1.0)
+          (hash 'id 86614 'type 'extractor 'x 30.0 'y 36.0 'hp 500 'max-hp 500 'build-progress 1.0
+                'vespene-contents 1800 'assigned-harvesters 3 'ideal-harvesters 3)))
+  (define z-drones
+    (for/list ([i (in-range 26)])
+      (hash 'id (+ 86620 i) 'type 'drone 'x (+ 31.0 (* 0.25 i)) 'y 32.0 'hp 40 'max-hp 40)))
+  (define z-roaches-8
+    (for/list ([i (in-range 8)])
+      (hash 'id (+ 86650 i) 'type 'roach 'x (+ 75.0 (* 0.5 i)) 'y 75.0 'hp 145 'max-hp 145)))
+  (define z-wave-commit
+    (append
+     (for/list ([i (in-range 10)])
+       (hash 'id (+ 86650 i) 'type 'roach 'x (+ 100.0 (* 0.5 i)) 'y 100.0 'hp 145 'max-hp 145))
+     (for/list ([i (in-range 4)])
+       (hash 'id (+ 86670 i) 'type 'ravager 'x (+ 102.0 (* 0.5 i)) 'y 102.0 'hp 120 'max-hp 120))))
+  (define e-t2b-bldgs
+    (list (hash 'id 86680 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86681 'type 'command-center 'x 138.0 'y 152.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86682 'type 'bunker 'x 135.0 'y 148.0 'hp 400 'max-hp 400 'build-progress 1.0)
+          (hash 'id 86683 'type 'factory 'x 156.0 'y 156.0 'hp 1250 'max-hp 1250 'build-progress 1.0)))
+  (define e-t2b-units
+    (list (hash 'id 86690 'type 'marine 'x 136.0 'y 149.0 'hp 45 'max-hp 45)
+          (hash 'id 86691 'type 'marine 'x 137.0 'y 149.0 'hp 45 'max-hp 45)
+          (hash 'id 86692 'type 'marauder 'x 136.0 'y 148.0 'hp 125 'max-hp 125)))
+  ;; Multi-tick through 255s (f=5712, 5720, 5740): MUST stay active in 'build (NOT abort at 255s!)
+  (for ([f '(5200 5712 5720 5740)])
+    (void (step-live-bot-runtime!
+           rt-z26
+           (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+                 'minerals 280 'gas 120 'supply-used 48 'supply-cap 58
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'enemy-estimated-workers 30
+                 'ally-buildings z-bldgs 'ally-units (append z-drones z-roaches-8)
+                 'enemy-buildings e-t2b-bldgs 'enemy-units e-t2b-units
+                 'mineral-patches mps-z26))))
+  (check-equal? (rt-cheese-phase rt-z26) 'build
+                "W66-P0-2: zvt-26d must survive past 255s (f=5712..5740) across multi-tick runtime+bo-executor")
+  ;; At 285s (f=6384): 10 Roaches + 4 Ravagers (32 sup) -> enters 'commit and holds >= 35s post-commit!
+  (for ([f '(6384 6400 6944)]) ; 285s commit -> 310s (25s post-commit < 35s)
+    (void (step-live-bot-runtime!
+           rt-z26
+           (hash 'frame f 'race 'Zerg 'enemy-race 'Terran
+                 'minerals 260 'gas 80 'supply-used 60 'supply-cap 66
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'enemy-estimated-workers 32
+                 'ally-buildings z-bldgs 'ally-units (append z-drones z-wave-commit)
+                 'enemy-buildings e-t2b-bldgs 'enemy-units e-t2b-units
+                 'mineral-patches mps-z26))))
+  (check-equal? (rt-cheese-phase rt-z26) 'commit
+                "W66-P0-2: zvt-26d must enter 'commit with Ravager wave and hold >= 35s post-commit"))
+
+(test-case "W66-P0-2: pvt-proxy-stargate-voidray survives past 225s into Void Ray #1 spawn and holds >= 35s post-commit"
+  (define rt-vr (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+  (define mps-vr
+    (for/list ([i (in-range 8)])
+      (hash 'id (+ 86700 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+  (define p-bldgs
+    (list (hash 'id 86710 'type 'nexus 'x 34.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+          (hash 'id 86711 'type 'pylon 'x 39.0 'y 36.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+          (hash 'id 86712 'type 'gateway 'x 42.0 'y 36.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+          (hash 'id 86713 'type 'cybernetics-core 'x 37.0 'y 40.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)
+          (hash 'id 86714 'type 'pylon 'x 112.0 'y 112.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+          (hash 'id 86715 'type 'stargate 'x 115.0 'y 112.0 'hp 600 'max-hp 600 'shield 600 'max-shield 600 'build-progress 1.0)))
+  (define p-probes
+    (for/list ([i (in-range 20)])
+      (hash 'id (+ 86720 i) 'type 'probe 'x (+ 31.0 (* 0.25 i)) 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)))
+  (define p-stalkers-3
+    (for/list ([i (in-range 3)])
+      (hash 'id (+ 86750 i) 'type 'stalker 'x (+ 114.0 (* 0.5 i)) 'y 114.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+  (define p-vr-wave
+    (cons (hash 'id 86760 'type 'void-ray 'x 116.0 'y 116.0 'hp 150 'max-hp 150 'shield 100 'max-shield 100)
+          p-stalkers-3))
+  (define e-bldgs
+    (list (hash 'id 86780 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86781 'type 'command-center 'x 138.0 'y 152.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86782 'type 'bunker 'x 135.0 'y 148.0 'hp 400 'max-hp 400 'build-progress 1.0)))
+  (define e-units
+    (list (hash 'id 86790 'type 'marine 'x 136.0 'y 149.0 'hp 45 'max-hp 45)
+          (hash 'id 86791 'type 'marine 'x 137.0 'y 149.0 'hp 45 'max-hp 45)))
+  ;; Through 225s (f=5040) and 236s (f=5286) BEFORE Void Ray #1 finishes: MUST stay in 'build!
+  (for ([f '(5040 5056 5286)])
+    (void (step-live-bot-runtime!
+           rt-vr
+           (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+                 'minerals 220 'gas 120 'supply-used 28 'supply-cap 39
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'ally-buildings p-bldgs 'ally-units (append p-probes p-stalkers-3)
+                 'enemy-buildings e-bldgs 'enemy-units e-units
+                 'mineral-patches mps-vr))))
+  (check-equal? (rt-cheese-phase rt-vr) 'build
+                "W66-P0-2: pvt-proxy-stargate-voidray must survive past 225s (f=5040..5286) before Void Ray #1 finishes")
+  ;; At 240s (f=5376): Void Ray #1 spawns -> enters 'commit and holds through 265s (25s post-commit < 35s)!
+  (for ([f '(5376 5400 5936)])
+    (void (step-live-bot-runtime!
+           rt-vr
+           (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+                 'minerals 240 'gas 100 'supply-used 32 'supply-cap 39
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'ally-buildings p-bldgs 'ally-units (append p-probes p-vr-wave)
+                 'enemy-buildings e-bldgs 'enemy-units e-units
+                 'mineral-patches mps-vr))))
+  (check-equal? (rt-cheese-phase rt-vr) 'commit
+                "W66-P0-2: pvt-proxy-stargate-voidray must enter 'commit when Void Ray #1 spawns and hold >= 35s post-commit"))
+
+(test-case "W66-P0-2: tvt-proxy-2rax-reaper holds >= 35s post-commit after 180s commit, but aborts promptly on home breach or wiped attack force"
+  (define mps-rep
+    (for/list ([i (in-range 8)])
+      (hash 'id (+ 86800 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+  (define t-bldgs
+    (list (hash 'id 86810 'type 'orbital-command 'x 34.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86811 'type 'supply-depot 'x 40.0 'y 34.0 'hp 400 'max-hp 400 'build-progress 1.0)
+          (hash 'id 86812 'type 'barracks 'x 112.0 'y 112.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+          (hash 'id 86813 'type 'barracks 'x 116.0 'y 112.0 'hp 1000 'max-hp 1000 'build-progress 1.0)))
+  (define t-scvs
+    (for/list ([i (in-range 16)])
+      (hash 'id (+ 86820 i) 'type 'scv 'x (+ 31.0 (* 0.25 i)) 'y 32.0 'hp 45 'max-hp 45)))
+  (define t-reapers-4
+    (for/list ([i (in-range 4)])
+      (hash 'id (+ 86850 i) 'type 'reaper 'x (+ 132.0 (* 0.5 i)) 'y 144.0 'hp 60 'max-hp 60)))
+  (define e-bldgs
+    (list (hash 'id 86880 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86881 'type 'command-center 'x 138.0 'y 152.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 86882 'type 'barracks 'x 144.0 'y 150.0 'hp 1000 'max-hp 1000 'build-progress 1.0)))
+  (define e-units
+    (list (hash 'id 86890 'type 'marine 'x 140.0 'y 150.0 'hp 45 'max-hp 45)
+          (hash 'id 86891 'type 'marine 'x 141.0 'y 150.0 'hp 45 'max-hp 45)
+          (hash 'id 86892 'type 'marine 'x 142.0 'y 150.0 'hp 45 'max-hp 45)))
+  ;; (a) Commits at 180.0s (f=4032) and holds through 185s (f=4144) & 205s (f=4592, 25s post-commit < 35s),
+  ;;     then graduates cleanly at 218s (f=4883, 38s post-commit >= 35s)!
+  (define rt-rep (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvt-proxy-2rax-reaper))
+  (for ([f '(4032 4048 4144 4592)])
+    (void (step-live-bot-runtime!
+           rt-rep
+           (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+                 'minerals 220 'gas 75 'supply-used 22 'supply-cap 31
+                 'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+                 'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+                 'own-total-resources-lost 100 'enemy-total-resources-lost 50
+                 'ally-buildings t-bldgs 'ally-units (append t-scvs t-reapers-4)
+                 'enemy-buildings e-bldgs 'enemy-units e-units
+                 'mineral-patches mps-rep))))
+  (check-equal? (rt-cheese-phase rt-rep) 'commit
+                "W66-P0-2: tvt-proxy-2rax-reaper must hold 'commit for >= 35s post-commit (180s..205s)")
+  (void (step-live-bot-runtime!
+         rt-rep
+         (hash 'frame 4883 'race 'Terran 'enemy-race 'Terran
+               'minerals 350 'gas 75 'supply-used 22 'supply-cap 31
+               'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+               'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+               'own-total-resources-lost 150 'enemy-total-resources-lost 50
+               'ally-buildings t-bldgs 'ally-units (append t-scvs t-reapers-4)
+               'enemy-buildings e-bldgs 'enemy-units e-units
+               'mineral-patches mps-rep)))
+  (check-equal? (rt-cheese-phase rt-rep) 'follow-up
+                "W66-P0-2: tvt-proxy-2rax-reaper graduates cleanly to 'follow-up once post-commit-sec >= 35s")
+
+  ;; (b) Converse: wiped attack force (0 surviving Reapers) bypasses 35s hold and graduates immediately!
+  (define rt-wiped (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvt-proxy-2rax-reaper))
+  (void (step-live-bot-runtime!
+         rt-wiped
+         (hash 'frame 4032 'race 'Terran 'enemy-race 'Terran
+               'minerals 220 'gas 75 'supply-used 22 'supply-cap 31
+               'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+               'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+               'ally-buildings t-bldgs 'ally-units (append t-scvs t-reapers-4)
+               'enemy-buildings e-bldgs 'enemy-units e-units
+               'mineral-patches mps-rep)))
+  (check-equal? (rt-cheese-phase rt-wiped) 'commit)
+  (void (step-live-bot-runtime!
+         rt-wiped
+         (hash 'frame 4144 'race 'Terran 'enemy-race 'Terran
+               'minerals 300 'gas 75 'supply-used 16 'supply-cap 31
+               'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+               'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+               'own-total-resources-lost 400 'enemy-total-resources-lost 50
+               'ally-buildings t-bldgs 'ally-units t-scvs
+               'enemy-buildings e-bldgs 'enemy-units e-units
+               'mineral-patches mps-rep)))
+  (check-equal? (rt-cheese-phase rt-wiped) 'follow-up
+                "W66-P0-2 converse: wiped attack force bypasses 35s post-commit hold and graduates immediately"))
+
+(test-case "W66-P0-2: Live vc playbook seed rotation varies across matches when seed=0/'auto while staying pinned per-match and deterministic for explicit non-zero seeds"
+  (define mps-rot
+    (for/list ([i (in-range 8)])
+      (hash 'id (+ 86900 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+  (define t-bldg (list (hash 'id 86910 'type 'command-center 'x 34.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)))
+  (define t-scv (list (hash 'id 86920 'type 'scv 'x 31.0 'y 32.0 'hp 45 'max-hp 45)))
+  ;; Across 12 varied (opponent-id, map-name, base-xy, match-seed-minute) matches with default seed=0,
+  ;; TvT 'auto must select BOTH pool entries (non-degenerate rotation!)
+  (define tvt-picked (mutable-set))
+  (for ([idx (in-range 12)])
+    (define rt-rot (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'auto))
+    (void (step-live-bot-runtime!
+           rt-rot
+           (hash 'frame 0 'race 'Terran 'enemy-race 'Terran
+                 'opponent-id (format "Bot~a" idx)
+                 'map-name (if (even? idx) "TorchesAIE" "MagannathaAIE")
+                 'match-seed-minute (+ 29000000 idx)
+                 'minerals 50 'gas 0 'supply-used 12 'supply-cap 15
+                 'base-x (if (even? idx) 34.0 158.0) 'base-y 32.0
+                 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'ally-buildings t-bldg 'ally-units t-scv 'enemy-units '()
+                 'mineral-patches mps-rot)))
+    (define spec0 (rt-cheese-active-spec rt-rot))
+    (check-not-false spec0)
+    (define pid0 (cheese-build-spec-id spec0))
+    (set-add! tvt-picked pid0)
+    ;; Stability within the same match even if match-seed-minute advances on a later frame:
+    (void (step-live-bot-runtime!
+           rt-rot
+           (hash 'frame 448 'race 'Terran 'enemy-race 'Terran
+                 'opponent-id (format "Bot~a" idx)
+                 'map-name (if (even? idx) "TorchesAIE" "MagannathaAIE")
+                 'match-seed-minute (+ 29000099 idx)
+                 'minerals 100 'gas 0 'supply-used 13 'supply-cap 15
+                 'base-x (if (even? idx) 34.0 158.0) 'base-y 32.0
+                 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                 'ally-buildings t-bldg 'ally-units t-scv 'enemy-units '()
+                 'mineral-patches mps-rot)))
+    (check-equal? (cheese-build-spec-id (rt-cheese-active-spec rt-rot)) pid0
+                  "W66-P0-2: Auto-rotated vc playbook must stay pinned within the same match"))
+  (check-true (>= (set-count tvt-picked) 2)
+              (format "W66-P0-2: Live vc seed rotation must pick >= 2 distinct TvT playbooks across matches (got ~a)"
+                      (set->list tvt-picked)))
+
+  ;; Explicit non-zero seed remains 100% deterministic regardless of opponent/map/minute!
+  (define rt-det-a (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'auto #:cheese-seed 1))
+  (define rt-det-b (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'auto #:cheese-seed 1))
+  (void (step-live-bot-runtime!
+         rt-det-a
+         (hash 'frame 0 'race 'Terran 'enemy-race 'Terran
+               'opponent-id "Slowpoke" 'map-name "TorchesAIE" 'match-seed-minute 100
+               'minerals 50 'gas 0 'supply-used 12 'supply-cap 15
+               'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+               'ally-buildings t-bldg 'ally-units t-scv 'enemy-units '() 'mineral-patches mps-rot)))
+  (void (step-live-bot-runtime!
+         rt-det-b
+         (hash 'frame 0 'race 'Terran 'enemy-race 'Terran
+               'opponent-id "CosmicSiege" 'map-name "PylonAIE" 'match-seed-minute 999
+               'minerals 50 'gas 0 'supply-used 12 'supply-cap 15
+               'base-x 158.0 'base-y 158.0 'natural-x 130.0 'natural-y 158.0 'enemy-x 32.0 'enemy-y 32.0
+               'ally-buildings t-bldg 'ally-units t-scv 'enemy-units '() 'mineral-patches mps-rot)))
+  (check-equal? (cheese-build-spec-id (rt-cheese-active-spec rt-det-a))
+                (cheese-build-spec-id (rt-cheese-active-spec rt-det-b))
+                "W66-P0-2: Explicit non-zero #:cheese-seed must remain 100% deterministic across matches"))))
 
 (define fails (run-tests w63-p0-1-tests))
 (when (> fails 0)

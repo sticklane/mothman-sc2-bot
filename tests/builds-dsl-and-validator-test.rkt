@@ -1390,6 +1390,148 @@
                 "w56-z4: ZvZ keeps early Baneling Nest safety before Roach Warren")))
 
 ;; =============================================================================
+;; 11. Wave 66 Lane 3 (`W66-P1-3`): vc Cheese Timing Calibration & Promotion
+;; =============================================================================
+(let ()
+  ;; 11a. zvt-26d-roach-ravager-bust faster pre-2nd-Tank hit-trigger (245s / 22 sup)
+  ;;      while preserving 3:50 3rd Hatchery, >= 7 Overlord steps, and <= 240s release-at.
+  (define zvt26 (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust))
+  (define zvt26-cm (bo-playbook-cheese-meta zvt26))
+  (define zvt26-ht (bo-cheese-meta-hit-trigger zvt26-cm))
+  (define zvt26-ho (bo-playbook-handoff zvt26))
+  (define zvt26-steps (bo-playbook-steps zvt26))
+  (define zvt26-exp3 (findf (lambda (s) (and (eq? (bo-step-kind s) 'expand) (= (bo-step-target-count s) 3))) zvt26-steps))
+  (define zvt26-ovs (filter (lambda (s) (eq? (bo-step-target-sym s) 'overlord)) zvt26-steps))
+  (check-eq (hash-ref zvt26-ht 'min-sec #f) 245.0
+            "w66-l3-zvt1: zvt-26d-roach-ravager-bust hit-trigger min-sec lowered to 245.0s")
+  (check-eq (hash-ref zvt26-ht 'min-combat-supply #f) 22
+            "w66-l3-zvt2: zvt-26d-roach-ravager-bust hit-trigger min-combat-supply lowered to 22")
+  (check-eq (hash-ref zvt26-ht 'key-unit-req #f) 'ravager
+            "w66-l3-zvt3: zvt-26d-roach-ravager-bust preserves ravager key-unit-req")
+  (check-true (and zvt26-exp3 (<= (bo-trigger-threshold (bo-step-trigger zvt26-exp3)) 235.0)
+                   (>= (length zvt26-ovs) 7)
+                   (<= (bo-handoff-spec-worker-cap-release-sec zvt26-ho) 235.0)
+                   (= (bo-handoff-spec-max-bases zvt26-ho) 3))
+              "w66-l3-zvt4: zvt-26d-roach-ravager-bust preserves 3:50 3rd Hatchery, >= 7 Overlords, and 235s release-at")
+
+  ;; 11b. pvt-proxy-stargate-voidray faster proxy dispatch (42.0s), 340.0s fallback/release,
+  ;;      immediate Void Ray #1 commit (6 sup / 190s), and parallel 2nd Assimilator -> Stargate unblock.
+  (define pvtsg (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))
+  (define pvtsg-cm (bo-playbook-cheese-meta pvtsg))
+  (define pvtsg-ht (bo-cheese-meta-hit-trigger pvtsg-cm))
+  (define pvtsg-ho (bo-playbook-handoff pvtsg))
+  (define pvtsg-steps (bo-playbook-steps pvtsg))
+  (define (step-idx-of steps sym [cnt #f])
+    (define st (findf (lambda (s)
+                        (and (eq? (bo-step-target-sym s) sym)
+                             (or (not cnt) (= (bo-step-target-count s) cnt))))
+                      steps))
+    (and st (bo-step-index st)))
+  (check-eq (bo-cheese-meta-proxy-dispatch-sec pvtsg-cm) 42.0
+            "w66-l3-pvt1: pvt-proxy-stargate-voidray dispatches proxy Probe at 42.0s")
+  (check-eq (bo-cheese-meta-fallback-macro-sec pvtsg-cm) 340.0
+            "w66-l3-pvt2: pvt-proxy-stargate-voidray lowers fallback-macro-sec to 340.0s")
+  (check-eq (bo-handoff-spec-worker-cap-release-sec pvtsg-ho) 340.0
+            "w66-l3-pvt3: pvt-proxy-stargate-voidray lowers release-at to 340.0s")
+  (check-eq (hash-ref pvtsg-ht 'min-combat-supply #f) 6
+            "w66-l3-pvt4: pvt-proxy-stargate-voidray commits on Void Ray #1 + Stalker #1 (6 combat supply)")
+  (check-eq (hash-ref pvtsg-ht 'min-sec #f) 190.0
+            "w66-l3-pvt5: pvt-proxy-stargate-voidray preserves 190.0s hit-trigger min-sec")
+  (check-true (< (step-idx-of pvtsg-steps 'stargate) (step-idx-of pvtsg-steps 'stalker 1))
+              "w66-l3-pvt6: pvt-proxy-stargate-voidray orders proxy Stargate strictly ahead of Stalker #1")
+  ;; When CyberCore is ready even if Assimilator #2 was delayed, Stargate still enters frontier immediately!
+  (define w-sg-cyber-rdy
+    (bo-eval-world 'Protoss 'Terran (* 112 22) 260 155 20 31 20 1 1
+                   (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1 'cybernetics-core 1)
+                   (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1 'cybernetics-core 1)
+                   (hasheq 'probe 20) (hasheq 'probe 20) '() '() #t))
+  (define sg-rdy-syms (map bo-step-target-sym (bo-front-result-frontier-steps (evaluate-bo-step-front pvtsg w-sg-cyber-rdy CALM-SCOUTS))))
+  (check-true (and (not (not (memq 'stargate sg-rdy-syms)))
+                   (not (not (memq 'assimilator sg-rdy-syms))))
+              "w66-l3-pvt7: parallel Assimilator #2 never blocks proxy Stargate once CyberCore completes")
+
+  ;; 11c. Calibrated hit-triggers, release-at, and fallback-sec across remaining vc playbooks
+  ;;      and universal alignment with Lane 2's spec-hit-min-sec + 40s bailout horizon.
+  (define zvp19-cm (bo-playbook-cheese-meta (lookup-playbook-by-id 'zvp-19d-speedling-roach-ravager)))
+  (define zvp19-ho (bo-playbook-handoff (lookup-playbook-by-id 'zvp-19d-speedling-roach-ravager)))
+  (check-eq (hash-ref (bo-cheese-meta-hit-trigger zvp19-cm) 'min-sec #f) 205.0
+            "w66-l3-cal1: zvp-19d-speedling-roach-ravager hit-trigger min-sec calibrated to 205.0s")
+  (check-eq (hash-ref (bo-cheese-meta-hit-trigger zvp19-cm) 'min-combat-supply #f) 18
+            "w66-l3-cal2: zvp-19d-speedling-roach-ravager hit-trigger min-combat-supply calibrated to 18")
+  (check-eq (bo-handoff-spec-worker-cap-release-sec zvp19-ho) 245.0
+            "w66-l3-cal3: zvp-19d-speedling-roach-ravager release-at aligns with spec-hit-min-sec + 40s (245.0s)")
+
+  (define pvz32-cm (bo-playbook-cheese-meta (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism)))
+  (define pvz32-ho (bo-playbook-handoff (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism)))
+  (check-eq (hash-ref (bo-cheese-meta-hit-trigger pvz32-cm) 'min-sec #f) 285.0
+            "w66-l3-cal4: pvz-32p-8gate-chargelot-prism preserves 285.0s 2-base Charge+Prism hit-trigger")
+  (check-eq (bo-handoff-spec-worker-cap-release-sec pvz32-ho) 340.0
+            "w66-l3-cal5: pvz-32p-8gate-chargelot-prism releases 32-Probe cap at 340.0s")
+  (check-eq (bo-cheese-meta-fallback-macro-sec pvz32-cm) 360.0
+            "w66-l3-cal6: pvz-32p-8gate-chargelot-prism lowers fallback-macro-sec to 360.0s")
+
+  (define tvp-cm (bo-playbook-cheese-meta (lookup-playbook-by-id 'tvp-proxy-2rax-marauder)))
+  (check-eq (hash-ref (bo-cheese-meta-hit-trigger tvp-cm) 'min-sec #f) 180.0
+            "w66-l3-cal7: tvp-proxy-2rax-marauder hit-trigger min-sec calibrated to 180.0s")
+  (check-eq (bo-cheese-meta-fallback-macro-sec tvp-cm) 330.0
+            "w66-l3-cal8: tvp-proxy-2rax-marauder fallback-macro-sec calibrated to 330.0s")
+
+  (define tvt-cm (bo-playbook-cheese-meta (lookup-playbook-by-id 'tvt-proxy-2rax-reaper)))
+  (check-eq (bo-cheese-meta-fallback-macro-sec tvt-cm) 300.0
+            "w66-l3-cal9: tvt-proxy-2rax-reaper fallback-macro-sec calibrated to 300.0s")
+
+  (for ([cpb (in-list CHEESE-PLAYBOOKS)])
+    (define cid (bo-playbook-id cpb))
+    (define cm (bo-playbook-cheese-meta cpb))
+    (define hsec (exact->inexact (hash-ref (bo-cheese-meta-hit-trigger cm) 'min-sec 0.0)))
+    (define fbsec (exact->inexact (bo-cheese-meta-fallback-macro-sec cm)))
+    (check-true (>= fbsec (+ hsec 40.0))
+                (format "w66-l3-align (~a): fallback-sec (~a) >= hit-min-sec + 40s (~a)" cid fbsec (+ hsec 40.0))))
+
+  ;; 11d. Promoted macro-resilient rotation pools in CHEESE-BY-MATCHUP & RANDOM-CHEESE-BY-MATCHUP
+  (for ([rand? (in-list '(#f #t))])
+    (define tag (if rand? "random" "fixed"))
+    ;; TvP: tvp-1base-2gas-cyclone strictly ahead of tvp-proxy-2rax-marauder
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Terran 'Protoss 'auto 0 #:started-as-random? rand?))
+              'tvp-1base-2gas-cyclone
+              (format "w66-l3-reg1 (~a): TvP seed 0 promotes tvp-1base-2gas-cyclone ahead of proxy Marauder" tag))
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Terran 'Protoss 'auto 1 #:started-as-random? rand?))
+              'tvp-proxy-2rax-marauder
+              (format "w66-l3-reg2 (~a): TvP seed 1 rotates to tvp-proxy-2rax-marauder" tag))
+    ;; TvT: tvt-1base-111-tank-bunker paired alongside tvt-proxy-2rax-reaper
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Terran 'Terran 'auto 0 #:started-as-random? rand?))
+              'tvt-1base-111-tank-bunker
+              (format "w66-l3-reg3 (~a): TvT seed 0 promotes tvt-1base-111-tank-bunker" tag))
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Terran 'Terran 'auto 1 #:started-as-random? rand?))
+              'tvt-proxy-2rax-reaper
+              (format "w66-l3-reg4 (~a): TvT seed 1 rotates to tvt-proxy-2rax-reaper" tag))
+    ;; TvZ: tvz-reaper-fe-hellion-banshee paired alongside tvz-proxy-2rax-bunker
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Terran 'Zerg 'auto 0 #:started-as-random? rand?))
+              'tvz-reaper-fe-hellion-banshee
+              (format "w66-l3-reg5 (~a): TvZ seed 0 promotes tvz-reaper-fe-hellion-banshee" tag))
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Terran 'Zerg 'auto 1 #:started-as-random? rand?))
+              'tvz-proxy-2rax-bunker
+              (format "w66-l3-reg6 (~a): TvZ seed 1 rotates to tvz-proxy-2rax-bunker" tag))
+    ;; ZvT: zvt-26d-roach-ravager-bust paired alongside zvt-42d-queen-ling-nydus
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Zerg 'Terran 'auto 0 #:started-as-random? rand?))
+              'zvt-26d-roach-ravager-bust
+              (format "w66-l3-reg7 (~a): ZvT seed 0 picks zvt-26d-roach-ravager-bust" tag))
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Zerg 'Terran 'auto 1 #:started-as-random? rand?))
+              'zvt-42d-queen-ling-nydus
+              (format "w66-l3-reg8 (~a): ZvT seed 1 rotates to zvt-42d-queen-ling-nydus" tag))
+    ;; PvT: pvt-proxy-stargate-voidray paired with 2-base macro-timing pvz-32p-8gate-chargelot-prism
+    ;;      (preserving #5184651 exclusion of gasless pvt-proxy-4gate-zealot-stalker)
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Protoss 'Terran 'auto 0 #:started-as-random? rand?))
+              'pvt-proxy-stargate-voidray
+              (format "w66-l3-reg9 (~a): PvT seed 0 picks pvt-proxy-stargate-voidray" tag))
+    (check-eq (cheese-build-spec-id (select-cheese-build-spec 'Protoss 'Terran 'auto 1 #:started-as-random? rand?))
+              'pvz-32p-8gate-chargelot-prism
+              (format "w66-l3-reg10 (~a): PvT seed 1 rotates to 2-base macro-timing pvz-32p-8gate-chargelot-prism" tag)))
+  (check-eq (hash-ref (cheese-followup-plan 'pvz-32p-8gate-chargelot-prism 'Terran) 'followup-build-id)
+            'PvT-19-NEXUS-BLINK-COLOSSUS
+            "w66-l3-reg11: PvT pvz-32p-8gate-chargelot-prism dynamically resolves followup to PvT-19-NEXUS-BLINK-COLOSSUS"))
+
+;; =============================================================================
 ;; Summary & Exit Gate
 ;; =============================================================================
 

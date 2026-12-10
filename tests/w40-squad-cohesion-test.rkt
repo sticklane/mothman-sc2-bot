@@ -3835,7 +3835,108 @@
                             owm-df65 int-df65))
     (define mv-df65 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-df65))
     (check-equal? (squad-view-state mv-df65) 'stage
-                  "W65-P0-1: Fragmented off-base army (<0.75 local frac, 16t trail) vs Tank/Cyclone within 28t holds 'stage to muster")))
+                  "W65-P0-1: Fragmented off-base army (<0.75 local frac, 16t trail) vs Tank/Cyclone within 28t holds 'stage to muster"))
+
+  (test-case "W66-P0-1: Off-base >=65% siege-approach regroup hold, 3.5s/78f timeout release, clean commit once grouped & bypass preservation"
+    ;; (1) Fragmented off-base main-army (50% < 65% within 10.0t) approaching confirmed Siege Tank + Cyclone
+    ;;     (even when front 20 sup > 1.35 * 5 sup!) MUST hold 'stage outside 15.0t siege weapon range!
+    (define reg-sr66 (make-squad-registry))
+    (define z-ths66 (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    ;; 10 Roaches (20 sup) at front @(108, 108) + 10 Roaches (20 sup) trailing 22.6t behind @(92, 92) -> 50% < 65% within 10.0t
+    (define z-front-66 (mk-many 'roach 10 108.0 108.0 1.2))
+    (define z-rear-66  (mk-many 'roach 10 92.0 92.0 1.2))
+    (for ([u (in-list (append z-front-66 z-rear-66))])
+      (hash-set! (squad-registry-tag-owner reg-sr66) (hash-ref u 'id) 'main-army))
+    (set-squad-record-state! (hash-ref (squad-registry-squads reg-sr66) 'main-army) 'commit)
+    (define e-siege-66
+      (list (mk-unit 'siege-tank-sieged 122.0 122.0) ; 3 sup, ~19.8t from front
+            (mk-unit 'cyclone 121.0 122.0)))         ; 2 sup -> 5.0 sup total (front 20 sup > 1.35 * 5!)
+    (define owm-sr66 (mk-owm-summary 12000 'Terran 12.0 800.0 (hasheq 'command-center 2) 2))
+    (define int-sr66 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                                         #:primary-objective-xy '(150.0 . 150.0)
+                                                         #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+    (define-values (svs-sr66-1 _nd1 _hb1)
+      (step-squad-registry! reg-sr66
+                            (build-frame-perception 12000 (append z-front-66 z-rear-66) z-ths66 e-siege-66 '()
+                                                    #:supply-used 100 #:supply-cap 140 #:race 'Zerg)
+                            owm-sr66 int-sr66))
+    (define mv-sr66-1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sr66-1))
+    (define tmeta-sr66-1 (hash-ref (squad-registry-tether-map reg-sr66) 0 (hasheq)))
+    (define sq-sr66 (hash-ref (squad-registry-squads reg-sr66) 'main-army))
+    (define anchor-dist-siege
+      (sqrt (+ (expt (- (squad-record-anchor-x sq-sr66) 122.0) 2)
+               (expt (- (squad-record-anchor-y sq-sr66) 122.0) 2))))
+    (check-true (hash-ref tmeta-sr66-1 'siege-approach-regroup-hold? #f)
+                "W66-P0-1: <65% within 10.0t off-base army vs confirmed Siege Tank/Cyclone activates siege-approach-regroup-hold?")
+    (check-equal? (squad-view-state mv-sr66-1) 'stage
+                  "W66-P0-1: Fragmented off-base army (<65% within 10.0t) drops from 'commit into 'stage outside siege fire")
+    (check-true (>= anchor-dist-siege 15.0)
+                (format "W66-P0-1: Siege-approach staging rally (~a t from Sieged Tank) stands strictly outside >=15.0t siege weapon range"
+                        anchor-dist-siege))
+
+    ;; (2) Once trailing Roaches group within 10.0t (>=65% mobile combat supply), main-army commits cleanly!
+    (define z-rear-grouped-66
+      (for/list ([u (in-list z-rear-66)] [i (in-naturals)])
+        (hash-set* u 'x (+ 105.0 (* 0.25 (modulo i 4))) 'y (+ 105.0 (* 0.25 (quotient i 4))))))
+    (define-values (svs-sr66-2 _nd2 _hb2)
+      (step-squad-registry! reg-sr66
+                            (build-frame-perception 12024 (append z-front-66 z-rear-grouped-66) z-ths66 e-siege-66 '()
+                                                    #:supply-used 100 #:supply-cap 140 #:race 'Zerg)
+                            owm-sr66 int-sr66))
+    (define mv-sr66-2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sr66-2))
+    (define tmeta-sr66-2 (hash-ref (squad-registry-tether-map reg-sr66) 0 (hasheq)))
+    (check-false (hash-ref tmeta-sr66-2 'siege-approach-regroup-hold? #f)
+                 "W66-P0-1: Grouped army (100% >= 65% within 10.0t) immediately clears siege-approach-regroup-hold?")
+    (check-equal? (squad-view-state mv-sr66-2) 'commit
+                  "W66-P0-1: Grouped army (>=65% within 10.0t) cleanly transitions from 'stage into 'commit")
+
+    ;; (3) 3.5s (78f) timeout releases hold cleanly so a stuck/slow straggler never freezes main-army permanently
+    (define reg-to66 (make-squad-registry))
+    (for ([u (in-list (append z-front-66 z-rear-66))])
+      (hash-set! (squad-registry-tag-owner reg-to66) (hash-ref u 'id) 'main-army))
+    (set-squad-record-state! (hash-ref (squad-registry-squads reg-to66) 'main-army) 'commit)
+    (step-squad-registry! reg-to66
+                          (build-frame-perception 12000 (append z-front-66 z-rear-66) z-ths66 e-siege-66 '()
+                                                  #:supply-used 100 #:supply-cap 140 #:race 'Zerg)
+                          owm-sr66 int-sr66)
+    (define-values (svs-to-mid _ndm _hbm)
+      (step-squad-registry! reg-to66
+                            (build-frame-perception 12040 (append z-front-66 z-rear-66) z-ths66 e-siege-66 '()
+                                                    #:supply-used 100 #:supply-cap 140 #:race 'Zerg)
+                            owm-sr66 int-sr66))
+    (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-to-mid)) 'stage
+                  "W66-P0-1: Still holds 'stage at +40f (<78f / 3.5s) while fragmented outside siege line")
+    (define-values (svs-to-rel _ndr _hbr)
+      (step-squad-registry! reg-to66
+                            (build-frame-perception 12080 (append z-front-66 z-rear-66) z-ths66 e-siege-66 '()
+                                                    #:supply-used 100 #:supply-cap 140 #:race 'Zerg)
+                            owm-sr66 int-sr66))
+    (define mv-to-rel (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-to-rel))
+    (define tmeta-to-rel (hash-ref (squad-registry-tether-map reg-to66) 0 (hasheq)))
+    (check-false (hash-ref tmeta-to-rel 'siege-approach-regroup-hold? #f)
+                 "W66-P0-1: 3.5s (78f) timeout cleanly releases siege-approach-regroup-hold?")
+    (check-equal? (squad-view-state mv-to-rel) 'commit
+                  "W66-P0-1: After 3.5s (78f) regroup hold timeout, main-army commits cleanly instead of stalling")
+
+    ;; (4) Bypass preservation: cheese-commit is 100% unblocked by siege-approach-regroup-hold?
+    (define reg-ch66 (make-squad-registry))
+    (for ([u (in-list (append z-front-66 z-rear-66))])
+      (hash-set! (squad-registry-tag-owner reg-ch66) (hash-ref u 'id) 'main-army))
+    (set-squad-record-state! (hash-ref (squad-registry-squads reg-ch66) 'main-army) 'commit)
+    (define int-ch66 (make-default-macro-tactical-intent #:posture 'cheese-commit #:harass-enabled? #f
+                                                         #:primary-objective-xy '(150.0 . 150.0)
+                                                         #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+    (define-values (svs-ch66 _ndc _hbc)
+      (step-squad-registry! reg-ch66
+                            (build-frame-perception 6000 (append z-front-66 z-rear-66) z-ths66 e-siege-66 '()
+                                                    #:supply-used 60 #:supply-cap 80 #:race 'Zerg)
+                            owm-sr66 int-ch66))
+    (define tmeta-ch66 (hash-ref (squad-registry-tether-map reg-ch66) 0 (hasheq)))
+    (check-false (hash-ref tmeta-ch66 'siege-approach-regroup-hold? #f)
+                 "W66-P0-1 bypass preservation: cheese-commit never activates siege-approach-regroup-hold?")
+    (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ch66)) 'commit
+                  "W66-P0-1 bypass preservation: cheese-commit stays in 'commit")))
 )
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

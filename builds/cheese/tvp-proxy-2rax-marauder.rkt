@@ -37,7 +37,7 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 19
-   #:release-at 390.0
+   #:release-at 330.0
    #:max-bases 1
    #:comp ([marauder 0.85] [marine 0.15])
    #:tech-chain (barracks-techlab factory engineering-bay)
@@ -50,7 +50,7 @@
    #:proxy-dispatch-sec 4.0
    #:proxy-workers 2
    #:proxy-buildings (barracks barracks barracks-techlab barracks-techlab)
-   #:hit-trigger (#:min-combat-supply 12 #:min-sec 195.0 #:unit marauder #:upgrade concussive-shells)
+   #:hit-trigger (#:min-combat-supply 8 #:min-sec 180.0 #:unit marauder #:upgrade concussive-shells)
    #:pull-workers 8
-   #:fallback-sec 390.0
+   #:fallback-sec 330.0
    #:followup TvP-REAPER-FE-3RAX-STIM))

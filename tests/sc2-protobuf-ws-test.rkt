@@ -65,7 +65,24 @@
                   make-proposal
                   make-proposal-cost
                   arbiter-resolve!
-                  arbiter-telemetry-summary))
+                  arbiter-telemetry-summary)
+         (only-in "../lib/perception/frame-perception.rkt"
+                  build-frame-perception)
+         (only-in "../lib/macro/macro-types.rkt"
+                  macro-order)
+         (only-in "../lib/fairplay/fairplay-types.rkt"
+                  make-pro-fairplay-profile
+                  fairplay-step-result-wire-unit-commands
+                  fairplay-unit-cmd-ability-id
+                  intent-cmd-ability-id)
+         (only-in "../lib/fairplay/human-attention-controller.rkt"
+                  make-human-attention-controller
+                  attention-controller-bind-control-group!
+                  macro-order->intent-cmds
+                  step-human-attention-controller!
+                  resolve-symbol-ability-id)
+         (only-in "../lib/bot-runtime.rkt"
+                  fairplay-step-result->bot-sexps))
 
 (define total-checks 0)
 (define failed-checks 0)
@@ -14947,43 +14964,106 @@
 ;; Wave 64 Lane W64-P0-2 (#5188635): LotV Armory Vehicle & Ship Plating IDs
 ;; (`2297/2298/2299` instead of deprecated WoL `864/865/866`) + Hi-Sec (650)
 ;; =============================================================================
+;; =============================================================================
+;; Wave 64 + Wave 66 Lane W66-P0-2: Armory Vehicle+Ship Plating Live Unblock
+;; (`864/865/866` SC2 4.10.0 primary + `2297/2298/2299` HotS fallback) & Full
+;; `human-attention-controller -> bot-runtime -> sc2-protobuf-ws` Round-Trip
+;; =============================================================================
 (let ()
-  ;; 1. Static SC2-ABILITY-SYM->ID & research-symbol->ability-id resolve all Terran Vehicle & Ship Plating aliases to 2297/2298/2299
-  (check-eqv "w64-p0-2-ws-plating-l1" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-1) 2297)
-  (check-eqv "w64-p0-2-ws-plating-l2" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-2) 2298)
-  (check-eqv "w64-p0-2-ws-plating-l3" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-3) 2299)
-  (check-eqv "w64-p0-2-ws-vehicle-plating-l1" (ability-symbol->sc2-id 'research-terran-vehicle-plating-1) 2297)
-  (check-eqv "w64-p0-2-ws-vehicle-plating-l2" (ability-symbol->sc2-id 'research-terran-vehicle-plating-2) 2298)
-  (check-eqv "w64-p0-2-ws-vehicle-plating-l3" (ability-symbol->sc2-id 'research-terran-vehicle-plating-3) 2299)
-  (check-eqv "w64-p0-2-ws-short-plating-l1" (ability-symbol->sc2-id 'research-vehicle-and-ship-plating-1) 2297)
-  (check-eqv "w64-p0-2-ws-res-helper-l1" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-1) 2297)
-  (check-eqv "w64-p0-2-ws-res-helper-l2" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-2) 2298)
-  (check-eqv "w64-p0-2-ws-res-helper-l3" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-3) 2299)
-  (check-eqv "w64-p0-2-ws-hi-sec" (ability-symbol->sc2-id 'research-hi-sec-auto-tracking) 650)
-  ;; Backward replay decode aliases for legacy 864/865/866 preserved
-  (check-eqv "w64-p0-2-decode-legacy-864" (sc2-id->ability-symbol 864) 'research-terran-vehicle-and-ship-plating-1)
-  (check-eqv "w64-p0-2-decode-legacy-865" (sc2-id->ability-symbol 865) 'research-terran-vehicle-and-ship-plating-2)
-  (check-eqv "w64-p0-2-decode-legacy-866" (sc2-id->ability-symbol 866) 'research-terran-vehicle-and-ship-plating-3)
+  ;; 1. Static SC2-ABILITY-SYM->ID & research-symbol->ability-id default to SC2 4.10.0 864/865/866
+  (check-eqv "w66-p0-2-ws-plating-l1" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-1) 864)
+  (check-eqv "w66-p0-2-ws-plating-l2" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-2) 865)
+  (check-eqv "w66-p0-2-ws-plating-l3" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-3) 866)
+  (check-eqv "w66-p0-2-ws-vehicle-plating-l1" (ability-symbol->sc2-id 'research-terran-vehicle-plating-1) 864)
+  (check-eqv "w66-p0-2-ws-vehicle-plating-l2" (ability-symbol->sc2-id 'research-terran-vehicle-plating-2) 865)
+  (check-eqv "w66-p0-2-ws-vehicle-plating-l3" (ability-symbol->sc2-id 'research-terran-vehicle-plating-3) 866)
+  (check-eqv "w66-p0-2-ws-short-plating-l1" (ability-symbol->sc2-id 'research-vehicle-and-ship-plating-1) 864)
+  (check-eqv "w66-p0-2-ws-res-helper-l1" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-1) 864)
+  (check-eqv "w66-p0-2-ws-res-helper-l2" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-2) 865)
+  (check-eqv "w66-p0-2-ws-res-helper-l3" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-3) 866)
+  (check-eqv "w66-p0-2-ws-hi-sec" (ability-symbol->sc2-id 'research-hi-sec-auto-tracking) 650)
+  ;; Both 864/865/866 AND 2297/2298/2299 (+ 3700) decode cleanly via sc2-id->ability-symbol
+  (check-eqv "w66-p0-2-decode-864" (sc2-id->ability-symbol 864) 'research-terran-vehicle-and-ship-plating-1)
+  (check-eqv "w66-p0-2-decode-865" (sc2-id->ability-symbol 865) 'research-terran-vehicle-and-ship-plating-2)
+  (check-eqv "w66-p0-2-decode-866" (sc2-id->ability-symbol 866) 'research-terran-vehicle-and-ship-plating-3)
+  (check-eqv "w66-p0-2-decode-2297" (sc2-id->ability-symbol 2297) 'research-terran-vehicle-and-ship-plating-1)
+  (check-eqv "w66-p0-2-decode-2298" (sc2-id->ability-symbol 2298) 'research-terran-vehicle-and-ship-plating-2)
+  (check-eqv "w66-p0-2-decode-2299" (sc2-id->ability-symbol 2299) 'research-terran-vehicle-and-ship-plating-3)
+  (check-eqv "w66-p0-2-decode-3700" (sc2-id->ability-symbol 3700) 'research-terran-vehicle-and-ship-plating-1)
 
-  ;; 2. Typed command parser & STRICT-NO-TARGET-IDS resolve plating 1/2/3 to 2297/2298/2299 and 650
-  (for ([pair (in-list '((terran-vehicle-and-ship-plating-1 . 2297)
-                         (terran-vehicle-and-ship-plating-2 . 2298)
-                         (terran-vehicle-and-ship-plating-3 . 2299)
-                         (terran-vehicle-plating-1 . 2297)
-                         (vehicle-and-ship-plating-2 . 2298)
+  ;; 2. Typed command parser & STRICT-NO-TARGET-IDS accept BOTH 864..866 AND 2297..2299 (+ 3700)
+  (for ([pair (in-list '((terran-vehicle-and-ship-plating-1 . 864)
+                         (terran-vehicle-and-ship-plating-2 . 865)
+                         (terran-vehicle-and-ship-plating-3 . 866)
+                         (terran-vehicle-plating-1 . 864)
+                         (vehicle-and-ship-plating-2 . 865)
                          (hi-sec-auto-tracking . 650)))])
     (define sym (car pair))
     (define want-id (cdr pair))
     (define parsed (parse-bot-action-sexp (list 'research sym)))
-    (check-true (format "w64-p0-2-typed-research-~a" sym)
+    (check-true (format "w66-p0-2-typed-research-~a" sym)
                 (and (BotResearch? parsed)
-                     (= (NoTargetAbility-id (BotResearch-ability parsed)) want-id)))
-    (define nt-wit (lookup-no-target-ability want-id))
-    (check-true (format "w64-p0-2-strict-notarget-~a" want-id)
-                (and (NoTargetAbility? nt-wit) (= (NoTargetAbility-id nt-wit) want-id))))
+                     (= (NoTargetAbility-id (BotResearch-ability parsed)) want-id))))
+  (for ([ab-id (in-list '(864 865 866 2297 2298 2299 3700 650))])
+    (define nt-wit (lookup-no-target-ability ab-id))
+    (check-true (format "w66-p0-2-strict-notarget-~a" ab-id)
+                (and (NoTargetAbility? nt-wit) (= (NoTargetAbility-id nt-wit) ab-id))))
 
-  ;; 3. Live SC2 ResponseData normalization remaps deprecated UpgradeData 864/865/866 -> 2297/2298/2299
-  (define mock-data
+  ;; Helper: run full round-trip human-attention-controller -> bot-runtime -> sc2-protobuf-ws
+  (define (run-armory-roundtrip upg-sym frame-n)
+    (define ctrl (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                  #:initial-cam-x 120.0 #:initial-cam-y 120.0))
+    (attention-controller-bind-control-group! ctrl 5 '(997101))
+    (define fp
+      (build-frame-perception
+       frame-n '()
+       (list (hash 'id 997101 'type 'armory 'x 36.0 'y 34.0 'hp 750 'max-hp 750 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (define ord (macro-order 'research upg-sym 1 'T2-macro 'armory #f 100 100 0))
+    (define icmds (macro-order->intent-cmds ord '(997101) #:target-xy '(36.0 . 34.0)))
+    (define step-res (step-human-attention-controller! ctrl fp frame-n icmds))
+    (define bot-sexps (fairplay-step-result->bot-sexps step-res))
+    (define armory-u (make-test-unit 997101 29 1 36.0 34.0 #:hp 750.0))
+    (define cc-arm (make-test-unit 997100 18 1 32.0 32.0 #:hp 1500.0))
+    (define wire-cmds
+      (translate-bot-actions->sc2-raw-commands
+       bot-sexps
+       (make-test-obs frame-n 300 300 (list cc-arm armory-u))))
+    (values icmds step-res bot-sexps wire-cmds))
+
+  ;; 3a. Live AI Arena SC2 4.10.0 mock: BOTH 864..866 and 2297..2299 available -> prefers 864/865/866 end-to-end!
+  (define mock-sc2-410
+    (sc2-data
+     (list (sc2-ability-data-entry 864 "ArmoryResearch_TerranVehicleAndShipPlatingLevel1" #t)
+           (sc2-ability-data-entry 865 "ArmoryResearch_TerranVehicleAndShipPlatingLevel2" #t)
+           (sc2-ability-data-entry 866 "ArmoryResearch_TerranVehicleAndShipPlatingLevel3" #t)
+           (sc2-ability-data-entry 2297 "ArmoryResearchSwarm_TerranVehicleAndShipPlatingLevel1" #t)
+           (sc2-ability-data-entry 2298 "ArmoryResearchSwarm_TerranVehicleAndShipPlatingLevel2" #t)
+           (sc2-ability-data-entry 2299 "ArmoryResearchSwarm_TerranVehicleAndShipPlatingLevel3" #t))
+     '()
+     (list (sc2-upgrade-data-entry 116 "TerranVehicleAndShipArmorsLevel1" 100 100 2560.0 864)
+           (sc2-upgrade-data-entry 117 "TerranVehicleAndShipArmorsLevel2" 175 175 3040.0 865)
+           (sc2-upgrade-data-entry 118 "TerranVehicleAndShipArmorsLevel3" 250 250 3520.0 866))
+     '() '()))
+  (register-sc2-response-data! mock-sc2-410)
+  (check-eqv "w66-p0-2-sc2-410-overlay-l1" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-1) 864)
+  (check-eqv "w66-p0-2-sc2-410-overlay-l2" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-2) 865)
+  (check-eqv "w66-p0-2-sc2-410-overlay-l3" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-3) 866)
+  (check-eqv "w66-p0-2-sc2-410-res-l1" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-1) 864)
+  (check-eqv "w66-p0-2-sc2-410-hac-l1" (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-1) 864)
+  (let-values ([(icmds1 step1 sexps1 wcmds1) (run-armory-roundtrip 'terran-vehicle-and-ship-plating-1 12000)])
+    (check-eqv "w66-p0-2-rt410-intent-864" (intent-cmd-ability-id (car icmds1)) 864)
+    (check-true "w66-p0-2-rt410-step-864"
+                (and (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 864))
+                            (fairplay-step-result-wire-unit-commands step1)) #t))
+    (check-true "w66-p0-2-rt410-sexp-preserved"
+                (and (member '(research terran-vehicle-and-ship-plating-1) sexps1) #t))
+    (check-true "w66-p0-2-rt410-wire-864"
+                (and (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 864)) wcmds1)
+                     (not (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 2297)) wcmds1)))))
+
+  ;; 3b. Live HotS-only fallback mock: 864..866 unavailable (#f), 2297..2299 available (#t) -> selects 2297/2298/2299 end-to-end!
+  (define mock-hots-fallback
     (sc2-data
      (list (sc2-ability-data-entry 2297 "ArmoryResearchSwarm_TerranVehicleAndShipPlatingLevel1" #t)
            (sc2-ability-data-entry 2298 "ArmoryResearchSwarm_TerranVehicleAndShipPlatingLevel2" #t)
@@ -14996,23 +15076,35 @@
            (sc2-upgrade-data-entry 117 "TerranVehicleAndShipArmorsLevel2" 175 175 3040.0 865)
            (sc2-upgrade-data-entry 118 "TerranVehicleAndShipArmorsLevel3" 250 250 3520.0 866))
      '() '()))
-  (register-sc2-response-data! mock-data)
-  (check-eqv "w64-p0-2-live-overlay-l1" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-1) 2297)
-  (check-eqv "w64-p0-2-live-overlay-l2" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-2) 2298)
-  (check-eqv "w64-p0-2-live-overlay-l3" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-3) 2299)
+  (register-sc2-response-data! mock-hots-fallback)
+  (check-eqv "w66-p0-2-hots-overlay-l1" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-1) 2297)
+  (check-eqv "w66-p0-2-hots-overlay-l2" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-2) 2298)
+  (check-eqv "w66-p0-2-hots-overlay-l3" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-3) 2299)
+  (check-eqv "w66-p0-2-hots-res-l1" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-1) 2297)
+  (check-eqv "w66-p0-2-hots-hac-l1" (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-1) 2297)
+  (let-values ([(icmds2 step2 sexps2 wcmds2) (run-armory-roundtrip 'terran-vehicle-and-ship-plating-1 12400)])
+    (check-eqv "w66-p0-2-rthots-intent-2297" (intent-cmd-ability-id (car icmds2)) 2297)
+    (check-true "w66-p0-2-rthots-step-2297"
+                (and (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 2297))
+                            (fairplay-step-result-wire-unit-commands step2)) #t))
+    (check-true "w66-p0-2-rthots-sexp-preserved"
+                (and (member '(research terran-vehicle-and-ship-plating-1) sexps2) #t))
+    (check-true "w66-p0-2-rthots-wire-2297"
+                (and (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 2297)) wcmds2)
+                     (not (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 864)) wcmds2)))))
   (l0:reset-sc2-live-game-data!)
   (l0:reset-sc2-live-availability-tables!)
 
-  ;; 4. Wire actuator emits ability_id 2297 (not 864) for Armory Vehicle & Ship Plating Level 1
+  ;; 4. Offline static fallback emits SC2 4.10.0 ability_id 864 cleanly
   (define armory-u (make-test-unit 997101 29 1 36.0 34.0 #:hp 750.0))
   (define cc-arm (make-test-unit 997100 18 1 32.0 32.0 #:hp 1500.0))
   (define arm-cmds
     (translate-bot-actions->sc2-raw-commands
      '((research terran-vehicle-and-ship-plating-1))
-     (make-test-obs 12000 300 300 (list cc-arm armory-u))))
-  (check-true "w64-p0-2-wire-armory-emits-2297"
-              (and (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 2297)) arm-cmds)
-                   (not (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 864)) arm-cmds)))))
+     (make-test-obs 12800 300 300 (list cc-arm armory-u))))
+  (check-true "w66-p0-2-wire-armory-offline-emits-864"
+              (and (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 864)) arm-cmds)
+                   (not (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 2297)) arm-cmds)))))
 
 (printf "-----------------------------------------------------------------\n")
 (printf "Pure-Racket SC2 Protobuf + WebSocket Checks: ~a/~a passed (~a failed)\n"

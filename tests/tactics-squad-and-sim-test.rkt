@@ -5134,6 +5134,101 @@
                                                    #:nav-meta (hasheq 'universal-stalemate-closeout? #t))
                "W65-P0-1: Universal stalemate closeout bypasses convoy pacing hold"))
 
+(test-case "W66-P0-1 (#5187637): Disjoint detector ownership (detectors-support vs recon-scout) & siege-approach regroup micro"
+  ;; (a) Exact #5187637 reproduction: Observer owned by 'recon-scout (tag 4374921217) + Observer owned by
+  ;;     'detectors-support (tag 166091) + burrowed Widow Mine + active Protoss main-army.
+  ;;     detectors-support MUST ONLY command its own Observer (166091), NEVER recon-scout's Observer (4374921217)!
+  (define reg-66a (make-squad-registry))
+  (define p-stks-66a (for/list ([i (in-range 6)]) (mk-unit (+ 166001 i) 'stalker 80.0 (+ 78.8 (* 0.4 i)))))
+  (define p-zeals-66a (for/list ([i (in-range 4)]) (mk-unit (+ 166021 i) 'zealot 81.2 (+ 79.0 (* 0.5 i)))))
+  (define obs-det-66a (hash-set (mk-unit 166091 'observer 77.5 80.0 #:z 10.0) 'flying? #t))
+  (define obs-recon-66a (hash-set (mk-unit 4374921217 'observer 78.0 81.2 #:z 10.0) 'flying? #t))
+  (define main-tags-66a (map (lambda (u) (hash-ref u 'id)) (append p-stks-66a p-zeals-66a)))
+  (for ([t (in-list main-tags-66a)]) (hash-set! (squad-registry-tag-owner reg-66a) t 'main-army))
+  (hash-set! (squad-registry-tag-owner reg-66a) 166091 'detectors-support)
+  (hash-set! (squad-registry-tag-owner reg-66a) 4374921217 'recon-scout)
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-66a) 'main-army) 'commit)
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-66a) 'detectors-support) 'stage)
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-66a) 'recon-scout) 'stage)
+  (define e-wm-66a (list (mk-unit 166099 'widow-mine-burrowed 89.0 80.0 #:burrowed? #t)))
+  (define fp-66a
+    (build-frame-perception 13552
+                            (append (list obs-det-66a obs-recon-66a) p-stks-66a p-zeals-66a)
+                            (list (mk-bldg 166000 'nexus 32.0 32.0))
+                            e-wm-66a '() #:race 'Protoss))
+  (define sv-main-66a (squad-view 'main-army 'commit main-tags-66a #f 80.5 79.8 20.0 #f))
+  (define sv-det-66a (squad-view 'detectors-support 'stage '(166091) 'main-army 77.5 80.0 1.0 #f))
+  (define sv-recon-66a (squad-view 'recon-scout 'stage '(4374921217) #f 78.0 81.2 1.0 #f))
+  (define bud-66a
+    (make-default-fairplay-tactical-budget #:frame 13552 #:cam-x 83.0 #:cam-y 80.0 #:camera-fixated? #t
+                                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 1))
+  (define bs-66a
+    (step-squad-micro! reg-66a (make-squad-ability-state) fp-66a
+                       (list sv-main-66a sv-det-66a sv-recon-66a) bud-66a (make-order-ledger)))
+  (check-true (assert-disjoint-squad-commands! reg-66a bs-66a)
+              "W66-P0-1 (#5187637): Zero disjoint-squad ownership violations when detectors-support + recon-scout Observers coexist")
+  (define det-bs-66a (filter (lambda (b) (eq? (tactical-command-batch-squad-id b) 'detectors-support)) bs-66a))
+  (check-true (pair? det-bs-66a)
+              "W66-P0-1 (#5187637): detectors-support still escorts its own Observer (166091) toward burrowed Widow Mine")
+  (check-true (for/and ([b (in-list det-bs-66a)])
+                (and (not (memv 4374921217 (tactical-command-batch-unit-tags b)))
+                     (for/and ([t (in-list (tactical-command-batch-unit-tags b))]) (= t 166091))))
+              "W66-P0-1 (#5187637): detectors-support ONLY commands its own Observer (166091), NEVER recon-scout tag 4374921217")
+
+  ;; (b) Zero detectors-support Observers + 1 recon-scout Observer inside viewport & 18t of main-army:
+  ;;     detectors-support MUST emit 0 commands and 0 exceptions!
+  (define reg-66b (make-squad-registry))
+  (for ([t (in-list main-tags-66a)]) (hash-set! (squad-registry-tag-owner reg-66b) t 'main-army))
+  (hash-set! (squad-registry-tag-owner reg-66b) 4374921217 'recon-scout)
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-66b) 'main-army) 'commit)
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-66b) 'recon-scout) 'stage)
+  (define fp-66b
+    (build-frame-perception 13560
+                            (cons obs-recon-66a (append p-stks-66a p-zeals-66a))
+                            (list (mk-bldg 166000 'nexus 32.0 32.0))
+                            e-wm-66a '() #:race 'Protoss))
+  (define bs-66b
+    (step-squad-micro! reg-66b (make-squad-ability-state) fp-66b
+                       (list sv-main-66a sv-recon-66a)
+                       (struct-copy fairplay-tactical-budget bud-66a [frame 13560])
+                       (make-order-ledger)))
+  (check-true (assert-disjoint-squad-commands! reg-66b bs-66b)
+              "W66-P0-1 (#5187637): Zero disjoint violations when detectors-support has 0 Observers and recon-scout has 1 Observer")
+  (check-equal? (filter (lambda (b) (eq? (tactical-command-batch-squad-id b) 'detectors-support)) bs-66b)
+                '()
+                "W66-P0-1 (#5187637): Zero commands emitted by detectors-support when only recon-scout owns an Observer")
+
+  ;; (c) On-screen siege-approach regroup hold micro: main-army holding 'stage with siege-approach-regroup-hold?
+  ;;     pulls back via batch-move to the safe staging rally instead of A-moving piecemeal into 11t Siege Tank fire!
+  (define reg-66c (make-squad-registry))
+  (define z-r66c (for/list ([i (in-range 6)]) (mk-unit (+ 166201 i) 'roach 108.0 (+ 106.5 (* 0.5 i)))))
+  (define z-tags-66c (map (lambda (u) (hash-ref u 'id)) z-r66c))
+  (for ([t (in-list z-tags-66c)]) (hash-set! (squad-registry-tag-owner reg-66c) t 'main-army))
+  (define sq-m66c (hash-ref (squad-registry-squads reg-66c) 'main-army))
+  (set-squad-record-state! sq-m66c 'stage)
+  (set-squad-record-anchor-x! sq-m66c 100.0)
+  (set-squad-record-anchor-y! sq-m66c 100.0)
+  (set-squad-record-verdict! sq-m66c (sim-verdict 200.0 -50.0 1.25 0.80 0.10 15.5 #f 'commit 166299))
+  (hash-set! (squad-registry-tether-map reg-66c) 0
+             (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 52.0 'nat-y 32.0
+                     'siege-approach-regroup-hold? #t))
+  (define e-tank-66c (list (mk-unit 166299 'siege-tank-sieged 116.0 115.0))) ; ~11.0t from roaches (inside 13t Tank range, >6.5t point-blank)
+  (define fp-66c
+    (build-frame-perception 12000 z-r66c (list (mk-bldg 166200 'hatchery 32.0 32.0)) e-tank-66c '() #:race 'Zerg))
+  (define sv-66c (squad-view 'main-army 'stage z-tags-66c #f 108.0 107.75 12.0 (squad-record-verdict sq-m66c)))
+  (define bud-66c
+    (make-default-fairplay-tactical-budget #:frame 12000 #:cam-x 106.0 #:cam-y 106.0 #:camera-fixated? #t
+                                           #:focused-squad-id 'main-army #:max-onscreen-batches 3 #:max-offscreen-batches 0))
+  (define bs-66c (step-squad-micro! reg-66c (make-squad-ability-state) fp-66c (list sv-66c) bud-66c (make-order-ledger)))
+  (check-true (assert-disjoint-squad-commands! reg-66c bs-66c))
+  (define r-mv-66c (findf (lambda (b) (memv 166201 (tactical-command-batch-unit-tags b))) bs-66c))
+  (check-not-false r-mv-66c "W66-P0-1: Siege-approach regroup hold emits regroup move batch for vanguard")
+  (check-equal? (tactical-command-batch-kind r-mv-66c) 'batch-move
+                "W66-P0-1: Siege-approach regroup hold moves via batch-move to staging rally instead of piecemeal A-move")
+  (check-true (<= (tactical-command-batch-target-x r-mv-66c) 103.0)
+              (format "W66-P0-1: Siege-approach regroup target-x (~a) pulls back toward staging rally x=100.0 outside Tank fire"
+                      (tactical-command-batch-target-x r-mv-66c))))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

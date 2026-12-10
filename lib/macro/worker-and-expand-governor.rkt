@@ -125,6 +125,7 @@
 (define WE-ACUTE-EARLY-PROXY-FRAME    4704)   ; pro-data: < 3:30 (4704f) acute early worker-rush/proxy survival window
 (define WE-TEMPO-ZERG-DEFRUSH-LARVA   0.62)   ; governor-param: >= 0.62 Larva Drone floor under unbreached non-crisis defend-rush
 (define WE-TEMPO-ZERG-MACRO-LARVA     0.72)   ; governor-param: >= 0.72 Larva Drone floor under unbreached 3:00..6:30 macro ramp
+(define WE-DEFEND-RUSH-ESCROW-RATIO   1.30)   ; physics: W66-P1-4 >= 1.30x enemy-to-ally army value/supply suppresses expand escrow under defend-rush
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -2054,6 +2055,21 @@
             0)
          (< workers (+ (* 2 SC2-IDEAL-WORKERS-PER-MINERAL-LINE) SC2-IDEAL-WORKERS-PER-GEYSER))
          (not bank-surge-due?)))
+  ;; W66-P1-4 (#5190069): Suppress command-center / nexus / hatchery expansion escrow during active
+  ;; defend-rush whenever believed/visible enemy army value or supply exceeds 1.30x our home army.
+  (define defend-rush-enemy-army-val-we
+    (max bel-enemy-val-raw home-val-34 enemy-combat-val-within-32t-of-bases))
+  (define defend-rush-enemy-army-sup-we
+    (max bel-enemy-sup imm-enemy-sup vis-near-sup home-sup-34))
+  (define defend-rush-exp-escrow-suppressed?
+    (and (eq? posture 'defend-rush)
+         (>= t-bases 1) ; physics: >= 1 living TownHall suppresses expansion escrow while outnumbered (0 THs must rebuild)
+         (or (and (> defend-rush-enemy-army-val-we 0.0)
+                  (>= defend-rush-enemy-army-val-we
+                      (* WE-DEFEND-RUSH-ESCROW-RATIO ally-val-est)))
+             (and (> defend-rush-enemy-army-sup-we 0.0)
+                  (>= defend-rush-enemy-army-sup-we
+                      (* WE-DEFEND-RUSH-ESCROW-RATIO ally-army-sup))))))
   (define expand-safe?
     (or mined-out-expand-safe?
         (and (not blind-air-cloak-3rd-hold?)
@@ -2063,14 +2079,15 @@
              (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
                  (and (eq? posture 'defend-rush)
                       (or high-bank-expand-override?
-                          unbreached-early-nat-due?
-                          vc-terran-post-bailout-nat-due?
-                          one-base-stabilized-nat-due?
-                          saturated-3rd-expand-override?
-                          unbreached-terran-3rd-cc-ok?
-                          unbreached-zerg-3rd-hatch-ok?
-                          (and late-expansion-parity-due? (not contested-inner-breach?))
-                          (and post-pressure-catchup? (not active-base-perim-rush-threat?)))))
+                          (and (not defend-rush-exp-escrow-suppressed?) ; physics: W66-P1-4 block expansion escrow when enemy >= 1.30x home army in defend-rush
+                               (or unbreached-early-nat-due?
+                                   vc-terran-post-bailout-nat-due?
+                                   one-base-stabilized-nat-due?
+                                   saturated-3rd-expand-override?
+                                   unbreached-terran-3rd-cc-ok?
+                                   unbreached-zerg-3rd-hatch-ok?
+                                   (and late-expansion-parity-due? (not contested-inner-breach?))
+                                   (and post-pressure-catchup? (not active-base-perim-rush-threat?)))))))
              (or (not cheese-followup?) root-tech-ready-for-expand?)
              (or (= t-bases 0)
                  (and (= t-bases 1) (not under-attack?)) ; pro-data: never lock peaceful 1-base macro out of natural
@@ -2878,6 +2895,7 @@
           (/ (max 0.0 (- (exact->inexact exp-cost) (exact->inexact avail-m)))
              (max 4.0 (resource-ledger-m-rate-sec ledger)))) ; physics: 4.0 M/s harvest floor
         (when (and (not zerg-idle-evo-lvl1-yield?) ; physics: let funded idle Evo Chamber start +1 Weapons on this tick before 300M 3rd Hatch escrow
+                   (not defend-rush-exp-escrow-suppressed?) ; physics: W66-P1-4 suppress CC/Nexus/Hatchery escrow during defend-rush when enemy >= 1.30x home army
                    (or (<= r-bases 1)
                        mined-out-emergency-expand?
                        patch-halving-due?
@@ -2888,6 +2906,27 @@
           (unless (ledger-reserve! ledger exp-req)
             (when vc-terran-post-bailout-nat-due?
               (ledger-reserve! ledger (struct-copy ledger-request exp-req [controller 'bo]))))))))
+
+  ;; W66-P1-4 (#5190069): Also evict any pre-existing Stage-2 BO expansion reservation (command-center/nexus/hatchery)
+  ;; when active defend-rush faces >= 1.30x enemy army so mineral escrow never starves emergency defenders.
+  (when defend-rush-exp-escrow-suppressed?
+    (define cur-exp-resvs (resource-ledger-reservations ledger))
+    (define kept-non-exp-resvs
+      (filter (lambda (rv)
+                (define rq (ledger-reservation-req rv))
+                (not (or (eq? (ledger-request-action-kind rq) 'expand)
+                         (memq (ledger-request-id rq) '(command-center nexus hatchery)))))
+              cur-exp-resvs))
+    (when (< (length kept-non-exp-resvs) (length cur-exp-resvs))
+      (define-values (_cm-dr _cg-dr rebuilt-dr)
+        (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-non-exp-resvs)])
+          (define rq (ledger-reservation-req rv))
+          (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
+          (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
+          (values ncm ncg
+                  (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
+      (set-resource-ledger-reservations! ledger (reverse rebuilt-dr))
+      (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))))
 
   (define pt-unbreached-tempo-ok?
     (and unbreached-tempo-window?

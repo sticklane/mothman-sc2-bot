@@ -53,5 +53,5 @@
    #:proxy-buildings (barracks barracks)
    #:hit-trigger (#:min-combat-supply 2 #:min-sec 115.0 #:unit reaper #:upgrade #f)
    #:pull-workers 0
-   #:fallback-sec 390.0
+   #:fallback-sec 300.0
    #:followup TvT-DOUBLE-GAS-111-RAVEN-TANK))

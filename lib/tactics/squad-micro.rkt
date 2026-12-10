@@ -3355,7 +3355,8 @@
        (and (eq? sid 'main-army)
             (eq? st 'stage)
             (hash? nav-meta)
-            (eq? (hash-ref nav-meta 'offbase-drip-feed-muster-hold? #f) #t)
+            (or (eq? (hash-ref nav-meta 'offbase-drip-feed-muster-hold? #f) #t)
+                (eq? (hash-ref nav-meta 'siege-approach-regroup-hold? #f) #t))
             (not (and fp (fp-enemy-near-th-26? fp)))
             (not (and fp
                       (ormap (lambda (t)
@@ -3366,7 +3367,7 @@
        (and fp
             (fp-active-enemy-combat-within? fp (squad-view-centroid-x sv) (squad-view-centroid-y sv) 9.0))) ; physics: <=9.0t point-blank self-defense
      (define-values (raw-tx raw-ty)
-       (if (and offbase-reinf-muster-guard?
+       (if (and (or offbase-reinf-muster-guard? offbase-main-drip-muster?)
                 (not offbase-muster-point-blank?)
                 fp
                 (fp-active-enemy-combat-within? fp raw-tx0 raw-ty0 14.0)) ; physics: <=14.0t enemy weapon range around forward muster
@@ -4459,6 +4460,8 @@
                               #:known-enemy-pts [known-enemy-pts '()]
                               #:nav-meta [nav-meta #f]
                               #:main-sv [main-sv #f]
+                              #:det-support-tags [det-support-tags '()]
+                              #:owner-lookup [owner-lookup #f]
                               #:early-wipe-disengage? [early-wipe-disengage-arg? #f]
                               #:skip-live-hazards? [skip-live-hazards? #f])
   (define frame (fairplay-tactical-budget-frame budget))
@@ -4466,6 +4469,29 @@
   (define st (squad-view-state sv))
   (define raw-scx (squad-view-centroid-x sv))
   (define raw-scy (squad-view-centroid-y sv))
+  ;; W66-P0-1 (#5187637): Pre-build strict O(1) disjoint ownership sets for `sid` and `'detectors-support`
+  ;; so emitting a command for a tag owned by `'recon-scout` or any other squad is structurally impossible!
+  (define sv-tag-set
+    (for/hasheqv ([t (in-list (squad-view-unit-tags sv))] #:when (exact-positive-integer? t))
+      (values t #t)))
+  (define det-support-tag-set
+    (for/hasheqv ([t (in-list det-support-tags)] #:when (exact-positive-integer? t))
+      (values t #t)))
+  (define (tag-owned-by-squad? tag target-sid)
+    (and (exact-positive-integer? tag)
+         (cond
+           [(eq? target-sid sid)
+            (and (hash-has-key? sv-tag-set tag)
+                 (or (not owner-lookup)
+                     (let ([ow (owner-lookup tag)])
+                       (or (not ow) (eq? ow sid)))))]
+           [(eq? target-sid 'detectors-support)
+            (and (hash-has-key? det-support-tag-set tag)
+                 (or (not owner-lookup)
+                     (let ([ow (owner-lookup tag)])
+                       (or (not ow) (eq? ow 'detectors-support)))))]
+           [else
+            (and owner-lookup (eq? (owner-lookup tag) target-sid))])))
 
   ;; Gather viewport-visible unacted squad units, protecting active channels & <= 24f approach-casts!
   (define vis-units
@@ -4558,15 +4584,28 @@
      (define cur-enemy-entries '())
 
      (define (try-emit! b)
-       (define btags (tactical-command-batch-unit-tags b))
+       (define b-sid (tactical-command-batch-squad-id b))
+       (define raw-btags (tactical-command-batch-unit-tags b))
+       (define btags
+         (filter (lambda (t)
+                   (and (tag-owned-by-squad? t b-sid)
+                        (not (hash-has-key? acted-tags t))
+                        (not (hash-has-key? local-acted t))))
+                 raw-btags))
+       (define eff-b
+         (if (= (length btags) (length raw-btags))
+             b
+             (and (pair? btags)
+                  (struct-copy tactical-command-batch b [unit-tags btags]))))
        (when (and (> rem 0)
+                  eff-b
                   (pair? btags)
-                  (not (straggler-batch-suppressed? fp sid (tactical-command-batch-kind b) btags total-combat-cnt
+                  (not (straggler-batch-suppressed? fp b-sid (tactical-command-batch-kind eff-b) btags total-combat-cnt
                                                     #:dist-to-main dist-to-main))
-                  (not (batch-redundant-in-ledger? oledger fp b frame)))
+                  (not (batch-redundant-in-ledger? oledger fp eff-b frame)))
          (for ([t (in-list btags)])
            (hash-set! local-acted t #t))
-         (set! batches-rev (cons b batches-rev))
+         (set! batches-rev (cons eff-b batches-rev))
          (set! rem (- rem 1))))
 
      ;; Inner 20x14 safe viewport box prevents same-tick local camera pans from clipping edge clicks
@@ -5474,13 +5513,15 @@
            (define extra-det
              (if (and burrowed-mine-or-lurker-known?
                       (memq sid '(main-army home-defense))
-                      (frame-perception? fp))
+                      (frame-perception? fp)
+                      (not (zero? (hash-count det-support-tag-set))))
                  (for/fold ([acc '()]) ([de (in-list (frame-perception-ally-detectors fp))])
                    (define du (if (fp-entry? de) (fp-entry-unit de) de))
                    (define dtag (and (hash? du) (uh-tag du)))
                    (define dsym (and (hash? du) (uh-sym du)))
                    (if (and (exact-positive-integer? dtag)
                             (memq dsym MOBILE-DETECTOR-COVER-SYMS)
+                            (tag-owned-by-squad? dtag 'detectors-support)
                             (not (hash-has-key? seen-dt dtag))
                             (not (hash-has-key? acted-tags dtag))
                             (not (hash-has-key? local-acted dtag))
@@ -6320,13 +6361,16 @@
        (when (and (> rem 0) (or (pair? escort-detector-units) (pair? extra-support-det-units)))
          (define (emit-det-escort-move! target-sid det-us otx oty)
            (when (and (> rem 0) (pair? det-us))
-             (define dtags (map uh-tag det-us))
-             (if (eq? target-sid sid)
-                 (try-emit-point! 'batch-move 'move dtags otx oty)
-                 (when (point-in-budget-viewport? budget otx oty)
-                   (try-emit!
-                    (tactical-command-batch target-sid 'viewport-box #t
-                                            'batch-move 'move dtags 0 otx oty #f))))))
+             (define owned-dtags
+               (filter (lambda (t) (tag-owned-by-squad? t target-sid))
+                       (map uh-tag det-us)))
+             (when (pair? owned-dtags)
+               (if (eq? target-sid sid)
+                   (try-emit-point! 'batch-move 'move owned-dtags otx oty)
+                   (when (point-in-budget-viewport? budget otx oty)
+                     (try-emit!
+                      (tactical-command-batch target-sid 'viewport-box #t
+                                              'batch-move 'move owned-dtags 0 otx oty #f)))))))
          (define-values (ocx ocy)
            (if (null? pool-no-det)
                (values scx scy)
@@ -7229,8 +7273,14 @@
                         (>= (* 2 hcnt) (length rem-units))
                         (cons (fl/ hsx (exact->inexact hcnt))
                               (fl/ hsy (exact->inexact hcnt)))))))
+          (define siege-regroup-hold-s?
+            (and (eq? sid 'main-army)
+                 (hash? nav-meta)
+                 (or (eq? (hash-ref nav-meta 'siege-approach-regroup-hold? #f) #t)
+                     (eq? (hash-ref nav-meta 'offbase-drip-feed-muster-hold? #f) #t))))
           (define stage-safe-move?
-            (or (and (null? enemy-entries)
+            (or siege-regroup-hold-s?
+                (and (null? enemy-entries)
                      (fl<= (dist2d ax ay SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y) 44.0)) ; physics: safe home-pocket rally uses MOVE; midmap march uses A-move
                 (and v (eq? (sim-verdict-recommended-action v) 'standoff))
                 (and v (fl< (sim-verdict-trade-ratio v) 1.08)))) ; governor-param: outgunned <1.08x standoff repositions via MOVE, never suicide A-move
@@ -7249,19 +7299,23 @@
                  (fl< (sim-verdict-trade-ratio v) 0.72))) ; governor-param: <0.72x outnumbered home-defense muster holds formation
           (define close-weapon-contact-s?
             (and near-enemy-e
-                 (if hd-muster-hold-s?
-                     (fl<= vanguard-ed (flmax 5.5 (fl+ max-ally-rng-s 1.0))) ; physics: muster hold only fights point-blank breaches
-                     (or (fl<= vanguard-ed (flmax 8.5 (fl+ max-ally-rng-s 1.5))) ; physics: within ally weapon range + 1.5t (or <=8.5t)
-                         (and (not (for/or ([ee (in-list enemy-entries)])
-                                     (memq (fp-entry-sym ee) '(tempest carrier brood-lord battlecruiser mothership))))
-                              (fl<= vanguard-ed 12.0)) ; physics: <=12.0t inside ground Siege Tank / Bio fire zone
-                         (for/or ([ee (in-list enemy-entries)]
-                                  #:when (and (not (fp-entry-bldg? ee))
-                                              (not (fp-entry-air? ee))
-                                              (not (memq (fp-entry-sym ee)
-                                                         '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
-                                                           widow-mine widow-mine-burrowed scv probe drone drone-burrowed)))))
-                           (fl<= (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)) 12.0)))))) ; physics: <=12.0t ground combat contact
+                 (cond
+                   [hd-muster-hold-s?
+                    (fl<= vanguard-ed (flmax 5.5 (fl+ max-ally-rng-s 1.0)))] ; physics: muster hold only fights point-blank breaches
+                   [siege-regroup-hold-s?
+                    (fl<= vanguard-ed 6.5)] ; physics: siege-approach regroup only fights <=6.5t point-blank contact, pulling out of 9..14t siege fire to group
+                   [else
+                    (or (fl<= vanguard-ed (flmax 8.5 (fl+ max-ally-rng-s 1.5))) ; physics: within ally weapon range + 1.5t (or <=8.5t)
+                        (and (not (for/or ([ee (in-list enemy-entries)])
+                                    (memq (fp-entry-sym ee) '(tempest carrier brood-lord battlecruiser mothership))))
+                             (fl<= vanguard-ed 12.0)) ; physics: <=12.0t inside ground Siege Tank / Bio fire zone
+                        (for/or ([ee (in-list enemy-entries)]
+                                 #:when (and (not (fp-entry-bldg? ee))
+                                             (not (fp-entry-air? ee))
+                                             (not (memq (fp-entry-sym ee)
+                                                        '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
+                                                          widow-mine widow-mine-burrowed scv probe drone drone-burrowed)))))
+                          (fl<= (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)) 12.0)))]))) ; physics: <=12.0t ground combat contact
           (define pad-ax
             (if (and v near-enemy-e)
                 (let* ([edx (fl- ax (fp-entry-x near-enemy-e))]
@@ -7366,7 +7420,8 @@
              (for ([u (in-list rem-units)])
                (define rng (unit-max-range u))
                (define-values (ux uy) (uh-xy u scx scy))
-               (if (and (not (suppress-caster-forward-attack? u rem-units enemy-entries ally-upgrades))
+               (if (and (not siege-regroup-hold-s?)
+                        (not (suppress-caster-forward-attack? u rem-units enemy-entries ally-upgrades))
                         (for/or ([ee (in-list enemy-entries)] #:when (not (fp-entry-bldg? ee)))
                           (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))
                                 (fl+ rng 2.0)))) ; physics: weapon range + 2.0t active fire envelope
@@ -7469,7 +7524,8 @@
                                    (map uh-tag reposition-units)
                                    (vector-ref convoy-pace-s 0)
                                    (vector-ref convoy-pace-s 1))]
-                 [(and (>= (length reposition-units) 6) ; pro-data: >=6 core units triggers pre-contact 2-wing staging concave
+                 [(and (not siege-regroup-hold-s?)
+                       (>= (length reposition-units) 6) ; pro-data: >=6 core units triggers pre-contact 2-wing staging concave
                        (< (length reposition-units) 12)
                        (>= rem 2)
                        (point-in-budget-viewport? budget ax ay)
@@ -7502,7 +7558,8 @@
                       (when (fl>= (dist2d (fl/ wsx wn) (fl/ wsy wn) wx wy)
                                   CONCAVE-WING-LAG-MIN-TILES)
                         (try-emit-point! stage-kind stage-ab (map uh-tag w-units) wx wy))))]
-                 [(< (length reposition-units) 12) ; pro-data: >=12 units required so each of 3 concave wings has >=4 units
+                 [(or siege-regroup-hold-s?
+                      (< (length reposition-units) 12)) ; pro-data: >=12 units required so each of 3 concave wings has >=4 units
                   (try-emit-point! stage-kind stage-ab (map uh-tag reposition-units) ax ay)]
                  [(not (point-in-budget-viewport? budget ax ay))
                   ;; Standoff anchor lies off-screen -> issue 1 cohesive march batch instead of 3 off-screen wings
@@ -7895,6 +7952,8 @@
                                     #:known-enemy-pts known-e-pts
                                     #:nav-meta nav-meta
                                     #:main-sv main-sv
+                                    #:det-support-tags det-tags
+                                    #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid))
                                     #:skip-live-hazards? #t
                                     #:early-wipe-disengage?
                                     (and (squad-registry? reg)
@@ -7932,6 +7991,8 @@
                               #:known-enemy-pts known-e-pts
                               #:nav-meta nav-meta
                               #:main-sv main-sv
+                              #:det-support-tags det-tags
+                              #:owner-lookup (lambda (uid) (squad-registry-owner-of reg uid))
                               #:early-wipe-disengage?
                               (and (squad-registry? reg)
                                    (let ([vht (squad-registry-visited-sweep-pads reg)])

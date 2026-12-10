@@ -224,9 +224,9 @@
      (terran-vehicle-weapons-1 . 855) (vehicle-weapons-1 . 855)
      (terran-vehicle-weapons-2 . 856) (vehicle-weapons-2 . 856)
      (terran-vehicle-weapons-3 . 857) (vehicle-weapons-3 . 857)
-     (terran-vehicle-plating-1 . 2297) (terran-vehicle-and-ship-plating-1 . 2297) (vehicle-and-ship-plating-1 . 2297)
-     (terran-vehicle-plating-2 . 2298) (terran-vehicle-and-ship-plating-2 . 2298) (vehicle-and-ship-plating-2 . 2298)
-     (terran-vehicle-plating-3 . 2299) (terran-vehicle-and-ship-plating-3 . 2299) (vehicle-and-ship-plating-3 . 2299)
+     (terran-vehicle-plating-1 . 864) (terran-vehicle-and-ship-plating-1 . 864) (vehicle-and-ship-plating-1 . 864)
+     (terran-vehicle-plating-2 . 865) (terran-vehicle-and-ship-plating-2 . 865) (vehicle-and-ship-plating-2 . 865)
+     (terran-vehicle-plating-3 . 866) (terran-vehicle-and-ship-plating-3 . 866) (vehicle-and-ship-plating-3 . 866)
      (terran-ship-weapons-1 . 861) (ship-weapons-1 . 861)
      (terran-ship-weapons-2 . 862) (ship-weapons-2 . 862)
      (terran-ship-weapons-3 . 863) (ship-weapons-3 . 863)
@@ -256,6 +256,13 @@
      (protoss-air-armor-1 . 1565) (air-armor-1 . 1565)
      (protoss-air-armor-2 . 1566) (air-armor-2 . 1566)
      (protoss-air-armor-3 . 1567) (air-armor-3 . 1567))))
+
+(define (lookup-live-research-ability-id sym)
+  (or (sc2-upgrade-research-ability-id sym)
+      (let ([s (symbol->string sym)])
+        (and (> (string-length s) 9) ; physics: strip "research-" prefix alias
+             (string=? (substring s 0 9) "research-") ; physics: prefix slice 0..9
+             (sc2-upgrade-research-ability-id (string->symbol (substring s 9))))))) ; physics: suffix after prefix 9
 
 (define (lookup-static-research-ability-id sym)
   (or (hash-ref RESEARCH-ABILITY-BY-SYM sym #f)
@@ -337,14 +344,14 @@
     [(addon)
      (hash-ref ADDON-ABILITY-BY-SYM sym #f)]
     [(research)
-     (or (sc2-upgrade-research-ability-id sym)
+     (or (lookup-live-research-ability-id sym)
          (lookup-static-research-ability-id sym))]
     [else
      (or (hash-ref SPELL-OR-ABILITY-BY-SYM sym #f)
          (hash-ref MORPH-ABILITY-BY-SYM sym #f)
          (let ([sp-id (sc2-spell-ability-id sym 0)])
            (and (> sp-id 0) sp-id))
-         (sc2-upgrade-research-ability-id sym)
+         (lookup-live-research-ability-id sym)
          (lookup-static-research-ability-id sym)
          (hash-ref TRAIN-ABILITY-BY-SYM sym #f)
          (hash-ref BUILD-ABILITY-BY-SYM sym #f))]))
