@@ -748,6 +748,71 @@
               (format "w66-is5: Zerg defend-rush with >= 1.30x enemy army suppresses all hatchery escrow (post=~a, resv=~a)"
                       (worker-expand-plan-posture plan-z-dr) (resource-ledger-reservations l-z-dr))))
 
+;; -----------------------------------------------------------------------------
+;; 7. Wave 67 Lane W67-P0-2: PvT Bio Robotics-Bay Promotion & Midgame Bloat Exemption
+;;    (#5189377) + Marine-Dominant Anti-Tank Stargate Cap (#5187404)
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 7a. 3b Protoss with templar-archive + 10 HT/Archons + 5 Gateways (< 6, midgame window)
+  ;;     vs 30 Marines + 20 Marauders + 6 Medivacs promotes robotics-bay at T1-core and never prunes it!
+  (define owm-w67-is-bio
+    (mk-owm #:frame 11200 #:enemy-race 'Terran #:confirmed-bases 3
+            #:believed-army-sup 82 #:believed-army-val 5200
+            #:known-units (hasheq 'marine 30 'marauder 20 'medivac 6)
+            #:known-bldgs (hasheq 'orbital-command 3 'barracks 6 'starport 1)))
+  (define inp-w67-is-bio
+    (mk-input #:frame 11200 #:race 'Protoss #:enemy-race 'Terran
+              #:minerals 420 #:gas 260 #:supply-used 118 #:supply-cap 156
+              #:mineral-harvesters 40 #:gas-harvesters 14
+              #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'gateway 5 'warp-gate 5
+                                    'cybernetics-core 1 'twilight-council 1 'templar-archive 1
+                                    'robotics-facility 1 'forge 2 'assimilator 6)
+              #:units (hasheq 'probe 54 'zealot 8 'stalker 6 'high-templar 4 'archon 6)
+              #:open-slots (hasheq 'worker 54 'warp-gate 0 'robotics-facility 0)
+              #:owm owm-w67-is-bio))
+  (define l-w67-bio (make-resource-ledger inp-w67-is-bio))
+  (run-infra-scaler! l-w67-bio inp-w67-is-bio #f (mk-we-plan #:posture 'macro #:target-bases 3 #:ally-sup 60.0)
+                     (hasheq 'zealot 0.25 'archon 0.25 'high-templar 0.20 'colossus 0.20 'stalker 0.10))
+  (check-true (or (ledger-has-commit? l-w67-bio 'robotics-bay)
+                  (ledger-has-resv? l-w67-bio 'robotics-bay))
+              "w67-is1: 3b PvT with existing templar-archive + 10 HT/Archons promotes robotics-bay at T1-core unpruned (#5189377)")
+
+  ;; 7b. 5b Protoss vs 40 Marines + 15 Marauders + 10 Tanks keeps 1 Stargate (does not force 2nd Stargate);
+  ;;     negative control vs pure Mech (12 Tanks + 4 Thors + 0 Marines) STILL scales 2nd Stargate!
+  (define inp-w67-is-bt
+    (mk-input #:frame 18000 #:race 'Protoss #:enemy-race 'Terran
+              #:minerals 520 #:gas 320 #:supply-used 150 #:supply-cap 190
+              #:mineral-harvesters 48 #:gas-harvesters 18
+              #:ready-bldgs (hasheq 'nexus 5 'pylon 20 'gateway 10 'warp-gate 10
+                                    'cybernetics-core 1 'twilight-council 1 'templar-archive 1
+                                    'robotics-facility 2 'robotics-bay 1
+                                    'stargate 1 'fleet-beacon 1 'forge 2 'assimilator 8)
+              #:units (hasheq 'probe 66 'zealot 12 'immortal 3 'colossus 2 'high-templar 4 'tempest 2)
+              #:open-slots (hasheq 'worker 66 'warp-gate 0 'robotics-facility 0 'stargate 0)
+              #:owm (mk-owm #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 5
+                            #:believed-army-sup 112 #:believed-army-val 7800
+                            #:known-units (hasheq 'marine 40 'marauder 15 'siege-tank-sieged 8 'siege-tank 2 'medivac 6)
+                            #:known-bldgs (hasheq 'orbital-command 5 'barracks 8 'factory 3 'starport 2))))
+  (define l-w67-bt (make-resource-ledger inp-w67-is-bt))
+  (run-infra-scaler! l-w67-bt inp-w67-is-bt #f (mk-we-plan #:posture 'macro #:target-bases 5 #:ally-sup 84.0)
+                     (hasheq 'colossus 0.25 'disruptor 0.20 'high-templar 0.20 'zealot 0.25 'tempest 0.10))
+  (check-false (or (ledger-has-commit? l-w67-bt 'stargate)
+                   (ledger-has-resv? l-w67-bt 'stargate))
+               "w67-is2: 5b PvT vs 40 Marines + 10 Tanks with 1 Stargate does not force dual-Stargate Tempest scaling (#5187404)")
+
+  (define inp-w67-is-mech
+    (struct-copy macro-step-input inp-w67-is-bt
+                 [owm (mk-owm #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 5
+                              #:believed-army-sup 60 #:believed-army-val 5300
+                              #:known-units (hasheq 'siege-tank-sieged 10 'siege-tank 2 'thor 4)
+                              #:known-bldgs (hasheq 'orbital-command 5 'factory 5 'armory 2))]))
+  (define l-w67-mech (make-resource-ledger inp-w67-is-mech))
+  (run-infra-scaler! l-w67-mech inp-w67-is-mech #f (mk-we-plan #:posture 'macro #:target-bases 5 #:ally-sup 84.0)
+                     (hasheq 'tempest 0.28 'immortal 0.22 'disruptor 0.20 'zealot 0.20 'high-templar 0.10))
+  (check-true (or (ledger-has-commit? l-w67-mech 'stargate)
+                  (ledger-has-resv? l-w67-mech 'stargate))
+              "w67-is3: Negative control - 5b PvT vs pure Mech (12 Tanks + 4 Thors + 0 Marines) still scales 2nd Stargate"))
+
 (printf "infra-scaler-test: ~a/~a passed (~a failed)\n"
         *is-test-passed*
         (+ *is-test-passed* *is-test-failed*)

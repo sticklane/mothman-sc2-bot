@@ -771,7 +771,7 @@
                [c-hits (vector-ref prev-memo-rec 1)]
                [c-sig (vector-ref prev-memo-rec 2)]
                [c-vec (vector-ref prev-memo-rec 3)])
-           (and (<= 0 (- frame-eng c-frame) 12) ; governor-param: 4-step memoization window (0..12 elapsed frames across step_size 1..4)
+           (and (<= 0 (- frame-eng c-frame) 16) ; governor-param: 4-step memoization window (0..16 elapsed frames across step_size 1..8)
                 (< c-hits 3) ; governor-param: at most 3 cached reuses per fresh 4-step evaluation
                 (equal? comp-memo-sig c-sig)
                 (begin
@@ -948,7 +948,7 @@
             (worker-expand-plan-worker-target we-plan)
             (worker-expand-plan-target-bases we-plan)
             (flow-stoichiometry-report-target-gas-workers flow-report)
-            (~r (worker-expand-plan-army-safety-floor we-plan) #:precision '(= 1))
+            (real->decimal-string (worker-expand-plan-army-safety-floor we-plan) 1)
             (length orders)
             saving-sym
             (format-goal-activations-line goals)))

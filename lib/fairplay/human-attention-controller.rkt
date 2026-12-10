@@ -186,7 +186,7 @@
      (chitinous-plating . 265) (anabolic-synthesis . 263)
      (burrow . 1225)
      (pneumatized-carapace . 1223) (overlord-speed . 1223) (overlordspeed . 1223)
-     (neural-parasite . 1455)
+     (neural-parasite . 1455) (microbial-shroud . 1457) (amorphous-armorcloud . 1457)
      (zerg-melee-weapons-1 . 1186) (melee-attacks-1 . 1186)
      (zerg-melee-weapons-2 . 1187) (melee-attacks-2 . 1187)
      (zerg-melee-weapons-3 . 1188) (melee-attacks-3 . 1188)
@@ -203,14 +203,15 @@
      (zerg-flyer-armor-2 . 1316) (flyer-carapace-2 . 1316)
      (zerg-flyer-armor-3 . 1317) (flyer-carapace-3 . 1317)
      ;; Terran
-     (stimpack . 730) (combat-shield . 731) (combat-shields . 731)
-     (concussive-shells . 732)
+     (stimpack . 730) (combat-shield . 731) (combat-shields . 731) (shield-wall . 731)
+     (concussive-shells . 732) (punisher-grenades . 732)
      (infernal-preigniter . 761) (infernal-pre-igniter . 761)
      (drilling-claws . 764) (lock-on-range . 765) (smart-servos . 766)
      (cyclone-lock-on-damage . 769) (mag-field-accelerator . 769)
      (hurricane-thrusters . 770)
-     (hi-sec-auto-tracking . 650)
-     (banshee-cloak . 790) (cloaking-field . 790)
+     (hi-sec-auto-tracking . 650) (hisec-auto-tracking . 650)
+     (terran-building-armor . 651) (neosteel-armor . 651) (neosteel-frame . 655)
+     (banshee-cloak . 790) (cloaking-field . 790) (corvid-reactor . 793)
      (hyperflight-rotors . 799) (interference-matrix . 807)
      (advanced-ballistics . 1533)
      (caduceus-reactor . 1535) (medivac-caduceus-reactor . 1535)
@@ -235,7 +236,7 @@
      (hallucination . 1571)
      (charge . 1592) (blink . 1593) (blink-tech . 1593)
      (resonating-glaives . 1594) (adept-piercing-attack . 1594)
-     (psi-storm . 1126) (psistorm . 1126) (psi-storm-tech . 1126) (psistorm-tech . 1126)
+     (psi-storm . 1126) (psionic-storm . 1126) (psistorm . 1126) (psi-storm-tech . 1126) (psistorm-tech . 1126)
      (shadow-strike . 2720) (shadow-stride . 2720)
      (extended-thermal-lance . 1097)
      (gravitic-booster . 1093) (gravitic-boosters . 1093)
@@ -321,11 +322,14 @@
      (steady-targeting . 2714) (snipe . 2714) (yamato-cannon . 401) (yamato . 401)
      (interference-matrix . 3747) (anti-armor-missile . 3753) (lock-on . 2350)
      (widow-mine-attack . 2099) (widow-mine-retarget . 2099)
-     (chrono-boost . 3755) (chronoboost . 3755) (battery-overcharge . 4107)
+     (chrono-boost . 3755) (chronoboost . 3755) (chrono-boost-legacy . 261)
+     (battery-overcharge . 4107)
      (energy-recharge . 4126) (nexus-energy-recharge . 4126)
-     (shield-battery-recharge . 4113) (feedback . 140) (graviton-beam . 173)
-     (smart . 1) (move . 16) (attack . 23) (cancel-build . 314)
-     (stop . 3665) (hold-position . 3793)))) ; physics: SC2 core Smart/Move/Attack/CancelBuild/Stop/Hold ability IDs
+     (shield-battery-recharge . 4113) (shield-battery-restore . 4113)
+     (effect-restore . 3765) (shield-battery-restore-410 . 3765) (restore-shields . 1980)
+     (feedback . 140) (graviton-beam . 173) (charge . 1819)
+     (mothership-mass-recall-legacy . 2368)
+     (smart . 1) (hold-position-general . 3793)))) ; physics: SC2 core Smart/HoldPositionGeneral ability IDs
 
 (define (resolve-symbol-ability-id kind sym)
   (case kind
@@ -347,14 +351,20 @@
      (or (lookup-live-research-ability-id sym)
          (lookup-static-research-ability-id sym))]
     [else
-     (or (hash-ref SPELL-OR-ABILITY-BY-SYM sym #f)
-         (hash-ref MORPH-ABILITY-BY-SYM sym #f)
-         (let ([sp-id (sc2-spell-ability-id sym 0)])
-           (and (> sp-id 0) sp-id))
-         (lookup-live-research-ability-id sym)
-         (lookup-static-research-ability-id sym)
-         (hash-ref TRAIN-ABILITY-BY-SYM sym #f)
-         (hash-ref BUILD-ABILITY-BY-SYM sym #f))]))
+     (cond
+       [(and (memq sym '(shield-battery-recharge shield-battery-restore))
+             (not (sc2-ability-live-available? 4113))
+             (sc2-ability-live-available? 3765))
+        3765]
+       [else
+        (or (hash-ref SPELL-OR-ABILITY-BY-SYM sym #f)
+            (hash-ref MORPH-ABILITY-BY-SYM sym #f)
+            (let ([sp-id (sc2-spell-ability-id sym 0)])
+              (and (> sp-id 0) sp-id))
+            (lookup-live-research-ability-id sym)
+            (lookup-static-research-ability-id sym)
+            (hash-ref TRAIN-ABILITY-BY-SYM sym #f)
+            (hash-ref BUILD-ABILITY-BY-SYM sym #f))])]))
 
 ;; =============================================================================
 ;; 2. Immutable Ability Locality Classifier (Enforced Across P0..P4)
@@ -385,15 +395,15 @@
      1528 1530 1692 2095 2097 2108 2110 2114 2116 2328 2362 2364 2375 2376 2389 2391 2393 2560 2594 2596 3661 3662 3675 4109
      ;; Research abilities (Zerg, Terran, Protoss + generic 3692..3710)
      44 46 48 49 216 217 263 265
-     650 652 653 654 656 657 658
-     730 731 732 761 764 765 766 769 770 790 799 805 807 820
+     650 651 652 653 654 655 656 657 658
+     730 731 732 761 764 765 766 769 770 790 792 793 799 805 807 820
      855 856 857 861 862 863 864 865 866
      1062 1063 1064 1065 1066 1067 1068 1069 1070
      1093 1094 1097 1126
      1186 1187 1188 1189 1190 1191 1192 1193 1194
      1223 1225 1252 1253 1282 1283 1284
      1312 1313 1314 1315 1316 1317
-     1455 1456 1482 1532 1533 1535
+     1455 1456 1457 1482 1532 1533 1535
      1562 1563 1564 1565 1566 1567 1568 1571 1592 1593 1594
      2297 2298 2299 2720
      3692 3693 3694 3695 3696 3697 3698 3699 3700 3701 3702 3703 3704 3705 3706

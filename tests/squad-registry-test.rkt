@@ -529,7 +529,223 @@
      (define msv-ch (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ch))
      (check-not-false msv-ch "W64-P1-4 negative guard: cheese-commit promotes cleanly into main-army")
      (check-equal? (squad-view-state msv-ch) 'commit
-                   "W64-P1-4 negative guard: cheese-commit launches directly into 'commit"))))
+                   "W64-P1-4 negative guard: cheese-commit launches directly into 'commit"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 6. W67-P1-4: Symmetric Cross-Race Pooled main+staging Midgame Flank Prongs
+   ;; --------------------------------------------------------------------------
+   (test-case "W67-P1-4: Protoss (>=36 pooled sup Chargelots / Blink Stalkers) & Terran (>=40 pooled sup Hellions / Stim Marines) carve >=4-unit cg2 flank prongs when unbreached and hold on breach/fragmentation/retreat"
+     (define p-ths-2b (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                            (mk-bldg 'nexus 52.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define t-ths-2b (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0)
+                            (mk-bldg 'orbital-command 52.0 32.0 #:hp 1500.0)))
+     (define ez-bldgs (list (mk-bldg 'hive 155.0 155.0 #:hp 2500.0)
+                            (mk-bldg 'hatchery 130.0 152.0 #:hp 1500.0)
+                            (mk-bldg 'hatchery 152.0 105.0 #:hp 1500.0)))
+     (define ez-units (append (mk-many 'roach 10 130.0 146.0 2.0)
+                              (mk-many 'drone 12 152.0 103.0 1.5)))
+     (define owm-ez (make-opponent-world-model 'Zerg))
+     (set-opponent-world-model-last-summary! owm-ez (mk-owm-summary 9200 'Zerg 56.0 2100.0 (hasheq 'hatchery 3) 3))
+     (define intent-mp
+       (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                           #:primary-objective-xy '(155.0 . 155.0)
+                                           #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+
+     ;; (a) Protoss >=36 pooled sup with 4 Chargelots split 2+2 across main-army + reinforce-staging
+     (define reg-p1 (make-squad-registry))
+     (define p1-main (append (mk-many 'immortal 7 66.0 66.0 2.0)  ; 28 sup
+                             (mk-many 'zealot 2 65.0 65.0 1.5)))  ; 4 sup -> 32 sup in main
+     (define p1-reinf (mk-many 'zealot 2 60.0 60.0 1.5))          ; 4 sup in staging -> 36 pooled sup
+     (for ([u (in-list p1-main)])
+       (hash-set! (squad-registry-tag-owner reg-p1) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-p1) (hash-ref u 'id) 9200))
+     (for ([u (in-list p1-reinf)])
+       (hash-set! (squad-registry-tag-owner reg-p1) (hash-ref u 'id) 'reinforce-staging)
+       (hash-set! (squad-registry-tag-assigned-frame reg-p1) (hash-ref u 'id) 9200))
+     (define-values (svs-p1 _ndp1 _hbp1)
+       (step-squad-registry! reg-p1
+                             (build-frame-perception 9200 (append (mk-many 'probe 44 34.0 34.0 2.0) p1-main p1-reinf)
+                                                     p-ths-2b ez-units ez-bldgs
+                                                     #:supply-used 80 #:supply-cap 110 #:race 'Protoss)
+                             owm-ez intent-mp #:ally-upgrades '(charge)))
+     (define hp-p1 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-p1))
+     (define mp-p1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-p1))
+     (check-not-false hp-p1 "W67-P1-4: Protoss >=36 pooled sup with 4 Chargelots split across main+staging carves harass-prong-a")
+     (check-true (>= (length (squad-view-unit-tags hp-p1)) 4)
+                 "W67-P1-4: Protoss Chargelot prong obeys FP8 >=4 unit floor")
+     (check-true (and (>= (squad-view-supply hp-p1) 8.0) (<= (squad-view-supply hp-p1) 12.0))
+                 "W67-P1-4: Protoss Chargelot prong carries bounded 8..12 supply")
+     (check-true (and mp-p1 (>= (squad-view-supply mp-p1) (* 0.72 36.0)))
+                 "W67-P1-4: Protoss retains >=72% core army supply after flank peel")
+     (check-true (>= (hash-ref (squad-registry-dispatch-counts reg-p1) 'cg2-runby-dispatches 0) 1)
+                 "W67-P1-4: Protoss Chargelot flank increments 'cg2-runby-dispatches")
+
+     ;; (b) Protoss >=36 pooled sup with 4 Blink Stalkers split 2+2 across main-army + reinforce-staging
+     (define reg-p2 (make-squad-registry))
+     (define p2-main (append (mk-many 'immortal 7 66.0 66.0 2.0)  ; 28 sup
+                             (mk-many 'stalker 2 65.0 65.0 1.5))) ; 4 sup
+     (define p2-reinf (mk-many 'stalker 2 60.0 60.0 1.5))         ; 4 sup -> 36 pooled sup
+     (for ([u (in-list p2-main)])
+       (hash-set! (squad-registry-tag-owner reg-p2) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-p2) (hash-ref u 'id) 9200))
+     (for ([u (in-list p2-reinf)])
+       (hash-set! (squad-registry-tag-owner reg-p2) (hash-ref u 'id) 'reinforce-staging)
+       (hash-set! (squad-registry-tag-assigned-frame reg-p2) (hash-ref u 'id) 9200))
+     (define-values (svs-p2 _ndp2 _hbp2)
+       (step-squad-registry! reg-p2
+                             (build-frame-perception 9200 (append (mk-many 'probe 44 34.0 34.0 2.0) p2-main p2-reinf)
+                                                     p-ths-2b ez-units ez-bldgs
+                                                     #:supply-used 80 #:supply-cap 110 #:race 'Protoss)
+                             owm-ez intent-mp #:ally-upgrades '(blink)))
+     (define hp-p2 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-p2))
+     (check-not-false hp-p2 "W67-P1-4: Protoss >=36 pooled sup with 4 Blink Stalkers split across main+staging carves harass-prong-a")
+     (check-true (>= (length (squad-view-unit-tags hp-p2)) 4)
+                 "W67-P1-4: Protoss Blink Stalker prong obeys FP8 >=4 unit floor")
+     (check-true (>= (hash-ref (squad-registry-dispatch-counts reg-p2) 'cg2-runby-dispatches 0) 1)
+                 "W67-P1-4: Protoss Blink Stalker flank increments 'cg2-runby-dispatches")
+
+     ;; (b2) Negative control: Stalkers WITHOUT Blink do NOT carve pooled flank prong
+     (define reg-p2-noblink (make-squad-registry))
+     (for ([u (in-list p2-main)])
+       (hash-set! (squad-registry-tag-owner reg-p2-noblink) (hash-ref u 'id) 'main-army))
+     (for ([u (in-list p2-reinf)])
+       (hash-set! (squad-registry-tag-owner reg-p2-noblink) (hash-ref u 'id) 'reinforce-staging))
+     (define-values (svs-p2-nb _ndp2nb _hbp2nb)
+       (step-squad-registry! reg-p2-noblink
+                             (build-frame-perception 9200 (append (mk-many 'probe 44 34.0 34.0 2.0) p2-main p2-reinf)
+                                                     p-ths-2b ez-units ez-bldgs
+                                                     #:supply-used 80 #:supply-cap 110 #:race 'Protoss)
+                             owm-ez intent-mp #:ally-upgrades '()))
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-p2-nb)
+                  "W67-P1-4 negative guard: Unupgraded Stalkers without Blink stay in core army")
+
+     ;; (c) Terran >=40 pooled sup with 6 Hellions split 3+3 across main-army + reinforce-staging
+     (define reg-t1 (make-squad-registry))
+     (define t1-main (append (mk-many 'siege-tank 6 66.0 66.0 2.0) ; 18 sup
+                             (mk-many 'marine 12 65.0 65.0 1.8)    ; 12 sup
+                             (mk-many 'hellion 3 64.0 64.0 1.5)))  ; 6 sup -> 36 sup
+     (define t1-reinf (mk-many 'hellion 3 59.0 59.0 1.5))          ; 6 sup -> 42 pooled sup
+     (for ([u (in-list t1-main)])
+       (hash-set! (squad-registry-tag-owner reg-t1) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-t1) (hash-ref u 'id) 9200))
+     (for ([u (in-list t1-reinf)])
+       (hash-set! (squad-registry-tag-owner reg-t1) (hash-ref u 'id) 'reinforce-staging)
+       (hash-set! (squad-registry-tag-assigned-frame reg-t1) (hash-ref u 'id) 9200))
+     (define-values (svs-t1 _ndt1 _hbt1)
+       (step-squad-registry! reg-t1
+                             (build-frame-perception 9200 (append (mk-many 'scv 44 34.0 34.0 2.0) t1-main t1-reinf)
+                                                     t-ths-2b ez-units ez-bldgs
+                                                     #:supply-used 86 #:supply-cap 120 #:race 'Terran)
+                             owm-ez intent-mp #:ally-upgrades '()))
+     (define hp-t1 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-t1))
+     (define mp-t1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-t1))
+     (check-not-false hp-t1 "W67-P1-4: Terran >=40 pooled sup with 6 Hellions split across main+staging carves harass-prong-a")
+     (check-true (>= (length (squad-view-unit-tags hp-t1)) 4)
+                 "W67-P1-4: Terran Hellion prong obeys FP8 >=4 unit floor")
+     (check-true (and mp-t1 (>= (squad-view-supply mp-t1) (* 0.75 42.0)))
+                 "W67-P1-4: Terran retains >=75% core army supply after Hellion flank peel")
+     (check-true (>= (hash-ref (squad-registry-dispatch-counts reg-t1) 'cg2-runby-dispatches 0) 1)
+                 "W67-P1-4: Terran Hellion flank increments 'cg2-runby-dispatches")
+
+     ;; (d) Terran >=40 pooled sup with 8 Stim Marines split 4+4 across main-army + reinforce-staging
+     (define reg-t2 (make-squad-registry))
+     (define t2-main (append (mk-many 'siege-tank 6 66.0 66.0 2.0) ; 18 sup
+                             (mk-many 'marauder 8 65.0 65.0 1.8)   ; 16 sup
+                             (mk-many 'marine 4 64.0 64.0 1.5)))   ; 4 sup -> 38 sup
+     (define t2-reinf (mk-many 'marine 4 59.0 59.0 1.5))           ; 4 sup -> 42 pooled sup
+     (for ([u (in-list t2-main)])
+       (hash-set! (squad-registry-tag-owner reg-t2) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-t2) (hash-ref u 'id) 9200))
+     (for ([u (in-list t2-reinf)])
+       (hash-set! (squad-registry-tag-owner reg-t2) (hash-ref u 'id) 'reinforce-staging)
+       (hash-set! (squad-registry-tag-assigned-frame reg-t2) (hash-ref u 'id) 9200))
+     (define-values (svs-t2 _ndt2 _hbt2)
+       (step-squad-registry! reg-t2
+                             (build-frame-perception 9200 (append (mk-many 'scv 44 34.0 34.0 2.0) t2-main t2-reinf)
+                                                     t-ths-2b ez-units ez-bldgs
+                                                     #:supply-used 86 #:supply-cap 120 #:race 'Terran)
+                             owm-ez intent-mp #:ally-upgrades '(stimpack)))
+     (define hp-t2 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-t2))
+     (define mp-t2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-t2))
+     (check-not-false hp-t2 "W67-P1-4: Terran >=40 pooled sup with 8 Stim Marines split across main+staging carves harass-prong-a")
+     (check-true (and (>= (length (squad-view-unit-tags hp-t2)) 6)
+                      (<= (length (squad-view-unit-tags hp-t2)) 12))
+                 "W67-P1-4: Terran Stim Bio prong forms 6..12 unit pack")
+     (check-true (and mp-t2 (>= (squad-view-supply mp-t2) (* 0.75 42.0)))
+                 "W67-P1-4: Terran retains >=75% core army supply after Stim Bio flank peel")
+     (check-true (>= (hash-ref (squad-registry-dispatch-counts reg-t2) 'cg2-runby-dispatches 0) 1)
+                 "W67-P1-4: Terran Stim Bio flank increments 'cg2-runby-dispatches")
+
+     ;; (e) Negative guard: Active home-breach? suppresses both Protoss & Terran pooled flank prongs
+     (define home-lings (mk-many 'zergling 10 54.0 34.0 1.5))
+     (define reg-p-hb (make-squad-registry))
+     (for ([u (in-list p1-main)]) (hash-set! (squad-registry-tag-owner reg-p-hb) (hash-ref u 'id) 'main-army))
+     (for ([u (in-list p1-reinf)]) (hash-set! (squad-registry-tag-owner reg-p-hb) (hash-ref u 'id) 'reinforce-staging))
+     (define-values (svs-p-hb _ndphb hb-p)
+       (step-squad-registry! reg-p-hb
+                             (build-frame-perception 9200 (append (mk-many 'probe 44 34.0 34.0 2.0) p1-main p1-reinf)
+                                                     p-ths-2b (append ez-units home-lings) ez-bldgs
+                                                     #:supply-used 80 #:supply-cap 110 #:race 'Protoss)
+                             owm-ez intent-mp #:ally-upgrades '(charge)))
+     (check-true hb-p "W67-P1-4 negative guard: Home raiders trigger home-breach? for Protoss")
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-p-hb)
+                  "W67-P1-4 negative guard: Active home-breach? blocks Protoss harass-prong-a")
+
+     (define reg-t-hb (make-squad-registry))
+     (for ([u (in-list t2-main)]) (hash-set! (squad-registry-tag-owner reg-t-hb) (hash-ref u 'id) 'main-army))
+     (for ([u (in-list t2-reinf)]) (hash-set! (squad-registry-tag-owner reg-t-hb) (hash-ref u 'id) 'reinforce-staging))
+     (define-values (svs-t-hb _ndthb hb-t)
+       (step-squad-registry! reg-t-hb
+                             (build-frame-perception 9200 (append (mk-many 'scv 44 34.0 34.0 2.0) t2-main t2-reinf)
+                                                     t-ths-2b (append ez-units home-lings) ez-bldgs
+                                                     #:supply-used 86 #:supply-cap 120 #:race 'Terran)
+                             owm-ez intent-mp #:ally-upgrades '(stimpack)))
+     (check-true hb-t "W67-P1-4 negative guard: Home raiders trigger home-breach? for Terran")
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-t-hb)
+                  "W67-P1-4 negative guard: Active home-breach? blocks Terran harass-prong-a")
+
+     ;; (f) Negative guard: Fragmented main-army suppresses pooled flank prongs
+     (define reg-p-frag (make-squad-registry))
+     (define p-frag-main (append (mk-many 'immortal 4 46.0 46.0 1.5)
+                                 (mk-many 'immortal 4 86.0 86.0 1.5)
+                                 (mk-many 'zealot 4 85.0 85.0 1.5)))
+     (for ([u (in-list p-frag-main)])
+       (hash-set! (squad-registry-tag-owner reg-p-frag) (hash-ref u 'id) 'main-army))
+     (define-values (svs-p-frag _ndpf _hbpf)
+       (step-squad-registry! reg-p-frag
+                             (build-frame-perception 9200 (append (mk-many 'probe 44 34.0 34.0 2.0) p-frag-main)
+                                                     p-ths-2b ez-units ez-bldgs
+                                                     #:supply-used 84 #:supply-cap 110 #:race 'Protoss)
+                             owm-ez intent-mp #:ally-upgrades '(charge)))
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-p-frag)
+                  "W67-P1-4 negative guard: Fragmented main-army blocks Protoss harass-prong-a")
+
+     ;; (g) Negative guard: Retreating main-army & <4-unit FP8 floor suppress pooled flank prongs
+     (define reg-t-ret (make-squad-registry))
+     (for ([u (in-list t2-main)]) (hash-set! (squad-registry-tag-owner reg-t-ret) (hash-ref u 'id) 'main-army))
+     (for ([u (in-list t2-reinf)]) (hash-set! (squad-registry-tag-owner reg-t-ret) (hash-ref u 'id) 'reinforce-staging))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-t-ret) 'main-army) 'retreat)
+     (define-values (svs-t-ret _ndtr _hbtr)
+       (step-squad-registry! reg-t-ret
+                             (build-frame-perception 9200 (append (mk-many 'scv 44 34.0 34.0 2.0) t2-main t2-reinf)
+                                                     t-ths-2b ez-units ez-bldgs
+                                                     #:supply-used 86 #:supply-cap 120 #:race 'Terran)
+                             owm-ez intent-mp #:ally-upgrades '(stimpack)))
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-t-ret)
+                  "W67-P1-4 negative guard: Retreating main-army blocks Terran harass-prong-a")
+
+     (define reg-p-fp8 (make-squad-registry))
+     (define p-fp8-main (append (mk-many 'immortal 8 66.0 66.0 2.0) ; 32 sup
+                                (mk-many 'zealot 3 65.0 65.0 1.5))) ; 3 Chargelots < 4 FP8 floor!
+     (for ([u (in-list p-fp8-main)]) (hash-set! (squad-registry-tag-owner reg-p-fp8) (hash-ref u 'id) 'main-army))
+     (define-values (svs-p-fp8 _ndpf8 _hbpf8)
+       (step-squad-registry! reg-p-fp8
+                             (build-frame-perception 9200 (append (mk-many 'probe 44 34.0 34.0 2.0) p-fp8-main)
+                                                     p-ths-2b ez-units ez-bldgs
+                                                     #:supply-used 82 #:supply-cap 110 #:race 'Protoss)
+                             owm-ez intent-mp #:ally-upgrades '(charge)))
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-p-fp8)
+                  "W67-P1-4 negative guard: <4 Chargelots obeys FP8 floor and does not carve trickle prong"))))
 
 (define fails (run-tests w63-squad-registry-suite))
 (if (= fails 0)

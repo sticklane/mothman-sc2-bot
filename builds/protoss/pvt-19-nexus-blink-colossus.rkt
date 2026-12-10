@@ -17,8 +17,10 @@
    [22  pylon]
    [@cyber adept    #:chrono #t]                      ; 2:05 Scouting/Reaper-defense Adept
    [@cyber warp-gate-research]                        ; 2:08 Warp Gate
-   [26  twilight-council]                             ; 2:31 Fast Twilight for Blink vs Mine drop
-   [@twilight blink #:chrono #t]                      ; 3:09 Blink
+   [24  stalker     #:chrono #t]                      ; 2:24 Early Stalker #1 before Twilight (anti-Reaper safety)
+   [26  twilight-council]                             ; 2:35 Fast Twilight for Blink vs Mine drop
+   [27  stalker 2]                                    ; 2:50 Stalker #2 before Robo (1 Adept + 2 Stalkers <= 3:15)
+   [@twilight blink #:chrono #t]                      ; 3:12 Blink
    [30  robotics-facility]                            ; 3:18 Robotics Facility for Observer
    [31  gateway]                                      ; Gateway #2 before 3rd Nexus
    [32  stalker 3]

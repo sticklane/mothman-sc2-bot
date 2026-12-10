@@ -1195,7 +1195,7 @@
             (fl* (flvector-ref probs 3) (flvector-ref returns-vec 3)))))
 
 (define (fmt2 v)
-  (~r (->fl v) #:precision '(= 2)))
+  (real->decimal-string (->fl v) 2))
 
 (define (format-goal-activations-line acts)
   (string-append

@@ -693,8 +693,8 @@
         (list->bytes (reverse (cons low7 acc)))
         (loop rest (cons (bitwise-ior low7 #x80) acc)))))
 
-(define (decode-varint bstr [offset 0])
-  (define len (bytes-length bstr))
+(define (decode-varint bstr [offset 0] [end (bytes-length bstr)])
+  (define len (min end (bytes-length bstr)))
   (let loop ([idx offset]
              [shift 0]
              [acc 0])
@@ -777,12 +777,12 @@
              [acc '()])
     (if (>= pos end)
         (reverse acc)
-        (let-values ([(tag next-pos) (decode-varint bstr pos)])
+        (let-values ([(tag next-pos) (decode-varint bstr pos end)])
           (define field-num (arithmetic-shift tag -3))
           (define wire-type (bitwise-and tag #x07))
           (case wire-type
             [(0) ;; Varint
-             (define-values (v pos2) (decode-varint bstr next-pos))
+             (define-values (v pos2) (decode-varint bstr next-pos end))
              (loop pos2 (cons (list field-num 0 v) acc))]
             [(1) ;; 64-bit fixed
              (define pos2 (+ next-pos 8))
@@ -790,7 +790,7 @@
                (error 'decode-protobuf-message "Truncated fixed64 field ~a" field-num))
              (loop pos2 (cons (list field-num 1 (subbytes bstr next-pos pos2)) acc))]
             [(2) ;; Length-delimited
-             (define-values (len pos-len) (decode-varint bstr next-pos))
+             (define-values (len pos-len) (decode-varint bstr next-pos end))
              (define pos2 (+ pos-len len))
              (when (> pos2 end)
                (error 'decode-protobuf-message "Truncated length-delimited field ~a (len ~a)" field-num len))
@@ -1363,14 +1363,12 @@
           (spawn-changeling 181 #t)
           (contaminate 1825 #t)
           (caustic-spray 2324 #t)
-          (spread-creep-tumor 1694 #t)
+          (spread-creep-tumor 1733 #f)
           (spawn-creep-tumor 1694 #f)
           (burrow-down 3661 #t)
           (burrow 3661 #f)
           (burrow-up 3662 #t)
           (unburrow 3662 #f)
-          (burrow-widow-mine 2095 #t)
-          (unburrow-widow-mine 2097 #t)
           (burrow-lurker 2108 #t)
           (unburrow-lurker 2110 #t)
           (calldown-mule 171 #t)
@@ -1414,8 +1412,10 @@
           (medivac-unload-all-at 396 #t)
           (warp-prism-unload-all-at 913 #t)
           (overlord-unload-all-at 1408 #t)
+          (chrono-boost-legacy 261 #t)
           (chrono-boost 3755 #t)
           (chronoboost 3755 #f)
+          (charge 1819 #t)
           (battery-overcharge 4107 #t)
           (mass-recall 3757 #t)
           (blink 3687 #t)
@@ -1465,6 +1465,9 @@
           (energy-recharge 4126 #f)
           (shield-battery-recharge 4113 #t)
           (shield-battery-restore 4113 #f)
+          (effect-restore 3765 #t)
+          (shield-battery-restore-410 3765 #f)
+          (restore-shields 1980 #t)
           (shield-battery-restore-legacy 3751 #t)
           (bunker-load 407 #t)
           (bunker-unload 408 #t)
@@ -1520,6 +1523,8 @@
           (research-overlord-speed 1223 #f)
           (research-overlordspeed 1223 #f)
           (research-neural-parasite 1455 #t)
+          (research-microbial-shroud 1457 #t)
+          (research-amorphous-armorcloud 1457 #f)
           (research-zerg-melee-weapons-1 1186 #t)
           (research-melee-attacks-1 1186 #f)
           (research-zerg-melee-weapons-2 1187 #t)
@@ -1556,7 +1561,9 @@
           (research-stimpack 730 #t)
           (research-combat-shield 731 #t)
           (research-combat-shields 731 #f)
+          (research-shield-wall 731 #f)
           (research-concussive-shells 732 #t)
+          (research-punisher-grenades 732 #f)
           (research-infernal-preigniter 761 #t)
           (research-infernal-pre-igniter 761 #f)
           (research-drilling-claws 764 #t)
@@ -1567,6 +1574,8 @@
           (research-hurricane-thrusters 770 #t)
           (research-banshee-cloak 790 #t)
           (research-cloaking-field 790 #f)
+          (research-caduceus-reactor 792 #f)
+          (research-corvid-reactor 793 #t)
           (research-hyperflight-rotors 799 #t)
           (research-interference-matrix 807 #t)
           (research-advanced-ballistics 805 #f)
@@ -1576,6 +1585,10 @@
           (research-personal-cloaking 820 #t)
           (research-weapon-refit 1532 #t)
           (research-hi-sec-auto-tracking 650 #t)
+          (research-hisec-auto-tracking 650 #f)
+          (research-terran-building-armor 651 #t)
+          (research-neosteel-armor 651 #f)
+          (research-neosteel-frame 655 #t)
           (research-terran-infantry-weapons-1 652 #t)
           (research-infantry-weapons-1 652 #f)
           (research-terran-infantry-weapons-2 653 #t)
@@ -1619,6 +1632,7 @@
           (research-resonating-glaives 1594 #t)
           (research-adept-piercing-attack 1594 #f)
           (research-psi-storm 1126 #t)
+          (research-psionic-storm 1126 #f)
           (research-psistorm 1126 #f)
           (research-psi-storm-tech 1126 #f)
           (research-psistorm-tech 1126 #f)
@@ -1753,6 +1767,7 @@
           (hisec-auto-tracking 5 #f)
           (terran-building-armor 6 #t)
           (neosteel-armor 6 #f)
+          (neosteel-frame 10 #t)
           (combat-shield 16 #t)
           (shield-wall 16 #f)
           (concussive-shells 17 #t)
@@ -1760,6 +1775,8 @@
           (infernal-preigniter 19 #t)
           (infernal-pre-igniter 19 #f)
           (drilling-claws 122 #t)
+          (lock-on-range 123 #t)
+          (cyclone-lock-on-range 123 #f)
           (smart-servos 289 #t)
           (cyclone-lock-on-damage 144 #t)
           (mag-field-accelerator 144 #f)
@@ -2936,7 +2953,7 @@
 (define (skip-protobuf-wire-value bstr wire-type next-pos end)
   (case wire-type
     [(0)
-     (define-values (_v pos2) (decode-varint bstr next-pos))
+     (define-values (_v pos2) (decode-varint bstr next-pos end))
      pos2]
     [(1)
      (define pos2 (+ next-pos 8))
@@ -2944,7 +2961,7 @@
        (error 'decode-protobuf-message "Truncated fixed64 field"))
      pos2]
     [(2)
-     (define-values (len pos-len) (decode-varint bstr next-pos))
+     (define-values (len pos-len) (decode-varint bstr next-pos end))
      (define pos2 (+ pos-len len))
      (when (> pos2 end)
        (error 'decode-protobuf-message "Truncated length-delimited field"))
@@ -2964,7 +2981,7 @@
   (define z #f)
   (let loop ([pos start])
     (when (< pos end)
-      (define-values (tag next-pos) (decode-varint bstr pos))
+      (define-values (tag next-pos) (decode-varint bstr pos end))
       (define field-num (arithmetic-shift tag -3))
       (define wire-type (bitwise-and tag #x07))
       (cond
@@ -2993,18 +3010,18 @@
   (define progress #f)
   (let loop ([pos start])
     (when (< pos end)
-      (define-values (tag next-pos) (decode-varint bstr pos))
+      (define-values (tag next-pos) (decode-varint bstr pos end))
       (define field-num (arithmetic-shift tag -3))
       (define wire-type (bitwise-and tag #x07))
       (case wire-type
         [(0)
-         (define-values (v pos2) (decode-varint bstr next-pos))
+         (define-values (v pos2) (decode-varint bstr next-pos end))
          (case field-num
            [(1) (unless ab-id (set! ab-id v))]
            [(3) (unless target-tag (set! target-tag v))])
          (loop pos2)]
         [(2)
-         (define-values (len pos-len) (decode-varint bstr next-pos))
+         (define-values (len pos-len) (decode-varint bstr next-pos end))
          (define pos2 (+ pos-len len))
          (when (> pos2 end)
            (error 'decode-protobuf-message "Truncated length-delimited field ~a" field-num))
@@ -3034,12 +3051,12 @@
   (define f-energy-max #f)
   (let loop ([pos start])
     (when (< pos end)
-      (define-values (tag next-pos) (decode-varint bstr pos))
+      (define-values (tag next-pos) (decode-varint bstr pos end))
       (define field-num (arithmetic-shift tag -3))
       (define wire-type (bitwise-and tag #x07))
       (case wire-type
         [(0)
-         (define-values (v pos2) (decode-varint bstr next-pos))
+         (define-values (v pos2) (decode-varint bstr next-pos end))
          (case field-num
            [(1) (unless f-tag (set! f-tag v))]
            [(6) (unless f-unit-type (set! f-unit-type v))]
@@ -3075,17 +3092,17 @@
   (define f-tag #f)
   (let loop ([pos start])
     (when (< pos end)
-      (define-values (tag next-pos) (decode-varint bstr pos))
+      (define-values (tag next-pos) (decode-varint bstr pos end))
       (define field-num (arithmetic-shift tag -3)) ; physics: protobuf field number shift
       (define wire-type (bitwise-and tag #x07)) ; physics: protobuf 3-bit wire type mask
       (case wire-type
         [(0)
-         (define-values (v pos2) (decode-varint bstr next-pos))
+         (define-values (v pos2) (decode-varint bstr next-pos end))
          (when (and (= field-num 2) (not f-tag)) ; physics: raw.proto RallyTarget.tag = 2
            (set! f-tag v))
          (loop pos2)]
         [(2)
-         (define-values (len pos-len) (decode-varint bstr next-pos))
+         (define-values (len pos-len) (decode-varint bstr next-pos end))
          (define pos2 (+ pos-len len))
          (when (> pos2 end)
            (error 'decode-protobuf-message "Truncated length-delimited RallyTarget field ~a" field-num))
@@ -3142,12 +3159,12 @@
   (define rev-rally-targets '())
   (let loop ([pos start])
     (when (< pos end)
-      (define-values (tag next-pos) (decode-varint bstr pos))
+      (define-values (tag next-pos) (decode-varint bstr pos end))
       (define field-num (arithmetic-shift tag -3))
       (define wire-type (bitwise-and tag #x07))
       (case wire-type
         [(0)
-         (define-values (v pos2) (decode-varint bstr next-pos))
+         (define-values (v pos2) (decode-varint bstr next-pos end))
          (case field-num
            [(1)  (unless f-display-type (set! f-display-type v))]
            [(2)  (unless f-alliance (set! f-alliance v))]
@@ -3177,7 +3194,7 @@
            [(42) (unless f-shield-upgrade-level (set! f-shield-upgrade-level v))])
          (loop pos2)]
         [(2)
-         (define-values (len pos-len) (decode-varint bstr next-pos))
+         (define-values (len pos-len) (decode-varint bstr next-pos end))
          (define pos2 (+ pos-len len))
          (when (> pos2 end)
            (error 'decode-protobuf-message "Truncated length-delimited field ~a (len ~a)" field-num len))
@@ -3192,7 +3209,7 @@
            [(27)
             (let p-loop ([p pos-len])
               (when (< p pos2)
-                (define-values (bv next-p) (decode-varint bstr p))
+                (define-values (bv next-p) (decode-varint bstr p pos2))
                 (set! rev-buff-ids (cons bv rev-buff-ids))
                 (p-loop next-p)))]
            [(45) ; physics: raw.proto Unit.rally_targets = 45
@@ -3680,7 +3697,8 @@
 (define SC2-LIVE-UPGRADE-NAME-ALIASES
   (hasheq
    'interferencematrix         '(interference-matrix)
-   'microbialshroud            '(microbial-shroud)
+   'microbialshroud            '(microbial-shroud amorphous-armorcloud)
+   'amorphousarmorcloud        '(microbial-shroud amorphous-armorcloud)
    'frenzy                     '(hydralisk-frenzy frenzy)
    'hurricanethrusters         '(hurricane-thrusters)
    'tempestgroundattackupgrade '(tectonic-destabilizers tempest-ground-attack-upgrade)
@@ -3899,6 +3917,8 @@
             [(864 2297) (if (or (hash-ref live-avail-ab-ht 864 #f) (not (hash-ref live-avail-ab-ht 2297 #f))) 864 2297)] ; sc2-constant: prefer live SC2 4.10.0 Armory Plating L1 (864), fallback 2297
             [(865 2298) (if (or (hash-ref live-avail-ab-ht 865 #f) (not (hash-ref live-avail-ab-ht 2298 #f))) 865 2298)] ; sc2-constant: prefer live SC2 4.10.0 Armory Plating L2 (865), fallback 2298
             [(866 2299) (if (or (hash-ref live-avail-ab-ht 866 #f) (not (hash-ref live-avail-ab-ht 2299 #f))) 866 2299)] ; sc2-constant: prefer live SC2 4.10.0 Armory Plating L3 (866), fallback 2299
+            [(805 1533) (if (hash-ref live-avail-ab-ht raw-uab #f) raw-uab (if (hash-ref live-avail-ab-ht 1533 #f) 1533 (if (hash-ref live-avail-ab-ht 805 #f) 805 raw-uab)))] ; sc2-constant: reconcile Fusion Core 1533 vs legacy Starport TL 805
+            [(792 1535) (if (hash-ref live-avail-ab-ht raw-uab #f) raw-uab (if (hash-ref live-avail-ab-ht 792 #f) 792 (if (hash-ref live-avail-ab-ht 1535 #f) 1535 raw-uab)))] ; sc2-constant: reconcile 4.10 Starport TL 792 vs 5.0 Fusion Core 1535
             [else raw-uab]))
         (for ([usym (in-list upg-syms)])
           (register-sc2-live-upgrade-data! usym umin ugas urt uab))))
@@ -3992,7 +4012,7 @@
   (define query-placements
     (if query-b
         (let* ([qf (decode-protobuf-message query-b)]
-               [p-bytes (append (field-all-bytes qf 3) (field-all-bytes qf 2))])
+               [p-bytes (field-all-bytes qf 3)])
           (for/list ([pb (in-list p-bytes)])
             (field-first-varint (decode-protobuf-message pb) 1 1)))
         '()))
@@ -18937,8 +18957,13 @@
       [(list (or 'shield-battery-restore 'shield-battery-recharge) bat-id target-id)
        (when (and (exact-integer? bat-id) (> bat-id 0)
                   (exact-integer? target-id) (> target-id 0))
-         (unless (unit-already-executing-order? bat-id 4113 #f target-id)
-           (emit! (sc2-raw-unit-command 4113 #f target-id (list bat-id) #f))))]
+         (define bat-ab-id
+           (if (and (not (sc2-ability-live-available? 4113))
+                    (sc2-ability-live-available? 3765))
+               3765
+               4113))
+         (unless (unit-already-executing-order? bat-id bat-ab-id #f target-id)
+           (emit! (sc2-raw-unit-command bat-ab-id #f target-id (list bat-id) #f))))]
 
       [(list (or 'nexus-energy-recharge 'energy-recharge) nx-id target-id)
        (when (and (sc2-ability-live-available? 4126)

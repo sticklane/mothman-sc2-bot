@@ -975,7 +975,321 @@
                'ally-buildings t-bldg 'ally-units t-scv 'enemy-units '() 'mineral-patches mps-rot)))
   (check-equal? (cheese-build-spec-id (rt-cheese-active-spec rt-det-a))
                 (cheese-build-spec-id (rt-cheese-active-spec rt-det-b))
-                "W66-P0-2: Explicit non-zero #:cheese-seed must remain 100% deterministic across matches"))))
+                "W66-P0-2: Explicit non-zero #:cheese-seed must remain 100% deterministic across matches"))
+
+;; =============================================================================
+;; Wave 67 Lane W67-P0-1: Protoss PvT Early Stalker Defense (<= 3:15),
+;; 3-Rax Reaper Hard-Counter Hardening, Non-Proxy Expand Unlock, & 1-Rax FE Control
+;; =============================================================================
+(test-case "W67-P0-1: PvT-19-NEXUS-BLINK-COLOSSUS queues Stalker #1 before Twilight and Stalker #2 before Robo (<= 3:15)"
+  (define pvt-pb (lookup-playbook-by-id 'PvT-19-NEXUS-BLINK-COLOSSUS))
+  (define owm-1rax-fe
+    (opponent-world-summary
+     3225 'Terran 2 2 1 18 0 #f #f #f #f
+     900 180 200 100 50 0 0 1 100 0 0 1 100 1 1 #f #f #f #f #f 0 0
+     (hasheq 'reaper 1) (hasheq 'barracks 1 'command-center 2)))
+  ;; (a) At ~2:24 (f=3225, 1 Adept produced, Warp Gate pending, 25 supply, Gateway #1 open):
+  ;;     commits Stalker #1 BEFORE Twilight Council!
+  (define fp-s1
+    (build-frame-perception
+     3225
+     (list (mk-fp-unit 67101 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 67102 'adept 40.0 32.0 #:hp 70.0 #:max-hp 70.0 #:shield 70.0 #:max-shield 70.0))
+     (list (mk-fp-unit 67110 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67111 'nexus 54.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0 #:bp 0.75)
+           (mk-fp-unit 67112 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 67113 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67114 'cybernetics-core 36.0 36.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0))
+     '() '() #:race 'Protoss #:minerals 160 #:vespene 90 #:supply-used 25 #:supply-cap 31))
+  (define inp-s1
+    (macro-step-input
+     3225 'Protoss 'Terran 160 90 25 31 0 0 17 6
+     (hasheq 'nexus 1 'pylon 2 'assimilator 2 'gateway 1 'cybernetics-core 1)
+     (hasheq 'nexus 2 'pylon 2 'assimilator 2 'gateway 1 'cybernetics-core 1)
+     (hasheq 'probe 23 'adept 1)
+     (hasheq 'probe 23 'adept 1)
+     '() '(warp-gate-research)
+     (hasheq 'worker 17 'gateway 1 'townhall-any 0)
+     (hasheq) (hasheq) #f fp-s1 owm-1rax-fe pvt-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-s1 (step-macro-engine! (make-macro-engine-state) inp-s1))
+  (check-true (orders-have-sym? (macro-step-output-orders out-s1) 'stalker)
+              "W67-P0-1: PvT-19-NEXUS-BLINK-COLOSSUS queues Stalker #1 at ~2:24 ahead of Twilight Council")
+
+  ;; (b) At ~2:50 (f=3808, 1 Adept + 1 Stalker produced, Twilight started, 28 supply, Gateway #1 open):
+  ;;     commits Stalker #2 BEFORE Robotics Facility (so 1 Adept + 2 Stalkers stand by <= 3:15)!
+  (define fp-s2
+    (build-frame-perception
+     3808
+     (list (mk-fp-unit 67121 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 67122 'adept 40.0 32.0 #:hp 70.0 #:max-hp 70.0 #:shield 70.0 #:max-shield 70.0)
+           (mk-fp-unit 67123 'stalker 41.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0))
+     (list (mk-fp-unit 67130 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67131 'nexus 54.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67132 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 67133 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67134 'cybernetics-core 36.0 36.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0)
+           (mk-fp-unit 67135 'twilight-council 33.0 36.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0 #:bp 0.50))
+     '() '() #:race 'Protoss #:minerals 180 #:vespene 110 #:supply-used 28 #:supply-cap 39))
+  (define inp-s2
+    (macro-step-input
+     3808 'Protoss 'Terran 180 110 28 39 0 0 18 6
+     (hasheq 'nexus 2 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1)
+     (hasheq 'nexus 2 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1 'twilight-council 1)
+     (hasheq 'probe 24 'adept 1 'stalker 1)
+     (hasheq 'probe 24 'adept 1 'stalker 1)
+     '() '(warp-gate-research)
+     (hasheq 'worker 18 'gateway 1 'townhall-any 0)
+     (hasheq) (hasheq) #f fp-s2 owm-1rax-fe pvt-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-s2 (step-macro-engine! (make-macro-engine-state) inp-s2))
+  (check-true (orders-have-sym? (macro-step-output-orders out-s2) 'stalker)
+              "W67-P0-1: PvT-19-NEXUS-BLINK-COLOSSUS queues Stalker #2 at ~2:50 before Robotics Facility")
+  (check-false (orders-have-sym? (macro-step-output-orders out-s2) 'robotics-facility)
+               "W67-P0-1: Stalker #2 fires ahead of Robotics Facility at ~2:50"))
+
+(test-case "W67-P0-1: protoss-reaper-rush-bo? suppresses observer/robo/twilight, accelerates Gate #2/#3, and blocks expand before 4 Stalkers/Adepts"
+  ;; Pure tech-dag predicate checks
+  (check-true (protoss-reaper-rush-expand-blocked? 'Protoss 4928 (hasheq 'stalker 2 'adept 1) 7 3 0 0 0)
+              "W67-P0-1: expand blocked with 3 standing Stalkers/Adepts (< 4) vs 3-Rax Reaper")
+  (check-false (protoss-reaper-rush-expand-blocked? 'Protoss 4928 (hasheq 'stalker 3 'adept 1) 7 3 0 0 0)
+               "W67-P0-1: expand block releases once >= 4 Stalkers/Adepts stand")
+  (check-true (protoss-reaper-rush-suppressed-sym? 'observer)
+              "W67-P0-1: observer suppressed under 3-Rax Reaper without confirmed cloak")
+  (check-true (protoss-reaper-rush-suppressed-sym? 'robotics-facility)
+              "W67-P0-1: robotics-facility suppressed under 3-Rax Reaper without confirmed cloak")
+  (check-true (protoss-reaper-rush-suppressed-sym? 'twilight-council)
+              "W67-P0-1: twilight-council suppressed under 3-Rax Reaper")
+  (check-false (protoss-reaper-rush-suppressed-sym? 'observer #:enemy-confirmed-cloak? #t)
+               "W67-P0-1: observer allowed when confirmed cloak threat exists")
+
+  ;; End-to-end macro engine check: PvT-19-NEXUS-BLINK-COLOSSUS at 3:40 (f=4928) with Robo + Twilight
+  ;; already ready, 1 Gateway, 2 Bases, 1 Adept + 1 Stalker (2 < 4), 7 Reapers + 3 naked Barracks,
+  ;; open robotics-facility=1, twilight-council=1, gateway=1, plenty of free supply (28/39).
+  (define pvt-pb (lookup-playbook-by-id 'PvT-19-NEXUS-BLINK-COLOSSUS))
+  (define fp-3rax-p
+    (build-frame-perception
+     4928
+     (list (mk-fp-unit 67201 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 67202 'adept 35.0 32.0 #:hp 70.0 #:max-hp 70.0 #:shield 70.0 #:max-shield 70.0)
+           (mk-fp-unit 67203 'stalker 36.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0))
+     (list (mk-fp-unit 67210 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67211 'nexus 54.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67212 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 67213 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67214 'cybernetics-core 36.0 36.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0)
+           (mk-fp-unit 67215 'twilight-council 33.0 36.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67216 'robotics-facility 33.0 38.0 #:hp 450.0 #:max-hp 450.0 #:shield 450.0 #:max-shield 450.0))
+     (for/list ([i (in-range 7)])
+       (mk-fp-unit (+ 67250 i) 'reaper (+ 38.0 (* 0.5 i)) 32.0 #:hp 60.0 #:max-hp 60.0))
+     '() #:race 'Protoss #:minerals 520 #:vespene 220 #:supply-used 28 #:supply-cap 39))
+  (define owm-3rax-7r
+    (opponent-world-summary
+     4928 'Terran 1 2 1 20 0 #t #f #f #f
+     950 300 700 350 150 0 0 7 700 0 0 7 700 7 3 #f #f #f #f #f 0 0
+     (hasheq 'reaper 7) (hasheq 'barracks 3)))
+  (define st-3rax (make-macro-engine-state))
+  (define inp-3rax-1gw
+    (macro-step-input
+     4928 'Protoss 'Terran 520 220 28 39 0 0 18 6
+     (hasheq 'nexus 2 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1
+             'twilight-council 1 'robotics-facility 1)
+     (hasheq 'nexus 2 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1
+             'twilight-council 1 'robotics-facility 1)
+     (hasheq 'probe 24 'adept 1 'stalker 1)
+     (hasheq 'probe 24 'adept 1 'stalker 1)
+     '(warp-gate-research) '()
+     (hasheq 'worker 18 'gateway 1 'robotics-facility 1 'twilight-council 1 'townhall-any 0)
+     (hasheq) (hasheq) #f fp-3rax-p owm-3rax-7r pvt-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-3rax-1gw (step-macro-engine! st-3rax inp-3rax-1gw))
+  (define ords-3rax (macro-step-output-orders out-3rax-1gw))
+  (define resv-3rax (macro-step-output-reservations out-3rax-1gw))
+  (check-false (or (orders-have-sym? ords-3rax 'observer)
+                   (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'observer)) resv-3rax))
+               "W67-P0-1: suppresses Observer training during active 3-Rax Reaper rush even with open Robo")
+  (check-false (or (orders-have-sym? ords-3rax 'blink)
+                   (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'blink)) resv-3rax))
+               "W67-P0-1: suppresses Twilight Blink research during active 3-Rax Reaper rush")
+  (check-false (or (orders-have-sym? ords-3rax 'nexus)
+                   (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'nexus)) resv-3rax))
+               "W67-P0-1: blocks expand (3rd Nexus) while < 4 Stalkers/Adepts stand under 3-Rax Reaper")
+  (check-false (macro-engine-state-bo-handoff-active? st-3rax)
+               "W67-P0-1: blocks expand handoff graduation while < 4 Stalkers/Adepts stand under 3-Rax Reaper")
+  (check-true (orders-have-sym? ords-3rax 'shield-battery)
+              "W67-P0-1: schedules Main Shield Battery under 3-Rax Reaper")
+  (check-true (orders-have-sym? ords-3rax 'stalker)
+              "W67-P0-1: trains Stalker immediately on open Gateway under 3-Rax Reaper")
+  (define gw-ord-cnt
+    (for/sum ([o (in-list ords-3rax)] #:when (eq? (macro-order-sym o) 'gateway))
+      (macro-order-count o)))
+  (check-true (>= gw-ord-cnt 1)
+              "W67-P0-1: promotes T0-survival Gateway #2 (and reserves/commits up to Gateway #3) under 3-Rax Reaper")
+  (check-true (or (>= gw-ord-cnt 2)
+                  (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'gateway)) resv-3rax))
+              "W67-P0-1: scales Gateway throughput toward 3 total Gateways ahead of expand/pylon bloat")
+
+  ;; With 2 Gateways and Main Shield Battery already built in perception, promotes Gateway #3!
+  (define fp-3rax-2gw
+    (build-frame-perception
+     4960
+     (list (mk-fp-unit 67201 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 67202 'adept 35.0 32.0 #:hp 70.0 #:max-hp 70.0 #:shield 70.0 #:max-shield 70.0)
+           (mk-fp-unit 67203 'stalker 36.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0))
+     (list (mk-fp-unit 67210 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67211 'nexus 54.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67212 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 67213 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67217 'gateway 37.0 37.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67214 'cybernetics-core 36.0 36.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0)
+           (mk-fp-unit 67218 'shield-battery 34.0 33.0 #:hp 150.0 #:max-hp 150.0 #:shield 150.0 #:max-shield 150.0)
+           (mk-fp-unit 67216 'robotics-facility 33.0 38.0 #:hp 450.0 #:max-hp 450.0 #:shield 450.0 #:max-shield 450.0))
+     (for/list ([i (in-range 7)])
+       (mk-fp-unit (+ 67250 i) 'reaper (+ 38.0 (* 0.5 i)) 32.0 #:hp 60.0 #:max-hp 60.0))
+     '() #:race 'Protoss #:minerals 320 #:vespene 120 #:supply-used 28 #:supply-cap 39))
+  (define inp-3rax-2gw
+    (macro-step-input
+     4960 'Protoss 'Terran 320 120 28 39 0 0 18 6
+     (hasheq 'nexus 2 'pylon 3 'assimilator 2 'gateway 2 'cybernetics-core 1
+             'shield-battery 1 'robotics-facility 1)
+     (hasheq 'nexus 2 'pylon 3 'assimilator 2 'gateway 2 'cybernetics-core 1
+             'shield-battery 1 'robotics-facility 1)
+     (hasheq 'probe 24 'adept 1 'stalker 1)
+     (hasheq 'probe 24 'adept 1 'stalker 1)
+     '(warp-gate-research) '()
+     (hasheq 'worker 18 'gateway 1 'robotics-facility 1 'townhall-any 0)
+     (hasheq) (hasheq) #f fp-3rax-2gw owm-3rax-7r pvt-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-3rax-2gw (step-macro-engine! (make-macro-engine-state) inp-3rax-2gw))
+  (check-true (orders-have-sym? (macro-step-output-orders out-3rax-2gw) 'gateway)
+              "W67-P0-1: promotes Gateway #3 when 2 Gateways exist under 3-Rax Reaper")
+  (check-false (orders-have-sym? (macro-step-output-orders out-3rax-2gw) 'observer)
+               "W67-P0-1: keeps Observer suppressed while scaling to Gateway #3"))
+
+(test-case "W67-P0-1: Non-proxy 2-Rax in enemy main unlocks PvT-ANTI-1BASE-PROXY Natural promptly while active breach still holds"
+  (define anti-pb (lookup-playbook-by-id 'PvT-ANTI-1BASE-PROXY))
+  ;; Non-proxy 2-Rax scouted inside enemy main: natural is safe, no proxy, no home breach, floating 520M at 3:00 (f=4032)
+  (define fp-nonproxy
+    (build-frame-perception
+     4032
+     (list (mk-fp-unit 67301 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 67302 'stalker 36.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0))
+     (list (mk-fp-unit 67310 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67311 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 67312 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67313 'cybernetics-core 36.0 36.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0))
+     '() '() #:race 'Protoss #:minerals 520 #:vespene 140 #:supply-used 25 #:supply-cap 39))
+  (define owm-2rax-in-main
+    (opponent-world-summary
+     4032 'Terran 1 2 1 21 0 #t #f #f #f
+     900 180 300 100 100 0 0 3 150 0 0 3 150 3 2 #f #f #f #f #f 0 0
+     (hasheq 'marine 3) (hasheq 'barracks 2 'command-center 1)))
+  (define inp-nonproxy
+    (macro-step-input
+     4032 'Protoss 'Terran 520 140 25 39 0 0 17 6
+     (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1)
+     (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 2 'cybernetics-core 1 'shield-battery 1)
+     (hasheq 'probe 23 'stalker 1)
+     (hasheq 'probe 23 'stalker 1)
+     '() '(warp-gate-research)
+     (hasheq 'worker 17 'gateway 0 'townhall-any 0)
+     (hasheq) (hasheq) #f fp-nonproxy owm-2rax-in-main anti-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-nonproxy (step-macro-engine! (make-macro-engine-state) inp-nonproxy))
+  (check-true (orders-have-sym? (macro-step-output-orders out-nonproxy) 'nexus)
+              "W67-P0-1: Non-proxy 2-Rax in enemy main unlocks Natural Nexus at 3:00 instead of 4:22 float")
+
+  ;; Converse: Active home breach (< 200s, enemy Marines/Marauders inside 20t of Main) holds Natural!
+  (define fp-breach
+    (build-frame-perception
+     3600
+     (list (mk-fp-unit 67321 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 67322 'stalker 35.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0))
+     (list (mk-fp-unit 67330 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67331 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 67332 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67333 'cybernetics-core 36.0 36.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0))
+     (list (mk-fp-unit 67350 'marauder 40.0 32.0 #:hp 125.0 #:max-hp 125.0)
+           (mk-fp-unit 67351 'marauder 41.0 32.0 #:hp 125.0 #:max-hp 125.0)
+           (mk-fp-unit 67352 'marine 42.0 32.0 #:hp 45.0 #:max-hp 45.0)
+           (mk-fp-unit 67353 'marine 43.0 32.0 #:hp 45.0 #:max-hp 45.0))
+     '() #:race 'Protoss #:minerals 450 #:vespene 140 #:supply-used 25 #:supply-cap 39))
+  (define inp-breach
+    (macro-step-input
+     3600 'Protoss 'Terran 450 140 25 39 0 0 17 6
+     (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1)
+     (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 2 'cybernetics-core 1 'shield-battery 1)
+     (hasheq 'probe 23 'stalker 1)
+     (hasheq 'probe 23 'stalker 1)
+     '() '(warp-gate-research)
+     (hasheq 'worker 17 'gateway 1 'townhall-any 0)
+     (hasheq) (hasheq) #f fp-breach owm-2rax-in-main anti-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-breach (step-macro-engine! (make-macro-engine-state) inp-breach))
+  (check-false (orders-have-sym? (macro-step-output-orders out-breach) 'nexus)
+               "W67-P0-1 converse: Active home breach still holds PvT-ANTI-1BASE-PROXY Natural"))
+
+(test-case "W67-P0-1 negative control: Standard 1-Rax FE Terran still takes <= 1:45 Natural Nexus and normal Blink+Robo timing"
+  (define pvt-pb (lookup-playbook-by-id 'PvT-19-NEXUS-BLINK-COLOSSUS))
+  (define owm-std-1rax-fe
+    (opponent-world-summary
+     2016 'Terran 2 1 1 18 0 #f #f #f #f
+     850 120 50 50 0 0 0 1 100 0 0 1 100 1 1 #f #f #f #f #f 0 0
+     (hasheq 'reaper 1) (hasheq 'barracks 1 'command-center 2)))
+  ;; (a) 1:30 (f=2016 <= 1:45): 19-supply Natural Nexus commits immediately!
+  (define fp-nat
+    (build-frame-perception
+     2016
+     (list (mk-fp-unit 67401 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0))
+     (list (mk-fp-unit 67410 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67411 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 67412 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0))
+     '() '() #:race 'Protoss #:minerals 410 #:vespene 40 #:supply-used 19 #:supply-cap 23))
+  (define inp-nat
+    (macro-step-input
+     2016 'Protoss 'Terran 410 40 19 23 0 0 16 3
+     (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+     (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+     (hasheq 'probe 19) (hasheq 'probe 19)
+     '() '()
+     (hasheq 'worker 16 'townhall-any 0)
+     (hasheq) (hasheq) #f fp-nat owm-std-1rax-fe pvt-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-nat (step-macro-engine! (make-macro-engine-state) inp-nat))
+  (check-true (orders-have-sym? (macro-step-output-orders out-nat) 'nexus)
+              "W67-P0-1 negative control: Standard 1-Rax FE Terran commits Natural Nexus at 1:30 (<= 1:45)")
+
+  ;; (b) 3:12 (f=4300): With 1 Adept + 2 Stalkers standing and Twilight ready, normal Blink + Robo fire!
+  (define fp-br
+    (build-frame-perception
+     4300
+     (list (mk-fp-unit 67421 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 67422 'adept 40.0 32.0 #:hp 70.0 #:max-hp 70.0 #:shield 70.0 #:max-shield 70.0)
+           (mk-fp-unit 67423 'stalker 41.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0)
+           (mk-fp-unit 67424 'stalker 42.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0))
+     (list (mk-fp-unit 67430 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67431 'nexus 54.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 67432 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 67433 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 67434 'cybernetics-core 36.0 36.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0)
+           (mk-fp-unit 67435 'twilight-council 33.0 36.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0))
+     '() '() #:race 'Protoss #:minerals 340 #:vespene 260 #:supply-used 31 #:supply-cap 46))
+  (define inp-br
+    (macro-step-input
+     4300 'Protoss 'Terran 340 260 31 46 0 0 19 6
+     (hasheq 'nexus 2 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1 'twilight-council 1)
+     (hasheq 'nexus 2 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1 'twilight-council 1)
+     (hasheq 'probe 25 'adept 1 'stalker 2)
+     (hasheq 'probe 25 'adept 1 'stalker 2)
+     '(warp-gate-research) '()
+     (hasheq 'worker 19 'twilight-council 1 'gateway 0 'townhall-any 0)
+     (hasheq) (hasheq) #f fp-br owm-std-1rax-fe pvt-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-br (step-macro-engine! (make-macro-engine-state) inp-br))
+  (check-true (orders-have-sym? (macro-step-output-orders out-br) 'blink)
+              "W67-P0-1 negative control: Standard 1-Rax FE Terran researches Blink normally at 3:12")
+  (check-true (orders-have-sym? (macro-step-output-orders out-br) 'robotics-facility)
+              "W67-P0-1 negative control: Standard 1-Rax FE Terran starts Robotics Facility normally at 3:12"))))
 
 (define fails (run-tests w63-p0-1-tests))
 (when (> fails 0)

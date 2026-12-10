@@ -67,7 +67,7 @@
   ;; 1A. Strict NoTarget abilities (excludes 1766 MORPH_ARCHON)
   (register-mode!
    'strict-no-target
-   '(4 11 18 32
+   '(4 11 18 32 42
      167 296 299 1184 3667
      304 306 308 310 312 314
      408 413 416
@@ -79,7 +79,7 @@
      1724 1726 1728 1730 1732 1763 1798 1882
      2051 2052 2075 2096 2107 2109 2113
      2331 2333 2354 2363 2365 2371
-     2535 2594 2596 2709 2715
+     2535 2546 2594 2596 2709 2715
      3659 3663 3664 3665 3671 3688 3689 3707 3793
      4114 4122 4128 4130
      1342 1343 1344 1345 1346 1348 1351 1352 1353 1354 1356 1632
@@ -97,15 +97,15 @@
      2328 2340 2342 2375 2376 2389 2391 2393
      3661 3662 3675 3676 3677 4109 4124
      44 46 48 49 216 217 263 265
-     650 652 653 654 656 657 658
-     730 731 732 761 764 765 766 769 770 790 799 805 807 820
+     650 651 652 653 654 655 656 657 658
+     730 731 732 761 764 765 766 769 770 790 792 793 799 805 807 820
      855 856 857 861 862 863 864 865 866
      1062 1063 1064 1065 1066 1067 1068 1069 1070
      1093 1094 1097 1126
      1186 1187 1188 1189 1190 1191 1192 1193 1194
      1223 1225 1252 1253 1282 1283 1284
      1312 1313 1314 1315 1316 1317
-     1455 1456 1482 1532 1533 1535
+     1455 1456 1457 1482 1532 1533 1535
      1562 1563 1564 1565 1566 1567 1568 1571 1592 1593 1594
      2297 2298 2299 2720
      3692 3693 3694 3695 3696 3697 3698 3699 3700 3701 3702 3703 3704 3705 3706
@@ -147,11 +147,11 @@
      166 295 298 1183 3666
      394 407 911 1406 1437 2370 3668
      78 140 171 173 249 251 255 261 316 384 386 401
-     1664 1819 1825 2067 2069 2073 2099 2324 2350 2542 2714
-     3685 3747 3751 3753 3755 4107 4113 4126))
+     1664 1819 1825 1980 2067 2069 2073 2099 2324 2350 2542 2714
+     3685 3747 3751 3753 3755 3765 4107 4113 4126))
 
   ;; 1G. Autocast toggleable abilities
-  (for ([id (in-list '(78 316 386 1042 1819 1990 2099 2328 2350 2704 3685 4113))])
+  (for ([id (in-list '(78 316 386 1042 1819 1990 2099 2328 2350 2704 3685 3765 4113))])
     (hash-set! AUTOCAST-ALLOWED-HT id #t)))
 
 ;; =============================================================================
@@ -986,6 +986,128 @@
             [else
              (values #f 'create-game-unknown-or-bad-field)])]))]))
 
+(define (verify-debug-create-unit-bytes bs)
+  (define-values (ok? fields) (parse-wire-bytes bs))
+  (cond
+    [(not ok?) (values #f fields)]
+    [else
+     (let loop ([fs fields]
+                [has-ut? #f] [ut 0]
+                [has-owner? #f] [owner 0]
+                [has-pos? #f] [pos-bs #""]
+                [has-qty? #f] [qty 1])
+       (cond
+         [(null? fs)
+          (cond
+            [(or (not has-ut?) (<= ut 0) (> ut VERIFIER-MAX-UINT32))
+             (values #f 'debug-create-unit-invalid-unit-type)]
+            [(not has-owner?)
+             (values #f 'debug-create-unit-missing-owner)]
+            [(not has-pos?)
+             (values #f 'debug-create-unit-missing-pos)]
+            [(or (<= qty 0) (> qty VERIFIER-MAX-UINT32))
+             (values #f 'debug-create-unit-invalid-quantity)]
+            [else
+             (define-values (pt-ok? pt-dec) (verify-sc2-point2d-bytes pos-bs))
+             (if pt-ok?
+                 (values #t (list 'debug-create-unit ut owner pt-dec qty))
+                 (values #f pt-dec))])]
+         [else
+          (define f (car fs))
+          (define fn (raw-wire-field-num f))
+          (define wt (raw-wire-field-wtype f))
+          (define v (raw-wire-field-val f))
+          (cond
+            [(and (= fn 1) (= wt 0) (not has-ut?))
+             (loop (cdr fs) #t v has-owner? owner has-pos? pos-bs has-qty? qty)]
+            [(and (= fn 2) (= wt 0) (not has-owner?))
+             (loop (cdr fs) has-ut? ut #t v has-pos? pos-bs has-qty? qty)]
+            [(and (= fn 3) (= wt 2) (not has-pos?))
+             (loop (cdr fs) has-ut? ut has-owner? owner #t v has-qty? qty)]
+            [(and (= fn 4) (= wt 0) (not has-qty?))
+             (loop (cdr fs) has-ut? ut has-owner? owner has-pos? pos-bs #t v)]
+            [else
+             (values #f 'debug-create-unit-unknown-or-bad-field)])]))]))
+
+(define (verify-debug-kill-unit-bytes bs)
+  (define-values (ok? fields) (parse-wire-bytes bs))
+  (cond
+    [(not ok?) (values #f fields)]
+    [else
+     (let loop ([fs fields] [rev-tags '()])
+       (cond
+         [(null? fs)
+          (define tags (reverse rev-tags))
+          (if (strictly-unique-positive-u64-tags? tags)
+              (values #t (list 'debug-kill-unit tags))
+              (values #f 'debug-kill-unit-invalid-tags))]
+         [else
+          (define f (car fs))
+          (if (and (= (raw-wire-field-num f) 1) (= (raw-wire-field-wtype f) 0))
+              (loop (cdr fs) (cons (raw-wire-field-val f) rev-tags))
+              (values #f 'debug-kill-unit-unknown-or-bad-field))]))]))
+
+(define (verify-debug-test-process-bytes bs)
+  (define-values (ok? fields) (parse-wire-bytes bs))
+  (cond
+    [(not ok?) (values #f fields)]
+    [else
+     (let loop ([fs fields] [has-test? #f] [test-v 0] [has-delay? #f] [delay-v 0])
+       (cond
+         [(null? fs)
+          (if (and has-test? (<= 1 test-v 3))
+              (values #t (list 'debug-test-process test-v (and has-delay? delay-v)))
+              (values #f 'debug-test-process-invalid-fields))]
+         [else
+          (define f (car fs))
+          (define fn (raw-wire-field-num f))
+          (define wt (raw-wire-field-wtype f))
+          (define v (raw-wire-field-val f))
+          (cond
+            [(and (= fn 1) (= wt 0) (not has-test?))
+             (loop (cdr fs) #t v has-delay? delay-v)]
+            [(and (= fn 2) (= wt 0) (not has-delay?) (<= 0 v VERIFIER-MAX-INT32))
+             (loop (cdr fs) has-test? test-v #t v)]
+            [else
+             (values #f 'debug-test-process-unknown-or-bad-field)])]))]))
+
+(define (verify-debug-command-bytes bs)
+  (define-values (ok? fields) (parse-wire-bytes bs))
+  (cond
+    [(not ok?) (values #f fields)]
+    [(not (and (pair? fields) (null? (cdr fields))))
+     (values #f 'debug-cmd-must-have-single-oneof)]
+    [else
+     (define f (car fields))
+     (define fn (raw-wire-field-num f))
+     (define wt (raw-wire-field-wtype f))
+     (define v (raw-wire-field-val f))
+     (cond
+       [(and (= fn 3) (= wt 2)) (verify-debug-create-unit-bytes v)]
+       [(and (= fn 4) (= wt 2)) (verify-debug-kill-unit-bytes v)]
+       [(and (= fn 5) (= wt 2)) (verify-debug-test-process-bytes v)]
+       [else (values #f 'debug-cmd-unsupported-or-bad-field)])]))
+
+(define (verify-request-debug-bytes bs)
+  (define-values (ok? fields) (parse-wire-bytes bs))
+  (cond
+    [(not ok?) (values #f fields)]
+    [else
+     (let loop ([fs fields] [rev-cmds '()])
+       (cond
+         [(null? fs)
+          (if (null? rev-cmds)
+              (values #f 'request-debug-empty)
+              (values #t (list 'request-debug (reverse rev-cmds))))]
+         [else
+          (define f (car fs))
+          (if (and (= (raw-wire-field-num f) 1) (= (raw-wire-field-wtype f) 2))
+              (let-values ([(c-ok? c-dec) (verify-debug-command-bytes (raw-wire-field-val f))])
+                (if c-ok?
+                    (loop (cdr fs) (cons c-dec rev-cmds))
+                    (values #f c-dec)))
+              (values #f 'request-debug-unknown-or-bad-field))]))]))
+
 (define (verify-sc2-request-bytes bs)
   (cond
     [(or (not (bytes? bs)) (zero? (bytes-length bs)))
@@ -1020,6 +1142,7 @@
                     [(14) (verify-request-query-bytes req-sub)]
                     [(15) (verify-empty-submsg req-sub 'request-save-replay-nonempty)]
                     [(19) (verify-empty-submsg req-sub 'request-ping-nonempty)]
+                    [(20) (verify-request-debug-bytes req-sub)]
                     [else (values #f 'request-unsupported-oneof-field)]))
                 (if sub-ok?
                     (values #t (list 'request req-fnum req-id sub-dec))
@@ -1034,7 +1157,7 @@
                 (if (or (not (= wt 0)) has-id? (> v VERIFIER-MAX-UINT32))
                     (values #f 'request-invalid-or-duplicate-id)
                     (loop (cdr fs) req-fnum req-sub #t v))]
-               [(memv fn '(1 2 5 8 9 10 11 12 13 14 15 19))
+               [(memv fn '(1 2 5 8 9 10 11 12 13 14 15 19 20))
                 (cond
                   [(not (= wt 2))
                    (values #f 'request-oneof-bad-wire-type)]

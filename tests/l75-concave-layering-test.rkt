@@ -233,6 +233,125 @@
                    (not px-15))
               (format "ok=~a d75=~a d150=~a" px-ok px-75 px-15)))
 
+;; -----------------------------------------------------------------------------
+;; 4. W67-P1-3: Splash-Adaptive 2-Wing Concave Widening, Back-Row in_range_pct
+;;    Gate & Body-Blocked Back-Row Lateral Step-In
+;; -----------------------------------------------------------------------------
+(let ()
+  (define (dist2 x1 y1 x2 y2)
+    (sqrt (+ (sqr (- x1 x2)) (sqr (- y1 y2)))))
+
+  ;; (a) 16-Marine TvT: front 4 already inside rng - 0.5 (d = 4.0 < 4.5), back 12 out of range (d = 6.5..8.5)
+  ;;     in-range-frac = 4/16 = 0.25 < 0.72, median-d = 6.5 <= 11.5 -> fans into 2 wings (>=4 tags/wing)!
+  ;;     Normal lat-span = 4.5t; Tank splash widens continuously -> 7.0t (>= 6.5t).
+  (define marines-16
+    (append (for/list ([i (in-range 4)]) (mk-u (+ 5101 i) 'marine 96.0 (+ 78.5 (* 1.0 i)) #:hp 45.0))
+            (for/list ([i (in-range 6)]) (mk-u (+ 5111 i) 'marine 93.5 (+ 78.0 (* 0.8 i)) #:hp 45.0))
+            (for/list ([i (in-range 6)]) (mk-u (+ 5121 i) 'marine 91.5 (+ 78.0 (* 0.8 i)) #:hp 45.0))))
+  (define w-tvt-norm
+    (partition-commit-concave-wings marines-16 93.5 80.0 100.0 80.0 1.0 0.0
+                                    #:unit-range-fn (lambda (_u) 5.0)
+                                    #:splash-near? #f))
+  (define w-tvt-mid
+    (partition-commit-concave-wings marines-16 93.5 80.0 100.0 80.0 1.0 0.0
+                                    #:unit-range-fn (lambda (_u) 5.0)
+                                    #:splash-near? 0.5))
+  (define w-tvt-splash
+    (partition-commit-concave-wings marines-16 93.5 80.0 100.0 80.0 1.0 0.0
+                                    #:unit-range-fn (lambda (_u) 5.0)
+                                    #:splash-near? #t))
+  (check-true "w67-c4a-16-marine-front4-in-range-still-fans-2-wings-fp8-safe"
+              (and w-tvt-norm
+                   w-tvt-mid
+                   w-tvt-splash
+                   (>= (length (first w-tvt-norm)) 4)
+                   (>= (length (fourth w-tvt-norm)) 4)
+                   (>= (length (first w-tvt-splash)) 4)
+                   (>= (length (fourth w-tvt-splash)) 4))
+              (format "norm=~a splash=~a" (and w-tvt-norm (length (first w-tvt-norm))) (and w-tvt-splash (length (first w-tvt-splash)))))
+  (define norm-lat (and w-tvt-norm (* 0.5 (abs (- (sixth w-tvt-norm) (third w-tvt-norm))))))
+  (define mid-lat  (and w-tvt-mid  (* 0.5 (abs (- (sixth w-tvt-mid)  (third w-tvt-mid))))))
+  (define spl-lat  (and w-tvt-splash (* 0.5 (abs (- (sixth w-tvt-splash) (third w-tvt-splash))))))
+  (check-true "w67-c4a-splash-adaptive-lat-span-widens-4.5-to-7.0"
+              (and norm-lat mid-lat spl-lat
+                   (<= (abs (- norm-lat 4.5)) 0.05)
+                   (<= (abs (- mid-lat 5.75)) 0.05)
+                   (>= spl-lat 6.5)
+                   (<= (abs (- spl-lat 7.0)) 0.05))
+              (format "norm=~a mid=~a splash=~a" norm-lat mid-lat spl-lat))
+
+  ;; (b) 14-Stalker PvP: front 4 at d = 5.0 (< 5.5 = rng - 0.5), back 10 at d = 7.5..9.5 -> fans into 2 wings (>=4 each)
+  ;;     with >=6.5t lat-span under Colossus splash; aborts once >=72% are in range OR median-d > rng + 6.5.
+  (define stalkers-14
+    (append (for/list ([i (in-range 4)]) (mk-u (+ 5201 i) 'stalker 95.0 (+ 78.5 (* 1.0 i)) #:hp 80.0 #:shield 80.0))
+            (for/list ([i (in-range 5)]) (mk-u (+ 5211 i) 'stalker 92.5 (+ 78.0 (* 1.0 i)) #:hp 80.0 #:shield 80.0))
+            (for/list ([i (in-range 5)]) (mk-u (+ 5221 i) 'stalker 90.5 (+ 78.0 (* 1.0 i)) #:hp 80.0 #:shield 80.0))))
+  (define w-pvp-splash
+    (partition-commit-concave-wings stalkers-14 92.5 80.0 100.0 80.0 1.0 0.0
+                                    #:unit-range-fn (lambda (_u) 6.0)
+                                    #:splash-near? #t))
+  (define pvp-spl-lat (and w-pvp-splash (* 0.5 (abs (- (sixth w-pvp-splash) (third w-pvp-splash))))))
+  (check-true "w67-c4b-14-stalker-pvp-front4-in-range-fans-wide-under-colossus-splash"
+              (and w-pvp-splash
+                   (>= (length (first w-pvp-splash)) 4)
+                   (>= (length (fourth w-pvp-splash)) 4)
+                   pvp-spl-lat (>= pvp-spl-lat 6.5))
+              (format "wings=~a lat=~a" (and w-pvp-splash (list (length (first w-pvp-splash)) (length (fourth w-pvp-splash)))) pvp-spl-lat))
+
+  ;; Negative controls: >=72% in range (11/14 = 78.6%, d <= 5.15 <= 6.0) OR median-d > mean-rng + 6.5 (15.0 > 12.5) returns #f
+  (define stalkers-14-mostly-in
+    (append (for/list ([i (in-range 11)]) (mk-u (+ 5251 i) 'stalker 95.5 (+ 77.5 (* 0.5 i)) #:hp 80.0 #:shield 80.0))
+            (for/list ([i (in-range 3)])  (mk-u (+ 5271 i) 'stalker 92.0 (+ 79.0 (* 1.0 i)) #:hp 80.0 #:shield 80.0))))
+  (define stalkers-14-far
+    (for/list ([i (in-range 14)]) (mk-u (+ 5281 i) 'stalker 85.0 (+ 76.0 (* 0.6 i)) #:hp 80.0 #:shield 80.0)))
+  (check-true "w67-c4b-in-range-ge-72pct-and-too-far-abort-cleanly"
+              (and (not (partition-commit-concave-wings stalkers-14-mostly-in 94.5 80.0 100.0 80.0 1.0 0.0
+                                                        #:unit-range-fn (lambda (_u) 6.0)))
+                   (not (partition-commit-concave-wings stalkers-14-far 85.0 80.0 100.0 80.0 1.0 0.0
+                                                        #:unit-range-fn (lambda (_u) 6.0))))
+              "expected #f when in-range-frac >= 0.72 or median-d > mean-rng + 6.5")
+
+  ;; (c) `compute-lateral-concave-spread-pt` moves body-blocked back-row ranged units with d-tgt > wr - 0.5
+  ;;     (even at wcd = 0.0!) laterally into weapon firing range, while front-row in-range units keep firing.
+  (define e-front (list (mk-u 5901 'marine 100.0 79.5 #:hp 45.0)
+                        (mk-u 5902 'marine 100.0 80.5 #:hp 45.0)))
+  (define m-front
+    (for/list ([i (in-range 4)]) (mk-u (+ 5301 i) 'marine 96.0 (+ 79.1 (* 0.6 i)) #:hp 45.0)))
+  (define m-back
+    (for/list ([i (in-range 6)]) (mk-u (+ 5311 i) 'marine 94.5 (+ 79.25 (* 0.3 i)) #:hp 45.0)))
+  (define ctx-m (build-combat-positioning-context (append m-front m-back) e-front))
+  (define m-back-outer (first m-back))
+  (define-values (mbx mby)
+    (compute-lateral-concave-spread-pt ctx-m m-back-outer 100.0 80.0 5.0 #:in-combat-step? #t))
+  (define-values (micx micy)
+    (compute-in-combat-concave-step-pt ctx-m m-back-outer 100.0 80.0 5.0))
+  (define-values (mfx _mfy)
+    (compute-lateral-concave-spread-pt ctx-m (first m-front) 100.0 80.0 5.0 #:in-combat-step? #t))
+  (check-true "w67-c4c-back-row-marine-steps-laterally-into-weapon-range-without-canceling-front"
+              (and mbx mby micx micy
+                   (> (abs (- mby (hash-ref m-back-outer 'y))) 1.0)
+                   (<= (dist2 mbx mby 100.0 80.0) 5.0)
+                   (<= (dist2 micx micy 100.0 80.0) 5.0)
+                   (not mfx))
+              (format "mb=(~a,~a) d=~a mic=(~a,~a) mf=~a"
+                      mbx mby (and mbx mby (dist2 mbx mby 100.0 80.0)) micx micy mfx))
+
+  ;; Also verify Stalker & Hydralisk back-row out-of-range units (wr = 6.0, d = 6.5, wcd = 0.0)
+  (define s-front (for/list ([i (in-range 4)]) (mk-u (+ 5401 i) 'stalker 95.0 (+ 79.1 (* 0.6 i)) #:hp 80.0 #:shield 80.0)))
+  (define s-back  (for/list ([i (in-range 6)]) (mk-u (+ 5411 i) 'stalker 93.5 (+ 79.25 (* 0.3 i)) #:hp 80.0 #:shield 80.0)))
+  (define ctx-s (build-combat-positioning-context (append s-front s-back) e-front))
+  (define-values (sbx sby) (compute-lateral-concave-spread-pt ctx-s (last s-back) 100.0 80.0 6.0 #:in-combat-step? #t))
+  (define h-front (for/list ([i (in-range 4)]) (mk-u (+ 5501 i) 'hydralisk 95.0 (+ 79.1 (* 0.6 i)) #:hp 90.0)))
+  (define h-back  (for/list ([i (in-range 6)]) (mk-u (+ 5511 i) 'hydralisk 93.5 (+ 79.25 (* 0.3 i)) #:hp 90.0)))
+  (define ctx-h (build-combat-positioning-context (append h-front h-back) e-front))
+  (define-values (hbx hby) (compute-lateral-concave-spread-pt ctx-h (first h-back) 100.0 80.0 6.0 #:in-combat-step? #t))
+  (check-true "w67-c4c-back-row-stalker-and-hydra-step-laterally-into-firing-range"
+              (and sbx sby (> (abs (- sby (hash-ref (last s-back) 'y))) 1.0) (<= (dist2 sbx sby 100.0 80.0) 6.0)
+                   hbx hby (> (abs (- hby (hash-ref (first h-back) 'y))) 1.0) (<= (dist2 hbx hby 100.0 80.0) 6.0))
+              (format "sb=(~a,~a) d=~a hb=(~a,~a) d=~a"
+                      sbx sby (and sbx sby (dist2 sbx sby 100.0 80.0))
+                      hbx hby (and hbx hby (dist2 hbx hby 100.0 80.0)))))
+
 (printf "l75-concave-layering-test: ~a/~a passed\n" pass-cnt (+ pass-cnt fail-cnt))
 (when (> fail-cnt 0)
   (exit 1))

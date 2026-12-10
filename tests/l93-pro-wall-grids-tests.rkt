@@ -482,7 +482,125 @@
                  (< (car (hash-ref znw-ana 'spine-anchor)) (hash-ref znw-ana 'door-x))))
 
 ;; =============================================================================
-;; 5. Real 14-Spawn Competition Map Pool Audit (when maps exist locally)
+;; 5. W67-P1-4: Protoss Ramp-Choke Walling Fallback Resilience (PvP & PvZ)
+;;    Strict 0-gap blocked by obstacle/wide mouth -> deterministic <=1.0t Zealot-door
+;;    wall anchored at ramp/natural mouth with guaranteed >=1.0t unobstructed egress!
+;; =============================================================================
+(printf "[5/6] Testing W67-P1-4 Protoss PvP/PvZ <=1.0t Zealot-door fallback resilience & egress...\n")
+
+(define (protoss-tight-1t-door-geometry? mg pw nx ny)
+  (define s1 (hash-ref pw 'slot-1 #f))
+  (define s2 (hash-ref pw 'slot-2 #f))
+  (define dx (hash-ref pw 'door-x #f))
+  (define dy (hash-ref pw 'door-y #f))
+  (define pref (hash-ref mg 'pathing-ref))
+  (define w (hash-ref mg 'width))
+  (define h (hash-ref mg 'height))
+  (and (pair? s1) (pair? s2) (real? dx) (real? dy)
+       (let* ([s1-touch-door? (<= (footprints-touch-gap (car s1) (cdr s1) 1.5 1.5 dx dy 0.5 0.5) 0.05)]
+              [s2-touch-door? (<= (footprints-touch-gap (car s2) (cdr s2) 1.5 1.5 dx dy 0.5 0.5) 0.05)]
+              [s1-s2-gap (footprints-touch-gap (car s1) (cdr s1) 1.5 1.5 (car s2) (cdr s2) 1.5 1.5)]
+              [d-ix (exact-floor dx)]
+              [d-iy (exact-floor dy)]
+              [cliff-adj?
+               (or (< (sub1 d-ix) 0) (= (pref (sub1 d-ix) d-iy) 0)
+                   (>= (add1 d-ix) w) (= (pref (add1 d-ix) d-iy) 0)
+                   (< (sub1 d-iy) 0) (= (pref d-ix (sub1 d-iy)) 0)
+                   (>= (add1 d-iy) h) (= (pref d-ix (add1 d-iy)) 0))]
+              [nex-adj? (<= (footprints-touch-gap dx dy 0.5 0.5 nx ny 2.5 2.5) 0.05)]
+              [sandwiched-1t? (and s1-touch-door? s2-touch-door? (<= s1-s2-gap 1.05))]
+              [tucked-1t? (and (<= s1-s2-gap 0.05)
+                               (or (and s1-touch-door? (or cliff-adj? nex-adj?))
+                                   (and s2-touch-door? (or cliff-adj? nex-adj?))
+                                   s1-touch-door? s2-touch-door?))])
+         (or sandwiched-1t? tucked-1t?))))
+
+;; 5a. PvP Main-Ramp obstacle fallback: 10-tile wide main-ramp lip with an unbuildable walkable
+;;     side bypass strip so strict 2-slot/3-slot 0-gap seal fails, yet a deterministic <=1.0t
+;;     Zealot-door choke wall right at the ramp crest with >=1.0t Probe/Stalker egress succeeds!
+(let ()
+  (define w 140)
+  (define h 140)
+  (define pbs (make-bytes (* w h) 0))
+  (define bbs (make-bytes (* w h) 0))
+  (define hbs (make-bytes (* w h) 96))
+  (define (setc! x y p b hv)
+    (when (and (>= x 0) (< x w) (>= y 0) (< y h))
+      (define i (+ (* y w) x))
+      (bytes-set! pbs i p) (bytes-set! bbs i b) (bytes-set! hbs i hv)))
+  ;; Main plateau on WEST x in [12..46], y in [48..92], h=112
+  (for* ([y (in-range 48 93)] [x (in-range 12 47)]) (setc! x y 1 1 112))
+  ;; Wide 10-tile ramp mouth y in [65..74], x in [47..50], plus unbuildable walkable lip bypass at x=46, y in [60..64]
+  (for* ([y (in-range 65 75)] [x (in-range 47 51)])
+    (setc! x y 1 0 (inexact->exact (round (- 112 (* 3.2 (- x 46)))))))
+  (for ([y (in-range 60 65)]) (setc! 46 y 1 0 112))
+  ;; Low-ground natural & outer map EAST x in [51..132], y in [20..120], h=96
+  (for* ([y (in-range 20 121)] [x (in-range 51 133)]) (setc! x y 1 1 96))
+  (define mg (make-bytes-grids w h pbs bbs hbs))
+  (define bx 26.5) (define by 70.5)
+  (define nx 62.5) (define ny 70.5)
+  (define ex 120.5) (define ey 70.5)
+  (define pw (solve-protoss-matchup-wall bx by nx ny 'Protoss
+                                         #:map-grids mg #:enemy-x ex #:enemy-y ey
+                                         #:force-main-ramp? #t))
+  (define pyl (hash-ref pw 'pylon #f))
+  (define s1 (hash-ref pw 'slot-1 #f))
+  (define s2 (hash-ref pw 'slot-2 #f))
+  (define dx (hash-ref pw 'door-x #f))
+  (define dy (hash-ref pw 'door-y #f))
+  (define rects (list (list (car pyl) (cdr pyl) 1.0 1.0)
+                      (list (car s1) (cdr s1) 1.5 1.5)
+                      (list (car s2) (cdr s2) 1.5 1.5)))
+  (check-equal "w67-pvp-fallback-locus-main-ramp" (hash-ref pw 'locus #f) 'main-ramp)
+  (check-true  "w67-pvp-fallback-grid-solved-not-abandoned" (hash-ref pw 'grid-solved? #f)
+               (format "pw=~s" pw))
+  (check-true  "w67-pvp-fallback-valid-on-grids" (protoss-wall-valid-on-grids? pw bx by nx ny mg))
+  (check-true  "w67-pvp-fallback-tight-1t-door-geometry"
+               (protoss-tight-1t-door-geometry? mg pw nx ny)
+               (format "pw=~s" pw))
+  (check-true  "w67-pvp-fallback-anchored-at-ramp-mouth"
+               (<= (dist2d dx dy 46.5 70.0) 8.5)
+               (format "door=(~a,~a)" dx dy))
+  (check-true  "w67-pvp-fallback-unobstructed-egress-base-to-door"
+               (grid-4conn-reachable? mg bx by dx dy rects))
+  (check-true  "w67-pvp-fallback-unobstructed-egress-door-to-nat"
+               (grid-4conn-reachable? mg dx dy nx ny rects)))
+
+;; 5b. PvZ Natural-Choke obstacle/wide-mouth fallback: 14-tile wide natural choke (strict 0-gap
+;;     impossible with 2 or 3 slots!) with #:force-natural-choke? #t MUST still return a valid,
+;;     deterministic <=1.0t Zealot-door choke wall at the natural mouth with >=1.0t unit egress!
+(let ()
+  (define-values (mg bx by nx ny ex ey)
+    (make-oriented-nat-map 1 0 #:choke-width 14 #:shelf-dist 10))
+  (define pw (solve-protoss-matchup-wall bx by nx ny 'Zerg
+                                         #:map-grids mg #:enemy-x ex #:enemy-y ey
+                                         #:force-natural-choke? #t))
+  (define pyl (hash-ref pw 'pylon #f))
+  (define s1 (hash-ref pw 'slot-1 #f))
+  (define s2 (hash-ref pw 'slot-2 #f))
+  (define dx (hash-ref pw 'door-x #f))
+  (define dy (hash-ref pw 'door-y #f))
+  (define rects (list (list nx ny 2.5 2.5)
+                      (list (car pyl) (cdr pyl) 1.0 1.0)
+                      (list (car s1) (cdr s1) 1.5 1.5)
+                      (list (car s2) (cdr s2) 1.5 1.5)))
+  (check-equal "w67-pvz-fallback-locus-natural-choke" (hash-ref pw 'locus #f) 'natural-choke)
+  (check-true  "w67-pvz-fallback-grid-solved-not-abandoned" (hash-ref pw 'grid-solved? #f)
+               (format "pw=~s" pw))
+  (check-true  "w67-pvz-fallback-valid-on-grids" (protoss-wall-valid-on-grids? pw bx by nx ny mg))
+  (check-true  "w67-pvz-fallback-tight-1t-door-geometry"
+               (protoss-tight-1t-door-geometry? mg pw nx ny)
+               (format "pw=~s" pw))
+  (check-true  "w67-pvz-fallback-anchored-at-natural-mouth"
+               (<= (dist2d dx dy (+ nx 10.0) ny) 9.0)
+               (format "door=(~a,~a) mouth=(~a,~a)" dx dy (+ nx 10.0) ny))
+  (check-true  "w67-pvz-fallback-unobstructed-egress-base-to-door"
+               (grid-4conn-reachable? mg bx by dx dy rects))
+  (check-true  "w67-pvz-fallback-unobstructed-egress-door-to-outer"
+               (grid-4conn-reachable? mg dx dy ex ey rects)))
+
+;; =============================================================================
+;; 6. Real 14-Spawn Competition Map Pool Audit (when maps exist locally)
 ;; =============================================================================
 (define map-manifest "/home/sjaconette/sc2-local-arena/maps/maps_manifest.json")
 (cond

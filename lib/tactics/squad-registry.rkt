@@ -183,6 +183,14 @@
 (define SIEGE-REGROUP-SAFE-STANDOFF 15.5)      ; physics: 15.5t safe staging rally outside Tank (13t) / Cyclone (15t) / Mine (5t) range
 (define ZERG-FLANK-MIN-ARMY-SUP 36.0) ; pro-data: >=36.0 main combat army supply unlocks Zerg non-Mutalisk cg2 flank pack
 (define ZERG-FLANK-MIN-COHORT-SUP 6.0) ; pro-data: >=6.0 supply minimum Zerg mobile Ling/Roach/Baneling flank cohort
+(define PROTOSS-FLANK-MIN-ARMY-SUP 36.0) ; pro-data: >=36.0 pooled combat supply unlocks Protoss midgame cg2 flank prong
+(define PROTOSS-FLANK-MIN-COHORT-SUP 8.0) ; pro-data: >=8.0 supply (>=4 mobile gateway units) Protoss flank floor
+(define PROTOSS-FLANK-MAX-COHORT-SUP 12.0) ; pro-data: <=12.0 supply bounded Protoss flank ceiling preserves main core
+(define TERRAN-FLANK-MIN-ARMY-SUP 40.0) ; pro-data: >=40.0 pooled combat supply unlocks Terran midgame cg2 flank prong
+(define TERRAN-FLANK-MIN-COHORT-SUP 6.0) ; pro-data: >=6.0 supply minimum Terran mobile Bio/Hellion/Reaper flank cohort
+(define TERRAN-FLANK-MAX-COHORT-SUP 12.0) ; pro-data: <=12.0 supply bounded Terran flank ceiling preserves main core
+(define TERRAN-FLANK-MIN-BIO-UNITS 6) ; pro-data: >=6 Stim Marine/Marauder units form a durable Terran flank pack
+(define TERRAN-FLANK-MAX-UNITS 12) ; pro-data: <=12 units cap Terran Bio/Hellion flank pack to preserve main army core
 (define OBSERVER-CLOAK-STANDOFF-TILES 8.5)     ; physics: >=8.5t Observer standoff behind frontline outside Ghost/Viking AA inside 11t detect
 (define DOMINANT-ARMY-NO-RETREAT-PARITY 2.50) ; governor-param: >=2.50x global believed parity suppresses false retreat/stall latch
 (define DEATHBALL-HOLD-MIN-PARITY 0.75)       ; governor-param: <0.75x local parity holds ground army outside splash deathball
@@ -5768,7 +5776,8 @@
           20.0 ; pro-data: >=20 combat supply safe contain / raider core
           36.0)) ; pro-data: >=36 combat supply linked main army core
     (define main-army-linked?
-      (and (fl>= mp-msup min-mp-msup)
+      (and (not (eq? (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)) 'retreat))
+           (fl>= mp-msup min-mp-msup)
            (fl< mp-rsup 12.0)  ; pro-data: <12 unmerged reinforcement supply confirms convoy link-up
            (fl<= mp-msp80 (fl+ mp-cohere-r 6.0)))) ; physics: cohesive main ball spread bound
     (when (and (macro-tactical-intent-harass-enabled? intent)
@@ -5891,26 +5900,42 @@
                                 (fl>= chosen-sup MULTIPRONG-MIN-COHORT-SUPPLY))))
               (for ([ee (in-list chosen)])
                 (assign-tag! reg (fp-entry-tag ee) target-prong frame)))))))
-    ;; W49-OPEN-5, W55-P0-3, W61-P1-3D & W64-P1-4: Midgame (5:30-11:30, >=34 sup) + Mid/Late-Game (>=8:00, >=44 sup)
-    ;; + Unbreached 2+ Base Zerg (>=36 combat sup, pooled main+staging) non-Mutalisk CG 2 Flank Prong
+    ;; W49-OPEN-5, W55-P0-3, W61-P1-3D, W64-P1-4 & W67-P1-4: Midgame (5:30-11:30, >=34 sup) + Mid/Late-Game (>=8:00, >=44 sup)
+    ;; + Symmetric Cross-Race Unbreached 2+ Base Pooled main+staging CG 2 Flank Prongs (Zerg >=36, Protoss >=36, Terran >=40)
     (let* ([eff-army-sup (flmax mp-msup total-combat-sup)]
-           [zerg-midgame-unbreached?
-            (and (memq my-race '(Zerg zerg))
-                 (>= (length base-pts) 2) ; pro-data: >=2 bases (2-3+ base midgame Zerg economy)
+           [midgame-2base-unbreached?
+            (and (>= (length base-pts) 2) ; pro-data: >=2 bases midgame economy unlocks pooled main+staging flank prong
                  (not home-breach?))]
-           [zerg-runby-reinf-ents
-            (if zerg-midgame-unbreached?
+           [zerg-midgame-unbreached?
+            (and (memq my-race '(Zerg zerg)) midgame-2base-unbreached?)]
+           [protoss-midgame-unbreached?
+            (and (memq my-race '(Protoss protoss)) midgame-2base-unbreached?)]
+           [terran-midgame-unbreached?
+            (and (memq my-race '(Terran terran)) midgame-2base-unbreached?)]
+           [pooled-runby-reinf-ents
+            (if midgame-2base-unbreached?
                 (filter (lambda (ee) (not (unit-staging-hold? ee))) mp-reinf-ents)
                 '())]
-           [zerg-pooled-sup (fl+ mp-msup mp-rsup)]
-           [main-frag-commit-now?
-            (and (eq? (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)) 'commit)
-                 (fl> mp-msp80 (fl+ mp-cohere-r 6.0)))] ; physics: do not peel flank pack from a fragmented committing main-army
+           [pooled-combat-sup (fl+ mp-msup mp-rsup)]
+           [main-cur-st (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army))]
+           [main-frag-or-retreating?
+            (or (eq? main-cur-st 'retreat)
+                (fl> mp-msp80 (fl+ mp-cohere-r 6.0)))] ; physics: never peel flank pack from a fragmented or retreating main-army
            [zerg-3base-runby-ok?
             (and zerg-midgame-unbreached?
-                 (not main-frag-commit-now?)
+                 (not main-frag-or-retreating?)
                  (fl>= eff-army-sup ZERG-FLANK-MIN-ARMY-SUP) ; pro-data: >=36.0 main combat army unlocks non-Mutalisk cg2 flank
-                 (fl>= zerg-pooled-sup ZERG-FLANK-MIN-ARMY-SUP))] ; pro-data: >=36.0 pooled supply retains core army after 6+ sup flank
+                 (fl>= pooled-combat-sup ZERG-FLANK-MIN-ARMY-SUP))] ; pro-data: >=36.0 pooled supply retains core army after 6+ sup flank
+           [protoss-midgame-runby-ok?
+            (and protoss-midgame-unbreached?
+                 (not main-frag-or-retreating?)
+                 (fl>= eff-army-sup PROTOSS-FLANK-MIN-ARMY-SUP) ; pro-data: >=36.0 combat army unlocks Protoss pooled cg2 flank
+                 (fl>= pooled-combat-sup PROTOSS-FLANK-MIN-ARMY-SUP))] ; pro-data: >=36.0 pooled main+staging supply retains >=72% core
+           [terran-midgame-runby-ok?
+            (and terran-midgame-unbreached?
+                 (not main-frag-or-retreating?)
+                 (fl>= eff-army-sup TERRAN-FLANK-MIN-ARMY-SUP) ; pro-data: >=40.0 combat army unlocks Terran pooled cg2 flank
+                 (fl>= pooled-combat-sup TERRAN-FLANK-MIN-ARMY-SUP))] ; pro-data: >=40.0 pooled main+staging supply retains >=75% core
            [midgame-runby-ok?
             (and (>= frame MIDGAME-RUNBY-START-FRAME)
                  (<= frame MIDGAME-RUNBY-END-FRAME)
@@ -5922,8 +5947,10 @@
                  (fl>= eff-army-sup LATE-COUNTER-HARASS-MIN-ARMY-SUP)
                  (fl>= mp-msup (fl+ LATE-COUNTER-HARASS-MIN-RETAIN-SUP LATE-COUNTER-HARASS-MIN-COHORT-SUP)))])
       (when (and (macro-tactical-intent-harass-enabled? intent)
-                 (or zerg-3base-runby-ok? midgame-runby-ok? late-counter-harass-ok?)
+                 (or zerg-3base-runby-ok? protoss-midgame-runby-ok? terran-midgame-runby-ok?
+                     midgame-runby-ok? late-counter-harass-ok?)
                  (not home-breach?)
+                 (not main-frag-or-retreating?)
                  (not outer-siege-regroup?)
                  (not home-def-trickle-muster-hold?)
                  (not zero-army-endgame-cleanup?)
@@ -5931,15 +5958,20 @@
                  (not skirmish-mode?)
                  (not (eq? posture 'cheese-commit))
                  (null? (entries-for 'harass-prong-a))
-                 midgame-runby-target-xy)
-        (define r-tgt midgame-runby-target-xy)
+                 (or midgame-runby-target-xy outer-exp-1))
+        (define r-tgt (or midgame-runby-target-xy outer-exp-1))
         (define has-charge? (not (not (memq 'charge ally-upgrades))))
+        (define has-blink?
+          (not (not (or (memq 'blink ally-upgrades) (memq 'blink-tech ally-upgrades)))))
+        (define has-stim?
+          (not (not (or (memq 'stimpack ally-upgrades) (memq 'stim ally-upgrades)))))
         (define (pick-runby-group sym-list min-cnt min-sup max-sup min-retain
                                   #:pool [cand-pool mp-main-ents]
                                   #:pool-sup [pool-sup mp-msup]
                                   #:prefer-light? [prefer-light? #f]
                                   #:ignore-tenure? [ignore-tenure? #f]
-                                  #:combat-guard-dist [combat-guard-dist 18.0])
+                                  #:combat-guard-dist [combat-guard-dist 18.0]
+                                  #:max-cnt [max-cnt #f])
           (define raw
             (sort
              (filter (lambda (ee)
@@ -5979,12 +6011,13 @@
                                                    (if prefer-light?
                                                        (sort local-g0 fl< #:key (lambda (ee) (flmax 0.5 (fp-entry-sup ee))))
                                                        local-g0)])
-                                              (define-values (c-rev c-sup)
-                                                (for/fold ([acc '()] [cs 0.0]) ([ee (in-list local-g)])
+                                              (define-values (c-rev c-sup _c-cnt)
+                                                (for/fold ([acc '()] [cs 0.0] [cc 0]) ([ee (in-list local-g)])
                                                   (define us (flmax 0.5 (fp-entry-sup ee)))
-                                                  (if (fl<= (fl+ cs us) max-peel)
-                                                      (values (cons ee acc) (fl+ cs us))
-                                                      (values acc cs))))
+                                                  (if (and (fl<= (fl+ cs us) max-peel)
+                                                           (or (not max-cnt) (< cc max-cnt)))
+                                                      (values (cons ee acc) (fl+ cs us) (add1 cc))
+                                                      (values acc cs cc))))
                                               (define c-lst (reverse c-rev))
                                               (and (>= (length c-lst) min-cnt)
                                                    (fl>= c-sup min-sup)
@@ -5992,7 +6025,7 @@
                                  (or hit (seed-loop (cdr rem) (cons (cons sx sy) tested) (add1 n-tested)))))]))))))
         (define zerg-3base-chosen
           (and zerg-3base-runby-ok?
-               (let* ([z-pool (append zerg-runby-reinf-ents mp-main-ents)]
+               (let* ([z-pool (append pooled-runby-reinf-ents mp-main-ents)]
                       [z-fast-sup
                        (for/fold ([fs 0.0]) ([ee (in-list z-pool)])
                          (if (memq (fp-entry-sym ee) '(zergling baneling roach))
@@ -6002,31 +6035,96 @@
                       [z-prop-max-sup
                        (flmax 8.0 ; pro-data: >=8.0 sup floor fits >=6.0-sup Ling/Bane/Roach or 4-Roach flank pack at 36+ supply
                               (flmin (fl* 0.15 (flmax z-fast-sup eff-army-sup)) ; governor-param: 15% proportional fast mobile supply
-                                     (fl* 0.25 zerg-pooled-sup)))] ; governor-param: <=25% of pooled combat supply preserves core army
+                                     (fl* 0.25 pooled-combat-sup)))] ; governor-param: <=25% of pooled combat supply preserves core army
                       [z-min-retain
-                       (flmin 28.0 (fl* 0.72 zerg-pooled-sup))]) ; governor-param: retain >=72% (up to 28+ sup) in main army
+                       (flmin 28.0 (fl* 0.72 pooled-combat-sup))]) ; governor-param: retain >=72% (up to 28+ sup) in main army
                  (or (pick-runby-group '(zergling) 12 ZERG-FLANK-MIN-COHORT-SUP z-prop-max-sup z-min-retain ; pro-data: >=12 Lings (6.0+ sup) CG 2 flank
-                                       #:pool z-pool #:pool-sup zerg-pooled-sup
+                                       #:pool z-pool #:pool-sup pooled-combat-sup
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0) ; physics: 14.0t non-engaged peel guard
                      (pick-runby-group '(zergling baneling) 8 ZERG-FLANK-MIN-COHORT-SUP z-prop-max-sup z-min-retain ; pro-data: >=8 Ling/Bane (6.0+ sup) CG 2 flank
-                                       #:pool z-pool #:pool-sup zerg-pooled-sup #:prefer-light? #t
+                                       #:pool z-pool #:pool-sup pooled-combat-sup #:prefer-light? #t
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0)
                      (pick-runby-group '(zergling baneling roach) LATE-COUNTER-HARASS-MIN-UNITS
                                        ZERG-FLANK-MIN-COHORT-SUP z-prop-max-sup z-min-retain ; pro-data: >=4 mixed Ling/Bane/Roach (6.0+ sup) CG 2 flank
-                                       #:pool z-pool #:pool-sup zerg-pooled-sup #:prefer-light? #t
+                                       #:pool z-pool #:pool-sup pooled-combat-sup #:prefer-light? #t
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0)
                      (pick-runby-group '(roach) LATE-COUNTER-HARASS-MIN-UNITS
                                        8.0 z-prop-max-sup z-min-retain ; pro-data: >=4 Roaches (8.0+ sup) CG 2 flank
-                                       #:pool z-pool #:pool-sup zerg-pooled-sup
+                                       #:pool z-pool #:pool-sup pooled-combat-sup
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0)
                      (pick-runby-group '(zergling) 6 3.0 z-prop-max-sup z-min-retain ; pro-data: fallback >=6 Lings (3.0+ sup) when <12 Lings clustered
-                                       #:pool z-pool #:pool-sup zerg-pooled-sup
+                                       #:pool z-pool #:pool-sup pooled-combat-sup
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0)
                      (pick-runby-group '(zergling baneling) 6 3.0 z-prop-max-sup z-min-retain ; pro-data: fallback >=6 Ling/Bane (3.0+ sup)
-                                       #:pool z-pool #:pool-sup zerg-pooled-sup #:prefer-light? #t
+                                       #:pool z-pool #:pool-sup pooled-combat-sup #:prefer-light? #t
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0)))))
+        ;; W67-P1-4: Symmetric Protoss pooled main+staging midgame flank prong (PvZ/PvT/PvP)
+        ;; Pools Charge Zealots, Adepts, Dark Templar, and Blink Stalkers (>=4 units = 8..12 sup, retaining >=72% core)
+        (define protoss-midgame-chosen
+          (and protoss-midgame-runby-ok?
+               (let* ([p-pool (append pooled-runby-reinf-ents mp-main-ents)]
+                      [p-melee-raider-syms
+                       (append '(dark-templar adept) (if has-charge? '(zealot) '()))]
+                      [p-all-raider-syms
+                       (if has-blink? (append p-melee-raider-syms '(stalker)) p-melee-raider-syms)]
+                      [p-fast-sup
+                       (for/fold ([fs 0.0]) ([ee (in-list p-pool)])
+                         (if (memq (fp-entry-sym ee) p-all-raider-syms)
+                             (fl+ fs (flmax 0.5 (fp-entry-sup ee))) ; physics: >=0.5 minimum unit supply quantum
+                             fs))]
+                      [p-prop-max-sup
+                       (flmax PROTOSS-FLANK-MIN-COHORT-SUP
+                              (flmin PROTOSS-FLANK-MAX-COHORT-SUP
+                                     (flmin (fl* 0.15 (flmax p-fast-sup eff-army-sup)) ; governor-param: 15% proportional mobile raider supply
+                                            (fl* 0.28 pooled-combat-sup))))] ; governor-param: <=28% pooled supply retains >=72% core army
+                      [p-min-retain (fl* 0.72 pooled-combat-sup)]) ; governor-param: retain >=72% pooled combat supply in main core
+                 (or (pick-runby-group p-melee-raider-syms LATE-COUNTER-HARASS-MIN-UNITS
+                                       PROTOSS-FLANK-MIN-COHORT-SUP p-prop-max-sup p-min-retain
+                                       #:pool p-pool #:pool-sup pooled-combat-sup
+                                       #:ignore-tenure? #t #:combat-guard-dist 14.0) ; physics: 14.0t non-engaged peel guard
+                     (and has-blink?
+                          (pick-runby-group p-all-raider-syms LATE-COUNTER-HARASS-MIN-UNITS
+                                            PROTOSS-FLANK-MIN-COHORT-SUP p-prop-max-sup p-min-retain
+                                            #:pool p-pool #:pool-sup pooled-combat-sup
+                                            #:ignore-tenure? #t #:combat-guard-dist 14.0)))))) ; physics: 14.0t non-engaged peel guard
+        ;; W67-P1-4: Symmetric Terran pooled main+staging midgame flank prong (TvZ/TvP/TvT)
+        ;; Pools Hellions, Reapers, or Stim Marine/Marauder packs (6..12 Bio or >=4 Hellion/Reaper, >=40 sup, retaining >=75% core)
+        (define terran-midgame-chosen
+          (and terran-midgame-runby-ok?
+               (let* ([t-pool (append pooled-runby-reinf-ents mp-main-ents)]
+                      [t-all-raider-syms
+                       (if has-stim? '(hellion reaper marine marauder) '(hellion reaper))]
+                      [t-fast-sup
+                       (for/fold ([fs 0.0]) ([ee (in-list t-pool)])
+                         (if (memq (fp-entry-sym ee) t-all-raider-syms)
+                             (fl+ fs (flmax 0.5 (fp-entry-sup ee))) ; physics: >=0.5 minimum unit supply quantum
+                             fs))]
+                      [t-prop-max-sup
+                       (flmax 8.0 ; pro-data: >=8.0 sup floor fits 4-Hellion or 6..8-Bio flank pack at 40+ pooled supply
+                              (flmin TERRAN-FLANK-MAX-COHORT-SUP
+                                     (flmin (fl* 0.15 (flmax t-fast-sup eff-army-sup)) ; governor-param: 15% proportional mobile raider supply
+                                            (fl* 0.25 pooled-combat-sup))))] ; governor-param: <=25% pooled supply retains >=75% core army
+                      [t-min-retain (fl* 0.75 pooled-combat-sup)]) ; governor-param: retain >=75% pooled combat supply in main core
+                 (or (pick-runby-group '(hellion) LATE-COUNTER-HARASS-MIN-UNITS
+                                       8.0 t-prop-max-sup t-min-retain ; pro-data: >=4 Hellions (8.0+ sup) mobile outer runby
+                                       #:pool t-pool #:pool-sup pooled-combat-sup
+                                       #:ignore-tenure? #t #:combat-guard-dist 14.0 ; physics: 14.0t non-engaged peel guard
+                                       #:max-cnt TERRAN-FLANK-MAX-UNITS)
+                     (pick-runby-group '(hellion reaper) LATE-COUNTER-HARASS-MIN-UNITS
+                                       TERRAN-FLANK-MIN-COHORT-SUP t-prop-max-sup t-min-retain
+                                       #:pool t-pool #:pool-sup pooled-combat-sup #:prefer-light? #t
+                                       #:ignore-tenure? #t #:combat-guard-dist 14.0 ; physics: 14.0t non-engaged peel guard
+                                       #:max-cnt TERRAN-FLANK-MAX-UNITS)
+                     (and has-stim?
+                          (pick-runby-group '(marine marauder) TERRAN-FLANK-MIN-BIO-UNITS
+                                            TERRAN-FLANK-MIN-COHORT-SUP t-prop-max-sup t-min-retain
+                                            #:pool t-pool #:pool-sup pooled-combat-sup #:prefer-light? #t
+                                            #:ignore-tenure? #t #:combat-guard-dist 14.0 ; physics: 14.0t non-engaged peel guard
+                                            #:max-cnt TERRAN-FLANK-MAX-UNITS))))))
+        (define pooled-midgame-chosen
+          (or zerg-3base-chosen protoss-midgame-chosen terran-midgame-chosen))
         (define late-chosen
-          (and (not zerg-3base-chosen)
+          (and (not pooled-midgame-chosen)
                late-counter-harass-ok?
                (or (pick-runby-group '(zergling) LATE-COUNTER-HARASS-MIN-UNITS
                                      LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP)
@@ -6043,7 +6141,7 @@
                    (pick-runby-group '(dark-templar zealot adept) LATE-COUNTER-HARASS-MIN-UNITS
                                      LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP))))
         (define midgame-chosen
-          (and (not zerg-3base-chosen)
+          (and (not pooled-midgame-chosen)
                (not late-chosen)
                midgame-runby-ok?
                (or (pick-runby-group '(zergling) LATE-COUNTER-HARASS-MIN-UNITS
@@ -6061,7 +6159,7 @@
                    (and has-charge?
                         (pick-runby-group '(zealot) LATE-COUNTER-HARASS-MIN-UNITS
                                           MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)))))
-        (define runby-chosen (or zerg-3base-chosen late-chosen midgame-chosen))
+        (define runby-chosen (or pooled-midgame-chosen late-chosen midgame-chosen))
         (when (pair? runby-chosen)
           (for ([ee (in-list runby-chosen)])
             (assign-tag! reg (fp-entry-tag ee) 'harass-prong-a frame)))))

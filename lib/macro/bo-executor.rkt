@@ -2098,19 +2098,64 @@
     (and reactive-deescalate-to-macro?
          core-prereqs-ok?
          (>= frame BO-CHEESE-REC-HANDOFF-FR)))
+  (define ku-bo (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define cal-u-bo (owm-calibrated-unit-counts owm))
+  (define kb-bo (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define (bo-ecnt sym)
+    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
+         (ht-int ku-bo sym 0)
+         (ht-int cal-u-bo sym 0)))
+  (define (bo-ebcnt sym)
+    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
+         (ht-int kb-bo sym 0)))
+  (define e-reaper-bo
+    (max (bo-ecnt 'reaper)
+         (owm-recent-unit-peak-count owm 'reaper)))
+  (define e-marauder-bo (bo-ecnt 'marauder))
+  (define e-rax-bo (+ (bo-ebcnt 'barracks) (bo-ebcnt 'barracks-flying)))
+  (define e-rax-tl-bo (+ (bo-ebcnt 'barracks-techlab) (bo-ebcnt 'barracks-tech-lab)))
+  (define e-rax-rx-bo (bo-ebcnt 'barracks-reactor))
+  (define enemy-confirmed-air-bo?
+    (or (> (+ (bo-ecnt 'banshee) (bo-ecnt 'oracle) (bo-ecnt 'void-ray) (bo-ecnt 'phoenix)
+              (bo-ecnt 'mutalisk) (bo-ecnt 'battlecruiser) (bo-ecnt 'liberator) (bo-ecnt 'liberator-ag))
+           0)
+        (> (+ (bo-ebcnt 'stargate) (bo-ebcnt 'spire) (bo-ebcnt 'starport-techlab) (bo-ebcnt 'fusion-core))
+           0)))
+  (define enemy-confirmed-cloak-bo?
+    (or (and (frame-perception? fp)
+             (pair? (frame-perception-enemy-cloaked-or-burrowed fp)))
+        (> (+ (bo-ecnt 'banshee) (bo-ecnt 'dark-templar) (bo-ecnt 'ghost)
+              (bo-ecnt 'widow-mine) (bo-ecnt 'widow-mine-burrowed)
+              (bo-ecnt 'lurker) (bo-ecnt 'lurker-mp)
+              (bo-ecnt 'lurker-burrowed) (bo-ecnt 'lurker-mp-burrowed))
+           0)
+        (> (+ (bo-ebcnt 'dark-shrine) (bo-ebcnt 'ghost-academy)
+              (bo-ebcnt 'starport-techlab) (bo-ebcnt 'lurker-den) (bo-ebcnt 'lurker-den-mp))
+           0)))
+  (define protoss-reaper-rush-bo?
+    (protoss-early-reaper-rush-active?
+     race frame (bo-eval-world-live-units world)
+     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo))
+  (define protoss-reaper-expand-blocked-bo?
+    (protoss-reaper-rush-expand-blocked?
+     race frame (bo-eval-world-live-units world)
+     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo))
+
   (define handoff-safety-valve?
     (and core-prereqs-ok?
+         (not protoss-reaper-expand-blocked-bo?)
          (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
          (or (>= sec 360.0) ; pro-data: >= 6:00 (360.0s) hard upper bound on non-cheese opening BO lock
              (and (>= sec 210.0) ; pro-data: >= 3:30 post-tier-1 opening window
                   (>= (resource-ledger-avail-min ledger) 850))))) ; governor-param: >= 850M bank safety valve escapes stuck BO step
   (define eff-handoff?
-    (or (bo-front-result-handoff-active? raw-front)
-        cold-midgame-snapshot?
-        cheese-recovery-handoff?
-        reactive-recovery-handoff?
-        handoff-safety-valve?
-        (and (not switched-pb?) (macro-engine-state-bo-handoff-active? st))))
+    (and (not protoss-reaper-expand-blocked-bo?)
+         (or (bo-front-result-handoff-active? raw-front)
+             cold-midgame-snapshot?
+             cheese-recovery-handoff?
+             reactive-recovery-handoff?
+             handoff-safety-valve?
+             (and (not switched-pb?) (macro-engine-state-bo-handoff-active? st)))))
   (set-macro-engine-state-bo-handoff-active?! st eff-handoff?)
 
   ;; Acute home rush / multi-facility flood override if playbook lacks explicit reactive branch
@@ -2173,6 +2218,7 @@
           [(or (bo-scout-signals-enemy-cannon-rush? scouts)
                (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500)) ; pro-data: <= 3:20 early pool defense
                protoss-early-proxy-or-3rax-rush?
+               (and protoss-reaper-rush-bo? (not (bo-cheese-meta? prelim-cm))) ; pro-data: do not abort active proxy cheese solely from scouting enemy Barracks
                under-home-pressure?
                terran-proxy-undefended-breach?
                enemy-flood-rush?
@@ -2278,21 +2324,6 @@
                                     (append synth-backbone-chain
                                             (bo-handoff-spec-tech-chain raw-ho)))])
           raw-ho)))
-  (define ku-bo (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
-  (define cal-u-bo (owm-calibrated-unit-counts owm))
-  (define kb-bo (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
-  (define (bo-ecnt sym)
-    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
-         (ht-int ku-bo sym 0)
-         (ht-int cal-u-bo sym 0)))
-  (define (bo-ebcnt sym)
-    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
-         (ht-int kb-bo sym 0)))
-  (define e-reaper-bo (bo-ecnt 'reaper))
-  (define e-marauder-bo (bo-ecnt 'marauder))
-  (define e-rax-bo (+ (bo-ebcnt 'barracks) (bo-ebcnt 'barracks-flying)))
-  (define e-rax-tl-bo (+ (bo-ebcnt 'barracks-techlab) (bo-ebcnt 'barracks-tech-lab)))
-  (define e-rax-rx-bo (bo-ebcnt 'barracks-reactor))
   (define active-unbreached-terran-cheese-bo?
     (and (eq? race 'Terran)
          (bo-playbook? next-pb)
@@ -2307,16 +2338,6 @@
          (terran-defer-starport-vs-reaper-rush?
           race frame (bo-eval-world-live-units world)
           e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo)))
-  (define enemy-confirmed-air-bo?
-    (or (> (+ (bo-ecnt 'banshee) (bo-ecnt 'oracle) (bo-ecnt 'void-ray) (bo-ecnt 'phoenix)
-              (bo-ecnt 'mutalisk) (bo-ecnt 'battlecruiser) (bo-ecnt 'liberator) (bo-ecnt 'liberator-ag))
-           0)
-        (> (+ (bo-ebcnt 'stargate) (bo-ebcnt 'spire) (bo-ebcnt 'starport-techlab) (bo-ebcnt 'fusion-core))
-           0)))
-  (define protoss-reaper-rush-bo?
-    (protoss-early-reaper-rush-active?
-     race frame (bo-eval-world-live-units world)
-     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo))
   (define hold-premature-tvp-ghost-academy?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Protoss)
@@ -2341,31 +2362,51 @@
                                                            viking-fighter viking medivac banshee liberator
                                                            raven factory-techlab))))
                                           (bo-handoff-spec-tech-chain ho0))])]
-        [(and protoss-reaper-rush-bo? (not enemy-confirmed-air-bo?) (bo-handoff-spec? ho0))
+        [(and protoss-reaper-rush-bo? (bo-handoff-spec? ho0))
          (struct-copy bo-handoff-spec ho0
                       [tech-chain (filter (lambda (s)
-                                            (not (memq s '(stargate fleet-beacon robotics-facility
-                                                           robotics-bay templar-archive dark-shrine))))
-                                          (bo-handoff-spec-tech-chain ho0))])]
+                                            (not (protoss-reaper-rush-suppressed-sym?
+                                                  s
+                                                  #:enemy-confirmed-air? enemy-confirmed-air-bo?
+                                                  #:enemy-confirmed-cloak? enemy-confirmed-cloak-bo?)))
+                                          (bo-handoff-spec-tech-chain ho0))]
+                      [upgrade-chain (filter (lambda (s)
+                                               (not (protoss-reaper-rush-suppressed-sym?
+                                                     s
+                                                     #:enemy-confirmed-air? enemy-confirmed-air-bo?
+                                                     #:enemy-confirmed-cloak? enemy-confirmed-cloak-bo?)))
+                                             (bo-handoff-spec-upgrade-chain ho0))])]
         [else ho0])))
   (define eff-handoff-spec
-    (let ([raw-ho gated-handoff-spec])
-      (if (not unscouted-pvp-b3-hold?)
-          raw-ho
-          (let ([cap-b (max 2 (bo-eval-world-total-bases world))])
-            (if (bo-handoff-spec? raw-ho)
-                (let* ([orig-wc (bo-handoff-spec-worker-cap raw-ho)]
-                       [orig-rs (bo-handoff-spec-worker-cap-release-sec raw-ho)]
-                       [orig-mb (bo-handoff-spec-max-bases raw-ho)]
-                       [eff-wc (if (and orig-wc (> orig-rs 0.0) (>= sec orig-rs)) #f orig-wc)])
-                  (bo-handoff-spec (bo-handoff-spec-at-sexp raw-ho)
-                                   (bo-handoff-spec-base-comp raw-ho)
-                                   (bo-handoff-spec-tech-chain raw-ho)
-                                   (bo-handoff-spec-upgrade-chain raw-ho)
-                                   eff-wc
-                                   (max orig-rs b3-hold-max-sec)
-                                   (if orig-mb (min orig-mb cap-b) cap-b)))
-                (bo-handoff-spec #t (hasheq) synth-backbone-chain '() #f b3-hold-max-sec cap-b))))))
+    (let* ([raw-ho gated-handoff-spec]
+           [ho1
+            (if (not unscouted-pvp-b3-hold?)
+                raw-ho
+                (let ([cap-b (max 2 (bo-eval-world-total-bases world))])
+                  (if (bo-handoff-spec? raw-ho)
+                      (let* ([orig-wc (bo-handoff-spec-worker-cap raw-ho)]
+                             [orig-rs (bo-handoff-spec-worker-cap-release-sec raw-ho)]
+                             [orig-mb (bo-handoff-spec-max-bases raw-ho)]
+                             [eff-wc (if (and orig-wc (> orig-rs 0.0) (>= sec orig-rs)) #f orig-wc)])
+                        (bo-handoff-spec (bo-handoff-spec-at-sexp raw-ho)
+                                         (bo-handoff-spec-base-comp raw-ho)
+                                         (bo-handoff-spec-tech-chain raw-ho)
+                                         (bo-handoff-spec-upgrade-chain raw-ho)
+                                         eff-wc
+                                         (max orig-rs b3-hold-max-sec)
+                                         (if orig-mb (min orig-mb cap-b) cap-b)))
+                      (bo-handoff-spec #t (hasheq) synth-backbone-chain '() #f b3-hold-max-sec cap-b))))])
+      (if (not protoss-reaper-rush-bo?)
+          ho1
+          (let ([cap-pr (max 1 (bo-eval-world-total-bases world))]
+                [rel-pr 360.0]) ; pro-data: <= 6:00 (360.0s) anti-Reaper expand cap release ceiling
+            (if (bo-handoff-spec? ho1)
+                (let ([orig-mb (bo-handoff-spec-max-bases ho1)]
+                      [orig-rs (bo-handoff-spec-worker-cap-release-sec ho1)])
+                  (struct-copy bo-handoff-spec ho1
+                               [worker-cap-release-sec (max orig-rs rel-pr)]
+                               [max-bases (if orig-mb (min orig-mb cap-pr) cap-pr)]))
+                (bo-handoff-spec #t (hasheq) '() '() #f rel-pr cap-pr))))))
 
   (define front-branch-reason
     (let ([raw-br (or (bo-front-result-branched-reason raw-front)
@@ -2374,13 +2415,25 @@
                (not (memq raw-br '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend))))
           'cheese-fallback-followup
           raw-br)))
+  (define eff-frontier-steps
+    (cond
+      [eff-handoff? '()]
+      [protoss-reaper-rush-bo?
+       (filter (lambda (s)
+                 (and (not (eq? (bo-step-kind s) 'expand))
+                      (not (protoss-reaper-rush-suppressed-sym?
+                            (bo-step-target-sym s)
+                            #:enemy-confirmed-air? enemy-confirmed-air-bo?
+                            #:enemy-confirmed-cloak? enemy-confirmed-cloak-bo?))))
+               (bo-front-result-frontier-steps raw-front))]
+      [else (bo-front-result-frontier-steps raw-front)]))
   (define front
     (bo-front-result
      (if (and cross-reactive-deescalated-ho? eff-handoff?) std-macro-pb next-pb)
      front-branch-reason
      eff-handoff?
      eff-forced-posture
-     (if eff-handoff? '() (bo-front-result-frontier-steps raw-front))
+     eff-frontier-steps
      (if eff-handoff? 0 (bo-front-result-active-gas-pull-count raw-front))
      (bo-front-result-energy-hints raw-front)
      eff-handoff-spec))
@@ -2425,14 +2478,64 @@
   (when (and defer-robo-vs-mass-reapers?
              (not protoss-reaper-rush-bo?) ; physics: keep Protoss anti-Reaper hold active until >= 6 Stalkers/Adepts under >= 3 early Reapers
              core-prereqs-ok?
-             (>= (+ (ht-int (bo-eval-world-live-units world) 'stalker 0)
-                    (ht-int (bo-eval-world-live-units world) 'adept 0))
-                 4)) ; pro-data: >= 4 live Stalkers/Adepts graduates reactive anti-Reaper opening to macro expand handoff
+             (>= (protoss-reaper-rush-ranged-count (bo-eval-world-live-units world))
+                 PROTOSS-REAPER-EXPAND-MIN-RANGED)) ; pro-data: >= 4 live Stalkers/Adepts graduates reactive anti-Reaper opening to macro expand handoff
     (set-macro-engine-state-bo-handoff-active?! st #t))
-  ;; W65-P0-2 (#5188737): Protoss Main mineral-line Shield Battery under >= 3 early Reapers before 5:00.
+  ;; W67-P0-1: Under active Protoss 3-Rax Mass Reaper rush (`protoss-reaper-rush-bo?`),
+  ;; suppress Observer/Robo/Twilight slot usage and prune speculative Stage-1 Pylon bloat
+  ;; when >= 4 free supply or an in-progress Pylon already exists so Gateway #2/#3 & Stalkers fire first.
+  (when protoss-reaper-rush-bo?
+    (when (and (not enemy-confirmed-cloak-bo?)
+               (= (+ e-marauder-bo (bo-ecnt 'siege-tank) (bo-ecnt 'siege-tank-sieged) (bo-ecnt 'cyclone)) 0))
+      (hash-set! (resource-ledger-open-slots ledger) 'robotics-facility 0))
+    (hash-set! (resource-ledger-open-slots ledger) 'twilight-council 0)
+    (define sup-free-pr
+      (- (macro-step-input-supply-cap input) (macro-step-input-supply-used input)))
+    (define in-prog-pylons-pr
+      (max 0 (- (count-equivalent-structures (bo-eval-world-total-buildings world) 'pylon)
+                (count-equivalent-structures (bo-eval-world-ready-buildings world) 'pylon))))
+    (when (or (>= sup-free-pr 4) ; physics: >= 4 free supply covers 2 Stalkers without speculative Pylon
+              (> in-prog-pylons-pr 0)) ; physics: in-progress Pylon already incoming
+      (define (speculative-pylon-req? rq)
+        (and (eq? (ledger-request-id rq) 'pylon)
+             (not (eq? (ledger-request-reason rq) 'supply-unblock))))
+      (define rev-ords-pr (reverse (resource-ledger-committed-orders ledger)))
+      (define kept-ords-pr
+        (for/fold ([acc '()]) ([rq (in-list rev-ords-pr)])
+          (cond
+            [(speculative-pylon-req? rq)
+             (set-resource-ledger-avail-min!
+              ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
+             (set-resource-ledger-avail-gas!
+              ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
+             (define pslot-pr (ledger-request-producer-slot rq))
+             (when (symbol? pslot-pr)
+               (define sl-pr (resource-ledger-open-slots ledger))
+               (hash-set! sl-pr pslot-pr (+ (ht-int sl-pr pslot-pr 0) (max 1 (ledger-request-count rq)))))
+             acc]
+            [else (cons rq acc)])))
+      (when (< (length kept-ords-pr) (length rev-ords-pr))
+        (set-resource-ledger-committed-orders! ledger kept-ords-pr))
+      (define cur-resv-pr (resource-ledger-reservations ledger))
+      (define kept-resv-pr
+        (filter (lambda (rv) (not (speculative-pylon-req? (ledger-reservation-req rv))))
+                cur-resv-pr))
+      (when (< (length kept-resv-pr) (length cur-resv-pr))
+        (define-values (_cm-pr _cg-pr rebuilt-pr)
+          (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-resv-pr)])
+            (define rq (ledger-reservation-req rv))
+            (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
+            (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
+            (values ncm ncg
+                    (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
+                          acc))))
+        (set-resource-ledger-reservations! ledger (reverse rebuilt-pr))
+        (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))))
+  ;; W65-P0-2 + W67-P0-1: Protoss Main mineral-line Shield Battery under >= 3 early Reapers or 3-Rax Reaper before 5:00.
   (when (and (eq? race 'Protoss)
              (<= frame EARLY-REAPER-RUSH-MAX-FRAME)
-             (>= e-reaper-bo PROTOSS-REAPER-BATTERY-MIN-REAPERS)
+             (or (>= e-reaper-bo PROTOSS-REAPER-BATTERY-MIN-REAPERS)
+                 protoss-reaper-rush-bo?)
              (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'cybernetics-core) 0))
     (define main-xy-pb (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
     (define has-main-batt-bo?
@@ -2461,25 +2564,59 @@
                           'reaper-rush-main-battery))
         (unless (ledger-try-commit! ledger sbreq-bo)
           (ledger-reserve! ledger (struct-copy ledger-request sbreq-bo [tier 'T1-core]))))))
+  ;; Fill ALL open Gateway / WarpGate slots with Stalkers (or Adepts when 25..49G) up to 6 standing defenders.
   (when (and (or defer-robo-vs-mass-reapers? protoss-reaper-rush-bo?)
-             (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'cybernetics-core) 0)
-             (< (+ (ht-int (bo-eval-world-live-units world) 'stalker 0)
-                   (ht-int (bo-eval-world-live-units world) 'adept 0))
-                PROTOSS-REAPER-STAB-RANGED))
-    (define p-def-sym
-      (if (and (< (resource-ledger-avail-gas ledger) 50) ; sc2-constant: Stalker requires 50G; Adept requires 25G
-               (>= (resource-ledger-avail-gas ledger) 25))
-          'adept
-          'stalker))
-    (define snode (lookup-sc2-tech-node p-def-sym))
-    (define sslot (and snode (resolve-producer-slot-for-node ledger p-def-sym)))
-    (when (and snode sslot (> (ledger-open-slot-count ledger sslot) 0))
-      (ledger-try-commit!
-       ledger
-       (ledger-request p-def-sym 'bo 'T0-survival (tech-node-action-kind snode)
-                       (sc2-tech-node-min-cost snode) (sc2-tech-node-gas-cost snode)
-                       (sc2-tech-node-supply-cost snode) sslot
-                       (tech-node-slot-duration-sec snode) 1 #f 'anti-reaper-stalker))))
+             (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'cybernetics-core) 0))
+    (define init-ranged-pr (protoss-reaper-rush-ranged-count (bo-eval-world-live-units world)))
+    (let loop-ranged ([have-r init-ranged-pr])
+      (when (< have-r PROTOSS-REAPER-STAB-RANGED)
+        (define p-def-sym
+          (if (and (< (resource-ledger-avail-gas ledger) 50) ; sc2-constant: Stalker requires 50G; Adept requires 25G
+                   (>= (resource-ledger-avail-gas ledger) 25)) ; sc2-constant: 25G Adept gas cost
+              'adept
+              'stalker))
+        (define snode (lookup-sc2-tech-node p-def-sym))
+        (define sslot (and snode (resolve-producer-slot-for-node ledger p-def-sym)))
+        (when (and snode sslot (> (ledger-open-slot-count ledger sslot) 0))
+          (when (ledger-try-commit!
+                 ledger
+                 (ledger-request p-def-sym 'bo 'T0-survival (tech-node-action-kind snode)
+                                 (sc2-tech-node-min-cost snode) (sc2-tech-node-gas-cost snode)
+                                 (sc2-tech-node-supply-cost snode) sslot
+                                 (tech-node-slot-duration-sec snode) 1 #f 'anti-reaper-stalker))
+            (loop-ranged (add1 have-r)))))))
+  ;; W67-P0-1: Promote T0-survival Gateway #2 and Gateway #3 (up to 3 total Gateways) ahead of
+  ;; expand / excess pylon bloat so Gateway throughput scales from 1 -> 3 Stalkers per cycle.
+  (when (and protoss-reaper-rush-bo?
+             (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'pylon) 0)
+             (> (count-equivalent-structures
+                 (bo-eval-world-total-buildings (world-with-ledger-commits world ledger))
+                 'cybernetics-core)
+                0))
+    (define main-xy-gw (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
+    (define gwnode-pr (lookup-sc2-tech-node 'gateway))
+    (when gwnode-pr
+      (define init-gw-pr
+        (count-equivalent-structures
+         (bo-eval-world-total-buildings (world-with-ledger-commits world ledger))
+         'gateway))
+      (let loop-gw ([tot-gw init-gw-pr])
+        (when (< tot-gw PROTOSS-REAPER-TARGET-GATEWAYS)
+          (hash-set! directives-ht 'gateway (bo-directives #f 0 #f 'main #f #t))
+          (define gwreq-pr
+            (ledger-request 'gateway 'bo 'T0-survival 'build
+                            (sc2-tech-node-min-cost gwnode-pr) 0 0 'worker
+                            (tech-node-slot-duration-sec gwnode-pr) 1 main-xy-gw
+                            'reaper-rush-accel-gateway))
+          (cond
+            [(ledger-try-commit! ledger gwreq-pr)
+             (loop-gw (add1 tot-gw))]
+            [else
+             (define open-gw-pr
+               (+ (ledger-open-slot-count ledger 'gateway)
+                  (ledger-open-slot-count ledger 'warp-gate)))
+             (define gw-resv-tier (if (= open-gw-pr 0) 'T0-survival 'T1-core))
+             (ledger-reserve! ledger (struct-copy ledger-request gwreq-pr [tier gw-resv-tier]))])))))
   ;; Terran anti-Reaper immediate Factory Hellions (`factory-naked` / `factory-reactor`) BEFORE Bunker/Rax #2
   ;; so Hellion #1 never starves behind 150M Barracks #2 when Factory sits idle. Once Hellion #1 stands
   ;; (`live-hellions >= 1`) and >= 50G is ready on a bare Factory, yield `factory-naked` to attach `factory-reactor`
@@ -2929,6 +3066,16 @@
             (unless (ledger-try-commit! ledger preq-inj)
               (ledger-reserve! ledger preq-inj))))))
 
+    (define active-base-breach?
+      (and (frame-perception? fp)
+           (fp-enemy-near-th-26? fp)
+           real-home-threat?
+           (>= home-val-34 BO-HOME-THREAT-VAL-34)))
+    (define contested-base-breach?
+      (and active-base-breach?
+           (>= home-val-34
+               (* BO-BREACH-CONTESTED-RATIO
+                  (max BO-BREACH-MIN-DEFENDER-VAL (fp-ally-army-val fp))))))
     ;; Disjoint Natural-Expand Lookahead: when still on 1 base (`total-bases == 1`) in a non-cheese,
     ;; non-rush opening and ALL prior `'worker` building steps before the natural `'expand` step are
     ;; already started (e.g. PvP `[22 expand]` sitting behind `[@cyber stalker]` + `[@cyber warpgate]`
@@ -2960,6 +3107,29 @@
                    #f]
                   [else
                    (scan-nat (cdr rem) #f)])]))))
+    ;; W67-P0-1: Non-Proxy 2-Rax Natural Unlock on `PvT-ANTI-1BASE-PROXY`:
+    ;; when enemy Barracks are scouted inside the enemy main (no proxy, no active home breach,
+    ;; not 3-Rax Reaper), surface `[24 expand]` once Cyber Core is started so Natural does not
+    ;; stall to 4:22 behind 2nd Stalker/Battery while floating minerals.
+    (define pvt-nonproxy-nat-expand-step
+      (and (not disjoint-nat-expand-step)
+           (bo-playbook? next-pb)
+           (eq? (bo-playbook-id next-pb) 'PvT-ANTI-1BASE-PROXY)
+           (= (bo-eval-world-total-bases w-pre-exec) 1)
+           (not protoss-reaper-rush-bo?)
+           (not active-base-breach?)
+           (not real-home-threat?)
+           (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
+           (not (bo-scout-signals-enemy-worker-rush? scouts))
+           (not (bo-scout-signals-enemy-cannon-rush? scouts))
+           (> (count-equivalent-structures (bo-eval-world-total-buildings w-pre-exec) 'cybernetics-core) 0)
+           (not (ormap (lambda (s) (eq? (bo-step-kind s) 'expand)) base-frontier))
+           (findf (lambda (s)
+                    (and (eq? (bo-step-kind s) 'expand)
+                         (not (bo-step-satisfied? s w-pre-exec #f #f))
+                         (bo-step-trigger-ready? s w-pre-exec)
+                         (bo-step-prereqs-ready? s w-pre-exec)))
+                  (bo-playbook-steps next-pb))))
     ;; W62-P0-1B: Disjoint staging lookahead for 2-base timing playbooks:
     ;; - Protoss `two-base-timing`: surface ready `charge` ('twilight-council) & `warp-prism` ('robotics-facility)
     ;;   alongside Gateway steps so WarpPrism & Charge never wait behind 6 Gateways (#5188729).
@@ -2993,6 +3163,7 @@
     (define exec-steps
       (append base-frontier
               (if disjoint-nat-expand-step (list disjoint-nat-expand-step) '())
+              (if pvt-nonproxy-nat-expand-step (list pvt-nonproxy-nat-expand-step) '())
               disjoint-timing-extra-steps))
 
     (let loop-steps ([steps exec-steps]
@@ -3030,16 +3201,6 @@
         ;; Under active home rush defense, yield greedy econ steps (`expand`, `orbital-command`,
         ;; `refinery`), and when contested/outnumbered inside 26t of our base (`contested-base-breach?`),
         ;; skip non-essential tech/air steps (such as `starport` / `raven`) even on reactive playbooks!
-        (define active-base-breach?
-          (and (frame-perception? fp)
-               (fp-enemy-near-th-26? fp)
-               real-home-threat?
-               (>= home-val-34 BO-HOME-THREAT-VAL-34)))
-        (define contested-base-breach?
-          (and active-base-breach?
-               (>= home-val-34
-                   (* BO-BREACH-CONTESTED-RATIO
-                      (max BO-BREACH-MIN-DEFENDER-VAL (fp-ally-army-val fp))))))
         (define reactive-defense-pb?
           (or (and (bo-front-result-branched-reason front)
                    (not cheese-followup-active?))
@@ -3054,11 +3215,23 @@
                    (eq? raw-sym 'factory-techlab))
               (and protoss-reaper-rush-bo?
                    (or (eq? (bo-step-kind step) 'expand)
-                       (and (not enemy-confirmed-air-bo?)
-                            (memq raw-sym '(stargate fleet-beacon void-ray phoenix oracle tempest carrier)))
-                       (memq raw-sym '(robotics-bay templar-archive dark-shrine))))
+                       (protoss-reaper-rush-suppressed-sym?
+                        raw-sym
+                        #:enemy-confirmed-air? enemy-confirmed-air-bo?
+                        #:enemy-confirmed-cloak? enemy-confirmed-cloak-bo?)))
               (and defer-robo-vs-mass-reapers?
                    (memq raw-sym '(robotics-facility observer immortal warp-prism robotics-bay)))
+              ;; W67-P0-1: On `PvT-ANTI-1BASE-PROXY`, still hold `[24 expand]` while an active home
+              ;; breach is present (or pre-200s proxy threat without safe natural), while allowing
+              ;; non-proxy in-base 2-Rax to unlock Natural promptly.
+              (and (bo-playbook? next-pb)
+                   (eq? (bo-playbook-id next-pb) 'PvT-ANTI-1BASE-PROXY)
+                   (eq? (bo-step-kind step) 'expand)
+                   (or active-base-breach?
+                       (and (< frame 4480) ; pro-data: < 200.0s (4480f) hold Natural vs active home/proxy threat
+                            (or real-home-threat?
+                                (and (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+                                     (not (bo-eval-world-natural-safe? world)))))))
               (and contested-base-breach?
                    (not (breach-essential-sym? raw-sym)))
               (and (memq eff-forced-posture '(defend-worker-rush defend-rush))
@@ -3208,10 +3381,12 @@
                        (and (eq? eff-sym 'factory-techlab) (not (eq? raw-sym 'cyclone)))))
               (when (pair? (cdr steps))
                 (loop-steps (cdr steps) blocked-slots))]
-             ;; Skip greedy Protoss `stargate` prereq repair under >= 3 early Reapers
+             ;; Skip greedy Protoss tech/support prereq repair under >= 3 early Reapers or 3-Rax Reaper
              [(and protoss-reaper-rush-bo?
-                   (not enemy-confirmed-air-bo?)
-                   (memq eff-sym '(stargate fleet-beacon)))
+                   (protoss-reaper-rush-suppressed-sym?
+                    eff-sym
+                    #:enemy-confirmed-air? enemy-confirmed-air-bo?
+                    #:enemy-confirmed-cloak? enemy-confirmed-cloak-bo?))
               (when (pair? (cdr steps))
                 (loop-steps (cdr steps) blocked-slots))]
              ;; Skip `factory-techlab` prereq repair while stabilizing with Hellions vs >= 2 Reapers (except Cyclone)

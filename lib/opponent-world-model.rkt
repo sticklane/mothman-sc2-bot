@@ -111,6 +111,7 @@
          owm-signals-capital-air-share
          owm-calibrated-upgrades
          owm-calibrated-unit-counts
+         owm-recent-unit-peak-count
          owm-tech-posterior-entropy
          owm-offensive-map-pin?
          owm-scenario-weights
@@ -365,6 +366,31 @@
     [(opponent-world-model? x) (hash-ref owm-l86-ring-state-table x #f)]
     [(opponent-world-summary? x) (hash-ref owm-summary-l86-ring-state-table x #f)]
     [else #f]))
+
+;; Decayed recent observed/killed unit peak for `unit-sym` (retains multi-Reaper
+;; rush recognition across waves before 5:00 even when earlier waves are killed).
+(define (owm-recent-unit-peak-count x unit-sym [max-age-sec 180.0])
+  (define st (owm-l86-ring-state x))
+  (define rc (and (hash? st) (hash-ref st 'recent-comp-weights #f)))
+  (define p (and (hash? rc) (hash-ref rc unit-sym #f)))
+  (define killed-ht (and (hash? st) (hash-ref st 'killed-unit-counts #f)))
+  (define killed-cnt (if (hash? killed-ht) (hash-ref killed-ht unit-sym 0) 0))
+  (define fr
+    (cond
+      [(opponent-world-summary? x) (opponent-world-summary-frame x)]
+      [(opponent-world-model? x)
+       (define ls (opponent-world-model-last-summary x))
+       (if ls (opponent-world-summary-frame ls) 0)]
+      [else 0]))
+  (define decayed-peak
+    (if (and (pair? p) (real? (car p)) (exact-integer? (cdr p)))
+        (let ([age-s (/ (exact->inexact (max 0 (- fr (cdr p)))) 22.4)]) ; physics: 22.4 Faster loops/sec
+          (if (<= age-s max-age-sec)
+              (inexact->exact (floor (* (max 0.0 (exact->inexact (car p)))
+                                        (expt 0.5 (/ age-s 150.0))))) ; physics: 150s fog decay half-life
+              0))
+        0))
+  (max decayed-peak (if (<= fr 6720) killed-cnt 0))) ; pro-data: <= 5:00 early rush retains cumulative killed rushers across waves
 
 (define (extract-pad-xy p)
   (cond
@@ -1569,6 +1595,9 @@
             (define abtype (unit-type-sym ab))
             (when (and (exact-integer? atag)
                        (> atag 0) ; physics: valid positive SC2 tag
+                       (not (eq? abtype 'creep-tumor-burrowed))
+                       (not (eq? abtype 'creep-tumor))
+                       (not (eq? abtype 'creep-tumor-queen))
                        (not (set-member? dead-tags-this-step atag))
                        (not (set-member? seen-cand-tags atag))
                        (not (attrition-excluded-unit-hash? ab abtype)))
@@ -4548,16 +4577,24 @@
                    (and (real? cr) (<= cr 250))) ; physics: <= 250 M/min mined-out mineral collection rate
                  (let ([mps (hash-ref obs 'mineral-patches #f)])
                    (and (list? mps) (pair? ally-bldgs)
-                        (<= (for/sum ([m (in-list mps)] #:when (hash? m))
-                              (define mx (exact->inexact (hash-ref m 'x -9999.0)))
-                              (define my (exact->inexact (hash-ref m 'y -9999.0)))
-                              (if (for/or ([ab (in-list ally-bldgs)]
-                                           #:when (and (hash? ab)
-                                                       (hash-has-key? TOWNHALL-SYM-SET (sc2-canonical-structure-sym (unit-type-sym ab)))))
-                                    (<= (dist2 mx my (exact->inexact (hash-ref ab 'x 9999.0)) (exact->inexact (hash-ref ab 'y 9999.0))) 121.0)) ; physics: 11.0t^2 TH mineral ring
-                                  (max 0 (inexact->exact (round (exact->inexact (or (hash-ref m 'mineral-contents #f) (hash-ref m 'contents 0))))))
-                                  0))
-                            200))) ; physics: <= 200 remaining minerals across all owned bases
+                        (let ([th-pts
+                               (for/list ([ab (in-list ally-bldgs)]
+                                          #:when (and (hash? ab)
+                                                      (let ([ut (unit-type-sym ab)])
+                                                        (and (not (eq? ut 'creep-tumor-burrowed))
+                                                             (not (eq? ut 'creep-tumor))
+                                                             (not (eq? ut 'creep-tumor-queen))
+                                                             (hash-has-key? TOWNHALL-SYM-SET (sc2-canonical-structure-sym ut))))))
+                                 (cons (exact->inexact (hash-ref ab 'x 9999.0))
+                                       (exact->inexact (hash-ref ab 'y 9999.0))))])
+                          (<= (for/sum ([m (in-list mps)] #:when (hash? m))
+                                (define mx (exact->inexact (hash-ref m 'x -9999.0)))
+                                (define my (exact->inexact (hash-ref m 'y -9999.0)))
+                                (if (for/or ([tp (in-list th-pts)])
+                                      (<= (dist2 mx my (car tp) (cdr tp)) 121.0)) ; physics: 11.0t^2 TH mineral ring
+                                    (max 0 (inexact->exact (round (exact->inexact (or (hash-ref m 'mineral-contents #f) (hash-ref m 'contents 0))))))
+                                    0))
+                              200)))) ; physics: <= 200 remaining minerals across all owned bases
                  (and (>= frame 26880) (> ally-combat-sup-now 0.0)))))) ; pro-data: >= 20:00 endgame sweep with surviving units
   (define prev-step-f (hash-ref ring-st 'prev-silence-step-frame -1))
   (define step-dt-clamped
@@ -4695,7 +4732,11 @@
           1 0)))
   (define ally-ths-in-obs
     (+ (for/sum ([ab (in-list ally-bldgs)] #:when (hash? ab))
-         (if (and (hash-has-key? TOWNHALL-SYM-SET (sc2-canonical-structure-sym (unit-type-sym ab)))
+         (define abt (unit-type-sym ab))
+         (if (and (not (eq? abt 'creep-tumor-burrowed))
+                  (not (eq? abt 'creep-tumor))
+                  (not (eq? abt 'creep-tumor-queen))
+                  (hash-has-key? TOWNHALL-SYM-SET (sc2-canonical-structure-sym abt))
                   (>= (exact->inexact (hash-ref ab 'build-progress 1.0)) 0.99)) ; physics: completed TownHall
              1 0))
        (for/sum ([au (in-list ally-units)] #:when (hash? au))

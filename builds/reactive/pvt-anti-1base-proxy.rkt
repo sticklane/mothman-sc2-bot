@@ -18,7 +18,7 @@
    [@cyber warp-gate-research]
    [@cyber shield-battery #:placement main]
    [23  gateway]
-   [24  expand           #:when (natural-safe?) #:parallel #t]
+   [24  expand           #:when (or (natural-safe?) (time>= 200.0)) #:parallel #t] ; pro-data: unlock Natural when safe or >= 200s without active home breach
    [26  robotics-facility]
    [@robo observer]
    [@robo immortal 2     #:chrono #t]

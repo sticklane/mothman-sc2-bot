@@ -5222,9 +5222,9 @@
 
 (define V2-MORPH-SYM-BY-ABILITY
   (make-immutable-hasheqv
-   '((4121 . baneling) (2330 . ravager) (2332 . lurker) (1372 . brood-lord)
+   '((80 . baneling) (4121 . baneling) (2330 . ravager) (2332 . lurker) (1372 . brood-lord)
      (1448 . overseer) (2708 . overlord-transport)
-     (1216 . lair) (1218 . hive) (1220 . greater-spire)
+     (1216 . lair) (1218 . hive) (1220 . greater-spire) (2112 . lurker-den)
      (1450 . planetary-fortress) (1516 . orbital-command)
      (1518 . warp-gate) (1520 . gateway))))
 
@@ -5236,7 +5236,8 @@
      (1283 . muscular-augments) (1284 . hydralisk-frenzy)
      (3709 . adaptive-talons) (3710 . lurker-range)
      (265 . chitinous-plating) (263 . anabolic-synthesis)
-     (1225 . burrow) (1223 . pneumatized-carapace) (1455 . neural-parasite)
+     (1225 . burrow) (1223 . pneumatized-carapace)
+     (1455 . neural-parasite) (1456 . locust-lifetime-increase) (1457 . microbial-shroud)
      (1186 . zerg-melee-weapons-1) (1187 . zerg-melee-weapons-2) (1188 . zerg-melee-weapons-3)
      (1192 . zerg-missile-weapons-1) (1193 . zerg-missile-weapons-2) (1194 . zerg-missile-weapons-3)
      (1189 . zerg-ground-armor-1) (1190 . zerg-ground-armor-2) (1191 . zerg-ground-armor-3)
@@ -5246,8 +5247,9 @@
      (761 . infernal-preigniter) (764 . drilling-claws)
      (765 . lock-on-range) (766 . smart-servos)
      (769 . cyclone-lock-on-damage) (770 . hurricane-thrusters)
-     (650 . hi-sec-auto-tracking) (790 . banshee-cloak)
-     (799 . hyperflight-rotors) (807 . interference-matrix)
+     (650 . hi-sec-auto-tracking) (651 . terran-building-armor) (655 . neosteel-frame)
+     (790 . banshee-cloak) (792 . caduceus-reactor) (793 . corvid-reactor)
+     (799 . hyperflight-rotors) (805 . advanced-ballistics) (807 . interference-matrix)
      (1533 . advanced-ballistics) (1535 . caduceus-reactor)
      (820 . personal-cloaking) (1532 . weapon-refit)
      (652 . terran-infantry-weapons-1) (653 . terran-infantry-weapons-2) (654 . terran-infantry-weapons-3)
@@ -5255,13 +5257,18 @@
      (855 . terran-vehicle-weapons-1) (856 . terran-vehicle-weapons-2) (857 . terran-vehicle-weapons-3)
      (864 . terran-vehicle-and-ship-plating-1) (865 . terran-vehicle-and-ship-plating-2) (866 . terran-vehicle-and-ship-plating-3)
      (2297 . terran-vehicle-and-ship-plating-1) (2298 . terran-vehicle-and-ship-plating-2) (2299 . terran-vehicle-and-ship-plating-3)
-     (3700 . terran-vehicle-and-ship-plating-1)
+     (3692 . protoss-air-armor-1) (3693 . protoss-air-weapons-1) (3694 . protoss-ground-armor-1)
+     (3695 . protoss-ground-weapons-1) (3696 . protoss-shields-1) (3697 . terran-infantry-armor-1)
+     (3698 . terran-infantry-weapons-1) (3699 . terran-ship-weapons-1)
+     (3700 . terran-vehicle-and-ship-plating-1) (3701 . terran-vehicle-weapons-1)
+     (3702 . zerg-flyer-armor-1) (3703 . zerg-flyer-weapons-1) (3704 . zerg-ground-armor-1)
+     (3705 . zerg-melee-weapons-1) (3706 . zerg-missile-weapons-1)
      (861 . terran-ship-weapons-1) (862 . terran-ship-weapons-2) (863 . terran-ship-weapons-3)
      (1568 . warp-gate-research) (1571 . hallucination)
      (1592 . charge) (1593 . blink) (1594 . resonating-glaives)
      (1126 . psi-storm) (2720 . shadow-stride) (1097 . extended-thermal-lance)
      (1093 . gravitic-booster) (1094 . gravitic-drive)
-     (46 . anion-pulse-crystals) (48 . flux-vanes) (49 . tectonic-destabilizers)
+     (44 . interceptor-graviton-catapult) (46 . anion-pulse-crystals) (48 . flux-vanes) (49 . tectonic-destabilizers)
      (1062 . protoss-ground-weapons-1) (1063 . protoss-ground-weapons-2) (1064 . protoss-ground-weapons-3)
      (1065 . protoss-ground-armor-1) (1066 . protoss-ground-armor-2) (1067 . protoss-ground-armor-3)
      (1068 . protoss-shields-1) (1069 . protoss-shields-2) (1070 . protoss-shields-3)
@@ -5310,7 +5317,8 @@
      (3687 . blink) (1442 . blink-stalker) (2700 . shadow-stride)
      (2544 . adept-phase-shift) (2346 . purification-nova)
      (2146 . oracle-revelation) (2505 . stasis-ward)
-     (2244 . time-warp) (3757 . mass-recall) (142 . mothership-mass-recall)
+     (2244 . time-warp) (3757 . mass-recall) (3686 . mass-recall)
+     (142 . mothership-mass-recall) (2368 . mothership-mass-recall)
      (74 . fungal-growth) (4111 . microbial-shroud)
      (2338 . corrosive-bile) (2063 . blinding-cloud)
      (2704 . spawn-locusts) (2387 . locust-swoop)
@@ -5334,9 +5342,10 @@
      (2714 . steady-targeting) (401 . yamato-cannon)
      (3747 . interference-matrix) (3753 . anti-armor-missile)
      (2350 . lock-on) (2099 . widow-mine-attack)
-     (3755 . chrono-boost) (4107 . battery-overcharge)
+     (261 . chrono-boost) (3755 . chrono-boost) (4107 . battery-overcharge)
      (4126 . energy-recharge) (4113 . shield-battery-recharge)
-     (140 . feedback) (173 . graviton-beam) (1 . smart)))) ; physics: AbilityId.SMART = 1
+     (3765 . shield-battery-recharge) (1980 . shield-battery-recharge) (3751 . shield-battery-restore-legacy)
+     (140 . feedback) (173 . graviton-beam) (1819 . charge) (1 . smart)))) ; physics: AbilityId.SMART = 1
 
 ;; Projects Layer 4.5 `fairplay-step-result` to canonical `TypedBotAction` S-expressions for
 ;; offline unit tests and telemetry (live wire serializes `fairplay-step-result` 1:1).
@@ -5357,28 +5366,31 @@
     (define ty (fp2:fairplay-unit-cmd-target-y cmd))
     (define ttag (fp2:fairplay-unit-cmd-target-unit-tag cmd))
     (cond
-      [(and (= ab-id 23) (eq? kind 'point)) ; physics: SC2 ATTACK point
+      [(and (or (= ab-id 23) (= ab-id 3674)) (eq? kind 'point)) ; physics: SC2 ATTACK point
        (for ([u (in-list tags)])
          (set! unit-acts-rev (cons (list 'attack-pos u tx ty) unit-acts-rev)))]
-      [(and (= ab-id 23) (eq? kind 'unit)) ; physics: SC2 ATTACK unit
+      [(and (or (= ab-id 23) (= ab-id 3674)) (eq? kind 'unit)) ; physics: SC2 ATTACK unit
        (for ([u (in-list tags)])
          (set! unit-acts-rev (cons (list 'attack-unit u ttag) unit-acts-rev)))]
-      [(= ab-id 16) ; physics: SC2 MOVE
+      [(or (= ab-id 16) (= ab-id 3794)) ; physics: SC2 MOVE
        (for ([u (in-list tags)])
          (set! unit-acts-rev (cons (list 'move u tx ty) unit-acts-rev)))]
-      [(= ab-id 17) ; physics: SC2 PATROL
+      [(or (= ab-id 17) (= ab-id 3795)) ; physics: SC2 PATROL
        (for ([u (in-list tags)])
          (set! unit-acts-rev (cons (list 'patrol u tx ty) unit-acts-rev)))]
-      [(= ab-id 18) ; physics: SC2 HOLD_POSITION
+      [(or (= ab-id 18) (= ab-id 3793)) ; physics: SC2 HOLD_POSITION
        (for ([u (in-list tags)])
          (set! unit-acts-rev (cons (list 'hold-position u) unit-acts-rev)))]
-      [(= ab-id 3666) ; physics: SC2 HARVEST_GATHER
+      [(or (= ab-id 3665) (= ab-id 4)) ; physics: SC2 STOP
+       (for ([u (in-list tags)])
+         (set! unit-acts-rev (cons (list 'noop 'stop u) unit-acts-rev)))]
+      [(memv ab-id '(3666 166 295 298 1183)) ; physics: SC2 HARVEST_GATHER
        (unless (fp2:fairplay-unit-cmd-queue? cmd)
          (for ([u (in-list tags)])
            (set! unit-acts-rev (cons (list 'harvest-mineral u ttag) unit-acts-rev))))]
-      [(= ab-id 3690) ; physics: SC2 RALLY_WORKERS (valid telemetry-head in parse-bot-action-sexp)
+      [(or (= ab-id 3690) (= ab-id 3673)) ; physics: SC2 RALLY_WORKERS/RALLY_UNITS
        (for ([u (in-list tags)])
-         (set! unit-acts-rev (cons (list 'noop 'rally-workers u ttag) unit-acts-rev)))]
+         (set! unit-acts-rev (cons (list 'noop (if (= ab-id 3690) 'rally-workers 'rally-units) u ttag) unit-acts-rev)))]
       [(= ab-id 3668) ; physics: SC2 LOAD transport
        (when (and (> ttag 0) (pair? tags))
          (set! unit-acts-rev (cons (list 'noop 'load-transport (car tags) ttag) unit-acts-rev)))]
@@ -8753,6 +8765,7 @@
       (and (pair? cands)
            (let ([best (argmin (lambda (w)
                                  (+ (if (worker-carrying-minerals-or-gas? w) 18.0 0.0) ; physics: prefer non-cargo worker
+                                    (if (< (+ (exact->inexact (hash-ref w 'hp 40.0)) (exact->inexact (hash-ref w 'shield 0.0))) 20.0) 60.0 0.0) ; physics: avoid pulling critically wounded (<20 EHP) workers to build
                                     (fast-dist2d tx ty
                                                  (exact->inexact (hash-ref w 'x base-x))
                                                  (exact->inexact (hash-ref w 'y base-y)))))
@@ -14126,7 +14139,7 @@
       (and (zero? near-combat-gnd)
            (< near-workers 3))) ; pro-data: ignore <3 passive enemy worker scouts
     (define safe-raised-depots
-      (for/list ([b (in-list ally-bldgs)]
+      (for/list ([b (in-list (if (eq? race 'Terran) ally-bldgs '()))]
                  #:when (and (hash? b)
                              (> (hash-ref b 'id 0) 0) ; physics: positive building tag
                              (eq? (unit-type-sym b) 'supply-depot)

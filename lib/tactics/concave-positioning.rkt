@@ -1507,6 +1507,8 @@
      (cond
        [(not (pair? slot)) (values #f #f)]
        [else
+        (define blk-set (and (hash? ex-meta) (hash-ref ex-meta 'blocked-back-row-set #f)))
+        (define blocked-back-row? (and (set? blk-set) (set-member? blk-set uid)))
         (define ux (rec-x u 0.0))
         (define uy (rec-y u 0.0))
         (define-values (ecx ecy fux fuy pux puy) (compute-local-cluster-axis pos-ctx ux uy))
@@ -1525,12 +1527,17 @@
         (define melee-engaged-near?
           (and outside-range?
                (friendly-melee-engaged-within? pos-ctx ux uy 14.0)))
-        (define in-combat-between-shots?
-          (and in-combat-step?
+        (define back-row-out-of-range?
+          (and (or in-combat-step? blocked-back-row?)
                (not outside-range?)
-               (fl> wcd 0.10)
-               (fl>= d-tgt (flmax 3.0 (fl- wr 1.5)))))
-        (define min-ec-d (if in-combat-step? 3.5 6.5))
+               (fl> d-tgt (fl- wr 0.5)))) ; physics: back-row unit beyond wr - 0.5t steps laterally into range even when wcd = 0
+        (define in-combat-between-shots?
+          (and (or in-combat-step? blocked-back-row?)
+               (not outside-range?)
+               (or (and (fl> wcd 0.10)
+                        (fl>= d-tgt (flmax 3.0 (fl- wr 1.5))))
+                   back-row-out-of-range?)))
+        (define min-ec-d (if (or in-combat-step? blocked-back-row?) 3.5 6.5))
         (cond
           [(or (fl< d-ec min-ec-d)
                (fl> d-ec 16.5)
@@ -1554,27 +1561,44 @@
                  (clamp-fl (fl* 0.82 (exact->inexact (- tot 1))) 2.2 6.0)))
            (define lat-target (fl* t half-span))
            (define cur-lat (fl+ (fl* (fl- ux ecx) pux) (fl* (fl- uy ecy) puy)))
-           (define lat-deadband (if in-combat-between-shots? 1.5 1.0))
-           (if (fl< (flabs (fl- cur-lat lat-target)) lat-deadband)
+           (define fire-standoff (flmax 3.0 (fl- wr 0.5))) ; physics: wr - 0.5t reliable firing envelope
+           (define back-row-arc-step?
+             (and (or in-combat-step? blocked-back-row?)
+                  (fl> d-tgt (fl- wr 0.5)) ; physics: step onto circular firing arc when beyond wr - 0.5t
+                  (fl<= d-ec (fl+ wr 3.0)))) ; physics: within 3.0t behind firing envelope
+           (define arc-r
+             (if splash-near?
+                 (flmax 3.0 (fl- wr 0.25)) ; physics: maximize lateral arc radius under splash while staying inside wr
+                 fire-standoff))
+           (define eff-lat
+             (if back-row-arc-step?
+                 (let ([lat-cap (fl* (if splash-near? 0.90 0.85) arc-r)]) ; physics: circular arc chord cap keeping dist == arc-r < wr
+                   (clamp-fl lat-target (fl- 0.0 lat-cap) lat-cap))
+                 lat-target))
+           (define lat-deadband (if (and in-combat-between-shots? (not back-row-arc-step?)) 1.5 1.0))
+           (if (fl< (flabs (fl- cur-lat eff-lat)) lat-deadband)
                (values #f #f)
-               (let* ([fire-standoff (flmax 3.0 (fl- wr 0.5))]
-                      [standoff
-                       (cond
-                         [in-combat-between-shots?
-                          (flmax 3.5 (flmin (fl+ wr 0.25) (flmax fire-standoff d-ec)))]
-                         [melee-engaged-near?
-                          ;; Friendly melee engaged: step synchronously INTO weapon range (<= wr - 0.5)!
-                          fire-standoff]
-                         [else
-                          ;; Step forward into firing envelope instead of parking out of weapon range
-                          (flmax fire-standoff (fl- d-ec 2.5))])]
-                      ;; Outer wings curve forward into a concave arc (`1.4t` natural / `1.2t` splash)
-                      [arc-fwd (fl* (if splash-near? 1.2 1.4) (fl* t t))]
-                      [base-x (fl- ecx (fl* (fl- standoff arc-fwd) fux))]
-                      [base-y (fl- ecy (fl* (fl- standoff arc-fwd) fuy))]
-                      [ax (clamp-fl (fl+ base-x (fl* lat-target pux))
+               (let* ([fwd-d
+                       (if back-row-arc-step?
+                           (flsqrt (flmax 1.0 (fl- (fl* arc-r arc-r) (fl* eff-lat eff-lat)))) ; physics: exact circular concave arc around enemy centroid
+                           (let* ([standoff
+                                   (cond
+                                     [in-combat-between-shots?
+                                      (flmax 3.5 (flmin (fl+ wr 0.25) (flmax fire-standoff d-ec)))]
+                                     [melee-engaged-near?
+                                      ;; Friendly melee engaged: step synchronously INTO weapon range (<= wr - 0.5)!
+                                      fire-standoff]
+                                     [else
+                                      ;; Step forward into firing envelope instead of parking out of weapon range
+                                      (flmax fire-standoff (fl- d-ec 2.5))])]
+                                  ;; Outer wings curve forward into a concave arc (`1.4t` natural / `1.2t` splash)
+                                  [arc-fwd (fl* (if splash-near? 1.2 1.4) (fl* t t))])
+                             (fl- standoff arc-fwd)))]
+                      [base-x (fl- ecx (fl* fwd-d fux))]
+                      [base-y (fl- ecy (fl* fwd-d fuy))]
+                      [ax (clamp-fl (fl+ base-x (fl* eff-lat pux))
                                     4.0 (fl- (combat-pos-ctx-map-w pos-ctx) 4.0))]
-                      [ay (clamp-fl (fl+ base-y (fl* lat-target puy))
+                      [ay (clamp-fl (fl+ base-y (fl* eff-lat puy))
                                     4.0 (fl- (combat-pos-ctx-map-h pos-ctx) 4.0))])
                  (values ax ay)))])])]))
 
@@ -2291,7 +2315,7 @@
         out])]))
 
 ;; =============================================================================
-;; Two-Wing Commit Lateral Concave Partition (`+/- 4.5t` perpendicular to approach)
+;; Two-Wing Commit Lateral Concave Partition (`+/- 4.5t -> 7.0t` splash-adaptive)
 ;; =============================================================================
 
 (define COMMIT-CONCAVE-ELIGIBLE-SYMS
@@ -2302,15 +2326,26 @@
 (define (partition-commit-concave-wings
          units scx scy ex ey fux fuy
          #:unit-range-fn [unit-range-fn (lambda (_u) 5.0)]
-         #:lateral-span [lat-span 4.5]) ; physics: 4.5t lateral wing offset along concave arc
+         #:lateral-span [lat-span #f]
+         #:splash-near? [splash-near? #f])
   (define pux (fl- 0.0 fuy))
   (define puy fux)
-  (define-values (elig-cnt rng-sum min-d deep-in-cnt)
-    (for/fold ([ec 0] [rs 0.0] [md 999.0] [dc 0]) ([u (in-list units)])
+  (define base-lat-span (if lat-span (fl->safe lat-span 4.5) 4.5)) ; physics: 4.5t base lateral wing offset along concave arc
+  (define splash-scale
+    (cond
+      [(number? splash-near?) (clamp-fl (fl->safe splash-near? 0.0) 0.0 1.0)]
+      [splash-near? 1.0]
+      [else 0.0]))
+  ;; Widen lateral wing span continuously from 4.5t (normal) -> 7.0t (splash present),
+  ;; preserving any wider caller-supplied #:lateral-span while guaranteeing >= 7.0t under splash.
+  (define eff-lat-span
+    (flmax base-lat-span (fl+ 4.5 (fl* 2.5 splash-scale)))) ; physics: 4.5t -> 7.0t anti-splash wing widening
+  (define-values (elig-cnt rng-sum in-range-cnt elig-dists)
+    (for/fold ([ec 0] [rs 0.0] [irc 0] [ds '()]) ([u (in-list units)])
       (define sym (rec-canon-sym u))
       (cond
         [(not (memq sym COMMIT-CONCAVE-ELIGIBLE-SYMS))
-         (values ec rs md dc)]
+         (values ec rs irc ds)]
         [else
          (define ux (rec-x u scx))
          (define uy (rec-y u scy))
@@ -2318,16 +2353,25 @@
          (define d (dist2d-fl ux uy ex ey))
          (values (+ ec 1)
                  (fl+ rs rng)
-                 (flmin md d)
-                 (if (fl< d (fl- rng 0.5)) (+ dc 1) dc))]))) ; physics: rng - 0.5t point-blank firing envelope
+                 (if (fl<= d rng) (+ irc 1) irc) ; physics: <= weapon range firing envelope
+                 (cons d ds))])))
   (cond
     [(< elig-cnt 5) #f] ; pro-data: >=5 deathball/ranged units triggers 2-wing concave when wings hold >=4 units
     [else
      (define mean-rng (fl/ rng-sum (exact->inexact elig-cnt)))
+     (define sorted-d (sort elig-dists fl<))
+     (define mid (quotient elig-cnt 2))
+     (define median-d
+       (if (odd? elig-cnt)
+           (list-ref sorted-d mid)
+           (fl* 0.5 (fl+ (list-ref sorted-d (- mid 1)) (list-ref sorted-d mid)))))
+     (define in-range-frac (fl/ (exact->inexact in-range-cnt) (exact->inexact elig-cnt)))
+     ;; Back-row fraction gate: keep fanning into 2 concave wings while < 72% of eligible
+     ;; units are in firing range and squad median distance is within mean-rng + 6.5t,
+     ;; so front-row units entering range never abort back-row arc wrapping!
      (define in-approach-band?
-       (and (fl>= min-d (fl- mean-rng 0.5)) ; physics: rng - 0.5t inner approach band
-            (fl<= min-d (fl+ mean-rng 6.5)) ; physics: rng + 6.5t outer approach band
-            (fl< (fl/ (exact->inexact deep-in-cnt) (exact->inexact elig-cnt)) 0.85))) ; pro-data: <85% already deep in range
+       (and (fl< in-range-frac 0.72) ; pro-data: <72% in-range fraction keeps back-row 30..60% fanning into wrapping arc
+            (fl<= median-d (fl+ mean-rng 6.5)))) ; physics: rng + 6.5t outer approach band for median squad distance
      (if (not in-approach-band?)
          #f
          (let* ([sorted-u
@@ -2345,8 +2389,8 @@
            (and (>= (length left-u) 4) ; pro-data: >=4-unit wing cohort floor
                 (>= (length right-u) 4)
                 (list left-u
-                      (fl- ex (fl* lat-span pux))
-                      (fl- ey (fl* lat-span puy))
+                      (fl- ex (fl* eff-lat-span pux))
+                      (fl- ey (fl* eff-lat-span puy))
                       right-u
-                      (fl+ ex (fl* lat-span pux))
-                      (fl+ ey (fl* lat-span puy))))))]))
+                      (fl+ ex (fl* eff-lat-span pux))
+                      (fl+ ey (fl* eff-lat-span puy))))))]))

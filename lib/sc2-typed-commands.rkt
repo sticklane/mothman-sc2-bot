@@ -327,15 +327,15 @@
     3661 3662 3675 3676 3677 4109 4124
     ;; Zerg / Terran / Protoss Research Abilities (including generic 3692..3706)
     44 46 48 49 216 217 263 265
-    650 652 653 654 656 657 658
-    730 731 732 761 764 765 766 769 770 790 799 805 807 820
+    650 651 652 653 654 655 656 657 658
+    730 731 732 761 764 765 766 769 770 790 792 793 799 805 807 820
     855 856 857 861 862 863 864 865 866
     1062 1063 1064 1065 1066 1067 1068 1069 1070
     1093 1094 1097 1126
     1186 1187 1188 1189 1190 1191 1192 1193 1194
     1223 1225 1252 1253 1282 1283 1284
     1312 1313 1314 1315 1316 1317
-    1455 1456 1482 1532 1533 1535
+    1455 1456 1457 1482 1532 1533 1535
     1562 1563 1564 1565 1566 1567 1568 1571 1592 1593 1594
     2297 2298 2299 2720
     3692 3693 3694 3695 3696 3697 3698 3699 3700 3701 3702 3703 3704 3705 3706
@@ -378,12 +378,12 @@
     394 407 911 1406 1437 2370 3668
     ;; Unit-Target Spells & Abilities
     78 140 171 173 249 251 255 261 316 384 386 401
-    1664 1819 1825 2067 2069 2073 2099 2324 2350 2542 2714
-    3685 3747 3751 3753 3755 4107 4113 4126))
+    1664 1819 1825 1980 2067 2069 2073 2099 2324 2350 2542 2714
+    3685 3747 3751 3753 3755 3765 4107 4113 4126))
 
 ;; Autocast-toggleable abilities (`ActionRawToggleAutocast`)
 (define AUTOCAST-IDS : (Listof Positive-Integer)
-  '(78 316 386 1042 1819 1990 2099 2328 2350 2704 3685 4113))
+  '(78 316 386 1042 1819 1990 2099 2328 2350 2704 3685 3765 4113))
 
 (for ([id (in-list (append STRICT-NO-TARGET-IDS POINT-OR-NONE-IDS))])
   (hash-set! NO-TARGET-ABILITY-HT id (raw-NoTargetAbility id)))
@@ -1519,6 +1519,8 @@
      (overlord-speed . 1223)
      (overlordspeed . 1223)
      (neural-parasite . 1455)
+     (microbial-shroud . 1457)
+     (amorphous-armorcloud . 1457)
      (zerg-melee-weapons-1 . 1186)
      (melee-attacks-1 . 1186)
      (zerg-melee-weapons-2 . 1187)
@@ -1555,7 +1557,9 @@
      (stimpack . 730)
      (combat-shield . 731)
      (combat-shields . 731)
+     (shield-wall . 731)
      (concussive-shells . 732)
+     (punisher-grenades . 732)
      (infernal-preigniter . 761)
      (infernal-pre-igniter . 761)
      (drilling-claws . 764)
@@ -1566,6 +1570,7 @@
      (hurricane-thrusters . 770)
      (banshee-cloak . 790)
      (cloaking-field . 790)
+     (corvid-reactor . 793)
      (hyperflight-rotors . 799)
      (interference-matrix . 807)
      (advanced-ballistics . 1533)
@@ -1574,6 +1579,10 @@
      (personal-cloaking . 820)
      (weapon-refit . 1532)
      (hi-sec-auto-tracking . 650)
+     (hisec-auto-tracking . 650)
+     (terran-building-armor . 651)
+     (neosteel-armor . 651)
+     (neosteel-frame . 655)
      (terran-infantry-weapons-1 . 652)
      (infantry-weapons-1 . 652)
      (terran-infantry-weapons-2 . 653)
@@ -1618,6 +1627,7 @@
      (resonating-glaives . 1594)
      (adept-piercing-attack . 1594)
      (psi-storm . 1126)
+     (psionic-storm . 1126)
      (psistorm . 1126)
      (psi-storm-tech . 1126)
      (psistorm-tech . 1126)
@@ -1857,6 +1867,9 @@
      (nexus-energy-recharge . (nexus-energy-recharge . 4126))
      (shield-battery-recharge . (shield-battery-recharge . 4113))
      (shield-battery-restore . (shield-battery-recharge . 4113))
+     (effect-restore . (effect-restore . 3765))
+     (shield-battery-restore-410 . (effect-restore . 3765))
+     (restore-shields . (restore-shields . 1980))
      (shield-battery-restore-legacy . (shield-battery-restore-legacy . 3751))
      (feedback . (feedback . 140))
      (graviton-beam . (graviton-beam . 173))

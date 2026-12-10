@@ -65,6 +65,7 @@
     "l89-frame-perception-test.rkt"
     "l96b-canonical-base-counting-test.rkt"
     "sc2-protobuf-ws-test.rkt"
+    "sc2-proto-full-audit-test.rkt"
     "wire-schema-contract-test.rkt"
     "w35-runtime-ports-test.rkt"
     "w36-runtime-perf-and-creep-test.rkt"

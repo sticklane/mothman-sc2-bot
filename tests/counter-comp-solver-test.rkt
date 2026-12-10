@@ -7552,6 +7552,151 @@
               (format "w66-p1-4d3: Negative control - PvZ vs 12 Roaches + 8 Mutalisks keeps Stalker AA >= 0.20 (mix=~a)"
                       (macro-step-output-comp-mix out-w66-pvz-muta))))
 
+;; =============================================================================
+;; Wave 67 Lane W67-P0-2: PvT Bio Robotics-Bay Splash Guarantee (#5189377) &
+;; Anti-Marine/Viking Tempest Decay + Colossus Pivot (#5187404)
+;; =============================================================================
+(let ()
+  ;; (a) 3b Protoss with templar-archive + 10 HT/Archons vs 30 Marines + 20 Marauders + 6 Medivacs
+  ;;     promotes robotics-bay at T1-core and scores colossus/disruptor strongly!
+  (define p-w67-3b-ta-rdy
+    (hasheq 'nexus 3 'pylon 12 'gateway 6 'warp-gate 6 'cybernetics-core 1
+            'twilight-council 1 'templar-archive 1 'robotics-facility 1
+            'forge 2 'assimilator 6))
+  (define ed-w67-pvt-bio
+    (hasheq 'marine 30.0 'marauder 20.0 'medivac 6.0))
+  (define owm-w67-pvt-bio
+    (mk-owm-summary #:frame 12800 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 82 #:believed-army-val 5200
+                    #:known-units (hasheq 'marine 30 'marauder 20 'medivac 6)
+                    #:known-bldgs (hasheq 'orbital-command 3 'barracks 6 'starport 1)))
+  (define inp-w67-3b-bio
+    (mk-step-input #:frame 12800 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 480 #:gas 320 #:supply-used 124 #:supply-cap 156
+                   #:mineral-harvesters 40 #:gas-harvesters 14
+                   #:ready-bldgs p-w67-3b-ta-rdy
+                   #:open-slots (hasheq 'warp-gate 4 'robotics-facility 1 'worker 54)
+                   #:units (hasheq 'probe 54 'zealot 10 'stalker 6 'high-templar 4 'archon 6 'observer 1)
+                   #:researched-upgrades '(warp-gate-research charge blink psi-storm
+                                           protoss-ground-weapons-1 protoss-ground-armor-1)
+                   #:owm owm-w67-pvt-bio))
+  (define sc-w67-bio-0 (score-candidate-combat-units inp-w67-3b-bio ed-w67-pvt-bio #:m-rate-sec 30.0 #:g-rate-sec 10.0))
+  (define sc-w67-bio-sat
+    (score-candidate-combat-units
+     (struct-copy macro-step-input inp-w67-3b-bio
+                  [unit-counts (hasheq 'probe 54 'zealot 10 'stalker 6 'high-templar 4 'archon 6 'colossus 4 'observer 1)])
+     ed-w67-pvt-bio #:m-rate-sec 30.0 #:g-rate-sec 10.0))
+  (check-true (and (> (hash-ref sc-w67-bio-0 'colossus 0.0) 0.10)
+                   (> (hash-ref sc-w67-bio-0 'disruptor 0.0) 0.10)
+                   (> (hash-ref sc-w67-bio-0 'colossus 0.0)
+                      (hash-ref sc-w67-bio-sat 'colossus 0.0)))
+              (format "w67-p0-2a1: 3b PvT with TA + 10 HT/Archons scores Colossus/Disruptor strongly & saturates independently (col0=~a dis0=~a col4=~a)"
+                      (hash-ref sc-w67-bio-0 'colossus 0.0)
+                      (hash-ref sc-w67-bio-0 'disruptor 0.0)
+                      (hash-ref sc-w67-bio-sat 'colossus 0.0)))
+  (define st-w67-3b-bio (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w67-3b-bio #t)
+  (define out-w67-3b-bio (step-macro-engine! st-w67-3b-bio inp-w67-3b-bio))
+  (define ords-w67-bio (macro-step-output-orders out-w67-3b-bio))
+  (define resv-w67-bio (macro-step-output-reservations out-w67-3b-bio))
+  (define mix-w67-bio (macro-step-output-comp-mix out-w67-3b-bio))
+  (check-true (or (orders-have-sym? ords-w67-bio 'robotics-bay)
+                  (reservations-have-sym? resv-w67-bio 'robotics-bay))
+              (format "w67-p0-2a2: 3b PvT with existing templar-archive + 10 HT/Archons promotes robotics-bay at T1-core (ords=~a, resv=~a)"
+                      (map macro-order-sym ords-w67-bio) resv-w67-bio))
+  (check-true (> (+ (hash-ref mix-w67-bio 'colossus 0.0) (hash-ref mix-w67-bio 'disruptor 0.0)) 0.08)
+              (format "w67-p0-2a3: 3b PvT Bio comp-mix includes sustained Colossus/Disruptor splash (mix=~a)"
+                      mix-w67-bio))
+
+  ;; (b) 5b Protoss vs 40 Marines + 15 Marauders + 10 Tanks prioritizes colossus + disruptor + high-templar
+  ;;     with tempest share <= 12% and decays tempest under heavy Marine/Viking AA (#5187404)!
+  (define p-w67-5b-rdy
+    (hasheq 'nexus 5 'pylon 20 'gateway 10 'warp-gate 10 'cybernetics-core 1
+            'twilight-council 1 'templar-archive 1 'robotics-facility 2 'robotics-bay 1
+            'stargate 2 'fleet-beacon 1 'forge 2 'assimilator 10))
+  (define ed-w67-bio-tank
+    (hasheq 'marine 40.0 'marauder 15.0 'siege-tank-sieged 8.0 'siege-tank 2.0 'medivac 6.0))
+  (define ed-w67-vik-tank
+    (hasheq 'marine 12.0 'viking-fighter 10.0 'siege-tank-sieged 8.0 'siege-tank 2.0))
+  (define ed-w67-pure-mech
+    (hasheq 'siege-tank-sieged 10.0 'siege-tank 2.0 'thor 4.0))
+  (define ed-w67-bcs
+    (hasheq 'battlecruiser 4.0 'marine 24.0 'siege-tank-sieged 4.0))
+  (define owm-w67-bio-tank
+    (mk-owm-summary #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 5
+                    #:believed-army-sup 112 #:believed-army-val 7800
+                    #:known-units (hasheq 'marine 40 'marauder 15 'siege-tank-sieged 8 'siege-tank 2 'medivac 6)
+                    #:known-bldgs (hasheq 'orbital-command 5 'barracks 8 'factory 3 'starport 2)))
+  (define inp-w67-5b-bt
+    (mk-step-input #:frame 18000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 900 #:gas 600 #:supply-used 148 #:supply-cap 200
+                   #:mineral-harvesters 50 #:gas-harvesters 20
+                   #:ready-bldgs p-w67-5b-rdy
+                   #:open-slots (hasheq 'warp-gate 8 'robotics-facility 2 'stargate 2 'worker 70)
+                   #:units (hasheq 'probe 70 'zealot 12 'stalker 6 'immortal 3 'colossus 1 'high-templar 2 'tempest 2 'observer 1)
+                   #:researched-upgrades '(warp-gate-research charge blink psi-storm extended-thermal-lance
+                                           protoss-ground-weapons-3 protoss-ground-armor-3 protoss-shields-2)
+                   #:owm owm-w67-bio-tank))
+  (define sc-w67-bt (score-candidate-combat-units inp-w67-5b-bt ed-w67-bio-tank #:m-rate-sec 38.0 #:g-rate-sec 16.0))
+  (define sc-w67-vt (score-candidate-combat-units inp-w67-5b-bt ed-w67-vik-tank #:m-rate-sec 38.0 #:g-rate-sec 16.0))
+  (define sc-w67-mech (score-candidate-combat-units inp-w67-5b-bt ed-w67-pure-mech #:m-rate-sec 38.0 #:g-rate-sec 16.0))
+  (define st-w67-5b-bt (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w67-5b-bt #t)
+  (define out-w67-5b-bt (step-macro-engine! st-w67-5b-bt inp-w67-5b-bt))
+  (define mix-w67-bt (macro-step-output-comp-mix out-w67-5b-bt))
+  (define splash-trio-sh (+ (hash-ref mix-w67-bt 'colossus 0.0)
+                            (hash-ref mix-w67-bt 'disruptor 0.0)
+                            (hash-ref mix-w67-bt 'high-templar 0.0)))
+  (check-true (and (<= (hash-ref mix-w67-bt 'tempest 0.0) 0.12)
+                   (> (hash-ref mix-w67-bt 'colossus 0.0) 0.0)
+                   (> (hash-ref mix-w67-bt 'disruptor 0.0) 0.0)
+                   (> (hash-ref mix-w67-bt 'high-templar 0.0) 0.0)
+                   (> splash-trio-sh 0.35)
+                   (> splash-trio-sh (* 2.5 (max 0.01 (hash-ref mix-w67-bt 'tempest 0.0)))))
+              (format "w67-p0-2b1: 5b PvT vs 40 Mar + 15 Mau + 10 Tanks prioritizes Colossus+Disruptor+HT and caps Tempest <= 12% (trio=~a, mix=~a)"
+                      splash-trio-sh mix-w67-bt))
+  (check-true (and (< (hash-ref sc-w67-bt 'tempest 0.0) (* 0.85 (hash-ref sc-w67-mech 'tempest 0.001)))
+                   (< (hash-ref sc-w67-vt 'tempest 0.0) (* 0.85 (hash-ref sc-w67-mech 'tempest 0.001)))
+                   (> (hash-ref sc-w67-bt 'colossus 0.0) (hash-ref sc-w67-bt 'tempest 0.0)))
+              (format "w67-p0-2b2: Marine/Viking AA continuously decays Tempest vs pure Mech while Colossus outscores Tempest (bt-tmp=~a vt-tmp=~a mech-tmp=~a bt-col=~a)"
+                      (hash-ref sc-w67-bt 'tempest 0.0)
+                      (hash-ref sc-w67-vt 'tempest 0.0)
+                      (hash-ref sc-w67-mech 'tempest 0.0)
+                      (hash-ref sc-w67-bt 'colossus 0.0)))
+
+  ;; (c) Negative controls: pure Mech (12 Tanks + 4 Thors + 0 Marines) AND >= 3 Battlecruisers still boost Tempest!
+  (define st-w67-mech (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w67-mech #t)
+  (define out-w67-mech
+    (step-macro-engine!
+     st-w67-mech
+     (struct-copy macro-step-input inp-w67-5b-bt
+                  [unit-counts (hasheq 'probe 70 'zealot 12 'stalker 6 'immortal 4 'colossus 1 'observer 1)]
+                  [owm (mk-owm-summary #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 5
+                                       #:believed-army-sup 60 #:believed-army-val 5300
+                                       #:known-units (hasheq 'siege-tank-sieged 10 'siege-tank 2 'thor 4)
+                                       #:known-bldgs (hasheq 'orbital-command 5 'factory 5 'armory 2))])))
+  (define mix-w67-mech (macro-step-output-comp-mix out-w67-mech))
+  (check-true (> (hash-ref mix-w67-mech 'tempest 0.0) 0.12)
+              (format "w67-p0-2c1: Negative control - pure Mech (12 Tanks + 4 Thors + 0 Marines) keeps Tempest boosted > 12% (mix=~a)"
+                      mix-w67-mech))
+
+  (define st-w67-bc (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w67-bc #t)
+  (define out-w67-bc
+    (step-macro-engine!
+     st-w67-bc
+     (struct-copy macro-step-input inp-w67-5b-bt
+                  [unit-counts (hasheq 'probe 70 'zealot 8 'stalker 10 'immortal 2 'observer 1)]
+                  [owm (mk-owm-summary #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 5 #:req-aa? #t
+                                       #:believed-army-sup 60 #:believed-army-val 5100
+                                       #:known-units (hasheq 'battlecruiser 4 'marine 24 'siege-tank-sieged 4)
+                                       #:known-bldgs (hasheq 'orbital-command 5 'starport 3 'fusion-core 1))])))
+  (define mix-w67-bc (macro-step-output-comp-mix out-w67-bc))
+  (check-true (> (hash-ref mix-w67-bc 'tempest 0.0) 0.14)
+              (format "w67-p0-2c2: Negative control - >= 3 Battlecruisers (even with 24 Marines) keeps Tempest strongly boosted > 14% (mix=~a)"
+                      mix-w67-bc)))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

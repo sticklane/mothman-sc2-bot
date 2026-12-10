@@ -25,6 +25,13 @@
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
+         (only-in "../lib/tactics/order-ledger.rkt" make-order-ledger)
+         (only-in "../lib/tactics/squad-abilities.rkt" make-squad-ability-state)
+         (only-in "../lib/tactics/squad-micro.rkt"
+                  sanitize-disjoint-squad-batches
+                  step-squad-micro!)
+         (only-in "../lib/tactics/tactics-engine.rkt"
+                  assert-disjoint-squad-commands!)
          "../lib/tactics/overlord-vision-network.rkt"
          "../lib/plan/endgame-supply-cycling.rkt")
 
@@ -3936,7 +3943,132 @@
     (check-false (hash-ref tmeta-ch66 'siege-approach-regroup-hold? #f)
                  "W66-P0-1 bypass preservation: cheese-commit never activates siege-approach-regroup-hold?")
     (check-equal? (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ch66)) 'commit
-                  "W66-P0-1 bypass preservation: cheese-commit stays in 'commit")))
+                  "W66-P0-1 bypass preservation: cheese-commit stays in 'commit"))
+
+;; -----------------------------------------------------------------------------
+;; W67-P1-3: Splash-Adaptive 2-Wing Concaves & Permanent Disjoint-Batch Safety Net
+;; -----------------------------------------------------------------------------
+(test-case "W67-P1-3A: 16-Marine TvT (vs Siege Tank) & 14-Stalker PvP (vs Colossus) fan into 2 wide concave wings (>=6.5t lat-span, >=4 tags/wing) even after front 4 enter rng - 0.5"
+  ;; (1) 16-Marine TvT with front 4 at d = 4.0 (< 4.5 = rng - 0.5) vs 4 Marines + 2 Sieged Tanks
+  (define reg-tvt (make-squad-registry))
+  (define m-front4
+    (for/list ([i (in-range 4)]) (mk-unit 'marine 96.0 (+ 78.5 (* 1.0 i)) #:id (+ 710001 i))))
+  (define m-back12
+    (append (for/list ([i (in-range 6)]) (mk-unit 'marine 93.5 (+ 78.0 (* 0.8 i)) #:id (+ 710011 i)))
+            (for/list ([i (in-range 6)]) (mk-unit 'marine 91.5 (+ 78.0 (* 0.8 i)) #:id (+ 710021 i)))))
+  (define tvt-marines (append m-front4 m-back12))
+  (define tvt-tags (map (lambda (u) (hash-ref u 'id)) tvt-marines))
+  (for ([t (in-list tvt-tags)])
+    (hash-set! (squad-registry-tag-owner reg-tvt) t 'main-army))
+  (define sq-tvt (hash-ref (squad-registry-squads reg-tvt) 'main-army))
+  (set-squad-record-state! sq-tvt 'commit)
+  (set-squad-record-objective-x! sq-tvt 100.0)
+  (set-squad-record-objective-y! sq-tvt 80.0)
+  (define e-tvt
+    (append (for/list ([i (in-range 4)]) (mk-unit 'marine 100.0 (+ 78.5 (* 1.0 i)) #:id (+ 719001 i)))
+            (list (mk-unit 'siege-tank-sieged 103.0 79.0 #:id 719011)
+                  (mk-unit 'siege-tank-sieged 103.0 81.0 #:id 719012))))
+  (define sv-tvt (squad-view 'main-army 'commit tvt-tags #f 93.5 80.0 16.0 #f))
+  (define fp-tvt (build-frame-perception 12000 tvt-marines '() e-tvt '()
+                                         #:supply-used 60 #:supply-cap 90 #:race 'Terran))
+  (define bud-tvt (make-default-fairplay-tactical-budget
+                   #:frame 12000 #:cam-x 96.0 #:cam-y 80.0 #:camera-fixated? #t
+                   #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+  (define bs-tvt (step-squad-micro! reg-tvt (make-squad-ability-state) fp-tvt (list sv-tvt) bud-tvt (make-order-ledger)))
+  (define wing-bs-tvt (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos)) bs-tvt))
+  (check-equal? (length wing-bs-tvt) 2
+                "W67-P1-3A: 16-Marine TvT with front 4 already inside rng - 0.5 still fans back-row into 2 concave wings")
+  (check-true (and (>= (length (tactical-command-batch-unit-tags (first wing-bs-tvt))) 4)
+                   (>= (length (tactical-command-batch-unit-tags (second wing-bs-tvt))) 4))
+              "W67-P1-3A: Each TvT concave wing keeps >= 4 tags (FP8 safe)")
+  (define tvt-lat-span
+    (* 0.5 (abs (- (tactical-command-batch-target-y (first wing-bs-tvt))
+                   (tactical-command-batch-target-y (second wing-bs-tvt))))))
+  (check-true (>= tvt-lat-span 6.5)
+              (format "W67-P1-3A: TvT vs Siege Tank splash widens lat-span >= 6.5t, got ~a" tvt-lat-span))
+  (check-true (assert-disjoint-squad-commands! reg-tvt bs-tvt))
+
+  ;; (2) 14-Stalker PvP with front 4 at d = 5.0 (< 5.5 = rng - 0.5) vs 4 Stalkers + 1 Colossus
+  (define reg-pvp (make-squad-registry))
+  (define s-front4
+    (for/list ([i (in-range 4)]) (mk-unit 'stalker 95.0 (+ 78.5 (* 1.0 i)) #:id (+ 720001 i))))
+  (define s-back10
+    (append (for/list ([i (in-range 5)]) (mk-unit 'stalker 92.5 (+ 78.0 (* 1.0 i)) #:id (+ 720011 i)))
+            (for/list ([i (in-range 5)]) (mk-unit 'stalker 90.5 (+ 78.0 (* 1.0 i)) #:id (+ 720021 i)))))
+  (define pvp-stalkers (append s-front4 s-back10))
+  (define pvp-tags (map (lambda (u) (hash-ref u 'id)) pvp-stalkers))
+  (for ([t (in-list pvp-tags)])
+    (hash-set! (squad-registry-tag-owner reg-pvp) t 'main-army))
+  (define sq-pvp (hash-ref (squad-registry-squads reg-pvp) 'main-army))
+  (set-squad-record-state! sq-pvp 'commit)
+  (set-squad-record-objective-x! sq-pvp 100.0)
+  (set-squad-record-objective-y! sq-pvp 80.0)
+  (define e-pvp
+    (append (for/list ([i (in-range 4)]) (mk-unit 'stalker 100.0 (+ 78.5 (* 1.0 i)) #:id (+ 729001 i)))
+            (list (mk-unit 'colossus 102.0 80.0 #:id 729011))))
+  (define sv-pvp (squad-view 'main-army 'commit pvp-tags #f 92.5 80.0 28.0 #f))
+  (define fp-pvp (build-frame-perception 12500 pvp-stalkers '() e-pvp '()
+                                         #:supply-used 78 #:supply-cap 110 #:race 'Protoss))
+  (define bud-pvp (make-default-fairplay-tactical-budget
+                   #:frame 12500 #:cam-x 95.0 #:cam-y 80.0 #:camera-fixated? #t
+                   #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+  (define bs-pvp (step-squad-micro! reg-pvp (make-squad-ability-state) fp-pvp (list sv-pvp) bud-pvp (make-order-ledger)))
+  (define wing-bs-pvp (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-pos)) bs-pvp))
+  (check-equal? (length wing-bs-pvp) 2
+                "W67-P1-3A: 14-Stalker PvP with front 4 already inside rng - 0.5 still fans back-row into 2 concave wings")
+  (check-true (and (>= (length (tactical-command-batch-unit-tags (first wing-bs-pvp))) 4)
+                   (>= (length (tactical-command-batch-unit-tags (second wing-bs-pvp))) 4))
+              "W67-P1-3A: Each PvP concave wing keeps >= 4 tags (FP8 safe)")
+  (define pvp-lat-span
+    (* 0.5 (abs (- (tactical-command-batch-target-y (first wing-bs-pvp))
+                   (tactical-command-batch-target-y (second wing-bs-pvp))))))
+  (check-true (>= pvp-lat-span 6.5)
+              (format "W67-P1-3A: PvP vs Colossus splash widens lat-span >= 6.5t, got ~a" pvp-lat-span))
+  (check-true (assert-disjoint-squad-commands! reg-pvp bs-pvp)))
+
+(test-case "W67-P1-3B: sanitize-disjoint-squad-batches strips cross-owner & duplicate tags while passing clean batches untouched"
+  (define reg-dj (make-squad-registry))
+  (for ([t (in-list '(730001 730002 730003 730004))])
+    (hash-set! (squad-registry-tag-owner reg-dj) t 'main-army))
+  (hash-set! (squad-registry-tag-owner reg-dj) 730050 'detectors-support)
+  (hash-set! (squad-registry-tag-owner reg-dj) 730099 'recon-scout)
+
+  ;; (1) Clean batches pass through completely untouched with zero stderr drops
+  (define b-clean-1 (tactical-command-batch 'main-army 'viewport-box #t 'batch-attack-pos 'attack '(730001 730002 730003 730004) 0 100.0 80.0 #f))
+  (define b-clean-2 (tactical-command-batch 'detectors-support 'viewport-box #t 'batch-move 'move '(730050) 0 94.0 80.0 #f))
+  (define clean-err (open-output-string))
+  (define clean-out
+    (parameterize ([current-error-port clean-err])
+      (sanitize-disjoint-squad-batches reg-dj (list b-clean-1 b-clean-2))))
+  (check-equal? (length clean-out) 2)
+  (check-true (and (eq? (first clean-out) b-clean-1) (eq? (second clean-out) b-clean-2))
+              "W67-P1-3B: Clean batches pass through untouched without struct copies")
+  (check-equal? (get-output-string clean-err) ""
+                "W67-P1-3B: Clean batches emit zero [TACTICS_DISJOINT_DROP] logs")
+  (check-true (assert-disjoint-squad-commands! reg-dj clean-out))
+
+  ;; (2) Cross-owner theft (#5187637 class: detectors-support commanding recon-scout tag 730099) & duplicate tags
+  (define b-dup-1   (tactical-command-batch 'main-army 'viewport-box #t 'batch-attack-pos 'attack '(730001 730002) 0 100.0 74.0 #f))
+  (define b-dup-2   (tactical-command-batch 'main-army 'viewport-box #t 'batch-attack-pos 'attack '(730002 730003 730004) 0 100.0 86.0 #f))
+  (define b-dup-3   (tactical-command-batch 'main-army 'control-group #f 'batch-move 'move '(730001) 0 90.0 80.0 #f))
+  (define b-mixed   (tactical-command-batch 'detectors-support 'viewport-box #t 'batch-move 'move '(730050 730099) 0 94.0 80.0 #f))
+  (define b-stolen  (tactical-command-batch 'detectors-support 'viewport-box #t 'batch-move 'move '(730099) 0 95.0 80.0 #f))
+  (define b-archon  (tactical-command-batch 'main-army 'viewport-box #t 'batch-ability-no-target 'archon-warp '(730004 730099) 0 #f #f #f))
+  (define dirty-err (open-output-string))
+  (define dirty-out
+    (parameterize ([current-error-port dirty-err])
+      (sanitize-disjoint-squad-batches reg-dj (list b-dup-1 b-dup-2 b-dup-3 b-mixed b-stolen b-archon))))
+  (check-equal? (length dirty-out) 3
+                "W67-P1-3B: Empty all-duplicate, all-stolen, and incomplete archon-warp batches are dropped cleanly")
+  (check-equal? (tactical-command-batch-unit-tags (first dirty-out)) '(730001 730002))
+  (check-equal? (tactical-command-batch-unit-tags (second dirty-out)) '(730003 730004)
+                "W67-P1-3B: Duplicate tag 730002 stripped while preserving valid tags 730003, 730004")
+  (check-equal? (tactical-command-batch-unit-tags (third dirty-out)) '(730050)
+                "W67-P1-3B: Cross-owner recon-scout tag 730099 stripped while preserving detectors-support tag 730050")
+  (check-true (regexp-match? #rx"\\[TACTICS_DISJOINT_DROP\\]" (get-output-string dirty-err))
+              "W67-P1-3B: Dropped invalid tags log [TACTICS_DISJOINT_DROP] to stderr")
+  (check-true (assert-disjoint-squad-commands! reg-dj dirty-out)
+              "W67-P1-3B: Sanitized output satisfies strict assert-disjoint-squad-commands! invariant")))
 )
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

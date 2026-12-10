@@ -168,6 +168,63 @@
                          (or (>= enemy-tank-cnt 5.0)
                              (and (>= enemy-fac-cnt 2) (>= enemy-tank-cnt 4.0)))))))))
 
+(define LIGHT-GND-UNIT-SYMS-INF
+  '(zergling marine zealot adept reaper hellion hydralisk baneling sentry high-templar dark-templar))
+
+(define WEAPONLESS-SUPPORT-FLYER-SYMS-INF
+  '(medivac observer observer-siege-mode overseer overseer-siege-mode
+    warp-prism warp-prism-phasing overlord overlord-transport))
+
+(define (compute-enemy-bio-light-air-shares-inf fp owm sum)
+  (define cal-u (owm-calibrated-unit-counts owm))
+  (define kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define (en-u s)
+    (max (ht-fl cal-u s 0.0)
+         (ht-fl kn-u s 0.0)
+         (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp s)) 0.0)))
+  (define seen (make-hasheq))
+  (for ([k (in-hash-keys cal-u)]) (hash-set! seen k #t))
+  (for ([k (in-hash-keys kn-u)]) (hash-set! seen k #t))
+  (when (frame-perception? fp)
+    (for ([e (in-list (frame-perception-enemy-combat-units fp))])
+      (define esym
+        (if (hash? e)
+            (or (hash-ref e 'type #f) (hash-ref e 'unit-type #f))
+            (fp-entry-sym e)))
+      (when (symbol? esym)
+        (hash-set! seen esym #t))))
+  (define-values (tot-v air-v light-gnd-v)
+    (for/fold ([tv 0.0] [av 0.0] [lv 0.0]) ([s (in-hash-keys seen)])
+      (define cnt (en-u s))
+      (if (or (<= cnt 0.0) (memq s WEAPONLESS-SUPPORT-FLYER-SYMS-INF))
+          (values tv av lv)
+          (let* ([uv (exact->inexact (max 25 (sc2-combat-unit-resource-value s)))] ; physics: >= 25 combat value floor
+                 [v (* cnt uv)]
+                 [is-air? (memq s AIR-COMBAT-UNIT-SYMS-INF)]
+                 [is-lg? (and (not is-air?) (memq s LIGHT-GND-UNIT-SYMS-INF))])
+            (values (+ tv v)
+                    (if is-air? (+ av v) av)
+                    (if is-lg? (+ lv v) lv))))))
+  (define gnd-v (max 1.0 (- tot-v air-v)))
+  (define air-sh (if (> tot-v 0.0) (/ air-v tot-v) 0.0))
+  (define lg-sh (if (> tot-v 0.0) (/ light-gnd-v gnd-v) 0.0))
+  (values (en-u 'marine) (en-u 'marauder) (en-u 'battlecruiser) lg-sh air-sh))
+
+;; W67-P0-2 (#5189377): PvT >= 3 bases with ready RoboticsFacility & 0 RoboticsBay facing Terran Bio mass
+;; promotes & exempts RoboticsBay at T1-core even when TemplarArchive already exists.
+(define (pvt-bio-robo-bay-due-helper? race enemy-race r-bases rdy tot en-marine-cnt en-marauder-cnt
+                                      light-gnd-share air-share en-bc-cnt)
+  (and (eq? race 'Protoss)
+       (eq? enemy-race 'Terran)
+       (>= r-bases 3) ; pro-data: >= 3 bases sustains Robotics Bay ranged splash alongside Templar Archive
+       (>= (count-equivalent-structures tot 'gateway) 3) ; pro-data: >= 3 Gateways foundation before T3 splash
+       (> (count-equivalent-structures rdy 'robotics-facility) 0)
+       (= (count-equivalent-structures tot 'robotics-bay) 0)
+       (< air-share 0.40) ; physics: < 40% enemy air value marks ground/Bio Terran engagement
+       (< en-bc-cnt 3.0) ; physics: < 3 Battlecruisers preserves Robo splash priority
+       (or (>= (+ en-marine-cnt en-marauder-cnt) 18.0) ; physics: >= 18 Marine+Marauder Bio mass demands sustained ranged splash
+           (>= light-gnd-share 0.35)))) ; physics: >= 35% Light ground share demands sustained ranged splash
+
 ;; Returns `(values m-drain-sec g-drain-sec)` per facility on `family`, weighted by active `comp-mix`.
 (define (single-facility-drain-sec family comp-mix r-upgs)
   (define default-mg
@@ -1400,12 +1457,21 @@
         (max (+ (ht-int en-kn-b-p 'factory 0) (ht-int en-kn-b-p 'factory-flying 0)
                 (if (frame-perception? fp) (+ (fp-enemy-count fp 'factory) (fp-enemy-count fp 'factory-flying)) 0))
              (ht-int en-kn-b-p 'factory-techlab 0))))
+     (define-values (en-mar-p en-mau-p en-bc-p en-lg-sh-p en-air-sh-p)
+       (if (and (eq? race 'Protoss) (eq? (macro-step-input-enemy-race input) 'Terran))
+           (compute-enemy-bio-light-air-shares-inf fp owm sum)
+           (values 0.0 0.0 0.0 0.0 0.0)))
+     (define pvt-bio-rbay-exempt?
+       (pvt-bio-robo-bay-due-helper?
+        race (macro-step-input-enemy-race input) r-bases rdy tot
+        en-mar-p en-mau-p en-lg-sh-p en-air-sh-p en-bc-p))
      (when (and (< eff-gw 6) ; pro-data: enforce >= 6 Gateways foundation before opening 2nd independent tech branch
                 has-robo?)
        (define (protoss-redundant-tech? req)
          (define rid (ledger-request-id req))
          (and (memq (ledger-request-action-kind req) '(build morph-bldg))
               (not (upgrade-bay-or-prereq-exempt? rid))
+              (not (and pvt-bio-rbay-exempt? (eq? rid 'robotics-bay))) ; physics: W67-P0-2 never prune PvT Bio RoboticsBay even if TemplarArchive exists (#5189377)
               (or (and (not pvt-tank-sg-exempt?) (memq rid '(stargate fleet-beacon))) ; physics: W63-P0-2 never prune PvT anti-Tank Stargate/FleetBeacon (#5187702)
                   (and has-rbay? (memq rid '(templar-archive dark-shrine))))))
        (define rev-orders (reverse (resource-ledger-committed-orders ledger)))
@@ -1928,7 +1994,9 @@
   (define (en-b-inf-cnt sym)
     (max (ht-int en-known-b-inf sym 0)
          (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
-  (define en-reaper-cnt-inf (en-u-inf-cnt 'reaper))
+  (define en-reaper-cnt-inf
+    (max (en-u-inf-cnt 'reaper)
+         (owm-recent-unit-peak-count owm 'reaper)))
   (define en-marauder-cnt-inf (en-u-inf-cnt 'marauder))
   (define en-rax-cnt-inf (+ (en-b-inf-cnt 'barracks) (en-b-inf-cnt 'barracks-flying)))
   (define en-rax-tl-cnt-inf (+ (en-b-inf-cnt 'barracks-techlab) (en-b-inf-cnt 'barracks-tech-lab)))
@@ -2781,6 +2849,18 @@
        (define pvt-anti-tank-fb-inf?
          (pvt-anti-tank-fb-due-helper?
           race enemy-race frame r-bases tot enemy-bc-cnt-inf enemy-siege-tank-cnt-inf enemy-fac-cnt-inf))
+       (define-values (en-mar-inf en-mau-inf en-bc-bio-inf en-lg-sh-inf en-air-sh-inf)
+         (if (and (eq? race 'Protoss) (eq? enemy-race 'Terran))
+             (compute-enemy-bio-light-air-shares-inf fp owm sum)
+             (values 0.0 0.0 0.0 0.0 0.0)))
+       (define pvt-bio-rbay-inf?
+         (pvt-bio-robo-bay-due-helper?
+          race enemy-race r-bases rdy tot en-mar-inf en-mau-inf en-lg-sh-inf en-air-sh-inf en-bc-bio-inf))
+       (define pvt-marine-dom-sg-cap-inf?
+         (and (eq? race 'Protoss)
+              (eq? enemy-race 'Terran)
+              (>= en-mar-inf 24.0) ; physics: W67-P0-2 >= 24 Marines suppress dual-Stargate Tempest scaling (#5187404)
+              (< enemy-bc-cnt-inf 3.0))) ; physics: preserve multi-Stargate anti-BC counter when >= 3 Battlecruisers present
        (define protoss-cap-sg-target
          (cond
            [(and pvz-anti-muta-infra?
@@ -2801,6 +2881,7 @@
                  (or (>= rdy-assimilators 2) (>= (resource-ledger-avail-gas ledger) 150))) ; physics: >= 2 Assimilators or 150G bank funds Stargates
             2]
            [(and pvt-anti-tank-fb-inf?
+                 (not pvt-marine-dom-sg-cap-inf?) ; physics: W67-P0-2 single Stargate suffices when >= 24 Marines cap Tempest wing (#5187404)
                  (>= r-bases 3) ; pro-data: W63-P0-2 >= 3 bases scales 2 Stargates once FleetBeacon active vs heavy Tanks (#5187702)
                  (>= workers 44) ; pro-data: >= 44w economy sustains dual-Stargate Tempest production
                  (> (count-equivalent-structures tot 'fleet-beacon) 0)
@@ -3604,6 +3685,7 @@
            (define max-pend
              (cond
                [surge-bank-flush? (max 3 (min 5 (add1 (quotient bank-amort-prim-facs 2))))] ; physics: bank-scaled concurrent builds
+               [(and (memq f '(barracks gateway)) (< have-tot f-min) (>= avail-m 1200.0)) 3] ; physics: >= 1200M bank recovers starved Rax/Gate backbone 3-wide
                [(>= avail-m INFRA-BANK-FLUSH-PIVOT-MIN) INFRA-MAX-PENDING-PER-FAMILY]
                [else 1]))
            (when (and (< have-tot n-star)
@@ -3696,7 +3778,12 @@
                       (or (and (>= r-bases 3) (>= have-tot 2)) ; physics: spill Factory #3+ out of crowded Main onto Natural/3rd
                           (>= fac-stall-fr INFRA-FAC-SPILLOVER-STALL-FR))
                       (resolve-terran-factory-spillover-xy input fp have-tot fac-stall-fr)))
-               (define tier (if (or want-cap-sp2-early? (and (> gw-proxy-disc 0) (< have-tot 2))) 'T1-core 'T2-macro))
+               (define tier
+                 (if (or want-cap-sp2-early?
+                         (and (> gw-proxy-disc 0) (< have-tot 2))
+                         (and starved-prim-backbone? (>= avail-m 1200.0))) ; physics: >= 1200M bank with starved Rax/Gate backbone promotes to T1-core
+                     'T1-core
+                     'T2-macro))
                (define freq
                  (ledger-request f
                                  'infra
@@ -3811,7 +3898,37 @@
                                   1 ; pro-data: W63-P0-2 reserve FleetBeacon immediately once 1st Stargate is ready vs heavy Tanks
                                   (min 2 (max 1 protoss-cap-sg-target)))) ; pro-data: reserve Fleet Beacon once >= 2 Stargates exist
                           (<= (length (resource-ledger-reservations ledger)) 4)) ; governor-param: <= 4 escrows keeps Fleet Beacon active
-                 (ledger-reserve! ledger fb-req))))))]
+                 (ledger-reserve! ledger fb-req)))))
+
+         ;; W67-P0-2 (#5189377): PvT >= 3 bases with ready RoboticsFacility & 0 RoboticsBay facing Terran Bio mass
+         ;; promotes RoboticsBay at T1-core even when TemplarArchive already exists.
+         (when (and pvt-bio-rbay-inf?
+                    (tech-prereqs-ready? 'robotics-bay rdy units r-upgs))
+           (define same-step-rbay
+             (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                          #:when (eq? (ledger-request-id r) 'robotics-bay))
+                  (ledger-request-count r))
+                (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
+                          #:when (eq? (ledger-request-id (ledger-reservation-req rv)) 'robotics-bay))
+                  (ledger-request-count (ledger-reservation-req rv)))))
+           (when (= (+ (count-equivalent-structures tot 'robotics-bay) same-step-rbay) 0)
+             (define rb-node (lookup-sc2-tech-node 'robotics-bay))
+             (define rb-req
+               (ledger-request 'robotics-bay
+                               'infra
+                               'T1-core
+                               'build
+                               (sc2-tech-node-min-cost rb-node)
+                               (sc2-tech-node-gas-cost rb-node)
+                               0
+                               'worker
+                               0.0
+                               1
+                               #f
+                               'pvt-bio-ranged-splash))
+             (unless (ledger-try-commit! ledger rb-req)
+               (when (<= (length (resource-ledger-reservations ledger)) 4) ; governor-param: <= 4 escrows keeps RoboticsBay active
+                 (ledger-reserve! ledger rb-req))))))]
 
       [(Zerg)
        ;; Zerg Macro Hatchery when mineral collection + bank amortization (`(minerals - 600)/350`)

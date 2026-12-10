@@ -52,6 +52,7 @@
  suppress-caster-forward-attack?
  squad-focus-xy
  compute-squad-camera-requests
+ sanitize-disjoint-squad-batches
  step-squad-micro!)
 
 ;; -----------------------------------------------------------------------------
@@ -5343,9 +5344,18 @@
                          '(siege-tank-sieged siege-tank lurker-burrowed lurker-mp-burrowed
                            colossus archon high-templar disruptor planetary-fortress bunker widow-mine-burrowed
                            thor thor-ap liberator viper infestor)))))
+           (define commit-splash-near?
+             (for/or ([ee (in-list enemy-entries)])
+               (and (memq (fp-entry-sym ee)
+                          '(siege-tank-sieged siege-tank colossus
+                            disruptor disruptor-phased high-templar
+                            lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                            baneling))
+                    (fl<= (dist2d scx scy (fp-entry-x ee) (fp-entry-y ee)) 20.0)))) ; physics: <=20.0t anti-splash widening horizon
            (define commit-wings
              (and (eq? sid 'main-army)
                   (eq? st 'commit)
+                  (pair? enemy-entries) ; physics: never split into combat concave wings around an empty march/sweep waypoint
                   (>= (- rem reserve-batches) 2) ; governor-param: preserve 1 batch when cooling/artillery rear-leash cohort is active
                   (>= (length core-u) 6) ; pro-data: >=6 core units triggers 2-wing concave arc (closing Protoss 5.48t vs 7.53t gap)
                   has-splash-or-army-front?
@@ -5356,9 +5366,11 @@
                   (or (and (>= (length core-u) 8)
                            (partition-commit-concave-wings core-u scx scy ex ey fux fuy
                                                            #:unit-range-fn unit-max-range
-                                                           #:lateral-span CONCAVE-LATERAL-SPAN-TILES))
-                      (and (<= (dist2d scx scy ex ey) 22.0) ; physics: <=22.0t pre-contact/engagement 2-wing spread for 6..7 core units
-                           (let* ([s-u (sort core-u
+                                                           #:lateral-span CONCAVE-LATERAL-SPAN-TILES
+                                                           #:splash-near? commit-splash-near?))
+                      (and (<= (dist2d scx scy ex ey) 22.0) ; physics: <=22.0t pre-contact/engagement 2-wing spread fallback
+                           (let* ([eff-span (if commit-splash-near? 7.0 CONCAVE-LATERAL-SPAN-TILES)] ; physics: 7.0t splash widening vs Tank/Colossus/Disruptor/HT/Lurker/Baneling
+                                  [s-u (sort core-u
                                              (lambda (a b)
                                                (define-values (ax0 ay0) (uh-xy a scx scy))
                                                (define-values (bx0 by0) (uh-xy b scx scy))
@@ -5366,11 +5378,11 @@
                                                     (fl+ (fl* (fl- bx0 scx) pux) (fl* (fl- by0 scy) puy)))))]
                                   [kh (quotient (length s-u) 2)])
                              (list (take s-u kh)
-                                   (clamp-playable (fl- ex (fl* CONCAVE-LATERAL-SPAN-TILES pux)))
-                                   (clamp-playable (fl- ey (fl* CONCAVE-LATERAL-SPAN-TILES puy)))
+                                   (clamp-playable (fl- ex (fl* eff-span pux)))
+                                   (clamp-playable (fl- ey (fl* eff-span puy)))
                                    (drop s-u kh)
-                                   (clamp-playable (fl+ ex (fl* CONCAVE-LATERAL-SPAN-TILES pux)))
-                                   (clamp-playable (fl+ ey (fl* CONCAVE-LATERAL-SPAN-TILES puy)))))))))
+                                   (clamp-playable (fl+ ex (fl* eff-span pux)))
+                                   (clamp-playable (fl+ ey (fl* eff-span puy)))))))))
            ;; Pre-range Front-to-Back Approach Layering: hold >=4 role-inverted mid/backliners behind >=4 frontliners
            (define ftb-split
              (and (not commit-wings)
@@ -8202,6 +8214,9 @@
                                                   (hash-ref vht (cons 'early-wipe-disengage-until sid) -9999))
                                               (and (eq? (squad-view-state sv) 'retreat)
                                                    (eq? (hash-ref vht (cons 'defend-outnumbered-retreat sid) #f) #t)))))))
+          (for ([ob (in-list off-b)])
+            (for ([ot (in-list (tactical-command-batch-unit-tags ob))])
+              (hash-set! global-acted-tags ot #t)))
           (set! rem-off (- rem-off (length off-b)))
           (set! all-batches (append all-batches off-b))))))
 
@@ -8216,6 +8231,9 @@
                                      (squad-registry-tether-map reg)
                                      sub-budget oledger
                                      #:acted-tags global-acted-tags))
+    (for ([db (in-list det-batches)])
+      (for ([dt (in-list (tactical-command-batch-unit-tags db))])
+        (hash-set! global-acted-tags dt #t)))
     (set! all-batches (append all-batches det-batches)))
 
   ;; 4. W49-OPEN-3: Guaranteed-progress winning-endgame sweep safety net (#5186446)
@@ -8276,4 +8294,66 @@
                 (set-squad-record-last-offscreen-y! sq qy)
                 (set! all-batches (list sb)))))))))
 
-  all-batches)
+  (sanitize-disjoint-squad-batches reg all-batches))
+
+;; Permanent final O(N) disjoint-owner & duplicate-tag safety net before returning
+;; tactical command batches to `assert-disjoint-squad-commands!`.
+;; Deduplicates any duplicate tag across batches and verifies `(squad-registry-owner-of reg t) == sid`,
+;; logging `[TACTICS_DISJOINT_DROP]` to stderr if ever triggered and dropping only invalid tags/empty batches
+;; while passing clean batches through untouched.
+(define (sanitize-disjoint-squad-batches reg batches)
+  (cond
+    [(null? batches) '()]
+    [else
+     (define seen (make-hasheqv))
+     (define out-rev
+       (for/fold ([acc '()]) ([b (in-list batches)])
+         (cond
+           [(not (tactical-command-batch? b))
+            (eprintf "[TACTICS_DISJOINT_DROP] non-batch element dropped: ~v\n" b)
+            acc]
+           [else
+            (define sid (tactical-command-batch-squad-id b))
+            (define raw-tags (tactical-command-batch-unit-tags b))
+            (define ab-sym (tactical-command-batch-ability-sym b))
+            (define dropped? #f)
+            (define clean-rev
+              (for/fold ([tacc '()]) ([t (in-list raw-tags)])
+                (define valid-tag? (exact-positive-integer? t))
+                (define owner (and valid-tag?
+                                   (squad-registry? reg)
+                                   (squad-registry-owner-of reg t)))
+                (cond
+                  [(not valid-tag?)
+                   (set! dropped? #t)
+                   (eprintf "[TACTICS_DISJOINT_DROP] squad=~a invalid-tag=~v\n" sid t)
+                   tacc]
+                  [(and owner (not (eq? owner sid)))
+                   (set! dropped? #t)
+                   (eprintf "[TACTICS_DISJOINT_DROP] squad=~a cross-owner tag=~a owner=~a\n" sid t owner)
+                   tacc]
+                  [(hash-has-key? seen t)
+                   (set! dropped? #t)
+                   (eprintf "[TACTICS_DISJOINT_DROP] squad=~a duplicate-tag=~a prev-squad=~a\n"
+                            sid t (hash-ref seen t))
+                   tacc]
+                  [else
+                   (hash-set! seen t sid)
+                   (cons t tacc)])))
+            (define clean-tags (reverse clean-rev))
+            (cond
+              [(null? clean-tags)
+               (when (null? raw-tags)
+                 (eprintf "[TACTICS_DISJOINT_DROP] squad=~a empty-batch\n" sid))
+               acc]
+              [(and (eq? ab-sym 'archon-warp) (not (= (length clean-tags) 2)))
+               (for ([t (in-list clean-tags)])
+                 (hash-remove! seen t))
+               (eprintf "[TACTICS_DISJOINT_DROP] squad=~a archon-warp-incomplete tags=~a\n"
+                        sid (length clean-tags))
+               acc]
+              [dropped?
+               (cons (struct-copy tactical-command-batch b [unit-tags clean-tags]) acc)]
+              [else
+               (cons b acc)])])))
+     (reverse out-rev)]))

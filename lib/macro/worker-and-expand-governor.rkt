@@ -392,44 +392,52 @@
     (for ([i (in-range (spatial-grid-count ag))])
       (define ae (vector-ref av i))
       (define asym (fp-entry-sym ae))
-      (define uh (fp-entry-unit ae))
-      (when (hash? uh)
-        (define bprog (hash-ref uh 'build-progress 1.0))
-        (when (and (eligible-first-splash-unit? asym)
-                   (real? bprog)
-                   (>= (exact->inexact bprog) WE-SPIKE-HOLD-MIN-PROGRESS)
-                   (< (exact->inexact bprog) SC2-BUILD-COMPLETE-PROGRESS))
-          (define canon-s (if (eq? asym 'lurker-egg) 'lurker asym))
-          (define dur (spike-item-duration-sec canon-s))
-          (record-spike-eta! canon-s (* (- 1.0 (exact->inexact bprog)) dur) bprog))
-        (define ords (hash-ref uh 'orders '()))
-        (when (and (list? ords) (pair? ords))
-          (for ([ord (in-list ords)] #:when (hash? ord))
-            (define osym
-              (or (hash-ref ord 'ability-sym #f)
-                  (hash-ref ord 'sym #f)
-                  (hash-ref ord 'upgrade #f)
-                  (hash-ref ord 'unit #f)
-                  (case asym
-                    [(barracks-techlab barracks-tech-lab)
-                     (if (not (memq 'stimpack r-upgs)) 'stimpack 'combat-shield)]
-                    [(twilight-council)
-                     (if (not (memq 'charge r-upgs)) 'charge 'blink)]
-                    [(robotics-bay robotics-support-bay) 'extended-thermal-lance]
-                    [(templar-archive templar-archives)  'psi-storm]
-                    [(engineering-bay)                   'terran-infantry-weapons-1]
-                    [(forge)                             'protoss-ground-weapons-1]
-                    [(evolution-chamber)                 'zerg-missile-weapons-1]
-                    [else #f])))
-            (when (eligible-spike-sym? osym)
-              (define p0 (or (hash-ref ord 'progress #f) (hash-ref uh 'order-progress #f)))
-              (define e0 (hash-ref ord 'eta-sec #f))
-              (cond
-                [(real? e0)
-                 (record-spike-eta! osym e0 (if (real? p0) p0 #f))]
-                [(and (real? p0) (>= (exact->inexact p0) WE-SPIKE-HOLD-MIN-PROGRESS) (< (exact->inexact p0) 1.0))
-                 (define dur (spike-item-duration-sec osym))
-                 (record-spike-eta! osym (* (- 1.0 (exact->inexact p0)) dur) p0)])))))))
+      (when (and (not (eq? asym 'creep-tumor-burrowed))
+                 (not (eq? asym 'creep-tumor))
+                 (not (eq? asym 'creep-tumor-queen))
+                 (or (fp-entry-bldg? ae)
+                     (eq? asym 'colossus)
+                     (eq? asym 'siege-tank)
+                     (eq? asym 'lurker)
+                     (eq? asym 'lurker-egg)))
+        (define uh (fp-entry-unit ae))
+        (when (hash? uh)
+          (define bprog (hash-ref uh 'build-progress 1.0))
+          (when (and (eligible-first-splash-unit? asym)
+                     (real? bprog)
+                     (>= (exact->inexact bprog) WE-SPIKE-HOLD-MIN-PROGRESS)
+                     (< (exact->inexact bprog) SC2-BUILD-COMPLETE-PROGRESS))
+            (define canon-s (if (eq? asym 'lurker-egg) 'lurker asym))
+            (define dur (spike-item-duration-sec canon-s))
+            (record-spike-eta! canon-s (* (- 1.0 (exact->inexact bprog)) dur) bprog))
+          (define ords (hash-ref uh 'orders '()))
+          (when (and (list? ords) (pair? ords))
+            (for ([ord (in-list ords)] #:when (hash? ord))
+              (define osym
+                (or (hash-ref ord 'ability-sym #f)
+                    (hash-ref ord 'sym #f)
+                    (hash-ref ord 'upgrade #f)
+                    (hash-ref ord 'unit #f)
+                    (case asym
+                      [(barracks-techlab barracks-tech-lab)
+                       (if (not (memq 'stimpack r-upgs)) 'stimpack 'combat-shield)]
+                      [(twilight-council)
+                       (if (not (memq 'charge r-upgs)) 'charge 'blink)]
+                      [(robotics-bay robotics-support-bay) 'extended-thermal-lance]
+                      [(templar-archive templar-archives)  'psi-storm]
+                      [(engineering-bay)                   'terran-infantry-weapons-1]
+                      [(forge)                             'protoss-ground-weapons-1]
+                      [(evolution-chamber)                 'zerg-missile-weapons-1]
+                      [else #f])))
+              (when (eligible-spike-sym? osym)
+                (define p0 (or (hash-ref ord 'progress #f) (hash-ref uh 'order-progress #f)))
+                (define e0 (hash-ref ord 'eta-sec #f))
+                (cond
+                  [(real? e0)
+                   (record-spike-eta! osym e0 (if (real? p0) p0 #f))]
+                  [(and (real? p0) (>= (exact->inexact p0) WE-SPIKE-HOLD-MIN-PROGRESS) (< (exact->inexact p0) 1.0))
+                   (define dur (spike-item-duration-sec osym))
+                   (record-spike-eta! osym (* (- 1.0 (exact->inexact p0)) dur) p0)]))))))))
   best-eta)
 
 ;; Returns `(values dedup-ready-th-pts raw-th-cnt live-mining-bases)` for completed grounded TownHalls.

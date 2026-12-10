@@ -10,7 +10,8 @@
 ;;   - Supplies non-weapon spell/support physics profiles for `counter-comp-solver.rkt`
 ;; =============================================================================
 
-(require racket/list
+(require racket/fixnum
+         racket/list
          "../sc2-tech-graph.rkt"
          "../sc2-game-constants.rkt")
 
@@ -59,11 +60,16 @@
          TERRAN-REAPER-BUNKER-MIN-REAPERS
          PROTOSS-REAPER-BATTERY-MIN-REAPERS
          PROTOSS-REAPER-STAB-RANGED
+         PROTOSS-REAPER-EXPAND-MIN-RANGED
+         PROTOSS-REAPER-TARGET-GATEWAYS
          confirmed-early-reaper-rush?
          terran-reaper-rush-stabilized?
          terran-defer-starport-vs-reaper-rush?
+         protoss-reaper-rush-ranged-count
          protoss-reaper-rush-stabilized?
          protoss-early-reaper-rush-active?
+         protoss-reaper-rush-expand-blocked?
+         protoss-reaper-rush-suppressed-sym?
          enemy-active-drop-or-air-harass-threat?
          compute-per-base-anti-harass-static-target)
 
@@ -215,20 +221,36 @@
 (define (count-equivalent-structures bldg-ht sym)
   (if (not (hash? bldg-ht))
       0
-      (let ([eqs (hash-ref! *canon-struct-eq-cache* sym
-                            (lambda () (remove-duplicates (canonical-structure-equivalents sym))))])
-        (for/sum ([s (in-list eqs)])
-          (define v (hash-ref bldg-ht s 0))
-          (if (real? v) (max 0 (inexact->exact (floor v))) 0)))))
+      (let ([eqs (or (hash-ref *canon-struct-eq-cache* sym #f)
+                     (let ([v (remove-duplicates (canonical-structure-equivalents sym))])
+                       (hash-set! *canon-struct-eq-cache* sym v)
+                       v))])
+        (let loop ([xs eqs] [acc 0])
+          (if (null? xs)
+              acc
+              (let ([v (hash-ref bldg-ht (car xs) 0)])
+                (loop (cdr xs)
+                      (cond
+                        [(fixnum? v) (if (fx> v 0) (fx+ acc v) acc)]
+                        [(real? v) (+ acc (max 0 (inexact->exact (floor v))))]
+                        [else acc]))))))))
 
 (define (count-equivalent-units unit-ht sym)
   (if (not (hash? unit-ht))
       0
-      (let ([eqs (hash-ref! *canon-unit-eq-cache* sym
-                            (lambda () (remove-duplicates (canonical-unit-equivalents sym))))])
-        (for/sum ([s (in-list eqs)])
-          (define v (hash-ref unit-ht s 0))
-          (if (real? v) (max 0 (inexact->exact (floor v))) 0)))))
+      (let ([eqs (or (hash-ref *canon-unit-eq-cache* sym #f)
+                     (let ([v (remove-duplicates (canonical-unit-equivalents sym))])
+                       (hash-set! *canon-unit-eq-cache* sym v)
+                       v))])
+        (let loop ([xs eqs] [acc 0])
+          (if (null? xs)
+              acc
+              (let ([v (hash-ref unit-ht (car xs) 0)])
+                (loop (cdr xs)
+                      (cond
+                        [(fixnum? v) (if (fx> v 0) (fx+ acc v) acc)]
+                        [(real? v) (+ acc (max 0 (inexact->exact (floor v))))]
+                        [else acc]))))))))
 
 (define (upgrade-satisfied? sym upg-list)
   (and (list? upg-list)
@@ -569,6 +591,8 @@
 (define TERRAN-REAPER-BUNKER-MIN-REAPERS   3)    ; physics: >= 3 enemy Reapers breaching Main triggers Main mineral-line / cliff-edge Bunker
 (define PROTOSS-REAPER-BATTERY-MIN-REAPERS 3)    ; physics: >= 3 enemy Reapers before 5:00 triggers Main mineral-line Shield Battery
 (define PROTOSS-REAPER-STAB-RANGED         6)    ; pro-data: >= 6 standing Stalkers/Adepts stabilizes 3-Rax Mass Reaper for Protoss
+(define PROTOSS-REAPER-EXPAND-MIN-RANGED   4)    ; pro-data: >= 4 standing Stalkers/Adepts required before Protoss expand graduation under Reaper rush
+(define PROTOSS-REAPER-TARGET-GATEWAYS     3)    ; pro-data: scale up to 3 total Gateways (1 -> 3 Stalkers/cycle) under 3-Rax Mass Reaper
 
 ;; Confirmed early Mass Reaper rush: >= 2 enemy Reapers OR >= 3 naked enemy Barracks
 ;; (excluding TechLab/Reactor Barracks, with 0 Marauders) at or before 5:00 (6720f).
@@ -598,10 +622,14 @@
                                      en-rax-tl-cnt en-rax-rx-cnt en-marauder-cnt)
        (not (terran-reaper-rush-stabilized? units))))
 
+;; Standing Protoss anti-Reaper ranged Gateway defenders (Stalkers + Adepts).
+(define (protoss-reaper-rush-ranged-count units)
+  (+ (count-equivalent-units units 'stalker)
+     (count-equivalent-units units 'adept)))
+
 ;; Protoss is stabilized against 3-Rax Mass Reaper once >= 6 Stalkers/Adepts are standing.
 (define (protoss-reaper-rush-stabilized? units)
-  (>= (+ (count-equivalent-units units 'stalker)
-         (count-equivalent-units units 'adept))
+  (>= (protoss-reaper-rush-ranged-count units)
       PROTOSS-REAPER-STAB-RANGED))
 
 ;; Returns #t while Protoss faces >= 3 early Reapers (or >= 3 naked Barracks) before 5:00
@@ -614,6 +642,28 @@
        (or (>= en-reaper-cnt PROTOSS-REAPER-BATTERY-MIN-REAPERS)
            (and (>= naked-rax 3) (= en-marauder-cnt 0))) ; pro-data: >= 3 naked enemy Barracks before 5:00 confirms 3-Rax Reaper
        (not (protoss-reaper-rush-stabilized? units))))
+
+;; Returns #t when Protoss under active early Mass Reaper rush has < 4 standing Stalkers/Adepts
+;; and must block expand graduation until defensive ranged mass stabilizes.
+(define (protoss-reaper-rush-expand-blocked? race frame units en-reaper-cnt
+                                             [en-rax-cnt 0] [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0])
+  (and (protoss-early-reaper-rush-active? race frame units en-reaper-cnt
+                                          en-rax-cnt en-rax-tl-cnt en-rax-rx-cnt en-marauder-cnt)
+       (< (protoss-reaper-rush-ranged-count units) PROTOSS-REAPER-EXPAND-MIN-RANGED)))
+
+;; Tech/support symbols suppressed while `protoss-early-reaper-rush-active?` is #t:
+;; blocks Observer, Robotics Facility, Twilight Council, upgrades, and unprompted Stargate tech
+;; so all minerals/gas fund Stalkers, Main Shield Battery, and Gateways #2/#3.
+(define (protoss-reaper-rush-suppressed-sym? sym
+                                             #:enemy-confirmed-air? [enemy-confirmed-air? #f]
+                                             #:enemy-confirmed-cloak? [enemy-confirmed-cloak? #f])
+  (not (not (or (and (not enemy-confirmed-cloak?)
+                     (memq sym '(observer robotics-facility)))
+                (memq sym '(twilight-council blink charge resonating-glaives
+                            immortal warp-prism robotics-bay colossus disruptor
+                            templar-archive dark-shrine forge))
+                (and (not enemy-confirmed-air?)
+                     (memq sym '(stargate fleet-beacon void-ray phoenix oracle tempest carrier)))))))
 
 ;; Active midgame opponent drop / air-harass / cloak capability detector.
 ;; Strictly #f when opponent shows zero drop/air/cloak harass pressure (negative control),

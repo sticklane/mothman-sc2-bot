@@ -1852,7 +1852,14 @@
                  [door-ix (exact-floor (car door))]
                  [door-iy (exact-floor (cdr door))]
                  [park-ix (exact-floor (car park))]
-                 [park-iy (exact-floor (cdr park))])
+                 [park-iy (exact-floor (cdr park))]
+                 [nat-on-target-plateau?
+                  (or (not (eq? w-locus 'main-ramp))
+                      (let ([nix (max 0 (min (sub1 w) (exact-floor nx-f)))]
+                            [niy (max 0 (min (sub1 h) (exact-floor ny-f)))])
+                        (and (grid-cell-positive? (bref nix niy))
+                             (or (not (procedure? href))
+                                 (<= (abs (- (grid-height-val href nix niy target-h) target-h)) 2.0)))))]) ; physics: only exclude Natural Nexus pad on same-height plateau
             (and (>= door-ix 0) (< door-ix w) (>= door-iy 0) (< door-iy h)
                  (>= park-ix 0) (< park-ix w) (>= park-iy 0) (< park-iy h)
                  (grid-cell-positive? (pref door-ix door-iy))
@@ -1860,7 +1867,8 @@
                  (for/and ([sp (in-list bldg-specs)])
                    (match-define (list cx cy hw hh) sp)
                    (and (footprints-disjoint? cx cy hw hh bx-f by-f 2.5 2.5)
-                        (footprints-disjoint? cx cy hw hh nx-f ny-f 2.5 2.5)
+                        (or (not nat-on-target-plateau?)
+                            (footprints-disjoint? cx cy hw hh nx-f ny-f 2.5 2.5))
                         (footprints-disjoint? cx cy hw hh (car door) (cdr door) 0.5 0.5)
                         (footprint-buildable-at-height? cx cy hw hh w h bref href target-h #t pref)))
                  (for*/and ([i (in-range (length bldg-specs))]
@@ -1974,6 +1982,7 @@
                                                #:require-pylon? [require-pylon? #t]
                                                #:allow-slot3-nat? [allow-slot3-nat? #f]
                                                #:skip-1ab? [skip-1ab? #f]
+                                               #:skip-step2? [skip-step2? #f]
                                                #:wide-seal-ok? [wide-seal-ok? #f])
   (define start-ms (current-inexact-milliseconds))
   (define main-ramp? (eq? target-locus 'main-ramp))
@@ -1989,9 +1998,17 @@
         (+ start-ms default-budget)))
   (define (timed-out?)
     (>= (current-inexact-milliseconds) cand-deadline))
+  (define nat-on-target-plateau?
+    (or (not main-ramp?)
+        (let ([nix (max 0 (min (sub1 w) (exact-floor nx-f)))]
+              [niy (max 0 (min (sub1 h) (exact-floor ny-f)))])
+          (and (grid-cell-positive? (bref nix niy))
+               (or (not (procedure? href))
+                   (<= (abs (- (grid-height-val href nix niy target-h) target-h)) 2.0)))))) ; physics: only exclude Natural Nexus pad on same-height plateau
   (define (outside-nexus-pads? cx cy hw hh)
     (and (footprints-disjoint? cx cy hw hh bx-f by-f 2.5 2.5)
-         (footprints-disjoint? cx cy hw hh nx-f ny-f 2.5 2.5)))
+         (or (not nat-on-target-plateau?)
+             (footprints-disjoint? cx cy hw hh nx-f ny-f 2.5 2.5))))
   (define (strict-slot-buildable? cx cy hw hh)
     (and (footprint-buildable-at-height? cx cy hw hh w h bref href target-h #t pref)
          (or (set-empty? forbid-tiles-set)
@@ -2232,7 +2249,7 @@
                        cand-ht)
                   cand-ht))))
 
-     (define (find-rear-pylon wall-slots door-x door-y dlx dly w-rects)
+     (define (find-rear-pylon wall-slots door-x door-y dlx dly w-rects #:allow-tight-rear? [allow-tight-rear? #f])
        (define wcx (/ (for/sum ([s (in-list wall-slots)]) (car s)) (max 1 (length wall-slots))))
        (define wcy (/ (for/sum ([s (in-list wall-slots)]) (cdr s)) (max 1 (length wall-slots))))
        (define sb-ideal-x (- door-x (* 2.4 out-dx)))
@@ -2241,6 +2258,8 @@
        (define best-deep-sc -1e9)
        (define best-fb #f)
        (define best-fb-sc -1e9)
+       (define best-tight #f)
+       (define best-tight-sc -1e9) ; governor-param: sentinel score for cramped rear-pylon fallback
        (for* ([dy-i (in-range -6 7)]
               [dx-i (in-range -6 7)])
          (define px (exact->inexact (+ (exact-round wcx) dx-i)))
@@ -2249,7 +2268,10 @@
          (define rear-dist (dist2d px py wcx wcy))
          (define deep? (>= rear-proj 2.0))
          (define fb? (and (not deep?) (>= rear-proj 1.4)))
-         (when (and (or deep? (and (not best-deep) fb?))
+         (define tight? (and allow-tight-rear? (not deep?) (not fb?) (>= rear-proj 0.5))) ; physics: >=0.5t behind wall line for cramped obstacle fallback
+         (when (and (or deep?
+                        (and (not best-deep) fb?)
+                        (and (not best-deep) (not best-fb) tight?))
                     (>= rear-dist 2.0)
                     (<= rear-dist 6.0))
            (define ideal-band? (and (>= rear-proj 2.2) (>= rear-dist 3.0) (<= rear-dist 5.2)))
@@ -2261,7 +2283,8 @@
                 (- (* 3.5 (abs (- rear-dist 4.0))))
                 (if blocks-sb-spot? -25.0 0.0)))
            (when (and (or (and deep? (> psc best-deep-sc))
-                          (and (not deep?) (not best-deep) (> psc best-fb-sc)))
+                          (and fb? (not best-deep) (> psc best-fb-sc))
+                          (and tight? (not best-deep) (not best-fb) (> psc best-tight-sc)))
                       (outside-nexus-pads? px py 1.0 1.0)
                       (footprints-disjoint? px py 1.0 1.0 door-x door-y 0.5 0.5)
                       (andmap (lambda (s)
@@ -2272,10 +2295,11 @@
                       (let ([rects-with-pyl (append nat-base-rects (cons (list px py 1.0 1.0) w-rects))])
                         (and (bfs-reach? rects-with-pyl (car src-pt) (cdr src-pt) dlx dly)
                              (bfs-reach? rects-with-pyl dlx dly (car dst-pt) (cdr dst-pt)))))
-             (if deep?
-                 (begin (set! best-deep-sc psc) (set! best-deep (cons px py)))
-                 (begin (set! best-fb-sc psc) (set! best-fb (cons px py)))))))
-       (or best-deep best-fb))
+             (cond
+               [deep? (set! best-deep-sc psc) (set! best-deep (cons px py))]
+               [fb? (set! best-fb-sc psc) (set! best-fb (cons px py))]
+               [else (set! best-tight-sc psc) (set! best-tight (cons px py))]))))
+       (or best-deep best-fb best-tight))
 
      (define (compute-door-park door-x door-y all-rects)
        (define raw-px (- door-x (* 2.2 out-dx)))
@@ -2356,6 +2380,15 @@
            (cliff-cell? (sub1 ix) iy)
            (cliff-cell? ix (add1 iy))
            (cliff-cell? ix (sub1 iy))))
+     (define (door-adj-ramp? dx dy)
+       (and main-ramp?
+            (not (set-empty? forbid-tiles-set))
+            (let ([ix (exact-floor dx)]
+                  [iy (exact-floor dy)])
+              (or (set-member? forbid-tiles-set (cons (add1 ix) iy))
+                  (set-member? forbid-tiles-set (cons (sub1 ix) iy))
+                  (set-member? forbid-tiles-set (cons ix (add1 iy)))
+                  (set-member? forbid-tiles-set (cons ix (sub1 iy)))))))
      (define (door-tucked-anchor? dx dy)
        (or (door-tucked-nexus? dx dy) (door-tucked-cliff? dx dy)))
      (define (door-tuck-bonus dx dy [sandwiched? #f])
@@ -2395,14 +2428,17 @@
                              (define dy0 (second dc))
                              (define d (dist2d dx0 dy0 center-x center-y))
                              (cond
+                               [(door-adj-ramp? dx0 dy0) (- d 5.0)] ; physics: test true ramp-mouth doors before off-ramp cliff cells
                                [(door-tucked-nexus? dx0 dy0) (- d 4.0)]
-                               [(door-tucked-cliff? dx0 dy0) (- d 3.0)]
+                               [(and (not main-ramp?) (door-tucked-cliff? dx0 dy0)) (- d 3.0)]
+                               [(door-tucked-cliff? dx0 dy0) (- d 1.0)] ; physics: mild cliff bias after ramp-mouth doors on main-ramp
                                [else d])))])
          (if (> (length ordered) 40) (take ordered 40) ordered)))
      (for ([dc (in-list door-cands-1a)]
            #:break (or (>= a1-pairs a1-pair-cap)
                        (>= (current-inexact-milliseconds) a1-deadline)
                        (and (not (door-tucked-anchor? (first dc) (second dc)))
+                            (not (door-adj-ramp? (first dc) (second dc)))
                             (<= (+ 600.0 (* -8.0 (dist2d (first dc) (second dc) center-x center-y))) best-wsc))))
        (match-define (list door-x door-y dlx dly) dc)
        (define adj-door-s
@@ -2665,7 +2701,8 @@
      ;;    Loop 85: Exact 2-family anchored decomposition covering 100% of 3x3x3+door topologies in < 8ms:
      ;;      Family A: obstacle-anchored door (`door-anch = 1`) -> s1(edge-door) -> s2 -> s3(anchored if needed)
      ;;      Family B: sandwiched door (`door-anch = 0`) between s1(anchored) & s2(touch-door) -> s3(anchored)
-     (when (and (not best-wall)
+     (when (and (not skip-step2?)
+                (not best-wall)
                 (or (not (eq? target-locus 'natural-choke))
                     (not require-pylon?)
                     allow-slot3-nat?)
@@ -2711,7 +2748,9 @@
          (filter (lambda (dc) (<= (dist2d (first dc) (second dc) center-x center-y) 6.0))
                  door-cands))
        (define-values (anch-doors open-doors)
-         (partition (lambda (dc) (rect-anchored-to-obstacle? (first dc) (second dc) 0.5 0.5))
+         (partition (lambda (dc)
+                      (or (rect-anchored-to-obstacle? (first dc) (second dc) 0.5 0.5)
+                          (door-adj-ramp? (first dc) (second dc))))
                     door-cands-2-all))
        (define (slots-touching-door dx dy)
          (for/list ([s (in-list slot3x3-cands)]
@@ -2822,9 +2861,11 @@
                                  (footprints-disjoint? (car s2) (cdr s2) 1.5 1.5 (car s3) (cdr s3) 1.5 1.5)))
                  (eval-s3-triple! s1 s2 s3 door-x door-y dlx dly seen-s3-all)))))))
 
-     ;; 1c. Wide/open synthetic natural-choke fallback (ONLY when `allow-unsealed-1c?` is #t):
-     ;;     2x 3x3 flanking door tightly -> 'slot-3 #f
-     (when (and allow-unsealed-1c? (not best-wall) (eq? target-locus 'natural-choke))
+     ;; 1c. W67-P1-4: Deterministic tight <=1.0t Zealot-door choke wall fallback (main-ramp & natural-choke)
+     ;;     when strict 0-gap grid seal times out or hits a map obstacle. Selects the tightest valid
+     ;;     2x 3x3 choke wall (Topology A: sandwiched <=1.0t door; Topology B: cliff/Nexus/ramp-tucked <=1.0t door)
+     ;;     within the ramp/natural mouth while guaranteeing >=1.0t unobstructed Probe/Stalker 4-connected egress!
+     (when (and allow-unsealed-1c? (not best-wall) (memq target-locus '(natural-choke main-ramp)))
        (define (slot-cliff-edge-cnt cx cy)
          (define x0 (sub1 (exact-round (- cx 1.5))))
          (define x1 (exact-round (+ cx 1.5)))
@@ -2836,77 +2877,149 @@
             (for/sum ([iy (in-range (add1 y0) y1)])
               (+ (if (or (< x0 0) (not (grid-cell-positive? (bref x0 iy)))) 1 0)
                  (if (or (>= x1 w) (not (grid-cell-positive? (bref x1 iy)))) 1 0)))))
+       (define door-cands-1c-sorted
+         (sort door-cands <
+               #:key (lambda (dc)
+                       (define dx0 (first dc))
+                       (define dy0 (second dc))
+                       (define d (dist2d dx0 dy0 center-x center-y))
+                       (cond
+                         [(door-adj-ramp? dx0 dy0) (- d 5.0)] ; physics: prioritize ramp-mouth doors on main-ramp
+                         [(door-tucked-nexus? dx0 dy0) (- d 4.0)] ; physics: prioritize Nexus-tucked doors
+                         [(door-tucked-cliff? dx0 dy0) (- d 3.0)] ; physics: prioritize cliff-tucked doors
+                         [else d]))))
        (define door-cands-1c
-         (if (> (length door-cands) 16) (take door-cands 16) door-cands))
+         (if (> (length door-cands-1c-sorted) 24) (take door-cands-1c-sorted 24) door-cands-1c-sorted)) ; governor-param: <=24 choke-mouth doors in 1c fallback
+       (define seen-1c (make-hash))
+       (define scored-triples-rev '())
+       (define (push-1c-cand! sc s1 s2 door-x door-y dlx dly)
+         (define pk
+           (if (or (< (car s1) (car s2))
+                   (and (= (car s1) (car s2)) (< (cdr s1) (cdr s2))))
+               (list s1 s2 door-x door-y)
+               (list s2 s1 door-x door-y)))
+         (unless (hash-has-key? seen-1c pk)
+           (hash-set! seen-1c pk #t)
+           (set! scored-triples-rev (cons (list sc s1 s2 door-x door-y dlx dly) scored-triples-rev))))
+       (for ([dc (in-list door-cands-1c)])
+         (match-define (list door-x door-y dlx dly) dc)
+         (define door-tuck-b
+           (+ (door-tuck-bonus door-x door-y #f)
+              (if (door-adj-ramp? door-x door-y) 90.0 0.0))) ; physics: prefer true ramp-mouth doors on main-ramp
+         (define touch-door-s
+           (filter (lambda (s)
+                     (and (<= (abs (- (car s) door-x)) 2.1) ; physics: 3x3 + 1x1 touch bounding box
+                          (<= (abs (- (cdr s) door-y)) 2.1) ; physics: 3x3 + 1x1 touch bounding box
+                          (footprints-disjoint? (car s) (cdr s) 1.5 1.5 door-x door-y 0.5 0.5)
+                          (<= (footprints-touch-gap (car s) (cdr s) 1.5 1.5 door-x door-y 0.5 0.5) 0.05))) ; physics: flush against 1x1 Zealot door
+                   slot3x3-cands))
+         ;; Topology 1c-A: Sandwiched <=1.0t Zealot door tightly flanked by s1 and s2 on opposite sides
+         (for* ([i (in-range (length touch-door-s))]
+                [j (in-range (add1 i) (length touch-door-s))])
+           (define s1 (list-ref touch-door-s i))
+           (define s2 (list-ref touch-door-s j))
+           (define d1x (- (car s1) door-x))
+           (define d1y (- (cdr s1) door-y))
+           (define d2x (- (car s2) door-x))
+           (define d2y (- (cdr s2) door-y))
+           (define d1 (dist2d (car s1) (cdr s1) door-x door-y))
+           (define d2 (dist2d (car s2) (cdr s2) door-x door-y))
+           (define opp-dot (/ (+ (* d1x d2x) (* d1y d2y)) (max 1.0 (* d1 d2))))
+           (when (and (<= opp-dot -0.5) ; physics: opposite sides of 1x1 doorway
+                      (footprints-disjoint? (car s1) (cdr s1) 1.5 1.5 (car s2) (cdr s2) 1.5 1.5)
+                      (<= (footprints-touch-gap (car s1) (cdr s1) 1.5 1.5 (car s2) (cdr s2) 1.5 1.5) 1.05)) ; physics: <=1.0t Zealot-door gap
+             (define ax (- (car s2) (car s1)))
+             (define ay (- (cdr s2) (cdr s1)))
+             (define amag (max 1.0 (sqrt (+ (* ax ax) (* ay ay)))))
+             (define align-out (abs (+ (* (/ ax amag) out-dx) (* (/ ay amag) out-dy))))
+             (define anch-cnt (+ (if (set-member? anchored-s3 s1) 1 0)
+                                 (if (set-member? anchored-s3 s2) 1 0)))
+             (define cliff-b (* 12.0 (min 4 (+ (slot-cliff-edge-cnt (car s1) (cdr s1))
+                                               (slot-cliff-edge-cnt (car s2) (cdr s2))))))
+             (define sc
+               (+ 340.0 ; governor-param: prioritize symmetric sandwiched <=1.0t Zealot-door choke wall
+                  (* 45.0 anch-cnt) ; physics: prefer obstacle-anchored 3x3 choke slots
+                  (* 0.35 door-tuck-b) ; physics: choke-mouth / ramp-lip door alignment bonus
+                  cliff-b
+                  (* 40.0 (- 1.0 align-out))
+                  (- (* 10.0 (abs (- d1 d2))))
+                  (- (* 8.0 (+ (dist2d (car s1) (cdr s1) center-x center-y)
+                               (dist2d (car s2) (cdr s2) center-x center-y)
+                               (dist2d door-x door-y center-x center-y))))))
+             (push-1c-cand! sc s1 s2 door-x door-y dlx dly)))
+         ;; Topology 1c-B: Cliff/Nexus-tucked <=1.0t Zealot door (s1 shares edge with door, s2 flush with s1)
+         ;; Requires true impassable cliff/Nexus anchor on the opposite side (walkable ramp tiles do not bound a 1t door).
+         (when (door-tucked-anchor? door-x door-y)
+           (for ([s1 (in-list touch-door-s)]
+                 #:when (footprints-share-edge? (car s1) (cdr s1) 1.5 1.5 door-x door-y 0.5 0.5))
+             (for ([s2 (in-list (hash-ref s-touch-s s1 '()))]
+                   #:when (and (not (equal? s1 s2))
+                               (footprints-disjoint? (car s2) (cdr s2) 1.5 1.5 door-x door-y 0.5 0.5)
+                               (footprints-disjoint? (car s1) (cdr s1) 1.5 1.5 (car s2) (cdr s2) 1.5 1.5)))
+               (define ax (- (car s2) (car s1)))
+               (define ay (- (cdr s2) (cdr s1)))
+               (define amag (max 1.0 (sqrt (+ (* ax ax) (* ay ay)))))
+               (define align-out (abs (+ (* (/ ax amag) out-dx) (* (/ ay amag) out-dy))))
+               (define anch-cnt (+ (if (set-member? anchored-s3 s1) 1 0)
+                                   (if (set-member? anchored-s3 s2) 1 0)))
+               (define cliff-b (* 12.0 (min 4 (+ (slot-cliff-edge-cnt (car s1) (cdr s1))
+                                                 (slot-cliff-edge-cnt (car s2) (cdr s2))))))
+               (define sc
+                 (+ 270.0 ; governor-param: base score for cliff/Nexus/ramp-tucked <=1.0t Zealot-door choke wall
+                    (* 45.0 anch-cnt) ; physics: prefer obstacle-anchored 3x3 choke slots
+                    (* 0.45 door-tuck-b) ; physics: strong preference for tucked cliff/Nexus/ramp-lip door
+                    cliff-b
+                    (* 40.0 (- 1.0 align-out))
+                    (- (* 8.0 (+ (dist2d (car s1) (cdr s1) center-x center-y)
+                                 (dist2d (car s2) (cdr s2) center-x center-y)
+                                 (dist2d door-x door-y center-x center-y))))))
+               (push-1c-cand! sc s1 s2 door-x door-y dlx dly)))))
        (define scored-triples
-         (for*/list ([dc (in-list door-cands-1c)]
-                     #:do [(define door-x (first dc))
-                           (define door-y (second dc))
-                           (define dlx (third dc))
-                           (define dly (fourth dc))
-                           (define flank-s
-                             (filter (lambda (s)
-                                       (define dd (dist2d (car s) (cdr s) door-x door-y))
-                                       (and (>= dd 1.95)
-                                            (<= dd 2.55)
-                                            (footprints-disjoint? (car s) (cdr s) 1.5 1.5 door-x door-y 0.5 0.5)))
-                                     slot3x3-cands))]
-                     [i (in-range (length flank-s))]
-                     [j (in-range (add1 i) (length flank-s))]
-                     #:do [(define s1 (list-ref flank-s i))
-                           (define s2 (list-ref flank-s j))
-                           (define d1x (- (car s1) door-x))
-                           (define d1y (- (cdr s1) door-y))
-                           (define d2x (- (car s2) door-x))
-                           (define d2y (- (cdr s2) door-y))
-                           (define d1 (dist2d (car s1) (cdr s1) door-x door-y))
-                           (define d2 (dist2d (car s2) (cdr s2) door-x door-y))
-                           (define opp-dot (/ (+ (* d1x d2x) (* d1y d2y)) (max 1.0 (* d1 d2))))]
-                     #:when (and (<= opp-dot -0.5)
-                                 (footprints-disjoint? (car s1) (cdr s1) 1.5 1.5 (car s2) (cdr s2) 1.5 1.5)))
-           (define ax (- (car s2) (car s1)))
-           (define ay (- (cdr s2) (cdr s1)))
-           (define amag (max 1.0 (sqrt (+ (* ax ax) (* ay ay)))))
-           (define align-out (abs (+ (* (/ ax amag) out-dx) (* (/ ay amag) out-dy))))
-           (define cliff-b (* 12.0 (min 4 (+ (slot-cliff-edge-cnt (car s1) (cdr s1))
-                                             (slot-cliff-edge-cnt (car s2) (cdr s2))))))
-           (define sc
-             (+ 250.0
-                cliff-b
-                (* 40.0 (- 1.0 align-out))
-                (- (* 10.0 (abs (- d1 d2))))
-                (- (* 8.0 (+ (dist2d (car s1) (cdr s1) center-x center-y)
-                             (dist2d (car s2) (cdr s2) center-x center-y)
-                             (dist2d door-x door-y center-x center-y))))))
-           (list sc s1 s2 door-x door-y dlx dly)))
-       (for/or ([tr (in-list (sort scored-triples > #:key car))]
-                [cnt (in-range 40)]
-                #:break (and (>= cnt 4) (timed-out?)))
+         (sort scored-triples-rev
+               (lambda (a b)
+                 (cond
+                   [(> (car a) (car b)) #t]
+                   [(< (car a) (car b)) #f]
+                   [else
+                    (define sa (second a)) (define sb (second b))
+                    (or (< (car sa) (car sb))
+                        (and (= (car sa) (car sb)) (< (cdr sa) (cdr sb))))]))))
+       (define reach-evals 0)
+       (for/or ([tr (in-list scored-triples)]
+                [scan-i (in-range 512)] ; governor-param: scan <=512 sorted <=1.0t candidates past corridor-blocking dead ends
+                #:break (or (>= reach-evals 64) ; governor-param: <=64 traversable tight <=1.0t choke fallback candidates
+                            (and (>= reach-evals 12) (timed-out?)))) ; governor-param: always evaluate >=12 traversable candidates even after timeout
          (match-define (list sc s1 s2 door-x door-y dlx dly) tr)
          (define w-rects
            (list (list (car s1) (cdr s1) 1.5 1.5)
                  (list (car s2) (cdr s2) 1.5 1.5)))
-         (define pyl
-           (if require-pylon?
-               (find-rear-pylon (list s1 s2) door-x door-y dlx dly w-rects)
-               #f))
-         (and (or (not require-pylon?) pyl)
-              (let ([all-rects (append nat-base-rects (if pyl (cons (list (car pyl) (cdr pyl) 1.0 1.0) w-rects) w-rects))])
-                (and (bfs-reach? all-rects (car src-pt) (cdr src-pt) dlx dly)
-                     (bfs-reach? all-rects dlx dly (car dst-pt) (cdr dst-pt))
-                     (build-and-validate-wall s1 s2 #f door-x door-y pyl w-rects #f)
-                     (begin
-                       (set! best-wsc sc)
-                       (set! best-sealed? #f)
-                       (set! best-wall (list s1 s2 #f door-x door-y pyl w-rects))
-                       #t))))))
+         (define base-w-rects (append nat-base-rects w-rects))
+         (and (bfs-reach? base-w-rects (car src-pt) (cdr src-pt) dlx dly)
+              (bfs-reach? base-w-rects dlx dly (car dst-pt) (cdr dst-pt))
+              (let ()
+                (set! reach-evals (add1 reach-evals))
+                (define pyl
+                  (if require-pylon?
+                      (find-rear-pylon (list s1 s2) door-x door-y dlx dly w-rects #:allow-tight-rear? #t)
+                      #f))
+                (and (or (not require-pylon?) pyl)
+                     (let ([all-rects (if pyl (cons (list (car pyl) (cdr pyl) 1.0 1.0) base-w-rects) base-w-rects)])
+                       (and (bfs-reach? all-rects (car src-pt) (cdr src-pt) dlx dly)
+                            (bfs-reach? all-rects dlx dly (car dst-pt) (cdr dst-pt))
+                            (build-and-validate-wall s1 s2 #f door-x door-y pyl w-rects #f)
+                            (begin
+                              (set! best-wsc sc)
+                              (set! best-sealed? #f)
+                              (set! best-wall (list s1 s2 #f door-x door-y pyl w-rects))
+                              #t))))))))
 
      (and best-wall
           (let ()
             (match-define (list s1 s2 s3 door-x door-y pyl w-rects) best-wall)
             (build-and-validate-wall s1 s2 s3 door-x door-y pyl w-rects best-sealed? #:enrich? #t)))]))
 
-;; Solves a Protoss main-ramp wall on map grids with analytical and local high-ground fallbacks.
+;; Solves a Protoss main-ramp wall on map grids with deterministic <=1.0t Zealot-door ramp-mouth
+;; fallback when strict 0-gap seal times out or hits a map obstacle, preserving >=1.0t unit egress.
 (define (solve-protoss-main-ramp-on-grids bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids)
   (define rgeom (find-main-ramp-geometry bx-f by-f nx-f ny-f map-grids))
   (or (and (hash-ref rgeom 'grid-solved? #f)
@@ -2924,15 +3037,33 @@
                   [hg-src (hash-ref rgeom 'hg-src (cons (- rx (* 9.0 rdx)) (- ry (* 9.0 rdy))))]
                   [lg-dst (hash-ref rgeom 'lg-dst (cons (+ rx (* 7.5 rdx)) (+ ry (* 7.5 rdy))))]
                   [ramp-set (for/set ([rt (in-list (hash-ref rgeom 'ramp-tiles '()))]) rt)]
-                  [mr-deadline (+ (current-inexact-milliseconds) 120.0)])
-             (solve-protoss-wall-candidate-on-grids
-              bx-f by-f nx-f ny-f 'main-ramp
-              tcx tcy rdx rdy
-              (car hg-src) (cdr hg-src)
-              (car lg-dst) (cdr lg-dst)
-              (hash-ref rgeom 'h-main)
-              w h pref bref href map-grids ramp-set mr-deadline
-              #:allow-unsealed-1c? #f)))
+                  [h-main (hash-ref rgeom 'h-main)]
+                  [mr-deadline (+ (current-inexact-milliseconds) 100.0)]) ; governor-param: 100ms strict 0-gap main-ramp budget reserving 24ms for <=1.0t fallback
+             (or ;; Pass 1: Strict 0-gap ramp crest seal (2-slot or 3-slot + 1x1 door)
+                 (solve-protoss-wall-candidate-on-grids
+                  bx-f by-f nx-f ny-f 'main-ramp
+                  tcx tcy rdx rdy
+                  (car hg-src) (cdr hg-src)
+                  (car lg-dst) (cdr lg-dst)
+                  h-main
+                  w h pref bref href map-grids ramp-set mr-deadline
+                  #:allow-unsealed-1c? #f)
+                 ;; Pass 2 (W67-P1-4): Deterministic tight <=1.0t Zealot-door ramp-mouth wall fallback
+                 ;; when strict 0-gap fails (obstacle or timeout), keeping wall anchored at the ramp throat!
+                 (let ([fb-dl (+ (current-inexact-milliseconds) 24.0)]) ; governor-param: guaranteed 24ms ramp-mouth <=1.0t fallback budget
+                   (for/or ([inward-shift (in-list '(0.0 2.0 3.5))]) ; physics: 0..3.5t ramp-throat crest setback around obstacles
+                     (define fcx (max 4.5 (min (- w 4.5) (- tcx (* inward-shift rdx))))) ; physics: 4.5t map edge clearance
+                     (define fcy (max 4.5 (min (- h 4.5) (- tcy (* inward-shift rdy))))) ; physics: 4.5t map edge clearance
+                     (solve-protoss-wall-candidate-on-grids
+                      bx-f by-f nx-f ny-f 'main-ramp
+                      fcx fcy rdx rdy
+                      (car hg-src) (cdr hg-src)
+                      (car lg-dst) (cdr lg-dst)
+                      h-main
+                      w h pref bref href map-grids ramp-set fb-dl
+                      #:allow-unsealed-1c? #t
+                      #:skip-1ab? #t
+                      #:skip-step2? #t))))))
       (let ([ana (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'main-ramp ex-f ey-f w h)])
         (if (protoss-wall-valid-on-grids? ana bx-f by-f nx-f ny-f map-grids)
             ana
@@ -3171,11 +3302,17 @@
                                               #:our-ground-bfs our-bfs))
              (define nat-cands
                (if (> (length nat-cands-raw) 6) (take nat-cands-raw 6) nat-cands-raw))
-             (define (nat-src-xy out-dx out-dy)
-               (if (and (pair? ramp-lg-src)
-                        (<= (dist2d (car ramp-lg-src) (cdr ramp-lg-src) nx-f ny-f) 18.0))
-                   (values (car ramp-lg-src) (cdr ramp-lg-src))
-                   (values (- nx-f (* 3.5 out-dx)) (- ny-f (* 3.5 out-dy)))))
+             (define (nat-src-xy cx cy out-dx out-dy)
+               (cond
+                 [(and (pair? ramp-lg-src)
+                       (<= (dist2d (car ramp-lg-src) (cdr ramp-lg-src) nx-f ny-f) 18.0) ; physics: ramp exit within 18t of natural
+                       (<= (dist2d (car ramp-lg-src) (cdr ramp-lg-src) cx cy) 20.0)) ; physics: source inside +/-22t local BFS window
+                  (values (car ramp-lg-src) (cdr ramp-lg-src))]
+                 [(<= (dist2d (- nx-f (* 3.5 out-dx)) (- ny-f (* 3.5 out-dy)) cx cy) 20.0) ; physics: source inside +/-22t local BFS window
+                  (values (- nx-f (* 3.5 out-dx)) (- ny-f (* 3.5 out-dy)))]
+                 [else
+                  (values (max 1.5 (min (- w 1.5) (- cx (* 8.0 out-dx)))) ; physics: 8.0t inward shelf source inside +/-22t BFS window
+                          (max 1.5 (min (- h 1.5) (- cy (* 8.0 out-dy)))))]))
              ;; Allow sealed 3-slot (`slot-3`) fallback in Pass 1B on full-size/elevated SC2 maps
              ;; (only triggered if Pass 1A 2x3x3 `1a` and 2x3x3+WallPylon `1b` both fail to seal!),
              ;; while preserving `'slot-3 #f` on compact flat-height synthetic corridor fixtures.
@@ -3191,7 +3328,7 @@
                  (for/or ([nc (in-list nat-cands)]
                           #:break (>= (current-inexact-milliseconds) nat-pass1a-deadline))
                    (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
-                   (define-values (sx sy) (nat-src-xy out-dx out-dy))
+                   (define-values (sx sy) (nat-src-xy cx cy out-dx out-dy))
                    (solve-protoss-wall-candidate-on-grids
                     bx-f by-f nx-f ny-f 'natural-choke
                     cx cy out-dx out-dy
@@ -3208,7 +3345,7 @@
                         (for/or ([nc (in-list (if (> (length nat-cands) 3) (take nat-cands 3) nat-cands))]
                                  #:break (>= (current-inexact-milliseconds) p1b-dl))
                           (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
-                          (define-values (sx sy) (nat-src-xy out-dx out-dy))
+                          (define-values (sx sy) (nat-src-xy cx cy out-dx out-dy))
                           (solve-protoss-wall-candidate-on-grids
                            bx-f by-f nx-f ny-f 'natural-choke
                            cx cy out-dx out-dy
@@ -3226,44 +3363,47 @@
                       (let ([mr (solve-protoss-main-ramp-on-grids
                                  bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids)])
                         (and mr (hash-ref mr 'sealed? #f) mr)))
-                 ;; Pass 2: Fallback to 1c on top choke candidate when no sealed wall exists (e.g. flat synthetic grids)
-                 (for/or ([nc (in-list (if (pair? nat-cands) (list (car nat-cands)) '()))]
-                          #:break (>= (current-inexact-milliseconds) nat-total-deadline))
-                   (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
-                   (define-values (sx sy) (nat-src-xy out-dx out-dy))
-                   (solve-protoss-wall-candidate-on-grids
-                    bx-f by-f nx-f ny-f 'natural-choke
-                    cx cy out-dx out-dy
-                    sx sy dst-x dst-y h-nat
-                    w h pref bref href map-grids
-                    (set) nat-total-deadline
-                    #:allow-unsealed-1c? #t
-                    #:skip-1ab? #t
-                    #:wide-seal-ok? wide-seal-ok?))
-                 (and (< (current-inexact-milliseconds) nat-total-deadline)
-                      (let-values ([(out-ux out-uy)
-                                    (compute-natural-exit-direction bx-f by-f nx-f ny-f ex-f ey-f w h)])
-                        (define o-ix (max 0 (min (sub1 w) (exact-floor nx-f))))
-                        (define o-iy (max 0 (min (sub1 h) (exact-floor ny-f))))
-                        (define h-nat (grid-height-val href o-ix o-iy 112.0))
-                        (define-values (sx sy) (nat-src-xy out-ux out-uy))
-                        (for/or ([step-d (in-list '(8.5 7.0 10.0))]
-                                 #:break (>= (current-inexact-milliseconds) nat-total-deadline))
-                          (define raw-cx (+ nx-f (* step-d out-ux)))
-                          (define raw-cy (+ ny-f (* step-d out-uy)))
-                          (define cx (max 4.5 (min (- w 4.5) raw-cx)))
-                          (define cy (max 4.5 (min (- h 4.5) raw-cy)))
-                          (define dst-x (max 1.5 (min (- w 1.5) (+ cx (* 6.5 out-ux)))))
-                          (define dst-y (max 1.5 (min (- h 1.5) (+ cy (* 6.5 out-uy)))))
-                          (solve-protoss-wall-candidate-on-grids
-                           bx-f by-f nx-f ny-f 'natural-choke
-                           cx cy out-ux out-uy
-                           sx sy dst-x dst-y h-nat
-                           w h pref bref href map-grids
-                           (set) nat-total-deadline
-                           #:allow-unsealed-1c? #t
-                           #:allow-slot3-nat? eff-allow-slot3-nat?
-                           #:wide-seal-ok? wide-seal-ok?))))
+                 ;; Pass 2 (W67-P1-4): Guaranteed post-timeout tight <=1.0t Zealot-door natural-choke fallback
+                 ;; across top-3 choke cands + exit-direction sweep so timeouts/obstacles never abandon wall geometry!
+                 (let ([p2-dl (max nat-total-deadline (+ (current-inexact-milliseconds) 24.0))]) ; governor-param: guaranteed 24ms post-timeout <=1.0t fallback budget
+                   (or (for/or ([nc (in-list (if (> (length nat-cands) 3) (take nat-cands 3) nat-cands))] ; governor-param: check top-3 natural choke mouths
+                                #:break (>= (current-inexact-milliseconds) p2-dl))
+                         (match-define (list cx cy out-dx out-dy dst-x dst-y h-nat) nc)
+                         (define-values (sx sy) (nat-src-xy cx cy out-dx out-dy))
+                         (solve-protoss-wall-candidate-on-grids
+                          bx-f by-f nx-f ny-f 'natural-choke
+                          cx cy out-dx out-dy
+                          sx sy dst-x dst-y h-nat
+                          w h pref bref href map-grids
+                          (set) p2-dl
+                          #:allow-unsealed-1c? #t
+                          #:skip-1ab? #t
+                          #:skip-step2? #t
+                          #:wide-seal-ok? wide-seal-ok?))
+                       (let-values ([(out-ux out-uy)
+                                     (compute-natural-exit-direction bx-f by-f nx-f ny-f ex-f ey-f w h)])
+                         (define o-ix (max 0 (min (sub1 w) (exact-floor nx-f))))
+                         (define o-iy (max 0 (min (sub1 h) (exact-floor ny-f))))
+                         (define h-nat (grid-height-val href o-ix o-iy 112.0))
+                         (for/or ([step-d (in-list '(8.5 7.0 10.0))] ; physics: 7..10t natural exit mouth sweep
+                                  #:break (>= (current-inexact-milliseconds) p2-dl))
+                           (define raw-cx (+ nx-f (* step-d out-ux)))
+                           (define raw-cy (+ ny-f (* step-d out-uy)))
+                           (define cx (max 4.5 (min (- w 4.5) raw-cx)))
+                           (define cy (max 4.5 (min (- h 4.5) raw-cy)))
+                           (define dst-x (max 1.5 (min (- w 1.5) (+ cx (* 6.5 out-ux)))))
+                           (define dst-y (max 1.5 (min (- h 1.5) (+ cy (* 6.5 out-uy)))))
+                           (define-values (sx sy) (nat-src-xy cx cy out-ux out-uy))
+                           (solve-protoss-wall-candidate-on-grids
+                            bx-f by-f nx-f ny-f 'natural-choke
+                            cx cy out-ux out-uy
+                            sx sy dst-x dst-y h-nat
+                            w h pref bref href map-grids
+                            (set) p2-dl
+                            #:allow-unsealed-1c? #t
+                            #:skip-1ab? #t
+                            #:skip-step2? #t
+                            #:wide-seal-ok? wide-seal-ok?)))))
                  (and force-natural-choke?
                       (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'natural-choke ex-f ey-f w h))
                  (solve-protoss-main-ramp-on-grids
@@ -7109,7 +7249,8 @@
                                   #:want-nat? [want-nat? #f]
                                   #:repower? [repower? #f]
                                   #:artosis-3plus? [artosis-3plus? #f]
-                                  #:extra-pred [extra-pred #f])
+                                  #:extra-pred [extra-pred #f]
+                                  #:corridors-ov [corridors-ov corridors])
          (define best-pt #f)
          (define best-sc -1e9) ; physics: -1e9 initial score floor
          (define seen (make-hash))
@@ -7122,7 +7263,7 @@
              (when (and (or (not extra-pred) (extra-pred sx sy))
                         (simcity-site-valid? 'pylon sx sy phys-aabbs addon-aabbs res-aabbs exp-pads
                                              grids-ok? w h pref bref href tgt-h
-                                             #:corridors corridors
+                                             #:corridors corridors-ov
                                              #:egress-corridors eg-list
                                              #:egress-min-dist 3.0 ; physics: 3.0t egress corridor clearance
                                              #:min-bldg-gap gap-v
@@ -7228,10 +7369,11 @@
               (cons (+ ux (* rad (cos ang)))
                     (+ uy (* rad (sin ang))))))
           (define b-h (if (<= (dist2d ux uy nx-f ny-f) 15.0) nat-h main-h)) ; physics: match plateau of unpowered bldg
-          (or (best-scored-pylon cands b-h 2.0 proto-egress-corridors grids-ok? #:repower? #t) ; physics: 2.0t gap
-              (best-scored-pylon cands b-h 1.5 proto-egress-corridors grids-ok? #:repower? #t) ; physics: 1.5t gap
-              (best-scored-pylon repower-ring b-h 0.0 '() grids-ok? #:repower? #t ; physics: 0.0t touching gap
-                                 #:extra-pred (lambda (sx sy) (<= (dist2d sx sy ux uy) 6.25))) ; physics: <=6.25t hard power reach
+          (define (within-repower? sx sy) (<= (dist2d sx sy ux uy) 6.25)) ; physics: <=6.25t hard power reach
+          (or (best-scored-pylon cands b-h 2.0 proto-egress-corridors grids-ok? #:repower? #t #:extra-pred within-repower?) ; physics: 2.0t gap
+              (best-scored-pylon cands b-h 1.5 proto-egress-corridors grids-ok? #:repower? #t #:extra-pred within-repower?) ; physics: 1.5t gap
+              (best-scored-pylon repower-ring b-h 0.0 '() grids-ok? #:repower? #t #:extra-pred within-repower?) ; physics: 0.0t touching gap
+              (best-scored-pylon repower-ring b-h 0.0 '() grids-ok? #:repower? #t #:extra-pred within-repower? #:corridors-ov '()) ; physics: emergency repower behind mineral line
               (best-scored-pylon spine-pylon-cands main-h 2.0 proto-egress-corridors grids-ok? #:repower? #t))] ; physics: 2.0t fallback
          ;; (b) PvP Main-Ramp Wall Pylon #1 (`us_mw -> pro 80%`) or Open-Plateau Main Spine
          [(and (not existing-main-pylon)

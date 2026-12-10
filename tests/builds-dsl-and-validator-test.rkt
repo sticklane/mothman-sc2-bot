@@ -1532,6 +1532,59 @@
             "w66-l3-reg11: PvT pvz-32p-8gate-chargelot-prism dynamically resolves followup to PvT-19-NEXUS-BLINK-COLOSSUS"))
 
 ;; =============================================================================
+;; 12. Wave 67 Lane 1 (`W67-P0-1`): PvT Early Stalker Defense (<= 3:15) &
+;;     Non-Proxy 2-Rax Natural Unlock (`PvT-ANTI-1BASE-PROXY`)
+;; =============================================================================
+(let ()
+  ;; 12a. PvT-19-NEXUS-BLINK-COLOSSUS queues >= 2 Stalkers before robotics-facility:
+  ;;      Stalker #1 before twilight-council (<= 24 supply), Stalker #2 before robotics-facility (<= 28 supply),
+  ;;      while keeping Natural Nexus at <= 20 supply (<= 1:45) and 3rd Nexus at <= 38 supply.
+  (define pvt-pb (lookup-playbook-by-id 'PvT-19-NEXUS-BLINK-COLOSSUS))
+  (define pvt-steps (bo-playbook-steps pvt-pb))
+  (define nat-step (findf (lambda (s) (eq? (bo-step-kind s) 'expand)) pvt-steps))
+  (define tw-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'twilight-council)) pvt-steps))
+  (define blink-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'blink)) pvt-steps))
+  (define robo-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'robotics-facility)) pvt-steps))
+  (define stalker-steps (filter (lambda (s) (eq? (bo-step-target-sym s) 'stalker)) pvt-steps))
+  (define stalkers-before-tw
+    (filter (lambda (s) (and tw-step (< (bo-step-index s) (bo-step-index tw-step)))) stalker-steps))
+  (define stalkers-before-robo
+    (filter (lambda (s) (and robo-step (< (bo-step-index s) (bo-step-index robo-step)))) stalker-steps))
+  (check-true (and nat-step (<= (bo-trigger-threshold (bo-step-trigger nat-step)) 20))
+              "w67-p0-1-dsl1: PvT-19-NEXUS-BLINK-COLOSSUS keeps Natural Nexus at <= 20 supply (<= 1:45)")
+  (check-true (and (pair? stalkers-before-tw)
+                   (>= (apply max (map bo-step-target-count stalkers-before-tw)) 1))
+              "w67-p0-1-dsl2: PvT-19-NEXUS-BLINK-COLOSSUS queues Stalker #1 strictly before twilight-council")
+  (check-true (and (pair? stalkers-before-robo)
+                   (>= (apply max (map bo-step-target-count stalkers-before-robo)) 2))
+              "w67-p0-1-dsl3: PvT-19-NEXUS-BLINK-COLOSSUS queues >= 2 Stalkers strictly before robotics-facility")
+  (check-true (and tw-step blink-step robo-step
+                   (< (bo-step-index tw-step) (bo-step-index blink-step))
+                   (< (bo-step-index blink-step) (bo-step-index robo-step)))
+              "w67-p0-1-dsl4: PvT-19-NEXUS-BLINK-COLOSSUS preserves Twilight -> Blink -> Robo progression")
+
+  ;; 12b. PvT-ANTI-1BASE-PROXY [24 expand] unlocks when natural-safe? OR time>= 200.0s,
+  ;;      while still waiting pre-200s when natural is unsafe.
+  (define anti-pb (lookup-playbook-by-id 'PvT-ANTI-1BASE-PROXY))
+  (define anti-exp (findf (lambda (s) (eq? (bo-step-kind s) 'expand)) (bo-playbook-steps anti-pb)))
+  (check-true (bo-step? anti-exp) "w67-p0-1-dsl5: PvT-ANTI-1BASE-PROXY defines Natural expand step")
+  (define w-pre200-unsafe
+    (bo-eval-world 'Protoss 'Terran 3808 450 120 26 39 22 1 1
+                   (hasheq 'nexus 1 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1 'shield-battery 1)
+                   (hasheq 'nexus 1 'pylon 3 'gateway 2 'assimilator 2 'cybernetics-core 1 'shield-battery 1)
+                   (hasheq 'probe 22 'stalker 2) (hasheq 'probe 22 'stalker 2) '(warp-gate-research) '() #f))
+  (define w-pre200-safe
+    (struct-copy bo-eval-world w-pre200-unsafe [natural-safe? #t]))
+  (define w-post200-unsafe
+    (struct-copy bo-eval-world w-pre200-unsafe [frame 4592])) ; 205.0s >= 200.0s
+  (check-false (bo-step-trigger-ready? anti-exp w-pre200-unsafe)
+               "w67-p0-1-dsl6: PvT-ANTI-1BASE-PROXY delays [24 expand] pre-200s when natural is unsafe")
+  (check-true (bo-step-trigger-ready? anti-exp w-pre200-safe)
+              "w67-p0-1-dsl7: PvT-ANTI-1BASE-PROXY unlocks [24 expand] pre-200s when natural is safe")
+  (check-true (bo-step-trigger-ready? anti-exp w-post200-unsafe)
+              "w67-p0-1-dsl8: PvT-ANTI-1BASE-PROXY [24 expand] does not lock out indefinitely past 200.0s"))
+
+;; =============================================================================
 ;; Summary & Exit Gate
 ;; =============================================================================
 
