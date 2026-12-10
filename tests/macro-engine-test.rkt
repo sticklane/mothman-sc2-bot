@@ -9683,6 +9683,149 @@
               (format "w62-l4-4b-3: Converse active mineral-line breach (home-val-18 > 0) keeps zerg-worker-frac=0.0 (got ~a)"
                       (worker-expand-plan-zerg-worker-frac plan-z62-breach))))
 
+;; -----------------------------------------------------------------------------
+;; Wave 64 Lane 3: W64-P0-3 (ZC 0W-5L Recovery, T2 Midgame Infra Unblock, &
+;;                 P2 Early < 6:30 Tech-Building Throttle)
+;; -----------------------------------------------------------------------------
+(printf "[W64-L3] Verifying Wave 64 Lane 3 ZC Recovery, T2 Midgame Infra Unblock, & P2 Early Tech Throttle...\n")
+(let ()
+  ;; (1) ZC 0W-5L Build-Order & Transition Recovery
+  (define pb-zvz13 (lookup-playbook-by-id 'zvz-13-12-ling-bane))
+  (check-true (and (<= (bo-handoff-spec-worker-cap-release-sec (bo-playbook-handoff pb-zvz13)) 240.0)
+                   (<= (bo-cheese-meta-fallback-macro-sec (bo-playbook-cheese-meta pb-zvz13)) 240.0))
+              "w64-l3-1a: zvz-13-12-ling-bane cuts release-at and fallback-sec to <= 240.0s (4:00)")
+
+  (define pb-zvp19 (lookup-playbook-by-id 'zvp-19d-speedling-roach-ravager))
+  (check-true (and (<= (bo-handoff-spec-worker-cap-release-sec (bo-playbook-handoff pb-zvp19)) 260.0)
+                   (= (bo-handoff-spec-max-bases (bo-playbook-handoff pb-zvp19)) 3)
+                   (= (bo-cheese-meta-max-bases (bo-playbook-cheese-meta pb-zvp19)) 3))
+              "w64-l3-1b: zvp-19d-speedling-roach-ravager releases at <= 260.0s (4:20) and lifts max-bases to 3")
+
+  (define pb-zvt26 (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust))
+  (define zvt26-steps (bo-playbook-steps pb-zvt26))
+  (define zvt26-exp3 (findf (lambda (s) (and (eq? (bo-step-kind s) 'expand) (= (bo-step-target-count s) 3))) zvt26-steps))
+  (define zvt26-rav  (findf (lambda (s) (eq? (bo-step-target-sym s) 'ravager)) zvt26-steps))
+  (define zvt26-ling24 (findf (lambda (s) (and (eq? (bo-step-target-sym s) 'zergling) (>= (bo-step-target-count s) 20))) zvt26-steps))
+  (define zvt26-ov-steps (filter (lambda (s) (eq? (bo-step-target-sym s) 'overlord)) zvt26-steps))
+  (check-true (and zvt26-exp3 zvt26-rav zvt26-ling24
+                   (< (bo-step-index zvt26-exp3) (bo-step-index zvt26-rav))
+                   (< (bo-step-index zvt26-exp3) (bo-step-index zvt26-ling24))
+                   (>= (length zvt26-ov-steps) 7))
+              "w64-l3-1c: zvt-26d-roach-ravager-bust orders 3rd Hatchery ahead of Ravagers/Lings with >= 7 Overlord steps")
+
+  ;; ZvZ early Roach Warren & Lair acceleration at >= 200G (even with Baneling Nest built)
+  (define rdy-zvz-200g (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'baneling-nest 1))
+  (check-equal? (zvz-accelerated-tech-target 'Zerg 'Zerg 5488 2 220 'macro rdy-zvz-200g rdy-zvz-200g
+                                             (hasheq 'drone 24 'zergling 12) '())
+                'roach-warren
+                "w64-l3-1d: tech-dag zvz-accelerated-tech-target triggers roach-warren at >= 200G")
+  (define rdy-zvz-rw (hash-set rdy-zvz-200g 'roach-warren 1))
+  (check-equal? (zvz-accelerated-tech-target 'Zerg 'Zerg 6048 2 220 'macro rdy-zvz-rw rdy-zvz-rw
+                                             (hasheq 'drone 28 'roach 6) '())
+                'lair
+                "w64-l3-1e: tech-dag zvz-accelerated-tech-target triggers lair <= 5:00 once Roach Warren exists")
+
+  ;; ZvP 2-base Zerg post-pressure with 3 extra tech structures demands 3rd Hatchery & blocks 4th tech
+  (define st-zvp-3rd (make-macro-engine-state))
+  (define owm-zvp-2b
+    (mk-owm-summary #:frame 6048 #:enemy-race 'Protoss #:confirmed-bases 2 #:est-workers 38
+                    #:believed-army-sup 18 #:believed-army-val 1200
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 4 'robotics-facility 1)
+                    #:known-units (hasheq 'stalker 6 'immortal 1)))
+  (define inp-zvp-3rd
+    (mk-step-input #:frame 6048 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 340 #:gas 240 #:supply-used 48 #:supply-cap 66
+                   #:mineral-harvesters 20 #:gas-harvesters 6 #:larva-count 4
+                   #:ready-bldgs (hasheq 'hatchery 1 'lair 1 'spawning-pool 1 'extractor 2
+                                         'roach-warren 1 'baneling-nest 1)
+                   #:open-slots (hasheq 'worker 20 'larva 4 'townhall-any 2)
+                   #:units (hasheq 'drone 26 'roach 7 'ravager 2 'queen 2)
+                   #:owm owm-zvp-2b
+                   #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(54.0 . 32.0) 'third '(32.0 . 62.0))))
+  (define ldg-zvp-3rd (make-resource-ledger inp-zvp-3rd))
+  (ledger-try-commit! ldg-zvp-3rd (ledger-request 'hydralisk-den 'bo 'T1-core 'build 100 100 0 'worker 0.0 1 #f 'test-4th-ztech))
+  (define bo-zvp-released (bo-front-result pb-zvp19 #f #t #f '() 0 #f (bo-playbook-handoff pb-zvp19)))
+  (define plan-zvp-3rd (plan-worker-and-expand! st-zvp-3rd ldg-zvp-3rd inp-zvp-3rd bo-zvp-released))
+  (check-true (and (>= (worker-expand-plan-target-bases plan-zvp-3rd) 3)
+                   (not (ormap (lambda (r) (eq? (ledger-request-id r) 'hydralisk-den))
+                               (ledger-committed-requests ldg-zvp-3rd)))
+                   (or (ormap (lambda (r) (eq? (ledger-request-id r) 'hatchery))
+                              (ledger-committed-requests ldg-zvp-3rd))
+                       (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'hatchery))
+                              (resource-ledger-reservations ldg-zvp-3rd))))
+              "w64-l3-1f: ZvP 2-base Zerg with 3 extra tech structures prunes 4th tech and prioritizes 3rd Hatchery")
+
+  ;; (2) T2 Midgame Infra Unblock (Rax 3..5 + GhostAcademy >= 2 TechLab + >= 2000M Burst)
+  (define inp-t2-unblock
+    (mk-step-input #:frame 8400 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 460 #:gas 140 #:supply-used 72 #:supply-cap 102
+                   #:mineral-harvesters 28 #:gas-harvesters 9
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 10 'barracks 2
+                                         'barracks-techlab 1 'barracks-reactor 1
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1 'refinery 3)
+                   #:open-slots (hasheq 'worker 28 'barracks-techlab 0 'barracks-reactor 0 'factory-techlab 0)
+                   #:units (hasheq 'scv 37 'marine 12 'marauder 4 'siege-tank 2 'medivac 2)))
+  (define ldg-t2-unblock (make-resource-ledger inp-t2-unblock))
+  (run-infra-scaler! ldg-t2-unblock inp-t2-unblock #f
+                     (worker-expand-plan 'macro-expand 48 3 18.0 26.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.25 'marauder 0.15 'siege-tank 0.30 'medivac 0.15 'viking-fighter 0.15))
+  (check-true (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks))
+                     (ledger-committed-requests ldg-t2-unblock))
+              "w64-l3-2a: Terran on 2b with >= 36 SCVs & >= 400M unblocks Rax #3..5 immediately")
+
+  (define inp-t2-ga
+    (mk-step-input #:frame 13440 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 300 #:gas 120 #:supply-used 96 #:supply-cap 126
+                   #:mineral-harvesters 38 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 12 'barracks 3
+                                         'barracks-techlab 1 'barracks-reactor 1 'refinery 4)
+                   #:total-bldgs (hasheq 'orbital-command 3 'supply-depot 12 'barracks 3
+                                         'barracks-techlab 1 'barracks-reactor 1 'ghost-academy 1 'refinery 4)
+                   #:open-slots (hasheq 'worker 38 'barracks-bare 1)
+                   #:units (hasheq 'scv 50 'marine 22 'marauder 4 'medivac 3)))
+  (define ldg-t2-ga (make-resource-ledger inp-t2-ga))
+  (define addons-t2-ga (plan-terran-addons! ldg-t2-ga inp-t2-ga (hasheq 'marine 0.65 'marauder 0.10 'ghost 0.05 'medivac 0.20) #t))
+  (check-true (and (>= (hash-ref addons-t2-ga 'barracks-techlab 0) 2)
+                   (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks-techlab))
+                          (ledger-committed-requests ldg-t2-ga)))
+              "w64-l3-2b: Started GhostAcademy guarantees >= 2 BarracksTechLab on bare Barracks")
+
+  (define inp-t2-burst
+    (mk-step-input #:frame 38000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 6000 #:gas 900 #:supply-used 162 #:supply-cap 200
+                   #:mineral-harvesters 18 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 2 'planetary-fortress 2 'supply-depot 20
+                                         'barracks 6 'barracks-techlab 3 'barracks-reactor 3
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                         'ghost-academy 1 'engineering-bay 2 'armory 2 'refinery 6)
+                   #:open-slots (hasheq 'worker 18 'barracks 0 'barracks-techlab 0 'barracks-reactor 0 'starport 0)
+                   #:units (hasheq 'scv 30 'marine 20 'marauder 10 'ghost 4 'siege-tank 6 'liberator 6 'viking-fighter 6 'medivac 4)))
+  (define ldg-t2-burst (make-resource-ledger inp-t2-burst))
+  (run-infra-scaler! ldg-t2-burst inp-t2-burst #f
+                     (worker-expand-plan 'macro-expand 66 4 30.0 120.0 1.0 #t 0.0 #f)
+                     (hasheq 'marine 0.25 'marauder 0.20 'ghost 0.15 'siege-tank 0.15 'liberator 0.15 'medivac 0.10))
+  (check-true (and (ormap (lambda (r) (eq? (ledger-request-id r) 'barracks))
+                          (ledger-committed-requests ldg-t2-burst))
+                   (ormap (lambda (r) (eq? (ledger-request-id r) 'starport))
+                          (ledger-committed-requests ldg-t2-burst)))
+              "w64-l3-2c: >= 2000M bank at supply < 192 bursts both Barracks & Starport despite low SCV count")
+
+  ;; (3) P2 Early < 6:30 Tech-Building Throttle (<= 2 non-GW tech when army < 24.0)
+  (define p2-tot-2tech (hasheq 'nexus 2 'pylon 7 'gateway 4 'cybernetics-core 1 'stargate 1 'robotics-facility 1))
+  (check-true (protoss-early-tech-throttled? 'Protoss 6720 14.0 p2-tot-2tech 'twilight-council)
+              "w64-l3-3a: Protoss < 6:30 with < 24 army supply and SG+Robo throttles Twilight Council")
+  (check-true (protoss-early-tech-throttled? 'Protoss 6720 14.0 p2-tot-2tech 'robotics-facility)
+              "w64-l3-3b: Protoss < 6:30 with < 24 army supply and SG+Robo throttles 2nd Robotics Facility")
+  (check-false (protoss-early-tech-throttled? 'Protoss 6720 24.0 p2-tot-2tech 'twilight-council)
+               "w64-l3-3c: Negative control - Protoss with >= 24.0 combat supply unlocks 3rd tech structure")
+  (check-false (protoss-early-tech-throttled? 'Protoss 8736 14.0 p2-tot-2tech 'twilight-council)
+               "w64-l3-3d: Negative control - Protoss at >= 6:30 (8736f) unlocks 3rd tech structure")
+  (define p2-tot-tcta (hasheq 'nexus 2 'pylon 7 'gateway 4 'cybernetics-core 1 'twilight-council 1 'templar-archive 1))
+  (check-false (protoss-early-tech-throttled? 'Protoss 6720 14.0 p2-tot-tcta 'robotics-facility #:confirmed-cloak-threat? #t)
+               "w64-l3-3e: Confirmed Cloaked threat allows single emergency detector Robotics Facility")
+  (check-true (protoss-early-tech-throttled? 'Protoss 6720 14.0 p2-tot-tcta 'stargate #:confirmed-cloak-threat? #t)
+              "w64-l3-3f: Confirmed Cloaked threat does NOT exempt unrelated Stargate"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

@@ -7373,18 +7373,20 @@
             (cond
               [(not (list? raw-ct)) '()]
               [already-sanitized? raw-ct]
-              [else (for/list ([r (in-list raw-ct)] #:when (hash? r)) (sanitize-bldg-record r base-x base-y))])]
-           [cand-pool (if already-sanitized?
-                          (append bldg-tumor-recs extra-tumors)
-                          (append bldg-tumor-recs extra-tumors ally-units))])
-      (for/fold ([acc '()] #:result (reverse acc))
-                ([r (in-list cand-pool)]
-                 #:when (and (hash? r)
-                             (memq (unit-type-sym r) '(creep-tumor creep-tumor-queen creep-tumor-burrowed))))
-        (define tid (hash-ref r 'id 0)) ; physics: 0 null tag
-        (if (and (> tid 0) (not (hash-has-key? seen-tids tid)))
-            (begin (hash-set! seen-tids tid #t) (cons r acc))
-            acc))))
+              [else (for/list ([r (in-list raw-ct)] #:when (hash? r)) (sanitize-bldg-record r base-x base-y))])])
+      (if (and already-sanitized? (null? extra-tumors))
+          bldg-tumor-recs
+          (let ([cand-pool (if already-sanitized?
+                               (append bldg-tumor-recs extra-tumors)
+                               (append bldg-tumor-recs extra-tumors ally-units))])
+            (for/fold ([acc '()] #:result (reverse acc))
+                      ([r (in-list cand-pool)]
+                       #:when (and (hash? r)
+                                   (memq (unit-type-sym r) '(creep-tumor creep-tumor-queen creep-tumor-burrowed))))
+              (define tid (hash-ref r 'id 0)) ; physics: 0 null tag
+              (if (and (> tid 0) (not (hash-has-key? seen-tids tid)))
+                  (begin (hash-set! seen-tids tid #t) (cons r acc))
+                  acc))))))
   (let ([used-tumors (live-bot-runtime-used-creep-tumors rt)])
     (when (and (set-mutable? used-tumors)
                (or (<= (length all-ally-tumor-recs) 96) ; governor-param: <=96 active tumors tracks every step; >96 capped tumors cadence every 16f
@@ -9037,8 +9039,9 @@
                        (not (outer-th-safe? (cons hx0 hy0)))))
               (resolve-auto-spillover-anchor bsym)]
              [(and outer-def-cand-pt
-                   (<= (fast-dist2d hx0 hy0 base-x base-y) 44.0) ; physics: <=44.0t inner base already covered
-                   (ally-or-walking-struct-near? hx0 hy0 (list canon-b0) 15.0)) ; physics: >=1 existing static/pylon at hinted base
+                   (or (and (<= (fast-dist2d hx0 hy0 base-x base-y) 44.0) ; physics: <=44.0t inner base already covered
+                            (ally-or-walking-struct-near? hx0 hy0 (list canon-b0) 18.0)) ; physics: >=1 existing static/pylon within 18.0t of hinted inner base
+                       (not (outer-th-safe? (cons hx0 hy0))))) ; physics: besieged hinted base redirects outer static/pylon to safe outer TH
               outer-def-cand-pt]
              [else (cons hx0 hy0)])]
           [(eq? placement-dir 'proxy) proxy-pt]
@@ -10905,7 +10908,8 @@
             (define outer-tgt-pt
               (cond
                 [(and (pair? clean-hint) (real? (car clean-hint)) (real? (cdr clean-hint))
-                      (> (fast-dist2d (exact->inexact (car clean-hint)) (exact->inexact (cdr clean-hint)) base-x base-y) 20.0)) ; physics: >20.0t outer TH hint
+                      (> (fast-dist2d (exact->inexact (car clean-hint)) (exact->inexact (cdr clean-hint)) base-x base-y) 20.0) ; physics: >20.0t outer TH hint
+                      (outer-th-safe? (cons (exact->inexact (car clean-hint)) (exact->inexact (cdr clean-hint))))) ; physics: redirect besieged outer hint to safe outer TH
                  (cons (exact->inexact (car clean-hint)) (exact->inexact (cdr clean-hint)))]
                 [(not (memq pdir '(proxy main in-main-safe natural-wall)))
                  (find-unprotected-outer-th-pt sym)]
@@ -14013,10 +14017,12 @@
   (set! stage-t (step-stage-record! stage-prof 'stage2c-placement-exec stage-t))
   (define ally-combat-sup (frame-perception-ally-army-supply step-fp))
   (define bunker-cargo-sup
-    (for/sum ([b (in-list ally-bldgs)]
-              #:when (and (hash? b)
-                          (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'bunker)))
-      (exact->inexact (safe-nonneg-int (hash-ref b 'cargo-space-taken 0) 0)))) ; physics: garrisoned Bunker cargo supply
+    (if (eq? race 'Terran)
+        (for/sum ([b (in-list non-tumor-ally-bldgs)]
+                  #:when (and (hash? b)
+                              (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'bunker)))
+          (exact->inexact (safe-nonneg-int (hash-ref b 'cargo-space-taken 0) 0))) ; physics: garrisoned Bunker cargo supply
+        0.0))
   (define eff-home-def-sup (+ ally-combat-sup bunker-cargo-sup))
   ;; Determine emergency worker-defense lease when <4 supply faces hostile in-base threats.
   ;; Ignores <3 passive enemy scout workers unless constructing a proxy (<22.0t) or actively attacking.
@@ -14055,7 +14061,7 @@
                                        (exact->inexact (hash-ref a 'x -9999.0))
                                        (exact->inexact (hash-ref a 'y -9999.0)))
                           3.0))) ; physics: <=3.0t worker melee/probe attack contact
-               (append workers ally-bldgs))))
+               (append workers non-tumor-ally-bldgs))))
   ;; W58-P0-1B: Track already-completed enemy Photon Cannons (`build-progress >= 1.0`, `7.5t` range)
   ;; so workers NEVER pull into an armed Cannon's kill zone.
   (define completed-enemy-cannons
@@ -14138,7 +14144,7 @@
         (filter (lambda (b)
                   (and (hash? b)
                        (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'spawning-pool)))
-                ally-bldgs)
+                non-tumor-ally-bldgs)
         '()))
   (define zerg-has-pool? (pair? zerg-pool-recs))
   (define zerg-pool-ready?
@@ -14146,17 +14152,6 @@
          (ormap (lambda (b)
                   (>= (exact->inexact (hash-ref b 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS))
                 zerg-pool-recs)))
-  (define active-worker-rush-hold?
-    (and early-worker-rush-window-ok?
-         (or (and m-out (eq? (m2:macro-step-output-posture m-out) 'defend-worker-rush))
-             (<= frame (hash-ref (rt-l2-scratch rt) 'v2-worker-rush-latch-until-frame -1))
-             (>= enemy-w-cnt-15t 3) ; pro-data: >=3 enemy workers within 15.0t of Main TownHall retains healthy defenders
-             (and prev-surround-latched? (>= enemy-w-cnt-22t 1))))) ; physics: W63-P0-1 keep hold active while latched surround chases rushers <=22.0t
-  (define pre-combat-worker-rush?
-    (and early-worker-rush-window-ok?
-         (< eff-home-def-sup 0.5) ; physics: 0 live combat units yet (pure worker-vs-worker rush defense)
-         (or active-worker-rush-hold?
-             (>= enemy-w-cnt-22t 3)))) ; pro-data: >=3 enemy workers marks worker rush
   (define plateau-th-recs
     (let ([ths0 (filter (lambda (th)
                           (and (hash? th)
@@ -14178,6 +14173,69 @@
                   (or (not (real? rz))
                       (not (real? thz))
                       (< (abs (- (exact->inexact rz) (exact->inexact thz))) 0.45))))))) ; physics: <0.45t same cliff plateau
+  (define (zerg-dist-to-hatch-or-pool px py)
+    (define d-th (min-dist-to-own-th px py))
+    (if (pair? zerg-pool-recs)
+        (for/fold ([best d-th]) ([pb (in-list zerg-pool-recs)])
+          (flmin best
+                 (fast-dist2d px py
+                              (exact->inexact (hash-ref pb 'x base-x))
+                              (exact->inexact (hash-ref pb 'y base-y)))))
+        d-th))
+  (define (worker-within-zerg-core-leash? rec max-d)
+    (and (hash? rec)
+         (let ([rx (exact->inexact (hash-ref rec 'x base-x))]
+               [ry (exact->inexact (hash-ref rec 'y base-y))]
+               [rz (hash-ref rec 'z #f)])
+           (and (<= (zerg-dist-to-hatch-or-pool rx ry) max-d)
+                (for/or ([th (in-list plateau-th-recs)])
+                  (define thz (hash-ref th 'z #f))
+                  (or (not (real? rz))
+                      (not (real? thz))
+                      (< (abs (- (exact->inexact rz) (exact->inexact thz))) 0.45))))))) ; physics: <0.45t same cliff plateau
+  (define zerg-prepool-ew-close-8.5t
+    (if (and (eq? race 'Zerg) (not zerg-pool-ready?))
+        (filter (lambda (e)
+                  (and (hash? e)
+                       (memq (fast-canonical-unit-sym (unit-type-sym e)) '(probe scv drone))
+                       (worker-within-zerg-core-leash? e 8.5))) ; physics: <=8.5t Hatchery/SpawningPool breach triggers surround
+                in-base-enemies)
+        '()))
+  (define zerg-prepool-ew-retain-11t
+    (if (and (eq? race 'Zerg) (not zerg-pool-ready?))
+        (filter (lambda (e)
+                  (and (hash? e)
+                       (memq (fast-canonical-unit-sym (unit-type-sym e)) '(probe scv drone))
+                       (worker-within-zerg-core-leash? e 11.0))) ; physics: <=11.0t Hatchery/SpawningPool retain leash
+                in-base-enemies)
+        '()))
+  (define zerg-prepool-ew-far-11t-cnt
+    (if (and (eq? race 'Zerg) (not zerg-pool-ready?))
+        (count (lambda (e)
+                 (and (hash? e)
+                      (memq (fast-canonical-unit-sym (unit-type-sym e)) '(probe scv drone))
+                      (let ([ex (exact->inexact (hash-ref e 'x 9999.0))]
+                            [ey (exact->inexact (hash-ref e 'y 9999.0))])
+                        (and (> (zerg-dist-to-hatch-or-pool ex ey) 11.0) ; physics: >11.0t kiting outside surround perimeter
+                             (<= (zerg-dist-to-hatch-or-pool ex ey) 26.0))))) ; physics: <=26.0t active kiting worker-rush ball
+               enemy-units)
+        0))
+  (define zerg-prepool-kiting-out-4plus?
+    (and (>= zerg-prepool-ew-far-11t-cnt 4) ; pro-data: >=4 enemy workers kiting out past 11.0t disengages surround back to minerals
+         (null? zerg-prepool-ew-close-8.5t)))
+  (define active-worker-rush-hold?
+    (and early-worker-rush-window-ok?
+         (or (and m-out (eq? (m2:macro-step-output-posture m-out) 'defend-worker-rush))
+             (<= frame (hash-ref (rt-l2-scratch rt) 'v2-worker-rush-latch-until-frame -1))
+             (>= enemy-w-cnt-15t 3) ; pro-data: >=3 enemy workers within 15.0t of Main TownHall retains healthy defenders
+             (and prev-surround-latched?
+                  (pair? zerg-prepool-ew-retain-11t)
+                  (not zerg-prepool-kiting-out-4plus?))))) ; physics: W64-P0-2 retain hold only while Probes stay <=11.0t
+  (define pre-combat-worker-rush?
+    (and early-worker-rush-window-ok?
+         (< eff-home-def-sup 0.5) ; physics: 0 live combat units yet (pure worker-vs-worker rush defense)
+         (or active-worker-rush-hold?
+             (>= enemy-w-cnt-22t 3)))) ; pro-data: >=3 enemy workers marks worker rush
   (define pre-combat-wr-leash-r (if (eq? race 'Zerg) 13.5 11.5)) ; physics: 13.5t same-plateau leash covers 8.5..12.0t open-side Zerg kite loop
   (define zerg-prepool-pure-inbase-wr?
     (and (eq? race 'Zerg)
@@ -14186,20 +14244,22 @@
          (pair? in-base-enemies)
          (for/and ([e (in-list in-base-enemies)])
            (memq (fast-canonical-unit-sym (unit-type-sym e)) '(probe scv drone)))))
-  ;; W63-P0-1 (#5190005): While Zerg pre-Pool pure worker-rush surround is engaging/latched,
-  ;; widen enemy-worker plateau tracking from 11.5t to 19.0t engage / 22.0t retain so kite-microed
-  ;; Probes at 15.5..21.0t stay tracked and never drop latched surround Drones to worker-gather.
+  ;; W64-P0-2 (#5190050): Prevent Zerg pre-Pool single-Drone trickle past 10.0t against kiting Probes.
+  ;; Engage ONLY when enemy workers enter <=8.5t of Hatchery/SpawningPool (retaining latched surround up
+  ;; to <=11.0t unless >=4 Probes kite out past 11.0t with 0 Probes inside 8.5t).
   (define prepool-surround-enemy-leash-r
     (cond
-      [(and zerg-prepool-pure-inbase-wr? prev-surround-latched?) 22.0] ; physics: <=22.0t retain latched pure-WR surround
-      [zerg-prepool-pure-inbase-wr? 19.0] ; physics: <=19.0t engage Zerg pre-Pool pure-WR surround
+      [(and zerg-prepool-pure-inbase-wr? prev-surround-latched? (not zerg-prepool-kiting-out-4plus?)) 11.0] ; physics: <=11.0t retain latched pure-WR surround
+      [zerg-prepool-pure-inbase-wr? 8.5] ; physics: <=8.5t Hatchery/SpawningPool engage radius
       [else 11.5])) ; physics: ignore down-ramp kiting enemy workers beyond 11.5t plateau
   (define eff-in-base-enemies
     (if pre-combat-worker-rush?
         (filter (lambda (e)
                   (define es (fast-canonical-unit-sym (unit-type-sym e)))
                   (if (memq es '(probe scv drone))
-                      (worker-within-th-plateau-leash? e prepool-surround-enemy-leash-r)
+                      (if zerg-prepool-pure-inbase-wr?
+                          (worker-within-zerg-core-leash? e prepool-surround-enemy-leash-r)
+                          (worker-within-th-plateau-leash? e prepool-surround-enemy-leash-r))
                       #t))
                 in-base-enemies)
         in-base-enemies))
@@ -14287,7 +14347,7 @@
         0)) ; physics: 0 live Zerglings outside Zerg
   (define zerg-vital-bldg-below-55?
     (and (eq? race 'Zerg)
-         (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
+         (for/or ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
            (define bsym (fast-canonical-structure-sym (unit-type-sym b)))
            (define bid (hash-ref b 'id 0)) ; physics: 0 null building tag
            (and (memq bsym '(hatchery lair hive spawning-pool))
@@ -14466,10 +14526,10 @@
   (define prepool-all-evac-clear-96f?
     (and (integer? eff-all-evac-clear-since)
          (>= (- frame eff-all-evac-clear-since) 96))) ; governor-param: 96f (~4.3s) zero-enemy-within-14t exit hysteresis
-  ;; W62-P0-1A (#5189895) / W63-P0-1 (#5190005): Count ALL live plateau Drones (>0 HP), latch pure
-  ;; worker-rush surround commitment once entered at >= rushers (clearing only when rushers leave
-  ;; >22.0t / die, Pool finishes, or armed combat arrives), widen plateau surround leash to 19.0t
-  ;; engage / 22.0t retain, lower pure-WR disengage HP to 10.0, and keep >=2 miners until 200M Pool starts.
+  ;; W64-P0-2 (#5190050): Require >=8 healthy Drones clustered within <=10.0t of Hatchery/SpawningPool
+  ;; and enemy workers within <=8.5t to launch a cohesive multi-Drone surround (retaining up to <=11.0t,
+  ;; disengaging back to minerals as a group if >=4 enemy workers kite past 11.0t, keeping >=2 miners <200M
+  ;; for the Pool, and NEVER trickling Drones 1-by-1 past 10.0t).
   (define prepool-pure-wr-no-armed-combat?
     (and (pair? eff-in-base-enemies)
          (for/and ([e (in-list eff-in-base-enemies)])
@@ -14481,39 +14541,33 @@
                      (<= (min-dist-to-own-th (exact->inexact (hash-ref e 'x 9999.0)) ; physics: 9999 off-map default
                                              (exact->inexact (hash-ref e 'y 9999.0))) ; physics: 9999 off-map default
                          22.0)))))) ; physics: <=22.0t home perimeter armed enemy combat exclusion
-  (define prepool-surround-count-leash-r
-    (if prev-surround-latched? 22.0 19.0)) ; physics: W63-P0-1 engage <=19.0t / retain <=22.0t pure-WR surround Drone leash
-  (define n-plateau-drones-live
+  (define prepool-surround-count-leash-r 10.0) ; physics: W64-P0-2 hard <=10.0t Hatchery/SpawningPool Drone surround leash
+  (define n-plateau-drones-surround
     (if (and (eq? race 'Zerg) pre-combat-worker-rush?)
         (count (lambda (w)
                  (and (hash? w)
                       (> (hash-ref w 'id 0) 0) ; physics: positive worker tag
-                      (> (unit-total-hp-and-shield w) 0.0) ; physics: W62-P0-1A count ALL live plateau Drones (>0 HP)
+                      (> (unit-total-hp-and-shield w) 10.0) ; pro-data: W62-P0-1A fighting plateau Drones (>10.0 HP)
+                      (not (set-member? claimed-builders (hash-ref w 'id 0)))
                       (not (set-member? proxy-wset-all (hash-ref w 'id 0)))
                       (not (and active-scout-wid-now (= (hash-ref w 'id 0) active-scout-wid-now)))
-                      (worker-within-th-plateau-leash? w prepool-surround-count-leash-r))) ; physics: <=19.0t engage / <=22.0t retain plateau Drone count
+                      (worker-within-zerg-core-leash? w prepool-surround-count-leash-r))) ; physics: <=10.0t clustered Hatchery/Pool Drones
                workers)
-        0))
-  (define n-plateau-drones-surround
-    (if (and (eq? race 'Zerg) pre-combat-worker-rush?)
-        (max n-plateau-drones-pre
-             (count (lambda (w)
-                      (and (hash? w)
-                           (> (hash-ref w 'id 0) 0) ; physics: positive worker tag
-                           (> (unit-total-hp-and-shield w) 10.0) ; pro-data: W62-P0-1A count ALL fighting plateau Drones (>10.0 HP)
-                           (not (set-member? proxy-wset-all (hash-ref w 'id 0)))
-                           (not (and active-scout-wid-now (= (hash-ref w 'id 0) active-scout-wid-now)))
-                           (worker-within-th-plateau-leash? w prepool-surround-count-leash-r))) ; physics: <=19.0t engage / <=22.0t retain plateau Drone count
-                    workers))
         n-plateau-drones-pre))
+  (define prepool-surround-min-keep-pool
+    (if (and (not zerg-has-pool?) (< cur-mins-def 200)) 2 0)) ; sc2-constant: keep >=2 miners until 200M SpawningPool starts
+  (define prepool-surround-min-batch-n (if prev-surround-latched? 4 8)) ; pro-data: >=8 healthy Drones to enter surround; >=4 to stay latched mid-fight
   (define prepool-pure-wr-surround-override?
     (and (eq? race 'Zerg)
          pre-combat-worker-rush?
          (not zerg-pool-ready?)
          prepool-pure-wr-no-armed-combat?
-         (> n-plateau-drones-live 0) ; physics: >=1 live plateau Drone
-         (or (>= n-plateau-drones-surround n-rushers-pre)
-             prev-surround-latched?))) ; pro-data: W62-P0-1A latch surround commitment once entered until rushers leave/die or armed combat arrives
+         (not zerg-prepool-kiting-out-4plus?)
+         (>= (- n-plateau-drones-surround prepool-surround-min-keep-pool) prepool-surround-min-batch-n)
+         (or (and (pair? zerg-prepool-ew-close-8.5t)
+                  (>= n-plateau-drones-surround n-rushers-pre))
+             (and prev-surround-latched?
+                  (pair? zerg-prepool-ew-retain-11t)))))
   (hash-set! prepool-l2s 'v2-prepool-surround-last-frame frame)
   (hash-set! prepool-l2s 'v2-prepool-surround-latched? prepool-pure-wr-surround-override?)
   (define prepool-all-evac-held?
@@ -14547,19 +14601,23 @@
          (not zerg-prepool-kite-preserve?)))
   (define eff-pre-combat-wr-leash-r
     (cond
-      [prepool-pure-wr-surround-override? 22.0] ; physics: W63-P0-1 <=22.0t retain leash for latched pure-WR surround Drones
+      [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?) 10.0] ; physics: W64-P0-2 hard <=10.0t surround leash prevents 1-by-1 Drone trickle past 10t
       [zerg-prepool-all-evac? 15.0] ; physics: 15.0t same-plateau leash retains cyclic kiting Drones
       [else pre-combat-wr-leash-r]))
   (define eff-pre-combat-wr-engage-r
-    (if prepool-pure-wr-surround-override?
-        19.0 ; physics: W63-P0-1 <=19.0t fresh engage leash during pure-WR surround
+    (if (or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
+        10.0 ; physics: W64-P0-2 <=10.0t cohesive surround engage leash
         eff-pre-combat-wr-leash-r))
   (define (within-def-worker-leash? rec)
-    (if (or pre-combat-worker-rush? zerg-prepool-all-evac?)
-        (worker-within-th-plateau-leash? rec eff-pre-combat-wr-leash-r) ; physics: same-plateau worker-rush leash inside viewport
-        (<= (min-dist-to-own-th (exact->inexact (hash-ref rec 'x base-x))
-                                (exact->inexact (hash-ref rec 'y base-y)))
-            22.0))) ; physics: <=22.0t post-combat TownHall chase leash
+    (cond
+      [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
+       (worker-within-zerg-core-leash? rec eff-pre-combat-wr-leash-r)] ; physics: <=10.0t Hatchery/SpawningPool surround leash
+      [(or pre-combat-worker-rush? zerg-prepool-all-evac?)
+       (worker-within-th-plateau-leash? rec eff-pre-combat-wr-leash-r)] ; physics: same-plateau worker-rush leash inside viewport
+      [else
+       (<= (min-dist-to-own-th (exact->inexact (hash-ref rec 'x base-x))
+                               (exact->inexact (hash-ref rec 'y base-y)))
+           22.0)])) ; physics: <=22.0t post-combat TownHall chase leash
   (define zerg-min-keep-target
     (cond
       [(not (eq? race 'Zerg)) 0] ; physics: 0 Zerg pool reserve on Terran/Protoss
@@ -14605,8 +14663,12 @@
        (define elig-ws
          (filter (lambda (w)
                    (and (def-worker-base-eligible? w #:allow-low-hp? zerg-prepool-all-evac? #:min-hp def-worker-min-hp-now)
-                        (or (not (or pre-combat-worker-rush? zerg-prepool-all-evac?))
-                            (worker-within-th-plateau-leash? w eff-pre-combat-wr-leash-r)))) ; physics: same-plateau miners
+                        (cond
+                          [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
+                           (worker-within-zerg-core-leash? w eff-pre-combat-wr-leash-r)]
+                          [(or pre-combat-worker-rush? zerg-prepool-all-evac?)
+                           (worker-within-th-plateau-leash? w eff-pre-combat-wr-leash-r)]
+                          [else #t]))) ; physics: same-plateau miners
                  workers))
        (define n-avail (length elig-ws))
        (define n-rushers (max (length eff-in-base-enemies) (if (and active-worker-rush-hold? (pair? eff-in-base-enemies)) enemy-w-cnt-15t 0)))
@@ -14646,6 +14708,9 @@
             (if (> n-avail 4) 1 0)] ; governor-param: hard cap 1 sticky worker vs lone harassing/proxy worker
            [zerg-prepool-all-evac?
             max-pull-avail] ; physics: pull all surviving Drones into open-side kite once Pool is down & funded/invaded
+           [prepool-pure-wr-surround-override?
+            (min max-pull-avail
+                 (max 8 healthy-prev-cnt (+ n-rushers 2)))] ; pro-data: cohesive >=8-Drone surround batch
            [else
             (min max-pull-avail
                  (max healthy-prev-cnt
@@ -14685,11 +14750,15 @@
              (let* ([fresh-cands
                      (filter (lambda (w)
                                (and (not (set-member? sticky-set (hash-ref w 'id 0)))
-                                    (if (or pre-combat-worker-rush? zerg-prepool-all-evac?)
-                                        (worker-within-th-plateau-leash? w eff-pre-combat-wr-engage-r) ; physics: same-plateau engage pool (<=19.0t during pure-WR surround)
-                                        (<= (min-dist-to-own-th (exact->inexact (hash-ref w 'x base-x))
-                                                                (exact->inexact (hash-ref w 'y base-y)))
-                                            16.0)))) ; physics: <=16.0t local mineral-line pool
+                                    (cond
+                                      [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
+                                       (worker-within-zerg-core-leash? w eff-pre-combat-wr-engage-r)]
+                                      [(or pre-combat-worker-rush? zerg-prepool-all-evac?)
+                                       (worker-within-th-plateau-leash? w eff-pre-combat-wr-engage-r)]
+                                      [else
+                                       (<= (min-dist-to-own-th (exact->inexact (hash-ref w 'x base-x))
+                                                               (exact->inexact (hash-ref w 'y base-y)))
+                                           16.0)]))) ; physics: <=16.0t local mineral-line pool
                              elig-ws)]
                     [sorted-fresh
                      (sort fresh-cands <
@@ -14845,62 +14914,66 @@
                                        #:ability-id 16 #:target-kind 'point ; physics: AbilityId.MOVE = 16
                                        #:target-x safe-x #:target-y safe-y)
                   macro-intents))))
-  ;; W63-P0-1 (#5190005): During latched Zerg pre-Pool pure-WR surround, track kite-microed Probes
-  ;; out to 15.5..21.0t with a fair-play camera bid & batched on-screen ATTACK (23) so chasing Drones
-  ;; keep attacking through the full 22.0t plateau leash (0 FP-4 / 0 FP-8 / 0 worker-gather ping-pong).
+  ;; W64-P0-2 (#5190050): During latched Zerg pre-Pool pure-WR surround (inside <=8.5t enter / <=11.0t retain),
+  ;; issue ONE cohesive batched on-screen ATTACK (23) for all >=8 healthy Drones together (never splitting into
+  ;; 1..3-Drone unit-target trickles past 10.0t; 0 FP-4 / 0 FP-8).
   (when (and prepool-pure-wr-surround-override?
-             (pair? leased-def-worker-tags)
+             (>= (length leased-def-worker-tags) prepool-surround-min-batch-n) ; pro-data: cohesive >=8-Drone enter / >=4 latched surround batch
              (pair? eff-in-base-enemies))
     (define sur-wrecs (filter-map (lambda (wid) (hash-ref workers-by-id wid #f)) leased-def-worker-tags))
-    (when (pair? sur-wrecs)
+    (when (>= (length sur-wrecs) prepool-surround-min-batch-n)
       (define nsw (exact->inexact (length sur-wrecs)))
       (define dcx (/ (for/sum ([w (in-list sur-wrecs)]) (exact->inexact (hash-ref w 'x base-x))) nsw))
       (define dcy (/ (for/sum ([w (in-list sur-wrecs)]) (exact->inexact (hash-ref w 'y base-y))) nsw))
       (define nse (exact->inexact (length eff-in-base-enemies)))
       (define ecx (/ (for/sum ([e (in-list eff-in-base-enemies)]) (exact->inexact (hash-ref e 'x base-x))) nse))
       (define ecy (/ (for/sum ([e (in-list eff-in-base-enemies)]) (exact->inexact (hash-ref e 'y base-y))) nse))
-      (define chase-far?
-        (or (> (fast-dist2d base-x base-y dcx dcy) 11.0) ; physics: >11.0t outer plateau chase requires camera tracking
-            (> (fast-dist2d base-x base-y ecx ecy) 11.0))) ; physics: >11.0t kiting Probe centroid
-      (when chase-far?
-        (set! macro-cam-bids
-              (cons (fp2:camera-bid 'home-defense (* 0.5 (+ dcx ecx)) (* 0.5 (+ dcy ecy)) 1.18 #t 12) ; governor-param: 1.18 track outer pure-WR surround chase
-                    macro-cam-bids))
-        (define on-vp-sur
-          (if (fp2:attention-feedback-fixation-ready? fb-pre)
-              (filter (lambda (w)
-                        (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
-                                                   (exact->inexact (hash-ref w 'x base-x))
-                                                   (exact->inexact (hash-ref w 'y base-y))
-                                                   22.5 15.0)) ; physics: 22.5x15.0 inner viewport margin
-                      sur-wrecs)
-              '()))
-        (define tgt-probe
-          (and (pair? on-vp-sur)
-               (let ([on-vp-es
-                      (filter (lambda (e)
-                                (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
-                                                           (exact->inexact (hash-ref e 'x base-x))
-                                                           (exact->inexact (hash-ref e 'y base-y))
-                                                           22.5 15.0)) ; physics: 22.5x15.0 on-screen target check
-                              eff-in-base-enemies)])
-                 (and (pair? on-vp-es)
-                      (argmin (lambda (e)
-                                (fast-dist2d dcx dcy
-                                             (exact->inexact (hash-ref e 'x base-x))
-                                             (exact->inexact (hash-ref e 'y base-y))))
-                              on-vp-es)))))
-        (define last-sur-f (hash-ref prepool-l2s 'v2-prepool-sur-chase-atk-frame -1000)) ; governor-param: -1000 initial frame
-        (when (and tgt-probe
-                   (>= (- frame (if (< frame last-sur-f) -1000 last-sur-f)) 16)) ; governor-param: 16f batched surround attack cadence
-          (hash-set! prepool-l2s 'v2-prepool-sur-chase-atk-frame frame)
-          (set! macro-intents
-                (cons (fp2:make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
-                                           #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-sur)
-                                           #:ability-id 23 #:target-kind 'point ; physics: AbilityId.ATTACK = 23 surround A-move
-                                           #:target-x (exact->inexact (hash-ref tgt-probe 'x ecx))
-                                           #:target-y (exact->inexact (hash-ref tgt-probe 'y ecy)))
-                      macro-intents))))))
+      (set! macro-cam-bids
+            (cons (fp2:camera-bid 'home-defense (* 0.5 (+ dcx ecx)) (* 0.5 (+ dcy ecy)) 1.18 #t 12) ; governor-param: 1.18 hold cohesive Hatchery/Pool surround viewport
+                  macro-cam-bids))
+      (define on-vp-sur
+        (if (fp2:attention-feedback-fixation-ready? fb-pre)
+            (filter (lambda (w)
+                      (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
+                                                 (exact->inexact (hash-ref w 'x base-x))
+                                                 (exact->inexact (hash-ref w 'y base-y))
+                                                 22.5 15.0)) ; physics: 22.5x15.0 inner viewport margin
+                    sur-wrecs)
+            '()))
+      (define tgt-probe
+        (and (>= (length on-vp-sur) prepool-surround-min-batch-n) ; pro-data: emit cohesive >=8-Drone enter / >=4 latched batch together, never 1..3-Drone trickle
+             (let ([on-vp-es
+                    (filter (lambda (e)
+                              (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
+                                                         (exact->inexact (hash-ref e 'x base-x))
+                                                         (exact->inexact (hash-ref e 'y base-y))
+                                                         22.5 15.0)) ; physics: 22.5x15.0 on-screen target check
+                            eff-in-base-enemies)])
+               (and (pair? on-vp-es)
+                    (argmin (lambda (e)
+                              (+ (* 10.0 (unit-total-hp-and-shield e)) ; physics: focus-fire lowest-HP Probe first, tie-break by distance
+                                 (fast-dist2d dcx dcy
+                                              (exact->inexact (hash-ref e 'x base-x))
+                                              (exact->inexact (hash-ref e 'y base-y)))))
+                            on-vp-es)))))
+      (define last-sur-f (hash-ref prepool-l2s 'v2-prepool-sur-chase-atk-frame -1000)) ; governor-param: -1000 initial frame
+      (when (and tgt-probe
+                 (>= (- frame (if (< frame last-sur-f) -1000 last-sur-f)) 16)) ; governor-param: 16f batched surround attack cadence
+        (define tid-sur (safe-nonneg-int (hash-ref tgt-probe 'id 0) 0))
+        (define tx-sur (exact->inexact (hash-ref tgt-probe 'x ecx)))
+        (define ty-sur (exact->inexact (hash-ref tgt-probe 'y ecy)))
+        (hash-set! prepool-l2s 'v2-prepool-sur-chase-atk-frame frame)
+        (set! macro-intents
+              (cons (if (> tid-sur 0)
+                        (fp2:make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
+                                             #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-sur)
+                                             #:ability-id 23 #:target-kind 'unit ; physics: AbilityId.ATTACK = 23 cohesive surround focus-fire
+                                             #:target-x tx-sur #:target-y ty-sur #:target-unit-tag tid-sur)
+                        (fp2:make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
+                                             #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-sur)
+                                             #:ability-id 23 #:target-kind 'point ; physics: AbilityId.ATTACK = 23 cohesive surround A-move
+                                             #:target-x tx-sur #:target-y ty-sur))
+                    macro-intents)))))
   ;; W58-P0-1B: Early (<4:00) in-base (<=18.0t) Cannon/Pylon rush strict worker-pull priority:
   ;; P1: warping photon-cannon (4 workers each) -> P2: in-base proxy pylon (3..4 workers) -> P3: enemy probe (1 worker).
   (define proxy-cannon-claimed-wset (mutable-seteqv))
@@ -14988,6 +15061,13 @@
         (unless healthy-rush-defender?
           (hash-set! rel-def-ht pwid frame))))
     (when pre-combat-worker-rush?
+      (define wr-recall-beyond-r
+        (if (and (eq? race 'Zerg)
+                 (not zerg-pool-ready?)
+                 (not zerg-prepool-kite-preserve?)
+                 (not prepool-pure-wr-surround-override?))
+            8.0 ; physics: W64-P0-2 keep disengaged Zerg pre-Pool Drones hugging <=8.0t Hatchery mineral line
+            eff-pre-combat-wr-leash-r))
       (for ([w (in-list workers)])
         (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
         (define wab (safe-nonneg-int (hash-ref w 'order-ability-id 0) 0))
@@ -15000,7 +15080,7 @@
                    (not (and active-scout-wid-now (= wid active-scout-wid-now)))
                    (not (and pending-scout-wid (= wid pending-scout-wid)))
                    (not (memv wab '(166 167 295 296 298 299 1183 1184 3666 3667)))
-                   (not (worker-within-th-plateau-leash? w eff-pre-combat-wr-leash-r)) ; physics: beyond same-plateau leash
+                   (not (worker-within-th-plateau-leash? w wr-recall-beyond-r)) ; physics: beyond same-plateau leash or 8.0t mineral-line cluster
                    (<= (min-dist-to-own-th wx wy) 28.0)) ; physics: <=28.0t home worker recall perimeter
           (hash-remove! ret-wht wid)
           (hash-ref! rel-def-ht wid (lambda () frame))))))
@@ -15039,7 +15119,7 @@
                            (<= (- frame (vector-ref v 2)) 48))) ; physics: <=48f (~2.1s) first-worker-death evac window
                     (hash-ref raid-evac-l2s 'v2-recent-worker-death-sites '()))]
            [own-gas-pts
-            (for/list ([ab (in-list ally-bldgs)]
+            (for/list ([ab (in-list non-tumor-ally-bldgs)]
                        #:when (and (hash? ab)
                                    (real? (hash-ref ab 'x #f))
                                    (real? (hash-ref ab 'y #f))
@@ -15049,7 +15129,7 @@
                     (exact->inexact (hash-ref ab 'y 9999.0))))] ; physics: 9999 off-map default
            [new-morph-bldg-pts
             (if (eq? race 'Zerg)
-                (for/list ([ab (in-list ally-bldgs)]
+                (for/list ([ab (in-list non-tumor-ally-bldgs)]
                            #:when (and (hash? ab)
                                        (real? (hash-ref ab 'x #f))
                                        (real? (hash-ref ab 'y #f))
@@ -16950,7 +17030,7 @@
      primary-obj-xy
      (and winning-endgame-sweep-active? active-sweep-wp)
      defend-pts
-     (if zerg-prepool-kite-preserve?
+     (if (or zerg-prepool-kite-preserve? prepool-pure-wr-surround-override?)
          '()
          (if (set-empty? proxy-cannon-claimed-wset)
              leased-def-worker-tags

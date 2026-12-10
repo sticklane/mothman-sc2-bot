@@ -364,7 +364,172 @@
          (and (memq (squad-view-id sv) '(home-defense main-army))
               (eq? (squad-view-state sv) 'commit))))
      (check-true hd-committed?
-                 "W63-P1-3 negative guard: Home defense commits immediately without off-base drip-feed hold"))))
+                 "W63-P1-3 negative guard: Home defense commits immediately without off-base drip-feed hold"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 4. W64-P1-4: 2-Base Midgame Zerg >=36 Supply Non-Mutalisk CG 2 Flank & OWM Counts
+   ;; --------------------------------------------------------------------------
+   (test-case "W64-P1-4 (#5190053): 2-base Zerg >=36 army supply promotes non-Mutalisk Ling/Roach/Baneling pack to cg2, increments cg2-runby-dispatches, and publishes owm-enemy-unit-counts"
+     (define z-ths-2b (list (mk-bldg 'lair 32.0 32.0 #:hp 2000.0)
+                            (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0)))
+     (define e-bldgs-2b (list (mk-bldg 'nexus 155.0 155.0 #:hp 1000.0 #:sh 1000.0)
+                              (mk-bldg 'nexus 132.0 152.0 #:hp 1000.0 #:sh 1000.0)))
+     (define e-units-2b (append (mk-many 'stalker 8 118.0 118.0 1.8)
+                                (mk-many 'probe 12 132.0 150.0 1.5)))
+     (define owm-2b (make-opponent-world-model 'Protoss))
+     (set-opponent-world-model-last-summary!
+      owm-2b
+      (struct-copy opponent-world-summary
+                   (mk-owm-summary 8500 'Protoss 42.0 1900.0 (hasheq 'nexus 2 'gateway 4) 2)
+                   [known-unit-counts (hasheq 'colossus 2 'stalker 8 'tempest 1)]))
+     (define intent-2b
+       (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                           #:primary-objective-xy '(155.0 . 155.0)
+                                           #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+
+     ;; (a) 2-base Zerg at 38 combat supply (11 Roaches + 16 Zerglings + 4 Hydralisks, 0 Mutalisks)
+     (define reg-2b (make-squad-registry))
+     (define z-38 (append (mk-many 'roach 11 64.0 64.0 1.8)      ; 22 sup
+                          (mk-many 'zergling 16 63.0 63.0 1.6)   ; 8 sup
+                          (mk-many 'hydralisk 4 65.0 65.0 1.2))) ; 8 sup -> 38 total
+     (for ([u (in-list z-38)])
+       (hash-set! (squad-registry-tag-owner reg-2b) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-2b) (hash-ref u 'id) 8500))
+     (define-values (svs-2b _nd2b _hb2b)
+       (step-squad-registry! reg-2b
+                             (build-frame-perception 8500 (append (mk-many 'drone 44 34.0 34.0 2.0) z-38)
+                                                     z-ths-2b e-units-2b e-bldgs-2b
+                                                     #:supply-used 82 #:supply-cap 110 #:race 'Zerg)
+                             owm-2b intent-2b))
+     (define hp-2b (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-2b))
+     (check-not-false hp-2b "W64-P1-4: 2-base Zerg >=36 combat supply promotes non-Mutalisk Ling/Roach pack to harass-prong-a (cg2)")
+     (check-true (>= (squad-view-supply hp-2b) 6.0)
+                 "W64-P1-4: Promoted Zerg cg2 flank pack carries >=6.0 supply")
+     (check-true (>= (hash-ref (squad-registry-dispatch-counts reg-2b) 'cg2-runby-dispatches 0) 1)
+                 "W64-P1-4: Zerg cg2 flank promotion increments 'cg2-runby-dispatches")
+     (define tm-2b (hash-ref (squad-registry-tether-map reg-2b) 0 (hasheq)))
+     (define owm-uc-2b (hash-ref tm-2b 'owm-enemy-unit-counts (hasheq)))
+     (check-equal? (hash-ref owm-uc-2b 'colossus 0) 2
+                   "W64-P1-4: tether-map[0] publishes OWM enemy Colossus count for Viking landing guard")
+     (check-equal? (hash-ref owm-uc-2b 'tempest 0) 1
+                   "W64-P1-4: tether-map[0] publishes OWM enemy Tempest count for Viking landing guard")
+
+     ;; (b) 2-base Zerg at 36 supply mixed Ling/Bane/Roach (12 Roaches + 12 Lings + 12 Banes -> 36 sup)
+     (define reg-mix (make-squad-registry))
+     (define z-36-mix (append (mk-many 'roach 12 64.0 64.0 1.8)
+                              (mk-many 'zergling 12 63.0 63.0 1.6)
+                              (mk-many 'baneling 12 65.0 65.0 1.5)))
+     (for ([u (in-list z-36-mix)])
+       (hash-set! (squad-registry-tag-owner reg-mix) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-mix) (hash-ref u 'id) 8500))
+     (define-values (svs-mix _ndm _hbm)
+       (step-squad-registry! reg-mix
+                             (build-frame-perception 8500 (append (mk-many 'drone 44 34.0 34.0 2.0) z-36-mix)
+                                                     z-ths-2b e-units-2b e-bldgs-2b
+                                                     #:supply-used 80 #:supply-cap 110 #:race 'Zerg)
+                             owm-2b intent-2b))
+     (define hp-mix (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-mix))
+     (check-not-false hp-mix "W64-P1-4: 2-base Zerg at exact 36-sup Ling/Bane/Roach promotes harass-prong-a")
+     (check-true (>= (hash-ref (squad-registry-dispatch-counts reg-mix) 'cg2-runby-dispatches 0) 1))
+
+     ;; (c) Negative guard: <36 combat supply (30 sup) does NOT promote cg2
+     (define reg-low (make-squad-registry))
+     (define z-30 (append (mk-many 'roach 10 64.0 64.0 1.8)
+                          (mk-many 'zergling 20 63.0 63.0 1.6)))
+     (for ([u (in-list z-30)])
+       (hash-set! (squad-registry-tag-owner reg-low) (hash-ref u 'id) 'main-army))
+     (define-values (svs-low _ndl _hbl)
+       (step-squad-registry! reg-low
+                             (build-frame-perception 8500 (append (mk-many 'drone 44 34.0 34.0 2.0) z-30)
+                                                     z-ths-2b e-units-2b e-bldgs-2b
+                                                     #:supply-used 74 #:supply-cap 110 #:race 'Zerg)
+                             owm-2b intent-2b))
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-low)
+                  "W64-P1-4 negative guard: 2-base Zerg <36 combat supply holds main-army intact"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 5. W64-P1-4: Off-Base Reinforcement Muster Outside <=14t Enemy Weapon Range
+   ;; --------------------------------------------------------------------------
+   (test-case "W64-P1-4 (#5190052/#5190053): Off-base reinforcement trickle regroups at safe muster anchor (>14t from enemy army) while cheese-commit and home-defense stay unblocked"
+     (define p-ths (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                         (mk-bldg 'nexus 52.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define intent-co
+       (make-default-macro-tactical-intent #:posture 'macro
+                                           #:primary-objective-xy '(145.0 . 145.0)
+                                           #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+     (define owm-co (mk-owm-summary 9800 'Zerg 44.0 1900.0 (hasheq 'hatchery 3) 3))
+     (define e-roaches (mk-many 'roach 10 112.0 112.0 1.5))
+     (define e-hatch (list (mk-bldg 'hatchery 145.0 145.0 #:hp 1500.0)))
+
+     ;; (a) Off-base main-army (6 Stalkers @(104, 104), 11.3t <= 14t from enemy Roaches!) +
+     ;;     2-unit reinforcement trickle (2 Stalkers @(95, 95), 12.7t behind vanguard):
+     ;;     Trickle MUST NOT merge directly into <=14t enemy fire, and muster anchor stays >=14.0t from enemy army!
+     (define reg-rc (make-squad-registry))
+     (define main-6 (mk-many 'stalker 6 104.0 104.0 1.0))
+     (define reinf-2 (mk-many 'stalker 2 95.0 95.0 0.8))
+     (for ([u (in-list main-6)]) (hash-set! (squad-registry-tag-owner reg-rc) (hash-ref u 'id) 'main-army))
+     (for ([u (in-list reinf-2)]) (hash-set! (squad-registry-tag-owner reg-rc) (hash-ref u 'id) 'reinforce-staging))
+     (define sq-mc (hash-ref (squad-registry-squads reg-rc) 'main-army))
+     (set-squad-record-state! sq-mc 'commit)
+     (set-squad-record-state-entered-frame! sq-mc 9700)
+     (define-values (svs-rc _ndrc _hbrc)
+       (step-squad-registry! reg-rc
+                             (build-frame-perception 9800 (append (mk-many 'probe 44 34.0 34.0 2.0) main-6 reinf-2)
+                                                     p-ths e-roaches e-hatch
+                                                     #:supply-used 60 #:supply-cap 90 #:race 'Protoss)
+                             owm-co intent-co))
+     (define rsv-rc (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-rc))
+     (check-not-false rsv-rc
+                      "W64-P1-4: 2-Stalker reinforcement trickle does NOT merge into off-base main-army inside <=14t enemy fire")
+     (check-true (not (eq? (squad-view-state rsv-rc) 'commit))
+                 "W64-P1-4: Reinforce-staging holds in stage/regroup instead of committing directly into <=14t enemy fire")
+     (define rsq-rc (hash-ref (squad-registry-squads reg-rc) 'reinforce-staging))
+     (check-true (>= (d2 (squad-record-anchor-x rsq-rc) (squad-record-anchor-y rsq-rc) 112.0 112.0) 14.0)
+                 "W64-P1-4: Off-base reinforcement muster anchor stays >=14.0t outside enemy army")
+
+     ;; (b) Fragmented 12-sup off-base main-army (3 lead Stalkers @(104, 104) + 3 trailing Stalkers @(84, 84))
+     ;;     triggers off-base drip-feed hold with safe muster anchor >=14.0t from enemy army!
+     (define reg-sm (make-squad-registry))
+     (define lead-3 (mk-many 'stalker 3 104.0 104.0 1.0))
+     (define trail-3 (mk-many 'stalker 3 84.0 84.0 1.2))
+     (for ([u (in-list (append lead-3 trail-3))])
+       (hash-set! (squad-registry-tag-owner reg-sm) (hash-ref u 'id) 'main-army))
+     (define sq-sm (hash-ref (squad-registry-squads reg-sm) 'main-army))
+     (set-squad-record-state! sq-sm 'commit)
+     (set-squad-record-state-entered-frame! sq-sm 9700)
+     (define-values (svs-sm _ndsm _hbsm)
+       (step-squad-registry! reg-sm
+                             (build-frame-perception 9800 (append (mk-many 'probe 44 34.0 34.0 2.0) lead-3 trail-3)
+                                                     p-ths e-roaches e-hatch
+                                                     #:supply-used 56 #:supply-cap 90 #:race 'Protoss)
+                             owm-co intent-co))
+     (define msv-sm (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sm))
+     (check-not-false msv-sm)
+     (check-true (not (eq? (squad-view-state msv-sm) 'commit))
+                 "W64-P1-4: Fragmented 12-sup off-base main-army holds muster instead of drip-feeding into enemy fire")
+     (check-true (>= (d2 (squad-record-anchor-x sq-sm) (squad-record-anchor-y sq-sm) 112.0 112.0) 14.0)
+                 "W64-P1-4: Drip-feed muster anchor stays >=14.0t clear of enemy army")
+
+     ;; (c) Negative guard: cheese-commit posture stays 100% unblocked!
+     (define reg-ch (make-squad-registry))
+     (define lings-12 (mk-many 'zergling 12 64.0 64.0 1.4))
+     (for ([u (in-list lings-12)]) (hash-set! (squad-registry-tag-owner reg-ch) (hash-ref u 'id) 'reinforce-staging))
+     (define intent-ch
+       (make-default-macro-tactical-intent #:posture 'cheese-commit
+                                           #:primary-objective-xy '(145.0 . 145.0)
+                                           #:defend-bases-xy '((32.0 . 32.0))))
+     (define-values (svs-ch _ndch _hbch)
+       (step-squad-registry! reg-ch
+                             (build-frame-perception 3600 (append (mk-many 'drone 14 34.0 34.0 1.5) lings-12)
+                                                     (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0))
+                                                     '() e-hatch
+                                                     #:supply-used 20 #:supply-cap 28 #:race 'Zerg)
+                             (mk-owm-summary 3600 'Zerg 6.0 300.0 (hasheq 'hatchery 1) 1)
+                             intent-ch))
+     (define msv-ch (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ch))
+     (check-not-false msv-ch "W64-P1-4 negative guard: cheese-commit promotes cleanly into main-army")
+     (check-equal? (squad-view-state msv-ch) 'commit
+                   "W64-P1-4 negative guard: cheese-commit launches directly into 'commit"))))
 
 (define fails (run-tests w63-squad-registry-suite))
 (if (= fails 0)

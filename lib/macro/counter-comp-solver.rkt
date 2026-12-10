@@ -1278,13 +1278,29 @@
                                       (inexact->exact (floor avail-g))
                                       #:mineral-rate eff-m-rate
                                       #:gas-rate potential-g-rate))
-  (define lam-g
+  (define base-lam-g
     (if (and (>= active-rdy-g 2)
              (or (>= avail-g 60.0) (< avail-m 600.0))) ; physics: < 60G with >= 600M surplus reflects real gas bottleneck
         (min 2.35 raw-lam-g) ; physics: active geysers prevent permanent 4.0x gas shadow freeze in balanced macro
         (min 3.10 raw-lam-g))) ; physics: allow elevated gas shadow price when gas-starved under high mineral bank
+  (define gas-bank-relax
+    (/ 1.0 (+ 1.0 (/ (max 0.0 (- avail-g 500.0)) 1200.0)))) ; physics: slack Vespene bank (> 500G) relaxes scarcity shadow price smoothly
+  (define lam-g
+    (max 0.78 (* base-lam-g gas-bank-relax))) ; physics: preserves >= 0.78 gas weight while unblocking gas-dense T3 cores on high gas banks
+  (define mg-rate-ratio (/ eff-m-rate (max 1.0 eff-g-rate))) ; physics: live mineral-to-vespene harvest stoichiometry
+  (define mg-rate-excess
+    (if (>= eff-m-rate 22.0) ; pro-data: >= 22 M/s (~3+ saturated mineral lines) avoids 1-2 base 1-extractor false ratio trigger
+        (clamp-fl (- mg-rate-ratio 2.2) 0.0 2.5) ; pro-data: bounded excess M/G income above 2.2:1 balanced stoichiometry
+        0.0))
+  (define bank-m-gate (clamp-fl (/ (- avail-m 500.0) 1000.0) 0.0 1.0)) ; physics: smooth onset 500..1500M bank surplus
+  (define mg-bank-ratio (/ avail-m (max 100.0 avail-g))) ; physics: current bank M/G stoichiometry ratio
+  (define mg-bank-excess (clamp-fl (- mg-bank-ratio 2.2) 0.0 2.5)) ; pro-data: bounded bank M/G imbalance above 2.2:1
   (define lam-m
-    (/ 1.0 (+ 1.0 (/ (max 0.0 (- avail-m 800.0)) 1600.0)))) ; physics: mineral shadow price decays smoothly only above 800M bank surplus
+    (max 0.22 ; physics: 0.22 floor prevents zero-mineral singularity on 4-5 base surplus
+         (/ 1.0 (+ 1.0
+                   (/ (max 0.0 (- avail-m 800.0)) 1400.0) ; physics: smooth bank mineral surplus decay above 800M
+                   (* 0.32 bank-m-gate mg-rate-excess) ; physics: live M/G income stoichiometry decay gated by bank surplus
+                   (* 0.22 bank-m-gate mg-bank-excess))))) ; physics: bank M/G stoichiometry decay above 500M & 2.2:1
 
   (values avail-m avail-g net-m-rate net-g-rate tau-horizon lam-m lam-g))
 
@@ -1424,9 +1440,15 @@
                                   #:we-plan we-plan
                                   #:m-rate-sec m-rate-sec
                                   #:g-rate-sec g-rate-sec))
-  (define pinch-mult
-    (compute-supply-pinch-multiplier (macro-step-input-supply-used input)))
-  (define lam-s (* 32.0 pinch-mult)) ; physics: 0 below 172 supply, up to 32 cost/supply at maxout
+  (define sc-workers-pre
+    (+ (macro-step-input-mineral-harvesters input)
+       (macro-step-input-gas-harvesters input)))
+  (define ally-army-sup-est-sc
+    (max (if (worker-expand-plan? we-plan)
+             (worker-expand-plan-ally-army-supply we-plan)
+             0.0)
+         (max 0.0 (- (exact->inexact (macro-step-input-supply-used input))
+                     (exact->inexact sc-workers-pre)))))
   (define bilat-sc (extract-bilateral-attrition input))
   (define sc-own-60s-lost (ht-fl bilat-sc 'own-recent-60s-lost-val 0.0))
   (define sc-roll-60s-ratio (ht-fl bilat-sc 'rolling-60s-trade-ratio 1.0))
@@ -1630,18 +1652,40 @@
               [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
               [(Protoss) (count-equivalent-structures rdy 'nexus)]
               [else      (count-equivalent-structures rdy 'command-center)])))
-     (define tot-ally-sup
-       (max 4.0
-            (for/fold ([s 0.0]) ([u (in-list cand-syms)])
-              (define-values (_cm _cg usup)
-                (unit-cumulative-cost-supply (if (eq? u 'viking-fighter) 'viking u)))
-              (+ s (* usup (exact->inexact (count-equivalent-units units u)))))))
-     (define ally-non-caster-combat-sup
-       (for/fold ([s 0.0]) ([au (in-list cand-syms)]
-                            #:when (not (hash-ref PURE-SUPPORT-OR-CASTER-SYMS au #f)))
-         (define-values (_cm _cg usup)
-           (unit-cumulative-cost-supply (if (eq? au 'viking-fighter) 'viking au)))
-         (+ s (* (max 0.5 usup) (exact->inexact (count-equivalent-units units au))))))
+     (define-values (tot-ally-sup-raw ally-gnd-army-sup-raw ally-gas-core-sup-raw ally-non-caster-combat-sup)
+       (for/fold ([tot-s 0.0] [gs 0.0] [gcs 0.0] [ncs 0.0]) ([au (in-list cand-syms)])
+         (define cnt-au (count-equivalent-units units au))
+         (if (zero? cnt-au)
+             (values tot-s gs gcs ncs)
+             (let* ([canon-au (if (eq? au 'viking-fighter) 'viking au)]
+                    [cnt-fl (exact->inexact cnt-au)])
+               (define-values (_cm cg usup) (unit-cumulative-cost-supply canon-au))
+               (define u-sup-exact (* usup cnt-fl))
+               (define u-sup-tot (* (max 0.5 usup) cnt-fl))
+               (define fly-au? (or (unit-stat-bool canon-au 'flying?) (sc2-unit-is-flying-sym? canon-au)))
+               (define gas-core-au? (and (> usup 0.0) (>= (/ cg usup) 25.0))) ; physics: >= 25G/supply marks gas-core army anchor
+               (define non-caster? (not (hash-ref PURE-SUPPORT-OR-CASTER-SYMS au #f)))
+               (values (+ tot-s u-sup-exact)
+                       (if fly-au? gs (+ gs u-sup-tot))
+                       (if gas-core-au? (+ gcs u-sup-tot) gcs)
+                       (if non-caster? (+ ncs u-sup-tot) ncs))))))
+     (define tot-ally-sup (max 4.0 tot-ally-sup-raw))
+     (define eff-army-sup-sc (max tot-ally-sup ally-army-sup-est-sc))
+     (define lam-s
+       (compute-army-supply-shadow-price eff-army-sup-sc
+                                         (macro-step-input-supply-used input))) ; physics: continuous army-supply + maxout density shadow price
+     (define ally-gnd-army-sup-sc
+       (max ally-gnd-army-sup-raw (* 0.80 ally-army-sup-est-sc))) ; physics: ground-army supply for 2D concave footprint crowding
+     (define ally-gas-core-share-sc
+       (if (> tot-ally-sup 4.5)
+           (clamp-fl (/ ally-gas-core-sup-raw tot-ally-sup) 0.0 1.0)
+           0.50)) ; physics: gas-core army fraction for M/G stoichiometry complement pairing
+     (define min-surplus-load-sc
+       (clamp-fl (/ (- 1.0 lam-m) 0.78) 0.0 1.0)) ; physics: normalized [0..1] mineral surplus intensity from M/G stoichiometry
+     (define army-t3-ramp-sc
+       (clamp-fl (/ (- eff-army-sup-sc 58.0) 62.0) 0.0 1.20)) ; pro-data: smooth army-size ramp 58..120+ army supply
+     (define gnd-crowd-load-sc
+       (clamp-fl (/ (- ally-gnd-army-sup-sc 58.0) 62.0) 0.0 1.45)) ; physics: 2D ground concave crowding onset above 58 ground supply
      (define enemy-gnd-aa-val-sc
        (for/fold ([v 0.0]) ([(e cnt) (in-hash enemy-dist)])
          (if (memq e '(stalker marine hydralisk queen archon ghost cyclone thor))
@@ -1802,9 +1846,11 @@
        (define chassis-ehp (+ (unit-stat-fl canon-u 'max-hp 80.0) cs-bonus-hp (unit-stat-fl canon-u 'max-shield 0.0)))
        (define u-fly? (or (unit-stat-bool canon-u 'flying?) (sc2-unit-is-flying-sym? canon-u)))
        (define u-period (max 0.35 (unit-stat-fl canon-u 'weapon-period 1.0)))
+       (define lib-frontline-escort
+         (clamp-fl (/ (- eff-army-sup-sc 60.0) 60.0) 0.0 1.0)) ; physics: large Bio/Mech frontline protects stacked air Liberators
        (define lib-exposure-mult
          (if (eq? u 'liberator)
-             (- 1.0 (* 0.62 enemy-aa-share)) ; physics: stationary Defender Mode exposed to enemy anti-air
+             (- 1.0 (* (- 0.62 (* 0.20 lib-frontline-escort)) enemy-aa-share)) ; physics: stationary Defender Mode exposure attenuated behind large frontline
              1.0))
        (define zone-mod
          (if (memq u '(siege-tank colossus lurker)) g-zone-mod 1.0))
@@ -1840,7 +1886,13 @@
               (define e-spd (unit-stat-fl e 'speed 3.15))
               (define kite-bonus (if (and (> r-u 1.0) (> u-spd e-spd)) 0.08 0.0))
               ;; Melee / short-flame closing attrition against ranged lines (`r_u < 2.5` vs `r_e >= 5.0`)
-              (define melee-close-mult (if (and (< r-u 2.5) (>= r-e 5.0)) 0.58 1.0)) ; physics: closing attrition + choke surface cap
+              ;; Frenzied 500-HP Ultralisks and Charge-upgraded Zealots close ranged gaps with far lower attrition.
+              (define melee-close-mult
+                (cond
+                  [(not (and (< r-u 2.5) (>= r-e 5.0))) 1.0]
+                  [(eq? u 'ultralisk) 0.76] ; physics: Frenzied 500-HP Chitinous Ultralisk ignores slows and closes ranged gaps
+                  [(and (eq? u 'zealot) (memq 'charge r-upgs)) 0.82] ; physics: Charge 10.6-spd burst gap-closes ranged lines
+                  [else 0.58])) ; physics: unupgraded melee closing attrition + choke surface cap
               ;; Short-range fragile ground (`< 6.0t`, `< 140 EHP`, e.g. 5t Marine) suffers cliff/dead-space
               ;; kiting & moving-shot focus attrition against flying capital ships (`BC`/`Carrier`/`Tempest`/`BL`).
               (define cap-air-short-gnd-mult
@@ -1878,11 +1930,17 @@
                         (memq e '(stalker immortal roach siege-tank siege-tank-sieged colossus thor lurker lurker-burrowed)))
                    1.45] ; physics: Marauder 20 Armored damage + 125 HP hull counters Armored ground & Tank lines
                   [else 1.0]))
+              (define range-floor-u
+                (cond
+                  [(eq? u 'archon) 0.86] ; physics: 360-EHP non-Armored shield frontline splash tank
+                  [(eq? u 'ultralisk) 0.62] ; physics: Frenzied high-speed melee cleave frontline
+                  [(and (eq? u 'zealot) (memq 'charge r-upgs)) 0.72] ; physics: Charge gap-closing frontline
+                  [else 0.35]))
               (define kappa-range
                 (* melee-close-mult
                    cap-air-short-gnd-mult
                    cliff-raider-mult
-                   (clamp-fl (+ 1.0 (* 0.11 (- r-u r-e)) kite-bonus) 0.35 2.25)))
+                   (clamp-fl (+ 1.0 (* 0.11 (- r-u r-e)) kite-bonus) range-floor-u 2.25)))
               (+ d-acc (* theta raw-dps mu-aoe kappa-range))])))
 
        ;; Non-weapon capability utility `U_ability(u | A, E)`:
@@ -2169,7 +2227,7 @@
             (* flyer-aa-attrition-div
                (max 0.25 incoming-norm)))) ; physics: 0.25 floor -> 4.0x ceiling when enemy cannot shoot back
 
-       ;; 3. Shadow-Priced Opportunity Cost `c_M * lam_M + c_G * lam_G + t_slot * lam_fac + c_S * lam_S + switch_c`
+       ;; 3. Shadow-Priced Opportunity Cost `c_M * lam_M + c_G * lam_G + t_slot * lam_fac + c_S * eff_lam_S + switch_c`
        ;;    and Funding-Wait Exponential Discount `exp(- Delta_t_fund / tau_horizon)`
        (define-values (cum-m cum-g cum-s) (unit-cumulative-cost-supply canon-u))
        (define eff-m (if (> cum-m 0.0) (* spawn-k cum-m) (exact->inexact (sc2-tech-node-min-cost node))))
@@ -2177,6 +2235,69 @@
                          (* spawn-k cum-g)
                          (exact->inexact (sc2-tech-node-gas-cost node))))
        (define eff-s (if (> cum-s 0.0) (* spawn-k cum-s) (exact->inexact (sc2-tech-node-supply-cost node))))
+       (define cur-u-sup-pre (* eff-s (exact->inexact (count-equivalent-units units u))))
+       (define cur-share-pre (/ cur-u-sup-pre (max 4.0 eff-army-sup-sc)))
+       (define e-marauder-sh-pre
+         (/ (* (ht-fl enemy-dist 'marauder 0.0) 125.0) tot-e-val)) ; sc2-constant: 125 resource value per Marauder
+       (define e-reaper-sh-pre
+         (/ (* (ht-fl enemy-dist 'reaper 0.0) 100.0) tot-e-val)) ; sc2-constant: 100 resource value per Reaper
+       (define e-tank-cnt-pre-sc
+         (+ (ht-fl enemy-dist 'siege-tank 0.0) (ht-fl enemy-dist 'siege-tank-sieged 0.0)))
+       (define zvz-rhl-ling-suppress-sc?
+         (and (eq? race 'Zerg)
+              (eq? (macro-step-input-enemy-race input) 'Zerg)
+              (>= (+ (ht-fl enemy-dist 'roach 0.0)
+                     (ht-fl enemy-dist 'ravager 0.0)
+                     (ht-fl enemy-dist 'hydralisk 0.0))
+                  8.0))) ; physics: W62-P0-2C >= 8 ZvZ Roach/Hydra shreds Zerglings
+       (define zero-gas-sink-u?
+         (or (and (eq? u 'zealot)
+                  (< queen-sustain-share 0.25) ; physics: 14 Transfuse Queens heal through melee Zealots
+                  (< e-static-fort-pre-sc 6.0) ; physics: >= 6 static forts demands Tempest/siegebreakers, not melee Zealots
+                  (or (memq 'charge r-upgs)
+                      (memq 'charge p-upgs)
+                      (> (count-equivalent-structures rdy 'twilight-council) 0)
+                      (>= r-bases-est 3)) ; pro-data: Charge/TC/3b+ Chargelot pairs with gas-dense Protoss cores
+                  (not (and (>= e-marauder-sh-pre 0.25) (not (memq 'charge r-upgs))))
+                  (< e-reaper-sh-pre 0.35))
+             (and (eq? u 'marine)
+                  (< queen-sustain-share 0.25)) ; physics: Transfuse Queens heal through low-alpha Marines
+             (and (eq? u 'zergling)
+                  (< e-pf-cnt-sc 1.0)
+                  (< e-static-fort-pre-sc 6.0) ; physics: >= 6 static forts punishes melee Zerglings
+                  (< e-tank-cnt-pre-sc 6.0)
+                  (< (+ (ht-fl enemy-dist 'archon 0.0)
+                        (ht-fl enemy-dist 'high-templar 0.0)
+                        (ht-fl enemy-dist 'colossus 0.0)
+                        (ht-fl enemy-dist 'baneling 0.0)
+                        (ht-fl enemy-dist 'hellion 0.0)
+                        (ht-fl enemy-dist 'hellbat 0.0))
+                     4.0) ; physics: >= 4 heavy anti-light splash units suppresses Zergling mineral-sink boost
+                  (not zvz-rhl-ling-suppress-sc?)))) ; physics: 0-gas mineral sink complement (never into PF/Tank/Fort/Splash/ZvZ-RHL)
+       (define sink-cap-share-sc
+         (case u
+           [(marine zealot) 0.35] ; pro-data: Pro LotV 115+ supply mineral-sink share (~33% Marine, ~36% PvT/PvP Zealot)
+           [else 0.22])) ; pro-data: Pro LotV ZvT/ZvP Zergling mineral-sink share (~14-21%)
+       (define sink-headroom-sc
+         (clamp-fl (/ (- (+ sink-cap-share-sc 0.06) cur-share-pre) 0.14) 0.0 1.0)) ; physics: smooth saturation taper above pairing band
+       (define sc-eff-m-rate (if ledger (resource-ledger-m-rate-sec ledger) m-rate-sec))
+       (define sc-eff-g-rate (if ledger (resource-ledger-g-rate-sec ledger) g-rate-sec))
+       (define sc-mg-rate-ratio (/ sc-eff-m-rate (max 1.0 sc-eff-g-rate))) ; physics: live M/G harvest stoichiometry ratio
+       (define sink-lam-s-cushion
+         (max min-surplus-load-sc
+              (if (and (>= sc-eff-m-rate 20.0) (> sc-mg-rate-ratio 2.2)) ; physics: macro M/G > 2.2:1 income requires 0-gas sinks even when spending cleanly
+                  (clamp-fl (/ (- sc-mg-rate-ratio 2.2) 1.5) 0.0 0.78)
+                  0.0)))
+       (define eff-lam-s
+         (if (and zero-gas-sink-u?
+                  (> sink-lam-s-cushion 0.0)
+                  (or (eq? u 'marine) (< (/ air-val (max 1.0 tot-e-val)) 0.55)))
+             (* lam-s (- 1.0 (* 0.68 sink-lam-s-cushion sink-headroom-sc))) ; physics: mineral stoichiometry cushions 0-gas sink supply shadow cost
+             lam-s))
+       (define eff-lam-m
+         (if (and (eq? u 'zergling) zvz-rhl-ling-suppress-sc?)
+             1.0 ; physics: W62-P0-2C never give mineral-surplus discount to hard-countered ZvZ Zerglings vs >= 8 Roach+Hydra
+             lam-m))
        (define switch-c
          (/ (unbuilt-prereq-cost u rdy tot units r-upgs p-upgs lam-g)
             CC-SWITCH-AMORTIZE-BATCH))
@@ -2191,10 +2312,10 @@
        (define lam-fac 0.38) ; physics: baseline facility-slot opportunity shadow cost per second
        (define c-eff
          (max 25.0
-              (+ (* lam-m eff-m)
+              (+ (* eff-lam-m eff-m)
                  (* lam-g eff-g)
                  (* eff-t-slot lam-fac)
-                 (* lam-s eff-s)
+                 (* eff-lam-s eff-s)
                  switch-c)))
 
        (define prereq-g (unbuilt-prereq-gas u rdy tot units r-upgs p-upgs))
@@ -2744,20 +2865,27 @@
               (pvt-void-ray-suppressed-by-terran-aa? enemy-dist e-bc-confirmed-sc)))
        (define protoss-anti-bc-mult
          (if (and (eq? race 'Protoss) (>= e-bc-confirmed-sc 1.0)) ; physics: >= 1 confirmed Battlecruiser prioritizes anti-BC core
-             (case u
-               [(void-ray) (if pvt-vr-suppressed-bc-sc?
-                               0.0 ; physics: W59-P0-2D zero Void Rays vs BC + >= 3 Thors / >= 8 Vikings / >= 14 CVW Mech (#5185284)
-                               (+ 1.55 (clamp-fl (* 0.12 e-bc-confirmed-sc) 0.0 0.65)))] ; physics: Prismatic Alignment +6 vs Armored shreds pure early BCs
-               [(tempest)  (+ (if pvt-vr-suppressed-bc-sc? 2.05 1.65)
-                              (clamp-fl (* 0.15 e-bc-confirmed-sc) 0.0 0.75))] ; physics: 14t +22 vs Massive forces BC Tactical Jump & dominates Mech AA
-               [(stalker)  (+ (if pvt-vr-suppressed-bc-sc? 1.50 1.35)
-                              (if (memq 'blink r-upgs) 0.25 0.10))] ; physics: Blink Stalkers intercept Tactical Jump & focus low-HP BCs
-               [(sentry)   0.20] ; physics: 5-dmg beam is negated by 3-armor Battlecruiser hull
-               [(archon)   (if pvt-vr-suppressed-bc-sc? 1.15 0.55)] ; physics: non-Armored 350-shield Archons tank Thors/Vikings/Mines alongside Tempests
-               [(high-templar) (if pvt-vr-suppressed-bc-sc? 1.25 1.0)] ; physics: Feedback + Storm punishes BCs & Thor/Viking clumps
-               [(zealot immortal colossus disruptor)
-                (if (>= cap-air-val-share 0.30) 0.35 0.65)] ; physics: 0-AA ground shifts gas to Stargate/Blink counters vs BCs
-               [else       1.0])
+             (let* ([bc-temp-tgt-sh (clamp-fl (max 0.20 (* 1.35 cap-air-val-share)) 0.20 0.34)] ; physics: proportional Tempest share ceiling vs BC fleets
+                    [bc-temp-sat (exp (- (* 4.0 (max 0.0 (- cur-share-pre bc-temp-tgt-sh)))))] ; physics: smooth Tempest saturation ceiling
+                    [bc-stk-sat (if (and (>= eff-army-sup-sc 80.0) (< cap-air-val-share 0.35))
+                                    (exp (- (* 4.0 (max 0.0 (- cur-share-pre 0.16))))) ; physics: cap late anti-BC Stalker share when ground remains dominant
+                                    1.0)])
+               (case u
+                 [(void-ray) (if pvt-vr-suppressed-bc-sc?
+                                 0.0 ; physics: W59-P0-2D zero Void Rays vs BC + >= 3 Thors / >= 8 Vikings / >= 14 CVW Mech (#5185284)
+                                 (+ 1.55 (clamp-fl (* 0.12 e-bc-confirmed-sc) 0.0 0.65)))] ; physics: Prismatic Alignment +6 vs Armored shreds pure early BCs
+                 [(tempest)  (* (+ (if pvt-vr-suppressed-bc-sc? 2.05 1.65)
+                                   (clamp-fl (* 0.15 e-bc-confirmed-sc) 0.0 0.75))
+                                bc-temp-sat)] ; physics: 14t +22 vs Massive forces BC Tactical Jump & saturates proportionally
+                 [(stalker)  (* (+ (if pvt-vr-suppressed-bc-sc? 1.50 1.35)
+                                   (if (memq 'blink r-upgs) 0.25 0.10))
+                                bc-stk-sat)] ; physics: Blink Stalkers intercept Tactical Jump without late-game Stalker bloat
+                 [(sentry)   0.20] ; physics: 5-dmg beam is negated by 3-armor Battlecruiser hull
+                 [(archon)   (if pvt-vr-suppressed-bc-sc? 1.15 0.75)] ; physics: non-Armored 350-shield Archons tank Thors/Vikings/Mines alongside Tempests
+                 [(high-templar) (if pvt-vr-suppressed-bc-sc? 1.25 1.0)] ; physics: Feedback + Storm punishes BCs & Thor/Viking clumps
+                 [(zealot immortal colossus disruptor)
+                  (if (>= cap-air-val-share 0.30) 0.35 0.65)] ; physics: 0-AA ground shifts gas to Stargate/Blink counters vs BCs
+                 [else       1.0]))
              1.0))
        (define e-factory-cnt-sc
          (max (+ (eb-cnt-sc 'factory) (eb-cnt-sc 'factory-flying))
@@ -2792,19 +2920,19 @@
                      (+ (* 4.0 (exact->inexact (count-equivalent-units units 'tempest))) ; sc2-constant: 4.0 supply per Tempest
                         (* 6.0 (exact->inexact (count-equivalent-units units 'carrier))))] ; sc2-constant: 6.0 supply per Carrier
                     [cap-wing-tgt-sup-sc
-                     (clamp-fl (* 0.24 (max 80.0 tot-ally-sup)) 18.0 34.0)] ; physics: supply-scaled ~4-6 Tempest/Carrier wing (~18-34 supply)
+                     (clamp-fl (* 0.18 (max 80.0 eff-army-sup-sc)) 16.0 26.0)] ; physics: supply-scaled ~4-6 Tempest/Carrier wing (~16-26 supply)
                     [cap-wing-sat-sc
-                     (exp (- (* 2.5 (max 0.0 (/ (- ally-cap-wing-sup-sc cap-wing-tgt-sup-sc)
+                     (exp (- (* 3.2 (max 0.0 (/ (- ally-cap-wing-sup-sc cap-wing-tgt-sup-sc)
                                                 (max 12.0 cap-wing-tgt-sup-sc))))))]) ; physics: smooth saturation past ~4-6 capital wing supply
                (case u
                  [(archon)
-                  (/ 1.0 (+ 1.0 (* 0.35 (- e-tank-cnt-sc 2.0))))] ; physics: continuous 3t-vs-13t range-attrition decay for short-range Archons
+                  (/ 1.0 (+ 1.0 (* 0.22 (max 0.0 (- e-tank-cnt-sc 5.0)))))] ; physics: preserve PvT Archons vs 4-5 Tanks; smooth attrition decay vs >= 6 Tank walls
                  [(immortal)     1.38] ; physics: 50 Armored dmg + 100-HP Barrier absorbs Siege Tank volleys
                  [(disruptor)    1.48] ; physics: 13.5t Purification Nova outranges & deletes Sieged Tanks
                  [(tempest)
                   (if pvt-late-heavy-tank-sc?
                       (* (+ 1.65 (* 0.85 heavy-tank-load)) cap-wing-sat-sc) ; physics: W55-P0-1B 10-14t air siege breaks >= 8 Tank walls (#5185902)
-                      (if (or (>= e-tank-cnt-sc 6.0) (>= r-bases-est 3)) 1.42 1.15))] ; physics: 10-14t air siege breaks Tank lines
+                      (* (if (or (>= e-tank-cnt-sc 6.0) (>= r-bases-est 3)) 1.42 1.15) cap-wing-sat-sc))] ; physics: 10-14t air siege saturates cleanly past 18% share
                  [(carrier)
                   (if pvt-late-heavy-tank-sc?
                       (* (+ 1.50 (* 0.75 heavy-tank-load)) cap-wing-sat-sc) ; physics: W55-P0-1B Carrier Interceptors break Tank walls without taking ground splash
@@ -2900,31 +3028,34 @@
                  (if pvp-ht-defer?
                      (case u
                        [(high-templar) 0.25] ; physics: fragile 80-EHP pre-Storm HT outclassed by Charge/Blink + Robo before 10:00
-                       [(archon)       (if (and pvp-stalker-outnum-sc?
-                                                (> (count-equivalent-structures rdy 'templar-archive) 0))
-                                           1.0 ; physics: ready Templar Archive Archon resists Stalker/Immortal Armored-bonus damage
-                                           0.42)] ; physics: 3t Archon kited/focused before Blink/Charge + Immortal/Colossus anchor
+                       [(archon)       (if (> (count-equivalent-structures rdy 'templar-archive) 0)
+                                           1.0 ; physics: ready Templar Archive Archons anchor non-Armored PvP frontline
+                                           0.42)] ; physics: defer unbuilt Archive before Blink/Charge + Immortal/Colossus anchor
                        [(immortal)     1.12] ; physics: Robo Immortal anchor precedes Templar transition in midgame PvP
                        [else           1.0])
                      1.0)]
                 [pvp-stalker-core-mult
                  (if pvp-stalker-outnum-sc?
-                     (case u
-                       [(stalker)   (+ 1.0 (* 0.65 pvp-stalker-press-sc) (if (memq 'blink r-upgs) 0.28 0.15))] ; physics: Blink Stalkers contest Stalker mobility & focus fire
-                       [(immortal)  (+ 1.0 (* 0.55 pvp-stalker-press-sc))] ; physics: 50 Armored dmg + Barrier dominates Stalker/Immortal trades
-                       [(archon)    (+ 1.0 (* 0.35 pvp-stalker-press-sc))] ; physics: non-Armored 350-shield Archon negates Stalker/Immortal Armored bonus
-                       [(colossus)  (+ 1.0 (* 0.28 pvp-stalker-press-sc))] ; physics: sustained 9t Colossus DPS behind Stalker/Immortal core
-                       [(disruptor) (/ 1.0 (+ 1.0 (* 2.20 pvp-stalker-press-sc)))] ; physics: Blink Stalkers blink out of Nova & snipe fragile Disruptors
-                       [(high-templar)
-                        ;; W63-P0-2 (#5189677): Smooth continuous HT suppression vs >= 40% mass Blink Stalkers
-                        ;; past a small HT/army baseline so gas flows into Stalkers/Immortals/Archons/Colossi.
-                        (if (>= enemy-stalker-share-sc 0.40) ; physics: >= 40% mass Blink Stalkers focus-fires fragile 80-EHP HTs
-                            (let* ([ally-ht-sup-sc (* 2.0 (exact->inexact (count-equivalent-units units 'high-templar)))] ; sc2-constant: 2.0 supply per High Templar
-                                   [ht-base-sup (clamp-fl (* 0.05 tot-ally-sup) 2.0 4.0)] ; physics: <= 5% combat supply (1..2 HT) fragile caster baseline
-                                   [ht-excess (max 0.0 (- (/ ally-ht-sup-sc ht-base-sup) 0.5))]) ; physics: smooth continuous HT/army excess ratio
-                              (clamp-fl (/ 1.0 (+ 1.0 (* (+ 1.50 pvp-stalker-press-sc) ht-excess 2.0))) 0.25 1.0)) ; physics: continuous suppression past baseline HTs
-                            1.0)]
-                       [else        1.0])
+                     (let ([stk-late-cap
+                            (if (>= eff-army-sup-sc 75.0)
+                                (exp (- (* 5.0 (max 0.0 (- cur-share-pre 0.13))))) ; physics: cap late PvP Stalker share smoothly so Archon+Zealot+Immortal scale
+                                1.0)])
+                       (case u
+                         [(stalker)   (+ 1.0 (* stk-late-cap (+ (* 0.65 pvp-stalker-press-sc) (if (memq 'blink r-upgs) 0.28 0.15))))] ; physics: Blink Stalkers contest midgame mobility without late Stalker bloat
+                         [(immortal)  (+ 1.0 (* 0.55 pvp-stalker-press-sc))] ; physics: 50 Armored dmg + Barrier dominates Stalker/Immortal trades
+                         [(archon)    (+ 1.0 (* 0.45 pvp-stalker-press-sc))] ; physics: non-Armored 350-shield Archon negates Stalker/Immortal Armored bonus
+                         [(colossus)  (+ 1.0 (* 0.28 pvp-stalker-press-sc))] ; physics: sustained 9t Colossus DPS behind Stalker/Immortal core
+                         [(disruptor) (/ 1.0 (+ 1.0 (* 2.20 pvp-stalker-press-sc)))] ; physics: Blink Stalkers blink out of Nova & snipe fragile Disruptors
+                         [(high-templar)
+                          ;; W63-P0-2 (#5189677): Smooth continuous HT suppression vs >= 40% mass Blink Stalkers
+                          ;; past a small HT/army baseline so gas flows into Stalkers/Immortals/Archons/Colossi.
+                          (if (>= enemy-stalker-share-sc 0.40) ; physics: >= 40% mass Blink Stalkers focus-fires fragile 80-EHP HTs
+                              (let* ([ally-ht-sup-sc (* 2.0 (exact->inexact (count-equivalent-units units 'high-templar)))] ; sc2-constant: 2.0 supply per High Templar
+                                     [ht-base-sup (clamp-fl (* 0.05 tot-ally-sup) 2.0 4.0)] ; physics: <= 5% combat supply (1..2 HT) fragile caster baseline
+                                     [ht-excess (max 0.0 (- (/ ally-ht-sup-sc ht-base-sup) 0.5))]) ; physics: smooth continuous HT/army excess ratio
+                                (clamp-fl (/ 1.0 (+ 1.0 (* (+ 1.50 pvp-stalker-press-sc) ht-excess 2.0))) 0.25 1.0)) ; physics: continuous suppression past baseline HTs
+                              1.0)]
+                         [else        1.0]))
                      1.0)])
            (* base-splash ht-defer-mult pvp-stalker-core-mult)))
        ;; W50-P1-4 (#5185646): Smooth Medivac Bio-Support Saturation (ZERO arbitrary integer caps!)
@@ -3002,6 +3133,11 @@
                  [(brood-lord) (if zvt-heavy-tank-late-sc?
                                    (+ 1.35 (* 1.45 tank-splash-load)) ; physics: W55-P0-1C >= 6 Tanks past 9:00 demands 6-8 Brood Lord siegebreaker core
                                    (+ 1.0 (* 1.15 tank-splash-load)))] ; physics: 10t Broodling volleys trigger Tank friendly-fire splash
+                 [(ultralisk)  (if (and bio-tank-marine-screen-sc?
+                                        (< e-tank-cnt-sc 10.0) ; physics: Bio-Tank (< 10 Tanks) crushed by 500-HP Chitinous Ultralisks forcing Tank splash onto Marines
+                                        (> (count-equivalent-structures eff-bldgs-sc 'hive) 0))
+                                   1.20
+                                   1.0)]
                  [else         1.0]))
              1.0))
        ;; W53-P0-3 (#5186378/#5186382): Continuous ZvP/ZvZ Baneling Ground-Supply Saturation Decay
@@ -3263,14 +3399,18 @@
              (let* ([thor-sup-sc (* 6.0 (+ (ht-fl enemy-dist 'thor 0.0) (ht-fl enemy-dist 'thor-ap 0.0)))] ; sc2-constant: 6.0 supply per Thor
                     [mech-sup-sc (max enemy-terran-cvw-mech-sup-sc thor-sup-sc)]
                     [mech-load (clamp-fl (/ (- mech-sup-sc 6.0) 20.0) 0.25 1.80)] ; physics: continuous Mech AA threat intensity
-                    [bc-present? (>= e-bc-confirmed-sc 2.0)])
+                    [bc-present? (>= e-bc-confirmed-sc 2.0)]
+                    [cvw-stk-cap (if (and (>= eff-army-sup-sc 80.0) (not bc-present?))
+                                     (exp (- (* 4.5 (max 0.0 (- cur-share-pre 0.16))))) ; physics: cap late anti-Mech Stalker share smoothly above 16%
+                                     1.0)]
+                    [cvw-tmp-cap (exp (- (* 4.0 (max 0.0 (- cur-share-pre (clamp-fl (max 0.20 (* 1.35 cap-air-val-share)) 0.20 0.32))))))]) ; physics: proportional Tempest ceiling
                (case u
                  [(void-ray)     0.0] ; physics: W57-P1-4 + W59-P0-2D zero Void Rays vs Thor/Viking/CVW Mech even alongside BCs (#5185275/#5185284)
-                 [(tempest)      (if bc-present? (+ 1.0 (* 0.55 mech-load)) 1.0)] ; physics: 14t Tempests route anti-BC Stargate output safely over Thors/Vikings/Mines
+                 [(tempest)      (if bc-present? (* (+ 1.0 (* 0.55 mech-load)) cvw-tmp-cap) 1.0)] ; physics: 14t Tempests route anti-BC Stargate output safely with share ceiling
                  [(immortal)     (if bc-present? 1.0 (+ 1.0 (* 0.65 mech-load)))] ; physics: 50 Armored dmg + 100-HP Barrier crushes Cyclones & Mech ground
-                 [(stalker)      (+ 1.0 (* 0.55 mech-load) (if (memq 'blink r-upgs) 0.25 0.12))] ; physics: Blink cancels Lock-On, outranges Mines & kills Vikings
+                 [(stalker)      (+ 1.0 (* cvw-stk-cap (+ (* 0.55 mech-load) (if (memq 'blink r-upgs) 0.25 0.12))))] ; physics: Blink cancels Lock-On without late Stalker bloat
                  [(disruptor)    (if bc-present? 1.0 (+ 1.0 (* 0.60 mech-load)))] ; physics: 13.5t Purification Nova deletes Cyclones + burrowed Widow Mines safely
-                 [(archon)       (+ 1.0 (* 0.35 mech-load))] ; physics: non-Armored 350-shield splash tanks Widow Mine bursts & Thor/Viking AA
+                 [(archon)       (+ 1.0 (* 0.45 mech-load))] ; physics: non-Armored 350-shield splash tanks Widow Mine bursts & Thor/Viking AA
                  [(high-templar) (if bc-present? (+ 1.0 (* 0.30 mech-load)) 1.0)] ; physics: Feedback + Storm supports Tempest+Stalker vs BC+Mech
                  [(colossus)     (if (or bc-present? (>= enemy-terran-vik-cnt-sc 10.0)) ; physics: >= 10 Vikings or BCs air-snipe tall Colossi
                                      1.0
@@ -3279,7 +3419,8 @@
              1.0))
        ;; W58-P0-3C(iii) (#5185752): PvP Zero-Void-Ray Discipline vs >= 4 Tempests OR >= 12 Stalkers.
        ;; 14t anti-Massive Tempests and Blink Stalker focus-fire vaporize 250M/150G Armored Void Rays;
-       ;; suppress Void Rays to 0.0 and favor Tempest + Blink Stalker + Archon + Immortal instead!
+       ;; suppress Void Rays to 0.0 and favor Tempest (ONLY vs enemy Tempests/cap-air, capped by share) +
+       ;; Blink Stalker (capped at high supply) + Archon + Immortal instead!
        (define pvp-zero-void-ray-active-sc?
          (and (eq? race 'Protoss)
               (eq? enemy-race-sc 'Protoss)
@@ -3287,14 +3428,22 @@
                   (>= (ht-fl enemy-dist 'stalker 0.0) 12.0)))) ; physics: >= 12 Stalkers focus-fire Armored Void Rays
        (define pvp-zero-void-ray-mult
          (if pvp-zero-void-ray-active-sc?
-             (let ([pvp-vr-load (clamp-fl (max (/ (ht-fl enemy-dist 'tempest 0.0) 6.0)
-                                               (/ (ht-fl enemy-dist 'stalker 0.0) 18.0))
-                                          0.35 1.80)]) ; physics: continuous Tempest/Stalker anti-VoidRay intensity
+             (let* ([enemy-tempest-air? (>= (ht-fl enemy-dist 'tempest 0.0) 4.0)] ; physics: only boost Tempests vs actual enemy Tempest fleets, never vs ground Stalkers
+                    [pvp-vr-load (clamp-fl (max (/ (ht-fl enemy-dist 'tempest 0.0) 6.0)
+                                                (/ (ht-fl enemy-dist 'stalker 0.0) 18.0))
+                                           0.35 1.80)] ; physics: continuous Tempest/Stalker anti-VoidRay intensity
+                    [pvp-tmp-tgt-sh (clamp-fl (max 0.16 (* 1.20 cap-air-val-share)) 0.16 0.28)] ; pro-data: proportional PvP Tempest ceiling (never 49%!)
+                    [pvp-tmp-sat (exp (- (* 4.5 (max 0.0 (- cur-share-pre pvp-tmp-tgt-sh)))))] ; physics: smooth Tempest saturation ceiling
+                    [pvp-stk-cap (if (and (>= eff-army-sup-sc 75.0) (not enemy-tempest-air?))
+                                     (exp (- (* 5.0 (max 0.0 (- cur-share-pre 0.13))))) ; physics: cap late PvP Stalker share smoothly above 13%
+                                     1.0)])
                (case u
                  [(void-ray) 0.0] ; physics: W58-P0-3C zero Void Rays in PvP vs >= 4 Tempests or >= 12 Stalkers (#5185752)
-                 [(tempest)  (+ 1.0 (* 0.70 pvp-vr-load))] ; physics: 14t Tempests contest enemy Tempests safely
-                 [(stalker)  (+ 1.0 (* 0.55 pvp-vr-load) (if (memq 'blink r-upgs) 0.25 0.12))] ; physics: Blink Stalkers snipe Tempests & contest Stalkers
-                 [(archon)   (+ 1.0 (* 0.45 pvp-vr-load))] ; physics: non-Armored 350-shield Archons absorb Stalker/Tempest fire
+                 [(tempest)  (if enemy-tempest-air?
+                                 (* (+ 1.0 (* 0.70 pvp-vr-load)) pvp-tmp-sat) ; physics: 14t Tempests contest enemy Tempests with share ceiling
+                                 (min 1.0 pvp-tmp-sat))] ; physics: never inflate PvP Tempests against pure ground Stalker armies
+                 [(stalker)  (+ 1.0 (* pvp-stk-cap (+ (* 0.55 pvp-vr-load) (if (memq 'blink r-upgs) 0.25 0.12))))] ; physics: Blink Stalkers contest midgame without late Stalker bloat
+                 [(archon)   (+ 1.0 (* 0.55 pvp-vr-load))] ; physics: non-Armored 350-shield Archons absorb Stalker/Tempest fire
                  [(immortal) (+ 1.0 (* 0.45 pvp-vr-load))] ; physics: 50 Armored dmg + Barrier dominates enemy Stalkers
                  [else       1.0]))
              1.0))
@@ -3351,6 +3500,118 @@
                     [else       1.0])]
                  [else 1.0]))
              1.0))
+       ;; W64-P0-1: M/G Stoichiometry Complement Pairing + Geometric Firing-Arc / Footprint Crowding
+       ;; 1) Stoichiometry pairing: when mineral surplus outruns Vespene, 0-gas mineral sinks pair
+       ;;    with gas-core anchors while gas-dense T3 cores (Archon/Carrier/Ultralisk/BroodLord/Liberator/Ghost)
+       ;;    absorb Vespene smoothly as army supply scales past 58 -> 120+.
+       (define gas-absorb-gate-sc
+         (clamp-fl (max (/ (- avail-g 250.0) 750.0) ; physics: > 250G bank progressively unlocks Vespene absorbers
+                        (* 0.70 min-surplus-load-sc (clamp-fl (/ avail-g 350.0) 0.0 1.0))) ; physics: M/G surplus with active gas pairs T3 absorbers
+                   0.0 1.0))
+       (define stoich-pair-mult
+         (cond
+           [(and zero-gas-sink-u?
+                 (> min-surplus-load-sc 0.0)
+                 (> army-t3-ramp-sc 0.0) ; physics: pair 0-gas sinks against gas-dense cores as army supply ramps past 58 (lam-m already acts below 58)
+                 (or (eq? u 'marine) (< (/ air-val (max 1.0 tot-e-val)) 0.55)))
+            (let ([sink-k (if (memq u '(zealot marine)) 0.78 0.42)]) ; pro-data: 0-gas Chargelot/Marine/Zergling mineral-sink pairing
+              (+ 1.0 (* sink-k army-t3-ramp-sc min-surplus-load-sc (+ 0.40 (* 0.60 ally-gas-core-share-sc)) sink-headroom-sc)))]
+           [(and (eq? u 'archon)
+                 (< e-tank-cnt-sc 8.0) ; physics: < 8 Siege Tanks keeps 3t Archon frontline viable
+                 (> army-t3-ramp-sc 0.0) ; physics: smooth army-size Archon ramp past 58 army supply (preserves <55 midgame Immortal focus)
+                 (or (> (count-equivalent-structures rdy 'templar-archive) 0)
+                     (> army-t3-ramp-sc 0.35)))
+            (let ([arch-sat (exp (- (* 4.0 (max 0.0 (- cur-share-pre 0.22)))))]) ; pro-data: smooth saturation past ~22% Archon share
+              (* (+ 1.0 (* 0.90 army-t3-ramp-sc (+ 0.45 (* 0.55 gas-absorb-gate-sc))))
+                 arch-sat))] ; physics: 100M/300G (75G/sup) highest gas-density non-Armored frontline shield-tank
+           [(and (eq? u 'carrier)
+                 (< e-tempest-cnt-sc 4.0) ; physics: < 4 anti-Massive Tempests
+                 (< enemy-terran-vik-cnt-sc 10.0) ; physics: < 10 Armored-bonus Vikings
+                 (> army-t3-ramp-sc 0.0)
+                 (> (+ (count-equivalent-structures eff-bldgs-sc 'fleet-beacon)
+                       (count-equivalent-structures eff-bldgs-sc 'stargate))
+                    0))
+            (+ 1.0 (* 0.42 army-t3-ramp-sc (+ 0.35 (* 0.65 gas-absorb-gate-sc))))] ; physics: stackable 6-supply 250G air core
+           [(and (eq? u 'ultralisk)
+                 (< (/ air-val (max 1.0 tot-e-val)) 0.50) ; physics: ground/mixed engagement
+                 (or (> (count-equivalent-structures rdy 'ultralisk-cavern) 0)
+                     (and (> army-t3-ramp-sc 0.0) (> (count-equivalent-structures eff-bldgs-sc 'hive) 0))))
+            (let ([ultra-sat (exp (- (* 3.5 (max 0.0 (- cur-share-pre 0.26)))))]) ; pro-data: smooth saturation past ~26% Ultralisk share
+              (* (+ 1.0
+                    (* 0.38 army-t3-ramp-sc (+ 0.45 (* 0.55 gas-absorb-gate-sc)))
+                    (if (> (count-equivalent-structures rdy 'ultralisk-cavern) 0) 0.18 0.0)) ; physics: ready Cavern unlocks 6-supply 500-HP Chitinous frontline
+                 ultra-sat))]
+           [(and (eq? u 'brood-lord)
+                 (< (/ air-val (max 1.0 tot-e-val)) 0.55)
+                 (> army-t3-ramp-sc 0.0)
+                 (> (count-equivalent-structures eff-bldgs-sc 'hive) 0))
+            (+ 1.0 (* 0.45 army-t3-ramp-sc (+ 0.40 (* 0.60 gas-absorb-gate-sc))))] ; physics: 62.5G/sup air-siege T3 core
+           [(and (eq? u 'liberator)
+                 (< e-tempest-cnt-sc 4.0)
+                 (< (/ air-val (max 1.0 tot-e-val)) 0.55)
+                 (> army-t3-ramp-sc 0.0))
+            (let ([lib-sat (exp (- (* 5.5 (max 0.0 (- cur-share-pre 0.12)))))]) ; pro-data: smooth saturation past ~12% Liberator share (Pro 9-14%)
+              (* (+ 1.0 (* 0.68 army-t3-ramp-sc (+ 0.35 (* 0.65 gas-absorb-gate-sc))))
+                 lib-sat))] ; physics: stackable 41.7G/sup air Defender-Mode zone breaker
+           [(and (eq? u 'battlecruiser)
+                 (< avail-g 600.0) ; physics: < 600G (< 2x 300G BC gas cost) vs 0-fort non-air ground avoids 64s StarportTechLab lockup
+                 (< e-static-fort-cnt-sc 6.0)
+                 (<= cap-air-val 1e-6))
+            0.78] ; physics: 64s build-time capital ship yields to Liberator/Thor/Bio below 600G anti-turtle threshold
+           [(and (eq? u 'ghost)
+                 (> army-t3-ramp-sc 0.0)
+                 (or tvp-emp-trig-sc? (>= ghost-hv-sup-sc 6.0)))
+            (+ 1.0 (* 0.35 army-t3-ramp-sc (+ 0.40 (* 0.60 gas-absorb-gate-sc))))] ; physics: 62.5G/sup EMP/Snipe late-game gas absorber
+           [else 1.0]))
+       ;; 2) Geometric Firing-Arc / Footprint Crowding Attenuation:
+       ;;    Derived from collision radius r, ground range R, flying/splash status, and live ground supply (> 58):
+       ;;    wide-footprint non-splash mid-range ground units (Stalker 0.625r, Roach 0.50r/4t, Ravager 0.75r,
+       ;;    excess Immortal 0.75r, excess non-TvT SiegeTank 0.875r, excess Hellbat) decay smoothly as concaves saturate,
+       ;;    while flying units, melee sinks, Marines/Marauders, and AoE/T3 anchors preserve full marginal value.
+       (define u-rad-cr (unit-stat-fl canon-u 'radius 0.625))
+       (define u-gnd-rng-cr (max 1.0 (unit-stat-fl canon-u 'ground-range 1.0)))
+       (define fp-index-cr (/ (* u-rad-cr u-rad-cr) (max 3.5 u-gnd-rng-cr))) ; physics: 2D footprint-area-to-firing-depth crowding index
+       (define excess-fp-cr (max 0.0 (- fp-index-cr 0.045))) ; physics: Marine 0.028 -> 0, Stalker 0.065, Roach 0.063, Ravager/Immortal 0.094
+       (define short-rng-cr (if (< u-gnd-rng-cr 5.5) 1.55 1.0)) ; physics: < 5.5t ground range suffers rear-row firing occlusion
+       (define zvz-mirror-cr? (and (eq? race 'Zerg) (eq? enemy-race-sc 'Zerg)))
+       (define geom-crowding-mult
+         (if (or (<= gnd-crowd-load-sc 0.0) u-fly?)
+             1.0 ; physics: flying units stack freely; < 58 ground supply has open concave arcs
+             (case u
+               [(stalker)
+                (if (or (>= (/ air-val (max 1.0 tot-e-val)) 0.38) ; physics: preserve AA Stalkers against air-heavy armies
+                        (>= e-bc-confirmed-sc 1.0)
+                        pvz-anti-muta-emerg-sc?
+                        (>= e-tempest-cnt-sc 3.0))
+                    1.0
+                    (/ 1.0 (+ 1.0 (* gnd-crowd-load-sc
+                                     (+ (* 18.0 excess-fp-cr) 0.35 (* 4.5 (max 0.0 (- cur-share-pre 0.09))))))))] ; physics: 0.625r non-splash Stalker concave saturation
+               [(adept)
+                (/ 1.0 (+ 1.0 (* gnd-crowd-load-sc (+ 0.55 (* 4.0 (max 0.0 (- cur-share-pre 0.06)))))))] ; physics: 4t single-target Adept scales poorly at 85..125+ supply
+               [(roach)
+                (let ([ck (if zvz-mirror-cr? 0.25 1.35)]) ; pro-data: ZvZ mirror retains Roach core; ZvT/ZvP phases out 4t Roaches at 115+
+                  (/ 1.0 (+ 1.0 (* ck gnd-crowd-load-sc
+                                   (+ (* 16.0 excess-fp-cr short-rng-cr) 0.25 (* 4.0 (max 0.0 (- cur-share-pre 0.08))))))))]
+               [(ravager)
+                (let ([ck (if zvz-mirror-cr? 0.30 1.45)]) ; pro-data: ZvT/ZvP phases out 0.75r Ravagers (0.8% Pro vs 12.7% Mothman) into Hive T3
+                  (/ 1.0 (+ 1.0 (* ck gnd-crowd-load-sc
+                                   (+ (* 16.0 excess-fp-cr) 0.30 (* 4.5 (max 0.0 (- cur-share-pre 0.06))))))))]
+               [(immortal)
+                (/ 1.0 (+ 1.0 (* gnd-crowd-load-sc
+                                 (+ (* 10.0 excess-fp-cr) (* 5.0 (max 0.0 (- cur-share-pre 0.10)))))))] ; physics: 0.75r single-target Immortal tapers smoothly above 10% share
+               [(siege-tank)
+                (if (and (not (eq? enemy-race-sc 'Terran)) ; physics: TvT preserves Tank range wars
+                         (< e-static-fort-cnt-sc 6.0) ; physics: anti-turtle preserves Tank siege vs static forts
+                         (< e-tank-cnt-sc 4.0))
+                    (/ 1.0 (+ 1.0 (* gnd-crowd-load-sc
+                                     (+ 0.65 (* 5.5 (max 0.0 (- cur-share-pre 0.07))))))) ; physics: 0.875r immobile Tank concave saturation in late TvP/TvZ
+                    1.0)]
+               [(hellbat hellion)
+                (/ 1.0 (+ 1.0 (* gnd-crowd-load-sc
+                                 (if (>= light-gnd-share-sc 0.55) 0.35 1.65))))] ; physics: 2t flame cone crowds out at large army supply unless pure Light flood
+               [(disruptor)
+                (/ 1.0 (+ 1.0 (* gnd-crowd-load-sc (* 6.0 (max 0.0 (- cur-share-pre 0.07))))))] ; physics: saturate fragile Disruptors past ~7% share at high supply
+               [else 1.0])))
        (define lanchester-eff
          (/ (* w-fund (expt (max 0.0 (* (max 0.0 d-out) ehp-eff)) lanch-exp)) c-eff))
        (values u (* lanchester-eff caster-damp role-mult bio-infra-mult fort-wall-mult
@@ -3367,7 +3628,8 @@
                     terran-tvp-anti-bc-mult
                     pvt-bio-core-mult pvt-cvw-mech-mult pvp-zero-void-ray-mult
                     terran-early-cannon-rush-mult
-                    early-mass-reaper-mult zvp-corruptor-floor-mult)))]))
+                    early-mass-reaper-mult zvp-corruptor-floor-mult
+                    stoich-pair-mult geom-crowding-mult)))]))
 
 (define (default-race-prior race)
   (case race
@@ -3919,8 +4181,29 @@
                        l20)]
               [l22 (if (and pmuta-stk-p (not (assq 'stalker l21)))
                        (append l21 (list pmuta-stk-p)) ; physics: W61-P0-2E pin Stalker AA against >= 3 Mutalisks / Spire
-                       l21)])
-         l22))
+                       l21)]
+              [ultra-rdy-p
+               (and (eq? race 'Zerg)
+                    (< air-share 0.50) ; physics: ground/mixed engagement utilizes Ultralisks
+                    (< e-tank-cnt-cm 12.0) ; physics: < 12 pure Tank wall keeps Ultralisk frontline viable
+                    (hash? ready-bldgs)
+                    (> (count-equivalent-structures ready-bldgs 'ultralisk-cavern) 0)
+                    (let ([up (assq 'ultralisk combat-pos-pairs)])
+                      (and up (>= (cdr up) (* 0.25 (cdar combat-pos-pairs))) up)))] ; physics: pin ready-Cavern Ultralisk against Top-K eviction
+              [l23 (if (and ultra-rdy-p (not (assq 'ultralisk l22)))
+                       (append l22 (list ultra-rdy-p))
+                       l22)]
+              [archon-rdy-p
+               (and (eq? race 'Protoss)
+                    (< e-tank-cnt-cm 8.0) ; physics: < 8 Siege Tanks keeps 3t Archon frontline viable
+                    (hash? ready-bldgs)
+                    (> (count-equivalent-structures ready-bldgs 'templar-archive) 0)
+                    (let ([ap (assq 'archon combat-pos-pairs)])
+                      (and ap (>= (cdr ap) (* 0.28 (cdar combat-pos-pairs))) ap)))] ; physics: pin ready-Archive Archon gas-dense frontline against Top-K eviction
+              [l24 (if (and archon-rdy-p (not (assq 'archon l23)))
+                       (append l23 (list archon-rdy-p))
+                       l23)])
+         l24))
      (define max-sc (cdar top-k))
      (define ghost-hv-sup-cm (enemy-ghost-high-value-threat-sup enemy-dist))
      (define v-protoss-emp-cm
@@ -5864,6 +6147,13 @@
              (and (>= workers 50) ; pro-data: >= 50w Hive economy funds Brood Lord morphs even under 52w timing clamp
                   (or (and zerg-fort-cap-air-endgame-pre?
                            (>= (count-equivalent-units units 'corruptor) 6)) ; physics: >= 6 Corruptors ready to escort Brood Lords vs Cannon+Tempest
+                      (and (eq? enemy-race 'Protoss)
+                           (>= r-bases 4) ; pro-data: 4+ base ZvP Hive transitions to Corruptor+BroodLord (Pro 23.5% BL at 115+ supply)
+                           (< air-share 0.55) ; physics: < 55% Protoss air keeps ground deathball vulnerable to 10t Broodlings
+                           (>= enemy-tot-val 800.0) ; physics: >= 800 confirmed Protoss army value
+                           (or (> (count-equivalent-structures tot 'spire) 0)
+                               (> (count-equivalent-structures tot 'greater-spire) 0)
+                               (>= ally-sup 85.0))) ; pro-data: >= 85 army supply Hive ZvP unlocks Brood Lord core
                       (and (or (>= r-bases 4) entrenched-siege-turtle-pre?) ; pro-data: >= 4 bases or entrenched siege turtle triggers Greater Spire
                            (< air-share 0.25) ; physics: < 25% enemy air share marks entrenched ground army
                            (or entrenched-fort-siege-line?
@@ -5940,7 +6230,7 @@
                               (ht-fl comp-mix0 'marauder 0.0)
                               (ht-fl comp-mix0 'ghost 0.0))
                            (/ (exact->inexact live-bio-sup-cm) (max 16.0 ally-sup)))]
-              [min-med-sh (min 0.16 (max 0.08 (* 0.20 bio-sh)))] ; pro-data: W55-P1-4 8..16% Medivac share (~0.20x Bio supply -> 6-8 Medivacs for 60-80 Bio)
+              [min-med-sh (min 0.16 (max 0.10 (* 0.22 bio-sh)))] ; pro-data: W64-P0-1 10..16% Medivac share (~0.22x Bio supply, matching Pro 12.4% at 115+)
               [cur-med-sh (ht-fl comp-mix0 'medivac 0.0)])
          (let* ([med-norm
                  (if (>= cur-med-sh min-med-sh)
@@ -6664,13 +6954,13 @@
     (+ (count-equivalent-units units 'marine)
        (* 2 (count-equivalent-units units 'marauder))
        (* 2 (count-equivalent-units units 'ghost))))
-  ;; W50-P1-4 + W52-P0-1 (#5185646/#5186383): Continuous Bio-support Medivac supply parity (ZERO arbitrary integer caps!)
-  ;; ~1 Medivac (2 supply) per 10 Bio supply (`0.20 * ally_bio_sup` -> 4-6 Medivacs for 40-60 Bio), saturating cleanly past ratio.
+  ;; W50-P1-4 + W52-P0-1 + W64-P0-1 (#5185646/#5186383/#5188635): Continuous Bio-support Medivac supply parity (ZERO arbitrary integer caps!)
+  ;; ~1.1 Medivac (2.2 supply) per 10 Bio supply (`0.22 * ally_bio_sup` -> ~11-13% of Bio-core army = 6-8 Medivacs for 55-75 Bio), saturating cleanly past ratio.
   (define medivac-target-sup-main
     (if (< live-bio-sup-med-cc 4) ; physics: < 4 Bio supply needs no Medivac healing fleet
         0.0
         (max (if (and (memq 'stimpack r-upgs) (>= live-bio-sup-med-cc 10)) 4.0 2.0) ; physics: 1-2 Medivacs anchor initial Stim Bio
-             (* 0.20 (exact->inexact live-bio-sup-med-cc))))) ; physics: ~1 Medivac (2 sup) per 10 Bio supply
+             (* 0.22 (exact->inexact live-bio-sup-med-cc))))) ; physics: ~0.22x Bio supply (matches Pro 12% Medivac share at 55..125+ army supply)
   (define ally-medivac-sup-main
     (* 2.0 (exact->inexact (count-equivalent-units units 'medivac)))) ; sc2-constant: 2.0 supply per Medivac
   ;; W49-OPEN-4: Continuous threat-proportional Terran Ghost supply target (#5185023)
@@ -6770,7 +7060,27 @@
       ;; carries a Reactor (`tot_fac <= tot_rx + tot_tl` with `tot_tl == 0`), `'*-bare` has 0
       ;; slots forever until a 2nd parent facility is built! Promote the parent facility (`<= 3`).
       (define defer-ftl-reaper-cc?
-        (or (and early-tvp-3gate-chargelot-main?
+        (or (protoss-early-tech-throttled?
+             race frame ally-sup eff-tot raw-act-sym
+             #:confirmed-cloak-threat? (>= cloak-risk CC-DETECTOR-URGENT-THRESH)
+             #:confirmed-air-threat? (or sig-air-threat? (>= air-share 0.20))
+             #:avail-min (max (macro-step-input-minerals input) (resource-ledger-avail-min ledger))) ; pro-data: W64-P0-3 throttle 3rd+ non-GW tech <6:30 while army <24 sup at source
+            (zerg-pre3rd-tech-throttled?
+             race t-bases posture eff-tot raw-act-sym
+             #:urgent-lair? (and (eq? raw-act-sym 'lair)
+                                 (or (>= cloak-risk CC-DETECTOR-URGENT-THRESH)
+                                     sig-air-threat?))) ; pro-data: W64-P0-3 cap pre-3rd Zerg extra tech <=3 at source
+            (and (eq? race 'Terran)
+                 (eq? raw-act-sym 'starport-techlab)
+                 (= (count-equivalent-structures rdy 'starport) 1)
+                 (= (count-equivalent-units units 'viking-fighter) 0)
+                 (>= (+ (ht-fl enemy-dist 'tempest 0.0)
+                        (ht-fl enemy-dist 'carrier 0.0)
+                        (ht-fl enemy-dist 'battlecruiser 0.0)
+                        (ht-fl enemy-dist 'brood-lord 0.0)
+                        (ht-fl enemy-dist 'mothership 0.0))
+                     3.0)) ; physics: train Viking #1 on lone bare Starport before locking it in 36s TechLab vs >=3 capital ships
+            (and early-tvp-3gate-chargelot-main?
                  (eq? raw-act-sym 'engineering-bay)) ; physics: W62-P0-2D suppress EngineeringBay during < 5:00 3-Gate Chargelot rush (#5189896)
             (and (eq? raw-act-sym 'factory-techlab)
                  (<= frame 9408) ; pro-data: <= 7:00 anti-Reaper Hellion stabilization window
@@ -8254,9 +8564,9 @@
                  (exact->inexact (max 25 (sc2-combat-unit-resource-value au)))))))
     (define ally-econ-val-sd
       (+ (* 50.0 (exact->inexact workers)) ; sc2-constant: 50M per Probe
-         (* 400.0 active-frontier-bases))) ; sc2-constant: 400M per active frontier Nexus
+         (* 400.0 (exact->inexact (max 1 r-bases))))) ; sc2-constant: 400M per active Nexus
     (define max-sd-min
-      (* 0.13 (max 2500.0 (+ ally-army-val-sd ally-econ-val-sd)))) ; physics: <= 13% static-defense share of army+frontier-econ value
+      (* 0.14 (max 2500.0 (+ ally-army-val-sd ally-econ-val-sd)))) ; physics: <= 14% static-defense share of army+econ value
     (define cur-sd-min
       (+ (* 100.0 (exact->inexact have-pb)) ; sc2-constant: 100M per Shield Battery
          (* 150.0 (exact->inexact have-pc)))) ; sc2-constant: 150M per Photon Cannon
@@ -8273,7 +8583,7 @@
     (define cann-frontier-rate
       (if (< prod-ratio 0.75)
           (* 1.45 prod-ratio)
-          (if (or threatened-p? (>= cloak-risk CC-DETECTOR-URGENT-THRESH)) 2.30 2.00))) ; physics: sub-linear frontier Cannon saturation (~1..5 across 1..8+ Nexuses)
+          (if (or threatened-p? (>= cloak-risk CC-DETECTOR-URGENT-THRESH)) 2.65 2.00))) ; physics: sub-linear frontier Cannon saturation (~1..5 across 1..8+ Nexuses)
     (define max-pb
       (max 1 (inexact->exact (floor (* active-frontier-bases batt-frontier-rate)))))
     (define max-pc
@@ -11460,6 +11770,11 @@
         (and reserve-hive-siegebreaker-supply?
              (not reserve-air-hunter-supply?)
              (or (memq u-sym '(viper brood-lord))
+                 (and (eq? u-sym 'ultralisk)
+                      (> (count-equivalent-structures rdy 'ultralisk-cavern) 0)
+                      (>= (ht-fl comp-mix 'ultralisk 0.0) 0.15) ; governor-param: >= 0.15 Ultralisk Hive core share bypasses 190/200 ground-filler cap
+                      (< (+ (ht-fl enemy-dist 'siege-tank 0.0) (ht-fl enemy-dist 'siege-tank-sieged 0.0)) 6.0) ; physics: < 6 Tanks keeps BroodLord/Viper cap vs Tank walls
+                      (< (count-equivalent-units units 'ultralisk) 4)) ; pro-data: first 4 Ultralisks (24 sup) train freely past 185/200 supply
                  (and (eq? u-sym 'corruptor)
                       (< (count-equivalent-units units 'corruptor) 6)))))) ; physics: >= 6 Corruptors respects 190/200 cap so +2-supply BroodLord morph fits
   (define (ground-cap-rem-supply)
@@ -12043,12 +12358,14 @@
          (or (not zerg-ground-outnumbered-low-air?)
              (>= enemy-tank-cnt-main 4.0)) ; physics: never starve < 0.70x ground army vs non-Tank comp for Viper escrow
          (< (count-equivalent-units units 'viper) 4))) ; physics: match energy-caster saturation cap
+  (define hive-ultra-anchor-tgt-cnt
+    (if (>= ally-sup 85.0) 4 2)) ; pro-data: scale ready-Cavern Ultralisk anchor from 2 to 4 (24 sup) at >= 85 army supply
   (define hive-ultra-anchor-ready?
     (and (eq? race 'Zerg)
          (> (count-equivalent-structures rdy 'hive) 0)
          (> (count-equivalent-structures rdy 'ultralisk-cavern) 0)
-         (>= (ht-fl comp-mix 'ultralisk 0.0) 0.08) ; governor-param: >= 0.08 Ultralisk Hive anchor share
-         (< (count-equivalent-units units 'ultralisk) 2))) ; physics: first 2 Ultralisks break T1/T2 ground deadlock
+         (>= (ht-fl comp-mix 'ultralisk 0.0) 0.05) ; governor-param: >= 0.05 Ultralisk Hive anchor share
+         (< (count-equivalent-units units 'ultralisk) hive-ultra-anchor-tgt-cnt))) ; physics: ready Cavern breaks T1/T2 deadlock with 2..4 Ultralisks
   (define hive-viper-anchor-ready?
     (and (eq? race 'Zerg)
          (> (count-equivalent-structures rdy 'hive) 0)
@@ -12271,6 +12588,12 @@
             (min raw-def 1.5)] ; physics: yield starport-techlab ahead of 6.0-supply 1st Battlecruiser
            [first-bc-ready-u?
             (max raw-def (+ 8.0 (* 0.35 s-army-target)))] ; physics: claim open StarportTechLab for 1st Battlecruiser once Fusion Core completes
+           [(and hive-anchor-u?
+                 (eq? u 'ultralisk)
+                 (not gspire-heavy-tank-bl-morph-prio?)
+                 (< have-cnt 2)
+                 (>= w (ht-fl comp-mix 'brood-lord 0.0)))
+            (max raw-def (+ 7.2 (* 0.33 s-army-target)))] ; physics: when Ultralisk outranks BroodLord in non-heavy-Tank Hive, morph first 2 Ultralisks before Corruptor staging
            [first-4-bl-u?
             (max raw-def (+ 7.0 (* 0.32 s-army-target)))] ; physics: stage/morph first 4 Brood Lords ahead of ground attrition filler
            [first-lurker-morph-ready-u?
@@ -12304,8 +12627,10 @@
             (max raw-def (+ 4.5 (* 0.24 s-army-target)))] ; physics: first 2 Colossi / Storm-Archons / Lurkers anchor anti-clump splash
            [(and (eq? u 'siege-tank) (< have-cnt 4) (> w 0.08))
             (max raw-def (+ 4.4 (* 0.23 s-army-target)))] ; physics: first 4 Siege Tanks anchor splash/13t zone ahead of 2nd Medivac / Widow Mine
-           [(and bio-stim-need-medivac? (eq? u 'medivac) (< have-sup (* 0.55 medivac-target-sup-main)))
-            (max raw-def (+ 4.3 (* 0.225 s-army-target)))] ; physics: < 55% Bio Medivac heal floor claims Starport gas ahead of Tank #5+ drain
+           [(and bio-stim-need-medivac? (eq? u 'medivac) (< have-sup (* 0.85 medivac-target-sup-main)))
+            (if (>= (count-equivalent-units units 'siege-tank) 4)
+                (max raw-def (+ 5.5 (* 0.30 s-army-target))) ; physics: once 4 core Tanks exist, < 85% Bio Medivac floor claims Starport ahead of Liberator/Tank #5+
+                (max raw-def (+ 4.35 (* 0.228 s-army-target))))] ; physics: keep core Tanks #1-#4 ahead of Medivac #1-#2 while funding Medivacs ahead of filler
            [idle-gas-tech-queue-u?
             (max raw-def (+ 4.2 (* 0.22 s-army-target)))] ; physics: ready open Robo/TechLab/Stargate claims minerals before Marine/Zealot dump
            [(and bio-stim-need-medivac? (eq? u 'medivac))
@@ -12469,8 +12794,9 @@
                            (vector 'brood-lord 0.25 4.0 bl-def-s))])
           (cons bl-vec (filter (lambda (v) (not (eq? (vector-ref v 0) 'brood-lord))) deficit-ranked-with-med0)))
         deficit-ranked-with-med0))
-  ;; W62-P0-2A (#5188648/#5188744): Once GhostAcademy is ready in TvP and EMP trigger is active,
-  ;; hoist the first 4 EMP Ghosts strictly ahead of Vikings/Marauders when >= 125G & open BarracksTechLab exist!
+  ;; W62-P0-2A + W64-P0-1 (#5188648/#5188744/#5188635): Once GhostAcademy is ready in TvP and EMP trigger is active,
+  ;; hoist the first 4 EMP Ghosts strictly ahead of Vikings/Marauders whenever open BarracksTechLab & active gas exist
+  ;; (removed avail-gas >= 125 race trap while keeping sav=ghost reservation strictly gated on >= 125G!).
   (define tvp-ghost-emp-ready-slot-prio?
     (and (eq? race 'Terran)
          tvp-ghost-emp-triggered?
@@ -12479,7 +12805,8 @@
          (not (memq 'ghost suppressed-units))
          (tech-prereqs-ready? 'ghost rdy units r-upgs)
          (< (count-equivalent-units units 'ghost) 4) ; pro-data: W62-P0-2A first 4 TvP EMP Ghosts take strict T1-core priority ahead of Vikings/Marauders
-         (>= (resource-ledger-avail-gas ledger) 125) ; sc2-constant: >= 125G Ghost gas already banked (zero sav=ghost gas-wait deadlock)
+         (or (>= (resource-ledger-avail-gas ledger) 75) ; physics: >= 75G (60% of 125G) or active gas inflow avoids >= 125G race trap
+             (>= (resource-ledger-g-rate-sec ledger) 3.0)) ; physics: >= 3.0 G/s active Vespene flow funds 125G Ghost rapidly
          (>= (resource-ledger-avail-supply ledger) 2))) ; sc2-constant: 2 supply per Ghost
   (define candidate-vec-list0
     (cond
@@ -13048,6 +13375,36 @@
            (<= enemy-tot-val 1e-6))) ; physics: 0 enemy combat units, only lifted structures remain
     (define raw-node-u (lookup-sc2-tech-node u))
     (define raw-sup-u (if raw-node-u (step-cmd-supply-cost u raw-node-u) 0))
+    (define step6-splash-0g-reserve
+      (if (and raw-node-u
+               (= (sc2-tech-node-gas-cost raw-node-u) 0)
+               (memq u '(zergling zealot marine hellion))
+               (or (>= (resource-ledger-avail-gas ledger) 75)
+                   (>= (resource-ledger-g-rate-sec ledger) 1.2)
+                   (>= (count-equivalent-structures rdy (case race [(Zerg) 'extractor] [(Protoss) 'assimilator] [else 'refinery])) 2))
+               (not (gas-starved-mineral-flush?))
+               (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
+               (> theta-splash 0.0)
+               (let ([lt-s6 (live-total-bldg-counts)])
+                 (for/or ([ts (in-list (case race
+                                         [(Zerg)    '(lair hive hydralisk-den lurker-den spire greater-spire infestation-pit ultralisk-cavern)]
+                                         [(Protoss) '(robotics-facility robotics-bay stargate fleet-beacon twilight-council templar-archive dark-shrine)]
+                                         [else      '(factory starport armory ghost-academy fusion-core)]))])
+                   (> (count-equivalent-structures lt-s6 ts) 0))))
+          (inexact->exact
+           (round (clamp-fl (* theta-splash 0.18 (exact->inexact SC2-MAX-SUPPLY))
+                            0.0
+                            (* 0.14 (exact->inexact SC2-MAX-SUPPLY))))) ; physics: splash-proportional 0G filler supply headroom below 200
+          0))
+    (define (step6-splash-0g-rem-supply)
+      (let ([committed-sup
+             (for/sum ([rq (in-list (ledger-committed-requests ledger))])
+               (ledger-request-supply-cost rq))])
+        (max 0
+             (min (resource-ledger-avail-supply ledger)
+                  (- (- SC2-MAX-SUPPLY step6-splash-0g-reserve)
+                     (+ (inexact->exact (ceiling (macro-step-input-supply-used input)))
+                        committed-sup))))))
     (define bc-filler-capped-u?
       (and reserve-bc-cap-supply?
            raw-node-u
@@ -13062,17 +13419,21 @@
       (if (exempt-from-ground-supply-cap? u)
           (resource-ledger-avail-supply ledger)
           (ground-cap-rem-supply)))
-    (define rem-sup-for-u
+    (define rem-sup-for-u0
       (if bc-filler-capped-u?
           (min base-rem-sup-for-u (bc-filler-cap-rem-supply))
           base-rem-sup-for-u))
+    (define rem-sup-for-u
+      (if (> step6-splash-0g-reserve 0)
+          (min rem-sup-for-u0 (step6-splash-0g-rem-supply))
+          rem-sup-for-u0))
     (define suppress-gnd-for-aa?
-      (or (and (or (> ground-supply-reserve-cnt 0) bc-filler-capped-u?)
+      (or (and (or (> ground-supply-reserve-cnt 0) bc-filler-capped-u? (> step6-splash-0g-reserve 0))
                raw-node-u
-               (or bc-filler-capped-u? (not (exempt-from-ground-supply-cap? u)))
+               (or bc-filler-capped-u? (> step6-splash-0g-reserve 0) (not (exempt-from-ground-supply-cap? u)))
                (> raw-sup-u 0)
                (or (<= rem-sup-for-u 0)
-                   (< rem-sup-for-u raw-sup-u))) ; physics: 190/200, 192/200, or 194/200 capital headroom cap
+                   (< rem-sup-for-u raw-sup-u))) ; physics: 190/200, 192/200, 194/200, or splash headroom cap
           (and pure-lifted-cleanup?
                (not (if suspect-corner-float?
                         (mobile-air-hunter-unit? u)
@@ -13112,6 +13473,13 @@
         (and (eq? slot 'starport-techlab)
              (memq u '(liberator viking-fighter medivac))
              (not (and tl-demand-info bc-demands-starport-tl?)) ; physics: ready FusionCore Battlecruiser owns StarportTechLab
+             (not (and (eq? u 'liberator)
+                       (not (eq? enemy-race 'Protoss))
+                       (> (count-equivalent-structures rdy 'fusion-core) 0)
+                       (memq 'weapon-refit r-upgs) ; physics: researched Yamato + ready FusionCore + high bank reserves StarportTechLab for high-bank BC flush
+                       (>= (resource-ledger-avail-min ledger) 1800) ; physics: >= 1800M high-bank flush regime
+                       (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G high-bank BC flush threshold
+                       (< (count-equivalent-units units 'battlecruiser) 2)))
              (not (and tl-demand-info raven-det-demands-starport-tl?)) ; physics: 0-Raven detection demand owns StarportTechLab
              (or (>= (count-equivalent-units units 'raven) 1) ; physics: >= 1 Raven detector already active
                  (< cloak-risk 0.50)))) ; physics: < 0.50 cloak posterior allows Starport combat units on TechLab
@@ -13121,16 +13489,30 @@
           (and (eq? (ledger-request-id rreq) 'ghost)
                (eq? (ledger-request-tier rreq) 'T1-core)
                (eq? (ledger-request-producer-slot rreq) 'barracks-techlab))))
-      (define hold-lower-cost-rax-tl-for-ghost?
-        (and (eq? slot 'barracks-techlab)
+      (define tvp-ghost-gas-race-yield?
+        (and tvp-ghost-emp-ready-slot-prio?
              (not (eq? u 'ghost))
-             (< (sc2-tech-node-min-cost node) 150) ; physics: lower-cost BarracksTechLab unit (100M Marauder vs 150M Ghost)
-             (or active-t1-ghost-rax-tl-resv?
-                 (and ghost-demands-rax-tl?
-                      (>= (resource-ledger-avail-gas ledger) 125) ; physics: >= 125G Ghost gas ready right now
-                      (< (resource-ledger-avail-min ledger) 150) ; physics: < 150M holds minerals so Marauder cannot Zeno-steal Ghost
-                      (or (< (count-equivalent-units units 'ghost) (if tvp-ghost-emp-triggered? 4 3)) ; pro-data: W60-P0-2B protect first 4 EMP Ghosts (3 default)
-                          (<= (ledger-open-slot-count ledger 'barracks-techlab) 1))))))
+             (> (step-cmd-gas-cost u node) 0) ; physics: 0-gas Marines train freely without delay
+             (>= (resource-ledger-avail-gas ledger) 75) ; physics: 75..124G gas window (~4s from 125G Ghost)
+             (< (resource-ledger-avail-gas ledger) 125) ; sc2-constant: 125G Ghost Vespene cost
+             (>= (resource-ledger-g-rate-sec ledger) 3.0) ; physics: active Vespene flow reaches 125G within ~5-15s (zero sav=ghost lock!)
+             (or (eq? slot 'barracks-techlab) ; physics: keep BarracksTechLab Marauder from stealing Ghost slot & 25G
+                 (and (eq? u 'siege-tank) (>= (count-equivalent-units units 'siege-tank) 4)) ; physics: Tanks #5+ yield 125G to Ghost #1-4
+                 (and (memq u '(viking viking-fighter))
+                      (or terran-aa-parity-met?
+                          (>= (count-equivalent-units units 'viking-fighter) 6))) ; physics: excess Vikings yield 75G to Ghost #1-4
+                 (eq? u 'widow-mine))))
+      (define hold-lower-cost-rax-tl-for-ghost?
+        (or tvp-ghost-gas-race-yield?
+            (and (eq? slot 'barracks-techlab)
+                 (not (eq? u 'ghost))
+                 (< (sc2-tech-node-min-cost node) 150) ; physics: lower-cost BarracksTechLab unit (100M Marauder vs 150M Ghost)
+                 (or active-t1-ghost-rax-tl-resv?
+                     (and ghost-demands-rax-tl?
+                          (>= (resource-ledger-avail-gas ledger) 125) ; physics: >= 125G Ghost gas ready right now
+                          (< (resource-ledger-avail-min ledger) 150) ; physics: < 150M holds minerals so Marauder cannot Zeno-steal Ghost
+                          (or (< (count-equivalent-units units 'ghost) (if tvp-ghost-emp-triggered? 4 3)) ; pro-data: W60-P0-2B protect first 4 EMP Ghosts (3 default)
+                              (<= (ledger-open-slot-count ledger 'barracks-techlab) 1)))))))
       (define filler-on-demanded-techlab?
         (and (not allow-early-hellion-vs-reapers?)
              (not (and early-tvp-3gate-chargelot-main?
@@ -13223,8 +13605,18 @@
                       (or (>= t-bases 3) (>= frame 7392)))) ; pro-data: hold extra Stargate units while Twilight or Splash tech is missing
              (or (< (resource-ledger-avail-min ledger) 400) ; physics: preserve minerals for Twilight/Charge/Splash tech
                  (< (resource-ledger-avail-gas ledger) 250)))) ; physics: preserve gas for Twilight/Charge/Splash tech
+      (define hold-starport-tl-for-yamato-bc?
+        (and (eq? slot 'starport-techlab)
+             (eq? u 'liberator)
+             (not (eq? enemy-race 'Protoss))
+             (> (count-equivalent-structures rdy 'fusion-core) 0)
+             (memq 'weapon-refit r-upgs) ; physics: researched Yamato + ready FusionCore + high bank leaves StarportTechLab for BC flush
+             (>= (resource-ledger-avail-min ledger) 1800) ; physics: >= 1800M high-bank flush regime
+             (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G high-bank BC flush threshold
+             (< (count-equivalent-units units 'battlecruiser) 2)))
       (define raw-open-cnt
         (if (or filler-on-demanded-techlab?
+                hold-starport-tl-for-yamato-bc?
                 hold-lower-cost-rax-tl-for-ghost?
                 hold-hydra-for-corruptor?
                 suppress-anti-marauder-unit?
@@ -13245,9 +13637,10 @@
                        (- (count-equivalent-units units 'hydralisk) 4)))] ; physics: preserve 4 Hydralisks when AA < 6.0 and air >= 25%
           [(and (eq? u 'archon)
                 (eq? slot 'high-templar)
-                (or psi-storm-75-ready? (>= enemy-tank-cnt-main 4.0))) ; physics: preserve Psi Storm High Templars against premature Archon merge
-           (let* ([ht-tgt-cnt (max (if psi-storm-75-ready? 2 0)
-                                   (inexact->exact (floor (/ (* (ht-fl comp-mix 'high-templar 0.0) s-army-target) 2.0))))] ; physics: 2.0 supply per HT
+                (or psi-storm-75-ready? (>= enemy-tank-cnt-main 6.0))) ; physics: preserve up to 4 Psi Storm HTs while merging surplus HTs into Archons
+           (let* ([ht-tgt-cnt (min 4 ; pro-data: cap reserved Storm HTs at 4 (~6-7% of 125 sup) so excess HTs always merge into Archons
+                                   (max (if psi-storm-75-ready? 2 0)
+                                        (inexact->exact (floor (/ (* (ht-fl comp-mix 'high-templar 0.0) s-army-target) 2.0)))))] ; physics: 2.0 supply per HT
                   [live-ht-cnt (count-equivalent-units units 'high-templar)]
                   [ht-preserve (min live-ht-cnt ht-tgt-cnt)])
              (max 0 (- raw-open-cnt ht-preserve)))]
@@ -13855,6 +14248,11 @@
                                        (same-step-u-cnt 'ravager)))))] ; physics: W61-P0-2A cap Ravager parent-Roach wave at <= 2 live Roaches / <= 10 total vs >= 8 Tanks
                  [(and (eq? u 'brood-lord) gspire-corruptor-stage-ready?)
                   (max 0 (min raw-mp-batch0 (- (min (if zvt-heavy-tank-hive-escalation? 8 6) want-cmds) (count-equivalent-units units 'corruptor))))] ; physics: W55-P0-1C stage <= 8 Corruptors vs >= 6 Tanks (<= 6 default) during Greater Spire morph
+                 [(and (eq? u 'brood-lord)
+                       hive-ultra-anchor-ready?
+                       (not gspire-heavy-tank-bl-morph-prio?)
+                       (< (+ (count-equivalent-units units 'ultralisk) (same-step-u-cnt 'ultralisk)) 2))
+                  (max 0 (min 4 raw-mp-batch0 (max 0 (- (ledger-open-slot-count ledger 'larva) 2))))] ; physics: cap single-tick Corruptor parent feed so ready UltraliskCavern keeps Larva/supply
                  [else raw-mp-batch0]))
              (define mp-min (sc2-tech-node-min-cost mp-node))
              (define mp-gas (sc2-tech-node-gas-cost mp-node))
@@ -13970,8 +14368,9 @@
              (when (and (not mp-ok?)
                         (high-gas-escrow-legal? mp mp-slot mp-node #:cmd-cnt res-cnt-mp #:for-bl-morph? gspire-bl-core-prio?) ; physics: W53-P0-3 universal morph-parent escrow gate
                         (not (and (eq? u 'archon)
-                                  (or (>= enemy-tank-cnt-main 4.0) ; physics: never lock HT-pair gas escrow for short-range Archons vs >= 4 Tanks
-                                      (> (ht-fl comp-mix 'high-templar 0.0) 0.04)))) ; physics: high-templar funds itself directly without Archon escrow
+                                  (or (>= enemy-tank-cnt-main 8.0) ; physics: never lock HT-pair gas escrow for short-range Archons vs >= 8 Tank wall
+                                      (and (> (ht-fl comp-mix 'high-templar 0.0) 0.04)
+                                           (slot-has-active-reservation? ledger mp-slot))))) ; physics: skip duplicate escrow only if HT already reserved slot
                         (>= raw-mp-batch res-cnt-mp)
                         (>= rem-sup-mp (* res-cnt-mp mp-sup))
                         handoff-active?
@@ -14370,12 +14769,12 @@
             lv-base))
       (define fb
         (if (and fl-0g? (> splash-filler-supply-reserve 0))
-            (let* ([below-b (min lv-base max-m max-g base-max-s fl-to-tgt)]
-                   [above-lv (max 0 (- lv-open0 (max hive-lv-guard (splash-larva-headroom-for lv-open0))))]
+            (let* ([above-lv (max 0 (- lv-open0 (max hive-lv-guard (splash-larva-headroom-for lv-open0))))]
                    [above-s (if (> f-sup-cost 0)
                                 (quotient (flush-rem-supply-with-reserve flush-u (max hive-sup-guard splash-filler-supply-reserve))
                                           f-sup-cost)
-                                above-lv)])
+                                above-lv)]
+                   [below-b (min lv-base max-m max-g above-s fl-to-tgt)])
               (max below-b (min above-lv max-m max-g above-s)))
             (min lv-base max-m max-g base-max-s)))
       (when (> fb 0)
@@ -14529,16 +14928,25 @@
                           (>= (resource-ledger-avail-gas ledger) CC-HIGH-BANK-CAPITAL-GAS-MIN)))) ; physics: >= 400G unlocks >100G siege-breaker/capital flush
         (define bslot (resolve-producer-slot-for-node ledger bu))
         (define b-open0
-          (if (and (hash-ref techlab-demanded-slots bslot #f)
-                   (not (memq bslot (sc2-tech-node-prereqs bn))))
+          (if (or (and (hash-ref techlab-demanded-slots bslot #f)
+                       (not (memq bslot (sc2-tech-node-prereqs bn))))
+                  (and (eq? bslot 'starport-techlab)
+                       (eq? bu 'liberator)
+                       (not (eq? enemy-race 'Protoss))
+                       (> (count-equivalent-structures rdy 'fusion-core) 0)
+                       (memq 'weapon-refit r-upgs) ; physics: researched Yamato + ready FusionCore reserves StarportTechLab for high-bank BC flush
+                       (>= (resource-ledger-avail-min ledger) 1800) ; physics: >= 1800M high-bank flush regime
+                       (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G high-bank BC flush threshold
+                       (< (count-equivalent-units units 'battlecruiser) 2)))
               0
               (ledger-open-slot-count ledger bslot)))
         (define b-open
           (if (and (eq? bu 'archon)
                    (eq? bslot 'high-templar)
-                   (or psi-storm-75-ready? (>= enemy-tank-cnt-main 4.0)))
-              (let* ([ht-keep (max (if psi-storm-75-ready? 2 0)
-                                   (inexact->exact (floor (/ (* (ht-fl comp-mix 'high-templar 0.0) s-army-target) 2.0))))]
+                   (or psi-storm-75-ready? (>= enemy-tank-cnt-main 6.0)))
+              (let* ([ht-keep (min 4 ; pro-data: cap preserved Storm HTs at 4 so high-bank Protoss merges surplus HTs into Archons
+                                   (max (if psi-storm-75-ready? 2 0)
+                                        (inexact->exact (floor (/ (* (ht-fl comp-mix 'high-templar 0.0) s-army-target) 2.0)))))]
                      [live-ht (count-equivalent-units units 'high-templar)])
                 (max 0 (- b-open0 (min live-ht ht-keep))))
               b-open0))
@@ -14591,8 +14999,7 @@
                  (< (resource-ledger-avail-gas ledger) 150))) ; physics: low-gas >=800M Protoss bank flushes idle WarpGates into Zealots
           (define bcnt
             (if (and hb-0g? (> splash-filler-supply-reserve 0) (not protoss-low-gas-min-flush?))
-                (let* ([below-hb (min base-s-cmds aff-m aff-g base-aff-s hb-to-tgt)]
-                       [above-cmds
+                (let* ([above-cmds
                         (if (eq? bslot 'larva)
                             (max 0 (- max-s-cmds (max hb-lv-guard (splash-larva-headroom-for b-open))))
                             base-s-cmds)]
@@ -14600,7 +15007,8 @@
                         (if (> bs 0)
                             (quotient (flush-rem-supply-with-reserve bu (max hb-sup-guard splash-filler-supply-reserve))
                                       bs)
-                            above-cmds)])
+                            above-cmds)]
+                       [below-hb (min base-s-cmds aff-m aff-g above-hb-s hb-to-tgt)])
                   (max below-hb (min above-cmds aff-m aff-g above-hb-s)))
                 (min base-s-cmds aff-m aff-g base-aff-s)))
           (when (> bcnt 0)

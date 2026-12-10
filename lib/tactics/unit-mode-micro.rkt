@@ -46,6 +46,7 @@
            "../perception/frame-perception.rkt")
   (provide dyn-hash-ref
            dyn-hash-has-key?
+           dyn-hash->sym-int-alist
            dyn-u-raw-type
            dyn-u-raw-tag
            dyn-u-x
@@ -59,6 +60,13 @@
         default))
   (define (dyn-hash-has-key? h k)
     (and (hash? h) (hash-has-key? h k)))
+  (define (dyn-hash->sym-int-alist h)
+    (if (hash? h)
+        (for/fold ([acc '()]) ([(k v) (in-hash h)])
+          (if (and (symbol? k) (real? v) (> v 0))
+              (cons (cons k (inexact->exact (truncate v))) acc)
+              acc))
+        '()))
   (define (dyn-u-raw-type u)
     (if (hash? u)
         (or (hash-ref u 'unit-type #f)
@@ -201,6 +209,7 @@
 (unsafe-require/typed (submod "." dyn-hash-ops)
   [dyn-hash-ref (-> Any Any Any Any)]
   [dyn-hash-has-key? (-> Any Any Boolean)]
+  [dyn-hash->sym-int-alist (-> Any (Listof (Pairof Symbol Integer)))]
   [dyn-u-raw-type (-> Any Any)]
   [dyn-u-raw-tag (-> Any Any)]
   [dyn-u-x (-> Any Float)]
@@ -361,7 +370,14 @@
   ;; S-Expression Orchestrator
   unit-mode-directive->sexp
   marauder-order->sexp
-  step-unit-mode-micro!)
+  step-unit-mode-micro!
+
+  ;; W64-P1-4 VikingAssault Fog/OWM Landing Guard exports (appended to preserve .zo export indices)
+  VIKING-LAND-FRIENDLY-GROUND-RADIUS
+  VIKING-LAND-SUPPLY-SUPERIORITY-RATIO
+  VIKING-LAND-BLOCK-OWM-COLOSSUS-COUNT
+  VIKING-LAND-BLOCK-OWM-AIR-SUPPLY
+  unit-mode-tracker-set-owm-enemy-counts!)
 
 ;; =============================================================================
 ;; Constants (LotV Balance / Empirical `#115` Calibration at 22.4 fps)
@@ -556,10 +572,25 @@
 (define VIKING-LAND-GROUND-TARGET-RADIUS 18.0)
 
 (: VIKING-LAND-POWER-RATIO Float)
-(define VIKING-LAND-POWER-RATIO 1.60) ; pro-data: >=1.60x local ground superiority required before VikingAssault landing
+(define VIKING-LAND-POWER-RATIO 2.00) ; pro-data: >=2.00x local ground combat superiority required before VikingAssault landing
 
 (: VIKING-LAND-MECH-POWER-RATIO Float)
-(define VIKING-LAND-MECH-POWER-RATIO 1.60) ; pro-data: >=1.60x local ground superiority vs mech ground (Stalker/Immortal) prevents suicide landings
+(define VIKING-LAND-MECH-POWER-RATIO 2.00) ; pro-data: >=2.00x local ground combat superiority vs mech ground prevents suicide landings
+
+(: VIKING-LAND-FRIENDLY-GROUND-RADIUS Float)
+(define VIKING-LAND-FRIENDLY-GROUND-RADIUS 12.0) ; physics: <=12.0t friendly ground combat support required for VikingAssault landing
+
+(: VIKING-LAND-SUPPLY-SUPERIORITY-RATIO Float)
+(define VIKING-LAND-SUPPLY-SUPERIORITY-RATIO 2.00) ; pro-data: >=2.00x local ground combat supply superiority before VikingAssault landing
+
+(: VIKING-LAND-BLOCK-OWM-COLOSSUS-COUNT Integer)
+(define VIKING-LAND-BLOCK-OWM-COLOSSUS-COUNT 2) ; pro-data: >=2 OWM/remembered Colossi block VikingAssault landing
+
+(: VIKING-LAND-BLOCK-OWM-AIR-SUPPLY Float)
+(define VIKING-LAND-BLOCK-OWM-AIR-SUPPLY 4.0) ; pro-data: >=4.0 OWM/remembered enemy air supply blocks VikingAssault landing
+
+(: VIKING-LAND-OWM-MOBILE-GROUND-SUP-MIN Float)
+(define VIKING-LAND-OWM-MOBILE-GROUND-SUP-MIN 4.0) ; pro-data: >=4.0 OWM mobile enemy ground supply blocks unsupported forward Viking landing
 
 (: VIKING-LAND-TANK-BIO-GUARD-RADIUS Float)
 (define VIKING-LAND-TANK-BIO-GUARD-RADIUS 18.0) ; physics: 18.0t Tank+Bio landing danger scan (>13.0t Siege Tank range)
@@ -571,7 +602,9 @@
 (define VIKING-LAND-BLOCK-BIO-AA-SUPPLY 8.0) ; pro-data: >=8.0 hostile ground Bio/AA supply within 18.0t blocks VikingAssault landing
 
 (: VIKING-AIR-MEMORY-TTL-FRAMES Integer)
-(define VIKING-AIR-MEMORY-TTL-FRAMES 336)
+(define VIKING-AIR-MEMORY-TTL-FRAMES 2016) ; physics: 90.0s (2016f at 22.4 fps) fog memory for enemy air/Colossus threats
+(: VIKING-AIR-SHORT-MEMORY-TTL-FRAMES Integer)
+(define VIKING-AIR-SHORT-MEMORY-TTL-FRAMES 336) ; physics: 15.0s (336f) short fog-flicker guard for single seen air/Colossus
 ;; Loop 89B (`#3141` `sc2-ab-t01`): 44f (~2.0s) short-term Colossus/enemy-air fog-flicker
 ;; memory on `unit-mode-tracker` prevents premature Viking landing during brief kiting fogouts.
 (: VIKING-FOG-FLICKER-AIR-MEMORY-FRAMES Integer)
@@ -731,6 +764,20 @@
 
 (define viking-brief-air-frame-table : (HashTable unit-mode-tracker Integer)
   ((inst make-weak-hasheq unit-mode-tracker Integer)))
+
+;; W64-P1-4: Weak side-tables on `unit-mode-tracker` (zero struct ABI change)
+;; storing synced OWM enemy unit counts (`sym -> count`) and last sync frame.
+(define viking-owm-counts-table : (HashTable unit-mode-tracker (Listof (Pairof Symbol Integer)))
+  ((inst make-weak-hasheq unit-mode-tracker (Listof (Pairof Symbol Integer)))))
+
+(define viking-owm-frame-table : (HashTable unit-mode-tracker Integer)
+  ((inst make-weak-hasheq unit-mode-tracker Integer)))
+
+(: unit-mode-tracker-set-owm-enemy-counts! (-> unit-mode-tracker Any Integer Void))
+(define (unit-mode-tracker-set-owm-enemy-counts! tr counts-ht current-frame)
+  (define alist (dyn-hash->sym-int-alist counts-ht))
+  (hash-set! viking-owm-counts-table tr alist)
+  (hash-set! viking-owm-frame-table tr current-frame))
 
 ;; W43-P0-4: Weak side-table on `unit-mode-tracker` tracking 36f melee-overrun Tank unsiege debounce.
 (define tank-melee-unsiege-frame-table : (HashTable unit-mode-tracker (HashTable Integer Integer))
@@ -1222,43 +1269,26 @@
 (: sync-unit-mode-tracker-post!
    (-> unit-mode-tracker (Listof Any) (Listof Any) Integer (Listof Integer) Boolean Void))
 (define (sync-unit-mode-tracker-post! tr ally-units enemy-units current-frame dead-tags track-air-memory?)
-  (when track-air-memory?
+  ;; Always record visible enemy combat air & Colossi into 90s fog memory (`VIKING-AIR-MEMORY-TTL-FRAMES`).
+  ;; Dead air/Colossus tags are cleared immediately via `unit-mode-tracker-prune-dead!`; living enemies
+  ;; stepping into fog stay remembered for 90.0s (2016f) unless pruned on death or frame reset.
+  (when (or track-air-memory? (> current-frame 0))
     (unit-mode-tracker-record-enemy-air! tr enemy-units current-frame))
 
   (when (pair? dead-tags)
     (unit-mode-tracker-prune-dead! tr dead-tags))
 
-  ;; Prune expired (`> VIKING-AIR-MEMORY-TTL-FRAMES`), non-combat, or visibly cleared entries from
-  ;; remembered air. Dead air/Colossus tags are already cleared immediately on frame +0 via
-  ;; `unit-mode-tracker-prune-dead!` above; a living air/Colossus stepping briefly into Fog (e.g.
-  ;; high-ground edge) MUST stay remembered unless an ally directly inspects its last-seen spot
-  ;; (`<= 7.5t`) with no air/Colossus present or `>= 180f` (~8s) elapse unseen.
   (when (> current-frame 0)
     (define air-mem (unit-mode-tracker-remembered-enemy-air tr))
     (unless (hash-empty? air-mem)
-      (define live-air-seen-now?
-        (for/or : Boolean ([e (in-list enemy-units)])
-          (and (u-alive? e) (viking-combat-air-or-colossus-sym? (exact-unit-type e)))))
-      (define vis-ground-fight-only?
-        (and (not live-air-seen-now?) (pair? enemy-units)))
       (define stale-tags
         (for/fold ([acc : (Listof Integer) '()])
                   ([(k rec) (in-hash air-mem)])
           (define seen-f (remembered-air-rec-last-seen-frame rec))
-          (define rx (remembered-air-rec-last-x rec))
-          (define ry (remembered-air-rec-last-y rec))
-          (define spot-cleared?
-            (and vis-ground-fight-only?
-                 (>= (- current-frame seen-f) 24)
-                 (for/or : Boolean ([a (in-list ally-units)])
-                   (and (u-alive? a)
-                        (<= (dist-2d (u-x a) (u-y a) rx ry) 7.5)))))
           (if (or (not (viking-combat-air-or-colossus-sym? (remembered-air-rec-type rec)))
                   (and (> seen-f 0)
-                       (or (> (- current-frame seen-f) VIKING-AIR-MEMORY-TTL-FRAMES)
-                           spot-cleared?
-                           (and vis-ground-fight-only?
-                                (>= (- current-frame seen-f) 180)))))
+                       (or (< current-frame seen-f)
+                           (> (- current-frame seen-f) VIKING-AIR-MEMORY-TTL-FRAMES))))
               (cons k acc)
               acc)))
       (for ([k (in-list stale-tags)])
@@ -1801,6 +1831,54 @@
      (->float (sqrt (max 0.0 (* 0.5 ehp))))]
     [else 5.0]))
 
+(define VIKING-MEMORY-AIR-THREAT-SYMS : (Listof Symbol)
+  '(viper corruptor viking viking-fighter void-ray voidray
+    tempest carrier brood-lord broodlord battlecruiser mothership
+    phoenix mutalisk liberator liberator-ag banshee oracle raven))
+
+(define VIKING-OWM-MOBILE-GROUND-SYMS : (Listof Symbol)
+  '(marine marauder ghost reaper hellion hellbat widow-mine widow-mine-burrowed
+    cyclone siege-tank siege-tank-sieged thor thor-ap
+    zealot stalker sentry adept high-templar dark-templar archon immortal colossus disruptor
+    zergling zergling-burrowed baneling baneling-burrowed roach roach-burrowed ravager
+    hydralisk lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+    infestor infestor-burrowed ultralisk ultralisk-burrowed queen))
+
+(: viking-canon-sym (-> Symbol Symbol))
+(define (viking-canon-sym s)
+  (case s
+    [(voidray) 'void-ray]
+    [(broodlord) 'brood-lord]
+    [(viking) 'viking-fighter]
+    [(liberator-ag) 'liberator]
+    [(lurker-mp lurker-burrowed lurker-mp-burrowed) 'lurker]
+    [(siege-tank-sieged) 'siege-tank]
+    [(thor-ap) 'thor]
+    [else s]))
+
+(: viking-unit-supply (-> Symbol Float))
+(define (viking-unit-supply sym)
+  (case sym
+    [(zergling zergling-burrowed baneling baneling-burrowed) 0.5] ; sc2-constant: 0.5 supply per Zergling/Baneling
+    [(marine reaper scv probe drone mule) 1.0] ; sc2-constant: 1.0 supply
+    [(mothership) 8.0] ; sc2-constant: 8.0 supply Mothership
+    [(colossus carrier battlecruiser thor thor-ap ultralisk ultralisk-burrowed) 6.0] ; sc2-constant: 6.0 supply capital/massive unit
+    [(tempest) 5.0] ; sc2-constant: 5.0 supply Tempest
+    [(brood-lord broodlord void-ray voidray immortal archon disruptor) 4.0] ; sc2-constant: 4.0 supply heavy unit
+    [(viper liberator liberator-ag banshee oracle siege-tank siege-tank-sieged
+      lurker lurker-mp lurker-burrowed lurker-mp-burrowed ravager cyclone) 3.0] ; sc2-constant: 3.0 supply
+    [else (->float (max 1 (sc2-supply-cost sym 2)))]))
+
+(: ally-ground-frontline-combat-sym? (-> Any Symbol Boolean))
+(define (ally-ground-frontline-combat-sym? u at)
+  (and (not (u-flying? u))
+       (not (u-structure? u))
+       (not (memq at '(scv probe drone mule larva egg changeling
+                       changeling-zealot changeling-marine changeling-marine-shield
+                       changeling-zergling changeling-zergling-wings
+                       viking viking-fighter viking-assault
+                       observer observer-siege-mode overseer overseer-siege-mode overlord)))))
+
 (struct v-enemy-rec
   ([u : Any]
    [x : Float]
@@ -1815,12 +1893,15 @@
    [tank? : Boolean]
    [bio-aa-sup : Float]
    [combat-ground? : Boolean]
-   [worker? : Boolean]))
+   [worker? : Boolean]
+   [combat-ground-sup : Float]))
 
 (struct v-ally-pwr
   ([x : Float]
    [y : Float]
-   [str : Float]))
+   [str : Float]
+   [ground-combat? : Boolean]
+   [sup : Float]))
 
 (: local-ground-power-balance (-> Float Float (Listof Any) (Listof Any) (Values Float Float)))
 (define (local-ground-power-balance vx vy ally-units enemy-units)
@@ -1863,20 +1944,13 @@
           acc)))
   (values ally-pwr enemy-pwr))
 
-(: enemy-air-memory-has-threat? (-> (Option unit-mode-tracker) (Listof Any) Integer Boolean))
-(define (enemy-air-memory-has-threat? tr explicit-mem current-frame)
+(: evaluate-viking-air-and-owm-guard
+   (-> (Option unit-mode-tracker) (Listof Any) Any Integer (Values Boolean Boolean)))
+(define (evaluate-viking-air-and-owm-guard tr explicit-mem owm-enemy-counts current-frame)
   (define explicit-threat?
     (for/or : Boolean ([item (in-list explicit-mem)])
       (and (if (or (hash? item) (mode-unit-input? item)) (u-alive? item) #t)
            (viking-combat-air-or-colossus-sym? (exact-unit-type item)))))
-  (define tracker-threat?
-    (and tr
-         (for/or : Boolean ([(_ rec) (in-hash (unit-mode-tracker-remembered-enemy-air tr))])
-           (define seen-f (remembered-air-rec-last-seen-frame rec))
-           (and (viking-combat-air-or-colossus-sym? (remembered-air-rec-type rec))
-                (or (<= current-frame 0)
-                    (<= seen-f 0)
-                    (<= (- current-frame seen-f) VIKING-AIR-MEMORY-TTL-FRAMES))))))
   (define brief-threat?
     (and tr
          (> current-frame 0)
@@ -1885,15 +1959,81 @@
                 (for/or : Boolean ([(_ seen-f) (in-hash btbl)])
                   (and (>= current-frame seen-f)
                        (< (- current-frame seen-f) VIKING-FOG-FLICKER-AIR-MEMORY-FRAMES)))))))
-  (or explicit-threat? tracker-threat? brief-threat?))
+  ;; Count 90s remembered enemy air/Colossus by canonical symbol + track 15s short-term fog flicker.
+  (define mem-counts : (Mutable-HashTable Symbol Integer) (make-hasheq))
+  (define recent-15s-threat? : Boolean #f)
+  (when tr
+    (for ([(_ rec) (in-hash (unit-mode-tracker-remembered-enemy-air tr))])
+      (define rtype (remembered-air-rec-type rec))
+      (define seen-f (remembered-air-rec-last-seen-frame rec))
+      (define age (if (and (> current-frame 0) (> seen-f 0)) (- current-frame seen-f) 0))
+      (when (and (viking-combat-air-or-colossus-sym? rtype)
+                 (>= age 0)
+                 (<= age VIKING-AIR-MEMORY-TTL-FRAMES))
+        (define cs (viking-canon-sym rtype))
+        (hash-set! mem-counts cs (+ (hash-ref mem-counts cs (lambda () 0)) 1))
+        (when (<= age VIKING-AIR-SHORT-MEMORY-TTL-FRAMES)
+          (set! recent-15s-threat? #t)))))
+  ;; Collect OWM enemy unit counts from explicit argument and/or synced tracker side-table.
+  (define owm-counts : (Mutable-HashTable Symbol Integer) (make-hasheq))
+  (define (absorb-owm-alist! [al : (Listof (Pairof Symbol Integer))]) : Void
+    (for ([pr (in-list al)])
+      (define cs (viking-canon-sym (car pr)))
+      (define cnt (cdr pr))
+      (when (> cnt 0)
+        (hash-set! owm-counts cs (max cnt (hash-ref owm-counts cs (lambda () 0)))))))
+  (when owm-enemy-counts
+    (absorb-owm-alist! (dyn-hash->sym-int-alist owm-enemy-counts)))
+  (when tr
+    (define synced-f (hash-ref viking-owm-frame-table tr (lambda () -9999)))
+    (when (or (<= current-frame 0)
+              (<= synced-f 0)
+              (and (>= current-frame synced-f)
+                   (<= (- current-frame synced-f) VIKING-AIR-MEMORY-TTL-FRAMES)))
+      (define synced-al (hash-ref viking-owm-counts-table tr (lambda () '())))
+      (when (pair? synced-al)
+        (absorb-owm-alist! synced-al))))
+  ;; Merge 90s memory & OWM counts per canonical type using max(mem, owm) (no double-counting).
+  (define merged-counts : (Mutable-HashTable Symbol Integer) (make-hasheq))
+  (for ([(k v) (in-hash mem-counts)])
+    (hash-set! merged-counts k v))
+  (for ([(k v) (in-hash owm-counts)])
+    (hash-set! merged-counts k (max v (hash-ref merged-counts k (lambda () 0)))))
+  (define colossus-cnt (hash-ref merged-counts 'colossus (lambda () 0)))
+  (define air-sup
+    (for/fold ([acc : Float 0.0]) ([(k v) (in-hash merged-counts)])
+      (if (and (> v 0) (memq k VIKING-MEMORY-AIR-THREAT-SYMS))
+          (+ acc (* (->float v) (viking-unit-supply k)))
+          acc)))
+  (define owm-mobile-gnd-sup
+    (for/fold ([acc : Float 0.0]) ([(k v) (in-hash owm-counts)])
+      (if (and (> v 0) (memq k VIKING-OWM-MOBILE-GROUND-SYMS))
+          (+ acc (* (->float v) (viking-unit-supply k)))
+          acc)))
+  (define air-or-colossus-blocked?
+    (or explicit-threat?
+        brief-threat?
+        recent-15s-threat?
+        (>= colossus-cnt VIKING-LAND-BLOCK-OWM-COLOSSUS-COUNT)
+        (>= air-sup VIKING-LAND-BLOCK-OWM-AIR-SUPPLY)))
+  (define owm-has-mobile-ground?
+    (>= owm-mobile-gnd-sup VIKING-LAND-OWM-MOBILE-GROUND-SUP-MIN))
+  (values air-or-colossus-blocked? owm-has-mobile-ground?))
+
+(: enemy-air-memory-has-threat? (-> (Option unit-mode-tracker) (Listof Any) Integer Boolean))
+(define (enemy-air-memory-has-threat? tr explicit-mem current-frame)
+  (define-values (blocked? _owm-gnd?)
+    (evaluate-viking-air-and-owm-guard tr explicit-mem #f current-frame))
+  blocked?)
 
 (: evaluate-viking-mode/pre
    (-> Any Symbol Integer Float Float Boolean Float Integer
        (Listof v-enemy-rec) (Listof v-ally-pwr)
-       (Option unit-mode-tracker) Integer Real Real Boolean
+       (Option unit-mode-tracker) Integer Real Real Boolean Boolean
        (Option unit-mode-directive)))
 (define (evaluate-viking-mode/pre unit ut tag vx vy is-assault? hp-rat dwell
-                                  e-recs a-pwrs tr current-frame home-x home-y air-mem-threat?)
+                                  e-recs a-pwrs tr current-frame home-x home-y
+                                  air-mem-threat? owm-has-mobile-ground?)
   (define local-r 12.0)
   (define local-r2 144.0)
   (define safe-air-r VIKING-LAND-SAFE-AIR-RADIUS)
@@ -1989,8 +2129,8 @@
         (define guard-r VIKING-LAND-TANK-BIO-GUARD-RADIUS)
         (define guard-r2 (* guard-r guard-r))
         (define scan-r (max safe-air-r (max sp-land-r (max g-tgt-r (max local-r guard-r)))))
-        (define-values (unsafe? best-g _best-gd2 enemy-pwr combat-epwr worker-epwr)
-          (let loop : (Values Boolean Any Float Float Float Float)
+        (define-values (unsafe? best-g _best-gd2 enemy-pwr combat-epwr worker-epwr local-egnd-sup)
+          (let loop : (Values Boolean Any Float Float Float Float Float)
             ([rem : (Listof v-enemy-rec) e-recs]
              [bg : Any #f]
              [bgd2 : Float +inf.0]
@@ -1998,9 +2138,10 @@
              [cpwr : Float 0.0]
              [wpwr : Float 0.0]
              [tank-cnt : Integer 0]
-             [bio-aa-sup : Float 0.0])
+             [bio-aa-sup : Float 0.0]
+             [egsup : Float 0.0])
             (cond
-              [(null? rem) (values #f bg bgd2 epwr cpwr wpwr)]
+              [(null? rem) (values #f bg bgd2 epwr cpwr wpwr egsup)]
               [else
                (define r (car rem))
                (define dx (- vx (v-enemy-rec-x r)))
@@ -2010,7 +2151,7 @@
                (cond
                  [(v-enemy-rec-cap? r)
                   ;; Any living visible capital air / Colossus across all enemies blocks Viking landing.
-                  (values #t #f +inf.0 0.0 0.0 0.0)]
+                  (values #t #f +inf.0 0.0 0.0 0.0 0.0)]
                  [(and (<= adx scan-r) (<= ady scan-r))
                   (let* ([d2 (+ (* dx dx) (* dy dy))]
                          [in-guard? (and (<= adx guard-r) (<= ady guard-r) (<= d2 guard-r2))]
@@ -2020,7 +2161,7 @@
                             (and (v-enemy-rec-sp? r) (<= adx sp-land-r) (<= ady sp-land-r) (<= d2 sp-land-r2))
                             (>= n-tanks VIKING-LAND-BLOCK-TANK-COUNT)
                             (>= n-bio-sup VIKING-LAND-BLOCK-BIO-AA-SUPPLY))
-                        (values #t #f +inf.0 0.0 0.0 0.0)
+                        (values #t #f +inf.0 0.0 0.0 0.0 0.0)
                         (let-values ([(nbg nbgd2)
                                       (if (and (v-enemy-rec-ground-tgt? r)
                                                (<= adx g-tgt-r)
@@ -2033,26 +2174,28 @@
                           (define n-epwr (+ epwr gstr))
                           (define n-cpwr (if (and in-guard? (v-enemy-rec-combat-ground? r)) (+ cpwr gstr) cpwr))
                           (define n-wpwr (if (and in-guard? (v-enemy-rec-worker? r)) (+ wpwr gstr) wpwr))
-                          (loop (cdr rem) nbg nbgd2 n-epwr n-cpwr n-wpwr n-tanks n-bio-sup))))]
+                          (define n-egsup (if in-guard? (+ egsup (v-enemy-rec-combat-ground-sup r)) egsup))
+                          (loop (cdr rem) nbg nbgd2 n-epwr n-cpwr n-wpwr n-tanks n-bio-sup n-egsup))))]
                  [else
-                  (loop (cdr rem) bg bgd2 epwr cpwr wpwr tank-cnt bio-aa-sup)])])))
-        (define-values (target-cluster-unsafe? cluster-epwr cluster-cpwr)
+                  (loop (cdr rem) bg bgd2 epwr cpwr wpwr tank-cnt bio-aa-sup egsup)])])))
+        (define-values (target-cluster-unsafe? cluster-epwr cluster-cpwr cluster-egnd-sup)
           (if (or unsafe? (not best-g))
-              (values #t 0.0 0.0)
+              (values #t 0.0 0.0 0.0)
               (let ([bgx (u-x best-g)]
                     [bgy (u-y best-g)]
                     [cr2 (* 14.0 14.0)]) ; physics: >13.0t Siege Tank umbrella around landing target
-                (let cloop : (Values Boolean Float Float)
+                (let cloop : (Values Boolean Float Float Float)
                   ([rem : (Listof v-enemy-rec) e-recs]
                    [t-cnt : Integer 0]
                    [b-sup : Float 0.0]
                    [cepwr : Float 0.0]
-                   [ccpwr : Float 0.0])
+                   [ccpwr : Float 0.0]
+                   [cegsup : Float 0.0])
                   (cond
                     [(or (>= t-cnt VIKING-LAND-BLOCK-TANK-COUNT)
                          (>= b-sup VIKING-LAND-BLOCK-BIO-AA-SUPPLY))
-                     (values #t cepwr ccpwr)]
-                    [(null? rem) (values #f cepwr ccpwr)]
+                     (values #t cepwr ccpwr cegsup)]
+                    [(null? rem) (values #f cepwr ccpwr cegsup)]
                     [else
                      (define r (car rem))
                      (define dx (- bgx (v-enemy-rec-x r)))
@@ -2063,27 +2206,44 @@
                                   (if (v-enemy-rec-tank? r) (+ t-cnt 1) t-cnt)
                                   (+ b-sup (v-enemy-rec-bio-aa-sup r))
                                   (+ cepwr gs)
-                                  (if (v-enemy-rec-combat-ground? r) (+ ccpwr gs) ccpwr)))
-                         (cloop (cdr rem) t-cnt b-sup cepwr ccpwr))])))))
+                                  (if (v-enemy-rec-combat-ground? r) (+ ccpwr gs) ccpwr)
+                                  (+ cegsup (v-enemy-rec-combat-ground-sup r))))
+                         (cloop (cdr rem) t-cnt b-sup cepwr ccpwr cegsup))])))))
         (if (or unsafe? (not best-g) target-cluster-unsafe?)
             #f
-            (let* ([ally-pwr
-                    (for/fold ([acc : Float 0.0]) ([a (in-list a-pwrs)])
-                      (define dx (- vx (v-ally-pwr-x a)))
-                      (define dy (- vy (v-ally-pwr-y a)))
-                      (if (and (<= (abs dx) local-r)
-                               (<= (abs dy) local-r)
-                               (<= (+ (* dx dx) (* dy dy)) local-r2))
-                          (+ acc (v-ally-pwr-str a))
-                          acc))]
-                   [eff-combat-epwr (max combat-epwr cluster-cpwr)]
-                   [eff-enemy-pwr (max enemy-pwr cluster-epwr)]
-                   ;; W62-P0-3A (#5188648): Require >=1.60x local ground superiority vs combat ground;
-                   ;; preserve isolated unarmed building/worker mop-up when 0 combat ground threats exist.
-                   [land-power-ok?
-                    (if (> eff-combat-epwr 0.0)
-                        (>= ally-pwr (* VIKING-LAND-POWER-RATIO (max 1.0 eff-enemy-pwr)))
-                        (>= ally-pwr worker-epwr))])
+            (let-values ([(ally-pwr ally-gnd-pwr ally-gnd-sup)
+                          (for/fold ([acc : Float 0.0] [gpwr : Float 0.0] [gsup : Float 0.0])
+                                    ([a (in-list a-pwrs)])
+                            (define dx (- vx (v-ally-pwr-x a)))
+                            (define dy (- vy (v-ally-pwr-y a)))
+                            (if (and (<= (abs dx) VIKING-LAND-FRIENDLY-GROUND-RADIUS)
+                                     (<= (abs dy) VIKING-LAND-FRIENDLY-GROUND-RADIUS)
+                                     (<= (+ (* dx dx) (* dy dy))
+                                         (* VIKING-LAND-FRIENDLY-GROUND-RADIUS VIKING-LAND-FRIENDLY-GROUND-RADIUS)))
+                                (if (v-ally-pwr-ground-combat? a)
+                                    (values (+ acc (v-ally-pwr-str a))
+                                            (+ gpwr (v-ally-pwr-str a))
+                                            (+ gsup (v-ally-pwr-sup a)))
+                                    (values (+ acc (v-ally-pwr-str a)) gpwr gsup))
+                                (values acc gpwr gsup)))])
+              (define eff-combat-epwr (max combat-epwr cluster-cpwr))
+              (define eff-enemy-pwr (max enemy-pwr cluster-epwr))
+              (define eff-enemy-gnd-sup (max local-egnd-sup cluster-egnd-sup))
+              (define enemy-has-mobile-ground?
+                (or (> eff-combat-epwr 0.0)
+                    (> eff-enemy-gnd-sup 0.0)
+                    owm-has-mobile-ground?))
+              ;; W64-P1-4 (#5188635/#5188724): Whenever enemy ground combat exists locally or in OWM,
+              ;; require friendly ground combat units within <=12.0t AND >=2.0x local ground combat
+              ;; supply & power superiority (never landing unsupported ahead of frontline!).
+              ;; Preserve isolated undefended building/worker mop-up when 0 combat ground exists.
+              (define land-power-ok?
+                (if enemy-has-mobile-ground?
+                    (and (> ally-gnd-sup 0.0)
+                         (>= ally-gnd-sup (* VIKING-LAND-SUPPLY-SUPERIORITY-RATIO eff-enemy-gnd-sup))
+                         (or (<= eff-combat-epwr 0.0)
+                             (>= ally-gnd-pwr (* VIKING-LAND-POWER-RATIO (max 1.0 eff-enemy-pwr)))))
+                    (>= ally-pwr worker-epwr)))
               (if land-power-ok?
                   (let ([land-pt (compute-viking-land-standoff
                                   (u-x best-g)
@@ -2105,14 +2265,16 @@
          #:current-frame Integer
          #:home-x Real
          #:home-y Real
-         #:enemy-air-memory (Listof Any))
+         #:enemy-air-memory (Listof Any)
+         #:owm-enemy-counts Any)
         (Option unit-mode-directive)))
 (define (evaluate-viking-mode unit enemy-units ally-units
                               #:tracker [tr #f]
                               #:current-frame [current-frame 0]
                               #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
                               #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
-                              #:enemy-air-memory [enemy-air-memory '()])
+                              #:enemy-air-memory [enemy-air-memory '()]
+                              #:owm-enemy-counts [owm-enemy-counts #f])
   (define ut (exact-unit-type unit))
   (define tag (u-tag unit))
   (cond
@@ -2120,6 +2282,8 @@
          (not (memq ut '(viking viking-fighter viking-assault))))
      #f]
     [else
+     (when (and tr (> current-frame 0))
+       (unit-mode-tracker-record-enemy-air! tr enemy-units current-frame))
      (define vx (u-x unit))
      (define vy (u-y unit))
      (define is-assault? (eq? ut 'viking-assault))
@@ -2128,8 +2292,10 @@
        (if tr
            (unit-mode-tracker-viking-dwell-elapsed tr tag current-frame)
            10000))
-     (define air-mem-threat?
-       (if is-assault? #f (enemy-air-memory-has-threat? tr enemy-air-memory current-frame)))
+     (define-values (air-mem-threat? owm-has-mobile-ground?)
+       (if is-assault?
+           (values #f #f)
+           (evaluate-viking-air-and-owm-guard tr enemy-air-memory owm-enemy-counts current-frame)))
      (cond
        [(and (not is-assault?)
              (or air-mem-threat?
@@ -2178,10 +2344,11 @@
                          (if ground-pwr? (local-ground-unit-strength e et) 0.0)
                          (and (not fly?) (not (not (memq et '(siege-tank siege-tank-sieged)))))
                          (if (and (not fly?) (memq et VIKING-HOSTILE-GROUND-BIO-AA-SYMS))
-                             (->float (max 1 (sc2-supply-cost et 1)))
+                             (viking-unit-supply et)
                              0.0)
                          combat-ground?
-                         worker?)))
+                         worker?
+                         (if combat-ground? (viking-unit-supply et) 0.0))))
         (define a-pwrs
           (for/list : (Listof v-ally-pwr)
                     ([a (in-list ally-units)]
@@ -2192,24 +2359,32 @@
                                    (and (or (not (u-flying? a))
                                             (memq at VIKING-ALLY-AIR-TO-GROUND-SYMS))
                                         (not (u-structure? a))))))
-            (v-ally-pwr (u-x a) (u-y a) (local-ground-unit-strength a (exact-unit-type a)))))
+            (define at (exact-unit-type a))
+            (define gc? (ally-ground-frontline-combat-sym? a at))
+            (v-ally-pwr (u-x a) (u-y a) (local-ground-unit-strength a at)
+                        gc? (if gc? (viking-unit-supply at) 0.0))))
         (evaluate-viking-mode/pre unit ut tag vx vy is-assault? hp-rat dwell
-                                  e-recs a-pwrs tr current-frame home-x home-y air-mem-threat?)])]))
+                                  e-recs a-pwrs tr current-frame home-x home-y
+                                  air-mem-threat? owm-has-mobile-ground?)])]))
 
 (: plan-viking-modes/list
-   (-> (Listof Any) (Listof Any) (Listof Any)
-       (Option unit-mode-tracker) Integer Real Real (Listof Any)
-       (Listof unit-mode-directive)))
+   (->* ((Listof Any) (Listof Any) (Listof Any)
+         (Option unit-mode-tracker) Integer Real Real (Listof Any))
+        (#:owm-enemy-counts Any)
+        (Listof unit-mode-directive)))
 (define (plan-viking-modes/list vikings ally-units enemy-units
-                                tr current-frame home-x home-y enemy-air-memory)
+                                tr current-frame home-x home-y enemy-air-memory
+                                #:owm-enemy-counts [owm-enemy-counts #f])
   (cond
     [(null? vikings) '()]
     [else
+     (when (and tr (> current-frame 0))
+       (unit-mode-tracker-record-enemy-air! tr enemy-units current-frame))
      (define brief-air-mem-threat?
        (and tr (update-viking-brief-air-memory! tr enemy-units current-frame)))
-     (define air-mem-threat?
-       (or brief-air-mem-threat?
-           (enemy-air-memory-has-threat? tr enemy-air-memory current-frame)))
+     (define-values (guard-air-threat? owm-has-mobile-ground?)
+       (evaluate-viking-air-and-owm-guard tr enemy-air-memory owm-enemy-counts current-frame))
+     (define air-mem-threat? (or brief-air-mem-threat? guard-air-threat?))
      ;; Precheck if any Viking can possibly act before building full enemy/ally tables
      (define need-tables?
        (for/or : Boolean ([v (in-list vikings)])
@@ -2249,10 +2424,11 @@
                          (if ground-pwr? (local-ground-unit-strength e et) 0.0)
                          (and (not fly?) (not (not (memq et '(siege-tank siege-tank-sieged)))))
                          (if (and (not fly?) (memq et VIKING-HOSTILE-GROUND-BIO-AA-SYMS))
-                             (->float (max 1 (sc2-supply-cost et 1)))
+                             (viking-unit-supply et)
                              0.0)
                          combat-ground?
-                         worker?)))
+                         worker?
+                         (if combat-ground? (viking-unit-supply et) 0.0))))
         (define a-pwrs
           (for/list : (Listof v-ally-pwr)
                     ([a (in-list ally-units)]
@@ -2261,7 +2437,10 @@
                                    (and (or (not (u-flying? a))
                                             (memq at VIKING-ALLY-AIR-TO-GROUND-SYMS))
                                         (not (u-structure? a))))))
-            (v-ally-pwr (u-x a) (u-y a) (local-ground-unit-strength a (exact-unit-type a)))))
+            (define at (exact-unit-type a))
+            (define gc? (ally-ground-frontline-combat-sym? a at))
+            (v-ally-pwr (u-x a) (u-y a) (local-ground-unit-strength a at)
+                        gc? (if gc? (viking-unit-supply at) 0.0))))
         (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
                   ([v (in-list vikings)])
           (define ut (exact-unit-type v))
@@ -2271,7 +2450,8 @@
              v ut tag (u-x v) (u-y v) (eq? ut 'viking-assault)
              (u-hp-ratio v)
              (if tr (unit-mode-tracker-viking-dwell-elapsed tr tag current-frame) 10000)
-             e-recs a-pwrs tr current-frame home-x home-y air-mem-threat?))
+             e-recs a-pwrs tr current-frame home-x home-y
+             air-mem-threat? owm-has-mobile-ground?))
           (if d (cons d acc) acc))])]))
 
 ;; Plans Viking landing/liftoff directives across all friendly Vikings.
@@ -2281,14 +2461,16 @@
          #:current-frame Integer
          #:home-x Real
          #:home-y Real
-         #:enemy-air-memory (Listof Any))
+         #:enemy-air-memory (Listof Any)
+         #:owm-enemy-counts Any)
         (Listof unit-mode-directive)))
 (define (plan-viking-modes ally-units enemy-units
                            #:tracker [tr #f]
                            #:current-frame [current-frame 0]
                            #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
                            #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
-                           #:enemy-air-memory [enemy-air-memory '()])
+                           #:enemy-air-memory [enemy-air-memory '()]
+                           #:owm-enemy-counts [owm-enemy-counts #f])
   (define vikings
     (for/list : (Listof Any)
               ([a (in-list ally-units)]
@@ -2298,7 +2480,8 @@
                            (not (eq? (dyn-hash-ref a 'hallucination #f) #t))))
       a))
   (plan-viking-modes/list vikings ally-units enemy-units
-                          tr current-frame home-x home-y enemy-air-memory))
+                          tr current-frame home-x home-y enemy-air-memory
+                          #:owm-enemy-counts owm-enemy-counts))
 
 ;; =============================================================================
 ;; 4. Cyclone (`692`) Lock On (`2350`) & [8.5..13.5]-Tile Tether Kiting
@@ -4540,7 +4723,8 @@
          #:liberator-harass-targets (Option (HashTable Integer (Pairof Real Real)))
          #:liberator-range-upg? Boolean
          #:max-cyclone-locks-per-step (Option Integer)
-         #:perception Any)
+         #:perception Any
+         #:owm-enemy-counts Any)
         (Listof (Listof Any))))
 (define (step-unit-mode-micro! ally-units enemy-units
                                #:tracker [tr-arg #f]
@@ -4556,7 +4740,8 @@
                                #:liberator-harass-targets [lib-harass-targets #f]
                                #:liberator-range-upg? [lib-range-upg? #f]
                                #:max-cyclone-locks-per-step [max-cyclone-locks #f]
-                               #:perception [fp #f])
+                               #:perception [fp #f]
+                               #:owm-enemy-counts [owm-enemy-counts #f])
   (define tr (or tr-arg (make-unit-mode-tracker)))
   (define thor-tbl (unit-mode-tracker-thor-modes tr))
   (define hellion-tbl (unit-mode-tracker-hellion-modes tr))
@@ -4659,8 +4844,24 @@
   (define viking-dirs
     (if (null? vikings-rev)
         '()
-        (plan-viking-modes/list (reverse vikings-rev) ally-units enemy-units
-                                tr current-frame home-x home-y enemy-air-memory)))
+        (let ([viking-ally-pool : (Listof Any)
+                (if (frame-perception? fp)
+                    (let ([seen : (Mutable-HashTable Integer Boolean) (make-hasheqv)])
+                      (for ([a (in-list ally-units)])
+                        (define atag (u-tag a))
+                        (when (> atag 0) (hash-set! seen atag #t)))
+                      (for/fold ([acc : (Listof Any) ally-units])
+                                ([ga (in-list (frame-perception-ally-ground-combat fp))])
+                        (define gtag (u-tag ga))
+                        (if (and (> gtag 0) (not (hash-has-key? seen gtag)))
+                            (begin
+                              (hash-set! seen gtag #t)
+                              (cons ga acc))
+                            acc)))
+                    ally-units)])
+          (plan-viking-modes/list (reverse vikings-rev) viking-ally-pool enemy-units
+                                  tr current-frame home-x home-y enemy-air-memory
+                                  #:owm-enemy-counts owm-enemy-counts))))
   (define cyclone-dirs
     (if (null? cyclones-rev)
         '()

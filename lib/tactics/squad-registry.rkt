@@ -163,8 +163,13 @@
 (define OFFBASE-DRIP-FEED-LOCAL-RADIUS 12.0) ; physics: 12.0t tight local front combat cluster radius
 (define OFFBASE-DRIP-FEED-TRAIL-DIST 14.0) ; physics: >14.0t trailing reinforcement separation triggers muster regroup
 (define OFFBASE-DRIP-FEED-MIN-ENEMY-SUP 8.0) ; pro-data: >=8.0 nearby visible enemy combat supply activates off-base drip-feed guard
+(define OFFBASE-DRIP-FEED-MIN-MOBILE-SUP 10.0) ; pro-data: >=10.0 mobile combat supply activates off-base drip-feed cohesion guard
+(define OFFBASE-MUSTER-ENEMY-CLEAR-DIST 14.0) ; physics: <=14.0t enemy weapon range kept clear of off-base reinforcement muster anchor
+(define OFFBASE-MUSTER-SAFE-STANDOFF 15.5) ; physics: 15.5t safe forward muster standoff outside 14.0t enemy weapon range
 (define OFFBASE-DRIP-FEED-MAX-WAIT-FRAMES 134) ; governor-param: 6.0s (134f) max off-base drip-feed muster timeout prevents stall
 (define OFFBASE-DRIP-FEED-COOLDOWN-FRAMES 112) ; governor-param: 5.0s (112f) post-timeout release window before re-gating
+(define ZERG-FLANK-MIN-ARMY-SUP 36.0) ; pro-data: >=36.0 main combat army supply unlocks Zerg non-Mutalisk cg2 flank pack
+(define ZERG-FLANK-MIN-COHORT-SUP 6.0) ; pro-data: >=6.0 supply minimum Zerg mobile Ling/Roach/Baneling flank cohort
 (define OBSERVER-CLOAK-STANDOFF-TILES 8.5)     ; physics: >=8.5t Observer standoff behind frontline outside Ghost/Viking AA inside 11t detect
 (define DOMINANT-ARMY-NO-RETREAT-PARITY 2.50) ; governor-param: >=2.50x global believed parity suppresses false retreat/stall latch
 (define DEATHBALL-HOLD-MIN-PARITY 0.75)       ; governor-param: <0.75x local parity holds ground army outside splash deathball
@@ -4997,6 +5002,15 @@
     (if (eq? main-prev-order 'retreat)
         (max 0 (- frame (squad-record-state-entered-frame main-sq-pre)))
         0))
+  (define main-offbase-pre?
+    (and (pair? main-entries0)
+         (not home-breach?)
+         (not skirmish-mode?)
+         (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
+         (not (point-in-own-territory? mvx0 mvy0 base-pts))))
+  (define offbase-main-under-fire-14t?
+    (and main-offbase-pre?
+         (fp-active-enemy-combat-within? fp mvx0 mvy0 OFFBASE-MUSTER-ENEMY-CLEAR-DIST)))
   (cond
     [(or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?
          hd-early-wipe-latched? hd-def-outnumbered-latched? offensive-rally-muster-hold?)
@@ -5067,7 +5081,13 @@
                       (or (null? main-entries0)
                           (fl<= (dist2d rcx0 rcy0 mvx0 mvy0) 24.0)) ; physics: <=24.0t cohesive early cheese wave link-up
                       (fl>= (fl+ msup0 rsup0) 4.0)) ; pro-data: >=4.0 combat supply launches cheese-commit into main-army
-                 (and (or (fl>= rsup0 CONVOY-MIN-SUPPLY)
+                 (and (or (and (fl>= rsup0 CONVOY-MIN-SUPPLY)
+                               (or skirmish-mode?
+                                   (>= sup-used-0 184) ; pro-data: near-maxout releases regroup immediately
+                                   (fl<= believed-enemy-front-sup 0.0) ; physics: 0 enemy threat promotes forward army cleanly
+                                   (and (pair? base-pts)
+                                        (fl> (min-dist-to-own-bases rcx0 rcy0) 30.0)) ; physics: >30t forward army hands off to main-army convoy pacing
+                                   (fl<= rspread0 (fl+ reinf-cohere-r 4.0)))) ; physics: regroup scattered newly hatched home waves before promoting
                           (and (>= n-reinf0 4) (fl<= rspread0 reinf-cohere-r))) ; pro-data: >=4 units required for spread promotion
                       (not home-breach?)
                       (or (>= sup-used-0 184) ; pro-data: >=184 near-maxout supply releases regroup immediately
@@ -5079,6 +5099,9 @@
           (not home-breach?)
           (not corridor-blocked?)
           (fl<= (dist2d rcx0 rcy0 mvx0 mvy0) CONVOY-LINK-DIST-TILES)
+          (or (not offbase-main-under-fire-14t?)
+              (and (fl>= rsup0 CONVOY-MIN-SUPPLY) ; pro-data: require >=6.0 sup cohesive wave before merging into <=14t enemy fire
+                   (fl<= rspread0 reinf-cohere-r)))
           (fl<= rspread0 (fl+ reinf-cohere-r 6.0))) ; physics: <=14.0t cohesive physical rendezvous links up even from retreat
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
@@ -5112,7 +5135,9 @@
          (fl+ as (flmax 0.5 (fp-entry-sup ee))))) ; physics: >=0.5 minimum unit supply quantum
      (when (and (pair? arrived-16)
                 (or (and (= (length arrived-16) (length reinf-entries0))
-                         (fl>= rsup0 reinf-wave-floor-0))
+                         (fl>= rsup0 reinf-wave-floor-0)
+                         (or (not offbase-main-under-fire-14t?)
+                             (fl<= rspread0 (fl+ reinf-cohere-r 4.0)))) ; physics: cohesive wave arrival outside trickle
                     (and (fl<= reinf-wave-floor-0 CONVOY-MIN-SUPPLY)
                          (>= (length arrived-16) 4) ; pro-data: >=4-unit FP8 arrival batch prevents single-file trickle
                          (or (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
@@ -5124,6 +5149,9 @@
           (pair? reinf-entries0)
           (not home-breach?)
           (not corridor-blocked?)
+          (not offbase-main-under-fire-14t?) ; physics: never merge distant ungrouped wave directly into <=14t enemy fire
+          (or (not main-offbase-pre?)
+              (fl<= rspread0 (fl+ reinf-cohere-r 4.0))) ; physics: off-base merge requires cohesive grouped wave
           (fl>= rsup0 reinf-wave-floor-0)
           (fl<= (dist2d rcx0 rcy0 mvx0 mvy0)
                 (if (point-in-own-territory? mcx0 mcy0 base-pts) 30.0 24.0))) ; physics: 30.0t own-base vs 24.0t out-of-combat link-up
@@ -5486,7 +5514,8 @@
                 (append (list outer-exp-1 outer-exp-2
                               nav-enemy-third-xy nav-enemy-fourth-xy nav-enemy-fifth-xy)
                         vis-outer-th-pts
-                        owm-outer-th-pts)))
+                        owm-outer-th-pts
+                        (list nav-enemy-nat-xy))))
       (define dedup-cands
         (for/fold ([acc '()] #:result (reverse acc)) ([pt (in-list raw-cands)])
           (define px (to-fl (car pt) global-enemy-main-x))
@@ -5554,6 +5583,37 @@
            (if (fl>= (dist2d (car c1) (cdr c1) global-enemy-main-x global-enemy-main-y)
                      (dist2d (car c2) (cdr c2) global-enemy-main-x global-enemy-main-y))
                c1 c2))))
+  ;; W64-P1-4: Extract OWM enemy unit counts for VikingAssault 90s/OWM fog landing guard
+  (define owm-enemy-unit-counts
+    (let* ([sum0 (cond [(opponent-world-summary? owm) owm]
+                       [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
+                       [else #f])]
+           [uht (if (opponent-world-summary? sum0)
+                    (opponent-world-summary-known-unit-counts sum0)
+                    (hasheq))]
+           [ku (and (opponent-world-model? owm)
+                    (opponent-world-model-known-units owm))])
+      (cond
+        [(and (or (not (hash? uht)) (zero? (hash-count uht)))
+              (or (not (hash? ku)) (zero? (hash-count ku))))
+         (hasheq)]
+        [(and (hash? uht) (or (not (hash? ku)) (zero? (hash-count ku))))
+         uht]
+        [else
+         (define acc (make-hasheq))
+         (when (hash? uht)
+           (for ([(k v) (in-hash uht)])
+             (when (and (symbol? k) (real? v) (> v 0))
+               (hash-set! acc k (inexact->exact (truncate v))))))
+         (when (hash? ku)
+           (define ku-cnts (make-hasheq))
+           (for ([rec (in-hash-values ku)])
+             (define ts (tracked-enemy-unit-type rec))
+             (when (symbol? ts)
+               (hash-set! ku-cnts ts (+ (hash-ref ku-cnts ts 0) 1))))
+           (for ([(k v) (in-hash ku-cnts)])
+             (hash-set! acc k (max v (hash-ref acc k 0)))))
+         acc])))
   (hash-set! (squad-registry-tether-map reg) 0
              (hasheq 'base-x (car home-xy)
                      'base-y (cdr home-xy)
@@ -5572,6 +5632,7 @@
                                       (owm-tactical-context-hidden-cloak-risk? owm-ctx))
                      'owm-tech-entropy nav-owm-entropy
                      'owm-enemy-staleness-sec nav-owm-enemy-staleness-sec
+                     'owm-enemy-unit-counts owm-enemy-unit-counts
                      'believed-enemy-army-supply (estimate-believed-enemy-army-supply fp owm silence-decay)
                      'est-win-prob est-win-prob-sweep
                      'vis-enemy-mobile-sup vis-enemy-mobile-sup
@@ -5749,23 +5810,26 @@
                                 (fl>= chosen-sup MULTIPRONG-MIN-COHORT-SUPPLY))))
               (for ([ee (in-list chosen)])
                 (assign-tag! reg (fp-entry-tag ee) target-prong frame)))))))
-    ;; W49-OPEN-5, W55-P0-3 & W61-P1-3D: Midgame (5:30-11:30, >=34 sup) + Mid/Late-Game (>=8:00, >=44 sup)
-    ;; + Unbreached 3+ Base Zerg (>=40 combat sup, pooled main+staging) CG 2 Outer-Base Counter-Harass Prong
+    ;; W49-OPEN-5, W55-P0-3, W61-P1-3D & W64-P1-4: Midgame (5:30-11:30, >=34 sup) + Mid/Late-Game (>=8:00, >=44 sup)
+    ;; + Unbreached 2+ Base Zerg (>=36 combat sup, pooled main+staging) non-Mutalisk CG 2 Flank Prong
     (let* ([eff-army-sup (flmax mp-msup total-combat-sup)]
-           [zerg-3base-unbreached?
+           [zerg-midgame-unbreached?
             (and (memq my-race '(Zerg zerg))
-                 (>= (length base-pts) 3) ; pro-data: >=3 bases unbreached Zerg macro economy
+                 (>= (length base-pts) 2) ; pro-data: >=2 bases (2-3+ base midgame Zerg economy)
                  (not home-breach?))]
            [zerg-runby-reinf-ents
-            (if zerg-3base-unbreached?
+            (if zerg-midgame-unbreached?
                 (filter (lambda (ee) (not (unit-staging-hold? ee))) mp-reinf-ents)
                 '())]
            [zerg-pooled-sup (fl+ mp-msup mp-rsup)]
+           [main-frag-commit-now?
+            (and (eq? (squad-record-state (hash-ref (squad-registry-squads reg) 'main-army)) 'commit)
+                 (fl> mp-msp80 (fl+ mp-cohere-r 6.0)))] ; physics: do not peel flank pack from a fragmented committing main-army
            [zerg-3base-runby-ok?
-            (and zerg-3base-unbreached?
-                 (>= frame MIDGAME-RUNBY-START-FRAME)
-                 (fl>= eff-army-sup 40.0) ; pro-data: >=40.0 combat supply unlocks 3+ base Zerg CG 2 outer runby
-                 (fl>= zerg-pooled-sup 34.0))] ; pro-data: >=34.0 pooled main+staging supply leaves >=26..30 core after 4..8-sup raid
+            (and zerg-midgame-unbreached?
+                 (not main-frag-commit-now?)
+                 (fl>= eff-army-sup ZERG-FLANK-MIN-ARMY-SUP) ; pro-data: >=36.0 main combat army unlocks non-Mutalisk cg2 flank
+                 (fl>= zerg-pooled-sup ZERG-FLANK-MIN-ARMY-SUP))] ; pro-data: >=36.0 pooled supply retains core army after 6+ sup flank
            [midgame-runby-ok?
             (and (>= frame MIDGAME-RUNBY-START-FRAME)
                  (<= frame MIDGAME-RUNBY-END-FRAME)
@@ -5853,26 +5917,32 @@
                          (if (memq (fp-entry-sym ee) '(zergling baneling roach))
                              (fl+ fs (flmax 0.5 (fp-entry-sup ee))) ; physics: >=0.5 minimum unit supply quantum
                              fs))]
-                      ;; W63-P1-3: Proportional 10..15% fast melee/roach runby allocation (no fixed 8-sup ceiling)
+                      ;; W63-P1-3 & W64-P1-4: Proportional 10..15% fast mobile Ling/Roach/Baneling flank allocation
                       [z-prop-max-sup
-                       (flmax 8.0 ; pro-data: >=8.0 sup floor fits 4 Roaches or 6..16 Lings at 40..55 supply
-                              (flmin (fl* 0.15 (flmax z-fast-sup eff-army-sup)) ; governor-param: 15% proportional fast melee/roach supply
+                       (flmax 8.0 ; pro-data: >=8.0 sup floor fits >=6.0-sup Ling/Bane/Roach or 4-Roach flank pack at 36+ supply
+                              (flmin (fl* 0.15 (flmax z-fast-sup eff-army-sup)) ; governor-param: 15% proportional fast mobile supply
                                      (fl* 0.25 zerg-pooled-sup)))] ; governor-param: <=25% of pooled combat supply preserves core army
                       [z-min-retain
-                       (flmin 30.0 (fl* 0.72 zerg-pooled-sup))]) ; governor-param: retain >=72% (up to 30+ sup) in main army
-                 (or (pick-runby-group '(zergling) 6 3.0 z-prop-max-sup z-min-retain ; pro-data: >=6 Zerglings (3.0+ sup) CG 2 raid
+                       (flmin 28.0 (fl* 0.72 zerg-pooled-sup))]) ; governor-param: retain >=72% (up to 28+ sup) in main army
+                 (or (pick-runby-group '(zergling) 12 ZERG-FLANK-MIN-COHORT-SUP z-prop-max-sup z-min-retain ; pro-data: >=12 Lings (6.0+ sup) CG 2 flank
                                        #:pool z-pool #:pool-sup zerg-pooled-sup
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0) ; physics: 14.0t non-engaged peel guard
-                     (pick-runby-group '(zergling baneling) 6 3.0 z-prop-max-sup z-min-retain ; pro-data: >=6 Ling/Bane CG 2 raid
+                     (pick-runby-group '(zergling baneling) 8 ZERG-FLANK-MIN-COHORT-SUP z-prop-max-sup z-min-retain ; pro-data: >=8 Ling/Bane (6.0+ sup) CG 2 flank
                                        #:pool z-pool #:pool-sup zerg-pooled-sup #:prefer-light? #t
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0)
                      (pick-runby-group '(zergling baneling roach) LATE-COUNTER-HARASS-MIN-UNITS
-                                       4.0 z-prop-max-sup z-min-retain ; pro-data: >=4 mixed Ling/Bane/Roach (4.0+ sup) CG 2 raid
+                                       ZERG-FLANK-MIN-COHORT-SUP z-prop-max-sup z-min-retain ; pro-data: >=4 mixed Ling/Bane/Roach (6.0+ sup) CG 2 flank
                                        #:pool z-pool #:pool-sup zerg-pooled-sup #:prefer-light? #t
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0)
                      (pick-runby-group '(roach) LATE-COUNTER-HARASS-MIN-UNITS
-                                       8.0 z-prop-max-sup z-min-retain ; pro-data: >=4 Roaches (8.0+ sup) CG 2 raid
+                                       8.0 z-prop-max-sup z-min-retain ; pro-data: >=4 Roaches (8.0+ sup) CG 2 flank
                                        #:pool z-pool #:pool-sup zerg-pooled-sup
+                                       #:ignore-tenure? #t #:combat-guard-dist 14.0)
+                     (pick-runby-group '(zergling) 6 3.0 z-prop-max-sup z-min-retain ; pro-data: fallback >=6 Lings (3.0+ sup) when <12 Lings clustered
+                                       #:pool z-pool #:pool-sup zerg-pooled-sup
+                                       #:ignore-tenure? #t #:combat-guard-dist 14.0)
+                     (pick-runby-group '(zergling baneling) 6 3.0 z-prop-max-sup z-min-retain ; pro-data: fallback >=6 Ling/Bane (3.0+ sup)
+                                       #:pool z-pool #:pool-sup zerg-pooled-sup #:prefer-light? #t
                                        #:ignore-tenure? #t #:combat-guard-dist 14.0)))))
         (define late-chosen
           (and (not zerg-3base-chosen)
@@ -6158,6 +6228,33 @@
     (entries-centroid-and-supply reinf-ents-now (car stage-anchor) (cdr stage-anchor)))
   (define main-engaged-now?
     (entries-have-active-combat-within? main-ents-now 22.0)) ; physics: 22.0t active enemy engagement horizon
+  ;; W64-P1-4: Clamp any off-base reinforcement/regroup muster anchor strictly outside <=14.0t enemy weapon range
+  (define (clamp-muster-outside-enemy-14t cand-xy fallback-xy)
+    (define px (car cand-xy))
+    (define py (cdr cand-xy))
+    (if (not (fp-active-enemy-combat-within? fp px py OFFBASE-MUSTER-ENEMY-CLEAR-DIST))
+        cand-xy
+        (let* ([near-ec
+                (for/fold ([best #f] [bd 16.0] #:result best) ; physics: 16.0t nearest active enemy combat scan
+                          ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) px py 16.0))])
+                  (if (and (not (fp-entry-bldg? ee))
+                           (fp-entry-combat? ee)
+                           (not (entry-is-hallucination? ee)))
+                      (let ([d0 (dist2d px py (fp-entry-x ee) (fp-entry-y ee))])
+                        (if (fl< d0 bd) (values ee d0) (values best bd)))
+                      (values best bd)))])
+          (if (not near-ec)
+              fallback-xy
+              (let* ([ex0 (fp-entry-x near-ec)]
+                     [ey0 (fp-entry-y near-ec)]
+                     [dx (fl- (car fallback-xy) ex0)]
+                     [dy (fl- (cdr fallback-xy) ey0)]
+                     [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                     [sx (clamp-fl (fl+ ex0 (fl* OFFBASE-MUSTER-SAFE-STANDOFF (fl/ dx dd))) 8.0 248.0)]
+                     [sy (clamp-fl (fl+ ey0 (fl* OFFBASE-MUSTER-SAFE-STANDOFF (fl/ dy dd))) 8.0 248.0)])
+                (if (fp-active-enemy-combat-within? fp sx sy OFFBASE-MUSTER-ENEMY-CLEAR-DIST)
+                    fallback-xy
+                    (cons sx sy)))))))
   (define convoy-rear-stage-xy
     (let* ([sdx (fl- (car stage-anchor) mvx)]
            [sdy (fl- (cdr stage-anchor) mvy)]
@@ -6168,8 +6265,8 @@
                 (cons (fl+ mvx (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdx sd)))
                       (fl+ mvy (fl* CONVOY-REAR-STAGING-OFFSET-TILES (fl/ sdy sd)))))])
       (if (fp-active-enemy-combat-within? fp (car cand-xy) (cdr cand-xy) 18.0) ; physics: 18.0t flank ambush fallback to safe stage-anchor
-          stage-anchor
-          cand-xy)))
+          (clamp-muster-outside-enemy-14t stage-anchor home-xy)
+          (clamp-muster-outside-enemy-14t cand-xy stage-anchor))))
 
   ;; W62-P1-4A & W62-P1-4C: Compute >=8.5t Protoss Observer anti-cloak standoff & record CG 2 / CG 9 dispatches
   (define obs-cloak-standoff-xy
@@ -6335,12 +6432,31 @@
               [(pair? outer-obs-patrol-alist) (cdr (car outer-obs-patrol-alist))]
               [else stage-anchor])]
            [(eq? sid 'reinforce-staging)
+            (define main-offbase-under-fire?
+              (and (pair? main-ents-now)
+                   (not home-breach?)
+                   (not skirmish-mode?)
+                   (not (eq? posture 'cheese-commit))
+                   (not zero-army-endgame-cleanup?)
+                   (not winning-endgame-sweep-active?)
+                   (not (point-in-own-territory? mvx mvy base-pts))
+                   (fp-active-enemy-combat-within? fp mvx mvy OFFBASE-MUSTER-ENEMY-CLEAR-DIST)))
             (cond
               [(or home-def-trickle-muster-hold? hd-early-wipe-latched? hd-def-outnumbered-latched?) rear-muster-anchor]
               [(or post-retreat-rally-hold? offensive-rally-muster-hold?) stage-anchor]
+              [main-offbase-under-fire?
+               (if (and (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
+                        (not (memq main-cur-order '(retreat regroup)))
+                        (not convoy-corridor-blocked?)
+                        (fl<= sp80 cohere-r)
+                        (fl>= releasable-sup sq-wave-min-sup))
+                   convoy-rear-stage-xy
+                   stage-anchor)]
               [(and convoy-ready?
                     (not main-active-front?))
-               (cons mvx mvy)]
+               (if (and (not home-breach?) (not skirmish-mode?) (not (eq? posture 'cheese-commit)))
+                   (clamp-muster-outside-enemy-14t (cons mvx mvy) convoy-rear-stage-xy)
+                   (cons mvx mvy))]
               [(and (pair? main-ents-now)
                     (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
                     (not (memq main-cur-order '(retreat regroup)))
@@ -8414,7 +8530,7 @@
          (and (memq sid '(main-army home-defense))
               (not skirmish-mode?)
               (not last-th-existential-breach?)
-              (fl<= vanguard-enemy-dist 16.5) ; physics: <=16.5t approaching burrowed minefield (no drop-out after 12t step-back)
+              (fl<= vanguard-enemy-dist 19.5) ; physics: <=19.5t approaching burrowed minefield (no drop-out after 14t step-back)
               (let* ([local-vg-ents
                       (let ([near (filter (lambda (ae)
                                             (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) sq-vx sq-vy) 16.0)) ; physics: <=16.0t local vanguard approaching minefield
@@ -8436,9 +8552,9 @@
                               [seen-wm (make-hasheqv)]
                               [wm-pts
                                (for/fold ([acc '()])
-                                         ([ee (in-list (append (fp-grid-query-radius eg-wm sq-vx sq-vy 17.0) ; physics: 17.0t vanguard approach mine scan
-                                                               (fp-grid-query-radius eg-wm cx cy 17.0) ; physics: 17.0t combat approach mine scan
-                                                               (fp-grid-query-radius eg-wm eval-x eval-y 10.0)))])
+                                         ([ee (in-list (append (fp-grid-query-radius eg-wm sq-vx sq-vy 20.0) ; physics: 20.0t vanguard approach mine scan
+                                                               (fp-grid-query-radius eg-wm cx cy 20.0) ; physics: 20.0t combat approach mine scan
+                                                               (fp-grid-query-radius eg-wm eval-x eval-y 12.0)))])
                                (define etag (fp-entry-tag ee))
                                (define es (fp-entry-sym ee))
                                (if (and (eq? es 'widow-mine-burrowed)
@@ -8592,7 +8708,10 @@
        (define-values (offbase-drip-feed-muster-hold? offbase-drip-feed-muster-anchor)
          (if (not (and (eq? sid 'main-army)
                        (not skirmish-mode?)
-                       (not own-terr?)
+                       (or (not own-terr?)
+                           (and (not squad-home-raider-26?)
+                                (pair? base-pts)
+                                (fl> (min-dist-to-own-bases sq-vx sq-vy) 24.0))) ; physics: >24.0t forward approach outside home base
                        (not obj-in-own-terr?)
                        (not home-breach?)
                        (not last-th-existential-breach?)
@@ -8648,11 +8767,11 @@
                           (fl>= sim-trade-ratio 1.15))] ; governor-param: winning anchored Tank line holds front
                     [raw-drip-eligible?
                      (and (not anchored-tank-win?)
-                          (fl>= total-mobile-sup PRECONTACT-COHESION-MIN-SUPPLY)
+                          (fl>= total-mobile-sup OFFBASE-DRIP-FEED-MIN-MOBILE-SUP)
                           (fl< front-12t-sup (fl* 1.35 local-vis-enemy-threat-sup)) ; governor-param: front does not already overwhelm nearby enemy
                           (or (fl< front-local-ratio OFFBASE-DRIP-FEED-MIN-LOCAL-FRAC)
                               trailing-reinf-far?))]
-                    [drip-anchor
+                    [raw-drip-anchor
                      (and raw-drip-eligible?
                           (cond
                             [(and trailing-main-far? (pair? main-combat-ents))
@@ -8677,6 +8796,9 @@
                                     [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
                                (cons (clamp-fl (fl+ eval-x (fl* 16.0 (fl/ dx dd))) 8.0 248.0) ; physics: 16.0t forward muster standoff outside Blink Stalker range
                                      (clamp-fl (fl+ eval-y (fl* 16.0 (fl/ dy dd))) 8.0 248.0)))]))]
+                    [drip-anchor
+                     (and raw-drip-anchor
+                          (clamp-muster-outside-enemy-14t raw-drip-anchor stage-anchor))]
                     [timeout-until (hash-ref v-sweep-ht 'offbase-drip-timeout-until -9999)]
                     [hold-since (hash-ref v-sweep-ht 'offbase-drip-hold-since #f)])
                (cond
@@ -8699,6 +8821,11 @@
                                    (+ frame OFFBASE-DRIP-FEED-COOLDOWN-FRAMES))
                         (values #f #f))
                       (values #t drip-anchor))]))))
+       (when (eq? sid 'main-army)
+         (define tm-df (hash-ref (squad-registry-tether-map reg) 0 #f))
+         (when (hash? tm-df)
+           (hash-set! (squad-registry-tether-map reg) 0
+                      (hash-set tm-df 'offbase-drip-feed-muster-hold? offbase-drip-feed-muster-hold?))))
 
        ;; W48-OPEN-1: Active 'cheese-commit with viable early aggression (>=4.0 combat supply OR
        ;; >=0.55 push/win confidence with >=2.0 supply) and unbreached Main immediately commits
@@ -9103,11 +9230,21 @@
             [winning-sweep-force-commit? 'commit]
             [(eq? sid 'reinforce-staging)
              (void convoy-staged-at-rear-pocket?)
+             (define reinf-offbase-target-hot?
+               (and (pair? main-ents-now)
+                    (not home-breach?)
+                    (not skirmish-mode?)
+                    (not (eq? posture 'cheese-commit))
+                    (not zero-army-endgame-cleanup?)
+                    (not winning-endgame-sweep-active?)
+                    (not (point-in-own-territory? mvx mvy base-pts))
+                    (fp-active-enemy-combat-within? fp mvx mvy OFFBASE-MUSTER-ENEMY-CLEAR-DIST)))
              (cond
                [abandoned-proxy-reinforce? 'retreat]
                [(or post-retreat-rally-hold? home-def-trickle-muster-hold? hd-early-wipe-latched? hd-def-outnumbered-latched? offensive-rally-muster-hold?) 'regroup]
                [(and convoy-ready?
                      (not main-active-front?)
+                     (not reinf-offbase-target-hot?) ; physics: regroup at forward muster before entering <=14t enemy weapon range
                      (not (memq main-cur-order '(retreat regroup)))
                      (not (eq? eff-rec 'retreat)))
                 'commit]

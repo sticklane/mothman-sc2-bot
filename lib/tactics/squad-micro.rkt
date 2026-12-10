@@ -20,6 +20,8 @@
          "combat-sim.rkt"
          "squad-registry.rkt"
          "squad-abilities.rkt"
+         (only-in "unit-mode-micro.rkt"
+                  unit-mode-tracker-set-owm-enemy-counts!)
          "order-ledger.rkt"
          "concave-positioning.rkt")
 
@@ -3271,8 +3273,55 @@
        (and (not tank-standoff-off)
             (compute-convoy-anchor-paced-target fp sid st (or all-squad-tags tags) pace-goal-x pace-goal-y home-x home-y
                                                 #:nav-meta nav-meta)))
-     (define raw-tx (if convoy-pace-off (vector-ref convoy-pace-off 0) base-raw-tx))
-     (define raw-ty (if convoy-pace-off (vector-ref convoy-pace-off 1) base-raw-ty))
+     (define raw-tx0 (if convoy-pace-off (vector-ref convoy-pace-off 0) base-raw-tx))
+     (define raw-ty0 (if convoy-pace-off (vector-ref convoy-pace-off 1) base-raw-ty))
+     ;; W64-P1-4: Keep off-base 'reinforce-staging and drip-feed muster-held 'main-army staging outside <=14.0t enemy weapon range
+     (define offbase-reinf-muster-guard?
+       (and (eq? sid 'reinforce-staging)
+            (memq st '(stage regroup))
+            (not urgent-retreat-off?)
+            (not (and fp (fp-enemy-near-th-26? fp)))
+            (not (and (hash? nav-meta)
+                      (or (eq? (hash-ref nav-meta 'winning-endgame-sweep-active? #f) #t)
+                          (eq? (hash-ref nav-meta 'zero-army-endgame-cleanup? #f) #t))))))
+     (define offbase-main-drip-muster?
+       (and (eq? sid 'main-army)
+            (eq? st 'stage)
+            (hash? nav-meta)
+            (eq? (hash-ref nav-meta 'offbase-drip-feed-muster-hold? #f) #t)
+            (not (and fp (fp-enemy-near-th-26? fp)))
+            (not (and fp
+                      (ormap (lambda (t)
+                               (define u (fp-ally-unit-by-tag fp t))
+                               (and u (eq? (uh-sym u) 'colossus)))
+                             tags))))) ; physics: never issue raw forward batch-move on Colossus army under siege/Tempest rear-leash
+     (define offbase-muster-point-blank?
+       (and fp
+            (fp-active-enemy-combat-within? fp (squad-view-centroid-x sv) (squad-view-centroid-y sv) 9.0))) ; physics: <=9.0t point-blank self-defense
+     (define-values (raw-tx raw-ty)
+       (if (and offbase-reinf-muster-guard?
+                (not offbase-muster-point-blank?)
+                fp
+                (fp-active-enemy-combat-within? fp raw-tx0 raw-ty0 14.0)) ; physics: <=14.0t enemy weapon range around forward muster
+           (let* ([near-ec
+                   (for/fold ([best #f] [bd 16.0] #:result best) ; physics: 16.0t nearest enemy combat scan
+                             ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) raw-tx0 raw-ty0 16.0))])
+                     (if (and (not (fp-entry-bldg? ee))
+                              (fp-entry-combat? ee)
+                              (not (fp-entry-hallucination? ee)))
+                         (let ([d0 (dist2d raw-tx0 raw-ty0 (fp-entry-x ee) (fp-entry-y ee))])
+                           (if (fl< d0 bd) (values ee d0) (values best bd)))
+                         (values best bd)))])
+             (if (not near-ec)
+                 (values raw-tx0 raw-ty0)
+                 (let* ([ex0 (fp-entry-x near-ec)]
+                        [ey0 (fp-entry-y near-ec)]
+                        [dx (fl- home-x ex0)]
+                        [dy (fl- home-y ey0)]
+                        [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+                   (values (clamp-playable (fl+ ex0 (fl* 15.5 (fl/ dx dd)))) ; physics: 15.5t safe muster standoff outside 14.0t weapon range
+                           (clamp-playable (fl+ ey0 (fl* 15.5 (fl/ dy dd))))))))
+           (values raw-tx0 raw-ty0)))
      (define home-def-worker-rush-clamp?
        (and (eq? sid 'home-defense)
             fp
@@ -3386,6 +3435,8 @@
            (and tank-standoff-off #t)
            (and harass-flank-wp #t)
            (and (eq? sid 'reinforce-staging) (< (length tags) 4)) ; pro-data: <4-tag high-supply reinforce dispatches via Move
+           (and (or offbase-reinf-muster-guard? offbase-main-drip-muster?)
+                (not offbase-muster-point-blank?)) ; physics: regroup at muster via batch-move instead of streaming A-move into enemy fire
            (and convoy-pace-off (vector-ref convoy-pace-off 4) (not home-def-enemy-22t?))
            (eq? sid 'recon-scout)
            (and choke-door-tag (= (length tags) 1) (= (car tags) choke-door-tag)
@@ -3966,6 +4017,48 @@
                                  (fl+ wcy (fl* 3.5 (fl/ dyh dh)))))))
         (if merge-non-ws? '() non-ws)])]))
 
+;; Ensures any MOVE (16) batch containing a Colossus within 18.5t of enemy Siege Tanks
+;; or Tempests never steps any Colossus inward toward artillery fire (applies to both
+;; hazard-dodge lateral splits and normal movement commands).
+(define (clamp-colossus-artillery-safe-move-xy fp tags tx ty scx scy)
+  (if (and fp (pair? tags) (> (fp-ally-count fp 'colossus) 0))
+      (let* ([col-us
+              (filter-map (lambda (t)
+                            (define u (fp-ally-unit-by-tag fp t))
+                            (and u (eq? (uh-sym u) 'colossus) u))
+                          tags)]
+             [any-dive? #f]
+             [furthest-pair
+              (and (pair? col-us)
+                   (for/fold ([best #f] [max-d0 0.0] #:result best)
+                             ([cu (in-list col-us)])
+                     (define-values (cx0 cy0) (uh-xy cu scx scy))
+                     (for/fold ([b2 best] [md2 max-d0])
+                               ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) cx0 cy0 18.5))]
+                                #:when (memq (fp-entry-sym ee) '(siege-tank-sieged tempest)))
+                       (define aex (fp-entry-x ee))
+                       (define aey (fp-entry-y ee))
+                       (define d0 (dist2d cx0 cy0 aex aey))
+                       (when (and (fl<= d0 18.5) (fl> (fl- d0 (dist2d tx ty aex aey)) 0.35)) ; physics: >=0.35t inward step on any Colossus
+                         (set! any-dive? #t))
+                       (if (and (fl<= d0 18.5) (fl> d0 md2))
+                           (values (vector cx0 cy0 aex aey d0) d0)
+                           (values b2 md2)))))])
+        (if (and any-dive? furthest-pair)
+            (let* ([cx0 (vector-ref furthest-pair 0)]
+                   [cy0 (vector-ref furthest-pair 1)]
+                   [aex (vector-ref furthest-pair 2)]
+                   [aey (vector-ref furthest-pair 3)]
+                   [d0  (vector-ref furthest-pair 4)]
+                   [ox (fl- cx0 aex)]
+                   [oy (fl- cy0 aey)]
+                   [od (flmax 1.0 (flsqrt (fl+ (fl* ox ox) (fl* oy oy))))]
+                   [safe-r (fl+ d0 1.2)]) ; physics: +1.2t beyond furthest Colossus ensures ALL Colossi step outward from artillery
+              (values (clamp-playable (fl+ aex (fl* safe-r (fl/ ox od))))
+                      (clamp-playable (fl+ aey (fl* safe-r (fl/ oy od))))))
+            (values tx ty)))
+      (values tx ty)))
+
 ;; W56-P0-1: Shared Priority-0 Active AoE Hazard Dodge & Parasitic-Bomb Flyer Peel
 ;; Runs BEFORE step-squad-abilities! so units standing inside PsiStorm, Ravager Bile,
 ;; Liberator AG, Purification Nova, Nuke, or Parasitic Bomb always dodge first with
@@ -4254,10 +4347,12 @@
                         (>= (length affected) 4)
                         (>= (length left-tags) min-wing-sz)
                         (>= (length right-tags) min-wing-sz))
+                   (define-values (elx ely) (clamp-colossus-artillery-safe-move-xy fp left-tags lx ly scx scy))
+                   (define-values (erx ery) (clamp-colossus-artillery-safe-move-xy fp right-tags rx ry scx scy))
                    (emit-haz! (tactical-command-batch sid 'viewport-box #t 'batch-move 'move
-                                                      left-tags 0 lx ly #f))
+                                                      left-tags 0 elx ely #f))
                    (emit-haz! (tactical-command-batch sid 'viewport-box #t 'batch-move 'move
-                                                      right-tags 0 rx ry #f))
+                                                      right-tags 0 erx ery #f))
                    (set! emitted-any? #t)]
                   [else
                    (define l-min-hz-d
@@ -4270,11 +4365,14 @@
                      (if (fl> (flabs (fl- l-min-hz-d r-min-hz-d)) 0.75) ; physics: prefer lateral wing clearer of 2nd Storm
                          (fl> l-min-hz-d r-min-hz-d)
                          (>= (length left-tags) (length right-tags))))
+                   (define aff-tags (map uh-tag affected))
+                   (define-values (eax eay)
+                     (clamp-colossus-artillery-safe-move-xy fp aff-tags
+                                                            (if use-left? lx rx)
+                                                            (if use-left? ly ry)
+                                                            scx scy))
                    (emit-haz! (tactical-command-batch sid 'viewport-box #t 'batch-move 'move
-                                                      (map uh-tag affected) 0
-                                                      (if use-left? lx rx)
-                                                      (if use-left? ly ry)
-                                                      #f))
+                                                      aff-tags 0 eax eay #f))
                    (set! emitted-any? #t)])]))
            (when emitted-any?
              (hash-set! SQUAD-HAZARD-SPLIT-TABLE sq (cons frame cur-haz-centers)))
@@ -4449,15 +4547,19 @@
              raw-kind))
        (define ab-sym (if (eq? kind 'batch-attack-pos) 'attack (if (eq? raw-kind 'batch-attack-pos) 'move raw-ab-sym)))
        (define tags (if (eq? kind 'batch-attack-pos) non-unarmed-tags base-tags))
+       (define-values (eff-tx eff-ty)
+         (if (memq ab-sym '(move urgent-retreat))
+             (clamp-colossus-artillery-safe-move-xy fp tags tx ty scx scy)
+             (values tx ty)))
        (cond
          [(or (<= rem 0) (null? tags)) (void)]
-         [(point-in-safe-viewport? tx ty)
+         [(point-in-safe-viewport? eff-tx eff-ty)
           (try-emit!
-           (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 tx ty #f))]
+           (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 eff-tx eff-ty #f))]
          [(or (= (squad-record-last-offscreen-frame sq) frame)
               (>= (- frame (squad-record-last-offscreen-frame sq)) OFFSCREEN-SQUAD-CADENCE-FRAMES))
-          (define qx (quantize-minimap tx))
-          (define qy (quantize-minimap ty))
+          (define qx (quantize-minimap eff-tx))
+          (define qy (quantize-minimap eff-ty))
           ;; Full control-group minimap click issues to all unacted mobile members of the squad
           (define cg-tags
             (if (= (length raw-tags) (length vis-units))
@@ -4519,8 +4621,13 @@
             (define raw-wy (clamp-playable (fl+ tcy (fl* step-r (fl/ dy d)))))
             (define wx (flmax (fl- vcx hw) (flmin (fl+ vcx hw) raw-wx)))
             (define wy (flmax (fl- vcy hh) (flmin (fl+ vcy hh) raw-wy)))
+            (define-values (cwx cwy)
+              (if (eq? kind 'batch-move)
+                  (clamp-colossus-artillery-safe-move-xy fp tags wx wy scx scy)
+                  (values wx wy)))
             (when (or (not (eq? kind 'batch-move))
-                      (fl> (fl+ (fl* (fl- wx tcx) dx) (fl* (fl- wy tcy) dy)) 0.0)) ; physics: never emit viewport-clamped move that reverses retreat direction
+                      (and (fl= cwx wx) (fl= cwy wy) ; physics: never emit viewport-clamped move that reverses a rear Colossus into artillery fire
+                           (fl> (fl+ (fl* (fl- wx tcx) dx) (fl* (fl- wy tcy) dy)) 0.0))) ; physics: never emit viewport-clamped move that reverses retreat direction
               (try-emit!
                (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 wx wy #f))))]))
 
@@ -5275,11 +5382,12 @@
                (let* ([seen-mp '()]
                       [collect-mines!
                        (lambda (rx ry)
-                         (for ([mp (in-list (undetected-burrowed-mines-near fp rx ry 10.0))]) ; physics: 10.0t combat approach mine scan
+                         (for ([mp (in-list (undetected-burrowed-mines-near fp rx ry 13.5))]) ; physics: 13.5t combat approach mine scan
                            (unless (for/or ([sp (in-list seen-mp)])
                                      (fl<= (dist2d (car sp) (cdr sp) (car mp) (cdr mp)) 0.5))
                              (set! seen-mp (cons mp seen-mp)))))]
                       [_ (collect-mines! scx scy)]
+                      [_ (collect-mines! ex ey)]
                       [_ (for ([mu (in-list raw-melee)])
                            (define-values (mux muy) (uh-xy mu scx scy))
                            (collect-mines! mux muy))])
@@ -5827,7 +5935,13 @@
               1 ; governor-param: reserve 1 batch for active stutter-step / Colossus rear-leash / escort Prism / Observer
               0))) ; physics: 0 reserved batches when no secondary cohort is active
 
-       (when (and (> rem 0) (pair? dive-inward-units))
+       (when (and (> rem 0)
+                  (pair? dive-inward-units)
+                  ;; Never emit same-tick inward MOVE(16) alongside a Colossus rear-leash MOVE(16) on the same squad
+                  ;; (otherwise selection-batcher averages both same-squad MOVE(16) intents and pulls Colossi inward!)
+                  (not (and (pair? final-cooling-units)
+                            (not hold-backline-only?)
+                            (ormap (lambda (u) (eq? (uh-sym u) 'colossus)) final-cooling-units))))
          (define dn (exact->inexact (length dive-inward-units)))
          (define-values (dcx dcy rsum)
            (for/fold ([sx 0.0] [sy 0.0] [sr 0.0]) ([u (in-list dive-inward-units)])
@@ -7167,6 +7281,12 @@
 
   (define nav-meta
     (and (squad-registry? reg) (hash-ref (squad-registry-tether-map reg) 0 #f)))
+  (when (and (squad-ability-state? ability-st) (hash? nav-meta)
+             (or (not (frame-perception? fp)) (eq? (frame-perception-race fp) 'Terran)))
+    (define owm-uc (hash-ref nav-meta 'owm-enemy-unit-counts #f))
+    (when (and (hash? owm-uc) (not (zero? (hash-count owm-uc))))
+      (unit-mode-tracker-set-owm-enemy-counts!
+       (squad-ability-state-mode-tracker ability-st) owm-uc b-frame)))
   (define eff-home-x
     (to-fl (and (hash? nav-meta) (hash-ref nav-meta 'base-x #f)) SC2-DEFAULT-HOME-BASE-X))
   (define eff-home-y

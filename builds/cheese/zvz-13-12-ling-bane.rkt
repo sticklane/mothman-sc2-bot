@@ -36,7 +36,7 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 15
-   #:release-at 390.0
+   #:release-at 240.0
    #:max-bases 2
    #:comp ([baneling 0.35] [zergling 0.35] [roach 0.30])
    #:tech-chain (spine-crawler baneling-nest roach-warren evolution-chamber lair)
@@ -51,5 +51,5 @@
    #:proxy-buildings ()
    #:hit-trigger (#:min-combat-supply 10 #:min-sec 168.0 #:unit baneling #:upgrade metabolic-boost)
    #:pull-workers 0
-   #:fallback-sec 390.0
+   #:fallback-sec 240.0
    #:followup ZvZ-16-HATCH-BANE-ROACH))

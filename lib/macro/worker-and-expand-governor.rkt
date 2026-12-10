@@ -1605,6 +1605,8 @@
                   (or graduated-early-pressure?
                       (>= frame WE-ZERG-3RD-HATCH-EARLY-FRAME)))
              (and graduated-early-pressure?
+                  (>= frame WE-ZERG-3RD-HATCH-BAIL-FRAME))
+             (and (>= (count-zerg-extra-tech-structures tot) ZERG-PRE3RD-MAX-EXTRA-TECH)
                   (>= frame WE-ZERG-3RD-HATCH-BAIL-FRAME)))
          (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
   ;; W55-P1-4B (#5185274 6 vs 12 bases): Past 8:00 (10752f), whenever unbreached at home
@@ -2907,6 +2909,104 @@
                   (>= (resource-ledger-avail-min ledger)
                       (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: funded econ-lead expand commits before top-off
              (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))) ; physics: >= 16*r_bases full mineral saturation
+
+  ;; W64-P0-3: Prune Stage-2 BO Protoss early (< 6:30, < 24 army sup) 3rd+ non-Gateway tech structures
+  ;; and Zerg pre-3rd-Hatchery 4th+ extra tech structures before Stage 3 expansion & workers run.
+  (when (or (and (eq? race 'Protoss)
+                 (< frame PROTOSS-EARLY-TECH-THROTTLE-FRAME)
+                 (< ally-army-sup PROTOSS-EARLY-TECH-MIN-ARMY-SUP))
+            (and (eq? race 'Zerg)
+                 (< t-bases 3) ; pro-data: pre-3rd Hatchery extra Zerg tech cap
+                 (not (memq posture '(defend-worker-rush cheese-commit)))))
+    (define cal-u-we (owm-calibrated-unit-counts owm))
+    (define kn-u-we (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+    (define kn-b-we (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+    (define (en-u-we s)
+      (max (ht-fl cal-u-we s 0.0)
+           (ht-fl kn-u-we s 0.0)
+           (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp s)) 0.0)))
+    (define (en-b-we s)
+      (max (ht-int kn-b-we s 0)
+           (if (frame-perception? fp) (fp-enemy-count fp s) 0)))
+    (define confirmed-cloak-we?
+      (or (and (frame-perception? fp) (pair? (frame-perception-enemy-cloaked-or-burrowed fp)))
+          (for/or ([s (in-list '(dark-templar banshee ghost lurker lurker-mp lurker-burrowed
+                                 lurker-mp-burrowed widow-mine widow-mine-burrowed))])
+            (>= (en-u-we s) 1.0)) ; physics: >= 1 confirmed cloaked/burrowed threat unit
+          (for/or ([bs (in-list '(dark-shrine ghost-academy lurker-den lurker-den-mp))])
+            (> (en-b-we bs) 0))))
+    (define confirmed-air-we?
+      (or (for/or ([s (in-list '(mutalisk battlecruiser carrier tempest brood-lord broodlord mothership
+                                 void-ray voidray phoenix oracle banshee liberator liberator-ag
+                                 viking viking-fighter corruptor))])
+            (>= (en-u-we s) 1.0)) ; physics: >= 1 confirmed enemy combat air unit
+          (for/or ([bs (in-list '(spire greater-spire fleet-beacon fusion-core stargate starport-techlab))])
+            (> (en-b-we bs) 0))))
+    (define urgent-spire-we?
+      (or (for/or ([s (in-list '(battlecruiser carrier tempest brood-lord broodlord mothership mutalisk void-ray voidray))])
+            (>= (en-u-we s) 1.0)) ; physics: >= 1 confirmed capital/mass-air unit unlocks urgent Spire
+          (> (+ (en-b-we 'spire) (en-b-we 'greater-spire) (en-b-we 'fleet-beacon) (en-b-we 'fusion-core)) 0)
+          (>= (en-b-we 'stargate) 2))) ; pro-data: >= 2 enemy Stargates unlocks urgent Spire
+    (define (refund-pruned-we! rq)
+      (set-resource-ledger-avail-min! ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
+      (set-resource-ledger-avail-gas! ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
+      (when (eq? (ledger-request-producer-slot rq) 'worker)
+        (define slots-we (resource-ledger-open-slots ledger))
+        (hash-set! slots-we 'worker (+ (ht-int slots-we 'worker 0) (max 1 (ledger-request-count rq))))))
+    (define (should-prune-req-we? rq extra-kept)
+      (define rid (ledger-request-id rq))
+      (and (memq (ledger-request-action-kind rq) '(build morph-bldg))
+           (if (eq? race 'Protoss)
+               (protoss-early-tech-throttled? race frame ally-army-sup tot rid
+                                              #:confirmed-cloak-threat? confirmed-cloak-we?
+                                              #:confirmed-air-threat? confirmed-air-we?
+                                              #:extra-active extra-kept
+                                              #:avail-min (max (macro-step-input-minerals input)
+                                                               (resource-ledger-avail-min ledger)))
+               (zerg-pre3rd-tech-throttled? race t-bases posture tot rid
+                                            #:urgent-spire? urgent-spire-we?
+                                            #:urgent-hydra? confirmed-air-we?
+                                            #:urgent-lair? (or confirmed-cloak-we? urgent-spire-we?)
+                                            #:extra-active extra-kept))))
+    (define (counts-toward-tech-we? rq)
+      (define rid (ledger-request-id rq))
+      (and (memq (ledger-request-action-kind rq) '(build morph-bldg))
+           (if (eq? race 'Protoss)
+               (protoss-non-gw-tech-bldg? rid)
+               (zerg-extra-tech-bldg? rid))))
+    (define rev-ords-we (reverse (resource-ledger-committed-orders ledger)))
+    (define-values (kept-ords-we extra-after-ords)
+      (for/fold ([acc '()] [ek 0]) ([rq (in-list rev-ords-we)])
+        (cond
+          [(should-prune-req-we? rq ek)
+           (refund-pruned-we! rq)
+           (values acc ek)]
+          [else
+           (values (cons rq acc)
+                   (if (counts-toward-tech-we? rq) (+ ek (max 1 (ledger-request-count rq))) ek))])))
+    (when (< (length kept-ords-we) (length rev-ords-we))
+      (set-resource-ledger-committed-orders! ledger kept-ords-we))
+    (define cur-resvs-we (resource-ledger-reservations ledger))
+    (define-values (kept-resvs-rev _ek2)
+      (for/fold ([acc '()] [ek extra-after-ords]) ([rv (in-list cur-resvs-we)])
+        (define rq (ledger-reservation-req rv))
+        (cond
+          [(should-prune-req-we? rq ek)
+           (values acc ek)]
+          [else
+           (values (cons rv acc)
+                   (if (counts-toward-tech-we? rq) (+ ek (max 1 (ledger-request-count rq))) ek))])))
+    (define kept-resvs-we (reverse kept-resvs-rev))
+    (when (< (length kept-resvs-we) (length cur-resvs-we))
+      (define-values (_cm _cg rebuilt-we)
+        (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-resvs-we)])
+          (define rq (ledger-reservation-req rv))
+          (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
+          (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
+          (values ncm ncg
+                  (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
+      (set-resource-ledger-reservations! ledger (reverse rebuilt-we))
+      (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))))
 
   (when expand-before-topoff?
     (try-commit-or-reserve-expansion!))

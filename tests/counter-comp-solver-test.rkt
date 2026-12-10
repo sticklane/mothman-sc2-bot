@@ -6804,6 +6804,286 @@
   (check-false (detect-early-tvp-3gate-chargelot-rush? inp-w63-tvp-late (hasheq 'zealot 2.0))
                "w63-p0-2-tvp8: Negative control - frame >= 7728 (>= 5:45) closes early Chargelot window"))
 
+;; =============================================================================
+;; Wave 64 Phase 2 Lane 1 (W64-P0-1): Pro Army-Size Supply-Density Ramp,
+;; M/G Income+Bank Stoichiometry Pairing, Geometric Footprint Crowding Scaling,
+;; Late Stalker/Tempest Caps, & Archon/Ultralisk/BroodLord/TvP-Ghost/Medivac Unblock
+;; =============================================================================
+(let ()
+  ;; 1. Continuous convex army-supply shadow price (`compute-army-supply-shadow-price`)
+  (define lam-s-40  (compute-army-supply-shadow-price 40.0 95.0))
+  (define lam-s-55  (compute-army-supply-shadow-price 55.0 120.0))
+  (define lam-s-90  (compute-army-supply-shadow-price 90.0 155.0))
+  (define lam-s-120 (compute-army-supply-shadow-price 120.0 190.0))
+  (define lam-s-125 (compute-army-supply-shadow-price 125.0 196.0))
+  (check-true (and (= lam-s-40 0.0) (= lam-s-55 0.0))
+              "w64-p0-1-s1: Army-supply shadow price lam-s stays 0.0 at <= 55 army supply (sub-maxout)")
+  (check-true (and (>= lam-s-90 40.0) (<= lam-s-90 65.0))
+              (format "w64-p0-1-s2: Army-supply shadow price lam-s ramps cleanly to 40..65 at 90 army supply (got ~a)" lam-s-90))
+  (check-true (and (>= lam-s-120 110.0) (<= lam-s-125 155.0) (> lam-s-125 lam-s-120) (> lam-s-120 lam-s-90))
+              (format "w64-p0-1-s3: Army-supply shadow price lam-s ramps monotonically to 110..155 at 120..125+ maxout (120=~a, 125=~a)"
+                      lam-s-120 lam-s-125))
+
+  ;; 2. M/G income + bank stoichiometry (`compute-funding-wait-horizon`)
+  (define inp-mg-tight
+    (mk-step-input #:frame 9000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 350 #:gas 180 #:supply-used 95 #:supply-cap 140
+                   #:mineral-harvesters 36 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'assimilator 4)))
+  (define inp-mg-surplus-3k
+    (mk-step-input #:frame 20000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 3000 #:gas 1000 #:supply-used 170 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 20
+                   #:ready-bldgs (hasheq 'nexus 5 'assimilator 8)))
+  (define inp-mg-surplus-8k
+    (mk-step-input #:frame 26000 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 8000 #:gas 2000 #:supply-used 195 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 20
+                   #:ready-bldgs (hasheq 'nexus 5 'assimilator 8)))
+  (define-values (_am1 _ag1 _nm1 _ng1 _th1 lam-m-tight lam-g-tight)
+    (compute-funding-wait-horizon inp-mg-tight #:m-rate-sec 28.0 #:g-rate-sec 10.0))
+  (define-values (_am2 _ag2 _nm2 _ng2 _th2 lam-m-3k lam-g-3k)
+    (compute-funding-wait-horizon inp-mg-surplus-3k #:m-rate-sec 42.0 #:g-rate-sec 14.0))
+  (define-values (_am3 _ag3 _nm3 _ng3 _th3 lam-m-8k lam-g-8k)
+    (compute-funding-wait-horizon inp-mg-surplus-8k #:m-rate-sec 42.0 #:g-rate-sec 14.0))
+  (check-true (and (> lam-m-tight 0.95)
+                   (>= lam-m-3k 0.22) (<= lam-m-3k 0.38)
+                   (>= lam-m-8k 0.20) (<= lam-m-8k 0.28)
+                   (< lam-g-8k 1.50))
+              (format "w64-p0-1-mg1: M/G stoichiometry keeps lam-m approx 1.0 tight (~a), decays smoothly to 0.22..0.35 on 3k..8kM (~a, ~a), and relaxes slack 2kG lam-g (~a)"
+                      lam-m-tight lam-m-3k lam-m-8k lam-g-8k))
+
+  ;; 3. Protoss army-size & bank curves (40 / 85 / 125 army supply, 500M / 3000M / 8000M):
+  ;;    Stalker decays sharply, Chargelot + Archon rise, PvP ground never bloats Tempest, and HT->Archon merges past 4 Storm HTs.
+  (define p-w64-rdy
+    (hasheq 'nexus 5 'gateway 10 'cybernetics-core 1 'twilight-council 1 'templar-archive 1
+            'robotics-facility 2 'robotics-bay 1 'stargate 2 'fleet-beacon 1 'assimilator 8))
+  (define p-w64-upgs
+    '(warp-gate-research charge blink psi-storm extended-thermal-lance
+      protoss-ground-weapons-2 protoss-ground-armor-2))
+  (define ed-pvp-w64 (hasheq 'zealot 18.0 'stalker 14.0 'immortal 6.0 'archon 6.0 'colossus 2.0))
+  (define inp-pvp-40
+    (mk-step-input #:frame 10000 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 500 #:gas 200 #:supply-used 100 #:supply-cap 160
+                   #:mineral-harvesters 44 #:gas-harvesters 16
+                   #:ready-bldgs p-w64-rdy
+                   #:units (hasheq 'probe 60 'stalker 10 'zealot 4 'immortal 3)
+                   #:researched-upgrades p-w64-upgs))
+  (define inp-pvp-85
+    (mk-step-input #:frame 18000 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 3000 #:gas 1000 #:supply-used 155 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 22
+                   #:ready-bldgs p-w64-rdy
+                   #:units (hasheq 'probe 70 'stalker 18 'zealot 12 'immortal 5 'archon 2)
+                   #:researched-upgrades p-w64-upgs))
+  (define inp-pvp-125
+    (mk-step-input #:frame 26000 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 8000 #:gas 2000 #:supply-used 195 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 22
+                   #:ready-bldgs p-w64-rdy
+                   #:units (hasheq 'probe 70 'stalker 22 'zealot 14 'immortal 6 'archon 2 'tempest 6)
+                   #:researched-upgrades p-w64-upgs))
+  (define sc-pvp-40  (score-candidate-combat-units inp-pvp-40  ed-pvp-w64 #:m-rate-sec 28.0 #:g-rate-sec 10.0))
+  (define sc-pvp-85  (score-candidate-combat-units inp-pvp-85  ed-pvp-w64 #:m-rate-sec 40.0 #:g-rate-sec 14.0))
+  (define sc-pvp-125 (score-candidate-combat-units inp-pvp-125 ed-pvp-w64 #:m-rate-sec 42.0 #:g-rate-sec 14.0))
+  (define mix-pvp-40  (compute-target-comp-mix 'Protoss sc-pvp-40  ed-pvp-w64 (hasheq) #:ready-bldgs p-w64-rdy #:avail-min 500  #:avail-gas 200  #:frame 10000))
+  (define mix-pvp-125 (compute-target-comp-mix 'Protoss sc-pvp-125 ed-pvp-w64 (hasheq) #:ready-bldgs p-w64-rdy #:avail-min 8000 #:avail-gas 2000 #:frame 26000))
+  (check-true (and (< (hash-ref sc-pvp-125 'stalker 0.0) (* 0.50 (hash-ref sc-pvp-40 'stalker 0.001)))
+                   (< (hash-ref mix-pvp-125 'stalker 0.0) (hash-ref mix-pvp-40 'stalker 0.0))
+                   (<= (hash-ref mix-pvp-125 'stalker 0.0) 0.10))
+              (format "w64-p0-1-p1: PvP Stalker decays from 40->125 supply (40=~a, 125=~a)"
+                      (hash-ref mix-pvp-40 'stalker 0.0) (hash-ref mix-pvp-125 'stalker 0.0)))
+  (check-true (and (>= (hash-ref mix-pvp-125 'archon 0.0) 0.14)
+                   (> (hash-ref mix-pvp-125 'archon 0.0) (hash-ref mix-pvp-40 'archon 0.0))
+                   (>= (hash-ref mix-pvp-125 'zealot 0.0) 0.18)
+                   (<= (hash-ref mix-pvp-125 'tempest 0.0) 0.10))
+              (format "w64-p0-1-p2: PvP 125sup elevates Archon+Chargelot and blocks ground-vs-ground Tempest bloat (mix=~a)" mix-pvp-125))
+  (check-true (> (hash-ref sc-pvp-85 'archon 0.0) (hash-ref sc-pvp-85 'stalker 0.0))
+              "w64-p0-1-p3: At 85 army supply / 3000M bank, Archon outscores Stalker in PvP")
+
+  ;; Archon HT-preserve deadlock fix: 6 live HTs with Psi Storm researched still merges excess HTs (> 4 preserved) into Archon
+  (define st-w64-arch (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w64-arch #t)
+  (define out-w64-arch
+    (step-macro-engine!
+     st-w64-arch
+     (mk-step-input #:frame 22000 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 4000 #:gas 1500 #:supply-used 180 #:supply-cap 200
+                    #:mineral-harvesters 48 #:gas-harvesters 20
+                    #:ready-bldgs p-w64-rdy
+                    #:open-slots (hasheq 'warp-gate 8 'gateway 8 'high-templar 6 'robotics-facility 2 'stargate 2 'worker 68)
+                    #:units (hasheq 'probe 68 'zealot 12 'stalker 14 'immortal 4 'colossus 2 'high-templar 6 'archon 0)
+                    #:researched-upgrades p-w64-upgs
+                    #:owm (mk-owm-summary #:frame 22000 #:enemy-race 'Protoss #:confirmed-bases 5
+                                          #:believed-army-sup 110 #:believed-army-val 7500
+                                          #:known-units (hasheq 'zealot 18 'stalker 14 'immortal 6 'archon 6 'colossus 2)
+                                          #:known-bldgs (hasheq 'nexus 5 'gateway 10 'robotics-facility 2 'templar-archive 1)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w64-arch) 'archon)
+              "w64-p0-1-p4: 6 live High Templars with Psi Storm researched merges surplus HTs (> 4 preserved) into Archon")
+
+  ;; 4. Terran curves (40 -> 125 army supply, 500M -> 8000M), TvP Ghost race-trap unblock, & Medivac Bio scaling
+  (define t-w64-rdy
+    (hasheq 'orbital-command 5 'supply-depot 24 'barracks 8 'barracks-techlab 3 'barracks-reactor 5
+            'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2 'ghost-academy 1
+            'armory 1 'engineering-bay 2 'fusion-core 1 'refinery 8))
+  (define t-w64-upgs
+    '(stimpack combat-shield concussive-shells terran-infantry-weapons-2 terran-infantry-armor-2))
+  (define ed-tvp-w64 (hasheq 'zealot 20.0 'stalker 12.0 'archon 6.0 'colossus 3.0 'high-templar 4.0))
+  (define inp-tvp-40
+    (mk-step-input #:frame 10000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 500 #:gas 200 #:supply-used 100 #:supply-cap 160
+                   #:mineral-harvesters 44 #:gas-harvesters 16
+                   #:ready-bldgs t-w64-rdy
+                   #:units (hasheq 'scv 60 'marine 16 'marauder 6 'medivac 2 'siege-tank 2)
+                   #:researched-upgrades t-w64-upgs))
+  (define inp-tvp-125
+    (mk-step-input #:frame 26000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 8000 #:gas 2000 #:supply-used 195 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 22
+                   #:ready-bldgs t-w64-rdy
+                   #:units (hasheq 'scv 70 'marine 32 'marauder 16 'medivac 6 'siege-tank 6 'ghost 2)
+                   #:researched-upgrades t-w64-upgs))
+  (define sc-tvp-40  (score-candidate-combat-units inp-tvp-40  ed-tvp-w64 #:m-rate-sec 28.0 #:g-rate-sec 10.0))
+  (define sc-tvp-125 (score-candidate-combat-units inp-tvp-125 ed-tvp-w64 #:m-rate-sec 42.0 #:g-rate-sec 14.0))
+  (define mix-tvp-40  (compute-target-comp-mix 'Terran sc-tvp-40  ed-tvp-w64 (hasheq) #:ready-bldgs t-w64-rdy #:avail-min 500  #:avail-gas 200  #:frame 10000))
+  (define mix-tvp-125 (compute-target-comp-mix 'Terran sc-tvp-125 ed-tvp-w64 (hasheq) #:ready-bldgs t-w64-rdy #:avail-min 8000 #:avail-gas 2000 #:frame 26000))
+  (check-true (and (>= (hash-ref mix-tvp-125 'marine 0.0) 0.25)
+                   (< (hash-ref mix-tvp-125 'siege-tank 0.0) (* 0.50 (hash-ref mix-tvp-40 'siege-tank 0.001)))
+                   (<= (hash-ref mix-tvp-125 'siege-tank 0.0) 0.12)
+                   (>= (hash-ref mix-tvp-125 'liberator 0.0) 0.05)
+                   (>= (hash-ref mix-tvp-125 'ghost 0.0) 0.10))
+              (format "w64-p0-1-t1: TvP 125sup shifts from Tank bloat to Marine+Marauder+Ghost+Liberator (40=~a, 125=~a)"
+                      mix-tvp-40 mix-tvp-125))
+
+  ;; TvP Ghost avail-gas >= 125 race-trap fix: at 95G with active gas inflow (0 Ghosts, ready GhostAcademy + open RaxTechLab),
+  ;; Marauders/excess Tanks yield gas so gas reaches 125G WITHOUT leaking sav=ghost, while Marines train freely!
+  (define st-w64-gh-race (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w64-gh-race #t)
+  (define out-w64-gh-race
+    (step-macro-engine!
+     st-w64-gh-race
+     (mk-step-input #:frame 20000 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 600 #:gas 95 #:supply-used 150 #:supply-cap 200
+                    #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs t-w64-rdy
+                    #:open-slots (hasheq 'barracks-techlab 3 'barracks-reactor 8 'factory-techlab 2 'starport-reactor 4 'worker 66)
+                    #:units (hasheq 'scv 66 'marine 26 'marauder 12 'siege-tank 5 'medivac 5 'ghost 0)
+                    #:researched-upgrades t-w64-upgs
+                    #:owm (mk-owm-summary #:frame 20000 #:enemy-race 'Protoss #:confirmed-bases 5
+                                          #:believed-army-sup 95 #:believed-army-val 6800
+                                          #:known-units (hasheq 'zealot 20 'stalker 12 'archon 6 'colossus 3 'high-templar 4)
+                                          #:known-bldgs (hasheq 'nexus 5 'gateway 8 'templar-archive 1 'robotics-facility 1)))))
+  (check-true (and (not (reservations-have-sym? (macro-step-output-reservations out-w64-gh-race) 'ghost))
+                   (not (orders-have-sym? (macro-step-output-orders out-w64-gh-race) 'marauder))
+                   (orders-have-sym? (macro-step-output-orders out-w64-gh-race) 'marine))
+              (format "w64-p0-1-t2: Ready GhostAcademy at 95G yields Marauder gas theft (0 sav=ghost lock) while Marines train freely (ords=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w64-gh-race))))
+
+  ;; Terran Medivac scaling: 60 Bio supply at 3 Medivacs (6 sup < 0.85 * 13.2) actively trains Medivacs ahead of Tank #5+ / Liberator
+  (define st-w64-med (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w64-med #t)
+  (define out-w64-med
+    (step-macro-engine!
+     st-w64-med
+     (mk-step-input #:frame 21000 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 750 #:gas 450 #:supply-used 154 #:supply-cap 200
+                    #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs t-w64-rdy
+                    #:open-slots (hasheq 'barracks-techlab 2 'barracks-reactor 6 'factory-techlab 2 'starport-reactor 4 'worker 66)
+                    #:units (hasheq 'scv 66 'marine 36 'marauder 12 'siege-tank 5 'medivac 3 'ghost 4)
+                    #:researched-upgrades t-w64-upgs
+                    #:owm (mk-owm-summary #:frame 21000 #:enemy-race 'Protoss #:confirmed-bases 5
+                                          #:believed-army-sup 95 #:believed-army-val 6800
+                                          #:known-units (hasheq 'zealot 20 'stalker 12 'archon 6 'colossus 3 'high-templar 4)
+                                          #:known-bldgs (hasheq 'nexus 5 'gateway 8 'templar-archive 1 'robotics-facility 1)))))
+  (check-true (and (>= (hash-ref (macro-step-output-comp-mix out-w64-med) 'medivac 0.0) 0.11)
+                   (orders-have-sym? (macro-step-output-orders out-w64-med) 'medivac))
+              (format "w64-p0-1-t3: 68 Bio supply at 3 Medivacs targets >=11%% and trains Medivacs (ords=~a, res=~a, mix=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w64-med))
+                      (macro-step-output-reservations out-w64-med)
+                      (macro-step-output-comp-mix out-w64-med)))
+
+  ;; 5. Zerg army-size curves (Ravager decays, Ultralisk & ZvP Brood Lord unblock)
+  (define z-w64-rdy
+    (hasheq 'hatchery 5 'spawning-pool 1 'roach-warren 1 'baneling-nest 1 'lair 1
+            'hydralisk-den 1 'lurker-den 1 'infestation-pit 1 'spire 1 'hive 1
+            'greater-spire 1 'ultralisk-cavern 1 'extractor 8))
+  (define z-w64-upgs
+    '(metabolic-boost glial-reconstitution grooved-spines muscular-augments
+      chitinous-plating anabolic-synthesis))
+  (define ed-zvt-w64 (hasheq 'marine 35.0 'marauder 15.0 'medivac 6.0 'siege-tank 4.0 'ghost 3.0 'liberator 3.0))
+  (define inp-zvt-40
+    (mk-step-input #:frame 10000 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 500 #:gas 200 #:supply-used 100 #:supply-cap 160 #:larva-count 8
+                   #:mineral-harvesters 44 #:gas-harvesters 16
+                   #:ready-bldgs z-w64-rdy
+                   #:units (hasheq 'drone 60 'zergling 20 'roach 8 'ravager 4)
+                   #:researched-upgrades z-w64-upgs))
+  (define inp-zvt-125
+    (mk-step-input #:frame 26000 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 4000 #:gas 1500 #:supply-used 192 #:supply-cap 200 #:larva-count 12
+                   #:mineral-harvesters 48 #:gas-harvesters 22
+                   #:ready-bldgs z-w64-rdy
+                   #:open-slots (hasheq 'larva 12 'townhall-any 5 'worker 70)
+                   #:units (hasheq 'drone 70 'zergling 30 'baneling 12 'roach 12 'ravager 8 'hydralisk 16 'lurker 4 'ultralisk 0)
+                   #:researched-upgrades z-w64-upgs
+                   #:owm (mk-owm-summary #:frame 26000 #:enemy-race 'Terran #:confirmed-bases 5
+                                         #:believed-army-sup 110 #:believed-army-val 7200
+                                         #:known-units (hasheq 'marine 35 'marauder 15 'medivac 6 'siege-tank 4 'ghost 3 'liberator 3)
+                                         #:known-bldgs (hasheq 'orbital-command 5 'barracks 8 'factory 2 'starport 2))))
+  (define sc-zvt-40  (score-candidate-combat-units inp-zvt-40  ed-zvt-w64 #:m-rate-sec 28.0 #:g-rate-sec 10.0))
+  (define sc-zvt-125 (score-candidate-combat-units inp-zvt-125 ed-zvt-w64 #:m-rate-sec 42.0 #:g-rate-sec 15.0))
+  (define mix-zvt-125 (compute-target-comp-mix 'Zerg sc-zvt-125 ed-zvt-w64 (hasheq) #:ready-bldgs z-w64-rdy #:avail-min 4000 #:avail-gas 1500 #:frame 26000))
+  (check-true (and (< (hash-ref sc-zvt-125 'ravager 0.0) (* 0.35 (hash-ref sc-zvt-40 'ravager 0.001)))
+                   (= (hash-ref mix-zvt-125 'ravager 0.0) 0.0)
+                   (>= (hash-ref mix-zvt-125 'ultralisk 0.0) 0.20))
+              (format "w64-p0-1-z1: ZvT 125sup decays Ravager steeply and elevates Ultralisk core (rav40=~a, rav125=~a, mix=~a)"
+                      (hash-ref sc-zvt-40 'ravager 0.0) (hash-ref sc-zvt-125 'ravager 0.0) mix-zvt-125))
+  (define st-w64-ultra (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w64-ultra #t)
+  (define out-w64-ultra
+    (step-macro-engine!
+     st-w64-ultra
+     (mk-step-input #:frame 26000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 4000 #:gas 1500 #:supply-used 178 #:supply-cap 200 #:larva-count 12
+                    #:mineral-harvesters 48 #:gas-harvesters 22
+                    #:ready-bldgs z-w64-rdy
+                    #:open-slots (hasheq 'larva 12 'townhall-any 5 'worker 68)
+                    #:units (hasheq 'drone 68 'zergling 24 'baneling 10 'roach 10 'ravager 6 'hydralisk 14 'lurker 4 'ultralisk 0)
+                    #:researched-upgrades z-w64-upgs
+                    #:owm (mk-owm-summary #:frame 26000 #:enemy-race 'Terran #:confirmed-bases 5
+                                          #:believed-army-sup 110 #:believed-army-val 7200
+                                          #:known-units (hasheq 'marine 35 'marauder 15 'medivac 6 'siege-tank 4 'ghost 3 'liberator 3)
+                                          #:known-bldgs (hasheq 'orbital-command 5 'barracks 8 'factory 2 'starport 2)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w64-ultra) 'ultralisk)
+              (format "w64-p0-1-z2: Ready UltraliskCavern + Hive in ZvT actively trains Ultralisks (ords=~a, res=~a, mix=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w64-ultra))
+                      (macro-step-output-reservations out-w64-ultra)
+                      (macro-step-output-comp-mix out-w64-ultra)))
+
+  ;; ZvP Hive 4+ base with mixed Protoss air (~30% air share) unblocks Brood Lord escalation
+  (define st-w64-zvp-bl (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w64-zvp-bl #t)
+  (define out-w64-zvp-bl
+    (step-macro-engine!
+     st-w64-zvp-bl
+     (mk-step-input #:frame 23000 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 2600 #:gas 1100 #:supply-used 178 #:supply-cap 200 #:larva-count 10
+                    #:mineral-harvesters 48 #:gas-harvesters 20
+                    #:ready-bldgs z-w64-rdy
+                    #:open-slots (hasheq 'larva 10 'corruptor 8 'townhall-any 5 'worker 68)
+                    #:units (hasheq 'drone 68 'zergling 20 'hydralisk 14 'lurker 6 'corruptor 8 'brood-lord 0)
+                    #:researched-upgrades z-w64-upgs
+                    #:owm (mk-owm-summary #:frame 23000 #:enemy-race 'Protoss #:confirmed-bases 5
+                                          #:believed-army-sup 105 #:believed-army-val 7800
+                                          #:known-units (hasheq 'carrier 3 'zealot 14 'stalker 12 'immortal 4 'archon 5 'high-templar 3)
+                                          #:known-bldgs (hasheq 'nexus 5 'gateway 8 'stargate 2 'fleet-beacon 1 'templar-archive 1)))))
+  (check-true (and (>= (hash-ref (macro-step-output-comp-mix out-w64-zvp-bl) 'brood-lord 0.0) 0.12)
+                   (orders-have-sym? (macro-step-output-orders out-w64-zvp-bl) 'brood-lord))
+              (format "w64-p0-1-z3: ZvP Hive with mixed Protoss air unblocks Brood Lord share & morph orders (mix=~a, ords=~a)"
+                      (macro-step-output-comp-mix out-w64-zvp-bl)
+                      (map macro-order-sym (macro-step-output-orders out-w64-zvp-bl)))))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

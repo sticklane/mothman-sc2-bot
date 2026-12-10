@@ -19,6 +19,7 @@
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/squad-abilities.rkt"
+         "../lib/tactics/unit-mode-micro.rkt"
          "../lib/tactics/squad-micro.rkt"
          "../lib/tactics/order-ledger.rkt")
 
@@ -193,7 +194,193 @@
      (check-not-false pace-vec
                       "W63-P1-3 negative guard: Intact mobile enemy army (>=8 mobile sup) keeps bio-tank-sync-vec active")
      (check-true (<= (abs (- (vector-ref pace-vec 0) 75.0)) 10.5)
-                 "W63-P1-3 negative guard: Bio stays tethered <=10.5t of friendly Tank centroid vs intact enemy army"))))
+                 "W63-P1-3 negative guard: Bio stays tethered <=10.5t of friendly Tank centroid vs intact enemy army"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 3. W64-P1-4 (#5188635/#5188724): VikingAssault Fog/OWM & Frontline Guard
+   ;; --------------------------------------------------------------------------
+   (test-case "W64-P1-4 (#5188635/#5188724): VikingAssault landing blocked by OWM/90s-memory Colossi/air, missing friendly ground <=12t, or <2.0x ground supply superiority"
+     (define vk-1 (mk-unit 64001 'viking-fighter 80.0 80.0 #:flying? #t))
+     (define vks-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 64001 i) 'viking-fighter 80.0 (+ 78.5 (* 0.8 i)) #:flying? #t)))
+     (define ally-mar-5-near
+       (for/list ([i (in-range 5)])
+         (mk-unit (+ 64011 i) 'marauder 78.0 (+ 78.0 (* 0.8 i))))) ; 10 sup within 12t
+     (define ally-mar-6-far
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 64021 i) 'marauder 60.0 (+ 78.0 (* 0.8 i))))) ; 20t away (> 12.0t!)
+     (define ally-marine-3-near
+       (for/list ([i (in-range 3)])
+         (mk-unit (+ 64031 i) 'marine 79.0 (+ 79.0 (* 0.6 i))))) ; 3 sup (< 2.0x of 4 sup!)
+     (define e-nx-iso (list (mk-bldg 64901 'nexus 89.0 80.0 #:hp 1000.0 #:sh 1000.0)))
+     (define e-stk-2 (list (mk-unit 64911 'stalker 90.0 79.5)
+                           (mk-unit 64912 'stalker 90.0 80.5))) ; 4 sup (< 8.0 bio-aa block)
+
+     ;; (a) OWM >=2 Colossi blocks landing even with 0 visible air & 10-sup friendly Marauders within 12t
+     (check-false
+      (evaluate-viking-mode vk-1 e-nx-iso (cons vk-1 ally-mar-5-near)
+                            #:current-frame 20000
+                            #:owm-enemy-counts (hasheq 'colossus 2))
+      "W64-P1-4: OWM >=2 Colossi blocks VikingAssault landing")
+
+     ;; (b) OWM >=4.0 enemy air supply blocks landing across capital air & AA air types
+     (for ([owm-ht (in-list (list (hasheq 'tempest 1)
+                                  (hasheq 'carrier 1)
+                                  (hasheq 'void-ray 1)
+                                  (hasheq 'brood-lord 1)
+                                  (hasheq 'battlecruiser 1)
+                                  (hasheq 'viper 2)
+                                  (hasheq 'corruptor 2)
+                                  (hasheq 'viking-fighter 2)))])
+       (check-false
+        (evaluate-viking-mode vk-1 e-nx-iso (cons vk-1 ally-mar-5-near)
+                              #:current-frame 20000
+                              #:owm-enemy-counts owm-ht)
+        (format "W64-P1-4: OWM enemy air ~a (>=4 sup) blocks VikingAssault landing" owm-ht)))
+
+     ;; (c) 90-second fog memory blocks landing 60s (1344f) after Colossi/Corruptors step into fog,
+     ;;     and releases cleanly after >90s (2100f > 2016f TTL)
+     (define tr-mem (make-unit-mode-tracker))
+     (define e-col-2 (list (mk-unit 64921 'colossus 95.0 79.0)
+                           (mk-unit 64922 'colossus 95.0 81.0)))
+     (check-equal?
+      (plan-viking-modes (cons vk-1 ally-mar-5-near) e-col-2 #:tracker tr-mem #:current-frame 20000)
+      '()
+      "W64-P1-4: Visible Colossi block landing and populate 90s fog memory")
+     (check-equal?
+      (plan-viking-modes (cons vk-1 ally-mar-5-near) e-nx-iso #:tracker tr-mem #:current-frame 21344)
+      '()
+      "W64-P1-4: 60s (1344f <= 2016f) after 2 Colossi enter fog, VikingAssault landing stays blocked")
+     (define dirs-after-90s
+       (plan-viking-modes (cons vk-1 ally-mar-5-near) e-nx-iso #:tracker tr-mem #:current-frame 22100))
+     (check-equal? (length dirs-after-90s) 1
+                   "W64-P1-4: After >90s (2100f > 2016f) with 0 OWM/visible air, supported Viking lands cleanly")
+
+     ;; (d) Frontline support (<=12t) and >=2.0x local ground combat supply superiority
+     (check-equal?
+      (plan-viking-modes vks-4 e-stk-2 #:current-frame 20000)
+      '()
+      "W64-P1-4: 4 Vikings with 0 friendly ground within 12t refuse landing into 2 Stalkers")
+     (check-equal?
+      (plan-viking-modes (append vks-4 ally-mar-6-far) e-stk-2 #:current-frame 20000)
+      '()
+      "W64-P1-4: 4 Vikings refuse landing ahead of friendly ground frontline (Marauders 20t > 12t behind)")
+     (check-false
+      (evaluate-viking-mode vk-1 e-nx-iso (list vk-1)
+                            #:current-frame 20000
+                            #:owm-enemy-counts (hasheq 'stalker 8))
+      "W64-P1-4: Unsupported Viking refuses landing on Nexus when OWM shows enemy mobile ground army")
+     (check-false
+      (evaluate-viking-mode vk-1 e-stk-2 (cons vk-1 ally-marine-3-near) #:current-frame 20000)
+      "W64-P1-4: 3 Marines (3 sup) vs 2 Stalkers (4 sup) fails >=2.0x local ground combat supply superiority")
+     (define d-sup-ok
+       (evaluate-viking-mode vk-1 e-stk-2 (cons vk-1 ally-mar-5-near) #:current-frame 20000))
+     (check-true (and d-sup-ok (eq? (unit-mode-directive-ability d-sup-ok) 'morph-viking-assault))
+                 "W64-P1-4 positive control: 5 Marauders (10 sup >= 2.0x of 4 sup) within 12t & 0 air/Colossus allows landing")
+
+     ;; (e) End-to-end step-squad-micro! syncs nav-meta 'owm-enemy-unit-counts onto ability-st tracker
+     (define reg-sync (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-sync) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 52.0 'nat-y 32.0
+                        'owm-enemy-unit-counts (hasheq 'tempest 2)))
+     (define ab-sync (make-squad-ability-state))
+     (define fp-sync (build-frame-perception 20500 (cons vk-1 ally-mar-5-near)
+                                             (list (mk-bldg 64000 'orbital-command 32.0 32.0))
+                                             '() e-nx-iso #:race 'Terran))
+     (step-squad-micro! reg-sync ab-sync fp-sync
+                        (list (squad-view 'main-army 'commit '(64001) #f 80.0 80.0 2.0 #f))
+                        (make-default-fairplay-tactical-budget
+                         #:frame 20500 #:cam-x 32.0 #:cam-y 32.0 #:camera-fixated? #t
+                         #:focused-squad-id 'home-defense #:max-onscreen-batches 2 #:max-offscreen-batches 1)
+                        (make-order-ledger))
+     (check-false
+      (evaluate-viking-mode vk-1 e-nx-iso (cons vk-1 ally-mar-5-near)
+                            #:tracker (squad-ability-state-mode-tracker ab-sync)
+                            #:current-frame 20500)
+      "W64-P1-4 end-to-end: step-squad-micro! syncs OWM enemy air counts to mode-tracker blocking Viking landing"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 4. W64-P1-4: Off-Base Reinforcement Staging & Muster Cohesion Micro
+   ;; --------------------------------------------------------------------------
+   (test-case "W64-P1-4 (#5190052/#5190053): Off-screen reinforce-staging & drip-feed muster hold regroup via batch-move outside <=14t enemy fire while home-defense stays unblocked"
+     (define ally-ths (list (mk-bldg 64500 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define reinf-4 (for/list ([i (in-range 4)])
+                       (mk-unit (+ 64511 i) 'stalker 72.0 (+ 71.0 (* 0.6 i)))))
+     (define rtags-4 (map (lambda (u) (hash-ref u 'id)) reinf-4))
+     (define e-ball (for/list ([i (in-range 8)])
+                      (mk-unit (+ 64601 i) 'roach 106.0 (+ 105.0 (* 0.6 i)))))
+     (define fp-re (build-frame-perception 10200 reinf-4 ally-ths e-ball '() #:supply-used 64 #:supply-cap 90 #:race 'Protoss))
+
+     ;; (a) Off-screen 'reinforce-staging in 'stage with hot anchor @(98, 98) (~11.3t <= 14t from Roaches @(106, 106)):
+     ;;     clamps target >=14t outside enemy fire AND emits batch-move (not batch-attack-pos)!
+     (define reg-re (make-squad-registry))
+     (for ([t (in-list rtags-4)]) (hash-set! (squad-registry-tag-owner reg-re) t 'reinforce-staging))
+     (define sq-re (hash-ref (squad-registry-squads reg-re) 'reinforce-staging))
+     (set-squad-record-state! sq-re 'stage)
+     (set-squad-record-state-entered-frame! sq-re 10200)
+     (set-squad-record-anchor-x! sq-re 98.0)
+     (set-squad-record-anchor-y! sq-re 98.0)
+     (define bs-re
+       (step-squad-micro! reg-re (make-squad-ability-state) fp-re
+                          (list (squad-view 'reinforce-staging 'stage rtags-4 #f 72.0 72.0 8.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 10200 #:cam-x 32.0 #:cam-y 32.0 #:camera-fixated? #t
+                           #:focused-squad-id 'home-defense #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define b-re (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'reinforce-staging)) bs-re))
+     (check-not-false b-re "W64-P1-4: Off-screen reinforce-staging emits muster command")
+     (check-equal? (tactical-command-batch-kind b-re) 'batch-move
+                   "W64-P1-4: Off-base reinforce-staging regroups via batch-move instead of streaming A-move into enemy fire")
+     (check-true (>= (d2 (tactical-command-batch-target-x b-re) (tactical-command-batch-target-y b-re) 106.0 106.0) 13.0)
+                 "W64-P1-4: Clamped reinforce-staging muster target stays clear of enemy weapon range")
+
+     ;; (b) Off-screen 'main-army in 'stage with 'offbase-drip-feed-muster-hold? #t emits batch-move (not A-move)!
+     (define reg-dm (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-dm) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 52.0 'nat-y 32.0
+                        'offbase-drip-feed-muster-hold? #t))
+     (for ([t (in-list rtags-4)]) (hash-set! (squad-registry-tag-owner reg-dm) t 'main-army))
+     (define sq-dm (hash-ref (squad-registry-squads reg-dm) 'main-army))
+     (set-squad-record-state! sq-dm 'stage)
+     (set-squad-record-state-entered-frame! sq-dm 10200)
+     (set-squad-record-anchor-x! sq-dm 94.0)
+     (set-squad-record-anchor-y! sq-dm 94.0)
+     (define bs-dm
+       (step-squad-micro! reg-dm (make-squad-ability-state) fp-re
+                          (list (squad-view 'main-army 'stage rtags-4 #f 72.0 72.0 8.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 10200 #:cam-x 32.0 #:cam-y 32.0 #:camera-fixated? #t
+                           #:focused-squad-id 'home-defense #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define b-dm (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'main-army)) bs-dm))
+     (check-not-false b-dm)
+     (check-equal? (tactical-command-batch-kind b-dm) 'batch-move
+                   "W64-P1-4: Drip-feed muster-held main-army regroups via batch-move instead of flipping to A-move")
+
+     ;; (c) Negative guard: Home-defense crisis (enemy 14t from home base) still emits batch-attack-pos immediately!
+     (define e-home (for/list ([i (in-range 6)]) (mk-unit (+ 64701 i) 'roach 44.0 (+ 31.0 (* 0.5 i)))))
+     (define hd-4 (for/list ([i (in-range 4)]) (mk-unit (+ 64711 i) 'stalker 36.0 (+ 31.0 (* 0.5 i)))))
+     (define hd-tags (map (lambda (u) (hash-ref u 'id)) hd-4))
+     (define fp-hd (build-frame-perception 10200 hd-4 ally-ths e-home '() #:supply-used 64 #:supply-cap 90 #:race 'Protoss))
+     (define reg-hd (make-squad-registry))
+     (for ([t (in-list hd-tags)]) (hash-set! (squad-registry-tag-owner reg-hd) t 'home-defense))
+     (define sq-hd (hash-ref (squad-registry-squads reg-hd) 'home-defense))
+     (set-squad-record-state! sq-hd 'commit)
+     (set-squad-record-state-entered-frame! sq-hd 10200)
+     (set-squad-record-objective-x! sq-hd 44.0)
+     (set-squad-record-objective-y! sq-hd 32.0)
+     (define bs-hd
+       (step-squad-micro! reg-hd (make-squad-ability-state) fp-hd
+                          (list (squad-view 'home-defense 'commit hd-tags #f 36.0 32.0 8.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 10200 #:cam-x 120.0 #:cam-y 120.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define b-hd (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'home-defense)) bs-hd))
+     (check-not-false b-hd)
+     (check-equal? (tactical-command-batch-kind b-hd) 'batch-attack-pos
+                   "W64-P1-4 negative guard: Home-defense crisis remains 100% unblocked and emits batch-attack-pos"))))
 
 (define fails (run-tests w63-squad-micro-suite))
 (if (= fails 0)

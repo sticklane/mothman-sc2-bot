@@ -23,6 +23,12 @@
          "../sim/racket-sc2-ladder-main.rkt"
          (only-in "../lib/sc2-typed-commands.rkt"
                   decode-typed-sc2-action
+                  lookup-no-target-ability
+                  NoTargetAbility?
+                  NoTargetAbility-id
+                  parse-bot-action-sexp
+                  BotResearch?
+                  BotResearch-ability
                   WireChat?
                   WireChat-team?
                   WireChat-message)
@@ -14936,6 +14942,77 @@
                    (not (cmds-have-2097? cmds-push-350 996103))
                    (not (cmds-have-2097? cmds-push-360-reloading 996103))
                    (cmds-have-2097? cmds-push-364-loaded 996103))))
+
+;; =============================================================================
+;; Wave 64 Lane W64-P0-2 (#5188635): LotV Armory Vehicle & Ship Plating IDs
+;; (`2297/2298/2299` instead of deprecated WoL `864/865/866`) + Hi-Sec (650)
+;; =============================================================================
+(let ()
+  ;; 1. Static SC2-ABILITY-SYM->ID & research-symbol->ability-id resolve all Terran Vehicle & Ship Plating aliases to 2297/2298/2299
+  (check-eqv "w64-p0-2-ws-plating-l1" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-1) 2297)
+  (check-eqv "w64-p0-2-ws-plating-l2" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-2) 2298)
+  (check-eqv "w64-p0-2-ws-plating-l3" (ability-symbol->sc2-id 'research-terran-vehicle-and-ship-plating-3) 2299)
+  (check-eqv "w64-p0-2-ws-vehicle-plating-l1" (ability-symbol->sc2-id 'research-terran-vehicle-plating-1) 2297)
+  (check-eqv "w64-p0-2-ws-vehicle-plating-l2" (ability-symbol->sc2-id 'research-terran-vehicle-plating-2) 2298)
+  (check-eqv "w64-p0-2-ws-vehicle-plating-l3" (ability-symbol->sc2-id 'research-terran-vehicle-plating-3) 2299)
+  (check-eqv "w64-p0-2-ws-short-plating-l1" (ability-symbol->sc2-id 'research-vehicle-and-ship-plating-1) 2297)
+  (check-eqv "w64-p0-2-ws-res-helper-l1" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-1) 2297)
+  (check-eqv "w64-p0-2-ws-res-helper-l2" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-2) 2298)
+  (check-eqv "w64-p0-2-ws-res-helper-l3" (research-symbol->ability-id 'terran-vehicle-and-ship-plating-3) 2299)
+  (check-eqv "w64-p0-2-ws-hi-sec" (ability-symbol->sc2-id 'research-hi-sec-auto-tracking) 650)
+  ;; Backward replay decode aliases for legacy 864/865/866 preserved
+  (check-eqv "w64-p0-2-decode-legacy-864" (sc2-id->ability-symbol 864) 'research-terran-vehicle-and-ship-plating-1)
+  (check-eqv "w64-p0-2-decode-legacy-865" (sc2-id->ability-symbol 865) 'research-terran-vehicle-and-ship-plating-2)
+  (check-eqv "w64-p0-2-decode-legacy-866" (sc2-id->ability-symbol 866) 'research-terran-vehicle-and-ship-plating-3)
+
+  ;; 2. Typed command parser & STRICT-NO-TARGET-IDS resolve plating 1/2/3 to 2297/2298/2299 and 650
+  (for ([pair (in-list '((terran-vehicle-and-ship-plating-1 . 2297)
+                         (terran-vehicle-and-ship-plating-2 . 2298)
+                         (terran-vehicle-and-ship-plating-3 . 2299)
+                         (terran-vehicle-plating-1 . 2297)
+                         (vehicle-and-ship-plating-2 . 2298)
+                         (hi-sec-auto-tracking . 650)))])
+    (define sym (car pair))
+    (define want-id (cdr pair))
+    (define parsed (parse-bot-action-sexp (list 'research sym)))
+    (check-true (format "w64-p0-2-typed-research-~a" sym)
+                (and (BotResearch? parsed)
+                     (= (NoTargetAbility-id (BotResearch-ability parsed)) want-id)))
+    (define nt-wit (lookup-no-target-ability want-id))
+    (check-true (format "w64-p0-2-strict-notarget-~a" want-id)
+                (and (NoTargetAbility? nt-wit) (= (NoTargetAbility-id nt-wit) want-id))))
+
+  ;; 3. Live SC2 ResponseData normalization remaps deprecated UpgradeData 864/865/866 -> 2297/2298/2299
+  (define mock-data
+    (sc2-data
+     (list (sc2-ability-data-entry 2297 "ArmoryResearchSwarm_TerranVehicleAndShipPlatingLevel1" #t)
+           (sc2-ability-data-entry 2298 "ArmoryResearchSwarm_TerranVehicleAndShipPlatingLevel2" #t)
+           (sc2-ability-data-entry 2299 "ArmoryResearchSwarm_TerranVehicleAndShipPlatingLevel3" #t)
+           (sc2-ability-data-entry 864 "ArmoryResearch_TerranVehicleAndShipPlatingLevel1" #f)
+           (sc2-ability-data-entry 865 "ArmoryResearch_TerranVehicleAndShipPlatingLevel2" #f)
+           (sc2-ability-data-entry 866 "ArmoryResearch_TerranVehicleAndShipPlatingLevel3" #f))
+     '()
+     (list (sc2-upgrade-data-entry 116 "TerranVehicleAndShipArmorsLevel1" 100 100 2560.0 864)
+           (sc2-upgrade-data-entry 117 "TerranVehicleAndShipArmorsLevel2" 175 175 3040.0 865)
+           (sc2-upgrade-data-entry 118 "TerranVehicleAndShipArmorsLevel3" 250 250 3520.0 866))
+     '() '()))
+  (register-sc2-response-data! mock-data)
+  (check-eqv "w64-p0-2-live-overlay-l1" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-1) 2297)
+  (check-eqv "w64-p0-2-live-overlay-l2" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-2) 2298)
+  (check-eqv "w64-p0-2-live-overlay-l3" (l0:sc2-upgrade-research-ability-id 'terran-vehicle-and-ship-plating-3) 2299)
+  (l0:reset-sc2-live-game-data!)
+  (l0:reset-sc2-live-availability-tables!)
+
+  ;; 4. Wire actuator emits ability_id 2297 (not 864) for Armory Vehicle & Ship Plating Level 1
+  (define armory-u (make-test-unit 997101 29 1 36.0 34.0 #:hp 750.0))
+  (define cc-arm (make-test-unit 997100 18 1 32.0 32.0 #:hp 1500.0))
+  (define arm-cmds
+    (translate-bot-actions->sc2-raw-commands
+     '((research terran-vehicle-and-ship-plating-1))
+     (make-test-obs 12000 300 300 (list cc-arm armory-u))))
+  (check-true "w64-p0-2-wire-armory-emits-2297"
+              (and (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 2297)) arm-cmds)
+                   (not (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 864)) arm-cmds)))))
 
 (printf "-----------------------------------------------------------------\n")
 (printf "Pure-Racket SC2 Protobuf + WebSocket Checks: ~a/~a passed (~a failed)\n"

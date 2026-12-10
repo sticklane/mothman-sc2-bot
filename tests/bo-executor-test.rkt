@@ -75,7 +75,7 @@
 ;; =============================================================================
 ;; 1. Zerg Pre-Pool Surround Leash Fix (`#5190005`)
 ;; =============================================================================
-(test-case "W63-P0-1 (#5190005): Latched Zerg pre-Pool surround retains Drones chasing kite-microed Probes at 15.5..21.0t with 0 worker-gather"
+(test-case "W64-P0-2 (#5190050): Pre-Pool surround engages cohesively <=8.5t (keeping >=2 miners <200M) and disengages when >=4 Probes kite past 11.0t"
   (define mps
     (for/list ([i (in-range 6)])
       (hash 'id (+ 63101 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
@@ -93,7 +93,7 @@
           'enemy-units enemies))
 
   (define rt (make-live-bot-runtime #:race 'Zerg))
-  ;; Phase A: Initial clash near Hatchery (4..6t) with 15 Drones vs 12 Probes, Pool=NONE, 195M (< 200M)
+  ;; Phase A: Initial clash near Hatchery (4..6.2t <= 8.5t) with 15 Drones vs 12 Probes, Pool=NONE, 195M (< 200M)
   (define drones-close
     (for/list ([i (in-range 15)])
       (hash 'id (+ 63200 i) 'type 'drone 'x (+ 34.0 (* 0.20 i)) 'y 32.5 'z 12.0
@@ -105,68 +105,91 @@
   (for ([f (in-range 960 980 4)])
     (void (step-live-bot-runtime! rt (mk-z-obs f drones-close probes-close #:mins 195 #:has-pool? #f))))
   (check-true (eq? (hash-ref (rt-l2-scratch rt) 'v2-prepool-surround-latched? #f) #t)
-              "W63-P0-1: 15 Drones vs 12 Probes must latch pure-WR surround")
+              "W64-P0-2: 15 Drones vs 12 Probes within <=8.5t must latch cohesive pure-WR surround")
   (define leased-phase-a (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
   (check-true (and (>= (length leased-phase-a) 12) (<= (length leased-phase-a) 13))
-              (format "W63-P0-1: Must keep >=2 miners when Pool=NONE & mins=195 (<200M), got leased=~a"
+              (format "W64-P0-2: Must keep >=2 miners when Pool=NONE & mins=195 (<200M), got leased=~a"
                       (length leased-phase-a)))
 
-  ;; Phase B: Pool started (has-pool?=#t), Probes kite out to 16.5..20.5t and chasing Drones follow at 15.5..19.5t!
+  ;; Phase B: Pool started (has-pool?=#t), Probes stay inside cohesive retain perimeter (6.5..9.5t <= 11.0t)
+  ;; and Drones stay clustered within <=10.0t -> surround stays latched with 0 gather recall and active ATTACK (23)
   (define leased-a-set (list->seteqv leased-phase-a))
-  (define drones-chasing
+  (define drones-core
     (for/list ([i (in-range 15)])
       (define wid (+ 63200 i))
-      (define chasing? (set-member? leased-a-set wid))
+      (define fighting? (set-member? leased-a-set wid))
       (hash 'id wid 'type 'drone
-            'x (if chasing? (+ 47.8 (* 0.30 (modulo i 13))) 28.0) ; 15.8..19.4t from Hatchery (32,32)
+            'x (if fighting? (+ 38.0 (* 0.20 (modulo i 13))) 28.0) ; 6.0..8.4t from Hatchery (32,32) <= 10.0t
             'y 32.0 'z 12.0
             'hp (if (< i 11) 40.0 15.0) 'max-hp 40.0
-            'order-ability-id (if chasing? 23 3666))))
-  (define probes-kiting
+            'order-ability-id (if fighting? 23 3666))))
+  (define probes-core
     (for/list ([i (in-range 12)])
       (hash 'id (+ 63300 i) 'type 'probe
-            'x (+ 48.5 (* 0.35 i)) ; 16.5..20.35t from Hatchery (32,32)
+            'x (+ 38.5 (* 0.25 i)) ; 6.5..9.25t from Hatchery (32,32) <= 11.0t retain leash
             'y 32.0 'z 12.0
             'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
-  (define chasing-gather-cmds 0)
-  (define chasing-atk-cmds 0)
-  (for ([f (in-range 980 1044 4)])
-    (define res (step-live-bot-runtime! rt (mk-z-obs f drones-chasing probes-kiting #:mins 60 #:has-pool? #t)))
+  (define core-gather-cmds 0)
+  (define core-atk-cmds 0)
+  (for ([f (in-range 980 1020 4)])
+    (define res (step-live-bot-runtime! rt (mk-z-obs f drones-core probes-core #:mins 60 #:has-pool? #t)))
     (define fp-r (hash-ref res 'fairplay-step-result))
     (check-true (eq? (hash-ref (rt-l2-scratch rt) 'v2-prepool-surround-latched? #f) #t)
-                (format "W63-P0-1: Surround must stay latched while Probes kite at 16.5..20.35t (f=~a)" f))
+                (format "W64-P0-2: Surround must stay latched while Probes fight inside <=11.0t core (f=~a)" f))
     (define leased-now (list->seteqv (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '())))
     (for ([wid (in-set leased-a-set)])
       (check-true (set-member? leased-now wid)
-                  (format "W63-P0-1: Chasing surround Drone ~a at 15.8..19.4t must NOT be dropped from leased defenders (f=~a)" wid f)))
+                  (format "W64-P0-2: Core surround Drone ~a within <=10.0t must remain leased (f=~a)" wid f)))
     (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
       (define ab (fairplay-unit-cmd-ability-id cmd))
-      (define hits-chaser? (ormap (lambda (t) (set-member? leased-a-set t)) (fairplay-unit-cmd-unit-tags cmd)))
-      (when (and hits-chaser? (= ab 3666)) (set! chasing-gather-cmds (add1 chasing-gather-cmds)))
-      (when (and hits-chaser? (= ab 23)) (set! chasing-atk-cmds (add1 chasing-atk-cmds)))))
-  (check-equal? chasing-gather-cmds 0
-                "W63-P0-1: Chasing surround Drones at 15.8..19.4t must NEVER receive worker-gather (3666) recall")
-  (check-true (>= chasing-atk-cmds 1)
-              "W63-P0-1: Chasing surround Drones must continue issuing ATTACK (23) on kiting Probes")
+      (define hits-fighter? (ormap (lambda (t) (set-member? leased-a-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+      (when (and hits-fighter? (= ab 3666)) (set! core-gather-cmds (add1 core-gather-cmds)))
+      (when (and hits-fighter? (= ab 23)) (set! core-atk-cmds (add1 core-atk-cmds)))))
+  (check-equal? core-gather-cmds 0
+                "W64-P0-2: Cohesive core surround Drones within <=10.0t must NEVER receive worker-gather (3666) recall")
+  (check-true (>= core-atk-cmds 1)
+              "W64-P0-2: Cohesive core surround Drones must issue ATTACK (23) on in-perimeter Probes")
 
   ;; Phase C: Critically injured Drone (hp = 8.0 <= 10.0) IS released cleanly
   (define injured-wid (car leased-phase-a))
   (define drones-one-crit
-    (for/list ([d (in-list drones-chasing)])
+    (for/list ([d (in-list drones-core)])
       (if (= (hash-ref d 'id) injured-wid)
           (hash-set d 'hp 8.0)
           d)))
-  (void (step-live-bot-runtime! rt (mk-z-obs 1048 drones-one-crit probes-kiting #:mins 60 #:has-pool? #t)))
+  (void (step-live-bot-runtime! rt (mk-z-obs 1024 drones-one-crit probes-core #:mins 60 #:has-pool? #t)))
   (check-false (and (memv injured-wid (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '())) #t)
-               "W63-P0-1: Drone dropping to <=10.0 HP must release from surround defenders")
+               "W64-P0-2: Drone dropping to <=10.0 HP must release from surround defenders")
 
-  ;; Phase D: Probes retreat past > 22.0t (25.0t) -> surround latch clears cleanly
-  (define probes-gone
+  ;; Phase D: >=4 Probes kite past 11.0t (16.5..20.35t from Hatchery) -> surround disengages cleanly (zero 1-by-1 trickle!)
+  (define drones-chasing-far
+    (for/list ([i (in-range 15)])
+      (define wid (+ 63200 i))
+      (define chasing? (set-member? leased-a-set wid))
+      (hash 'id wid 'type 'drone
+            'x (if chasing? (+ 47.8 (* 0.30 (modulo i 13))) 28.0) ; 15.8..19.4t from Hatchery (>10.0t leash)
+            'y 32.0 'z 12.0
+            'hp (if (< i 11) 40.0 15.0) 'max-hp 40.0
+            'order-ability-id (if chasing? 23 3666))))
+  (define probes-kiting-far
     (for/list ([i (in-range 12)])
-      (hash 'id (+ 63300 i) 'type 'probe 'x (+ 57.0 (* 0.2 i)) 'y 32.0 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
-  (void (step-live-bot-runtime! rt (mk-z-obs 1052 drones-chasing probes-gone #:mins 60 #:has-pool? #t)))
-  (check-false (hash-ref (rt-l2-scratch rt) 'v2-prepool-surround-latched? #f)
-               "W63-P0-1: Probes retreating >22.0t must clear pure-WR surround latch"))
+      (hash 'id (+ 63300 i) 'type 'probe
+            'x (+ 48.5 (* 0.35 i)) ; 16.5..20.35t from Hatchery (>11.0t)
+            'y 32.0 'z 12.0
+            'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
+  (define far-trickle-atk-cmds 0)
+  (for ([f (in-range 1028 1052 4)])
+    (define res (step-live-bot-runtime! rt (mk-z-obs f drones-chasing-far probes-kiting-far #:mins 60 #:has-pool? #t)))
+    (define fp-r (hash-ref res 'fairplay-step-result))
+    (check-false (hash-ref (rt-l2-scratch rt) 'v2-prepool-surround-latched? #f)
+                 (format "W64-P0-2: >=4 Probes kiting past 11.0t (16.5..20.35t) must disengage surround (f=~a)" f))
+    (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+      (define ab (fairplay-unit-cmd-ability-id cmd))
+      (define hits-far-chaser? (ormap (lambda (t) (set-member? leased-a-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+      (when (and hits-far-chaser? (= ab 23))
+        (set! far-trickle-atk-cmds (add1 far-trickle-atk-cmds)))))
+  (check-equal? far-trickle-atk-cmds 0
+                "W64-P0-2: Zero 1-by-1 trickle ATTACK (23) orders when >=4 Probes kite past 11.0t"))
 
 ;; =============================================================================
 ;; 2. `pvt-proxy-stargate-voidray` 2:15 Self-Abort Fix (`#5187476/#5187477/#5187702`)

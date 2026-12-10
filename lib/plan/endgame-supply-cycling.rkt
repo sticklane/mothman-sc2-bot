@@ -80,6 +80,9 @@
  SC2-ENDGAME-GAS-SHADOW-MAX
  SC2-ENDGAME-SUPPLY-PINCH-LO
  SC2-ENDGAME-SUPPLY-PINCH-HI
+ SC2-ENDGAME-ARMY-SHADOW-LO
+ SC2-ENDGAME-ARMY-SHADOW-SPAN
+ SC2-ENDGAME-ARMY-SHADOW-SCALE
  SC2-ENDGAME-GAS-RICH-MAX-MINERALS
  SC2-ENDGAME-GAS-RICH-MIN-GAS
  SC2-ENDGAME-ORTHO-T3-MIN-SUPPLY
@@ -99,6 +102,7 @@
  race-townhall-half-deplete-lead-sec
  compute-dynamic-gas-shadow-price
  compute-supply-pinch-multiplier
+ compute-army-supply-shadow-price
  score-unit-endgame-lagrangian
  unit-cumulative-cost-supply
  unit-value-per-supply
@@ -203,6 +207,9 @@
 (define SC2-ENDGAME-HORIZON-RATE-SEC        60.0)  ; physics: 60s near-term resource inflow lookahead
 (define SC2-ENDGAME-SUPPLY-PINCH-LO         176.0) ; pro-data: smooth supply-pinch Hermite onset
 (define SC2-ENDGAME-SUPPLY-PINCH-HI         198.0) ; sc2-constant: near-200 maxout supply-pinch saturation
+(define SC2-ENDGAME-ARMY-SHADOW-LO           55.0) ; pro-data: army-supply density shadow ramp onset (294 Pro LotV corpus)
+(define SC2-ENDGAME-ARMY-SHADOW-SPAN         70.0) ; pro-data: 55..125 army-supply ramp span toward maxout density
+(define SC2-ENDGAME-ARMY-SHADOW-SCALE       118.0) ; physics: marginal resource/supply shadow price at 125 army supply
 (define SC2-ENDGAME-LAGRANGIAN-DELTA-MAX    45.0)  ; governor-param: bounded [-45.0, +45.0] endgame priority delta
 (define SC2-ENDGAME-GAS-RICH-MAX-MINERALS   500.0) ; physics: mineral-poor split-map ceiling (< 500M)
 (define SC2-ENDGAME-GAS-RICH-MIN-GAS        1200.0) ; physics: gas-rich split-map floor (>= 1200G)
@@ -473,6 +480,25 @@
     [else
      (define t (clamp-fl (/ (- (exact->inexact supply-used) (exact->inexact lo)) span) 0.0 1.0))
      (* t t (- 3.0 (* 2.0 t)))]))
+
+;; Continuous convex army-supply shadow price `lam_S(army_sup, total_sup)` (cost per supply):
+;;   - 0.0 at <= 55 army supply (preserving early/midgame cost-efficiency),
+;;   - Smooth convex ramp through 55..135+ army supply (~48 at 90, ~107 at 120, ~118 at 125),
+;;   - Plus smooth total-supply pinch approaching 176..198/200 maxout (+32.0 * pinch -> ~130..150 at maxout).
+(define (compute-army-supply-shadow-price army-supply total-supply)
+  (define a-fl (max 0.0 (exact->inexact army-supply)))
+  (define tot-fl (max 0.0 (exact->inexact total-supply)))
+  (define t-army
+    (clamp-fl (/ (- a-fl SC2-ENDGAME-ARMY-SHADOW-LO)
+                 SC2-ENDGAME-ARMY-SHADOW-SPAN)
+              0.0 1.25)) ; physics: smooth army-supply congestion ratio up to 142.5 army supply
+  (define army-term
+    (if (> t-army 0.0)
+        (* SC2-ENDGAME-ARMY-SHADOW-SCALE (expt t-army 1.30)) ; physics: convex supply-density shadow price ramp
+        0.0))
+  (define pinch-term
+    (* 32.0 (compute-supply-pinch-multiplier tot-fl))) ; physics: 176..198/200 total-supply ceiling shadow term
+  (+ army-term pinch-term))
 
 (define (resolve-gas-shadow-weight gas-shadow-weight minerals gas
                                    #:mineral-rate [m-rate 0.0]

@@ -20,9 +20,13 @@
    [24  roach-warren]
    [26  overlord]
    [30  overlord]
+   [@roach-warren roach 6]
+   [36  overlord]
+   [40  overlord]
+   [@time>=3:50 expand]
    [@roach-warren roach 12]
    [44  ravager 4]
-   [@time>=3:50 expand]
+   [48  overlord]
    [48  zergling 24])
 
   #:energy

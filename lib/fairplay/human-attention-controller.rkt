@@ -224,9 +224,9 @@
      (terran-vehicle-weapons-1 . 855) (vehicle-weapons-1 . 855)
      (terran-vehicle-weapons-2 . 856) (vehicle-weapons-2 . 856)
      (terran-vehicle-weapons-3 . 857) (vehicle-weapons-3 . 857)
-     (terran-vehicle-plating-1 . 864) (terran-vehicle-and-ship-plating-1 . 864) (vehicle-and-ship-plating-1 . 864)
-     (terran-vehicle-plating-2 . 865) (terran-vehicle-and-ship-plating-2 . 865) (vehicle-and-ship-plating-2 . 865)
-     (terran-vehicle-plating-3 . 866) (terran-vehicle-and-ship-plating-3 . 866) (vehicle-and-ship-plating-3 . 866)
+     (terran-vehicle-plating-1 . 2297) (terran-vehicle-and-ship-plating-1 . 2297) (vehicle-and-ship-plating-1 . 2297)
+     (terran-vehicle-plating-2 . 2298) (terran-vehicle-and-ship-plating-2 . 2298) (vehicle-and-ship-plating-2 . 2298)
+     (terran-vehicle-plating-3 . 2299) (terran-vehicle-and-ship-plating-3 . 2299) (vehicle-and-ship-plating-3 . 2299)
      (terran-ship-weapons-1 . 861) (ship-weapons-1 . 861)
      (terran-ship-weapons-2 . 862) (ship-weapons-2 . 862)
      (terran-ship-weapons-3 . 863) (ship-weapons-3 . 863)
@@ -388,7 +388,7 @@
      1312 1313 1314 1315 1316 1317
      1455 1456 1482 1532 1533 1535
      1562 1563 1564 1565 1566 1567 1568 1571 1592 1593 1594
-     2720
+     2297 2298 2299 2720
      3692 3693 3694 3695 3696 3697 3698 3699 3700 3701 3702 3703 3704 3705 3706
      3709 3710)))
 

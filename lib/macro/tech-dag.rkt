@@ -34,7 +34,23 @@
          race-geyser-sym
          race-detector-sym
          race-static-aa-sym
-         race-static-ground-sym)
+         race-static-ground-sym
+         PROTOSS-NON-GW-TECH-BLDG-SYMS
+         PROTOSS-EARLY-TECH-THROTTLE-FRAME
+         PROTOSS-EARLY-TECH-MAX-ACTIVE
+         PROTOSS-EARLY-TECH-MIN-ARMY-SUP
+         ZERG-EXTRA-TECH-BLDG-SYMS
+         ZERG-PRE3RD-MAX-EXTRA-TECH
+         ZVZ-ACCEL-TECH-GAS-MIN
+         ZVZ-ACCEL-RW-FRAME
+         ZVZ-ACCEL-LAIR-FRAME
+         protoss-non-gw-tech-bldg?
+         count-protoss-non-gw-tech-structures
+         protoss-early-tech-throttled?
+         zerg-extra-tech-bldg?
+         count-zerg-extra-tech-structures
+         zerg-pre3rd-tech-throttled?
+         zvz-accelerated-tech-target)
 
 (define DAG-MAX-PREREQ-DEPTH 5) ; physics: max LotV tech tree prerequisite depth (TH -> Pool -> Lair -> Pit -> Hive -> Ultra)
 
@@ -416,3 +432,111 @@
     [(Zerg)    'spine-crawler]
     [(Protoss) 'shield-battery]
     [else      'bunker]))
+
+;; =============================================================================
+;; Wave 64 Tech-DAG Discipline Predicates (Protoss Early Throttle, Zerg Pre-3rd Cap,
+;; and ZvZ Early Roach Warren / Lair Gas-Bank Acceleration)
+;; =============================================================================
+
+(define PROTOSS-NON-GW-TECH-BLDG-SYMS
+  '(stargate robotics-facility twilight-council templar-archive dark-shrine robotics-bay fleet-beacon))
+
+(define PROTOSS-EARLY-TECH-THROTTLE-FRAME 8736) ; pro-data: < 6:30 (8736f @ 22.4fps) early Protoss tech-structure throttle window
+(define PROTOSS-EARLY-TECH-MAX-ACTIVE     2)    ; pro-data: <= 2 active non-Gateway tech structures before 6:30 while army < 24 supply
+(define PROTOSS-EARLY-TECH-MIN-ARMY-SUP   24.0) ; pro-data: >= 24.0 live Protoss combat army supply unlocks 3rd+ non-Gateway tech structure
+
+(define ZERG-EXTRA-TECH-BLDG-SYMS
+  '(roach-warren baneling-nest lair hydralisk-den lurker-den spire infestation-pit ultralisk-cavern nydus-network))
+
+(define ZERG-PRE3RD-MAX-EXTRA-TECH 3)    ; pro-data: <= 3 extra Zerg tech structures on < 3 Hatcheries before starting 3rd Hatchery
+(define ZVZ-ACCEL-TECH-GAS-MIN     200)  ; physics: >= 200G banked Vespene in ZvZ accelerates Roach Warren / Lair transition
+(define ZVZ-ACCEL-RW-FRAME         5040) ; pro-data: >= 3:45 (5040f @ 22.4fps) on >= 2 bases accelerates ZvZ Roach Warren (<= 4:15)
+(define ZVZ-ACCEL-LAIR-FRAME       6048) ; pro-data: >= 4:30 (6048f @ 22.4fps) on >= 2 bases accelerates ZvZ Lair (<= 5:00)
+
+(define (protoss-non-gw-tech-bldg? sym)
+  (not (not (memq sym '(stargate robotics-facility twilight-council
+                        templar-archive templar-archives dark-shrine
+                        robotics-bay robotics-support-bay fleet-beacon)))))
+
+(define (count-protoss-non-gw-tech-structures tot-bldgs)
+  (for/sum ([sym (in-list PROTOSS-NON-GW-TECH-BLDG-SYMS)])
+    (count-equivalent-structures tot-bldgs sym)))
+
+;; Returns #t when Protoss should throttle adding `candidate-sym` before 6:30 (8736f)
+;; while live combat army supply is < 24.0 and >= 2 non-Gateway tech structures already exist
+;; (allowing a single emergency detector Robo or anti-air Stargate ONLY on confirmed Cloak/Air threat).
+(define (protoss-early-tech-throttled? race frame ally-army-sup tot-bldgs candidate-sym
+                                       #:confirmed-cloak-threat? [confirmed-cloak-threat? #f]
+                                       #:confirmed-air-threat? [confirmed-air-threat? #f]
+                                       #:extra-active [extra-active 0]
+                                       #:avail-min [avail-min 0])
+  (and (eq? race 'Protoss)
+       (< frame PROTOSS-EARLY-TECH-THROTTLE-FRAME)
+       (< (exact->inexact ally-army-sup) PROTOSS-EARLY-TECH-MIN-ARMY-SUP)
+       (< (exact->inexact avail-min) 1000.0) ; physics: >= 1000M mineral bank surplus funds 150M tech without starving 4-Gate army
+       (protoss-non-gw-tech-bldg? candidate-sym)
+       (let ([active-cnt (+ (count-protoss-non-gw-tech-structures tot-bldgs)
+                            (max 0 extra-active))])
+         (and (>= active-cnt PROTOSS-EARLY-TECH-MAX-ACTIVE)
+              (not (and (= active-cnt PROTOSS-EARLY-TECH-MAX-ACTIVE)
+                        (or (and confirmed-cloak-threat?
+                                 (eq? candidate-sym 'robotics-facility)
+                                 (= (count-equivalent-structures tot-bldgs 'robotics-facility) 0))
+                            (and confirmed-air-threat?
+                                 (eq? candidate-sym 'stargate)
+                                 (<= (count-equivalent-structures tot-bldgs 'stargate) 1))))))))) ; pro-data: allow single urgent anti-air Stargate (0->1 or 1->2 vs BC/air)
+
+(define (zerg-extra-tech-bldg? sym)
+  (not (not (memq sym '(roach-warren baneling-nest lair hive hydralisk-den
+                        lurker-den lurker-den-mp spire greater-spire
+                        infestation-pit ultralisk-cavern nydus-network)))))
+
+(define (count-zerg-extra-tech-structures tot-bldgs)
+  (for/sum ([sym (in-list ZERG-EXTRA-TECH-BLDG-SYMS)])
+    (if (> (count-equivalent-structures tot-bldgs sym) 0) 1 0)))
+
+;; Returns #t when Zerg on < 3 Hatcheries in macro/post-pressure posture already has >= 3
+;; extra tech structures and should start its 3rd Hatchery before adding a 4th tech structure
+;; (exempting urgent anti-air Spire / Hydralisk Den / Lair detection when required).
+(define (zerg-pre3rd-tech-throttled? race t-bases posture tot-bldgs candidate-sym
+                                     #:urgent-spire? [urgent-spire? #f]
+                                     #:urgent-hydra? [urgent-hydra? #f]
+                                     #:urgent-lair? [urgent-lair? #f]
+                                     #:extra-active [extra-active 0])
+  (and (eq? race 'Zerg)
+       (< t-bases 3) ; pro-data: pre-3rd Hatchery Zerg extra tech cap window
+       (not (memq posture '(defend-worker-rush cheese-commit)))
+       (zerg-extra-tech-bldg? candidate-sym)
+       (>= (+ (count-zerg-extra-tech-structures tot-bldgs) (max 0 extra-active))
+           ZERG-PRE3RD-MAX-EXTRA-TECH)
+       (not (or (and urgent-spire?
+                     (eq? candidate-sym 'spire)
+                     (= (count-equivalent-structures tot-bldgs 'spire) 0))
+                (and urgent-hydra?
+                     (eq? candidate-sym 'hydralisk-den)
+                     (= (count-equivalent-structures tot-bldgs 'hydralisk-den) 0))
+                (and urgent-lair?
+                     (eq? candidate-sym 'lair)
+                     (= (count-equivalent-structures tot-bldgs 'lair) 0))))))
+
+;; Accelerates ZvZ `roach-warren` (<= 4:15) and `lair` (<= 5:00) whenever banked gas >= 200G
+;; or past 3:45 / 4:30 on >= 2 bases (outside worker-rush / active cheese-commit).
+(define (zvz-accelerated-tech-target race enemy-race frame t-bases avail-gas posture rdy tot units r-upgs)
+  (and (eq? race 'Zerg)
+       (eq? enemy-race 'Zerg)
+       (not (memq posture '(defend-worker-rush cheese-commit)))
+       (let ([rw-due?   (or (>= avail-gas ZVZ-ACCEL-TECH-GAS-MIN)
+                            (and (>= frame ZVZ-ACCEL-RW-FRAME) (>= t-bases 2)))]
+             [lair-due? (or (>= avail-gas ZVZ-ACCEL-TECH-GAS-MIN)
+                            (and (>= frame ZVZ-ACCEL-LAIR-FRAME) (>= t-bases 2)))])
+         (cond
+           [(and rw-due?
+                 (= (count-equivalent-structures tot 'roach-warren) 0)
+                 (tech-prereqs-ready? 'roach-warren rdy units r-upgs))
+            'roach-warren]
+           [(and lair-due?
+                 (> (count-equivalent-structures tot 'roach-warren) 0)
+                 (= (count-equivalent-structures tot 'lair) 0)
+                 (tech-prereqs-ready? 'lair rdy units r-upgs))
+            'lair]
+           [else #f]))))

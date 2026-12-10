@@ -8989,7 +8989,240 @@
       (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
         (when (= (fairplay-unit-cmd-ability-id c) 399) (set! saw-cloak-scan-62c? #t))))
     (check-true saw-cloak-scan-62c?
-                "W62-P0-1C: Post-12m (f=20000) <3000M Terran must preserve immediate L66-MS-4c anti-Cloak Scanner Sweep (399)"))))
+                "W62-P0-1C: Post-12m (f=20000) <3000M Terran must preserve immediate L66-MS-4c anti-Cloak Scanner Sweep (399)"))
+
+  ;; ===========================================================================
+  ;; Wave 64 Lane W64-P0-2 (#5188635, #5190051, #5190050):
+  ;;   1. LotV Armory Plating 2297/2298/2299 global-hotkey dispatch
+  ;;   2. Live W63 FP8 Regression (#5190051): live-combat-army-count parity,
+  ;;      AUDIT-COMBAT-ARMY-FLOOR=6 protection, SMART=1 combat batching, & <=16t coalescing
+  ;;   3. Zerg Pre-Pool Probe-Rush Single-Drone Trickle Fix (#5190050)
+  ;; ===========================================================================
+  (test-case "W64-P0-2 (#5188635): Armory Vehicle & Ship Plating resolves to LotV 2297/2298/2299 as 'global-hotkey & dispatches off-screen"
+    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-1) 2297)
+    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-2) 2298)
+    (check-equal? (resolve-symbol-ability-id 'research 'terran-vehicle-and-ship-plating-3) 2299)
+    (for ([ab-id '(2297 2298 2299)])
+      (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id)
+                  (format "W64-P0-2: LotV Armory Plating ~a must be in GLOBAL-HOTKEY-NONE-IDS" ab-id))
+      (check-equal? (classify-ability-locality ab-id 'none) 'global-hotkey
+                    (format "W64-P0-2: LotV Armory Plating ~a must classify as 'global-hotkey (not 'viewport-screen)" ab-id)))
+    ;; Bound Armory off-screen at (32, 32) while camera is at (120, 120) dispatches 2297 immediately!
+    (define ctrl-arm (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                      #:initial-cam-x 120.0 #:initial-cam-y 120.0))
+    (attention-controller-bind-control-group! ctrl-arm 5 '(96401))
+    (define fp-arm
+      (build-frame-perception
+       12000 '()
+       (list (hash 'id 96401 'type 'armory 'x 32.0 'y 32.0 'hp 750 'max-hp 750 'build-progress 1.0))
+       '() '() #:race 'Terran))
+    (define ord-arm (macro-order 'research 'terran-vehicle-and-ship-plating-1 1 'T2-macro 'armory #f 100 100 0))
+    (define icmds-arm (macro-order->intent-cmds ord-arm '(96401) #:target-xy '(32.0 . 32.0)))
+    (check-equal? (length icmds-arm) 1)
+    (check-equal? (intent-cmd-ability-id (car icmds-arm)) 2297)
+    (define step-arm (step-human-attention-controller! ctrl-arm fp-arm 12000 icmds-arm))
+    (check-true (and (ormap (lambda (c) (= (fairplay-unit-cmd-ability-id c) 2297))
+                            (fairplay-step-result-wire-unit-commands step-arm))
+                     #t)
+                "W64-P0-2: Off-screen CG-bound Armory must emit LotV plating 2297 via global hotkey"))
+
+  (test-case "W64-P0-2 (#5190051): FP8 live-combat-army-count parity, >=6 sub-4 batch guard, SMART=1 combat batching & <=16t coalescing"
+    ;; (a) live-combat-army-count 1-for-1 parity with audit-human-fairplay.rkt true-combat-type-names:
+    ;;     counts burrowed Widow Mines/Lurkers/Roaches/Infestors, combat casters, & warping Gateway units,
+    ;;     while excluding Queens, Medivacs, Observers, Overlords, and workers!
+    (define fp-parity
+      (build-frame-perception
+       6000
+       (list (hash 'id 96501 'type 'marine 'x 80.0 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96502 'type 'widow-mine-burrowed 'x 81.0 'y 80.0 'hp 90 'max-hp 90)
+             (hash 'id 96503 'type 'lurker-burrowed 'x 82.0 'y 80.0 'hp 200 'max-hp 200)
+             (hash 'id 96504 'type 'roach-burrowed 'x 83.0 'y 80.0 'hp 145 'max-hp 145)
+             (hash 'id 96505 'type 'infestor-burrowed 'x 84.0 'y 80.0 'hp 90 'max-hp 90)
+             (hash 'id 96506 'type 'ghost 'x 85.0 'y 80.0 'hp 100 'max-hp 100)
+             (hash 'id 96507 'type 'stalker 'x 86.0 'y 80.0 'hp 80 'max-hp 80 'build-progress 0.50) ; warping Gateway unit
+             ;; Excluded non-combat types (must NOT inflate count)
+             (hash 'id 96520 'type 'queen 'x 78.0 'y 80.0 'hp 175 'max-hp 175)
+             (hash 'id 96521 'type 'medivac 'x 78.5 'y 80.0 'hp 150 'max-hp 150)
+             (hash 'id 96522 'type 'observer 'x 79.0 'y 80.0 'hp 40 'max-hp 40)
+             (hash 'id 96523 'type 'scv 'x 79.5 'y 80.0 'hp 45 'max-hp 45))
+       '() '() '() #:race 'Terran))
+    (check-equal? (live-combat-army-count fp-parity) 7
+                  "W64-P0-2: live-combat-army-count must count burrowed combat units, combat casters, & warping units (7) while excluding Queen/Medivac/Observer/SCV")
+    ;; Genuine caster/scout exemption in NON-STRAGGLER-UNIT-SYMS preserved
+    (check-true (set-member? NON-STRAGGLER-UNIT-SYMS 'ghost))
+    (check-true (set-member? NON-STRAGGLER-UNIT-SYMS 'infestor-burrowed))
+
+    ;; (b) Exact #5190051 repro at live-combat-cnt = 6 (4 Marines + 1 Viking + 1 burrowed WidowMine):
+    ;;     standalone 2-tag MOVE (16) and 2-tag SMART (1) commands MUST be withheld before a >=4-tag batch,
+    ;;     and two nearby 2-tag batches (14.5t <= 16.0t) MUST coalesce into a single 4-tag batch!
+    (define fp-5190051
+      (build-frame-perception
+       10512
+       (list (hash 'id 96601 'type 'marine 'x 80.0 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96602 'type 'marine 'x 80.5 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96603 'type 'marine 'x 81.0 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96604 'type 'marine 'x 81.5 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96605 'type 'viking-fighter 'x 82.0 'y 80.0 'hp 135 'max-hp 135)
+             (hash 'id 96606 'type 'widow-mine-burrowed 'x 82.5 'y 80.0 'hp 90 'max-hp 90))
+       '() '() '() #:race 'Terran))
+    (check-equal? (live-combat-army-count fp-5190051) 6)
+    (define ctrl-fp8 (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
+                                                      #:initial-cam-x 82.0 #:initial-cam-y 80.0))
+    ;; Step 1: Standalone 2-tag MOVE (16) at live=6 with tot8=0 MUST be withheld!
+    (define r-2u-move
+      (step-human-attention-controller!
+       ctrl-fp8 fp-5190051 10512
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 2 #:squad-or-group-id 'main-army
+                              #:unit-tags '(96601 96605) #:ability-id 16
+                              #:target-kind 'point #:target-x 86.0 #:target-y 80.0))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-2u-move)) 0
+                  "W64-P0-2: Standalone 2-tag MOVE at live-combat=6 must be withheld before >=4-tag batch")
+    ;; Step 2: Standalone 2-tag SMART (1) at live=6 with tot8=0 MUST also be withheld!
+    (define r-2u-smart
+      (step-human-attention-controller!
+       ctrl-fp8 fp-5190051 10536
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 2 #:squad-or-group-id 'main-army
+                              #:unit-tags '(96602 96603) #:ability-id 1
+                              #:target-kind 'point #:target-x 87.0 #:target-y 80.0))))
+    (check-equal? (length (fairplay-step-result-wire-unit-commands r-2u-smart)) 0
+                  "W64-P0-2: Standalone 2-tag SMART (1) combat move at live-combat=6 must be withheld")
+    ;; Step 3: Two 2-tag combat batches separated by 14.5t (<= 16.0t) at live-combat=8 coalesce into ONE 4-tag batch!
+    (define fp-coal16
+      (build-frame-perception
+       10560
+       (list (hash 'id 96601 'type 'marine 'x 80.0 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96602 'type 'marine 'x 80.5 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96603 'type 'marine 'x 81.0 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96604 'type 'marine 'x 81.5 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96605 'type 'viking-fighter 'x 82.0 'y 80.0 'hp 135 'max-hp 135)
+             (hash 'id 96606 'type 'widow-mine-burrowed 'x 82.5 'y 80.0 'hp 90 'max-hp 90)
+             (hash 'id 96607 'type 'marine 'x 83.0 'y 80.0 'hp 45 'max-hp 45)
+             (hash 'id 96608 'type 'marine 'x 83.5 'y 80.0 'hp 45 'max-hp 45))
+       '() '() '() #:race 'Terran))
+    (define r-coal16
+      (step-human-attention-controller!
+       ctrl-fp8 fp-coal16 10560
+       (list (make-intent-cmd #:source 'tactical-viewport #:priority 2 #:squad-or-group-id 'main-army
+                              #:unit-tags '(96601 96602) #:ability-id 16
+                              #:target-kind 'point #:target-x 75.0 #:target-y 80.0)
+             (make-intent-cmd #:source 'tactical-viewport #:priority 2 #:squad-or-group-id 'harass-prong-a
+                              #:unit-tags '(96603 96604) #:ability-id 1
+                              #:target-kind 'point #:target-x 89.5 #:target-y 80.0))))
+    (define coal-cmds (fairplay-step-result-wire-unit-commands r-coal16))
+    (check-equal? (length coal-cmds) 1
+                  "W64-P0-2: Two 2-tag combat batches separated by 14.5t (<=16t) must coalesce into 1 batch")
+    (check-equal? (length (fairplay-unit-cmd-unit-tags (car coal-cmds))) 4
+                  "W64-P0-2: Coalesced 2+2 combat batch must carry all 4 unit tags")
+    ;; Verify strict FP8 audit on the emitted trace: avg_combat_batch_tags >= 4.0 and 0.0% single-unit!
+    (define aud-5190051
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events
+        (list (cons 10512 r-2u-move) (cons 10536 r-2u-smart) (cons 10560 r-coal16))
+        #:initial-cam-xy '(82.0 . 80.0))
+       10600 #:initial-cam-xy '(82.0 . 80.0)
+       #:combat-tags (seteqv 96601 96602 96603 96604 96605 96606 96607 96608)
+       #:combat-army-count 8 #:strict-bot? #t))
+    (check-true (hash-ref (hash-ref aud-5190051 'gates) 'FP8_VIEWPORT_LOCALITY_AND_BATCHING)
+                "W64-P0-2: Replayed #5190051 trace must PASS FP8_VIEWPORT_LOCALITY_AND_BATCHING")
+    (check-true (>= (hash-ref (hash-ref aud-5190051 'metrics) 'avg_combat_batch_tags) 4.0))
+    (check-equal? (hash-ref (hash-ref aud-5190051 'metrics) 'single_unit_combat_pct) 0.0))
+
+  (test-case "W64-P0-2 (#5190050): Zerg pre-Pool Probe-rush holds mineral line vs 15.6t kiting Probes (0 trickle), launches cohesive >=8-Drone surround <=8.5t, & disengages when >=4 Probes kite >11t"
+    (define mps-50
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 96701 i) 'type 'mineral-field 'x (+ 124.0 (* 0.5 i)) 'y 42.0 'mineral-contents 1500)))
+    (define (mk-50-obs f drones probes #:mins [mins 180] #:has-pool? [has-pool? #t])
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+            'minerals mins 'gas 0 'supply-used (length drones) 'supply-cap 22
+            'base-x 124.0 'base-y 48.0 'natural-x 102.0 'natural-y 48.0 'enemy-x 32.0 'enemy-y 150.0
+            'mineral-patches mps-50
+            'ally-buildings (append
+                             (list (hash 'id 96700 'type 'hatchery 'x 124.0 'y 48.0 'z 12.0 'hp 1500.0 'max-hp 1500.0 'build-progress 1.0))
+                             (if has-pool?
+                                 (list (hash 'id 96699 'type 'spawning-pool 'x 127.0 'y 52.0 'z 12.0 'hp 450.0 'max-hp 900.0 'build-progress 0.40))
+                                 '()))
+            'ally-units drones
+            'enemy-units probes))
+    (define rt-50 (make-live-bot-runtime #:race 'Zerg))
+    (define drones-home
+      (for/list ([i (in-range 14)])
+        (hash 'id (+ 96720 i) 'type 'drone 'x (+ 123.0 (* 0.35 i)) 'y 44.5 'z 12.0 'hp 40.0 'max-hp 40.0)))
+    (define drone-set-50 (for/seteqv ([i (in-range 14)]) (+ 96720 i)))
+    ;; (a) 11 Probes camping/kiting at (111, 55) = 14.8..15.6t from Hatchery (124, 48):
+    ;;     MUST NOT latch surround, MUST lease 0 chasing Drones, MUST emit 0 ATTACK (23) trickle orders!
+    (define probes-15t
+      (for/list ([i (in-range 11)])
+        (hash 'id (+ 96760 i) 'type 'probe 'x (+ 110.5 (* 0.25 i)) 'y 55.0 'z 12.0
+              'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
+    (define far-atk-cmds 0)
+    (define pairs-50 '())
+    (for ([f (in-range 1000 1044 4)])
+      (define r (step-live-bot-runtime! rt-50 (mk-50-obs f drones-home probes-15t #:mins 180 #:has-pool? #f)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-50 (cons (cons f fp-r) pairs-50))
+      (check-false (hash-ref (rt-l2-scratch rt-50) 'v2-prepool-surround-latched? #f)
+                   "W64-P0-2: Probes kiting at 15.6t (>8.5t) must NOT latch pre-Pool surround")
+      (check-equal? (length (hash-ref (rt-l2-scratch rt-50) 'v2-sticky-def-worker-tags '())) 0
+                    "W64-P0-2: Probes kiting at 15.6t must NOT lease any Drones to trickle out")
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 23)
+                   (ormap (lambda (t) (set-member? drone-set-50 t)) (fairplay-unit-cmd-unit-tags cmd)))
+          (set! far-atk-cmds (add1 far-atk-cmds)))))
+    (check-equal? far-atk-cmds 0 "W64-P0-2: Zero Drone ATTACK (23) orders when Probes kite outside 8.5t")
+
+    ;; (b) Probes commit inside <=8.5t of Hatchery / morphing Spawning Pool (127, 52):
+    ;;     MUST latch cohesive surround, keep >=2 miners when Pool=NONE & mins=180 (<200M),
+    ;;     and emit ONLY cohesive >=8-Drone ATTACK (23) batches (zero 1..3-Drone trickles)!
+    (define probes-close-50
+      (for/list ([i (in-range 11)])
+        (hash 'id (+ 96760 i) 'type 'probe 'x (+ 125.0 (* 0.20 i)) 'y 51.0 'z 12.0
+              'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
+    (define cohesive-8plus-atks 0)
+    (define small-trickle-atks 0)
+    (for ([f (in-range 1044 1084 4)])
+      (define r (step-live-bot-runtime! rt-50 (mk-50-obs f drones-home probes-close-50 #:mins 180 #:has-pool? #f)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-50 (cons (cons f fp-r) pairs-50))
+      (check-true (eq? (hash-ref (rt-l2-scratch rt-50) 'v2-prepool-surround-latched? #f) #t)
+                  "W64-P0-2: 11 Probes inside <=8.5t vs 14 Drones must latch cohesive surround")
+      (define leased-cnt (length (hash-ref (rt-l2-scratch rt-50) 'v2-sticky-def-worker-tags '())))
+      (check-true (and (>= leased-cnt 8) (<= leased-cnt 12))
+                  (format "W64-P0-2: Must pull >=8 cohesive Drones while keeping >=2 miners <200M (got ~a)" leased-cnt))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (= (fairplay-unit-cmd-ability-id cmd) 23)
+          (define ds (filter (lambda (t) (set-member? drone-set-50 t)) (fairplay-unit-cmd-unit-tags cmd)))
+          (when (pair? ds)
+            (if (>= (length ds) 8)
+                (set! cohesive-8plus-atks (add1 cohesive-8plus-atks))
+                (set! small-trickle-atks (add1 small-trickle-atks)))))))
+    (check-true (>= cohesive-8plus-atks 1) "W64-P0-2: Must emit cohesive >=8-Drone ATTACK (23) batch when Probes enter <=8.5t")
+    (check-equal? small-trickle-atks 0 "W64-P0-2: Must emit ZERO <8-Drone trickle ATTACK (23) orders")
+
+    ;; (c) Probes kite back out past >11.0t (to 15.6t) with >=4 Probes alive:
+    ;;     MUST immediately clear surround latch, release all Drones as a group, & keep 0 FP-4 / 0 FP-8!
+    (define drones-drifted
+      (for/list ([i (in-range 14)])
+        (hash 'id (+ 96720 i) 'type 'drone 'x (+ 115.0 (* 0.30 i)) 'y 51.0 'z 12.0 'hp 40.0 'max-hp 40.0 'order-ability-id 23)))
+    (define saw-group-recall? #f)
+    (for ([f (in-range 1084 1120 4)])
+      (define r (step-live-bot-runtime! rt-50 (mk-50-obs f drones-drifted probes-15t #:mins 80 #:has-pool? #t)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-50 (cons (cons f fp-r) pairs-50))
+      (check-false (hash-ref (rt-l2-scratch rt-50) 'v2-prepool-surround-latched? #f)
+                   "W64-P0-2: >=4 Probes kiting out past 11.0t must clear surround latch immediately")
+      (check-equal? (length (hash-ref (rt-l2-scratch rt-50) 'v2-sticky-def-worker-tags '())) 0
+                    "W64-P0-2: Disengaging surround must release all leased Drones as a group")
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 3666)
+                   (ormap (lambda (t) (set-member? drone-set-50 t)) (fairplay-unit-cmd-unit-tags cmd)))
+          (set! saw-group-recall? #t))))
+    (check-true saw-group-recall? "W64-P0-2: Disengaged Drones must immediately recall to Hatchery minerals as a group")
+    (define aud-50
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse pairs-50) #:initial-cam-xy '(124.0 . 48.0))
+       1140 #:initial-cam-xy '(124.0 . 48.0) #:worker-tags drone-set-50 #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-50 'metrics) 'drill_stack_violations) 0 "W64-P0-2: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-50 'metrics) 'offscreen_viewport_violations) 0 "W64-P0-2: 0 FP-8 off-screen"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

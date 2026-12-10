@@ -327,7 +327,7 @@
     3661 3662 3675 3676 3677 4109 4124
     ;; Zerg / Terran / Protoss Research Abilities (including generic 3692..3706)
     44 46 48 49 216 217 263 265
-    652 653 654 656 657 658
+    650 652 653 654 656 657 658
     730 731 732 761 764 765 766 769 770 790 799 805 807 820
     855 856 857 861 862 863 864 865 866
     1062 1063 1064 1065 1066 1067 1068 1069 1070
@@ -337,7 +337,7 @@
     1312 1313 1314 1315 1316 1317
     1455 1456 1482 1532 1533 1535
     1562 1563 1564 1565 1566 1567 1568 1571 1592 1593 1594
-    2720
+    2297 2298 2299 2720
     3692 3693 3694 3695 3696 3697 3698 3699 3700 3701 3702 3703 3704 3705 3706
     3709 3710))
 
@@ -1573,6 +1573,7 @@
      (medivac-caduceus-reactor . 1535)
      (personal-cloaking . 820)
      (weapon-refit . 1532)
+     (hi-sec-auto-tracking . 650)
      (terran-infantry-weapons-1 . 652)
      (infantry-weapons-1 . 652)
      (terran-infantry-weapons-2 . 653)
@@ -1591,15 +1592,15 @@
      (vehicle-weapons-2 . 856)
      (terran-vehicle-weapons-3 . 857)
      (vehicle-weapons-3 . 857)
-     (terran-vehicle-plating-1 . 864)
-     (terran-vehicle-and-ship-plating-1 . 864)
-     (vehicle-and-ship-plating-1 . 864)
-     (terran-vehicle-plating-2 . 865)
-     (terran-vehicle-and-ship-plating-2 . 865)
-     (vehicle-and-ship-plating-2 . 865)
-     (terran-vehicle-plating-3 . 866)
-     (terran-vehicle-and-ship-plating-3 . 866)
-     (vehicle-and-ship-plating-3 . 866)
+     (terran-vehicle-plating-1 . 2297)
+     (terran-vehicle-and-ship-plating-1 . 2297)
+     (vehicle-and-ship-plating-1 . 2297)
+     (terran-vehicle-plating-2 . 2298)
+     (terran-vehicle-and-ship-plating-2 . 2298)
+     (vehicle-and-ship-plating-2 . 2298)
+     (terran-vehicle-plating-3 . 2299)
+     (terran-vehicle-and-ship-plating-3 . 2299)
+     (vehicle-and-ship-plating-3 . 2299)
      (terran-ship-weapons-1 . 861)
      (ship-weapons-1 . 861)
      (terran-ship-weapons-2 . 862)

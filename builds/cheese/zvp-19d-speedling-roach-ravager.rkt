@@ -43,20 +43,20 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 19
-   #:release-at 390.0
-   #:max-bases 2
+   #:release-at 260.0
+   #:max-bases 3
    #:comp ([ravager 0.40] [roach 0.35] [zergling 0.25])
    #:tech-chain (roach-warren evolution-chamber lair)
    #:upgrades ())
 
   #:cheese
   (#:worker-cap 19
-   #:max-bases 2
+   #:max-bases 3
    #:proxy-kind none
    #:proxy-dispatch-sec 0.0
    #:proxy-workers 0
    #:proxy-buildings ()
    #:hit-trigger (#:min-combat-supply 24 #:min-sec 225.0 #:unit roach #:upgrade metabolic-boost)
    #:pull-workers 0
-   #:fallback-sec 390.0
+   #:fallback-sec 330.0
    #:followup ZvP-16-HATCH-ROACH-HYDRA))
