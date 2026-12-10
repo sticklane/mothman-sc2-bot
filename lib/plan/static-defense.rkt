@@ -1803,22 +1803,64 @@
 ;; 3c. Photon Cannon Tactics <-> Counter Photon Cannon Tactics
 ;; -----------------------------------------------------------------------------
 
+(define (enemy-confirmed-cloak-harass? idx)
+  (define eu-ht (sd-index-enemy-u-by-type idx))
+  (define eb-ht (sd-index-enemy-b-by-type idx))
+  (or (has-bucket? eu-ht '(ghost dark-templar banshee))
+      (has-bucket? eb-ht '(ghost-academy dark-shrine))
+      (ormap enemy-unit-cloaked-or-burrowed? (sd-index-enemy-units idx))))
+
+(define (dedup-sorted-nexuses-from-home nexuses bx by)
+  (define sorted
+    (sort nexuses < #:key (lambda (n) (fast-dist2 bx by (u-x n bx) (u-y n by)))))
+  (reverse
+   (for/fold ([acc '()]) ([n (in-list sorted)])
+     (define nx0 (u-x n bx))
+     (define ny0 (u-y n by))
+     (if (for/or ([prev (in-list acc)])
+           (<= (fast-dist2 nx0 ny0 (u-x prev bx) (u-y prev by)) 196.0)) ; physics: 14.0t^2 base pad separation
+         acc
+         (cons n acc)))))
+
 (define (plan-photon-cannon-tactics/idx idx)
   (define ab-ht (sd-index-ally-b-by-type idx))
   (define cannons (bucket-pos-ids ab-ht '(photon-cannon)))
-  (if (null? cannons)
+  (define bx (sd-index-bx idx))
+  (define by (sd-index-by idx))
+  (define nexuses (dedup-sorted-nexuses-from-home (bucket-pos-ids ab-ht '(nexus)) bx by))
+  (define n-bases (length nexuses))
+  (define cloak-outer-def? (and (enemy-confirmed-cloak-harass? idx) (>= n-bases 3))) ; pro-data: >= 3 bases activates 3rd..6th anti-cloak defense
+  (if (and (null? cannons) (not cloak-outer-def?))
       '()
       (let ()
-        (define bx (sd-index-bx idx))
-        (define by (sd-index-by idx))
+        (define ex (sd-index-ex idx))
+        (define ey (sd-index-ey idx))
         (define batteries (bucket-pos-ids ab-ht '(shield-battery)))
         (define pylons (bucket-pos-ids ab-ht '(pylon)))
         (define local-pool (append cannons batteries))
         (define actions '())
         (define (emit! a) (set! actions (cons a actions)))
 
-        (define max-batteries (max 2 (length (bucket-pos-ids ab-ht '(nexus)))))
-        (define emitted-sb? #f)
+        ;; W62-P1-4A (#5187477): Schedule 1 detector Photon Cannon + 1 Shield Battery at each
+        ;; exposed 3rd..6th Protoss mineral line against confirmed Ghost/DT/Banshee cloak harass.
+        (when cloak-outer-def?
+          (define outer-raw (drop nexuses 2))
+          (define outer-nexuses (take outer-raw (min 4 (length outer-raw)))) ; pro-data: 3rd..6th exposed outer bases
+          (for ([nex (in-list outer-nexuses)])
+            (define nx0 (u-x nex bx))
+            (define ny0 (u-y nex by))
+            (define-values (cx0 cy0) (step-from-to nx0 ny0 ex ey -4.0)) ; physics: 4.0t mineral-line side of Nexus
+            (define-values (sbx0 sby0) (step-from-to nx0 ny0 ex ey -6.0)) ; physics: 6.0t rear Battery behind Cannon
+            (unless (any-entity-within? nx0 ny0 11.0 cannons) ; physics: 11.0t Photon Cannon detection radius
+              (emit! (list 'build 'photon-cannon cx0 cy0)))
+            (unless (any-entity-within? nx0 ny0 11.0 batteries) ; physics: 11.0t base mineral-line Battery coverage
+              (emit! (list 'build 'shield-battery sbx0 sby0)))))
+
+        (define max-batteries
+          (if cloak-outer-def?
+              (max 4 n-bases) ; pro-data: 1 Battery per base under confirmed cloak harassment
+              (min 4 (max 2 n-bases)))) ; pro-data: <= 4 sub-linear Shield Battery cap when non-cloak
+        (define emitted-sb? cloak-outer-def?)
         (for ([c (in-list cannons)])
           (define cx (u-x c bx))
           (define cy (u-y c by))

@@ -28,6 +28,7 @@
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/order-ledger.rkt"
          "../lib/tactics/combat-sim.rkt"
+         "../lib/tactics/unit-mode-micro.rkt"
          "../lib/tactics/pro-spellcaster-micro.rkt"
          "../lib/tactics/squad-abilities.rkt"
          "../lib/tactics/squad-registry.rkt"
@@ -1356,7 +1357,69 @@
      (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
                                               (memv 806001 (tactical-command-batch-unit-tags b))))
                              bs-p61)
-                      "W61-P1-3C: HT+Tempest mixed army reserves 1 batch for ready Tempests to focus-fire Sieged Tank"))))
+                      "W61-P1-3C: HT+Tempest mixed army reserves 1 batch for ready Tempests to focus-fire Sieged Tank"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 24. Wave 62 Lane 3 (W62-P0-3A & W62-P0-3B): VikingAssault Anti-Suicide
+   ;;     Landing Guard & Siege Tank Screen / <=40% Staggered Leapfrog
+   ;; --------------------------------------------------------------------------
+   (test-case "W62-P0-3A & W62-P0-3B: plan-viking-modes blocks Stalker/Immortal/air landings while keeping isolated cleanup & Tank line requires >=0.70x screen + <=40% leapfrog"
+     ;; (a) 4 Viking Fighters: refuse landing into 4 Stalkers, 2 Immortals, <1.60x Stalkers, or Phoenix in 18t; land on isolated Nexus!
+     (define vks-4
+       (for/list ([i (in-range 4)])
+         (hasheq 'tag (+ 807001 i) 'unit-type 'viking-fighter 'x 80.0 'y (+ 78.5 (* 0.8 i)) 'hp 135.0 'max-hp 135.0 'flying? #t)))
+     (define e-stk-4
+       (for/list ([i (in-range 4)])
+         (hasheq 'tag (+ 807101 i) 'unit-type 'stalker 'x 92.0 'y (+ 78.5 (* 0.8 i)) 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0 'flying? #f)))
+     (define e-stk-3
+       (for/list ([i (in-range 3)])
+         (hasheq 'tag (+ 807111 i) 'unit-type 'stalker 'x 94.0 'y (+ 79.0 (* 0.8 i)) 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0 'flying? #f))) ; 14t (>12t!) & <1.60x
+     (define e-air-16
+       (list (hasheq 'tag 807121 'unit-type 'void-ray 'x 96.0 'y 80.0 'hp 150.0 'max-hp 150.0 'shield 100.0 'max-shield 100.0 'flying? #t)
+             (hasheq 'tag 807122 'unit-type 'nexus 'x 88.0 'y 80.0 'hp 1000.0 'max-hp 1000.0 'shield 1000.0 'max-shield 1000.0 'flying? #f)))
+     (define e-nx-only
+       (list (hasheq 'tag 807131 'unit-type 'nexus 'x 88.0 'y 80.0 'hp 1000.0 'max-hp 1000.0 'shield 1000.0 'max-shield 1000.0 'flying? #f)))
+     (check-equal? (plan-viking-modes vks-4 e-stk-4 #:current-frame 22000) '()
+                   "W62-P0-3A: 4 Vikings refuse landing into 4 Stalkers (8.0 heavy ground supply)")
+     (check-equal? (plan-viking-modes vks-4 e-stk-3 #:current-frame 22020) '()
+                   "W62-P0-3A: 4 Vikings refuse landing into 3 Stalkers at 14.0t (<1.60x ground superiority)")
+     (check-equal? (plan-viking-modes vks-4 e-air-16 #:current-frame 22040) '()
+                   "W62-P0-3A: 4 Vikings refuse landing when Void Ray sits within 18.0t")
+     (define d-nx4 (plan-viking-modes vks-4 e-nx-only #:current-frame 22060))
+     (check-equal? (length d-nx4) 4 "W62-P0-3A: All 4 Vikings cleanly land on isolated undefended Nexus")
+     (check-true (andmap (lambda (d) (eq? (unit-mode-directive-ability d) 'morph-viking-assault)) d-nx4))
+     ;; (b) Tank screen guard + <=40% staggered leapfrog vs Zerg Roaches/Hydras at 18t (and pre-22m TvT Bio tether)
+     (define tks-5p
+       (for/list ([i (in-range 5)])
+         (hash-set (mk-unit 'siege-tank-sieged (+ 70.0 (* 1.1 i)) (+ 79.0 (* 0.4 i)) #:id (+ 807201 i)) 'sieged-idle-frames 200)))
+     (define e-rh-18t
+       (append (for/list ([i (in-range 5)]) (mk-unit 'roach 91.0 (+ 78.5 (* 0.5 i)) #:id (+ 807901 i)))
+               (for/list ([i (in-range 4)]) (mk-unit 'hydralisk 92.0 (+ 78.5 (* 0.5 i)) #:id (+ 807911 i))))) ; 1100v
+     (define bud-p62
+       (make-default-fairplay-tactical-budget
+        #:frame 22100 #:cam-x 74.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     (define-values (bs-unsup _au62)
+       (step-squad-abilities! (make-squad-ability-state)
+                              (build-frame-perception 22100 tks-5p (list (mk-bldg 'orbital-command 32.0 32.0 #:id 807200)) e-rh-18t '() #:race 'Terran)
+                              (squad-view 'main-army 'commit '(807201 807202 807203 807204 807205) #f 72.2 79.8 15.0 #f)
+                              bud-p62 (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-unsup)
+                  "W62-P0-3B: Unsupported 5-Tank line refuses forward unsiege into <24t Roach/Hydra army")
+     (define scr-bio62
+       (append (for/list ([i (in-range 8)]) (mk-unit 'marauder 77.0 (+ 78.0 (* 0.5 i)) #:id (+ 807221 i)))
+               (for/list ([i (in-range 4)]) (mk-unit 'marine 78.0 (+ 79.0 (* 0.4 i)) #:id (+ 807241 i))))) ; 1200v >= 0.70*1100=770v
+     (define all-p62t (append tks-5p scr-bio62))
+     (define-values (bs-scr62 _as62)
+       (step-squad-abilities! (make-squad-ability-state)
+                              (build-frame-perception 22120 all-p62t (list (mk-bldg 'orbital-command 32.0 32.0 #:id 807200)) e-rh-18t '() #:race 'Terran)
+                              (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) all-p62t) #f 75.5 79.8 35.0 #f)
+                              (struct-copy fairplay-tactical-budget bud-p62 [frame 22120])
+                              (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (define uns-p62 (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-scr62))
+     (check-not-false uns-p62 "W62-P0-3B: Screened 5-Tank line leaps forward cleanly")
+     (check-equal? (sort (tactical-command-batch-unit-tags uns-p62) <) '(807201 807202)
+                   "W62-P0-3B: Screened 5-Tank line caps simultaneous unsieges at <=2 rearmost Tanks (<=40%)"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

@@ -23,7 +23,10 @@
          "../lib/tactics/order-ledger.rkt"
          "../lib/tactics/transport-drop-micro.rkt"
          "../lib/tactics/unit-mode-micro.rkt"
-         "../lib/tactics/concave-positioning.rkt")
+         "../lib/tactics/concave-positioning.rkt"
+         (only-in "../lib/plan/static-defense.rkt"
+                  plan-photon-cannon-tactics
+                  plan-static-defense-actions))
 
 (define (mk-unit id sym x y
                  #:hp [hp #f]
@@ -3925,10 +3928,10 @@
   (define atk-b2 (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-unit)) bs-wr2))
   (check-not-false atk-b2)
   (check-equal? (tactical-command-batch-target-tag atk-b2) 103901 ">=24f target stickiness must hold focus on 103901")
-  ;; When 2 Drones drop to 10 HP (<16 HP), 9 healthy Drones keep ATTACK while the 2 critical Drones mineral-walk drill (harvest-gather)!
+  ;; When 2 Drones drop to <=10 HP (W62-P0-1A pure-WR disengage floor), 9 healthy Drones keep ATTACK while the 2 critical Drones mineral-walk drill (harvest-gather)!
   (define drones-2crit
     (append (list (mk-unit 103101 'drone 35.0 34.5 #:hp 10.0 #:max-hp 40.0)
-                  (mk-unit 103102 'drone 35.2 34.7 #:hp 12.0 #:max-hp 40.0))
+                  (mk-unit 103102 'drone 35.2 34.7 #:hp 9.0 #:max-hp 40.0))
             (cddr drones-11)))
   (define bs-wr3
     (step-squad-micro! reg-wr ab-wr (build-frame-perception 1120 drones-2crit hatch-wr probes-12-t2 '() #:race 'Zerg)
@@ -3936,7 +3939,7 @@
                        (make-order-ledger) #:neutral-units min-patch))
   (check-false (ormap (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-wr3))
   (define drill-b (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'harvest-gather)) bs-wr3))
-  (check-not-false drill-b "Critical <16 HP injured workers must mineral-walk drill via harvest-gather")
+  (check-not-false drill-b "Critical <=10 HP injured workers must mineral-walk drill via harvest-gather")
   (check-equal? (sort (tactical-command-batch-unit-tags drill-b) <) '(103101 103102)))
 
 (test-case "Wave 39 (4): Carrier hull beats wounded Interceptor, ShieldBattery/Spore/PF focus, Medivac Boost 2116 & CG 2 Prism 1528"
@@ -4924,6 +4927,53 @@
                            (struct-copy fairplay-tactical-budget bud-wm61 [frame 7040]) (make-order-ledger)))
   (check-true (not (not (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-61d)))
               "W61-P1-3B: Reloading Widow Mine unburrows cleanly when enemy combat is >12.0t clear"))
+
+(test-case "W62-P1-4A: Protoss outer-base anti-cloak Photon Cannon + Shield Battery scheduling on >=3 bases (#5187477)"
+  (define p-nex-5
+    (list (mk-bldg 148001 'nexus 32.0 32.0)
+          (mk-bldg 148002 'nexus 54.0 32.0)
+          (mk-bldg 148003 'nexus 32.0 64.0)
+          (mk-bldg 148004 'nexus 64.0 68.0)
+          (mk-bldg 148005 'nexus 96.0 36.0)))
+  (define obs-ghost-5b
+    (hasheq 'race 'Protoss 'frame 16000
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 32.0
+            'enemy-x 155.0 'enemy-y 155.0
+            'ally-units (list (mk-unit 148010 'probe 34.0 34.0))
+            'ally-buildings p-nex-5
+            'enemy-units (list (mk-unit 148901 'ghost 120.0 120.0))
+            'enemy-buildings (list (mk-bldg 148910 'ghost-academy 150.0 150.0))))
+  (define acts-gh5 (plan-photon-cannon-tactics obs-ghost-5b))
+  (define can-builds (filter (lambda (a) (and (pair? a) (eq? (car a) 'build) (eq? (cadr a) 'photon-cannon))) acts-gh5))
+  (define bat-builds (filter (lambda (a) (and (pair? a) (eq? (car a) 'build) (eq? (cadr a) 'shield-battery))) acts-gh5))
+  (check-equal? (length can-builds) 3
+                "W62-P1-4A: 5-base Protoss vs confirmed Ghosts schedules 1 Photon Cannon at each exposed 3rd..5th base")
+  (check-equal? (length bat-builds) 3
+                "W62-P1-4A: 5-base Protoss vs confirmed Ghosts schedules 1 Shield Battery at each exposed 3rd..5th base")
+  (define obs-ghost-cov3
+    (hash-set obs-ghost-5b 'ally-buildings
+              (append p-nex-5
+                      (list (mk-bldg 148020 'photon-cannon 30.0 60.0)
+                            (mk-bldg 148021 'shield-battery 29.0 59.0)))))
+  (define acts-cov3 (plan-photon-cannon-tactics obs-ghost-cov3))
+  (check-equal? (length (filter (lambda (a) (and (pair? a) (eq? (car a) 'build) (eq? (cadr a) 'photon-cannon))) acts-cov3)) 2
+                "W62-P1-4A: Already-covered 3rd base is skipped; only uncovered 4th & 5th get outer Cannons")
+  (check-equal? (length (filter (lambda (a) (and (pair? a) (eq? (car a) 'build) (eq? (cadr a) 'shield-battery))) acts-cov3)) 2
+                "W62-P1-4A: Already-covered 3rd base is skipped; only uncovered 4th & 5th get outer Batteries")
+  (define obs-dt-3b
+    (hash-set* obs-ghost-5b
+               'ally-buildings (take p-nex-5 3)
+               'enemy-units (list (mk-unit 148902 'dark-templar 120.0 120.0))
+               'enemy-buildings '()))
+  (define acts-dt3 (plan-static-defense-actions obs-dt-3b))
+  (check-true (ormap (lambda (a) (and (pair? a) (eq? (car a) 'build) (eq? (cadr a) 'photon-cannon))) acts-dt3)
+              "W62-P1-4A: Confirmed Dark Templar on >=3 bases triggers outer-base Photon Cannon via plan-static-defense-actions")
+  (define obs-noncloak-5b
+    (hash-set* obs-ghost-5b
+               'enemy-units (list (mk-unit 148903 'marine 120.0 120.0))
+               'enemy-buildings (list (mk-bldg 148911 'barracks 150.0 150.0))))
+  (check-equal? (plan-photon-cannon-tactics obs-noncloak-5b) '()
+                "W62-P1-4A negative guard: Non-cloak enemy on 5 bases with 0 Cannons does not spam outer-base Cannons"))
 
 ))
 

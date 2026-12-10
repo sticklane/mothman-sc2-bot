@@ -719,8 +719,8 @@
        (step-squad-abilities! ab-st1 fp-dz-threat sv-c bud-dz (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
      (define uns-lf1 (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-lf1))
      (check-not-false uns-lf1 "15..25t dead-zone Tanks (>=160f idle) unsiege rearmost wave in 'commit")
-     (check-equal? (sort (tactical-command-batch-unit-tags uns-lf1) <) '(11001 11002)
-                   "Rearmost 50% (<=35..50%) unsiege while front 50% keep siege overwatch vs 19t enemy Tank")
+     (check-equal? (sort (tactical-command-batch-unit-tags uns-lf1) <) '(11001)
+                   "Rearmost <=40% (1/4) unsiege while front >=60% (3/4) keep siege overwatch vs 19t enemy Tank")
      (define-values (bs-lf-cd _act2)
        (step-squad-abilities! ab-st1 fp-dz-threat sv-c
                               (struct-copy fairplay-tactical-budget bud-dz [frame 5048])
@@ -2652,6 +2652,70 @@
                                               (memv 44101 (tactical-command-batch-unit-tags b))))
                              bs-res-b)
                       "W61-P1-3C: Ready Tempests strictly reserve 1 micro batch ahead of casters/ground wings at rem=2"))
+
+   ;; -------------------------------------------------------------------------
+   ;; 39. Wave 62 Lane 3 (W62-P0-3B): Unsupported Siege Tank Unsiege Screen Guard
+   ;;     & True Staggered Leapfrog (<=40% Rearmost Unsiege, >=60% Cover)
+   ;; -------------------------------------------------------------------------
+   (test-case "W62-P0-3B (#5187701): Unsupported Tank line refuses forward unsiege without >=0.70x screen & screened 5-Tank line caps unsiege at <=2 rearmost"
+     (define (mk-idle-sg id x y)
+       (hash-set (mk-unit id 'siege-tank-sieged x y) 'sieged-idle-frames 200))
+     (define tks-5
+       (list (mk-idle-sg 45001 70.0 79.0)
+             (mk-idle-sg 45002 71.0 79.5)
+             (mk-idle-sg 45003 72.5 80.0)
+             (mk-idle-sg 45004 73.5 80.5)
+             (mk-idle-sg 45005 74.5 81.0)))
+     (define e-bio-18t
+       (append (for/list ([i (in-range 8)]) (mk-unit (+ 45901 i) 'marine 91.0 (+ 78.5 (* 0.4 i))))
+               (for/list ([i (in-range 4)]) (mk-unit (+ 45911 i) 'marauder 91.5 (+ 79.0 (* 0.5 i)))))) ; 900v at 16.5..21.5t
+     (define bud-t5
+       (make-default-fairplay-tactical-budget
+        #:frame 18500 #:cam-x 74.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+     ;; (a) 0 Bio screen (and weak 2-Marine = 100v < 0.70*900 = 630v screen): MUST refuse forward unsiege!
+     (define sv-noscr (squad-view 'main-army 'commit '(45001 45002 45003 45004 45005) #f 72.3 80.0 15.0 #f))
+     (define-values (bs-noscr _an0)
+       (step-squad-abilities! (make-squad-ability-state)
+                              (build-frame-perception 18500 tks-5 (list (mk-bldg 45000 'orbital-command 32.0 32.0)) e-bio-18t '() #:race 'Terran)
+                              sv-noscr bud-t5 (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-noscr)
+                  "W62-P0-3B: Unsupported 5-Tank line (0 screen) MUST refuse forward unsiege into <24t enemy Bio")
+     (define weak-bio (list (mk-unit 45020 'marine 77.0 79.5) (mk-unit 45021 'marine 77.0 80.5))) ; 100v < 630v
+     (define-values (bs-wkscr _awk)
+       (step-squad-abilities! (make-squad-ability-state)
+                              (build-frame-perception 18520 (append tks-5 weak-bio) (list (mk-bldg 45000 'orbital-command 32.0 32.0)) e-bio-18t '() #:race 'Terran)
+                              (squad-view 'main-army 'commit '(45001 45002 45003 45004 45005 45020 45021) #f 73.5 80.0 17.0 #f)
+                              (struct-copy fairplay-tactical-budget bud-t5 [frame 18520])
+                              (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-wkscr)
+                  "W62-P0-3B: Weakly screened Tank line (100v < 0.70*900v) MUST refuse forward unsiege")
+     ;; (b) Screened 5-Tank line (10 Marines + 4 Marauders = 1000v >= 630v within 14t): caps unsieges at <=2 rearmost (45001, 45002)!
+     (define good-bio
+       (append (for/list ([i (in-range 10)]) (mk-unit (+ 45030 i) 'marine 77.0 (+ 78.0 (* 0.4 i))))
+               (for/list ([i (in-range 4)]) (mk-unit (+ 45045 i) 'marauder 78.0 (+ 79.0 (* 0.5 i)))))) ; 1000v within 6t
+     (define all-scr (append tks-5 good-bio))
+     (define tags-scr (map (lambda (u) (hash-ref u 'id)) all-scr))
+     (define-values (bs-scr _ascr)
+       (step-squad-abilities! (make-squad-ability-state)
+                              (build-frame-perception 18540 all-scr (list (mk-bldg 45000 'orbital-command 32.0 32.0)) e-bio-18t '() #:race 'Terran)
+                              (squad-view 'main-army 'commit tags-scr #f 75.5 80.0 33.0 #f)
+                              (struct-copy fairplay-tactical-budget bud-t5 [frame 18540])
+                              (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (define uns-scr (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-scr))
+     (check-not-false uns-scr "W62-P0-3B: Screened 5-Tank line (>=0.70x screen) executes staggered forward leapfrog")
+     (check-equal? (sort (tactical-command-batch-unit-tags uns-scr) <) '(45001 45002)
+                   "W62-P0-3B: Screened 5-Tank line unsieges ONLY <=40% (2 rearmost Tanks), keeping 3/5 (60%) sieged covering")
+     ;; (c) Once 2/5 Tanks are mobile (3/5 = 60% sieged): 0 additional Tanks unsiege!
+     (define tks-3sg-2mob (append (list (mk-unit 45001 'siege-tank 71.0 79.0) (mk-unit 45002 'siege-tank 72.0 79.5)) (cddr tks-5)))
+     (define-values (bs-cov60 _ac60)
+       (step-squad-abilities! (make-squad-ability-state)
+                              (build-frame-perception 18700 (append tks-3sg-2mob good-bio) (list (mk-bldg 45000 'orbital-command 32.0 32.0)) e-bio-18t '() #:race 'Terran)
+                              (squad-view 'main-army 'commit tags-scr #f 75.5 80.0 33.0 #f)
+                              (struct-copy fairplay-tactical-budget bud-t5 [frame 18700])
+                              (make-order-ledger) #:push-target-xy '(91.0 . 80.0)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-cov60)
+                  "W62-P0-3B: When 2/5 Tanks are already mobile (3/5 = 60% sieged), 0 additional Tanks unsiege"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

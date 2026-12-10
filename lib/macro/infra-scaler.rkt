@@ -401,6 +401,45 @@
                '())))
      (protoss-proxy-gw-discount-from-pts fp nexus-pts tot-gw)]))
 
+(define (count-fp-terran-attached-parents-inf fp pfac)
+  (if (not (frame-perception? fp))
+      0
+      (let* ([addon-syms
+              '(barracks-techlab barracks-tech-lab barracks-reactor
+                factory-techlab factory-tech-lab factory-reactor
+                starport-techlab starport-tech-lab starport-reactor
+                tech-lab techlab reactor)]
+             [all-addons
+              (for/fold ([acc '()]) ([bl (in-list (list (frame-perception-ally-tech-bldgs fp)
+                                                        (frame-perception-ally-prod-bldgs fp)
+                                                        (frame-perception-ally-in-prog-bldgs fp)))]
+                                     #:when (list? bl))
+                (for/fold ([a acc]) ([b (in-list bl)] #:when (hash? b))
+                  (define bs (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f)))
+                  (if (and (memq bs addon-syms)
+                           (real? (hash-ref b 'x #f))
+                           (real? (hash-ref b 'y #f)))
+                      (cons (cons (exact->inexact (hash-ref b 'x))
+                                  (exact->inexact (hash-ref b 'y)))
+                            a)
+                      a)))])
+        (for/fold ([attached 0]) ([b (in-list (frame-perception-ally-prod-bldgs fp))]
+                                  #:when (and (hash? b)
+                                              (eq? (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f)) pfac)
+                                              (>= (exact->inexact (or (hash-ref b 'build-progress #f)
+                                                                      (hash-ref b 'build_progress 1.0)))
+                                                  SC2-BUILD-COMPLETE-PROGRESS)))
+          (define atag (or (hash-ref b 'addon-tag #f) (hash-ref b 'addon_tag 0)))
+          (define bx (hash-ref b 'x #f))
+          (define by (hash-ref b 'y #f))
+          (define has-adj-addon?
+            (or (and (real? atag) (> atag 0))
+                (and (real? bx) (real? by)
+                     (for/or ([ap (in-list all-addons)])
+                       (and (<= (abs (- (car ap) (+ (exact->inexact bx) 2.5))) 1.2) ; physics: Terran addon sits at (+2.5, -0.5)
+                            (<= (abs (- (cdr ap) (- (exact->inexact by) 0.5))) 1.2))))))
+          (if has-adj-addon? (add1 attached) attached)))))
+
 (define (plan-terran-addons! ledger input comp-mix handoff-active?
                              #:allow-reserve? [allow-reserve? #t])
   (define rdy (macro-step-input-ready-bldg-counts input))
@@ -679,7 +718,9 @@
     (define multi-sp-mixed?
       (and (eq? fac 'starport)
            (>= n-rdy 2)
-           (or cap-air-addon? ; physics: >= 2 Starports vs capital air or post-FusionCore always guarantees >= 1 TechLab
+           (or (and cap-air-addon?
+                    (or (> (count-equivalent-structures tot 'fusion-core) 0)
+                        (>= sp-tl-share 0.05))) ; physics: W62-P0-2A cap-air only demands StarportTechLab when FusionCore/Raven/BC/Banshee active
                sp-need-detector-tl?
                (> (count-equivalent-structures tot 'fusion-core) 0)
                (>= (ht-fl comp-mix 'raven 0.0) 0.05) ; governor-param: >= 0.05 Raven share guarantees >= 1 StarportTechLab
@@ -787,33 +828,16 @@
     (hash-set! out tl-sym target-tl)
     (hash-set! out rx-sym target-rx)
 
-    (when (and handoff-active?
-               (memq fac '(starport factory))
-               (= (ledger-open-slot-count ledger bare-slot) 0)
-               (> target-tl have-tl)
-               (> have-rx target-rx)
-               (>= (ledger-open-slot-count ledger rx-sym) 2) ; physics: >= 2 open Reactor slots confirms an idle Reactor facility
-               (> (ledger-open-slot-count ledger fac) 0)
-               (not (slot-has-active-reservation? ledger bare-slot))
-               (not (for/or ([r (in-list (ledger-committed-requests ledger))])
-                      (eq? (ledger-request-action-kind r) 'swap-addon))))
-      (ledger-try-commit!
-       ledger
-       (ledger-request tl-sym
-                       'infra
-                       'T1-core
-                       'swap-addon
-                       0
-                       0
-                       0
-                       fac
-                       0.0
-                       1
-                       #f
-                       'terran-reactor-to-techlab-swap)))
+    ;; W62-P0-2A (#5188648): NEVER emit an addon command, swap-addon, or addon reservation when
+    ;; 0 naked ready parent facilities of `fac` exist (eliminates 17m starport-techlab #1 sched clog!).
+    (define fp-attached-n (count-fp-terran-attached-parents-inf fp-in fac))
+    (define eff-attached-n (max (+ have-tl have-rx) fp-attached-n))
+    (define n-naked-rdy
+      (min (ledger-open-slot-count ledger bare-slot)
+           (max 0 (- n-rdy eff-attached-n))))
 
     (when (and handoff-active?
-               (> (ledger-open-slot-count ledger bare-slot) 0)
+               (> n-naked-rdy 0)
                (not (slot-has-active-reservation? ledger bare-slot)))
       (define want-sym
         (cond
@@ -1598,6 +1622,27 @@
                                           race enemy-race frame sec ally-sup reserve-air-hunter-supply?)
   (define en-known-u
     (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define en-known-b-inf
+    (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define en-gw-cnt-inf
+    (max (+ (ht-int en-known-b-inf 'gateway 0) (ht-int en-known-b-inf 'warp-gate 0))
+         (if (frame-perception? fp)
+             (+ (fp-enemy-count fp 'gateway) (fp-enemy-count fp 'warp-gate))
+             0)))
+  (define en-zealot-cnt-inf
+    (max (ht-fl (owm-calibrated-unit-counts owm) 'zealot 0.0)
+         (exact->inexact (ht-int en-known-u 'zealot 0))
+         (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp 'zealot)) 0.0)))
+  (define en-charge-upg-inf?
+    (not (not (memq 'charge (owm-calibrated-upgrades owm)))))
+  (define early-tvp-3gate-chargelot-rush?
+    (and (eq? race 'Terran)
+         (eq? enemy-race 'Protoss)
+         (< frame 6720) ; pro-data: W62-P0-2D < 5:00 (6720f @ 22.4fps) early 1-2 base 3-Gate Chargelot rush window (#5189896)
+         (<= (if sum (opponent-world-summary-confirmed-bases sum) 2) 2) ; pro-data: <= 2 Protoss bases
+         (>= en-gw-cnt-inf 3) ; pro-data: >= 3 Gateways/WarpGates confirms 3-Gate Zealot pressure
+         (or (>= en-zealot-cnt-inf 6.0) ; physics: >= 6 Zealots threatens early Terran Bio defense
+             en-charge-upg-inf?))) ; physics: scouted Charge before 5:00 confirms Chargelot timing
   (define en-reaper-cnt-inf
     (max (ht-int en-known-u 'reaper 0)
          (if (frame-perception? fp) (fp-enemy-count fp 'reaper) 0)))
@@ -1622,8 +1667,9 @@
         0))
   (define rush-def-target-prod
     (max pvz-2b-rush-def-gw-target
+         (if early-tvp-3gate-chargelot-rush? 3 0) ; pro-data: W62-P0-2D surge 2nd/3rd Barracks vs early 3-Gate Chargelot all-in (#5189896)
          (clamp-int (sub1 (max (if early-reaper-or-marauder-rush? 4 3) believed-enemy-prod)) 2 4))) ; pro-data: scale 2..4 defensive Gate/Rax vs rush
-  (when (and (or (eq? posture 'defend-rush) early-reaper-or-marauder-rush?)
+  (when (and (or (eq? posture 'defend-rush) early-reaper-or-marauder-rush? early-tvp-3gate-chargelot-rush?)
              (memq race '(Terran Protoss)))
     (define prim-sym (if (eq? race 'Terran) 'barracks 'gateway))
     (define prim-disc (if (eq? prim-sym 'gateway) proxy-gw-discount 0))
@@ -1641,19 +1687,22 @@
     (define req-min
       (cond
         [(< cur-prim 2) INFRA-RUSH-DEFENSE-2ND-MIN]
+        [(and early-tvp-3gate-chargelot-rush? (< cur-prim 3)) INFRA-RUSH-DEFENSE-2ND-MIN] ; physics: W62-P0-2D immediate 150M 3rd Barracks vs 3-Gate Chargelots
         [(< cur-prim 3) 200] ; physics: >= 200M leaves 50M defender liquidity on 3rd defensive Gate/Rax
         [(and (> pvz-2b-rush-def-gw-target 0) (< cur-prim 5)) 225] ; physics: >= 225M funds 4th-5th PvZ defensive Gate without starving Zealot/Stalker
         [else           350])) ; physics: >= 350M on 4th defensive Gate/Rax preserves ready Tank/Medivac/Immortal liquidity
     (when (and (< cur-prim rush-def-target-prod)
                (<= pend-prim 1)
                protoss-cyber-started-or-emergency?
-               (>= (resource-ledger-avail-min ledger) req-min)
                (tech-prereqs-ready? prim-sym rdy units r-upgs))
       (define pnode (lookup-sc2-tech-node prim-sym))
       (define preq
         (ledger-request prim-sym
                         'infra
-                        (if (eq? posture 'defend-rush) 'T0-survival 'T1-core)
+                        (if (or (eq? posture 'defend-rush)
+                                (and early-tvp-3gate-chargelot-rush? (< cur-prim 2)))
+                            'T0-survival
+                            'T1-core)
                         'build
                         (sc2-tech-node-min-cost pnode)
                         0
@@ -1663,7 +1712,13 @@
                         1
                         (and (eq? prim-sym 'gateway) home-gw-hint-xy)
                         'rush-defense-2nd-prod))
-      (ledger-try-commit! ledger preq)))
+      (cond
+        [(>= (resource-ledger-avail-min ledger) req-min)
+         (ledger-try-commit! ledger preq)]
+        [(and early-tvp-3gate-chargelot-rush?
+              (= pend-prim 0)
+              (<= (length (resource-ledger-reservations ledger)) 1)) ; governor-param: W62-P0-2D reserve 2nd/3rd Barracks ahead of EBay/upgrades
+         (ledger-reserve! ledger (struct-copy ledger-request preq [tier 'T1-core]))])))
 
   ;; 1b. Proactive Front-Choke Static Anchor (`ShieldBattery` / `Bunker`) vs 1-Base All-In:
   ;; When holding >= 2 bases (or on 1 base facing >= 3 1-base enemy production facilities) past 210s
@@ -1813,8 +1868,26 @@
                (and (>= r-bases 3)
                     (>= workers (if zerg-war-q? 38 55)) ; pro-data: >= 38w active war, >= 55w peaceful ZvT/ZvP Queen #5/#6
                     (> frame (if zerg-war-q? 8176 8960)))))) ; pro-data: > 6:05 active war, > 6:40 peaceful 5th/6th Queen
+    (define zvz-roach-fast-tech-hold-q?
+      (and (eq? enemy-race 'Zerg)
+           (= dedicated-air-tech-bays 0)
+           (>= have-q 4) ; pro-data: W62-P0-2C >= 4 core inject/creep Queens yield to ZvZ Lair & HydraliskDen vs Roaches (#5189241)
+           (or (> (ht-int en-known-b 'roach-warren 0) 0)
+               (and (frame-perception? fp-q) (> (fp-enemy-count fp-q 'roach-warren) 0))
+               (>= (+ (ht-int en-known-u 'roach 0) (ht-int en-known-u 'ravager 0)
+                      (if (frame-perception? fp-q)
+                          (+ (fp-enemy-count fp-q 'roach) (fp-enemy-count fp-q 'ravager))
+                          0))
+                   2)) ; physics: >= 2 enemy Roaches/Ravagers or RoachWarren triggers fast Lair/HydraDen ramp
+           (or (and (= (count-equivalent-structures tot 'lair) 0)
+                    (or (>= workers 38) (>= frame 7392))) ; pro-data: <= 5:30 / >= 38w fast ZvZ Lair
+               (and (> (count-equivalent-structures rdy 'lair) 0)
+                    (= (count-equivalent-structures tot 'hydralisk-den) 0)
+                    (or (>= workers 42) (>= frame 8736)))) ; pro-data: <= 6:30 / >= 42w fast ZvZ HydraliskDen
+           (< (resource-ledger-avail-min ledger) 300))) ; physics: < 300M preserves 150M Lair/HydraDen minerals ahead of 5th+ Queen
     (define larva-abundant-low-min?
       (or hold-queen-for-gas-aa?
+          zvz-roach-fast-tech-hold-q?
           (and (not core-queen-t1?)
                (>= have-q 4) ; pro-data: >= 4 core inject/creep Queens already active
                (>= (ledger-open-slot-count ledger 'larva) 8) ; physics: >= 8 open Larvae waiting for minerals
@@ -2053,7 +2126,8 @@
          (and (enemy-capital-or-heavy-air-input? input)
               (>= rdy-refineries-pre 2) ; physics: >= 2 Refineries sustains 2nd Starport vs capital air
               (< (count-equivalent-structures tot 'starport) 2)))
-       (or (and (>= r-bases 2) (< (count-equivalent-structures tot 'barracks) 2)) ; pro-data: rebuild critically starved < 2 Barracks first
+       (or early-tvp-3gate-chargelot-rush? ; physics: W62-P0-2D suppress EngineeringBay vs < 5:00 3-Gate Chargelot rush (#5189896)
+           (and (>= r-bases 2) (< (count-equivalent-structures tot 'barracks) 2)) ; pro-data: rebuild critically starved < 2 Barracks first
            (and (or tvt-sp2-urgent? cap-sp2-urgent?)
                 (tech-prereqs-ready? 'starport rdy units r-upgs)))]
       [else #f]))
@@ -3316,6 +3390,7 @@
                (enemy-capital-or-heavy-air-input? input)))
          (define want-ebay
            (cond
+             [early-tvp-3gate-chargelot-rush? 0] ; physics: W62-P0-2D suppress EngineeringBay during < 5:00 3-Gate Chargelot rush (#5189896)
              [(and (>= bio-w 0.35) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?)
               (max 2 pro-bays)] ; pro-data: >= 35% bio share on 3b unlocks EngineeringBay #2 alongside Bio-Tank
              [(or (>= bio-w 0.18) (< mech-air-w 0.70) two-base-bay-rebuild-ok?) 1]

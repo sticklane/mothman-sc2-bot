@@ -59,6 +59,8 @@
  compute-air-corner-sweep-ring
  squad-registry-owner-of
  squad-registry-tags-for
+ squad-registry-dispatch-counts
+ OBSERVER-CLOAK-STANDOFF-TILES
  verify-squad-partition-disjoint!
  detect-imminent-power-spike-eta
  step-squad-registry!)
@@ -157,6 +159,7 @@
 (define PRECONTACT-COHESION-MIN-SUPPLY 16.0)    ; pro-data: >=16.0 supply real combat army (never delays early 1..4 unit skirmish)
 (define PRECONTACT-COHESION-MAX-WAIT-FRAMES 112) ; governor-param: 5.0s (112f) max pre-contact muster timeout prevents permanent freeze
 (define PRECONTACT-COHESION-RELEASE-COOLDOWN-FRAMES 134) ; governor-param: 6.0s (134f) post-timeout release window before re-gating
+(define OBSERVER-CLOAK-STANDOFF-TILES 8.5)     ; physics: >=8.5t Observer standoff behind frontline outside Ghost/Viking AA inside 11t detect
 (define DOMINANT-ARMY-NO-RETREAT-PARITY 2.50) ; governor-param: >=2.50x global believed parity suppresses false retreat/stall latch
 (define DEATHBALL-HOLD-MIN-PARITY 0.75)       ; governor-param: <0.75x local parity holds ground army outside splash deathball
 (define DEATHBALL-COHESION-RADIUS 10.0)       ; physics: 10.0t cohesion clustering radius around squad centroid
@@ -314,11 +317,28 @@
   (squad-registry (make-hasheqv) (make-hasheqv) (make-hasheqv) sq-ht (make-hash)
                   -9999 (mutable-seteq) 0 -9999))
 
+(define *squad-dispatch-telemetry-ht* (make-weak-hasheq))
+
+(define (squad-registry-dispatch-counts reg)
+  (define vec (and (squad-registry? reg) (hash-ref *squad-dispatch-telemetry-ht* reg #f)))
+  (if (vector? vec)
+      (hasheq 'cg2-runby-dispatches (vector-ref vec 0)
+              'cg9-recon-dispatches (vector-ref vec 1))
+      (hasheq 'cg2-runby-dispatches 0
+              'cg9-recon-dispatches 0)))
+
+(define (bump-squad-dispatch-telemetry! reg cg2? cg9?)
+  (define vec (hash-ref! *squad-dispatch-telemetry-ht* reg (lambda () (vector 0 0))))
+  (when cg2? (vector-set! vec 0 (+ (vector-ref vec 0) 1)))
+  (when cg9? (vector-set! vec 1 (+ (vector-ref vec 1) 1)))
+  vec)
+
 (define (reset-squad-registry! reg)
   (hash-clear! (squad-registry-tag-owner reg))
   (hash-clear! (squad-registry-tag-assigned-frame reg))
   (hash-clear! (squad-registry-tether-map reg))
   (hash-clear! (squad-registry-visited-sweep-pads reg))
+  (hash-remove! *squad-dispatch-telemetry-ht* reg)
   (for ([id (in-list REGISTRY-SQUAD-IDS)])
     (hash-set! (squad-registry-squads reg) id (make-fresh-squad-record id)))
   (set-squad-registry-last-home-threat-frame! reg -9999)
@@ -3162,6 +3182,13 @@
     (hash-set! alive-map (fp-entry-tag ee) ee))
 
   ;; 1. Prune dead or released tags (preserving pre-morph squad owner across live Zerg cocoons)
+  ;; W62-P1-4C: Snapshot pre-step CG 2 (harass-prong-a/b) & CG 9 (recon-scout) membership before reassignment
+  (define prev-cg2-set (make-hasheqv))
+  (define prev-cg9-set (make-hasheqv))
+  (for ([(t sid) (in-hash (squad-registry-tag-owner reg))])
+    (cond
+      [(memq sid '(harass-prong-a harass-prong-b)) (hash-set! prev-cg2-set t #t)]
+      [(eq? sid 'recon-scout) (hash-set! prev-cg9-set t #t)]))
   (define v-sweep-ht (squad-registry-visited-sweep-pads reg))
   (define cocoon-owners
     (hash-ref! v-sweep-ht 'cocoon-owners (lambda () (make-hasheqv))))
@@ -3538,7 +3565,39 @@
   (define home-has-stealth-threat?
     (for/or ([he (in-list home-enemies)])
       (define s (rec-sym he))
-      (memq s '(dark-templar banshee lurker lurker-burrowed widow-mine-burrowed roach-burrowed observer))))
+      (memq s '(ghost dark-templar banshee lurker lurker-burrowed widow-mine-burrowed roach-burrowed observer))))
+  ;; W62-P1-4A (#5187477): Detect confirmed mobile cloak (GhostAcademy / PersonalCloaking / >=3 Ghosts / >=2 DTs or Banshees)
+  (define confirmed-mobile-cloak?
+    (and (memq (frame-perception-race fp) '(Protoss protoss))
+         (let* ([sum-mc (cond [(opponent-world-summary? owm) owm]
+                              [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
+                              [else #f])]
+                [kb-mc (if sum-mc (opponent-world-summary-known-bldg-counts sum-mc) (hasheq))]
+                [ku-mc (if sum-mc (opponent-world-summary-known-unit-counts sum-mc) (hasheq))]
+                [cal-mc (if owm (owm-calibrated-unit-counts owm) (hasheq))]
+                [eg-mc (frame-perception-enemy-all-grid fp)]
+                [ev-mc (spatial-grid-entries eg-mc)])
+           (define-values (vis-gh vis-dt vis-bn vis-ga?)
+             (for/fold ([gh 0] [dt 0] [bn 0] [ga? #f]) ([i (in-range (spatial-grid-count eg-mc))])
+               (case (fp-entry-sym (vector-ref ev-mc i))
+                 [(ghost) (values (+ gh 1) dt bn ga?)]
+                 [(dark-templar) (values gh (+ dt 1) bn ga?)]
+                 [(banshee) (values gh dt (+ bn 1) ga?)]
+                 [(ghost-academy) (values gh dt bn #t)]
+                 [else (values gh dt bn ga?)])))
+           (define owm-ga?
+             (or (> (hash-ref kb-mc 'ghost-academy 0) 0)
+                 (and (opponent-world-model? owm)
+                      (for/or ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                        (eq? (tracked-enemy-bldg-canon-type rec) 'ghost-academy)))))
+           (define gh-cnt (max vis-gh (hash-ref ku-mc 'ghost 0) (hash-ref cal-mc 'ghost 0)))
+           (define dt-cnt (max vis-dt (hash-ref ku-mc 'dark-templar 0) (hash-ref cal-mc 'dark-templar 0)))
+           (define bn-cnt (max vis-bn (hash-ref ku-mc 'banshee 0) (hash-ref cal-mc 'banshee 0)))
+           (or vis-ga? owm-ga?
+               (and (memq 'personal-cloaking enemy-upgs) #t)
+               (>= gh-cnt 3) ; pro-data: >=3 enemy Ghosts confirms mobile Ghost cloak harassment
+               (>= dt-cnt 2) ; pro-data: >=2 enemy Dark Templars confirms multi-prong DT cloak harassment
+               (>= bn-cnt 2))))) ; pro-data: >=2 enemy Banshees confirms multi-base cloak harass
   (define assigned-home-det? #f)
   (define keep-det-cnt (if (and home-breach? home-has-stealth-threat?) 2 1)) ; governor-param: keep #1 behind main-army (+1 home stealth)
   (define (det-sort-key t)
@@ -3562,6 +3621,7 @@
           <))
   ;; W49-OPEN-3 & W57-P1-5: Track continuous zero-visible-real-enemy AND >=5.0x overwhelming-army (<12 vis enemy sup) duration
   (when (< frame prev-f)
+    (hash-remove! *squad-dispatch-telemetry-ht* reg)
     (for ([k (in-list '(zero-vis-enemy-since overwhelming-sweep-since winning-sweep-cur-pt winning-sweep-cur-since
                         winning-sweep-visited-ht winning-sweep-epoch offensive-rally-muster-hold?))])
       (hash-remove! v-sweep-ht k)))
@@ -3730,11 +3790,41 @@
                   (memq (fp-entry-sym en)
                         '(viking-fighter viking phoenix corruptor mutalisk widow-mine-burrowed widow-mine tempest carrier)))
                 #:include-bldgs? #f)))))
+  ;; W62-P1-4A (#5187477): With >=2 Protoss Observers vs confirmed mobile cloak, pin Obs #1 to
+  ;; 'detectors-support (>=8.5t behind frontline) and route Obs #2/#3 to exposed outer mineral lines!
+  (define protoss-multi-obs-cloak-defense?
+    (and (memq (frame-perception-race fp) '(Protoss protoss))
+         (>= (length obs-tags-sorted) 2) ; pro-data: >=2 live Observers splits frontline + outer-base coverage
+         confirmed-mobile-cloak?
+         (not air-corner-sweep-active?)
+         (not skirmish-mode?)))
+  (define outer-base-obs-map (make-hasheqv))
+  (when protoss-multi-obs-cloak-defense?
+    (define sorted-own-bases (sort-bases-from-home (dedup-sweep-pts base-pts) home-xy))
+    (define raw-outer
+      (cond
+        [(>= (length sorted-own-bases) 3) (reverse (drop sorted-own-bases 2))] ; physics: exposed 3rd..6th outer bases first
+        [(>= (length sorted-own-bases) 2) (list (second sorted-own-bases))]
+        [(pair? sorted-own-bases) sorted-own-bases]
+        [else (list home-xy)]))
+    (define ag-obs (frame-perception-ally-all-grid fp))
+    (define (base-has-cannon-11t? pt)
+      (fp-grid-ormap-within ag-obs (car pt) (cdr pt) 11.0 ; physics: 11.0t Photon Cannon detection radius
+                            (lambda (ae _d2) (eq? (fp-entry-sym ae) 'photon-cannon))
+                            #:include-bldgs? #t))
+    (define prio-outer
+      (append (filter (lambda (pt) (not (base-has-cannon-11t? pt))) raw-outer)
+              (filter base-has-cannon-11t? raw-outer)))
+    (define extra-obs (cdr obs-tags-sorted))
+    (define patrol-obs (take extra-obs (min 2 (length extra-obs)))) ; pro-data: 2nd & 3rd Observers patrol exposed outer mineral lines
+    (for ([ot (in-list patrol-obs)] [idx (in-naturals)])
+      (hash-set! outer-base-obs-map ot (list-ref prio-outer (modulo idx (length prio-outer))))))
   (when (or air-corner-sweep-active?
             (not static-aa-det-confirmed?)
             outer-map-watch-ok?)
     (for ([t (in-list (if (> (length obs-tags-sorted) keep-det-cnt) (drop obs-tags-sorted keep-det-cnt) '()))]
-          #:when (or air-corner-sweep-active? (det-tag-clear-of-local-aa? t)))
+          #:when (and (not (hash-has-key? outer-base-obs-map t))
+                      (or air-corner-sweep-active? (det-tag-clear-of-local-aa? t))))
       (hash-set! extra-recon-set t #t))
     (for ([t (in-list (if (> (length ovsr-tags-sorted) keep-det-cnt) (drop ovsr-tags-sorted keep-det-cnt) '()))]
           #:when (or air-corner-sweep-active? (det-tag-clear-of-local-aa? t)))
@@ -4265,10 +4355,14 @@
        (define target-prong 'harass-prong-a)
        (hash-set! raid-tr-ht tag target-prong)
        (assign-tag! reg tag target-prong frame)]
+      ;; W62-P1-4A (#5187477): 2nd/3rd Protoss Observers vs confirmed mobile cloak patrol exposed outer bases in 'home-defense
+      [(hash-has-key? outer-base-obs-map tag)
+       (assign-tag! reg tag 'home-defense frame 'home-defense)]
       ;; Mobile detectors, Overlords & unarmed support escorts -> 'detectors-support
       [(or (hash-ref DETECTOR-OR-SUPPORT-SYMS sym #f) is-tr?)
        (define tether-target
-         (if (and home-breach? home-has-stealth-threat? (not assigned-home-det?)
+         (if (and (not protoss-multi-obs-cloak-defense?)
+                  home-breach? home-has-stealth-threat? (not assigned-home-det?)
                   (not (eq? sym 'overlord)))
              (begin (set! assigned-home-det? #t) 'home-defense)
              'main-army))
@@ -4490,6 +4584,7 @@
       (for ([ee (in-list (entries-for 'home-defense))])
         (define t (fp-entry-tag ee))
         (when (and (not (hash-has-key? leased-set t))
+                   (not (hash-has-key? outer-base-obs-map t))
                    (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) hx2 hy2) 22.0) ; physics: 22.0t local base defender radius
                    (fl< (dist2d (fp-entry-x ee) (fp-entry-y ee) hx2 hy2)
                         (dist2d (fp-entry-x ee) (fp-entry-y ee) hd-enemy-x hd-enemy-y)))
@@ -4500,6 +4595,7 @@
     (for ([ee (in-list (entries-for 'home-defense))])
       (define t (fp-entry-tag ee))
       (when (and (not (hash-has-key? leased-set t))
+                 (not (hash-has-key? outer-base-obs-map t))
                  (not (equal? t prev-door-tag))
                  (tenure-unlocked? reg t frame))
         (assign-tag! reg t (if (unit-staging-hold? ee) 'reinforce-staging 'main-army) frame))))
@@ -5978,6 +6074,48 @@
           stage-anchor
           cand-xy)))
 
+  ;; W62-P1-4A & W62-P1-4C: Compute >=8.5t Protoss Observer anti-cloak standoff & record CG 2 / CG 9 dispatches
+  (define obs-cloak-standoff-xy
+    (and (memq (frame-perception-race fp) '(Protoss protoss))
+         confirmed-mobile-cloak?
+         (let* ([near-aa-g
+                 (for/fold ([best #f] [bd 24.0] #:result best) ; physics: 24.0t Ghost/Viking AA threat scan
+                           ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) mvx mvy 24.0))])
+                   (if (memq (fp-entry-sym ee) '(ghost viking-fighter viking missile-turret cyclone stalker phoenix))
+                       (let ([d0 (dist2d mvx mvy (fp-entry-x ee) (fp-entry-y ee))])
+                         (if (fl< d0 bd) (values ee d0) (values best bd)))
+                       (values best bd)))]
+                [tx (if near-aa-g (fp-entry-x near-aa-g) (car obj-xy))]
+                [ty (if near-aa-g (fp-entry-y near-aa-g) (cdr obj-xy))]
+                [dx (fl- tx mvx)]
+                [dy (fl- ty mvy)]
+                [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+           (cons (clamp-fl (fl- mvx (fl* OBSERVER-CLOAK-STANDOFF-TILES (fl/ dx d))) 10.0 190.0)
+                 (clamp-fl (fl- mvy (fl* OBSERVER-CLOAK-STANDOFF-TILES (fl/ dy d))) 10.0 190.0)))))
+  (define outer-obs-patrol-alist
+    (for/list ([ot (in-list (sort (hash-keys outer-base-obs-map) <))])
+      (cons ot (hash-ref outer-base-obs-map ot))))
+  (define cur-cg2-tags
+    (append (hash-ref final-tags-by-sid 'harass-prong-a '())
+            (hash-ref final-tags-by-sid 'harass-prong-b '())))
+  (define cur-cg9-tags (hash-ref final-tags-by-sid 'recon-scout '()))
+  (define new-cg2-dispatch?
+    (and (pair? cur-cg2-tags)
+         (for/or ([t (in-list cur-cg2-tags)]) (not (hash-has-key? prev-cg2-set t)))))
+  (define new-cg9-dispatch?
+    (and (pair? cur-cg9-tags)
+         (for/or ([t (in-list cur-cg9-tags)]) (not (hash-has-key? prev-cg9-set t)))))
+  (define disp-vec (bump-squad-dispatch-telemetry! reg new-cg2-dispatch? new-cg9-dispatch?))
+  (let ([tm0 (hash-ref (squad-registry-tether-map reg) 0 #f)])
+    (when (hash? tm0)
+      (hash-set! (squad-registry-tether-map reg) 0
+                 (hash-set* tm0
+                            'cg2-runby-dispatches (vector-ref disp-vec 0)
+                            'cg9-recon-dispatches (vector-ref disp-vec 1)
+                            'observer-cloak-standoff-tiles (and obs-cloak-standoff-xy OBSERVER-CLOAK-STANDOFF-TILES)
+                            'observer-standoff-xy obs-cloak-standoff-xy
+                            'outer-base-observer-patrols outer-obs-patrol-alist))))
+
   (define views-rev '())
   (for ([sid (in-list REGISTRY-SQUAD-IDS)])
     (define sq (hash-ref (squad-registry-squads reg) sid))
@@ -6002,6 +6140,9 @@
        (set-squad-record-state! sq 'stage)
        (set-squad-record-anchor-x! sq cx)
        (set-squad-record-anchor-y! sq cy)
+       (when obs-cloak-standoff-xy
+         (set-squad-record-objective-x! sq (car obs-cloak-standoff-xy))
+         (set-squad-record-objective-y! sq (cdr obs-cloak-standoff-xy)))
        (set! views-rev (cons (squad-view sid 'stage tags 'main-army cx cy sup #f) views-rev))]
       [else
        (define-values (cx cy sup sp80) (entries-centroid-and-supply ents (car stage-anchor) (cdr stage-anchor)))
@@ -6094,6 +6235,7 @@
                           (car squad-home-enemies))])
                  (cons (rec-x breach-he (car stage-anchor))
                        (rec-y breach-he (cdr stage-anchor))))]
+              [(pair? outer-obs-patrol-alist) (cdr (car outer-obs-patrol-alist))]
               [else stage-anchor])]
            [(eq? sid 'reinforce-staging)
             (cond

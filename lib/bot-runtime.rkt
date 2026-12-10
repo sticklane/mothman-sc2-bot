@@ -12042,13 +12042,13 @@
                (exact->inexact (hash-ref (car ready-ocs-sorted-en) 'energy 0.0))
                0.0))
          (define ready-oc-cnt (length ready-ocs-sorted-en))
-         ;; W50-P0-2: Gate non-emergency speculative Scans (stale-tech, creep-clear, advance/uphill, ring-scan)
-         ;; so they NEVER fire before >=3 OCs or <12:00 unless >=1500M surplus or >=150e OC overflow!
+         ;; W50-P0-2 + W62-P0-1C (#5188648): Gate non-emergency speculative Scans (stale-tech, creep-clear,
+         ;; advance/uphill, ring-scan) behind >=3 OCs AND (>=1500M surplus or >=150e OC overflow), even
+         ;; past 12:00 so late-game Terran never burns 96 speculative scans instead of dropping MULEs.
          ;; Emergency active-cloak/Nuke scans and 1x unseen 1-base ~4:30 entropy check remain active.
          (define spec-scan-budget-ok?
            (and (>= ready-oc-cnt 3) ; physics: >=3 active Orbitals before speculative scans
-                (or (>= frame 16128) ; pro-data: >=12:00 (16128f) late-game speculative scan unlock
-                    (>= avail-min-after-escrow 1500) ; physics: >=1500M surplus bank unlocks speculative scans
+                (or (>= avail-min-after-escrow 1500) ; physics: >=1500M surplus bank unlocks speculative scans
                     (>= max-oc-en 150.0)))) ; physics: >=150.0e OC overflow unlocks scan while keeping >=100e
          (define owm-sum-scan (and b-owm (opponent-world-model-last-summary b-owm)))
          (define confirmed-e-bases-scan
@@ -12386,11 +12386,13 @@
          (define mule-hard-blocked?
            (and (terran-mule-policy-result? mule-pol-rt)
                 (terran-mule-policy-result-hard-blocked? mule-pol-rt)))
-         ;; W50-P0-2: Enforce MULE-first OC energy budget (<12:00): at most 1 OC holds <=100e Scan reserve,
-         ;; and every OTHER ready >=50e OC immediately drops a MULE unless active uncovered cloak or Nuke!
+         ;; W50-P0-2 + W62-P0-1C (#5188648): Enforce MULE-first OC energy budget (<12:00 OR <3000M bank):
+         ;; at most 1 OC holds <=100e Scan reserve, and every OTHER ready >=50e OC immediately drops a MULE
+         ;; unless active uncovered cloak (`mule-hard-blocked?`) or Nuke!
          (define mule-first-oc-tags
            (let ([base-tags (hash-ref ab-decs 'allowed-mule-oc-tags '())])
-             (if (and (< frame 16128) ; pro-data: <12:00 (16128f) MULE-first OC energy budget
+             (if (and (or (< frame 16128) ; pro-data: <12:00 (16128f) MULE-first OC energy budget
+                          (< avail-min-after-escrow 3000)) ; physics: W62-P0-1C extend MULE-first past 12:00 while mineral bank <3000M
                       (< avail-min-after-escrow 6000) ; physics: below 6000M maxout scan-preserve bank
                       (not mule-hard-blocked?)
                       (not nuke-alert-active?)
@@ -14354,9 +14356,15 @@
   (define prepool-all-evac-clear-96f?
     (and (integer? eff-all-evac-clear-since)
          (>= (- frame eff-all-evac-clear-since) 96))) ; governor-param: 96f (~4.3s) zero-enemy-within-14t exit hysteresis
-  ;; W61-P0-1E (#5189887): Disable pre-Pool kiting against pure enemy worker rushes whenever
-  ;; plateau Drones >= rushers (with 0 armed enemy combat units nearby) so healthy (>20 HP)
-  ;; Drones surround and wipe Probe/SCV rushes on Creep instead of kiting away 14-for-1.
+  ;; W62-P0-1A (#5189895): Count ALL live plateau Drones (>0 HP), latch pure worker-rush surround
+  ;; commitment once entered at >= rushers (clearing only when rushers leave/die, Pool finishes,
+  ;; or armed combat arrives), lower pure-WR disengage HP to 10.0, and keep >=2 miners until 200M Pool starts.
+  (define prev-surround-last-f (hash-ref prepool-l2s 'v2-prepool-surround-last-frame -1000)) ; governor-param: -1000 initial frame sentinel
+  (when (or (< frame prev-surround-last-f) (> (- frame prev-surround-last-f) 224)) ; physics: rewind or >10.0s gap clears stale surround latch
+    (hash-remove! prepool-l2s 'v2-prepool-surround-latched?))
+  (define prev-surround-latched?
+    (and (eq? race 'Zerg)
+         (eq? (hash-ref prepool-l2s 'v2-prepool-surround-latched? #f) #t)))
   (define prepool-pure-wr-no-armed-combat?
     (and (pair? eff-in-base-enemies)
          (for/and ([e (in-list eff-in-base-enemies)])
@@ -14368,13 +14376,24 @@
                      (<= (min-dist-to-own-th (exact->inexact (hash-ref e 'x 9999.0)) ; physics: 9999 off-map default
                                              (exact->inexact (hash-ref e 'y 9999.0))) ; physics: 9999 off-map default
                          22.0)))))) ; physics: <=22.0t home perimeter armed enemy combat exclusion
+  (define n-plateau-drones-live
+    (if (and (eq? race 'Zerg) pre-combat-worker-rush?)
+        (count (lambda (w)
+                 (and (hash? w)
+                      (> (hash-ref w 'id 0) 0) ; physics: positive worker tag
+                      (> (unit-total-hp-and-shield w) 0.0) ; physics: W62-P0-1A count ALL live plateau Drones (>0 HP)
+                      (not (set-member? proxy-wset-all (hash-ref w 'id 0)))
+                      (not (and active-scout-wid-now (= (hash-ref w 'id 0) active-scout-wid-now)))
+                      (worker-within-th-plateau-leash? w 15.0))) ; physics: <=15.0t same-plateau Drone count
+               workers)
+        0))
   (define n-plateau-drones-surround
     (if (and (eq? race 'Zerg) pre-combat-worker-rush?)
         (max n-plateau-drones-pre
              (count (lambda (w)
                       (and (hash? w)
                            (> (hash-ref w 'id 0) 0) ; physics: positive worker tag
-                           (> (unit-total-hp-and-shield w) 20.0) ; pro-data: >20 HP healthy surround Drone
+                           (> (unit-total-hp-and-shield w) 10.0) ; pro-data: W62-P0-1A count ALL fighting plateau Drones (>10.0 HP)
                            (not (set-member? proxy-wset-all (hash-ref w 'id 0)))
                            (not (and active-scout-wid-now (= (hash-ref w 'id 0) active-scout-wid-now)))
                            (worker-within-th-plateau-leash? w 15.0))) ; physics: <=15.0t same-plateau Drone count
@@ -14385,7 +14404,11 @@
          pre-combat-worker-rush?
          (not zerg-pool-ready?)
          prepool-pure-wr-no-armed-combat?
-         (>= n-plateau-drones-surround n-rushers-pre)))
+         (> n-plateau-drones-live 0) ; physics: >=1 live plateau Drone
+         (or (>= n-plateau-drones-surround n-rushers-pre)
+             prev-surround-latched?))) ; pro-data: W62-P0-1A latch surround commitment once entered until rushers leave/die or armed combat arrives
+  (hash-set! prepool-l2s 'v2-prepool-surround-last-frame frame)
+  (hash-set! prepool-l2s 'v2-prepool-surround-latched? prepool-pure-wr-surround-override?)
   (define prepool-all-evac-held?
     (and prev-all-evac-latched?
          prepool-kite-ring-ok?
@@ -14430,7 +14453,8 @@
        (if zerg-prepool-all-evac?
            0 ; physics: 0 stationary miners once Pool is down & funded or mineral pocket is invaded
            5)] ; pro-data: keep >=5 unthreatened miners harvesting toward Pool + 100M 4-Ling fund while kiting pre-Pool
-      [(and zerg-prepool-surround-fight? (or prepool-pure-wr-surround-override? (>= n-rushers-pre 8))) 0] ; physics: equal/ahead pure worker-rush or >=8-worker surround commits all healthy (>20 HP) Drones
+      [(and zerg-prepool-surround-fight? (or prepool-pure-wr-surround-override? (>= n-rushers-pre 8)))
+       (if (and (not zerg-has-pool?) (< cur-mins-def 200)) 2 0)] ; sc2-constant: W62-P0-1A keep >=2 miners until 200M SpawningPool starts, else full surround
       [(and zerg-pool-ready?
             active-worker-rush-hold?
             (< zerg-live-lings 4) ; physics: <4 live Zerglings (wait for 4..6 Ling synchronized surround)
@@ -14453,7 +14477,10 @@
       [else 0]))
   (define zerg-pool-ling-bank-reserve? (> zerg-min-keep-target 0))
   (define def-worker-min-hp-now
-    (if zerg-prepool-surround-fight? 20.0 SC2-FIGHTING-WORKER-DISENGAGE-HP)) ; pro-data: W58-P0-1A >20 HP Drones surround-attack, <20 HP pull back
+    (cond
+      [prepool-pure-wr-surround-override? 10.0] ; pro-data: W62-P0-1A >10.0 HP Drones finish off pure worker-rush Probes
+      [zerg-prepool-surround-fight? 20.0] ; pro-data: W58-P0-1A >20 HP Drones surround-attack, <20 HP pull back
+      [else SC2-FIGHTING-WORKER-DISENGAGE-HP]))
   (define leased-def-worker-tags
     (cond
       [(and (< eff-home-def-sup worker-def-sup-cap)
@@ -14676,7 +14703,7 @@
     (define inj-drones
       (filter (lambda (w)
                 (and (def-worker-base-eligible? w #:allow-low-hp? #t)
-                     (< (unit-total-hp-and-shield w) 20.0) ; pro-data: <20.0 HP injured Drone pulls back to safety
+                     (<= (unit-total-hp-and-shield w) def-worker-min-hp-now) ; pro-data: <=def-worker-min-hp-now injured Drone pulls back cleanly without overlapping surround attackers
                      (worker-within-th-plateau-leash? w pre-combat-wr-leash-r)))
               workers))
     (for ([w (in-list inj-drones)]) (set-add! injured-surround-pull-wset (hash-ref w 'id 0)))
@@ -15521,7 +15548,9 @@
                           macro-cam-bids))]))))
      ;; W58-P0-1D: On <=1 grounded base, never full-evac; briefly pull ONLY critically wounded (<20 HP)
      ;; workers away from raiders via MOVE (16) while healthy (>=20 HP) workers keep mining uninterrupted.
-     (when one-base-wounded-only-evac?
+     ;; W62-P0-1A: Defer to latched pure worker-rush surround (10.0 HP disengage handled by inj-drones).
+     (when (and one-base-wounded-only-evac?
+                (not prepool-pure-wr-surround-override?))
        (for ([th (in-list ready-gnd-ths)])
          (define tid (hash-ref th 'id 0)) ; physics: sole grounded TownHall tag
          (define bmeta (hash-ref base-meta-ht tid #f))

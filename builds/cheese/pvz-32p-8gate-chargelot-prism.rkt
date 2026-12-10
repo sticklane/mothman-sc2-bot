@@ -5,7 +5,7 @@
 (define-build pvz-32p-8gate-chargelot-prism
   #:matchup PvZ
   #:archetype two-base-timing
-  #:summary "19-Nexus into Twilight Charge, Robotics Warp Prism, 32-Probe cutoff, and 8-Gateway Chargelot flood at 5:00"
+  #:summary "19-Nexus with defensive Zealot-Adept-Stalker into Twilight Charge, early Robo Warp Prism, 32-Probe cutoff, and 8-Gateway Chargelot flood"
 
   #:steps
   ([13  pylon]
@@ -13,16 +13,19 @@
    [16  assimilator]
    [19  expand]
    [20  cybernetics-core]
+   [@gateway zealot 1    #:parallel #t]
    [20  assimilator      #:total 2]
    [21  pylon]
    [@cyber warp-gate-research]
-   [23  twilight-council]
-   [26  robotics-facility]
-   [@twilight charge    #:chrono #t]
-   [31  gateway]
+   [@cyber adept 1]
+   [@cyber stalker 1]
+   [26  twilight-council]
+   [28  robotics-facility]
+   [@twilight charge     #:chrono #t #:parallel #t]
+   [@robo warp-prism     #:chrono #t #:parallel #t]
+   [32  gateway]
    [35  gateway +2]
    [36  gateway +2]
-   [@robo warp-prism    #:chrono #t]
    [38  gateway +2]
    [40  zealot 16])
 
@@ -52,7 +55,7 @@
    #:proxy-dispatch-sec 0.0
    #:proxy-workers 0
    #:proxy-buildings ()
-   #:hit-trigger (#:min-combat-supply 18 #:min-sec 285.0 #:unit zealot #:upgrade charge)
+   #:hit-trigger (#:min-combat-supply 16 #:min-sec 285.0 #:unit warp-prism #:upgrade charge)
    #:pull-workers 0
    #:fallback-sec 405.0
    #:followup PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON))

@@ -750,6 +750,65 @@
        (or (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases)
            (>= (tvp-emp-shield-ball-supply enemy-dist) 24.0)))) ; physics: >= 24.0 supply Stalker/Immortal/Carrier shield ball
 
+;; W62-P0-2D (#5189896): Early < 5:00 TvP 1-2 base 3-Gate Chargelot / Zealot rush detector.
+(define (detect-early-tvp-3gate-chargelot-rush? input enemy-dist)
+  (and (eq? (macro-step-input-race input) 'Terran)
+       (eq? (macro-step-input-enemy-race input) 'Protoss)
+       (< (macro-step-input-frame input) 6720) ; pro-data: < 5:00 (6720f @ 22.4fps) early 3-Gate Chargelot rush window
+       (let* ([owm (macro-step-input-owm input)]
+              [sum (resolve-owm-summary owm)]
+              [fp (macro-step-input-perception input)]
+              [kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
+              [ku (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
+              [conf-b (if sum (opponent-world-summary-confirmed-bases sum) 2)]
+              [gw-cnt (max (+ (ht-int kb 'gateway 0) (ht-int kb 'warp-gate 0))
+                           (if (frame-perception? fp)
+                               (+ (fp-enemy-count fp 'gateway) (fp-enemy-count fp 'warp-gate))
+                               0))]
+              [z-cnt (max (ht-fl enemy-dist 'zealot 0.0)
+                          (exact->inexact (ht-int ku 'zealot 0))
+                          (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp 'zealot)) 0.0))]
+              [has-chg? (not (not (memq 'charge (owm-calibrated-upgrades owm))))])
+         (and (<= conf-b 2) ; pro-data: <= 2 Protoss bases
+              (>= gw-cnt 3) ; pro-data: >= 3 Gateways/WarpGates confirms 3-Gate all-in
+              (or (>= z-cnt 6.0) has-chg?))))) ; physics: >= 6 Zealots or Charge confirms Chargelot timing
+
+;; W62-P0-2A (#5188648/#5188744): Circuit breaker for repeatedly committed upgrades that fail to
+;; enter `researched-upgrades` or `pending-upgrades` (prevents blocked Armory upgrades starving T1-core units).
+(define *stalled-upg-tracker* (make-weak-hasheq))
+(define CC-UPG-STALL-MIN-FRAMES   112) ; physics: 5.0s (112f @ 22.4fps) repeated commit without pending confirms blocked upgrade
+(define CC-UPG-STALL-MIN-RETRIES  3)   ; governor-param: >= 3 consecutive unexecuted commits triggers cooldown
+(define CC-UPG-STALL-RESET-GAP    168) ; physics: 7.5s (168f @ 22.4fps) gap resets retry window
+(define CC-UPG-STALL-COOLDOWN-FR  672) ; physics: 30.0s (672f @ 22.4fps) backoff prevents sched starvation
+
+(define (upg-stalled-on-cooldown? st up frame r-upgs p-upgs)
+  (define tbl (and st (hash-ref *stalled-upg-tracker* st #f)))
+  (cond
+    [(or (not tbl) (memq up r-upgs) (memq up p-upgs))
+     (when tbl (hash-remove! tbl up))
+     #f]
+    [else
+     (define rec (hash-ref tbl up #f))
+     (and (vector? rec) (> (vector-ref rec 3) frame))]))
+
+(define (record-upg-commit! st up frame)
+  (when st
+    (define tbl (hash-ref! *stalled-upg-tracker* st (lambda () (make-hasheq))))
+    (define prev (hash-ref tbl up #f))
+    (cond
+      [(or (not (vector? prev))
+           (< frame (vector-ref prev 0))
+           (> (- frame (vector-ref prev 1)) CC-UPG-STALL-RESET-GAP))
+       (hash-set! tbl up (vector frame frame 1 0))]
+      [else
+       (define cnt (add1 (vector-ref prev 2)))
+       (define span (- frame (vector-ref prev 0)))
+       (define cd-until
+         (if (and (>= cnt CC-UPG-STALL-MIN-RETRIES) (>= span CC-UPG-STALL-MIN-FRAMES))
+             (+ frame CC-UPG-STALL-COOLDOWN-FR)
+             0))
+       (hash-set! tbl up (vector (vector-ref prev 0) frame cnt cd-until))])))
+
 ;; W60-P0-2E (#5187484): Confirmed enemy mobile cloak/burrow threats (excluding stationary Widow Mines).
 (define (confirmed-mobile-cloak-threat-cnt enemy-dist fp)
   (define (cnt . syms)
@@ -2569,11 +2628,16 @@
        ;; capital counters avoid surface-area/cliff/armor collapse!), discounted by `exp(-dt_fund / tau_horizon)`.
        (define e-phoenix-cnt-sc (ht-fl enemy-dist 'phoenix 0.0))
        (define e-muta-cnt-sc (ht-fl enemy-dist 'mutalisk 0.0))
+       (define early-tvp-3gate-chargelot-sc?
+         (detect-early-tvp-3gate-chargelot-rush? input enemy-dist))
        (define terran-anti-zealot-mult
-         (if (and (eq? race 'Terran) (>= zealot-val-share-sc 0.45)) ; pro-data: >= 45% Chargelot flood demands Mine + Hellbat screen
+         (if (and (eq? race 'Terran)
+                  (or (>= zealot-val-share-sc 0.45) ; pro-data: >= 45% Chargelot flood demands Mine + Hellbat screen
+                      early-tvp-3gate-chargelot-sc?)) ; physics: W62-P0-2D < 5:00 3-Gate Chargelot surge (#5189896)
              (case u
                [(hellbat)    1.85] ; physics: 135-HP bio-healed Infernal flame cone screens Chargelot surrounds
-               [(widow-mine) 1.65] ; physics: 125+35 shield Sentinel Missile AoE vaporizes Chargelots without Tank friendly fire
+               [(widow-mine) (if early-tvp-3gate-chargelot-sc? 1.90 1.65)] ; physics: 125+35 shield Sentinel Missile AoE vaporizes Chargelots without Tank friendly fire
+               [(marauder)   (if early-tvp-3gate-chargelot-sc? 1.35 1.0)] ; physics: Concussive Marauders kite/tank early Chargelot rush
                [(hellion)    1.25] ; physics: linear Light flame kiting before Armory finishes
                [(siege-tank) 0.72] ; physics: Chargelot melee contact causes Sieged Tank friendly-fire splash
                [else         1.0])
@@ -3341,15 +3405,18 @@
                                  #:avail-gas [avail-gas 0]
                                  #:frame [frame 0]
                                  #:enemy-factory-cnt [enemy-factory-cnt 0]
-                                 #:enemy-spire-cnt [enemy-spire-cnt 0])
+                                 #:enemy-spire-cnt [enemy-spire-cnt 0]
+                                 #:live-viking-sup [live-viking-sup 0.0]
+                                 #:early-tvp-3gate-zealot? [early-tvp-3gate-zealot? #f])
   (compute-target-comp-mix/internal race raw-scores enemy-dist base-comp bio-tank-confirmed?
                                     ready-bldgs posture enemy-static-fort-cnt avail-min avail-gas frame
-                                    enemy-factory-cnt enemy-spire-cnt))
+                                    enemy-factory-cnt enemy-spire-cnt live-viking-sup early-tvp-3gate-zealot?))
 
 (define (compute-target-comp-mix/internal race raw-scores enemy-dist base-comp bio-tank-confirmed?
                                           ready-bldgs [posture #f] [enemy-static-fort-cnt 0]
                                           [avail-min 0] [avail-gas 0] [frame 0]
-                                          [enemy-factory-cnt 0] [enemy-spire-cnt 0])
+                                          [enemy-factory-cnt 0] [enemy-spire-cnt 0]
+                                          [live-viking-sup 0.0] [early-tvp-3gate-zealot? #f])
   (define explicit-empty-prior?
     (and (hash? base-comp) (= (hash-count base-comp) 0)))
   (define prior
@@ -3470,6 +3537,13 @@
      (define terran-heavy-cap-air-pin-cm?
        (and (eq? race 'Terran)
             (>= enemy-cap-air-sup-cm 12.0))) ; physics: W57-P0-1 >= 12 supply capital air pins Thor HIP + Viking surge
+     (define enemy-phoenix-sup-cm (* 2.0 e-phoenix-cnt-cm)) ; sc2-constant: 2.0 supply per Phoenix
+     (define terran-cap-air-vik-parity-sup-cm
+       (+ (* 1.35 enemy-cap-air-sup-cm) ; physics: W62-P0-2B 1.35x capital-air live Viking parity bound (#5188648)
+          (* 0.50 enemy-phoenix-sup-cm))) ; physics: 0.50x Phoenix escort Viking parity allowance
+     (define terran-heavy-cap-air-vik-pin-cm?
+       (and terran-heavy-cap-air-pin-cm?
+            (< live-viking-sup terran-cap-air-vik-parity-sup-cm))) ; physics: W62-P0-2B release Viking pin once live Viking parity met so Starports resume Medivacs & Tanks
      (define enemy-terran-cvw-mech-sup-cm
        (enemy-terran-cvw-mech-supply enemy-dist))
      (define pvt-vr-suppressed-cm?
@@ -3547,7 +3621,9 @@
        (and terran-anti-turtle-pin-cm?
             enemy-protoss-cm?)) ; physics: W52-P0-1 break Protoss walls with Siege Tank + Liberator + Bio + Medivac + Ghost
      (define terran-anti-zealot-pin-cm?
-       (and (eq? race 'Terran) (>= zealot-share-cm 0.45))) ; pro-data: >= 45% Chargelot share pins WidowMine + Hellbat screen
+       (and (eq? race 'Terran)
+            (or (>= zealot-share-cm 0.45) ; pro-data: >= 45% Chargelot share pins WidowMine + Hellbat screen
+                early-tvp-3gate-zealot?))) ; physics: W62-P0-2D < 5:00 3-Gate Chargelot pins WidowMine + Hellbat + Marauder (#5189896)
      (define marauder-pair
        (and (eq? race 'Terran)
             (< air-share 0.65) ; physics: ground/mixed engagement
@@ -3799,9 +3875,9 @@
               [tcap-thor-p (and terran-heavy-cap-air-pin-cm?
                                 (let ([thp (assq 'thor combat-pos-pairs)])
                                   (and thp (> (cdr thp) 0.05) thp)))] ; physics: W57-P0-1 pin 11t HIP Thor against >= 12 supply capital air
-              [tcap-vik-p (and terran-heavy-cap-air-pin-cm?
+              [tcap-vik-p (and terran-heavy-cap-air-vik-pin-cm?
                                (let ([vp (assq 'viking-fighter combat-pos-pairs)])
-                                 (and vp (> (cdr vp) 0.15) vp)))] ; physics: W57-P0-1 pin Viking surge alongside Thors (skips parity-saturated Vikings)
+                                 (and vp (> (cdr vp) 0.15) vp)))] ; physics: W62-P0-2B pin Viking surge only below 1.35x cap-air + 0.50x Phoenix parity
               [l19 (if (and tcap-thor-p (not (assq 'thor l18)))
                        (append l18 (list tcap-thor-p))
                        l18)]
@@ -3856,10 +3932,11 @@
            (cond
              [(and terran-heavy-cap-air-pin-cm? (eq? u 'thor))
               (max raw-norm (clamp-fl (+ 0.86 (* 0.004 (- enemy-cap-air-sup-cm 12.0))) 0.86 0.96))] ; physics: W57-P0-1 scale 11t HIP Thor share smoothly (~36-60 sup at >= 24 cap-air)
-             [(and terran-heavy-cap-air-pin-cm? (eq? u 'viking-fighter) (>= raw-norm 0.18))
-              (max raw-norm (clamp-fl (+ 0.84 (* 0.004 (- enemy-cap-air-sup-cm 12.0))) 0.84 0.94))] ; physics: W57-P0-1 surge multi-Starport Vikings alongside Thors below AA parity
-             [(and top-aa-air-pair (eq? u (car top-aa-air-pair)))
-              (max raw-norm (* 0.85 (min 1.0 (* 1.6 air-share))))] ; physics: anchor air-superiority counter vs mixed capital air
+             [(and terran-heavy-cap-air-vik-pin-cm? (eq? u 'viking-fighter) (>= raw-norm 0.18))
+              (max raw-norm (clamp-fl (+ 0.84 (* 0.004 (- enemy-cap-air-sup-cm 12.0))) 0.84 0.94))] ; physics: W62-P0-2B surge Vikings only below 1.35x cap-air + 0.50x Phoenix live parity
+             [(and top-aa-air-pair (eq? u (car top-aa-air-pair))
+                   (not (and (eq? u 'viking-fighter) terran-heavy-cap-air-pin-cm? (not terran-heavy-cap-air-vik-pin-cm?))))
+              (max raw-norm (* 0.85 (min 1.0 (* 1.6 air-share))))] ; physics: anchor air-superiority counter vs mixed capital air (releases Vikings past live parity)
              [(and terran-tvt-air-ctrl-pair (eq? u 'viking-fighter) (>= raw-norm 0.25))
               (max raw-norm (clamp-fl (+ 0.58 (* 0.012 enemy-tvt-air-ctrl-sup-cm)) 0.62 0.92))] ; physics: anchor TvT Tank-line Viking air-control share
              [(and protoss-anti-bc-pin-cm?
@@ -3941,14 +4018,33 @@
                     (and (>= e-pf-cnt-cm 1.0) (< light-gnd-share 0.50))) ; physics: Planetary Fortress 3-armor 1.25t splash suppresses Baneling feeds
                 CC-BANELING-ARMORED-MAX-WEIGHT
                 CC-BANELING-MIXED-MAX-WEIGHT)))
+     (define enemy-zvz-roach-hydra-cnt-cm
+       (if (eq? race 'Zerg)
+           (+ (ht-fl enemy-dist 'roach 0.0)
+              (ht-fl enemy-dist 'ravager 0.0)
+              (ht-fl enemy-dist 'hydralisk 0.0))
+           0.0))
+     (define zvz-rhl-ling-cap-cm?
+       (and (eq? race 'Zerg)
+            (hash? ready-bldgs)
+            (> (+ (count-equivalent-structures ready-bldgs 'roach-warren)
+                  (count-equivalent-structures ready-bldgs 'hydralisk-den)
+                  (count-equivalent-structures ready-bldgs 'lurker-den))
+               0) ; physics: W62-P0-2C require RoachWarren/HydraDen/LurkerDen ready before hard-capping ZvZ Lings (#5189241)
+            (>= enemy-zvz-roach-hydra-cnt-cm 8.0))) ; physics: >= 8 enemy Roaches+Ravagers+Hydras shred 35-HP Zerglings
+     (define eff-zvz-ling-max-w
+       (if zvz-rhl-ling-cap-cm?
+           (/ 0.08 (+ 1.0 (* 0.08 (max 0.0 (- enemy-zvz-roach-hydra-cnt-cm 8.0))))) ; physics: W62-P0-2C hard <= 0.08 ZvZ Zergling cap decaying smoothly vs mass Roach/Hydra
+           1.0))
      (define phys-ht
        (for/hasheq ([p (in-list exp-pairs)])
          (define u (car p))
          (define raw-w0 (/ (cdr p) (max 1e-6 exp-sum)))
          (define raw-w1
-           (if (eq? u 'widow-mine)
-               (min CC-WIDOW-MINE-MAX-WEIGHT raw-w0)
-               raw-w0))
+           (cond
+             [(eq? u 'widow-mine) (min CC-WIDOW-MINE-MAX-WEIGHT raw-w0)]
+             [(and (eq? u 'zergling) zvz-rhl-ling-cap-cm?) (min eff-zvz-ling-max-w raw-w0)]
+             [else raw-w0]))
          (define raw-w
            (if (and (eq? u 'baneling)
                     (or (>= armored-gnd-share 0.55) (< light-gnd-share 0.50)
@@ -4006,6 +4102,8 @@
               (/ 1.0 (+ 1.0
                         (if zvz-roach-heavy-bane-cm? (* 0.25 (- enemy-zvz-roach-rav-sup-cm 20.0)) 0.0)
                         (if zvz-muta-heavy-bane-cm? (* 0.65 (- enemy-zvz-muta-cnt-cm 3.0)) 0.0)))] ; physics: W54-P1-5 decay ZvZ Baneling prior vs Armored Roaches/Mutas
+             [(and zvz-rhl-ling-cap-cm? (eq? u-canon 'zergling))
+              (/ 1.0 (+ 1.0 (* 0.45 enemy-zvz-roach-hydra-cnt-cm)))] ; physics: W62-P0-2C decay ZvZ Zergling opening prior vs >= 8 Roach/Hydra (#5189241)
              [else 1.0]))
          (define wp (if (and (> v-e 0.0) (not can-engage?)) 0.0 (* wp0 pf-prior-decay)))
          (define wo (ht-fl phys-ht u-canon 0.0))
@@ -4026,7 +4124,7 @@
                      norm-ht0)]
                 [bn-w (ht-fl norm-ht1 'baneling 0.0)]
                 ;; Cap `'baneling` share against Armored/PF/Tank-heavy/ZvZ-Roach/Muta pushes
-                [norm-ht2
+                [norm-ht2a
                  (if (and (or (>= armored-gnd-share 0.55) (< light-gnd-share 0.50)
                               (>= e-pf-cnt-cm 1.0) tank-heavy-bane-cm?
                               zvz-roach-heavy-bane-cm? zvz-muta-heavy-bane-cm?)
@@ -4037,6 +4135,17 @@
                        (for/hasheq ([(k v) (in-hash norm-ht1)])
                          (values k (if (eq? k 'baneling) eff-bane-max-w (* v scale)))))
                      norm-ht1)]
+                [zl-w (ht-fl norm-ht2a 'zergling 0.0)]
+                ;; W62-P0-2C (#5189241): Hard-cap ZvZ Zergling share <= eff-zvz-ling-max-w (<= 0.08) vs >= 8 Roach/Hydra
+                [norm-ht2
+                 (if (and zvz-rhl-ling-cap-cm?
+                          (> zl-w eff-zvz-ling-max-w)
+                          (> (hash-count norm-ht2a) 1))
+                     (let* ([other-sum (max 1e-6 (- 1.0 zl-w))]
+                            [scale (/ (- 1.0 eff-zvz-ling-max-w) other-sum)])
+                       (for/hasheq ([(k v) (in-hash norm-ht2a)])
+                         (values k (if (eq? k 'zergling) eff-zvz-ling-max-w (* v scale)))))
+                     norm-ht2a)]
                 [over-caster
                  (findf (lambda (kv)
                           (and (hash-ref PURE-SUPPORT-OR-CASTER-SYMS (car kv) #f)
@@ -4372,8 +4481,24 @@
   (define mine-stealth-val
     (* 100.0 (stealth-u-cnt 'widow-mine 'widow-mine-burrowed))) ; physics: 75M+25G stationary ambush Widow Mine value
   (define stealth-val (+ mobile-cloak-stealth-val mine-stealth-val))
+  (define owm-det (macro-step-input-owm input))
+  (define sum-det (resolve-owm-summary owm-det))
+  (define eb-det (if sum-det (opponent-world-summary-known-bldg-counts sum-det) (hasheq)))
+  (define ghost-cnt-det (stealth-u-cnt 'ghost))
+  (define dt-cnt-det (stealth-u-cnt 'dark-templar))
+  (define banshee-cnt-det (stealth-u-cnt 'banshee))
+  (define ghost-acad-det?
+    (> (max (ht-int eb-det 'ghost-academy 0)
+            (if (frame-perception? fp) (fp-enemy-count fp 'ghost-academy) 0))
+       0))
+  (define protoss-heavy-mobile-cloak-3b?
+    (and (eq? race 'Protoss)
+         (>= r-bases 3) ; pro-data: W62-P1-4A >= 3 bases needs 1 army + 2 outer-base Observers vs mobile cloak (#5187477)
+         (or (>= ghost-cnt-det 3.0) ; physics: >= 3 Ghosts threatens multi-base cloak snipes
+             (and ghost-acad-det? (>= ghost-cnt-det 1.0)) ; physics: GhostAcademy + Ghosts confirms cloaked Ghost raids
+             (>= (+ dt-cnt-det banshee-cnt-det) 2.0)))) ; physics: >= 2 DTs/Banshees threatens multi-base mineral lines
   (define det-active-cloak?
-    (or (>= cloak-risk 0.90) (>= stealth-val 400.0))) ; physics: >= 0.90 cloak posterior or >= 400 stealth/burrow value
+    (or (>= cloak-risk 0.90) (>= stealth-val 400.0) protoss-heavy-mobile-cloak-3b?)) ; physics: >= 0.90 cloak posterior or >= 400 stealth/burrow value
   (define workers-det-cap
     (+ (macro-step-input-mineral-harvesters input)
        (macro-step-input-gas-harvesters input)))
@@ -4397,7 +4522,7 @@
              (* 1.00 frontier-det-scale heavy-stealth-ratio)
              (* 4.40 (sqr heavy-stealth-ratio))))] ; physics: sub-linear frontier + quadratic mass-stealth Overseer scaling
     [else
-     (max 2.0
+     (max (if protoss-heavy-mobile-cloak-3b? 3.0 2.0) ; physics: W62-P1-4A maintain >= 3 live Observers (1 army + 2 outer-base) vs heavy mobile cloak on >= 3 bases (#5187477)
           (+ 1.40
              (* 0.65 frontier-det-scale heavy-stealth-ratio)
              (* 5.90 (expt heavy-stealth-ratio 3))))])) ; physics: W54-P0-4A saturates <= 3 Observers at 7-8 Nexuses under moderate stealth, scales up to 5 under mass 4-front stealth
@@ -4504,11 +4629,17 @@
           (/ 1.0 (+ 1.0 (* 0.85 (exact->inexact lost-obs-det))))] ; physics: strong loss-rate damping curbs Observer spam without confirmed cloak
          [(and (>= have-det 1.0) (< mobile-cloak-val-det 100.0))
           (/ 1.0 (+ 1.0 (* 0.55 (exact->inexact lost-obs-det))))] ; physics: W57-P1-4 Widow-Mine-only (0 Ghosts/Banshees/DTs) damps 2nd+ Observer re-buy losses while keeping 1st live Observer
+         [(and (>= det-role-cap 3.0) (< have-det 3.0))
+          (/ 1.0 (+ 1.0 (* 0.08 (exact->inexact lost-obs-det))))] ; physics: W62-P1-4A rebuild back to 3 active Observers (1 army + 2 outer-base) vs confirmed heavy mobile cloak (#5187477)
          [(>= have-det 1.0)
           (/ 1.0 (+ 1.0 (* 0.28 (exact->inexact lost-obs-det))))] ; physics: preserve 1st Observer under real cloak while damping excess replacements
          [else 1.0]))
+     (define eff-n-fronts-det
+       (if (and (eq? det-sym 'observer) (>= det-role-cap 3.0) (< have-det 3.0))
+           (max n-fronts 3.0) ; physics: W62-P1-4A 1 army + 2 outer-base Observer fronts under heavy mobile cloak (#5187477)
+           n-fronts))
      (define delta-phi
-       (* v-army-bases p-cloak-or-fog overseer-parity-decay obs-loss-damp (exp (- (/ have-det (max 1.0 n-fronts))))))
+       (* v-army-bases p-cloak-or-fog overseer-parity-decay obs-loss-damp (exp (- (/ have-det (max 1.0 eff-n-fronts-det))))))
 
      (define-values (avail-m avail-g net-m net-g tau-h lam-m lam-g)
        (compute-funding-wait-horizon input #:ledger ledger #:we-plan we-plan))
@@ -5561,6 +5692,12 @@
                       (hasheq))])
       (max (+ (ht-int eb-pre 'spire 0) (ht-int eb-pre 'greater-spire 0))
            (+ (ht-int fp-pre 'spire 0) (ht-int fp-pre 'greater-spire 0)))))
+  (define early-tvp-3gate-chargelot-main?
+    (detect-early-tvp-3gate-chargelot-rush? input enemy-dist))
+  (define live-viking-sup-pre
+    (if (eq? race 'Terran)
+        (* 2.0 (exact->inexact (count-equivalent-units units 'viking-fighter))) ; sc2-constant: 2.0 supply per Viking
+        0.0))
   (define base-mix
     (if memo-hit-vec
         (vector-ref memo-hit-vec 2)
@@ -5570,7 +5707,9 @@
                                           (resource-ledger-avail-gas ledger)
                                           frame
                                           e-factory-cnt-pre
-                                          e-spire-cnt-pre)))
+                                          e-spire-cnt-pre
+                                          live-viking-sup-pre
+                                          early-tvp-3gate-chargelot-main?)))
 
   ;; Orthogonal T3 counter boost when opponent heavily over-stacks one counter axis
   ;; Law C: forbid `'orthogonal-ground-t3` (`ultralisk`/`immortal`/`thor`) when `enemy_air_share >= 0.20`!
@@ -5952,6 +6091,7 @@
       [else #f]))
   (when (and handoff-active?
              (not (eq? posture 'defend-worker-rush))
+             (not early-tvp-3gate-chargelot-main?) ; physics: W62-P0-2D suppress early EBay/upgrades during < 5:00 3-Gate Chargelot rush (#5189896)
              (not (and early-inner-breach? (< ally-sup 12.0))) ; physics: < 12.0 combat supply under Main breach holds upgrades
              (not foundational-unlock-pending-1a?)
              (= (count-equivalent-structures rdy 'hive) 0) ; physics: Hive late-game defers to Step 5 Ultralisk/Viper gas guards
@@ -6593,7 +6733,9 @@
       ;; carries a Reactor (`tot_fac <= tot_rx + tot_tl` with `tot_tl == 0`), `'*-bare` has 0
       ;; slots forever until a 2nd parent facility is built! Promote the parent facility (`<= 3`).
       (define defer-ftl-reaper-cc?
-        (or (and (eq? raw-act-sym 'factory-techlab)
+        (or (and early-tvp-3gate-chargelot-main?
+                 (eq? raw-act-sym 'engineering-bay)) ; physics: W62-P0-2D suppress EngineeringBay during < 5:00 3-Gate Chargelot rush (#5189896)
+            (and (eq? raw-act-sym 'factory-techlab)
                  (<= frame 9408) ; pro-data: <= 7:00 anti-Reaper Hellion stabilization window
                  (>= (ht-fl enemy-dist 'reaper 0.0) 2.0) ; pro-data: >= 2 Reapers require Hellions before Factory TechLab
                  (< (+ (count-equivalent-units units 'hellion)
@@ -8069,6 +8211,14 @@
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
          (>= zvz-muta-cnt-main 4.0))) ; physics: W54-P1-5 >= 4 ZvZ Mutalisks fast-tracks Hydra+Corruptor+Spore per saturated mineral line
+  (define zvz-enemy-roach-rav-active-main?
+    (and (eq? race 'Zerg)
+         (eq? enemy-race 'Zerg)
+         (or (>= (+ (ht-fl enemy-dist 'roach 0.0)
+                    (ht-fl enemy-dist 'ravager 0.0)
+                    (ht-fl enemy-dist 'hydralisk 0.0))
+                 2.0) ; physics: W62-P0-2C >= 2 enemy Roaches/Ravagers/Hydras escalates ZvZ Lair->HydraliskDen (#5189241)
+             (> (enemy-bldg-cnt 'roach-warren) 0)))) ; physics: scouted RoachWarren triggers ZvZ Lair/HydraDen ramp
   (define zvz-sat-mineral-lines
     (min r-bases
          (max 1 (inexact->exact (ceiling (/ (exact->inexact (max workers 12))
@@ -9128,7 +9278,9 @@
        #t]
       [(eq? tsym 'hydralisk-den)
        (if (eq? enemy-race 'Zerg)
-           (and (>= r-bases 3) (>= workers 44)) ; pro-data: ZvZ holds Hydralisk Den until >= 44w on >= 3 bases
+           (if zvz-enemy-roach-rav-active-main?
+               (and (>= t-bases 3) (or (>= workers 42) (>= frame 8736))) ; pro-data: W62-P0-2C ZvZ vs Roach/Ravager unlocks HydraDen at >= 42w or >= 6:30 on 3+ Hatcheries (#5189241)
+               (and (>= r-bases 3) (>= workers 44))) ; pro-data: ZvZ holds Hydralisk Den until >= 44w on >= 3 bases
            (and (>= r-bases 2)
                 (or (>= workers 33) ; pro-data: >= 2 bases & >= 33w unlocks Hydralisk Den in ZvT/ZvP
                     (and (>= g-tech CC-GOAL-TECH-UNLOCK-FLOOR) (>= workers t2-min-workers)))))]
@@ -9242,6 +9394,22 @@
       [(= (count-equivalent-structures eff-tot-lk 'templar-archive) 0)
        (try-promote-tech! 'templar-archive 'T1-core 'pvz-anti-lurker-splash)]))
 
+  ;; W62-P0-2C (#5189241): ZvZ enemy Roach/Ravager escalates Lair (<= 5:30 / >= 38w) +
+  ;; HydraliskDen (<= 6:30 / >= 42w) at T1-core strictly ahead of handoff-tech-chain / 4th Hatch / Queens!
+  (when (and handoff-active?
+             zvz-enemy-roach-rav-active-main?
+             (not (eq? posture 'defend-worker-rush))
+             (>= t-bases 3) ; pro-data: >= 3 Hatcheries ZvZ macro backbone
+             (> (count-equivalent-structures rdy 'spawning-pool) 0))
+    (define lt-zvz-rh (live-total-bldg-counts))
+    (when (and (= (count-equivalent-structures lt-zvz-rh 'lair) 0)
+               (or (>= workers 38) (>= frame 7392))) ; pro-data: <= 5:30 (7392f) / >= 38w fast ZvZ Lair
+      (try-promote-tech! 'lair 'T1-core 'zvz-roach-fast-lair))
+    (when (and (> (count-equivalent-structures rdy 'lair) 0)
+               (= (count-equivalent-structures lt-zvz-rh 'hydralisk-den) 0)
+               (or (>= workers 42) (>= frame 8736))) ; pro-data: <= 6:30 (8736f) / >= 42w fast ZvZ HydraliskDen
+      (try-promote-tech! 'hydralisk-den 'T1-core 'zvz-roach-fast-hydra-den)))
+
   (when (and (or handoff-active?
                  (and (>= r-bases 2) (>= workers 42) (>= frame 8064))) ; pro-data: >= 6:00 2-base >= 42w pinned defense unlocks bay/tier enablers
              (or (not imminent-home-danger?) mature-econ-tech-override? zerg-t15-pool-tech-override?))
@@ -9339,7 +9507,9 @@
                (or (and (not req-aa?)
                         (not zvz-muta-flock-main?) ; physics: W54-P1-5 >= 4 ZvZ Mutalisks immediately unlocks Hydralisk Den
                         (memq u '(hydralisk lurker))
-                        (or (< r-bases 3) (< workers 44))) ; pro-data: ZvZ holds Hydra/Lurker Den until >= 44w on >= 3 bases
+                        (if (and (eq? u 'hydralisk) zvz-enemy-roach-rav-active-main?)
+                            (or (< t-bases 3) (and (< workers 42) (< frame 8736))) ; pro-data: W62-P0-2C unlock ZvZ HydraDen at >= 42w or >= 6:30 on 3+ bases vs Roaches
+                            (or (< r-bases 3) (< workers 44)))) ; pro-data: ZvZ holds Hydra/Lurker Den until >= 44w on >= 3 bases
                    (and zvz-muta-flock-main?
                         (eq? u 'lurker) ; physics: W54-P1-5 defer 150G ground-only LurkerDen until mobile AA covers ZvZ Mutalisk flock
                         (< (+ (* 2.0 (exact->inexact (count-equivalent-units units 'hydralisk))) ; sc2-constant: 2.0 supply per Hydralisk
@@ -10539,7 +10709,15 @@
         [else 2])) ; pro-data: <= 2 upgrade starts on a single step
     (for ([up (in-list candidate-upgs)]
           #:when (and (< (length scheduled-upgs-rev) max-starts-this-step)
-                      (< (+ (length p-upgs) (length scheduled-upgs-rev)) max-concurrent-upgs)))
+                      (< (+ (length p-upgs) (length scheduled-upgs-rev)) max-concurrent-upgs)
+                      (not (upg-stalled-on-cooldown? st up frame r-upgs p-upgs)) ; physics: W62-P0-2A back off unexecutable upgrades starving T1-core units (#5188648)
+                      (not (and early-tvp-3gate-chargelot-main?
+                                (< ally-sup 16.0) ; physics: W62-P0-2D < 16.0 supply vs 3-Gate Chargelot suppresses extra upgrades (#5189896)
+                                (not (and (eq? up 'concussive-shells)
+                                          (>= ally-sup 10.0)
+                                          (>= (count-equivalent-units units 'marauder) 2)
+                                          (>= (resource-ledger-avail-min ledger) 100)
+                                          (>= (resource-ledger-avail-gas ledger) 100)))))))
       (define prev-up (hash-ref SEQUENTIAL-UPGRADE-PREV up #f))
       (define prev-done?
         (or (not prev-up) (memq prev-up r-upgs)))
@@ -10764,6 +10942,13 @@
                                       (+ (sc2-tech-node-min-cost unode) 850)) ; physics: 850M reserves Stargate/infra + 250M Tempest #1
                                    (< avail-g-now (+ ug-cost 475)))) ; physics: 475G reserves 150G air upg + 150G Stargate + 175G Tempest #1
                           (and (eq? race 'Terran)
+                               tvp-ghost-emp-triggered?
+                               (not (memq up '(stimpack combat-shield concussive-shells))) ; physics: W62-P0-2A Armory/EBay upgrades never steal gas from first 4 TvP EMP Ghosts (#5188648)
+                               (> (count-equivalent-structures rdy 'ghost-academy) 0)
+                               (> (ledger-open-slot-count ledger 'barracks-techlab) 0)
+                               (< (count-equivalent-units units 'ghost) 4) ; pro-data: first 4 TvP EMP Ghosts take gas priority over Armory upgrades
+                               (< avail-g-now (+ ug-cost 125))) ; sc2-constant: 125G Ghost gas reserve
+                          (and (eq? race 'Terran)
                                capital-or-heavy-air-active?
                                (= (+ (count-equivalent-units units 'viking-fighter)
                                      (count-equivalent-units units 'thor))
@@ -10979,7 +11164,9 @@
                               #f
                               (if (>= enemy-upg-adv 1) 'upgrade-catchup 'upgrade-roi)))
             (if (ledger-try-commit! ledger ureq)
-                (set! scheduled-upgs-rev (cons up scheduled-upgs-rev))
+                (begin
+                  (record-upg-commit! st up frame)
+                  (set! scheduled-upgs-rev (cons up scheduled-upgs-rev)))
                 ;; Reserve top ready-bay upgrade when gas-gated with positive affected-mass ROI,
                 ;; ONLY when universal `upgrade-escrow-legal?` holds (open slot > 0, prereqs READY, >= 65% gas!).
                 (when (upgrade-escrow-legal? up uslot unode)
@@ -11564,6 +11751,15 @@
     (if terran-heavy-cap-air-main?
         (+ 1.25 (* 0.55 (clamp-fl (/ (- enemy-cap-air-sup-main 8.0) 16.0) 0.0 1.0))) ; physics: W57-P0-1 scales AA parity target smoothly from 1.39x to 1.80x vs heavy capital air
         1.25)) ; physics: 1.25x baseline proportional AA parity target
+  (define terran-cap-air-vik-parity-sup-main
+    (+ (* 1.35 enemy-cap-air-sup-main) ; physics: W62-P0-2B 1.35x capital-air live Viking parity bound (#5188648)
+       (* 0.50 (* 2.0 (ht-fl enemy-dist 'phoenix 0.0))) ; physics: 0.50x Phoenix escort Viking parity allowance
+       (* 1.25 _tv-col-sup))) ; physics: 1.25x Colossus air-targetable allowance
+  (define terran-cap-air-vik-parity-met-main?
+    (and (eq? race 'Terran)
+         terran-heavy-cap-air-main?
+         (<= (- tv-air-csup-main enemy-cap-air-sup-main (* 2.0 (ht-fl enemy-dist 'phoenix 0.0))) 4.0) ; physics: no separate large non-capital air fleet
+         (>= ally-viking-sup-main terran-cap-air-vik-parity-sup-main)))
   (define terran-aa-parity-met?
     (and (eq? race 'Terran)
          (>= terran-aa-parity-ratio-main terran-aa-parity-target-main) ; physics: proportional allied AA parity vs enemy air-combat + Colossus supply
@@ -11867,7 +12063,7 @@
        (define open-first-splash-u?
          (or (and (eq? u 'ghost)
                   (or tvp-ghost-emp-due? tvp-ghost-emp-triggered?)
-                  (> w 0.10) ; governor-param: > 0.10 active TvP Ghost EMP share
+                  (> w (if tvp-ghost-emp-triggered? 0.02 0.10)) ; governor-param: W62-P0-2A active TvP EMP trigger prioritizes first 4 Ghosts even alongside Carrier AA weights
                   (< have-cnt (if tvp-ghost-emp-triggered? 4 3))) ; pro-data: W60-P0-2B first 4 TvP EMP Ghosts (3 default) take BarracksTechLab priority ahead of extra Marauders
              (and pvp-midgame-robo-splash-due?
                   pvp-robo-splash-frontline-ready?
@@ -11966,10 +12162,16 @@
               (> w 0.08)
               (> (count-equivalent-structures rdy 'lurker-den) 0)
               (> (count-equivalent-units units 'hydralisk) 0)))
+       (define early-tvp-chargelot-def-u?
+         (and early-tvp-3gate-chargelot-main?
+              (or (and (eq? u 'widow-mine) (< have-cnt 3)) ; physics: W62-P0-2D first 3 Widow Mines vaporize 3-Gate Chargelot waves (#5189896)
+                  (memq u '(hellbat marauder))))) ; physics: Hellbat + Concussive Marauder frontline holds Chargelot all-ins
        (define def-sup
          (cond
            [early-reaper-core-def-u?
             (max raw-def (+ 9.0 (* 0.36 s-army-target)))] ; physics: W57-P0-3 prioritize core anti-Reaper defenders ahead of greedy tech/filler
+           [early-tvp-chargelot-def-u?
+            (max raw-def (+ 9.0 (* 0.36 s-army-target)))] ; physics: W62-P0-2D prioritize WidowMine + Hellbat + Marauder vs < 5:00 3-Gate Chargelots (#5189896)
            [anti-cannon-tank-u?
             (max raw-def (+ 9.0 (* 0.36 s-army-target)))] ; physics: W58-P0-3C(i) prioritize 13t Siege Tanks ahead of Marines vs proxy Photon Cannons
            [thor-cap-air-interleave-u?
@@ -12176,7 +12378,19 @@
                            (vector 'brood-lord 0.25 4.0 bl-def-s))])
           (cons bl-vec (filter (lambda (v) (not (eq? (vector-ref v 0) 'brood-lord))) deficit-ranked-with-med0)))
         deficit-ranked-with-med0))
-  (define candidate-vec-list
+  ;; W62-P0-2A (#5188648/#5188744): Once GhostAcademy is ready in TvP and EMP trigger is active,
+  ;; hoist the first 4 EMP Ghosts strictly ahead of Vikings/Marauders when >= 125G & open BarracksTechLab exist!
+  (define tvp-ghost-emp-ready-slot-prio?
+    (and (eq? race 'Terran)
+         tvp-ghost-emp-triggered?
+         (> (count-equivalent-structures rdy 'ghost-academy) 0)
+         (> (ledger-open-slot-count ledger 'barracks-techlab) 0)
+         (not (memq 'ghost suppressed-units))
+         (tech-prereqs-ready? 'ghost rdy units r-upgs)
+         (< (count-equivalent-units units 'ghost) 4) ; pro-data: W62-P0-2A first 4 TvP EMP Ghosts take strict T1-core priority ahead of Vikings/Marauders
+         (>= (resource-ledger-avail-gas ledger) 125) ; sc2-constant: >= 125G Ghost gas already banked (zero sav=ghost gas-wait deadlock)
+         (>= (resource-ledger-avail-supply ledger) 2))) ; sc2-constant: 2 supply per Ghost
+  (define candidate-vec-list0
     (cond
       [(or capital-or-heavy-air-active? terran-tvt-air-ctrl-deficit? flying-enemy-bldg? suspect-corner-float?)
        (define drop-light-phoenix?
@@ -12221,6 +12435,7 @@
                         (or (not (eq? u 'corruptor)) (< have-cnt corruptor-max-cnt))
                         (or (not (memq u '(viking viking-fighter)))
                             (and (not terran-aa-parity-met?)
+                                 (not terran-cap-air-vik-parity-met-main?) ; physics: W62-P0-2B stop flooding Vikings past 1.35x cap-air + 0.50x Phoenix parity
                                  (< have-sup (- viking-target-sup-cap-main 0.5)))) ; physics: continuous supply-ratio parity cap
                         (not (and (eq? u 'mutalisk) anti-muta-sat-main?))
                         (or (not (hash-ref PURE-SUPPORT-OR-CASTER-SYMS u #f)) (= have-cnt 0)) ; physics: 0-DPS support fallback seeds at most 1 when absent from comp-mix
@@ -12246,6 +12461,15 @@
            [(and suspect-corner-float? (< ally-flyer-aa-sup 8.0)) ; physics: mobile air hunters first until >= 8.0 supply
             (append (filter (lambda (v) (mobile-air-hunter-unit? (vector-ref v 0))) all-aa)
                     (filter (lambda (v) (not (mobile-air-hunter-unit? (vector-ref v 0)))) all-aa))]
+           [(and (eq? race 'Terran)
+                 (eq? enemy-race 'Terran)
+                 (<= (resource-ledger-avail-supply ledger) 6) ; sc2-constant: final 6-supply 194/200 TvT Battlecruiser slot
+                 (> (count-equivalent-structures rdy 'fusion-core) 0)
+                 (> (ledger-open-slot-count ledger 'starport-techlab) 0)
+                 (>= (resource-ledger-avail-min ledger) 400) ; sc2-constant: 400M Battlecruiser cost
+                 (>= (resource-ledger-avail-gas ledger) 300)) ; sc2-constant: 300G Battlecruiser cost
+            (append (filter (lambda (v) (eq? (vector-ref v 0) 'battlecruiser)) all-aa)
+                    (filter (lambda (v) (not (eq? (vector-ref v 0) 'battlecruiser))) all-aa))]
            [(and thor-needs-open-fac-tl? (<= ally-thor-sup-main (* 1.25 ally-viking-sup-main)))
             (append (filter (lambda (v) (eq? (vector-ref v 0) 'thor)) all-aa)
                     (filter (lambda (v) (not (eq? (vector-ref v 0) 'thor))) all-aa))] ; physics: W57-P0-1 keep 11t HIP Thor ahead of Ghost/Viking when Thor comes from extra-aa
@@ -12309,9 +12533,14 @@
              deficit-ranked-with-med))
        (define fallback-def-sym
          (case race
-           [(Zerg)    (if (and (>= enemy-pf-cnt-pre 1.0)
+           [(Zerg)    (if (and (or (>= enemy-pf-cnt-pre 1.0)
+                                   (and (eq? enemy-race 'Zerg)
+                                        (>= (+ (ht-fl enemy-dist 'roach 0.0)
+                                               (ht-fl enemy-dist 'ravager 0.0)
+                                               (ht-fl enemy-dist 'hydralisk 0.0))
+                                            8.0))) ; physics: W62-P0-2C ZvZ Roach+Hydra or PF routes fallback to Roach instead of feeding Zerglings
                                (tech-prereqs-ready? 'roach rdy units r-upgs))
-                          'roach ; physics: Roach/Ravager breaks Planetary Fortress instead of feeding Zerglings
+                          'roach ; physics: Roach/Ravager breaks Planetary Fortress / ZvZ Roach-Hydra instead of feeding Zerglings
                           'zergling)]
            [(Protoss) (if (and anti-marauder-no-charge-cc? (tech-prereqs-ready? 'stalker rdy units r-upgs))
                           'stalker
@@ -12322,6 +12551,25 @@
                 (not (ormap (lambda (v) (eq? (vector-ref v 0) fallback-def-sym)) base-gnd-ranked)))
            (append base-gnd-ranked (list (vector fallback-def-sym 0.25 1.0 6.0)))
            base-gnd-ranked)]))
+  (define candidate-vec-list
+    (if tvp-ghost-emp-ready-slot-prio?
+        (let* ([g-def-hoist (max 2.0 (* 2.0 (exact->inexact (- 4 (count-equivalent-units units 'ghost)))))] ; sc2-constant: 2.0 supply per Ghost up to 4 EMP Ghosts
+               [g-vec (or (findf (lambda (v) (eq? (vector-ref v 0) 'ghost)) candidate-vec-list0)
+                          (vector 'ghost (max 0.12 (ht-fl comp-mix 'ghost 0.0)) 2.0 g-def-hoist))]
+               [rest-no-g (filter (lambda (v) (not (eq? (vector-ref v 0) 'ghost))) candidate-vec-list0)]
+               [keep-front-aa?
+                (or (and capital-or-heavy-air-active?
+                         (= (+ (count-equivalent-units units 'viking-fighter)
+                               (count-equivalent-units units 'thor))
+                            0)) ; physics: keep 1st AA defender ahead if 0 Vikings+Thors vs live capital air
+                    (and thor-needs-open-fac-tl?
+                         (< ally-thor-sup-main (* 0.50 thor-target-sup-main))
+                         (pair? rest-no-g)
+                         (eq? (vector-ref (car rest-no-g) 0) 'thor)))]) ; physics: W57-P0-1 keep open-FactoryTechLab Thor #1 ahead vs heavy capital air while hoisting Ghost ahead of Vikings/Marauders
+          (if (and keep-front-aa? (pair? rest-no-g))
+              (cons (car rest-no-g) (cons g-vec (cdr rest-no-g)))
+              (cons g-vec rest-no-g))) ; physics: W62-P0-2A hoist first 4 TvP EMP Ghosts strictly ahead of Vikings/Marauders (#5188648)
+        candidate-vec-list0))
 
   (define pure-or-dom-air?
     (and capital-or-heavy-air-active?
@@ -12441,6 +12689,7 @@
          (not yield-viking-escrow-to-thor?)
          (or corner-float-hunt?
              (and (not terran-aa-parity-met?)
+                  (not terran-cap-air-vik-parity-met-main?) ; physics: W62-P0-2B never hold Viking escrow past live 1.35x cap-air + 0.50x Phoenix parity
                   (< terran-aa-parity-ratio-main (max 1.15 (- terran-aa-parity-target-main 0.10))) ; physics: parity release scales smoothly with heavy capital-air target
                   (< ally-viking-sup-main (* 2.5 terran-vik-threat-sup-main)) ; physics: strict <= 2.5x enemy air+Colossus supply bound
                   (< ally-viking-sup-main (- viking-target-sup-cap-main 0.5))))))
@@ -12662,10 +12911,21 @@
                                      (>= (resource-ledger-avail-gas ledger) 150))))] ; physics: preserve 100G Factory gas before home Reaper
              [(Zerg)    (memq u '(queen zergling roach))]
              [else      #f])))
+    (define early-tvp-chargelot-t0-prio?
+      (and early-tvp-3gate-chargelot-main?
+           (or (and (eq? u 'widow-mine) (< (count-equivalent-units units 'widow-mine) 3)) ; physics: W62-P0-2D WidowMine + Hellbat + Marauder defense vs 3-Gate Chargelots (#5189896)
+               (memq u '(hellbat marauder)))))
+    (define tvp-ghost-t1-prio?
+      (and (eq? u 'ghost) tvp-ghost-emp-ready-slot-prio?))
     (define u-tier
       (cond
-        [(or early-reaper-t0-prio? anti-cannon-tank-t0-prio?)
-         'T0-survival] ; physics: W57-P0-3 + W58-P0-3C(i) prioritize anti-Reaper / anti-Cannon-rush home defenders ahead of greedy tech/expand
+        [(or early-reaper-t0-prio? anti-cannon-tank-t0-prio?
+             (and early-tvp-chargelot-t0-prio? (< ally-sup 16.0)))
+         'T0-survival] ; physics: W57-P0-3 + W58-P0-3C(i) + W62-P0-2D prioritize anti-Reaper / anti-Cannon / anti-Chargelot home defenders ahead of greedy tech/expand
+        [early-tvp-chargelot-t0-prio?
+         'T1-core] ; physics: W62-P0-2D keep WidowMine/Hellbat/Marauder at T1-core once >= 16 supply stabilized
+        [tvp-ghost-t1-prio?
+         'T1-core] ; physics: W62-P0-2A first 4 TvP EMP Ghosts train at T1-core on ready GhostAcademy + BarracksTechLab (#5188648)
         [(and imminent-home-danger? capital-or-heavy-air-active? aa-u?)
          ;; Respect `'T1-core` AA tech/upgrade reservations while saving for Spire/Starport/Stargate/+1..+3,
          ;; otherwise commit emergency AA defenders at `'T0-survival`!
@@ -12782,6 +13042,9 @@
                           (<= (ledger-open-slot-count ledger 'barracks-techlab) 1))))))
       (define filler-on-demanded-techlab?
         (and (not allow-early-hellion-vs-reapers?)
+             (not (and early-tvp-3gate-chargelot-main?
+                       (eq? u 'widow-mine)
+                       (< (count-equivalent-units units 'widow-mine) 2))) ; physics: W62-P0-2D train first 2 Widow Mines on open Factory ahead of Tank vs 3-Gate Chargelots (#5189896)
              (not allow-starport-combat-on-tl?)
              (not zero-aa-crisis-override?)
              tl-demand-info
@@ -12916,7 +13179,7 @@
       (define enemy-light-gnd-share-cc
         (if (> enemy-tot-val 0.0) (/ enemy-light-gnd-val-cc enemy-tot-val) 0.0))
       (define viking-rem-cap-cmds
-        (if (or terran-aa-parity-met? (<= viking-target-sup-cap-main 0.0))
+        (if (or terran-aa-parity-met? terran-cap-air-vik-parity-met-main? (<= viking-target-sup-cap-main 0.0))
             0
             (max 0 (inexact->exact (ceiling (/ (max 0.0 (- viking-target-sup-cap-main ally-viking-sup-main)) 2.0)))))) ; physics: continuous supply-proportional Viking slots
       (define oracle-rem-cap-cmds
@@ -13110,6 +13373,9 @@
         (define eligible?
           (and (or handoff-active? (>= r-bases 2))
                (high-gas-escrow-legal? u slot node) ; physics: W53-P0-3 universal high-gas tech escrow legality (ready tech+slot & >=65% gas)
+               (not (and (eq? u 'ghost)
+                         (< enemy-ghost-hv-sup-main 10.0)
+                         (not tvp-ghost-emp-urgent?))) ; physics: preserve W51-P1-5b zero sav=ghost when HV caster supply < 10 & non-urgent
                (not (and zerg-unpressured-early-drone-phase?
                          (>= zerg-early-have-def-sup zerg-early-safety-sup-floor))) ; physics: never lock early Zerg army escrow ahead of Drones
                (not (and (eq? u 'ultralisk)
@@ -13397,6 +13663,21 @@
                                   #f
                                   'counter-comp-train))
                 (ledger-reserve! ledger req-aa-1)]
+               [(and tvp-ghost-emp-ready-slot-prio?
+                     (or (>= enemy-ghost-hv-sup-main 10.0) tvp-ghost-emp-urgent?) ; physics: preserve W51-P1-5b zero sav=ghost when HV caster supply < 10 & non-urgent
+                     (eq? u 'ghost)
+                     (> max-by-slot 0)
+                     (>= rem-sup-for-u u-sup)
+                     (>= (resource-ledger-avail-supply ledger) u-sup)
+                     (>= (resource-ledger-avail-gas ledger) u-gas) ; sc2-constant: >= 125G ALREADY banked (zero sav=ghost gas-wait deadlock!)
+                     (>= (resource-ledger-avail-min ledger) 75) ; physics: >= 75M (50% of 150M) short bounded mineral escrow (~3-4s) so Vikings/Marauders cannot steal Ghost gas/slot
+                     (not (slot-has-active-reservation? ledger slot))
+                     (<= (length (resource-ledger-reservations ledger)) 2))
+                (ledger-reserve!
+                 ledger
+                 (ledger-request u 'counter-comp 'T1-core (tech-node-action-kind node)
+                                 u-min u-gas u-sup slot (tech-node-slot-duration-sec node)
+                                 1 #f 'tvp-ghost-emp-priority))]
                [(and (or handoff-active? bl-morph-short-resv-prio?)
                      (high-gas-escrow-legal? u slot node) ; physics: W53-P0-3 universal high-gas tech escrow legality (ready tech+slot & >=65% gas)
                      (not (and zerg-unpressured-early-drone-phase?
@@ -13934,8 +14215,8 @@
                                              (>= (resource-ledger-avail-gas ledger) 50))) ; physics: >= 50G routes Larvae to Hydralisks/Lurkers/Corruptors
                                     (and zvz-enemy-rhl-anti-ling-main?
                                          ready-gas-larva-sink?
-                                         (or (< (resource-ledger-avail-min ledger) 900) ; physics: W60-P0-2D < 900M avoids dumping Larvae into Zerglings vs ZvZ Roach+Hydra+Lurker (#5188432)
-                                             (>= (resource-ledger-avail-gas ledger) 50))) ; physics: >= 50G gas bank routes Larvae to Roaches/Hydras
+                                         (not (and (< (resource-ledger-g-rate-sec ledger) 0.5) ; physics: W62-P0-2C block ZvZ Larva Zergling flushes whenever gas flows (#5189241)
+                                                   (>= (resource-ledger-avail-min ledger) 1500)))) ; physics: only permit mineral overflow if 0 gas income & >= 1500M bank
                                     (and (>= enemy-pf-cnt-pre 1.0)
                                          ready-gas-larva-sink?
                                          (or (< (resource-ledger-avail-min ledger) 900) ; physics: <900M avoids dumping Larvae into Zerglings vs PF while Roach/Hydra ready
@@ -14125,7 +14406,8 @@
                                          (>= (resource-ledger-avail-gas ledger) 50)) ; physics: W61-P0-2B >= 50G avoids dumping Zerglings into ZvP Archon/Colossus/Immortal (#5188712)
                                     (and zvz-enemy-rhl-anti-ling-main?
                                          ready-gas-larva-sink?
-                                         (>= (resource-ledger-avail-gas ledger) 50)) ; physics: W60-P0-2D >= 50G bank avoids dumping Zerglings into ZvZ Roach+Hydra+Lurker (#5188432)
+                                         (not (and (< (resource-ledger-g-rate-sec ledger) 0.5) ; physics: W62-P0-2C block ZvZ mineral-dump Zergling flushes whenever gas flows (#5189241)
+                                                   (>= (resource-ledger-avail-min ledger) 1500)))) ; physics: only permit mineral overflow if 0 gas income & >= 1500M bank
                                     (and (>= enemy-pf-cnt-pre 1.0)
                                          ready-gas-larva-sink?
                                          (< (ht-fl comp-mix 'zergling 0.0) 0.08))))) ; physics: stop dumping banked minerals into Zerglings vs Planetary Fortress
@@ -14133,6 +14415,7 @@
                           (< (count-equivalent-units units 'corruptor) corruptor-max-cnt))
                       (or (not (memq bu '(viking viking-fighter)))
                           (and (not terran-aa-parity-met?)
+                               (not terran-cap-air-vik-parity-met-main?) ; physics: W62-P0-2B cap live Vikings at 1.35x cap-air + 0.50x Phoenix parity
                                (< ally-viking-sup-main (- viking-target-sup-cap-main 0.5)))) ; physics: continuous supply-proportional Viking cap
                       (or (not (eq? bu 'oracle))
                           (< (* 3.0 (exact->inexact live-oracles-main)) (- oracle-target-sup-main 1.5))) ; physics: continuous diminishing Oracle cap
@@ -14176,7 +14459,7 @@
              (min max-s-cmds0 (max 0 (- corruptor-max-cnt (count-equivalent-units units 'corruptor))))]
             [(memq bu '(viking viking-fighter))
              (min max-s-cmds0
-                  (if terran-aa-parity-met?
+                  (if (or terran-aa-parity-met? terran-cap-air-vik-parity-met-main?)
                       0
                       (max 0 (inexact->exact (ceiling (/ (max 0.0 (- viking-target-sup-cap-main ally-viking-sup-main)) 2.0))))))]
             [else max-s-cmds0]))

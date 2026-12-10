@@ -22,6 +22,7 @@
    [30  overlord]
    [@roach-warren roach 12]
    [44  ravager 4]
+   [@time>=3:50 expand]
    [48  zergling 24])
 
   #:energy
@@ -39,15 +40,15 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 26
-   #:release-at 390.0
-   #:max-bases 2
+   #:release-at 235.0
+   #:max-bases 3
    #:comp ([ravager 0.40] [roach 0.35] [zergling 0.25])
    #:tech-chain (roach-warren evolution-chamber lair)
    #:upgrades ())
 
   #:cheese
   (#:worker-cap 26
-   #:max-bases 2
+   #:max-bases 3
    #:proxy-kind none
    #:proxy-dispatch-sec 0.0
    #:proxy-workers 0

@@ -5,7 +5,7 @@
 (define-build tvz-proxy-2rax-bunker
   #:matchup TvZ
   #:archetype one-base-all-in
-  #:summary "17-SCV gasless off-path proxy 2-Barracks Marine + forward Bunker rush denying Zerg natural"
+  #:summary "17-SCV gasless forward proxy 2-Barracks Marine + enemy-natural Bunker rush denying Zerg natural"
 
   #:steps
   ([13  supply-depot]
@@ -33,7 +33,7 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 17
-   #:release-at 360.0
+   #:release-at 240.0
    #:max-bases 1
    #:comp ([marine 0.80] [marauder 0.20])
    #:tech-chain (refinery barracks-techlab factory engineering-bay)
@@ -42,11 +42,11 @@
   #:cheese
   (#:worker-cap 17
    #:max-bases 1
-   #:proxy-kind off-path-mid
+   #:proxy-kind proxy-forward
    #:proxy-dispatch-sec 4.0
    #:proxy-workers 2
    #:proxy-buildings (barracks barracks bunker)
    #:hit-trigger (#:min-combat-supply 4 #:min-sec 115.0 #:unit marine #:upgrade #f)
    #:pull-workers 4
-   #:fallback-sec 360.0
+   #:fallback-sec 240.0
    #:followup TvZ-REAPER-FE-111-BIO-TANK))

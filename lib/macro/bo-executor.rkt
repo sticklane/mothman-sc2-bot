@@ -344,6 +344,7 @@
   (define main-pt (get-pt 'main))
   (define pxy-pt (get-pt 'proxy))
   (define enat-pt (get-pt 'enemy-natural))
+  (define emain-pt (or (get-pt 'enemy-main) (get-pt 'enemy)))
   (define (far-from-main? pt)
     (and pt
          (or (not main-pt)
@@ -358,6 +359,13 @@
            (cons (+ (car enat-pt) (* 8.0 (/ dx dist))) (+ (cdr enat-pt) (* 8.0 (/ dy dist))))
            (cons (* 0.5 (+ (car pxy-pt) (car enat-pt))) (* 0.5 (+ (cdr pxy-pt) (cdr enat-pt)))))]
       [enat-pt enat-pt]
+      [(and emain-pt pxy-pt)
+       (define dx (- (car pxy-pt) (car emain-pt)))
+       (define dy (- (cdr pxy-pt) (cdr emain-pt)))
+       (define dist (sqrt (+ (* dx dx) (* dy dy))))
+       (if (> dist 20.0) ; physics: W62-P0-1B place Bunker 18.0t outside enemy main toward proxy (enemy natural approach)
+           (cons (+ (car emain-pt) (* 18.0 (/ dx dist))) (+ (cdr emain-pt) (* 18.0 (/ dy dist))))
+           pxy-pt)]
       [else pxy-pt]))
   (cond
     [(far-from-main? fwd-cand) fwd-cand]
@@ -1545,6 +1553,30 @@
                          (> (+ (ebldg-grad 'shield-battery) (eunit-grad 'immortal) (eunit-grad 'void-ray)) 0)
                          (or (>= sec 150.0) ; pro-data: >= 2:30 2-base Battery/Immortal defense holds 19-SCV Marauder proxy
                              (and (>= sec 120.0) (<= ew-killed-grad 0)))))] ; pro-data: >= 2:00 early 2-base Battery with 0 kills
+               [(tvz-proxy-2rax-bunker)
+                ;; W62-P0-1B (#5187913/#5187911): Bail out cleanly by 2:15..2:30 when Zerg holds 2-base
+                ;; natural with 0 worker kills so Terran hits <=2:35 Natural CC and <=3:10 Factory.
+                (and (>= sec 135.0) ; pro-data: >= 2:15 (135s) post-2Rax arrival horizon
+                     (<= ew-killed-grad 0) ; physics: 0 confirmed enemy worker kills
+                     (>= conf-eb-grad 2) ; physics: Zerg holding >= 2 confirmed bases
+                     (or (> (+ (eunit-grad 'queen) (ebldg-grad 'spine-crawler)
+                               (ebldg-grad 'roach-warren) (ebldg-grad 'baneling-nest))
+                            0)
+                         (>= (eunit-grad 'zergling) 6) ; pro-data: >= 6 Zerglings defending natural
+                         (>= sec 150.0)))] ; pro-data: >= 2:30 (150s) zero-kill 2-base hold pivots to Natural CC + Factory
+               [(zvt-26d-roach-ravager-bust)
+                ;; W62-P0-1B (#5187700): Lift 26-Drone stall & take <=4:00 3rd Hatchery as soon as
+                ;; Terran 2-base natural defense holds at >=3:45 (preserving <=3:15 build window).
+                (and (>= sec 225.0) ; pro-data: >= 3:45 (225s) bust resistance check before 4:00 3rd Hatchery
+                     (>= (bo-eval-world-ready-bases world) 2)
+                     (>= conf-eb-grad 2) ; physics: Terran holds >= 2 confirmed bases
+                     (<= ew-killed-grad 2) ; pro-data: <= 2 SCV kills means bust did not break economy
+                     (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 250.0 bel-enemy-army-val))) ; physics: <1.60x army parity
+                     (or (> (+ (ebldg-grad 'bunker) (ebldg-grad 'planetary-fortress)
+                               (ebldg-grad 'factory) (eunit-grad 'siege-tank)
+                               (eunit-grad 'siege-tank-sieged) (eunit-grad 'marauder))
+                            0)
+                         (>= sec 240.0)))] ; pro-data: >= 4:00 (240s) held 2-base opponent lifts 26-Drone cap
                [(zvp-19d-speedling-roach-ravager)
                 (and (>= (bo-eval-world-ready-bases world) 2)
                      (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
@@ -1672,6 +1704,23 @@
                          pz-vis-enemy-army?
                          (and (>= conf-eb-grad 2) ; physics: opponent established >= 2 bases
                               (not pz-fog-march-window?)))]
+                    ;; W62-P0-1B (#5188729): Preserve 2-base Protoss timing (e.g. pvz-32p-8gate-chargelot-prism,
+                    ;; hit-min-sec=285s) past 4:15 hard bailout while Twilight/Robo are actively building on >=2 bases
+                    ;; and home is unbreached so WarpPrism + Chargelot wave actually warps in before 5:30 graduation.
+                    [pz-two-base-timing-staging?
+                     (and (eq? race 'Protoss)
+                          (eq? (bo-playbook-archetype prelim-pb) 'two-base-timing)
+                          (>= hit-min-sec 270.0) ; pro-data: >= 4:30 2-base timing spike window
+                          (>= (bo-eval-world-total-bases world) 2)
+                          (not rht-grad?)
+                          (> (+ (count-equivalent-structures (bo-eval-world-total-buildings world) 'twilight-council)
+                                (count-equivalent-structures (bo-eval-world-total-buildings world) 'robotics-facility))
+                             0))]
+                    [pz-hard-bail-fr
+                     (if pz-two-base-timing-staging?
+                         (max BO-VC-PZ-BAILOUT-HARD-FR
+                              (inexact->exact (round (* (+ hit-min-sec 45.0) SC2-FASTER-FPS)))) ; pro-data: +45.0s post-hit staging grace
+                         BO-VC-PZ-BAILOUT-HARD-FR)]
                     [vc-pz-bailout?
                      (or vc-pz-zero-dmg-bailout?
                          (and (memq race '(Protoss Zerg))
@@ -1681,7 +1730,7 @@
                                        pz-contact-or-stabilized?
                                        (not pz-decisive-wipe?)
                                        (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 150.0 bel-enemy-army-val))))
-                                  (and (>= frame BO-VC-PZ-BAILOUT-HARD-FR) ; pro-data: >= 4:15 unconditional graduation unless opponent dying on 1 base
+                                  (and (>= frame pz-hard-bail-fr) ; pro-data: >= 4:15 (or 2-base timing grace) unconditional graduation unless opponent dying on 1 base
                                        (not enemy-dying-1base?)
                                        (or enemy-intel-or-trade-seen? (not sig-unit-ready?))))))]
                     ;; W54-P0-3B: Extend vc macro bailout cleanly to Terran proxy/cheese openings once
@@ -2270,6 +2319,42 @@
                           (tech-node-slot-duration-sec dnode-hb) 1 main-xy-hb 'home-ramp-wall-depot))
         (unless (ledger-try-commit! ledger dreq-hb)
           (ledger-reserve! ledger dreq-hb)))))
+  ;; W62-P0-1B (#5187913/#5187911): Post-bailout Terran 1-1-1 Factory recovery (<=3:10):
+  ;; once Natural CC is started (`total-bases >= 2`) after cheese bailout, prioritize 1st Refinery
+  ;; then 1st Factory at `'main` so Factory never stalls to 3:52..3:59 behind extra Barracks/Depots.
+  (when (and (eq? race 'Terran)
+             cheese-followup-active?
+             core-prereqs-ok?
+             (<= frame 4704) ; pro-data: <= 3:30 (4704f) post-bailout Factory transition window
+             (not under-home-pressure?)
+             (not (eq? eff-forced-posture 'defend-worker-rush))
+             (>= (bo-eval-world-total-bases (world-with-ledger-commits world ledger)) 2)
+             (= (count-equivalent-structures (bo-eval-world-total-buildings (world-with-ledger-commits world ledger)) 'factory) 0))
+    (define w-tfac (world-with-ledger-commits world ledger))
+    (define tot-tfac (bo-eval-world-total-buildings w-tfac))
+    (define rdy-tfac (bo-eval-world-ready-buildings w-tfac))
+    (define main-xy-tfac (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
+    (cond
+      [(= (count-equivalent-structures tot-tfac 'refinery) 0)
+       (define gnode-tf (lookup-sc2-tech-node 'refinery))
+       (when gnode-tf
+         (define greq-tf
+           (ledger-request 'refinery 'bo 'T1-core 'build
+                           (sc2-tech-node-min-cost gnode-tf) 0 0 'worker
+                           (tech-node-slot-duration-sec gnode-tf) 1 #f 'post-bailout-refinery))
+         (unless (ledger-try-commit! ledger greq-tf)
+           (ledger-reserve! ledger greq-tf)))]
+      [(> (count-equivalent-structures rdy-tfac 'barracks) 0)
+       (define fnode-tf (lookup-sc2-tech-node 'factory))
+       (when fnode-tf
+         (hash-set! directives-ht 'factory (bo-directives #f 0 #f 'main #f #t))
+         (define freq-tf
+           (ledger-request 'factory 'bo 'T1-core 'build
+                           (sc2-tech-node-min-cost fnode-tf) (sc2-tech-node-gas-cost fnode-tf) 0 'worker
+                           (tech-node-slot-duration-sec fnode-tf) 1 main-xy-tfac 'post-bailout-factory))
+         (unless (ledger-try-commit! ledger freq-tf)
+           (when (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G nearing 100G Factory cost
+             (ledger-reserve! ledger freq-tf))))]))
   (define active-unbreached-proxy-bunker-cheese?
     (and (bo-playbook? next-pb)
          (bo-cheese-meta? (bo-playbook-cheese-meta next-pb))
@@ -2512,10 +2597,40 @@
                    #f]
                   [else
                    (scan-nat (cdr rem) #f)])]))))
+    ;; W62-P0-1B: Disjoint staging lookahead for 2-base timing playbooks:
+    ;; - Protoss `two-base-timing`: surface ready `charge` ('twilight-council) & `warp-prism` ('robotics-facility)
+    ;;   alongside Gateway steps so WarpPrism & Charge never wait behind 6 Gateways (#5188729).
+    ;; - Zerg `roach-ravager-timing`: surface ready `expand` ('worker) at >=3:50 on 2 bases alongside Larva morphs (#5187700).
+    (define disjoint-timing-extra-steps
+      (cond
+        [(and (eq? race 'Protoss)
+              (bo-playbook? next-pb)
+              (eq? (bo-playbook-archetype next-pb) 'two-base-timing)
+              (not eff-forced-posture))
+         (filter (lambda (s)
+                   (and (memq (bo-step-target-sym s) '(charge warp-prism))
+                        (not (bo-step-satisfied? s w-pre-exec #f #f))
+                        (bo-step-trigger-ready? s w-pre-exec)
+                        (bo-step-prereqs-ready? s w-pre-exec)
+                        (not (ormap (lambda (bf) (eq? (bo-step-target-sym bf) (bo-step-target-sym s))) base-frontier))))
+                 (bo-playbook-steps next-pb))]
+        [(and (eq? race 'Zerg)
+              (bo-playbook? next-pb)
+              (eq? (bo-playbook-archetype next-pb) 'roach-ravager-timing)
+              (= (bo-eval-world-total-bases w-pre-exec) 2)
+              (not eff-forced-posture))
+         (filter (lambda (s)
+                   (and (eq? (bo-step-kind s) 'expand)
+                        (not (bo-step-satisfied? s w-pre-exec #f #f))
+                        (bo-step-trigger-ready? s w-pre-exec)
+                        (bo-step-prereqs-ready? s w-pre-exec)
+                        (not (ormap (lambda (bf) (eq? (bo-step-kind bf) 'expand)) base-frontier))))
+                 (bo-playbook-steps next-pb))]
+        [else '()]))
     (define exec-steps
-      (if disjoint-nat-expand-step
-          (append base-frontier (list disjoint-nat-expand-step))
-          base-frontier))
+      (append base-frontier
+              (if disjoint-nat-expand-step (list disjoint-nat-expand-step) '())
+              disjoint-timing-extra-steps))
 
     (let loop-steps ([steps exec-steps]
                      [blocked-slots (make-hasheq)])

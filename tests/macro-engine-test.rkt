@@ -9583,6 +9583,106 @@
               (format "w61-l1-4a: vc-terran-post-bailout-nat-due? evicts barracks-reactor & holds T0-survival CC escrow even at 60M (resvs=~a)"
                       (map (lambda (r) (list (ledger-request-id (ledger-reservation-req r)) (ledger-request-tier (ledger-reservation-req r)))) resvs-1d))))
 
+;; -----------------------------------------------------------------------------
+;; Wave 62 Lane 4: W62-P1-4B (Close 4..7m Worker Macro Tempo Gap vs >=1450)
+;; -----------------------------------------------------------------------------
+(printf "[W62-L4] Verifying Wave 62 Lane 4 3:00..6:30 Unbreached Worker Macro Tempo Continuity (W62-P1-4B)...\n")
+(let ()
+  ;; (1a) Protoss at 4:45 (6384f) on 2 bases + 3 geysers with 33 Probes, home-val-18 == 0.0,
+  ;;      under transient non-crisis defend-rush & low neural w=0.04: MUST keep W* >= 38 & commit Probes!
+  (define st-p62 (make-macro-engine-state))
+  (define fp-p62
+    (build-frame-perception
+     6384
+     (append (for/list ([i (in-range 33)]) (mk-fp-unit (+ 62100 i) 'probe 32.0 32.0))
+             (for/list ([i (in-range 5)]) (mk-fp-unit (+ 62150 i) 'stalker 56.0 34.0)))
+     (list (mk-fp-unit 62180 'nexus 32.0 32.0)
+           (mk-fp-unit 62181 'nexus 54.0 32.0)
+           (mk-fp-unit 62182 'gateway 42.0 32.0)
+           (mk-fp-unit 62183 'gateway 45.0 32.0))
+     (list (mk-fp-unit 62190 'roach 130.0 130.0))
+     (list (mk-fp-unit 62195 'hatchery 150.0 150.0))
+     #:race 'Protoss #:minerals 220 #:vespene 100 #:supply-used 45 #:supply-cap 62))
+  (define owm-p62
+    (mk-owm-summary #:frame 6384 #:enemy-race 'Zerg #:confirmed-bases 3 #:est-workers 44
+                    #:believed-army-val 1100 #:believed-army-sup 18 #:imminent-sup 14))
+  (define inp-p62
+    (mk-step-input #:frame 6384 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 220 #:gas 100 #:supply-used 45 #:supply-cap 62
+                   #:mineral-harvesters 24 #:gas-harvesters 9
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'gateway 2 'assimilator 3 'cybernetics-core 1)
+                   #:total-bldgs (hasheq 'nexus 2 'pylon 5 'gateway 2 'assimilator 3 'cybernetics-core 1)
+                   #:open-slots (hasheq 'worker 24 'townhall-any 2 'gateway 2)
+                   #:units (hasheq 'probe 33 'stalker 5) #:owm owm-p62 #:perception fp-p62
+                   #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(54.0 . 32.0))))
+  (define ldg-p62 (make-resource-ledger inp-p62))
+  (define bo-p62 (bo-front-result #f 'transient-scout-ping #t 'defend-rush '() 0 #f #f))
+  (define goals-low-w (goal-activations 0.04 0.10 0.40 0.30 0.20 0.99 0.05 0.95 0.05 0.02))
+  (define plan-p62 (plan-worker-and-expand! st-p62 ldg-p62 inp-p62 bo-p62 #:goals goals-low-w))
+  (check-true (and (>= (worker-expand-plan-worker-target plan-p62) 38)
+                   (worker-expand-plan-pt-workers-committed? plan-p62)
+                   (> (for/sum ([r (in-list (ledger-committed-requests ldg-p62))]
+                                #:when (eq? (ledger-request-id r) 'probe))
+                        (ledger-request-count r))
+                      0))
+              (format "w62-l4-4b-1: Unbreached 4:45 Protoss at 33 Probes under transient defend-rush & w=0.04 keeps W*>=38 and commits Probes (W*=~a pt=~a)"
+                      (worker-expand-plan-worker-target plan-p62)
+                      (worker-expand-plan-pt-workers-committed? plan-p62)))
+
+  ;; (1b) Zerg at 4:45 (6384f) on 3 Hatcheries with 34 Drones, home-val-18 == 0.0, under transient
+  ;;      non-crisis defend-rush & low neural w=0.04: keeps W* >= 42 & zerg-worker-frac >= 0.62!
+  (define st-z62 (make-macro-engine-state))
+  (define fp-z62
+    (build-frame-perception
+     6384
+     (append (for/list ([i (in-range 34)]) (mk-fp-unit (+ 62200 i) 'drone 32.0 32.0))
+             (for/list ([i (in-range 8)]) (mk-fp-unit (+ 62250 i) 'zergling 56.0 34.0))
+             (for/list ([i (in-range 2)]) (mk-fp-unit (+ 62270 i) 'queen 34.0 34.0)))
+     (list (mk-fp-unit 62280 'hatchery 32.0 32.0)
+           (mk-fp-unit 62281 'hatchery 54.0 32.0)
+           (mk-fp-unit 62282 'hatchery 32.0 62.0))
+     (list (mk-fp-unit 62290 'zergling 135.0 135.0))
+     (list (mk-fp-unit 62295 'hatchery 150.0 150.0))
+     #:race 'Zerg #:minerals 250 #:vespene 120 #:supply-used 42 #:supply-cap 66))
+  (define inp-z62
+    (mk-step-input #:frame 6384 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 250 #:gas 120 #:supply-used 42 #:supply-cap 66
+                   #:mineral-harvesters 28 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:total-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:open-slots (hasheq 'worker 28 'larva 6)
+                   #:units (hasheq 'drone 34 'zergling 8 'queen 2) #:owm owm-p62 #:perception fp-z62
+                   #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(54.0 . 32.0) 'third '(32.0 . 62.0))))
+  (define plan-z62 (plan-worker-and-expand! st-z62 (make-resource-ledger inp-z62) inp-z62 bo-p62 #:goals goals-low-w))
+  (check-true (and (>= (worker-expand-plan-worker-target plan-z62) 42)
+                   (>= (worker-expand-plan-zerg-worker-frac plan-z62) 0.62))
+              (format "w62-l4-4b-2: Unbreached 4:45 3-Hatch Zerg under transient defend-rush keeps W*>=42 & zerg-worker-frac>=0.62 (W*=~a wf=~a)"
+                      (worker-expand-plan-worker-target plan-z62)
+                      (worker-expand-plan-zerg-worker-frac plan-z62)))
+
+  ;; (1c) Converse survival guard: active inner mineral-line breach (home-val-18 > 0.0) STILL halts Zerg droning (wf=0.0)!
+  (define fp-z62-breach
+    (build-frame-perception
+     6384
+     (for/list ([i (in-range 34)]) (mk-fp-unit (+ 62300 i) 'drone 32.0 32.0))
+     (list (mk-fp-unit 62380 'hatchery 32.0 32.0) (mk-fp-unit 62381 'hatchery 54.0 32.0))
+     (for/list ([i (in-range 8)]) (mk-fp-unit (+ 62390 i) 'zergling 34.0 34.0))
+     '() #:race 'Zerg #:minerals 250 #:vespene 120 #:supply-used 36 #:supply-cap 52))
+  (define inp-z62-breach
+    (mk-step-input #:frame 6384 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 250 #:gas 120 #:supply-used 36 #:supply-cap 52
+                   #:mineral-harvesters 28 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2)
+                   #:total-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2)
+                   #:open-slots (hasheq 'worker 28 'larva 6)
+                   #:units (hasheq 'drone 34) #:owm owm-p62 #:perception fp-z62-breach
+                   #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(54.0 . 32.0))))
+  (define plan-z62-breach
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-z62-breach) inp-z62-breach bo-p62 #:goals goals-low-w))
+  (check-true (<= (worker-expand-plan-zerg-worker-frac plan-z62-breach) 0.05)
+              (format "w62-l4-4b-3: Converse active mineral-line breach (home-val-18 > 0) keeps zerg-worker-frac=0.0 (got ~a)"
+                      (worker-expand-plan-zerg-worker-frac plan-z62-breach))))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

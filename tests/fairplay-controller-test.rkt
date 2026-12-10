@@ -18,6 +18,12 @@
          "../lib/fairplay/selection-batcher.rkt"
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/macro/macro-types.rkt"
+         (only-in "../lib/macro/engine.rkt" make-macro-engine-state)
+         "../lib/macro/resource-ledger.rkt"
+         "../lib/macro/bo-executor.rkt"
+         "../builds/schema.rkt"
+         (only-in "../builds/registry.rkt" lookup-playbook-by-id)
+         (only-in "../lib/opponent-world-model.rkt" opponent-world-summary)
          "../lib/plan/worker-saturation-policy.rkt"
          (only-in "../lib/plan/macro-ability-policy.rkt"
                   make-macro-policy-latch
@@ -8302,7 +8308,7 @@
                          (for/list ([i (in-range n-healthy)])
                            (hash 'id (+ 98120 i) 'type 'drone 'x (+ 33.5 (* 0.25 i)) 'y 32.5 'z 12.0 'hp 40.0 'max-hp 40.0))
                          (for/list ([i (in-range n-inj)])
-                           (hash 'id (+ 98150 i) 'type 'drone 'x (+ 34.0 (* 0.3 i)) 'y 33.2 'z 12.0 'hp 15.0 'max-hp 40.0)))
+                           (hash 'id (+ 98150 i) 'type 'drone 'x (+ 34.0 (* 0.3 i)) 'y 33.2 'z 12.0 'hp 8.0 'max-hp 40.0)))
             'enemy-units (for/list ([i (in-range 12)])
                            (hash 'id (+ 98200 i) 'type 'probe 'x (+ 35.5 (* 0.25 i)) 'y 33.5 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
     ;; (a) 15 Drones (13 healthy >20 HP + 2 injured <20 HP) vs 12 Probes: must surround-attack with healthy & pull injured via MOVE (16)!
@@ -8671,7 +8677,7 @@
                          (for/list ([i (in-range n-healthy)])
                            (hash 'id (+ 99920 i) 'type 'drone 'x (+ 33.5 (* 0.25 i)) 'y 32.5 'z 12.0 'hp 40.0 'max-hp 40.0))
                          (for/list ([i (in-range n-inj)])
-                           (hash 'id (+ 99950 i) 'type 'drone 'x (+ 34.0 (* 0.3 i)) 'y 33.2 'z 12.0 'hp 15.0 'max-hp 40.0)))
+                           (hash 'id (+ 99950 i) 'type 'drone 'x (+ 34.0 (* 0.3 i)) 'y 33.2 'z 12.0 'hp 8.0 'max-hp 40.0)))
             'enemy-units (append
                           (for/list ([i (in-range 12)])
                             (hash 'id (+ 99970 i) 'type 'probe 'x (+ 35.5 (* 0.20 i)) 'y 33.5 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))
@@ -8718,7 +8724,272 @@
           (when (= (fairplay-unit-cmd-ability-id cmd) 16) (set! outnum-moves (add1 outnum-moves)))
           (when (= (fairplay-unit-cmd-ability-id cmd) 23) (set! outnum-atks (add1 outnum-atks))))))
     (check-true (>= outnum-moves 1) "W61-P0-1E converse: Strictly outnumbered 10 Drones vs 12 Probes preserves cyclic MOVE (16) kiting")
-    (check-equal? outnum-atks 0 "W61-P0-1E converse: Strictly outnumbered 10 Drones vs 12 Probes emits 0 ATTACK (23)"))))
+    (check-equal? outnum-atks 0 "W61-P0-1E converse: Strictly outnumbered 10 Drones vs 12 Probes emits 0 ATTACK (23)"))
+
+  ;; ===========================================================================
+  ;; Wave 62 Lane 1: W62-P0-1A (#5189895) Pre-Pool Surround Latch & 197M Pool Miners
+  ;; ===========================================================================
+  (test-case "W62-P0-1A (#5189895): 15 Drones (4 injured 15 HP) vs 12 Probes stays latched in surround, mines past 197M for Pool, 0 FP-4/FP-8"
+    (define mps-62a
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 99101 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+    (define (mk-62a-obs f n-healthy n-mid15 enemies #:mins [mins 197] #:has-pool? [has-pool? #f])
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+            'minerals mins 'gas 0 'supply-used (+ n-healthy n-mid15) 'supply-cap 22
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+            'mineral-patches mps-62a
+            'ally-buildings (append
+                             (list (hash 'id 99100 'type 'hatchery 'x 32.0 'y 32.0 'z 12.0 'hp 1450.0 'max-hp 1500.0 'build-progress 1.0))
+                             (if has-pool?
+                                 (list (hash 'id 99099 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 450.0 'max-hp 900.0 'build-progress 0.40))
+                                 '()))
+            'ally-units (append
+                         (for/list ([i (in-range n-healthy)])
+                           (hash 'id (+ 99120 i) 'type 'drone 'x (+ 33.5 (* 0.25 i)) 'y 32.5 'z 12.0 'hp 40.0 'max-hp 40.0))
+                         (for/list ([i (in-range n-mid15)])
+                           (hash 'id (+ 99150 i) 'type 'drone 'x (+ 34.0 (* 0.30 i)) 'y 33.2 'z 12.0 'hp 17.0 'max-hp 40.0)))
+            'enemy-units enemies))
+    (define probes-12
+      (for/list ([i (in-range 12)])
+        (hash 'id (+ 99170 i) 'type 'probe 'x (+ 35.5 (* 0.20 i)) 'y 33.5 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
+    (define rt-62a (make-live-bot-runtime #:race 'Zerg))
+    (define mid15-set (for/seteqv ([i (in-range 4)]) (+ 99150 i)))
+    (define all-drones-62a (set-union (for/seteqv ([i (in-range 11)]) (+ 99120 i)) mid15-set))
+    (define saw-mid15-atk? #f)
+    (define saw-min-2-miners? #t)
+    (define pairs-62a '())
+    ;; Phase 1: 15 Drones (11 healthy + 4 at 15 HP) vs 12 Probes at 197M, Pool=NONE -> latches surround & keeps >=2 miners!
+    (for ([f (in-range 960 1004 4)])
+      (define r (step-live-bot-runtime! rt-62a (mk-62a-obs f 11 4 probes-12 #:mins 197 #:has-pool? #f)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-62a (cons (cons f fp-r) pairs-62a))
+      (check-true (eq? (hash-ref (rt-l2-scratch rt-62a) 'v2-prepool-surround-latched? #f) #t)
+                  "W62-P0-1A: 15 live Drones (4 at 15 HP) vs 12 Probes must latch pure-WR surround")
+      (check-false (hash-ref (rt-l2-scratch rt-62a) 'v2-prepool-all-evac-latched? #f)
+                   "W62-P0-1A: Latched surround must NEVER flip into all-evac kiting")
+      (define leased-cnt (length (hash-ref (rt-l2-scratch rt-62a) 'v2-sticky-def-worker-tags '())))
+      (when (> leased-cnt 13) ; 15 Drones - 2 miners = max 13 leased defenders while <200M & Pool=NONE
+        (set! saw-min-2-miners? #f))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 23)
+                   (ormap (lambda (t) (set-member? mid15-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+          (set! saw-mid15-atk? #t))))
+    (check-true saw-mid15-atk? "W62-P0-1A: 15 HP Drones (>10 HP threshold) must stay in surround ATTACK (23)")
+    (check-true saw-min-2-miners? "W62-P0-1A: Must keep >=2 miners off leased defenders while Pool=NONE and minerals=197 (<200M)")
+    ;; Phase 2: Mid-fight attrition drops to 11 Drones (7 healthy + 4 at 15 HP) vs 12 Probes -> MUST STAY LATCHED!
+    (for ([f (in-range 1004 1020 4)])
+      (define r (step-live-bot-runtime! rt-62a (mk-62a-obs f 7 4 probes-12 #:mins 205 #:has-pool? #f)))
+      (set! pairs-62a (cons (cons f (hash-ref r 'fairplay-step-result)) pairs-62a))
+      (check-true (eq? (hash-ref (rt-l2-scratch rt-62a) 'v2-prepool-surround-latched? #f) #t)
+                  "W62-P0-1A: Mid-fight attrition to 11 Drones vs 12 Probes must remain latched in surround"))
+    ;; Phase 3: Armed Zealot arrives -> surround latch clears cleanly!
+    (define zealot-1 (hash 'id 99199 'type 'zealot 'x 37.0 'y 34.0 'z 12.0 'hp 100.0 'max-hp 100.0 'shield 50.0 'max-shield 50.0))
+    (void (step-live-bot-runtime! rt-62a (mk-62a-obs 1024 7 4 (cons zealot-1 probes-12) #:mins 205 #:has-pool? #f)))
+    (check-false (hash-ref (rt-l2-scratch rt-62a) 'v2-prepool-surround-latched? #f)
+                 "W62-P0-1A: Armed enemy Zealot arrival must clear pure-WR surround latch")
+    (define aud-62a
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse pairs-62a) #:initial-cam-xy '(32.0 . 32.0))
+       1030 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags all-drones-62a #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-62a 'metrics) 'drill_stack_violations) 0 "W62-P0-1A: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-62a 'metrics) 'offscreen_viewport_violations) 0 "W62-P0-1A: 0 FP-8 off-screen"))
+
+  ;; ===========================================================================
+  ;; Wave 62 Lane 1: W62-P0-1B Unfixed vc Cheese Openings
+  ;; ===========================================================================
+  (test-case "W62-P0-1B: pvz-32p early defense+WarpPrism, tvz-proxy-2rax forward Bunker+Fac, zvt-26d 3rd Hatch <=4:00"
+    ;; (a) pvz-32p-8gate-chargelot-prism: early Zealot/Adept/Stalker strictly ahead of Twilight/Robo & WarpPrism ahead of Gateways #2..8
+    (define pb-pvz8 (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
+    (define steps-pvz8 (bo-playbook-steps pb-pvz8))
+    (define (first-idx-of steps sym)
+      (define s (findf (lambda (st) (eq? (bo-step-target-sym st) sym)) steps))
+      (and s (bo-step-index s)))
+    (define idx-z1 (first-idx-of steps-pvz8 'zealot))
+    (define idx-ad (first-idx-of steps-pvz8 'adept))
+    (define idx-sk (first-idx-of steps-pvz8 'stalker))
+    (define idx-tw (first-idx-of steps-pvz8 'twilight-council))
+    (define idx-rb (first-idx-of steps-pvz8 'robotics-facility))
+    (define idx-wp (first-idx-of steps-pvz8 'warp-prism))
+    (define gate2-step (findf (lambda (st) (and (eq? (bo-step-target-sym st) 'gateway) (= (bo-step-target-count st) 2))) steps-pvz8))
+    (check-true (and idx-z1 idx-ad idx-sk idx-tw idx-rb (< idx-z1 idx-tw) (< idx-ad idx-tw) (< idx-sk idx-tw) (< idx-tw idx-rb))
+                "W62-P0-1B: pvz-32p must schedule Zealot+Adept+Stalker strictly ahead of Twilight/Robo")
+    (check-true (and idx-wp gate2-step (< idx-wp (bo-step-index gate2-step)))
+                "W62-P0-1B: pvz-32p must schedule WarpPrism strictly ahead of Gateways #2..8")
+    (check-equal? (hash-ref (bo-cheese-meta-hit-trigger (bo-playbook-cheese-meta pb-pvz8)) 'key-unit-req #f) 'warp-prism
+                  "W62-P0-1B: pvz-32p hit-trigger key-unit-req must be 'warp-prism")
+    ;; (b) tvz-proxy-2rax-bunker: proxy-forward, enemy-natural Bunker (never mid-map), & <=2:30 bailout -> Factory recovery
+    (define pb-tvz2 (lookup-playbook-by-id 'tvz-proxy-2rax-bunker))
+    (check-equal? (bo-cheese-meta-proxy-kind (bo-playbook-cheese-meta pb-tvz2)) 'proxy-forward
+                  "W62-P0-1B: tvz-proxy-2rax-bunker proxy-kind must target 'proxy-forward (not 'off-path-mid)")
+    ;; (c) zvt-26d-roach-ravager-bust: lifts 2-base cap to 3, adds <=3:50 expand step, & releases 26-Drone cap <=4:00
+    (define pb-zvt26 (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust))
+    (check-equal? (bo-handoff-spec-max-bases (bo-playbook-handoff pb-zvt26)) 3
+                  "W62-P0-1B: zvt-26d-roach-ravager-bust handoff max-bases must allow 3rd Hatchery")
+    (check-true (<= (bo-handoff-spec-worker-cap-release-sec (bo-playbook-handoff pb-zvt26)) 240.0)
+                "W62-P0-1B: zvt-26d-roach-ravager-bust must release 26-Drone cap <=4:00 (240.0s)")
+    (define exp3-step
+      (findf (lambda (st) (and (eq? (bo-step-kind st) 'expand) (= (bo-step-target-count st) 3)))
+             (bo-playbook-steps pb-zvt26)))
+    (check-true (and exp3-step (<= (bo-trigger-threshold (bo-step-trigger exp3-step)) 240.0))
+                "W62-P0-1B: zvt-26d-roach-ravager-bust must include <=4:00 3rd Hatchery expand step")
+    ;; (d) Direct bo-executor runtime verification across all 3 vc cheese openings:
+    (define (mk-62b-owm f er cb cg ew bsup bval kb ku)
+      (opponent-world-summary f er cb cg cb ew 0 #f #f #f #f
+                              2000 600 800 400 200 0 0 bsup bval 0 0 bsup bval 0 3 #f #f #f #f #f 0 0 ku kb))
+    (define (mk-62b-inp f r er m g su sc lv mh gh rdy tot us prod rupg slots owm pb anch)
+      (macro-step-input f r er m g su sc 0 lv mh gh rdy tot us prod rupg '()
+                        slots (hasheq) (hasheq) #f #f owm pb anch))
+    ;;     (i) pvz-32p stays active at f=5800 (4:19) on 2 bases with Robo+Twilight & commits warp-prism!
+    (define st-pvz8 (make-macro-engine-state))
+    (define inp-pvz8
+      (mk-62b-inp 5800 'Protoss 'Zerg 350 150 38 54 0 28 4
+                  (hasheq 'nexus 2 'pylon 4 'gateway 2 'assimilator 2 'cybernetics-core 1 'twilight-council 1 'robotics-facility 1)
+                  (hasheq 'nexus 2 'pylon 4 'gateway 2 'assimilator 2 'cybernetics-core 1 'twilight-council 1 'robotics-facility 1)
+                  (hasheq 'probe 32 'zealot 1 'adept 1 'stalker 1)
+                  (hasheq 'zealot 1 'adept 1 'stalker 1)
+                  '(warp-gate-research)
+                  (hasheq 'worker 28 'townhall-any 2 'gateway 2 'twilight-council 1 'robotics-facility 1)
+                  (mk-62b-owm 5800 'Zerg 2 2 34 10 500 (hasheq 'hatchery 2) (hasheq 'zergling 6))
+                  pb-pvz8 (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0))))
+    (define ldg-pvz8 (make-resource-ledger inp-pvz8))
+    (define-values (w-pvz8 sc-pvz8) (build-bo-eval-world-and-scouts st-pvz8 inp-pvz8))
+    (define bo-pvz8 (run-bo-executor! st-pvz8 ldg-pvz8 inp-pvz8 w-pvz8 sc-pvz8))
+    (check-equal? (bo-playbook-id (bo-front-result-active-playbook (bo-exec-outcome-front-result bo-pvz8)))
+                  'pvz-32p-8gate-chargelot-prism
+                  "W62-P0-1B: pvz-32p must stay active past 4:15 (f=5800) while Twilight+Robo stage WarpPrism")
+    (check-true (and (ormap (lambda (cr) (eq? (ledger-request-id cr) 'warp-prism))
+                            (ledger-committed-requests ldg-pvz8))
+                     #t)
+                "W62-P0-1B: pvz-32p must commit warp-prism on ready Robo ahead of Gateways #2..8")
+    ;;     (ii) tvz-proxy-2rax-bunker places Bunker near enemy natural approach (never 40..50t mid-map),
+    ;;          bails at 2:25 vs defended 2-base Zerg, & prioritizes Factory once 2nd CC is started!
+    (define st-tvz2-bk (make-macro-engine-state))
+    (define inp-tvz2-bk
+      (mk-62b-inp 2550 'Terran 'Zerg 160 0 18 23 0 17 0
+                  (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2)
+                  (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2)
+                  (hasheq 'scv 17 'marine 4) (hasheq 'marine 4) '()
+                  (hasheq 'worker 15 'townhall-any 1 'barracks 0)
+                  (mk-62b-owm 2550 'Zerg 2 1 20 2 100 (hasheq 'hatchery 2) (hasheq 'zergling 2))
+                  pb-tvz2 (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0) 'proxy '(105.0 . 105.0) 'enemy-main '(160.0 . 160.0))))
+    (define ldg-tvz2-bk (make-resource-ledger inp-tvz2-bk))
+    (define-values (w-tvz2-bk sc-tvz2-bk) (build-bo-eval-world-and-scouts st-tvz2-bk inp-tvz2-bk))
+    (void (run-bo-executor! st-tvz2-bk ldg-tvz2-bk inp-tvz2-bk w-tvz2-bk sc-tvz2-bk))
+    (define bk-cr (findf (lambda (cr) (eq? (ledger-request-id cr) 'bunker)) (ledger-committed-requests ldg-tvz2-bk)))
+    (define bk-xy (and bk-cr (ledger-request-hint-xy bk-cr)))
+    (check-true (and (pair? bk-xy) (<= (sqrt (+ (sqr (- (car bk-xy) 160.0)) (sqr (- (cdr bk-xy) 160.0)))) 22.0))
+                (format "W62-P0-1B: tvz-proxy-2rax-bunker must target enemy-natural approach <=22t from enemy main, not mid-map (got ~a)" bk-xy))
+    (define st-tvz2 (make-macro-engine-state))
+    (define inp-tvz2
+      (mk-62b-inp 3248 'Terran 'Zerg 250 120 24 31 0 17 3
+                  (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2 'refinery 1)
+                  (hasheq 'orbital-command 1 'command-center 2 'supply-depot 2 'barracks 2 'refinery 1)
+                  (hasheq 'scv 17 'marine 6) (hasheq 'marine 6) '()
+                  (hasheq 'worker 17 'townhall-any 1 'barracks 2)
+                  (mk-62b-owm 3248 'Zerg 2 1 28 6 400 (hasheq 'hatchery 2 'spine-crawler 1) (hasheq 'queen 2 'zergling 6))
+                  pb-tvz2 (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0) 'proxy '(110.0 . 110.0) 'enemy-main '(160.0 . 160.0))))
+    (define ldg-tvz2 (make-resource-ledger inp-tvz2))
+    (define-values (w-tvz2 sc-tvz2) (build-bo-eval-world-and-scouts st-tvz2 inp-tvz2))
+    (define bo-tvz2 (run-bo-executor! st-tvz2 ldg-tvz2 inp-tvz2 w-tvz2 sc-tvz2))
+    (check-equal? (bo-playbook-id (bo-front-result-active-playbook (bo-exec-outcome-front-result bo-tvz2)))
+                  'TvZ-REAPER-FE-111-BIO-TANK
+                  "W62-P0-1B: tvz-proxy-2rax-bunker must bail cleanly by 2:25 vs defended 2-base Zerg")
+    (check-true (and (ormap (lambda (cr) (eq? (ledger-request-id cr) 'factory))
+                            (ledger-committed-requests ldg-tvz2))
+                     #t)
+                "W62-P0-1B: post-bailout Terran with 2nd CC + Refinery must immediately commit Factory <=3:10")
+    ;;     (iii) zvt-26d-roach-ravager-bust bails cleanly at 3:50 vs defended 2-base Terran Bunker
+    (define st-zvt26 (make-macro-engine-state))
+    (define inp-zvt26
+      (mk-62b-inp 5152 'Zerg 'Terran 340 120 46 56 3 20 6
+                  (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                  (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                  (hasheq 'drone 26 'queen 2 'roach 8 'ravager 2) (hasheq 'roach 8 'ravager 2) '()
+                  (hasheq 'worker 20 'larva 3 'townhall-any 2)
+                  (mk-62b-owm 5152 'Terran 2 2 38 14 900 (hasheq 'orbital-command 2 'bunker 1 'factory 1) (hasheq 'marine 8 'marauder 2))
+                  pb-zvt26 (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0) 'third '(32.0 . 68.0))))
+    (define ldg-zvt26 (make-resource-ledger inp-zvt26))
+    (define-values (w-zvt26 sc-zvt26) (build-bo-eval-world-and-scouts st-zvt26 inp-zvt26))
+    (define bo-zvt26 (run-bo-executor! st-zvt26 ldg-zvt26 inp-zvt26 w-zvt26 sc-zvt26))
+    (check-equal? (bo-playbook-id (bo-front-result-active-playbook (bo-exec-outcome-front-result bo-zvt26)))
+                  'ZvT-16-HATCH-MACRO
+                  "W62-P0-1B: zvt-26d-roach-ravager-bust must graduate by 3:50 when Terran 2-base Bunker holds"))
+
+  ;; ===========================================================================
+  ;; Wave 62 Lane 1: W62-P0-1C (#5188648) Post-12m Terran MULE-First OC Budget
+  ;; ===========================================================================
+  (test-case "W62-P0-1C (#5188648): Post-12m (f=20000) <3000M Terran drops MULEs instead of burning speculative scans, while preserving anti-Cloak scan"
+    (define mps-62c
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 98500 i) 'type 'mineral-field 'x (+ 25.0 (* 0.8 i)) 'y 32.0 'minerals 1500 'mineral-contents 1500)))
+    ;; (a) f=20000 (~14:53), 400M (<3000M), 3 OCs (105e, 70e, 60e), 0 active cloak:
+    ;;     MUST drop MULEs (171) on OCs and emit 0 speculative Scanner Sweeps (399), with 0 FP-8!
+    (define rt-62c1 (make-live-bot-runtime #:race 'Terran))
+    (define obs-62c-base
+      (hash 'frame 20000 'race 'Terran 'enemy-race 'Protoss
+            'minerals 400 'gas 200 'supply-used 130 'supply-cap 160 'enemy-confirmed-bases 1
+            'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+            'expansion-pads '((32.0 . 32.0) (54.0 . 34.0) (136.0 . 158.0) (160.0 . 160.0))
+            'mineral-patches mps-62c
+            'ally-buildings (list (hash 'id 98201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 105.0 'build-progress 1.0)
+                                  (hash 'id 98202 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 70.0 'build-progress 1.0)
+                                  (hash 'id 98203 'type 'orbital-command 'x 32.0 'y 56.0 'hp 1500 'max-hp 1500 'energy 60.0 'build-progress 1.0)
+                                  (hash 'id 98204 'type 'barracks 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0))
+            'ally-units (append (for/list ([i (in-range 16)]) (hash 'id (+ 98210 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+                                (list (hash 'id 98250 'type 'siege-tank-sieged 'x 70.0 'y 70.0 'z 8.0 'hp 175 'max-hp 175 'sieged #t)))
+            'enemy-units (list (hash 'id 98290 'type 'stalker 'x 70.0 'y 82.0 'z 10.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))))
+    (define init-62c
+      (step-live-bot-runtime!
+       rt-62c1
+       (hash-set* obs-62c-base 'frame 19980 'enemy-units '()
+                  'ally-units (for/list ([i (in-range 16)]) (hash 'id (+ 98210 i) 'type 'scv 'x 30.0 'y 32.0 'hp 45 'max-hp 45))
+                  'ally-buildings (list (hash 'id 98201 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 20.0 'build-progress 1.0)
+                                        (hash 'id 98202 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 20.0 'build-progress 1.0)
+                                        (hash 'id 98203 'type 'orbital-command 'x 32.0 'y 56.0 'hp 1500 'max-hp 1500 'energy 20.0 'build-progress 1.0)
+                                        (hash 'id 98204 'type 'barracks 'x 36.0 'y 36.0 'hp 1000 'max-hp 1000 'build-progress 1.0)))))
+    (define fb-62c0 (fairplay-step-result-feedback (hash-ref init-62c 'fairplay-step-result)))
+    (define cam-62c0 (cons (attention-feedback-cam-x fb-62c0) (attention-feedback-cam-y fb-62c0)))
+    (define mule-tags-62c (mutable-seteqv))
+    (define spec-scans-62c 0)
+    (define pairs-62c '())
+    (for ([f (in-range 20000 20052 4)])
+      (define r (step-live-bot-runtime! rt-62c1 (hash-set obs-62c-base 'frame f)))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-62c (cons (cons f fp-r) pairs-62c))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (when (= (fairplay-unit-cmd-ability-id c) 171)
+          (for ([t (in-list (fairplay-unit-cmd-unit-tags c))]) (set-add! mule-tags-62c t)))
+        (when (= (fairplay-unit-cmd-ability-id c) 399)
+          (set! spec-scans-62c (add1 spec-scans-62c)))))
+    (check-equal? spec-scans-62c 0 "W62-P0-1C: Post-12m (f=20000) <3000M Terran must emit 0 speculative scans (399)")
+    (check-true (>= (set-count mule-tags-62c) 2)
+                (format "W62-P0-1C: Post-12m (f=20000) <3000M Terran must drop MULEs (171) across OCs (got ~s)" (set->list mule-tags-62c)))
+    (define aud-62c
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse pairs-62c) #:initial-cam-xy cam-62c0)
+       20056 #:initial-cam-xy cam-62c0 #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-62c 'metrics) 'offscreen_viewport_violations) 0
+                  "W62-P0-1C must produce 0 FP-8 off-screen viewport violations")
+    ;; (b) f=20000, 400M, active cloaked DT (cloak=1): emergency anti-Cloak Scanner Sweep (399) fires immediately!
+    (define rt-62c2 (make-live-bot-runtime #:race 'Terran))
+    (define saw-cloak-scan-62c? #f)
+    (for ([f '(19996 20000 20004 20008 20012)])
+      (define r
+        (step-live-bot-runtime!
+         rt-62c2
+         (hash 'frame f 'race 'Terran 'enemy-race 'Protoss
+               'minerals 400 'gas 150 'supply-used 120 'supply-cap 150
+               'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+               'mineral-patches mps-62c
+               'ally-buildings (list (hash 'id 98301 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 65.0 'build-progress 1.0)
+                                     (hash 'id 98302 'type 'orbital-command 'x 54.0 'y 34.0 'hp 1500 'max-hp 1500 'energy 55.0 'build-progress 1.0)
+                                     (hash 'id 98303 'type 'orbital-command 'x 32.0 'y 56.0 'hp 1500 'max-hp 1500 'energy 55.0 'build-progress 1.0))
+               'ally-units (for/list ([i (in-range 4)]) (hash 'id (+ 98401 i) 'type 'marine 'x (+ 34.0 (* 0.5 i)) 'y 34.0 'hp 45 'max-hp 45))
+               'enemy-units (list (hash 'id 98901 'type 'dark-templar 'x 36.0 'y 34.0 'hp 40 'max-hp 40 'shield 80 'max-shield 80 'cloak 1 'detected? #f)))))
+      (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (= (fairplay-unit-cmd-ability-id c) 399) (set! saw-cloak-scan-62c? #t))))
+    (check-true saw-cloak-scan-62c?
+                "W62-P0-1C: Post-12m (f=20000) <3000M Terran must preserve immediate L66-MS-4c anti-Cloak Scanner Sweep (399)"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

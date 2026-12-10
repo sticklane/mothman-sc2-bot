@@ -9,6 +9,7 @@
          racket/math
          racket/set
          "../lib/tactics/mode-and-stealth-safety.rkt"
+         "../lib/tactics/unit-mode-micro.rkt"
          "../lib/engine/arbiter.rkt"
          "../lib/sc2-game-constants.rkt")
 
@@ -528,6 +529,52 @@
                    (memv 1120 cids-fwd))
               (format "ok=~a cids-ok=~a fwd=~a cids-fwd=~a"
                       rv-moves-ok cids-ok rv-moves-fwd cids-fwd)))
+
+;; -----------------------------------------------------------------------------
+;; 7. W62-P0-3A (#5188648): VikingAssault Anti-Suicide Landing Guard
+;; -----------------------------------------------------------------------------
+(let ()
+  (define vk-f (hasheq 'tag 91001 'unit-type 'viking-fighter 'x 80.0 'y 80.0 'hp 135.0 'max-hp 135.0 'flying? #t))
+  (define vk-pair (list vk-f (hasheq 'tag 91002 'unit-type 'viking-fighter 'x 80.5 'y 80.5 'hp 135.0 'max-hp 135.0 'flying? #t)))
+  (define ally-mar-8
+    (for/list ([i (in-range 8)])
+      (hasheq 'tag (+ 91010 i) 'unit-type 'marauder 'x 79.0 'y (+ 78.0 (* 0.5 i)) 'hp 125.0 'max-hp 125.0 'flying? #f)))
+  (define e-stalk-4
+    (for/list ([i (in-range 4)])
+      (hasheq 'tag (+ 91100 i) 'unit-type 'stalker 'x 91.0 'y (+ 78.5 (* 0.8 i)) 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0 'flying? #f)))
+  (define e-imm-2
+    (list (hasheq 'tag 91110 'unit-type 'immortal 'x 92.0 'y 79.5 'hp 200.0 'max-hp 200.0 'shield 100.0 'max-shield 100.0 'flying? #f)
+          (hasheq 'tag 91111 'unit-type 'immortal 'x 92.0 'y 80.5 'hp 200.0 'max-hp 200.0 'shield 100.0 'max-shield 100.0 'flying? #f)))
+  (define e-arc-2
+    (list (hasheq 'tag 91120 'unit-type 'archon 'x 93.0 'y 79.5 'hp 10.0 'max-hp 10.0 'shield 350.0 'max-shield 350.0 'flying? #f)
+          (hasheq 'tag 91121 'unit-type 'archon 'x 93.0 'y 80.5 'hp 10.0 'max-hp 10.0 'shield 350.0 'max-shield 350.0 'flying? #f)))
+  (define e-stalk-2
+    (list (hasheq 'tag 91130 'unit-type 'stalker 'x 90.0 'y 79.5 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0 'flying? #f)
+          (hasheq 'tag 91131 'unit-type 'stalker 'x 90.0 'y 80.5 'hp 80.0 'max-hp 80.0 'shield 80.0 'max-shield 80.0 'flying? #f)))
+  (define e-phx-16
+    (list (hasheq 'tag 91140 'unit-type 'phoenix 'x 96.0 'y 80.0 'hp 120.0 'max-hp 120.0 'shield 60.0 'max-shield 60.0 'flying? #t)
+          (hasheq 'tag 91141 'unit-type 'probe 'x 88.0 'y 80.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0 'flying? #f)))
+  (define e-nexus-iso
+    (list (hasheq 'tag 91150 'unit-type 'nexus 'x 89.0 'y 80.0 'hp 1000.0 'max-hp 1000.0 'shield 1000.0 'max-shield 1000.0 'flying? #f)))
+  (define e-probes-iso
+    (list (hasheq 'tag 91160 'unit-type 'probe 'x 88.0 'y 79.5 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0 'flying? #f)
+          (hasheq 'tag 91161 'unit-type 'probe 'x 88.0 'y 80.5 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0 'flying? #f)))
+  (check-true "W62-P0-3A-viking-refuses-4-stalkers-8sup"
+              (not (evaluate-viking-mode vk-f e-stalk-4 (cons vk-f ally-mar-8) #:current-frame 18000)))
+  (check-true "W62-P0-3A-viking-refuses-2-immortals-8sup"
+              (not (evaluate-viking-mode vk-f e-imm-2 (cons vk-f ally-mar-8) #:current-frame 18020)))
+  (check-true "W62-P0-3A-viking-refuses-2-archons-8sup"
+              (not (evaluate-viking-mode vk-f e-arc-2 (cons vk-f ally-mar-8) #:current-frame 18040)))
+  (check-true "W62-P0-3A-viking-refuses-sub-1.60x-parity-into-2-stalkers"
+              (not (evaluate-viking-mode vk-f e-stalk-2 vk-pair #:current-frame 18060)))
+  (check-true "W62-P0-3A-viking-refuses-air-threat-within-18t"
+              (not (evaluate-viking-mode vk-f e-phx-16 (cons vk-f ally-mar-8) #:current-frame 18080)))
+  (define d-nx (evaluate-viking-mode vk-f e-nexus-iso (list vk-f) #:current-frame 18100))
+  (check-true "W62-P0-3A-viking-lands-on-isolated-undefended-nexus"
+              (and d-nx (eq? (unit-mode-directive-ability d-nx) 'morph-viking-assault)))
+  (define d-pr (evaluate-viking-mode vk-f e-probes-iso (list vk-f) #:current-frame 18120))
+  (check-true "W62-P0-3A-viking-lands-on-isolated-probes"
+              (and d-pr (eq? (unit-mode-directive-ability d-pr) 'morph-viking-assault))))
 
 (printf "\n=== Loop 66 Mode & Stealth Safety Summary: ~a/~a passed, ~a failed ===\n"
         tests-passed tests-run tests-failed)

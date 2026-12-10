@@ -3609,7 +3609,114 @@
     (define hp-z8l (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z8l))
     (check-not-false hp-z8l "W61-P1-3D: Late-game 3+ base Zerg detaches 8-Ling (4 sup) CG 2 raid cleanly")
     (check-equal? (length (squad-view-unit-tags hp-z8l)) 8 "W61-P1-3D: 8-Ling CG 2 raid has 8 units"))
-))
+
+  (test-case "W62-P1-4A & W62-P1-4C: Protoss anti-cloak multi-Observer standoff/outer-base patrol & CG 2/CG 9 dispatch telemetry"
+    ;; (1) W62-P1-4A (#5187477): 3 Protoss Observers on 4 bases vs enemy Ghosts/GhostAcademy
+    (define reg-p62 (make-squad-registry))
+    (define p-ths62 (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                          (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                          (mk-bldg 'nexus 32.0 64.0 #:hp 1000.0 #:sh 1000.0)
+                          (mk-bldg 'nexus 64.0 68.0 #:hp 1000.0 #:sh 1000.0)))
+    (define p-main62 (mk-many 'stalker 14 96.0 96.0 1.5))
+    (define obs1 (mk-unit 'observer 92.0 92.0 #:flying? #t))
+    (define obs2 (mk-unit 'observer 90.0 90.0 #:flying? #t))
+    (define obs3 (mk-unit 'observer 88.0 88.0 #:flying? #t))
+    (for ([u (in-list p-main62)]) (hash-set! (squad-registry-tag-owner reg-p62) (hash-ref u 'id) 'main-army))
+    (hash-set! (squad-registry-tag-owner reg-p62) (hash-ref obs1 'id) 'detectors-support)
+    (define e-ghosts62 (mk-many 'ghost 4 114.0 114.0 1.2))
+    (define e-bldgs62 (list (mk-bldg 'command-center 155.0 155.0 #:hp 1500.0 #:sh 0.0)
+                            (mk-bldg 'ghost-academy 150.0 150.0 #:hp 1250.0 #:sh 0.0)))
+    (define owm-p62 (make-opponent-world-model 'Terran))
+    (set-opponent-world-model-last-summary! owm-p62 (mk-owm-summary 14000 'Terran 50.0 2400.0 (hasheq 'ghost-academy 1) 4))
+    (define int-p62
+      (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                          #:primary-objective-xy '(155.0 . 155.0)
+                                          #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 64.0) (64.0 . 68.0))))
+    (step-squad-registry! reg-p62
+                          (build-frame-perception 14000 (append (list obs1 obs2 obs3) p-main62) p-ths62 e-ghosts62 e-bldgs62
+                                                  #:supply-used 110 #:supply-cap 160 #:race 'Protoss)
+                          owm-p62 int-p62)
+    (check-equal? (squad-registry-owner-of reg-p62 (hash-ref obs1 'id)) 'detectors-support
+                  "W62-P1-4A: Observer #1 stays pinned to 'detectors-support covering frontline")
+    (check-equal? (squad-registry-owner-of reg-p62 (hash-ref obs2 'id)) 'home-defense
+                  "W62-P1-4A: Observer #2 splits to 'home-defense covering exposed outer mineral lines")
+    (check-equal? (squad-registry-owner-of reg-p62 (hash-ref obs3 'id)) 'home-defense
+                  "W62-P1-4A: Observer #3 splits to 'home-defense covering exposed outer mineral lines")
+    (define tm-p62 (hash-ref (squad-registry-tether-map reg-p62) 0 (hasheq)))
+    (check-true (>= (hash-ref tm-p62 'observer-cloak-standoff-tiles 0.0) 8.5)
+                "W62-P1-4A: Observer anti-cloak standoff is >= 8.5t behind frontline")
+    (define det-sq62 (hash-ref (squad-registry-squads reg-p62) 'detectors-support))
+    (define dx-so (- (squad-record-objective-x det-sq62) 96.0))
+    (define dy-so (- (squad-record-objective-y det-sq62) 96.0))
+    (check-true (>= (sqrt (+ (* dx-so dx-so) (* dy-so dy-so))) 8.0)
+                "W62-P1-4A: detectors-support objective stands >= 8.5t behind main-army frontline away from Ghosts")
+    (define patrols62 (hash-ref tm-p62 'outer-base-observer-patrols '()))
+    (check-equal? (length patrols62) 2
+                  "W62-P1-4A: 2nd and 3rd Observers receive explicit outer-base patrol coordinates")
+    ;; Persistence across > HOME-CLEAR-MERGE-FRAMES with 0 home enemies: Obs #2/#3 must NOT merge into 'main-army!
+    (step-squad-registry! reg-p62
+                          (build-frame-perception 14200 (append (list obs1 obs2 obs3) p-main62) p-ths62 e-ghosts62 e-bldgs62
+                                                  #:supply-used 110 #:supply-cap 160 #:race 'Protoss)
+                          owm-p62 int-p62)
+    (check-equal? (squad-registry-owner-of reg-p62 (hash-ref obs2 'id)) 'home-defense
+                  "W62-P1-4A: Outer-base Observer #2 stays in 'home-defense past HOME-CLEAR-MERGE-FRAMES")
+    ;; (2) W62-P1-4C: Direct cumulative CG 2 & CG 9 dispatch telemetry
+    (define reg-tel (make-squad-registry))
+    (check-equal? (squad-registry-dispatch-counts reg-tel)
+                  (hasheq 'cg2-runby-dispatches 0 'cg9-recon-dispatches 0)
+                  "W62-P1-4C: Fresh registry initializes CG 2 & CG 9 dispatch counts to 0")
+    (define t-ths62 (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define owm-t62 (make-opponent-world-model 'Zerg))
+    (hash-set! (opponent-world-model-known-bldgs owm-t62) 9962
+               (tracked-enemy-bldg 9962 'hatchery 'hatchery 150.0 150.0 1500.0 1.0 0 0 0 #t #f 9200 9200 0))
+    (set-opponent-world-model-last-summary! owm-t62 (mk-owm-summary 10000 'Zerg 50.0 1600.0 (hasheq 'hatchery 3) 3))
+    (define int-t62 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                                        #:primary-objective-xy '(150.0 . 150.0)
+                                                        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define t-units62 (append (mk-many 'marine 10 46.0 32.0 1.2) (mk-many 'hellion 4 50.0 36.0 1.0)))
+    (step-squad-registry! reg-tel
+                          (build-frame-perception 10000 t-units62 t-ths62 '() '() #:supply-used 62 #:supply-cap 90 #:race 'Terran)
+                          owm-t62 int-t62)
+    (check-equal? (hash-ref (squad-registry-dispatch-counts reg-tel) 'cg9-recon-dispatches) 1
+                  "W62-P1-4C: Terran CG 9 recon dispatch increments cg9-recon-dispatches to 1")
+    ;; Second tick with same scout in recon-scout must NOT double-count
+    (step-squad-registry! reg-tel
+                          (build-frame-perception 10020 t-units62 t-ths62 '() '() #:supply-used 62 #:supply-cap 90 #:race 'Terran)
+                          owm-t62 int-t62)
+    (check-equal? (hash-ref (squad-registry-dispatch-counts reg-tel) 'cg9-recon-dispatches) 1
+                  "W62-P1-4C: Sustained CG 9 recon scout does not double-count on subsequent frames")
+    ;; Zerg CG 2 runby wave increments cg2-runby-dispatches cleanly by 1 per wave
+    (define reg-z62 (make-squad-registry))
+    (define z-ths62 (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+                          (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'hatchery 32.0 62.0 #:hp 1500.0 #:sh 0.0)))
+    (define e-b62 (list (mk-bldg 'nexus 155.0 155.0 #:hp 1000.0 #:sh 1000.0)
+                        (mk-bldg 'nexus 120.0 150.0 #:hp 1000.0 #:sh 1000.0)
+                        (mk-bldg 'nexus 150.0 95.0 #:hp 1000.0 #:sh 1000.0)))
+    (define z-main62 (mk-many 'hydralisk 16 80.0 80.0 1.5))
+    (define z-stg62 (mk-many 'roach 4 54.0 34.0 1.2))
+    (for ([u (in-list z-main62)]) (hash-set! (squad-registry-tag-owner reg-z62) (hash-ref u 'id) 'main-army))
+    (for ([u (in-list z-stg62)]) (hash-set! (squad-registry-tag-owner reg-z62) (hash-ref u 'id) 'reinforce-staging))
+    (define owm-z62 (make-opponent-world-model 'Protoss))
+    (set-opponent-world-model-last-summary! owm-z62 (mk-owm-summary 18816 'Protoss 66.0 2400.0 (hasheq 'nexus 3) 3))
+    (define int-z62 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                                        #:primary-objective-xy '(155.0 . 155.0)
+                                                        #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0) (32.0 . 62.0))))
+    (step-squad-registry! reg-z62
+                          (build-frame-perception 18816 (append (mk-many 'drone 66 34.0 34.0 2.5) z-main62 z-stg62)
+                                                  z-ths62 (append (mk-many 'stalker 10 120.0 145.0 2.0) (mk-many 'probe 12 152.0 95.0 1.5))
+                                                  e-b62 #:supply-used 106 #:supply-cap 160 #:race 'Zerg)
+                          owm-z62 int-z62)
+    (check-equal? (hash-ref (squad-registry-dispatch-counts reg-z62) 'cg2-runby-dispatches) 1
+                  "W62-P1-4C: 4-Roach CG 2 runby wave increments cg2-runby-dispatches by 1")
+    (check-equal? (hash-ref (hash-ref (squad-registry-tether-map reg-z62) 0 (hasheq)) 'cg2-runby-dispatches 0) 1
+                  "W62-P1-4C: tether-map[0] publishes cg2-runby-dispatches telemetry")
+    (reset-squad-registry! reg-tel)
+    (check-equal? (squad-registry-dispatch-counts reg-tel)
+                  (hasheq 'cg2-runby-dispatches 0 'cg9-recon-dispatches 0)
+                  "W62-P1-4C: reset-squad-registry! clears CG 2 & CG 9 dispatch counters")))
+)
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))
 (unless (zero? fail-cnt)

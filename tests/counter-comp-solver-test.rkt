@@ -1801,10 +1801,12 @@
   (define addons-bc (plan-terran-addons! ldg-swap inp-bc (macro-step-output-comp-mix out-bc) #t))
   (check-true (>= (hash-ref addons-bc 'starport-techlab 0) 2)
               "w45-open5b: Post-FusionCore StarportTechLab floor >= ceil(0.50 * n-rdy) (>= 2 on 4 Starports)")
-  (check-true (for/or ([r (in-list (ledger-committed-requests ldg-swap))])
-                (and (eq? (ledger-request-action-kind r) 'swap-addon)
-                     (eq? (ledger-request-id r) 'starport-techlab)))
-              "w45-open5c: Excess StarportReactors with bare-slot=0 and want-tl>have-tl emits swap-addon"))
+  (check-false (or (for/or ([r (in-list (ledger-committed-requests ldg-swap))])
+                     (and (memq (ledger-request-action-kind r) '(addon swap-addon))
+                          (eq? (ledger-request-id r) 'starport-techlab)))
+                   (for/or ([rv (in-list (resource-ledger-reservations ldg-swap))])
+                     (eq? (ledger-request-id (ledger-reservation-req rv)) 'starport-techlab)))
+               "w45-open5c: W62-P0-2A 0 naked Starports emits zero starport-techlab addon/swap-addon commands or reservations"))
 
 (let ()
   ;; (w45-open4b & w45-open4c) TvP GhostAcademy >=5 Rax gate + Ghost/Marauder Zeno lock fix
@@ -6311,6 +6313,238 @@
                        (orders-have-sym? ords-2e2 'shield-battery)
                        (reservations-have-sym? resv-2e2 'shield-battery)))
               "w61-p0-2e3: PvZ with scouted Spire (0 Mutas yet) immediately trains Phoenix + Stalker, defers RoboBay/Archive/3rd Nexus, and schedules Cannon/Battery"))
+
+;; =============================================================================
+;; Wave 62 Lane 2 Regressions: W62-P0-2A (TvP Ghost Unblock, 0-Naked Addon Guard,
+;; Stalled Upgrade Circuit Breaker), W62-P0-2B (Viking Parity Cap), W62-P0-2C
+;; (ZvZ Ling Hard-Cap & Fast Lair/HydraDen), W62-P0-2D (Early TvP 3-Gate Chargelot
+;; Defense Pivot), & W62-P1-4A (Protoss >= 3 Active Observer Cap vs Cloak)
+;; =============================================================================
+(let ()
+  ;; (W62-P0-2A) Unblock TvP Ghost Training (#5188648/#5188744):
+  ;; 1) 0 naked Starports (3 Reactor Starports) emits ZERO starport-techlab commands/reservations;
+  ;; 2) Ready GhostAcademy + BarracksTechLab trains Ghost strictly ahead of Vikings/Marauders;
+  ;; 3) Repeatedly unexecuted Armory upgrade backs off so T1-core Ghost/units are not starved.
+  (define st-w62-2a (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-2a #t)
+  (define inp-w62-2a
+    (mk-step-input #:frame 22000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 220 #:supply-used 138 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 7 'supply-depot 22 'barracks 6 'barracks-techlab 4
+                                         'barracks-reactor 2 'factory 2 'factory-techlab 2 'starport 3
+                                         'starport-reactor 3 'ghost-academy 1 'armory 2 'engineering-bay 2
+                                         'missile-turret 6 'refinery 8)
+                   #:open-slots (hasheq 'townhall-any 0 'barracks-techlab 4 'barracks-reactor 4
+                                        'factory-techlab 0 'starport-reactor 6 'starport-bare 0
+                                        'starport 6 'armory 1 'engineering-bay 0 'worker 64)
+                   #:units (hasheq 'scv 64 'marine 18 'marauder 10 'siege-tank 4 'viking-fighter 8 'medivac 2 'ghost 0)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                           terran-infantry-weapons-1 terran-infantry-armor-1
+                                           terran-infantry-weapons-2 terran-infantry-armor-2)
+                   #:owm (mk-owm-summary #:frame 22000 #:enemy-race 'Protoss #:confirmed-bases 5 #:req-aa? #t
+                                         #:believed-army-sup 82 #:believed-army-val 6800
+                                         #:known-units (hasheq 'carrier 3 'phoenix 2 'high-templar 4 'stalker 20 'zealot 8)
+                                         #:known-bldgs (hasheq 'nexus 5 'gateway 8 'stargate 2 'robotics-facility 1))))
+  (define out-w62-2a1 (step-macro-engine! st-w62-2a inp-w62-2a))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w62-2a1) 'starport-techlab)
+                   (reservations-have-sym? (macro-step-output-reservations out-w62-2a1) 'starport-techlab))
+               "w62-p0-2a1: 3 Reactor Starports with 0 naked Starports emits zero starport-techlab orders/reservations")
+  (check-true (orders-have-sym? (macro-step-output-orders out-w62-2a1) 'ghost)
+              "w62-p0-2a2: Ready GhostAcademy + open BarracksTechLab immediately trains EMP Ghost ahead of Vikings/Marauders")
+  (check-false (orders-have-sym? (macro-step-output-orders out-w62-2a1) 'terran-vehicle-and-ship-plating-1)
+               "w62-p0-2a3: Armory plating upgrade does not steal 125G Ghost gas when < 4 EMP Ghosts")
+  ;; Bounded mineral escrow (100M / 180G) protects Ghost against Marauder/Viking theft, while 60G preserves zero gas-wait lock
+  (define st-w62-2a-esc (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-2a-esc #t)
+  (define out-w62-2a-esc (step-macro-engine! st-w62-2a-esc (struct-copy macro-step-input inp-w62-2a [minerals 100] [gas 180])))
+  (check-true (reservations-have-sym? (macro-step-output-reservations out-w62-2a-esc) 'ghost)
+              "w62-p0-2a4: 100M/180G with urgent TvP EMP targets holds short bounded T1-core Ghost escrow")
+  (define st-w62-2a-lowg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-2a-lowg #t)
+  (define out-w62-2a-lowg (step-macro-engine! st-w62-2a-lowg (struct-copy macro-step-input inp-w62-2a [minerals 100] [gas 60])))
+  (check-false (reservations-have-sym? (macro-step-output-reservations out-w62-2a-lowg) 'ghost)
+               "w62-p0-2a5: Negative control - 60G (< 125G) preserves zero sav=ghost gas-wait lock")
+
+  ;; (W62-P0-2A6) Stalled unexecutable upgrade circuit breaker backs off after >= 3 unexecuted commits over >= 5s
+  (define st-w62-upg-cb (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-upg-cb #t)
+  (define inp-w62-upg-cb
+    (mk-step-input #:frame 22000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 500 #:gas 400 #:supply-used 140 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 5 'supply-depot 22 'barracks 6 'barracks-techlab 4
+                                         'barracks-reactor 2 'factory 2 'factory-techlab 2 'starport 2
+                                         'starport-reactor 2 'armory 1 'engineering-bay 2 'refinery 8)
+                   #:open-slots (hasheq 'townhall-any 0 'barracks-techlab 4 'barracks-reactor 4
+                                        'factory-techlab 2 'starport-reactor 4 'armory 1 'engineering-bay 0 'worker 64)
+                   #:units (hasheq 'scv 64 'marine 20 'marauder 10 'siege-tank 6 'medivac 4)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                           terran-infantry-weapons-1 terran-infantry-armor-1
+                                           terran-infantry-weapons-2 terran-infantry-armor-2
+                                           terran-vehicle-weapons-1 terran-vehicle-weapons-2 terran-vehicle-weapons-3
+                                           terran-ship-weapons-1 terran-ship-weapons-2 terran-ship-weapons-3)
+                   #:owm (mk-owm-summary #:frame 22000 #:enemy-race 'Protoss #:confirmed-bases 5
+                                         #:believed-army-sup 72 #:believed-army-val 5600
+                                         #:known-units (hasheq 'stalker 20 'immortal 4 'zealot 12))))
+  (define o-cb1 (step-macro-engine! st-w62-upg-cb inp-w62-upg-cb))
+  (define o-cb2 (step-macro-engine! st-w62-upg-cb (struct-copy macro-step-input inp-w62-upg-cb [frame 22060])))
+  (define o-cb3 (step-macro-engine! st-w62-upg-cb (struct-copy macro-step-input inp-w62-upg-cb [frame 22120])))
+  (define o-cb4 (step-macro-engine! st-w62-upg-cb (struct-copy macro-step-input inp-w62-upg-cb [frame 22150])))
+  (check-true (and (orders-have-sym? (macro-step-output-orders o-cb1) 'terran-vehicle-and-ship-plating-1)
+                   (not (orders-have-sym? (macro-step-output-orders o-cb4) 'terran-vehicle-and-ship-plating-1)))
+              "w62-p0-2a6: Repeatedly unexecuted Armory plating upgrade backs off on cooldown after 5s instead of starving sched")
+
+  ;; (W62-P0-2B) Cap Terran Viking Overproduction vs Small Capital-Air Counts (#5188648):
+  ;; Against 2 Carriers (12 sup) + 2 Phoenixes (4 sup) -> parity cap = 1.35*12 + 0.50*4 = 18.2 sup (~10 Vikings = 20 sup).
+  (define ed-w62-2b-car (hasheq 'carrier 2.0 'phoenix 2.0 'stalker 22.0 'high-templar 2.0 'zealot 8.0))
+  (define inp-w62-2b-sat
+    (mk-step-input #:frame 24000 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 520 #:gas 340 #:supply-used 148 #:supply-cap 200
+                   #:mineral-harvesters 48 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 7 'supply-depot 24 'barracks 6 'barracks-techlab 3
+                                         'barracks-reactor 3 'factory 2 'factory-techlab 2 'starport 3
+                                         'starport-reactor 3 'ghost-academy 1 'armory 2 'engineering-bay 2
+                                         'missile-turret 6 'refinery 8)
+                   #:open-slots (hasheq 'townhall-any 0 'barracks-techlab 3 'barracks-reactor 6
+                                        'factory-techlab 2 'starport-reactor 6 'armory 0 'engineering-bay 0 'worker 64)
+                   #:units (hasheq 'scv 64 'marine 18 'marauder 10 'siege-tank 1 'medivac 1 'viking-fighter 10 'ghost 4)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                           terran-infantry-weapons-1 terran-infantry-armor-1)
+                   #:owm (mk-owm-summary #:frame 24000 #:enemy-race 'Protoss #:confirmed-bases 6 #:req-aa? #t
+                                         #:believed-army-sup 86 #:believed-army-val 7200
+                                         #:known-units (hasheq 'carrier 2 'phoenix 2 'stalker 22 'high-templar 2 'zealot 8))))
+  (define inp-w62-2b-low
+    (struct-copy macro-step-input inp-w62-2b-sat
+                 [unit-counts (hasheq 'scv 64 'marine 18 'marauder 10 'siege-tank 1 'medivac 1 'viking-fighter 2 'ghost 4)]))
+  (define sc-w62-2b (score-candidate-combat-units inp-w62-2b-low ed-w62-2b-car #:m-rate-sec 34.0 #:g-rate-sec 14.0))
+  (define mix-w62-2b-below (compute-target-comp-mix 'Terran sc-w62-2b ed-w62-2b-car (hasheq 'marine 0.40 'marauder 0.25 'siege-tank 0.20 'medivac 0.15) #:live-viking-sup 4.0))
+  (define mix-w62-2b-above (compute-target-comp-mix 'Terran sc-w62-2b ed-w62-2b-car (hasheq 'marine 0.40 'marauder 0.25 'siege-tank 0.20 'medivac 0.15) #:live-viking-sup 20.0))
+  (check-true (< (hash-ref mix-w62-2b-above 'viking-fighter 0.0) (hash-ref mix-w62-2b-below 'viking-fighter 0.0))
+              "w62-p0-2b1: Live Viking parity (>= 1.35x cap-air + 0.50x Phoenix) releases Viking comp-mix pin")
+  (define st-w62-2b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-2b #t)
+  (define out-w62-2b (step-macro-engine! st-w62-2b inp-w62-2b-sat))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-w62-2b) 'viking-fighter))
+                   (or (orders-have-sym? (macro-step-output-orders out-w62-2b) 'medivac)
+                       (orders-have-sym? (macro-step-output-orders out-w62-2b) 'siege-tank)))
+              "w62-p0-2b2: Once live Vikings meet 1.35x Carrier + 0.50x Phoenix parity, Starports/Factories stop Viking flood and resume Medivacs/SiegeTanks")
+
+  ;; (W62-P0-2C) ZvZ Zergling Hard-Cap vs Roach/Hydra + Fast ZvZ Lair/HydraliskDen (#5189241)
+  (define ed-w62-2c-zvz (hasheq 'roach 16.0 'ravager 4.0 'hydralisk 8.0))
+  (define rdy-w62-2c (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 4))
+  (define inp-w62-2c-dump
+    (mk-step-input #:frame 10800 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 1100 #:gas 20 #:supply-used 96 #:supply-cap 140 #:larva-count 10
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1 'extractor 4)
+                   #:open-slots (hasheq 'larva 10 'townhall-any 3 'worker 52)
+                   #:units (hasheq 'drone 52 'queen 4 'roach 10 'hydralisk 4 'zergling 4 'overlord 18)
+                   #:researched-upgrades '(metabolic-boost glial-reconstitution)
+                   #:owm (mk-owm-summary #:frame 10800 #:enemy-race 'Zerg #:confirmed-bases 4
+                                         #:believed-army-sup 60 #:believed-army-val 4200
+                                         #:known-units (hasheq 'roach 16 'ravager 4 'hydralisk 8)
+                                         #:known-bldgs (hasheq 'hatchery 3 'lair 1 'roach-warren 1 'hydralisk-den 1))))
+  (define sc-w62-2c (score-candidate-combat-units inp-w62-2c-dump ed-w62-2c-zvz #:m-rate-sec 32.0 #:g-rate-sec 9.0))
+  (define mix-w62-2c (compute-target-comp-mix 'Zerg sc-w62-2c ed-w62-2c-zvz (hasheq 'zergling 0.45 'roach 0.35 'hydralisk 0.20) #:ready-bldgs rdy-w62-2c))
+  (check-true (<= (hash-ref mix-w62-2c 'zergling 0.0) 0.080001)
+              (format "w62-p0-2c1: ZvZ vs >= 8 Roach+Hydra with ready RoachWarren hard-caps Zergling weight <= 0.08 (got ~a)"
+                      (hash-ref mix-w62-2c 'zergling 0.0)))
+  (define st-w62-2c-fl (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-2c-fl #t)
+  (define out-w62-2c-fl (step-macro-engine! st-w62-2c-fl inp-w62-2c-dump))
+  (check-false (orders-have-sym? (macro-step-output-orders out-w62-2c-fl) 'zergling)
+               "w62-p0-2c2: High-bank (1100M/20G) ZvZ vs Roach+Hydra blocks Larva/mineral-dump Zergling flushes while gas flows")
+  (define st-w62-2c-lair (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-2c-lair #t)
+  (define out-w62-2c-lair
+    (step-macro-engine!
+     st-w62-2c-lair
+     (mk-step-input #:frame 7300 #:race 'Zerg #:enemy-race 'Zerg
+                    #:minerals 220 #:gas 130 #:supply-used 62 #:supply-cap 86 #:larva-count 3
+                    #:mineral-harvesters 32 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                    #:open-slots (hasheq 'larva 3 'townhall-any 3 'townhall-hatch 3 'worker 38)
+                    #:units (hasheq 'drone 38 'queen 4 'roach 6 'zergling 6 'overlord 11)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm (mk-owm-summary #:frame 7300 #:enemy-race 'Zerg #:confirmed-bases 3
+                                          #:believed-army-sup 20 #:believed-army-val 1200
+                                          #:known-units (hasheq 'roach 6 'ravager 2)
+                                          #:known-bldgs (hasheq 'hatchery 3 'roach-warren 1)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w62-2c-lair) 'lair)
+                  (reservations-have-sym? (macro-step-output-reservations out-w62-2c-lair) 'lair))
+              "w62-p0-2c3: ZvZ at 38w vs enemy Roaches escalates Lair at T1-core ahead of 4th Hatchery/extra Queens")
+  (define st-w62-2c-hd (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-2c-hd #t)
+  (define out-w62-2c-hd
+    (step-macro-engine!
+     st-w62-2c-hd
+     (mk-step-input #:frame 8600 #:race 'Zerg #:enemy-race 'Zerg
+                    #:minerals 240 #:gas 140 #:supply-used 72 #:supply-cap 100 #:larva-count 3
+                    #:mineral-harvesters 33 #:gas-harvesters 9
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 3)
+                    #:open-slots (hasheq 'larva 3 'townhall-any 3 'worker 42)
+                    #:units (hasheq 'drone 42 'queen 4 'roach 10 'overlord 13)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution)
+                    #:owm (mk-owm-summary #:frame 8600 #:enemy-race 'Zerg #:confirmed-bases 3
+                                          #:believed-army-sup 30 #:believed-army-val 1900
+                                          #:known-units (hasheq 'roach 10 'ravager 2)
+                                          #:known-bldgs (hasheq 'hatchery 2 'lair 1 'roach-warren 1)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w62-2c-hd) 'hydralisk-den)
+                  (reservations-have-sym? (macro-step-output-reservations out-w62-2c-hd) 'hydralisk-den))
+              "w62-p0-2c4: ZvZ at 42w with ready Lair vs enemy Roaches escalates HydraliskDen at T1-core")
+
+  ;; (W62-P0-2D) Early TvP 1-Base 3-Gate Chargelot Defense Pivot (#5189896 W61U)
+  (define st-w62-2d (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w62-2d #t)
+  (define out-w62-2d
+    (step-macro-engine!
+     st-w62-2d
+     (mk-step-input #:frame 6048 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 340 #:gas 140 #:supply-used 42 #:supply-cap 62
+                    #:mineral-harvesters 23 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'barracks 1 'barracks-techlab 1
+                                          'factory 1 'factory-techlab 1 'starport 1 'refinery 2)
+                    #:open-slots (hasheq 'townhall-any 0 'barracks-techlab 1 'barracks-techlab-research 1
+                                         'factory-techlab 1 'starport 1 'worker 29)
+                    #:units (hasheq 'scv 29 'marine 3 'marauder 1)
+                    #:owm (mk-owm-summary #:frame 6048 #:enemy-race 'Protoss #:confirmed-bases 2
+                                          #:believed-army-sup 26 #:believed-army-val 1514
+                                          #:known-units (hasheq 'zealot 12 'sentry 1)
+                                          #:known-bldgs (hasheq 'nexus 2 'gateway 3)))))
+  (define ords-w62-2d (macro-step-output-orders out-w62-2d))
+  (define resv-w62-2d (macro-step-output-reservations out-w62-2d))
+  (check-false (or (orders-have-sym? ords-w62-2d 'engineering-bay)
+                   (reservations-have-sym? resv-w62-2d 'engineering-bay))
+               "w62-p0-2d1: < 5:00 TvP vs 3-Gate 12 Zealots suppresses EngineeringBay")
+  (check-true (and (or (orders-have-sym? ords-w62-2d 'barracks)
+                       (reservations-have-sym? resv-w62-2d 'barracks))
+                   (or (orders-have-sym? ords-w62-2d 'widow-mine)
+                       (orders-have-sym? ords-w62-2d 'marauder)))
+              "w62-p0-2d2: < 5:00 TvP vs 3-Gate 12 Zealots surges 2nd/3rd Barracks + WidowMine/Marauder defense")
+
+  ;; (W62-P1-4A) Protoss Anti-Ghost/Cloak >= 3 Active Observer Cap (#5187477 W61 ranked)
+  (define ed-w62-4a-ghosts (hasheq 'ghost 4.0 'marine 14.0 'siege-tank-sieged 6.0))
+  (define inp-w62-4a-obs
+    (mk-step-input #:frame 14400 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 420 #:gas 260 #:supply-used 112 #:supply-cap 160
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'gateway 6 'warp-gate 6 'cybernetics-core 1
+                                         'robotics-facility 2 'twilight-council 1 'forge 1 'assimilator 6)
+                   #:open-slots (hasheq 'robotics-facility 2 'warp-gate 6 'nexus 3 'worker 52)
+                   #:units (hasheq 'probe 52 'stalker 12 'zealot 8 'immortal 3 'observer 2)
+                   #:produced-units (hasheq 'observer 5) ; 3 prior Observer losses to Ghost/Scan snipes
+                   #:owm (mk-owm-summary #:frame 14400 #:enemy-race 'Terran #:confirmed-bases 4 #:req-det? #t
+                                         #:believed-army-sup 60 #:believed-army-val 4600
+                                         #:known-units (hasheq 'ghost 4 'marine 14 'siege-tank-sieged 6)
+                                         #:known-bldgs (hasheq 'orbital-command 4 'ghost-academy 1))))
+  (check-true (>= (compute-mobile-detector-role-cap inp-w62-4a-obs 0.95 ed-w62-4a-ghosts) 3.0)
+              "w62-p1-4a1: 3-base Protoss vs >= 3 Cloaked Ghosts maintains Observer role-cap >= 3.0")
+  (check-true (> (compute-marginal-detector-net-value inp-w62-4a-obs #:n-det 2 #:cloak-risk 0.95 #:enemy-dist ed-w62-4a-ghosts) 0.0)
+              "w62-p1-4a2: 3-base Protoss values 3rd active Observer positively vs Cloaked Ghosts even after prior Observer losses")
+  (define ed-w62-4a-dts (hasheq 'dark-templar 2.0 'stalker 12.0 'zealot 8.0))
+  (check-true (>= (compute-mobile-detector-role-cap inp-w62-4a-obs 0.95 ed-w62-4a-dts) 3.0)
+              "w62-p1-4a3: 3-base Protoss vs >= 2 Dark Templars maintains Observer role-cap >= 3.0"))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

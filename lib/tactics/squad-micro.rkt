@@ -2840,7 +2840,7 @@
         (define own-siege-tanks
           (filter (lambda (u) (memq (uh-sym u) '(siege-tank siege-tank-sieged))) ground-heavy-anchors))
         (define own-bio-units
-          (filter (lambda (u) (memq (uh-sym u) '(marine marauder))) vanguards))
+          (filter (lambda (u) (memq (uh-sym u) '(marine marauder hellbat))) vanguards))
         (define own-sieged-tank-line?
           (>= (count (lambda (u) (eq? (uh-sym u) 'siege-tank-sieged)) ground-heavy-anchors) 2)) ; physics: >=2 friendly sieged Tanks forming leapfrog line
         (define enemy-siege-line-ahead?
@@ -2880,12 +2880,19 @@
                  (define enemy-sieged-tank-18t?
                    (for/or ([ee (in-list (fp-grid-query-radius eg tk-x tk-y 18.0))]) ; physics: <=18.0t enemy Sieged Tank line (preserve W50 TvT pre-siege)
                      (eq? (fp-entry-sym ee) 'siege-tank-sieged)))
+                 (define enemy-mobile-gnd-16t?
+                   (for/or ([ee (in-list (fp-grid-query-radius eg tk-x tk-y 16.0))]) ; physics: <=16.0t enemy mobile ground push requires Bio screen on Tanks
+                     (and (not (fp-entry-air? ee))
+                          (not (fp-entry-bldg? ee))
+                          (fp-entry-combat? ee)
+                          (not (eq? (fp-entry-sym ee) 'siege-tank-sieged)))))
                  (define bio-overext-105t?
                    (for/or ([bu (in-list own-bio-units)])
                      (define-values (bx by) (uh-xy bu tk-x tk-y))
                      (and (fl> (dist2d bx by tk-x tk-y) 10.5) ; physics: >10.5t Bio separation ahead of friendly Tanks
                           (fl< (dist2d bx by raw-tx raw-ty) tk-obj-d))))
                  (and (or (not enemy-sieged-tank-18t?)
+                          enemy-mobile-gnd-16t?
                           (and (eq? st 'commit)
                                (>= (frame-perception-frame fp) 29568))) ; pro-data: >=22:00 (29568f) TvT closeout keeps Bio tethered to Tanks
                       (fl> tk-obj-d 10.5) ; physics: objective lies >10.5t ahead of friendly Tank centroid
@@ -3780,15 +3787,20 @@
         (define (w-ehp u)
           (fl+ (to-fl (or (hash-ref u 'hp #f) (hash-ref u 'health 40.0)) 40.0) ; physics: 40.0 default worker HP
                (to-fl (or (hash-ref u 'shield #f) (hash-ref u 'shields 0.0)) 0.0)))
+        (define gnd-es (filter (lambda (ee) (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)))) enemy-entries))
+        (define pure-wr-drone-surround?
+          (and (pair? gnd-es)
+               (andmap (lambda (u) (eq? (uh-sym u) 'drone)) pulled-ws)
+               (andmap (lambda (ee) (memq (fp-entry-sym ee) '(probe scv drone))) gnd-es)))
+        (define crit-ehp-floor (if pure-wr-drone-surround? 10.5 16.0)) ; physics: W62-P0-1A <=10 HP pure-WR Drone surround floor vs <16.0 EHP general 3-hit floor
         (define-values (raw-crit raw-healthy)
-          (partition (lambda (u) (fl< (w-ehp u) 16.0)) pulled-ws)) ; physics: <16.0 EHP critical 3-hit survival floor
+          (partition (lambda (u) (fl< (w-ehp u) crit-ehp-floor)) pulled-ws))
         (define max-crit (if (>= (length pulled-ws) 4) (max 0 (- (length pulled-ws) 4)) (quotient (length pulled-ws) 2))) ; pro-data: >=4 defender floor
         (define sorted-crit (sort raw-crit fl< #:key w-ehp))
         (define crit-ws (take sorted-crit (min max-crit (length sorted-crit))))
         (define healthy-ws (append raw-healthy (drop sorted-crit (min max-crit (length sorted-crit)))))
         (define merge-non-ws? (and (pair? non-ws) (< (length non-ws) 4) (andmap unit-can-hit-ground? non-ws))) ; pro-data: <4 FP8 merge
         (define atk-cohort (if merge-non-ws? (append healthy-ws non-ws) healthy-ws))
-        (define gnd-es (filter (lambda (ee) (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)))) enemy-entries))
         (when (and (> (rem-fn) 0) (pair? atk-cohort))
           (define focus-ee (and (pair? gnd-es) (select-sticky-worker-rush-enemy sq frame budget wcx wcy gnd-es thx thy thz)))
           (cond
@@ -6510,8 +6522,8 @@
                            (if (and u0 (memq (uh-sym u0) '(siege-tank siege-tank-sieged)))
                                (cons u0 acc)
                                acc))]
-                        [bio-rem (filter (lambda (u) (memq (uh-sym u) '(marine marauder))) rem-units)]
-                        [other-rem (filter (lambda (u) (not (memq (uh-sym u) '(marine marauder)))) rem-units)])
+                        [bio-rem (filter (lambda (u) (memq (uh-sym u) '(marine marauder hellbat))) rem-units)]
+                        [other-rem (filter (lambda (u) (not (memq (uh-sym u) '(marine marauder hellbat)))) rem-units)])
                    (and (>= (length sq-tanks) 2) ; physics: >=2 friendly Siege Tanks establish 13.0t fire umbrella
                         (pair? bio-rem)
                         (or (>= (length bio-rem) 4) (< total-combat-cnt 8)) ; pro-data: >=4 FP-8b cohort guard avoids <4-Bio 1u splits
@@ -6541,6 +6553,13 @@
                                 (for/or ([ee (in-list enemy-entries)])
                                   (and (eq? (fp-entry-sym ee) 'siege-tank-sieged)
                                        (fl<= (dist2d tk-cx tk-cy (fp-entry-x ee) (fp-entry-y ee)) 18.0)))] ; physics: <=18.0t enemy Sieged Tank line (preserve W50 TvT pre-siege)
+                               [enemy-mobile-gnd-16t?
+                                (for/or ([ee (in-list enemy-entries)])
+                                  (and (not (fp-entry-air? ee))
+                                       (not (fp-entry-bldg? ee))
+                                       (fp-entry-combat? ee)
+                                       (not (eq? (fp-entry-sym ee) 'siege-tank-sieged))
+                                       (fl<= (dist2d tk-cx tk-cy (fp-entry-x ee) (fp-entry-y ee)) 16.0)))] ; physics: <=16.0t enemy mobile ground push requires Bio screen on Tanks
                                [tk-umbrella-enemy-13t?
                                 (for/or ([ee (in-list enemy-entries)] #:when (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee)))
                                   (fl<= (dist2d tk-cx tk-cy (fp-entry-x ee) (fp-entry-y ee)) 13.0))] ; physics: 13.0t Tank firing umbrella
@@ -6553,6 +6572,7 @@
                                 (and (not tk-umbrella-enemy-13t?)
                                      (fl> d-tk-e 10.5))]) ; physics: enemy sits >10.5t past Tanks outside 13.0t Tank umbrella
                           (and (or (not tvt-enemy-sieged-tank-18t?)
+                                   enemy-mobile-gnd-16t?
                                    (>= frame 29568)) ; pro-data: >=22:00 (29568f) TvT closeout keeps Bio tethered to Tanks
                                (or any-bio-overext-105t? enemy-outside-umbrella?)
                                (let* ([dx (fl- ex tk-cx)]

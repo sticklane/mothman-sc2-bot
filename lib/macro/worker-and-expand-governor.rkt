@@ -119,6 +119,11 @@
 (define WE-POST10M-DEF-LARVA-FLOOR    0.35)   ; governor-param: >= 0.35 Larva Drone share during unbreached post-10m choke hold
 (define WE-MINED-OUT-PATCH-MIN-CNT    12)     ; physics: < 12 remaining live mineral patches (<= 1.5 bases) triggers emergency expand
 (define WE-VC-T-POST-BAIL-NAT-FRAME   3696)   ; pro-data: >= 2:45 (3696f) post-bailout Terran Natural CC deadline (<= 3:15)
+(define WE-MIDGAME-TEMPO-START-FRAME  4032)   ; pro-data: 3:00 (4032f) midgame continuous worker tempo ramp onset
+(define WE-MIDGAME-TEMPO-END-FRAME    8736)   ; pro-data: 6:30 (8736f) midgame continuous worker tempo ramp ceiling
+(define WE-ACUTE-EARLY-PROXY-FRAME    4704)   ; pro-data: < 3:30 (4704f) acute early worker-rush/proxy survival window
+(define WE-TEMPO-ZERG-DEFRUSH-LARVA   0.62)   ; governor-param: >= 0.62 Larva Drone floor under unbreached non-crisis defend-rush
+(define WE-TEMPO-ZERG-MACRO-LARVA     0.72)   ; governor-param: >= 0.72 Larva Drone floor under unbreached 3:00..6:30 macro ramp
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -2170,8 +2175,32 @@
          (not (eq? posture 'cheese-commit))
          (or (>= active-mining-bases 2)
              (and (>= active-mining-bases 1) (> pend-bases 0)))))
+  ;; W62-P1-4B: Unbreached 3:00..6:30 (4032..8736f) worker tempo continuity window.
+  ;; Prevents transient non-crisis defend-rush flags or early scouting pings from stalling
+  ;; continuous saturation toward 38..44w @ 5:00 while mineral lines remain unbreached.
+  (define acute-early-proxy-breach?
+    (or (eq? posture 'defend-worker-rush)
+        worker-rush-confirmed?
+        (> home-val-18 0.0) ; physics: > 0.0 inner-18t combat value confirms mineral-line breach
+        (and (< frame WE-ACUTE-EARLY-PROXY-FRAME)
+             (or confirmed-proxy-bldg-36?
+                 confirmed-reaper-rush?
+                 (>= home-combat-sup-36 WE-CONFIRMED-RUSH-COMBAT-SUP)
+                 confirmed-1base-high-prod?))))
+  (define unbreached-tempo-window?
+    (and (>= frame WE-MIDGAME-TEMPO-START-FRAME)
+         (<= frame WE-MIDGAME-TEMPO-END-FRAME)
+         (not (eq? posture 'cheese-commit))
+         (not acute-early-proxy-breach?)
+         (not hold-3rd-vs-1base?)
+         (not (and (> epistemic-unseen-prod-caution 0.0) (not threat-covered?)))
+         (<= home-val-18 0.0) ; physics: 0.0 inner-18t enemy value confirms unbreached mineral lines
+         (>= active-mining-bases 2))) ; physics: >= 2 living bases saturate cleanly toward 38..44w @ 5:00
   (define macro-sat-transfer-buf
-    (if (and unbreached-macro-sat? (= active-mining-bases 2) (>= sec 240.0)) ; pro-data: >= 4:00 2-base continuous saturation buffer
+    (if (and (or unbreached-macro-sat?
+                 (and unbreached-tempo-window? (not active-base-perim-rush-threat?)))
+             (= active-mining-bases 2)
+             (>= sec 240.0)) ; pro-data: >= 4:00 2-base continuous saturation buffer
         (cond
           [(memq race '(Terran Protoss))
            (* 2 active-mining-bases)] ; physics: +2 builders/pre-transfer buffer per active P/T base on 2 bases (42 on 2b+2g)
@@ -2354,6 +2383,7 @@
   (define midgame-sat-floor-active?
     (and (not (memq posture '(defend-worker-rush cheese-commit)))
          (or unbreached-macro-sat?
+             unbreached-tempo-window?
              (>= sec 300.0) ; pro-data: >= 5:00 midgame saturation floor prevents 16..22 W* collapse even pre-handoff
              (and handoff-active? (>= active-mining-bases 3))
              (and pt-safe-townhall-ramp? (>= sec 240.0))))) ; pro-data: >= 4:00 continuous P/T TownHall worker ramp
@@ -2372,7 +2402,10 @@
                                         0))))]
                [curve-paced-fl
                 (cond
-                  [unbreached-macro-sat?
+                  [(or unbreached-macro-sat?
+                       (and unbreached-tempo-window?
+                            (not active-base-perim-rush-threat?)
+                            (not confirmed-timing-hold?)))
                    (min raw-fl
                         (inexact->exact
                          (ceiling (+ (pro-macro-target-workers-at
@@ -2527,9 +2560,18 @@
       [(and worker-loss-recovery-active? (< workers 38)) ; pro-data: < 38w raid recovery prioritizes Drone replacement
        (max 0.68 raw-goal-larva-frac)] ; governor-param: >= 0.68 Drone Larva share after losing >= 6 workers
       [confirmed-timing-hold?
-       (if (>= workers WE-ZERG-TIMING-WORKER-FLOOR)
-           (min 0.25 raw-goal-larva-frac) ; governor-param: <= 0.25 Larva Drone share once >= 46w under timing hold
-           (min 0.55 (max 0.35 raw-goal-larva-frac)))] ; governor-param: balanced 35..55% Drone+Army split below 46w
+       (cond
+         [(>= workers WE-ZERG-TIMING-WORKER-FLOOR)
+          (min 0.25 raw-goal-larva-frac)] ; governor-param: <= 0.25 Larva Drone share once >= 46w under timing hold
+         [(and unbreached-tempo-window?
+               (>= enemy-est-bases 3) ; pro-data: >= 3 enemy bases is macro opponent, not 1-2b timing all-in
+               (not active-base-perim-rush-threat?)
+               (not confirmed-reaper-rush?)
+               (< owm-raider-val 300.0) ; physics: < 300 mobile-raider pack excludes active Reaper/Baneling/Mutalisk raids
+               (< workers 44)) ; pro-data: ramp to 44w 3-base floor vs unbreached >= 3b opponent
+          (max WE-TEMPO-ZERG-DEFRUSH-LARVA raw-goal-larva-frac)]
+         [else
+          (min 0.55 (max 0.35 raw-goal-larva-frac))])] ; governor-param: balanced 35..55% Drone+Army split below 46w
       [worker-loss-recovery-active?
        (max 0.68 raw-goal-larva-frac)] ; governor-param: >= 0.68 Drone Larva share replaces lost workers when safe
       [(and post-pressure-catchup? (< workers 32)) ; pro-data: < 32w post-cheese catch-up prioritizes steady Drone recovery
@@ -2537,6 +2579,16 @@
       [(and post10m-def-econ-recovery?
             (or (>= t-bases 2) exp-active?))
        (max WE-POST10M-DEF-LARVA-FLOOR raw-goal-larva-frac)]
+      ;; W62-P1-4B: Unbreached 3:00..6:30 (home-val-18 == 0, zero active perimeter rush threat)
+      ;; keeps Zerg Larva Drone continuity through transient defend-rush or scouting pings.
+      [(and unbreached-tempo-window?
+            (not active-base-perim-rush-threat?)
+            (not confirmed-timing-hold?)
+            (not confirmed-reaper-rush?)
+            (< owm-raider-val 300.0) ; physics: < 300 mobile-raider pack excludes active Reaper/Baneling/Mutalisk raids
+            (eq? posture 'defend-rush)
+            (< workers (if (eq? enemy-race 'Zerg) 44 48))) ; pro-data: 44w ZvZ / 48w ZvT-ZvP 5:00..6:00 saturation target
+       (max WE-TEMPO-ZERG-DEFRUSH-LARVA raw-goal-larva-frac)]
       [(and (eq? posture 'defend-rush)
             (>= active-mining-bases 3)
             (< workers (if (>= sec 420.0) 58 44))) ; pro-data: <44w (<7m) / <58w (>=7m) on 3+ bases prevents Drone collapse
@@ -2555,6 +2607,13 @@
             (<= frame 7952) ; pro-data: <= 5:55 (7952f) 6:00 Zerg pro Drone ramp window
             (< workers (if (eq? enemy-race 'Zerg) 43 50))) ; pro-data: 43w ZvZ mirror vs 50w ZvP/ZvT 6m Drone target
        (max 0.82 raw-goal-larva-frac)] ; governor-param: >= 0.82 Drone Larva share hits 6:00 pro Drone benchmark without idle safety army bloat
+      [(and unbreached-tempo-window?
+            (not active-base-perim-rush-threat?)
+            (not confirmed-timing-hold?)
+            (not confirmed-reaper-rush?)
+            (< owm-raider-val 300.0) ; physics: < 300 mobile-raider pack excludes active Reaper/Baneling/Mutalisk raids
+            (< workers (if (eq? enemy-race 'Zerg) 44 48))) ; pro-data: 44w ZvZ / 48w ZvT-ZvP 5:00..6:00 saturation floor
+       (max WE-TEMPO-ZERG-MACRO-LARVA raw-goal-larva-frac)]
       ;; W54-P0-3 (`#5185883` 20->22 Drone freeze fix): in safe unbreached ZvZ (`s-safe < 15.0`),
       ;; keep >= 0.55 Drone Larva share until saturating 2 mineral lines (`38..44` Drones).
       [(and (eq? enemy-race 'Zerg)
@@ -2810,9 +2869,19 @@
             (when vc-terran-post-bailout-nat-due?
               (ledger-reserve! ledger (struct-copy ledger-request exp-req [controller 'bo]))))))))
 
+  (define pt-unbreached-tempo-ok?
+    (and unbreached-tempo-window?
+         (memq race '(Terran Protoss))
+         (not active-base-perim-rush-threat?)
+         (not besieged-army-depleted?)
+         (< workers (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE active-mining-bases)
+                       (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
+                       (* 2 rich-geysers)
+                       4)))) ; physics: 4-worker builder/transfer headroom on unbreached 2..3b mineral+gas lines
   (define g-workers
     (max (if worker-loss-recovery-active? 0.65 0.0) ; governor-param: >= 0.65 worker replacement floor after >= 6 lost workers
          (if (or pt-safe-townhall-ramp?
+                 pt-unbreached-tempo-ok?
                  (and unbreached-macro-sat? (memq race '(Terran Protoss))))
              0.55 0.0) ; governor-param: >= 0.55 continuous P/T TownHall worker ramp when unbreached
          (if (goal-activations? goals) (goal-activations-workers goals) 0.80))) ; governor-param: default 0.80 worker activation
@@ -2850,7 +2919,11 @@
     (or (< workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (min 3 (max 1 r-bases))))
         (and (<= r-bases 2)
              protoss-home-gw-b3-ok?
-             (>= ally-army-sup (* 0.75 s-safe))))) ; governor-param: >= 0.75x safety parity & home GW backbone keeps 2-base top-off early
+             (or (>= ally-army-sup (* 0.75 s-safe)) ; governor-param: >= 0.75x safety parity & home GW backbone keeps 2-base top-off early
+                 (and pt-unbreached-tempo-ok?
+                      (< workers (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases)
+                                    (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
+                                    (* 2 rich-geysers)))))))) ; physics: unbreached 2-base mineral+gas saturation (38..44w) stays early-priority
   (define pt-ran-early?
     (if (and (memq race '(Terran Protoss))
              pt-early-mineral-priority?
