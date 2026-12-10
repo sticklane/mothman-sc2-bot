@@ -28,6 +28,9 @@
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/macro/engine.rkt"
+         "../lib/macro/macro-types.rkt"
+         "../lib/macro/tech-dag.rkt"
+         "../lib/macro/resource-ledger.rkt"
          "../lib/macro/bo-executor.rkt"
          "../lib/tactics/squad-registry.rkt"
          "../lib/tactics/tactics-engine.rkt"
@@ -543,7 +546,173 @@
   (check-true (string-contains? line1 expected-str)
               (format "W63-P0-1: [SCBOT_STATE] must emit live ~a, got ~s" expected-str line1))
   (check-true (>= (hash-ref cnts-t2 'cg9-recon-dispatches 0) 1)
-              (format "W63-P0-1: Live [SCBOT_STATE] must retain non-zero cg9 count (got ~a)" expected-str)))))
+              (format "W63-P0-1: Live [SCBOT_STATE] must retain non-zero cg9 count (got ~a)" expected-str)))
+
+;; =============================================================================
+;; 5. Wave 65 Lane W65-P0-2: 3-Rax Mass Reaper Hard-Counter (Terran & Protoss)
+;; =============================================================================
+(test-case "W65-P0-2 (#5188643/#5188630): Terran BO defers Starport/non-Cyclone FactoryTechLab/friendly Reaper until >=6 Marines + >=4 Hellions (or Cyclone), builds Main Bunker & 2nd Rax/FactoryReactor"
+  (define pb-tvt-111
+    (bo-playbook
+     'test-tvt-111-w65 'TvT 'Terran "TvT 1-1-1" 'macro-3base "test"
+     (list (bo-step 0 'train 'reaper 1 'produced-or-retire
+                    (bo-trigger 'supply 16 #f #f) '(barracks) 'barracks
+                    (bo-directives #f 0 #f 'auto #f #f))
+           (bo-step 1 'build 'starport 1 'live-or-in-progress
+                    (bo-trigger 'milestone-ready 1 'factory #f) '(factory) 'worker
+                    (bo-directives #f 0 #f 'main #f #f))
+           (bo-step 2 'addon 'factory-techlab 1 'live-or-in-progress
+                    (bo-trigger 'milestone-ready 1 'factory #f) '(factory) 'factory-bare
+                    (bo-directives #f 0 #f 'auto #f #f)))
+     (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+     '()
+     (bo-handoff-spec '(>= supply 44) (hasheq 'marine 0.45 'hellion 0.25 'siege-tank 0.20 'medivac 0.10)
+                      '(factory starport factory-techlab) '() #f 0.0 3)
+     #f))
+  (define fp-kosec-t
+    (build-frame-perception
+     4050
+     (list (mk-fp-unit 65001 'scv 32.0 32.0)
+           (mk-fp-unit 65002 'marine 34.0 32.0)
+           (mk-fp-unit 65003 'marine 35.0 32.0)
+           (mk-fp-unit 65004 'hellion 36.0 32.0 #:hp 90.0 #:max-hp 90.0))
+     (list (mk-fp-unit 65010 'orbital-command 32.0 32.0 #:hp 1500.0 #:max-hp 1500.0)
+           (mk-fp-unit 65011 'supply-depot 36.0 32.0 #:hp 400.0 #:max-hp 400.0)
+           (mk-fp-unit 65012 'barracks 38.0 34.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 65013 'factory 36.0 36.0 #:hp 1250.0 #:max-hp 1250.0))
+     (list (mk-fp-unit 65090 'reaper 38.0 32.0 #:hp 60.0 #:max-hp 60.0)
+           (mk-fp-unit 65091 'reaper 39.0 32.0 #:hp 60.0 #:max-hp 60.0)
+           (mk-fp-unit 65092 'reaper 40.0 32.0 #:hp 60.0 #:max-hp 60.0))
+     '()
+     #:race 'Terran #:minerals 420 #:vespene 140 #:supply-used 28 #:supply-cap 47))
+  (define owm-3rax-t
+    (opponent-world-summary
+     4050 'Terran 1 2 1 18 0 #t #f #f #f
+     900 300 400 200 100 0 0 4 400 0 0 4 400 4 3 #f #f #f #f #f 0 0
+     (hasheq 'reaper 3) (hasheq 'barracks 3)))
+  (define inp-kosec-t
+    (macro-step-input
+     4050 'Terran 'Terran 420 140 28 47 0 0 18 4
+     (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 1 'factory 1)
+     (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 1 'factory 1)
+     (hasheq 'scv 20 'marine 2 'hellion 1)
+     (hasheq 'marine 2 'hellion 1)
+     '() '()
+     (hasheq 'worker 18 'barracks 1 'barracks-naked 1 'factory 1 'factory-naked 1 'factory-bare 1)
+     (hasheq) (hasheq) #f fp-kosec-t owm-3rax-t pb-tvt-111
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define st-kt (make-macro-engine-state))
+  (define ldg-kt (make-resource-ledger inp-kosec-t))
+  (define out-kt (step-macro-engine! st-kt inp-kosec-t))
+  (define ords-kt (macro-step-output-orders out-kt))
+  (define resv-kt (macro-step-output-reservations out-kt))
+  (check-false (or (orders-have-sym? ords-kt 'starport)
+                   (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'starport)) resv-kt))
+               "W65-P0-2: Terran 1-1-1 defers Starport while < 6 Marines + 4 Hellions under 3-Rax Reaper")
+  (check-false (or (orders-have-sym? ords-kt 'factory-techlab)
+                   (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'factory-techlab)) resv-kt))
+               "W65-P0-2: Terran 1-1-1 defers non-Cyclone FactoryTechLab under 3-Rax Reaper")
+  (check-false (or (orders-have-sym? ords-kt 'reaper)
+                   (orders-have-sym? ords-kt 'viking-fighter)
+                   (orders-have-sym? ords-kt 'medivac))
+               "W65-P0-2: Terran suppresses friendly Reaper / Viking / Medivac under 3-Rax Reaper")
+  (check-true (orders-have-sym? ords-kt 'bunker)
+              "W65-P0-2: >= 3 enemy Reapers breaching Main immediately schedules Main Bunker")
+  (check-true (orders-have-sym? ords-kt 'barracks)
+              "W65-P0-2: Terran accelerates 2nd Barracks (<= 3:15) under 3-Rax Reaper")
+  (check-true (orders-have-sym? ords-kt 'factory-reactor)
+              "W65-P0-2: Terran accelerates Factory Reactor once Hellion #1 stands under 3-Rax Reaper")
+  (void ldg-kt)
+
+  ;; Positive control: once >= 6 Marines + >= 4 Hellions (or >= 1 Cyclone) stand, Starport unlocks!
+  (define fp-kosec-t-stab
+    (build-frame-perception
+     4050
+     (append (list (mk-fp-unit 65001 'scv 32.0 32.0))
+             (for/list ([i (in-range 6)]) (mk-fp-unit (+ 65020 i) 'marine (+ 34.0 (* 0.4 i)) 32.0))
+             (for/list ([i (in-range 4)]) (mk-fp-unit (+ 65030 i) 'hellion (+ 36.0 (* 0.5 i)) 33.0 #:hp 90.0 #:max-hp 90.0)))
+     (list (mk-fp-unit 65010 'orbital-command 32.0 32.0 #:hp 1500.0 #:max-hp 1500.0)
+           (mk-fp-unit 65011 'supply-depot 36.0 32.0 #:hp 400.0 #:max-hp 400.0)
+           (mk-fp-unit 65012 'barracks 38.0 34.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 65013 'factory 36.0 36.0 #:hp 1250.0 #:max-hp 1250.0)
+           (mk-fp-unit 65014 'bunker 34.0 34.0 #:hp 400.0 #:max-hp 400.0))
+     (list (mk-fp-unit 65090 'reaper 80.0 32.0 #:hp 60.0 #:max-hp 60.0)
+           (mk-fp-unit 65091 'reaper 81.0 32.0 #:hp 60.0 #:max-hp 60.0)
+           (mk-fp-unit 65092 'reaper 82.0 32.0 #:hp 60.0 #:max-hp 60.0))
+     '()
+     #:race 'Terran #:minerals 420 #:vespene 140 #:supply-used 38 #:supply-cap 55))
+  (define inp-kt-stab
+    (struct-copy macro-step-input inp-kosec-t
+                 [supply-used 38]
+                 [supply-cap 55]
+                 [unit-counts (hasheq 'scv 20 'marine 6 'hellion 4)]
+                 [ready-bldg-counts (hasheq 'orbital-command 1 'supply-depot 4 'refinery 2 'barracks 2 'factory 1 'bunker 1)]
+                 [total-bldg-counts (hasheq 'orbital-command 1 'supply-depot 4 'refinery 2 'barracks 2 'factory 1 'bunker 1)]
+                 [produced-unit-counts (hasheq 'reaper 1 'marine 6 'hellion 4)]
+                 [perception fp-kosec-t-stab]))
+  (define out-kt-stab (step-macro-engine! (make-macro-engine-state) inp-kt-stab))
+  (check-true (orders-have-sym? (macro-step-output-orders out-kt-stab) 'starport)
+              "W65-P0-2 positive control: Terran unblocks Starport once >= 6 Marines + >= 4 Hellions stand"))
+
+(test-case "W65-P0-2 (#5188737): Protoss schedules Main mineral-line Shield Battery & Stalkers while deferring greedy Nexus/Stargate under >= 3 early Reapers"
+  (define pb-pvt-sg
+    (bo-playbook
+     'test-pvt-sg-w65 'PvT 'Protoss "PvT Stargate Expand" 'macro-3base "test"
+     (list (bo-step 0 'expand 'nexus 2 'live-or-in-progress
+                    (bo-trigger 'supply 20 #f #f) '() 'worker
+                    (bo-directives #f 0 #f 'natural #f #f))
+           (bo-step 1 'build 'stargate 1 'live-or-in-progress
+                    (bo-trigger 'milestone-ready 1 'cybernetics-core #f) '(cybernetics-core) 'worker
+                    (bo-directives #f 0 #f 'main #f #f)))
+     (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+     '()
+     (bo-handoff-spec '(>= supply 44) (hasheq 'stalker 0.60 'adept 0.25 'void-ray 0.15)
+                      '(stargate) '(warp-gate-research) #f 0.0 3)
+     #f))
+  (define fp-kosec-p
+    (build-frame-perception
+     4150
+     (list (mk-fp-unit 65101 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 65102 'stalker 35.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0))
+     (list (mk-fp-unit 65110 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 65111 'pylon 35.0 34.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 65112 'gateway 37.0 34.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 65113 'cybernetics-core 36.0 36.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0))
+     (list (mk-fp-unit 65190 'reaper 38.0 32.0 #:hp 60.0 #:max-hp 60.0)
+           (mk-fp-unit 65191 'reaper 39.0 32.0 #:hp 60.0 #:max-hp 60.0)
+           (mk-fp-unit 65192 'reaper 40.0 32.0 #:hp 60.0 #:max-hp 60.0))
+     '()
+     #:race 'Protoss #:minerals 450 #:vespene 180 #:supply-used 26 #:supply-cap 39))
+  (define owm-3rax-p
+    (opponent-world-summary
+     4150 'Terran 1 2 1 18 0 #t #f #f #f
+     900 300 400 200 100 0 0 4 400 0 0 4 400 4 3 #f #f #f #f #f 0 0
+     (hasheq 'reaper 3) (hasheq 'barracks 3)))
+  (define inp-kosec-p
+    (macro-step-input
+     4150 'Protoss 'Terran 450 180 26 39 0 0 18 4
+     (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1)
+     (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1)
+     (hasheq 'probe 22 'stalker 1)
+     (hasheq 'stalker 1)
+     '() '()
+     (hasheq 'worker 18 'gateway 1 'townhall-any 1)
+     (hasheq) (hasheq) #f fp-kosec-p owm-3rax-p pb-pvt-sg
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-kp (step-macro-engine! (make-macro-engine-state) inp-kosec-p))
+  (define ords-kp (macro-step-output-orders out-kp))
+  (define resv-kp (macro-step-output-reservations out-kp))
+  (define sb-ord (findf (lambda (o) (eq? (macro-order-sym o) 'shield-battery)) ords-kp))
+  (check-not-false sb-ord
+                   "W65-P0-2: Protoss immediately schedules Main mineral-line Shield Battery under >= 3 early Reapers")
+  (check-true (orders-have-sym? ords-kp 'stalker)
+              "W65-P0-2: Protoss trains Stalker defense immediately under >= 3 early Reapers")
+  (check-false (or (orders-have-sym? ords-kp 'nexus)
+                   (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'nexus)) resv-kp))
+               "W65-P0-2: Protoss defers greedy Nexus expand until >= 6 Stalkers/Adepts stand vs >= 3 Reapers")
+  (check-false (or (orders-have-sym? ords-kp 'stargate)
+                   (ormap (lambda (r) (eq? (ledger-request-id (ledger-reservation-req r)) 'stargate)) resv-kp))
+               "W65-P0-2: Protoss defers unguarded Stargate greed until >= 6 Stalkers/Adepts stand vs >= 3 Reapers"))))
 
 (define fails (run-tests w63-p0-1-tests))
 (when (> fails 0)

@@ -598,17 +598,28 @@
                  (ht-fl enemy-dist 'liberator-ag 0.0)
                  (ht-fl enemy-dist 'banshee 0.0))) ; sc2-constant: 3.0 supply per Liberator/Banshee
        (* 6.0 (ht-fl enemy-dist 'battlecruiser 0.0)))) ; sc2-constant: 6.0 supply per Battlecruiser
-  ;; W55-P1-4 (#5185274): Discount pure transport Medivacs to 0.0 when enemy has 0 combat flyers
-  ;; (`viking`/`liberator`/`banshee`/`battlecruiser`) so Terran never builds 48 Vikings against 5 Medivacs,
-  ;; while preserving full TvT Tank-vision Medivac parity whenever real enemy combat flyers contest air!
+  ;; W55-P1-4 (#5185274) + W65-P1-4 (#5188633/#5187624): Discount small transport-only Medivac packs (< 8)
+  ;; to 0.0 when enemy has 0 combat flyers so Terran never builds 48 Vikings against 5-6 Medivacs,
+  ;; while crediting massive Medivac drop/heal fleets (>= 8 Medivacs) and >= 4 Banshee raids for Viking parity!
+  (define enemy-medivac-cnt (ht-fl enemy-dist 'medivac 0.0))
+  (define enemy-banshee-cnt (ht-fl enemy-dist 'banshee 0.0))
+  (define enemy-mass-medivac-fleet?
+    (>= enemy-medivac-cnt 8.0)) ; physics: >= 8 enemy Medivacs forms mass drop/heal fleet requiring Viking snipe parity
+  (define enemy-mass-banshee?
+    (>= enemy-banshee-cnt 4.0)) ; physics: >= 4 enemy Banshees kites ground Marines and raids mineral lines
   (define tvt-support-air-ctrl-sup
-    (if (or (>= enemy-tank-cnt 2.0) ; physics: >= 2 enemy Siege Tanks turns escorted Medivac/Raven into high-ground Tank vision flyers
-            (>= enemy-terran-air-combat-sup 4.0)) ; physics: >= 4.0 enemy Terran air-combat supply engages air-control contest
-        (+ (if (> enemy-terran-air-combat-sup 0.1) ; physics: credit Medivac vision weight ONLY alongside real enemy combat flyers
-               (* 1.0 (ht-fl enemy-dist 'medivac 0.0)) ; physics: 0.5x vision-control weight for 2-sup Medivac in Tank air wars
-               0.0)
-           (* 2.0 (ht-fl enemy-dist 'raven 0.0))) ; physics: 2.0 supply air-control weight for Interference Matrix Raven
-        0.0))
+    (+ (cond
+         [enemy-mass-medivac-fleet?
+          (* 1.25 enemy-medivac-cnt)] ; physics: >= 8 Medivacs generates direct flying Viking snipe demand even without other flyers
+         [(and (or (>= enemy-tank-cnt 2.0) ; physics: >= 2 enemy Siege Tanks turns escorted Medivac/Raven into high-ground Tank vision flyers
+                   (>= enemy-terran-air-combat-sup 4.0)) ; physics: >= 4.0 enemy Terran air-combat supply engages air-control contest
+               (> enemy-terran-air-combat-sup 0.1)) ; physics: credit < 8 Medivacs ONLY alongside real enemy combat flyers
+          (* 1.0 enemy-medivac-cnt)] ; physics: 0.5x vision-control weight for 2-sup Medivac in Tank air wars
+         [else 0.0])
+       (if (or (>= enemy-tank-cnt 2.0)
+               (>= enemy-terran-air-combat-sup 4.0))
+           (* 2.0 (ht-fl enemy-dist 'raven 0.0)) ; physics: 2.0 supply air-control weight for Interference Matrix Raven
+           0.0)))
   (define raw-enemy-air-combat-sup
     (+ tvt-support-air-ctrl-sup
        (for/fold ([as 0.0]) ([(e cnt) (in-hash enemy-dist)])
@@ -677,6 +688,8 @@
     (cond
       [(and tank-line-air-war? (>= enemy-air-combat-sup 6.0))
        0.20] ; physics: flying Viking air-control required to hold Tank-line vision parity
+      [(or enemy-mass-medivac-fleet? enemy-mass-banshee?)
+       0.30] ; physics: fast boosting Medivacs (>= 8) and cloaked Banshees (>= 4) outmaneuver ground Marines -> >= 70% flying Viking AA share
       [heavy-cap-air-aa?
        0.50] ; physics: W57-P0-1 reserve >= 50%+ of capital-air AA parity for flying Viking surge alongside Thors
       [else
@@ -1949,14 +1962,14 @@
        ;;    saturating steeply once Medivac healing covers the standing Bio force.
        (define ally-medivac-sup-sc (* 2.0 (exact->inexact live-medivacs))) ; sc2-constant: 2.0 supply per Medivac
        (define medivac-bio-ratio-sc (/ ally-medivac-sup-sc (max 8.0 bio-sup))) ; physics: Medivac-to-Bio supply coverage ratio
-       (define medivac-excess-ratio-sc (max 0.0 (- medivac-bio-ratio-sc 0.20))) ; physics: ~1 Medivac (2 sup) per 10 Bio supply (4-6 Medivacs for 40-60 Bio)
+       (define medivac-excess-ratio-sc (max 0.0 (- medivac-bio-ratio-sc 0.22))) ; physics: ~1 Medivac (2 sup) per 9-10 Bio supply (6-10 Medivacs for 60-100 Bio)
        (define target-medivac-cnt (max 1.0 (/ bio-sup 10.0))) ; physics: 1 Medivac heals ~10 supply of Stimmed Bio
        (define medivac-synergy-dps
          (if (and (> (unit-capability-profile-bio-heal-per-sec cap-prof) 0.0)
                   (>= bio-sup 4.0)) ; physics: >= 4 bio supply utilizes Medivac healing & Stim sustain
-             (* 38.0
-                (clamp-fl (/ bio-sup 14.0) 0.30 1.85)
-                (exp (- (/ (exact->inexact live-medivacs) target-medivac-cnt))) ; physics: diminishing heal saturation
+             (* 42.0
+                (clamp-fl (/ bio-sup 14.0) 0.30 2.40) ; physics: scales Bio-healing synergy across mid/late Bio supply
+                (exp (- (* 0.55 (/ (exact->inexact live-medivacs) target-medivac-cnt)))) ; physics: gentle pre-target decay preserves Medivac floor up to 6-10 Medivacs
                 (exp (- (* 18.0 medivac-excess-ratio-sc)))) ; physics: steep saturation decay past Bio healing ratio
              0.0))
        ;; 2) Warp Prism diminishing marginal raid/warp-in coverage with loss-rate damping (W51-P1-3 #5186972)
@@ -2059,16 +2072,29 @@
              (+ (* 58.0 bio-heavy-share) ; physics: 10t Steady Targeting 170 ignore-armor dmg vs Zerg heavy Bio
                 (* 34.0 emp-mass-scale tvp-bio-psi-share)) ; physics: TvP biological/psionic Snipe + C-10 Light/Psionic burst
              0.0))
-       ;; Anti-capital-air & Corrosive Bile spell terms scale continuously with target shares
+       ;; Anti-capital-air, anti-Banshee/Medivac & Corrosive Bile spell terms scale continuously with target shares
+       (define e-banshee-cnt-sc (ht-fl enemy-dist 'banshee 0.0))
+       (define e-medivac-cnt-sc (ht-fl enemy-dist 'medivac 0.0))
        (define raven-cov-scale
-         (max 1.2 (* 3.6 (+ cap-air-val-share siege-share)))) ; physics: Raven Interference/AAM coverage scale
+         (max (cond
+                [(>= e-banshee-cnt-sc 4.0) 2.2] ; physics: >= 4 Banshees requires 1-2 airborne detector Ravens
+                [(>= e-medivac-cnt-sc 8.0) 1.6] ; physics: >= 8 Medivacs utilizes 1-2 AAM/IM Ravens
+                [else 1.2])
+              (* 3.6 (+ cap-air-val-share siege-share)))) ; physics: Raven Interference/AAM coverage scale
        (define raven-cov-mult
          (if (eq? u 'raven)
              (exp (- (/ (exact->inexact live-ravens) raven-cov-scale))) ; physics: diminishing Raven spell coverage
              1.0))
        (define cap-air-spell-term
          (cond
-           [(eq? u 'raven)         (* 28.0 cap-air-val-share)] ; physics: Interference Matrix disables BCs/Carriers/Tempests + Anti-Armor -2
+           [(eq? u 'raven)
+            (+ (* 28.0 cap-air-val-share) ; physics: Interference Matrix disables BCs/Carriers/Tempests + Anti-Armor -2
+               (if (>= e-banshee-cnt-sc 4.0)
+                   (* 34.0 (clamp-fl (/ e-banshee-cnt-sc 6.0) 0.65 1.40)) ; physics: mobile airborne detection + AAM/IM counters >= 4 cloaked Banshees
+                   0.0)
+               (if (>= e-medivac-cnt-sc 8.0)
+                   (* 24.0 (clamp-fl (/ e-medivac-cnt-sc 12.0) 0.65 1.30)) ; physics: Anti-Armor Missile -2 armor + IM cripples >= 8 Medivac fleets
+                   0.0))]
            [(eq? u 'viper)         (* 18.0 cap-air-val-share)] ; physics: Parasitic Bomb + 9t Abduct vs stacked capital air
            [(eq? u 'battlecruiser) (* 24.0 (+ (* 0.80 cap-air-val-share) (* 0.30 siege-share)))] ; physics: 240-dmg Yamato Cannon + Tactical Jump
            [(eq? u 'high-templar)  (* (+ 10.0 (* 8.0 ht-storm-ready-mult)) cap-air-val-share)] ; physics: 10t Feedback + Storm/Archon merge vs capital fleets
@@ -2180,6 +2206,13 @@
                          (not (memq canon-u '(thor ultralisk archon colossus)))) ; physics: Massive units are immune to GravitonBeam
                     (if (sc2-unit-can-attack-air? canon-u) 8.0 24.0) ; physics: 0-AA non-Massive ground lifted helplessly
                     0.0)]
+               [(cyclone)
+                (cond
+                  [(memq canon-u '(stalker void-ray tempest))
+                   34.0] ; physics: 7t-cast 15t-leash Lock-On + Armored bonus shreds kited 160-EHP Stalkers & Armored air
+                  [(memq canon-u '(immortal colossus carrier))
+                   24.0] ; physics: Lock-On + Armored bonus chunks slow Armored Protoss Robo/Skytoss hulls
+                  [else 4.0])] ; physics: non-Armored units take minimal Lock-On bonus vs rapid melee/splash engage
                [else                         0.0]))
            (define r-u (effective-engagement-range u e))
            (define r-e (effective-engagement-range e canon-u))
@@ -2830,11 +2863,30 @@
                   (+ 1.0 (* 1.10 cap-def (+ 0.55 (* 0.45 cap-load)))))]
                [(and (>= t-vik-threat-sup 4.0) ; physics: real air-combat/air-control threat below parity boosts Viking air superiority
                      (< (ht-fl enemy-dist 'battlecruiser 0.0) 4.0) ; physics: mass BCs (>= 4) keep Thor HIP parity alongside Vikings
-                     (or (>= e-tank-cnt-sc 2.0) (>= t-vik-threat-sup 6.0)))
+                     (or (>= e-tank-cnt-sc 2.0) (>= t-vik-threat-sup 6.0)
+                         (>= e-banshee-cnt-sc 4.0) (>= e-medivac-cnt-sc 8.0)))
                 (let ([air-ctrl-def (clamp-fl (/ (- 1.25 t-aa-parity-ratio) 1.25) 0.0 1.0)]
                       [tank-vis-w (clamp-fl (/ e-tank-cnt-sc 4.0) 0.0 1.0)]) ; physics: Siege Tank lines amplify flying vision priority
                   (+ 1.0 (* 1.35 air-ctrl-def (+ 0.45 (* 0.85 tank-vis-w)))))]
                [else 1.0])
+             1.0))
+       ;; W65-P1-4 (#5187624/#5188633): Anti-Banshee (>= 4) & Anti-Medivac-Fleet (>= 8) Viking + 1-2 Detector Raven surge.
+       (define terran-anti-banshee-medivac-mult
+         (if (and (eq? race 'Terran)
+                  (or (>= e-banshee-cnt-sc 4.0) ; physics: >= 4 Banshees (incl. cloaked) demands Viking air-clear + 1-2 detector Ravens
+                      (>= e-medivac-cnt-sc 8.0))) ; physics: >= 8 Medivacs (massive drop/heal fleet) demands Viking snipers + Raven
+             (let ([air-fleet-load
+                    (clamp-fl (+ (* 0.20 (max 0.0 (- e-banshee-cnt-sc 3.0)))
+                                 (* 0.10 (max 0.0 (- e-medivac-cnt-sc 7.0))))
+                              0.25 1.35)]) ; physics: continuous Banshee/Medivac fleet intensity
+               (case u
+                 [(viking viking-fighter)
+                  (+ 1.25 (* 0.55 air-fleet-load))] ; physics: 9t ranged Vikings clear Banshees & snipe Medivac fleets (modulated by parity mult)
+                 [(raven)
+                  (if (< live-ravens 2)
+                      (+ 1.40 (if (>= e-banshee-cnt-sc 4.0) 0.45 0.20)) ; physics: 1-2 detector Ravens reveal cloaked Banshees & debuff Medivac fleets
+                      (/ 1.0 (+ 1.0 (* 3.0 (exact->inexact (- live-ravens 1))))))] ; physics: saturate cleanly past 2 Ravens
+                 [else 1.0]))
              1.0))
        ;; W57-P0-1 (#5185742/#5185744/#5185276): Terran Anti-Capital-Air Thor High-Impact Payload (11t vs Massive)
        ;; + Viking Surge. Against >= 12 supply Tempests/BCs/Carriers/BroodLords, scales Thor target supply
@@ -3378,10 +3430,10 @@
                    (+ 1.25 (clamp-fl (/ cor-def-sc 12.0) 0.0 1.40)) ; physics: smooth ramp proportional to 1.5x Corruptor floor deficit
                    1.0))
              1.0))
-       ;; W57-P1-4 (#5185275): PvT Zero-Void-Ray Discipline vs Terran Cyclone/Viking/WidowMine Mech.
-       ;; Lock-On Cyclones + 9t Armored-bonus Vikings + Widow Mine AoE splash annihilate 250M/150G Armored Void Rays;
-       ;; suppress Void Rays to 0 whenever Cyclone+Viking+WidowMine >= 8 supply with < 2 Battlecruisers and favor
-       ;; Immortal + Blink Stalker + Disruptor + Archon/Colossus instead!
+       ;; W57-P1-4 (#5185275) + W65-P1-4 (#5187628): PvT Anti-Cyclone & Zero-Void-Ray Discipline vs Terran CVW Mech.
+       ;; Lock-On Cyclones (+Armored bonus, 4.72 spd, 15t leash) shred fragile Armored Stalkers (29.5s med_life!)
+       ;; and Armored Void Rays/Tempests; shift share smoothly into non-Armored Chargelots + Archons + Disruptors
+       ;; while keeping Blink Stalkers to a small anti-air/utility wing rather than a 38-Stalker meatgrinder!
        (define enemy-terran-vik-cnt-sc
          (+ (ht-fl enemy-dist 'viking-fighter 0.0)
             (ht-fl enemy-dist 'viking 0.0)
@@ -3390,29 +3442,70 @@
          (if (eq? enemy-race-sc 'Terran)
              (enemy-terran-cvw-mech-supply enemy-dist)
              0.0))
+       (define e-cyclone-cnt-sc (ht-fl enemy-dist 'cyclone 0.0))
+       (define e-cyclone-val-sc (* 250.0 e-cyclone-cnt-sc)) ; sc2-constant: 150M+100G = 250 value per Cyclone
+       (define e-cyclone-share-sc (/ e-cyclone-val-sc (max 1.0 tot-e-val)))
+       (define pvt-heavy-cyclone-sc?
+         (and (eq? race 'Protoss)
+              (eq? enemy-race-sc 'Terran)
+              (< e-bc-confirmed-sc 2.0) ; physics: >= 2 Battlecruisers retains Stalker anti-BC AA
+              (< (/ air-val (max 1.0 tot-e-val)) 0.35) ; physics: ground-dominant Cyclone Mech
+              (or (>= e-cyclone-cnt-sc 4.0) ; physics: >= 4 Cyclones form lethal Lock-On kiting pack
+                  (>= e-cyclone-share-sc 0.15)))) ; physics: >= 15% enemy value in Cyclones
        (define pvt-cvw-mech-active-sc?
          (and (eq? race 'Protoss)
               (eq? enemy-race-sc 'Terran)
               (pvt-void-ray-suppressed-by-terran-aa? enemy-dist e-bc-confirmed-sc)))
        (define pvt-cvw-mech-mult
-         (if pvt-cvw-mech-active-sc?
+         (if (or pvt-cvw-mech-active-sc? pvt-heavy-cyclone-sc?)
              (let* ([thor-sup-sc (* 6.0 (+ (ht-fl enemy-dist 'thor 0.0) (ht-fl enemy-dist 'thor-ap 0.0)))] ; sc2-constant: 6.0 supply per Thor
                     [mech-sup-sc (max enemy-terran-cvw-mech-sup-sc thor-sup-sc)]
                     [mech-load (clamp-fl (/ (- mech-sup-sc 6.0) 20.0) 0.25 1.80)] ; physics: continuous Mech AA threat intensity
+                    [cyc-load (if pvt-heavy-cyclone-sc?
+                                  (clamp-fl (max (/ (- e-cyclone-cnt-sc 3.0) 9.0)
+                                                 (/ (- e-cyclone-share-sc 0.10) 0.35))
+                                            0.30 1.80) ; physics: continuous Cyclone Lock-On density ramp
+                                  0.0)]
                     [bc-present? (>= e-bc-confirmed-sc 2.0)]
+                    [charge-or-tc-cyc?
+                     (or (memq 'charge r-upgs)
+                         (memq 'charge p-upgs)
+                         (> (count-equivalent-structures rdy 'twilight-council) 0)
+                         (>= r-bases-est 3))]
                     [cvw-stk-cap (if (and (>= eff-army-sup-sc 80.0) (not bc-present?))
                                      (exp (- (* 4.5 (max 0.0 (- cur-share-pre 0.16))))) ; physics: cap late anti-Mech Stalker share smoothly above 16%
                                      1.0)]
+                    [cyc-stk-cap (exp (- (* 5.0 (max 0.0 (- cur-share-pre 0.08)))))] ; physics: keep Blink Stalkers to small anti-air/utility wing vs heavy Cyclones
                     [cvw-tmp-cap (exp (- (* 4.0 (max 0.0 (- cur-share-pre (clamp-fl (max 0.20 (* 1.35 cap-air-val-share)) 0.20 0.32))))))]) ; physics: proportional Tempest ceiling
                (case u
-                 [(void-ray)     0.0] ; physics: W57-P1-4 + W59-P0-2D zero Void Rays vs Thor/Viking/CVW Mech even alongside BCs (#5185275/#5185284)
-                 [(tempest)      (if bc-present? (* (+ 1.0 (* 0.55 mech-load)) cvw-tmp-cap) 1.0)] ; physics: 14t Tempests route anti-BC Stargate output safely with share ceiling
-                 [(immortal)     (if bc-present? 1.0 (+ 1.0 (* 0.65 mech-load)))] ; physics: 50 Armored dmg + 100-HP Barrier crushes Cyclones & Mech ground
-                 [(stalker)      (+ 1.0 (* cvw-stk-cap (+ (* 0.55 mech-load) (if (memq 'blink r-upgs) 0.25 0.12))))] ; physics: Blink cancels Lock-On without late Stalker bloat
-                 [(disruptor)    (if bc-present? 1.0 (+ 1.0 (* 0.60 mech-load)))] ; physics: 13.5t Purification Nova deletes Cyclones + burrowed Widow Mines safely
-                 [(archon)       (+ 1.0 (* 0.45 mech-load))] ; physics: non-Armored 350-shield splash tanks Widow Mine bursts & Thor/Viking AA
+                 [(void-ray)     (if pvt-cvw-mech-active-sc? 0.0 0.35)] ; physics: W57-P1-4 + W59-P0-2D zero Void Rays vs Thor/Viking/CVW Mech
+                 [(tempest)      (cond
+                                   [bc-present? (* (+ 1.0 (* 0.55 mech-load)) cvw-tmp-cap)] ; physics: 14t Tempests route anti-BC Stargate output safely
+                                   [(and pvt-heavy-cyclone-sc? (< e-tank-cnt-sc 4.0) (<= cap-air-val 1e-6))
+                                    0.45] ; physics: Armored Tempest shredded by Lock-On Cyclones when no Tank wall or capital air exists
+                                   [else 1.0])]
+                 [(zealot)       (if pvt-heavy-cyclone-sc?
+                                     (+ 1.0 (* (if charge-or-tc-cyc? 0.90 0.55) cyc-load)) ; physics: non-Armored 10.6-spd Chargelots close & trap 4.72-spd Cyclones
+                                     1.0)]
+                 [(immortal)     (cond
+                                   [bc-present? 1.0]
+                                   [(and pvt-heavy-cyclone-sc? (>= e-cyclone-cnt-sc 8.0))
+                                    (/ 1.0 (+ 1.0 (* 0.25 (max 0.0 (- cyc-load 0.30)))))] ; physics: Armored Immortals yield bulk share to Chargelot+Archon+Disruptor vs mass Cyclones
+                                   [pvt-heavy-cyclone-sc?
+                                    (+ 1.0 (* 0.25 cyc-load))]
+                                   [else (+ 1.0 (* 0.65 mech-load))])] ; physics: 50 Armored dmg + 100-HP Barrier crushes non-Cyclone Mech ground
+                 [(stalker)      (if pvt-heavy-cyclone-sc?
+                                     (* (/ 1.0 (+ 1.0 (* 0.85 cyc-load))) cyc-stk-cap) ; physics: W65-P1-4 suppress fragile Armored Stalkers vs Cyclone Lock-On meatgrinder
+                                     (+ 1.0 (* cvw-stk-cap (+ (* 0.55 mech-load) (if (memq 'blink r-upgs) 0.25 0.12)))))] ; physics: Blink cancels Lock-On vs air-heavy/BC CVW without bloat
+                 [(disruptor)    (cond
+                                   [bc-present? 1.0]
+                                   [pvt-heavy-cyclone-sc? (+ 1.0 (* 0.85 cyc-load))] ; physics: 13.5t Purification Nova outranges 7t Lock-On & 1-shots 130-HP Cyclones
+                                   [else (+ 1.0 (* 0.60 mech-load))])]
+                 [(archon)       (if pvt-heavy-cyclone-sc?
+                                     (+ 1.0 (* 0.95 cyc-load)) ; physics: non-Armored 350-shield Archon negates Cyclone Armored Lock-On bonus & clears Mines
+                                     (+ 1.0 (* 0.45 mech-load)))]
                  [(high-templar) (if bc-present? (+ 1.0 (* 0.30 mech-load)) 1.0)] ; physics: Feedback + Storm supports Tempest+Stalker vs BC+Mech
-                 [(colossus)     (if (or bc-present? (>= enemy-terran-vik-cnt-sc 10.0)) ; physics: >= 10 Vikings or BCs air-snipe tall Colossi
+                 [(colossus)     (if (or bc-present? (>= enemy-terran-vik-cnt-sc 10.0) pvt-heavy-cyclone-sc?) ; physics: >= 10 Vikings, BCs, or mass Cyclones punish Armored Colossi
                                      1.0
                                      (+ 1.0 (* 0.35 mech-load)))] ; physics: 9t Thermal Lance clears Mines & light Mech support
                  [else           1.0]))
@@ -3518,11 +3611,22 @@
               (+ 1.0 (* sink-k army-t3-ramp-sc min-surplus-load-sc (+ 0.40 (* 0.60 ally-gas-core-share-sc)) sink-headroom-sc)))]
            [(and (eq? u 'archon)
                  (< e-tank-cnt-sc 8.0) ; physics: < 8 Siege Tanks keeps 3t Archon frontline viable
-                 (> army-t3-ramp-sc 0.0) ; physics: smooth army-size Archon ramp past 58 army supply (preserves <55 midgame Immortal focus)
-                 (or (> (count-equivalent-structures rdy 'templar-archive) 0)
+                 (or (> (count-equivalent-structures rdy 'templar-archive) 0) ; physics: ready Templar Archive drives strong midgame Archon demand across all matchups
                      (> army-t3-ramp-sc 0.35)))
-            (let ([arch-sat (exp (- (* 4.0 (max 0.0 (- cur-share-pre 0.22)))))]) ; pro-data: smooth saturation past ~22% Archon share
-              (* (+ 1.0 (* 0.90 army-t3-ramp-sc (+ 0.45 (* 0.55 gas-absorb-gate-sc))))
+            (let* ([ta-rdy-sc? (> (count-equivalent-structures rdy 'templar-archive) 0)]
+                   [live-templars-sc (+ (count-equivalent-units units 'high-templar)
+                                        (count-equivalent-units units 'dark-templar))]
+                   [merge-rdy-boost (if (and ta-rdy-sc?
+                                             (>= live-templars-sc 2)
+                                             (< (count-equivalent-units units 'archon) 2))
+                                        0.25 ; physics: >= 2 standing Templars with < 2 Archons merge at 0M/0G/0-supply
+                                        0.0)]
+                   [midgame-ta-base (if ta-rdy-sc? 0.35 0.0)] ; physics: ready Templar Archive midgame Archon frontline demand
+                   [arch-sat (exp (- (* 4.0 (max 0.0 (- cur-share-pre 0.24)))))]) ; pro-data: smooth saturation past ~24% Archon share
+              (* (+ 1.0
+                    midgame-ta-base
+                    merge-rdy-boost
+                    (* 0.95 army-t3-ramp-sc (+ 0.45 (* 0.55 gas-absorb-gate-sc))))
                  arch-sat))] ; physics: 100M/300G (75G/sup) highest gas-density non-Armored frontline shield-tank
            [(and (eq? u 'carrier)
                  (< e-tempest-cnt-sc 4.0) ; physics: < 4 anti-Massive Tempests
@@ -3617,7 +3721,7 @@
        (values u (* lanchester-eff caster-damp role-mult bio-infra-mult fort-wall-mult
                     protoss-overprod-clamp-mult terran-anti-zealot-mult
                     terran-anti-phoenix-mult terran-anti-muta-mult protoss-anti-muta-mult
-                    terran-viking-parity-mult terran-anti-cap-air-mult
+                    terran-viking-parity-mult terran-anti-banshee-medivac-mult terran-anti-cap-air-mult
                     protoss-anti-bc-mult
                     protoss-anti-tank-mult sentry-dps-floor-mult
                     anti-pf-mult zerg-anti-tank-mult zerg-baneling-ratio-sat-mult
@@ -3792,21 +3896,35 @@
                     (ht-fl enemy-dist 'liberator-ag 0.0)
                     (ht-fl enemy-dist 'banshee 0.0))) ; sc2-constant: 3.0 supply per Liberator/Banshee
           (* 6.0 (ht-fl enemy-dist 'battlecruiser 0.0)))) ; sc2-constant: 6.0 supply per Battlecruiser
+     (define enemy-medivac-cnt-cm (ht-fl enemy-dist 'medivac 0.0))
+     (define enemy-banshee-cnt-cm (ht-fl enemy-dist 'banshee 0.0))
+     (define terran-mass-banshee-med-cm?
+       (and (eq? race 'Terran)
+            (or (>= enemy-banshee-cnt-cm 4.0) ; physics: >= 4 Banshees demands Viking air-clear + 1-2 detector Ravens
+                (>= enemy-medivac-cnt-cm 8.0)))) ; physics: >= 8 Medivacs demands Viking snipers + Raven debuff
      (define enemy-tvt-air-ctrl-sup-cm
        (+ enemy-tvt-combat-air-sup-cm
-          (if (>= e-tank-cnt-cm 2.0) ; physics: >= 2 Siege Tanks turns escorted Medivac/Raven into Tank vision flyers
-              (+ (if (> enemy-tvt-combat-air-sup-cm 0.1) ; physics: credit Medivac vision weight ONLY alongside real enemy combat flyers
-                     (* 1.0 (ht-fl enemy-dist 'medivac 0.0)) ; physics: 0.5x vision-control weight for 2-sup Medivac
-                     0.0)
-                 (* 2.0 (ht-fl enemy-dist 'raven 0.0))) ; physics: 2.0 supply air-control weight for Interference Matrix Raven
+          (cond
+            [(>= enemy-medivac-cnt-cm 8.0)
+             (* 1.25 enemy-medivac-cnt-cm)] ; physics: >= 8 Medivacs forms mass drop/heal fleet requiring Viking snipers
+            [(and (>= e-tank-cnt-cm 2.0) (> enemy-tvt-combat-air-sup-cm 0.1))
+             (* 1.0 enemy-medivac-cnt-cm)] ; physics: 0.5x vision-control weight for 2-sup Medivac alongside real combat flyers
+            [else 0.0])
+          (if (>= e-tank-cnt-cm 2.0) ; physics: >= 2 Siege Tanks turns Raven into Tank vision flyer
+              (* 2.0 (ht-fl enemy-dist 'raven 0.0)) ; physics: 2.0 supply air-control weight for Interference Matrix Raven
               0.0)))
      (define terran-tvt-air-ctrl-pair
        (and (eq? race 'Terran)
-            (>= e-tank-cnt-cm 2.0) ; physics: >= 2 Siege Tanks requires Viking air-vision parity
             (< e-bc-cnt-cm 4.0) ; physics: >= 4 mass Battlecruisers keeps Thor HIP core un-starved
-            (>= enemy-tvt-air-ctrl-sup-cm 4.0) ; physics: >= 4.0 enemy Viking/Liberator/Banshee/vision air-control supply
+            (or terran-mass-banshee-med-cm?
+                (and (>= e-tank-cnt-cm 2.0) ; physics: >= 2 Siege Tanks requires Viking air-vision parity
+                     (>= enemy-tvt-air-ctrl-sup-cm 4.0))) ; physics: >= 4.0 enemy Viking/Liberator/Banshee/vision air-control supply
             (let ([vp (assq 'viking-fighter combat-pos-pairs)])
               (and vp (> (cdr vp) 0.15) vp)))) ; physics: skip parity-decayed Vikings once AA parity is met
+     (define terran-anti-banshee-med-raven-pair
+       (and terran-mass-banshee-med-cm?
+            (let ([rp (assq 'raven combat-pos-pairs)])
+              (and rp (> (cdr rp) (* 0.18 (cdar combat-pos-pairs))) rp)))) ; physics: pin 1-2 Ravens when unsaturated vs >= 4 Banshees or >= 8 Medivacs
      (define enemy-cap-air-sup-cm
        (+ (* 4.0 (ht-fl enemy-dist 'tempest 0.0)) ; sc2-constant: 4.0 supply per Tempest
           (* 6.0 (ht-fl enemy-dist 'carrier 0.0)) ; sc2-constant: 6.0 supply per Carrier
@@ -4024,11 +4142,14 @@
                       (append (take l1 (max 1 (sub1 (length l1)))) (list top-aa-any-pair))
                       l1)]
               [l2v (if (and terran-tvt-air-ctrl-pair (not (assq 'viking-fighter l2)))
-                       (append l2 (list terran-tvt-air-ctrl-pair)) ; physics: pin TvT Tank-line air-control Viking
+                       (append l2 (list terran-tvt-air-ctrl-pair)) ; physics: pin TvT air-control / anti-Banshee / anti-Medivac Viking
                        l2)]
-              [l2m (if (and marauder-pair (not (assq 'marauder l2v)))
-                       (append l2v (list marauder-pair)) ; physics: append Marauder without evicting Siege Tank / AA from top-K
+              [l2r (if (and terran-anti-banshee-med-raven-pair (not (assq 'raven l2v)))
+                       (append l2v (list terran-anti-banshee-med-raven-pair)) ; physics: pin 1-2 detector Ravens vs >= 4 Banshees or >= 8 Medivacs
                        l2v)]
+              [l2m (if (and marauder-pair (not (assq 'marauder l2r)))
+                       (append l2r (list marauder-pair)) ; physics: append Marauder without evicting Siege Tank / AA from top-K
+                       l2r)]
               [has-bio? (or (assq 'marine l2m)
                             (assq 'marauder l2m)
                             (>= (+ (ht-fl prior 'marine 0.0) (ht-fl prior 'marauder 0.0)) 0.30))]
@@ -4199,7 +4320,7 @@
                     (hash? ready-bldgs)
                     (> (count-equivalent-structures ready-bldgs 'templar-archive) 0)
                     (let ([ap (assq 'archon combat-pos-pairs)])
-                      (and ap (>= (cdr ap) (* 0.28 (cdar combat-pos-pairs))) ap)))] ; physics: pin ready-Archive Archon gas-dense frontline against Top-K eviction
+                      (and ap (>= (cdr ap) (* 0.20 (cdar combat-pos-pairs))) ap)))] ; physics: pin ready-Archive Archon gas-dense frontline against Top-K eviction
               [l24 (if (and archon-rdy-p (not (assq 'archon l23)))
                        (append l23 (list archon-rdy-p))
                        l23)])
@@ -4249,7 +4370,18 @@
                    (not (and (eq? u 'viking-fighter) terran-heavy-cap-air-pin-cm? (not terran-heavy-cap-air-vik-pin-cm?))))
               (max raw-norm (* 0.85 (min 1.0 (* 1.6 air-share))))] ; physics: anchor air-superiority counter vs mixed capital air (releases Vikings past live parity)
              [(and terran-tvt-air-ctrl-pair (eq? u 'viking-fighter) (>= raw-norm 0.25))
-              (max raw-norm (clamp-fl (+ 0.58 (* 0.012 enemy-tvt-air-ctrl-sup-cm)) 0.62 0.92))] ; physics: anchor TvT Tank-line Viking air-control share
+              (max raw-norm (clamp-fl (+ 0.58 (* 0.012 enemy-tvt-air-ctrl-sup-cm)) 0.62 0.92))] ; physics: anchor TvT air-control / anti-Banshee / anti-Medivac Viking share
+             [(and terran-anti-banshee-med-raven-pair (eq? u 'raven) (>= raw-norm 0.18))
+              (max raw-norm 0.68)] ; physics: anchor 1-2 detector Ravens vs >= 4 Banshees or >= 8 Medivacs
+             [(and (eq? race 'Protoss)
+                   (eq? u 'archon)
+                   (< e-tank-cnt-cm 8.0)
+                   (< air-share 0.60)
+                   (not protoss-anti-muta-pin-cm?)
+                   (hash? ready-bldgs)
+                   (> (count-equivalent-structures ready-bldgs 'templar-archive) 0)
+                   (>= raw-norm 0.20))
+              (max raw-norm (min 0.72 (+ 0.56 (* 0.40 raw-norm))))] ; physics: monotonic ready-Archive midgame Archon anchor (preserves late army-size ramp)
              [(and protoss-anti-bc-pin-cm?
                    (or (memq u '(tempest stalker))
                        (and (eq? u 'void-ray) (not pvt-vr-suppressed-cm?))
@@ -4415,6 +4547,13 @@
                         (if zvz-muta-heavy-bane-cm? (* 0.65 (- enemy-zvz-muta-cnt-cm 3.0)) 0.0)))] ; physics: W54-P1-5 decay ZvZ Baneling prior vs Armored Roaches/Mutas
              [(and zvz-rhl-ling-cap-cm? (eq? u-canon 'zergling))
               (/ 1.0 (+ 1.0 (* 0.45 enemy-zvz-roach-hydra-cnt-cm)))] ; physics: W62-P0-2C decay ZvZ Zergling opening prior vs >= 8 Roach/Hydra (#5189241)
+             [(and (eq? race 'Protoss)
+                   (eq? u-canon 'stalker)
+                   (< e-bc-cnt-cm 2.0)
+                   (< air-share 0.35)
+                   (or (>= (ht-fl enemy-dist 'cyclone 0.0) 4.0)
+                       (>= (/ (* 250.0 (ht-fl enemy-dist 'cyclone 0.0)) (max 1.0 v-e)) 0.15)))
+              0.35] ; physics: W65-P1-4 decay opening Stalker prior vs heavy Lock-On Cyclones (#5187628)
              [else 1.0]))
          (define wp (if (and (> v-e 0.0) (not can-engage?)) 0.0 (* wp0 pf-prior-decay)))
          (define wo (ht-fl phys-ht u-canon 0.0))
@@ -4945,12 +5084,23 @@
          [(>= have-det 1.0)
           (/ 1.0 (+ 1.0 (* 0.28 (exact->inexact lost-obs-det))))] ; physics: preserve 1st Observer under real cloak while damping excess replacements
          [else 1.0]))
+     (define terran-mass-banshee-det?
+       (and (eq? det-sym 'raven)
+            (< have-det 2.0) ; physics: 1-2 airborne detector Ravens cover main army + mineral-line intercept vs >= 4 Banshees
+            (>= (det-stealth-cnt 'banshee) 4.0)))
      (define eff-n-fronts-det
-       (if (and (eq? det-sym 'observer) (>= det-role-cap 3.0) (< have-det 3.0))
-           (max n-fronts 3.0) ; physics: W62-P1-4A 1 army + 2 outer-base Observer fronts under heavy mobile cloak (#5187477)
-           n-fronts))
+       (cond
+         [(and (eq? det-sym 'observer) (>= det-role-cap 3.0) (< have-det 3.0))
+          (max n-fronts 3.0)] ; physics: W62-P1-4A 1 army + 2 outer-base Observer fronts under heavy mobile cloak (#5187477)
+         [terran-mass-banshee-det?
+          (max n-fronts 2.5)] ; physics: W65-P1-4 1 army + 1-2 base-intercept Raven fronts vs >= 4 cloaked Banshees (#5187624)
+         [else n-fronts]))
+     (define banshee-raven-exposure
+       (if terran-mass-banshee-det?
+           (* 320.0 (clamp-fl (/ (det-stealth-cnt 'banshee) 4.0) 0.50 1.50)) ; physics: airborne mobile detection stops multi-base cloaked Banshee SCV slaughter
+           0.0))
      (define delta-phi
-       (* v-army-bases p-cloak-or-fog overseer-parity-decay obs-loss-damp (exp (- (/ have-det (max 1.0 eff-n-fronts-det))))))
+       (* (+ v-army-bases banshee-raven-exposure) p-cloak-or-fog overseer-parity-decay obs-loss-damp (exp (- (/ have-det (max 1.0 eff-n-fronts-det))))))
 
      (define-values (avail-m avail-g net-m net-g tau-h lam-m lam-g)
        (compute-funding-wait-horizon input #:ledger ledger #:we-plan we-plan))
@@ -6230,14 +6380,12 @@
                               (ht-fl comp-mix0 'marauder 0.0)
                               (ht-fl comp-mix0 'ghost 0.0))
                            (/ (exact->inexact live-bio-sup-cm) (max 16.0 ally-sup)))]
-              [min-med-sh (min 0.16 (max 0.10 (* 0.22 bio-sh)))] ; pro-data: W64-P0-1 10..16% Medivac share (~0.22x Bio supply, matching Pro 12.4% at 115+)
+              [min-med-sh (min 0.16 (max 0.11 (* 0.22 bio-sh)))] ; pro-data: W64-P0-1 + W65-P1-4 11..16% Medivac share (~0.22x Bio supply, matching Pro 12.2-12.5%)
               [cur-med-sh (ht-fl comp-mix0 'medivac 0.0)])
          (let* ([med-norm
                  (if (>= cur-med-sh min-med-sh)
                      comp-mix0
-                     (let* ([m1 (hash-set comp-mix0 'medivac min-med-sh)]
-                            [ms (for/fold ([s 0.0]) ([v (in-hash-values m1)]) (+ s v))])
-                       (for/hasheq ([(k v) (in-hash m1)]) (values k (/ v (max 1e-6 ms))))))]
+                     (enforce-comp-share-floors comp-mix0 (list (cons 'medivac min-med-sh))))]
                 [zealot-sh-main
                  (if (> enemy-tot-val 0.0)
                      (/ (* (ht-fl enemy-dist 'zealot 0.0)
@@ -7049,6 +7197,23 @@
          (tech-prereqs-ready? up-sym rdy units r-upgs) ; physics: all upgrade prerequisites must be READY
          gas-65-ok?))
 
+  ;; W65-P1-4 (#5187628): Suppress premature Stargate tech escrow in PvT before 10:00 when Terran shows
+  ;; pure ground Mech/Cyclone/Bio+Mine (0 capital air, < 10% air value, not heavy >= 6 Tank wall).
+  (define pvt-suppress-premature-stargate?
+    (and (eq? race 'Protoss)
+         (eq? enemy-race 'Terran)
+         (< frame 13440) ; pro-data: < 10:00 (13440f @ 22.4fps) pre-10m PvT ground-focus window
+         (not cap-air-now?)
+         (not (macro-engine-state-cap-air-latched? st))
+         (not flying-enemy-bldg?)
+         (not suspect-corner-float?)
+         (not pvt-late-heavy-tank-main?) ; physics: preserve W63-P0-2 >= 6 Siege Tanks early anti-Tank Tempest pivot
+         (< enemy-static-fort-pre 6) ; physics: preserve >= 6 static forts Tempest siege pivot
+         (= (enemy-bldg-cnt 'fusion-core) 0)
+         (< air-share 0.10) ; physics: < 10% enemy combat air value marks pure ground Mech/Cyclone/Bio+Mine
+         (< fp-vis-air-val 300.0) ; physics: no large visible air squadron
+         (>= enemy-tot-val 400.0))) ; physics: >= 400 confirmed enemy Terran ground force
+
   (define (try-promote-tech! target-sym tier reason)
     (define eff-tot (live-total-bldg-counts))
     (unless (tech-satisfied? target-sym rdy eff-tot units r-upgs p-upgs 1)
@@ -7082,6 +7247,9 @@
                      3.0)) ; physics: train Viking #1 on lone bare Starport before locking it in 36s TechLab vs >=3 capital ships
             (and early-tvp-3gate-chargelot-main?
                  (eq? raw-act-sym 'engineering-bay)) ; physics: W62-P0-2D suppress EngineeringBay during < 5:00 3-Gate Chargelot rush (#5189896)
+            (and pvt-suppress-premature-stargate?
+                 (eq? raw-act-sym 'stargate)
+                 (= (count-equivalent-structures eff-tot 'stargate) 0)) ; physics: W65-P1-4 suppress premature Stargate escrow in PvT vs pure ground Mech/Cyclone/Bio+Mine (< 10% air, < 10:00)
             (and (eq? raw-act-sym 'factory-techlab)
                  (<= frame 9408) ; pro-data: <= 7:00 anti-Reaper Hellion stabilization window
                  (>= (ht-fl enemy-dist 'reaper 0.0) 2.0) ; pro-data: >= 2 Reapers require Hellions before Factory TechLab
@@ -9890,8 +10058,9 @@
         (define block-pure-gnd-stargate?
           (and (eq? race 'Protoss)
                (memq u '(void-ray phoenix oracle tempest carrier))
-               pure-enemy-ground-no-sg-col-lurk?
-               (< have-gw-ct protoss-gw-backbone-floor))) ; pro-data: finish Gateway backbone before Stargate vs pure ground
+               (or pvt-suppress-premature-stargate? ; physics: W65-P1-4 keep gas in Charge/Archon/Robo splash vs pure ground PvT (< 10% air, < 10:00)
+                   (and pure-enemy-ground-no-sg-col-lurk?
+                        (< have-gw-ct protoss-gw-backbone-floor))))) ; pro-data: finish Gateway backbone before Stargate vs pure ground
         (define block-zvz-early-hydra-lurker?
           (and (eq? race 'Zerg)
                (eq? enemy-race 'Zerg)
@@ -12187,13 +12356,46 @@
          (< ally-thor-sup-main thor-target-sup-main))) ; physics: W57-P0-1 open FactoryTechLab + Armory keeps 11t HIP Thors building nonstop vs heavy capital air
   (define enemy-tank-cnt-main
     (+ (ht-fl enemy-dist 'siege-tank 0.0) (ht-fl enemy-dist 'siege-tank-sieged 0.0)))
+  (define enemy-banshee-cnt-main
+    (max (ht-fl enemy-dist 'banshee 0.0) (obs-enemy-unit-cnt-pre 'banshee)))
+  (define enemy-medivac-cnt-main
+    (max (ht-fl enemy-dist 'medivac 0.0) (obs-enemy-unit-cnt-pre 'medivac)))
+  (define terran-mass-banshee-or-medivac-main?
+    (and (eq? race 'Terran)
+         (or (>= enemy-banshee-cnt-main 4.0) ; physics: W65-P1-4 >= 4 Banshees demands Viking air-clear + 1-2 detector Ravens (#5187624)
+             (>= enemy-medivac-cnt-main 8.0)))) ; physics: W65-P1-4 >= 8 Medivacs demands Viking snipers + Raven debuff (#5188633)
+  (define pure-or-dom-air?
+    (and capital-or-heavy-air-active?
+         (or (>= air-share 0.75) ; physics: >= 75% enemy value is flying
+             (and (>= fp-vis-air-val 350.0) ; physics: >= 350.0 visible air vs <= 100.0 ground
+                  (<= fp-vis-gnd-val 100.0)))))
+  (define psi-storm-75-ready?
+    (any-upg-progress>=? '(psi-storm) 0.75)) ; pro-data: >= 75% Storm progress (~20s left) unlocks solo HT warp-in
+  (define enemy-air-superiority-now?
+    (or pure-or-dom-air?
+        (>= air-share 0.45) ; physics: >= 45% enemy air value marks enemy air superiority
+        (and cap-air-now? (< terran-aa-parity-ratio-main 0.85)) ; physics: un-covered capital air threat
+        (and (or suspect-corner-float? flying-enemy-bldg?) (< ally-flyer-aa-sup 8.0))))
+  (define need-tank-breaker-liberator?
+    (and (eq? race 'Terran)
+         (>= enemy-tank-cnt-main 6.0) ; physics: >= 6 entrenched enemy Siege Tanks needs AG siege-breaker Liberators
+         (>= (count-equivalent-units units 'medivac) 6) ; physics: Bio Medivac floor (>= 6 Medivacs) already met
+         (< (count-equivalent-units units 'liberator) 2) ; physics: anchor first 2 siege-breaker Liberators
+         (>= (ht-fl comp-mix 'liberator 0.0) 0.08) ; governor-param: active Liberator share in comp-mix
+         (tech-prereqs-ready? 'liberator rdy units r-upgs)))
+  (define medivac-critical-starport-prio?
+    (and bio-stim-need-medivac?
+         (not enemy-air-superiority-now?)
+         (not need-tank-breaker-liberator?) ; physics: once >= 6 Medivacs cover Bio, let Liberator #1-#2 break >= 6 enemy Siege Tanks
+         (< ally-medivac-sup-main (* 0.65 medivac-target-sup-main)))) ; physics: W65-P1-4 < 65% of Bio-proportional Medivac floor claims Starport ahead of excess Vikings/Liberators
   (define terran-tvt-air-ctrl-deficit?
     (and (eq? race 'Terran)
          (not terran-aa-parity-met?)
          (< confirmed-bc-cnt-main 4.0) ; physics: >= 4 mass Battlecruisers balances Thor HIP + Viking rather than pure Viking override
          (>= terran-vik-threat-sup-main 6.0) ; physics: >= 6.0 real enemy air-control supply
          (< ally-viking-sup-main (- viking-target-sup-cap-main 1.5))
-         (or (>= enemy-tank-cnt-main 2.0) ; physics: >= 2 Siege Tanks requires air-superiority Viking vision
+         (or terran-mass-banshee-or-medivac-main? ; physics: >= 4 Banshees or >= 8 Medivacs requires active Viking parity
+             (>= enemy-tank-cnt-main 2.0) ; physics: >= 2 Siege Tanks requires air-superiority Viking vision
              (>= tv-air-csup-main 10.0)))) ; physics: >= 10.0 enemy air-combat supply demands active Viking parity
   ;; W47-OPEN-4a: Continuous Protoss Sentry support-to-DPS supply ceiling
   (define ally-non-caster-combat-sup-main
@@ -12492,6 +12694,11 @@
                            (< (+ (count-equivalent-units units 'high-templar)
                                  (count-equivalent-units units 'archon))
                               2))
+                      (and (eq? u 'archon)
+                           (< enemy-tank-cnt-main 6.0)
+                           (< have-cnt 4) ; physics: merge excess live Templars into Archon #1-#4 at 0M/0G/0-supply before warping more HTs
+                           (>= (ledger-open-slot-count ledger 'high-templar)
+                               (+ 2 (if psi-storm-75-ready? (if (< have-cnt 2) 2 3) 0))))
                       (and (eq? u 'lurker) (< have-cnt 2))))))
        (define u-node-dr (lookup-sc2-tech-node u))
        (define u-slot-dr (and u-node-dr (resolve-producer-slot-for-node ledger u)))
@@ -12605,6 +12812,13 @@
                  (< have-sup zvp-corruptor-floor-sup)
                  (corruptor-escrow-legal?))
             (max raw-def (+ 5.5 (* 0.26 s-army-target)))] ; physics: W55-P0-1C prioritize 1.5x Corruptor AA floor when Spire+Larva+>=75G ready
+           [(and medivac-critical-starport-prio?
+                 (eq? u 'medivac)
+                 (or (>= (count-equivalent-units units 'siege-tank) 4)
+                     (not (tech-prereqs-ready? 'siege-tank rdy units r-upgs))
+                     (= (ledger-open-slot-count ledger 'factory-techlab) 0)
+                     (<= (ht-fl comp-mix 'siege-tank 0.0) 0.08)))
+            (max raw-def (- medivac-target-sup-main have-sup) (+ 5.6 (* 0.305 s-army-target)))] ; physics: W65-P1-4 < 65% Bio Medivac floor claims Starport slots strictly ahead of excess Vikings/Liberators (preserving core Tanks #1-#4)
            [(and terran-tvt-air-ctrl-deficit? (memq u '(viking viking-fighter)))
             (max raw-def (min (max 0.0 (- viking-target-sup-cap-main have-sup))
                               (+ 5.0 (* 0.25 s-army-target))))] ; physics: TvT Tank-line air-control Viking parity ahead of excess Medivac/Liberator
@@ -12627,6 +12841,8 @@
             (max raw-def (+ 4.5 (* 0.24 s-army-target)))] ; physics: first 2 Colossi / Storm-Archons / Lurkers anchor anti-clump splash
            [(and (eq? u 'siege-tank) (< have-cnt 4) (> w 0.08))
             (max raw-def (+ 4.4 (* 0.23 s-army-target)))] ; physics: first 4 Siege Tanks anchor splash/13t zone ahead of 2nd Medivac / Widow Mine
+           [(and need-tank-breaker-liberator? (eq? u 'liberator))
+            (max raw-def (+ 5.55 (* 0.302 s-army-target)))] ; physics: first 2 siege-breaker Liberators vs >= 6 enemy Siege Tanks once >= 6 Medivacs cover Bio
            [(and bio-stim-need-medivac? (eq? u 'medivac) (< have-sup (* 0.85 medivac-target-sup-main)))
             (if (>= (count-equivalent-units units 'siege-tank) 4)
                 (max raw-def (+ 5.5 (* 0.30 s-army-target))) ; physics: once 4 core Tanks exist, < 85% Bio Medivac floor claims Starport ahead of Liberator/Tank #5+
@@ -12751,16 +12967,17 @@
                        [else
                         '(viking-fighter thor marine cyclone raven battlecruiser)])])))
   (define interleave-medivac-ahead-of-vikings?
-    (and bio-stim-need-medivac?
-         (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
-         (not (and terran-tvt-air-ctrl-deficit?
-                   (>= (count-equivalent-units units 'medivac) 2) ; physics: minimum 2 Medivacs
-                   (>= ally-medivac-sup-main (* 0.50 medivac-target-sup-main)) ; physics: W55-P1-4 keep >= 50% Bio Medivac floor even during TvT air-control war
-                   (< (count-equivalent-units units 'viking-fighter)
-                      (max 4 (* 2 (count-equivalent-units units 'medivac)))))) ; pro-data: once Vikings >= 2x Medivacs, interleave Bio Medivacs back to 0.20x Bio floor
-         (or (< ally-medivac-sup-main (* 0.70 medivac-target-sup-main)) ; physics: severely under-healed Bio (< 70% Medivac heal parity) interleaves on open Starports
-             (>= (count-equivalent-units units 'viking-fighter)
-                 (max 2 (* 2 (count-equivalent-units units 'medivac))))))) ; pro-data: once Vikings >= max(2, 2*Medivacs), fill Bio Medivac floor
+    (or medivac-critical-starport-prio? ; physics: W65-P1-4 < 65% Bio Medivac floor claims Starport ahead of excess Vikings when opponent lacks air superiority
+        (and bio-stim-need-medivac?
+             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
+             (not (and terran-tvt-air-ctrl-deficit?
+                       (>= (count-equivalent-units units 'medivac) 2) ; physics: minimum 2 Medivacs
+                       (>= ally-medivac-sup-main (* 0.50 medivac-target-sup-main)) ; physics: W55-P1-4 keep >= 50% Bio Medivac floor even during TvT air-control war
+                       (< (count-equivalent-units units 'viking-fighter)
+                          (max 4 (* 2 (count-equivalent-units units 'medivac)))))) ; pro-data: once Vikings >= 2x Medivacs, interleave Bio Medivacs back to 0.20x Bio floor
+             (or (< ally-medivac-sup-main (* 0.70 medivac-target-sup-main)) ; physics: severely under-healed Bio (< 70% Medivac heal parity) interleaves on open Starports
+                 (>= (count-equivalent-units units 'viking-fighter)
+                     (max 2 (* 2 (count-equivalent-units units 'medivac)))))))) ; pro-data: once Vikings >= max(2, 2*Medivacs), fill Bio Medivac floor
   ;; W52-P0-1 (#5186383): Keep Medivac heal floor present in deficit-ranked when >= 10 Bio supply is under-healed
   ;; even if comp-mix temporarily pruned Medivac weight below 0.02, sorted behind core SiegeTank/TechLab anchors!
   (define deficit-ranked-with-med0
@@ -12771,7 +12988,9 @@
              (not (ormap (lambda (v) (eq? (vector-ref v 0) 'medivac)) deficit-ranked)))
         (let ([med-vec (vector 'medivac 0.12 2.0
                                (max (- medivac-target-sup-main ally-medivac-sup-main)
-                                    (+ 3.5 (* 0.19 s-army-target))))])
+                                    (if medivac-critical-starport-prio?
+                                        (+ 5.6 (* 0.305 s-army-target))
+                                        (+ 3.5 (* 0.19 s-army-target)))))])
           (sort (cons med-vec deficit-ranked)
                 (lambda (a b)
                   (cond
@@ -12989,12 +13208,6 @@
               (cons g-vec rest-no-g))) ; physics: W62-P0-2A hoist first 4 TvP EMP Ghosts strictly ahead of Vikings/Marauders (#5188648)
         candidate-vec-list0))
 
-  (define pure-or-dom-air?
-    (and capital-or-heavy-air-active?
-         (or (>= air-share 0.75) ; physics: >= 75% enemy value is flying
-             (and (>= fp-vis-air-val 350.0) ; physics: >= 350.0 visible air vs <= 100.0 ground
-                  (<= fp-vis-gnd-val 100.0)))))
-
   ;; Track TechLab slots actively demanded by a TechLab-requiring unit (`siege-tank`, `marauder`,
   ;; `banshee`, `raven`, etc.) without a 2-base/24w disable, storing `(vector min-m min-g any-aa?)`
   ;; so 0-gas filler (`marine`, `hellion`, `viking-fighter`) never hijacks an affordable TechLab slot!
@@ -13051,8 +13264,10 @@
                 candidate-vec-list)))
   (define raven-det-demands-starport-tl?
     (and (eq? race 'Terran)
-         (= (count-equivalent-units units 'raven) 0)
-         (or (>= cloak-risk 0.50) ; governor-param: >= 0.50 cloak posterior demands Raven #1 on StarportTechLab
+         (< (count-equivalent-units units 'raven)
+            (if (>= enemy-banshee-cnt-main 4.0) 2 1)) ; physics: W65-P1-4 >= 4 Banshees protects StarportTechLab for up to 2 detector Ravens
+         (or (>= cloak-risk 0.50) ; governor-param: >= 0.50 cloak posterior demands detector Raven on StarportTechLab
+             terran-mass-banshee-or-medivac-main? ; physics: >= 4 Banshees or >= 8 Medivacs protects Raven on StarportTechLab
              (owm-control-signals-requires-detection? sig)
              (and sum (opponent-world-summary-requires-detection? sum)))
          (ormap (lambda (cv)
@@ -13090,6 +13305,7 @@
     (define low-air-ground-crisis?
       (and (< air-share 0.25) ; physics: < 25% enemy air share
            (not cap-air-now?)
+           (not terran-mass-banshee-or-medivac-main?) ; physics: W65-P1-4 >= 4 Banshees or >= 8 Medivacs permits Viking parity escrow
            (not corner-float-hunt?)
            terran-tanks-bio-severely-deficit?)) ; physics: severe Tank/Bio ground deficit forbids Viking escrow lock
     (define high-bank-gas-wait?
@@ -13137,8 +13353,6 @@
           (siege-build-time-penalty-sec input we-plan u-sym rdy tot units r-upgs p-upgs)
           0.0))
     (funding-discount-weight (+ dt-f dt-sb) cur-tau))
-  (define psi-storm-75-ready?
-    (any-upg-progress>=? '(psi-storm) 0.75)) ; pro-data: >= 75% Storm progress (~20s left) unlocks solo HT warp-in
   ;; W53-P0-3 (#5185512/#5186374/#5186469): Universal High-Gas Tech Unit Escrow Legality Gate.
   ;; Generalizes W51/W52 ghost/battlecruiser/corruptor/viper guards to ALL high-gas tech units
   ;; (thor, lurker, brood-lord, tempest, high-templar): NEVER hold resource escrow unless
@@ -13637,8 +13851,15 @@
                        (- (count-equivalent-units units 'hydralisk) 4)))] ; physics: preserve 4 Hydralisks when AA < 6.0 and air >= 25%
           [(and (eq? u 'archon)
                 (eq? slot 'high-templar)
-                (or psi-storm-75-ready? (>= enemy-tank-cnt-main 6.0))) ; physics: preserve up to 4 Psi Storm HTs while merging surplus HTs into Archons
-           (let* ([ht-tgt-cnt (min 4 ; pro-data: cap reserved Storm HTs at 4 (~6-7% of 125 sup) so excess HTs always merge into Archons
+                (or psi-storm-75-ready? (>= enemy-tank-cnt-main 6.0))) ; physics: preserve Storm HTs while merging surplus HTs into Archons
+           (let* ([live-arch-cnt (count-equivalent-units units 'archon)]
+                  [max-storm-preserve
+                   (cond
+                     [(>= enemy-tank-cnt-main 6.0) 4] ; physics: >= 6 Siege Tanks favors 9t Psi Storm HTs over 3t Archons
+                     [(< live-arch-cnt 2) 2] ; physics: W65-P1-4 merge excess HTs past 2 Storm HTs immediately when < 2 Archons exist (#5187628)
+                     [(< live-arch-cnt 4) 3] ; physics: W65-P1-4 scale Storm HT reserve to 3 once 2-3 Archons anchor frontline (#5187372)
+                     [else 4])] ; pro-data: cap reserved Storm HTs at 4 so excess HTs always merge into Archons
+                  [ht-tgt-cnt (min max-storm-preserve
                                    (max (if psi-storm-75-ready? 2 0)
                                         (inexact->exact (floor (/ (* (ht-fl comp-mix 'high-templar 0.0) s-army-target) 2.0)))))] ; physics: 2.0 supply per HT
                   [live-ht-cnt (count-equivalent-units units 'high-templar)]
@@ -13683,6 +13904,7 @@
         (case u
           [(viper)                 4] ; physics: energy-caster support saturation (non-utility spellcasters)
           [(infestor)              4] ; physics: energy-caster support saturation
+          [(raven)                 2] ; physics: W65-P1-4 1-2 mobile detector/IM Ravens saturate without overbuilding
           [(high-templar)          8] ; physics: standing High Templars merge excess into Archons
           [(warp-prism)            1] ; physics: 1 active Warp Prism saturates Phasing warp-in + pickup role (W51-P1-3)
           [(corruptor)             corruptor-max-cnt]
@@ -14119,6 +14341,34 @@
            (define disc-def-score (* w-fund-u (max 0.0 def-sup)))
            (unless (try-reserve-step6-min-headroom! def-sup)
              (cond
+               [(and medivac-critical-starport-prio?
+                     (eq? u 'medivac)
+                     (or (>= (count-equivalent-units units 'siege-tank) 4)
+                         (not (eq? posture 'defend-rush))
+                         (= (ledger-open-slot-count ledger 'factory-techlab) 0))
+                     (high-gas-escrow-legal? u slot node) ; physics: W65-P1-4 < 65% Bio Medivac floor with >= 65G holds Starport ahead of 75G Viking Zeno-steal
+                     (> def-sup 0.5)
+                     (> max-by-slot 0)
+                     (>= rem-sup-for-u u-sup)
+                     (>= (resource-ledger-avail-supply ledger) u-sup)
+                     (>= (resource-ledger-avail-min ledger) u-min)
+                     (>= w-fund-u CC-FUND-RES-DISCOUNT-FLOOR)
+                     (not (slot-has-active-reservation? ledger slot))
+                     (<= (length (resource-ledger-reservations ledger)) 2))
+                (ledger-reserve!
+                 ledger
+                 (ledger-request u
+                                 'counter-comp
+                                 'T1-core
+                                 (tech-node-action-kind node)
+                                 u-min
+                                 u-gas
+                                 u-sup
+                                 slot
+                                 (tech-node-slot-duration-sec node)
+                                 1
+                                 #f
+                                 'medivac-bio-floor-priority))]
                [(and (or capital-or-heavy-air-active? terran-tvt-air-ctrl-deficit? pure-lifted-cleanup?)
                      aa-u?
                      (not (eq? u 'ghost)) ; physics: 150M/125G Ghost never hijacks T1-core AA escrow ahead of Bio/Viking/Thor
@@ -14944,7 +15194,14 @@
           (if (and (eq? bu 'archon)
                    (eq? bslot 'high-templar)
                    (or psi-storm-75-ready? (>= enemy-tank-cnt-main 6.0)))
-              (let* ([ht-keep (min 4 ; pro-data: cap preserved Storm HTs at 4 so high-bank Protoss merges surplus HTs into Archons
+              (let* ([live-arch-hb (count-equivalent-units units 'archon)]
+                     [max-storm-hb
+                      (cond
+                        [(>= enemy-tank-cnt-main 6.0) 4] ; physics: >= 6 Siege Tanks favors 9t Psi Storm HTs over 3t Archons
+                        [(< live-arch-hb 2) 2] ; physics: merge excess HTs past 2 Storm HTs when < 2 Archons exist
+                        [(< live-arch-hb 4) 3] ; physics: scale Storm HT reserve to 3 once 2-3 Archons exist
+                        [else 4])] ; pro-data: cap preserved Storm HTs at 4 so high-bank Protoss merges surplus HTs into Archons
+                     [ht-keep (min max-storm-hb
                                    (max (if psi-storm-75-ready? 2 0)
                                         (inexact->exact (floor (/ (* (ht-fl comp-mix 'high-templar 0.0) s-army-target) 2.0)))))]
                      [live-ht (count-equivalent-units units 'high-templar)])

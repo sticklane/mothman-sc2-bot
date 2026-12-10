@@ -13,6 +13,7 @@
 (require rackunit
          racket/list
          "../lib/sc2-game-constants.rkt"
+         "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/macro/macro-types.rkt"
          "../lib/macro/tech-dag.rkt"
@@ -71,14 +72,15 @@
          #:units [units (hasheq)]
          #:researched-upgrades [researched-upgrades '()]
          #:open-slots [open-slots (hasheq)]
-         #:owm [owm #f])
+         #:owm [owm #f]
+         #:perception [perception #f])
   (macro-step-input
    frame race enemy-race minerals gas supply-used supply-cap 0
    0 mineral-harvesters gas-harvesters ready-bldgs
    (or total-bldgs ready-bldgs) units #f researched-upgrades
-   '() open-slots (hasheq) (hasheq) #f #f owm #f
+   '() open-slots (hasheq) (hasheq) #f #f owm perception
    (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0)
-           'wall (cons 44.0 34.0) 'third (cons 72.0 32.0))))
+           'wall (cons 44.0 34.0) 'third (cons 72.0 32.0) 'fourth (cons 96.0 32.0))))
 
 (define (mk-we-plan #:posture [posture 'macro]
                     #:worker-target [worker-target 66]
@@ -398,6 +400,208 @@
                    (ledger-has-commit? l-zvp-cap 'spire)
                    (ledger-has-resv? l-zvp-cap 'spire))
                "w64-is12: 2-base Zerg with 3 extra tech structures (RW+BN+Lair) prunes 4th+ tech (HD/Spire) before 3rd Hatchery"))
+
+;; -----------------------------------------------------------------------------
+;; 5. Wave 65 Lane W65-P0-2: 3-Rax Mass Reaper Hard-Counter & Per-Base Midgame
+;;    Anti-Drop / Anti-Banshee Static Defense Scaling (+ Negative Controls!)
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 5a. Terran 3-Rax Mass Reaper: plan-terran-addons! targets FactoryReactor (NOT FactoryTechLab)
+  ;;     and run-infra-scaler! prunes Starport / Viking / Medivac / friendly Reaper / non-Cyclone FactoryTechLab
+  ;;     until >= 6 Marines + >= 4 Hellions (or >= 1 Cyclone) stand!
+  (define owm-3rax-is
+    (mk-owm #:frame 4100 #:enemy-race 'Terran #:confirmed-bases 1
+            #:believed-army-sup 6 #:believed-army-val 500
+            #:known-units (hasheq 'reaper 3)
+            #:known-bldgs (hasheq 'barracks 3)))
+  (define inp-t-3rax
+    (mk-input #:frame 4100 #:race 'Terran #:enemy-race 'Terran
+              #:minerals 400 #:gas 150 #:supply-used 28 #:supply-cap 47
+              #:mineral-harvesters 18 #:gas-harvesters 4
+              #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 1 'factory 1)
+              #:units (hasheq 'scv 20 'marine 3 'hellion 1)
+              #:open-slots (hasheq 'worker 18 'factory-bare 1 'barracks-naked 1)
+              #:owm owm-3rax-is))
+  (define l-t-3rax (make-resource-ledger inp-t-3rax))
+  (ledger-try-commit! l-t-3rax (ledger-request 'starport 'counter-comp 'T1-core 'build 150 100 0 'worker 0.0 1 #f 'test-sp-greed))
+  (ledger-try-commit! l-t-3rax (ledger-request 'reaper 'counter-comp 'T0-survival 'train 50 50 1 'barracks-naked 32.0 1 #f 'test-rpr-feed))
+  (ledger-reserve! l-t-3rax (ledger-request 'factory-techlab 'counter-comp 'T1-core 'addon 50 25 0 'factory-bare 18.0 1 #f 'test-ftl-greed))
+  (define addons-t-3rax
+    (run-infra-scaler! l-t-3rax inp-t-3rax #f (mk-we-plan #:posture 'defend-rush #:target-bases 1 #:ally-sup 5.0)
+                       (hasheq 'marine 0.45 'hellion 0.30 'siege-tank 0.15 'medivac 0.10)))
+  (check-equal? (hash-ref addons-t-3rax 'factory-techlab 0) 0
+                "w65-is1: Terran 3-Rax Reaper sets factory-techlab target=0 before 6 Marines + 4 Hellions")
+  (check-equal? (hash-ref addons-t-3rax 'factory-reactor 0) 1
+                "w65-is2: Terran 3-Rax Reaper accelerates factory-reactor target=1 for double Hellion lockdown")
+  (check-false (or (ledger-has-commit? l-t-3rax 'starport)
+                   (ledger-has-resv? l-t-3rax 'starport)
+                   (ledger-has-commit? l-t-3rax 'reaper)
+                   (ledger-has-commit? l-t-3rax 'factory-techlab)
+                   (ledger-has-resv? l-t-3rax 'factory-techlab))
+               "w65-is3: run-infra-scaler! prunes Starport, friendly Reaper, and non-Cyclone FactoryTechLab under 3-Rax Reaper")
+  (check-true (and (ledger-has-commit? l-t-3rax 'bunker)
+                   (ledger-has-commit? l-t-3rax 'barracks)
+                   (ledger-has-commit? l-t-3rax 'factory-reactor))
+              "w65-is4: Terran 3-Rax Reaper commits Main Bunker, 2nd Barracks, and Factory Reactor")
+
+  ;; Positive control: once >= 1 Cyclone stands, Starport and FactoryTechLab are preserved!
+  (define inp-t-cyc
+    (struct-copy macro-step-input inp-t-3rax
+                 [unit-counts (hasheq 'scv 20 'marine 3 'hellion 1 'cyclone 1)]
+                 [ready-bldg-counts (hasheq 'orbital-command 1 'supply-depot 4 'refinery 2 'barracks 2 'factory 1 'bunker 1)]
+                 [total-bldg-counts (hasheq 'orbital-command 1 'supply-depot 4 'refinery 2 'barracks 2 'factory 1 'bunker 1)]))
+  (define l-t-cyc (make-resource-ledger inp-t-cyc))
+  (ledger-try-commit! l-t-cyc (ledger-request 'starport 'counter-comp 'T1-core 'build 150 100 0 'worker 0.0 1 #f 'test-sp-ok))
+  (run-infra-scaler! l-t-cyc inp-t-cyc #f (mk-we-plan #:posture 'defend-rush #:target-bases 2 #:ally-sup 8.0)
+                     (hasheq 'marine 0.45 'cyclone 0.30 'medivac 0.25))
+  (check-true (ledger-has-commit? l-t-cyc 'starport)
+              "w65-is5: Positive control - Terran with >= 1 standing Cyclone preserves Starport")
+
+  ;; 5b. Protoss >= 3 early Reapers (< 5:00): schedules Main Shield Battery and prunes greedy Stargate/Nexus
+  (define inp-p-3rax
+    (mk-input #:frame 4200 #:race 'Protoss #:enemy-race 'Terran
+              #:minerals 450 #:gas 180 #:supply-used 28 #:supply-cap 39
+              #:mineral-harvesters 18 #:gas-harvesters 4
+              #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1)
+              #:units (hasheq 'probe 22 'stalker 2)
+              #:open-slots (hasheq 'worker 18 'gateway 1)
+              #:owm owm-3rax-is))
+  (define l-p-3rax (make-resource-ledger inp-p-3rax))
+  (ledger-try-commit! l-p-3rax (ledger-request 'stargate 'counter-comp 'T1-core 'build 150 150 0 'worker 0.0 1 #f 'test-sg-greed))
+  (ledger-try-commit! l-p-3rax (ledger-request 'nexus 'worker-expand 'T1-core 'expand 400 0 0 'worker 0.0 1 #f 'test-nx-greed))
+  (run-infra-scaler! l-p-3rax inp-p-3rax #f (mk-we-plan #:posture 'defend-rush #:target-bases 1 #:ally-sup 4.0)
+                     (hasheq 'stalker 0.70 'adept 0.30))
+  (check-true (ledger-has-commit? l-p-3rax 'shield-battery)
+              "w65-is6: Protoss schedules Main mineral-line Shield Battery under >= 3 early Reapers")
+  (check-false (or (ledger-has-commit? l-p-3rax 'stargate)
+                   (ledger-has-commit? l-p-3rax 'nexus))
+               "w65-is7: Protoss prunes greedy Stargate and Nexus expand until >= 6 Stalkers/Adepts stand")
+
+  ;; 5c. Midgame 3rd/4th Base Per-Base Anti-Drop & Anti-Banshee Static Defense Scaling (T / Z / P)
+  ;;     + Strict Negative Control (0 premature Turrets/Spores when opponent has 0 drop/air/cloak threat!)
+  (define (mk-u id sym x y) (hasheq 'id id 'type sym 'x x 'y y 'z 12.0 'hp 500.0 'max-hp 500.0 'build-progress 1.0))
+  (define fp-t-4b
+    (build-frame-perception
+     13000 (list (mk-u 65201 'scv 32.0 32.0))
+     (list (mk-u 65210 'orbital-command 32.0 32.0) (mk-u 65211 'orbital-command 52.0 32.0)
+           (mk-u 65212 'orbital-command 72.0 32.0) (mk-u 65213 'planetary-fortress 96.0 32.0)
+           (mk-u 65214 'missile-turret 33.0 34.0) (mk-u 65215 'missile-turret 53.0 34.0)
+           (mk-u 65216 'engineering-bay 30.0 36.0))
+     '() '() #:race 'Terran #:minerals 650 #:vespene 180 #:supply-used 130 #:supply-cap 170))
+  (define owm-t-harass
+    (mk-owm #:frame 13000 #:enemy-race 'Terran #:confirmed-bases 4
+            #:believed-army-sup 60 #:believed-army-val 4200
+            #:known-units (hasheq 'marine 20 'siege-tank 4 'medivac 4 'banshee 2 'widow-mine 4)
+            #:known-bldgs (hasheq 'orbital-command 4 'starport 2 'starport-techlab 1)))
+  (define inp-t-4b-harass
+    (mk-input #:frame 13000 #:race 'Terran #:enemy-race 'Terran
+              #:minerals 650 #:gas 180 #:supply-used 130 #:supply-cap 170
+              #:mineral-harvesters 54 #:gas-harvesters 12
+              #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 6
+                                    'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+                                    'factory 3 'factory-techlab 3 'starport 2 'starport-reactor 2
+                                    'engineering-bay 2 'armory 2 'missile-turret 2)
+              #:units (hasheq 'scv 66 'marine 24 'marauder 8 'siege-tank 6 'medivac 6)
+              #:open-slots (hasheq 'worker 54 'barracks 0 'factory-techlab 0 'starport 0)
+              #:owm owm-t-harass #:perception fp-t-4b))
+  (define l-t-4b (make-resource-ledger inp-t-4b-harass))
+  (run-infra-scaler! l-t-4b inp-t-4b-harass #f (mk-we-plan #:posture 'macro #:target-bases 4 #:ally-sup 64.0)
+                     (hasheq 'marine 0.40 'marauder 0.20 'siege-tank 0.25 'medivac 0.15))
+  (define t-turret-reqs
+    (filter (lambda (r) (eq? (ledger-request-id r) 'missile-turret)) (ledger-committed-requests l-t-4b)))
+  (check-true (and (>= (length t-turret-reqs) 1)
+                   (ormap (lambda (r)
+                            (define h (ledger-request-hint-xy r))
+                            (and (pair? h) (>= (car h) 70.0))) ; 3rd (72,32) or 4th (96,32) base!
+                          t-turret-reqs))
+              "w65-is8: 4-base Terran with 2 Main/Nat Turrets scales Missile Turrets to uncovered 3rd/4th bases vs Medivac/Banshee/Mine harass")
+
+  ;; Negative control: 4-base Terran vs pure ground Bio-Tank (0 Medivacs, 0 Banshees, 0 Mines, 0 Cloak) builds 0 Turrets!
+  (define owm-t-clean
+    (mk-owm #:frame 13000 #:enemy-race 'Terran #:confirmed-bases 4
+            #:believed-army-sup 60 #:believed-army-val 4200
+            #:known-units (hasheq 'marine 24 'marauder 10 'siege-tank 6)
+            #:known-bldgs (hasheq 'orbital-command 4 'barracks 6 'factory 2)))
+  (define l-t-clean (make-resource-ledger (struct-copy macro-step-input inp-t-4b-harass [owm owm-t-clean])))
+  (run-infra-scaler! l-t-clean (struct-copy macro-step-input inp-t-4b-harass [owm owm-t-clean]) #f
+                     (mk-we-plan #:posture 'macro #:target-bases 4 #:ally-sup 64.0)
+                     (hasheq 'marine 0.40 'marauder 0.20 'siege-tank 0.25 'medivac 0.15))
+  (check-false (ledger-has-commit? l-t-clean 'missile-turret)
+               "w65-is9: Negative control - 4-base Terran builds 0 premature Turrets when opponent has 0 drop/air/cloak threat")
+
+  ;; Zerg 4-base (post-6:00) vs 4 Widow Mines + 2 Banshees scales Spores to uncovered 3rd/4th bases (<= 1/base),
+  ;; and builds 0 Spores on pure ground negative control!
+  (define fp-z-4b
+    (build-frame-perception
+     12000 (list (mk-u 65301 'drone 32.0 32.0))
+     (list (mk-u 65310 'lair 32.0 32.0) (mk-u 65311 'hatchery 52.0 32.0)
+           (mk-u 65312 'hatchery 72.0 32.0) (mk-u 65313 'hatchery 96.0 32.0)
+           (mk-u 65314 'spore-crawler 33.0 34.0) (mk-u 65315 'spore-crawler 53.0 34.0)
+           (mk-u 65316 'spawning-pool 30.0 36.0))
+     '() '() #:race 'Zerg #:minerals 520 #:vespene 180 #:supply-used 130 #:supply-cap 170))
+  (define inp-z-4b-harass
+    (mk-input #:frame 12000 #:race 'Zerg #:enemy-race 'Terran
+              #:minerals 520 #:gas 180 #:supply-used 130 #:supply-cap 170
+              #:mineral-harvesters 54 #:gas-harvesters 12
+              #:ready-bldgs (hasheq 'lair 1 'hatchery 3 'spawning-pool 1 'roach-warren 1
+                                    'hydralisk-den 1 'evolution-chamber 2 'extractor 6 'spore-crawler 2)
+              #:units (hasheq 'drone 66 'queen 5 'roach 12 'ravager 4 'hydralisk 10)
+              #:open-slots (hasheq 'worker 54 'larva 2)
+              #:owm owm-t-harass #:perception fp-z-4b))
+  (define l-z-4b (make-resource-ledger inp-z-4b-harass))
+  (run-infra-scaler! l-z-4b inp-z-4b-harass #f (mk-we-plan #:posture 'macro #:target-bases 4 #:ally-sup 60.0)
+                     (hasheq 'roach 0.40 'ravager 0.25 'hydralisk 0.35))
+  (define z-spore-reqs
+    (filter (lambda (r) (eq? (ledger-request-id r) 'spore-crawler)) (ledger-committed-requests l-z-4b)))
+  (check-true (and (>= (length z-spore-reqs) 1)
+                   (<= (+ 2 (length z-spore-reqs)) 4) ; W61 post-6m <= 1 Spore per active base
+                   (ormap (lambda (r)
+                            (define h (ledger-request-hint-xy r))
+                            (and (pair? h) (>= (car h) 70.0)))
+                          z-spore-reqs))
+              "w65-is10: 4-base Zerg scales Spore Crawlers to uncovered 3rd/4th bases (<= 1/base) vs Mine/Banshee harass")
+  (define l-z-clean (make-resource-ledger (struct-copy macro-step-input inp-z-4b-harass [owm owm-t-clean])))
+  (run-infra-scaler! l-z-clean (struct-copy macro-step-input inp-z-4b-harass [owm owm-t-clean]) #f
+                     (mk-we-plan #:posture 'macro #:target-bases 4 #:ally-sup 60.0)
+                     (hasheq 'roach 0.40 'ravager 0.25 'hydralisk 0.35))
+  (check-false (ledger-has-commit? l-z-clean 'spore-crawler)
+               "w65-is11: Negative control - 4-base Zerg builds 0 premature Spores when opponent has 0 drop/air/cloak threat")
+
+  ;; Protoss 3-base vs 4 Widow Mines + 4 Medivacs scales Photon Cannon + Shield Battery to uncovered 3rd base,
+  ;; and builds 0 Cannons on pure ground negative control!
+  (define fp-p-3b
+    (build-frame-perception
+     12000 (list (mk-u 65401 'probe 32.0 32.0))
+     (list (mk-u 65410 'nexus 32.0 32.0) (mk-u 65411 'nexus 52.0 32.0) (mk-u 65412 'nexus 72.0 32.0)
+           (mk-u 65413 'pylon 33.0 33.0) (mk-u 65414 'pylon 53.0 33.0) (mk-u 65415 'pylon 73.0 33.0)
+           (mk-u 65416 'photon-cannon 33.0 34.0) (mk-u 65417 'photon-cannon 53.0 34.0)
+           (mk-u 65418 'shield-battery 34.0 34.0) (mk-u 65419 'shield-battery 54.0 34.0)
+           (mk-u 65420 'forge 30.0 35.0) (mk-u 65421 'cybernetics-core 31.0 36.0))
+     '() '() #:race 'Protoss #:minerals 620 #:vespene 180 #:supply-used 118 #:supply-cap 160))
+  (define inp-p-3b-harass
+    (mk-input #:frame 12000 #:race 'Protoss #:enemy-race 'Terran
+              #:minerals 620 #:gas 180 #:supply-used 118 #:supply-cap 160
+              #:mineral-harvesters 44 #:gas-harvesters 12
+              #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'gateway 8 'warp-gate 8
+                                    'cybernetics-core 1 'forge 2 'twilight-council 1
+                                    'robotics-facility 2 'robotics-bay 1 'assimilator 6
+                                    'photon-cannon 2 'shield-battery 2)
+              #:units (hasheq 'probe 56 'zealot 10 'stalker 8 'immortal 4 'colossus 2)
+              #:open-slots (hasheq 'worker 44 'warp-gate 0 'robotics-facility 0 'stargate 0)
+              #:owm owm-t-harass #:perception fp-p-3b))
+  (define l-p-3b (make-resource-ledger inp-p-3b-harass))
+  (run-infra-scaler! l-p-3b inp-p-3b-harass #f (mk-we-plan #:posture 'macro #:target-bases 3 #:ally-sup 58.0)
+                     (hasheq 'zealot 0.30 'stalker 0.25 'immortal 0.25 'colossus 0.20))
+  (check-true (and (ledger-has-commit? l-p-3b 'photon-cannon)
+                   (ledger-has-commit? l-p-3b 'shield-battery))
+              "w65-is12: 3-base Protoss scales Photon Cannon + Shield Battery to uncovered 3rd base vs Mine/Medivac/Banshee harass")
+  (define l-p-clean (make-resource-ledger (struct-copy macro-step-input inp-p-3b-harass [owm owm-t-clean])))
+  (run-infra-scaler! l-p-clean (struct-copy macro-step-input inp-p-3b-harass [owm owm-t-clean]) #f
+                     (mk-we-plan #:posture 'macro #:target-bases 3 #:ally-sup 58.0)
+                     (hasheq 'zealot 0.30 'stalker 0.25 'immortal 0.25 'colossus 0.20))
+  (check-false (or (ledger-has-commit? l-p-clean 'photon-cannon)
+                   (ledger-has-commit? l-p-clean 'shield-battery))
+               "w65-is13: Negative control - 3-base Protoss builds 0 premature Cannons/Batteries when opponent has 0 drop/air/cloak threat"))
 
 (printf "infra-scaler-test: ~a/~a passed (~a failed)\n"
         *is-test-passed*

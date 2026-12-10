@@ -3715,7 +3715,127 @@
     (reset-squad-registry! reg-tel)
     (check-equal? (squad-registry-dispatch-counts reg-tel)
                   (hasheq 'cg2-runby-dispatches 0 'cg9-recon-dispatches 0)
-                  "W62-P1-4C: reset-squad-registry! clears CG 2 & CG 9 dispatch counters")))
+                  "W62-P1-4C: reset-squad-registry! clears CG 2 & CG 9 dispatch counters"))
+
+  (test-case "W65-P0-1: Unloaded Medivac de-inflation, un-backed WidowMine stealth bypass, universal stalemate closeout & off-base drip-feed hold"
+    ;; (1) 120-sup Scan/Raven-backed Terran army vs 20 unloaded enemy Medivacs + 2 un-backed burrowed Widow Mines:
+    ;;     Unloaded Medivacs do NOT inflate armed enemy value, and un-backed mines do NOT stealth-freeze the army!
+    (define reg-m65 (make-squad-registry))
+    (define t-oc65 (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                         (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define t-army-120
+      (append (mk-many 'marauder 24 95.0 95.0 2.0)       ; 48 sup
+              (mk-many 'marine 36 96.0 95.0 2.0)         ; 36 sup
+              (mk-many 'siege-tank 8 94.0 94.0 1.8)      ; 24 sup
+              (mk-many 'viking-fighter 6 95.0 96.0 1.5 #:flying? #t) ; 12 sup
+              (list (mk-unit 'raven 94.0 95.0 #:flying? #t)))) ; 2 sup + detector backing -> 122 sup total
+    (for ([u (in-list t-army-120)])
+      (hash-set! (squad-registry-tag-owner reg-m65) (hash-ref u 'id) 'main-army))
+    (define e-empty-meds-20
+      (for/list ([i (in-range 20)])
+        (hash-set (mk-unit 'medivac (+ 142.0 (* 0.5 i)) 142.0 #:flying? #t) 'cargo-space-taken 0)))
+    (define e-unbacked-mines-2
+      (list (hash-set (mk-unit 'widow-mine-burrowed 138.0 140.0) 'burrowed? #t)
+            (hash-set (mk-unit 'widow-mine-burrowed 139.0 141.0) 'burrowed? #t)))
+    (define e-cc-last (list (mk-bldg 'orbital-command 152.0 152.0 #:hp 1500.0 #:sh 0.0)))
+    (define int-m65 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                                        #:primary-objective-xy '(152.0 . 152.0)
+                                                        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define owm-m65 (mk-owm-summary 36000 'Terran 4.0 300.0 (hasheq 'orbital-command 1) 1))
+    (define-values (svs-m65 _nd65 _hb65)
+      (step-squad-registry! reg-m65
+                            (build-frame-perception 36000 t-army-120 t-oc65
+                                                    (append e-empty-meds-20 e-unbacked-mines-2) e-cc-last
+                                                    #:supply-used 180 #:supply-cap 200 #:race 'Terran)
+                            owm-m65 int-m65))
+    (define mv-m65 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-m65))
+    (check-not-false mv-m65 "W65-P0-1: 120-sup main-army present")
+    (check-equal? (squad-view-state mv-m65) 'commit
+                  "W65-P0-1: 20 unloaded enemy Medivacs + 2 un-backed burrowed Widow Mines never freeze a Scan/Raven-backed 120-sup army")
+
+    ;; Negative control: 0-detector Protoss army facing enemy Dark Templar (true stealth!) does NOT bypass stealth gating
+    (define reg-dt65 (make-squad-registry))
+    (define p-nodet-th (list (mk-bldg 'nexus 32.0 32.0)))
+    (define p-nodet-army (mk-many 'stalker 14 95.0 95.0 1.8)) ; 28 sup, 0 detectors
+    (for ([u (in-list p-nodet-army)])
+      (hash-set! (squad-registry-tag-owner reg-dt65) (hash-ref u 'id) 'main-army))
+    (define e-dts-6
+      (for/list ([i (in-range 6)])
+        (hash-set* (mk-unit 'dark-templar (+ 102.0 (* 0.5 i)) 102.0) 'cloak 1 'cloaked? #t)))
+    (define e-dt-nex (list (mk-bldg 'nexus 150.0 150.0)))
+    (define int-dt65 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                                         #:allow-orbital-scan? #f
+                                                         #:primary-objective-xy '(150.0 . 150.0)
+                                                         #:defend-bases-xy '((32.0 . 32.0))))
+    (define-values (svs-dt65 _nddt65 _hbdt65)
+      (step-squad-registry! reg-dt65
+                            (build-frame-perception 12000 p-nodet-army p-nodet-th e-dts-6 e-dt-nex
+                                                    #:supply-used 70 #:supply-cap 100 #:race 'Protoss)
+                            #f int-dt65))
+    (define mv-dt65 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-dt65))
+    (check-true (and mv-dt65
+                     (sim-verdict? (squad-view-verdict mv-dt65))
+                     (sim-verdict-blocked-by-stealth? (squad-view-verdict mv-dt65)))
+                "W65-P0-1 negative control: 0-detector army facing cloaked Dark Templars reports blocked-by-stealth?")
+    (check-not-equal? (squad-view-state mv-dt65) 'commit
+                      "W65-P0-1 negative control: 0-detector army facing cloaked Dark Templars stays stealth-gated")
+
+    ;; (2) Universal all-race stalemate closeout breaker (>=25:00, >=60 sup, >=1.80x parity, >=0.85 win-prob, >=120s in 'stage)
+    (define reg-uc65 (make-squad-registry))
+    (define p-ths65 (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
+    (define p-army-80
+      (append (mk-many 'stalker 24 92.0 92.0 2.0)       ; 48 sup
+              (mk-many 'immortal 6 91.0 92.0 1.6)       ; 24 sup
+              (mk-many 'colossus 2 90.0 92.0 1.2)       ; 12 sup -> 84 sup total
+              (list (mk-unit 'observer 92.0 92.0 #:flying? #t))))
+    (for ([u (in-list p-army-80)])
+      (hash-set! (squad-registry-tag-owner reg-uc65) (hash-ref u 'id) 'main-army))
+    (set-squad-record-state! (hash-ref (squad-registry-squads reg-uc65) 'main-army) 'stage)
+    (define e-bldg-surv (list (mk-bldg 'hatchery 150.0 150.0 #:hp 1500.0 #:sh 0.0)))
+    (define e-small-10 (mk-many 'roach 5 144.0 144.0 1.5)) ; 10 sup vs 84 sup (>= 8x parity!)
+    (define owm-uc65 (mk-owm-summary 36800 'Zerg 12.0 700.0 (hasheq 'hatchery 1) 1))
+    (define int-uc65 (make-default-macro-tactical-intent #:posture 'defend-macro #:harass-enabled? #f
+                                                         #:primary-objective-xy '(150.0 . 150.0)
+                                                         #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    ;; Seed main-stage-stall-since 2700f (> 2688f = 120s) earlier so stalemate breaker fires immediately at f=36800!
+    (hash-set! (squad-registry-visited-sweep-pads reg-uc65) 'main-stage-stall-since 34000)
+    (define-values (svs-uc65 _nduc65 _hbuc65)
+      (step-squad-registry! reg-uc65
+                            (build-frame-perception 36800 p-army-80 p-ths65 e-small-10 e-bldg-surv
+                                                    #:supply-used 150 #:supply-cap 200 #:race 'Protoss)
+                            owm-uc65 int-uc65))
+    (define mv-uc65 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-uc65))
+    (define tmeta-uc65 (hash-ref (squad-registry-tether-map reg-uc65) 0 (hasheq)))
+    (check-true (hash-ref tmeta-uc65 'universal-stalemate-closeout? #f)
+                "W65-P0-1: Universal stalemate closeout breaker latches after >=120s stage stall past 25:00 with >=60 sup & >=1.80x parity")
+    (check-equal? (squad-view-state mv-uc65) 'commit
+                  "W65-P0-1: Universal stalemate closeout breaker transitions stalled non-Terran main-army into 'commit")
+
+    ;; (3) Off-base drip-feed cohesion guard: fragmented off-base Zerg front vs enemy Tanks/Mines (>=4 sup within 28t) holds 'stage!
+    (define reg-df65 (make-squad-registry))
+    (define z-ths65 (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    ;; 10 Roaches (20 sup) at front @(105, 105), 8 Roaches (16 sup) trailing 16t behind @(89, 89) -> local frac = 20/36 = 0.556 < 0.75!
+    (define z-front-20 (mk-many 'roach 10 105.0 105.0 1.4))
+    (define z-trail-16 (mk-many 'roach 8 89.0 89.0 1.4))
+    (for ([u (in-list (append z-front-20 z-trail-16))])
+      (hash-set! (squad-registry-tag-owner reg-df65) (hash-ref u 'id) 'main-army))
+    (set-squad-record-state! (hash-ref (squad-registry-squads reg-df65) 'main-army) 'commit)
+    (define e-siege-6
+      (list (mk-unit 'siege-tank-sieged 122.0 122.0) ; 3 sup, 24.0t <= 28.0t from front @(105,105)
+            (mk-unit 'cyclone 121.0 122.0)))         ; 2 sup -> 5.0 sup >= 4.0 siege/mine threat floor!
+    (define owm-df65 (mk-owm-summary 12000 'Terran 12.0 900.0 (hasheq 'command-center 2) 2))
+    (define int-df65 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                                         #:primary-objective-xy '(150.0 . 150.0)
+                                                         #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+    (define-values (svs-df65 _nddf65 _hbdf65)
+      (step-squad-registry! reg-df65
+                            (build-frame-perception 12000 (append z-front-20 z-trail-16) z-ths65 e-siege-6 '()
+                                                    #:supply-used 90 #:supply-cap 130 #:race 'Zerg)
+                            owm-df65 int-df65))
+    (define mv-df65 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-df65))
+    (check-equal? (squad-view-state mv-df65) 'stage
+                  "W65-P0-1: Fragmented off-base army (<0.75 local frac, 16t trail) vs Tank/Cyclone within 28t holds 'stage to muster")))
 )
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

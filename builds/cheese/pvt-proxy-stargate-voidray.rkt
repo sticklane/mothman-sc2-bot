@@ -15,12 +15,14 @@
    [@started:cybernetics-core pylon #:placement proxy #:parallel #t]
    [@started:cybernetics-core assimilator #:total 2]
    [@cyber stargate      #:placement proxy]
-   [@cyber stalker 2]
+   [@cyber stalker 1]
+   [@started:stargate shield-battery #:placement proxy #:parallel #t]
+   [@stargate void-ray 1 #:chrono #t]
    [@cyber warp-gate-research]
-   [22  shield-battery   #:placement proxy]
-   [@stargate void-ray 2 #:chrono #t]
+   [@cyber stalker 2]
    [26  shield-battery   #:placement proxy]
    [28  pylon]
+   [@stargate void-ray 2 #:chrono #t]
    [30  gateway])
 
   #:energy

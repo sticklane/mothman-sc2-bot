@@ -815,16 +815,40 @@
                                 MACRO-BO-EXPAND-RESERVE-HORIZON
                                 MACRO-EXPAND-RESERVE-HORIZON)])
           (<= (/ missing-m eff-m-rate) exp-horizon))))
-  (define req-sup (ledger-request-supply-cost req))
-  (define supply-ok-for-resv?
-    (or (<= req-sup 0)
-        (not (hash-ref *ledger-at-max-supply-cap-table* ledger #f))
-        (>= (resource-ledger-avail-supply ledger) req-sup)))
+  (define max-k (max 1 (ledger-request-count req)))
+  (define resv-splittable?
+    (and (> max-k 1)
+         (memq (ledger-request-action-kind req) '(train morph-unit))))
+  (define unit-m (quotient (ledger-request-min-cost req) max-k))
+  (define unit-g (quotient (ledger-request-gas-cost req) max-k))
+  (define unit-s (quotient (ledger-request-supply-cost req) max-k))
+  (define already-locked-on-slot
+    (if resv-splittable?
+        (for/sum ([r (in-list (resource-ledger-reservations ledger))]
+                  #:when (and (ledger-reservation-locks-slot? r)
+                              (eq? (ledger-request-producer-slot (ledger-reservation-req r)) slot)))
+          (* (ledger-request-count (ledger-reservation-req r))
+             (slot-units-per-item (ledger-reservation-req r))))
+        0))
+  ;; Cap multi-unit training/morph escrow to live producer slots (`min(count, max(1, live-slots))`)
+  ;; so a 1-Stargate `void-ray 2` step escrows 250M/150G instead of locking 500M/300G (#5188737).
+  (define cap-k
+    (if resv-splittable?
+        (let* ([upi (slot-units-per-item req)]
+               [free-open (max 0 (- open-cnt already-locked-on-slot))]
+               [live-item-slots (quotient free-open upi)])
+          (min max-k (max 1 live-item-slots)))
+        max-k))
+  (define at-max-sup-cap? (hash-ref *ledger-at-max-supply-cap-table* ledger #f))
+  (define (supply-ok-for-k? k)
+    (define k-sup (if (= k max-k) (ledger-request-supply-cost req) (* k unit-s)))
+    (or (<= k-sup 0)
+        (not at-max-sup-cap?)
+        (>= (resource-ledger-avail-supply ledger) k-sup)))
   (cond
     [(or (<= h-max 0.0)
          (not slot-reachable?)
          (not expand-window-ok?)
-         (not supply-ok-for-resv?)
          (refusal-active? (resource-ledger-physical-refusals ledger)
                           id
                           (resource-ledger-frame ledger)))
@@ -835,18 +859,42 @@
      (define prev-cm (if prev-last (ledger-reservation-cum-min-needed prev-last) 0.0))
      (define prev-cg (if prev-last (ledger-reservation-cum-gas-needed prev-last) 0.0))
      (define prev-eta (if prev-last (ledger-reservation-eta-fund-sec prev-last) 0.0))
-     (define cm (+ prev-cm (exact->inexact (ledger-request-min-cost req))))
-     (define cg (+ prev-cg (exact->inexact (ledger-request-gas-cost req))))
-     (define wm (resource-wait-sec cm (resource-ledger-avail-min ledger) (resource-ledger-m-rate-sec ledger)))
-     (define wg (resource-wait-sec cg (resource-ledger-avail-gas ledger) (resource-ledger-g-rate-sec ledger)))
-     (define eta (max prev-eta wm wg s-wait))
-     (cond
-       [(<= eta h-max)
-        (define locks? (not (eq? slot 'worker)))
-        (define res (ledger-reservation req cm cg eta locks?))
-        (set-resource-ledger-reservations! ledger (append prev-rs (list res)))
-        res]
-       [else #f])]))
+     (define min-k (if resv-splittable? 1 cap-k))
+     (let loop ([k cap-k])
+       (cond
+         [(< k min-k) #f]
+         [(not (supply-ok-for-k? k)) (loop (sub1 k))]
+         [else
+          (define req-m (if (= k max-k) (ledger-request-min-cost req) (* k unit-m)))
+          (define req-g (if (= k max-k) (ledger-request-gas-cost req) (* k unit-g)))
+          (define req-s (if (= k max-k) (ledger-request-supply-cost req) (* k unit-s)))
+          (define cm (+ prev-cm (exact->inexact req-m)))
+          (define cg (+ prev-cg (exact->inexact req-g)))
+          (define wm (resource-wait-sec cm (resource-ledger-avail-min ledger) (resource-ledger-m-rate-sec ledger)))
+          (define wg (resource-wait-sec cg (resource-ledger-avail-gas ledger) (resource-ledger-g-rate-sec ledger)))
+          (define eta (max prev-eta wm wg s-wait))
+          (cond
+            [(<= eta h-max)
+             (define eff-req
+               (if (= k max-k)
+                   req
+                   (ledger-request id
+                                   (ledger-request-controller req)
+                                   tier
+                                   (ledger-request-action-kind req)
+                                   req-m
+                                   req-g
+                                   req-s
+                                   slot
+                                   (ledger-request-slot-duration-sec req)
+                                   k
+                                   (ledger-request-hint-xy req)
+                                   (ledger-request-reason req))))
+             (define locks? (not (eq? slot 'worker)))
+             (define res (ledger-reservation eff-req cm cg eta locks?))
+             (set-resource-ledger-reservations! ledger (append prev-rs (list res)))
+             res]
+            [else (loop (sub1 k))])]))]))
 
 (define (ledger-committed-requests ledger)
   (reverse (resource-ledger-committed-orders ledger)))

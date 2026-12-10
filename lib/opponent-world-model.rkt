@@ -300,6 +300,7 @@
   (hash-set! ht 'confirmed-enemy-base-pts '())
   (hash-set! ht 'turtle-breakdown DEFAULT-TURTLE-BREAKDOWN)
   (hash-set! ht 'raw-unit-types (make-hasheqv))
+  (hash-set! ht 'transport-cargo-ht (make-hasheqv))
   (hash-set! ht 'estimated-enemy-bases 1)
   (hash-set! ht 'estimated-enemy-gases 0)
   (hash-set! ht 'min-rate-per-min 0)
@@ -680,6 +681,21 @@
           'overlord-cocoon #t 'transport-overlord-cocoon #t
           'overlord-transport #t 'dropperlord #t 'warp-prism #t 'warp-prism-phasing #t
           'medivac #t))
+
+(define WEAPONLESS-TRANSPORT-SET
+  (hasheq 'medivac #t 'warp-prism #t 'warp-prism-phasing #t
+          'overlord-transport #t 'dropperlord #t))
+
+(define (enemy-unit-cargo-taken u)
+  (if (not (hash? u))
+      0
+      (let* ([c0 (or (hash-ref u 'cargo-space-taken #f)
+                     (hash-ref u 'cargo_space_taken #f)
+                     0)]
+             [c-num (if (real? c0) (max 0 (exact-round c0)) 0)]
+             [ps (hash-ref u 'passengers #f)]
+             [p-num (if (list? ps) (length ps) 0)])
+        (max c-num p-num))))
 
 (define WORKER-SYM-SET
   (hasheq 'drone #t 'probe #t 'scv #t 'drone-burrowed #t))
@@ -1324,6 +1340,11 @@
         (let ([ht (make-hasheqv)])
           (hash-set! ring-st 'raw-unit-types ht)
           ht)))
+  (define transport-cargo-ht
+    (or (hash-ref ring-st 'transport-cargo-ht #f)
+        (let ([ht (make-hasheqv)])
+          (hash-set! ring-st 'transport-cargo-ht ht)
+          ht)))
   (define kinematic-anchors
     (or (hash-ref ring-st 'kinematic-anchors #f)
         (let ([ht (make-hasheqv)])
@@ -1469,6 +1490,7 @@
          (define ecanon (resolve-obs-canon-sym raw-ut #f))
          (hash-remove! known-units dtag)
          (hash-remove! raw-unit-types dtag)
+         (hash-remove! transport-cargo-ht dtag)
          (unless (or (attrition-excluded-sym? ut) (attrition-excluded-sym? ecanon))
            (hash-set! vanished-enemy-kind-ht dtag (cons 'unit rec))
            (set! vanished-enemy-list
@@ -2443,6 +2465,9 @@
                       (tracked-enemy-unit-gas-cost prev-u))]
              [else (entity-cumulative-min-gas ctype)]))
          (hash-set! raw-unit-types tag utype)
+         (if (hash-has-key? WEAPONLESS-TRANSPORT-SET ctype)
+             (hash-set! transport-cargo-ht tag (enemy-unit-cargo-taken u))
+             (hash-remove! transport-cargo-ht tag))
          (hash-set! known-units tag
                     (tracked-enemy-unit tag ctype ux uy uhp frame
                                         (unit-speed-tps ctype)
@@ -2476,6 +2501,7 @@
                (> (- frame (tracked-enemy-unit-last-seen-frame rec)) max-age-f))
       (hash-remove! known-units tag)
       (hash-remove! raw-unit-types tag)
+      (hash-remove! transport-cargo-ht tag)
       (hash-remove! kinematic-anchors tag)
       (unless unverified-phx-rec?
         (set-opponent-world-model-expired-sunk-min!
@@ -4001,13 +4027,16 @@
 
   ;; Known alive combat units + reachability cone toward our front (`nat-x, nat-y` / `base-x, base-y`)
   ;; Separate non-combat support flyers (`overlord`, `overseer`, `observer`, `dropperlord`,
-  ;; `overlord-transport`, `overlord-cocoon`, `transport-overlord-cocoon`) from `known-army-val`
-  ;; while deducting the base `100M` Overlord already accounted in `sunk-supply-min`.
+  ;; `overlord-transport`, `overlord-cocoon`, `transport-overlord-cocoon`) and unloaded weaponless
+  ;; transports (`medivac` with 0 cargo, `warp-prism`, `warp-prism-phasing`) from `known-army-val`
+  ;; while accounting for their cost in `known-support-*` (deducting base `100M` Overlord from `sunk-supply-min`).
   (define known-unit-counts-mut (make-hasheq))
   (define-values (known-army-sup known-army-min known-army-gas known-support-min known-support-gas imm-known-sup unit-siege-cnt burrow-mine-cnt siege-zone-unit-cnt)
     (for/fold ([asup 0] [amin 0] [agas 0] [smin 0] [sgas 0] [isup 0] [usiege 0] [bm-cnt 0] [sz-cnt 0])
               ([rec (in-hash-values known-units)])
       (define ut (tracked-enemy-unit-type rec))
+      (define utag (tracked-enemy-unit-tag rec))
+      (define tr-cargo (if (hash-has-key? WEAPONLESS-TRANSPORT-SET ut) (hash-ref transport-cargo-ht utag 0) 0))
       (hash-update! known-unit-counts-mut ut add1 0)
       (cond
         [(hash-has-key? WORKER-SYM-SET ut)
@@ -4015,9 +4044,14 @@
         [(eq? ut 'overlord)
          ;; Base 100M Overlord is accounted in `sunk-supply-min` below
          (values asup amin agas smin sgas isup usiege bm-cnt sz-cnt)]
-        [(memq ut '(overlord-transport dropperlord transport-overlord-cocoon
-                    overseer overseer-siege-mode overseer-cocoon overlord-cocoon))
+        [(memq ut '(transport-overlord-cocoon overseer overseer-siege-mode overseer-cocoon overlord-cocoon))
          ;; Deduct base 100M Overlord already included in `sunk-supply-min`, keep incremental morph cost!
+         (values asup amin agas
+                 (+ smin (max 0 (- (tracked-enemy-unit-min-cost rec) 100))) ; physics: net of 100M base Overlord
+                 (+ sgas (tracked-enemy-unit-gas-cost rec))
+                 isup usiege bm-cnt sz-cnt)]
+        [(and (memq ut '(overlord-transport dropperlord)) (<= tr-cargo 0))
+         ;; Unloaded Overlord transport: exclude from armed army, account incremental morph cost in support
          (values asup amin agas
                  (+ smin (max 0 (- (tracked-enemy-unit-min-cost rec) 100))) ; physics: net of 100M base Overlord
                  (+ sgas (tracked-enemy-unit-gas-cost rec))
@@ -4027,11 +4061,19 @@
                  (+ smin (tracked-enemy-unit-min-cost rec))
                  (+ sgas (tracked-enemy-unit-gas-cost rec))
                  isup usiege bm-cnt sz-cnt)]
+        [(and (memq ut '(medivac warp-prism warp-prism-phasing)) (<= tr-cargo 0))
+         ;; W65-P0-1 (#5188633): Exclude unloaded weaponless Medivac/WarpPrism from armed army valuation;
+         ;; credit their spent cost to `known-support-*` so resource conservation never leaks into unseen army!
+         (values asup amin agas
+                 (+ smin (tracked-enemy-unit-min-cost rec))
+                 (+ sgas (tracked-enemy-unit-gas-cost rec))
+                 isup usiege bm-cnt sz-cnt)]
         [else
          (define dt-sec (/ (exact->inexact (max 0 (- frame (tracked-enemy-unit-last-seen-frame rec)))) 22.4))
          ;; Discount stale unobserved unit contribution gently after 65s
          (define freshness (if (<= dt-sec 65.0) 1.0 (max 0.35 (- 1.0 (/ (- dt-sec 65.0) 60.0)))))
-         (define usup (exact-round (* freshness (tracked-enemy-unit-supply rec))))
+         (define eff-rec-sup (if (> tr-cargo 0) (max (tracked-enemy-unit-supply rec) tr-cargo) (tracked-enemy-unit-supply rec)))
+         (define usup (exact-round (* freshness eff-rec-sup)))
          (define d-home
            (sqrt (min (dist2 (tracked-enemy-unit-x rec) (tracked-enemy-unit-y rec) base-x base-y)
                       (dist2 (tracked-enemy-unit-x rec) (tracked-enemy-unit-y rec) nat-x nat-y))))
@@ -4041,7 +4083,7 @@
          ;; L86C: Count ONLY deployed/burrowed/true-turtle siege units in `siege-zone-count`
          ;; using pre-canonicalized `raw-ut` so mobile unsieged `siege-tank` / un-deployed
          ;; `liberator` / unburrowed `lurker` NEVER inflate turtle siege-zone counts!
-         (define raw-ut (hash-ref raw-unit-types (tracked-enemy-unit-tag rec) ut))
+         (define raw-ut (hash-ref raw-unit-types utag ut))
          (define bm-inc
            (if (memq raw-ut '(widow-mine widow-mine-burrowed lurker-burrowed lurker-mp-burrowed))
                1 0))
@@ -4053,8 +4095,9 @@
          (define siege-inc
            (if (or (= sz-inc 1) (eq? ut 'brood-lord))
                1 0))
+         (define cargo-min-inc (if (> tr-cargo 0) (* 50 tr-cargo) 0)) ; physics: ~50M/cargo-slot loaded combat passenger value
          (values (+ asup usup)
-                 (+ amin (tracked-enemy-unit-min-cost rec))
+                 (+ amin (tracked-enemy-unit-min-cost rec) cargo-min-inc)
                  (+ agas (tracked-enemy-unit-gas-cost rec))
                  smin
                  sgas

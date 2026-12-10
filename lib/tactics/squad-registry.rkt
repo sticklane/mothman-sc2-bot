@@ -152,6 +152,12 @@
 (define TVT-LATE-CLOSEOUT-START-FRAME 29568)  ; pro-data: 22:00 (1320s * 22.4fps = 29568f) late-game TvT closeout push horizon
 (define TVT-LATE-CLOSEOUT-MIN-PARITY 1.35)    ; governor-param: >=1.35x army value advantage triggers TvT siege-leapfrog closeout push
 (define TVT-LATE-CLOSEOUT-MIN-SUPPLY 60.0)    ; pro-data: >=60.0 combat supply floor for decisive late-game TvT closeout push
+(define UNIVERSAL-STALEMATE-CLOSEOUT-START-FRAME 33600) ; pro-data: 25:00 (1500s * 22.4fps = 33600f) universal stalemate closeout horizon
+(define UNIVERSAL-STALEMATE-CLOSEOUT-MIN-SUPPLY 60.0)   ; pro-data: >=60.0 allied combat supply stalemate closeout floor
+(define UNIVERSAL-STALEMATE-CLOSEOUT-MIN-PARITY 1.80)   ; governor-param: >=1.80x armed parity triggers universal stalemate closeout
+(define UNIVERSAL-STALEMATE-CLOSEOUT-MIN-WIN-PROB 0.85) ; governor-param: >=0.85 win probability triggers universal stalemate closeout
+(define UNIVERSAL-STALEMATE-STAGE-STALL-FRAMES 2688)    ; governor-param: 120s (2688f) main-army 'stage stall without major engagement
+(define UNIVERSAL-STALEMATE-LATCH-FRAMES 1344)          ; governor-param: 60s (1344f) stalemate closeout commit latch
 (define PRECONTACT-COHESION-MIN-DIST 14.0)      ; physics: >14.0t pre-contact approach band outside immediate weapon fire
 (define PRECONTACT-COHESION-TARGET-MIN-DIST 14.0) ; physics: >=14.0t target approach horizon for rally/counter-attack cohesion hold
 (define PRECONTACT-COHESION-MAX-DIST 28.0)      ; physics: <=28.0t pre-contact / rally-to-front cohesion staging horizon
@@ -159,10 +165,11 @@
 (define PRECONTACT-COHESION-MIN-SUPPLY 16.0)    ; pro-data: >=16.0 supply real combat army (never delays early 1..4 unit skirmish)
 (define PRECONTACT-COHESION-MAX-WAIT-FRAMES 112) ; governor-param: 5.0s (112f) max pre-contact muster timeout prevents permanent freeze
 (define PRECONTACT-COHESION-RELEASE-COOLDOWN-FRAMES 134) ; governor-param: 6.0s (134f) post-timeout release window before re-gating
-(define OFFBASE-DRIP-FEED-MIN-LOCAL-FRAC 0.70) ; governor-param: <0.70 local front mobile supply ratio triggers off-base muster hold
+(define OFFBASE-DRIP-FEED-MIN-LOCAL-FRAC 0.75) ; governor-param: <0.75 local front mobile supply ratio triggers off-base muster hold
 (define OFFBASE-DRIP-FEED-LOCAL-RADIUS 12.0) ; physics: 12.0t tight local front combat cluster radius
-(define OFFBASE-DRIP-FEED-TRAIL-DIST 14.0) ; physics: >14.0t trailing reinforcement separation triggers muster regroup
-(define OFFBASE-DRIP-FEED-MIN-ENEMY-SUP 8.0) ; pro-data: >=8.0 nearby visible enemy combat supply activates off-base drip-feed guard
+(define OFFBASE-DRIP-FEED-TRAIL-DIST 12.0) ; physics: >12.0t trailing reinforcement separation triggers muster regroup
+(define OFFBASE-REINF-MERGE-RADIUS 12.0) ; physics: 12.0t tight off-base forward muster merge radius
+(define OFFBASE-DRIP-FEED-MIN-ENEMY-SUP 6.0) ; pro-data: >=6.0 nearby visible enemy combat supply activates off-base drip-feed guard
 (define OFFBASE-DRIP-FEED-MIN-MOBILE-SUP 10.0) ; pro-data: >=10.0 mobile combat supply activates off-base drip-feed cohesion guard
 (define OFFBASE-MUSTER-ENEMY-CLEAR-DIST 14.0) ; physics: <=14.0t enemy weapon range kept clear of off-base reinforcement muster anchor
 (define OFFBASE-MUSTER-SAFE-STANDOFF 15.5) ; physics: 15.5t safe forward muster standoff outside 14.0t enemy weapon range
@@ -550,9 +557,39 @@
 
 (define (unit-has-cargo? u-hash)
   (and (hash? u-hash)
-       (or (> (to-fl (hash-ref u-hash 'cargo-space-taken 0) 0.0) 0.0)
+       (or (> (to-fl (or (hash-ref u-hash 'cargo-space-taken #f)
+                         (hash-ref u-hash 'cargo_space_taken #f)
+                         0)
+                     0.0)
+              0.0)
            (let ([ps (hash-ref u-hash 'passengers #f)])
              (and (pair? ps) #t)))))
+
+(define WEAPONLESS-TRANSPORT-SYMS
+  (hasheq 'medivac #t 'warp-prism #t 'warp-prism-phasing #t
+          'overlord-transport #t 'dropperlord #t))
+
+(define WEAPONLESS-DETECTOR-SYMS
+  (hasheq 'overlord #t 'observer #t 'observer-siege-mode #t
+          'overseer #t 'overseer-siege-mode #t))
+
+(define (entry-transport-cargo-space ee)
+  (define uh (fp-entry-unit ee))
+  (if (not (hash? uh))
+      0.0
+      (let* ([c0 (to-fl (or (hash-ref uh 'cargo-space-taken #f)
+                            (hash-ref uh 'cargo_space_taken #f)
+                            0)
+                        0.0)]
+             [ps (hash-ref uh 'passengers #f)]
+             [pn (if (list? ps) (exact->inexact (length ps)) 0.0)])
+        (flmax 0.0 (flmax c0 pn)))))
+
+(define (entry-unloaded-weaponless-transport-or-detector? ee)
+  (define esym (fp-entry-sym ee))
+  (or (hash-ref WEAPONLESS-DETECTOR-SYMS esym #f)
+      (and (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f)
+           (not (unit-has-cargo? (fp-entry-unit ee))))))
 
 (define (extract-cycling-raid-tags raid)
   (cond
@@ -1613,10 +1650,7 @@
        (hash-remove! v-ht (cons 'cleared bk))]
       [else
        (define seen-by-ally?
-         (for/or ([ae-i (in-range ally-n)])
-           (define ae (vector-ref ally-v ae-i))
-           (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) px py)
-                 SWEEP-CLEAR-RADIUS-TILES)))
+         (fp-grid-ormap-within ally-g px py SWEEP-CLEAR-RADIUS-TILES (lambda (_ae _d2) #t)))
        (when seen-by-ally?
          (hash-set! v-ht bk frame)
          (hash-set! v-ht (cons 'cleared bk) frame))])))
@@ -2116,10 +2150,7 @@
     (and (not (fp-grid-ormap-within enemy-g px py 14.0 ; physics: 14.0t non-noise enemy blocks pad clearance
                                     (lambda (ee _d2)
                                       (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)))))
-         (for/or ([ae-i (in-range ally-n)])
-           (define ae (vector-ref ally-v ae-i))
-           (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) px py)
-                 SWEEP-CLEAR-RADIUS-TILES))))
+         (fp-grid-ormap-within ally-g px py SWEEP-CLEAR-RADIUS-TILES (lambda (_ae _d2) #t))))
 
   (define (near-own-base? px py [rad 14.0]) ; physics: 14.0t owned TownHall pad exclusion radius
     (for/or ([bp (in-list base-pts)])
@@ -2919,15 +2950,23 @@
   (define-values (live-colossus live-tank live-lurker)
     (for/fold ([nc 0] [nt 0] [nl 0]) ([i (in-range n-ag)])
       (define ae (vector-ref av i))
-      (define uh (fp-entry-unit ae))
-      (define bp (if (hash? uh) (to-fl (hash-ref uh 'build-progress 1.0) 1.0) 1.0))
-      (if (fl< bp 0.999) ; physics: exclude incomplete units when checking if 1st splash already exists
-          (values nc nt nl)
-          (case (fp-entry-sym ae)
-            [(colossus)                       (values (+ nc 1) nt nl)]
-            [(siege-tank siege-tank-sieged)   (values nc (+ nt 1) nl)]
-            [(lurker lurker-mp lurker-burrowed lurker-mp-burrowed) (values nc nt (+ nl 1))]
-            [else                             (values nc nt nl)]))))
+      (case (fp-entry-sym ae)
+        [(colossus)
+         (define uh (fp-entry-unit ae))
+         (if (and (hash? uh) (fl< (to-fl (hash-ref uh 'build-progress 1.0) 1.0) 0.999))
+             (values nc nt nl)
+             (values (+ nc 1) nt nl))]
+        [(siege-tank siege-tank-sieged)
+         (define uh (fp-entry-unit ae))
+         (if (and (hash? uh) (fl< (to-fl (hash-ref uh 'build-progress 1.0) 1.0) 0.999))
+             (values nc nt nl)
+             (values nc (+ nt 1) nl))]
+        [(lurker lurker-mp lurker-burrowed lurker-mp-burrowed)
+         (define uh (fp-entry-unit ae))
+         (if (and (hash? uh) (fl< (to-fl (hash-ref uh 'build-progress 1.0) 1.0) 0.999))
+             (values nc nt nl)
+             (values nc nt (+ nl 1)))]
+        [else (values nc nt nl)])))
   (define (eligible-first-splash? sym)
     (or (and (eq? sym 'colossus) (zero? live-colossus))
         (and (eq? sym 'siege-tank) (zero? live-tank))
@@ -2964,45 +3003,47 @@
   (for ([i (in-range n-ag)])
     (define ae (vector-ref av i))
     (define asym (fp-entry-sym ae))
-    (define uh (fp-entry-unit ae))
-    (when (hash? uh)
-      (define bp (to-fl (hash-ref uh 'build-progress 1.0) 1.0))
-      (when (and (eligible-first-splash? asym)
-                 (fl>= bp PRE-SPIKE-HOLD-MIN-PROGRESS)
-                 (fl< bp 0.999)) ; physics: >=75% and <100% under-construction 1st splash unit
-        (define dur (spike-nominal-duration-sec asym))
-        (record-eta! asym (fl* (fl- 1.0 bp) dur) bp))
-      (define ords (hash-ref uh 'orders '()))
-      (when (and (list? ords) (pair? ords))
-        (for ([ord (in-list ords)] #:when (hash? ord))
-          (define osym
-            (or (hash-ref ord 'ability-sym #f)
-                (hash-ref ord 'sym #f)
-                (hash-ref ord 'upgrade #f)
-                (hash-ref ord 'unit #f)
-                (case asym
-                  [(barracks-techlab barracks-tech-lab)
-                   (if (not (memq 'stimpack ally-upgrades)) 'stimpack 'combat-shield)]
-                  [(twilight-council)
-                   (if (not (memq 'charge ally-upgrades)) 'charge 'blink)]
-                  [(robotics-bay robotics-support-bay) 'extended-thermal-lance]
-                  [(templar-archive templar-archives)  'psi-storm]
-                  [(engineering-bay)                   'terran-infantry-weapons-1]
-                  [(forge)                             'protoss-ground-weapons-1]
-                  [(evolution-chamber)                 'zerg-missile-weapons-1]
-                  [else #f])))
-          (when (eligible-spike-sym? osym)
-            (define p0 (or (hash-ref ord 'progress #f) (hash-ref uh 'order-progress #f)))
-            (define e0 (hash-ref ord 'eta-sec #f))
-            (cond
-              [(real? e0)
-               (record-eta! osym e0 (if (real? p0) p0 #f))]
-              [(and (real? p0)
-                    (fl>= (to-fl p0 0.0) PRE-SPIKE-HOLD-MIN-PROGRESS)
-                    (fl< (to-fl p0 0.0) 1.0))
-               (define pf (to-fl p0 0.0))
-               (define dur (spike-nominal-duration-sec osym))
-               (record-eta! osym (fl* (fl- 1.0 pf) dur) pf)]))))))
+    (unless (memq asym '(creep-tumor creep-tumor-burrowed creep-tumor-queen drone scv probe larva overlord
+                         supply-depot supply-depot-lowered pylon))
+      (define uh (fp-entry-unit ae))
+      (when (hash? uh)
+        (when (eligible-first-splash? asym)
+          (define bp (to-fl (hash-ref uh 'build-progress 1.0) 1.0))
+          (when (and (fl>= bp PRE-SPIKE-HOLD-MIN-PROGRESS)
+                     (fl< bp 0.999)) ; physics: >=75% and <100% under-construction 1st splash unit
+            (define dur (spike-nominal-duration-sec asym))
+            (record-eta! asym (fl* (fl- 1.0 bp) dur) bp)))
+        (define ords (hash-ref uh 'orders '()))
+        (when (and (list? ords) (pair? ords))
+          (for ([ord (in-list ords)] #:when (hash? ord))
+            (define osym
+              (or (hash-ref ord 'ability-sym #f)
+                  (hash-ref ord 'sym #f)
+                  (hash-ref ord 'upgrade #f)
+                  (hash-ref ord 'unit #f)
+                  (case asym
+                    [(barracks-techlab barracks-tech-lab)
+                     (if (not (memq 'stimpack ally-upgrades)) 'stimpack 'combat-shield)]
+                    [(twilight-council)
+                     (if (not (memq 'charge ally-upgrades)) 'charge 'blink)]
+                    [(robotics-bay robotics-support-bay) 'extended-thermal-lance]
+                    [(templar-archive templar-archives)  'psi-storm]
+                    [(engineering-bay)                   'terran-infantry-weapons-1]
+                    [(forge)                             'protoss-ground-weapons-1]
+                    [(evolution-chamber)                 'zerg-missile-weapons-1]
+                    [else #f])))
+            (when (eligible-spike-sym? osym)
+              (define p0 (or (hash-ref ord 'progress #f) (hash-ref uh 'order-progress #f)))
+              (define e0 (hash-ref ord 'eta-sec #f))
+              (cond
+                [(real? e0)
+                 (record-eta! osym e0 (if (real? p0) p0 #f))]
+                [(and (real? p0)
+                      (fl>= (to-fl p0 0.0) PRE-SPIKE-HOLD-MIN-PROGRESS)
+                      (fl< (to-fl p0 0.0) 1.0))
+                 (define pf (to-fl p0 0.0))
+                 (define dur (spike-nominal-duration-sec osym))
+                 (record-eta! osym (fl* (fl- 1.0 pf) dur) pf)])))))))
   best-eta)
 
 (define (peel-proportional-home-defenders!
@@ -3656,7 +3697,8 @@
     (hash-remove! *squad-dispatch-telemetry-ht* reg)
     (for ([k (in-list '(zero-vis-enemy-since overwhelming-sweep-since winning-sweep-cur-pt winning-sweep-cur-since
                         winning-sweep-visited-ht winning-sweep-epoch offensive-rally-muster-hold?
-                        offbase-drip-hold-since offbase-drip-timeout-until))])
+                        offbase-drip-hold-since offbase-drip-timeout-until
+                        main-stage-stall-since stalemate-closeout-active-until))])
       (hash-remove! v-sweep-ht k)))
   (define any-vis-real-enemy?
     (let* ([eg0 (frame-perception-enemy-all-grid fp)]
@@ -3676,11 +3718,19 @@
                  (not (entry-is-fog-snapshot? ee))
                  (not (entry-is-hallucination? ee))
                  (not (memq esym '(scv probe drone drone-burrowed)))
+                 (not (entry-unloaded-weaponless-transport-or-detector? ee))
                  (or (not bldg?)
                      (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
                                   spore-crawler missile-turret auto-turret))))
-            (let ([usup (if bldg? 2.0 (flmax 0.5 (fp-entry-sup ee)))] ; physics: >=0.5 unit / 2.0 static defense supply
-                  [uval (sim-unit-profile-value (lookup-sim-unit-profile esym))])
+            (let* ([tr-cargo (if (and (not bldg?) (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f))
+                                 (entry-transport-cargo-space ee)
+                                 0.0)]
+                   [usup (cond
+                           [bldg? 2.0] ; physics: 2.0 static defense supply equivalent
+                           [(fl> tr-cargo 0.0) (flmax tr-cargo (flmax 0.5 (fp-entry-sup ee)))] ; physics: loaded transport cargo supply
+                           [else (flmax 0.5 (fp-entry-sup ee))])] ; physics: >=0.5 minimum unit supply quantum
+                   [uval (fl+ (sim-unit-profile-value (lookup-sim-unit-profile esym))
+                              (if (fl> tr-cargo 0.0) (fl* 50.0 tr-cargo) 0.0))]) ; physics: ~50 res/cargo-slot loaded combat passenger value
               (values (fl+ esup usup)
                       (fl+ eval0 uval)
                       (if bldg? msup (fl+ msup usup))
@@ -3755,7 +3805,7 @@
   (define eff-sweep-enemy-val
     (if static-only-enemy-vis?
         (flmax 100.0 vis-enemy-mobile-val) ; physics: static turrets/structures excluded from mobile army ratio when mobile sup < 6.0
-        (flmax 100.0 (flmax vis-enemy-combat-val (fp-enemy-visible-army-val fp)))))
+        (flmax 100.0 vis-enemy-combat-val))) ; physics: weaponless-transport-excluded armed visible combat value
   (define overwhelming-no-major-engage-now?
     (and (not skirmish-mode?)
          (not home-breach?)
@@ -3786,7 +3836,7 @@
        0]))
   (define est-win-prob-sweep
     (let* ([av ally-army-val-sweep]
-           [ev (flmax (if static-only-enemy-vis? vis-enemy-mobile-val (fp-enemy-visible-army-val fp))
+           [ev (flmax (if static-only-enemy-vis? vis-enemy-mobile-val vis-enemy-combat-val)
                       (owm-tactical-context-believed-army-val owm-ctx))])
       (fl/ av (flmax 1.0 (fl+ av (flmax 150.0 ev)))))) ; physics: win-prob proxy av / (av + max(150, ev))
   (define late-zero-mobile-closeout?
@@ -4557,7 +4607,7 @@
                          (fl<= (dist2d tx0 ty0 (rec-x he tx0) (rec-y he ty0)) 16.0)) ; physics: <=16.0t TownHall breach radius
                        0 1))]
                 [ally-val-dcp (flmax (fp-ally-army-val fp) (fl* total-combat-sup 62.5))] ; physics: 62.5 res/supply army value floor
-                [enemy-val-dcp (flmax 150.0 (flmax (fp-enemy-visible-army-val fp)
+                [enemy-val-dcp (flmax 150.0 (flmax vis-enemy-combat-val
                                                    (flmax 0.0 (owm-tactical-context-believed-army-val owm-ctx))))]
                 [global-parity-dcp (fl/ ally-val-dcp enemy-val-dcp)])
            (and (pair? main-dcp)
@@ -4944,7 +4994,7 @@
          (not skirmish-mode?)))
 
   (define enemy-believed-val-0
-    (flmax (fp-enemy-visible-army-val fp)
+    (flmax vis-enemy-combat-val
            (fl* silence-decay (owm-tactical-context-believed-army-val owm-ctx))))
   (define (long-dist-wave-batch-floor rx ry mx my rsup)
     (if (and (not home-breach?)
@@ -5098,10 +5148,11 @@
     [(and (pair? reinf-entries0)
           (not home-breach?)
           (not corridor-blocked?)
-          (fl<= (dist2d rcx0 rcy0 mvx0 mvy0) CONVOY-LINK-DIST-TILES)
+          (fl<= (dist2d rcx0 rcy0 mvx0 mvy0)
+                (if offbase-main-under-fire-14t? OFFBASE-REINF-MERGE-RADIUS CONVOY-LINK-DIST-TILES))
           (or (not offbase-main-under-fire-14t?)
               (and (fl>= rsup0 CONVOY-MIN-SUPPLY) ; pro-data: require >=6.0 sup cohesive wave before merging into <=14t enemy fire
-                   (fl<= rspread0 reinf-cohere-r)))
+                   (fl<= rspread0 (flmin reinf-cohere-r OFFBASE-REINF-MERGE-RADIUS))))
           (fl<= rspread0 (fl+ reinf-cohere-r 6.0))) ; physics: <=14.0t cohesive physical rendezvous links up even from retreat
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
@@ -5124,11 +5175,22 @@
           (not home-breach?)
           (not corridor-blocked?)
           (not (eq? main-prev-order 'retreat)))
-     ;; During active commit/engagement, NEVER merge reinforcements >16.0t behind vanguard locus into CG 1!
+     ;; During active commit/engagement, NEVER merge reinforcements >16.0t behind vanguard locus into CG 1
+     ;; (and tighten partial/scattered off-base merges under <=14t enemy fire to <=12.0t to stop drip-feed trickle)!
+     (define full-cohesive-wave-16?
+       (and (fl>= rsup0 reinf-wave-floor-0)
+            (fl<= rspread0 (flmin OFFBASE-REINF-MERGE-RADIUS (fl+ reinf-cohere-r 2.0))) ; physics: <=12t tight cohesive wave spread
+            (for/and ([ee (in-list reinf-entries0)])
+              (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0)
+                    CONVOY-ACTIVE-COMMIT-MERGE-DIST))))
+     (define active-merge-r
+       (if (and offbase-main-under-fire-14t? (not full-cohesive-wave-16?))
+           OFFBASE-REINF-MERGE-RADIUS
+           CONVOY-ACTIVE-COMMIT-MERGE-DIST))
      (define arrived-16
        (filter (lambda (ee)
                  (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0)
-                       CONVOY-ACTIVE-COMMIT-MERGE-DIST))
+                       active-merge-r))
                reinf-entries0))
      (define arrived-sup
        (for/fold ([as 0.0]) ([ee (in-list arrived-16)])
@@ -5137,12 +5199,15 @@
                 (or (and (= (length arrived-16) (length reinf-entries0))
                          (fl>= rsup0 reinf-wave-floor-0)
                          (or (not offbase-main-under-fire-14t?)
-                             (fl<= rspread0 (fl+ reinf-cohere-r 4.0)))) ; physics: cohesive wave arrival outside trickle
-                    (and (fl<= reinf-wave-floor-0 CONVOY-MIN-SUPPLY)
+                             (fl<= rspread0 (flmin OFFBASE-REINF-MERGE-RADIUS (fl+ reinf-cohere-r 2.0))))) ; physics: <=12t tight cohesive wave arrival
+                    (and (not offbase-main-under-fire-14t?)
+                         (fl<= reinf-wave-floor-0 CONVOY-MIN-SUPPLY)
                          (>= (length arrived-16) 4) ; pro-data: >=4-unit FP8 arrival batch prevents single-file trickle
                          (or (eq? (macro-tactical-intent-posture intent) 'cheese-commit)
                              (fl>= arrived-sup CONVOY-MIN-SUPPLY))) ; pro-data: >=6.0 sup convoy floor blocks 4-Ling (2.0 sup) trickle
-                    (fl>= arrived-sup reinf-wave-floor-0)))
+                    (and (fl>= arrived-sup reinf-wave-floor-0)
+                         (or (not offbase-main-under-fire-14t?)
+                             (fl>= arrived-sup CONVOY-MIN-SUPPLY)))))
        (for ([ee (in-list arrived-16)])
          (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
     [(and (not main-commit-or-engaged?)
@@ -5151,10 +5216,14 @@
           (not corridor-blocked?)
           (not offbase-main-under-fire-14t?) ; physics: never merge distant ungrouped wave directly into <=14t enemy fire
           (or (not main-offbase-pre?)
-              (fl<= rspread0 (fl+ reinf-cohere-r 4.0))) ; physics: off-base merge requires cohesive grouped wave
+              (fl<= rspread0 (flmin OFFBASE-REINF-MERGE-RADIUS (fl+ reinf-cohere-r 2.0)))) ; physics: <=12t off-base merge cohesion
           (fl>= rsup0 reinf-wave-floor-0)
           (fl<= (dist2d rcx0 rcy0 mvx0 mvy0)
-                (if (point-in-own-territory? mcx0 mcy0 base-pts) 30.0 24.0))) ; physics: 30.0t own-base vs 24.0t out-of-combat link-up
+                (cond
+                  [(point-in-own-territory? mcx0 mcy0 base-pts) 30.0] ; physics: 30.0t own-base link-up
+                  [(and main-offbase-pre? (not winning-endgame-sweep-active?) (not late-zero-mobile-closeout?))
+                   OFFBASE-REINF-MERGE-RADIUS] ; physics: 12.0t tight off-base forward muster merge
+                  [else 24.0]))) ; physics: 24.0t out-of-combat endgame sweep link-up
      (for ([ee (in-list reinf-entries0)])
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
     [(and (not main-commit-or-engaged?)
@@ -5162,8 +5231,14 @@
           (pair? main-entries0)
           (not home-breach?)
           (not corridor-blocked?)
+          (not offbase-main-under-fire-14t?)
           (fl>= rsup0 reinf-wave-floor-0))
-     (define link-r (if (point-in-own-territory? mcx0 mcy0 base-pts) 26.0 20.0)) ; physics: 26.0t own-base vs 20.0t out-of-combat arrival
+     (define link-r
+       (cond
+         [(point-in-own-territory? mcx0 mcy0 base-pts) 26.0] ; physics: 26.0t own-base arrival
+         [(and main-offbase-pre? (not winning-endgame-sweep-active?) (not late-zero-mobile-closeout?))
+          OFFBASE-REINF-MERGE-RADIUS] ; physics: 12.0t tight off-base arrival merge
+         [else 20.0])) ; physics: 20.0t endgame out-of-combat arrival
      (define arrived-ne
        (filter (lambda (ee) (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) mvx0 mvy0) link-r))
                reinf-entries0))
@@ -5699,7 +5774,7 @@
                main-army-linked?
                outer-exp-1)
       (define mp-ally-val (flmax (fl* mp-msup 62.5) (fp-ally-army-val fp)))
-      (define mp-vis-val (fp-enemy-visible-army-val fp))
+      (define mp-vis-val vis-enemy-combat-val)
       (define mp-bel-val
         (flmax mp-vis-val
                (fl* silence-decay (owm-tactical-context-believed-army-val owm-ctx))))
@@ -6912,6 +6987,7 @@
              [(or (hash-ref ENDGAME-NOISE-SYMS esym #f)
                   (hash-ref SQUAD-EXCLUDED-SYMS esym #f)
                   (entry-is-hallucination? ee)
+                  (entry-unloaded-weaponless-transport-or-detector? ee)
                   (memq esym '(scv probe drone drone-burrowed)))
               ts]
              [(or (entry-is-real-enemy-bldg? ee) (entry-is-flying-enemy-bldg? ee))
@@ -6925,23 +7001,29 @@
                      [(shield-battery) 1.5] ; physics: Shield Battery sustain supply equivalent
                      [else 0.0]))]
              [else
-              (fl+ ts (flmax 0.5 (fp-entry-sup ee)))]))) ; physics: >=0.5 minimum unit supply quantum
+              (define tr-c (if (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f) (entry-transport-cargo-space ee) 0.0))
+              (fl+ ts (flmax tr-c (flmax 0.5 (fp-entry-sup ee))))]))) ; physics: >=0.5 minimum unit supply quantum
        (define-values (local-vis-enemy-val local-vis-air-val)
          (for/fold ([vv 0.0] [av 0.0])
                    ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
                                                        eval-x eval-y SIM-ENGAGE-HORIZON-TILES))])
            (define esym (fp-entry-sym ee))
            (if (or (hash-ref ENDGAME-NOISE-SYMS esym #f)
+                   (entry-unloaded-weaponless-transport-or-detector? ee)
                    (memq esym '(scv probe drone drone-burrowed))
                    (and (entry-is-real-enemy-bldg? ee)
                         (not (memq esym '(bunker planetary-fortress photon-cannon spine-crawler
                                           spore-crawler missile-turret auto-turret
                                           nydus-canal nydus-worm pylon-overcharged)))))
                (values vv av)
-               (let ([v0 (sim-unit-profile-value (lookup-sim-unit-profile esym))])
+               (let* ([tr-c (if (and (not (fp-entry-bldg? ee)) (hash-ref WEAPONLESS-TRANSPORT-SYMS esym #f))
+                                (entry-transport-cargo-space ee)
+                                0.0)]
+                      [v0 (fl+ (sim-unit-profile-value (lookup-sim-unit-profile esym))
+                               (if (fl> tr-c 0.0) (fl* 50.0 tr-c) 0.0))]) ; physics: ~50 res/cargo-slot loaded transport cargo value
                  (values (fl+ vv v0)
                          (if (fp-entry-air? ee) (fl+ av v0) av))))))
-       (define vis-val (flmax (fp-enemy-visible-army-val fp) local-vis-enemy-val))
+       (define vis-val (flmax vis-enemy-combat-val local-vis-enemy-val))
        (define vis-air-share
          (if (fl> local-vis-enemy-val 0.0)
              (clamp-fl (fl/ local-vis-air-val local-vis-enemy-val) 0.0 1.0)
@@ -7268,6 +7350,53 @@
                                              #:enemy-race erace)
              pre-verdict0))
        (define sim-trade-ratio (sim-verdict-trade-ratio verdict0))
+       ;; W65-P0-1 (#5188633): Never let un-backed WidowMineBurrowed stealth flags freeze a >=100-supply
+       ;; detector/Scan-backed army (preserve full stealth gating for DT/Banshee/Ghost/Lurker or 0-det armies).
+       (define ally-has-det-or-scan-backing?
+         (or (macro-tactical-intent-allow-orbital-scan? intent)
+             (for/or ([de (in-list (frame-perception-ally-detectors fp))])
+               (define ds (if (fp-entry? de) (fp-entry-sym de) (rec-sym de)))
+               (memq ds '(observer observer-siege-mode overseer overseer-siege-mode raven)))
+             (for/or ([th (in-list (append (frame-perception-ally-completed-ths fp)
+                                           (frame-perception-ally-ths fp)))])
+               (define ths (if (fp-entry? th) (fp-entry-sym th) (rec-sym th)))
+               (define thh (if (fp-entry? th) (fp-entry-unit th) th))
+               (and (eq? ths 'orbital-command)
+                    (or (not (hash? thh))
+                        (fl>= (to-fl (or (hash-ref thh 'build-progress #f) (hash-ref thh 'progress 1.0)) 1.0) 0.999)))))) ; physics: >=99.9% completed Orbital Command
+       (define only-widow-mine-stealth-near?
+         (and (sim-verdict-blocked-by-stealth? verdict0)
+              (let ([eg-st (frame-perception-enemy-all-grid fp)])
+                (define-values (wm-found? non-wm-stealth?)
+                  (for/fold ([wm? #f] [other? #f])
+                            ([ee (in-list (append (fp-grid-query-radius eg-st eval-x eval-y SIM-ATTACK-RAY-HORIZON-TILES)
+                                                  (fp-grid-query-radius eg-st cx cy SIM-ENGAGE-HORIZON-TILES)))])
+                    (define es (fp-entry-sym ee))
+                    (define uh (fp-entry-unit ee))
+                    (define is-wm?
+                      (or (eq? es 'widow-mine-burrowed)
+                          (and (eq? es 'widow-mine)
+                               (hash? uh)
+                               (or (eq? (hash-ref uh 'burrowed #f) #t)
+                                   (eq? (hash-ref uh 'is-burrowed #f) #t)))))
+                    (define is-other-stealth?
+                      (and (not is-wm?)
+                           (not (hash-ref ENDGAME-NOISE-SYMS es #f))
+                           (or (memq es '(dark-templar banshee ghost mothership
+                                          lurker-burrowed lurker-mp-burrowed
+                                          roach-burrowed infestor-burrowed))
+                               (and (hash? uh)
+                                    (or (eqv? (hash-ref uh 'cloak 0) 1)
+                                        (eq? (hash-ref uh 'cloaked #f) #t)
+                                        (eq? (hash-ref uh 'burrowed #f) #t)
+                                        (eq? (hash-ref uh 'is-burrowed #f) #t))))))
+                    (values (or wm? is-wm?) (or other? is-other-stealth?))))
+                (and wm-found? (not non-wm-stealth?)))))
+       (define eff-stealth-blocked?
+         (and (sim-verdict-blocked-by-stealth? verdict0)
+              (not (and ally-has-det-or-scan-backing?
+                        (fl>= (flmax sup total-combat-sup) 100.0) ; pro-data: >=100-sup detector/Scan-backed army bypasses un-backed WidowMineBurrowed freeze
+                        only-widow-mine-stealth-near?))))
        (define decisive-believed-lead?
          (and pre-decisive-lead?
               (fl>= sim-trade-ratio 1.15))) ; physics: combat-sim confirms >=1.15x favorable trade on lead push
@@ -7489,7 +7618,11 @@
 
        (define dwell (- frame (squad-record-state-entered-frame sq)))
        (define standoff-r (sim-verdict-standoff-radius verdict0))
-       (define raw-rec (sim-verdict-recommended-action verdict0))
+       (define raw-rec
+         (if (and (eq? (sim-verdict-recommended-action verdict0) 'await-detector)
+                  (not eff-stealth-blocked?))
+             (if (fl>= sim-trade-ratio 0.85) 'commit 'standoff) ; governor-param: >=100-sup detector/Scan-backed army bypasses un-backed mine await-detector freeze
+             (sim-verdict-recommended-action verdict0)))
 
        (define schmitt-atk-bias
          (cond
@@ -7559,7 +7692,7 @@
               own-terr?
               (not skirmish-mode?)
               (not pure-weaponless-caster-squad?)
-              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (not eff-stealth-blocked?)
               (fl> local-vis-enemy-val 0.0)
               (fl>= pooled-28t-val-parity 0.85))) ; governor-param: >=0.85x pooled 28.0t allied combat value suppresses OWN_TERR_RETREAT oscillation
        (define near-own-active-th-18t?
@@ -7570,7 +7703,7 @@
        (define own-base-winning-or-equal?
          (and near-own-active-th-18t?
               (not pure-weaponless-caster-squad?)
-              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (not eff-stealth-blocked?)
               (or (fl<= local-vis-enemy-threat-sup 0.0) ; physics: 0 visible local combat threat (rallying near own base)
                   (and (fl>= sim-trade-ratio 0.85) ; governor-param: >=0.85x equal/winning trade near own active base
                        (fl>= (flmax sup local-vanguard-sup)
@@ -7587,7 +7720,7 @@
          (and (eq? sid 'main-army)
               (not skirmish-mode?)
               (not pure-weaponless-caster-squad?)
-              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (not eff-stealth-blocked?)
               (fl>= total-combat-sup 40.0) ; pro-data: >=40.0 standing combat supply dominant macro army
               (fl>= global-believed-parity DOMINANT-ARMY-NO-RETREAT-PARITY)))
        (define can-retreat-here?
@@ -8644,15 +8777,78 @@
               (not early-wipe-disengage-active?)
               (not defend-outnumbered-disengage?)
               (not pure-weaponless-caster-squad?)
-              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (not eff-stealth-blocked?)
               (fl>= (flmax sup total-combat-sup) TVT-LATE-CLOSEOUT-MIN-SUPPLY)
               (fl>= global-believed-parity TVT-LATE-CLOSEOUT-MIN-PARITY)
               (or (fl<= local-vis-enemy-val 0.0)
                   (fl>= def-local-val-parity TVT-LATE-CLOSEOUT-MIN-PARITY))
               (or sq-own-tank-backed? ; physics: Tank-backed >=1.35x army leapfrogs Tanks instead of stalling on walk-in sim penalty
                   (fl>= sim-trade-ratio 0.85)))) ; governor-param: non-Tank late closeout still requires >=0.85x trade ratio
+       ;; W65-P0-1 (#5188633): Universal Late-Game Stalemate Closeout Breaker (all races)
+       ;; When frame >= 33600 (25:00), allied combat supply >= 60, armed parity >= 1.80x, est-win-prob >= 0.85,
+       ;; and main-army has held 'stage for >= 120s (2688f) without a major engagement, force 'commit onto
+       ;; remaining enemy structures (bypassing convoy/cohesion holds just like #5188634)!
+       (define universal-stalemate-closeout-push?
+         (if (not (eq? sid 'main-army))
+             #f
+             (let* ([major-engage-now?
+                     (and (eq? prev-state 'commit)
+                          active-combat-contact?
+                          (fl>= local-vis-enemy-threat-sup 12.0))] ; pro-data: >=12.0 active engaged enemy supply resets stalemate stall clock
+                    [base-eligible?
+                     (and (>= frame UNIVERSAL-STALEMATE-CLOSEOUT-START-FRAME)
+                          (not skirmish-mode?)
+                          (or (not home-breach?) decisive-closeout-small-home-poke?)
+                          (not core-main-th-breached-10t?)
+                          (not early-wipe-disengage-active?)
+                          (not defend-outnumbered-disengage?)
+                          (not pure-weaponless-caster-squad?)
+                          (not eff-stealth-blocked?)
+                          (fl>= (flmax sup total-combat-sup) UNIVERSAL-STALEMATE-CLOSEOUT-MIN-SUPPLY)
+                          (fl>= global-believed-parity UNIVERSAL-STALEMATE-CLOSEOUT-MIN-PARITY)
+                          (fl>= est-win-prob-sweep UNIVERSAL-STALEMATE-CLOSEOUT-MIN-WIN-PROB))]
+                    [latch-until (hash-ref v-sweep-ht 'stalemate-closeout-active-until -9999)]
+                    [latched-now? (and base-eligible? (not major-engage-now?) (<= frame latch-until))])
+               (cond
+                 [(or major-engage-now?
+                      (and home-breach? (not decisive-closeout-small-home-poke?))
+                      (fl< (flmax sup total-combat-sup) 45.0)) ; pro-data: <45.0 supply drops stalemate closeout latch
+                  (hash-remove! v-sweep-ht 'main-stage-stall-since)
+                  (hash-remove! v-sweep-ht 'stalemate-closeout-active-until)
+                  #f]
+                 [latched-now?
+                  #t]
+                 [(and (eq? prev-state 'stage) base-eligible?)
+                  (define raw-entered (squad-record-state-entered-frame sq))
+                  (define prev-since (hash-ref v-sweep-ht 'main-stage-stall-since #f))
+                  (define init-since
+                    (if (and (exact-integer? raw-entered) (> raw-entered 0) (<= raw-entered frame))
+                        raw-entered
+                        frame))
+                  (define eff-since
+                    (if (and (exact-integer? prev-since) (<= prev-since frame))
+                        (min prev-since init-since)
+                        init-since))
+                  (hash-set! v-sweep-ht 'main-stage-stall-since eff-since)
+                  (if (>= (- frame eff-since) UNIVERSAL-STALEMATE-STAGE-STALL-FRAMES)
+                      (begin
+                        (hash-set! v-sweep-ht 'stalemate-closeout-active-until
+                                   (+ frame UNIVERSAL-STALEMATE-LATCH-FRAMES))
+                        #t)
+                      #f)]
+                 [else
+                  (unless (eq? prev-state 'stage)
+                    (hash-remove! v-sweep-ht 'main-stage-stall-since))
+                  #f]))))
+       (when (eq? sid 'main-army)
+         (define tm-sc (hash-ref (squad-registry-tether-map reg) 0 #f))
+         (when (hash? tm-sc)
+           (hash-set! (squad-registry-tether-map reg) 0
+                      (hash-set* tm-sc
+                                 'universal-stalemate-closeout? universal-stalemate-closeout-push?
+                                 'tvt-late-closeout-push? tvt-late-closeout-push?))))
        (define tvt-closeout-target-xy
-         (and tvt-late-closeout-push?
+         (and (or tvt-late-closeout-push? universal-stalemate-closeout-push?)
               (let* ([eg-co (frame-perception-enemy-all-grid fp)]
                      [ev-co (spatial-grid-entries eg-co)]
                      [en-co (spatial-grid-count eg-co)]
@@ -8665,21 +8861,32 @@
                                  (not (pad-cleared-in-reg? (fp-entry-x ee) (fp-entry-y ee))))
                             (cons (cons (fp-entry-x ee) (fp-entry-y ee)) acc)
                             acc))]
+                     [vis-any-bldg-pts
+                      (if (and universal-stalemate-closeout-push? (null? vis-prod-th-pts))
+                          (for/fold ([acc '()]) ([i (in-range en-co)])
+                            (define ee (vector-ref ev-co i))
+                            (if (and (entry-is-real-enemy-bldg? ee)
+                                     (not (pad-cleared-in-reg? (fp-entry-x ee) (fp-entry-y ee))))
+                                (cons (cons (fp-entry-x ee) (fp-entry-y ee)) acc)
+                                acc))
+                          '())]
                      [owm-prod-th-pts
                       (if (opponent-world-model? owm)
                           (for/fold ([acc owm-confirmed-th-pts]) ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
                             (define cs (tracked-enemy-bldg-canon-type rec))
                             (define bx (tracked-enemy-bldg-x rec))
                             (define by (tracked-enemy-bldg-y rec))
-                            (if (and (or (memq cs th-canon-syms) (memq cs prod-canon-syms))
+                            (if (and (or (memq cs th-canon-syms) (memq cs prod-canon-syms)
+                                         (and universal-stalemate-closeout-push? (null? vis-prod-th-pts)))
                                      (not (pad-cleared-in-reg? bx by)))
                                 (cons (cons bx by) acc)
                                 acc))
                           owm-confirmed-th-pts)]
-                     [all-cands (dedup-sweep-pts (append vis-prod-th-pts owm-prod-th-pts))])
+                     [all-cands (dedup-sweep-pts (append vis-prod-th-pts vis-any-bldg-pts owm-prod-th-pts))])
                 (and (pair? all-cands)
                      (let ([best (argmin (lambda (pt) (dist2d cx cy (car pt) (cdr pt))) all-cands)])
                        (if (and near-armed-e
+                                (not universal-stalemate-closeout-push?)
                                 (fl< (dist2d cx cy (fp-entry-x near-armed-e) (fp-entry-y near-armed-e))
                                      (dist2d cx cy (car best) (cdr best))))
                            #f
@@ -8690,6 +8897,7 @@
               (not early-wipe-disengage-active?)
               (not defend-outnumbered-disengage?)
               (not tvt-late-closeout-push?) ; W54-P1-5A (#5186466): >=22:00 ahead TvT army breaks passive standoff into closeout push!
+              (not universal-stalemate-closeout-push?) ; W65-P0-1 (#5188633): universal stalemate closeout breaks passive hold!
               sq-own-tank-backed?
               (fl>= sq-own-tank-min-enemy-dist 5.5) ; physics: >=5.5t enemy clearance from our Tanks (not overrun)
               (or (fl>= sim-trade-ratio 0.50) ; governor-param: >=0.50x trade holds Tank line; <0.50x wipe still retreats
@@ -8699,12 +8907,22 @@
                   (and (memq raw-rec '(retreat standoff))
                        (>= (max eval-vis-sieged-tanks sq-own-tank-vis-sieged-18t) 1))))) ; physics: enemy Sieged Tanks present -> hold sieged line instead of unsiege-retreat
 
-       ;; W63-P1-3 (#5189677/#5190008): Midgame Off-Base Drip-Feed Cohesion Guard
-       ;; When off-base 'main-army is moving into a nearby enemy combat force (>=8.0 sup within 28.0t)
-       ;; while local allied combat supply at the front (<12.0t of vanguard) is fragmented (<0.70 of total
-       ;; mobile combat supply OR trailing >=6.0-sup reinforcements sit >14.0t behind) and does not already
+       ;; W63-P1-3 (#5189677/#5190008) & W65-P0-1 (#5187373/#5187628): Midgame Off-Base Drip-Feed Cohesion Guard
+       ;; When off-base 'main-army is moving into a nearby enemy combat force (>=6.0 sup, or >=4.0 vs Tank/Cyclone/Mine
+       ;; within 28.0t) while local allied combat supply at the front (<12.0t of vanguard) is fragmented (<0.75 of total
+       ;; mobile combat supply OR trailing >=4.0..6.0-sup reinforcements sit >12.0t behind) and does not already
        ;; overwhelm the nearby enemy (>=1.35x), hold in 'stage at the forward muster point to regroup!
-       ;; Home defense, early cheese-commit, skirmish-mode, and endgame closeout stay 100% unblocked.
+       ;; Home defense, early cheese-commit, skirmish-mode, and endgame/stalemate closeouts stay 100% unblocked.
+       (define enemy-siege-cyclone-mine-28t?
+         (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) sq-vx sq-vy 28.0))]) ; physics: 28.0t Tank/Cyclone/Mine kill-zone scan
+           (and (not (entry-is-hallucination? ee))
+                (memq (fp-entry-sym ee)
+                      '(siege-tank-sieged siege-tank cyclone widow-mine-burrowed widow-mine
+                        lurker-burrowed lurker-mp-burrowed)))))
+       (define offbase-drip-min-enemy-sup
+         (if enemy-siege-cyclone-mine-28t? 4.0 OFFBASE-DRIP-FEED-MIN-ENEMY-SUP)) ; pro-data: >=4.0 sup vs Tank/Cyclone/Mine, else >=6.0
+       (define offbase-drip-min-trail-reinf-sup
+         (if enemy-siege-cyclone-mine-28t? 4.0 CONVOY-MIN-SUPPLY)) ; pro-data: >=4.0 sup Zerg Hatchery / Protoss Warp-In wave vs Tank/Cyclone/Mine
        (define-values (offbase-drip-feed-muster-hold? offbase-drip-feed-muster-anchor)
          (if (not (and (eq? sid 'main-army)
                        (not skirmish-mode?)
@@ -8719,16 +8937,18 @@
                        (not winning-endgame-sweep-active?)
                        (not winning-sweep-force-commit?)
                        (not zero-army-endgame-cleanup?)
+                       (not late-zero-mobile-closeout?)
                        (not enemy-ths-cleared?)
                        (not prolonged-mined-out-silence?)
                        (not tvt-late-closeout-push?)
+                       (not universal-stalemate-closeout-push?)
                        (not early-wipe-disengage-active?)
                        (not defend-outnumbered-disengage?)
                        (not burrowed-mine-melee-hold?)
                        (not (eq? posture 'cheese-commit))
                        (< sup-used-int 188) ; pro-data: midgame <188/200 supply off-base drip-feed guard; maxout armies commit freely
                        (fl<= vanguard-enemy-dist PRECONTACT-COHESION-MAX-DIST)
-                       (fl>= local-vis-enemy-threat-sup OFFBASE-DRIP-FEED-MIN-ENEMY-SUP)))
+                       (fl>= local-vis-enemy-threat-sup offbase-drip-min-enemy-sup)))
              (begin
                (when (eq? sid 'main-army)
                  (hash-remove! v-sweep-ht 'offbase-drip-hold-since))
@@ -8757,7 +8977,7 @@
                      (if (fl> total-mobile-sup 0.0) (fl/ front-12t-sup total-mobile-sup) 1.0)]
                     [trailing-reinf-far?
                      (and (pair? reinf-mobile-ents)
-                          (fl>= reinf-mobile-sup CONVOY-MIN-SUPPLY)
+                          (fl>= reinf-mobile-sup offbase-drip-min-trail-reinf-sup)
                           (fl> (dist2d rcx-now rcy-now sq-vx sq-vy) OFFBASE-DRIP-FEED-TRAIL-DIST))]
                     [trailing-main-far?
                      (fl< (if (fl> main-combat-sup 0.0) (fl/ front-12t-sup main-combat-sup) 1.0)
@@ -8836,7 +9056,7 @@
               main-unbreached-22?
               (not core-th-critically-breached?)
               (not pure-weaponless-caster-squad?)
-              (not (sim-verdict-blocked-by-stealth? verdict0))
+              (not eff-stealth-blocked?)
               (not tank-line-suicide-hold?)
               (not ling-cannon-wall-hold?)
               (not pf-melee-suicide-hold?)
@@ -8866,10 +9086,12 @@
             (if (eq? defend-outnumbered-next-state 'retreat) 'retreat 'standoff)]
            [pure-weaponless-caster-squad?
             (if caster-retreat-latched? 'retreat 'standoff)]
-           [precontact-cohesion-hold?
-            'standoff]
+           [universal-stalemate-closeout-push?
+            'commit]
            [tvt-late-closeout-push?
             'commit]
+           [precontact-cohesion-hold?
+            'standoff]
            [tvt-tank-line-stage-hold?
             'standoff]
            [(and outer-siege-regroup?
@@ -8888,7 +9110,7 @@
                 'retreat
                 'standoff)]
            [(and fortified-redirect-xy
-                 (not (sim-verdict-blocked-by-stealth? verdict0)))
+                 (not eff-stealth-blocked?))
             'commit]
            [viking-capital-air-muster-hold?
             (if (and can-retreat-here? (fl<= vanguard-enemy-dist 15.0)) ; physics: <=15.0t inside Tempest range pulls Vikings back
@@ -8954,6 +9176,7 @@
 
        (define decisive-cortex-drive?
          (or winning-sweep-force-commit?
+             universal-stalemate-closeout-push?
              tvt-late-closeout-push?
              (and (not midgame-blind-push-caution?)
                   (or (eq? posture 'cheese-commit)
@@ -9227,7 +9450,7 @@
         (define next-state
           (cond
             [cliff-reaper-melee-anchor 'stage]
-            [winning-sweep-force-commit? 'commit]
+            [(or winning-sweep-force-commit? universal-stalemate-closeout-push?) 'commit]
             [(eq? sid 'reinforce-staging)
              (void convoy-staged-at-rear-pocket?)
              (define reinf-offbase-target-hot?
@@ -9315,6 +9538,7 @@
                    (fl< sup safety-floor)
                    (not timing-go?)
                    (not tvt-late-closeout-push?)
+                   (not universal-stalemate-closeout-push?)
                    (fl< g-swp 0.85))) ; governor-param: maxed sweep overrides stale hold lock
             (define forward-deployed-no-rear-convoy?
               (and (not own-terr?)
@@ -9465,14 +9689,14 @@
                  [early-wipe-disengage-active? 'retreat]
                  [defend-outnumbered-disengage? defend-outnumbered-next-state]
                  [(or tvt-tank-line-stage-hold?
-                      (and tank-line-suicide-hold? (not (and tvt-late-closeout-push? sq-own-tank-backed?)))
-                      ling-cannon-wall-hold?
-                      pf-melee-suicide-hold?
-                      deathball-engagement-hold?
-                      viking-capital-air-muster-hold?
-                      burrowed-mine-melee-hold?
-                      upgrade-deficit-commit-hold?
-                      precontact-cohesion-hold?
+                      (and tank-line-suicide-hold? (not (and tvt-late-closeout-push? sq-own-tank-backed?)) (not universal-stalemate-closeout-push?))
+                      (and ling-cannon-wall-hold? (not universal-stalemate-closeout-push?))
+                      (and pf-melee-suicide-hold? (not universal-stalemate-closeout-push?))
+                      (and deathball-engagement-hold? (not universal-stalemate-closeout-push?))
+                      (and viking-capital-air-muster-hold? (not universal-stalemate-closeout-push?))
+                      (and burrowed-mine-melee-hold? (not universal-stalemate-closeout-push?))
+                      (and upgrade-deficit-commit-hold? (not universal-stalemate-closeout-push?))
+                      (and precontact-cohesion-hold? (not tvt-late-closeout-push?) (not universal-stalemate-closeout-push?))
                       offbase-drip-feed-muster-hold?)
                   (if (and (eq? eff-rec 'retreat) can-retreat-here?) 'retreat 'stage)]
                  [(and (eq? eff-rec 'retreat)
@@ -9517,7 +9741,7 @@
                            (not ling-cannon-wall-hold?)
                            (not pf-melee-suicide-hold?)
                            (not upgrade-deficit-commit-hold?)
-                           (not precontact-cohesion-hold?)
+                           (not (and precontact-cohesion-hold? (not tvt-late-closeout-push?) (not universal-stalemate-closeout-push?)))
                            (fl>= sim-trade-ratio 0.90)) ; governor-param: >=0.90x trade commits cleanly; else stages to group
                       'commit
                       'stage)]
@@ -9548,7 +9772,7 @@
                   (if (and (eq? eff-rec 'commit)
                            (fl>= sim-trade-ratio DEFEND-OUTNUMBERED-EXIT-PARITY)
                            (not safety-hold-lock?)
-                           (not precontact-cohesion-hold?))
+                           (not (and precontact-cohesion-hold? (not tvt-late-closeout-push?) (not universal-stalemate-closeout-push?))))
                       'commit
                       'stage)]
                  [(and (not outer-siege-regroup?)
@@ -9729,6 +9953,7 @@
               (not winning-sweep-force-commit?)
               (not zero-army-endgame-cleanup?)
               (not late-zero-mobile-closeout?)
+              (not universal-stalemate-closeout-push?)
               (not (and (>= frame 37632) ; pro-data: >=28:00 late-game closeout bypass (#5188634)
                         (fl>= ally-army-sup-sweep 60.0) ; pro-data: >=60.0 allied combat supply
                         (fl< vis-enemy-mobile-sup 8.0) ; pro-data: <8.0 visible enemy mobile combat supply

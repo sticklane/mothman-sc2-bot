@@ -1201,6 +1201,49 @@
                       (hash-ref sn-flyby 'est-workers)
                       (hash-ref sn-0kill 'est-workers))))
 
+;; =============================================================================
+;; Group 12: Wave 65 W65-P0-1 -- Unloaded Weaponless Transport De-Inflation
+;; =============================================================================
+(printf "\n=== Group 12: Wave 65 W65-P0-1 Weaponless Transport De-Inflation ===\n")
+
+(let* ([t-bldgs (list (hasheq 'id 12001 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'build-progress 1.0)
+                      (hasheq 'id 12002 'type 'starport        'x 152.0 'y 152.0 'hp 1300 'build-progress 1.0))]
+       [empty-meds
+        (for/list ([i (in-range 20)])
+          (hasheq 'id (+ 12100 i) 'type 'medivac 'x (+ 120.0 (* 0.5 i)) 'y 120.0
+                  'hp 150 'max-hp 150 'flying? #t 'cargo-space-taken 0))]
+       [empty-prisms
+        (list (hasheq 'id 12201 'type 'warp-prism         'x 125.0 'y 125.0 'hp 180 'max-hp 180 'flying? #t 'cargo-space-taken 0)
+              (hasheq 'id 12202 'type 'warp-prism-phasing 'x 126.0 'y 125.0 'hp 180 'max-hp 180 'flying? #t 'cargo-space-taken 0))]
+       [loaded-med
+        (list (hasheq 'id 12301 'type 'medivac 'x 120.0 'y 120.0
+                      'hp 150 'max-hp 150 'flying? #t 'cargo-space-taken 8))]
+       [owm-empty-t (make-opponent-world-model 'Terran)]
+       [s-empty-t (step-opponent-world-model! owm-empty-t (mk-obs 36000 'Terran '() t-bldgs empty-meds))]
+       [owm-empty-p (make-opponent-world-model 'Protoss)]
+       [s-empty-p (step-opponent-world-model! owm-empty-p (mk-obs 36000 'Protoss '() '() empty-prisms))]
+       [owm-loaded (make-opponent-world-model 'Terran)]
+       [s-loaded (step-opponent-world-model! owm-loaded (mk-obs 12000 'Terran '() t-bldgs loaded-med))])
+  (check-true "w65-p0-1-owm-20-unloaded-medivacs-contribute-zero-known-army"
+              (and (<= (opponent-world-summary-known-army-supply s-empty-t) 0.01)
+                   (<= (opponent-world-summary-known-army-value s-empty-t) 0.01))
+              (format "empty-meds known=(sup=~a val=~a believed=~a)"
+                      (opponent-world-summary-known-army-supply s-empty-t)
+                      (opponent-world-summary-known-army-value s-empty-t)
+                      (opponent-world-summary-believed-total-army-value s-empty-t)))
+  (check-true "w65-p0-1-owm-unloaded-warp-prisms-contribute-zero-known-army"
+              (and (<= (opponent-world-summary-known-army-supply s-empty-p) 0.01)
+                   (<= (opponent-world-summary-known-army-value s-empty-p) 0.01))
+              (format "empty-prisms known=(sup=~a val=~a)"
+                      (opponent-world-summary-known-army-supply s-empty-p)
+                      (opponent-world-summary-known-army-value s-empty-p)))
+  (check-true "w65-p0-1-owm-loaded-medivac-negative-control-counts-cargo"
+              (and (>= (opponent-world-summary-known-army-supply s-loaded) 8.0)
+                   (>= (opponent-world-summary-known-army-value s-loaded) 400.0))
+              (format "loaded-med known=(sup=~a val=~a)"
+                      (opponent-world-summary-known-army-supply s-loaded)
+                      (opponent-world-summary-known-army-value s-loaded))))
+
 (printf "\n=== Results: ~a/~a passed (~a failed) ===\n"
         pass-count (+ pass-count fail-count) fail-count)
 (unless (= fail-count 0)

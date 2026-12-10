@@ -486,6 +486,8 @@
                       proxy-xy proxy-xy-resolved opening-viability
                       proxy-wp proxy-worker-tags proxy-worker-reached-wp
                       dispatched-proxy-builder-tags proxy-builder-deaths
+                      proxy-replacement-dispatched-cnt proxy-replacement-needed?
+                      proxy-in-base-redirect?
                       proxy-built-any? committed? commit-frame commit-sec pulled-worker-tags
                       fallback-triggered? cannon-pylon-deaths cannon-pylon-prev-cnt
                       prism-last-phase-frame nydus-spotter-ov-id proxy-spine-pivoted?
@@ -1165,6 +1167,82 @@
      ;;   (b) >=2 enemy combat units invade our Main/Natural perimeter before the proxy produces,
      ;; immediately releasing worker-cap/max-bases into :follow-up macro while preserving W48-OPEN-1
      ;; whenever the proxy building IS alive/constructing and home is safe.
+     (define oledger-sync (live-bot-runtime-order-ledger rt))
+     (define ctable-sync (rt-construction-table rt))
+     (define cur-proxy-wtags
+       (let ([v (hash-ref cst 'proxy-worker-tags '())]) (if (list? v) v '())))
+     (define prev-dispatched-pbuilders
+       (let ([v (hash-ref cst 'dispatched-proxy-builder-tags '())]) (if (list? v) v '())))
+     (define all-dispatched-pbuilders
+       (remove-duplicates
+        (filter (lambda (t) (and (exact-integer? t) (> t 0))) ; physics: positive SC2 worker tags
+                (append prev-dispatched-pbuilders cur-proxy-wtags))
+        =))
+     (when (pair? all-dispatched-pbuilders)
+       (hash-set! cst 'dispatched-proxy-builder-tags all-dispatched-pbuilders))
+     (define alive-wmap-sync (make-hasheqv))
+     (for ([u (in-list ally-u-sync)]
+           #:when (and (hash? u) (> (safe-nonneg-int (hash-ref u 'id 0) 0) 0))) ; physics: >0 alive unit tag
+       (hash-set! alive-wmap-sync (safe-nonneg-int (hash-ref u 'id 0) 0) u)) ; physics: >0 alive unit tag
+     (define dead-proxy-builders-sync
+       (if (and (pair? all-dispatched-pbuilders) (pair? ally-u-sync))
+           (count (lambda (wid) (not (hash-has-key? alive-wmap-sync wid)))
+                  all-dispatched-pbuilders)
+           0)) ; physics: 0 dead proxy builders when none dispatched
+     (hash-set! cst 'proxy-builder-deaths dead-proxy-builders-sync)
+     (define repl-disp-cnt-sync
+       (safe-nonneg-int (hash-ref cst 'proxy-replacement-dispatched-cnt 0) 0))
+     (define active-proxy-build-order?
+       (and proxy-spec?
+            (or (pair? in-transit-fwd-bldgs)
+                (for/or ([(_ck crec) (in-hash ctable-sync)] #:when (vector? crec))
+                  (define c-state (vector-ref crec 0)) ; governor-param: slot 0 lifecycle state
+                  (define c-sym (vector-ref crec 1)) ; governor-param: slot 1 structure symbol
+                  (define c-wid (vector-ref crec 3)) ; governor-param: slot 3 builder worker tag
+                  (define c-tx (vector-ref crec 5)) ; governor-param: slot 5 target X
+                  (define c-ty (vector-ref crec 6)) ; governor-param: slot 6 target Y
+                  (and (memq c-state '(walking-to-reveal issued-build under-construction)) ; physics: include active walking proxy builder (#5186054)
+                       (hash-has-key? alive-wmap-sync c-wid)
+                       (or (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t)) ; governor-param: slot 11 explicit proxy flag
+                           (ally-forward-or-proxy-structure?
+                            (hasheq 'type c-sym 'x c-tx 'y c-ty)
+                            home-xy-sync nat-xy-sync pxy))))
+                (let ([pbe (hash-ref (rt-l2-scratch rt) 'v2-pending-build-escrow #f)])
+                  (and (vector? pbe)
+                       (>= (vector-length pbe) 4)
+                       (hash-has-key? alive-wmap-sync (vector-ref pbe 1)) ; governor-param: slot 1 escrow builder tag
+                       (or (and (> (vector-length pbe) 7) (eq? (vector-ref pbe 7) #t)) ; governor-param: slot 7 proxy flag
+                           (ally-forward-or-proxy-structure?
+                            (hasheq 'type (vector-ref pbe 0) 'x (vector-ref pbe 2) 'y (vector-ref pbe 3))
+                            home-xy-sync nat-xy-sync pxy))))
+                (and oledger-sync
+                     (for/or ([rs (in-list (in-progress-order-ledger-reserved-sites oledger-sync))])
+                       (define r-wid (reserved-build-site-builder-id rs))
+                       (define rw (hash-ref alive-wmap-sync r-wid #f))
+                       (and (> (reserved-build-site-expires-frame rs) frame)
+                            rw
+                            (cheese-worker-has-active-build-cmd? rw oledger-sync)
+                            (ally-forward-or-proxy-structure?
+                             (hasheq 'type (reserved-build-site-bldg-sym rs)
+                                     'x (reserved-build-site-x rs)
+                                     'y (reserved-build-site-y rs))
+                             home-xy-sync nat-xy-sync pxy))))
+                (for/or ([pw (in-list cur-proxy-wtags)])
+                  (define pwu (hash-ref alive-wmap-sync pw #f))
+                  (and (hash? pwu)
+                       (real? (hash-ref pwu 'x #f))
+                       (real? (hash-ref pwu 'y #f))
+                       (let ([wx (exact->inexact (hash-ref pwu 'x base-x-sync))]
+                             [wy (exact->inexact (hash-ref pwu 'y base-y-sync))])
+                         (or (>= repl-disp-cnt-sync 1) ; physics: alive dispatched replacement proxy worker en route
+                             (= (safe-nonneg-int (hash-ref pwu 'order-ability-id 0) 0) 16) ; physics: 16 = MOVE walking to proxy
+                             (and (pair? pxy) (fl<= (fast-dist2d wx wy (exact->inexact (car pxy)) (exact->inexact (cdr pxy))) 40.0)) ; physics: <=40.0t approaching proxy site
+                             (and (fl> (fast-dist2d wx wy base-x-sync base-y-sync) 28.0) ; physics: >28.0t outside Main
+                                  (fl> (fast-dist2d wx wy nat-x-sync nat-y-sync) 22.0)))))) ; physics: >22.0t outside Natural
+                (for/or ([u (in-list ally-u-sync)] #:when (hash? u))
+                  (and (memq (fast-canonical-unit-sym (unit-type-sym u)) '(scv probe drone))
+                       (cheese-worker-active-build-at-proxy?
+                        u oledger-sync home-xy-sync nat-xy-sync pxy all-dispatched-pbuilders))))))
      (define proxy-sig-prod-syms
        (if (and proxy-spec?
                 (not (eq? (cheese-build-spec-proxy-kind cspec) 'nydus-main)))
@@ -1172,17 +1250,6 @@
             (filter (lambda (s) (not (memq s '(pylon shield-battery supply-depot))))
                     (map fast-canonical-structure-sym (cheese-build-spec-proxy-buildings cspec))))
            '()))
-     (define proxy-sig-bldg-started?
-       (and (pair? proxy-sig-prod-syms)
-            (or (for/or ([b (in-list placed-fwd-bldgs)])
-                  (memq (fast-canonical-structure-sym (unit-type-sym b)) proxy-sig-prod-syms))
-                (for/or ([b (in-list all-ally-bldgs-sync)]
-                         #:when (and (hash? b)
-                                     (not (eq? (hash-ref b 'in-transit? #f) #t))
-                                     (fl> (exact->inexact (hash-ref b 'build-progress 1.0)) 0.0))) ; physics: >0.0 placed foundation progress
-                  (define bs (fast-canonical-structure-sym (unit-type-sym b)))
-                  (and (memq bs proxy-sig-prod-syms)
-                       (memq bs '(stargate robotics-facility dark-shrine factory starport)))))))
      (define home-invading-enemy-combat-cnt-sync
        (for/sum ([e (in-list enemy-u-sync)]
                  #:when (and (hash? e)
@@ -1200,6 +1267,67 @@
                  (fl<= (fast-dist2d ex ey nat-x-sync nat-y-sync) 20.0)) ; physics: <=20.0t Natural invasion perimeter
              1 ; physics: +1 invading enemy combat unit
              0))) ; physics: 0 outside home perimeter
+     (define home-unbreached-sync?
+       (= home-invading-enemy-combat-cnt-sync 0)) ; physics: 0 invading enemy combat units at home
+     (define non-cannon-nydus-proxy?
+       (and proxy-spec?
+            (not (eq? (cheese-build-spec-proxy-kind cspec) 'nydus-main))
+            (not (eq? (cheese-build-spec-proxy-kind cspec) 'close-cannon))))
+     (define proxy-sig-bldg-started-base?
+       (and (pair? proxy-sig-prod-syms)
+            (or (for/or ([b (in-list placed-fwd-bldgs)])
+                  (memq (fast-canonical-structure-sym (unit-type-sym b)) proxy-sig-prod-syms))
+                (for/or ([b (in-list all-ally-bldgs-sync)]
+                         #:when (and (hash? b)
+                                     (not (eq? (hash-ref b 'in-transit? #f) #t))
+                                     (fl> (exact->inexact (hash-ref b 'build-progress 1.0)) 0.0))) ; physics: >0.0 placed foundation progress
+                  (define bs (fast-canonical-structure-sym (unit-type-sym b)))
+                  (and (memq bs proxy-sig-prod-syms)
+                       (memq bs '(stargate robotics-facility dark-shrine factory starport)))))))
+     (define proxy-in-base-redirect-sync?
+       (or (eq? (hash-ref cst 'proxy-in-base-redirect? #f) #t)
+           (and non-cannon-nydus-proxy?
+                (not proxy-sig-bldg-started-base?)
+                (not (pair? placed-fwd-bldgs))
+                home-unbreached-sync?
+                (>= dead-proxy-builders-sync 1)
+                (or (>= dead-proxy-builders-sync 2) ; pro-data: replacement proxy builder died -> redirect in-base (#5187628)
+                    (and (fl>= elapsed-sec 105.0) ; pro-data: >=1:45 (105s) late builder death redirects to in-base (#5187628)
+                         (not active-proxy-build-order?))))))
+     (when proxy-in-base-redirect-sync?
+       (hash-set! cst 'proxy-in-base-redirect? #t))
+     (define proxy-sig-bldg-started?
+       (or proxy-sig-bldg-started-base?
+           (and proxy-in-base-redirect-sync?
+                (pair? proxy-sig-prod-syms)
+                (let ([rax-cnt
+                       (for/sum ([b (in-list all-ally-bldgs-sync)]
+                                 #:when (and (hash? b)
+                                             (not (eq? (hash-ref b 'in-transit? #f) #t))
+                                             (fl> (exact->inexact (hash-ref b 'build-progress 1.0)) 0.0) ; physics: >0.0 placed progress
+                                             (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'barracks)))
+                         1)]
+                      [gw-cnt
+                       (for/sum ([b (in-list all-ally-bldgs-sync)]
+                                 #:when (and (hash? b)
+                                             (not (eq? (hash-ref b 'in-transit? #f) #t))
+                                             (fl> (exact->inexact (hash-ref b 'build-progress 1.0)) 0.0) ; physics: >0.0 placed progress
+                                             (memq (fast-canonical-structure-sym (unit-type-sym b)) '(gateway warp-gate))))
+                         1)])
+                  (or (and (memq 'barracks proxy-sig-prod-syms) (>= rax-cnt 1))
+                      (and (memq 'gateway proxy-sig-prod-syms) (>= gw-cnt 2)))))))
+     (define single-dead-repl-window?
+       (and non-cannon-nydus-proxy?
+            (not proxy-sig-bldg-started?)
+            (not proxy-in-base-redirect-sync?)
+            (= dead-proxy-builders-sync 1)
+            (fl< elapsed-sec 105.0) ; pro-data: <1:45 (105s) single replacement proxy builder window (#5187628)
+            home-unbreached-sync?))
+     (hash-set! cst 'proxy-replacement-needed?
+                (and single-dead-repl-window?
+                     (< repl-disp-cnt-sync 1)
+                     (not active-proxy-build-order?)
+                     (not (pair? placed-fwd-bldgs))))
      ;; W63-P0-1 (#5187476/#5187477/#5187702): When a vc proxy build already has a warping proxy
      ;; Pylon/Barracks/Gateway (or completed proxy Barracks/Gateway, or completed proxy Pylon with
      ;; a live proxy worker within 32.0t / in-transit forward build) AND 0 home breach, extend the
@@ -1229,10 +1357,14 @@
                    (or warping?
                        (memq bsym '(barracks gateway))
                        has-live-worker-near?)))))
-     (hash-set! cst 'proxy-foundation-active? proxy-foundation-active-safe-sync?)
+     (define proxy-grace-active-sync?
+       (or proxy-foundation-active-safe-sync?
+           (and proxy-in-base-redirect-sync? home-unbreached-sync?)
+           (and single-dead-repl-window? home-unbreached-sync?)))
+     (hash-set! cst 'proxy-foundation-active? proxy-grace-active-sync?)
      (define vc-pre-spawn-stall-fr-sync
-       (if proxy-foundation-active-safe-sync?
-           3584 ; pro-data: >=2:40 (3584f = 3024 + 560f) extended stall grace for warping/active proxy foundation
+       (if proxy-grace-active-sync?
+           3584 ; pro-data: >=2:40 (3584f = 3024 + 560f) extended stall grace for active proxy foundation or in-base redirect
            3024)) ; pro-data: >=2:15 (3024f) base pre-spawn proxy-stall bailout (#5185191/#5184886)
      (define vc-pre-spawn-proxy-stall-bailout?
        (and proxy-spec?
@@ -1360,80 +1492,6 @@
                 (and (fl>= elapsed-sec 95.0) ; pro-data: 1:35 dead-probe cannon abort
                      (>= cannon-pylon-deaths-sync 2) ; governor-param: >=2 dead Pylons
                      (not has-live-proxy-probe-sync?)))))
-     ;; Unified active constructing/in-transit proxy builder detection + continuous physical
-     ;; Opening Viability (`P_viable` in `[0.0, 1.0]`) replacing hardcoded timer cliffs.
-     (define oledger-sync (live-bot-runtime-order-ledger rt))
-     (define ctable-sync (rt-construction-table rt))
-     (define cur-proxy-wtags
-       (let ([v (hash-ref cst 'proxy-worker-tags '())]) (if (list? v) v '())))
-     (define prev-dispatched-pbuilders
-       (let ([v (hash-ref cst 'dispatched-proxy-builder-tags '())]) (if (list? v) v '())))
-     (define all-dispatched-pbuilders
-       (remove-duplicates
-        (filter (lambda (t) (and (exact-integer? t) (> t 0))) ; physics: positive SC2 worker tags
-                (append prev-dispatched-pbuilders cur-proxy-wtags))
-        =))
-     (when (pair? all-dispatched-pbuilders)
-       (hash-set! cst 'dispatched-proxy-builder-tags all-dispatched-pbuilders))
-     (define alive-wmap-sync (make-hasheqv))
-     (for ([u (in-list ally-u-sync)]
-           #:when (and (hash? u) (> (safe-nonneg-int (hash-ref u 'id 0) 0) 0))) ; physics: >0 alive unit tag
-       (hash-set! alive-wmap-sync (safe-nonneg-int (hash-ref u 'id 0) 0) u)) ; physics: >0 alive unit tag
-     (define dead-proxy-builders-sync
-       (if (and (pair? all-dispatched-pbuilders) (pair? ally-u-sync))
-           (count (lambda (wid) (not (hash-has-key? alive-wmap-sync wid)))
-                  all-dispatched-pbuilders)
-           0)) ; physics: 0 dead proxy builders when none dispatched
-     (hash-set! cst 'proxy-builder-deaths dead-proxy-builders-sync)
-     (define active-proxy-build-order?
-       (and proxy-spec?
-            (or (pair? in-transit-fwd-bldgs)
-                (for/or ([(_ck crec) (in-hash ctable-sync)] #:when (vector? crec))
-                  (define c-state (vector-ref crec 0)) ; governor-param: slot 0 lifecycle state
-                  (define c-sym (vector-ref crec 1)) ; governor-param: slot 1 structure symbol
-                  (define c-wid (vector-ref crec 3)) ; governor-param: slot 3 builder worker tag
-                  (define c-tx (vector-ref crec 5)) ; governor-param: slot 5 target X
-                  (define c-ty (vector-ref crec 6)) ; governor-param: slot 6 target Y
-                  (and (memq c-state '(walking-to-reveal issued-build under-construction)) ; physics: include active walking proxy builder (#5186054)
-                       (hash-has-key? alive-wmap-sync c-wid)
-                       (or (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t)) ; governor-param: slot 11 explicit proxy flag
-                           (ally-forward-or-proxy-structure?
-                            (hasheq 'type c-sym 'x c-tx 'y c-ty)
-                            home-xy-sync nat-xy-sync pxy))))
-                (let ([pbe (hash-ref (rt-l2-scratch rt) 'v2-pending-build-escrow #f)])
-                  (and (vector? pbe)
-                       (>= (vector-length pbe) 4)
-                       (hash-has-key? alive-wmap-sync (vector-ref pbe 1)) ; governor-param: slot 1 escrow builder tag
-                       (or (and (> (vector-length pbe) 7) (eq? (vector-ref pbe 7) #t)) ; governor-param: slot 7 proxy flag
-                           (ally-forward-or-proxy-structure?
-                            (hasheq 'type (vector-ref pbe 0) 'x (vector-ref pbe 2) 'y (vector-ref pbe 3))
-                            home-xy-sync nat-xy-sync pxy))))
-                (and oledger-sync
-                     (for/or ([rs (in-list (in-progress-order-ledger-reserved-sites oledger-sync))])
-                       (define r-wid (reserved-build-site-builder-id rs))
-                       (define rw (hash-ref alive-wmap-sync r-wid #f))
-                       (and (> (reserved-build-site-expires-frame rs) frame)
-                            rw
-                            (cheese-worker-has-active-build-cmd? rw oledger-sync)
-                            (ally-forward-or-proxy-structure?
-                             (hasheq 'type (reserved-build-site-bldg-sym rs)
-                                     'x (reserved-build-site-x rs)
-                                     'y (reserved-build-site-y rs))
-                             home-xy-sync nat-xy-sync pxy))))
-                (for/or ([pw (in-list cur-proxy-wtags)])
-                  (define pwu (hash-ref alive-wmap-sync pw #f))
-                  (and (hash? pwu)
-                       (real? (hash-ref pwu 'x #f))
-                       (real? (hash-ref pwu 'y #f))
-                       (let ([wx (exact->inexact (hash-ref pwu 'x base-x-sync))]
-                             [wy (exact->inexact (hash-ref pwu 'y base-y-sync))])
-                         (or (and (pair? pxy) (fl<= (fast-dist2d wx wy (exact->inexact (car pxy)) (exact->inexact (cdr pxy))) 40.0)) ; physics: <=40.0t approaching proxy site
-                             (and (fl> (fast-dist2d wx wy base-x-sync base-y-sync) 28.0) ; physics: >28.0t outside Main
-                                  (fl> (fast-dist2d wx wy nat-x-sync nat-y-sync) 22.0)))))) ; physics: >22.0t outside Natural
-                (for/or ([u (in-list ally-u-sync)] #:when (hash? u))
-                  (and (memq (fast-canonical-unit-sym (unit-type-sym u)) '(scv probe drone))
-                       (cheese-worker-active-build-at-proxy?
-                        u oledger-sync home-xy-sync nat-xy-sync pxy all-dispatched-pbuilders))))))
      ;; Enemy home-cheese / cannon-rush / severe home worker collapse abort -> full defensive macro!
      (define enemy-home-cheese-abort?
        (or (and (fl< elapsed-sec 300.0) ; physics: early-game home cheese window (< 5:00)
@@ -1540,7 +1598,10 @@
          [else
           (cond
             [cannon-deadlock-fallback? 0.10] ; governor-param: 0.10 stalled close-cannon viability
+            [(and proxy-in-base-redirect-sync? proxy-sig-bldg-started?) 0.68] ; governor-param: 0.68 active in-base redirected tech viability (#5187628)
             [active-proxy-build-order? 0.70] ; governor-param: 0.70 active BUILD_* / walking proxy constructor floor
+            [(and single-dead-repl-window? (< repl-disp-cnt-sync 1)) 0.48] ; governor-param: 0.48 grace to dispatch 1 replacement proxy builder (<105s) (#5187628)
+            [(and proxy-in-base-redirect-sync? (fl< elapsed-sec (flmax 150.0 (fl- hit-min-sec-sync 40.0)))) 0.55] ; governor-param: 0.55 in-base placement redirect viability (#5187628)
             [else
              (define t-disp (exact->inexact (cheese-build-spec-proxy-dispatch-sec cspec)))
              (define walk-d
@@ -1554,7 +1615,10 @@
                    18.0 ; physics: 18.0s Nydus Worm emergence duration
                    (flmin 42.0 (flmax 28.0 (fl/ walk-d 2.8125))))) ; physics: 2.8125 tiles/s worker walk clamped to [28s, 42s]
              (define tech-prereq-floor
-               (if (and (fl>= t-disp 40.0) (= dead-proxy-builders-sync 0)) ; pro-data: tech-gated proxy (Stargate/Robo/Spine) waits for prereq build window (#5186054)
+               (if (and (fl>= t-disp 40.0)
+                        (or (= dead-proxy-builders-sync 0)
+                            single-dead-repl-window?
+                            proxy-in-base-redirect-sync?)) ; pro-data: tech-gated proxy preserves prereq build runway on 1st builder death / in-base redirect (#5186054/#5187628)
                    (fl- hit-min-sec-sync 55.0) ; pro-data: 55.0s pre-hit proxy tech construction runway
                    0.0))
              (define t-expect (flmax (fl+ (flmax 18.0 t-disp) walk-sec) tech-prereq-floor)) ; physics: dispatch + walk or tech-prereq floor
@@ -1711,9 +1775,12 @@
           ;; stop spending minerals on extra proxy cannons and pivot immediately into 2-base army!
           (hash-set! cst 'pulled-worker-tags '())
           (hash-set! cst 'proxy-worker-tags '()))
+        ;; Clear proxy worker tags cleanly once redirected to in-base placement.
+        (when proxy-in-base-redirect-sync?
+          (hash-set! cst 'proxy-worker-tags '()))
         ;; Release dead or idle finished proxy workers once forward structures are placed
         ;; and no active `BUILD_*` order remains on the worker, handing them back to home return.
-        (when (pair? cur-proxy-wtags)
+        (when (and (not proxy-in-base-redirect-sync?) (pair? cur-proxy-wtags))
           (define pb-sync (builds:lookup-playbook-by-id (cheese-build-spec-id cspec)))
           (define req-proxy-cnt-ht (make-hasheq))
           (when pb-sync
@@ -6666,6 +6733,7 @@
   (define pending-halted-resumes '())
   (define pending-scout-wid #f)
   (define pending-scout-commit #f)
+  (define pending-proxy-repl-wid #f)
   (define pending-return-wids '())
   (define pending-depot-lower-bids '())
   (define pending-scan-actor #f)
@@ -8357,6 +8425,9 @@
             (when (rt-cheese-mode? rt)
               (hash-set! (rt-cheese-state rt) 'proxy-xy pt))
             pt)))
+    (define proxy-in-base-redir-now?
+      (and (cheese-mode-active? rt)
+           (eq? (hash-ref (rt-cheese-state rt) 'proxy-in-base-redirect? #f) #t)))
 
     (define avail-min-after-escrow
       (max 0 (- (safe-nonneg-int (hash-ref obs 'minerals 0) 0) walking-escrow-min))) ; physics: deduct unpaid walking-builder mineral escrow
@@ -8425,7 +8496,7 @@
                'third (cons third-x third-y)
                'enemy-main (cons enemy-x enemy-y)
                'enemy-natural (cons enemy-exp-x enemy-exp-y)
-               'proxy proxy-pt
+               'proxy (if proxy-in-base-redir-now? (cons base-x base-y) proxy-pt)
                'proxy-foundation-active? (and (rt-cheese-mode? rt)
                                               (eq? (hash-ref (rt-cheese-state rt) 'proxy-foundation-active? #f) #t))
                'opening-viability opening-viability-now
@@ -9802,6 +9873,7 @@
         (and c-proxy?
              (or (memq cur-post-cb '(defend-rush defend-worker-rush))
                  cheese-followup-or-fallback?
+                 proxy-in-base-redir-now?
                  (= proxy-req-n 0) ; physics: active playbook no longer requests proxy of c-sym
                  (>= proxy-placed-n (if (> proxy-meta-cnt 0) proxy-meta-cnt proxy-req-n))))) ; physics: actual proxy copies satisfied
       (cond
@@ -10927,10 +10999,17 @@
                   (values ord sym clean-hint #f)))
             (unless skip-unpow-outer?
               (define eff-pdir
-                (if (and (eq? pdir 'proxy) (not (cheese-mode-active? rt)))
-                    'auto
-                    pdir))
-              (define raw-xy (resolve-structure-xy eff-sym eff-pdir eff-hint))
+                (cond
+                  [(and (eq? pdir 'proxy) (not (cheese-mode-active? rt)))
+                   'auto]
+                  [(and (eq? pdir 'proxy) proxy-in-base-redir-now?)
+                   'in-main-safe]
+                  [else pdir]))
+              (define eff-hint-redir
+                (if (and (eq? pdir 'proxy) proxy-in-base-redir-now?)
+                    #f
+                    eff-hint))
+              (define raw-xy (resolve-structure-xy eff-sym eff-pdir eff-hint-redir))
               (define snapped-away-from-outer?
                 (and rewiring-outer-pylon?
                      outer-tgt-pt
@@ -12097,6 +12176,33 @@
               (set! macro-intents (append (reverse icmds) macro-intents)))])]))
 
     ;; Translate Macro Energy Ability Decisions (`m2:macro-step-output-ability-decisions`)
+    ;; Single dead proxy builder resilience (<105s, unbreached home): dispatch at most 1
+    ;; replacement proxy worker to `proxy-pt` when no proxy build/walk is already in flight (#5187628).
+    (when (and (cheese-mode-active? rt)
+               (not proxy-in-base-redir-now?)
+               (eq? (hash-ref (rt-cheese-state rt) 'proxy-replacement-needed? #f) #t)
+               (< (safe-nonneg-int (hash-ref (rt-cheese-state rt) 'proxy-replacement-dispatched-cnt 0) 0) 1)
+               (not (ormap (lambda (pr)
+                             (and (vector? pr) (> (vector-length pr) 11) (eq? (vector-ref pr 11) #t)))
+                           pending-construction-commits))
+               (pair? proxy-pt) (real? (car proxy-pt)) (real? (cdr proxy-pt)))
+      (define rbw (pick-builder-worker (car proxy-pt) (cdr proxy-pt) #f))
+      (when rbw
+        (define rwid (hash-ref rbw 'id 0)) ; physics: 0 null tag
+        (when (> rwid 0) ; physics: >0 positive SC2 worker tag
+          (set! pending-proxy-repl-wid rwid)
+          (set! macro-intents
+                (cons (fp2:make-intent-cmd
+                       #:source 'macro-build
+                       #:priority 2 ; governor-param: P2 single replacement proxy worker dispatch
+                       #:squad-or-group-id 'base-build
+                       #:unit-tags (list rwid)
+                       #:ability-id 16 ; physics: AbilityId.MOVE = 16
+                       #:target-kind 'point
+                       #:target-x (exact->inexact (car proxy-pt))
+                       #:target-y (exact->inexact (cdr proxy-pt)))
+                      macro-intents)))))
+
     (define ab-decs (m2:macro-step-output-ability-decisions m-out))
     (when (hash? ab-decs)
       (case race
@@ -17236,10 +17342,12 @@
                (define fp8-1u-cnt (hash-ref l2s-rr 'v2-fp8-combat-1u-cmds 0))
                (define fp8-tot-cnt (hash-ref l2s-rr 'v2-fp8-combat-tot-cmds 0))
                (define fp8-combat-army-ge8? (>= (length ally-combat-list) 8)) ; sc2-constant: FP-8b >=8 combat army 1u batching rule
+               (define fp8-combat-recon-wps
+                 (if (and fp8-combat-army-ge8? (< fp8-tot-cnt 16)) 2 3)) ; sc2-constant: 2 shift-queued waypoints when combat batch count < 16 preserves <=20% FP-8b 1u share
                (define (fp8-combat-recon-headroom-ok? max-frac)
                  (or (not fp8-combat-army-ge8?)
-                     (< (/ (exact->inexact (+ fp8-1u-cnt 3)) ; physics: 3 shift-queued waypoints = 3 MOVE cmds
-                           (exact->inexact (max 20 (+ fp8-tot-cnt 3)))) ; sc2-constant: FP-8b 20-cmd minimum denominator floor
+                     (< (/ (exact->inexact (+ fp8-1u-cnt fp8-combat-recon-wps)) ; physics: N shift-queued waypoints = N MOVE cmds
+                           (exact->inexact (max 12 (+ fp8-tot-cnt fp8-combat-recon-wps)))) ; sc2-constant: FP-8b 12-cmd minimum denominator floor
                         max-frac)))
                (define chosen-u
                  (case race
@@ -17359,8 +17467,14 @@
                                 (if (placement:placement-in-playable-bounds? ox oy)
                                     (cons ox oy)
                                     pt)]
-                               [else pt]))])
-                     (values cid safe-wps #t)))))]
+                               [else pt]))]
+                           [final-wps
+                            (if (and fp8-combat-army-ge8?
+                                     (combat-unit-record? chosen-u)
+                                     (< fp8-combat-recon-wps (length safe-wps)))
+                                (take safe-wps fp8-combat-recon-wps)
+                                safe-wps)])
+                      (values cid final-wps #t)))))]
         [else (values #f '() #f)])))
   (define tac-excl-tags
     (for/fold ([s (let ([s0 (list->seteqv wt-scout-tags)])
@@ -18389,7 +18503,7 @@
                   (and (hash? b)
                        (>= (exact->inexact (hash-ref b 'build-progress (hash-ref b 'progress 1.0))) 0.999)
                        (memq (fast-canonical-structure-sym (unit-type-sym b)) '(hatchery lair hive))))
-                ally-bldgs)
+                (frame-perception-ally-ths step-fp))
         '()))
   (define stage5-ally-by-tag (frame-perception-ally-by-tag step-fp))
   (define (stage5-tactical-queen-creep-blocked? qtag)
@@ -18875,10 +18989,28 @@
           (define cst (rt-cheese-state rt))
           (define prev-p (let ([v (hash-ref cst 'dispatched-proxy-builder-tags '())]) (if (list? v) v '())))
           (unless (memv c-wid prev-p)
-            (hash-set! cst 'dispatched-proxy-builder-tags (cons c-wid prev-p)))
+            (hash-set! cst 'dispatched-proxy-builder-tags (cons c-wid prev-p))
+            (when (>= (safe-nonneg-int (hash-ref cst 'proxy-builder-deaths 0) 0) 1)
+              (hash-set! cst 'proxy-replacement-dispatched-cnt
+                         (add1 (safe-nonneg-int (hash-ref cst 'proxy-replacement-dispatched-cnt 0) 0)))
+              (hash-set! cst 'proxy-replacement-needed? #f)))
           (define prev-pw (let ([v (hash-ref cst 'proxy-worker-tags '())]) (if (list? v) v '())))
           (unless (memv c-wid prev-pw)
             (hash-set! cst 'proxy-worker-tags (cons c-wid prev-pw))))))
+    (when (and (exact-integer? pending-proxy-repl-wid)
+               (> pending-proxy-repl-wid 0)
+               (cheese-mode-active? rt)
+               (fp2:emitted-cmd-sig-present? emitted-sigs pending-proxy-repl-wid 16)) ; physics: 16 = MOVE
+      (define cst-pr (rt-cheese-state rt))
+      (define prev-p (let ([v (hash-ref cst-pr 'dispatched-proxy-builder-tags '())]) (if (list? v) v '())))
+      (unless (memv pending-proxy-repl-wid prev-p)
+        (hash-set! cst-pr 'dispatched-proxy-builder-tags (cons pending-proxy-repl-wid prev-p)))
+      (define prev-pw (let ([v (hash-ref cst-pr 'proxy-worker-tags '())]) (if (list? v) v '())))
+      (unless (memv pending-proxy-repl-wid prev-pw)
+        (hash-set! cst-pr 'proxy-worker-tags (cons pending-proxy-repl-wid prev-pw)))
+      (hash-set! cst-pr 'proxy-replacement-dispatched-cnt
+                 (add1 (safe-nonneg-int (hash-ref cst-pr 'proxy-replacement-dispatched-cnt 0) 0)))
+      (hash-set! cst-pr 'proxy-replacement-needed? #f))
     (for ([hrec (in-list pending-halted-resumes)])
       (define h-wid (vector-ref hrec 0)) ; governor-param: resume SCV tag slot
       (define h-aid (vector-ref hrec 1)) ; governor-param: SMART ability-id slot

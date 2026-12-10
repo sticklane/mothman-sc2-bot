@@ -61,11 +61,13 @@
                   squad-registry-squads
                   squad-registry-tag-owner
                   squad-registry-visited-sweep-pads
+                  squad-registry-tether-map
                   squad-registry-owner-of
                   squad-registry-tags-for
                   squad-registry-dispatch-counts
                   squad-record-state
                   set-squad-record-state!
+                  set-squad-record-state-entered-frame!
                   squad-record-objective-x
                   squad-record-objective-y
                   set-squad-record-objective-x!
@@ -92,6 +94,7 @@
          "audit-human-fairplay.rkt")
 
 (provide
+ CANONICAL-CANARY70-SCENARIOS
  CANONICAL-CANARY68-SCENARIOS
  CANONICAL-CANARY66-SCENARIOS
  CANONICAL-CANARY64-SCENARIOS
@@ -162,7 +165,7 @@
 (define CANARY-MAP-W 200)
 (define CANARY-MAP-H 200)
 
-(define CANONICAL-CANARY68-SCENARIOS
+(define CANONICAL-CANARY70-SCENARIOS
   '(zvt_210_marine_33_bane_lurker
     pvp_26_tempest_and_offscreen_robo
     tvt_8base_siege_tank_line
@@ -230,7 +233,11 @@
     w63_vc_proxy_sg_grace_protoss_8gate_scaling_and_tvp_3gate_chargelot_3b
     w63_endgame_zero_army_closeout_wm_358f_dwell_zerg_cg2_and_scbot_state_cg
     w64_pro_army_size_supply_density_stoichiometry_and_t3_unblock
-    w64_fp8_batching_viking_owm_guard_zerg_2b_cg2_and_p2_early_tech_throttle))
+    w64_fp8_batching_viking_owm_guard_zerg_2b_cg2_and_p2_early_tech_throttle
+    w65_empty_medivac_stalemate_closeout_and_detector_escort_widow_mine
+    w65_3rax_reaper_counter_1sg_escrow_pvt_cyclone_and_bio_medivac_floor))
+
+(define CANONICAL-CANARY68-SCENARIOS CANONICAL-CANARY70-SCENARIOS)
 
 (define CANONICAL-CANARY66-SCENARIOS CANONICAL-CANARY68-SCENARIOS)
 
@@ -1195,6 +1202,11 @@
   (when (eq? scenario-id 'w63_vc_proxy_sg_grace_protoss_8gate_scaling_and_tvp_3gate_chargelot_3b)
     (case subrun-id
       [(protoss_w63_vc_proxy_stargate_no_215_abort)
+       (set-rt-cheese-mode?! rt #t 'pvt-proxy-stargate-voidray)]
+      [else (void)]))
+  (when (eq? scenario-id 'w65_3rax_reaper_counter_1sg_escrow_pvt_cyclone_and_bio_medivac_floor)
+    (case subrun-id
+      [(protoss_w65_1sg_250m_150g_escrow_voidray_le_340)
        (set-rt-cheese-mode?! rt #t 'pvt-proxy-stargate-voidray)]
       [else (void)]))
   (define w
@@ -2287,6 +2299,36 @@
                [(or (= ab-id 23)
                     (and (= ab-id 16) (eq? tk 'point) (or (>= tx 100.0) (>= ty 100.0))))
                 (hash-update! sst-w 'w63-s66-closeout-fwd-cmds add1 0)])))
+         ;; Wave 65 Scenario 69 stalemate closeout & detector escort / Widow Mine watchers
+         (when (hash-ref sst-w 'w65-watch-stalemate-closeout #f)
+           (define ma-tags65 (hash-ref sst-w 'w65-s69-ma-tags '()))
+           (define m-cnt65 (count (lambda (t) (memv t ma-tags65)) tags))
+           (when (>= m-cnt65 4)
+             (cond
+               [(and (= ab-id 16) (eq? tk 'point) (< tx 78.0) (< ty 78.0))
+                (hash-update! sst-w 'w65-s69-closeout-back-violations add1 0)]
+               [(or (= ab-id 23)
+                    (and (= ab-id 16) (eq? tk 'point) (or (>= tx 98.0) (>= ty 98.0))))
+                (hash-update! sst-w 'w65-s69-closeout-fwd-cmds add1 0)])))
+         (when (hash-ref sst-w 'w65-watch-det-mine #f)
+           (define det-tag65 (hash-ref sst-w 'w65-s69-det-tag -1))
+           (define short-tags65 (hash-ref sst-w 'w65-s69-short-tags '()))
+           (define ranged-tags65 (hash-ref sst-w 'w65-s69-ranged-tags '()))
+           (define mine-tag65 (hash-ref sst-w 'w65-s69-mine-tag -1))
+           (define mine-x65 (hash-ref sst-w 'w65-s69-mine-x 88.5))
+           (define mine-y65 (hash-ref sst-w 'w65-s69-mine-y 80.0))
+           (when (and (= ab-id 16) (eq? tk 'point) (> det-tag65 0) (memv det-tag65 tags) (> tx 80.5))
+             (hash-update! sst-w 'w65-s69-det-fwd-cmds add1 0))
+           (when (and (pair? short-tags65)
+                      (for/or ([t (in-list tags)]) (memv t short-tags65))
+                      (or (= ab-id 18)
+                          (and (= ab-id 16) (eq? tk 'point) (<= tx (- mine-x65 6.0)))))
+             (hash-update! sst-w 'w65-s69-short-hold-cmds add1 0))
+           (when (and (= ab-id 23) (pair? ranged-tags65)
+                      (for/or ([t (in-list tags)]) (memv t ranged-tags65))
+                      (or (and (eq? tk 'unit) (> mine-tag65 0) (= ttag mine-tag65))
+                          (and (eq? tk 'point) (<= (dist2d tx ty mine-x65 mine-y65) 2.5))))
+             (hash-update! sst-w 'w65-s69-ranged-mine-focus-cmds add1 0)))
          (when (and (= ab-id 16) (eq? tk 'point) (hash-ref sst-w 'w62-watch-zvt-vc-3rd #f)
                     (<= (dist2d tx ty 38.5 66.5) 4.5)
                     (< (hash-ref sst-w 'w62-s63-vc-z-3rd-hatch-frame -1) 0)
@@ -3330,6 +3372,17 @@
                                 (memq bsym '(twilight-council templar-archive dark-shrine
                                              robotics-bay fleet-beacon robotics-facility stargate)))
                        (hash-update! sst-b 'w64-s68-p2-extra-tech-violations add1 0)))
+                   ;; Wave 65 Scenario 70 building watchers (3-Rax Reaper hard-counter & PvT anti-Cyclone)
+                   (when (hash-ref sst-b 'w65-watch-3rax-reaper #f)
+                     (define mar-cnt65 (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'marine))) (canary-world-units w)))
+                     (define hel-cnt65 (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (memq (canary-unit-type u) '(hellion hellbat)))) (canary-world-units w)))
+                     (define cyc-cnt65 (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'cyclone))) (canary-world-units w)))
+                     (when (and (eq? bsym 'starport) (= cyc-cnt65 0) (or (< mar-cnt65 6) (< hel-cnt65 4)))
+                       (hash-update! sst-b 'w65-s70-reaper-starport-violations add1 0))
+                     (when (eq? bsym 'bunker)
+                       (hash-update! sst-b 'w65-s70-reaper-bunker-cmds add1 0)))
+                   (when (and (hash-ref sst-b 'w65-watch-pvt-cyclone #f) (eq? bsym 'stargate))
+                     (hash-update! sst-b 'w65-s70-cyc-sg-violations add1 0))
                    (when (and (eq? bsym 'nexus) (hash-ref sst-b 'watch-4nexus-6fac #f))
                      (define cur-nxs
                        (count (lambda (b) (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)
@@ -3924,6 +3977,23 @@
                            (when (and (hash-ref (canary-world-script-state w) 'w64-watch-p2-early-tech #f)
                                       (memq tsym '(stalker zealot adept immortal oracle phoenix void-ray)))
                              (hash-update! (canary-world-script-state w) 'w64-s68-p2-army-train-cmds add1 0))
+                           ;; Wave 65 Scenario 70 training watchers
+                           (when (hash-ref (canary-world-script-state w) 'w65-watch-3rax-reaper #f)
+                             (define sst-t65 (canary-world-script-state w))
+                             (define mar-t65 (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'marine))) (canary-world-units w)))
+                             (define hel-t65 (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (memq (canary-unit-type u) '(hellion hellbat)))) (canary-world-units w)))
+                             (define cyc-t65 (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'cyclone))) (canary-world-units w)))
+                             (when (and (eq? tsym 'reaper) (= cyc-t65 0) (or (< mar-t65 6) (< hel-t65 4)))
+                               (hash-update! sst-t65 'w65-s70-reaper-friendly-reaper-violations add1 0))
+                             (when (memq tsym '(marine hellion cyclone))
+                               (hash-update! sst-t65 'w65-s70-reaper-def-unit-cmds add1 0)))
+                           (when (and (hash-ref (canary-world-script-state w) 'w65-watch-1sg-vr1 #f)
+                                      (eq? tsym 'void-ray)
+                                      (< (hash-ref (canary-world-script-state w) 'w65-s70-vr1-train-frame -1) 0))
+                             (hash-set! (canary-world-script-state w) 'w65-s70-vr1-train-frame (canary-world-frame w)))
+                           (when (and (hash-ref (canary-world-script-state w) 'w65-watch-bio-medivac #f)
+                                      (eq? tsym 'medivac))
+                             (hash-update! (canary-world-script-state w) 'w65-s70-med-train-cmds add1 0))
                            (set-canary-bldg-orders!
                             pb (append (canary-bldg-orders pb)
                                        (list (canary-order ab-id tsym 'train 0 0.0 0.0 0
@@ -7955,6 +8025,12 @@
 
     [(w64_fp8_batching_viking_owm_guard_zerg_2b_cg2_and_p2_early_tech_throttle)
      (script-w64-scen68! w sst frame sec)]
+
+    [(w65_empty_medivac_stalemate_closeout_and_detector_escort_widow_mine)
+     (script-w65-scen69! w sst frame sec)]
+
+    [(w65_3rax_reaper_counter_1sg_escrow_pvt_cyclone_and_bio_medivac_floor)
+     (script-w65-scen70! w sst frame sec)]
 
     [else (void)]))
 
@@ -19646,6 +19722,388 @@
     (set-canary-world-minerals! w 550) (set-canary-world-gas! w 400)
     (hash-set! sst 'w64-watch-p2-early-tech #t)))
 
+(define (script-w65-scen69! w sst frame sec)
+  (case (canary-world-subrun-id w)
+    [(terran_w65_20_empty_medivac_stalemate_closeout)
+     (script-w65-scen69-empty-medivac-closeout! w sst frame sec)]
+    [(zerg_w65_overseer_escort_mine_hold_and_ranged_focus)
+     (script-w65-scen69-zerg-det-mine! w sst frame sec)]
+    [(protoss_w65_observer_forward_escort_and_zealot_hold)
+     (script-w65-scen69-protoss-det-mine! w sst frame sec)]
+    [(terran_w65_raven_forward_escort_vs_mine)
+     (script-w65-scen69-terran-det-mine! w sst frame sec)]
+    [else (void)]))
+
+(define (script-w65-scen69-empty-medivac-closeout! w sst frame sec)
+  ;; W65-P0-1 (#5188633): >=25:00 universal stalemate closeout vs 20 unloaded enemy Medivacs (0 armed enemy val, 'commit fired, 0 back-moves)!
+  (when (fire-once? sst 'w65-s69-co-init sec 4.0)
+    (set-canary-world-frame! w 36800) ;; 1642.86s (> 25:00 = 33600f)
+    (for ([b (in-list (canary-world-buildings w))] #:when (= (canary-bldg-owner b) 1))
+      (unless (and (memq (canary-bldg-type b) '(command-center orbital-command))
+                   (<= (dist2d (canary-bldg-x b) (canary-bldg-y b) 32.5 32.5) 8.0))
+        (set-canary-bldg-hp! b 0.0)))
+    (for ([k (in-range 18)])
+      (spawn-bldg! w 1 'supply-depot-lowered (+ 16.0 (* 1.3 k)) 20.5 #:ready? #t))
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 80) (set-canary-world-gas! w 40)
+    (for ([u (in-list (canary-world-units w))]
+          #:when (and (= (canary-unit-owner u) 1) (eq? (canary-unit-type u) 'scv)))
+      (set-canary-unit-hp! u 0.0))
+    (script-w40-clear-combat-units! w)
+    (define ma-tags
+      (append
+       (for/list ([i (in-range 24)])
+         (define m (spawn-unit! w 1 'marine (+ 86.0 (* 0.35 (modulo i 8))) (+ 84.0 (* 0.4 (quotient i 8)))))
+         (set-canary-unit-max-hp! m 200.0) (set-canary-unit-hp! m 200.0) (canary-unit-tag m))
+       (for/list ([i (in-range 12)])
+         (define mr (spawn-unit! w 1 'marauder (+ 87.0 (* 0.45 (modulo i 6))) (+ 86.5 (* 0.45 (quotient i 6)))))
+         (set-canary-unit-max-hp! mr 320.0) (set-canary-unit-hp! mr 320.0) (canary-unit-tag mr))
+       (for/list ([i (in-range 6)])
+         (define tk (spawn-unit! w 1 'siege-tank (+ 83.0 (* 0.8 i)) 82.0))
+         (set-canary-unit-max-hp! tk 450.0) (set-canary-unit-hp! tk 450.0) (canary-unit-tag tk))
+       (for/list ([i (in-range 6)])
+         (canary-unit-tag (spawn-unit! w 1 'medivac (+ 85.5 (* 0.6 i)) 85.0)))
+       (for/list ([i (in-range 4)])
+         (canary-unit-tag (spawn-unit! w 1 'viking-fighter (+ 88.0 (* 0.7 i)) 87.5)))))
+    ;; 20 EMPTY enemy Medivacs (0 cargo, 0 enemy bio -> 0 armed enemy value!) + 2 OCs + 3 Turrets!
+    (for ([i (in-range 20)])
+      (define em (spawn-unit! w 2 'medivac (+ 114.0 (* 0.6 (modulo i 5))) (+ 114.0 (* 0.6 (quotient i 5))) #:order-ab 18))
+      (set-canary-unit-max-hp! em 450.0) (set-canary-unit-hp! em 450.0)
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag em) (+ 36800 2400)))
+    (for ([pt (in-list (take ENEMY-BASE-SITES 2))])
+      (define eoc (spawn-bldg! w 2 'orbital-command (car pt) (cdr pt) #:ready? #t))
+      (set-canary-bldg-ever-seen-by-ally?! eoc #t)
+      (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) (car pt) (cdr pt) 18.0))
+    (for ([i (in-range 3)])
+      (define et (spawn-bldg! w 2 'missile-turret (+ 160.0 (* 2.5 i)) 162.0 #:ready? #t))
+      (set-canary-bldg-ever-seen-by-ally?! et #t))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 115.0 115.0 20.0)
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 162.0 162.0 18.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list ma-tags)]) (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma
+        (set-squad-record-state! ma 'stage)
+        (set-squad-record-state-entered-frame! ma 33600)
+        (set-squad-record-objective-x! ma 143.5)
+        (set-squad-record-objective-y! ma 165.5)))
+    (hash-set! sst 'w65-s69-ma-tags ma-tags)
+    (hash-set! sst 'w65-watch-stalemate-closeout #t)))
+
+(define (script-w65-scen69-zerg-det-mine! w sst frame sec)
+  ;; W65-P0-1 (#5187373): Zerg Overseer forward escort + short-range Roach 6.0t hold + ranged Hydra focus-fire on 1 burrowed Widow Mine!
+  (when (fire-once? sst 'w65-s69-z-init sec 6.0)
+    (for ([_ (in-range 10)]) (spawn-unit! w 1 'overlord 24.0 24.0))
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 30) (set-canary-world-gas! w 10)
+    (set-canary-world-researched-upgrades! w '(grooved-spines muscular-augments glial-reconstitution))
+    (script-w40-clear-combat-units! w)
+    (define ov (spawn-unit! w 1 'overseer 77.0 80.0))
+    (set-canary-unit-max-hp! ov 400.0) (set-canary-unit-hp! ov 400.0)
+    (define r-tags
+      (for/list ([i (in-range 6)])
+        (define r (spawn-unit! w 1 'roach (+ 80.5 (* 0.3 (modulo i 3))) (+ 79.4 (* 0.4 (quotient i 3)))))
+        (set-canary-unit-max-hp! r 450.0) (set-canary-unit-hp! r 450.0) (canary-unit-tag r)))
+    (define h-tags
+      (for/list ([i (in-range 6)])
+        (define h (spawn-unit! w 1 'hydralisk (+ 79.5 (* 0.3 (modulo i 3))) (+ 79.4 (* 0.4 (quotient i 3)))))
+        (set-canary-unit-max-hp! h 450.0) (set-canary-unit-hp! h 450.0) (canary-unit-tag h)))
+    (define wm (spawn-unit! w 2 'widow-mine-burrowed 88.5 80.0 #:order-ab 18))
+    (set-canary-unit-max-hp! wm 500.0) (set-canary-unit-hp! wm 500.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag wm) (+ frame 1200))
+    (define em (spawn-unit! w 2 'marine 87.5 80.0 #:order-ab 18))
+    (set-canary-unit-max-hp! em 500.0) (set-canary-unit-hp! em 500.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag em) (+ frame 1200))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 84.0 80.0 20.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (cons (canary-unit-tag ov) (append r-tags h-tags)))])
+        (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit) (set-squad-record-objective-x! ma 88.5) (set-squad-record-objective-y! ma 80.0)))
+    (hash-set! sst 'w65-s69-det-tag (canary-unit-tag ov))
+    (hash-set! sst 'w65-s69-short-tags r-tags)
+    (hash-set! sst 'w65-s69-ranged-tags h-tags)
+    (hash-set! sst 'w65-s69-mine-tag (canary-unit-tag wm))
+    (hash-set! sst 'w65-s69-mine-x 88.5)
+    (hash-set! sst 'w65-s69-mine-y 80.0)
+    (hash-set! sst 'w65-watch-det-mine #t))
+  (when (hash-ref sst 'w65-watch-det-mine #f)
+    (set-canary-world-minerals! w (min 30 (canary-world-minerals w)))))
+
+(define (script-w65-scen69-protoss-det-mine! w sst frame sec)
+  ;; W65-P0-1 (#5187373): Protoss Observer forward escort + short-range Zealot 6.0t hold + Stalker focus on 1 burrowed Widow Mine!
+  (when (fire-once? sst 'w65-s69-p-init sec 6.0)
+    (for ([k (in-range 6)]) (spawn-bldg! w 1 'pylon (+ 20.0 (* 2.5 k)) 24.0 #:ready? #t))
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 30) (set-canary-world-gas! w 10)
+    (script-w40-clear-combat-units! w)
+    (define ob (spawn-unit! w 1 'observer 77.0 80.0))
+    (set-canary-unit-max-hp! ob 400.0) (set-canary-unit-hp! ob 400.0)
+    (define z-tags
+      (for/list ([i (in-range 6)])
+        (define z (spawn-unit! w 1 'zealot (+ 80.5 (* 0.3 (modulo i 3))) (+ 79.4 (* 0.4 (quotient i 3)))))
+        (set-canary-unit-max-hp! z 450.0) (set-canary-unit-hp! z 450.0) (canary-unit-tag z)))
+    (define s-tags
+      (for/list ([i (in-range 6)])
+        (define s (spawn-unit! w 1 'stalker (+ 79.5 (* 0.3 (modulo i 3))) (+ 79.4 (* 0.4 (quotient i 3)))))
+        (set-canary-unit-max-hp! s 450.0) (set-canary-unit-hp! s 450.0) (canary-unit-tag s)))
+    (define wm (spawn-unit! w 2 'widow-mine-burrowed 88.5 80.0 #:order-ab 18))
+    (set-canary-unit-max-hp! wm 500.0) (set-canary-unit-hp! wm 500.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag wm) (+ frame 1200))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 84.0 80.0 20.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (cons (canary-unit-tag ob) (append z-tags s-tags)))])
+        (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit) (set-squad-record-objective-x! ma 88.5) (set-squad-record-objective-y! ma 80.0)))
+    (hash-set! sst 'w65-s69-det-tag (canary-unit-tag ob))
+    (hash-set! sst 'w65-s69-short-tags z-tags)
+    (hash-set! sst 'w65-s69-ranged-tags s-tags)
+    (hash-set! sst 'w65-s69-mine-tag (canary-unit-tag wm))
+    (hash-set! sst 'w65-s69-mine-x 88.5)
+    (hash-set! sst 'w65-s69-mine-y 80.0)
+    (hash-set! sst 'w65-watch-det-mine #t))
+  (when (hash-ref sst 'w65-watch-det-mine #f)
+    (set-canary-world-minerals! w (min 30 (canary-world-minerals w)))))
+
+(define (script-w65-scen69-terran-det-mine! w sst frame sec)
+  ;; W65-P0-1 (#5187373): Terran Raven forward escort toward 1 burrowed Widow Mine!
+  (when (fire-once? sst 'w65-s69-t-init sec 6.0)
+    (for ([k (in-range 8)]) (spawn-bldg! w 1 'supply-depot-lowered (+ 18.0 (* 1.5 k)) 21.0 #:ready? #t))
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 30) (set-canary-world-gas! w 10)
+    (script-w40-clear-combat-units! w)
+    (define rv (spawn-unit! w 1 'raven 77.0 80.0))
+    (set-canary-unit-max-hp! rv 400.0) (set-canary-unit-hp! rv 400.0)
+    (define m-tags
+      (for/list ([i (in-range 6)])
+        (define m (spawn-unit! w 1 'marine (+ 80.0 (* 0.3 (modulo i 3))) (+ 79.4 (* 0.4 (quotient i 3)))))
+        (set-canary-unit-max-hp! m 450.0) (set-canary-unit-hp! m 450.0) (canary-unit-tag m)))
+    (define mr-tags
+      (for/list ([i (in-range 6)])
+        (define mr (spawn-unit! w 1 'marauder (+ 79.5 (* 0.3 (modulo i 3))) (+ 79.4 (* 0.4 (quotient i 3)))))
+        (set-canary-unit-max-hp! mr 450.0) (set-canary-unit-hp! mr 450.0) (canary-unit-tag mr)))
+    (define wm (spawn-unit! w 2 'widow-mine-burrowed 88.5 80.0 #:order-ab 18))
+    (set-canary-unit-max-hp! wm 500.0) (set-canary-unit-hp! wm 500.0)
+    (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag wm) (+ frame 1200))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 84.0 80.0 20.0)
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (when sreg
+      (for ([t (in-list (cons (canary-unit-tag rv) (append m-tags mr-tags)))])
+        (hash-set! (squad-registry-tag-owner sreg) t 'main-army))
+      (define ma (hash-ref (squad-registry-squads sreg) 'main-army #f))
+      (when ma (set-squad-record-state! ma 'commit) (set-squad-record-objective-x! ma 88.5) (set-squad-record-objective-y! ma 80.0)))
+    (hash-set! sst 'w65-s69-det-tag (canary-unit-tag rv))
+    (hash-set! sst 'w65-s69-short-tags m-tags)
+    (hash-set! sst 'w65-s69-ranged-tags mr-tags)
+    (hash-set! sst 'w65-s69-mine-tag (canary-unit-tag wm))
+    (hash-set! sst 'w65-s69-mine-x 88.5)
+    (hash-set! sst 'w65-s69-mine-y 80.0)
+    (hash-set! sst 'w65-watch-det-mine #t))
+  (when (hash-ref sst 'w65-watch-det-mine #f)
+    (set-canary-world-minerals! w (min 30 (canary-world-minerals w)))))
+
+(define (script-w65-scen70! w sst frame sec)
+  (case (canary-world-subrun-id w)
+    [(terran_w65_3rax_mass_reaper_hard_counter)
+     (script-w65-scen70-3rax-reaper! w sst frame sec)]
+    [(protoss_w65_1sg_250m_150g_escrow_voidray_le_340)
+     (script-w65-scen70-1sg-vr1! w sst frame sec)]
+    [(protoss_w65_pvt_anti_cyclone_cad_pivot)
+     (script-w65-scen70-pvt-cyclone! w sst frame sec)]
+    [(terran_w65_bio_proportional_6_medivac_floor)
+     (script-w65-scen70-bio-medivac! w sst frame sec)]
+    [else (void)]))
+
+(define (script-w65-scen70-3rax-reaper! w sst frame sec)
+  ;; W65-P0-2 (#5188643): 3-Rax Mass Reaper hard-counter (0 Starport / 0 friendly Reaper before 6 Marines + 4 Hellions + Main Bunker)!
+  (when (fire-once? sst 'w65-s70-reaper-init sec 6.0)
+    (set-canary-world-frame! w 4032) ;; 180.0s (3:00 inside early 3-Rax Reaper window)
+    (for ([b (in-list (canary-world-buildings w))] #:when (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'command-center)))
+      (set-canary-bldg-type! b 'orbital-command) (set-canary-bldg-max-energy! b 200.0) (set-canary-bldg-energy! b 50.0))
+    (for ([k (in-range 4)]) (spawn-bldg! w 1 'supply-depot-lowered (+ 18.0 (* 2.0 k)) 21.0 #:ready? #t))
+    (spawn-bldg! w 1 'barracks 24.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'factory 29.0 28.0 #:ready? #t)
+    (for ([g (in-list (filter (lambda (r) (and (eq? (canary-resource-kind r) 'geyser) (= (canary-resource-base-idx r) 0)))
+                              (canary-world-resources w)))])
+      (spawn-bldg! w 1 'refinery (canary-resource-x g) (canary-resource-y g) #:ready? #t))
+    (for ([i (in-range 8)]) (spawn-unit! w 1 'scv (+ 31.0 (* 0.4 i)) 32.0))
+    (script-w40-clear-combat-units! w)
+    (for ([i (in-range 2)]) (spawn-unit! w 1 'marine (+ 35.0 (* 0.5 i)) 32.5))
+    (spawn-unit! w 1 'hellion 36.5 32.5)
+    ;; Confirmed 3-Rax Mass Reaper pressure: 3 enemy Barracks + 4 enemy Reapers near Main!
+    (for ([i (in-range 3)])
+      (define eb (spawn-bldg! w 2 'barracks (+ 152.0 (* 3.5 i)) 162.0 #:ready? #t))
+      (set-canary-bldg-ever-seen-by-ally?! eb #t))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 155.0 162.0 16.0)
+    (for ([i (in-range 4)])
+      (define er (spawn-unit! w 2 'reaper (+ 42.0 (* 0.6 i)) 34.0 #:order-ab 18))
+      (set-canary-unit-max-hp! er 180.0) (set-canary-unit-hp! er 180.0)
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag er) (+ 4032 1400)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 38.0 34.0 20.0)
+    (set-canary-world-minerals! w 480) (set-canary-world-gas! w 180)
+    (hash-set! sst 'w65-watch-3rax-reaper #t))
+  (when (hash-ref sst 'w65-watch-3rax-reaper #f)
+    (set-canary-world-minerals! w (max 420 (canary-world-minerals w)))
+    (set-canary-world-gas! w (max 150 (canary-world-gas w)))))
+
+(define (script-w65-scen70-1sg-vr1! w sst frame sec)
+  ;; W65-P0-3 (#5188737): 1-Stargate 250M/150G per-unit escrow cap starts Void Ray #1 <= 3:40 (4928f)!
+  (when (fire-once? sst 'w65-s70-1sg-init sec 6.0)
+    (set-canary-world-frame! w 3360) ;; 150.0s (2:30: proxy Pylon done, proxy Stargate warping -> finishes ~3:06!)
+    (spawn-bldg! w 1 'pylon 36.0 38.0 #:ready? #t)
+    (spawn-bldg! w 1 'gateway 39.0 38.0 #:ready? #t)
+    (spawn-bldg! w 1 'cybernetics-core 36.0 42.0 #:ready? #t)
+    (for ([g (in-list (filter (lambda (r) (and (eq? (canary-resource-kind r) 'geyser) (= (canary-resource-base-idx r) 0)))
+                              (canary-world-resources w)))])
+      (spawn-bldg! w 1 'assimilator (canary-resource-x g) (canary-resource-y g) #:ready? #t))
+    (spawn-bldg! w 1 'pylon 96.0 96.0 #:ready? #t)
+    (define sg (spawn-bldg! w 1 'stargate 99.0 96.0 #:ready? #f))
+    (set-canary-bldg-build-progress! sg 0.20)
+    (spawn-bldg! w 1 'shield-battery 96.0 99.0 #:ready? #t)
+    (for ([i (in-range 10)]) (spawn-unit! w 1 'probe (+ 31.0 (* 0.3 i)) 32.0))
+    (spawn-unit! w 1 'stalker 42.0 40.0)
+    (set-canary-world-minerals! w 180) (set-canary-world-gas! w 80)
+    (hash-set! sst 'w65-watch-1sg-vr1 #t)))
+
+(define (script-w65-scen70-pvt-cyclone! w sst frame sec)
+  ;; W65-P1-4 (#5187628): PvT anti-Cyclone Lock-On Chargelot/Archon/Disruptor pivot + 0 premature Stargate!
+  (when (fire-once? sst 'w65-s70-cyc-init sec 6.0)
+    (set-canary-world-frame! w 4480) ;; 200.0s (< 5376f FP7 window & < 13440f 10:00 Stargate suppression)
+    (for ([pt (in-list (cdr (take PLAYER-BASE-SITES 3)))])
+      (spawn-bldg! w 1 'nexus (car pt) (cdr pt) #:ready? #t))
+    (for ([k (in-range 12)])
+      (spawn-bldg! w 1 'pylon (+ 20.0 (* 2.5 (modulo k 6))) (+ 24.0 (* 3.0 (quotient k 6))) #:ready? #t))
+    (for ([k (in-range 8)])
+      (spawn-bldg! w 1 'warp-gate (+ 22.0 (* 2.6 (modulo k 4))) (+ 36.0 (* 2.8 (quotient k 4))) #:ready? #t))
+    (spawn-bldg! w 1 'cybernetics-core 28.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'twilight-council 31.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'templar-archive 34.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'robotics-facility 37.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'robotics-facility 40.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'robotics-bay 43.0 28.0 #:ready? #t)
+    (spawn-bldg! w 1 'forge 46.0 28.0 #:ready? #t)
+    (for ([g (in-list (filter (lambda (r) (and (eq? (canary-resource-kind r) 'geyser) (<= (canary-resource-base-idx r) 2)))
+                              (canary-world-resources w)))])
+      (spawn-bldg! w 1 'assimilator (canary-resource-x g) (canary-resource-y g) #:ready? #t))
+    (for ([i (in-range 42)])
+      (define pt (list-ref (take PLAYER-BASE-SITES 3) (modulo i 3)))
+      (spawn-unit! w 1 'probe (+ (car pt) 1.0) (+ (cdr pt) 1.0)))
+    (script-w40-clear-combat-units! w)
+    (for ([i (in-range 8)]) (spawn-unit! w 1 'stalker (+ 54.0 (* 0.5 i)) 36.0))
+    (for ([i (in-range 6)]) (spawn-unit! w 1 'zealot (+ 54.0 (* 0.5 i)) 38.0))
+    (for ([i (in-range 2)]) (spawn-unit! w 1 'immortal (+ 54.0 (* 0.7 i)) 40.0))
+    (for ([i (in-range 4)]) (spawn-unit! w 1 'high-templar (+ 30.0 (* 0.6 i)) 34.0))
+    (spawn-unit! w 1 'observer 54.0 41.5)
+    (set-canary-world-researched-upgrades! w '(warp-gate-research charge blink psi-storm protoss-ground-weapons-1))
+    ;; Enemy Terran: 3 OCs + 3 Factories + 14 Cyclones + 6 burrowed Widow Mines + 8 Marines (pure ground!)
+    (for ([pt (in-list (take ENEMY-BASE-SITES 3))])
+      (define eoc (spawn-bldg! w 2 'orbital-command (car pt) (cdr pt) #:ready? #t))
+      (set-canary-bldg-ever-seen-by-ally?! eoc #t))
+    (for ([i (in-range 3)])
+      (define ef (spawn-bldg! w 2 'factory (+ 152.0 (* 3.5 i)) 160.0 #:ready? #t))
+      (set-canary-bldg-ever-seen-by-ally?! ef #t))
+    (for ([i (in-range 14)])
+      (define ec (spawn-unit! w 2 'cyclone (+ 140.0 (* 0.5 (modulo i 7))) (+ 150.0 (* 0.5 (quotient i 7))) #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag ec) (+ 4480 1800)))
+    (for ([i (in-range 6)])
+      (define ew (spawn-unit! w 2 'widow-mine-burrowed (+ 140.0 (* 0.7 i)) 153.5 #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag ew) (+ 4480 1800)))
+    (for ([i (in-range 8)])
+      (define em (spawn-unit! w 2 'marine (+ 140.0 (* 0.4 i)) 155.0 #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag em) (+ 4480 1800)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 143.0 153.0 22.0)
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 1200) (set-canary-world-gas! w 650)
+    (hash-set! sst 'w65-watch-pvt-cyclone #t))
+  (when (hash-ref sst 'w65-watch-pvt-cyclone #f)
+    (set-canary-world-minerals! w (max 900 (canary-world-minerals w)))
+    (set-canary-world-gas! w (max 500 (canary-world-gas w)))))
+
+(define (script-w65-scen70-bio-medivac! w sst frame sec)
+  ;; W65-P1-4: 70-supply Bio-Tank Terran drives >= 6 Medivac Bio-proportional floor!
+  (when (fire-once? sst 'w65-s70-med-init sec 6.0)
+    (set-canary-world-frame! w 4480) ;; 200.0s (< 5376f FP7 window)
+    (for ([b (in-list (canary-world-buildings w))] #:when (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'command-center)))
+      (set-canary-bldg-type! b 'orbital-command) (set-canary-bldg-max-energy! b 200.0) (set-canary-bldg-energy! b 50.0))
+    (for ([pt (in-list (cdr (take PLAYER-BASE-SITES 4)))])
+      (spawn-bldg! w 1 'orbital-command (car pt) (cdr pt) #:ready? #t))
+    (for ([k (in-range 22)])
+      (spawn-bldg! w 1 'supply-depot-lowered (+ 16.0 (* 1.3 (modulo k 11))) (+ 20.0 (* 1.8 (quotient k 11))) #:ready? #t))
+    (for ([k (in-range 5)])
+      (define rx (spawn-bldg! w 1 'barracks (+ 20.0 (* 4.8 k)) 27.0 #:ready? #t))
+      (define rc (spawn-bldg! w 1 'barracks-reactor (+ 22.5 (* 4.8 k)) 26.5 #:ready? #t))
+      (set-canary-bldg-addon-tag! rx (canary-bldg-tag rc)) (set-canary-bldg-addon-kind! rx 'reactor))
+    (for ([k (in-range 2)])
+      (define rx (spawn-bldg! w 1 'barracks (+ 20.0 (* 4.8 k)) 33.0 #:ready? #t))
+      (define tl (spawn-bldg! w 1 'barracks-techlab (+ 22.5 (* 4.8 k)) 32.5 #:ready? #t))
+      (set-canary-bldg-addon-tag! rx (canary-bldg-tag tl)) (set-canary-bldg-addon-kind! rx 'techlab))
+    (for ([k (in-range 2)])
+      (define fc (spawn-bldg! w 1 'factory (+ 32.0 (* 5.0 k)) 33.0 #:ready? #t))
+      (define ft (spawn-bldg! w 1 'factory-techlab (+ 34.5 (* 5.0 k)) 32.5 #:ready? #t))
+      (set-canary-bldg-addon-tag! fc (canary-bldg-tag ft)) (set-canary-bldg-addon-kind! fc 'techlab))
+    (for ([k (in-range 2)])
+      (define sp (spawn-bldg! w 1 'starport (+ 20.0 (* 5.0 k)) 39.0 #:ready? #t))
+      (define sr (spawn-bldg! w 1 'starport-reactor (+ 22.5 (* 5.0 k)) 38.5 #:ready? #t))
+      (set-canary-bldg-addon-tag! sp (canary-bldg-tag sr)) (set-canary-bldg-addon-kind! sp 'reactor))
+    (spawn-bldg! w 1 'engineering-bay 34.0 39.0 #:ready? #t)
+    (spawn-bldg! w 1 'armory 38.0 39.0 #:ready? #t)
+    (for ([g (in-list (filter (lambda (r) (and (eq? (canary-resource-kind r) 'geyser) (<= (canary-resource-base-idx r) 3)))
+                              (canary-world-resources w)))])
+      (spawn-bldg! w 1 'refinery (canary-resource-x g) (canary-resource-y g) #:ready? #t))
+    (for ([i (in-range 46)])
+      (define pt (list-ref (take PLAYER-BASE-SITES 4) (modulo i 4)))
+      (spawn-unit! w 1 'scv (+ (car pt) 1.0) (+ (cdr pt) 1.0)))
+    (script-w40-clear-combat-units! w)
+    ;; 70 Bio supply (42 Marines + 14 Marauders) + 4 Siege Tanks + only 4 Medivacs + 6 Vikings = 160/200 total!
+    (for ([i (in-range 42)]) (spawn-unit! w 1 'marine (+ 54.0 (* 0.35 (modulo i 14))) (+ 36.0 (* 0.35 (quotient i 14)))))
+    (for ([i (in-range 14)]) (spawn-unit! w 1 'marauder (+ 54.0 (* 0.45 (modulo i 7))) (+ 38.5 (* 0.45 (quotient i 7)))))
+    (for ([i (in-range 4)]) (spawn-unit! w 1 'siege-tank (+ 54.0 (* 0.8 i)) 41.0))
+    (for ([i (in-range 4)]) (spawn-unit! w 1 'medivac (+ 54.0 (* 0.8 i)) 42.5))
+    (for ([i (in-range 6)]) (spawn-unit! w 1 'viking-fighter (+ 54.0 (* 0.7 i)) 44.0))
+    (set-canary-world-researched-upgrades!
+     w '(stimpack combat-shield concussive-shells
+         terran-infantry-weapons-3 terran-infantry-armor-3
+         terran-vehicle-weapons-3 terran-vehicle-and-ship-plating-3 terran-ship-weapons-3))
+    (for ([pt (in-list (take ENEMY-BASE-SITES 4))])
+      (define eoc (spawn-bldg! w 2 'orbital-command (car pt) (cdr pt) #:ready? #t))
+      (set-canary-bldg-ever-seen-by-ally?! eoc #t))
+    (for ([i (in-range 36)])
+      (define em (spawn-unit! w 2 'marine (+ 142.0 (* 0.35 (modulo i 12))) (+ 150.0 (* 0.35 (quotient i 12))) #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag em) (+ 4480 1800)))
+    (for ([i (in-range 12)])
+      (define emr (spawn-unit! w 2 'marauder (+ 142.0 (* 0.45 (modulo i 6))) (+ 153.0 (* 0.45 (quotient i 6))) #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag emr) (+ 4480 1800)))
+    (for ([i (in-range 6)])
+      (define etk (spawn-unit! w 2 'siege-tank-sieged (+ 142.0 (* 0.7 i)) 155.5 #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag etk) (+ 4480 1800)))
+    (for ([i (in-range 6)])
+      (define emd (spawn-unit! w 2 'medivac (+ 142.0 (* 0.7 i)) 157.0 #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag emd) (+ 4480 1800)))
+    (for ([i (in-range 4)])
+      (define evk (spawn-unit! w 2 'viking-fighter (+ 142.0 (* 0.7 i)) 158.5 #:order-ab 18))
+      (hash-set! (canary-world-enemy-reveal-ht w) (canary-unit-tag evk) (+ 4480 1800)))
+    (paint-vis-circle! (canary-world-explored-bytes w) (canary-world-vis-bytes w) 144.0 154.0 22.0)
+    (define mst (rt-macro-engine-state (canary-world-runtime w)))
+    (when (macro-engine-state? mst) (set-macro-engine-state-bo-handoff-active?! mst #t))
+    (set-canary-world-minerals! w 1400) (set-canary-world-gas! w 700)
+    (hash-set! sst 'w65-watch-bio-medivac #t))
+  (when (hash-ref sst 'w65-watch-bio-medivac #f)
+    (set-canary-world-minerals! w (max 1100 (canary-world-minerals w)))
+    (set-canary-world-gas! w (max 550 (canary-world-gas w)))))
+
 ;; =============================================================================
 ;; 10. Closed-Loop Step & Subrun Runner
 ;; =============================================================================
@@ -21618,7 +22076,8 @@
   (record-w61-metrics! w sst step-res rt teng)
   (record-w62-metrics! w sst step-res rt teng)
   (record-w63-metrics! w sst step-res rt teng)
-  (record-w64-metrics! w sst step-res rt teng))
+  (record-w64-metrics! w sst step-res rt teng)
+  (record-w65-metrics! w sst step-res rt teng))
 
 (define (record-w59-metrics! w sst step-res rt teng)
   (define frame (canary-world-frame w))
@@ -22105,6 +22564,52 @@
     (when (and (< sec64 390.0) (< csup64 24.0))
       (hash-update! sst 'w64-s68-p2-samples add1 0))))
 
+(define (record-w65-metrics! w sst step-res rt teng)
+  (define mst65 (rt-macro-engine-state rt))
+  (when (and (hash-ref sst 'w65-watch-stalemate-closeout #f) (tactics-engine-state? teng))
+    (define sreg65 (tactics-engine-state-registry teng))
+    (define ma65 (hash-ref (squad-registry-squads sreg65) 'main-army #f))
+    (when (and ma65 (eq? (squad-record-state ma65) 'commit))
+      (hash-update! sst 'w65-s69-closeout-commit-samples add1 0))
+    (define tm65 (hash-ref (squad-registry-tether-map sreg65) 0 #f))
+    (when (and (hash? tm65) (eq? (hash-ref tm65 'universal-stalemate-closeout? #f) #t))
+      (hash-update! sst 'w65-s69-stalemate-flag-samples add1 0))
+    (define owm65 (rt-opponent-world-model rt))
+    (define sum65 (and owm65 (opponent-world-model-last-summary owm65)))
+    (when (opponent-world-summary? sum65)
+      (define ka65 (opponent-world-summary-known-army-value sum65))
+      (when (> ka65 (hash-ref sst 'w65-s69-owm-medivac-armed-val-max 0))
+        (hash-set! sst 'w65-s69-owm-medivac-armed-val-max ka65))))
+  (when (and (hash-ref sst 'w65-watch-pvt-cyclone #f) (macro-engine-state? mst65))
+    (define cmix65 (macro-engine-state-last-comp-mix mst65))
+    (when (hash? cmix65)
+      (hash-update! sst 'w65-s70-cyc-samples add1 0)
+      (define cad65 (+ (exact->inexact (hash-ref cmix65 'zealot 0.0))
+                       (exact->inexact (hash-ref cmix65 'archon 0.0))
+                       (exact->inexact (hash-ref cmix65 'disruptor 0.0))))
+      (define stk65 (exact->inexact (hash-ref cmix65 'stalker 0.0)))
+      (when (> cad65 (hash-ref sst 'w65-s70-cyc-cad-peak 0.0))
+        (hash-set! sst 'w65-s70-cyc-cad-peak cad65))
+      (when (< stk65 (hash-ref sst 'w65-s70-cyc-stalker-min 1.0))
+        (hash-set! sst 'w65-s70-cyc-stalker-min stk65))))
+  (when (and (hash-ref sst 'w65-watch-bio-medivac #f) (macro-engine-state? mst65))
+    (define cmix65 (macro-engine-state-last-comp-mix mst65))
+    (when (hash? cmix65)
+      (hash-update! sst 'w65-s70-med-samples add1 0)
+      (define msh65 (exact->inexact (hash-ref cmix65 'medivac 0.0)))
+      (when (> msh65 (hash-ref sst 'w65-s70-med-share-peak 0.0))
+        (hash-set! sst 'w65-s70-med-share-peak msh65)))
+    (define med-live65
+      (count (lambda (u) (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0) (eq? (canary-unit-type u) 'medivac)))
+             (canary-world-units w)))
+    (define med-q65
+      (for/sum ([b (in-list (canary-world-buildings w))]
+                #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+        (count (lambda (o) (eq? (canary-order-sym o) 'medivac)) (canary-bldg-orders b))))
+    (define med-tot65 (+ med-live65 med-q65))
+    (when (> med-tot65 (hash-ref sst 'w65-s70-med-peak 0))
+      (hash-set! sst 'w65-s70-med-peak med-tot65))))
+
 (define (world-has-active-combat-proximity? w)
   (define enemies
     (filter (lambda (u) (and (= (canary-unit-owner u) 2) (> (canary-unit-hp u) 0.0)))
@@ -22335,7 +22840,15 @@
                    terran_w64_fp8_batching_6to8_with_burrowed_wm
                    terran_w64_viking_90s_owm_colossus_landing_block
                    zerg_w64_2base_36sup_nonmuta_cg2_flank
-                   protoss_w64_p2_early_tech_throttle_sub630))
+                   protoss_w64_p2_early_tech_throttle_sub630
+                   terran_w65_20_empty_medivac_stalemate_closeout
+                   zerg_w65_overseer_escort_mine_hold_and_ranged_focus
+                   protoss_w65_observer_forward_escort_and_zealot_hold
+                   terran_w65_raven_forward_escort_vs_mine
+                   terran_w65_3rax_mass_reaper_hard_counter
+                   protoss_w65_1sg_250m_150g_escrow_voidray_le_340
+                   protoss_w65_pvt_anti_cyclone_cad_pivot
+                   terran_w65_bio_proportional_6_medivac_floor))
            (and (eq? (canary-world-subrun-id w)
                      'terran_w50_tvt_presiege_16_5t_dwell_and_no_churn)
                 (>= (/ (exact->inexact (canary-world-frame w)) SC2-FASTER-FPS) 164.0))
@@ -23510,6 +24023,27 @@
    'w64_s68_p2_samples (hash-ref sst-end 'w64-s68-p2-samples 0)
    'w64_s68_p2_extra_tech_violations (hash-ref sst-end 'w64-s68-p2-extra-tech-violations 0)
    'w64_s68_p2_army_train_cmds (hash-ref sst-end 'w64-s68-p2-army-train-cmds 0)
+   'w65_s69_closeout_commit_samples (hash-ref sst-end 'w65-s69-closeout-commit-samples 0)
+   'w65_s69_stalemate_flag_samples (hash-ref sst-end 'w65-s69-stalemate-flag-samples 0)
+   'w65_s69_owm_medivac_armed_val_max (hash-ref sst-end 'w65-s69-owm-medivac-armed-val-max 0)
+   'w65_s69_closeout_fwd_cmds (hash-ref sst-end 'w65-s69-closeout-fwd-cmds 0)
+   'w65_s69_closeout_back_violations (hash-ref sst-end 'w65-s69-closeout-back-violations 0)
+   'w65_s69_det_fwd_cmds (hash-ref sst-end 'w65-s69-det-fwd-cmds 0)
+   'w65_s69_short_hold_cmds (hash-ref sst-end 'w65-s69-short-hold-cmds 0)
+   'w65_s69_ranged_mine_focus_cmds (hash-ref sst-end 'w65-s69-ranged-mine-focus-cmds 0)
+   'w65_s70_reaper_starport_violations (hash-ref sst-end 'w65-s70-reaper-starport-violations 0)
+   'w65_s70_reaper_friendly_reaper_violations (hash-ref sst-end 'w65-s70-reaper-friendly-reaper-violations 0)
+   'w65_s70_reaper_bunker_cmds (hash-ref sst-end 'w65-s70-reaper-bunker-cmds 0)
+   'w65_s70_reaper_def_unit_cmds (hash-ref sst-end 'w65-s70-reaper-def-unit-cmds 0)
+   'w65_s70_vr1_train_frame (hash-ref sst-end 'w65-s70-vr1-train-frame -1)
+   'w65_s70_cyc_samples (hash-ref sst-end 'w65-s70-cyc-samples 0)
+   'w65_s70_cyc_cad_peak (round2 (hash-ref sst-end 'w65-s70-cyc-cad-peak 0.0))
+   'w65_s70_cyc_stalker_min (round2 (hash-ref sst-end 'w65-s70-cyc-stalker-min 1.0))
+   'w65_s70_cyc_sg_violations (hash-ref sst-end 'w65-s70-cyc-sg-violations 0)
+   'w65_s70_med_samples (hash-ref sst-end 'w65-s70-med-samples 0)
+   'w65_s70_med_share_peak (round2 (hash-ref sst-end 'w65-s70-med-share-peak 0.0))
+   'w65_s70_med_train_cmds (hash-ref sst-end 'w65-s70-med-train-cmds 0)
+   'w65_s70_med_peak (hash-ref sst-end 'w65-s70-med-peak 0)
    'fairplay
    (hasheq 'strict_wire_pass strict-wire-fp-ok?
            'trace_audit_pass (hash-ref fp-audit 'pass #f)
@@ -23802,6 +24336,16 @@
            (list scenario-id 'terran_w64_viking_90s_owm_colossus_landing_block 'Terran 'Protoss 50.0)
            (list scenario-id 'zerg_w64_2base_36sup_nonmuta_cg2_flank 'Zerg 'Protoss 228.0)
            (list scenario-id 'protoss_w64_p2_early_tech_throttle_sub630 'Protoss 'Zerg 236.0))]
+    [(w65_empty_medivac_stalemate_closeout_and_detector_escort_widow_mine)
+     (list (list scenario-id 'terran_w65_20_empty_medivac_stalemate_closeout 'Terran 'Terran 1672.0)
+           (list scenario-id 'zerg_w65_overseer_escort_mine_hold_and_ranged_focus 'Zerg 'Terran 44.0)
+           (list scenario-id 'protoss_w65_observer_forward_escort_and_zealot_hold 'Protoss 'Terran 40.0)
+           (list scenario-id 'terran_w65_raven_forward_escort_vs_mine 'Terran 'Terran 40.0))]
+    [(w65_3rax_reaper_counter_1sg_escrow_pvt_cyclone_and_bio_medivac_floor)
+     (list (list scenario-id 'terran_w65_3rax_mass_reaper_hard_counter 'Terran 'Terran 228.0)
+           (list scenario-id 'protoss_w65_1sg_250m_150g_escrow_voidray_le_340 'Protoss 'Terran 228.0)
+           (list scenario-id 'protoss_w65_pvt_anti_cyclone_cad_pivot 'Protoss 'Terran 236.0)
+           (list scenario-id 'terran_w65_bio_proportional_6_medivac_floor 'Terran 'Terran 236.0))]
     [else (error 'scenario-subrun-specs "Unknown scenario: ~a" scenario-id)]))
 
 (define (hget h k [def 0])
@@ -26361,7 +26905,64 @@
                 (>= z2-c2 1)
                 (>= p2-s 4) (= p2-tv 0) (>= p2-ac 1) fp-ok?)
            (format "vik_owm=(hold:~a v403:~a) z2b_cg2=~a p2_tech=(s:~a extra_v:~a army:~a) fp=~a"
-                   vk-h vk-v z2-c2 p2-s p2-tv p2-ac fp-ok?))])
+                   vk-h vk-v z2-c2 p2-s p2-tv p2-ac fp-ok?))]
+
+    [(w65_empty_medivac_stalemate_closeout_and_detector_escort_widow_mine)
+     (define sr-co (first subruns))
+     (define sr-z (second subruns))
+     (define sr-p (third subruns))
+     (define sr-t (fourth subruns))
+     (define fp-ok? (andmap (lambda (sr) (hget (hget sr 'fairplay (hasheq)) 'strict_wire_pass #f)) subruns))
+     (define co-c (hget sr-co 'w65_s69_closeout_commit_samples 0))
+     (define co-fl (hget sr-co 'w65_s69_stalemate_flag_samples 0))
+     (define co-av (hget sr-co 'w65_s69_owm_medivac_armed_val_max 9999))
+     (define co-f (hget sr-co 'w65_s69_closeout_fwd_cmds 0))
+     (define co-b (hget sr-co 'w65_s69_closeout_back_violations 99))
+     (define z-df (hget sr-z 'w65_s69_det_fwd_cmds 0))
+     (define z-sh (hget sr-z 'w65_s69_short_hold_cmds 0))
+     (define z-rf (hget sr-z 'w65_s69_ranged_mine_focus_cmds 0))
+     (define p-df (hget sr-p 'w65_s69_det_fwd_cmds 0))
+     (define p-sh (hget sr-p 'w65_s69_short_hold_cmds 0))
+     (define t-df (hget sr-t 'w65_s69_det_fwd_cmds 0))
+     (chk! 'w65_p0_1_20_empty_medivac_stalemate_closeout_commit_and_zero_armed_val
+           (and (>= co-c 4) (= co-av 0) (>= co-f 1) (= co-b 0) fp-ok?)
+           (format "closeout=(commit:~a flag:~a armed_val:~a fwd:~a back_v:~a) fp=~a"
+                   co-c co-fl co-av co-f co-b fp-ok?))
+     (chk! 'w65_p0_1_allrace_forward_detector_escort_short_range_hold_and_ranged_mine_focus
+           (and (>= z-df 1) (>= z-sh 1) (>= z-rf 1)
+                (>= p-df 1) (>= p-sh 1)
+                (>= t-df 1) fp-ok?)
+           (format "z_ov=(fwd:~a hold:~a foc:~a) p_ob=(fwd:~a hold:~a) t_rv=(fwd:~a) fp=~a"
+                   z-df z-sh z-rf p-df p-sh t-df fp-ok?))]
+
+    [(w65_3rax_reaper_counter_1sg_escrow_pvt_cyclone_and_bio_medivac_floor)
+     (define sr-rp (first subruns))
+     (define sr-sg (second subruns))
+     (define sr-cy (third subruns))
+     (define sr-md (fourth subruns))
+     (define fp-ok? (andmap (lambda (sr) (hget (hget sr 'fairplay (hasheq)) 'strict_wire_pass #f)) subruns))
+     (define rp-sv (hget sr-rp 'w65_s70_reaper_starport_violations 99))
+     (define rp-rv (hget sr-rp 'w65_s70_reaper_friendly_reaper_violations 99))
+     (define rp-bk (hget sr-rp 'w65_s70_reaper_bunker_cmds 0))
+     (define rp-du (hget sr-rp 'w65_s70_reaper_def_unit_cmds 0))
+     (define sg-vr (hget sr-sg 'w65_s70_vr1_train_frame -1))
+     (define cy-s (hget sr-cy 'w65_s70_cyc_samples 0))
+     (define cy-cad (hget sr-cy 'w65_s70_cyc_cad_peak 0.0))
+     (define cy-stk (hget sr-cy 'w65_s70_cyc_stalker_min 1.0))
+     (define cy-sgv (hget sr-cy 'w65_s70_cyc_sg_violations 99))
+     (define md-s (hget sr-md 'w65_s70_med_samples 0))
+     (define md-tr (hget sr-md 'w65_s70_med_train_cmds 0))
+     (define md-pk (hget sr-md 'w65_s70_med_peak 0))
+     (chk! 'w65_p0_2_3rax_mass_reaper_hard_counter_and_p0_3_1sg_250m_150g_vr1_le_340
+           (and (= rp-sv 0) (= rp-rv 0) (>= rp-bk 1) (>= rp-du 2)
+                (> sg-vr 0) (<= sg-vr 4928) fp-ok?)
+           (format "reaper=(sp_v:~a fr_v:~a bunk:~a def:~a) vr1_f=~a(<=4928) fp=~a"
+                   rp-sv rp-rv rp-bk rp-du sg-vr fp-ok?))
+     (chk! 'w65_p1_4_pvt_anti_cyclone_cad_pivot_and_bio_proportional_6_medivac_floor
+           (and (>= cy-s 4) (>= cy-cad 0.50) (<= cy-stk 0.16) (= cy-sgv 0)
+                (>= md-s 4) (>= md-tr 2) (>= md-pk 6) fp-ok?)
+           (format "pvt_cyc=(s:~a cad:~a stk:~a sg_v:~a) bio_med=(s:~a tr:~a pk:~a) fp=~a"
+                   cy-s cy-cad cy-stk cy-sgv md-s md-tr md-pk fp-ok?))])
 
   (define ordered (reverse checks))
   (define passed? (andmap (lambda (c) (hget c 'passed #f)) ordered))
@@ -26407,13 +27008,13 @@
   (define all-specs
     (apply append (map scenario-subrun-specs scenarios)))
   (define subrun-by-id (make-hasheq))
+  (define (perf-benchmark-subrun? sp)
+    (memq (second sp)
+          '(pvz_poolfirst_and_8base_prism_perf
+            zerg_213tumor_perf_broodlord_causticspray_pbomb
+            terran_w53_zero_sav_thor_low_gas_and_200sup_tvt_perf)))
   (cond
     [(and parallel? (place-enabled?) (> (length all-specs) 1))
-     (define (perf-benchmark-subrun? sp)
-       (memq (second sp)
-             '(pvz_poolfirst_and_8base_prism_perf
-               zerg_213tumor_perf_broodlord_causticspray_pbomb
-               terran_w53_zero_sav_thor_low_gas_and_200sup_tvt_perf)))
      (define-values (perf-specs par-specs)
        (partition perf-benchmark-subrun? all-specs))
      (for ([sp (in-list perf-specs)])
@@ -26454,7 +27055,11 @@
          (spawn-next!)
          (drain)))]
     [else
-     (for ([sp (in-list all-specs)])
+     (define-values (perf-specs seq-specs)
+       (partition perf-benchmark-subrun? all-specs))
+     (for ([sp (in-list (append perf-specs seq-specs))])
+       (when (perf-benchmark-subrun? sp)
+         (collect-garbage 'major))
        (hash-set! subrun-by-id
                   (second sp)
                   (run-canary-subrun (first sp) (second sp) (third sp) (fourth sp) (fifth sp)
@@ -26470,7 +27075,7 @@
   (define n-pass (count (lambda (r) (hget r 'passed #f)) scen-reports))
   (define tot-checks (for/sum ([r (in-list scen-reports)]) (hget r 'checks_total 0)))
   (define pass-checks (for/sum ([r (in-list scen-reports)]) (hget r 'checks_passed 0)))
-  (hasheq 'suite "closed_loop_canary68"
+  (hasheq 'suite "closed_loop_canary70"
           'dt_frames dt-frames
           'elapsed_ms elapsed-ms
           'scenarios_run (length scen-reports)
@@ -26484,7 +27089,7 @@
 
 (define (format-canary-suite-report rep)
   (define out (open-output-string))
-  (fprintf out "=== CLOSED-LOOP CANARY-68 RUNTIME & FAIRPLAY AUDIT (~a ms, dt=~af) ===\n"
+  (fprintf out "=== CLOSED-LOOP CANARY-70 RUNTIME & FAIRPLAY AUDIT (~a ms, dt=~af) ===\n"
            (hget rep 'elapsed_ms 0.0)
            (hget rep 'dt_frames CANARY-DEFAULT-DT-FRAMES))
   (fprintf out "Scenarios Passed: ~a / ~a | Checks Passed: ~a / ~a\n\n"

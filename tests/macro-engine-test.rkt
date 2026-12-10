@@ -9826,6 +9826,156 @@
   (check-true (protoss-early-tech-throttled? 'Protoss 6720 14.0 p2-tot-tcta 'stargate #:confirmed-cloak-threat? #t)
               "w64-l3-3f: Confirmed Cloaked threat does NOT exempt unrelated Stargate"))
 
+;; =============================================================================
+;; Wave 65 Lane 2: 3-Rax Mass Reaper Hard-Counter (Terran & Protoss) + Midgame
+;;                 Per-Base Anti-Drop & Anti-Banshee Static Defense Scaling
+;; =============================================================================
+(printf "[W65-L2] Verifying Wave 65 Lane 2 3-Rax Mass Reaper Hard-Counter & Per-Base Anti-Drop/Banshee Static Defense...\n")
+(let ()
+  ;; (1) Pure tech-dag predicates for confirmed early Mass Reaper rush & drop/air harass
+  (check-true (confirmed-early-reaper-rush? 4032 2 1)
+              "w65-l2-1a: >= 2 enemy Reapers before 5:00 confirms early Mass Reaper rush")
+  (check-true (confirmed-early-reaper-rush? 4032 0 3 0 0 0)
+              "w65-l2-1b: >= 3 naked enemy Barracks (0 Marauders) before 5:00 confirms 3-Rax Reaper rush")
+  (check-false (confirmed-early-reaper-rush? 7000 3 3 0 0 0)
+               "w65-l2-1c: Post-5:00 (> 6720f) does not trigger early Mass Reaper rush gate")
+  (check-false (terran-reaper-rush-stabilized? (hasheq 'marine 5 'hellion 4))
+               "w65-l2-1d: 5 Marines + 4 Hellions is NOT yet stabilized")
+  (check-true (terran-reaper-rush-stabilized? (hasheq 'marine 6 'hellion 4))
+              "w65-l2-1e: >= 6 Marines + >= 4 Hellions stabilizes 3-Rax Reaper")
+  (check-true (terran-reaper-rush-stabilized? (hasheq 'marine 2 'cyclone 1))
+              "w65-l2-1f: >= 1 standing Cyclone stabilizes 3-Rax Reaper")
+  (check-true (enemy-active-drop-or-air-harass-threat? #:medivacs 2)
+              "w65-l2-1g: >= 2 enemy Medivacs activates per-base anti-drop defense")
+  (check-true (enemy-active-drop-or-air-harass-threat? #:banshees 2)
+              "w65-l2-1h: >= 2 enemy Banshees activates per-base anti-Banshee defense")
+  (check-true (enemy-active-drop-or-air-harass-threat? #:widow-mines 4)
+              "w65-l2-1i: >= 4 enemy Widow Mines activates per-base anti-mine-drop defense")
+  (check-false (enemy-active-drop-or-air-harass-threat? #:medivacs 1 #:banshees 0 #:widow-mines 2)
+               "w65-l2-1j: Negative control - 0 drop/air/cloak threat returns #f")
+
+  ;; (2) Full-engine Terran 3-Rax Mass Reaper (#5188643): 0 Starport / 0 Viking / 0 friendly Reaper
+  ;;     before 6 Marines + 4 Hellions (or Cyclone), plus Main Bunker + 2nd Rax + Factory Reactor!
+  (define fp-w65-t
+    (build-frame-perception
+     4050
+     (list (mk-fp-unit 65501 'scv 32.0 32.0) (mk-fp-unit 65502 'marine 34.0 32.0)
+           (mk-fp-unit 65503 'marine 35.0 32.0) (mk-fp-unit 65504 'hellion 36.0 32.0))
+     (list (mk-fp-unit 65510 'orbital-command 32.0 32.0)
+           (mk-fp-unit 65511 'supply-depot 36.0 32.0)
+           (mk-fp-unit 65512 'barracks 38.0 34.0)
+           (mk-fp-unit 65513 'factory 36.0 36.0))
+     (list (mk-fp-unit 65590 'reaper 38.0 32.0)
+           (mk-fp-unit 65591 'reaper 39.0 32.0)
+           (mk-fp-unit 65592 'reaper 40.0 32.0))
+     '() #:race 'Terran #:minerals 420 #:vespene 140 #:supply-used 28 #:supply-cap 47))
+  (define owm-w65-3rax
+    (mk-owm-summary #:frame 4050 #:enemy-race 'Terran #:confirmed-bases 1 #:stopped-expanding? #t
+                    #:believed-army-sup 4 #:believed-army-val 400 #:imminent-sup 4
+                    #:known-units (hasheq 'reaper 3) #:known-bldgs (hasheq 'barracks 3)))
+  (define st-w65-t (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-t #t)
+  (define out-w65-t
+    (step-macro-engine!
+     st-w65-t
+     (mk-step-input #:frame 4050 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 420 #:gas 140 #:supply-used 28 #:supply-cap 47
+                    #:mineral-harvesters 18 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 1 'factory 1)
+                    #:units (hasheq 'scv 20 'marine 2 'hellion 1)
+                    #:open-slots (hasheq 'worker 18 'barracks 1 'barracks-naked 1 'factory 1 'factory-naked 1 'factory-bare 1)
+                    #:anchors-xy (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))
+                    #:perception fp-w65-t #:owm owm-w65-3rax)))
+  (define ords-w65-t (macro-step-output-orders out-w65-t))
+  (define resv-w65-t (macro-step-output-reservations out-w65-t))
+  (check-false (or (orders-have-sym? ords-w65-t 'starport)
+                   (reservations-have-sym? resv-w65-t 'starport)
+                   (orders-have-sym? ords-w65-t 'viking-fighter)
+                   (orders-have-sym? ords-w65-t 'reaper)
+                   (orders-have-sym? ords-w65-t 'factory-techlab))
+               "w65-l2-2a: Terran 3-Rax Reaper produces 0 Starport / 0 Viking / 0 friendly Reaper / 0 FactoryTechLab before stabilization")
+  (check-true (and (orders-have-sym? ords-w65-t 'bunker)
+                   (orders-have-sym? ords-w65-t 'barracks)
+                   (orders-have-sym? ords-w65-t 'factory-reactor))
+              "w65-l2-2b: Terran 3-Rax Reaper builds Main Bunker + 2nd Barracks + Factory Reactor")
+
+  ;; (3) Full-engine Protoss 3-Rax Mass Reaper (#5188737): Main Shield Battery + Stalker, 0 greedy Nexus/Stargate
+  (define fp-w65-p
+    (build-frame-perception
+     4200
+     (list (mk-fp-unit 65601 'probe 32.0 32.0) (mk-fp-unit 65602 'stalker 35.0 32.0))
+     (list (mk-fp-unit 65610 'nexus 32.0 32.0) (mk-fp-unit 65611 'pylon 35.0 34.0)
+           (mk-fp-unit 65612 'gateway 37.0 34.0) (mk-fp-unit 65613 'cybernetics-core 36.0 36.0))
+     (list (mk-fp-unit 65690 'reaper 38.0 32.0) (mk-fp-unit 65691 'reaper 39.0 32.0) (mk-fp-unit 65692 'reaper 40.0 32.0))
+     '() #:race 'Protoss #:minerals 460 #:vespene 180 #:supply-used 26 #:supply-cap 39))
+  (define st-w65-p (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-p #t)
+  (define out-w65-p
+    (step-macro-engine!
+     st-w65-p
+     (mk-step-input #:frame 4200 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 460 #:gas 180 #:supply-used 26 #:supply-cap 39
+                    #:mineral-harvesters 18 #:gas-harvesters 4
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'assimilator 2 'gateway 1 'cybernetics-core 1)
+                    #:units (hasheq 'probe 22 'stalker 1)
+                    #:open-slots (hasheq 'worker 18 'gateway 1 'townhall-any 1)
+                    #:anchors-xy (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))
+                    #:perception fp-w65-p #:owm owm-w65-3rax)))
+  (define ords-w65-p (macro-step-output-orders out-w65-p))
+  (define resv-w65-p (macro-step-output-reservations out-w65-p))
+  (check-true (and (orders-have-sym? ords-w65-p 'shield-battery)
+                   (orders-have-sym? ords-w65-p 'stalker))
+              "w65-l2-3a: Protoss schedules Main Shield Battery + Stalker under >= 3 early Reapers")
+  (check-false (or (orders-have-sym? ords-w65-p 'nexus)
+                   (reservations-have-sym? resv-w65-p 'nexus)
+                   (orders-have-sym? ords-w65-p 'stargate))
+               "w65-l2-3b: Protoss defers greedy Nexus and Stargate until stabilized vs >= 3 early Reapers")
+
+  ;; (4) Full-engine Midgame 3rd/4th Base Anti-Drop/Banshee Static Defense + Negative Control
+  (define fp-w65-t4
+    (build-frame-perception
+     13440 (list (mk-fp-unit 65701 'scv 32.0 32.0))
+     (list (mk-fp-unit 65710 'orbital-command 32.0 32.0) (mk-fp-unit 65711 'orbital-command 52.0 32.0)
+           (mk-fp-unit 65712 'orbital-command 72.0 32.0) (mk-fp-unit 65713 'planetary-fortress 96.0 32.0)
+           (mk-fp-unit 65714 'missile-turret 33.0 34.0) (mk-fp-unit 65715 'missile-turret 53.0 34.0)
+           (mk-fp-unit 65716 'engineering-bay 30.0 36.0))
+     '() '() #:race 'Terran #:minerals 680 #:vespene 180 #:supply-used 134 #:supply-cap 186))
+  (define owm-w65-drop
+    (mk-owm-summary #:frame 13440 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 60 #:believed-army-val 4200
+                    #:known-units (hasheq 'marine 20 'siege-tank 4 'medivac 4 'banshee 2 'widow-mine 4)
+                    #:known-bldgs (hasheq 'orbital-command 4 'starport 2 'starport-techlab 1)))
+  (define owm-w65-nodrop
+    (mk-owm-summary #:frame 13440 #:enemy-race 'Terran #:confirmed-bases 4
+                    #:believed-army-sup 60 #:believed-army-val 4200
+                    #:known-units (hasheq 'marine 24 'marauder 10 'siege-tank 6)
+                    #:known-bldgs (hasheq 'orbital-command 4 'barracks 6 'factory 2)))
+  (define inp-w65-t4-base
+    (mk-step-input #:frame 13440 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 680 #:gas 180 #:supply-used 134 #:supply-cap 186
+                   #:mineral-harvesters 54 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 6
+                                         'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+                                         'factory 3 'factory-techlab 3 'starport 2 'starport-reactor 2
+                                         'engineering-bay 2 'armory 2 'missile-turret 2)
+                   #:units (hasheq 'scv 66 'marine 24 'marauder 8 'siege-tank 6 'medivac 6)
+                   #:open-slots (hasheq 'worker 54 'barracks 0 'factory-techlab 0 'starport 0 'starport-reactor 0)
+                   #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1 terran-infantry-armor-1
+                                           terran-infantry-weapons-2 terran-infantry-armor-2)
+                   #:anchors-xy (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0)
+                                        'third (cons 72.0 32.0) 'fourth (cons 96.0 32.0))
+                   #:perception fp-w65-t4 #:owm owm-w65-drop))
+  (define st-w65-d1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-d1 #t)
+  (define out-w65-d1 (step-macro-engine! st-w65-d1 inp-w65-t4-base))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w65-d1) 'missile-turret)
+              "w65-l2-4a: Full engine scales Missile Turret to uncovered 3rd/4th bases vs Medivac/Banshee/Mine harass")
+  (define st-w65-d0 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-d0 #t)
+  (define out-w65-d0 (step-macro-engine! st-w65-d0 (struct-copy macro-step-input inp-w65-t4-base [owm owm-w65-nodrop])))
+  (check-false (orders-have-sym? (macro-step-output-orders out-w65-d0) 'missile-turret)
+               "w65-l2-4b: Negative control - Full engine builds 0 premature Missile Turrets when opponent has 0 drop/air/cloak threat"))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

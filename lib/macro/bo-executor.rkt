@@ -2254,6 +2254,45 @@
                                     (append synth-backbone-chain
                                             (bo-handoff-spec-tech-chain raw-ho)))])
           raw-ho)))
+  (define ku-bo (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define cal-u-bo (owm-calibrated-unit-counts owm))
+  (define kb-bo (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define (bo-ecnt sym)
+    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
+         (ht-int ku-bo sym 0)
+         (ht-int cal-u-bo sym 0)))
+  (define (bo-ebcnt sym)
+    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
+         (ht-int kb-bo sym 0)))
+  (define e-reaper-bo (bo-ecnt 'reaper))
+  (define e-marauder-bo (bo-ecnt 'marauder))
+  (define e-rax-bo (+ (bo-ebcnt 'barracks) (bo-ebcnt 'barracks-flying)))
+  (define e-rax-tl-bo (+ (bo-ebcnt 'barracks-techlab) (bo-ebcnt 'barracks-tech-lab)))
+  (define e-rax-rx-bo (bo-ebcnt 'barracks-reactor))
+  (define active-unbreached-terran-cheese-bo?
+    (and (eq? race 'Terran)
+         (bo-playbook? next-pb)
+         (bo-cheese-meta? (bo-playbook-cheese-meta next-pb))
+         (not eff-handoff?)
+         (not cheese-followup-active?)
+         (= home-invade-cnt-bo 0)
+         (not under-home-pressure?)
+         (not (memq eff-forced-posture '(defend-rush defend-worker-rush)))))
+  (define confirmed-terran-reaper-rush-bo?
+    (and (not active-unbreached-terran-cheese-bo?)
+         (terran-defer-starport-vs-reaper-rush?
+          race frame (bo-eval-world-live-units world)
+          e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo)))
+  (define enemy-confirmed-air-bo?
+    (or (> (+ (bo-ecnt 'banshee) (bo-ecnt 'oracle) (bo-ecnt 'void-ray) (bo-ecnt 'phoenix)
+              (bo-ecnt 'mutalisk) (bo-ecnt 'battlecruiser) (bo-ecnt 'liberator) (bo-ecnt 'liberator-ag))
+           0)
+        (> (+ (bo-ebcnt 'stargate) (bo-ebcnt 'spire) (bo-ebcnt 'starport-techlab) (bo-ebcnt 'fusion-core))
+           0)))
+  (define protoss-reaper-rush-bo?
+    (protoss-early-reaper-rush-active?
+     race frame (bo-eval-world-live-units world)
+     e-reaper-bo e-rax-bo e-rax-tl-bo e-rax-rx-bo e-marauder-bo))
   (define hold-premature-tvp-ghost-academy?
     (and (eq? race 'Terran)
          (eq? enemy-race 'Protoss)
@@ -2263,13 +2302,28 @@
                (eunit-grad 'high-templar) (eunit-grad 'archon) (eunit-grad 'dark-templar))
             0))) ; physics: 0 observed enemy Templar / Archon / DarkTemplar tech
   (define gated-handoff-spec
-    (if (and hold-premature-tvp-ghost-academy?
-             (bo-handoff-spec? base-handoff-spec)
-             (memq 'ghost-academy (bo-handoff-spec-tech-chain base-handoff-spec)))
-        (struct-copy bo-handoff-spec base-handoff-spec
-                     [tech-chain (filter (lambda (s) (not (eq? s 'ghost-academy)))
-                                         (bo-handoff-spec-tech-chain base-handoff-spec))])
-        base-handoff-spec))
+    (let ([ho0 (if (and hold-premature-tvp-ghost-academy?
+                        (bo-handoff-spec? base-handoff-spec)
+                        (memq 'ghost-academy (bo-handoff-spec-tech-chain base-handoff-spec)))
+                   (struct-copy bo-handoff-spec base-handoff-spec
+                                [tech-chain (filter (lambda (s) (not (eq? s 'ghost-academy)))
+                                                    (bo-handoff-spec-tech-chain base-handoff-spec))])
+                   base-handoff-spec)])
+      (cond
+        [(and confirmed-terran-reaper-rush-bo? (bo-handoff-spec? ho0))
+         (struct-copy bo-handoff-spec ho0
+                      [tech-chain (filter (lambda (s)
+                                            (not (memq s '(starport starport-techlab starport-reactor
+                                                           viking-fighter viking medivac banshee liberator
+                                                           raven factory-techlab))))
+                                          (bo-handoff-spec-tech-chain ho0))])]
+        [(and protoss-reaper-rush-bo? (not enemy-confirmed-air-bo?) (bo-handoff-spec? ho0))
+         (struct-copy bo-handoff-spec ho0
+                      [tech-chain (filter (lambda (s)
+                                            (not (memq s '(stargate fleet-beacon robotics-facility
+                                                           robotics-bay templar-archive dark-shrine))))
+                                          (bo-handoff-spec-tech-chain ho0))])]
+        [else ho0])))
   (define eff-handoff-spec
     (let ([raw-ho gated-handoff-spec])
       (if (not unscouted-pvp-b3-hold?)
@@ -2311,32 +2365,33 @@
   (define swap-orders-rev '())
   (define repaired-rev '())
 
-  ;; Terran rush-defense invariants (active both pre- and post-handoff):
-  ;; 1. Defer `factory-techlab` vs `>= 2` Reapers until `>= 2` produced Hellions & `>= 3` Hellion+Tank;
-  ;;    immediately train `hellion` on any open `factory-naked` slot so Factory never idles.
-  ;; 2. Guarantee `>= 1` front `'bunker` before `5:30` (`7392f`) under early ground rush when `bunker == 0`.
-  (define ku-bo (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
-  (define (bo-ecnt sym)
-    (max (if (frame-perception? fp) (fp-enemy-count fp sym) 0) (ht-int ku-bo sym 0)))
-  (define e-reaper-bo (bo-ecnt 'reaper))
-  (define e-marauder-bo (bo-ecnt 'marauder))
+  ;; Terran & Protoss 3-Rax Mass Reaper hard-counter invariants (active both pre- and post-handoff):
+  ;; 1. Terran (`#5188643`/`#5188630`): Defer `starport` (and Viking/Medivac detour) and non-Cyclone
+  ;;    `factory-techlab` until >= 6 Marines + >= 4 Hellions (or >= 1 Cyclone) stand; accelerate
+  ;;    2nd Barracks (<= 3:15) + `factory-reactor`, suppress friendly Reapers, and schedule 1 Main
+  ;;    mineral-line / cliff-edge Bunker when >= 3 enemy Reapers breach the Main!
+  ;; 2. Protoss (`#5188737`): Schedule 1 Main mineral-line `shield-battery` under >= 3 early Reapers
+  ;;    before 5:00 and prioritize Stalkers/Adepts over greedy Nexus or Stargate until stabilized.
   (define prod-hellion-bo (ht-int (macro-engine-state-produced-units st) 'hellion 0))
+  (define live-marines-bo (count-equivalent-units (bo-eval-world-live-units world) 'marine))
+  (define live-hellions-bo
+    (+ (count-equivalent-units (bo-eval-world-live-units world) 'hellion)
+       (count-equivalent-units (bo-eval-world-live-units world) 'hellbat)))
   (define live-fac-units-bo
     (+ (ht-int (bo-eval-world-live-units world) 'hellion 0)
        (ht-int (bo-eval-world-live-units world) 'hellbat 0)
        (ht-int (bo-eval-world-live-units world) 'siege-tank 0)
-       (ht-int (bo-eval-world-live-units world) 'siege-tank-sieged 0)))
-  (define e-rax-bo
-    (max (if (frame-perception? fp) (fp-enemy-count fp 'barracks) 0)
-         (if sum (ht-int (opponent-world-summary-known-bldg-counts sum) 'barracks 0) 0)))
+       (ht-int (bo-eval-world-live-units world) 'siege-tank-sieged 0)
+       (ht-int (bo-eval-world-live-units world) 'cyclone 0)))
   (define defer-ftl-for-hellions?
-    (and (eq? race 'Terran)
-         (<= frame 9408) ; pro-data: <= 7:00 anti-Reaper Hellion stabilization window
-         (or (>= e-reaper-bo 2) ; pro-data: >= 2 Reapers require Hellions before locking Factory on TechLab
-             (and (>= e-rax-bo 3) (= e-marauder-bo 0))) ; pro-data: >= 3 naked Barracks (3-Rax Reaper) holds Factory for Hellions
-         (or (< (ht-int (bo-eval-world-live-units world) 'hellion 0) 2) ; physics: >= 2 live completed Hellions on map
-             (< prod-hellion-bo 2)
-             (< live-fac-units-bo 3)))) ; pro-data: >= 2 produced Hellions and >= 3 Factory units
+    (or confirmed-terran-reaper-rush-bo?
+        (and (eq? race 'Terran)
+             (<= frame 9408) ; pro-data: <= 7:00 anti-Reaper Hellion stabilization window
+             (or (>= e-reaper-bo 2) ; pro-data: >= 2 Reapers require Hellions before locking Factory on TechLab
+                 (and (>= e-rax-bo 3) (= e-marauder-bo 0))) ; pro-data: >= 3 naked Barracks (3-Rax Reaper) holds Factory for Hellions
+             (or (< (ht-int (bo-eval-world-live-units world) 'hellion 0) 2) ; physics: >= 2 live completed Hellions on map
+                 (< prod-hellion-bo 2)
+                 (< live-fac-units-bo 3))))) ; pro-data: >= 2 produced Hellions and >= 3 Factory units
   (define defer-robo-vs-mass-reapers?
     (and (eq? race 'Protoss)
          (<= frame 10800) ; pro-data: <= 8:02 (10800f) anti-mass-Reaper Stalker/Battery stabilization window
@@ -2344,27 +2399,79 @@
              (and (>= e-rax-bo 3) (= e-marauder-bo 0))) ; pro-data: >= 3 naked Barracks (3-Rax Reaper) holds Robo for Stalkers
          (= (+ e-marauder-bo (bo-ecnt 'siege-tank) (bo-ecnt 'siege-tank-sieged) (bo-ecnt 'cyclone)) 0))) ; physics: 0 armored Marauder/Mech threats
   (when (and defer-robo-vs-mass-reapers?
+             (not protoss-reaper-rush-bo?) ; physics: keep Protoss anti-Reaper hold active until >= 6 Stalkers/Adepts under >= 3 early Reapers
              core-prereqs-ok?
              (>= (+ (ht-int (bo-eval-world-live-units world) 'stalker 0)
                     (ht-int (bo-eval-world-live-units world) 'adept 0))
                  4)) ; pro-data: >= 4 live Stalkers/Adepts graduates reactive anti-Reaper opening to macro expand handoff
     (set-macro-engine-state-bo-handoff-active?! st #t))
-  (when (and defer-robo-vs-mass-reapers?
+  ;; W65-P0-2 (#5188737): Protoss Main mineral-line Shield Battery under >= 3 early Reapers before 5:00.
+  (when (and (eq? race 'Protoss)
+             (<= frame EARLY-REAPER-RUSH-MAX-FRAME)
+             (>= e-reaper-bo PROTOSS-REAPER-BATTERY-MIN-REAPERS)
+             (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'cybernetics-core) 0))
+    (define main-xy-pb (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
+    (define has-main-batt-bo?
+      (or (for/or ([cr (in-list (ledger-committed-requests ledger))])
+            (eq? (ledger-request-id cr) 'shield-battery))
+          (for/or ([rv (in-list (resource-ledger-reservations ledger))])
+            (eq? (ledger-request-id (ledger-reservation-req rv)) 'shield-battery))
+          (if (and (frame-perception? fp)
+                   (pair? main-xy-pb) (real? (car main-xy-pb)) (real? (cdr main-xy-pb)))
+              (fp-grid-ormap-within
+               (frame-perception-ally-all-grid fp)
+               (exact->inexact (car main-xy-pb))
+               (exact->inexact (cdr main-xy-pb))
+               16.0 ; physics: 16.0t Main mineral-line Shield Battery coverage radius
+               (lambda (e _d2) (eq? (fp-entry-sym e) 'shield-battery))
+               #:include-bldgs? #t)
+              (> (count-equivalent-structures (bo-eval-world-total-buildings world) 'shield-battery) 0))))
+    (unless has-main-batt-bo?
+      (define sbnode-bo (lookup-sc2-tech-node 'shield-battery))
+      (when sbnode-bo
+        (hash-set! directives-ht 'shield-battery (bo-directives #f 0 #f 'main #f #t))
+        (define sbreq-bo
+          (ledger-request 'shield-battery 'bo 'T0-survival 'build
+                          (sc2-tech-node-min-cost sbnode-bo) (sc2-tech-node-gas-cost sbnode-bo) 0
+                          'worker (tech-node-slot-duration-sec sbnode-bo) 1 main-xy-pb
+                          'reaper-rush-main-battery))
+        (unless (ledger-try-commit! ledger sbreq-bo)
+          (ledger-reserve! ledger (struct-copy ledger-request sbreq-bo [tier 'T1-core]))))))
+  (when (and (or defer-robo-vs-mass-reapers? protoss-reaper-rush-bo?)
              (> (count-equivalent-structures (bo-eval-world-ready-buildings world) 'cybernetics-core) 0)
              (< (+ (ht-int (bo-eval-world-live-units world) 'stalker 0)
                    (ht-int (bo-eval-world-live-units world) 'adept 0))
-                6)) ; pro-data: >= 6 ranged Stalkers/Adepts before Robo tech under 3-Rax Reaper flood
-    (define snode (lookup-sc2-tech-node 'stalker))
-    (define sslot (and snode (resolve-producer-slot-for-node ledger 'stalker)))
+                PROTOSS-REAPER-STAB-RANGED))
+    (define p-def-sym
+      (if (and (< (resource-ledger-avail-gas ledger) 50) ; sc2-constant: Stalker requires 50G; Adept requires 25G
+               (>= (resource-ledger-avail-gas ledger) 25))
+          'adept
+          'stalker))
+    (define snode (lookup-sc2-tech-node p-def-sym))
+    (define sslot (and snode (resolve-producer-slot-for-node ledger p-def-sym)))
     (when (and snode sslot (> (ledger-open-slot-count ledger sslot) 0))
       (ledger-try-commit!
        ledger
-       (ledger-request 'stalker 'bo 'T0-survival (tech-node-action-kind snode)
+       (ledger-request p-def-sym 'bo 'T0-survival (tech-node-action-kind snode)
                        (sc2-tech-node-min-cost snode) (sc2-tech-node-gas-cost snode)
                        (sc2-tech-node-supply-cost snode) sslot
                        (tech-node-slot-duration-sec snode) 1 #f 'anti-reaper-stalker))))
+  ;; Terran anti-Reaper immediate Factory Hellions (`factory-naked` / `factory-reactor`) BEFORE Bunker/Rax #2
+  ;; so Hellion #1 never starves behind 150M Barracks #2 when Factory sits idle. Once Hellion #1 stands
+  ;; (`live-hellions >= 1`) and >= 50G is ready on a bare Factory, yield `factory-naked` to attach `factory-reactor`
+  ;; immediately for double Hellion lockdown!
+  (define want-reaper-fac-reactor-now?
+    (and confirmed-terran-reaper-rush-bo?
+         (>= live-hellions-bo 1) ; physics: Hellion #1 already standing unlocks 36s Factory Reactor attachment
+         (>= (count-equivalent-structures (bo-eval-world-ready-buildings world) 'factory) 1)
+         (= (count-equivalent-structures (bo-eval-world-total-buildings world) 'factory-reactor) 0)
+         (= (count-equivalent-structures (bo-eval-world-total-buildings world) 'factory-techlab) 0)
+         (> (ledger-open-slot-count ledger 'factory-bare) 0)
+         (>= (resource-ledger-avail-gas ledger) 50))) ; sc2-constant: 50G exact Factory Reactor gas cost
   (when (and defer-ftl-for-hellions?
-             (> (ledger-open-slot-count ledger 'factory-naked) 0))
+             (not want-reaper-fac-reactor-now?)
+             (> (ledger-open-slot-count ledger 'factory-naked) 0)
+             (< live-hellions-bo TERRAN-REAPER-STAB-HELLIONS))
     (define hnode (lookup-sc2-tech-node 'hellion))
     (when hnode
       (ledger-try-commit!
@@ -2373,6 +2480,127 @@
                        (sc2-tech-node-min-cost hnode) (sc2-tech-node-gas-cost hnode)
                        (sc2-tech-node-supply-cost hnode) 'factory-naked
                        (tech-node-slot-duration-sec hnode) 1 #f 'anti-reaper-hellion))))
+  (when (and confirmed-terran-reaper-rush-bo?
+             (> (ledger-open-slot-count ledger 'factory-reactor) 0)
+             (< live-hellions-bo TERRAN-REAPER-STAB-HELLIONS))
+    (define hnode-rx (lookup-sc2-tech-node 'hellion))
+    (when hnode-rx
+      (define hbatch (min 2 (ledger-open-slot-count ledger 'factory-reactor)
+                          (max 1 (- TERRAN-REAPER-STAB-HELLIONS live-hellions-bo))))
+      (define hreq-rx
+        (ledger-request 'hellion 'bo 'T0-survival 'train
+                        (* hbatch (sc2-tech-node-min-cost hnode-rx))
+                        (* hbatch (sc2-tech-node-gas-cost hnode-rx))
+                        (* hbatch (sc2-tech-node-supply-cost hnode-rx))
+                        'factory-reactor
+                        (tech-node-slot-duration-sec hnode-rx) hbatch #f 'anti-reaper-hellion))
+      (unless (ledger-try-commit! ledger hreq-rx)
+        (when (> hbatch 1)
+          (ledger-try-commit!
+           ledger
+           (ledger-request 'hellion 'bo 'T0-survival 'train
+                           (sc2-tech-node-min-cost hnode-rx) (sc2-tech-node-gas-cost hnode-rx)
+                           (sc2-tech-node-supply-cost hnode-rx) 'factory-reactor
+                           (tech-node-slot-duration-sec hnode-rx) 1 #f 'anti-reaper-hellion))))))
+  ;; W65-P0-2 (#5188643/#5188630): Main mineral-line / cliff-edge Bunker when >= 3 enemy Reapers breach Main,
+  ;; accelerated 2nd Barracks (<= 3:15 / active Reaper rush), accelerated `factory-reactor` once Hellion #1 stands,
+  ;; and immediate Marines on open Barracks slots (suppressing friendly Reaper mirror-feed!).
+  (when confirmed-terran-reaper-rush-bo?
+    (define w-rr (world-with-ledger-commits world ledger))
+    (define tot-rr (bo-eval-world-total-buildings w-rr))
+    (define rdy-rr (bo-eval-world-ready-buildings w-rr))
+    (define main-xy-rr (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
+    (define reaper-breach-main-bo?
+      (and (>= e-reaper-bo TERRAN-REAPER-BUNKER-MIN-REAPERS)
+           (or real-home-threat?
+               (and (frame-perception? fp) (fp-enemy-near-th-26? fp))
+               (not (frame-perception? fp)))))
+    (define open-def-rr?
+      (> (+ (ledger-open-slot-count ledger 'barracks)
+            (ledger-open-slot-count ledger 'barracks-naked)
+            (ledger-open-slot-count ledger 'barracks-reactor)
+            (ledger-open-slot-count ledger 'barracks-techlab)
+            (ledger-open-slot-count ledger 'factory)
+            (ledger-open-slot-count ledger 'factory-naked)
+            (ledger-open-slot-count ledger 'factory-reactor))
+         0))
+    (when (and reaper-breach-main-bo?
+               (>= (count-equivalent-structures rdy-rr 'barracks) 1)
+               (= (count-equivalent-structures tot-rr 'bunker) 0))
+      (define bknode-rr (lookup-sc2-tech-node 'bunker))
+      (when bknode-rr
+        (hash-set! directives-ht 'bunker (bo-directives #f 0 #f 'main #f #t))
+        (define bkreq-rr
+          (ledger-request 'bunker 'bo 'T0-survival 'build
+                          (sc2-tech-node-min-cost bknode-rr) (sc2-tech-node-gas-cost bknode-rr) 0
+                          'worker (tech-node-slot-duration-sec bknode-rr) 1 main-xy-rr
+                          'reaper-rush-main-bunker))
+        (unless (ledger-try-commit! ledger bkreq-rr)
+          ;; Preserve w24-p2-9: never lock <150M Bunker escrow while Barracks/Factory can immediately train a defender!
+          (when (and (not (and (< (resource-ledger-avail-min ledger) 150) open-def-rr?)) ; physics: < 150M with open defender slot trains Marine/Hellion first
+                     (or (>= (resource-ledger-avail-min ledger) 100) ; sc2-constant: 100M Bunker cost
+                         (>= live-marines-bo 2))) ; physics: >= 2 standing Marines before reserving Bunker
+            (ledger-reserve! ledger (struct-copy ledger-request bkreq-rr [tier 'T1-core]))))))
+    (define tot-rax-rr (count-equivalent-structures (bo-eval-world-total-buildings (world-with-ledger-commits world ledger)) 'barracks))
+    (when (and (< tot-rax-rr 2) ; pro-data: accelerate 2nd Barracks (<= 3:15) vs 3-Rax Mass Reaper
+               (>= (count-equivalent-structures rdy-rr 'supply-depot) 1))
+      (define rnode-rr (lookup-sc2-tech-node 'barracks))
+      (when rnode-rr
+        (hash-set! directives-ht 'barracks (bo-directives #f 0 #f 'main #f #t))
+        (define rreq-rr
+          (ledger-request 'barracks 'bo 'T0-survival 'build
+                          (sc2-tech-node-min-cost rnode-rr) 0 0 'worker
+                          (tech-node-slot-duration-sec rnode-rr) 1 main-xy-rr
+                          'reaper-rush-accel-rax2))
+        (unless (ledger-try-commit! ledger rreq-rr)
+          (when (and (<= frame TERRAN-REAPER-ACCEL-RAX2-FRAME)
+                     (>= live-marines-bo 2) ; pro-data: keep >= 2 initial Marines before reserving 2nd Rax
+                     (or (>= live-hellions-bo 1) (= (count-equivalent-structures tot-rr 'factory) 0)))
+            (ledger-reserve! ledger (struct-copy ledger-request rreq-rr [tier 'T1-core]))))))
+    (when (and (>= (count-equivalent-structures rdy-rr 'factory) 1)
+               (>= live-hellions-bo 1) ; physics: Hellion #1 already standing before 36s Reactor lock on Factory #1
+               (= (count-equivalent-structures tot-rr 'factory-reactor) 0)
+               (= (count-equivalent-structures tot-rr 'factory-techlab) 0)
+               (> (ledger-open-slot-count ledger 'factory-bare) 0))
+      (define frnode-rr (lookup-sc2-tech-node 'factory-reactor))
+      (when frnode-rr
+        (define frreq-rr
+          (ledger-request 'factory-reactor 'bo 'T0-survival 'addon
+                          (sc2-tech-node-min-cost frnode-rr) (sc2-tech-node-gas-cost frnode-rr) 0
+                          'factory-bare (tech-node-slot-duration-sec frnode-rr) 1 #f
+                          'reaper-rush-factory-reactor))
+        (unless (ledger-try-commit! ledger frreq-rr)
+          (when (>= (resource-ledger-avail-gas ledger) 25) ; physics: >= 25G approaching 50G Factory Reactor cost
+            (ledger-reserve! ledger (struct-copy ledger-request frreq-rr [tier 'T1-core]))))))
+    ;; Fill open Barracks naked/reactor slots with Marines (never mirror-feed 50G Reapers!).
+    (define mnode-rr (lookup-sc2-tech-node 'marine))
+    (when mnode-rr
+      (for ([bslot-rr (in-list '(barracks-reactor barracks-naked))])
+        (define open-m-rr (ledger-open-slot-count ledger bslot-rr))
+        (when (> open-m-rr 0)
+          (define m-batch
+            (min open-m-rr
+                 (quotient (resource-ledger-avail-min ledger) (max 1 (sc2-tech-node-min-cost mnode-rr)))))
+          (when (> m-batch 0)
+            (ledger-try-commit!
+             ledger
+             (ledger-request 'marine 'bo 'T0-survival 'train
+                             (* m-batch (sc2-tech-node-min-cost mnode-rr)) 0
+                             (* m-batch (sc2-tech-node-supply-cost mnode-rr))
+                             bslot-rr (tech-node-slot-duration-sec mnode-rr) m-batch #f
+                             'anti-reaper-marine)))))
+      ;; Guard open BarracksTechLab at 50..99M & >=50G so Step 6 cannot sneak a 50M/50G friendly Reaper.
+      (when (and (> (ledger-open-slot-count ledger 'barracks-techlab) 0)
+                 (>= (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost mnode-rr))
+                 (< (resource-ledger-avail-min ledger) 100) ; physics: < 100M cannot train Marauder; block 50M/50G Reaper mirror-feed
+                 (>= (resource-ledger-avail-gas ledger) 50)) ; sc2-constant: 50G Reaper gas threshold
+        (ledger-try-commit!
+         ledger
+         (ledger-request 'marine 'bo 'T0-survival 'train
+                         (sc2-tech-node-min-cost mnode-rr) 0
+                         (sc2-tech-node-supply-cost mnode-rr)
+                         'barracks-techlab (tech-node-slot-duration-sec mnode-rr) 1 #f
+                         'anti-reaper-marine)))))
   (define rush-post-bo
     (max (owm-inferred-proxy-rush-floor owm)
          (if sum (opponent-world-summary-rush-posterior-floor sum) 0.0)
@@ -2475,6 +2703,7 @@
          (not (not (memq 'bunker (bo-cheese-meta-proxy-buildings (bo-playbook-cheese-meta next-pb)))))))
   (when (and (eq? race 'Terran)
              (<= frame 7392) ; pro-data: <= 5:30 early ground rush front-Bunker window
+             (not confirmed-terran-reaper-rush-bo?) ; physics: W65-P0-2 Main Bunker handler above owns confirmed Mass Reaper rush
              (not active-unbreached-proxy-bunker-cheese?)
              (not (bo-scout-signals-enemy-worker-rush? scouts))
              (not contested-low-min-bo?)
@@ -2760,17 +2989,19 @@
                    (eq? (bo-step-kind step) 'expand)
                    (>= (bo-eval-world-total-bases world) 2))))
 
-        ;; `w18-tac-3` guard: never escrow gas/barracks for an unproduced opening Reaper
-        ;; past 2:30 while under enemy attack, post-cheese fallback, 1-base pressure, or mature 2+ base midgame!
+        ;; `w18-tac-3` + W65-P0-2 guard: suppress friendly Reapers immediately under confirmed Mass Reaper
+        ;; rush (never mirror-feed 50G Reapers into 3-Rax Reapers!), and never escrow gas/barracks for an
+        ;; unproduced opening Reaper past 2:30 under pressure/fallback/2-base midgame.
         (define retire-late-reaper?
           (and (eq? raw-sym 'reaper)
-               (>= frame BO-LATE-SCOUT-RETIRE-FRAME) ; pro-data: >= 2:30 opening Reaper window expired
-               (or cheese-followup-active? ; pro-data: retire opening scout Reaper immediately on cheese fallback (#5185025)
-                   under-home-pressure?
-                   (bo-scout-signals-enemy-1base-allin? scouts)
-                   (eq? eff-forced-posture 'defend-rush)
-                   (>= (bo-eval-world-ready-bases world) 2)
-                   (>= frame 4480)))) ; pro-data: >= 3:20 or >= 2 ready bases retires unproduced opening Reaper
+               (or confirmed-terran-reaper-rush-bo?
+                   (and (>= frame BO-LATE-SCOUT-RETIRE-FRAME) ; pro-data: >= 2:30 opening Reaper window expired
+                        (or cheese-followup-active? ; pro-data: retire opening scout Reaper immediately on cheese fallback (#5185025)
+                            under-home-pressure?
+                            (bo-scout-signals-enemy-1base-allin? scouts)
+                            (eq? eff-forced-posture 'defend-rush)
+                            (>= (bo-eval-world-ready-bases world) 2)
+                            (>= frame 4480)))))) ; pro-data: >= 3:20 or >= 2 ready bases retires unproduced opening Reaper
 
         ;; Under active home rush defense, yield greedy econ steps (`expand`, `orbital-command`,
         ;; `refinery`), and when contested/outnumbered inside 26t of our base (`contested-base-breach?`),
@@ -2790,8 +3021,18 @@
                    (not cheese-followup-active?))
               (memq (bo-playbook-archetype next-pb) '(reactive-defense anti-rush defend-rush defensive-anti-allin))))
         (define skip-greedy-under-rush?
-          (or (and defer-ftl-for-hellions?
+          (or (and confirmed-terran-reaper-rush-bo?
+                   (or (memq raw-sym '(starport starport-techlab starport-reactor
+                                       viking-fighter viking medivac banshee liberator raven
+                                       siege-tank))
+                       (and (eq? raw-sym 'factory-techlab) (not (eq? raw-sym 'cyclone)))))
+              (and defer-ftl-for-hellions?
                    (eq? raw-sym 'factory-techlab))
+              (and protoss-reaper-rush-bo?
+                   (or (eq? (bo-step-kind step) 'expand)
+                       (and (not enemy-confirmed-air-bo?)
+                            (memq raw-sym '(stargate fleet-beacon void-ray phoenix oracle tempest carrier)))
+                       (memq raw-sym '(robotics-bay templar-archive dark-shrine))))
               (and defer-robo-vs-mass-reapers?
                    (memq raw-sym '(robotics-facility observer immortal warp-prism robotics-bay)))
               (and contested-base-breach?
@@ -2936,8 +3177,23 @@
               (if (null? (cdr steps))
                   (set-macro-engine-state-bo-handoff-active?! st #t)
                   (loop-steps (cdr steps) blocked-slots))]
-             ;; Skip `factory-techlab` prereq repair while stabilizing with Hellions vs >= 2 Reapers
-             [(and defer-ftl-for-hellions? (eq? eff-sym 'factory-techlab))
+             ;; Skip `starport` / non-Cyclone `factory-techlab` prereq repair while stabilizing vs 3-Rax Reaper
+             [(and confirmed-terran-reaper-rush-bo?
+                   (or (memq eff-sym '(starport starport-techlab starport-reactor
+                                       viking-fighter viking medivac banshee liberator raven))
+                       (and (eq? eff-sym 'factory-techlab) (not (eq? raw-sym 'cyclone)))))
+              (when (pair? (cdr steps))
+                (loop-steps (cdr steps) blocked-slots))]
+             ;; Skip greedy Protoss `stargate` prereq repair under >= 3 early Reapers
+             [(and protoss-reaper-rush-bo?
+                   (not enemy-confirmed-air-bo?)
+                   (memq eff-sym '(stargate fleet-beacon)))
+              (when (pair? (cdr steps))
+                (loop-steps (cdr steps) blocked-slots))]
+             ;; Skip `factory-techlab` prereq repair while stabilizing with Hellions vs >= 2 Reapers (except Cyclone)
+             [(and defer-ftl-for-hellions?
+                   (eq? eff-sym 'factory-techlab)
+                   (not (eq? raw-sym 'cyclone)))
               (when (pair? (cdr steps))
                 (loop-steps (cdr steps) blocked-slots))]
              ;; Skip repaired non-essential prereqs (e.g. `starport`) during contested base breach
@@ -3078,13 +3334,17 @@
               ;; is available right now, but skip `ledger-reserve!` when `< 150M` is available
               ;; and open `barracks`/`factory` slots can immediately train active defenders!
               (define open-defender-prod-slots?
-                (> (+ (ledger-open-slot-count ledger 'barracks)
-                      (ledger-open-slot-count ledger 'barracks-reactor)
-                      (ledger-open-slot-count ledger 'barracks-techlab)
-                      (ledger-open-slot-count ledger 'factory)
-                      (ledger-open-slot-count ledger 'factory-reactor)
-                      (ledger-open-slot-count ledger 'factory-techlab))
-                   0))
+                (or (> (+ (ledger-open-slot-count ledger 'barracks)
+                          (ledger-open-slot-count ledger 'barracks-naked)
+                          (ledger-open-slot-count ledger 'barracks-reactor)
+                          (ledger-open-slot-count ledger 'barracks-techlab)
+                          (ledger-open-slot-count ledger 'factory)
+                          (ledger-open-slot-count ledger 'factory-naked)
+                          (ledger-open-slot-count ledger 'factory-reactor)
+                          (ledger-open-slot-count ledger 'factory-techlab))
+                       0)
+                    (ormap (lambda (r) (memq (ledger-request-id r) '(marine marauder hellion)))
+                           (ledger-committed-requests ledger))))
               (define bunker-breach-skip-reserve?
                 (and contested-base-breach?
                      (eq? eff-sym 'bunker)

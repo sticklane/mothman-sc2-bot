@@ -62,7 +62,7 @@
 (define SIM-MAX-BUCKETS 16)             ; governor-param: max archetype buckets per side
 (define SIM-ENGAGE-HORIZON-TILES 26.0)  ; physics: 26.0t local combat evaluation radius
 (define SIM-ATTACK-RAY-HORIZON-TILES 34.0) ; physics: 34.0t attack-ray enemy cluster horizon behind outer structures
-(define SIM-VANGUARD-TRAIL-CUTOFF-TILES 18.0) ; physics: 18.0t trailing gap behind vanguard before walk-in arrival filter
+(define SIM-VANGUARD-TRAIL-CUTOFF-TILES 12.0) ; physics: 12.0t tight vanguard cohesion radius before trailing walk-in delay filter
 (define SIM-STANDOFF-BUFFER-TILES 3.0)  ; physics: 3.0t safety margin outside max enemy weapon range (>15.5t vs Tank)
 (define SIM-DEFAULT-STANDOFF-TILES 9.5) ; physics: default staging standoff radius vs short-range army
 (define SIM-OPEN-CHOKE-WIDTH 24.0)      ; physics: unobstructed open-field aperture width in tiles
@@ -694,6 +694,21 @@
       (and (not (u-hallucination? u))
            (memq (u-sym u) '(swarm-host swarm-host-mp swarm-host-burrowed))
            (in-horizon? u))))
+  (define has-bio-unit?
+    (for/or ([u (in-list units)])
+      (and (not (u-hallucination? u))
+           (in-horizon? u)
+           (let ([p (lookup-sim-unit-profile (u-sym u))])
+             (and (not (sim-unit-profile-flying? p))
+                  (fx> (fxand (sim-unit-profile-attr-mask p) SC2-UNIT-ATTR-BIOLOGICAL) 0))))))
+  (define (rec-has-cargo? rec)
+    (and (hash? rec)
+         (or (fl> (to-fl (or (hash-ref rec 'cargo-space-taken #f)
+                             (hash-ref rec 'cargo_space_taken #f)
+                             0)
+                         0.0)
+                  0.0)
+             (pair? (hash-ref rec 'passengers '())))))
   (define has-armed-non-tumor?
     (or (for/or ([u (in-list units)])
           (and (not (u-hallucination? u))
@@ -706,7 +721,9 @@
                       (let ([p (lookup-sim-unit-profile s)])
                         (or (fx> (sim-unit-profile-gnd-hits p) 0)
                             (fx> (sim-unit-profile-air-hits p) 0)
-                            (memq s '(medivac high-templar ghost ravager disruptor
+                            (and (eq? s 'medivac)
+                                 (or (not enemy-side?) has-bio-unit? (rec-has-cargo? u)))
+                            (memq s '(high-templar ghost ravager disruptor
                                       viper infestor infestor-burrowed raven sentry queen
                                       widow-mine-burrowed swarm-host swarm-host-mp swarm-host-burrowed
                                       nydus-worm nydus-canal))))))))
@@ -753,15 +770,17 @@
             (and trailing-band?
                  (let ([spd (effective-bucket-speed prof side-upgs #f)])
                    (or (fl<= spd 0.1)
-                       (fl>= (fl/ trail-dist spd) 6.0))))) ; physics: >= 6.0s walk-in delay misses 8.0s vanguard fight
+                       (fl>= (fl/ trail-dist spd) 4.5))))) ; physics: >= 4.5s walk-in delay misses frontline vanguard clash
           (define undet? (u-undetected-stealth? rec prof opp-has-det?))
-          ;; Skip non-weapon, non-caster, non-sustain support hulls (and undetected tumors) from bucket dilution
+          ;; Skip non-weapon, non-caster, non-sustain support hulls (and unloaded enemy Medivacs with 0 bio) from bucket dilution
           (when (and (not trail-too-late?)
                      (or (not is-tumor?) (not undet?))
                      (or (fx> (sim-unit-profile-gnd-hits prof) 0)
                          (fx> (sim-unit-profile-air-hits prof) 0)
                          is-tumor?
-                         (memq sym '(medivac shield-battery bunker-empty high-templar ghost ravager disruptor
+                         (and (eq? sym 'medivac)
+                              (or (not enemy-side?) has-bio-unit? (rec-has-cargo? rec)))
+                         (memq sym '(shield-battery bunker-empty high-templar ghost ravager disruptor
                                      viper infestor infestor-burrowed raven sentry queen widow-mine-burrowed
                                      swarm-host swarm-host-mp swarm-host-burrowed
                                      nydus-worm nydus-canal pylon-overcharged))))

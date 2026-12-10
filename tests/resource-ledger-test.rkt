@@ -1,0 +1,510 @@
+#lang racket/base
+
+;; =============================================================================
+;; Wave 65 Lane W65-P0-3 Focused Unit Tests (`tests/resource-ledger-test.rkt`)
+;;
+;; Covers all 3 W65-P0-3 fixes:
+;;   1. Single-Producer Per-Unit Escrow Cap (`#5188737`):
+;;      Multi-unit training/morphing reservations cap active batch size to
+;;      `min(remaining-count, max(1, live-idle-or-soon-producer-slots))` across
+;;      all races and producers (Stargate, Robo, Gateway, Barracks, Factory,
+;;      Starport, Hatchery-Larva, High Templar -> Archon).
+;;   2. Single Dead Proxy Probe Resilience (`#5187628`):
+;;      Single dead proxy builder at 79s (1:19, < 105s) dispatches 1 replacement
+;;      proxy worker without 2:13 abort (capped to 1 replacement), and >= 105s
+;;      (or after replacement dies) gracefully redirects to in-base placement.
+;;   3. `pvt-proxy-stargate-voidray.rkt` step ordering:
+;;      Stalker #1 and Shield Battery #1 build while Stargate warps so Chrono
+;;      Void Ray #1 starts immediately upon Stargate completion at 250M/150G.
+;; =============================================================================
+
+(require rackunit
+         racket/list
+         racket/math
+         "../builds/schema.rkt"
+         "../builds/registry.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/macro/macro-types.rkt"
+         "../lib/macro/resource-ledger.rkt"
+         "../lib/macro/engine.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/bot-runtime.rkt")
+
+(define (mk-ledger-input #:frame [frame 4000]
+                         #:race [race 'Protoss]
+                         #:enemy-race [enemy-race 'Terran]
+                         #:minerals [minerals 200]
+                         #:gas [gas 120]
+                         #:supply-used [supply-used 24]
+                         #:supply-cap [supply-cap 39]
+                         #:larva [larva 0]
+                         #:mineral-harvesters [mw 16]
+                         #:gas-harvesters [gw 6]
+                         #:ready-bldgs [rdy (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1 'stargate 1)]
+                         #:total-bldgs [tot #f]
+                         #:units [units (hasheq 'probe 22)]
+                         #:open-slots [open-slots (hasheq)]
+                         #:slot-next-free-sec [next-free (hasheq)]
+                         #:in-progress-etas [etas (hasheq)]
+                         #:perception [fp #f]
+                         #:override-playbook [pb #f]
+                         #:anchors-xy [anchors (hasheq 'main '(37.0 . 34.0) 'natural '(65.0 . 30.0) 'proxy '(37.0 . 103.0))])
+  (macro-step-input
+   frame race enemy-race minerals gas supply-used supply-cap 0 larva mw gw
+   rdy (or tot rdy) units #f '() '()
+   open-slots next-free etas #f fp #f pb anchors))
+
+(define (mk-fp-unit id sym x y #:hp [hp 40.0] #:max-hp [max-hp 40.0] #:bp [bp 1.0])
+  (hasheq 'id id 'type sym 'x x 'y y 'z 12.0
+          'hp hp 'max-hp max-hp 'shield 0.0 'max-shield 0.0 'build-progress bp))
+
+;; =============================================================================
+;; 1. Single-Producer Per-Unit Escrow Cap (#5188737)
+;; =============================================================================
+(test-case "W65-P0-3 (1a): 1 Stargate reserves strictly 250M/150G for void-ray count=2, while 2 Stargates reserve 500M/300G"
+  ;; 1 Stargate idle: void-ray count=2 (500M/300G/8sup) MUST cap to count=1 (250M/150G/4sup)!
+  (define led-1sg
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 200 #:gas 120
+                      #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1 'stargate 1)
+                      #:open-slots (hasheq 'worker 16 'gateway 1 'stargate 1))))
+  (define vr2-req
+    (ledger-request 'void-ray 'bo 'T1-core 'train 500 300 8 'stargate 43.0 2 #f 'bo-step))
+  (define res-1sg (ledger-reserve! led-1sg vr2-req))
+  (check-not-false res-1sg "1-Stargate void-ray count=2 reservation must succeed")
+  (check-equal? (ledger-request-count (ledger-reservation-req res-1sg)) 1
+                "1-Stargate escrow must cap batch count to 1")
+  (check-equal? (ledger-request-min-cost (ledger-reservation-req res-1sg)) 250
+                "1-Stargate escrow min-cost must be strictly 250M (never 500M)")
+  (check-equal? (ledger-request-gas-cost (ledger-reservation-req res-1sg)) 150
+                "1-Stargate escrow gas-cost must be strictly 150G (never 300G)")
+  (check-equal? (ledger-request-supply-cost (ledger-reservation-req res-1sg)) 4
+                "1-Stargate escrow supply-cost must be strictly 4 (never 8)")
+  (check-= (ledger-reservation-cum-min-needed res-1sg) 250.0 1e-6
+           "1-Stargate cum-min-needed must be 250.0")
+  (check-= (ledger-reservation-cum-gas-needed res-1sg) 150.0 1e-6
+           "1-Stargate cum-gas-needed must be 150.0")
+
+  ;; Surplus minerals above 250M (360M/120G): 100M Shield Battery commits without blocking Void Ray #1!
+  (define led-1sg-surplus
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 360 #:gas 120
+                      #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1 'stargate 1)
+                      #:open-slots (hasheq 'worker 16 'gateway 1 'stargate 1))))
+  (check-not-false (ledger-reserve! led-1sg-surplus vr2-req))
+  (define bat-req
+    (ledger-request 'shield-battery 'bo 'T1-core 'build 100 0 0 'worker 0.0 1 #f 'bo-step))
+  (check-not-false (ledger-try-commit! led-1sg-surplus bat-req)
+                   "360M with 250M Void Ray #1 escrow must allow 100M Shield Battery immediately")
+
+  ;; Instant 250M/150G is reached on 1 Stargate: ledger-try-commit! starts Void Ray #1 immediately!
+  (define led-1sg-ready
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 250 #:gas 150
+                      #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1 'stargate 1)
+                      #:open-slots (hasheq 'worker 16 'gateway 1 'stargate 1))))
+  (define vr-commit (ledger-try-commit! led-1sg-ready vr2-req))
+  (check-not-false vr-commit "1 Stargate at exact 250M/150G must commit Void Ray #1 immediately")
+  (check-equal? (ledger-request-count vr-commit) 1)
+
+  ;; 0 idle Stargates, 1 Stargate finishing in 5.0s: still caps to count=1 (250M/150G)!
+  (define led-1sg-soon
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 200 #:gas 120
+                      #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1)
+                      #:total-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1 'stargate 1)
+                      #:open-slots (hasheq 'worker 16 'gateway 1 'stargate 0)
+                      #:slot-next-free-sec (hasheq 'stargate 5.0))))
+  (define res-soon (ledger-reserve! led-1sg-soon vr2-req))
+  (check-not-false res-soon "Soon-free Stargate (s-wait=5.0s) must reserve Void Ray #1")
+  (check-equal? (ledger-request-count (ledger-reservation-req res-soon)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-soon) 250.0 1e-6)
+  (check-= (ledger-reservation-cum-gas-needed res-soon) 150.0 1e-6)
+
+  ;; 2 Stargates idle with enough bank/income to fund 500M/300G within 32s: reserves full 500M/300G!
+  (define led-2sg
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 300 #:gas 200
+                      #:mineral-harvesters 28 #:gas-harvesters 9
+                      #:ready-bldgs (hasheq 'nexus 2 'pylon 4 'gateway 2 'assimilator 3 'cybernetics-core 1 'stargate 2)
+                      #:open-slots (hasheq 'worker 28 'gateway 2 'stargate 2))))
+  (define res-2sg (ledger-reserve! led-2sg vr2-req))
+  (check-not-false res-2sg "2-Stargate void-ray count=2 reservation must succeed")
+  (check-equal? (ledger-request-count (ledger-reservation-req res-2sg)) 2
+                "2 idle Stargates must reserve full count=2 (500M/300G)")
+  (check-= (ledger-reservation-cum-min-needed res-2sg) 500.0 1e-6
+           "2 idle Stargates must reserve 500M")
+  (check-= (ledger-reservation-cum-gas-needed res-2sg) 300.0 1e-6
+           "2 idle Stargates must reserve 300G")
+
+  ;; 2 Stargates idle with low gas bank where 300G exceeds 32s horizon, but 150G fits: steps down to 1!
+  (define led-2sg-tight
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 200 #:gas 50
+                      #:mineral-harvesters 16 #:gas-harvesters 6
+                      #:ready-bldgs (hasheq 'nexus 1 'pylon 3 'gateway 1 'assimilator 2 'cybernetics-core 1 'stargate 2)
+                      #:open-slots (hasheq 'worker 16 'gateway 1 'stargate 2))))
+  (define res-2sg-tight (ledger-reserve! led-2sg-tight vr2-req))
+  (check-not-false res-2sg-tight "2 Stargates with tight gas bank must step down to count=1 instead of dropping escrow")
+  (check-equal? (ledger-request-count (ledger-reservation-req res-2sg-tight)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-2sg-tight) 250.0 1e-6)
+  (check-= (ledger-reservation-cum-gas-needed res-2sg-tight) 150.0 1e-6))
+
+(test-case "W65-P0-3 (1b): Multi-unit escrow cap works uniformly across all races & producers (Robo, Gateway, Barracks, Factory, Starport, Larva, Archon)"
+  ;; Protoss 1 Robo (immortal count=2 = 550M/200G -> 275M/100G)
+  (define led-robo
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 200 #:gas 80
+                      #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1 'robotics-facility 1)
+                      #:open-slots (hasheq 'worker 16 'robotics-facility 1))))
+  (define res-imm (ledger-reserve! led-robo (ledger-request 'immortal 'bo 'T1-core 'train 550 200 8 'robotics-facility 39.0 2 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-imm)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-imm) 275.0 1e-6)
+  (check-= (ledger-reservation-cum-gas-needed res-imm) 100.0 1e-6)
+
+  ;; Protoss 1 Gateway (stalker count=2 = 250M/100G -> 125M/50G)
+  (define led-gw
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 80 #:gas 40
+                      #:open-slots (hasheq 'worker 16 'gateway 1))))
+  (define res-stk (ledger-reserve! led-gw (ledger-request 'stalker 'bo 'T1-core 'train 250 100 4 'gateway 30.0 2 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-stk)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-stk) 125.0 1e-6)
+  (check-= (ledger-reservation-cum-gas-needed res-stk) 50.0 1e-6)
+
+  ;; Terran 1 Reactor Barracks (2 open slots -> caps marine count=4 to 2 = 100M) vs 1 Naked Barracks (1 open slot -> caps to 1 = 50M)
+  (define led-rax-rx
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Terran #:enemy-race 'Protoss #:minerals 30 #:gas 0
+                      #:ready-bldgs (hasheq 'command-center 1 'supply-depot 1 'barracks 1 'barracks-reactor 1)
+                      #:open-slots (hasheq 'worker 16 'barracks-reactor 2 'barracks-naked 0))))
+  (define res-mar-rx (ledger-reserve! led-rax-rx (ledger-request 'marine 'bo 'T1-core 'train 200 0 4 'barracks-reactor 18.0 4 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-mar-rx)) 2)
+  (check-= (ledger-reservation-cum-min-needed res-mar-rx) 100.0 1e-6)
+
+  (define led-rax-nk
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Terran #:enemy-race 'Protoss #:minerals 30 #:gas 0
+                      #:ready-bldgs (hasheq 'command-center 1 'supply-depot 1 'barracks 1)
+                      #:open-slots (hasheq 'worker 16 'barracks-naked 1))))
+  (define res-mar-nk (ledger-reserve! led-rax-nk (ledger-request 'marine 'bo 'T1-core 'train 200 0 4 'barracks-naked 18.0 4 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-mar-nk)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-mar-nk) 50.0 1e-6)
+
+  ;; Terran 1 TechLab Factory (siege-tank count=2 = 300M/250G -> 150M/125G) & 1 Naked Starport (medivac count=2 = 200M/200G -> 100M/100G)
+  (define led-fac-sp
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Terran #:enemy-race 'Zerg #:minerals 100 #:gas 80
+                      #:ready-bldgs (hasheq 'command-center 1 'refinery 2 'barracks 1 'factory 1 'factory-techlab 1 'starport 1)
+                      #:open-slots (hasheq 'worker 16 'factory-techlab 1 'starport-naked 1))))
+  (define res-tank (ledger-reserve! led-fac-sp (ledger-request 'siege-tank 'bo 'T1-core 'train 300 250 6 'factory-techlab 32.0 2 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-tank)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-tank) 150.0 1e-6)
+  (check-= (ledger-reservation-cum-gas-needed res-tank) 125.0 1e-6)
+
+  (define res-med (ledger-reserve! led-fac-sp (ledger-request 'medivac 'bo 'T1-core 'train 200 200 4 'starport-naked 30.0 2 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-med)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-med) 250.0 1e-6) ; 150M tank + 100M medivac
+  (check-= (ledger-reservation-cum-gas-needed res-med) 225.0 1e-6) ; 125G tank + 100G medivac
+
+  ;; Zerg Hatchery-Larva: 1 larva caps roach count=4 to 1 (75M/25G); 3 larva caps to 3 (225M/75G); 0 larva caps to 1 (75M/25G)
+  (define led-z1
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Zerg #:enemy-race 'Terran #:minerals 50 #:gas 20 #:larva 1
+                      #:ready-bldgs (hasheq 'hatchery 1 'extractor 1 'spawning-pool 1 'roach-warren 1)
+                      #:open-slots (hasheq 'worker 16 'larva 1))))
+  (define res-z1 (ledger-reserve! led-z1 (ledger-request 'roach 'bo 'T1-core 'train 300 100 8 'larva 19.0 4 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-z1)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-z1) 75.0 1e-6)
+
+  (define led-z3
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Zerg #:enemy-race 'Terran #:minerals 100 #:gas 40 #:larva 3
+                      #:ready-bldgs (hasheq 'hatchery 2 'extractor 2 'spawning-pool 1 'roach-warren 1)
+                      #:open-slots (hasheq 'worker 22 'larva 3))))
+  (define res-z3 (ledger-reserve! led-z3 (ledger-request 'roach 'bo 'T1-core 'train 300 100 8 'larva 19.0 4 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-z3)) 3)
+  (check-= (ledger-reservation-cum-min-needed res-z3) 225.0 1e-6)
+
+  (define led-z0
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Zerg #:enemy-race 'Terran #:minerals 50 #:gas 20 #:larva 0
+                      #:ready-bldgs (hasheq 'hatchery 1 'extractor 1 'spawning-pool 1 'roach-warren 1)
+                      #:open-slots (hasheq 'worker 16 'larva 0))))
+  (define res-z0 (ledger-reserve! led-z0 (ledger-request 'roach 'bo 'T1-core 'train 300 100 8 'larva 19.0 4 #f 'bo-step)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-z0)) 1)
+  (check-= (ledger-reservation-cum-min-needed res-z0) 75.0 1e-6)
+
+  ;; Archon morph (2 High Templar per Archon): 2 HT caps archon count=2 to 1; 4 HT keeps 2!
+  (define led-ht2
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 0 #:gas 0
+                      #:units (hasheq 'probe 22 'high-templar 2)
+                      #:open-slots (hasheq 'worker 22 'high-templar 2))))
+  (define res-ar1 (ledger-reserve! led-ht2 (ledger-request 'archon 'counter-comp 'T1-core 'morph-unit 0 0 0 'high-templar 8.6 2 #f 'test-archon)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-ar1)) 1)
+
+  (define led-ht4
+    (make-resource-ledger
+     (mk-ledger-input #:minerals 0 #:gas 0
+                      #:units (hasheq 'probe 22 'high-templar 4)
+                      #:open-slots (hasheq 'worker 22 'high-templar 4))))
+  (define res-ar2 (ledger-reserve! led-ht4 (ledger-request 'archon 'counter-comp 'T1-core 'morph-unit 0 0 0 'high-templar 8.6 2 #f 'test-archon)))
+  (check-equal? (ledger-request-count (ledger-reservation-req res-ar2)) 2))
+
+;; =============================================================================
+;; 2. Single Dead Proxy Probe Resilience (#5187628)
+;; =============================================================================
+(test-case "W65-P0-3 (2a): Single dead proxy Probe at 79s (1:19) dispatches 1 replacement without 2:13 abort and caps replacements at 1"
+  (define mps-p
+    (for/list ([i (in-range 6)])
+      (hash 'id (+ 65100 i) 'type 'mineral-field 'x (+ 28.0 (* 0.9 i)) 'y 32.0 'minerals 1500)))
+  (define base-bldgs-cyber-warping
+    (list (hash 'id 65110 'type 'nexus 'x 37.0 'y 34.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+          (hash 'id 65111 'type 'pylon 'x 41.0 'y 44.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+          (hash 'id 65112 'type 'gateway 'x 46.0 'y 42.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+          (hash 'id 65113 'type 'assimilator 'x 31.0 'y 38.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0)
+          (hash 'id 65114 'type 'cybernetics-core 'x 35.0 'y 45.0 'hp 250 'max-hp 550 'shield 250 'max-shield 550 'build-progress 0.45)))
+  (define probes-alive-19
+    (for/list ([i (in-range 19)])
+      (hash 'id (+ 65130 i) 'type 'probe 'x (+ 34.0 (* 0.25 i)) 'y 33.0
+            'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666)))
+
+  (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+  ;; Seed Probe #1 (tag 65199) as previously dispatched proxy builder, now killed at 79s (f=1770)
+  (hash-set! (rt-cheese-state rt) 'dispatched-proxy-builder-tags '(65199))
+  (hash-set! (rt-cheese-state rt) 'proxy-worker-tags '(65199))
+  (hash-set! (rt-cheese-state rt) 'proxy-xy '(37.0 . 103.0))
+
+  ;; Step at 79.0s (f=1770, exact #5187628 1:19 death frame) with < 100M (70M) so BO cannot place Pylon yet:
+  ;; runtime must stay in 'build and dispatch exactly 1 replacement proxy Probe!
+  (void (step-live-bot-runtime!
+         rt
+         (hash 'frame 1770 'race 'Protoss 'enemy-race 'Terran
+               'minerals 70 'gas 40 'supply-used 19 'supply-cap 23
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings base-bldgs-cyber-warping
+               'ally-units probes-alive-19
+               'enemy-units '()
+               'mineral-patches mps-p)))
+  (define cst (rt-cheese-state rt))
+  (check-true (cheese-mode-active? rt)
+              "W65-P0-3: Single dead proxy Probe at 79s (1:19) must NOT abort cheese mode")
+  (check-equal? (rt-cheese-phase rt) 'build
+                "W65-P0-3: Single dead proxy Probe at 79s must remain in 'build")
+  (check-equal? (hash-ref cst 'proxy-builder-deaths 0) 1)
+  (check-false (hash-ref cst 'proxy-in-base-redirect? #f)
+               "W65-P0-3: At 79s (< 105s) must dispatch replacement rather than abandoning proxy immediately")
+  (check-equal? (hash-ref cst 'proxy-replacement-dispatched-cnt 0) 1
+                "W65-P0-3: Exactly 1 replacement proxy Probe must be dispatched at 79s")
+  (define repl-tags (hash-ref cst 'proxy-worker-tags '()))
+  (check-equal? (length repl-tags) 1
+                "W65-P0-3: proxy-worker-tags must contain the 1 dispatched replacement Probe")
+  (define repl-wid (car repl-tags))
+  (check-true (not (= repl-wid 65199))
+              "W65-P0-3: Replacement tag must be a fresh live Probe")
+
+  ;; Step forward to 2:13 (f=2979, exact #5187628 abort timestamp) with replacement Probe alive:
+  ;; must stay in 'build (NO 2:13 :fallback abort) and never dispatch a 2nd replacement!
+  (define base-bldgs-cyber-done
+    (list (hash 'id 65110 'type 'nexus 'x 37.0 'y 34.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+          (hash 'id 65111 'type 'pylon 'x 41.0 'y 44.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+          (hash 'id 65112 'type 'gateway 'x 46.0 'y 42.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+          (hash 'id 65113 'type 'assimilator 'x 31.0 'y 38.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0)
+          (hash 'id 65115 'type 'assimilator 'x 31.0 'y 30.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0)
+          (hash 'id 65114 'type 'cybernetics-core 'x 35.0 'y 45.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)))
+  (define probes-with-repl-near
+    (map (lambda (u)
+           (if (= (hash-ref u 'id 0) repl-wid)
+               (hash-set (hash-set (hash-set u 'x 37.0) 'y 95.0) 'order-ability-id 16)
+               u))
+         probes-alive-19))
+  (void (step-live-bot-runtime!
+         rt
+         (hash 'frame 2979 'race 'Protoss 'enemy-race 'Terran
+               'minerals 160 'gas 155 'supply-used 21 'supply-cap 23
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings base-bldgs-cyber-done
+               'ally-units probes-with-repl-near
+               'enemy-units '()
+               'mineral-patches mps-p)))
+  (check-true (cheese-mode-active? rt)
+              "W65-P0-3: At 2:13 (f=2979) with replacement Probe alive, must NOT abort to :fallback")
+  (check-equal? (rt-cheese-phase rt) 'build)
+  (check-equal? (hash-ref cst 'proxy-replacement-dispatched-cnt 0) 1
+                "W65-P0-3: Replacement count must stay capped at 1")
+
+  ;; Now kill the replacement Probe too (dead-proxy-builders = 2): must NOT feed a 3rd Probe,
+  ;; and must gracefully redirect to in-base Stargate placement without aborting!
+  (define probes-after-2nd-death
+    (filter (lambda (u) (not (= (hash-ref u 'id 0) repl-wid))) probes-alive-19))
+  (void (step-live-bot-runtime!
+         rt
+         (hash 'frame 3000 'race 'Protoss 'enemy-race 'Terran
+               'minerals 200 'gas 160 'supply-used 20 'supply-cap 23
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings base-bldgs-cyber-done
+               'ally-units probes-after-2nd-death
+               'enemy-units '()
+               'mineral-patches mps-p)))
+  (check-true (cheese-mode-active? rt)
+              "W65-P0-3: After replacement dies, must redirect in-base rather than aborting with 0 Stargates")
+  (check-equal? (rt-cheese-phase rt) 'build)
+  (check-true (hash-ref cst 'proxy-in-base-redirect? #f)
+              "W65-P0-3: 2nd proxy builder death must latch proxy-in-base-redirect? = #t")
+  (check-equal? (hash-ref cst 'proxy-replacement-dispatched-cnt 0) 1
+                "W65-P0-3: Must NEVER dispatch a 2nd replacement Probe")
+  (check-equal? (hash-ref cst 'proxy-worker-tags '()) '()
+                "W65-P0-3: In-base redirect must clear proxy-worker-tags"))
+
+(test-case "W65-P0-3 (2b): Single dead proxy Probe at >= 105s redirects Stargate cleanly to in-base placement without 2:13 abort"
+  (define mps-p
+    (for/list ([i (in-range 6)])
+      (hash 'id (+ 65200 i) 'type 'mineral-field 'x (+ 28.0 (* 0.9 i)) 'y 32.0 'minerals 1500)))
+  (define base-bldgs-p
+    (list (hash 'id 65210 'type 'nexus 'x 37.0 'y 34.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+          (hash 'id 65211 'type 'pylon 'x 41.0 'y 44.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+          (hash 'id 65212 'type 'gateway 'x 46.0 'y 42.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+          (hash 'id 65213 'type 'assimilator 'x 31.0 'y 38.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0)
+          (hash 'id 65214 'type 'assimilator 'x 31.0 'y 30.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0)
+          (hash 'id 65215 'type 'cybernetics-core 'x 35.0 'y 45.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)))
+  (define probes-20
+    (for/list ([i (in-range 20)])
+      (hash 'id (+ 65230 i) 'type 'probe 'x (+ 34.0 (* 0.25 i)) 'y 33.0
+            'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666)))
+
+  (define rt-late (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+  (hash-set! (rt-cheese-state rt-late) 'dispatched-proxy-builder-tags '(65299))
+  (hash-set! (rt-cheese-state rt-late) 'proxy-worker-tags '(65299))
+  (hash-set! (rt-cheese-state rt-late) 'proxy-xy '(37.0 . 103.0))
+
+  ;; Step at 110.0s (f=2464 >= 105s) with CyberCore ready and 280M/160G (covers Pylon #2 + Stargate):
+  ;; Must redirect to in-base placement (proxy-in-base-redirect? = #t), stay in 'build, and issue BUILD_STARGATE in Main!
+  (define res-110
+    (step-live-bot-runtime!
+     rt-late
+     (hash 'frame 2464 'race 'Protoss 'enemy-race 'Terran
+           'minerals 280 'gas 160 'supply-used 20 'supply-cap 23
+           'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+           'ally-buildings base-bldgs-p
+           'ally-units probes-20
+           'enemy-units '()
+           'mineral-patches mps-p)))
+  (define cst-late (rt-cheese-state rt-late))
+  (check-true (cheese-mode-active? rt-late)
+              "W65-P0-3: Single dead proxy Probe at >= 105s must NOT abort opening")
+  (check-equal? (rt-cheese-phase rt-late) 'build)
+  (check-true (hash-ref cst-late 'proxy-in-base-redirect? #f)
+              "W65-P0-3: Single dead proxy Probe at >= 105s must set proxy-in-base-redirect? = #t")
+  (check-equal? (hash-ref cst-late 'proxy-replacement-dispatched-cnt 0) 0
+                "W65-P0-3: At >= 105s must not feed a cross-map replacement Probe")
+
+  ;; Verify wire BUILD_STARGATE and BUILD_PYLON commands are issued in-base (near Main 37,34, NOT forward proxy 37,103)
+  (define fp-110 (hash-ref res-110 'fairplay-step-result #f))
+  (check-true (fairplay-step-result? fp-110))
+  (define sg-aid (resolve-symbol-ability-id 'build 'stargate))
+  (define pyl-aid (resolve-symbol-ability-id 'build 'pylon))
+  (define sg-wcmds
+    (filter (lambda (c) (= (fairplay-unit-cmd-ability-id c) sg-aid))
+            (fairplay-step-result-wire-unit-commands fp-110)))
+  (define pyl-wcmds
+    (filter (lambda (c) (= (fairplay-unit-cmd-ability-id c) pyl-aid))
+            (fairplay-step-result-wire-unit-commands fp-110)))
+  (check-true (pair? sg-wcmds)
+              "W65-P0-3: In-base redirect must emit wire BUILD_STARGATE immediately when CyberCore is ready")
+  (for ([wc (in-list (append sg-wcmds pyl-wcmds))])
+    (define sx (fairplay-unit-cmd-target-x wc))
+    (define sy (fairplay-unit-cmd-target-y wc))
+    (define d-main (sqrt (+ (sqr (- sx 37.0)) (sqr (- sy 34.0)))))
+    (define d-proxy (sqrt (+ (sqr (- sx 37.0)) (sqr (- sy 103.0)))))
+    (check-true (< d-main d-proxy)
+                (format "W65-P0-3: Redirected structure (~a,~a) must be placed in-base (d-main=~a < d-proxy=~a)"
+                        sx sy d-main d-proxy)))
+
+  ;; Verify at 2:13 (f=2979) with in-base Stargate warping, opening stays alive with >= 0.68 viability!
+  (define inbase-sg
+    (hash 'id 65216 'type 'stargate 'x 42.0 'y 40.0 'hp 300 'max-hp 600 'shield 300 'max-shield 600 'build-progress 0.45))
+  (void (step-live-bot-runtime!
+         rt-late
+         (hash 'frame 2979 'race 'Protoss 'enemy-race 'Terran
+               'minerals 220 'gas 120 'supply-used 22 'supply-cap 31
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings (append base-bldgs-p (list inbase-sg))
+               'ally-units probes-20
+               'enemy-units '()
+               'mineral-patches mps-p)))
+  (check-true (cheese-mode-active? rt-late)
+              "W65-P0-3: Warping in-base Stargate at 2:13 must stay active")
+  (check-equal? (rt-cheese-phase rt-late) 'build)
+  (check-true (>= (rt-cheese-opening-viability rt-late) 0.68)
+              "W65-P0-3: Started in-base Stargate must hold >= 0.68 opening-viability"))
+
+;; =============================================================================
+;; 3. Tightened `pvt-proxy-stargate-voidray.rkt` Step Ordering
+;; =============================================================================
+(test-case "W65-P0-3 (3): pvt-proxy-stargate-voidray schedules Stalker #1 & Battery #1 before Void Ray #1 and starts Chrono Void Ray #1 immediately at 250M/150G"
+  (define pb (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))
+  (define steps (bo-playbook-steps pb))
+  (define (step-idx-of sym [cnt #f])
+    (define st
+      (findf (lambda (s)
+               (and (eq? (bo-step-target-sym s) sym)
+                    (or (not cnt) (= (bo-step-target-count s) cnt))))
+             steps))
+    (and st (bo-step-index st)))
+  (define sg-i (step-idx-of 'stargate))
+  (define stk1-i (step-idx-of 'stalker 1))
+  (define bat1-i (step-idx-of 'shield-battery 1))
+  (define vr1-i (step-idx-of 'void-ray 1))
+  (define wg-i (step-idx-of 'warp-gate-research))
+  (define stk2-i (step-idx-of 'stalker 2))
+  (define vr2-i (step-idx-of 'void-ray 2))
+  (check-true (and sg-i stk1-i bat1-i vr1-i wg-i stk2-i vr2-i
+                   (< sg-i stk1-i)
+                   (< sg-i bat1-i)
+                   (< stk1-i vr1-i)
+                   (< bat1-i vr1-i)
+                   (< vr1-i wg-i)
+                   (< vr1-i stk2-i)
+                   (< stk2-i vr2-i))
+              "W65-P0-3: Stargate -> Stalker #1 & Battery #1 -> Void Ray #1 -> WarpGate & Stalker #2 -> Void Ray #2")
+
+  ;; End-to-end macro-engine check: when Stargate finishes with Stalker #1 & Battery #1 done and exact 250M/150G,
+  ;; Void Ray #1 commits IMMEDIATELY with #:chrono #t (never blocked by Stalker #2 or 500M/300G escrow)!
+  (define fp-sg-done
+    (build-frame-perception
+     4010
+     (list (mk-fp-unit 65301 'probe 37.0 100.0) (mk-fp-unit 65302 'stalker 42.0 42.0))
+     (list (mk-fp-unit 65310 'nexus 37.0 34.0)
+           (mk-fp-unit 65311 'pylon 41.0 44.0)
+           (mk-fp-unit 65312 'gateway 46.0 42.0)
+           (mk-fp-unit 65313 'assimilator 31.0 38.0)
+           (mk-fp-unit 65314 'assimilator 31.0 30.0)
+           (mk-fp-unit 65315 'cybernetics-core 35.0 45.0)
+           (mk-fp-unit 65316 'pylon 37.0 103.0)
+           (mk-fp-unit 65317 'stargate 40.0 103.0)
+           (mk-fp-unit 65318 'shield-battery 37.0 106.0))
+     '() '() #:race 'Protoss #:minerals 250 #:vespene 150 #:supply-used 24 #:supply-cap 31))
+  (define st-m (make-macro-engine-state))
+  (define out-vr1
+    (step-macro-engine!
+     st-m
+     (mk-ledger-input #:frame 4010 #:minerals 250 #:gas 150
+                      #:supply-used 24 #:supply-cap 31
+                      #:mineral-harvesters 16 #:gas-harvesters 6
+                      #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2
+                                            'cybernetics-core 1 'stargate 1 'shield-battery 1)
+                      #:units (hasheq 'probe 22 'stalker 1)
+                      #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 1 'stargate 1 'cybernetics-core 1)
+                      #:perception fp-sg-done
+                      #:override-playbook pb)))
+  (define vr-ords
+    (filter (lambda (o) (eq? (macro-order-sym o) 'void-ray))
+            (macro-step-output-orders out-vr1)))
+  (check-true (pair? vr-ords)
+              "W65-P0-3: At exact 250M/150G on Stargate completion, Void Ray #1 must commit immediately")
+  (check-equal? (macro-order-count (car vr-ords)) 1)
+  (check-true (macro-order-chrono? (car vr-ords))
+              "W65-P0-3: Void Ray #1 order must carry #:chrono #t"))
+
+(printf "W65-P0-3 resource-ledger-test: ALL PASSED\n")

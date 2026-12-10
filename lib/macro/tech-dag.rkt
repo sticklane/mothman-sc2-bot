@@ -50,7 +50,22 @@
          zerg-extra-tech-bldg?
          count-zerg-extra-tech-structures
          zerg-pre3rd-tech-throttled?
-         zvz-accelerated-tech-target)
+         zvz-accelerated-tech-target
+         EARLY-REAPER-RUSH-MAX-FRAME
+         TERRAN-REAPER-STAB-MARINES
+         TERRAN-REAPER-STAB-HELLIONS
+         TERRAN-REAPER-STAB-CYCLONES
+         TERRAN-REAPER-ACCEL-RAX2-FRAME
+         TERRAN-REAPER-BUNKER-MIN-REAPERS
+         PROTOSS-REAPER-BATTERY-MIN-REAPERS
+         PROTOSS-REAPER-STAB-RANGED
+         confirmed-early-reaper-rush?
+         terran-reaper-rush-stabilized?
+         terran-defer-starport-vs-reaper-rush?
+         protoss-reaper-rush-stabilized?
+         protoss-early-reaper-rush-active?
+         enemy-active-drop-or-air-harass-threat?
+         compute-per-base-anti-harass-static-target)
 
 (define DAG-MAX-PREREQ-DEPTH 5) ; physics: max LotV tech tree prerequisite depth (TH -> Pool -> Lair -> Pit -> Hive -> Ultra)
 
@@ -540,3 +555,108 @@
                  (tech-prereqs-ready? 'lair rdy units r-upgs))
             'lair]
            [else #f]))))
+
+;; =============================================================================
+;; Wave 65 Pure Predicates: 3-Rax Mass Reaper Hard-Counter & Per-Base
+;; Midgame Anti-Drop / Anti-Banshee Static Defense Scaling
+;; =============================================================================
+
+(define EARLY-REAPER-RUSH-MAX-FRAME        6720) ; pro-data: <= 5:00 (6720f @ 22.4fps) early 3-Rax Mass Reaper rush detection window
+(define TERRAN-REAPER-STAB-MARINES         6)    ; pro-data: >= 6 standing Marines + >= 4 Hellions stabilizes 3-Rax Mass Reaper
+(define TERRAN-REAPER-STAB-HELLIONS        4)    ; pro-data: >= 4 standing Hellions + >= 6 Marines stabilizes 3-Rax Mass Reaper
+(define TERRAN-REAPER-STAB-CYCLONES        1)    ; physics: >= 1 standing Cyclone Lock-On stabilizes 3-Rax Mass Reaper
+(define TERRAN-REAPER-ACCEL-RAX2-FRAME     4368) ; pro-data: <= 3:15 (4368f @ 22.4fps) accelerated 2nd Barracks vs 3-Rax Mass Reaper
+(define TERRAN-REAPER-BUNKER-MIN-REAPERS   3)    ; physics: >= 3 enemy Reapers breaching Main triggers Main mineral-line / cliff-edge Bunker
+(define PROTOSS-REAPER-BATTERY-MIN-REAPERS 3)    ; physics: >= 3 enemy Reapers before 5:00 triggers Main mineral-line Shield Battery
+(define PROTOSS-REAPER-STAB-RANGED         6)    ; pro-data: >= 6 standing Stalkers/Adepts stabilizes 3-Rax Mass Reaper for Protoss
+
+;; Confirmed early Mass Reaper rush: >= 2 enemy Reapers OR >= 3 naked enemy Barracks
+;; (excluding TechLab/Reactor Barracks, with 0 Marauders) at or before 5:00 (6720f).
+(define (confirmed-early-reaper-rush? frame en-reaper-cnt en-rax-cnt
+                                      [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0])
+  (define naked-rax (max 0 (- en-rax-cnt (+ en-rax-tl-cnt en-rax-rx-cnt))))
+  (and (<= frame EARLY-REAPER-RUSH-MAX-FRAME)
+       (or (>= en-reaper-cnt 2) ; pro-data: >= 2 enemy Reapers before 5:00 confirms multi-Reaper rush
+           (and (>= naked-rax 3) ; pro-data: >= 3 naked enemy Barracks before 5:00 confirms 3-Rax Reaper
+                (= en-marauder-cnt 0))))) ; physics: 0 Marauders separates 3-Rax Reaper from Marauder TechLab push
+
+;; Terran is stabilized against 3-Rax Mass Reaper once >= 6 Marines + >= 4 Hellions
+;; (or >= 1 Cyclone) are standing.
+(define (terran-reaper-rush-stabilized? units)
+  (or (>= (count-equivalent-units units 'cyclone) TERRAN-REAPER-STAB-CYCLONES)
+      (and (>= (count-equivalent-units units 'marine) TERRAN-REAPER-STAB-MARINES)
+           (>= (+ (count-equivalent-units units 'hellion)
+                  (count-equivalent-units units 'hellbat))
+               TERRAN-REAPER-STAB-HELLIONS))))
+
+;; Returns #t while Terran must defer Starport / Viking / Medivac / non-Cyclone FactoryTechLab
+;; and suppress friendly Reapers under confirmed early Mass Reaper rush.
+(define (terran-defer-starport-vs-reaper-rush? race frame units en-reaper-cnt en-rax-cnt
+                                               [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0])
+  (and (eq? race 'Terran)
+       (confirmed-early-reaper-rush? frame en-reaper-cnt en-rax-cnt
+                                     en-rax-tl-cnt en-rax-rx-cnt en-marauder-cnt)
+       (not (terran-reaper-rush-stabilized? units))))
+
+;; Protoss is stabilized against 3-Rax Mass Reaper once >= 6 Stalkers/Adepts are standing.
+(define (protoss-reaper-rush-stabilized? units)
+  (>= (+ (count-equivalent-units units 'stalker)
+         (count-equivalent-units units 'adept))
+      PROTOSS-REAPER-STAB-RANGED))
+
+;; Returns #t while Protoss faces >= 3 early Reapers (or >= 3 naked Barracks) before 5:00
+;; and has not yet stabilized >= 6 Stalkers/Adepts.
+(define (protoss-early-reaper-rush-active? race frame units en-reaper-cnt
+                                           [en-rax-cnt 0] [en-rax-tl-cnt 0] [en-rax-rx-cnt 0] [en-marauder-cnt 0])
+  (define naked-rax (max 0 (- en-rax-cnt (+ en-rax-tl-cnt en-rax-rx-cnt))))
+  (and (eq? race 'Protoss)
+       (<= frame EARLY-REAPER-RUSH-MAX-FRAME)
+       (or (>= en-reaper-cnt PROTOSS-REAPER-BATTERY-MIN-REAPERS)
+           (and (>= naked-rax 3) (= en-marauder-cnt 0))) ; pro-data: >= 3 naked enemy Barracks before 5:00 confirms 3-Rax Reaper
+       (not (protoss-reaper-rush-stabilized? units))))
+
+;; Active midgame opponent drop / air-harass / cloak capability detector.
+;; Strictly #f when opponent shows zero drop/air/cloak harass pressure (negative control),
+;; and immune to a single unarmed army-micro Warp Prism (preserving w26-c2).
+(define (enemy-active-drop-or-air-harass-threat?
+         #:medivacs [medivacs 0]
+         #:banshees [banshees 0]
+         #:widow-mines [widow-mines 0]
+         #:oracles [oracles 0]
+         #:mutalisks [mutalisks 0]
+         #:warp-prisms [warp-prisms 0]
+         #:warp-prisms-phasing [warp-prisms-phasing 0]
+         #:warp-prism-drop-pressure? [warp-prism-drop-pressure? #f]
+         #:dark-templars [dark-templars 0]
+         #:liberators [liberators 0]
+         #:battlecruisers [battlecruisers 0]
+         #:cloak-or-air-tech-bldgs [cloak-or-air-tech-bldgs 0]
+         #:cloaked-or-burrowed-vis? [cloaked-or-burrowed-vis? #f])
+  (or (>= medivacs 2) ; sc2-constant: >= 2 enemy Medivacs signals multi-base drop harass capability
+      (>= banshees 2) ; sc2-constant: >= 2 enemy Banshees signals air/cloak mineral-line harass
+      (>= widow-mines 4) ; sc2-constant: >= 4 enemy Widow Mines signals mineral-line mine-drop threat
+      (>= oracles 1) ; physics: >= 1 enemy Oracle threatens mineral lines
+      (>= mutalisks 1) ; physics: >= 1 enemy Mutalisk threatens mineral lines
+      (>= warp-prisms 2) ; sc2-constant: >= 2 enemy Warp Prisms signals multi-prong drop harass
+      (>= warp-prisms-phasing 1) ; physics: >= 1 phasing Warp Prism confirms active warp-in drop
+      (and (>= warp-prisms 1) warp-prism-drop-pressure?) ; physics: Warp Prism + active home drop/worker-loss pressure
+      (>= dark-templars 1) ; physics: >= 1 enemy Dark Templar requires per-base mineral-line detection
+      (>= liberators 2) ; sc2-constant: >= 2 enemy Liberators threatens mineral lines
+      (>= battlecruisers 1) ; physics: >= 1 enemy Battlecruiser threatens mineral lines via Tactical Jump
+      (> cloak-or-air-tech-bldgs 0) ; physics: scouted StarportTechLab/DarkShrine/Spire/FusionCore/GhostAcademy
+      (and cloaked-or-burrowed-vis? #t)))
+
+;; Scales 1 mineral-line detector/AA static defense per active base based strictly on active
+;; base count and mineral income headroom (zero hardcoded arbitrary base count caps).
+(define (compute-per-base-anti-harass-static-target active-bases threat-active? avail-min m-rate-sec unit-min-cost
+                                                    #:acute-cloak-or-banshee? [acute-cloak-or-banshee? #f])
+  (cond
+    [(or (not threat-active?) (<= active-bases 0)) 0]
+    [else
+     (define cost (max 25 unit-min-cost)) ; sc2-constant: minimum static-defense mineral cost floor
+     (define headroom-ok?
+       (or (and acute-cloak-or-banshee? (>= avail-min cost)) ; physics: exact mineral cost commits immediately vs active cloak/Banshee
+           (>= avail-min (+ cost 75)) ; physics: >= cost + 75M preserves continuous worker/Marine liquidity
+           (and (>= avail-min cost)
+                (>= m-rate-sec (/ (exact->inexact cost) 10.0))))) ; physics: >= cost/10s mineral harvest rate funds 1 anchor within 10s
+     (if headroom-ok? active-bases 0)]))

@@ -43,6 +43,7 @@
 (provide (struct-out worker-expand-plan)
          extract-bilateral-attrition
          compute-imminent-power-spike-eta-sec
+         schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
 
@@ -874,9 +875,24 @@
     (max (owm-inferred-proxy-rush-floor owm)
          (owm-control-signals-inferred-proxy-rush-floor sig)
          (if sum (opponent-world-summary-rush-posterior-floor sum) 0.0)))
+  (define e-rax-we (+ (enemy-bldg-cnt-we 'barracks) (enemy-bldg-cnt-we 'barracks-flying)))
+  (define e-rax-tl-we (+ (enemy-bldg-cnt-we 'barracks-techlab) (enemy-bldg-cnt-we 'barracks-tech-lab)))
+  (define e-rax-rx-we (enemy-bldg-cnt-we 'barracks-reactor))
+  (define e-reaper-we (enemy-unit-cnt 'reaper))
+  (define e-marauder-we (enemy-unit-cnt 'marauder))
   (define confirmed-reaper-rush?
-    (and (>= (enemy-unit-cnt 'reaper) 2) ; pro-data: >= 2 observed Reapers confirms multi-Reaper pressure
-         (>= raw-owm-rush-floor 0.78)))  ; pro-data: >= 0.78 calibrated Reaper rush floor
+    (or (confirmed-early-reaper-rush? frame e-reaper-we e-rax-we e-rax-tl-we e-rax-rx-we e-marauder-we)
+        (and (>= e-reaper-we 2) ; pro-data: >= 2 observed Reapers confirms multi-Reaper pressure
+             (>= raw-owm-rush-floor 0.78))))  ; pro-data: >= 0.78 calibrated Reaper rush floor
+  (define terran-reaper-rush-hold-we?
+    (and (not (eq? (and (bo-front-result? bo-front) (bo-front-result-forced-posture bo-front)) 'cheese-commit))
+         (terran-defer-starport-vs-reaper-rush?
+          race frame (macro-step-input-unit-counts input)
+          e-reaper-we e-rax-we e-rax-tl-we e-rax-rx-we e-marauder-we)))
+  (define protoss-reaper-rush-hold-we?
+    (protoss-early-reaper-rush-active?
+     race frame (macro-step-input-unit-counts input)
+     e-reaper-we e-rax-we e-rax-tl-we e-rax-rx-we e-marauder-we))
   ;; W52-P0-1A: Distinguish real confirmed early proxy/rush (>= 4.0 enemy combat supply near bases,
   ;; confirmed proxy production/cannon building <= 36t, worker rush, or confirmed 1-base high-prod scout)
   ;; from a harmless 1-worker scout or unconfirmed fog prior so Natural CC/Nexus/Hatch never stalls to 305s.
@@ -2041,6 +2057,8 @@
   (define expand-safe?
     (or mined-out-expand-safe?
         (and (not blind-air-cloak-3rd-hold?)
+             (not (and protoss-reaper-rush-hold-we? (>= t-bases 1))) ; physics: W65-P0-2 prioritize Stalker/Adept & Main Battery over greedy Nexus vs >= 3 early Reapers
+             (not (and terran-reaper-rush-hold-we? (>= t-bases 2))) ; physics: W65-P0-2 stabilize >= 6 Marines + >= 4 Hellions (or Cyclone) before 3rd CC under 3-Rax Reaper
              (not (and post-collapse-bstar-clamp? (>= t-bases 3))) ; physics: never expand to 4th+ base with < 32 workers under active deficit
              (or (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
                  (and (eq? posture 'defend-rush)
@@ -2910,9 +2928,13 @@
                       (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: funded econ-lead expand commits before top-off
              (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))) ; physics: >= 16*r_bases full mineral saturation
 
-  ;; W64-P0-3: Prune Stage-2 BO Protoss early (< 6:30, < 24 army sup) 3rd+ non-Gateway tech structures
-  ;; and Zerg pre-3rd-Hatchery 4th+ extra tech structures before Stage 3 expansion & workers run.
-  (when (or (and (eq? race 'Protoss)
+  ;; W64-P0-3 + W65-P0-2: Prune Stage-2 BO Protoss early (< 6:30, < 24 army sup) 3rd+ non-Gateway
+  ;; tech structures, Zerg pre-3rd-Hatchery 4th+ extra tech structures, and unstabilized
+  ;; 3-Rax Mass Reaper greed (Terran Starport/Viking/Medivac/Reaper/non-Cyclone FactoryTechLab;
+  ;; Protoss greedy Stargate/Nexus) before Stage 3 expansion & workers run.
+  (when (or terran-reaper-rush-hold-we?
+            protoss-reaper-rush-hold-we?
+            (and (eq? race 'Protoss)
                  (< frame PROTOSS-EARLY-TECH-THROTTLE-FRAME)
                  (< ally-army-sup PROTOSS-EARLY-TECH-MIN-ARMY-SUP))
             (and (eq? race 'Zerg)
@@ -2950,24 +2972,39 @@
     (define (refund-pruned-we! rq)
       (set-resource-ledger-avail-min! ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
       (set-resource-ledger-avail-gas! ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
-      (when (eq? (ledger-request-producer-slot rq) 'worker)
+      (set-resource-ledger-avail-supply! ledger (+ (resource-ledger-avail-supply ledger) (ledger-request-supply-cost rq)))
+      (define pslot-we (ledger-request-producer-slot rq))
+      (when (symbol? pslot-we)
         (define slots-we (resource-ledger-open-slots ledger))
-        (hash-set! slots-we 'worker (+ (ht-int slots-we 'worker 0) (max 1 (ledger-request-count rq))))))
+        (hash-set! slots-we pslot-we (+ (ht-int slots-we pslot-we 0) (max 1 (ledger-request-count rq))))))
     (define (should-prune-req-we? rq extra-kept)
       (define rid (ledger-request-id rq))
-      (and (memq (ledger-request-action-kind rq) '(build morph-bldg))
-           (if (eq? race 'Protoss)
-               (protoss-early-tech-throttled? race frame ally-army-sup tot rid
-                                              #:confirmed-cloak-threat? confirmed-cloak-we?
-                                              #:confirmed-air-threat? confirmed-air-we?
-                                              #:extra-active extra-kept
-                                              #:avail-min (max (macro-step-input-minerals input)
-                                                               (resource-ledger-avail-min ledger)))
-               (zerg-pre3rd-tech-throttled? race t-bases posture tot rid
-                                            #:urgent-spire? urgent-spire-we?
-                                            #:urgent-hydra? confirmed-air-we?
-                                            #:urgent-lair? (or confirmed-cloak-we? urgent-spire-we?)
-                                            #:extra-active extra-kept))))
+      (define rkind (ledger-request-action-kind rq))
+      (or (and terran-reaper-rush-hold-we?
+               (or (memq rid '(starport starport-techlab starport-reactor
+                               viking-fighter viking medivac banshee liberator raven reaper))
+                   (and (eq? rid 'factory-techlab)
+                        (not (eq? (ledger-request-reason rq) 'reaper-cyclone-techlab)))))
+          (and protoss-reaper-rush-hold-we?
+               (or (and (eq? rkind 'expand) (eq? rid 'nexus) (>= t-bases 1))
+                   (and (not confirmed-air-we?)
+                        (memq rid '(stargate fleet-beacon void-ray phoenix oracle tempest carrier)))))
+          (and (memq rkind '(build morph-bldg))
+               (cond
+                 [(eq? race 'Protoss)
+                  (protoss-early-tech-throttled? race frame ally-army-sup tot rid
+                                                 #:confirmed-cloak-threat? confirmed-cloak-we?
+                                                 #:confirmed-air-threat? confirmed-air-we?
+                                                 #:extra-active extra-kept
+                                                 #:avail-min (max (macro-step-input-minerals input)
+                                                                  (resource-ledger-avail-min ledger)))]
+                 [(eq? race 'Zerg)
+                  (zerg-pre3rd-tech-throttled? race t-bases posture tot rid
+                                               #:urgent-spire? urgent-spire-we?
+                                               #:urgent-hydra? confirmed-air-we?
+                                               #:urgent-lair? (or confirmed-cloak-we? urgent-spire-we?)
+                                               #:extra-active extra-kept)]
+                 [else #f]))))
     (define (counts-toward-tech-we? rq)
       (define rid (ledger-request-id rq))
       (and (memq (ledger-request-action-kind rq) '(build morph-bldg))
@@ -3322,6 +3359,46 @@
       (when emergency-zero-gas-we?
         (ledger-reserve! ledger greq))))
 
+  ;; 8. W65-P0-2: Protoss Main mineral-line Shield Battery vs >= 3 early Reapers (< 5:00)
+  ;;    + Stage-3 urgent per-base anti-drop / anti-Banshee mineral-line static defense!
+  (when (and (eq? race 'Protoss)
+             (<= frame EARLY-REAPER-RUSH-MAX-FRAME)
+             (>= e-reaper-we PROTOSS-REAPER-BATTERY-MIN-REAPERS)
+             (> (count-equivalent-structures rdy 'cybernetics-core) 0))
+    (define main-xy-pwe (and (hash? anchors-ht) (hash-ref anchors-ht 'main #f)))
+    (define has-main-batt-we?
+      (or (for/or ([cr (in-list (ledger-committed-requests ledger))])
+            (eq? (ledger-request-id cr) 'shield-battery))
+          (for/or ([rv (in-list (resource-ledger-reservations ledger))])
+            (eq? (ledger-request-id (ledger-reservation-req rv)) 'shield-battery))
+          (if (and (frame-perception? fp)
+                   (pair? main-xy-pwe) (real? (car main-xy-pwe)) (real? (cdr main-xy-pwe)))
+              (fp-grid-ormap-within
+               (frame-perception-ally-all-grid fp)
+               (exact->inexact (car main-xy-pwe))
+               (exact->inexact (cdr main-xy-pwe))
+               16.0 ; physics: 16.0t Main mineral-line Shield Battery radius
+               (lambda (e _d2) (eq? (fp-entry-sym e) 'shield-battery))
+               #:include-bldgs? #t)
+              (> (count-equivalent-structures tot 'shield-battery) 0))))
+    (unless has-main-batt-we?
+      (define sbnode-we (lookup-sc2-tech-node 'shield-battery))
+      (when sbnode-we
+        (define sbreq-we
+          (ledger-request 'shield-battery 'worker-expand 'T0-survival 'build
+                          (sc2-tech-node-min-cost sbnode-we) 0 0 'worker 0.0 1
+                          main-xy-pwe 'reaper-rush-main-battery))
+        (unless (ledger-try-commit! ledger sbreq-we)
+          (ledger-reserve! ledger (struct-copy ledger-request sbreq-we [tier 'T1-core]))))))
+  (schedule-per-base-anti-harass-static-def!
+   ledger input fp owm sum rdy dedup-tot (macro-step-input-unit-counts input)
+   (macro-step-input-researched-upgrades input)
+   race r-bases t-bases workers posture frame
+   #:urgent-only? #t
+   #:reaper-rush-hold? (or terran-reaper-rush-hold-we? protoss-reaper-rush-hold-we?)
+   #:home-drop-pressure? (or under-attack? (>= own-workers-lost 4)) ; physics: >= 4 lost workers or active home threat signals drop pressure
+   #:controller 'worker-expand)
+
   (worker-expand-plan
    posture
    w-star
@@ -3478,3 +3555,339 @@
                           'worker-saturation))
         (define committed (ledger-try-commit! ledger req))
         (if committed (ledger-request-count committed) 0)])]))
+
+;; =============================================================================
+;; W65-P0-2: Midgame Per-Base Anti-Drop & Anti-Banshee Mineral-Line Static Defense
+;; (`#5187371` 156 SCVs, `#5187624` 147 SCVs, `#5187372` 122 Probes, `#5187373` 109 Drones)
+;;
+;; Scales 1 mineral-line detector/AA static defense per active base (3rd/4th+ bases included!)
+;; strictly when opponent exhibits active drop/air-harass/cloak capability, bounded cleanly by
+;; active base count and mineral income headroom (0 when opponent has 0 drop/air/cloak threat!).
+;; =============================================================================
+(define (schedule-per-base-anti-harass-static-def!
+         ledger input fp owm sum rdy tot units r-upgs race r-bases t-bases workers posture frame
+         #:urgent-only? [urgent-only? #f]
+         #:skip-zerg-pre3rd-exp-save? [skip-zerg-pre3rd-exp-save? #t]
+         #:reaper-rush-hold? [reaper-rush-hold? #f]
+         #:home-drop-pressure? [home-drop-pressure? #f]
+         #:controller [controller 'infra])
+  (when (and (>= r-bases 2) ; pro-data: midgame >= 2 active bases per-base mineral-line anti-harass coverage
+             (not reaper-rush-hold?)
+             (not (memq posture '(defend-worker-rush cheese-commit))))
+    (define cal-u (if owm (owm-calibrated-unit-counts owm) (hasheq)))
+    (define kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+    (define kn-b (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+    (define (en-u sym)
+      (max (ht-int cal-u sym 0)
+           (ht-int kn-u sym 0)
+           (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
+    (define (en-b sym)
+      (max (ht-int kn-b sym 0)
+           (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
+    (define medivacs (en-u 'medivac))
+    (define banshees (en-u 'banshee))
+    (define widow-mines (+ (en-u 'widow-mine) (en-u 'widow-mine-burrowed)))
+    (define oracles (en-u 'oracle))
+    (define mutalisks (en-u 'mutalisk))
+    (define warp-prisms (en-u 'warp-prism))
+    (define warp-prisms-phasing (en-u 'warp-prism-phasing))
+    (define dark-templars (en-u 'dark-templar))
+    (define liberators (+ (en-u 'liberator) (en-u 'liberator-ag)))
+    (define battlecruisers (en-u 'battlecruiser))
+    (define cloak-or-air-tech-bldgs
+      (+ (en-b 'starport-techlab) (en-b 'starport-tech-lab)
+         (en-b 'dark-shrine) (en-b 'spire) (en-b 'greater-spire)
+         (en-b 'fusion-core) (en-b 'ghost-academy)))
+    (define cloaked-or-burrowed-vis?
+      (and (frame-perception? fp)
+           (pair? (frame-perception-enemy-cloaked-or-burrowed fp))))
+    (define zerg-medivac-only-pre730?
+      (and (eq? race 'Zerg)
+           (< frame 10080) ; pro-data: < 7:30 (10080f @ 22.4fps) frontal 2-Medivac Bio-Tank push defended by Queens (preserves w49-open2a1)
+           (< medivacs 4) ; sc2-constant: >= 4 Medivacs confirms dedicated multi-prong drop fleet even before 7:30
+           (= banshees 0)
+           (< widow-mines 4)
+           (= oracles 0)
+           (= mutalisks 0)
+           (= dark-templars 0)
+           (< liberators 2)
+           (= battlecruisers 0)
+           (= cloak-or-air-tech-bldgs 0)
+           (not cloaked-or-burrowed-vis?)))
+    (define threat-active?
+      (and (not zerg-medivac-only-pre730?)
+           (enemy-active-drop-or-air-harass-threat?
+            #:medivacs medivacs
+            #:banshees banshees
+            #:widow-mines widow-mines
+            #:oracles oracles
+            #:mutalisks mutalisks
+            #:warp-prisms warp-prisms
+            #:warp-prisms-phasing warp-prisms-phasing
+            #:warp-prism-drop-pressure? home-drop-pressure?
+            #:dark-templars dark-templars
+            #:liberators liberators
+            #:battlecruisers battlecruisers
+            #:cloak-or-air-tech-bldgs cloak-or-air-tech-bldgs
+            #:cloaked-or-burrowed-vis? cloaked-or-burrowed-vis?)))
+    ;; Active mineral-mining base count: scales 1 static anchor per active base (3rd/4th+ included)
+    ;; while excluding mined-out late-game husks (`min(r-bases, ceil(mineral_harvesters / 16))`, preserving w54-p0-4a3).
+    (define active-mining-bases-sd
+      (let ([mh (macro-step-input-mineral-harvesters input)])
+        (if (> mh 0)
+            (min r-bases
+                 (max 1 (inexact->exact (ceiling (/ (exact->inexact mh)
+                                                    (exact->inexact SC2-IDEAL-WORKERS-PER-MINERAL-LINE))))))
+            r-bases)))
+    (define protoss-many-open-combat-slots?
+      (and (eq? race 'Protoss)
+           (>= (+ (ledger-open-slot-count ledger 'warp-gate)
+                  (ledger-open-slot-count ledger 'gateway)
+                  (ledger-open-slot-count ledger 'robotics-facility)
+                  (ledger-open-slot-count ledger 'stargate))
+               6) ; physics: >= 6 open WarpGate/Robo/Stargate slots need Step-6 army spend before extra static def
+           (>= (count-equivalent-structures tot 'photon-cannon) active-mining-bases-sd)
+           (>= (count-equivalent-structures tot 'shield-battery) active-mining-bases-sd)))
+    (define acute-cloak-or-banshee?
+      (or (>= banshees 2) ; sc2-constant: >= 2 enemy Banshees
+          (>= dark-templars 1) ; physics: >= 1 enemy Dark Templar
+          (>= widow-mines 4) ; sc2-constant: >= 4 enemy Widow Mines
+          (>= oracles 1) ; physics: >= 1 enemy Oracle
+          (>= mutalisks 1) ; physics: >= 1 enemy Mutalisk
+          cloaked-or-burrowed-vis?))
+    (define zerg-pre3rd-exp-block?
+      (and (eq? race 'Zerg)
+           skip-zerg-pre3rd-exp-save?
+           (< t-bases 3) ; pro-data: W60-P0-3C preserve 3rd Hatchery escrow ahead of pre-3rd Spores
+           (reservation-has-expand? ledger)
+           (not (and (frame-perception? fp)
+                     (let ([eg (frame-perception-enemy-all-grid fp)])
+                       (for/or ([th (in-list (frame-perception-ally-ths fp))]
+                                #:when (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+                         (fp-grid-ormap-within
+                          eg (exact->inexact (hash-ref th 'x)) (exact->inexact (hash-ref th 'y))
+                          28.0 ; physics: 28.0t active air/cloak raid radius around Hatchery
+                          (lambda (e _d2)
+                            (and (fp-entry-combat? e)
+                                 (or (fp-entry-air? e)
+                                     (memq (fp-entry-sym e)
+                                           '(dark-templar banshee oracle mutalisk liberator liberator-ag
+                                                          void-ray phoenix battlecruiser))))))))))))
+    (define urgent-stage3-ok?
+      (or (not urgent-only?)
+          (and (or home-drop-pressure? cloaked-or-burrowed-vis?)
+               (>= (resource-ledger-avail-min ledger)
+                   (if acute-cloak-or-banshee? 350 450))))) ; physics: preserve Stage-3 worker/tech-unit headroom before Stage 4-6
+    (when (and threat-active?
+               urgent-stage3-ok?
+               (not protoss-many-open-combat-slots?)
+               (not zerg-pre3rd-exp-block?)
+               (or (not (eq? race 'Zerg))
+                   (>= workers 24))) ; pro-data: >= 24 Drones sustains per-base Spore Crawler defense
+      (define (same-step-cnt sym)
+        (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                     #:when (eq? (ledger-request-id r) sym))
+             (ledger-request-count r))
+           (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
+                     #:when (eq? (ledger-request-id (ledger-reservation-req rv)) sym))
+             (ledger-request-count (ledger-reservation-req rv)))))
+      ;; Preserve mineral headroom for any ready, gas-funded open tech production slot
+      ;; so static defense never starves an idle Stargate/Robo/FactoryTechLab/Starport on the same tick!
+      (define open-tech-min-hm
+        (let* ([ag (resource-ledger-avail-gas ledger)]
+               [tech-hm
+                (max (if (and (> (ledger-open-slot-count ledger 'stargate) 0) (>= ag 150)) 250 0) ; sc2-constant: 250M/150G VoidRay/Tempest
+                     (if (> (ledger-open-slot-count ledger 'robotics-facility) 0)
+                         (if (>= ag 100) 275 250) ; sc2-constant: 275M/100G Immortal or 250M/0G Warp Prism on open Robo
+                         0)
+                     (if (and (> (ledger-open-slot-count ledger 'factory-techlab) 0) (>= ag 125)) 150 0) ; sc2-constant: 150M/125G Siege Tank
+                     (if (and (> (+ (ledger-open-slot-count ledger 'starport)
+                                    (ledger-open-slot-count ledger 'starport-reactor)
+                                    (ledger-open-slot-count ledger 'starport-techlab))
+                                 0)
+                              (>= ag 75))
+                         150 ; sc2-constant: 150M/75G Viking/Medivac/Raven
+                         0))]
+               [prim-hm
+                (if (or acute-cloak-or-banshee? home-drop-pressure?)
+                    0
+                    (cond
+                      [(and (eq? race 'Protoss)
+                            (> (+ (ledger-open-slot-count ledger 'warp-gate)
+                                  (ledger-open-slot-count ledger 'gateway))
+                               0))
+                       100] ; sc2-constant: 100M Zealot cycle on open WarpGate before preventative static defense
+                      [(and (eq? race 'Terran)
+                            (> (+ (ledger-open-slot-count ledger 'barracks)
+                                  (ledger-open-slot-count ledger 'barracks-naked)
+                                  (ledger-open-slot-count ledger 'barracks-reactor)
+                                  (ledger-open-slot-count ledger 'barracks-techlab))
+                               0))
+                       50] ; sc2-constant: 50M Marine cycle on open Barracks before preventative static defense
+                      [else 0]))])
+          (+ tech-hm prim-hm)))
+      ;; Unlock missing Engineering Bay / Forge prerequisite on >= 2 bases when facing drop/air/cloak threat
+      (when (and (not urgent-only?) (>= workers 30)) ; pro-data: >= 30 workers funds EBay/Forge static-defense prereq
+        (cond
+          [(and (eq? race 'Terran)
+                (= (+ (count-equivalent-structures tot 'engineering-bay) (same-step-cnt 'engineering-bay)) 0)
+                (tech-prereqs-ready? 'engineering-bay rdy units r-upgs))
+           (define ebnd (lookup-sc2-tech-node 'engineering-bay))
+           (when (and ebnd (>= (resource-ledger-avail-min ledger) (+ (sc2-tech-node-min-cost ebnd) (max 50 open-tech-min-hm)))) ; physics: preserve 50M or open tech slot
+             (ledger-try-commit!
+              ledger
+              (ledger-request 'engineering-bay controller 'T1-core 'build
+                              (sc2-tech-node-min-cost ebnd) 0 0 'worker 0.0 1 #f
+                              'anti-harass-ebay-prereq)))]
+          [(and (eq? race 'Protoss)
+                (= (+ (count-equivalent-structures tot 'forge) (same-step-cnt 'forge)) 0)
+                (tech-prereqs-ready? 'forge rdy units r-upgs))
+           (define fgnd (lookup-sc2-tech-node 'forge))
+           (when (and fgnd (>= (resource-ledger-avail-min ledger) (+ (sc2-tech-node-min-cost fgnd) (max 100 open-tech-min-hm)))) ; physics: preserve 100M or open tech slot
+             (ledger-try-commit!
+              ledger
+              (ledger-request 'forge controller 'T1-core 'build
+                              (sc2-tech-node-min-cost fgnd) 0 0 'worker 0.0 1 #f
+                              'anti-harass-forge-prereq)))]))
+      ;; Collect active base positions ordered outer-bases-first (4th, 3rd, Natural, Main)
+      (define anchors-sd (macro-step-input-anchors-xy input))
+      (define main-pt-sd
+        (and (hash? anchors-sd)
+             (let ([mp (or (hash-ref anchors-sd 'main #f) (hash-ref anchors-sd 'base #f))])
+               (and (pair? mp) (real? (car mp)) (real? (cdr mp))
+                    (cons (exact->inexact (car mp)) (exact->inexact (cdr mp)))))))
+      (define fp-base-pts
+        (if (frame-perception? fp)
+            (let* ([raw-pts
+                    (filter-map
+                     (lambda (th)
+                       (and (hash? th)
+                            (not (eq? (hash-ref th 'flying? #f) #t))
+                            (not (eq? (hash-ref th 'is-flying #f) #t))
+                            (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                            (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))
+                            (cons (exact->inexact (hash-ref th 'x))
+                                  (exact->inexact (hash-ref th 'y)))))
+                     (frame-perception-ally-ths fp))]
+                   [dedup-pts
+                    (let loop ([rem raw-pts] [acc '()])
+                      (cond
+                        [(null? rem) (reverse acc)]
+                        [else
+                         (define p (car rem))
+                         (define dup?
+                           (for/or ([q (in-list acc)])
+                             (<= (+ (sqr (- (car p) (car q))) (sqr (- (cdr p) (cdr q)))) 64.0))) ; physics: 8.0t^2 base pad dedup
+                         (loop (cdr rem) (if dup? acc (cons p acc)))]))]
+                   [ref-main (or main-pt-sd (and (pair? dedup-pts) (car dedup-pts)))])
+              (if (and ref-main (> (length dedup-pts) 1))
+                  (sort dedup-pts >
+                        #:key (lambda (p) (+ (sqr (- (car p) (car ref-main)))
+                                             (sqr (- (cdr p) (cdr ref-main))))))
+                  dedup-pts))
+            '()))
+      (define anchor-fallback-pts
+        (if (hash? anchors-sd)
+            (filter-map
+             (lambda (k)
+               (define p (hash-ref anchors-sd k #f))
+               (and (pair? p) (real? (car p)) (real? (cdr p))
+                    (cons (exact->inexact (car p)) (exact->inexact (cdr p)))))
+             '(sixth fifth fourth third natural main))
+            '()))
+      (define agrid-sd (and (frame-perception? fp) (frame-perception-ally-all-grid fp)))
+      (define (local-struct-sd? bx by syms rad)
+        (or (and agrid-sd
+                 (fp-grid-ormap-within
+                  agrid-sd bx by rad
+                  (lambda (e _d2) (not (not (memq (fp-entry-sym e) syms))))
+                  #:include-bldgs? #t))
+            (for/or ([req (in-list (ledger-committed-requests ledger))])
+              (define hxy (ledger-request-hint-xy req))
+              (and (memq (ledger-request-id req) syms)
+                   (pair? hxy) (real? (car hxy)) (real? (cdr hxy))
+                   (<= (+ (sqr (- (exact->inexact (car hxy)) bx))
+                          (sqr (- (exact->inexact (cdr hxy)) by)))
+                       (* rad rad))))))
+      (define (local-ready-pylon-sd? bx by)
+        (and agrid-sd
+             (fp-grid-ormap-within
+              agrid-sd bx by 8.5 ; physics: <= 6.5t Psionic Matrix + footprint placement clearance
+              (lambda (e _d2)
+                (and (memq (fp-entry-sym e) '(pylon warp-prism-phasing))
+                     (let ([uh (fp-entry-unit e)])
+                       (or (not (hash? uh))
+                           (>= (exact->inexact (hash-ref uh 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)))))
+              #:include-bldgs? #t)))
+      (define max-commits (if urgent-only? 1 2)) ; governor-param: <= 1 in Stage 3, <= 2 in Stage 5 per tick
+      (define commits-done
+        (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                  #:when (memq (ledger-request-id r) '(missile-turret spore-crawler photon-cannon shield-battery)))
+          (ledger-request-count r)))
+      (define (try-commit-static! bsym hxy reason)
+        (define bnd (lookup-sc2-tech-node bsym))
+        (when (and bnd
+                   (< commits-done max-commits)
+                   (tech-prereqs-ready? bsym rdy units r-upgs))
+          (define cost (sc2-tech-node-min-cost bnd))
+          (define tgt
+            (compute-per-base-anti-harass-static-target
+             active-mining-bases-sd #t (resource-ledger-avail-min ledger) (resource-ledger-m-rate-sec ledger) cost
+             #:acute-cloak-or-banshee? acute-cloak-or-banshee?))
+          (define reserved-min-sd
+            (for/sum ([rv (in-list (resource-ledger-reservations ledger))])
+              (ledger-request-min-cost (ledger-reservation-req rv))))
+          (define free-min-sd (max 0 (- (resource-ledger-avail-min ledger) reserved-min-sd)))
+          (define cur-have (+ (count-equivalent-structures tot bsym) (same-step-cnt bsym)))
+          (when (and (> tgt 0)
+                     (>= free-min-sd (+ cost open-tech-min-hm))
+                     (or (eq? bsym 'pylon) (< cur-have tgt)))
+            (define tier (if acute-cloak-or-banshee? 'T1-core 'T2-macro))
+            (define req
+              (ledger-request bsym controller tier 'build cost 0 0 'worker 0.0 1 hxy reason))
+            (when (ledger-try-commit! ledger req)
+              (set! commits-done (add1 commits-done))))))
+      (define (pick-non-spatial-hint idx)
+        (if (< idx (length anchor-fallback-pts))
+            (list-ref anchor-fallback-pts idx)
+            #f))
+      (case race
+        [(Terran)
+         (cond
+           [(pair? fp-base-pts)
+            (for ([bp (in-list fp-base-pts)] #:when (< commits-done max-commits))
+              (unless (local-struct-sd? (car bp) (cdr bp) '(missile-turret) 16.0) ; physics: 16.0t base mineral-line Turret coverage radius
+                (try-commit-static! 'missile-turret bp 'per-base-anti-harass-turret)))]
+           [else
+            (for ([i (in-range max-commits)] #:when (< commits-done max-commits))
+              (try-commit-static! 'missile-turret (pick-non-spatial-hint i) 'per-base-anti-harass-turret))])]
+        [(Zerg)
+         ;; Strictly <= r-bases (<= 1 Spore Crawler per active base; preserves W61 post-6m Spore efficiency!)
+         (cond
+           [(pair? fp-base-pts)
+            (for ([bp (in-list fp-base-pts)] #:when (< commits-done max-commits))
+              (unless (local-struct-sd? (car bp) (cdr bp) '(spore-crawler spore-crawler-uprooted) 16.0) ; physics: 16.0t base mineral-line Spore coverage radius
+                (try-commit-static! 'spore-crawler bp 'per-base-anti-harass-spore)))]
+           [else
+            (for ([i (in-range max-commits)] #:when (< commits-done max-commits))
+              (try-commit-static! 'spore-crawler (pick-non-spatial-hint i) 'per-base-anti-harass-spore))])]
+        [(Protoss)
+         (cond
+           [(pair? fp-base-pts)
+            (for ([bp (in-list fp-base-pts)] #:when (< commits-done max-commits))
+              (define bx (car bp))
+              (define by (cdr bp))
+              (define has-pyl? (local-struct-sd? bx by '(pylon warp-prism-phasing) 10.0)) ; physics: 10.0t outer-base Pylon radius
+              (cond
+                [(not has-pyl?)
+                 (try-commit-static! 'pylon bp 'per-base-anti-harass-pylon)]
+                [(local-ready-pylon-sd? bx by)
+                 (unless (local-struct-sd? bx by '(photon-cannon) 16.0) ; physics: 16.0t mineral-line Cannon coverage radius
+                   (try-commit-static! 'photon-cannon bp 'per-base-anti-harass-cannon))
+                 (unless (local-struct-sd? bx by '(shield-battery) 16.0) ; physics: 16.0t mineral-line Battery coverage radius
+                   (try-commit-static! 'shield-battery bp 'per-base-anti-harass-battery))]))]
+           [else
+            (for ([i (in-range max-commits)] #:when (< commits-done max-commits))
+              (define hxy (pick-non-spatial-hint i))
+              (try-commit-static! 'photon-cannon hxy 'per-base-anti-harass-cannon)
+              (try-commit-static! 'shield-battery hxy 'per-base-anti-harass-battery))])]))))

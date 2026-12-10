@@ -4989,6 +4989,151 @@
   (check-equal? (plan-photon-cannon-tactics obs-noncloak-5b) '()
                 "W62-P1-4A negative guard: Non-cloak enemy on 5 bases with 0 Cannons does not spam outer-base Cannons"))
 
+(test-case "W65-P0-1: Combat-sim empty-Medivac de-inflation, all-race forward detector escort, single-mine stand-off, ranged focus-fire, lock spread & closeout convoy bypass"
+  ;; (1) Combat-sim unloaded Medivac de-inflation vs loaded Medivac negative control
+  (define a-stks-6 (for/list ([i (in-range 6)]) (mk-unit (+ 165001 i) 'stalker 80.0 (+ 78.0 (* 0.5 i)))))
+  (define e-empty-meds-10
+    (for/list ([i (in-range 10)])
+      (hash-set* (mk-unit (+ 165101 i) 'medivac 88.0 (+ 78.0 (* 0.4 i)) #:z 10.0)
+                 'flying? #t 'cargo-space-taken 0)))
+  (define v-empty-meds (simulate-squad-engagement a-stks-6 e-empty-meds-10))
+  (check-equal? (sim-verdict-recommended-action v-empty-meds) 'commit
+                "W65-P0-1: 10 unloaded enemy Medivacs (0 bio, 0 cargo) yield immediate 'commit verdict")
+  (check-true (>= (sim-verdict-surviving-value-frac v-empty-meds) 0.99)
+              (format "W65-P0-1: 10 unloaded enemy Medivacs yield surviving-value-frac>=0.99 (~a)"
+                      (sim-verdict-surviving-value-frac v-empty-meds)))
+  (define e-loaded-bio
+    (append (for/list ([i (in-range 12)]) (mk-unit (+ 165201 i) 'marauder 88.0 (+ 78.0 (* 0.4 i))))
+            (for/list ([i (in-range 4)])
+              (hash-set* (mk-unit (+ 165251 i) 'medivac 89.0 (+ 78.0 (* 0.5 i)) #:z 10.0)
+                         'flying? #t 'cargo-space-taken 8))))
+  (define v-loaded-bio (simulate-squad-engagement a-stks-6 e-loaded-bio))
+  (check-not-equal? (sim-verdict-recommended-action v-loaded-bio) 'commit
+                    "W65-P0-1 negative control: Loaded Medivacs backing enemy Bio remain full combat threats")
+
+  ;; (2) All-race forward detector escort: Overseer shifts +2.0t ahead toward burrowed Widow Mine when AA-clear,
+  ;;     and clamps strictly outside enemy Viking AA (air_range 9.0 + 1.25 = 10.25t) when AA is present!
+  (define reg-ov65 (make-squad-registry))
+  (define z-hydras-6 (for/list ([i (in-range 6)]) (mk-unit (+ 165301 i) 'hydralisk 80.0 (+ 78.8 (* 0.4 i)))))
+  (define z-ov65 (hash-set (mk-unit 165399 'overseer 77.0 80.0 #:z 10.0) 'flying? #t))
+  (define z-mix-tags (cons 165399 (map (lambda (u) (hash-ref u 'id)) z-hydras-6)))
+  (for ([t (in-list z-mix-tags)]) (hash-set! (squad-registry-tag-owner reg-ov65) t 'main-army))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-ov65) 'main-army) 'commit)
+  (define e-mine-1 (list (mk-unit 165401 'widow-mine-burrowed 89.0 80.0 #:burrowed? #t)))
+  (define fp-ov-clr (build-frame-perception 11000 (cons z-ov65 z-hydras-6) (list (mk-bldg 165300 'hatchery 32.0 32.0)) e-mine-1 '() #:race 'Zerg))
+  (define sv-ov-clr (squad-view 'main-army 'commit z-mix-tags #f 80.0 79.8 12.0 #f))
+  (define bud-ov65 (make-default-fairplay-tactical-budget #:frame 11000 #:cam-x 83.0 #:cam-y 80.0 #:camera-fixated? #t
+                                                          #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 0))
+  (define bs-ov-clr (step-squad-micro! reg-ov65 (make-squad-ability-state) fp-ov-clr (list sv-ov-clr) bud-ov65 (make-order-ledger)))
+  (define ov-mv-clr (findf (lambda (b) (memv 165399 (tactical-command-batch-unit-tags b))) bs-ov-clr))
+  (check-not-false ov-mv-clr "W65-P0-1: Overseer escort receives forward move batch toward burrowed Widow Mine")
+  (check-equal? (tactical-command-batch-kind ov-mv-clr) 'batch-move)
+  (define ov-tx-clr (tactical-command-batch-target-x ov-mv-clr))
+  (check-true (and (>= ov-tx-clr 81.4) (<= ov-tx-clr 82.6))
+              (format "W65-P0-1: AA-clear Overseer target-x (~a) shifts +1.5..2.5t ahead of centroid x=80.0 toward mine at x=89.0" ov-tx-clr))
+
+  ;; With enemy Viking Fighter (air_range=9.0t) at x=90.0: safe x <= 90.0 - 10.25 = 79.75!
+  (define e-mine-vik (cons (hash-set (mk-unit 165402 'viking-fighter 90.0 80.0 #:z 10.0) 'flying? #t) e-mine-1))
+  (define fp-ov-aa (build-frame-perception 11040 (cons z-ov65 z-hydras-6) (list (mk-bldg 165300 'hatchery 32.0 32.0)) e-mine-vik '() #:race 'Zerg))
+  (define bs-ov-aa (step-squad-micro! reg-ov65 (make-squad-ability-state) fp-ov-aa (list sv-ov-clr)
+                                      (struct-copy fairplay-tactical-budget bud-ov65 [frame 11040]) (make-order-ledger)))
+  (define ov-mv-aa (findf (lambda (b) (memv 165399 (tactical-command-batch-unit-tags b))) bs-ov-aa))
+  (check-not-false ov-mv-aa "W65-P0-1: Overseer receives AA-clamped move batch when Viking covers forward pocket")
+  (define ov-tx-aa (tactical-command-batch-target-x ov-mv-aa))
+  (check-true (<= ov-tx-aa 79.85)
+              (format "W65-P0-1: Overseer target-x (~a) clamps strictly outside Viking 9.0t + 1.25t AA envelope" ov-tx-aa))
+
+  ;; Raven forward escort toward burrowed Lurker when AA-clear
+  (define reg-rv65 (make-squad-registry))
+  (define t-mar-6 (for/list ([i (in-range 6)]) (mk-unit (+ 165501 i) 'marauder 80.0 (+ 78.8 (* 0.4 i)))))
+  (define t-rv65 (hash-set (mk-unit 165599 'raven 77.5 80.0 #:z 10.0) 'flying? #t))
+  (define t-rv-tags (cons 165599 (map (lambda (u) (hash-ref u 'id)) t-mar-6)))
+  (for ([t (in-list t-rv-tags)]) (hash-set! (squad-registry-tag-owner reg-rv65) t 'main-army))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-rv65) 'main-army) 'commit)
+  (define e-lurk-1 (list (mk-unit 165588 'lurker-burrowed 89.0 80.0 #:burrowed? #t)))
+  (define fp-rv-clr (build-frame-perception 11100 (cons t-rv65 t-mar-6) (list (mk-bldg 165500 'orbital-command 32.0 32.0)) e-lurk-1 '() #:race 'Terran))
+  (define sv-rv-clr (squad-view 'main-army 'commit t-rv-tags #f 80.0 79.8 14.0 #f))
+  (define bs-rv-clr (step-squad-micro! reg-rv65 (make-squad-ability-state) fp-rv-clr (list sv-rv-clr)
+                                       (struct-copy fairplay-tactical-budget bud-ov65 [frame 11100]) (make-order-ledger)))
+  (define rv-mv-clr (findf (lambda (b) (memv 165599 (tactical-command-batch-unit-tags b))) bs-rv-clr))
+  (check-not-false rv-mv-clr "W65-P0-1: Raven escort receives forward move batch toward burrowed Lurker")
+  (check-true (>= (tactical-command-batch-target-x rv-mv-clr) 81.4)
+              (format "W65-P0-1: AA-clear Raven target-x (~a) shifts ahead of centroid x=80.0 toward Lurker"
+                      (tactical-command-batch-target-x rv-mv-clr)))
+
+  ;; (3) Single (1) unrevealed burrowed Widow Mine holds short-range Roaches outside 6.0t while Hydralisks engage!
+  (define reg-wm1 (make-squad-registry))
+  (define z-roaches-5 (for/list ([i (in-range 5)]) (mk-unit (+ 165601 i) 'roach 82.0 (+ 78.8 (* 0.4 i)))))
+  (define z-hydras-5  (for/list ([i (in-range 5)]) (mk-unit (+ 165611 i) 'hydralisk 80.0 (+ 78.8 (* 0.4 i)))))
+  (define z-wm1-tags (map (lambda (u) (hash-ref u 'id)) (append z-roaches-5 z-hydras-5)))
+  (for ([t (in-list z-wm1-tags)]) (hash-set! (squad-registry-tag-owner reg-wm1) t 'main-army))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-wm1) 'main-army) 'commit)
+  (define e-1mine (list (mk-unit 165691 'widow-mine-burrowed 87.0 80.0 #:burrowed? #t)
+                        (mk-unit 165692 'marine 88.0 80.0)))
+  (define fp-wm1 (build-frame-perception 11200 (append z-roaches-5 z-hydras-5) (list (mk-bldg 165600 'hatchery 32.0 32.0)) e-1mine '() #:race 'Zerg))
+  (define sv-wm1 (squad-view 'main-army 'commit z-wm1-tags #f 81.0 79.8 20.0 #f))
+  (define bs-wm1 (step-squad-micro! reg-wm1 (make-squad-ability-state) fp-wm1 (list sv-wm1)
+                                    (struct-copy fairplay-tactical-budget bud-ov65 [frame 11200]) (make-order-ledger)))
+  (define roach-hold-b (findf (lambda (b) (memv 165601 (tactical-command-batch-unit-tags b))) bs-wm1))
+  (define hydra-atk-b  (findf (lambda (b) (memv 165611 (tactical-command-batch-unit-tags b))) bs-wm1))
+  (check-not-false roach-hold-b "W65-P0-1: Short-range Roaches receive stand-off command on SINGLE unrevealed burrowed mine")
+  (check-equal? (tactical-command-batch-kind roach-hold-b) 'batch-move)
+  (check-true (<= (tactical-command-batch-target-x roach-hold-b) 80.0)
+              (format "W65-P0-1: Roach hold target-x (~a) stands >=7.0t (>6.0t) away from single mine at x=87.0"
+                      (tactical-command-batch-target-x roach-hold-b)))
+  (check-true (and hydra-atk-b (not (not (memq (tactical-command-batch-kind hydra-atk-b) '(batch-attack-unit batch-attack-pos)))))
+              "W65-P0-1: Ranged Hydralisks still engage while short-range Roaches hold outside single mine")
+
+  ;; (4) Revealed Widow Mine gets top ranged focus-fire priority over nearby Marine!
+  (define fp-rev-wm
+    (build-frame-perception 11240 z-hydras-5 (list (mk-bldg 165600 'hatchery 32.0 32.0))
+                            (list (hash-set (mk-unit 165693 'widow-mine-burrowed 85.0 80.0 #:burrowed? #t) 'cloak 2)
+                                  (mk-unit 165694 'marine 84.5 80.0))
+                            '() #:race 'Zerg))
+  (define focus-es (fp-grid-query-radius (frame-perception-enemy-all-grid fp-rev-wm) 80.0 80.0 12.0))
+  (define chosen-fe (select-squad-focus-enemy z-hydras-5 focus-es 80.0 80.0))
+  (check-not-false chosen-fe)
+  (check-equal? (fp-entry-sym chosen-fe) 'widow-mine-burrowed
+                "W65-P0-1: Ranged Hydralisks prioritize revealed burrowed Widow Mine over closer Marine")
+
+  ;; (5) Active Widow Mine target-lock (engaged-target-tag) spreads nearby bystanders (<=2.5t) to >2.0t away!
+  (define reg-lk65 (make-squad-registry))
+  (define locked-z (mk-unit 165701 'hydralisk 82.0 80.0))
+  (define byst-z   (list (mk-unit 165702 'hydralisk 81.5 80.8)
+                         (mk-unit 165703 'hydralisk 81.6 81.2)
+                         (mk-unit 165704 'hydralisk 81.4 81.0))) ; all <=2.5t from locked unit @(82.0, 80.0)
+  (define lk-all (cons locked-z byst-z))
+  (define lk-tags (map (lambda (u) (hash-ref u 'id)) lk-all))
+  (for ([t (in-list lk-tags)]) (hash-set! (squad-registry-tag-owner reg-lk65) t 'main-army))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-lk65) 'main-army) 'commit)
+  (define e-locking-mine
+    (list (hash-set* (mk-unit 165799 'widow-mine-burrowed 86.5 80.0 #:burrowed? #t)
+                     'cloak 2 'engaged-target-tag 165701)))
+  (define fp-lk65 (build-frame-perception 11300 lk-all (list (mk-bldg 165700 'hatchery 32.0 32.0)) e-locking-mine '() #:race 'Zerg))
+  (define sv-lk65 (squad-view 'main-army 'commit lk-tags #f 81.6 80.8 8.0 #f))
+  (define bs-lk65 (step-squad-micro! reg-lk65 (make-squad-ability-state) fp-lk65 (list sv-lk65)
+                                     (struct-copy fairplay-tactical-budget bud-ov65 [frame 11300]) (make-order-ledger)))
+  (define byst-mv (findf (lambda (b) (memv 165702 (tactical-command-batch-unit-tags b))) bs-lk65))
+  (check-not-false byst-mv "W65-P0-1: Bystanders within 2.5t of Widow-Mine-locked ally receive spread move batch")
+  (check-equal? (tactical-command-batch-kind byst-mv) 'batch-move)
+  (define spread-d
+    (let ([dx (- (tactical-command-batch-target-x byst-mv) 82.0)]
+          [dy (- (tactical-command-batch-target-y byst-mv) 80.0)])
+      (sqrt (+ (* dx dx) (* dy dy)))))
+  (check-true (> spread-d 2.0)
+              (format "W65-P0-1: Bystander spread target (~a t from locked ally) clears 1.75t Sentinel Missile splash (>2.0t)" spread-d))
+
+  ;; (6) Universal stalemate closeout bypasses convoy pacing
+  (define fast-stks (for/list ([i (in-range 6)]) (mk-unit (+ 165801 i) 'stalker 110.0 (+ 108.0 (* 0.4 i)))))
+  (define slow-cols (for/list ([i (in-range 2)]) (mk-unit (+ 165811 i) 'colossus 94.0 (+ 94.0 (* 0.8 i)))))
+  (define conv-all (append fast-stks slow-cols))
+  (define conv-tags (map (lambda (u) (hash-ref u 'id)) conv-all))
+  (define fp-conv65 (build-frame-perception 36800 conv-all (list (mk-bldg 165800 'nexus 32.0 32.0))
+                                            '() (list (mk-bldg 165899 'hatchery 150.0 150.0)) #:race 'Protoss))
+  (check-false (compute-convoy-anchor-paced-target fp-conv65 'main-army 'commit conv-tags 150.0 150.0 32.0 32.0
+                                                   #:nav-meta (hasheq 'universal-stalemate-closeout? #t))
+               "W65-P0-1: Universal stalemate closeout bypasses convoy pacing hold"))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

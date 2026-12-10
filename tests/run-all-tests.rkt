@@ -72,6 +72,7 @@
     "w40-combat-sim-turtle-test.rkt"
     "bo-executor-test.rkt"
     "infra-scaler-test.rkt"
+    "resource-ledger-test.rkt"
     "squad-abilities-test.rkt"
     "squad-micro-test.rkt"
     "squad-registry-test.rkt"))

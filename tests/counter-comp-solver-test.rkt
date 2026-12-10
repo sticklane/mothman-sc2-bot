@@ -7084,6 +7084,233 @@
                       (macro-step-output-comp-mix out-w64-zvp-bl)
                       (map macro-order-sym (macro-step-output-orders out-w64-zvp-bl)))))
 
+;; =============================================================================
+;; Wave 65 Phase 2 Lane 4 (W65-P1-4):
+;;   (a) PvT Anti-Cyclone Lock-On physics (Chargelot+Archon+Disruptor over Stalkers)
+;;       & premature <10m PvT Stargate escrow suppression vs pure ground Mech/Bio
+;;   (b) Ready Templar Archive strong midgame Archon share & 4-HT -> Archon merge
+;;   (c) 70-supply Bio-Tank Terran >= 6 Medivacs & Starport priority (< 0.65x floor)
+;;   (d) TvT vs >= 12 Medivacs or >= 4 Banshees boosts Vikings + 1-2 detector Ravens
+;; =============================================================================
+(let ()
+  ;; (a1) PvT vs 14 Cyclones + 6 Widow Mines shifts share away from Armored Stalkers
+  ;;      toward non-Armored Chargelot + Archon + Disruptor (#5187628)
+  (define ed-w65-cyclones
+    (hasheq 'cyclone 14.0 'widow-mine-burrowed 6.0 'marine 8.0))
+  (define p-w65-cyc-rdy
+    (hasheq 'nexus 3 'pylon 12 'gateway 8 'warp-gate 8 'cybernetics-core 1
+            'twilight-council 1 'templar-archive 1 'robotics-facility 2 'robotics-bay 1
+            'forge 1 'assimilator 6))
+  (define inp-w65-pvt-cyc
+    (mk-step-input #:frame 11800 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 580 #:gas 360 #:supply-used 108 #:supply-cap 154
+                   #:mineral-harvesters 40 #:gas-harvesters 14
+                   #:ready-bldgs p-w65-cyc-rdy
+                   #:open-slots (hasheq 'warp-gate 6 'robotics-facility 2 'worker 54)
+                   #:units (hasheq 'probe 54 'stalker 8 'zealot 6 'immortal 2 'observer 1)
+                   #:researched-upgrades '(warp-gate-research charge blink protoss-ground-weapons-1)
+                   #:owm (mk-owm-summary #:frame 11800 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 62 #:believed-army-val 4500
+                                         #:known-units (hasheq 'cyclone 14 'widow-mine-burrowed 6 'marine 8)
+                                         #:known-bldgs (hasheq 'orbital-command 3 'factory 3 'barracks 1))))
+  (define sc-w65-cyc (score-candidate-combat-units inp-w65-pvt-cyc ed-w65-cyclones #:m-rate-sec 30.0 #:g-rate-sec 12.0))
+  (define mix-w65-cyc
+    (compute-target-comp-mix 'Protoss sc-w65-cyc ed-w65-cyclones
+                             (hasheq 'stalker 0.45 'zealot 0.30 'immortal 0.25)
+                             #:ready-bldgs p-w65-cyc-rdy #:avail-min 580 #:avail-gas 360 #:frame 11800))
+  (define cyc-cad-sh (+ (hash-ref mix-w65-cyc 'zealot 0.0)
+                        (hash-ref mix-w65-cyc 'archon 0.0)
+                        (hash-ref mix-w65-cyc 'disruptor 0.0)))
+  (define cyc-stk-sh (hash-ref mix-w65-cyc 'stalker 0.0))
+  (check-true (and (> (hash-ref sc-w65-cyc 'zealot 0.0) (hash-ref sc-w65-cyc 'stalker 0.0))
+                   (> (hash-ref sc-w65-cyc 'archon 0.0) (hash-ref sc-w65-cyc 'stalker 0.0))
+                   (> (hash-ref sc-w65-cyc 'disruptor 0.0) (hash-ref sc-w65-cyc 'stalker 0.0)))
+              (format "w65-p1-4a1: PvT vs 14 Cyclones scores Chargelot/Archon/Disruptor strictly above Armored Stalker (z=~a, a=~a, d=~a, s=~a)"
+                      (hash-ref sc-w65-cyc 'zealot 0.0) (hash-ref sc-w65-cyc 'archon 0.0)
+                      (hash-ref sc-w65-cyc 'disruptor 0.0) (hash-ref sc-w65-cyc 'stalker 0.0)))
+  (check-true (and (>= cyc-cad-sh 0.55)
+                   (<= cyc-stk-sh 0.14)
+                   (> cyc-cad-sh (* 3.0 cyc-stk-sh)))
+              (format "w65-p1-4a2: PvT vs 14 Cyclones shifts comp-mix to Chargelot+Archon+Disruptor (>= 0.55) and curbs Stalker (<= 0.14) (mix=~a)"
+                      mix-w65-cyc))
+
+  ;; (a2) Suppress premature < 10:00 Stargate escrow in PvT vs pure ground Cyclone/Bio+Mine (< 10% air, 0 cap air)
+  (define st-w65-no-sg (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-no-sg #t)
+  (define out-w65-no-sg
+    (step-macro-engine!
+     st-w65-no-sg
+     (mk-step-input #:frame 10080 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 420 #:gas 260 #:supply-used 92 #:supply-cap 134
+                    #:mineral-harvesters 36 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 11 'gateway 6 'warp-gate 6 'cybernetics-core 1
+                                          'twilight-council 1 'robotics-facility 1 'forge 1 'assimilator 5)
+                    #:open-slots (hasheq 'warp-gate 4 'robotics-facility 1 'worker 48)
+                    #:units (hasheq 'probe 48 'stalker 6 'zealot 8 'immortal 2 'observer 1)
+                    #:researched-upgrades '(warp-gate-research charge protoss-ground-weapons-1)
+                    #:owm (mk-owm-summary #:frame 10080 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 54 #:believed-army-val 4100
+                                          #:known-units (hasheq 'cyclone 10 'widow-mine-burrowed 4 'marine 12 'medivac 1)
+                                          #:known-bldgs (hasheq 'orbital-command 3 'factory 3 'barracks 2 'starport 1)))))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w65-no-sg) 'stargate)
+                   (reservations-have-sym? (macro-step-output-reservations out-w65-no-sg) 'stargate))
+               "w65-p1-4a3: Pre-10:00 PvT vs pure ground Cyclone+Mine (< 10% air, 0 cap air) suppresses premature Stargate escrow")
+
+  ;; (b) Ready Templar Archive drives strong midgame Archon share & merges excess HTs (4 HT / 0 Archons -> merges Archon #1)
+  (define inp-w65-mid-arch
+    (mk-step-input #:frame 11200 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 460 #:gas 280 #:supply-used 98 #:supply-cap 140
+                   #:mineral-harvesters 38 #:gas-harvesters 12
+                   #:ready-bldgs p-w65-cyc-rdy
+                   #:open-slots (hasheq 'warp-gate 4 'high-templar 4 'robotics-facility 1 'worker 50)
+                   #:units (hasheq 'probe 50 'zealot 8 'stalker 6 'immortal 2 'high-templar 4 'archon 0)
+                   #:researched-upgrades '(warp-gate-research charge blink psi-storm protoss-ground-weapons-1)
+                   #:owm (mk-owm-summary #:frame 11200 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 52 #:believed-army-val 3600
+                                         #:known-units (hasheq 'marine 24 'marauder 10 'medivac 2 'widow-mine 4)
+                                         #:known-bldgs (hasheq 'orbital-command 3 'barracks 5 'factory 1 'starport 1))))
+  (define sc-w65-mid-arch
+    (score-candidate-combat-units inp-w65-mid-arch (hasheq 'marine 24.0 'marauder 10.0 'medivac 2.0 'widow-mine 4.0)
+                                  #:m-rate-sec 28.0 #:g-rate-sec 10.0))
+  (define mix-w65-mid-arch
+    (compute-target-comp-mix 'Protoss sc-w65-mid-arch
+                             (hasheq 'marine 24.0 'marauder 10.0 'medivac 2.0 'widow-mine 4.0)
+                             (hasheq)
+                             #:ready-bldgs p-w65-cyc-rdy #:avail-min 460 #:avail-gas 280 #:frame 11200))
+  (check-true (>= (hash-ref mix-w65-mid-arch 'archon 0.0) 0.14)
+              (format "w65-p1-4b1: Midgame Protoss (48 army sup) with ready Templar Archive drives >= 0.14 Archon share (mix=~a)"
+                      mix-w65-mid-arch))
+  (define st-w65-ht-merge (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-ht-merge #t)
+  (define out-w65-ht-merge (step-macro-engine! st-w65-ht-merge inp-w65-mid-arch))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w65-ht-merge) 'archon)
+              (format "w65-p1-4b2: 4 live HTs + 0 Archons with Psi Storm researched immediately merges Archon #1 while preserving 2 Storm HTs (ords=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w65-ht-merge))))
+
+  ;; (c) 70-supply Bio-Tank Terran targets >= 6 Medivacs & keeps Medivac ahead of excess Vikings/Liberators (< 0.65x floor)
+  (define t-w65-rdy
+    (hasheq 'orbital-command 5 'supply-depot 24 'barracks 7 'barracks-techlab 2 'barracks-reactor 5
+            'factory 3 'factory-techlab 2 'factory-reactor 1 'starport 2 'starport-reactor 1 'starport-techlab 1
+            'armory 2 'engineering-bay 2 'missile-turret 5 'refinery 8))
+  (define t-w65-upgs
+    '(stimpack combat-shield concussive-shells interference-matrix
+      terran-infantry-weapons-3 terran-infantry-armor-3
+      terran-vehicle-weapons-3 terran-vehicle-and-ship-plating-3 terran-ship-weapons-3))
+  (define st-w65-med70 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-med70 #t)
+  (define out-w65-med70
+    (step-macro-engine!
+     st-w65-med70
+     (mk-step-input #:frame 20000 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 720 #:gas 420 #:supply-used 156 #:supply-cap 200
+                    #:mineral-harvesters 46 #:gas-harvesters 18
+                    #:ready-bldgs t-w65-rdy
+                    #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 1 'factory-techlab 1
+                                         'starport-reactor 2 'starport-techlab 1 'worker 64)
+                    ;; 70 Bio supply (42 Marine + 14 Marauder = 70) with only 4 Medivacs (8 sup < 0.65 * 15.4 = 10.0)
+                    ;; and 6 Vikings facing enemy Bio-Tank + 4 Vikings (no enemy air superiority)
+                    #:units (hasheq 'scv 64 'marine 42 'marauder 14 'siege-tank 4 'medivac 4 'viking-fighter 6)
+                    #:researched-upgrades t-w65-upgs
+                    #:owm (mk-owm-summary #:frame 20000 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 94 #:believed-army-val 6600
+                                          #:known-units (hasheq 'marine 36 'marauder 12 'siege-tank-sieged 6 'medivac 6 'viking-fighter 4)
+                                          #:known-bldgs (hasheq 'orbital-command 4 'barracks 6 'factory 2 'starport 2)))))
+  (define mix-w65-med70 (macro-step-output-comp-mix out-w65-med70))
+  (define ords-w65-med70 (macro-step-output-orders out-w65-med70))
+  (define med-ord-cnt70
+    (for/sum ([o (in-list ords-w65-med70)] #:when (eq? (macro-order-sym o) 'medivac))
+      (macro-order-count o)))
+  (check-true (and (>= (hash-ref mix-w65-med70 'medivac 0.0) 0.12)
+                   (>= (+ 4 med-ord-cnt70) 6))
+              (format "w65-p1-4c1: 70-supply Bio-Tank Terran at 4 Medivacs targets >= 12%% share and trains Medivacs toward >= 6 ahead of excess Vikings/Liberators (med_ords=~a, mix=~a, ords=~a)"
+                      med-ord-cnt70 mix-w65-med70 (map macro-order-sym ords-w65-med70)))
+  ;; (c2) Gas-dip Zeno-steal protection: at 75G with 4 Medivacs on 70 Bio supply (< 0.65x floor),
+  ;; Medivac claims Starport reservation ahead of 75G Viking/Liberator instead of starving Medivacs
+  (define st-w65-med-dip (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-med-dip #t)
+  (define out-w65-med-dip
+    (step-macro-engine!
+     st-w65-med-dip
+     (mk-step-input #:frame 20000 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 450 #:gas 75 #:supply-used 156 #:supply-cap 200
+                    #:mineral-harvesters 46 #:gas-harvesters 18
+                    #:ready-bldgs t-w65-rdy
+                    #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 1 'factory-techlab 1
+                                         'starport-reactor 2 'starport-techlab 1 'worker 64)
+                    #:units (hasheq 'scv 64 'marine 42 'marauder 14 'siege-tank 4 'medivac 4 'viking-fighter 6)
+                    #:researched-upgrades t-w65-upgs
+                    #:owm (mk-owm-summary #:frame 20000 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 94 #:believed-army-val 6600
+                                          #:known-units (hasheq 'marine 36 'marauder 12 'siege-tank-sieged 6 'medivac 6 'viking-fighter 4)
+                                          #:known-bldgs (hasheq 'orbital-command 4 'barracks 6 'factory 2 'starport 2)))))
+  (check-true (and (reservations-have-sym? (macro-step-output-reservations out-w65-med-dip) 'medivac)
+                   (not (orders-have-sym? (macro-step-output-orders out-w65-med-dip) 'viking-fighter)))
+              (format "w65-p1-4c2: At 75G gas dip with < 0.65x Medivacs on 70 Bio, Medivac reserves Starport ahead of 75G Viking Zeno-steal (ords=~a, res=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w65-med-dip))
+                      (macro-step-output-reservations out-w65-med-dip)))
+
+  ;; (d1) TvT vs >= 12 Medivacs (#5188633: 16 Medivacs with 0 combat flyers) boosts Vikings + Raven
+  (define ed-w65-mass-med
+    (hasheq 'marine 26.0 'siege-tank-sieged 4.0 'medivac 16.0))
+  (define inp-w65-mass-med
+    (mk-step-input #:frame 24000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 900 #:gas 550 #:supply-used 152 #:supply-cap 200
+                   #:mineral-harvesters 46 #:gas-harvesters 18
+                   #:ready-bldgs t-w65-rdy
+                   #:open-slots (hasheq 'barracks-reactor 4 'factory-techlab 1 'starport-reactor 2 'starport-techlab 1 'worker 64)
+                   #:units (hasheq 'scv 64 'marine 36 'marauder 10 'siege-tank 6 'medivac 6 'viking-fighter 1 'raven 0)
+                   #:researched-upgrades t-w65-upgs
+                   #:owm (mk-owm-summary #:frame 24000 #:enemy-race 'Terran #:confirmed-bases 4
+                                         #:believed-army-sup 86 #:believed-army-val 6800
+                                         #:known-units (hasheq 'marine 26 'siege-tank-sieged 4 'medivac 16)
+                                         #:known-bldgs (hasheq 'orbital-command 4 'barracks 5 'factory 2 'starport 2))))
+  (define-values (mm-threat _mm-air _mm-col _mm-vik _mm-nonvik _mm-rat mm-cap)
+    (compute-terran-aa-parity-metrics ed-w65-mass-med
+                                      (macro-step-input-unit-counts inp-w65-mass-med)
+                                      t-w65-rdy))
+  (check-true (and (>= mm-threat 16.0) (>= mm-cap 12.0))
+              (format "w65-p1-4d1: TvT vs 16 Medivacs computes strong Viking threat/cap (threat=~a, cap=~a)"
+                      mm-threat mm-cap))
+  (define st-w65-mm (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-mm #t)
+  (define out-w65-mm (step-macro-engine! st-w65-mm inp-w65-mass-med))
+  (define mix-w65-mm (macro-step-output-comp-mix out-w65-mm))
+  (check-true (and (>= (hash-ref mix-w65-mm 'viking-fighter 0.0) 0.14)
+                   (>= (hash-ref mix-w65-mm 'raven 0.0) 0.06)
+                   (orders-have-sym? (macro-step-output-orders out-w65-mm) 'viking-fighter)
+                   (orders-have-sym? (macro-step-output-orders out-w65-mm) 'raven))
+              (format "w65-p1-4d2: TvT vs 16 Medivacs boosts and trains both Vikings and Raven (mix=~a, ords=~a)"
+                      mix-w65-mm (map macro-order-sym (macro-step-output-orders out-w65-mm))))
+
+  ;; (d2) TvT vs >= 4 Cloaked Banshees (#5187624: 8 Banshees) boosts Vikings + 1-2 detector Ravens
+  (define ed-w65-banshees
+    (hasheq 'banshee 8.0 'siege-tank-sieged 6.0 'marine 18.0))
+  (define inp-w65-banshees
+    (mk-step-input #:frame 18000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 950 #:gas 480 #:supply-used 138 #:supply-cap 180
+                   #:mineral-harvesters 44 #:gas-harvesters 16
+                   #:ready-bldgs t-w65-rdy
+                   #:open-slots (hasheq 'barracks-reactor 4 'factory-techlab 1 'starport-reactor 2 'starport-techlab 1 'worker 60)
+                   #:units (hasheq 'scv 60 'marine 28 'marauder 8 'siege-tank 4 'medivac 5 'viking-fighter 1 'raven 0)
+                   #:researched-upgrades t-w65-upgs
+                   #:owm (mk-owm-summary #:frame 18000 #:enemy-race 'Terran #:confirmed-bases 4 #:req-det? #t #:req-aa? #t
+                                         #:believed-army-sup 70 #:believed-army-val 5800
+                                         #:known-units (hasheq 'banshee 8 'siege-tank-sieged 6 'marine 18)
+                                         #:known-bldgs (hasheq 'orbital-command 4 'factory 2 'starport 2 'starport-techlab 2))))
+  (check-true (and (> (compute-marginal-detector-net-value inp-w65-banshees #:n-det 0 #:cloak-risk 0.95 #:enemy-dist ed-w65-banshees) 0.0)
+                   (> (compute-marginal-detector-net-value inp-w65-banshees #:n-det 1 #:cloak-risk 0.95 #:enemy-dist ed-w65-banshees) 0.0))
+              "w65-p1-4d3: TvT vs 8 Cloaked Banshees values both 1st and 2nd detector Raven positively")
+  (define st-w65-bsh (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w65-bsh #t)
+  (define out-w65-bsh (step-macro-engine! st-w65-bsh inp-w65-banshees))
+  (define mix-w65-bsh (macro-step-output-comp-mix out-w65-bsh))
+  (check-true (and (>= (hash-ref mix-w65-bsh 'viking-fighter 0.0) 0.16)
+                   (>= (hash-ref mix-w65-bsh 'raven 0.0) 0.06)
+                   (orders-have-sym? (macro-step-output-orders out-w65-bsh) 'viking-fighter)
+                   (orders-have-sym? (macro-step-output-orders out-w65-bsh) 'raven))
+              (format "w65-p1-4d4: TvT vs 8 Cloaked Banshees boosts and trains both Vikings and detector Raven (mix=~a, ords=~a)"
+                      mix-w65-bsh (map macro-order-sym (macro-step-output-orders out-w65-bsh)))))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)
