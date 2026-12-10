@@ -1,0 +1,372 @@
+#lang racket/base
+
+;; =============================================================================
+;; `tests/squad-registry-test.rkt`
+;; Wave 63 Phase 2 Lane `W63-P1-3` Unit Tests for `lib/tactics/squad-registry.rkt`:
+;;   1. `#5188634` Winning-Endgame Sweep Static-Structure Non-Reset & Direct TH/Prod Routing
+;;   2. Zerg `CG 2` Runby Activation (3+ Base >=45-sup Proportional Runby & Telemetry)
+;;   3. Midgame Off-Base Drip-Feed Cohesion Guard (`#5189677`, `#5190008`)
+;; =============================================================================
+
+(require rackunit
+         rackunit/text-ui
+         racket/flonum
+         racket/list
+         racket/math
+         "../lib/perception/frame-perception.rkt"
+         "../lib/opponent-world-model.rkt"
+         "../lib/tactics/tactics-types.rkt"
+         "../lib/tactics/combat-sim.rkt"
+         "../lib/tactics/squad-registry.rkt")
+
+(define *next-id* 70000)
+(define (fresh-id!)
+  (set! *next-id* (+ *next-id* 1))
+  *next-id*)
+
+(define (mk-unit sym x y
+                 #:hp [hp #f]
+                 #:shield [sh #f]
+                 #:flying? [fly? #f])
+  (define id (fresh-id!))
+  (define p (lookup-sim-unit-profile sym))
+  (define mhp (sim-unit-profile-max-hp p))
+  (define msh (sim-unit-profile-max-shield p))
+  (hasheq 'id id
+          'tag id
+          'type sym
+          'unit-type sym
+          'x (exact->inexact x)
+          'y (exact->inexact y)
+          'z 8.0
+          'hp (exact->inexact (or hp mhp))
+          'health (exact->inexact (or hp mhp))
+          'max-hp (exact->inexact mhp)
+          'shield (exact->inexact (or sh msh))
+          'max-shield (exact->inexact msh)
+          'flying? (or fly? (sim-unit-profile-flying? p))
+          'display-type 1
+          'build-progress 1.0))
+
+(define (mk-many sym n x0 y0 spread)
+  (for/list ([i (in-range n)])
+    (define ang (* 2.0 pi (/ (exact->inexact i) (exact->inexact (max 1 n)))))
+    (define rad (* spread (/ (exact->inexact (modulo i 3)) 2.0)))
+    (mk-unit sym (+ x0 (* rad (cos ang))) (+ y0 (* rad (sin ang))))))
+
+(define (mk-bldg sym x y #:hp [hp 1500.0] #:sh [sh 0.0] #:cargo [cargo 0])
+  (define id (fresh-id!))
+  (hasheq 'id id
+          'tag id
+          'type sym
+          'unit-type sym
+          'x (exact->inexact x)
+          'y (exact->inexact y)
+          'z 8.0
+          'hp (exact->inexact hp)
+          'health (exact->inexact hp)
+          'max-hp (exact->inexact hp)
+          'shield (exact->inexact sh)
+          'max-shield (exact->inexact sh)
+          'cargo-space-taken cargo
+          'display-type 1
+          'build-progress 1.0
+          'assigned-harvesters 16
+          'ideal-harvesters 16))
+
+(define (mk-owm-summary frame erace bel-sup bel-val [bldg-ht (hasheq)] [bases 2])
+  (opponent-world-summary
+   frame erace bases 0 bases 40 0 #f #f #f #f
+   12000 4000 1800 1200 600 0 0
+   (exact->inexact bel-sup) (exact->inexact bel-val)
+   400.0 200.0
+   (exact->inexact bel-sup) (exact->inexact bel-val)
+   (exact->inexact (* 0.5 bel-sup))
+   10 #f #f #f #f #f 0 0
+   (hasheq) bldg-ht))
+
+(define (d2 x1 y1 x2 y2)
+  (sqrt (+ (sqr (- x1 x2)) (sqr (- y1 y2)))))
+
+(define w63-squad-registry-suite
+  (test-suite
+   "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
+
+   ;; --------------------------------------------------------------------------
+   ;; 1. #5188634 Winning-Tie Endgame Closeout & Static Defense Non-Reset
+   ;; --------------------------------------------------------------------------
+   (test-case "W63-P1-3 (#5188634): Static structures/Turrets (vis-enemy-mobile-sup < 6.0) do NOT reset overwhelming-sweep-frames and main-army routes directly onto enemy OCs"
+     (define reg (make-squad-registry))
+     (define t-ths (list (mk-bldg 'orbital-command 32.0 32.0)
+                         (mk-bldg 'orbital-command 54.0 32.0)))
+     (define tanks-6 (mk-many 'siege-tank-sieged 6 86.0 65.0 1.2))
+     (define bio-37 (append (mk-many 'marine 25 94.0 70.0 1.8)
+                            (mk-many 'marauder 12 93.0 69.0 1.5)))
+     (define army-43 (append tanks-6 bio-37))
+     (for ([u (in-list army-43)])
+       (hash-set! (squad-registry-tag-owner reg) (hash-ref u 'id) 'main-army))
+     (define intent
+       (make-default-macro-tactical-intent #:posture 'macro
+                                           #:primary-objective-xy '(132.0 . 118.0)
+                                           #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+     (define owm
+       (struct-copy opponent-world-summary
+                    (mk-owm-summary 53500 'Terran 0.0 0.0 (hasheq 'orbital-command 2) 2)
+                    [confirmed-bases 2]))
+     ;; Tick 1 (f=53500): 2 OCs + 3 Missile Turrets visible, 0 mobile enemy army
+     (define e-bldgs-1
+       (list (mk-bldg 'orbital-command 132.0 118.0)
+             (mk-bldg 'orbital-command 148.0 134.0)
+             (mk-bldg 'missile-turret 128.0 116.0 #:hp 250.0)
+             (mk-bldg 'missile-turret 134.0 114.0 #:hp 250.0)
+             (mk-bldg 'missile-turret 146.0 130.0 #:hp 250.0)))
+     (step-squad-registry! reg
+                           (build-frame-perception 53500 (append (mk-many 'scv 40 34.0 34.0 2.0) army-43)
+                                                   t-ths '() e-bldgs-1
+                                                   #:supply-used 196 #:supply-cap 200 #:race 'Terran)
+                           owm intent)
+     (define sweep-since-1 (hash-ref (squad-registry-visited-sweep-pads reg) 'overwhelming-sweep-since #f))
+     (check-equal? sweep-since-1 53500 "W63-P1-3: overwhelming-sweep-since starts at f=53500 with static Turrets only")
+
+     ;; Tick 2 (f=54000, +500f >= 448f): Add more static defense (PhotonCannons, SpineCrawlers, SporeCrawlers, empty Bunkers)
+     ;; with 0 mobile army -> MUST NOT reset overwhelming-sweep-since!
+     (define e-bldgs-2
+       (append e-bldgs-1
+               (list (mk-bldg 'photon-cannon 130.0 120.0 #:hp 150.0 #:sh 150.0)
+                     (mk-bldg 'photon-cannon 136.0 120.0 #:hp 150.0 #:sh 150.0)
+                     (mk-bldg 'spine-crawler 131.0 122.0 #:hp 300.0)
+                     (mk-bldg 'spore-crawler 133.0 122.0 #:hp 400.0)
+                     (mk-bldg 'bunker 129.0 118.0 #:hp 400.0 #:cargo 0)
+                     (mk-bldg 'bunker 135.0 118.0 #:hp 400.0 #:cargo 0))))
+     (define-values (svs-2 _nd2 _hb2)
+       (step-squad-registry! reg
+                             (build-frame-perception 54000 (append (mk-many 'scv 40 34.0 34.0 2.0) army-43)
+                                                     t-ths '() e-bldgs-2
+                                                     #:supply-used 196 #:supply-cap 200 #:race 'Terran)
+                             owm intent))
+     (check-equal? (hash-ref (squad-registry-visited-sweep-pads reg) 'overwhelming-sweep-since #f)
+                   53500
+                   "W63-P1-3: Static structures (Turrets/Cannons/Spines/Spores/empty Bunkers) do NOT reset overwhelming-sweep-since")
+     (define tmeta-2 (hash-ref (squad-registry-tether-map reg) 0 (hasheq)))
+     (check-true (hash-ref tmeta-2 'winning-endgame-sweep-active? #f)
+                 "W63-P1-3: winning-endgame-sweep-active? activates cleanly")
+     (check-true (hash-ref tmeta-2 'zero-army-endgame-cleanup? #f)
+                 "W63-P1-3: zero-army-endgame-cleanup? activates cleanly")
+     (define msv-2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-2))
+     (check-equal? (squad-view-state msv-2) 'commit
+                   "W63-P1-3 (#5188634): main-army forces 'commit during closeout")
+     (define msq-2 (hash-ref (squad-registry-squads reg) 'main-army))
+     (check-true (< (d2 (squad-record-objective-x msq-2) (squad-record-objective-y msq-2) 132.0 118.0) 6.0)
+                 "W63-P1-3 (#5188634): Ground main-army objective routes DIRECTLY onto enemy OC @(132, 118) without Tank-centroid cap")
+
+     ;; Fogged known enemy OC/Barracks test: when 0 enemies visible, route directly onto known OWM OC/Barracks
+     ;; BEFORE closer empty expansion pads!
+     (define reg-fog (make-squad-registry))
+     (for ([u (in-list army-43)])
+       (hash-set! (squad-registry-tag-owner reg-fog) (hash-ref u 'id) 'main-army))
+     (define owm-fog (make-opponent-world-model 'Terran))
+     (set-opponent-world-model-last-summary! owm-fog (mk-owm-summary 54000 'Terran 0.0 0.0 (hasheq 'orbital-command 1 'barracks 1) 1))
+     ;; Known enemy OC at (150, 140), while an empty closer pad sits at (105, 80)
+     (hash-set! (opponent-world-model-known-bldgs owm-fog) 8801
+                (tracked-enemy-bldg 8801 'orbital-command 'orbital-command 150.0 140.0 1500.0 1.0 0 0 0 #t #f 52000 52000 0))
+     (set-opponent-world-model-pads!
+      owm-fog
+      (list (pad-belief-entry 'enemy-third 105.0 80.0 'unscouted #f -9999 -9999)
+            (pad-belief-entry 'enemy-main 150.0 140.0 'confirmed-base 8801 -9999 52000)))
+     (for ([f '(53500 53700)])
+       (step-squad-registry! reg-fog
+                             (build-frame-perception f (append (mk-many 'scv 40 34.0 34.0 2.0) army-43)
+                                                     t-ths '() '()
+                                                     #:supply-used 196 #:supply-cap 200 #:race 'Terran)
+                             owm-fog intent))
+     (define msq-fog (hash-ref (squad-registry-squads reg-fog) 'main-army))
+     (check-true (< (d2 (squad-record-objective-x msq-fog) (squad-record-objective-y msq-fog) 150.0 140.0) 6.0)
+                 "W63-P1-3: Fogged closeout routes ground main-army directly onto known enemy OC @(150, 140) before empty closer pad"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 2. Zerg CG 2 Runby Activation (3+ base Zerg >= 45 combat supply)
+   ;; --------------------------------------------------------------------------
+   (test-case "W63-P1-3: 3-base Zerg (>=45 combat sup, unbreached) reliably dispatches harass-prong-a runby even with forward scout outlier & increments cg2-runby-dispatches"
+     (define z-ths (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0)
+                         (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0)
+                         (mk-bldg 'hatchery 32.0 62.0 #:hp 1500.0)))
+     (define e-bldgs (list (mk-bldg 'orbital-command 155.0 155.0)
+                           (mk-bldg 'orbital-command 130.0 152.0)
+                           (mk-bldg 'orbital-command 152.0 105.0)))
+     (define e-units (append (mk-many 'marine 12 130.0 146.0 2.0)
+                             (mk-many 'scv 12 152.0 103.0 1.5)))
+     (define owm-z (make-opponent-world-model 'Terran))
+     (set-opponent-world-model-last-summary! owm-z (mk-owm-summary 11000 'Terran 58.0 2200.0 (hasheq 'orbital-command 3) 3))
+     (define intent-z
+       (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                           #:primary-objective-xy '(155.0 . 155.0)
+                                           #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0) (32.0 . 62.0))))
+
+     ;; (a) 60-sup Zerg army (20 Roaches + 16 Zerglings + 8 Banelings + 1 forward outlier Ling 28t ahead!)
+     ;; All freshly assigned to main-army on same frame (testing both single-seed outlier fix & tenure bypass!)
+     (define reg-z1 (make-squad-registry))
+     (define z-roaches (mk-many 'roach 20 68.0 68.0 2.0))       ; 40 sup
+     (define z-lings (mk-many 'zergling 16 66.0 66.0 1.8))      ; 8 sup
+     (define z-banes (mk-many 'baneling 8 67.0 67.0 1.5))       ; 4 sup
+     (define z-scout-outlier (mk-unit 'zergling 96.0 86.0))     ; 1 forward outlier >28t closer to enemy 3rd!
+     (define z-army1 (append z-roaches z-lings z-banes (list z-scout-outlier)))
+     (for ([u (in-list z-army1)])
+       (hash-set! (squad-registry-tag-owner reg-z1) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-z1) (hash-ref u 'id) 11000))
+     (define-values (svs-z1 _ndz1 _hbz1)
+       (step-squad-registry! reg-z1
+                             (build-frame-perception 11000 (append (mk-many 'drone 60 34.0 34.0 2.5) z-army1)
+                                                     z-ths e-units e-bldgs
+                                                     #:supply-used 113 #:supply-cap 160 #:race 'Zerg)
+                             owm-z intent-z))
+     (define hp-z1 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z1))
+     (check-not-false hp-z1
+                      "W63-P1-3: 3-base Zerg (>=45 combat sup) dispatches non-empty harass-prong-a despite forward outlier & fresh tenure")
+     (check-true (>= (length (squad-view-unit-tags hp-z1)) 6)
+                 "W63-P1-3: Zergling/Baneling runby peels >=6 units")
+     (check-true (>= (hash-ref (squad-registry-dispatch-counts reg-z1) 'cg2-runby-dispatches 0) 1)
+                 "W63-P1-3: squad-registry-dispatch-counts increments 'cg2-runby-dispatches cleanly")
+     (check-true (>= (hash-ref (hash-ref (squad-registry-tether-map reg-z1) 0 (hasheq)) 'cg2-runby-dispatches 0) 1)
+                 "W63-P1-3: tether-map[0] publishes 'cg2-runby-dispatches >= 1 for Lane 1 telemetry")
+
+     ;; (b) 3-base Zerg with pure Roaches (24 Roaches = 48 sup, 0 Zerglings) peels >=4 Roaches!
+     (define reg-z2 (make-squad-registry))
+     (define z-roaches-24 (mk-many 'roach 24 68.0 68.0 2.0))
+     (for ([u (in-list z-roaches-24)])
+       (hash-set! (squad-registry-tag-owner reg-z2) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-z2) (hash-ref u 'id) 11000))
+     (define-values (svs-z2 _ndz2 _hbz2)
+       (step-squad-registry! reg-z2
+                             (build-frame-perception 11000 (append (mk-many 'drone 60 34.0 34.0 2.5) z-roaches-24)
+                                                     z-ths e-units e-bldgs
+                                                     #:supply-used 108 #:supply-cap 160 #:race 'Zerg)
+                             owm-z intent-z))
+     (define hp-z2 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z2))
+     (check-not-false hp-z2 "W63-P1-3: 3-base Zerg with 48 sup pure Roaches dispatches harass-prong-a")
+     (check-true (>= (length (squad-view-unit-tags hp-z2)) 4)
+                 "W63-P1-3: Pure Roach runby peels >=4 Roaches")
+     (check-true (>= (hash-ref (squad-registry-dispatch-counts reg-z2) 'cg2-runby-dispatches 0) 1)
+                 "W63-P1-3: Pure Roach runby increments 'cg2-runby-dispatches")
+
+     ;; (c) Negative guard: Active home breach blocks Zerg harass-prong-a dispatch!
+     (define reg-z3 (make-squad-registry))
+     (for ([u (in-list z-army1)])
+       (hash-set! (squad-registry-tag-owner reg-z3) (hash-ref u 'id) 'main-army))
+     (define home-raiders (mk-many 'hellion 8 54.0 34.0 1.5))
+     (define-values (svs-z3 _ndz3 hb-z3)
+       (step-squad-registry! reg-z3
+                             (build-frame-perception 11000 (append (mk-many 'drone 60 34.0 34.0 2.5) z-army1)
+                                                     z-ths (append e-units home-raiders) e-bldgs
+                                                     #:supply-used 113 #:supply-cap 160 #:race 'Zerg)
+                             owm-z intent-z))
+     (check-true hb-z3 "W63-P1-3 negative guard: Home raiders trigger home-breach?")
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z3)
+                  "W63-P1-3 negative guard: Active home breach suppresses Zerg harass-prong-a dispatch"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 3. Midgame Off-Base Drip-Feed Cohesion Guard (#5189677, #5190008)
+   ;; --------------------------------------------------------------------------
+   (test-case "W63-P1-3 (#5189677/#5190008): Off-base fragmented main-army (<0.70 local supply ratio) holds 'stage to muster before engaging Blink Stalkers, then commits once grouped"
+     (define z-ths (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0)
+                         (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0)))
+     (define intent-df
+       (make-default-macro-tactical-intent #:posture 'macro
+                                           #:primary-objective-xy '(140.0 . 140.0)
+                                           #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+     (define owm-df (mk-owm-summary 10500 'Protoss 42.0 1800.0 (hasheq 'nexus 2 'gateway 4) 2))
+     ;; Blink Stalker ball (10 Stalkers = 20 sup) at (110, 110)
+     (define e-stalkers (mk-many 'stalker 10 110.0 110.0 1.8))
+     (define e-nx (list (mk-bldg 'nexus 140.0 140.0 #:hp 1000.0 #:sh 1000.0)))
+
+     ;; (a) Fragmented off-base army: 5 lead Roaches (10 sup) @(98, 98) (~17t from Stalkers) +
+     ;;     14 trailing Roaches (28 sup) @(78, 78) (>25t behind!) -> local front ratio = 10/38 = 0.26 < 0.70!
+     (define reg-df (make-squad-registry))
+     (define lead-5 (mk-many 'roach 5 98.0 98.0 1.2))
+     (define trail-14 (mk-many 'roach 14 78.0 78.0 1.8))
+     (define all-df (append lead-5 trail-14))
+     (for ([u (in-list all-df)])
+       (hash-set! (squad-registry-tag-owner reg-df) (hash-ref u 'id) 'main-army))
+     (define sq-df (hash-ref (squad-registry-squads reg-df) 'main-army))
+     (set-squad-record-state! sq-df 'commit)
+     (set-squad-record-state-entered-frame! sq-df 10400)
+     (define-values (svs-frag _ndf1 _hbf1)
+       (step-squad-registry! reg-df
+                             (build-frame-perception 10500 (append (mk-many 'drone 44 34.0 34.0 2.0) all-df)
+                                                     z-ths e-stalkers e-nx
+                                                     #:supply-used 82 #:supply-cap 110 #:race 'Zerg)
+                             owm-df intent-df))
+     (define msv-frag (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-frag))
+     (check-not-false msv-frag)
+     (check-equal? (squad-view-state msv-frag) 'stage
+                   "W63-P1-3 (#5190008): Fragmented off-base main-army (<0.70 front ratio) holds 'stage to muster instead of drip-feeding into Blink Stalkers")
+
+     ;; (a2) Off-base main-army (6 Stalkers = 12 sup) @(98, 98) with trailing reinforce-staging wave (8 Stalkers = 16 sup) @(74, 74)
+     ;;      (>33t behind, local front ratio = 12/28 = 0.43 < 0.70) facing 10 Blink Stalkers @(110, 110) -> holds 'stage!
+     (define reg-tr (make-squad-registry))
+     (define p-ths (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                         (mk-bldg 'nexus 52.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define main-6s (mk-many 'stalker 6 98.0 98.0 1.2))
+     (define reinf-8s (mk-many 'stalker 8 74.0 74.0 1.5))
+     (for ([u (in-list main-6s)])
+       (hash-set! (squad-registry-tag-owner reg-tr) (hash-ref u 'id) 'main-army))
+     (for ([u (in-list reinf-8s)])
+       (hash-set! (squad-registry-tag-owner reg-tr) (hash-ref u 'id) 'reinforce-staging))
+     (define sq-tr (hash-ref (squad-registry-squads reg-tr) 'main-army))
+     (set-squad-record-state! sq-tr 'commit)
+     (set-squad-record-state-entered-frame! sq-tr 10400)
+     (define-values (svs-tr _ndtr _hbtr)
+       (step-squad-registry! reg-tr
+                             (build-frame-perception 10500 (append (mk-many 'probe 44 34.0 34.0 2.0) main-6s reinf-8s)
+                                                     p-ths e-stalkers e-nx
+                                                     #:supply-used 72 #:supply-cap 110 #:race 'Protoss)
+                             owm-df intent-df))
+     (define msv-tr (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tr))
+     (check-not-false msv-tr)
+     (check-true (not (eq? (squad-view-state msv-tr) 'commit))
+                 "W63-P1-3 (#5189677): Off-base main-army with trailing >14t reinforce-staging wave does NOT drip-feed 'commit into Blink Stalkers")
+
+     ;; (b) Cohesive off-base army: all 19 Roaches (38 sup) grouped within <=5t @(97, 97) -> ratio = 1.0 >= 0.70 -> commits!
+     (define reg-coh (make-squad-registry))
+     (define grouped-19 (mk-many 'roach 19 97.0 97.0 2.0))
+     (for ([u (in-list grouped-19)])
+       (hash-set! (squad-registry-tag-owner reg-coh) (hash-ref u 'id) 'main-army))
+     (define sq-coh (hash-ref (squad-registry-squads reg-coh) 'main-army))
+     (set-squad-record-state! sq-coh 'stage)
+     (set-squad-record-state-entered-frame! sq-coh 10400)
+     (define-values (svs-coh _ndf2 _hbf2)
+       (step-squad-registry! reg-coh
+                             (build-frame-perception 10500 (append (mk-many 'drone 44 34.0 34.0 2.0) grouped-19)
+                                                     z-ths e-stalkers e-nx
+                                                     #:supply-used 82 #:supply-cap 110 #:race 'Zerg)
+                             owm-df intent-df))
+     (define msv-coh (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-coh))
+     (check-not-false msv-coh)
+     (check-equal? (squad-view-state msv-coh) 'commit
+                   "W63-P1-3: Once grouped (>=0.70 local front supply ratio), cohesive main-army commits cleanly")
+
+     ;; (c) Negative guard: Home defense stays completely unblocked!
+     (define reg-hd (make-squad-registry))
+     (define hd-lead (mk-many 'roach 8 54.0 34.0 1.2))
+     (define hd-trail (mk-many 'roach 12 34.0 34.0 1.5))
+     (define hd-all (append hd-lead hd-trail))
+     (for ([u (in-list hd-all)])
+       (hash-set! (squad-registry-tag-owner reg-hd) (hash-ref u 'id) 'main-army))
+     (define e-home-stalkers (mk-many 'stalker 8 58.0 34.0 1.5))
+     (define-values (svs-hd _ndhd hb-hd)
+       (step-squad-registry! reg-hd
+                             (build-frame-perception 10500 (append (mk-many 'drone 44 34.0 34.0 2.0) hd-all)
+                                                     z-ths e-home-stalkers e-nx
+                                                     #:supply-used 84 #:supply-cap 110 #:race 'Zerg)
+                             owm-df intent-df))
+     (check-true hb-hd "W63-P1-3 negative guard: Home breach detected")
+     (define hd-committed?
+       (for/or ([sv (in-list svs-hd)])
+         (and (memq (squad-view-id sv) '(home-defense main-army))
+              (eq? (squad-view-state sv) 'commit))))
+     (check-true hd-committed?
+                 "W63-P1-3 negative guard: Home defense commits immediately without off-base drip-feed hold"))))
+
+(define fails (run-tests w63-squad-registry-suite))
+(if (= fails 0)
+    (displayln "squad-registry-test: ALL PASSED")
+    (exit 1))

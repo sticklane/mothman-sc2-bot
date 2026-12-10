@@ -52,6 +52,7 @@
 (define BO-CHEESE-DEFLECT-HOLD-SEC 45.0)  ; pro-data: >= 45s after cheese hit-min-sec checks deflection deficit
 (define BO-CHEESE-DEFLECT-NET-W    10.0)  ; physics: >= 10 net uncompensated worker deficit marks deflected cheese
 (define BO-VC-PRE-SPAWN-STALL-FR   3024)  ; pro-data: >= 2:15 (3024f) vc pre-spawn proxy-stall / home-invasion bailout
+(define BO-VC-PRE-SPAWN-PROXY-GRACE-FR 3584) ; pro-data: >= 2:40 (3584f = 3024 + 560f) extended stall grace when proxy foundation warping/ready & 0 home breach
 (define BO-VC-PROXY-DISPATCH-MAX-S 90.0)  ; pro-data: <= 90.0s dispatch distinguishes early proxy from late Nydus timing
 (define BO-VC-HOME-INVADE-MIN-CNT  2)     ; physics: >= 2 enemy combat units inside Main/Natural perimeter = real invasion
 (define BO-VC-PZ-ZERO-DMG-BAIL-FR  3360)  ; pro-data: >= 2:30 (3360f) vc Protoss/Zerg zero-damage stabilized-opponent bailout
@@ -1798,14 +1799,72 @@
                           (not enemy-dying-1base?)
                           (>= home-invade-combat-cnt BO-VC-HOME-INVADE-MIN-CNT)
                           (= home-ally-def-cnt 0))] ; physics: 0 home defenders inside 34t while >= 2 enemies breach home
+                    ;; W63-P0-1 (#5187476/#5187477/#5187702): When a vc proxy build already has a
+                    ;; warping proxy Pylon/Barracks/Gateway (or completed proxy Barracks/Gateway, or
+                    ;; completed proxy Pylon with an active proxy worker on-site) at the forward
+                    ;; proxy site AND 0 home breach, extend pre-spawn stall grace by +560f (3024 -> 3584f = 2:40).
+                    [proxy-foundation-active-safe?
+                     (and early-proxy-cheese?
+                          (= home-invade-combat-cnt 0) ; physics: 0 invading enemy combat units at home
+                          (not rht-grad?)
+                          (or (and (hash? anchors-bo)
+                                   (eq? (hash-ref anchors-bo 'proxy-foundation-active? #f) #t))
+                              (and (frame-perception? fp)
+                                   (let* ([raw-pxy (and (hash? anchors-bo) (hash-ref anchors-bo 'proxy #f))]
+                                          [main-xy (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f))]
+                                          [nat-xy (and (hash? anchors-bo) (hash-ref anchors-bo 'natural #f))]
+                                          [mx (if (and (pair? main-xy) (real? (car main-xy))) (exact->inexact (car main-xy)) 32.0)] ; physics: 32.0t default main X
+                                          [my (if (and (pair? main-xy) (real? (cdr main-xy))) (exact->inexact (cdr main-xy)) 32.0)] ; physics: 32.0t default main Y
+                                          [nx (if (and (pair? nat-xy) (real? (car nat-xy))) (exact->inexact (car nat-xy)) 52.0)] ; physics: 52.0t default nat X
+                                          [ny (if (and (pair? nat-xy) (real? (cdr nat-xy))) (exact->inexact (cdr nat-xy)) 32.0)] ; physics: 32.0t default nat Y
+                                          [px (and (pair? raw-pxy) (real? (car raw-pxy)) (exact->inexact (car raw-pxy)))]
+                                          [py (and (pair? raw-pxy) (real? (cdr raw-pxy)) (exact->inexact (cdr raw-pxy)))]
+                                          [ag (frame-perception-ally-all-grid fp)]
+                                          [av (spatial-grid-entries ag)]
+                                          [ac (spatial-grid-count ag)]
+                                          [has-fwd-worker-near?
+                                           (lambda (bx by)
+                                             (for/or ([w (in-list (frame-perception-ally-workers fp))])
+                                               (and (hash? w)
+                                                    (real? (hash-ref w 'x #f))
+                                                    (real? (hash-ref w 'y #f))
+                                                    (<= (+ (sqr (- (exact->inexact (hash-ref w 'x 0.0)) bx))
+                                                           (sqr (- (exact->inexact (hash-ref w 'y 0.0)) by)))
+                                                        1024.0))))]) ; physics: <= 32.0t^2 live worker on-site at proxy foundation
+                                     (for/or ([i (in-range ac)])
+                                       (define ae (vector-ref av i))
+                                       (define asym (fp-entry-sym ae))
+                                       (and (fp-entry-bldg? ae)
+                                            (memq asym '(pylon barracks gateway))
+                                            (let* ([bx (fp-entry-x ae)]
+                                                   [by (fp-entry-y ae)]
+                                                   [at-proxy?
+                                                    (or (and px py
+                                                             (<= (+ (sqr (- bx px)) (sqr (- by py))) 576.0)) ; physics: <= 24.0t^2 of proxy anchor
+                                                        (and (> (+ (sqr (- bx mx)) (sqr (- by my))) 784.0) ; physics: > 28.0t^2 outside Main
+                                                             (> (+ (sqr (- bx nx)) (sqr (- by ny))) 576.0)))] ; physics: > 24.0t^2 outside Natural
+                                                   [uh (fp-entry-unit ae)]
+                                                   [bp (and (hash? uh) (hash-ref uh 'build-progress (hash-ref uh 'build_progress 1.0)))]
+                                                   [warping? (and (real? bp)
+                                                                  (> (exact->inexact bp) 0.0) ; physics: > 0.0 placed foundation
+                                                                  (< (exact->inexact bp) SC2-BUILD-COMPLETE-PROGRESS))])
+                                              (and at-proxy?
+                                                   (or warping?
+                                                       (memq asym '(barracks gateway))
+                                                       (has-fwd-worker-near? bx by))))))))))]
+                    [eff-pre-spawn-stall-fr
+                     (if proxy-foundation-active-safe?
+                         BO-VC-PRE-SPAWN-PROXY-GRACE-FR
+                         BO-VC-PRE-SPAWN-STALL-FR)]
                     [vc-pre-spawn-proxy-stall-bailout?
-                     (and (>= frame BO-VC-PRE-SPAWN-STALL-FR) ; pro-data: >= 2:15 (3024f) pre-spawn proxy-stall / invasion bailout
-                          early-proxy-cheese?
+                     (and early-proxy-cheese?
                           (not enemy-dying-1base?)
                           (not pz-decisive-wipe?)
-                          (or (and proxy-tech-unstarted?
+                          (or (and (>= frame eff-pre-spawn-stall-fr) ; pro-data: >= 2:15 (or 2:40 with warping/active proxy foundation) pre-spawn stall bailout
+                                   proxy-tech-unstarted?
                                    (or (not sig-unit) (not sig-unit-ready?)))
-                              (and (not sig-unit-ready?)
+                              (and (>= frame BO-VC-PRE-SPAWN-STALL-FR) ; pro-data: >= 2:15 immediate home-invasion bailout
+                                   (not sig-unit-ready?)
                                    (>= home-invade-combat-cnt BO-VC-HOME-INVADE-MIN-CNT))))]) ; physics: >= 2 invading combat units before proxy produces
                (or vc-undefended-home-breach-bailout?
                    vc-pre-spawn-proxy-stall-bailout?
@@ -1850,9 +1909,46 @@
   (define bel-eprod-grad
     (max (owm-control-signals-production-facility-count sig)
          (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  (define init-cm (and (bo-playbook? init-pb) (bo-playbook-cheese-meta init-pb)))
+  (define init-early-proxy-cheese?
+    (and (bo-cheese-meta? init-cm)
+         (not (memq (bo-cheese-meta-proxy-kind init-cm) '(none nydus-main)))
+         (<= (exact->inexact (bo-cheese-meta-proxy-dispatch-sec init-cm)) BO-VC-PROXY-DISPATCH-MAX-S)
+         (pair? (bo-cheese-meta-proxy-buildings init-cm))))
+  (define init-home-invade-cnt (fp-inner-home-enemy-combat-count fp anchors-bo))
+  (define init-crossed-combat-low?
+    (or (not (frame-perception? fp))
+        (< (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL)))
+  ;; W63-P0-1 (#5190010): Before 2:00 (2688f), a healthy active early proxy cheese with 0 home
+  ;; threat/breach and 0 crossed enemy combat units must NOT self-abort on passive empty-main
+  ;; (`frame >= 1747`) or 1-base double-gas scout readings before its own proxy finishes.
+  (define active-proxy-suppress-early-passive-proxy?
+    (and init-early-proxy-cheese?
+         (< frame 2688) ; pro-data: < 2:00 (2688f) opening proxy establishment window
+         (not rht-grad?)
+         (= init-home-invade-cnt 0) ; physics: 0 invading enemy combat units at home
+         (not (bo-scout-signals-enemy-worker-rush? scouts))
+         (not (bo-scout-signals-enemy-cannon-rush? scouts))
+         init-crossed-combat-low?
+         (not (and (frame-perception? fp)
+                   (frame-perception-threat-summary fp)
+                   (threat-summary-proxy? (frame-perception-threat-summary fp))))))
+  ;; W63-P0-1 (#5190012): Before 1:40 (2240f), an active cheese playbook with 0 enemy Zerglings
+  ;; seen and 0 home threat must NOT abort on passive early-pool latch alone (e.g. Pool + 2x Extractor
+  ;; fast-tech Zerg after Random reveal).
+  (define active-cheese-suppress-zero-ling-early-pool?
+    (and (bo-cheese-meta? init-cm)
+         (eq? enemy-race 'Zerg)
+         (< frame 2240) ; pro-data: < 1:40 (2240f) pre-Zergling-confirmation early opening window
+         (= e-ling-grad 0) ; physics: 0 confirmed/visible enemy Zerglings
+         (not rht-grad?)
+         (= init-home-invade-cnt 0) ; physics: 0 invading enemy combat units at home
+         (not (bo-scout-signals-enemy-worker-rush? scouts))
+         (not (bo-scout-signals-enemy-cannon-rush? scouts))
+         init-crossed-combat-low?))
   (define active-cheese-suppress-passive-1b-allin?
     (and (bo-playbook? init-pb)
-         (bo-cheese-meta? (bo-playbook-cheese-meta init-pb))
+         (bo-cheese-meta? init-cm)
          (not rht-grad?)
          (not (bo-scout-signals-enemy-worker-rush? scouts))
          (not (bo-scout-signals-enemy-cannon-rush? scouts))
@@ -1860,8 +1956,7 @@
          (not (bo-scout-signals-enemy-early-pool? scouts))
          (< bel-eprod-grad 3) ; pro-data: < 3 enemy production facilities (rules out 3-Rax / 3-Gate all-in)
          (not (zerg-roach-ling-flood-detected? st owm sum sig fp enemy-race frame #:anchors anchors-bo))
-         (or (not (frame-perception? fp))
-             (< (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL))))
+         init-crossed-combat-low?))
   (define scouts-for-front
     (register-bo-scout-air-or-cloak-tech!
      (cond
@@ -1872,8 +1967,23 @@
                      [enemy-proxy-or-missing-prod? #f]
                      [enemy-1base-allin? #f]
                      [enemy-1base-double-gas? #f])]
-       [active-cheese-suppress-passive-1b-allin?
-        (struct-copy bo-scout-signals scouts [enemy-1base-allin? #f])]
+       [(or active-proxy-suppress-early-passive-proxy?
+            active-cheese-suppress-zero-ling-early-pool?
+            active-cheese-suppress-passive-1b-allin?)
+        (struct-copy bo-scout-signals scouts
+                     [enemy-early-pool?
+                      (and (not active-cheese-suppress-zero-ling-early-pool?)
+                           (bo-scout-signals-enemy-early-pool? scouts))]
+                     [enemy-proxy-or-missing-prod?
+                      (and (not active-proxy-suppress-early-passive-proxy?)
+                           (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))]
+                     [enemy-1base-allin?
+                      (and (not active-proxy-suppress-early-passive-proxy?)
+                           (not active-cheese-suppress-passive-1b-allin?)
+                           (bo-scout-signals-enemy-1base-allin? scouts))]
+                     [enemy-1base-double-gas?
+                      (and (not active-proxy-suppress-early-passive-proxy?)
+                           (bo-scout-signals-enemy-1base-double-gas? scouts))])]
        [(and (eq? (macro-engine-state-bo-branched-reason st) 'cheese-deflected-followup)
              (not rht-grad?)
              (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))

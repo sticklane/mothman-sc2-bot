@@ -6546,6 +6546,264 @@
   (check-true (>= (compute-mobile-detector-role-cap inp-w62-4a-obs 0.95 ed-w62-4a-dts) 3.0)
               "w62-p1-4a3: 3-base Protoss vs >= 2 Dark Templars maintains Observer role-cap >= 3.0"))
 
+;; =============================================================================
+;; Wave 63 Lane 2 Regressions (W63-P0-2):
+;;   1) Lift Protoss 5-WarpGate ceiling on 3-4b defend-rush & protoss-tech-heavy?
+;;   2) PvP HighTemplar continuous suppression vs mass Blink Stalkers (>= 40%)
+;;   3) Faster PvT anti-Tank FleetBeacon & Tempest transition before 9:00
+;;   4) Widened early < 5:45 TvP 3-Gate Chargelot detector & greedy 3rd CC deferral
+;; =============================================================================
+(let ()
+  ;; (W63-P0-2.1) Lift Protoss 5-WarpGate ceiling (#5189242, #5189677, #5187702)
+  ;; 1a: 4-base 73-Probe Protoss in defend-rush with 5..8 Gateways and 1,100M banked scales past 5 to >= 8 Gates
+  (define fp-w63-4b-dr
+    (build-frame-perception
+     12200
+     (list (mk-fp-unit 1 'probe 32.0 32.0) (mk-fp-unit 2 'stalker 50.0 32.0)
+           (mk-fp-unit 3 'immortal 51.0 32.0) (mk-fp-unit 4 'zealot 51.0 33.0))
+     (list (mk-fp-unit 10 'nexus 32.0 32.0) (mk-fp-unit 11 'nexus 52.0 32.0)
+           (mk-fp-unit 12 'nexus 72.0 32.0) (mk-fp-unit 13 'nexus 92.0 32.0))
+     (list (mk-fp-unit 901 'roach 76.0 34.0) (mk-fp-unit 902 'roach 77.0 34.0)
+           (mk-fp-unit 903 'roach 78.0 34.0) (mk-fp-unit 904 'roach 79.0 34.0)
+           (mk-fp-unit 905 'hydralisk 80.0 34.0) (mk-fp-unit 906 'hydralisk 81.0 34.0)
+           (mk-fp-unit 907 'hydralisk 82.0 34.0) (mk-fp-unit 908 'hydralisk 83.0 34.0)
+           (mk-fp-unit 909 'zergling 76.0 35.0) (mk-fp-unit 910 'zergling 77.0 35.0))
+     '()))
+  (define owm-w63-4b-dr
+    (mk-owm-summary #:frame 12200 #:enemy-race 'Zerg #:confirmed-bases 4
+                    #:believed-army-sup 68 #:believed-army-val 4700 #:imminent-sup 38
+                    #:known-units (hasheq 'roach 12 'hydralisk 14 'zergling 20)))
+  (define (mk-w63-4b-dr-inp gw-cnt #:open-gw [open-gw 0])
+    (mk-step-input #:frame 12200 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 1100 #:gas 180 #:supply-used 115 #:supply-cap 148
+                   #:mineral-harvesters 55 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 16 'gateway gw-cnt
+                                         'cybernetics-core 1 'robotics-facility 1 'stargate 1
+                                         'twilight-council 1 'forge 2 'assimilator 6)
+                   #:open-slots (hasheq 'nexus 4 'gateway open-gw 'warp-gate open-gw
+                                        'robotics-facility 0 'stargate 0 'worker 73)
+                   #:units (hasheq 'probe 73 'stalker 8 'zealot 6 'immortal 2 'oracle 1)
+                   #:researched-upgrades '(warp-gate-research charge blink
+                                           protoss-ground-weapons-1 protoss-ground-armor-1)
+                   #:perception fp-w63-4b-dr
+                   #:owm owm-w63-4b-dr))
+  (define st-w63-gw5 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-gw5 #t)
+  (define out-w63-gw5 (step-macro-engine! st-w63-gw5 (mk-w63-4b-dr-inp 5 #:open-gw 5)))
+  (define st-w63-gw7 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-gw7 #t)
+  (define out-w63-gw7 (step-macro-engine! st-w63-gw7 (mk-w63-4b-dr-inp 7 #:open-gw 0)))
+  (define st-w63-gw8 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-gw8 #t)
+  (define out-w63-gw8 (step-macro-engine! st-w63-gw8 (mk-w63-4b-dr-inp 8 #:open-gw 0)))
+  (check-true (and (eq? (macro-step-output-posture out-w63-gw5) 'defend-rush)
+                   (orders-have-sym? (macro-step-output-orders out-w63-gw5) 'gateway)
+                   (orders-have-sym? (macro-step-output-orders out-w63-gw7) 'gateway)
+                   (orders-have-sym? (macro-step-output-orders out-w63-gw8) 'gateway))
+              "w63-p0-2-gw1: 4-base 73-Probe Protoss in defend-rush with 1,100M scales past 5..8 Gateways toward 9")
+
+  ;; 1b: 4-base 68-Probe protoss-tech-heavy? (sg-share < 0.40) with 7 Gates & 1,050M at supply 132 scales 8th+ Gateway
+  (define st-w63-th7 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-th7 #t)
+  (define inp-w63-th7
+    (mk-step-input #:frame 14500 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 1050 #:gas 140 #:supply-used 132 #:supply-cap 170
+                   #:mineral-harvesters 50 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 16 'gateway 7
+                                         'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1
+                                         'stargate 1 'fleet-beacon 1 'twilight-council 1 'forge 2 'assimilator 6)
+                   #:total-bldgs (hasheq 'nexus 5 'pylon 16 'gateway 7
+                                         'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1
+                                         'stargate 1 'fleet-beacon 1 'twilight-council 1 'forge 2 'assimilator 6)
+                   #:open-slots (hasheq 'nexus 4 'warp-gate 0 'robotics-facility 0 'stargate 0 'worker 68)
+                   #:units (hasheq 'probe 68 'stalker 12 'zealot 10 'immortal 3 'colossus 2 'tempest 1)
+                   #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance
+                                           protoss-ground-weapons-1 protoss-ground-armor-1
+                                           protoss-ground-weapons-2 protoss-ground-armor-2)
+                   #:owm (mk-owm-summary #:frame 14500 #:enemy-race 'Terran #:confirmed-bases 4
+                                         #:believed-army-sup 68 #:believed-army-val 5200
+                                         #:known-units (hasheq 'siege-tank-sieged 8 'marine 24 'marauder 8 'medivac 2))))
+  (define out-w63-th7 (step-macro-engine! st-w63-th7 inp-w63-th7))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w63-th7) 'gateway)
+              "w63-p0-2-gw2: 4-base protoss-tech-heavy? (sg-share < 0.40) with 1,050M & open supply scales 8th+ Gateway")
+
+  ;; (W63-P0-2.2) PvP HighTemplar continuous suppression vs mass Blink Stalkers (#5189677)
+  (define ed-w63-pvp-mass-stk (hasheq 'stalker 48.0 'immortal 6.0 'zealot 4.0))
+  (define (mk-w63-pvp-ht-inp ht-cnt)
+    (mk-step-input #:frame 14000 #:race 'Protoss #:enemy-race 'Protoss
+                   #:minerals 450 #:gas 350 #:supply-used 120 #:supply-cap 160
+                   #:mineral-harvesters 48 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 14 'gateway 8 'warp-gate 8
+                                         'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1
+                                         'twilight-council 1 'templar-archive 1 'forge 2 'assimilator 6)
+                   #:open-slots (hasheq 'warp-gate 4 'robotics-facility 1 'worker 66)
+                   #:units (hasheq 'probe 66 'stalker 10 'zealot 8 'immortal 4 'archon 2 'colossus 1 'high-templar ht-cnt)
+                   #:researched-upgrades '(warp-gate-research blink charge psi-storm extended-thermal-lance)
+                   #:owm (mk-owm-summary #:frame 14000 #:enemy-race 'Protoss #:confirmed-bases 4
+                                         #:believed-army-sup 128 #:believed-army-val 10400
+                                         #:known-units (hasheq 'stalker 48 'immortal 6 'zealot 4))))
+  (define sc-w63-ht0 (score-candidate-combat-units (mk-w63-pvp-ht-inp 0) ed-w63-pvp-mass-stk))
+  (define sc-w63-ht2 (score-candidate-combat-units (mk-w63-pvp-ht-inp 2) ed-w63-pvp-mass-stk))
+  (define sc-w63-ht4 (score-candidate-combat-units (mk-w63-pvp-ht-inp 4) ed-w63-pvp-mass-stk))
+  (define ht0-sc (hash-ref sc-w63-ht0 'high-templar 0.0))
+  (define ht2-sc (hash-ref sc-w63-ht2 'high-templar 0.0))
+  (define ht4-sc (hash-ref sc-w63-ht4 'high-templar 0.0))
+  (check-true (and (> ht0-sc 0.0)
+                   (<= ht2-sc (* 0.50 ht0-sc))
+                   (<= ht4-sc ht2-sc)
+                   (> (hash-ref sc-w63-ht2 'stalker 0.0) ht2-sc)
+                   (> (hash-ref sc-w63-ht2 'immortal 0.0) ht2-sc)
+                   (> (hash-ref sc-w63-ht2 'archon 0.0) ht2-sc))
+              (format "w63-p0-2-ht1: PvP vs 48 Blink Stalkers suppresses HT smoothly past baseline (ht0=~a ht2=~a ht4=~a)"
+                      ht0-sc ht2-sc ht4-sc))
+  ;; Negative control: PvP vs low-Stalker Zealot/Immortal/Archon does NOT apply Stalker HT suppression
+  (define ed-w63-pvp-z-imm (hasheq 'zealot 24.0 'immortal 6.0 'archon 4.0 'stalker 4.0))
+  (define sc-w63-ht0-neg (score-candidate-combat-units (mk-w63-pvp-ht-inp 0) ed-w63-pvp-z-imm))
+  (define sc-w63-ht2-neg (score-candidate-combat-units (mk-w63-pvp-ht-inp 2) ed-w63-pvp-z-imm))
+  (check-true (> (hash-ref sc-w63-ht2-neg 'high-templar 0.0) (* 0.70 (hash-ref sc-w63-ht0-neg 'high-templar 0.001)))
+              "w63-p0-2-ht2: Negative control - PvP vs low-Stalker (< 40%) army preserves HT weight at 2 HTs")
+
+  ;; (W63-P0-2.3) Faster PvT Anti-Tank FleetBeacon & Tempest Transition before 9:00 (#5187702)
+  ;; 3a: PvT at 7:08 (9600f) on 3 bases with 1 ready Stargate & 5 Gateways (< 6, testing bloat-pruner exemption)
+  ;; facing 6 Siege Tanks promotes FleetBeacon at T1-core and boosts Tempest share
+  (define inp-w63-pvt-fb-3b
+    (mk-step-input #:frame 9600 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 420 #:gas 280 #:supply-used 98 #:supply-cap 134
+                   #:mineral-harvesters 38 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'gateway 5 'cybernetics-core 1
+                                         'robotics-facility 1 'stargate 1 'twilight-council 1 'forge 1 'assimilator 5)
+                   #:open-slots (hasheq 'warp-gate 3 'robotics-facility 1 'stargate 1 'worker 50)
+                   #:units (hasheq 'probe 50 'stalker 10 'zealot 8 'immortal 2 'observer 1)
+                   #:researched-upgrades '(warp-gate-research blink charge protoss-ground-weapons-1)
+                   #:owm (mk-owm-summary #:frame 9600 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 58 #:believed-army-val 4600
+                                         #:known-units (hasheq 'siege-tank-sieged 6 'marine 18 'marauder 4 'medivac 2)
+                                         #:known-bldgs (hasheq 'orbital-command 3 'barracks 4 'factory 2 'starport 1))))
+  (define st-w63-fb3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-fb3 #t)
+  (define out-w63-fb3 (step-macro-engine! st-w63-fb3 inp-w63-pvt-fb-3b))
+  (check-true (and (> (hash-ref (macro-step-output-comp-mix out-w63-fb3) 'tempest 0.0) 0.12)
+                   (or (orders-have-sym? (macro-step-output-orders out-w63-fb3) 'fleet-beacon)
+                       (reservations-have-sym? (macro-step-output-reservations out-w63-fb3) 'fleet-beacon)))
+              "w63-p0-2-fb1: PvT at 7:08 (9600f) on 3b with ready Stargate vs 6 Siege Tanks pins Tempest and starts FleetBeacon (unpruned)")
+  ;; 3b: PvT at 7:08 (9600f) on 2 bases (38w) with existing Stargate vs 6 Siege Tanks starts FleetBeacon
+  (define inp-w63-pvt-fb-2b
+    (mk-step-input #:frame 9600 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 420 #:gas 280 #:supply-used 74 #:supply-cap 102
+                   #:mineral-harvesters 28 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 10 'gateway 4 'cybernetics-core 1
+                                         'robotics-facility 1 'stargate 1 'twilight-council 1 'forge 1 'assimilator 4)
+                   #:open-slots (hasheq 'warp-gate 2 'robotics-facility 1 'stargate 1 'worker 38)
+                   #:units (hasheq 'probe 38 'stalker 8 'zealot 6 'immortal 2)
+                   #:researched-upgrades '(warp-gate-research blink)
+                   #:owm (mk-owm-summary #:frame 9600 #:enemy-race 'Terran #:confirmed-bases 2
+                                         #:believed-army-sup 46 #:believed-army-val 3600
+                                         #:known-units (hasheq 'siege-tank-sieged 6 'marine 14 'medivac 1)
+                                         #:known-bldgs (hasheq 'orbital-command 2 'barracks 3 'factory 2 'starport 1))))
+  (define st-w63-fb2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-fb2 #t)
+  (define out-w63-fb2 (step-macro-engine! st-w63-fb2 inp-w63-pvt-fb-2b))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w63-fb2) 'fleet-beacon)
+                  (reservations-have-sym? (macro-step-output-reservations out-w63-fb2) 'fleet-beacon))
+              "w63-p0-2-fb2: PvT at 7:08 (9600f) on 2b with existing Stargate vs 6 Siege Tanks starts FleetBeacon")
+  ;; 3c: PvT at 7:30 (10080f) on 3 bases (0 Stargates) vs 7 Siege Tanks opens Stargate early (before 8:30)
+  (define inp-w63-pvt-sg-3b
+    (mk-step-input #:frame 10080 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 480 #:gas 300 #:supply-used 106 #:supply-cap 142
+                   #:mineral-harvesters 40 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 12 'gateway 6 'cybernetics-core 1
+                                         'robotics-facility 1 'twilight-council 1 'forge 1 'assimilator 5)
+                   #:open-slots (hasheq 'warp-gate 4 'robotics-facility 1 'worker 52)
+                   #:units (hasheq 'probe 52 'stalker 12 'zealot 8 'immortal 3 'observer 1)
+                   #:researched-upgrades '(warp-gate-research blink charge protoss-ground-weapons-1)
+                   #:owm (mk-owm-summary #:frame 10080 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 64 #:believed-army-val 5100
+                                         #:known-units (hasheq 'siege-tank-sieged 7 'marine 20 'medivac 2)
+                                         #:known-bldgs (hasheq 'orbital-command 3 'barracks 4 'factory 2 'starport 1))))
+  (define st-w63-sg3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-sg3 #t)
+  (define out-w63-sg3 (step-macro-engine! st-w63-sg3 inp-w63-pvt-sg-3b))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w63-sg3) 'stargate)
+                  (reservations-have-sym? (macro-step-output-reservations out-w63-sg3) 'stargate))
+              "w63-p0-2-fb3: PvT at 7:30 (10080f) on 3b (0 Stargates) vs 7 Siege Tanks proactively opens Stargate before 8:30")
+
+  ;; (W63-P0-2.4) Widened Early < 5:45 TvP 3-Gate Chargelot Detector & 3rd CC Deferral (#5190006)
+  ;; 4a: Fast 3rd Nexus (conf-b=3) + 3 Gateways + Twilight (0 Robo/SG) at 4:45 (6384f) triggers & defers greedy 3rd CC
+  (define inp-w63-tvp-3b-twi
+    (mk-step-input #:frame 6384 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 460 #:gas 140 #:supply-used 52 #:supply-cap 78
+                   #:mineral-harvesters 28 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 7 'barracks 2 'barracks-techlab 1
+                                         'barracks-reactor 1 'factory 1 'factory-techlab 1 'starport 1 'refinery 2)
+                   #:open-slots (hasheq 'townhall-any 0 'barracks-techlab 1 'barracks-reactor 2
+                                        'factory-techlab 1 'starport 1 'worker 34)
+                   #:units (hasheq 'scv 34 'marine 6 'marauder 2)
+                   #:owm (mk-owm-summary #:frame 6384 #:enemy-race 'Protoss #:confirmed-bases 3
+                                         #:believed-army-sup 14 #:believed-army-val 900
+                                         #:known-units (hasheq 'zealot 2 'stalker 2)
+                                         #:known-bldgs (hasheq 'nexus 3 'gateway 3 'twilight-council 1))))
+  (check-true (detect-early-tvp-3gate-chargelot-rush? inp-w63-tvp-3b-twi (hasheq 'zealot 2.0 'stalker 2.0))
+              "w63-p0-2-tvp1: Fast-3rd (conf-b=3) 3-Gate + Twilight (0 Robo/SG) at 4:45 triggers early TvP Chargelot detector")
+  (define st-w63-tvp (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-tvp #t)
+  (define out-w63-tvp (step-macro-engine! st-w63-tvp inp-w63-tvp-3b-twi))
+  (define ords-w63-tvp (macro-step-output-orders out-w63-tvp))
+  (define resv-w63-tvp (macro-step-output-reservations out-w63-tvp))
+  (check-false (or (orders-have-sym? ords-w63-tvp 'command-center)
+                   (reservations-have-sym? resv-w63-tvp 'command-center))
+               "w63-p0-2-tvp2: Fast-3rd 3-Gate + Twilight at 4:45 defers greedy 3rd CC until defensive Rax/Fac/Bunker floor met")
+  (check-true (or (orders-have-sym? ords-w63-tvp 'barracks)
+                  (reservations-have-sym? resv-w63-tvp 'barracks))
+              "w63-p0-2-tvp3: Freed 3rd CC minerals immediately build 3rd Barracks ahead of 3rd CC")
+  ;; Once 3rd Barracks is down (or minerals >= 560), freed 3rd CC minerals also place front Bunker
+  (define st-w63-tvp-bnk (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w63-tvp-bnk #t)
+  (define out-w63-tvp-bnk
+    (step-macro-engine! st-w63-tvp-bnk
+                        (struct-copy macro-step-input inp-w63-tvp-3b-twi [minerals 580])))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-w63-tvp-bnk) 'command-center))
+                   (orders-have-sym? (macro-step-output-orders out-w63-tvp-bnk) 'barracks)
+                   (orders-have-sym? (macro-step-output-orders out-w63-tvp-bnk) 'bunker))
+              "w63-p0-2-tvp3b: With 580M, deferred 3rd CC funds both 3rd Barracks and front Bunker together")
+
+  ;; 4b: 5 Zealots at 5:15 (7056f < 7728f) on conf-b=3 triggers detector
+  (define inp-w63-tvp-5z
+    (struct-copy macro-step-input inp-w63-tvp-3b-twi
+                 [frame 7056]
+                 [owm (mk-owm-summary #:frame 7056 #:enemy-race 'Protoss #:confirmed-bases 3
+                                      #:believed-army-sup 18 #:believed-army-val 1000
+                                      #:known-units (hasheq 'zealot 5)
+                                      #:known-bldgs (hasheq 'nexus 3 'gateway 3))]))
+  (check-true (detect-early-tvp-3gate-chargelot-rush? inp-w63-tvp-5z (hasheq 'zealot 5.0))
+              "w63-p0-2-tvp4: Fast-3rd (conf-b=3) 3-Gate + 5 Zealots at 5:15 (< 5:45) triggers early TvP Chargelot detector")
+
+  ;; 4c: Negative controls - 1-Gate expand, 3-Gate + Robo, 3-Gate + Stargate, and >= 5:45 do NOT false-positive
+  (define inp-w63-tvp-1ge
+    (struct-copy macro-step-input inp-w63-tvp-3b-twi
+                 [owm (mk-owm-summary #:frame 6384 #:enemy-race 'Protoss #:confirmed-bases 2
+                                      #:known-units (hasheq 'stalker 2)
+                                      #:known-bldgs (hasheq 'nexus 2 'gateway 1 'twilight-council 1))]))
+  (define inp-w63-tvp-robo
+    (struct-copy macro-step-input inp-w63-tvp-3b-twi
+                 [owm (mk-owm-summary #:frame 6384 #:enemy-race 'Protoss #:confirmed-bases 3
+                                      #:known-units (hasheq 'stalker 4 'zealot 2)
+                                      #:known-bldgs (hasheq 'nexus 3 'gateway 3 'twilight-council 1 'robotics-facility 1))]))
+  (define inp-w63-tvp-sg
+    (struct-copy macro-step-input inp-w63-tvp-3b-twi
+                 [owm (mk-owm-summary #:frame 6384 #:enemy-race 'Protoss #:confirmed-bases 3
+                                      #:known-units (hasheq 'stalker 3 'zealot 2)
+                                      #:known-bldgs (hasheq 'nexus 3 'gateway 3 'twilight-council 1 'stargate 1))]))
+  (define inp-w63-tvp-late
+    (struct-copy macro-step-input inp-w63-tvp-3b-twi [frame 7800]))
+  (check-false (detect-early-tvp-3gate-chargelot-rush? inp-w63-tvp-1ge (hasheq 'stalker 2.0))
+               "w63-p0-2-tvp5: Negative control - 1-Gate expand with Twilight does not false-positive")
+  (check-false (detect-early-tvp-3gate-chargelot-rush? inp-w63-tvp-robo (hasheq 'stalker 4.0 'zealot 2.0))
+               "w63-p0-2-tvp6: Negative control - 3-Gate + Twilight + Robo macro opener does not false-positive")
+  (check-false (detect-early-tvp-3gate-chargelot-rush? inp-w63-tvp-sg (hasheq 'stalker 3.0 'zealot 2.0))
+               "w63-p0-2-tvp7: Negative control - 3-Gate + Twilight + Stargate macro opener does not false-positive")
+  (check-false (detect-early-tvp-3gate-chargelot-rush? inp-w63-tvp-late (hasheq 'zealot 2.0))
+               "w63-p0-2-tvp8: Negative control - frame >= 7728 (>= 5:45) closes early Chargelot window"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

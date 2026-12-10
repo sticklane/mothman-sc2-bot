@@ -1,0 +1,528 @@
+#lang racket/base
+
+;; =============================================================================
+;; Wave 63 Lane W63-P0-1 Focused Unit Tests (`tests/bo-executor-test.rkt`)
+;;
+;; Covers all 4 W63-P0-1 fixes:
+;;   1. Zerg Pre-Pool Surround Leash (`#5190005`): 19.0t engage / 22.0t retain,
+;;      zero `worker-gather` (3666) ping-pong on chasing Drones at 15.5..21.0t,
+;;      <= 10.0 HP disengage, > 22.0t exit, and >= 2 miners < 200M Pool guarantee.
+;;   2. `pvt-proxy-stargate-voidray` 2:15 Self-Abort Fix (`#5187476/#5187477/#5187702`):
+;;      proxy Pylon scheduled ahead of Assimilator #2, +560f (3024 -> 3584f) grace
+;;      for warping/active proxy Pylon/Barracks/Gateway with 0 home breach, and
+;;      converse bailout past 3584f or on >= 2 invading home enemies.
+;;   3. Early `vc` Premature Fallback Guard (`#5190010` 1.30m & `#5190012` 1.23m):
+;;      Random reveal across all 9 matchups (`PvZ`/`PvT`/`PvP`/`TvZ`/`TvT`/`TvP`/
+;;      `ZvT`/`ZvP`/`ZvZ`), zero-Ling passive early-pool suppression < 1:40, and
+;;      empty-main passive proxy suppression < 2:00 on healthy proxy openings.
+;;   4. `[SCBOT_STATE]` Stderr Telemetry `cg2=<n> cg9=<n>` dispatch counters.
+;; =============================================================================
+
+(require rackunit
+         rackunit/text-ui
+         racket/list
+         racket/set
+         racket/string
+         "../builds/schema.rkt"
+         "../builds/registry.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/opponent-world-model.rkt"
+         "../lib/macro/engine.rkt"
+         "../lib/macro/bo-executor.rkt"
+         "../lib/tactics/squad-registry.rkt"
+         "../lib/tactics/tactics-engine.rkt"
+         "../lib/fairplay/human-attention-controller.rkt"
+         "../lib/bot-runtime.rkt")
+
+(define (mk-fp-unit id sym x y #:hp [hp 45.0] #:max-hp [max-hp 45.0]
+                    #:shield [sh 0.0] #:max-shield [max-sh 0.0]
+                    #:bp [bp 1.0] #:z [z 12.0])
+  (hasheq 'id id 'type sym 'x x 'y y 'z z
+          'hp hp 'max-hp max-hp 'shield sh 'max-shield max-sh
+          'build-progress bp))
+
+(define (orders-have-sym? ords sym)
+  (and (ormap (lambda (o) (eq? (macro-order-sym o) sym)) ords) #t))
+
+(define (mk-bo-step-input #:frame [frame 1800]
+                          #:race [race 'Protoss]
+                          #:enemy-race [enemy-race 'Terran]
+                          #:minerals [mins 200]
+                          #:gas [gas 150]
+                          #:supply-used [s-used 20]
+                          #:supply-cap [s-cap 23]
+                          #:pending-supply [p-sup 0]
+                          #:larva [larva 0]
+                          #:mineral-harvesters [mh 16]
+                          #:gas-harvesters [gh 3]
+                          #:ready-bldgs [rdy (hasheq)]
+                          #:total-bldgs [tot (hasheq)]
+                          #:units [units (hasheq)]
+                          #:open-slots [oslots (hasheq)]
+                          #:perception [fp #f]
+                          #:owm [owm #f]
+                          #:override-playbook [ovr #f]
+                          #:anchors-xy [anchors (hasheq)])
+  (macro-step-input
+   frame race enemy-race mins gas s-used s-cap p-sup larva mh gh
+   rdy tot units #f '() '() oslots (hasheq) (hasheq) (hasheq)
+   fp owm ovr anchors))
+
+(define w63-p0-1-tests
+  (test-suite
+   "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
+
+;; =============================================================================
+;; 1. Zerg Pre-Pool Surround Leash Fix (`#5190005`)
+;; =============================================================================
+(test-case "W63-P0-1 (#5190005): Latched Zerg pre-Pool surround retains Drones chasing kite-microed Probes at 15.5..21.0t with 0 worker-gather"
+  (define mps
+    (for/list ([i (in-range 6)])
+      (hash 'id (+ 63101 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+  (define (mk-z-obs f drones enemies #:mins [mins 195] #:has-pool? [has-pool? #f])
+    (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+          'minerals mins 'gas 0 'supply-used (length drones) 'supply-cap 22
+          'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+          'mineral-patches mps
+          'ally-buildings (append
+                           (list (hash 'id 63100 'type 'hatchery 'x 32.0 'y 32.0 'z 12.0 'hp 1450.0 'max-hp 1500.0 'build-progress 1.0))
+                           (if has-pool?
+                               (list (hash 'id 63099 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 450.0 'max-hp 900.0 'build-progress 0.40))
+                               '()))
+          'ally-units drones
+          'enemy-units enemies))
+
+  (define rt (make-live-bot-runtime #:race 'Zerg))
+  ;; Phase A: Initial clash near Hatchery (4..6t) with 15 Drones vs 12 Probes, Pool=NONE, 195M (< 200M)
+  (define drones-close
+    (for/list ([i (in-range 15)])
+      (hash 'id (+ 63200 i) 'type 'drone 'x (+ 34.0 (* 0.20 i)) 'y 32.5 'z 12.0
+            'hp (if (< i 11) 40.0 15.0) 'max-hp 40.0 'order-ability-id 23)))
+  (define probes-close
+    (for/list ([i (in-range 12)])
+      (hash 'id (+ 63300 i) 'type 'probe 'x (+ 36.0 (* 0.20 i)) 'y 33.0 'z 12.0
+            'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
+  (for ([f (in-range 960 980 4)])
+    (void (step-live-bot-runtime! rt (mk-z-obs f drones-close probes-close #:mins 195 #:has-pool? #f))))
+  (check-true (eq? (hash-ref (rt-l2-scratch rt) 'v2-prepool-surround-latched? #f) #t)
+              "W63-P0-1: 15 Drones vs 12 Probes must latch pure-WR surround")
+  (define leased-phase-a (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+  (check-true (and (>= (length leased-phase-a) 12) (<= (length leased-phase-a) 13))
+              (format "W63-P0-1: Must keep >=2 miners when Pool=NONE & mins=195 (<200M), got leased=~a"
+                      (length leased-phase-a)))
+
+  ;; Phase B: Pool started (has-pool?=#t), Probes kite out to 16.5..20.5t and chasing Drones follow at 15.5..19.5t!
+  (define leased-a-set (list->seteqv leased-phase-a))
+  (define drones-chasing
+    (for/list ([i (in-range 15)])
+      (define wid (+ 63200 i))
+      (define chasing? (set-member? leased-a-set wid))
+      (hash 'id wid 'type 'drone
+            'x (if chasing? (+ 47.8 (* 0.30 (modulo i 13))) 28.0) ; 15.8..19.4t from Hatchery (32,32)
+            'y 32.0 'z 12.0
+            'hp (if (< i 11) 40.0 15.0) 'max-hp 40.0
+            'order-ability-id (if chasing? 23 3666))))
+  (define probes-kiting
+    (for/list ([i (in-range 12)])
+      (hash 'id (+ 63300 i) 'type 'probe
+            'x (+ 48.5 (* 0.35 i)) ; 16.5..20.35t from Hatchery (32,32)
+            'y 32.0 'z 12.0
+            'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
+  (define chasing-gather-cmds 0)
+  (define chasing-atk-cmds 0)
+  (for ([f (in-range 980 1044 4)])
+    (define res (step-live-bot-runtime! rt (mk-z-obs f drones-chasing probes-kiting #:mins 60 #:has-pool? #t)))
+    (define fp-r (hash-ref res 'fairplay-step-result))
+    (check-true (eq? (hash-ref (rt-l2-scratch rt) 'v2-prepool-surround-latched? #f) #t)
+                (format "W63-P0-1: Surround must stay latched while Probes kite at 16.5..20.35t (f=~a)" f))
+    (define leased-now (list->seteqv (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '())))
+    (for ([wid (in-set leased-a-set)])
+      (check-true (set-member? leased-now wid)
+                  (format "W63-P0-1: Chasing surround Drone ~a at 15.8..19.4t must NOT be dropped from leased defenders (f=~a)" wid f)))
+    (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+      (define ab (fairplay-unit-cmd-ability-id cmd))
+      (define hits-chaser? (ormap (lambda (t) (set-member? leased-a-set t)) (fairplay-unit-cmd-unit-tags cmd)))
+      (when (and hits-chaser? (= ab 3666)) (set! chasing-gather-cmds (add1 chasing-gather-cmds)))
+      (when (and hits-chaser? (= ab 23)) (set! chasing-atk-cmds (add1 chasing-atk-cmds)))))
+  (check-equal? chasing-gather-cmds 0
+                "W63-P0-1: Chasing surround Drones at 15.8..19.4t must NEVER receive worker-gather (3666) recall")
+  (check-true (>= chasing-atk-cmds 1)
+              "W63-P0-1: Chasing surround Drones must continue issuing ATTACK (23) on kiting Probes")
+
+  ;; Phase C: Critically injured Drone (hp = 8.0 <= 10.0) IS released cleanly
+  (define injured-wid (car leased-phase-a))
+  (define drones-one-crit
+    (for/list ([d (in-list drones-chasing)])
+      (if (= (hash-ref d 'id) injured-wid)
+          (hash-set d 'hp 8.0)
+          d)))
+  (void (step-live-bot-runtime! rt (mk-z-obs 1048 drones-one-crit probes-kiting #:mins 60 #:has-pool? #t)))
+  (check-false (and (memv injured-wid (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '())) #t)
+               "W63-P0-1: Drone dropping to <=10.0 HP must release from surround defenders")
+
+  ;; Phase D: Probes retreat past > 22.0t (25.0t) -> surround latch clears cleanly
+  (define probes-gone
+    (for/list ([i (in-range 12)])
+      (hash 'id (+ 63300 i) 'type 'probe 'x (+ 57.0 (* 0.2 i)) 'y 32.0 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0)))
+  (void (step-live-bot-runtime! rt (mk-z-obs 1052 drones-chasing probes-gone #:mins 60 #:has-pool? #t)))
+  (check-false (hash-ref (rt-l2-scratch rt) 'v2-prepool-surround-latched? #f)
+               "W63-P0-1: Probes retreating >22.0t must clear pure-WR surround latch"))
+
+;; =============================================================================
+;; 2. `pvt-proxy-stargate-voidray` 2:15 Self-Abort Fix (`#5187476/#5187477/#5187702`)
+;; =============================================================================
+(test-case "W63-P0-1 (#5187476/#5187477/#5187702): Earlier proxy Pylon schedule & +560f (3024->3584f) pre-spawn grace"
+  (define pb-psg (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))
+  (check-true (<= (bo-cheese-meta-proxy-dispatch-sec (bo-playbook-cheese-meta pb-psg)) 55.0)
+              "W63-P0-1: pvt-proxy-stargate-voidray proxy dispatch <= 55.0s so Probe arrives before CyberCore")
+  ;; (a) At 120M right after CyberCore starts: proxy Pylon commits strictly ahead of Assimilator #2!
+  (define anchors-psg (hasheq 'main '(37.0 . 34.0) 'natural '(65.0 . 30.0) 'proxy '(37.0 . 103.0)))
+  (define fp-post-cyber
+    (build-frame-perception
+     2150 (list (mk-fp-unit 63401 'probe 37.0 100.0))
+     (list (mk-fp-unit 63410 'nexus 37.0 34.0) (mk-fp-unit 63411 'pylon 41.0 44.0)
+           (mk-fp-unit 63412 'gateway 46.0 42.0) (mk-fp-unit 63413 'assimilator 31.0 38.0)
+           (mk-fp-unit 63414 'cybernetics-core 35.0 45.0 #:bp 0.25))
+     '() '() #:race 'Protoss #:minerals 120 #:vespene 40 #:supply-used 19 #:supply-cap 23))
+  (define st-ord (make-macro-engine-state))
+  (define out-120m
+    (step-macro-engine!
+     st-ord
+     (mk-bo-step-input #:frame 2150 #:race 'Protoss #:enemy-race 'Terran
+                       #:minerals 120 #:gas 40 #:supply-used 19 #:supply-cap 23
+                       #:mineral-harvesters 16 #:gas-harvesters 3
+                       #:ready-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+                       #:total-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1 'cybernetics-core 1)
+                       #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 1)
+                       #:units (hasheq 'probe 19) #:perception fp-post-cyber
+                       #:anchors-xy anchors-psg #:override-playbook pb-psg)))
+  (check-true (orders-have-sym? (macro-step-output-orders out-120m) 'pylon)
+              "W63-P0-1: At 120M post-CyberCore, proxy Pylon must schedule ahead of Assimilator #2")
+  (check-false (orders-have-sym? (macro-step-output-orders out-120m) 'assimilator)
+               "W63-P0-1: At 120M post-CyberCore, Assimilator #2 must wait behind proxy Pylon")
+
+  ;; (b) At exact f=3024 (2:15.0) & f=3360 (2:30.0) with warping proxy Pylon (bp=0.65) & 0 home breach:
+  ;;     BOTH bo-executor (step-macro-engine!) AND bot-runtime (step-live-bot-runtime!) MUST stay in :build!
+  (define fp-warping-pylon
+    (build-frame-perception
+     3024 (list (mk-fp-unit 63421 'probe 38.0 102.0))
+     (list (mk-fp-unit 63430 'nexus 37.0 34.0) (mk-fp-unit 63431 'pylon 41.0 44.0)
+           (mk-fp-unit 63432 'gateway 46.0 42.0) (mk-fp-unit 63433 'cybernetics-core 35.0 45.0)
+           (mk-fp-unit 63434 'pylon 37.0 103.0 #:bp 0.65))
+     '() '() #:race 'Protoss #:minerals 220 #:vespene 160 #:supply-used 21 #:supply-cap 31))
+  (define st-grace (make-macro-engine-state))
+  (define out-grace-3024
+    (step-macro-engine!
+     st-grace
+     (mk-bo-step-input #:frame 3024 #:race 'Protoss #:enemy-race 'Terran
+                       #:minerals 220 #:gas 160 #:supply-used 21 #:supply-cap 31
+                       #:mineral-harvesters 15 #:gas-harvesters 6
+                       #:ready-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 2 'cybernetics-core 1)
+                       #:total-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 2 'cybernetics-core 1)
+                       #:open-slots (hasheq 'worker 15 'townhall-any 1 'gateway 1)
+                       #:units (hasheq 'probe 21) #:perception fp-warping-pylon
+                       #:anchors-xy anchors-psg #:override-playbook pb-psg)))
+  (check-equal? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-grace-3024)))
+                'pvt-proxy-stargate-voidray
+                "W63-P0-1: bo-executor must NOT self-abort pvt-proxy-stargate-voidray at f=3024 when proxy Pylon is warping")
+
+  ;; Full runtime test: f=3024 warping proxy Pylon -> stays 'build; f=3100 completed proxy Pylon + Probe on-site -> stays 'build & schedules Stargate!
+  (define mps-p
+    (for/list ([i (in-range 6)])
+      (hash 'id (+ 63450 i) 'type 'mineral-field 'x (+ 28.0 (* 0.9 i)) 'y 32.0 'minerals 1500)))
+  (define rt-psg (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+  (define base-bldgs-p
+    (list (hash 'id 63460 'type 'nexus 'x 37.0 'y 34.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+          (hash 'id 63461 'type 'pylon 'x 41.0 'y 44.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+          (hash 'id 63462 'type 'gateway 'x 46.0 'y 42.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+          (hash 'id 63463 'type 'assimilator 'x 31.0 'y 38.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0)
+          (hash 'id 63464 'type 'assimilator 'x 31.0 'y 30.0 'hp 300 'max-hp 300 'shield 300 'max-shield 300 'build-progress 1.0)
+          (hash 'id 63465 'type 'cybernetics-core 'x 35.0 'y 45.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress 1.0)))
+  (define probes-with-proxy
+    (cons (hash 'id 63470 'type 'probe 'x 38.0 'y 102.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)
+          (for/list ([i (in-range 19)])
+            (hash 'id (+ 63471 i) 'type 'probe 'x (+ 34.0 (* 0.25 i)) 'y 33.0
+                  'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666))))
+  (void (step-live-bot-runtime!
+         rt-psg
+         (hash 'frame 3024 'race 'Protoss 'enemy-race 'Terran
+               'minerals 220 'gas 160 'supply-used 21 'supply-cap 31
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings (append base-bldgs-p
+                                       (list (hash 'id 63466 'type 'pylon 'x 37.0 'y 103.0 'hp 140 'max-hp 200 'shield 140 'max-shield 200 'build-progress 0.65)))
+               'ally-units probes-with-proxy 'enemy-units '() 'mineral-patches mps-p)))
+  (check-equal? (rt-cheese-phase rt-psg) 'build
+                "W63-P0-1: Warping proxy Pylon at f=3024 (2:15.0) with 0 home breach must stay in 'build")
+  ;; At f=3360 (2:30.0, < 3584f) with completed proxy Pylon + proxy Probe on-site: still 'build!
+  (void (step-live-bot-runtime!
+         rt-psg
+         (hash 'frame 3360 'race 'Protoss 'enemy-race 'Terran
+               'minerals 220 'gas 160 'supply-used 21 'supply-cap 31
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings (append base-bldgs-p
+                                       (list (hash 'id 63466 'type 'pylon 'x 37.0 'y 103.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)))
+               'ally-units probes-with-proxy 'enemy-units '() 'mineral-patches mps-p)))
+  (check-equal? (rt-cheese-phase rt-psg) 'build
+                "W63-P0-1: Completed proxy Pylon + live proxy Probe at f=3360 (< 3584f) must stay in 'build")
+  ;; (c) Converse: Past f=3584 (2:40.0) with 0 Stargate started, stall bailout DOES fire cleanly!
+  (void (step-live-bot-runtime!
+         rt-psg
+         (hash 'frame 3600 'race 'Protoss 'enemy-race 'Terran
+               'minerals 220 'gas 160 'supply-used 21 'supply-cap 31
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings (append base-bldgs-p
+                                       (list (hash 'id 63466 'type 'pylon 'x 37.0 'y 103.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)))
+               'ally-units probes-with-proxy 'enemy-units '() 'mineral-patches mps-p)))
+  (check-equal? (rt-cheese-phase rt-psg) 'follow-up
+                "W63-P0-1 converse: Past f=3584 (2:40) with 0 Stargate started, stall bailout must graduate to 'follow-up")
+  ;; (d) Converse: >=2 invading enemy Reapers at home at f=3024 still bails immediately even while proxy Pylon warps!
+  (define rt-psg-inv (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+  (void (step-live-bot-runtime!
+         rt-psg-inv
+         (hash 'frame 3024 'race 'Protoss 'enemy-race 'Terran
+               'minerals 220 'gas 160 'supply-used 21 'supply-cap 31
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings (append base-bldgs-p
+                                       (list (hash 'id 63466 'type 'pylon 'x 37.0 'y 103.0 'hp 140 'max-hp 200 'shield 140 'max-shield 200 'build-progress 0.65)))
+               'ally-units probes-with-proxy
+               'enemy-units (list (hash 'id 63490 'type 'reaper 'x 35.0 'y 35.0 'hp 60 'max-hp 60)
+                                  (hash 'id 63491 'type 'reaper 'x 36.0 'y 36.0 'hp 60 'max-hp 60))
+               'mineral-patches mps-p)))
+  (check-equal? (rt-cheese-phase rt-psg-inv) 'follow-up
+                "W63-P0-1 converse: >=2 invading Reapers at home at f=3024 must bypass grace and bail to 'follow-up"))
+
+;; =============================================================================
+;; 3. Early `vc` Premature Fallback Guard (`#5190010` 1.30m & `#5190012` 1.23m)
+;; =============================================================================
+(test-case "W63-P0-1 (#5190012): Random reveal matching active cheese stays in :build across all 9 matchups; zero-Ling early-pool <1:40 does not abort"
+  (define mps-r
+    (for/list ([i (in-range 6)])
+      (hash 'id (+ 63500 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+  (define (mk-th-and-workers our-r)
+    (case our-r
+      [(Protoss)
+       (values (list (hash 'id 63510 'type 'nexus 'x 32.0 'y 32.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                     (hash 'id 63511 'type 'pylon 'x 36.0 'y 38.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+                     (hash 'id 63512 'type 'gateway 'x 39.0 'y 38.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0))
+               (for/list ([i (in-range 16)])
+                 (hash 'id (+ 63520 i) 'type 'probe 'x (+ 29.0 (* 0.2 i)) 'y 32.0 'hp 20 'max-hp 20 'shield 20 'max-shield 20)))]
+      [(Terran)
+       (values (list (hash 'id 63510 'type 'command-center 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+                     (hash 'id 63511 'type 'supply-depot 'x 38.0 'y 38.0 'hp 400 'max-hp 400 'build-progress 1.0))
+               (for/list ([i (in-range 16)])
+                 (hash 'id (+ 63520 i) 'type 'scv 'x (+ 29.0 (* 0.2 i)) 'y 32.0 'hp 45 'max-hp 45)))]
+      [else
+       (values (list (hash 'id 63510 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+               (for/list ([i (in-range 16)])
+                 (hash 'id (+ 63520 i) 'type 'drone 'x (+ 29.0 (* 0.2 i)) 'y 32.0 'hp 40 'max-hp 40)))]))
+  (define (mk-enemy-reveal er)
+    (case er
+      [(Zerg)    (list (hash 'id 63590 'type 'hatchery 'x 152.0 'y 152.0 'hp 1500 'max-hp 1500 'build-progress 1.0))]
+      [(Terran)  (list (hash 'id 63590 'type 'command-center 'x 152.0 'y 152.0 'hp 1500 'max-hp 1500 'build-progress 1.0))]
+      [(Protoss) (list (hash 'id 63590 'type 'nexus 'x 152.0 'y 152.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0))]))
+
+  ;; Verify all 9 canonical matchups preserve `:build` when Random reveals the matching enemy race!
+  (define all-9-cases
+    '((Protoss Zerg    pvz-32p-8gate-chargelot-prism)
+      (Protoss Terran  pvt-proxy-stargate-voidray)
+      (Protoss Protoss pvp-proxy-robo-immortal)
+      (Terran  Zerg    tvz-proxy-2rax-bunker)
+      (Terran  Terran  tvt-proxy-2rax-reaper)
+      (Terran  Protoss tvp-proxy-2rax-marauder)
+      (Zerg    Terran  zvt-26d-roach-ravager-bust)
+      (Zerg    Protoss zvp-19d-speedling-roach-ravager)
+      (Zerg    Zerg    zvz-13-12-ling-bane)))
+  (for ([tc (in-list all-9-cases)])
+    (define our-r (first tc))
+    (define er (second tc))
+    (define pid (third tc))
+    (define-values (ab au) (mk-th-and-workers our-r))
+    (define rt-m (make-live-bot-runtime #:race our-r #:cheese-mode? #t #:cheese-profile pid #:started-as-random? #t))
+    ;; Tick 1: Random enemy unknown at f=400
+    (void (step-live-bot-runtime!
+           rt-m
+           (hash 'frame 400 'race our-r 'enemy-race 'Random
+                 'minerals 100 'gas 0 'supply-used 16 'supply-cap 23
+                 'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+                 'ally-buildings ab 'ally-units au 'enemy-buildings '() 'enemy-units '() 'mineral-patches mps-r)))
+    ;; Tick 2: Random opponent reveals matching race `er` at f=1100
+    (void (step-live-bot-runtime!
+           rt-m
+           (hash 'frame 1100 'race our-r 'enemy-race er
+                 'minerals 150 'gas 50 'supply-used 18 'supply-cap 23
+                 'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+                 'ally-buildings ab 'ally-units au 'enemy-buildings (mk-enemy-reveal er) 'enemy-units '() 'mineral-patches mps-r)))
+    (check-equal? (rt-cheese-phase rt-m) 'build
+                  (format "W63-P0-1: Matching Random reveal (~a vs ~a on ~a) must stay in 'build" our-r er pid)))
+
+  ;; Exact #5190012 repro: XC(P) on pvz-32p-8gate-chargelot-prism vs Random `who` revealing Zerg at f=1628
+  ;; with completed SpawningPool + 2x Extractor and ZERO Zerglings at f=1648 -> MUST stay in 'build!
+  (define-values (ab-p au-p) (mk-th-and-workers 'Protoss))
+  (define rt-5190012 (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvz-32p-8gate-chargelot-prism #:started-as-random? #t))
+  (void (step-live-bot-runtime!
+         rt-5190012
+         (hash 'frame 1584 'race 'Protoss 'enemy-race 'Random
+               'minerals 180 'gas 40 'supply-used 18 'supply-cap 23
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+               'ally-buildings ab-p 'ally-units au-p 'enemy-buildings '() 'enemy-units '() 'mineral-patches mps-r)))
+  (define who-zerg-bldgs
+    (list (hash 'id 63601 'type 'hatchery 'x 152.0 'y 152.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 63602 'type 'spawning-pool 'x 154.0 'y 146.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+          (hash 'id 63603 'type 'extractor 'x 158.0 'y 155.0 'hp 500 'max-hp 500 'build-progress 1.0)
+          (hash 'id 63604 'type 'extractor 'x 148.0 'y 145.0 'hp 500 'max-hp 500 'build-progress 1.0)))
+  (for ([f (in-list '(1628 1648 1668))])
+    (void (step-live-bot-runtime!
+           rt-5190012
+           (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg
+                 'minerals 190 'gas 60 'supply-used 18 'supply-cap 23
+                 'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+                 'ally-buildings ab-p 'ally-units au-p
+                 'enemy-buildings who-zerg-bldgs 'enemy-units '() 'mineral-patches mps-r))))
+  (check-equal? (rt-cheese-phase rt-5190012) 'build
+                "W63-P0-1 (#5190012): Random reveal Zerg with Pool + 2x Extractor and 0 Zerglings at f=1648 must stay in 'build")
+
+  ;; Converse: mismatched Random reveal (pvz-32p-8gate-chargelot-prism revealing Terran) DOES abort to 'fallback
+  (define rt-mis (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvz-32p-8gate-chargelot-prism #:started-as-random? #t))
+  (void (step-live-bot-runtime!
+         rt-mis
+         (hash 'frame 400 'race 'Protoss 'enemy-race 'Random
+               'minerals 100 'gas 0 'supply-used 16 'supply-cap 23
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+               'ally-buildings ab-p 'ally-units au-p 'enemy-buildings '() 'enemy-units '() 'mineral-patches mps-r)))
+  (void (step-live-bot-runtime!
+         rt-mis
+         (hash 'frame 1200 'race 'Protoss 'enemy-race 'Terran
+               'minerals 150 'gas 40 'supply-used 18 'supply-cap 23
+               'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+               'ally-buildings ab-p 'ally-units au-p 'enemy-buildings (mk-enemy-reveal 'Terran) 'enemy-units '() 'mineral-patches mps-r)))
+  (check-equal? (rt-cheese-phase rt-mis) 'fallback
+                "W63-P0-1 converse: Mismatched Random reveal (PvZ cheese vs Terran) must abort to 'fallback"))
+
+(test-case "W63-P0-1 (#5190010): tvt-proxy-2rax-reaper does NOT abort at f=1748 (1.30m) on passive empty-enemy-main reading"
+  (define mps-t
+    (for/list ([i (in-range 6)])
+      (hash 'id (+ 63700 i) 'type 'mineral-field 'x (+ 30.0 (* 0.8 i)) 'y 141.0 'minerals 1500)))
+  (define rt-5190010 (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvt-proxy-2rax-reaper))
+  (define tc-bldgs
+    (list (hash 'id 63710 'type 'command-center 'x 38.0 'y 141.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 63711 'type 'supply-depot 'x 36.0 'y 129.0 'hp 400 'max-hp 400 'build-progress 1.0)
+          (hash 'id 63712 'type 'refinery 'x 45.0 'y 144.0 'hp 500 'max-hp 500 'build-progress 1.0)
+          (hash 'id 63713 'type 'barracks 'x 94.0 'y 81.0 'hp 450 'max-hp 1000 'build-progress 0.25)))
+  ;; Include a scout SCV inside enemy main (141, 38) so OWM marks enemy main scouted with 0 home Barracks!
+  (define tc-scvs
+    (cons (hash 'id 63720 'type 'scv 'x 139.0 'y 40.0 'hp 45 'max-hp 45)
+          (for/list ([i (in-range 16)])
+            (hash 'id (+ 63721 i) 'type 'scv 'x (+ 35.0 (* 0.25 i)) 'y 141.0 'hp 45 'max-hp 45))))
+  (define oberon-main-empty
+    (list (hash 'id 63750 'type 'command-center 'x 141.0 'y 38.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
+          (hash 'id 63751 'type 'supply-depot 'x 128.0 'y 38.0 'hp 400 'max-hp 400 'build-progress 1.0)
+          (hash 'id 63752 'type 'refinery 'x 144.0 'y 45.0 'hp 500 'max-hp 500 'build-progress 1.0)
+          (hash 'id 63753 'type 'refinery 'x 148.0 'y 41.0 'hp 500 'max-hp 500 'build-progress 1.0)))
+  (for ([f (in-list '(1680 1748 1792 1848))])
+    (void (step-live-bot-runtime!
+           rt-5190010
+           (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+                 'minerals 160 'gas 50 'supply-used 18 'supply-cap 23
+                 'base-x 38.0 'base-y 141.0 'natural-x 60.0 'natural-y 136.0 'enemy-x 141.0 'enemy-y 38.0
+                 'ally-buildings tc-bldgs 'ally-units tc-scvs
+                 'enemy-buildings oberon-main-empty 'enemy-units '() 'mineral-patches mps-t))))
+  (check-equal? (rt-cheese-phase rt-5190010) 'build
+                "W63-P0-1 (#5190010): Healthy tvt-proxy-2rax-reaper at f=1748..1848 with proxy Rax building & 0 home threat must stay in 'build")
+
+  ;; Converse: when >=2 enemy Marauders actually invade home at f=1748, tvt-proxy-2rax-reaper DOES abort to defend-rush!
+  (define rt-breach (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvt-proxy-2rax-reaper))
+  (void (step-live-bot-runtime!
+         rt-breach
+         (hash 'frame 1748 'race 'Terran 'enemy-race 'Terran
+               'minerals 160 'gas 50 'supply-used 18 'supply-cap 23
+               'base-x 38.0 'base-y 141.0 'natural-x 60.0 'natural-y 136.0 'enemy-x 141.0 'enemy-y 38.0
+               'ally-buildings tc-bldgs 'ally-units tc-scvs
+               'enemy-buildings oberon-main-empty
+               'enemy-units (list (hash 'id 63790 'type 'marauder 'x 40.0 'y 138.0 'hp 125 'max-hp 125)
+                                  (hash 'id 63791 'type 'marauder 'x 42.0 'y 137.0 'hp 125 'max-hp 125))
+               'mineral-patches mps-t)))
+  (check-true (and (memq (rt-cheese-phase rt-breach) '(follow-up fallback)) #t)
+              "W63-P0-1 converse: Real home breach (>=2 Marauders inside Main) must still exit proxy 'build"))
+
+;; =============================================================================
+;; 4. `[SCBOT_STATE]` Stderr Telemetry `cg2=<n> cg9=<n>`
+;; =============================================================================
+(test-case "W63-P0-1: [SCBOT_STATE] line emits cg2=<n> cg9=<n> from squad-registry-dispatch-counts"
+  (define rt-tel (make-live-bot-runtime #:race 'Zerg))
+  (define mps-tel
+    (for/list ([i (in-range 6)])
+      (hash 'id (+ 63800 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+  (define res0
+    (step-live-bot-runtime!
+     rt-tel
+     (hash 'frame 22 'race 'Zerg 'enemy-race 'Terran
+           'minerals 100 'gas 0 'supply-used 12 'supply-cap 14
+           'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+           'ally-buildings (list (hash 'id 63810 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+           'ally-units (for/list ([i (in-range 12)])
+                         (hash 'id (+ 63820 i) 'type 'drone 'x (+ 28.0 (* 0.2 i)) 'y 32.0 'hp 40 'max-hp 40))
+           'enemy-units '() 'mineral-patches mps-tel)))
+  (define line0 (hash-ref (hash-ref res0 'telemetry (hasheq)) 'state-log-line ""))
+  (check-true (string-contains? line0 "[SCBOT_STATE]")
+              (format "Expected [SCBOT_STATE] log line at f=22, got ~s" line0))
+  (check-true (string-contains? line0 "cg2=0 cg9=0")
+              (format "W63-P0-1: [SCBOT_STATE] must emit cg2=0 cg9=0 initially, got ~s" line0))
+
+  ;; Drive a real Terran CG 9 recon dispatch via step-squad-registry! on rt's initialized registry
+  ;; and verify [SCBOT_STATE] emits non-zero `cg2=0 cg9=1` verbatim!
+  (define rt-tel-t (make-live-bot-runtime #:race 'Terran))
+  (define t-ths (list (mk-fp-unit 63970 'orbital-command 32.0 32.0 #:hp 1500.0 #:max-hp 1500.0)
+                      (mk-fp-unit 63971 'orbital-command 54.0 32.0 #:hp 1500.0 #:max-hp 1500.0)))
+  (define t-units (append (for/list ([i (in-range 10)]) (mk-fp-unit (+ 63900 i) 'marine (+ 46.0 (* 0.3 i)) 32.0 #:hp 45.0 #:max-hp 45.0))
+                          (for/list ([i (in-range 4)]) (mk-fp-unit (+ 63930 i) 'hellion (+ 50.0 (* 0.4 i)) 36.0 #:hp 90.0 #:max-hp 90.0))))
+  ;; Warm up runtime at f=9980 so match-start reset does not recreate tactics-engine-state
+  (void (step-live-bot-runtime!
+         rt-tel-t
+         (hash 'frame 9980 'race 'Terran 'enemy-race 'Zerg
+               'minerals 350 'gas 180 'supply-used 62 'supply-cap 90
+               'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 32.0 'enemy-x 150.0 'enemy-y 150.0
+               'ally-buildings t-ths 'ally-units t-units
+               'enemy-buildings (list (hash 'id 63980 'type 'hatchery 'x 150.0 'y 150.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+               'enemy-units '() 'mineral-patches mps-tel)))
+  (define sreg-t (tactics-engine-state-registry (rt-tactics-engine-state rt-tel-t)))
+  (define owm-t (make-opponent-world-model 'Zerg))
+  (hash-set! (opponent-world-model-known-bldgs owm-t) 63962
+             (tracked-enemy-bldg 63962 'hatchery 'hatchery 150.0 150.0 1500.0 1.0 0 0 0 #t #f 9200 9200 0))
+  (define int-t (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                                    #:primary-objective-xy '(150.0 . 150.0)
+                                                    #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (call-with-values
+   (lambda ()
+     (step-squad-registry! sreg-t
+                           (build-frame-perception 10000 t-units t-ths '() '() #:supply-used 62 #:supply-cap 90 #:race 'Terran)
+                           owm-t int-t))
+   void)
+  (define cnts-t (squad-registry-dispatch-counts sreg-t))
+  (define cg9-n (hash-ref cnts-t 'cg9-recon-dispatches 0))
+  (check-true (>= cg9-n 1)
+              (format "W63-P0-1: Terran CG9 recon dispatch should increment cg9 >= 1 (got ~a)" cnts-t))
+  (define res-t
+    (step-live-bot-runtime!
+     rt-tel-t
+     (hash 'frame 10032 'race 'Terran 'enemy-race 'Zerg
+           'minerals 350 'gas 180 'supply-used 62 'supply-cap 90
+           'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 32.0 'enemy-x 150.0 'enemy-y 150.0
+           'ally-buildings t-ths 'ally-units t-units
+           'enemy-buildings (list (hash 'id 63980 'type 'hatchery 'x 150.0 'y 150.0 'hp 1500 'max-hp 1500 'build-progress 1.0))
+           'enemy-units '() 'mineral-patches mps-tel)))
+  (define cnts-t2 (squad-registry-dispatch-counts (tactics-engine-state-registry (rt-tactics-engine-state rt-tel-t))))
+  (define expected-str (format "cg2=~a cg9=~a"
+                               (hash-ref cnts-t2 'cg2-runby-dispatches 0)
+                               (hash-ref cnts-t2 'cg9-recon-dispatches 0)))
+  (define line1 (hash-ref (hash-ref res-t 'telemetry (hasheq)) 'state-log-line ""))
+  (check-true (string-contains? line1 "[SCBOT_STATE]")
+              (format "Expected [SCBOT_STATE] log line at f=10032, got ~s" line1))
+  (check-true (string-contains? line1 expected-str)
+              (format "W63-P0-1: [SCBOT_STATE] must emit live ~a, got ~s" expected-str line1))
+  (check-true (>= (hash-ref cnts-t2 'cg9-recon-dispatches 0) 1)
+              (format "W63-P0-1: Live [SCBOT_STATE] must retain non-zero cg9 count (got ~a)" expected-str)))))
+
+(define fails (run-tests w63-p0-1-tests))
+(when (> fails 0)
+  (exit 1))
+(printf "[BO_EXECUTOR_TESTS] ALL PASSED\n")

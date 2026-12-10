@@ -3839,13 +3839,15 @@
                                         '(unsiege morph-liberator-aa lurker-unburrow widow-mine-unburrow)))
                       bs-hyst)
                "Pass 0d unrooting must respect >=112f mode hysteresis")
-  ;; At f=3080 (dt=130f >= 112f, >20t behind vanguard, 0 enemies within 15t): all 4 unroot off-screen (requires-viewport?=#f)!
+  ;; At f=3080 (dt=130f >= 112f, >20t behind vanguard, 0 enemies within 15t):
+  ;; SiegeTank/Liberator/Lurker unroot off-screen (requires-viewport?=#f), while
+  ;; Widow Mine (102104) is intentionally blocked by W63-P1-4 universal >=358f dwell!
   (define-values (bs-unr _u2) (step-squad-abilities! st-u0 (build-frame-perception 3080 all-u0 '() '() '() #:race 'Terran)
                                                    sv-u0 (struct-copy fairplay-tactical-budget bud-u0 [frame 3080])
                                                    (make-order-ledger)
                                                    #:push-target-xy '(140.0 . 80.0) #:max-batches 2 #:max-offscreen-batches 4))
   (for ([expected (in-list '((unsiege 102101) (morph-liberator-aa 102102)
-                             (lurker-unburrow 102103) (widow-mine-unburrow 102104)))])
+                             (lurker-unburrow 102103)))])
     (define ab-s (first expected))
     (define uid (second expected))
     (define b (findf (lambda (x) (eq? (tactical-command-batch-ability-sym x) ab-s)) bs-unr))
@@ -3853,6 +3855,18 @@
     (check-false (tactical-command-batch-requires-viewport? b))
     (check-equal? (tactical-command-batch-selection-mode b) 'control-group)
     (check-equal? (tactical-command-batch-unit-tags b) (list uid)))
+  (check-false (findf (lambda (x) (eq? (tactical-command-batch-ability-sym x) 'widow-mine-unburrow)) bs-unr)
+               "W63-P1-4: Pass 0d widow-mine-unburrow must be blocked at dt=130f < 358f")
+  ;; At f=3308 (dt=358f >= 358f): Widow Mine (102104) permits off-screen Pass 0d unburrow cleanly!
+  (define-values (bs-wm-ok _u3) (step-squad-abilities! st-u0 (build-frame-perception 3308 all-u0 '() '() '() #:race 'Terran)
+                                                     sv-u0 (struct-copy fairplay-tactical-budget bud-u0 [frame 3308])
+                                                     (make-order-ledger)
+                                                     #:push-target-xy '(140.0 . 80.0) #:max-batches 2 #:max-offscreen-batches 4))
+  (define b-wm-ok (findf (lambda (x) (eq? (tactical-command-batch-ability-sym x) 'widow-mine-unburrow)) bs-wm-ok))
+  (check-not-false b-wm-ok "W63-P1-4: Expected off-screen Pass 0d widow-mine-unburrow batch at dt=358f")
+  (check-false (tactical-command-batch-requires-viewport? b-wm-ok))
+  (check-equal? (tactical-command-batch-selection-mode b-wm-ok) 'control-group)
+  (check-equal? (tactical-command-batch-unit-tags b-wm-ok) '(102104))
   ;; stranded-siege-xy: Carrier never hijacks, independent 'stranded-siege bid not shadowed by edist<=24, cd stamped only <=12t!
   (define fp-car (build-frame-perception 3200 (list (hash-set (mk-unit 102201 'carrier 60.0 60.0 #:z 10.0) 'flying? #t))
                                          '() '() '() #:race 'Protoss))

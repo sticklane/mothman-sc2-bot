@@ -242,6 +242,8 @@
  SC2-LAST-KNOWN-ENEMY-POS
  SC2-LAST-KNOWN-ENEMY-NON-CAMPERS
  SC2-LAST-KNOWN-ENEMY-META
+ SC2-WIDOW-MINE-DWELL-MIN-FRAMES
+ SC2-WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC
  select-producer-tags-for-unit
  classify-townhall-mineral-patches
  townhall-offline?
@@ -11338,6 +11340,8 @@
 (define SC2-ENEMY-POS-LAST-LOOP (box 0))
 (define SC2-DEPOT-TOGGLE-COOLDOWN (make-hasheqv))
 (define SC2-DEFAULT-MODE-STEALTH-STATE (make-mode-stealth-state))
+(define SC2-WIDOW-MINE-DWELL-MIN-FRAMES 358) ; pro-data: 16.0s (358f) minimum burrowed Widow Mine dwell before wire unburrow (2097)
+(define SC2-WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC 0.25) ; physics: <25% HP reloading Widow Mine emergency wire unburrow exception
 (define SC2-CREEP-TUMOR-COOLDOWN (make-hasheqv))
 (define SC2-WIRE-NONSTACK-CMD-COOLDOWN (make-hash))
 (define SC2-WIRE-LAST-LOOP-BOX (box -1))
@@ -13824,6 +13828,32 @@
             (set-add! emitted-burrow-tx-tags t)
             (hash-set! SC2-WIRE-NONSTACK-CMD-COOLDOWN (list 'wire-burrow-dir t dir) (+ cur-loop 16)))
           valid)))
+  ;; W63-P1-4: Unified wire-level Widow Mine (>= 358f dwell) unburrow guard across ALL 2097 paths.
+  (define (widow-mine-wire-emergency-escape? u)
+    (and (sc2-unit? u)
+         (> (sc2-unit-weapon-cooldown u) 0.0) ; physics: weapon on 29s Sentinel Missile reload cooldown
+         (let* ([hp (exact->inexact (sc2-unit-health u))]
+                [mhp (max 1.0 (exact->inexact (sc2-unit-health-max u)))])
+           (or (< (/ hp mhp) SC2-WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC)
+               (and (= (sc2-unit-cloak u) 2) ; sc2-constant: CloakState 2 CloakedDetected
+                    (< hp (- mhp 0.5))))))) ; physics: actively taking damage while detected
+  (define (widow-mine-wire-unburrow-allowed? cid #:require-loaded? [require-loaded? #f])
+    (define mine-clr-ht (mode-stealth-state-mine-clear-since-loop SC2-DEFAULT-MODE-STEALTH-STATE))
+    (define u (hash-ref self-unit-by-tag cid #f))
+    (define cs (hash-ref mine-clr-ht cid #f))
+    (define dwell-ok?
+      (and (or (not cs)
+               (< cur-loop cs)
+               (>= (- cur-loop cs) SC2-WIDOW-MINE-DWELL-MIN-FRAMES))
+           (or (not (sc2-unit? u))
+               (not (= (sc2-unit-unit-type u) 500)) ; sc2-constant: 500 = WidowMineBurrowed
+               (and cs (>= (- cur-loop cs) SC2-WIDOW-MINE-DWELL-MIN-FRAMES)))))
+    (if require-loaded?
+        (and dwell-ok?
+             (or (not (sc2-unit? u))
+                 (<= (sc2-unit-weapon-cooldown u) 0.0))) ; physics: 0.0 weapon cooldown = loaded Sentinel Missile
+        (or dwell-ok?
+            (widow-mine-wire-emergency-escape? u))))
 
   ;; L58-P1/P2: Units under Recall windup / post-teleport Nexus arrival stun, Stasis Trap (`129`),
   ;; Stasis (`72`), Graviton Beam (`5`), Neural Parasite (`22`), or DisableAbils (`3`) reject every
@@ -13993,7 +14023,7 @@
           (add-int-tags-to-set! explicit-combat-tags uid #:skip-utility-leased? #t)])]
       [(list (or 'attack-move 'attack-unit 'focus-fire 'move 'move-units 'patrol 'hold-position
                  'retreat 'kite-back 'stutter-step 'harass-workers 'patrol-block-expansion
-                 'burrow-block 'burrow-unit 'unburrow-unit 'burrow 'unburrow
+                 'burrow-block 'burrow-unit 'unburrow-unit 'burrow 'unburrow 'burrow-down 'burrow-up
                  'widow-mine-retarget 'siege-tank-mode 'tactical-move 'micro-move)
              uid rest ...)
        (add-int-tags-to-set! explicit-combat-tags uid #:skip-utility-leased? #t)
@@ -14629,13 +14659,24 @@
         (sc2-unit-tag u)))
     (when (not (null? burrowed-lurker-tags))
       (emit! (sc2-raw-unit-command 2110 #f 0 burrowed-lurker-tags #f)))
+    ;; W63-P1-4: Gate push-unroot Widow Mine 2097 on >=358f burrow dwell AND non-reloading weapon state.
     (define burrowed-mine-tags
       (for/list ([u (in-list unit-list)]
-                 #:when (= (sc2-unit-unit-type u) 500))
-        (set-add! commanded-combat-tags (sc2-unit-tag u))
+                 #:when (and (= (sc2-unit-unit-type u) 500)
+                             (widow-mine-wire-unburrow-allowed? (sc2-unit-tag u) #:require-loaded? #t)))
         (sc2-unit-tag u)))
-    (when (not (null? burrowed-mine-tags))
-      (emit! (sc2-raw-unit-command 2097 #f 0 burrowed-mine-tags #f))))
+    (define valid-push-mine-tags
+      (if (null? burrowed-mine-tags)
+          '()
+          (filter-valid-burrow-tags! burrowed-mine-tags 2097)))
+    (when (not (null? valid-push-mine-tags))
+      (define mode-cd-ht (mode-stealth-state-mode-toggle-cooldown SC2-DEFAULT-MODE-STEALTH-STATE))
+      (define mine-clr-ht (mode-stealth-state-mine-clear-since-loop SC2-DEFAULT-MODE-STEALTH-STATE))
+      (for ([cid (in-list valid-push-mine-tags)])
+        (set-add! commanded-combat-tags cid)
+        (hash-set! mode-cd-ht cid (+ cur-loop 44)) ; physics: 44f mode toggle cooldown
+        (hash-remove! mine-clr-ht cid))
+      (emit! (sc2-raw-unit-command 2097 #f 0 valid-push-mine-tags #f))))
 
   (define (emit-fan-out-sweep! unit-list eb-x eb-y)
     (define-values (top-wps flyer-wps corner-wps)
@@ -19140,25 +19181,24 @@
                    (for ([cid (in-list caster-ids)])
                      (set-add! commanded-combat-tags cid))
                    (emit! (sc2-raw-unit-command ab-id #f 0 caster-ids #f)))]
-                ;; Mode-toggle hysteresis cooldown (>= 44 game loops; 66 loops clear before unburrowing WidowMine)
+                ;; W63-P1-4: Mode-toggle hysteresis cooldown (>= 44 game loops; >= 358f dwell before unburrowing WidowMine)
                 [(memv ab-id '(388 390 2095 2097))
                  (define mode-cd-ht (mode-stealth-state-mode-toggle-cooldown SC2-DEFAULT-MODE-STEALTH-STATE))
                  (define mine-clr-ht (mode-stealth-state-mine-clear-since-loop SC2-DEFAULT-MODE-STEALTH-STATE))
-                 (define burrow-ok-ids
-                   (if (memv ab-id '(2095 2097))
-                       (filter-valid-burrow-tags! caster-ids ab-id)
-                       caster-ids))
-                 (define ready-ids
+                 (define dwell-ok-ids
                    (filter (lambda (cid)
                              (and (>= cur-loop (hash-ref mode-cd-ht cid -1))
                                   (or (not (= ab-id 2097))
-                                      (let ([cs (hash-ref mine-clr-ht cid #f)])
-                                        (or (not cs) (>= (- cur-loop cs) 66))))))
-                           burrow-ok-ids))
+                                      (widow-mine-wire-unburrow-allowed? cid))))
+                           caster-ids))
+                 (define ready-ids
+                   (if (and (pair? dwell-ok-ids) (memv ab-id '(2095 2097)))
+                       (filter-valid-burrow-tags! dwell-ok-ids ab-id)
+                       dwell-ok-ids))
                  (when (pair? ready-ids)
                    (for ([cid (in-list ready-ids)])
                      (set-add! commanded-combat-tags cid)
-                     (hash-set! mode-cd-ht cid (+ cur-loop 44))
+                     (hash-set! mode-cd-ht cid (+ cur-loop 44)) ; physics: 44f mode toggle cooldown
                      (cond
                        [(= ab-id 2095) (hash-set! mine-clr-ht cid cur-loop)]
                        [(= ab-id 2097) (hash-remove! mine-clr-ht cid)]))
@@ -20310,11 +20350,16 @@
                    [(502 503) 2108]
                    [else 3661])))
            (hash-set! by-ab ab-id (cons uid (hash-ref by-ab ab-id '()))))
+         (define mode-cd-ht (mode-stealth-state-mode-toggle-cooldown SC2-DEFAULT-MODE-STEALTH-STATE))
+         (define mine-clr-ht (mode-stealth-state-mine-clear-since-loop SC2-DEFAULT-MODE-STEALTH-STATE))
          (for ([(ab-id tags-rev) (in-hash by-ab)])
            (define valid-tags (filter-valid-burrow-tags! (reverse tags-rev) ab-id))
            (when (pair? valid-tags)
              (for ([uid (in-list valid-tags)])
-               (record-unit-used! uid))
+               (record-unit-used! uid)
+               (when (= ab-id 2095)
+                 (hash-set! mode-cd-ht uid (+ cur-loop 44)) ; physics: 44f mode toggle cooldown
+                 (hash-set! mine-clr-ht uid cur-loop)))
              (emit! (sc2-raw-unit-command ab-id #f 0 valid-tags #f)))))]
 
       [(list (or 'unburrow 'burrow-up) raw-uid rest ...)
@@ -20338,11 +20383,27 @@
                    [(502 503) 2110]
                    [else 3662])))
            (hash-set! by-ab ab-id (cons uid (hash-ref by-ab ab-id '()))))
+         (define mode-cd-ht (mode-stealth-state-mode-toggle-cooldown SC2-DEFAULT-MODE-STEALTH-STATE))
+         (define mine-clr-ht (mode-stealth-state-mine-clear-since-loop SC2-DEFAULT-MODE-STEALTH-STATE))
          (for ([(ab-id tags-rev) (in-hash by-ab)])
-           (define valid-tags (filter-valid-burrow-tags! (reverse tags-rev) ab-id))
+           ;; W63-P1-4: Enforce >=358f Widow Mine wire dwell on direct unburrow/burrow-up (2097) too.
+           (define gated-tags
+             (if (= ab-id 2097)
+                 (filter (lambda (uid)
+                           (and (>= cur-loop (hash-ref mode-cd-ht uid -1))
+                                (widow-mine-wire-unburrow-allowed? uid)))
+                         (reverse tags-rev))
+                 (reverse tags-rev)))
+           (define valid-tags
+             (if (pair? gated-tags)
+                 (filter-valid-burrow-tags! gated-tags ab-id)
+                 '()))
            (when (pair? valid-tags)
              (for ([uid (in-list valid-tags)])
-               (record-unit-used! uid))
+               (record-unit-used! uid)
+               (when (= ab-id 2097)
+                 (hash-set! mode-cd-ht uid (+ cur-loop 44)) ; physics: 44f mode toggle cooldown
+                 (hash-remove! mine-clr-ht uid)))
              (emit! (sc2-raw-unit-command ab-id #f 0 valid-tags #f)))))]
 
       [(list (or 'roach-tunnel-move 'infestor-burrow-move) uid raw-x raw-y)

@@ -9132,7 +9132,8 @@
   (define u-lurk-b  (mk-l43-u 94504 503 1 53.0 50.0 #:hp 200.0))
   (define u-ling-b  (mk-l43-u 94505 119 1 54.0 50.0 #:hp 35.0))
   (define u-mine-b  (mk-l43-u 94506 500 1 55.0 50.0 #:hp 90.0))
-  (define obs-bur-up (make-test-obs 4820 100 50 (list u-roach-b u-bane-b u-inf-b u-lurk-b u-ling-b u-mine-b)))
+  ;; W63-P1-4: Advance burrowed Widow Mine unburrow checks past >= 358f wire dwell (4800 -> 5160, 5200 -> 5560)
+  (define obs-bur-up (make-test-obs 5160 100 50 (list u-roach-b u-bane-b u-inf-b u-lurk-b u-ling-b u-mine-b)))
   (define cmds-bu
     (translate-bot-actions->sc2-raw-commands
      '((burrow-up 94501) (burrow-up 94502) (burrow-up 94503)
@@ -9141,11 +9142,11 @@
   (define cmds-cast-bd
     (translate-bot-actions->sc2-raw-commands
      '((cast 94501 burrow) (cast 94504 burrow) (cast 94506 burrow-down))
-     (make-test-obs 4900 100 50 (list u-roach u-lurk u-mine))))
+     (make-test-obs 5220 100 50 (list u-roach u-lurk u-mine))))
   (define cmds-cast-bu
     (translate-bot-actions->sc2-raw-commands
      '((cast 94501 unburrow) (cast 94504 unburrow) (cast 94506 burrow-up))
-     (make-test-obs 5000 100 50 (list u-roach-b u-lurk-b u-mine-b))))
+     (make-test-obs 5580 100 50 (list u-roach-b u-lurk-b u-mine-b))))
   (define (tags-for-ab cmds ab)
     (apply append
            (for/list ([c (in-list cmds)]
@@ -14813,6 +14814,128 @@
                    (sc2-raw-unit-command? (third raw-acts))
                    (= (sc2-raw-unit-command-ability-id (third raw-acts)) 524)
                    (equal? (sc2-raw-unit-command-unit-tags (third raw-acts)) '(401)))))
+
+;; Wave 63 Lane W63-P1-4: Complete Widow Mine >= 358f wire dwell enforcement across ALL 2097 paths
+;; (wire cast-spell/cast guard, direct burrow-up/unburrow guard, and emit-unroot-for-push!)
+(let ()
+  (define (mk-w63-wm tag utype x y
+                     #:hp [hp 90.0]
+                     #:hp-max [hp-max 90.0]
+                     #:cloak [cloak 0]
+                     #:cd [cd 0.0]
+                     #:burrowed? [burrowed? (= utype 500)])
+    (sc2-unit 1 1 tag utype 1
+              (sc2-point3d x y 8.0) 0.0 0.5 1.0 cloak #f #f #f
+              hp hp-max 0.0 0.0 0.0 0.0
+              0 0 #f burrowed? #f #t #f
+              '() 0 '() 0 0 cd 0 0 0 0))
+  (define (cmds-have-2097? cmds tag)
+    (not (not (ormap (lambda (c)
+                       (and (sc2-raw-unit-command? c)
+                            (= (sc2-raw-unit-command-ability-id c) 2097)
+                            (memv tag (sc2-raw-unit-command-unit-tags c))))
+                     cmds))))
+  ;; Clean rewind reset before W63-P1-4 wire checks
+  (void (translate-bot-actions->sc2-raw-commands '() (make-test-obs 10 200 100 (list (make-test-unit 996001 18 1 32.0 32.0)))))
+
+  (check-eqv "w63-p1-4-wire-dwell-constant-is-358" SC2-WIDOW-MINE-DWELL-MIN-FRAMES 358)
+  (check-true "w63-p1-4-wire-emergency-hp-frac-is-0.25" (= SC2-WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC 0.25))
+
+  ;; 1. Wire-level cast-spell/cast AND direct burrow-up guard:
+  ;;    Burrow mine 996101 at loop 8000; reject 2097 at 100f (8100), 200f (8200), 350f (8350); permit at 358f (8358)!
+  (define wm-mob-1 (mk-w63-wm 996101 498 85.0 85.0))
+  (define wm-bur-1 (mk-w63-wm 996101 500 85.0 85.0))
+  (define cc-home  (make-test-unit 996010 18 1 32.0 32.0))
+  (define far-e    (make-test-unit 996999 48 4 150.0 150.0))
+  (define cmds-b1
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-spell 996101 widow-mine-burrow))
+     (make-test-obs 8000 200 100 (list cc-home wm-mob-1 far-e))))
+  (define cmds-cast-100
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-spell 996101 widow-mine-unburrow))
+     (make-test-obs 8100 200 100 (list cc-home wm-bur-1 far-e))))
+  (define cmds-dir-200
+    (translate-bot-actions->sc2-raw-commands
+     '((burrow-up 996101))
+     (make-test-obs 8200 200 100 (list cc-home wm-bur-1 far-e))))
+  (define cmds-cast-350
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-spell 996101 widow-mine-unburrow))
+     (make-test-obs 8350 200 100 (list cc-home wm-bur-1 far-e))))
+  (define cmds-cast-358
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-spell 996101 widow-mine-unburrow))
+     (make-test-obs 8358 200 100 (list cc-home wm-bur-1 far-e))))
+  (check-true "w63-p1-4-wire-guard-blocks-2097-at-100f-200f-350f-and-permits-at-358f"
+              (and (ormap (lambda (c) (and (sc2-raw-unit-command? c)
+                                           (= (sc2-raw-unit-command-ability-id c) 2095)
+                                           (memv 996101 (sc2-raw-unit-command-unit-tags c))))
+                          cmds-b1)
+                   (not (cmds-have-2097? cmds-cast-100 996101))
+                   (not (cmds-have-2097? cmds-dir-200 996101))
+                   (not (cmds-have-2097? cmds-cast-350 996101))
+                   (cmds-have-2097? cmds-cast-358 996101)))
+
+  ;; 2. Wire-level narrow emergency escape (<25% HP + reloading) at 120f dwell, while loaded <25% HP stays blocked!
+  (define wm-mob-2 (mk-w63-wm 996102 498 85.0 85.0))
+  (define wm-bur-2-loaded-low (mk-w63-wm 996102 500 85.0 85.0 #:hp 18.0 #:hp-max 90.0 #:cd 0.0))
+  (define wm-bur-2-reload-full (mk-w63-wm 996102 500 85.0 85.0 #:hp 90.0 #:hp-max 90.0 #:cd 300.0))
+  (define wm-bur-2-reload-low (mk-w63-wm 996102 500 85.0 85.0 #:hp 18.0 #:hp-max 90.0 #:cd 300.0))
+  (void (translate-bot-actions->sc2-raw-commands
+         '((cast-spell 996102 widow-mine-burrow))
+         (make-test-obs 8500 200 100 (list cc-home wm-mob-2 far-e))))
+  (define cmds-emg-loaded-low
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-spell 996102 widow-mine-unburrow))
+     (make-test-obs 8600 200 100 (list cc-home wm-bur-2-loaded-low far-e))))
+  (define cmds-emg-reload-full
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-spell 996102 widow-mine-unburrow))
+     (make-test-obs 8610 200 100 (list cc-home wm-bur-2-reload-full far-e))))
+  (define cmds-emg-reload-low
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-spell 996102 widow-mine-unburrow))
+     (make-test-obs 8620 200 100 (list cc-home wm-bur-2-reload-low far-e))))
+  (check-true "w63-p1-4-wire-emergency-escape-allows-under-25pct-reloading-and-blocks-non-emergency"
+              (and (not (cmds-have-2097? cmds-emg-loaded-low 996102))
+                   (not (cmds-have-2097? cmds-emg-reload-full 996102))
+                   (cmds-have-2097? cmds-emg-reload-low 996102)))
+
+  ;; 3. emit-unroot-for-push! (via execute-spatial-maneuver):
+  ;;    Rejects 2097 at 100f and 350f dwell, rejects at 360f when STILL reloading (cd > 0),
+  ;;    and permits cleanly at 360f when loaded (cd = 0)!
+  (define wm-mob-3 (mk-w63-wm 996103 498 92.0 92.0))
+  (define wm-bur-3-loaded (mk-w63-wm 996103 500 92.0 92.0 #:hp 90.0 #:hp-max 90.0 #:cd 0.0))
+  (define wm-bur-3-reloading (mk-w63-wm 996103 500 92.0 92.0 #:hp 90.0 #:hp-max 90.0 #:cd 200.0))
+  (define push-marines
+    (for/list ([i (in-range 20)])
+      (make-test-unit (+ 996200 i) 48 1 (+ 86.0 (* 0.4 i)) 90.0 #:hp 45.0)))
+  (define push-act '((execute-spatial-maneuver multiprong-rotate-and-pin 140.0 140.0)))
+  (void (translate-bot-actions->sc2-raw-commands
+         '((cast-spell 996103 widow-mine-burrow))
+         (make-test-obs 9000 200 100 (append (list cc-home wm-mob-3 far-e) push-marines))))
+  (define cmds-push-100
+    (translate-bot-actions->sc2-raw-commands
+     push-act
+     (make-test-obs 9100 200 100 (append (list cc-home wm-bur-3-loaded far-e) push-marines))))
+  (define cmds-push-350
+    (translate-bot-actions->sc2-raw-commands
+     push-act
+     (make-test-obs 9350 200 100 (append (list cc-home wm-bur-3-loaded far-e) push-marines))))
+  (define cmds-push-360-reloading
+    (translate-bot-actions->sc2-raw-commands
+     push-act
+     (make-test-obs 9360 200 100 (append (list cc-home wm-bur-3-reloading far-e) push-marines))))
+  (define cmds-push-364-loaded
+    (translate-bot-actions->sc2-raw-commands
+     push-act
+     (make-test-obs 9364 200 100 (append (list cc-home wm-bur-3-loaded far-e) push-marines))))
+  (check-true "w63-p1-4-emit-unroot-for-push-gates-2097-on-358f-dwell-and-loaded-weapon"
+              (and (not (cmds-have-2097? cmds-push-100 996103))
+                   (not (cmds-have-2097? cmds-push-350 996103))
+                   (not (cmds-have-2097? cmds-push-360-reloading 996103))
+                   (cmds-have-2097? cmds-push-364-loaded 996103))))
 
 (printf "-----------------------------------------------------------------\n")
 (printf "Pure-Racket SC2 Protobuf + WebSocket Checks: ~a/~a passed (~a failed)\n"

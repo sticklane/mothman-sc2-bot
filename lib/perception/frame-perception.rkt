@@ -68,6 +68,7 @@
  fp-entry-true-worker?
  fp-entry-anti-air?
  fp-entry-non-combat-scout?
+ fp-entry-hallucination?
 
  ;; Memoized Splash Safety
  fp-enemy-splash-safe?
@@ -871,6 +872,9 @@
 
 (define (fp-entry-non-combat-scout? e)
   (fx> (fxand (fp-entry-flags e) FLAG-NON-COMBAT-SCOUT) 0))
+
+(define (fp-entry-hallucination? e)
+  (fx> (fxand (fp-entry-flags e) FLAG-HALLUCINATION) 0))
 
 ;; True iff any targetable enemy combat unit OR >= min-rush-workers non-hallucination enemy workers
 ;; lie within `radius` of `(px, py)` (O(1) local spatial-grid lookup).

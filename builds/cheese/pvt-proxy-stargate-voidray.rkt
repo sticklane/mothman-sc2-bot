@@ -12,8 +12,8 @@
    [15  gateway]
    [16  assimilator]
    [@gateway cybernetics-core]
+   [@started:cybernetics-core pylon #:placement proxy #:parallel #t]
    [@started:cybernetics-core assimilator #:total 2]
-   [@started:cybernetics-core pylon #:placement proxy]
    [@cyber stargate      #:placement proxy]
    [@cyber stalker 2]
    [@cyber warp-gate-research]
@@ -47,7 +47,7 @@
   (#:worker-cap 22
    #:max-bases 1
    #:proxy-kind off-path-mid
-   #:proxy-dispatch-sec 65.0
+   #:proxy-dispatch-sec 55.0
    #:proxy-workers 1
    #:proxy-buildings (pylon stargate shield-battery shield-battery)
    #:hit-trigger (#:min-combat-supply 10 #:min-sec 190.0 #:unit void-ray #:upgrade #f)

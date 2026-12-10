@@ -1068,10 +1068,12 @@
 
 (: safe-fl (-> Any Float Float))
 (define (safe-fl v default)
-  (if (real? v)
-      (let ([f (real->double-flonum v)])
-        (if (or (nan? f) (infinite? f)) default f))
-      default))
+  (cond
+    [(flonum? v) (if (fl= (fl- v v) 0.0) v default)]
+    [(real? v)
+     (let ([f (real->double-flonum v)])
+       (if (fl= (fl- f f) 0.0) f default))]
+    [else default]))
 
 (: safe-int (-> Any Integer Integer))
 (define (safe-int v default)

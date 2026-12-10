@@ -392,20 +392,26 @@
     [else 2.0]))            ; physics: 2.0t Psi Storm / Blinding Cloud radius
 
 (define (disruptor-phased-fp-entry? fe)
-  (or (eq? (fp-entry-sym fe) 'disruptor-phased)
-      (let ([u (fp-entry-unit fe)])
-        (and (hash? u)
-             (or (equal? (hash-ref u 'unit_type #f) 733) ; physics: SC2 733 DisruptorPhased
-                 (equal? (hash-ref u 'type-id #f) 733) ; physics: SC2 733 DisruptorPhased
-                 (equal? (hash-ref u 'unit-type-id #f) 733)))))) ; physics: SC2 733 DisruptorPhased
+  (define sym (fp-entry-sym fe))
+  (or (eq? sym 'disruptor-phased)
+      (and (not (fp-entry-bldg? fe))
+           (memq sym '(unknown unit other))
+           (let ([u (fp-entry-unit fe)])
+             (and (hash? u)
+                  (or (equal? (hash-ref u 'unit_type #f) 733) ; physics: SC2 733 DisruptorPhased
+                      (equal? (hash-ref u 'type-id #f) 733) ; physics: SC2 733 DisruptorPhased
+                      (equal? (hash-ref u 'unit-type-id #f) 733))))))) ; physics: SC2 733 DisruptorPhased
 
 (define (parasitic-bomb-dummy-fp-entry? fe)
-  (or (eq? (fp-entry-sym fe) 'parasitic-bomb-dummy)
-      (let ([u (fp-entry-unit fe)])
-        (and (hash? u)
-             (or (equal? (hash-ref u 'unit_type #f) 824) ; physics: SC2 824 ParasiticBombDummy
-                 (equal? (hash-ref u 'type-id #f) 824) ; physics: SC2 824 ParasiticBombDummy
-                 (equal? (hash-ref u 'unit-type-id #f) 824)))))) ; physics: SC2 824 ParasiticBombDummy
+  (define sym (fp-entry-sym fe))
+  (or (eq? sym 'parasitic-bomb-dummy)
+      (and (not (fp-entry-bldg? fe))
+           (memq sym '(unknown unit other))
+           (let ([u (fp-entry-unit fe)])
+             (and (hash? u)
+                  (or (equal? (hash-ref u 'unit_type #f) 824) ; physics: SC2 824 ParasiticBombDummy
+                      (equal? (hash-ref u 'type-id #f) 824) ; physics: SC2 824 ParasiticBombDummy
+                      (equal? (hash-ref u 'unit-type-id #f) 824))))))) ; physics: SC2 824 ParasiticBombDummy
 
 (define (extract-live-hazards fp cx cy effects #:units [units #f])
   (define-values (has-bbox? min-x max-x min-y max-y)
@@ -472,7 +478,10 @@
          (set! out (cons (list ax0 ay0 2.2 'purification-nova) out))] ; physics: 1.5t Nova + 0.7t margin
         [(and (parasitic-bomb-dummy-fp-entry? ae) (point-in-hazard-scan? ax0 ay0 3.0))
          (add-pbomb-if-new! ax0 ay0)]
-        [(and (unit-has-parasitic-bomb? (fp-entry-unit ae)) (point-in-hazard-scan? ax0 ay0 3.0))
+        [(and (not (fp-entry-bldg? ae))
+              (fp-entry-air? ae)
+              (unit-has-parasitic-bomb? (fp-entry-unit ae))
+              (point-in-hazard-scan? ax0 ay0 3.0))
          (add-pbomb-if-new! ax0 ay0)])))
   (when (and (list? units) (pair? units))
     (for ([u (in-list units)] #:when (unit-has-parasitic-bomb? u))
@@ -2528,9 +2537,31 @@
                  [else 0.0]))]
       [else (fl+ es (flmax 0.5 (fp-entry-sup ee)))]))) ; physics: >=0.5 minimum unit supply quantum
 
+(define (fp-visible-enemy-mobile-combat-supply fp)
+  (if (not (frame-perception? fp))
+      0.0
+      (let* ([eg (frame-perception-enemy-all-grid fp)]
+             [ev (spatial-grid-entries eg)])
+        (for/fold ([es 0.0]) ([i (in-range (spatial-grid-count eg))])
+          (define ee (vector-ref ev i))
+          (define esym (fp-entry-sym ee))
+          (define uh (fp-entry-unit ee))
+          (cond
+            [(or (fp-entry-bldg? ee)
+                 (hash-ref MICRO-ENDGAME-NOISE-SYMS esym #f)
+                 (memq esym '(scv probe drone drone-burrowed mule creep-tumor creep-tumor-burrowed creep-tumor-queen))
+                 (and (hash? uh)
+                      (or (eq? (hash-ref uh 'hallucination? (hash-ref uh 'is-hallucination #f)) #t)
+                          (eqv? (hash-ref uh 'alliance #f) 3)
+                          (eq? (hash-ref uh 'alliance #f) 'neutral)
+                          (eq? (hash-ref uh 'destructible? #f) #t))))
+             es]
+            [else (fl+ es (flmax 0.5 (fp-entry-sup ee)))]))))) ; physics: >=0.5 minimum mobile combat unit supply quantum
+
 (define (compute-convoy-anchor-paced-target fp sid st all-sq-tags raw-tx raw-ty home-x home-y
                                             #:nav-meta [nav-meta #f]
                                             #:believed-enemy-army-supply [bel-e-sup-arg #f])
+  (define frame-cp (if (frame-perception? fp) (frame-perception-frame fp) 0))
   (define eff-ally-sup
     (if (frame-perception? fp)
         (flmax (fp-ally-army-supply fp)
@@ -2538,6 +2569,28 @@
                  (define u (fp-ally-unit-by-tag fp t))
                  (if (hash? u) (fl+ as (to-fl (sc2-supply-cost (uh-sym u) 1) 0.0)) as)))
         0.0))
+  (define zero-army-endgame-cleanup?
+    (and (hash? nav-meta) (eq? (hash-ref nav-meta 'zero-army-endgame-cleanup? #f) #t)))
+  (define vis-enemy-mobile-combat-sup
+    (if (or zero-army-endgame-cleanup? (>= frame-cp 37632)) ; pro-data: lazy scan only when endgame closeout bypass can trigger
+        (fp-visible-enemy-mobile-combat-supply fp)
+        999.0)) ; physics: non-closeout sentinel avoids unnecessary enemy grid traversal
+  (define est-win-prob
+    (if (< frame-cp 37632)
+        0.0 ; physics: only needed for >=28:00 late-endgame-closeout-bypass?
+        (let ([nav-wp (and (hash? nav-meta) (hash-ref nav-meta 'est-win-prob #f))])
+          (cond
+            [(real? nav-wp) (to-fl nav-wp 0.0)]
+            [(not (frame-perception? fp)) 0.0]
+            [else
+             (define av (flmax (fl* eff-ally-sup 62.5) (fp-ally-army-val fp))) ; physics: 62.5 res/supply army value floor
+             (define ev (fp-enemy-visible-army-val fp))
+             (fl/ av (flmax 1.0 (fl+ av (flmax 150.0 ev))))])))) ; physics: win-prob proxy av / (av + max(150, ev))
+  (define late-endgame-closeout-bypass?
+    (and (>= frame-cp 37632) ; pro-data: >=28:00 (37632f) late-game closeout convoy bypass horizon
+         (fl>= eff-ally-sup 60.0) ; pro-data: >=60.0 allied combat supply decisive closeout floor
+         (fl< vis-enemy-mobile-combat-sup 8.0) ; pro-data: <8.0 visible enemy mobile combat supply
+         (fl>= est-win-prob 0.90))) ; governor-param: >=0.90 win probability releases convoy leash
   (define eff-bel-enemy-sup
     (cond
       [(real? bel-e-sup-arg) (to-fl bel-e-sup-arg 0.0)]
@@ -2554,9 +2607,13 @@
                    (memq sid '(main-army home-defense))
                    (memq st '(commit stage regroup))
                    (pair? all-sq-tags)))
-         ;; W43-P0-2 & W49-OPEN-3: Bypass 6.8t slow SiegeTank/Thor convoy leash during zero-army endgame cleanup or active winning endgame sweep!
+         ;; W43-P0-2, W49-OPEN-3 & W63-P1-3 (#5188634): Bypass slow SiegeTank/Thor convoy leash and
+         ;; Bio-Tank sync tether during zero-army endgame cleanup, winning endgame sweep, or >=28m winning closeout!
          (and (eq? sid 'main-army)
               (or (eq? (and (hash? nav-meta) (hash-ref nav-meta 'winning-endgame-sweep-active? #f)) #t)
+                  (and zero-army-endgame-cleanup?
+                       (fl< vis-enemy-mobile-combat-sup 6.0)) ; pro-data: <6.0 visible mobile enemy supply confirms zero-army cleanup
+                  late-endgame-closeout-bypass?
                   (and (eq? (if (hash? nav-meta) (hash-ref nav-meta 'zero-army-endgame-cleanup? #t) #t) #t)
                        (fl< eff-bel-enemy-sup 6.0) ; pro-data: <6.0 believed enemy army supply zero-army sweep threshold
                        (fl>= eff-ally-sup 40.0))))) ; pro-data: >=40.0 allied army supply fast building sweep threshold
@@ -2864,12 +2921,15 @@
             (define-values (vx vy) (uh-xy vu anc-x anc-y))
             (and (fl> (dist2d vx vy anc-x anc-y) 9.0) ; physics: >9.0t ahead of slower anchors
                  (fl< (dist2d vx vy raw-tx raw-ty) anc-obj-d))))
-        ;; W51-P1-5 (#5185645/#5186376): Terran Bio-Tank Push Synchronization Tether
+        ;; W51-P1-5 (#5185645/#5186376) & W63-P1-3 (#5188634): Terran Bio-Tank Push Synchronization Tether
         ;; In 'main-army with Bio + >=2 Siege Tanks (not breaching TH <=10t), NEVER let Bio alone release
-        ;; the convoy leash via 18t contact while Tanks remain outside their 13.0t firing umbrella!
+        ;; the convoy leash via 18t contact while Tanks remain outside their 13.0t firing umbrella,
+        ;; EXCEPT during zero-army endgame cleanup or late-game closeout (<8.0 visible enemy mobile combat supply)!
         (define bio-tank-sync-vec
           (and (eq? sid 'main-army)
                (memq st '(commit stage))
+               (not zero-army-endgame-cleanup?)
+               (not late-endgame-closeout-bypass?)
                (not enemy-breaching-th-10t?)
                (not enemy-siege-line-ahead?)
                (>= (length own-siege-tanks) 2) ; physics: >=2 friendly Siege Tanks establish 13.0t fire umbrella
@@ -2891,13 +2951,18 @@
                      (define-values (bx by) (uh-xy bu tk-x tk-y))
                      (and (fl> (dist2d bx by tk-x tk-y) 10.5) ; physics: >10.5t Bio separation ahead of friendly Tanks
                           (fl< (dist2d bx by raw-tx raw-ty) tk-obj-d))))
+                 (define endgame-zero-mobile-umbrella-release?
+                   (and (>= frame-cp 37632) ; pro-data: >=28:00 late-game closeout horizon
+                        (fl< vis-enemy-mobile-combat-sup 8.0))) ; pro-data: <8.0 visible enemy mobile combat supply releases umbrella hold
                  (and (or (not enemy-sieged-tank-18t?)
                           enemy-mobile-gnd-16t?
                           (and (eq? st 'commit)
-                               (>= (frame-perception-frame fp) 29568))) ; pro-data: >=22:00 (29568f) TvT closeout keeps Bio tethered to Tanks
+                               (>= frame-cp 29568) ; pro-data: >=22:00 (29568f) TvT closeout keeps Bio tethered to Tanks
+                               (not endgame-zero-mobile-umbrella-release?)))
                       (fl> tk-obj-d 10.5) ; physics: objective lies >10.5t ahead of friendly Tank centroid
                       (or bio-overext-105t?
-                          (not tk-umbrella-13t?))
+                          (and (not tk-umbrella-13t?)
+                               (not endgame-zero-mobile-umbrella-release?)))
                       (let* ([dx (fl- raw-tx tk-x)]
                              [dy (fl- raw-ty tk-y)]
                              [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
@@ -3298,11 +3363,26 @@
               (and u (or (unarmed-zerg-caster? u)
                          (and (eq? (uh-sym u) 'high-templar)
                               (fl< (to-fl (hash-ref u 'energy 0.0) 0.0) 75.0))))))) ; physics: only pure-caster sub-wave forces MOVE
+     (define burrowed-mine-melee-off?
+       (and fp
+            (eq? st 'stage)
+            (pair? tags)
+            (let-values ([(mc cc)
+                          (for/fold ([m 0] [c 0]) ([t (in-list tags)])
+                            (define u (fp-ally-unit-by-tag fp t))
+                            (cond
+                              [(not (hash? u)) (values m c)]
+                              [(memq (uh-sym u) MELEE-MINE-CHARGE-GATED-SYMS) (values (+ m 1) (+ c 1))]
+                              [else (values m (+ c 1))]))])
+              (and (> mc 0)
+                   (>= (* 2 mc) (max 1 cc)) ; governor-param: >=50% melee off-screen staging refuses A-move into mines
+                   (>= (length (undetected-burrowed-mines-near fp qx qy 12.0)) 2))))) ; physics: >=2 uncovered burrowed mines within 12.0t
      (define force-pure-move?
        (or all-unarmed-or-pure-caster?
            reinforce-holds-sub75-ht?
            urgent-retreat-off?
            home-def-muster-move-only?
+           burrowed-mine-melee-off?
            (and tank-standoff-off #t)
            (and harass-flank-wp #t)
            (and (eq? sid 'reinforce-staging) (< (length tags) 4)) ; pro-data: <4-tag high-supply reinforce dispatches via Move
@@ -6508,6 +6588,12 @@
                  (for/or ([ee (in-list enemy-entries)])
                    (and (not (fp-entry-bldg? ee)) (fp-entry-combat? ee))) ; physics: tether against live enemy combat army, not empty sweep buildings
                  (not (and (hash? nav-meta) (eq? (hash-ref nav-meta 'winning-endgame-sweep-active? #f) #t)))
+                 (not (and (hash? nav-meta)
+                           (eq? (hash-ref nav-meta 'zero-army-endgame-cleanup? #f) #t)
+                           (fl< (fp-visible-enemy-mobile-combat-supply fp) 6.0))) ; pro-data: <6.0 visible mobile enemy supply confirms zero-army cleanup
+                 (not (and (>= (frame-perception-frame fp) 37632) ; pro-data: >=28:00 late-game closeout convoy bypass
+                           (fl>= (fp-ally-army-supply fp) 60.0) ; pro-data: >=60.0 allied combat supply closeout floor
+                           (fl< (fp-visible-enemy-mobile-combat-supply fp) 8.0))) ; pro-data: <8.0 visible enemy mobile combat supply
                  (not (and (eq? (if (hash? nav-meta) (hash-ref nav-meta 'zero-army-endgame-cleanup? #t) #t) #t)
                            (fl< (fp-visible-enemy-combat-supply fp) 6.0) ; pro-data: <6.0 enemy combat supply zero-army endgame sweep
                            (fl>= (fp-ally-army-supply fp) 40.0))) ; pro-data: >=40.0 ally supply bypasses convoy leash during cleanup

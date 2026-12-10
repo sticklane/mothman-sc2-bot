@@ -55,6 +55,7 @@
          "worker-and-expand-governor.rkt")
 
 (provide plan-terran-addons!
+         detect-early-tvp-3gate-chargelot-rush?
          run-infra-scaler!)
 
 (define INFRA-BANK-FLUSH-PIVOT-MIN   350.0) ; physics: > 350M bank flushes into extra facilities over 36s
@@ -106,6 +107,63 @@
 
 (define INFRA-GAS-BANK-FLUSH-PIVOT   180.0) ; physics: > 180G Vespene bank flushes into tech facilities over 36s
 (define INFRA-LOW-GAS-DRAIN-FLOOR    0.85)  ; physics: < 0.85 G/s per-facility burn marks mineral-dominant Gate/Rax
+
+;; W62-P0-2D (#5189896) + W63-P0-2 (#5190006): Early < 5:45 TvP 1-3 base 3-Gate Chargelot / Zealot rush detector.
+;; Shared canonical detector imported by counter-comp-solver.rkt so both layers agree identically.
+(define (detect-early-tvp-3gate-chargelot-rush? input [enemy-dist #f])
+  (and (eq? (macro-step-input-race input) 'Terran)
+       (eq? (macro-step-input-enemy-race input) 'Protoss)
+       (< (macro-step-input-frame input) 7728) ; pro-data: W63-P0-2 < 5:45 (7728f @ 22.4fps) early 1-3 base 3-Gate Chargelot rush window (#5190006)
+       (let* ([owm (macro-step-input-owm input)]
+              [sum (cond [(opponent-world-summary? owm) owm]
+                         [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
+                         [else #f])]
+              [fp (macro-step-input-perception input)]
+              [kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
+              [ku (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
+              [conf-b (if sum (opponent-world-summary-confirmed-bases sum) 2)]
+              [gw-cnt (max (+ (ht-int kb 'gateway 0) (ht-int kb 'warp-gate 0))
+                           (if (frame-perception? fp)
+                               (+ (fp-enemy-count fp 'gateway) (fp-enemy-count fp 'warp-gate))
+                               0))]
+              [twilight-cnt (max (ht-int kb 'twilight-council 0)
+                                 (if (frame-perception? fp) (fp-enemy-count fp 'twilight-council) 0))]
+              [robo-cnt (max (ht-int kb 'robotics-facility 0)
+                             (if (frame-perception? fp) (fp-enemy-count fp 'robotics-facility) 0))]
+              [sg-cnt (max (ht-int kb 'stargate 0)
+                           (if (frame-perception? fp) (fp-enemy-count fp 'stargate) 0))]
+              [z-cnt (max (if (hash? enemy-dist) (ht-fl enemy-dist 'zealot 0.0) 0.0)
+                          (ht-fl (owm-calibrated-unit-counts owm) 'zealot 0.0)
+                          (exact->inexact (ht-int ku 'zealot 0))
+                          (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp 'zealot)) 0.0))]
+              [st-cnt (max (if (hash? enemy-dist) (ht-fl enemy-dist 'stalker 0.0) 0.0)
+                           (ht-fl (owm-calibrated-unit-counts owm) 'stalker 0.0)
+                           (exact->inexact (ht-int ku 'stalker 0))
+                           (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp 'stalker)) 0.0))]
+              [has-chg? (not (not (memq 'charge (owm-calibrated-upgrades owm))))])
+         (and (<= conf-b 3) ; pro-data: <= 3 Protoss bases (covers fast-3rd 3-Gate Chargelot timing #5190006)
+              (>= gw-cnt 3) ; pro-data: >= 3 Gateways/WarpGates confirms 3-Gate Zealot pressure
+              (or has-chg? ; physics: scouted Charge confirms Chargelot timing
+                  (>= z-cnt 6.0) ; physics: >= 6 Zealots confirms mass Zealot pressure even alongside Stalkers
+                  (and (>= z-cnt 4.0) (or (> twilight-cnt 0) (>= z-cnt st-cnt))) ; physics: >= 4 Zealots with Twilight or Zealot-led comp threatens Terran Bio
+                  (and (> twilight-cnt 0) (= robo-cnt 0) (= sg-cnt 0))))))) ; physics: 3+ Gate + Twilight with 0 Robo/SG signals Chargelot timing
+
+;; W63-P0-2 (#5187702): Early PvT anti-Tank Stargate/FleetBeacon window helper.
+(define (pvt-anti-tank-fb-due-helper? race enemy-race frame r-bases tot enemy-bc-cnt enemy-tank-cnt enemy-fac-cnt)
+  (and (eq? race 'Protoss)
+       (eq? enemy-race 'Terran)
+       (< enemy-bc-cnt 1.0)
+       (or (and (>= frame 11424) ; pro-data: W61-P0-2D >= 8:30 (11424f @ 22.4fps) PvT anti-Tank Tempest wing window
+                (>= r-bases 3) ; pro-data: >= 3 bases sustains Stargate -> FleetBeacon transition
+                (or (>= enemy-tank-cnt 5.0) ; physics: >= 5 Siege Tanks form overlapping 13t splash walls
+                    (and (>= enemy-fac-cnt 2) (>= enemy-tank-cnt 3.0)))) ; physics: >= 2 Factories + >= 3 Tanks predicts Tank wall escalation
+           (and (>= frame 8736) ; pro-data: W63-P0-2 >= 6:30 (8736f @ 22.4fps) early PvT anti-Tank FleetBeacon window (#5187702)
+                (or (and (>= r-bases 3) ; pro-data: >= 3 bases with >= 6 Siege Tanks pivots to FleetBeacon before 9:00
+                         (>= enemy-tank-cnt 6.0)) ; physics: >= 6 Siege Tanks lock down ground approaches
+                    (and (>= r-bases 2) ; pro-data: >= 2 bases with existing Stargate upgrades straight to FleetBeacon
+                         (> (count-equivalent-structures tot 'stargate) 0)
+                         (or (>= enemy-tank-cnt 5.0)
+                             (and (>= enemy-fac-cnt 2) (>= enemy-tank-cnt 4.0)))))))))
 
 ;; Returns `(values m-drain-sec g-drain-sec)` per facility on `family`, weighted by active `comp-mix`.
 (define (single-facility-drain-sec family comp-mix r-upgs)
@@ -1218,13 +1276,32 @@
      (define eff-gw (max 0 (- (count-equivalent-structures tot 'gateway) proxy-gw-discount)))
      (define has-robo? (> (count-equivalent-structures tot 'robotics-facility) 0))
      (define has-rbay? (> (count-equivalent-structures tot 'robotics-bay) 0))
+     (define en-cal-p (owm-calibrated-unit-counts owm))
+     (define en-kn-u-p (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+     (define en-kn-b-p (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+     (define (en-u-p s)
+       (max (ht-fl en-cal-p s 0.0)
+            (exact->inexact (ht-int en-kn-u-p s 0))
+            (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp s)) 0.0)))
+     (define pvt-tank-sg-exempt?
+       (pvt-anti-tank-fb-due-helper?
+        race
+        (macro-step-input-enemy-race input)
+        frame-p
+        r-bases
+        tot
+        (en-u-p 'battlecruiser)
+        (+ (en-u-p 'siege-tank) (en-u-p 'siege-tank-sieged))
+        (max (+ (ht-int en-kn-b-p 'factory 0) (ht-int en-kn-b-p 'factory-flying 0)
+                (if (frame-perception? fp) (+ (fp-enemy-count fp 'factory) (fp-enemy-count fp 'factory-flying)) 0))
+             (ht-int en-kn-b-p 'factory-techlab 0))))
      (when (and (< eff-gw 6) ; pro-data: enforce >= 6 Gateways foundation before opening 2nd independent tech branch
                 has-robo?)
        (define (protoss-redundant-tech? req)
          (define rid (ledger-request-id req))
          (and (memq (ledger-request-action-kind req) '(build morph-bldg))
               (not (upgrade-bay-or-prereq-exempt? rid))
-              (or (memq rid '(stargate fleet-beacon))
+              (or (and (not pvt-tank-sg-exempt?) (memq rid '(stargate fleet-beacon))) ; physics: W63-P0-2 never prune PvT anti-Tank Stargate/FleetBeacon (#5187702)
                   (and has-rbay? (memq rid '(templar-archive dark-shrine))))))
        (define rev-orders (reverse (resource-ledger-committed-orders ledger)))
        (define kept-orders
@@ -1622,27 +1699,35 @@
                                           race enemy-race frame sec ally-sup reserve-air-hunter-supply?)
   (define en-known-u
     (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
-  (define en-known-b-inf
-    (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
-  (define en-gw-cnt-inf
-    (max (+ (ht-int en-known-b-inf 'gateway 0) (ht-int en-known-b-inf 'warp-gate 0))
-         (if (frame-perception? fp)
-             (+ (fp-enemy-count fp 'gateway) (fp-enemy-count fp 'warp-gate))
-             0)))
-  (define en-zealot-cnt-inf
-    (max (ht-fl (owm-calibrated-unit-counts owm) 'zealot 0.0)
-         (exact->inexact (ht-int en-known-u 'zealot 0))
-         (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp 'zealot)) 0.0)))
-  (define en-charge-upg-inf?
-    (not (not (memq 'charge (owm-calibrated-upgrades owm)))))
   (define early-tvp-3gate-chargelot-rush?
-    (and (eq? race 'Terran)
-         (eq? enemy-race 'Protoss)
-         (< frame 6720) ; pro-data: W62-P0-2D < 5:00 (6720f @ 22.4fps) early 1-2 base 3-Gate Chargelot rush window (#5189896)
-         (<= (if sum (opponent-world-summary-confirmed-bases sum) 2) 2) ; pro-data: <= 2 Protoss bases
-         (>= en-gw-cnt-inf 3) ; pro-data: >= 3 Gateways/WarpGates confirms 3-Gate Zealot pressure
-         (or (>= en-zealot-cnt-inf 6.0) ; physics: >= 6 Zealots threatens early Terran Bio defense
-             en-charge-upg-inf?))) ; physics: scouted Charge before 5:00 confirms Chargelot timing
+    (detect-early-tvp-3gate-chargelot-rush? input))
+  ;; W63-P0-2 (#5190006): Defer greedy 3rd CC during early TvP 3-Gate Chargelot rush until
+  ;; Terran meets defensive Barracks (>= 3), Factory (>= 1), and Bunker (>= 1) floor.
+  (when (and early-tvp-3gate-chargelot-rush?
+             (not (eq? posture 'defend-worker-rush))
+             (>= t-bases 2) ; pro-data: never block Natural 2nd CC; defer greedy 3rd+ CC only
+             (not (and (>= (count-equivalent-structures tot 'barracks) 3) ; pro-data: >= 3 Barracks Bio backbone
+                       (>= (count-equivalent-structures tot 'factory) 1) ; pro-data: >= 1 Factory for Widow Mines
+                       (>= (count-equivalent-structures tot 'bunker) 1)))) ; physics: >= 1 front Bunker anchors Natural choke
+    (define rev-orders-cc (reverse (resource-ledger-committed-orders ledger)))
+    (define kept-orders-cc
+      (for/fold ([acc '()]) ([rq (in-list rev-orders-cc)])
+        (cond
+          [(and (eq? (ledger-request-id rq) 'command-center)
+                (eq? (ledger-request-action-kind rq) 'expand))
+           (refund-ledger-pruned-build! ledger rq)
+           acc]
+          [else (cons rq acc)])))
+    (set-resource-ledger-committed-orders! ledger kept-orders-cc)
+    (define cur-resvs-cc (resource-ledger-reservations ledger))
+    (define kept-rs-cc
+      (filter (lambda (rv)
+                (define rq (ledger-reservation-req rv))
+                (not (and (eq? (ledger-request-id rq) 'command-center)
+                          (eq? (ledger-request-action-kind rq) 'expand))))
+              cur-resvs-cc))
+    (when (< (length kept-rs-cc) (length cur-resvs-cc))
+      (rebuild-ledger-reservations! ledger kept-rs-cc)))
   (define en-reaper-cnt-inf
     (max (ht-int en-known-u 'reaper 0)
          (if (frame-perception? fp) (fp-enemy-count fp 'reaper) 0)))
@@ -1657,13 +1742,29 @@
                            (>= (+ en-reaper-cnt-inf
                                   (ht-int en-known-u 'marauder 0))
                                2))))))) ; pro-data: >= 2 1-base Reapers/Marauders requires 2-3 Gateways/Barracks
+  ;; W63-P0-2 (#5189242/#5189677/#5187702): Scale Protoss defend-rush WarpGate target smoothly
+  ;; by base/worker economy (~4-5 on 2b, ~7 on 3b >= 48w, ~9 on 4b >= 62w) instead of capping at 5,
+  ;; while keeping Skytoss (>= 40% Stargate share) capped at 5 so outer static defense & Stargates stay funded.
   (define pvz-2b-rush-def-gw-target
     (if (and (eq? race 'Protoss)
-             (eq? enemy-race 'Zerg)
              (eq? posture 'defend-rush)
-             (>= r-bases 2) ; pro-data: >= 2 bases PvZ defend-rush supports 4-5 WarpGates
-             (>= workers 28)) ; pro-data: >= 28 Probes funds 4-5 defensive Gateways
-        (if (>= workers 36) 5 4) ; pro-data: 4 Gateways at 28..35 Probes, 5 Gateways at >= 36 Probes
+             (>= r-bases 2) ; pro-data: >= 2 bases Protoss defend-rush scales WarpGates by base/worker economy
+             (or (eq? enemy-race 'Zerg) (>= r-bases 3)) ; pro-data: >= 2b PvZ or >= 3b any matchup scales defensive WarpGates
+             (>= workers 28)) ; pro-data: >= 28 Probes funds >= 4 defensive Gateways
+        (let* ([sg-share-def
+                (for/sum ([u (in-list '(phoenix void-ray oracle tempest carrier))])
+                  (ht-fl comp-mix u 0.0))]
+               [pro-gw-ref (pro-protoss-target-gateways r-bases workers sec)]
+               [base-gw-cap
+                (if (or (>= sg-share-def 0.40) ; pro-data: >= 40% Stargate share is Skytoss, keep defensive Gate cap at 5
+                        (>= (count-equivalent-structures tot 'stargate) 2) ; pro-data: >= 2 Stargates is active Skytoss transition
+                        (>= (+ (count-equivalent-structures tot 'stargate)
+                               (count-equivalent-structures tot 'robotics-facility))
+                            4)) ; pro-data: >= 4 Stargate+Robo tech facilities caps defensive Gateways at 6
+                    (if (>= r-bases 4) 6 5)
+                    (+ 1 (* 2 r-bases)))] ; pro-data: 5 on 2b, 7 on 3b, 9 on 4b, 11 on 5b
+               [econ-gw (inexact->exact (floor (/ (exact->inexact (+ workers 1)) 7.0)))]) ; physics: ~1 defensive WarpGate per 7 Probes (4@28w, 5@36w, 7@48w, 9@62w)
+          (clamp-int (min pro-gw-ref base-gw-cap econ-gw) 4 (min pro-gw-ref base-gw-cap)))
         0))
   (define rush-def-target-prod
     (max pvz-2b-rush-def-gw-target
@@ -1689,10 +1790,15 @@
         [(< cur-prim 2) INFRA-RUSH-DEFENSE-2ND-MIN]
         [(and early-tvp-3gate-chargelot-rush? (< cur-prim 3)) INFRA-RUSH-DEFENSE-2ND-MIN] ; physics: W62-P0-2D immediate 150M 3rd Barracks vs 3-Gate Chargelots
         [(< cur-prim 3) 200] ; physics: >= 200M leaves 50M defender liquidity on 3rd defensive Gate/Rax
-        [(and (> pvz-2b-rush-def-gw-target 0) (< cur-prim 5)) 225] ; physics: >= 225M funds 4th-5th PvZ defensive Gate without starving Zealot/Stalker
+        [(and (> pvz-2b-rush-def-gw-target 0) (< cur-prim 5)) 225] ; physics: >= 225M funds 4th-5th defensive Gate without starving Zealot/Stalker
+        [(and (> pvz-2b-rush-def-gw-target 5) (< cur-prim pvz-2b-rush-def-gw-target)) 275] ; physics: >= 275M scales 6th..9th defensive Gate on 3-4 bases
         [else           350])) ; physics: >= 350M on 4th defensive Gate/Rax preserves ready Tank/Medivac/Immortal liquidity
+    (define max-rush-pend-prim
+      (if (and (> pvz-2b-rush-def-gw-target 5) (>= (resource-ledger-avail-min ledger) 650)) ; physics: >= 650M bank on 3-4b defend-rush allows 2 concurrent Gates
+          2
+          1))
     (when (and (< cur-prim rush-def-target-prod)
-               (<= pend-prim 1)
+               (<= pend-prim max-rush-pend-prim)
                protoss-cyber-started-or-emergency?
                (tech-prereqs-ready? prim-sym rdy units r-upgs))
       (define pnode (lookup-sc2-tech-node prim-sym))
@@ -1739,7 +1845,17 @@
          (or (>= r-bases 2) (>= believed-enemy-prod 3)) ; pro-data: 1b defender vs >= 3 1b enemy prod still anchors front
          (<= enemy-est-bases-inf 1) ; pro-data: <= 1 enemy base confirms 1-base all-in pressure
          (>= sec 210.0))) ; pro-data: >= 210s (3:30) past standard natural window confirms 1-base pressure
-  (when proactive-1base-allin-inf?
+  (define proactive-tvp-chargelot-bunker?
+    (and early-tvp-3gate-chargelot-rush?
+         (not (memq posture '(defend-worker-rush cheese-commit)))
+         (>= r-bases 2) ; pro-data: >= 2 bases anchors Natural choke with front Bunker vs 3-Gate Chargelots (#5190006)
+         (or (>= (+ (count-equivalent-structures tot 'barracks)
+                    (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                              #:when (eq? (ledger-request-id r) 'barracks))
+                      (ledger-request-count r)))
+                 2) ; pro-data: secure >= 2 Barracks before spending 100M on front Bunker
+             (>= (resource-ledger-avail-min ledger) 250)))) ; physics: >= 250M funds 150M Barracks + 100M Bunker together
+  (when (or proactive-1base-allin-inf? proactive-tvp-chargelot-bunker?)
     (define static-sym-inf (race-static-ground-sym race))
     (define same-step-static-inf
       (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
@@ -1750,11 +1866,12 @@
            (ledger-request-count (ledger-reservation-req rv)))))
     (define have-static-inf (+ (count-equivalent-structures tot static-sym-inf) same-step-static-inf))
     (define target-static-inf
-      (if (or (>= sec 270.0) ; pro-data: >= 4:30 1-base all-in adds 2nd front Battery/Bunker
-              (>= believed-enemy-prod 3) ; pro-data: >= 3 1-base enemy facilities warrants 2 anchors
-              (eq? posture 'defend-rush)
-              (owm-control-signals-stopped-expanding? sig)
-              (and sum (opponent-world-summary-stopped-expanding? sum)))
+      (if (and proactive-1base-allin-inf?
+               (or (>= sec 270.0) ; pro-data: >= 4:30 1-base all-in adds 2nd front Battery/Bunker
+                   (>= believed-enemy-prod 3) ; pro-data: >= 3 1-base enemy facilities warrants 2 anchors
+                   (eq? posture 'defend-rush)
+                   (owm-control-signals-stopped-expanding? sig)
+                   (and sum (opponent-world-summary-stopped-expanding? sum))))
           2
           1))
     (define hold-min-for-core-robo-tl-inf?
@@ -2093,6 +2210,14 @@
       [(Protoss)
        (define eff-gw-now (max 0 (- (count-equivalent-structures tot 'gateway) proxy-gw-discount)))
        (define en-bc-2d (en-u-max-2d 'battlecruiser))
+       (define en-tank-2d (+ (en-u-max-2d 'siege-tank) (en-u-max-2d 'siege-tank-sieged)))
+       (define kn-b-p2d (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+       (define en-fac-2d
+         (max (+ (ht-int kn-b-p2d 'factory 0) (ht-int kn-b-p2d 'factory-flying 0)
+                 (if (frame-perception? fp) (+ (fp-enemy-count fp 'factory) (fp-enemy-count fp 'factory-flying)) 0))
+              (ht-int kn-b-p2d 'factory-techlab 0)))
+       (define pvt-tank-fb-2d?
+         (pvt-anti-tank-fb-due-helper? race enemy-race frame r-bases tot en-bc-2d en-tank-2d en-fac-2d))
        (define en-cap-sup-2d
          (+ (* 6.0 en-bc-2d) ; sc2-constant: 6 supply per Battlecruiser
             (* 6.0 (en-u-max-2d 'carrier)) ; sc2-constant: 6 supply per Carrier
@@ -2100,7 +2225,7 @@
             (* 4.0 (+ (en-u-max-2d 'brood-lord) (en-u-max-2d 'broodlord))) ; sc2-constant: 4 supply per Brood Lord
             (* 8.0 (en-u-max-2d 'mothership)))) ; sc2-constant: 8 supply per Mothership
        (or (and (>= r-bases 3) (< eff-gw-now 3)) ; pro-data: rebuild critically starved < 3 Gateways on 3+ bases before Forge
-           (and (or (>= en-bc-2d 2.0) (>= en-cap-sup-2d 12.0)) ; sc2-constant: >= 2 BCs / 12 cap-air sup prioritizes Fleet Beacon
+           (and (or (>= en-bc-2d 2.0) (>= en-cap-sup-2d 12.0) pvt-tank-fb-2d?) ; sc2-constant: >= 2 BCs / 12 cap-air / PvT heavy Tanks prioritizes Fleet Beacon
                 (= (count-equivalent-structures tot 'fleet-beacon) 0)
                 (tech-prereqs-ready? 'fleet-beacon rdy units r-upgs))
            (and (or (>= en-bc-2d 1.0) (>= en-cap-sup-2d 12.0)) ; sc2-constant: >= 1 BC / 12 cap-air sup prioritizes Stargate #2-#3
@@ -2299,6 +2424,15 @@
                             (+ (fp-enemy-count fp 'spire) (fp-enemy-count fp 'greater-spire))
                             0))
                      0))))
+       (define enemy-siege-tank-cnt-inf
+         (+ (en-u-max-inf 'siege-tank) (en-u-max-inf 'siege-tank-sieged)))
+       (define enemy-fac-cnt-inf
+         (max (+ (ht-int kn-b-inf 'factory 0) (ht-int kn-b-inf 'factory-flying 0)
+                 (if (frame-perception? fp) (+ (fp-enemy-count fp 'factory) (fp-enemy-count fp 'factory-flying)) 0))
+              (ht-int kn-b-inf 'factory-techlab 0)))
+       (define pvt-anti-tank-fb-inf?
+         (pvt-anti-tank-fb-due-helper?
+          race enemy-race frame r-bases tot enemy-bc-cnt-inf enemy-siege-tank-cnt-inf enemy-fac-cnt-inf))
        (define protoss-cap-sg-target
          (cond
            [(and pvz-anti-muta-infra?
@@ -2317,6 +2451,12 @@
            [(and protoss-confirmed-bc-or-cap-air?
                  (>= r-bases 2) ; pro-data: >= 2 bases scales immediately to 2 Stargates vs BC / >= 12 sup capital air
                  (or (>= rdy-assimilators 2) (>= (resource-ledger-avail-gas ledger) 150))) ; physics: >= 2 Assimilators or 150G bank funds Stargates
+            2]
+           [(and pvt-anti-tank-fb-inf?
+                 (>= r-bases 3) ; pro-data: W63-P0-2 >= 3 bases scales 2 Stargates once FleetBeacon active vs heavy Tanks (#5187702)
+                 (>= workers 44) ; pro-data: >= 44w economy sustains dual-Stargate Tempest production
+                 (> (count-equivalent-structures tot 'fleet-beacon) 0)
+                 (or (>= rdy-assimilators 3) (>= (resource-ledger-avail-gas ledger) 200))) ; physics: >= 3 Assimilators or 200G sustains 2 Stargates
             2]
            [(and (eq? race 'Protoss)
                  (>= r-bases 4) ; pro-data: >= 4 bases funds multi-Stargate capital-air counter production
@@ -2342,8 +2482,6 @@
             (* 2.0 (en-u-max-inf 'stalker)) ; sc2-constant: 2 supply per Stalker
             (* 4.0 (en-u-max-inf 'immortal)) ; sc2-constant: 4 supply per Immortal
             (* 6.0 (+ (en-u-max-inf 'colossus) (en-u-max-inf 'ultralisk) (en-u-max-inf 'thor))))) ; sc2-constant: 6 supply per T3 heavy ground
-       (define enemy-siege-tank-cnt-inf
-         (+ (en-u-max-inf 'siege-tank) (en-u-max-inf 'siege-tank-sieged)))
        ;; W58-P1-4C (#5185242): Continuous TvT multi-Factory Tank parity (>= 2 by 6:30 on >= 2b, 3 on 3b, 3..4 on >= 4b).
        (define tvt-tank-parity-fac-target
          (cond
@@ -2640,12 +2778,33 @@
                   [(< rax-share 0.35) (min 4 (+ 2 (quotient (max 0 (- r-bases 2)) 2)))] ; pro-data: 2..4 Barracks mixed Mech/Air
                   [else               (min 5 (+ 2 (sub1 r-bases)))])]
                [protoss-tech-heavy?
-                ;; Preserve Warp-Gate density (3 on 2b, >= 5 & 6..7 total on 3b, 5-6 on 4b, 6-8 on 5b)
-                (cond
-                  [(>= r-bases 5) (if (>= avail-m 1200.0) 8 6)] ; pro-data: 6..8 Warp-Gates alongside Stargate/Robo fleet
-                  [(= r-bases 4)  (if (or (>= workers 64) (>= avail-m 900.0)) 6 5)] ; pro-data: >= 5..6 Warp-Gates on 4 Nexuses
-                  [(= r-bases 3)  (max 5 (- 7 other-combat-facs))] ; pro-data: >= 5 Warp-Gates and >= 6..7 total production on 3 Nexuses
-                  [else           3])]
+                ;; W63-P0-2 (#5189242/#5189677/#5187702): Raise 3b/4b Gateway floors when sg-share < 0.40
+                ;; (6 on 3b, 8 on 4b) and amortize mineral float (+1 Gate per 350M > 650M, capped at
+                ;; pro-prim-cap) whenever supply < 188 so 3-4b Protoss converts mineral banks into army.
+                (let* ([pure-skytoss? (or (>= sg-share 0.40) ; pro-data: >= 40% Stargate share is true Skytoss
+                                          (>= (count-equivalent-structures tot 'stargate) 2) ; pro-data: >= 2 Stargates is active Skytoss fleet
+                                          (>= enemy-cap-air-sup-inf 12.0))] ; sc2-constant: >= 12 enemy capital-air supply prioritizes Stargates & outer static defense
+                       [base-gw-floor
+                        (cond
+                          [(>= r-bases 5) (if (not pure-skytoss?) 8 6)] ; pro-data: 6 Warp-Gates on 5b Skytoss, 8 on ground/Robo-heavy
+                          [(= r-bases 4)  (cond
+                                            [(not pure-skytoss?) 8] ; pro-data: 8 Warp-Gates on 4 Nexuses when sg-share < 0.40
+                                            [(or (>= workers 64) (>= avail-m 900.0)) 6] ; pro-data: >= 6 Warp-Gates on 4b Skytoss
+                                            [else 5])]
+                          [(= r-bases 3)  (if (not pure-skytoss?)
+                                              6 ; pro-data: 6 Warp-Gates on 3 Nexuses when sg-share < 0.40
+                                              (max 5 (- 7 other-combat-facs)))] ; pro-data: >= 5 Warp-Gates on 3b Skytoss
+                          [else           3])]
+                       [tech-gw-amort
+                        (if (and (not pure-skytoss?) ; pro-data: pure Skytoss (>= 40% SG / >= 3 SG) preserves minerals for Stargates & outer static defense
+                                 (< other-combat-facs 4) ; pro-data: < 4 Stargate+Robo tech facilities amortizes bank into Gateways
+                                 (< (macro-step-input-supply-used input) INFRA-TERRAN-RAX-MAXOUT-SUP) ; sc2-constant: < 188/200 open supply amortizes mineral bank
+                                 (not maxout-prim-amort-zero?))
+                            (inexact->exact (floor (/ (max 0.0 (- avail-m 650.0)) 350.0))) ; physics: +1 Gateway per 350M banked above 650M
+                            0)])
+                  (min (max pro-prim-cap base-gw-floor)
+                       INFRA-PRIM-PROD-BW-CAP
+                       (+ base-gw-floor tech-gw-amort)))]
                [else
                 (let ([prim-cap (if (eq? race 'Terran) terran-rax-income-cap INFRA-PRIM-PROD-BW-CAP)]
                       [stop-now? (or maxout-prim-amort-zero? terran-rax-stop-adding?)]
@@ -3175,11 +3334,13 @@
                  (when (or want-backbone-res? want-cap-sp2-res?)
                    (ledger-reserve! ledger (struct-copy ledger-request freq [tier 'T1-core])))))))
 
-         ;; Protoss Fleet Beacon unlock on >= 2 Battlecruisers or >= 12 capital-air supply (`#5186054`)
+         ;; Protoss Fleet Beacon unlock on >= 2 Battlecruisers, >= 12 capital-air supply (`#5186054`),
+         ;; or W63-P0-2 early PvT heavy Siege Tank Tempest pivot (`#5187702`)
          (when (and (eq? race 'Protoss)
-                    (>= r-bases 2) ; pro-data: >= 2 bases supports Fleet Beacon for Tempests vs mass BC / capital air
+                    (>= r-bases 2) ; pro-data: >= 2 bases supports Fleet Beacon for Tempests vs mass BC / capital air / heavy Tanks
                     (or (>= enemy-bc-cnt-inf 2.0) ; sc2-constant: >= 2 Battlecruisers demands Fleet Beacon Tempest transition
-                        (>= enemy-cap-air-sup-inf 12.0)) ; sc2-constant: >= 12 capital-air supply demands Fleet Beacon
+                        (>= enemy-cap-air-sup-inf 12.0) ; sc2-constant: >= 12 capital-air supply demands Fleet Beacon
+                        pvt-anti-tank-fb-inf?) ; physics: W63-P0-2 early PvT heavy Siege Tank Fleet Beacon transition (#5187702)
                     (tech-prereqs-ready? 'fleet-beacon rdy units r-upgs))
            (define same-step-fb
              (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
@@ -3207,9 +3368,14 @@
                                0.0
                                1
                                #f
-                               'protoss-capital-air-fleet-beacon))
+                               (if pvt-anti-tank-fb-inf?
+                                   'pvt-anti-tank-fleet-beacon
+                                   'protoss-capital-air-fleet-beacon)))
              (unless (ledger-try-commit! ledger fb-req)
-               (when (and (>= have-sg-with-step (min 2 (max 1 protoss-cap-sg-target))) ; pro-data: reserve Fleet Beacon once >= 2 Stargates exist
+               (when (and (>= have-sg-with-step
+                              (if pvt-anti-tank-fb-inf?
+                                  1 ; pro-data: W63-P0-2 reserve FleetBeacon immediately once 1st Stargate is ready vs heavy Tanks
+                                  (min 2 (max 1 protoss-cap-sg-target)))) ; pro-data: reserve Fleet Beacon once >= 2 Stargates exist
                           (<= (length (resource-ledger-reservations ledger)) 4)) ; governor-param: <= 4 escrows keeps Fleet Beacon active
                  (ledger-reserve! ledger fb-req))))))]
 

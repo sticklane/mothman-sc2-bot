@@ -178,19 +178,26 @@
      (define eqs (sc2-unit-equivalent-syms sym))
      (if (pair? eqs) eqs (list sym))]))
 
+(define *canon-struct-eq-cache* (make-hasheq))
+(define *canon-unit-eq-cache* (make-hasheq))
+
 (define (count-equivalent-structures bldg-ht sym)
   (if (not (hash? bldg-ht))
       0
-      (for/sum ([s (in-list (remove-duplicates (canonical-structure-equivalents sym)))])
-        (define v (hash-ref bldg-ht s 0))
-        (if (real? v) (max 0 (inexact->exact (floor v))) 0))))
+      (let ([eqs (hash-ref! *canon-struct-eq-cache* sym
+                            (lambda () (remove-duplicates (canonical-structure-equivalents sym))))])
+        (for/sum ([s (in-list eqs)])
+          (define v (hash-ref bldg-ht s 0))
+          (if (real? v) (max 0 (inexact->exact (floor v))) 0)))))
 
 (define (count-equivalent-units unit-ht sym)
   (if (not (hash? unit-ht))
       0
-      (for/sum ([s (in-list (remove-duplicates (canonical-unit-equivalents sym)))])
-        (define v (hash-ref unit-ht s 0))
-        (if (real? v) (max 0 (inexact->exact (floor v))) 0))))
+      (let ([eqs (hash-ref! *canon-unit-eq-cache* sym
+                            (lambda () (remove-duplicates (canonical-unit-equivalents sym))))])
+        (for/sum ([s (in-list eqs)])
+          (define v (hash-ref unit-ht s 0))
+          (if (real? v) (max 0 (inexact->exact (floor v))) 0)))))
 
 (define (upgrade-satisfied? sym upg-list)
   (and (list? upg-list)

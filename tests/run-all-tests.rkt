@@ -69,7 +69,12 @@
     "w35-runtime-ports-test.rkt"
     "w36-runtime-perf-and-creep-test.rkt"
     "w40-squad-cohesion-test.rkt"
-    "w40-combat-sim-turtle-test.rkt"))
+    "w40-combat-sim-turtle-test.rkt"
+    "bo-executor-test.rkt"
+    "infra-scaler-test.rkt"
+    "squad-abilities-test.rkt"
+    "squad-micro-test.rkt"
+    "squad-registry-test.rkt"))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))

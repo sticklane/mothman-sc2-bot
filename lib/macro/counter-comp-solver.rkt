@@ -31,7 +31,9 @@
          "resource-ledger.rkt"
          (only-in "bo-executor.rkt" fp-home-threat-values fp-inner-home-threat-values)
          "worker-and-expand-governor.rkt"
-         (only-in "infra-scaler.rkt" plan-terran-addons!))
+         (only-in "infra-scaler.rkt"
+                  plan-terran-addons!
+                  detect-early-tvp-3gate-chargelot-rush?))
 
 (provide (struct-out counter-comp-outcome)
          build-believed-enemy-distribution
@@ -48,6 +50,7 @@
          ally-mobile-flyer-aa-supply
          suspect-terran-corner-float?
          idle-core-tech-unit-min-headroom
+         detect-early-tvp-3gate-chargelot-rush?
          ALL-SOLVER-UPGRADES
          run-counter-comp-solver!)
 
@@ -750,28 +753,8 @@
        (or (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases)
            (>= (tvp-emp-shield-ball-supply enemy-dist) 24.0)))) ; physics: >= 24.0 supply Stalker/Immortal/Carrier shield ball
 
-;; W62-P0-2D (#5189896): Early < 5:00 TvP 1-2 base 3-Gate Chargelot / Zealot rush detector.
-(define (detect-early-tvp-3gate-chargelot-rush? input enemy-dist)
-  (and (eq? (macro-step-input-race input) 'Terran)
-       (eq? (macro-step-input-enemy-race input) 'Protoss)
-       (< (macro-step-input-frame input) 6720) ; pro-data: < 5:00 (6720f @ 22.4fps) early 3-Gate Chargelot rush window
-       (let* ([owm (macro-step-input-owm input)]
-              [sum (resolve-owm-summary owm)]
-              [fp (macro-step-input-perception input)]
-              [kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
-              [ku (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
-              [conf-b (if sum (opponent-world-summary-confirmed-bases sum) 2)]
-              [gw-cnt (max (+ (ht-int kb 'gateway 0) (ht-int kb 'warp-gate 0))
-                           (if (frame-perception? fp)
-                               (+ (fp-enemy-count fp 'gateway) (fp-enemy-count fp 'warp-gate))
-                               0))]
-              [z-cnt (max (ht-fl enemy-dist 'zealot 0.0)
-                          (exact->inexact (ht-int ku 'zealot 0))
-                          (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp 'zealot)) 0.0))]
-              [has-chg? (not (not (memq 'charge (owm-calibrated-upgrades owm))))])
-         (and (<= conf-b 2) ; pro-data: <= 2 Protoss bases
-              (>= gw-cnt 3) ; pro-data: >= 3 Gateways/WarpGates confirms 3-Gate all-in
-              (or (>= z-cnt 6.0) has-chg?))))) ; physics: >= 6 Zealots or Charge confirms Chargelot timing
+;; W62-P0-2D (#5189896) + W63-P0-2 (#5190006): `detect-early-tvp-3gate-chargelot-rush?` is imported
+;; from `infra-scaler.rkt` and re-exported so both stages share one canonical detector.
 
 ;; W62-P0-2A (#5188648/#5188744): Circuit breaker for repeatedly committed upgrades that fail to
 ;; enter `researched-upgrades` or `pending-upgrades` (prevents blocked Armory upgrades starving T1-core units).
@@ -1006,29 +989,35 @@
 
 ;; Effective weapon range of `atk` against `tgt`, accounting for modal siege/payload units
 ;; and tall Cliff-Walk Colossus air targetability.
+(define *eff-eng-range-cache* (make-hasheq))
 (define (effective-engagement-range atk tgt)
-  (define tgt-fly? (or (unit-stat-bool tgt 'flying?) (sc2-unit-is-flying-sym? tgt)))
-  (define tgt-tall-colossus? (eq? tgt 'colossus))
-  (case atk
-    [(siege-tank)      (if tgt-fly? 0.0 13.0)] ; physics: Sieged Crucio cannon 13.0t ground range
-    [(thor)            (if tgt-fly? 11.0 7.0)] ; physics: 11.0t High Impact Payload air, 7.0t Thor Hammer ground
-    [(liberator)       (if tgt-fly? 5.0 10.0)] ; physics: Defender Mode 10.0t ground, 5.0t Lexuga air
-    [(lurker)          (if tgt-fly? 0.0 9.0)]  ; physics: Burrowed Lurker 8-10t spines
-    [(disruptor)       (if tgt-fly? 0.0 13.5)] ; physics: Purification Nova 13.5t cast reach
-    [(viper)           9.0]                    ; physics: Abduct 9.0t / Blinding Cloud 11.0t
-    [(infestor)        10.0]                   ; physics: Fungal Growth 10.0t
-    [(high-templar)    (if tgt-fly? 9.0 9.0)]  ; physics: Psi Storm 9.0t / Feedback 10.0t
-    [(raven)           10.0]                   ; physics: 9t Interference Matrix / 10t Anti-Armor Missile
-    [(ghost)           (if tgt-fly? 6.0 10.0)] ; physics: EMP / Steady Targeting 10.0t
-    [(ravager)         (if tgt-fly? 0.0 8.0)]  ; physics: 6.0t attack + 9.0t Corrosive Bile
-    [else
-     (define canon (if (eq? atk 'viking-fighter) 'viking atk))
-     (define gr (unit-stat-fl canon 'ground-range 0.0))
-     (define ar (unit-stat-fl canon 'air-range 0.0))
-     (cond
-       [tgt-fly? ar]
-       [tgt-tall-colossus? (max gr ar)]
-       [else gr])]))
+  (define inner (hash-ref! *eff-eng-range-cache* atk (lambda () (make-hasheq))))
+  (hash-ref!
+   inner
+   tgt
+   (lambda ()
+     (define tgt-fly? (or (unit-stat-bool tgt 'flying?) (sc2-unit-is-flying-sym? tgt)))
+     (define tgt-tall-colossus? (eq? tgt 'colossus))
+     (case atk
+       [(siege-tank)      (if tgt-fly? 0.0 13.0)] ; physics: Sieged Crucio cannon 13.0t ground range
+       [(thor)            (if tgt-fly? 11.0 7.0)] ; physics: 11.0t High Impact Payload air, 7.0t Thor Hammer ground
+       [(liberator)       (if tgt-fly? 5.0 10.0)] ; physics: Defender Mode 10.0t ground, 5.0t Lexuga air
+       [(lurker)          (if tgt-fly? 0.0 9.0)]  ; physics: Burrowed Lurker 8-10t spines
+       [(disruptor)       (if tgt-fly? 0.0 13.5)] ; physics: Purification Nova 13.5t cast reach
+       [(viper)           9.0]                    ; physics: Abduct 9.0t / Blinding Cloud 11.0t
+       [(infestor)        10.0]                   ; physics: Fungal Growth 10.0t
+       [(high-templar)    (if tgt-fly? 9.0 9.0)]  ; physics: Psi Storm 9.0t / Feedback 10.0t
+       [(raven)           10.0]                   ; physics: 9t Interference Matrix / 10t Anti-Armor Missile
+       [(ghost)           (if tgt-fly? 6.0 10.0)] ; physics: EMP / Steady Targeting 10.0t
+       [(ravager)         (if tgt-fly? 0.0 8.0)]  ; physics: 6.0t attack + 9.0t Corrosive Bile
+       [else
+        (define canon (if (eq? atk 'viking-fighter) 'viking atk))
+        (define gr (unit-stat-fl canon 'ground-range 0.0))
+        (define ar (unit-stat-fl canon 'air-range 0.0))
+        (cond
+          [tgt-fly? ar]
+          [tgt-tall-colossus? (max gr ar)]
+          [else gr])]))))
 
 (define (effective-splash-radius atk)
   (case atk
@@ -1039,68 +1028,78 @@
      (define canon (if (eq? atk 'viking-fighter) 'viking atk))
      (unit-stat-fl canon 'splash-radius 0.0)]))
 
+(define *eff-weapon-dps-cache* (make-hasheq))
 (define (effective-weapon-dps atk tgt atk-lvl tgt-arm-lvl tgt-sh-lvl)
-  (case atk
-    [(siege-tank)
-     (+ (* 0.30 (compute-exact-weapon-dps-vs-target 'siege-tank tgt
-                                                    #:attacker-upgrades atk-lvl
-                                                    #:target-armor-upg tgt-arm-lvl
-                                                    #:target-shield-upg tgt-sh-lvl))
-        (* 0.70 (compute-exact-weapon-dps-vs-target 'siege-tank-sieged tgt
-                                                    #:attacker-upgrades atk-lvl
-                                                    #:target-armor-upg tgt-arm-lvl
-                                                    #:target-shield-upg tgt-sh-lvl)))]
-    [(thor)
-     (max (compute-exact-weapon-dps-vs-target 'thor tgt
+  (define inner1 (hash-ref! *eff-weapon-dps-cache* atk (lambda () (make-hasheq))))
+  (define inner2 (hash-ref! inner1 tgt (lambda () (make-hasheqv))))
+  (define lkey (bitwise-ior atk-lvl
+                            (arithmetic-shift tgt-arm-lvl 4) ; governor-param: 4-bit upgrade level packing
+                            (arithmetic-shift tgt-sh-lvl 8))) ; governor-param: 8-bit shield upgrade packing
+  (hash-ref!
+   inner2
+   lkey
+   (lambda ()
+     (case atk
+       [(siege-tank)
+        (+ (* 0.30 (compute-exact-weapon-dps-vs-target 'siege-tank tgt
+                                                       #:attacker-upgrades atk-lvl
+                                                       #:target-armor-upg tgt-arm-lvl
+                                                       #:target-shield-upg tgt-sh-lvl))
+           (* 0.70 (compute-exact-weapon-dps-vs-target 'siege-tank-sieged tgt
+                                                       #:attacker-upgrades atk-lvl
+                                                       #:target-armor-upg tgt-arm-lvl
+                                                       #:target-shield-upg tgt-sh-lvl)))]
+       [(thor)
+        (max (compute-exact-weapon-dps-vs-target 'thor tgt
+                                                 #:attacker-upgrades atk-lvl
+                                                 #:target-armor-upg tgt-arm-lvl
+                                                 #:target-shield-upg tgt-sh-lvl)
+             (compute-exact-weapon-dps-vs-target 'thor-ap tgt
+                                                 #:attacker-upgrades atk-lvl
+                                                 #:target-armor-upg tgt-arm-lvl
+                                                 #:target-shield-upg tgt-sh-lvl))]
+       [(liberator)
+        (+ (* 0.68 (compute-exact-weapon-dps-vs-target 'liberator tgt
+                                                       #:attacker-upgrades atk-lvl
+                                                       #:target-armor-upg tgt-arm-lvl
+                                                       #:target-shield-upg tgt-sh-lvl))
+           (* 0.32 (compute-exact-weapon-dps-vs-target 'liberator-ag tgt ; physics: 0.32 stationary Defender circle uptime
+                                                       #:attacker-upgrades atk-lvl
+                                                       #:target-armor-upg tgt-arm-lvl
+                                                       #:target-shield-upg tgt-sh-lvl)))]
+       [(widow-mine)
+        (min 4.31 ; physics: LotV 29s Sentinel Missile cycle = 125 / 29.0s = 4.31 DPS
+             (compute-exact-weapon-dps-vs-target 'widow-mine-burrowed tgt
+                                                 #:attacker-upgrades atk-lvl
+                                                 #:target-armor-upg tgt-arm-lvl
+                                                 #:target-shield-upg tgt-sh-lvl))]
+       [(lurker)
+        (compute-exact-weapon-dps-vs-target 'lurker-burrowed tgt
+                                            #:attacker-upgrades atk-lvl
+                                            #:target-armor-upg tgt-arm-lvl
+                                            #:target-shield-upg tgt-sh-lvl)]
+       [(viking-fighter)
+        (compute-exact-weapon-dps-vs-target 'viking tgt
+                                            #:attacker-upgrades atk-lvl
+                                            #:target-armor-upg tgt-arm-lvl
+                                            #:target-shield-upg tgt-sh-lvl)]
+       [(void-ray)
+        (define base-vr
+          (compute-exact-weapon-dps-vs-target 'void-ray tgt
                                               #:attacker-upgrades atk-lvl
                                               #:target-armor-upg tgt-arm-lvl
-                                              #:target-shield-upg tgt-sh-lvl)
-          (compute-exact-weapon-dps-vs-target 'thor-ap tgt
-                                              #:attacker-upgrades atk-lvl
-                                              #:target-armor-upg tgt-arm-lvl
-                                              #:target-shield-upg tgt-sh-lvl))]
-    [(liberator)
-     (+ (* 0.68 (compute-exact-weapon-dps-vs-target 'liberator tgt
-                                                    #:attacker-upgrades atk-lvl
-                                                    #:target-armor-upg tgt-arm-lvl
-                                                    #:target-shield-upg tgt-sh-lvl))
-        (* 0.32 (compute-exact-weapon-dps-vs-target 'liberator-ag tgt ; physics: 0.32 stationary Defender circle uptime
-                                                    #:attacker-upgrades atk-lvl
-                                                    #:target-armor-upg tgt-arm-lvl
-                                                    #:target-shield-upg tgt-sh-lvl)))]
-    [(widow-mine)
-     (min 4.31 ; physics: LotV 29s Sentinel Missile cycle = 125 / 29.0s = 4.31 DPS
-          (compute-exact-weapon-dps-vs-target 'widow-mine-burrowed tgt
-                                              #:attacker-upgrades atk-lvl
-                                              #:target-armor-upg tgt-arm-lvl
-                                              #:target-shield-upg tgt-sh-lvl))]
-    [(lurker)
-     (compute-exact-weapon-dps-vs-target 'lurker-burrowed tgt
-                                         #:attacker-upgrades atk-lvl
-                                         #:target-armor-upg tgt-arm-lvl
-                                         #:target-shield-upg tgt-sh-lvl)]
-    [(viking-fighter)
-     (compute-exact-weapon-dps-vs-target 'viking tgt
-                                         #:attacker-upgrades atk-lvl
-                                         #:target-armor-upg tgt-arm-lvl
-                                         #:target-shield-upg tgt-sh-lvl)]
-    [(void-ray)
-     (define base-vr
-       (compute-exact-weapon-dps-vs-target 'void-ray tgt
-                                           #:attacker-upgrades atk-lvl
-                                           #:target-armor-upg tgt-arm-lvl
-                                           #:target-shield-upg tgt-sh-lvl))
-     (define armored-air-tgt?
-       (memq tgt '(battlecruiser tempest carrier void-ray brood-lord viking viking-fighter corruptor
-                   liberator liberator-ag)))
-     (if armored-air-tgt?
-         (+ base-vr 9.0) ; physics: Prismatic Alignment +6 vs Armored air / 0.36s (~55% active duty cycle)
-         base-vr)]
-    [else
-     (compute-exact-weapon-dps-vs-target atk tgt
-                                         #:attacker-upgrades atk-lvl
-                                         #:target-armor-upg tgt-arm-lvl
-                                         #:target-shield-upg tgt-sh-lvl)]))
+                                              #:target-shield-upg tgt-sh-lvl))
+        (define armored-air-tgt?
+          (memq tgt '(battlecruiser tempest carrier void-ray brood-lord viking viking-fighter corruptor
+                      liberator liberator-ag)))
+        (if armored-air-tgt?
+            (+ base-vr 9.0) ; physics: Prismatic Alignment +6 vs Armored air / 0.36s (~55% active duty cycle)
+            base-vr)]
+       [else
+        (compute-exact-weapon-dps-vs-target atk tgt
+                                            #:attacker-upgrades atk-lvl
+                                            #:target-armor-upg tgt-arm-lvl
+                                            #:target-shield-upg tgt-sh-lvl)]))))
 
 (define *upg-substr-rx-cache* (make-hash))
 (define (upgrade-level-from-syms upgs substr)
@@ -2763,14 +2762,23 @@
        (define e-factory-cnt-sc
          (max (+ (eb-cnt-sc 'factory) (eb-cnt-sc 'factory-flying))
               (eb-cnt-sc 'factory-techlab))) ; physics: deduplicate Factory + attached TechLab add-on
+       (define pvt-has-sg-sc?
+         (> (count-equivalent-structures eff-bldgs-sc 'stargate) 0))
        (define pvt-late-heavy-tank-sc?
          (and (eq? race 'Protoss)
               (eq? (macro-step-input-enemy-race input) 'Terran)
-              (>= (macro-step-input-frame input) 11424) ; pro-data: W61-P0-2D >= 8:30 (11424f @ 22.4fps) PvT anti-Tank Skytoss wing window (#5187711)
-              (>= r-bases-est 3) ; pro-data: >= 3 bases sustains Stargate -> Fleet Beacon -> Tempest transition
-              (or (>= e-tank-cnt-sc 5.0) ; physics: >= 5 Siege Tanks form overlapping 13t ground-denial splash walls
-                  (and (>= e-factory-cnt-sc 2) (>= e-tank-cnt-sc 3.0))) ; physics: >= 2 Factories + >= 3 Tanks predicts 15..30 Tank wall escalation
-              (< e-bc-confirmed-sc 1.0)))
+              (< e-bc-confirmed-sc 1.0)
+              (or (and (>= (macro-step-input-frame input) 11424) ; pro-data: W61-P0-2D >= 8:30 (11424f @ 22.4fps) PvT anti-Tank Skytoss wing window (#5187711)
+                       (>= r-bases-est 3) ; pro-data: >= 3 bases sustains Stargate -> Fleet Beacon -> Tempest transition
+                       (or (>= e-tank-cnt-sc 5.0) ; physics: >= 5 Siege Tanks form overlapping 13t ground-denial splash walls
+                           (and (>= e-factory-cnt-sc 2) (>= e-tank-cnt-sc 3.0)))) ; physics: >= 2 Factories + >= 3 Tanks predicts 15..30 Tank wall escalation
+                  (and (>= (macro-step-input-frame input) 8736) ; pro-data: W63-P0-2 >= 6:30 (8736f @ 22.4fps) early PvT anti-Tank FleetBeacon/Tempest window (#5187702)
+                       (or (and (>= r-bases-est 3) ; pro-data: >= 3 bases with >= 6 Siege Tanks pivots to Tempests before 9:00
+                                (>= e-tank-cnt-sc 6.0)) ; physics: >= 6 Siege Tanks establish overlapping 13t splash lock
+                           (and (>= r-bases-est 2) ; pro-data: >= 2 bases with existing Stargate upgrades straight to FleetBeacon
+                                pvt-has-sg-sc?
+                                (or (>= e-tank-cnt-sc 5.0)
+                                    (and (>= e-factory-cnt-sc 2) (>= e-tank-cnt-sc 4.0)))))))))
        (define protoss-anti-tank-mult
          (if (and (eq? race 'Protoss)
                   (or (>= e-tank-cnt-sc 4.0) ; physics: >= 4 Sieged Tanks shred 3t Archons across 13t splash arc
@@ -2907,6 +2915,15 @@
                        [(archon)    (+ 1.0 (* 0.35 pvp-stalker-press-sc))] ; physics: non-Armored 350-shield Archon negates Stalker/Immortal Armored bonus
                        [(colossus)  (+ 1.0 (* 0.28 pvp-stalker-press-sc))] ; physics: sustained 9t Colossus DPS behind Stalker/Immortal core
                        [(disruptor) (/ 1.0 (+ 1.0 (* 2.20 pvp-stalker-press-sc)))] ; physics: Blink Stalkers blink out of Nova & snipe fragile Disruptors
+                       [(high-templar)
+                        ;; W63-P0-2 (#5189677): Smooth continuous HT suppression vs >= 40% mass Blink Stalkers
+                        ;; past a small HT/army baseline so gas flows into Stalkers/Immortals/Archons/Colossi.
+                        (if (>= enemy-stalker-share-sc 0.40) ; physics: >= 40% mass Blink Stalkers focus-fires fragile 80-EHP HTs
+                            (let* ([ally-ht-sup-sc (* 2.0 (exact->inexact (count-equivalent-units units 'high-templar)))] ; sc2-constant: 2.0 supply per High Templar
+                                   [ht-base-sup (clamp-fl (* 0.05 tot-ally-sup) 2.0 4.0)] ; physics: <= 5% combat supply (1..2 HT) fragile caster baseline
+                                   [ht-excess (max 0.0 (- (/ ally-ht-sup-sc ht-base-sup) 0.5))]) ; physics: smooth continuous HT/army excess ratio
+                              (clamp-fl (/ 1.0 (+ 1.0 (* (+ 1.50 pvp-stalker-press-sc) ht-excess 2.0))) 0.25 1.0)) ; physics: continuous suppression past baseline HTs
+                            1.0)]
                        [else        1.0])
                      1.0)])
            (* base-splash ht-defer-mult pvp-stalker-core-mult)))
@@ -3557,14 +3574,25 @@
        (and (eq? race 'Protoss)
             (>= e-bc-cnt-cm 1.0)
             (not pvt-cvw-mech-cm?))) ; physics: >= 1 Battlecruiser pins anti-BC core (drops VoidRay when Terran Thor/Viking/CVW Mech active)
+     (define protoss-has-sg-cm?
+       (and (hash? ready-bldgs)
+            (> (count-equivalent-structures ready-bldgs 'stargate) 0)))
      (define protoss-late-anti-tank-wing-cm?
        (and (eq? race 'Protoss)
-            (or (>= e-tank-cnt-cm 5.0) ; physics: W61-P0-2D >= 5 Siege Tanks past 8:30 pins Tempest/Carrier wing (#5187711)
-                (and (>= enemy-factory-cnt 2) (>= e-tank-cnt-cm 3.0))) ; physics: >= 2 Factories + >= 3 Tanks predicts Tank wall escalation
             (< e-bc-cnt-cm 1.0)
-            (or (not (hash? ready-bldgs))
-                (>= (count-equivalent-structures ready-bldgs 'nexus) 3)) ; pro-data: >= 3 bases sustains Stargate->FleetBeacon wing
-            (or (= frame 0) (>= frame 11424)))) ; pro-data: >= 8:30 (11424f @ 22.4fps) PvT anti-Tank air-wing window
+            (or (and (or (>= e-tank-cnt-cm 5.0) ; physics: W61-P0-2D >= 5 Siege Tanks past 8:30 pins Tempest/Carrier wing (#5187711)
+                         (and (>= enemy-factory-cnt 2) (>= e-tank-cnt-cm 3.0))) ; physics: >= 2 Factories + >= 3 Tanks predicts Tank wall escalation
+                     (or (not (hash? ready-bldgs))
+                         (>= (count-equivalent-structures ready-bldgs 'nexus) 3)) ; pro-data: >= 3 bases sustains Stargate->FleetBeacon wing
+                     (or (= frame 0) (>= frame 11424))) ; pro-data: >= 8:30 (11424f @ 22.4fps) PvT anti-Tank air-wing window
+                (and (or (= frame 0) (>= frame 8736)) ; pro-data: W63-P0-2 >= 6:30 (8736f @ 22.4fps) early PvT anti-Tank Tempest pivot (#5187702)
+                     (or (and (>= e-tank-cnt-cm 6.0) ; physics: >= 6 Siege Tanks on >= 3 bases pins Tempest before 9:00
+                              (or (not (hash? ready-bldgs))
+                                  (>= (count-equivalent-structures ready-bldgs 'nexus) 3)))
+                         (and protoss-has-sg-cm?
+                              (>= (count-equivalent-structures ready-bldgs 'nexus) 2) ; pro-data: >= 2 bases with ready Stargate upgrades straight to FleetBeacon
+                              (or (>= e-tank-cnt-cm 5.0)
+                                  (and (>= enemy-factory-cnt 2) (>= e-tank-cnt-cm 4.0)))))))))
      (define protoss-anti-muta-pin-cm?
        (and (eq? race 'Protoss)
             (or (>= (ht-fl enemy-dist 'mutalisk 0.0) 3.0) ; physics: W61-P0-2E >= 3 Mutalisks pins Phoenix + Stalker AA (#5189894)
@@ -5812,14 +5840,23 @@
     (if zvp-corruptor-floor-active?
         (* 1.50 zvp-cap-col-sup-pre) ; physics: smooth 1.5x Corruptor AA supply floor vs enemy capital-air + Colossus supply
         0.0))
+  (define pvt-has-sg-main?
+    (> (count-equivalent-structures tot 'stargate) 0))
   (define pvt-late-heavy-tank-main?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Terran)
-         (>= frame 11424) ; pro-data: W61-P0-2D >= 8:30 (11424f @ 22.4fps) PvT anti-Tank Tempest/Carrier wing window (#5187711)
-         (>= r-bases 3) ; pro-data: >= 3 bases sustains Stargate -> Fleet Beacon -> Tempest transition
-         (or (>= e-tank-cnt-pre 5.0) ; physics: >= 5 Siege Tanks form overlapping 13t ground-denial splash walls
-             (and (>= e-factory-cnt-pre 2) (>= e-tank-cnt-pre 3.0))) ; physics: >= 2 Factories + >= 3 Tanks predicts 15..30 Tank wall escalation
-         (< (confirmed-enemy-bc-count input enemy-dist) 1.0)))
+         (< (confirmed-enemy-bc-count input enemy-dist) 1.0)
+         (or (and (>= frame 11424) ; pro-data: W61-P0-2D >= 8:30 (11424f @ 22.4fps) PvT anti-Tank Tempest/Carrier wing window (#5187711)
+                  (>= r-bases 3) ; pro-data: >= 3 bases sustains Stargate -> Fleet Beacon -> Tempest transition
+                  (or (>= e-tank-cnt-pre 5.0) ; physics: >= 5 Siege Tanks form overlapping 13t ground-denial splash walls
+                      (and (>= e-factory-cnt-pre 2) (>= e-tank-cnt-pre 3.0)))) ; physics: >= 2 Factories + >= 3 Tanks predicts 15..30 Tank wall escalation
+             (and (>= frame 8736) ; pro-data: W63-P0-2 >= 6:30 (8736f @ 22.4fps) early PvT anti-Tank FleetBeacon/Tempest window (#5187702)
+                  (or (and (>= r-bases 3) ; pro-data: >= 3 bases with >= 6 Siege Tanks pivots to Tempests before 9:00
+                           (>= e-tank-cnt-pre 6.0)) ; physics: >= 6 Siege Tanks establish overlapping 13t splash lock
+                      (and (>= r-bases 2) ; pro-data: >= 2 bases with existing Stargate upgrades straight to FleetBeacon
+                           pvt-has-sg-main?
+                           (or (>= e-tank-cnt-pre 5.0)
+                               (and (>= e-factory-cnt-pre 2) (>= e-tank-cnt-pre 4.0)))))))))
   (define zerg-hive-broodlord-escalation?
     (and (eq? race 'Zerg)
          (> (count-equivalent-structures rdy 'hive) 0)
@@ -7298,6 +7335,46 @@
         (unless (ledger-try-commit! ledger stk-req)
           (when (<= (length (resource-ledger-reservations ledger)) 1)
             (ledger-reserve! ledger stk-req))))))
+
+  ;; W63-P0-2 (#5190006): Defer greedy 3rd CC during early < 5:45 TvP 3-Gate Chargelot rush until
+  ;; Terran meets defensive Barracks (>= 3), Factory (>= 1), and Bunker (>= 1) floor.
+  (when (and early-tvp-3gate-chargelot-main?
+             (not (eq? posture 'defend-worker-rush))
+             (>= t-bases 2)) ; pro-data: never block Natural 2nd CC; defer greedy 3rd+ CC only
+    (define eff-tot-chg (live-total-bldg-counts))
+    (define tvp-3gate-def-floor-met?
+      (and (>= (count-equivalent-structures eff-tot-chg 'barracks) 3) ; pro-data: >= 3 Barracks Bio backbone
+           (>= (count-equivalent-structures eff-tot-chg 'factory) 1) ; pro-data: >= 1 Factory for Widow Mines
+           (>= (count-equivalent-structures eff-tot-chg 'bunker) 1))) ; physics: >= 1 front Bunker anchors Natural choke
+    (unless tvp-3gate-def-floor-met?
+      (define kept-rs-chg
+        (filter (lambda (rv)
+                  (define rq (ledger-reservation-req rv))
+                  (not (and (eq? (ledger-request-id rq) 'command-center)
+                            (eq? (ledger-request-action-kind rq) 'expand))))
+                (resource-ledger-reservations ledger)))
+      (when (< (length kept-rs-chg) (length (resource-ledger-reservations ledger)))
+        (define-values (_cm _cg rebuilt-chg)
+          (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs-chg)])
+            (define rq (ledger-reservation-req rv))
+            (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
+            (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
+            (values ncm ncg (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv)) acc))))
+        (set-resource-ledger-reservations! ledger (reverse rebuilt-chg)))
+      (define rev-ords-chg (reverse (resource-ledger-committed-orders ledger)))
+      (define kept-ords-chg
+        (for/fold ([acc '()]) ([rq (in-list rev-ords-chg)])
+          (cond
+            [(and (eq? (ledger-request-id rq) 'command-center)
+                  (eq? (ledger-request-action-kind rq) 'expand))
+             (set-resource-ledger-avail-min! ledger (+ (resource-ledger-avail-min ledger) (ledger-request-min-cost rq)))
+             (set-resource-ledger-avail-gas! ledger (+ (resource-ledger-avail-gas ledger) (ledger-request-gas-cost rq)))
+             acc]
+            [else (cons rq acc)])))
+      (set-resource-ledger-committed-orders! ledger kept-ords-chg)
+      (when (and (= (count-equivalent-structures eff-tot-chg 'factory) 0)
+                 (> (count-equivalent-structures rdy 'barracks) 0))
+        (try-promote-tech! 'factory 'T1-core 'tvp-3gate-chargelot-factory))))
 
   ;; Unconditional `'T1-core` Warp Gate research as soon as CyberneticsCore is ready (even pre-handoff, `#5183558`),
   ;; and `'T1-core` WeaponRefit (Yamato Cannon) strictly when >= 1 Battlecruiser is live/building (`W58-P0-3C(iv)` `#5185242`).
@@ -9180,6 +9257,13 @@
   (define t2-min-workers 33) ; pro-data: >= 33w on >= 2 bases unlocks T2 tech chain without starving 3rd-base units
   (define (tech-stage-econ-ready? tsym)
     (cond
+      [(and (eq? tsym 'fleet-beacon)
+            pvt-late-heavy-tank-main?
+            (or (and (>= r-bases 3) (>= workers 44)) ; pro-data: W55-P0-1B/W63-P0-2 >= 44w on 3+ bases unlocks FleetBeacon Tempest wing vs heavy Tanks
+                (and (>= r-bases 2)
+                     (> (count-equivalent-structures (live-total-bldg-counts) 'stargate) 0)
+                     (>= workers 36)))) ; pro-data: W63-P0-2 >= 36w on 2+ bases with existing Stargate upgrades straight to FleetBeacon (#5187702)
+       #t]
       [(and unfulfilled-ready-splash-tech?
             (or (memq tsym T3-MID-TECH-SYMS) (memq tsym T3-CAPITAL-HIVE-SYMS)))
        #f]
@@ -9187,9 +9271,6 @@
             (or (and cap-air-committed?
                      (>= r-bases 2)
                      (>= workers 40)) ; pro-data: >= 40w unlocks Fleet Beacon Tempest response vs enemy capital air
-                (and pvt-late-heavy-tank-main?
-                     (>= r-bases 3)
-                     (>= workers 44)) ; pro-data: W55-P0-1B >= 44w on 3+ bases unlocks FleetBeacon Tempest/Carrier wing vs >= 8 Tanks
                 (and pvz-anti-lurker-tech-due?
                      (> (count-equivalent-structures rdy 'stargate) 0)
                      (>= r-bases 3)
@@ -9611,8 +9692,10 @@
                                      (>= workers (if zvt-heavy-tank-hive-escalation? 44 50))) ; pro-data: >= 44w vs >=6 Tanks / >= 50w general unlocks GreaterSpire->BroodLord
                                 (and (memq u '(tempest carrier))
                                      (or (and pvt-late-heavy-tank-main?
-                                              (>= r-bases 3)
-                                              (>= workers 44)) ; pro-data: W55-P0-1B >= 44w on 3+ bases unlocks Tempest/Carrier wing vs >= 8 Tanks
+                                              (or (and (>= r-bases 3) (>= workers 44)) ; pro-data: W55-P0-1B/W63-P0-2 >= 44w on 3+ bases unlocks Tempest/Carrier wing vs heavy Tanks
+                                                  (and (>= r-bases 2)
+                                                       (> (count-equivalent-structures (live-total-bldg-counts) 'stargate) 0)
+                                                       (>= workers 36)))) ; pro-data: W63-P0-2 >= 36w on 2+b with existing Stargate upgrades to FleetBeacon/Tempest
                                          (and (eq? u 'tempest)
                                               (>= enemy-static-fort-cnt-main 6) ; pro-data: >= 6 static fortifications unlocks Tempest siege
                                               (>= r-bases 3)
@@ -9635,7 +9718,12 @@
                                     (protoss-3b-splash-waiver? u)
                                     (protoss-pvp-robo-splash-waiver? u)
                                     (>= queen-sustain-share-main 0.30)
-                                    (and (memq u '(tempest carrier)) pvt-late-heavy-tank-main? (>= r-bases 3) (>= workers 44)) ; pro-data: W55-P0-1B anti-Tank Skytoss wing at T1-core
+                                    (and (memq u '(tempest carrier))
+                                         pvt-late-heavy-tank-main?
+                                         (or (and (>= r-bases 3) (>= workers 44))
+                                             (and (>= r-bases 2)
+                                                  (> (count-equivalent-structures (live-total-bldg-counts) 'stargate) 0)
+                                                  (>= workers 36)))) ; pro-data: W55-P0-1B/W63-P0-2 anti-Tank Tempest wing at T1-core
                                     (and (eq? u 'tempest) (>= enemy-static-fort-cnt-main 6) (>= r-bases 3) (>= workers 50))
                                     (and (eq? u 'ghost) tvp-ghost-emp-econ-ok?)
                                     (and (eq? u 'brood-lord)
@@ -9653,11 +9741,14 @@
                (> (count-equivalent-structures rdy 'barracks) 0)
                (= (count-equivalent-structures (live-total-bldg-counts) 'ghost-academy) 0))
       (try-promote-tech! 'ghost-academy 'T1-core 'tvp-ghost-emp-academy))
-    ;; W55-P0-1B (#5185902): Against >= 8 Siege Tanks past 10:00, promote Stargate -> Fleet Beacon at T1-core for Tempest/Carrier wing!
+    ;; W55-P0-1B (#5185902) + W63-P0-2 (#5187702): Against heavy Siege Tanks, promote Stargate -> Fleet Beacon at T1-core!
     (when (and pvt-late-heavy-tank-main?
-               (>= r-bases 3)
-               (>= workers 44) ; pro-data: >= 44w on 3+ bases sustains late-game anti-Tank Stargate -> FleetBeacon wing
-               (not unfulfilled-ready-splash-tech?))
+               (or (and (>= r-bases 3) (>= workers 44)) ; pro-data: >= 44w on 3+ bases sustains anti-Tank Stargate -> FleetBeacon wing
+                   (and (>= r-bases 2)
+                        (> (count-equivalent-structures (live-total-bldg-counts) 'stargate) 0)
+                        (>= workers 36))) ; pro-data: >= 36w on 2+ bases with existing Stargate upgrades straight to FleetBeacon
+               (or (not unfulfilled-ready-splash-tech?)
+                   (>= e-tank-cnt-pre 5.0))) ; physics: W63-P0-2 >= 5 Tanks never blocks FleetBeacon behind ground splash tech
       (try-promote-tech! 'stargate 'T1-core 'pvt-anti-tank-skytoss-wing)
       (when (> (count-equivalent-structures rdy 'stargate) 0)
         (try-promote-tech! 'fleet-beacon 'T1-core 'pvt-anti-tank-skytoss-wing)))

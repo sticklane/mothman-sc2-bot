@@ -679,18 +679,19 @@
      changeling changeling-zealot changeling-marine
      changeling-marine-shield changeling-zergling changeling-zergling-wings)))
 
-(define ARMY-COUNT-EXCLUDED-SYMS
-  (list->seteq
-   '(scv probe drone drone-burrowed mule
-     larva egg cocoon overlord overlord-transport overseer overseer-siege-mode
-     observer observer-siege-mode medivac warp-prism warp-prism-phasing raven
-     queen queen-burrowed
-     adept-phase-shift adept-shade disruptor-phased
-     spine-crawler-uprooted spore-crawler-uprooted
-     interceptor broodling broodling-escort locust locust-mp locust-flying locust-mp-flying
-     auto-turret point-defense-drone raven-repair-drone
-     changeling changeling-zealot changeling-marine
-     changeling-marine-shield changeling-zergling changeling-zergling-wings)))
+(define ARMY-COUNT-EXCLUDED-HT
+  (for/hasheq ([s (in-list
+                   '(scv probe drone drone-burrowed mule
+                     larva egg cocoon overlord overlord-transport overseer overseer-siege-mode
+                     observer observer-siege-mode medivac warp-prism warp-prism-phasing raven
+                     queen queen-burrowed
+                     adept-phase-shift adept-shade disruptor-phased
+                     spine-crawler-uprooted spore-crawler-uprooted
+                     interceptor broodling broodling-escort locust locust-mp locust-flying locust-mp-flying
+                     auto-turret point-defense-drone raven-repair-drone
+                     changeling changeling-zealot changeling-marine
+                     changeling-marine-shield changeling-zergling changeling-zergling-wings))])
+    (values s #t)))
 
 (define (normalize-unit-sym raw)
   (cond
@@ -698,14 +699,15 @@
     [(string? raw) (string->symbol (string-downcase raw))]
     [else 'unknown]))
 
-(define MORPHING-COMBAT-COCOON-SYMS
-  (list->seteq
-   '(baneling-cocoon ravager-cocoon lurker-egg lurker-mp-egg brood-lord-cocoon broodlord-cocoon)))
+(define MORPHING-COMBAT-COCOON-LIST
+  '(baneling-cocoon ravager-cocoon lurker-egg lurker-mp-egg brood-lord-cocoon broodlord-cocoon))
 
-(define CARGO-CARRIER-SYMS
-  (list->seteq
-   '(medivac warp-prism warp-prism-phasing overlord-transport
-     bunker nydus-network nydus-canal nydus-worm)))
+(define CARGO-CARRIER-LIST
+  '(medivac warp-prism warp-prism-phasing overlord-transport
+    bunker nydus-network nydus-canal nydus-worm))
+
+(define CARGO-CARRIER-HT
+  (for/hasheq ([s (in-list CARGO-CARRIER-LIST)]) (values s #t)))
 
 (define (live-combat-army-count fp)
   (cond
@@ -716,38 +718,39 @@
        (if (list? (frame-perception-ally-combat-units fp))
            (for/sum ([u (in-list (frame-perception-ally-combat-units fp))])
              (define sym (normalize-unit-sym (rec-sym u)))
-             (if (set-member? ARMY-COUNT-EXCLUDED-SYMS sym) 0 1))
+             (if (hash-has-key? ARMY-COUNT-EXCLUDED-HT sym) 0 1))
            0))
      (define cocoon-cnt
-       (if (hash? by-tag)
-           (for/sum ([(_t u) (in-hash by-tag)])
-             (if (set-member? MORPHING-COMBAT-COCOON-SYMS (normalize-unit-sym (rec-sym u))) 1 0))
-           0))
-     (define seen-pax-tags (mutable-seteqv))
+       (for/sum ([cs (in-list MORPHING-COMBAT-COCOON-LIST)])
+         (fp-ally-count fp cs)))
+     (define any-carrier?
+       (for/or ([cs (in-list CARGO-CARRIER-LIST)])
+         (> (fp-ally-count fp cs) 0)))
      (define cargo-cnt
-       (if (hash? by-tag)
-           (for/sum ([(_t e) (in-hash by-tag)])
-             (define csym (normalize-unit-sym (rec-sym e)))
-             (define uh (and (set-member? CARGO-CARRIER-SYMS csym) (rec-unit-hash e)))
-             (cond
-               [(not (hash? uh)) 0]
-               [else
-                (define pax (hash-ref uh 'passengers #f))
-                (define c-taken (hash-ref uh 'cargo-space-taken 0))
-                (cond
-                  [(and (list? pax) (pair? pax))
-                   (for/sum ([p (in-list pax)])
-                     (define ptag (rec-tag p))
-                     (define psym (if (symbol? p) p (normalize-unit-sym (rec-sym p))))
-                     (cond
-                       [(and (> ptag 0) (or (hash-has-key? by-tag ptag) (set-member? seen-pax-tags ptag))) 0]
-                       [(and (not (eq? psym 'unknown)) (set-member? ARMY-COUNT-EXCLUDED-SYMS psym)) 0]
-                       [else
-                        (when (> ptag 0) (set-add! seen-pax-tags ptag))
-                        1]))]
-                  [(and (real? c-taken) (> c-taken 0))
-                   (quotient (add1 (inexact->exact (floor c-taken))) 2)] ; physics: 2 cargo per standard Gateway/Bio combat passenger
-                  [else 0])]))
+       (if (and any-carrier? (hash? by-tag))
+           (let ([seen-pax-tags (make-hasheqv)])
+             (for/sum ([(_t e) (in-hash by-tag)])
+               (define csym (normalize-unit-sym (rec-sym e)))
+               (define uh (and (hash-has-key? CARGO-CARRIER-HT csym) (rec-unit-hash e)))
+               (cond
+                 [(not (hash? uh)) 0]
+                 [else
+                  (define pax (hash-ref uh 'passengers #f))
+                  (define c-taken (hash-ref uh 'cargo-space-taken 0))
+                  (cond
+                    [(and (list? pax) (pair? pax))
+                     (for/sum ([p (in-list pax)])
+                       (define ptag (rec-tag p))
+                       (define psym (if (symbol? p) p (normalize-unit-sym (rec-sym p))))
+                       (cond
+                         [(and (> ptag 0) (or (hash-has-key? by-tag ptag) (hash-has-key? seen-pax-tags ptag))) 0]
+                         [(and (not (eq? psym 'unknown)) (hash-has-key? ARMY-COUNT-EXCLUDED-HT psym)) 0]
+                         [else
+                          (when (> ptag 0) (hash-set! seen-pax-tags ptag #t))
+                          1]))]
+                    [(and (real? c-taken) (> c-taken 0))
+                     (quotient (add1 (inexact->exact (floor c-taken))) 2)] ; physics: 2 cargo per standard Gateway/Bio combat passenger
+                    [else 0])])))
            0))
      (+ active-cnt cocoon-cnt cargo-cnt)]))
 

@@ -1222,7 +1222,15 @@
   (set-opponent-world-model-last-frame! owm frame)
 
   (define ally-units (let ([xs (hash-ref obs 'ally-units '())]) (if (list? xs) xs '())))
-  (define ally-bldgs (let ([xs (hash-ref obs 'ally-buildings '())]) (if (list? xs) xs '())))
+  (define ally-bldgs
+    (let ([xs (hash-ref obs 'ally-buildings '())])
+      (if (list? xs)
+          (filter (lambda (ab)
+                    (not (and (hash? ab)
+                              (memq (unit-type-sym ab)
+                                    '(creep-tumor creep-tumor-burrowed creep-tumor-queen)))))
+                  xs)
+          '())))
   (define enemy-units (let ([xs (hash-ref obs 'enemy-units '())]) (if (list? xs) xs '())))
   (define enemy-bldgs (let ([xs (hash-ref obs 'enemy-buildings '())]) (if (list? xs) xs '())))
   (define dead-tags-now (let ([xs (hash-ref obs 'dead-unit-tags '())]) (if (list? xs) xs '())))
