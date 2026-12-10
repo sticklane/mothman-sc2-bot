@@ -6075,6 +6075,243 @@
                    (reservations-have-sym? (macro-step-output-reservations out-w60-2e3) 'overseer))
                "w60-p0-2e3: Negative control - 0 confirmed enemy cloak threats preserves 1008f detector rebuild cooldown"))
 
+;; =============================================================================
+;; Wave 61 Lane 2 Regression Suite (W61-P0-2A..E)
+;; =============================================================================
+(let ()
+  ;; (W61-P0-2A) ZvT anti-Tank Ravager cap & parent-Roach/Larva-flush stop vs >= 8 Siege Tanks (#5188636/#5187474)
+  (define inp-w61-2a
+    (mk-step-input #:frame 15000 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 1400 #:gas 40 #:supply-used 124 #:supply-cap 180 #:larva-count 8
+                   #:mineral-harvesters 46 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'lurker-den 1 'infestation-pit 1 'extractor 6)
+                   #:open-slots (hasheq 'larva 8 'roach 3 'hydralisk 4 'worker 60)
+                   #:units (hasheq 'drone 60 'queen 5 'roach 3 'ravager 4 'hydralisk 4 'lurker 2 'overlord 18)
+                   #:researched-upgrades '(metabolic-boost glial-reconstitution grooved-spines muscular-augments)
+                   #:owm (mk-owm-summary #:frame 15000 #:enemy-race 'Terran #:confirmed-bases 4
+                                         #:believed-army-sup 92 #:believed-army-val 7600
+                                         #:known-units (hasheq 'siege-tank-sieged 16 'marine 16 'medivac 4)
+                                         #:known-bldgs (hasheq 'orbital-command 4 'barracks 5 'factory 4 'starport 2))))
+  (define sc-w61-2a-4t  (score-candidate-combat-units inp-w61-2a (hasheq 'siege-tank-sieged 4.0 'marine 16.0)))
+  (define sc-w61-2a-16t (score-candidate-combat-units inp-w61-2a (hasheq 'siege-tank-sieged 16.0 'marine 16.0)))
+  (check-true (< (hash-ref sc-w61-2a-16t 'ravager 0.0) (* 0.65 (hash-ref sc-w61-2a-4t 'ravager 1.0)))
+              "w61-p0-2a1: ZvT vs 16 Sieged Tanks with Lair+Tech caps & decays Ravager (< 0.65x vs 4 Tanks)")
+  (check-true (> (hash-ref sc-w61-2a-16t 'lurker 0.0) (hash-ref sc-w61-2a-16t 'ravager 0.0))
+              "w61-p0-2a2: ZvT vs 16 Sieged Tanks routes anti-Tank score to Lurker > Ravager")
+  (define st-w61-2a (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2a #t)
+  (define out-w61-2a (step-macro-engine! st-w61-2a inp-w61-2a))
+  (check-false (orders-have-sym? (macro-step-output-orders out-w61-2a) 'roach)
+               "w61-p0-2a3: ZvT vs 16 Sieged Tanks on 1400M/40G with 3 Roaches emits 0 Roach parent/flush orders")
+  (define inp-w61-2a-hatch
+    (struct-copy macro-step-input inp-w61-2a
+                 [frame 6500]
+                 [ready-bldg-counts (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 3)]
+                 [total-bldg-counts (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 3)]))
+  (define sc-w61-2a-h0 (score-candidate-combat-units inp-w61-2a-hatch (hasheq 'marine 16.0)))
+  (define sc-w61-2a-h4 (score-candidate-combat-units inp-w61-2a-hatch (hasheq 'siege-tank-sieged 4.0 'marine 16.0)))
+  (check-true (> (hash-ref sc-w61-2a-h4 'ravager 0.0) (* 1.30 (hash-ref sc-w61-2a-h0 'ravager 0.001)))
+              "w61-p0-2a4: Negative control - Hatch-tech ZvT vs 4 Sieged Tanks preserves Ravager bile boost")
+
+  ;; (W61-P0-2B) ZvP Anti-Immortal/Archon Roach & Zergling decay + Post-6m Spore cap (#5188649/#5188712)
+  (define inp-w61-2b
+    (mk-step-input #:frame 14000 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 640 #:gas 240 #:supply-used 120 #:supply-cap 180 #:larva-count 6
+                   #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                         'hydralisk-den 1 'lurker-den 1 'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'larva 6 'hydralisk 4 'roach 2 'worker 58)
+                   #:units (hasheq 'drone 58 'queen 5 'roach 2 'hydralisk 4 'lurker 2 'overlord 18)
+                   #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments)
+                   #:owm (mk-owm-summary #:frame 14000 #:enemy-race 'Protoss #:confirmed-bases 4
+                                         #:believed-army-sup 102 #:believed-army-val 8900
+                                         #:known-units (hasheq 'immortal 12 'archon 5 'colossus 2 'zealot 8)
+                                         #:known-bldgs (hasheq 'nexus 4 'gateway 10 'robotics-facility 2 'robotics-bay 1 'templar-archive 1))))
+  (define sc-w61-2b-base (score-candidate-combat-units inp-w61-2b (hasheq 'zealot 12.0 'stalker 10.0)))
+  (define sc-w61-2b-imm  (score-candidate-combat-units inp-w61-2b (hasheq 'immortal 12.0 'archon 5.0 'colossus 2.0 'zealot 8.0)))
+  (check-true (< (hash-ref sc-w61-2b-imm 'roach 0.0) (* 0.50 (hash-ref sc-w61-2b-base 'roach 1.0)))
+              "w61-p0-2b1: ZvP with Hydra/Lurker tech vs 12 Immortals+5 Archons+2 Colossi decays Roach (< 0.50x)")
+  (check-true (< (hash-ref sc-w61-2b-imm 'zergling 0.0) (* 0.45 (hash-ref sc-w61-2b-base 'zergling 1.0)))
+              "w61-p0-2b2: ZvP with Hydra/Lurker tech vs 12 Immortals+5 Archons+2 Colossi decays Zergling (< 0.45x)")
+  (define st-w61-2b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2b #t)
+  (define out-w61-2b (step-macro-engine! st-w61-2b inp-w61-2b))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-w61-2b) 'roach))
+                   (not (orders-have-sym? (macro-step-output-orders out-w61-2b) 'zergling)))
+              "w61-p0-2b3: ZvP vs 12 Immortals+5 Archons emits 0 Roach and 0 Zergling flush orders")
+  (define inp-w61-2b-spore
+    (mk-step-input #:frame 12000 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 600 #:gas 200 #:supply-used 110 #:supply-cap 160 #:larva-count 4
+                   #:mineral-harvesters 44 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'hydralisk-den 1
+                                         'spore-crawler 3 'extractor 6)
+                   #:open-slots (hasheq 'larva 4 'worker 56)
+                   #:units (hasheq 'drone 56 'queen 4 'hydralisk 10 'overlord 14)
+                   #:owm (mk-owm-summary #:frame 12000 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-aa? #t #:req-det? #t
+                                         #:believed-army-sup 42 #:believed-army-val 3600
+                                         #:known-units (hasheq 'oracle 1 'void-ray 2 'stalker 8)
+                                         #:known-bldgs (hasheq 'nexus 3 'stargate 1 'dark-shrine 1))))
+  (define st-w61-2b-sp (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2b-sp #t)
+  (define out-w61-2b-sp (step-macro-engine! st-w61-2b-sp inp-w61-2b-spore))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w61-2b-sp) 'spore-crawler)
+                   (reservations-have-sym? (macro-step-output-reservations out-w61-2b-sp) 'spore-crawler))
+               "w61-p0-2b4: Post-6m Zerg with 3 bases & 3 Spores caps Spore Crawlers <= 1/base when < 4 air/cloak threats")
+
+  ;; (W61-P0-2C) Promote GroovedSpines & MuscularAugments to T1-core while preserving open-Evo +1/+2 (#5187474/#5188636/#5188712)
+  (define inp-w61-2c-busy-evo
+    (mk-step-input #:frame 12400 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 280 #:gas 150 #:supply-used 116 #:supply-cap 160 #:larva-count 4
+                   #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'hatchery 3 'hive 1 'spawning-pool 1 'roach-warren 1
+                                         'baneling-nest 1 'hydralisk-den 1 'lurker-den 1
+                                         'infestation-pit 1 'evolution-chamber 2 'extractor 6)
+                   #:open-slots (hasheq 'larva 4 'hydralisk-den 1 'evolution-chamber 0 'worker 58)
+                   #:units (hasheq 'drone 58 'queen 5 'hydralisk 4 'roach 8 'overlord 16 'overseer 1)
+                   #:researched-upgrades '(metabolic-boost zerg-missile-weapons-1 zerg-ground-armor-1)
+                   #:pending-upgrades '(zerg-missile-weapons-2 zerg-ground-armor-2)
+                   #:owm (mk-owm-summary #:frame 12400 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 58 #:believed-army-val 4400
+                                         #:known-units (hasheq 'marine 24 'marauder 8 'siege-tank-sieged 4 'medivac 4))))
+  (define roi-w61-2c
+    (score-candidate-upgrades inp-w61-2c-busy-evo (hasheq 'hydralisk 0.35 'roach 0.25 'lurker 0.25 'zergling 0.15)
+                              #:enemy-dist (hasheq 'marine 24.0 'marauder 8.0 'siege-tank-sieged 4.0)
+                              #:m-rate-sec 34.0 #:g-rate-sec 14.0))
+  (check-true (and (>= (hash-ref roi-w61-2c 'grooved-spines 0.0) 600.0)
+                   (>= (hash-ref roi-w61-2c 'muscular-augments 0.0) 600.0))
+              "w61-p0-2c1: Ready HydraDen with >= 2 live Hydras scores GroovedSpines & MuscularAugments >= 600 (T1-core)")
+  (define st-w61-2c1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2c1 #t)
+  (define out-w61-2c1 (step-macro-engine! st-w61-2c1 inp-w61-2c-busy-evo))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w61-2c1) 'grooved-spines)
+              "w61-p0-2c2: Busy-Evo Zerg with ready HydraDen & 4 Hydras immediately starts GroovedSpines")
+  (define inp-w61-2c-speed
+    (struct-copy macro-step-input inp-w61-2c-busy-evo
+                 [researched-upgrades '(metabolic-boost zerg-missile-weapons-1 zerg-ground-armor-1 grooved-spines)]))
+  (define st-w61-2c2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2c2 #t)
+  (define out-w61-2c2 (step-macro-engine! st-w61-2c2 inp-w61-2c-speed))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w61-2c2) 'muscular-augments)
+              "w61-p0-2c3: Once GroovedSpines finishes, ready HydraDen immediately starts MuscularAugments")
+  (define inp-w61-2c-open-evo
+    (struct-copy macro-step-input inp-w61-2c-busy-evo
+                 [minerals 280] [gas 200]
+                 [ready-bldg-counts (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                            'baneling-nest 1 'hydralisk-den 1 'evolution-chamber 2 'extractor 6)]
+                 [total-bldg-counts (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                            'baneling-nest 1 'hydralisk-den 1 'evolution-chamber 2 'extractor 6)]
+                 [open-slots (hasheq 'larva 4 'hydralisk-den 1 'evolution-chamber 1 'worker 58)]
+                 [pending-upgrades '(zerg-ground-armor-2)]))
+  (define st-w61-2c3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2c3 #t)
+  (define out-w61-2c3 (step-macro-engine! st-w61-2c3 inp-w61-2c-open-evo))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-w61-2c3) 'zerg-missile-weapons-2)
+                   (not (orders-have-sym? (macro-step-output-orders out-w61-2c3) 'grooved-spines)))
+              "w61-p0-2c4: Negative control - open Evo +2 unstarted with 200G (< ug+150G) starts Evo +2 ahead of GroovedSpines")
+
+  ;; (W61-P0-2D) Lower PvT Anti-Tank Stargate/Tempest threshold to >= 5 Tanks (or >= 2 Fac + >= 3 Tanks) at >= 8:30 on >= 3b (#5187711)
+  (define inp-w61-2d-5t
+    (mk-step-input #:frame 11500 #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals 520 #:gas 360 #:supply-used 118 #:supply-cap 162
+                   #:mineral-harvesters 44 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 14 'gateway 7 'warp-gate 7 'cybernetics-core 1
+                                         'forge 2 'twilight-council 1 'robotics-facility 1 'robotics-bay 1 'assimilator 6)
+                   #:open-slots (hasheq 'warp-gate 4 'robotics-facility 1 'worker 58)
+                   #:units (hasheq 'probe 58 'stalker 14 'zealot 12 'immortal 3 'colossus 2 'observer 1)
+                   #:researched-upgrades '(warp-gate-research blink charge extended-thermal-lance
+                                           protoss-ground-weapons-1 protoss-ground-armor-1)
+                   #:owm (mk-owm-summary #:frame 11500 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:believed-army-sup 64 #:believed-army-val 5100
+                                         #:known-units (hasheq 'siege-tank-sieged 5 'marine 20 'marauder 6 'medivac 2)
+                                         #:known-bldgs (hasheq 'orbital-command 3 'barracks 5 'factory 2 'starport 1))))
+  (define st-w61-2d1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2d1 #t)
+  (define out-w61-2d1 (step-macro-engine! st-w61-2d1 inp-w61-2d-5t))
+  (check-true (and (> (+ (hash-ref (macro-step-output-comp-mix out-w61-2d1) 'tempest 0.0)
+                         (hash-ref (macro-step-output-comp-mix out-w61-2d1) 'carrier 0.0))
+                      0.12)
+                   (or (orders-have-sym? (macro-step-output-orders out-w61-2d1) 'stargate)
+                       (reservations-have-sym? (macro-step-output-reservations out-w61-2d1) 'stargate)))
+              "w61-p0-2d1: PvT at 8:33 on 3 bases vs 5 Siege Tanks pins Tempest/Carrier wing and starts Stargate")
+  (define inp-w61-2d-2fac3t
+    (struct-copy macro-step-input inp-w61-2d-5t
+                 [owm (mk-owm-summary #:frame 11500 #:enemy-race 'Terran #:confirmed-bases 3
+                                      #:believed-army-sup 54 #:believed-army-val 4200
+                                      #:known-units (hasheq 'siege-tank-sieged 3 'marine 20 'marauder 6 'medivac 2)
+                                      #:known-bldgs (hasheq 'orbital-command 3 'barracks 4 'factory 2 'starport 1))]))
+  (define st-w61-2d2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2d2 #t)
+  (define out-w61-2d2 (step-macro-engine! st-w61-2d2 inp-w61-2d-2fac3t))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w61-2d2) 'stargate)
+                  (reservations-have-sym? (macro-step-output-reservations out-w61-2d2) 'stargate))
+              "w61-p0-2d2: PvT at 8:33 on 3 bases vs >= 2 Factories + 3 Siege Tanks proactively opens Stargate")
+  (define inp-w61-2d-early
+    (struct-copy macro-step-input inp-w61-2d-5t
+                 [frame 8000]))
+  (define sc-w61-2d-early (score-candidate-combat-units inp-w61-2d-early (hasheq 'siege-tank-sieged 5.0 'marine 20.0)))
+  (define sc-w61-2d-late  (score-candidate-combat-units inp-w61-2d-5t    (hasheq 'siege-tank-sieged 5.0 'marine 20.0)))
+  (check-true (> (hash-ref sc-w61-2d-late 'tempest 0.0) (* 1.35 (hash-ref sc-w61-2d-early 'tempest 0.001)))
+              "w61-p0-2d3: Negative control - < 8:30 (8000f) does not trigger 8:30 anti-Tank Tempest boost")
+
+  ;; (W61-P0-2E) PvZ Protoss Emergency Anti-Mutalisk AA Surge (#5189894)
+  (define inp-w61-2e-muta
+    (mk-step-input #:frame 7200 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 420 #:gas 260 #:supply-used 52 #:supply-cap 78
+                   #:mineral-harvesters 28 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 7 'gateway 3 'warp-gate 3 'cybernetics-core 1
+                                         'robotics-facility 1 'twilight-council 1 'forge 1 'assimilator 3)
+                   #:open-slots (hasheq 'warp-gate 3 'robotics-facility 1 'worker 34)
+                   #:units (hasheq 'probe 34 'zealot 3 'stalker 2 'immortal 1)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm (mk-owm-summary #:frame 7200 #:enemy-race 'Zerg #:confirmed-bases 3 #:req-aa? #t
+                                         #:believed-army-sup 26 #:believed-army-val 2200
+                                         #:known-units (hasheq 'mutalisk 6 'zergling 16)
+                                         #:known-bldgs (hasheq 'hatchery 2 'lair 1 'spire 1 'spawning-pool 1))))
+  (define sc-w61-2e-m (score-candidate-combat-units inp-w61-2e-muta (hasheq 'mutalisk 6.0 'zergling 16.0)))
+  (check-true (and (> (hash-ref sc-w61-2e-m 'phoenix 0.0) (hash-ref sc-w61-2e-m 'void-ray 0.0))
+                   (> (hash-ref sc-w61-2e-m 'stalker 0.0) (hash-ref sc-w61-2e-m 'zealot 0.0)))
+              "w61-p0-2e1: PvZ vs 6 Mutalisks ranks Phoenix > VoidRay and Stalker > Zealot")
+  (define st-w61-2e1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2e1 #t)
+  (define out-w61-2e1 (step-macro-engine! st-w61-2e1 inp-w61-2e-muta))
+  (define ords-2e1 (macro-step-output-orders out-w61-2e1))
+  (define resv-2e1 (macro-step-output-reservations out-w61-2e1))
+  (check-true (and (or (orders-have-sym? ords-2e1 'stargate) (reservations-have-sym? resv-2e1 'stargate))
+                   (or (orders-have-sym? ords-2e1 'stalker) (reservations-have-sym? resv-2e1 'stalker))
+                   (not (orders-have-sym? ords-2e1 'robotics-bay))
+                   (not (orders-have-sym? ords-2e1 'templar-archive))
+                   (not (orders-have-sym? ords-2e1 'nexus)))
+              "w61-p0-2e2: PvZ vs 6 Mutalisks promotes Stargate + Stalker AA and suppresses RoboBay/Archive/greedy 3rd Nexus")
+  (define inp-w61-2e-spire
+    (mk-step-input #:frame 6800 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 450 #:gas 300 #:supply-used 56 #:supply-cap 84
+                   #:mineral-harvesters 30 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 8 'gateway 3 'warp-gate 3 'cybernetics-core 1
+                                         'stargate 1 'forge 1 'assimilator 3)
+                   #:open-slots (hasheq 'warp-gate 3 'stargate 1 'worker 36)
+                   #:units (hasheq 'probe 36 'stalker 2 'zealot 2)
+                   #:researched-upgrades '(warp-gate-research)
+                   #:owm (mk-owm-summary #:frame 6800 #:enemy-race 'Zerg #:confirmed-bases 2 #:req-aa? #t
+                                         #:believed-army-sup 14 #:believed-army-val 900
+                                         #:known-units (hasheq 'zergling 18 'queen 3)
+                                         #:known-bldgs (hasheq 'hatchery 1 'lair 1 'spire 1 'spawning-pool 1))))
+  (define st-w61-2e2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w61-2e2 #t)
+  (define out-w61-2e2 (step-macro-engine! st-w61-2e2 inp-w61-2e-spire))
+  (define ords-2e2 (macro-step-output-orders out-w61-2e2))
+  (define resv-2e2 (macro-step-output-reservations out-w61-2e2))
+  (check-true (and (orders-have-sym? ords-2e2 'phoenix)
+                   (orders-have-sym? ords-2e2 'stalker)
+                   (not (orders-have-sym? ords-2e2 'robotics-bay))
+                   (not (orders-have-sym? ords-2e2 'templar-archive))
+                   (not (orders-have-sym? ords-2e2 'nexus))
+                   (or (orders-have-sym? ords-2e2 'photon-cannon)
+                       (reservations-have-sym? resv-2e2 'photon-cannon)
+                       (orders-have-sym? ords-2e2 'shield-battery)
+                       (reservations-have-sym? resv-2e2 'shield-battery)))
+              "w61-p0-2e3: PvZ with scouted Spire (0 Mutas yet) immediately trains Phoenix + Stalker, defers RoboBay/Archive/3rd Nexus, and schedules Cannon/Battery"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

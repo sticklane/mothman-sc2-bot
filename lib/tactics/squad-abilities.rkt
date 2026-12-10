@@ -88,6 +88,7 @@
 (define WIDOW-MINE-DWELL-MIN-FRAMES 358)     ; pro-data: 16.0s (358f) minimum burrowed Widow Mine dwell before non-reload unburrow
 (define WIDOW-MINE-THREAT-HOLD-RADIUS-TILES 18.0) ; physics: <=18.0t visible/remembered enemy combat locks loaded Widow Mine burrowed
 (define WIDOW-MINE-UNBURROW-CLEAR-RADIUS-TILES 20.0) ; physics: >20.0t genuine enemy combat clearance before unburrowing loaded Widow Mine
+(define WIDOW-MINE-RELOAD-CLEAR-RADIUS-TILES 12.0) ; physics: >12.0t enemy combat clearance before post-shot reload unburrow
 (define SIEGE-REMEMBERED-ENEMY-TTL-FRAMES 336) ; physics: 15.0s (336f at 22.4 fps) OWM/memory enemy combat retention window
 (define SIEGE-THREAT-HOLD-RADIUS-TILES 22.0) ; physics: <=22.0t visible/remembered enemy combat radius enforcing 403f siege dwell
 (define SIEGE-REENTER-DWELL-MIN-FRAMES 36)   ; physics: 1.6s re-siege/re-burrow debounce after leapfrog step
@@ -361,7 +362,17 @@
         (define fn-s (exact->inexact (length term-shades)))
         (define shx (fl/ (for/fold ([s 0.0]) ([v (in-list term-shades)]) (fl+ s (vector-ref v 1))) fn-s))
         (define shy (fl/ (for/fold ([s 0.0]) ([v (in-list term-shades)]) (fl+ s (vector-ref v 2))) fn-s))
-        (define-values (e-val-sh sdef-sh) (enemy-combat-or-sdef-val-near fp shx shy 10.5)) ; physics: 10.5t shade danger scan
+        (define-values (e-val-sh0 sdef-sh) (enemy-combat-or-sdef-val-near fp shx shy 10.5)) ; physics: 10.5t shade danger scan
+        ;; W61: Include 13.0t out-ranging Sieged Tanks within 13.5t of shade landing zone so Adepts
+        ;; never teleport directly into overlapping Tank splash just outside the 10.5t scan ring.
+        (define e-tank-val-sh
+          (for/fold ([tv 0.0])
+                    ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) shx shy 13.5))]) ; physics: 13.5t Sieged Tank splash scan
+            (if (and (eq? (fp-entry-sym ee) 'siege-tank-sieged)
+                     (fl> (dist2d shx shy (fp-entry-x ee) (fp-entry-y ee)) 10.5)) ; physics: avoid double-counting <=10.5t Tanks
+                (fl+ tv 275.0) ; sc2-constant: 150M+125G Siege Tank value
+                tv)))
+        (define e-val-sh (fl+ e-val-sh0 e-tank-val-sh))
         (define pack-val (fl* 125.0 (exact->inexact (length squad-adepts)))) ; physics: 125 resource cost per Adept
         (define fn-a (exact->inexact (length squad-adepts)))
         (define acx (fl/ (for/fold ([s 0.0]) ([u (in-list squad-adepts)])
@@ -373,7 +384,9 @@
         (define lethal-parent-surround?
           (and (fl> e-val-par 0.0) (fl< a-val-par (fl* 0.50 e-val-par)))) ; governor-param: <0.50x lethal surround
         (if (and (not lethal-parent-surround?)
-                 (or (fl> e-val-sh (fl* 1.10 pack-val)) (>= sdef-sh 2))) ; governor-param: >1.10x enemy val or >=2 static def
+                 (or (fl> e-val-sh (fl* 1.10 pack-val))
+                     (>= sdef-sh 2)
+                     (eq? (squad-view-state squad-view) 'retreat))) ; physics: never complete an offensive harass shade while squad is retreating
             (let* ([fix? (fairplay-tactical-budget-camera-fixated? budget)]
                    [all-tags (reverse (map uh-tag squad-adepts))]
                    [on-tags (if fix?
@@ -1700,6 +1713,52 @@
       (< frame last-burrow-f)
       (>= (- frame last-burrow-f) WIDOW-MINE-DWELL-MIN-FRAMES)))
 
+;; W61-P1-3B: Gate reloading Widow Mine unburrow strictly on >12.0t enemy combat clearance
+;; OR explicit detection + taking damage (hp < max-hp), eliminating <358f suicide unburrows!
+(define WIDOW-MINE-DETECTOR-SYMS
+  '(observer observer-siege-mode overseer overseer-siege-mode
+    raven missile-turret photon-cannon spore-crawler))
+
+(define (widow-mine-detected-and-damaged? u fp ux uy [enemy-units '()])
+  (and (hash? u)
+       (let* ([hp (to-fl (or (hash-ref u 'hp #f) (hash-ref u 'health #f) 90.0) 90.0)]
+              [mhp (flmax 1.0 (to-fl (or (hash-ref u 'max-hp #f) (hash-ref u 'health-max #f) 90.0) 90.0))])
+         (fl< hp (fl- mhp 0.5))) ; physics: hp < max-hp confirms taking damage while burrowed
+       (let ([buffs (let ([v (hash-ref u 'buffs '())]) (if (list? v) v '()))])
+         (or (eq? (hash-ref u 'is-detected? #f) #t)
+             (eq? (hash-ref u 'detected? #f) #t)
+             (eqv? (hash-ref u 'cloak 0) 2) ; physics: SC2 CloakState 2 CloakedDetected
+             (eqv? (hash-ref u 'cloak-state 0) 2) ; physics: SC2 CloakState 2 CloakedDetected
+             (memq 'oracle-revelation buffs)
+             (memq 'revelation buffs)
+             (memv 49 buffs) ; physics: SC2 buff 49 OracleRevelation
+             (and (frame-perception? fp)
+                  (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) ux uy 11.0 ; physics: 11.0t detector sight radius
+                                        (lambda (ee _d2) (memq (fp-entry-sym ee) WIDOW-MINE-DETECTOR-SYMS))))
+             (for/or ([eu (in-list enemy-units)])
+               (and (hash? eu)
+                    (memq (uh-sym eu) WIDOW-MINE-DETECTOR-SYMS)
+                    (let-values ([(ex0 ey0) (uh-xy eu ux uy)])
+                      (fl<= (dist2d ux uy ex0 ey0) 11.0)))))))) ; physics: 11.0t enemy detector radius
+
+(define (widow-mine-reload-unburrow-safe? mode-ht fp frame u ux uy
+                                          [enemy-units '()]
+                                          [known-enemy-pts '()]
+                                          [owm-stale-sec -1.0])
+  (or (widow-mine-detected-and-damaged? u fp ux uy enemy-units)
+      (and (not (and (frame-perception? fp)
+                     (enemy-combat-within-r-or-mem15? mode-ht fp frame ux uy
+                                                      WIDOW-MINE-RELOAD-CLEAR-RADIUS-TILES
+                                                      known-enemy-pts owm-stale-sec)))
+           (for/and ([eu (in-list enemy-units)])
+             (or (not (hash? eu))
+                 (eq? (hash-ref eu 'is-structure? (hash-ref eu 'is-structure #f)) #t)
+                 (memq (uh-sym eu) '(scv probe drone drone-burrowed mule larva egg
+                                     overlord overlord-transport observer observer-siege-mode
+                                     overseer overseer-siege-mode))
+                 (let-values ([(ex0 ey0) (uh-xy eu ux uy)])
+                   (fl> (dist2d ux uy ex0 ey0) WIDOW-MINE-RELOAD-CLEAR-RADIUS-TILES))))))) ; physics: >12.0t enemy combat clear
+
 (define (tank-siege-403f-dwell-ok? mode-ht sw-ht tid frame)
   (define last-siege-f
     (max (hash-ref mode-ht tid -9999)
@@ -1780,6 +1839,9 @@
         (define-values (ux uy) (uh-xy u cam-x cam-y))
         (define retreating-main? (and (eq? sid 'main-army) (eq? sstate 'retreat)))
         (define wm-reloading? (and (eq? unroot-ab 'widow-mine-unburrow) (widow-mine-reloading? u)))
+        (define wm-reload-safe?
+          (and wm-reloading?
+               (widow-mine-reload-unburrow-safe? mode-ht0d fp frame u ux uy '() known-enemy-pts owm-stale-sec)))
         (define wm-enemy-18?
           (and (eq? unroot-ab 'widow-mine-unburrow)
                (enemy-combat-within-r-or-mem15? mode-ht0d fp frame ux uy
@@ -1791,14 +1853,13 @@
                    (enemy-combat-within-r-or-mem15? mode-ht0d fp frame ux uy
                                                     WIDOW-MINE-UNBURROW-CLEAR-RADIUS-TILES
                                                     known-enemy-pts owm-stale-sec))))
-        ;; W56-P1-5A: Loaded Widow Mine MUST hold burrowed whenever enemy combat (visible or <=15s
-        ;; remembered/OWM) is within <=20.0t (strictly <=18.0t dwell lock) and NEVER unburrow mid-fight
-        ;; just because squad stance toggled ('retreat/'stage/'commit); only allow unburrow when
-        ;; reloading after firing Sentinel Missile OR genuinely >20.0t clear after dwell!
+        ;; W56-P1-5A & W61-P1-3B: Loaded Widow Mine MUST hold burrowed whenever enemy combat <=20.0t;
+        ;; reloading Mine only unburrows when enemy combat >12.0t clear OR explicitly detected + damaged!
         (define hold-wm-burrowed?
           (and (eq? unroot-ab 'widow-mine-unburrow)
-               (not wm-reloading?)
-               (or wm-enemy-20?
+               (not wm-reload-safe?)
+               (or wm-reloading?
+                   wm-enemy-20?
                    (and retreating-main?
                         (not (widow-mine-358f-dwell-ok? mode-ht0d sw-ht0d uid frame))))))
         (define vis-enemy-combat-22?
@@ -1841,7 +1902,7 @@
                    (not hold-tank-sieged?)
                    (not hold-wm-burrowed?)
                    (or melee-overrun?
-                       wm-reloading?
+                       wm-reload-safe?
                        (and retreating-main? (not (eq? unroot-ab 'widow-mine-unburrow)))
                        (< pf 0)
                        (< frame pf)
@@ -1849,7 +1910,7 @@
                    (>= (- frame (hash-ref mode-ht0d (cons uid 'offscreen-unroot-try) -9999)) 16)) ; physics: 16f off-screen retry cd
           (when (and (not (and fix0d? (point-in-budget-viewport? budget ux uy)))
                      (or melee-overrun?
-                         wm-reloading?
+                         wm-reload-safe?
                          (and retreating-main? (not (eq? unroot-ab 'widow-mine-unburrow)))
                          (and (fl> (dist2d ux uy vg-x vg-y) 20.0) ; physics: >20.0t stranded behind advancing squad vanguard
                               (fl> (dist2d ux uy gx gy) vg-d)
@@ -4151,6 +4212,8 @@
                                   #:budget budget
                                   #:mode-last-ht mode-last-ht
                                   #:frame frame
+                                  #:fp fp
+                                  #:enemy-units enemy-units
                                   #:onscreen-units onscreen-units))
        ;; Burrowed Widow Mine (`2099` `widow-mine-attack`) dense-clump & friendly-Bio-safe retargeting
        (when (and (> rem-batches 0) (>= (length enemy-units) 2))
@@ -4205,10 +4268,6 @@
          (sync-remembered-enemy-combat-pts! mode-last-ht fp frame)
          (define m-trk-wm (squad-ability-state-mode-tracker st))
          (define wm-allies-idle (append onscreen-units ally-bldgs))
-         (define has-bio-cover?
-           (for/or ([a (in-list onscreen-units)])
-             (and (not (hash-has-key? support-set (uh-tag a)))
-                  (not (memq (uh-sym a) '(widow-mine widow-mine-burrowed scv probe drone mule))))))
          (define idle-burr-wms
            (for/list ([u (in-list onscreen-units)]
                       #:when (let ([wid (uh-tag u)])
@@ -4218,10 +4277,14 @@
                                     (let-values ([(ux uy) (uh-xy u cam-x cam-y)])
                                       (define reloading? (widow-mine-reloading? u))
                                       (define trk-dwell (unit-mode-tracker-widow-mine-dwell-elapsed m-trk-wm wid frame))
-                                      (define ht-dwell (- frame (hash-ref mode-last-ht wid -9999)))
+                                      (define last-ht-f (hash-ref mode-last-ht wid -9999))
+                                      (define ht-dwell (- frame last-ht-f))
+                                      (define reload-dwell (if (>= last-ht-f 0) ht-dwell trk-dwell))
                                       (if reloading?
-                                          (and has-bio-cover?
-                                               (>= (min trk-dwell ht-dwell) 22)) ; physics: 22f debounce before post-shot reload unburrow
+                                          (and (>= reload-dwell 22) ; physics: 22f debounce before post-shot reload unburrow
+                                               (widow-mine-reload-unburrow-safe?
+                                                mode-last-ht fp frame u ux uy enemy-units
+                                                known-enemy-pts owm-enemy-staleness-sec))
                                           (and (widow-mine-358f-dwell-ok? mode-last-ht #f wid frame)
                                                (>= trk-dwell WIDOW-MINE-DWELL-MIN-FRAMES)
                                                (not (enemy-combat-within-r-or-mem15?
@@ -5530,9 +5593,12 @@
       [(memq ab '(widow-mine-unburrow unburrow-widow-mine))
        (define pf (if eff-mode-ht (hash-ref eff-mode-ht uid -9999) -9999))
        (define wu (onscreen-unit-by-tag uid))
-       (or (< frame pf)
-           (and wu (widow-mine-reloading? wu) (>= (- frame pf) 22)) ; physics: 22f debounce before post-shot reload unburrow
-           (>= (- frame pf) WIDOW-MINE-DWELL-MIN-FRAMES))]
+       (if (and wu (widow-mine-reloading? wu))
+           (and (or (< frame pf) (>= (- frame pf) 22)) ; physics: 22f debounce before post-shot reload unburrow
+                (let-values ([(wx0 wy0) (uh-xy wu scx scy)])
+                  (widow-mine-reload-unburrow-safe? eff-mode-ht fp frame wu wx0 wy0 enemy-units)))
+           (or (< frame pf)
+               (>= (- frame pf) WIDOW-MINE-DWELL-MIN-FRAMES)))]
       [(memq ab '(widow-mine-burrow burrow-widow-mine))
        (define pf (if eff-mode-ht (hash-ref eff-mode-ht uid -9999) -9999))
        (or (< frame pf) (>= (- frame pf) SIEGE-REENTER-DWELL-MIN-FRAMES))]

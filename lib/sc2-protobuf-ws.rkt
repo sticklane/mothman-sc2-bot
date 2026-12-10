@@ -6429,14 +6429,19 @@
                 (define tx (if (any-point? tpos) (any-point-x tpos) wx))
                 (define ty (if (any-point? tpos) (any-point-y tpos) wy))
                 ;; Synthesize only while no under-construction footprint of an equivalent type exists at (tx, ty)
+                ;; W61-P0-1A: Use 2.2t footprint match for 3x3/2x2 structures so adjacent proxy Barracks spaced
+                ;; 3..5t apart never delete the 2nd walking SCV's in-transit record and spawn a 3rd proxy Rax!
+                (define th-or-geyser?
+                  (memq bsym '(command-center nexus hatchery refinery assimilator extractor)))
+                (define in-tr-match-r (if th-or-geyser? 5.0 2.2)) ; physics: 5x5 TH pad <=5.0t vs 3x3 adjacent bldg >=3.0t
                 (and (not (ormap (lambda (b)
                                    (define bp (sc2-unit-pos b))
                                    (and (sc2-structure-matches-target?
                                          (sc2-id->unit-symbol (sc2-unit-unit-type b))
                                          bsym)
                                         (or (= tgt-tag (sc2-unit-tag b))
-                                            (<= (pt-dist tx ty (sc2-point3d-x bp) (sc2-point3d-y bp)) 6.0)
-                                            (<= (pt-dist wx wy (sc2-point3d-x bp) (sc2-point3d-y bp)) 6.0))))
+                                            (<= (pt-dist tx ty (sc2-point3d-x bp) (sc2-point3d-y bp)) in-tr-match-r)
+                                            (<= (pt-dist wx wy (sc2-point3d-x bp) (sc2-point3d-y bp)) in-tr-match-r))))
                                  in-progress-self-structures))
                      (hasheq 'id (+ 9000000 (* b-idx 100000) (sc2-unit-tag w)) ; physics: synthetic in-transit tag base
                              'type bsym

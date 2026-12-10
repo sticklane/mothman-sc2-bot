@@ -8651,7 +8651,74 @@
                    'expansion-pads exp-pads-60 'ally-buildings ally-bldgs-60 'ally-units ally-army-60
                    'enemy-units e-16-stk 'enemy-buildings e-3nex-6can 'mineral-patches mps-60))))
     (check-false (hash-ref (rt-endgame-sweep-state rt-60n) 'sweep-active? #f)
-                 "W60-P1-4A negative guard: Past 28:00 3-base enemy with >=12 mobile sup and >1500 mobile val does NOT falsely sweep"))))
+                 "W60-P1-4A negative guard: Past 28:00 3-base enemy with >=12 mobile sup and >1500 mobile val does NOT falsely sweep"))
+
+  ;; ===========================================================================
+  ;; Wave 61 Lane 1: W61-P0-1E (#5189887) Zerg Pre-Pool Worker-Rush Surround
+  ;; ===========================================================================
+  (test-case "W61-P0-1E (#5189887): 14 Drones vs 12 Probes disables stale pre-Pool kite-preserve & commits healthy (>20 HP) surround with 0 FP-4/FP-8"
+    (define mps-61e
+      (for/list ([i (in-range 6)])
+        (hash 'id (+ 99901 i) 'type 'mineral-field 'x 25.0 'y (+ 29.0 (* 1.2 i)) 'mineral-contents 1500)))
+    (define (mk-61e-obs f n-healthy n-inj extra-enemies)
+      (hash 'frame f 'race 'Zerg 'enemy-race 'Protoss
+            'minerals 140 'gas 0 'supply-used (+ n-healthy n-inj) 'supply-cap 22
+            'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 152.0 'enemy-y 152.0
+            'mineral-patches mps-61e
+            'ally-buildings (list (hash 'id 99900 'type 'hatchery 'x 32.0 'y 32.0 'z 12.0 'hp 1450.0 'max-hp 1500.0 'build-progress 1.0)
+                                  (hash 'id 99899 'type 'spawning-pool 'x 35.0 'y 28.5 'z 12.0 'hp 450.0 'max-hp 900.0 'build-progress 0.40))
+            'ally-units (append
+                         (for/list ([i (in-range n-healthy)])
+                           (hash 'id (+ 99920 i) 'type 'drone 'x (+ 33.5 (* 0.25 i)) 'y 32.5 'z 12.0 'hp 40.0 'max-hp 40.0))
+                         (for/list ([i (in-range n-inj)])
+                           (hash 'id (+ 99950 i) 'type 'drone 'x (+ 34.0 (* 0.3 i)) 'y 33.2 'z 12.0 'hp 15.0 'max-hp 40.0)))
+            'enemy-units (append
+                          (for/list ([i (in-range 12)])
+                            (hash 'id (+ 99970 i) 'type 'probe 'x (+ 35.5 (* 0.20 i)) 'y 33.5 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))
+                          extra-enemies)))
+    ;; (a) 14 Drones (12 healthy >20 HP + 2 injured 15 HP) vs 12 Probes with stale all-evac latch seeded:
+    ;;     MUST unlatch all-evac, emit batched ATTACK (23) surround for healthy Drones & MOVE (16) pullback for injured!
+    (define rt-61e1 (make-live-bot-runtime #:race 'Zerg))
+    (hash-set! (rt-l2-scratch rt-61e1) 'v2-prepool-all-evac-latched? #t)
+    (hash-set! (rt-l2-scratch rt-61e1) 'v2-prepool-all-evac-last-frame 956)
+    (define healthy-set-61e (for/seteqv ([i (in-range 12)]) (+ 99920 i)))
+    (define inj-set-61e (for/seteqv ([i (in-range 2)]) (+ 99950 i)))
+    (define atk-batches-61e 0)
+    (define inj-moves-61e 0)
+    (define pairs-61e '())
+    (for ([f (in-range 960 1020 4)])
+      (define r (step-live-bot-runtime! rt-61e1 (mk-61e-obs f 12 2 '())))
+      (define fp-r (hash-ref r 'fairplay-step-result))
+      (set! pairs-61e (cons (cons f fp-r) pairs-61e))
+      (check-false (hash-ref (rt-l2-scratch rt-61e1) 'v2-prepool-all-evac-latched? #f)
+                   "W61-P0-1E: Equal/ahead pure worker rush (12+ healthy Drones vs 12 Probes) must unlatch stale all-evac")
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+        (define hs (filter (lambda (t) (set-member? healthy-set-61e t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (define is (filter (lambda (t) (set-member? inj-set-61e t)) (fairplay-unit-cmd-unit-tags cmd)))
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 23) (>= (length hs) 4))
+          (set! atk-batches-61e (add1 atk-batches-61e)))
+        (when (and (= (fairplay-unit-cmd-ability-id cmd) 16) (pair? is) (null? hs))
+          (set! inj-moves-61e (add1 inj-moves-61e)))))
+    (check-true (>= atk-batches-61e 1) "W61-P0-1E: Healthy >20 HP Drones (>= rushers) must emit batched ATTACK (23) surround")
+    (check-true (>= inj-moves-61e 1) "W61-P0-1E: Injured <20 HP Drones must pull back via MOVE (16)")
+    (define aud-61e
+      (audit-event-trace-fairplay
+       (controller-step-results->trace-events (reverse pairs-61e) #:initial-cam-xy '(32.0 . 32.0))
+       1030 #:initial-cam-xy '(32.0 . 32.0) #:worker-tags (set-union healthy-set-61e inj-set-61e) #:strict-bot? #t))
+    (check-equal? (hash-ref (hash-ref aud-61e 'metrics) 'drill_stack_violations) 0 "W61-P0-1E: 0 FP-4 drill stacks")
+    (check-equal? (hash-ref (hash-ref aud-61e 'metrics) 'offscreen_viewport_violations) 0 "W61-P0-1E: 0 FP-8 off-screen")
+    ;; (b) Converse: strictly outnumbered (10 Drones vs 12 Probes) preserves cyclic MOVE (16) kiting with 0 ATTACK (23)!
+    (define rt-61e2 (make-live-bot-runtime #:race 'Zerg))
+    (define outnum-moves 0)
+    (define outnum-atks 0)
+    (for ([f (in-range 960 1020 4)])
+      (define r (step-live-bot-runtime! rt-61e2 (mk-61e-obs f 10 0 '())))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+        (when (ormap (lambda (t) (and (>= t 99920) (< t 99930))) (fairplay-unit-cmd-unit-tags cmd))
+          (when (= (fairplay-unit-cmd-ability-id cmd) 16) (set! outnum-moves (add1 outnum-moves)))
+          (when (= (fairplay-unit-cmd-ability-id cmd) 23) (set! outnum-atks (add1 outnum-atks))))))
+    (check-true (>= outnum-moves 1) "W61-P0-1E converse: Strictly outnumbered 10 Drones vs 12 Probes preserves cyclic MOVE (16) kiting")
+    (check-equal? outnum-atks 0 "W61-P0-1E converse: Strictly outnumbered 10 Drones vs 12 Probes emits 0 ATTACK (23)"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))

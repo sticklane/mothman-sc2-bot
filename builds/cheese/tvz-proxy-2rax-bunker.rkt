@@ -24,9 +24,10 @@
 
   #:branches
   ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
-   [(and (time>= 120.0) ; pro-data: >= 2:00 enemy rush/home breach aborts proxy 2-Rax into home defense
-         (or (enemy-rush-detected?)
-             (not (natural-safe?))))
+   [(or (not (natural-safe?)) ; physics: immediate home-perimeter breach aborts proxy 2-Rax into home defense
+        (and (time>= 105.0) ; pro-data: >= 1:45 enemy early pool / rush aborts proxy 2-Rax into home defense
+             (or (enemy-early-pool?)
+                 (enemy-rush-detected?))))
     -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff

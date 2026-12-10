@@ -3936,10 +3936,55 @@
         (if (> (length t-vikings) 1)
             (filter (lambda (t) (define ee (hash-ref alive-map t #f)) (and ee (t-recon-free? ee) (or air-corner-sweep-active? (det-tag-clear-of-local-aa? t)))) (cdr t-vikings))
             '()))
+      ;; W61-P1-3D: Post-6m Terran Bio-Tank CG 9 recon fallback (unloaded 3rd+ Medivac or spare Marine when >=10 Marines, 0 Hellions, <=1 Viking)
+      (define acute-def-now?
+        (or home-breach?
+            (eq? step-posture 'defend-rush)
+            home-def-trickle-muster-hold?
+            outer-siege-regroup?))
+      (define raid-tr-ht0 (hash-ref v-sweep-ht 'raid-transport-tags #f))
+      (define t-medivacs
+        (sort (for/list ([ee (in-list eligible-entries)]
+                         #:when (and (not (recon-only-entry? ee))
+                                     (eq? (fp-entry-sym ee) 'medivac)))
+                (fp-entry-tag ee))
+              (lambda (a b) (t-pref-recon? #f a b))))
+      (define t-medivac-extra
+        (if (and (>= (length t-medivacs) 3) ; pro-data: >=3 Medivacs alive preserves >=2 Bio healers
+                 (not acute-def-now?)
+                 (fl>= owm-stale-sec-for-recon 25.0)) ; pro-data: >=25.0s OWM staleness
+            (filter (lambda (t)
+                      (define ee (hash-ref alive-map t #f))
+                      (and ee
+                           (not (unit-has-cargo? (fp-entry-unit ee)))
+                           (not (and (hash? raid-tr-ht0) (hash-has-key? raid-tr-ht0 t)))
+                           (not (hash-has-key? raid-set t))
+                           (t-recon-free? ee)
+                           (or air-corner-sweep-active? (det-tag-clear-of-local-aa? t))))
+                    (cddr t-medivacs))
+            '()))
+      (define t-marines-all
+        (for/list ([ee (in-list eligible-entries)]
+                   #:when (and (not (recon-only-entry? ee))
+                               (eq? (fp-entry-sym ee) 'marine)))
+          ee))
+      (define t-marine-fallback
+        (if (and (>= (length t-marines-all) 10) ; pro-data: >=10 Marines alive spares 1 recon Marine
+                 (null? t-hellions)
+                 (<= (length t-vikings) 1) ; pro-data: 0 Hellions and <=1 Viking Bio-Tank fallback
+                 (not acute-def-now?)
+                 (fl>= owm-stale-sec-for-recon 25.0)) ; pro-data: >=25.0s OWM staleness
+            (sort (for/list ([ee (in-list t-marines-all)] #:when (t-recon-free? ee)) (fp-entry-tag ee))
+                  (lambda (a b) (t-pref-recon? #t a b)))
+            '()))
       (define chosen-tr-tag
         (if (< frame 8064) ; pro-data: <6:00 (8064f) early Terran recon uses Reaper
             (and (pair? t-reapers) (car t-reapers))
-            (or (and (pair? t-hellions) (car t-hellions)) (and (pair? t-vik-extra) (car t-vik-extra)) (and (pair? t-reapers) (car t-reapers)))))
+            (or (and (pair? t-hellions) (car t-hellions))
+                (and (pair? t-vik-extra) (car t-vik-extra))
+                (and (pair? t-reapers) (car t-reapers))
+                (and (pair? t-medivac-extra) (car t-medivac-extra))
+                (and (pair? t-marine-fallback) (car t-marine-fallback)))))
       (when chosen-tr-tag (hash-set! extra-recon-set chosen-tr-tag #t))))
   (define has-safe-consume-bldg?
     (let ([ag0 (frame-perception-ally-all-grid fp)])
@@ -5545,9 +5590,23 @@
                                 (fl>= chosen-sup MULTIPRONG-MIN-COHORT-SUPPLY))))
               (for ([ee (in-list chosen)])
                 (assign-tag! reg (fp-entry-tag ee) target-prong frame)))))))
-    ;; W49-OPEN-5 & W55-P0-3: Midgame (5:30-11:30, >=34 sup) + Mid/Late-Game (>=8:00, NO cutoff, >=44 sup)
-    ;; Batched Outer-Base Counter-Harass Prong ('harass-prong-a, >=4 units FP-8 compliant, 6-8 supply in late game!)
+    ;; W49-OPEN-5, W55-P0-3 & W61-P1-3D: Midgame (5:30-11:30, >=34 sup) + Mid/Late-Game (>=8:00, >=44 sup)
+    ;; + Unbreached 3+ Base Zerg (>=40 combat sup, pooled main+staging) CG 2 Outer-Base Counter-Harass Prong
     (let* ([eff-army-sup (flmax mp-msup total-combat-sup)]
+           [zerg-3base-unbreached?
+            (and (memq my-race '(Zerg zerg))
+                 (>= (length base-pts) 3) ; pro-data: >=3 bases unbreached Zerg macro economy
+                 (not home-breach?))]
+           [zerg-runby-reinf-ents
+            (if zerg-3base-unbreached?
+                (filter (lambda (ee) (not (unit-staging-hold? ee))) mp-reinf-ents)
+                '())]
+           [zerg-pooled-sup (fl+ mp-msup mp-rsup)]
+           [zerg-3base-runby-ok?
+            (and zerg-3base-unbreached?
+                 (>= frame MIDGAME-RUNBY-START-FRAME)
+                 (fl>= eff-army-sup 40.0) ; pro-data: >=40.0 combat supply unlocks 3+ base Zerg CG 2 outer runby
+                 (fl>= zerg-pooled-sup 34.0))] ; pro-data: >=34.0 pooled main+staging supply leaves >=26..30 core after 4..8-sup raid
            [midgame-runby-ok?
             (and (>= frame MIDGAME-RUNBY-START-FRAME)
                  (<= frame MIDGAME-RUNBY-END-FRAME)
@@ -5559,7 +5618,7 @@
                  (fl>= eff-army-sup LATE-COUNTER-HARASS-MIN-ARMY-SUP)
                  (fl>= mp-msup (fl+ LATE-COUNTER-HARASS-MIN-RETAIN-SUP LATE-COUNTER-HARASS-MIN-COHORT-SUP)))])
       (when (and (macro-tactical-intent-harass-enabled? intent)
-                 (or midgame-runby-ok? late-counter-harass-ok?)
+                 (or zerg-3base-runby-ok? midgame-runby-ok? late-counter-harass-ok?)
                  (not home-breach?)
                  (not outer-siege-regroup?)
                  (not home-def-trickle-muster-hold?)
@@ -5571,28 +5630,36 @@
                  midgame-runby-target-xy)
         (define r-tgt midgame-runby-target-xy)
         (define has-charge? (not (not (memq 'charge ally-upgrades))))
-        (define (pick-runby-group sym-list min-cnt min-sup max-sup min-retain)
+        (define (pick-runby-group sym-list min-cnt min-sup max-sup min-retain
+                                  #:pool [cand-pool mp-main-ents]
+                                  #:pool-sup [pool-sup mp-msup]
+                                  #:prefer-light? [prefer-light? #f])
           (define raw
             (sort
              (filter (lambda (ee)
                        (define t (fp-entry-tag ee))
+                       (define in-reinf? (eq? (squad-registry-owner-of reg t) 'reinforce-staging))
                        (and (not (equal? t escort-prism-tag))
                             (memq (fp-entry-sym ee) sym-list)
-                            (tenure-unlocked? reg t frame)
+                            (or in-reinf? (tenure-unlocked? reg t frame))
                             (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 18.0)))) ; physics: 18.0t combat guard
-                     mp-main-ents)
+                     cand-pool)
              fl<
              #:key (lambda (ee) (dist2d (fp-entry-x ee) (fp-entry-y ee) (car r-tgt) (cdr r-tgt)))))
           (and (>= (length raw) min-cnt)
                (let* ([seed-e (car raw)]
-                      [local-g
+                      [local-g0
                        (filter (lambda (ee)
                                  (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee)
                                                (fp-entry-x seed-e) (fp-entry-y seed-e))
                                        16.0)) ; physics: 16.0t cohesive runby cluster radius
                                raw)]
+                      [local-g
+                       (if prefer-light?
+                           (sort local-g0 fl< #:key (lambda (ee) (flmax 0.5 (fp-entry-sup ee))))
+                           local-g0)]
                       [max-peel (flmin max-sup
-                                       (flmax 0.0 (fl- mp-msup min-retain)))])
+                                       (flmax 0.0 (fl- pool-sup min-retain)))])
                  (define-values (c-rev c-sup)
                    (for/fold ([acc '()] [cs 0.0]) ([ee (in-list local-g)])
                      (define us (flmax 0.5 (fp-entry-sup ee)))
@@ -5603,13 +5670,26 @@
                  (and (>= (length c-lst) min-cnt)
                       (fl>= c-sup min-sup)
                       c-lst))))
+        (define zerg-3base-chosen
+          (and zerg-3base-runby-ok?
+               (let ([z-pool (append zerg-runby-reinf-ents mp-main-ents)])
+                 (or (pick-runby-group '(zergling) 8 4.0 LATE-COUNTER-HARASS-MAX-COHORT-SUP 30.0 ; pro-data: 8-Ling (4 sup) CG 2 raid retaining >=30 sup
+                                       #:pool z-pool #:pool-sup zerg-pooled-sup)
+                     (pick-runby-group '(zergling roach) LATE-COUNTER-HARASS-MIN-UNITS
+                                       LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP 30.0 ; pro-data: 2-Roach+4-Ling (6 sup) CG 2 raid
+                                       #:pool z-pool #:pool-sup zerg-pooled-sup #:prefer-light? #t)
+                     (pick-runby-group '(roach) LATE-COUNTER-HARASS-MIN-UNITS
+                                       LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP 30.0 ; pro-data: 4-Roach (8 sup) CG 2 raid
+                                       #:pool z-pool #:pool-sup zerg-pooled-sup)))))
         (define late-chosen
-          (and late-counter-harass-ok?
+          (and (not zerg-3base-chosen)
+               late-counter-harass-ok?
                (or (pick-runby-group '(zergling) LATE-COUNTER-HARASS-MIN-UNITS
                                      LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP)
                    ;; W59-P0-1A: Unlock Zerg Roach/Ling & Roach outer-base CG 2 runbys (4 Roaches = 8 sup or Roach+Ling mix)
                    (pick-runby-group '(zergling roach) LATE-COUNTER-HARASS-MIN-UNITS
-                                     LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP)
+                                     LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP
+                                     #:prefer-light? #t)
                    (pick-runby-group '(roach) LATE-COUNTER-HARASS-MIN-UNITS
                                      LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP)
                    (pick-runby-group '(hellion) LATE-COUNTER-HARASS-MIN-UNITS
@@ -5619,13 +5699,15 @@
                    (pick-runby-group '(dark-templar zealot adept) LATE-COUNTER-HARASS-MIN-UNITS
                                      LATE-COUNTER-HARASS-MIN-COHORT-SUP LATE-COUNTER-HARASS-MAX-COHORT-SUP LATE-COUNTER-HARASS-MIN-RETAIN-SUP))))
         (define midgame-chosen
-          (and (not late-chosen)
+          (and (not zerg-3base-chosen)
+               (not late-chosen)
                midgame-runby-ok?
                (or (pick-runby-group '(zergling) LATE-COUNTER-HARASS-MIN-UNITS
                                      MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)
                    ;; W59-P0-1A: Unlock midgame Zerg Roach/Ling & Roach outer-base CG 2 runbys
                    (pick-runby-group '(zergling roach) LATE-COUNTER-HARASS-MIN-UNITS
-                                     MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)
+                                     MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP
+                                     #:prefer-light? #t)
                    (pick-runby-group '(roach) LATE-COUNTER-HARASS-MIN-UNITS
                                      MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)
                    (pick-runby-group '(hellion) LATE-COUNTER-HARASS-MIN-UNITS
@@ -5635,7 +5717,7 @@
                    (and has-charge?
                         (pick-runby-group '(zealot) LATE-COUNTER-HARASS-MIN-UNITS
                                           MIDGAME-RUNBY-MIN-COHORT-SUP MIDGAME-RUNBY-MAX-COHORT-SUP MIDGAME-RUNBY-MIN-RETAIN-SUP)))))
-        (define runby-chosen (or late-chosen midgame-chosen))
+        (define runby-chosen (or zerg-3base-chosen late-chosen midgame-chosen))
         (when (pair? runby-chosen)
           (for ([ee (in-list runby-chosen)])
             (assign-tag! reg (fp-entry-tag ee) 'harass-prong-a frame)))))

@@ -1382,6 +1382,49 @@
         (when (< (length kept-rs) (length cur-resvs))
           (rebuild-ledger-reservations! ledger kept-rs))))))
 
+;; W61-P0-2B (#5188649): Cap post-6:00 Zerg `spore-crawler` total count at <= 1 per active
+;; Hatchery/Lair/Hive unless >= 4 enemy air-harass/flyer/cloak threats are tracked.
+(define (prune-zerg-post6m-spore-cap! ledger fp owm sum tot race frame r-bases)
+  (when (and (eq? race 'Zerg)
+             (>= frame 8064) ; pro-data: >= 6:00 (8064f @ 22.4fps) post-opening Spore Crawler discipline
+             (or (ormap (lambda (rq) (eq? (ledger-request-id rq) 'spore-crawler))
+                        (resource-ledger-committed-orders ledger))
+                 (ormap (lambda (rv) (eq? (ledger-request-id (ledger-reservation-req rv)) 'spore-crawler))
+                        (resource-ledger-reservations ledger))))
+    (define cal-u (owm-calibrated-unit-counts owm))
+    (define kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+    (define threat-cnt
+      (for/fold ([tc 0.0])
+                ([ts (in-list '(oracle banshee mutalisk void-ray voidray phoenix
+                                dark-templar ghost liberator liberator-ag battlecruiser))])
+        (+ tc (max (if (hash? cal-u) (ht-fl cal-u ts 0.0) 0.0)
+                   (ht-fl kn-u ts 0.0)
+                   (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp ts)) 0.0)))))
+    (when (< threat-cnt 4.0) ; physics: < 4 tracked air-harass/flyer/cloak threats caps Spores at <= 1/base
+      (define existing-spores (count-equivalent-structures tot 'spore-crawler))
+      (define cap-spores (max 1 r-bases))
+      (define max-new-spores (max 0 (- cap-spores existing-spores)))
+      (define rev-orders (reverse (resource-ledger-committed-orders ledger)))
+      (define-values (kept-orders kept-spore-cnt)
+        (for/fold ([acc '()] [scnt 0]) ([rq (in-list rev-orders)])
+          (cond
+            [(eq? (ledger-request-id rq) 'spore-crawler)
+             (if (< scnt max-new-spores)
+                 (values (cons rq acc) (+ scnt (ledger-request-count rq)))
+                 (begin
+                   (refund-ledger-pruned-build! ledger rq)
+                   (values acc scnt)))]
+            [else (values (cons rq acc) scnt)])))
+      (set-resource-ledger-committed-orders! ledger kept-orders)
+      (when (>= (+ existing-spores kept-spore-cnt) cap-spores)
+        (define cur-resvs (resource-ledger-reservations ledger))
+        (define kept-rs
+          (filter (lambda (rv)
+                    (not (eq? (ledger-request-id (ledger-reservation-req rv)) 'spore-crawler)))
+                  cur-resvs))
+        (when (< (length kept-rs) (length cur-resvs))
+          (rebuild-ledger-reservations! ledger kept-rs))))))
+
 ;; W49-OPEN-3 Endgame Anti-Float Air-Tech Unlock (`#5186446`):
 ;; In winning-endgame sweep (`elapsed >= 12:00`, `ally-army-sup >= 90`, `0` visible enemies
 ;; for `>= 45s`, enemy is Terran) with 0 air-to-air/flying combat units, unlock 1 `starport` /
@@ -1547,8 +1590,9 @@
   (prune-midgame-tech-bloat! ledger input fp owm sum sig rdy tot units
                              race r-bases sec ally-sup ally-val-inf enemy-p50-val-inf
                              posture proxy-gw-discount)
-  ;; 0a2. W60-P0-3C (#5188705): Pre-3rd-Hatchery Zerg SporeCrawler Panic Pruner
+  ;; 0a2. W60-P0-3C (#5188705) & W61-P0-2B (#5188649): Zerg SporeCrawler Panic & Post-6m Cap Pruners
   (prune-zerg-pre3rd-spore-panic! ledger fp tot race r-bases t-bases posture we-plan)
+  (prune-zerg-post6m-spore-cap! ledger fp owm sum tot race frame r-bases)
   ;; 0b. W49-OPEN-3 Winning-Endgame Anti-Float Air-Tech Unlock vs Terran
   (run-endgame-antifloat-air-tech-unlock! ledger input bo-front fp owm rdy tot units r-upgs
                                           race enemy-race frame sec ally-sup reserve-air-hunter-supply?)
@@ -2166,8 +2210,32 @@
          (and (eq? race 'Protoss)
               (or (>= enemy-bc-cnt-inf 1.0) ; sc2-constant: >= 1 confirmed Battlecruiser scales Protoss Stargates immediately
                   (>= enemy-cap-air-sup-inf 12.0)))) ; sc2-constant: >= 12 supply confirmed capital air
+       ;; W61-P0-2E (#5189894): PvZ emergency anti-Mutalisk Stargate target (1 on Spire/3+ Mutas, 2 on >= 6 Mutas & >= 2b).
+       (define pvz-anti-muta-cnt-inf
+         (if (and (eq? race 'Protoss) (eq? enemy-race 'Zerg))
+             (en-u-max-inf 'mutalisk)
+             0.0))
+       (define pvz-anti-muta-infra?
+         (and (eq? race 'Protoss)
+              (eq? enemy-race 'Zerg)
+              (or (>= pvz-anti-muta-cnt-inf 3.0) ; physics: >= 3 Mutalisks scales Stargate Phoenix production (#5189894)
+                  (> (+ (ht-int kn-b-inf 'spire 0)
+                        (ht-int kn-b-inf 'greater-spire 0)
+                        (if (frame-perception? fp)
+                            (+ (fp-enemy-count fp 'spire) (fp-enemy-count fp 'greater-spire))
+                            0))
+                     0))))
        (define protoss-cap-sg-target
          (cond
+           [(and pvz-anti-muta-infra?
+                 (>= pvz-anti-muta-cnt-inf 6.0) ; physics: >= 6 Mutalisks scales 2 Stargates for rapid Phoenix parity
+                 (>= r-bases 2)
+                 (or (>= rdy-assimilators 2) (>= (resource-ledger-avail-gas ledger) 150)))
+            2]
+           [(and pvz-anti-muta-infra?
+                 (>= r-bases 1)
+                 (or (>= rdy-assimilators 1) (>= (resource-ledger-avail-gas ledger) 100)))
+            1]
            [(and protoss-confirmed-bc-or-cap-air?
                  (>= r-bases 3) ; pro-data: >= 3 bases scales immediately to 3 Stargates vs BC / >= 12 sup capital air
                  (or (>= rdy-assimilators 2) (>= (resource-ledger-avail-gas ledger) 150))) ; physics: >= 2 Assimilators or 150G bank funds Stargates
@@ -2606,6 +2674,10 @@
                           [else 'macro-3base])))
          (define ordered-families
            (cond
+             [(and pvz-anti-muta-infra?
+                   (> protoss-cap-sg-target 0)
+                   (< (count-equivalent-structures tot 'stargate) protoss-cap-sg-target)) ; physics: W61-P0-2E prioritize Stargate + Gateways vs Spire/Mutalisks (#5189894)
+              '(stargate gateway robotics-facility)]
              [(and protoss-midgame-below-parity? (< eff-prim-tot 6)) ; pro-data: build >= 6 Gateways foundation before secondary tech
               '(gateway robotics-facility stargate)]
              [(or terran-mech-air-heavy? terran-heavy-cap-air-infra?) '(starport factory barracks)]

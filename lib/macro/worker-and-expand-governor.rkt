@@ -1247,7 +1247,7 @@
         (bo-front-result-handoff-active? bo-front)))
   (define br-reason (and (bo-front-result? bo-front) (bo-front-result-branched-reason bo-front)))
   (define cheese-followup?
-    (not (not (memq br-reason '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend)))))
+    (not (not (memq br-reason '(cheese-fallback-followup cheese-deflected-followup cheese-rush-defend enemy-air-or-cloak-tech?)))))
   (define own-nat-pro-sec
     (/ (exact->inexact (pro-natural-frame race enemy-race)) SC2-FASTER-FPS))
   (define graduated-early-pressure?
@@ -1359,6 +1359,7 @@
       [(eq? forced-p 'defend-worker-rush) 'defend-worker-rush]
       [(and rush-scope-inner-or-midgame?
             (or (not post-pressure-catchup?)
+                (and (eq? forced-p 'defend-rush) active-base-perim-rush-threat?) ; physics: active home perimeter breach never yields defend-rush to catchup
                 (and (eq? br-reason 'cheese-rush-defend)
                      (eq? forced-p 'defend-rush)
                      (>= imm-enemy-sup 6.0) ; physics: >= 6 imminent enemy supply keeps emergency rush defense active
@@ -2758,6 +2759,25 @@
                           [bank-surge-due?             'expand-bank-surge]
                           [sat-expand-due?             'expand-saturation]
                           [else                        'expand-pro-curve])))
+      (define (evict-non-t0-reservations!)
+        (define kept-rs
+          (filter (lambda (rv)
+                    (define rreq (ledger-reservation-req rv))
+                    (or (eq? (ledger-request-tier rreq) 'T0-survival)
+                        (eq? (ledger-request-reason rreq) 'supply-unblock)))
+                  (resource-ledger-reservations ledger)))
+        (and (< (length kept-rs) (length (resource-ledger-reservations ledger)))
+             (let-values ([(_cm _cg rebuilt-rs)
+                           (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs)])
+                             (define rq (ledger-reservation-req rv))
+                             (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
+                             (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
+                             (values ncm ncg
+                                     (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
+                                           acc)))])
+               (set-resource-ledger-reservations! ledger (reverse rebuilt-rs))
+               (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))
+               #t)))
       (define committed-exp
         (or (ledger-try-commit! ledger exp-req)
             ;; Release competing non-T0-survival mineral reservations once >= 400M/300M is funded
@@ -2767,25 +2787,13 @@
                  (> (ledger-open-slot-count ledger 'worker) 0)
                  (not (refusal-active? (resource-ledger-physical-refusals ledger) exp-sym frame))
                  (pair? (resource-ledger-reservations ledger))
-                 (let ([kept-rs
-                        (filter (lambda (rv)
-                                  (define rreq (ledger-reservation-req rv))
-                                  (or (eq? (ledger-request-tier rreq) 'T0-survival)
-                                      (eq? (ledger-request-reason rreq) 'supply-unblock)))
-                                (resource-ledger-reservations ledger))])
-                   (and (< (length kept-rs) (length (resource-ledger-reservations ledger)))
-                        (let-values ([(_cm _cg rebuilt-rs)
-                                      (for/fold ([cm 0.0] [cg 0.0] [acc '()]) ([rv (in-list kept-rs)])
-                                        (define rq (ledger-reservation-req rv))
-                                        (define ncm (+ cm (exact->inexact (ledger-request-min-cost rq))))
-                                        (define ncg (+ cg (exact->inexact (ledger-request-gas-cost rq))))
-                                        (values ncm ncg
-                                                (cons (ledger-reservation rq ncm ncg 0.0 (ledger-reservation-locks-slot? rv))
-                                                      acc)))])
-                          (set-resource-ledger-reservations! ledger (reverse rebuilt-rs))
-                          (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger))
-                          (ledger-try-commit! ledger exp-req)))))))
+                 (evict-non-t0-reservations!)
+                 (ledger-try-commit! ledger exp-req))))
       (unless committed-exp
+        ;; W61-P0-1D (#5188723): Give `vc-terran-post-bailout-nat-due?` strict `'T0-survival`
+        ;; mineral escrow ahead of `barracks-reactor` / `barracks-techlab` so addons never stall Natural CC.
+        (when vc-terran-post-bailout-nat-due?
+          (evict-non-t0-reservations!))
         (define avail-m (resource-ledger-avail-min ledger))
         (define missing-sec
           (/ (max 0.0 (- (exact->inexact exp-cost) (exact->inexact avail-m)))
@@ -2798,7 +2806,9 @@
                        (and cap-air-turtle-regime? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 5th-7th base vs turtle
                        (and late-expansion-parity-due? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 4th/5th/6th parity expand
                        (<= missing-sec 12.0))) ; governor-param: <= 12.0s bounded midgame expansion save window
-          (ledger-reserve! ledger exp-req)))))
+          (unless (ledger-reserve! ledger exp-req)
+            (when vc-terran-post-bailout-nat-due?
+              (ledger-reserve! ledger (struct-copy ledger-request exp-req [controller 'bo]))))))))
 
   (define g-workers
     (max (if worker-loss-recovery-active? 0.65 0.0) ; governor-param: >= 0.65 worker replacement floor after >= 6 lost workers

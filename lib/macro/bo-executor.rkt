@@ -79,9 +79,11 @@
 (define BO-ZERG-FLOOD-MAX-FRAME    7392)  ; pro-data: <= 5:30 (330s) Zerg Roach-Speedling flood horizon
 (define BO-ZERG-FLOOD-MAX-DRONES   38)    ; pro-data: < 38 believed Drones at 4:15..5:30 signals cut-economy flood
 (define BO-ZERG-FLOOD-ARMY-VAL     700.0) ; physics: >= 700.0 believed enemy army value pre-5:30 with early Roach/Speedling flood
+(define BO-PROXY-RAX-FALLBACK-FR   336)   ; pro-data: >= 15.0s (336f @ 22.4fps) proxy Barracks stall falls back to home placement
 (define BO-ST-ZERG-EARLY-RW-HT     (make-weak-hasheq))
 (define BO-ST-FIRST-STEP-FR-HT     (make-weak-hasheq))
 (define BO-ST-CHEESE-GRADUATED-HT  (make-weak-hasheq))
+(define BO-ST-PROXY-RAX-WAIT-HT    (make-weak-hasheq))
 
 (define BO-BREACH-COMBAT-UNIT-SYMS
   '(marine marauder hellion cyclone siege-tank widow-mine viking-fighter viking
@@ -285,6 +287,83 @@
                                  BO-HOME-PERIM-34-SQ))))
                     1
                     0)))))))
+
+;; Counts distinct live allied combat units (excluding workers & structures) inside `34.0t` of home TownHalls.
+(define (fp-inner-home-ally-combat-count fp [anchors-xy #f])
+  (if (not (frame-perception? fp))
+      0
+      (let ([th-pts (resolve-inner-home-th-pts fp anchors-xy)])
+        (if (null? th-pts)
+            0
+            (let* ([grid (frame-perception-ally-all-grid fp)]
+                   [entries (spatial-grid-entries grid)]
+                   [n (spatial-grid-count grid)])
+              (for/sum ([i (in-range n)])
+                (define e (vector-ref entries i))
+                (if (and (fp-entry-combat? e)
+                         (not (fp-entry-bldg? e))
+                         (let ([ax (fp-entry-x e)]
+                               [ay (fp-entry-y e)])
+                           (for/or ([pt (in-list th-pts)])
+                             (<= (+ (sqr (- ax (car pt))) (sqr (- ay (cdr pt))))
+                                 BO-HOME-PERIM-34-SQ))))
+                    1
+                    0)))))))
+
+;; Splits allied structures of `sym` into `(values home-cnt proxy-cnt)` using `32.0t` home Main/Natural radius.
+(define (fp-home-and-proxy-bldg-counts fp sym [anchors-xy #f])
+  (if (not (frame-perception? fp))
+      (values 0 0)
+      (let* ([th-pts (resolve-inner-home-th-pts fp anchors-xy)]
+             [nat-pt (and (hash? anchors-xy)
+                          (let ([np (hash-ref anchors-xy 'natural #f)])
+                            (and (pair? np) (real? (car np)) (real? (cdr np))
+                                 (cons (exact->inexact (car np)) (exact->inexact (cdr np))))))]
+             [home-pts (if nat-pt (cons nat-pt th-pts) th-pts)]
+             [grid (frame-perception-ally-all-grid fp)]
+             [entries (spatial-grid-entries grid)]
+             [n (spatial-grid-count grid)])
+        (for/fold ([hcnt 0] [pcnt 0]) ([i (in-range n)])
+          (define e (vector-ref entries i))
+          (if (and (fp-entry-bldg? e) (eq? (fp-entry-sym e) sym))
+              (let ([ex (fp-entry-x e)] [ey (fp-entry-y e)])
+                (if (or (null? home-pts)
+                        (for/or ([pt (in-list home-pts)])
+                          (<= (+ (sqr (- ex (car pt))) (sqr (- ey (cdr pt)))) 1024.0))) ; physics: 32.0t^2 home perimeter
+                    (values (add1 hcnt) pcnt)
+                    (values hcnt (add1 pcnt))))
+              (values hcnt pcnt))))))
+
+;; Resolves forward proxy / enemy-natural Bunker placement point strictly away from own Main CC (`> 28.0t`).
+(define (resolve-terran-proxy-bunker-xy anchors)
+  (define (get-pt k)
+    (and (hash? anchors)
+         (let ([p (hash-ref anchors k #f)])
+           (and (pair? p) (real? (car p)) (real? (cdr p))
+                (cons (exact->inexact (car p)) (exact->inexact (cdr p)))))))
+  (define main-pt (get-pt 'main))
+  (define pxy-pt (get-pt 'proxy))
+  (define enat-pt (get-pt 'enemy-natural))
+  (define (far-from-main? pt)
+    (and pt
+         (or (not main-pt)
+             (> (+ (sqr (- (car pt) (car main-pt))) (sqr (- (cdr pt) (cdr main-pt)))) 784.0)))) ; physics: >28.0t^2 from own Main CC
+  (define fwd-cand
+    (cond
+      [(and enat-pt pxy-pt)
+       (define dx (- (car pxy-pt) (car enat-pt)))
+       (define dy (- (cdr pxy-pt) (cdr enat-pt)))
+       (define dist (sqrt (+ (* dx dx) (* dy dy))))
+       (if (> dist 9.0) ; physics: >9.0t gap places Bunker 8.0t outside enemy natural toward proxy
+           (cons (+ (car enat-pt) (* 8.0 (/ dx dist))) (+ (cdr enat-pt) (* 8.0 (/ dy dist))))
+           (cons (* 0.5 (+ (car pxy-pt) (car enat-pt))) (* 0.5 (+ (cdr pxy-pt) (cdr enat-pt)))))]
+      [enat-pt enat-pt]
+      [else pxy-pt]))
+  (cond
+    [(far-from-main? fwd-cand) fwd-cand]
+    [(far-from-main? enat-pt) enat-pt]
+    [(far-from-main? pxy-pt) pxy-pt]
+    [else #f]))
 
 ;; Scans `(frame-perception-ally-ths fp)` for active TownHall morph orders that retain their
 ;; base `unit-type` in live SC2 protobuf until morph completion (`1516 -> orbital-command`,
@@ -1661,6 +1740,15 @@
                           (< (count-equivalent-structures (bo-eval-world-total-buildings world) proxy-sig-bldg)
                              proxy-sig-req-cnt))]
                     [home-invade-combat-cnt (fp-inner-home-enemy-combat-count fp anchors-bo)]
+                    [home-ally-def-cnt (fp-inner-home-ally-combat-count fp anchors-bo)]
+                    ;; W61-P0-1A (#5188423): Immediate bailout when enemy combat units (e.g. Zerglings)
+                    ;; breach our home perimeter while proxy Terran has 0 home defenders (even if proxy Marines spawned).
+                    [vc-undefended-home-breach-bailout?
+                     (and early-proxy-cheese?
+                          (eq? race 'Terran)
+                          (not enemy-dying-1base?)
+                          (>= home-invade-combat-cnt BO-VC-HOME-INVADE-MIN-CNT)
+                          (= home-ally-def-cnt 0))] ; physics: 0 home defenders inside 34t while >= 2 enemies breach home
                     [vc-pre-spawn-proxy-stall-bailout?
                      (and (>= frame BO-VC-PRE-SPAWN-STALL-FR) ; pro-data: >= 2:15 (3024f) pre-spawn proxy-stall / invasion bailout
                           early-proxy-cheese?
@@ -1670,7 +1758,8 @@
                                    (or (not sig-unit) (not sig-unit-ready?)))
                               (and (not sig-unit-ready?)
                                    (>= home-invade-combat-cnt BO-VC-HOME-INVADE-MIN-CNT))))]) ; physics: >= 2 invading combat units before proxy produces
-               (or vc-pre-spawn-proxy-stall-bailout?
+               (or vc-undefended-home-breach-bailout?
+                   vc-pre-spawn-proxy-stall-bailout?
                    vc-pz-bailout?
                    vc-t-bailout?
                    (and sig-unit-ready-or-expired?
@@ -1884,6 +1973,16 @@
       (if (and (eq? p 'defend-worker-rush) (not wr-early-gate-ok?))
           #f
           p)))
+  (define home-invade-cnt-bo (fp-inner-home-enemy-combat-count fp anchors-bo))
+  (define-values (home-rax-cnt-bo proxy-rax-cnt-bo)
+    (if (eq? race 'Terran)
+        (fp-home-and-proxy-bldg-counts fp 'barracks anchors-bo)
+        (values 0 0)))
+  (define terran-proxy-undefended-breach?
+    (and (eq? race 'Terran)
+         (>= home-invade-cnt-bo BO-VC-HOME-INVADE-MIN-CNT)
+         (or (> proxy-rax-cnt-bo 0) cheese-followup-active? (bo-cheese-meta? prelim-cm))
+         (= (fp-inner-home-ally-combat-count fp anchors-bo) 0))) ; physics: 0 home defenders inside 34t of Main/Natural
   (define eff-forced-posture
     (or raw-front-forced-posture
         (cond
@@ -1892,6 +1991,7 @@
                (and (bo-scout-signals-enemy-early-pool? scouts) (< frame 4500)) ; pro-data: <= 3:20 early pool defense
                protoss-early-proxy-or-3rax-rush?
                under-home-pressure?
+               terran-proxy-undefended-breach?
                enemy-flood-rush?
                cheese-rush-emergency-grad?
                rush-defend-cheese-hold?)
@@ -2138,8 +2238,49 @@
          real-home-threat?
          (< (resource-ledger-avail-min ledger) 150) ; physics: < 150M leaves < 50M for Marine defender on open Barracks
          open-def-bo?))
+  ;; W61-P0-1A (#5188423): Cap Terran proxy Barracks at 2 whenever home has 0 Barracks so neither
+  ;; BO nor infra-scaler places a 3rd proxy Barracks while Main is undefended; if enemies breach
+  ;; an undefended home perimeter, immediately build home-ramp SupplyDepot wall + home Barracks.
+  (when (and (eq? race 'Terran) (>= proxy-rax-cnt-bo 2) (= home-rax-cnt-bo 0)) ; pro-data: cap proxy Barracks at 2 when 0 home Barracks exist
+    (hash-set! directives-ht 'barracks (bo-directives #f 0 #f 'main #f #f)))
+  (when (and terran-proxy-undefended-breach? (<= frame 7392)) ; pro-data: <= 5:30 undefended home breach bailout
+    (define main-xy-hb (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
+    (when (= home-rax-cnt-bo 0) ; physics: 0 home Barracks -> build home defense Barracks first before extra Depots
+      (define rnode-hb (lookup-sc2-tech-node 'barracks))
+      (when rnode-hb
+        (hash-set! directives-ht 'barracks (bo-directives #f 0 #f 'main #f #t))
+        (define rreq-hb
+          (ledger-request 'barracks 'bo 'T0-survival 'build
+                          (sc2-tech-node-min-cost rnode-hb) 0 0 'worker
+                          (tech-node-slot-duration-sec rnode-hb) 1 main-xy-hb 'home-defense-barracks))
+        (unless (ledger-try-commit! ledger rreq-hb)
+          (ledger-reserve! ledger rreq-hb))))
+    (define-values (home-dep-cnt _proxy-dep-cnt) (fp-home-and-proxy-bldg-counts fp 'supply-depot anchors-bo))
+    (define same-step-deps-hb
+      (for/sum ([cr (in-list (ledger-committed-requests ledger))]
+                #:when (eq? (ledger-request-id cr) 'supply-depot))
+        (ledger-request-count cr)))
+    (when (< (+ home-dep-cnt same-step-deps-hb) 2) ; physics: >= 2 home Depots close Terran Main ramp wall against Zerglings
+      (define dnode-hb (lookup-sc2-tech-node 'supply-depot))
+      (when dnode-hb
+        (hash-set! directives-ht 'supply-depot (bo-directives #f 0 #f 'main #f #t))
+        (define dreq-hb
+          (ledger-request 'supply-depot 'bo 'T0-survival 'build
+                          (sc2-tech-node-min-cost dnode-hb) 0 0 'worker
+                          (tech-node-slot-duration-sec dnode-hb) 1 main-xy-hb 'home-ramp-wall-depot))
+        (unless (ledger-try-commit! ledger dreq-hb)
+          (ledger-reserve! ledger dreq-hb)))))
+  (define active-unbreached-proxy-bunker-cheese?
+    (and (bo-playbook? next-pb)
+         (bo-cheese-meta? (bo-playbook-cheese-meta next-pb))
+         (not eff-handoff?)
+         (= home-invade-cnt-bo 0)
+         (not under-home-pressure?)
+         (not (memq eff-forced-posture '(defend-rush defend-worker-rush)))
+         (not (not (memq 'bunker (bo-cheese-meta-proxy-buildings (bo-playbook-cheese-meta next-pb)))))))
   (when (and (eq? race 'Terran)
              (<= frame 7392) ; pro-data: <= 5:30 early ground rush front-Bunker window
+             (not active-unbreached-proxy-bunker-cheese?)
              (not (bo-scout-signals-enemy-worker-rush? scouts))
              (not contested-low-min-bo?)
              (>= (count-equivalent-structures (bo-eval-world-ready-buildings world) 'barracks) 1)
@@ -2294,7 +2435,13 @@
                       (eq? (bo-step-directives-placement (bo-step-directives s)) 'proxy)
                       (bo-step-trigger-ready? s (world-with-ledger-commits world ledger))))
                (bo-playbook-steps next-pb)))
-      (when ready-proxy-pylon-step
+      (define earlier-cyber-pending?
+        (and ready-proxy-pylon-step
+             (= (count-equivalent-structures tot 'cybernetics-core) 0)
+             (for/or ([s (in-list (bo-playbook-steps next-pb))])
+               (and (eq? (bo-step-target-sym s) 'cybernetics-core)
+                    (< (bo-step-index s) (bo-step-index ready-proxy-pylon-step))))))
+      (when (and ready-proxy-pylon-step (not earlier-cyber-pending?))
         (define raw-pxy-inj (and (hash? anchors) (hash-ref anchors 'proxy #f)))
         (define main-xy-inj (and (hash? anchors) (hash-ref anchors 'main #f)))
         (define nat-xy-inj (and (hash? anchors) (hash-ref anchors 'natural #f)))
@@ -2453,6 +2600,20 @@
         (define tot-step (bo-eval-world-total-buildings w-step))
         (define units-step (bo-eval-world-live-units w-step))
         (define p-upgs-step (bo-eval-world-pending-upgrades w-step))
+        ;; W61-P0-1B: `@started:<proxy-bldg>` (e.g. `tvt-proxy-2rax-reaper` Ref #2 gated on Barracks)
+        ;; requires an ACTUAL placed/started structure in `fp`, never merely a walking proxy SCV.
+        (define proxy-milestone-unplaced?
+          (let* ([trig-ms (bo-step-trigger step)]
+                 [msym (and (bo-trigger? trig-ms)
+                            (eq? (bo-trigger-kind trig-ms) 'milestone-started)
+                            (bo-trigger-milestone-sym trig-ms))]
+                 [cm-ms (and (bo-playbook? next-pb) (bo-playbook-cheese-meta next-pb))])
+            (and msym
+                 (frame-perception? fp)
+                 (bo-cheese-meta? cm-ms)
+                 (memq msym (bo-cheese-meta-proxy-buildings cm-ms))
+                 (let-values ([(hc pc) (fp-home-and-proxy-bldg-counts fp msym anchors)])
+                   (= (+ hc pc) 0)))))
 
         (cond
           [retire-late-reaper?
@@ -2469,7 +2630,8 @@
            (when (pair? (cdr steps))
              (loop-steps (cdr steps) blocked-slots))]
 
-          [(not (step-ready-for-commit-or-reserve? step w-step))
+          [(or proxy-milestone-unplaced?
+               (not (step-ready-for-commit-or-reserve? step w-step)))
            (unless (and par? (eq? (bo-step-producer-slot step) 'worker))
              (hash-set! blocked-slots (bo-step-producer-slot step) #t))
            (when (and (pair? (cdr steps))
@@ -2563,12 +2725,49 @@
                 (loop-steps (cdr steps) blocked-slots))]
              [else
               (define raw-placement (bo-step-directives-placement dirs))
+              ;; W61-P0-1A/1B: Cap Terran proxy Barracks at 2 when 0 home Barracks exist, and fall back
+              ;; to home `'main` placement if a proxy Barracks fails to place for >= 15.0s (336f).
+              (define cur-rax-tot-step (count-equivalent-structures tot-step 'barracks))
+              (define proxy-rax-capped-home?
+                (and (eq? race 'Terran)
+                     (eq? eff-sym 'barracks)
+                     (eq? raw-placement 'proxy)
+                     (= home-rax-cnt-bo 0)
+                     (>= (max proxy-rax-cnt-bo cur-rax-tot-step) 2))) ; pro-data: cap proxy Barracks at 2 when home has 0 Barracks
+              (define proxy-rax-stalled-home?
+                (and (eq? race 'Terran)
+                     (eq? eff-sym 'barracks)
+                     (eq? raw-placement 'proxy)
+                     (not proxy-rax-capped-home?)
+                     (bo-step-trigger-ready? step w-step)
+                     (let ([can-try-now?
+                            (or (>= (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost node))
+                                (refusal-active? (resource-ledger-physical-refusals ledger) 'barracks frame))]
+                           [prev-w (hash-ref BO-ST-PROXY-RAX-WAIT-HT st #f)])
+                       (cond
+                         [(not can-try-now?)
+                          (and (vector? prev-w)
+                               (= cur-rax-tot-step (vector-ref prev-w 1))
+                               (<= (- frame (vector-ref prev-w 2)) 224) ; physics: <= 10.0s gap keeps active stall window
+                               (>= (- frame (vector-ref prev-w 0)) BO-PROXY-RAX-FALLBACK-FR))]
+                         [(or (not (vector? prev-w))
+                              (< frame (vector-ref prev-w 2))
+                              (> cur-rax-tot-step (vector-ref prev-w 1))
+                              (> (- frame (vector-ref prev-w 2)) 224)) ; physics: > 10.0s gap or new Barracks resets stall timer
+                          (hash-set! BO-ST-PROXY-RAX-WAIT-HT st (vector frame cur-rax-tot-step frame))
+                          #f]
+                         [else
+                          (vector-set! prev-w 2 frame)
+                          (>= (- frame (vector-ref prev-w 0)) BO-PROXY-RAX-FALLBACK-FR)]))))
               (define-values (proxy-pow-status resolved-proxy-xy)
                 (resolve-protoss-proxy-power-status race eff-sym raw-placement anchors fp sec rdy tot-step next-pb))
               (define eff-dirs
-                (if (eq? proxy-pow-status 'fallback-home)
-                    (struct-copy bo-directives dirs [placement 'auto])
-                    dirs))
+                (cond
+                  [(or proxy-rax-capped-home? proxy-rax-stalled-home?)
+                   (struct-copy bo-directives dirs [placement 'main])]
+                  [(eq? proxy-pow-status 'fallback-home)
+                   (struct-copy bo-directives dirs [placement 'auto])]
+                  [else dirs]))
               (hash-set! directives-ht eff-sym eff-dirs)
               (define have
                 (if (and (not addon-parent-repair?) (eq? eff-sym raw-sym))
@@ -2588,7 +2787,13 @@
               (define placement (bo-step-directives-placement eff-dirs))
               (define hint-xy
                 (case placement
-                  [(proxy) resolved-proxy-xy]
+                  [(proxy)
+                   (cond
+                     [(and (eq? race 'Terran) (eq? eff-sym 'bunker))
+                      (resolve-terran-proxy-bunker-xy anchors)]
+                     [(eq? race 'Terran)
+                      (and (hash? anchors) (hash-ref anchors 'proxy #f))]
+                     [else resolved-proxy-xy])]
                   [(main in-main-safe) (and (hash? anchors) (hash-ref anchors 'main #f))]
                   [(natural)           (and (hash? anchors) (hash-ref anchors 'natural #f))]
                   [(natural-wall)      (and (hash? anchors)

@@ -73,8 +73,9 @@
 (define TANK-SIEGE-LINE-STANDOFF-MIN-TILES 13.5) ; physics: >= 13.5t standoff outside overlapping 13.0t Tank splash
 (define TANK-SIEGE-LINE-STANDOFF-MAX-TILES 14.5) ; physics: <= 14.5t standoff staging band outside 13.0t Tank line
 (define TANK-SIEGE-LINE-PARITY-BYPASS 1.8) ; governor-param: >= 1.8x local parity allows overwhelming wrap into Siege Tanks
+(define TANK-SIEGE-LINE-COVER-MIN-RATIO 0.45) ; governor-param: >= 0.45x allied out-ranging siege supply vs enemy Sieged Tanks
 (define TANK-SIEGE-LINE-COVER-SYMS
-  '(siege-tank-sieged liberator liberator-ag brood-lord broodlord viper tempest colossus ravager))
+  '(siege-tank-sieged liberator-ag brood-lord broodlord viper tempest))
 (define STATIC-DEF-FORTRESS-SCAN-RADIUS-TILES 10.0) ; physics: 10.0t approach scan outside 7.0t Cannon/Spine/Bunker/PF range
 (define STATIC-DEF-FORTRESS-CLUSTER-RADIUS-TILES 8.0) ; physics: 8.0t static-defense cluster span (covers 6.0t Shield Battery link)
 (define STATIC-DEF-FORTRESS-STANDOFF-MIN-TILES 8.5) ; physics: >=8.5t safe screen standoff outside 7.5t Cannon range
@@ -1489,11 +1490,11 @@
   '(stalker void-ray tempest viking viking-fighter corruptor marine hydralisk thor thor-ap))
 (define HIGH-VALUE-CAPITAL-SHIP-SYMS
   '(battlecruiser carrier mothership brood-lord broodlord tempest))
-;; W56-P1-4: Tempest artillery high-value siege/capital/armored focus-fire targets
+;; W56-P1-4 & W61-P1-3C: Tempest artillery high-value siege/capital/armored focus-fire targets
 (define TEMPEST-HIGH-VALUE-FOCUS-SYMS
-  '(siege-tank-sieged liberator-ag battlecruiser carrier tempest
-    brood-lord broodlord colossus thor thor-ap
-    lurker-burrowed lurker-mp-burrowed planetary-fortress mothership))
+  '(siege-tank-sieged siege-tank liberator-ag liberator battlecruiser carrier tempest
+    brood-lord broodlord colossus thor thor-ap immortal ultralisk
+    lurker-burrowed lurker-mp-burrowed planetary-fortress bunker mothership))
 
 (define (select-squad-focus-enemy ready-units enemy-entries scx scy
                                   #:allow-creep-tumors? [allow-creep-tumors-arg 'auto]
@@ -2133,14 +2134,14 @@
                                  (cons bx by)))
                            (cons bx by)))))))))
 
-;; W59-P1-5B: Helper returning effective siege-cover engage range against enemy Siege Tank lines.
+;; W59-P1-5B & W61-P1-3A: Genuine out-ranging siege-cover engage range against enemy Siege Tank lines
+;; (excludes 9t Colossus/Ravager and un-sieged Liberators so short-range armies never walk into 13t Tank splash).
 (define (ally-siege-cover-range-for-sym sym)
   (case sym
     [(tempest) 16.0] ; physics: 14.0t Tempest range + 2.0t cover horizon
     [(siege-tank-sieged) 15.0] ; physics: 13.0t counter-Siege Tank range + 2.0t cover horizon
-    [(liberator liberator-ag viper) 14.0] ; physics: Defender Zone / Blinding Cloud / Abduct cover reach
+    [(liberator-ag viper) 14.0] ; physics: Defender Zone / Blinding Cloud / Abduct cover reach
     [(brood-lord broodlord) 13.0] ; physics: 10.0t Brood Lord siege range + 3.0t cover horizon
-    [(colossus ravager) 11.5] ; physics: 9.0t Colossus / Corrosive Bile siege range + 2.5t cover horizon
     [else 0.0]))
 
 (define (compute-tank-siege-line-standoff-pt/eval
@@ -2167,12 +2168,21 @@
              (if (fp-entry? th) (values (fp-entry-x th) (fp-entry-y th)) (uh-xy th home-x home-y)))
            (for/or ([te (in-list near-tanks)])
              (fl<= (dist2d thx thy (fp-entry-x te) (fp-entry-y te)) 12.0))))) ; physics: <=12.0t TH breach never abandons base
+  (define enemy-tank-sup
+    (for/fold ([es 0.0]) ([te (in-list near-tanks)])
+      (fl+ es (flmax 3.0 (fp-entry-sup te))))) ; physics: 3.0 supply per enemy Sieged Tank
+  (define ally-siege-cover-sup
+    (for/fold ([cs 0.0]) ([ae (in-list (fp-grid-query-radius ag tcx tcy 24.0))]) ; physics: 24.0t allied out-ranging siege cover scan
+      (define asym (fp-entry-sym ae))
+      (define cr (ally-siege-cover-range-for-sym asym))
+      (if (and (fl> cr 0.0)
+               (for/or ([te (in-list near-tanks)])
+                 (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) (fp-entry-x te) (fp-entry-y te)) cr)))
+          (let ([s0 (fp-entry-sup ae)])
+            (fl+ cs (if (fl> s0 0.0) s0 (flmax 1.0 (to-fl (sc2-supply-cost asym 1) 1.0)))))
+          cs)))
   (define has-siege-cover?
-    (for/or ([ae (in-list (fp-grid-query-radius ag tcx tcy 20.0))]) ; physics: 20.0t allied siege cover horizon around enemy Tanks
-      (define cr (ally-siege-cover-range-for-sym (fp-entry-sym ae)))
-      (and (fl> cr 0.0)
-           (for/or ([te (in-list near-tanks)])
-             (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) (fp-entry-x te) (fp-entry-y te)) cr)))))
+    (fl>= ally-siege-cover-sup (fl* TANK-SIEGE-LINE-COVER-MIN-RATIO enemy-tank-sup)))
   (and (fl> min-vg-d 3.5) ; physics: <=3.5t already wrapped inside 2.0t Tank deadzone fights to finish
        (not th-breached-hd?)
        (not has-siege-cover?)
@@ -2216,8 +2226,10 @@
                                   (and (not (uh-flying? u))
                                        (not (memq s TANK-SIEGE-LINE-COVER-SYMS))
                                        (not (memq s '(siege-tank lurker lurker-mp lurker-burrowed
-                                                      lurker-mp-burrowed widow-mine widow-mine-burrowed)))
-                                       (fl<= (unit-max-range u) 7.5))) ; physics: <=7.5t short-range ground non-siege cohort
+                                                      lurker-mp-burrowed widow-mine widow-mine-burrowed
+                                                      adept-phase-shift disruptor-phased)))
+                                       (or (fl<= (unit-max-range u) 7.5) ; physics: <=7.5t short-range ground non-siege cohort
+                                           (memq s '(colossus ravager))))) ; physics: 9.0t Colossus/Ravager still outranged by 13.0t Tanks
                                 rem-units)])
          (and (pair? non-siege-gnd-u)
               (let* ([eg (frame-perception-enemy-all-grid fp)]
@@ -4670,8 +4682,27 @@
                   (when (squad-ability-state? ability-st)
                     (hash-set! (squad-ability-state-mode-last-frame-ht ability-st) uid frame))))]))
 
+         ;; W61-P1-3C: Reserve 1 micro batch ahead of air-only & ground wings when >=2 ready Tempests have a 14.5t viewport target
+         (define tempest-batch-reserved?
+           (let ([rdy-tps (filter (lambda (u)
+                                    (and (eq? (uh-sym u) 'tempest)
+                                         (fl< (uh-weapon-cooldown-frames u) TEMPEST-AIR-KITE-MIN-CD-FRAMES)))
+                                  main-u)])
+             (and (>= (length rdy-tps) 2) ; pro-data: >=2 ready Tempests reserve 1 focus-fire batch
+                  (for/or ([ee (in-list enemy-entries)])
+                    (define ex0 (fp-entry-x ee))
+                    (define ey0 (fp-entry-y ee))
+                    (and (> (fp-entry-tag ee) 0)
+                         (not (entry-is-spawned-submunition? ee))
+                         (entry-is-armed-or-tactical-threat? ee)
+                         (point-in-budget-viewport? budget ex0 ey0)
+                         (for/or ([tu (in-list rdy-tps)])
+                           (define-values (tx0 ty0) (uh-xy tu scx scy))
+                           (define eff-r (can-unit-attack-entry? tu ee tx0 ty0))
+                           (and eff-r (fl<= (dist2d tx0 ty0 ex0 ey0) (flmax 14.5 (fl+ eff-r 1.0)))))))))) ; physics: <=14.5t Tempest focus envelope
+
          ;; 1. Air-only units (Corruptor, Viking Fighter, Phoenix)
-         (when (and (> rem 0) (pair? air-only-u))
+         (when (and (> rem (if tempest-batch-reserved? 1 0)) (pair? air-only-u))
            (define raw-air-fe (select-squad-focus-enemy air-only-u air-enemies scx scy #:nuke-points active-nuke-pts))
            (define any-viking-ao?
              (for/or ([au (in-list air-only-u)]) (eq? (uh-mode-sym au) 'viking)))
@@ -4807,15 +4838,18 @@
                                (clamp-playable (fl/ ksx kn)) (clamp-playable (fl/ ksy kn)))
               (set! raw-tempest-u tp-rdy)
               (set! main-u (append non-tempest-main-u tp-rdy)))])
-         ;; W59-P1-5C: Enforce batched batch-attack-unit focus-fire for >=2 ready Tempests (cd < 6.0f)
-         ;; within 14.0t weapon/focus envelope, prioritizing high-value capitals/siege (BC, Carrier,
-         ;; Tempest, Thor, Sieged Tank, Colossus, Brood Lord, Liberator AG) and falling back to
-         ;; armed enemies in range so mixed-army Tempests never fall through into commit-wings A-move!
+         ;; W59-P1-5C & W61-P1-3C: Enforce batched batch-attack-unit focus-fire for >=2 Tempests
+         ;; (with unified non-kiting Tempest cohort so staggered cooldowns never collapse <2 or leak
+         ;; into ground commit-wings batch-attack-pos!), reserving 1 batch ahead of ground wings!
          (define-values (ready-tempest-u non-ready-tempest-u)
            (partition (lambda (tu) (fl< (uh-weapon-cooldown-frames tu) TEMPEST-AIR-KITE-MIN-CD-FRAMES))
                       raw-tempest-u))
          (define focus-tempest-u
-           (if (pair? ready-tempest-u) ready-tempest-u raw-tempest-u))
+           (cond
+             [(null? non-tempest-main-u)
+              (if (pair? ready-tempest-u) ready-tempest-u raw-tempest-u)]
+             [(>= (length raw-tempest-u) 2) raw-tempest-u] ; pro-data: keep >=2 non-kiting Tempests unified on batch-attack-unit
+             [else ready-tempest-u]))
          (define (tempest-entry-in-focus-range? ee)
            (define ex0 (fp-entry-x ee))
            (define ey0 (fp-entry-y ee))
@@ -4826,7 +4860,7 @@
                   (define eff-r (can-unit-attack-entry? tu ee tx0 ty0))
                   (and eff-r
                        (fl<= (dist2d tx0 ty0 ex0 ey0)
-                             (flmax 14.0 (fl+ eff-r 1.0))))))) ; physics: <=14.0t Tempest focus envelope (15.0t vs 14t air capitals)
+                             (flmax 14.5 (fl+ eff-r 1.0))))))) ; physics: <=14.5t Tempest focus envelope (15.0t vs 14t air capitals)
          (define tempest-hv-in-rng
            (if (null? focus-tempest-u)
                '()
@@ -4851,7 +4885,7 @@
                 (pair? focus-tempest-u)
                 (pair? tempest-focus-cands)
                 (or (null? non-tempest-main-u)
-                    (>= (length focus-tempest-u) 2)))) ; pro-data: >=2 ready Tempests (8+ supply) batch-attack-unit cleanly (0 FP-8 1u spam)
+                    (>= (length focus-tempest-u) 2)))) ; pro-data: >=2 Tempests (8+ supply) batch-attack-unit cleanly (0 FP-8 1u spam)
          (when peel-tempests?
            (define tp-fe
              (select-squad-focus-enemy focus-tempest-u tempest-focus-cands scx scy #:nuke-points active-nuke-pts))
@@ -4861,9 +4895,9 @@
                                       'batch-attack-unit 'attack
                                       (map uh-tag focus-tempest-u) (fp-entry-tag tp-fe) #f #f #f))
              (define rem-main
-               (if (eq? focus-tempest-u ready-tempest-u)
-                   (append non-tempest-main-u non-ready-tempest-u)
-                   non-tempest-main-u))
+               (if (eq? focus-tempest-u raw-tempest-u)
+                   non-tempest-main-u
+                   (append non-tempest-main-u non-ready-tempest-u)))
              (set! main-u
                    (if (and (= (length rem-main) 1) (>= total-combat-cnt 4)) ; pro-data: suppress 1u remainder spam
                        '()
@@ -5451,6 +5485,7 @@
                      tp-kite-pullback?
                      (hunted-cooling-cap-art? u)
                      (and (memq sym BACKLINE-REAR-LEASH-SYMS)
+                          (not (eq? sym 'tempest)) ; pro-data: Tempests use dedicated tp-standoff/tp-kite AA handlers, never flee ground-only units
                           (pair? enemy-entries)
                           (or (let-values ([(lx0 ly0) (compute-caster-rear-leash-pt eff-pos-ctx u #:enemy-fallback-x ex #:enemy-fallback-y ey)])
                                 (and lx0 ly0 #t))
@@ -5459,8 +5494,9 @@
                                 (define e-rng (if u-fly?
                                                   (if (eq? (fp-entry-sym ee) 'tempest) 14.0 (sim-unit-profile-air-range ep)) ; physics: 14.0t Tempest air range
                                                   (sim-unit-profile-gnd-range ep)))
-                                (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))
-                                      (flmax (fl+ rng 1.5) (fl+ e-rng 1.5)))))))) ; physics: enemy firing or artillery danger envelope
+                                (and (fl> e-rng 0.0) ; physics: only leash away from enemies that can hit this unit's domain
+                                     (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))
+                                           (flmax (fl+ rng 1.5) (fl+ e-rng 1.5))))))))) ; physics: enemy firing or artillery danger envelope
                (define u-stim-bio?
                  (and (memq sym '(marine marauder))
                       (uh-stimmed? u ability-st frame)))
@@ -5474,9 +5510,10 @@
                                          (sim-unit-profile-gnd-range ep)))
                        (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
                        (define outrange-margin (if u-stim-bio? 1.25 0.25)) ; physics: Stimmed Bio (4.725 tps) stutters vs 6t Stalkers/Marauders/Hydras, only holds vs >=7t artillery
-                       (if (fl> e-rng (fl+ rng outrange-margin)) ; physics: enemy outranges unit -> only kite point-blank overlap <= rng - 1.2t
-                           (fl<= d (flmax 2.2 (fl- rng 1.2)))
-                           (fl<= d (fl+ rng 1.2)))))) ; physics: equal/shorter-range threat -> kite inside rng + 1.2t
+                       (and (fl> e-rng 0.0) ; physics: only kite enemies that can actually attack this unit's domain
+                            (if (fl> e-rng (fl+ rng outrange-margin)) ; physics: enemy outranges unit -> only kite point-blank overlap <= rng - 1.2t
+                                (fl<= d (flmax 2.2 (fl- rng 1.2)))
+                                (fl<= d (fl+ rng 1.2))))))) ; physics: equal/shorter-range threat -> kite inside rng + 1.2t
                ;; W56-P0-2A: Scale mid-cooldown kite/hold thresholds proportionally to actual weapon cooldown
                ;; (Stimmed Marine full cd = 9.1f -> kites for cd >= 3.2f, never moves in last <=2.5f fire windup!)
                (define eff-weapon-cd-f (unit-eff-weapon-cooldown-frames u ability-st frame))
@@ -5884,7 +5921,10 @@
          (set! rem (max 0 (- rem 1)))))
 
      (define raw-rem-units
-       (filter (lambda (u) (not (hash-has-key? local-acted (uh-tag u)))) vis-units))
+       (filter (lambda (u)
+                 (and (not (hash-has-key? local-acted (uh-tag u)))
+                      (not (memq (uh-sym u) '(adept-phase-shift disruptor-phased)))))
+               vis-units))
      ;; Peacetime narrow-choke door guard: walk onto gap (<=0.90t) then issue HOLD_POSITION (18)
      (define raw-rem-after-door
        (if (not (and (eq? sid 'home-defense) choke-door-tag choke-door-xy (null? enemy-entries)))
@@ -6568,30 +6608,50 @@
                            (or (>= (length bt-mobile-other) 4) (< total-combat-cnt 8))) ; pro-data: >=4 FP-8b cohort guard avoids 1-unit combat splits
                   (emit-stutter-engage! bt-mobile-other pos-ctx-c))])]
             [convoy-pace-c
-             (define overext-c? (vector-ref convoy-pace-c 4))
-             (define-values (ht-cp non-ht-cp)
-               (partition (lambda (u) (suppress-caster-forward-attack? u rem-units enemy-entries ally-upgrades))
-                          rem-units))
-             (define eff-live-cp
-               (max total-combat-cnt (if (frame-perception? fp) (length (frame-perception-ally-combat-units fp)) 0)))
-             (cond
-               [(or overext-c? (null? ht-cp))
-                (try-emit-point! (if overext-c? 'batch-move 'batch-attack-pos)
-                                 (if overext-c? 'move 'attack)
-                                 (map uh-tag rem-units)
-                                 (vector-ref convoy-pace-c 0)
-                                 (vector-ref convoy-pace-c 1))]
-               [(and (pair? non-ht-cp) (< (length non-ht-cp) 4) (>= eff-live-cp 8)) ; pro-data: >=4 FP-8b cohort guard
-                (try-emit-point! 'batch-move 'move (map uh-tag rem-units)
-                                 (vector-ref convoy-pace-c 0) (vector-ref convoy-pace-c 1))]
-               [else
-                (when (pair? non-ht-cp)
-                  (try-emit-point! 'batch-attack-pos 'attack (map uh-tag non-ht-cp)
-                                   (vector-ref convoy-pace-c 0) (vector-ref convoy-pace-c 1)))
-                (when (and (> rem 0) (pair? ht-cp))
-                  (try-emit-point! 'batch-move 'move (map uh-tag ht-cp)
-                                   (clamp-playable (fl- (vector-ref convoy-pace-c 0) (fl* 3.0 fux))) ; physics: 3.0t rear pocket
-                                   (clamp-playable (fl- (vector-ref convoy-pace-c 1) (fl* 3.0 fuy)))))])]
+             ;; W61-P1-3C: Peel >=2 in-range Tempests into batch-attack-unit ahead of convoy-pace batch-attack-pos
+             (define-values (tp-cp non-tp-cp)
+               (partition (lambda (u) (eq? (uh-sym u) 'tempest)) rem-units))
+             (define peel-tp-cp?
+               (and (>= (length tp-cp) 2) ; pro-data: >=2 Tempests focus-fire ahead of convoy pacing
+                    (pair? enemy-entries)
+                    (for/or ([ee (in-list enemy-entries)])
+                      (and (> (fp-entry-tag ee) 0)
+                           (not (entry-is-spawned-submunition? ee))
+                           (entry-is-armed-or-tactical-threat? ee)
+                           (point-in-budget-viewport? budget (fp-entry-x ee) (fp-entry-y ee))
+                           (for/or ([tu (in-list tp-cp)])
+                             (define-values (tx0 ty0) (uh-xy tu scx scy))
+                             (define eff-r (can-unit-attack-entry? tu ee tx0 ty0))
+                             (and eff-r (fl<= (dist2d tx0 ty0 (fp-entry-x ee) (fp-entry-y ee)) (flmax 14.5 (fl+ eff-r 1.0))))))))) ; physics: <=14.5t Tempest focus envelope
+             (when peel-tp-cp?
+               (emit-ready-attack-batches! tp-cp))
+             (define cp-rem-units (if peel-tp-cp? non-tp-cp rem-units))
+             (when (and (> rem 0) (pair? cp-rem-units)
+                        (or (not peel-tp-cp?) (< total-combat-cnt 4) (>= (length cp-rem-units) 2))) ; pro-data: suppress 1u remainder
+               (define overext-c? (vector-ref convoy-pace-c 4))
+               (define-values (ht-cp non-ht-cp)
+                 (partition (lambda (u) (suppress-caster-forward-attack? u cp-rem-units enemy-entries ally-upgrades))
+                            cp-rem-units))
+               (define eff-live-cp
+                 (max total-combat-cnt (if (frame-perception? fp) (length (frame-perception-ally-combat-units fp)) 0)))
+               (cond
+                 [(or overext-c? (null? ht-cp))
+                  (try-emit-point! (if overext-c? 'batch-move 'batch-attack-pos)
+                                   (if overext-c? 'move 'attack)
+                                   (map uh-tag cp-rem-units)
+                                   (vector-ref convoy-pace-c 0)
+                                   (vector-ref convoy-pace-c 1))]
+                 [(and (pair? non-ht-cp) (< (length non-ht-cp) 4) (>= eff-live-cp 8)) ; pro-data: >=4 FP-8b cohort guard
+                  (try-emit-point! 'batch-move 'move (map uh-tag cp-rem-units)
+                                   (vector-ref convoy-pace-c 0) (vector-ref convoy-pace-c 1))]
+                 [else
+                  (when (pair? non-ht-cp)
+                    (try-emit-point! 'batch-attack-pos 'attack (map uh-tag non-ht-cp)
+                                     (vector-ref convoy-pace-c 0) (vector-ref convoy-pace-c 1)))
+                  (when (and (> rem 0) (pair? ht-cp))
+                    (try-emit-point! 'batch-move 'move (map uh-tag ht-cp)
+                                     (clamp-playable (fl- (vector-ref convoy-pace-c 0) (fl* 3.0 fux))) ; physics: 3.0t rear pocket
+                                     (clamp-playable (fl- (vector-ref convoy-pace-c 1) (fl* 3.0 fuy)))))]))]
             [else
              (emit-stutter-engage! rem-units pos-ctx-c)])]
 
@@ -7218,8 +7278,20 @@
         (and (null? p0-haz-batches)
              (null? (extract-live-hazards fp (squad-view-centroid-x sv) (squad-view-centroid-y sv) effects
                                           #:units on-vis-units))))
+      (define on-ready-tempest-focus?
+        (let ([rdy-tps (filter (lambda (u0)
+                                 (and (eq? (uh-sym u0) 'tempest)
+                                      (fl< (uh-weapon-cooldown-frames u0) TEMPEST-AIR-KITE-MIN-CD-FRAMES)))
+                               on-vis-units)])
+          (and (>= (length rdy-tps) 2) ; pro-data: >=2 ready Tempests reserve 1 on-screen focus-fire batch
+               (for/or ([tu (in-list rdy-tps)])
+                 (define-values (tx0 ty0) (uh-xy tu (squad-view-centroid-x sv) (squad-view-centroid-y sv)))
+                 (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) tx0 ty0 15.0))]) ; physics: <=15.0t Tempest focus scan
+                   (and (> (fp-entry-tag ee) 0)
+                        (entry-is-armed-or-tactical-threat? ee)
+                        (point-in-budget-viewport? budget (fp-entry-x ee) (fp-entry-y ee))))))))
       ;; Retain >=2 batches for step-onscreen-squad! when vis-units >= 6, unless >=2 Ravagers/casters or urgent Bunker
-      (define ab-cap
+      (define base-ab-cap
         (min rem-on
              (cond
                [(or (>= on-ravager-contact-cnt 2) ; pro-data: >=2 Ravagers in Bile contact always preserves spell volley budget
@@ -7231,6 +7303,10 @@
                 (max 1 (- rem-on 2))]
                [else
                 (max 1 (- rem-on 1))])))
+      (define ab-cap
+        (if (and on-ready-tempest-focus? (>= rem-on 2)) ; pro-data: preserve >=1 on-screen batch for ready Tempest focus-fire
+            (min base-ab-cap (- rem-on 1))
+            base-ab-cap))
       (define sq-push-xy
         (and (or (hash? nav-meta)
                  (eq? (squad-view-state sv) 'commit)

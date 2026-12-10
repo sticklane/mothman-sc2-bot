@@ -1313,7 +1313,50 @@
      (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-ability-sym b) 'corrosive-bile)
                                               (memv 804101 (tactical-command-batch-unit-tags b))))
                              bs-rv59b)
-                      "W59-P0-3B: Co-located on-screen Ravager outside primary slice fires Corrosive Bile on Burrowed Lurker"))))
+                      "W59-P0-3B: Co-located on-screen Ravager outside primary slice fires Corrosive Bile on Burrowed Lurker"))
+
+   (test-case "W61-P1-3B & W61-P1-3C: Reloading Widow Mine dwell gate blocks <=12t suicide unburrow & HT+Tempest preserves Tempest focus-fire batch"
+     ;; (a) Reloading Widow Mine even after >=358f dwell with Bio cover + enemy at 9.0t (<=12.0t) stays burrowed!
+     (define st-wm-p (make-squad-ability-state))
+     (hash-set! (squad-ability-state-mode-last-frame-ht st-wm-p) 805001 19000)
+     (define wm-rel-p (hash-set* (mk-unit 'widow-mine-burrowed 60.0 60.0 #:id 805001 #:hp 90.0)
+                                 'max-hp 90.0 'burrowed #t 'weapon-cooldown 20.0))
+     (define bio-p (list (mk-unit 'marine 57.0 60.0 #:id 805010) (mk-unit 'marine 57.0 60.5 #:id 805011)))
+     (define e-9t-p (list (mk-unit 'stalker 69.0 60.0 #:id 805901 #:hp 160.0)))
+     (define fp-wm-p (build-frame-perception 19600 (cons wm-rel-p bio-p) (list (mk-bldg 'orbital-command 32.0 32.0 #:id 805000))
+                                             e-9t-p '() #:race 'Terran))
+     (define bud-wm-p (make-default-fairplay-tactical-budget
+                       #:frame 19600 #:cam-x 62.0 #:cam-y 60.0 #:viewport-w 24.0 #:viewport-h 18.0
+                       #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 3))
+     (define-values (bs-wm-p _awp)
+       (step-squad-abilities! st-wm-p fp-wm-p (squad-view 'main-army 'commit '(805001 805010 805011) #f 59.0 60.0 6.0 #f)
+                              bud-wm-p (make-order-ledger)))
+     (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-wm-p)
+                  "W61-P1-3B: Reloading Mine must not unburrow into 9.0t Stalker even after >358f dwell with Bio cover")
+     ;; (b) HT + 3 ready Tempests + 6 Stalkers under tight rem=2 budget: Tempests reserve 1 batch and emit batch-attack-unit!
+     (define tps-3p (for/list ([i (in-range 3)]) (mk-unit 'tempest 78.0 (+ 79.0 (* 0.6 i)) #:id (+ 806001 i) #:flying? #t)))
+     (define hts-2p (list (mk-unit 'high-templar 81.0 79.5 #:id 806011 #:energy 125.0)
+                          (mk-unit 'high-templar 81.0 80.5 #:id 806012 #:energy 125.0)))
+     (define stks-6p (for/list ([i (in-range 6)]) (mk-unit 'stalker 83.0 (+ 78.0 (* 0.6 i)) #:id (+ 806021 i))))
+     (define e-mix-p (append (list (mk-unit 'siege-tank-sieged 91.5 80.0 #:id 806901 #:hp 175.0))
+                             (for/list ([i (in-range 6)]) (mk-unit 'marine 87.5 (+ 78.5 (* 0.4 i)) #:id (+ 806911 i) #:hp 45.0))))
+     (define all-p61 (append tps-3p hts-2p stks-6p))
+     (define tags-p61 (map (lambda (u) (hash-ref u 'id)) all-p61))
+     (define reg-p61 (make-squad-registry))
+     (for ([t (in-list tags-p61)]) (hash-set! (squad-registry-tag-owner reg-p61) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-p61) 'main-army) 'commit)
+     (define fp-p61 (build-frame-perception 20500 all-p61 (list (mk-bldg 'nexus 32.0 32.0 #:id 806000)) e-mix-p '() #:race 'Protoss))
+     (define bs-p61
+       (step-squad-micro! reg-p61 (make-squad-ability-state) fp-p61
+                          (list (squad-view 'main-army 'commit tags-p61 #f 81.5 79.8 31.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 20500 #:cam-x 84.5 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 2 #:max-offscreen-batches 0)
+                          (make-order-ledger) #:ally-upgrades '(psi-storm)))
+     (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                                              (memv 806001 (tactical-command-batch-unit-tags b))))
+                             bs-p61)
+                      "W61-P1-3C: HT+Tempest mixed army reserves 1 batch for ready Tempests to focus-fire Sieged Tank"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

@@ -12,7 +12,7 @@
    [14  refinery]
    [15  barracks         #:placement proxy]
    [15  barracks         #:placement proxy]
-   [16  refinery         #:total 2]
+   [@started:barracks refinery #:total 2]
    [@rax reaper 2]
    [18  supply-depot]
    [19  orbital-command]

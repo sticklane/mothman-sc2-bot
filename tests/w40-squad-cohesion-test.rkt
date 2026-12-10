@@ -3339,16 +3339,16 @@
                           (mk-stale-owm 10000 9200) intent-rc)
     (check-equal? (length (squad-registry-tags-for reg-r2 'recon-scout)) 1
                   "W59-P0-1B: >=6:00 Terran assigns exactly 1 Hellion to 'recon-scout")
-    ;; (d) >=6:00 (0 Hellions): 1 Viking stays in army; 2nd Viking enters 'recon-scout unless enemy AA <=24t
+    ;; (d) >=6:00 (0 Hellions): 1 Viking stays in army (<10 Marines -> 0 recon; >=10 Marines -> spare Marine, NOT sole Viking!)
     (define reg-v1 (make-squad-registry))
     (define v1 (mk-unit 'viking-fighter 52.0 34.0 #:flying? #t))
     (define v2 (mk-unit 'viking-fighter 54.0 34.0 #:flying? #t))
     (step-squad-registry! reg-v1
-                          (build-frame-perception 10000 (cons v1 (mk-many 'marine 10 46.0 32.0 1.5))
-                                                  t-ths-rc '() '() #:supply-used 60 #:supply-cap 90 #:race 'Terran)
+                          (build-frame-perception 10000 (cons v1 (mk-many 'marine 6 46.0 32.0 1.5))
+                                                  t-ths-rc '() '() #:supply-used 56 #:supply-cap 90 #:race 'Terran)
                           (mk-stale-owm 10000 9200) intent-rc)
     (check-equal? (squad-registry-tags-for reg-v1 'recon-scout) '()
-                  "W59-P0-1B guard: Sole Viking-Fighter is NOT pulled into 'recon-scout")
+                  "W59-P0-1B guard: Sole Viking-Fighter is NOT pulled into 'recon-scout when <10 Marines")
     (define reg-v2 (make-squad-registry))
     (step-squad-registry! reg-v2
                           (build-frame-perception 10000 (append (list v1 v2) (mk-many 'marine 10 46.0 32.0 1.5))
@@ -3509,6 +3509,106 @@
                             owm-3b intent-60))
     (check-false (hash-ref (hash-ref (squad-registry-tether-map reg-mb-neg) 0 (hasheq)) 'winning-endgame-sweep-active? #f)
                  "W60-P1-4A negative guard: >=28:00 3-base enemy with >1500 mobile val and >=12 mobile sup does NOT falsely sweep"))
+
+  (test-case "W61-P1-3D: Terran CG 9 post-6m Marine/Medivac fallback & Zerg 3+ base >=40-sup CG 2 pooled Roach/Ling runbys"
+    (define t-ths61 (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+    (define intent-t61
+      (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                          #:primary-objective-xy '(150.0 . 150.0)
+                                          #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define owm-t61 (make-opponent-world-model 'Zerg))
+    (hash-set! (opponent-world-model-known-bldgs owm-t61) 9961
+               (tracked-enemy-bldg 9961 'hatchery 'hatchery 150.0 150.0 1500.0 1.0 0 0 0 #t #f 9200 9200 0))
+    (set-opponent-world-model-last-summary! owm-t61 (mk-owm-summary 10000 'Zerg 50.0 1600.0 (hasheq 'hatchery 3) 3))
+    ;; (a) Terran Bio-Tank post-6m (0 Hellions, 1 Viking, 10 Marines): assigns 1 spare Marine to 'recon-scout (NOT the sole Viking!)
+    (define reg-tm (make-squad-registry))
+    (define v-sole (mk-unit 'viking-fighter 52.0 34.0 #:flying? #t))
+    (define m-10 (mk-many 'marine 10 46.0 32.0 1.2))
+    (step-squad-registry! reg-tm
+                          (build-frame-perception 10000 (cons v-sole m-10) t-ths61 '() '()
+                                                  #:supply-used 62 #:supply-cap 90 #:race 'Terran)
+                          owm-t61 intent-t61)
+    (define rc-tm (squad-registry-tags-for reg-tm 'recon-scout))
+    (check-equal? (length rc-tm) 1 "W61-P1-3D: Post-6m Terran Bio-Tank assigns 1 spare Marine to CG 9 'recon-scout")
+    (check-not-equal? (car rc-tm) (hash-ref v-sole 'id)
+                      "W61-P1-3D: Sole Viking stays in army while spare Marine takes CG 9 recon")
+    ;; (b) Terran post-6m with 3 unloaded Medivacs + 6 Marines: assigns 3rd unloaded Medivac to 'recon-scout
+    (define reg-tmed (make-squad-registry))
+    (define meds-3 (mk-many 'medivac 3 48.0 34.0 1.2 #:flying? #t))
+    (step-squad-registry! reg-tmed
+                          (build-frame-perception 10000 (append meds-3 (mk-many 'marine 6 46.0 32.0 1.2)) t-ths61 '() '()
+                                                  #:supply-used 58 #:supply-cap 90 #:race 'Terran)
+                          owm-t61 intent-t61)
+    (define rc-tmed (squad-registry-tags-for reg-tmed 'recon-scout))
+    (check-equal? (length rc-tmed) 1 "W61-P1-3D: Post-6m Terran with >=3 unloaded Medivacs assigns 3rd Medivac to CG 9")
+    (check-true (not (not (memv (car rc-tmed) (map (lambda (u) (hash-ref u 'id)) meds-3))))
+                "W61-P1-3D: Chosen CG 9 scout is one of the unloaded Medivacs")
+    ;; (c) Acute defense ('defend-rush) MUST NOT pull Marine or Medivac into 'recon-scout
+    (define reg-tdef (make-squad-registry))
+    (step-squad-registry! reg-tdef
+                          (build-frame-perception 10000 (append meds-3 m-10) t-ths61 '() '()
+                                                  #:supply-used 68 #:supply-cap 90 #:race 'Terran)
+                          owm-t61 (struct-copy macro-tactical-intent intent-t61 [posture 'defend-rush]))
+    (check-equal? (squad-registry-tags-for reg-tdef 'recon-scout) '()
+                  "W61-P1-3D guard: Acute defense never pulls spare Marine/Medivac into 'recon-scout")
+    ;; (d) Unbreached 3-base Zerg (>=40 combat sup: 32 in main + 8 in staging, frame 18816) detaches 4-Roach / 2-Roach+4-Ling / 8-Ling CG 2 raid!
+    (define z-ths61 (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+                          (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0 #:sh 0.0)
+                          (mk-bldg 'hatchery 32.0 62.0 #:hp 1500.0 #:sh 0.0)))
+    (define e-bldgs61 (list (mk-bldg 'nexus 155.0 155.0 #:hp 1000.0 #:sh 1000.0)
+                            (mk-bldg 'nexus 120.0 150.0 #:hp 1000.0 #:sh 1000.0)
+                            (mk-bldg 'photon-cannon 122.0 148.0 #:hp 150.0 #:sh 150.0)
+                            (mk-bldg 'nexus 150.0 95.0 #:hp 1000.0 #:sh 1000.0)))
+    (define e-units61 (append (mk-many 'stalker 10 120.0 145.0 2.0) (mk-many 'probe 12 152.0 95.0 1.5)))
+    (define owm-z61 (make-opponent-world-model 'Protoss))
+    (set-opponent-world-model-last-summary! owm-z61 (mk-owm-summary 18816 'Protoss 66.0 2400.0 (hasheq 'nexus 3) 3))
+    (define intent-z61
+      (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #t
+                                          #:primary-objective-xy '(155.0 . 155.0)
+                                          #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0) (32.0 . 62.0))))
+    ;; (d1) 32 sup Hydras in main + 8 sup (4 Roaches) newly hatched in staging -> 40 sup detaches 4-Roach CG 2 raid!
+    (define reg-z4r (make-squad-registry))
+    (define z-main-h (mk-many 'hydralisk 16 80.0 80.0 1.5)) ; 32 sup
+    (define z-stg-4r (mk-many 'roach 4 54.0 34.0 1.2))     ; 8 sup in staging -> 40 total
+    (for ([u (in-list z-main-h)]) (hash-set! (squad-registry-tag-owner reg-z4r) (hash-ref u 'id) 'main-army))
+    (for ([u (in-list z-stg-4r)]) (hash-set! (squad-registry-tag-owner reg-z4r) (hash-ref u 'id) 'reinforce-staging))
+    (define-values (svs-z4r _ndz1 _hbz1)
+      (step-squad-registry! reg-z4r
+                            (build-frame-perception 18816 (append (mk-many 'drone 66 34.0 34.0 2.5) z-main-h z-stg-4r)
+                                                    z-ths61 e-units61 e-bldgs61 #:supply-used 106 #:supply-cap 160 #:race 'Zerg)
+                            owm-z61 intent-z61))
+    (define hp-z4r (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z4r))
+    (check-not-false hp-z4r "W61-P1-3D: 3+ base Zerg at 40 combat sup detaches 4-Roach CG 2 raid from pooled main+staging")
+    (check-equal? (length (squad-view-unit-tags hp-z4r)) 4 "W61-P1-3D: 4-Roach CG 2 raid has 4 units")
+    ;; (d2) 34 sup Hydras + 3 closer Roaches + 4 Zerglings (6 sup budget): knapsack prefers Lings so 2-Roach+4-Ling detaches!
+    (define reg-z2r4l (make-squad-registry))
+    (define z-m34 (mk-many 'hydralisk 16 78.0 78.0 1.5))  ; 32 sup
+    (define z-mix (append (mk-many 'roach 3 64.0 42.0 1.0) (mk-many 'zergling 4 60.0 40.0 1.0))) ; 8 sup -> 40 total
+    (for ([u (in-list z-m34)]) (hash-set! (squad-registry-tag-owner reg-z2r4l) (hash-ref u 'id) 'main-army))
+    (for ([u (in-list z-mix)]) (hash-set! (squad-registry-tag-owner reg-z2r4l) (hash-ref u 'id) 'reinforce-staging))
+    (define-values (svs-z2r4l _ndz2 _hbz2)
+      (step-squad-registry! reg-z2r4l
+                            (build-frame-perception 18816 (append (mk-many 'drone 66 34.0 34.0 2.5) z-m34 z-mix)
+                                                    z-ths61 e-units61 e-bldgs61 #:supply-used 106 #:supply-cap 160 #:race 'Zerg)
+                            owm-z61 intent-z61))
+    (define hp-z2r4l (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z2r4l))
+    (check-not-false hp-z2r4l "W61-P1-3D: 3+ base Zerg detaches 2-Roach+4-Ling CG 2 raid cleanly (no 3-Roach knapsack stall)")
+    (check-true (>= (length (squad-view-unit-tags hp-z2r4l)) 4) "W61-P1-3D: Mixed Roach+Ling raid has >=4 units")
+    ;; (d3) Late-game (14:00) 8 Zerglings (4 sup) + 36 sup Hydras (40 sup total) detaches 8-Ling CG 2 raid!
+    (define reg-z8l (make-squad-registry))
+    (define z-m36 (mk-many 'hydralisk 18 78.0 78.0 1.5)) ; 36 sup
+    (define z-8l (mk-many 'zergling 8 54.0 34.0 1.0))    ; 4 sup -> 40 total
+    (for ([u (in-list z-m36)]) (hash-set! (squad-registry-tag-owner reg-z8l) (hash-ref u 'id) 'main-army))
+    (for ([u (in-list z-8l)]) (hash-set! (squad-registry-tag-owner reg-z8l) (hash-ref u 'id) 'reinforce-staging))
+    (define-values (svs-z8l _ndz3 _hbz3)
+      (step-squad-registry! reg-z8l
+                            (build-frame-perception 18816 (append (mk-many 'drone 66 34.0 34.0 2.5) z-m36 z-8l)
+                                                    z-ths61 e-units61 e-bldgs61 #:supply-used 106 #:supply-cap 160 #:race 'Zerg)
+                            owm-z61 intent-z61))
+    (define hp-z8l (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-z8l))
+    (check-not-false hp-z8l "W61-P1-3D: Late-game 3+ base Zerg detaches 8-Ling (4 sup) CG 2 raid cleanly")
+    (check-equal? (length (squad-view-unit-tags hp-z8l)) 8 "W61-P1-3D: 8-Ling CG 2 raid has 8 units"))
 ))
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

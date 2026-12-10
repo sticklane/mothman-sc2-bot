@@ -2397,11 +2397,17 @@
      (check-false (compute-tank-siege-line-standoff-pt fp-ts3 'main-army 'commit 80.0 79.8 bio-18
                                                        (fp-grid-query-radius (frame-perception-enemy-all-grid fp-ts3) 80.0 79.8 20.0) 32.0 32.0)
                   "W59-P1-5B: <4 enemy Sieged Tanks preserves normal ground close")
-     (define ally-cov (cons (mk-unit 39099 'siege-tank-sieged 79.0 80.0) bio-18))
-     (define fp-tsc (build-frame-perception 19040 ally-cov (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-5 '() #:race 'Terran))
-     (check-false (compute-tank-siege-line-standoff-pt fp-tsc 'main-army 'commit 80.0 79.8 ally-cov
+     (define ally-cov-1 (cons (mk-unit 39099 'siege-tank-sieged 79.0 80.0) bio-18))
+     (define fp-tsc1 (build-frame-perception 19040 ally-cov-1 (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-5 '() #:race 'Terran))
+     (check-not-false (compute-tank-siege-line-standoff-pt fp-tsc1 'main-army 'commit 80.0 79.8 ally-cov-1
+                                                           (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tsc1) 80.0 79.8 20.0) 32.0 32.0)
+                      "W61-P1-3A: Single allied Sieged Tank (3/15=0.20x < 0.45x) no longer releases Bio into 5 enemy Tanks")
+     (define ally-cov-3
+       (append (for/list ([i (in-range 3)]) (mk-unit (+ 39095 i) 'siege-tank-sieged 79.0 (+ 79.0 (* 0.8 i)))) bio-18))
+     (define fp-tsc (build-frame-perception 19042 ally-cov-3 (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-5 '() #:race 'Terran))
+     (check-false (compute-tank-siege-line-standoff-pt fp-tsc 'main-army 'commit 80.0 79.8 ally-cov-3
                                                        (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tsc) 80.0 79.8 20.0) 32.0 32.0)
-                  "W59-P1-5B: Allied Sieged Tank cover in range preserves normal engage")
+                  "W59-P1-5B/W61-P1-3A: Proportional (>=0.45x) allied Sieged Tank cover preserves normal engage")
      (define bio-6 (take bio-18 6))
      (define fp-tslow (build-frame-perception 19050 bio-6 (list (mk-bldg 39000 'orbital-command 32.0 32.0)) e-tanks-5 '() #:race 'Terran))
      (check-false (compute-tank-siege-line-standoff-pt fp-tslow 'main-army 'commit 80.0 79.8 bio-6
@@ -2541,6 +2547,111 @@
      (check-false (viking-cannon-phoenix-standoff-pt
                    fp-vkcp3 83.5 80.0 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-vkcp3) 83.5 80.0 18.0) 0.0 32.0 32.0)
                   "W60-P1-4B negative guard: >=1.0x parity Vikings engaging priority Carrier unlock Cannon+Phoenix commit"))
+
+   (test-case "W61-P1-3A: Tank Siege-Line 13.5t standoff excludes 9t Colossus/Ravager and requires >=0.45x genuine out-ranging siege cover"
+     (define e-tanks-4 (for/list ([i (in-range 4)]) (mk-unit (+ 43901 i) 'siege-tank-sieged 91.0 (+ 78.5 (* 0.8 i)))))
+     (define e-line-4 (append e-tanks-4 (for/list ([i (in-range 6)]) (mk-unit (+ 43921 i) 'marine 89.5 (+ 78.0 (* 0.5 i))))))
+     (define stk-4 (for/list ([i (in-range 4)]) (mk-unit (+ 43001 i) 'stalker 80.0 (+ 78.5 (* 0.5 i)))))
+     ;; (a) 2 Colossi (9t) or 4 Ravagers (9t) MUST NOT disable 13.5t Tank standoff!
+     (define p-col-2 (append (list (mk-unit 43021 'colossus 80.5 79.5) (mk-unit 43022 'colossus 80.5 80.5)) stk-4))
+     (define fp-col (build-frame-perception 23000 p-col-2 (list (mk-bldg 43000 'nexus 32.0 32.0)) e-line-4 '() #:race 'Protoss))
+     (check-not-false (compute-tank-siege-line-standoff-pt fp-col 'main-army 'commit 80.0 79.8 p-col-2
+                                                           (fp-grid-query-radius (frame-perception-enemy-all-grid fp-col) 80.0 79.8 20.0) 32.0 32.0)
+                      "W61-P1-3A: 9t Colossi must NOT set has-siege-cover? or release Gateway army into 4 Sieged Tanks")
+     (define z-rav-4 (append (for/list ([i (in-range 4)]) (mk-unit (+ 43031 i) 'ravager 80.5 (+ 78.5 (* 0.6 i))))
+                             (for/list ([i (in-range 6)]) (mk-unit (+ 43041 i) 'roach 79.8 (+ 78.0 (* 0.5 i))))))
+     (define fp-rav (build-frame-perception 23010 z-rav-4 (list (mk-bldg 43000 'hatchery 32.0 32.0)) e-line-4 '() #:race 'Zerg))
+     (check-not-false (compute-tank-siege-line-standoff-pt fp-rav 'main-army 'commit 80.0 79.8 z-rav-4
+                                                           (fp-grid-query-radius (frame-perception-enemy-all-grid fp-rav) 80.0 79.8 20.0) 32.0 32.0)
+                      "W61-P1-3A: 9t Ravagers must NOT set has-siege-cover? or release Roach army into 4 Sieged Tanks")
+     ;; (b) 1 Tempest (5/12=0.417x < 0.45x) or 1 Liberator-AG (3/12=0.25x) STILL holds; 2 Tempests (10/12=0.83x) or 2 BroodLords (8/12=0.67x) releases!
+     (define p-tp-1 (cons (mk-unit 43061 'tempest 79.0 80.0 #:flying? #t) stk-4))
+     (define fp-tp1 (build-frame-perception 23020 p-tp-1 (list (mk-bldg 43000 'nexus 32.0 32.0)) e-line-4 '() #:race 'Protoss))
+     (check-not-false (compute-tank-siege-line-standoff-pt fp-tp1 'main-army 'commit 80.0 79.8 p-tp-1
+                                                           (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tp1) 80.0 79.8 20.0) 32.0 32.0)
+                      "W61-P1-3A: 1 Tempest (0.417x < 0.45x) holds short-range ground outside 4 Sieged Tanks")
+     (define p-tp-2 (append (list (mk-unit 43061 'tempest 79.0 79.5 #:flying? #t)
+                                  (mk-unit 43062 'tempest 79.0 80.5 #:flying? #t)) stk-4))
+     (define fp-tp2 (build-frame-perception 23030 p-tp-2 (list (mk-bldg 43000 'nexus 32.0 32.0)) e-line-4 '() #:race 'Protoss))
+     (check-false (compute-tank-siege-line-standoff-pt fp-tp2 'main-army 'commit 80.0 79.8 p-tp-2
+                                                       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-tp2) 80.0 79.8 20.0) 32.0 32.0)
+                  "W61-P1-3A: >=0.45x genuine out-ranging Tempest cover (2 Tempests vs 4 Tanks) releases ground engage")
+     (define z-bl-2 (append (list (mk-unit 43071 'brood-lord 79.5 79.5 #:flying? #t)
+                                  (mk-unit 43072 'brood-lord 79.5 80.5 #:flying? #t))
+                            (for/list ([i (in-range 6)]) (mk-unit (+ 43081 i) 'hydralisk 80.0 (+ 78.0 (* 0.5 i))))))
+     (define fp-bl2 (build-frame-perception 23040 z-bl-2 (list (mk-bldg 43000 'hatchery 32.0 32.0)) e-line-4 '() #:race 'Zerg))
+     (check-false (compute-tank-siege-line-standoff-pt fp-bl2 'main-army 'commit 80.0 79.8 z-bl-2
+                                                       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-bl2) 80.0 79.8 20.0) 32.0 32.0)
+                  "W61-P1-3A: >=0.45x genuine Brood Lord cover (2 Brood Lords vs 4 Tanks) releases ground engage")
+     ;; (c) Preserves point-blank <=3.5t wrap and breached home-defense TH!
+     (define stk-wrap (for/list ([i (in-range 6)]) (mk-unit (+ 43101 i) 'stalker 88.5 (+ 78.0 (* 0.4 i)))))
+     (define fp-wrap (build-frame-perception 23050 stk-wrap (list (mk-bldg 43000 'nexus 32.0 32.0)) e-line-4 '() #:race 'Protoss))
+     (check-false (compute-tank-siege-line-standoff-pt fp-wrap 'main-army 'commit 88.5 79.8 stk-wrap
+                                                       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-wrap) 88.5 79.8 20.0) 32.0 32.0)
+                  "W61-P1-3A guard: Point-blank <=3.5t wrap fights to finish")
+     (define fp-hd (build-frame-perception 23060 stk-4 (list (mk-bldg 43000 'nexus 83.0 80.0)) e-line-4 '() #:race 'Protoss))
+     (check-false (compute-tank-siege-line-standoff-pt fp-hd 'home-defense 'commit 80.0 79.8 stk-4
+                                                       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-hd) 80.0 79.8 20.0) 83.0 80.0)
+                  "W61-P1-3A guard: Breached home-defense TH <=12t never abandons base"))
+
+   (test-case "W61-P1-3C: Mixed-army Tempests keep unified batch-attack-unit focus-fire across staggered cooldowns & reserve 1 batch ahead of wings/casters"
+     ;; (a) Staggered cooldowns (1 ready cd=0 + 3 non-kiting cooling cd=35 vs Sieged Tanks) + 10 Stalkers/Zealots
+     ;;     must emit unified batch-attack-unit for all 4 Tempests (0 Tempests leaking into ground commit-wings batch-attack-pos)!
+     (define tp-stag
+       (list (mk-unit 44001 'tempest 78.0 79.0 #:cd 0.0 #:flying? #t)
+             (mk-unit 44002 'tempest 78.0 79.8 #:cd 35.0 #:flying? #t)
+             (mk-unit 44003 'tempest 78.0 80.6 #:cd 45.0 #:flying? #t)
+             (mk-unit 44004 'tempest 78.0 81.4 #:cd 55.0 #:flying? #t)))
+     (define gnd-10 (for/list ([i (in-range 10)]) (mk-unit (+ 44011 i) 'stalker 83.5 (+ 77.5 (* 0.5 i)) #:cd 0.0)))
+     (define e-tks-2 (list (mk-unit 44901 'siege-tank-sieged 92.2 79.8) (mk-unit 44902 'siege-tank-sieged 92.4 80.8))) ; 14.2t from Tempests
+     (define all-stag (append tp-stag gnd-10))
+     (define tags-stag (map (lambda (u) (hash-ref u 'id)) all-stag))
+     (define fp-stag (build-frame-perception 23500 all-stag (list (mk-bldg 44000 'nexus 32.0 32.0)) e-tks-2 '() #:race 'Protoss))
+     (define reg-stag (make-squad-registry))
+     (for ([t (in-list tags-stag)]) (hash-set! (squad-registry-tag-owner reg-stag) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-stag) 'main-army) 'commit)
+     (define bs-stag
+       (step-squad-micro! reg-stag (make-squad-ability-state) fp-stag
+                          (list (squad-view 'main-army 'commit tags-stag #f 82.0 79.8 40.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 23500 #:cam-x 85.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 3 #:max-offscreen-batches 0)
+                          (make-order-ledger)))
+     (define tp-au (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                                           (memv 44001 (tactical-command-batch-unit-tags b))))
+                          bs-stag))
+     (check-not-false tp-au "W61-P1-3C: Staggered-cd mixed-army Tempests emit batch-attack-unit focus-fire at 14.2t")
+     (check-equal? (length (tactical-command-batch-unit-tags tp-au)) 4
+                   "W61-P1-3C: All 4 non-kiting Tempests stay unified on batch-attack-unit (0 cooling Tempests leak to ground A-move)")
+     (check-false (ormap (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-pos)
+                                          (ormap (lambda (tid) (memv tid '(44001 44002 44003 44004)))
+                                                 (tactical-command-batch-unit-tags b))))
+                         bs-stag)
+                  "W61-P1-3C: Zero Tempests fall through into ground commit-wings batch-attack-pos")
+     ;; (b) Tight budget (max-onscreen-batches = 2) with 2 ready High Templar casters + 3 ready Tempests:
+     ;;     Tempests strictly reserve 1 micro batch ahead of casters/ground wings!
+     (define tp-rdy-3b (for/list ([i (in-range 3)]) (mk-unit (+ 44101 i) 'tempest 79.0 (+ 79.0 (* 0.6 i)) #:cd 0.0 #:flying? #t)))
+     (define hts-2b (list (mk-unit 44111 'high-templar 81.5 79.5 #:energy 125.0)
+                          (mk-unit 44112 'high-templar 81.5 80.5 #:energy 125.0)))
+     (define e-clus-b (append (list (mk-unit 44911 'siege-tank-sieged 92.0 80.0))
+                              (for/list ([i (in-range 6)]) (mk-unit (+ 44921 i) 'marine 88.0 (+ 78.5 (* 0.4 i))))))
+     (define all-res-b (append tp-rdy-3b hts-2b gnd-10))
+     (define tags-res-b (map (lambda (u) (hash-ref u 'id)) all-res-b))
+     (define fp-res-b (build-frame-perception 23600 all-res-b (list (mk-bldg 44100 'nexus 32.0 32.0)) e-clus-b '() #:race 'Protoss))
+     (define reg-res-b (make-squad-registry))
+     (for ([t (in-list tags-res-b)]) (hash-set! (squad-registry-tag-owner reg-res-b) t 'main-army))
+     (set-squad-record-state! (hash-ref (squad-registry-squads reg-res-b) 'main-army) 'commit)
+     (define bs-res-b
+       (step-squad-micro! reg-res-b (make-squad-ability-state) fp-res-b
+                          (list (squad-view 'main-army 'commit tags-res-b #f 82.0 79.8 39.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 23600 #:cam-x 85.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 2 #:max-offscreen-batches 0)
+                          (make-order-ledger) #:ally-upgrades '(psi-storm)))
+     (check-not-false (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+                                              (memv 44101 (tactical-command-batch-unit-tags b))))
+                             bs-res-b)
+                      "W61-P1-3C: Ready Tempests strictly reserve 1 micro batch ahead of casters/ground wings at rem=2"))
    ))
 
 (define fail-cnt (run-tests w41-squad-tactics-suite))

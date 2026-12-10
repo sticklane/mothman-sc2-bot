@@ -4875,6 +4875,56 @@
                      bs-60b)
               "W60-P1-4B: Vikings pull out of 7.5t Cannon+Phoenix pocket via batch-move"))
 
+(test-case "W61-P1-3B: Reloading Widow Mine stays burrowed when enemy combat <=12.0t (even with Bio cover) unless explicitly detected + damaged"
+  (define bud-wm61 (make-default-fairplay-tactical-budget
+                    #:frame 7000 #:cam-x 60.0 #:cam-y 60.0 #:viewport-w 24.0 #:viewport-h 18.0
+                    #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 3))
+  (define near-bio61 (list (mk-unit 147020 'marine 57.0 60.0) (mk-unit 147021 'marine 57.0 60.5)))
+  (define e-8t (list (mk-unit 147901 'stalker 68.0 60.0))) ; 8.0t <= 12.0t
+  (define e-14t (list (mk-unit 147902 'stalker 74.0 60.0))) ; 14.0t > 12.0t
+  ;; (a) Reloading Widow Mine with Bio cover AND enemy combat at 8.0t (undetected, full HP): MUST NOT unburrow!
+  (define st-wm61a (make-squad-ability-state))
+  (hash-set! (squad-ability-state-mode-last-frame-ht st-wm61a) 147001 6900)
+  (define wm-rel-safe (hash-set* (mk-unit 147001 'widow-mine-burrowed 60.0 60.0 #:burrowed? #t #:hp 90.0 #:max-hp 90.0)
+                                 'weapon-cooldown 25.0))
+  (define-values (bs-61a _a61a)
+    (step-squad-abilities! st-wm61a
+                           (build-frame-perception 7000 (cons wm-rel-safe near-bio61) '() e-8t '() #:race 'Terran)
+                           (squad-view 'main-army 'commit '(147001 147020 147021) #f 58.5 60.0 6.0 #f)
+                           bud-wm61 (make-order-ledger)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-61a)
+               "W61-P1-3B: Reloading Widow Mine must NOT suicide-unburrow with enemy combat <=12.0t despite Bio cover")
+  ;; (b) Same Mine detected at FULL HP (90/90) with enemy at 8.0t: stays burrowed (not taking damage yet)
+  (define wm-det-full (hash-set wm-rel-safe 'cloak 2))
+  (define-values (bs-61b _a61b)
+    (step-squad-abilities! st-wm61a
+                           (build-frame-perception 7020 (cons wm-det-full near-bio61) '() e-8t '() #:race 'Terran)
+                           (squad-view 'main-army 'commit '(147001 147020 147021) #f 58.5 60.0 6.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-wm61 [frame 7020]) (make-order-ledger)))
+  (check-false (ormap (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-61b)
+               "W61-P1-3B: Detected reloading Mine at full HP does not unburrow until taking damage or >12.0t clear")
+  ;; (c) Detected AND taking damage (hp 55 < 90) with enemy at 8.0t: unburrows to save itself!
+  (define wm-det-dmg (hash-set* wm-det-full 'hp 55.0 'health 55.0))
+  (define-values (bs-61c _a61c)
+    (step-squad-abilities! st-wm61a
+                           (build-frame-perception 7040 (cons wm-det-dmg near-bio61) '() e-8t '() #:race 'Terran)
+                           (squad-view 'main-army 'commit '(147001 147020 147021) #f 58.5 60.0 6.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-wm61 [frame 7040]) (make-order-ledger)))
+  (check-true (not (not (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-61c)))
+              "W61-P1-3B: Explicitly detected + damaged reloading Mine unburrows to reposition & survive")
+  ;; (d) Enemy combat >12.0t clear (14.0t): reloading Mine unburrows cleanly after 22f debounce!
+  (define st-wm61d (make-squad-ability-state))
+  (hash-set! (squad-ability-state-mode-last-frame-ht st-wm61d) 147002 7000)
+  (define wm-rel-clr (hash-set* (mk-unit 147002 'widow-mine-burrowed 60.0 60.0 #:burrowed? #t #:hp 90.0 #:max-hp 90.0)
+                                'weapon-cooldown 25.0))
+  (define-values (bs-61d _a61d)
+    (step-squad-abilities! st-wm61d
+                           (build-frame-perception 7040 (cons wm-rel-clr near-bio61) '() e-14t '() #:race 'Terran)
+                           (squad-view 'main-army 'commit '(147002 147020 147021) #f 58.5 60.0 6.0 #f)
+                           (struct-copy fairplay-tactical-budget bud-wm61 [frame 7040]) (make-order-ledger)))
+  (check-true (not (not (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'widow-mine-unburrow)) bs-61d)))
+              "W61-P1-3B: Reloading Widow Mine unburrows cleanly when enemy combat is >12.0t clear"))
+
 ))
 
 (define failures (run-tests tactics-wave21-suite))

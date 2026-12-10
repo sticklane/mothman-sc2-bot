@@ -9369,6 +9369,220 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-z-mined) 'hatchery)
               "w60-l3-3d: Converse W59-P1-4B mined-out emergency expand (< 12 patches, home-val-18 == 0) still commits Hatchery"))
 
+;; =============================================================================
+;; Wave 61 Lane 1: W61-P0-1A..D (vc Proxy-Cheese & Post-Bailout Integrity)
+;; =============================================================================
+(printf "[W61-L1] Verifying Wave 61 Lane 1 vc Proxy-Cheese & Post-Bailout Integrity (W61-P0-1A..D)...\n")
+(let ()
+  ;; (1a-1c) W61-P0-1A (#5188423): tvz-proxy-2rax-bunker forward Bunker, 2-proxy Rax cap, & undefended home breach bailout
+  (define pb-tvz-2rax (lookup-playbook-by-id 'tvz-proxy-2rax-bunker))
+  (define anchors-5188423
+    (hasheq 'main '(72.0 . 171.0) 'natural '(95.0 . 160.0)
+            'proxy '(145.0 . 108.0) 'enemy-natural '(149.0 . 74.0) 'enemy-main '(175.0 . 76.0)))
+  (define fp-tvz-bunker
+    (build-frame-perception
+     2550
+     (list (mk-fp-unit 61101 'scv 70.0 171.0) (mk-fp-unit 61102 'marine 144.0 110.0))
+     (list (mk-fp-unit 61110 'orbital-command 72.0 171.0)
+           (mk-fp-unit 61111 'supply-depot 85.0 166.0)
+           (mk-fp-unit 61112 'barracks 145.0 108.0)
+           (mk-fp-unit 61113 'barracks 142.0 99.0))
+     '()
+     (list (mk-fp-unit 61180 'hatchery 175.0 76.0) (mk-fp-unit 61181 'hatchery 149.0 74.0))
+     #:race 'Terran #:minerals 160 #:vespene 0 #:supply-used 18 #:supply-cap 23))
+  (define st-tvz-1a (make-macro-engine-state))
+  (define out-tvz-bk
+    (step-macro-engine!
+     st-tvz-1a
+     (mk-step-input #:frame 2550 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 160 #:gas 0 #:supply-used 18 #:supply-cap 23
+                    #:mineral-harvesters 17 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2)
+                    #:total-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2)
+                    #:open-slots (hasheq 'worker 15 'townhall-any 1 'barracks 0)
+                    #:units (hasheq 'scv 17 'marine 4)
+                    #:produced-units (hasheq 'marine 4)
+                    #:perception fp-tvz-bunker #:anchors-xy anchors-5188423
+                    #:override-playbook pb-tvz-2rax)))
+  (define bk-ord (findf (lambda (o) (eq? (macro-order-sym o) 'bunker)) (macro-step-output-orders out-tvz-bk)))
+  (define bk-hint (and bk-ord (macro-order-hint-xy bk-ord)))
+  (check-true (and bk-ord
+                   (eq? (macro-order-placement-directive bk-ord) 'proxy)
+                   (pair? bk-hint)
+                   (> (sqrt (+ (sqr (- (car bk-hint) 72.0)) (sqr (- (cdr bk-hint) 171.0)))) 28.0))
+              (format "w61-l1-1a: tvz-proxy-2rax-bunker places Bunker forward at proxy/enemy-nat, never behind Main CC (ord=~a)" bk-ord))
+  ;; (1b) 2 proxy Barracks + 0 home Barracks caps proxy Barracks at 2: directives-by-sym redirects any Barracks to 'main
+  (define ldg-1b (make-resource-ledger
+                  (mk-step-input #:frame 3400 #:race 'Terran #:enemy-race 'Zerg #:minerals 300 #:gas 0
+                                 #:supply-used 22 #:supply-cap 31 #:mineral-harvesters 17
+                                 #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2 'bunker 1)
+                                 #:total-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2 'bunker 1)
+                                 #:units (hasheq 'scv 17 'marine 6) #:perception fp-tvz-bunker
+                                 #:anchors-xy anchors-5188423 #:override-playbook pb-tvz-2rax)))
+  (define inp-1b (mk-step-input #:frame 3400 #:race 'Terran #:enemy-race 'Zerg #:minerals 300 #:gas 0
+                                #:supply-used 22 #:supply-cap 31 #:mineral-harvesters 17
+                                #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2 'bunker 1)
+                                #:total-bldgs (hasheq 'orbital-command 1 'supply-depot 2 'barracks 2 'bunker 1)
+                                #:units (hasheq 'scv 17 'marine 6) #:perception fp-tvz-bunker
+                                #:anchors-xy anchors-5188423 #:override-playbook pb-tvz-2rax))
+  (define-values (w-1b sc-1b) (build-bo-eval-world-and-scouts st-tvz-1a inp-1b))
+  (define bo-out-1b (run-bo-executor! st-tvz-1a ldg-1b inp-1b w-1b sc-1b))
+  (define rax-dir-1b (hash-ref (bo-exec-outcome-directives-by-sym bo-out-1b) 'barracks #f))
+  (check-true (and rax-dir-1b (eq? (bo-step-directives-placement rax-dir-1b) 'main))
+              (format "w61-l1-1b: With 2 proxy Barracks & 0 home Barracks, bo-executor redirects Barracks to 'main (dir=~a)" rax-dir-1b))
+  ;; (1c) Undefended home breach (4 enemy Zerglings at Main while Marines are at proxy) bails out to defend-rush + home Barracks
+  (define fp-tvz-breach
+    (build-frame-perception
+     3360
+     (list (mk-fp-unit 61101 'scv 70.0 171.0) (mk-fp-unit 61102 'marine 144.0 110.0))
+     (list (mk-fp-unit 61110 'orbital-command 72.0 171.0)
+           (mk-fp-unit 61111 'supply-depot 85.0 166.0)
+           (mk-fp-unit 61112 'barracks 145.0 108.0)
+           (mk-fp-unit 61113 'barracks 142.0 99.0))
+     (for/list ([i (in-range 4)]) (mk-fp-unit (+ 61190 i) 'zergling (+ 76.0 (* 0.5 i)) 169.0))
+     (list (mk-fp-unit 61180 'hatchery 175.0 76.0) (mk-fp-unit 61181 'hatchery 149.0 74.0))
+     #:race 'Terran #:minerals 280 #:vespene 0 #:supply-used 21 #:supply-cap 23))
+  (define st-tvz-br (make-macro-engine-state))
+  (define out-tvz-br
+    (step-macro-engine!
+     st-tvz-br
+     (mk-step-input #:frame 3360 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 280 #:gas 0 #:supply-used 21 #:supply-cap 23
+                    #:mineral-harvesters 17 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 1 'barracks 2)
+                    #:total-bldgs (hasheq 'orbital-command 1 'supply-depot 1 'barracks 2)
+                    #:open-slots (hasheq 'worker 15 'townhall-any 1 'barracks 0)
+                    #:units (hasheq 'scv 17 'marine 4)
+                    #:produced-units (hasheq 'marine 4)
+                    #:perception fp-tvz-breach #:anchors-xy anchors-5188423
+                    #:override-playbook pb-tvz-2rax)))
+  (define home-rax-ord (findf (lambda (o) (eq? (macro-order-sym o) 'barracks)) (macro-step-output-orders out-tvz-br)))
+  (check-true (and (eq? (macro-step-output-posture out-tvz-br) 'defend-rush)
+                   home-rax-ord
+                   (eq? (macro-order-placement-directive home-rax-ord) 'main))
+              (format "w61-l1-1c: Zergling home breach with 0 home defenders bails to defend-rush & builds 'main Barracks (post=~a ords=~a)"
+                      (macro-step-output-posture out-tvz-br) (map macro-order-sym (macro-step-output-orders out-tvz-br))))
+
+  ;; (2a-2b) W61-P0-1B (#5187703): tvt-proxy-2rax-reaper gates Refinery #2 on @started:barracks & falls back proxy Rax at >=336f
+  (define pb-tvt-reap (lookup-playbook-by-id 'tvt-proxy-2rax-reaper))
+  (define st-tvt-1b (make-macro-engine-state))
+  (define anchors-tvt-1b (hasheq 'main '(124.0 . 159.0) 'natural '(95.0 . 157.0) 'proxy '(124.0 . 95.0)))
+  (define out-tvt-noref2
+    (step-macro-engine!
+     st-tvt-1b
+     (mk-step-input #:frame 900 #:race 'Terran #:enemy-race 'Terran
+                    #:minerals 110 #:gas 20 #:supply-used 16 #:supply-cap 23
+                    #:mineral-harvesters 13 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'command-center 1 'supply-depot 1 'refinery 1)
+                    #:total-bldgs (hasheq 'command-center 1 'supply-depot 1 'refinery 1)
+                    #:open-slots (hasheq 'worker 13 'townhall-any 1)
+                    #:units (hasheq 'scv 16) #:anchors-xy anchors-tvt-1b
+                    #:override-playbook pb-tvt-reap)))
+  (check-true (and (not (orders-have-sym? (macro-step-output-orders out-tvt-noref2) 'refinery))
+                   (reservations-have-sym? (macro-step-output-reservations out-tvt-noref2) 'barracks))
+              (format "w61-l1-2a: tvt-proxy-2rax-reaper NEVER builds Refinery #2 before Barracks #1 starts (ords=~a resv=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-tvt-noref2))
+                      (map (lambda (r) (ledger-request-id (ledger-reservation-req r))) (macro-step-output-reservations out-tvt-noref2))))
+  ;; Proxy Barracks placement stall >= 15.0s (336f) falls back from 'proxy to 'main
+  (define st-tvt-stall (make-macro-engine-state))
+  (define (mk-tvt-rax-inp f)
+    (mk-step-input #:frame f #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 180 #:gas 20 #:supply-used 16 #:supply-cap 23
+                   #:mineral-harvesters 13 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'command-center 1 'supply-depot 1 'refinery 1)
+                   #:total-bldgs (hasheq 'command-center 1 'supply-depot 1 'refinery 1)
+                   #:open-slots (hasheq 'worker 13 'townhall-any 1)
+                   #:units (hasheq 'scv 16) #:anchors-xy anchors-tvt-1b
+                   #:override-playbook pb-tvt-reap))
+  (define out-rax-t0 (step-macro-engine! st-tvt-stall (mk-tvt-rax-inp 900)))
+  (define rax-ord-t0 (findf (lambda (o) (eq? (macro-order-sym o) 'barracks)) (macro-step-output-orders out-rax-t0)))
+  (void (step-macro-engine! st-tvt-stall (mk-tvt-rax-inp 1080)))
+  (define out-rax-t15 (step-macro-engine! st-tvt-stall (mk-tvt-rax-inp 1240)))
+  (define rax-ord-t15 (findf (lambda (o) (eq? (macro-order-sym o) 'barracks)) (macro-step-output-orders out-rax-t15)))
+  (check-true (and rax-ord-t0 (eq? (macro-order-placement-directive rax-ord-t0) 'proxy)
+                   rax-ord-t15 (eq? (macro-order-placement-directive rax-ord-t15) 'main))
+              (format "w61-l1-2b: Proxy Barracks places at 'proxy initially then falls back to 'main after >=336f stall (t0=~a t15=~a)"
+                      (and rax-ord-t0 (macro-order-placement-directive rax-ord-t0))
+                      (and rax-ord-t15 (macro-order-placement-directive rax-ord-t15))))
+
+  ;; (3a-3b) W61-P0-1C (#5188730): pvt-proxy-stargate-voidray builds CyberneticsCore strictly ahead of 2nd Assimilator & proxy Pylon
+  (define pb-pvt-sg (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))
+  (define anchors-pvt-sg (hasheq 'main '(175.0 . 76.0) 'natural '(149.0 . 74.0) 'proxy '(105.0 . 142.0)))
+  (define fp-pvt-gw-rdy
+    (build-frame-perception
+     1700 (list (mk-fp-unit 61301 'probe 172.0 76.0))
+     (list (mk-fp-unit 61310 'nexus 175.0 76.0) (mk-fp-unit 61311 'pylon 172.0 86.0)
+           (mk-fp-unit 61312 'gateway 172.0 91.0) (mk-fp-unit 61313 'assimilator 182.0 79.0))
+     '() '() #:race 'Protoss #:minerals 165 #:vespene 40 #:supply-used 19 #:supply-cap 23))
+  (define st-pvt-1c (make-macro-engine-state))
+  (define out-pvt-cyber
+    (step-macro-engine!
+     st-pvt-1c
+     (mk-step-input #:frame 1700 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 165 #:gas 40 #:supply-used 19 #:supply-cap 23
+                    #:mineral-harvesters 16 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 1)
+                    #:units (hasheq 'probe 19) #:perception fp-pvt-gw-rdy
+                    #:anchors-xy anchors-pvt-sg #:override-playbook pb-pvt-sg)))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-pvt-cyber) 'cybernetics-core)
+                   (not (orders-have-sym? (macro-step-output-orders out-pvt-cyber) 'assimilator))
+                   (not (orders-have-sym? (macro-step-output-orders out-pvt-cyber) 'pylon)))
+              (format "w61-l1-3a: pvt-proxy-stargate-voidray commits CyberneticsCore ahead of 2nd Assimilator & proxy Pylon (ords=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-pvt-cyber))))
+  (define out-pvt-postcyber
+    (step-macro-engine!
+     st-pvt-1c
+     (mk-step-input #:frame 1800 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 200 #:gas 60 #:supply-used 19 #:supply-cap 23
+                    #:mineral-harvesters 16 #:gas-harvesters 3
+                    #:ready-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+                    #:total-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1 'cybernetics-core 1)
+                    #:open-slots (hasheq 'worker 16 'townhall-any 1 'gateway 1)
+                    #:units (hasheq 'probe 19) #:perception fp-pvt-gw-rdy
+                    #:anchors-xy anchors-pvt-sg #:override-playbook pb-pvt-sg)))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-pvt-postcyber) 'assimilator)
+                   (orders-have-sym? (macro-step-output-orders out-pvt-postcyber) 'pylon))
+              (format "w61-l1-3b: Once CyberneticsCore starts, 2nd Assimilator & proxy Pylon immediately unlock (ords=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-pvt-postcyber))))
+
+  ;; (4a) W61-P0-1D (#5188723): vc Terran post-bailout Natural CC takes strict 'T0-survival escrow ahead of barracks-reactor
+  (define st-vct-1d (make-macro-engine-state))
+  (set-macro-engine-state-bo-branched-reason! st-vct-1d 'cheese-deflected-followup)
+  (set-macro-engine-state-bo-handoff-active?! st-vct-1d #t)
+  (define fp-vct-1d
+    (build-frame-perception
+     4480 (list (mk-fp-unit 61401 'scv 36.0 141.0) (mk-fp-unit 61402 'marauder 95.0 80.0))
+     (list (mk-fp-unit 61410 'orbital-command 38.0 141.0)
+           (mk-fp-unit 61411 'barracks 94.0 81.0)
+           (mk-fp-unit 61412 'barracks 101.0 74.0)
+           (mk-fp-unit 61413 'barracks 94.0 76.0))
+     '() (list (mk-fp-unit 61480 'nexus 141.0 38.0) (mk-fp-unit 61481 'nexus 117.0 28.0))
+     #:race 'Terran #:minerals 60 #:vespene 150 #:supply-used 25 #:supply-cap 39))
+  (define inp-vct-1d
+    (mk-step-input #:frame 4480 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 60 #:gas 150 #:supply-used 25 #:supply-cap 39
+                   #:mineral-harvesters 13 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 3 'barracks-techlab 2)
+                   #:total-bldgs (hasheq 'orbital-command 1 'supply-depot 3 'refinery 2 'barracks 3 'barracks-techlab 2)
+                   #:open-slots (hasheq 'worker 13 'townhall-any 1 'barracks-bare 1 'barracks-naked 1 'barracks-techlab 2)
+                   #:units (hasheq 'scv 19 'marauder 2 'marine 2)
+                   #:perception fp-vct-1d
+                   #:anchors-xy (hasheq 'main '(38.0 . 141.0) 'natural '(60.0 . 135.0))))
+  (define ldg-vct-1d (make-resource-ledger inp-vct-1d))
+  ;; Seed competing 'T1-core barracks-reactor reservation ahead of Stage 3 to prove eviction + T0-survival CC escrow!
+  (ledger-reserve! ldg-vct-1d (ledger-request 'barracks-reactor 'bo 'T1-core 'addon 50 50 0 'barracks-bare 36.0 1 #f 'test-competing-rx))
+  (define bo-front-1d (bo-front-result (lookup-playbook-by-id 'TvP-REAPER-FE-3RAX-STIM) 'cheese-deflected-followup #t #f '() 0 #f #f))
+  (void (plan-worker-and-expand! st-vct-1d ldg-vct-1d inp-vct-1d bo-front-1d))
+  (define resvs-1d (resource-ledger-reservations ldg-vct-1d))
+  (check-true (and (pair? resvs-1d)
+                   (eq? (ledger-request-id (ledger-reservation-req (car resvs-1d))) 'command-center)
+                   (eq? (ledger-request-tier (ledger-reservation-req (car resvs-1d))) 'T0-survival)
+                   (not (reservations-have-sym? resvs-1d 'barracks-reactor)))
+              (format "w61-l1-4a: vc-terran-post-bailout-nat-due? evicts barracks-reactor & holds T0-survival CC escrow even at 60M (resvs=~a)"
+                      (map (lambda (r) (list (ledger-request-id (ledger-reservation-req r)) (ledger-request-tier (ledger-reservation-req r)))) resvs-1d))))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))
