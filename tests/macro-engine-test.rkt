@@ -9976,6 +9976,88 @@
   (check-false (orders-have-sym? (macro-step-output-orders out-w65-d0) 'missile-turret)
                "w65-l2-4b: Negative control - Full engine builds 0 premature Missile Turrets when opponent has 0 drop/air/cloak threat"))
 
+;; -----------------------------------------------------------------------------
+;; Wave 68 Lane 4: W68-P1-4 (0:00..6:30 All-In Survival Floor & 3:30 Confirm Scout)
+;; -----------------------------------------------------------------------------
+(printf "[W68-L4] Verifying Wave 68 Lane 4 0:00..6:30 Survival Floor & 3:30 Confirmation Scout (W68-P1-4)...\n")
+(let ()
+  ;; (1a) #5190138 scenario: 4:00 (5376f) ZvZ vs 1-base flood (950 enemy val vs 425 own val):
+  ;;      Enforces >= 0.70x survival floor, holds greedy 3rd Hatchery, and throttles Drone Larva split!
+  (define owm-w68-zvz1b
+    (mk-owm-summary #:frame 5376 #:enemy-race 'Zerg #:confirmed-bases 1 #:est-workers 18
+                    #:believed-army-sup 14 #:believed-army-val 950 #:imminent-sup 12
+                    #:known-units (hasheq 'roach 5 'zergling 18)
+                    #:known-bldgs (hasheq 'hatchery 1 'spawning-pool 1 'roach-warren 1)))
+  (define inp-w68-zvz1b
+    (mk-step-input #:frame 5376 #:race 'Zerg #:enemy-race 'Zerg
+                   #:minerals 340 #:gas 110 #:supply-used 38 #:supply-cap 52 #:larva-count 5
+                   #:mineral-harvesters 20 #:gas-harvesters 4
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:total-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:open-slots (hasheq 'worker 20 'larva 5 'townhall-any 2)
+                   #:units (hasheq 'drone 24 'queen 2 'roach 3 'zergling 5) ; 425 combat val < 0.70 * 950 = 665
+                   #:owm owm-w68-zvz1b))
+  (define ldg-w68-zvz1b (make-resource-ledger inp-w68-zvz1b))
+  (define plan-w68-zvz1b (plan-worker-and-expand! (make-macro-engine-state) ldg-w68-zvz1b inp-w68-zvz1b #f))
+  (check-true (and (worker-expand-plan-early-survival-deficit? plan-w68-zvz1b)
+                   (<= (worker-expand-plan-target-bases plan-w68-zvz1b) 2)
+                   (<= (worker-expand-plan-zerg-worker-frac plan-w68-zvz1b) 0.25)
+                   (worker-expand-plan-confirm-scout-due? plan-w68-zvz1b)
+                   (>= (worker-expand-plan-confirm-scout-priority plan-w68-zvz1b) 0.70))
+              (format "w68-l4-1a: 4:00 ZvZ 425 vs 950 1-base flood holds B*<=2, caps wf<=0.25, & raises confirm scout (B*=~a wf=~a sc=~a)"
+                      (worker-expand-plan-target-bases plan-w68-zvz1b)
+                      (worker-expand-plan-zerg-worker-frac plan-w68-zvz1b)
+                      (worker-expand-plan-confirm-scout-priority plan-w68-zvz1b)))
+
+  ;; (1b) #5190477 scenario: 6:00 (8064f) ZvT vs 2-base timing (1387 enemy val vs 300 own val):
+  ;;      Severe <0.35x survival collapse cuts zerg-worker-frac to 0.0 and blocks greedy 3rd Hatchery!
+  (define owm-w68-zvt2b
+    (mk-owm-summary #:frame 8064 #:enemy-race 'Terran #:confirmed-bases 2 #:est-workers 34
+                    #:believed-army-sup 18 #:believed-army-val 1387 #:imminent-sup 16
+                    #:known-units (hasheq 'marine 14 'siege-tank 2 'medivac 1)
+                    #:known-bldgs (hasheq 'orbital-command 2 'barracks 3 'factory 1)))
+  (define inp-w68-zvt2b
+    (mk-step-input #:frame 8064 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 380 #:gas 140 #:supply-used 42 #:supply-cap 60 #:larva-count 6
+                   #:mineral-harvesters 26 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:total-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:open-slots (hasheq 'worker 26 'larva 6 'townhall-any 2)
+                   #:units (hasheq 'drone 32 'queen 3 'roach 2 'zergling 4) ; 300 combat val < 0.35 * 971
+                   #:owm owm-w68-zvt2b))
+  (define ldg-w68-zvt2b (make-resource-ledger inp-w68-zvt2b))
+  (define plan-w68-zvt2b (plan-worker-and-expand! (make-macro-engine-state) ldg-w68-zvt2b inp-w68-zvt2b #f))
+  (check-true (and (worker-expand-plan-early-survival-deficit? plan-w68-zvt2b)
+                   (<= (worker-expand-plan-target-bases plan-w68-zvt2b) 2)
+                   (= (worker-expand-plan-zerg-worker-frac plan-w68-zvt2b) 0.0))
+              (format "w68-l4-1b: 6:00 ZvT 300 vs 1387 2-base timing holds B*<=2 & routes 100% Larva to army (B*=~a wf=~a)"
+                      (worker-expand-plan-target-bases plan-w68-zvt2b)
+                      (worker-expand-plan-zerg-worker-frac plan-w68-zvt2b)))
+
+  ;; (1c) Negative control: unthreatened 3-base macro opponent with confirmed tech keeps normal macro open & confirm scout off!
+  (define owm-w68-macro
+    (mk-owm-summary #:frame 6048 #:enemy-race 'Protoss #:confirmed-bases 3 #:est-workers 48
+                    #:believed-army-sup 12 #:believed-army-val 900 #:imminent-sup 4
+                    #:known-units (hasheq 'stalker 4 'adept 2 'immortal 1)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 3 'robotics-facility 1)))
+  (define inp-w68-macro
+    (mk-step-input #:frame 6048 #:race 'Zerg #:enemy-race 'Protoss
+                   #:minerals 340 #:gas 100 #:supply-used 48 #:supply-cap 66 #:larva-count 4
+                   #:mineral-harvesters 30 #:gas-harvesters 6
+                   #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:total-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2 'roach-warren 1)
+                   #:open-slots (hasheq 'worker 30 'larva 4 'townhall-any 2)
+                   #:units (hasheq 'drone 36 'queen 3 'zergling 12 'roach 2)
+                   #:owm owm-w68-macro))
+  (define plan-w68-macro (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-w68-macro) inp-w68-macro #f))
+  (check-true (and (not (worker-expand-plan-early-survival-deficit? plan-w68-macro))
+                   (>= (worker-expand-plan-target-bases plan-w68-macro) 3)
+                   (not (worker-expand-plan-confirm-scout-due? plan-w68-macro)))
+              (format "w68-l4-1c: Negative control - unthreatened 3-base confirmed-tech opponent preserves B*>=3 & scout=off (def=~a B*=~a sc=~a)"
+                      (worker-expand-plan-early-survival-deficit? plan-w68-macro)
+                      (worker-expand-plan-target-bases plan-w68-macro)
+                      (worker-expand-plan-confirm-scout-due? plan-w68-macro))))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

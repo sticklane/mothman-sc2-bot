@@ -53,6 +53,9 @@
          suspect-terran-corner-float?
          idle-core-tech-unit-min-headroom
          detect-early-tvp-3gate-chargelot-rush?
+         pvz-phoenix-cap-metrics
+         zvt-mass-viking-ground-pivot?
+         zvp-heavy-immortal-comp?
          ALL-SOLVER-UPGRADES
          run-counter-comp-solver!)
 
@@ -104,10 +107,12 @@
 (define *detector-loss-cooldown-table* (make-weak-hasheq))
 (define *prism-loss-cooldown-table* (make-weak-hasheq))
 (define *zero-enemy-struct-since-table* (make-weak-hasheq))
+(define *zvt-cum-viking-thor-table* (make-weak-hasheq))
 
 (define (reset-detector-cooldown-state! key)
   (when key
     (hash-remove! *detector-loss-cooldown-table* key)
+    (hash-remove! *zvt-cum-viking-thor-table* key)
     (hash-remove! *prism-loss-cooldown-table* key)
     (hash-remove! *zero-enemy-struct-since-table* key)))
 
@@ -287,30 +292,154 @@
               (< muta-sup 8.0) ; physics: < 8.0 Mutalisk supply (< 4 Mutalisk raiding flock)
               (< lib-sup 12.0))))) ; physics: < 12.0 Liberator supply (< 4 Liberator fleet)
 
-;; W66-P1-4 (#5187393): In ZvT Hive against >= 14 enemy Vikings (>= 28 Viking supply) without
-;; dominant Battlecruiser/Liberator capital air, Vikings shred Brood Lords and trade into Corruptors
-;; while turning into dead supply against a Hive ground pivot (Ultralisk + Baneling + Lurker + Viper).
-(define (zvt-mass-viking-ground-pivot? race enemy-dist [bldgs #f])
+;; Tracks cumulative/active enemy Viking & Thor counts across trades (using live enemy-dist,
+;; OWM recent peak counts, optional anchors telemetry, and monotonic per-OWM sighting deltas).
+(define (zvt-effective-viking-thor-counts enemy-dist [owm #f] [anchors #f]
+                                          [cum-vik-in 0.0] [cum-thor-in 0.0])
+  (define live-vik
+    (if (hash? enemy-dist)
+        (+ (ht-fl enemy-dist 'viking-fighter 0.0)
+           (ht-fl enemy-dist 'viking 0.0)
+           (ht-fl enemy-dist 'viking-assault 0.0))
+        0.0))
+  (define live-thor
+    (if (hash? enemy-dist)
+        (+ (ht-fl enemy-dist 'thor 0.0)
+           (ht-fl enemy-dist 'thor-ap 0.0))
+        0.0))
+  (define owm-vik-pk
+    (if owm
+        (exact->inexact
+         (+ (owm-recent-unit-peak-count owm 'viking-fighter 900.0) ; pro-data: 15m cumulative trade horizon
+            (owm-recent-unit-peak-count owm 'viking 900.0)
+            (owm-recent-unit-peak-count owm 'viking-assault 900.0)))
+        0.0))
+  (define owm-thor-pk
+    (if owm
+        (exact->inexact
+         (+ (owm-recent-unit-peak-count owm 'thor 900.0) ; pro-data: 15m cumulative trade horizon
+            (owm-recent-unit-peak-count owm 'thor-ap 900.0)))
+        0.0))
+  (define anc-vik
+    (if (hash? anchors)
+        (max (ht-fl anchors 'enemy-vikings-total 0.0)
+             (+ live-vik (ht-fl anchors 'enemy-vikings-killed 0.0)))
+        0.0))
+  (define anc-thor
+    (if (hash? anchors)
+        (max (ht-fl anchors 'enemy-thors-total 0.0)
+             (+ live-thor (ht-fl anchors 'enemy-thors-killed 0.0)))
+        0.0))
+  (define-values (trk-vik trk-thor)
+    (if (opponent-world-model? owm)
+        (let* ([prev (hash-ref *zvt-cum-viking-thor-table* owm (vector 0.0 0.0 0.0 0.0))]
+               [pv (vector-ref prev 0)] [cv (vector-ref prev 1)]
+               [pt (vector-ref prev 2)] [ct (vector-ref prev 3)]
+               [ncv (+ cv (max 0.0 (- live-vik pv)))]
+               [nct (+ ct (max 0.0 (- live-thor pt)))])
+          (hash-set! *zvt-cum-viking-thor-table* owm (vector live-vik ncv live-thor nct))
+          (values ncv nct))
+        (values 0.0 0.0)))
+  (values (max live-vik owm-vik-pk anc-vik trk-vik (exact->inexact (max 0.0 cum-vik-in)))
+          (max live-thor owm-thor-pk anc-thor trk-thor (exact->inexact (max 0.0 cum-thor-in)))))
+
+;; W66-P1-4 + W68-P1-4 (#5187393, #5190953): In ZvT Hive against cumulative/active Terran
+;; Viking + Thor + Bio pressure (without dominant Battlecruiser/Liberator capital air),
+;; pivot cleanly to Hive Ultralisk + Baneling + Lurker + Viper instead of feeding Brood Lords.
+(define (zvt-mass-viking-ground-pivot? race enemy-dist [bldgs #f]
+                                       #:owm [owm #f]
+                                       #:anchors [anchors #f]
+                                       #:cum-viking-cnt [cum-vik 0.0]
+                                       #:cum-thor-cnt [cum-thor 0.0])
   (and (eq? race 'Zerg)
        (hash? enemy-dist)
-       (let* ([vik-cnt (+ (ht-fl enemy-dist 'viking-fighter 0.0)
-                          (ht-fl enemy-dist 'viking 0.0)
-                          (ht-fl enemy-dist 'viking-assault 0.0))]
-              [vik-sup (* 2.0 vik-cnt)] ; sc2-constant: 2.0 supply per Viking
-              [bc-cnt (ht-fl enemy-dist 'battlecruiser 0.0)]
-              [lib-cnt (+ (ht-fl enemy-dist 'liberator 0.0)
-                          (ht-fl enemy-dist 'liberator-ag 0.0))]
-              [cap-air-sup (+ (* 6.0 bc-cnt) (* 3.0 lib-cnt))] ; sc2-constant: 6.0 sup BC, 3.0 sup Liberator
-              [hive-or-late?
-               (or (not (hash? bldgs))
-                   (> (count-equivalent-structures bldgs 'hive) 0)
-                   (> (count-equivalent-structures bldgs 'ultralisk-cavern) 0)
-                   (> (count-equivalent-structures bldgs 'infestation-pit) 0))])
-         (and hive-or-late?
-              (>= vik-sup 28.0) ; sc2-constant: >= 14 Vikings (>= 28 Viking supply) triggers Hive ground pivot
-              (< bc-cnt 3.0) ; physics: >= 3 Battlecruisers demands Corruptors instead of ground pivot
-              (< lib-cnt 6.0) ; physics: >= 6 Liberators shreds ground Ultralisk/Lurker without Corruptors
-              (< cap-air-sup (* 0.50 vik-sup)))))) ; physics: Vikings (not BC/Liberator) dominate enemy air fleet
+       (let*-values ([(eff-vik-cnt eff-thor-cnt)
+                      (zvt-effective-viking-thor-counts enemy-dist owm anchors cum-vik cum-thor)])
+         (let* ([vik-sup (* 2.0 eff-vik-cnt)] ; sc2-constant: 2.0 supply per Viking
+                [thor-sup (* 6.0 eff-thor-cnt)] ; sc2-constant: 6.0 supply per Thor
+                [bio-sup (+ (ht-fl enemy-dist 'marine 0.0) ; sc2-constant: 1.0 supply per Marine
+                            (* 2.0 (ht-fl enemy-dist 'marauder 0.0)))] ; sc2-constant: 2.0 supply per Marauder
+                [bc-cnt (ht-fl enemy-dist 'battlecruiser 0.0)]
+                [tank-cnt (+ (ht-fl enemy-dist 'siege-tank 0.0) (ht-fl enemy-dist 'siege-tank-sieged 0.0))]
+                [lib-cnt (+ (ht-fl enemy-dist 'liberator 0.0)
+                            (ht-fl enemy-dist 'liberator-ag 0.0))]
+                [cap-air-sup (+ (* 6.0 bc-cnt) (* 3.0 lib-cnt))] ; sc2-constant: 6.0 sup BC, 3.0 sup Liberator
+                [hive-or-late?
+                 (or (not (hash? bldgs))
+                     (> (count-equivalent-structures bldgs 'hive) 0)
+                     (> (count-equivalent-structures bldgs 'ultralisk-cavern) 0)
+                     (> (count-equivalent-structures bldgs 'infestation-pit) 0))])
+           (and hive-or-late?
+                (< bc-cnt 3.0) ; physics: >= 3 Battlecruisers demands Corruptors instead of ground pivot
+                (< lib-cnt 6.0) ; physics: >= 6 Liberators shreds ground Ultralisk/Lurker without Corruptors
+                (or (and (>= vik-sup 20.0) ; sc2-constant: >= 10 cumulative/active Vikings triggers Hive ground pivot
+                         (< cap-air-sup (* 0.50 vik-sup))) ; physics: Vikings (not BC/Liberator) dominate enemy air
+                    (and (< tank-cnt 12.0) ; physics: < 12 pure Siege Tank wall keeps Ultralisk ground pivot viable over Brood Lords
+                         (or (>= (+ vik-sup thor-sup) 30.0) ; sc2-constant: >= 30 combined Viking+Thor supply shuts down Brood Lords
+                             (and (>= (+ eff-vik-cnt eff-thor-cnt) 6.0) ; physics: >= 6 active/cumulative Viking+Thor alongside Bio pressure
+                                  (>= bio-sup 16.0)))))))))) ; sc2-constant: >= 16 Bio supply crushed by Hive Ultralisk+Bane+Lurker
+
+;; W68-P1-4 (#5190759): PvZ Phoenix proportional cap & Lurker/Hydra/Roach ground-dominance decay.
+;; Returns `(values ground-dominates? phoenix-sup-cap phoenix-max-share)`:
+;;   - Caps Phoenix supply strictly <= 2.0x observed/OWM Mutalisk/air-harass supply;
+;;   - Decays Phoenix sharply to 0 when enemy Lurker/Hydra/Roach ground supply >= 65% of enemy force.
+(define (pvz-phoenix-cap-metrics race enemy-race enemy-dist [e-spire-cnt 0] [live-phoenix-sup 0.0])
+  (if (not (and (eq? race 'Protoss) (hash? enemy-dist)))
+      (values #f +inf.0 1.0)
+      (let* ([muta-sup (* 2.0 (ht-fl enemy-dist 'mutalisk 0.0))] ; sc2-constant: 2.0 supply per Mutalisk
+             [air-harass-sup (+ muta-sup (* 2.0 (ht-fl enemy-dist 'overlord-transport 0.0)))] ; sc2-constant: 2.0 sup air-harass
+             [lurker-sup (* 3.0 (+ (ht-fl enemy-dist 'lurker 0.0)
+                                   (ht-fl enemy-dist 'lurker-mp 0.0)
+                                   (ht-fl enemy-dist 'lurker-burrowed 0.0)
+                                   (ht-fl enemy-dist 'lurker-mp-burrowed 0.0)))] ; sc2-constant: 3.0 supply per Lurker
+             [lhr-sup (+ lurker-sup
+                         (* 2.0 (ht-fl enemy-dist 'hydralisk 0.0)) ; sc2-constant: 2.0 supply per Hydralisk
+                         (* 2.0 (ht-fl enemy-dist 'roach 0.0)) ; sc2-constant: 2.0 supply per Roach
+                         (* 3.0 (ht-fl enemy-dist 'ravager 0.0)))] ; sc2-constant: 3.0 supply per Ravager
+             [other-gnd-sup (+ (* 0.5 (ht-fl enemy-dist 'zergling 0.0)) ; sc2-constant: 0.5 sup Zergling
+                               (* 0.5 (ht-fl enemy-dist 'baneling 0.0)) ; sc2-constant: 0.5 sup Baneling
+                               (* 6.0 (ht-fl enemy-dist 'ultralisk 0.0)) ; sc2-constant: 6.0 sup Ultralisk
+                               (* 2.0 (ht-fl enemy-dist 'infestor 0.0)))] ; sc2-constant: 2.0 sup Infestor
+             [other-air-sup (+ (* 2.0 (ht-fl enemy-dist 'corruptor 0.0)) ; sc2-constant: 2.0 sup Corruptor
+                               (* 4.0 (+ (ht-fl enemy-dist 'brood-lord 0.0) (ht-fl enemy-dist 'broodlord 0.0))) ; sc2-constant: 4.0 sup BL
+                               (* 3.0 (ht-fl enemy-dist 'viper 0.0)))] ; sc2-constant: 3.0 sup Viper
+             [tot-zerg-sup (+ lhr-sup other-gnd-sup air-harass-sup other-air-sup)]
+             [zerg-ctx? (or (eq? enemy-race 'Zerg) (> tot-zerg-sup 0.0) (> e-spire-cnt 0))]
+             [lhr-share (if (> tot-zerg-sup 0.0) (/ lhr-sup tot-zerg-sup) 0.0)]
+             [gnd-dom? (and zerg-ctx?
+                            (>= tot-zerg-sup 12.0) ; sc2-constant: >= 12 enemy combat supply confirms real ground core
+                            (>= lhr-share 0.65))] ; physics: >= 65% Lurker/Hydra/Roach ground supply dominates over Mutas
+             [sup-cap (cond
+                        [gnd-dom? 0.0] ; physics: 0-ground-weapon Phoenix decays to 0 vs >= 65% Lurker/Hydra/Roach ground
+                        [(> air-harass-sup 0.0) (* 2.0 air-harass-sup)] ; physics: <= 2.0x observed/OWM Mutalisk/air-harass supply
+                        [(> e-spire-cnt 0) 12.0] ; pro-data: pre-hatch Spire scout allowance (<= 6 Phoenixes)
+                        [else 8.0])] ; pro-data: <= 4 Graviton Lift Phoenixes without Muta/Spire
+             [max-sh (cond
+                       [gnd-dom? 0.0]
+                       [(and zerg-ctx? (> live-phoenix-sup 0.0) (>= live-phoenix-sup sup-cap)) 0.0] ; physics: hard saturation at 2.0x Muta supply
+                       [(and zerg-ctx? (> air-harass-sup 0.0))
+                        (clamp-fl (/ (* 2.0 air-harass-sup)
+                                     (max 16.0 tot-zerg-sup (* 2.0 air-harass-sup)))
+                                  0.08 0.45)] ; physics: proportional Phoenix target share bounded to <= 2.0x Muta supply
+                       [else 1.0])])
+        (values gnd-dom? sup-cap max-sh))))
+
+;; W68-P1-4 (#5192212): ZvP heavy-Immortal detector (>= 6 Immortals, ground/mixed army).
+;; Immortals deal 50 anti-Armored damage shredding Roaches and Ultralisks; route Zerg to Lurker+BL+Viper.
+(define (zvp-heavy-immortal-comp? race enemy-race enemy-dist)
+  (and (eq? race 'Zerg)
+       (enemy-is-protoss-from-dist? enemy-dist enemy-race)
+       (hash? enemy-dist)
+       (>= (ht-fl enemy-dist 'immortal 0.0) 6.0) ; sc2-constant: >= 6 Immortals shreds Armored Roaches & Ultralisks
+       (let* ([tot-v (for/fold ([tv 0.0]) ([(e cnt) (in-hash enemy-dist)])
+                       (+ tv (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e))))))]
+              [air-v (for/fold ([av 0.0]) ([(e cnt) (in-hash enemy-dist)])
+                       (if (and (> cnt 0.0)
+                                (not (hash-ref WEAPONLESS-SUPPORT-FLYER-SYMS e #f))
+                                (or (unit-stat-bool e 'flying?) (sc2-unit-is-flying-sym? e)))
+                           (+ av (* cnt (exact->inexact (max 25 (enemy-combat-unit-value e)))))
+                           av))])
+         (< (if (> tot-v 0.0) (/ air-v tot-v) 0.0) 0.55)))) ; physics: ground/mixed ZvP (never override pure air emergency)
 
 ;; W66-P1-4 (#5188710): In midgame ZvT against >= 10 Marauders (or heavy >= 35% Marauder Bio share),
 ;; Armored-bonus Concussive Marauders shred 4t Roaches; pivot into Zergling + Baneling + Hydralisk.
@@ -2886,7 +3015,20 @@
             (* sup-dim-sc gnd-aa-pen-sc extra-oracle-dim-sc pvp-stalker-oracle-dim-sc)]
            [(eq? u 'phoenix)
             (define live-phoenix-sc (count-equivalent-units units 'phoenix))
+            (define live-phoenix-sup-sc (* 2.0 (exact->inexact live-phoenix-sc))) ; sc2-constant: 2.0 supply per Phoenix
+            (define-values (pvz-phx-gnd-dom-sc? pvz-phx-sup-cap-sc _pvz-phx-max-sh-sc)
+              (pvz-phoenix-cap-metrics race (macro-step-input-enemy-race input) enemy-dist
+                                       (+ (eb-cnt-sc 'spire) (eb-cnt-sc 'greater-spire))
+                                       live-phoenix-sup-sc))
             (cond
+              [pvz-phx-gnd-dom-sc?
+               0.0] ; physics: W68-P1-4 decay Phoenix sharply to 0 when >= 65% Lurker/Hydra/Roach ground dominates (#5190759)
+              [(>= live-phoenix-sup-sc pvz-phx-sup-cap-sc)
+               0.0] ; physics: W68-P1-4 hard-cap Phoenix supply <= 2.0x observed/OWM Mutalisk/air-harass supply
+              [(and (> pvz-phx-sup-cap-sc 0.0)
+                    (>= live-phoenix-sup-sc (* 0.75 pvz-phx-sup-cap-sc)))
+               (exp (* -5.0 (/ (- live-phoenix-sup-sc (* 0.75 pvz-phx-sup-cap-sc))
+                               (max 2.0 (* 0.25 pvz-phx-sup-cap-sc)))))] ; physics: smooth taper into 2.0x Muta supply ceiling
               [(and (< (/ air-val (max 1.0 tot-e-val)) 0.22) ; physics: < 22% enemy air gives 0-ground-weapon Phoenix little targets
                     (< e-light-air-cnt-sc 2.0)) ; physics: < 2 enemy Light air units
                0.10]
@@ -2943,18 +3085,27 @@
                  [(siege-tank)            (if (< gnd-sh-muta 0.35) 0.42 1.0)] ; physics: keep Tanks vs >=35% Ling-Bane; damp vs pure Muta flock
                  [else                    1.0]))
              1.0))
-       ;; W61-P0-2E (#5189894): Protoss PvZ Emergency Anti-Mutalisk AA Surge.
-       ;; Triggered the instant >= 1 Spire/GreaterSpire or >= 3 Mutalisks are observed/tracked.
+       ;; W61-P0-2E (#5189894) + W68-P1-4 (#5190759): Protoss PvZ Emergency Anti-Mutalisk AA Surge,
+       ;; strictly bounded to <= 2.0x Mutalisk/air-harass supply and suppressed when >= 65% Lurker/Hydra/Roach dominates.
+       (define live-phoenix-sup-muta-sc
+         (* 2.0 (exact->inexact (count-equivalent-units units 'phoenix)))) ; sc2-constant: 2.0 supply per Phoenix
+       (define-values (pvz-phx-gnd-dom-muta-sc? pvz-phx-sup-cap-muta-sc _pvz-phx-max-sh-muta-sc)
+         (pvz-phoenix-cap-metrics race (macro-step-input-enemy-race input) enemy-dist
+                                  (+ (eb-cnt-sc 'spire) (eb-cnt-sc 'greater-spire))
+                                  live-phoenix-sup-muta-sc))
        (define pvz-anti-muta-emerg-sc?
          (and (eq? race 'Protoss)
               (eq? (macro-step-input-enemy-race input) 'Zerg)
+              (not pvz-phx-gnd-dom-muta-sc?) ; physics: W68-P1-4 never cripple ground splash or spam Phoenixes vs >= 65% Lurker/Hydra/Roach
               (or (>= e-muta-cnt-sc 3.0) ; physics: >= 3 Mutalisks shreds mineral lines & non-AA ground
                   (>= (+ (eb-cnt-sc 'spire) (eb-cnt-sc 'greater-spire)) 1)))) ; physics: >= 1 Spire predicts imminent Mutalisk flock
        (define protoss-anti-muta-mult
          (if pvz-anti-muta-emerg-sc?
              (let ([muta-ramp (clamp-fl (* 0.14 (max 0.0 (- e-muta-cnt-sc 2.0))) 0.0 0.85)]) ; physics: continuous Mutalisk flock intensity
                (case u
-                 [(phoenix)      (+ 2.35 muta-ramp)] ; physics: 5.95-spd +5 vs Light Phoenix hard-counters Mutalisks
+                 [(phoenix)      (if (>= live-phoenix-sup-muta-sc pvz-phx-sup-cap-muta-sc)
+                                     0.0 ; physics: W68-P1-4 cap Phoenix <= 2.0x Mutalisk/air-harass supply
+                                     (+ 2.35 muta-ramp))] ; physics: 5.95-spd +5 vs Light Phoenix hard-counters Mutalisks
                  [(stalker)      (+ 1.95 (* 0.75 muta-ramp))] ; physics: immediate Gateway/WarpGate ranged AA protects mineral lines
                  [(archon)       (if (> (count-equivalent-structures rdy 'templar-archive) 0)
                                      1.40 ; physics: ready Archive Archon splash punishes clumped Mutalisks
@@ -3304,7 +3455,14 @@
              (> (count-equivalent-structures eff-bldgs-sc 'infestation-pit) 0)
              (> (count-equivalent-structures eff-bldgs-sc 'lair) 0))) ; physics: W59-P0-2C higher anti-Tank tech unlocked (preserves Hatch-tech early Roach defense)
        (define zvt-mass-viking-pivot-sc?
-         (zvt-mass-viking-ground-pivot? race enemy-dist eff-bldgs-sc))
+         (zvt-mass-viking-ground-pivot? race enemy-dist eff-bldgs-sc
+                                        #:owm owm #:anchors (macro-step-input-anchors-xy input)))
+       (define e-rax-cnt-sc
+         (+ (eb-cnt-sc 'barracks) (eb-cnt-sc 'barracks-flying)))
+       (define zvt-multi-rax-bio-sc?
+         (zvt-multi-rax-bio-pressure? race enemy-race-sc e-rax-cnt-sc
+                                      e-marine-cnt-sc (ht-fl enemy-dist 'marauder 0.0)
+                                      tot-e-val air-val))
        (define zvt-heavy-marauder-sc?
          (zvt-heavy-marauder-comp? race enemy-race-sc enemy-dist))
        (define pvz-anti-roach-hydra-sc?
@@ -3363,25 +3521,45 @@
                                    1.0)]
                  [else         1.0]))
              1.0))
-       ;; W66-P1-4 (#5187393): ZvT Hive Anti-Viking Ultralisk/Baneling/Lurker/Viper Pivot.
+       ;; W66-P1-4 + W68-P1-4 (#5187393, #5190953): ZvT Hive Anti-Viking/Thor Ultralisk/Baneling/Lurker/Viper Pivot.
        (define zvt-mass-viking-pivot-mult
          (if zvt-mass-viking-pivot-sc?
-             (let* ([vik-sup-sc (* 2.0 (+ (ht-fl enemy-dist 'viking-fighter 0.0)
-                                          (ht-fl enemy-dist 'viking 0.0)
-                                          (ht-fl enemy-dist 'viking-assault 0.0)))] ; sc2-constant: 2.0 supply per Viking
-                    [vik-load (clamp-fl (/ (- vik-sup-sc 24.0) 32.0) 0.25 1.80)]) ; physics: continuous mass-Viking density ramp
+             (let*-values ([(eff-vik-sc eff-thor-sc)
+                            (zvt-effective-viking-thor-counts enemy-dist owm (macro-step-input-anchors-xy input))])
+               (let* ([press-sup (+ (* 2.0 eff-vik-sc) (* 6.0 eff-thor-sc))] ; sc2-constant: 2.0 sup Viking, 6.0 sup Thor
+                      [vik-load (clamp-fl (/ (max 0.0 (- press-sup 16.0)) 32.0) 0.35 1.80)]) ; physics: continuous cumulative Viking+Thor density ramp
+                 (case u
+                   [(corruptor)  0.0] ; physics: W66-P1-4 stop feeding 150M/100G Corruptors into anti-air Vikings/Thors
+                   [(brood-lord) 0.0] ; physics: W66-P1-4/W68-P1-4 Vikings+Thors annihilate 4-supply Brood Lords from 9-11t range
+                   [(ultralisk)  (+ 2.25 (* 0.45 vik-load))] ; physics: 500-HP Chitinous Ultralisks crush Viking+Thor+Bio lines
+                   [(baneling)   (if (or (>= e-marine-cnt-sc 8.0) (< e-tank-cnt-sc 8.0))
+                                     (+ 1.65 (* 0.35 vik-load)) ; physics: Banelings vaporize Marine Bio screens behind Vikings/Thors
+                                     1.0)]
+                   [(lurker)     (+ 1.45 (* 0.30 vik-load))] ; physics: 9-10t Lurker spines lock down Terran ground behind Vikings/Thors
+                   [(viper)      (+ 1.45 (* 0.30 vik-load))] ; physics: Parasitic Bomb + Blinding Cloud + Abduct complement Ultra/Bane/Lurker
+                   [(zergling)   1.20] ; physics: mineral-sink Zerglings wrap Bio & feed Baneling morphs
+                   [(hydralisk)  1.05] ; physics: ground AA cover vs stray Liberators/Medivacs
+                   [else         1.0])))
+             1.0))
+       ;; W68-P1-4 (#5192121): ZvT Anti-Bio Lurker Floor against multi-Rax (>= 6 Rax) or Bio-heavy Terran.
+       (define zvt-anti-bio-lurker-mult
+         (if (and zvt-multi-rax-bio-sc? (>= r-bases-est 2))
+             (let* ([bio-sup-sc (+ e-marine-cnt-sc (* 2.0 (ht-fl enemy-dist 'marauder 0.0)))] ; sc2-constant: 1.0 sup Marine, 2.0 sup Marauder
+                    [bio-load (clamp-fl (max (/ (max 0.0 (- (exact->inexact e-rax-cnt-sc) 4.0)) 5.0)
+                                             (/ (max 0.0 (- bio-sup-sc 16.0)) 32.0))
+                                        0.40 1.80)] ; physics: continuous multi-Rax Bio density ramp
+                    [have-hl-tech? (or (> (count-equivalent-structures eff-bldgs-sc 'hydralisk-den) 0)
+                                       (> (count-equivalent-structures eff-bldgs-sc 'lurker-den) 0))]
+                    [ready-ucav-unfielded?
+                     (and (> (count-equivalent-structures rdy 'ultralisk-cavern) 0)
+                          (< (count-equivalent-units units 'ultralisk) 2))])
                (case u
-                 [(corruptor)  0.0] ; physics: W66-P1-4 stop feeding 150M/100G Corruptors into 14..50 anti-air Vikings
-                 [(brood-lord) 0.0] ; physics: W66-P1-4 14..50 Vikings annihilate 4-supply Brood Lords from 9t range
-                 [(ultralisk)  (+ 2.15 (* 0.45 vik-load))] ; physics: 500-HP Chitinous Ultralisks render enemy Vikings dead supply & crush Marines
-                 [(baneling)   (if (or (>= e-marine-cnt-sc 8.0) (< e-tank-cnt-sc 8.0))
-                                   (+ 1.65 (* 0.35 vik-load)) ; physics: Banelings vaporize Marine Bio screens behind mass Vikings
-                                   1.0)]
-                 [(lurker)     (+ 1.45 (* 0.30 vik-load))] ; physics: 9-10t Lurker spines lock down Terran ground behind Vikings
-                 [(viper)      (+ 1.45 (* 0.30 vik-load))] ; physics: Parasitic Bomb + Blinding Cloud + Abduct complement Ultra/Bane/Lurker
-                 [(zergling)   1.20] ; physics: mineral-sink Zerglings wrap Bio & feed Baneling morphs
-                 [(hydralisk)  1.05] ; physics: ground AA cover vs stray Liberators/Medivacs
-                 [else         1.0]))
+                 [(lurker)    (if ready-ucav-unfielded?
+                                  1.05 ; physics: ready UltraliskCavern fields first Ultralisks alongside Lurker splash
+                                  (+ 1.55 (* 0.45 bio-load)))] ; physics: 9-10t linear spine splash melts 6-9 Rax Bio Marine+Marauder balls
+                 [(hydralisk) (+ 1.25 (* 0.25 bio-load))] ; physics: Lurker morph parent & Medivac AA
+                 [(zergling)  (if have-hl-tech? 0.72 0.88)] ; physics: taper pure Ling spam once Hydra/Lurker splash is online
+                 [else        1.0]))
              1.0))
        ;; W66-P1-4 (#5188710): Midgame ZvT Anti-Marauder Ling/Bane/Hydra Pivot.
        (define zvt-anti-marauder-mult
@@ -3437,10 +3615,12 @@
              (> (count-equivalent-structures eff-bldgs-sc 'lurker-den) 0)
              (> (count-equivalent-structures eff-bldgs-sc 'spire) 0)
              (> (count-equivalent-structures eff-bldgs-sc 'greater-spire) 0)))
+       (define zvp-heavy-immortal-sc?
+         (zvp-heavy-immortal-comp? race enemy-race-sc enemy-dist))
        (define zvp-anti-immortal-archon-mult
          (if (and (eq? race 'Zerg)
                   enemy-protoss-sc?
-                  zvp-higher-gnd-tech-sc?
+                  (or zvp-higher-gnd-tech-sc? zvp-heavy-immortal-sc?)
                   (< (/ air-val (max 1.0 tot-e-val)) 0.55)) ; physics: ground/mixed ZvP (never override pure air emergency)
              (let* ([imm-heavy? (>= e-immortal-cnt-sc 4.0)] ; physics: >= 4 Immortals deal 50 Armored dmg shredding 4t Roaches
                     [ling-shred? (or (>= e-archon-cnt-sc 3.0) ; physics: >= 3 Archons vaporize 35-HP Bio Zerglings
@@ -3453,8 +3633,13 @@
                     [promo-load (max imm-load splash-load)])
                (if (> promo-load 0.0)
                    (case u
-                     [(roach)      (if imm-heavy?
-                                       (/ 1.0 (+ 1.0 (* 1.45 imm-load))) ; physics: steep continuous decay (~0.58x at 4 Immortals -> ~0.22x at 12+)
+                     [(roach)      (if zvp-heavy-immortal-sc?
+                                       (/ 1.0 (+ 1.0 (* 2.25 imm-load))) ; physics: W68-P1-4 >= 6 Immortals deal 50 Armored dmg shredding Roaches (#5192212)
+                                       (if imm-heavy?
+                                           (/ 1.0 (+ 1.0 (* 1.45 imm-load))) ; physics: steep continuous decay (~0.58x at 4 Immortals -> ~0.22x at 12+)
+                                           1.0))]
+                     [(ultralisk)  (if zvp-heavy-immortal-sc?
+                                       (/ 1.0 (+ 1.0 (* 2.45 imm-load))) ; physics: W68-P1-4 >= 6 Immortals deal 50 Armored dmg melting 6-sup Ultralisks (#5192212)
                                        1.0)]
                      [(ravager)    (if (>= e-immortal-cnt-sc 6.0)
                                        (/ 1.0 (+ 1.0 (* 0.45 (- imm-load 0.50)))) ; physics: curb Roach->Ravager drain vs >= 6 Immortals
@@ -3467,12 +3652,18 @@
                                        (/ 1.0 (+ 1.0 (* 1.35 promo-load)))
                                        1.0)]
                      [(hydralisk)  (+ 1.0 (* 0.50 promo-load))] ; physics: non-Armored high-DPS Hydralisks shred Immortals & Archons
-                     [(lurker)     (+ 1.0 (* 0.70 promo-load))] ; physics: 9-10t spines outrange Immortals/Archons & hold ground
+                     [(lurker)     (if zvp-heavy-immortal-sc?
+                                       (+ 1.25 (* 0.85 promo-load)) ; physics: W68-P1-4 9-10t Lurker spines outrange >= 6 Immortals & Archons (#5192212)
+                                       (+ 1.0 (* 0.70 promo-load)))] ; physics: 9-10t spines outrange Immortals/Archons & hold ground
+                     [(viper)      (if zvp-heavy-immortal-sc?
+                                       (+ 1.25 (* 0.75 imm-load)) ; physics: W68-P1-4 Abduct + Blinding Cloud dismantle >= 6 Immortal cores (#5192212)
+                                       1.0)]
                      [(brood-lord) (if (or (> (count-equivalent-structures eff-bldgs-sc 'spire) 0)
                                            (> (count-equivalent-structures eff-bldgs-sc 'greater-spire) 0)
-                                           (and (>= (+ e-immortal-cnt-sc e-archon-cnt-sc e-colossus-cnt-sc) 8.0) ; physics: >= 8 heavy Protoss ground anchors justify Spire->BroodLord
+                                           (and (or zvp-heavy-immortal-sc? ; physics: W68-P1-4 10t air-to-ground Brood Lords hard-counter >= 6 Immortals (#5192212)
+                                                    (>= (+ e-immortal-cnt-sc e-archon-cnt-sc e-colossus-cnt-sc) 8.0)) ; physics: >= 8 heavy Protoss ground anchors justify Spire->BroodLord
                                                 (< (ht-fl enemy-dist 'stalker 0.0) 20.0))) ; physics: < 20 Blink Stalkers avoids rushing Spire into mass Stalkers ahead of Lurker upgs
-                                       (+ 1.0 (* 0.75 promo-load)) ; physics: 10t Broodling volleys neutralize Immortals, Archons & Colossi
+                                       (+ (if zvp-heavy-immortal-sc? 1.30 1.0) (* 0.85 promo-load)) ; physics: 10t Broodling volleys neutralize Immortals, Archons & Colossi
                                        1.0)]
                      [else         1.0])
                    1.0))
@@ -3967,7 +4158,7 @@
                     terran-viking-parity-mult terran-anti-banshee-medivac-mult tvt-raven-live-cap-mult terran-anti-cap-air-mult
                     protoss-anti-bc-mult
                     protoss-anti-tank-mult sentry-dps-floor-mult
-                    anti-pf-mult zerg-anti-tank-mult zvt-mass-viking-pivot-mult zvt-anti-marauder-mult
+                    anti-pf-mult zerg-anti-tank-mult zvt-mass-viking-pivot-mult zvt-anti-bio-lurker-mult zvt-anti-marauder-mult
                     zerg-baneling-ratio-sat-mult
                     zvp-anti-immortal-archon-mult
                     zvz-roach-muta-mult
@@ -4034,16 +4225,26 @@
                                  #:enemy-factory-cnt [enemy-factory-cnt 0]
                                  #:enemy-spire-cnt [enemy-spire-cnt 0]
                                  #:live-viking-sup [live-viking-sup 0.0]
-                                 #:early-tvp-3gate-zealot? [early-tvp-3gate-zealot? #f])
+                                 #:early-tvp-3gate-zealot? [early-tvp-3gate-zealot? #f]
+                                 #:live-phoenix-sup [live-phoenix-sup 0.0]
+                                 #:enemy-rax-cnt [enemy-rax-cnt 0]
+                                 #:owm [owm #f]
+                                 #:anchors [anchors #f]
+                                 #:cum-viking-cnt [cum-viking-cnt 0.0]
+                                 #:cum-thor-cnt [cum-thor-cnt 0.0])
   (compute-target-comp-mix/internal race raw-scores enemy-dist base-comp bio-tank-confirmed?
                                     ready-bldgs posture enemy-static-fort-cnt avail-min avail-gas frame
-                                    enemy-factory-cnt enemy-spire-cnt live-viking-sup early-tvp-3gate-zealot?))
+                                    enemy-factory-cnt enemy-spire-cnt live-viking-sup early-tvp-3gate-zealot?
+                                    live-phoenix-sup enemy-rax-cnt owm anchors cum-viking-cnt cum-thor-cnt))
 
 (define (compute-target-comp-mix/internal race raw-scores enemy-dist base-comp bio-tank-confirmed?
                                           ready-bldgs [posture #f] [enemy-static-fort-cnt 0]
                                           [avail-min 0] [avail-gas 0] [frame 0]
                                           [enemy-factory-cnt 0] [enemy-spire-cnt 0]
-                                          [live-viking-sup 0.0] [early-tvp-3gate-zealot? #f])
+                                          [live-viking-sup 0.0] [early-tvp-3gate-zealot? #f]
+                                          [live-phoenix-sup 0.0] [enemy-rax-cnt 0]
+                                          [owm #f] [anchors #f]
+                                          [cum-viking-cnt 0.0] [cum-thor-cnt 0.0])
   (define explicit-empty-prior?
     (and (hash? base-comp) (= (hash-count base-comp) 0)))
   (define prior
@@ -4105,7 +4306,19 @@
        (and (eq? race 'Zerg)
             (enemy-low-share-air-harass-only? enemy-dist)))
      (define zvt-mass-viking-pivot-cm?
-       (zvt-mass-viking-ground-pivot? race enemy-dist ready-bldgs))
+       (zvt-mass-viking-ground-pivot? race enemy-dist ready-bldgs
+                                      #:owm owm #:anchors anchors
+                                      #:cum-viking-cnt cum-viking-cnt
+                                      #:cum-thor-cnt cum-thor-cnt))
+     (define zvt-multi-rax-bio-cm?
+       (zvt-multi-rax-bio-pressure? race #f enemy-rax-cnt
+                                    (ht-fl enemy-dist 'marine 0.0)
+                                    (ht-fl enemy-dist 'marauder 0.0)
+                                    v-e v-air))
+     (define zvp-heavy-immortal-cm?
+       (zvp-heavy-immortal-comp? race #f enemy-dist))
+     (define-values (pvz-phx-gnd-dom-cm? pvz-phx-sup-cap-cm pvz-phx-max-sh-cm)
+       (pvz-phoenix-cap-metrics race #f enemy-dist enemy-spire-cnt live-phoenix-sup))
      (define zvt-heavy-marauder-cm?
        (zvt-heavy-marauder-comp? race #f enemy-dist))
      (define pvz-anti-roach-hydra-cm?
@@ -4246,6 +4459,8 @@
                                   (and (>= enemy-factory-cnt 2) (>= e-tank-cnt-cm 4.0)))))))))
      (define protoss-anti-muta-pin-cm?
        (and (eq? race 'Protoss)
+            (not pvz-phx-gnd-dom-cm?) ; physics: W68-P1-4 never pin Phoenix into >= 65% Lurker/Hydra/Roach ground (#5190759)
+            (< live-phoenix-sup pvz-phx-sup-cap-cm) ; physics: W68-P1-4 release Phoenix pin once live Phoenixes reach 2.0x Muta supply
             (or (>= (ht-fl enemy-dist 'mutalisk 0.0) 3.0) ; physics: W61-P0-2E >= 3 Mutalisks pins Phoenix + Stalker AA (#5189894)
                 (>= enemy-spire-cnt 1)))) ; physics: >= 1 scouted Spire/GreaterSpire pins Phoenix + Stalker before Mutas hatch
      (define zvt-heavy-tank-bl-cm?
@@ -4633,8 +4848,23 @@
                        l24)]
               [l26 (if (and pvt-bio-dis-p (not (assq 'disruptor l25)))
                        (append l25 (list pvt-bio-dis-p))
-                       l25)])
-         l26))
+                       l25)]
+              [zbio-lurk-p (and zvt-multi-rax-bio-cm? (assq 'lurker combat-pos-pairs))]
+              [zbio-hyd-p  (and zvt-multi-rax-bio-cm? (assq 'hydralisk combat-pos-pairs))]
+              [l27 (if (and zbio-lurk-p (not (assq 'lurker l26))) (append l26 (list zbio-lurk-p)) l26)]
+              [l28 (if (and zbio-hyd-p (not (assq 'hydralisk l27))) (append l27 (list zbio-hyd-p)) l27)]
+              [zimm-bl-ok? (and zvp-heavy-immortal-cm?
+                                (or (not (hash? ready-bldgs))
+                                    (> (count-equivalent-structures ready-bldgs 'spire) 0)
+                                    (> (count-equivalent-structures ready-bldgs 'greater-spire) 0)
+                                    (< (ht-fl enemy-dist 'stalker 0.0) 20.0)))] ; physics: < 20 Blink Stalkers avoids rushing Spire ahead of Lurker upgrades
+              [zimm-lurk-p (and zvp-heavy-immortal-cm? (assq 'lurker combat-pos-pairs))]
+              [zimm-bl-p   (and zimm-bl-ok? (assq 'brood-lord combat-pos-pairs))]
+              [zimm-vip-p  (and zvp-heavy-immortal-cm? (assq 'viper combat-pos-pairs))]
+              [l29 (if (and zimm-lurk-p (not (assq 'lurker l28))) (append l28 (list zimm-lurk-p)) l28)]
+              [l30 (if (and zimm-bl-p (not (assq 'brood-lord l29))) (append l29 (list zimm-bl-p)) l29)]
+              [l31 (if (and zimm-vip-p (not (assq 'viper l30))) (append l30 (list zimm-vip-p)) l30)])
+         l31))
      (define max-sc (cdar top-k))
      (define ghost-hv-sup-cm (enemy-ghost-high-value-threat-sup enemy-dist))
      (define v-protoss-emp-cm
@@ -4716,6 +4946,19 @@
               (max raw-norm 0.76)] ; physics: W67-P0-2 anchor 13.5t Disruptor anti-Tank splash alongside Colossus + HT
              [(and marauder-pair (eq? u 'marauder))
               (max raw-norm 0.84)] ; physics: anchor Marauder Armored-breaker share vs Siege Tank / Stalker / Immortal lines
+             [(and zvt-mass-viking-pivot-cm? (eq? u 'ultralisk))
+              (max raw-norm 0.92)] ; physics: W68-P1-4 anchor Hive Ultralisk pivot vs cumulative/active Viking+Thor+Bio (#5190953)
+             [(and zvt-multi-rax-bio-cm? (memq u '(lurker hydralisk)))
+              (let ([ucav-rdy? (and (hash? ready-bldgs) (> (count-equivalent-structures ready-bldgs 'ultralisk-cavern) 0))])
+                (max raw-norm (if (eq? u 'lurker) (if ucav-rdy? 0.72 0.84) (if ucav-rdy? 0.68 0.80))))] ; physics: W68-P1-4 anchor Hydra+Lurker splash vs >= 6-Rax Bio (#5192121)
+             [(and zvp-heavy-immortal-cm?
+                   (or (memq u '(lurker viper))
+                       (and (eq? u 'brood-lord)
+                            (or (not (hash? ready-bldgs))
+                                (> (count-equivalent-structures ready-bldgs 'spire) 0)
+                                (> (count-equivalent-structures ready-bldgs 'greater-spire) 0)
+                                (< (ht-fl enemy-dist 'stalker 0.0) 20.0)))))
+              (max raw-norm (case u [(lurker) 0.90] [(brood-lord) 0.90] [else 0.78]))] ; physics: W68-P1-4 anchor Lurker+BL+Viper vs >= 6 Immortals (#5192212)
              [(and zerg-gnd-siege-bl-anchor? (eq? u 'brood-lord))
               (max raw-norm (cond [zvt-heavy-tank-bl-cm? 0.94] ; governor-param: W55-P0-1C anchor ~24-32 supply Brood Lord core vs >= 6 Tanks
                                   [(< air-share 0.35) 0.88]
@@ -4861,6 +5104,12 @@
            (cond
              [(and zvt-mass-viking-pivot-cm? (memq u-canon '(corruptor brood-lord)))
               0.0] ; physics: W66-P1-4 zero Corruptor/BroodLord opening prior vs >= 14 Vikings (#5187393)
+             [(and (eq? race 'Protoss)
+                   (eq? u-canon 'phoenix)
+                   (or pvz-phx-gnd-dom-cm? (<= pvz-phx-max-sh-cm 0.0)))
+              0.0] ; physics: W68-P1-4 zero Phoenix prior vs >= 65% Lurker/Hydra/Roach ground or past 2.0x Muta cap (#5190759)
+             [(and zvp-heavy-immortal-cm? (memq u-canon '(roach ultralisk)))
+              0.10] ; physics: W68-P1-4 decay Armored Roach & Ultralisk prior vs >= 6 Immortals (#5192212)
              [(and zvt-heavy-marauder-cm? (eq? u-canon 'roach))
               0.25] ; physics: W66-P1-4 decay Armored Roach opening prior vs >= 10 Marauders (#5188710)
              [(and pvz-anti-roach-hydra-cm? (eq? u-canon 'stalker))
@@ -4967,7 +5216,7 @@
                      norm-ht4a)]
                 [tmp-w-cm (ht-fl norm-ht4b 'tempest 0.0)]
                 ;; W67-P0-2 (#5187404): Cap simultaneous Tempest target share <= 12% when >= 24 Marines dominate without >= 3 BCs
-                [norm-ht4
+                [norm-ht4c
                  (if (and pvt-marine-tempest-cap-cm?
                           (> tmp-w-cm 0.12) ; physics: <= 12% Tempest target share cap when >= 24 Marines punish mass Tempests
                           (> (hash-count norm-ht4b) 1))
@@ -4976,6 +5225,40 @@
                        (for/hasheq ([(k v) (in-hash norm-ht4b)])
                          (values k (if (eq? k 'tempest) 0.12 (* v scale))))) ; physics: hard <= 12% Tempest share ceiling
                      norm-ht4b)]
+                ;; W68-P1-4 (#5190759): Cap PvZ Phoenix share <= 2.0x Muta supply (0.0 when >= 65% Lurker/Hydra/Roach dominates)
+                [phx-w-cm (ht-fl norm-ht4c 'phoenix 0.0)]
+                [norm-ht4d
+                 (if (and (eq? race 'Protoss)
+                          (< pvz-phx-max-sh-cm 1.0)
+                          (> phx-w-cm pvz-phx-max-sh-cm)
+                          (> (hash-count norm-ht4c) 1))
+                     (let* ([other-sum (max 1e-6 (- 1.0 phx-w-cm))]
+                            [scale (/ (- 1.0 pvz-phx-max-sh-cm) other-sum)])
+                       (if (<= pvz-phx-max-sh-cm 0.0)
+                           (for/hasheq ([(k v) (in-hash norm-ht4c)] #:unless (eq? k 'phoenix))
+                             (values k (* v scale)))
+                           (for/hasheq ([(k v) (in-hash norm-ht4c)])
+                             (values k (if (eq? k 'phoenix) pvz-phx-max-sh-cm (* v scale))))))
+                     norm-ht4c)]
+                ;; W68-P1-4 (#5192212): Down-weight Armored Roach & Ultralisk (<= 0.06 each) vs >= 6 Immortals
+                [norm-ht4
+                 (if (and zvp-heavy-immortal-cm?
+                          (> (for/sum ([(k _v) (in-hash norm-ht4d)] #:unless (memq k '(roach ultralisk))) 1) 0))
+                     (let* ([r-w (ht-fl norm-ht4d 'roach 0.0)]
+                            [u-w (ht-fl norm-ht4d 'ultralisk 0.0)]
+                            [r-cap (min r-w 0.06)] ; physics: cap Armored Roach share <= 6% vs >= 6 Immortals
+                            [u-cap (min u-w 0.06)] ; physics: cap Armored Ultralisk share <= 6% vs >= 6 Immortals
+                            [excess (+ (- r-w r-cap) (- u-w u-cap))])
+                       (if (> excess 1e-6)
+                           (let* ([other-sum (max 1e-6 (- 1.0 (+ r-w u-w)))]
+                                  [scale (/ (- 1.0 (+ r-cap u-cap)) other-sum)])
+                             (for/hasheq ([(k v) (in-hash norm-ht4d)])
+                               (cond
+                                 [(eq? k 'roach) (values k r-cap)]
+                                 [(eq? k 'ultralisk) (values k u-cap)]
+                                 [else (values k (* v scale))])))
+                           norm-ht4d))
+                     norm-ht4d)]
                 [terran-pin-floors
                  (append
                   (if terran-anti-turtle-pin-cm?
@@ -6541,6 +6824,17 @@
     (if (eq? race 'Terran)
         (* 2.0 (exact->inexact (count-equivalent-units units 'viking-fighter))) ; sc2-constant: 2.0 supply per Viking
         0.0))
+  (define live-phoenix-sup-pre
+    (if (eq? race 'Protoss)
+        (* 2.0 (exact->inexact (count-equivalent-units units 'phoenix))) ; sc2-constant: 2.0 supply per Phoenix
+        0.0))
+  (define e-rax-cnt-pre
+    (let ([eb-pre (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
+          [fp-pre (if (and (frame-perception? fp) (hash? (frame-perception-enemy-counts fp)))
+                      (frame-perception-enemy-counts fp)
+                      (hasheq))])
+      (+ (max (ht-int eb-pre 'barracks 0) (ht-int fp-pre 'barracks 0))
+         (max (ht-int eb-pre 'barracks-flying 0) (ht-int fp-pre 'barracks-flying 0)))))
   (define base-mix
     (if memo-hit-vec
         (vector-ref memo-hit-vec 2)
@@ -6552,7 +6846,12 @@
                                           e-factory-cnt-pre
                                           e-spire-cnt-pre
                                           live-viking-sup-pre
-                                          early-tvp-3gate-chargelot-main?)))
+                                          early-tvp-3gate-chargelot-main?
+                                          live-phoenix-sup-pre
+                                          e-rax-cnt-pre
+                                          owm
+                                          (macro-step-input-anchors-xy input)
+                                          0.0 0.0)))
 
   ;; Orthogonal T3 counter boost when opponent heavily over-stacks one counter axis
   ;; Law C: forbid `'orthogonal-ground-t3` (`ultralisk`/`immortal`/`thor`) when `enemy_air_share >= 0.20`!
@@ -6622,7 +6921,13 @@
   (define e-tank-cnt-pre
     (+ (ht-fl enemy-dist 'siege-tank 0.0) (ht-fl enemy-dist 'siege-tank-sieged 0.0)))
   (define zvt-mass-viking-pivot-main?
-    (zvt-mass-viking-ground-pivot? race enemy-dist tot))
+    (zvt-mass-viking-ground-pivot? race enemy-dist tot
+                                   #:owm owm #:anchors (macro-step-input-anchors-xy input)))
+  (define zvt-multi-rax-bio-main?
+    (zvt-multi-rax-bio-pressure? race enemy-race e-rax-cnt-pre
+                                 (ht-fl enemy-dist 'marine 0.0)
+                                 (ht-fl enemy-dist 'marauder 0.0)
+                                 enemy-tot-val enemy-air-val))
   (define zvt-heavy-marauder-main?
     (zvt-heavy-marauder-comp? race enemy-race enemy-dist))
   (define pvz-anti-roach-hydra-main?
@@ -8148,9 +8453,16 @@
              (ht-fl (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)) 'mutalisk 0.0)
              (ht-fl fp-enemy-cnts 'mutalisk 0.0))
         0.0))
+  (define live-phoenix-sup-main
+    (* 2.0 (exact->inexact (count-equivalent-units units 'phoenix)))) ; sc2-constant: 2.0 supply per Phoenix
+  (define-values (pvz-phx-gnd-dom-main? pvz-phx-sup-cap-main _pvz-phx-max-sh-main)
+    (pvz-phoenix-cap-metrics race enemy-race enemy-dist
+                             (+ (enemy-bldg-cnt 'spire) (enemy-bldg-cnt 'greater-spire))
+                             live-phoenix-sup-main))
   (define pvz-anti-muta-emerg-main?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Zerg)
+         (not pvz-phx-gnd-dom-main?) ; physics: W68-P1-4 suppress anti-Muta Phoenix emergency when >= 65% Lurker/Hydra/Roach dominates (#5190759)
          (or (>= pvz-muta-cnt-main 3.0) ; physics: >= 3 Mutalisks shreds Probes & non-AA ground
              (>= (+ (enemy-bldg-cnt 'spire) (enemy-bldg-cnt 'greater-spire)) 1)))) ; physics: >= 1 Spire predicts imminent Mutalisk flock
   (define pvz-muta-aa-sup-main
@@ -8208,7 +8520,8 @@
             (> (count-equivalent-structures rdy 'cybernetics-core) 0))
        (try-promote-tech! 'stargate 'T1-core 'pvz-anti-muta-stargate2)])
     (when (and (> (count-equivalent-structures rdy 'stargate) 0)
-               (> (ledger-open-slot-count ledger 'stargate) 0))
+               (> (ledger-open-slot-count ledger 'stargate) 0)
+               (< live-phoenix-sup-main pvz-phx-sup-cap-main)) ; physics: W68-P1-4 never train Phoenix past 2.0x Mutalisk/air-harass supply (#5190759)
       (define phx-nd (lookup-sc2-tech-node 'phoenix))
       (when phx-nd
         (define phx-req
@@ -8272,6 +8585,25 @@
       (when (and (= (count-equivalent-structures eff-tot-chg 'factory) 0)
                  (> (count-equivalent-structures rdy 'barracks) 0))
         (try-promote-tech! 'factory 'T1-core 'tvp-3gate-chargelot-factory))))
+
+  ;; W68-P1-4 (#5192121, #5190953): Guarantee ZvT `lair -> hydralisk-den -> lurker-den` splash transition
+  ;; against multi-Rax (>= 6 Rax) / Bio-heavy Terran, and `infestation-pit -> hive -> ultralisk-cavern`
+  ;; under cumulative/active Terran Viking+Thor+Bio pressure!
+  (when (and (eq? race 'Zerg)
+             (eq? enemy-race 'Terran)
+             handoff-active?
+             (not (memq posture '(defend-worker-rush cheese-commit))))
+    (define eff-tot-zvt (live-total-bldg-counts))
+    (define zvt-lurker-next
+      (zvt-lurker-splash-tech-next-node race enemy-race rdy eff-tot-zvt units r-upgs p-upgs
+                                        zvt-multi-rax-bio-main? r-bases workers))
+    (when zvt-lurker-next
+      (try-promote-tech! zvt-lurker-next 'T1-core 'zvt-anti-bio-lurker-tech))
+    (define zvt-ultra-next
+      (zvt-hive-ultra-tech-next-node race enemy-race rdy eff-tot-zvt units r-upgs p-upgs
+                                     zvt-mass-viking-pivot-main? r-bases workers))
+    (when zvt-ultra-next
+      (try-promote-tech! zvt-ultra-next 'T1-core 'zvt-hive-ultra-pivot-tech)))
 
   ;; Unconditional `'T1-core` Warp Gate research as soon as CyberneticsCore is ready (even pre-handoff, `#5183558`),
   ;; and `'T1-core` WeaponRefit (Yamato Cannon) strictly when >= 1 Battlecruiser is live/building (`W58-P0-3C(iv)` `#5185242`).
@@ -9755,7 +10087,11 @@
                     (cond
                       [(and forge-ready-ob?
                             (< p-hc2 p-maxc2)
-                            (<= (+ p-cur-sd2 150.0) p-max-sd2)) ; sc2-constant: 150M Photon Cannon within continuous active-base & 14% share cap
+                            (or (<= (+ p-cur-sd2 150.0) p-max-sd2) ; sc2-constant: 150M Photon Cannon within continuous active-base & 14% share cap
+                                (and far-outer-gt44?
+                                     (<= r-bases 4) ; pro-data: protect >44t 3rd/4th outer Nexus with 1st Cannon under air/cloak threat (preserves 5-8 base husk cap)
+                                     outer-aa-or-cloak-warranted?
+                                     (<= (+ p-cur-sd2 150.0) (+ p-max-sd2 150.0))))) ; physics: <= 150M single-Cannon allowance for unprotected >44t outer Nexus
                        (unless (or (and agrid-ob (local-ally-struct? bx by '(photon-cannon) 15.0)) ; physics: 15.0t outer Nexus defense radius
                                    (and (not agrid-ob) (>= (count-equivalent-structures eff-tot-ob 'photon-cannon) non-spatial-cap)))
                          (try-commit-outer-struct! 'photon-cannon 'worker hxy))]
@@ -13586,7 +13922,10 @@
                             (and (not terran-aa-parity-met?)
                                  (not terran-cap-air-vik-parity-met-main?) ; physics: W62-P0-2B stop flooding Vikings past 1.35x cap-air + 0.50x Phoenix parity
                                  (< have-sup (- viking-target-sup-cap-main 0.5)))) ; physics: continuous supply-ratio parity cap
-                        (not (and (eq? u 'mutalisk) anti-muta-sat-main?))
+                        (not (and (eq? u 'mutalisk)
+                               (or anti-muta-sat-main?
+                                   capital-or-heavy-air-active? ; physics: Mutalisk (3t range, 0 armor) never locks AA escrow vs capital air
+                                   (>= (macro-step-input-supply-used input) 196)))) ; sc2-constant: >= 196/200 supply never locks sav=mutalisk escrow
                         (or (not (hash-ref PURE-SUPPORT-OR-CASTER-SYMS u #f)) (= have-cnt 0)) ; physics: 0-DPS support fallback seeds at most 1 when absent from comp-mix
                         (or capital-or-heavy-air-active? (< have-sup 16.0)) ; physics: 16 supply mobile AA hunting squad vs lifted bldgs
                         (let ([def-s (cond
@@ -14614,6 +14953,10 @@
                (not (and (eq? u 'ultralisk)
                          (zerg-gas-rich-min-starved?)
                          (zerg-gas-dense-morph-ready-sym))) ; physics: yield 300M Ultralisk headroom to gas-dense morphs
+               (not (and (eq? u 'mutalisk)
+                         (or anti-muta-sat-main?
+                             capital-or-heavy-air-active?
+                             (>= (macro-step-input-supply-used input) 196)))) ; physics: never escrow 100M/100G Mutalisk near 200 cap or vs anti-muta/capital air
                (> rem-def-sup 0.5)
                (> u-gas 0)
                (> open-cnt 0)
@@ -14903,7 +15246,10 @@
                      (high-gas-escrow-legal? u slot node) ; physics: W53-P0-3 universal high-gas tech escrow legality (ready tech+slot & >=65% gas)
                      (> def-sup 0.5) ; physics: never reserve AA unit with <= 0.5 supply deficit
                      (> max-by-slot 0)
-                     (not (and (eq? u 'mutalisk) anti-muta-sat-main?))
+                     (not (and (eq? u 'mutalisk)
+                               (or anti-muta-sat-main?
+                                   capital-or-heavy-air-active? ; physics: Mutalisk (3t range, 0 armor) never locks AA escrow vs capital air
+                                   (>= (macro-step-input-supply-used input) 196)))) ; sc2-constant: >= 196/200 supply never locks sav=mutalisk escrow
                      (>= rem-sup-for-u u-sup)
                      (>= (resource-ledger-avail-supply ledger) u-sup)
                      (or (> u-min 0) (> u-gas 0))
@@ -14946,7 +15292,10 @@
                      (not (gas-starved-mineral-flush?)) ; physics: < 50G & < 1.2 G/s suppresses stale gas mineral locks
                      (not (eq? u 'ghost)) ; physics: W51-P1-5 Ghost NEVER locks a gas-wait escrow (requires >= 125G already in bank!)
                      (> max-by-slot 0)
-                     (not (and (eq? u 'mutalisk) anti-muta-sat-main?))
+                     (not (and (eq? u 'mutalisk)
+                               (or anti-muta-sat-main?
+                                   capital-or-heavy-air-active? ; physics: Mutalisk (3t range, 0 armor) never locks AA escrow vs capital air
+                                   (>= (macro-step-input-supply-used input) 196)))) ; sc2-constant: >= 196/200 supply never locks sav=mutalisk escrow
                      (>= rem-sup-for-u u-sup)
                      (>= (resource-ledger-avail-supply ledger) u-sup)
                      (>= (resource-ledger-avail-min ledger)

@@ -7410,23 +7410,22 @@
   (define sorted-ckeys
     (if (<= (length ckeys-raw) 1)
         ckeys-raw
-        (sort ckeys-raw
-              (lambda (k1 k2)
-                (define (min-real-d ck)
-                  (define cr (hash-ref ctable ck #f))
-                  (if (vector? cr)
-                      (let ([cs (vector-ref cr 1)]
-                            [tx (vector-ref cr 5)]
-                            [ty (vector-ref cr 6)])
-                        (for/fold ([md 9999.0]) ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
-                          (if (and (not (eq? (hash-ref b 'in-transit? #f) #t))
-                                   (eq? (fast-canonical-structure-sym (unit-type-sym b)) cs))
-                              (min md (fast-dist2d tx ty
-                                                   (exact->inexact (hash-ref b 'x -999.0))
-                                                   (exact->inexact (hash-ref b 'y -999.0))))
-                              md)))
-                      9999.0))
-                (< (min-real-d k1) (min-real-d k2))))))
+        (sort ckeys-raw <
+              #:key (lambda (ck)
+                      (define cr (hash-ref ctable ck #f))
+                      (if (vector? cr)
+                          (let ([cs (vector-ref cr 1)]
+                                [tx (vector-ref cr 5)]
+                                [ty (vector-ref cr 6)])
+                            (for/fold ([md 9999.0]) ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
+                              (if (and (not (eq? (hash-ref b 'in-transit? #f) #t))
+                                       (eq? (fast-canonical-structure-sym (unit-type-sym b)) cs))
+                                  (min md (fast-dist2d tx ty
+                                                       (exact->inexact (hash-ref b 'x -999.0))
+                                                       (exact->inexact (hash-ref b 'y -999.0))))
+                                  md)))
+                          9999.0))
+              #:cache-keys? #t)))
   (for ([ck (in-list sorted-ckeys)])
     (define crec (hash-ref ctable ck #f))
     (when (vector? crec)
@@ -8348,18 +8347,15 @@
           0 ; governor-param: rank 0 for immediately admissible CG 4 / on-screen Larva
           1)) ; governor-param: rank 1 for unbound off-screen Larva
     (define sorted-larva-recs
-      (sort (reverse larva-recs)
-            (lambda (a b)
-              (define ra (larva-cg4-admissible-rank a))
-              (define rb (larva-cg4-admissible-rank b))
-              (if (not (= ra rb))
-                  (< ra rb)
-                  (< (fast-dist2d base-x base-y
-                                  (exact->inexact (hash-ref a 'x base-x))
-                                  (exact->inexact (hash-ref a 'y base-y)))
-                     (fast-dist2d base-x base-y
-                                  (exact->inexact (hash-ref b 'x base-x))
-                                  (exact->inexact (hash-ref b 'y base-y))))))))
+      (if (<= (length larva-recs) 1)
+          larva-recs
+          (sort (reverse larva-recs) <
+                #:key (lambda (a)
+                        (+ (* 10000.0 (exact->inexact (larva-cg4-admissible-rank a))) ; governor-param: rank 0 CG4/onscreen strictly precedes rank 1 offscreen
+                           (fast-dist2d base-x base-y
+                                        (exact->inexact (hash-ref a 'x base-x))
+                                        (exact->inexact (hash-ref a 'y base-y)))))
+                #:cache-keys? #t)))
     (define larva-tags
       (map (lambda (lu) (hash-ref lu 'id 0)) sorted-larva-recs))
 
@@ -9172,7 +9168,7 @@
              (not (eq? raw-placement-dir 'proxy))
              (>= step-sup-used-bldg step-sup-cap-bldg))) ; governor-param: hard supply-blocked unblock Pylon/Depot stays at safe Main/Natural
       (define emergency-unblock-main-rear?
-        (and (eq? canon-b0 'supply-depot)
+        (and (memq canon-b0 '(supply-depot pylon))
              emergency-unblock-pylon?
              (memq raw-placement-dir '(auto main))
              (or (pair? recent-bldg-death-sites)
@@ -12813,7 +12809,7 @@
                                 macro-cam-bids))
                (set! macro-cam-bids
                      (cons (fp2:camera-bid 'enemy-scan scan-tx scan-ty
-                                           (cond [is-nuke-alert-scan? 1.45] [scan-pre-push? 1.12] [else 0.90]) ; governor-param: 1.45 Nuke alert vs 1.12 pre-push vs 0.90 periodic
+                                           (cond [is-nuke-alert-scan? 1.45] [scan-pre-push? 1.18] [else 0.90]) ; governor-param: 1.45 Nuke alert vs 1.18 pre-push scan ahead of base-macro burst vs 0.90 periodic
                                            is-nuke-alert-scan?
                                            8) ; governor-param: 8f enemy scan glance
                            macro-cam-bids)))
@@ -13514,7 +13510,7 @@
            (define emitted-on 0) ; physics: 0 initial onscreen spread count
            (define max-rem-on (max 0 (- 4 step-creep-spreads-emitted))) ; governor-param: <=4 total creep spreads per step
            (when (and (pair? raw-onscreen-tumors) (> max-rem-on 0))
-             (define sorted-on (sort raw-onscreen-tumors > #:key tumor-frontier-key))
+             (define sorted-on (sort raw-onscreen-tumors > #:key tumor-frontier-key #:cache-keys? #t))
              (for ([b (in-list (take sorted-on (min max-rem-on (length sorted-on))))]) ; governor-param: <=4 on-screen frontier tumors
                (define tid (hash-ref b 'id 0)) ; physics: 0 null tag
                (define tx0 (exact->inexact (hash-ref b 'x nat-x)))
@@ -13566,7 +13562,7 @@
                       (>= (- frame eff-last-chk-f) (if overdue-creep-180? 4 24)) ; governor-param: 4f overdue continuous bid vs 24f routine retry
                       (not urgent-crisis?))
              (hash-set! (rt-l2-scratch rt) 'v2-last-creep-check-frame frame)
-             (define sorted-off (sort raw-offscreen-tumors > #:key tumor-frontier-key))
+             (define sorted-off (sort raw-offscreen-tumors > #:key tumor-frontier-key #:cache-keys? #t))
              (define top6-off (take sorted-off (min 6 (length sorted-off)))) ; governor-param: <=6 top frontier off-screen candidates
              (define lead-xy #f)
              (define emitted-cnt 0) ; physics: 0 initial emitted intents

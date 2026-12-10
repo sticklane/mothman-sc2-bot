@@ -21,6 +21,7 @@
          "../sc2-game-constants.rkt"
          (only-in "../perception/frame-perception.rkt"
                   frame-perception?
+                  fp-ally-army-supply
                   frame-perception-ally-total-counts
                   frame-perception-ally-ths
                   frame-perception-ally-tech-bldgs
@@ -57,6 +58,8 @@
 
 (provide plan-terran-addons!
          detect-early-tvp-3gate-chargelot-rush?
+         maxout-midgame-prod-accel-active?
+         compute-maxout-prod-accel-steps
          run-infra-scaler!)
 
 (define INFRA-BANK-FLUSH-PIVOT-MIN   350.0) ; physics: > 350M bank flushes into extra facilities over 36s
@@ -90,6 +93,30 @@
 (define INFRA-TERRAN-RAX-IDLE-SLOTS   3)                                  ; physics: >= 3 idle open Barracks slots proves existing Bio capacity is unsaturated
 (define INFRA-HIGH-BANK-BURST-MIN     2000.0)                             ; physics: >= 2000M mineral bank triggers burst Barracks/Starport production scaling
 (define INFRA-HIGH-BANK-BURST-MAXSUP  (- SC2-MAX-SUPPLY 8))               ; sc2-constant: < 192/200 supply permits high-bank burst production scaling
+(define INFRA-MAXOUT-ACCEL-START-SEC  360.0)                              ; pro-data: 6:00 (360s) midgame max-out production acceleration onset
+(define INFRA-MAXOUT-ACCEL-END-SEC    570.0)                              ; pro-data: 9:30 (570s) midgame max-out production acceleration ceiling
+(define INFRA-MAXOUT-ACCEL-MIN-BANK   450.0)                              ; physics: > 450M mineral bank accelerates Barracks/Factory/Gateway/Macro-Hatchery
+(define INFRA-MAXOUT-ACCEL-MAX-SUP    185)                                ; sc2-constant: < 185/200 supply allows 6:00..9:30 max-out production acceleration
+(define INFRA-MAXOUT-ACCEL-MIN-W      42)                                 ; pro-data: balanced 3-base worker saturation floor for max-out production scaling
+
+;; Pure 6:00..9:30 Max-Out Production Acceleration gate:
+;; Active whenever mineral bank > 450M and supply < 185 with balanced worker saturation,
+;; tightening 9:30..10:00 army value scaling across Barracks, Factory, Gateway, and Macro-Hatchery.
+(define (maxout-midgame-prod-accel-active? sec avail-m supply-used workers r-bases posture)
+  (and (>= sec INFRA-MAXOUT-ACCEL-START-SEC)
+       (<= sec INFRA-MAXOUT-ACCEL-END-SEC)
+       (> avail-m INFRA-MAXOUT-ACCEL-MIN-BANK)
+       (< supply-used INFRA-MAXOUT-ACCEL-MAX-SUP)
+       (or (>= r-bases 3) ; pro-data: 3+ base economy scales 6:00..9:30 max-out production freely
+           (and (>= r-bases 2)
+                (> avail-m 950.0))) ; physics: 2-base economy reserves 400M 3rd TownHall before >450M max-out facility acceleration
+       (>= workers (min INFRA-MAXOUT-ACCEL-MIN-W (* 14 (min r-bases 3)))) ; pro-data: balanced >= 28w (2b) / >= 42w (3b+) worker saturation
+       (not (memq posture '(defend-worker-rush cheese-commit)))))
+
+(define (compute-maxout-prod-accel-steps sec avail-m supply-used workers r-bases posture)
+  (if (maxout-midgame-prod-accel-active? sec avail-m supply-used workers r-bases posture)
+      (+ 1 (inexact->exact (floor (/ (max 0.0 (- avail-m INFRA-MAXOUT-ACCEL-MIN-BANK)) 250.0)))) ; physics: +1 facility step per 250M above 450M
+      0))
 
 (define (ht-int ht k [d 0])
   (if (hash? ht)
@@ -1497,6 +1524,21 @@
                    (< ally-val (* 0.75 enemy-p50-val))))) ; governor-param: < 0.75x enemy army value parity
      (define urgent-spire? (zerg-enemy-needs-urgent-spire? input fp owm sum))
      (define urgent-hydra? enemy-air-threat?)
+     (define en-cal-zp (owm-calibrated-unit-counts owm))
+     (define en-kn-u-zp (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+     (define en-kn-b-zp (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+     (define (en-u-zp s)
+       (max (ht-fl en-cal-zp s 0.0)
+            (exact->inexact (ht-int en-kn-u-zp s 0))
+            (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp s)) 0.0)))
+     (define en-rax-zp
+       (+ (max (ht-int en-kn-b-zp 'barracks 0) (if (frame-perception? fp) (fp-enemy-count fp 'barracks) 0))
+          (max (ht-int en-kn-b-zp 'barracks-flying 0) (if (frame-perception? fp) (fp-enemy-count fp 'barracks-flying) 0))))
+     (define zvt-bio-lurker-exempt?
+       (zvt-multi-rax-bio-pressure?
+        race (macro-step-input-enemy-race input)
+        en-rax-zp (en-u-zp 'marine) (en-u-zp 'marauder)
+        enemy-p50-val (* enemy-p50-val (owm-signals-enemy-air-share owm))))
      (define zvz-accel-rw-exempt?
        (and (eq? (macro-step-input-enemy-race input) 'Zerg)
             (or (>= (max (macro-step-input-gas input) (resource-ledger-avail-gas ledger)) ZVZ-ACCEL-TECH-GAS-MIN)
@@ -1506,7 +1548,11 @@
        (or (upgrade-bay-or-prereq-exempt? sym)
            (and (eq? sym 'roach-warren) zvz-accel-rw-exempt?)
            (and (eq? sym 'spire) urgent-spire?)
-           (and (eq? sym 'hydralisk-den) urgent-hydra?)))
+           (and (eq? sym 'hydralisk-den) (or urgent-hydra? zvt-bio-lurker-exempt?))
+           (and (memq sym '(lurker-den lurker-den-mp))
+                zvt-bio-lurker-exempt?
+                (or (>= en-rax-zp ZVT-MULTI-RAX-BIO-MIN-RAX) ; pro-data: >= 6 Rax multi-Rax Bio immediately exempts LurkerDen
+                    (>= fielded-hydras 4))))) ; pro-data: >= 4 fielded Hydralisks exempts Bio-heavy LurkerDen
      (define have-rw? (> (count-equivalent-structures tot 'roach-warren) 0))
      (define have-bn? (> (count-equivalent-structures tot 'baneling-nest) 0))
      (define have-hd? (> (count-equivalent-structures tot 'hydralisk-den) 0))
@@ -3198,8 +3244,9 @@
              0))
        (define terran-burst-rax-floor
          (if (and terran-high-bank-burst?
+                  (not enemy-cap-air-dominant-inf?) ; physics: >= 0.60 enemy capital-air share keeps Barracks <= 5 even under high-bank flush
                   (not terran-rax-stop-adding?))
-             (min (if enemy-cap-air-dominant-inf? 8 INFRA-TERRAN-RAX-BW-CAP) ; pro-data: up to 8 (cap-air) / 12 (standard) Barracks on >= 2000M bank
+             (min INFRA-TERRAN-RAX-BW-CAP
                   (+ 5 terran-burst-steps)) ; physics: 6 Rax @ 2000M, 8 @ 3000M, 10 @ 4000M, 12 @ 5000M+
              0))
        (define terran-burst-sp-floor
@@ -3313,24 +3360,63 @@
                                        (max pro-prim-cap bb)
                                        (min pro-prim-cap bb)))))))])
              0))
+       (define maxout-accel-active?
+         (maxout-midgame-prod-accel-active? sec avail-m (macro-step-input-supply-used input) workers r-bases posture))
+       (define maxout-accel-steps
+         (compute-maxout-prod-accel-steps sec avail-m (macro-step-input-supply-used input) workers r-bases posture))
+       (define pure-skytoss-maxout-inf?
+         (and (eq? race 'Protoss)
+              (or (>= sg-share 0.40) ; pro-data: >= 40% Stargate share is true Skytoss
+                  (>= (count-equivalent-structures tot 'stargate) 2) ; pro-data: >= 2 Stargates is active Skytoss fleet
+                  (>= enemy-cap-air-sup-inf 12.0)))) ; sc2-constant: >= 12 enemy capital-air supply prioritizes Stargates
+       (define maxout-prim-accel-floor
+         (if (and maxout-accel-active?
+                  (not maxout-prim-amort-zero?)
+                  (not terran-rax-stop-adding?))
+             (cond
+               [(and (eq? race 'Terran)
+                     terran-non-pure-mech?
+                     (not enemy-cap-air-dominant-inf?)
+                     (not terran-mech-air-heavy?))
+                (min terran-rax-income-cap
+                     (+ (max 4 (* 2 r-bases)) maxout-accel-steps))] ; physics: 6:00..9:30 >450M accelerates Barracks toward 9:30 max-out
+               [(and (eq? race 'Protoss)
+                     (not pure-skytoss-maxout-inf?))
+                (min INFRA-PRIM-PROD-BW-CAP
+                     (+ (max 4 (* 2 r-bases)) maxout-accel-steps))] ; physics: 6:00..9:30 >450M accelerates Gateways toward 9:30 max-out
+               [else 0])
+             0))
+       (define maxout-fac-accel-floor
+         (if (and (eq? race 'Terran)
+                  maxout-accel-active?
+                  (>= fac-share 0.14) ; governor-param: >= 14% Factory comp share unlocks 6:00..9:30 Factory scaling
+                  (or (>= avail-g 150.0) ; physics: >= 150G bank feeds accelerated Factory
+                      (>= (resource-ledger-g-rate-sec ledger) 3.0))) ; physics: >= 3.0 G/s sustains 2nd/3rd Factory
+             (let ([raw-mf (if (and (>= r-bases 3) (>= avail-g 200.0)) 3 2)]
+                   [cap-mf (if terran-bio-tank-fac-cap terran-bio-tank-fac-cap (min 4 r-bases))])
+               (min cap-mf raw-mf))
+             0))
        (define prim-backbone-floor
-         (cond
-           [protoss-midgame-gw-foundation?
-            (max 6 prim-backbone-floor0)] ; pro-data: enforce >= 6 Gateways production foundation before 2nd tech branch
-           [(or (> terran-active-base-rax-floor 0)
-                (> terran-rax-3-5-unblock-floor 0)
-                (> terran-burst-rax-floor 0))
-            (max terran-active-base-rax-floor
-                 terran-rax-3-5-unblock-floor
-                 terran-burst-rax-floor
-                 prim-backbone-floor0)]
-           [else prim-backbone-floor0]))
+         (max maxout-prim-accel-floor
+              (cond
+                [protoss-midgame-gw-foundation?
+                 (max 6 prim-backbone-floor0)] ; pro-data: enforce >= 6 Gateways production foundation before 2nd tech branch
+                [(or (> terran-active-base-rax-floor 0)
+                     (> terran-rax-3-5-unblock-floor 0)
+                     (> terran-burst-rax-floor 0))
+                 (max terran-active-base-rax-floor
+                      terran-rax-3-5-unblock-floor
+                      terran-burst-rax-floor
+                      prim-backbone-floor0)]
+                [else prim-backbone-floor0])))
        (define prim-backbone-deficit?
          (or (and (eq? prim-sym 'gateway) (> proxy-gw-discount 0) (< eff-prim-tot 2))
              (< eff-prim-tot prim-backbone-floor)))
        (define tech-fac-deficit?
          (or (and (> protoss-cap-sg-target 0)
                   (< (count-equivalent-structures tot 'stargate) protoss-cap-sg-target))
+             (and (> maxout-fac-accel-floor 0)
+                  (< (count-equivalent-structures tot 'factory) maxout-fac-accel-floor))
              (and (> terran-heavy-gnd-fac-target 0)
                   (< (count-equivalent-structures tot 'factory) terran-heavy-gnd-fac-target))
              (and (> terran-cap-air-fac-target 0)
@@ -3487,7 +3573,8 @@
                       allow-prim-float-redirect?
                       (not maxout-prim-have10?))
                  (min (max 0 (- f-prim-bw-cap have-tot))
-                      (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0)))) ; physics: +1 Rax/Gate per 350M > 600M within income/200-cap bandwidth
+                      (max (if maxout-accel-active? maxout-accel-steps 0)
+                           (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0))))) ; physics: +1 Rax/Gate per 350M > 600M (or 6:00..9:30 >450M max-out accel)
                  0))
            (define mineral-flow-cap
              (+ (inexact->exact
@@ -3507,7 +3594,7 @@
                       (>= g-single INFRA-LOW-GAS-DRAIN-FLOOR))
                  (max (if (and (eq? f 'starport) terran-cap-air-active? (>= rdy-refineries 2)) 2 0) ; physics: >= 2 Refineries sustains >= 2 Starports vs capital air
                       (if (eq? f 'starport) (max tvt-air-sp-target terran-cap-air-sp-target terran-burst-sp-floor) 0)
-                      (if (eq? f 'factory) (max terran-heavy-gnd-fac-target terran-cap-air-fac-target) 0)
+                      (if (eq? f 'factory) (max terran-heavy-gnd-fac-target terran-cap-air-fac-target maxout-fac-accel-floor) 0)
                       (if (eq? f 'stargate) protoss-cap-sg-target 0)
                       (if (>= comp-f-share 0.08) 1 0) ; physics: >= 8% share unlocks 1st facility if >= 1 geyser active
                       (inexact->exact
@@ -3612,6 +3699,7 @@
                      (let ([raw-fac-floor
                             (max terran-heavy-gnd-fac-target
                                  terran-cap-air-fac-target
+                                 maxout-fac-accel-floor
                                  (cond
                                    [(and terran-mech-air-heavy? (>= comp-f-share 0.28) (>= r-bases 4) (>= workers 48)) 3] ; pro-data: 3 Factories on 4+b
                                    [(and terran-mech-air-heavy? (>= comp-f-share 0.42) (>= r-bases 3) (>= workers 46)) 3] ; pro-data: 3 Factories heavy Thor/Mech
@@ -3686,6 +3774,7 @@
              (cond
                [surge-bank-flush? (max 3 (min 5 (add1 (quotient bank-amort-prim-facs 2))))] ; physics: bank-scaled concurrent builds
                [(and (memq f '(barracks gateway)) (< have-tot f-min) (>= avail-m 1200.0)) 3] ; physics: >= 1200M bank recovers starved Rax/Gate backbone 3-wide
+               [(and maxout-accel-active? (memq f '(barracks gateway))) (max 2 (min 3 maxout-accel-steps))] ; physics: 6:00..9:30 >450M builds 2..3 concurrent Rax/Gates
                [(>= avail-m INFRA-BANK-FLUSH-PIVOT-MIN) INFRA-MAX-PENDING-PER-FAMILY]
                [else 1]))
            (when (and (< have-tot n-star)
@@ -3714,6 +3803,8 @@
                   (if has-open-high-gas-slot? 25 0)] ; physics: 0..25G buffer unlocks 2nd Starport promptly vs capital air / TvT air war
                  [(and (eq? f 'factory) (> terran-heavy-gnd-fac-target 0) (< have-tot terran-heavy-gnd-fac-target))
                   (if has-open-high-gas-slot? 25 0)] ; physics: 0..25G buffer unlocks 2nd-3rd Factory promptly vs heavy armored/siege ground
+                 [(and (eq? f 'factory) (> maxout-fac-accel-floor 0) (< have-tot maxout-fac-accel-floor))
+                  50] ; physics: 50G buffer accelerates 2nd/3rd Factory during 6:00..9:30 >450M max-out window
                  [(and (>= r-bases 3) (< have-tot f-min) (not has-open-high-gas-slot?)) 0] ; physics: all tech slots busy -> spend surplus gas on next fac
                  [(and (>= r-bases 3) (< have-tot f-min)) 50] ; physics: 50G buffer unlocks 3rd-5th Starport / 2nd-4th Stargate
                  [(and (>= r-bases 3) (= have-tot 1) (>= tech-fac-floor 2)) 100] ; physics: 100G buffer unlocks 2nd Fac/Robo on 3b
@@ -3948,33 +4039,55 @@
          (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0)))) ; physics: +1 Macro Hatch per 350M above 600M
        (define max-pend-h
          (min 3 (max 2 (add1 (quotient zerg-bank-amort-h 2))))) ; physics: scale concurrent Macro Hatches with float
+       (define zerg-live-mobile-sup
+         (let ([live-s (if (frame-perception? fp)
+                           (min ally-sup (exact->inexact (fp-ally-army-supply fp)))
+                           ally-sup)])
+           (max 0.0 (- live-s (* 2.0 (exact->inexact queens)))))) ; sc2-constant: exclude unhatched Eggs & 2.0-sup Queens from Macro Hatch floor
+       (define zerg-maxout-accel?
+         (and (maxout-midgame-prod-accel-active?
+               sec (max avail-m (exact->inexact (macro-step-input-minerals input)))
+               (macro-step-input-supply-used input) workers r-bases posture)
+              (not (and (>= n-h 3)
+                        (< zerg-live-mobile-sup
+                           (max 34.0 (* 0.85 (worker-expand-plan-army-safety-floor we-plan)))))))) ; pro-data: >= 3 Hatcheries below 34 live mobile combat supply spends Larvae on army before Macro Hatchery
        (define droning-saturated?
          (or (>= workers (- (worker-expand-plan-worker-target we-plan) 3)) ; pro-data: <= 3w from target before Macro Hatch
+             (and zerg-maxout-accel? (>= workers INFRA-MAXOUT-ACCEL-MIN-W)) ; pro-data: 6:00..9:30 >450M with >= 42 Drones unlocks Macro Hatchery
              (>= (resource-ledger-avail-min ledger) 650))) ; physics: >= 650M bank overrides droning hold
        (define open-lv-now (ledger-open-slot-count ledger 'larva))
        (define standing-larva-mineral-demand (* 75 open-lv-now)) ; physics: ~75M per standing Larva morph budget
        (define larva-truly-bottlenecked?
          (or (<= open-lv-now 4) ; physics: <= 4 standing Larvae across all Hatcheries
+             (and zerg-maxout-accel? (<= open-lv-now 6)) ; physics: <= 6 standing Larvae during 6:00..9:30 >450M max-out ramp
              (>= (resource-ledger-avail-min ledger)
                  (+ INFRA-ZERG-MACRO-HATCH-MIN standing-larva-mineral-demand)))) ; physics: surplus minerals beyond standing Larvae + 300M Hatch
-       (when (and (>= (resource-ledger-avail-min ledger) INFRA-ZERG-MACRO-HATCH-MIN)
+       (define hnode (lookup-sc2-tech-node 'hatchery))
+       (define h-min-cost (sc2-tech-node-min-cost hnode))
+       (when (and (or (>= (resource-ledger-avail-min ledger) INFRA-ZERG-MACRO-HATCH-MIN)
+                      (and zerg-maxout-accel?
+                           (< n-h 4) ; pro-data: < 4 Hatcheries during 6:00..9:30 >450M entry bank commits Macro Hatch after Queen
+                           (>= (resource-ledger-avail-min ledger) h-min-cost))) ; physics: >= 275M exact Hatchery cost on ledger
                   droning-saturated?
                   larva-truly-bottlenecked?
                   (< pend-h max-pend-h)
                   (or (and (>= g-infra INFRA-GOAL-SCALE-FLOOR)
                            (> (+ r-m bank-flush-sec) (* 1.08 larva-min-cap-sec))) ; governor-param: 1.08x overflow under neural infra signal
                       (> (+ r-m bank-flush-sec) (* INFRA-ZERG-LARVA-OVERFLOW larva-min-cap-sec))
+                      (and zerg-maxout-accel?
+                           (<= open-lv-now 6) ; physics: 6:00..9:30 >450M bank + <= 6 Larvae accelerates Macro Hatchery
+                           (or (< n-h 4) ; pro-data: < 4 Hatcheries during 6:00..9:30 >450M max-out ramp needs Macro Hatchery
+                               (> (+ r-m bank-flush-sec) (* 0.95 larva-min-cap-sec)))) ; physics: 4+ Hatcheries adds Macro Hatch when mineral+flush approaches Larva cap
                       (and (>= zerg-bank-amort-h 1)
                            (<= (ledger-open-slot-count ledger 'larva) 4)) ; physics: <= 4 Larvae with >= 950M float needs Macro Hatch
                       (and (>= (resource-ledger-avail-min ledger) INFRA-ZERG-BANK-STARVED-MIN)
                            (<= (ledger-open-slot-count ledger 'larva) 3)))) ; physics: <= 3 open Larvae at >= 550M bank
-         (define hnode (lookup-sc2-tech-node 'hatchery))
          (define hreq
            (ledger-request 'hatchery
                            'infra
                            'T2-macro
                            'build
-                           (sc2-tech-node-min-cost hnode)
+                           h-min-cost
                            0
                            0
                            'worker

@@ -353,6 +353,92 @@
               (> sc-20pct 0.0)
               (format "Expected > 0.0 at 20%% HP, got ~a" sc-20pct)))
 
+;; -----------------------------------------------------------------------------
+;; 6. W68-P0-3: CG 3 Rear-Standoff (3.5..5.0t Behind Centroid), Pre-Contact First-Volley
+;;    Casting (10..13t), & Immediate Cast-Spent (<50e / Cooldown) 5.0t Pullback
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; (a) Pre-contact Ghost EMP at 11.2t (10t + 1.5t approach) on Protoss HT/Archon/Immortal/Stalker clump
+  (define gh-100 (mk-u 5001 'ghost 76.0 80.0 #:hp 100.0 #:max-hp 100.0 #:energy 100.0))
+  (define bio-4 (list (mk-u 5011 'marine 80.0 79.0 #:hp 45.0)
+                      (mk-u 5012 'marine 80.0 81.0 #:hp 45.0)
+                      (mk-u 5013 'marauder 80.0 79.5 #:hp 125.0)
+                      (mk-u 5014 'marauder 80.0 80.5 #:hp 125.0)))
+  (define e-protoss-clump
+    (list (mk-u 5901 'high-templar 87.2 80.0 #:hp 40.0 #:shield 40.0 #:energy 100.0)
+          (mk-u 5902 'archon 87.4 80.4 #:hp 10.0 #:shield 350.0)
+          (mk-u 5903 'stalker 87.0 79.6 #:hp 80.0 #:shield 80.0)))
+  (define d-emp-pre
+    (plan-terran-spellcaster-micro (cons gh-100 bio-4) e-protoss-clump #:current-frame 15000))
+  (check-true "w68-p0-3-ghost-precontact-emp-at-11.2t-on-protoss-clump"
+              (and (= (length d-emp-pre) 1)
+                   (eq? (spell-directive-ability (first d-emp-pre)) 'emp-round))
+              (format "d-emp-pre=~a" d-emp-pre))
+
+  ;; (b) Cast-spent (<50e) Ghost, HT, Raven, Viper & on-cooldown Disruptor pull back immediately to ~5.0t behind x=80.0 frontline!
+  (define gh-spent (mk-u 5002 'ghost 79.5 80.0 #:hp 100.0 #:energy 25.0))
+  (define d-gh-pull (plan-terran-spellcaster-micro (cons gh-spent bio-4) e-protoss-clump #:current-frame 15020))
+  (check-true "w68-p0-3-spent-ghost-pulls-back-5t-behind-frontline"
+              (and (= (length d-gh-pull) 1)
+                   (eq? (spell-directive-pattern-name (first d-gh-pull)) 'ghost-post-cast-rear-standoff)
+                   (<= (spell-directive-target-x (first d-gh-pull)) 75.2))
+              (format "d-gh-pull=~a" d-gh-pull))
+
+  (define z-front4 (list (mk-u 5111 'zealot 80.0 79.0 #:hp 100.0 #:shield 50.0)
+                         (mk-u 5112 'zealot 80.0 81.0 #:hp 100.0 #:shield 50.0)))
+  (define ht-40e (mk-u 5101 'high-templar 79.5 80.0 #:hp 40.0 #:shield 40.0 #:energy 40.0))
+  (define e-bio4 (list (mk-u 5911 'marine 89.5 79.5 #:hp 45.0)
+                       (mk-u 5912 'marine 89.5 80.0 #:hp 45.0)
+                       (mk-u 5913 'marauder 89.5 80.5 #:hp 125.0)))
+  (define d-ht-pull (plan-protoss-spellcaster-micro (cons ht-40e z-front4) e-bio4 #:psi-storm-researched? #t #:current-frame 15040))
+  (check-true "w68-p0-3-spent-40e-ht-pulls-back-5t-behind-frontline"
+              (and (= (length d-ht-pull) 1)
+                   (eq? (spell-directive-pattern-name (first d-ht-pull)) 'ht-post-cast-rear-standoff)
+                   (<= (spell-directive-target-x (first d-ht-pull)) 75.2))
+              (format "d-ht-pull=~a" d-ht-pull))
+
+  ;; (c) Pre-contact Disruptor Purification Nova at 13.0t max standoff & on-cooldown 5.0t rear pullback
+  (define dis-ready (mk-u 5201 'disruptor 76.0 80.0 #:hp 100.0 #:shield 100.0))
+  (define dis-cd (hash-set (mk-u 5202 'disruptor 79.5 80.0 #:hp 100.0 #:shield 100.0) 'nova-cooldown 200))
+  (define e-13t (list (mk-u 5921 'marauder 89.0 79.7 #:hp 125.0)
+                      (mk-u 5922 'marauder 89.0 80.3 #:hp 125.0)))
+  (define d-nova-13 (plan-protoss-spellcaster-micro (cons dis-ready z-front4) e-13t #:current-frame 15060))
+  (check-true "w68-p0-3-disruptor-precontact-nova-fires-at-13t-max-standoff"
+              (and (= (length d-nova-13) 1)
+                   (eq? (spell-directive-ability (first d-nova-13)) 'purification-nova))
+              (format "d-nova-13=~a" d-nova-13))
+  (define d-dis-pull (plan-protoss-spellcaster-micro (cons dis-cd z-front4) e-13t #:current-frame 15080))
+  (check-true "w68-p0-3-cooldown-disruptor-pulls-back-5t-behind-frontline"
+              (and (= (length d-dis-pull) 1)
+                   (eq? (spell-directive-pattern-name (first d-dis-pull)) 'disruptor-post-cast-rear-standoff)
+                   (<= (spell-directive-target-x (first d-dis-pull)) 75.2))
+              (format "d-dis-pull=~a" d-dis-pull))
+
+  ;; (d) Pre-contact Raven Interference Matrix at 12.5t on enemy Siege Tank & Oracle AA flee vs 3 Marines / dropped shields
+  (define rav-100 (mk-u 5301 'raven 76.0 80.0 #:hp 140.0 #:energy 100.0 #:flying #t))
+  (define e-tk-125 (list (mk-u 5931 'siege-tank-sieged 88.5 80.0 #:hp 175.0)))
+  (define d-rv-mat (plan-terran-spellcaster-micro (cons rav-100 bio-4) e-tk-125 #:current-frame 15100))
+  (check-true "w68-p0-3-raven-precontact-interference-matrix-at-12.5t-on-sieged-tank"
+              (and (= (length d-rv-mat) 1)
+                   (eq? (spell-directive-ability (first d-rv-mat)) 'interference-matrix)
+                   (= (spell-directive-target-tag (first d-rv-mat)) 5931))
+              (format "d-rv-mat=~a" d-rv-mat))
+
+  (define ora-full (mk-u 5401 'oracle 80.0 80.0 #:hp 100.0 #:max-hp 100.0 #:shield 60.0 #:max-shield 60.0 #:energy 80.0 #:flying #t))
+  (define ora-low  (mk-u 5402 'oracle 80.0 80.0 #:hp 100.0 #:max-hp 100.0 #:shield 25.0 #:max-shield 60.0 #:energy 80.0 #:flying #t))
+  (define e-mar3 (list (mk-u 5941 'marine 86.0 79.5 #:hp 45.0)
+                       (mk-u 5942 'marine 86.0 80.0 #:hp 45.0)
+                       (mk-u 5943 'marine 86.0 80.5 #:hp 45.0)))
+  (define e-stk1 (list (mk-u 5944 'stalker 87.0 80.0 #:hp 80.0 #:shield 80.0)))
+  (define d-ora3 (plan-protoss-spellcaster-micro (list ora-full) e-mar3 #:current-frame 15120))
+  (define d-oralow (plan-protoss-spellcaster-micro (list ora-low) e-stk1 #:current-frame 15140))
+  (check-true "w68-p0-3-oracle-flees-3-marines-and-dropped-shields-vs-stalker"
+              (and (= (length d-ora3) 1)
+                   (eq? (spell-directive-pattern-name (first d-ora3)) 'oracle-aa-lethality-flee)
+                   (= (length d-oralow) 1)
+                   (eq? (spell-directive-pattern-name (first d-oralow)) 'oracle-aa-lethality-flee))
+              (format "d-ora3=~a d-oralow=~a" d-ora3 d-oralow)))
+
 (printf "l74-spellcaster-micro-test: ~a/~a passed\n" (- tests-run tests-failed) tests-run)
 (when (> tests-failed 0)
   (exit 1))

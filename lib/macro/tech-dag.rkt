@@ -71,7 +71,14 @@
          protoss-reaper-rush-expand-blocked?
          protoss-reaper-rush-suppressed-sym?
          enemy-active-drop-or-air-harass-threat?
-         compute-per-base-anti-harass-static-target)
+         compute-per-base-anti-harass-static-target
+         ZVT-MULTI-RAX-BIO-MIN-RAX
+         ZVT-BIO-HEAVY-MIN-SUP
+         ZVT-BIO-HEAVY-MIN-MARINES
+         ZVT-BIO-HEAVY-MIN-SHARE
+         zvt-multi-rax-bio-pressure?
+         zvt-lurker-splash-tech-next-node
+         zvt-hive-ultra-tech-next-node)
 
 (define DAG-MAX-PREREQ-DEPTH 5) ; physics: max LotV tech tree prerequisite depth (TH -> Pool -> Lair -> Pit -> Hive -> Ultra)
 
@@ -710,3 +717,67 @@
            (and (>= avail-min cost)
                 (>= m-rate-sec (/ (exact->inexact cost) 10.0))))) ; physics: >= cost/10s mineral harvest rate funds 1 anchor within 10s
      (if headroom-ok? active-bases 0)]))
+
+;; =============================================================================
+;; ZvT Multi-Rax Anti-Bio Lurker Splash & Hive Ultralisk Tech-DAG Readiness
+;; =============================================================================
+
+(define ZVT-MULTI-RAX-BIO-MIN-RAX       6)    ; pro-data: >= 6 enemy Barracks confirms multi-Rax Terran Bio production
+(define ZVT-BIO-HEAVY-MIN-SUP           24.0) ; sc2-constant: >= 24.0 Marine+Marauder supply confirms Bio-heavy Terran mass
+(define ZVT-BIO-HEAVY-MIN-MARINES       20.0) ; pro-data: >= 20 Marines confirms Bio-heavy Terran infantry mass
+(define ZVT-BIO-HEAVY-MIN-SHARE         0.45) ; physics: >= 45% enemy Bio value share confirms Bio-dominant army
+(define ZVT-LURKER-UNLOCK-MIN-BASES     2)    ; pro-data: >= 2 Hatcheries sustains Lair -> HydraliskDen -> LurkerDen transition
+(define ZVT-HIVE-ULTRA-UNLOCK-MIN-BASES 3)    ; pro-data: >= 3 Hatcheries sustains InfestationPit -> Hive -> UltraliskCavern
+
+;; Returns #t when Zerg faces multi-Rax (>= 6 Barracks) or Bio-heavy Terran infantry
+;; (< 50% enemy air value share) requiring a guaranteed HydraliskDen -> LurkerDen splash transition.
+(define (zvt-multi-rax-bio-pressure? race enemy-race e-rax-cnt e-marine-cnt e-marauder-cnt
+                                     [e-tot-val 0.0] [e-air-val 0.0])
+  (and (eq? race 'Zerg)
+       (or (eq? enemy-race 'Terran)
+           (and (not enemy-race)
+                (or (> e-rax-cnt 0) (> e-marine-cnt 0.0) (> e-marauder-cnt 0.0))))
+       (let* ([mar-f (exact->inexact (max 0 e-marine-cnt))]
+              [mrd-f (exact->inexact (max 0 e-marauder-cnt))]
+              [bio-sup (+ mar-f (* 2.0 mrd-f))] ; sc2-constant: 1.0 sup Marine, 2.0 sup Marauder
+              [bio-val (+ (* 50.0 mar-f) (* 125.0 mrd-f))] ; sc2-constant: 50M Marine, 100M+25G Marauder
+              [tot-v (max (exact->inexact (max 0.0 e-tot-val)) bio-val)]
+              [air-sh (if (> tot-v 0.0) (/ (exact->inexact (max 0.0 e-air-val)) tot-v) 0.0)]
+              [bio-sh (if (> tot-v 0.0) (/ bio-val tot-v) 0.0)])
+         (and (< air-sh 0.50) ; physics: ground/mixed Terran Bio engagement (never override air emergency)
+              (or (>= e-rax-cnt ZVT-MULTI-RAX-BIO-MIN-RAX)
+                  (and (>= bio-sup ZVT-BIO-HEAVY-MIN-SUP)
+                       (>= mar-f ZVT-BIO-HEAVY-MIN-MARINES)
+                       (>= bio-sh ZVT-BIO-HEAVY-MIN-SHARE)))))))
+
+;; Walks the canonical Zerg tech DAG toward `lurker-den` (`lair` -> `hydralisk-den` -> `lurker-den`)
+;; under confirmed multi-Rax / Bio-heavy Terran pressure, returning the next unstarted node or #f.
+(define (zvt-lurker-splash-tech-next-node race enemy-race rdy tot units r-upgs p-upgs
+                                          bio-pressure? r-bases workers)
+  (and (eq? race 'Zerg)
+       (eq? enemy-race 'Terran)
+       bio-pressure?
+       (>= r-bases ZVT-LURKER-UNLOCK-MIN-BASES)
+       (>= workers 32) ; pro-data: >= 32 Drones sustains 2-3 base Lair -> HydraDen -> LurkerDen gas flow
+       (= (count-equivalent-structures tot 'lurker-den) 0)
+       (not (and (> (count-equivalent-structures rdy 'ultralisk-cavern) 0)
+                 (= (count-equivalent-units units 'ultralisk) 0))) ; physics: ready UltraliskCavern trains Ultralisk #1 before starting new LurkerDen
+       (let-values ([(act _chain)
+                     (resolve-prereq-chain 'lurker-den rdy tot units r-upgs p-upgs)])
+         (and (memq act '(spawning-pool lair hydralisk-den lurker-den))
+              act))))
+
+;; Walks the canonical Zerg tech DAG toward `ultralisk-cavern` (`lair` -> `infestation-pit` -> `hive` -> `ultralisk-cavern`)
+;; under confirmed ZvT Viking+Thor+Bio Hive pressure, returning the next unstarted node or #f.
+(define (zvt-hive-ultra-tech-next-node race enemy-race rdy tot units r-upgs p-upgs
+                                       ultra-pivot? r-bases workers)
+  (and (eq? race 'Zerg)
+       (eq? enemy-race 'Terran)
+       ultra-pivot?
+       (>= r-bases ZVT-HIVE-ULTRA-UNLOCK-MIN-BASES)
+       (>= workers 44) ; pro-data: >= 44 Drones on >= 3 bases sustains Hive -> UltraliskCavern gas flow
+       (= (count-equivalent-structures tot 'ultralisk-cavern) 0)
+       (let-values ([(act _chain)
+                     (resolve-prereq-chain 'ultralisk-cavern rdy tot units r-upgs p-upgs)])
+         (and (memq act '(spawning-pool lair infestation-pit hive ultralisk-cavern))
+              act))))

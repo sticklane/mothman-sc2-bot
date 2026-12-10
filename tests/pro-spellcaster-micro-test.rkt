@@ -481,32 +481,35 @@
                  "Defensive ramp Stasis Ward still fires when approaching ground enemies sit within <= 18t"))
 
    ;; --------------------------------------------------------------------------
-   ;; 6. W42-BUG-9: >= 75e Raven Forward Vanguard Escort (-1.5t) & >= 12 AA Supply Commit Exemption
+   ;; 6. W42-BUG-9 + W68-P0-3: Raven CG 3 Rear-of-Centroid Standoff (3.5..5.0t Behind Centroid,
+   ;;    NEVER 1.5t Behind Forward Vanguard!) & Healthy >=12 AA Supply Commit Exemption
    ;; --------------------------------------------------------------------------
-   (test-case "W42-BUG-9: >= 75e Raven rides 1.5t behind forward Viking/Bio vanguard during commit & skips AA retreat when backed by >= 12 AA supply"
+   (test-case "W42-BUG-9 + W68-P0-3: Raven anchors 3.5..5.0t behind centroid (never 1.5t ahead) & skips AA retreat only when healthy >=75e with >=12 AA supply and <3 AA"
      (define st-rv (make-squad-ability-state))
      (define rear-mars (for/list ([i (in-range 4)]) (mk-unit 'marine 72.0 (+ 79.0 (* 0.5 i)) #:id (+ 720101 i))))
      (define fwd-viks (for/list ([i (in-range 8)]) (mk-unit 'viking-fighter 92.0 (+ 78.5 (* 0.4 i)) #:id (+ 720110 i) #:flying? #t)))
-     (define rav-200 (mk-unit 'raven 76.0 80.0 #:id 720150 #:energy 200.0 #:flying? #t))
+     ;; Forward-drifted 200e Raven at x=86.0 (ahead of x=80.0 centroid toward Tempest at x=101.0)
+     ;; must pull BACK to 3.5..5.0t behind centroid (x=76.0), NEVER jump forward to x=90.5!
+     (define rav-fwd-200 (mk-unit 'raven 86.0 80.0 #:id 720150 #:energy 200.0 #:flying? #t))
      (define e-tempest (mk-unit 'tempest 101.0 80.0 #:id 720190 #:flying? #t))
      (define main-tags-rv (map (lambda (u) (hash-ref u 'id)) (append rear-mars fwd-viks)))
      (define sv-commit-rv (squad-view 'main-army 'commit main-tags-rv #f 80.0 80.0 20.0 #f))
-     (define sv-det-rv (squad-view 'detectors-support 'stage '(720150) 'main-army 76.0 80.0 2.0 #f))
+     (define sv-det-rv (squad-view 'detectors-support 'stage '(720150) 'main-army 86.0 80.0 2.0 #f))
      (define fp-rv
-       (build-frame-perception 12000 (cons rav-200 (append rear-mars fwd-viks))
+       (build-frame-perception 12000 (cons rav-fwd-200 (append rear-mars fwd-viks))
                                (list (mk-bldg 'command-center 32.0 32.0 #:id 720100))
                                (list e-tempest) '() #:race 'Terran))
      (define bud-rv
        (make-default-fairplay-tactical-budget
-        #:frame 12000 #:cam-x 86.0 #:cam-y 80.0 #:camera-fixated? #t
+        #:frame 12000 #:cam-x 82.0 #:cam-y 80.0 #:camera-fixated? #t
         #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2))
      (define bs-rv
        (step-detector-support-tether! st-rv fp-rv sv-det-rv (list sv-commit-rv sv-det-rv) (make-hasheqv) bud-rv (make-order-ledger)))
      (define rav-mv (findf (lambda (b) (memv 720150 (tactical-command-batch-unit-tags b))) bs-rv))
-     (check-not-false rav-mv "200e Raven lagging at rear centroid must step forward behind Viking vanguard")
-     (check-true (and (>= (tactical-command-batch-target-x rav-mv) 89.5)
-                      (<= (tactical-command-batch-target-x rav-mv) 91.0))
-                 (format "200e Raven in commit must target 90.5 (1.5t behind x=92 vanguard, <=10.5t of Tempest), got ~a"
+     (check-not-false rav-mv "Forward-drifted 200e Raven must pull back behind main-army centroid")
+     (check-true (and (>= (tactical-command-batch-target-x rav-mv) 75.0)
+                      (<= (tactical-command-batch-target-x rav-mv) 76.5))
+                 (format "200e Raven in commit must anchor 3.5..5.0t behind x=80 centroid (75.0..76.5), NEVER 90.5! got ~a"
                          (tactical-command-batch-target-x rav-mv)))
      (define rav-at-front-200 (mk-unit 'raven 90.5 80.0 #:id 720150 #:energy 200.0 #:flying? #t))
      (define rav-at-front-30  (mk-unit 'raven 90.5 80.0 #:id 720150 #:energy 30.0 #:flying? #t))
@@ -515,7 +518,7 @@
                                (list (mk-bldg 'command-center 32.0 32.0 #:id 720100))
                                (list e-tempest) '() #:race 'Terran))
      (check-false (fragile-flyer-aa-retreat-target st-rv fp-rv-front rav-at-front-200 32.0 32.0 12020 #:parent-view sv-commit-rv)
-                  ">= 75e Raven in commit backed by >= 12 AA supply must NOT trigger fragile-flyer AA retreat before Matrix/AAM")
+                  "Healthy >= 75e Raven in commit backed by >= 12 AA supply vs 1 Tempest keeps Matrix window")
      (check-not-false (fragile-flyer-aa-retreat-target st-rv fp-rv-front rav-at-front-30 32.0 32.0 12020 #:parent-view sv-commit-rv)
                       "Spent < 75e Raven within <= 11.0t of Tempest must retreat cleanly to recharge"))
 
@@ -1419,7 +1422,99 @@
      (define uns-p62 (findf (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'unsiege)) bs-scr62))
      (check-not-false uns-p62 "W62-P0-3B: Screened 5-Tank line leaps forward cleanly")
      (check-equal? (sort (tactical-command-batch-unit-tags uns-p62) <) '(807201 807202)
-                   "W62-P0-3B: Screened 5-Tank line caps simultaneous unsieges at <=2 rearmost Tanks (<=40%)"))))
+                   "W62-P0-3B: Screened 5-Tank line caps simultaneous unsieges at <=2 rearmost Tanks (<=40%)"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 25. Wave 68 Lane 3 (W68-P0-3): CG 3 Pure-Caster Rear-Standoff Isolation (3.5..5.0t),
+   ;;     Pre-Contact First-Volley Casting (10..13t), Post-Cast Pullback, & Oracle AA Flee
+   ;; --------------------------------------------------------------------------
+   (test-case "W68-P0-3: CG 3 rear standoff (3.5..5.0t behind centroid), pre-contact first-volley EMP/Storm/BlindingCloud/Matrix/Nova, <50e pullback & Oracle AA disengage"
+     ;; (a) Pre-contact first-volley casting at 10..13t approach:
+     ;;     1. Ghost EMP at 11.2t on Protoss HT/Archon/Immortal/Stalker clump
+     (define bio-front68 (list (mk-unit 'marine 80.0 79.0 #:id 808001)
+                               (mk-unit 'marine 80.0 81.0 #:id 808002)
+                               (mk-unit 'marauder 80.0 80.0 #:id 808003)))
+     (define gh-pre (mk-unit 'ghost 76.0 80.0 #:id 808010 #:energy 100.0))
+     (define e-protoss-pre
+       (list (mk-unit 'high-templar 87.2 80.0 #:id 808901 #:energy 100.0)
+             (mk-unit 'archon 87.4 80.4 #:id 808902)
+             (mk-unit 'immortal 87.0 79.6 #:id 808903)))
+     (define d-emp68 (plan-terran-spellcaster-micro (cons gh-pre bio-front68) e-protoss-pre #:current-frame 24000))
+     (check-equal? (map spell-directive-ability d-emp68) '(emp-round)
+                   "W68-P0-3: Ghost fires pre-contact opening EMP at 11.2t on Protoss HT/Archon/Immortal clump")
+
+     ;;     2. High Templar Psi Storm at 10.2t on enemy Bio/Hydra/Lurker cluster
+     (define zeal-front68 (list (mk-unit 'zealot 80.0 79.0 #:id 808021)
+                                (mk-unit 'zealot 80.0 81.0 #:id 808022)))
+     (define ht-pre (mk-unit 'high-templar 76.0 80.0 #:id 808025 #:energy 100.0))
+     (define e-hydra-pre
+       (list (mk-unit 'hydralisk 86.2 79.6 #:id 808911)
+             (mk-unit 'hydralisk 86.2 80.0 #:id 808912)
+             (mk-unit 'lurker-burrowed 86.4 80.4 #:id 808913)))
+     (define d-storm68 (plan-protoss-spellcaster-micro (cons ht-pre zeal-front68) e-hydra-pre #:psi-storm-researched? #t #:current-frame 24020))
+     (check-equal? (map spell-directive-ability d-storm68) '(psi-storm)
+                   "W68-P0-3: High Templar fires pre-contact Psi Storm at 10.2t on Hydra/Lurker cluster")
+
+     ;;     3. Viper Blinding Cloud at 12.2t on Sieged Tank line
+     (define roach-front68 (list (mk-unit 'roach 80.0 79.0 #:id 808031)
+                                 (mk-unit 'roach 80.0 81.0 #:id 808032)))
+     (define vip-pre (mk-unit 'viper 76.0 80.0 #:id 808035 #:energy 110.0 #:flying? #t))
+     (define e-tanks-pre
+       (list (mk-unit 'siege-tank-sieged 88.2 79.2 #:id 808921)
+             (mk-unit 'siege-tank-sieged 88.2 80.8 #:id 808922)))
+     (define d-bc68 (plan-zerg-spellcaster-micro (cons vip-pre roach-front68) e-tanks-pre #:current-frame 24040))
+     (check-equal? (map spell-directive-ability d-bc68) '(blinding-cloud)
+                   "W68-P0-3: Viper fires pre-contact Blinding Cloud at 12.2t on Sieged Tank line")
+
+     ;;     4. Raven Interference Matrix at 12.5t on enemy Siege Tank / Colossus / Thor
+     (define rav-pre (mk-unit 'raven 76.0 80.0 #:id 808045 #:energy 100.0 #:flying? #t))
+     (define e-col-pre (list (mk-unit 'colossus 88.5 80.0 #:id 808931)))
+     (define d-mat68 (plan-terran-spellcaster-micro (cons rav-pre bio-front68) e-col-pre #:current-frame 24060))
+     (check-equal? (map spell-directive-ability d-mat68) '(interference-matrix)
+                   "W68-P0-3: Raven fires pre-contact Interference Matrix at 12.5t on Colossus")
+
+     ;;     5. Disruptor Purification Nova at 13.0t max standoff before frontline lock
+     (define dis-pre (mk-unit 'disruptor 76.0 80.0 #:id 808055))
+     (define e-bio-13t (list (mk-unit 'marauder 89.0 79.7 #:id 808941)
+                             (mk-unit 'marauder 89.0 80.3 #:id 808942)))
+     (define d-nova68 (plan-protoss-spellcaster-micro (cons dis-pre zeal-front68) e-bio-13t #:current-frame 24080))
+     (check-equal? (map spell-directive-ability d-nova68) '(purification-nova)
+                   "W68-P0-3: Disruptor fires pre-contact Purification Nova at 13.0t max standoff")
+
+     ;; (b) Cast-spent (<50e / <75e Viper / on-cooldown Disruptor) pullback immediately to ~5.0t behind x=80.0 frontline!
+     (define gh-dry (mk-unit 'ghost 79.5 80.0 #:id 808101 #:energy 25.0))
+     (define ht-dry (mk-unit 'high-templar 79.5 80.0 #:id 808102 #:energy 40.0))
+     (define rv-dry (mk-unit 'raven 79.5 80.0 #:id 808103 #:energy 30.0 #:flying? #t))
+     (define vp-dry (mk-unit 'viper 79.5 80.0 #:id 808104 #:energy 45.0 #:flying? #t))
+     (define ds-cd  (hash-set (mk-unit 'disruptor 79.5 80.0 #:id 808105) 'nova-cooldown 300))
+     (define d-gh-dry (plan-terran-spellcaster-micro (cons gh-dry bio-front68) e-protoss-pre #:current-frame 24100))
+     (define d-ht-dry (plan-protoss-spellcaster-micro (cons ht-dry zeal-front68) e-bio-13t #:psi-storm-researched? #t #:current-frame 24110))
+     (define d-rv-dry (plan-terran-spellcaster-micro (cons rv-dry bio-front68) e-col-pre #:current-frame 24120))
+     (define d-vp-dry (plan-zerg-spellcaster-micro (cons vp-dry roach-front68) e-tanks-pre #:current-frame 24130))
+     (define d-ds-cd  (plan-protoss-spellcaster-micro (cons ds-cd zeal-front68) e-bio-13t #:current-frame 24140))
+     (for ([spec (in-list (list (cons "Ghost" d-gh-dry) (cons "HT" d-ht-dry) (cons "Raven" d-rv-dry)
+                                (cons "Viper" d-vp-dry) (cons "Disruptor" d-ds-cd)))])
+       (define lbl (car spec))
+       (define ds (cdr spec))
+       (check-equal? (length ds) 1 (format "W68-P0-3: Cast-spent ~a must emit immediate pullback directive" lbl))
+       (check-equal? (spell-directive-target-mode (first ds)) 'kite)
+       (check-true (<= (spell-directive-target-x (first ds)) 75.2)
+                   (format "W68-P0-3: Cast-spent ~a pullback target-x (~a) must be 5.0t behind x=80.0 frontline"
+                           lbl (spell-directive-target-x (first ds)))))
+
+     ;; (c) Oracle AA firing-arc flee (3 Marines or dropped shields <55% vs Queen/Hydra/Stalker/Turret/Spore)
+     (define ora-full68 (mk-unit 'oracle 80.0 80.0 #:id 808201 #:hp 100.0 #:shield 60.0 #:energy 80.0 #:flying? #t))
+     (define ora-dmg68  (mk-unit 'oracle 80.0 80.0 #:id 808202 #:hp 100.0 #:shield 24.0 #:energy 80.0 #:flying? #t))
+     (define e-mar3-68 (list (mk-unit 'marine 86.0 79.5 #:id 808951)
+                             (mk-unit 'marine 86.0 80.0 #:id 808952)
+                             (mk-unit 'marine 86.0 80.5 #:id 808953)))
+     (define e-q1-68 (list (mk-unit 'queen 88.0 80.0 #:id 808954)))
+     (define d-ora-3m (plan-protoss-spellcaster-micro (list ora-full68) e-mar3-68 #:current-frame 24200))
+     (define d-ora-q1 (plan-protoss-spellcaster-micro (list ora-dmg68) e-q1-68 #:current-frame 24210))
+     (check-equal? (map spell-directive-pattern-name d-ora-3m) '(oracle-aa-lethality-flee)
+                   "W68-P0-3: Full-shield Oracle must disengage immediately from >=3 Marines inside AA arc")
+     (check-equal? (map spell-directive-pattern-name d-ora-q1) '(oracle-aa-lethality-flee)
+                   "W68-P0-3: Dropped-shield (<55%) Oracle must disengage immediately from Queen AA arc"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

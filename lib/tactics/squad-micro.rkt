@@ -910,7 +910,14 @@
              [else
               (values cx cy SALIENCE-TRANSIT #f 20)]))
          (define base-reqs
-           (cons (camera-salience-request sid req-x req-y salience crisis? dwell) reqs))
+           (if (and (eq? sid 'reinforce-staging)
+                    (not live-contact-crisis?)
+                    (< (- frame (hash-ref stranded-cam-last-ht 'reinforce-peacetime-cam -9999)) 72)) ; pro-data: 72f (3.2s) peacetime reinforce-staging glance cooldown prevents redundant SPM churn
+               reqs
+               (begin
+                 (when (and (eq? sid 'reinforce-staging) (not live-contact-crisis?))
+                   (hash-set! stranded-cam-last-ht 'reinforce-peacetime-cam frame))
+                 (cons (camera-salience-request sid req-x req-y salience crisis? dwell) reqs))))
          (if stranded-siege-xy
              (cons (if (third stranded-siege-xy)
                        (camera-salience-request 'stranded-siege (first stranded-siege-xy) (second stranded-siege-xy)
@@ -3190,6 +3197,35 @@
                            (cons (fp-entry-x ee) (fp-entry-y ee)))))])
          (and cloak-air-xy (cons spore-pts cloak-air-xy)))))
 
+;; W68-P0-2: Clamp any cohort retreat destination strictly outside Tank 13t (15.5t) & Lurker/Liberator 10t (12.5t) fire rings!
+(define (clamp-retreat-outside-siege-rings fp raw-tx raw-ty home-x home-y)
+  (if (not (frame-perception? fp))
+      (values raw-tx raw-ty)
+      (let-values ([(hit-e hit-r)
+                    (for/fold ([best-e #f] [best-r 0.0])
+                              ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) raw-tx raw-ty 16.5))]) ; physics: 16.5t Tank/Lurker/Liberator fire-ring check
+                      (define es (fp-entry-sym ee))
+                      (define req-r
+                        (cond
+                          [(fp-entry-hallucination? ee) 0.0]
+                          [(eq? es 'siege-tank-sieged) 15.5] ; physics: >=15.5t outside 13.0t Siege Tank fire ring
+                          [(memq es '(lurker-burrowed lurker-mp-burrowed liberator-ag)) 12.5] ; physics: >=12.5t outside 10.0t Lurker/Liberator fire ring
+                          [else 0.0]))
+                      (if (and (fl> req-r 0.0)
+                               (fl< (dist2d raw-tx raw-ty (fp-entry-x ee) (fp-entry-y ee)) req-r)
+                               (fl>= req-r best-r))
+                          (values ee req-r)
+                          (values best-e best-r)))])
+        (if (not hit-e)
+            (values raw-tx raw-ty)
+            (let* ([ex0 (fp-entry-x hit-e)]
+                   [ey0 (fp-entry-y hit-e)]
+                   [dx (fl- home-x ex0)]
+                   [dy (fl- home-y ey0)]
+                   [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+              (values (clamp-playable (fl+ ex0 (fl* (fl+ hit-r 1.0) (fl/ dx dd)))) ; physics: +1.0t clearance cushion outside siege ring
+                      (clamp-playable (fl+ ey0 (fl* (fl+ hit-r 1.0) (fl/ dy dd))))))))))
+
 (define (step-offscreen-squad! sq sv fp budget oledger rem-offscreen [total-combat-cnt 0]
                                #:choke-door-tag [choke-door-tag #f]
                                #:ability-st [ability-st #f]
@@ -3222,6 +3258,17 @@
            (define u (fp-ally-unit-by-tag fp t))
            (and u (fragile-flyer-aa-retreat-target ability-st fp u nat-x nat-y frame)))))
   (define v-off-pre (squad-record-verdict sq))
+  (define cohort-retreat-off?
+    (and (eq? st 'retreat)
+         (memq sid '(main-army home-defense))
+         (or early-wipe-disengage-off?
+             (and (hash? nav-meta)
+                  (or (eq? (hash-ref nav-meta 'cohort-retreat-latched? #f) #t)
+                      (let ([cs (hash-ref nav-meta 'cohort-retreat-sids '())])
+                        (and (list? cs) (not (not (memq sid cs)))))))
+             (and v-off-pre
+                  (or (fl< (sim-verdict-trade-ratio v-off-pre) 0.65) ; governor-param: <0.65x losing frontal charge triggers unified cohort retreat
+                      (fl< (sim-verdict-surviving-value-frac v-off-pre) 0.35)))))) ; governor-param: <35% survival triggers unified cohort retreat
   (define home-def-outnumbered-retreat-pre?
     (and (eq? sid 'home-defense)
          (eq? st 'retreat)
@@ -3230,6 +3277,7 @@
   (define home-def-enemy-near-pre?
     (and (eq? sid 'home-defense)
          (not early-wipe-disengage-off?) ; W52-P0-3: early-wipe hard-disengage MUST NOT flip 'home-defense retreat into A-move!
+         (not cohort-retreat-off?) ; W68-P0-2: clean cohort retreat MUST NOT flip 'home-defense retreat into A-move!
          (not home-def-outnumbered-retreat-pre?) ; W54-P0-2A: outnumbered <0.72x home-defense retreat MUST NOT flip into A-move!
          fp
          (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp) home-x home-y 28.0)))) ; physics: <=28.0t home breach keeps weapons on
@@ -3339,26 +3387,34 @@
            base-raw-ty))
      (define convoy-pace-off
        (and (not tank-standoff-off)
+            (not urgent-retreat-off?)
+            (not cohort-retreat-off?)
             (compute-convoy-anchor-paced-target fp sid st (or all-squad-tags tags) pace-goal-x pace-goal-y home-x home-y
                                                 #:nav-meta nav-meta)))
      (define raw-tx0 (if convoy-pace-off (vector-ref convoy-pace-off 0) base-raw-tx))
      (define raw-ty0 (if convoy-pace-off (vector-ref convoy-pace-off 1) base-raw-ty))
-     ;; W64-P1-4: Keep off-base 'reinforce-staging and drip-feed muster-held 'main-army staging outside <=14.0t enemy weapon range
+     ;; W64-P1-4 & W68-P0-2: Keep off-base/outer-base 'reinforce-staging and wave-muster held 'main-army staging outside <=14.0t enemy weapon range
+     (define outer-wave-muster-off?
+       (and (memq sid '(main-army home-defense reinforce-staging))
+            (memq st '(stage regroup))
+            (hash? nav-meta)
+            (eq? (hash-ref nav-meta 'outer-base-wave-muster-hold? #f) #t)))
      (define offbase-reinf-muster-guard?
        (and (eq? sid 'reinforce-staging)
             (memq st '(stage regroup))
             (not urgent-retreat-off?)
-            (not (and fp (fp-enemy-near-th-26? fp)))
+            (or outer-wave-muster-off? (not (and fp (fp-enemy-near-th-26? fp))))
             (not (and (hash? nav-meta)
                       (or (eq? (hash-ref nav-meta 'winning-endgame-sweep-active? #f) #t)
                           (eq? (hash-ref nav-meta 'zero-army-endgame-cleanup? #f) #t))))))
      (define offbase-main-drip-muster?
        (and (eq? sid 'main-army)
-            (eq? st 'stage)
+            (memq st '(stage regroup))
             (hash? nav-meta)
-            (or (eq? (hash-ref nav-meta 'offbase-drip-feed-muster-hold? #f) #t)
-                (eq? (hash-ref nav-meta 'siege-approach-regroup-hold? #f) #t))
-            (not (and fp (fp-enemy-near-th-26? fp)))
+            (or outer-wave-muster-off?
+                (and (or (eq? (hash-ref nav-meta 'offbase-drip-feed-muster-hold? #f) #t)
+                         (eq? (hash-ref nav-meta 'siege-approach-regroup-hold? #f) #t))
+                     (not (and fp (fp-enemy-near-th-26? fp)))))
             (not (and fp
                       (ormap (lambda (t)
                                (define u (fp-ally-unit-by-tag fp t))
@@ -3366,31 +3422,36 @@
                              tags))))) ; physics: never issue raw forward batch-move on Colossus army under siege/Tempest rear-leash
      (define offbase-muster-point-blank?
        (and fp
+            (not outer-wave-muster-off?)
             (fp-active-enemy-combat-within? fp (squad-view-centroid-x sv) (squad-view-centroid-y sv) 9.0))) ; physics: <=9.0t point-blank self-defense
      (define-values (raw-tx raw-ty)
-       (if (and (or offbase-reinf-muster-guard? offbase-main-drip-muster?)
-                (not offbase-muster-point-blank?)
-                fp
-                (fp-active-enemy-combat-within? fp raw-tx0 raw-ty0 14.0)) ; physics: <=14.0t enemy weapon range around forward muster
-           (let* ([near-ec
-                   (for/fold ([best #f] [bd 16.0] #:result best) ; physics: 16.0t nearest enemy combat scan
-                             ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) raw-tx0 raw-ty0 16.0))])
-                     (if (and (not (fp-entry-bldg? ee))
-                              (fp-entry-combat? ee)
-                              (not (fp-entry-hallucination? ee)))
-                         (let ([d0 (dist2d raw-tx0 raw-ty0 (fp-entry-x ee) (fp-entry-y ee))])
-                           (if (fl< d0 bd) (values ee d0) (values best bd)))
-                         (values best bd)))])
-             (if (not near-ec)
-                 (values raw-tx0 raw-ty0)
-                 (let* ([ex0 (fp-entry-x near-ec)]
-                        [ey0 (fp-entry-y near-ec)]
-                        [dx (fl- home-x ex0)]
-                        [dy (fl- home-y ey0)]
-                        [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
-                   (values (clamp-playable (fl+ ex0 (fl* 15.5 (fl/ dx dd)))) ; physics: 15.5t safe muster standoff outside 14.0t weapon range
-                           (clamp-playable (fl+ ey0 (fl* 15.5 (fl/ dy dd))))))))
-           (values raw-tx0 raw-ty0)))
+       (cond
+         [(or cohort-retreat-off? urgent-retreat-off?)
+          (clamp-retreat-outside-siege-rings fp raw-tx0 raw-ty0 home-x home-y)]
+         [(and (or offbase-reinf-muster-guard? offbase-main-drip-muster? outer-wave-muster-off?)
+               (not offbase-muster-point-blank?)
+               fp
+               (fp-active-enemy-combat-within? fp raw-tx0 raw-ty0 14.0)) ; physics: <=14.0t enemy weapon range around forward muster
+          (let* ([near-ec
+                  (for/fold ([best #f] [bd 16.0] #:result best) ; physics: 16.0t nearest enemy combat scan
+                            ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) raw-tx0 raw-ty0 16.0))])
+                    (if (and (not (fp-entry-bldg? ee))
+                             (fp-entry-combat? ee)
+                             (not (fp-entry-hallucination? ee)))
+                        (let ([d0 (dist2d raw-tx0 raw-ty0 (fp-entry-x ee) (fp-entry-y ee))])
+                          (if (fl< d0 bd) (values ee d0) (values best bd)))
+                        (values best bd)))])
+            (if (not near-ec)
+                (values raw-tx0 raw-ty0)
+                (let* ([ex0 (fp-entry-x near-ec)]
+                       [ey0 (fp-entry-y near-ec)]
+                       [dx (fl- home-x ex0)]
+                       [dy (fl- home-y ey0)]
+                       [dd (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))])
+                  (values (clamp-playable (fl+ ex0 (fl* 15.5 (fl/ dx dd)))) ; physics: 15.5t safe muster standoff outside 14.0t weapon range
+                          (clamp-playable (fl+ ey0 (fl* 15.5 (fl/ dy dd))))))))]
+         [else
+          (values raw-tx0 raw-ty0)]))
      (define home-def-worker-rush-clamp?
        (and (eq? sid 'home-defense)
             fp
@@ -3461,6 +3522,8 @@
      (define home-def-enemy-22t?
        (and (eq? sid 'home-defense)
             (not early-wipe-disengage-off?) ; W52-P0-3: early-wipe hard-disengage enforces pure zero-fire batch-move!
+            (not cohort-retreat-off?) ; W68-P0-2: clean cohort retreat enforces pure unified batch-move!
+            (not outer-wave-muster-off?) ; W68-P0-2: outer-base wave-muster hold regroups via batch-move!
             (not home-def-muster-move-only?)
             fp
             (pair? (fp-grid-query-radius (frame-perception-enemy-all-grid fp) home-x home-y 28.0)))) ; physics: <=28.0t home breach keeps weapons on in all states
@@ -3499,6 +3562,8 @@
        (or all-unarmed-or-pure-caster?
            reinforce-holds-sub75-ht?
            urgent-retreat-off?
+           cohort-retreat-off?
+           outer-wave-muster-off?
            home-def-muster-move-only?
            burrowed-mine-melee-off?
            (and tank-standoff-off #t)
@@ -3517,7 +3582,14 @@
             (eq? (hash-ref nav-meta 'winning-endgame-sweep-active? #f) #t)))
      (define idle-or-passive-in-commit?
        (and fp
-            (or (and winning-sweep-off-active?
+            (or (and cohort-retreat-off?
+                     (for/or ([t (in-list tags)])
+                       (define u0 (fp-ally-unit-by-tag fp t))
+                       (and u0
+                            (not (immobile-rooted-siege-unit? u0))
+                            (or (not (unit-busy-in-fp? fp t))
+                                (not (unit-already-moving-within-3.5t? u0 qx qy)))))) ; physics: keep unified retreating cohort moving cleanly to safe anchor
+                (and winning-sweep-off-active?
                      (for/or ([t (in-list tags)])
                        (define u0 (fp-ally-unit-by-tag fp t))
                        (and u0
@@ -3603,7 +3675,7 @@
                   caster-off-tags
                   tags)))
         (define eff-tags
-          (if (eq? kind 'batch-move)
+          (if (and (eq? kind 'batch-move) (not cohort-retreat-off?))
               (filter (lambda (t) (not (offscreen-viper-125e-cast-hold? t))) eff-tags0)
               eff-tags0))
         (define ab-sym
@@ -4664,7 +4736,10 @@
           (try-emit!
            (tactical-command-batch sid 'viewport-box #t kind ab-sym tags 0 eff-tx eff-ty #f))]
          [(or (= (squad-record-last-offscreen-frame sq) frame)
-              (>= (- frame (squad-record-last-offscreen-frame sq)) OFFSCREEN-SQUAD-CADENCE-FRAMES))
+              (>= (- frame (squad-record-last-offscreen-frame sq))
+                  (if (eq? ab-sym 'urgent-retreat)
+                      OFFSCREEN-URGENT-RETREAT-CADENCE-FRAMES
+                      OFFSCREEN-SQUAD-CADENCE-FRAMES)))
           (define qx (quantize-minimap eff-tx))
           (define qy (quantize-minimap eff-ty))
           ;; Full control-group minimap click issues to all unacted mobile members of the squad
@@ -6743,24 +6818,41 @@
                    (let-values ([(ux0 uy0) (uh-xy u0 scx scy)])
                      (fl<= (dist2d ux0 uy0 scx scy) 10.0))))) ; physics: 10.0t friendly artillery screen leash
           (define early-wipe-disengage-latched? early-wipe-disengage-arg?)
+          (define ret-verdict-pre (squad-record-verdict sq))
+          (define ret-has-home-base-pre?
+            (and (frame-perception? fp) (pair? (frame-perception-ally-ths fp))))
+          (define retreating-from-artillery?
+            (for/or ([ee (in-list enemy-entries)])
+              (define es (fp-entry-sym ee))
+              (define ep (lookup-sim-unit-profile es))
+              (or (memq es '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
+                  (fl>= (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))
+                        9.0)))) ; physics: >= 9.0t artillery/Lurker/Liberator shell zone requires full step-out past standoff-r
+          (define cohort-retreat-on?
+            (or early-wipe-disengage-latched?
+                (and (hash? nav-meta)
+                     (or (eq? (hash-ref nav-meta 'cohort-retreat-latched? #f) #t)
+                         (let ([cs (hash-ref nav-meta 'cohort-retreat-sids '())])
+                           (and (list? cs) (not (not (memq sid cs)))))))
+                (and ret-has-home-base-pre?
+                     retreating-from-artillery?
+                     ret-verdict-pre
+                     (or (fl< (sim-verdict-trade-ratio ret-verdict-pre) 0.65) ; governor-param: <0.65x losing frontal charge vs artillery forces unified cohort retreat
+                         (fl< (sim-verdict-surviving-value-frac ret-verdict-pre) 0.35))))) ; governor-param: <35% survival vs artillery forces unified cohort retreat
           (cond
             [(and has-anchored-siege?
                   (not early-wipe-disengage-latched?)
+                  (not cohort-retreat-on?)
                   (not bio-melee-retreat?)
                   (pair? enemy-entries))
              (emit-stutter-engage! rem-units)]
             [else
-             ;; Short 2.2t stutter-retreat step under <=12.0t mobile pursuit; full 7.5t step out of >=9.0t artillery range!
+             ;; Short 2.2t stutter-retreat step under <=12.0t mobile pursuit; full step out of >=9.0t artillery / Lurker / Liberator zones!
              (define retreat-vanguard-ed
                (for/fold ([md 999.0]) ([u (in-list rem-units)])
                  (define-values (ux uy) (uh-xy u scx scy))
                  (for/fold ([md2 md]) ([ee (in-list enemy-entries)])
                    (flmin md2 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee))))))
-             (define retreating-from-artillery?
-               (for/or ([ee (in-list enemy-entries)])
-                 (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
-                 (fl>= (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))
-                       9.0))) ; physics: >= 9.0t artillery shell zone requires full step-out past standoff-r
              (define ret-verdict (squad-record-verdict sq))
              (define ret-tr (if ret-verdict (sim-verdict-trade-ratio ret-verdict) 1.0))
              (define ret-surv (if ret-verdict (sim-verdict-surviving-value-frac ret-verdict) 1.0))
@@ -6805,6 +6897,7 @@
                         (fl> ret-enemy-sup (fl* 1.35 (flmax 1.0 ret-ally-sup)))))) ; physics: >1.35x outnumbered forces hard-disengage
              (define hard-disengage?
                (or early-wipe-disengage-latched? ; W50-P1-5A: 6s early-wipe disengage forces pure zero-fire batch-move pullback!
+                   cohort-retreat-on? ; W68-P0-2: clean cohort retreat forces unified zero-fire batch-move (0 stop-and-turn suicides!)
                    (and bio-melee-retreat?
                         (or (not ret-near-own-th-18t?) ret-genuinely-losing?)) ; physics: winning/equal near own TH fights back
                    (and ret-has-home-base?
@@ -6814,7 +6907,7 @@
                (if ret-verdict
                    (flmax 18.5 (sim-verdict-standoff-radius ret-verdict)) ; physics: >=18.5t Tempest / >=17.5t Tank safe clearance
                    18.5)) ; physics: 18.5t default capital-air/artillery clearance
-             (define-values (tx ty)
+             (define-values (tx0 ty0)
                (cond
                  [(and bio-melee-retreat? (pair? anchored-siege-pts))
                   (define asn (exact->inexact (length anchored-siege-pts)))
@@ -6837,7 +6930,7 @@
                  [(and (pair? enemy-entries)
                        retreating-from-artillery?
                        (fl< (dist2d scx scy ex ey) req-art-standoff))
-                  ;; Step directly outside max_enemy_weapon_range + 4.5..5.0t (>=18.5t vs Tempests)
+                  ;; Step directly outside max_enemy_weapon_range + 4.5..5.0t (>=18.5t vs Tempests, >=15.5t vs Tanks, >=12.5t vs Lurkers)
                   (let* ([dx (fl- scx ex)]
                          [dy (fl- scy ey)]
                          [d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
@@ -6852,6 +6945,10 @@
                             (clamp-playable (fl+ scy (fl* VIEWPORT-EDGE-STEP-TILES (fl/ dy d))))))]
                  [else
                   (values raw-tx raw-ty)]))
+             (define-values (tx ty)
+               (if (or cohort-retreat-on? retreating-from-artillery?)
+                   (clamp-retreat-outside-siege-rings fp tx0 ty0 home-x home-y)
+                   (values tx0 ty0)))
              (define pure-summons-only?
                (and (pair? enemy-entries)
                     (for/and ([ee (in-list enemy-entries)])
@@ -6888,10 +6985,11 @@
                       (caster-ready-spell-window-hold? u ux uy enemy-entries)))
                (cond
                  [has-shot? (set! retreat-shooters (cons u retreat-shooters))]
-                 [(or viper-125e-cast-hold?
-                      (and (not early-wipe-disengage-latched?)
-                           (not hard-disengage?)
-                           (caster-ready-spell-window-hold? u ux uy enemy-entries)))
+                 [(and (not cohort-retreat-on?)
+                       (or viper-125e-cast-hold?
+                           (and (not early-wipe-disengage-latched?)
+                                (not hard-disengage?)
+                                (caster-ready-spell-window-hold? u ux uy enemy-entries))))
                   (void)] ; physics: keep safe >=125e Viper (or >=75e caster in fighting retreat) in cast window
                  [else (set! retreat-movers (cons u retreat-movers))]))
              ;; FP-8b Human Cohort Rule in retreat: when >=4 units exist, ONLY split into shooters + movers when BOTH >=4 (immobile Sieged Tanks exempt)
@@ -6945,10 +7043,10 @@
                                                                   (not (retreat-viper-125e-hold? u))))
                                                  rem-units))]))
              (cond
-               [early-wipe-disengage-latched?
-                ;; W52-P0-3: Emit pure zero-fire batch-move pullback FIRST so mobile survivors never starve behind a sieged tank!
+               [(or early-wipe-disengage-latched? cohort-retreat-on?)
+                ;; W52-P0-3 & W68-P0-2: Emit pure zero-fire unified batch-move pullback FIRST so mobile survivors escape as ONE group!
                 (when (pair? retreat-movers)
-                  (try-emit-point! 'batch-move 'move (map uh-tag retreat-movers) tx ty))
+                  (try-emit-point! 'batch-move (if cohort-retreat-on? 'urgent-retreat 'move) (map uh-tag retreat-movers) tx ty))
                 (when (and (> rem 0) (pair? retreat-shooters))
                   (emit-ready-attack-batches! retreat-shooters))]
                [else

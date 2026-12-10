@@ -4068,7 +4068,226 @@
   (check-true (regexp-match? #rx"\\[TACTICS_DISJOINT_DROP\\]" (get-output-string dirty-err))
               "W67-P1-3B: Dropped invalid tags log [TACTICS_DISJOINT_DROP] to stderr")
   (check-true (assert-disjoint-squad-commands! reg-dj dirty-out)
-              "W67-P1-3B: Sanitized output satisfies strict assert-disjoint-squad-commands! invariant")))
+              "W67-P1-3B: Sanitized output satisfies strict assert-disjoint-squad-commands! invariant"))
+
+;; -----------------------------------------------------------------------------
+;; W68-P0-2: Universal Wave-Muster Cohesion Gate & Clean Group Retreat Engine
+;; -----------------------------------------------------------------------------
+(test-case "W68-P0-2A: Outer 3rd-base wave-muster hold (own-terr? blind spot closed), Main/Nat core breach bypass & broadened >=6-sup non-siege regroup hold"
+  ;; (1) Outer 3rd-base fragmented defense: 3 bases (Main 32,32; Nat 54,32; 3rd 94,32).
+  ;;     Enemy 16-sup Roach force attacks outer 3rd @(102, 32) (>22t from Main/Nat).
+  ;;     Only 4 Stalkers (8 sup, 700v) are at 3rd @(92, 32) while 10 Stalkers (20 sup) rally at @(56, 32) (36t away):
+  ;;     local parity = 700 / 1600 = 0.44 < 0.72 and within-10t frac = 8/28 = 0.29 < 0.70 -> MUST hold outer-base muster!
+  (define reg-ob68 (make-squad-registry))
+  (define p-ths-3b
+    (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+          (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+          (mk-bldg 'nexus 94.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+  (define probes-50 (mk-many 'probe 50 34.0 34.0 2.5))
+  (define stk-front-4 (mk-many 'stalker 4 92.0 32.0 1.2))
+  (define stk-rear-10 (mk-many 'stalker 10 56.0 32.0 1.8))
+  (for ([u (in-list stk-front-4)])
+    (hash-set! (squad-registry-tag-owner reg-ob68) (hash-ref u 'id) 'home-defense))
+  (for ([u (in-list stk-rear-10)])
+    (hash-set! (squad-registry-tag-owner reg-ob68) (hash-ref u 'id) 'reinforce-staging))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-ob68) 'home-defense) 'commit)
+  (set-squad-record-state-entered-frame! (hash-ref (squad-registry-squads reg-ob68) 'home-defense) 12000)
+  (define e-roach-8 (mk-many 'roach 8 102.0 32.0 1.6)) ; 16 sup, 800v (Wait: 8*100=800v -> let's use 12 Roaches = 1200v, 24 sup!)
+  (define e-roach-12 (mk-many 'roach 12 102.0 32.0 1.8)) ; 24 sup, 1200v -> 700/1200 = 0.58x < 0.72!
+  (define owm-ob68 (mk-owm-summary 12040 'Zerg 24.0 1200.0 (hasheq 'hatchery 3) 3))
+  (define int-ob68
+    (make-default-macro-tactical-intent
+     #:posture 'defend-macro #:harass-enabled? #f
+     #:primary-objective-xy '(150.0 . 150.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (94.0 . 32.0))))
+  (define-values (svs-ob1 _ndob1 _hbob1)
+    (step-squad-registry! reg-ob68
+                          (build-frame-perception 12040 (append probes-50 stk-front-4 stk-rear-10)
+                                                  p-ths-3b e-roach-12 '()
+                                                  #:supply-used 98 #:supply-cap 140 #:race 'Protoss)
+                          owm-ob68 int-ob68))
+  (define tmeta-ob1 (hash-ref (squad-registry-tether-map reg-ob68) 0 (hasheq)))
+  (define hd-ob1 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-ob1))
+  (define sq-re-ob1 (hash-ref (squad-registry-squads reg-ob68) 'reinforce-staging))
+  (check-true (hash-ref tmeta-ob1 'outer-base-wave-muster-hold? #f)
+              "W68-P0-2A: Fragmented outer 3rd-base defense activates outer-base-wave-muster-hold?")
+  (check-not-false hd-ob1)
+  (check-true (and (memq (squad-view-state hd-ob1) '(stage retreat regroup)) #t)
+              (format "W68-P0-2A: Fragmented outer 3rd-base home-defense holds/backs off to muster instead of trickle-committing (got ~a)"
+                      (squad-view-state hd-ob1)))
+  (define re-dist-enemy
+    (sqrt (+ (expt (- (squad-record-anchor-x sq-re-ob1) 102.0) 2)
+             (expt (- (squad-record-anchor-y sq-re-ob1) 32.0) 2))))
+  (check-true (>= re-dist-enemy 14.0)
+              (format "W68-P0-2A: Outer-base wave-muster anchor (~a t from enemies) clamps strictly outside 14.0t weapon range"
+                      re-dist-enemy))
+
+  ;; Once the 10 Stalkers physically group with the 4 Stalkers (28 sup / 2450v >= 2.0x > 0.72x & 100% within 10t),
+  ;; outer-base-wave-muster-hold? clears and the unified wave commits!
+  (define stk-rear-grouped
+    (for/list ([u (in-list stk-rear-10)] [i (in-naturals)])
+      (hash-set* u 'x (+ 90.0 (* 0.3 (modulo i 5))) 'y (+ 31.0 (* 0.4 (quotient i 5))))))
+  (for ([u (in-list stk-rear-grouped)])
+    (hash-set! (squad-registry-tag-owner reg-ob68) (hash-ref u 'id) 'home-defense))
+  (define-values (svs-ob2 _ndob2 _hbob2)
+    (step-squad-registry! reg-ob68
+                          (build-frame-perception 12260 (append probes-50 stk-front-4 stk-rear-grouped)
+                                                  p-ths-3b e-roach-12 '()
+                                                  #:supply-used 98 #:supply-cap 140 #:race 'Protoss)
+                          owm-ob68 int-ob68))
+  (define tmeta-ob2 (hash-ref (squad-registry-tether-map reg-ob68) 0 (hasheq)))
+  (define hd-ob2 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-ob2))
+  (check-false (hash-ref tmeta-ob2 'outer-base-wave-muster-hold? #f)
+               "W68-P0-2A: Grouped outer-base wave (>=72% parity & >=70% within 10t) releases outer-base-wave-muster-hold?")
+  (check-equal? (squad-view-state hd-ob2) 'commit
+                "W68-P0-2A: Released unified outer-base wave commits together")
+
+  ;; (2) Negative guard: Main/Natural core breach (enemies 6t from Natural @(54, 32)) bypasses outer-base-wave-muster-hold?!
+  (define reg-core68 (make-squad-registry))
+  (for ([u (in-list stk-front-4)])
+    (hash-set! (squad-registry-tag-owner reg-core68) (hash-ref u 'id) 'home-defense))
+  (define e-nat-breach (mk-many 'roach 8 60.0 32.0 1.5)) ; 6t <= 18t of Natural Nexus @(54, 32)!
+  (step-squad-registry! reg-core68
+                        (build-frame-perception 12040 (append probes-50 stk-front-4 stk-rear-10)
+                                                p-ths-3b e-nat-breach '()
+                                                #:supply-used 98 #:supply-cap 140 #:race 'Protoss)
+                        owm-ob68 int-ob68)
+  (define tmeta-core68 (hash-ref (squad-registry-tether-map reg-core68) 0 (hasheq)))
+  (check-false (hash-ref tmeta-core68 'outer-base-wave-muster-hold? #f)
+               "W68-P0-2A negative guard: Natural/Main core breach immediately bypasses outer-base-wave-muster-hold?")
+
+  ;; (3) Broadened siege-approach-regroup-hold?: triggers on ANY >=6.0-sup non-siege enemy combat group within 28.0t
+  ;;     (Bio/Stalkers/Roaches with ZERO Tanks/Mines/Cyclones/Lurkers) when <65% mobile supply within 10.0t!
+  (define reg-ns68 (make-squad-registry))
+  (define z-ths68 (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                        (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0 #:sh 0.0)))
+  (define z-f68 (mk-many 'roach 10 106.0 106.0 1.2)) ; 20 sup at front
+  (define z-r68 (mk-many 'roach 10 88.0 88.0 1.2))   ; 20 sup 25.4t behind -> 50% < 65% within 10t
+  (for ([u (in-list (append z-f68 z-r68))])
+    (hash-set! (squad-registry-tag-owner reg-ns68) (hash-ref u 'id) 'main-army))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-ns68) 'main-army) 'commit)
+  ;; Pure Bio (8 Marines + 4 Marauders = 16.0 sup >= 6.0, ZERO Tanks/Cyclones/Mines/Lurkers!) at 21.2t <= 28.0t!
+  (define e-bio-16 (append (mk-many 'marine 8 121.0 121.0 1.5)
+                           (mk-many 'marauder 4 121.5 120.5 1.5)))
+  (define owm-ns68 (mk-owm-summary 12500 'Terran 16.0 900.0 (hasheq 'command-center 2) 2))
+  (define int-ns68 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                                       #:primary-objective-xy '(150.0 . 150.0)
+                                                       #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+  (define-values (svs-ns68 _ndns _hbns)
+    (step-squad-registry! reg-ns68
+                          (build-frame-perception 12500 (append z-f68 z-r68) z-ths68 e-bio-16 '()
+                                                  #:supply-used 100 #:supply-cap 140 #:race 'Zerg)
+                          owm-ns68 int-ns68))
+  (define mv-ns68 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ns68))
+  (define tmeta-ns68 (hash-ref (squad-registry-tether-map reg-ns68) 0 (hasheq)))
+  (check-true (hash-ref tmeta-ns68 'siege-approach-regroup-hold? #f)
+              "W68-P0-2A: Broadened siege-approach-regroup-hold? activates vs >=6.0-sup non-siege Bio group within 28.0t")
+  (check-equal? (squad-view-state mv-ns68) 'stage
+                "W68-P0-2A: Fragmented army (<65% within 10t) vs non-siege >=6-sup enemy holds 'stage to muster"))
+
+(test-case "W68-P0-2B: Clean Group Retreat Engine latch (losing frontal siege charge <0.65 & parity collapse <0.62), >=15.5t Tank clearance, 112..180f dwell & <=14t link-up wave merge"
+  ;; (1) Losing frontal ground charge into entrenched Sieged Tanks triggers cohort-retreat-latched? with >=15.5t clearance
+  (define reg-cr68 (make-squad-registry))
+  (define z-ths-cr (list (mk-bldg 'hatchery 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+                         (mk-bldg 'hatchery 52.0 32.0 #:hp 1500.0 #:sh 0.0)))
+  (define drones-44 (mk-many 'drone 44 34.0 34.0 2.0))
+  (define roach-charge (mk-many 'roach 10 105.0 100.0 1.2)) ; 20 sup narrow frontal charge at 11t from 5 Sieged Tanks!
+  (define reinf-wave   (mk-many 'roach 10 62.0 62.0 1.5))   ; 20 sup waiting in reinforce-staging at safe rear!
+  (for ([u (in-list roach-charge)])
+    (hash-set! (squad-registry-tag-owner reg-cr68) (hash-ref u 'id) 'main-army))
+  (for ([u (in-list reinf-wave)])
+    (hash-set! (squad-registry-tag-owner reg-cr68) (hash-ref u 'id) 'reinforce-staging))
+  (define msq-cr (hash-ref (squad-registry-squads reg-cr68) 'main-army))
+  (set-squad-record-state! msq-cr 'commit)
+  (set-squad-record-state-entered-frame! msq-cr 15000)
+  (define e-tank-wall (append (mk-many 'siege-tank-sieged 5 116.0 100.0 1.4)
+                              (mk-many 'marine 12 114.5 100.0 1.5)))
+  (define owm-cr68 (mk-owm-summary 15040 'Terran 27.0 1975.0 (hasheq 'orbital-command 2) 2))
+  (define int-cr68 (make-default-macro-tactical-intent #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+                                                       #:primary-objective-xy '(150.0 . 150.0)
+                                                       #:defend-bases-xy '((32.0 . 32.0) (52.0 . 32.0))))
+  (define-values (svs-cr1 _ndcr1 _hbcr1)
+    (step-squad-registry! reg-cr68
+                          (build-frame-perception 15040 (append drones-44 roach-charge reinf-wave)
+                                                  z-ths-cr e-tank-wall '()
+                                                  #:supply-used 96 #:supply-cap 130 #:race 'Zerg)
+                          owm-cr68 int-cr68))
+  (define mv-cr1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-cr1))
+  (define rv-cr1 (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-cr1))
+  (define tmeta-cr1 (hash-ref (squad-registry-tether-map reg-cr68) 0 (hasheq)))
+  (check-true (hash-ref tmeta-cr1 'cohort-retreat-latched? #f)
+              "W68-P0-2B: Losing frontal ground charge into Sieged Tanks latches cohort-retreat-latched?")
+  (check-true (and (memq 'main-army (hash-ref tmeta-cr1 'cohort-retreat-sids '())) #t)
+              "W68-P0-2B: main-army is published in cohort-retreat-sids")
+  (check-equal? (squad-view-state mv-cr1) 'retreat
+                "W68-P0-2B: main-army enters unified 'retreat on losing frontal siege charge")
+  (check-not-false rv-cr1
+                   "W68-P0-2B: Distant waiting reinforce-staging wave stays staged (does NOT trickle forward into Tanks)")
+  (define cr-anc-tank-dist
+    (sqrt (+ (expt (- (squad-record-anchor-x msq-cr) 116.0) 2)
+             (expt (- (squad-record-anchor-y msq-cr) 100.0) 2))))
+  (check-true (>= cr-anc-tank-dist 15.5)
+              (format "W68-P0-2B: Cohort retreat anchor (~a t from Sieged Tanks) stands strictly outside 15.5t Tank fire ring"
+                      cr-anc-tank-dist))
+
+  ;; (2) Dwell persistence inside 112f window: +60f later while pulling back at (98, 94) (19t from Tanks), still latched!
+  (define roach-mid-ret
+    (for/list ([u (in-list roach-charge)] [i (in-naturals)])
+      (hash-set* u 'x (+ 98.0 (* 0.25 (modulo i 5))) 'y (+ 94.0 (* 0.25 (quotient i 5))))))
+  (define-values (svs-cr2 _ndcr2 _hbcr2)
+    (step-squad-registry! reg-cr68
+                          (build-frame-perception 15100 (append drones-44 roach-mid-ret reinf-wave)
+                                                  z-ths-cr e-tank-wall '()
+                                                  #:supply-used 96 #:supply-cap 130 #:race 'Zerg)
+                          owm-cr68 int-cr68))
+  (define mv-cr2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-cr2))
+  (check-equal? (squad-view-state mv-cr2) 'retreat
+                "W68-P0-2B: Cohort retreat dwell holds 'retreat across 112f minimum escape window")
+
+  ;; (3) Physical <=14t link-up merge: once retreating survivors reach (68, 68) (8.5t <= 14.0t from reinforce-staging @(62, 62)),
+  ;;     Step 4 Convoy Merge Law merges reinforce-staging cleanly into main-army as ONE unified wave!
+  (define roach-linked
+    (for/list ([u (in-list roach-charge)] [i (in-naturals)])
+      (hash-set* u 'x (+ 68.0 (* 0.25 (modulo i 5))) 'y (+ 68.0 (* 0.25 (quotient i 5))))))
+  (define-values (svs-cr3 _ndcr3 _hbcr3)
+    (step-squad-registry! reg-cr68
+                          (build-frame-perception 15140 (append drones-44 roach-linked reinf-wave)
+                                                  z-ths-cr e-tank-wall '()
+                                                  #:supply-used 96 #:supply-cap 130 #:race 'Zerg)
+                          owm-cr68 int-cr68))
+  (define mv-cr3 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-cr3))
+  (define rv-cr3 (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-cr3))
+  (check-false rv-cr3
+               "W68-P0-2B: Once retreating cohort physically reaches <=14t of waiting reinforce-staging wave, waves merge cleanly")
+  (check-equal? (length (squad-view-unit-tags mv-cr3)) 20
+                "W68-P0-2B: Merged unified wave contains all 20 Roaches (10 survivors + 10 staged reinforcements)")
+
+  ;; (4) Local parity collapse (<0.62) without siege units also latches Clean Group Retreat Engine!
+  (define reg-pc68 (make-squad-registry))
+  (define p-ths-pc (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                         (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+  (define p-small-4 (mk-many 'stalker 4 100.0 100.0 1.2)) ; 700v, 8 sup
+  (for ([u (in-list p-small-4)])
+    (hash-set! (squad-registry-tag-owner reg-pc68) (hash-ref u 'id) 'main-army))
+  (set-squad-record-state! (hash-ref (squad-registry-squads reg-pc68) 'main-army) 'commit)
+  (define e-big-28 (append (mk-many 'stalker 10 110.0 100.0 1.8)
+                           (mk-many 'immortal 2 110.5 100.5 1.2))) ; 2450v -> 700/2450 = 0.29x < 0.62!
+  (define owm-pc68 (mk-owm-summary 15500 'Protoss 28.0 2450.0 (hasheq 'nexus 2) 2))
+  (define int-pc68 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                                       #:primary-objective-xy '(150.0 . 150.0)
+                                                       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (define-values (svs-pc _ndpc _hbpc)
+    (step-squad-registry! reg-pc68
+                          (build-frame-perception 15500 (append (mk-many 'probe 44 34.0 34.0 2.0) p-small-4)
+                                                  p-ths-pc e-big-28 '()
+                                                  #:supply-used 60 #:supply-cap 90 #:race 'Protoss)
+                          owm-pc68 int-pc68))
+  (define mv-pc (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pc))
+  (define tmeta-pc (hash-ref (squad-registry-tether-map reg-pc68) 0 (hasheq)))
+  (check-true (hash-ref tmeta-pc 'cohort-retreat-latched? #f)
+              "W68-P0-2B: Local parity collapse (<0.62) without siege units latches Clean Group Retreat Engine")
+  (check-equal? (squad-view-state mv-pc) 'retreat
+                "W68-P0-2B: Parity-collapsed squad immediately enters unified 'retreat")))
 )
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

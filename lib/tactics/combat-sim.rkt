@@ -1288,13 +1288,88 @@
   (for ([idx (in-range (* na ne))])
     (flvector-set! pair-dist-commit idx (flmax 0.1 (fl- (flvector-ref comp-dist idx) eff-commit-shift))))
 
+  ;; W68-P0-2: Detect un-flanked frontal ground charge into entrenched Siege Tanks, burrowed Lurkers,
+  ;; or Liberator-AG freedom zones without splash/siege-breaker advantage using exact circular
+  ;; resultant length R around the entrenched siege centroid (R > 0.82 = narrow single-angle cone).
+  (define-values (ent-cnt ent-val ent-wx ent-wy max-ent-rng)
+    (for/fold ([ec 0] [ev 0.0] [wx 0.0] [wy 0.0] [mr 0.0]) ([j (in-range ne)])
+      (define bj (vector-ref e-vec j))
+      (define pj (sim-bucket-prof bj))
+      (define sj (sim-unit-profile-sym pj))
+      (if (memq sj '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag))
+          (let* ([cnt-j (sim-bucket-count0 bj)]
+                 [vj (flvector-ref e-val j)]
+                 [rj (cond
+                       [(eq? sj 'siege-tank-sieged) 13.0] ; physics: 13.0t Siege Tank artillery range
+                       [(eq? sj 'liberator-ag) 10.0]      ; physics: 10.0t Liberator Defender Mode zone envelope
+                       [else (flmax 8.0 (effective-weapon-range pj #f e-upgs))])]) ; physics: 8.0..10.0t Lurker spine range
+            (values (+ ec cnt-j)
+                    (fl+ ev vj)
+                    (fl+ wx (fl* vj (sim-bucket-cx bj)))
+                    (fl+ wy (fl* vj (sim-bucket-cy bj)))
+                    (flmax mr rj)))
+          (values ec ev wx wy mr))))
+  (define frontal-siege-charge?
+    (if (not (and (or (>= ent-cnt 2) (fl>= ent-val 400.0)) ; pro-data: >=2 entrenched Tanks/Lurkers/Liberator-AGs
+                  (> na 0)
+                  (fl> ent-val 0.0)))
+        #f
+        (let* ([ent-cx (fl/ ent-wx ent-val)]
+               [ent-cy (fl/ ent-wy ent-val)]
+               [a-gnd-val
+                (for/fold ([gv 0.0]) ([i (in-range na)])
+                  (if (sim-bucket-flying? (vector-ref a-vec i)) gv (fl+ gv (flvector-ref a-val i))))]
+               [a-siege-breaker-val
+                (for/fold ([sv 0.0]) ([i (in-range na)])
+                  (define si (sim-unit-profile-sym (sim-bucket-prof (vector-ref a-vec i))))
+                  (if (memq si '(siege-tank-sieged siege-tank brood-lord tempest carrier battlecruiser
+                                 disruptor colossus liberator liberator-ag banshee void-ray
+                                 lurker-burrowed lurker-mp-burrowed high-templar viper raven))
+                      (fl+ sv (flvector-ref a-val i))
+                      sv))]
+               ;; Circular resultant length R across attacking ground hulls around entrenched siege centroid
+               [res-len
+                (let-values ([(svx svy gn)
+                              (if (pair? ally-units)
+                                  (for/fold ([vx 0.0] [vy 0.0] [n 0]) ([u (in-list ally-units)])
+                                    (define p (lookup-sim-unit-profile (u-sym u)))
+                                    (if (or (u-hallucination? u) (sim-unit-profile-flying? p)
+                                            (memq (u-sym u) '(scv probe drone)))
+                                        (values vx vy n)
+                                        (let-values ([(ux uy) (u-xy u ent-cx ent-cy)])
+                                          (define dx (fl- ux ent-cx))
+                                          (define dy (fl- uy ent-cy))
+                                          (define dd (flmax 0.5 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
+                                          (values (fl+ vx (fl/ dx dd)) (fl+ vy (fl/ dy dd)) (+ n 1)))))
+                                  (for/fold ([vx 0.0] [vy 0.0] [n 0]) ([i (in-range na)])
+                                    (define bi (vector-ref a-vec i))
+                                    (if (sim-bucket-flying? bi)
+                                        (values vx vy n)
+                                        (let* ([dx (fl- (sim-bucket-cx bi) ent-cx)]
+                                               [dy (fl- (sim-bucket-cy bi) ent-cy)]
+                                               [dd (flmax 0.5 (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))]
+                                               [ci (sim-bucket-count0 bi)]
+                                               [cfl (exact->inexact ci)])
+                                          (values (fl+ vx (fl* cfl (fl/ dx dd)))
+                                                  (fl+ vy (fl* cfl (fl/ dy dd)))
+                                                  (+ n ci))))))])
+                  (if (>= gn 2)
+                      (fl/ (flsqrt (fl+ (fl* svx svx) (fl* svy svy))) (exact->inexact gn))
+                      1.0))])
+          (and (fl>= a-gnd-val (fl* 0.50 (flmax 1.0 a-tot-val0))) ; physics: >=50% ground attacking force
+               (fl> res-len 0.82) ; physics: circular resultant length R > 0.82 confirms narrow single-angle frontal charge (not multi-angle flank)
+               (fl< a-siege-breaker-val (fl* 0.25 (flmax 1.0 a-tot-val0))) ; governor-param: <25% long-range siege-breaker/splash share
+               (<= a-disables 0) ; physics: 0 Viper/Raven siege disables
+               (fl< a-aoe-imp 180.0))))) ; physics: <180 AoE spell impulse (no Storm/Fungal/multi-Bile splash advantage)
+
   (vector na ne a-vec e-vec
           a-ehp0 a-val a-spd a-spl a-choke-cap a-tot-val0
           e-ehp0 e-val e-spd e-spl e-tot-val0
           pair-dist0 ae-dps ae-rng ea-dps ea-rng
           a-heal-hps a-aoe-imp a-disables
           e-heal-hps e-aoe-imp ally-escape-speed
-          pair-dist-commit ae-prd ea-prd))
+          pair-dist-commit ae-prd ea-prd
+          frontal-siege-charge? max-ent-rng))
 
 (define (run-rollout-trajectory mode pre)
   (define na        (vector-ref pre 0))
@@ -1326,6 +1401,8 @@
   (define ally-escape-speed (vector-ref pre 25))
   (define ae-prd    (vector-ref pre 27))
   (define ea-prd    (vector-ref pre 28))
+  (define frontal-siege-charge? (vector-ref pre 29))
+  (define max-ent-rng (vector-ref pre 30))
 
   (define a-ehp (flvector-copy a-ehp0))
   (define e-ehp (flvector-copy e-ehp0))
@@ -1351,7 +1428,7 @@
     (for ([j (in-range ne)] #:when (> rem 0))
       (define bj (vector-ref e-vec j))
       (define sj (sim-unit-profile-sym (sim-bucket-prof bj)))
-      (when (memq sj '(siege-tank-sieged colossus lurker-burrowed liberator-ag tempest carrier brood-lord battlecruiser thor thor-ap))
+      (when (memq sj '(siege-tank-sieged colossus lurker-burrowed lurker-mp-burrowed liberator-ag tempest carrier brood-lord battlecruiser thor thor-ap))
         (define cnt-j (sim-bucket-count0 bj))
         (define dis-cnt (min rem cnt-j))
         (flvector-set! e-disabled j (fl/ (exact->inexact dis-cnt) (exact->inexact (max 1 cnt-j))))
@@ -1412,37 +1489,49 @@
               [(fl<= d best-rng)
                (define eff-n (flmin n-alive (flvector-ref a-ccap i)))
                (define spl (flvector-ref a-spl i))
-               (cond
-                 [(eq? sym-i 'baneling)
-                  (vector-set! bucket-fired-vec i #t)
-                  (define det-dmg (fl* eff-n (fl* 35.0 spl))) ; physics: Baneling splash burst
-                  (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) det-dmg))
-                  (flvector-set! dmg-to-a i (fl+ (flvector-ref dmg-to-a i) ehp-i))]
-                 [(memq sym-i '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed lurker
-                                widow-mine-burrowed widow-mine tempest disruptor))
-                  (define nxt (flvector-ref a-next-fire-t i))
-                  (when (fl>= (fl+ t-elapsed 1e-6) nxt)
-                    (vector-set! bucket-fired-vec i #t)
-                    (define shot-dmg
-                      (cond
-                        [(memq sym-i '(widow-mine widow-mine-burrowed)) 125.0] ; physics: Sentinel Missile 125 single shot
-                        [(eq? sym-i 'lurker) (fl* best-dps 1.875)] ; physics: unamortize 0.80x/1.50s Lurker spine shot
-                        [else (fl* best-dps best-prd)]))
-                    (define volley-dmg (fl* eff-n (fl* shot-dmg spl)))
-                    (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) volley-dmg))
-                    (flvector-set! a-next-fire-t i
-                                   (if (fl> (fl- t-elapsed nxt) SIM-STEP-DT-SEC)
-                                       (fl+ t-elapsed best-prd)
-                                       (fl+ nxt best-prd))))]
-                 [else
-                  (vector-set! bucket-fired-vec i #t)
-                  (define step-dmg (fl* eff-n (fl* best-dps (fl* spl SIM-STEP-DT-SEC))))
-                  (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) step-dmg))])]
-              [else
-               (define step-close (fl* (flvector-ref a-spd i) SIM-STEP-DT-SEC))
-               (for ([j (in-range ne)])
-                 (define idx (+ row j))
-                 (flvector-set! pair-dist idx (flmax 0.1 (fl- (flvector-ref pair-dist idx) step-close))))]))))
+                (cond
+                  [(eq? sym-i 'baneling)
+                   (vector-set! bucket-fired-vec i #t)
+                   (define frontal-bane-mult (if frontal-siege-charge? 0.85 1.0)) ; physics: frontal Banelings detonate prematurely in Tank/Lurker kill zone
+                   (define det-dmg (fl* eff-n (fl* 35.0 (fl* spl frontal-bane-mult)))) ; physics: Baneling splash burst
+                   (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) det-dmg))
+                   (flvector-set! dmg-to-a i (fl+ (flvector-ref dmg-to-a i) ehp-i))]
+                  [(memq sym-i '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed lurker
+                                 widow-mine-burrowed widow-mine tempest disruptor))
+                   (define nxt (flvector-ref a-next-fire-t i))
+                   (when (fl>= (fl+ t-elapsed 1e-6) nxt)
+                     (vector-set! bucket-fired-vec i #t)
+                     (define shot-dmg
+                       (cond
+                         [(memq sym-i '(widow-mine widow-mine-burrowed)) 125.0] ; physics: Sentinel Missile 125 single shot
+                         [(eq? sym-i 'lurker) (fl* best-dps 1.875)] ; physics: unamortize 0.80x/1.50s Lurker spine shot
+                         [else (fl* best-dps best-prd)]))
+                     (define volley-dmg (fl* eff-n (fl* shot-dmg spl)))
+                     (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) volley-dmg))
+                     (flvector-set! a-next-fire-t i
+                                    (if (fl> (fl- t-elapsed nxt) SIM-STEP-DT-SEC)
+                                        (fl+ t-elapsed best-prd)
+                                        (fl+ nxt best-prd))))]
+                  [else
+                   (vector-set! bucket-fired-vec i #t)
+                   (define frontal-surf-mult
+                     (if (and frontal-siege-charge? (not (sim-bucket-flying? bi)) (fl<= best-rng 7.0))
+                         0.88 ; physics: single-angle frontal column firing-surface congestion into entrenched siege zone
+                         1.0))
+                   (define step-dmg (fl* eff-n (fl* best-dps (fl* spl (fl* frontal-surf-mult SIM-STEP-DT-SEC)))))
+                   (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) step-dmg))])]
+               [else
+                (define frontal-close-mult
+                  (if (and frontal-siege-charge?
+                           (not (sim-bucket-flying? bi))
+                           (fl<= best-rng 7.0) ; physics: <=7.0t short-range ground charger funneling through siege zone
+                           (fl<= d (fl+ max-ent-rng 1.5))) ; physics: inside entrenched Tank/Lurker/Liberator fire envelope
+                      0.88 ; physics: frontal body-blocking/pathing slowdown under entrenched artillery/zone fire
+                      1.0))
+                (define step-close (fl* (flvector-ref a-spd i) (fl* frontal-close-mult SIM-STEP-DT-SEC)))
+                (for ([j (in-range ne)])
+                  (define idx (+ row j))
+                  (flvector-set! pair-dist idx (flmax 0.1 (fl- (flvector-ref pair-dist idx) step-close))))]))))
       (when (and (not aoe-applied?) (= step 1) (fl> a-aoe-imp 0.0) (> ne 0))
         (set! aoe-applied? #t)
         (flvector-set! dmg-to-e 0 (fl+ (flvector-ref dmg-to-e 0) a-aoe-imp))))
@@ -1453,7 +1542,7 @@
            (for/or ([k (in-range ne)])
              (and (fl> (flvector-ref e-ehp k) 0.0)
                   (memq (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec k)))
-                        '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
+                        '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag
                           planetary-fortress bunker photon-cannon))))))
     (for ([j (in-range ne)])
       (define ehp-j (flvector-ref e-ehp j))
@@ -1491,7 +1580,13 @@
               (and (eq? sym-j 'siege-tank-sieged) (fl< d 2.0))) ; physics: SC2 Siege Tank 2.0t minimum range deadzone
             (cond
               [(and (fl<= d best-rng) (not tank-deadzone?))
-               (define spl (flvector-ref e-spl j))
+               (define base-spl (flvector-ref e-spl j))
+               (define spl
+                 (if (and commit?
+                          frontal-siege-charge?
+                          (memq sym-j '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed)))
+                     (flmin 5.0 (fl* base-spl 1.18)) ; physics: 1.18x frontal-column clumping amplification for Siege Tank / Lurker splash
+                     base-spl))
                (cond
                  [(eq? sym-j 'baneling)
                   (define det-dmg (fl* n-alive (fl* 35.0 spl)))
@@ -1513,7 +1608,11 @@
                                        (fl+ t-elapsed best-prd)
                                        (fl+ nxt best-prd))))]
                  [else
-                  (define step-dmg (fl* n-alive (fl* best-dps (fl* spl SIM-STEP-DT-SEC))))
+                  (define lib-zone-mult
+                    (if (and commit? frontal-siege-charge? (eq? sym-j 'liberator-ag))
+                        1.30 ; physics: 1.30x overlapping Liberator Defender Mode freedom-zone kill-funnel amplification
+                        1.0))
+                  (define step-dmg (fl* n-alive (fl* best-dps (fl* spl (fl* lib-zone-mult SIM-STEP-DT-SEC)))))
                   (flvector-set! dmg-to-a best-i (fl+ (flvector-ref dmg-to-a best-i) step-dmg))])]
               [commit?
                (define guard-screener?
@@ -1523,7 +1622,7 @@
                       (for/or ([k (in-range ne)])
                         (and (fl> (flvector-ref e-ehp k) 0.0)
                              (memq (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec k)))
-                                   '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed
+                                   '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag
                                      planetary-fortress bunker photon-cannon))
                              (let* ([ak-idx (+ (* best-i ne) k)]
                                     [d-ak (flvector-ref pair-dist ak-idx)])

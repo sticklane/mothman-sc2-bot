@@ -576,6 +576,51 @@
   (check-true "W62-P0-3A-viking-lands-on-isolated-probes"
               (and d-pr (eq? (unit-mode-directive-ability d-pr) 'morph-viking-assault))))
 
+;; -----------------------------------------------------------------------------
+;; 8. W68-P0-3: Fragile-Flyer (Oracle / Raven / Viper) AA Firing-Arc Survival Envelope
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; (a) Full-shield Oracle entering >=3 Marines (6.0t <= 5.0+1.5t) or >=3 Stalkers (7.0t <= 6.0+1.5t) disengages immediately!
+  (define ora-full (hasheq 'tag 92001 'unit-type 'oracle 'x 80.0 'y 80.0 'hp 100.0 'max-hp 100.0 'shield 60.0 'max-shield 60.0 'energy 80.0 'flying? #t))
+  (define ora-lowsh (hasheq 'tag 92002 'unit-type 'oracle 'x 80.0 'y 80.0 'hp 100.0 'max-hp 100.0 'shield 28.0 'max-shield 60.0 'energy 80.0 'flying? #t))
+  (define e-mar-3
+    (list (hasheq 'tag 92101 'unit-type 'marine 'x 86.0 'y 79.5 'hp 45.0 'max-hp 45.0)
+          (hasheq 'tag 92102 'unit-type 'marine 'x 86.0 'y 80.0 'hp 45.0 'max-hp 45.0)
+          (hasheq 'tag 92103 'unit-type 'marine 'x 86.0 'y 80.5 'hp 45.0 'max-hp 45.0)))
+  (define e-mar-1
+    (list (hasheq 'tag 92104 'unit-type 'marine 'x 86.0 'y 80.0 'hp 45.0 'max-hp 45.0)))
+  (define e-spore-1
+    (list (hasheq 'tag 92105 'unit-type 'spore-crawler 'x 88.0 'y 80.0 'hp 400.0 'max-hp 400.0 'is-building #t)))
+  (define d-ora3 (evaluate-fragile-flyer-aa-survival ora-full e-mar-3 #:home-x 32.0 #:home-y 32.0))
+  (check-true "W68-P0-3-oracle-disengages-vs-3-marines-in-aa-arc"
+              (and d-ora3
+                   (eq? (unit-mode-directive-action d-ora3) 'retreat)
+                   (eq? (unit-mode-directive-reason d-ora3) 'oracle-fragile-aa-disengage)
+                   (< (unit-mode-directive-tx d-ora3) 76.0))
+              (format "d-ora3=~a" d-ora3))
+  ;; Full-shield Oracle vs 1 lone Marine at 6.0t stays able to raid workers (not false-positive retreat)
+  (check-true "W68-P0-3-full-shield-oracle-ignores-single-marine"
+              (not (evaluate-fragile-flyer-aa-survival ora-full e-mar-1 #:home-x 32.0 #:home-y 32.0)))
+  ;; Once shields drop (<55%, e.g. 28/60), Oracle immediately disengages out of even 1 Marine or 1 Spore Crawler AA arc!
+  (define d-low-m (evaluate-fragile-flyer-aa-survival ora-lowsh e-mar-1 #:home-x 32.0 #:home-y 32.0))
+  (define d-low-s (evaluate-fragile-flyer-aa-survival ora-lowsh e-spore-1 #:home-x 32.0 #:home-y 32.0))
+  (check-true "W68-P0-3-oracle-low-shields-disengages-from-marine-and-spore-aa-arc"
+              (and d-low-m (< (unit-mode-directive-tx d-low-m) 76.0)
+                   d-low-s (< (unit-mode-directive-tx d-low-s) 76.0))
+              (format "d-low-m=~a d-low-s=~a" d-low-m d-low-s))
+
+  ;; (b) Raven (<75e spent or >=3 AA) & Viper (<75e spent or >=3 AA) disengage cleanly outside AA arcs via plan-fragile-flyer-aa-survival
+  (define rav-spent (hasheq 'tag 92011 'unit-type 'raven 'x 80.0 'y 80.0 'hp 140.0 'max-hp 140.0 'energy 40.0 'flying? #t))
+  (define vip-spent (hasheq 'tag 92012 'unit-type 'viper 'x 80.0 'y 80.0 'hp 150.0 'max-hp 150.0 'energy 45.0 'flying? #t))
+  (define e-turret (list (hasheq 'tag 92106 'unit-type 'missile-turret 'x 88.0 'y 80.0 'hp 250.0 'max-hp 250.0 'is-building #t)))
+  (define f-dirs (plan-fragile-flyer-aa-survival (list rav-spent vip-spent) e-turret #:home-x 32.0 #:home-y 32.0))
+  (check-true "W68-P0-3-spent-raven-and-viper-disengage-missile-turret-aa-arc"
+              (and (= (length f-dirs) 2)
+                   (andmap (lambda (d) (and (eq? (unit-mode-directive-action d) 'retreat)
+                                            (< (unit-mode-directive-tx d) 76.0)))
+                           f-dirs))
+              (format "f-dirs=~a" f-dirs)))
+
 (printf "\n=== Loop 66 Mode & Stealth Safety Summary: ~a/~a passed, ~a failed ===\n"
         tests-passed tests-run tests-failed)
 (when (> tests-failed 0)

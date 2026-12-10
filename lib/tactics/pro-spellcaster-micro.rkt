@@ -441,7 +441,15 @@
  STALKER-BLINK-COOLDOWN-FRAMES
  STALKER-BLINK-MAX-RANGE
  stalker-blink-researched?
- plan-stalker-blink-micro)
+ plan-stalker-blink-micro
+ ;; W68-P0-3: CG 3 Pure-Caster Rear-Standoff & Post-Cast Pullback Exports
+ CASTER-REAR-STANDOFF-MIN-TILES
+ CASTER-REAR-STANDOFF-DEFAULT-TILES
+ CASTER-REAR-STANDOFF-SPENT-TILES
+ PURE-CASTER-STANDOFF-SYMS
+ pure-caster-standoff-sym?
+ caster-cast-spent?
+ compute-pure-caster-rear-standoff)
 
 ;; -----------------------------------------------------------------------------
 ;; 1. Calibrated Constants (#115 Pro Corpus)
@@ -2886,6 +2894,124 @@
 ;; 6. Attribute, Size & Spell Targetability Helpers + Zerg Spellcaster Patterns
 ;; -----------------------------------------------------------------------------
 
+;; W68-P0-3: Unified CG 3 Pure-Caster Rear-Standoff & Immediate Post-Cast Pullback
+(define CASTER-REAR-STANDOFF-MIN-TILES : Float 3.5) ; physics: minimum 3.5t rear standoff behind frontline centroid
+(define CASTER-REAR-STANDOFF-DEFAULT-TILES : Float 4.2) ; physics: 4.2t (3.5..5.0t band) ready caster rear standoff
+(define CASTER-REAR-STANDOFF-SPENT-TILES : Float 5.0) ; physics: 5.0t rear standoff for cast-spent (<50e or on-cooldown) casters
+
+(define PURE-CASTER-STANDOFF-SYMS : (Listof Symbol)
+  '(ghost high-templar infestor infestor-burrowed viper raven disruptor))
+
+(: pure-caster-standoff-sym? (-> Symbol Boolean))
+(define (pure-caster-standoff-sym? sym)
+  (not (not (memq sym PURE-CASTER-STANDOFF-SYMS))))
+
+;; True when a pure caster is cast-spent (<50e for Ghost/HT/Raven, <75e for Viper/Infestor, or on Nova cooldown).
+(: caster-cast-spent? (-> Any Boolean))
+(define (caster-cast-spent? u)
+  (cond
+    [(not (hash? u)) #f]
+    [else
+     (define sym (uh-type u))
+     (define en (uh-energy u))
+     (case sym
+       [(ghost high-templar raven) (< en 50.0)] ; physics: <50.0e lacks EMP/Snipe/Storm/Feedback/Matrix/Turret
+       [(viper infestor infestor-burrowed) (< en 75.0)] ; physics: <75.0e lacks Abduct/BlindingCloud/Fungal/Neural
+       [(disruptor)
+        (or (eq? (dyn-hash-ref u 'nova-ready? #t) #f)
+            (> (safe-int (dyn-hash-ref u 'nova-cooldown 0) 0) 0))]
+       [else #f])]))
+
+;; Computes unified 3.5..5.0t rear-of-centroid standoff anchor directly away from nearest enemy combat threat.
+;; Returns (values valid? anchor-x anchor-y caster-proj-along-threat-axis).
+(: compute-pure-caster-rear-standoff
+   (->* (Any (Listof Any) (Listof Any))
+        (#:home-x Float
+         #:home-y Float
+         #:standoff-tiles (Option Float))
+        (Values Boolean Float Float Float)))
+(define (compute-pure-caster-rear-standoff caster ally-units enemy-units
+                                           #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
+                                           #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
+                                           #:standoff-tiles [standoff-arg #f])
+  (cond
+    [(not (hash? caster)) (values #f 0.0 0.0 0.0)]
+    [else
+     (define ctag (uh-tag caster))
+     (define ux (uh-x caster))
+     (define uy (uh-y caster))
+     (define spent? (caster-cast-spent? caster))
+     (define standoff : Float
+       (if standoff-arg
+           (max CASTER-REAR-STANDOFF-MIN-TILES (min CASTER-REAR-STANDOFF-SPENT-TILES standoff-arg))
+           (if spent? CASTER-REAR-STANDOFF-SPENT-TILES CASTER-REAR-STANDOFF-DEFAULT-TILES)))
+     ;; Frontline combat centroid (non-caster combat allies within 20.0t)
+     (define-values (fsx fsy fcnt)
+       (for/fold ([sx : Float 0.0] [sy : Float 0.0] [n : Integer 0])
+                 ([a (in-list ally-units)]
+                  #:when (and (hash? a)
+                              (not (= (uh-tag a) ctag))
+                              (not (uh-hallucination? a))
+                              (unit-combat-relevant? a)
+                              (not (pure-caster-standoff-sym? (uh-type a)))
+                              (not (memq (uh-type a) '(medivac warp-prism warp-prism-phasing
+                                                       observer observer-siege-mode
+                                                       overseer overseer-siege-mode
+                                                       overlord overlord-transport oracle)))
+                              (<= (dist2 ux uy (uh-x a) (uh-y a)) 20.0))) ; physics: 20.0t frontline army cohesion radius
+         (values (+ sx (uh-x a)) (+ sy (uh-y a)) (+ n 1))))
+     (define has-front? (> fcnt 0))
+     (define fcx (if has-front? (/ fsx (->float fcnt)) ux))
+     (define fcy (if has-front? (/ fsy (->float fcnt)) uy))
+     ;; Nearest enemy combat threat to frontline centroid (within 26.0t)
+     (define-values (e-hit? ex ey ed)
+       (for/fold ([hit? : Boolean #f] [bx : Float 0.0] [by : Float 0.0] [bd : Float 26.001]) ; physics: 26.0t tactical engagement horizon
+                 ([e (in-list enemy-units)]
+                  #:when (and (hash? e)
+                              (sc2-enemy-unit-targetable? e)
+                              (unit-combat-relevant? e)))
+         (define d (dist2 fcx fcy (uh-x e) (uh-y e)))
+         (if (< d bd)
+             (values #t (uh-x e) (uh-y e) d)
+             (values hit? bx by bd))))
+     (cond
+       [(not e-hit?) (values #f 0.0 0.0 0.0)]
+       [has-front?
+        (define dx (- ex fcx))
+        (define dy (- ey fcy))
+        (define dn (flsqrt (+ (* dx dx) (* dy dy))))
+        (define-values (tux tuy)
+          (if (> dn 0.05)
+              (values (/ dx dn) (/ dy dn))
+              (let* ([hx (- fcx home-x)]
+                     [hy (- fcy home-y)]
+                     [hn (max 0.05 (flsqrt (+ (* hx hx) (* hy hy))))])
+                (values (/ hx hn) (/ hy hn)))))
+        (define eff-standoff : Float
+          (if (or spent?
+                  (and (eq? (uh-type caster) 'high-templar) (< (uh-energy caster) 75.0))) ; physics: <75e HT / spent caster stays >=10.8t from closest armed enemy
+              (max standoff (- 10.8 ed)) ; physics: >=10.8t clearance from armed enemy when frontline closes inside 5.8t
+              standoff))
+        (define ax (clamp-coord (- fcx (* eff-standoff tux))))
+        (define ay (clamp-coord (- fcy (* eff-standoff tuy))))
+        (define proj (+ (* (- ux fcx) tux) (* (- uy fcy) tuy)))
+        (values #t ax ay proj)]
+       [(and spent? (<= ed 15.0)) ; physics: isolated cast-spent caster within 15.0t enemy threat pulls back 5.0t
+        (define dx (- ux ex))
+        (define dy (- uy ey))
+        (define dn (flsqrt (+ (* dx dx) (* dy dy))))
+        (define hdx (- home-x ux))
+        (define hdy (- home-y uy))
+        (define hdn (max 0.05 (flsqrt (+ (* hdx hdx) (* hdy hdy)))))
+        (define bx (if (> dn 0.05) (+ (* 0.70 (/ dx dn)) (* 0.30 (/ hdx hdn))) (/ hdx hdn))) ; physics: 70% away from threat + 30% homeward
+        (define by (if (> dn 0.05) (+ (* 0.70 (/ dy dn)) (* 0.30 (/ hdy hdn))) (/ hdy hdn)))
+        (define bn (max 0.05 (flsqrt (+ (* bx bx) (* by by)))))
+        (values #t
+                (clamp-coord (+ ux (* CASTER-REAR-STANDOFF-SPENT-TILES (/ bx bn))))
+                (clamp-coord (+ uy (* CASTER-REAR-STANDOFF-SPENT-TILES (/ by bn))))
+                0.0)]
+       [else (values #f 0.0 0.0 0.0)])]))
+
 (: unit-attr-has-any? (-> Symbol Fixnum Boolean))
 (define (unit-attr-has-any? sym mask)
   (fx> (fxand (unit-attribute-mask sym) mask) 0))
@@ -4156,11 +4282,28 @@
                             (and ok?
                                  (spell-claim-point?! claims 'microbial-shroud sx sy shroud-claim-r current-frame MICROBIAL-SHROUD-CLAIM-TTL)
                                  (spell-directive tag 'infestor 'microbial-shroud 'point 0 sx sy 'infestor-microbial-shroud))))))
-                  ;; 4. Low-energy (< 70, non-channeling) 10.0-tile retreat when threatened
-                  (and (< en 70.0)
-                       (any-unit-within? all-enemies ux uy 12.0 sc2-enemy-unit-targetable?)
-                       (let-values ([(rx ry) (safe-retreat-point ux uy all-enemies home-x home-y 10.0)])
-                         (spell-directive tag 'infestor 'move 'kite 0 rx ry 'infestor-low-energy-retreat))))])]
+                  ;; 4. W68-P0-3: Cast-spent (<75e, non-channeling) immediate 5.0t rear standoff pullback
+                  ;;    (falling back to 10.0t safe retreat if isolated) + ready Infestor 4.2t rear standoff leash
+                  (and (< en 75.0) ; physics: <75.0e Infestor lacks Fungal/Shroud/Neural
+                       (any-unit-within? all-enemies ux uy 14.0 sc2-enemy-unit-targetable?)
+                       (let-values ([(ok-r? rx ry proj)
+                                     (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                        #:home-x home-x #:home-y home-y
+                                                                        #:standoff-tiles CASTER-REAR-STANDOFF-SPENT-TILES)])
+                         (if (and ok-r? (> proj -4.5)) ; physics: pull cast-spent Infestor back to 5.0t rear pocket
+                             (spell-directive tag 'infestor 'move 'kite 0 rx ry 'infestor-low-energy-retreat)
+                             (and (< en 70.0)
+                                  (any-unit-within? all-enemies ux uy 12.0 sc2-enemy-unit-targetable?)
+                                  (let-values ([(rx2 ry2) (safe-retreat-point ux uy all-enemies home-x home-y 10.0)])
+                                    (spell-directive tag 'infestor 'move 'kite 0 rx2 ry2 'infestor-low-energy-retreat))))))
+                  (let-values ([(ok-s? rx ry proj)
+                                (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                   #:home-x home-x #:home-y home-y
+                                                                   #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
+                    (and ok-s?
+                         (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: pull Infestor drifted ahead of -3.5t behind frontline
+                         (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
+                         (spell-directive tag 'infestor 'move 'kite 0 rx ry 'infestor-rear-standoff-leash))))])]
 
              ;; --- VIPER ---
              [(viper)
@@ -4442,12 +4585,12 @@
                                               (<= d-s bc-siege-approach)
                                               (not (spell-point-claimed? claims 'blinding-cloud sx sy bc-claim-r current-frame))
                                               (>= (count-units-within
-                                                   ally-units sx sy 13.0 ; physics: 13.0t Sieged Tank active engagement radius
+                                                   ally-units sx sy 14.5 ; physics: 14.5t pre-contact + active Sieged Tank engagement radius
                                                    (lambda ([a : Any])
                                                      (and (not (= (uh-tag a) tag))
                                                           (not (uh-flying? a))
                                                           (unit-combat-relevant? a))))
-                                                  4) ; pro-data: >=4 allied ground combat units actively engaging solo Tank
+                                                  (if (< en 125.0) 2 4)) ; pro-data: >=2 approaching ground allies at 100..124e or >=4 at >=125e
                                               (or (< en 125.0) ; governor-param: 100..124e prefers Blinding Cloud on engaged solo Tank
                                                   (> d-s abduct-rng-bc) ; physics: >9.0t outside immediate Abduct cast range
                                                   (< allies-145-cnt 2) ; governor-param: <2 pull-killers within 14.5t of Viper
@@ -4503,7 +4646,11 @@
                                 (define zvp-abduct-suppress-bc?
                                   (and (not siege-in-cl?) protoss-abduct-anchor-ready? (< en 175.0))) ; governor-param: reserve <175e Viper energy for ZvP Immortal/Colossus/Tempest/Carrier Abduct
                                 (if (and (not zvp-abduct-suppress-bc?)
-                                         (>= rcnt (if (or cap-ship-abduct-ready? cap-ship-pbomb-ready? perim-tank-abduct-prio? protoss-abduct-anchor-ready?) 4 2)) ; governor-param: skip 2-3 unit generic bcloud when capital/Tank/Protoss Abduct is ready
+                                         (>= rcnt (if (or cap-ship-abduct-ready? cap-ship-pbomb-ready? protoss-abduct-anchor-ready?)
+                                                      4
+                                                      (if perim-tank-abduct-prio?
+                                                          (if siege-in-cl? 3 4) ; pro-data: >=3 ranged cluster w/ Sieged Tank triggers Blinding Cloud ahead of perimeter Abduct
+                                                          2))) ; governor-param: skip 2-unit generic bcloud when capital/Tank/Protoss Abduct is ready
                                          (or siege-in-cl? (<= (dist2 ux uy px py) bc-approach))
                                          (not (spell-point-claimed? claims 'blinding-cloud px py bc-claim-r current-frame)))
                                     score
@@ -4706,7 +4853,25 @@
                            (not (any-unit-within? all-enemies ux uy 18.0 enemy-armed-combat-threat?)) ; physics: 18.0t safe-home recharge clearance
                            (try-viper-safe-consume!
                             (if (any-unit-within? all-enemies ux uy 28.0 enemy-armed-combat-threat?) 10.0 64.0) ; physics: 64.0t peacetime recharge vs 10.0t adjacent-only near combat
-                            350.0))))])]
+                            350.0)))
+                  ;; 5. W68-P0-3: Immediate cast-spent (<75e) 5.0t rear pullback & ready 4.2t rear standoff behind frontline
+                  (and (< en 75.0) ; physics: <75.0e Viper cannot Abduct/Cloud/PBomb
+                       (any-unit-within? all-enemies ux uy 16.0 enemy-armed-combat-threat?)
+                       (let-values ([(ok-r? rx ry proj)
+                                     (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                        #:home-x home-x #:home-y home-y
+                                                                        #:standoff-tiles CASTER-REAR-STANDOFF-SPENT-TILES)])
+                         (and ok-r?
+                              (> proj -4.5) ; physics: pull cast-spent Viper back to 5.0t rear standoff
+                              (spell-directive tag 'viper 'move 'kite 0 rx ry 'viper-post-cast-rear-standoff))))
+                  (let-values ([(ok-s? rx ry proj)
+                                (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                   #:home-x home-x #:home-y home-y
+                                                                   #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
+                    (and ok-s?
+                         (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: keep Viper >=3.5t behind frontline centroid
+                         (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
+                         (spell-directive tag 'viper 'move 'kite 0 rx ry 'viper-rear-standoff-leash))))])]
 
              ;; --- CORRUPTOR ---
              [(corruptor)
@@ -5061,7 +5226,13 @@
      (define pack (aoe-radius-packing-multiplier (unit-collision-radius sym) 1.5))
      (define sh-score (if shielded? (min 100.0 sh) 0.0))
      (define psi-score (+ (if psi? 60.0 0.0) (min 100.0 en)))
-     (* pack (+ sh-score psi-score))]))
+     ;; W68-P0-3: Pre-contact EMP priority bonus on Protoss HT/Archon/Immortal/Stalker clumps
+     (define protoss-core-bonus
+       (if (and (memq sym '(high-templar archon immortal stalker))
+                (or (> sh 0.0) (> en 0.0)))
+           25.0 ; governor-param: prioritize Protoss HT/Archon/Immortal/Stalker opening EMP clump
+           0.0))
+     (* pack (+ sh-score psi-score protoss-core-bonus))]))
 
 (: ghost-snipe-weight (-> Any Float))
 (define (ghost-snipe-weight e)
@@ -5302,13 +5473,14 @@
                         (not (any-unit-within? enemy-units ux uy snipe-danger-r enemy-snipe-interrupter?))))
                  (define (try-ghost-emp [require-heavy-shields? : Boolean]) : (Option spell-directive)
                    (define emp-rng (sc2-spell-cast-range 'emp-round 10.0))
+                   (define emp-scan-rng (+ emp-rng 1.5)) ; physics: 10.0t EMP cast + 1.5t pre-contact approach envelope (11.5t)
                    (define emp-rad (sc2-spell-effect-radius 'emp-round 1.5))
                    (define emp-claim-r (sc2-spell-claim-radius 'emp-round EMP-CLAIM-RADIUS))
                    (define emp-en (sc2-spell-energy 'emp-round 75.0))
                    (and (>= en emp-en)
                         (let-values ([(ok? ex ey _s)
                                       (best-enemy-cluster
-                                       ux uy emp-rng enemy-units emp-rad 0.25
+                                       ux uy emp-scan-rng enemy-units emp-rad 0.25
                                        (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
                                          (define-values (shield-sum energy-sum score-sum prio? sh-psi-cnt)
                                            (for/fold ([sh-s : Float 0.0]
@@ -5439,39 +5611,56 @@
                          (hash-set! (spell-claims-ghost-cloak-frame claims) tag current-frame)
                          (spell-directive tag 'ghost 'cloak-ghost 'none 0 ux uy 'ghost-cloak)))
                   ;; 4. L31-P0-3 (`t04`): Step `2.2t` behind Marines ONLY if melee threat closes `< 1.8t`!
-                  (try-ghost-melee-step-back))])]
+                  (try-ghost-melee-step-back)
+                  ;; 5. W68-P0-3: Immediate cast-spent (<50e) 5.0t rear pullback & ready 4.2t rear standoff behind frontline
+                  (and (< en 50.0) ; physics: <50.0e Ghost cannot EMP or Snipe
+                       (any-unit-within? enemy-units ux uy 16.0 unit-combat-relevant?)
+                       (let-values ([(ok-r? rx ry proj)
+                                     (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                        #:home-x home-x #:home-y home-y
+                                                                        #:standoff-tiles CASTER-REAR-STANDOFF-SPENT-TILES)])
+                         (and ok-r?
+                              (> proj -4.5) ; physics: pull cast-spent Ghost back to 5.0t rear standoff
+                              (spell-directive tag 'ghost 'move 'kite 0 rx ry 'ghost-post-cast-rear-standoff))))
+                  (let-values ([(ok-s? rx ry proj)
+                                (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                   #:home-x home-x #:home-y home-y
+                                                                   #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
+                    (and ok-s?
+                         (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: keep Ghost >=3.5t behind frontline centroid
+                         (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
+                         (spell-directive tag 'ghost 'move 'kite 0 rx ry 'ghost-rear-standoff-leash))))])]
 
              ;; --- RAVEN ---
              [(raven)
-              ;; L51-2D (`t14`): Prioritize Interference Matrix (3747) on high-value mechanical
-              ;; targets (`<= 9.5t` general, `<= 13.5t` for Colossus/SiegedTank/Carrier/Tempest/
-              ;; Immortal/Disruptor/etc.) FIRST when `en >= 75`, and never spend energy below `75`
-              ;; on a 2nd/3rd Auto-Turret while an unclaimed un-Matrixed HV mech target is `<= 13.5t`!
+              ;; L51-2D (`t14`) + W68-P0-3: Prioritize Interference Matrix (3747) on high-value mechanical
+              ;; targets (`<= 10.5t` general = 9.0t cast + 1.5t approach, `<= 14.0t` for Colossus/SiegedTank/
+              ;; Tank/Carrier/Tempest/Immortal/Disruptor/Thor/BC/LiberatorAG) FIRST when `en >= 75`, and never
+              ;; spend energy below `75` on Auto-Turret while an unclaimed HV mech target is `<= 14.0t`!
               (define (raven-hv-mech-matrix-target? [e : Any]) : Boolean
                 (and (memq (uh-type e)
-                           '(colossus siege-tank-sieged carrier tempest immortal disruptor
-                             thor thor-ap battlecruiser mothership))
+                           '(colossus siege-tank-sieged siege-tank carrier tempest immortal disruptor
+                             thor thor-ap battlecruiser mothership liberator-ag))
                      (not (uh-hallucination? e))
                      (not (uh-has-buff? e 'interference-matrix))
                      (= (spell-unit-claim-count claims 'interference-matrix (uh-tag e) current-frame) 0)
                      (> (raven-matrix-weight e) 0.0)))
               (define hv-matrix-tgt-near?
                 (and interference-matrix-ok?
-                     (any-unit-within? enemy-units ux uy 13.5 raven-hv-mech-matrix-target?)))
+                     (any-unit-within? enemy-units ux uy 14.0 raven-hv-mech-matrix-target?))) ; physics: 14.0t pre-contact HV mech Matrix envelope
               (or
-               ;; 1. Interference Matrix (`energy >= 75`, `<= 9.5t` general / `<= 13.5t` HV mech, 1/target;
-               ;;    strictly gated on `interference-matrix-ok?` per SC2 5.0.14 StarportTechLab `807`!)
+               ;; 1. Interference Matrix (`energy >= 75`, `<= 10.5t` general / `<= 14.0t` HV mech, 1/target)
                (and interference-matrix-ok?
                     (>= en 75.0)
                     (let-values ([(ok? tgt _w)
                                   (best-unit-target
-                                   ux uy 13.5 enemy-units
+                                   ux uy 14.0 enemy-units ; physics: 14.0t pre-contact HV mech Matrix acquisition from rear standoff
                                    (lambda ([e : Any])
                                      (and (not (uh-hallucination? e))
                                           (not (uh-has-buff? e 'interference-matrix))
                                           (= (spell-unit-claim-count claims 'interference-matrix (uh-tag e) current-frame) 0)
                                           (> (raven-matrix-weight e) 0.0)
-                                          (or (<= (dist2 ux uy (uh-x e) (uh-y e)) 9.5)
+                                          (or (<= (dist2 ux uy (uh-x e) (uh-y e)) 10.5) ; physics: 9.0t Matrix cast + 1.5t pre-contact approach
                                               (raven-hv-mech-matrix-target? e))))
                                    (lambda ([e : Any]) (raven-matrix-weight e)))])
                       (and ok?
@@ -5601,7 +5790,37 @@
                                   [tx (clamp-coord (+ ux (* cast-d (/ dx d))))]
                                   [ty (clamp-coord (+ uy (* cast-d (/ dy d))))])
                              (and (spell-claim-point?! claims 'auto-turret tx ty 2.5 current-frame 64)
-                                  (spell-directive tag 'raven 'auto-turret 'point 0 tx ty 'raven-auto-turret)))))))]
+                                  (spell-directive tag 'raven 'auto-turret 'point 0 tx ty 'raven-auto-turret))))))
+                ;; 4. W68-P0-3: Immediate cast-spent (<50e/<75e) 5.0t rear pullback & ready 4.2t rear standoff behind frontline
+                ;;    (yields ONLY when Raven is AA-clear detecting a cloaked/burrowed enemy like burrowed Lurker/DT!)
+                (let ([aa-clear-stealth-detect?
+                       (and (any-unit-within? enemy-units ux uy 18.0
+                                              (lambda ([e : Any])
+                                                (or (uh-cloaked? e)
+                                                    (uh-burrowed? e)
+                                                    (not (not (memq (uh-type e)
+                                                                    '(lurker-burrowed lurker-mp-burrowed
+                                                                      widow-mine-burrowed dark-templar banshee)))))))
+                            (not (any-unit-within? all-enemies ux uy 16.0 enemy-anti-air-or-air-threat?)))])
+                  (and (not aa-clear-stealth-detect?)
+                       (or
+                        (and (< en 75.0) ; physics: <75.0e Raven lacks Matrix/AAM (and <50e lacks Auto-Turret)
+                             (any-unit-within? enemy-units ux uy 16.0 unit-combat-relevant?)
+                             (let-values ([(ok-r? rx ry proj)
+                                           (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                              #:home-x home-x #:home-y home-y
+                                                                              #:standoff-tiles CASTER-REAR-STANDOFF-SPENT-TILES)])
+                               (and ok-r?
+                                    (> proj -4.5) ; physics: pull cast-spent Raven back to 5.0t rear standoff
+                                    (spell-directive tag 'raven 'move 'kite 0 rx ry 'raven-post-cast-rear-standoff))))
+                        (let-values ([(ok-s? rx ry proj)
+                                      (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                         #:home-x home-x #:home-y home-y
+                                                                         #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
+                          (and ok-s?
+                               (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: keep Raven >=3.5t behind frontline centroid
+                               (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
+                               (spell-directive tag 'raven 'move 'kite 0 rx ry 'raven-rear-standoff-leash)))))))]
 
              ;; --- BATTLECRUISER ---
              [(battlecruiser)
@@ -6675,10 +6894,18 @@
                                                   (+ (sum-units-fl
                                                       non-int
                                                       (lambda ([e : Any])
+                                                        (define esym (uh-type e))
                                                         (define pack
                                                           (aoe-radius-packing-multiplier
-                                                           (unit-collision-radius (uh-type e)) storm-rad))
+                                                           (unit-collision-radius esym) storm-rad))
+                                                        (define bio-hydra-bonus
+                                                          (if (memq esym '(marine marauder ghost hydralisk
+                                                                           lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                                                           baneling zergling))
+                                                              15.0 ; governor-param: prioritize Bio/Hydra/Lurker opening Storm cluster
+                                                              0.0))
                                                         (+ (* 35.0 pack)
+                                                           bio-hydra-bonus
                                                            (* 0.08 (protoss-cached-hp e)))))
                                                      (if burn-int-ok? (* 28.0 (->float int-cnt)) 0.0))]
                                                  [(> acnt 0)
@@ -6771,24 +6998,74 @@
                                 (spell-claim-unit?! claims 'feedback (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
                                                     #:caster-tag tag)
                                 (spell-directive tag 'high-templar 'feedback 'unit (uh-tag tgt)
-                                                 (uh-x tgt) (uh-y tgt) 'ht-feedback))))))])]
+                                                 (uh-x tgt) (uh-y tgt) 'ht-feedback)))))
+                  ;; 3. W68-P0-3: Ready (>=50e) High Templar rear-standoff leash (4.2t ready / 5.0t <75e charging),
+                  ;;    yielding pre-Storm HTs (`not storm-ok?`) and excess <75e HTs (`>=4` HTs) to Phase B Archon merge!
+                  (and (or (>= en 75.0) ; physics: >=75.0e Storm-ready HT always holds rear standoff
+                           (and storm-ok? (>= en 50.0) (< (length friendly-hts) 4))) ; physics: charging Storm HT holds rear standoff
+                       (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
+                       (let-values ([(ok-s? rx ry proj)
+                                     (compute-pure-caster-rear-standoff
+                                      u ally-units enemy-units
+                                      #:home-x home-x #:home-y home-y
+                                      #:standoff-tiles (if (< en 75.0)
+                                                           CASTER-REAR-STANDOFF-SPENT-TILES
+                                                           CASTER-REAR-STANDOFF-DEFAULT-TILES))])
+                         (and ok-s?
+                              (> proj (if (< en 75.0) -4.5 (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES))) ; physics: pull <75e HT to 5.0t / ready HT behind -3.5t
+                              (spell-directive tag 'high-templar 'move 'kite 0 rx ry 'ht-rear-standoff-leash)))))] )]
 
              ;; --- ORACLE (#115 [P0] Strict 1-command-per-frame mutex + >=60f Pulsar dwell) ---
              [(oracle)
               (define-values (beam-on? dwell) (oracle-pulsar-beam-active? claims u current-frame))
-              ;; Law 2: Immediate Oracle AA lethality flee (aa_dps_in_9t * 2.5s >= 0.65 * ehp -> move kite away)
-              (define-values (aa-dps-in-9t aa-threats-9t)
-                (for/fold ([dps-sum : Float 0.0] [ths : (Listof Any) '()])
+              ;; Law 2 + W68-P0-3: Immediate Oracle AA firing-arc survival disengage:
+              ;; flee outside `air_range + 1.5t` when >=3 AA units target Oracle, shields drop <55% (<33/60)
+              ;; or hull damaged inside AA arc, or 2.5s AA burst >= 55% remaining Oracle EHP.
+              (: enemy-aa-range-vs-oracle (-> Any Float))
+              (define (enemy-aa-range-vs-oracle e)
+                (define d0 (enemy-aa-dps-vs-oracle e))
+                (if (<= d0 0.0)
+                    0.0
+                    (case (uh-type e)
+                      [(marine) 5.0] ; sc2-constant: Marine AA range 5.0t
+                      [(hydralisk stalker bunker auto-turret corruptor void-ray ghost battlecruiser) 6.0] ; sc2-constant: 6.0t AA range
+                      [(queen missile-turret spore-crawler photon-cannon cyclone) 7.0] ; sc2-constant: 7.0t AA range
+                      [(carrier) 8.0] ; sc2-constant: Carrier 8.0t leash
+                      [(viking viking-fighter) 9.0] ; sc2-constant: Viking Fighter 9.0t AA range
+                      [(thor) 10.0] ; sc2-constant: Thor 10.0t AA range
+                      [(thor-ap) 11.0] ; sc2-constant: Thor High-Impact 11.0t AA range
+                      [(tempest) 14.0] ; sc2-constant: Tempest 14.0t AA range
+                      [(phoenix sentry liberator widow-mine widow-mine-burrowed) 5.0] ; sc2-constant: 5.0t AA range
+                      [(archon mutalisk) 3.0] ; sc2-constant: 3.0t AA range
+                      [else (max 5.0 (safe-fl (hash-ref (cached-unit-combat-stats (uh-type e)) 'air-range (lambda () 6.0)) 6.0))])))
+              (define-values (aa-dps-in-9t aa-threats-9t aa-arc-cnt aa-arc-threats)
+                (for/fold ([dps-sum : Float 0.0] [ths : (Listof Any) '()] [acnt : Integer 0] [aths : (Listof Any) '()])
                           ([e (in-list all-enemies)]
-                           #:when (and (hash? e) (<= (dist2 ux uy (uh-x e) (uh-y e)) 9.0))) ; physics: 9.0t Queen/Turret AA lethality horizon
+                           #:when (hash? e))
                   (define d0 (enemy-aa-dps-vs-oracle e))
                   (if (> d0 0.0)
-                      (values (+ dps-sum d0) (cons e ths))
-                      (values dps-sum ths))))
+                      (let* ([dist-e (dist2 ux uy (uh-x e) (uh-y e))]
+                             [in-9t? (<= dist-e 9.0)] ; physics: 9.0t Queen/Turret AA lethality horizon
+                             [in-arc? (<= dist-e (+ (enemy-aa-range-vs-oracle e) 1.5))]) ; physics: air_range + 1.5t firing-arc envelope
+                        (values (if (or in-9t? in-arc?) (+ dps-sum d0) dps-sum)
+                                (if in-9t? (cons e ths) ths)
+                                (if in-arc? (+ acnt 1) acnt)
+                                (if in-arc? (cons e aths) aths)))
+                      (values dps-sum ths acnt aths))))
               (define oracle-ehp (max 1.0 (uh-total-hp u)))
+              (define oracle-max-sh (max 1.0 (safe-fl (dyn-hash-ref u 'max-shield (dyn-hash-ref u 'max-shields 60.0)) 60.0)))
+              (define oracle-max-hp (max 1.0 (safe-fl (dyn-hash-ref u 'max-hp 100.0) 100.0)))
+              (define oracle-cur-hp (safe-fl (dyn-hash-ref u 'hp 100.0) 100.0))
+              (define oracle-sh-dropped?
+                (or (< (/ sh oracle-max-sh) 0.55) ; physics: <55% shields (<33/60) inside AA firing arc
+                    (< oracle-cur-hp (* 0.99 oracle-max-hp)))) ; physics: hull damaged inside AA firing arc
+              (define aa-flee-threats (if (pair? aa-arc-threats) aa-arc-threats aa-threats-9t))
               (define aa-lethal-flee-dir : (Option spell-directive)
-                (and (>= (* aa-dps-in-9t 2.5) (* 0.65 oracle-ehp)) ; physics: 2.5s incoming AA burst >= 65% remaining Oracle EHP
-                     (let-values ([(rx ry) (safe-retreat-point ux uy aa-threats-9t home-x home-y 9.0)]) ; physics: 9.0t kite step out of AA zone
+                (and (pair? aa-flee-threats)
+                     (or (>= aa-arc-cnt 3) ; physics: >=3 enemy AA units inside air_range + 1.5t firing arc
+                         (and (> aa-arc-cnt 0) oracle-sh-dropped?) ; physics: shields/hull dropped inside AA firing arc
+                         (>= (* aa-dps-in-9t 2.5) (* 0.55 oracle-ehp))) ; physics: 2.5s AA burst >= 55% remaining Oracle EHP
+                     (let-values ([(rx ry) (safe-retreat-point ux uy aa-flee-threats home-x home-y 9.5)]) ; physics: 9.5t disengage cleanly outside AA arc
                        (spell-directive tag 'oracle 'move 'kite 0 rx ry 'oracle-aa-lethality-flee))))
               ;; Branch (a): Oracle Revelation (`energy >= 25`, `r=6.0 ttl=448`).
               ;; Loop 89 Track 2: Check Revelation EVEN while Pulsar Beam is ON and even when
@@ -7276,37 +7553,58 @@
                      (not (spellcaster-channel-protected? u))
                      (not (eq? (dyn-hash-ref u 'nova-ready? #t) #f))
                      (<= (safe-int (dyn-hash-ref u 'nova-cooldown 0) 0) 0)))
-              (and nova-ready?
-                   (disruptor-nova-stagger-ready? claims current-frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #f)
-                   (let-values ([(ok? nx ny _s)
-                                     (best-enemy-cluster
-                                  ux uy 12.5 enemy-units 1.5 0.25
-                                  (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
-                                    (define ground-cl
-                                      (for/list : (Listof Any) ([e (in-list cl)]
-                                                                #:when (not (uh-flying? e)))
-                                        e))
-                                    (define n-gr (length ground-cl))
-                                    (define hv?
-                                      (and (< n-gr 2)
-                                           (for/or : Boolean ([e (in-list ground-cl)])
-                                             (and (memq (uh-type e) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed colossus ravager marauder stalker))
-                                                  #t))))
-                                    (if (and (or (>= n-gr 2) hv?)
-                                             (not (spell-point-claimed? claims 'purification-nova cx cy 2.0 current-frame))
-                                             (count-within-at-most?
-                                              ally-units cx cy 1.5 1
-                                              (lambda ([a : Any]) (and (not (uh-flying? a)) (not (uh-hallucination? a))))))
-                                        (+ (* 40.0 (->float n-gr))
-                                           (* 0.1 (sum-units-fl ground-cl protoss-cached-hp)))
-                                        0.0)))])
-                     (and ok?
-                          (disruptor-nova-stagger-ready? claims current-frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #t)
-                          (spell-claim-point?! claims 'purification-nova nx ny 2.0 current-frame 31)
-                          (begin
-                            (hash-set! disruptor-nova-ht tag (+ current-frame disruptor-nova-cd-frames))
-                            (spell-directive tag 'disruptor 'purification-nova 'point 0 nx ny
-                                             'disruptor-nova-stagger-clump)))))]
+              (or
+               (and nova-ready?
+                    (disruptor-nova-stagger-ready? claims current-frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #f)
+                    (let-values ([(ok? nx ny _s)
+                                  (best-enemy-cluster
+                                   ux uy 13.5 enemy-units 1.5 0.25 ; physics: 13.0t Purification Nova max standoff + 0.5t cluster margin
+                                   (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
+                                     (define ground-cl
+                                       (for/list : (Listof Any) ([e (in-list cl)]
+                                                                 #:when (not (uh-flying? e)))
+                                         e))
+                                     (define n-gr (length ground-cl))
+                                     (define hv?
+                                       (and (< n-gr 2)
+                                            (for/or : Boolean ([e (in-list ground-cl)])
+                                              (and (memq (uh-type e) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed colossus ravager marauder stalker))
+                                                   #t))))
+                                     (if (and (or (>= n-gr 2) hv?)
+                                              (not (spell-point-claimed? claims 'purification-nova cx cy 2.0 current-frame))
+                                              (count-within-at-most?
+                                               ally-units cx cy 1.5 1
+                                               (lambda ([a : Any]) (and (not (uh-flying? a)) (not (uh-hallucination? a))))))
+                                         (+ (* 40.0 (->float n-gr))
+                                            (* 0.1 (sum-units-fl ground-cl protoss-cached-hp)))
+                                         0.0)))])
+                      (and ok?
+                           (disruptor-nova-stagger-ready? claims current-frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #t)
+                           (spell-claim-point?! claims 'purification-nova nx ny 2.0 current-frame 31)
+                           (begin
+                             (hash-set! disruptor-nova-ht tag (+ current-frame disruptor-nova-cd-frames))
+                             (spell-directive tag 'disruptor 'purification-nova 'point 0 nx ny
+                                              'disruptor-nova-stagger-clump)))))
+               ;; W68-P0-3: On-cooldown Disruptor immediate 5.0t rear pullback & ready 4.2t rear standoff
+               (and (not nova-ready?)
+                    (not (spellcaster-channel-protected? u))
+                    (any-unit-within? enemy-units ux uy 16.0 unit-combat-relevant?)
+                    (let-values ([(ok-r? rx ry proj)
+                                  (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                     #:home-x home-x #:home-y home-y
+                                                                     #:standoff-tiles CASTER-REAR-STANDOFF-SPENT-TILES)])
+                      (and ok-r?
+                           (> proj -4.5) ; physics: pull on-cooldown Disruptor back to 5.0t rear standoff
+                           (spell-directive tag 'disruptor 'move 'kite 0 rx ry 'disruptor-post-cast-rear-standoff))))
+               (and (not (spellcaster-channel-protected? u))
+                    (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
+                    (let-values ([(ok-s? rx ry proj)
+                                  (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                     #:home-x home-x #:home-y home-y
+                                                                     #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
+                      (and ok-s?
+                           (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: keep Disruptor >=3.5t behind frontline centroid
+                           (spell-directive tag 'disruptor 'move 'kite 0 rx ry 'disruptor-rear-standoff-leash)))))]
 
              [else #f]))
          (if dir
@@ -7465,77 +7763,111 @@
                [else
                 (loop-r (cdr rem) acc (cons ht keep-rev) recharged?)])]))))
 
-  (if (null? mergeable-dry-hts)
-      (reverse recharge-dirs-rev)
-      (let-values ([(final-rev _paired)
-                    (let loop : (Values (Listof spell-directive) (Listof Integer))
-                         ([rem : (Listof Any) mergeable-dry-hts]
-                          [acc : (Listof spell-directive) recharge-dirs-rev]
-                          [seen : (Listof Integer) used-tags])
-                      (cond
-                        [(null? rem) (values acc seen)]
-                        [else
-                         (define ht1 (car rem))
-                         (define t1 (uh-tag ht1))
-                         (cond
-                           [(memv t1 seen) (loop (cdr rem) acc seen)]
-                           [else
-                            (define x1 (uh-x ht1))
-                            (define y1 (uh-y ht1))
-                            ;; Find closest mergeable HT partner within 20.0 tiles
-                            (define-values (partner best-d)
-                              (for/fold ([best : Any #f]
-                                         [bd : Float 20.001])
-                                        ([cand (in-list (cdr rem))])
-                                (define ctag (uh-tag cand))
-                                (if (memv ctag seen)
-                                    (values best bd)
-                                    (let ([d (dist2 x1 y1 (uh-x cand) (uh-y cand))])
-                                      (if (< d bd)
-                                          (values cand d)
-                                          (values best bd))))))
-                            (cond
-                              [(and (hash? partner)
-                                    (or (and (<= best-d 14.0) ; physics: <= 14.0t EMP'd / post-Storm (< 50e) Templars merge promptly in all postures
-                                             (< (uh-energy ht1) 50.0) ; physics: < 50.0 energy dry Templar
-                                             (< (uh-energy partner) 50.0)) ; physics: < 50.0 energy dry partner
-                                        (and excess-ht-stockpile? ; W58-P1-4A: excess >=4 HT stockpile merges <75e pairs promptly
-                                             (<= best-d 14.0) ; physics: <= 14.0t Archon pair merge radius
-                                             (< (uh-energy ht1) 75.0)
-                                             (< (uh-energy partner) 75.0))
-                                        (and real-unresearched-storm? ; physics: pre-Storm (<= 74e) HT pair merges in <= 8.5t combat
-                                             (<= (uh-energy ht1) 74.0)
-                                             (<= (uh-energy partner) 74.0))
-                                        (let ([mx (* 0.5 (+ x1 (uh-x partner)))]
-                                              [my (* 0.5 (+ y1 (uh-y partner)))])
-                                          (not (any-unit-within?
-                                                all-enemies mx my 8.5
-                                                (lambda ([e : Any])
-                                                  (and (sc2-enemy-unit-targetable? e)
-                                                       (unit-combat-relevant? e))))))))
-                               (define t2 (uh-tag partner))
-                               (define mx (* 0.5 (+ x1 (uh-x partner))))
-                               (define my (* 0.5 (+ y1 (uh-y partner))))
-                               (hash-set! (spell-claims-ht-merge-lock-until claims) t1 (+ current-frame HT-POST-STORM-ARCHON-MERGE-WINDOW-FRAMES))
-                               (hash-set! (spell-claims-ht-merge-lock-until claims) t2 (+ current-frame HT-POST-STORM-ARCHON-MERGE-WINDOW-FRAMES))
-                               (loop (cdr rem)
-                                     (cons (spell-directive t1 'high-templar 'morph-archon 'pair t2 mx my
-                                                            'ht-post-storm-archon-merge)
-                                           acc)
-                                     (cons t1 (cons t2 seen)))]
-                              [else
-                               ;; Unpaired dry HT: only kite if not inside an active merge lock and threatened
-                               (define merge-until (hash-ref (spell-claims-ht-merge-lock-until claims) t1 (lambda () -1)))
-                               (define threatened? (any-unit-within? all-enemies x1 y1 10.0 sc2-enemy-unit-targetable?))
-                               (if (and (>= current-frame merge-until) threatened?)
-                                   (let-values ([(rx ry) (safe-retreat-point x1 y1 all-enemies home-x home-y 8.0)])
-                                     (loop (cdr rem)
-                                           (cons (spell-directive t1 'high-templar 'move 'kite 0 rx ry
-                                                                  'ht-unpaired-dry-kite)
-                                                 acc)
-                                           (cons t1 seen)))
-                                   (loop (cdr rem) acc (cons t1 seen)))])])]))])
-        (reverse final-rev)))))
+  (define-values (phase-b-rev phase-b-seen)
+    (if (null? mergeable-dry-hts)
+        (values recharge-dirs-rev used-tags)
+        (let loop : (Values (Listof spell-directive) (Listof Integer))
+             ([rem : (Listof Any) mergeable-dry-hts]
+              [acc : (Listof spell-directive) recharge-dirs-rev]
+              [seen : (Listof Integer) used-tags])
+          (cond
+            [(null? rem) (values acc seen)]
+            [else
+             (define ht1 (car rem))
+             (define t1 (uh-tag ht1))
+             (cond
+               [(memv t1 seen) (loop (cdr rem) acc seen)]
+               [else
+                (define x1 (uh-x ht1))
+                (define y1 (uh-y ht1))
+                ;; Find closest mergeable HT partner within 20.0 tiles
+                (define-values (partner best-d)
+                  (for/fold ([best : Any #f]
+                             [bd : Float 20.001])
+                            ([cand (in-list (cdr rem))])
+                    (define ctag (uh-tag cand))
+                    (if (memv ctag seen)
+                        (values best bd)
+                        (let ([d (dist2 x1 y1 (uh-x cand) (uh-y cand))])
+                          (if (< d bd)
+                              (values cand d)
+                              (values best bd))))))
+                (cond
+                  [(and (hash? partner)
+                        (or (and (<= best-d 14.0) ; physics: <= 14.0t EMP'd / post-Storm (< 50e) Templars merge promptly in all postures
+                                 (< (uh-energy ht1) 50.0) ; physics: < 50.0 energy dry Templar
+                                 (< (uh-energy partner) 50.0)) ; physics: < 50.0 energy dry partner
+                            (and excess-ht-stockpile? ; W58-P1-4A: excess >=4 HT stockpile merges <75e pairs promptly
+                                 (<= best-d 14.0) ; physics: <= 14.0t Archon pair merge radius
+                                 (< (uh-energy ht1) 75.0)
+                                 (< (uh-energy partner) 75.0))
+                            (and real-unresearched-storm? ; physics: pre-Storm (<= 74e) HT pair merges in <= 8.5t combat
+                                 (<= (uh-energy ht1) 74.0)
+                                 (<= (uh-energy partner) 74.0))
+                            (let ([mx (* 0.5 (+ x1 (uh-x partner)))]
+                                  [my (* 0.5 (+ y1 (uh-y partner)))])
+                              (not (any-unit-within?
+                                    all-enemies mx my 8.5
+                                    (lambda ([e : Any])
+                                      (and (sc2-enemy-unit-targetable? e)
+                                           (unit-combat-relevant? e))))))))
+                   (define t2 (uh-tag partner))
+                   (define mx (* 0.5 (+ x1 (uh-x partner))))
+                   (define my (* 0.5 (+ y1 (uh-y partner))))
+                   (hash-set! (spell-claims-ht-merge-lock-until claims) t1 (+ current-frame HT-POST-STORM-ARCHON-MERGE-WINDOW-FRAMES))
+                   (hash-set! (spell-claims-ht-merge-lock-until claims) t2 (+ current-frame HT-POST-STORM-ARCHON-MERGE-WINDOW-FRAMES))
+                   (loop (cdr rem)
+                         (cons (spell-directive t1 'high-templar 'morph-archon 'pair t2 mx my
+                                                'ht-post-storm-archon-merge)
+                               acc)
+                         (cons t1 (cons t2 seen)))]
+                  [else
+                   ;; Unpaired dry HT: pull back to 5.0t rear standoff behind frontline (or safe retreat if isolated)
+                   (define merge-until (hash-ref (spell-claims-ht-merge-lock-until claims) t1 (lambda () -1)))
+                   (define threatened? (any-unit-within? all-enemies x1 y1 14.0 sc2-enemy-unit-targetable?)) ; physics: 14.0t threat pullback horizon
+                   (if (and (>= current-frame merge-until) threatened?)
+                       (let-values ([(ok-r? rx ry proj)
+                                     (compute-pure-caster-rear-standoff ht1 ally-units enemy-units
+                                                                        #:home-x home-x #:home-y home-y
+                                                                        #:standoff-tiles CASTER-REAR-STANDOFF-SPENT-TILES)])
+                         (if (and ok-r? (> proj -4.5)) ; physics: pull spent HT back to 5.0t rear standoff
+                             (loop (cdr rem)
+                                   (cons (spell-directive t1 'high-templar 'move 'kite 0 rx ry
+                                                          'ht-post-cast-rear-standoff)
+                                         acc)
+                                   (cons t1 seen))
+                             (if (any-unit-within? all-enemies x1 y1 10.0 sc2-enemy-unit-targetable?)
+                                 (let-values ([(rx2 ry2) (safe-retreat-point x1 y1 all-enemies home-x home-y 8.0)])
+                                   (loop (cdr rem)
+                                         (cons (spell-directive t1 'high-templar 'move 'kite 0 rx2 ry2
+                                                                'ht-unpaired-dry-kite)
+                                               acc)
+                                         (cons t1 seen)))
+                                 (loop (cdr rem) acc (cons t1 seen)))))
+                       (loop (cdr rem) acc (cons t1 seen)))])])]))))
+  ;; W68-P0-3: Any remaining unmerged cast-spent (<50e, incl. 35..49.9e post-Storm) HT pulls back immediately to 5.0t rear standoff
+  (define final-with-spent-ht-rev
+    (for/fold ([acc : (Listof spell-directive) phase-b-rev])
+              ([ht (in-list friendly-hts)]
+               #:when (and (hash? ht)
+                           (> (uh-tag ht) 0)
+                           (not (memv (uh-tag ht) phase-b-seen))
+                           (not (uh-hallucination? ht))
+                           (not (spellcaster-channel-protected? ht))
+                           (< (uh-energy ht) 50.0))) ; physics: <50.0e cast-spent HT cannot Storm or Feedback
+      (define tid (uh-tag ht))
+      (define merge-until (hash-ref (spell-claims-ht-merge-lock-until claims) tid (lambda () -1)))
+      (if (and (>= current-frame merge-until)
+               (any-unit-within? enemy-units (uh-x ht) (uh-y ht) 16.0 unit-combat-relevant?))
+          (let-values ([(ok-r? rx ry proj)
+                        (compute-pure-caster-rear-standoff ht ally-units enemy-units
+                                                           #:home-x home-x #:home-y home-y
+                                                           #:standoff-tiles CASTER-REAR-STANDOFF-SPENT-TILES)])
+            (if (and ok-r? (> proj -4.5)) ; physics: pull cast-spent HT back to 5.0t rear standoff
+                (cons (spell-directive tid 'high-templar 'move 'kite 0 rx ry 'ht-post-cast-rear-standoff) acc)
+                acc))
+          acc)))
+  (reverse final-with-spent-ht-rev)))
 
 ;; Plan #115-calibrated Protoss spellcaster micro (`sentry`, `high-templar`, `oracle`)
 ;; enforcing Sentry `246f` GS / `~27f` Force Field stagger / `<1.8` ally trap guard,

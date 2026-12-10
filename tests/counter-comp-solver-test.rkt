@@ -7697,6 +7697,182 @@
               (format "w67-p0-2c2: Negative control - >= 3 Battlecruisers (even with 24 Marines) keeps Tempest strongly boosted > 14% (mix=~a)"
                       mix-w67-bc)))
 
+;; =============================================================================
+;; Wave 68 Lane W68-P1-4: 3 Verified Unfixed W66 Comp Leaks
+;;   1. PvZ Phoenix Cap (<= 2.0x Muta supply; decays to 0 vs >= 65% Lurker/Hydra/Roach)
+;;   2. ZvT Anti-Bio Lurker Floor (>= 6 Rax / Bio-heavy) & Cumulative Viking+Thor Hive Ultra Pivot
+;;   3. ZvP Anti-Immortal Weighting (>= 6 Immortals: down-weight Roach/Ultra, boost Lurker/BL/Viper)
+;; =============================================================================
+(let ()
+  ;; (1) PvZ Phoenix Cap (#5190759: 7 Mutas + 20 Lurkers + 10 Hydras -> >= 65% ground -> 0 Phoenix!)
+  (define p-w68-pvz-rdy
+    (hasheq 'nexus 4 'pylon 18 'gateway 8 'warp-gate 8 'cybernetics-core 1
+            'twilight-council 1 'templar-archive 1 'robotics-facility 2 'robotics-bay 1
+            'stargate 2 'fleet-beacon 1 'forge 2 'assimilator 8))
+  (define owm-w68-pvz-lurk
+    (mk-owm-summary #:frame 18000 #:enemy-race 'Zerg #:confirmed-bases 5 #:req-aa? #t #:req-det? #t
+                    #:believed-army-sup 104 #:believed-army-val 8600
+                    #:known-units (hasheq 'mutalisk 7 'lurker-burrowed 20 'hydralisk 10 'roach 6)
+                    #:known-bldgs (hasheq 'hive 1 'hatchery 4 'spire 1 'lurker-den 1 'hydralisk-den 1)))
+  (define st-w68-phx1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w68-phx1 #t)
+  (define out-w68-phx1
+    (step-macro-engine!
+     st-w68-phx1
+     (mk-step-input #:frame 18000 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 720 #:gas 480 #:supply-used 136 #:supply-cap 194
+                    #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs p-w68-pvz-rdy
+                    #:open-slots (hasheq 'warp-gate 6 'robotics-facility 2 'stargate 2 'worker 66)
+                    #:units (hasheq 'probe 66 'zealot 10 'stalker 8 'immortal 4 'colossus 2 'high-templar 4 'phoenix 4 'observer 2)
+                    #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance psi-storm)
+                    #:owm owm-w68-pvz-lurk)))
+  (define mix-w68-phx1 (macro-step-output-comp-mix out-w68-phx1))
+  (check-true (and (= (hash-ref mix-w68-phx1 'phoenix 0.0) 0.0)
+                   (not (orders-have-sym? (macro-step-output-orders out-w68-phx1) 'phoenix)))
+              (format "w68-p1-4a1: PvZ vs 7 Mutas + 20 Lurkers + 10 Hydras decays Phoenix share to 0 & emits 0 Phoenix orders (mix=~a)"
+                      mix-w68-phx1))
+
+  ;; (1b) PvZ Phoenix <= 2.0x Muta supply cap: 7 Mutas (14 sup) + 14 live Phoenixes (28 sup = 2.0x) -> 0 new Phoenixes!
+  (define owm-w68-pvz-muta7
+    (mk-owm-summary #:frame 11000 #:enemy-race 'Zerg #:confirmed-bases 3 #:req-aa? #t
+                    #:believed-army-sup 26 #:believed-army-val 2200
+                    #:known-units (hasheq 'mutalisk 7 'zergling 24)
+                    #:known-bldgs (hasheq 'lair 1 'hatchery 2 'spire 1 'spawning-pool 1)))
+  (define st-w68-phx2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w68-phx2 #t)
+  (define out-w68-phx2
+    (step-macro-engine!
+     st-w68-phx2
+     (mk-step-input #:frame 11000 #:race 'Protoss #:enemy-race 'Zerg
+                    #:minerals 520 #:gas 360 #:supply-used 112 #:supply-cap 160
+                    #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs p-w68-pvz-rdy
+                    #:open-slots (hasheq 'warp-gate 6 'stargate 2 'robotics-facility 1 'worker 52)
+                    #:units (hasheq 'probe 52 'zealot 8 'stalker 6 'immortal 2 'phoenix 14 'observer 1)
+                    #:researched-upgrades '(warp-gate-research charge blink)
+                    #:owm owm-w68-pvz-muta7)))
+  (check-true (and (= (hash-ref (macro-step-output-comp-mix out-w68-phx2) 'phoenix 0.0) 0.0)
+                   (not (orders-have-sym? (macro-step-output-orders out-w68-phx2) 'phoenix)))
+              (format "w68-p1-4a2: PvZ with 14 live Phoenixes (=2.0x 7 Mutas) caps Phoenix to 0 new orders (mix=~a, ords=~a)"
+                      (macro-step-output-comp-mix out-w68-phx2)
+                      (map macro-order-sym (macro-step-output-orders out-w68-phx2))))
+
+  ;; (2a) ZvT Anti-Bio Lurker Floor (#5192121): 9-Rax Terran Bio guarantees HydraDen -> LurkerDen & Lurker comp share!
+  (define owm-w68-9rax
+    (mk-owm-summary #:frame 10800 #:enemy-race 'Terran #:confirmed-bases 3
+                    #:believed-army-sup 64 #:believed-army-val 4200
+                    #:known-units (hasheq 'marine 36 'marauder 10 'medivac 4)
+                    #:known-bldgs (hasheq 'orbital-command 3 'barracks 9 'starport 1)))
+  (define st-w68-9rax1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w68-9rax1 #t)
+  (define out-w68-9rax-hd
+    (step-macro-engine!
+     st-w68-9rax1
+     (mk-step-input #:frame 10800 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 260 #:supply-used 104 #:supply-cap 140 #:larva-count 4
+                    #:mineral-harvesters 42 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'baneling-nest 1 'evolution-chamber 2 'extractor 5)
+                    #:open-slots (hasheq 'larva 4 'worker 54 'townhall-any 3)
+                    #:units (hasheq 'drone 54 'queen 4 'zergling 32 'baneling 12 'overlord 14)
+                    #:researched-upgrades '(metabolic-boost centrifical-hooks zerg-melee-weapons-1 zerg-ground-armor-1)
+                    #:owm owm-w68-9rax)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w68-9rax-hd) 'hydralisk-den)
+                  (reservations-have-sym? (macro-step-output-reservations out-w68-9rax-hd) 'hydralisk-den))
+              (format "w68-p1-4b1: ZvT vs 9-Rax Bio with ready Lair immediately unlocks HydraliskDen (ords=~a, resv=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w68-9rax-hd))
+                      (macro-step-output-reservations out-w68-9rax-hd)))
+  (define st-w68-9rax2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w68-9rax2 #t)
+  (define out-w68-9rax-ld
+    (step-macro-engine!
+     st-w68-9rax2
+     (mk-step-input #:frame 11400 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 280 #:supply-used 112 #:supply-cap 150 #:larva-count 4
+                    #:mineral-harvesters 44 #:gas-harvesters 14
+                    #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'baneling-nest 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 6)
+                    #:open-slots (hasheq 'larva 4 'worker 58 'townhall-any 3)
+                    #:units (hasheq 'drone 58 'queen 4 'zergling 28 'baneling 10 'hydralisk 6 'overlord 16)
+                    #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines muscular-augments)
+                    #:owm owm-w68-9rax)))
+  (check-true (and (or (orders-have-sym? (macro-step-output-orders out-w68-9rax-ld) 'lurker-den)
+                       (reservations-have-sym? (macro-step-output-reservations out-w68-9rax-ld) 'lurker-den))
+                   (>= (hash-ref (macro-step-output-comp-mix out-w68-9rax-ld) 'lurker 0.0) 0.14))
+              (format "w68-p1-4b2: ZvT vs 9-Rax Bio with ready HydraDen unlocks LurkerDen and sets Lurker share >= 0.14 (mix=~a, ords=~a)"
+                      (macro-step-output-comp-mix out-w68-9rax-ld)
+                      (map macro-order-sym (macro-step-output-orders out-w68-9rax-ld))))
+
+  ;; (2b) ZvT Cumulative-Viking/Thor Hive Ultra Pivot (#5190953): only 4 Vikings alive simultaneously (< 14),
+  ;;      plus 16 cumulative Vikings killed & 4 Thors + Marines -> triggers Hive Ultralisk pivot!
+  (define z-w68-hive-rdy
+    (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1 'hydralisk-den 1 'lurker-den 1
+            'infestation-pit 1 'ultralisk-cavern 1 'spire 1 'greater-spire 1 'evolution-chamber 2
+            'extractor 8 'spore-crawler 4))
+  (define owm-w68-cum-vik
+    (mk-owm-summary #:frame 21000 #:enemy-race 'Terran #:confirmed-bases 5 #:req-aa? #t
+                    #:believed-army-sup 86 #:believed-army-val 6800
+                    #:known-units (hasheq 'viking-fighter 4 'thor 4 'marine 24 'medivac 3)
+                    #:known-bldgs (hasheq 'orbital-command 5 'barracks 6 'factory 3 'starport 2)))
+  (define st-w68-cum (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w68-cum #t)
+  (define out-w68-cum
+    (step-macro-engine!
+     st-w68-cum
+     (mk-step-input #:frame 21000 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 1100 #:gas 450 #:supply-used 148 #:supply-cap 200 #:larva-count 8
+                    #:mineral-harvesters 48 #:gas-harvesters 20
+                    #:ready-bldgs z-w68-hive-rdy
+                    #:open-slots (hasheq 'larva 8 'worker 68 'townhall-any 5)
+                    #:units (hasheq 'drone 68 'queen 5 'zergling 20 'hydralisk 10 'lurker 4 'ultralisk 0 'overlord 18 'overseer 2)
+                    #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines muscular-augments
+                                            chitinous-plating anabolic-synthesis zerg-melee-weapons-3 zerg-ground-armor-3
+                                            zerg-missile-weapons-1 seismic-spines adaptive-talons)
+                    #:anchors-xy (hasheq 'enemy-vikings-killed 16 'enemy-thors-killed 10)
+                    #:owm owm-w68-cum-vik)))
+  (define mix-w68-cum (macro-step-output-comp-mix out-w68-cum))
+  (check-true (and (= (hash-ref mix-w68-cum 'brood-lord 0.0) 0.0)
+                   (>= (hash-ref mix-w68-cum 'ultralisk 0.0) 0.20)
+                   (orders-have-sym? (macro-step-output-orders out-w68-cum) 'ultralisk))
+              (format "w68-p1-4b3: ZvT Hive vs 4 live (20 cum) Vikings + Thors + Bio triggers Ultralisk pivot & trains Ultralisk (mix=~a, ords=~a)"
+                      mix-w68-cum (map macro-order-sym (macro-step-output-orders out-w68-cum))))
+
+  ;; (3) ZvP Anti-Immortal Weighting (#5192212): vs >= 6 Immortals (10 Immortals + 6 Archons + 8 HT),
+  ;;     down-weight Armored Roach & Ultralisk (<= 0.06 each) and boost Lurker + BroodLord + Viper!
+  (define owm-w68-zvp-imm
+    (mk-owm-summary #:frame 18000 #:enemy-race 'Protoss #:confirmed-bases 4
+                    #:believed-army-sup 112 #:believed-army-val 9800
+                    #:known-units (hasheq 'immortal 10 'archon 6 'high-templar 8 'zealot 12)
+                    #:known-bldgs (hasheq 'nexus 4 'gateway 10 'robotics-facility 2 'templar-archive 1)))
+  (define st-w68-imm (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w68-imm #t)
+  (define out-w68-imm
+    (step-macro-engine!
+     st-w68-imm
+     (mk-step-input #:frame 18000 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 820 #:gas 540 #:supply-used 142 #:supply-cap 194 #:larva-count 8
+                    #:mineral-harvesters 46 #:gas-harvesters 18
+                    #:ready-bldgs (hash-set z-w68-hive-rdy 'roach-warren 1)
+                    #:open-slots (hasheq 'larva 8 'worker 64 'townhall-any 5 'hydralisk 8 'corruptor 4)
+                    #:units (hasheq 'drone 64 'queen 5 'roach 6 'hydralisk 8 'lurker 2 'corruptor 4 'viper 1 'ultralisk 0 'overlord 18)
+                    #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments adaptive-talons seismic-spines
+                                            zerg-missile-weapons-3 zerg-ground-armor-3)
+                    #:owm owm-w68-zvp-imm)))
+  (define mix-w68-imm (macro-step-output-comp-mix out-w68-imm))
+  (define anti-imm-trio (+ (hash-ref mix-w68-imm 'lurker 0.0)
+                           (hash-ref mix-w68-imm 'brood-lord 0.0)
+                           (hash-ref mix-w68-imm 'viper 0.0)))
+  (check-true (and (<= (hash-ref mix-w68-imm 'roach 0.0) 0.0601)
+                   (<= (hash-ref mix-w68-imm 'ultralisk 0.0) 0.0601)
+                   (>= (hash-ref mix-w68-imm 'lurker 0.0) 0.14)
+                   (>= (hash-ref mix-w68-imm 'brood-lord 0.0) 0.14)
+                   (> (hash-ref mix-w68-imm 'viper 0.0) 0.06)
+                   (>= anti-imm-trio 0.50))
+              (format "w68-p1-4c1: ZvP vs 10 Immortals down-weights Roach/Ultra <= 6% and boosts Lurker+BL+Viper >= 50% (trio=~a, mix=~a)"
+                      anti-imm-trio mix-w68-imm))
+  (check-false (zvp-heavy-immortal-comp? 'Zerg 'Protoss (hasheq 'immortal 2.0 'zealot 12.0 'stalker 8.0))
+               "w68-p1-4c2: Negative control - ZvP vs 2 Immortals does not trigger heavy-Immortal suppression"))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

@@ -313,7 +313,54 @@
                                   #:enemy-upgrades '(stimpack terran-infantry-weapons-1)))
      (define mean-ms (/ (- (current-inexact-milliseconds) t0) 400.0))
      (check-true (< mean-ms 0.12)
-                 (format "Expected < 0.12 ms per 16-step rollout, got ~a ms" mean-ms)))))
+                 (format "Expected < 0.12 ms per 16-step rollout, got ~a ms" mean-ms)))
+
+   (test-case "8. W68-P0-2: Narrow single-angle frontal ground charges penalized vs multi-angle flanks against Sieged Tanks, Burrowed Lurkers & Liberator-AG"
+     ;; (a) Entrenched Sieged Tanks: narrow frontal Roach column vs 2-angle north/south surround at identical 12.0t range
+     (define tanks-4 (append (mk-many 'siege-tank-sieged 4 112.0 100.0 1.2)
+                             (mk-many 'marine 6 111.0 100.0 1.2)))
+     (define roach-front (mk-many 'roach 16 100.0 100.0 1.2))
+     (define roach-flank (append (mk-many 'roach 8 112.0 88.0 1.2)
+                                 (mk-many 'roach 8 112.0 112.0 1.2)))
+     (define v-tk-front (simulate-squad-engagement roach-front tanks-4))
+     (define v-tk-flank (simulate-squad-engagement roach-flank tanks-4))
+     (check-true (fl< (sim-verdict-trade-ratio v-tk-front) (sim-verdict-trade-ratio v-tk-flank))
+                 (format "W68-P0-2: Narrow frontal Roach charge into Sieged Tanks (tr=~a) must trade strictly worse than 2-angle flank (tr=~a)"
+                         (sim-verdict-trade-ratio v-tk-front) (sim-verdict-trade-ratio v-tk-flank)))
+     (check-true (fl< (sim-verdict-commit-net-delta v-tk-front) (sim-verdict-commit-net-delta v-tk-flank))
+                 "W68-P0-2: Narrow frontal Roach charge into Sieged Tanks must have strictly worse commit-net-delta than 2-angle flank")
+
+     ;; (b) Entrenched Burrowed Lurkers: narrow frontal Bio column vs 2-angle surround at identical 10.5t range
+     (define lurkers-4 (append (for/list ([i (in-range 4)])
+                                 (mk-u 'lurker-burrowed (+ 110.5 (* 0.4 i)) (+ 99.5 (* 0.3 i)) #:burrowed? #t))
+                               (mk-many 'hydralisk 6 111.5 100.0 1.2)))
+     (define bio-front (append (mk-many 'marine 14 100.0 100.0 1.2)
+                               (mk-many 'marauder 6 99.5 100.0 1.2)))
+     (define bio-flank (append (mk-many 'marine 7 110.5 89.5 1.2)
+                               (mk-many 'marauder 3 110.5 89.0 1.2)
+                               (mk-many 'marine 7 110.5 110.5 1.2)
+                               (mk-many 'marauder 3 110.5 111.0 1.2)))
+     (define v-lk-front (simulate-squad-engagement bio-front lurkers-4))
+     (define v-lk-flank (simulate-squad-engagement bio-flank lurkers-4))
+     (check-true (fl< (sim-verdict-trade-ratio v-lk-front) (sim-verdict-trade-ratio v-lk-flank))
+                 (format "W68-P0-2: Narrow frontal Bio charge into Burrowed Lurkers (tr=~a) must trade strictly worse than 2-angle flank (tr=~a)"
+                         (sim-verdict-trade-ratio v-lk-front) (sim-verdict-trade-ratio v-lk-flank)))
+     (check-true (fl< (sim-verdict-commit-net-delta v-lk-front) (sim-verdict-commit-net-delta v-lk-flank))
+                 "W68-P0-2: Narrow frontal Bio charge into Burrowed Lurkers must have strictly worse commit-net-delta than 2-angle flank")
+
+     ;; (c) Entrenched Liberator-AG freedom zone: narrow frontal Stalker column vs 2-angle surround at identical 10.0t range
+     (define libs-4 (append (mk-many 'liberator-ag 4 110.0 100.0 1.2)
+                            (mk-many 'marine 6 110.5 100.0 1.2)))
+     (define stk-front (mk-many 'stalker 14 100.0 100.0 1.2))
+     (define stk-flank (append (mk-many 'stalker 7 110.0 90.0 1.2)
+                               (mk-many 'stalker 7 110.0 110.0 1.2)))
+     (define v-lb-front (simulate-squad-engagement stk-front libs-4))
+     (define v-lb-flank (simulate-squad-engagement stk-flank libs-4))
+     (check-true (fl< (sim-verdict-trade-ratio v-lb-front) (sim-verdict-trade-ratio v-lb-flank))
+                 (format "W68-P0-2: Narrow frontal Stalker charge into Liberator-AG (tr=~a) must trade strictly worse than 2-angle flank (tr=~a)"
+                         (sim-verdict-trade-ratio v-lb-front) (sim-verdict-trade-ratio v-lb-flank)))
+     (check-true (fl< (sim-verdict-commit-net-delta v-lb-front) (sim-verdict-commit-net-delta v-lb-flank))
+                 "W68-P0-2: Narrow frontal Stalker charge into Liberator-AG must have strictly worse commit-net-delta than 2-angle flank"))))
 
 (define fail-cnt (run-tests w40-combat-sim-turtle-suite))
 (unless (zero? fail-cnt)

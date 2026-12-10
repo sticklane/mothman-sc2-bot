@@ -43,6 +43,11 @@
 (provide (struct-out worker-expand-plan)
          extract-bilateral-attrition
          compute-imminent-power-spike-eta-sec
+         compute-early-survival-army-floor
+         compute-early-confirmation-scout-priority
+         worker-expand-plan-confirm-scout-due?
+         worker-expand-plan-confirm-scout-priority
+         worker-expand-plan-early-survival-deficit?
          schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
@@ -126,6 +131,14 @@
 (define WE-TEMPO-ZERG-DEFRUSH-LARVA   0.62)   ; governor-param: >= 0.62 Larva Drone floor under unbreached non-crisis defend-rush
 (define WE-TEMPO-ZERG-MACRO-LARVA     0.72)   ; governor-param: >= 0.72 Larva Drone floor under unbreached 3:00..6:30 macro ramp
 (define WE-DEFEND-RUSH-ESCROW-RATIO   1.30)   ; physics: W66-P1-4 >= 1.30x enemy-to-ally army value/supply suppresses expand escrow under defend-rush
+(define WE-EARLY-SURVIVAL-START-SEC   150.0)  ; pro-data: 2:30 (150s) early all-in survival floor onset
+(define WE-EARLY-SURVIVAL-END-SEC     390.0)  ; pro-data: 6:30 (390s) early all-in survival floor ceiling
+(define WE-EARLY-SURVIVAL-PARITY-RATIO 0.70)  ; governor-param: >= 0.70x believed enemy combat value standing-army floor
+(define WE-EARLY-SURVIVAL-MIN-THREAT  600.0)  ; physics: >= 600 believed enemy combat value activates 2:30..6:30 survival floor
+(define WE-CONFIRM-SCOUT-START-SEC    210.0)  ; pro-data: 3:30 (210s) confirmation scout trigger for unconfirmed enemy bases/tech
+(define WE-CONFIRM-SCOUT-3RD-SEC      270.0)  ; pro-data: 4:30 (270s) confirmation scout trigger for unconfirmed enemy 3rd base
+(define WE-CONFIRM-SCOUT-END-SEC      420.0)  ; pro-data: 7:00 (420s) early/midgame confirmation scout window ceiling
+(define WE-CONFIRM-SCOUT-STALE-SEC    45.0)   ; pro-data: >= 45.0s OWM staleness flags unconfirmed tech/production for confirmation scout
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -151,6 +164,104 @@
    imminent-home-threat  ;; Flonum in [0.0, 1.0]
    goals)                ;; #f or goal-activations
   #:transparent)
+
+;; Weak metadata table attached to returned `worker-expand-plan` structs so callers
+;; can read confirmation-scout priority and early survival deficit without altering struct arity.
+(define *we-plan-meta-table* (make-weak-hasheq))
+
+(define (worker-expand-plan-confirm-scout-due? plan)
+  (define v (and (worker-expand-plan? plan) (hash-ref *we-plan-meta-table* plan #f)))
+  (and (vector? v) (vector-ref v 0)))
+
+(define (worker-expand-plan-confirm-scout-priority plan)
+  (define v (and (worker-expand-plan? plan) (hash-ref *we-plan-meta-table* plan #f)))
+  (if (vector? v) (vector-ref v 1) 0.0))
+
+(define (worker-expand-plan-early-survival-deficit? plan)
+  (define v (and (worker-expand-plan? plan) (hash-ref *we-plan-meta-table* plan #f)))
+  (and (vector? v) (vector-ref v 2)))
+
+;; Pure 2:30..6:30 (150..390s) All-In Survival Floor:
+;; Computes dynamic standing-army floor proportional to confirmed/OWM enemy army + production count
+;; (>= 0.70x believed enemy combat value) when opponent is on <= 2 bases (or actively threatening home),
+;; while returning #f for unthreatened macro openings when opponent is macroing cleanly.
+(define (compute-early-survival-army-floor sec bel-enemy-val bel-enemy-sup imm-enemy-sup home-val-34
+                                           enemy-est-bases enemy-prod-cnt confirmed-rush?
+                                           enemy-stopped-exp? under-attack? active-perim-threat?
+                                           cap-air-turtle? posture [enemy-race #f])
+  (define in-window?
+    (and (>= sec WE-EARLY-SURVIVAL-START-SEC)
+         (<= sec WE-EARLY-SURVIVAL-END-SEC)
+         (not cap-air-turtle?)
+         (not (eq? posture 'cheese-commit))))
+  (define enemy-macroing-peacefully?
+    (and (>= enemy-est-bases 3) ; pro-data: >= 3 enemy bases without home threat marks macro opponent
+         (not confirmed-rush?)
+         (not under-attack?)
+         (not active-perim-threat?)
+         (< home-val-34 BO-HOME-THREAT-VAL-34)))
+  (define prod-implied-val
+    (if (and (<= enemy-est-bases 2) (not (eq? enemy-race 'Zerg)))
+        (* 225.0 (exact->inexact (max 0 (- enemy-prod-cnt 1)))) ; physics: ~225 combat value per active non-opening P/T production wave on <= 2 bases
+        0.0))
+  (define believed-threat-val
+    (max (exact->inexact (max 0.0 bel-enemy-val))
+         (* 75.0 (exact->inexact (max 0.0 bel-enemy-sup))) ; physics: ~75 M+G combat value per supply
+         (* 75.0 (exact->inexact (max 0.0 imm-enemy-sup))) ; physics: ~75 M+G combat value per imminent supply
+         (exact->inexact (max 0.0 home-val-34))
+         prod-implied-val))
+  (define aggression-present?
+    (or confirmed-rush?
+        enemy-stopped-exp?
+        under-attack?
+        active-perim-threat?
+        (and (<= enemy-est-bases 1)
+             (or (>= believed-threat-val WE-EARLY-SURVIVAL-MIN-THREAT) ; physics: >= 600 combat value on 1 base signals 1-base all-in/flood
+                 (and (not (eq? enemy-race 'Zerg)) (>= enemy-prod-cnt 2)))) ; pro-data: >= 2 P/T production facilities on 1 base signals 1-base pressure
+        (and (<= enemy-est-bases 2)
+             (or (and (not (eq? enemy-race 'Zerg))
+                      (>= enemy-prod-cnt 3) ; pro-data: >= 3 P/T production facilities on <= 2 bases signals 2-base timing
+                      (>= believed-threat-val 800.0)) ; physics: >= 800 believed combat value confirms 2-base timing army
+                 (>= believed-threat-val 1550.0))))) ; physics: >= 1550 believed combat value on <= 2 bases confirms heavy 2-base timing push without false-gating passive 2-base macro/turtle
+  (if (and in-window? (not enemy-macroing-peacefully?) aggression-present?)
+      (let* ([floor-val (* WE-EARLY-SURVIVAL-PARITY-RATIO believed-threat-val)]
+             [floor-sup (/ floor-val 75.0)]) ; physics: ~75 M+G combat value per supply
+        (values #t floor-val floor-sup))
+      (values #f 0.0 0.0)))
+
+;; Pure 3:30+ Confirmation Scout Trigger:
+;; At sec >= 210s (3:30), raises confirmation-scout flag & priority whenever opponent 2nd/3rd base
+;; or T2/T3 tech tier remains unconfirmed in OWM so hidden 2-base Tank/Bio timings and 1-base ZvZ
+;; Roach/Ling floods are scouted >= 45s before impact.
+(define (compute-early-confirmation-scout-priority sec owm-present? enemy-conf-bases
+                                                   enemy-confirmed-t23-cnt enemy-prod-stale-sec
+                                                   enemy-owm-prod-cnt scouted-enemy-main?
+                                                   enemy-third-pro-sec cap-air-turtle? posture)
+  (cond
+    [(or (not owm-present?)
+         (< sec WE-CONFIRM-SCOUT-START-SEC)
+         (> sec WE-CONFIRM-SCOUT-END-SEC)
+         cap-air-turtle?
+         (eq? posture 'defend-worker-rush))
+     (values #f 0.0)]
+    [else
+     (define unconf-2nd? (< enemy-conf-bases 2)) ; pro-data: < 2 confirmed enemy bases at >= 3:30 risks 1-base all-in
+     (define unconf-3rd?
+       (and (>= sec (min WE-CONFIRM-SCOUT-3RD-SEC (max WE-CONFIRM-SCOUT-START-SEC enemy-third-pro-sec)))
+            (< enemy-conf-bases 3))) ; pro-data: < 3 confirmed enemy bases past 3rd-base horizon risks 2-base timing
+     (define unconf-tech?
+       (and (= enemy-confirmed-t23-cnt 0) ; physics: 0 confirmed T2/T3 tech structures or units
+            (or (>= enemy-prod-stale-sec WE-CONFIRM-SCOUT-STALE-SEC)
+                (<= enemy-owm-prod-cnt 1)
+                (not scouted-enemy-main?))))
+     (define due? (or unconf-2nd? unconf-3rd? unconf-tech?))
+     (if due?
+         (let* ([base-u (cond [unconf-2nd? 0.70] [unconf-3rd? 0.52] [else 0.0])] ; governor-param: base-confirmation scout urgency
+                [tech-u (if unconf-tech? 0.25 0.0)] ; governor-param: unconfirmed tech-tier scout urgency
+                [stale-u (* 0.20 (clamp-fl (/ (- (exact->inexact enemy-prod-stale-sec) 30.0) 90.0) 0.0 1.0))] ; governor-param: fog staleness ramp
+                [prio (clamp-fl (+ base-u tech-u stale-u) 0.45 1.0)])
+           (values #t prio))
+         (values #f 0.0))]))
 
 (define (ht-int ht k [d 0])
   (if (hash? ht)
@@ -292,21 +403,22 @@
 
 (define (estimate-ally-army-value input ally-sup)
   (define fp (macro-step-input-perception input))
-  (cond
-    [(and (frame-perception? fp) (> (fp-ally-army-val fp) 0.0))
-     (exact->inexact (fp-ally-army-val fp))]
-    [else
-     (define uht (macro-step-input-unit-counts input))
-     (define unit-val
-       (if (hash? uht)
-           (for/sum ([(u cnt) (in-hash uht)]
-                     #:when (and (symbol? u) (real? cnt) (> cnt 0)))
-             (* (exact->inexact cnt)
-                (exact->inexact (sc2-combat-unit-resource-value u))))
-           0.0))
-     (if (> unit-val 0.0)
-         unit-val
-         (* 75.0 ally-sup))])) ; physics: ~75 resource value per army supply fallback
+  (define fp-val
+    (if (and (frame-perception? fp) (> (fp-ally-army-val fp) 0.0))
+        (exact->inexact (fp-ally-army-val fp))
+        0.0))
+  (define uht (macro-step-input-unit-counts input))
+  (define unit-val
+    (if (hash? uht)
+        (for/sum ([(u cnt) (in-hash uht)]
+                  #:when (and (symbol? u) (real? cnt) (> cnt 0)))
+          (* (exact->inexact cnt)
+             (exact->inexact (sc2-combat-unit-resource-value u))))
+        0.0))
+  (define best-val (max fp-val unit-val))
+  (if (> best-val 0.0)
+      best-val
+      (* 75.0 ally-sup))) ; physics: ~75 resource value per army supply fallback
 
 (define (upgrade-combat-tier-score upgs)
   (if (list? upgs)
@@ -1169,6 +1281,14 @@
                 (or (owm-real-phoenix-verified? owm) (>= (enemy-unit-cnt 'phoenix) 2)))
            (enemy-unit-cnt 'phoenix)
            0)))
+  (define forced-p-pre (and (bo-front-result? bo-front) (bo-front-result-forced-posture bo-front)))
+  (define scouted-enemy-main-we?
+    (and (opponent-world-model? owm) (owm-scouted-enemy-main? owm)))
+  (define-values (confirm-scout-due? confirm-scout-priority)
+    (compute-early-confirmation-scout-priority
+     sec owm-present? enemy-conf-bases-we enemy-confirmed-t23-cnt
+     enemy-prod-stale-sec enemy-owm-prod-cnt scouted-enemy-main-we?
+     enemy-third-pro-sec cap-air-turtle-regime? forced-p-pre))
   (define epistemic-unseen-prod-caution
     (if (and owm-present?
              (not cap-air-turtle-regime?)
@@ -1176,8 +1296,12 @@
              (<= sec 380.0) ; pro-data: <= 6:20 1-to-2-base unseen flood arrival window
              (<= enemy-conf-bases-we 2) ; pro-data: <= 2 confirmed enemy bases
              (= enemy-confirmed-t23-cnt 0) ; physics: 0 confirmed T2/T3 tech implies mineral/T1 production focus
-             (> enemy-prod-stale-sec 90.0)) ; pro-data: > 90s production fog blackout
-        (let* ([stale-r (clamp-fl (/ (- enemy-prod-stale-sec 90.0) 75.0) 0.0 1.0)]
+             (or (> enemy-prod-stale-sec 90.0) ; pro-data: > 90s production fog blackout
+                 (and confirm-scout-due?
+                      (<= enemy-conf-bases-we 1) ; pro-data: <= 1 confirmed enemy base past 3:30 with >= 45s fog risks 1-base flood
+                      (>= enemy-prod-stale-sec WE-CONFIRM-SCOUT-STALE-SEC))))
+        (let* ([stale-base (if (<= enemy-conf-bases-we 1) WE-CONFIRM-SCOUT-STALE-SEC 90.0)]
+               [stale-r (clamp-fl (/ (- enemy-prod-stale-sec stale-base) 75.0) 0.0 1.0)]
                [win-r (min (clamp-fl (/ (- sec 210.0) 20.0) 0.0 1.0)
                            (clamp-fl (/ (- 395.0 sec) 25.0) 0.0 1.0))]
                [sig-f (owm-epistemic-fog-uncertainty
@@ -1233,8 +1357,16 @@
     (if enemy-active-pressure?
         (max vis-near-sup imm-enemy-sup s-prim-prod-cap (* (max WE-ACTIVE-ARMY-WEIGHT eff-fog-army-weight) bel-enemy-sup))
         (max vis-near-sup imm-enemy-sup s-prim-prod-cap (* eff-fog-army-weight bel-enemy-sup))))
-  (define s-safe (* WE-SAFETY-PARITY-FACTOR s-enemy-eff p-arrival))
-  (define s-safe-val (* 75.0 s-safe)) ; physics: 75 resource value per safety-floor supply unit
+  (define s-safe-base (* WE-SAFETY-PARITY-FACTOR s-enemy-eff p-arrival))
+  (define s-safe-val-base (* 75.0 s-safe-base)) ; physics: 75 resource value per safety-floor supply unit
+  (define-values (early-survival-pre? early-survival-pre-val early-survival-pre-sup)
+    (compute-early-survival-army-floor
+     sec bel-enemy-val-raw bel-enemy-sup imm-enemy-sup home-val-34
+     enemy-est-bases enemy-owm-prod-cnt confirmed-early-proxy-or-rush?
+     enemy-stopped-exp? under-attack? (>= home-combat-sup-36 WE-CONFIRMED-RUSH-COMBAT-SUP)
+     cap-air-turtle-regime? forced-p-pre enemy-race))
+  (define s-safe (max s-safe-base (if early-survival-pre? early-survival-pre-sup 0.0)))
+  (define s-safe-val (max s-safe-val-base (if early-survival-pre? early-survival-pre-val 0.0)))
 
   ;; 2. Strategic Posture & Bounded Playbook Lifecycle / Disrupted Catch-Up Resolution
   (define pb (and (bo-front-result? bo-front) (bo-front-result-active-playbook bo-front)))
@@ -1443,8 +1575,18 @@
        (bo-handoff-spec-max-bases handoff)]
       [else (max 8 (min 12 enemy-est-bases))])) ; sc2-constant: 8-base standard map cap, up to 12 to match split-map opponent
 
+  (define-values (early-survival-active? early-survival-val-floor _early-survival-sup-floor)
+    (compute-early-survival-army-floor
+     sec bel-enemy-val-raw bel-enemy-sup imm-enemy-sup home-val-34
+     enemy-est-bases enemy-owm-prod-cnt confirmed-early-proxy-or-rush?
+     enemy-stopped-exp? under-attack? active-base-perim-rush-threat?
+     cap-air-turtle-regime? posture enemy-race))
+  (define early-survival-deficit?
+    (and early-survival-active?
+         (< ally-val-est early-survival-val-floor)))
   (define threat-covered?
-    (and (>= ally-army-sup (* 0.85 s-safe)) ; governor-param: >= 0.85x safety supply parity
+    (and (not early-survival-deficit?)
+         (>= ally-army-sup (* 0.85 s-safe)) ; governor-param: >= 0.85x safety supply parity
          (or (<= w-timing-regime 0.0)
              (>= ally-val-est (* 0.85 s-safe-val))))) ; governor-param: >= 0.85x resource-value parity vs timing push
   (define timing-hold-active?
@@ -1600,6 +1742,7 @@
     (and (eq? race 'Terran)
          (= t-bases 2)
          (= pend-bases 0)
+         (not early-survival-deficit?)
          (or (>= frame 7392) ; pro-data: >= 5:30 (7392f) universal unbreached Terran 3rd CC timing window
              (and (>= frame 6720) ; pro-data: >= 5:00 (6720f) when opponent is already on >= 3 bases (e.g. TvZ macro)
                   (>= enemy-est-bases 3)))
@@ -1617,6 +1760,7 @@
     (and (eq? race 'Zerg)
          (= t-bases 2)
          (= pend-bases 0)
+         (not early-survival-deficit?)
          (not (memq posture '(defend-worker-rush cheese-commit)))
          (or (not cheese-meta) handoff-cap-expired?)
          (not active-base-perim-rush-threat?)
@@ -1722,6 +1866,17 @@
   ;; Hold greedy 3rd base vs 1-base opponent or uncovered 2-base timing (and 4th+ base while uncovered)
   (define desired-bases-unclamped
     (cond
+      [(and early-survival-deficit?
+            (or (and under-attack? (>= home-val-18 150.0)) ; physics: >= 150 inner-18t combat value confirms real home breach (not distant outer poke)
+                confirmed-early-proxy-or-rush?
+                enemy-stopped-exp?
+                (< ally-val-est (* 0.55 early-survival-val-floor))) ; governor-param: only freeze 3rd base on inner breach/proxy/stopped-exp or <0.55x severe deficit
+            (>= t-bases 2)
+            (>= desired-bases-unclamped0 3)
+            (not mined-out-emergency-expand?)
+            (not patch-halving-due?)
+            (not bank-surge-due?))
+       t-bases]
       [(and hold-3rd-vs-1base?
             (>= desired-bases-unclamped0 3)
             (not mined-out-emergency-expand?)
@@ -1828,15 +1983,24 @@
           owm-v
           (max owm-v
                (* 75.0 (pro-target-army-supply-at enemy-race race frame)))))) ; pro-data: p50 enemy army value prior when OWM is blind
+  (define b4-mobile-army-sup
+    (if (eq? race 'Zerg)
+        (let ([live-sup (if (frame-perception? fp)
+                            (min ally-army-sup (exact->inexact (fp-ally-army-supply fp)))
+                            ally-army-sup)])
+          (max 0.0 (- live-sup (* 2.0 (exact->inexact (count-equivalent-units (macro-step-input-unit-counts input) 'queen)))))) ; sc2-constant: exclude unhatched Eggs & 2.0-sup Queens from 4th-Hatch standing combat floor
+        ally-army-sup))
   (define b4-midgame-army-floor-ok?
     (or (>= sec 720.0) ; pro-data: >= 12:00 late-game expansions unconstrained by midgame army floor
+        (and (>= t-bases 4) (>= workers 64) (>= sec 600.0)) ; pro-data: >= 10:00 4-base saturated >= 64w economy unlocks 5th replacement base
         (< t-bases 3) ; pro-data: combat-supply floor applies strictly to 4th+ TownHall (`t-bases >= 3`)
         (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M bank overflow escape
-        (< tot-rem-min 4000.0) ; physics: < 4000 remaining minerals across existing bases forces replacement expand
+        (and (> tot-rem-min 0.0) (< tot-rem-min 4000.0)) ; physics: < 4000 remaining minerals across existing bases forces replacement expand (0.0 = absent patch telemetry)
         mined-out-emergency-expand?
         cap-air-turtle-regime?
-        (>= ally-army-sup 34.0) ; pro-data: >= 34.0 standing combat supply before midgame 4th+ base
-        (and (> owm-enemy-army-p50-we 0.0)
+        (>= b4-mobile-army-sup 34.0) ; pro-data: >= 34.0 standing mobile combat supply before midgame 4th+ base
+        (and (or (not (eq? race 'Zerg)) (>= b4-mobile-army-sup 34.0) (>= sec 450.0)) ; pro-data: Zerg 4th Hatchery before 7:30 requires >= 34 mobile combat supply
+             (> owm-enemy-army-p50-we 0.0)
              (>= ally-val-est (* 0.72 owm-enemy-army-p50-we))))) ; governor-param: >= 0.72x believed enemy army value parity
   (define b4-unlocked?
     (and b4-midgame-army-floor-ok?
@@ -2044,6 +2208,10 @@
   (define saturated-3rd-expand-override?
     (and (= t-bases 2)
          (= pend-bases 0)
+         (not (and early-survival-deficit?
+                   (or contested-inner-breach?
+                       confirmed-early-proxy-or-rush?
+                       (< ally-val-est (* 0.55 early-survival-val-floor))))) ; governor-param: preserve saturated 3rd expand unless inner breach/proxy or <0.55x severe deficit
          (not contested-inner-breach?)
          (not hold-3rd-vs-1base?)
          (not hold-3rd-vs-2base-timing?)
@@ -2529,11 +2697,25 @@
                   workers
                   optimal-live-mineral-plus-gas-slots))
         race-macro-cap))
+  (define early-survival-w-cap
+    (if (and early-survival-deficit?
+             (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE)) ; physics: preserve >= 1 saturated mineral line
+        (if (eq? race 'Zerg)
+            (let ([surv-r (/ ally-val-est (max 1.0 early-survival-val-floor))])
+              (max workers
+                   (min WE-ZERG-TIMING-WORKER-FLOOR
+                        (+ workers (if (< surv-r 0.55) 2 4))))) ; governor-param: cap extra Zerg Drones until standing army meets >= 0.70x survival floor
+            (max workers
+                 (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases))
+                    (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
+                    (* 2 rich-geysers)))) ; physics: pause P/T oversaturation/pretrain extra workers until standing army meets >= 0.70x floor
+        race-macro-cap))
   (define w-star
     (max SC2-STARTING-WORKERS
          (min (or bo-w-cap race-macro-cap)
               besieged-w-cap
               zerg-defend-rush-outgunned-w-cap
+              early-survival-w-cap
               end-w-cap
               eff-pro-ceil
               (+ w-phys w-buf))))
@@ -2557,6 +2739,7 @@
     (and (eq? race 'Zerg)
          (<= frame 7952) ; pro-data: <= 5:55 (7952f) early-midgame Zerg Drone ramp window
          (< bel-enemy-val-raw 2000.0) ; physics: < 2000 believed enemy army excludes mid/late deathballs
+         (not early-survival-deficit?)
          (not under-attack?)
          (not active-base-perim-rush-threat?)
          (not enemy-within-24t-of-th?)
@@ -2596,6 +2779,13 @@
     (cond
       [(not (eq? race 'Zerg)) 1.0]
       [zerg-acute-breach? 0.0]
+      [(and early-survival-deficit?
+            (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE)) ; physics: >= 16 Drones shifts Larva to standing army until >= 0.70x enemy value
+       (define surv-ratio (/ ally-val-est (max 1.0 early-survival-val-floor)))
+       (cond
+         [(and (< surv-ratio 0.35) (>= workers 20)) 0.0] ; physics: severe <0.35x survival floor collapse routes 100% Larvae to army
+         [(< surv-ratio 0.70) (min 0.25 raw-goal-larva-frac)] ; governor-param: <0.70x survival floor deficit caps Drone Larva share <= 0.25
+         [else (min 0.35 raw-goal-larva-frac)])] ; governor-param: approaching survival floor caps Drone Larva share <= 0.35
       [(or (and (not handoff-active?)
                 (not under-attack?)
                 (< imm-enemy-sup 4.0)
@@ -3446,16 +3636,21 @@
    #:home-drop-pressure? (or under-attack? (>= own-workers-lost 4)) ; physics: >= 4 lost workers or active home threat signals drop pressure
    #:controller 'worker-expand)
 
-  (worker-expand-plan
-   posture
-   w-star
-   target-bases
-   s-safe
-   ally-army-sup
-   zerg-worker-frac
-   pt-ran-early?
-   imm-home-thr
-   goals))
+  (define final-plan
+    (worker-expand-plan
+     posture
+     w-star
+     target-bases
+     s-safe
+     ally-army-sup
+     zerg-worker-frac
+     pt-ran-early?
+     imm-home-thr
+     goals))
+  (hash-set! *we-plan-meta-table*
+             final-plan
+             (vector confirm-scout-due? confirm-scout-priority early-survival-deficit?))
+  final-plan)
 
 ;; Commits batched worker training up to `worker-target` subject to safety, Larva quota, & ledger slack.
 (define (run-worker-training! ledger input plan

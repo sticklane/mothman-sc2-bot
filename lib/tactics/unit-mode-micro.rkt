@@ -377,7 +377,15 @@
   VIKING-LAND-SUPPLY-SUPERIORITY-RATIO
   VIKING-LAND-BLOCK-OWM-COLOSSUS-COUNT
   VIKING-LAND-BLOCK-OWM-AIR-SUPPLY
-  unit-mode-tracker-set-owm-enemy-counts!)
+  unit-mode-tracker-set-owm-enemy-counts!
+
+  ;; W68-P0-3 Fragile-Flyer (Oracle / Raven / Viper) AA Firing-Arc Survival Envelope exports
+  FRAGILE-FLYER-AA-ARC-BUFFER-TILES
+  FRAGILE-FLYER-ORACLE-SHIELD-RETREAT-FRAC
+  FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT
+  enemy-aa-air-range
+  evaluate-fragile-flyer-aa-survival
+  plan-fragile-flyer-aa-survival)
 
 ;; =============================================================================
 ;; Constants (LotV Balance / Empirical `#115` Calibration at 22.4 fps)
@@ -1878,6 +1886,204 @@
                        changeling-zergling changeling-zergling-wings
                        viking viking-fighter viking-assault
                        observer observer-siege-mode overseer overseer-siege-mode overlord)))))
+
+;; =============================================================================
+;; 2b. W68-P0-3 Fragile-Flyer AA Firing-Arc Survival Envelope (Oracle/Raven/Viper)
+;; =============================================================================
+
+(: FRAGILE-FLYER-AA-ARC-BUFFER-TILES Float)
+(define FRAGILE-FLYER-AA-ARC-BUFFER-TILES 1.5) ; physics: air_range + 1.5t firing-arc disengage envelope
+
+(: FRAGILE-FLYER-ORACLE-SHIELD-RETREAT-FRAC Float)
+(define FRAGILE-FLYER-ORACLE-SHIELD-RETREAT-FRAC 0.55) ; physics: <55% Oracle shields (<33/60) disengages outside AA arc
+
+(: FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT Integer)
+(define FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT 3) ; physics: >=3 AA units targeting fragile flyer triggers immediate disengage
+
+(: FRAGILE-FLYER-ESCAPE-EXTRA-TILES Float)
+(define FRAGILE-FLYER-ESCAPE-EXTRA-TILES 4.0) ; physics: 4.0t additional standoff clearance beyond AA firing arc
+
+;; Returns exact LotV anti-air weapon range for an enemy unit/structure (`0.0` if non-AA/burrowed/uncompleted).
+(: enemy-aa-air-range (-> Any Float))
+(define (enemy-aa-air-range e)
+  (cond
+    [(or (not (u-alive? e))
+         (eq? (dyn-hash-ref e 'hallucination #f) #t)
+         (eq? (dyn-hash-ref e 'is-hallucination #f) #t)
+         (not (u-completed? e)))
+     0.0]
+    [else
+     (define sym (exact-unit-type e))
+     (case sym
+       [(marine) 5.0] ; sc2-constant: Marine AA range 5.0t
+       [(hydralisk) 6.0] ; sc2-constant: Hydralisk AA range 6.0t
+       [(stalker) 6.0] ; sc2-constant: Stalker AA range 6.0t
+       [(queen) 7.0] ; sc2-constant: Queen AA range 7.0t
+       [(missile-turret) 7.0] ; sc2-constant: Missile Turret AA range 7.0t
+       [(spore-crawler) 7.0] ; sc2-constant: Spore Crawler AA range 7.0t
+       [(photon-cannon) 7.0] ; sc2-constant: Photon Cannon AA range 7.0t
+       [(bunker) 6.0] ; sc2-constant: Bunker Marine AA range 6.0t
+       [(auto-turret) 6.0] ; sc2-constant: Auto-Turret AA range 6.0t
+       [(viking viking-fighter) 9.0] ; sc2-constant: Viking Fighter AA range 9.0t
+       [(phoenix) 5.0] ; sc2-constant: Phoenix AA range 5.0t
+       [(corruptor) 6.0] ; sc2-constant: Corruptor AA range 6.0t
+       [(void-ray voidray) 6.0] ; sc2-constant: Void Ray AA range 6.0t
+       [(cyclone) 7.0] ; sc2-constant: Cyclone Lock-On/AA range 7.0t
+       [(ghost) 6.0] ; sc2-constant: Ghost AA range 6.0t
+       [(archon) 3.0] ; sc2-constant: Archon AA range 3.0t
+       [(mutalisk) 3.0] ; sc2-constant: Mutalisk AA range 3.0t
+       [(sentry) 5.0] ; sc2-constant: Sentry AA range 5.0t
+       [(thor) 10.0] ; sc2-constant: Thor Explosive AA range 10.0t
+       [(thor-ap) 11.0] ; sc2-constant: Thor High-Impact AA range 11.0t
+       [(tempest) 14.0] ; sc2-constant: Tempest AA range 14.0t
+       [(carrier) 8.0] ; sc2-constant: Carrier Interceptor leash 8.0t
+       [(battlecruiser) 6.0] ; sc2-constant: Battlecruiser AA range 6.0t
+       [(liberator) 5.0] ; sc2-constant: Liberator Fighter AA range 5.0t
+       [(widow-mine widow-mine-burrowed) 5.0] ; sc2-constant: Widow Mine Sentinel Missile range 5.0t
+       [(queen-burrowed hydralisk-burrowed spore-crawler-uprooted viking-assault liberator-ag) 0.0]
+       [else
+        (define st (cached-unit-combat-stats sym))
+        (define adps (safe-finite-real (hash-ref st 'air-dps (lambda () 0.0)) 0.0))
+        (if (> adps 0.0)
+            (safe-finite-real (hash-ref st 'air-range (lambda () 0.0)) 0.0)
+            0.0)])]))
+
+(: enemy-aa-dps-for-flyer (-> Any Float))
+(define (enemy-aa-dps-for-flyer e)
+  (define ar (enemy-aa-air-range e))
+  (cond
+    [(<= ar 0.0) 0.0]
+    [else
+     (define sym (exact-unit-type e))
+     (case sym
+       [(queen) 25.3] ; sc2-constant: Queen AA DPS 25.3
+       [(spore-crawler) 24.6] ; sc2-constant: Spore Crawler AA DPS 24.6
+       [(missile-turret) 39.3] ; sc2-constant: Missile Turret AA DPS 39.3
+       [(photon-cannon) 22.4] ; sc2-constant: Photon Cannon AA DPS 22.4
+       [(bunker) 19.6] ; sc2-constant: Bunker AA DPS 19.6
+       [(auto-turret) 31.5] ; sc2-constant: Auto-Turret AA DPS 31.5
+       [(marine) 9.8] ; sc2-constant: Marine AA DPS 9.8
+       [(hydralisk) 20.4] ; sc2-constant: Hydralisk AA DPS 20.4
+       [(stalker) 13.4] ; sc2-constant: Stalker AA DPS 13.4
+       [(phoenix) 25.3] ; sc2-constant: Phoenix AA DPS 25.3
+       [(viking viking-fighter) 14.0] ; sc2-constant: Viking Fighter AA DPS 14.0
+       [(widow-mine widow-mine-burrowed) 40.0] ; sc2-constant: Widow Mine lethal splash threat
+       [else
+        (define st (cached-unit-combat-stats sym))
+        (max 8.0 (safe-finite-real (hash-ref st 'air-dps (lambda () 10.0)) 10.0))])]))
+
+;; Evaluates fragile-flyer (`oracle`, `raven`, `viper`) AA firing-arc survival envelope.
+;; Disengages cleanly outside `air_range + 1.5t` when shields/HP drop, cast-spent, or >=3 AA units target the flyer.
+(: evaluate-fragile-flyer-aa-survival
+   (->* (Any (Listof Any))
+        (#:home-x Real
+         #:home-y Real)
+        (Option unit-mode-directive)))
+(define (evaluate-fragile-flyer-aa-survival u enemy-units
+                                            #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
+                                            #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y])
+  (define ut (exact-unit-type u))
+  (define tag (u-tag u))
+  (cond
+    [(or (not (u-alive? u))
+         (<= tag 0)
+         (not (memq ut '(oracle raven viper))))
+     #f]
+    [else
+     (define ux (u-x u))
+     (define uy (u-y u))
+     (define hx (->float home-x))
+     (define hy (->float home-y))
+     (define hp (u-hp u (if (eq? ut 'oracle) 100.0 (if (eq? ut 'raven) 140.0 150.0))))
+     (define max-hp (u-max-hp u (if (eq? ut 'oracle) 100.0 (if (eq? ut 'raven) 140.0 150.0))))
+     (define sh (u-shield u (if (eq? ut 'oracle) 60.0 0.0)))
+     (define max-sh (u-max-shield u (if (eq? ut 'oracle) 60.0 0.0)))
+     (define ehp (max 1.0 (+ hp sh)))
+     (define hp-ratio (u-hp-ratio u))
+     (define en (safe-finite-real (dyn-hash-ref u 'energy 0.0) 0.0))
+     (define-values (arc-cnt dps-sum asx asy max-arc-need nearest-aa-tag nearest-aa-d)
+       (for/fold ([cnt : Integer 0]
+                  [dps : Float 0.0]
+                  [sx : Float 0.0]
+                  [sy : Float 0.0]
+                  [mneed : Float 0.0]
+                  [ntag : Integer 0]
+                  [nd : Float 999.0])
+                 ([e (in-list enemy-units)]
+                  #:when (u-alive? e))
+         (define ar (enemy-aa-air-range e))
+         (if (> ar 0.0)
+             (let* ([ex (u-x e)]
+                    [ey (u-y e)]
+                    [d (dist-2d ux uy ex ey)]
+                    [arc-r (+ ar FRAGILE-FLYER-AA-ARC-BUFFER-TILES)])
+               (if (<= d arc-r)
+                   (values (add1 cnt)
+                           (+ dps (enemy-aa-dps-for-flyer e))
+                           (+ sx ex)
+                           (+ sy ey)
+                           (max mneed (+ (- arc-r d) FRAGILE-FLYER-ESCAPE-EXTRA-TILES))
+                           (if (< d nd) (u-tag e) ntag)
+                           (min d nd))
+                   (values cnt dps sx sy mneed ntag nd)))
+             (values cnt dps sx sy mneed ntag nd))))
+     (define should-disengage? : Boolean
+       (and (> arc-cnt 0)
+            (case ut
+              [(oracle)
+               (define sh-dropped?
+                 (or (and (> max-sh 0.0) (< (/ sh max-sh) FRAGILE-FLYER-ORACLE-SHIELD-RETREAT-FRAC))
+                     (< hp (* 0.99 max-hp)))) ; physics: Oracle shields dropped <55% or hull damaged inside AA arc
+               (or (>= arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT)
+                   sh-dropped?
+                   (>= (* dps-sum 2.5) (* 0.55 ehp)))] ; physics: 2.5s AA focus burst >=55% remaining Oracle EHP
+              [(raven)
+               (or (>= arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT)
+                   (< en 75.0) ; physics: cast-spent Raven (<75e) disengages out of AA arc
+                   (< hp-ratio 0.70))] ; physics: <70% HP Raven disengages out of AA arc
+              [(viper)
+               (or (>= arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT)
+                   (< en 75.0) ; physics: cast-spent Viper (<75e) disengages out of AA arc
+                   (< hp-ratio 0.65))] ; physics: <65% HP Viper disengages out of AA arc
+              [else #f])))
+     (if (not should-disengage?)
+         #f
+         (let* ([fcnt (->float (max 1 arc-cnt))]
+                [acx (/ asx fcnt)]
+                [acy (/ asy fcnt)]
+                [adx (- ux acx)]
+                [ady (- uy acy)]
+                [ad (max 0.01 (flsqrt (+ (* adx adx) (* ady ady))))]
+                [hdx (- hx ux)]
+                [hdy (- hy uy)]
+                [hd (max 0.01 (flsqrt (+ (* hdx hdx) (* hdy hdy))))]
+                [bx (+ (* 0.68 (/ adx ad)) (* 0.32 (/ hdx hd)))] ; physics: 68% away from AA centroid + 32% homeward
+                [by (+ (* 0.68 (/ ady ad)) (* 0.32 (/ hdy hd)))]
+                [bd (max 0.01 (flsqrt (+ (* bx bx) (* by by))))]
+                [step-d (max 6.0 (min 12.0 max-arc-need))] ; physics: step cleanly outside air_range + 1.5t + 4.0t clearance
+                [pt (clamp-playable-pt (+ ux (* step-d (/ bx bd)))
+                                       (+ uy (* step-d (/ by bd))))]
+                [reason (case ut
+                          [(oracle) 'oracle-fragile-aa-disengage]
+                          [(raven) 'raven-fragile-aa-disengage]
+                          [else 'viper-fragile-aa-disengage])])
+           (unit-mode-directive tag ut 'retreat #f 0 nearest-aa-tag
+                                (point2d-x pt) (point2d-y pt) reason)))]))
+
+;; Plans fragile-flyer AA survival disengage directives across all friendly Oracles, Ravens, and Vipers.
+(: plan-fragile-flyer-aa-survival
+   (->* ((Listof Any) (Listof Any))
+        (#:home-x Real
+         #:home-y Real)
+        (Listof unit-mode-directive)))
+(define (plan-fragile-flyer-aa-survival ally-units enemy-units
+                                        #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
+                                        #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y])
+  (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
+            ([a (in-list ally-units)]
+             #:when (and (u-alive? a) (memq (exact-unit-type a) '(oracle raven viper))))
+    (define d (evaluate-fragile-flyer-aa-survival a enemy-units #:home-x home-x #:home-y home-y))
+    (if d (cons d acc) acc)))
 
 (struct v-enemy-rec
   ([u : Any]
@@ -4750,7 +4956,7 @@
   (define tk-tbl (unit-mode-tracker-siege-tank-modes tr))
   (define lib-tbl (unit-mode-tracker-liberator-modes tr))
   (define auto-armory-init? (not (eq? armory-arg 'auto)))
-  (define-values (thors-rev hellions-rev vikings-rev cyclones-rev marauders-rev widow-mines-rev siege-tanks-rev liberators-rev armory-ok?)
+  (define-values (thors-rev hellions-rev vikings-rev cyclones-rev marauders-rev widow-mines-rev siege-tanks-rev liberators-rev fragile-flyers-rev armory-ok?)
     (for/fold ([ts : (Listof Any) '()]
                [hs : (Listof Any) '()]
                [vs : (Listof Any) '()]
@@ -4759,6 +4965,7 @@
                [wms : (Listof Any) '()]
                [tks : (Listof Any) '()]
                [libs : (Listof Any) '()]
+               [ffs : (Listof Any) '()]
                [arm? : Boolean auto-armory-init?])
               ([a (in-list ally-units)]
                #:when (u-alive? a))
@@ -4767,27 +4974,27 @@
         [(thor)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! thor-tbl tag current-frame 'explosive))
-         (values (cons a ts) hs vs cs ms wms tks libs arm?)]
+         (values (cons a ts) hs vs cs ms wms tks libs ffs arm?)]
         [(thor-ap)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! thor-tbl tag current-frame 'high-impact))
-         (values (cons a ts) hs vs cs ms wms tks libs arm?)]
+         (values (cons a ts) hs vs cs ms wms tks libs ffs arm?)]
         [(hellion)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! hellion-tbl tag current-frame 'hellion))
-         (values ts (cons a hs) vs cs ms wms tks libs arm?)]
+         (values ts (cons a hs) vs cs ms wms tks libs ffs arm?)]
         [(hellbat)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! hellion-tbl tag current-frame 'hellbat))
-         (values ts (cons a hs) vs cs ms wms tks libs arm?)]
+         (values ts (cons a hs) vs cs ms wms tks libs ffs arm?)]
         [(viking-fighter viking)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! viking-tbl tag current-frame 'fighter))
-         (values ts hs (cons a vs) cs ms wms tks libs arm?)]
+         (values ts hs (cons a vs) cs ms wms tks libs ffs arm?)]
         [(viking-assault)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! viking-tbl tag current-frame 'assault))
-         (values ts hs (cons a vs) cs ms wms tks libs arm?)]
+         (values ts hs (cons a vs) cs ms wms tks libs ffs arm?)]
         [(widow-mine widow-mine-burrowed)
          (define tag (u-tag a))
          (when (> tag 0)
@@ -4796,31 +5003,33 @@
                                          (eq? (dyn-hash-ref a 'burrowed #f) #t))
                                      'burrowed
                                      'mobile)))
-         (values ts hs vs cs ms (cons a wms) tks libs arm?)]
+         (values ts hs vs cs ms (cons a wms) tks libs ffs arm?)]
         [(siege-tank)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! tk-tbl tag current-frame 'mobile))
-         (values ts hs vs cs ms wms tks libs arm?)]
+         (values ts hs vs cs ms wms (cons a tks) libs ffs arm?)]
         [(siege-tank-sieged)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! tk-tbl tag current-frame 'sieged))
-         (values ts hs vs cs ms wms (cons a tks) libs arm?)]
+         (values ts hs vs cs ms wms (cons a tks) libs ffs arm?)]
         [(liberator)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! lib-tbl tag current-frame 'fighter))
-         (values ts hs vs cs ms wms tks (cons a libs) arm?)]
+         (values ts hs vs cs ms wms tks (cons a libs) ffs arm?)]
         [(liberator-ag)
          (define tag (u-tag a))
          (when (> tag 0) (sync-unit-mode-entry! lib-tbl tag current-frame 'defender))
-         (values ts hs vs cs ms wms tks (cons a libs) arm?)]
+         (values ts hs vs cs ms wms tks (cons a libs) ffs arm?)]
         [(cyclone)
-         (values ts hs vs (cons a cs) ms wms tks libs arm?)]
+         (values ts hs vs (cons a cs) ms wms tks libs ffs arm?)]
         [(marauder)
-         (values ts hs vs cs (cons a ms) wms tks libs arm?)]
+         (values ts hs vs cs (cons a ms) wms tks libs ffs arm?)]
+        [(oracle raven viper)
+         (values ts hs vs cs ms wms tks libs (cons a ffs) arm?)]
         [(armory)
-         (values ts hs vs cs ms wms tks libs (or arm? (and (eq? armory-arg 'auto) (u-completed? a))))]
+         (values ts hs vs cs ms wms tks libs ffs (or arm? (and (eq? armory-arg 'auto) (u-completed? a))))]
         [else
-         (values ts hs vs cs ms wms tks libs arm?)])))
+         (values ts hs vs cs ms wms tks libs ffs arm?)])))
   (sync-unit-mode-tracker-post! tr ally-units enemy-units current-frame dead-tags track-air-memory?)
   (define thor-dirs
     (if (null? thors-rev)
@@ -4908,6 +5117,13 @@
         '()
         (plan-liberator-modes/list (reverse liberators-rev) ally-units enemy-units
                                    tr current-frame lib-harass-targets lib-range-upg?)))
+  (define fragile-flyer-dirs
+    (if (null? fragile-flyers-rev)
+        '()
+        (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
+                  ([a (in-list (reverse fragile-flyers-rev))])
+          (define d (evaluate-fragile-flyer-aa-survival a enemy-units #:home-x home-x #:home-y home-y))
+          (if d (cons d acc) acc))))
   (if (and (null? thor-dirs)
            (null? hellion-dirs)
            (null? viking-dirs)
@@ -4915,7 +5131,8 @@
            (null? marauder-orders)
            (null? widow-mine-dirs)
            (null? siege-tank-target-dirs)
-           (null? liberator-dirs))
+           (null? liberator-dirs)
+           (null? fragile-flyer-dirs))
       '()
       (append
        (if (null? thor-dirs) '() (map unit-mode-directive->sexp thor-dirs))
@@ -4925,4 +5142,5 @@
        (if (null? marauder-orders) '() (map marauder-order->sexp marauder-orders))
        (if (null? widow-mine-dirs) '() (map unit-mode-directive->sexp widow-mine-dirs))
        (if (null? siege-tank-target-dirs) '() (map unit-mode-directive->sexp siege-tank-target-dirs))
-       (if (null? liberator-dirs) '() (map unit-mode-directive->sexp liberator-dirs)))))
+       (if (null? liberator-dirs) '() (map unit-mode-directive->sexp liberator-dirs))
+       (if (null? fragile-flyer-dirs) '() (map unit-mode-directive->sexp fragile-flyer-dirs)))))

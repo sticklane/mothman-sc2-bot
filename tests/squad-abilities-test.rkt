@@ -212,7 +212,75 @@
                               (squad-view 'main-army 'commit '(203102 203010 203011) #f 60.0 60.0 12.0 #f)
                               bud-on (make-order-ledger)))
      (check-true (batches-have-wm-unburrow? bs-emg 203102)
-                 "On-screen <25% HP reloading Widow Mine at 120f dwell must unburrow for emergency survival"))))
+                 "On-screen <25% HP reloading Widow Mine at 120f dwell must unburrow for emergency survival"))
+
+   (test-case "W68-P0-3: Raven/HT/Ghost/Viper/Disruptor rear standoff is 3.5..5.0t behind centroid (never 1.5t ahead) & Oracle/Raven/Viper disengage AA arcs"
+     ;; (a) Raven drifted forward to x=85.0 ahead of main-army centroid x=80.0 (frontline Marines/Vikings at 76..90, enemy Tank at 94)
+     ;;     MUST pull back to 3.5..5.0t behind centroid (x=75.0..76.5), NEVER 1.5t behind forward vanguard!
+     (define st-cg3 (make-squad-ability-state))
+     (define bio-front
+       (for/list ([i (in-range 6)])
+         (mk-wm-unit (+ 204001 i) 'marine (+ 78.0 (* 0.8 i)) 80.0 #:hp 45.0 #:max-hp 45.0)))
+     (define rav-ready (hash-set* (mk-wm-unit 204101 'raven 84.5 80.0 #:hp 140.0 #:max-hp 140.0) 'energy 100.0 'flying? #t))
+     (define rav-spent (hash-set* (mk-wm-unit 204102 'raven 83.0 80.0 #:hp 140.0 #:max-hp 140.0) 'energy 35.0 'flying? #t))
+     (define e-tank-line
+       (list (mk-wm-unit 204901 'siege-tank-sieged 94.0 80.0 #:hp 175.0 #:max-hp 175.0)
+             (mk-wm-unit 204902 'siege-tank-sieged 95.0 81.0 #:hp 175.0 #:max-hp 175.0)))
+     (define fp-rv68
+       (build-frame-perception 12000 (append (list rav-ready rav-spent) bio-front)
+                               (list (hasheq 'id 204000 'tag 204000 'type 'command-center 'x 32.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'is-building #t))
+                               e-tank-line '() #:race 'Terran))
+     (define sv-main68 (squad-view 'main-army 'commit (map (lambda (u) (hash-ref u 'id)) bio-front) #f 80.0 80.0 12.0 #f))
+     (define sv-det68  (squad-view 'detectors-support 'stage '(204101 204102) 'main-army 83.75 80.0 4.0 #f))
+     (define bud-68 (make-default-fairplay-tactical-budget
+                     #:frame 12000 #:cam-x 82.0 #:cam-y 80.0 #:viewport-w 24.0 #:viewport-h 18.0
+                     #:camera-fixated? #t #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2))
+     (define bs-det68 (step-detector-support-tether! st-cg3 fp-rv68 sv-det68 (list sv-main68 sv-det68) (make-hasheqv) bud-68 (make-order-ledger)))
+     (define b-rv-ready (findf (lambda (b) (memv 204101 (tactical-command-batch-unit-tags b))) bs-det68))
+     (define b-rv-spent (findf (lambda (b) (memv 204102 (tactical-command-batch-unit-tags b))) bs-det68))
+     (check-not-false b-rv-ready "Forward-drifted ready Raven must receive rear-standoff pullback batch")
+     (check-true (and (>= (tactical-command-batch-target-x b-rv-ready) 75.0)
+                      (<= (tactical-command-batch-target-x b-rv-ready) 76.5))
+                 (format "Ready Raven target-x (~a) must anchor 3.5..5.0t behind centroid x=80.0" (tactical-command-batch-target-x b-rv-ready)))
+     (check-not-false b-rv-spent "Forward-drifted cast-spent (<50e) Raven must receive 5.0t rear-standoff pullback batch")
+     (check-true (<= (tactical-command-batch-target-x b-rv-spent) 75.5)
+                 (format "Cast-spent Raven target-x (~a) must anchor 5.0t behind centroid x=80.0" (tactical-command-batch-target-x b-rv-spent)))
+
+     ;; (b) Drifting cast-spent HT (<50e) and drifting ready Ghost in step-squad-abilities! pull back 3.5..5.0t behind frontline centroid
+     (define z-front (for/list ([i (in-range 4)]) (mk-wm-unit (+ 204201 i) 'zealot 80.0 (+ 78.5 (* 1.0 i)) #:hp 100.0 #:max-hp 100.0)))
+     (define ht-spent (hash-set* (mk-wm-unit 204210 'high-templar 81.5 80.0 #:hp 40.0 #:max-hp 40.0) 'energy 30.0 'shield 40.0 'max-shield 40.0))
+     (define e-bio68 (list (mk-wm-unit 204911 'marine 92.0 80.0 #:hp 45.0 #:max-hp 45.0)
+                           (mk-wm-unit 204912 'marauder 92.5 80.5 #:hp 125.0 #:max-hp 125.0)))
+     (define fp-ht68 (build-frame-perception 12100 (cons ht-spent z-front) '() e-bio68 '() #:race 'Protoss))
+     (define sv-ht68 (squad-view 'main-army 'commit (cons 204210 (map (lambda (u) (hash-ref u 'id)) z-front)) #f 80.3 80.0 10.0 #f))
+     (define-values (bs-ht68 _act-ht68)
+       (step-squad-abilities! (make-squad-ability-state) fp-ht68 sv-ht68
+                              (struct-copy fairplay-tactical-budget bud-68 [frame 12100])
+                              (make-order-ledger) #:ally-upgrades '(psi-storm) #:max-batches 4))
+     (define b-ht-pull (findf (lambda (b) (and (eq? (tactical-command-batch-kind b) 'batch-move)
+                                               (memv 204210 (tactical-command-batch-unit-tags b))))
+                              bs-ht68))
+     (check-not-false b-ht-pull "Cast-spent (<50e) HT ahead of frontline must immediately pull back via batch-move")
+     (check-true (<= (tactical-command-batch-target-x b-ht-pull) 75.5)
+                 (format "Cast-spent HT target-x (~a) must be 5.0t behind x=80.0 frontline centroid" (tactical-command-batch-target-x b-ht-pull)))
+
+     ;; (c) Oracle inside 3-Marine AA firing arc (6.0t <= 5.0+1.5t) or with dropped shields (<55%) retreats cleanly via fragile-flyer-aa-retreat-target
+     (define ora-full (hash-set* (mk-wm-unit 204301 'oracle 80.0 80.0 #:hp 100.0 #:max-hp 100.0) 'shield 60.0 'max-shield 60.0 'energy 80.0 'flying? #t))
+     (define ora-lowsh (hash-set* (mk-wm-unit 204302 'oracle 80.0 80.0 #:hp 100.0 #:max-hp 100.0) 'shield 24.0 'max-shield 60.0 'energy 80.0 'flying? #t))
+     (define vip-spent (hash-set* (mk-wm-unit 204303 'viper 80.0 80.0 #:hp 150.0 #:max-hp 150.0) 'energy 40.0 'flying? #t))
+     (define e-mar-3 (list (mk-wm-unit 204921 'marine 86.0 79.5 #:hp 45.0 #:max-hp 45.0)
+                           (mk-wm-unit 204922 'marine 86.0 80.0 #:hp 45.0 #:max-hp 45.0)
+                           (mk-wm-unit 204923 'marine 86.0 80.5 #:hp 45.0 #:max-hp 45.0)))
+     (define e-hyd-1 (list (mk-wm-unit 204924 'hydralisk 87.0 80.0 #:hp 90.0 #:max-hp 90.0)))
+     (define fp-ora3 (build-frame-perception 12200 (list ora-full) '() e-mar-3 '() #:race 'Protoss))
+     (define fp-oralow (build-frame-perception 12210 (list ora-lowsh vip-spent) '() e-hyd-1 '() #:race 'Protoss))
+     (define rpt-ora3 (fragile-flyer-aa-retreat-target st-cg3 fp-ora3 ora-full 32.0 32.0 12200))
+     (define rpt-oralow (fragile-flyer-aa-retreat-target st-cg3 fp-oralow ora-lowsh 32.0 32.0 12210))
+     (define rpt-vip (fragile-flyer-aa-retreat-target st-cg3 fp-oralow vip-spent 32.0 32.0 12210))
+     (check-not-false rpt-ora3 "Oracle inside >=3 Marines AA firing arc must retreat immediately")
+     (check-true (< (car rpt-ora3) 76.0) "Oracle retreat vector must pull away from east AA cluster")
+     (check-not-false rpt-oralow "Oracle with dropped shields (<55%) inside Hydralisk AA firing arc must retreat immediately")
+     (check-not-false rpt-vip "Cast-spent (<75e) Viper inside Hydralisk AA firing arc must retreat immediately"))))
 
 (define fails (run-tests squad-abilities-tests))
 (when (> fails 0)

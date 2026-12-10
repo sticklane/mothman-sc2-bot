@@ -66,6 +66,7 @@
          #:gas [gas 200]
          #:supply-used [supply-used 110]
          #:supply-cap [supply-cap 160]
+         #:larva-count [larva-count 0]
          #:mineral-harvesters [mineral-harvesters 48]
          #:gas-harvesters [gas-harvesters 18]
          #:ready-bldgs [ready-bldgs (hasheq)]
@@ -76,7 +77,7 @@
          #:owm [owm #f]
          #:perception [perception #f])
   (macro-step-input
-   frame race enemy-race minerals gas supply-used supply-cap 0
+   frame race enemy-race minerals gas supply-used supply-cap larva-count
    0 mineral-harvesters gas-harvesters ready-bldgs
    (or total-bldgs ready-bldgs) units #f researched-upgrades
    '() open-slots (hasheq) (hasheq) #f perception owm #f
@@ -812,6 +813,85 @@
   (check-true (or (ledger-has-commit? l-w67-mech 'stargate)
                   (ledger-has-resv? l-w67-mech 'stargate))
               "w67-is3: Negative control - 5b PvT vs pure Mech (12 Tanks + 4 Thors + 0 Marines) still scales 2nd Stargate"))
+
+;; -----------------------------------------------------------------------------
+;; 7. Wave 68 Lane W68-P1-4: 6:00..9:30 (> 450M, < 185 sup) Max-Out Production
+;;    Tightening across Barracks, Factory, Gateway, and Zerg Macro-Hatchery
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 7a. Pure gate & negative controls (<= 450M, >= 185 supply, low worker saturation)
+  (check-true (and (maxout-midgame-prod-accel-active? 450.0 520.0 112 48 3 'macro-expand)
+                   (>= (compute-maxout-prod-accel-steps 450.0 520.0 112 48 3 'macro-expand) 1)
+                   (>= (compute-maxout-prod-accel-steps 450.0 780.0 112 48 3 'macro-expand) 2)
+                   (not (maxout-midgame-prod-accel-active? 450.0 420.0 112 48 3 'macro-expand))
+                   (not (maxout-midgame-prod-accel-active? 450.0 620.0 186 58 3 'macro-expand))
+                   (not (maxout-midgame-prod-accel-active? 450.0 620.0 80 24 3 'macro-expand))
+                   (not (maxout-midgame-prod-accel-active? 300.0 620.0 80 48 3 'macro-expand)))
+              "w68-is1: 6:00..9:30 max-out accel fires strictly on >450M, <185 sup, balanced workers, and 6:00..9:30 window")
+
+  ;; 7b. Terran 7:30 (10080f) on 3 bases, 520M/240G, 48 SCVs, supply 112, 4 Rax + 1 Fac -> accelerates Barracks & 2nd Factory!
+  (define inp-w68-t
+    (mk-input #:frame 10080 #:race 'Terran #:enemy-race 'Protoss
+              #:minerals 520 #:gas 240 #:supply-used 112 #:supply-cap 154
+              #:mineral-harvesters 36 #:gas-harvesters 12
+              #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 12 'refinery 4
+                                    'barracks 4 'barracks-reactor 2 'barracks-techlab 2
+                                    'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                    'engineering-bay 2 'armory 1)
+              #:units (hasheq 'scv 48 'marine 22 'marauder 8 'siege-tank 4 'medivac 2)
+              #:open-slots (hasheq 'worker 48 'barracks-reactor 0 'barracks-techlab 0 'factory-techlab 0 'starport-reactor 0)
+              #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1)
+              #:owm (mk-owm #:frame 10080 #:enemy-race 'Protoss #:confirmed-bases 3
+                            #:believed-army-sup 60 #:believed-army-val 4600
+                            #:known-units (hasheq 'stalker 14 'zealot 10 'immortal 3))))
+  (define l-w68-t (make-resource-ledger inp-w68-t))
+  (run-infra-scaler! l-w68-t inp-w68-t #f (mk-we-plan #:posture 'macro-expand #:target-bases 3 #:ally-sup 64.0)
+                     (hasheq 'marine 0.35 'marauder 0.25 'siege-tank 0.25 'medivac 0.15))
+  (check-true (and (ledger-has-commit? l-w68-t 'barracks)
+                   (ledger-has-commit? l-w68-t 'factory))
+              (format "w68-is2: Terran 7:30 >450M (<185 sup) accelerates both Barracks & 2nd Factory (ords=~a)"
+                      (map ledger-request-id (ledger-committed-requests l-w68-t))))
+
+  ;; 7c. Protoss 8:00 (10752f) on 3 bases, 540M/160G, 52 Probes, supply 118, 5 Gateways -> accelerates Gateway!
+  (define inp-w68-p
+    (mk-input #:frame 10752 #:race 'Protoss #:enemy-race 'Zerg
+              #:minerals 540 #:gas 160 #:supply-used 118 #:supply-cap 162
+              #:mineral-harvesters 38 #:gas-harvesters 14
+              #:ready-bldgs (hasheq 'nexus 3 'pylon 14 'assimilator 5 'warp-gate 5
+                                    'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1
+                                    'twilight-council 1 'forge 2)
+              #:units (hasheq 'probe 52 'zealot 12 'stalker 10 'immortal 3 'colossus 1 'observer 1)
+              #:open-slots (hasheq 'worker 52 'warp-gate 0 'robotics-facility 0)
+              #:researched-upgrades '(warp-gate-research charge blink protoss-ground-weapons-1)
+              #:owm (mk-owm #:frame 10752 #:enemy-race 'Zerg #:confirmed-bases 4
+                            #:believed-army-sup 68 #:believed-army-val 5100
+                            #:known-units (hasheq 'roach 16 'hydralisk 14))))
+  (define l-w68-p (make-resource-ledger inp-w68-p))
+  (run-infra-scaler! l-w68-p inp-w68-p #f (mk-we-plan #:posture 'macro-expand #:target-bases 3 #:ally-sup 66.0)
+                     (hasheq 'zealot 0.30 'stalker 0.25 'immortal 0.25 'colossus 0.20))
+  (check-true (ledger-has-commit? l-w68-p 'gateway)
+              (format "w68-is3: Protoss 8:00 >450M (<185 sup) accelerates Gateway production (ords=~a)"
+                      (map ledger-request-id (ledger-committed-requests l-w68-p))))
+
+  ;; 7d. Zerg 7:30 (10080f) on 3 Hatcheries, 520M/160G, 52 Drones, supply 116, 5 open Larvae -> commits Macro-Hatchery!
+  (define inp-w68-z
+    (mk-input #:frame 10080 #:race 'Zerg #:enemy-race 'Terran
+              #:minerals 520 #:gas 160 #:supply-used 116 #:supply-cap 154 #:larva-count 5
+              #:mineral-harvesters 40 #:gas-harvesters 12
+              #:ready-bldgs (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 4
+                                    'roach-warren 1 'hydralisk-den 1 'evolution-chamber 2)
+              #:units (hasheq 'drone 52 'queen 4 'zergling 20 'roach 12 'hydralisk 10 'overlord 16)
+              #:open-slots (hasheq 'worker 52 'larva 5 'townhall-any 3)
+              #:researched-upgrades '(metabolic-boost grooved-spines muscular-augments zerg-missile-weapons-1)
+              #:owm (mk-owm #:frame 10080 #:enemy-race 'Terran #:confirmed-bases 3
+                            #:believed-army-sup 66 #:believed-army-val 4900
+                            #:known-units (hasheq 'marine 26 'marauder 8 'siege-tank 4))))
+  (define l-w68-z (make-resource-ledger inp-w68-z))
+  (run-infra-scaler! l-w68-z inp-w68-z #f (mk-we-plan #:posture 'macro-expand #:worker-target 62 #:target-bases 4 #:ally-sup 64.0)
+                     (hasheq 'hydralisk 0.40 'roach 0.30 'zergling 0.30))
+  (check-true (ledger-has-commit? l-w68-z 'hatchery)
+              (format "w68-is4: Zerg 7:30 >450M (<185 sup, 5 Larvae) on 3 Hatcheries commits Macro-Hatchery (ords=~a)"
+                      (map ledger-request-id (ledger-committed-requests l-w68-z)))))
 
 (printf "infra-scaler-test: ~a/~a passed (~a failed)\n"
         *is-test-passed*

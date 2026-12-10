@@ -65,7 +65,10 @@
  widow-mine-emergency-survival-unburrow?
  attach-unit-mode-sexps!
  step-squad-abilities!
- step-detector-support-tether!)
+ step-detector-support-tether!
+ ;; W68-P0-3: CG 3 Pure-Caster Rear-Standoff & Raven Standoff Exports
+ RAVEN-SPENT-REAR-TILES
+ compute-squad-caster-rear-standoff-anchor)
 
 ;; -----------------------------------------------------------------------------
 ;; 1. Constants
@@ -118,7 +121,8 @@
 (define DETECTOR-STEALTH-STEP-TILES 8.5)     ; physics: stand 8.5t from stealth enemy (inside 11t sight)
 (define DETECTOR-STEALTH-FRONT-CLAMP-TILES 0.5) ; physics: max +0.5t detector lead ahead of front allies
 (define DETECTOR-LEASH-DEADBAND-TILES 3.0)   ; physics: 3.0t arrival deadband eliminates <2.5t detector leash jitter
-(define RAVEN-STANDBY-REAR-TILES 2.0)        ; physics: hold non-casting Raven 2.0t behind main-army
+(define RAVEN-STANDBY-REAR-TILES 4.0)        ; physics: hold ready Raven 4.0t (3.5..5.0t band) behind frontline centroid
+(define RAVEN-SPENT-REAR-TILES 5.0)          ; physics: hold cast-spent (<50e/<75e) or non-commit Raven 5.0t behind centroid
 (define MEDIVAC-ESCORT-REAR-TILES 3.0)       ; physics: tether escort Medivac 3.0t behind front ground cluster
 (define FRAGILE-FLYER-AA-RETREAT-RADIUS 11.0) ; physics: <=11.0t enemy AA retreat trigger for detectors/casters
 (define FRAGILE-FLYER-ESCAPE-STEP-TILES 12.0) ; physics: 12.0t retreat step away from <=11.0t enemy AA or HP loss
@@ -762,13 +766,45 @@
 (define (fragile-flyer-aa-retreat-target st fp u map-nat-x map-nat-y frame #:parent-view [parent-view #f])
   (cond
     [(not (and (frame-perception? fp) (hash? u))) #f]
-    [(not (memq (uh-sym u) '(observer overseer raven oracle))) #f]
+    [(not (memq (uh-sym u) '(observer overseer raven oracle viper))) #f]
     [else
+     (define usym (uh-sym u))
      (define-values (ux uy) (uh-xy u map-nat-x map-nat-y))
      (define lost-hp? (fragile-flyer-recent-hp-loss? st u frame))
+     (define u-en (to-fl (hash-ref u 'energy 0.0) 0.0))
+     (define u-hp (to-fl (hash-ref u 'hp 100.0) 100.0))
+     (define u-mhp (flmax 1.0 (to-fl (hash-ref u 'max-hp u-hp) u-hp)))
+     (define u-hp-frac (fl/ u-hp u-mhp))
+     (define u-sh (to-fl (hash-ref u 'shield (hash-ref u 'shields (if (eq? usym 'oracle) 60.0 0.0))) 0.0))
+     (define u-msh (flmax 0.0 (to-fl (hash-ref u 'max-shield (hash-ref u 'max-shields (if (eq? usym 'oracle) 60.0 0.0))) 0.0)))
+     (define u-sh-frac (if (fl> u-msh 0.0) (fl/ u-sh u-msh) 1.0))
+     ;; W68-P0-3: Scan enemy AA firing arcs (`air_range + 1.5t`) plus standard retreat radius
+     (define-values (near-aa aa-in-arc-cnt nearest-arc-aa)
+       (for/fold ([best #f] [bd 999.0] [acnt 0] [abest #f] [abd 999.0] #:result (values best acnt abest))
+                 ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
+                                                     ux uy (flmax FRAGILE-FLYER-AA-RETREAT-RADIUS 15.5)))]) ; physics: covers up to 14.0t Tempest + 1.5t arc
+         (define esym (fp-entry-sym ee))
+         (define eu (fp-entry-unit ee))
+         (define d0 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+         (define ar0 (if (hash? eu) (enemy-aa-air-range eu) 0.0))
+         (define in-arc? (and (fl> ar0 0.0) (fl<= d0 (fl+ ar0 FRAGILE-FLYER-AA-ARC-BUFFER-TILES)))) ; physics: air_range + 1.5t firing arc
+         (define in-base-aa?
+           (and (fl<= d0 FRAGILE-FLYER-AA-RETREAT-RADIUS)
+                (or (hash-has-key? ENEMY-AA-THREAT-SYMS esym)
+                    (and (eq? esym 'widow-mine-burrowed) (fl<= d0 6.5))))) ; physics: 5.0t Widow Mine range + 1.5t buffer
+         (values (if (and in-base-aa? (fl< d0 bd)) ee best)
+                 (if (and in-base-aa? (fl< d0 bd)) d0 bd)
+                 (if in-arc? (+ acnt 1) acnt)
+                 (if (and in-arc? (fl< d0 abd)) ee abest)
+                 (if (and in-arc? (fl< d0 abd)) d0 abd))))
+     ;; W68-P0-3: Healthy >=75e Raven in commit backed by >=12 AA supply is exempt ONLY when
+     ;; NOT taking damage, >=70% HP, and <3 AA units have it inside their firing arcs!
      (define raven-commit-aa-exempt?
-       (and (eq? (uh-sym u) 'raven)
-            (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 75.0) ; physics: >=75.0e Raven holds Matrix/AAM charge
+       (and (eq? usym 'raven)
+            (not lost-hp?)
+            (fl>= u-hp-frac 0.70) ; physics: <70% HP Raven never exempt from AA disengage
+            (< aa-in-arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT) ; physics: >=3 AA units in arc override exemption
+            (fl>= u-en 75.0) ; physics: >=75.0e Raven holds Matrix/AAM charge
             parent-view
             (eq? (squad-view-state parent-view) 'commit)
             (let* ([ag (frame-perception-ally-all-grid fp)]
@@ -787,25 +823,33 @@
                               (fl+ s (to-fl (sc2-supply-cost psym) 2.0))
                               s))
                         0.0)])
-              (fl>= (flmax local-aa-sup parent-aa-sup) 12.0)))) ; governor-param: >=12.0 allied AA supply exempts >=75e Raven during commit
-     (define near-aa
+              (fl>= (flmax local-aa-sup parent-aa-sup) 12.0)))) ; governor-param: >=12.0 allied AA supply exempts healthy >=75e Raven during commit
+     (define oracle-arc-retreat?
+       (and (eq? usym 'oracle)
+            (or (>= aa-in-arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT) ; physics: >=3 AA units target Oracle inside air_range + 1.5t
+                (and (> aa-in-arc-cnt 0)
+                     (or (fl< u-sh-frac FRAGILE-FLYER-ORACLE-SHIELD-RETREAT-FRAC) ; physics: Oracle shields dropped <55% inside AA arc
+                         (fl< u-hp-frac 0.99))))))
+     (define viper-arc-retreat?
+       (and (eq? usym 'viper)
+            (or (>= aa-in-arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT) ; physics: >=3 AA units target Viper inside air_range + 1.5t
+                (and (> aa-in-arc-cnt 0)
+                     (or (fl< u-en 75.0) ; physics: cast-spent Viper (<75e) inside AA arc
+                         (fl< u-hp-frac 0.65))) ; physics: damaged Viper (<65% HP) inside AA arc
+                lost-hp?)))
+     (define should-retreat?
        (and (not raven-commit-aa-exempt?)
-            (for/fold ([best #f] [bd 999.0] #:result best)
-                      ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp)
-                                                          ux uy FRAGILE-FLYER-AA-RETREAT-RADIUS))])
-              (define esym (fp-entry-sym ee))
-              (define d0 (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
-              (if (and (fl< d0 bd)
-                       (or (hash-has-key? ENEMY-AA-THREAT-SYMS esym)
-                           (and (eq? esym 'widow-mine-burrowed) (fl<= d0 6.5)))) ; physics: 5.0t Widow Mine range + 1.5t buffer
-                  (values ee d0)
-                  (values best bd)))))
+            (case usym
+              [(viper) viper-arc-retreat?]
+              [(oracle) (or oracle-arc-retreat? near-aa lost-hp?)]
+              [else (or near-aa (> aa-in-arc-cnt 0) lost-hp?)])))
      (define threat-e
-       (and (not raven-commit-aa-exempt?)
-            (or near-aa
+       (and should-retreat?
+            (or nearest-arc-aa
+                near-aa
                 (and lost-hp? (fp-grid-nearest (frame-perception-enemy-all-grid fp) ux uy 16.0))))) ; physics: 16.0t damage scan
      (cond
-       [(or raven-commit-aa-exempt? (not (or near-aa lost-hp?))) #f]
+       [(not should-retreat?) #f]
        [else
         (define anch-x (if parent-view (squad-view-centroid-x parent-view) map-nat-x))
         (define anch-y (if parent-view (squad-view-centroid-y parent-view) map-nat-y))
@@ -826,6 +870,41 @@
         (define bd0 (flmax 0.001 (flsqrt (fl+ (fl* bx0 bx0) (fl* by0 by0)))))
         (cons (clamp-playable-xy (fl+ ux (fl* FRAGILE-FLYER-ESCAPE-STEP-TILES (fl/ bx0 bd0))))
               (clamp-playable-xy (fl+ uy (fl* FRAGILE-FLYER-ESCAPE-STEP-TILES (fl/ by0 bd0)))))])]))
+
+;; W68-P0-3: Unified CG 3 rear-of-centroid standoff anchor (3.5..5.0t behind frontline centroid
+;; along the vector directly away from nearest enemy combat threat).
+;; Returns (values anchor-x anchor-y threat-ux threat-uy front-cx front-cy).
+(define (compute-squad-caster-rear-standoff-anchor fp front-cx front-cy fallback-ex fallback-ey
+                                                   #:standoff-tiles [standoff 4.0])
+  (define fcx (to-fl front-cx 32.0))
+  (define fcy (to-fl front-cy 32.0))
+  (define clamped-standoff
+    (flmax CASTER-REAR-STANDOFF-MIN-TILES
+           (flmin CASTER-REAR-STANDOFF-SPENT-TILES (to-fl standoff 4.0)))) ; physics: 3.5..5.0t rear standoff band
+  (define near-ec
+    (and (frame-perception? fp)
+         (for/fold ([best #f] [bd 24.001] #:result best) ; physics: 24.0t tactical enemy combat threat scan
+                   ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) fcx fcy 24.0))])
+           (if (and (not (fp-entry-bldg? ee))
+                    (fp-entry-combat? ee)
+                    (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed mule larva egg
+                                                   overlord overlord-transport observer observer-siege-mode))))
+               (let ([d0 (dist2d fcx fcy (fp-entry-x ee) (fp-entry-y ee))])
+                 (if (fl< d0 bd) (values ee d0) (values best bd)))
+               (values best bd)))))
+  (define ex (if near-ec (fp-entry-x near-ec) (to-fl fallback-ex (fl+ fcx 10.0))))
+  (define ey (if near-ec (fp-entry-y near-ec) (to-fl fallback-ey fcy)))
+  (define dx (fl- ex fcx))
+  (define dy (fl- ey fcy))
+  (define dn (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
+  (define tux (fl/ dx dn))
+  (define tuy (fl/ dy dn))
+  (values (clamp-playable-xy (fl- fcx (fl* clamped-standoff tux)))
+          (clamp-playable-xy (fl- fcy (fl* clamped-standoff tuy)))
+          tux
+          tuy
+          fcx
+          fcy))
 
 (define (parent-front-ground-cluster fp parent-view pcx pcy ux0 uy0)
   (define gnd-pts
@@ -5237,9 +5316,12 @@
            (define tm (spell-directive-target-mode sd))
            (define ab0 (spell-directive-ability sd))
            (cond
-             [(memq ab0 '(guardian-shield corrosive-bile)) -1] ; governor-param: pre-impact GS & cooldown Ravager Bile volley win first slots
+             [(memq ab0 '(guardian-shield corrosive-bile emp-round psi-storm
+                          blinding-cloud abduct interference-matrix
+                          purification-nova fungal-growth))
+              -1] ; governor-param: pre-contact first-volley spells & GS/Bile win opening batch slots
              [(memq tm '(move kite)) 2]
-             [(and (fl<= min-enemy-dist 11.5) ; physics: <=11.5t active contact prioritizes Corrosive Bile & direct spells
+             [(and (fl<= min-enemy-dist 13.5) ; physics: <=13.5t pre-contact/active contact prioritizes direct combat spells
                    (memq ab0 '(spawn-changeling hallucination-oracle hallucination-phoenix)))
               1]
              [else 0]))
@@ -5456,57 +5538,167 @@
              (filter (lambda (e) (not (hash-has-key? acted-tags (second e))))
                      (reverse caster-leash-rev)))
            (when (pair? cl-entries)
-             (define base-cl-tags (map second cl-entries))
-             (define fn-cl (exact->inexact (length cl-entries)))
-             (define cl-x (fl/ (for/fold ([s 0.0]) ([e (in-list cl-entries)]) (fl+ s (third e))) fn-cl))
-             (define cl-y (fl/ (for/fold ([s 0.0]) ([e (in-list cl-entries)]) (fl+ s (fourth e))) fn-cl))
              (define (entry-pure-caster? t)
                (define u0 (fp-ally-unit-by-tag fp t))
                (and u0 (pure-non-straggler-caster-sym? (uh-sym u0))))
-             (define has-non-caster-cl?
-               (for/or ([t (in-list base-cl-tags)]) (not (entry-pure-caster? t))))
-             (define padded-cl-tags
-               (if (or (not has-non-caster-cl?) (>= (length base-cl-tags) 4) (< live-combat 8)) ; pro-data: >=4 cohort when army>=8
-                   base-cl-tags
-                   (for/fold ([ts base-cl-tags]) ([u (in-list onscreen-units)])
-                     (define ut (uh-tag u))
-                     (if (and (< (length ts) 4)
-                              (not (memv ut ts))
-                              (not (hash-has-key? acted-tags ut))
-                              (not (hash-has-key? support-set ut))
-                              (not (hash-has-key? IMMOBILE-SIEGED-MODE-SYMS (uh-sym u)))
-                              (fl> (uh-weapon-cd-frames u) 0.15)
-                              (let-values ([(ux uy) (uh-xy u cl-x cl-y)])
-                                (fl<= (dist2d ux uy cl-x cl-y) 8.0))) ; physics: 8.0t cooling squadmate step-back join
-                         (append ts (list ut))
-                         ts))))
-             (define cl-tags
-               (if (and (>= live-combat 8) has-non-caster-cl? (< (length padded-cl-tags) 4))
-                   (filter entry-pure-caster? base-cl-tags)
-                   padded-cl-tags))
-             (when (and (pair? cl-tags)
-                        (emit-batch!
-                         (tactical-command-batch (owner-sid-for (car cl-tags))
-                                                 (if (= (length cl-tags) 1) 'single-caster 'viewport-box) #t
-                                                 'batch-move 'move
-                                                 cl-tags 0 cl-x cl-y #f)))
-               (for ([e (in-list cl-entries)]
-                     #:when (hash-has-key? acted-tags (second e)))
-                 (define sd0 (first e))
-                 (when (eq? (spell-directive-pattern-name sd0) 'oracle-route-proactive-stasis-ward)
-                   (hash-set! mode-ht-sp (cons (second e) 'oracle-proactive-route) frame))
-                 (commit-admitted-spell-directive! claims trial-claims sd0 frame)))))
+             ;; W68-P0-3: Partition pure-caster CG 3 standoff/pullback entries cleanly from non-caster moves
+             ;; so casters NEVER get padded or mixed with frontline Zealots/Bio/Roaches!
+             (define-values (pure-cl-entries other-cl-entries)
+               (partition (lambda (e) (entry-pure-caster? (second e))) cl-entries))
+             (when (and (> rem-batches 0) (pair? pure-cl-entries))
+               (define pure-tags0 (map second pure-cl-entries))
+               ;; W68-P0-3 FP8 guard: a lone Ghost (counted as combat in FP8) at live-combat >= 8 obeys 96f rear-standoff cooldown
+               (define single-ghost-throttled?
+                 (and (= (length pure-tags0) 1)
+                      (>= live-combat 8) ; pro-data: FP8 single-unit combat gate applies at >= 8 live combat units
+                      (let ([u0 (fp-ally-unit-by-tag fp (car pure-tags0))])
+                        (and u0
+                             (eq? (uh-sym u0) 'ghost)
+                             (< (- frame (hash-ref mode-ht-sp (cons (car pure-tags0) 'ghost-single-standoff) -9999)) 96))))) ; governor-param: 96f (4.3s) cooldown prevents lone Ghost FP8 single-unit move spam
+               (unless single-ghost-throttled?
+                 (define pure-tags pure-tags0)
+                 (define fn-p (exact->inexact (length pure-cl-entries)))
+                 (define px-cl (fl/ (for/fold ([s 0.0]) ([e (in-list pure-cl-entries)]) (fl+ s (third e))) fn-p))
+                 (define py-cl (fl/ (for/fold ([s 0.0]) ([e (in-list pure-cl-entries)]) (fl+ s (fourth e))) fn-p))
+                 (when (emit-batch!
+                        (tactical-command-batch (owner-sid-for (car pure-tags))
+                                                (if (= (length pure-tags) 1) 'single-caster 'viewport-box) #t
+                                                'batch-move 'move
+                                                pure-tags 0 px-cl py-cl #f))
+                   (when (and (= (length pure-tags) 1)
+                              (let ([u0 (fp-ally-unit-by-tag fp (car pure-tags))])
+                                (and u0 (eq? (uh-sym u0) 'ghost))))
+                     (hash-set! mode-ht-sp (cons (car pure-tags) 'ghost-single-standoff) frame))
+                   (for ([e (in-list pure-cl-entries)]
+                         #:when (hash-has-key? acted-tags (second e)))
+                     (define sd0 (first e))
+                     (when (eq? (spell-directive-pattern-name sd0) 'oracle-route-proactive-stasis-ward)
+                       (hash-set! mode-ht-sp (cons (second e) 'oracle-proactive-route) frame))
+                     (commit-admitted-spell-directive! claims trial-claims sd0 frame)))))
+             (when (and (> rem-batches 0) (pair? other-cl-entries))
+               (define base-cl-tags (map second other-cl-entries))
+               (define fn-cl (exact->inexact (length other-cl-entries)))
+               (define cl-x (fl/ (for/fold ([s 0.0]) ([e (in-list other-cl-entries)]) (fl+ s (third e))) fn-cl))
+               (define cl-y (fl/ (for/fold ([s 0.0]) ([e (in-list other-cl-entries)]) (fl+ s (fourth e))) fn-cl))
+               (define padded-cl-tags
+                 (if (or (>= (length base-cl-tags) 4) (< live-combat 8)) ; pro-data: >=4 cohort when army>=8
+                     base-cl-tags
+                     (for/fold ([ts base-cl-tags]) ([u (in-list onscreen-units)])
+                       (define ut (uh-tag u))
+                       (if (and (< (length ts) 4)
+                                (not (memv ut ts))
+                                (not (hash-has-key? acted-tags ut))
+                                (not (hash-has-key? support-set ut))
+                                (not (hash-has-key? IMMOBILE-SIEGED-MODE-SYMS (uh-sym u)))
+                                (fl> (uh-weapon-cd-frames u) 0.15)
+                                (let-values ([(ux uy) (uh-xy u cl-x cl-y)])
+                                  (fl<= (dist2d ux uy cl-x cl-y) 8.0))) ; physics: 8.0t cooling squadmate step-back join
+                           (append ts (list ut))
+                           ts))))
+               (when (and (pair? padded-cl-tags)
+                          (or (< live-combat 8) (>= (length padded-cl-tags) 4))
+                          (emit-batch!
+                           (tactical-command-batch (owner-sid-for (car padded-cl-tags))
+                                                   (if (= (length padded-cl-tags) 1) 'single-caster 'viewport-box) #t
+                                                   'batch-move 'move
+                                                   padded-cl-tags 0 cl-x cl-y #f)))
+                 (for ([e (in-list other-cl-entries)]
+                       #:when (hash-has-key? acted-tags (second e)))
+                   (commit-admitted-spell-directive! claims trial-claims (first e) frame))))))
          ;; W59-P0-3B: Re-lock attack-swing protection for any swing-locked Ravager that did not cast Bile
          (for ([rtid (in-hash-keys swing-locked-ravagers)])
            (unless (hash-has-key? acted-tags rtid)
              (hash-set! acted-tags rtid #t)))
          (run-pass-e1!)
          (run-pass-e0!)
-         ;; Post-E2 fragile-flyer <=11.0t enemy AA / recent-HP-loss retreat reflex for unacted on-screen casters/detectors
+         ;; W68-P0-3: CG 3 Pure-Caster Rear-Standoff Isolation Pass for unacted on-screen casters
+         ;; (Ghost/HT/Infestor/Viper/Raven/Disruptor) drifting ahead of -3.5t behind frontline centroid
+         ;; or cast-spent (<50e / <75e Viper / on Nova cooldown) ahead of -4.5t!
+         (when (and (> rem-batches 0) (pair? enemy-units))
+           (define-values (fsx-c fsy-c fcnt-c)
+             (for/fold ([sx 0.0] [sy 0.0] [n 0]) ([u (in-list onscreen-units)])
+               (define us (uh-sym u))
+               (if (and (not (pure-non-straggler-caster-sym? us))
+                        (not (memq us '(scv probe drone drone-burrowed mule larva egg))))
+                   (let-values ([(ux uy) (uh-xy u scx scy)])
+                     (values (fl+ sx ux) (fl+ sy uy) (+ n 1)))
+                   (values sx sy n))))
+           (when (> fcnt-c 0)
+             (define fcx-c (fl/ fsx-c (exact->inexact fcnt-c)))
+             (define fcy-c (fl/ fsy-c (exact->inexact fcnt-c)))
+             (define-values (ax-ready ay-ready tux-c tuy-c _fx0 _fy0)
+               (compute-squad-caster-rear-standoff-anchor fp fcx-c fcy-c map-enemy-x map-enemy-y
+                                                          #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES))
+             (define-values (ax-spent ay-spent _tux1 _tuy1 _fx1 _fy1)
+               (compute-squad-caster-rear-standoff-anchor fp fcx-c fcy-c map-enemy-x map-enemy-y
+                                                          #:standoff-tiles CASTER-REAR-STANDOFF-SPENT-TILES))
+             (define-values (drifting-spent-tags drifting-ready-tags)
+               (for/fold ([stags '()] [rtags '()] #:result (values (reverse stags) (reverse rtags)))
+                         ([u (in-list onscreen-units)])
+                 (define uid (uh-tag u))
+                 (define usym (uh-sym u))
+                 (cond
+                   [(or (<= uid 0)
+                        (not (pure-caster-standoff-sym? usym))
+                        (hash-has-key? acted-tags uid)
+                        (unit-channel-or-swing-locked? st oledger u frame)
+                        ;; W65-P0-1: Yield AA-clear Raven detecting burrowed/cloaked enemies to forward detector escort!
+                        (and (eq? usym 'raven)
+                             (let-values ([(rx0 ry0) (uh-xy u fcx-c fcy-c)])
+                               (and (not (fp-enemy-aa-within? fp rx0 ry0 16.0)) ; physics: 0 enemy AA within 16.0t
+                                    (or (for/or ([ee (in-list local-enemy-entries)])
+                                          (and (fl<= (dist2d rx0 ry0 (fp-entry-x ee) (fp-entry-y ee)) 18.0)
+                                               (or (memq (fp-entry-sym ee) '(lurker-burrowed lurker-mp-burrowed
+                                                                             widow-mine-burrowed dark-templar banshee))
+                                                   (let ([eu (fp-entry-unit ee)])
+                                                     (and (hash? eu)
+                                                          (or (eq? (hash-ref eu 'burrowed #f) #t)
+                                                              (eq? (hash-ref eu 'is-burrowed #f) #t)
+                                                              (memv (hash-ref eu 'cloak 0) '(1 2))))))))
+                                        (and (not (caster-cast-spent? u))
+                                             (not (fp-enemy-aa-within? fp rx0 ry0 18.0)) ; physics: 0 enemy AA within 18.0t
+                                             (fl<= (fl+ (fl* (fl- rx0 fcx-c) tux-c) (fl* (fl- ry0 fcy-c) tuy-c)) 0.5) ; physics: already behind/at centroid
+                                             (not (for/or ([ee (in-list local-enemy-entries)])
+                                                    (fl<= (dist2d rx0 ry0 (fp-entry-x ee) (fp-entry-y ee)) 16.0))))))))) ; physics: >16.0t pre-contact skips redundant 1-unit APM burn
+                    (values stags rtags)]
+                   [else
+                    (define-values (ux uy) (uh-xy u fcx-c fcy-c))
+                    (define proj (fl+ (fl* (fl- ux fcx-c) tux-c) (fl* (fl- uy fcy-c) tuy-c)))
+                    (define spent? (caster-cast-spent? u))
+                    (cond
+                      [(and spent? (fl> proj -4.5)) ; physics: pull cast-spent caster back to 5.0t rear standoff
+                       (values (cons uid stags) rtags)]
+                      [(fl> proj (fl- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: pull ready caster drifted ahead of -3.5t
+                       (values stags (cons uid rtags))]
+                      [else (values stags rtags)])])))
+             (define all-drift-tags (append drifting-spent-tags drifting-ready-tags))
+             (define single-ghost-drift-throttled?
+               (and (= (length all-drift-tags) 1)
+                    (>= live-combat 8) ; pro-data: FP8 single-unit combat gate applies at >= 8 live combat units
+                    (let ([u0 (fp-ally-unit-by-tag fp (car all-drift-tags))])
+                      (and u0
+                           (eq? (uh-sym u0) 'ghost)
+                           (< (- frame (hash-ref mode-ht-sp (cons (car all-drift-tags) 'ghost-single-standoff) -9999)) 96))))) ; governor-param: 96f cooldown prevents lone Ghost FP8 spam
+             (when (and (pair? all-drift-tags) (> rem-batches 0) (not single-ghost-drift-throttled?))
+               (define use-spent-anch? (pair? drifting-spent-tags))
+               (define-values (stx sty)
+                 (clamp-vp-pt (if use-spent-anch? ax-spent ax-ready)
+                              (if use-spent-anch? ay-spent ay-ready)))
+               (when (and (point-in-budget-viewport? budget stx sty)
+                          (emit-batch!
+                           (tactical-command-batch (owner-sid-for (car all-drift-tags))
+                                                   (if (= (length all-drift-tags) 1) 'single-caster 'viewport-box) #t
+                                                   'batch-move 'move
+                                                   all-drift-tags 0 stx sty #f)))
+                 (when (and (= (length all-drift-tags) 1)
+                            (let ([u0 (fp-ally-unit-by-tag fp (car all-drift-tags))])
+                              (and u0 (eq? (uh-sym u0) 'ghost))))
+                   (hash-set! mode-ht-sp (cons (car all-drift-tags) 'ghost-single-standoff) frame))))))
+         ;; Post-E2 fragile-flyer AA firing-arc / recent-HP-loss retreat reflex for unacted on-screen flyers
          (for ([u (in-list onscreen-units)])
            (define uid (uh-tag u))
            (define usym (uh-sym u))
-           (when (and (> uid 0) (memq usym '(observer overseer raven oracle)))
+           (when (and (> uid 0) (memq usym '(observer overseer raven oracle viper)))
              (define eff-pview
                (if (eq? (squad-view-id squad-view) 'detectors-support)
                    (or main-squad-view squad-view)
@@ -6493,45 +6685,75 @@
                                 #:max-proj (and near-stealth max-det-proj)
                                 #:pcx pcx #:pcy pcy #:ux0 ux0 #:uy0 uy0
                                 #:escort-role 'detector #:is-true-detector? #t)))
-         ;; Position >=75e Ravens 1.5t behind vanguard during commit (<=10.5t of enemy Tempests/Tanks/Colossi
-         ;; for 13.5t Matrix & 10.0t AAM acquisition); <75e or non-commit Ravens stay 3.5t behind vanguard.
+         ;; W68-P0-3: Unified CG 3 rear-of-centroid Raven standoff (3.5..5.0t behind frontline centroid
+         ;; directly away from nearest enemy combat threat; replaces suicidal 1.5t forward vanguard leash!).
+         ;; Ready >=75e Ravens in commit anchor 4.0t behind centroid; cast-spent (<75e) or non-commit Ravens
+         ;; anchor 5.0t behind centroid.
          (when (pair? raven-tags)
-           (define raven-vanguard-proj
-             (for/fold ([mp front-ally-proj]) ([ptag (in-list (squad-view-unit-tags parent-view))])
-               (define pu (fp-ally-unit-by-tag fp ptag))
-               (if (and pu (not (memq (uh-sym pu) '(observer observer-siege-mode overseer overseer-siege-mode
-                                                    overlord overlord-transport medivac warp-prism
-                                                    warp-prism-phasing raven))))
-                   (let-values ([(gx gy) (uh-xy pu pcx pcy)])
-                     (flmax mp (fl+ (fl* (fl- gx pcx) ux0) (fl* (fl- gy pcy) uy0))))
-                   mp)))
-           (define raven-max-en
-             (for/fold ([me 0.0]) ([t (in-list raven-tags)])
-               (define ru (fp-ally-unit-by-tag fp t))
-               (if ru (flmax me (to-fl (hash-ref ru 'energy 0.0) 0.0)) me)))
-           (define r-proj
-             (if (and (fl>= raven-max-en 75.0) ; physics: >=75.0e Raven holds Interference Matrix / AAM charge
-                      (eq? (squad-view-state parent-view) 'commit))
-                 (if (fl> raven-vanguard-proj 0.5)
-                     (fl- raven-vanguard-proj 1.5) ; physics: 1.5t behind forward vanguard during commit
-                     (fl- raven-vanguard-proj RAVEN-STANDBY-REAR-TILES))
-                 (fl- (flmax 0.0 raven-vanguard-proj) 3.5))) ; physics: 3.5t rear recharge standby when <75e or non-commit
-           (define rtx (clamp-playable-xy (fl+ pcx (fl* r-proj ux0))))
-           (define rty (clamp-playable-xy (fl+ pcy (fl* r-proj uy0))))
            (define mode-ht-rv (squad-ability-state-mode-last-frame-ht st))
-           (define lag-ravens
-             (filter (lambda (t)
-                       (define u (fp-ally-unit-by-tag fp t))
-                       (and u
-                            (not (unit-active-channel-or-approach-cast? u oledger mode-ht-rv frame))
-                            (not (for/or ([aid (in-list (extract-unit-order-ability-ids u))])
-                                   (memv aid '(259 3747 3753)))) ; physics: SC2 259 AutoTurret / 3747 Matrix / 3753 AAM
-                            (let-values ([(ux uy) (uh-xy u pcx pcy)])
-                              (or (fl>= (dist2d ux uy rtx rty) DETECTOR-LEASH-DEADBAND-TILES)
-                                  (fl> (fl+ (fl* (fl- ux pcx) ux0) (fl* (fl- uy pcy) uy0)) (fl+ r-proj 0.5)))))) ; physics: pull Raven >0.5t ahead of standby
-                     (reverse raven-tags)))
-           (try-emit-det-pos! 'batch-move 'move lag-ravens rtx rty
-                              #:pcx pcx #:pcy pcy #:escort-role 'raven #:is-true-detector? #t)))
+           (define commit-state? (eq? (squad-view-state parent-view) 'commit))
+           (define-values (ready-rv-tags spent-rv-tags)
+             (for/fold ([r-acc '()] [s-acc '()] #:result (values (reverse r-acc) (reverse s-acc)))
+                       ([t (in-list (reverse raven-tags))])
+               (define ru (fp-ally-unit-by-tag fp t))
+               (cond
+                 [(or (not ru)
+                      (unit-active-channel-or-approach-cast? ru oledger mode-ht-rv frame)
+                      (for/or ([aid (in-list (extract-unit-order-ability-ids ru))])
+                        (memv aid '(259 3747 3753)))) ; physics: SC2 259 AutoTurret / 3747 Matrix / 3753 AAM
+                  (values r-acc s-acc)]
+                 [(and commit-state?
+                       (fl>= (to-fl (hash-ref ru 'energy 0.0) 0.0) 75.0)) ; physics: >=75.0e Raven holds Matrix/AAM charge
+                  (values (cons t r-acc) s-acc)]
+                 [else
+                  (values r-acc (cons t s-acc))])))
+           (define (emit-raven-rear-standoff! tags standoff-d max-proj-d)
+             (when (pair? tags)
+               (define-values (rtx rty rv-ux rv-uy _fcx _fcy)
+                 (compute-squad-caster-rear-standoff-anchor fp pcx pcy ex ey
+                                                            #:standoff-tiles standoff-d))
+               (define aa-near-rv?
+                 (fp-enemy-aa-within? fp pcx pcy 18.0)) ; physics: 18.0t enemy AA threat horizon for flying Raven
+               (define lag-ravens
+                 (filter (lambda (t)
+                           (define u (fp-ally-unit-by-tag fp t))
+                           (and u
+                                (let-values ([(ux uy) (uh-xy u pcx pcy)])
+                                  (define u-proj (fl+ (fl* (fl- ux pcx) rv-ux) (fl* (fl- uy pcy) rv-uy)))
+                                  (define d-r (dist2d ux uy rtx rty))
+                                  (if (and (not aa-near-rv?)
+                                           (not commit-state?)
+                                           (fl<= u-proj 0.5) ; physics: at/behind army centroid with zero AA during non-commit staging
+                                           (fl< d-r 5.5)) ; physics: skip tiny <5.5t staging nudge that burns burst APM ahead of Scans
+                                      #f
+                                      (or (fl>= d-r DETECTOR-LEASH-DEADBAND-TILES)
+                                          (fl> u-proj max-proj-d)))))) ; physics: pull back any Raven drifting ahead of rear standoff band
+                         tags))
+               (try-emit-det-pos! 'batch-move 'move lag-ravens rtx rty
+                                  #:max-proj max-proj-d
+                                  #:pcx pcx #:pcy pcy #:ux0 rv-ux #:uy0 rv-uy
+                                  #:escort-role 'raven #:is-true-detector? #t)))
+           (define air-vanguard-escort?
+             (and commit-state?
+                  (>= (for/sum ([ptag (in-list (squad-view-unit-tags parent-view))])
+                        (define pu (fp-ally-unit-by-tag fp ptag))
+                        (case (and pu (uh-sym pu))
+                          [(battlecruiser) 6] ; sc2-constant: 6-supply Battlecruiser air vanguard
+                          [(viking viking-fighter) 2] ; sc2-constant: 2-supply Viking air vanguard
+                          [else 0]))
+                      12) ; pro-data: >= 12 Viking/BC air-vanguard supply shields ready >=75e Raven
+                  (for/or ([ee (in-list (fp-grid-query-radius (frame-perception-enemy-all-grid fp) pcx pcy 20.0))])
+                    (memq (fp-entry-sym ee) '(tempest carrier battlecruiser mothership))))) ; physics: <= 20.0t capital air battle
+           (define ready-rv-standoff
+             (if air-vanguard-escort?
+                 2.2 ; physics: 2.2t behind Viking/BC air-vanguard centroid keeps Raven in AAM/Matrix cast range vs 14t Tempests
+                 RAVEN-STANDBY-REAR-TILES))
+           (define ready-rv-max-proj
+             (if air-vanguard-escort?
+                 -1.5 ; physics: keep AA-escorted air-vanguard Raven strictly behind centroid (<= -1.5t)
+                 (fl- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)))
+           (emit-raven-rear-standoff! ready-rv-tags ready-rv-standoff ready-rv-max-proj)
+           (emit-raven-rear-standoff! spent-rv-tags RAVEN-SPENT-REAR-TILES -4.5)))
        (if enemy-cloak-or-burrow-risk?
            (begin (escort-mobile-dets-and-ravens!)
                   (escort-medivacs!)

@@ -380,7 +380,122 @@
      (define b-hd (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'home-defense)) bs-hd))
      (check-not-false b-hd)
      (check-equal? (tactical-command-batch-kind b-hd) 'batch-attack-pos
-                   "W64-P1-4 negative guard: Home-defense crisis remains 100% unblocked and emits batch-attack-pos"))))
+                   "W64-P1-4 negative guard: Home-defense crisis remains 100% unblocked and emits batch-attack-pos"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 5. W68-P0-2: Clean Group Retreat Engine (On-Screen & Off-Screen Unified Move)
+   ;; --------------------------------------------------------------------------
+   (test-case "W68-P0-2: On-screen & off-screen cohort retreat emits unified batch-move (0 stop-and-turn attacks, 0 peels) clamped outside Tank 15.5t & Lurker 12.5t fire rings"
+     (define ally-ths
+       (list (mk-bldg 68000 'orbital-command 32.0 32.0)
+             (mk-bldg 68001 'orbital-command 54.0 32.0)
+             (mk-bldg 68002 'orbital-command 82.0 32.0)))
+     (define cohort-u
+       (append (for/list ([i (in-range 8)]) (mk-unit (+ 68101 i) 'marine 98.0 (+ 78.5 (* 0.5 i))))
+               (for/list ([i (in-range 4)]) (mk-unit (+ 68121 i) 'marauder 97.5 (+ 79.0 (* 0.6 i))))))
+     (define cohort-tags (map (lambda (u) (hash-ref u 'id)) cohort-u))
+     (define e-tanks-4
+       (for/list ([i (in-range 4)]) (mk-unit (+ 68201 i) 'siege-tank-sieged 110.0 (+ 79.0 (* 0.6 i)))))
+     (define fp-tk (build-frame-perception 14000 cohort-u ally-ths e-tanks-4 '()
+                                           #:supply-used 72 #:supply-cap 110 #:race 'Terran))
+
+     ;; (a) On-screen cohort retreat vs Sieged Tanks @(110, 80) with hot anchor @(98, 80) (12t < 15.5t):
+     ;;     emits pure unified batch-move covering all 12 tags, 0 attacks, clamped >=15.5t outside Tanks!
+     (define reg-on (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-on) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0
+                        'cohort-retreat-sids '(main-army)
+                        'cohort-retreat-latched? #t))
+     (for ([t (in-list cohort-tags)]) (hash-set! (squad-registry-tag-owner reg-on) t 'main-army))
+     (define sq-on (hash-ref (squad-registry-squads reg-on) 'main-army))
+     (set-squad-record-state! sq-on 'retreat)
+     (set-squad-record-state-entered-frame! sq-on 14000)
+     (set-squad-record-anchor-x! sq-on 98.0)
+     (set-squad-record-anchor-y! sq-on 80.0)
+     (define bs-on
+       (step-squad-micro! reg-on (make-squad-ability-state) fp-tk
+                          (list (squad-view 'main-army 'retreat cohort-tags #f 97.8 80.0 16.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 14000 #:cam-x 98.0 #:cam-y 80.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define atk-on
+       (filter (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-on))
+     (define mov-on
+       (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-on))
+     (check-equal? (length atk-on) 0
+                   "W68-P0-2: On-screen cohort retreat emits ZERO stop-and-turn attack commands")
+     (check-equal? (length mov-on) 1
+                   "W68-P0-2: On-screen cohort retreat emits ONE unified batch-move (zero straggler peels)")
+     (check-equal? (length (tactical-command-batch-unit-tags (first mov-on))) (length cohort-tags)
+                   "W68-P0-2: Unified on-screen batch-move moves the entire cohort together")
+     (define tk-clear-on
+       (d2 (tactical-command-batch-target-x (first mov-on))
+           (tactical-command-batch-target-y (first mov-on))
+           110.0 79.9))
+     (check-true (>= tk-clear-on 15.0)
+                 (format "W68-P0-2: On-screen cohort retreat clamps target >=15.5t outside Sieged Tank fire ring, got ~a" tk-clear-on))
+
+     ;; (b) Off-screen 'home-defense cohort retreat near outer 3rd vs Lurkers @(96, 32) (14t <= 22t):
+     ;;     NEVER flips to batch-attack-pos despite nearby enemy, emits pure batch-move clamped >=12.5t clear of Lurkers!
+     (define hd-u
+       (append (for/list ([i (in-range 6)]) (mk-unit (+ 68301 i) 'marine 85.0 (+ 31.0 (* 0.5 i))))
+               (for/list ([i (in-range 3)]) (mk-unit (+ 68321 i) 'marauder 84.5 (+ 31.5 (* 0.5 i))))))
+     (define hd-tags (map (lambda (u) (hash-ref u 'id)) hd-u))
+     (define e-lurk-4
+       (for/list ([i (in-range 4)]) (mk-unit (+ 68401 i) 'lurker-burrowed 96.0 (+ 31.5 (* 0.4 i)))))
+     (define fp-lk (build-frame-perception 14500 hd-u ally-ths e-lurk-4 '()
+                                           #:supply-used 72 #:supply-cap 110 #:race 'Terran))
+     (define reg-off (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-off) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0
+                        'cohort-retreat-sids '(home-defense)
+                        'cohort-retreat-latched? #t))
+     (for ([t (in-list hd-tags)]) (hash-set! (squad-registry-tag-owner reg-off) t 'home-defense))
+     (define sq-off (hash-ref (squad-registry-squads reg-off) 'home-defense))
+     (set-squad-record-state! sq-off 'retreat)
+     (set-squad-record-state-entered-frame! sq-off 14500)
+     (set-squad-record-anchor-x! sq-off 88.0) ; hot anchor 8t from Lurkers -> must clamp >=12.5t!
+     (set-squad-record-anchor-y! sq-off 32.0)
+     (define bs-off
+       (step-squad-micro! reg-off (make-squad-ability-state) fp-lk
+                          (list (squad-view 'home-defense 'retreat hd-tags #f 84.8 32.0 12.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 14500 #:cam-x 130.0 #:cam-y 130.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define b-off (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'home-defense)) bs-off))
+     (check-not-false b-off "W68-P0-2: Off-screen cohort retreat emits command")
+     (check-equal? (tactical-command-batch-kind b-off) 'batch-move
+                   "W68-P0-2: Off-screen home-defense cohort retreat emits pure batch-move (never flips to A-move on <=22t enemy)")
+     (check-true (>= (d2 (tactical-command-batch-target-x b-off)
+                         (tactical-command-batch-target-y b-off)
+                         96.0 32.1)
+                     12.0)
+                 "W68-P0-2: Off-screen cohort retreat clamps target >=12.5t outside Burrowed Lurker fire ring")
+
+     ;; (c) Off-screen outer-base wave-muster hold on 'home-defense emits batch-move (never A-moves while mustering)
+     (define reg-om (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-om) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0
+                        'outer-base-wave-muster-hold? #t))
+     (for ([t (in-list hd-tags)]) (hash-set! (squad-registry-tag-owner reg-om) t 'home-defense))
+     (define sq-om (hash-ref (squad-registry-squads reg-om) 'home-defense))
+     (set-squad-record-state! sq-om 'stage)
+     (set-squad-record-state-entered-frame! sq-om 14600)
+     (set-squad-record-anchor-x! sq-om 64.0)
+     (set-squad-record-anchor-y! sq-om 32.0)
+     (define bs-om
+       (step-squad-micro! reg-om (make-squad-ability-state) fp-lk
+                          (list (squad-view 'home-defense 'stage hd-tags #f 84.8 32.0 12.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 14600 #:cam-x 130.0 #:cam-y 130.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 2 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define b-om (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'home-defense)) bs-om))
+     (check-not-false b-om)
+     (check-equal? (tactical-command-batch-kind b-om) 'batch-move
+                   "W68-P0-2: Off-screen outer-base wave-muster hold regroups home-defense via batch-move"))))
 
 (define fails (run-tests w63-squad-micro-suite))
 (if (= fails 0)

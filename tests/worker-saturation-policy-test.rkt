@@ -10,7 +10,8 @@
 
 (require racket/list
          racket/math
-         "../lib/plan/worker-saturation-policy.rkt")
+         "../lib/plan/worker-saturation-policy.rkt"
+         "../lib/macro/worker-and-expand-governor.rkt")
 
 (define passed 0)
 (define failed 0)
@@ -449,6 +450,40 @@
   (check! (< avg-ms 0.15)
           (format "L66-WS(10): Steady-state CPU < 0.15 ms/step (got ~a ms/step)"
                   (/ (round (* avg-ms 10000.0)) 10000.0)))
+
+  ;; ===========================================================================
+  ;; 9. Wave 68 Lane W68-P1-4: 0:00..6:30 All-In Survival Floor & 3:30 Confirm Scout
+  ;; ===========================================================================
+  (let ()
+    ;; (a) 1-base ZvZ flood at 4:00 (240s): 950 enemy value -> >= 0.70x floor (665 val)
+    (define-values (act-1b val-1b sup-1b)
+      (compute-early-survival-army-floor 240.0 950.0 12.0 10.0 0.0 1 2 #f #f #f #f #f 'macro-expand 'Zerg))
+    (check! (and act-1b (>= val-1b 664.9) (>= sup-1b 8.8))
+            (format "W68-WS(1): 4:00 1-base ZvZ 950 army activates >= 0.70x survival floor (act=~a val=~a sup=~a)" act-1b val-1b sup-1b))
+    ;; (b) 2-base Terran timing at 6:00 (360s): 1387 enemy value + 4 prod -> >= 0.70x floor (970.9 val)
+    (define-values (act-2b val-2b sup-2b)
+      (compute-early-survival-army-floor 360.0 1387.0 18.0 14.0 0.0 2 4 #f #f #f #f #f 'macro-expand 'Terran))
+    (check! (and act-2b (>= val-2b 970.0) (>= sup-2b 12.9))
+            (format "W68-WS(2): 6:00 2-base Terran 1387 army activates >= 0.70x survival floor (act=~a val=~a sup=~a)" act-2b val-2b sup-2b))
+    ;; (c) Negative control: peaceful 3-base macro opponent (0 home threat) does NOT trigger survival floor
+    (define-values (act-neg val-neg _sup-neg)
+      (compute-early-survival-army-floor 285.0 1100.0 16.0 8.0 0.0 3 3 #f #f #f #f #f 'macro-expand 'Zerg))
+    (check! (and (not act-neg) (= val-neg 0.0))
+            (format "W68-WS(3): Negative control - unthreatened 3-base macro opponent keeps survival floor off (act=~a val=~a)" act-neg val-neg))
+    ;; (d) 3:30 confirmation scout: unconfirmed 2nd base & 0 T2/T3 tech raises high priority (>= 0.70)
+    (define-values (sc-due1 sc-prio1)
+      (compute-early-confirmation-scout-priority 215.0 #t 1 0 60.0 1 #f 260.0 #f 'macro-expand))
+    (check! (and sc-due1 (>= sc-prio1 0.70))
+            (format "W68-WS(4): At 3:35 with unconfirmed 2nd base & 0 tech, confirmation scout fires >= 0.70 (due=~a prio=~a)" sc-due1 sc-prio1))
+    ;; (e) 3:30 confirmation scout negative controls: < 3:30 OR 3 confirmed bases + confirmed T2/T3 tech
+    (define-values (sc-due-early sc-prio-early)
+      (compute-early-confirmation-scout-priority 180.0 #t 1 0 60.0 1 #f 260.0 #f 'macro-expand))
+    (define-values (sc-due-conf sc-prio-conf)
+      (compute-early-confirmation-scout-priority 280.0 #t 3 2 15.0 4 #t 260.0 #f 'macro-expand))
+    (check! (and (not sc-due-early) (= sc-prio-early 0.0) (not sc-due-conf) (= sc-prio-conf 0.0))
+            (format "W68-WS(5): Negative control - < 3:30 or confirmed 3b+tech keeps confirm scout off (early=~a/~a conf=~a/~a)"
+                    sc-due-early sc-prio-early sc-due-conf sc-prio-conf)))
+
   (printf "worker-saturation-policy-test: ~a/~a passed (~a failed) [avg=~a ms/step]\n"
           passed (+ passed failed) failed (/ (round (* avg-ms 10000.0)) 10000.0)))
 
