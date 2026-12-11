@@ -11,8 +11,10 @@
 ;;   4. Hard runtime disjointness & fair-play invariants (`assert-disjoint-squad-commands!`)
 ;; =============================================================================
 
-(require racket/list
+(require racket/flonum
+         racket/list
          racket/set
+         "../neural/goal-cortex.rkt"
          "../perception/frame-perception.rkt"
          "tactics-types.rkt"
          "combat-sim.rkt"
@@ -89,6 +91,23 @@
                                  (frame-perception-enemy-workers fp2))
            (unit-list-identical? (frame-perception-enemy-ths fp1)
                                  (frame-perception-enemy-ths fp2)))))
+
+(define (flvec-within-tol? v1 v2 tol)
+  (or (eq? v1 v2)
+      (and (flvector? v1) (flvector? v2)
+           (= (flvector-length v1) (flvector-length v2))
+           (for/and ([i (in-range (flvector-length v1))])
+             (fl<= (flabs (fl- (flvector-ref v1 i) (flvector-ref v2 i))) tol)))))
+
+(define (goal-directive-tactical-memo-compatible? gd1 gd2)
+  (or (eq? gd1 gd2)
+      (and (goal-directive? gd1) (goal-directive? gd2)
+           (flvec-within-tol? (goal-directive-posture-simplex gd1)
+                              (goal-directive-posture-simplex gd2)
+                              0.02) ; governor-param: <=2% posture simplex sub-second clock-drift tolerance
+           (flvec-within-tol? (goal-directive-iql-tactical-advantages gd1)
+                              (goal-directive-iql-tactical-advantages gd2)
+                              0.02)))) ; governor-param: <=0.02 Twin-IQL advantage sub-second clock-drift tolerance
 
 (define (make-tactics-engine-state)
   (tactics-engine-state
@@ -242,6 +261,7 @@
                               #:ally-upgrades [ally-upgrades '()]
                               #:effects [effects '()]
                               #:chokes [chokes '()]
+                              #:goal-directive [goal-directive #f]
                               #:commit-ledger? [commit-ledger? #f])
   (define st (or state (make-tactics-engine-state)))
   (define frame (if (frame-perception? fp) (frame-perception-frame fp) 0))
@@ -273,15 +293,18 @@
      (tactics-step-result st '() '() '() (hasheqv) #f #f)]
     [else
      (define owm-sig (extract-owm-tactical-context owm 0)) ; governor-param: 0 frame-invariant OWM belief context signature
+     (define eff-goal-dir (or goal-directive (current-tactical-goal-directive)))
      (define prev-reg-memo (hash-ref engine-registry-step-cache-ht st #f))
      (define-values (squad-views needs-det? home-breach?)
        (if (and (vector? prev-reg-memo)
+                (= (vector-length prev-reg-memo) 11) ; governor-param: 11-slot registry step memoization record
                 (<= 1 (- frame (vector-ref prev-reg-memo 0)) 12) ; governor-param: <=12f (0.54s) exact-state registry reuse ceiling
                 (< (vector-ref prev-reg-memo 1) 2) ; governor-param: <=2 hits per live registry evaluation
                 (equal? intent (vector-ref prev-reg-memo 3))
                 (equal? ally-upgrades (vector-ref prev-reg-memo 4))
                 (= (length chokes) (vector-ref prev-reg-memo 5))
                 (equal? owm-sig (vector-ref prev-reg-memo 6))
+                (goal-directive-tactical-memo-compatible? eff-goal-dir (vector-ref prev-reg-memo 10))
                 (fp-registry-inputs-identical? fp (vector-ref prev-reg-memo 2)))
            (begin
              (vector-set! prev-reg-memo 1 (add1 (vector-ref prev-reg-memo 1)))
@@ -291,10 +314,11 @@
            (let-values ([(svs nd? hb?)
                          (step-squad-registry! reg fp owm intent
                                                #:ally-upgrades ally-upgrades
-                                               #:chokes chokes)])
+                                               #:chokes chokes
+                                               #:goal-directive eff-goal-dir)])
              (if (not hb?)
                  (hash-set! engine-registry-step-cache-ht st
-                            (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb?))
+                            (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb? eff-goal-dir))
                  (hash-remove! engine-registry-step-cache-ht st))
              (values svs nd? hb?))))
      (define cur-mem-sig

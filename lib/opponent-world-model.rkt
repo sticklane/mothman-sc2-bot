@@ -5030,6 +5030,7 @@
          (owm-state-prediction? owm-net-pred)
          (not neg-scout-base-cap)
          (not wipe-confirmed?)
+         (not enemy-lost-expansion?)
          (not hyper-macro-scouted?)
          (not stopped-expanding-strong?)
          (not early-t1-single-branch-rush?)

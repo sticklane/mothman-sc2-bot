@@ -10112,68 +10112,39 @@
     [else
      (first (pad-candidates-for-base (first candidate-bases)))]))
 
-;; W4-TAC-2-wire: Shared Archon-merge safety guards (never merge armed HTs >= 50en when enemies are
-;; present or > 50en unconditionally, and never merge any Templar pair while targetable enemy combat
-;; units are within 8.5t of the merge midpoint). Preserves safe home warp-in Archons (50.0en with
-;; 0 visible combat enemies) and >= 3 Mutalisk AA-Archon emergency fusion (> 4.5t from Mutalisks).
-(define SC2-ARCHON-MERGE-NONCOMBAT-SYMS
-  '(larva egg cocoon
-    overlord overlord-cocoon overlord-transport overlord-transport-cocoon
-    overseer overseer-siege-mode
-    observer observer-siege-mode
-    warp-prism warp-prism-phasing medivac
-    changeling changeling-zealot changeling-marine-shield changeling-marine
-    changeling-zergling-wings changeling-zergling
-    creep-tumor creep-tumor-burrowed creep-tumor-queen
-    nydus-canal mule))
-
-(define SC2-ARCHON-MERGE-DEFENSIVE-BLDG-SYMS
-  '(photon-cannon spine-crawler spore-crawler bunker missile-turret planetary-fortress))
-
+;; W4-TAC-2-wire: Thin wire-struct adapters delegating HT->Archon merge energy & cocoon safety
+;; policy to Layer 5 `lib/tactics/mode-and-stealth-safety.rkt`.
 (define (sc2-unit-targetable-enemy-combat? e)
   (and (sc2-unit? e)
-       (= (sc2-unit-alliance e) 4)
-       (not (= (sc2-unit-display-type e) 4))
-       (not (= (sc2-unit-display-type e) 2))
-       (not (= (sc2-unit-cloak e) 1))
-       (not (sc2-unit-is-worker? e))
-       (let ([esym (sc2-id->unit-symbol (sc2-unit-unit-type e) 'unknown)])
-         (and (not (memq esym SC2-ARCHON-MERGE-NONCOMBAT-SYMS))
-              (or (not (sc2-unit-is-structure? e))
-                  (memq esym SC2-ARCHON-MERGE-DEFENSIVE-BLDG-SYMS))))))
+       (= (sc2-unit-alliance e) 4) ; sc2-constant: Alliance 4 Enemy
+       (archon-merge-targetable-enemy-combat?
+        (sc2-id->unit-symbol (sc2-unit-unit-type e) 'unknown)
+        (sc2-unit-is-worker? e)
+        (sc2-unit-is-structure? e)
+        (sc2-unit-display-type e)
+        (sc2-unit-cloak e))))
 
-(define (sc2-templar-energy-allows-archon-merge? u enemy-combat enemy-muta-cnt)
-  (define usym (sc2-id->unit-symbol (sc2-unit-unit-type u) 'unknown))
-  (cond
-    [(not (eq? usym 'high-templar)) #t]
-    [(>= enemy-muta-cnt 3) #t]
-    [(> (sc2-unit-energy u) 50.0) #f]
-    [(and (>= (sc2-unit-energy u) 50.0) (pair? enemy-combat)) #f]
-    [else #t]))
-
-(define (sc2-archon-merge-midpoint-safe? u1 u2 enemy-combat enemy-muta-cnt)
-  (define p1 (sc2-unit-pos u1))
-  (define p2 (sc2-unit-pos u2))
-  (define mx (* 0.5 (+ (sc2-point3d-x p1) (sc2-point3d-x p2))))
-  (define my (* 0.5 (+ (sc2-point3d-y p1) (sc2-point3d-y p2))))
-  (not (ormap (lambda (e)
-                (define ep (sc2-unit-pos e))
-                (define esym (sc2-id->unit-symbol (sc2-unit-unit-type e) 'unknown))
-                (define danger-r
-                  (if (and (>= enemy-muta-cnt 3) (eq? esym 'mutalisk))
-                      4.5
-                      8.5))
-                (<= (pt-dist mx my (sc2-point3d-x ep) (sc2-point3d-y ep)) danger-r))
-              enemy-combat)))
+(define (sc2-enemy-units->combat-descriptors enemy-units)
+  (for/list ([e (in-list enemy-units)]
+             #:when (sc2-unit-targetable-enemy-combat? e))
+    (define ep (sc2-unit-pos e))
+    (vector (sc2-point3d-x ep)
+            (sc2-point3d-y ep)
+            (sc2-id->unit-symbol (sc2-unit-unit-type e) 'unknown))))
 
 (define (sc2-archon-merge-pair-safe? u1 u2 enemy-units)
-  (define enemy-combat (filter sc2-unit-targetable-enemy-combat? enemy-units))
-  (define enemy-muta-cnt
-    (count (lambda (e) (eq? (sc2-id->unit-symbol (sc2-unit-unit-type e) 'unknown) 'mutalisk))
-           enemy-combat))
-  (and (sc2-templar-energy-allows-archon-merge? u1 enemy-combat enemy-muta-cnt)
-       (sc2-templar-energy-allows-archon-merge? u2 enemy-combat enemy-muta-cnt)
-       (sc2-archon-merge-midpoint-safe? u1 u2 enemy-combat enemy-muta-cnt)))
+  (define p1 (sc2-unit-pos u1))
+  (define p2 (sc2-unit-pos u2))
+  (archon-merge-pair-safe?
+   (sc2-id->unit-symbol (sc2-unit-unit-type u1) 'unknown)
+   (sc2-unit-energy u1)
+   (sc2-point3d-x p1)
+   (sc2-point3d-y p1)
+   (sc2-id->unit-symbol (sc2-unit-unit-type u2) 'unknown)
+   (sc2-unit-energy u2)
+   (sc2-point3d-x p2)
+   (sc2-point3d-y p2)
+   (sc2-enemy-units->combat-descriptors enemy-units)))
 
 ;; W6-TAC-2: Zerg combat morph safety guard (`baneling`, `ravager`, `lurker`, `brood-lord`).
 ;; Never morph a fighting unit into an immobile 12-24s cocoon while a live targetable enemy
@@ -10430,14 +10401,11 @@
     [(memq norm '(phoenix void-ray voidray oracle carrier tempest))
      (idle-ready-of-types '(stargate))]
     [(eq? norm 'archon)
-     ;; Safe Archon fusion (W4-TAC-2-wire): include moving/attacking combat Templars, NEVER merge
-     ;; armed HTs (>= 50en with combat enemies visible or > 50en unconditionally, except >= 3 Mutalisks),
-     ;; and NEVER merge any Templar pair while targetable enemy combat units sit within 8.5t of the midpoint!
-     (define enemy-combat (filter sc2-unit-targetable-enemy-combat? enemy-units))
+     ;; Delegate Archon fusion energy & cocoon standoff policy to `mode-and-stealth-safety.rkt`
+     (define enemy-descs (sc2-enemy-units->combat-descriptors enemy-units))
+     (define has-enemy-combat? (pair? enemy-descs))
      (define enemy-muta-cnt
-       (count (lambda (e)
-                (eq? (sc2-id->unit-symbol (sc2-unit-unit-type e) 'unknown) 'mutalisk))
-              enemy-combat))
+       (count (lambda (ed) (eq? (vector-ref ed 2) 'mutalisk)) enemy-descs))
      (define eligible-templars
        (filter (lambda (u)
                  (define usym (sc2-id->unit-symbol (sc2-unit-unit-type u) 'unknown))
@@ -10448,7 +10416,8 @@
                       (not (= (sc2-unit-display-type u) 4))
                       (not (sc2-unit-is-hallucination u))
                       (not (memv first-ab '(1766 1767 1036 140)))
-                      (sc2-templar-energy-allows-archon-merge? u enemy-combat enemy-muta-cnt)))
+                      (templar-energy-allows-archon-merge?
+                       usym (sc2-unit-energy u) has-enemy-combat? enemy-muta-cnt)))
                (units-of-types '(high-templar dark-templar))))
      (define best-pair #f)
      (define best-score +inf.0)
@@ -10458,9 +10427,12 @@
             [j (in-range (add1 i) (length eligible-templars))])
        (define u1 (list-ref eligible-templars i))
        (define u2 (list-ref eligible-templars j))
-       (when (sc2-archon-merge-midpoint-safe? u1 u2 enemy-combat enemy-muta-cnt)
-         (define p1 (sc2-unit-pos u1))
-         (define p2 (sc2-unit-pos u2))
+       (define p1 (sc2-unit-pos u1))
+       (define p2 (sc2-unit-pos u2))
+       (when (archon-merge-midpoint-safe?
+              (sc2-point3d-x p1) (sc2-point3d-y p1)
+              (sc2-point3d-x p2) (sc2-point3d-y p2)
+              enemy-descs enemy-muta-cnt)
          (define d (pt-dist (sc2-point3d-x p1) (sc2-point3d-y p1)
                             (sc2-point3d-x p2) (sc2-point3d-y p2)))
          (when (< d best-any-dist)
@@ -11381,8 +11353,8 @@
 (define SC2-ENEMY-POS-LAST-LOOP (box 0))
 (define SC2-DEPOT-TOGGLE-COOLDOWN (make-hasheqv))
 (define SC2-DEFAULT-MODE-STEALTH-STATE (make-mode-stealth-state))
-(define SC2-WIDOW-MINE-DWELL-MIN-FRAMES 358) ; pro-data: 16.0s (358f) minimum burrowed Widow Mine dwell before wire unburrow (2097)
-(define SC2-WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC 0.25) ; physics: <25% HP reloading Widow Mine emergency wire unburrow exception
+(define SC2-WIDOW-MINE-DWELL-MIN-FRAMES MODE-STEALTH-MINE-DWELL-LOOPS)
+(define SC2-WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC MODE-STEALTH-MINE-EMERGENCY-UNBURROW-HP-FRAC)
 (define SC2-CREEP-TUMOR-COOLDOWN (make-hasheqv))
 (define SC2-WIRE-NONSTACK-CMD-COOLDOWN (make-hash))
 (define SC2-WIRE-LAST-LOOP-BOX (box -1))
@@ -13869,32 +13841,23 @@
             (set-add! emitted-burrow-tx-tags t)
             (hash-set! SC2-WIRE-NONSTACK-CMD-COOLDOWN (list 'wire-burrow-dir t dir) (+ cur-loop 16)))
           valid)))
-  ;; W63-P1-4: Unified wire-level Widow Mine (>= 358f dwell) unburrow guard across ALL 2097 paths.
-  (define (widow-mine-wire-emergency-escape? u)
-    (and (sc2-unit? u)
-         (> (sc2-unit-weapon-cooldown u) 0.0) ; physics: weapon on 29s Sentinel Missile reload cooldown
-         (let* ([hp (exact->inexact (sc2-unit-health u))]
-                [mhp (max 1.0 (exact->inexact (sc2-unit-health-max u)))])
-           (or (< (/ hp mhp) SC2-WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC)
-               (and (= (sc2-unit-cloak u) 2) ; sc2-constant: CloakState 2 CloakedDetected
-                    (< hp (- mhp 0.5))))))) ; physics: actively taking damage while detected
+  ;; Delegate Widow Mine unburrow dwell & emergency escape policy to `mode-and-stealth-safety.rkt`
   (define (widow-mine-wire-unburrow-allowed? cid #:require-loaded? [require-loaded? #f])
-    (define mine-clr-ht (mode-stealth-state-mine-clear-since-loop SC2-DEFAULT-MODE-STEALTH-STATE))
     (define u (hash-ref self-unit-by-tag cid #f))
-    (define cs (hash-ref mine-clr-ht cid #f))
-    (define dwell-ok?
-      (and (or (not cs)
-               (< cur-loop cs)
-               (>= (- cur-loop cs) SC2-WIDOW-MINE-DWELL-MIN-FRAMES))
-           (or (not (sc2-unit? u))
-               (not (= (sc2-unit-unit-type u) 500)) ; sc2-constant: 500 = WidowMineBurrowed
-               (and cs (>= (- cur-loop cs) SC2-WIDOW-MINE-DWELL-MIN-FRAMES)))))
-    (if require-loaded?
-        (and dwell-ok?
-             (or (not (sc2-unit? u))
-                 (<= (sc2-unit-weapon-cooldown u) 0.0))) ; physics: 0.0 weapon cooldown = loaded Sentinel Missile
-        (or dwell-ok?
-            (widow-mine-wire-emergency-escape? u))))
+    (if (sc2-unit? u)
+        (mode-stealth-widow-mine-unburrow-allowed?
+         SC2-DEFAULT-MODE-STEALTH-STATE cid cur-loop
+         #:has-unit? #t
+         #:is-burrowed-mine? (= (sc2-unit-unit-type u) 500) ; sc2-constant: 500 = WidowMineBurrowed
+         #:weapon-cooldown (sc2-unit-weapon-cooldown u)
+         #:hp (sc2-unit-health u)
+         #:hp-max (sc2-unit-health-max u)
+         #:cloak-state (sc2-unit-cloak u)
+         #:require-loaded? require-loaded?)
+        (mode-stealth-widow-mine-unburrow-allowed?
+         SC2-DEFAULT-MODE-STEALTH-STATE cid cur-loop
+         #:has-unit? #f
+         #:require-loaded? require-loaded?)))
 
   ;; L58-P1/P2: Units under Recall windup / post-teleport Nexus arrival stun, Stasis Trap (`129`),
   ;; Stasis (`72`), Graviton Beam (`5`), Neural Parasite (`22`), or DisableAbils (`3`) reject every
@@ -20275,16 +20238,19 @@
          (define utag (sc2-unit-tag u))
          (record-unit-used! utag)
          (emit! (sc2-raw-unit-command 16 (sc2-point2d eb-x eb-y) 0 (list utag) #f)))
-       ;; 4. Orbital Command Scanner Sweep (399) at enemy base when energy >= 125 and 0 enemies visible
-       (when (null? enemy-units)
-         (define orbital-u
-           (for/first ([u (in-list self-units)]
-                       #:when (and (= (sc2-unit-unit-type u) 132)
-                                   (>= (sc2-unit-energy u) 125.0)
-                                   (not (set-member? emitted-scan-oc-tags (sc2-unit-tag u)))))
-             u))
-         (when orbital-u
-           (emit-scanner-sweep-deduped! (sc2-unit-tag orbital-u) eb-x eb-y)))]
+       ;; 4. Delegate blind enemy-base Orbital Scanner Sweep (399) policy to `macro-ability-policy.rkt`
+       (let* ([oc-descs
+               (for/list ([u (in-list self-units)]
+                          #:when (= (sc2-unit-unit-type u) 132)) ; sc2-constant: 132 = OrbitalCommand
+                 (define p (sc2-unit-pos u))
+                 (macro-oc-info (sc2-unit-tag u) (sc2-point3d-x p) (sc2-point3d-y p) (sc2-unit-energy u)))]
+              [blind-scan-dec
+               (select-terran-blind-scout-scan-oc
+                oc-descs (pair? enemy-units) eb-x eb-y #:excluded-oc-tags emitted-scan-oc-tags)])
+         (when (terran-scanner-sweep-decision-oc-tag blind-scan-dec)
+           (emit-scanner-sweep-deduped! (terran-scanner-sweep-decision-oc-tag blind-scan-dec)
+                                        (terran-scanner-sweep-decision-target-x blind-scan-dec)
+                                        (terran-scanner-sweep-decision-target-y blind-scan-dec))))]
 
       [(list (or 'evacuate-workers-from-stasis-ward
                  'trigger-stasis-ward-single-unit

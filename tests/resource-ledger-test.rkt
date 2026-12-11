@@ -568,4 +568,98 @@
   (check-true (ledger-reservation? (ledger-reserve! ldg-expand exp-req))
               "W70-P0-2: High neural expand directive reserves 400M Nexus cleanly at 210M bank"))
 
+;; -----------------------------------------------------------------------------
+;; Wave 72 Lane W72-P0-2.1: Cross-Resource Gas-Locking-Minerals Escrow Bypass &
+;; Supply-Provider Escrow Protection
+;; -----------------------------------------------------------------------------
+(test-case "W72-P0-2 (1): Strictly gas-bottlenecked ahead reservation unblocks 0-gas combat & infra commits and >=2 multi-slot pools"
+  ;; Protoss: 240M / 20G, 36 mineral Probes (~25 M/s), 6 gas Probes (~3.8 G/s).
+  ;; Reserve Stalker (125M / 50G on warp-gate, wg ~ 7.9s > max(3.5, 0 + 2.5)) AND Colossus (300M / 200G on robotics-facility, wg ~ 47s).
+  ;; With 4 open WarpGates (>= 2 multi-slot pool), 0-gas Zealot (100M/0G) and Gateway (150M/0G) commit WITHOUT delay,
+  ;; while 0-gas + >0-gas Sentry (50M/100G) is still blocked!
+  (define ldg-p
+    (make-resource-ledger
+     (mk-ledger-input #:frame 9000 #:minerals 260 #:gas 20
+                      #:supply-used 96 #:supply-cap 140
+                      #:mineral-harvesters 36 #:gas-harvesters 9
+                      #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'warp-gate 4 'assimilator 3
+                                            'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1)
+                      #:open-slots (hasheq 'worker 36 'warp-gate 4 'gateway 4 'robotics-facility 1))))
+  (check-true (ledger-reservation?
+               (ledger-reserve! ldg-p (ledger-request 'stalker 'counter-comp 'T1-core 'train 125 50 2 'warp-gate 20.0 1 #f 'test-stk))))
+  (check-true (ledger-reservation?
+               (ledger-reserve! ldg-p (ledger-request 'colossus 'counter-comp 'T1-core 'train 300 200 6 'robotics-facility 54.0 1 #f 'test-col))))
+  ;; Gas-spending candidate (`gb > 0`) when gas becomes available or checked is NOT eligible for 0-gas bypass
+  (define ldg-p-gas-cand
+    (make-resource-ledger
+     (mk-ledger-input #:frame 9000 #:minerals 260 #:gas 60
+                      #:supply-used 96 #:supply-cap 140
+                      #:mineral-harvesters 36 #:gas-harvesters 6
+                      #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'warp-gate 4 'assimilator 2
+                                            'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1)
+                      #:open-slots (hasheq 'worker 36 'warp-gate 4 'gateway 4 'robotics-facility 1))))
+  (void (ledger-reserve! ldg-p-gas-cand (ledger-request 'colossus 'counter-comp 'T1-core 'train 300 200 6 'robotics-facility 54.0 1 #f 'test-col)))
+  (check-false (ledger-can-commit-without-delay?
+                ldg-p-gas-cand
+                (ledger-request 'sentry 'counter-comp 'T2-macro 'train 50 50 2 'warp-gate 23.0 1 #f 'test-sen))
+               "W72-P0-2: Gas-spending candidate (gb > 0) must NOT bypass gas-bottlenecked Colossus escrow")
+  ;; 0-gas Zealot (100M) commits cleanly on multi-slot WarpGate pool (4 open >= 2) while Stalker + Colossus wait on gas!
+  (define com-zealot
+    (ledger-try-commit! ldg-p (ledger-request 'zealot 'counter-comp 'T2-macro 'train 100 0 2 'warp-gate 20.0 1 #f 'test-zlt)))
+  (check-true (ledger-request? com-zealot)
+              "W72-P0-2: 0-gas Zealot must bypass gas-bottlenecked Stalker+Colossus mineral & >=2 WarpGate locks")
+  ;; Remaining 160M also funds a 150M 0-gas Gateway because 36 mineral harvesters replenish 425M well before 47s Vespene wait!
+  (define com-gw
+    (ledger-try-commit! ldg-p (ledger-request 'gateway 'infra 'T2-macro 'build 150 0 0 'worker 0.0 1 #f 'test-gw)))
+  (check-true (ledger-request? com-gw)
+              "W72-P0-2: 0-gas Gateway macro sink must commit instead of stalling minerals behind 47s gas wait"))
+
+(test-case "W72-P0-2 (2): Singleton TechLab slot stays reserved when free=1, while non-gas-bottlenecked Nexus & supply escrows stay protected"
+  ;; (a) Singleton TechLab (`barracks-techlab = 1` open): gas-bottlenecked Marauder (wg ~ 9.5s) still reserves the 1 TechLab against a 21s Marine on TechLab
+  (define ldg-tl1
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Terran #:enemy-race 'Protoss #:frame 7000 #:minerals 200 #:gas 5
+                      #:supply-used 70 #:supply-cap 100
+                      #:mineral-harvesters 28 #:gas-harvesters 3
+                      #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 6 'refinery 1 'barracks 2 'barracks-techlab 1 'barracks-reactor 1)
+                      #:open-slots (hasheq 'worker 28 'barracks-techlab 1 'barracks-reactor 2))))
+  (check-true (ledger-reservation?
+               (ledger-reserve! ldg-tl1 (ledger-request 'marauder 'counter-comp 'T1-core 'train 100 25 2 'barracks-techlab 21.0 1 #f 'test-mar))))
+  (check-false (ledger-can-commit-without-delay?
+                ldg-tl1
+                (ledger-request 'marine 'counter-comp 'T2-macro 'train 50 0 1 'barracks-techlab 18.0 1 #f 'test-m-tl))
+               "W72-P0-2: Singleton 1-open TechLab slot remains reserved for gas-waiting Marauder when db (18s) > tau_j")
+  (check-true (ledger-request?
+               (ledger-try-commit! ldg-tl1 (ledger-request 'marine 'counter-comp 'T2-macro 'train 100 0 2 'barracks-reactor 18.0 2 #f 'test-m-rx)))
+              "W72-P0-2: Disjoint >=2 Reactor Marines commit freely while Marauder waits on gas")
+
+  ;; (b) Non-gas-bottlenecked 400M/0G Nexus reservation is NEVER bypassed by 0-gas Gateway
+  (define ldg-nx
+    (make-resource-ledger
+     (mk-ledger-input #:frame 6000 #:minerals 300 #:gas 100
+                      #:supply-used 60 #:supply-cap 86
+                      #:mineral-harvesters 28 #:gas-harvesters 6
+                      #:open-slots (hasheq 'worker 28))))
+  (check-true (ledger-reservation?
+               (ledger-reserve! ldg-nx (ledger-request 'nexus 'worker-expand 'T1-core 'expand 400 0 0 'worker 0.0 1 #f 'expand-pro-curve))))
+  (check-false (ledger-can-commit-without-delay?
+                ldg-nx
+                (ledger-request 'gateway 'infra 'T2-macro 'build 150 0 0 'worker 0.0 1 #f 'test-gw-block))
+               "W72-P0-2: Mineral-bottlenecked 400M/0G Nexus escrow must NOT be bypassed by 150M Gateway")
+
+  ;; (c) Supply-provider reservation (`controller = 'supply`) is protected from T0-survival supply-consuming unit raid when free supply <= 4
+  (define ldg-sup
+    (make-resource-ledger
+     (mk-ledger-input #:race 'Zerg #:enemy-race 'Zerg #:frame 3100 #:minerals 75 #:gas 40
+                      #:supply-used 28 #:supply-cap 30
+                      #:mineral-harvesters 16 #:gas-harvesters 3
+                      #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+                      #:open-slots (hasheq 'worker 16 'larva 3))))
+  (check-true (ledger-reservation?
+               (ledger-reserve! ldg-sup (ledger-request 'overlord 'supply 'T1-core 'train 100 0 0 'larva 18.0 1 #f 'proactive-supply))))
+  (check-false (ledger-can-commit-without-delay?
+                ldg-sup
+                (ledger-request 'zergling 'counter-comp 'T0-survival 'train 50 0 1 'larva 17.0 1 #f 'emergency-ling))
+               "W72-P0-2: T0-survival supply-consuming unit leaving <= 4 free supply must preserve Overlord mineral escrow"))
+
 (printf "W70-P0-2 resource-ledger-test: ALL PASSED\n")

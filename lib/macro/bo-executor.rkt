@@ -1882,7 +1882,20 @@
                                                     (real? (hash-ref w 'y #f))
                                                     (<= (+ (sqr (- (exact->inexact (hash-ref w 'x 0.0)) bx))
                                                            (sqr (- (exact->inexact (hash-ref w 'y 0.0)) by)))
-                                                        1024.0))))]) ; physics: <= 32.0t^2 live worker on-site at proxy foundation
+                                                        1024.0))))] ; physics: <= 32.0t^2 live worker on-site at proxy foundation
+                                          [has-assigned-fwd-worker-and-prereq?
+                                           (and (> (+ (count-equivalent-structures (bo-eval-world-total-buildings world) 'cybernetics-core)
+                                                      (count-equivalent-structures (bo-eval-world-total-buildings world) 'barracks)
+                                                      (count-equivalent-structures (bo-eval-world-total-buildings world) 'factory))
+                                                   0) ; physics: active tech prerequisite finishing or ready
+                                                (for/or ([w (in-list (frame-perception-ally-workers fp))])
+                                                  (and (hash? w)
+                                                       (real? (hash-ref w 'x #f))
+                                                       (real? (hash-ref w 'y #f))
+                                                       (let ([wx (exact->inexact (hash-ref w 'x mx))]
+                                                             [wy (exact->inexact (hash-ref w 'y my))])
+                                                         (and (> (+ (sqr (- wx mx)) (sqr (- wy my))) 784.0) ; physics: > 28.0t^2 outside Main
+                                                              (> (+ (sqr (- wx nx)) (sqr (- wy ny))) 484.0))))))]) ; physics: > 22.0t^2 outside Natural
                                      (for/or ([i (in-range ac)])
                                        (define ae (vector-ref av i))
                                        (define asym (fp-entry-sym ae))
@@ -1903,10 +1916,14 @@
                                               (and at-proxy?
                                                    (or warping?
                                                        (memq asym '(barracks gateway))
-                                                       (has-fwd-worker-near? bx by))))))))))]
+                                                       (has-fwd-worker-near? bx by)
+                                                       has-assigned-fwd-worker-and-prereq?)))))))))]
+                    [scaled-proxy-grace-fr
+                     (max BO-VC-PRE-SPAWN-PROXY-GRACE-FR
+                          (inexact->exact (round (* SC2-FASTER-FPS (- hit-min-sec 30.0)))))] ; pro-data: scale proxy foundation grace to max(3584f, hit-min-sec - 30.0s)
                     [eff-pre-spawn-stall-fr
                      (if proxy-foundation-active-safe?
-                         BO-VC-PRE-SPAWN-PROXY-GRACE-FR
+                         scaled-proxy-grace-fr
                          BO-VC-PRE-SPAWN-STALL-FR)]
                     [vc-pre-spawn-proxy-stall-bailout?
                      (and early-proxy-cheese?
@@ -1971,12 +1988,28 @@
   (define init-crossed-combat-low?
     (or (not (frame-perception? fp))
         (< (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL)))
-  ;; W63-P0-1 (#5190010): Before 2:00 (2688f), a healthy active early proxy cheese with 0 home
+  ;; W63-P0-1 + W71-P0-1: Throughout the active proxy foundation / pre-hit window
+  ;; (`max(3584f, hit-min-sec - 30.0s)` while tech proxy is starting, or `hit-min-sec + 20.0s`
+  ;; once the proxy tech facility is started), a healthy active early proxy cheese with 0 home
   ;; threat/breach and 0 crossed enemy combat units must NOT self-abort on passive empty-main
-  ;; (`frame >= 1747`) or 1-base double-gas scout readings before its own proxy finishes.
+  ;; or 1-base double-gas fog priors before its signature units spawn!
+  (define init-hit-min-sec
+    (if (and (bo-cheese-meta? init-cm) (hash? (bo-cheese-meta-hit-trigger init-cm)))
+        (exact->inexact (hash-ref (bo-cheese-meta-hit-trigger init-cm) 'min-sec 150.0)) ; pro-data: 150.0s default hit timing
+        150.0))
+  (define init-proxy-sig-started?
+    (and init-early-proxy-cheese?
+         (for/or ([bs (in-list (bo-cheese-meta-proxy-buildings init-cm))]
+                  #:when (not (memq bs '(pylon shield-battery supply-depot))))
+           (> (count-equivalent-structures (bo-eval-world-total-buildings world) bs) 0))))
+  (define init-proxy-passive-suppress-fr
+    (if init-proxy-sig-started?
+        (inexact->exact (round (* SC2-FASTER-FPS (+ init-hit-min-sec 20.0)))) ; pro-data: +20.0s post-hit window once proxy tech facility is placed
+        (max BO-VC-PRE-SPAWN-PROXY-GRACE-FR
+             (inexact->exact (round (* SC2-FASTER-FPS (- init-hit-min-sec 30.0))))))) ; pro-data: max(3584f, hit-min-sec - 30.0s) pre-placement tech prereq window
   (define active-proxy-suppress-early-passive-proxy?
     (and init-early-proxy-cheese?
-         (< frame 2688) ; pro-data: < 2:00 (2688f) opening proxy establishment window
+         (< frame init-proxy-passive-suppress-fr)
          (not rht-grad?)
          (= init-home-invade-cnt 0) ; physics: 0 invading enemy combat units at home
          (not (bo-scout-signals-enemy-worker-rush? scouts))

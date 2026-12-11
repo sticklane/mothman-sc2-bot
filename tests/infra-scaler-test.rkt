@@ -1106,6 +1106,286 @@
   (check-true (ledger-has-commit? l-zf-sg 'queen)
               "w70-is6: OWM remembered Stargate/FleetBeacon scales defensive AA Queens even when 0 enemy buildings are in live vision"))
 
+;; -----------------------------------------------------------------------------
+;; 10. Wave 71 Lane W71-P0-C: 3-4b 7..8 Rax / 8..10 Gate Scaling & Backbone
+;;     Reservation, Redundant Cluster Power Pylons, 0-HT TvP Addon Ratio, &
+;;     Pending Probe-Order CyberCore Deduplication
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 10a. Bio-Tank Terran (`rax-share = 0.29`, `< 0.35` old cliff) on 3b / 54 SCVs scales past 5 Rax to 7..8 Rax,
+  ;;      and places `sav=barracks` when `< 150M` (`85M`) with `allow-backbone-reserve? = #t`!
+  (define bio-tank-mix-w71 (hasheq 'marine 0.19 'marauder 0.10 'siege-tank 0.31 'medivac 0.16 'viking-fighter 0.12 'liberator 0.12))
+  (define (mk-bt-rax-inp min-amt rax-cnt)
+    (mk-input #:frame 11424 #:race 'Terran #:enemy-race 'Terran
+              #:minerals min-amt #:gas 140 #:supply-used 124 #:supply-cap 162
+              #:mineral-harvesters 40 #:gas-harvesters 14
+              #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'refinery 5
+                                    'barracks rax-cnt 'barracks-reactor 3 'barracks-techlab 2
+                                    'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 1 'starport-techlab 1
+                                    'engineering-bay 2 'armory 1)
+              #:units (hasheq 'scv 54 'marine 22 'marauder 6 'siege-tank 5 'medivac 4)
+              #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1)
+              #:open-slots (hasheq 'worker 54)
+              #:owm (mk-owm #:frame 11424 #:enemy-race 'Terran #:confirmed-bases 3
+                            #:known-units (hasheq 'marine 20 'siege-tank 4 'medivac 2))))
+  (define l-bt-rax6 (make-resource-ledger (mk-bt-rax-inp 320 5)))
+  (run-infra-scaler! l-bt-rax6 (mk-bt-rax-inp 320 5) #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 68 #:target-bases 3 #:ally-sup 68.0)
+                     bio-tank-mix-w71)
+  (define l-bt-rax-resv (make-resource-ledger (mk-bt-rax-inp 85 6)))
+  (run-infra-scaler! l-bt-rax-resv (mk-bt-rax-inp 85 6) #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 68 #:target-bases 3 #:ally-sup 68.0)
+                     bio-tank-mix-w71
+                     #:allow-backbone-reserve? #t)
+  (check-true (and (ledger-has-commit? l-bt-rax6 'barracks)
+                   (ledger-has-resv? l-bt-rax-resv 'barracks))
+              "w71-is1: 3b/54w Bio-Tank Terran (0.29 rax-share) commits Rax #6+ past old 5-Rax cap and reserves sav=barracks at 85M")
+
+  ;; 10b. 3b / 54-Probe Protoss with 6 WarpGates + 1 open Robo commits Gateway #7 at 440M (< 600M old block)
+  ;;      and places `sav=gateway` at 90M/40G when `allow-backbone-reserve? = #t`!
+  (define (mk-p-gw7-inp min-amt gas-amt)
+    (mk-input #:frame 11200 #:race 'Protoss #:enemy-race 'Terran
+              #:minerals min-amt #:gas gas-amt #:supply-used 118 #:supply-cap 158
+              #:mineral-harvesters 40 #:gas-harvesters 14
+              #:ready-bldgs (hasheq 'nexus 3 'pylon 14 'assimilator 5 'warp-gate 6
+                                    'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1
+                                    'twilight-council 1 'forge 2)
+              #:units (hasheq 'probe 54 'zealot 10 'stalker 8 'immortal 2 'colossus 1)
+              #:researched-upgrades '(warp-gate-research charge extended-thermal-lance)
+              #:open-slots (hasheq 'worker 54 'robotics-facility 1)
+              #:owm (mk-owm #:frame 11200 #:enemy-race 'Terran #:confirmed-bases 3)))
+  (define l-pgw7-com (make-resource-ledger (mk-p-gw7-inp 440 120)))
+  (run-infra-scaler! l-pgw7-com (mk-p-gw7-inp 440 120) #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 68 #:target-bases 3 #:ally-sup 64.0)
+                     (hasheq 'zealot 0.28 'stalker 0.24 'immortal 0.24 'colossus 0.24))
+  (define l-pgw7-res (make-resource-ledger (mk-p-gw7-inp 90 40)))
+  (run-infra-scaler! l-pgw7-res (mk-p-gw7-inp 90 40) #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 68 #:target-bases 3 #:ally-sup 64.0)
+                     (hasheq 'zealot 0.28 'stalker 0.24 'immortal 0.24 'colossus 0.24)
+                     #:allow-backbone-reserve? #t)
+  (check-true (and (ledger-has-commit? l-pgw7-com 'gateway)
+                   (ledger-has-resv? l-pgw7-res 'gateway))
+              "w71-is2: 3b/54-Probe Protoss commits Gateway #7 at 440M (<600M) alongside open Robo and reserves sav=gateway at 90M")
+
+  ;; 10c. Redundant Cluster Power Pylons (#5191537, #5191547, #5191548):
+  ;;      Single-pylon >= 4-facility cluster at >= 38 Probes commits a 2nd Pylon (even at 200/200 cap where supply needs 0 Pylons),
+  ;;      and emits 0 redundant Pylons once 2 Pylons cover the cluster or 1 WIP Pylon is building within 10.0t!
+  (define (mk-b-w71 id sym x y [bp 1.0])
+    (hasheq 'id id 'tag id 'type sym 'unit-type sym 'x x 'y y 'z 12.0
+            'hp 400.0 'health 400.0 'max-hp 400.0 'health-max 400.0
+            'build-progress bp 'powered? #t 'is-powered #t))
+  (define cluster-bldgs-base
+    (list (mk-b-w71 10 'nexus 32.0 32.0)
+          (mk-b-w71 11 'nexus 56.0 32.0)
+          (mk-b-w71 12 'nexus 80.0 32.0)
+          (mk-b-w71 20 'warp-gate 40.0 40.0)
+          (mk-b-w71 21 'warp-gate 43.0 40.0)
+          (mk-b-w71 22 'warp-gate 40.0 43.0)
+          (mk-b-w71 23 'robotics-facility 43.0 43.0)
+          (mk-b-w71 24 'cybernetics-core 41.0 39.0)
+          (mk-b-w71 30 'pylon 41.5 41.5))) ; ONLY 1 Pylon powering all 5 cluster structures!
+  (define fp-1pylon
+    (build-frame-perception 11000 (list (mk-b-w71 1 'probe 32.0 32.0)) cluster-bldgs-base
+                            '() '() #:race 'Protoss #:minerals 320 #:vespene 140 #:supply-used 140 #:supply-cap 200))
+  (define fp-2pylons
+    (build-frame-perception 11000 (list (mk-b-w71 1 'probe 32.0 32.0))
+                            (append cluster-bldgs-base (list (mk-b-w71 31 'pylon 44.0 41.5 1.0)))
+                            '() '() #:race 'Protoss #:minerals 320 #:vespene 140 #:supply-used 140 #:supply-cap 200))
+  (define fp-wip-pylon
+    (build-frame-perception 11000 (list (mk-b-w71 1 'probe 32.0 32.0))
+                            (append cluster-bldgs-base (list (mk-b-w71 32 'pylon 46.0 41.5 0.40)))
+                            '() '() #:race 'Protoss #:minerals 320 #:vespene 140 #:supply-used 140 #:supply-cap 200))
+  (define (run-pylon-cluster-step fp-arg)
+    (define inp-py
+      (mk-input #:frame 11000 #:race 'Protoss #:enemy-race 'Terran
+                #:minerals 320 #:gas 140 #:supply-used 140 #:supply-cap 200
+                #:mineral-harvesters 32 #:gas-harvesters 10
+                #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'warp-gate 8 'cybernetics-core 1
+                                      'robotics-facility 2 'robotics-bay 1 'twilight-council 1 'forge 2 'assimilator 5)
+                #:units (hasheq 'probe 42 'zealot 12 'stalker 10 'immortal 4 'colossus 2)
+                #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance)
+                #:open-slots (hasheq 'worker 42)
+                #:perception fp-arg
+                #:owm (mk-owm #:frame 11000 #:enemy-race 'Terran #:confirmed-bases 3)))
+    (define l-py (make-resource-ledger inp-py))
+    (run-infra-scaler! l-py inp-py #f (mk-we-plan #:posture 'macro-expand #:worker-target 66 #:target-bases 3 #:ally-sup 98.0)
+                       (hasheq 'zealot 0.30 'stalker 0.25 'immortal 0.25 'colossus 0.20))
+    l-py)
+  (define l-py-1 (run-pylon-cluster-step fp-1pylon))
+  (define l-py-2 (run-pylon-cluster-step fp-2pylons))
+  (define l-py-wip (run-pylon-cluster-step fp-wip-pylon))
+  (check-true (and (ledger-has-commit? l-py-1 'pylon)
+                   (not (ledger-has-commit? l-py-2 'pylon))
+                   (not (ledger-has-commit? l-py-wip 'pylon)))
+              "w71-is3: Redundant cluster power Pylon commits on single-pylon >=4-fac cluster and skips when 2 Pylons or WIP Pylon cover it")
+
+  ;; 10d. 0-HT TvP `plan-terran-addons!` enforces Reactor >= TechLab (#5190962, #5191220):
+  ;;      On 2 ready Barracks (1 TechLab + 1 bare) vs scouted 0-HT Protoss, attaches `barracks-reactor` (never 2nd TechLab at 0 Reactors!),
+  ;;      and on 5 ready Barracks (2 TechLab + 2 Reactor + 1 bare) attaches 3rd `barracks-reactor` (3 RX : 2 TL)!
+  (define owm-0ht-protoss
+    (mk-owm #:frame 9408 #:enemy-race 'Protoss #:confirmed-bases 3
+            #:believed-army-sup 36 #:believed-army-val 2400
+            #:known-units (hasheq 'zealot 8 'stalker 8 'immortal 1)
+            #:known-bldgs (hasheq 'nexus 3 'gateway 5 'twilight-council 1 'robotics-facility 1)))
+  (define inp-addon-2rax
+    (mk-input #:frame 9408 #:race 'Terran #:enemy-race 'Protoss
+              #:minerals 200 #:gas 150 #:supply-used 64 #:supply-cap 94
+              #:mineral-harvesters 30 #:gas-harvesters 8
+              #:ready-bldgs (hasheq 'orbital-command 2 'barracks 2 'barracks-techlab 1 'ghost-academy 1)
+              #:units (hasheq 'scv 38 'marine 8 'marauder 4)
+              #:open-slots (hasheq 'barracks-bare 1 'barracks-techlab 1 'worker 38)
+              #:owm owm-0ht-protoss))
+  (define l-ad-2rax (make-resource-ledger inp-addon-2rax))
+  (plan-terran-addons! l-ad-2rax inp-addon-2rax (hasheq 'marine 0.30 'marauder 0.45 'medivac 0.15 'ghost 0.10) #t)
+  (define inp-addon-5rax
+    (mk-input #:frame 10800 #:race 'Terran #:enemy-race 'Protoss
+              #:minerals 200 #:gas 150 #:supply-used 98 #:supply-cap 134
+              #:mineral-harvesters 38 #:gas-harvesters 12
+              #:ready-bldgs (hasheq 'orbital-command 3 'barracks 5 'barracks-techlab 2 'barracks-reactor 2 'ghost-academy 1)
+              #:units (hasheq 'scv 50 'marine 18 'marauder 8)
+              #:open-slots (hasheq 'barracks-bare 1 'barracks-techlab 2 'barracks-reactor 4 'worker 50)
+              #:owm owm-0ht-protoss))
+  (define l-ad-5rax (make-resource-ledger inp-addon-5rax))
+  (plan-terran-addons! l-ad-5rax inp-addon-5rax (hasheq 'marine 0.30 'marauder 0.45 'medivac 0.15 'ghost 0.10) #t)
+  (check-true (and (ledger-has-commit? l-ad-2rax 'barracks-reactor)
+                   (not (ledger-has-commit? l-ad-2rax 'barracks-techlab))
+                   (ledger-has-commit? l-ad-5rax 'barracks-reactor)
+                   (not (ledger-has-commit? l-ad-5rax 'barracks-techlab)))
+              "w71-is4: 0-HT TvP plan-terran-addons! interleaves Reactor >= TechLab (1:1 on 2 Rax, 3 RX : 2 TL on 5 Rax)")
+
+  ;; 10e. Pending Probe worker-order 894 (`PROTOSSBUILD_CYBERNETICSCORE`) deduplicates CyberCore in `perception-aware-total-bldgs`!
+  (define probe-building-cyber
+    (hasheq 'id 501 'tag 501 'type 'probe 'unit-type 'probe 'x 38.0 'y 36.0 'z 12.0
+            'hp 20.0 'health 20.0 'max-hp 20.0 'health-max 20.0 'build-progress 1.0
+            'orders (list (hasheq 'ability-id 894))))
+  (define fp-probe-cyber
+    (build-frame-perception 2100 (list probe-building-cyber)
+                            (list (mk-b-w71 10 'nexus 32.0 32.0) (mk-b-w71 11 'gateway 38.0 34.0))
+                            '() '() #:race 'Protoss #:minerals 220 #:vespene 50 #:supply-used 20 #:supply-cap 23))
+  (define inp-probe-cyber
+    (mk-input #:frame 2100 #:race 'Protoss #:enemy-race 'Zerg
+              #:minerals 220 #:gas 50 #:supply-used 20 #:supply-cap 23
+              #:mineral-harvesters 16 #:gas-harvesters 3
+              #:ready-bldgs (hasheq 'nexus 1 'pylon 1 'gateway 1 'assimilator 1)
+              #:units (hasheq 'probe 19)
+              #:perception fp-probe-cyber))
+  (check-equal? (hash-ref (perception-aware-total-bldgs inp-probe-cyber) 'cybernetics-core 0) 1
+                "w71-is5: perception-aware-total-bldgs counts in-flight Probe AbilityId 894 order as 1 pending cybernetics-core"))
+
+;; -----------------------------------------------------------------------------
+;; 11. Wave 72 Lane W72-P0-2.2: >= 900M & < 184-Supply Macro Production Sinks
+;;     (< 2.5 Barracks/Gateways per Active Base up to 8..10 Rax / 10..12 Gates &
+;;      Zerg Macro Hatchery Float Sink)
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 11a. 4-base Protoss at 1060M / 60G (< 184 supply, 6 WarpGates < 2.5/base, even with 2 Stargates + 1 Robo)
+  ;;      commits additional Gateway macro sinks toward 10..12 Gateways!
+  (define inp-p4-sink
+    (mk-input #:frame 14500 #:race 'Protoss #:enemy-race 'Zerg
+              #:minerals 1060 #:gas 60 #:supply-used 146 #:supply-cap 186
+              #:mineral-harvesters 56 #:gas-harvesters 18
+              #:ready-bldgs (hasheq 'nexus 4 'pylon 18 'assimilator 6 'warp-gate 6
+                                    'cybernetics-core 1 'stargate 2 'robotics-facility 1
+                                    'twilight-council 1 'templar-archive 1 'forge 2)
+              #:units (hasheq 'probe 74 'zealot 12 'archon 3 'immortal 2 'oracle 2 'void-ray 2)
+              #:researched-upgrades '(warp-gate-research charge psi-storm)
+              #:open-slots (hasheq 'worker 56 'warp-gate 0 'stargate 0 'robotics-facility 0)
+              #:owm (mk-owm #:frame 14500 #:enemy-race 'Zerg #:confirmed-bases 4)))
+  (define l-p4-sink (make-resource-ledger inp-p4-sink))
+  (run-infra-scaler! l-p4-sink inp-p4-sink #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 76 #:target-bases 4 #:ally-sup 72.0)
+                     (hasheq 'zealot 0.20 'high-templar 0.25 'archon 0.20 'immortal 0.20 'void-ray 0.15))
+  (define p4-gw-added
+    (for/sum ([r (in-list (ledger-committed-requests l-p4-sink))] #:when (eq? (ledger-request-id r) 'gateway))
+      (ledger-request-count r)))
+  (check-true (>= p4-gw-added 2)
+              (format "w72-is1: 4b Protoss at 1060M/60G & 146 sup (<2.5 Gates/base) commits >=2 Gateway sinks (got ~a)" p4-gw-added))
+
+  ;; 11b. 5-base Protoss at 1280M / 80G (< 184 supply, 9 WarpGates < 2.5/base) scales up toward 12 Gateways!
+  (define inp-p5-sink
+    (mk-input #:frame 17000 #:race 'Protoss #:enemy-race 'Zerg
+              #:minerals 1280 #:gas 80 #:supply-used 158 #:supply-cap 200
+              #:mineral-harvesters 62 #:gas-harvesters 20
+              #:ready-bldgs (hasheq 'nexus 5 'pylon 22 'assimilator 8 'warp-gate 9
+                                    'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1
+                                    'twilight-council 1 'templar-archive 1 'forge 2)
+              #:units (hasheq 'probe 82 'zealot 16 'stalker 8 'immortal 4 'colossus 2 'archon 2)
+              #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance)
+              #:open-slots (hasheq 'worker 62 'warp-gate 0 'robotics-facility 0)
+              #:owm (mk-owm #:frame 17000 #:enemy-race 'Zerg #:confirmed-bases 5)))
+  (define l-p5-sink (make-resource-ledger inp-p5-sink))
+  (run-infra-scaler! l-p5-sink inp-p5-sink #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 84 #:target-bases 5 #:ally-sup 76.0)
+                     (hasheq 'zealot 0.30 'stalker 0.20 'immortal 0.20 'colossus 0.15 'archon 0.15))
+  (define p5-gw-added
+    (for/sum ([r (in-list (ledger-committed-requests l-p5-sink))] #:when (eq? (ledger-request-id r) 'gateway))
+      (ledger-request-count r)))
+  (check-true (and (>= p5-gw-added 2) (<= (+ 9 p5-gw-added) 12))
+              (format "w72-is2: 5b Protoss at 1280M/80G & 158 sup scales 9 -> 11..12 Gateways (added=~a)" p5-gw-added))
+
+  ;; 11c. 4-base TvT Tank-Marine-Viking Terran at 1050M / 70G (< 184 supply, 5 Barracks < 2.5/base)
+  ;;      authorizes additional Barracks macro sinks toward 8..10 Barracks!
+  (define inp-t4-sink
+    (mk-input #:frame 15000 #:race 'Terran #:enemy-race 'Terran
+              #:minerals 1050 #:gas 70 #:supply-used 148 #:supply-cap 190
+              #:mineral-harvesters 50 #:gas-harvesters 18
+              #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 7
+                                    'barracks 5 'barracks-reactor 3 'barracks-techlab 2
+                                    'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                    'engineering-bay 2 'armory 2)
+              #:units (hasheq 'scv 68 'marine 26 'siege-tank 7 'viking-fighter 6 'medivac 4)
+              #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-2)
+              #:open-slots (hasheq 'worker 50 'barracks 0 'barracks-reactor 0 'barracks-techlab 0
+                                   'factory-techlab 0 'starport-reactor 0)
+              #:owm (mk-owm #:frame 15000 #:enemy-race 'Terran #:confirmed-bases 4)))
+  (define l-t4-sink (make-resource-ledger inp-t4-sink))
+  (run-infra-scaler! l-t4-sink inp-t4-sink #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 72 #:target-bases 4 #:ally-sup 80.0)
+                     (hasheq 'marine 0.24 'siege-tank 0.36 'viking-fighter 0.22 'medivac 0.18))
+  (define t4-rax-added
+    (for/sum ([r (in-list (ledger-committed-requests l-t4-sink))] #:when (eq? (ledger-request-id r) 'barracks))
+      (ledger-request-count r)))
+  (check-true (>= t4-rax-added 2)
+              (format "w72-is3: 4b TvT Tank-Marine-Viking at 1050M/70G & 148 sup commits >=2 Barracks sinks (got ~a)" t4-rax-added))
+
+  ;; 11d. 4-base Zerg at 1080M / 55G (< 184 supply, 6 open Larvae <= 8) commits a Macro Hatchery production sink!
+  (define inp-z4-sink
+    (mk-input #:frame 14800 #:race 'Zerg #:enemy-race 'Terran
+              #:minerals 1080 #:gas 55 #:supply-used 144 #:supply-cap 188 #:larva-count 6
+              #:mineral-harvesters 56 #:gas-harvesters 18
+              #:ready-bldgs (hasheq 'hatchery 3 'hive 1 'extractor 7 'spawning-pool 1
+                                    'baneling-nest 1 'hydralisk-den 1 'lurker-den 1 'evolution-chamber 2)
+              #:units (hasheq 'drone 74 'queen 6 'zergling 28 'baneling 10 'hydralisk 10 'lurker 4 'overlord 20)
+              #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines)
+              #:open-slots (hasheq 'worker 56 'larva 6 'townhall-any 0)
+              #:owm (mk-owm #:frame 14800 #:enemy-race 'Terran #:confirmed-bases 4)))
+  (define l-z4-sink (make-resource-ledger inp-z4-sink))
+  (run-infra-scaler! l-z4-sink inp-z4-sink #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 78 #:target-bases 4 #:ally-sup 70.0)
+                     (hasheq 'zergling 0.25 'baneling 0.25 'hydralisk 0.25 'lurker 0.25))
+  (check-true (ledger-has-commit? l-z4-sink 'hatchery)
+              "w72-is4: 4b Zerg at 1080M/55G & 144 sup (6 open Larvae <= 8) commits Macro Hatchery production sink")
+
+  ;; 11e. Negative control: >= 184 supply (supply 188) with 8 Barracks on 4 bases does NOT add extra >=900M macro sink Barracks
+  (define inp-t4-sup188
+    (mk-input #:frame 16000 #:race 'Terran #:enemy-race 'Zerg
+              #:minerals 1300 #:gas 90 #:supply-used 188 #:supply-cap 200
+              #:mineral-harvesters 50 #:gas-harvesters 18
+              #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 20 'refinery 7
+                                    'barracks 8 'barracks-reactor 5 'barracks-techlab 3
+                                    'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2
+                                    'engineering-bay 2 'armory 2)
+              #:units (hasheq 'scv 68 'marine 48 'marauder 12 'siege-tank 8 'medivac 6)
+              #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-2)
+              #:open-slots (hasheq 'worker 50 'barracks 0 'barracks-reactor 0 'barracks-techlab 0)
+              #:owm (mk-owm #:frame 16000 #:enemy-race 'Zerg #:confirmed-bases 4)))
+  (define l-t4-sup188 (make-resource-ledger inp-t4-sup188))
+  (run-infra-scaler! l-t4-sup188 inp-t4-sup188 #f
+                     (mk-we-plan #:posture 'macro-expand #:worker-target 68 #:target-bases 4 #:ally-sup 120.0)
+                     (hasheq 'marine 0.45 'marauder 0.20 'siege-tank 0.20 'medivac 0.15))
+  (check-false (ledger-has-commit? l-t4-sup188 'barracks)
+               "w72-is5: Negative control - 4b Terran at supply 188 (>=184) with 8 Barracks adds 0 extra macro sink Barracks"))
+
 (printf "infra-scaler-test: ~a/~a passed (~a failed)\n"
         *is-test-passed*
         (+ *is-test-passed* *is-test-failed*)

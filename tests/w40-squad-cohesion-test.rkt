@@ -4459,7 +4459,278 @@
                 "4s negative-slope breakoff pulls main-army into unified 'retreat at 70% retention")
   (check-not-false rv-ns70-2)
   (check-equal? (squad-view-state rv-ns70-2) 'regroup
-                "reinforce-staging holds in 'regroup at rear muster instead of streaming into retreating fight")))
+                "reinforce-staging holds in 'regroup at rear muster instead of streaming into retreating fight"))
+
+;; -----------------------------------------------------------------------------
+;; Anti-Tempest 16.5t Muster-Then-Dive Cohesion & Combat-Sim Poke-Bleed Penalty
+;; -----------------------------------------------------------------------------
+(test-case "Cohesion: Anti-Tempest 16.5t standoff muster blocks <80% trickle/poke-bleed and dives cleanly once >=80% cohesive"
+  ;; (1) combat-sim poke-bleed check: fragmented <80% Stalkers in 11..15t Tempest+Battery deadzone
+  ;;     receive >=16.5t standoff-radius and strictly worse trade-ratio than >=80% cohesive dive pack
+  (define e-tempests-3
+    (list (mk-unit 'tempest 130.0 100.0 #:flying? #t)
+          (mk-unit 'tempest 130.5 101.2 #:flying? #t)
+          (mk-unit 'tempest 130.5 98.8 #:flying? #t)))
+  (define e-bats-2
+    (list (mk-bldg 'shield-battery 131.5 100.5 #:hp 150.0 #:sh 150.0)
+          (mk-bldg 'shield-battery 131.5 99.5 #:hp 150.0 #:sh 150.0)))
+  (define stks-frag-12
+    (append (mk-many 'stalker 5 117.5 100.0 1.0)   ; 41.7% in 12.5t Tempest poke zone
+            (mk-many 'stalker 7 104.0 100.0 1.2))) ; 58.3% trailing 13.5t behind
+  (define stks-cohesive-12
+    (mk-many 'stalker 12 117.5 100.0 1.2))         ; 100% >= 80% cohesive dive pack
+  (define v-frag-tp
+    (simulate-squad-engagement stks-frag-12 e-tempests-3 #:enemy-buildings e-bats-2))
+  (define v-coh-tp
+    (simulate-squad-engagement stks-cohesive-12 e-tempests-3 #:enemy-buildings e-bats-2))
+  (check-true (>= (sim-verdict-standoff-radius v-frag-tp) 16.5)
+              "combat-sim enforces >=16.5t standoff radius against 14.0t Tempests")
+  (check-true (< (sim-verdict-trade-ratio v-frag-tp) (sim-verdict-trade-ratio v-coh-tp))
+              "combat-sim penalizes fragmented <80% Tempest poke-bleed trickle vs cohesive dive")
+
+  ;; (2) squad-registry: even at 70% front cohesion (>=65% standard floor, <80% Tempest floor!),
+  ;;     Corruptor cohort holds 'stage >=16.5t outside Tempests, then commits once >=80% grouped!
+  (define reg-tp (make-squad-registry))
+  (define z-ths-tp
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 32.0 62.0 #:hp 1500.0 #:sh 0.0)))
+  (define drones-tp (mk-many 'drone 54 34.0 34.0 2.0))
+  ;; 7 Corruptors @(116, 100) + 3 Corruptors trailing @(100, 100) -> 70% < 80% Tempest cohesion floor!
+  (define corr-front-7 (mk-many 'corruptor 7 116.0 100.0 1.2 #:flying? #t))
+  (define corr-trail-3 (mk-many 'corruptor 3 100.0 100.0 1.0 #:flying? #t))
+  (for ([u (in-list (append corr-front-7 corr-trail-3))])
+    (hash-set! (squad-registry-tag-owner reg-tp) (hash-ref u 'id) 'main-army))
+  (define msq-tp (hash-ref (squad-registry-squads reg-tp) 'main-army))
+  (set-squad-record-state! msq-tp 'commit)
+  (set-squad-record-state-entered-frame! msq-tp 14900)
+  (define owm-tp (mk-owm-summary 15000 'Protoss 15.0 1100.0 (hasheq 'nexus 3 'fleet-beacon 1) 3))
+  (define int-tp
+    (make-default-macro-tactical-intent
+     #:posture 'macro #:timing-attack-ready? #t #:harass-enabled? #f
+     #:primary-objective-xy '(145.0 . 100.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 62.0))))
+  (define-values (svs-tp1 _ndtp1 _hbtp1)
+    (step-squad-registry! reg-tp
+                          (build-frame-perception 15000 (append drones-tp corr-front-7 corr-trail-3)
+                                                  z-ths-tp e-tempests-3 e-bats-2
+                                                  #:supply-used 94 #:supply-cap 140 #:race 'Zerg)
+                          owm-tp int-tp))
+  (define mv-tp1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tp1))
+  (define tm-tp1 (hash-ref (squad-registry-tether-map reg-tp) 0 (hasheq)))
+  (check-true (or (hash-ref tm-tp1 'siege-approach-regroup-hold? #f)
+                  (hash-ref tm-tp1 'offbase-drip-feed-muster-hold? #f))
+              "70% (<80%) Corruptor cohort activates anti-Tempest wave-muster hold")
+  (check-equal? (squad-view-state mv-tp1) 'stage
+                "70% (<80%) Corruptor cohort drops from 'commit to 'stage to muster outside Tempests")
+  (define anc-dist-tp
+    (dist2d (squad-record-anchor-x msq-tp) (squad-record-anchor-y msq-tp) 130.0 100.0))
+  (check-true (>= anc-dist-tp 16.4)
+              (format "Anti-Tempest muster anchor (~at) stands >=16.5t outside 14.0t Tempest range" anc-dist-tp))
+
+  ;; Once trailing 3 Corruptors close in (10/10 = 100% >= 80% cohesion), muster clears & squad commits to dive!
+  (define corr-grouped-3
+    (for/list ([u (in-list corr-trail-3)] [i (in-naturals)])
+      (hash-set* u 'x (+ 115.2 (* 0.4 i)) 'y 100.4)))
+  (define-values (svs-tp2 _ndtp2 _hbtp2)
+    (step-squad-registry! reg-tp
+                          (build-frame-perception 15030 (append drones-tp corr-front-7 corr-grouped-3)
+                                                  z-ths-tp e-tempests-3 e-bats-2
+                                                  #:supply-used 94 #:supply-cap 140 #:race 'Zerg)
+                          owm-tp int-tp))
+  (define mv-tp2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tp2))
+  (define tm-tp2 (hash-ref (squad-registry-tether-map reg-tp) 0 (hasheq)))
+  (check-false (hash-ref tm-tp2 'siege-approach-regroup-hold? #f))
+  (check-false (hash-ref tm-tp2 'offbase-drip-feed-muster-hold? #f))
+  (check-equal? (squad-view-state mv-tp2) 'commit
+                ">=80% cohesive Corruptor cohort immediately transitions into 'commit dive onto Tempests"))
+
+;; -----------------------------------------------------------------------------
+;; On-Base (own-terr? = #t) >=5-Siege-Tank Synchronized Break & <45% TH Save Bypass
+;; -----------------------------------------------------------------------------
+(test-case "Cohesion: On-base >=5-Siege-Tank muster eliminates single-file trickle, releases after 90f/cohesion with concave flag, and bypasses when TH HP <45%"
+  (define z-ths-tk
+    (list (mk-bldg 'lair 32.0 32.0 #:hp 2000.0 #:sh 0.0)
+          (mk-bldg 'hatchery 54.0 32.0 #:hp 1350.0 #:sh 0.0) ; 90% HP >= 45%
+          (mk-bldg 'hatchery 32.0 62.0 #:hp 1500.0 #:sh 0.0)))
+  (define drones-tk (mk-many 'drone 48 33.0 33.0 2.0))
+  ;; 5 Sieged Tanks + 6 Marines entrenched 13.5t outside Natural @(67.5, 32.0) (inside own-terr? <=38t of Main & Nat!)
+  (define e-siege-nat
+    (append (mk-many 'siege-tank-sieged 5 67.5 32.0 1.2)
+            (mk-many 'marine 6 65.5 32.0 1.2)))
+  ;; Split defenders: 5 Roaches @(53, 32) (<0.75x vanguard parity vs 5 Tanks + 6 Marines) + 12 Ravagers/Roaches 22t behind @(32, 34)
+  (define def-front-5 (mk-many 'roach 5 53.0 32.0 1.0))
+  (define def-rear-12
+    (append (mk-many 'ravager 6 32.0 34.0 1.2)
+            (mk-many 'roach 6 33.0 35.0 1.2)))
+  (define owm-tk (mk-owm-summary 14000 'Terran 26.0 1750.0 (hasheq 'orbital-command 2) 5))
+  (define int-tk
+    (make-default-macro-tactical-intent
+     #:posture 'defend-rush #:harass-enabled? #f
+     #:primary-objective-xy '(67.5 . 32.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 62.0))))
+
+  ;; (1) Split defenders (<0.75x vanguard parity, Nat Hatchery at 90% HP >= 45%) activate onbase-tank-sync-muster-hold?
+  (define reg-tk1 (make-squad-registry))
+  (define-values (svs-tk1 _ndtk1 _hbtk1)
+    (step-squad-registry! reg-tk1
+                          (build-frame-perception 14000 (append drones-tk def-front-5 def-rear-12)
+                                                  z-ths-tk e-siege-nat '()
+                                                  #:supply-used 94 #:supply-cap 130 #:race 'Zerg)
+                          owm-tk int-tk))
+  (define tm-tk1 (hash-ref (squad-registry-tether-map reg-tk1) 0 (hasheq)))
+  (check-true (>= (hash-ref tm-tk1 'onbase-sieged-tank-cnt 0) 5)
+              "Detects >=5 sieged enemy Tanks entrenched inside own-base territory")
+  (check-true (hash-ref tm-tk1 'onbase-tank-sync-muster-hold? #f)
+              "On-base 5-Tank siege with <0.75x vanguard parity & >=45% TH HP activates onbase-tank-sync-muster-hold?")
+  (define hd-tk1 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-tk1))
+  (define ma-tk1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tk1))
+  (for ([sv (in-list (filter values (list hd-tk1 ma-tk1)))])
+    (check-true (not (eq? (squad-view-state sv) 'commit))
+                "Split defenders hold muster outside 15.5t Tank fire instead of feeding 1-by-1"))
+
+  ;; (2) After 90f (4.0s) max wait timeout (or cohort convergence), hold releases with onbase-tank-sync-concave? = #t!
+  (define def-grouped-17
+    (append (mk-many 'ravager 6 51.5 31.0 1.2)
+            (mk-many 'roach 11 52.0 33.0 1.4)))
+  (define-values (svs-tk2 _ndtk2 _hbtk2)
+    (step-squad-registry! reg-tk1
+                          (build-frame-perception 14096 (append drones-tk def-grouped-17)
+                                                  z-ths-tk e-siege-nat '()
+                                                  #:supply-used 94 #:supply-cap 130 #:race 'Zerg)
+                          owm-tk int-tk))
+  (define tm-tk2 (hash-ref (squad-registry-tether-map reg-tk1) 0 (hasheq)))
+  (check-false (hash-ref tm-tk2 'onbase-tank-sync-muster-hold? #f)
+               "Converged / 90f-released cohort clears onbase-tank-sync-muster-hold?")
+  (check-true (hash-ref tm-tk2 'onbase-tank-sync-concave? #f)
+              "Synchronized on-base >=5-Tank break publishes onbase-tank-sync-concave? = #t")
+
+  ;; (3) Emergency save bypass: if threatened Natural Hatchery HP is <45% (450 / 1500 = 30%), hold immediately clears!
+  (define z-ths-low
+    (list (mk-bldg 'lair 32.0 32.0 #:hp 2000.0 #:sh 0.0)
+          (hash-set* (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0) 'hp 450.0 'health 450.0)
+          (mk-bldg 'hatchery 32.0 62.0 #:hp 1500.0 #:sh 0.0)))
+  (define reg-tk-save (make-squad-registry))
+  (step-squad-registry! reg-tk-save
+                        (build-frame-perception 14000 (append drones-tk def-front-5 def-rear-12)
+                                                z-ths-low e-siege-nat '()
+                                                #:supply-used 94 #:supply-cap 130 #:race 'Zerg)
+                        owm-tk int-tk)
+  (check-false (hash-ref (hash-ref (squad-registry-tether-map reg-tk-save) 0 (hasheq))
+                         'onbase-tank-sync-muster-hold? #f)
+               "Threatened TownHall HP <45% immediately bypasses on-base Tank muster wait for emergency save"))
+
+;; -----------------------------------------------------------------------------
+;; W72-P0-3.1A & P0-3.1B: Outer-Expansion Abandon & Parity-Gated Inner Regroup Unlatch
+;; -----------------------------------------------------------------------------
+(test-case "W72-P0-3.1: Losing outer-base fight (>26t from Main/Nat on >=3 bases, <0.72 parity, >1.55x 4s loss) breaks off to inner muster and holds 'stage past 8.0s until >=0.82x parity, 18.0s timeout, or core TH <50% HP"
+  (define z-ths-4b
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 32.0 64.0 #:hp 1500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 96.0 36.0 #:hp 1500.0 #:sh 0.0))) ; 4th base >42t from Nat & >64t from Main!
+  (define drones-4b (mk-many 'drone 56 34.0 33.0 2.0))
+  ;; Initial 14 Roaches (1400v) defending 4th base @(94, 36) against overwhelming 8 Immortals + 8 Stalkers (3600v -> ~0.39x < 0.72x parity!)
+  (define roaches-14 (mk-many 'roach 14 94.0 36.0 1.2))
+  (define e-push-4th
+    (append (mk-many 'immortal 8 99.0 36.0 1.1)
+            (mk-many 'stalker 8 100.0 37.0 1.2)))
+  (define owm-4b (mk-owm-summary 15000 'Protoss 48.0 3600.0 (hasheq 'nexus 3 'robotics-facility 2) 3))
+  (define int-4b
+    (make-default-macro-tactical-intent
+     #:posture 'macro #:harass-enabled? #f
+     #:primary-objective-xy '(150.0 . 150.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 64.0) (96.0 . 36.0))))
+  (define reg-ob (make-squad-registry))
+  (for ([u (in-list roaches-14)])
+    (hash-set! (squad-registry-tag-owner reg-ob) (hash-ref u 'id) 'main-army))
+
+  ;; Step 1 (f=15000): Seed 4s combat-loss tracker with 14 Roaches alive at 4th base
+  (define-values (_svs-ob1 _ndob1 _hbob1)
+    (step-squad-registry! reg-ob
+                          (build-frame-perception 15000 (append drones-4b roaches-14)
+                                                  z-ths-4b e-push-4th '()
+                                                  #:supply-used 108 #:supply-cap 150 #:race 'Zerg)
+                          owm-4b int-4b))
+  ;; Step 2 (f=15040, +1.8s): 4 Roaches killed (400v lost vs 0v enemy lost -> >1.55x loss ratio, 10/14 = 71% >= 40% alive!)
+  (define roaches-10-surv (take roaches-14 10))
+  (define-values (svs-ob2 _ndob2 _hbob2)
+    (step-squad-registry! reg-ob
+                          (build-frame-perception 15040 (append drones-4b roaches-10-surv)
+                                                  z-ths-4b e-push-4th '()
+                                                  #:supply-used 100 #:supply-cap 150 #:race 'Zerg)
+                          owm-4b int-4b))
+  (define mv-ob2
+    (or (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ob2)
+        (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-ob2)))
+  (check-not-false mv-ob2)
+  (check-equal? (squad-view-state mv-ob2) 'retreat
+                "P0-3.1A: Losing outer-expansion fight (>26t from Main/Nat, <0.72 parity, >1.55x 4s loss) breaks off in 'retreat")
+
+  ;; Step 3 (f=15240, +200f > old 180f = 8.0s dwell!): Outer 4th Hatchery falls and survivors have retreated
+  ;; to inner Natural muster @(50, 32) (re-merged into 'main-army), while pooled parity is still 1000v / 3600v = 0.28x < 0.82x!
+  ;; Must hold in 'stage at inner muster ring, NEVER unlatching into 'commit at 8.0s!
+  (define z-ths-3b-rem (take z-ths-4b 3))
+  (define int-3b-rem
+    (make-default-macro-tactical-intent
+     #:posture 'macro #:harass-enabled? #f
+     #:primary-objective-xy '(99.0 . 36.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 64.0))))
+  (define roaches-10-inner
+    (for/list ([r (in-list roaches-10-surv)] [i (in-naturals)])
+      (hash-set* r 'x (+ 49.0 (* 0.3 (modulo i 4))) 'y (+ 32.0 (* 0.3 (quotient i 4))))))
+  (define-values (svs-ob3 _ndob3 _hbob3)
+    (step-squad-registry! reg-ob
+                          (build-frame-perception 15240 (append drones-4b roaches-10-inner)
+                                                  z-ths-3b-rem e-push-4th '()
+                                                  #:supply-used 100 #:supply-cap 150 #:race 'Zerg)
+                          owm-4b int-3b-rem))
+  (define mv-ob3
+    (or (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ob3)
+        (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-ob3)))
+  (check-equal? (squad-view-state mv-ob3) 'stage
+                "P0-3.1B: Past 8.0s (200f > 180f) with <0.82x pooled parity, retreated army holds 'stage at inner muster")
+  (define msq-ob3 (hash-ref (squad-registry-squads reg-ob) (squad-view-id mv-ob3)))
+  (check-true (> (sqrt (+ (sqr (- (squad-record-anchor-x msq-ob3) 96.0))
+                          (sqr (- (squad-record-anchor-y msq-ob3) 36.0))))
+                 30.0)
+              "P0-3.1B: Inner regroup 'stage anchor stays >30t inside safe Main/Natural core instead of marching back to 4th base")
+
+  ;; Step 4 (f=15280): Fresh reinforcement wave brings pooled army >= 0.82x parity -> inner regroup parity hold clears!
+  (define big-reinf
+    (append (mk-many 'hydralisk 16 50.0 33.0 1.4)
+            (mk-many 'ravager 8 51.0 32.0 1.2)))
+  (for ([u (in-list big-reinf)])
+    (hash-set! (squad-registry-tag-owner reg-ob) (hash-ref u 'id) 'main-army))
+  (define-values (_svs-ob4 _ndob4 _hbob4)
+    (step-squad-registry! reg-ob
+                          (build-frame-perception 15280 (append drones-4b roaches-10-inner big-reinf)
+                                                  z-ths-3b-rem e-push-4th '()
+                                                  #:supply-used 156 #:supply-cap 180 #:race 'Zerg)
+                          owm-4b int-3b-rem))
+  (check-false (hash-ref (squad-registry-visited-sweep-pads reg-ob) 'inner-regroup-parity-hold-shared #f)
+               "P0-3.1B: Reaching >=0.82x pooled army parity immediately unlatches inner-regroup-parity-hold")
+
+  ;; Step 5: Core Natural TownHall HP <50% under enemy attack immediately releases inner regroup hold for last-stand save!
+  (define reg-emg (make-squad-registry))
+  (for ([u (in-list roaches-10-inner)])
+    (hash-set! (squad-registry-tag-owner reg-emg) (hash-ref u 'id) 'main-army))
+  (hash-set! (squad-registry-visited-sweep-pads reg-emg)
+             '(inner-regroup-parity-hold . main-army)
+             (vector 15040 15443 '(48.0 . 32.0)))
+  (define z-ths-nat-low
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (hash-set* (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0) 'hp 600.0 'health 600.0) ; 40% < 50%!
+          (mk-bldg 'hatchery 32.0 64.0 #:hp 1500.0 #:sh 0.0)))
+  (define e-at-nat (mk-many 'immortal 6 58.0 32.0 1.0))
+  (define-values (_svs-ob5 _ndob5 _hbob5)
+    (step-squad-registry! reg-emg
+                          (build-frame-perception 15150 (append drones-4b roaches-10-inner)
+                                                  z-ths-nat-low e-at-nat '()
+                                                  #:supply-used 100 #:supply-cap 150 #:race 'Zerg)
+                          owm-4b int-4b))
+  (check-false (hash-ref (squad-registry-visited-sweep-pads reg-emg) '(inner-regroup-parity-hold . main-army) #f)
+               "P0-3.1B: Main/Natural core TownHall HP <50% under attack immediately releases inner regroup hold")))
 )
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

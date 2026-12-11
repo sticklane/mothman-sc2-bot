@@ -21,6 +21,13 @@
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
          (only-in "../opponent-world-model.rkt"
+                  opponent-world-model-last-summary
+                  opponent-world-summary-confirmed-bases
+                  opponent-world-summary-urgent-scout-pad
+                  owm-next-stale-ring-pad
+                  owm-stale-ring-pad-count
+                  owm-scouted-enemy-main?
+                  owm-tech-posterior-entropy
                   owm-or-fp-enemy-count
                   owm-calibrated-upgrades))
 
@@ -39,6 +46,7 @@
          (struct-out terran-mule-policy-result)
          (struct-out terran-supply-drop-decision)
          (struct-out terran-scanner-sweep-decision)
+         (struct-out terran-orbital-step-plan)
          (struct-out protoss-nexus-recharge-decision)
          (struct-out zerg-queen-ability-decision)
          make-macro-policy-latch
@@ -48,6 +56,9 @@
          terran-oc-mule-allowed?
          evaluate-terran-supply-drop-policy
          evaluate-terran-proactive-scan-policy
+         MACRO-BLIND-SCOUT-SCAN-ENERGY-THRESHOLD
+         select-terran-blind-scout-scan-oc
+         evaluate-terran-orbital-step-plan
          SC2-MULE-HARMLESS-ENEMY-SYMS
          select-safe-mule-mineral-patch-tag
          select-recall-reserve-nexus-tag
@@ -1014,6 +1025,13 @@
          #:last-proactive-scan-loop [last-proactive-scan-loop -9999]
          #:enemy-expansion-observed? [enemy-expansion-observed? #f]
          #:enemy-base-count [enemy-base-count #f]
+         #:nuke-alert-xy [nuke-alert-xy #f]
+         #:creep-edge-xy [creep-edge-xy #f]
+         #:stale-ring-pad-xy [stale-ring-pad-xy #f]
+         #:confirmed-enemy-bases [confirmed-enemy-bases 1]
+         #:minerals [minerals #f]
+         #:last-nuke-alert-scan-loop [last-nuke-alert-scan-loop -9999]
+         #:last-creep-scan-loop [last-creep-scan-loop -9999]
          #:perception [fp #f])
   (define valid-ocs
     (sort
@@ -1145,8 +1163,51 @@
      (define enemy-nat-or-3rd-observed?
        (or (and enemy-expansion-observed? #t)
            (and (exact-integer? enemy-base-count) (>= enemy-base-count 2))
+           (and (exact-integer? confirmed-enemy-bases) (>= confirmed-enemy-bases 2))
            (enemy-expansion-th-observed? enemy-units fp enemy-tech-x enemy-tech-y)))
+     (define oc-50
+       (findf (lambda (oc) (>= (exact->inexact (macro-oc-info-energy oc)) 50.0)) ; sc2-constant: 50.0e Scanner Sweep cost
+              valid-ocs))
+     (define max-oc-energy
+       (exact->inexact (macro-oc-info-energy (first valid-ocs))))
+     (define overflow-or-3oc-ring-ok?
+       (or (>= (length valid-ocs) 3) ; physics: >= 3 active Orbitals
+           (and (real? minerals) (>= (exact->inexact minerals) 1500.0)) ; physics: >= 1500M surplus bank
+           (>= max-oc-energy 150.0))) ; physics: >= 150e Orbital overflow
      (cond
+       ;; 0a. Active Nuke alert front fog-edge scan (>= 50e, >= 112f cooldown)
+       [(and oc-50
+             (pair? nuke-alert-xy)
+             (real? (car nuke-alert-xy))
+             (real? (cdr nuke-alert-xy))
+             (>= (- cur-loop last-nuke-alert-scan-loop) (SC2-SECONDS->FRAMES 5.0)))
+        (terran-scanner-sweep-decision (macro-oc-info-tag oc-50)
+                                       (exact->inexact (car nuke-alert-xy))
+                                       (exact->inexact (cdr nuke-alert-xy))
+                                       'nuke-alert-front-scan)]
+       ;; 0b. Overflow / >= 3-OC stale ring-pad scan when confirmed-enemy-bases <= 1
+       [(and oc-100
+             (pair? stale-ring-pad-xy)
+             (real? (car stale-ring-pad-xy))
+             (real? (cdr stale-ring-pad-xy))
+             (<= (or confirmed-enemy-bases 1) 1) ; physics: <= 1 confirmed enemy base
+             overflow-or-3oc-ring-ok?
+             (>= (- cur-loop last-proactive-scan-loop) (SC2-SECONDS->FRAMES 45.0)))
+        (terran-scanner-sweep-decision (macro-oc-info-tag oc-100)
+                                       (exact->inexact (car stale-ring-pad-xy))
+                                       (exact->inexact (cdr stale-ring-pad-xy))
+                                       'owm-stale-ring-scan)]
+       ;; 0c. TvZ active creep-frontier tumor-clearing scan (>= 100e reserve, >= 560f/25s cooldown)
+       [(and oc-100
+             (pair? creep-edge-xy)
+             (real? (car creep-edge-xy))
+             (real? (cdr creep-edge-xy))
+             (>= (- cur-loop last-creep-scan-loop) (SC2-SECONDS->FRAMES 25.0))
+             (>= (- cur-loop last-proactive-scan-loop) (SC2-SECONDS->FRAMES 12.0)))
+        (terran-scanner-sweep-decision (macro-oc-info-tag oc-100)
+                                       (exact->inexact (car creep-edge-xy))
+                                       (exact->inexact (cdr creep-edge-xy))
+                                       'tvz-creep-edge-scan)]
        ;; 1. Proactive Pre-Push / Army-Advance Scan: >= 100e OC + >= 16-supply Mech/Bio advancing into fog Tank/splash/creep
        [(and oc-100
              advance-target-xy
@@ -1178,6 +1239,518 @@
                                        'owm-entropy-tech-scan)]
        [else
         (terran-scanner-sweep-decision #f #f #f #f)])]))
+
+;; Single-authority autonomous >= 125e blind enemy-base scout scan policy (extracted from Layer 1 wire codec)
+(define MACRO-BLIND-SCOUT-SCAN-ENERGY-THRESHOLD 125.0) ; sc2-constant: >= 125.0e surplus OC energy blind scout scan floor
+
+(define (select-terran-blind-scout-scan-oc
+         orbital-descriptors
+         has-visible-enemies?
+         target-x
+         target-y
+         #:excluded-oc-tags [excluded (seteqv)])
+  (if has-visible-enemies?
+      (terran-scanner-sweep-decision #f #f #f #f)
+      (let ([chosen
+             (findf (lambda (oc)
+                      (and (macro-oc-info? oc)
+                           (exact-integer? (macro-oc-info-tag oc))
+                           (> (macro-oc-info-tag oc) 0) ; physics: positive Orbital tag
+                           (>= (exact->inexact (macro-oc-info-energy oc))
+                               MACRO-BLIND-SCOUT-SCAN-ENERGY-THRESHOLD)
+                           (not (set-member? excluded (macro-oc-info-tag oc)))))
+                    orbital-descriptors)])
+        (if chosen
+            (terran-scanner-sweep-decision (macro-oc-info-tag chosen)
+                                           (exact->inexact target-x)
+                                           (exact->inexact target-y)
+                                           'blind-scout-base-scan)
+            (terran-scanner-sweep-decision #f #f #f #f)))))
+
+;; Consolidated single-source Terran Orbital step plan (MULE + Scanner Sweep + Supply Drop)
+;; eliminating the duplicate shadow controller from `lib/bot-runtime.rkt`.
+(struct terran-orbital-step-plan
+  (uphill-reserve-oc-tag
+   active-scan-oc-tag
+   scan-decision
+   active-supply-drop-oc-tag
+   active-supply-drop-depot-tag
+   mule-oc-patch-pairs)
+  #:transparent)
+
+(define (evaluate-terran-orbital-step-plan
+         #:loop cur-loop
+         #:avail-minerals avail-min
+         #:supply-used sup-used
+         #:supply-cap sup-cap
+         #:enemy-race enemy-race
+         #:base-x base-x
+         #:base-y base-y
+         #:enemy-x enemy-x
+         #:enemy-y enemy-y
+         #:ally-bldgs ally-bldgs
+         #:non-tumor-ally-bldgs non-tumor-ally-bldgs
+         #:enemy-units enemy-units
+         #:enemy-bldgs enemy-bldgs
+         #:mineral-patches step-mps
+         #:own-ready-th-pts own-ready-th-pts
+         #:known-enemy-th-pts known-enemy-th-pts
+         #:expansion-pads expansion-pads
+         #:owm b-owm
+         #:perception step-fp
+         #:ab-decs ab-decs
+         #:nuke-alert-active? [nuke-alert-active? #f]
+         #:active-nuke-pts [active-nuke-pts '()]
+         #:dropped-depots-set [dropped-depots-set (seteqv)]
+         #:enemy-confirmed-bases-obs [obs-confirmed-eb 0]
+         #:last-proactive-scan-frame [eff-prev-scan-f -9999]
+         #:last-advance-scan-frame [eff-prev-adv-scan-f -9999]
+         #:last-nuke-alert-scan-frame [eff-prev-na-scan-f -9999]
+         #:last-creep-scan-frame [eff-prev-creep-scan-f -9999]
+         #:last-noncloak-tactical-scan-frame [eff-prev-nc-tac-scan-f -9999]
+         #:last-ring-scan-xy [last-rxy #f]
+         #:bldg-ready? [bldg-ready-fn? (lambda (b) (>= (exact->inexact (hash-ref b 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS))]
+         #:bldg-admissible? [bldg-adm-fn? (lambda (_b) #t)]
+         #:depot-on-cam? [depot-on-cam-fn? (lambda (_dx _dy) #t)]
+         #:creep-at? [creep-at-fn? #f])
+  (define (b-type-sym b)
+    (define raw (hash-ref b 'type (hash-ref b 'unit-type 'unknown)))
+    (cond [(symbol? raw) raw]
+          [(string? raw) (string->symbol (string-downcase raw))]
+          [else 'unknown]))
+  (define bldg-by-tag
+    (for/hasheqv ([b (in-list ally-bldgs)]
+                  #:when (and (hash? b) (exact-positive-integer? (hash-ref b 'id #f))))
+      (values (hash-ref b 'id) b)))
+  (define ready-ocs-sorted-en
+    (sort
+     (filter (lambda (b)
+               (and (hash? b)
+                    (bldg-ready-fn? b)
+                    (eq? (sc2-canonical-structure-sym (b-type-sym b)) 'orbital-command)))
+             ally-bldgs)
+     > #:key (lambda (b) (exact->inexact (hash-ref b 'energy 0.0)))))
+  (define uphill-reserve-oc-tag-rt
+    (and (pair? ready-ocs-sorted-en)
+         (hash-ref (car ready-ocs-sorted-en) 'id #f)))
+  (define best-oc-100
+    (findf (lambda (b) (>= (exact->inexact (hash-ref b 'energy 0.0)) 100.0)) ; sc2-constant: 50e scan + 50e reserve
+           ready-ocs-sorted-en))
+  (define max-oc-en
+    (if (pair? ready-ocs-sorted-en)
+        (exact->inexact (hash-ref (car ready-ocs-sorted-en) 'energy 0.0))
+        0.0))
+  (define ready-oc-cnt (length ready-ocs-sorted-en))
+  (define spec-scan-budget-ok?
+    (and (>= ready-oc-cnt 3) ; physics: >= 3 active Orbitals before speculative scans
+         (or (>= avail-min 1500) ; physics: >= 1500M surplus bank unlocks speculative scans
+             (>= max-oc-en 150.0)))) ; physics: >= 150.0e OC overflow unlocks scan while keeping >= 100e
+  (define owm-sum-scan (and b-owm (opponent-world-model-last-summary b-owm)))
+  (define confirmed-e-bases-scan
+    (max (length known-enemy-th-pts)
+         (if owm-sum-scan (opponent-world-summary-confirmed-bases owm-sum-scan) 0)
+         obs-confirmed-eb))
+  (define stale-ring-scan-xy
+    (and spec-scan-budget-ok?
+         (<= confirmed-e-bases-scan 1) ; physics: OWM at <= 1 confirmed enemy base
+         (>= cur-loop 7392) ; pro-data: >= 5:30 (7392f) enemy expansion ring discovery horizon
+         best-oc-100
+         (>= (- cur-loop eff-prev-scan-f) 1008) ; pro-data: 45.0s periodic expansion-ring scan cadence
+         (let* ([cand0 (and b-owm
+                            (owm-next-stale-ring-pad b-owm cur-loop
+                                                     #:own-base-pts own-ready-th-pts
+                                                     #:min-stale-frames 1344))] ; pro-data: 60.0s pad staleness threshold
+                [cand1 (and owm-sum-scan
+                            (opponent-world-summary-urgent-scout-pad owm-sum-scan))]
+                [non-main-pad?
+                 (lambda (pt)
+                   (and (pair? pt) (real? (car pt)) (real? (cdr pt))
+                        (> (dist2d (car pt) (cdr pt) enemy-x enemy-y) 6.0) ; physics: > 6.0t excludes enemy main pad
+                        (not (ormap (lambda (ob)
+                                      (<= (dist2d (car pt) (cdr pt) (car ob) (cdr ob)) 10.0)) ; physics: <= 10.0t own base pad
+                                    own-ready-th-pts))))]
+                [fallback-pad
+                 (let* ([cands (filter non-main-pad?
+                                       (for/list ([ep (in-list expansion-pads)]
+                                                  #:when (and (pair? ep) (real? (car ep)) (real? (cdr ep))))
+                                         ep))]
+                        [fresh-cands
+                         (if (and (pair? last-rxy) (> (length cands) 1))
+                             (filter (lambda (pt) (> (dist2d (car pt) (cdr pt) (car last-rxy) (cdr last-rxy)) 4.0)) cands)
+                             cands)])
+                   (and (pair? fresh-cands)
+                        (argmin (lambda (pt) (dist2d (car pt) (cdr pt) enemy-x enemy-y)) fresh-cands)))])
+           (cond
+             [(non-main-pad? cand0) cand0]
+             [(non-main-pad? cand1) cand1]
+             [else fallback-pad]))))
+  (define tvz-creep-edge-xy
+    (and (eq? enemy-race 'Zerg)
+         spec-scan-budget-ok?
+         best-oc-100
+         (>= (- cur-loop eff-prev-creep-scan-f) 560) ; pro-data: >= 25.0s (560f) TvZ creep-clear scan cadence
+         (>= (- cur-loop eff-prev-scan-f) 268) ; pro-data: >= 12.0s min scan spacing
+         (frame-perception? step-fp)
+         (let ([c-us (frame-perception-ally-combat-units step-fp)])
+           (and (>= (length c-us) 4) ; pro-data: >= 4 allied combat units ready to clear revealed creep tumors
+                (let* ([lead-u (argmin (lambda (u)
+                                         (dist2d enemy-x enemy-y
+                                                 (exact->inexact (hash-ref u 'x base-x))
+                                                 (exact->inexact (hash-ref u 'y base-y))))
+                                       c-us)]
+                       [fx (exact->inexact (hash-ref lead-u 'x base-x))]
+                       [fy (exact->inexact (hash-ref lead-u 'y base-y))]
+                       [det-near?
+                        (lambda (px py)
+                          (for/or ([d (in-list (frame-perception-ally-detectors step-fp))] #:when (hash? d))
+                            (<= (dist2d px py
+                                        (exact->inexact (hash-ref d 'x -9999.0))
+                                        (exact->inexact (hash-ref d 'y -9999.0)))
+                                9.0)))] ; physics: 9.0t detector already revealing creep
+                       [etumor
+                        (findf (lambda (eb)
+                                 (and (hash? eb)
+                                      (memq (b-type-sym eb) '(creep-tumor creep-tumor-burrowed creep-tumor-queen))
+                                      (let ([ex (exact->inexact (hash-ref eb 'x -9999.0))]
+                                            [ey (exact->inexact (hash-ref eb 'y -9999.0))])
+                                        (and (<= (dist2d fx fy ex ey) 14.0) ; physics: <= 14.0t allied combat near tumor
+                                             (not (det-near? ex ey))))))
+                               (append enemy-bldgs enemy-units))])
+                  (cond
+                    [etumor
+                     (cons (exact->inexact (hash-ref etumor 'x fx))
+                           (exact->inexact (hash-ref etumor 'y fy)))]
+                    [creep-at-fn?
+                     (let ([ang0 (atan (- enemy-y fy) (- enemy-x fx))])
+                       (for*/or ([d (in-list '(4.0 6.5 9.0 11.5 13.5))] ; physics: <= 14.0t creep edge search
+                                 [da (in-list '(0.0 0.45 -0.45))])
+                         (define px (+ fx (* d (cos (+ ang0 da)))))
+                         (define py (+ fy (* d (sin (+ ang0 da)))))
+                         (and (creep-at-fn? px py)
+                              (not (det-near? px py))
+                              (cons (max 4.0 (+ fx (* (min 14.0 (+ d 2.5)) (cos (+ ang0 da)))))
+                                    (max 4.0 (+ fy (* (min 14.0 (+ d 2.5)) (sin (+ ang0 da)))))))))]
+                    [else #f]))))))
+  (define nuke-alert-front-xy
+    (and nuke-alert-active?
+         (null? active-nuke-pts)
+         (pair? non-tumor-ally-bldgs)
+         (>= (- cur-loop eff-prev-na-scan-f) 320) ; physics: 320f (14.3s) 1 fog-edge scan per Nuke alert
+         (let ([fwd-b (argmin (lambda (b)
+                                (dist2d enemy-x enemy-y
+                                        (exact->inexact (hash-ref b 'x base-x))
+                                        (exact->inexact (hash-ref b 'y base-y))))
+                              non-tumor-ally-bldgs)])
+           (and fwd-b
+                (let* ([fx (exact->inexact (hash-ref fwd-b 'x base-x))]
+                       [fy (exact->inexact (hash-ref fwd-b 'y base-y))]
+                       [ang (atan (- enemy-y fy) (- enemy-x fx))])
+                  (cons (max 4.0 (+ fx (* 7.5 (cos ang)))) ; physics: 7.5t fog-edge Ghost channel offset
+                        (max 4.0 (+ fy (* 7.5 (sin ang)))))))))) ; physics: 7.5t fog-edge Ghost channel offset
+  (define raw-scan-dec (and (hash? ab-decs) (hash-ref ab-decs 'proactive-scan #f)))
+  (define raw-scan-reason
+    (and (terran-scanner-sweep-decision? raw-scan-dec)
+         (terran-scanner-sweep-decision-reason raw-scan-dec)))
+  (define raw-scan-allowed?
+    (and (terran-scanner-sweep-decision? raw-scan-dec)
+         (let* ([rot (terran-scanner-sweep-decision-oc-tag raw-scan-dec)]
+                [orec (and rot (hash-ref bldg-by-tag rot #f))]
+                [oen (exact->inexact (if (hash? orec) (hash-ref orec 'energy 0.0) 0.0))])
+           (and rot
+                (or (and (eq? raw-scan-reason 'uphill-sieged-tank-fog-scan)
+                         (frame-perception? step-fp)
+                         (>= (length (frame-perception-ally-combat-units step-fp)) 6) ; physics: >= 6-unit advancing force
+                         (or spec-scan-budget-ok?
+                             (and uphill-reserve-oc-tag-rt
+                                  (= rot uphill-reserve-oc-tag-rt)
+                                  (>= oen 100.0)))) ; sc2-constant: >= 100.0e designated reserve OC
+                    (and (eq? raw-scan-reason 'owm-entropy-tech-scan)
+                         (< eff-prev-scan-f 4816)) ; pro-data: 1x unseen 1-base check in 3:35..4:30 window
+                    spec-scan-budget-ok?)))))
+  (define oc-infos-sorted
+    (for/list ([b (in-list ready-ocs-sorted-en)]
+               #:when (> (hash-ref b 'id 0) 0)) ; physics: positive Orbital tag
+      (macro-oc-info (hash-ref b 'id 0)
+                     (exact->inexact (hash-ref b 'x base-x))
+                     (exact->inexact (hash-ref b 'y base-y))
+                     (exact->inexact (hash-ref b 'energy 0.0)))))
+  (define extra-scan-dec
+    (evaluate-terran-proactive-scan-policy
+     #:loop cur-loop
+     #:ready-ocs oc-infos-sorted
+     #:nuke-alert-xy nuke-alert-front-xy
+     #:stale-ring-pad-xy stale-ring-scan-xy
+     #:creep-edge-xy tvz-creep-edge-xy
+     #:confirmed-enemy-bases confirmed-e-bases-scan
+     #:minerals avail-min
+     #:last-proactive-scan-loop eff-prev-scan-f
+     #:last-nuke-alert-scan-loop eff-prev-na-scan-f
+     #:last-creep-scan-loop eff-prev-creep-scan-f
+     #:perception step-fp))
+  (define scan-dec
+    (cond
+      [raw-scan-allowed? raw-scan-dec]
+      [(and (terran-scanner-sweep-decision? extra-scan-dec)
+            (terran-scanner-sweep-decision-oc-tag extra-scan-dec))
+       extra-scan-dec]
+      [(and spec-scan-budget-ok?
+            best-oc-100
+            (>= cur-loop 4816) ; pro-data: >= 3:35 (4816f) midgame enemy tech scan window
+            (>= (- cur-loop eff-prev-scan-f)
+                (if (and (< cur-loop 9408) (< max-oc-en 125.0)) 1680 1008)) ; pro-data: 75s vs 45s stale-tech scan cadence
+            (or (not b-owm)
+                (not (owm-scouted-enemy-main? b-owm))
+                (>= (owm-tech-posterior-entropy b-owm) 0.50) ; pro-data: >= 0.50 unresolved enemy tech entropy
+                (>= (owm-stale-ring-pad-count b-owm cur-loop #:own-base-pts own-ready-th-pts #:min-stale-frames 1456) 2))) ; pro-data: >= 2 stale pads
+       (terran-scanner-sweep-decision (hash-ref best-oc-100 'id 0) enemy-x enemy-y 'owm-stale-tech-scan)]
+      [else #f]))
+  (define scan-rsn (and (terran-scanner-sweep-decision? scan-dec)
+                        (terran-scanner-sweep-decision-reason scan-dec)))
+  (define is-pre-push-dec?
+    (and (memq scan-rsn '(proactive-army-advance-scan uphill-sieged-tank-fog-scan)) #t))
+  (define is-creep-edge-scan? (eq? scan-rsn 'tvz-creep-edge-scan))
+  (define is-stale-tech-scan?
+    (and (memq scan-rsn '(owm-stale-tech-scan owm-entropy-tech-scan owm-stale-ring-scan)) #t))
+  (define is-nuke-alert-scan? (eq? scan-rsn 'nuke-alert-front-scan))
+  (define active-scan-oc
+    (and (terran-scanner-sweep-decision? scan-dec)
+         (let* ([raw-ot (terran-scanner-sweep-decision-oc-tag scan-dec)]
+                [orec (and raw-ot (hash-ref bldg-by-tag raw-ot #f))]
+                [oc-en (exact->inexact (if (hash? orec) (hash-ref orec 'energy 0.0) max-oc-en))])
+           (and (cond
+                  [is-nuke-alert-scan? (>= (- cur-loop eff-prev-na-scan-f) 320)] ; physics: 320f per-alert fog-edge scan guard
+                  [is-stale-tech-scan?
+                   (>= (- cur-loop eff-prev-scan-f)
+                       (if (and (< cur-loop 9408) (< oc-en 100.0)) 1680 1008))] ; pro-data: 75s (<7:00 & <100e) vs 45s cadence
+                  [is-pre-push-dec?
+                   (and (>= (- cur-loop eff-prev-adv-scan-f) (if (>= oc-en 150.0) 448 672)) ; pro-data: >= 30.0s (20.0s on >= 150e) pre-push cooldown
+                        (>= (- cur-loop eff-prev-nc-tac-scan-f) 672) ; pro-data: share >= 30.0s cooldown with non-cloak tactical scans
+                        (>= (- cur-loop eff-prev-scan-f) 48))] ; pro-data: >= 48f anti-double-cast spacing
+                  [else (>= (- cur-loop eff-prev-scan-f) 560)]) ; pro-data: >= 25.0s minimum non-cloak scan spacing
+                (if (or (not (or is-pre-push-dec? is-creep-edge-scan?))
+                        (and (hash? orec) (bldg-adm-fn? orec)))
+                    raw-ot
+                    (let ([adm-oc
+                           (for/fold ([best #f]) ([b (in-list ready-ocs-sorted-en)]
+                                                  #:when (and (bldg-adm-fn? b)
+                                                              (>= (exact->inexact (hash-ref b 'energy 0.0)) 100.0))) ; sc2-constant: >= 100e reserve
+                             (if (or (not best) (> (exact->inexact (hash-ref b 'energy 0.0))
+                                                   (exact->inexact (hash-ref best 'energy 0.0))))
+                                 b best))])
+                      (if adm-oc (hash-ref adm-oc 'id raw-ot) raw-ot)))))))
+
+  ;; Supply Drop reconciliation & emergency supply-block fallback
+  (define (depot-already-supply-dropped? drec)
+    (define did (hash-ref drec 'id 0)) ; physics: 0 null tag
+    (define bfs (hash-ref drec 'buff-ids (hash-ref drec 'buffs '())))
+    (or (set-member? dropped-depots-set did)
+        (eq? (hash-ref drec 'already-upgraded? #f) #t)
+        (eq? (hash-ref drec 'has-supply-drop? #f) #t)
+        (> (let ([ms (hash-ref drec 'max-supply 8)]) (if (exact-integer? ms) ms 8)) 8) ; sc2-constant: > 8 max-supply upgraded Depot
+        (and (list? bfs)
+             (or (memv 19 bfs) ; sc2-constant: BuffId.SUPPLYDROP = 19
+                 (memq 'supply-drop bfs)
+                 (memq 'supplydrop bfs)
+                 (memq 'extra-supplies bfs)))))
+  (define sd-ready-oc-recs
+    (sort
+     (filter (lambda (b)
+               (and (> (hash-ref b 'id 0) 0) ; physics: positive Orbital tag
+                    (>= (exact->inexact (hash-ref b 'energy 0.0)) 50.0))) ; sc2-constant: 50.0e Extra Supplies cost
+             ready-ocs-sorted-en)
+     < #:key (lambda (b)
+               (- (if (bldg-adm-fn? b) 0.0 1000.0) ; governor-param: prefer admissible Orbital
+                  (exact->inexact (hash-ref b 'energy 0.0))))))
+  (define sd-unbuffed-depot-recs
+    (sort
+     (filter (lambda (b)
+               (and (hash? b)
+                    (> (hash-ref b 'id 0) 0) ; physics: positive Depot tag
+                    (bldg-ready-fn? b)
+                    (memq (b-type-sym b) '(supply-depot supply-depot-lowered))
+                    (not (depot-already-supply-dropped? b))))
+             ally-bldgs)
+     < #:key (lambda (d)
+               (define dx (exact->inexact (hash-ref d 'x base-x)))
+               (define dy (exact->inexact (hash-ref d 'y base-y)))
+               (+ (if (depot-on-cam-fn? dx dy) 0.0 100.0) ; governor-param: prefer on-screen Depot
+                  (for/fold ([md 50.0]) ([oc (in-list sd-ready-oc-recs)])
+                    (min md (dist2d dx dy
+                                    (exact->inexact (hash-ref oc 'x base-x))
+                                    (exact->inexact (hash-ref oc 'y base-y)))))))))
+  (define raw-sd-dec (and (hash? ab-decs) (hash-ref ab-decs 'supply-drop #f)))
+  (define mule-pol-rt (and (hash? ab-decs) (hash-ref ab-decs 'mule-policy #f)))
+  (define sd-dec
+    (cond
+      [(and (terran-supply-drop-decision? raw-sd-dec)
+            (exact-positive-integer? (terran-supply-drop-decision-oc-tag raw-sd-dec))
+            (exact-positive-integer? (terran-supply-drop-decision-depot-tag raw-sd-dec))
+            (let ([d0 (hash-ref bldg-by-tag (terran-supply-drop-decision-depot-tag raw-sd-dec) #f)])
+              (and (hash? d0) (bldg-ready-fn? d0) (not (depot-already-supply-dropped? d0)))))
+       (define pref-dtag
+         (if (pair? sd-unbuffed-depot-recs)
+             (hash-ref (car sd-unbuffed-depot-recs) 'id (terran-supply-drop-decision-depot-tag raw-sd-dec))
+             (terran-supply-drop-decision-depot-tag raw-sd-dec)))
+       (define pref-otag
+         (if (pair? sd-ready-oc-recs)
+             (hash-ref (car sd-ready-oc-recs) 'id (terran-supply-drop-decision-oc-tag raw-sd-dec))
+             (terran-supply-drop-decision-oc-tag raw-sd-dec)))
+       (terran-supply-drop-decision pref-otag pref-dtag)]
+      [(and (>= sup-used sup-cap)
+            (> sup-cap 0) ; physics: > 0 active supply cap
+            (< sup-cap 192) ; pro-data: < 192 cap Supply Drop ceiling
+            (pair? sd-ready-oc-recs)
+            (pair? sd-unbuffed-depot-recs))
+       (define sd-oc-infos
+         (for/list ([oc (in-list sd-ready-oc-recs)])
+           (macro-oc-info (hash-ref oc 'id 0)
+                          (exact->inexact (hash-ref oc 'x base-x))
+                          (exact->inexact (hash-ref oc 'y base-y))
+                          (exact->inexact (hash-ref oc 'energy 0.0)))))
+       (define sd-dep-infos
+         (for/list ([d (in-list sd-unbuffed-depot-recs)])
+           (macro-depot-info (hash-ref d 'id 0)
+                             (if (eq? (b-type-sym d) 'supply-depot-lowered)
+                                 'supply-depot-lowered
+                                 'supply-depot)
+                             (exact->inexact (hash-ref d 'x base-x))
+                             (exact->inexact (hash-ref d 'y base-y))
+                             #t #f)))
+       (define sd-cloak-now?
+         (for/or ([eu (in-list enemy-units)] #:when (hash? eu))
+           (or (equal? (hash-ref eu 'cloak 0) 1) ; sc2-constant: 1 = Cloaked
+               (eq? (hash-ref eu 'burrowed? #f) #t))))
+       (evaluate-terran-supply-drop-policy
+        #:loop (min 20160 (max 4032 cur-loop)) ; governor-param: clamp frame so <3:00 and >15:00 blocks evaluate
+        #:supply-used sup-used
+        #:supply-cap sup-cap
+        #:ready-ocs sd-oc-infos
+        #:depots sd-dep-infos
+        #:under-pressure? (and (frame-perception? step-fp) (fp-enemy-near-th-26? step-fp))
+        #:cloak-seen? sd-cloak-now?
+        #:mule-policy mule-pol-rt)]
+      [else #f]))
+  (define active-sd-oc
+    (and (terran-supply-drop-decision? sd-dec)
+         (exact-positive-integer? (terran-supply-drop-decision-oc-tag sd-dec))
+         (exact-positive-integer? (terran-supply-drop-decision-depot-tag sd-dec))
+         (terran-supply-drop-decision-oc-tag sd-dec)))
+  (define active-sd-depot
+    (and active-sd-oc (terran-supply-drop-decision-depot-tag sd-dec)))
+
+  ;; MULE OC energy-reserve reconciliation (preserving fog-safe 50e Scan buffer!) + mineral patch selection
+  (define nuke-reserve-oc-tag
+    (and nuke-alert-active?
+         (pair? sd-ready-oc-recs)
+         (hash-ref (car sd-ready-oc-recs) 'id #f)))
+  (define mule-hard-blocked?
+    (and (terran-mule-policy-result? mule-pol-rt)
+         (terran-mule-policy-result-hard-blocked? mule-pol-rt)))
+  (define policy-reserved-scan-tags
+    (if (terran-mule-policy-result? mule-pol-rt)
+        (terran-mule-policy-result-proactive-scan-oc-tags mule-pol-rt)
+        '()))
+  (define multi-oc-stealth-reserve?
+    (or (and (terran-mule-policy-result? mule-pol-rt)
+             (> (exact->inexact (terran-mule-policy-result-proactive-scan-floor mule-pol-rt)) 100.0)) ; sc2-constant: > 100.0e DT/Prism dual-OC floor
+        (ormap (lambda (s) (> (owm-or-fp-enemy-count b-owm step-fp s) 0)) ; physics: > 0 confirmed/remembered enemy stealth unit or tech
+               '(ghost banshee dark-templar widow-mine widow-mine-burrowed
+                 lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                 ghost-academy dark-shrine lurker-den))
+        (for/or ([eu (in-list (append enemy-units enemy-bldgs))] #:when (hash? eu))
+          (or (equal? (hash-ref eu 'cloak 0) 1) ; sc2-constant: 1 = Cloaked
+              (eq? (hash-ref eu 'burrowed? #f) #t)
+              (memq (b-type-sym eu)
+                    '(ghost banshee dark-templar widow-mine widow-mine-burrowed
+                      lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                      ghost-academy dark-shrine lurker-den))))))
+  (define base-mule-tags (if (hash? ab-decs) (hash-ref ab-decs 'allowed-mule-oc-tags '()) '()))
+  (define mule-first-oc-tags
+    (if (and (or (< cur-loop 16128) ; pro-data: < 12:00 (16128f) MULE-first OC energy budget
+                 (< avail-min 3000)) ; physics: extend MULE-first past 12:00 while mineral bank < 3000M
+             (< avail-min 6000) ; physics: below 6000M maxout scan-preserve bank
+             (not mule-hard-blocked?)
+             (not nuke-alert-active?)
+             (>= (length sd-ready-oc-recs) 2)) ; physics: >= 2 ready OCs keep <= 1 non-stealth reserve OC (or multi-OC stealth reserve)
+        (let* ([sorted-ocs-en
+                (sort sd-ready-oc-recs >
+                      #:key (lambda (b) (exact->inexact (hash-ref b 'energy 0.0))))]
+               [top1-b (car sorted-ocs-en)]
+               [top1-tag (hash-ref top1-b 'id 0)]
+               [top1-en (exact->inexact (hash-ref top1-b 'energy 0.0))]
+               [other-unreserved-tags
+                (for/list ([b (in-list (cdr sorted-ocs-en))]
+                           #:when (or (not multi-oc-stealth-reserve?)
+                                      (not (memv (hash-ref b 'id 0) policy-reserved-scan-tags))
+                                      (>= (exact->inexact (hash-ref b 'energy 0.0)) 100.0))) ; sc2-constant: preserve fog-safe 50e Scan buffer on stealth-reserved OCs
+                  (hash-ref b 'id 0))]
+               [top1-ok? (or (memv top1-tag base-mule-tags)
+                             (>= top1-en 100.0))]) ; sc2-constant: >= 100e keeps 50e Scan buffer after 50e MULE
+          (remove-duplicates
+           (append (if top1-ok? (list top1-tag) '())
+                   other-unreserved-tags
+                   base-mule-tags)))
+        base-mule-tags))
+  (define mule-ocs
+    (filter (lambda (ot)
+              (define need-e
+                (+ 50.0 ; sc2-constant: 50.0e MULE calldown cost
+                   (if (or (equal? ot active-scan-oc) (equal? ot nuke-reserve-oc-tag)) 50.0 0.0) ; sc2-constant: +50.0e Scan / Nuke reserve
+                   (if (equal? ot active-sd-oc) 50.0 0.0))) ; sc2-constant: +50.0e Supply Drop reserve
+              (or (<= need-e 50.0)
+                  (let ([or-rec (hash-ref bldg-by-tag ot #f)])
+                    (and (hash? or-rec)
+                         (>= (exact->inexact (hash-ref or-rec 'energy 0.0)) need-e)))))
+            mule-first-oc-tags))
+  (define mule-oc-patch-pairs
+    (if (or (null? mule-ocs) (null? step-mps))
+        '()
+        (let* ([th-infos
+                (if (frame-perception? step-fp)
+                    (for/list ([th (in-list (frame-perception-ally-ths step-fp))])
+                      (macro-th-info (hash-ref th 'id 0)
+                                     (b-type-sym th)
+                                     (exact->inexact (hash-ref th 'x base-x))
+                                     (exact->inexact (hash-ref th 'y base-y))
+                                     (bldg-ready-fn? th)
+                                     #f))
+                    '())]
+               [e-infos
+                (for/list ([e (in-list enemy-units)] #:when (hash? e))
+                  (macro-enemy-info (b-type-sym e) 0
+                                    (exact->inexact (hash-ref e 'x 999.0))
+                                    (exact->inexact (hash-ref e 'y 999.0))
+                                    8.0 0 #f #f))])
+          (filter-map
+           (lambda (oc-tag)
+             (define oc-rec (hash-ref bldg-by-tag oc-tag #f))
+             (define ox (exact->inexact (if oc-rec (hash-ref oc-rec 'x base-x) base-x)))
+             (define oy (exact->inexact (if oc-rec (hash-ref oc-rec 'y base-y) base-y)))
+             (define m-infos
+               (for/list ([mp (in-list step-mps)]
+                          #:when (and (> (hash-ref mp 'id 0) 0) ; physics: positive mineral tag
+                                      (let ([mpx (exact->inexact (hash-ref mp 'x ox))]
+                                            [mpy (exact->inexact (hash-ref mp 'y oy))])
+                                        (not (ormap (lambda (np) (<= (dist2d mpx mpy (car np) (cdr np)) 13.0)) ; physics: 13.0t Nuke keep-out
+                                                    active-nuke-pts)))))
+                 (macro-mineral-info (hash-ref mp 'id 0)
+                                     (exact->inexact (hash-ref mp 'x ox))
+                                     (exact->inexact (hash-ref mp 'y oy))
+                                     (let ([mc (or (hash-ref mp 'mineral-contents #f)
+                                                   (hash-ref mp 'minerals 1500))])
+                                       (if (and (exact-integer? mc) (>= mc 0)) mc 1500))
+                                     #t)))
+             (define mp-tag (select-safe-mule-mineral-patch-tag ox oy th-infos m-infos e-infos))
+             (and (exact-positive-integer? mp-tag)
+                  (cons oc-tag mp-tag)))
+           mule-ocs))))
+  (terran-orbital-step-plan
+   uphill-reserve-oc-tag-rt
+   active-scan-oc
+   scan-dec
+   active-sd-oc
+   active-sd-depot
+   mule-oc-patch-pairs))
 
 ;; -----------------------------------------------------------------------------
 ;; 4. Safe MULE Mineral Patch Selector

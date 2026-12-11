@@ -601,57 +601,90 @@
     [(ormap (lambda (s) (has-upgrade-sym? upgs s)) s1) 1.0] ; physics: +1 upgrade tier
     [else 0.0]))
 
+(define (unit-record-explicit-upgrades rec prof)
+  (define h (if (fp-entry? rec) (fp-entry-unit rec) rec))
+  (if (not (hash? h))
+      (values 0.0 0.0)
+      (let* ([atk (clamp-fl (to-fl (or (hash-ref h 'attack-upgrade-level #f)
+                                       (hash-ref h 'atk-upg #f)
+                                       0.0)
+                                   0.0)
+                            0.0 3.0)] ; physics: SC2 0..3 weapon upgrade tier
+             [arm0 (clamp-fl (to-fl (or (hash-ref h 'armor-upgrade-level #f)
+                                        (hash-ref h 'arm-upg #f)
+                                        0.0)
+                                    0.0)
+                             0.0 3.0)] ; physics: SC2 0..3 armor upgrade tier
+             [sh0 (clamp-fl (to-fl (or (hash-ref h 'shield-upgrade-level #f)
+                                       (hash-ref h 'sh-upg #f)
+                                       0.0)
+                                   0.0)
+                            0.0 3.0)] ; physics: SC2 0..3 plasma shield upgrade tier
+             [mhp (sim-unit-profile-max-hp prof)]
+             [msh (sim-unit-profile-max-shield prof)]
+             [tot (flmax 1.0 (fl+ mhp msh))]
+             [eff-arm (if (and (fl> msh 0.0) (fl> sh0 arm0))
+                          (fl/ (fl+ (fl* mhp arm0) (fl* msh sh0)) tot)
+                          arm0)])
+        (values atk eff-arm))))
+
 (define (upgrade-levels-for-unit unit-or-prof upgs)
+  (define prof
+    (cond
+      [(sim-unit-profile? unit-or-prof) unit-or-prof]
+      [(symbol? unit-or-prof) (lookup-sim-unit-profile unit-or-prof)]
+      [else (lookup-sim-unit-profile (u-sym unit-or-prof))]))
+  (define-values (rec-w rec-a)
+    (if (or (hash? unit-or-prof) (fp-entry? unit-or-prof))
+        (unit-record-explicit-upgrades unit-or-prof prof)
+        (values 0.0 0.0)))
   (cond
-    [(not (pair? upgs)) (values 0.0 0.0)]
+    [(not (pair? upgs)) (values rec-w rec-a)]
     [else
-     (define prof
-       (cond
-         [(sim-unit-profile? unit-or-prof) unit-or-prof]
-         [(symbol? unit-or-prof) (lookup-sim-unit-profile unit-or-prof)]
-         [else (lookup-sim-unit-profile (u-sym unit-or-prof))]))
      (define sym (sim-unit-profile-sym prof))
      (define fly? (sim-unit-profile-flying? prof))
-     (cond
-       [fly?
-        (values (max-upg-tier upgs
-                              '(terran-ship-weapons-1 protoss-air-weapons-1 zerg-flyer-weapons-1 zerg-flyer-attacks-1)
-                              '(terran-ship-weapons-2 protoss-air-weapons-2 zerg-flyer-weapons-2 zerg-flyer-attacks-2)
-                              '(terran-ship-weapons-3 protoss-air-weapons-3 zerg-flyer-weapons-3 zerg-flyer-attacks-3))
-                (max-upg-tier upgs
-                              '(terran-vehicle-and-ship-plating-1 terran-ship-plating-1 terran-ship-armor-1
-                                protoss-air-armor-1 zerg-flyer-armor-1 zerg-flyer-carapace-1)
-                              '(terran-vehicle-and-ship-plating-2 terran-ship-plating-2 terran-ship-armor-2
-                                protoss-air-armor-2 zerg-flyer-armor-2 zerg-flyer-carapace-2)
-                              '(terran-vehicle-and-ship-plating-3 terran-ship-plating-3 terran-ship-armor-3
-                                protoss-air-armor-3 zerg-flyer-armor-3 zerg-flyer-carapace-3)))]
-       [else
-        (define w
-          (cond
-            [(memq sym '(zergling baneling baneling-burrowed ultralisk broodling))
-             (max-upg-tier upgs '(zerg-melee-weapons-1 zerg-melee-attacks-1)
-                                '(zerg-melee-weapons-2 zerg-melee-attacks-2)
-                                '(zerg-melee-weapons-3 zerg-melee-attacks-3))]
-            [(memq sym '(roach ravager hydralisk lurker lurker-burrowed queen swarm-host swarm-host-burrowed locust locust-mp))
-             (max-upg-tier upgs '(zerg-missile-weapons-1 zerg-missile-attacks-1 missile-attacks-1)
-                                '(zerg-missile-weapons-2 zerg-missile-attacks-2)
-                                '(zerg-missile-weapons-3 zerg-missile-attacks-3))]
-            [else
-             (max-upg-tier upgs '(terran-infantry-weapons-1 infantry-weapons-1 terran-vehicle-weapons-1 vehicle-weapons-1
-                                  protoss-ground-weapons-1 ground-weapons-1 zerg-melee-weapons-1 zerg-missile-weapons-1)
-                                '(terran-infantry-weapons-2 terran-vehicle-weapons-2 protoss-ground-weapons-2
-                                  zerg-melee-weapons-2 zerg-missile-weapons-2)
-                                '(terran-infantry-weapons-3 terran-vehicle-weapons-3 protoss-ground-weapons-3
-                                  zerg-melee-weapons-3 zerg-missile-weapons-3))]))
-        (define base-a
-          (max-upg-tier upgs '(terran-infantry-armor-1 infantry-armor-1 terran-vehicle-and-ship-plating-1 terran-vehicle-plating-1
-                               protoss-ground-armor-1 ground-armor-1 zerg-ground-armor-1 zerg-ground-carapace-1 ground-carapace-1)
-                             '(terran-infantry-armor-2 terran-vehicle-and-ship-plating-2 terran-vehicle-plating-2
-                               protoss-ground-armor-2 zerg-ground-armor-2 zerg-ground-carapace-2)
-                             '(terran-infantry-armor-3 terran-vehicle-and-ship-plating-3 terran-vehicle-plating-3
-                               protoss-ground-armor-3 zerg-ground-armor-3 zerg-ground-carapace-3)))
-        (define chit-a (if (and (eq? sym 'ultralisk) (has-upgrade-sym? upgs 'chitinous-plating)) 2.0 0.0)) ; physics: Chitinous +2 armor
-        (values w (fl+ base-a chit-a))])]))
+     (define-values (list-w list-a)
+       (cond
+         [fly?
+          (values (max-upg-tier upgs
+                                '(terran-ship-weapons-1 protoss-air-weapons-1 zerg-flyer-weapons-1 zerg-flyer-attacks-1)
+                                '(terran-ship-weapons-2 protoss-air-weapons-2 zerg-flyer-weapons-2 zerg-flyer-attacks-2)
+                                '(terran-ship-weapons-3 protoss-air-weapons-3 zerg-flyer-weapons-3 zerg-flyer-attacks-3))
+                  (max-upg-tier upgs
+                                '(terran-vehicle-and-ship-plating-1 terran-ship-plating-1 terran-ship-armor-1
+                                  protoss-air-armor-1 zerg-flyer-armor-1 zerg-flyer-carapace-1)
+                                '(terran-vehicle-and-ship-plating-2 terran-ship-plating-2 terran-ship-armor-2
+                                  protoss-air-armor-2 zerg-flyer-armor-2 zerg-flyer-carapace-2)
+                                '(terran-vehicle-and-ship-plating-3 terran-ship-plating-3 terran-ship-armor-3
+                                  protoss-air-armor-3 zerg-flyer-armor-3 zerg-flyer-carapace-3)))]
+         [else
+          (define w
+            (cond
+              [(memq sym '(zergling baneling baneling-burrowed ultralisk broodling))
+               (max-upg-tier upgs '(zerg-melee-weapons-1 zerg-melee-attacks-1)
+                                  '(zerg-melee-weapons-2 zerg-melee-attacks-2)
+                                  '(zerg-melee-weapons-3 zerg-melee-attacks-3))]
+              [(memq sym '(roach ravager hydralisk lurker lurker-burrowed queen swarm-host swarm-host-burrowed locust locust-mp))
+               (max-upg-tier upgs '(zerg-missile-weapons-1 zerg-missile-attacks-1 missile-attacks-1)
+                                  '(zerg-missile-weapons-2 zerg-missile-attacks-2)
+                                  '(zerg-missile-weapons-3 zerg-missile-attacks-3))]
+              [else
+               (max-upg-tier upgs '(terran-infantry-weapons-1 infantry-weapons-1 terran-vehicle-weapons-1 vehicle-weapons-1
+                                    protoss-ground-weapons-1 ground-weapons-1 zerg-melee-weapons-1 zerg-missile-weapons-1)
+                                  '(terran-infantry-weapons-2 terran-vehicle-weapons-2 protoss-ground-weapons-2
+                                    zerg-melee-weapons-2 zerg-missile-weapons-2)
+                                  '(terran-infantry-weapons-3 terran-vehicle-weapons-3 protoss-ground-weapons-3
+                                    zerg-melee-weapons-3 zerg-missile-weapons-3))]))
+          (define base-a
+            (max-upg-tier upgs '(terran-infantry-armor-1 infantry-armor-1 terran-vehicle-and-ship-plating-1 terran-vehicle-plating-1
+                                 protoss-ground-armor-1 ground-armor-1 zerg-ground-armor-1 zerg-ground-carapace-1 ground-carapace-1)
+                               '(terran-infantry-armor-2 terran-vehicle-and-ship-plating-2 terran-vehicle-plating-2
+                                 protoss-ground-armor-2 zerg-ground-armor-2 zerg-ground-carapace-2)
+                               '(terran-infantry-armor-3 terran-vehicle-and-ship-plating-3 terran-vehicle-plating-3
+                                 protoss-ground-armor-3 zerg-ground-armor-3 zerg-ground-carapace-3)))
+          (define chit-a (if (and (eq? sym 'ultralisk) (has-upgrade-sym? upgs 'chitinous-plating)) 2.0 0.0)) ; physics: Chitinous +2 armor
+          (values w (fl+ base-a chit-a))]))
+     (values (flmax rec-w list-w) (flmax rec-a list-a))]))
 
 (define (side-has-detection-near? units bldgs ref-x ref-y allow-scan-or-rev?)
   (or allow-scan-or-rev?
@@ -1129,14 +1162,37 @@
   (define a-gnd-cnt0 0.0)
   (define e-gnd-cnt0 0.0)
 
+  (define (build-explicit-upg-map recs)
+    (if (not (pair? recs))
+        #f
+        (let ([ht #f])
+          (for ([r (in-list recs)])
+            (define s (u-sym r))
+            (unless (eq? s 'unknown)
+              (define p (lookup-sim-unit-profile s))
+              (define-values (rw ra) (unit-record-explicit-upgrades r p))
+              (when (or (fl> rw 0.0) (fl> ra 0.0))
+                (unless ht (set! ht (make-hasheq)))
+                (define prev (hash-ref ht s #f))
+                (hash-set! ht s (if prev
+                                    (cons (flmax rw (car prev)) (flmax ra (cdr prev)))
+                                    (cons rw ra))))))
+          ht)))
+  (define a-rec-upgs (build-explicit-upg-map ally-units))
+  (define e-rec-upgs (build-explicit-upg-map enemy-units))
+
   (for ([i (in-range na)])
     (define b (vector-ref a-vec i))
     (define p (sim-bucket-prof b))
+    (define psym (sim-unit-profile-sym p))
     (define fcnt (exact->inexact (sim-bucket-count0 b)))
-    (define bio-hp (if (eq? (sim-unit-profile-sym p) 'bunker) (fl* fcnt SIM-BUNKER-LOADED-BIO-HP) 0.0))
+    (define bio-hp (if (eq? psym 'bunker) (fl* fcnt SIM-BUNKER-LOADED-BIO-HP) 0.0))
     (define ehp (fl+ (sim-bucket-hp-tot0 b) (fl+ (sim-bucket-sh-tot0 b) bio-hp)))
     (define v (fl* fcnt (sim-unit-profile-value p)))
-    (define-values (uw ua) (upgrade-levels-for-unit p a-upgs))
+    (define-values (uw0 ua0) (upgrade-levels-for-unit p a-upgs))
+    (define rec-pair (and a-rec-upgs (hash-ref a-rec-upgs psym #f)))
+    (define uw (if rec-pair (flmax uw0 (car rec-pair)) uw0))
+    (define ua (if rec-pair (flmax ua0 (cdr rec-pair)) ua0))
     (flvector-set! a-ehp0 i (flmax 1.0 ehp))
     (flvector-set! a-val  i v)
     (flvector-set! a-spd  i (effective-bucket-speed p a-upgs on-creep?))
@@ -1150,18 +1206,22 @@
   (for ([j (in-range ne)])
     (define b (vector-ref e-vec j))
     (define p (sim-bucket-prof b))
+    (define psym (sim-unit-profile-sym p))
     (define fcnt (exact->inexact (sim-bucket-count0 b)))
-    (define bio-hp (if (eq? (sim-unit-profile-sym p) 'bunker) (fl* fcnt SIM-BUNKER-LOADED-BIO-HP) 0.0))
+    (define bio-hp (if (eq? psym 'bunker) (fl* fcnt SIM-BUNKER-LOADED-BIO-HP) 0.0))
     (define ehp (fl+ (sim-bucket-hp-tot0 b) (fl+ (sim-bucket-sh-tot0 b) bio-hp)))
     (define v (fl* fcnt (sim-unit-profile-value p)))
-    (define-values (uw ua) (upgrade-levels-for-unit p e-upgs))
+    (define-values (uw0 ua0) (upgrade-levels-for-unit p e-upgs))
+    (define rec-pair (and e-rec-upgs (hash-ref e-rec-upgs psym #f)))
+    (define uw (if rec-pair (flmax uw0 (car rec-pair)) uw0))
+    (define ua (if rec-pair (flmax ua0 (cdr rec-pair)) ua0))
     (flvector-set! e-ehp0 j (flmax 1.0 ehp))
     (flvector-set! e-val  j v)
     (flvector-set! e-spd  j (effective-bucket-speed p e-upgs #f))
     (flvector-set! e-wvec j uw)
     (flvector-set! e-avec j ua)
     (set! e-tot-val0 (fl+ e-tot-val0 v))
-    (when (eq? (sim-unit-profile-sym p) 'queen)
+    (when (eq? psym 'queen)
       (set! n-e-queens (+ n-e-queens (sim-bucket-count0 b))))
     (unless (sim-bucket-flying? b)
       (set! e-gnd-cnt0 (fl+ e-gnd-cnt0 fcnt))))
@@ -1299,8 +1359,79 @@
             (fl+ min-pair-d0 (flmin max-depth-slack (flmax 0.0 (fl- raw-d min-pair-d0))))
             raw-d))
       (flvector-set! comp-dist idx cd)))
+  ;; Detect un-mustered trickle or 10..15.5t poke-bleed deadzone exposure against enemy Tempests
+  (define-values (e-tempest-cnt e-tempest-wx e-tempest-wy e-tempest-wsum)
+    (for/fold ([tc 0] [twx 0.0] [twy 0.0] [tws 0.0]) ([j (in-range ne)])
+      (define bj (vector-ref e-vec j))
+      (if (eq? (sim-unit-profile-sym (sim-bucket-prof bj)) 'tempest)
+          (let* ([cj (sim-bucket-count0 bj)]
+                 [vj (flmax 1.0 (flvector-ref e-val j))])
+            (values (+ tc cj)
+                    (fl+ twx (fl* vj (sim-bucket-cx bj)))
+                    (fl+ twy (fl* vj (sim-bucket-cy bj)))
+                    (fl+ tws vj)))
+          (values tc twx twy tws))))
+  (define tempest-poke-bleed?
+    (if (not (and (>= e-tempest-cnt 1) (> na 0) (fl> e-tempest-wsum 0.0)))
+        #f
+        (let* ([tcx (fl/ e-tempest-wx e-tempest-wsum)]
+               [tcy (fl/ e-tempest-wy e-tempest-wsum)]
+               [max-ally-aa-or-gnd-rng
+                (for/fold ([mr 0.0]) ([i (in-range na)])
+                  (define pi (sim-bucket-prof (vector-ref a-vec i)))
+                  (flmax mr (flmax (sim-unit-profile-gnd-range pi) (sim-unit-profile-air-range pi))))]
+               [cohesion-and-min-d
+                (if (pair? ally-units)
+                    (let ([u-ds
+                           (for/fold ([acc '()]) ([u (in-list ally-units)])
+                             (define s (u-sym u))
+                             (define p (lookup-sim-unit-profile s))
+                             (if (or (u-hallucination? u)
+                                     (memq s '(scv probe drone observer overseer warp-prism medivac)))
+                                 acc
+                                 (let-values ([(ux uy) (u-xy u tcx tcy)])
+                                   (define dx (fl- ux tcx))
+                                   (define dy (fl- uy tcy))
+                                   (define ud (flsqrt (fl+ (fl* dx dx) (fl* dy dy))))
+                                   (cons (cons ud (flmax 25.0 (sim-unit-profile-value p))) acc))))])
+                      (if (null? u-ds)
+                          (cons 1.0 999.0)
+                          (let* ([vd (for/fold ([md 999.0]) ([pr (in-list u-ds)]) (flmin md (car pr)))]
+                                 [tot-v (for/fold ([sv 0.0]) ([pr (in-list u-ds)]) (fl+ sv (cdr pr)))]
+                                 [in-v (for/fold ([iv 0.0]) ([pr (in-list u-ds)])
+                                         (if (fl<= (car pr) (fl+ vd 8.5)) ; physics: 8.5t cohesive dive wave depth behind vanguard
+                                             (fl+ iv (cdr pr))
+                                             iv))])
+                            (cons (fl/ in-v (flmax 1.0 tot-v)) vd))))
+                    (let* ([min-bd
+                            (for/fold ([md 999.0]) ([i (in-range na)])
+                              (define bi (vector-ref a-vec i))
+                              (define dx (fl- (sim-bucket-cx bi) tcx))
+                              (define dy (fl- (sim-bucket-cy bi) tcy))
+                              (flmin md (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))]
+                           [max-bd
+                            (for/fold ([xd 0.0]) ([i (in-range na)])
+                              (define bi (vector-ref a-vec i))
+                              (define dx (fl- (sim-bucket-cx bi) tcx))
+                              (define dy (fl- (sim-bucket-cy bi) tcy))
+                              (flmax xd (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))]
+                           [max-spr
+                            (for/fold ([ms 0.0]) ([i (in-range na)])
+                              (flmax ms (sim-bucket-spread (vector-ref a-vec i))))])
+                      (cons (if (or (fl> (fl- max-bd min-bd) 8.5) (fl>= max-spr 5.0)) 0.55 1.0) ; physics: >8.5t band gap or >=5.0t spread signals trickle
+                            min-bd)))]
+               [coh-frac (car cohesion-and-min-d)]
+               [min-td (cdr cohesion-and-min-d)]
+               [in-poke-deadzone? (and (fl>= min-td 9.5) (fl<= min-td 15.8))]) ; physics: 9.5..15.8t Tempest free-shot poke deadzone
+          (and (fl< max-ally-aa-or-gnd-rng 13.5) ; physics: shorter-range (<13.5t) chargers outranged by 14.0t Tempest
+               (or (and (fl<= min-td 16.5) (fl< coh-frac 0.80)) ; pro-data: <80% cohort cohesion inside <=16.5t Tempest envelope trickles
+                   (and in-poke-deadzone?
+                        (fl> e-heal-hps 0.0) ; physics: Shield Battery / active sustain backing Tempest poke line
+                        (or (fl< coh-frac 0.80)
+                            (fl< a-tot-val0 (fl* 1.12 (flmax 1.0 e-tot-val0)))))))))) ; governor-param: <1.12x sub-parity poke into Battery-Tempest
+
   (define eff-commit-shift
-    (if (or (= na 0) (= ne 0))
+    (if (or (= na 0) (= ne 0) (and tempest-poke-bleed? (not distant-march?)))
         0.0
         (flmax 0.0
                (for/fold ([ms 9999.0]) ([idx (in-range (* na ne))])
@@ -1391,7 +1522,7 @@
           a-heal-hps a-aoe-imp a-disables
           e-heal-hps e-aoe-imp ally-escape-speed
           pair-dist-commit ae-prd ea-prd
-          frontal-siege-charge? max-ent-rng))
+          frontal-siege-charge? max-ent-rng tempest-poke-bleed?))
 
 (define (run-rollout-trajectory mode pre)
   (define na        (vector-ref pre 0))
@@ -1425,6 +1556,7 @@
   (define ea-prd    (vector-ref pre 28))
   (define frontal-siege-charge? (vector-ref pre 29))
   (define max-ent-rng (vector-ref pre 30))
+  (define tempest-poke-bleed? (vector-ref pre 31))
 
   (define a-ehp (flvector-copy a-ehp0))
   (define e-ehp (flvector-copy e-ehp0))
@@ -1537,19 +1669,25 @@
                   [else
                    (vector-set! bucket-fired-vec i #t)
                    (define frontal-surf-mult
-                     (if (and frontal-siege-charge? (not (sim-bucket-flying? bi)) (fl<= best-rng 7.0))
-                         0.88 ; physics: single-angle frontal column firing-surface congestion into entrenched siege zone
-                         1.0))
+                     (cond
+                       [(and tempest-poke-bleed? (fl<= best-rng 9.5)) ; physics: <=9.5t fragmented/poking chargers dribbling into 14.0t Tempest
+                        0.80] ; physics: 0.80x piecemeal trickle firing-surface loss into Tempest focus-fire
+                       [(and frontal-siege-charge? (not (sim-bucket-flying? bi)) (fl<= best-rng 7.0))
+                        0.88] ; physics: single-angle frontal column firing-surface congestion into entrenched siege zone
+                       [else 1.0]))
                    (define step-dmg (fl* eff-n (fl* best-dps (fl* spl (fl* frontal-surf-mult SIM-STEP-DT-SEC)))))
                    (flvector-set! dmg-to-e best-j (fl+ (flvector-ref dmg-to-e best-j) step-dmg))])]
                [else
                 (define frontal-close-mult
-                  (if (and frontal-siege-charge?
-                           (not (sim-bucket-flying? bi))
-                           (fl<= best-rng 7.0) ; physics: <=7.0t short-range ground charger funneling through siege zone
-                           (fl<= d (fl+ max-ent-rng 1.5))) ; physics: inside entrenched Tank/Lurker/Liberator fire envelope
-                      0.88 ; physics: frontal body-blocking/pathing slowdown under entrenched artillery/zone fire
-                      1.0))
+                  (cond
+                    [(and tempest-poke-bleed? (fl<= best-rng 9.5) (fl<= d 16.5)) ; physics: <=16.5t Tempest poke-bleed deadzone
+                     0.82] ; physics: staggered poke-kite closing bleed under 14.0t Kinetic Overload volleys
+                    [(and frontal-siege-charge?
+                          (not (sim-bucket-flying? bi))
+                          (fl<= best-rng 7.0) ; physics: <=7.0t short-range ground charger funneling through siege zone
+                          (fl<= d (fl+ max-ent-rng 1.5))) ; physics: inside entrenched Tank/Lurker/Liberator fire envelope
+                     0.88] ; physics: frontal body-blocking/pathing slowdown under entrenched artillery/zone fire
+                    [else 1.0]))
                 (define step-close (fl* (flvector-ref a-spd i) (fl* frontal-close-mult SIM-STEP-DT-SEC)))
                 (for ([j (in-range ne)])
                   (define idx (+ row j))
@@ -1565,7 +1703,7 @@
              (and (fl> (flvector-ref e-ehp k) 0.0)
                   (memq (sim-unit-profile-sym (sim-bucket-prof (vector-ref e-vec k)))
                         '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed liberator-ag
-                          planetary-fortress bunker photon-cannon))))))
+                          planetary-fortress bunker photon-cannon tempest))))))
     (for ([j (in-range ne)])
       (define ehp-j (flvector-ref e-ehp j))
       (when (fl> ehp-j 0.0)
@@ -1604,11 +1742,14 @@
               [(and (fl<= d best-rng) (not tank-deadzone?))
                (define base-spl (flvector-ref e-spl j))
                (define spl
-                 (if (and commit?
-                          frontal-siege-charge?
-                          (memq sym-j '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed)))
-                     (flmin 5.0 (fl* base-spl 1.18)) ; physics: 1.18x frontal-column clumping amplification for Siege Tank / Lurker splash
-                     base-spl))
+                 (cond
+                   [(and commit? tempest-poke-bleed? (eq? sym-j 'tempest))
+                    (fl* base-spl 1.22)] ; physics: 1.22x Tempest Kinetic Overload focus-snipe concentration on trickling/poking targets
+                   [(and commit?
+                         frontal-siege-charge?
+                         (memq sym-j '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed)))
+                    (flmin 5.0 (fl* base-spl 1.18))] ; physics: 1.18x frontal-column clumping amplification for Siege Tank / Lurker splash
+                   [else base-spl]))
                (cond
                  [(eq? sym-j 'baneling)
                   (define det-dmg (fl* n-alive (fl* 35.0 spl)))
@@ -2133,10 +2274,15 @@
               has-pf?)) ; physics: Planetary Fortress 1500-HP 3-armor splash fortification
         ;; Critical-Mass Standoff Law: stage strictly outside max_enemy_weapon_range + 4.5..5.0t
         ;; (>= 18.5..19.0t vs range-14 Tempests, >= 17.5..18.0t vs range-13 Sieged Tanks) so enemy gets zero free pokes!
+        (define has-enemy-tempest?
+          (for/or ([eb (in-list e-buckets)])
+            (eq? (sim-unit-profile-sym (sim-bucket-prof eb)) 'tempest)))
         (define standoff-r
           (cond
             [mass-cap-or-siege?
              (flmax 18.0 (fl+ max-standoff-threat-rng 5.0))] ; physics: >= max_rng + 5.0t (>=19.0t vs Tempest, >=18.0t vs Tank)
+            [has-enemy-tempest?
+             (flmax 16.5 (fl+ max-standoff-threat-rng 2.5))] ; physics: >=16.5t safe muster clearance outside 14.0t Tempest Kinetic Overload
             [(fl>= max-enemy-rng 9.0) ; physics: >= 9.0t long-range siege/capital artillery envelope
              (flmax 16.5 (fl+ max-enemy-rng 4.5))] ; physics: >= max_rng + 4.5t outside 10-14t Tempest/Tank range + spread
             [else
@@ -2320,9 +2466,10 @@
                    (let* ([dx (fl- (sim-bucket-cx ab) (sim-bucket-cx eb))]
                           [dy (fl- (sim-bucket-cy ab) (sim-bucket-cy eb))]
                           [d (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))]
-                          [ring (if (fl>= erng 9.0) ; physics: >= 9.0t artillery danger ring = max_enemy_rng + 2.0t
-                                    (fl+ erng 2.0)
-                                    (fl+ erng 0.5))])
+                          [ring (cond
+                                  [(eq? esym 'tempest) 16.5] ; physics: 16.5t Tempest 14.0t Kinetic Overload + step-poke danger envelope
+                                  [(fl>= erng 9.0) (fl+ erng 2.0)] ; physics: >= 9.0t artillery danger ring = max_enemy_rng + 2.0t
+                                  [else (fl+ erng 0.5)])])
                      (fl<= d ring))))))
 
         ;; Mobile pursuit check: whether a predominantly mobile enemy force can close onto us within 18.0t
@@ -2602,6 +2749,7 @@
         (define siege-breaker-perimeter-poke?
           (and has-fortification-or-siege?
                (fl>= max-ally-poke-rng 8.0) ; physics: >= 8.0t long-range siege-breaker present
+               (not (and has-enemy-tempest? (fl< max-ally-poke-rng 13.5))) ; physics: <13.5t units cannot safely perimeter-poke 14.0t Tempests
                (or (fl> min-enemy-weapon-margin 0.25) ; physics: outside enemy weapon fire inside danger buffer
                    (and (fl>= max-ally-poke-rng (fl- max-enemy-rng 0.5)) ; physics: siege-breaker matches/outranges fortification
                         (fl>= min-enemy-weapon-margin -0.75) ; physics: grazing perimeter

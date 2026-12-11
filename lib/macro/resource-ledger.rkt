@@ -18,6 +18,7 @@
          racket/math
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
+         "../opponent-world-model.rkt"
          "../neural/goal-cortex.rkt"
          "macro-types.rkt"
          "tech-dag.rkt")
@@ -71,6 +72,7 @@
 (define *ledger-crisis-preempt-table* (make-weak-hasheq))
 (define *ledger-neural-directive-table* (make-weak-hasheq))
 (define *ledger-at-max-supply-cap-table* (make-weak-hasheq))
+(define *ledger-step-input-table* (make-weak-hasheq))
 (define *stoich-hysteresis-table* (make-weak-hasheq))
 (define *stale-short-slot-wait-table* (make-weak-hasheq))
 (define *ledger-stale-slots-table* (make-weak-hasheq))
@@ -424,6 +426,7 @@
      '()))
   (when (>= (macro-step-input-supply-cap input) SC2-MAX-SUPPLY)
     (hash-set! *ledger-at-max-supply-cap-table* ledger #t))
+  (hash-set! *ledger-step-input-table* ledger input)
   (when state-key
     (define since-ht (hash-ref! *stale-short-slot-wait-table* state-key make-hasheq))
     (define stale-ht (make-hasheq))
@@ -604,69 +607,119 @@
        (let ([m-after (exact->inexact (- avail-m mb))]
              [g-after (exact->inexact (- avail-g gb))]
              [locked-per-slot (make-hasheq)])
-         (for/and ([r (in-list (resource-ledger-reservations ledger))])
-           (define r-req (ledger-reservation-req r))
-           (define r-slot (ledger-request-producer-slot r-req))
-           (define r-used (* (ledger-request-count r-req) (slot-units-per-item r-req)))
-           (define tau-j (ledger-reservation-eta-fund-sec r))
-           (when (ledger-reservation-locks-slot? r)
-             (hash-set! locked-per-slot r-slot (+ r-used (hash-ref locked-per-slot r-slot 0))))
-
-           ;; T0-survival emergency actions may preempt lower-tier reservations, EXCEPT
-           ;; T1-core tech/enabler reservations (`armory`, `cybernetics-core`, `lair`, etc.)
-           ;; unless `imminent-home-danger?` with `army_parity < 0.85` (`ledger-crisis-preempt?`)
-           ;; or hard 0-supply deadlock (`'supply-unblock`). AA tech unlock structures remain
-           ;; protected from crisis preemption so outer air/siege pokes never raid AA escrow.
-           (define r-aa-tech-protected?
-             (and (memq (ledger-request-id r-req)
-                        '(fleet-beacon stargate spire greater-spire hydralisk-den lair hive
-                          starport starport-techlab fusion-core armory cybernetics-core))
-                  (not (eq? (ledger-request-reason req) 'supply-unblock))))
-           (define t1-tech-protected?
-             (and (eq? (ledger-request-tier r-req) 'T1-core)
-                  (memq (ledger-request-action-kind r-req) '(build morph-bldg addon research))
-                  (not (eq? (ledger-request-reason req) 'supply-unblock))
-                  (or r-aa-tech-protected?
-                      (not (ledger-crisis-preempt? ledger)))))
+         (let loop-resv ([rs (resource-ledger-reservations ledger)]
+                         [bypassed-cm 0.0])
            (cond
-             [(and (eq? tier-b 'T0-survival)
-                   (not (eq? (ledger-request-tier r-req) 'T0-survival))
-                   (not t1-tech-protected?))
-              #t]
+             [(null? rs) #t]
              [else
-              ;; 1. Slot Duration Non-Interference (`worker` slot has db = 0.0 and abundance)
-              (define rem-on-rslot (remaining-slots-after-commit slots slot-b used-slots r-slot))
+              (define r (car rs))
+              (define r-req (ledger-reservation-req r))
+              (define r-slot (ledger-request-producer-slot r-req))
+              (define r-used (* (ledger-request-count r-req) (slot-units-per-item r-req)))
+              (define tau-j (ledger-reservation-eta-fund-sec r))
+              (define cm-raw (ledger-reservation-cum-min-needed r))
+              (define cg-raw (ledger-reservation-cum-gas-needed r))
+              (define m-j (exact->inexact (ledger-request-min-cost r-req)))
+              (define g-j (ledger-request-gas-cost r-req))
+              (define cm-before-j (max 0.0 (- cm-raw bypassed-cm)))
+              (define wm-j (resource-wait-sec cm-before-j avail-m m-rate))
+              (define wg-j (resource-wait-sec cg-raw avail-g g-rate))
+              ;; Cross-resource gas-locking-minerals bypass: a 0-gas candidate (`gb = 0`) is not
+              ;; starved by an ahead reservation `j` that is strictly gas-bottlenecked
+              ;; (`wg_j > max(3.5, wm_j + 2.5)`).
+              (define gas-bottlenecked-j?
+                (and (= gb 0)
+                     (> g-j 0)
+                     (> wg-j (max 3.5 (+ wm-j 2.5))))) ; physics: > 3.5s gas wait & > 2.5s slower than minerals
               (define cur-on-rslot (ht-int slots r-slot 0))
-              (define touches-rslot? (< rem-on-rslot cur-on-rslot))
-              (define needed-locks (hash-ref locked-per-slot r-slot 0))
-              (define slot-ok?
-                (or (not touches-rslot?)
-                    (eq? r-slot 'worker)
-                    (>= rem-on-rslot needed-locks)
-                    (<= db (+ tau-j 1e-9))))
+              (define multi-slot-pool?
+                (memq r-slot '(larva warp-gate gateway barracks
+                               barracks-reactor barracks-naked
+                               factory-reactor factory-naked
+                               starport-reactor starport-naked
+                               townhall-any townhall)))
+              (when (ledger-reservation-locks-slot? r)
+                (define eff-r-lock
+                  (cond
+                    [(and gas-bottlenecked-j? multi-slot-pool? (>= cur-on-rslot 2))
+                     0] ; physics: >= 2 free multi-slot / Reactor / WarpGate / Larva slots stay open while gas waits
+                    [(and gas-bottlenecked-j? (>= cur-on-rslot 2))
+                     (min 1 r-used)] ; physics: keep at most 1 TechLab or singleton slot reserved while gas waits
+                    [else r-used]))
+                (when (> eff-r-lock 0)
+                  (hash-set! locked-per-slot r-slot (+ eff-r-lock (hash-ref locked-per-slot r-slot 0)))))
 
-              ;; 2. Zero-Delay Resource Slack (`eta_after <= eta_before`)
-              (define cm (ledger-reservation-cum-min-needed r))
-              (define cg (ledger-reservation-cum-gas-needed r))
-              (define min-ok?
-                (cond
-                  [(or (= mb 0) (<= cm 0.0)) #t]
-                  [(<= tau-j MACRO-ANTI-ZENO-LOCK-SEC)
-                   (>= (+ m-after 1e-9) cm)]
-                  [(<= m-rate 1e-9)
-                   (>= (+ m-after 1e-9) cm)]
-                  [else
-                   (>= (+ m-after (* m-rate tau-j) 1e-6) cm)]))
-              (define gas-ok?
-                (cond
-                  [(or (= gb 0) (<= cg 0.0)) #t]
-                  [(<= tau-j MACRO-ANTI-ZENO-LOCK-SEC)
-                   (>= (+ g-after 1e-9) cg)]
-                  [(<= g-rate 1e-9)
-                   (>= (+ g-after 1e-9) cg)]
-                  [else
-                   (>= (+ g-after (* g-rate tau-j) 1e-6) cg)]))
-              (and slot-ok? min-ok? gas-ok?)])))))
+              ;; T0-survival emergency actions may preempt lower-tier reservations, EXCEPT
+              ;; T1-core tech/enabler reservations (`armory`, `cybernetics-core`, `lair`, etc.)
+              ;; unless `imminent-home-danger?` with `army_parity < 0.85` (`ledger-crisis-preempt?`)
+              ;; or hard 0-supply deadlock (`'supply-unblock`), and EXCEPT active supply-provider
+              ;; escrows when a supply-consuming unit (`sb > 0`) would leave <= 4 free supply.
+              (define r-aa-tech-protected?
+                (and (memq (ledger-request-id r-req)
+                           '(fleet-beacon stargate spire greater-spire hydralisk-den lair hive
+                             starport starport-techlab fusion-core armory cybernetics-core))
+                     (not (eq? (ledger-request-reason req) 'supply-unblock))))
+              (define t1-tech-protected?
+                (and (eq? (ledger-request-tier r-req) 'T1-core)
+                     (memq (ledger-request-action-kind r-req) '(build morph-bldg addon research))
+                     (not (eq? (ledger-request-reason req) 'supply-unblock))
+                     (or r-aa-tech-protected?
+                         (not (ledger-crisis-preempt? ledger)))))
+              (define supply-resv-protected?
+                (and (eq? (ledger-request-controller r-req) 'supply)
+                     (> sb 0)
+                     (<= (- avail-s sb) 4))) ; physics: supply-consuming unit leaving <= 4 free supply preserves provider escrow
+              (cond
+                [(and (eq? tier-b 'T0-survival)
+                      (not (eq? (ledger-request-tier r-req) 'T0-survival))
+                      (not t1-tech-protected?)
+                      (not supply-resv-protected?))
+                 (loop-resv (cdr rs) bypassed-cm)]
+                [else
+                 (define exclude-mj?
+                   (and gas-bottlenecked-j?
+                        (or (and (> m-rate 1e-9)
+                                 (>= (+ m-after (* m-rate wg-j) 1e-6) cm-before-j)) ; physics: mineral income replenishes m_j before wg_j finishes
+                            (and (>= (+ m-after 1e-6) cm-before-j)
+                                 (>= (+ m-after 1e-6) (max m-j 250.0)))))) ; physics: post-spend bank still covers ahead m_j & >= 250M infra/tech floor
+                 (define next-bypassed-cm
+                   (if exclude-mj? (+ bypassed-cm m-j) bypassed-cm))
+                 (define eff-cm (max 0.0 (- cm-raw next-bypassed-cm)))
+
+                 ;; 1. Slot Duration Non-Interference (`worker` slot has db = 0.0 and abundance)
+                 (define rem-on-rslot (remaining-slots-after-commit slots slot-b used-slots r-slot))
+                 (define touches-rslot? (< rem-on-rslot cur-on-rslot))
+                 (define needed-locks (hash-ref locked-per-slot r-slot 0))
+                 (define slot-ok?
+                   (or (not touches-rslot?)
+                       (eq? r-slot 'worker)
+                       (and gas-bottlenecked-j? multi-slot-pool? (>= cur-on-rslot 2))
+                       (>= rem-on-rslot needed-locks)
+                       (<= db (+ tau-j 1e-9))))
+
+                 ;; 2. Zero-Delay Resource Slack (`eta_after <= eta_before`)
+                 (define min-ok?
+                   (cond
+                     [(or (= mb 0) (<= eff-cm 0.0)) #t]
+                     [(<= tau-j MACRO-ANTI-ZENO-LOCK-SEC)
+                      (>= (+ m-after 1e-9) eff-cm)]
+                     [(<= m-rate 1e-9)
+                      (>= (+ m-after 1e-9) eff-cm)]
+                     [else
+                      (>= (+ m-after (* m-rate tau-j) 1e-6) eff-cm)]))
+                 (define gas-ok?
+                   (cond
+                     [(or (= gb 0) (<= cg-raw 0.0)) #t]
+                     [(<= tau-j MACRO-ANTI-ZENO-LOCK-SEC)
+                      (>= (+ g-after 1e-9) cg-raw)]
+                     [(<= g-rate 1e-9)
+                      (>= (+ g-after 1e-9) cg-raw)]
+                     [else
+                      (>= (+ g-after (* g-rate tau-j) 1e-6) cg-raw)]))
+                 (and slot-ok?
+                      min-ok?
+                      gas-ok?
+                      (loop-resv (cdr rs) next-bypassed-cm))])])))))
 
 (define (ledger-can-commit-without-delay? ledger req)
   (can-commit-batch-without-delay? ledger req (max 1 (ledger-request-count req))))
@@ -717,23 +770,167 @@
      (hash-set! slots 'starport (max 0 (- (ht-int slots 'starport 0) used-b)))])
   (void))
 
+;; W72-P0-1: Prevent Step-5a premature/concurrent tech builds (which `infra-scaler`'s
+;; `prune-midgame-tech-concurrency!` would delete and refund at the end of the step)
+;; from phantom-draining `avail-min` ahead of Step-6 combat unit production.
+(define RL-ZERG-EXTRA-MIDGAME-TECH-SYMS
+  '(lurker-den lurker-den-mp spire infestation-pit ultralisk-cavern))
+
+(define (premature-concurrent-tech-blocked? ledger req)
+  (and (goal-directive? (ledger-neural-directive ledger))
+       (eq? (ledger-request-controller req) 'counter-comp)
+       (memq (ledger-request-action-kind req) '(build morph-bldg research))
+       (let ([inp (hash-ref *ledger-step-input-table* ledger #f)])
+         (and (macro-step-input? inp)
+              (let* ([id (ledger-request-id req)]
+                     [akind (ledger-request-action-kind req)]
+                     [race (macro-step-input-race inp)]
+                     [frame (macro-step-input-frame inp)]
+                     [sec (/ (exact->inexact frame) SC2-FASTER-FPS)]
+                     [rdy (macro-step-input-ready-bldg-counts inp)]
+                     [tot (macro-step-input-total-bldg-counts inp)]
+                     [units (macro-step-input-unit-counts inp)]
+                     [fp (macro-step-input-perception inp)]
+                     [owm (macro-step-input-owm inp)]
+                     [sum (cond [(opponent-world-summary? owm) owm]
+                                [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
+                                [else #f])]
+                     [workers (+ (macro-step-input-mineral-harvesters inp)
+                                 (macro-step-input-gas-harvesters inp))]
+                     [ally-sup (if (and (frame-perception? fp) (> (fp-ally-army-supply fp) 0.0))
+                                   (exact->inexact (fp-ally-army-supply fp))
+                                   (max 0.0 (exact->inexact (- (macro-step-input-supply-used inp) workers))))]
+                     [cal-u (if (opponent-world-model? owm) (owm-calibrated-unit-counts owm) (hasheq))]
+                     [kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
+                     [kn-b (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq))]
+                     [en-u (lambda (s)
+                             (max (ht-fl cal-u s 0.0)
+                                  (ht-fl kn-u s 0.0)
+                                  (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp s)) 0.0)))]
+                     [en-b (lambda (bs)
+                             (max (ht-int kn-b bs 0)
+                                  (if (frame-perception? fp) (fp-enemy-count fp bs) 0)))]
+                     [enemy-air-threat?
+                      (or (for/or ([s (in-list '(mutalisk corruptor brood-lord viper viking viking-fighter
+                                                 banshee liberator liberator-ag battlecruiser raven
+                                                 phoenix void-ray oracle carrier tempest mothership))])
+                            (>= (en-u s) 1.0)) ; physics: >= 1 confirmed armed enemy flyer
+                          (for/or ([bs (in-list '(spire greater-spire stargate fleet-beacon fusion-core starport-techlab))])
+                            (> (en-b bs) 0))
+                          (let ([anc-rl (macro-step-input-anchors-xy inp)])
+                            (and (hash? anc-rl) (> (ht-fl anc-rl 'enemy-capital-air-count 0.0) 0.0)))
+                          (and owm
+                               (>= (owm-signals-capital-air-share
+                                    (if (owm-control-signals? owm) owm (owm-build-control-signals owm)))
+                                   0.25)))]) ; governor-param: >= 25% OWM capital-air share
+                (cond
+                  [(and (eq? akind 'research)
+                        (eq? race 'Zerg)
+                        (>= sec 240.0) ; pro-data: >= 4:00 opening-to-midgame benchmark window
+                        (< sec 362.0)  ; pro-data: < 6:02 (362s) preserves 6:00 Roach/Hydra standing-army & Drone benchmark
+                        (< ally-sup 22.0)) ; pro-data: < 22.0 combat supply builds standing army before 3rd parallel 100-150M upgrade
+                   (or (and (eq? id 'centrifical-hooks)
+                            (< (count-equivalent-units units 'baneling) 4)) ; pro-data: field >= 4 Banelings or >= 22 sup before 150M/150G Hooks pre-6:02
+                       (and (memq id '(grooved-spines muscular-augments))
+                            (< (count-equivalent-units units 'hydralisk) 4)) ; pro-data: field >= 4 Hydralisks before 100M/100G Hydra range/speed pre-6:02
+                       (and (eq? id 'pneumatized-carapace)
+                            (not (or (and (frame-perception? fp) (pair? (frame-perception-enemy-cloaked-or-burrowed fp)))
+                                     (for/or ([cs (in-list '(dark-templar banshee ghost lurker lurker-mp widow-mine widow-mine-burrowed))])
+                                       (>= (en-u cs) 1.0)) ; physics: >= 1 confirmed cloaked/burrowed enemy
+                                     (for/or ([cbs (in-list '(dark-shrine ghost-academy lurker-den lurker-den-mp))])
+                                       (> (en-b cbs) 0)))))
+                       (and (eq? id 'zerg-ground-armor-1)
+                            (let ([pu (macro-step-input-pending-upgrades inp)])
+                              (and (list? pu)
+                                   (or (memq 'zerg-missile-weapons-1 pu)
+                                       (memq 'zerg-melee-weapons-1 pu))))))]
+                  [(and (eq? akind 'research)
+                        (eq? race 'Zerg)
+                        (eq? (macro-step-input-enemy-race inp) 'Zerg)
+                        (>= sec 240.0) ; pro-data: >= 4:00 midgame ZvZ Roach/Hydra army-first window
+                        (< sec 482.0)  ; pro-data: < 8:02 (482s) fields ZvZ Roach/Hydra core before secondary upgrades
+                        (< ally-sup 42.0)) ; pro-data: < 42.0 combat supply prioritizes Roach/Hydra bodies
+                   (or (eq? id 'burrow)
+                       (and (eq? id 'centrifical-hooks)
+                            (< (count-equivalent-units units 'baneling) 6)))] ; pro-data: < 6 Banelings in ZvZ fields Roach/Hydra core before 150M/150G Hooks
+                  [(eq? akind 'research) #f]
+                  [(and (eq? race 'Zerg)
+                        (eq? id 'evolution-chamber)
+                        (>= sec 240.0) ; pro-data: >= 4:00 opening-to-midgame benchmark window
+                        (< sec 362.0)  ; pro-data: < 6:02 (362s) preserves 6:00 Zerg Drone & standing-army benchmark before 2nd Evo
+                        (< ally-sup 22.0) ; pro-data: < 22.0 combat supply trains army before 2nd Evolution Chamber
+                        (< workers 54)) ; pro-data: matches infra-scaler >= 54w peaceful dual-Evo gate
+                   (>= (count-equivalent-structures tot 'evolution-chamber) 1)]
+                  [(and (eq? race 'Terran)
+                        (< sec 362.0) ; pro-data: < 6:02 (362s) preserves 6:00 3-base standing army benchmark
+                        (< ally-sup 28.0) ; pro-data: < 28.0 combat supply trains army before 2nd EBay / Armory
+                        (not enemy-air-threat?))
+                   (or (eq? id 'armory)
+                       (and (eq? id 'engineering-bay)
+                            (>= (count-equivalent-structures tot 'engineering-bay) 1)))]
+                  [(and (eq? race 'Zerg)
+                        (eq? id 'baneling-nest)
+                        (>= sec 240.0) ; pro-data: >= 4:00 midgame tech-concurrency discipline window
+                        (< sec 450.0)  ; pro-data: < 7:30 (450s) redundant-branch discipline
+                        (< ally-sup 36.0)) ; pro-data: < 36.0 standing combat supply fields existing Roach/Hydra army before 3rd tech branch
+                   (define multi-rax-bio-bn?
+                     (>= (+ (en-b 'barracks) (en-b 'barracks-flying)) 5)) ; pro-data: >= 5 Rax Bio pressure
+                   (and (not multi-rax-bio-bn?)
+                        (> (count-equivalent-structures tot 'roach-warren) 0)
+                        (or (< (+ (count-equivalent-units units 'roach)
+                                  (count-equivalent-units units 'ravager))
+                               6) ; pro-data: field >= 6 Roaches/Ravagers before adding Baneling Nest pre-7:30
+                            (> (count-equivalent-structures tot 'hydralisk-den) 0)))]
+                  [(and (eq? race 'Zerg)
+                        (memq id RL-ZERG-EXTRA-MIDGAME-TECH-SYMS)
+                        (>= sec 240.0) ; pro-data: >= 4:00 midgame tech-concurrency discipline window
+                        (<= sec 490.0) ; pro-data: <= 8:10 midgame tech-concurrency discipline window
+                        (< ally-sup 45.0)) ; pro-data: < 45.0 standing combat supply below Zerg midgame parity
+                   (define multi-rax-bio?
+                     (>= (+ (en-b 'barracks) (en-b 'barracks-flying)) 5)) ; pro-data: >= 5 Rax Bio pressure
+                   (define enemy-splash-caster?
+                     (or (> (+ (en-u 'high-templar) (en-u 'archon) (en-u 'colossus) (en-u 'disruptor)) 0.0)
+                         (>= (+ (en-u 'siege-tank) (en-u 'siege-tank-sieged)) 3.0))) ; physics: active ground splash/siege
+                   (define exempt?
+                     (or (and (eq? id 'spire) enemy-air-threat?)
+                         (and (memq id '(lurker-den lurker-den-mp))
+                              (or multi-rax-bio? enemy-splash-caster?))))
+                   (define inprog-ztech
+                     (+ (for/sum ([ts (in-list '(roach-warren baneling-nest hydralisk-den lurker-den spire infestation-pit ultralisk-cavern))])
+                          (max 0 (- (count-equivalent-structures tot ts) (count-equivalent-structures rdy ts))))
+                        (for/sum ([cr (in-list (resource-ledger-committed-orders ledger))]
+                                  #:when (and (memq (ledger-request-action-kind cr) '(build morph-bldg))
+                                              (memq (ledger-request-id cr) RL-ZERG-EXTRA-MIDGAME-TECH-SYMS)))
+                          1)))
+                   (and (not exempt?)
+                        (or (>= inprog-ztech 1) ; governor-param: max 1 concurrent in-progress Zerg extra tech structure below parity
+                            (and (< sec 450.0) ; pro-data: pre-7:30 (450s) Hive redundant-branch discipline
+                                 (memq id '(infestation-pit ultralisk-cavern)))
+                            (and (< sec (if (eq? (macro-step-input-enemy-race inp) 'Zerg) 482.0 450.0)) ; pro-data: ZvZ < 8:02 / non-ZvZ < 7:30 fields Hydralisks before Lurker Den
+                                 (memq id '(lurker-den lurker-den-mp))
+                                 (< (count-equivalent-units units 'hydralisk)
+                                    (if (eq? (macro-step-input-enemy-race inp) 'Zerg) 6 4)))))] ; pro-data: >= 6 Hydras in ZvZ / >= 4 non-ZvZ before Lurker Den
+                  [else #f]))))))
+
 ;; Attempts to commit `req` (trimming multi-unit batch size `count..1` when `action-kind`
 ;; is batch-splittable). Deducts resources/supply/slots, updates reservation ETAs, and
 ;; returns the committed `ledger-request` (or `#f` if even 1 item cannot commit).
 (define (ledger-try-commit! ledger req)
-  (define max-k (max 1 (ledger-request-count req)))
-  (define splittable?
-    (and (> max-k 1)
-         (memq (ledger-request-action-kind req) '(train morph-unit))))
-  (define chosen-k
-    (if splittable?
-        (let loop ([k max-k])
-          (cond
-            [(<= k 0) 0]
-            [(can-commit-batch-without-delay? ledger req k) k]
-            [else (loop (sub1 k))]))
-        (if (can-commit-batch-without-delay? ledger req max-k) max-k 0)))
-  (cond
+  (if (premature-concurrent-tech-blocked? ledger req)
+      #f
+      (let* ([max-k (max 1 (ledger-request-count req))]
+             [splittable?
+              (and (> max-k 1)
+                   (memq (ledger-request-action-kind req) '(train morph-unit)))]
+             [chosen-k
+              (if splittable?
+                  (let loop ([k max-k])
+                    (cond
+                      [(<= k 0) 0]
+                      [(can-commit-batch-without-delay? ledger req k) k]
+                      [else (loop (sub1 k))]))
+                  (if (can-commit-batch-without-delay? ledger req max-k) max-k 0))])
+        (cond
     [(<= chosen-k 0) #f]
     [else
      (define unit-m (quotient (ledger-request-min-cost req) max-k))
@@ -768,13 +965,19 @@
       (cons committed-req (resource-ledger-committed-orders ledger)))
      (when (pair? (resource-ledger-reservations ledger))
        (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))
-     committed-req]))
+     committed-req]))))
 
 ;; Places a time-horizon reservation when `req` is fundable within its tier horizon `H_max`.
 ;; Midgame expansions (`action-kind = 'expand`, `controller != 'bo`) require missing minerals
 ;; to fund within `<= 12.0s` (`missing_min / max(4.0, m_rate) <= 12.0s`) so `sav=nexus/cc`
 ;; never imposes a 40-80s hard mineral freeze across combat and infrastructure queues.
 (define (ledger-reserve! ledger req)
+  (cond
+    [(premature-concurrent-tech-blocked? ledger req) #f]
+    [else
+     (ledger-reserve-core! ledger req)]))
+
+(define (ledger-reserve-core! ledger req)
   (define id (ledger-request-id req))
   (define tier (ledger-request-tier req))
   (define akind (ledger-request-action-kind req))
@@ -791,15 +994,22 @@
   (define sp-min  (if (hash? sp-ht) (exact->inexact (hash-ref sp-ht 'min-bank 0.0)) 0.0))
   (define sp-tech (if (hash? sp-ht) (exact->inexact (hash-ref sp-ht 'tech 0.0)) 0.0))
   (define sp-army (if (hash? sp-ht) (exact->inexact (hash-ref sp-ht 'army-parity 0.0)) 0.0))
+  (define g-exp-act
+    (let ([ga (and (goal-directive? ndir) (goal-directive-activations ndir))])
+      (if (goal-activations? ga) (goal-activations-expand ga) 0.50))) ; governor-param: neutral 0.50 expand head activation
   (define neural-expand-horizon
     (if (goal-directive? ndir)
         (let* ([combat-tech-share (+ w-army-sim w-tinf-sim w-tupg-sim)]
                [exp-scale
                 (cond
-                  [(and (< w-exp-sim 0.06) (>= combat-tech-share 0.68)) ; governor-param: acute neural army+tech spike (<6% expand, >=68% combat+tech)
-                   (clamp-fl (+ 0.25 (* 3.50 w-exp-sim) (* -0.40 (max 0.0 sp-army))) 0.25 0.50)] ; governor-param: 3.0..6.0s tightened spike horizon
-                  [(and (< w-exp-sim 0.16) (>= w-army-sim 0.30) (>= combat-tech-share 0.75)) ; governor-param: active combat+tech simplex (>=30% army, >=75% combat+tech, <16% expand)
-                   (clamp-fl (+ 0.15 (* 1.40 w-exp-sim) (* -0.18 (max 0.0 sp-army))) 0.12 0.45)] ; governor-param: 1.44..5.40s paced combat-first expand save window
+                  [(and (< g-exp-act 0.25) (< w-exp-sim 0.06) (>= combat-tech-share 0.68)) ; governor-param: acute neural army+tech spike (<0.25 expand head, <6% expand, >=68% combat+tech)
+                   (clamp-fl (+ 0.25 (* 3.50 w-exp-sim) (* -0.40 (max 0.0 sp-army)))
+                             (if (eq? (resource-ledger-race ledger) 'Zerg) 0.62 0.25)
+                             0.65)] ; governor-param: 3.0..7.8s tightened spike horizon (7.4s Zerg Larva Hatchery floor)
+                  [(and (< g-exp-act 0.25) (< w-exp-sim 0.16) (>= w-army-sim 0.30) (>= combat-tech-share 0.75)) ; governor-param: active combat+tech spike (<0.25 expand head, >=30% army, >=75% combat+tech)
+                   (clamp-fl (+ 0.15 (* 1.40 w-exp-sim) (* -0.18 (max 0.0 sp-army)))
+                             (if (eq? (resource-ledger-race ledger) 'Zerg) 0.62 0.12)
+                             0.65)] ; governor-param: 1.44..7.8s paced combat-first expand save window (7.4s Zerg Larva Hatchery floor)
                   [else
                    (clamp-fl (+ 0.92 (* 1.60 w-exp-sim) (* -0.35 (max 0.0 sp-army))) 1.00 1.50)])]) ; governor-param: 12.0..18.0s normal/proactive expand horizon
           (* MACRO-EXPAND-RESERVE-HORIZON exp-scale))

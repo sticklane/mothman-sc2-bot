@@ -381,10 +381,11 @@
               (define age (- frame (vector-ref sv 3)))
               (and (>= age 116) (<= age 152))) ; physics: 116..152f terminal window before 160f teleport
             live-shades))
+  (define cancel-key (cons 'last-adept-shade-cancel-frame (squad-view-id squad-view)))
   (cond
     [(or (null? term-shades)
          (memq (hash-ref mode-ht 'last-adept-shade-mode 'harass) '(escape defend))
-         (<= (- frame (hash-ref mode-ht 'last-adept-shade-cancel-frame -9999)) 40)) ; pro-data: 40f cancel debounce
+         (<= (- frame (hash-ref mode-ht cancel-key -9999)) 40)) ; pro-data: 40f per-squad cancel debounce
      #f]
     [else
      (define squad-adepts
@@ -434,7 +435,7 @@
                                         all-tags)
                                 '())]
                    [use-vp? (= (length on-tags) (length all-tags))])
-              (hash-set! mode-ht 'last-adept-shade-cancel-frame frame)
+              (hash-set! mode-ht cancel-key frame)
               (emit-batch!
                (tactical-command-batch (owner-sid-for (car all-tags))
                                        (if use-vp? 'viewport-type-click 'control-group)
@@ -803,8 +804,7 @@
        (and (eq? usym 'raven)
             (not lost-hp?)
             (fl>= u-hp-frac 0.70) ; physics: <70% HP Raven never exempt from AA disengage
-            (< aa-in-arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT) ; physics: >=3 AA units in arc override exemption
-            (fl>= u-en 75.0) ; physics: >=75.0e Raven holds Matrix/AAM charge
+            (fl>= u-en 50.0) ; sc2-constant: >=50.0e Raven holds Interference Matrix / AAM charge
             parent-view
             (eq? (squad-view-state parent-view) 'commit)
             (let* ([ag (frame-perception-ally-all-grid fp)]
@@ -822,8 +822,11 @@
                           (if (and pu (hash-has-key? ENEMY-AA-THREAT-SYMS psym))
                               (fl+ s (to-fl (sc2-supply-cost psym) 2.0))
                               s))
-                        0.0)])
-              (fl>= (flmax local-aa-sup parent-aa-sup) 12.0)))) ; governor-param: >=12.0 allied AA supply exempts healthy >=75e Raven during commit
+                        0.0)]
+                   [eff-aa-sup (flmax local-aa-sup parent-aa-sup)])
+              (and (fl>= eff-aa-sup 12.0) ; governor-param: >=12.0 allied AA supply exempts healthy >=50e Raven during commit
+                   (or (< aa-in-arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT)
+                       (fl>= eff-aa-sup (fl* 6.0 (exact->inexact aa-in-arc-cnt)))))))) ; governor-param: >=6.0 allied AA supply per enemy AA arc screens air-vanguard Raven
      (define oracle-arc-retreat?
        (and (eq? usym 'oracle)
             (or (>= aa-in-arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT) ; physics: >=3 AA units target Oracle inside air_range + 1.5t
@@ -3097,7 +3100,10 @@
      (define ally-bldgs
        (for/fold ([acc '()]) ([i (in-range (spatial-grid-count ally-all-g))])
          (define ae (vector-ref ally-all-v i))
-         (if (fp-entry-bldg? ae) (cons (fp-entry-unit ae) acc) acc)))
+         (if (and (fp-entry-bldg? ae)
+                  (not (memq (fp-entry-sym ae) '(creep-tumor creep-tumor-burrowed creep-tumor-queen))))
+             (cons (fp-entry-unit ae) acc)
+             acc)))
      (define armory-ready?
        (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
          (and (eq? (uh-sym b) 'armory)
@@ -5701,7 +5707,14 @@
                                              (not (fp-enemy-aa-within? fp rx0 ry0 18.0)) ; physics: 0 enemy AA within 18.0t
                                              (fl<= (fl+ (fl* (fl- rx0 fcx-c) tux-c) (fl* (fl- ry0 fcy-c) tuy-c)) 0.5) ; physics: already behind/at centroid
                                              (not (for/or ([ee (in-list local-enemy-entries)])
-                                                    (fl<= (dist2d rx0 ry0 (fp-entry-x ee) (fp-entry-y ee)) 16.0))))))))) ; physics: >16.0t pre-contact skips redundant 1-unit APM burn
+                                                    (fl<= (dist2d rx0 ry0 (fp-entry-x ee) (fp-entry-y ee)) 16.0)))))))) ; physics: >16.0t pre-contact skips redundant 1-unit APM burn
+                        ;; Skip redundant pre-contact 1-unit Ghost rear-drift moves when >=8 combat units exist and 0 enemies are within 16.0t
+                        (and (eq? usym 'ghost)
+                             (>= live-combat 8) ; pro-data: FP8 single-unit combat gate applies at >= 8 live combat units
+                             (let-values ([(gx0 gy0) (uh-xy u fcx-c fcy-c)])
+                               (not (for/or ([ee (in-list local-enemy-entries)])
+                                      (and (not (fp-entry-bldg? ee))
+                                           (fl<= (dist2d gx0 gy0 (fp-entry-x ee) (fp-entry-y ee)) 16.0))))))) ; physics: >16.0t clear of enemy combat units
                     (values stags rtags)]
                    [else
                     (define-values (ux uy) (uh-xy u fcx-c fcy-c))
@@ -6745,7 +6758,7 @@
                         (memv aid '(259 3747 3753)))) ; physics: SC2 259 AutoTurret / 3747 Matrix / 3753 AAM
                   (values r-acc s-acc)]
                  [(and commit-state?
-                       (fl>= (to-fl (hash-ref ru 'energy 0.0) 0.0) 75.0)) ; physics: >=75.0e Raven holds Matrix/AAM charge
+                       (fl>= (to-fl (hash-ref ru 'energy 0.0) 0.0) 50.0)) ; sc2-constant: >=50.0e Raven holds Interference Matrix / AAM charge
                   (values (cons t r-acc) s-acc)]
                  [else
                   (values r-acc (cons t s-acc))])))
@@ -6788,11 +6801,11 @@
                     (memq (fp-entry-sym ee) '(tempest carrier battlecruiser mothership))))) ; physics: <= 20.0t capital air battle
            (define ready-rv-standoff
              (if air-vanguard-escort?
-                 2.2 ; physics: 2.2t behind Viking/BC air-vanguard centroid keeps Raven in AAM/Matrix cast range vs 14t Tempests
+                 0.8 ; physics: 0.8t behind Viking/BC air-vanguard centroid (~2.0t behind front BC) keeps Raven inside 9.0t Matrix range
                  RAVEN-STANDBY-REAR-TILES))
            (define ready-rv-max-proj
              (if air-vanguard-escort?
-                 -1.5 ; physics: keep AA-escorted air-vanguard Raven strictly behind centroid (<= -1.5t)
+                 0.0 ; physics: keep AA-escorted air-vanguard Raven at/behind Viking/BC centroid (<= 0.0t)
                  (fl- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)))
            (emit-raven-rear-standoff! ready-rv-tags ready-rv-standoff ready-rv-max-proj)
            (emit-raven-rear-standoff! spent-rv-tags RAVEN-SPENT-REAR-TILES -4.5)))

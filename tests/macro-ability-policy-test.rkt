@@ -1338,6 +1338,163 @@
   (check-eq "w42-visible-target-in-sight-skips-fog-uphill-reserve"
             (terran-mule-policy-result-uphill-scan-reserve? p-vis-tank) #f))
 
+;; =============================================================================
+;; W71-P0-B: Blind Enemy-Base Scout Scan, Extended Proactive Scan Ladder,
+;;           & Consolidated `evaluate-terran-orbital-step-plan` 50e Scan Buffer
+;; =============================================================================
+(let ()
+  ;; 1. `select-terran-blind-scout-scan-oc` (`>= 125.0e` & `0` visible enemies)
+  (define blind-low
+    (select-terran-blind-scout-scan-oc (list (mk-oc 801 124.0)) #f 158.0 158.0))
+  (check-eq "w71-blind-scan-124e-blocked"
+            (terran-scanner-sweep-decision-oc-tag blind-low) #f)
+
+  (define blind-ok
+    (select-terran-blind-scout-scan-oc (list (mk-oc 802 125.0)) #f 158.0 158.0))
+  (check-eq "w71-blind-scan-125e-zero-enemies-selected"
+            (list (terran-scanner-sweep-decision-oc-tag blind-ok)
+                  (terran-scanner-sweep-decision-target-x blind-ok)
+                  (terran-scanner-sweep-decision-target-y blind-ok)
+                  (terran-scanner-sweep-decision-reason blind-ok))
+            '(802 158.0 158.0 blind-scout-base-scan))
+
+  (define blind-vis-blocked
+    (select-terran-blind-scout-scan-oc (list (mk-oc 802 140.0)) #t 158.0 158.0))
+  (check-eq "w71-blind-scan-visible-enemies-blocked"
+            (terran-scanner-sweep-decision-oc-tag blind-vis-blocked) #f)
+
+  (define blind-excl
+    (select-terran-blind-scout-scan-oc
+     (list (mk-oc 802 140.0) (mk-oc 803 128.0))
+     #f 158.0 158.0
+     #:excluded-oc-tags (seteqv 802)))
+  (check-eq "w71-blind-scan-skips-excluded-oc"
+            (terran-scanner-sweep-decision-oc-tag blind-excl) 803)
+
+  ;; 2. Extended `evaluate-terran-proactive-scan-policy` priority ladder
+  (define scan-nuke
+    (evaluate-terran-proactive-scan-policy
+     #:loop 9000
+     #:ready-ocs (list (mk-oc 810 65.0))
+     #:self-units std-marines6
+     #:enemy-units '()
+     #:nuke-alert-xy '(120.0 . 118.0)
+     #:creep-edge-xy '(95.0 . 90.0)))
+  (check-eq "w71-proactive-scan-nuke-alert-top-priority"
+            (list (terran-scanner-sweep-decision-oc-tag scan-nuke)
+                  (terran-scanner-sweep-decision-target-x scan-nuke)
+                  (terran-scanner-sweep-decision-target-y scan-nuke)
+                  (terran-scanner-sweep-decision-reason scan-nuke))
+            '(810 120.0 118.0 nuke-alert-front-scan))
+
+  (define scan-ring
+    (evaluate-terran-proactive-scan-policy
+     #:loop 9000
+     #:ready-ocs (list (mk-oc 811 115.0) (mk-oc 812 80.0 56.0 30.0) (mk-oc 813 60.0 82.0 30.0))
+     #:self-units std-marines6
+     #:enemy-units '()
+     #:stale-ring-pad-xy '(136.0 . 158.0)
+     #:confirmed-enemy-bases 1
+     #:minerals 1800
+     #:creep-edge-xy '(95.0 . 90.0)))
+  (check-eq "w71-proactive-scan-3oc-stale-ring-pad"
+            (list (terran-scanner-sweep-decision-oc-tag scan-ring)
+                  (terran-scanner-sweep-decision-target-x scan-ring)
+                  (terran-scanner-sweep-decision-target-y scan-ring)
+                  (terran-scanner-sweep-decision-reason scan-ring))
+            '(811 136.0 158.0 owm-stale-ring-scan))
+
+  (define scan-creep
+    (evaluate-terran-proactive-scan-policy
+     #:loop 9000
+     #:ready-ocs (list (mk-oc 814 108.0))
+     #:self-units std-marines6
+     #:enemy-units '()
+     #:creep-edge-xy '(95.0 . 90.0)))
+  (check-eq "w71-proactive-scan-tvz-creep-edge"
+            (list (terran-scanner-sweep-decision-oc-tag scan-creep)
+                  (terran-scanner-sweep-decision-target-x scan-creep)
+                  (terran-scanner-sweep-decision-target-y scan-creep)
+                  (terran-scanner-sweep-decision-reason scan-creep))
+            '(814 95.0 90.0 tvz-creep-edge-scan))
+
+  ;; 3. Consolidated `evaluate-terran-orbital-step-plan` preserving fog-safe 50e Scan buffer
+  (define ocs-3-recs
+    (list (hash 'id 501 'type 'orbital-command 'x 30.0 'y 30.0 'hp 1500.0 'max-hp 1500.0
+                'energy 95.0 'build-progress 1.0)
+          (hash 'id 502 'type 'orbital-command 'x 56.0 'y 30.0 'hp 1500.0 'max-hp 1500.0
+                'energy 80.0 'build-progress 1.0)
+          (hash 'id 503 'type 'orbital-command 'x 82.0 'y 30.0 'hp 1500.0 'max-hp 1500.0
+                'energy 65.0 'build-progress 1.0)))
+  (define mps-3-recs
+    (list (hash 'id 701 'type 'mineral-field 'x 26.0 'y 30.0 'mineral-contents 1500)
+          (hash 'id 702 'type 'mineral-field 'x 52.0 'y 30.0 'mineral-contents 1500)
+          (hash 'id 703 'type 'mineral-field 'x 78.0 'y 30.0 'mineral-contents 1500)))
+  (define fp-orb-3
+    (build-frame-perception 11000 '() ocs-3-recs '() '()
+                            #:race 'Terran #:minerals 400 #:vespene 200
+                            #:supply-used 110 #:supply-cap 130))
+  (define mp-res-2
+    (terran-mule-policy-result
+     #f #f
+     '(501 502)
+     101.0
+     (hasheqv 501 101.0 502 101.0 503 50.0)))
+  (define orb-plan-sub100
+    (evaluate-terran-orbital-step-plan
+     #:loop 11000
+     #:avail-minerals 400
+     #:supply-used 110
+     #:supply-cap 130
+     #:enemy-race 'Zerg
+     #:base-x 30.0 #:base-y 30.0
+     #:enemy-x 160.0 #:enemy-y 160.0
+     #:ally-bldgs ocs-3-recs
+     #:non-tumor-ally-bldgs ocs-3-recs
+     #:enemy-units '()
+     #:enemy-bldgs '()
+     #:mineral-patches mps-3-recs
+     #:own-ready-th-pts '((30.0 . 30.0) (56.0 . 30.0) (82.0 . 30.0))
+     #:known-enemy-th-pts '((160.0 . 160.0) (134.0 . 160.0))
+     #:expansion-pads '((30.0 . 30.0) (56.0 . 30.0) (82.0 . 30.0) (160.0 . 160.0) (134.0 . 160.0))
+     #:owm #f
+     #:perception fp-orb-3
+     #:ab-decs (hash 'mule-policy mp-res-2 'allowed-mule-oc-tags '(503))))
+  (check-eq "w71-orbital-plan-preserves-50e-scan-buffer-on-reserved-sub100-ocs"
+            (map car (terran-orbital-step-plan-mule-oc-patch-pairs orb-plan-sub100))
+            '(503))
+
+  ;; Once reserved OC 501 reaches 115.0e (>= 100.0e), dropping a 50e MULE still keeps >= 65e (>= 50e) scan buffer!
+  (define ocs-3-recs-115
+    (cons (hash-set (car ocs-3-recs) 'energy 115.0) (cdr ocs-3-recs)))
+  (define fp-orb-115
+    (build-frame-perception 11000 '() ocs-3-recs-115 '() '()
+                            #:race 'Terran #:minerals 400 #:vespene 200
+                            #:supply-used 110 #:supply-cap 130))
+  (define orb-plan-115
+    (evaluate-terran-orbital-step-plan
+     #:loop 11000
+     #:avail-minerals 400
+     #:supply-used 110
+     #:supply-cap 130
+     #:enemy-race 'Zerg
+     #:base-x 30.0 #:base-y 30.0
+     #:enemy-x 160.0 #:enemy-y 160.0
+     #:ally-bldgs ocs-3-recs-115
+     #:non-tumor-ally-bldgs ocs-3-recs-115
+     #:enemy-units '()
+     #:enemy-bldgs '()
+     #:mineral-patches mps-3-recs
+     #:own-ready-th-pts '((30.0 . 30.0) (56.0 . 30.0) (82.0 . 30.0))
+     #:known-enemy-th-pts '((160.0 . 160.0) (134.0 . 160.0))
+     #:expansion-pads '((30.0 . 30.0) (56.0 . 30.0) (82.0 . 30.0) (160.0 . 160.0) (134.0 . 160.0))
+     #:owm #f
+     #:perception fp-orb-115
+     #:ab-decs (hash 'mule-policy mp-res-2 'allowed-mule-oc-tags '(503))))
+  (check-eq "w71-orbital-plan-allows-115e-top-oc-while-holding-80e-reserved-oc"
+            (sort (map car (terran-orbital-step-plan-mule-oc-patch-pairs orb-plan-115)) <)
+            '(501 503)))
+
 (printf "macro-ability-policy-test: ~a/~a passed (~a failed)\n"
         passed (+ passed failed) failed)
 (when (> failed 0)

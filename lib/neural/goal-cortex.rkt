@@ -4,6 +4,7 @@
          racket/flonum
          racket/math
          racket/format
+         racket/unsafe/ops
          "goal-cortex-weights.rkt")
 
 (provide GOAL-FEATURE-DIM
@@ -19,6 +20,9 @@
          evaluate-pro-state-potential
          evaluate-pro-shadow-prices
          evaluate-pro-shadow-prices-flvec
+         evaluate-iql-value
+         evaluate-iql-q-vec
+         evaluate-iql-tactical-advantages
          goal-flow-simplex
          goal-posture-simplex
          goal-larva-worker-fraction
@@ -69,13 +73,16 @@
   #:transparent)
 
 (struct goal-directive
-  (features        ;; #f or goal-features
-   activations     ;; goal-activations
-   flow-simplex    ;; flvector(6): #(w-workers w-expand w-army w-primary-infra w-tech-infra w-tech-upgrades)
-   posture-simplex ;; flvector(4): #(p-push p-hold p-retreat multiprong-frac)
-   tactical-probs  ;; flvector(4): #(pi-push pi-hold pi-retreat pi-sweep)
-   state-potential ;; flonum Phi_theta in (-1.0, 1.0)
-   shadow-prices)  ;; immutable hasheq: 'workers 'min-bank 'gas-bank 'tech 'army-parity
+  (features                 ;; #f or goal-features
+   activations              ;; goal-activations
+   flow-simplex             ;; flvector(6): #(w-workers w-expand w-army w-primary-infra w-tech-infra w-tech-upgrades)
+   posture-simplex          ;; flvector(4): #(p-push p-hold p-retreat multiprong-frac)
+   tactical-probs           ;; flvector(4): #(pi-push pi-hold pi-retreat pi-sweep)
+   state-potential          ;; flonum Phi_theta in (-1.0, 1.0)
+   shadow-prices            ;; immutable hasheq: 'workers 'min-bank 'gas-bank 'tech 'army-parity
+   iql-value                ;; flonum V_psi(s) in (-1.60, 1.60)
+   iql-q-min                ;; flonum min(Q_1(s, a_pi), Q_2(s, a_pi))
+   iql-tactical-advantages) ;; flvector(7): #(v-psi q-min-pi adv-pi adv-push adv-hold adv-retreat adv-harass)
   #:transparent)
 
 (define (->fl v)
@@ -657,49 +664,65 @@
    (flclamp (->fl (goal-features-is-terran gf)) 0.0 1.0)
    (flclamp (->fl (goal-features-is-protoss gf)) 0.0 1.0)))
 
+(define cortex-h1-cell (make-thread-cell #f))
+(define cortex-h2-cell (make-thread-cell #f))
+
 ;; Forward pass: y = sigmoid(W_prior * x + b_prior + W3 * gelu(W2 * gelu(W1 * x + b1) + b2) + b3)
-;; Architecture: 28 -> 32 -> 32 -> 10 pure fixnum + flvector operations (< 0.01 ms/call).
+;; Architecture: 28 -> 32 -> 32 -> 10 pure fixnum + flvector operations (< 0.008 ms/call).
 (define (evaluate-goal-cortex-flvec x-in)
-  (define x (if (flvector? x-in) x-in (goal-features->flvector x-in)))
-  (define h1 (make-flvector GOAL-HIDDEN1-DIM 0.0))
+  (define x
+    (if (and (flvector? x-in) (fx>= (flvector-length x-in) GOAL-FEATURE-DIM))
+        x-in
+        (goal-features->flvector x-in)))
+  (define h1
+    (or (thread-cell-ref cortex-h1-cell)
+        (let ([v (make-flvector GOAL-HIDDEN1-DIM 0.0)])
+          (thread-cell-set! cortex-h1-cell v)
+          v)))
   (let loop-i ([i 0] [row 0])
-    (when (fx< i GOAL-HIDDEN1-DIM)
-      (let loop-j ([j 0] [acc (flvector-ref GOAL-B1 i)])
-        (if (fx< j GOAL-FEATURE-DIM)
-            (loop-j (fx+ j 1)
-                    (fl+ acc (fl* (flvector-ref GOAL-W1 (fx+ row j))
-                                  (flvector-ref x j))))
-            (flvector-set! h1 i (flgelu acc))))
-      (loop-i (fx+ i 1) (fx+ row GOAL-FEATURE-DIM))))
-  (define h2 (make-flvector GOAL-HIDDEN2-DIM 0.0))
+    (when (unsafe-fx< i GOAL-HIDDEN1-DIM)
+      (let loop-j ([j 0] [acc (unsafe-flvector-ref GOAL-B1 i)])
+        (if (unsafe-fx< j GOAL-FEATURE-DIM)
+            (loop-j (unsafe-fx+ j 1)
+                    (unsafe-fl+ acc (unsafe-fl* (unsafe-flvector-ref GOAL-W1 (unsafe-fx+ row j))
+                                                (unsafe-flvector-ref x j))))
+            (unsafe-flvector-set! h1 i (flgelu acc))))
+      (loop-i (unsafe-fx+ i 1) (unsafe-fx+ row GOAL-FEATURE-DIM))))
+  (define h2
+    (or (thread-cell-ref cortex-h2-cell)
+        (let ([v (make-flvector GOAL-HIDDEN2-DIM 0.0)])
+          (thread-cell-set! cortex-h2-cell v)
+          v)))
   (let loop-i ([i 0] [row 0])
-    (when (fx< i GOAL-HIDDEN2-DIM)
-      (let loop-j ([j 0] [acc (flvector-ref GOAL-B2 i)])
-        (if (fx< j GOAL-HIDDEN1-DIM)
-            (loop-j (fx+ j 1)
-                    (fl+ acc (fl* (flvector-ref GOAL-W2 (fx+ row j))
-                                  (flvector-ref h1 j))))
-            (flvector-set! h2 i (flgelu acc))))
-      (loop-i (fx+ i 1) (fx+ row GOAL-HIDDEN1-DIM))))
+    (when (unsafe-fx< i GOAL-HIDDEN2-DIM)
+      (let loop-j ([j 0] [acc (unsafe-flvector-ref GOAL-B2 i)])
+        (if (unsafe-fx< j GOAL-HIDDEN1-DIM)
+            (loop-j (unsafe-fx+ j 1)
+                    (unsafe-fl+ acc (unsafe-fl* (unsafe-flvector-ref GOAL-W2 (unsafe-fx+ row j))
+                                                (unsafe-flvector-ref h1 j))))
+            (unsafe-flvector-set! h2 i (flgelu acc))))
+      (loop-i (unsafe-fx+ i 1) (unsafe-fx+ row GOAL-HIDDEN1-DIM))))
   (define out (make-flvector GOAL-HEAD-DIM 0.0))
   (let loop-k ([k 0] [p-row 0] [r-row 0])
-    (when (fx< k GOAL-HEAD-DIM)
+    (when (unsafe-fx< k GOAL-HEAD-DIM)
       (define prior-z
-        (let loop-j ([j 0] [acc (flvector-ref GOAL-B-PRIOR k)])
-          (if (fx< j GOAL-FEATURE-DIM)
-              (loop-j (fx+ j 1)
-                      (fl+ acc (fl* (flvector-ref GOAL-W-PRIOR (fx+ p-row j))
-                                    (flvector-ref x j))))
+        (let loop-j ([j 0] [acc (unsafe-flvector-ref GOAL-B-PRIOR k)])
+          (if (unsafe-fx< j GOAL-FEATURE-DIM)
+              (loop-j (unsafe-fx+ j 1)
+                      (unsafe-fl+ acc (unsafe-fl* (unsafe-flvector-ref GOAL-W-PRIOR (unsafe-fx+ p-row j))
+                                                  (unsafe-flvector-ref x j))))
               acc)))
       (define res-z
-        (let loop-j ([j 0] [acc (flvector-ref GOAL-B3 k)])
-          (if (fx< j GOAL-HIDDEN2-DIM)
-              (loop-j (fx+ j 1)
-                      (fl+ acc (fl* (flvector-ref GOAL-W3 (fx+ r-row j))
-                                    (flvector-ref h2 j))))
+        (let loop-j ([j 0] [acc (unsafe-flvector-ref GOAL-B3 k)])
+          (if (unsafe-fx< j GOAL-HIDDEN2-DIM)
+              (loop-j (unsafe-fx+ j 1)
+                      (unsafe-fl+ acc (unsafe-fl* (unsafe-flvector-ref GOAL-W3 (unsafe-fx+ r-row j))
+                                                  (unsafe-flvector-ref h2 j))))
               acc)))
-      (flvector-set! out k (flsigmoid (fl+ prior-z res-z)))
-      (loop-k (fx+ k 1) (fx+ p-row GOAL-FEATURE-DIM) (fx+ r-row GOAL-HIDDEN2-DIM))))
+      (unsafe-flvector-set! out k (flsigmoid (unsafe-fl+ prior-z res-z)))
+      (loop-k (unsafe-fx+ k 1)
+              (unsafe-fx+ p-row GOAL-FEATURE-DIM)
+              (unsafe-fx+ r-row GOAL-HIDDEN2-DIM))))
   out)
 
 (define (evaluate-goal-cortex feats)
@@ -1207,9 +1230,326 @@
        (fl+ (fl* (flvector-ref probs 2) (flvector-ref returns-vec 2))
             (fl* (flvector-ref probs 3) (flvector-ref returns-vec 3)))))
 
+;; -----------------------------------------------------------------------------
+;; Twin-IQL Critic (`Q_1, Q_2, V_psi`) Pure Runtime Inference (< 0.005 ms/call)
+;; -----------------------------------------------------------------------------
+
+(define GOAL-IQL-ZA-DIM 38) ; governor-param: 28 state features + 10 goal action heads
+
+(define-syntax-rule (finite-fl? v)
+  (let ([fv v])
+    (and (unsafe-fl> fv -1e300) (unsafe-fl< fv 1e300))))
+
+;; Pade [3/2] (in x^2) rational tanh approximation on [-4.70, 4.70] (zero flexp calls,
+;; max abs error < 7.5e-5, strictly bounded inside (-1.0, 1.0)).
+(define-syntax-rule (iql-pade-tanh x)
+  (let ([xv x])
+    (cond
+      [(unsafe-fl>= xv 4.70) 0.999908]   ; physics: asymptotic upper tanh saturation
+      [(unsafe-fl<= xv -4.70) -0.999908] ; physics: asymptotic lower tanh saturation
+      [else
+       (let* ([x2 (unsafe-fl* xv xv)]
+              [num (unsafe-fl* xv (unsafe-fl+ 135135.0 (unsafe-fl* x2 (unsafe-fl+ 17325.0 (unsafe-fl* x2 (unsafe-fl+ 378.0 x2))))))] ; physics: Pade rational tanh numerator
+              [den (unsafe-fl+ 135135.0 (unsafe-fl* x2 (unsafe-fl+ 62370.0 (unsafe-fl* x2 (unsafe-fl+ 3150.0 (unsafe-fl* 28.0 x2))))))]) ; physics: Pade rational tanh denominator
+         (unsafe-fl/ num den))])))
+
+(define-syntax-rule (iql-pade-gelu x)
+  (let ([xv x])
+    (cond
+      [(unsafe-fl>= xv 5.0) xv]   ; physics: asymptotic GELU identity
+      [(unsafe-fl<= xv -5.0) 0.0] ; physics: asymptotic GELU zero
+      [else
+       (let* ([x3 (unsafe-fl* xv (unsafe-fl* xv xv))]
+              [u (unsafe-fl* 0.7978845608028654 (unsafe-fl+ xv (unsafe-fl* 0.044715 x3)))]) ; physics: Hendrycks-Gimpel cubic GELU
+         (unsafe-fl* 0.5 (unsafe-fl* xv (unsafe-fl+ 1.0 (iql-pade-tanh u)))))])))
+
+(define iql-p1-cell (make-thread-cell #f))
+(define iql-p2-cell (make-thread-cell #f))
+(define iql-act-cell (make-thread-cell #f))
+
+(define (sanitize-iql-state-flvec z-in)
+  (define out (make-flvector GOAL-FEATURE-DIM 0.0))
+  (for ([j (in-range (fxmin GOAL-FEATURE-DIM (flvector-length z-in)))])
+    (flvector-set! out j (flclamp (->fl (flvector-ref z-in j)) -1.5 1.5)))
+  out)
+
+(define (sanitize-iql-act-flvec a-in)
+  (define out (make-flvector GOAL-HEAD-DIM 0.5))
+  (for ([k (in-range (fxmin GOAL-HEAD-DIM (flvector-length a-in)))])
+    (define v (flvector-ref a-in k))
+    (define fv (if (and (flonum? v) (not (nan? v)) (not (infinite? v))) v 0.5))
+    (flvector-set! out k (flclamp fv 0.0 1.0)))
+  out)
+
+(define (ensure-iql-state-flvec feats-or-flvec)
+  (cond
+    [(and (flvector? feats-or-flvec) (fx>= (flvector-length feats-or-flvec) GOAL-FEATURE-DIM))
+     feats-or-flvec]
+    [(goal-features? feats-or-flvec)
+     (goal-features->flvector feats-or-flvec)]
+    [else #f]))
+
+(define (goal-activations->scratch-flvec acts)
+  (define v
+    (or (thread-cell-ref iql-act-cell)
+        (let ([nv (make-flvector GOAL-HEAD-DIM 0.5)])
+          (thread-cell-set! iql-act-cell nv)
+          nv)))
+  (unsafe-flvector-set! v 0 (flclamp (->fl (goal-activations-workers acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 1 (flclamp (->fl (goal-activations-expand acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 2 (flclamp (->fl (goal-activations-tech acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 3 (flclamp (->fl (goal-activations-upgrades acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 4 (flclamp (->fl (goal-activations-infra acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 5 (flclamp (->fl (goal-activations-army acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 6 (flclamp (->fl (goal-activations-push acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 7 (flclamp (->fl (goal-activations-hold acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 8 (flclamp (->fl (goal-activations-retreat acts)) 0.0 1.0))
+  (unsafe-flvector-set! v 9 (flclamp (->fl (goal-activations-sweep acts)) 0.0 1.0))
+  v)
+
+(define (ensure-iql-act-flvec z acts-or-flvec)
+  (cond
+    [(and (flvector? acts-or-flvec) (fx>= (flvector-length acts-or-flvec) GOAL-HEAD-DIM))
+     acts-or-flvec]
+    [(goal-activations? acts-or-flvec)
+     (goal-activations->scratch-flvec acts-or-flvec)]
+    [else
+     (evaluate-goal-cortex-flvec z)]))
+
+(define (eval-iql-value-unchecked z)
+  (define lin
+    (let lp ([j 0] [acc GOAL-IQL-V-B2])
+      (if (unsafe-fx= j GOAL-FEATURE-DIM)
+          acc
+          (lp (unsafe-fx+ j 1)
+              (unsafe-fl+ acc (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-V-WLIN j)
+                                          (unsafe-flvector-ref z j)))))))
+  (define hid
+    (let il ([i 0] [row 0] [hacc 0.0])
+      (if (unsafe-fx= i GOAL-IQL-CRITIC-HIDDEN-DIM)
+          hacc
+          (let ([u (let jl ([j 0] [s (unsafe-flvector-ref GOAL-IQL-V-B1 i)])
+                     (if (unsafe-fx= j GOAL-FEATURE-DIM)
+                         s
+                         (jl (unsafe-fx+ j 1)
+                             (unsafe-fl+ s (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-V-W1 (unsafe-fx+ row j))
+                                                       (unsafe-flvector-ref z j))))))])
+            (il (unsafe-fx+ i 1)
+                (unsafe-fx+ row GOAL-FEATURE-DIM)
+                (unsafe-fl+ hacc (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-V-W2 i)
+                                             (iql-pade-gelu u))))))))
+  (unsafe-fl+ lin hid))
+
+;; Pure Twin-IQL state value `V_psi(s)` in `(-1.60, 1.60)`.
+(define (evaluate-iql-value feats-or-flvec)
+  (define z (ensure-iql-state-flvec feats-or-flvec))
+  (if (not z)
+      0.0
+      (let ([raw (eval-iql-value-unchecked z)])
+        (if (finite-fl? raw)
+            (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh raw))
+            (let ([raw2 (eval-iql-value-unchecked (sanitize-iql-state-flvec z))])
+              (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh raw2)))))))
+
+(define (eval-single-iql-q-unchecked qw1 qb1 qw2 qwlin qb2 z act)
+  (define lin0
+    (let lp ([j 0] [acc qb2])
+      (if (unsafe-fx= j GOAL-FEATURE-DIM)
+          acc
+          (lp (unsafe-fx+ j 1)
+              (unsafe-fl+ acc (unsafe-fl* (unsafe-flvector-ref qwlin j)
+                                          (unsafe-flvector-ref z j)))))))
+  (define lin
+    (let ap ([k 0] [acc lin0])
+      (if (unsafe-fx= k GOAL-HEAD-DIM)
+          acc
+          (ap (unsafe-fx+ k 1)
+              (unsafe-fl+ acc (unsafe-fl* (unsafe-flvector-ref qwlin (unsafe-fx+ GOAL-FEATURE-DIM k))
+                                          (unsafe-flvector-ref act k)))))))
+  (define hid
+    (let il ([i 0] [row 0] [hacc 0.0])
+      (if (unsafe-fx= i GOAL-IQL-CRITIC-HIDDEN-DIM)
+          hacc
+          (let* ([u0 (let jl ([j 0] [s (unsafe-flvector-ref qb1 i)])
+                       (if (unsafe-fx= j GOAL-FEATURE-DIM)
+                           s
+                           (jl (unsafe-fx+ j 1)
+                               (unsafe-fl+ s (unsafe-fl* (unsafe-flvector-ref qw1 (unsafe-fx+ row j))
+                                                         (unsafe-flvector-ref z j))))))]
+                 [a-off (unsafe-fx+ row GOAL-FEATURE-DIM)]
+                 [u (let kl ([k 0] [s u0])
+                      (if (unsafe-fx= k GOAL-HEAD-DIM)
+                          s
+                          (kl (unsafe-fx+ k 1)
+                              (unsafe-fl+ s (unsafe-fl* (unsafe-flvector-ref qw1 (unsafe-fx+ a-off k))
+                                                        (unsafe-flvector-ref act k))))))])
+            (il (unsafe-fx+ i 1)
+                (unsafe-fx+ row GOAL-IQL-ZA-DIM)
+                (unsafe-fl+ hacc (unsafe-fl* (unsafe-flvector-ref qw2 i)
+                                             (iql-pade-gelu u))))))))
+  (unsafe-fl+ lin hid))
+
+;; Pure Twin-IQL action-value vector `#fl(q1 q2 q-min)` in `(-1.60, 1.60)^3`.
+(define (evaluate-iql-q-vec feats-or-flvec acts-or-flvec)
+  (define z (ensure-iql-state-flvec feats-or-flvec))
+  (if (not z)
+      (flvector 0.0 0.0 0.0)
+      (let* ([act (ensure-iql-act-flvec z acts-or-flvec)]
+             [r1 (eval-single-iql-q-unchecked GOAL-IQL-Q1-W1 GOAL-IQL-Q1-B1 GOAL-IQL-Q1-W2
+                                              GOAL-IQL-Q1-WLIN GOAL-IQL-Q1-B2 z act)]
+             [r2 (eval-single-iql-q-unchecked GOAL-IQL-Q2-W1 GOAL-IQL-Q2-B1 GOAL-IQL-Q2-W2
+                                              GOAL-IQL-Q2-WLIN GOAL-IQL-Q2-B2 z act)])
+        (if (and (finite-fl? r1) (finite-fl? r2))
+            (let ([q1 (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh r1))]
+                  [q2 (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh r2))])
+              (flvector q1 q2 (unsafe-flmin q1 q2)))
+            (let* ([zs (sanitize-iql-state-flvec z)]
+                   [as (sanitize-iql-act-flvec act)]
+                   [s1 (eval-single-iql-q-unchecked GOAL-IQL-Q1-W1 GOAL-IQL-Q1-B1 GOAL-IQL-Q1-W2
+                                                    GOAL-IQL-Q1-WLIN GOAL-IQL-Q1-B2 zs as)]
+                   [s2 (eval-single-iql-q-unchecked GOAL-IQL-Q2-W1 GOAL-IQL-Q2-B1 GOAL-IQL-Q2-W2
+                                                    GOAL-IQL-Q2-WLIN GOAL-IQL-Q2-B2 zs as)]
+                   [q1 (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh s1))]
+                   [q2 (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh s2))])
+              (flvector q1 q2 (unsafe-flmin q1 q2)))))))
+
+(define (eval-iql-tactical-advantages-unchecked z act)
+  (define v-raw (eval-iql-value-unchecked z))
+  (define p1
+    (or (thread-cell-ref iql-p1-cell)
+        (let ([v (make-flvector GOAL-IQL-CRITIC-HIDDEN-DIM 0.0)])
+          (thread-cell-set! iql-p1-cell v)
+          v)))
+  (define p2
+    (or (thread-cell-ref iql-p2-cell)
+        (let ([v (make-flvector GOAL-IQL-CRITIC-HIDDEN-DIM 0.0)])
+          (thread-cell-set! iql-p2-cell v)
+          v)))
+  ;; Precompute 34-D linear prefix over `z[0..27]` + macro heads `a[0..5]`
+  (define l1b
+    (let lp ([j 0] [s GOAL-IQL-Q1-B2])
+      (if (unsafe-fx= j GOAL-FEATURE-DIM)
+          (let mp ([k 0] [ms s])
+            (if (unsafe-fx= k 6)
+                ms
+                (mp (unsafe-fx+ k 1)
+                    (unsafe-fl+ ms (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-WLIN (unsafe-fx+ GOAL-FEATURE-DIM k))
+                                               (unsafe-flvector-ref act k))))))
+          (lp (unsafe-fx+ j 1)
+              (unsafe-fl+ s (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-WLIN j)
+                                        (unsafe-flvector-ref z j)))))))
+  (define l2b
+    (let lp ([j 0] [s GOAL-IQL-Q2-B2])
+      (if (unsafe-fx= j GOAL-FEATURE-DIM)
+          (let mp ([k 0] [ms s])
+            (if (unsafe-fx= k 6)
+                ms
+                (mp (unsafe-fx+ k 1)
+                    (unsafe-fl+ ms (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-WLIN (unsafe-fx+ GOAL-FEATURE-DIM k))
+                                               (unsafe-flvector-ref act k))))))
+          (lp (unsafe-fx+ j 1)
+              (unsafe-fl+ s (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-WLIN j)
+                                        (unsafe-flvector-ref z j)))))))
+  ;; Precompute 32-D hidden prefix (`z[0..27]` + `a[0..5]`) once for Q1 and Q2 (`2 x 32 x 34 = 2,176` FMAs)
+  (let il ([i 0] [row 0])
+    (when (unsafe-fx< i GOAL-IQL-CRITIC-HIDDEN-DIM)
+      (let jl ([j 0]
+               [s1 (unsafe-flvector-ref GOAL-IQL-Q1-B1 i)]
+               [s2 (unsafe-flvector-ref GOAL-IQL-Q2-B1 i)])
+        (if (unsafe-fx= j GOAL-FEATURE-DIM)
+            (let kl ([k 0] [m1 s1] [m2 s2])
+              (if (unsafe-fx= k 6)
+                  (begin
+                    (unsafe-flvector-set! p1 i m1)
+                    (unsafe-flvector-set! p2 i m2))
+                  (let ([ak (unsafe-flvector-ref act k)]
+                        [wi (unsafe-fx+ row (unsafe-fx+ GOAL-FEATURE-DIM k))])
+                    (kl (unsafe-fx+ k 1)
+                        (unsafe-fl+ m1 (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-W1 wi) ak))
+                        (unsafe-fl+ m2 (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-W1 wi) ak))))))
+            (let ([zj (unsafe-flvector-ref z j)]
+                  [wi (unsafe-fx+ row j)])
+              (jl (unsafe-fx+ j 1)
+                  (unsafe-fl+ s1 (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-W1 wi) zj))
+                  (unsafe-fl+ s2 (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-W1 wi) zj))))))
+      (il (unsafe-fx+ i 1) (unsafe-fx+ row GOAL-IQL-ZA-DIM))))
+
+  (define (emode a6 a7 a8 a9)
+    (define l1
+      (unsafe-fl+ l1b
+                  (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-WLIN 34) a6)
+                              (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-WLIN 35) a7)
+                                          (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-WLIN 36) a8)
+                                                      (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-WLIN 37) a9))))))
+    (define l2
+      (unsafe-fl+ l2b
+                  (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-WLIN 34) a6)
+                              (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-WLIN 35) a7)
+                                          (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-WLIN 36) a8)
+                                                      (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-WLIN 37) a9))))))
+    (let hl ([i 0] [row 0] [h1 0.0] [h2 0.0])
+      (if (unsafe-fx= i GOAL-IQL-CRITIC-HIDDEN-DIM)
+          (let ([r1 (unsafe-fl+ l1 h1)]
+                [r2 (unsafe-fl+ l2 h2)])
+            (if (and (finite-fl? r1) (finite-fl? r2))
+                (unsafe-flmin (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh r1))
+                              (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh r2)))
+                +nan.0))
+          (let* ([i34 (unsafe-fx+ row 34)]
+                 [i35 (unsafe-fx+ row 35)]
+                 [i36 (unsafe-fx+ row 36)]
+                 [i37 (unsafe-fx+ row 37)]
+                 [u1 (unsafe-fl+ (unsafe-flvector-ref p1 i)
+                                 (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-W1 i34) a6)
+                                             (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-W1 i35) a7)
+                                                         (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-W1 i36) a8)
+                                                                     (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-W1 i37) a9)))))]
+                 [u2 (unsafe-fl+ (unsafe-flvector-ref p2 i)
+                                 (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-W1 i34) a6)
+                                             (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-W1 i35) a7)
+                                                         (unsafe-fl+ (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-W1 i36) a8)
+                                                                     (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-W1 i37) a9)))))])
+            (hl (unsafe-fx+ i 1)
+                (unsafe-fx+ row GOAL-IQL-ZA-DIM)
+                (unsafe-fl+ h1 (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q1-W2 i) (iql-pade-gelu u1)))
+                (unsafe-fl+ h2 (unsafe-fl* (unsafe-flvector-ref GOAL-IQL-Q2-W2 i) (iql-pade-gelu u2))))))))
+
+  (define a6-pi (unsafe-flvector-ref act 6))
+  (define a7-pi (unsafe-flvector-ref act 7))
+  (define a8-pi (unsafe-flvector-ref act 8))
+  (define a9-pi (unsafe-flvector-ref act 9))
+  (define q-pi (emode a6-pi a7-pi a8-pi a9-pi))
+  (if (and (finite-fl? v-raw) (finite-fl? q-pi))
+      (let ([v-psi  (unsafe-fl* GOAL-IQL-VAL-SCALE (iql-pade-tanh v-raw))]
+            [q-push (emode 0.92 0.08 0.02 a9-pi)]     ; governor-param: in-distribution push tactical slice (push=0.92, hold=0.08, retreat=0.02)
+            [q-hold (emode 0.08 0.90 0.08 a9-pi)]     ; governor-param: in-distribution hold/standoff tactical slice (push=0.08, hold=0.90, retreat=0.08)
+            [q-ret  (emode 0.02 0.26 0.92 a9-pi)]     ; governor-param: in-distribution retreat tactical slice (push=0.02, hold=0.26, retreat=0.92)
+            [q-har  (emode 0.35 0.55 0.04 0.92)])     ; governor-param: in-distribution harass/multiprong slice (sweep=0.92)
+        (flvector v-psi
+                  q-pi
+                  (unsafe-fl- q-pi v-psi)
+                  (unsafe-fl- q-push v-psi)
+                  (unsafe-fl- q-hold v-psi)
+                  (unsafe-fl- q-ret v-psi)
+                  (unsafe-fl- q-har v-psi)))
+      #f))
+
+;; Factorized Twin-IQL tactical mode advantages (< 0.005 ms/call):
+;; Returns `flvector(7)`: `#fl(v-psi q-min-pi adv-pi adv-push adv-hold adv-retreat adv-harass)`.
+(define (evaluate-iql-tactical-advantages feats-or-flvec [policy-acts-or-flvec #f])
+  (define z (ensure-iql-state-flvec feats-or-flvec))
+  (if (not z)
+      (flvector 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+      (let* ([act (ensure-iql-act-flvec z policy-acts-or-flvec)]
+             [res (eval-iql-tactical-advantages-unchecked z act)])
+        (or res
+            (eval-iql-tactical-advantages-unchecked
+             (sanitize-iql-state-flvec z)
+             (sanitize-iql-act-flvec act))))))
+
 ;; Canonical single-pass evaluator computing 10-head `goal-activations`, conserved 6-way
 ;; `goal-flow-simplex`, conserved 3-way `goal-posture-simplex`, 4-way tactical Boltzmann probs,
-;; scalar `Phi_theta`, and exact analytical shadow prices `nabla Phi_theta` coherently.
+;; scalar `Phi_theta`, exact analytical shadow prices `nabla Phi_theta`, and Twin-IQL tactical advantages.
 (define (evaluate-canonical-goal-directive
          feats-or-acts
          #:features [features #f]
@@ -1241,28 +1581,31 @@
          [(and (flvector? features) (fx= (flvector-length features) GOAL-FEATURE-DIM))
           features]
          [else #f]))
-     (define acts
+     (define-values (acts act-fv)
        (cond
-         [(goal-activations? feats-or-acts) feats-or-acts]
+         [(goal-activations? feats-or-acts)
+          (values feats-or-acts #f)]
          [(and (flvector? feats-or-acts) (fx= (flvector-length feats-or-acts) GOAL-HEAD-DIM))
-          (goal-activations (flvector-ref feats-or-acts 0)
-                            (flvector-ref feats-or-acts 1)
-                            (flvector-ref feats-or-acts 2)
-                            (flvector-ref feats-or-acts 3)
-                            (flvector-ref feats-or-acts 4)
-                            (flvector-ref feats-or-acts 5)
-                            (flvector-ref feats-or-acts 6)
-                            (flvector-ref feats-or-acts 7)
-                            (flvector-ref feats-or-acts 8)
-                            (flvector-ref feats-or-acts 9))]
+          (values (goal-activations (flvector-ref feats-or-acts 0)
+                                    (flvector-ref feats-or-acts 1)
+                                    (flvector-ref feats-or-acts 2)
+                                    (flvector-ref feats-or-acts 3)
+                                    (flvector-ref feats-or-acts 4)
+                                    (flvector-ref feats-or-acts 5)
+                                    (flvector-ref feats-or-acts 6)
+                                    (flvector-ref feats-or-acts 7)
+                                    (flvector-ref feats-or-acts 8)
+                                    (flvector-ref feats-or-acts 9))
+                  feats-or-acts)]
          [eff-fv
           (define yv (evaluate-goal-cortex-flvec eff-fv))
-          (goal-activations (flvector-ref yv 0) (flvector-ref yv 1) (flvector-ref yv 2)
-                            (flvector-ref yv 3) (flvector-ref yv 4) (flvector-ref yv 5)
-                            (flvector-ref yv 6) (flvector-ref yv 7) (flvector-ref yv 8)
-                            (flvector-ref yv 9))]
+          (values (goal-activations (flvector-ref yv 0) (flvector-ref yv 1) (flvector-ref yv 2)
+                                    (flvector-ref yv 3) (flvector-ref yv 4) (flvector-ref yv 5)
+                                    (flvector-ref yv 6) (flvector-ref yv 7) (flvector-ref yv 8)
+                                    (flvector-ref yv 9))
+                  yv)]
          [else
-          (goal-activations 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5)]))
+          (values (goal-activations 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5) #f)]))
      (define flow-sim
        (goal-flow-simplex acts
                           #:features eff-fv
@@ -1312,7 +1655,14 @@
                      'gas-bank    (fl* 0.25 (fl- (fl* 0.50 (fl+ gt gu)) 0.45))
                      'tech        (fl* 0.30 (fl- (fl* 0.50 (fl+ gt gu)) 0.45))
                      'army-parity (fl* 0.35 (fl- ga 0.50))))))
-     (goal-directive eff-gf acts flow-sim post-sim tact-probs phi shadow)]))
+     (define iql-advs
+       (if eff-fv
+           (evaluate-iql-tactical-advantages eff-fv (or act-fv acts))
+           (flvector 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+     (define iql-val (unsafe-flvector-ref iql-advs 0))
+     (define iql-qmin (unsafe-flvector-ref iql-advs 1))
+     (goal-directive eff-gf acts flow-sim post-sim tact-probs phi shadow
+                     iql-val iql-qmin iql-advs)]))
 
 (define (fmt2 v)
   (real->decimal-string (->fl v) 2))

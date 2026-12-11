@@ -46,6 +46,7 @@
 
 (define *engine-comp-memo-table* (make-weak-hasheq))
 (define *engine-step-memo-table* (make-weak-hasheq))
+(define *engine-pending-cyber-table* (make-weak-hasheq))
 (define *macro-output-directive-table* (make-weak-hasheq))
 
 (define (macro-step-output-goal-directive out)
@@ -81,6 +82,7 @@
   (reset-detector-cooldown-state! st)
   (hash-remove! *engine-comp-memo-table* st)
   (hash-remove! *engine-step-memo-table* st)
+  (hash-remove! *engine-pending-cyber-table* st)
   (void))
 
 (define (ht-int ht k [d 0])
@@ -688,7 +690,78 @@
    #:enemy-resources-lost (and bilat-present? enemy-res-lost)
    #:rolling-60s-trade-ratio (and bilat-present? r60-ratio)))
 
-(define (step-macro-engine! st input)
+(define ENGINE-CYBERCORE-TRANSIT-LATCH-FRAMES 180) ; physics: <= 8.0s (180f @ 22.4fps) Probe walk transit window before CyberCore footprint appears
+
+(define (input-confirmed-cybercore-count inp)
+  (define rdy (macro-step-input-ready-bldg-counts inp))
+  (define tot (macro-step-input-total-bldg-counts inp))
+  (define p-tot (perception-aware-total-bldgs inp))
+  (define etas (macro-step-input-in-progress-etas-sec inp))
+  (define eta-cnt
+    (if (and (hash? etas)
+             (let ([v (hash-ref etas 'cybernetics-core #f)])
+               (and (real? v) (>= v 0.0))))
+        1
+        0))
+  (max (count-equivalent-structures rdy 'cybernetics-core)
+       (count-equivalent-structures tot 'cybernetics-core)
+       (count-equivalent-structures p-tot 'cybernetics-core)
+       eta-cnt))
+
+(define (deduplicate-cybercore-orders orders block-all?)
+  (define emitted-cyber? #f)
+  (define filtered
+    (for/fold ([acc '()]) ([o (in-list orders)])
+      (cond
+        [(and (eq? (macro-order-kind o) 'build)
+              (eq? (macro-order-sym o) 'cybernetics-core))
+         (cond
+           [(or block-all? emitted-cyber?)
+            acc]
+           [else
+            (set! emitted-cyber? #t)
+            (cons (if (> (macro-order-count o) 1)
+                      (struct-copy macro-order o [count 1])
+                      o)
+                  acc)])]
+        [else
+         (cons o acc)])))
+  (values (reverse filtered) emitted-cyber?))
+
+(define (step-macro-engine! st raw-input)
+  (define raw-race (macro-step-input-race raw-input))
+  (define frame-raw (macro-step-input-frame raw-input))
+  (define actual-cybers-in
+    (if (eq? raw-race 'Protoss)
+        (input-confirmed-cybercore-count raw-input)
+        0))
+  (when (and (eq? raw-race 'Protoss)
+             (macro-engine-state? st))
+    (define prev-latched-fr (hash-ref *engine-pending-cyber-table* st #f))
+    (when (and prev-latched-fr
+               (or (>= actual-cybers-in 1)
+                   (< frame-raw prev-latched-fr)
+                   (> (- frame-raw prev-latched-fr) ENGINE-CYBERCORE-TRANSIT-LATCH-FRAMES)
+                   (refusal-active? (macro-step-input-physical-refusals raw-input)
+                                    'cybernetics-core
+                                    frame-raw)))
+      (hash-remove! *engine-pending-cyber-table* st)))
+  (define cyber-transit-latched?
+    (and (eq? raw-race 'Protoss)
+         (not (frame-perception? (macro-step-input-perception raw-input))) ; physics: live perception tracks actual Probe AbilityId 894 order
+         (= actual-cybers-in 0)
+         (macro-engine-state? st)
+         (integer? (hash-ref *engine-pending-cyber-table* st #f))))
+  (define input
+    (if cyber-transit-latched?
+        (let ([tot0 (macro-step-input-total-bldg-counts raw-input)]
+              [etas0 (macro-step-input-in-progress-etas-sec raw-input)])
+          (struct-copy macro-step-input raw-input
+                       [total-bldg-counts
+                        (hash-set (if (hash? tot0) tot0 (hasheq)) 'cybernetics-core 1)]
+                       [in-progress-etas-sec
+                        (hash-set (if (hash? etas0) etas0 (hasheq)) 'cybernetics-core 36.0)])) ; sc2-constant: 36.0s Cybernetics Core warp-in time
+        raw-input))
   (define race (macro-step-input-race input))
   (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
@@ -751,7 +824,10 @@
                 [high-bank-subtick?
                  (and (<= 1 df 12) ; governor-param: <= 12f (0.54s) single-step high-bank reuse between fresh macro sweeps
                       (= c-hits 0) ; governor-param: at most 1 sub-tick reuse before fresh evaluation
-                      (null? (macro-step-output-orders c-out))
+                      (or (null? (macro-step-output-orders c-out))
+                          (and (<= df 8) ; governor-param: <= 8f (0.36s) single-step high-bank reuse when open-slots & counts are identical
+                               (andmap (lambda (o) (not (memq (macro-order-kind o) '(train morph morph-unit morph-unit-batch))))
+                                       (macro-step-output-orders c-out))))
                       (>= c-min 1500) ; physics: >= 1500M surplus bank exceeds all SC2 unit/structure/upgrade costs
                       (>= c-gas 900)  ; physics: >= 900G surplus bank exceeds all SC2 Vespene thresholds
                       (or (>= c-min 1800) (< cur-min-in 1800)) ; physics: never straddle 1800M dual-expand surge threshold
@@ -784,9 +860,11 @@
        (hash-set! *macro-output-directive-table* st cached-dir))
      cached-out]
     [else
-     (step-macro-engine-core! st input race fp owm sum frame-in step-memo-sig cur-min-in cur-gas-in cached-step-recs)]))
+     (step-macro-engine-core! st input race fp owm sum frame-in step-memo-sig cur-min-in cur-gas-in cached-step-recs
+                              actual-cybers-in cyber-transit-latched?)]))
 
-(define (step-macro-engine-core! st input race fp owm sum frame-in step-memo-sig cur-min-in cur-gas-in cached-step-recs)
+(define (step-macro-engine-core! st input race fp owm sum frame-in step-memo-sig cur-min-in cur-gas-in cached-step-recs
+                                 [actual-cybers-in 0] [cyber-transit-latched? #f])
   (define rich-geysers
     (if (frame-perception? fp) (fp-ally-rich-geyser-count fp) 0))
 
@@ -855,11 +933,29 @@
   ;; Stage 3: Worker, Expansion & TownHall Governor (Disjoint P/T workers -> Expand -> OC/PF)
   (define sec-eng (/ (exact->inexact (macro-step-input-frame input)) SC2-FASTER-FPS)) ; physics: Faster game seconds
   (define sig-eng (owm-build-control-signals owm))
+  (define fp-distinct-enemy-ths-eng
+    (if (and (frame-perception? fp) (pair? (frame-perception-enemy-ths fp)))
+        (let loop ([ths (frame-perception-enemy-ths fp)] [pts '()])
+          (cond
+            [(null? ths) (length pts)]
+            [else
+             (define u (car ths))
+             (define tx (if (hash? u) (hash-ref u 'x #f) #f))
+             (define ty (if (hash? u) (hash-ref u 'y #f) #f))
+             (if (and (real? tx) (real? ty)
+                      (> (+ (abs (exact->inexact tx)) (abs (exact->inexact ty))) 1.0) ; physics: exclude dummy (0,0) coordinates
+                      (not (for/or ([pt (in-list pts)])
+                             (let ([dx (- (exact->inexact tx) (car pt))]
+                                   [dy (- (exact->inexact ty) (cdr pt))])
+                               (< (+ (* dx dx) (* dy dy)) 100.0))))) ; physics: >= 10.0t separates distinct TownHalls
+                 (loop (cdr ths) (cons (cons (exact->inexact tx) (exact->inexact ty)) pts))
+                 (loop (cdr ths) pts))]))
+        0))
   (define scouted-eb-eng
     (max 1
          (owm-control-signals-confirmed-bases sig-eng)
          (if sum (opponent-world-summary-confirmed-bases sum) 1)
-         (if (frame-perception? fp) (length (frame-perception-enemy-ths fp)) 0)))
+         fp-distinct-enemy-ths-eng))
   (define t-bases-eng
     (max r-bases-eng
          (case race
@@ -1005,6 +1101,27 @@
         '()))
 
   ;; Stage 4 & 5: Addon-Before-Filler -> Tech/Upgrades -> Neural Larva Split & Infra -> Combat Units
+  (define pt-backbone-target-eng
+    (cond
+      [(eq? race 'Terran)
+       (cond [(and (>= r-bases-eng 4) (>= workers-now 50)) 8] ; pro-data: 4b >= 50 SCVs targets 8 Barracks
+             [(and (>= r-bases-eng 3) (>= workers-now 54)) 8] ; pro-data: 3b >= 54 SCVs targets 8 Barracks
+             [(and (>= r-bases-eng 3) (>= workers-now 48)) 7] ; pro-data: 3b >= 48 SCVs targets 7 Barracks
+             [else 0])]
+      [(eq? race 'Protoss)
+       (cond [(and (>= r-bases-eng 4) (>= workers-now 56)) 10] ; pro-data: 4b >= 56 Probes targets 10..12 Gateways
+             [(and (>= r-bases-eng 3) (>= workers-now 48)) 8]  ; pro-data: 3b >= 48 Probes targets 8 Gateways
+             [else 0])]
+      [else 0]))
+  (define (pt-backbone-need-resv-now? cm)
+    (and (> pt-backbone-target-eng 0)
+         (not imminent-crisis-outnumbered?)
+         (< (count-equivalent-structures (perception-aware-total-bldgs input)
+                                         (if (eq? race 'Terran) 'barracks 'gateway))
+            pt-backbone-target-eng)
+         (= (idle-core-tech-unit-min-headroom ledger input we-plan cm
+                                              #:suppressed-units suppressed-t1)
+            0)))
   (define infra-ran? #f)
   (define desired-addons (hasheq))
   (define cc-out
@@ -1019,9 +1136,13 @@
                               #:safe-infra-proc
                               (lambda (cm)
                                 (set! infra-ran? #t)
+                                (define allow-bb-res?
+                                  (and (< (resource-ledger-avail-min ledger) 150) ; sc2-constant: 150M Barracks/Gateway cost
+                                       (pt-backbone-need-resv-now? cm)))
                                 (set! desired-addons
                                       (run-infra-scaler! ledger input bo-front we-plan cm
-                                                         #:reserve-air-hunter-supply? reserve-air-hunter-eng?)))))
+                                                         #:reserve-air-hunter-supply? reserve-air-hunter-eng?
+                                                         #:allow-backbone-reserve? allow-bb-res?)))))
   (when (and (not memo-hit-vec) (vector? (unbox comp-memo-box)))
     (hash-set! *engine-comp-memo-table* st
                (vector frame-eng 0 comp-memo-sig (unbox comp-memo-box))))
@@ -1072,12 +1193,16 @@
           0
           (idle-core-tech-unit-min-headroom ledger input we-plan comp-mix
                                             #:suppressed-units suppressed-t1)))
+    (define allow-fallback-bb-res?
+      (and (= post-cc-core-hm 0)
+           (pt-backbone-need-resv-now? comp-mix)))
     (when (or (= post-cc-core-hm 0)
-              (>= (resource-ledger-avail-min ledger) (+ post-cc-core-hm 150))) ; physics: 150M Gate/Rax + <=275M core tech headroom
+              (>= (resource-ledger-avail-min ledger) (+ post-cc-core-hm 150)) ; physics: 150M Gate/Rax + <=275M core tech headroom
+              allow-fallback-bb-res?)
       (set! desired-addons
             (run-infra-scaler! ledger input bo-front we-plan comp-mix
                                #:reserve-air-hunter-supply? reserve-air-hunter-eng?
-                               #:allow-backbone-reserve? #f))))
+                               #:allow-backbone-reserve? allow-fallback-bb-res?))))
 
   ;; Stage 5c: Endgame Split-Map Continuous Pre-Expansion, Orthogonal T3 Pre-Unlock & Air Chaining
   (apply-endgame-split-map-goals! ledger input owm fp r-bases-eng workers-now imminent-home-danger-eng?)
@@ -1117,8 +1242,23 @@
     (append (bo-exec-outcome-swap-orders bo-out)
             (for/list ([req (in-list (ledger-committed-requests ledger))])
               (ledger-request->macro-order req dirs-by-sym r-upgs))))
-  (define orders (coalesce-macro-orders raw-orders))
-  (define reservations (resource-ledger-reservations ledger))
+  (define orders0 (coalesce-macro-orders raw-orders))
+  (define-values (orders cyber-emitted-now?)
+    (if (eq? race 'Protoss)
+        (deduplicate-cybercore-orders orders0 (or (>= actual-cybers-in 1) cyber-transit-latched?))
+        (values orders0 #f)))
+  (when (and cyber-emitted-now?
+             (not (frame-perception? fp))
+             (= actual-cybers-in 0)
+             (macro-engine-state? st))
+    (hash-set! *engine-pending-cyber-table* st frame-in))
+  (define reservations
+    (if (and (eq? race 'Protoss)
+             (or (>= actual-cybers-in 1) cyber-transit-latched? cyber-emitted-now?))
+        (filter (lambda (rv)
+                  (not (eq? (ledger-request-id (ledger-reservation-req rv)) 'cybernetics-core)))
+                (resource-ledger-reservations ledger))
+        (resource-ledger-reservations ledger)))
 
   (define saving-sym
     (if (pair? reservations)

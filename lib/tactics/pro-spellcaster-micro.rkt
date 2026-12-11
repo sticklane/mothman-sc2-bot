@@ -655,6 +655,16 @@
         (hash-set! oracle-rev-retreat-table claims ht)
         ht)))
 
+(define oracle-beam-cmd-cd-table : (HashTable spell-claims (HashTable Integer Integer))
+  ((inst make-weak-hasheq spell-claims (HashTable Integer Integer))))
+
+(: get-oracle-beam-cmd-cd-table (-> spell-claims (HashTable Integer Integer)))
+(define (get-oracle-beam-cmd-cd-table claims)
+  (or (hash-ref oracle-beam-cmd-cd-table claims (lambda () #f))
+      (let ([ht : (HashTable Integer Integer) ((inst make-hasheqv Integer Integer))])
+        (hash-set! oracle-beam-cmd-cd-table claims ht)
+        ht)))
+
 ;; SC2 4.10 (`Base75689`) lacks 5.0.14-only abilities such as Microbial Shroud (`4111`):
 ;; when live ResponseData is loaded, require the ability to be explicitly present and `#t`.
 (: live-ability-explicitly-present? (-> Integer Boolean))
@@ -1870,6 +1880,7 @@
   (hash-set! sentry-gs-frame-table dst (clone-int-int-ht (get-sentry-gs-table src)))
   (hash-set! disruptor-nova-ready-table dst (clone-int-int-ht (get-disruptor-nova-ready-table src)))
   (hash-set! oracle-rev-retreat-table dst (clone-int-vec-ht (get-oracle-rev-retreat-table src)))
+  (hash-set! oracle-beam-cmd-cd-table dst (clone-int-int-ht (get-oracle-beam-cmd-cd-table src)))
   dst)
 
 (: sync-int-key! (-> (HashTable Integer Integer) (HashTable Integer Integer) Integer Void))
@@ -1924,6 +1935,7 @@
   (sync-int-key! (get-sentry-gs-table dst) (get-sentry-gs-table trial) ctag)
   (sync-int-key! (get-disruptor-nova-ready-table dst) (get-disruptor-nova-ready-table trial) ctag)
   (sync-vec-key! (get-oracle-rev-retreat-table dst) (get-oracle-rev-retreat-table trial) ctag)
+  (sync-int-key! (get-oracle-beam-cmd-cd-table dst) (get-oracle-beam-cmd-cd-table trial) ctag)
   ;; Sync army-wide timestamps when matching ability was admitted
   (when (eq? ab 'guardian-shield)
     (set-spell-claims-last-guardian-shield-frame! dst (spell-claims-last-guardian-shield-frame trial)))
@@ -3305,16 +3317,16 @@
   (if (not (spell-valid-for-target-attrs? 'neural-parasite sym))
       0.0
       (case sym
-        [(carrier) 130.0]
+        [(carrier) 130.0] ; governor-param: high-value capital Neural Parasite target weights
         [(battlecruiser) 125.0]
         [(tempest) 118.0]
         [(thor thor-ap) 115.0]
         [(colossus) 112.0]
         [(siege-tank-sieged siege-tank) 108.0]
         [(archon) 105.0]
-        [(immortal) 102.0]
-        [(brood-lord broodlord) 100.0]
-        [(lurker-burrowed lurker-mp-burrowed lurker lurker-mp) 98.0]
+        [(immortal) 104.0]
+        [(brood-lord broodlord) 103.0]
+        [(lurker-burrowed lurker-mp-burrowed lurker lurker-mp) 102.0]
         [(liberator-ag liberator) 96.0]
         [(void-ray) 92.0]
         [(disruptor) 90.0]
@@ -4101,9 +4113,9 @@
                 [(spellcaster-channel-protected? u) #f]
                 [(eq? sym 'infestor-burrowed)
                  ;; Burrowed Infestor can still safely channel Neural Parasite
-                 (define neural-rng (max 8.5 SC2-INFESTOR-NEURAL-CAST-RANGE)) ; physics: >=8.5t Neural cast envelope (8.0t edge-to-edge + unit radii)
+                 (define neural-rng (max 9.0 SC2-INFESTOR-NEURAL-CAST-RANGE)) ; physics: 9.0t LotV Neural Parasite cast range
                  (define friendly-army-near?
-                   (any-unit-within? ally-units ux uy 16.0 ; physics: <=16.0t friendly army cover allows safe rear Infestor Neural
+                   (any-unit-within? ally-units ux uy 22.0 ; physics: <=22.0t friendly army cover supports standoff-excursion Neural
                                      (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))
                  (and neural-ok?
                       (>= en SC2-INFESTOR-NEURAL-ENERGY)
@@ -4113,20 +4125,20 @@
                                      (lambda ([e : Any])
                                        (and (not (uh-has-buff? e 'neural-parasite))
                                             (= (spell-unit-claim-count claims 'neural-parasite (uh-tag e) current-frame) 0)
-                                            (> (infestor-neural-weight (uh-type e)) 0.0)
+                                            (> (infestor-neural-weight (uh-mode-sym e)) 0.0)
                                             (or friendly-army-near?
-                                                (any-unit-within? ally-units (uh-x e) (uh-y e) 12.0 ; physics: <=12.0t friendly army engaging Neural target
+                                                (any-unit-within? ally-units (uh-x e) (uh-y e) 14.0 ; physics: <=14.0t friendly army engaging Neural target
                                                                   (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))))
-                                     (lambda ([e : Any]) (infestor-neural-weight (uh-type e))))])
+                                     (lambda ([e : Any]) (infestor-neural-weight (uh-mode-sym e))))])
                         (and ok?
                              (spell-claim-unit?! claims 'neural-parasite (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
                                                  #:caster-tag tag)
                              (spell-directive tag sym 'neural-parasite 'unit (uh-tag tgt)
                                               (uh-x tgt) (uh-y tgt) 'infestor-neural))))]
                 [else
-                 (define neural-rng (max 8.5 SC2-INFESTOR-NEURAL-CAST-RANGE))
+                 (define neural-rng (max 9.0 SC2-INFESTOR-NEURAL-CAST-RANGE)) ; physics: 9.0t LotV Neural Parasite cast range
                  (define friendly-army-near?
-                   (any-unit-within? ally-units ux uy 16.0 ; physics: <=16.0t friendly army cover allows safe rear Infestor Neural
+                   (any-unit-within? ally-units ux uy 22.0 ; physics: <=22.0t friendly army cover supports standoff-excursion Neural
                                      (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))
                  ;; L39-P0-1d + L40-P0-1e (`z14` + `novel-116`): If ANOTHER Infestor already claimed a
                  ;; Neural (or Neural-approach) on this tick AND THIS Infestor does NOT already hold an
@@ -4195,11 +4207,11 @@
                                       (lambda ([e : Any])
                                         (and (not (uh-has-buff? e 'neural-parasite))
                                              (= (spell-unit-claim-count claims 'neural-parasite (uh-tag e) current-frame) 0)
-                                             (> (infestor-neural-weight (uh-type e)) 0.0)
+                                             (> (infestor-neural-weight (uh-mode-sym e)) 0.0)
                                              (or friendly-army-near?
-                                                 (any-unit-within? ally-units (uh-x e) (uh-y e) 12.0
+                                                 (any-unit-within? ally-units (uh-x e) (uh-y e) 14.0 ; physics: <=14.0t friendly army engaging Neural target
                                                                    (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))))
-                                      (lambda ([e : Any]) (infestor-neural-weight (uh-type e))))])
+                                      (lambda ([e : Any]) (infestor-neural-weight (uh-mode-sym e))))])
                          (and ok?
                               (spell-claim-unit?! claims 'neural-parasite (uh-tag tgt) current-frame UNIT-SPELL-CLAIM-TTL
                                                   #:caster-tag tag)
@@ -4207,7 +4219,7 @@
                                                (uh-x tgt) (uh-y tgt) 'infestor-neural))))
                   ;; 1b. L39-P0-1d + L40-P0-1e (`z14`): When an unclaimed (or self-claimed!) high-value
                   ;;     Neural target (`>= 102.0`: SiegeTankSieged/Thor/Colossus/Carrier/BC/Tempest/Archon/Immortal)
-                  ;;     sits just outside cast range (`8.5..14.0t`), reserve 1 approaching Infestor per target
+                  ;;     sits just outside cast range (`9.0..14.5t`), reserve 1 approaching Infestor per target
                   ;;     and ALLOW the same `caster-tag` to renew and continue its own `neural-approach` claim
                   ;;     on tick 2..N instead of self-blocking and falling through to Fungal!
                   (and neural-ok?
@@ -4217,16 +4229,16 @@
                        (not (any-unit-within? enemy-units ux uy (if (< (uh-hp-ratio u) 0.60) 4.5 3.5) sc2-enemy-unit-targetable?))
                        (let-values ([(ok? tgt _w)
                                      (best-unit-target
-                                      ux uy 14.0 enemy-units
+                                      ux uy 14.5 enemy-units ; physics: 9.0t Neural cast + 5.5t standoff excursion approach
                                       (lambda ([e : Any])
                                         (and (not (uh-has-buff? e 'neural-parasite))
                                              (= (spell-unit-claim-count claims 'neural-parasite (uh-tag e) current-frame) 0)
                                              (not (spell-unit-claimed-by-other? claims 'neural-approach (uh-tag e) tag current-frame))
-                                             (>= (infestor-neural-weight (uh-type e)) 102.0)))
+                                             (>= (infestor-neural-weight (uh-mode-sym e)) 102.0))) ; governor-param: >=102.0 capital/siege anchor threshold
                                       (lambda ([e : Any])
-                                        (+ (infestor-neural-weight (uh-type e))
+                                        (+ (infestor-neural-weight (uh-mode-sym e))
                                            (if (spell-unit-claimed-by-self? claims 'neural-approach (uh-tag e) tag current-frame)
-                                               50.0
+                                               50.0 ; governor-param: +50.0 sticky self-claim renewal bonus
                                                0.0))))])
                          (and ok?
                               (or (spell-renew-unit-claim! claims 'neural-approach (uh-tag tgt) tag current-frame 12)
@@ -4356,6 +4368,15 @@
                                                                    #:home-x home-x #:home-y home-y
                                                                    #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
                     (and ok-s?
+                         (not (and (>= en 75.0) ; physics: >=75.0e spell-ready Infestor stays in 6.5..15.5t excursion cast window
+                                   (>= (uh-hp-ratio u) 0.60) ; physics: >=60% HP healthy excursion caster
+                                   (not (any-unit-within? enemy-units ux uy 6.5 unit-combat-relevant?))
+                                   (any-unit-within? enemy-units ux uy 15.5
+                                                     (lambda ([e : Any])
+                                                       (or (and neural-ok?
+                                                                (>= en SC2-INFESTOR-NEURAL-ENERGY)
+                                                                (> (infestor-neural-weight (uh-mode-sym e)) 0.0))
+                                                           (unit-combat-relevant? e))))))
                          (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: pull Infestor drifted ahead of -3.5t behind frontline
                          (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
                          (spell-directive tag 'infestor 'move 'kite 0 rx ry 'infestor-rear-standoff-leash))))])]
@@ -4390,6 +4411,25 @@
                       (and (not (= (uh-tag a) tag))
                            (unit-combat-relevant? a)
                            (sc2-unit-can-attack-air? (uh-type a))))))
+                 (define allies-22-cnt : Integer
+                   (count-units-within
+                    ally-units ux uy 22.0 ; physics: 22.0t standoff spell-excursion friendly army backing horizon
+                    (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a)))))
+                 (define aa-allies-22-cnt : Integer
+                   (count-units-within
+                    ally-units ux uy 22.0 ; physics: 22.0t standoff spell-excursion anti-air backing horizon
+                    (lambda ([a : Any])
+                      (and (not (= (uh-tag a) tag))
+                           (unit-combat-relevant? a)
+                           (sc2-unit-can-attack-air? (uh-type a))))))
+                 (define excursion-backed? : Boolean
+                   (or (>= allies-12-cnt 2)
+                       (>= allies-145-cnt 2)
+                       (>= allies-22-cnt 3))) ; governor-param: >=2 close or >=3 standoff-excursion allies within 22.0t
+                 (define excursion-aa-backed? : Boolean
+                   (or (>= aa-allies-12-cnt 1)
+                       (>= aa-allies-145-cnt 1)
+                       (>= aa-allies-22-cnt 2))) ; governor-param: >=1 close or >=2 standoff-excursion AA allies within 22.0t
                  (define w52-hv-abduct-syms : (Listof Symbol)
                    '(siege-tank-sieged colossus immortal tempest carrier battlecruiser
                      thor thor-ap liberator-ag lurker-burrowed lurker-mp-burrowed
@@ -4459,7 +4499,7 @@
                    (let ([abduct-en0 (sc2-spell-energy 'abduct 75.0)]
                          [abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
                      (and (>= en abduct-en0)
-                          (>= allies-145-cnt 3) ; governor-param: >= 3 friendly combat units within 14.5t to focus abducted capital ship
+                          (or (>= allies-145-cnt 3) (>= allies-22-cnt 4)) ; governor-param: >=3 close or >=4 excursion combat allies to focus abducted capital ship
                           (any-unit-within?
                            enemy-units ux uy (+ abduct-rng0 4.0) ; physics: Abduct 9.0t cast + 4.0t approach
                            (lambda ([e : Any])
@@ -4475,12 +4515,12 @@
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
                  ;; W43/W45/W52-P1-5: >=75e Viper Abduct priority on high-value siege/capital/armored units
                  ;; (SiegeTankSieged, Colossus, Immortal, Tempest, Carrier, Battlecruiser, Thor, LiberatorAG,
-                 ;;  LurkerBurrowed, Disruptor, Archon, BroodLord) with allied DPS <= 12t/14.5t!
+                 ;;  LurkerBurrowed, Disruptor, Archon, BroodLord) with allied DPS <= 12t/14.5t/22.0t excursion!
                  (define protoss-abduct-anchor-ready? : Boolean
                    (let ([abduct-en0 (sc2-spell-energy 'abduct 75.0)]
                          [abduct-rng0 (sc2-spell-cast-range 'abduct 9.0)])
                      (and (>= en abduct-en0)
-                          (or (>= allies-12-cnt 2) (>= allies-145-cnt 2)) ; governor-param: >=2 allied DPS units within 12t/14.5t for anchor pull
+                          excursion-backed? ; governor-param: allied DPS backing within 12t/14.5t/22t excursion for anchor pull
                           (any-unit-within?
                            enemy-units ux uy (+ abduct-rng0 5.5) ; physics: 9.0t Abduct + 5.5t standoff approach (14.5t)
                            (lambda ([e : Any])
@@ -4490,21 +4530,20 @@
                                   (memq ms w52-hv-abduct-syms)
                                   (or (not (uh-flying? e))
                                       (eq? ms 'colossus)
-                                      (>= aa-allies-12-cnt 1)
-                                      (>= aa-allies-145-cnt 1)) ; governor-param: >=1 anti-air ally required for air capital pull
+                                      excursion-aa-backed?) ; governor-param: anti-air ally backing required for air capital pull
                                   (not (uh-has-buff? e 'blinding-cloud))
                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))))))
                  (: try-viper-immediate-9t-abduct! (-> (Option spell-directive)))
                  (define (try-viper-immediate-9t-abduct!)
-                   ;; W52-P1-5 / W55-P1-5B: Aggressive 11.5t scan-envelope Abduct onto high-value siege/capital/armored
-                   ;; units whenever friendly allied DPS sits within <=12.0t (or 14.5t) behind the Viper,
-                   ;; yielding 9.01..11.5t solo engaged Siege Tanks to Priority 1 Blinding Cloud when >=100e
+                   ;; W52-P1-5 / W55-P1-5B: Aggressive 12.0t scan-envelope Abduct onto high-value siege/capital/armored
+                   ;; units whenever friendly allied DPS sits behind the Viper (including 22.0t standoff excursion),
+                   ;; yielding 9.01..12.0t solo engaged Siege Tanks to Priority 1 Blinding Cloud when >=100e
                    ;; & >=4 ground allies engage (preserving W41-P0-4b).
                    (define abduct-en0 (sc2-spell-energy 'abduct 75.0))
                    (define abduct-rng0 (sc2-spell-cast-range 'abduct 9.0))
-                   (define abduct-scan-r (+ abduct-rng0 2.5)) ; physics: 11.5t aggressive high-value Tank/Colossus Abduct scan envelope
+                   (define abduct-scan-r (+ abduct-rng0 3.0)) ; physics: 12.0t standoff-excursion high-value Tank/Colossus/Tempest Abduct scan envelope
                    (and (>= en abduct-en0)
-                        (or (>= allies-12-cnt 2) (>= allies-145-cnt 2))
+                        excursion-backed?
                         (not cap-ship-pbomb-ready?)
                         (let-values ([(ok? tgt _w)
                                       (best-unit-target
@@ -4531,8 +4570,7 @@
                                               (not yield-solo-tank-to-bc?)
                                               (or (not (uh-flying? e))
                                                   (eq? ms 'colossus)
-                                                  (>= aa-allies-12-cnt 1)
-                                                  (>= aa-allies-145-cnt 1))
+                                                  excursion-aa-backed?)
                                               (not (uh-has-buff? e 'blinding-cloud))
                                               (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
                                               (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
@@ -4611,7 +4649,7 @@
                         [bc-en (sc2-spell-energy 'blinding-cloud 100.0)])
                     (and (>= en bc-en)
                          (let* ([bc-approach (+ bc-rng 1.5)] ; physics: 11.0t cast + 1.5t generic approach
-                                [bc-siege-approach (if (>= allies-145-cnt 2) (+ bc-rng 3.5) bc-approach)] ; physics: 14.5t standoff siege-clump approach eliminates 12.5..15.0t deadzone
+                                [bc-siege-approach (if excursion-backed? (+ bc-rng 3.5) bc-approach)] ; physics: 14.5t standoff-excursion siege-clump approach
                                 [siege-cands
                                  (filter (lambda ([e : Any])
                                            (and (hash? e)
@@ -4796,7 +4834,7 @@
                                         (best-unit-target ux uy (if cap-ship-pbomb-ready? 15.5 13.0) ; physics: 15.5t capital standoff vs 13.0t air clump horizon
                                                           enemy-units pbomb-eligible? pbomb-score-fn)])
                             (and pb13-ok?
-                                 (or (and (>= allies-145-cnt 2)
+                                 (or (and excursion-backed?
                                           (not (solo-175e-cap-ship? pb-tgt))
                                           (or protoss-abduct-anchor-ready?
                                               (not (and (high-val-cap-ship? pb-tgt)
@@ -4812,7 +4850,7 @@
                                                                   (> (viper-abduct-weight ms) 0.0)
                                                                   (or (not (uh-flying? e))
                                                                       (eq? ms 'colossus)
-                                                                      (>= aa-allies-145-cnt 1)) ; governor-param: >=1 AA ally for air pull
+                                                                      excursion-aa-backed?) ; governor-param: AA ally backing for air pull
                                                                   (not (uh-has-buff? e 'blinding-cloud))
                                                                   (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
                                                                   (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
@@ -4837,17 +4875,18 @@
                                             [ay (clamp-coord (+ uy (* step (/ dy d))))])
                                        (spell-directive tag 'viper 'move 'move 0 ax ay 'viper-approach-parasitic-bomb))))))
                      ;; 3. Abduct into friendly combat units (`energy >= 75`, approach up to 14.5t vs entrenched
-                     ;;    Siege Tanks/PFs when allies sit within 14.5t, even when `en >= 100`!).
+                     ;;    Siege Tanks/PFs when allies sit within 14.5t..22.0t excursion, even when `en >= 100`!).
                      ;;    Blinding Cloud (`<= 14.5t` siege clumps) and Parasitic Bomb (`<= 13.0t` air clumps)
                      ;;    already ran above, so zero `[8.51..13.0t]` or `[12.51..15.0t]` deadzone remains.
                      (let* ([en-below-100? (< en 100.0)]
                             [standoff-breaker? (or en-below-100? cap-ship-abduct-ready? entrenched-siege-nearby? protoss-abduct-anchor-ready?)]
-                            [ally-r (if standoff-breaker? 14.5 11.0)] ; physics: 14.5t standoff siege/Protoss-anchor ally pull horizon
-                            [ally-min (if (or en-below-100? entrenched-siege-nearby? protoss-abduct-anchor-ready?) 2 3)]) ; governor-param: >=2 allies within 14.5t for Tank/Protoss Abduct
+                            [ally-r (if standoff-breaker? 22.0 12.0)] ; physics: 22.0t standoff-excursion siege/Protoss-anchor ally pull horizon
+                            [ally-min (if (or en-below-100? entrenched-siege-nearby? protoss-abduct-anchor-ready?) 2 3)]) ; governor-param: >=2 allies within pull horizon for Tank/Protoss Abduct
                        (and (>= en (sc2-spell-energy 'abduct 75.0))
-                            (>= (count-units-within ally-units ux uy ally-r
-                                                    (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a))))
-                                ally-min)
+                            (or excursion-backed?
+                                (>= (count-units-within ally-units ux uy ally-r
+                                                        (lambda ([a : Any]) (and (not (= (uh-tag a) tag)) (unit-combat-relevant? a))))
+                                    ally-min))
                             (let* ([abduct-rng (sc2-spell-cast-range 'abduct 9.0)]
                                    [abduct-search-r (if (or entrenched-siege-nearby? protoss-abduct-anchor-ready?)
                                                         (+ abduct-rng 5.5)
@@ -4861,15 +4900,14 @@
                                                (define max-d-e
                                                  (if (or (memq ms w52-hv-abduct-syms)
                                                          (eq? ms 'siege-tank))
-                                                     (if (or (>= allies-12-cnt 2) (>= allies-145-cnt 2)) (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank/Thor/Capital/Protoss pull
+                                                     (if excursion-backed? (+ abduct-rng 5.5) (+ abduct-rng 2.5)) ; physics: 14.5t standoff perimeter Tank/Thor/Capital/Protoss pull
                                                      (+ abduct-rng 4.0))) ; physics: 13.0t capital/artillery pull
                                                (and (not (unit-attr-has-any? ms SC2-UNIT-ATTR-HEROIC))
                                                     (> (viper-abduct-weight ms) 0.0)
                                                     (<= d-e max-d-e)
                                                     (or (not (uh-flying? e))
                                                         (eq? ms 'colossus)
-                                                        (>= aa-allies-12-cnt 1)
-                                                        (>= aa-allies-145-cnt 1)) ; governor-param: >=1 AA ally for air pull
+                                                        excursion-aa-backed?) ; governor-param: AA ally backing required for air pull
                                                     (not (uh-has-buff? e 'blinding-cloud))
                                                     (not (spell-point-claimed? claims 'parasitic-bomb-zone (uh-x e) (uh-y e) 3.5 current-frame))
                                                     (= (spell-unit-claim-count claims 'abduct (uh-tag e) current-frame) 0)))
@@ -4896,8 +4934,8 @@
                   ;;    Abduct/BC/PBomb target in range, immediately Consume a distinct healthy (HP > 350)
                   ;;    friendly Zerg structure within <=52t so 3-4 Vipers sustain >=5.0 Consume/built!
                   (or (and (< en 165.0) ; governor-param: <165.0e proactive recharge keeps 2x Abduct / BC+Abduct ready
-                           (or (< en 125.0) ; physics: >=125.0e spell-ready Viper never abandons live <=14.0t high-value/air fight
-                               (not (any-unit-within? enemy-units ux uy 14.0
+                           (or (< en 75.0) ; physics: >=75.0e spell-ready Viper never abandons live <=16.0t high-value/air standoff excursion
+                               (not (any-unit-within? enemy-units ux uy 16.0 ; physics: 16.0t standoff-excursion siege/capital target horizon
                                                       (lambda ([e : Any])
                                                         (and (sc2-enemy-unit-targetable? e)
                                                              (or (> (viper-abduct-weight (uh-mode-sym e)) 0.0)
@@ -4924,9 +4962,9 @@
                                                                    #:home-x home-x #:home-y home-y
                                                                    #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
                     (and ok-s?
-                         (or (< en 125.0) ; physics: >=125e spell-ready Viper stays in 7.0..14.5t cast approach window
-                             (any-unit-within? enemy-units ux uy 7.0 unit-combat-relevant?)
-                             (not (any-unit-within? enemy-units ux uy 14.5 unit-combat-relevant?)))
+                         (or (< en 75.0) ; physics: >=75.0e spell-ready Viper stays in 6.8..16.5t standoff-excursion cast window
+                             (any-unit-within? enemy-units ux uy 6.8 unit-combat-relevant?) ; physics: <=6.8t close enemy threat peel boundary
+                             (not (any-unit-within? enemy-units ux uy 16.5 unit-combat-relevant?))) ; physics: 16.5t standoff-excursion horizon
                          (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: keep Viper >=3.5t behind frontline centroid
                          (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
                          (spell-directive tag 'viper 'move 'kite 0 rx ry 'viper-rear-standoff-leash))))])]
@@ -5710,6 +5748,14 @@
                                                                    #:home-x home-x #:home-y home-y
                                                                    #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
                     (and ok-s?
+                         (not (and (>= en 75.0) ; physics: >=75.0e EMP/Snipe-ready Ghost holds 7.0..15.0t standoff-excursion window
+                                   (not ghost-targeted-or-hurt?)
+                                   (not (any-unit-within? enemy-units ux uy 7.0 unit-combat-relevant?))
+                                   (any-unit-within? enemy-units ux uy 15.0 ; physics: 15.0t Ghost EMP/Snipe standoff-excursion horizon
+                                                     (lambda ([e : Any])
+                                                       (or (> (uh-shields e) 0.0)
+                                                           (> (uh-energy e) 0.0)
+                                                           (> (ghost-snipe-weight e) 0.0))))))
                          (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: keep Ghost >=3.5t behind frontline centroid
                          (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
                          (spell-directive tag 'ghost 'move 'kite 0 rx ry 'ghost-rear-standoff-leash))))])]
@@ -5808,11 +5854,11 @@
                                        (and (sc2-enemy-unit-targetable? x)
                                             (unit-attr-has-any? (uh-type x)
                                                                 (fxior SC2-UNIT-ATTR-ARMORED SC2-UNIT-ATTR-MASSIVE))))))))
-                      (define-values (near-mc near-cc) (count-ally-pair ux uy 24.0)) ; physics: 10.0t AAM cast + 14.0t ally skirmish geometry
+                      (define-values (near-mc near-cc) (count-ally-pair ux uy 24.0)) ; physics: 11.0t AAM approach + 14.0t ally skirmish geometry
                       (and (or (>= near-mc 2) (>= near-cc 4))
                            (let-values ([(ok? tgt _w)
                                          (best-unit-target
-                                          ux uy 10.0 enemy-units
+                                          ux uy 11.0 enemy-units ; physics: 10.0t AAM cast + 1.0t standoff-excursion approach
                                           (lambda ([e : Any])
                                             (define ex (uh-x e))
                                             (define ey (uh-y e))
@@ -5887,7 +5933,7 @@
                             (not (any-unit-within? all-enemies ux uy 16.0 enemy-anti-air-or-air-threat?)))])
                   (and (not aa-clear-stealth-detect?)
                        (or
-                        (and (< en 75.0) ; physics: <75.0e Raven lacks Matrix/AAM (and <50e lacks Auto-Turret)
+                        (and (< en 50.0) ; sc2-constant: <50.0e Raven lacks Matrix (50e), Auto-Turret (50e), and AAM (75e)
                              (any-unit-within? enemy-units ux uy 16.0 unit-combat-relevant?)
                              (let-values ([(ok-r? rx ry proj)
                                            (compute-pure-caster-rear-standoff u ally-units enemy-units
@@ -5901,6 +5947,16 @@
                                                                          #:home-x home-x #:home-y home-y
                                                                          #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
                           (and ok-s?
+                               (not (and (>= en 50.0) ; sc2-constant: >=50.0e Matrix/AAM-ready Raven holds 7.0..16.5t standoff/vanguard window
+                                         (>= (uh-hp-ratio u) 0.65) ; physics: >=65% HP healthy excursion Raven
+                                         (not (any-unit-within? enemy-units ux uy 7.0 enemy-anti-air-or-air-threat?))
+                                         (or hv-matrix-tgt-near?
+                                             (any-unit-within? enemy-units ux uy 16.5 ; physics: 16.5t Matrix/AAM air-vanguard approach horizon
+                                                               (lambda ([e : Any])
+                                                                 (and (sc2-enemy-unit-targetable? e)
+                                                                      (unit-attr-has-any?
+                                                                       (uh-type e)
+                                                                       (fxior SC2-UNIT-ATTR-ARMORED SC2-UNIT-ATTR-MASSIVE))))))))
                                (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: keep Raven >=3.5t behind frontline centroid
                                (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
                                (spell-directive tag 'raven 'move 'kite 0 rx ry 'raven-rear-standoff-leash)))))))]
@@ -6636,6 +6692,7 @@
   (define sentry-gs-ht (get-sentry-gs-table claims))
   (define disruptor-nova-ht (get-disruptor-nova-ready-table claims))
   (define oracle-rev-ht (get-oracle-rev-retreat-table claims))
+  (define oracle-beam-cmd-cd-ht (get-oracle-beam-cmd-cd-table claims))
   (define high-tech-entropy? : Boolean (>= (real->double-flonum owm-tech-entropy) 0.85))
   (define own-ready-nexuses : (Listof Any)
     (for/list : (Listof Any)
@@ -6699,6 +6756,25 @@
                                       (lambda ([a : Any]) (uh-has-buff? a 'guardian-shield)))))
               (define ally-near-5? : Boolean
                 (any-unit-within? ally-units ux uy 5.0 (sentry-gs-combat-ally? tag))) ; physics: >=1 other combat ally inside/entering 4.5t aura
+              (define combat-allies-in-9t : (Listof Any)
+                (for/list : (Listof Any)
+                          ([a (in-list ally-units)]
+                           #:when (and ((sentry-gs-combat-ally? tag) a)
+                                       (<= (dist2 ux uy (uh-x a) (uh-y a)) 9.0))) ; physics: <=9.0t allied frontline cohort covered by Sentry GS step
+                  a))
+              (define engaged-3-allies-in-11t? : Boolean
+                (and (>= (length combat-allies-in-9t) 3) ; governor-param: >=3 allied combat units engaged by ranged fire
+                     (or (any-unit-within? all-enemies ux uy 11.0 ; physics: <=11.0t enemy ranged attacker engaging Sentry/cohort
+                                           (lambda ([e : Any])
+                                             (or (sentry-gs-ranged-attacker? e)
+                                                 (sentry-gs-high-burst-threat? e))))
+                         (>= (for/sum : Integer ([a (in-list combat-allies-in-9t)])
+                               (if (any-unit-within? all-enemies (uh-x a) (uh-y a) 11.0 ; physics: <=11.0t enemy ranged fire hitting allied combat unit
+                                                     (lambda ([e : Any])
+                                                       (or (sentry-gs-ranged-attacker? e)
+                                                           (sentry-gs-high-burst-threat? e))))
+                                   1 0))
+                             3)))) ; governor-param: >=3 allied combat units within 11.0t of enemy ranged attackers
               (define ranged-14-cnt : Integer
                 (count-units-within enemy-units ux uy 14.0 sentry-gs-ranged-attacker?)) ; physics: <=14.0t pre-impact ranged combat cohort horizon
               (define burst-14? : Boolean
@@ -6726,28 +6802,30 @@
                                                                   disruptor widow-mine widow-mine-burrowed))
                                               #t)))))
               (or
-               ;; 1. Pre-impact Guardian Shield (r=4.5t ttl=246f: >=1 other combat ally <=5.0t,
+               ;; 1. Pre-impact Guardian Shield (r=4.5t ttl=246f: >=1 other combat ally <=5.0t or >=3 engaged allies in <=11.0t,
                ;;    W51-P1-3: fires cleanly whenever ranged enemies are within <=14.0t of Sentry or allied cohort)
                (and (>= en SC2-SENTRY-GUARDIAN-SHIELD-ENERGY)
                     (not gs-already-active?)
-                    ally-near-5?
-                    (or (>= (count-units-within enemy-units ux uy 11.5 sentry-gs-ranged-attacker?) 2) ; physics: 11.5t pre-impact trigger (1.5t ahead of Stim Marine volley)
-                        (any-unit-within? enemy-units ux uy 7.5 ; physics: <=7.5t active ranged weapon fire from >=2-supply combat unit
-                                          (lambda ([e : Any])
-                                            (and (sentry-gs-ranged-attacker? e)
-                                                 (not (memq (uh-type e) '(marine reaper))))))
-                        (any-unit-within? all-enemies ux uy 11.5 sentry-gs-high-burst-threat?)
-                        (any-unit-within? enemy-units ux uy 13.5 ; physics: <=13.5t pre-impact trigger vs long-range Tempest/Tank/Colossus/Stalker volleys
-                                          (lambda ([e : Any])
-                                            (and (sentry-gs-ranged-attacker? e)
-                                                 (and (memq (uh-type e) '(tempest siege-tank siege-tank-sieged colossus stalker blink-stalker)) #t))))
-                        (and (any-unit-within? enemy-units ux uy 11.5 ; physics: lead Hydralisk of >=2-unit ranged pack entering 11.5t
-                                               (lambda ([e : Any])
-                                                 (and (sentry-gs-ranged-attacker? e)
-                                                      (eq? (uh-type e) 'hydralisk))))
-                             (>= (count-units-within enemy-units ux uy 14.5 sentry-gs-ranged-attacker?) 2))
-                        (and cohort-ranged-14?
-                             (not defer-gs-for-150e-archon-tank?)))
+                    (or (and engaged-3-allies-in-11t?
+                             (not defer-gs-for-150e-archon-tank?))
+                        (and ally-near-5?
+                             (or (>= (count-units-within enemy-units ux uy 11.5 sentry-gs-ranged-attacker?) 2) ; physics: 11.5t pre-impact trigger (1.5t ahead of Stim Marine volley)
+                                 (any-unit-within? enemy-units ux uy 7.5 ; physics: <=7.5t active ranged weapon fire from >=2-supply combat unit
+                                                   (lambda ([e : Any])
+                                                     (and (sentry-gs-ranged-attacker? e)
+                                                          (not (memq (uh-type e) '(marine reaper))))))
+                                 (any-unit-within? all-enemies ux uy 11.5 sentry-gs-high-burst-threat?)
+                                 (any-unit-within? enemy-units ux uy 13.5 ; physics: <=13.5t pre-impact trigger vs long-range Tempest/Tank/Colossus/Stalker volleys
+                                                   (lambda ([e : Any])
+                                                     (and (sentry-gs-ranged-attacker? e)
+                                                          (and (memq (uh-type e) '(tempest siege-tank siege-tank-sieged colossus stalker blink-stalker)) #t))))
+                                 (and (any-unit-within? enemy-units ux uy 11.5 ; physics: lead Hydralisk of >=2-unit ranged pack entering 11.5t
+                                                        (lambda ([e : Any])
+                                                          (and (sentry-gs-ranged-attacker? e)
+                                                               (eq? (uh-type e) 'hydralisk))))
+                                      (>= (count-units-within enemy-units ux uy 14.5 sentry-gs-ranged-attacker?) 2))
+                                 (and cohort-ranged-14?
+                                      (not defer-gs-for-150e-archon-tank?)))))
                     (spell-claim-point?! claims 'guardian-shield ux uy
                                          (flmax GUARDIAN-SHIELD-CLAIM-RADIUS 7.5) current-frame GUARDIAN-SHIELD-CLAIM-TTL)
                     (begin
@@ -6765,8 +6843,8 @@
                        (and (< en SC2-SENTRY-GUARDIAN-SHIELD-ENERGY)
                             (not sentry-at-home-choke?)
                             (not gs-already-active?)
-                            ally-near-5?
-                            (or (>= ranged-14-cnt 2) burst-14?)
+                            (or ally-near-5? (>= (length combat-allies-in-9t) 3)) ; governor-param: >=3 cohort allies also holds 50..74e for GS
+                            (or (>= ranged-14-cnt 2) burst-14? engaged-3-allies-in-11t?)
                             (not (any-unit-within? enemy-units ux uy 6.5 ; physics: <=6.5t melee dive keeps emergency ForceField wall
                                                    (lambda ([e : Any])
                                                      (and (sc2-enemy-unit-targetable? e)
@@ -7121,20 +7199,44 @@
                       [(phoenix sentry liberator widow-mine widow-mine-burrowed) 5.0] ; sc2-constant: 5.0t AA range
                       [(archon mutalisk) 3.0] ; sc2-constant: 3.0t AA range
                       [else (max 5.0 (safe-fl (hash-ref (cached-unit-combat-stats (uh-type e)) 'air-range (lambda () 6.0)) 6.0))])))
-              (define-values (aa-dps-in-9t aa-threats-9t aa-arc-cnt aa-arc-threats)
-                (for/fold ([dps-sum : Float 0.0] [ths : (Listof Any) '()] [acnt : Integer 0] [aths : (Listof Any) '()])
+              (define-values (aa-dps-in-9t aa-threats-9t aa-arc-cnt aa-arc-threats ranged-aa-threats-105 static-aa-list-14)
+                (for/fold ([dps-sum : Float 0.0]
+                           [ths : (Listof Any) '()]
+                           [acnt : Integer 0]
+                           [aths : (Listof Any) '()]
+                           [th105 : (Listof Any) '()]
+                           [st14 : (Listof Any) '()])
                           ([e (in-list all-enemies)]
                            #:when (hash? e))
                   (define d0 (enemy-aa-dps-vs-oracle e))
                   (if (> d0 0.0)
                       (let* ([dist-e (dist2 ux uy (uh-x e) (uh-y e))]
                              [in-9t? (<= dist-e 9.0)] ; physics: 9.0t Queen/Turret AA lethality horizon
+                             [in-105? (<= dist-e 10.5)] ; physics: 10.5t AA-contested approach horizon
+                             [in-14? (<= dist-e 14.0)] ; physics: 14.0t static AA flank-ward clearance horizon
+                             [static-aa? (not (not (memq (uh-type e)
+                                                         '(spore-crawler missile-turret photon-cannon bunker auto-turret))))]
                              [in-arc? (<= dist-e (+ (enemy-aa-range-vs-oracle e) 1.5))]) ; physics: air_range + 1.5t firing-arc envelope
                         (values (if (or in-9t? in-arc?) (+ dps-sum d0) dps-sum)
                                 (if in-9t? (cons e ths) ths)
                                 (if in-arc? (+ acnt 1) acnt)
-                                (if in-arc? (cons e aths) aths)))
-                      (values dps-sum ths acnt aths))))
+                                (if in-arc? (cons e aths) aths)
+                                (if in-105? (cons e th105) th105)
+                                (if (and in-14? static-aa?) (cons e st14) st14)))
+                      (values dps-sum ths acnt aths th105 st14))))
+              (define static-aa-105? : Boolean
+                (for/or : Boolean ([s (in-list static-aa-list-14)])
+                  (<= (dist2 ux uy (uh-x s) (uh-y s)) 10.5))) ; physics: <=10.5t static Spore/Turret/Cannon/Bunker contest
+              (define aa-contested-105? : Boolean
+                (or (>= (length ranged-aa-threats-105) 2) ; governor-param: >=2 ranged AA shooters within 10.5t
+                    static-aa-105?))
+              (define aa-fallback-active? : Boolean
+                (and aa-contested-105?
+                     (or (>= en 75.0) ; pro-data: >=75.0e AA-contested Oracle converts energy into Revelation/Stasis + peel
+                         (< sh 45.0)))) ; physics: <45.0 shields AA-contested Oracle converts energy into Revelation/Stasis + peel
+              (define global-stasis-cd-ready-top? : Boolean
+                (and (= (spell-unit-claim-count claims 'oracle-stasis-global-cd 1 current-frame) 0)
+                     (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0)))
               (define oracle-ehp (max 1.0 (uh-total-hp u)))
               (define oracle-max-sh (max 1.0 (safe-fl (dyn-hash-ref u 'max-shield (dyn-hash-ref u 'max-shields 60.0)) 60.0)))
               (define oracle-max-hp (max 1.0 (safe-fl (dyn-hash-ref u 'max-hp 100.0) 100.0)))
@@ -7147,7 +7249,10 @@
                 (and (pair? aa-flee-threats)
                      (or (>= aa-arc-cnt 3) ; physics: >=3 enemy AA units inside air_range + 1.5t firing arc
                          (and (> aa-arc-cnt 0) oracle-sh-dropped?) ; physics: shields/hull dropped inside AA firing arc
-                         (>= (* aa-dps-in-9t 2.5) (* 0.55 oracle-ehp))) ; physics: 2.5s AA burst >= 55% remaining Oracle EHP
+                         (and (>= (* aa-dps-in-9t 2.5) (* 0.55 oracle-ehp)) ; physics: 2.5s AA burst >= 55% remaining Oracle EHP
+                              (or (> aa-arc-cnt 0)
+                                  beam-on?
+                                  (< en 25.0)))) ; physics: outside firing arc with >=25e casts Revelation/Stasis before peeling
                      (let-values ([(rx ry) (safe-retreat-point ux uy aa-flee-threats home-x home-y 9.5)]) ; physics: 9.5t disengage cleanly outside AA arc
                        (spell-directive tag 'oracle 'move 'kite 0 rx ry 'oracle-aa-lethality-flee))))
               ;; Branch (a): Oracle Revelation (`energy >= 25`, `r=6.0 ttl=448`).
@@ -7158,6 +7263,35 @@
                 (count-units-within enemy-units ux uy 14.0
                                     (lambda ([e : Any])
                                       (and (memq (uh-type e) '(scv probe drone mule)) #t))))
+              (define unrev-aa-defenders-14 : (Listof Any)
+                (if (and aa-fallback-active? (not beam-on?))
+                    (for/list : (Listof Any)
+                              ([e (in-list enemy-units)]
+                               #:when (and (hash? e)
+                                           (sc2-enemy-unit-targetable? e)
+                                           (not (uh-has-buff? e 'oracle-revelation))
+                                           (not (memq (uh-type e) SC2-ALL-STRUCTURE-SYMS))
+                                           (<= (dist2 ux uy (uh-x e) (uh-y e)) 14.2) ; physics: 9.0t cast + 5.2t inside 6.0t Revelation radius
+                                           (or (unit-combat-relevant? e)
+                                               (> (enemy-aa-dps-vs-oracle e) 0.0)
+                                               (not (not (memq (uh-type e) '(scv probe drone mule)))))))
+                      e)
+                    '()))
+              (define has-unrev-mobile-combat-14? : Boolean
+                (for/or : Boolean ([e (in-list unrev-aa-defenders-14)])
+                  (or (unit-combat-relevant? e)
+                      (> (enemy-aa-dps-vs-oracle e) 0.0))))
+              (define prefer-static-aa-flank-stasis? : Boolean
+                (and aa-fallback-active?
+                     (not beam-on?)
+                     (= aa-arc-cnt 0)
+                     static-aa-105?
+                     (not has-unrev-mobile-combat-14?)
+                     (>= en 50.0) ; sc2-constant: 50.0e Stasis Ward energy cost
+                     global-stasis-cd-ready-top?
+                     (not (any-unit-within? all-allies ux uy 16.0 ; pro-data: <=1 live OracleStasisTrap per 16.0t region
+                                            (lambda ([a : Any])
+                                              (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))))
               (define rev-dir : (Option spell-directive)
                 (and (not aa-lethal-flee-dir)
                      (>= en 25.0)
@@ -7168,7 +7302,7 @@
                                      ux uy 10.5 enemy-units oracle-revelation-priority-target?
                                      (lambda ([e : Any])
                                        (if (memq (uh-type e) '(lurker-burrowed lurker-mp-burrowed))
-                                           120.0 95.0)))])
+                                           120.0 95.0)))]) ; governor-param: burrowed Lurker > stealth Revelation priority
                         (and ok?
                              (spell-claim-point?! claims 'oracle-revelation (uh-x tgt) (uh-y tgt)
                                                   ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
@@ -7238,7 +7372,42 @@
                                   (spell-claim-point?! claims 'oracle-revelation rx ry
                                                        ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
                                   (spell-directive tag 'oracle 'oracle-revelation 'point 0 rx ry
-                                                   'oracle-revelation-army)))))))
+                                                   'oracle-revelation-army))))
+                      ;; (a3) AA-contested fallback (`>=2` AA shooters or static Spore/Turret/Bunker/Cannon <=10.5t
+                      ;;      with `en >= 75` or `sh < 45`): cast `oracle-revelation` (`2146`, range 9.0 + radius 6.0)
+                      ;;      onto defending army / mineral edge before peeling out of AA range!
+                      (and aa-fallback-active?
+                           (not beam-on?)
+                           (pair? unrev-aa-defenders-14)
+                           (not prefer-static-aa-flank-stasis?)
+                           (let-values ([(wsx wsy wsum)
+                                         (for/fold ([sx : Float 0.0] [sy : Float 0.0] [ws : Float 0.0])
+                                                   ([e (in-list unrev-aa-defenders-14)])
+                                           (define w : Float
+                                             (if (or (unit-combat-relevant? e) (> (enemy-aa-dps-vs-oracle e) 0.0))
+                                                 3.0 ; governor-param: prioritize tagging mobile AA/combat defenders
+                                                 1.0))
+                                           (values (+ sx (* w (uh-x e))) (+ sy (* w (uh-y e))) (+ ws w)))])
+                             (and (> wsum 0.0)
+                                  (let* ([cx (/ wsx wsum)]
+                                         [cy (/ wsy wsum)]
+                                         [dx (- cx ux)]
+                                         [dy (- cy uy)]
+                                         [d (flsqrt (+ (* dx dx) (* dy dy)))]
+                                         [tx (if (<= d 8.9) ; physics: 8.9t <= 9.0t Revelation cast range avoids flying closer to AA
+                                                 cx
+                                                 (clamp-coord (+ ux (* 8.9 (/ dx (max 0.01 d))))))]
+                                         [ty (if (<= d 8.9)
+                                                 cy
+                                                 (clamp-coord (+ uy (* 8.9 (/ dy (max 0.01 d))))))])
+                                    (and (for/or : Boolean ([e (in-list unrev-aa-defenders-14)])
+                                           (<= (dist2 tx ty (uh-x e) (uh-y e)) 5.8)) ; physics: <=5.8t inside 6.0t Revelation radius
+                                         (not (spell-point-claimed? claims 'oracle-revelation tx ty
+                                                                     ORACLE-REVELATION-CLAIM-RADIUS current-frame))
+                                         (spell-claim-point?! claims 'oracle-revelation tx ty
+                                                              ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
+                                         (spell-directive tag 'oracle 'oracle-revelation 'point 0 tx ty
+                                                          'oracle-aa-contested-revelation)))))))))
               (define post-rev-retreat-dir : (Option spell-directive)
                 (and (not rev-dir)
                      (not beam-on?)
@@ -7248,20 +7417,25 @@
                                    [rx (vector-ref rec 1)]
                                    [ry (vector-ref rec 2)]
                                    [dt (- current-frame rf)]
+                                   [max-dt (SC2-SECONDS->FRAMES (if aa-contested-105? 1.50 1.07))] ; physics: 1.50s AA-contested peel window vs 1.07s default
+                                   [peel-r (if aa-contested-105? 13.0 12.0)] ; physics: 13.0t AA-contested peel outside 10.5t AA
                                    [d-rev (dist2 ux uy rx ry)])
                               (and (>= dt 1)
-                                   (<= dt (SC2-SECONDS->FRAMES 1.07))
-                                   (<= d-rev 12.0) ; physics: 12.0t post-Revelation stand-off outside Abduct/AA
-                                   (let* ([vx0 (- ux rx)]
-                                          [vy0 (- uy ry)]
-                                          [vn0 (flsqrt (+ (* vx0 vx0) (* vy0 vy0)))]
-                                          [hx0 (- home-x rx)]
-                                          [hy0 (- home-y ry)]
-                                          [hn0 (max 0.01 (flsqrt (+ (* hx0 hx0) (* hy0 hy0))))]
-                                          [ax (if (> vn0 0.25) (/ vx0 vn0) (/ hx0 hn0))]
-                                          [ay (if (> vn0 0.25) (/ vy0 vn0) (/ hy0 hn0))]
-                                          [px (clamp-coord (+ rx (* 12.5 ax)))]
-                                          [py (clamp-coord (+ ry (* 12.5 ay)))])
+                                   (<= dt max-dt)
+                                   (or (<= d-rev peel-r) aa-contested-105?)
+                                   (let-values ([(px py)
+                                                 (if (and aa-contested-105? (pair? ranged-aa-threats-105))
+                                                     (safe-retreat-point ux uy ranged-aa-threats-105 home-x home-y 13.0) ; physics: 13.0t peel away from AA shooters
+                                                     (let* ([vx0 (- ux rx)]
+                                                            [vy0 (- uy ry)]
+                                                            [vn0 (flsqrt (+ (* vx0 vx0) (* vy0 vy0)))]
+                                                            [hx0 (- home-x rx)]
+                                                            [hy0 (- home-y ry)]
+                                                            [hn0 (max 0.01 (flsqrt (+ (* hx0 hx0) (* hy0 hy0))))]
+                                                            [ax (if (> vn0 0.25) (/ vx0 vn0) (/ hx0 hn0))]
+                                                            [ay (if (> vn0 0.25) (/ vy0 vn0) (/ hy0 hn0))])
+                                                       (values (clamp-coord (+ rx (* 12.5 ax)))
+                                                               (clamp-coord (+ ry (* 12.5 ay))))))])
                                      (spell-directive tag 'oracle 'move 'kite 0 px py
                                                       'oracle-post-revelation-retreat-12t))))))))
               (cond
@@ -7304,11 +7478,15 @@
                  (or
                      ;; Branch (b): Pulsar Beam ON (`energy >= 40`, `shields >= 35`, `>= 2` light/workers in `7.5t`,
                      ;; or `>= 4` workers in `9.0t` with `energy >= 35` & `shields >= 25`, or full mineral line
-                     ;; `>= 8` workers in `10.0t` / active AA-contested worker raid down to `shields >= 15`)
-                     ;; L44-P0-1b + L45-P0-1b + L46-P0-1a (`ro09`): Pop Pulsar Beam (`2375`) cleanly on approach
-                     ;; instead of stopping to drop Stasis Ward (while uncontested low-shield `sh=20` near 5-6
-                     ;; workers preserves `L43-T3d`!).
-                     (and (let* ([ew-10 (count-units-within enemy-units ux uy 10.0
+                     ;; `>= 8` workers in `10.0t` / active AA-contested worker raid down to `shields >= 15`),
+                     ;; gated by a 44f (2.0s) per-Oracle command cooldown and suppressed under `aa-fallback-active?`
+                     ;; so >=75e / <45sh AA-contested Oracles plant flank Stasis Ward or peel instead of dying!
+                     (and (not aa-fallback-active?)
+                          (let ([last-beam-cmd-f (hash-ref oracle-beam-cmd-cd-ht tag (lambda () -10000))])
+                            (or (< last-beam-cmd-f 0)
+                                (< current-frame last-beam-cmd-f)
+                                (>= (- current-frame last-beam-cmd-f) 44))) ; physics: 44f (2.0s) per-Oracle pulsar-beam-on cooldown
+                          (let* ([ew-10 (count-units-within enemy-units ux uy 10.0
                                                             (lambda ([e : Any])
                                                               (and (memq (uh-type e) '(scv probe drone mule)) #t)))]
                                  [ew-9 (count-units-within enemy-units ux uy 9.0
@@ -7327,16 +7505,14 @@
                                          (and (>= ew-9 4) aa-near?)))))
                           (begin
                             (hash-set! (spell-claims-oracle-beam-start claims) tag current-frame)
+                            (hash-set! oracle-beam-cmd-cd-ht tag current-frame)
                             (spell-directive tag 'oracle 'pulsar-beam-on 'none 0 ux uy
                                              'oracle-pulsar-beam-on)))
-                     ;; Branch (c): Stasis Ward (`beam OFF` & `energy >= 50` at enemy mineral line
+                     ;; Branch (c): Stasis Ward (`beam OFF` & `energy >= 50` at enemy mineral line / AA flank
                      ;; or `>= 55` at choke/approach).
-                     ;; L44-P0-1b + L45-P0-1b + L46-P0-1a + L47-P0-1a (`ro09` Dummy & SP `2505` suppress):
-                     ;; Remove the `(< en 90.0)` ceiling on Stasis Ward suppression during a worker raid
-                     ;; (`>= 4` enemy workers `<= 14t` with `>= 8` workers OR active AA `<= 10.5t` OR `sh >= 25.0`)
-                     ;; because Oracles starting/recharging to `en >= 90` bypassed `(< en 90.0)` and burned `2505`
-                     ;; in open space instead of activating Pulsar Beam on 16 SCVs! Uncontested low-shield `sh=20`
-                     ;; near `5-6` workers (`L43-T3d`/`L44-T2b`/`L45-T2b`/`L46-T1b`) STILL plants Stasis Ward!
+                     ;; When `aa-fallback-active?` is true (`aa-contested-105?` with `en >= 75` or `sh < 45`),
+                     ;; `save-for-pulsar-raid?` is disabled so the Oracle plants a flank `stasis-ward` (`2505`)
+                     ;; at `10.0..13.0t` outside static AA and peels back out of AA range!
                      (and (>= en 50.0)
                           (let* ([ew-14 (count-units-within enemy-units ux uy 14.0
                                                             (lambda ([e : Any])
@@ -7348,19 +7524,15 @@
                                    enemy-buildings ux uy 22.0
                                    (lambda ([b : Any])
                                      (and (memq (uh-type b) SC2-TOWNHALL-STRUCTURE-SYMS) #t)))]
-                                 ;; L49-W1 + L59-P2 (`nc-14`): Suppress Stasis Ward whenever a healthy Oracle (`sh >= 25`)
-                                 ;; is actively raiding an enemy base / mineral line (`<= 22t` of enemy
-                                 ;; TownHall or `>= 2` non-AA light/worker victims `<= 14t`), regardless of `en >= 90`,
-                                 ;; so energy stays reserved for Pulsar Beam worker shred! NEVER suppress defensive
-                                 ;; ramp Stasis Ward because anti-air Marines/Hydras patrol `7..14t` away!
                                  [save-for-pulsar-raid?
-                                  (or (and (>= sh 25.0)
-                                           (or enemy-th-near-22?
-                                               (>= (count-units-within enemy-units ux uy 14.0 oracle-pulsar-non-aa-victim?) 2)))
-                                      (and (>= ew-14 4)
-                                           (or (>= ew-14 8)
-                                               aa-near-10?
-                                               (>= sh 25.0))))]
+                                  (and (not aa-fallback-active?)
+                                       (or (and (>= sh 25.0)
+                                                (or enemy-th-near-22?
+                                                    (>= (count-units-within enemy-units ux uy 14.0 oracle-pulsar-non-aa-victim?) 2)))
+                                           (and (>= ew-14 4)
+                                                (or (>= ew-14 8)
+                                                    aa-near-10?
+                                                    (>= sh 25.0)))))]
                                  [main-breached-18?
                                   (any-unit-within?
                                    all-enemies home-x home-y 18.0
@@ -7371,8 +7543,6 @@
                                   (lambda ([wx : Float] [wy : Float]) : Boolean
                                     (or main-breached-18?
                                         (> (dist2 home-x home-y wx wy) 18.0)))] ; physics: >18.0t clear of own Main Nexus unless Main breached
-                                 ;; W43-P0-1B: Require >= 2.8t clearance from friendly ground combat units (Zealots/Immortals)
-                                 ;; before planting OracleStasisTrap so allied frontline units are never frozen by friendly wards.
                                  [ally-ground-clear-28t?
                                   (lambda ([wx : Float] [wy : Float]) : Boolean
                                     (not (any-unit-within?
@@ -7387,9 +7557,7 @@
                                      all-allies wx wy 16.0 ; pro-data: <=1 live OracleStasisTrap per 16.0t region
                                      (lambda ([a : Any])
                                        (and (memq (uh-type a) '(oracle-stasis-trap stasis-ward)) #t))))]
-                                 [global-stasis-cd-ready? : Boolean
-                                  (and (= (spell-unit-claim-count claims 'oracle-stasis-global-cd 1 current-frame) 0)
-                                       (= (spell-unit-claim-count claims 'oracle-stasis-cd tag current-frame) 0))]
+                                 [global-stasis-cd-ready? : Boolean global-stasis-cd-ready-top?]
                                  [safe-site?
                                   (lambda ([wx : Float] [wy : Float])
                                     (and (<= (dist2 ux uy wx wy) 8.0)
@@ -7398,10 +7566,47 @@
                                          (not (any-unit-within? all-enemies wx wy 4.5 sc2-enemy-unit-targetable?))
                                          (not (region-stasis-trap-exists? wx wy))
                                          (not (spell-point-claimed? claims 'stasis-ward wx wy STASIS-WARD-CLAIM-RADIUS current-frame))))]
-                                 ;; L43-P0-1c + L44-P0-1b: Plant Stasis Ward at enemy mineral-line worker cluster
-                                 ;; ONLY when not saving energy for a healthy Pulsar Beam worker shred and >=100e!
+                                 [aa-flank-trap-pt : (Option (Pairof Float Float))
+                                  (and aa-fallback-active?
+                                       (not aa-in-lethal-range?)
+                                       (= aa-arc-cnt 0)
+                                       global-stasis-cd-ready?
+                                       (let* ([anch-list (if (pair? static-aa-list-14) static-aa-list-14 ranged-aa-threats-105)]
+                                              [n-an (max 1 (length anch-list))]
+                                              [ax0 (/ (for/fold ([s : Float 0.0]) ([a (in-list anch-list)]) (+ s (uh-x a)))
+                                                      (exact->inexact n-an))]
+                                              [ay0 (/ (for/fold ([s : Float 0.0]) ([a (in-list anch-list)]) (+ s (uh-y a)))
+                                                      (exact->inexact n-an))]
+                                              [rdx (- ux ax0)]
+                                              [rdy (- uy ay0)]
+                                              [rd (max 0.01 (flsqrt (+ (* rdx rdx) (* rdy rdy))))]
+                                              [rux (/ rdx rd)]
+                                              [ruy (/ rdy rd)]
+                                              [tux (- 0.0 ruy)]
+                                              [tuy rux])
+                                         (for/or : (Option (Pairof Float Float))
+                                                 ([r-aa : Float (in-list '(11.0 10.2 12.2 12.9))]) ; physics: 10.0..13.0t flank ward distance outside static AA
+                                           (for/or : (Option (Pairof Float Float))
+                                                   ([lat : Float (in-list '(3.2 -3.2 0.0 4.8 -4.8))]) ; physics: lateral flank offsets along mineral/approach edge
+                                             (define wx (clamp-coord (+ ax0 (* r-aa rux) (* lat tux))))
+                                             (define wy (clamp-coord (+ ay0 (* r-aa ruy) (* lat tuy))))
+                                             (define static-clear-10-13?
+                                               (for/and : Boolean ([s (in-list static-aa-list-14)])
+                                                 (define ds (dist2 (uh-x s) (uh-y s) wx wy))
+                                                 (and (>= ds 10.0) (<= ds 13.0)))) ; physics: 10.0..13.0t strictly outside static AA range
+                                             (and (<= (dist2 ux uy wx wy) 8.0) ; sc2-constant: <=8.0t Stasis Ward cast range
+                                                  static-clear-10-13?
+                                                  (outside-main-ban? wx wy)
+                                                  (ally-ground-clear-28t? wx wy)
+                                                  (not (any-unit-within? all-enemies wx wy 3.5 sc2-enemy-unit-targetable?)) ; physics: >=3.5t enemy clearance on flank ward
+                                                  (not (region-stasis-trap-exists? wx wy))
+                                                  (not (spell-point-claimed? claims 'stasis-ward wx wy STASIS-WARD-CLAIM-RADIUS current-frame))
+                                                  (cons wx wy))))))]
                                  [mineral-trap-pt : (Option (Pairof Float Float))
-                                  (if (or save-for-pulsar-raid? (< en 100.0) (not global-stasis-cd-ready?)) ; physics: >=50.0e reserve after 50e cast
+                                  (if (or save-for-pulsar-raid?
+                                          (and (< en 100.0) (not aa-fallback-active?)) ; physics: >=50.0e reserve unless AA-contested fallback
+                                          (not global-stasis-cd-ready?)
+                                          static-aa-105?)
                                       #f
                                       (let* ([near-ew
                                               (for/list : (Listof Any) ([e (in-list enemy-units)]
@@ -7414,9 +7619,6 @@
                                                            (exact->inexact n-ew))]
                                                    [wcy (/ (for/fold ([s : Float 0.0]) ([e (in-list near-ew)]) (+ s (uh-y e)))
                                                            (exact->inexact n-ew))]
-                                                   ;; L58-P2 (`sc2-sta-s01`): Offset Stasis Ward `2.2t` clear of the
-                                                   ;; occupied mineral/worker core (rotating across 4 offsets on retries)
-                                                   ;; so SC2 doesn't reject `2505` with `41:CantFindPlacementLocation`!
                                                    [rot (modulo (quotient (max 0 current-frame) 16) 4)]
                                                    [ox (case rot [(0) 2.2] [(1) -2.2] [(2) 0.0] [else 0.0])]
                                                    [oy (case rot [(0) 0.0] [(1) 0.0] [(2) 2.2] [else -2.2])]
@@ -7454,7 +7656,8 @@
                                          (<= (dist2 ux uy (uh-x nx) (uh-y nx)) 14.0)))]
                                  [stasis-energy-ok? : Boolean
                                   (or (>= en 100.0) ; physics: 50.0e Stasis Ward cost + >=50.0e reserve for Revelation/PulsarBeam
-                                      defensive-ramp-emergency?)]
+                                      defensive-ramp-emergency?
+                                      aa-fallback-active?)]
                                  [choke-pt : (Option (Pairof Float Float))
                                   (and (not save-for-pulsar-raid?)
                                        (not aa-in-lethal-range?)
@@ -7566,8 +7769,8 @@
                                                   [else #f])))))]
                                  [chosen
                                   (if proactive-home-macro?
-                                      (or mineral-trap-pt proactive-cast-pt choke-pt)
-                                      (or mineral-trap-pt choke-pt default-pt))])
+                                      (or aa-flank-trap-pt mineral-trap-pt proactive-cast-pt choke-pt)
+                                      (or aa-flank-trap-pt mineral-trap-pt choke-pt default-pt))])
                             (cond
                               [(and chosen
                                     (not (memv 2505 (uh-order-ids u)))
@@ -7575,9 +7778,32 @@
                                     (spell-claim-point?! claims 'stasis-ward (car chosen) (cdr chosen)
                                                          STASIS-WARD-CLAIM-RADIUS current-frame STASIS-WARD-CLAIM-TTL))
                                (spell-claim-unit?! claims 'oracle-stasis-global-cd 1 current-frame 1008 #:caster-tag tag) ; pro-data: >=45s (1008f) global Stasis Ward cooldown
-                               (spell-claim-unit?! claims 'oracle-stasis-cd tag current-frame 1008 #:caster-tag tag)
+                               (spell-claim-unit?! claims 'oracle-stasis-cd tag current-frame 1008 #:caster-tag tag) ; pro-data: >=45s (1008f) per-Oracle Stasis Ward cooldown
+                               (when aa-fallback-active?
+                                 (hash-set! oracle-rev-ht tag (vector current-frame (car chosen) (cdr chosen))))
                                (spell-directive tag 'oracle 'stasis-ward 'point 0
                                                 (car chosen) (cdr chosen) 'oracle-stasis-ward)]
+                              [(and aa-fallback-active?
+                                    (>= en 25.0) ; sc2-constant: 25.0e Oracle Revelation energy cost
+                                    (pair? unrev-aa-defenders-14))
+                               ;; Fallback when prefer-static-aa-flank-stasis? had no fitting 10..13t ward site:
+                               ;; cast Revelation onto unrevealed mineral-edge workers and peel back!
+                               (let* ([n-u (exact->inexact (length unrev-aa-defenders-14))]
+                                      [cx (/ (for/fold ([s : Float 0.0]) ([e (in-list unrev-aa-defenders-14)]) (+ s (uh-x e))) n-u)]
+                                      [cy (/ (for/fold ([s : Float 0.0]) ([e (in-list unrev-aa-defenders-14)]) (+ s (uh-y e))) n-u)]
+                                      [dx (- cx ux)]
+                                      [dy (- cy uy)]
+                                      [d (flsqrt (+ (* dx dx) (* dy dy)))]
+                                      [tx (if (<= d 8.9) cx (clamp-coord (+ ux (* 8.9 (/ dx (max 0.01 d))))))] ; physics: <=8.9t inside 9.0t Revelation cast range
+                                      [ty (if (<= d 8.9) cy (clamp-coord (+ uy (* 8.9 (/ dy (max 0.01 d))))))])
+                                 (and (not (spell-point-claimed? claims 'oracle-revelation tx ty
+                                                                 ORACLE-REVELATION-CLAIM-RADIUS current-frame))
+                                      (spell-claim-point?! claims 'oracle-revelation tx ty
+                                                           ORACLE-REVELATION-CLAIM-RADIUS current-frame ORACLE-REVELATION-CLAIM-TTL)
+                                      (begin
+                                        (hash-set! oracle-rev-ht tag (vector current-frame tx ty))
+                                        (spell-directive tag 'oracle 'oracle-revelation 'point 0 tx ty
+                                                         'oracle-aa-contested-revelation))))]
                               [(and proactive-unwarded-site
                                     global-stasis-cd-ready?
                                     (> (dist2 ux uy (car proactive-unwarded-site) (cdr proactive-unwarded-site)) 6.5)
@@ -7586,7 +7812,14 @@
                                                 (car proactive-unwarded-site)
                                                 (cdr proactive-unwarded-site)
                                                 'oracle-route-proactive-stasis-ward)]
-                              [else #f]))))])]
+                              [else #f])))
+                     ;; Branch (d): AA-contested peel safety net when defenders are already revealed
+                     ;; and Stasis Ward is on global cooldown / <50e so Oracle peels out of AA range!
+                     (and aa-fallback-active?
+                          (pair? ranged-aa-threats-105)
+                          (let-values ([(px py) (safe-retreat-point ux uy ranged-aa-threats-105 home-x home-y 12.5)]) ; physics: 12.5t peel outside 10.5t AA contest
+                            (spell-directive tag 'oracle 'move 'kite 0 px py
+                                             'oracle-aa-contested-peel))))])]
 
              ;; --- PHOENIX (Graviton Beam 173/176) ---
              [(phoenix)
@@ -8154,6 +8387,23 @@
     (if (and (pair? t-scvs) (pair? t-repair-targets))
         (if (null? t-casters) t-scvs (append t-casters t-scvs))
         t-casters))
+  (define full-ally-units : (Listof Any)
+    (if (and (pair? z-casters)
+             (frame-perception? fp)
+             (pair? (frame-perception-ally-combat-units fp)))
+        (let ([seen ((inst make-hasheqv Integer Boolean))]
+              [acc : (Listof Any) '()])
+          (for ([u (in-list ally-units)] #:when (hash? u))
+            (define t (uh-tag u))
+            (when (> t 0) (hash-set! seen t #t))
+            (set! acc (cons u acc)))
+          (for ([u (in-list (frame-perception-ally-combat-units fp))] #:when (hash? u))
+            (define t (uh-tag u))
+            (unless (and (> t 0) (hash-has-key? seen t))
+              (when (> t 0) (hash-set! seen t #t))
+              (set! acc (cons u acc))))
+          (reverse acc))
+        ally-units))
   (cond
     [(and (null? z-casters) (null? eff-t-casters) (null? p-casters)) '()]
     [else
@@ -8165,7 +8415,7 @@
             (if (null? z-casters)
                 '()
                 (run-zerg-spellcaster-micro
-                 z-casters ally-units enemy-units claims current-frame
+                 z-casters full-ally-units enemy-units claims current-frame
                  ally-buildings enemy-buildings effects home-x home-y
                  enemy-base-x enemy-base-y inject-queen-tags exclude-tags
                  researched-upgrades neural-parasite-researched?
@@ -8174,7 +8424,7 @@
             (if (null? eff-t-casters)
                 '()
                 (run-terran-spellcaster-micro
-                 eff-t-casters ally-units enemy-units claims current-frame
+                 eff-t-casters full-ally-units enemy-units claims current-frame
                  ally-buildings enemy-buildings effects researched-upgrades
                  yamato-researched? home-x home-y exclude-tags t-repair-targets
                  ghost-cloak-researched? interference-matrix-researched?
@@ -8182,7 +8432,7 @@
             (if (null? p-casters)
                 '()
                 (run-protoss-spellcaster-micro
-                 p-casters p-hts ally-units enemy-units claims current-frame
+                 p-casters p-hts full-ally-units enemy-units claims current-frame
                  ally-buildings enemy-buildings effects researched-upgrades psi-storm-researched?
                  home-x home-y natural-x natural-y enemy-base-x enemy-base-y
                  choke-points exclude-tags carrier-mode

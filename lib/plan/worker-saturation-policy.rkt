@@ -1681,11 +1681,31 @@
                          (not (worker-carrying-cargo? w))
                          (not (worker-returning-cargo? w))))
                   idle-workers))
-        (when (and (pair? early-idle-ws) (pair? sorted-cand-mins))
-          (define best-min (pick-best-slot-patch (first early-idle-ws) sorted-cand-mins))
+        (define-values (locked-fp3-ws fresh-early-idle-ws)
+          (if (<= cur-loop 336) ; physics: <=336f (15.0s) FP-3 opening close-patch lock returns post-build Probes to prior patch
+              (partition (lambda (w)
+                           (define prev-m (hash-ref patch-assign-ht (sat-worker-info-tag w) #f))
+                           (and prev-m (hash-has-key? owned-min-by-tag prev-m)))
+                         early-idle-ws)
+              (values '() early-idle-ws)))
+        (for ([w (in-list locked-fp3-ws)])
+          (define wtag (sat-worker-info-tag w))
+          (define bmtag (hash-ref patch-assign-ht wtag))
+          (set-add! commanded-this-frame wtag)
+          (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
+          (stage-commit!
+           (list wtag)
+           3666 ; physics: AbilityId.HARVEST_GATHER = 3666
+           (lambda (admitted)
+             (for ([atag (in-list admitted)])
+               (hash-set! idle-last-ht atag cur-loop)
+               (hash-set! patch-assign-ht atag bmtag))))
+          (emit-dir! 'harvest-gather (list wtag) bmtag #t 'idle-worker-recovery))
+        (when (and (pair? fresh-early-idle-ws) (pair? sorted-cand-mins))
+          (define best-min (pick-best-slot-patch (first fresh-early-idle-ws) sorted-cand-mins))
           (define bmtag (sat-mineral-info-tag best-min))
           (define wtags
-            (for/list ([w (in-list early-idle-ws)])
+            (for/list ([w (in-list fresh-early-idle-ws)])
               (define wtag (sat-worker-info-tag w))
               (set-add! commanded-this-frame wtag)
               (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
@@ -1996,7 +2016,9 @@
          (values sth sth-surp lim (> lim 0))]
         [else (values #f 0 0 #f)]))
     (define xfer-base-cd (if apm-pressure-backoff? 96 48))
-    (when (and src-th
+    (when (and (or (> cur-loop 336) ; physics: >336f (15.0s) preserves 1-base FP-3 opening close-patch lock
+                   (>= (length online-ready-townhalls) 2)) ; physics: >=2 ready TownHalls unlocks cross-base worker transfer
+               src-th
                transfer-eligible?
                (pair? dst-mins)
                (>= (- cur-loop (hash-ref xfer-base-cd-ht (sat-base-info-tag src-th) -1000))

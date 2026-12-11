@@ -674,13 +674,25 @@
       (and active-urgent-retreat-or-battle?
            (routine-macro-glance-region? reg)
            (not (camera-bid-urgent-crisis? b))))
+    (define tot-saccades-c (hash-ref SCHED-TOTAL-SPM-JUMPS-HT sched 0)) ; physics: 0 initial saccade count
+    (define cum-spm-c
+      (if (> frame 0) ; physics: positive elapsed frame guard
+          (* (exact->inexact FAIRPLAY-LOOPS-PER-MIN)
+             (/ (exact->inexact tot-saccades-c)
+                (exact->inexact frame)))
+          0.0)) ; physics: 0.0 SPM at frame 0
     (define force-perim-watch?
       (and (eq? reg 'perimeter-watch)
            (not onscreen?)
            glance-cd-ready?
            combat-permits-reg?
-           (>= dt-no-jump PERIMETER-WATCH-FORCE-LOOPS)
-           (< spm-now PERIMETER-WATCH-MAX-SPM)))
+           (or (and (>= dt-no-jump PERIMETER-WATCH-FORCE-LOOPS)
+                    (< spm-now PERIMETER-WATCH-MAX-SPM))
+               (and (>= frame PERIMETER-WATCH-MIN-FRAME)
+                    (> tot-saccades-c 8) ; pro-data: > 8 prior saccades restricts floor assist to multi-minute matches
+                    (>= dt-no-jump BASE-TOUR-INTERVAL-LOOPS)
+                    (< spm-now 34.0) ; governor-param: <= 34.0 rolling 60s SPM ceiling
+                    (< cum-spm-c 6.8))))) ; pro-data: < 6.8 cumulative match-wide SPM floor clears on-screen hysteresis
     (define overdue-macro?
       (or force-perim-watch?
           (and (not onscreen?)

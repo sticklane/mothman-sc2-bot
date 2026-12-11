@@ -10,6 +10,8 @@
 
 (require racket/list
          racket/math
+         "../builds/schema.rkt"
+         "../lib/perception/frame-perception.rkt"
          "../lib/neural/goal-cortex.rkt"
          "../lib/plan/worker-saturation-policy.rkt"
          "../lib/opponent-world-model.rkt"
@@ -591,8 +593,10 @@
                     (worker-expand-plan-posture plan-t-spike)
                     (worker-expand-plan-posture plan-t-boom)))
 
-    ;; (b) Late-game worker ceiling caps cleanly at 66..72 across all 3 races (never 80..85!)
-    ;;     AND post-9m 5th/6th base bloat is held at 4 on undepleted bases < 150 supply with low expand drive!
+    ;; (b) W72 continuous multi-base worker scaling (replacing W70 hard 72 scalar cap):
+    ;;     On 4 undepleted bases (8 geysers) vs a 6-base / 82-worker hyper-macro opponent at 12:00,
+    ;;     Terran MULE offset keeps W* leaner than Protoss/Zerg while post-9m 5th/6th base bloat
+    ;;     still holds cleanly at B* = 4 (< 150 supply, undepleted patches, low expand drive)!
     (define owm-late-6b
       (opponent-world-summary
        16128 'Terran 6 7 6 82 0 #f #f #f #f
@@ -624,8 +628,13 @@
                                  #:goals (goal-activations 0.70 0.25 0.75 0.80 0.55 0.85 0.50 0.45 0.05 0.20)))
       (define wt (worker-expand-plan-worker-target plan-late-hold))
       (define bt (worker-expand-plan-target-bases plan-late-hold))
-      (check! (and (>= wt 64) (<= wt 72) (= bt 4))
-              (format "W70-WS(2-~a): Late-game W* caps in 64..72 (got ~a, never 80+) & undepleted <150-sup B* holds at 4 (got ~a)"
+      (define wt-band-ok?
+        (case race-sym
+          [(Terran)  (and (>= wt 72) (<= wt 81))]
+          [(Protoss) (and (>= wt 76) (<= wt 85))]
+          [else      (and (>= wt 78) (<= wt 88))]))
+      (check! (and wt-band-ok? (= bt 4))
+              (format "W70-WS(2-~a): Continuous 4b vs 6b/82w W* scales cleanly (got ~a) & undepleted <150-sup B* holds at 4 (got ~a)"
                       race-sym wt bt)))
 
     ;; (c) Zerg 3:30..4:00 Safe-OWM 31..34 Drone & 3-Hatchery Tempo vs Rushed-OWM Survival Clamp!
@@ -686,6 +695,363 @@
                     (worker-expand-plan-early-survival-deficit? plan-z-rush)
                     (worker-expand-plan-target-bases plan-z-rush)
                     (worker-expand-plan-zerg-worker-frac plan-z-rush))))
+
+  ;; ===========================================================================
+  ;; 12. Wave 71 Lane W71-P0-C: `vc` 200.0s (4480f) False 1-Base Nat-Pivot Fix
+  ;;     & ZvP/ZvT/ZvZ 2-Base No-3rd-Base All-In Drone Brake (4:30..7:00)
+  ;; ===========================================================================
+  (let ()
+    ;; (a) `vc` 200.0s (4480f) False 1-Base Nat-Pivot Fix (#5190807):
+    ;;     1-base opponent with visible Main TownHall at non-(152,152) coords (140,44) + dummy (0,0)
+    ;;     and VoidRay #1 still in-progress (hit-min-sec=190s -> min pivot 210s / 4704f) MUST stay in cheese-commit!
+    (define (mk-u-w71 id sym x y)
+      (hasheq 'id id 'tag id 'type sym 'unit-type sym 'x x 'y y 'z 12.0
+              'hp 500.0 'health 500.0 'max-hp 500.0 'health-max 500.0 'build-progress 1.0))
+    (define pb-vr-cheese
+      (bo-playbook 'pvt-proxy-stargate-voidray 'PvT 'Protoss "Proxy SG VoidRay"
+                   'cheese "Proxy VoidRay" '()
+                   (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+                   '()
+                   (bo-handoff-spec #f (hasheq) '() '() #f 0.0 #f)
+                   (bo-cheese-meta 22 1 'stargate 42.0 1 '(stargate)
+                                   (hasheq 'min-sec 190.0 'key-unit-req '(void-ray . 1))
+                                   0 285.0 #f)))
+    (define bf-vr-cheese
+      (bo-front-result pb-vr-cheese #f #f #f '() 0
+                       (bo-energy-hints '() #f 'immediate 0.0 'inject-first-then-creep)
+                       (bo-handoff-spec #f (hasheq) '() '() #f 0.0 #f)))
+    (define fp-1base-dummy
+      (build-frame-perception
+       4480
+       (list (mk-u-w71 1 'probe 32.0 32.0))
+       (list (mk-u-w71 10 'nexus 32.0 32.0) (mk-u-w71 11 'stargate 96.0 44.0))
+       '()
+       (list (mk-u-w71 901 'command-center 140.0 44.0)
+             (mk-u-w71 902 'command-center 0.0 0.0)) ; dummy (0,0) + 1 real Main CC at non-(152,152)!
+       #:race 'Protoss #:minerals 420 #:vespene 120 #:supply-used 26 #:supply-cap 39))
+    (define owm-1base-4480
+      (opponent-world-summary
+       4480 'Terran 1 1 1 20 0 #t #f #f #f
+       600 400 200 0 0 0 0
+       8 600 0 0 8 600 4 2
+       #f #f #f #f #f 0 0.35
+       (hasheq 'marine 6)
+       (hasheq 'command-center 1 'barracks 2)))
+    (define inp-vc-4480
+      (macro-step-input
+       4480 'Protoss 'Terran 420 120 26 39 0 0 16 6
+       (hasheq 'nexus 1 'pylon 3 'gateway 1 'cybernetics-core 1 'stargate 1 'assimilator 2)
+       (hasheq 'nexus 1 'pylon 3 'gateway 1 'cybernetics-core 1 'stargate 1 'assimilator 2)
+       (hasheq 'probe 22 'stalker 1)
+       #f '() '()
+       (hasheq 'worker 16 'townhall-any 1)
+       (hasheq)
+       (hasheq 'void-ray 14.0) ; 1st VoidRay still training!
+       (hasheq) fp-1base-dummy owm-1base-4480 #f
+       (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0))))
+    (define ldg-vc-4480 (make-resource-ledger inp-vc-4480))
+    (define plan-vc-4480
+      (plan-worker-and-expand! (make-macro-engine-state) ldg-vc-4480 inp-vc-4480 bf-vr-cheese))
+    (check! (and (eq? (worker-expand-plan-posture plan-vc-4480) 'cheese-commit)
+                 (= (worker-expand-plan-target-bases plan-vc-4480) 1)
+                 (not (ormap (lambda (r) (eq? (ledger-request-id r) 'nexus))
+                             (ledger-committed-requests ldg-vc-4480))))
+            (format "W71-WS(1a): vc at 200.0s (4480f) vs 1-base non-(152,152) Main + dummy (0,0) stays in cheese-commit (post=~a B*=~a)"
+                    (worker-expand-plan-posture plan-vc-4480)
+                    (worker-expand-plan-target-bases plan-vc-4480)))
+
+    ;; Even with 2 confirmed enemy bases, frame 4480 (< (190+20)*22.4 = 4704) OR 0 spawned VoidRays while 1st is in-flight holds pivot;
+    ;; once frame >= 4704 AND VoidRay #1 is spawned against 2 confirmed enemy bases, cheese-nat-pivot-due? unlocks Natural!
+    (define owm-2base-early
+      (opponent-world-summary
+       4480 'Terran 2 2 2 28 0 #f #f #f #f
+       600 400 200 0 0 0 0
+       8 600 0 0 8 600 4 2
+       #f #f #f #f #f 0 0.15
+       (hasheq 'marine 6)
+       (hasheq 'command-center 2 'barracks 2)))
+    (define inp-vc-2b-early
+      (struct-copy macro-step-input inp-vc-4480 [owm owm-2base-early]))
+    (define plan-vc-2b-early
+      (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-vc-2b-early) inp-vc-2b-early bf-vr-cheese))
+    (define inp-vc-2b-ready
+      (struct-copy macro-step-input inp-vc-2b-early
+                   [frame 4720] ; >= 4704f (210.0s = 190s + 20s)
+                   [unit-counts (hasheq 'probe 22 'stalker 1 'void-ray 1)]
+                   [in-progress-etas-sec (hasheq)]))
+    (define ldg-vc-2b-ready (make-resource-ledger inp-vc-2b-ready))
+    (define plan-vc-2b-ready
+      (plan-worker-and-expand! (make-macro-engine-state) ldg-vc-2b-ready inp-vc-2b-ready bf-vr-cheese))
+    (check! (and (eq? (worker-expand-plan-posture plan-vc-2b-early) 'cheese-commit)
+                 (= (worker-expand-plan-target-bases plan-vc-2b-early) 1)
+                 (not (eq? (worker-expand-plan-posture plan-vc-2b-ready) 'cheese-commit))
+                 (>= (worker-expand-plan-target-bases plan-vc-2b-ready) 2))
+            (format "W71-WS(1b): hit-min-sec+20s (4704f) + VoidRay #1 spawned gates Nat pivot cleanly (early=~a/~a ready=~a/~a)"
+                    (worker-expand-plan-posture plan-vc-2b-early)
+                    (worker-expand-plan-target-bases plan-vc-2b-early)
+                    (worker-expand-plan-posture plan-vc-2b-ready)
+                    (worker-expand-plan-target-bases plan-vc-2b-ready)))
+
+    ;; (b) ZvP / ZvT / ZvZ 2-Base No-3rd-Base All-In Drone Brake (#5190961, #5191931, #5191935):
+    ;;     With live calm home perception (`unbreached-macro-sat? = #t`, 0 enemies at home yet at 5:35 / 7504f),
+    ;;     Zerg previously over-droned to 54+; W71 brakes W* at 41..44 & wf=0.0 vs 2-base all-in while keeping W*>=54 vs 3-base macro!
+    (define fp-zvp-calm
+      (build-frame-perception
+       7504
+       (append (for/list ([i (in-range 42)]) (mk-u-w71 (+ 100 i) 'drone 32.0 32.0))
+               (for/list ([i (in-range 4)])  (mk-u-w71 (+ 200 i) 'queen 36.0 32.0))
+               (for/list ([i (in-range 5)])  (mk-u-w71 (+ 220 i) 'roach 52.0 34.0)))
+       (list (mk-u-w71 10 'hatchery 32.0 32.0)
+             (mk-u-w71 11 'hatchery 52.0 32.0)
+             (mk-u-w71 12 'hatchery 72.0 32.0)
+             (mk-u-w71 13 'spawning-pool 35.0 34.0)
+             (mk-u-w71 14 'roach-warren 36.0 35.0))
+       '() '() #:race 'Zerg #:minerals 340 #:vespene 120 #:supply-used 62 #:supply-cap 84))
+    (define owm-zvp-6gate-2b
+      (opponent-world-summary
+       7504 'Protoss 2 2 2 30 0 #t #f #f #f
+       1450 950 500 0 0 0 0
+       24 1450 0 0 24 1450 6 6
+       #f #f #f #f #f 0 0.05
+       (hasheq 'zealot 6 'stalker 6)
+       (hasheq 'nexus 2 'gateway 6 'twilight-council 1)))
+    (define inp-zvp-brake
+      (macro-step-input
+       7504 'Zerg 'Protoss 340 120 62 84 0 5 35 7
+       (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 3)
+       (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 3)
+       (hasheq 'drone 42 'queen 4 'roach 5 'zergling 12 'overlord 9)
+       #f '(metabolic-boost) '()
+       (hasheq 'worker 35 'larva 5 'townhall-any 3)
+       (hasheq) (hasheq) (hasheq) fp-zvp-calm owm-zvp-6gate-2b #f
+       (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0))))
+    (define st-zvp-ho (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st-zvp-ho #t)
+    (define plan-zvp-brake
+      (plan-worker-and-expand! st-zvp-ho (make-resource-ledger inp-zvp-brake) inp-zvp-brake #f))
+    (check! (and (>= (worker-expand-plan-worker-target plan-zvp-brake) 41)
+                 (<= (worker-expand-plan-worker-target plan-zvp-brake) 44)
+                 (= (worker-expand-plan-zerg-worker-frac plan-zvp-brake) 0.0)
+                 (<= (worker-expand-plan-target-bases plan-zvp-brake) 3))
+            (format "W71-WS(2a): ZvP vs 2-base 30-Probe 6-Gate all-in at 5:20 brakes W* to 41..44 & wf=0.0 (W*=~a wf=~a B*=~a)"
+                    (worker-expand-plan-worker-target plan-zvp-brake)
+                    (worker-expand-plan-zerg-worker-frac plan-zvp-brake)
+                    (worker-expand-plan-target-bases plan-zvp-brake)))
+
+    ;; ZvT 2-base >= 3 Rax+Fact without 3rd CC at 5:30 also brakes Drones at 41..44
+    (define owm-zvt-2b-push
+      (opponent-world-summary
+       7392 'Terran 2 3 2 35 0 #f #f #f #f
+       1500 1000 500 0 0 0 0
+       26 1500 0 0 26 1500 12 4
+       #f #f #f #f #f 0 0.50
+       (hasheq 'marine 14 'siege-tank 2 'medivac 1)
+       (hasheq 'orbital-command 2 'barracks 3 'factory 1 'starport 1)))
+    (define inp-zvt-brake
+      (struct-copy macro-step-input inp-zvp-brake [frame 7392] [enemy-race 'Terran] [owm owm-zvt-2b-push]))
+    (define plan-zvt-brake
+      (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-zvt-brake) inp-zvt-brake #f))
+    (check! (and (>= (worker-expand-plan-worker-target plan-zvt-brake) 41)
+                 (<= (worker-expand-plan-worker-target plan-zvt-brake) 44)
+                 (= (worker-expand-plan-zerg-worker-frac plan-zvt-brake) 0.0))
+            (format "W71-WS(2b): ZvT vs 2-base 3-Rax+1-Fact timing at 5:30 brakes W* to 41..44 & wf=0.0 (W*=~a wf=~a)"
+                    (worker-expand-plan-worker-target plan-zvt-brake)
+                    (worker-expand-plan-zerg-worker-frac plan-zvt-brake)))
+
+    ;; ZvZ <= 23-Drone mass-Roach counter-all-in (#5191935) caps W* <= 24 & wf=0.0
+    (define owm-zvz-21d-roach
+      (opponent-world-summary
+       5600 'Zerg 2 1 2 21 0 #t #f #f #f
+       1050 850 200 0 0 0 0
+       16 1050 0 0 16 1050 10 2
+       #f #f #f #f #f 0 0.65
+       (hasheq 'roach 6 'zergling 8)
+       (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1)))
+    (define inp-zvz-brake
+      (macro-step-input
+       5600 'Zerg 'Zerg 260 100 40 54 0 4 22 3
+       (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 1)
+       (hasheq 'hatchery 2 'spawning-pool 1 'roach-warren 1 'extractor 1)
+       (hasheq 'drone 25 'queen 2 'roach 4 'zergling 6 'overlord 6)
+       #f '(metabolic-boost) '()
+       (hasheq 'worker 22 'larva 4 'townhall-any 2)
+       (hasheq) (hasheq) (hasheq) #f owm-zvz-21d-roach #f
+       (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0))))
+    (define plan-zvz-brake
+      (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-zvz-brake) inp-zvz-brake #f))
+    (check! (and (<= (worker-expand-plan-worker-target plan-zvz-brake) 24)
+                 (= (worker-expand-plan-zerg-worker-frac plan-zvz-brake) 0.0)
+                 (<= (worker-expand-plan-target-bases plan-zvz-brake) 2))
+            (format "W71-WS(2c): ZvZ vs 21-Drone 6-Roach counter-all-in caps W*<=24 & wf=0.0 (W*=~a wf=~a B*=~a)"
+                    (worker-expand-plan-worker-target plan-zvz-brake)
+                    (worker-expand-plan-zerg-worker-frac plan-zvz-brake)
+                    (worker-expand-plan-target-bases plan-zvz-brake)))
+
+    ;; Negative control: opponent with 3 confirmed bases & 50 Probes at 5:35 does NOT trigger 2-base Drone brake!
+    (define owm-zvp-3base-macro
+      (opponent-world-summary
+       7504 'Protoss 3 4 3 50 0 #f #f #f #f
+       900 550 350 0 0 0 0
+       14 900 0 0 14 900 4 4
+       #f #f #f #f #f 0 0.05
+       (hasheq 'stalker 4 'adept 2)
+       (hasheq 'nexus 3 'gateway 4 'robotics-facility 1)))
+    (define inp-zvp-3b-ok
+      (struct-copy macro-step-input inp-zvp-brake [owm owm-zvp-3base-macro]))
+    (define plan-zvp-3b-ok
+      (plan-worker-and-expand! st-zvp-ho (make-resource-ledger inp-zvp-3b-ok) inp-zvp-3b-ok #f))
+    (check! (and (>= (worker-expand-plan-worker-target plan-zvp-3b-ok) 52)
+                 (> (worker-expand-plan-zerg-worker-frac plan-zvp-3b-ok) 0.35))
+            (format "W71-WS(2d): Negative control - 3-base 50-Probe opponent keeps full Zerg macro W*>=52 (W*=~a wf=~a)"
+                    (worker-expand-plan-worker-target plan-zvp-3b-ok)
+                    (worker-expand-plan-zerg-worker-frac plan-zvp-3b-ok))))
+
+  ;; ===========================================================================
+  ;; 13. Wave 72 Lane W72-P0-1: Zero-Hard-Ceiling Continuous Worker Curve
+  ;;     (290-Pro Histogram Regimes: 3b ZvZ 60..69, 4b ZvP/PvZ 73..82 + Terran
+  ;;      MULE Offset, 5-6b Undepleted High-Turnover 82..98+, & >=188-Sup Taper)
+  ;; ===========================================================================
+  (let ()
+    (define st-w72 (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st-w72 #t)
+
+    ;; (a) Dense low-turnover 3-base ZvZ Roach/Ravager war settles in 60..69 Drones
+    (define owm-zvz-3b-roach
+      (opponent-world-summary
+       14784 'Zerg 3 4 3 62 0 #f #f #f #f
+       3200 1800 1400 0 0 0 0
+       48 3200 0 0 48 3200 6 4
+       #f #f #f #f #f 0 0.15
+       (hasheq 'roach 18 'ravager 4)
+       (hasheq 'hatchery 2 'lair 1 'roach-warren 1 'evolution-chamber 2)))
+    (define inp-zvz-3b
+      (macro-step-input
+       14784 'Zerg 'Zerg 380 210 128 164 0 6 48 12
+       (hasheq 'hatchery 2 'lair 1 'extractor 4 'spawning-pool 1 'roach-warren 1 'evolution-chamber 2)
+       (hasheq 'hatchery 2 'lair 1 'extractor 4 'spawning-pool 1 'roach-warren 1 'evolution-chamber 2)
+       (hasheq 'drone 60 'queen 4 'roach 20 'ravager 4 'overlord 16)
+       #f '(metabolic-boost glial-reconstitution zerg-missile-weapons-1) '()
+       (hasheq 'worker 48 'larva 6 'townhall-any 3)
+       (hasheq) (hasheq) (hasheq) #f owm-zvz-3b-roach #f (hasheq)))
+    (define plan-zvz-3b
+      (plan-worker-and-expand! st-w72 (make-resource-ledger inp-zvz-3b) inp-zvz-3b #f
+                               #:goals (goal-activations 0.45 0.25 0.55 0.65 0.40 0.82 0.35 0.30 0.05 0.20)))
+    (define w-zvz-3b (worker-expand-plan-worker-target plan-zvz-3b))
+    (check! (and (>= w-zvz-3b 60) (<= w-zvz-3b 69))
+            (format "W72-WS(1): Dense 3-base ZvZ Roach/Ravager war settles W* in 60..69 (got ~a)" w-zvz-3b))
+
+    ;; (b) Standard 4-base ZvP & PvZ settle in 73..82 workers, while 4-base Terran settles lower (65..74) via continuous Orbital MULE offset
+    (define owm-4b-std
+      (opponent-world-summary
+       16128 'Protoss 4 7 4 68 0 #f #f #f #f
+       4200 1800 1600 800 0 0 0
+       54 4200 0 0 54 4200 10 6
+       #f #f #f #f #f 0 0.10
+       (hasheq 'zealot 14 'stalker 10 'immortal 3 'colossus 2)
+       (hasheq 'nexus 4 'warp-gate 8 'robotics-facility 2)))
+    (define inp-zvp-4b
+      (macro-step-input
+       16128 'Zerg 'Protoss 520 280 142 186 0 8 55 18
+       (hasheq 'hatchery 3 'hive 1 'extractor 7 'spawning-pool 1 'baneling-nest 1 'hydralisk-den 1 'lurker-den 1)
+       (hasheq 'hatchery 3 'hive 1 'extractor 7 'spawning-pool 1 'baneling-nest 1 'hydralisk-den 1 'lurker-den 1)
+       (hasheq 'drone 73 'queen 5 'zergling 24 'baneling 8 'hydralisk 10 'lurker 3 'overlord 18)
+       #f '(metabolic-boost centrifical-hooks grooved-spines) '()
+       (hasheq 'worker 55 'larva 8 'townhall-any 4)
+       (hasheq) (hasheq) (hasheq) #f owm-4b-std #f (hasheq)))
+    (define inp-pvz-4b
+      (macro-step-input
+       16128 'Protoss 'Zerg 520 260 140 186 0 0 54 18
+       (hasheq 'nexus 4 'pylon 16 'assimilator 7 'warp-gate 10 'cybernetics-core 1 'twilight-council 1 'templar-archive 1 'robotics-facility 1)
+       (hasheq 'nexus 4 'pylon 16 'assimilator 7 'warp-gate 10 'cybernetics-core 1 'twilight-council 1 'templar-archive 1 'robotics-facility 1)
+       (hasheq 'probe 72 'zealot 14 'high-templar 4 'archon 3 'immortal 3)
+       #f '(warp-gate-research charge psi-storm) '()
+       (hasheq 'worker 54 'townhall-any 4)
+       (hasheq) (hasheq) (hasheq) #f (struct-copy opponent-world-summary owm-4b-std [enemy-race 'Zerg]) #f (hasheq)))
+    (define inp-tvz-4b
+      (macro-step-input
+       16128 'Terran 'Zerg 520 240 142 186 0 0 50 18
+       (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 7 'barracks 8 'factory 2 'starport 1)
+       (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 7 'barracks 8 'factory 2 'starport 1)
+       (hasheq 'scv 68 'marine 28 'marauder 8 'siege-tank 4 'medivac 4)
+       #f '(stimpack combat-shield) '()
+       (hasheq 'worker 50 'townhall-any 4)
+       (hasheq) (hasheq) (hasheq) #f (struct-copy opponent-world-summary owm-4b-std [enemy-race 'Zerg]) #f (hasheq)))
+    (define goals-std-macro (goal-activations 0.65 0.55 0.60 0.65 0.55 0.65 0.40 0.55 0.05 0.20))
+    (define w-zvp-4b (worker-expand-plan-worker-target (plan-worker-and-expand! st-w72 (make-resource-ledger inp-zvp-4b) inp-zvp-4b #f #:goals goals-std-macro)))
+    (define w-pvz-4b (worker-expand-plan-worker-target (plan-worker-and-expand! st-w72 (make-resource-ledger inp-pvz-4b) inp-pvz-4b #f #:goals goals-std-macro)))
+    (define w-tvz-4b (worker-expand-plan-worker-target (plan-worker-and-expand! st-w72 (make-resource-ledger inp-tvz-4b) inp-tvz-4b #f #:goals goals-std-macro)))
+    (check! (and (>= w-zvp-4b 73) (<= w-zvp-4b 82)
+                 (>= w-pvz-4b 73) (<= w-pvz-4b 82)
+                 (>= w-tvz-4b 65) (<= w-tvz-4b 75)
+                 (< w-tvz-4b w-pvz-4b))
+            (format "W72-WS(2): Standard 4-base ZvP/PvZ settle in 73..82 & Terran MULE offset settles in 65..75 < PvZ (ZvP=~a PvZ=~a TvZ=~a)"
+                    w-zvp-4b w-pvz-4b w-tvz-4b))
+
+    ;; (c) 5-to-6-base undepleted high-turnover / split-map ZvP & PvZ with open supply & <1500M bank
+    ;;     smoothly scale to 82..98+ workers (proving zero hardcoded 72/78/82/85 scalar ceiling!)
+    (define owm-split-6b
+      (opponent-world-summary
+       18816 'Protoss 5 9 5 84 0 #f #f #f #f
+       4800 2200 1600 1000 0 0 0
+       62 4800 0 0 62 4800 12 8
+       #f #f #f #f #f 0 0.12
+       (hasheq 'zealot 20 'high-templar 4 'archon 4 'immortal 3)
+       (hasheq 'nexus 5 'warp-gate 12 'robotics-facility 2 'templar-archive 1)))
+    (define goals-high-econ (goal-activations 0.92 0.88 0.55 0.60 0.70 0.45 0.30 0.85 0.05 0.25))
+    (define inp-zvp-5b
+      (macro-step-input
+       17920 'Zerg 'Protoss 640 310 156 200 0 10 64 21
+       (hasheq 'hatchery 4 'hive 1 'extractor 8 'spawning-pool 1 'baneling-nest 1 'hydralisk-den 1)
+       (hasheq 'hatchery 4 'hive 1 'extractor 8 'spawning-pool 1 'baneling-nest 1 'hydralisk-den 1)
+       (hasheq 'drone 82 'queen 6 'zergling 36 'baneling 12 'hydralisk 10 'overlord 22)
+       #f '(metabolic-boost centrifical-hooks grooved-spines adrenal-glands) '()
+       (hasheq 'worker 64 'larva 10 'townhall-any 5)
+       (hasheq) (hasheq) (hasheq) #f owm-split-6b #f (hasheq)))
+    (define inp-pvz-5b
+      (macro-step-input
+       17920 'Protoss 'Zerg 680 280 154 200 0 0 62 21
+       (hasheq 'nexus 5 'pylon 20 'assimilator 8 'warp-gate 12 'cybernetics-core 1 'twilight-council 1 'templar-archive 1)
+       (hasheq 'nexus 5 'pylon 20 'assimilator 8 'warp-gate 12 'cybernetics-core 1 'twilight-council 1 'templar-archive 1)
+       (hasheq 'probe 80 'zealot 22 'high-templar 6 'archon 3)
+       #f '(warp-gate-research charge psi-storm) '()
+       (hasheq 'worker 62 'townhall-any 5)
+       (hasheq) (hasheq) (hasheq) #f (struct-copy opponent-world-summary owm-split-6b [enemy-race 'Zerg]) #f (hasheq)))
+    (define inp-zvp-6b
+      (macro-step-input
+       19712 'Zerg 'Protoss 540 240 162 200 0 12 70 24
+       (hasheq 'hatchery 5 'hive 1 'extractor 10 'spawning-pool 1 'baneling-nest 1 'hydralisk-den 1)
+       (hasheq 'hatchery 5 'hive 1 'extractor 10 'spawning-pool 1 'baneling-nest 1 'hydralisk-den 1)
+       (hasheq 'drone 90 'queen 6 'zergling 40 'baneling 14 'hydralisk 8 'overlord 24)
+       #f '(metabolic-boost centrifical-hooks grooved-spines adrenal-glands) '()
+       (hasheq 'worker 70 'larva 12 'townhall-any 6)
+       (hasheq) (hasheq) (hasheq) #f owm-split-6b #f (hasheq)))
+    (define w-zvp-5b (worker-expand-plan-worker-target (plan-worker-and-expand! st-w72 (make-resource-ledger inp-zvp-5b) inp-zvp-5b #f #:goals goals-high-econ)))
+    (define w-pvz-5b (worker-expand-plan-worker-target (plan-worker-and-expand! st-w72 (make-resource-ledger inp-pvz-5b) inp-pvz-5b #f #:goals goals-high-econ)))
+    (define w-zvp-6b (worker-expand-plan-worker-target (plan-worker-and-expand! st-w72 (make-resource-ledger inp-zvp-6b) inp-zvp-6b #f #:goals goals-high-econ)))
+    (check! (and (>= w-zvp-5b 82) (<= w-zvp-5b 96)
+                 (>= w-pvz-5b 82) (<= w-pvz-5b 95)
+                 (>= w-zvp-6b 92) (<= w-zvp-6b 104)
+                 (> w-zvp-6b w-zvp-5b))
+            (format "W72-WS(3): 5-6b undepleted high-turnover ZvP/PvZ smoothly scales to 82..98+ upper Pro tail (ZvP5b=~a PvZ5b=~a ZvP6b=~a)"
+                    w-zvp-5b w-pvz-5b w-zvp-6b))
+
+    ;; (d) Continuous Endgame Supply & High-Bank Taper: >= 188 supply with >= 1400M + >= 700G bank tapers cleanly into 62..68
+    (define inp-zvp-taper
+      (struct-copy macro-step-input inp-zvp-5b
+                   [minerals 2400]
+                   [gas 1200]
+                   [supply-used 190]))
+    (define inp-tvz-taper
+      (struct-copy macro-step-input inp-tvz-4b
+                   [minerals 2500]
+                   [gas 1250]
+                   [supply-used 192]))
+    (define w-zvp-taper (worker-expand-plan-worker-target (plan-worker-and-expand! st-w72 (make-resource-ledger inp-zvp-taper) inp-zvp-taper #f #:goals goals-high-econ)))
+    (define w-tvz-taper (worker-expand-plan-worker-target (plan-worker-and-expand! st-w72 (make-resource-ledger inp-tvz-taper) inp-tvz-taper #f #:goals goals-std-macro)))
+    (check! (and (>= w-zvp-taper 62) (<= w-zvp-taper 68)
+                 (>= w-tvz-taper 62) (<= w-tvz-taper 68))
+            (format "W72-WS(4): >=188-supply high-bank endgame taper reduces W* cleanly into 62..68 (ZvP=~a TvZ=~a)"
+                    w-zvp-taper w-tvz-taper)))
 
   (printf "worker-saturation-policy-test: ~a/~a passed (~a failed) [avg=~a ms/step]\n"
           passed (+ passed failed) failed (/ (round (* avg-ms 10000.0)) 10000.0)))

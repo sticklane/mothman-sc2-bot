@@ -24,6 +24,7 @@
                   frame-perception?
                   fp-ally-army-supply
                   frame-perception-ally-total-counts
+                  frame-perception-ally-workers
                   frame-perception-ally-ths
                   frame-perception-ally-tech-bldgs
                   frame-perception-ally-prod-bldgs
@@ -35,6 +36,7 @@
                   frame-perception-threat-summary
                   threat-summary?
                   threat-summary-enemy-prod-bldg-cnt
+                  spatial-grid-entries
                   spatial-grid-count
                   fp-grid-for-each-within
                   fp-grid-ormap-within
@@ -42,7 +44,10 @@
                   fp-entry-air?
                   fp-entry-bldg?
                   fp-entry-sym
+                  fp-entry-unit
                   fp-entry-val
+                  fp-entry-x
+                  fp-entry-y
                   fp-ally-army-val
                   fp-enemy-count
                   fp-enemy-near-th-14?
@@ -57,7 +62,8 @@
                   dedup-in-progress-th-morph-bldgs)
          "worker-and-expand-governor.rkt")
 
-(provide plan-terran-addons!
+(provide perception-aware-total-bldgs
+         plan-terran-addons!
          detect-early-tvp-3gate-chargelot-rush?
          maxout-midgame-prod-accel-active?
          compute-maxout-prod-accel-steps
@@ -348,13 +354,50 @@
   (define-values (m-d _g-d) (single-facility-drain-sec family comp-mix r-upgs))
   m-d)
 
+(define SC2-PROTOSS-BUILD-CYBERNETICS-CORE-ABILITY-ID 894) ; sc2-constant: AbilityId 894 = PROTOSSBUILD_CYBERNETICSCORE
+
+(define (worker-order-matches-cybercore? ord)
+  (and (hash? ord)
+       (or (equal? (hash-ref ord 'ability-id #f) SC2-PROTOSS-BUILD-CYBERNETICS-CORE-ABILITY-ID)
+           (equal? (hash-ref ord 'ability_id #f) SC2-PROTOSS-BUILD-CYBERNETICS-CORE-ABILITY-ID)
+           (memq (hash-ref ord 'ability #f) '(cybernetics-core build-cybernetics-core protoss-build-cybernetics-core))
+           (memq (hash-ref ord 'type #f) '(cybernetics-core build-cybernetics-core protoss-build-cybernetics-core))
+           (memq (hash-ref ord 'target-type #f) '(cybernetics-core build-cybernetics-core))
+           (memq (hash-ref ord 'unit-type #f) '(cybernetics-core build-cybernetics-core)))))
+
+(define (fp-pending-worker-cybercore-count fp)
+  (if (and (frame-perception? fp)
+           (list? (frame-perception-ally-workers fp)))
+      (for/sum ([w (in-list (frame-perception-ally-workers fp))]
+                #:when (hash? w))
+        (define ords (hash-ref w 'orders #f))
+        (if (or (equal? (hash-ref w 'ability-id #f) SC2-PROTOSS-BUILD-CYBERNETICS-CORE-ABILITY-ID)
+                (equal? (hash-ref w 'order-ability-id #f) SC2-PROTOSS-BUILD-CYBERNETICS-CORE-ABILITY-ID)
+                (memq (hash-ref w 'build-target #f) '(cybernetics-core build-cybernetics-core))
+                (memq (hash-ref w 'assigned-build #f) '(cybernetics-core build-cybernetics-core))
+                (and (list? ords)
+                     (for/or ([o (in-list ords)])
+                       (worker-order-matches-cybercore? o))))
+            1
+            0))
+      0))
+
+(define *perception-aware-tot-cache* (make-weak-hasheq))
+
 ;; Computes Terran `desired-addons` hash and commits OR reserves missing addons at `'T1-core`
 ;; on bare facilities BEFORE Stage 6 unit filler can occupy them with naked units.
 (define (perception-aware-total-bldgs input)
+  (or (hash-ref *perception-aware-tot-cache* input #f)
+      (let ([res (compute-perception-aware-total-bldgs input)])
+        (hash-set! *perception-aware-tot-cache* input res)
+        res)))
+
+(define (compute-perception-aware-total-bldgs input)
   (define rdy (macro-step-input-ready-bldg-counts input))
   (define tot (macro-step-input-total-bldg-counts input))
   (define fp (macro-step-input-perception input))
   (define etas (macro-step-input-in-progress-etas-sec input))
+  (define anchors (macro-step-input-anchors-xy input))
   (define m (make-hasheq))
   (when (hash? rdy)
     (for ([(k v) (in-hash rdy)])
@@ -389,7 +432,21 @@
           (when (and (symbol? bsym) (or in-prog? unpowered?))
             (hash-set! fp-unpow-or-inprog bsym (add1 (hash-ref fp-unpow-or-inprog bsym 0)))))))
     (for ([(k cnt) (in-hash fp-unpow-or-inprog)])
-      (hash-set! m k (max (hash-ref m k 0) (+ (ht-int rdy k 0) cnt)))))
+      (hash-set! m k (max (hash-ref m k 0) (+ (ht-int rdy k 0) cnt))))
+    (when (and (eq? (macro-step-input-race input) 'Protoss)
+               (= (hash-ref m 'cybernetics-core 0) 0)) ; physics: only scan workers when 0 CyberCore footprints exist
+      (define pend-worker-cybers (fp-pending-worker-cybercore-count fp))
+      (when (> pend-worker-cybers 0)
+        (hash-set! m 'cybernetics-core
+                   (max (hash-ref m 'cybernetics-core 0)
+                        (+ (ht-int rdy 'cybernetics-core 0)
+                           (hash-ref fp-unpow-or-inprog 'cybernetics-core 0)
+                           pend-worker-cybers))))))
+  (when (and (hash? anchors) (> (ht-int anchors 'pending-cybernetics-core 0) 0))
+    (hash-set! m 'cybernetics-core
+               (max (hash-ref m 'cybernetics-core 0)
+                    (+ (ht-int rdy 'cybernetics-core 0)
+                       (ht-int anchors 'pending-cybernetics-core 0)))))
   (when (hash? etas)
     (for ([(k eta-v) (in-hash etas)])
       (when (and (symbol? k) (real? eta-v) (>= eta-v 0.0))
@@ -981,12 +1038,48 @@
                (< fac-hellion-tank-defenders 3)))) ; physics: train >= 2 Hellions and >= 3 Factory defenders before TechLab
     (define ghost-academy-active?
       (> (count-equivalent-structures tot 'ghost-academy) 0))
+    (define en-ht-archon-ta-addon
+      (+ (en-cnt-cal-addon 'high-templar)
+         (en-cnt-cal-addon 'archon)
+         (exact->inexact
+          (max (ht-int bldgs-in 'templar-archive 0)
+               (if (frame-perception? fp-in) (fp-enemy-count fp-in 'templar-archive) 0)))))
+    (define en-protoss-shield-sup-addon
+      (+ (* 2.0 (+ (en-cnt-cal-addon 'zealot)
+                   (en-cnt-cal-addon 'stalker)
+                   (en-cnt-cal-addon 'adept)
+                   (en-cnt-cal-addon 'sentry)
+                   (en-cnt-cal-addon 'high-templar))) ; sc2-constant: 2 supply per Gateway shield unit
+         (* 4.0 (+ (en-cnt-cal-addon 'archon)
+                   (en-cnt-cal-addon 'immortal))) ; sc2-constant: 4 supply per Archon/Immortal
+         (* 6.0 (en-cnt-cal-addon 'colossus)) ; sc2-constant: 6 supply per Colossus
+         (* 3.0 (en-cnt-cal-addon 'disruptor)))) ; sc2-constant: 3 supply per Disruptor
+    (define r-bases-addon
+      (count-equivalent-structures rdy 'command-center))
+    (define en-conf-bases-addon
+      (if sum-in (opponent-world-summary-confirmed-bases sum-in) 0))
+    (define tvp-late-4b-shield-ball-addon?
+      (and (eq? (macro-step-input-enemy-race input) 'Protoss)
+           (>= (macro-step-input-frame input) 13440) ; pro-data: >= 10:00 (13440f) 4-base late TvP shield-ball window
+           (>= r-bases-addon 4)
+           (>= (max r-bases-addon en-conf-bases-addon) 4)
+           (< (en-cnt-cal-addon 'tempest) 3.0) ; physics: < 3 Tempests excludes range-14 air siege where Vikings beat Ghosts
+           (>= en-protoss-shield-sup-addon 26.0))) ; pro-data: >= 26 supply 4-base ground shield ball
+    ;; When Protoss combat units are scouted with 0 HT / 0 Archon / 0 TemplarArchive (and not >= 10:00
+    ;; 4-base >= 26-sup ground shield-ball), enforce Reactor >= TechLab on Barracks (#5190962, #5191220, #5191225).
+    (define tvp-scouted-zero-ht-addon?
+      (and (eq? (macro-step-input-enemy-race input) 'Protoss)
+           (> en-tot-combat-val 0.0)
+           (<= en-ht-archon-ta-addon 0.0)
+           (< (en-cnt-cal-addon 'carrier) 2.0) ; sc2-constant: < 2 Carriers
+           (not tvp-late-4b-shield-ball-addon?)))
     (define rax-ghost-academy-tl-floor
-      (if (and (eq? fac 'barracks)
-               ghost-academy-active?
-               (>= n-rdy 2))
-          2 ; pro-data: >= 2 BarracksTechLab once GhostAcademy starts prevents single-TechLab Ghost/Marauder choke
-          0))
+      (cond
+        [(and (eq? fac 'barracks) ghost-academy-active? tvp-scouted-zero-ht-addon?)
+         (if (>= n-rdy 4) 2 (if (>= n-rdy 2) 1 0))] ; pro-data: 1 TechLab on 2-3 Rax, 2 TechLabs on >= 4 Rax when 0 HT scouted
+        [(and (eq? fac 'barracks) ghost-academy-active? (>= n-rdy 2))
+         2] ; pro-data: >= 2 BarracksTechLab once GhostAcademy starts prevents single-TechLab Ghost/Marauder choke
+        [else 0]))
     (define rax-armored-50pct?
       (and (eq? fac 'barracks)
            (>= enemy-armored-gnd-share 0.30))) ; pro-data: >= 0.30 enemy Armored ground share scales BarracksTechLab >= 50%
@@ -1072,6 +1165,9 @@
          (clamp-int raw-target-tl
                     (max 1 sp-bc-tl-floor)
                     (max sp-bc-tl-floor sp-tl-upper))]
+        [(and (eq? fac 'barracks) tvp-scouted-zero-ht-addon? (>= n-rdy 2))
+         (min (quotient n-rdy 2) ; pro-data: Reactor >= TechLab (1:1, 1:2, 2:2, 2:3, 3:3, 3:4, 4:4) vs 0-HT Protoss
+              (max rax-ghost-academy-tl-floor raw-target-tl))]
         [(and (eq? fac 'barracks) (>= n-rdy 2) (> marine-share 0.15))
          (max rax-ghost-academy-tl-floor
               (min (sub1 n-rdy) raw-target-tl))] ; physics: keep >= 1 Reactor for Marines unless GhostAcademy needs >= 2 TechLabs
@@ -1105,11 +1201,19 @@
                (>= (+ (count-equivalent-units units-in 'hellion)
                       (count-equivalent-units units-in 'hellbat))
                    1)))) ; physics: attach Factory Reactor/Cyclone-TechLab promptly once Hellion #1 stands (or Cyclone chosen)
+    (define rax-interleave-reactor-next?
+      (and (eq? fac 'barracks)
+           (>= have-tl 1) ; physics: TechLab #1 exists for Stimpack/Combat Shield
+           (< have-rx target-rx)
+           (or (< have-rx have-tl) ; physics: balance Reactor count up to TechLab count before adding more TechLabs
+               (and tvp-scouted-zero-ht-addon?
+                    (< have-rx 2))))) ; pro-data: reach >= 2 BarracksReactors before adding 2nd TechLab vs 0-HT Protoss
     (when (and (or handoff-active? allow-reaper-fac-addon-preho?)
                (> n-naked-rdy 0)
                (not (slot-has-active-reservation? ledger bare-slot)))
       (define want-sym
         (cond
+          [rax-interleave-reactor-next? rx-sym]
           [(< have-tl target-tl) tl-sym]
           [(and (< have-rx target-rx) (not sp1-block-reactor?)) rx-sym]
           [else #f]))
@@ -1298,6 +1402,24 @@
           [else
            (values (- frame (cadr prev)) #f)]))))
 
+(define *redundant-pylon-cadence-table* (make-weak-hasheq))
+(define INFRA-REDUNDANT-PYLON-CADENCE-FR 560) ; physics: 25.0s (560f @ 22.4fps) Probe walk + 18s Pylon warp-in cadence
+
+(define (redundant-pylon-cooldown-active? pkey frame)
+  (and pkey
+       (let ([last-f (hash-ref *redundant-pylon-cadence-table* pkey #f)])
+         (cond
+           [(not last-f) #f]
+           [(< frame last-f)
+            (hash-remove! *redundant-pylon-cadence-table* pkey)
+            #f]
+           [else
+            (< (- frame last-f) INFRA-REDUNDANT-PYLON-CADENCE-FR)]))))
+
+(define (record-redundant-pylon-dispatch! pkey frame)
+  (when pkey
+    (hash-set! *redundant-pylon-cadence-table* pkey frame)))
+
 (define ZERG-MIDGAME-TECH-BLDG-SYMS
   '(roach-warren baneling-nest hydralisk-den lurker-den lurker-den-mp infestation-pit spire ultralisk-cavern))
 
@@ -1444,6 +1566,25 @@
           (if (> uval 0.0) uval (* 75.0 ally-sup))))) ; physics: ~75 val/sup fallback
   (values enemy-p50-val ally-val))
 
+(define (enemy-strong-capital-air-signal? input)
+  (define owm-in (macro-step-input-owm input))
+  (define fp-in (macro-step-input-perception input))
+  (define sum-in
+    (cond
+      [(opponent-world-summary? owm-in) owm-in]
+      [(opponent-world-model? owm-in) (opponent-world-model-last-summary owm-in)]
+      [else #f]))
+  (define sig-in (if (owm-control-signals? owm-in) owm-in (owm-build-control-signals owm-in)))
+  (define bldgs-ht (if sum-in (opponent-world-summary-known-bldg-counts sum-in) (hasheq)))
+  (define anc-in (macro-step-input-anchors-xy input))
+  (or (enemy-live-capital-ship-inbound? input)
+      (and (hash? anc-in) (> (ht-fl anc-in 'enemy-capital-air-count 0.0) 0.0))
+      (>= (owm-signals-capital-air-share sig-in) 0.25) ; physics: >= 25% capital-air signal exceeds unscouted fog prior
+      (for/or ([bs (in-list '(fusion-core fleet-beacon greater-spire))])
+        (> (max (ht-int bldgs-ht bs 0)
+                (if (frame-perception? fp-in) (fp-enemy-count fp-in bs) 0))
+           0))))
+
 (define (enemy-confirmed-air-combat-or-tech? input fp owm sum)
   (define cal-u (owm-calibrated-unit-counts owm))
   (define kn-u (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
@@ -1455,7 +1596,7 @@
   (define (en-b s)
     (max (ht-int kn-b s 0)
          (if (frame-perception? fp) (fp-enemy-count fp s) 0)))
-  (or (enemy-capital-or-heavy-air-input? input)
+  (or (enemy-strong-capital-air-signal? input)
       (for/or ([s (in-list '(mutalisk battlecruiser carrier tempest brood-lord broodlord mothership
                              void-ray phoenix oracle banshee liberator liberator-ag corruptor))])
         (>= (en-u s) 1.0)) ; physics: >= 1 confirmed enemy air-combat unit
@@ -1473,7 +1614,7 @@
   (define (en-b s)
     (max (ht-int kn-b s 0)
          (if (frame-perception? fp) (fp-enemy-count fp s) 0)))
-  (or (enemy-capital-or-heavy-air-input? input)
+  (or (enemy-strong-capital-air-signal? input)
       (for/or ([s (in-list '(battlecruiser carrier tempest brood-lord broodlord mothership mutalisk void-ray))])
         (>= (en-u s) 1.0)) ; physics: >= 1 confirmed capital/mass-air unit unlocks urgent Spire
       (> (+ (en-b 'spire) (en-b 'greater-spire) (en-b 'fleet-beacon) (en-b 'fusion-core)) 0)
@@ -1695,6 +1836,32 @@
                cur-resvs))
      (when (< (length kept-rs-ordered) (length cur-resvs))
        (rebuild-ledger-reservations! ledger kept-rs-ordered))]
+
+    [(and (eq? race 'Terran)
+          (< sec 362.0) ; pro-data: < 6:02 (362s) preserves 6:00 3-base standing army benchmark before 2nd EBay / Armory
+          (< ally-sup 28.0) ; pro-data: < 28.0 standing combat supply trains army before 275M/100G extra upgrade bays
+          (not enemy-air-threat?))
+     (define have-ebay1? (>= (count-equivalent-structures tot 'engineering-bay) 1))
+     (define (terran-premature-pre6m-bay? rq)
+       (define rid (ledger-request-id rq))
+       (and (eq? (ledger-request-action-kind rq) 'build)
+            (or (eq? rid 'armory)
+                (and (eq? rid 'engineering-bay) have-ebay1?))))
+     (define rev-orders-t (reverse (resource-ledger-committed-orders ledger)))
+     (define kept-orders-t
+       (for/fold ([acc '()]) ([rq (in-list rev-orders-t)])
+         (cond
+           [(terran-premature-pre6m-bay? rq)
+            (refund-ledger-pruned-build! ledger rq)
+            acc]
+           [else (cons rq acc)])))
+     (set-resource-ledger-committed-orders! ledger kept-orders-t)
+     (define cur-resvs-t (resource-ledger-reservations ledger))
+     (define kept-rs-t
+       (filter (lambda (rv) (not (terran-premature-pre6m-bay? (ledger-reservation-req rv))))
+               cur-resvs-t))
+     (when (< (length kept-rs-t) (length cur-resvs-t))
+       (rebuild-ledger-reservations! ledger kept-rs-t))]
     [else (void)]))
 
 (define (enemy-confirmed-cloak-threat-inf? fp owm sum)
@@ -2787,7 +2954,12 @@
                  0)
               'twilight-council)]
         [(Terran)
-         (and (or terran-inf-1-prog40?
+         (define terran-pre6m-army-hold-2d?
+           (and (< sec 362.0) ; pro-data: < 6:02 (362s) preserves 6:00 3-base standing army benchmark before Armory
+                (< ally-sup 28.0) ; pro-data: < 28.0 combat supply trains army before 150M/100G Armory
+                (not (enemy-strong-capital-air-signal? input))))
+         (and (not terran-pre6m-army-hold-2d?)
+              (or terran-inf-1-prog40?
                   (terran-bio-armory-due? race (if (= (hash-count comp-mix) 0) 0.50 bio-w)
                                           rdy r-bases t-bases workers sec
                                           terran-inf-1-prog40? terran-inf-1-active-or-done?))
@@ -2813,7 +2985,9 @@
               [(= (+ (count-equivalent-structures tot 'infestation-pit)
                      (same-step-sym-count ledger 'infestation-pit))
                   0)
-               'infestation-pit]
+               (and (or (>= sec 480.0) ; pro-data: >= 8:00 (480s) schedules Infestation Pit for +3/+3 without pre-8m 100M escrow freeze
+                        (>= (resource-ledger-avail-min ledger) 150)) ; physics: >= 150M immediately funds 100M Infestation Pit + 50M Drone buffer
+                    'infestation-pit)]
               [else #f])]
            [else #f])]))
     (when upg-prereq-sym
@@ -2847,13 +3021,18 @@
     (define second-bay-on-schedule?
       (case race
         [(Terran)
-         (or (terran-dual-ebay-bio-due?
-              race (if (= (hash-count comp-mix) 0) 0.50 bio-w)
-              r-bases t-bases workers any-t1-upg-active-or-done? g-upg-2d)
-             (and (>= r-bases 3)
-                  (>= workers INFRA-SECOND-BAY-MIN-WORKERS)
-                  (or (= (hash-count comp-mix) 0) (>= bio-w TERRAN-DUAL-EBAY-MIN-BIO-SHARE))
-                  (>= sec INFRA-SECOND-BAY-CADENCE-SEC)))]
+         (define terran-pre6m-ebay2-hold?
+           (and (< sec 362.0) ; pro-data: < 6:02 (362s) preserves 6:00 3-base standing army benchmark before 2nd EBay
+                (< ally-sup 28.0) ; pro-data: < 28.0 combat supply trains army before 125M 2nd EBay
+                (not (enemy-strong-capital-air-signal? input))))
+         (and (not terran-pre6m-ebay2-hold?)
+              (or (terran-dual-ebay-bio-due?
+                   race (if (= (hash-count comp-mix) 0) 0.50 bio-w)
+                   r-bases t-bases workers any-t1-upg-active-or-done? g-upg-2d)
+                  (and (>= r-bases 3)
+                       (>= workers INFRA-SECOND-BAY-MIN-WORKERS)
+                       (or (= (hash-count comp-mix) 0) (>= bio-w TERRAN-DUAL-EBAY-MIN-BIO-SHARE))
+                       (>= sec INFRA-SECOND-BAY-CADENCE-SEC))))]
         [(Zerg)
          (and (>= workers INFRA-SECOND-BAY-MIN-WORKERS)
               (or (>= sec INFRA-SECOND-BAY-CADENCE-SEC) any-t1-upg-active-or-done?))]
@@ -2881,6 +3060,28 @@
                (not (zerg-pre3rd-tech-throttled? race t-bases posture tot zvz-accel-sym
                                                  #:urgent-lair? (eq? zvz-accel-sym 'lair))))
       (schedule-upgrade-infra-t1! zvz-accel-sym 'zvz-early-rw-lair-accel)))
+
+  ;; Pre-handoff 2-base Terran >= 300..320M mineral-float Barracks #2-#3 sink while waiting on Stim/Starport gas:
+  ;; Starts the 2nd & 3rd opening Barracks without delaying gas-waiting BO steps so 4:00 Bio army hits full tempo.
+  (define pre-ho-rax-cnt
+    (+ (count-equivalent-structures tot 'barracks)
+       (same-step-sym-count ledger 'barracks)))
+  (when (and (not handoff-active?)
+             (eq? race 'Terran)
+             (>= t-bases 2)
+             (>= sec 145.0) ; pro-data: >= 2:25 (145s) post-Natural 2nd/3rd Barracks float sink window
+             (< sec 210.0)  ; pro-data: < 3:30 (210s) pre-handoff opening window
+             (not (memq posture '(defend-worker-rush cheese-commit)))
+             (< pre-ho-rax-cnt 3) ; pro-data: up to 3 opening Barracks on 2 bases
+             (>= (resource-ledger-avail-min ledger)
+                 (if (= pre-ho-rax-cnt 1) 300 320))) ; physics: >= 300..320M covers 150M Barracks + pending gas-step minerals
+    (define rax2-nd (lookup-sc2-tech-node 'barracks))
+    (when rax2-nd
+      (void (ledger-try-commit!
+             ledger
+             (ledger-request 'barracks 'infra 'T2-macro 'build
+                             (sc2-tech-node-min-cost rax2-nd) 0 0 'worker 0.0 1 #f
+                             'facility-throughput-scale)))))
 
   (when (and handoff-active? (not (eq? posture 'defend-worker-rush)))
     (case race
@@ -3191,12 +3392,13 @@
          (and (eq? race 'Terran)
               (not enemy-cap-air-dominant-inf?)
               (not terran-mass-cap-air-war?)
-              (>= rax-share 0.35))) ; pro-data: >= 35% Bio composition share marks Bio-centric Terran
+              (< sp-combat-share 0.30) ; physics: < 30% Starport air-combat share excludes Viking/BC air-superiority wars
+              (>= rax-share 0.28))) ; pro-data: >= 28% Bio comp share marks Bio / Bio-Tank Terran scaling to 7..8 Rax
        (define terran-mech-air-heavy?
          (and (eq? race 'Terran)
               (or terran-mass-cap-air-war?
                   enemy-cap-air-dominant-inf?
-                  (and terran-cap-air-active? (< rax-share 0.35))
+                  (and terran-cap-air-active? (< rax-share 0.28))
                   (and (not terran-bio-heavy?)
                        (>= (+ fac-share sp-combat-share) INFRA-MECH-AIR-HEAVY-SHARE)))))
        (define protoss-tech-heavy?
@@ -3263,12 +3465,30 @@
                      (ledger-open-slot-count ledger 'barracks-techlab)
                      (ledger-open-slot-count ledger 'barracks-naked)))
              0))
+       (define sink-active-bases
+         (min 5 r-bases (max 1 (quotient (+ workers 7) 14)))) ; physics: active worker-fed mining bases (~14+ workers/base)
+       (define macro-prim-sink-window?
+         (and (>= avail-m 900.0) ; physics: >= 900M unspent mineral float triggers primary production sink scaling
+              (< (macro-step-input-supply-used input) 184) ; physics: < 184/200 open supply headroom for remax production
+              (>= sink-active-bases 2) ; pro-data: >= 2 active worker-fed mining bases
+              (or (not (eq? race 'Terran)) (< idle-rax-open-slots 3)) ; physics: >= 3 idle open Barracks slots adds 0 extra Barracks
+              (not (memq posture '(defend-worker-rush cheese-commit)))
+              (not enemy-cap-air-dominant-inf?)
+              (not terran-mass-cap-air-war?)
+              (not (and (eq? race 'Protoss)
+                        (or (>= sg-share 0.55) ; pro-data: >= 55% pure Skytoss fleet share keeps Stargate priority
+                            (>= enemy-cap-air-sup-inf 18.0)))))) ; physics: >= 18 enemy capital-air supply prioritizes Stargates
+       (define macro-prim-sink-target
+         (if macro-prim-sink-window?
+             (min (if (eq? race 'Terran) 10 12) ; pro-data: up to 8..10 Barracks or 10..12 Gateways on 4-5 bases
+                  (inexact->exact (ceiling (* 2.45 (exact->inexact sink-active-bases))))) ; physics: ~2.5 primary facilities per active mining base
+             0))
        (define terran-rax-near-maxout?
          (and (eq? race 'Terran)
               (>= (macro-step-input-supply-used input) INFRA-TERRAN-RAX-MAXOUT-SUP)))
        (define terran-rax-idle-saturated?
          (and (eq? race 'Terran)
-              (>= eff-prim-tot 8) ; pro-data: preserve <=8 Rax 2b-4b Bio ramp before applying idle-slot stop on Rax 9..12
+              (>= eff-prim-tot (max 8 macro-prim-sink-target)) ; pro-data: scale up to 8..10 Rax under >= 900M < 184-sup macro sink before idle-slot stop
               (>= idle-rax-open-slots INFRA-TERRAN-RAX-IDLE-SLOTS)
               (< avail-m 2400.0))) ; physics: < 2400M normal/mid-bank stops Rax bloat when >= 3 slots sit idle
        (define terran-rax-stop-adding?
@@ -3327,7 +3547,10 @@
        (define terran-rax-income-cap
          (if (eq? race 'Terran)
              (min INFRA-TERRAN-RAX-BW-CAP
-                  (max terran-rax-income-cap0 terran-rax-3-5-unblock-floor terran-burst-rax-floor))
+                  (max terran-rax-income-cap0
+                       terran-rax-3-5-unblock-floor
+                       terran-burst-rax-floor
+                       macro-prim-sink-target))
              terran-rax-income-cap0))
        (define terran-active-base-rax-floor
          (if (and terran-non-pure-mech?
@@ -3340,8 +3563,11 @@
                     (if (>= r-bases 3)
                         (max sat-floor ; physics: ~2.0 Barracks per active saturated mineral base (~6 on 3b, ~8 on 4b)
                              (cond
-                               [(and (not terran-mech-air-heavy?) (>= workers 54)) 8] ; pro-data: >= 3b & >= 54 SCVs scales smoothly to 8 Barracks
-                               [(and (not terran-mech-air-heavy?) (>= workers 50)) 7] ; pro-data: >= 3b & >= 50 SCVs scales smoothly to 7 Barracks
+                               [(and (not terran-mech-air-heavy?)
+                                     (or (and (>= r-bases 4) (>= workers 50))
+                                         (>= workers 54))) ; pro-data: >= 3b & >= 54 SCVs (or 4b >= 50 SCVs) scales smoothly to 8 Barracks
+                                8]
+                               [(and (not terran-mech-air-heavy?) (>= workers 48)) 7] ; pro-data: >= 3b & >= 48 SCVs scales smoothly to 7 Barracks
                                [else 0]))
                         (min 3 sat-floor)))) ; pro-data: 2-base Terran holds 3-Rax backbone before 3rd CC
              0))
@@ -3430,9 +3656,17 @@
                                 [else (max (- total-backbone-floor other-combat-facs)
                                            3
                                            (+ 1 (* 2 (sub1 r-bases))))])
-                              (max (- total-backbone-floor other-combat-facs)
-                                   3
-                                   (+ 1 (* 2 (sub1 r-bases)))))] ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
+                              (cond
+                                [(and (>= r-bases 5) (>= workers 62)) 10] ; pro-data: 5+b >= 62 SCVs Bio Terran scales to 10 Barracks
+                                [(and (>= r-bases 4) (>= workers 58)) 9]  ; pro-data: 4b >= 58 SCVs Bio Terran scales to 9 Barracks
+                                [(or (and (>= r-bases 4) (>= workers 50))
+                                     (and (>= r-bases 3) (>= workers 54))) ; pro-data: 3b >= 54w / 4b >= 50w Bio Terran scales to 8 Barracks
+                                 8]
+                                [(and (>= r-bases 3) (>= workers 48)) 7]  ; pro-data: 3b >= 48 SCVs Bio Terran scales to 7 Barracks
+                                [(and (>= r-bases 3) (>= workers 42)) 6]  ; pro-data: 3b >= 42 SCVs Bio Terran scales to 6 Barracks
+                                [else (max (- total-backbone-floor other-combat-facs)
+                                           3
+                                           (+ 1 (* 2 (sub1 r-bases))))]))] ; pro-data: 3 on 2b, 6..8 on 3b, 8..9 on 4b, 9..10 on 5b
                       [amort (if (or maxout-prim-amort-zero? terran-rax-stop-adding?)
                                  0
                                  (inexact->exact
@@ -3488,7 +3722,8 @@
                (min cap-mf raw-mf))
              0))
        (define prim-backbone-floor
-         (max maxout-prim-accel-floor
+         (max macro-prim-sink-target
+              maxout-prim-accel-floor
               (cond
                 [protoss-midgame-gw-foundation?
                  (max 6 prim-backbone-floor0)] ; pro-data: enforce >= 6 Gateways production foundation before 2nd tech branch
@@ -3615,6 +3850,7 @@
            ;; Mech/Air or Air/Robo tech transition (unless gas-starved or >= 1100M overflow)!
            (define allow-prim-float-redirect?
              (cond
+               [(> macro-prim-sink-target 0) #t]
                [terran-mech-air-heavy?
                 (and (not enemy-cap-air-dominant-inf?)
                      (or surge-bank-flush?
@@ -3695,15 +3931,23 @@
                                    (max 0.01 g-single)))))
                  999)) ; physics: mineral-dominant Barracks/Gateways/Hellion-Fac are unconstrained by Vespene
            (define raw-n (min mineral-flow-cap vespene-flow-cap))
+           (define terran-pre6m-fac-hold?
+             (and (eq? race 'Terran)
+                  (< sec 362.0) ; pro-data: < 6:02 (362s) fills 3-Rax + 1-Fac + 1-Starport production before extra facilities
+                  (< ally-sup 28.0) ; pro-data: < 28.0 combat supply prioritizes standing army before 4th+ Rax / 2nd Factory
+                  (< avail-m 500.0) ; physics: >= 500M surplus mineral float still scales facilities
+                  (not enemy-air-combat-or-tech-inf?)))
            (define f-max
              (cond
                [(eq? f 'barracks)
                 (cond
                   [terran-rax-stop-adding? have-tot] ; physics: >= 3 idle Rax slots or supply >= 188 never adds Barracks
+                  [terran-pre6m-fac-hold? 3] ; pro-data: hold at 3 Barracks before 6:00 while < 28 combat supply & < 500M
                   [enemy-cap-air-dominant-inf?
                    (max 3 (min (if (> terran-burst-rax-floor 0) terran-burst-rax-floor 5)
                                (max terran-burst-rax-floor (add1 prim-backbone-floor))))] ; pro-data: keep Barracks <= 5 normally, <= 8 on >= 2000M bank
                   [(and terran-mech-air-heavy?
+                        (<= macro-prim-sink-target 0)
                         (not terran-non-pure-mech?)
                         (or terran-cap-air-active? (< rax-share 0.25))
                         (not surge-bank-flush?)
@@ -3713,24 +3957,27 @@
                    (if maxout-prim-have10?
                        have-tot
                        (min terran-rax-income-cap
-                            (max terran-rax-3-5-unblock-floor
+                            (max macro-prim-sink-target
+                                 terran-rax-3-5-unblock-floor
                                  terran-burst-rax-floor
                                  (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs))))])]
                [(eq? f 'gateway)
                 (if maxout-prim-have10?
                     have-tot
                     (min INFRA-PRIM-PROD-BW-CAP
-                         (if (and protoss-tech-heavy? (< avail-m 1100.0) (not surge-bank-flush?))
-                             (if (>= r-bases 3)
-                                 (max (* 3 r-bases) (+ prim-backbone-floor 2)) ; pro-data: >= 3-base Protoss scales Gateways to 3 * r_bases (8..10+ WarpGates)
-                                 (max 6 (+ prim-backbone-floor 2))) ; pro-data: bounded 2-base Warp-Gate count when Air/Robo heavy
-                             (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs))))]
+                         (max macro-prim-sink-target
+                              (if (and protoss-tech-heavy? (< avail-m 1100.0) (not surge-bank-flush?))
+                                  (if (>= r-bases 3)
+                                      (max (* 3 r-bases) (+ prim-backbone-floor 2)) ; pro-data: >= 3-base Protoss scales Gateways to 3 * r_bases (8..10+ WarpGates)
+                                      (max 6 (+ prim-backbone-floor 2))) ; pro-data: bounded 2-base Warp-Gate count when Air/Robo heavy
+                                  (+ (max pro-prim-cap (* 4 r-bases)) bank-amort-prim-facs)))))]
                [(and (eq? f 'starport) terran-mass-cap-air-war?)
                 (min 6 (+ r-bases 2))] ; pro-data: up to 5-6 Starports vs mass capital-air fleet (>= 4 capital ships / >= 60% cap-air)
                [(and (eq? f 'starport) (or terran-heavy-air-war? (> terran-cap-air-sp-target 2)))
                 (max 3 terran-burst-sp-floor)] ; pro-data: cap Terran Starports at 3 during heavy air war (or burst cap >= 2000M)
                [(eq? f 'starport)
                 (max 2 terran-burst-sp-floor)] ; pro-data: cap Terran Starports at 2 normally, lifted smoothly under >= 2000M bank burst
+               [(and (eq? f 'factory) terran-pre6m-fac-hold? (< comp-f-share 0.55)) 1] ; pro-data: hold at 1 Factory before 6:00 outside pure Mech
                [(and (eq? f 'factory) (or terran-mech-air-heavy? (> terran-heavy-gnd-fac-target 0) (> terran-cap-air-fac-target 0) (>= comp-f-share 0.30)))
                 (let ([raw-fm (min 4 (add1 r-bases))]) ; pro-data: up to 3..4 Factories for Thor/Tank production
                   (if terran-bio-tank-fac-cap (min terran-bio-tank-fac-cap raw-fm) raw-fm))]
@@ -3866,7 +4113,7 @@
            (define max-pend
              (cond
                [surge-bank-flush? (max 3 (min 5 (add1 (quotient bank-amort-prim-facs 2))))] ; physics: bank-scaled concurrent builds
-               [(and (memq f '(barracks gateway)) (< have-tot f-min) (>= avail-m (if (>= r-bases 3) 750.0 1200.0))) 3] ; physics: >= 750M (3b+) / 1200M (2b) bank recovers starved Rax/Gate backbone 3-wide
+               [(and (memq f '(barracks gateway)) (< have-tot f-min) (>= avail-m (if (>= r-bases 3) 450.0 1200.0))) 3] ; physics: >= 450M (3b+) / 1200M (2b) bank recovers starved Rax/Gate backbone 3-wide
                [(and (memq f '(barracks gateway)) (>= r-bases 3) (< have-tot n-star) (>= avail-m 900.0)) 3] ; physics: >= 900M float on 3b+ drains 3-wide into Rax/Gateways even post-9:30
                [(and maxout-accel-active? (memq f '(barracks gateway))) (max 2 (min 3 maxout-accel-steps))] ; physics: 6:00..9:30 >450M builds 2..3 concurrent Rax/Gates
                [(>= avail-m INFRA-BANK-FLUSH-PIVOT-MIN) INFRA-MAX-PENDING-PER-FAMILY]
@@ -3911,10 +4158,10 @@
                (and (memq f '(barracks gateway))
                     (< have-tot f-min)
                     (not (and (eq? f 'gateway)
-                              (>= have-tot 6) ; pro-data: >= 6 Gateways preserves 275M Robo liquidity when Robo slot sits open
+                              (>= have-tot 6) ; pro-data: >= 6 Gateways preserves 275M Immortal liquidity when open Robo already has >= 100G
                               (> (ledger-open-slot-count ledger 'robotics-facility) 0)
                               (>= (resource-ledger-avail-gas ledger) 100)
-                              (< (resource-ledger-avail-min ledger) 600))))) ; physics: >= 600M bank scales Gateways 7..12 alongside open Robo
+                              (< (resource-ledger-avail-min ledger) 425))))) ; sc2-constant: 150M Gateway + 275M Immortal (lowered from 600M)
              (define open-sg-cap-hm
                (if (and (eq? f 'gateway)
                         (= gw-proxy-disc 0)
@@ -3955,31 +4202,123 @@
                         (< have-tot protoss-cap-sg-target)
                         (or (= pend 0)
                             (and (>= avail-m 300.0) (>= avail-g 300.0)))))) ; physics: >= 300M/300G funds concurrent Stargate #2-#3 vs BC/capital air
-             (when (or (and gas-liquidity-ok? min-liquidity-ok?)
-                       want-cap-sp2-early?)
-               (define-values (fac-stall-fr fac-escrow-cooldown?)
-                 (if (eq? f 'factory)
-                     (track-terran-fac-stall!
-                      (or owm bo-front (and (hash? (macro-step-input-anchors-xy input))
-                                            (macro-step-input-anchors-xy input)))
-                      have-tot frame)
-                     (values 0 #f)))
-               (define fac-spillover-xy
-                 (and (eq? f 'factory)
-                      (or (and (>= r-bases 3) (>= have-tot 2)) ; physics: spill Factory #3+ out of crowded Main onto Natural/3rd
-                          (>= fac-stall-fr INFRA-FAC-SPILLOVER-STALL-FR))
-                      (resolve-terran-factory-spillover-xy input fp have-tot fac-stall-fr)))
-               (define tier
-                 (if (or want-cap-sp2-early?
-                         (and (> gw-proxy-disc 0) (< have-tot 2))
-                         (and (eq? f 'gateway) protoss-midgame-gw-foundation? (not pure-skytoss-maxout-inf?) (< have-tot 6)) ; pro-data: >=6 Gateways foundation on 3b+/34+w ground-macro commits ahead of T2-macro bloat
-                         (and starved-prim-backbone? (>= avail-m 1200.0))) ; physics: >= 1200M bank with starved Rax/Gate backbone promotes to T1-core
-                     'T1-core
-                     'T2-macro))
-               (define freq
+             (define unbreached-3b-defend-backbone-ok?
+               (and (eq? posture 'defend-rush)
+                    (>= r-bases 3) ; pro-data: >= 3 ready bases sustains 150M backbone facility escrow
+                    (>= workers 50) ; pro-data: >= 50 workers 3-base economy sustains 7..8 Rax / 8..10 Gates
+                    (not (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))))
+             (define want-backbone-res?
+               (and allow-backbone-reserve?
+                    (memq f '(barracks gateway))
+                    (= pend 0)
+                    (<= (length (resource-ledger-reservations ledger)) 1)
+                    (or (not (memq posture '(defend-worker-rush defend-rush)))
+                        unbreached-3b-defend-backbone-ok?)
+                    (or (< have-tot f-min)
+                        (and (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G float with 0 open primary slots
+                             (= (ledger-open-slot-count ledger f) 0)))
+                    (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
+                                       (exact->inexact (resource-ledger-avail-min ledger))))
+                           (max 4.0 r-m))
+                        INFRA-BACKBONE-RESERVE-SEC)))
+             (cond
+               [(or (and gas-liquidity-ok? min-liquidity-ok?)
+                    want-cap-sp2-early?)
+                (define-values (fac-stall-fr fac-escrow-cooldown?)
+                  (if (eq? f 'factory)
+                      (track-terran-fac-stall!
+                       (or owm bo-front (and (hash? (macro-step-input-anchors-xy input))
+                                             (macro-step-input-anchors-xy input)))
+                       have-tot frame)
+                      (values 0 #f)))
+                (define fac-spillover-xy
+                  (and (eq? f 'factory)
+                       (or (and (>= r-bases 3) (>= have-tot 2)) ; physics: spill Factory #3+ out of crowded Main onto Natural/3rd
+                           (>= fac-stall-fr INFRA-FAC-SPILLOVER-STALL-FR))
+                       (resolve-terran-factory-spillover-xy input fp have-tot fac-stall-fr)))
+                (define tier
+                  (if (or want-cap-sp2-early?
+                          (and (> gw-proxy-disc 0) (< have-tot 2))
+                          (and (eq? f 'gateway) protoss-midgame-gw-foundation? (not pure-skytoss-maxout-inf?) (< have-tot 6)) ; pro-data: >=6 Gateways foundation on 3b+/34+w ground-macro commits ahead of T2-macro bloat
+                          (and starved-prim-backbone? (>= avail-m 1200.0))) ; physics: >= 1200M bank with starved Rax/Gate backbone promotes to T1-core
+                      'T1-core
+                      'T2-macro))
+                (define freq
+                  (ledger-request f
+                                  'infra
+                                  tier
+                                  'build
+                                  (sc2-tech-node-min-cost fnode)
+                                  gas-cost
+                                  0
+                                  'worker
+                                  0.0
+                                  1
+                                  (or (and (> gw-proxy-disc 0) home-gw-hint-xy)
+                                      fac-spillover-xy)
+                                  'facility-throughput-scale))
+                (define committed-fac1 (ledger-try-commit! ledger freq))
+                (cond
+                  [committed-fac1
+                   ;; W69-P0-2: Active bank-drain concurrency for primary Gateways/Barracks so
+                   ;; >= 700M..1,000M+ mineral floats commit 2..3 concurrent facilities immediately!
+                   (when (and (memq f '(barracks gateway))
+                              (>= r-bases 3)
+                              (>= avail-m (if starved-prim-backbone? 450.0 550.0))) ; physics: >= 450M starved backbone / >= 550M float funds 2 concurrent 150M Gateways/Barracks
+                     (define extra-allowed
+                       (min (max 0 (- n-star (add1 have-tot)))
+                            (max 0 (- max-pend (add1 pend)))
+                            (if (>= avail-m 1000.0) 2 1))) ; physics: up to 3 total @ >= 1000M, 2 total @ >= 450..550M
+                     (let loop-extra ([rem extra-allowed])
+                       (when (and (> rem 0)
+                                  (>= (resource-ledger-avail-min ledger)
+                                      (+ (sc2-tech-node-min-cost fnode)
+                                         (if starved-prim-backbone? 150 250)))) ; physics: keep >= 150M liquidity on starved Rax/Gate backbone, >= 250M otherwise
+                         (when (ledger-try-commit! ledger freq)
+                           (loop-extra (sub1 rem))))))]
+                  [else
+                   (define fac-escrow-ok?
+                     (and (not fac-escrow-cooldown?)
+                          (not (refusal-active? (resource-ledger-physical-refusals ledger) 'factory frame))
+                          (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
+                                             (exact->inexact (resource-ledger-avail-min ledger))))
+                                 (max 4.0 r-m))
+                              INFRA-FAC-ESCROW-MAX-ETA-SEC)
+                          (or (= gas-cost 0)
+                              (>= (resource-ledger-avail-gas ledger) gas-cost)
+                              (and (> (resource-ledger-g-rate-sec ledger) 0.5) ; physics: > 0.5 G/s confirms active gas mining
+                                   (<= (/ (max 0.0 (- (exact->inexact gas-cost)
+                                                      (exact->inexact (resource-ledger-avail-gas ledger))))
+                                          (resource-ledger-g-rate-sec ledger))
+                                       INFRA-FAC-ESCROW-MAX-ETA-SEC)))))
+                   (define want-cap-sp2-res?
+                     (and (= pend 0)
+                          (or (and (eq? f 'starport)
+                                   (<= (length (resource-ledger-reservations ledger)) 2)
+                                   (or (and terran-cap-air-active?
+                                            (< have-tot 2)
+                                            (>= rdy-refineries 2)) ; physics: >= 2 Refineries sustains 2nd Starport escrow vs capital air
+                                       (and (> tvt-air-sp-target 0)
+                                            (< have-tot tvt-air-sp-target))))
+                              (and (eq? f 'factory)
+                                   fac-escrow-ok?
+                                   (<= (length (resource-ledger-reservations ledger)) 2)
+                                   (> terran-heavy-gnd-fac-target 0)
+                                   (< have-tot terran-heavy-gnd-fac-target))
+                              (and (eq? f 'stargate)
+                                   (<= (length (resource-ledger-reservations ledger)) 4) ; governor-param: <= 4 escrows keeps 2nd/3rd Stargate active alongside Forge/upgs
+                                   (> protoss-cap-sg-target 0)
+                                   (< have-tot protoss-cap-sg-target)))))
+                   (when (or want-backbone-res? want-cap-sp2-res?)
+                     (ledger-reserve! ledger (struct-copy ledger-request freq [tier 'T1-core])))])]
+               ;; Even when `min-liquidity-ok?` defers immediate commit behind an open Robo/Factory slot,
+               ;; still allow `want-backbone-res?` to place a 150M backbone reservation when `< f-min`!
+               [want-backbone-res?
+                (ledger-reserve!
+                 ledger
                  (ledger-request f
                                  'infra
-                                 tier
+                                 'T1-core
                                  'build
                                  (sc2-tech-node-min-cost fnode)
                                  gas-cost
@@ -3987,78 +4326,8 @@
                                  'worker
                                  0.0
                                  1
-                                 (or (and (> gw-proxy-disc 0) home-gw-hint-xy)
-                                     fac-spillover-xy)
-                                 'facility-throughput-scale))
-               (define committed-fac1 (ledger-try-commit! ledger freq))
-               (cond
-                 [committed-fac1
-                  ;; W69-P0-2: Active bank-drain concurrency for primary Gateways/Barracks so
-                  ;; >= 700M..1,000M+ mineral floats commit 2..3 concurrent facilities immediately!
-                  (when (and (memq f '(barracks gateway))
-                             (>= r-bases 3)
-                             (>= avail-m 700.0)) ; physics: >= 700M float on 3b+ funds 2..3 concurrent 150M Gateways/Barracks while keeping >= 400M army liquidity
-                    (define extra-allowed
-                      (min (max 0 (- n-star (add1 have-tot)))
-                           (max 0 (- max-pend (add1 pend)))
-                           (if (>= avail-m 1000.0) 2 1))) ; physics: up to 3 total @ >= 1000M, 2 total @ >= 700M
-                    (let loop-extra ([rem extra-allowed])
-                      (when (and (> rem 0)
-                                 (>= (resource-ledger-avail-min ledger)
-                                     (+ (sc2-tech-node-min-cost fnode) 250))) ; physics: keep >= 250M liquidity after concurrent extra Gate/Rax
-                        (when (ledger-try-commit! ledger freq)
-                          (loop-extra (sub1 rem))))))]
-                 [else
-                  ;; Law D: Reserve missing backbone `gateway`/`barracks` at `'T1-core` (`<= 15s`)
-                  ;; when `have_tot < f_min` or `(avail_gas >= 400 & open_slots == 0)`
-                  ;; so mineral filler never starves 150M Gateways/Barracks while gas floats!
-                  (define want-backbone-res?
-                    (and allow-backbone-reserve?
-                         (memq f '(barracks gateway))
-                         (= pend 0)
-                         (<= (length (resource-ledger-reservations ledger)) 1)
-                         (not (memq posture '(defend-worker-rush defend-rush)))
-                         (or (< have-tot f-min)
-                             (and (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G float with 0 open primary slots
-                                  (= (ledger-open-slot-count ledger f) 0)))
-                         (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
-                                            (exact->inexact (resource-ledger-avail-min ledger))))
-                                (max 4.0 r-m))
-                             INFRA-BACKBONE-RESERVE-SEC)))
-                  (define fac-escrow-ok?
-                    (and (not fac-escrow-cooldown?)
-                         (not (refusal-active? (resource-ledger-physical-refusals ledger) 'factory frame))
-                         (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
-                                            (exact->inexact (resource-ledger-avail-min ledger))))
-                                (max 4.0 r-m))
-                             INFRA-FAC-ESCROW-MAX-ETA-SEC)
-                         (or (= gas-cost 0)
-                             (>= (resource-ledger-avail-gas ledger) gas-cost)
-                             (and (> (resource-ledger-g-rate-sec ledger) 0.5) ; physics: > 0.5 G/s confirms active gas mining
-                                  (<= (/ (max 0.0 (- (exact->inexact gas-cost)
-                                                     (exact->inexact (resource-ledger-avail-gas ledger))))
-                                         (resource-ledger-g-rate-sec ledger))
-                                      INFRA-FAC-ESCROW-MAX-ETA-SEC)))))
-                  (define want-cap-sp2-res?
-                    (and (= pend 0)
-                         (or (and (eq? f 'starport)
-                                  (<= (length (resource-ledger-reservations ledger)) 2)
-                                  (or (and terran-cap-air-active?
-                                           (< have-tot 2)
-                                           (>= rdy-refineries 2)) ; physics: >= 2 Refineries sustains 2nd Starport escrow vs capital air
-                                      (and (> tvt-air-sp-target 0)
-                                           (< have-tot tvt-air-sp-target))))
-                             (and (eq? f 'factory)
-                                  fac-escrow-ok?
-                                  (<= (length (resource-ledger-reservations ledger)) 2)
-                                  (> terran-heavy-gnd-fac-target 0)
-                                  (< have-tot terran-heavy-gnd-fac-target))
-                             (and (eq? f 'stargate)
-                                  (<= (length (resource-ledger-reservations ledger)) 4) ; governor-param: <= 4 escrows keeps 2nd/3rd Stargate active alongside Forge/upgs
-                                  (> protoss-cap-sg-target 0)
-                                  (< have-tot protoss-cap-sg-target)))))
-                  (when (or want-backbone-res? want-cap-sp2-res?)
-                    (ledger-reserve! ledger (struct-copy ledger-request freq [tier 'T1-core])))]))))
+                                 (and (> gw-proxy-disc 0) home-gw-hint-xy)
+                                 'facility-throughput-scale))])))
 
          ;; Protoss Fleet Beacon unlock on >= 2 Battlecruisers, >= 12 capital-air supply (`#5186054`),
          ;; or W63-P0-2 early PvT heavy Siege Tank Tempest pivot (`#5187702`)
@@ -4176,21 +4445,37 @@
              (>= (resource-ledger-avail-min ledger) 650))) ; physics: >= 650M bank overrides droning hold
        (define open-lv-now (ledger-open-slot-count ledger 'larva))
        (define standing-larva-mineral-demand (* 75 open-lv-now)) ; physics: ~75M per standing Larva morph budget
+       (define zerg-high-min-sink-target
+         (min 10 (inexact->exact (ceiling (* 2.25 (exact->inexact (max 2 r-bases))))))) ; pro-data: ~2.25 Hatcheries/base macro sink cap (5@2b, 7@3b, 9@4b, 10@5b)
+       (define zerg-high-min-sink-due?
+         (and (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M unspent mineral float triggers Zerg Macro Hatchery sink
+              (< (macro-step-input-supply-used input) 184) ; physics: < 184/200 open supply headroom
+              (>= workers 38) ; pro-data: >= 38 Drones 2+-base economy
+              (< n-h zerg-high-min-sink-target)
+              (<= open-lv-now 8))) ; physics: <= 8 standing Larvae confirms Larva production sink needed for >= 900M bank
        (define larva-truly-bottlenecked?
-         (or (<= open-lv-now 4) ; physics: <= 4 standing Larvae across all Hatcheries
+         (or zerg-high-min-sink-due?
+             (<= open-lv-now 4) ; physics: <= 4 standing Larvae across all Hatcheries
              (and zerg-maxout-accel? (<= open-lv-now 6)) ; physics: <= 6 standing Larvae during 6:00..9:30 >450M max-out ramp
              (>= (resource-ledger-avail-min ledger)
                  (+ INFRA-ZERG-MACRO-HATCH-MIN standing-larva-mineral-demand)))) ; physics: surplus minerals beyond standing Larvae + 300M Hatch
        (define hnode (lookup-sc2-tech-node 'hatchery))
        (define h-min-cost (sc2-tech-node-min-cost hnode))
-       (when (and (or (>= (resource-ledger-avail-min ledger) INFRA-ZERG-MACRO-HATCH-MIN)
+       (define zerg-hold-macro-hatch-for-thin-army?
+         (and (>= n-h 3) ; pro-data: >= 3 Hatcheries already online
+              (not zerg-high-min-sink-due?)
+              (< zerg-live-mobile-sup 34.0) ; pro-data: < 34.0 live mobile combat supply prioritizes army morphs over 4th Macro Hatch
+              (< zerg-live-mobile-sup (* 0.85 (worker-expand-plan-army-safety-floor we-plan))))) ; governor-param: < 0.85x army safety floor
+       (when (and (not zerg-hold-macro-hatch-for-thin-army?)
+                  (or (>= (resource-ledger-avail-min ledger) INFRA-ZERG-MACRO-HATCH-MIN)
                       (and zerg-maxout-accel?
                            (< n-h 4) ; pro-data: < 4 Hatcheries during 6:00..9:30 >450M entry bank commits Macro Hatch after Queen
                            (>= (resource-ledger-avail-min ledger) h-min-cost))) ; physics: >= 275M exact Hatchery cost on ledger
                   droning-saturated?
                   larva-truly-bottlenecked?
                   (< pend-h max-pend-h)
-                  (or (and (>= g-infra INFRA-GOAL-SCALE-FLOOR)
+                  (or zerg-high-min-sink-due?
+                      (and (>= g-infra INFRA-GOAL-SCALE-FLOOR)
                            (> (+ r-m bank-flush-sec) (* 1.08 larva-min-cap-sec))) ; governor-param: 1.08x overflow under neural infra signal
                       (> (+ r-m bank-flush-sec) (* INFRA-ZERG-LARVA-OVERFLOW larva-min-cap-sec))
                       (and zerg-maxout-accel?
@@ -4214,7 +4499,12 @@
                            1
                            #f
                            'zerg-macro-hatchery))
-         (ledger-try-commit! ledger hreq))]))
+         (when (and (ledger-try-commit! ledger hreq)
+                    zerg-high-min-sink-due?
+                    (>= (resource-ledger-avail-min ledger) (+ h-min-cost 350)) ; physics: >= 625..650M remaining after 1st Macro Hatch commits 2nd concurrent sink
+                    (< (add1 pend-h) max-pend-h)
+                    (< (add1 n-h) zerg-high-min-sink-target))
+           (ledger-try-commit! ledger hreq)))]))
 
   ;; 4. Independent Per-Track Upgrade Bay Scaling (`<= 2` weapon+armor parallel bays;
   ;;    `CyberneticsCore` stays a `<= 1` singleton tech unlock; `EngineeringBay #2`,
@@ -4331,20 +4621,33 @@
                           1]
                          [else 0])))]
         [else
+         (define terran-pre6m-army-hold-s4?
+           (and (< sec 362.0) ; pro-data: < 6:02 (362s) preserves 6:00 3-base standing army benchmark before 2nd EBay / Armory
+                (< ally-sup 28.0) ; pro-data: < 28.0 combat supply trains army before 275M/100G extra upgrade bays
+                (not (enemy-strong-capital-air-signal? input))))
          (define mech-air-combat-w
            (max 0.0 (- mech-air-w (ht-fl comp-mix 'medivac 0.0))))
          (define mech-air-armory-due?
-           (or (>= mech-air-combat-w 0.32) ; pro-data: >= 0.32 Factory+Starport combat weight unlocks T1-core Armory #1/#2
-               (enemy-capital-or-heavy-air-input? input)))
+           (and (not terran-pre6m-army-hold-s4?)
+                (or (>= mech-air-combat-w 0.32) ; pro-data: >= 0.32 Factory+Starport combat weight unlocks T1-core Armory #1/#2
+                    (enemy-capital-or-heavy-air-input? input))))
          (define bio-dual-ebay-due-s4?
-           (terran-dual-ebay-bio-due? race bio-w r-bases t-bases workers terran-inf-1-active-or-done? g-upg-bay))
+           (and (not terran-pre6m-army-hold-s4?)
+                (terran-dual-ebay-bio-due? race bio-w r-bases t-bases workers terran-inf-1-active-or-done? g-upg-bay)))
          (define bio-armory-due-s4?
-           (terran-bio-armory-due? race bio-w rdy r-bases t-bases workers sec terran-inf-1-prog40? terran-inf-1-active-or-done?))
+           (and (not terran-pre6m-army-hold-s4?)
+                (terran-bio-armory-due? race bio-w rdy r-bases t-bases workers sec terran-inf-1-prog40? terran-inf-1-active-or-done?)))
+         (define early-first-ebay-hold?
+           (and (= (count-equivalent-structures tot 'engineering-bay) 0)
+                (< frame INFRA-FIRST-BAY-CADENCE-FRAME)
+                (not two-base-bay-rebuild-ok?)
+                (< ally-sup 14.0))) ; pro-data: < 14.0 standing army supply before 4:15 trains Marines before 125M EBay #1
          (define want-ebay
            (cond
-             [early-tvp-3gate-chargelot-rush? 0] ; physics: W62-P0-2D suppress EngineeringBay during < 5:00 3-Gate Chargelot rush (#5189896)
-             [(or bio-dual-ebay-due-s4?
-                  (and (>= bio-w TERRAN-DUAL-EBAY-MIN-BIO-SHARE) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?))
+             [(or early-tvp-3gate-chargelot-rush? early-first-ebay-hold?) 0] ; physics: W62-P0-2D & pre-4:15 <14-sup hold
+             [(and (not terran-pre6m-army-hold-s4?)
+                   (or bio-dual-ebay-due-s4?
+                       (and (>= bio-w TERRAN-DUAL-EBAY-MIN-BIO-SHARE) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?)))
               (max 2 pro-bays)] ; pro-data: >= 25% Bio share on >= 3 bases / >= 46 SCVs unlocks EngineeringBay #2 for parallel +2/+2
              [(or (>= bio-w 0.18) (< mech-air-w 0.70) two-base-bay-rebuild-ok?) 1]
              [else 0]))
@@ -4352,10 +4655,11 @@
            (cond
              [(and mech-air-armory-due? (>= r-bases 3) (>= workers 44)) ; pro-data: >= 32% Mech/Air or capital-air on 3b unlocks Armory #2
               2]
-             [(or (and mech-air-armory-due? (>= r-bases 2) (>= workers 36)) ; pro-data: >= 2b & >= 36w Mech/Air unlocks Armory #1
-                  bio-armory-due-s4?
-                  (and (>= r-bases 2) (>= workers INFRA-UPG2-PREREQ-MIN-WORKERS) terran-inf-1-prog40?) ; physics: > 40% +1 Infantry unlocks Armory #1 for +2/+2
-                  (and (>= r-bases 3) (>= workers 44) (>= mech-air-w 0.22))) ; pro-data: >= 3b Mech/Air support unlocks Armory #1
+             [(and (not terran-pre6m-army-hold-s4?)
+                   (or (and mech-air-armory-due? (>= r-bases 2) (>= workers 36)) ; pro-data: >= 2b & >= 36w Mech/Air unlocks Armory #1
+                       bio-armory-due-s4?
+                       (and (>= r-bases 2) (>= workers INFRA-UPG2-PREREQ-MIN-WORKERS) terran-inf-1-prog40?) ; physics: > 40% +1 Infantry unlocks Armory #1 for +2/+2
+                       (and (>= r-bases 3) (>= workers 44) (>= mech-air-w 0.22)))) ; pro-data: >= 3b Mech/Air support unlocks Armory #1
               1]
              [else 0]))
          (list (vector 'engineering-bay want-ebay)
@@ -4435,6 +4739,7 @@
                           (>= r-bases 2) ; pro-data: >= 2 ready bases sustains early neural upgrade-bay drive
                           (>= workers INFRA-SINGLE-BAY-MIN-WORKERS)
                           (>= frame 4480) ; pro-data: >= 3:20 (4480f) earliest 2-base neural upgrade-bay window ahead of 4:15 static cadence
+                          (>= ally-sup 14.0) ; pro-data: >= 14.0 standing army supply before jumping ahead of 4:15 static bay cadence
                           (>= g-upg-bay 0.55)) ; governor-param: >= 0.55 strong neural upgrade head promotes 1st bay ahead of 4:15 static timer
                      (and unbreached-upgrade-cadence-ok?
                           (memq bay-sym '(forge evolution-chamber engineering-bay))
@@ -4505,10 +4810,51 @@
                                  [else 0]))) ; governor-param: 0 active reservations in peaceful macro prevents >45s escrow starvation
               (ledger-reserve! ledger (struct-copy ledger-request breq [tier 'T1-core]))))))))
 
+  ;; 4b. Singleton Cybernetics Core Deduplication (#5190963 7-CyberCore opening fix):
+  ;;     Ensure Protoss never commits or reserves a duplicate `cybernetics-core` when >= 1
+  ;;     is already completed, under construction, or carried by an in-flight builder Probe.
+  (when (eq? race 'Protoss)
+    (define existing-cybers (count-equivalent-structures tot 'cybernetics-core))
+    (define kept-cyber-seen? (> existing-cybers 0))
+    (define rev-ords-c (reverse (resource-ledger-committed-orders ledger)))
+    (define dedup-ords-c
+      (for/fold ([acc '()]) ([rq (in-list rev-ords-c)])
+        (cond
+          [(eq? (ledger-request-id rq) 'cybernetics-core)
+           (cond
+             [kept-cyber-seen?
+              (refund-ledger-pruned-build! ledger rq)
+              acc]
+             [else
+              (set! kept-cyber-seen? #t)
+              (if (> (ledger-request-count rq) 1)
+                  (let ([extra (sub1 (ledger-request-count rq))])
+                    (refund-ledger-pruned-build!
+                     ledger
+                     (struct-copy ledger-request rq
+                                  [min-cost (* extra 150)] ; sc2-constant: 150M per extra Cybernetics Core
+                                  [count extra]))
+                    (cons (struct-copy ledger-request rq [min-cost 150] [count 1]) acc))
+                  (cons rq acc))])]
+          [else (cons rq acc)])))
+    (set-resource-ledger-committed-orders! ledger dedup-ords-c)
+    (define dedup-rs-c
+      (for/fold ([acc '()]) ([rv (in-list (resource-ledger-reservations ledger))])
+        (define rq (ledger-reservation-req rv))
+        (cond
+          [(eq? (ledger-request-id rq) 'cybernetics-core)
+           (if kept-cyber-seen?
+               acc
+               (begin
+                 (set! kept-cyber-seen? #t)
+                 (cons rv acc)))]
+          [else (cons rv acc)])))
+    (when (< (length dedup-rs-c) (length (resource-ledger-reservations ledger)))
+      (rebuild-ledger-reservations! ledger (reverse dedup-rs-c))))
+
   ;; 5. W65-P0-2 Midgame Per-Base Anti-Drop & Anti-Banshee Mineral-Line Static Defense
-  ;;    Runs AFTER Stage 3 production facilities & Stage 4 upgrade bays so core Starport/Stargate/
-  ;;    FleetBeacon/Barracks/Gateway scaling is never starved, while guaranteeing 1 Turret/Spore/Cannon+Battery
-  ;;    per active mining base (3rd/4th+ included) whenever opponent exhibits drop/air-harass/cloak capability!
+  ;;    Runs AFTER Stage 3 production facilities & Stage 4 upgrade bays (and BEFORE non-urgent redundant
+  ;;    cluster Pylons) so outer-base Cannons/Batteries/Turrets/Spores are never starved by extra Pylons!
   (schedule-per-base-anti-harass-static-def!
    ledger input fp owm sum rdy tot units r-upgs race r-bases t-bases workers posture frame
    #:urgent-only? #f
@@ -4516,5 +4862,174 @@
    #:home-drop-pressure? (or (eq? posture 'defend-rush)
                              (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))
    #:controller 'infra)
+
+  ;; 5b. Protoss Production-Cluster Redundant Power Pylon Coverage (#5191537, #5191547, #5191548):
+  ;;     When >= 4 Gateways/tech facilities exist and economy is >= 38 Probes with healthy minerals,
+  ;;     ensure >= 3-facility (or >= 2-facility core Robo/Stargate/Tech) 9.0t clusters maintain
+  ;;     >= 2 powering Pylons within 6.45t (even at 200 max supply where supply-governor pauses).
+  (when (and (eq? race 'Protoss)
+             (frame-perception? fp)
+             (>= workers 38) ; pro-data: >= 38 Probes 2-base saturated economy funds redundant cluster power Pylon
+             (not (memq posture '(defend-worker-rush cheese-commit))))
+    (define cluster-power-syms
+      '(gateway warp-gate robotics-facility stargate cybernetics-core
+        twilight-council robotics-bay templar-archive fleet-beacon dark-shrine forge))
+    (define prod-tech-tot
+      (for/sum ([cs (in-list '(gateway robotics-facility stargate cybernetics-core
+                               twilight-council robotics-bay templar-archive fleet-beacon dark-shrine forge))])
+        (count-equivalent-structures tot cs)))
+    (define same-step-pylons
+      (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
+                   #:when (eq? (ledger-request-id r) 'pylon))
+           (ledger-request-count r))
+         (for/sum ([rv (in-list (resource-ledger-reservations ledger))]
+                   #:when (eq? (ledger-request-id (ledger-reservation-req rv)) 'pylon))
+           (ledger-request-count (ledger-reservation-req rv)))))
+    (when (and (>= prod-tech-tot 4) ; pro-data: >= 4 Gateways/tech facilities justifies redundant cluster Pylon matrix
+               (<= same-step-pylons 1) ; physics: allow 1 urgent repower Pylon even if Stage 5 queued an outer anti-harass Pylon
+               (>= (resource-ledger-avail-min ledger) 100)) ; sc2-constant: 100M Pylon mineral cost
+      (define pylon-cadence-key
+        (or owm bo-front (and (hash? (macro-step-input-anchors-xy input))
+                              (macro-step-input-anchors-xy input))))
+      (define any-wip-pylon?
+        (let ([in-etas (macro-step-input-in-progress-etas-sec input)])
+          (or (> (count-equivalent-structures tot 'pylon)
+                 (count-equivalent-structures rdy 'pylon))
+              (and (hash? in-etas) (hash-has-key? in-etas 'pylon))
+              (for/or ([pb (in-list (frame-perception-ally-in-prog-bldgs fp))])
+                (and (hash? pb)
+                     (eq? (or (hash-ref pb 'type #f) (hash-ref pb 'unit-type #f)) 'pylon))))))
+      (define urgent-walk-debounced?
+        (and pylon-cadence-key
+             (let ([last-f (hash-ref *redundant-pylon-cadence-table* pylon-cadence-key #f)])
+               (and last-f (>= frame last-f) (< (- frame last-f) 160))))) ; physics: 160f (~7.1s) Probe walk-to-place repower debounce
+      (define non-urgent-ok?
+        (and (= same-step-pylons 0)
+             (not any-wip-pylon?) ; physics: pace non-urgent redundant Pylons 1-at-a-time while 0 Pylons warp in
+             (not (redundant-pylon-cooldown-active? pylon-cadence-key frame))
+             (<= (count-equivalent-structures tot 'pylon)
+                 (min 18 (+ 4 (* 2 (max 1 r-bases)) (quotient prod-tech-tot 2)))) ; physics: <= 18 bounded redundant Pylon matrix cap
+             (>= (resource-ledger-avail-min ledger) 250))) ; physics: >= 250M surplus after Stage 5 static defense funds redundant Pylon
+      (define agrid (frame-perception-ally-all-grid fp))
+      (define egrid (frame-perception-enemy-all-grid fp))
+      (define non-shooter-syms
+        '(observer observer-siege-mode overseer overseer-siege-mode
+          overlord overlord-transport warp-prism warp-prism-phasing medivac))
+      (define cluster-bldgs
+        (for*/list ([bl (in-list (list (frame-perception-ally-prod-bldgs fp)
+                                       (frame-perception-ally-tech-bldgs fp)))]
+                    [uh (in-list bl)]
+                    #:when (and (hash? uh)
+                                (let ([es (or (hash-ref uh 'type #f) (hash-ref uh 'unit-type #f))])
+                                  (and (symbol? es)
+                                       (memq es cluster-power-syms)
+                                       (real? (hash-ref uh 'x #f))
+                                       (real? (hash-ref uh 'y #f))))))
+          uh))
+      (define any-unpowered-cluster?
+        (for/or ([uh (in-list cluster-bldgs)])
+          (define bp-raw (hash-ref uh 'build-progress (hash-ref uh 'build_progress 1.0)))
+          (and (or (not (real? bp-raw)) (>= (exact->inexact bp-raw) SC2-BUILD-COMPLETE-PROGRESS))
+               (eq? (hash-ref uh 'powered? (hash-ref uh 'is-powered (hash-ref uh 'is_powered #t))) #f))))
+      (define pylon-entries
+        (if (or non-urgent-ok? any-unpowered-cluster?)
+            (let ([entries-vec (spatial-grid-entries agrid)]
+                  [n-ent (spatial-grid-count agrid)])
+              (for/fold ([acc '()]) ([i (in-range n-ent)])
+                (define pe (vector-ref entries-vec i))
+                (if (eq? (fp-entry-sym pe) 'pylon)
+                    (let* ([puh (fp-entry-unit pe)]
+                           [pbp (if (hash? puh)
+                                    (hash-ref puh 'build-progress (hash-ref puh 'build_progress 1.0))
+                                    1.0)]
+                           [wip? (and (real? pbp) (< (exact->inexact pbp) SC2-BUILD-COMPLETE-PROGRESS))])
+                      (cons (vector (fp-entry-x pe) (fp-entry-y pe) wip?) acc))
+                    acc)))
+            '()))
+      (define best-x #f)
+      (define best-y #f)
+      (define best-score -1)
+      (define best-urgent? #f)
+      (when (or non-urgent-ok? any-unpowered-cluster?)
+        (for ([uh (in-list cluster-bldgs)])
+          (define esym (or (hash-ref uh 'type #f) (hash-ref uh 'unit-type #f)))
+          (define bp-raw (hash-ref uh 'build-progress (hash-ref uh 'build_progress 1.0)))
+          (define completed?
+            (or (not (real? bp-raw)) (>= (exact->inexact bp-raw) SC2-BUILD-COMPLETE-PROGRESS)))
+          (define unpowered?
+            (and completed?
+                 (eq? (hash-ref uh 'powered?
+                                (hash-ref uh 'is-powered
+                                          (hash-ref uh 'is_powered #t)))
+                      #f)))
+          (when (or unpowered? non-urgent-ok?)
+            (define ux (exact->inexact (hash-ref uh 'x 0.0)))
+            (define uy (exact->inexact (hash-ref uh 'y 0.0)))
+            (define safe-zone?
+              (not (fp-grid-ormap-within
+                    egrid ux uy 11.0 ; physics: 0 enemy shooters within 11.0t prevents incomplete Pylon snipe loop
+                    (lambda (pe _d2)
+                      (define ps (fp-entry-sym pe))
+                      (or (and (fp-entry-combat? pe)
+                               (not (fp-entry-bldg? pe))
+                               (not (memq ps non-shooter-syms)))
+                          (memq ps '(photon-cannon bunker planetary-fortress spine-crawler auto-turret))))
+                    #:include-bldgs? #t)))
+            (when safe-zone?
+              (define cov-pylons 0)
+              (define wip-pylons-near 0)
+              (for ([pv (in-list pylon-entries)])
+                (define dx (- (vector-ref pv 0) ux))
+                (define dy (- (vector-ref pv 1) uy))
+                (define d2 (+ (* dx dx) (* dy dy)))
+                (when (<= d2 100.0) ; physics: 10.0t^2 WIP Pylon dedup radius
+                  (when (vector-ref pv 2)
+                    (set! wip-pylons-near (add1 wip-pylons-near)))
+                  (when (<= d2 (* 6.45 6.45)) ; physics: 6.45t SC2 Pylon power matrix radius
+                    (set! cov-pylons (add1 cov-pylons)))))
+              (define cluster-sz
+                (for/sum ([oh (in-list cluster-bldgs)])
+                  (define dx (- (exact->inexact (hash-ref oh 'x 0.0)) ux))
+                  (define dy (- (exact->inexact (hash-ref oh 'y 0.0)) uy))
+                  (if (<= (+ (* dx dx) (* dy dy)) 81.0) 1 0))) ; physics: 9.0t^2 production cluster radius
+              (define high-value-tech?
+                (memq esym '(robotics-facility stargate robotics-bay templar-archive fleet-beacon)))
+              (define urgent-here? (or unpowered? (= cov-pylons 0)))
+              (define cluster-qualifies?
+                (and (= wip-pylons-near 0)
+                     (or urgent-here?
+                         (and non-urgent-ok?
+                              (< cov-pylons 2)
+                              (or (>= cluster-sz 3)
+                                  (and (>= cluster-sz 2) high-value-tech?))))))
+              (when cluster-qualifies?
+                (define sc (+ (* (if urgent-here? 100 0) 1)
+                              (* 10 cluster-sz)
+                              (if high-value-tech? 3 0)))
+                (when (> sc best-score)
+                  (set! best-score sc)
+                  (set! best-x ux)
+                  (set! best-y uy)
+                  (set! best-urgent? urgent-here?)))))))
+      (when (and best-x best-y
+                 (or (and best-urgent? (not urgent-walk-debounced?))
+                     non-urgent-ok?))
+        (define committed-red-pyl
+          (ledger-try-commit!
+           ledger
+           (ledger-request 'pylon
+                           'infra
+                           (if best-urgent? 'T1-core 'T2-macro)
+                           'build
+                           100 ; sc2-constant: 100M Pylon cost
+                           0
+                           0
+                           'worker
+                           0.0
+                           1
+                           (cons best-x best-y)
+                           'redundant-cluster-power-pylon)))
+        (when committed-red-pyl
+          (record-redundant-pylon-dispatch! pylon-cadence-key frame)))))
 
   terran-addons-out)

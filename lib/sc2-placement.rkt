@@ -7264,9 +7264,18 @@
                                         (eq? (reserved-aabb-kind ra) 'pylon)))
                    (cons (exact->inexact (reserved-aabb-cx ra))
                          (exact->inexact (reserved-aabb-cy ra))))))
+       (define (unpowered-bldg-prio b)
+         (case (sc2-canonical-structure-sym (unit-type-sym b))
+           [(stargate robotics-facility) 0] ; pro-data: repower Stargate/Robo capital production first
+           [(fleet-beacon robotics-bay templar-archive twilight-council dark-shrine cybernetics-core) 1] ; pro-data: tech prerequisites second
+           [(gateway warp-gate forge) 2]    ; pro-data: primary Gateways/Forges third
+           [else 3]))                       ; governor-param: defensive/other structures fourth
        (define unpowered-b
-         (findf (lambda (b) (= (pylon-count-at (hash-ref b 'x 0.0) (hash-ref b 'y 0.0)) 0)) ; physics: 0 power sources
-                pow-bldgs))
+         (for/fold ([best #f] [best-p 99] #:result best)
+                   ([b (in-list pow-bldgs)]
+                    #:when (= (pylon-count-at (hash-ref b 'x 0.0) (hash-ref b 'y 0.0)) 0)) ; physics: 0 power sources
+           (define p (unpowered-bldg-prio b))
+           (if (< p best-p) (values b p) (values best best-p))))
        (define non-ramp-pow-bldgs
          (filter (lambda (b)
                    (define bxp (exact->inexact (hash-ref b 'x -9999.0))) ; physics: off-map sentinel

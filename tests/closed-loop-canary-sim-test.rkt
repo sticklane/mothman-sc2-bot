@@ -257,8 +257,10 @@
   (check-equal? (length (canary-world-units w1)) (length (canary-world-units w2)))
   (check-equal? (length (canary-world-buildings w1)) (length (canary-world-buildings w2))))
 
-(test-case "all 64 canonical Canary-64 scenarios are registered and Wave 34..62 physics + telemetry pass"
-  (check-equal? (length CANONICAL-CANARY64-SCENARIOS) 64)
+(test-case "all 84 canonical Canary-84 scenarios are registered and Wave 34..72 physics + telemetry pass"
+  (check-equal? (length CANONICAL-CANARY84-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY82-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY64-SCENARIOS) 84)
   (check-equal? CANONICAL-CANARY62-SCENARIOS CANONICAL-CANARY64-SCENARIOS)
   (check-equal? CANONICAL-CANARY60-SCENARIOS CANONICAL-CANARY62-SCENARIOS)
   (check-equal? CANONICAL-CANARY58-SCENARIOS CANONICAL-CANARY60-SCENARIOS)
@@ -605,14 +607,21 @@
   (check-equal? (canary-bldg-rally-x h46) 50.0)
   (check-equal? (canary-bldg-rally-y h46) 36.0)
 
-  ;; Wave 62 Canary-64 physics check: CANONICAL-CANARY64-SCENARIOS = 64, Infestor Neural 249, & extra buffs
-  (check-equal? (length CANONICAL-CANARY64-SCENARIOS) 64)
-  (check-equal? (length CANONICAL-CANARY62-SCENARIOS) 64)
-  (check-equal? (length CANONICAL-CANARY60-SCENARIOS) 64)
-  (check-equal? (length CANONICAL-CANARY58-SCENARIOS) 64)
-  (check-equal? (length CANONICAL-CANARY56-SCENARIOS) 64)
-  (check-equal? (length CANONICAL-CANARY54-SCENARIOS) 64)
-  (check-equal? (length CANONICAL-CANARY52-SCENARIOS) 64)
+  ;; Wave 62..72 Canary-84 physics check: CANONICAL-CANARY84-SCENARIOS = 84, Infestor Neural 249, & extra buffs
+  (check-equal? (length CANONICAL-CANARY84-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY82-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY80-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY64-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY62-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY60-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY58-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY56-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY54-SCENARIOS) 84)
+  (check-equal? (length CANONICAL-CANARY52-SCENARIOS) 84)
+  (check-true (and (memq 'w72_continuous_no72_worker_curve_escrow_bypass_and_ravager_cap CANONICAL-CANARY84-SCENARIOS) #t))
+  (check-true (and (memq 'w72_strategic_recall_outer_base_retention_and_standoff_casters CANONICAL-CANARY84-SCENARIOS) #t))
+  (check-true (and (memq 'w71_vc_non_abort_and_8to10m_rax_gate_quartet CANONICAL-CANARY82-SCENARIOS) #t))
+  (check-true (and (memq 'w71_twin_iql_cvar_arbiter_and_tempest_tank_muster CANONICAL-CANARY82-SCENARIOS) #t))
   (check-true (and (memq 'w57_viking_air_kite_capital_muster_thor_surge_and_universal_disengage_evac CANONICAL-CANARY56-SCENARIOS) #t))
   (check-true (and (memq 'w57_proxy_215_bailout_reaper_def_pvt_mech_obs_mine_gate_owm_wipe_and_5x_sweep CANONICAL-CANARY56-SCENARIOS) #t))
   (check-true (and (memq 'w58_prepool_surround_proxy_cannon_reaper_ranged_1base_evac_and_650f_inject CANONICAL-CANARY56-SCENARIOS) #t))

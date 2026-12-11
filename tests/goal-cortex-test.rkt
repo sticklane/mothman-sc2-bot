@@ -1909,6 +1909,238 @@
   (check-true! (regexp-match? #rx"^\\[FLOW_SIM\\] w=" (format-goal-flow-simplex-line fsim))
                "W70-P0-2: format-goal-flow-simplex-line contract"))
 
+;; -----------------------------------------------------------------------------
+;; 22. Wave 71 Lane W71-P0-A: 32/32 GOAL-W1 & GOAL-W2 Revival, Twin-IQL Critic
+;;     (`Q_1, Q_2, V_psi`) Export, Tactical Advantages & `< 0.020 ms` Latency
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 22a. Verify 32/32 active GOAL-W1 rows (max |w| >= 0.08) and 32/32 active GOAL-W2 rows (max |w| >= 0.02)
+  (define active-w1-08
+    (for/sum ([m (in-range 32)])
+      (define mx
+        (for/fold ([b 0.0]) ([f (in-range 28)])
+          (flmax b (abs (flvector-ref GOAL-W1 (+ (* m 28) f))))))
+      (if (>= mx 0.08) 1 0)))
+  (define active-w1-out
+    (for/sum ([m (in-range 32)])
+      (define mx
+        (for/fold ([b 0.0]) ([j (in-range 32)])
+          (flmax b (abs (flvector-ref GOAL-W2 (+ (* j 32) m))))))
+      (if (>= mx 0.002) 1 0)))
+  (define active-w2-02
+    (for/sum ([j (in-range 32)])
+      (define mx
+        (for/fold ([b 0.0]) ([m (in-range 32)])
+          (flmax b (abs (flvector-ref GOAL-W2 (+ (* j 32) m))))))
+      (if (>= mx 0.02) 1 0)))
+  (define active-w2-out
+    (for/sum ([j (in-range 32)])
+      (define mx
+        (for/fold ([b 0.0]) ([k (in-range 10)])
+          (flmax b (abs (flvector-ref GOAL-W3 (+ (* k 32) j))))))
+      (if (>= mx 0.002) 1 0)))
+  (check-true! (= active-w1-08 32)
+               (format "W71-P0-A: 32/32 active GOAL-W1 rows with max |w| >= 0.08 (got ~a/32)" active-w1-08))
+  (check-true! (= active-w1-out 32)
+               (format "W71-P0-A: 32/32 non-zero outgoing GOAL-W2 columns (got ~a/32)" active-w1-out))
+  (check-true! (= active-w2-02 32)
+               (format "W71-P0-A: 32/32 active GOAL-W2 rows with max |w| >= 0.02 (got ~a/32)" active-w2-02))
+  (check-true! (= active-w2-out 32)
+               (format "W71-P0-A: 32/32 non-zero outgoing GOAL-W3 columns (got ~a/32)" active-w2-out))
+
+  ;; 22b. Verify 36/36 Pro-Deep monotonic laws and 54/54 situational curves on revived live weights
+  (define-values (w71-specs _w71-meta _w71-live?) (load-pro-deep-specs))
+  (define w71-mdl (make-live-trained-rl-model "w71_live_test"))
+  (define w71-pd (evaluate-pro-deep-neural-alignment w71-mdl w71-specs))
+  (define w71-st (evaluate-situational-curve-neural-alignment w71-mdl))
+  (check-true! (= (hash-ref w71-pd 'laws_passed) 36)
+               (format "W71-P0-A: 36/36 Pro-Deep laws preserved after 32/32 revival (got ~a/36)"
+                       (hash-ref w71-pd 'laws_passed)))
+  (check-true! (= (hash-ref w71-st 'situations_passed) 54)
+               (format "W71-P0-A: 54/54 situational curves preserved after 32/32 revival (got ~a/54)"
+                       (hash-ref w71-st 'situations_passed)))
+
+  ;; 22c. Verify all 17 Twin-IQL Critic exported constants & shapes
+  (check-true! (= GOAL-IQL-CRITIC-HIDDEN-DIM 32) "W71-P0-A: GOAL-IQL-CRITIC-HIDDEN-DIM = 32")
+  (check-approx! GOAL-IQL-VAL-SCALE 1.60 1e-9 "W71-P0-A: GOAL-IQL-VAL-SCALE = 1.60")
+  (check-true! (= (flvector-length GOAL-IQL-Q1-W1) 1216) "W71-P0-A: GOAL-IQL-Q1-W1 length 1216")
+  (check-true! (= (flvector-length GOAL-IQL-Q1-B1) 32) "W71-P0-A: GOAL-IQL-Q1-B1 length 32")
+  (check-true! (= (flvector-length GOAL-IQL-Q1-W2) 32) "W71-P0-A: GOAL-IQL-Q1-W2 length 32")
+  (check-true! (= (flvector-length GOAL-IQL-Q1-WLIN) 38) "W71-P0-A: GOAL-IQL-Q1-WLIN length 38")
+  (check-true! (and (flonum? GOAL-IQL-Q1-B2) (not (nan? GOAL-IQL-Q1-B2)) (not (infinite? GOAL-IQL-Q1-B2)))
+               "W71-P0-A: GOAL-IQL-Q1-B2 finite flonum")
+  (check-true! (= (flvector-length GOAL-IQL-Q2-W1) 1216) "W71-P0-A: GOAL-IQL-Q2-W1 length 1216")
+  (check-true! (= (flvector-length GOAL-IQL-Q2-B1) 32) "W71-P0-A: GOAL-IQL-Q2-B1 length 32")
+  (check-true! (= (flvector-length GOAL-IQL-Q2-W2) 32) "W71-P0-A: GOAL-IQL-Q2-W2 length 32")
+  (check-true! (= (flvector-length GOAL-IQL-Q2-WLIN) 38) "W71-P0-A: GOAL-IQL-Q2-WLIN length 38")
+  (check-true! (and (flonum? GOAL-IQL-Q2-B2) (not (nan? GOAL-IQL-Q2-B2)) (not (infinite? GOAL-IQL-Q2-B2)))
+               "W71-P0-A: GOAL-IQL-Q2-B2 finite flonum")
+  (check-true! (= (flvector-length GOAL-IQL-V-W1) 896) "W71-P0-A: GOAL-IQL-V-W1 length 896")
+  (check-true! (= (flvector-length GOAL-IQL-V-B1) 32) "W71-P0-A: GOAL-IQL-V-B1 length 32")
+  (check-true! (= (flvector-length GOAL-IQL-V-W2) 32) "W71-P0-A: GOAL-IQL-V-W2 length 32")
+  (check-true! (= (flvector-length GOAL-IQL-V-WLIN) 28) "W71-P0-A: GOAL-IQL-V-WLIN length 28")
+  (check-true! (and (flonum? GOAL-IQL-V-B2) (not (nan? GOAL-IQL-V-B2)) (not (infinite? GOAL-IQL-V-B2)))
+               "W71-P0-A: GOAL-IQL-V-B2 finite flonum")
+
+  ;; 22d. Exact parity with `rl-pro-tactics-scorer` & factorized 7-element advantage invariants
+  (define live-iql-sys
+    (iql-twin-critic-system
+     GOAL-IQL-Q1-W1 GOAL-IQL-Q1-B1 GOAL-IQL-Q1-W2 GOAL-IQL-Q1-WLIN (flvector GOAL-IQL-Q1-B2)
+     GOAL-IQL-Q2-W1 GOAL-IQL-Q2-B1 GOAL-IQL-Q2-W2 GOAL-IQL-Q2-WLIN (flvector GOAL-IQL-Q2-B2)
+     GOAL-IQL-V-W1 GOAL-IQL-V-B1 GOAL-IQL-V-W2 GOAL-IQL-V-WLIN (flvector GOAL-IQL-V-B2)
+     0.75 0.25 0.0 0.0 0.0))
+
+  (for ([r (in-list '(Zerg Terran Protoss))])
+    (define gf-dom
+      (make-belief-consistent-goal-features
+       #:race r #:workers 62.0 #:ready-bases 3 #:ready-geysers 5
+       #:ally-army-supply 80.0 #:ally-army-val 5400.0
+       #:visible-enemy-val 750.0 #:believed-enemy-val 750.0
+       #:sim-commit-adv 0.65 #:sim-survive-frac 0.90 #:t2-ready #t))
+    (define fv-dom (goal-features->flvector gf-dom))
+    (define acts-dom (evaluate-goal-cortex gf-dom))
+    (define yv-dom (evaluate-goal-cortex-flvec fv-dom))
+
+    (define v-gf (evaluate-iql-value gf-dom))
+    (define v-fv (evaluate-iql-value fv-dom))
+    (check-approx! v-gf v-fv 1e-12 (format "W71-P0-A (~a): evaluate-iql-value struct vs flvector parity" r))
+    (check-true! (and (not (nan? v-fv)) (not (infinite? v-fv)) (> v-fv -1.60) (< v-fv 1.60))
+                 (format "W71-P0-A (~a): evaluate-iql-value bounded in (-1.60, 1.60) (got ~a)" r v-fv))
+    (check-approx! v-fv (evaluate-iql-v live-iql-sys fv-dom) 2e-4
+                   (format "W71-P0-A (~a): Pade V_psi matches exact scorer V_psi within 2e-4" r))
+
+    (define qv (evaluate-iql-q-vec fv-dom yv-dom))
+    (define qv-struct (evaluate-iql-q-vec gf-dom acts-dom))
+    (check-true! (= (flvector-length qv) 3) "W71-P0-A: evaluate-iql-q-vec length 3")
+    (define q1 (flvector-ref qv 0))
+    (define q2 (flvector-ref qv 1))
+    (define qmin (flvector-ref qv 2))
+    (check-approx! qmin (flvector-ref qv-struct 2) 1e-12
+                   (format "W71-P0-A (~a): evaluate-iql-q-vec struct vs flvector parity" r))
+    (check-true! (and (> q1 -1.60) (< q1 1.60) (> q2 -1.60) (< q2 1.60)
+                      (<= qmin q1) (<= qmin q2))
+                 (format "W71-P0-A (~a): q-min <= q1, q2 and bounded in (-1.60, 1.60)" r))
+    (check-approx! q1 (evaluate-iql-q1 live-iql-sys fv-dom yv-dom) 2e-4
+                   (format "W71-P0-A (~a): Pade Q1 matches exact scorer Q1 within 2e-4" r))
+    (check-approx! q2 (evaluate-iql-q2 live-iql-sys fv-dom yv-dom) 2e-4
+                   (format "W71-P0-A (~a): Pade Q2 matches exact scorer Q2 within 2e-4" r))
+
+    ;; Prefix-factorized 7-element tactical advantage vector consistency
+    (define advs (evaluate-iql-tactical-advantages fv-dom yv-dom))
+    (define advs-struct (evaluate-iql-tactical-advantages gf-dom acts-dom))
+    (check-true! (= (flvector-length advs) 7) "W71-P0-A: evaluate-iql-tactical-advantages length 7")
+    (for ([idx (in-range 7)])
+      (check-approx! (flvector-ref advs idx) (flvector-ref advs-struct idx) 1e-12
+                     (format "W71-P0-A (~a): tactical-advantages[~a] struct vs flvector parity" r idx)))
+    (check-approx! (flvector-ref advs 0) v-fv 1e-12 "W71-P0-A: advs[0] == V_psi")
+    (check-approx! (flvector-ref advs 1) qmin 1e-12 "W71-P0-A: advs[1] == Q_min(s, a_pi)")
+    (check-approx! (flvector-ref advs 2) (- qmin v-fv) 1e-12 "W71-P0-A: advs[2] == Q_min(s, a_pi) - V_psi")
+
+    (define a9-pi (flvector-ref yv-dom 9))
+    (define (ref-mode-adv a6 a7 a8 a9)
+      (define av (flvector (flvector-ref yv-dom 0) (flvector-ref yv-dom 1) (flvector-ref yv-dom 2)
+                           (flvector-ref yv-dom 3) (flvector-ref yv-dom 4) (flvector-ref yv-dom 5)
+                           a6 a7 a8 a9))
+      (- (flvector-ref (evaluate-iql-q-vec fv-dom av) 2) v-fv))
+    (check-approx! (flvector-ref advs 3) (ref-mode-adv 0.92 0.08 0.02 a9-pi) 1e-12
+                   (format "W71-P0-A (~a): advs[3] (adv-push) exact prefix factorization" r))
+    (check-approx! (flvector-ref advs 4) (ref-mode-adv 0.08 0.90 0.08 a9-pi) 1e-12
+                   (format "W71-P0-A (~a): advs[4] (adv-hold) exact prefix factorization" r))
+    (check-approx! (flvector-ref advs 5) (ref-mode-adv 0.02 0.26 0.92 a9-pi) 1e-12
+                   (format "W71-P0-A (~a): advs[5] (adv-retreat) exact prefix factorization" r))
+    (check-approx! (flvector-ref advs 6) (ref-mode-adv 0.35 0.55 0.04 0.92) 1e-12
+                   (format "W71-P0-A (~a): advs[6] (adv-harass) exact prefix factorization" r))
+
+    ;; Tactical regime separation: 7x dominant lead prefers push over hold/retreat, killzone penalizes push
+    (define gf-kz
+      (make-belief-consistent-goal-features
+       #:race r #:workers 52.0 #:ready-bases 3 #:ready-geysers 4
+       #:ally-army-supply 36.0 #:ally-army-val 2400.0
+       #:visible-enemy-val 3200.0 #:believed-enemy-val 3400.0
+       #:sim-commit-adv -0.55 #:sim-survive-frac 0.18 #:sim-pre-shot-loss-frac 0.65 #:t2-ready #t))
+    (define advs-kz (evaluate-iql-tactical-advantages gf-kz))
+    (check-true! (and (> (flvector-ref advs 3) (flvector-ref advs 4))
+                      (> (flvector-ref advs 3) (flvector-ref advs 5)))
+                 (format "W71-P0-A (~a): dominant 7x lead ranks adv-push > adv-hold, adv-retreat (~a)" r advs))
+    (check-true! (and (< (flvector-ref advs-kz 3) (flvector-ref advs-kz 4))
+                      (< (flvector-ref advs-kz 3) (flvector-ref advs-kz 5)))
+                 (format "W71-P0-A (~a): sieged kill-zone penalizes adv-push below adv-hold & adv-retreat (~a)" r advs-kz))
+
+    ;; `goal-directive` accessors
+    (define gd-dom (evaluate-canonical-goal-directive gf-dom))
+    (check-approx! (goal-directive-iql-value gd-dom) v-fv 1e-12
+                   (format "W71-P0-A (~a): goal-directive-iql-value matches evaluate-iql-value" r))
+    (check-approx! (goal-directive-iql-q-min gd-dom) qmin 1e-12
+                   (format "W71-P0-A (~a): goal-directive-iql-q-min matches evaluate-iql-q-vec" r))
+    (check-true! (equal? (goal-directive-iql-tactical-advantages gd-dom) advs)
+                 (format "W71-P0-A (~a): goal-directive-iql-tactical-advantages matches standalone" r)))
+
+  ;; 22e. Neutral fallback `#fl(0.0 0.0 0.0 0.0 0.0 0.0 0.0)` when `eff-gf` is `#f` + NaN/Inf resilience
+  (define gd-no-gf
+    (evaluate-canonical-goal-directive
+     (goal-activations 0.50 0.40 0.60 0.55 0.35 0.70 0.45 0.45 0.10 0.30)))
+  (check-approx! (goal-directive-iql-value gd-no-gf) 0.0 1e-15
+                 "W71-P0-A: goal-directive-iql-value == 0.0 when eff-gf is #f")
+  (check-approx! (goal-directive-iql-q-min gd-no-gf) 0.0 1e-15
+                 "W71-P0-A: goal-directive-iql-q-min == 0.0 when eff-gf is #f")
+  (check-true! (equal? (goal-directive-iql-tactical-advantages gd-no-gf)
+                       (flvector 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+               "W71-P0-A: goal-directive-iql-tactical-advantages neutral zero vector when eff-gf is #f")
+
+  (define bad-z (make-flvector 28 +nan.0))
+  (flvector-set! bad-z 1 +inf.0)
+  (flvector-set! bad-z 2 -inf.0)
+  (define bad-a (make-flvector 10 +nan.0))
+  (define v-bad (evaluate-iql-value bad-z))
+  (define q-bad (evaluate-iql-q-vec bad-z bad-a))
+  (define adv-bad (evaluate-iql-tactical-advantages bad-z bad-a))
+  (check-true! (and (not (nan? v-bad)) (not (infinite? v-bad)) (> v-bad -1.60) (< v-bad 1.60))
+               "W71-P0-A: evaluate-iql-value NaN/Inf raw flvector resilience")
+  (for ([k (in-range 3)])
+    (define qk (flvector-ref q-bad k))
+    (check-true! (and (not (nan? qk)) (not (infinite? qk)) (> qk -1.60) (< qk 1.60))
+                 (format "W71-P0-A: evaluate-iql-q-vec[~a] NaN/Inf resilience" k)))
+  (for ([k (in-range 7)])
+    (define ak (flvector-ref adv-bad k))
+    (check-true! (and (not (nan? ak)) (not (infinite? ak)))
+                 (format "W71-P0-A: evaluate-iql-tactical-advantages[~a] NaN/Inf resilience" k)))
+
+  ;; 22f. Latency Gate: standalone `< 0.010 ms/call` & full `evaluate-canonical-goal-directive` `< 0.020 ms/call`
+  (define bench-gf
+    (make-belief-consistent-goal-features
+     #:race 'Terran #:workers 56.0 #:ready-bases 3 #:ready-geysers 5
+     #:ally-army-supply 52.0 #:ally-army-val 3600.0
+     #:visible-enemy-val 2200.0 #:believed-enemy-val 2400.0 #:t2-ready #t))
+  (define bench-fv (goal-features->flvector bench-gf))
+  (define bench-yv (evaluate-goal-cortex-flvec bench-fv))
+  (for ([_ (in-range 5000)])
+    (evaluate-iql-tactical-advantages bench-fv bench-yv)
+    (evaluate-canonical-goal-directive bench-gf))
+  (define n-bench 25000)
+  (define adv-ms
+    (apply min
+           (for/list ([_ (in-range 3)])
+             (define t0 (current-inexact-monotonic-milliseconds))
+             (for ([_i (in-range n-bench)])
+               (evaluate-iql-tactical-advantages bench-fv bench-yv))
+             (/ (- (current-inexact-monotonic-milliseconds) t0)
+                (exact->inexact n-bench)))))
+  (define dir-ms
+    (apply min
+           (for/list ([_ (in-range 3)])
+             (define t0 (current-inexact-monotonic-milliseconds))
+             (for ([_i (in-range n-bench)])
+               (evaluate-canonical-goal-directive bench-gf))
+             (/ (- (current-inexact-monotonic-milliseconds) t0)
+                (exact->inexact n-bench)))))
+  (printf "  [W71-IQL-LATENCY] evaluate-iql-tactical-advantages: ~a ms/call | evaluate-canonical-goal-directive: ~a ms/call (limit < 0.020 ms)\n"
+          (~r adv-ms #:precision '(= 5))
+          (~r dir-ms #:precision '(= 5)))
+  (check-true! (< adv-ms 0.010)
+               (format "W71-P0-A: evaluate-iql-tactical-advantages latency ~a ms >= 0.010 ms" adv-ms))
+  (check-true! (< dir-ms 0.020)
+               (format "W71-P0-A: evaluate-canonical-goal-directive latency ~a ms >= 0.020 ms" dir-ms)))
+
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))
 (printf "  [PASS] goal-cortex-test.rkt: ~a/~a assertions passed.\n" pass-count pass-count)

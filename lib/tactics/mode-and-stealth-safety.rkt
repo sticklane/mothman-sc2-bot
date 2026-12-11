@@ -86,7 +86,17 @@
  friendly-unit-requesting-depot-transit-info?
  plan-mode-and-stealth-safety!
  plan-mobile-detector-army-escort
- plan-mobile-detector-cloak-and-home-escort)
+ plan-mobile-detector-cloak-and-home-escort
+ MODE-STEALTH-MINE-DWELL-LOOPS
+ MODE-STEALTH-MINE-EMERGENCY-UNBURROW-HP-FRAC
+ mode-stealth-widow-mine-emergency-escape?
+ mode-stealth-widow-mine-unburrow-allowed?
+ ARCHON-MERGE-NONCOMBAT-SYMS
+ ARCHON-MERGE-DEFENSIVE-BLDG-SYMS
+ archon-merge-targetable-enemy-combat?
+ templar-energy-allows-archon-merge?
+ archon-merge-midpoint-safe?
+ archon-merge-pair-safe?)
 
 ;; =============================================================================
 ;; Frozen Cross-Lane Struct Contracts (Loop 66 Section 2.2)
@@ -199,10 +209,103 @@
 (define MS-RAVEN-MINERAL-CLOSE-TARGET 3.5)  ; physics: nominal 3.5t closure standoff over breached mineral line (0 AA)
 (define MS-RAVEN-UNSEEN-ENEMY-CLEAR 10.0)   ; physics: no visible non-cloaked combat enemy within 10.0t implies unseen cloak damage
 (define MS-WIDOW-MINE-DWELL-MIN-FRAMES 358) ; pro-data: 16.0s (358f) minimum burrowed Widow Mine dwell matching unit-mode-micro.rkt
+(define MODE-STEALTH-MINE-DWELL-LOOPS MS-WIDOW-MINE-DWELL-MIN-FRAMES) ; pro-data: canonical 358f single-authority Widow Mine dwell
+(define MODE-STEALTH-MINE-EMERGENCY-UNBURROW-HP-FRAC 0.25) ; physics: <25% HP reloading Widow Mine emergency unburrow exception
 (define MS-WIDOW-MINE-UNBURROW-CLEAR-RADIUS 20.0) ; physics: >20.0t clear of visible & remembered enemies before Widow Mine unburrow
 (define MS-WIDOW-MINE-MEMORY-TTL-FRAMES 336) ; physics: 15.0s (336f) remembered enemy combat memory window
 (define MS-WIDOW-MINE-UNBURROW-ARMY-DIST 18.0) ; physics: >18.0t main army separation before loaded Widow Mine unburrows
 (define MS-WIDOW-MINE-DEFENSE-STRUCT-TYPES '(24 23 25 19 47)) ; physics: Bunker, MissileTurret, SensorTower, SupplyDepot(raised/lowered)
+
+;; Single-authority Widow Mine unburrow emergency escape & >= 358f dwell guard
+(define (mode-stealth-widow-mine-emergency-escape? weapon-cooldown hp hp-max cloak-state)
+  (and (> (exact->inexact weapon-cooldown) 0.0) ; physics: weapon on 29s Sentinel Missile reload cooldown
+       (let* ([fhp (exact->inexact hp)]
+              [fmhp (max 1.0 (exact->inexact hp-max))]) ; physics: >=1.0 max-HP divisor guard
+         (or (< (/ fhp fmhp) MODE-STEALTH-MINE-EMERGENCY-UNBURROW-HP-FRAC)
+             (and (= cloak-state 2) ; sc2-constant: CloakState 2 CloakedDetected
+                  (< fhp (- fmhp 0.5))))))) ; physics: actively taking damage while detected
+
+(define (mode-stealth-widow-mine-unburrow-allowed?
+         state mine-tag cur-loop
+         #:has-unit? [has-unit? #t]
+         #:is-burrowed-mine? [burrowed? #t]
+         #:weapon-cooldown [cd 0.0]
+         #:hp [hp 90.0]
+         #:hp-max [hp-max 90.0]
+         #:cloak-state [cloak 0]
+         #:require-loaded? [require-loaded? #f])
+  (define mine-clr-ht (and (mode-stealth-state? state)
+                           (mode-stealth-state-mine-clear-since-loop state)))
+  (define cs (and (hash? mine-clr-ht) (hash-ref mine-clr-ht mine-tag #f)))
+  (define dwell-ok?
+    (and (or (not cs)
+             (< cur-loop cs)
+             (>= (- cur-loop cs) MODE-STEALTH-MINE-DWELL-LOOPS)) ; pro-data: >= 358f minimum dwell
+         (or (not has-unit?)
+             (not burrowed?)
+             (and cs (>= (- cur-loop cs) MODE-STEALTH-MINE-DWELL-LOOPS))))) ; pro-data: >= 358f minimum dwell
+  (if require-loaded?
+      (and dwell-ok?
+           (or (not has-unit?)
+               (<= (exact->inexact cd) 0.0))) ; physics: 0.0 weapon cooldown = loaded Sentinel Missile
+      (or dwell-ok?
+          (and has-unit?
+               (mode-stealth-widow-mine-emergency-escape? cd hp hp-max cloak)))))
+
+;; Single-authority High Templar -> Archon merge energy & cocoon safety policy
+(define ARCHON-MERGE-NONCOMBAT-SYMS
+  '(larva egg cocoon
+    overlord overlord-cocoon overlord-transport overlord-transport-cocoon
+    overseer overseer-siege-mode
+    observer observer-siege-mode
+    warp-prism warp-prism-phasing medivac
+    changeling changeling-zealot changeling-marine-shield changeling-marine
+    changeling-zergling-wings changeling-zergling
+    creep-tumor creep-tumor-burrowed creep-tumor-queen
+    nydus-canal mule))
+
+(define ARCHON-MERGE-DEFENSIVE-BLDG-SYMS
+  '(photon-cannon spine-crawler spore-crawler bunker missile-turret planetary-fortress))
+
+(define (archon-merge-targetable-enemy-combat? esym is-worker? is-structure? display-type cloak)
+  (and (not (= display-type 4)) ; sc2-constant: DisplayType 4 Placeholder
+       (not (= display-type 2)) ; sc2-constant: DisplayType 2 Snapshot
+       (not (= cloak 1))        ; sc2-constant: CloakState 1 CloakedUndetected
+       (not is-worker?)
+       (not (memq esym ARCHON-MERGE-NONCOMBAT-SYMS))
+       (or (not is-structure?)
+           (memq esym ARCHON-MERGE-DEFENSIVE-BLDG-SYMS))))
+
+(define (templar-energy-allows-archon-merge? usym energy has-visible-enemy-combat? visible-mutalisk-count)
+  (cond
+    [(not (eq? usym 'high-templar)) #t]
+    [(>= visible-mutalisk-count 3) #t] ; pro-data: >= 3 Mutalisks emergency AA-Archon fusion override
+    [(> (exact->inexact energy) 50.0) #f] ; sc2-constant: > 50.0e HT saves energy for Storm / Feedback
+    [(and (>= (exact->inexact energy) 50.0) has-visible-enemy-combat?) #f] ; sc2-constant: 50.0e Feedback ready
+    [else #t]))
+
+(define (archon-merge-midpoint-safe? x1 y1 x2 y2 enemy-combat-descriptors visible-mutalisk-count)
+  (define mx (fl* 0.5 (fl+ (to-fl x1) (to-fl x2))))
+  (define my (fl* 0.5 (fl+ (to-fl y1) (to-fl y2))))
+  (not (ormap (lambda (ed)
+                (define ex (to-fl (vector-ref ed 0)))
+                (define ey (to-fl (vector-ref ed 1)))
+                (define esym (vector-ref ed 2))
+                (define danger-r
+                  (if (and (>= visible-mutalisk-count 3) (eq? esym 'mutalisk)) ; pro-data: >= 3 Mutalisks AA-Archon override
+                      4.5  ; physics: 4.5t (> 3.0t Mutalisk glaive range) cocoon safety floor
+                      8.5)) ; physics: 8.5t general combat cocoon safety standoff
+                (fl<= (dist2d-fl mx my ex ey) danger-r))
+              enemy-combat-descriptors)))
+
+(define (archon-merge-pair-safe? usym1 en1 x1 y1 usym2 en2 x2 y2 enemy-combat-descriptors)
+  (define has-combat? (pair? enemy-combat-descriptors))
+  (define muta-cnt
+    (count (lambda (ed) (eq? (vector-ref ed 2) 'mutalisk))
+           enemy-combat-descriptors))
+  (and (templar-energy-allows-archon-merge? usym1 en1 has-combat? muta-cnt)
+       (templar-energy-allows-archon-merge? usym2 en2 has-combat? muta-cnt)
+       (archon-merge-midpoint-safe? x1 y1 x2 y2 enemy-combat-descriptors muta-cnt)))
 
 ;; Ground-attacking combat unit type IDs eligible for active-scan DT focus-fire lock
 ;; (never includes workers, structures, detectors, sieged/burrowed units, or weaponless casters).

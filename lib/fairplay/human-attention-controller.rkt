@@ -714,7 +714,7 @@
        (cond
          [(eq? sq-id 'nova-ball) 0] ; governor-param: P0 active Nova steering claims tag first
          [(or (and req-vp? (memq kind '(cast-point cast-unit)))
-              (eq? asym 'guardian-shield)) 0] ; governor-param: P0 active spells & Guardian Shield beat routine A-move under burst cap
+              (memq asym '(guardian-shield aoe-dodge))) 0] ; governor-param: P0 active spells, Guardian Shield, and AoE dodge beat routine A-move under burst cap
          [urgent-retreat-batch? 1] ; governor-param: P1 urgent off-screen retreat claims tag ahead of routine moves
          [(memq kind '(cast-point cast-unit batch-ability-no-target)) 1] ; governor-param: P1 mode/unroot/buff claims tag over P2 move
          [(eq? sq-id 'home-defense) 1]
@@ -1878,14 +1878,18 @@
         [(viewport-screen)
          (define-values (ax ay has-xy?)
            (resolve-intent-viewport-anchor fp it eff-cam-x eff-cam-y))
+         (define is-gather-it? (harvest-gather-intent? it))
          (define in-vp?
            (and fix-now?
                 has-xy?
-                (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay)))
+                (if (and (not is-gather-it?)
+                         (eq? (intent-cmd-target-kind it) 'unit)
+                         (> (intent-cmd-target-unit-tag it) 0))
+                    (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay FAIRPLAY-VIEWPORT-WIDTH 16.0) ; physics: 24x16 playable combat unit-click viewport excluding HUD bevel
+                    (in-fairplay-viewport? eff-cam-x eff-cam-y ax ay))))
          (define remote-th-cast?
            (and (memv (intent-cmd-ability-id it) '(171 255 399 3755 3757 4126)) ; physics: MULE 171, SupplyDrop 255, Scan 399, Chrono 3755, MassRecall 3757, EnergyRecharge 4126
                 #t))
-         (define is-gather-it? (harvest-gather-intent? it))
          (define actor-sel-check?
            (or remote-th-cast?
                is-gather-it?

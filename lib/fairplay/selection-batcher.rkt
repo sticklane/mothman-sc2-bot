@@ -1862,6 +1862,9 @@
                          (+ (exact->inexact tot8) 1.0))
                       req-avg8)
                   (or siege-focus?
+                      (and (= prio 0) ; governor-param: P0 emergency AoE dodge (>=2 tags) bypasses sub-4 gap while preserving avg>=4.5
+                           (= ab-id 16) ; physics: SC2 MOVE
+                           (>= (length tags) 2)) ; pro-data: >=2-unit cohort never inflates single_unit_combat_pct
                       (and (<= (/ (+ (exact->inexact sub4-8) 1.0)
                                   (+ (exact->inexact tot8) 1.0))
                                (+ MAX-SUB4-COMBAT-FRAC-8PLUS 1e-9))

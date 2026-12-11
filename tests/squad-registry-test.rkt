@@ -18,6 +18,9 @@
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
+         (only-in "../lib/neural/goal-cortex.rkt"
+                  goal-activations
+                  goal-directive)
          (only-in "../lib/tactics/transport-drop-micro.rkt"
                   COUNTER-DROP-DEFENSE-POWER-MULT
                   COUNTER-DROP-MAX-ARMY-PULL-FRACTION))
@@ -1153,7 +1156,408 @@
      (define hv-hr2 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-hr2))
      (check-not-false hv-hr2)
      (check-equal? (squad-view-state hv-hr2) 'retreat
-                   "When >=1.15x defenders arrive, cg2 raiders immediately pull out to 'retreat with 0f dwell"))))
+                   "When >=1.15x defenders arrive, cg2 raiders immediately pull out to 'retreat with 0f dwell"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 12. Continuous Twin-IQL + CVaR Posture Arbiter, Schmitt Hysteresis & Hard Gates
+   ;; --------------------------------------------------------------------------
+   (test-case "Continuous Twin-IQL + CVaR arbiter shifts J(s,m) across commit/standoff/retreat, enforces +0.08 Schmitt hysteresis, zeroes skirmish IQL, and preserves G1..G13 hard gates"
+     (define (mk-test-goal-dir adv-push adv-hold adv-retreat [adv-harass 0.0])
+       (goal-directive
+        #f
+        (goal-activations 0.5 0.5 0.5 0.5 0.5 0.6 0.5 0.5 0.2 0.2)
+        (flvector 0.15 0.15 0.40 0.10 0.10 0.10)
+        (flvector 0.40 0.40 0.20 0.15)
+        (flvector 0.40 0.35 0.15 0.10)
+        0.10
+        (hasheq 'workers 0.1 'min-bank 0.0 'gas-bank 0.0 'tech 0.1 'army-parity 0.2)
+        0.20
+        0.20
+        (flvector 0.20 0.20 0.0 adv-push adv-hold adv-retreat adv-harass)))
+
+     (define p-ths-arb
+       (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define probes-arb (mk-many 'probe 44 34.0 34.0 2.0))
+     ;; Even 24-supply Stalker vanguard @(102, 102) vs 24-supply Roach line @(116, 116) (~19.8t > 14.2t standoff)
+     (define ally-stks-12 (mk-many 'stalker 12 102.0 102.0 1.2))
+     (define enemy-rchs-12 (mk-many 'roach 12 116.0 116.0 1.2))
+     (define e-th-arb (list (mk-bldg 'hatchery 150.0 150.0 #:hp 1500.0 #:sh 0.0)))
+     (define owm-arb (mk-owm-summary 11000 'Zerg 24.0 1200.0 (hasheq 'hatchery 2) 0))
+     (define int-arb
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #f
+        #:primary-objective-xy '(150.0 . 150.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+     (define (run-arbiter-case init-state gd)
+       (define r0 (make-squad-registry))
+       (for ([u (in-list ally-stks-12)])
+         (hash-set! (squad-registry-tag-owner r0) (hash-ref u 'id) 'main-army))
+       (define msq (hash-ref (squad-registry-squads r0) 'main-army))
+       (set-squad-record-state! msq init-state)
+       (set-squad-record-state-entered-frame! msq 10900)
+       (define-values (svs _nd _hb)
+         (step-squad-registry! r0
+                               (build-frame-perception 11000 (append probes-arb ally-stks-12) p-ths-arb
+                                                       enemy-rchs-12 e-th-arb
+                                                       #:supply-used 68 #:supply-cap 100 #:race 'Protoss)
+                               owm-arb int-arb
+                               #:goal-directive gd))
+       (values (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs)
+               (hash-ref (squad-registry-tether-map r0) 0 (hasheq))))
+
+     ;; (a) Positive Twin-IQL push advantage (+0.75) drives arbiter mode & state to 'commit
+     (define-values (mv-push tm-push)
+       (run-arbiter-case 'stage (mk-test-goal-dir 0.75 -0.35 -0.45)))
+     (check-equal? (hash-ref tm-push 'iql-cvar-arbiter-mode #f) 'commit)
+     (check-equal? (squad-view-state mv-push) 'commit
+                   "Positive Twin-IQL adv-push shifts continuous J(s,m) into 'commit")
+
+     ;; (b) Positive Twin-IQL hold advantage (+0.75) holds 'stage ('standoff)
+     (define-values (mv-hold tm-hold)
+       (run-arbiter-case 'stage (mk-test-goal-dir -0.45 0.75 -0.35)))
+     (check-equal? (hash-ref tm-hold 'iql-cvar-arbiter-mode #f) 'standoff)
+     (check-equal? (squad-view-state mv-hold) 'stage
+                   "Positive Twin-IQL adv-hold shifts continuous J(s,m) into 'stage")
+
+     ;; (c) Strong Twin-IQL retreat advantage (+0.95) pulls squad into 'retreat even from >14.2t standoff
+     (define-values (mv-ret tm-ret)
+       (run-arbiter-case 'stage (mk-test-goal-dir -0.55 -0.35 0.95)))
+     (check-equal? (hash-ref tm-ret 'iql-cvar-arbiter-mode #f) 'retreat)
+     (check-equal? (squad-view-state mv-ret) 'retreat
+                   "Strong Twin-IQL adv-retreat shifts continuous J(s,m) into strategic 'retreat")
+
+     ;; (d) +0.08 Schmitt hysteresis prevents mode chatter on borderline scores
+     (define-values (_mvc0 tm-cal)
+       (run-arbiter-case 'regroup (mk-test-goal-dir 0.0 0.0 -0.50)))
+     (define sc-cal (hash-ref tm-cal 'iql-cvar-arbiter-scores))
+     ;; Pick adv-hold so un-biased j-commit and j-standoff sit within 0.01 (< 0.08 Schmitt band)
+     (define base-diff (- (flvector-ref sc-cal 0) (flvector-ref sc-cal 1)))
+     (define tie-adv-hold (/ base-diff 0.45))
+     (define gd-tie (mk-test-goal-dir 0.0 tie-adv-hold -0.50))
+     (define-values (mv-stay-c tm-stay-c) (run-arbiter-case 'commit gd-tie))
+     (define-values (mv-stay-s tm-stay-s) (run-arbiter-case 'stage gd-tie))
+     (check-equal? (hash-ref tm-stay-c 'iql-cvar-arbiter-mode #f) 'commit
+                   "Schmitt +0.08 bias retains 'commit when prev-state is 'commit on tied utility")
+     (check-equal? (squad-view-state mv-stay-c) 'commit)
+     (check-equal? (hash-ref tm-stay-s 'iql-cvar-arbiter-mode #f) 'standoff
+                   "Schmitt +0.08 bias retains 'standoff when prev-state is 'stage on tied utility")
+     (check-equal? (squad-view-state mv-stay-s) 'stage)
+
+     ;; (e) skirmish-mode? (0 bases, owm = #f) forces iql-tactical-advantages = #fl(0 0 0 0 0 0 0)
+     (define reg-sk (make-squad-registry))
+     (for ([u (in-list ally-stks-12)])
+       (hash-set! (squad-registry-tag-owner reg-sk) (hash-ref u 'id) 'main-army))
+     (step-squad-registry! reg-sk
+                           (build-frame-perception 500 ally-stks-12 '() enemy-rchs-12 '()
+                                                   #:supply-used 24 #:supply-cap 30 #:race 'Protoss)
+                           #f
+                           (make-default-macro-tactical-intent #:posture 'macro #:primary-objective-xy '(116.0 . 116.0))
+                           #:goal-directive (mk-test-goal-dir 1.20 -0.80 -0.80))
+     (define sk-iql (hash-ref (hash-ref (squad-registry-tether-map reg-sk) 0 (hasheq)) 'iql-tactical-advantages #f))
+     (check-equal? sk-iql (flvector 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                   "Skirmish/Arena mode zeroes Twin-IQL vector so micro drills match pure combat-sim")
+
+     ;; (f) Hard Gate G7 (>=3 Sieged Tanks defending choke with no undefended alt base) overrides even +1.20 adv-push!
+     (define reg-g7 (make-squad-registry))
+     (for ([u (in-list ally-stks-12)])
+       (hash-set! (squad-registry-tag-owner reg-g7) (hash-ref u 'id) 'main-army))
+     (define e-tanks-4 (mk-many 'siege-tank-sieged 4 114.0 114.0 1.0))
+     (define e-th-fort (list (mk-bldg 'command-center 118.0 118.0 #:hp 1500.0 #:sh 0.0)))
+     (define-values (svs-g7 _ndg7 _hbg7)
+       (step-squad-registry! reg-g7
+                             (build-frame-perception 11200 (append probes-arb ally-stks-12) p-ths-arb
+                                                     e-tanks-4 e-th-fort
+                                                     #:supply-used 68 #:supply-cap 100 #:race 'Protoss)
+                             (mk-owm-summary 11200 'Terran 24.0 1400.0 (hasheq 'command-center 1) 4)
+                             (struct-copy macro-tactical-intent int-arb
+                                          [primary-objective-xy '(118.0 . 118.0)])
+                             #:goal-directive (mk-test-goal-dir 1.20 -0.80 -0.80)))
+     (define mv-g7 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-g7))
+     (check-true (not (eq? (squad-view-state mv-g7) 'commit))
+                 "Hard Gate G7 blocks short-range ground suicide into 4 Sieged Tanks despite +1.20 IQL push")
+     (check-true (>= (sim-verdict-standoff-radius (squad-view-verdict mv-g7)) 15.5)
+                 "Hard Gate G7 enforces >=15.5t standoff outside 13.0t Sieged Tank line"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 13. Outer-Base Anti-Runby Garrison vs Hyper-Mobile Mass-Marine / Speedling Floods
+   ;; --------------------------------------------------------------------------
+   (test-case "Outer-base anti-runby anchor stations sticky 4..6-supply garrison at outer Battery/Spine on >=4 bases vs >=65% Marine/Speedling clades"
+     (define p-ths-4
+       (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 32.0 64.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 90.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define outer-bat (mk-bldg 'shield-battery 93.0 33.0 #:hp 150.0 #:sh 150.0))
+     (define probes-64 (mk-many 'probe 64 36.0 34.0 2.5))
+     (define p-army
+       (append (mk-many 'zealot 3 88.0 33.0 1.0)    ; 6 sup near outer 4th base
+               (mk-many 'stalker 14 72.0 72.0 1.8))) ; 28 sup main army
+     (define owm-mass-marine (make-opponent-world-model 'Terran))
+     (set-opponent-world-model-last-summary!
+      owm-mass-marine
+      (struct-copy opponent-world-summary
+                   (mk-owm-summary 15000 'Terran 42.0 2100.0 (hasheq 'orbital-command 4 'barracks 8) 0)
+                   [known-unit-counts (hasheq 'marine 36 'medivac 2)])) ; 36 / 40 = 90% >= 65% mobile light & marine >= 24!
+     (define int-4b
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #f
+        #:primary-objective-xy '(155.0 . 155.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 64.0) (90.0 . 32.0))))
+     (define reg-gar (make-squad-registry))
+     (define-values (svs-g1 _ndg1 _hbg1)
+       (step-squad-registry! reg-gar
+                             (build-frame-perception 15000 (append probes-64 p-army)
+                                                     (append p-ths-4 (list outer-bat))
+                                                     '() '()
+                                                     #:supply-used 98 #:supply-cap 140 #:race 'Protoss)
+                             owm-mass-marine int-4b))
+     (define tm-g1 (hash-ref (squad-registry-tether-map reg-gar) 0 (hasheq)))
+     (define hd-g1 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-g1))
+     (check-true (hash-ref tm-g1 'outer-runby-garrison-active? #f)
+                 ">=4 bases vs 36-Marine (90% mobile light) clade activates outer-runby-garrison-active?")
+     (check-not-false hd-g1 "Outer-base anti-runby garrison stations defenders in 'home-defense")
+     (check-true (and (>= (squad-view-supply hd-g1) 4.0) (<= (squad-view-supply hd-g1) 6.0))
+                 (format "Outer-base garrison supply (~a) sits cleanly inside 4.0..6.0 supply budget" (squad-view-supply hd-g1)))
+     (define hsq-gar (hash-ref (squad-registry-squads reg-gar) 'home-defense))
+     (check-true (<= (d2 (squad-record-anchor-x hsq-gar) (squad-record-anchor-y hsq-gar) 93.0 33.0) 2.5)
+                 "Peacetime outer-base garrison anchors at outer Shield Battery @(93, 33)")
+
+     ;; Advance +100 frames (> HOME-CLEAR-MERGE-FRAMES = 64f) in peacetime: sticky garrison must NOT dissolve into main-army!
+     (define-values (svs-g2 _ndg2 _hbg2)
+       (step-squad-registry! reg-gar
+                             (build-frame-perception 15100 (append probes-64 p-army)
+                                                     (append p-ths-4 (list outer-bat))
+                                                     '() '()
+                                                     #:supply-used 98 #:supply-cap 140 #:race 'Protoss)
+                             owm-mass-marine int-4b))
+     (define hd-g2 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-g2))
+     (check-not-false hd-g2 "Sticky outer-base garrison remains stationed past 64f peacetime merge window")
+     (check-equal? (squad-view-unit-tags hd-g2) (squad-view-unit-tags hd-g1)
+                   "Sticky outer-base garrison keeps identical unit tags without churning")
+
+     ;; Negative guard 1: <4 bases (3 bases) keeps outer-runby-garrison-active? = #f
+     (define reg-3b (make-squad-registry))
+     (step-squad-registry! reg-3b
+                           (build-frame-perception 15000 (append probes-64 p-army)
+                                                   (take p-ths-4 3) '() '()
+                                                   #:supply-used 98 #:supply-cap 140 #:race 'Protoss)
+                           owm-mass-marine
+                           (struct-copy macro-tactical-intent int-4b
+                                        [defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 64.0))]))
+     (check-false (hash-ref (hash-ref (squad-registry-tether-map reg-3b) 0 (hasheq)) 'outer-runby-garrison-active? #f)
+                  "<4 bases does not split an outer-base anti-runby garrison")
+
+     ;; Negative guard 2: 4 bases vs heavy Mech clade (8 Tanks + 4 Thors, 0% mobile light) keeps garrison inactive
+     (define owm-mech (make-opponent-world-model 'Terran))
+     (set-opponent-world-model-last-summary!
+      owm-mech
+      (struct-copy opponent-world-summary
+                   (mk-owm-summary 15000 'Terran 48.0 3400.0 (hasheq 'orbital-command 4 'factory 5) 8)
+                   [known-unit-counts (hasheq 'siege-tank-sieged 8 'thor 4)]))
+     (define reg-mech (make-squad-registry))
+     (step-squad-registry! reg-mech
+                           (build-frame-perception 15000 (append probes-64 p-army)
+                                                   (append p-ths-4 (list outer-bat)) '() '()
+                                                   #:supply-used 98 #:supply-cap 140 #:race 'Protoss)
+                           owm-mech int-4b)
+     (check-false (hash-ref (hash-ref (squad-registry-tether-map reg-mech) 0 (hasheq)) 'outer-runby-garrison-active? #f)
+                  "Heavy Mech clade (<65% mobile light) keeps full army together without outer runby split"))
+
+   ;; --------------------------------------------------------------------------
+   ;; W72-P0-4.2: Standoff 3.5s (78f) Forward Spell-Excursion for Casters & >=2 Disabled-Anchor Commit Bonus
+   ;; --------------------------------------------------------------------------
+   (test-case "W72-P0-4.2: Standoff 3.5s (78f) caster excursion projects Viper/Ghost/HT/Raven to cast_range - 0.5t avoiding PD, peels after cast/78f/<60% EHP, and commits main-army on >=2 disabled siege anchors"
+     (define z-ths-ex
+       (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0)
+             (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0)
+             (mk-bldg 'hatchery 32.0 64.0 #:hp 1500.0)))
+     (define drones-ex (mk-many 'drone 50 34.0 34.0 2.0))
+     ;; Main Zerg ground army staging around (64, 48) facing entrenched 6-Siege-Tank + Bio wall @(82, 62) (~22.8t away, inside 16..28t!)
+     (define z-main-ex
+       (append (mk-many 'roach 10 64.0 48.0 1.4)
+               (mk-many 'hydralisk 8 63.0 47.0 1.4)))
+     (define viper-110
+       (hash-set* (mk-unit 'viper 61.0 46.0 #:flying? #t) 'energy 110.0))
+     (define viper-80
+       (hash-set* (mk-unit 'viper 60.5 45.5 #:flying? #t) 'energy 80.0))
+     (define e-tank-line
+       (append (mk-many 'siege-tank-sieged 6 82.0 62.0 1.1)
+               (mk-many 'marine 18 81.0 61.0 1.5)))
+     ;; Place an enemy Missile Turret on the direct upper-left ray @(74.5, 58.0) to verify lateral PD avoidance
+     (define e-pd-turret (list (mk-bldg 'missile-turret 74.5 58.0 #:hp 250.0)))
+     (define owm-ex (mk-owm-summary 12000 'Terran 44.0 2500.0 (hasheq 'orbital-command 3 'factory 3) 3))
+     (define int-ex
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #f
+        #:primary-objective-xy '(82.0 . 62.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 64.0))))
+     (define reg-ex (make-squad-registry))
+     (for ([u (in-list (append z-main-ex (list viper-110 viper-80)))])
+       (hash-set! (squad-registry-tag-owner reg-ex) (hash-ref u 'id) 'main-army))
+
+     ;; Tick 1 (f=12000): main-army holds standoff ('stage) vs 6 Sieged Tanks; both Vipers launch 78f excursion in 'harass-prong-b
+     (define-values (svs-ex1 _ndex1 _hbex1)
+       (step-squad-registry! reg-ex
+                             (build-frame-perception 12000 (append drones-ex z-main-ex (list viper-110 viper-80))
+                                                     z-ths-ex e-tank-line e-pd-turret
+                                                     #:supply-used 112 #:supply-cap 150 #:race 'Zerg)
+                             owm-ex int-ex))
+     (define mv-ex1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ex1))
+     (define hpb-ex1 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-b)) svs-ex1))
+     (check-not-false mv-ex1)
+     (check-equal? (squad-view-state mv-ex1) 'stage "main-army holds standoff ('stage) outside unblinded 6-Tank wall")
+     (check-not-false hpb-ex1 "Charged Vipers (>=75e, >=60% EHP) launch forward excursion in 'harass-prong-b")
+     (check-equal? (sort (squad-view-unit-tags hpb-ex1) <)
+                   (sort (list (hash-ref viper-110 'id) (hash-ref viper-80 'id)) <))
+     (define hpb-sq1 (hash-ref (squad-registry-squads reg-ex) 'harass-prong-b))
+     (define ex-obj-x (squad-record-objective-x hpb-sq1))
+     (define ex-obj-y (squad-record-objective-y hpb-sq1))
+     (define min-d-tank
+       (apply min (map (lambda (tk) (d2 ex-obj-x ex-obj-y (hash-ref tk 'x) (hash-ref tk 'y)))
+                       (take e-tank-line 6))))
+     (check-true (and (>= min-d-tank 7.5) (<= min-d-tank 11.2))
+                 (format "Excursion objective sits inside 8.8..10.5t Cloud/Abduct cast ring (got ~a)" min-d-tank))
+     (check-true (> (d2 ex-obj-x ex-obj-y 74.5 58.0) 8.0)
+                 "Lateral PD-avoidance ray steers Viper excursion outside Missile Turret lethal core")
+
+     ;; Tick 2 (f=12020, <78f): Viper-110 spends energy (35e < 75e) and Viper-80 drops to 40% HP (<60% EHP) -> BOTH peel back immediately!
+     (define viper-110-spent (hash-set* viper-110 'energy 35.0))
+     (define viper-80-hurt (hash-set* viper-80 'hp 55.0 'health 55.0)) ; 55 / 150 = 36.7% < 60%
+     (define-values (svs-ex2 _ndex2 _hbex2)
+       (step-squad-registry! reg-ex
+                             (build-frame-perception 12020 (append drones-ex z-main-ex (list viper-110-spent viper-80-hurt))
+                                                     z-ths-ex e-tank-line e-pd-turret
+                                                     #:supply-used 112 #:supply-cap 150 #:race 'Zerg)
+                             owm-ex int-ex))
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-b)) svs-ex2)
+                  "Cast-spent (<75e) and <60% EHP casters immediately peel out of 'harass-prong-b")
+
+     ;; Tick 3 (f=12100, >45f peel breather): Fresh Raven (>=50e -> 8.8t Matrix) also projects excursion & bounds to 78f!
+     (define reg-rv (make-squad-registry))
+     (define t-main-rv (append (mk-many 'marine 14 64.0 48.0 1.4) (mk-many 'marauder 6 63.0 47.0 1.3)))
+     (define raven-60 (hash-set* (mk-unit 'raven 61.0 46.0 #:flying? #t) 'energy 60.0))
+     (for ([u (in-list t-main-rv)])
+       (hash-set! (squad-registry-tag-owner reg-rv) (hash-ref u 'id) 'main-army))
+     (hash-set! (squad-registry-tag-owner reg-rv) (hash-ref raven-60 'id) 'detectors-support)
+     (define-values (svs-rv1 _ndrv1 _hbrv1)
+       (step-squad-registry! reg-rv
+                             (build-frame-perception 12100 (append t-main-rv (list raven-60))
+                                                     (list (mk-bldg 'orbital-command 32.0 32.0) (mk-bldg 'orbital-command 54.0 32.0))
+                                                     e-tank-line '()
+                                                     #:supply-used 86 #:supply-cap 120 #:race 'Terran)
+                             owm-ex int-ex))
+     (define hpb-rv1 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-b)) svs-rv1))
+     (check-not-false hpb-rv1 ">=50e Raven launches 8.8t Interference Matrix standoff excursion")
+     ;; Advance +82f (> 78f = 3.5s max excursion cap): Raven MUST peel back even if still >=50e!
+     (define-values (svs-rv2 _ndrv2 _hbrv2)
+       (step-squad-registry! reg-rv
+                             (build-frame-perception 12182 (append t-main-rv (list raven-60))
+                                                     (list (mk-bldg 'orbital-command 32.0 32.0) (mk-bldg 'orbital-command 54.0 32.0))
+                                                     e-tank-line '()
+                                                     #:supply-used 86 #:supply-cap 120 #:race 'Terran)
+                             owm-ex int-ex))
+     (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-b)) svs-rv2)
+                  "Standoff caster excursion strictly terminates and peels back after 78f (3.5s) max window")
+
+     ;; Tick 4: >=2 enemy Sieged Tanks Clouded (buff 83) -> main-army immediately receives commit bonus & breaches!
+     (define e-tank-line-clouded
+       (append (map (lambda (tk) (hash-set* tk 'buffs '(83))) (take e-tank-line 3))
+               (drop e-tank-line 3)))
+     (define-values (svs-ex4 _ndex4 _hbex4)
+       (step-squad-registry! reg-ex
+                             (build-frame-perception 12120 (append drones-ex z-main-ex (list viper-110-spent))
+                                                     z-ths-ex e-tank-line-clouded '()
+                                                     #:supply-used 112 #:supply-cap 150 #:race 'Zerg)
+                             owm-ex int-ex))
+     (define mv-ex4 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ex4))
+     (check-equal? (squad-view-state mv-ex4) 'commit
+                   ">=2 Clouded enemy Sieged Tanks release tank-line-suicide-hold? and trigger immediate main-army 'commit"))
+
+   ;; --------------------------------------------------------------------------
+   ;; W72-P1-5.1 & P1-5.3: Pre-10m 4..8-Supply cg2 Bypass Raider & 0% Small-Poke Main-Army Hijack
+   ;; --------------------------------------------------------------------------
+   (test-case "W72-P1-5.1 & 5.3: Pre-10m cg2 bypass raider stays active under outer-siege-regroup?, and <=10-sup outer pokes carve 1.3..1.6x locally with 0% main-army hijack"
+     ;; (A) P1-5.1: <10m (f=9000 < 13440), outer 3rd under 16-sup enemy siege (outer-siege-regroup? = #t),
+     ;; Main & Nat unbreached, total combat supply >= 18 -> 10 Speedlings (5.0 sup) still launch to unwalled enemy outer 3rd!
+     (define z-ths-p1
+       (list (mk-bldg 'lair 32.0 32.0 #:hp 2000.0)
+             (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0)
+             (mk-bldg 'hatchery 32.0 68.0 #:hp 1500.0)))
+     (define drones-p1 (mk-many 'drone 44 33.0 33.0 2.0))
+     (define z-core-p1
+       (append (mk-many 'roach 7 50.0 34.0 1.2)      ; 14.0 sup core near Nat
+               (mk-many 'zergling 10 52.0 36.0 1.2))) ; 5.0 sup Speedlings -> total 19.0 >= 18.0 sup!
+     ;; Enemy 32-supply push sieging outer 3rd @(32, 68) (<0.78x parity -> outer-siege-regroup? = #t) while Main & Nat are >30t unbreached
+     (define e-siege-3rd
+       (append (mk-many 'stalker 8 34.0 74.0 1.2)
+               (mk-many 'immortal 4 35.0 75.0 1.0)))
+     ;; Unwalled enemy 3rd Nexus @(140, 96) far from enemy Main @(160, 160)
+     (define e-unwalled-3rd (list (mk-bldg 'nexus 140.0 96.0 #:hp 1000.0 #:sh 1000.0)))
+     (define owm-p1 (mk-owm-summary 9000 'Protoss 26.0 1800.0 (hasheq 'nexus 3 'gateway 5) 3))
+     (define int-p1
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #t
+        #:primary-objective-xy '(160.0 . 160.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 68.0))))
+     (define reg-p1 (make-squad-registry))
+     (for ([u (in-list z-core-p1)])
+       (hash-set! (squad-registry-tag-owner reg-p1) (hash-ref u 'id) 'main-army))
+     (define-values (svs-p1 _ndp1 _hbp1)
+       (step-squad-registry! reg-p1
+                             (build-frame-perception 9000 (append drones-p1 z-core-p1)
+                                                     z-ths-p1 e-siege-3rd e-unwalled-3rd
+                                                     #:supply-used 72 #:supply-cap 100 #:race 'Zerg)
+                             owm-p1 int-p1
+                             #:ally-upgrades '(metabolic-boost)))
+     (check-true (hash-ref (squad-registry-visited-sweep-pads reg-p1) 'outer-siege-regroup? #f)
+                 "Scenario actively triggers outer-siege-regroup? = #t on outer 3rd")
+     (define hpa-p1 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-p1))
+     (check-not-false hpa-p1 "Pre-10m 4..8-sup Speedling raider pack stays active in 'harass-prong-a despite outer-siege-regroup?")
+     (check-true (and (>= (squad-view-supply hpa-p1) 4.0) (<= (squad-view-supply hpa-p1) 8.0))
+                 (format "Bypass raider supply (~a) sits cleanly inside 4..8 supply band" (squad-view-supply hpa-p1)))
+
+     ;; (B) P1-5.3: 4 Zealots (8.0 <= 10.0 supply) poke Terran 3rd @(38.5, 66.5) while Terran main-army
+     ;; stages at Natural @(58.0, 40.0) (<=22t of Natural @(56.5, 36.5), 32.8t from 3rd poke).
+     ;; Verify local 'home-defense carve (1.3..1.6x threat supply) and 0% main-army objective hijack!
+     (define t-ths-mp
+       (list (mk-bldg 'orbital-command 32.5 32.5 #:hp 1500.0)
+             (mk-bldg 'orbital-command 56.5 36.5 #:hp 1500.0)
+             (mk-bldg 'orbital-command 38.5 66.5 #:hp 1500.0)
+             (mk-bldg 'planetary-fortress 82.5 38.5 #:hp 1500.0)))
+     (define scvs-mp (mk-many 'scv 56 34.0 33.0 2.0))
+     (define t-main-mp
+       (append (mk-many 'marine 18 58.0 40.0 1.5)
+               (mk-many 'marauder 8 58.5 40.5 1.3)
+               (mk-many 'siege-tank-sieged 2 57.0 39.0 0.8))) ; 40.0 sup main-army staging right at Natural!
+     (define e-poke-4z (mk-many 'zealot 4 38.5 66.5 1.0)) ; 8.0 supply <= 10.0 small poke at 3rd!
+     (define owm-mp (mk-owm-summary 11648 'Protoss 48.0 2800.0 (hasheq 'nexus 3 'robotics-facility 1) 3))
+     (define int-mp
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #t
+        #:primary-objective-xy '(143.5 . 165.5)
+        #:defend-bases-xy '((32.5 . 32.5) (56.5 . 36.5) (38.5 . 66.5) (82.5 . 38.5))))
+     (define reg-mp (make-squad-registry))
+     (for ([u (in-list t-main-mp)])
+       (hash-set! (squad-registry-tag-owner reg-mp) (hash-ref u 'id) 'main-army))
+     (define-values (svs-mp _ndmp _hbmp)
+       (step-squad-registry! reg-mp
+                             (build-frame-perception 11648 (append scvs-mp t-main-mp)
+                                                     t-ths-mp e-poke-4z '()
+                                                     #:supply-used 118 #:supply-cap 150 #:race 'Terran)
+                             owm-mp int-mp
+                             #:ally-upgrades '(stimpack combat-shield)))
+     (define mv-mp (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-mp))
+     (define hd-mp (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-mp))
+     (check-not-false mv-mp "main-army remains intact and is NOT dumped into 'home-defense by 4-Zealot poke")
+     (check-not-false hd-mp "Proportional local defenders are carved into 'home-defense against 4-Zealot poke")
+     (check-true (and (>= (squad-view-supply hd-mp) 6.0) (<= (squad-view-supply hd-mp) 13.0))
+                 (format "Local poke carve (~a sup) stays bounded to 1.3..1.6x of 8-sup threat" (squad-view-supply hd-mp)))
+     (define msq-mp (hash-ref (squad-registry-squads reg-mp) 'main-army))
+     (define m-obj-d-to-poke
+       (d2 (squad-record-objective-x msq-mp) (squad-record-objective-y msq-mp) 38.5 66.5))
+     (check-true (> m-obj-d-to-poke 18.0)
+                 (format "0% main-army hijack: main-army objective stays >18.0t away from 4-Zealot poke (got ~a)" m-obj-d-to-poke)))))
 
 (define fails (run-tests w63-squad-registry-suite))
 (if (= fails 0)

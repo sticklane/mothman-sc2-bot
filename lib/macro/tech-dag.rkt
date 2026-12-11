@@ -105,7 +105,21 @@
          zerg-hive-ultra-upgs-due?
          zerg-hive-adrenal-due?
          terran-raven-target-cap
-         zerg-viper-target-cap)
+         zerg-viper-target-cap
+         ZERG-RAVAGER-TECH-CAP
+         ZERG-RAVAGER-SIEGE-LIFT-CAP
+         ZERG-RAVAGER-MAX-GAS-SHARE
+         zerg-lair-or-hive-tech-active?
+         zerg-ravager-siege-break-lift?
+         zerg-ravager-target-cap
+         PROTOSS-SENTRY-GS-MIN-RANGED-SUP
+         protoss-sentry-guardian-shield-target
+         ZERG-MIDGAME-MUTA-MAX-ARMY-SUP
+         zerg-midgame-muta-pack-target
+         zerg-dropperlord-target-cnt
+         zerg-nydus-network-due?
+         PROTOSS-MOTHERSHIP-MIN-SUPPLY
+         protoss-late-skytoss-mothership-due?)
 
 (define DAG-MAX-PREREQ-DEPTH 5) ; physics: max LotV tech tree prerequisite depth (TH -> Pool -> Lair -> Pit -> Hive -> Ultra)
 
@@ -140,6 +154,7 @@
    'colossus         (unit-capability-profile 0.0  20.0 8.0  0.0  #f #f) ; physics: 9t Thermal Lance linear splash vs Light swarms
    'tempest          (unit-capability-profile 0.0  0.0  28.0 0.0  #f #f) ; physics: 10g/13a range outranges Siege Tanks/Libs/Spore/VoidRay
    'sentry           (unit-capability-profile 0.0  4.0  0.0  0.0  #f #f) ; physics: Guardian Shield -2 ranged dmg aura + Force Field
+   'mothership       (unit-capability-profile 12.0 16.0 22.0 0.0  #f #f) ; physics: Mass Recall + Cloaking Field + Time Warp Skytoss hero anchor
    'warp-prism       (unit-capability-profile 0.0  0.0  6.0  0.0  #f #t) ; physics: Phasing warp-in + Immortal/HT drop micro
    'observer         (unit-capability-profile 0.0  0.0  0.0  0.0  #t #f) ; physics: Cloaked mobile detector
    ;; Zerg
@@ -244,6 +259,8 @@
     [(lurker)                '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed)]
     [(observer)              '(observer observer-siege-mode)]
     [(overseer)              '(overseer overseer-siege-mode)]
+    [(overlord-transport dropperlord)
+     '(overlord-transport transport-overlord-cocoon overlord-transport-cocoon dropperlord)]
     [(warp-prism)            '(warp-prism warp-prism-phasing)]
     [else
      (define eqs (sc2-unit-equivalent-syms sym))
@@ -1005,3 +1022,187 @@
            heavy-tank-or-cap-air?)
       ZERG-VIPER-MAXOUT-CAP
       ZERG-VIPER-DEFAULT-CAP))
+
+;; -----------------------------------------------------------------------------
+;; Wave 72 Pro Vespene Budget, Caster Floor & Tech Transition Predicates
+;; -----------------------------------------------------------------------------
+
+(define ZERG-RAVAGER-TECH-CAP           3)     ; pro-data: <= 3 active Ravagers once Lair/Hive tech is active or queued
+(define ZERG-RAVAGER-SIEGE-LIFT-CAP     6)     ; physics: lift to 5..6 Ravagers strictly vs Sentry FF, Bunker/Cannon wall, or pre-Hive >= 3 Tanks w/ 0 Vipers/Lurkers
+(define ZERG-RAVAGER-MAX-GAS-SHARE      0.18)  ; pro-data: <= 18% of Zerg unit vespene allocated to Ravager morphs on Lair/Hive tech
+(define ZERG-RAVAGER-GAS-BASELINE       900.0) ; governor-param: 900G early-Lair unit gas baseline allows initial 2 Ravagers before strict 18% cumulative share
+(define PROTOSS-SENTRY-GS-MIN-RANGED-SUP 12.0) ; physics: >= 12 enemy ranged Bio/Hydra supply triggers Guardian Shield (-2 ranged armor aura)
+(define ZERG-MIDGAME-MUTA-MAX-ARMY-SUP  85.0)  ; pro-data: <= 85 Zerg army supply marks midgame Lair+Spire Mutalisk harass/map-control window
+(define ZERG-DROPPERLORD-MIN-SEC        330.0) ; pro-data: 5:30 Lair timing opens Dropperlord multi-prong bypass vs walled P/T
+(define ZERG-DROPPERLORD-MAX-SEC        570.0) ; pro-data: 5:30..9:30 pre-late-AA Dropperlord harass/drop window
+(define ZERG-NYDUS-MIN-SEC              390.0) ; pro-data: >= 6:30 Lair timing unlocks Nydus Network bypass vs immobile siege/Skytoss turtle
+(define ZERG-NYDUS-MAX-SEC              900.0) ; pro-data: <= 15:00 Lair Nydus bypass window before late Hive Ultralisk/BroodLord siege
+(define PROTOSS-MOTHERSHIP-MIN-SUPPLY   140.0) ; pro-data: >= 140 supply late PvZ Skytoss unlocks 1 Mothership hero anchor
+
+(define ZERG-LAIR-HIVE-TECH-SYMS
+  '(lair hive hydralisk-den lurker-den spire greater-spire infestation-pit ultralisk-cavern))
+
+;; True once Lair/Hive or any Lair/Hive gas-tech branch is active, morphing, or queued.
+(define (zerg-lair-or-hive-tech-active? tot-bldgs [queued-tech-syms '()])
+  (for/or ([ts (in-list ZERG-LAIR-HIVE-TECH-SYMS)])
+    (or (> (count-equivalent-structures tot-bldgs ts) 0)
+        (and (list? queued-tech-syms) (memq ts queued-tech-syms) #t))))
+
+;; True ONLY when Corrosive Bile siege-break lift (5..6 Ravagers) is justified:
+;; active Sentry ForceFields, Bunker/PhotonCannon/PlanetaryFortress wall, or pre-Hive >= 3 sieged Siege Tanks with 0 Vipers/Lurkers.
+(define (zerg-ravager-siege-break-lift? hive-ready? live-vipers live-lurkers
+                                        e-sentries e-static-wall-cnt e-sieged-tanks)
+  (or (>= (exact->inexact e-sentries) 2.0)        ; physics: >= 2 Sentries cast choke Force Fields broken by Corrosive Bile
+      (>= (exact->inexact e-static-wall-cnt) 2.0) ; physics: >= 2 Bunkers/Cannons/PlanetaryFortresses entrench choke wall
+      (and (>= (exact->inexact e-sentries) 1.0)
+           (>= (exact->inexact e-static-wall-cnt) 1.0)) ; physics: Sentry + Bunker/Cannon ramp block
+      (and (not hive-ready?)
+           (<= (+ live-vipers live-lurkers) 0)
+           (>= (exact->inexact e-sieged-tanks) 3.0)))) ; physics: pre-Hive >= 3 sieged Tanks with 0 Vipers/Lurkers requires Corrosive Bile
+
+;; Computes active Zerg Ravager target ceiling enforcing <= 3 & <= 18% cumulative unit gas on Lair/Hive tech,
+;; preserving frontline Roach EHP in ZvZ (Pro 47.7% Roach / 2.9% Ravager at 30-54 supply), and lifting to 5..6 only under siege-break lift.
+(define (zerg-ravager-target-cap enemy-race tot-bldgs queued-tech-syms
+                                 hive-ready? live-roaches live-ravagers prod-ravagers
+                                 total-zerg-unit-gas
+                                 live-vipers live-lurkers
+                                 e-sentries e-static-wall-cnt e-sieged-tanks)
+  (define tech-active? (zerg-lair-or-hive-tech-active? tot-bldgs queued-tech-syms))
+  (define lift?
+    (zerg-ravager-siege-break-lift? hive-ready? live-vipers live-lurkers
+                                    e-sentries e-static-wall-cnt e-sieged-tanks))
+  (cond
+    [lift?
+     (if (or (>= (exact->inexact e-sieged-tanks) 5.0)
+             (>= (exact->inexact e-static-wall-cnt) 3.0)
+             (>= (exact->inexact e-sentries) 3.0))
+         ZERG-RAVAGER-SIEGE-LIFT-CAP
+         5)] ; physics: 5 Ravagers for initial 3-4 Tank / 2-Sentry / 2-wall break, 6 vs heavy entrenched line
+    [tech-active?
+     (define eff-gas-denom (max ZERG-RAVAGER-GAS-BASELINE (exact->inexact total-zerg-unit-gas)))
+     (define max-cum-by-gas
+       (inexact->exact (floor (/ (* ZERG-RAVAGER-MAX-GAS-SHARE eff-gas-denom) 75.0)))) ; sc2-constant: 75G per Ravager morph
+     (define prior-losses (max 0 (- prod-ravagers live-ravagers)))
+     (define gas-rem-cap (max 0 (- max-cum-by-gas prior-losses)))
+     (define zvz-roach-ehp-cap
+       (if (eq? enemy-race 'Zerg)
+           (min ZERG-RAVAGER-TECH-CAP (max 1 (quotient (max 0 (+ live-roaches live-ravagers)) 4))) ; pro-data: ZvZ keeps >= 3:1 Roach:Ravager frontline EHP ratio
+           ZERG-RAVAGER-TECH-CAP))
+     (min ZERG-RAVAGER-TECH-CAP gas-rem-cap zvz-roach-ehp-cap)]
+    [(eq? enemy-race 'Zerg)
+     (min 2 (quotient (max 0 (+ live-roaches live-ravagers)) 4))] ; pro-data: pre-Lair ZvZ 30-54 sup caps Ravagers <= 2 (Pro 2.9% Ravager / 47.7% Roach)
+    [else
+     ZERG-RAVAGER-TECH-CAP]))
+
+;; Guarantees >= 1..2 active Protoss Sentries vs >= 12 enemy ranged Bio/Hydra supply once core DPS squad exists.
+(define (protoss-sentry-guardian-shield-target race enemy-ranged-bio-hydra-sup ally-non-caster-sup defend-rush?)
+  (cond
+    [(not (eq? race 'Protoss)) 0]
+    [(< (exact->inexact enemy-ranged-bio-hydra-sup) PROTOSS-SENTRY-GS-MIN-RANGED-SUP) 0]
+    [(< (exact->inexact ally-non-caster-sup)
+        (if defend-rush? 14.0 8.0)) ; physics: require core DPS squad first (14 sup under defend-rush, 8 sup normal)
+     0]
+    [(and (>= (exact->inexact enemy-ranged-bio-hydra-sup) 24.0) ; pro-data: >= 24 enemy ranged Bio/Hydra supply warrants 2 Sentries
+          (>= (exact->inexact ally-non-caster-sup) 24.0))       ; physics: >= 24 allied combat supply sustains 2 Sentries
+     2]
+    [else 1]))
+
+;; Authorizes a 6..8 (<= 9) midgame Mutalisk harass/map-control pack in ZvT and ZvZ when Spire is ready on Lair (<= 85 army supply)
+;; and enemy anti-air splash (Thor, Archon, Phoenix, >= 4 Widow Mines) is light (<= 1 Thor).
+(define (zerg-midgame-muta-pack-target race enemy-race rdy tot-bldgs ally-army-sup
+                                       live-mutas prod-mutas
+                                       e-thors e-archons e-phoenix e-mines
+                                       e-bcs e-vikings e-libs e-marines e-hydras e-mutas e-static-aa)
+  (cond
+    [(not (eq? race 'Zerg)) 0]
+    [(not (memq enemy-race '(Terran Zerg))) 0]
+    [(<= (count-equivalent-structures rdy 'spire) 0) 0]
+    [(> (+ (count-equivalent-structures tot-bldgs 'hive)
+           (count-equivalent-structures tot-bldgs 'greater-spire)
+           (count-equivalent-structures tot-bldgs 'lurker-den))
+        0) ; pro-data: retire midgame Muta pack once Lurker Den or Hive transitions start
+     0]
+    [(> (exact->inexact ally-army-sup) ZERG-MIDGAME-MUTA-MAX-ARMY-SUP) 0]
+    [(or (> (exact->inexact e-thors) 1.0)      ; physics: >= 2 Thors Javelin splash shreds clumped Mutalisks
+         (>= (exact->inexact e-archons) 1.0)   ; physics: Archon +10 Bio splash hard-counters Mutalisks
+         (>= (exact->inexact e-phoenix) 2.0)   ; physics: >= 2 Phoenix kite Mutalisks out of range
+         (>= (exact->inexact e-mines) 4.0)     ; physics: >= 4 Widow Mines zone Mutalisk flock with 160 AoE splash
+         (>= (exact->inexact e-bcs) 1.0)       ; physics: Battlecruiser requires Corruptors rather than Mutalisks
+         (>= (exact->inexact e-vikings) 6.0)   ; physics: >= 6 Vikings + ground AA saturates airspace
+         (>= (exact->inexact e-libs) 4.0)      ; physics: >= 4 Liberators AA splash punishes clumped Mutalisks
+         (>= (exact->inexact e-marines) 28.0)  ; physics: >= 28 Marines hitscan density saturates midgame Muta pack
+         (>= (exact->inexact e-hydras) 10.0)   ; physics: >= 10 Hydralisks out-DPS midgame Mutalisk pack
+         (>= (exact->inexact e-static-aa) 5.0) ; physics: >= 5 Turrets/Spores locks down mineral-line harass
+         (and (eq? enemy-race 'Zerg)
+              (>= (exact->inexact e-mutas) 4.0) ; physics: enemy already leads by >= 4 Mutas with < 2 own Mutas -> pivot Hydra/Corruptor
+              (< live-mutas 2)))
+     0]
+    [(>= (max live-mutas prod-mutas) 9) 0] ; pro-data: single 6..9 Mutalisk harass/map-control pack ceiling
+    [(and (<= (exact->inexact e-thors) 0.0)
+          (< (exact->inexact e-mines) 2.0)
+          (< (exact->inexact e-marines) 18.0)) ; pro-data: low-AA window scales up to 8-9 Mutalisk pack
+     9]
+    [else 6])) ; pro-data: contested light-AA (1 Thor or 2-3 Mines or 18-27 Marines) caps pack at 6 Mutalisks
+
+;; Authorizes 1..2 Dropperlords (`overlord-transport`, LotV individual ventral-sacs morph 25M/25G) at Lair (5:30..9:30)
+;; vs 2-3 base Protoss/Terran when gas flow is healthy.
+(define (zerg-dropperlord-target-cnt race enemy-race rdy frame enemy-bases
+                                     workers ally-army-sup avail-min avail-gas g-rate-sec
+                                     prod-dropperlords bare-overlords defend-rush?)
+  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS))
+  (cond
+    [(not (eq? race 'Zerg)) 0]
+    [(not (memq enemy-race '(Protoss Terran))) 0]
+    [defend-rush? 0]
+    [(<= (count-equivalent-structures rdy 'lair) 0) 0]
+    [(> (count-equivalent-structures rdy 'hive) 0) 0] ; pro-data: Lair 5:30..8:30/9:30 timing window before Hive transition
+    [(or (< sec ZERG-DROPPERLORD-MIN-SEC) (> sec ZERG-DROPPERLORD-MAX-SEC)) 0]
+    [(> enemy-bases 3) 0] ; pro-data: targets 2- to 3-base walled Protoss/Terran setups
+    [(< workers 38) 0] ; pro-data: >= 38 Drones ensures stable 2-3 base economy before transport morph
+    [(< (exact->inexact ally-army-sup) 16.0) 0] ; physics: >= 16 army supply ensures raid payload + home defense
+    [(<= bare-overlords 0) 0]
+    [(not (or (>= avail-gas 125) ; governor-param: >= 125G bank comfortably funds 25G Dropperlord without pinching tech
+              (and (>= avail-gas 75) (>= (exact->inexact g-rate-sec) 2.2)))) ; physics: >= 75G with >= 2.2 G/s healthy gas flow
+     0]
+    [(< avail-min 125) 0] ; governor-param: >= 125M mineral cushion
+    [(>= prod-dropperlords 2) 0] ; pro-data: <= 2 cumulative Dropperlords per midgame window
+    [(and (>= workers 48) (>= avail-gas 175) (>= (exact->inexact ally-army-sup) 28.0)) ; pro-data: 2nd Dropperlord on 3-base gas
+     2]
+    [else 1]))
+
+;; Authorizes 1 Nydus Network (150M/150G) on Lair (pre-Hive) vs immobile >= 5-Tank or Skytoss/Cannon-wall turtle.
+(define (zerg-nydus-network-due? race enemy-race rdy tot-bldgs frame r-bases enemy-bases workers
+                                 avail-min avail-gas e-tanks e-skytoss-cap e-static-wall defend-rush?)
+  (define sec (/ (exact->inexact frame) SC2-FASTER-FPS))
+  (and (eq? race 'Zerg)
+       (memq enemy-race '(Terran Protoss))
+       (not defend-rush?)
+       (> (count-equivalent-structures rdy 'lair) 0)
+       (= (count-equivalent-structures rdy 'hive) 0) ; pro-data: Lair-stage siege bypass (Hive transitions gas to Viper/Ultra/BL/Seismic)
+       (= (count-equivalent-structures tot-bldgs 'nydus-network) 0)
+       (>= sec ZERG-NYDUS-MIN-SEC)
+       (<= sec ZERG-NYDUS-MAX-SEC) ; pro-data: midgame Lair Nydus window
+       (>= r-bases 3) ; pro-data: >= 3 ready bases supports 150M/150G Nydus Network investment
+       (>= workers 46) ; pro-data: >= 46 Drones 3-base saturation before Nydus bypass tech
+       (>= avail-min 250) ; governor-param: >= 250M covers 150M Nydus Network + 100M production cushion
+       (>= avail-gas 200) ; governor-param: >= 200G covers 150G Nydus Network without locking unit gas
+       (or (>= (exact->inexact e-tanks) 5.0) ; pro-data: >= 5 immobile Siege Tanks invites Nydus backdoor
+           (and (eq? enemy-race 'Protoss)
+                (or (>= (exact->inexact e-skytoss-cap) 3.0) ; pro-data: >= 3 Carriers/Tempests Skytoss turtle invites Nydus swarm bypass
+                    (and (>= (exact->inexact e-skytoss-cap) 2.0)
+                         (>= (exact->inexact e-static-wall) 2.0)) ; physics: Skytoss + >= 2 Cannons/Batteries
+                    (and (<= enemy-bases 3) ; pro-data: <= 3-base entrenched Cannon turtle
+                         (>= (exact->inexact e-static-wall) 4.0))))))) ; physics: >= 4 Cannons/Batteries static wall
+
+;; Authorizes 1 Mothership (400M/400G, 8 sup on Nexus) when Fleet Beacon is ready at >= 140 supply in late PvZ Skytoss.
+(define (protoss-late-skytoss-mothership-due? race enemy-race rdy supply-used
+                                              live-motherships skytoss-air-cnt defend-rush?)
+  (and (eq? race 'Protoss)
+       (eq? enemy-race 'Zerg) ; pro-data: late PvZ Skytoss Mothership cloaking anchor (3.7% Pro PvZ vs 0.0% PvT)
+       (not defend-rush?)
+       (> (count-equivalent-structures rdy 'fleet-beacon) 0)
+       (> (count-equivalent-structures rdy 'nexus) 0)
+       (< live-motherships 1)
+       (>= (exact->inexact supply-used) PROTOSS-MOTHERSHIP-MIN-SUPPLY)
+       (<= (+ (inexact->exact (ceiling (exact->inexact supply-used))) 8) SC2-MAX-SUPPLY) ; sc2-constant: 8 supply cost <= 200 cap
+       (>= skytoss-air-cnt 3))) ; pro-data: >= 3 Carrier/Tempest/VoidRay Skytoss air fleet before 400M/400G Mothership

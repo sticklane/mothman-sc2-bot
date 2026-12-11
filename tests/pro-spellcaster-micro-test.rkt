@@ -1584,7 +1584,188 @@
      (check-equal? (spell-directive-pattern-name (first d-gh-pb)) 'ghost-targeted-or-hurt-pullback)
      (check-true (<= (spell-directive-target-x (first d-gh-pb)) 74.6)
                  (format "Hurt (<80%% HP) Ghost pulls back 5.5t behind x=80.0 frontline (got x=~a)"
-                         (spell-directive-target-x (first d-gh-pb)))))))
+                         (spell-directive-target-x (first d-gh-pb)))))
+
+   ;; --------------------------------------------------------------------------
+   ;; Wave 72 Lane 4 (W72-P0-4): Oracle AA-Contested Revelation / Flank Stasis +
+   ;; 44f 2375 Cooldown, Viper Cloud/Abduct Excursion, Infestor 9t Neural, &
+   ;; Sentry >=3-Ally Engaged Guardian Shield
+   ;; --------------------------------------------------------------------------
+   (test-case "W72-P0-4: Oracle AA-contested Revelation/Stasis peel + 44f 2375 cd, Viper excursion Cloud/Abduct, Infestor 9t Neural, Sentry >=3-ally GS"
+     ;; (a) AA-contested Oracle (>=75e near enemy TownHall <=22t + >=4 workers + >=2 Marines in 10.5t):
+     ;;     bypasses save-for-pulsar-raid?, casts oracle-revelation (2146) <=9.0t, then peels out on next tick!
+     (define cl-ora-rev (make-spell-claims))
+     (define ora-aa-85
+       (mk-unit 'oracle 149.0 156.0 #:id 872001 #:hp 100.0 #:shield 60.0 #:energy 85.0 #:flying? #t))
+     (define e-th-cc (list (mk-bldg 'orbital-command 160.0 156.0 #:id 872099)))
+     (define e-scvs-5 (for/list ([i (in-range 5)])
+                        (mk-unit 'scv 159.0 (+ 154.0 (* 0.8 i)) #:id (+ 872010 i))))
+     (define e-mars-aa2 (list (mk-unit 'marine 157.5 155.4 #:id 872021)
+                              (mk-unit 'marine 157.5 156.6 #:id 872022))) ; 8.52t <= 10.5t, outside 6.5t Marine arc
+     (define d-ora-aa-rev
+       (plan-protoss-spellcaster-micro (list ora-aa-85) (append e-mars-aa2 e-scvs-5)
+                                       #:claims cl-ora-rev #:current-frame 30000
+                                       #:enemy-buildings e-th-cc
+                                       #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0
+                                       #:enemy-base-x 160.0 #:enemy-base-y 156.0))
+     (check-equal? (map spell-directive-ability d-ora-aa-rev) '(oracle-revelation)
+                   "W72-P0-4: >=75e AA-contested Oracle near enemy TownHall casts oracle-revelation instead of dying with unspent energy")
+     (check-true (<= (dist2d 149.0 156.0
+                             (spell-directive-target-x (first d-ora-aa-rev))
+                             (spell-directive-target-y (first d-ora-aa-rev)))
+                     9.01)
+                 "W72-P0-4: AA-contested Oracle Revelation cast point stays <=9.0t so Oracle never flies into AA")
+     (define ora-aa-60
+       (mk-unit 'oracle 149.0 156.0 #:id 872001 #:hp 100.0 #:shield 60.0 #:energy 60.0 #:flying? #t))
+     (define e-mars-revealed
+       (map (lambda (m) (hash-set m 'buffs '(oracle-revelation))) e-mars-aa2))
+     (define e-scvs-revealed
+       (map (lambda (s) (hash-set s 'buffs '(oracle-revelation))) e-scvs-5))
+     (define d-ora-peel1
+       (plan-protoss-spellcaster-micro (list ora-aa-60) (append e-mars-revealed e-scvs-revealed)
+                                       #:claims cl-ora-rev #:current-frame 30008
+                                       #:enemy-buildings e-th-cc
+                                       #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0
+                                       #:enemy-base-x 160.0 #:enemy-base-y 156.0))
+     (check-equal? (length d-ora-peel1) 1)
+     (check-equal? (spell-directive-target-mode (first d-ora-peel1)) 'kite
+                   "W72-P0-4: Immediately after AA-contested Revelation, Oracle peels back out of AA range")
+     (check-true (< (spell-directive-target-x (first d-ora-peel1)) 147.0)
+                 "W72-P0-4: Oracle peel vector moves away from enemy AA shooters toward safe airspace")
+
+     ;; (b) AA-contested Oracle vs static Spore Crawler guarding mineral line (<=10.5t, >=75e):
+     ;;     bypasses save-for-pulsar-raid?, plants flank stasis-ward (2505) at 10..13t outside Spore, then peels!
+     (define cl-ora-sw (make-spell-claims))
+     (define ora-spore-90
+       (mk-unit 'oracle 149.0 156.0 #:id 872002 #:hp 100.0 #:shield 60.0 #:energy 90.0 #:flying? #t))
+     (define e-hatch-spore
+       (list (mk-bldg 'hatchery 160.0 156.0 #:id 872101)
+             (mk-bldg 'spore-crawler 158.5 156.0 #:id 872102 #:hp 400.0 #:max-hp 400.0))) ; 9.5t <= 10.5t, outside 8.5t Spore arc
+     (define e-drones-6
+       (for/list ([i (in-range 6)])
+         (mk-unit 'drone 161.0 (+ 154.0 (* 0.8 i)) #:id (+ 872110 i))))
+     (define d-ora-flank-sw
+       (plan-protoss-spellcaster-micro (list ora-spore-90) e-drones-6
+                                       #:claims cl-ora-sw #:current-frame 30100
+                                       #:enemy-buildings e-hatch-spore
+                                       #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0
+                                       #:enemy-base-x 160.0 #:enemy-base-y 156.0))
+     (check-equal? (map spell-directive-ability d-ora-flank-sw) '(stasis-ward)
+                   "W72-P0-4: >=75e Oracle facing static Spore Crawler plants flank Stasis Ward instead of suiciding")
+     (define sw-x (spell-directive-target-x (first d-ora-flank-sw)))
+     (define sw-y (spell-directive-target-y (first d-ora-flank-sw)))
+     (define d-sw-spore (dist2d 158.5 156.0 sw-x sw-y))
+     (check-true (and (>= d-sw-spore 10.0) (<= d-sw-spore 13.0))
+                 (format "W72-P0-4: Flank Stasis Ward (~a, ~a) must sit 10.0..13.0t outside Spore (got ~at)"
+                         sw-x sw-y d-sw-spore))
+     (define ora-spore-40
+       (mk-unit 'oracle 149.0 156.0 #:id 872002 #:hp 100.0 #:shield 60.0 #:energy 40.0 #:flying? #t))
+     (define d-ora-sw-peel
+       (plan-protoss-spellcaster-micro (list ora-spore-40) e-drones-6
+                                       #:claims cl-ora-sw #:current-frame 30108
+                                       #:enemy-buildings e-hatch-spore
+                                       #:home-x 32.0 #:home-y 32.0 #:natural-x 58.0 #:natural-y 32.0
+                                       #:enemy-base-x 160.0 #:enemy-base-y 156.0))
+     (check-equal? (length d-ora-sw-peel) 1)
+     (check-equal? (spell-directive-target-mode (first d-ora-sw-peel)) 'kite
+                   "W72-P0-4: After planting AA-contested flank Stasis Ward, Oracle immediately peels out of AA range")
+
+     ;; (c) 44f (2.0s) per-Oracle pulsar-beam-on (2375) command cooldown prevents spam when buff 99 is delayed/absent
+     (define cl-beam-cd (make-spell-claims))
+     (define ora-beam-70
+       (hash-set (mk-unit 'oracle 156.0 156.0 #:id 872003 #:energy 70.0 #:flying? #t) 'buffs '()))
+     (define e-uncontested-drones (mk-many 'drone 6 158.0 156.5 1.0))
+     (define e-only-hatch (list (mk-bldg 'hatchery 160.0 160.0 #:id 872199)))
+     (define d-beam-f0
+       (plan-protoss-spellcaster-micro (list ora-beam-70) e-uncontested-drones
+                                       #:claims cl-beam-cd #:current-frame 31000
+                                       #:enemy-buildings e-only-hatch))
+     (check-equal? (map spell-directive-ability d-beam-f0) '(pulsar-beam-on))
+     ;; At +18f (>12f stale grace, <44f cooldown) with buff 99 still absent, 2375 must NOT spam!
+     (define d-beam-f18
+       (plan-protoss-spellcaster-micro (list ora-beam-70) e-uncontested-drones
+                                       #:claims cl-beam-cd #:current-frame 31018
+                                       #:enemy-buildings e-only-hatch))
+     (check-equal? d-beam-f18 '()
+                   "W72-P0-4: 44f pulsar-beam-on cooldown blocks duplicate 2375 spam at +18f when buff 99 is delayed")
+     ;; At +44f, 2375 is ready again
+     (define d-beam-f44
+       (plan-protoss-spellcaster-micro (list ora-beam-70) e-uncontested-drones
+                                       #:claims cl-beam-cd #:current-frame 31044
+                                       #:enemy-buildings e-only-hatch))
+     (check-equal? (map spell-directive-ability d-beam-f44) '(pulsar-beam-on)
+                   "W72-P0-4: pulsar-beam-on re-arms cleanly once 44f (2.0s) cooldown elapses")
+
+     ;; (d) Viper cg3 Standoff Spell-Excursion (main-army 18.0t behind Viper, Viper 9.5..11.0t from enemy siege/capitals):
+     ;;     promptly fires blinding-cloud (2063) on >=2 clumped Tanks and abduct (2067) on HV anchors!
+     (define excursion-hydras-4
+       (for/list ([i (in-range 4)])
+         (mk-unit 'hydralisk 62.0 (+ 78.5 (* 1.0 i)) #:id (+ 872210 i)))) ; 18.0t behind Viper at (80, 80)
+     (define vip-exc-110 (mk-unit 'viper 80.0 80.0 #:id 872201 #:energy 110.0 #:flying? #t))
+     (define vip-exc-85  (mk-unit 'viper 80.0 80.0 #:id 872202 #:energy 85.0  #:flying? #t))
+     (define clumped-tanks-2
+       (list (mk-unit 'siege-tank-sieged 90.8 79.2 #:id 872251)
+             (mk-unit 'siege-tank-sieged 90.8 80.8 #:id 872252))) ; 10.83t from Viper
+     (define d-vip-exc-bc
+       (plan-zerg-spellcaster-micro (cons vip-exc-110 excursion-hydras-4) clumped-tanks-2
+                                    #:ally-buildings (list (mk-bldg 'hatchery 40.0 80.0 #:id 872299 #:hp 1500.0 #:max-hp 1500.0))
+                                    #:current-frame 32000))
+     (check-equal? (map spell-directive-ability d-vip-exc-bc) '(blinding-cloud)
+                   "W72-P0-4: Excursion Viper (army 18t behind) fires Blinding Cloud on >=2 clumped Sieged Tanks without backward leash/Consume")
+     (for ([hv-spec (in-list '((siege-tank-sieged #f 872261)
+                               (colossus          #f 872262)
+                               (tempest           #t 872263)
+                               (carrier           #t 872264)
+                               (immortal          #f 872265)
+                               (thor              #f 872266)
+                               (lurker-burrowed   #f 872267)
+                               (brood-lord        #t 872268)))])
+       (define hsym (first hv-spec))
+       (define hfly? (second hv-spec))
+       (define hid (third hv-spec))
+       (define hv-u (mk-unit hsym 90.5 80.0 #:id hid #:flying? hfly?)) ; 10.5t excursion range
+       (define d-vip-abd
+         (plan-zerg-spellcaster-micro (cons vip-exc-85 excursion-hydras-4) (list hv-u)
+                                      #:current-frame 32100))
+       (check-equal? (map spell-directive-ability d-vip-abd) '(abduct)
+                     (format "W72-P0-4: Excursion Viper (army 18t behind) fires Abduct on ~a at 10.5t" hsym))
+       (check-equal? (spell-directive-target-tag (first d-vip-abd)) hid))
+
+     ;; (e) Infestor Neural Parasite (249) at 8.9t (<=9.0t range) during standoff excursion on HV capital/siege targets
+     (define inf-exc-110 (mk-unit 'infestor 80.0 80.0 #:id 872301 #:energy 110.0))
+     (for ([np-spec (in-list '((thor              400.0 #f 872351)
+                               (battlecruiser     550.0 #t 872352)
+                               (tempest           200.0 #t 872353)
+                               (carrier           300.0 #t 872354)
+                               (colossus          200.0 #f 872355)
+                               (immortal          200.0 #f 872356)
+                               (archon            360.0 #f 872357)
+                               (siege-tank-sieged 175.0 #f 872358)))])
+       (define nsym (first np-spec))
+       (define nhp (second np-spec))
+       (define nfly? (third np-spec))
+       (define nid (fourth np-spec))
+       (define np-tgt (hash 'id nid 'type nsym 'x 88.9 'y 80.0 'hp nhp 'max-hp nhp 'flying? nfly?)) ; 8.9t <= 9.0t!
+       (define d-inf-np
+         (plan-zerg-spellcaster-micro (cons inf-exc-110 excursion-hydras-4) (list np-tgt)
+                                      #:researched-upgrades '(neural-parasite)
+                                      #:current-frame 33000))
+       (check-equal? (map spell-directive-ability d-inf-np) '(neural-parasite)
+                     (format "W72-P0-4: Excursion Infestor fires Neural Parasite (249) on ~a at 8.9t (<=9.0t)" nsym))
+       (check-equal? (spell-directive-target-tag (first d-inf-np)) nid))
+
+     ;; (f) Sentry Guardian Shield (76) fires promptly when >=3 allied combat units are engaged by ranged attackers within 11.0t
+     (define sen-coh (mk-unit 'sentry 50.0 50.0 #:id 872401 #:energy 80.0))
+     (define stalk-coh-3
+       (list (mk-unit 'stalker 56.5 49.2 #:id 872411)
+             (mk-unit 'stalker 56.5 50.0 #:id 872412)
+             (mk-unit 'stalker 56.5 50.8 #:id 872413))) ; 6.5t ahead (>5.0t!), >=3 engaged combat allies
+     (define e-ranged-105 (list (mk-unit 'marine 60.5 50.0 #:id 872491))) ; 10.5t <= 11.0t from Sentry & 4.0t from Stalkers
+     (define d-sen-gs3
+       (plan-protoss-spellcaster-micro (cons sen-coh stalk-coh-3) e-ranged-105
+                                       #:current-frame 34000))
+     (check-equal? (map spell-directive-ability d-sen-gs3) '(guardian-shield)
+                   "W72-P0-4: Sentry fires Guardian Shield when >=3 allied combat units are engaged by ranged enemy within 11.0t"))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

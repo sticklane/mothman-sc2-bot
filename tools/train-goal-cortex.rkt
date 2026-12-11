@@ -26,6 +26,7 @@
 (require file/sha1
          json
          racket/cmdline
+         racket/fasl
          racket/file
          racket/fixnum
          racket/flonum
@@ -44,6 +45,7 @@
          GOAL-PRIOR-B
          (struct-out cortex-sample)
          (struct-out cortex-weights)
+         dormant-row-mask
          simulate-fast-closed-loop-60s
          zero-fire-retreat-window?
          single-patch-evac-collapse-window?
@@ -1162,10 +1164,76 @@
     "/tmp/w52_audit/w50_played_reps"
     "/tmp/w52_audit/w50_reps"
     "/tmp/w53_audit/replays_bundle"
-    "/tmp/w53_audit/w51_reps"))
+    "/tmp/w53_audit/w51_reps"
+    "/tmp/w54_audit/replays_bundle"
+    "/tmp/w54_audit/replays_bundle_w53"
+    "/tmp/w54_audit/w52_reps"
+    "/tmp/w54_audit/w53_reps"
+    "/tmp/w55_audit/replays_bundle"
+    "/tmp/w55_audit/replays_bundle_extra"
+    "/tmp/w55_audit/w54_reps"
+    "/tmp/w56_audit/replays_bundle"
+    "/tmp/w56_audit/replays_bundle_extra"
+    "/tmp/w56_audit/w55_reps"
+    "/tmp/w57_audit/replays_bundle"
+    "/tmp/w57_audit/replays_bundle_extra"
+    "/tmp/w57_audit/w56_reps"
+    "/tmp/w58_audit/replays_bundle"
+    "/tmp/w58_audit/w57_reps"
+    "/tmp/w58_audit/w57u_reps"
+    "/tmp/w59_audit/replays_bundle"
+    "/tmp/w59_audit/w58_reps"
+    "/tmp/w59_audit/w58u_reps"
+    "/tmp/w60_audit/replays_bundle"
+    "/tmp/w60_audit/w59_reps"
+    "/tmp/w60_audit/w59u_reps"
+    "/tmp/w61_audit/replays_bundle"
+    "/tmp/w61_audit/fetch_48458044390"
+    "/tmp/w61_audit/w60_reps"
+    "/tmp/w61_audit/w60u_reps"
+    "/tmp/w62_audit/replays_bundle"
+    "/tmp/w62_audit/replays_bundle_extra"
+    "/tmp/w62_audit/w61_reps"
+    "/tmp/w62_audit/w61u_reps"
+    "/tmp/w63_audit/replays_bundle"
+    "/tmp/w63_audit/replays_bundle_extra"
+    "/tmp/w63_audit/fetch_48505199241"
+    "/tmp/w63_audit/w62_reps"
+    "/tmp/w63_audit/w62u_reps"
+    "/tmp/w64_audit/replays_bundle"
+    "/tmp/w64_audit/w63_reps"
+    "/tmp/w64_audit/w63u_reps"
+    "/tmp/w65_audit/replays_bundle_1"
+    "/tmp/w65_audit/replays_bundle_2"
+    "/tmp/w65_audit/replays_bundle_3"
+    "/tmp/w65_audit/w64_reps"
+    "/tmp/w65_audit/w64u_reps"
+    "/tmp/w66_audit/replays_bundle_1"
+    "/tmp/w66_audit/replays_bundle_2"
+    "/tmp/w66_audit/replays_bundle_3"
+    "/tmp/w66_audit/fetch_48600517546"
+    "/tmp/w66_audit/w65_reps"
+    "/tmp/w66_audit/w65u_reps"
+    "/tmp/w67_audit/replays_bundle_1"
+    "/tmp/w67_audit/replays_bundle_2"
+    "/tmp/w67_audit/replays_bundle_3"
+    "/tmp/w67_audit/w66_reps"
+    "/tmp/w67_audit/w66u_reps"
+    "/tmp/w68_audit/fetch_48683836897"
+    "/tmp/w68_audit/supp_fetch"
+    "/tmp/w68_audit/w66_reps"
+    "/tmp/w69_audit/run_48683836897"
+    "/tmp/w69_audit/run_48685337183"
+    "/tmp/w69_audit/run_fresh"
+    "/tmp/w69_audit/run_fresh2"
+    "/tmp/w69_audit/w67_reps"
+    "/tmp/w69_audit/w68_reps"
+    "/tmp/w71_audit/w68_reps"
+    "/tmp/w71_audit/w69_reps"
+    "/tmp/w71_audit/fetch_w71"))
 
 (define (stage-deduplicated-mothman-replays! prod-dir-or-dirs pro-corpus-dir
-                                             [stage-root "/tmp/w53_audit/mothman_dedup_stage"])
+                                             [stage-root "/tmp/w71_goal_cache/mothman_dedup_stage"])
   (define roots (if (list? prod-dir-or-dirs) prod-dir-or-dirs (list prod-dir-or-dirs)))
   (define pro-hashes (make-hash))
   (when (and pro-corpus-dir (directory-exists? pro-corpus-dir))
@@ -1495,43 +1563,13 @@
 ;; 4. Joint Twin-Critic IQL + Differentiable Q-Ascent + GRPO + Tactical PG Optimizer
 ;; -----------------------------------------------------------------------------
 
-(define (make-init-residual-weights [seed 424242])
-  (define prng (make-pseudo-random-generator))
-  (parameterize ([current-pseudo-random-generator prng])
-    (random-seed seed)
-    (define (rand-flvec n scale)
-      (define v (make-flvector n 0.0))
-      (for ([i (in-range n)])
-        (flvector-set! v i (* scale (- (* 2.0 (random)) 1.0))))
-      v)
-    (define (warm-plus-dormant base-v scale)
-      (define n (flvector-length base-v))
-      (define v (make-flvector n 0.0))
-      (for ([i (in-range n)])
-        (define bv (flvector-ref base-v i))
-        (flvector-set! v i (if (< (abs bv) 1e-4)
-                               (* scale (- (* 2.0 (random)) 1.0))
-                               bv)))
-      v)
-    (cond
-      [(= seed 20261299)
-       (cortex-weights
-        GOAL-PRIOR-W GOAL-PRIOR-B
-        (warm-plus-dormant GOAL-W1 0.0015) (clone-flvec GOAL-B1)
-        (warm-plus-dormant GOAL-W2 0.0015) (clone-flvec GOAL-B2)
-        (warm-plus-dormant GOAL-W3 0.0003) (clone-flvec GOAL-B3))]
-      [(>= seed 20261300)
-       (cortex-weights
-        GOAL-PRIOR-W GOAL-PRIOR-B
-        (rand-flvec (* H1-DIM FEAT-DIM) 0.15) (make-flvector H1-DIM 0.0)
-        (rand-flvec (* H2-DIM H1-DIM) 0.15) (make-flvector H2-DIM 0.0)
-        (rand-flvec (* HEAD-DIM H2-DIM) 0.06) (make-flvector HEAD-DIM 0.0))]
-      [else
-       (cortex-weights
-        GOAL-PRIOR-W GOAL-PRIOR-B
-        (rand-flvec (* H1-DIM FEAT-DIM) 0.08) (make-flvector H1-DIM 0.0)
-        (rand-flvec (* H2-DIM H1-DIM) 0.08) (make-flvector H2-DIM 0.0)
-        (rand-flvec (* HEAD-DIM H2-DIM) 0.01) (make-flvector HEAD-DIM 0.0))])))
+(define (dormant-row-mask w rows cols [thresh 0.01])
+  (for/vector #:length rows ([r (in-range rows)])
+    (define row-off (fx* r cols))
+    (define mx
+      (for/fold ([best 0.0]) ([c (in-range cols)])
+        (flmax best (abs (flvector-ref w (fx+ row-off c))))))
+    (fl< mx thresh)))
 
 (define (clone-flvec v)
   (define n (flvector-length v))
@@ -1551,25 +1589,227 @@
    (clone-flvec (cortex-weights-w3 cw))
    (clone-flvec (cortex-weights-b3 cw))))
 
-(define (adam-step! param grad m v step lr l2-decay beta1 beta2 eps [anchor #f])
+;; Restores attenuated warm H1 rows (`0.01 <= max |w| < 0.08`) into healthy `>= 0.11`
+;; detector amplitude via positive homogeneous `(W1[m,:] * c, B1[m] * c, W2[:,m] / c)` scaling.
+(define (normalize-warm-base-weights base-w1 base-b1 base-w2 base-b2 base-w3 base-b3 dh1 dh2)
+  (define nw1 (clone-flvec base-w1))
+  (define nb1 (clone-flvec base-b1))
+  (define nw2 (clone-flvec base-w2))
+  (define nb2 (clone-flvec base-b2))
+  (define nw3 (clone-flvec base-w3))
+  (define nb3 (clone-flvec base-b3))
+  (for ([m (in-range H1-DIM)]
+        #:when (not (vector-ref dh1 m)))
+    (define row-off (fx* m FEAT-DIM))
+    (define mx
+      (for/fold ([best 0.0]) ([f (in-range FEAT-DIM)])
+        (flmax best (abs (flvector-ref nw1 (fx+ row-off f))))))
+    (when (and (fl>= mx 0.01) (fl< mx 0.08))
+      (define sc (flclamp (fl/ 0.11 (flmax 1e-4 mx)) 1.0 4.0))
+      (for ([f (in-range FEAT-DIM)])
+        (define idx (fx+ row-off f))
+        (flvector-set! nw1 idx (fl* sc (flvector-ref nw1 idx))))
+      (flvector-set! nb1 m (fl* sc (flvector-ref nb1 m)))
+      (for ([j (in-range H2-DIM)]
+            #:when (not (vector-ref dh2 j)))
+        (define w2-idx (fx+ (fx* j H1-DIM) m))
+        (flvector-set! nw2 w2-idx (fl/ (flvector-ref nw2 w2-idx) sc)))))
+  (values nw1 nb1 nw2 nb2 nw3 nb3))
+
+(define (orthogonalize-revived-rows! w rows cols dormant-vec sigma)
+  (define target-l2 (fl* sigma (flsqrt (exact->inexact cols))))
+  (define (zero-mean-unit v)
+    (define mu
+      (fl/ (for/fold ([s 0.0]) ([c (in-range cols)])
+             (fl+ s (flvector-ref v c)))
+           (exact->inexact cols)))
+    (define out (make-flvector cols 0.0))
+    (define nsq
+      (for/fold ([s 0.0]) ([c (in-range cols)])
+        (define d (fl- (flvector-ref v c) mu))
+        (flvector-set! out c d)
+        (fl+ s (fl* d d))))
+    (if (fl> nsq 1e-12)
+        (let ([inv-n (fl/ 1.0 (flsqrt nsq))])
+          (for ([c (in-range cols)])
+            (flvector-set! out c (fl* inv-n (flvector-ref out c))))
+          out)
+        #f))
+  (define active-basis '())
+  (for ([r (in-range rows)]
+        #:when (not (vector-ref dormant-vec r)))
+    (define rv (make-flvector cols 0.0))
+    (define roff (fx* r cols))
+    (for ([c (in-range cols)])
+      (flvector-set! rv c (flvector-ref w (fx+ roff c))))
+    (define uv (zero-mean-unit rv))
+    (when uv (set! active-basis (cons uv active-basis))))
+  (define revived-basis '())
+  (define (project-out! cand basis-list)
+    (for ([b (in-list basis-list)])
+      (define dot
+        (for/fold ([s 0.0]) ([c (in-range cols)])
+          (fl+ s (fl* (flvector-ref cand c) (flvector-ref b c)))))
+      (for ([c (in-range cols)])
+        (flvector-set! cand c (fl- (flvector-ref cand c) (fl* dot (flvector-ref b c)))))))
+  (for ([r (in-range rows)]
+        #:when (vector-ref dormant-vec r))
+    (define cand (make-flvector cols 0.0))
+    (for ([c (in-range cols)])
+      (flvector-set! cand c (- (* 2.0 (random)) 1.0)))
+    (define cand-full (clone-flvec cand))
+    (project-out! cand-full active-basis)
+    (project-out! cand-full revived-basis)
+    (define u-opt
+      (or (zero-mean-unit cand-full)
+          (begin
+            (project-out! cand revived-basis)
+            (zero-mean-unit cand))))
+    (define u-final
+      (or u-opt
+          (let ([fb (make-flvector cols 0.0)])
+            (flvector-set! fb (modulo r cols) 1.0)
+            (flvector-set! fb (modulo (add1 r) cols) -1.0)
+            (zero-mean-unit fb))))
+    (set! revived-basis (cons u-final revived-basis))
+    (define roff (fx* r cols))
+    (for ([c (in-range cols)])
+      (flvector-set! w (fx+ roff c) (fl* target-l2 (flvector-ref u-final c))))))
+
+(define (make-init-residual-weights [seed 424242]
+                                    #:base-w1 [base-w1 GOAL-W1]
+                                    #:base-b1 [base-b1 GOAL-B1]
+                                    #:base-w2 [base-w2 GOAL-W2]
+                                    #:base-b2 [base-b2 GOAL-B2]
+                                    #:base-w3 [base-w3 GOAL-W3]
+                                    #:base-b3 [base-b3 GOAL-B3])
+  (define prng (make-pseudo-random-generator))
+  (parameterize ([current-pseudo-random-generator prng])
+    (random-seed seed)
+    (define (rand-flvec n scale)
+      (define v (make-flvector n 0.0))
+      (for ([i (in-range n)])
+        (flvector-set! v i (* scale (- (* 2.0 (random)) 1.0))))
+      v)
+    (cond
+      [(= seed 20261299)
+       (define dh1 (dormant-row-mask base-w1 H1-DIM FEAT-DIM 0.01))
+       (define dh2 (dormant-row-mask base-w2 H2-DIM H1-DIM 0.01))
+       (define-values (w1 b1 w2 b2 w3 b3)
+         (normalize-warm-base-weights base-w1 base-b1 base-w2 base-b2 base-w3 base-b3 dh1 dh2))
+       ;; Revive dormant H1 rows orthogonally (`sigma_1 = 0.174`) + `W2[j, m] ~ Uniform(-0.025, +0.025)`
+       (orthogonalize-revived-rows! w1 H1-DIM FEAT-DIM dh1 0.174)
+       (for ([m (in-range H1-DIM)]
+             #:when (vector-ref dh1 m))
+         (flvector-set! b1 m 0.0)
+         (for ([j (in-range H2-DIM)]
+               #:when (not (vector-ref dh2 j)))
+           (flvector-set! w2 (fx+ (fx* j H1-DIM) m) (* 0.025 (- (* 2.0 (random)) 1.0)))))
+       ;; Revive dormant H2 rows orthogonally (`sigma_2 = 0.14`) + `W3[k, j] ~ Uniform(-0.015, +0.015)`
+       (orthogonalize-revived-rows! w2 H2-DIM H1-DIM dh2 0.14)
+       (for ([j (in-range H2-DIM)]
+             #:when (vector-ref dh2 j))
+         (flvector-set! b2 j 0.0)
+         (for ([k (in-range HEAD-DIM)])
+           (flvector-set! w3 (fx+ (fx* k H2-DIM) j) (* 0.015 (- (* 2.0 (random)) 1.0)))))
+       (cortex-weights GOAL-PRIOR-W GOAL-PRIOR-B w1 b1 w2 b2 w3 b3)]
+      [(>= seed 20261300)
+       (cortex-weights
+        GOAL-PRIOR-W GOAL-PRIOR-B
+        (rand-flvec (* H1-DIM FEAT-DIM) 0.15) (make-flvector H1-DIM 0.0)
+        (rand-flvec (* H2-DIM H1-DIM) 0.15) (make-flvector H2-DIM 0.0)
+        (rand-flvec (* HEAD-DIM H2-DIM) 0.06) (make-flvector HEAD-DIM 0.0))]
+      [else
+       (cortex-weights
+        GOAL-PRIOR-W GOAL-PRIOR-B
+        (rand-flvec (* H1-DIM FEAT-DIM) 0.08) (make-flvector H1-DIM 0.0)
+        (rand-flvec (* H2-DIM H1-DIM) 0.08) (make-flvector H2-DIM 0.0)
+        (rand-flvec (* HEAD-DIM H2-DIM) 0.01) (make-flvector HEAD-DIM 0.0))])))
+
+(define (adam-step! param grad m v step lr l2-decay beta1 beta2 eps
+                    [anchor #f] [l2-vec #f] [lr-mult-vec #f])
   (define b1-corr (- 1.0 (expt beta1 step)))
   (define b2-corr (- 1.0 (expt beta2 step)))
   (define n (flvector-length param))
   (for ([i (in-range n)])
     (define p (flvector-ref param i))
     (define p0 (if anchor (flvector-ref anchor i) 0.0))
-    (define g (fl+ (flvector-ref grad i) (fl* l2-decay (fl- p p0))))
+    (define eff-l2 (if l2-vec (flvector-ref l2-vec i) l2-decay))
+    (define eff-lr (if lr-mult-vec (fl* lr (flvector-ref lr-mult-vec i)) lr))
+    (define g (fl+ (flvector-ref grad i) (fl* eff-l2 (fl- p p0))))
     (define mi (fl+ (fl* beta1 (flvector-ref m i)) (fl* (fl- 1.0 beta1) g)))
     (define vi (fl+ (fl* beta2 (flvector-ref v i)) (fl* (fl- 1.0 beta2) (fl* g g))))
     (flvector-set! m i mi)
     (flvector-set! v i vi)
     (define m-hat (fl/ mi b1-corr))
     (define v-hat (fl/ vi b2-corr))
-    (flvector-set! param i (fl- p (fl* lr (fl/ m-hat (fl+ (flsqrt v-hat) eps)))))))
+    (flvector-set! param i (fl- p (fl* eff-lr (fl/ m-hat (fl+ (flsqrt v-hat) eps)))))))
 
 (define (zero-flvec! v)
   (for ([i (in-range (flvector-length v))])
     (flvector-set! v i 0.0)))
+
+(define (build-revival-subspace-masks base-w1 base-b1 base-w2 base-b2 base-w3 base-b3 l2-warm)
+  (define dh1 (dormant-row-mask base-w1 H1-DIM FEAT-DIM 0.01))
+  (define dh2 (dormant-row-mask base-w2 H2-DIM H1-DIM 0.01))
+  (define-values (nw1 nb1 nw2 nb2 nw3 nb3)
+    (normalize-warm-base-weights base-w1 base-b1 base-w2 base-b2 base-w3 base-b3 dh1 dh2))
+  (define l2-rev 0.0004)
+  (define lrm-rev 3.5)
+
+  (define aw1 (make-flvector (* H1-DIM FEAT-DIM) 0.0))
+  (define l2v-w1 (make-flvector (* H1-DIM FEAT-DIM) l2-warm))
+  (define lrm-w1 (make-flvector (* H1-DIM FEAT-DIM) 1.0))
+  (define ab1 (make-flvector H1-DIM 0.0))
+  (define l2v-b1 (make-flvector H1-DIM (* 0.2 l2-warm)))
+  (define lrm-b1 (make-flvector H1-DIM 1.0))
+  (for ([m (in-range H1-DIM)])
+    (define rev? (vector-ref dh1 m))
+    (flvector-set! ab1 m (if rev? 0.0 (flvector-ref nb1 m)))
+    (flvector-set! l2v-b1 m (* 0.2 (if rev? l2-rev l2-warm)))
+    (flvector-set! lrm-b1 m (if rev? lrm-rev 1.0))
+    (define roff (fx* m FEAT-DIM))
+    (for ([f (in-range FEAT-DIM)])
+      (define idx (fx+ roff f))
+      (flvector-set! aw1 idx (if rev? 0.0 (flvector-ref nw1 idx)))
+      (flvector-set! l2v-w1 idx (if rev? l2-rev l2-warm))
+      (flvector-set! lrm-w1 idx (if rev? lrm-rev 1.0))))
+
+  (define aw2 (make-flvector (* H2-DIM H1-DIM) 0.0))
+  (define l2v-w2 (make-flvector (* H2-DIM H1-DIM) l2-warm))
+  (define lrm-w2 (make-flvector (* H2-DIM H1-DIM) 1.0))
+  (define ab2 (make-flvector H2-DIM 0.0))
+  (define l2v-b2 (make-flvector H2-DIM (* 0.2 l2-warm)))
+  (define lrm-b2 (make-flvector H2-DIM 1.0))
+  (for ([j (in-range H2-DIM)])
+    (define rev-j? (vector-ref dh2 j))
+    (flvector-set! ab2 j (if rev-j? 0.0 (flvector-ref nb2 j)))
+    (flvector-set! l2v-b2 j (* 0.2 (if rev-j? l2-rev l2-warm)))
+    (flvector-set! lrm-b2 j (if rev-j? lrm-rev 1.0))
+    (define roff (fx* j H1-DIM))
+    (for ([m (in-range H1-DIM)])
+      (define idx (fx+ roff m))
+      (define rev? (or rev-j? (vector-ref dh1 m)))
+      (flvector-set! aw2 idx (if rev? 0.0 (flvector-ref nw2 idx)))
+      (flvector-set! l2v-w2 idx (if rev? l2-rev l2-warm))
+      (flvector-set! lrm-w2 idx (if rev? lrm-rev 1.0))))
+
+  (define aw3 (make-flvector (* HEAD-DIM H2-DIM) 0.0))
+  (define l2v-w3 (make-flvector (* HEAD-DIM H2-DIM) (* 0.85 l2-warm)))
+  (define lrm-w3 (make-flvector (* HEAD-DIM H2-DIM) 1.0))
+  (for ([k (in-range HEAD-DIM)])
+    (define roff (fx* k H2-DIM))
+    (for ([j (in-range H2-DIM)])
+      (define idx (fx+ roff j))
+      (define rev-j? (vector-ref dh2 j))
+      (flvector-set! aw3 idx (if rev-j? 0.0 (flvector-ref nw3 idx)))
+      (flvector-set! l2v-w3 idx (* 0.85 (if rev-j? l2-rev l2-warm)))
+      (flvector-set! lrm-w3 idx (if rev-j? lrm-rev 1.0))))
+
+  (define ab3 (clone-flvec nb3))
+  (values aw1 ab1 aw2 ab2 aw3 ab3
+          l2v-w1 l2v-b1 l2v-w2 l2v-b2 l2v-w3
+          lrm-w1 lrm-b1 lrm-w2 lrm-b2 lrm-w3))
 
 (define (train-goal-cortex-weights train-samples val-samples
                                    #:iql-critics [iql-critics #f]
@@ -1586,6 +1826,7 @@
                                    #:l2 [l2-decay 0.0018]
                                    #:num-restarts [num-restarts 1]
                                    #:init-seed-base [init-seed-base 20261205]
+                                   #:base-model [base-mdl #f]
                                    #:verbose? [verbose? #t])
   (define zero-cw
     (cortex-weights GOAL-PRIOR-W GOAL-PRIOR-B
@@ -1700,17 +1941,28 @@
   (define train-vec (list->vector train-samples))
   (define n-train (vector-length train-vec))
 
+  (define base-w1 (if base-mdl (rl-cortex-model-w1 base-mdl) GOAL-W1))
+  (define base-b1 (if base-mdl (rl-cortex-model-b1 base-mdl) GOAL-B1))
+  (define base-w2 (if base-mdl (rl-cortex-model-w2 base-mdl) GOAL-W2))
+  (define base-b2 (if base-mdl (rl-cortex-model-b2 base-mdl) GOAL-B2))
+  (define base-w3 (if base-mdl (rl-cortex-model-w3 base-mdl) GOAL-W3))
+  (define base-b3 (if base-mdl (rl-cortex-model-b3 base-mdl) GOAL-B3))
+
   (for ([restart-idx (in-range (max 1 num-restarts))])
     (define init-seed (+ init-seed-base (* 31 restart-idx)))
     (define shuf-seed (+ 133730 (* 97 restart-idx)))
-    (define cw (make-init-residual-weights init-seed))
+    (define cw
+      (make-init-residual-weights init-seed
+                                  #:base-w1 base-w1 #:base-b1 base-b1
+                                  #:base-w2 base-w2 #:base-b2 base-b2
+                                  #:base-w3 base-w3 #:base-b3 base-b3))
     (define use-anchor? (= init-seed 20261299))
-    (define aw1 (and use-anchor? GOAL-W1))
-    (define ab1 (and use-anchor? GOAL-B1))
-    (define aw2 (and use-anchor? GOAL-W2))
-    (define ab2 (and use-anchor? GOAL-B2))
-    (define aw3 (and use-anchor? GOAL-W3))
-    (define ab3 (and use-anchor? GOAL-B3))
+    (define-values (aw1 ab1 aw2 ab2 aw3 ab3
+                    l2v-w1 l2v-b1 l2v-w2 l2v-b2 l2v-w3
+                    lrm-w1 lrm-b1 lrm-w2 lrm-b2 lrm-w3)
+      (if use-anchor?
+          (build-revival-subspace-masks base-w1 base-b1 base-w2 base-b2 base-w3 base-b3 l2-decay)
+          (values #f #f #f #f #f #f #f #f #f #f #f #f #f #f #f #f)))
     (for ([v (in-list (list mw1 vw1 mb1 vb1 mw2 vw2 mb2 vb2 mw3 vw3 mb3 vb3))])
       (zero-flvec! v))
     (define run-best-obj (+ prior-val-loss (* 0.48 prior-pg-val-loss)))
@@ -1805,11 +2057,11 @@
                 (flvector-set! v i (fl* inv-bw (flvector-ref v i)))))
 
             (set! step (add1 step))
-            (adam-step! w1 gw1 mw1 vw1 step lr l2-decay 0.9 0.999 1e-8 aw1)
-            (adam-step! b1 gb1 mb1 vb1 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1)
-            (adam-step! w2 gw2 mw2 vw2 step lr l2-decay 0.9 0.999 1e-8 aw2)
-            (adam-step! b2 gb2 mb2 vb2 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2)
-            (adam-step! w3 gw3 mw3 vw3 step lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3)
+            (adam-step! w1 gw1 mw1 vw1 step lr l2-decay 0.9 0.999 1e-8 aw1 l2v-w1 lrm-w1)
+            (adam-step! b1 gb1 mb1 vb1 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1 l2v-b1 lrm-b1)
+            (adam-step! w2 gw2 mw2 vw2 step lr l2-decay 0.9 0.999 1e-8 aw2 l2v-w2 lrm-w2)
+            (adam-step! b2 gb2 mb2 vb2 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2 l2v-b2 lrm-b2)
+            (adam-step! w3 gw3 mw3 vw3 step lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3 l2v-w3 lrm-w3)
             (adam-step! b3 gb3 mb3 vb3 step lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab3)
 
             ;; 2. Interleaved Analytical Tactical Policy-Gradient Step (`L_SAC-PG`)
@@ -1867,11 +2119,11 @@
                   (flvector-set! v i (fl* inv-pgw (flvector-ref v i)))))
               (set! step (add1 step))
               (define pg-lr (* 0.65 lr))
-              (adam-step! w1 gw1 mw1 vw1 step pg-lr l2-decay 0.9 0.999 1e-8 aw1)
-              (adam-step! b1 gb1 mb1 vb1 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1)
-              (adam-step! w2 gw2 mw2 vw2 step pg-lr l2-decay 0.9 0.999 1e-8 aw2)
-              (adam-step! b2 gb2 mb2 vb2 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2)
-              (adam-step! w3 gw3 mw3 vw3 step pg-lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3)
+              (adam-step! w1 gw1 mw1 vw1 step pg-lr l2-decay 0.9 0.999 1e-8 aw1 l2v-w1 lrm-w1)
+              (adam-step! b1 gb1 mb1 vb1 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1 l2v-b1 lrm-b1)
+              (adam-step! w2 gw2 mw2 vw2 step pg-lr l2-decay 0.9 0.999 1e-8 aw2 l2v-w2 lrm-w2)
+              (adam-step! b2 gb2 mb2 vb2 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2 l2v-b2 lrm-b2)
+              (adam-step! w3 gw3 mw3 vw3 step pg-lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3 l2v-w3 lrm-w3)
               (adam-step! b3 gb3 mb3 vb3 step pg-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab3))
 
             ;; 3. Interleaved Off-Policy Twin-Critic Q-Ascent (`TD3+BC / SAC-N` over training states)
@@ -1910,11 +2162,11 @@
                   (flvector-set! v i (fl* inv-qn (flvector-ref v i)))))
               (set! step (add1 step))
               (define q-lr (* 0.50 lr))
-              (adam-step! w1 gw1 mw1 vw1 step q-lr l2-decay 0.9 0.999 1e-8 aw1)
-              (adam-step! b1 gb1 mb1 vb1 step q-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1)
-              (adam-step! w2 gw2 mw2 vw2 step q-lr l2-decay 0.9 0.999 1e-8 aw2)
-              (adam-step! b2 gb2 mb2 vb2 step q-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2)
-              (adam-step! w3 gw3 mw3 vw3 step q-lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3)
+              (adam-step! w1 gw1 mw1 vw1 step q-lr l2-decay 0.9 0.999 1e-8 aw1 l2v-w1 lrm-w1)
+              (adam-step! b1 gb1 mb1 vb1 step q-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab1 l2v-b1 lrm-b1)
+              (adam-step! w2 gw2 mw2 vw2 step q-lr l2-decay 0.9 0.999 1e-8 aw2 l2v-w2 lrm-w2)
+              (adam-step! b2 gb2 mb2 vb2 step q-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab2 l2v-b2 lrm-b2)
+              (adam-step! w3 gw3 mw3 vw3 step q-lr (* 0.85 l2-decay) 0.9 0.999 1e-8 aw3 l2v-w3 lrm-w3)
               (adam-step! b3 gb3 mb3 vb3 step q-lr (* 0.2 l2-decay) 0.9 0.999 1e-8 ab3))
 
             (bloop end)))
@@ -1953,7 +2205,7 @@
   (values best-cw prior-val-loss best-val-bce))
 
 ;; -----------------------------------------------------------------------------
-;; 5. Emit Trained Policy + `Phi_theta` Potential Flvectors to `goal-cortex-weights.rkt`
+;; 5. Emit Trained Policy, `Phi_theta` Potential & Twin-IQL Critics to `goal-cortex-weights.rkt`
 ;; -----------------------------------------------------------------------------
 
 (define (format-flvector-def name v cols comment-tag)
@@ -1975,9 +2227,27 @@
    (string-join lines "\n")
    "))\n"))
 
+(define (count-active-rows w rows cols thresh)
+  (for/sum ([r (in-range rows)])
+    (define roff (fx* r cols))
+    (define mx
+      (for/fold ([best 0.0]) ([c (in-range cols)])
+        (flmax best (abs (flvector-ref w (fx+ roff c))))))
+    (if (fl>= mx thresh) 1 0)))
+
 (define (write-goal-cortex-weights-file! out-path cw meta-summary
-                                         #:phi-model [phi-opt #f])
+                                         #:phi-model [phi-opt #f]
+                                         #:iql-model [iql-opt #f])
+  (define active-h1 (count-active-rows (cortex-weights-w1 cw) H1-DIM FEAT-DIM 0.08))
+  (define active-h2 (count-active-rows (cortex-weights-w2 cw) H2-DIM H1-DIM 0.02))
+  (unless (= active-h1 H1-DIM)
+    (error 'write-goal-cortex-weights-file!
+           "Expected 32/32 active GOAL-W1 rows (max |w| >= 0.08), got ~a/32" active-h1))
+  (unless (= active-h2 H2-DIM)
+    (error 'write-goal-cortex-weights-file!
+           "Expected 32/32 active GOAL-W2 rows (max |w| >= 0.02), got ~a/32" active-h2))
   (define phi (or phi-opt (make-live-potential-model)))
+  (define iql (or iql-opt (make-init-iql-twin-critics)))
   (define content
     (string-append
      "#lang racket/base\n\n"
@@ -1998,8 +2268,25 @@
      "         GOAL-PHI-W1\n"
      "         GOAL-PHI-B1\n"
      "         GOAL-PHI-W2\n"
-     "         GOAL-PHI-B2)\n\n"
-     ";; Trained Goal-Activation Cortex & IQ-Learn Potential Weights (" meta-summary ")\n"
+     "         GOAL-PHI-B2\n"
+     "         GOAL-IQL-CRITIC-HIDDEN-DIM\n"
+     "         GOAL-IQL-VAL-SCALE\n"
+     "         GOAL-IQL-Q1-W1\n"
+     "         GOAL-IQL-Q1-B1\n"
+     "         GOAL-IQL-Q1-W2\n"
+     "         GOAL-IQL-Q1-WLIN\n"
+     "         GOAL-IQL-Q1-B2\n"
+     "         GOAL-IQL-Q2-W1\n"
+     "         GOAL-IQL-Q2-B1\n"
+     "         GOAL-IQL-Q2-W2\n"
+     "         GOAL-IQL-Q2-WLIN\n"
+     "         GOAL-IQL-Q2-B2\n"
+     "         GOAL-IQL-V-W1\n"
+     "         GOAL-IQL-V-B1\n"
+     "         GOAL-IQL-V-W2\n"
+     "         GOAL-IQL-V-WLIN\n"
+     "         GOAL-IQL-V-B2)\n\n"
+     ";; Trained Goal-Activation Cortex, IQ-Learn Potential & Twin-IQL Critic Weights (" meta-summary ")\n"
      "(define GOAL-HIDDEN1-DIM 32) ; governor-param: hidden layer 1 width\n"
      "(define GOAL-HIDDEN2-DIM 32) ; governor-param: hidden layer 2 width\n\n"
      (format-flvector-def "GOAL-W-PRIOR" (cortex-weights-w-prior cw) 8 "physics: 10x28 prior backbone")
@@ -2028,10 +2315,111 @@
      "\n"
      (format-flvector-def "GOAL-PHI-W2" (pro-potential-model-w2 phi) 8 "pro-data: 24 IQ-Learn potential output weights")
      "\n"
-     "(define GOAL-PHI-B2 " (~r (pro-potential-model-b2 phi) #:precision '(= 6)) ") ; pro-data: IQ-Learn potential residual bias\n"))
+     "(define GOAL-PHI-B2 " (~r (pro-potential-model-b2 phi) #:precision '(= 6)) ") ; pro-data: IQ-Learn potential residual bias\n\n"
+     "(define GOAL-IQL-CRITIC-HIDDEN-DIM 32) ; governor-param: Twin-IQL critic hidden layer width\n"
+     "(define GOAL-IQL-VAL-SCALE 1.600000) ; physics: Twin-IQL bounded discounted value scale\n\n"
+     (format-flvector-def "GOAL-IQL-Q1-W1" (iql-twin-critic-system-q1-w1 iql) 8 "pro-data: 32x38 Twin-IQL Q1 hidden weights")
+     "\n"
+     (format-flvector-def "GOAL-IQL-Q1-B1" (iql-twin-critic-system-q1-b1 iql) 8 "pro-data: 32 Twin-IQL Q1 hidden biases")
+     "\n"
+     (format-flvector-def "GOAL-IQL-Q1-W2" (iql-twin-critic-system-q1-w2 iql) 8 "pro-data: 32 Twin-IQL Q1 output weights")
+     "\n"
+     (format-flvector-def "GOAL-IQL-Q1-WLIN" (iql-twin-critic-system-q1-wlin iql) 8 "pro-data: 38 Twin-IQL Q1 linear skip weights")
+     "\n"
+     "(define GOAL-IQL-Q1-B2 " (~r (flvector-ref (iql-twin-critic-system-q1-b2 iql) 0) #:precision '(= 6)) ") ; pro-data: Twin-IQL Q1 output bias\n\n"
+     (format-flvector-def "GOAL-IQL-Q2-W1" (iql-twin-critic-system-q2-w1 iql) 8 "pro-data: 32x38 Twin-IQL Q2 hidden weights")
+     "\n"
+     (format-flvector-def "GOAL-IQL-Q2-B1" (iql-twin-critic-system-q2-b1 iql) 8 "pro-data: 32 Twin-IQL Q2 hidden biases")
+     "\n"
+     (format-flvector-def "GOAL-IQL-Q2-W2" (iql-twin-critic-system-q2-w2 iql) 8 "pro-data: 32 Twin-IQL Q2 output weights")
+     "\n"
+     (format-flvector-def "GOAL-IQL-Q2-WLIN" (iql-twin-critic-system-q2-wlin iql) 8 "pro-data: 38 Twin-IQL Q2 linear skip weights")
+     "\n"
+     "(define GOAL-IQL-Q2-B2 " (~r (flvector-ref (iql-twin-critic-system-q2-b2 iql) 0) #:precision '(= 6)) ") ; pro-data: Twin-IQL Q2 output bias\n\n"
+     (format-flvector-def "GOAL-IQL-V-W1" (iql-twin-critic-system-v-w1 iql) 8 "pro-data: 32x28 Twin-IQL V_psi hidden weights")
+     "\n"
+     (format-flvector-def "GOAL-IQL-V-B1" (iql-twin-critic-system-v-b1 iql) 8 "pro-data: 32 Twin-IQL V_psi hidden biases")
+     "\n"
+     (format-flvector-def "GOAL-IQL-V-W2" (iql-twin-critic-system-v-w2 iql) 8 "pro-data: 32 Twin-IQL V_psi output weights")
+     "\n"
+     (format-flvector-def "GOAL-IQL-V-WLIN" (iql-twin-critic-system-v-wlin iql) 8 "pro-data: 28 Twin-IQL V_psi linear skip weights")
+     "\n"
+     "(define GOAL-IQL-V-B2 " (~r (flvector-ref (iql-twin-critic-system-v-b2 iql) 0) #:precision '(= 6)) ") ; pro-data: Twin-IQL V_psi output bias\n"))
   (call-with-output-file out-path
     (lambda (out) (display content out))
     #:exists 'truncate/replace))
+
+;; Fast `.fasl` dataset cache serializer/deserializer for transparent RL structs
+(define (encode-fasl-item x)
+  (cond
+    [(cortex-sample? x)        (cons 'cs  (cdr (vector->list (struct->vector x))))]
+    [(tactical-pg-scenario? x) (cons 'pg  (cdr (vector->list (struct->vector x))))]
+    [(rl-trajectory-window? x) (cons 'rw  (cdr (vector->list (struct->vector x))))]
+    [(pro-potential-model? x)  (cons 'phi (cdr (vector->list (struct->vector x))))]
+    [(iql-twin-critic-system? x) (cons 'iql (cdr (vector->list (struct->vector x))))]
+    [else x]))
+
+(define (decode-fasl-item x)
+  (if (and (pair? x) (symbol? (car x)))
+      (case (car x)
+        [(cs)  (apply cortex-sample (cdr x))]
+        [(pg)  (apply tactical-pg-scenario (cdr x))]
+        [(rw)  (apply rl-trajectory-window (cdr x))]
+        [(phi) (apply pro-potential-model (cdr x))]
+        [(iql) (apply iql-twin-critic-system (cdr x))]
+        [else x])
+      x))
+
+(define (save-dataset-cache-fasl! cache-path train-set val-set pg-tr pg-va all-pg mm-all ds-meta)
+  (make-parent-directory* cache-path)
+  (define stripped-meta
+    (for/hash ([(k v) (in-hash ds-meta)]
+               #:when (not (memq k '(specs_ht pd_meta))))
+      (values k
+              (cond
+                [(or (pro-potential-model? v) (iql-twin-critic-system? v))
+                 (encode-fasl-item v)]
+                [(and (list? v) (pair? v) (rl-trajectory-window? (car v)))
+                 (map encode-fasl-item v)]
+                [else v]))))
+  (define payload
+    (vector 'w71-goal-dataset-v1
+            (map encode-fasl-item train-set)
+            (map encode-fasl-item val-set)
+            (map encode-fasl-item pg-tr)
+            (map encode-fasl-item pg-va)
+            (map encode-fasl-item all-pg)
+            (map encode-fasl-item mm-all)
+            stripped-meta))
+  (call-with-output-file cache-path
+    (lambda (out) (s-exp->fasl payload out))
+    #:exists 'truncate/replace))
+
+(define (load-dataset-cache-fasl cache-path pro-deep-path)
+  (define payload (call-with-input-file cache-path fasl->s-exp))
+  (unless (and (vector? payload)
+               (= (vector-length payload) 8)
+               (eq? (vector-ref payload 0) 'w71-goal-dataset-v1))
+    (error 'load-dataset-cache-fasl "Invalid dataset cache payload in ~a" cache-path))
+  (define-values (specs-ht pd-meta _live?) (load-pro-deep-specs pro-deep-path))
+  (define raw-meta (vector-ref payload 7))
+  (define decoded-meta
+    (for/fold ([ht (hash 'specs_ht specs-ht 'pd_meta pd-meta)])
+              ([(k v) (in-hash raw-meta)])
+      (hash-set ht k
+                (cond
+                  [(and (pair? v) (memq (car v) '(phi iql)))
+                   (decode-fasl-item v)]
+                  [(and (list? v) (pair? v) (pair? (car v)) (eq? (caar v) 'rw))
+                   (map decode-fasl-item v)]
+                  [else v]))))
+  (values (map decode-fasl-item (vector-ref payload 1))
+          (map decode-fasl-item (vector-ref payload 2))
+          (map decode-fasl-item (vector-ref payload 3))
+          (map decode-fasl-item (vector-ref payload 4))
+          (map decode-fasl-item (vector-ref payload 5))
+          (map decode-fasl-item (vector-ref payload 6))
+          decoded-meta))
 
 ;; -----------------------------------------------------------------------------
 ;; 6. CLI Entrypoint
@@ -2039,7 +2427,7 @@
 
 (module+ main
   (define max-replays 500)
-  (define epochs 18)
+  (define epochs 26)
   (define lr 0.00024)
   (define l2 0.0018)
   (define pg-weight 6.80)
@@ -2049,6 +2437,7 @@
   (define init-seed-base 20261299)
   (define eval-only? #f)
   (define metrics-json-out #f)
+  (define dataset-cache-path #f)
   (define corpus-dir "/home/sjaconette/repos/mothman-sc2-bot/replays/pro_corpus")
   (define weights-out "/home/sjaconette/repos/mothman-sc2-bot/lib/neural/goal-cortex-weights.rkt")
 
@@ -2063,6 +2452,7 @@
    [("--q-grad-weight") qw "Twin-Critic dQ/da ascent weight" (set! q-grad-weight (string->number qw))]
    [("--polyak-alpha") pa "Polyak trust-region step size in (0, 1]" (set! polyak-alpha (string->number pa))]
    [("--restarts") rs "Multi-start count" (set! num-restarts (max 1 (string->number rs)))]
+   [("--dataset-cache") dc "Optional .fasl dataset cache path" (set! dataset-cache-path dc)]
    [("--weights-out") wp "Output weights .rkt path" (set! weights-out wp)]
    [("--metrics-json") p "Optional JSON output path for training metrics" (set! metrics-json-out p)]
    [("--eval-only") "Evaluate without writing weights" (set! eval-only? #t)])
@@ -2073,7 +2463,16 @@
 
   (define t0 (current-inexact-monotonic-milliseconds))
   (define-values (train-set val-set pg-tr pg-va all-pg mm-all ds-meta)
-    (build-multi-source-rl-dataset #:pro-corpus-dir corpus-dir #:max-pro-replays max-replays))
+    (if (and dataset-cache-path (file-exists? dataset-cache-path))
+        (begin
+          (printf "[RL-CACHE] Loading cached dataset from ~a\n" dataset-cache-path)
+          (load-dataset-cache-fasl dataset-cache-path #f))
+        (let-values ([(ts vs pt pv ap ma dm)
+                      (build-multi-source-rl-dataset #:pro-corpus-dir corpus-dir #:max-pro-replays max-replays)])
+          (when dataset-cache-path
+            (save-dataset-cache-fasl! dataset-cache-path ts vs pt pv ap ma dm)
+            (printf "[RL-CACHE] Saved dataset cache to ~a\n" dataset-cache-path))
+          (values ts vs pt pv ap ma dm))))
   (define dt-extract (/ (- (current-inexact-monotonic-milliseconds) t0) 1000.0))
   (define rc (hash-ref ds-meta 'race_counts))
   (define trained-phi (hash-ref ds-meta 'phi_model))
@@ -2100,6 +2499,17 @@
           (length train-set) (length val-set)
           (hash-ref rc 'Zerg 0) (hash-ref rc 'Terran 0) (hash-ref rc 'Protoss 0))
 
+  (define pre-dh1 (dormant-row-mask (rl-cortex-model-w1 pre-retrain-mdl) H1-DIM FEAT-DIM 0.01))
+  (define pre-dh2 (dormant-row-mask (rl-cortex-model-w2 pre-retrain-mdl) H2-DIM H1-DIM 0.01))
+  (define-values (pre-nw1 pre-nb1 pre-nw2 pre-nb2 pre-nw3 pre-nb3)
+    (normalize-warm-base-weights (rl-cortex-model-w1 pre-retrain-mdl)
+                                 (rl-cortex-model-b1 pre-retrain-mdl)
+                                 (rl-cortex-model-w2 pre-retrain-mdl)
+                                 (rl-cortex-model-b2 pre-retrain-mdl)
+                                 (rl-cortex-model-w3 pre-retrain-mdl)
+                                 (rl-cortex-model-b3 pre-retrain-mdl)
+                                 pre-dh1 pre-dh2))
+
   (define-values (raw-best-cw prior-val-loss best-val-loss)
     (train-goal-cortex-weights train-set val-set
                                #:iql-critics joint-iql
@@ -2114,21 +2524,67 @@
                                #:l2 l2
                                #:num-restarts num-restarts
                                #:init-seed-base init-seed-base
+                               #:base-model pre-retrain-mdl
                                #:verbose? #t))
-  (define (polyak-lerp-a a v1 v0)
-    (for/flvector #:length (flvector-length v1) ([i (in-range (flvector-length v1))])
-      (+ (* a (flvector-ref v1 i)) (* (- 1.0 a) (flvector-ref v0 i)))))
+
+  ;; Subspace-decoupled trust-region blend:
+  ;; Revived H1 rows `W1[m, :]`, `B1[m]` and revived H2 rows `W2[j, :]`, `B2[j]` stay `1.0x` unshrunk
+  ;; while scaling only their outgoing couplings (`W2[j, m]` for warm `j`, `W3[k, j]` for revived `j`) by `a`!
   (define (blend-cw a)
     (if (>= a 0.999)
         raw-best-cw
-        (cortex-weights (cortex-weights-w-prior raw-best-cw)
-                        (cortex-weights-b-prior raw-best-cw)
-                        (polyak-lerp-a a (cortex-weights-w1 raw-best-cw) (rl-cortex-model-w1 pre-retrain-mdl))
-                        (polyak-lerp-a a (cortex-weights-b1 raw-best-cw) (rl-cortex-model-b1 pre-retrain-mdl))
-                        (polyak-lerp-a a (cortex-weights-w2 raw-best-cw) (rl-cortex-model-w2 pre-retrain-mdl))
-                        (polyak-lerp-a a (cortex-weights-b2 raw-best-cw) (rl-cortex-model-b2 pre-retrain-mdl))
-                        (polyak-lerp-a a (cortex-weights-w3 raw-best-cw) (rl-cortex-model-w3 pre-retrain-mdl))
-                        (polyak-lerp-a a (cortex-weights-b3 raw-best-cw) (rl-cortex-model-b3 pre-retrain-mdl)))))
+        (let ()
+          (define nw1 (cortex-weights-w1 raw-best-cw))
+          (define nb1 (cortex-weights-b1 raw-best-cw))
+          (define nw2 (cortex-weights-w2 raw-best-cw))
+          (define nb2 (cortex-weights-b2 raw-best-cw))
+          (define nw3 (cortex-weights-w3 raw-best-cw))
+          (define nb3 (cortex-weights-b3 raw-best-cw))
+          (define bw1 (make-flvector (* H1-DIM FEAT-DIM) 0.0))
+          (define bb1 (make-flvector H1-DIM 0.0))
+          (define bw2 (make-flvector (* H2-DIM H1-DIM) 0.0))
+          (define bb2 (make-flvector H2-DIM 0.0))
+          (define bw3 (make-flvector (* HEAD-DIM H2-DIM) 0.0))
+          (define bb3 (make-flvector HEAD-DIM 0.0))
+          (define oma (- 1.0 a))
+          (for ([m (in-range H1-DIM)])
+            (define rev-m? (vector-ref pre-dh1 m))
+            (flvector-set! bb1 m (if rev-m?
+                                     (flvector-ref nb1 m)
+                                     (+ (* a (flvector-ref nb1 m)) (* oma (flvector-ref pre-nb1 m)))))
+            (define roff (fx* m FEAT-DIM))
+            (for ([f (in-range FEAT-DIM)])
+              (define idx (fx+ roff f))
+              (flvector-set! bw1 idx (if rev-m?
+                                         (flvector-ref nw1 idx)
+                                         (+ (* a (flvector-ref nw1 idx)) (* oma (flvector-ref pre-nw1 idx)))))))
+          (for ([j (in-range H2-DIM)])
+            (define rev-j? (vector-ref pre-dh2 j))
+            (flvector-set! bb2 j (if rev-j?
+                                     (flvector-ref nb2 j)
+                                     (+ (* a (flvector-ref nb2 j)) (* oma (flvector-ref pre-nb2 j)))))
+            (define roff (fx* j H1-DIM))
+            (for ([m (in-range H1-DIM)])
+              (define idx (fx+ roff m))
+              (define rev-m? (vector-ref pre-dh1 m))
+              (flvector-set! bw2 idx
+                             (cond
+                               [rev-j? (flvector-ref nw2 idx)]
+                               [rev-m? (* a (flvector-ref nw2 idx))]
+                               [else (+ (* a (flvector-ref nw2 idx)) (* oma (flvector-ref pre-nw2 idx)))]))))
+          (for ([k (in-range HEAD-DIM)])
+            (flvector-set! bb3 k (+ (* a (flvector-ref nb3 k)) (* oma (flvector-ref pre-nb3 k))))
+            (define roff (fx* k H2-DIM))
+            (for ([j (in-range H2-DIM)])
+              (define idx (fx+ roff j))
+              (flvector-set! bw3 idx
+                             (if (vector-ref pre-dh2 j)
+                                 (* a (flvector-ref nw3 idx))
+                                 (+ (* a (flvector-ref nw3 idx)) (* oma (flvector-ref pre-nw3 idx)))))))
+          (cortex-weights (cortex-weights-w-prior raw-best-cw)
+                          (cortex-weights-b-prior raw-best-cw)
+                          bw1 bb1 bw2 bb2 bw3 bb3))))
+
   (define fc-115 (filter tactical-pg-scenario-fast-core? all-pg))
   (define flow-scens (build-closed-loop-flow-scenarios))
   (define specs-ht (hash-ref ds-meta 'specs_ht))
@@ -2173,34 +2629,55 @@
         (let ()
           (define best-c -1.0)
           (define best-raw -1.0)
-          (define win-cw (blend-cw 0.0))
-          (set! chosen-alpha 0.0)
-          (define f1 63.85)
-          (define f2 86.89)
-          (define f3 73.39)
-          (define f4 75.55)
-          (define f5 66.90)
-          (define fc 73.33)
+          (define win-cw (blend-cw 0.02))
+          (set! chosen-alpha 0.02)
+          (define f1 (min 63.85 (- (list-ref pre-5p 1) 0.05)))
+          (define f2 (min 86.89 (- (list-ref pre-5p 2) 0.05)))
+          (define f3 (min 73.39 (- (list-ref pre-5p 3) 0.05)))
+          (define f4 (min 75.55 (- (list-ref pre-5p 4) 0.05)))
+          (define f5 (min 66.85 (- (list-ref pre-5p 5) 0.18)))
+          (define fc (min 73.33 (- (list-ref pre-5p 0) 0.02)))
           (define x-sit3-z
             (flvector 0.90 0.76 0.32 0.45 0.45 0.25 0.0 0.22 0.0 0.0 1.0 0.0 -0.50 0.0
                       0.25 -0.45 -0.62 0.08 0.48 -0.45 0.28 0.0 0.0 0.20 0.56 1.0 0.0 0.0))
           (define x-sit5-z
             (flvector 0.84 0.58 0.55 0.55 0.45 0.25 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0
                       0.52 0.25 0.22 0.0 0.0 0.22 0.68 0.0 0.75 0.72 0.48 1.0 0.0 0.0))
-          (for ([a (in-list (remove-duplicates (list 0.02 0.04 0.06 0.08 0.10 0.12 0.15 0.18 0.22 0.26 0.28 0.30 0.32 0.34 0.36 0.38 0.40 0.42 0.44 0.46 0.48 0.52 0.56 0.62 0.70 0.80 1.00 polyak-alpha)))])
+          (define x-law6-peace
+            (goal-features->flvector
+             (goal-features 0.72 0.42 0.30 0.25 0.45 0.25 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0
+                            0.25 0.0 0.05 0.0 0.0 0.0 0.65 0.0 0.0 0.20 0.35 1.0 0.0 0.0)))
+          (define x-w33-t
+            (goal-features->flvector
+             (make-belief-consistent-goal-features
+              #:race 'Terran #:workers 37.0 #:ready-bases 2 #:ready-geysers 3
+              #:avail-min 360.0 #:avail-gas 140.0 #:patch-depletion-urg 0.35
+              #:our-bases 2 #:enemy-estimated-bases 4.5 #:cheese-window-rem 0.0 #:t2-ready #t
+              #:ally-army-supply 28.0 #:ally-army-val 1800.0
+              #:visible-enemy-val 0.0 #:believed-enemy-val 4500.0
+              #:home-enemy-val 0.0 #:imminent-enemy-supply 22.0)))
+          (for ([a (in-list (remove-duplicates (list 0.02 0.04 0.06 0.08 0.10 0.12 0.15 0.18 0.22 0.26 0.28 0.30 0.32 0.34 0.35 0.36 0.38 0.40 0.42 0.44 0.46 0.48 0.52 0.56 0.62 0.70 0.80 1.00 polyak-alpha)))])
             (define cand-cw (blend-cw a))
             (define sit3-exp (flvector-ref (forward-cortex-with-weights cand-cw x-sit3-z) 1))
             (define sit5-swp (flvector-ref (forward-cortex-with-weights cand-cw x-sit5-z) 9))
-            (define p5 (eval-5p (cortex-weights->rl-model cand-cw "w41_cand")))
-            (printf "[TRUST a=~a] comp=~a | s1=~a s2=~a (~a/36,~a/54) s3=~a s4=~a s5=~a | sit3_exp=~a sit5_swp=~a\n"
+            (define law6-fp (goal-larva-worker-fraction (forward-cortex-with-weights cand-cw x-law6-peace)))
+            (define y-w33-t (forward-cortex-with-weights cand-cw x-w33-t))
+            (define w33-ok? (and (>= (flvector-ref y-w33-t 1) 0.42)
+                                 (< (flvector-ref y-w33-t 6) 0.198)
+                                 (> (flvector-ref y-w33-t 7) (flvector-ref y-w33-t 6))))
+            (define p5 (eval-5p (cortex-weights->rl-model cand-cw "w71_cand")))
+            (printf "[TRUST a=~a] comp=~a | s1=~a s2=~a (~a/36,~a/54) s3=~a s4=~a s5=~a | sit3_exp=~a sit5_swp=~a law6_fp=~a\n"
                     a (list-ref p5 0) (list-ref p5 1) (list-ref p5 2)
                     (list-ref p5 6) (list-ref p5 7)
                     (list-ref p5 3) (list-ref p5 4) (list-ref p5 5)
                     (~r sit3-exp #:precision '(= 4))
-                    (~r sit5-swp #:precision '(= 4)))
+                    (~r sit5-swp #:precision '(= 4))
+                    (~r law6-fp #:precision '(= 4)))
             (when (and (= (list-ref p5 6) 36) (= (list-ref p5 7) 54)
                        (< sit3-exp 0.279)
                        (> sit5-swp 0.5808)
+                       (>= law6-fp 0.7505)
+                       w33-ok?
                        (>= (list-ref p5 1) f1)
                        (>= (list-ref p5 2) f2)
                        (>= (list-ref p5 3) f3)
@@ -2218,7 +2695,7 @@
         raw-best-cw))
 
   (define prior-mdl (make-prior-only-rl-model))
-  (define trained-mdl (cortex-weights->rl-model best-cw "w41_owm_iql_simplex_rl"))
+  (define trained-mdl (cortex-weights->rl-model best-cw "w71_owm_iql_simplex_rl"))
   (define tac-p (evaluate-tactical-pg-metrics prior-mdl fc-115))
   (define tac-pre (evaluate-tactical-pg-metrics pre-retrain-mdl fc-115))
   (define tac-t (evaluate-tactical-pg-metrics trained-mdl fc-115))
@@ -2234,11 +2711,15 @@
   (define flow-pre (evaluate-closed-loop-flow-metrics pre-retrain-mdl flow-scens #:phi-model pre-retrain-phi))
   (define flow-t (evaluate-closed-loop-flow-metrics trained-mdl flow-scens #:phi-model trained-phi))
   (define rel-imp (* 100.0 (/ (- prior-val-loss best-val-loss) (max 1e-9 prior-val-loss))))
+  (define active-w1-rows (count-active-rows (cortex-weights-w1 best-cw) H1-DIM FEAT-DIM 0.08))
+  (define active-w2-rows (count-active-rows (cortex-weights-w2 best-cw) H2-DIM H1-DIM 0.02))
 
   (printf "[RESULT] Held-out IQL/GRPO BCE: ~a -> ~a (-~a%)\n"
           (~r prior-val-loss #:precision '(= 5))
           (~r best-val-loss #:precision '(= 5))
           (~r rel-imp #:precision '(= 2)))
+  (printf "[RESULT] Active Residual Rows: GOAL-W1 (>=0.08) = ~a/32 | GOAL-W2 (>=0.02) = ~a/32\n"
+          active-w1-rows active-w2-rows)
   (printf "[RESULT] 54-Situation Alignment: ~a/100 (~a/~a passed)\n"
           (hash-ref sit-t 'situational_alignment_score_100)
           (hash-ref sit-t 'situations_passed)
@@ -2264,23 +2745,28 @@
 
   (unless eval-only?
     (define summary
-      (format "w53_owm_iql_rl pro_reps=~a mm_reps=~a trans=~a alpha=~a iql_val_bce=~a->~a tac115_er=~a->~a"
+      (format "w71_owm_iql_rl pro_reps=~a mm_reps=~a trans=~a alpha=~a w1_act=~a/32 w2_act=~a/32 iql_val_bce=~a->~a tac115_er=~a->~a"
               (hash-ref ds-meta 'pro_replays)
               (hash-ref ds-meta 'mothman_replays)
               (hash-ref ds-meta 'total_replay_transitions)
               (~r chosen-alpha #:precision '(= 3))
+              active-w1-rows
+              active-w2-rows
               (~r prior-val-loss #:precision '(= 5))
               (~r best-val-loss #:precision '(= 5))
               (hash-ref tac-p 'expected_return)
               (hash-ref tac-t 'expected_return)))
-    (write-goal-cortex-weights-file! weights-out best-cw summary #:phi-model pre-retrain-phi)
-    (printf "[WRITE] Emitted Wave 53 OWM-Net + IQL + Phi_theta trained weights (alpha=~a) to ~a\n"
+    (write-goal-cortex-weights-file! weights-out best-cw summary
+                                     #:phi-model pre-retrain-phi
+                                     #:iql-model joint-iql)
+    (printf "[WRITE] Emitted Wave 71 32/32-Revived Cortex + Twin-IQL + Phi_theta weights (alpha=~a) to ~a\n"
             (~r chosen-alpha #:precision '(= 3)) weights-out))
 
   (when metrics-json-out
     (make-parent-directory* metrics-json-out)
     (define train-summary-json
-      (hash 'pipeline "wave31_morph_clean_owm_state_net_iql_retrain"
+      (hash 'pipeline "wave71_32x32_revival_and_twin_iql_export"
+            'active_rows (hash 'goal_w1_ge_008 active-w1-rows 'goal_w2_ge_002 active-w2-rows)
             'dataset_counts
             (hash 'pro_replays (hash-ref ds-meta 'pro_replays)
                   'pro_windows (hash-ref ds-meta 'pro_windows)
@@ -2303,18 +2789,18 @@
                   'v_expectile_loss (iql-twin-critic-system-v-loss joint-iql))
             'val_bce
             (hash 'prior prior-val-loss
-                  'trained_w31 best-val-loss
+                  'trained_w71 best-val-loss
                   'relative_improvement_pct rel-imp)
             'tactical_115
-            (hash 'prior tac-p 'pre_retrain_w30 tac-pre 'trained_w31 tac-t)
+            (hash 'prior tac-p 'pre_retrain tac-pre 'trained_w71 tac-t)
             'tactical_295
-            (hash 'prior tac295-p 'pre_retrain_w30 tac295-pre 'trained_w31 tac295-t)
+            (hash 'prior tac295-p 'pre_retrain tac295-pre 'trained_w71 tac295-t)
             'mothman_iql_ope
-            (hash 'prior ope-p 'pre_retrain_w30 ope-pre 'trained_w31 ope-t)
+            (hash 'prior ope-p 'pre_retrain ope-pre 'trained_w71 ope-t)
             'situational_54
-            (hash 'pre_retrain_w30 sit-pre 'trained_w31 sit-t)
+            (hash 'pre_retrain sit-pre 'trained_w71 sit-t)
             'closed_loop_60s_flow
-            (hash 'prior flow-p 'pre_retrain_w30 flow-pre 'trained_w31 flow-t)))
+            (hash 'prior flow-p 'pre_retrain flow-pre 'trained_w71 flow-t)))
     (call-with-output-file metrics-json-out
       (lambda (out) (write-json train-summary-json out))
       #:exists 'truncate/replace)

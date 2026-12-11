@@ -164,7 +164,7 @@
   (cond
     [(or (eq? canon 'attack) (eq? ab-sym 'attack) (eq? ab-sym 'attack-attack))
      'attack]
-    [(or (eq? canon 'move) (eq? ab-sym 'move) (eq? ab-sym 'smart))
+    [(or (eq? canon 'move) (eq? ab-sym 'move) (eq? ab-sym 'aoe-dodge) (eq? ab-sym 'smart))
      'move]
     [(or (eq? canon 'hold-position) (eq? ab-sym 'hold-position))
      'hold-position]

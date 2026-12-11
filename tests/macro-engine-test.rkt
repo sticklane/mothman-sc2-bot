@@ -8786,9 +8786,9 @@
                    #:owm owm-hyper-6b))
   (define plan-5b-hyper-t
     (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-t) inp-5b-hyper-t #f))
-  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-t) 66)
-                   (<= (worker-expand-plan-worker-target plan-5b-hyper-t) 72))
-              (format "w57-l2-2a (W70 Pro ceiling): Unbreached 5-base Terran vs 6-base hyper-macro caps W* cleanly in 66..72 (got ~a)"
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-t) 76)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-t) 92))
+              (format "w57-l2-2a (W72 continuous curve): Unbreached 5-base Terran vs 6-base hyper-macro scales W* continuously past 72 with MULE offset (got ~a)"
                       (worker-expand-plan-worker-target plan-5b-hyper-t)))
 
   ;; Protoss 5-base vs 6-base hyper-macro
@@ -8804,9 +8804,9 @@
                    #:owm owm-hyper-6b))
   (define plan-5b-hyper-p
     (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-p) inp-5b-hyper-p #f))
-  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-p) 68)
-                   (<= (worker-expand-plan-worker-target plan-5b-hyper-p) 72))
-              (format "w57-l2-2b (W70 Pro ceiling): Unbreached 5-base Protoss vs 6-base hyper-macro caps W* cleanly in 68..72 (got ~a)"
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-p) 80)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-p) 96))
+              (format "w57-l2-2b (W72 continuous curve): Unbreached 5-base Protoss vs 6-base hyper-macro scales W* continuously past 72 (got ~a)"
                       (worker-expand-plan-worker-target plan-5b-hyper-p)))
 
   ;; Zerg 5-base vs 6-base hyper-macro
@@ -8821,25 +8821,27 @@
                    #:owm owm-hyper-6b))
   (define plan-5b-hyper-z
     (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-z) inp-5b-hyper-z #f))
-  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-z) 68)
-                   (<= (worker-expand-plan-worker-target plan-5b-hyper-z) 72))
-              (format "w57-l2-2c (W70 Pro ceiling): Unbreached 5-base Zerg vs 6-base hyper-macro caps W* cleanly in 68..72 (got ~a)"
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-z) 84)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-z) 106))
+              (format "w57-l2-2c (W72 continuous curve): Unbreached 5-base Zerg vs 6-base hyper-macro scales W* continuously past 72 (got ~a)"
                       (worker-expand-plan-worker-target plan-5b-hyper-z)))
 
-  ;; (2b) Converse guards: normal 3-base opponent keeps Terran W* <= 66, and near-maxout (>= 180 sup) stops stretching!
+  ;; (2b) Converse guards: normal 3-base opponent stays <= 6b hyper-macro W*, and high-bank near-maxout (>= 188 sup, >= 2200M/1000G) tapers W*!
   (define owm-norm-3b
     (mk-owm-summary #:frame 17472 #:enemy-race 'Terran #:confirmed-bases 3 #:happy-bases 3
                     #:est-workers 60 #:believed-army-sup 68 #:believed-army-val 5000))
   (define inp-5b-norm-t (struct-copy macro-step-input inp-5b-hyper-t [owm owm-norm-3b]))
   (define plan-5b-norm-t
     (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-norm-t) inp-5b-norm-t #f))
-  (define inp-5b-maxout-t (struct-copy macro-step-input inp-5b-hyper-t [supply-used 186]))
+  (define inp-5b-maxout-t (struct-copy macro-step-input inp-5b-hyper-t [supply-used 190] [minerals 2600] [gas 1200]))
   (define plan-5b-maxout-t
     (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-maxout-t) inp-5b-maxout-t #f))
-  (check-true (and (<= (worker-expand-plan-worker-target plan-5b-norm-t) 66)
-                   (<= (worker-expand-plan-worker-target plan-5b-maxout-t) 66))
-              (format "w57-l2-2d: Standard 3-base opponent & >= 180 near-maxout keep Terran W* <= 66 (norm=~a maxout=~a)"
+  (check-true (and (<= (worker-expand-plan-worker-target plan-5b-norm-t)
+                       (worker-expand-plan-worker-target plan-5b-hyper-t))
+                   (<= (worker-expand-plan-worker-target plan-5b-maxout-t) 70))
+              (format "w57-l2-2d (W72 endgame taper): 3b opponent stays <= hyper W* & >= 190-sup high-bank tapers W* <= 70 (norm=~a hyper=~a highbank-maxout=~a)"
                       (worker-expand-plan-worker-target plan-5b-norm-t)
+                      (worker-expand-plan-worker-target plan-5b-hyper-t)
                       (worker-expand-plan-worker-target plan-5b-maxout-t))))
 
 ;; =============================================================================
@@ -10343,6 +10345,106 @@
                       (worker-expand-plan-target-bases plan-w70-full)
                       (worker-expand-plan-target-bases plan-w70-dep)
                       (worker-expand-plan-worker-target plan-w70-dep))))
+
+;; =============================================================================
+;; Wave 71 Lane W71-P0-C: Cross-Tick Pending CyberCore Deduplication (#5190963)
+;;   & End-to-End 3b `< 150M` Backbone Facility Reservation (`sav=barracks`/`sav=gateway`)
+;; =============================================================================
+(printf "[W71-L3] Verifying Wave 71 Lane 3 Cross-Tick Pending CyberCore Dedup & 3b Backbone Reservation...\n")
+(let ()
+  ;; (1) Multi-tick `step-macro-engine!` pending CyberCore deduplication (#5190963):
+  ;;     Tick 1 emits 1 `(build cybernetics-core)`; Ticks 2..4 while builder Probe walks
+  ;;     (so `total-bldgs` still reports 0 CyberCores!) emit ZERO duplicate CyberCores and
+  ;;     advance cleanly to Natural `nexus`; once CyberCore appears and is later destroyed,
+  ;;     Protoss immediately rebuilds it!
+  (define st-w71-cyb (make-macro-engine-state))
+  (define (mk-cyb-tick fr mins cyb-tot)
+    (mk-step-input #:frame fr #:race 'Protoss #:enemy-race 'Terran
+                   #:minerals mins #:gas 60 #:supply-used 21 #:supply-cap 31
+                   #:mineral-harvesters 17 #:gas-harvesters 3
+                   #:ready-bldgs (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1)
+                   #:total-bldgs (if (> cyb-tot 0)
+                                     (hasheq 'nexus 2 'pylon 2 'gateway 1 'assimilator 1 'cybernetics-core cyb-tot)
+                                     (hasheq 'nexus 2 'pylon 2 'gateway 1 'assimilator 1))
+                   #:open-slots (hasheq 'townhall-any 0 'gateway 0 'worker 20)
+                   #:units (hasheq 'probe 20 'zealot 1)
+                   #:owm (mk-owm-summary #:frame fr #:enemy-race 'Terran #:confirmed-bases 1
+                                         #:est-workers 19 #:believed-army-sup 2 #:believed-army-val 100 #:imminent-sup 0)))
+  (define (cyber-build-cnt out)
+    (for/sum ([o (in-list (macro-step-output-orders out))]
+              #:when (and (eq? (macro-order-kind o) 'build)
+                          (eq? (macro-order-sym o) 'cybernetics-core)))
+      (macro-order-count o)))
+  (define out-cyb-t1 (step-macro-engine! st-w71-cyb (mk-cyb-tick 1900 220 0)))
+  (define out-cyb-t2 (step-macro-engine! st-w71-cyb (mk-cyb-tick 1916 240 0)))
+  (define out-cyb-t3 (step-macro-engine! st-w71-cyb (mk-cyb-tick 1932 260 0)))
+  (define out-cyb-t4 (step-macro-engine! st-w71-cyb (mk-cyb-tick 1948 280 0)))
+  (check-true (and (= (cyber-build-cnt out-cyb-t1) 1)
+                   (= (cyber-build-cnt out-cyb-t2) 0)
+                   (= (cyber-build-cnt out-cyb-t3) 0)
+                   (= (cyber-build-cnt out-cyb-t4) 0)
+                   (not (reservations-have-sym? (macro-step-output-reservations out-cyb-t2) 'cybernetics-core)))
+              (format "w71-l3-1a: Multi-tick Probe transit emits 1 CyberCore on tick 1 and 0 duplicate CyberCore orders/reservations on ticks 2..4 (t1=~a t2=~a/~a)"
+                      (map macro-order-sym (macro-step-output-orders out-cyb-t1))
+                      (map macro-order-sym (macro-step-output-orders out-cyb-t2))
+                      (macro-step-output-reservations out-cyb-t2)))
+  ;; Once footprint appears (`cyb-tot = 1`) and is later destroyed (`cyb-tot = 0`), latch is already cleared so rebuild fires immediately!
+  (void (step-macro-engine! st-w71-cyb (mk-cyb-tick 2000 180 1)))
+  (define out-cyb-rebuild (step-macro-engine! st-w71-cyb (mk-cyb-tick 2040 220 0)))
+  (check-equal? (cyber-build-cnt out-cyb-rebuild) 1
+                "w71-l3-1b: After CyberCore footprint appears and is destroyed, latch clears so Protoss rebuilds CyberCore immediately")
+
+  ;; (2) End-to-end 3-base 54-worker `< 150M` post-Step-6 backbone facility reservation (`sav=barracks` / `sav=gateway`)!
+  (define st-w71-bb-t (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w71-bb-t #t)
+  (define out-w71-bb-t
+    (step-macro-engine!
+     st-w71-bb-t
+     (mk-step-input #:frame 11424 #:race 'Terran #:enemy-race 'Zerg
+                    #:minerals 95 #:gas 40 #:supply-used 118 #:supply-cap 162
+                    #:mineral-harvesters 42 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 15 'refinery 4
+                                          'barracks 5 'barracks-reactor 3 'barracks-techlab 2
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                          'ghost-academy 1 'engineering-bay 2 'armory 2)
+                    #:total-bldgs (hasheq 'orbital-command 3 'command-center 1 'supply-depot 15 'refinery 4
+                                          'barracks 5 'barracks-reactor 3 'barracks-techlab 2
+                                          'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                          'ghost-academy 1 'engineering-bay 2 'armory 2)
+                    #:open-slots (hasheq 'townhall-any 0 'barracks-reactor 0 'barracks-techlab 0 'barracks-techlab-research 0
+                                         'factory-techlab 0 'starport-reactor 0 'engineering-bay 0 'armory 0 'worker 54)
+                    #:units (hasheq 'scv 54 'marine 24 'marauder 6 'siege-tank 3 'medivac 4)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                            terran-infantry-weapons-1 terran-infantry-armor-1
+                                            terran-infantry-weapons-2 terran-infantry-armor-2)
+                    #:owm (mk-owm-summary #:frame 11424 #:enemy-race 'Zerg #:confirmed-bases 3
+                                          #:est-workers 56 #:believed-army-sup 50 #:believed-army-val 3200
+                                          #:known-units (hasheq 'roach 10 'hydralisk 10 'zergling 16)))))
+  (define st-w71-bb-p (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w71-bb-p #t)
+  (define out-w71-bb-p
+    (step-macro-engine!
+     st-w71-bb-p
+     (mk-step-input #:frame 11424 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 95 #:gas 40 #:supply-used 118 #:supply-cap 162
+                    #:mineral-harvesters 42 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 15 'assimilator 4 'warp-gate 6
+                                          'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1
+                                          'twilight-council 1 'forge 2)
+                    #:open-slots (hasheq 'townhall-any 0 'warp-gate 0 'robotics-facility 0
+                                         'robotics-bay 0 'twilight-council 0 'forge 0 'worker 54)
+                    #:units (hasheq 'probe 54 'zealot 10 'stalker 8 'immortal 3 'colossus 2)
+                    #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance
+                                            protoss-ground-weapons-1 protoss-ground-armor-1
+                                            protoss-ground-weapons-2 protoss-ground-armor-2)
+                    #:owm (mk-owm-summary #:frame 11424 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:est-workers 56 #:believed-army-sup 50 #:believed-army-val 3200
+                                          #:known-units (hasheq 'marine 18 'marauder 6 'siege-tank 2 'medivac 2)))))
+  (check-true (and (reservations-have-sym? (macro-step-output-reservations out-w71-bb-t) 'barracks)
+                   (reservations-have-sym? (macro-step-output-reservations out-w71-bb-p) 'gateway))
+              (format "w71-l3-2: 3b/54w Terran (5 Rax) & Protoss (6 Gates) at 95M reserve sav=barracks & sav=gateway end-to-end (resvT=~a resvP=~a)"
+                      (macro-step-output-reservations out-w71-bb-t)
+                      (macro-step-output-reservations out-w71-bb-p))))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

@@ -766,7 +766,191 @@
      (check-equal? (vector-ref pvec2 2) 'forward-reveal
                    "Unrevealed burrowed Widow Mine <=13t switches Observer to 'forward-reveal")
      (check-true (>= (d2 (vector-ref pvec2 0) (vector-ref pvec2 1) 108.0 100.0) (+ 9.0 1.749))
-                 "Even in 'forward-reveal mode, Observer stays strictly outside Viking_range (9.0) + 1.75t = 10.75t"))))
+                 "Even in 'forward-reveal mode, Observer stays strictly outside Viking_range (9.0) + 1.75t = 10.75t"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 10. Anti-Tempest <=6.0t Dive Close-In, Pre-Commit Blink Lock & 16.5t Retreat Clamp
+   ;; --------------------------------------------------------------------------
+   (test-case "Anti-Tempest dive closes deadzone toward <=6.0t while cooling (zero backward kite), suppresses pre-commit forward Blink, and clamps retreat >=16.5t"
+     (define z-ths-tp (list (mk-bldg 81001 'hive 32.0 32.0)))
+     ;; 8 Corruptors on weapon cooldown (cd = 14.0f) at x=109.5 vs 3 Tempests at x=120.0 (dist = 10.5t inside 14t Tempest range!)
+     (define corr-8
+       (for/list ([i (in-range 8)])
+         (mk-unit (+ 81101 i) 'corruptor 109.5 (+ 98.6 (* 0.4 i)) #:flying? #t #:cd 14.0)))
+     (define corr-tags (map (lambda (u) (hash-ref u 'id)) corr-8))
+     (define e-tempests-3
+       (list (mk-unit 81201 'tempest 120.0 100.0 #:flying? #t)
+             (mk-unit 81202 'tempest 120.4 101.0 #:flying? #t)
+             (mk-unit 81203 'tempest 120.4 99.0 #:flying? #t)))
+     (define fp-tp-dive
+       (build-frame-perception 16000 corr-8 z-ths-tp e-tempests-3 '()
+                               #:supply-used 90 #:supply-cap 140 #:race 'Zerg))
+     (define reg-dive (make-squad-registry))
+     (for ([t (in-list corr-tags)]) (hash-set! (squad-registry-tag-owner reg-dive) t 'main-army))
+     (define sq-dive (hash-ref (squad-registry-squads reg-dive) 'main-army))
+     (set-squad-record-state! sq-dive 'commit)
+     (set-squad-record-state-entered-frame! sq-dive 15950)
+     (set-squad-record-objective-x! sq-dive 120.0)
+     (set-squad-record-objective-y! sq-dive 100.0)
+     (define bs-dive
+       (step-squad-micro! reg-dive (make-squad-ability-state) fp-tp-dive
+                          (list (squad-view 'main-army 'commit corr-tags #f 109.5 100.0 16.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 16000 #:cam-x 114.0 #:cam-y 100.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 1)
+                          (make-order-ledger)))
+     (define dive-moves
+       (filter (lambda (b)
+                 (and (eq? (tactical-command-batch-squad-id b) 'main-army)
+                      (eq? (tactical-command-batch-kind b) 'batch-move)))
+               bs-dive))
+     (check-true (pair? dive-moves)
+                 "Cooling Corruptors in 'commit vs 14.0t Tempests emit inward dive batch-move")
+     (for ([mb (in-list dive-moves)])
+       (check-true (> (tactical-command-batch-target-x mb) 111.0)
+                   (format "Anti-Tempest dive move (x=~a) closes forward (>111.0, never kiting backward <109.5)"
+                           (tactical-command-batch-target-x mb)))
+       (check-true (<= (d2 (tactical-command-batch-target-x mb) (tactical-command-batch-target-y mb) 120.2 100.0) 6.5)
+                   "Anti-Tempest dive step drives directly into <=6.0t Tempest hull pocket"))
+
+     ;; (b) Pre-commit Blink Stalkers in 'stage within 20t of Tempests do NOT Blink forward prematurely!
+     (define p-ths-tp (list (mk-bldg 81301 'nexus 32.0 32.0)))
+     (define stks-6
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 81401 i) 'stalker 102.0 (+ 99.0 (* 0.4 i)))))
+     (define stk-tags (map (lambda (u) (hash-ref u 'id)) stks-6))
+     (define fp-tp-stg
+       (build-frame-perception 16100 stks-6 p-ths-tp e-tempests-3 '()
+                               #:supply-used 80 #:supply-cap 120 #:race 'Protoss))
+     (define reg-stg (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-stg) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 52.0 'nat-y 32.0
+                        'siege-approach-regroup-hold? #t))
+     (for ([t (in-list stk-tags)]) (hash-set! (squad-registry-tag-owner reg-stg) t 'main-army))
+     (define sq-stg (hash-ref (squad-registry-squads reg-stg) 'main-army))
+     (set-squad-record-state! sq-stg 'stage)
+     (set-squad-record-state-entered-frame! sq-stg 16080)
+     (set-squad-record-anchor-x! sq-stg 102.0)
+     (set-squad-record-anchor-y! sq-stg 100.0)
+     (define bs-stg
+       (step-squad-micro! reg-stg (make-squad-ability-state) fp-tp-stg
+                          (list (squad-view 'main-army 'stage stk-tags #f 102.0 100.0 12.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 16100 #:cam-x 104.0 #:cam-y 100.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 1)
+                          (make-order-ledger)
+                          #:ally-upgrades '(blink)))
+     (define fwd-blinks
+       (filter (lambda (b)
+                 (and (eq? (tactical-command-batch-kind b) 'batch-ability-pos)
+                      (> (tactical-command-batch-target-x b) 103.0)))
+               bs-stg))
+     (check-equal? (length fwd-blinks) 0
+                   "Pre-commit anti-Tempest muster suppresses premature forward Blink into 14t Tempest zone")
+
+     ;; (c) Cohort retreat near Tempests @(120, 100) clamps retreat target >=16.5t outside Tempests
+     (define reg-tpret (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-tpret) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 52.0 'nat-y 32.0
+                        'cohort-retreat-sids '(main-army)
+                        'cohort-retreat-latched? #t))
+     (for ([t (in-list stk-tags)]) (hash-set! (squad-registry-tag-owner reg-tpret) t 'main-army))
+     (define sq-tpret (hash-ref (squad-registry-squads reg-tpret) 'main-army))
+     (set-squad-record-state! sq-tpret 'retreat)
+     (set-squad-record-state-entered-frame! sq-tpret 16100)
+     (set-squad-record-anchor-x! sq-tpret 108.0) ; hot anchor only 12t from Tempests!
+     (set-squad-record-anchor-y! sq-tpret 100.0)
+     (define bs-tpret
+       (step-squad-micro! reg-tpret (make-squad-ability-state) fp-tp-stg
+                          (list (squad-view 'main-army 'retreat stk-tags #f 108.0 100.0 12.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 16100 #:cam-x 108.0 #:cam-y 100.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 1)
+                          (make-order-ledger)))
+     (define ret-m (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-tpret))
+     (check-not-false ret-m)
+     (check-true (>= (d2 (tactical-command-batch-target-x ret-m) (tactical-command-batch-target-y ret-m) 120.0 100.0) 16.0)
+                 "Retreat target clamps >=16.5t outside 14.0t Tempest firing envelope"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 11. On-Base >=5-Tank Synchronized Muster Hold & 2-Wing Concave Split
+   ;; --------------------------------------------------------------------------
+   (test-case "On-base >=5-Tank muster hold blocks premature home-defense attack-move, then splits committed home-defense into 2 lateral concave wings"
+     (define z-ths-5t
+       (list (mk-bldg 82001 'lair 32.0 32.0)
+             (mk-bldg 82002 'hatchery 54.0 32.0)))
+     (define roaches-10
+       (for/list ([i (in-range 10)])
+         (mk-unit (+ 82101 i) 'roach 52.0 (+ 29.5 (* 0.5 i)))))
+     (define roach-tags (map (lambda (u) (hash-ref u 'id)) roaches-10))
+     (define e-tanks-5
+       (for/list ([i (in-range 5)])
+         (mk-unit (+ 82201 i) 'siege-tank-sieged 63.5 (+ 30.5 (* 0.6 i)))))
+     (define fp-5t
+       (build-frame-perception 17000 roaches-10 z-ths-5t e-tanks-5 '()
+                               #:supply-used 84 #:supply-cap 120 #:race 'Zerg))
+
+     ;; (a) While onbase-tank-sync-muster-hold? = #t, 'home-defense in 'stage emits batch-move to safe rear muster (zero trickle attack!)
+     (define reg-5tm (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-5tm) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0
+                        'onbase-tank-sync-muster-hold? #t
+                        'onbase-tank-sync-concave? #f))
+     (for ([t (in-list roach-tags)]) (hash-set! (squad-registry-tag-owner reg-5tm) t 'home-defense))
+     (define sq-5tm (hash-ref (squad-registry-squads reg-5tm) 'home-defense))
+     (set-squad-record-state! sq-5tm 'stage)
+     (set-squad-record-state-entered-frame! sq-5tm 16980)
+     (set-squad-record-anchor-x! sq-5tm 45.0)
+     (set-squad-record-anchor-y! sq-5tm 32.0)
+     (define bs-5tm
+       (step-squad-micro! reg-5tm (make-squad-ability-state) fp-5t
+                          (list (squad-view 'home-defense 'stage roach-tags #f 52.0 32.0 20.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 17000 #:cam-x 54.0 #:cam-y 32.0 #:camera-fixated? #t
+                           #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define atk-5tm
+       (filter (lambda (b) (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit))) bs-5tm))
+     (define mov-5tm
+       (filter (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) bs-5tm))
+     (check-equal? (length atk-5tm) 0
+                   "onbase-tank-sync-muster-hold? blocks premature <=12t trickle attack into 5 Sieged Tanks")
+     (check-true (pair? mov-5tm)
+                 "onbase-tank-sync-muster-hold? pulls defenders via batch-move to >=15.5t rear muster")
+
+     ;; (b) Once released into 'commit with onbase-tank-sync-concave? = #t, 'home-defense splits into 2 lateral concave wings!
+     (define reg-5tc (make-squad-registry))
+     (hash-set! (squad-registry-tether-map reg-5tc) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0
+                        'onbase-tank-sync-muster-hold? #f
+                        'onbase-tank-sync-concave? #t))
+     (for ([t (in-list roach-tags)]) (hash-set! (squad-registry-tag-owner reg-5tc) t 'home-defense))
+     (define sq-5tc (hash-ref (squad-registry-squads reg-5tc) 'home-defense))
+     (set-squad-record-state! sq-5tc 'commit)
+     (set-squad-record-state-entered-frame! sq-5tc 17090)
+     (set-squad-record-objective-x! sq-5tc 63.5)
+     (set-squad-record-objective-y! sq-5tc 32.0)
+     (define bs-5tc
+       (step-squad-micro! reg-5tc (make-squad-ability-state) fp-5t
+                          (list (squad-view 'home-defense 'commit roach-tags #f 52.0 32.0 20.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 17095 #:cam-x 56.0 #:cam-y 32.0 #:camera-fixated? #t
+                           #:focused-squad-id 'home-defense #:max-onscreen-batches 4 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define wing-atks
+       (filter (lambda (b)
+                 (and (eq? (tactical-command-batch-squad-id b) 'home-defense)
+                      (eq? (tactical-command-batch-kind b) 'batch-attack-pos)))
+               bs-5tc))
+     (check-equal? (length wing-atks) 2
+                   "Synchronized on-base >=5-Tank break splits committed home-defense into 2 lateral concave wings")
+     (define lateral-sep
+       (d2 (tactical-command-batch-target-x (first wing-atks))
+           (tactical-command-batch-target-y (first wing-atks))
+           (tactical-command-batch-target-x (second wing-atks))
+           (tactical-command-batch-target-y (second wing-atks))))
+     (check-true (>= lateral-sep 8.0)
+                 (format "2-wing concave targets spread >=8.0t laterally across Tank splash axis, got ~a" lateral-sep)))))
 
 (define fails (run-tests w63-squad-micro-suite))
 (if (= fails 0)

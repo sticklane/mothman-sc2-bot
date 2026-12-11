@@ -41,7 +41,16 @@
                   ms-unit-info
                   ms-directive-ability-id
                   mode-stealth-plan-directives
-                  plan-mode-and-stealth-safety!)
+                  plan-mode-and-stealth-safety!
+                  MODE-STEALTH-MINE-DWELL-LOOPS
+                  MODE-STEALTH-MINE-EMERGENCY-UNBURROW-HP-FRAC
+                  templar-energy-allows-archon-merge?
+                  archon-merge-pair-safe?)
+         (only-in "../lib/plan/macro-ability-policy.rkt"
+                  MACRO-BLIND-SCOUT-SCAN-ENERGY-THRESHOLD
+                  select-terran-blind-scout-scan-oc
+                  macro-oc-info
+                  terran-scanner-sweep-decision-oc-tag)
          (only-in "../lib/plan/wall-and-block.rkt"
                   classify-enemy-wall-state
                   EnemyWallAssessment-entry-x
@@ -15105,6 +15114,95 @@
   (check-true "w66-p0-2-wire-armory-offline-emits-864"
               (and (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 864)) arm-cmds)
                    (not (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 2297)) arm-cmds)))))
+
+;; -----------------------------------------------------------------------------
+;; W71-P0-B: Layer 1 Gameplay Policy Extraction Verification
+;;   1. Widow Mine 358f dwell & 0.25 HP emergency-escape delegated to
+;;      `lib/tactics/mode-and-stealth-safety.rkt`
+;;   2. HT->Archon merge energy & cocoon standoff safety delegated to
+;;      `lib/tactics/mode-and-stealth-safety.rkt`
+;;   3. Blind enemy-base Orbital Scanner Sweep (>= 125.0e) delegated to
+;;      `lib/plan/macro-ability-policy.rkt`
+;; -----------------------------------------------------------------------------
+(let ()
+  (check-eqv "w71-p0-b-mine-dwell-delegated-358"
+             SC2-WIDOW-MINE-DWELL-MIN-FRAMES
+             MODE-STEALTH-MINE-DWELL-LOOPS)
+  (check-eqv "w71-p0-b-mine-dwell-val-358"
+             SC2-WIDOW-MINE-DWELL-MIN-FRAMES
+             358)
+  (check-approx "w71-p0-b-mine-escape-hp-delegated-025"
+                SC2-WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC
+                MODE-STEALTH-MINE-EMERGENCY-UNBURROW-HP-FRAC
+                1e-6)
+  (check-approx "w71-p0-b-blind-scan-threshold-125"
+                MACRO-BLIND-SCOUT-SCAN-ENERGY-THRESHOLD
+                125.0
+                1e-6)
+
+  ;; Source audit: inline gameplay policy definitions removed from Layer 1 wire file
+  (define l1-src (file->string "lib/sc2-protobuf-ws.rkt"))
+  (check-true "w71-p0-b-l1-no-inline-templar-energy-policy"
+              (not (string-contains? l1-src "(define (sc2-templar-energy-allows-archon-merge?")))
+  (check-true "w71-p0-b-l1-no-inline-archon-midpoint-policy"
+              (not (string-contains? l1-src "(define (sc2-archon-merge-midpoint-safe?")))
+  (check-true "w71-p0-b-l1-no-inline-widow-mine-escape-policy"
+              (not (string-contains? l1-src "(define (widow-mine-wire-emergency-escape?")))
+
+  ;; HT->Archon wire delegation (`unit-type 75` = HighTemplar, `48` = Marine)
+  (define ht-low-1 (make-test-unit 998101 75 1 40.0 40.0 #:hp 40.0 #:energy 20.0))
+  (define ht-low-2 (make-test-unit 998102 75 1 41.0 40.0 #:hp 40.0 #:energy 25.0))
+  (define ht-storm-1 (make-test-unit 998103 75 1 40.0 40.0 #:hp 40.0 #:energy 110.0))
+  (define ht-storm-2 (make-test-unit 998104 75 1 41.0 40.0 #:hp 40.0 #:energy 105.0))
+  (define e-marine-far (make-test-unit 998201 48 4 80.0 80.0 #:hp 45.0))
+  (define e-marine-near (make-test-unit 998202 48 4 44.0 40.0 #:hp 45.0))
+
+  (define merge-tags-safe
+    (select-producer-tags-for-unit 'archon (list ht-low-1 ht-low-2) (list e-marine-far)))
+  (check-eqv "w71-p0-b-archon-low-energy-far-enemy-merges"
+             (sort merge-tags-safe <)
+             '(998101 998102))
+
+  (define merge-tags-storm-held
+    (select-producer-tags-for-unit 'archon (list ht-storm-1 ht-storm-2) (list e-marine-far)))
+  (check-eqv "w71-p0-b-archon-storm-ready-enemy-present-withheld"
+             merge-tags-storm-held
+             '())
+
+  (define merge-tags-cocoon-unsafe
+    (select-producer-tags-for-unit 'archon (list ht-low-1 ht-low-2) (list e-marine-near)))
+  (check-eqv "w71-p0-b-archon-nearby-enemy-cocoon-unsafe-withheld"
+             merge-tags-cocoon-unsafe
+             '())
+
+  ;; Blind enemy-base Orbital Scanner Sweep (`399`) wire delegation (`unit-type 132` = OrbitalCommand)
+  (define cc-scan-ref (make-test-unit 998300 18 1 32.0 32.0 #:hp 1500.0))
+  (define oc-120 (make-test-unit 998301 132 1 36.0 32.0 #:hp 1500.0 #:energy 120.0))
+  (define oc-130 (make-test-unit 998302 132 1 36.0 32.0 #:hp 1500.0 #:energy 130.0))
+  (define cmds-120
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-deception-and-scout-spells))
+     (make-test-obs 14000 300 100 (list cc-scan-ref oc-120))))
+  (check-true "w71-p0-b-blind-scan-120e-blocked"
+              (not (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 399)) cmds-120)))
+
+  (define cmds-130-blind
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-deception-and-scout-spells))
+     (make-test-obs 14100 300 100 (list cc-scan-ref oc-130))))
+  (check-true "w71-p0-b-blind-scan-130e-zero-enemies-emits-399"
+              (and (ormap (lambda (c)
+                            (and (= (sc2-raw-unit-command-ability-id c) 399)
+                                 (equal? (sc2-raw-unit-command-unit-tags c) '(998302))))
+                          cmds-130-blind)
+                   #t))
+
+  (define cmds-130-vis
+    (translate-bot-actions->sc2-raw-commands
+     '((cast-deception-and-scout-spells))
+     (make-test-obs 14200 300 100 (list cc-scan-ref oc-130 e-marine-far))))
+  (check-true "w71-p0-b-blind-scan-130e-visible-enemy-skips-blind-399"
+              (not (ormap (lambda (c) (= (sc2-raw-unit-command-ability-id c) 399)) cmds-130-vis))))
 
 (printf "-----------------------------------------------------------------\n")
 (printf "Pure-Racket SC2 Protobuf + WebSocket Checks: ~a/~a passed (~a failed)\n"

@@ -8,11 +8,18 @@
 
 (require rackunit
          rackunit/text-ui
+         racket/file
+         racket/flonum
          racket/list
          racket/math
          racket/path
          racket/runtime-path
          racket/set
+         racket/string
+         (only-in "../lib/neural/goal-cortex.rkt"
+                  goal-directive?
+                  goal-directive-activations
+                  goal-activations?)
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/fairplay/camera-scheduler.rkt"
          "../lib/fairplay/selection-batcher.rkt"
@@ -76,7 +83,16 @@
                   live-bot-runtime-posture
                   rt-l2-scratch
                   rt-endgame-sweep-state
-                  rt-cheese-committed?)
+                  rt-cheese-committed?
+                  nexus-recall-decision?
+                  nexus-recall-decision-nexus-tag
+                  nexus-recall-decision-target-x
+                  nexus-recall-decision-target-y
+                  nexus-recall-decision-mode
+                  nexus-recall-decision-captured-tags
+                  nexus-recall-decision-captured-supply
+                  nexus-recall-decision-ability-id
+                  evaluate-protoss-nexus-strategic-recall)
          (only-in "../lib/sc2-protobuf-ws.rkt"
                   encode-uint32
                   encode-int32
@@ -9288,7 +9304,303 @@
        (controller-step-results->trace-events (reverse pairs-50) #:initial-cam-xy '(124.0 . 48.0))
        1140 #:initial-cam-xy '(124.0 . 48.0) #:worker-tags drone-set-50 #:strict-bot? #t))
     (check-equal? (hash-ref (hash-ref aud-50 'metrics) 'drill_stack_violations) 0 "W64-P0-2: 0 FP-4 drill stacks")
-    (check-equal? (hash-ref (hash-ref aud-50 'metrics) 'offscreen_viewport_violations) 0 "W64-P0-2: 0 FP-8 off-screen"))))
+    (check-equal? (hash-ref (hash-ref aud-50 'metrics) 'offscreen_viewport_violations) 0 "W64-P0-2: 0 FP-8 off-screen"))
+
+  (test-case "W71-P0-B: Typed goal-directive telemetry plumbing with 0 [GOAL_NET] string regexes in lib/bot-runtime.rkt"
+    (define br-src (file->string (build-path REPO-ROOT "lib" "bot-runtime.rkt")))
+    (check-false (string-contains? br-src "parse-goal-net-push-hold")
+                 "W71-P0-B: parse-goal-net-push-hold string regex parser must be deleted from lib/bot-runtime.rkt")
+    (check-false (string-contains? br-src "#rx\"push=")
+                 "W71-P0-B: Zero #rx\"push= regex parsing allowed in lib/bot-runtime.rkt")
+    (check-false (string-contains? br-src "#rx\"hold=")
+                 "W71-P0-B: Zero #rx\"hold= regex parsing allowed in lib/bot-runtime.rkt")
+
+    ;; Step on f=2244 (22 * 102) so both step telemetry AND 22-frame state-log typed accessors execute
+    (define rt-gd (make-live-bot-runtime #:race 'Protoss))
+    (define gd-obs
+      (hash 'frame 2244 'race 'Protoss 'enemy-race 'Terran
+            'minerals 240 'gas 90 'supply-used 24 'supply-cap 31
+            'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+            'ally-buildings (list (hash 'id 98101 'type 'nexus 'x 37.0 'y 34.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+                                  (hash 'id 98102 'type 'pylon 'x 41.0 'y 44.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+                                  (hash 'id 98103 'type 'gateway 'x 46.0 'y 42.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0))
+            'ally-units (for/list ([i (in-range 20)])
+                          (hash 'id (+ 98120 i) 'type 'probe 'x (+ 34.0 (* 0.3 i)) 'y 33.0
+                                'hp 20 'max-hp 20 'shield 20 'max-shield 20))))
+    (define res-gd (step-live-bot-runtime! rt-gd gd-obs))
+    (define tel-gd (hash-ref res-gd 'telemetry))
+    (define gdir (hash-ref tel-gd 'goal-directive #f))
+    (check-true (goal-directive? gdir)
+                "W71-P0-B: telemetry must carry typed goal-directive struct")
+    (check-true (goal-activations? (goal-directive-activations gdir))
+                "W71-P0-B: goal-directive must expose typed goal-activations")
+    (define p-simp (hash-ref tel-gd 'goal-posture-simplex #f))
+    (define t-probs (hash-ref tel-gd 'goal-tactical-probs #f))
+    (check-true (and (flvector? p-simp) (= (flvector-length p-simp) 4))
+                "W71-P0-B: telemetry must carry 4-dim flvector goal-posture-simplex")
+    (check-true (and (flvector? t-probs) (>= (flvector-length t-probs) 3))
+                "W71-P0-B: telemetry must carry flvector goal-tactical-probs")
+    (check-true (hash? (hash-ref tel-gd 'state-log #f))
+                "W71-P0-B: 22-frame state-log hash must build cleanly from typed goal-directive"))
+
+  (test-case "W71-P0-1: vc pvt-proxy-stargate-voidray non-abort progression through 220s (f=2232..4928)"
+    (define rt-vc-p
+      (make-live-bot-runtime #:race 'Protoss
+                             #:cheese-mode? #t
+                             #:cheese-profile 'pvt-proxy-stargate-voidray))
+    (define mps-vcp
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 98200 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define home-probes-19
+      (for/list ([i (in-range 19)])
+        (hash 'id (+ 98220 i) 'type 'probe 'x (+ 34.0 (* 0.25 i)) 'y 33.0
+              'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666)))
+    ;; Dedicated proxy Probe on-site at (39.0, 103.0) (> 28t from Main (37,34) & > 22t from Natural (65,30))
+    (define proxy-probe-tag 98249)
+    (define proxy-probe-u
+      (hash 'id proxy-probe-tag 'type 'probe 'x 39.0 'y 103.0
+            'hp 20 'max-hp 20 'shield 20 'max-shield 20))
+    (define proxy-pylon-u
+      (hash 'id 98260 'type 'pylon 'x 37.0 'y 103.0
+            'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0))
+    (define (mk-vcp-home-bldgs cyber-prog)
+      (list (hash 'id 98210 'type 'nexus 'x 37.0 'y 34.0 'hp 1000 'max-hp 1000 'shield 1000 'max-shield 1000 'build-progress 1.0)
+            (hash 'id 98211 'type 'pylon 'x 41.0 'y 44.0 'hp 200 'max-hp 200 'shield 200 'max-shield 200 'build-progress 1.0)
+            (hash 'id 98212 'type 'gateway 'x 46.0 'y 42.0 'hp 500 'max-hp 500 'shield 500 'max-shield 500 'build-progress 1.0)
+            (hash 'id 98213 'type 'assimilator 'x 33.0 'y 30.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450 'build-progress 1.0)
+            (hash 'id 98214 'type 'assimilator 'x 33.0 'y 38.0 'hp 450 'max-hp 450 'shield 450 'max-shield 450 'build-progress 1.0)
+            (hash 'id 98215 'type 'cybernetics-core 'x 35.0 'y 45.0 'hp 550 'max-hp 550 'shield 550 'max-shield 550 'build-progress cyber-prog)))
+
+    ;; Stage 1 (99.6s / f=2232) & Stage 2 (100.0s / f=2240): CyberCore warping, unscouted enemy main fog prior, 0 home enemies
+    (for ([f '(2232 2240 2464)])
+      (void (step-live-bot-runtime!
+             rt-vc-p
+             (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+                   'minerals 220 'gas 110 'supply-used 22 'supply-cap 31
+                   'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+                   'ally-buildings (append (mk-vcp-home-bldgs 0.72) (list proxy-pylon-u))
+                   'ally-units (cons proxy-probe-u home-probes-19)
+                   'enemy-units '()
+                   'mineral-patches mps-vcp)))
+      (check-equal? (rt-cheese-phase rt-vc-p) 'build
+                    (format "W71-P0-1 Stage 1/2 (f=~a): pvt-proxy-stargate-voidray must stay in 'build" f))
+      (check-equal? (live-bot-runtime-posture rt-vc-p) 'cheese-commit
+                    (format "W71-P0-1 Stage 1/2 (f=~a): posture must hold 'cheese-commit (never clobbered to 'macro-expand)" f)))
+
+    ;; Stage 3 (135.0s / f=3024 & 140.0s / f=3136): CyberCore finishing (0.94), proxy Pylon + forward proxy Probe alive on-site,
+    ;; Stargate not yet placed -> must NOT graduate to 'follow-up or recall proxy Probe to home minerals!
+    (for ([f '(3024 3136)])
+      (define r-3
+        (step-live-bot-runtime!
+         rt-vc-p
+         (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+               'minerals 260 'gas 160 'supply-used 22 'supply-cap 31
+               'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+               'ally-buildings (append (mk-vcp-home-bldgs 0.94) (list proxy-pylon-u))
+               'ally-units (cons proxy-probe-u home-probes-19)
+               'enemy-units '()
+               'mineral-patches mps-vcp)))
+      (check-equal? (rt-cheese-phase rt-vc-p) 'build
+                    (format "W71-P0-1 Stage 3 (f=~a): active proxy Pylon + CyberCore + forward Probe must keep 'build" f))
+      (check-equal? (live-bot-runtime-posture rt-vc-p) 'cheese-commit
+                    (format "W71-P0-1 Stage 3 (f=~a): posture must hold 'cheese-commit" f))
+      (define fp-3 (hash-ref r-3 'fairplay-step-result))
+      (define recalled-proxy-probe?
+        (ormap (lambda (cmd)
+                 (and (= (fairplay-unit-cmd-ability-id cmd) 3666)
+                      (memv proxy-probe-tag (fairplay-unit-cmd-unit-tags cmd))))
+               (fairplay-step-result-wire-unit-commands fp-3)))
+      (check-false recalled-proxy-probe?
+                   (format "W71-P0-1 Stage 3 (f=~a): proxy Probe must NOT be recalled to home minerals" f)))
+
+    ;; 150.0s (f=3360): CyberCore complete, proxy Stargate warping (0.45)
+    (define proxy-sg-warping
+      (hash 'id 98261 'type 'stargate 'x 40.0 'y 103.0
+            'hp 300 'max-hp 600 'shield 300 'max-shield 600 'build-progress 0.45))
+    (void (step-live-bot-runtime!
+           rt-vc-p
+           (hash 'frame 3360 'race 'Protoss 'enemy-race 'Terran
+                 'minerals 180 'gas 120 'supply-used 24 'supply-cap 39
+                 'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+                 'ally-buildings (append (mk-vcp-home-bldgs 1.0) (list proxy-pylon-u proxy-sg-warping))
+                 'ally-units (append (list proxy-probe-u
+                                           (hash 'id 98270 'type 'stalker 'x 48.0 'y 40.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80))
+                                     home-probes-19)
+                 'enemy-units '()
+                 'mineral-patches mps-vcp)))
+    (check-equal? (rt-cheese-phase rt-vc-p) 'build "W71-P0-1 (150s): proxy Stargate warping stays in 'build")
+    (check-equal? (live-bot-runtime-posture rt-vc-p) 'cheese-commit "W71-P0-1 (150s): posture stays 'cheese-commit")
+
+    ;; 190.0s..220.0s (f=4256..4928): Proxy Stargate + Shield Battery online, Void Rays spawned -> commits & holds 'cheese-commit through 220s!
+    (define proxy-sg-ready
+      (hash 'id 98261 'type 'stargate 'x 40.0 'y 103.0
+            'hp 600 'max-hp 600 'shield 600 'max-shield 600 'build-progress 1.0))
+    (define proxy-bat-ready
+      (hash 'id 98262 'type 'shield-battery 'x 38.0 'y 106.0
+            'hp 150 'max-hp 150 'shield 150 'max-shield 150 'energy 100.0 'build-progress 1.0))
+    (define commit-combat-units
+      (list (hash 'id 98270 'type 'stalker 'x 40.0 'y 110.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+            (hash 'id 98271 'type 'stalker 'x 41.0 'y 110.0 'hp 80 'max-hp 80 'shield 80 'max-shield 80)
+            (hash 'id 98272 'type 'void-ray 'x 39.0 'y 112.0 'hp 150 'max-hp 150 'shield 100 'max-shield 100 'flying? #t)
+            (hash 'id 98273 'type 'void-ray 'x 41.0 'y 112.0 'hp 150 'max-hp 150 'shield 100 'max-shield 100 'flying? #t)))
+    ;; Contested enemy Terran defenders at enemy Main (37.0, 140.0) so push is actively fighting (not empty-base auto-won)
+    (define enemy-defenders-140
+      (append
+       (for/list ([i (in-range 8)])
+         (hash 'id (+ 98280 i) 'type 'marine 'x (+ 35.0 (* 0.4 i)) 'y 140.0 'hp 45 'max-hp 45))
+       (list (hash 'id 98290 'type 'siege-tank 'x 37.0 'y 142.0 'hp 175 'max-hp 175)
+             (hash 'id 98291 'type 'viking-fighter 'x 38.0 'y 141.0 'hp 135 'max-hp 135 'flying? #t))))
+    (for ([f '(4256 4480 4928)])
+      (void (step-live-bot-runtime!
+             rt-vc-p
+             (hash 'frame f 'race 'Protoss 'enemy-race 'Terran
+                   'minerals 160 'gas 80 'supply-used 34 'supply-cap 47
+                   'base-x 37.0 'base-y 34.0 'natural-x 65.0 'natural-y 30.0 'enemy-x 37.0 'enemy-y 145.0
+                   'ally-buildings (append (mk-vcp-home-bldgs 1.0) (list proxy-pylon-u proxy-sg-ready proxy-bat-ready))
+                   'ally-units (append (cons proxy-probe-u commit-combat-units) home-probes-19)
+                   'enemy-units enemy-defenders-140
+                   'mineral-patches mps-vcp)))
+      (check-true (cheese-mode-active? rt-vc-p)
+                  (format "W71-P0-1 (f=~a): cheese-mode-active? must remain #t through 220s" f))
+      (check-true (and (memq (rt-cheese-phase rt-vc-p) '(build commit)) #t)
+                  (format "W71-P0-1 (f=~a): phase must remain active ('build/'commit), got ~a" f (rt-cheese-phase rt-vc-p)))
+      (check-equal? (live-bot-runtime-posture rt-vc-p) 'cheese-commit
+                    (format "W71-P0-1 (f=~a): posture must remain 'cheese-commit through 220s" f))))
+
+  (test-case "W71-P0-1: vc tvt-1base-111-tank-bunker non-abort progression through 220s (f=2232..4928)"
+    (define rt-vc-t
+      (make-live-bot-runtime #:race 'Terran
+                             #:cheese-mode? #t
+                             #:cheese-profile 'tvt-1base-111-tank-bunker))
+    (define mps-vct
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 98300 i) 'type 'mineral-field 'x (+ 26.0 (* 0.8 i)) 'y 32.0 'minerals 1500)))
+    (define home-scvs-22
+      (for/list ([i (in-range 22)])
+        (hash 'id (+ 98320 i) 'type 'scv 'x (+ 29.0 (* 0.25 i)) 'y 32.0
+              'hp 45 'max-hp 45 'order-ability-id 3666)))
+    (define (mk-vct-bldgs f)
+      (append
+       (list (hash 'id 98310 'type 'orbital-command 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'energy 55.0 'build-progress 1.0)
+             (hash 'id 98311 'type 'supply-depot 'x 38.0 'y 36.0 'hp 400 'max-hp 400 'build-progress 1.0)
+             (hash 'id 98312 'type 'supply-depot 'x 40.0 'y 36.0 'hp 400 'max-hp 400 'build-progress 1.0)
+             (hash 'id 98313 'type 'barracks 'x 42.0 'y 34.0 'hp 1000 'max-hp 1000 'build-progress 1.0)
+             (hash 'id 98314 'type 'barracks-reactor 'x 44.5 'y 33.5 'hp 400 'max-hp 400 'build-progress 1.0)
+             (hash 'id 98315 'type 'refinery 'x 28.0 'y 28.0 'hp 500 'max-hp 500 'build-progress 1.0)
+             (hash 'id 98316 'type 'refinery 'x 28.0 'y 36.0 'hp 500 'max-hp 500 'build-progress 1.0)
+             (hash 'id 98317 'type 'factory 'x 36.0 'y 40.0 'hp 1250 'max-hp 1250
+                   'build-progress (if (>= f 3024) 1.0 0.65)))
+       (if (>= f 3024)
+           (list (hash 'id 98318 'type 'factory-techlab 'x 38.5 'y 39.5 'hp 400 'max-hp 400 'build-progress 1.0)
+                 (hash 'id 98319 'type 'starport 'x 36.0 'y 44.0 'hp 1300 'max-hp 1300
+                       'build-progress (if (>= f 3808) 1.0 0.55))
+                 (hash 'id 98350 'type 'supply-depot 'x 42.0 'y 38.0 'hp 400 'max-hp 400 'build-progress 1.0))
+           '())))
+    (define (mk-vct-combat f)
+      (append
+       (for/list ([i (in-range (if (>= f 3808) 10 4))])
+         (hash 'id (+ 98360 i) 'type 'marine 'x (+ 45.0 (* 0.3 i)) 'y 34.0 'hp 45 'max-hp 45))
+       (if (>= f 3808)
+           (list (hash 'id 98380 'type 'siege-tank 'x 44.0 'y 38.0 'hp 175 'max-hp 175)
+                 (hash 'id 98381 'type 'siege-tank 'x 45.5 'y 38.0 'hp 175 'max-hp 175)
+                 (hash 'id 98382 'type 'viking-fighter 'x 44.0 'y 40.0 'hp 135 'max-hp 135 'flying? #t))
+           '())))
+    (for ([f '(2232 2240 3024 3808 4480 4928)])
+      (void (step-live-bot-runtime!
+             rt-vc-t
+             (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+                   'minerals 180 'gas 120 'supply-used (if (>= f 3808) 40 26) 'supply-cap (if (>= f 3024) 47 39)
+                   'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0 'enemy-x 160.0 'enemy-y 160.0
+                   'ally-buildings (mk-vct-bldgs f)
+                   'ally-units (append (mk-vct-combat f) home-scvs-22)
+                   'enemy-units '()
+                   'mineral-patches mps-vct)))
+      (check-true (cheese-mode-active? rt-vc-t)
+                  (format "W71-P0-1 TvT 1-1-1 (f=~a): cheese-mode-active? must remain #t through 220s" f))
+      (check-true (and (memq (rt-cheese-phase rt-vc-t) '(build commit)) #t)
+                  (format "W71-P0-1 TvT 1-1-1 (f=~a): phase must remain active ('build/'commit), got ~a" f (rt-cheese-phase rt-vc-t)))
+      (check-equal? (live-bot-runtime-posture rt-vc-t) 'cheese-commit
+                    (format "W71-P0-1 TvT 1-1-1 (f=~a): posture must hold 'cheese-commit through 220s" f))))
+
+  (test-case "W72-P0-3.2: Strategic Nexus Recall (<0.68x parity, >=8-sup HV floor, 12f camera-transit latch, unbound >=50e home Nexus fallback, & Mothership 142 Recall)"
+    (define home-nx-low (hash 'id 99100 'type 'nexus 'x 32.0 'y 32.0 'hp 1000.0 'shield 1000.0 'energy 24.0 'build-progress 1.0))
+    (define nat-nx-rdy  (hash 'id 99101 'type 'nexus 'x 56.0 'y 36.0 'hp 1000.0 'shield 1000.0 'energy 68.0 'build-progress 1.0))
+    ;; (A) High-value cohort (2 Immortals = 8.0 supply, 750v) at (92, 62) -> min-nx-d = 39.1t > 30.0t (was blocked by >40t & >=14 sup & <0.45x!)
+    ;; Facing 1425v Terran Bio-Tank ambush -> parity = 750 / 1425 = 0.526x (< 0.68x, >= 0.45x!), AND only unbound nat-nx-rdy (#99101) has >=50e!
+    (define hv-allies
+      (list (hash 'id 99201 'type 'immortal 'x 92.0 'y 62.0 'hp 200.0 'shield 100.0)
+            (hash 'id 99202 'type 'immortal 'x 93.0 'y 62.0 'hp 200.0 'shield 100.0)))
+    (define ambush-1425v
+      (append (for/list ([i (in-range 12)])
+                (hash 'id (+ 99300 i) 'type 'marine 'x (+ 99.0 (* 0.35 i)) 'y 64.0 'hp 45.0))
+              (list (hash 'id 99320 'type 'siege-tank-sieged 'x 102.0 'y 65.0 'hp 175.0)
+                    (hash 'id 99321 'type 'siege-tank-sieged 'x 103.0 'y 65.0 'hp 175.0)
+                    (hash 'id 99322 'type 'siege-tank-sieged 'x 104.0 'y 65.0 'hp 175.0))))
+    (define latch-ht (make-hasheq))
+    (define dec-a
+      (evaluate-protoss-nexus-strategic-recall
+       #:loop 9000 #:last-recall-loop -9999
+       #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 36.0
+       #:ally-bldgs (list home-nx-low nat-nx-rdy)
+       #:ally-units hv-allies
+       #:enemy-units ambush-1425v
+       #:bound-cg4-tags '(99100) ; CG4 Nexus #99100 has <50e, so fallback must pick safe Natural Nexus #99101!
+       #:recall-latch-ht latch-ht))
+    (check-true (nexus-recall-decision? dec-a)
+                "0.55x (<0.68x) parity at 39t (>30t) with 8-sup HV cohort & fallback >=50e home Nexus triggers Recall")
+    (check-equal? (nexus-recall-decision-nexus-tag dec-a) 99101
+                  "Falls back to safe >=50e Natural Nexus when CG4 Main Nexus lacks energy")
+    (check-equal? (nexus-recall-decision-ability-id dec-a) 3757)
+    (check-equal? (nexus-recall-decision-mode dec-a) 'wipe-save)
+
+    ;; (B) 12f (0.54s) sticky camera-transit latch: at loop 9004 (+4f FairPlay camera jump),
+    ;; 5-Stalker cohort (10.0 sup) loses 2 Stalkers down to 3 Stalkers (6.0 sup < 10.0 unlatched floor) -> latch MUST keep Recall alive!
+    (define latch-ht-b (make-hasheq))
+    (define stalkers-5
+      (for/list ([i (in-range 5)])
+        (hash 'id (+ 99400 i) 'type 'stalker 'x (+ 95.0 (* 0.5 i)) 'y 70.0 'hp 80.0 'shield 80.0)))
+    (define ambush-heavy
+      (for/list ([i (in-range 8)])
+        (hash 'id (+ 99500 i) 'type 'siege-tank-sieged 'x (+ 102.0 (* 0.5 i)) 'y 72.0 'hp 175.0)))
+    (define dec-b0
+      (evaluate-protoss-nexus-strategic-recall
+       #:loop 10000 #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 36.0
+       #:ally-bldgs (list nat-nx-rdy) #:ally-units stalkers-5 #:enemy-units ambush-heavy
+       #:bound-cg4-tags '(99101) #:recall-latch-ht latch-ht-b))
+    (check-true (nexus-recall-decision? dec-b0) "10-sup Stalker cohort latches Recall at f=10000")
+    (define stalkers-3-rem (take stalkers-5 3)) ; 6.0 supply remaining during 4f camera jump!
+    (define dec-b4
+      (evaluate-protoss-nexus-strategic-recall
+       #:loop 10004 #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 36.0
+       #:ally-bldgs (list nat-nx-rdy) #:ally-units stalkers-3-rem #:enemy-units ambush-heavy
+       #:bound-cg4-tags '(99101) #:recall-latch-ht latch-ht-b))
+    (check-true (nexus-recall-decision? dec-b4)
+                "12f sticky camera-transit latch preserves Recall at +4f after losing 2 units down to 6.0 supply")
+    (check-equal? (nexus-recall-decision-nexus-tag dec-b4) 99101)
+    (check-equal? (nexus-recall-decision-target-x dec-b4) (nexus-recall-decision-target-x dec-b0))
+    ;; At +16f (> 12f TTL), 6.0-supply non-HV cohort no longer re-triggers Recall
+    (check-false
+     (evaluate-protoss-nexus-strategic-recall
+      #:loop 10016 #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 36.0
+      #:ally-bldgs (list nat-nx-rdy) #:ally-units stalkers-3-rem #:enemy-units ambush-heavy
+      #:bound-cg4-tags '(99101) #:recall-latch-ht latch-ht-b)
+     "Sticky recall latch expires cleanly past 12f TTL when surviving supply < unlatched floor")
+
+    ;; (C) Mothership Mass Recall (142) when Nexus Recall is on 2912f cooldown (or 0e Nexuses) and safe Mothership sits at home!
+    (define home-mothership
+      (hash 'id 99600 'type 'mothership 'x 36.0 'y 36.0 'hp 350.0 'shield 350.0 'flying? #t 'build-progress 1.0))
+    (define dec-ms
+      (evaluate-protoss-nexus-strategic-recall
+       #:loop 10500 #:last-recall-loop 9500 ; Nexus 3757 on 2912f cooldown!
+       #:last-mothership-recall-loop -9999
+       #:base-x 32.0 #:base-y 32.0 #:nat-x 56.0 #:nat-y 36.0
+       #:ally-bldgs (list home-nx-low)
+       #:ally-units (cons home-mothership stalkers-5)
+       #:enemy-units ambush-heavy
+       #:bound-cg4-tags '(99100)))
+    (check-true (nexus-recall-decision? dec-ms) "Safe allied Mothership rescues outgunned expedition when Nexus Recall is on cooldown")
+    (check-equal? (nexus-recall-decision-nexus-tag dec-ms) 99600)
+    (check-equal? (nexus-recall-decision-ability-id dec-ms) 142 "Mothership Strategic Recall emits wire ability 142"))))
 
 (unless (= (run-tests fairplay-suite) 0)
   (exit 1))
