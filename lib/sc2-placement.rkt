@@ -4417,13 +4417,14 @@
             (for ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
                   #:when (hash? b))
               (define raw-bt (hash-ref b 'type #f))
-              (define flying?
+              (define non-blocking?
                 (or (memq raw-bt '(barracks-flying factory-flying starport-flying
                                    command-center-flying orbital-command-flying
-                                   spine-crawler-uprooted spore-crawler-uprooted))
+                                   spine-crawler-uprooted spore-crawler-uprooted
+                                   creep-tumor-burrowed)) ; physics: burrowed creep tumors have zero structure-placement footprint
                     (eq? (hash-ref b 'flying? #f) #t)
                     (eq? (hash-ref b 'is-flying #f) #t)))
-              (unless flying?
+              (unless non-blocking?
                 (define bx (exact->inexact (hash-ref b 'x 0.0)))
                 (define by (exact->inexact (hash-ref b 'y 0.0)))
                 (define btype (if (symbol? raw-bt) (sc2-canonical-structure-sym raw-bt) raw-bt))
@@ -5803,14 +5804,42 @@
               #:when (<= (dist2d (car h) (cdr h) (car r) (cdr r)) 12.5))
     (list (car h) (cdr h) (car r) (cdr r))))
 
+(define NON-TUMOR-ALLY-BLDGS-LAST-BOX (box #f))
+
 ;; Returns existing non-flying `ally-bldgs` filtered by canonical structure symbols.
 (define (filter-ally-structures-by-syms ally-bldgs sym-set)
-  (filter (lambda (b)
-            (and (hash? b)
-                 (not (eq? (hash-ref b 'flying? #f) #t))
-                 (not (eq? (hash-ref b 'is-flying #f) #t))
-                 (memq (sc2-canonical-structure-sym (unit-type-sym b)) sym-set)))
-          (if (list? ally-bldgs) ally-bldgs '())))
+  (cond
+    [(not (pair? ally-bldgs)) '()]
+    [else
+     (define want-tumor?
+       (or (memq 'creep-tumor-burrowed sym-set)
+           (memq 'creep-tumor sym-set)
+           (memq 'creep-tumor-queen sym-set)))
+     (define src
+       (if want-tumor?
+           ally-bldgs
+           (let ([prev (unbox NON-TUMOR-ALLY-BLDGS-LAST-BOX)])
+             (if (and (pair? prev) (eq? (car prev) ally-bldgs))
+                 (cdr prev)
+                 (let ([filtered
+                        (for/list ([b (in-list ally-bldgs)]
+                                   #:when (and (hash? b)
+                                               (not (memq (hash-ref b 'type #f)
+                                                          '(creep-tumor-burrowed creep-tumor creep-tumor-queen)))
+                                               (not (eq? (hash-ref b 'flying? #f) #t))
+                                               (not (eq? (hash-ref b 'is-flying #f) #t))))
+                          b)])
+                   (set-box! NON-TUMOR-ALLY-BLDGS-LAST-BOX (cons ally-bldgs filtered))
+                   filtered)))))
+     (for/list ([b (in-list src)]
+                #:when (and (hash? b)
+                            (or (not want-tumor?)
+                                (and (not (eq? (hash-ref b 'flying? #f) #t))
+                                     (not (eq? (hash-ref b 'is-flying #f) #t))))
+                            (let ([rt (hash-ref b 'type #f)])
+                              (or (and (symbol? rt) (memq rt sym-set))
+                                  (memq (sc2-canonical-structure-sym (unit-type-sym b)) sym-set)))))
+       b)]))
 
 ;; Chooses active expansion anchor `(values tx ty is-third?)` preferring Natural until guarded or 3rd owned.
 (define (select-simcity-expansion-locus bx-f by-f nx-f ny-f ally-bldgs expansion-pads def-cnt-nat townhall-syms)
@@ -6144,6 +6173,23 @@
       ;; Prioritize earlier symbols in `infra-syms` (longer tail => earlier index)
       (set! ranked (cons (list (- (length tail)) bx by ah) ranked))))
   (map cdr (sort ranked < #:key car)))
+
+;; Generates behind-mineral-line drop-pocket defense candidates (`3.5..5.5t` behind `(mcx, mcy)`
+;; along `(-aux, -auy)` toward the map edge / drop airspace, strictly avoiding worker harvest lanes).
+(define (simcity-outer-drop-pocket-cands mcx mcy aux auy)
+  (define primary-pocket
+    (for*/list ([depth (in-list '(4.0 4.5 3.5 5.0 5.5))] ; physics: 3.5..5.5t behind mineral-line centroid drop pocket
+                [lat (in-list '(0.0 2.0 -2.0 4.0 -4.0 5.5 -5.5))]
+                #:when (<= (+ (* depth depth) (* lat lat)) 56.0)) ; physics: <=7.5t from mineral centroid covers drop arc
+      (cons (+ mcx (* (- depth) aux) (* lat (- auy)))
+            (+ mcy (* (- depth) auy) (* lat aux)))))
+  (define secondary-rear
+    (for*/list ([depth (in-list '(3.0 2.5 6.0 6.5))] ; physics: tight-edge behind-mineral-line rear fallback (never front lane)
+                [lat (in-list '(0.0 2.5 -2.5 5.0 -5.0 7.0 -7.0))]
+                #:when (<= (+ (* depth depth) (* lat lat)) 64.0)) ; physics: <=8.0t outer drop-arc envelope
+      (cons (+ mcx (* (- depth) aux) (* lat (- auy)))
+            (+ mcy (* (- depth) auy) (* lat aux)))))
+  (append primary-pocket secondary-rear))
 
 ;; Generates mineral-line defense candidates strictly within `9.0` tiles of `(mcx, mcy)` after snapping.
 (define (simcity-mineral-line-def-cands mcx mcy aux auy [tx #f] [ty #f])
@@ -8486,11 +8532,12 @@
         (set! best-strict-pt (cons cx cy)))))
   (or best-strict-pt best-any-pt))
 
-;; Dedicated outer-expansion (`3rd/4th/5th+` TownHall) mineral-line & perimeter placement
+;; Dedicated outer-expansion (`3rd/4th/5th+` TownHall) behind-mineral-line drop-pocket & perimeter placement
 ;; for `Pylon`, `PhotonCannon`, `ShieldBattery`, `MissileTurret`, `Bunker`, `SpineCrawler`, and `SporeCrawler`.
 (define (solve-outer-th-defense-or-power canon r-norm target-th ex-f ey-f
                                          ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
-                                         min-pts geyser-pts grids-ok? w h pref bref href corridors map-grids)
+                                         min-pts geyser-pts grids-ok? w h pref bref href corridors map-grids
+                                         [placement-dir 'auto])
   (define tx0 (exact->inexact (hash-ref target-th 'x SC2-DEFAULT-THIRD-X)))
   (define ty0 (exact->inexact (hash-ref target-th 'y SC2-DEFAULT-THIRD-Y)))
   (define edx (- ex-f tx0))
@@ -8500,6 +8547,9 @@
   (define euy (/ edy ed))
   (define-values (_has-mins? mcx0 mcy0 aux0 auy0 _lm _lg)
     (compute-base-mineral-geometry tx0 ty0 min-pts geyser-pts eux euy))
+  (define dp-cx (- mcx0 (* 4.5 aux0))) ; physics: 4.5t behind mineral centroid drop-pocket center
+  (define dp-cy (- mcy0 (* 4.5 auy0))) ; physics: 4.5t behind mineral centroid drop-pocket center
+  (define drop-pocket-cands (simcity-outer-drop-pocket-cands mcx0 mcy0 aux0 auy0))
   (define th-h
     (and grids-ok?
          (simcity-grid-height-or-false href
@@ -8527,16 +8577,19 @@
                [jdn (sqrt (+ (* jdx jdx) (* jdy jdy)))]
                [jux0 (if (>= jdn 0.5) (/ jdx jdn) aux0)] ; physics: >=0.5t direction norm floor
                [juy0 (if (>= jdn 0.5) (/ jdy jdn) auy0)])
-          (sort (append (simcity-mineral-line-def-cands jcx0 jcy0 jux0 juy0 tx0 ty0)
+          (sort (append drop-pocket-cands
+                        (simcity-mineral-line-def-cands jcx0 jcy0 jux0 juy0 tx0 ty0)
                         (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0))
                 < #:key (lambda (pt)
                           (define px (snap-fn (car pt)))
                           (define py (snap-fn (cdr pt)))
                           (define dm (dist2d px py mcx0 mcy0))
+                          (define behind-dot (+ (* (- px mcx0) (- aux0)) (* (- py mcy0) (- auy0))))
                           (define max-de
                             (for/fold ([m 0.0]) ([ep (in-list outer-exts)])
                               (max m (dist2d px py (car ep) (cdr ep)))))
                           (+ dm (* 0.90 max-de) ; governor-param: joint mineral+extractor coverage weight
+                             (if (>= behind-dot 3.0) -3.0 0.0) ; governor-param: prefer 3.5..5.5t behind-mineral drop pocket
                              (if (> dm 9.5) 20.0 0.0) ; physics: >9.5t mineral blind-spot penalty
                              (if (> max-de 10.5) 20.0 0.0))))) ; physics: >10.5t extractor blind-spot penalty
         (simcity-mineral-line-def-cands mcx0 mcy0 aux0 auy0 tx0 ty0)))
@@ -8558,13 +8611,26 @@
   (define outer-pylon-ring-cands
     (if (memq canon '(pylon supply-depot))
         (let* ([mang (atan (- mcy0 ty0) (- mcx0 tx0))]
+               [existing-outer-pyls (filter-ally-structures-by-syms ally-bldgs '(pylon))]
+               [pocket-pyl-covered?
+                (ormap (lambda (p)
+                         (<= (dist2d dp-cx dp-cy
+                                     (exact->inexact (hash-ref p 'x -9999.0))
+                                     (exact->inexact (hash-ref p 'y -9999.0)))
+                             6.0)) ; physics: <=6.0t Pylon powers behind-mineral drop pocket
+                       existing-outer-pyls)]
                [front-pyl-covered?
                 (ormap (lambda (p)
                          (<= (dist2d choke-x0 choke-y0
                                      (exact->inexact (hash-ref p 'x -9999.0))
                                      (exact->inexact (hash-ref p 'y -9999.0)))
                              9.0)) ; physics: <=9.0t existing Pylon covering outer front choke
-                       (filter-ally-structures-by-syms ally-bldgs '(pylon)))]
+                       existing-outer-pyls)]
+               [drop-pocket-pyls
+                (for*/list ([depth (in-list '(3.0 4.0 2.5 4.5 5.0))] ; physics: behind-mineral Pylon powers 3.5..5.5t drop pocket
+                            [lat (in-list '(0.0 2.5 -2.5 4.5 -4.5))])
+                  (cons (+ mcx0 (* (- depth) aux0) (* lat (- auy0)))
+                        (+ mcy0 (* (- depth) auy0) (* lat aux0))))]
                [front-pyls
                 (for*/list ([rad (in-list '(7.0 7.5 6.5 8.0))] ; physics: 6.5..8.0t outer choke Pylon powers 7.5..9.5t front arc
                             [da (in-list '(0.0 0.35 -0.35 0.70 -0.70 1.05 -1.05))]) ; physics: front arc fan
@@ -8577,10 +8643,47 @@
                   (define ang (+ mang da))
                   (cons (+ tx0 (* rad (cos ang)))
                         (+ ty0 (* rad (sin ang)))))])
-          (if (or (eq? canon 'supply-depot) front-pyl-covered?)
-              (append rear-pyls front-pyls)
-              (append front-pyls rear-pyls)))
+          (cond
+            [(and (eq? canon 'pylon) (not pocket-pyl-covered?))
+             (append drop-pocket-pyls front-pyls rear-pyls)]
+            [(or (eq? canon 'supply-depot) front-pyl-covered?)
+             (append rear-pyls drop-pocket-pyls front-pyls)]
+            [else
+             (append front-pyls drop-pocket-pyls rear-pyls)]))
         '()))
+  (define outer-has-local-spore?
+    (and (eq? canon 'spine-crawler)
+         (ormap (lambda (b)
+                  (<= (dist2d tx0 ty0
+                              (exact->inexact (hash-ref b 'x -9999.0))
+                              (exact->inexact (hash-ref b 'y -9999.0)))
+                      16.0)) ; physics: <=16.0t outer base Spore Crawler presence
+                (filter-ally-structures-by-syms ally-bldgs '(spore-crawler)))))
+  (define outer-has-front-spine?
+    (and (eq? canon 'spine-crawler)
+         (ormap (lambda (b)
+                  (define bx1 (exact->inexact (hash-ref b 'x -9999.0)))
+                  (define by1 (exact->inexact (hash-ref b 'y -9999.0)))
+                  (and (<= (dist2d tx0 ty0 bx1 by1) 15.0) ; physics: <=15.0t local outer Spine
+                       (> (+ (* (- bx1 tx0) eux) (* (- by1 ty0) euy)) 2.0))) ; physics: front enemy-facing side
+                (filter-ally-structures-by-syms ally-bldgs '(spine-crawler)))))
+  (define outer-anti-drop-pocket?
+    (or (memq canon '(missile-turret photon-cannon spore-crawler shield-battery))
+        (and (eq? canon 'spine-crawler)
+             (or (memq placement-dir '(mineral-line drop-pocket third))
+                 outer-has-local-spore?
+                 outer-has-front-spine?))))
+  (define has-rear-pocket-pylon?
+    (and need-power?
+         (ormap (lambda (p)
+                  (define bp (hash-ref p 'build-progress #f))
+                  (define px0 (exact->inexact (hash-ref p 'x -9999.0)))
+                  (define py0 (exact->inexact (hash-ref p 'y -9999.0)))
+                  (and (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS))
+                       (<= (dist2d px0 py0 dp-cx dp-cy) 9.5))) ; physics: <=9.5t Pylon reaching behind-mineral drop pocket
+                (filter-ally-structures-by-syms ally-bldgs '(pylon warp-prism-phasing)))))
+  (define power-sort-x (if (and outer-anti-drop-pocket? has-rear-pocket-pylon?) dp-cx choke-x0))
+  (define power-sort-y (if (and outer-anti-drop-pocket? has-rear-pocket-pylon?) dp-cy choke-y0))
   (define local-power-disk-cands
     (if need-power?
         (sort
@@ -8589,28 +8692,47 @@
                            (define px0 (exact->inexact (hash-ref p 'x -9999.0)))
                            (define py0 (exact->inexact (hash-ref p 'y -9999.0)))]
                      #:when (and (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS))
-                                 (<= (dist2d px0 py0 tx0 ty0) 14.0)) ; physics: <=14.0t ready Pylon near outer TH
+                                 (<= (dist2d px0 py0 tx0 ty0) 16.0)) ; physics: <=16.0t ready Pylon near outer TH / drop pocket
                      [r (in-list '(3.0 4.5 5.8 2.0))] ; physics: concentric rings inside 6.45t Pylon power disk
                      [k (in-range 12)] ; physics: 12-spoke angular lattice
                      #:do [(define ang (* k (/ (* 2.0 pi) 12.0)))
                            (define cx0 (+ px0 (* r (cos ang))))
                            (define cy0 (+ py0 (* r (sin ang))))
                            (define dth (dist2d cx0 cy0 tx0 ty0))]
-                     #:when (and (>= dth 5.0) (<= dth 13.5))) ; physics: 5.0..13.5t around outer TownHall
+                     #:when (and (>= dth 5.0) (<= dth 15.5))) ; physics: 5.0..15.5t covers behind-mineral drop pocket
            (cons cx0 cy0))
-         < #:key (lambda (pt) (dist2d (car pt) (cdr pt) choke-x0 choke-y0)))
+         < #:key (lambda (pt) (dist2d (car pt) (cdr pt) power-sort-x power-sort-y)))
         '()))
   (define base-def-cands
-    (let ([raw-def
-           (if (memq canon '(shield-battery bunker spine-crawler))
-               (append front-choke-cands local-power-disk-cands perim-cands min-cands)
-               (append min-cands perim-cands local-power-disk-cands))])
-      (define-values (in-band fallback-band)
-        (partition (lambda (pt)
-                     (define d (dist2d (snap-fn (car pt)) (snap-fn (cdr pt)) tx0 ty0))
-                     (and (>= d 6.5) (<= d 13.5))) ; physics: prefer 6.5..13.5t outer TownHall defense band
-                   raw-def))
-      (append in-band fallback-band)))
+    (cond
+      [outer-anti-drop-pocket?
+       (define pocket-first
+         (if (and (eq? canon 'spore-crawler) (pair? outer-exts))
+             min-cands
+             drop-pocket-cands))
+       (define fallback-rest
+         (let ([raw-rest
+                (if (memq canon '(shield-battery spine-crawler))
+                    (append min-cands front-choke-cands local-power-disk-cands perim-cands)
+                    (append min-cands local-power-disk-cands perim-cands))])
+           (define-values (in-band fallback-band)
+             (partition (lambda (pt)
+                          (define d (dist2d (snap-fn (car pt)) (snap-fn (cdr pt)) tx0 ty0))
+                          (and (>= d 6.5) (<= d 14.5))) ; physics: prefer 6.5..14.5t outer TownHall defense band
+                        raw-rest))
+           (append in-band fallback-band)))
+       (append pocket-first fallback-rest)]
+      [else
+       (let ([raw-def
+              (if (memq canon '(shield-battery bunker spine-crawler))
+                  (append front-choke-cands local-power-disk-cands perim-cands min-cands)
+                  (append min-cands perim-cands local-power-disk-cands))])
+         (define-values (in-band fallback-band)
+           (partition (lambda (pt)
+                        (define d (dist2d (snap-fn (car pt)) (snap-fn (cdr pt)) tx0 ty0))
+                        (and (>= d 6.5) (<= d 13.5))) ; physics: prefer 6.5..13.5t outer TownHall defense band
+                      raw-def))
+         (append in-band fallback-band))]))
   (define ordered-cands
     (if (memq canon '(pylon supply-depot))
         (append outer-pylon-ring-cands base-def-cands)
@@ -8633,7 +8755,9 @@
                   (and (<= (abs (- (car xy) tx0)) 22.0) ; physics: 22.0t local expansion pad cull radius
                        (<= (abs (- (cdr xy) ty0)) 22.0)))) ; physics: 22.0t local expansion pad cull radius
             (if (list? exp-pads) exp-pads '())))
-  (define (pick-from cands tgt-h req-terr? anti-clump-pylon?)
+  (define (pick-from cands tgt-h req-terr? anti-clump-pylon? [corr-min #f])
+    (define eff-corr-min
+      (or corr-min (if (memq canon '(pylon supply-depot)) 2.0 1.6))) ; physics: mining lane clearance
     (for/first ([pt (in-list cands)]
                 #:do [(define sx (snap-fn (car pt)))
                       (define sy (snap-fn (cdr pt)))]
@@ -8647,7 +8771,7 @@
                             (simcity-site-valid? canon sx sy local-phys-aabbs local-addon-aabbs local-res-aabbs local-exp-pads
                                                  grids-ok? w h pref bref href tgt-h
                                                  #:corridors corridors
-                                                 #:corridor-min-dist (if (memq canon '(pylon supply-depot)) 2.0 1.6) ; physics: mining lane clearance
+                                                 #:corridor-min-dist eff-corr-min
                                                  #:min-bldg-gap (if (memq canon '(pylon supply-depot)) 1.25 0.0) ; physics: static defense may abut
                                                  #:require-terrain? req-terr?
                                                  #:creep-ref cref
@@ -8655,7 +8779,8 @@
                                                  #:addon-grid local-addon-grid
                                                  #:res-grid local-res-grid)))
       (cons sx sy)))
-  (or (and (eq? canon 'pylon) (pick-from ordered-cands th-h grids-ok? #t))
+  (or (and (eq? canon 'pylon) (pick-from ordered-cands th-h grids-ok? #t 2.0)) ; physics: >=2.0t harvest-corridor clearance
+      (and outer-anti-drop-pocket? (pick-from ordered-cands th-h grids-ok? #f 2.0)) ; physics: >=2.0t zero worker harvest path blockage
       (pick-from ordered-cands th-h grids-ok? #f)
       (pick-from ordered-cands #f grids-ok? #f)))
 
@@ -8801,7 +8926,8 @@
          (solve-outer-th-defense-or-power
           canon r-norm target-outer-th ex-f ey-f
           ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
-          min-pts geyser-pts grids-ok? w h pref bref href corridors map-grids)))
+          min-pts geyser-pts grids-ok? w h pref bref href corridors map-grids
+          placement-dir)))
   (define-values (rx0 ry0)
     (cond
       [outer-picked

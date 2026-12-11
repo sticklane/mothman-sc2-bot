@@ -259,7 +259,7 @@
       [(barracks)          (cons 3.80 0.30)] ; physics: blended Marine/Marauder/Reactor per-Rax M & G burn/sec
       [(factory)           (cons 4.80 3.85)] ; physics: Siege Tank / Thor / Hellion per-Factory M & G burn/sec
       [(starport)          (cons 4.50 4.35)] ; physics: Medivac / Viking / BC / Raven per-Starport M & G burn/sec
-      [(gateway)           (cons 4.20 1.35)] ; physics: Zealot / Stalker / Adept / HT per-Gate M & G burn/sec
+      [(gateway)           (cons 3.95 1.35)] ; physics: Zealot / Stalker / Adept / HT per-Gate effective M & G burn/sec
       [(robotics-facility) (cons 5.80 3.40)] ; physics: Immortal / Colossus / Disruptor per-Robo M & G burn/sec
       [(stargate)          (cons 5.60 3.85)] ; physics: VoidRay / Tempest / Carrier / Phoenix per-Stargate M & G burn/sec
       [else                (cons 4.50 0.0)]))
@@ -280,7 +280,7 @@
                         [(and node (eq? (sc2-tech-node-producer-slot node) family))
                          (define cyc-sec
                            (if (and (eq? family 'gateway) (memq 'warp-gate-research r-upgs))
-                               23.0 ; physics: ~23s Warp Gate cooldown cycle
+                               25.0 ; physics: ~25s effective Warp Gate cooldown cycle including warp-in cadence
                                (max 12.0 (/ (exact->inexact (sc2-tech-node-build-frames node))
                                             SC2-FASTER-FPS))))
                          (define rx-eligible?
@@ -294,6 +294,25 @@
             (values (max 2.50 (/ m-sum w-sum))
                     (max 0.0 (/ g-sum w-sum)))
             (values (car default-mg) (cdr default-mg))))))
+
+;; W69-P0-2: Raised Protoss 3-4 base Gateway target (7..8 on 3b >= 52w, 10..12 on 4b >= 66w)
+;; and Terran 3b Barracks target (7..8 on 3b >= 50..54w) for 8:00..10:00 macro throughput.
+(define (w69-protoss-target-gateways r-bases workers sec)
+  (define base-t (pro-protoss-target-gateways r-bases workers sec))
+  (cond
+    [(and (>= r-bases 5) (>= workers 66)) (max base-t 14)] ; pro-data: 5+b >= 66 Probes scales to 14 Gateways
+    [(and (>= r-bases 4) (>= workers 66)) (max base-t 12)] ; pro-data: 4b >= 66 Probes scales to 10..12 Gateways by 9:30
+    [(and (>= r-bases 4) (>= workers 58)) (max base-t 10)] ; pro-data: 4b >= 58 Probes scales to 10 Gateways
+    [(and (>= r-bases 3) (>= workers 52)) (max base-t 8)]  ; pro-data: 3b >= 52 Probes scales to 7..8 Gateways by 7:30
+    [else base-t]))
+
+(define (w69-terran-target-barracks r-bases workers sec)
+  (define base-t (pro-terran-target-barracks r-bases workers sec))
+  (cond
+    [(and (>= r-bases 4) (>= workers 54)) (max base-t 8)] ; pro-data: 4b >= 54 SCVs scales to 8..10 Barracks
+    [(and (>= r-bases 3) (>= workers 54)) (max base-t 8)] ; pro-data: 3b >= 54 SCVs scales to 8 Barracks
+    [(and (>= r-bases 3) (>= workers 50)) (max base-t 7)] ; pro-data: 3b >= 50 SCVs scales smoothly to 7..8 Barracks
+    [else base-t]))
 
 (define (single-facility-mineral-drain-sec family [comp-mix #f] [r-upgs '()])
   (define-values (m-d _g-d) (single-facility-drain-sec family comp-mix r-upgs))
@@ -2144,7 +2163,7 @@
         (let* ([sg-share-def
                 (for/sum ([u (in-list '(phoenix void-ray oracle tempest carrier))])
                   (ht-fl comp-mix u 0.0))]
-               [pro-gw-ref (pro-protoss-target-gateways r-bases workers sec)]
+               [pro-gw-ref (w69-protoss-target-gateways r-bases workers sec)]
                [base-gw-cap
                 (if (or (>= sg-share-def 0.40) ; pro-data: >= 40% Stargate share is Skytoss, keep defensive Gate cap at 5
                         (>= (count-equivalent-structures tot 'stargate) 2) ; pro-data: >= 2 Stargates is active Skytoss transition
@@ -2152,17 +2171,26 @@
                                (count-equivalent-structures tot 'robotics-facility))
                             4)) ; pro-data: >= 4 Stargate+Robo tech facilities caps defensive Gateways at 6
                     (if (>= r-bases 4) 6 5)
-                    (+ 1 (* 2 r-bases)))] ; pro-data: 5 on 2b, 7 on 3b, 9 on 4b, 11 on 5b
-               [econ-gw (inexact->exact (floor (/ (exact->inexact (+ workers 1)) 7.0)))]) ; physics: ~1 defensive WarpGate per 7 Probes (4@28w, 5@36w, 7@48w, 9@62w)
+                    (cond
+                      [(>= r-bases 4) (+ 2 (* 2 r-bases))] ; pro-data: 10 on 4b, 12 on 5b
+                      [(= r-bases 3)  8] ; pro-data: 8 defensive WarpGates on 3 bases
+                      [else           5]))] ; pro-data: 5 defensive WarpGates on 2 bases
+               [econ-gw (inexact->exact (floor (/ (exact->inexact (+ workers 2)) 6.5)))]) ; physics: ~1 defensive WarpGate per 6.5 Probes (4@28w, 5@36w, 8@52w, 10@66w)
           (clamp-int (min pro-gw-ref base-gw-cap econ-gw) 4 (min pro-gw-ref base-gw-cap)))
         0))
   (define terran-2b-rush-def-rax-target
     (if (and (eq? race 'Terran)
              (eq? posture 'defend-rush)
-             (>= r-bases 2) ; pro-data: W64-P0-3 >= 2b Terran with >= 36 SCVs & >= 400M unblocks Rax 3..5 even under defend-rush (#5188635/#5188420)
-             (>= workers 36) ; pro-data: >= 36 SCVs sustains 3..5 Barracks Bio production
-             (>= (resource-ledger-avail-min ledger) 400)) ; physics: >= 400M banked funds Barracks 3..5 without starving defenders
-        5
+             (>= r-bases 2))
+        (cond
+          [(and (>= r-bases 3)
+                (>= workers 50) ; pro-data: >= 3b & >= 50 SCVs scales to 7 Barracks even under defend-rush
+                (>= (resource-ledger-avail-min ledger) 350)) ; physics: >= 350M funds 3-base Barracks 5..7 without starving defenders
+           7]
+          [(and (>= workers 36) ; pro-data: >= 36 SCVs sustains 3..5 Barracks Bio production
+                (>= (resource-ledger-avail-min ledger) 400)) ; physics: >= 400M banked funds Barracks 3..5 without starving defenders
+           5]
+          [else 0])
         0))
   (define rush-def-target-prod
     (max pvz-2b-rush-def-gw-target
@@ -2193,7 +2221,8 @@
         [(and (> pvz-2b-rush-def-gw-target 5) (< cur-prim pvz-2b-rush-def-gw-target)) 275] ; physics: >= 275M scales 6th..9th defensive Gate on 3-4 bases
         [else           350])) ; physics: >= 350M on 4th defensive Gate/Rax preserves ready Tank/Medivac/Immortal liquidity
     (define max-rush-pend-prim
-      (if (and (> pvz-2b-rush-def-gw-target 5) (>= (resource-ledger-avail-min ledger) 650)) ; physics: >= 650M bank on 3-4b defend-rush allows 2 concurrent Gates
+      (if (and (or (> pvz-2b-rush-def-gw-target 5) (> terran-2b-rush-def-rax-target 5))
+               (>= (resource-ledger-avail-min ledger) 550)) ; physics: >= 550M bank on 3-4b defend-rush allows 2 concurrent Gates/Rax
           2
           1))
     (when (and (< cur-prim rush-def-target-prod)
@@ -3147,8 +3176,8 @@
 
        (define pro-prim-cap
          (if (eq? race 'Terran)
-             (pro-terran-target-barracks r-bases workers sec)
-             (pro-protoss-target-gateways r-bases workers sec)))
+             (w69-terran-target-barracks r-bases workers sec)
+             (w69-protoss-target-gateways r-bases workers sec)))
        (define prim-sym (if (eq? race 'Terran) 'barracks 'gateway))
        (define other-combat-facs
          (if (eq? race 'Terran)
@@ -3179,7 +3208,10 @@
        (define terran-rax-income-cap0
          (if (eq? race 'Terran)
              (clamp-int (inexact->exact (ceiling (* INFRA-TERRAN-RAX-PER-SAT-BASE active-sat-min-bases)))
-                        (if (>= r-bases 2) 3 2) ; pro-data: >= 2..3 baseline Barracks even after heavy worker losses
+                        (cond
+                          [(and (>= r-bases 3) (>= workers 50)) 8] ; pro-data: >= 3b & >= 50 SCVs sustains 7..8 Barracks across gas Refineries
+                          [(>= r-bases 2) 3] ; pro-data: >= 2..3 baseline Barracks even after heavy worker losses
+                          [else 2])
                         INFRA-TERRAN-RAX-BW-CAP)
              INFRA-PRIM-PROD-BW-CAP))
        (define raw-open-inf (macro-step-input-open-slots input))
@@ -3271,7 +3303,11 @@
              (let ([sat-floor (inexact->exact (floor (* INFRA-TERRAN-RAX-FLOOR-PER-SAT-BASE active-sat-min-bases)))])
                (min terran-rax-income-cap
                     (if (>= r-bases 3)
-                        sat-floor ; physics: ~2.0 Barracks per active saturated mineral base (~6 on 3b, ~8 on 4b)
+                        (max sat-floor ; physics: ~2.0 Barracks per active saturated mineral base (~6 on 3b, ~8 on 4b)
+                             (cond
+                               [(and (not terran-mech-air-heavy?) (>= workers 54)) 8] ; pro-data: >= 3b & >= 54 SCVs scales smoothly to 8 Barracks
+                               [(and (not terran-mech-air-heavy?) (>= workers 50)) 7] ; pro-data: >= 3b & >= 50 SCVs scales smoothly to 7 Barracks
+                               [else 0]))
                         (min 3 sat-floor)))) ; pro-data: 2-base Terran holds 3-Rax backbone before 3rd CC
              0))
        (define protoss-midgame-gw-foundation?
@@ -3311,29 +3347,37 @@
                   [(< rax-share 0.35) (min 4 (+ 2 (quotient (max 0 (- r-bases 2)) 2)))] ; pro-data: 2..4 Barracks mixed Mech/Air
                   [else               (min 5 (+ 2 (sub1 r-bases)))])]
                [protoss-tech-heavy?
-                ;; W63-P0-2 (#5189242/#5189677/#5187702): Raise 3b/4b Gateway floors when sg-share < 0.40
-                ;; (6 on 3b, 8 on 4b) and amortize mineral float (+1 Gate per 350M > 650M, capped at
-                ;; pro-prim-cap) whenever supply < 188 so 3-4b Protoss converts mineral banks into army.
+                ;; W63-P0-2 + W69-P0-2: Scale 3-4b Protoss Gateway floors when not pure-Skytoss
+                ;; (7..8 on 3b >= 52w, 10..12 on 4b >= 66w) and amortize mineral float (+1 Gate per
+                ;; 275M > 450M, capped at pro-prim-cap) whenever supply < 188.
                 (let* ([pure-skytoss? (or (>= sg-share 0.40) ; pro-data: >= 40% Stargate share is true Skytoss
                                           (>= (count-equivalent-structures tot 'stargate) 2) ; pro-data: >= 2 Stargates is active Skytoss fleet
                                           (>= enemy-cap-air-sup-inf 12.0))] ; sc2-constant: >= 12 enemy capital-air supply prioritizes Stargates & outer static defense
                        [base-gw-floor
                         (cond
-                          [(>= r-bases 5) (if (not pure-skytoss?) 8 6)] ; pro-data: 6 Warp-Gates on 5b Skytoss, 8 on ground/Robo-heavy
+                          [(>= r-bases 5) (cond
+                                            [pure-skytoss? 6] ; pro-data: 6 Warp-Gates on 5b Skytoss
+                                            [(>= workers 66) 12] ; pro-data: 12 Warp-Gates on 5+b >= 66w non-Skytoss
+                                            [else 10])] ; pro-data: 10 Warp-Gates on 5+b non-Skytoss
                           [(= r-bases 4)  (cond
+                                            [(and (not pure-skytoss?) (>= workers 66)) 10] ; pro-data: 10..12 Warp-Gates on 4b >= 66 Probes
+                                            [(and (not pure-skytoss?) (>= workers 58)) 9]  ; pro-data: 9 Warp-Gates on 4b >= 58 Probes
                                             [(not pure-skytoss?) 8] ; pro-data: 8 Warp-Gates on 4 Nexuses when sg-share < 0.40
                                             [(or (>= workers 64) (>= avail-m 900.0)) 6] ; pro-data: >= 6 Warp-Gates on 4b Skytoss
                                             [else 5])]
-                          [(= r-bases 3)  (if (not pure-skytoss?)
-                                              6 ; pro-data: 6 Warp-Gates on 3 Nexuses when sg-share < 0.40
-                                              (max 5 (- 7 other-combat-facs)))] ; pro-data: >= 5 Warp-Gates on 3b Skytoss
+                          [(= r-bases 3)  (cond
+                                            [(and (not pure-skytoss?) (>= workers 52)) ; pro-data: >= 52 Probes 3-base saturation scales 7..8 Warp-Gates
+                                             (if (>= other-combat-facs 3) 7 8)] ; pro-data: 7..8 Warp-Gates on 3b >= 52 Probes
+                                            [(not pure-skytoss?) 6] ; pro-data: 6 Warp-Gates on 3 Nexuses when sg-share < 0.40
+                                            [else (max 5 (- 7 other-combat-facs))])] ; pro-data: >= 5 Warp-Gates on 3b Skytoss
                           [else           3])]
                        [tech-gw-amort
-                        (if (and (not pure-skytoss?) ; pro-data: pure Skytoss (>= 40% SG / >= 3 SG) preserves minerals for Stargates & outer static defense
+                        (if (and (not pure-skytoss?) ; pro-data: pure Skytoss (>= 40% SG / >= 2 SG) preserves minerals for Stargates & outer static defense
+                                 (or (>= r-bases 3) (>= avail-m 650.0)) ; pro-data: 2-base Protoss preserves 400M 3rd Nexus ahead of extra Gateways
                                  (< other-combat-facs 4) ; pro-data: < 4 Stargate+Robo tech facilities amortizes bank into Gateways
                                  (< (macro-step-input-supply-used input) INFRA-TERRAN-RAX-MAXOUT-SUP) ; sc2-constant: < 188/200 open supply amortizes mineral bank
                                  (not maxout-prim-amort-zero?))
-                            (inexact->exact (floor (/ (max 0.0 (- avail-m 650.0)) 350.0))) ; physics: +1 Gateway per 350M banked above 650M
+                            (inexact->exact (floor (/ (max 0.0 (- avail-m (if (>= r-bases 3) 450.0 650.0))) 275.0))) ; physics: +1 Gateway per 275M banked above 450M (3b+) / 650M (2b)
                             0)])
                   (min (max pro-prim-cap base-gw-floor)
                        INFRA-PRIM-PROD-BW-CAP
@@ -3341,12 +3385,24 @@
                [else
                 (let ([prim-cap (if (eq? race 'Terran) terran-rax-income-cap INFRA-PRIM-PROD-BW-CAP)]
                       [stop-now? (or maxout-prim-amort-zero? terran-rax-stop-adding?)]
-                      [bb (max (- total-backbone-floor other-combat-facs)
-                               3
-                               (+ 1 (* 2 (sub1 r-bases))))] ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
+                      [bb (if (eq? race 'Protoss)
+                              (cond
+                                [(and (>= r-bases 5) (>= workers 66)) 12] ; pro-data: 5+b >= 66 Probes ground Protoss scales to 12 Gateways
+                                [(and (>= r-bases 4) (>= workers 66)) 10] ; pro-data: 4b >= 66 Probes ground Protoss scales to 10..12 Gateways
+                                [(and (>= r-bases 4) (>= workers 58)) 9]  ; pro-data: 4b >= 58 Probes scales to 9 Gateways
+                                [(and (>= r-bases 3) (>= workers 52)) ; pro-data: >= 52 Probes 3-base ground Protoss scales 7..8 Gateways
+                                 (if (>= other-combat-facs 3) 7 8)] ; pro-data: 3b >= 52 Probes scales to 7..8 Gateways
+                                [else (max (- total-backbone-floor other-combat-facs)
+                                           3
+                                           (+ 1 (* 2 (sub1 r-bases))))])
+                              (max (- total-backbone-floor other-combat-facs)
+                                   3
+                                   (+ 1 (* 2 (sub1 r-bases)))))] ; pro-data: 3 on 2b, 5 on 3b, 7 on 4b, 9 on 5b
                       [amort (if (or maxout-prim-amort-zero? terran-rax-stop-adding?)
                                  0
-                                 (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0))))]) ; physics: +1 Rax/Gate per 350M > 600M
+                                 (inexact->exact
+                                  (floor (/ (max 0.0 (- avail-m (if (>= r-bases 3) 450.0 600.0)))
+                                            (if (>= r-bases 3) 275.0 350.0)))))]) ; physics: +1 Rax/Gate per 275M > 450M (3b+) or 350M > 600M (2b)
                   (if stop-now?
                       (min eff-prim-tot
                            prim-cap
@@ -3574,7 +3630,9 @@
                       (not maxout-prim-have10?))
                  (min (max 0 (- f-prim-bw-cap have-tot))
                       (max (if maxout-accel-active? maxout-accel-steps 0)
-                           (inexact->exact (floor (/ (max 0.0 (- avail-m 600.0)) 350.0))))) ; physics: +1 Rax/Gate per 350M > 600M (or 6:00..9:30 >450M max-out accel)
+                           (inexact->exact
+                            (floor (/ (max 0.0 (- avail-m (if (>= r-bases 3) 450.0 600.0)))
+                                      (if (>= r-bases 3) 275.0 350.0)))))) ; physics: +1 Rax/Gate per 275M > 450M (3b+) or 350M > 600M (2b)
                  0))
            (define mineral-flow-cap
              (+ (inexact->exact
@@ -3773,7 +3831,8 @@
            (define max-pend
              (cond
                [surge-bank-flush? (max 3 (min 5 (add1 (quotient bank-amort-prim-facs 2))))] ; physics: bank-scaled concurrent builds
-               [(and (memq f '(barracks gateway)) (< have-tot f-min) (>= avail-m 1200.0)) 3] ; physics: >= 1200M bank recovers starved Rax/Gate backbone 3-wide
+               [(and (memq f '(barracks gateway)) (< have-tot f-min) (>= avail-m (if (>= r-bases 3) 750.0 1200.0))) 3] ; physics: >= 750M (3b+) / 1200M (2b) bank recovers starved Rax/Gate backbone 3-wide
+               [(and (memq f '(barracks gateway)) (>= r-bases 3) (< have-tot n-star) (>= avail-m 900.0)) 3] ; physics: >= 900M float on 3b+ drains 3-wide into Rax/Gateways even post-9:30
                [(and maxout-accel-active? (memq f '(barracks gateway))) (max 2 (min 3 maxout-accel-steps))] ; physics: 6:00..9:30 >450M builds 2..3 concurrent Rax/Gates
                [(>= avail-m INFRA-BANK-FLUSH-PIVOT-MIN) INFRA-MAX-PENDING-PER-FAMILY]
                [else 1]))
@@ -3815,11 +3874,17 @@
                    (>= (resource-ledger-avail-gas ledger) (+ gas-cost req-gas-buf))))
              (define starved-prim-backbone?
                (and (memq f '(barracks gateway))
-                    (< have-tot f-min))) ; pro-data: recover primary Gate/Rax backbone up to f-min without Robo/Fac lock
+                    (< have-tot f-min)
+                    (not (and (eq? f 'gateway)
+                              (>= have-tot 6) ; pro-data: >= 6 Gateways preserves 275M Robo liquidity when Robo slot sits open
+                              (> (ledger-open-slot-count ledger 'robotics-facility) 0)
+                              (>= (resource-ledger-avail-gas ledger) 100)
+                              (< (resource-ledger-avail-min ledger) 600))))) ; physics: >= 600M bank scales Gateways 7..12 alongside open Robo
              (define open-sg-cap-hm
                (if (and (eq? f 'gateway)
                         (= gw-proxy-disc 0)
                         (not skip-pure-gnd-sg-hold?)
+                        (not (and starved-prim-backbone? (not pure-skytoss-maxout-inf?)))
                         protoss-tech-heavy?
                         (> (ledger-open-slot-count ledger 'stargate) 0)
                         (>= (resource-ledger-avail-gas ledger) 150)) ; physics: >= 150G ready for Tempest/VoidRay on open Stargate
@@ -3872,6 +3937,7 @@
                (define tier
                  (if (or want-cap-sp2-early?
                          (and (> gw-proxy-disc 0) (< have-tot 2))
+                         (and (eq? f 'gateway) protoss-midgame-gw-foundation? (not pure-skytoss-maxout-inf?) (< have-tot 6)) ; pro-data: >=6 Gateways foundation on 3b+/34+w ground-macro commits ahead of T2-macro bloat
                          (and starved-prim-backbone? (>= avail-m 1200.0))) ; physics: >= 1200M bank with starved Rax/Gate backbone promotes to T1-core
                      'T1-core
                      'T2-macro))
@@ -3889,57 +3955,75 @@
                                  (or (and (> gw-proxy-disc 0) home-gw-hint-xy)
                                      fac-spillover-xy)
                                  'facility-throughput-scale))
-               (unless (ledger-try-commit! ledger freq)
-                 ;; Law D: Reserve missing backbone `gateway`/`barracks` at `'T1-core` (`<= 15s`)
-                 ;; when `have_tot < f_min` or `(avail_gas >= 400 & open_slots == 0)`
-                 ;; so mineral filler never starves 150M Gateways/Barracks while gas floats!
-                 (define want-backbone-res?
-                   (and allow-backbone-reserve?
-                        (memq f '(barracks gateway))
-                        (= pend 0)
-                        (<= (length (resource-ledger-reservations ledger)) 1)
-                        (not (memq posture '(defend-worker-rush defend-rush)))
-                        (or (< have-tot f-min)
-                            (and (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G float with 0 open primary slots
-                                 (= (ledger-open-slot-count ledger f) 0)))
-                        (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
-                                           (exact->inexact (resource-ledger-avail-min ledger))))
-                               (max 4.0 r-m))
-                            INFRA-BACKBONE-RESERVE-SEC)))
-                 (define fac-escrow-ok?
-                   (and (not fac-escrow-cooldown?)
-                        (not (refusal-active? (resource-ledger-physical-refusals ledger) 'factory frame))
-                        (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
-                                           (exact->inexact (resource-ledger-avail-min ledger))))
-                               (max 4.0 r-m))
-                            INFRA-FAC-ESCROW-MAX-ETA-SEC)
-                        (or (= gas-cost 0)
-                            (>= (resource-ledger-avail-gas ledger) gas-cost)
-                            (and (> (resource-ledger-g-rate-sec ledger) 0.5) ; physics: > 0.5 G/s confirms active gas mining
-                                 (<= (/ (max 0.0 (- (exact->inexact gas-cost)
-                                                    (exact->inexact (resource-ledger-avail-gas ledger))))
-                                        (resource-ledger-g-rate-sec ledger))
-                                     INFRA-FAC-ESCROW-MAX-ETA-SEC)))))
-                 (define want-cap-sp2-res?
-                   (and (= pend 0)
-                        (or (and (eq? f 'starport)
-                                 (<= (length (resource-ledger-reservations ledger)) 2)
-                                 (or (and terran-cap-air-active?
-                                          (< have-tot 2)
-                                          (>= rdy-refineries 2)) ; physics: >= 2 Refineries sustains 2nd Starport escrow vs capital air
-                                     (and (> tvt-air-sp-target 0)
-                                          (< have-tot tvt-air-sp-target))))
-                            (and (eq? f 'factory)
-                                 fac-escrow-ok?
-                                 (<= (length (resource-ledger-reservations ledger)) 2)
-                                 (> terran-heavy-gnd-fac-target 0)
-                                 (< have-tot terran-heavy-gnd-fac-target))
-                            (and (eq? f 'stargate)
-                                 (<= (length (resource-ledger-reservations ledger)) 4) ; governor-param: <= 4 escrows keeps 2nd/3rd Stargate active alongside Forge/upgs
-                                 (> protoss-cap-sg-target 0)
-                                 (< have-tot protoss-cap-sg-target)))))
-                 (when (or want-backbone-res? want-cap-sp2-res?)
-                   (ledger-reserve! ledger (struct-copy ledger-request freq [tier 'T1-core])))))))
+               (define committed-fac1 (ledger-try-commit! ledger freq))
+               (cond
+                 [committed-fac1
+                  ;; W69-P0-2: Active bank-drain concurrency for primary Gateways/Barracks so
+                  ;; >= 700M..1,000M+ mineral floats commit 2..3 concurrent facilities immediately!
+                  (when (and (memq f '(barracks gateway))
+                             (>= r-bases 3)
+                             (>= avail-m 700.0)) ; physics: >= 700M float on 3b+ funds 2..3 concurrent 150M Gateways/Barracks while keeping >= 400M army liquidity
+                    (define extra-allowed
+                      (min (max 0 (- n-star (add1 have-tot)))
+                           (max 0 (- max-pend (add1 pend)))
+                           (if (>= avail-m 1000.0) 2 1))) ; physics: up to 3 total @ >= 1000M, 2 total @ >= 700M
+                    (let loop-extra ([rem extra-allowed])
+                      (when (and (> rem 0)
+                                 (>= (resource-ledger-avail-min ledger)
+                                     (+ (sc2-tech-node-min-cost fnode) 250))) ; physics: keep >= 250M liquidity after concurrent extra Gate/Rax
+                        (when (ledger-try-commit! ledger freq)
+                          (loop-extra (sub1 rem))))))]
+                 [else
+                  ;; Law D: Reserve missing backbone `gateway`/`barracks` at `'T1-core` (`<= 15s`)
+                  ;; when `have_tot < f_min` or `(avail_gas >= 400 & open_slots == 0)`
+                  ;; so mineral filler never starves 150M Gateways/Barracks while gas floats!
+                  (define want-backbone-res?
+                    (and allow-backbone-reserve?
+                         (memq f '(barracks gateway))
+                         (= pend 0)
+                         (<= (length (resource-ledger-reservations ledger)) 1)
+                         (not (memq posture '(defend-worker-rush defend-rush)))
+                         (or (< have-tot f-min)
+                             (and (>= (resource-ledger-avail-gas ledger) 400) ; physics: >= 400G float with 0 open primary slots
+                                  (= (ledger-open-slot-count ledger f) 0)))
+                         (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
+                                            (exact->inexact (resource-ledger-avail-min ledger))))
+                                (max 4.0 r-m))
+                             INFRA-BACKBONE-RESERVE-SEC)))
+                  (define fac-escrow-ok?
+                    (and (not fac-escrow-cooldown?)
+                         (not (refusal-active? (resource-ledger-physical-refusals ledger) 'factory frame))
+                         (<= (/ (max 0.0 (- (exact->inexact (sc2-tech-node-min-cost fnode))
+                                            (exact->inexact (resource-ledger-avail-min ledger))))
+                                (max 4.0 r-m))
+                             INFRA-FAC-ESCROW-MAX-ETA-SEC)
+                         (or (= gas-cost 0)
+                             (>= (resource-ledger-avail-gas ledger) gas-cost)
+                             (and (> (resource-ledger-g-rate-sec ledger) 0.5) ; physics: > 0.5 G/s confirms active gas mining
+                                  (<= (/ (max 0.0 (- (exact->inexact gas-cost)
+                                                     (exact->inexact (resource-ledger-avail-gas ledger))))
+                                         (resource-ledger-g-rate-sec ledger))
+                                      INFRA-FAC-ESCROW-MAX-ETA-SEC)))))
+                  (define want-cap-sp2-res?
+                    (and (= pend 0)
+                         (or (and (eq? f 'starport)
+                                  (<= (length (resource-ledger-reservations ledger)) 2)
+                                  (or (and terran-cap-air-active?
+                                           (< have-tot 2)
+                                           (>= rdy-refineries 2)) ; physics: >= 2 Refineries sustains 2nd Starport escrow vs capital air
+                                      (and (> tvt-air-sp-target 0)
+                                           (< have-tot tvt-air-sp-target))))
+                             (and (eq? f 'factory)
+                                  fac-escrow-ok?
+                                  (<= (length (resource-ledger-reservations ledger)) 2)
+                                  (> terran-heavy-gnd-fac-target 0)
+                                  (< have-tot terran-heavy-gnd-fac-target))
+                             (and (eq? f 'stargate)
+                                  (<= (length (resource-ledger-reservations ledger)) 4) ; governor-param: <= 4 escrows keeps 2nd/3rd Stargate active alongside Forge/upgs
+                                  (> protoss-cap-sg-target 0)
+                                  (< have-tot protoss-cap-sg-target)))))
+                  (when (or want-backbone-res? want-cap-sp2-res?)
+                    (ledger-reserve! ledger (struct-copy ledger-request freq [tier 'T1-core])))]))))
 
          ;; Protoss Fleet Beacon unlock on >= 2 Battlecruisers, >= 12 capital-air supply (`#5186054`),
          ;; or W63-P0-2 early PvT heavy Siege Tank Tempest pivot (`#5187702`)

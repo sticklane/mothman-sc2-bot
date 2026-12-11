@@ -495,7 +495,84 @@
      (define b-om (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'home-defense)) bs-om))
      (check-not-false b-om)
      (check-equal? (tactical-command-batch-kind b-om) 'batch-move
-                   "W68-P0-2: Off-screen outer-base wave-muster hold regroups home-defense via batch-move"))))
+                   "W68-P0-2: Off-screen outer-base wave-muster hold regroups home-defense via batch-move"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 5. W69-P0-1: Viewport Salience Balance (0.87 < 1.08) & Batched Drop Intercept
+   ;; --------------------------------------------------------------------------
+   (test-case "W69-P0-1: Local 'home-defense drop intercept yields 0.87 (<1.08 active mid-map battle lock) and emits crisp off-screen batched attack-move (>=4 FP8 batch)"
+     (define ally-ths-69
+       (list (mk-bldg 69001 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 69002 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 69003 'nexus 94.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     ;; Mid-map 'main-army actively fighting enemy army @(106, 106)
+     (define main-u69
+       (for/list ([i (in-range 16)])
+         (mk-unit (+ 69101 i) 'stalker (+ 102.0 (* 0.3 (modulo i 4))) (+ 102.0 (* 0.3 (quotient i 4))))))
+     (define main-tags69 (map (lambda (u) (hash-ref u 'id)) main-u69))
+     ;; Bounded local drop intercept squad (6 Stalkers = 12 sup) defending 3rd base @(92, 32)
+     (define hd-u69
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 69201 i) 'stalker (+ 90.0 (* 0.4 i)) 32.0)))
+     (define hd-tags69 (map (lambda (u) (hash-ref u 'id)) hd-u69))
+     (define e-mid-69
+       (for/list ([i (in-range 12)])
+         (mk-unit (+ 69301 i) 'marauder (+ 110.0 (* 0.4 (modulo i 4))) (+ 104.0 (* 0.4 (quotient i 4))))))
+     (define e-drop-69
+       (cons (mk-unit 69401 'medivac 95.0 33.0 #:flying? #t)
+             (for/list ([i (in-range 6)])
+               (mk-unit (+ 69402 i) 'marine (+ 95.2 (* 0.3 i)) 33.2))))
+     (define fp-69
+       (build-frame-perception 16000 (append main-u69 hd-u69) ally-ths-69 (append e-mid-69 e-drop-69) '()
+                               #:supply-used 110 #:supply-cap 150 #:race 'Protoss))
+     (define sv-main69 (squad-view 'main-army 'commit main-tags69 #f 102.5 102.5 32.0 #f))
+     (define sv-hd69 (squad-view 'home-defense 'commit hd-tags69 #f 91.0 32.0 12.0 #f))
+     ;; (a) Viewport salience balance: 'main-army active battle lock >=1.08, local 'home-defense drop glance = 0.87 (<1.08, non-crisis)
+     (define cam-reqs69 (compute-squad-camera-requests fp-69 (list sv-main69 sv-hd69) #t))
+     (define main-bid69 (findf (lambda (r) (eq? (camera-salience-request-squad-id r) 'main-army)) cam-reqs69))
+     (define hd-bid69 (findf (lambda (r) (eq? (camera-salience-request-squad-id r) 'home-defense)) cam-reqs69))
+     (check-not-false main-bid69 "W69-P0-1: Active mid-map 'main-army emits camera request")
+     (check-not-false hd-bid69 "W69-P0-1: Local 'home-defense intercept emits camera request")
+     (check-true (>= (camera-salience-request-salience main-bid69) 1.08)
+                 "W69-P0-1: Active mid-map battle holds >=1.08 camera lock")
+     (check-true (< (camera-salience-request-salience hd-bid69) 1.08)
+                 "W69-P0-1: Local 'home-defense drop glance stays strictly below 1.08 mid-map battle lock")
+     (check-true (< (abs (- (camera-salience-request-salience hd-bid69) 0.87)) 1e-6)
+                 (format "W69-P0-1: Local 'home-defense drop glance emits 0.87 salience (got ~a)"
+                         (camera-salience-request-salience hd-bid69)))
+     (check-false (camera-salience-request-urgent-crisis? hd-bid69)
+                  "W69-P0-1: Local 'home-defense drop glance is non-crisis so FP7 mid-map dwell never breaks")
+
+     ;; (b) Crisp off-screen batched attack-move intercept while camera stays locked on mid-map 'main-army!
+     (define reg-69 (make-squad-registry))
+     (for ([t (in-list main-tags69)]) (hash-set! (squad-registry-tag-owner reg-69) t 'main-army))
+     (for ([t (in-list hd-tags69)]) (hash-set! (squad-registry-tag-owner reg-69) t 'home-defense))
+     (define hsq-69 (hash-ref (squad-registry-squads reg-69) 'home-defense))
+     (set-squad-record-state! hsq-69 'commit)
+     (set-squad-record-state-entered-frame! hsq-69 16000)
+     (set-squad-record-objective-x! hsq-69 95.2)
+     (set-squad-record-objective-y! hsq-69 33.2)
+     (define batches-69
+       (step-squad-micro! reg-69 (make-squad-ability-state) fp-69 (list sv-main69 sv-hd69)
+                          (make-default-fairplay-tactical-budget
+                           #:frame 16000 #:cam-x 102.5 #:cam-y 102.5 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 2)
+                          (make-order-ledger)))
+     (define hd-atk-69
+       (findf (lambda (b)
+                (and (eq? (tactical-command-batch-squad-id b) 'home-defense)
+                     (eq? (tactical-command-batch-kind b) 'batch-attack-pos)))
+              batches-69))
+     (check-not-false hd-atk-69 "W69-P0-1: Off-screen 'home-defense emits crisp batched attack-move intercept")
+     (check-true (>= (length (tactical-command-batch-unit-tags hd-atk-69)) 4)
+                 "W69-P0-1: Off-screen 'home-defense intercept preserves >=4 FP8 batch size")
+
+     ;; (c) Negative guard: Full-army home defense (main-army recalled / empty) STILL emits >=1.08 crisis salience!
+     (define cam-reqs-full (compute-squad-camera-requests fp-69 (list sv-hd69) #t))
+     (define hd-bid-full (findf (lambda (r) (eq? (camera-salience-request-squad-id r) 'home-defense)) cam-reqs-full))
+     (check-not-false hd-bid-full)
+     (check-true (>= (camera-salience-request-salience hd-bid-full) 1.08)
+                 "W69-P0-1 negative guard: Full-army home breach with no separate main-army keeps >=1.08 crisis lock"))))
 
 (define fails (run-tests w63-squad-micro-suite))
 (if (= fails 0)

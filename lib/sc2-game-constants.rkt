@@ -1256,19 +1256,31 @@
     raven
     battlecruiser))
 
+;; Terran units whose SC2 UnitTypeData.tech_requirement points to a standalone tech
+;; structure (GhostAcademy / Armory / FusionCore) rather than the attached TechLab, so
+;; live ResponseData always reports require_attached = #f even though SC2 strictly
+;; requires an attached TechLab to train them (#5191533, #5191534).
+(: SC2-TECHLAB-STANDALONE-TECH-UNIT-SYMS (Listof Symbol))
+(define SC2-TECHLAB-STANDALONE-TECH-UNIT-SYMS
+  '(ghost
+    thor
+    battlecruiser))
+
 (: sc2-unit-requires-techlab? (-> Any Boolean))
 (define (sc2-unit-requires-techlab? sym)
   (cond
     [(not (symbol? sym)) #f]
     [(unbox SC2-LIVE-DATA-ACTIVE?)
      (define canon (canonical-unit-type-sym sym))
-     (define live
-       (hash-ref SC2-LIVE-TECHLAB-OVERLAY sym
-                 (lambda ()
-                   (hash-ref SC2-LIVE-TECHLAB-OVERLAY canon (lambda () 'miss)))))
-     (if (boolean? live)
-         live
-         (and (memq canon SC2-TECHLAB-REQUIRED-UNIT-SYMS) #t))]
+     (if (memq canon SC2-TECHLAB-STANDALONE-TECH-UNIT-SYMS)
+         #t
+         (let ([live
+                (hash-ref SC2-LIVE-TECHLAB-OVERLAY sym
+                          (lambda ()
+                            (hash-ref SC2-LIVE-TECHLAB-OVERLAY canon (lambda () 'miss))))])
+           (if (boolean? live)
+               live
+               (and (memq canon SC2-TECHLAB-REQUIRED-UNIT-SYMS) #t))))]
     [else
      (and (memq (canonical-unit-type-sym sym) SC2-TECHLAB-REQUIRED-UNIT-SYMS) #t)]))
 
@@ -2990,9 +3002,12 @@
     (hash-set! SC2-LIVE-ATTR-OVERLAY canon eff-mask)
     (unless (eq? raw-sym canon)
       (hash-set! SC2-LIVE-ATTR-OVERLAY raw-sym eff-mask)))
-  (hash-set! SC2-LIVE-TECHLAB-OVERLAY canon require-attached?)
+  (define eff-require-attached?
+    (or require-attached?
+        (and (memq canon SC2-TECHLAB-STANDALONE-TECH-UNIT-SYMS) #t)))
+  (hash-set! SC2-LIVE-TECHLAB-OVERLAY canon eff-require-attached?)
   (unless (eq? raw-sym canon)
-    (hash-set! SC2-LIVE-TECHLAB-OVERLAY raw-sym require-attached?))
+    (hash-set! SC2-LIVE-TECHLAB-OVERLAY raw-sym eff-require-attached?))
   (when (> build-frames 0)
     (hash-set! SC2-LIVE-BUILD-TIME-OVERLAY canon build-frames)
     (unless (eq? raw-sym canon)

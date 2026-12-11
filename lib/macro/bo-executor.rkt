@@ -1302,6 +1302,19 @@
        [else
         (values 'ready proxy-xy)])]))
 
+;; Adds a single-step structure refusal to the fresh per-step `ledger` without mutating caller hashes.
+(define (ledger-add-step-refusal! ledger sym)
+  (define cur (resource-ledger-physical-refusals ledger))
+  (define next
+    (cond
+      [(hash? cur)
+       (if (immutable? cur)
+           (hash-set cur sym #t)
+           (hash-set (for/hasheq ([(k v) (in-hash cur)]) (values k v)) sym #t))]
+      [(list? cur) (cons sym cur)]
+      [else (hasheq sym #t)]))
+  (set-resource-ledger-physical-refusals! ledger next))
+
 (define (run-bo-executor! st ledger input world raw-scouts)
   (define race (macro-step-input-race input))
   (define enemy-race (macro-step-input-enemy-race input))
@@ -1584,6 +1597,21 @@
                             0)
                          (>= (eunit-grad 'zergling) 6) ; pro-data: >= 6 Zerglings defending natural
                          (>= sec 150.0)))] ; pro-data: >= 2:30 (150s) zero-kill 2-base hold pivots to Natural CC + Factory
+               [(tvp-1base-2gas-cyclone)
+                (and (>= conf-eb-grad 2) ; physics: opponent stabilized on >= 2 confirmed bases
+                     (<= ew-killed-grad 1) ; pro-data: <= 1 worker kill means 1-base Cyclone did not break economy
+                     (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 250.0 bel-enemy-army-val))) ; physics: < 1.60x army wipe parity
+                     (or (>= sec vc-grad-min-sec-bo) ; pro-data: >= 255.0s (hit-min+40s) post-Cyclone-spike bailout
+                         (and (>= sec 215.0) ; pro-data: >= 3:35 hit window facing Battery/Cannon/Immortal 2-base hold
+                              (> (+ (ebldg-grad 'shield-battery)
+                                    (ebldg-grad 'photon-cannon)
+                                    (eunit-grad 'immortal))
+                                 0))))]
+               [(pvp-proxy-robo-immortal)
+                (and (>= sec vc-grad-min-sec-bo) ; pro-data: >= 265.0s (hit-min+40s) post-Immortal-spike stabilization check
+                     (>= conf-eb-grad 2) ; physics: opponent stabilized on >= 2 confirmed bases
+                     (<= ew-killed-grad 3) ; pro-data: <= 3 worker kills means proxy Robo did not break economy
+                     (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 250.0 bel-enemy-army-val))))] ; physics: < 1.60x army wipe parity
                [(zvt-26d-roach-ravager-bust)
                 ;; W62-P0-1B + W66-P0-2: Respect spec-hit-min-sec + 40.0s runway before lifting
                 ;; 26-Drone bust so Ravager wave actually hits before graduating to 3-base macro.
@@ -2854,6 +2882,240 @@
          (unless (ledger-try-commit! ledger freq-tf)
            (when (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G nearing 100G Factory cost
              (ledger-reserve! ledger freq-tf))))]))
+  ;; W69-P1-4: Terran post-bailout macro recovery hygiene:
+  ;; 1. Cap post-bailout Starports at 1 until 3rd CC and 5 Barracks are established (unless enemy air confirmed).
+  ;; 2. Prioritize Natural CC (< 2 bases) and 3-to-5 Barracks Bio backbone ahead of extraneous Starports.
+  ;; 3. Enforce Depot supply headroom against live production wave demand so post-bailout never supply-blocks.
+  (define terran-cyclone-active-or-followup?
+    (and (eq? race 'Terran)
+         (or cheese-followup-active?
+             (and (bo-playbook? next-pb)
+                  (eq? (bo-playbook-id next-pb) 'tvp-1base-2gas-cyclone)))))
+  (when (and (eq? race 'Terran)
+             (or cheese-followup-active?
+                 (and eff-handoff?
+                      (bo-playbook? next-pb)
+                      (eq? (bo-playbook-id next-pb) 'tvp-1base-2gas-cyclone))))
+    (define w-trec (world-with-ledger-commits world ledger))
+    (define tot-trec (bo-eval-world-total-buildings w-trec))
+    (define rdy-trec (bo-eval-world-ready-buildings w-trec))
+    (define tot-tbases (bo-eval-world-total-bases w-trec))
+    (define tot-trax (count-equivalent-structures tot-trec 'barracks))
+    (define tot-tsp (count-equivalent-structures tot-trec 'starport))
+    (define main-xy-trec (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
+    (when (and (>= tot-tsp 1) ; physics: >= 1 Starport already built or in progress
+               (or (< tot-tbases 3) ; pro-data: cap post-bailout Starports at 1 until 3rd CC
+                   (< tot-trax 5)) ; pro-data: and 5-Barracks Bio backbone established
+               (not enemy-confirmed-air-bo?))
+      (ledger-add-step-refusal! ledger 'starport))
+    (when (and cheese-followup-active?
+               core-prereqs-ok?
+               (not under-home-pressure?)
+               (not (memq eff-forced-posture '(defend-worker-rush defend-rush))))
+      (cond
+        [(< tot-tbases 2)
+         (define ccnode-tr (lookup-sc2-tech-node 'command-center))
+         (when ccnode-tr
+           (define ccreq-tr
+             (ledger-request 'command-center 'bo 'T1-core 'expand
+                             (sc2-tech-node-min-cost ccnode-tr) 0 0 'worker
+                             (tech-node-slot-duration-sec ccnode-tr) 1
+                             (and (hash? anchors-bo) (hash-ref anchors-bo 'natural #f))
+                             'post-bailout-natural-cc))
+           (unless (ledger-try-commit! ledger ccreq-tr)
+             (ledger-reserve! ledger ccreq-tr)))]
+        [else
+         (define target-trax
+           (if (or (>= tot-tbases 3)
+                   (>= (bo-eval-world-workers w-trec) (* 2 SC2-IDEAL-WORKERS-PER-MINERAL-LINE))) ; physics: 2-base mineral saturation -> 5-Rax convergence
+               5 ; pro-data: 5-Barracks Bio convergence on 3rd CC or 2-base saturation
+               3)) ; pro-data: 3-Barracks Bio foundation on 2 bases
+         (define hold-for-bio-tl-upg?
+           (and (> (ledger-open-slot-count ledger 'barracks-techlab-research) 0)
+                (>= (resource-ledger-avail-gas ledger) 100) ; sc2-constant: 100G Stimpack / Combat Shield cost
+                (< (resource-ledger-avail-min ledger) 350) ; physics: preserve 100M Stim/Shield + 100M SCVs before 150M Barracks #3
+                (or (and (not (memq 'stimpack (bo-eval-world-researched-upgrades w-trec)))
+                         (not (memq 'stimpack (bo-eval-world-pending-upgrades w-trec))))
+                    (and (not (memq 'combat-shield (bo-eval-world-researched-upgrades w-trec)))
+                         (not (memq 'combat-shield (bo-eval-world-pending-upgrades w-trec)))))))
+         (when (and (< tot-trax target-trax)
+                    (not hold-for-bio-tl-upg?)
+                    (> (count-equivalent-structures rdy-trec 'supply-depot) 0))
+           (define rnode-tr (lookup-sc2-tech-node 'barracks))
+           (when rnode-tr
+             (hash-set! directives-ht 'barracks (bo-directives #f 0 #f 'main #f #t))
+             (define rreq-tr
+               (ledger-request 'barracks 'bo 'T1-core 'build
+                               (sc2-tech-node-min-cost rnode-tr) 0 0 'worker
+                               (tech-node-slot-duration-sec rnode-tr) 1 main-xy-trec
+                               'post-bailout-barracks))
+             (unless (ledger-try-commit! ledger rreq-tr)
+               (when (and (>= tot-tsp 1)
+                          (< tot-trax 3) ; pro-data: reserve Barracks #2..#3 ahead of surplus tech
+                          (>= (resource-ledger-avail-min ledger) 100)) ; physics: >= 100M nearing 150M Barracks cost
+                 (ledger-reserve! ledger rreq-tr)))))])))
+  (when (and terran-cyclone-active-or-followup?
+             (< (macro-step-input-supply-cap input) SC2-MAX-SUPPLY)
+             (>= (macro-step-input-supply-used input) 28)) ; pro-data: >= 28 supply post-opening Depot headroom guard
+    (define w-tsup (world-with-ledger-commits world ledger))
+    (define tot-tsup (bo-eval-world-total-buildings w-tsup))
+    (define rdy-tsup (bo-eval-world-ready-buildings w-tsup))
+    (define in-prog-deps-tr
+      (max 0 (- (count-equivalent-structures tot-tsup 'supply-depot)
+                (count-equivalent-structures rdy-tsup 'supply-depot))))
+    (define eff-free-sup-tr
+      (+ (- (macro-step-input-supply-cap input) (macro-step-input-supply-used input))
+         (* 8 in-prog-deps-tr))) ; sc2-constant: 8 supply per Supply Depot
+    (define wave-demand-tr
+      (+ (* 2 (count-equivalent-structures tot-tsup 'barracks)) ; physics: ~2 supply/cycle per Barracks
+         (* 2 (count-equivalent-structures tot-tsup 'factory)) ; physics: ~2 supply/cycle per Factory
+         (* 2 (count-equivalent-structures tot-tsup 'starport)) ; physics: ~2 supply/cycle per Starport
+         (bo-eval-world-total-bases w-tsup))) ; physics: 1 SCV/cycle per Command Center
+    (define target-hm-tr (max 6 (min 14 wave-demand-tr))) ; governor-param: 6..14 supply Depot lead buffer
+    (when (< eff-free-sup-tr target-hm-tr)
+      (define dnode-tr (lookup-sc2-tech-node 'supply-depot))
+      (when dnode-tr
+        (define dreq-tr
+          (ledger-request 'supply-depot 'bo 'T0-survival 'build
+                          (sc2-tech-node-min-cost dnode-tr) 0 0 'worker
+                          (tech-node-slot-duration-sec dnode-tr) 1 #f
+                          'post-bailout-supply-headroom))
+        (unless (ledger-try-commit! ledger dreq-tr)
+          (ledger-reserve! ledger dreq-tr)))))
+  ;; W69-P1-4: Protoss post-bailout 2-base 4-Gate + Robo + uninterrupted Probe recovery:
+  ;; prevents graduated Protoss cheese (e.g. pvp-proxy-robo-immortal) from lagging in Probes
+  ;; or stalling on < 4 Gateways while detouring into Stargate / 2nd Robo on 2 bases.
+  (when (and (eq? race 'Protoss)
+             cheese-followup-active?
+             core-prereqs-ok?
+             (not (eq? eff-forced-posture 'defend-worker-rush)))
+    (define w-prec0 (world-with-ledger-commits world ledger))
+    (define tot-prec0 (bo-eval-world-total-buildings w-prec0))
+    (define tot-pbases0 (bo-eval-world-total-bases w-prec0))
+    (define main-xy-prec (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
+    (define nat-xy-prec (and (hash? anchors-bo) (hash-ref anchors-bo 'natural #f)))
+    (when (not under-home-pressure?)
+      (define pnode-pr (lookup-sc2-tech-node 'probe))
+      (when pnode-pr
+        (define pcost-pr (max 1 (sc2-tech-node-min-cost pnode-pr)))
+        (define cur-probes-pr (bo-eval-world-workers w-prec0))
+        (define tot-passim-pr (max 2 (count-equivalent-structures tot-prec0 'assimilator)))
+        (define sat-ceil-pr
+          (min (+ (* 3 SC2-IDEAL-WORKERS-PER-MINERAL-LINE)
+                  (* 6 SC2-IDEAL-WORKERS-PER-GEYSER)) ; physics: 3-base full Probe saturation ceiling (66 Probes)
+               (+ (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE tot-pbases0)
+                  (* SC2-IDEAL-WORKERS-PER-GEYSER tot-passim-pr))))
+        (define open-nx-pr (ledger-open-slot-count ledger 'townhall-any))
+        (define avail-m-pr (resource-ledger-avail-min ledger))
+        (define avail-s-pr (resource-ledger-avail-supply ledger))
+        (define hold-nat-sprint-pr?
+          (and (< tot-pbases0 2)
+               (not (eq? eff-forced-posture 'defend-rush))
+               (>= avail-m-pr 300))) ; physics: >= 300M on 1 base sprints directly into 400M Natural Nexus
+        (when (and (> open-nx-pr 0)
+                   (< cur-probes-pr sat-ceil-pr)
+                   (>= avail-m-pr pcost-pr)
+                   (>= avail-s-pr 1)
+                   (not hold-nat-sprint-pr?))
+          (define pbatch-pr
+            (min open-nx-pr
+                 (quotient avail-m-pr pcost-pr)
+                 avail-s-pr
+                 (- sat-ceil-pr cur-probes-pr)))
+          (when (> pbatch-pr 0)
+            (ledger-try-commit!
+             ledger
+             (ledger-request 'probe 'bo 'T1-core 'train
+                             (* pbatch-pr pcost-pr) 0
+                             (* pbatch-pr (sc2-tech-node-supply-cost pnode-pr))
+                             'townhall-any (tech-node-slot-duration-sec pnode-pr)
+                             pbatch-pr #f 'post-bailout-probe-recovery))))))
+    (define w-prec1 (world-with-ledger-commits world ledger))
+    (define tot-prec1 (bo-eval-world-total-buildings w-prec1))
+    (define rdy-prec1 (bo-eval-world-ready-buildings w-prec1))
+    (define tot-pbases1 (bo-eval-world-total-bases w-prec1))
+    (cond
+      [(and (< tot-pbases1 2)
+            (not under-home-pressure?)
+            (not (eq? eff-forced-posture 'defend-rush)))
+       (define nxnode-pr (lookup-sc2-tech-node 'nexus))
+       (when nxnode-pr
+         (define nxreq-pr
+           (ledger-request 'nexus 'bo 'T1-core 'expand
+                           (sc2-tech-node-min-cost nxnode-pr) 0 0 'worker
+                           (tech-node-slot-duration-sec nxnode-pr) 1 nat-xy-prec
+                           'post-bailout-natural-nexus))
+         (unless (ledger-try-commit! ledger nxreq-pr)
+           (ledger-reserve! ledger nxreq-pr)))]
+      [(>= tot-pbases1 2)
+       (when (and (= (count-equivalent-structures tot-prec1 'robotics-facility) 0)
+                  (> (count-equivalent-structures rdy-prec1 'cybernetics-core) 0)
+                  (not under-home-pressure?))
+         (define rbnode-pr (lookup-sc2-tech-node 'robotics-facility))
+         (when rbnode-pr
+           (hash-set! directives-ht 'robotics-facility (bo-directives #f 0 #f 'main #f #t))
+           (define rbreq-pr
+             (ledger-request 'robotics-facility 'bo 'T1-core 'build
+                             (sc2-tech-node-min-cost rbnode-pr) (sc2-tech-node-gas-cost rbnode-pr) 0 'worker
+                             (tech-node-slot-duration-sec rbnode-pr) 1 main-xy-prec
+                             'post-bailout-robo))
+           (unless (ledger-try-commit! ledger rbreq-pr)
+             (when (>= (resource-ledger-avail-gas ledger) 50) ; physics: >= 50G approaching 100G Robo cost
+               (ledger-reserve! ledger rbreq-pr)))))
+       (define target-pgw (if (>= tot-pbases1 3) 6 4)) ; pro-data: 4-Gate + Robo on 2 bases, 6-Gate on 3+ bases
+       (define gwnode-prec (lookup-sc2-tech-node 'gateway))
+       (when (and gwnode-prec
+                  (> (count-equivalent-structures rdy-prec1 'pylon) 0))
+         (let loop-pgw ([added 0])
+           (define cur-pgw
+             (count-equivalent-structures
+              (bo-eval-world-total-buildings (world-with-ledger-commits world ledger))
+              'gateway))
+           (when (and (< added 2) ; governor-param: at most 2 concurrent post-bailout Gateways per step
+                      (< cur-pgw target-pgw)
+                      (>= (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost gwnode-prec)))
+             (hash-set! directives-ht 'gateway (bo-directives #f 0 #f 'main #f #t))
+             (when (ledger-try-commit!
+                    ledger
+                    (ledger-request 'gateway 'bo 'T1-core 'build
+                                    (sc2-tech-node-min-cost gwnode-prec) 0 0 'worker
+                                    (tech-node-slot-duration-sec gwnode-prec) 1 main-xy-prec
+                                    'post-bailout-gateway))
+               (loop-pgw (add1 added))))))
+       (define w-prec2 (world-with-ledger-commits world ledger))
+       (define tot-prec2 (bo-eval-world-total-buildings w-prec2))
+       (when (and (eq? enemy-race 'Protoss)
+                  (< (count-equivalent-structures tot-prec2 'gateway) 4) ; pro-data: reach 4-Gate foundation before Stargate or 2nd Robo
+                  (not enemy-confirmed-air-bo?))
+         (ledger-add-step-refusal! ledger 'stargate)
+         (when (>= (count-equivalent-structures tot-prec2 'robotics-facility) 1)
+           (ledger-add-step-refusal! ledger 'robotics-facility)))])
+    (when (and (< (macro-step-input-supply-cap input) SC2-MAX-SUPPLY)
+               (>= (macro-step-input-supply-used input) 28)) ; pro-data: >= 28 supply post-opening Pylon headroom guard
+      (define w-psup (world-with-ledger-commits world ledger))
+      (define tot-psup (bo-eval-world-total-buildings w-psup))
+      (define rdy-psup (bo-eval-world-ready-buildings w-psup))
+      (define in-prog-pyls-pr
+        (max 0 (- (count-equivalent-structures tot-psup 'pylon)
+                  (count-equivalent-structures rdy-psup 'pylon))))
+      (define eff-free-sup-pr
+        (+ (- (macro-step-input-supply-cap input) (macro-step-input-supply-used input))
+           (* 8 in-prog-pyls-pr))) ; sc2-constant: 8 supply per Pylon
+      (define wave-demand-pr
+        (+ (* 2 (count-equivalent-structures tot-psup 'gateway)) ; physics: ~2 supply/cycle per Gateway/WarpGate
+           (* 2 (count-equivalent-structures tot-psup 'robotics-facility)) ; physics: ~2..4 supply/cycle per Robo
+           (bo-eval-world-total-bases w-psup))) ; physics: 1 Probe/cycle per Nexus
+      (define target-hm-pr (max 6 (min 14 wave-demand-pr))) ; governor-param: 6..14 supply Pylon lead buffer
+      (when (< eff-free-sup-pr target-hm-pr)
+        (define pynode-pr (lookup-sc2-tech-node 'pylon))
+        (when pynode-pr
+          (define pyreq-pr
+            (ledger-request 'pylon 'bo 'T0-survival 'build
+                            (sc2-tech-node-min-cost pynode-pr) 0 0 'worker
+                            (tech-node-slot-duration-sec pynode-pr) 1 #f
+                            'post-bailout-supply-headroom))
+          (unless (ledger-try-commit! ledger pyreq-pr)
+            (ledger-reserve! ledger pyreq-pr))))))
   (define active-unbreached-proxy-bunker-cheese?
     (and (bo-playbook? next-pb)
          (bo-cheese-meta? (bo-playbook-cheese-meta next-pb))

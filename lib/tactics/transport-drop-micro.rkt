@@ -2982,7 +2982,7 @@
 (define DROP-LOADED-FOCUS-FIRE-BONUS 50.0)
 
 (: COUNTER-DROP-DEFENSE-POWER-MULT Float)
-(define COUNTER-DROP-DEFENSE-POWER-MULT 1.35) ; governor-param: 1.35x invading threat proportional defense multiplier
+(define COUNTER-DROP-DEFENSE-POWER-MULT 1.30) ; governor-param: 1.30x invading threat proportional defense multiplier
 
 (: COUNTER-DROP-MAX-ARMY-PULL-FRACTION Float)
 (define COUNTER-DROP-MAX-ARMY-PULL-FRACTION 0.35) ; governor-param: <=35% total combat power max peel fraction
@@ -3316,10 +3316,17 @@
         '()))
   (append active-dirs morph-dirs))
 
+(: slow-siege-defender-sym? (-> Symbol Boolean))
+(define (slow-siege-defender-sym? sym)
+  (not (not (memq sym
+                  '(siege-tank siege-tank-sieged lurker lurker-mp
+                    lurker-burrowed lurker-mp-burrowed colossus
+                    brood-lord broodlord thor thor-ap)))))
+
 ;; Prioritizes anti-air focus-fire on incoming loaded enemy drops (`medivac`, `warp-prism`,
 ;; `overlord-transport`, `+50` bonus when loaded) and computes a proportional local defense split
-;; (`1.25x` drop combat power, capped by `max-army-pull-fraction` so a mini-drop never pulls our
-;; entire front-line army away).
+;; (`1.30x` drop combat power, capped by `max-army-pull-fraction` and excluding slow siege units
+;; so a mini-drop never pulls our front-line army or siege core away).
 (: plan-counter-drop-defense
    (->* ((Listof Any) (Listof Any))
         (#:home-x Real
@@ -3426,10 +3433,13 @@
        (+ (dist-2d (u-x a) (u-y a) ptx pty)
           (if (anti-air-defender-sym? (exact-unit-type a)) (if any-flying-inv? -24.0 -6.0) 0.0) ; governor-param: AA priority bias
           (if (near-our-base? (u-x a) (u-y a)) -12.0 18.0))) ; governor-param: home-proximity bias
+     (define mobile-defenders
+       (filter (lambda ([a : Any]) (not (slow-siege-defender-sym? (exact-unit-type a))))
+               friendly-combat))
      (define elig-defenders
        (if flying-only-inv?
-           (filter (lambda ([a : Any]) (anti-air-defender-sym? (exact-unit-type a))) friendly-combat)
-           friendly-combat))
+           (filter (lambda ([a : Any]) (anti-air-defender-sym? (exact-unit-type a))) mobile-defenders)
+           mobile-defenders))
      (define sorted-defenders
        (sort elig-defenders
              (lambda ([a : Any] [b : Any]) (< (defender-cost a) (defender-cost b)))))

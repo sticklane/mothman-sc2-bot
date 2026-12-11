@@ -40,6 +40,7 @@
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/fairplay/human-attention-controller.rkt"
          "../lib/bot-runtime.rkt"
+         "../lib/macro/engine.rkt"
          "../lib/sc2-tech-graph.rkt"
          "../lib/sc2-game-constants.rkt")
 
@@ -717,6 +718,105 @@
   (check-equal "live-50-microbial-shroud-1457" (research-symbol->ability-id 'microbial-shroud) 1457)
   (check-equal "live-50-hc-shield-battery-4113" (resolve-symbol-ability-id 'spell 'shield-battery-recharge) 4113)
   (reset-sc2-live-response-data!))
+
+;; W69 Ghost 562 / Thor / Battlecruiser live ResponseData require_attached=#f regression & round-trip:
+;; SC2 UnitTypeData has a single tech_requirement field (GhostAcademy=26, Armory=29, FusionCore=30)
+;; so ResponseData always reports require_attached=#f for ghost/thor/battlecruiser even though SC2
+;; strictly requires an attached TechLab (#5191533, #5191534).
+(dynamic-wind
+ void
+ (lambda ()
+   (define (mk-ut id nm m g sup bt treq req-att?)
+     (sc2-unit-data-entry id nm #t 2 '() 2.8125 0.0 '() m g sup 0.0 0 bt '() 0 treq req-att? 11.0))
+   (define live-terran-data
+     (sc2-data
+      '()
+      (list (mk-ut 50  "Ghost"         150 125 2.0 640.0 26 #f)
+            (mk-ut 51  "Marauder"      100  25 2.0 480.0 37 #t)
+            (mk-ut 52  "Thor"          300 200 6.0 960.0 29 #f)
+            (mk-ut 57  "Battlecruiser" 400 300 6.0 1440.0 30 #f)
+            (mk-ut 692 "Cyclone"       150 100 3.0 720.0 0  #f))
+      '() '() '()))
+   (register-sc2-response-data! live-terran-data)
+   (check-true "w69-live-ghost-requires-techlab" (sc2-unit-requires-techlab? 'ghost))
+   (check-true "w69-live-thor-requires-techlab" (sc2-unit-requires-techlab? 'thor))
+   (check-true "w69-live-bc-requires-techlab" (sc2-unit-requires-techlab? 'battlecruiser))
+   (check-true "w69-live-marauder-requires-techlab" (sc2-unit-requires-techlab? 'marauder))
+   (check-equal "w69-live-cyclone-dynamic-require-attached" (sc2-unit-requires-techlab? 'cyclone) #f)
+   (check-true "w69-live-ghost-prereq-keeps-barracks-techlab"
+               (and (memq 'barracks-techlab (sc2-tech-node-prereqs (lookup-sc2-tech-node 'ghost))) #t))
+   (check-true "w69-live-thor-prereq-keeps-factory-techlab"
+               (and (memq 'factory-techlab (sc2-tech-node-prereqs (lookup-sc2-tech-node 'thor))) #t))
+   (check-true "w69-live-bc-prereq-keeps-starport-techlab"
+               (and (memq 'starport-techlab (sc2-tech-node-prereqs (lookup-sc2-tech-node 'battlecruiser))) #t))
+   ;; Full runtime -> fairplay -> wire 562 round-trip under SC2-LIVE-DATA-ACTIVE?=#t
+   (define (run-ghost-rt tl-busy?)
+     (define rt (make-live-bot-runtime #:race 'Terran))
+     (define mst (rt-macro-engine-state rt))
+     (when (macro-engine-state? mst)
+       (set-macro-engine-state-bo-handoff-active?! mst #t))
+     (define base-bldgs
+       (list (hash 'id 101 'type 'orbital-command 'x 40.0 'y 40.0 'hp 1500.0 'build-progress 1.0 'order-count 1)
+             (hash 'id 102 'type 'orbital-command 'x 62.0 'y 40.0 'hp 1500.0 'build-progress 1.0 'order-count 1)
+             (hash 'id 103 'type 'orbital-command 'x 84.0 'y 40.0 'hp 1500.0 'build-progress 1.0 'order-count 1)
+             (hash 'id 201 'type 'ghost-academy    'x 36.0 'y 36.0 'hp 1250.0 'build-progress 1.0 'order-count 0)
+             (hash 'id 202 'type 'factory          'x 34.0 'y 40.0 'hp 1250.0 'build-progress 1.0 'order-count 1)
+             (hash 'id 203 'type 'starport         'x 34.0 'y 44.0 'hp 1300.0 'build-progress 1.0 'order-count 1)
+             (hash 'id 204 'type 'engineering-bay  'x 38.0 'y 34.0 'hp 850.0  'build-progress 1.0 'order-count 1)
+             (hash 'id 205 'type 'supply-depot     'x 32.0 'y 32.0 'hp 400.0  'build-progress 1.0 'order-count 0)
+             (hash 'id 555 'type 'barracks         'x 42.0 'y 42.0 'hp 1000.0 'build-progress 1.0 'add-on-tag 556 'order-count 0)
+             (hash 'id 556 'type 'barracks-reactor 'x 44.5 'y 41.5 'hp 400.0  'build-progress 1.0 'order-count 0)
+             (hash 'id 844 'type 'barracks         'x 46.0 'y 46.0 'hp 1000.0 'build-progress 1.0 'add-on-tag 845 'order-count 0)
+             (hash 'id 845 'type 'barracks-reactor 'x 48.5 'y 45.5 'hp 400.0  'build-progress 1.0 'order-count 0)
+             (hash 'id 765 'type 'barracks         'x 44.0 'y 44.0 'hp 1000.0 'build-progress 1.0 'add-on-tag 766
+                   'order-count (if tl-busy? 1 0)
+                   'orders (if tl-busy? (list (hash 'ability-id 563 'ability-sym 'marauder 'progress 0.5)) '()))
+             (hash 'id 766 'type 'barracks-techlab 'x 46.5 'y 43.5 'hp 400.0  'build-progress 1.0 'order-count 0)))
+     (define allies
+       (append
+        (for/list ([i (in-range 60)])
+          (hash 'id (+ 1000 i) 'type 'scv 'x 40.0 'y 40.0 'hp 45.0 'build-progress 1.0))
+        (for/list ([i (in-range 14)])
+          (hash 'id (+ 2000 i) 'type 'marine 'x 50.0 'y 45.0 'hp 45.0 'build-progress 1.0))
+        (for/list ([i (in-range 6)])
+          (hash 'id (+ 2100 i) 'type 'marauder 'x 50.0 'y 46.0 'hp 125.0 'build-progress 1.0))))
+     (define enemies
+       (append
+        (for/list ([i (in-range 4)])
+          (hash 'id (+ 9000 i) 'type 'high-templar 'x 120.0 'y 120.0 'hp 40.0 'shield 40.0 'build-progress 1.0))
+        (for/list ([i (in-range 4)])
+          (hash 'id (+ 9100 i) 'type 'archon 'x 122.0 'y 120.0 'hp 10.0 'shield 350.0 'build-progress 1.0))))
+     (define ghost-tags '())
+     (for ([k (in-range 4)])
+       (define fr (+ 12600 (* k 4)))
+       (define res
+         (step-live-bot-runtime!
+          rt
+          (hash 'frame fr 'race 'Terran 'enemy-race 'Protoss
+                'minerals 1200 'gas 800 'supply-used 110 'supply-cap 160
+                'mineral-harvesters 48 'gas-harvesters 12
+                'researched-upgrades '(stimpack combat-shield concussive-shells)
+                'camera-x 44.0 'camera-y 44.0
+                'base-x 40.0 'base-y 40.0 'natural-x 62.0 'natural-y 40.0 'third-x 84.0 'third-y 40.0
+                'enemy-x 160.0 'enemy-y 160.0
+                'ally-buildings base-bldgs
+                'ally-units allies
+                'enemy-units enemies
+                'enemy-buildings (list (hash 'id 9500 'type 'templar-archive 'x 158.0 'y 158.0 'hp 500.0 'shield 500.0 'build-progress 1.0)))))
+       (define fp-res (hash-ref res 'fairplay-step-result #f))
+       (define raw-acts (fairplay-step-result->sc2-raw-actions fp-res))
+       (for ([a (in-list raw-acts)] #:when (sc2-raw-unit-command? a))
+         (when (= (sc2-raw-unit-command-ability-id a) 562)
+           (set! ghost-tags (append ghost-tags (sc2-raw-unit-command-unit-tags a))))))
+     ghost-tags)
+   (define busy-ghost-tags (run-ghost-rt #t))
+   (define idle-ghost-tags (run-ghost-rt #f))
+   (check-equal "w69-live-ghost-562-never-targets-reactor-when-tl-busy" busy-ghost-tags '())
+   (check-true "w69-live-ghost-562-emits-on-techlab-barracks"
+               (and (pair? idle-ghost-tags)
+                    (andmap (lambda (t) (= t 765)) idle-ghost-tags))))
+ (lambda ()
+   (reset-sc2-live-response-data!)))
 
 ;; -----------------------------------------------------------------------------
 ;; 7. 100% Ground-Truth Membership & Zero-Collision Audit of All ID Tables

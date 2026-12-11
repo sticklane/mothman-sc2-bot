@@ -452,12 +452,24 @@
 (define (u-sym u)
   (cond
     [(fp-entry? u)
-     (define h (fp-entry-unit u))
-     (define raw (if (hash? h) (or (hash-ref h 'type #f) (hash-ref h 'unit-type #f) (fp-entry-sym u)) (fp-entry-sym u)))
-     (normalize-mode-sym raw (u-burrowed? h))]
+     (define fs (fp-entry-sym u))
+     (if (and (fp-entry-bldg? u) (eq? fs 'creep-tumor-burrowed))
+         'creep-tumor-burrowed
+         (let* ([h (fp-entry-unit u)]
+                [raw (if (hash? h) (or (hash-ref h 'type #f) (hash-ref h 'unit-type #f) fs) fs)]
+                [s1 (normalize-mode-sym raw #f)])
+           (if (and (hash? h) (memq s1 '(lurker widow-mine roach infestor swarm-host)))
+               (normalize-mode-sym s1 (u-burrowed? h))
+               s1)))]
     [(hash? u)
-     (normalize-mode-sym (or (hash-ref u 'type #f) (hash-ref u 'unit-type 'unknown)) (u-burrowed? u))]
+     (define raw (or (hash-ref u 'type #f) (hash-ref u 'unit-type 'unknown)))
+     (define s1 (normalize-mode-sym raw #f))
+     (if (memq s1 '(lurker widow-mine roach infestor swarm-host))
+         (normalize-mode-sym s1 (u-burrowed? u))
+         s1)]
     [else 'unknown]))
+
+(define U-ENERGY-MISSING-SENTINEL (gensym 'no-energy))
 
 (define (u-hp-sh u prof)
   (define h (u-raw-hash u))
@@ -473,11 +485,13 @@
   (define h (u-raw-hash u))
   (cond
     [(not (hash? h)) 0.0]
-    [(hash-has-key? h 'energy)
-     (flmax 0.0 (to-fl (hash-ref h 'energy 0.0) 0.0))]
-    [(eq? (u-sym u) 'shield-battery)
-     50.0] ; physics: LotV Shield Battery 50.0 starting energy when energy field is omitted
-    [else 0.0]))
+    [else
+     (define ev (hash-ref h 'energy U-ENERGY-MISSING-SENTINEL))
+     (cond
+       [(not (eq? ev U-ENERGY-MISSING-SENTINEL)) (flmax 0.0 (to-fl ev 0.0))]
+       [(eq? (u-sym u) 'shield-battery)
+        50.0] ; physics: LotV Shield Battery 50.0 starting energy when energy field is omitted
+       [else 0.0])]))
 
 (define (u-hallucination? u)
   (define h (u-raw-hash u))
@@ -735,7 +749,11 @@
                                 nydus-worm nydus-canal pylon-overcharged))
                       (in-horizon? b)))))))
   (define (ingest! rec is-bldg?)
-    (unless (u-hallucination? rec)
+    (unless (or (and is-bldg? has-armed-non-tumor?
+                     (if (fp-entry? rec)
+                         (eq? (fp-entry-sym rec) 'creep-tumor-burrowed)
+                         (and (hash? rec) (eq? (hash-ref rec 'type #f) 'creep-tumor-burrowed))))
+                (u-hallucination? rec))
       (define raw-sym (u-sym rec))
       (define sym
         (if (and (eq? raw-sym 'bunker) (not (bunker-manned? rec enemy-side?)))

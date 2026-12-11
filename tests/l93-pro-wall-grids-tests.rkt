@@ -671,6 +671,138 @@
   [else
    (printf "[5/5] Local SC2 map pool not present; skipping 14-spawn real-map audit.\n")])
 
+;; =============================================================================
+;; 6. Wave 69 Lane 4 (`W69-P1-4`): Outer-Base Behind-Mineral-Line Drop-Pocket
+;;    Static Defense Placement (`missile-turret`, `photon-cannon`,
+;;    `shield-battery`, `spore-crawler`, `spine-crawler`) + Zero Harvest Block
+;; =============================================================================
+(printf "[6/6] Testing W69-P1-4 outer-base behind-mineral-line drop-pocket static defense...\n")
+(let ()
+  (define W 160)
+  (define H 160)
+  (define (mk-outer-grids [with-creep? #f])
+    (define base-g
+      (hasheq 'width W 'height H
+              'pathing-ref (lambda (x y) (if (and (>= x 8) (< x (- W 8)) (>= y 8) (< y (- H 8))) 1 0))
+              'placement-ref (lambda (x y) (if (and (>= x 8) (< x (- W 8)) (>= y 8) (< y (- H 8))) 1 0))
+              'height-ref (lambda (_x _y) 104.0)))
+    (if with-creep? (hash-set base-g 'creep-ref (lambda (_x _y) 1)) base-g))
+  ;; Main=(32.5,32.5), Natural=(56.5,32.5), Outer 3rd=(84.5,64.5), Enemy=(148.5,132.5)
+  ;; Outer 3rd mineral arc lies on the West/map-edge side around (77.5, 64.5), so behind-mineral
+  ;; outward direction is (-1, 0) (West, toward drop airspace at x ~ 72..74), while the front
+  ;; enemy-facing ramp side is East/NE (x > 88, y > 68)!
+  (define otx 84.5)
+  (define oty 64.5)
+  (define outer-mins
+    (for/list ([k (in-range 8)])
+      (define ang (+ 2.55 (* k 0.17))) ; 2.55..3.74 rad centered at pi (West)
+      (hasheq 'id (+ 900 k) 'type 'mineral-field
+              'x (+ otx (* 7.0 (cos ang)))
+              'y (+ oty (* 7.0 (sin ang))))))
+  (define mcx (/ (for/sum ([m (in-list outer-mins)]) (hash-ref m 'x)) (length outer-mins)))
+  (define mcy (/ (for/sum ([m (in-list outer-mins)]) (hash-ref m 'y)) (length outer-mins)))
+  (define dx-th (- otx mcx))
+  (define dy-th (- oty mcy))
+  (define dn-th (sqrt (+ (* dx-th dx-th) (* dy-th dy-th))))
+  (define aux (/ dx-th dn-th)) ; points from mineral centroid toward TH
+  (define auy (/ dy-th dn-th))
+  (define (behind-depth px py)
+    (+ (* (- px mcx) (- aux)) (* (- py mcy) (- auy))))
+  (define (seg-dist px py ax ay bx by)
+    (define vx (- bx ax))
+    (define vy (- by ay))
+    (define l2 (+ (* vx vx) (* vy vy)))
+    (define t (if (<= l2 1e-9) 0.0 (max 0.0 (min 1.0 (/ (+ (* (- px ax) vx) (* (- py ay) vy)) l2)))))
+    (sqrt (+ (sqr (- px (+ ax (* t vx)))) (sqr (- py (+ ay (* t vy)))))))
+  (define (min-harvest-corridor-dist px py)
+    (for/fold ([md +inf.0]) ([m (in-list outer-mins)])
+      (min md (seg-dist px py otx oty (hash-ref m 'x) (hash-ref m 'y)))))
+  (define (in-drop-pocket-and-clear? px py)
+    (and (real? px) (real? py)
+         (let ([bd (behind-depth px py)]
+               [dm (sqrt (+ (sqr (- px mcx)) (sqr (- py mcy))))]
+               [cd (min-harvest-corridor-dist px py)])
+           (and (>= bd 3.0) (<= bd 6.0) ; 3.5..5.5t snapped behind-mineral drop pocket
+                (<= dm 8.0)             ; covers entire mineral line & drop airspace
+                (>= cd 2.0)))))         ; zero worker mineral-to-TH harvest path blockage
+
+  ;; 6a. Terran outer 3rd Missile Turret lands directly in behind-mineral-line drop pocket
+  (define t-bldgs
+    (list (hasheq 'id 1 'type 'orbital-command 'x 32.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 2 'type 'orbital-command 'x 56.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 3 'type 'command-center 'x otx 'y oty 'build-progress 1.0)))
+  (define-values (mtx mty)
+    (solve-pro-simcity-layout-placement
+     'missile-turret 'Terran otx oty (+ otx 6.0) (+ oty 6.0)
+     #:enemy-x 148.5 #:enemy-y 132.5 #:ally-bldgs t-bldgs
+     #:mineral-patches outer-mins #:map-grids (mk-outer-grids #f)
+     #:enemy-race 'Protoss #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true "w69-p1-4-outer-missile-turret-in-drop-pocket-clear-of-harvest"
+              (in-drop-pocket-and-clear? mtx mty))
+
+  ;; 6b. Protoss outer 3rd Pylon powers behind-mineral drop pocket, then Photon Cannon & Shield Battery
+  ;;     both anchor inside the behind-mineral-line drop pocket with zero harvest blockage!
+  (define p-bldgs0
+    (list (hasheq 'id 11 'type 'nexus 'x 32.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 12 'type 'nexus 'x 56.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 13 'type 'nexus 'x otx 'y oty 'build-progress 1.0)))
+  (define-values (opx opy)
+    (solve-pro-simcity-layout-placement
+     'pylon 'Protoss otx oty (+ otx 6.0) (+ oty 6.0)
+     #:enemy-x 148.5 #:enemy-y 132.5 #:ally-bldgs p-bldgs0
+     #:mineral-patches outer-mins #:map-grids (mk-outer-grids #f)
+     #:enemy-race 'Terran #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true "w69-p1-4-outer-pylon-powers-drop-pocket"
+              (and (real? opx) (real? opy)
+                   (>= (behind-depth opx opy) 2.0)
+                   (>= (min-harvest-corridor-dist opx opy) 2.0)))
+  (define p-bldgs1
+    (append p-bldgs0 (list (hasheq 'id 14 'type 'pylon 'x opx 'y opy 'build-progress 1.0))))
+  (define-values (pcx pcy)
+    (solve-pro-simcity-layout-placement
+     'photon-cannon 'Protoss otx oty (+ otx 6.0) (+ oty 6.0)
+     #:enemy-x 148.5 #:enemy-y 132.5 #:ally-bldgs p-bldgs1
+     #:mineral-patches outer-mins #:map-grids (mk-outer-grids #f)
+     #:enemy-race 'Terran #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true "w69-p1-4-outer-photon-cannon-in-drop-pocket-clear-of-harvest"
+              (and (in-drop-pocket-and-clear? pcx pcy)
+                   (<= (sqrt (+ (sqr (- pcx opx)) (sqr (- pcy opy)))) 6.45)))
+  (define p-bldgs2
+    (append p-bldgs1 (list (hasheq 'id 15 'type 'photon-cannon 'x pcx 'y pcy 'build-progress 1.0))))
+  (define-values (sbx sby)
+    (solve-pro-simcity-layout-placement
+     'shield-battery 'Protoss otx oty (+ otx 6.0) (+ oty 6.0)
+     #:enemy-x 148.5 #:enemy-y 132.5 #:ally-bldgs p-bldgs2
+     #:mineral-patches outer-mins #:map-grids (mk-outer-grids #f)
+     #:enemy-race 'Terran #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true "w69-p1-4-outer-shield-battery-in-drop-pocket-clear-of-harvest"
+              (and (in-drop-pocket-and-clear? sbx sby)
+                   (<= (sqrt (+ (sqr (- sbx opx)) (sqr (- sby opy)))) 6.45)))
+
+  ;; 6c. Zerg outer 3rd Spore Crawler & paired anti-drop Spine Crawler land inside drop pocket on creep
+  (define z-bldgs0
+    (list (hasheq 'id 21 'type 'hive 'x 32.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 22 'type 'hatchery 'x 56.5 'y 32.5 'build-progress 1.0)
+          (hasheq 'id 23 'type 'hatchery 'x otx 'y oty 'build-progress 1.0)))
+  (define-values (spx spy)
+    (solve-pro-simcity-layout-placement
+     'spore-crawler 'Zerg otx oty (+ otx 6.0) (+ oty 6.0)
+     #:enemy-x 148.5 #:enemy-y 132.5 #:ally-bldgs z-bldgs0
+     #:mineral-patches outer-mins #:map-grids (mk-outer-grids #t)
+     #:enemy-race 'Terran #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true "w69-p1-4-outer-spore-crawler-in-drop-pocket-clear-of-harvest"
+              (in-drop-pocket-and-clear? spx spy))
+  (define z-bldgs1
+    (append z-bldgs0 (list (hasheq 'id 24 'type 'spore-crawler 'x spx 'y spy 'build-progress 1.0))))
+  (define-values (snx sny)
+    (solve-pro-simcity-layout-placement
+     'spine-crawler 'Zerg otx oty (+ otx 6.0) (+ oty 6.0)
+     #:enemy-x 148.5 #:enemy-y 132.5 #:ally-bldgs z-bldgs1
+     #:mineral-patches outer-mins #:map-grids (mk-outer-grids #t)
+     #:enemy-race 'Terran #:placement-dir 'auto #:allow-choke-wall? #f))
+  (check-true "w69-p1-4-outer-spine-crawler-paired-in-drop-pocket-clear-of-harvest"
+              (in-drop-pocket-and-clear? snx sny)))
+
 (printf "\n=============================================================================\n")
 (printf "l93-pro-wall-grids-tests: ~a PASSED, ~a FAILED\n" pass-count fail-count)
 (printf "=============================================================================\n")

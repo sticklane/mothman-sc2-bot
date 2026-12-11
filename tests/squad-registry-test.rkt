@@ -17,7 +17,10 @@
          "../lib/opponent-world-model.rkt"
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/combat-sim.rkt"
-         "../lib/tactics/squad-registry.rkt")
+         "../lib/tactics/squad-registry.rkt"
+         (only-in "../lib/tactics/transport-drop-micro.rkt"
+                  COUNTER-DROP-DEFENSE-POWER-MULT
+                  COUNTER-DROP-MAX-ARMY-PULL-FRACTION))
 
 (define *next-id* 70000)
 (define (fresh-id!)
@@ -745,7 +748,173 @@
                                                      #:supply-used 82 #:supply-cap 110 #:race 'Protoss)
                              owm-ez intent-mp #:ally-upgrades '(charge)))
      (check-false (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-p-fp8)
-                  "W67-P1-4 negative guard: <4 Chargelots obeys FP8 floor and does not carve trickle prong"))))
+                  "W67-P1-4 negative guard: <4 Chargelots obeys FP8 floor and does not carve trickle prong"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 6. W69-P0-1: Proportional Local Multi-Prong Drop/Runby Defense Engine,
+   ;;    In-Transit Hysteresis Lock & Existential Full-Army Recall Guards
+   ;; --------------------------------------------------------------------------
+   (test-case "W69-P0-1: Dual simultaneous drop/runby (>24t apart) carves ~1.30x local intercept (zero slow siege, >=65% main-army at mid-map, zero secondary-breach hijack), locks in-transit hysteresis & recalls on >0.45x / last-2-TH breach"
+     (check-true (< (abs (- COUNTER-DROP-DEFENSE-POWER-MULT 1.30)) 1e-6)
+                 "W69-P0-1: COUNTER-DROP-DEFENSE-POWER-MULT must equal 1.30")
+     (check-true (< (abs (- COUNTER-DROP-MAX-ARMY-PULL-FRACTION 0.35)) 1e-6)
+                 "W69-P0-1: COUNTER-DROP-MAX-ARMY-PULL-FRACTION must equal 0.35")
+
+     ;; (a) Dual simultaneous drop/runby (>24t apart) on 3-base Protoss:
+     ;;     Main @(32, 32), Nat @(54, 32), 3rd @(94, 32).
+     ;;     Mid-map 'main-army @(108, 102): 4 Colossi (24 sup, 2000v) + 16 Stalkers (32 sup, 2800v) + 8 Zealots (16 sup, 800v) = 72 sup / 5600v!
+     ;;     Home 'reinforce-staging @(46, 32): 4 Stalkers (8 sup, 700v).
+     ;;     Dual breach: 1 Medivac + 8 Marines @(94, 35) [3rd base, 600v] + 4 Zealots @(55, 34) [Natural, 400v] -> 39t > 24t apart, combined 1000v (1.30x = 1300v)!
+     (define reg-mp (make-squad-registry))
+     (define p-ths-3
+       (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 94.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define probes-mp
+       (append (mk-many 'probe 16 32.0 30.0 2.0)
+               (mk-many 'probe 16 54.0 30.0 2.0)
+               (mk-many 'probe 16 94.0 30.0 2.0)))
+     (define colossi-4 (mk-many 'colossus 4 108.0 102.0 1.5))
+     (define stalkers-16 (mk-many 'stalker 16 107.0 100.0 2.5))
+     (define zealots-8 (mk-many 'zealot 8 106.0 99.0 2.0))
+     (define main-all (append colossi-4 stalkers-16 zealots-8))
+     (define reinf-4 (mk-many 'stalker 4 46.0 32.0 1.5))
+     (for ([u (in-list main-all)])
+       (hash-set! (squad-registry-tag-owner reg-mp) (hash-ref u 'id) 'main-army)
+       (hash-set! (squad-registry-tag-assigned-frame reg-mp) (hash-ref u 'id) 10000))
+     (for ([u (in-list reinf-4)])
+       (hash-set! (squad-registry-tag-owner reg-mp) (hash-ref u 'id) 'reinforce-staging)
+       (hash-set! (squad-registry-tag-assigned-frame reg-mp) (hash-ref u 'id) 10000))
+     (define msq-mp (hash-ref (squad-registry-squads reg-mp) 'main-army))
+     (set-squad-record-state! msq-mp 'commit)
+     (set-squad-record-state-entered-frame! msq-mp 10000)
+     (set-squad-record-objective-x! msq-mp 155.0)
+     (set-squad-record-objective-y! msq-mp 155.0)
+     (define drop-3rd
+       (cons (hash-set (mk-unit 'medivac 94.0 35.0 #:flying? #t) 'cargo-space-taken 0)
+             (mk-many 'marine 8 94.5 34.5 1.2))) ; 200 + 400 = 600v
+     (define runby-nat (mk-many 'zealot 4 55.0 34.0 1.2)) ; 400v -> combined 1000v, 39t > 24t apart!
+     (define e-main-bldg (list (mk-bldg 'command-center 155.0 155.0 #:hp 1500.0 #:sh 0.0)))
+     (define owm-mp (mk-owm-summary 10500 'Terran 40.0 2400.0 (hasheq 'command-center 3 'barracks 5) 3))
+     (define intent-mp2
+       (make-default-macro-tactical-intent
+        #:posture 'counter-timing
+        #:timing-attack-ready? #t
+        #:harass-enabled? #f
+        #:primary-objective-xy '(155.0 . 155.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (94.0 . 32.0))))
+     (define all-ally-mp (append probes-mp main-all reinf-4))
+     (define all-enemy-mp (append drop-3rd runby-nat))
+     (define-values (svs-mp1 _ndmp1 hb-mp1)
+       (step-squad-registry! reg-mp
+                             (build-frame-perception 10500 all-ally-mp p-ths-3 all-enemy-mp e-main-bldg
+                                                     #:supply-used 128 #:supply-cap 160 #:race 'Protoss)
+                             owm-mp intent-mp2))
+     (check-true hb-mp1 "W69-P0-1: Dual drop/runby flags home-breach?")
+     (define tmeta-mp1 (hash-ref (squad-registry-tether-map reg-mp) 0 (hasheq)))
+     (check-true (hash-ref tmeta-mp1 'proportional-home-peel? #f)
+                 "W69-P0-1: Dual bounded drop/runby triggers proportional-home-peel?")
+     (check-equal? (hash-ref tmeta-mp1 'home-breach-cluster-count 0) 2
+                   "W69-P0-1: Spatial clustering separates 3rd-base drop and Natural runby into 2 distinct clusters")
+     (define ma-sv1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-mp1))
+     (define hd-sv1 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-mp1))
+     (check-not-false ma-sv1 "W69-P0-1: 'main-army stays active at mid-map")
+     (check-not-false hd-sv1 "W69-P0-1: 'home-defense local intercept squad formed")
+     (define hd-tags1 (squad-view-unit-tags hd-sv1))
+     (define ma-tags1 (squad-view-unit-tags ma-sv1))
+     ;; >= 65% main-army supply retained at mid-map (72 * 0.65 = 46.8)
+     (check-true (>= (squad-view-supply ma-sv1) (* 0.65 72.0))
+                 (format "W69-P0-1: 'main-army must retain >=65%% supply at mid-map (got ~a of 72.0)" (squad-view-supply ma-sv1)))
+     ;; Zero secondary-home-breach-pt hijack of 'main-army objective!
+     (check-true (and (> (squad-record-objective-x msq-mp) 130.0)
+                      (> (squad-record-objective-y msq-mp) 130.0))
+                 (format "W69-P0-1: 'main-army objective stays on enemy base (155,155), NOT hijacked to (~a, ~a)"
+                         (squad-record-objective-x msq-mp) (squad-record-objective-y msq-mp)))
+     ;; Zero slow siege units (Colossi) pulled into 'home-defense!
+     (define colossus-tags (map (lambda (u) (hash-ref u 'id)) colossi-4))
+     (check-false (ormap (lambda (ct) (memv ct hd-tags1)) colossus-tags)
+                  "W69-P0-1: Zero slow siege Colossi pulled from 'main-army into 'home-defense")
+     ;; All 4 staging Stalkers carved FIRST (not blocked by muster holds)!
+     (define reinf-tags (map (lambda (u) (hash-ref u 'id)) reinf-4))
+     (check-true (andmap (lambda (rt) (and (memv rt hd-tags1) #t)) reinf-tags)
+                 "W69-P0-1: All 4 'reinforce-staging units carved first into 'home-defense")
+     ;; FP8 batch floor >= 4 and proportional value in ~1.20x..1.55x of 1000v threat
+     (check-true (>= (length hd-tags1) 4)
+                 "W69-P0-1: Local intercept cohort satisfies >=4 FP8 batch size")
+     (define hd-val1
+       (for/sum ([u (in-list (append main-all reinf-4))]
+                 #:when (memv (hash-ref u 'id) hd-tags1))
+         (sim-unit-profile-value (lookup-sim-unit-profile (hash-ref u 'type)))))
+     (check-true (and (>= hd-val1 (* 1.20 1000.0)) (<= hd-val1 (* 1.55 1000.0)))
+                 (format "W69-P0-1: Local intercept value (~a) must carve 1.20x..1.55x of 1000v threat" hd-val1))
+     (check-equal? (squad-view-state hd-sv1) 'commit
+                   "W69-P0-1: Local intercept squad immediately enters 'commit to intercept mineral-line raiders")
+
+     ;; (b) In-Transit Hysteresis Lock: Re-stepping 4 consecutive frames while peeled edge units walk home
+     ;;     (still far from 3rd base so hd-verdict < 1.0) MUST NOT re-peel a single additional main-army unit!
+     (define hd-tags-sorted1 (sort hd-tags1 <))
+     (define ma-tags-sorted1 (sort ma-tags1 <))
+     (for ([df (in-list '(16 32 48 64))])
+       (define-values (svs-k _ndk _hbk)
+         (step-squad-registry! reg-mp
+                               (build-frame-perception (+ 10500 df) all-ally-mp p-ths-3 all-enemy-mp e-main-bldg
+                                                       #:supply-used 128 #:supply-cap 160 #:race 'Protoss)
+                               owm-mp intent-mp2))
+       (define hd-k (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-k))
+       (define ma-k (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-k))
+       (define tmeta-k (hash-ref (squad-registry-tether-map reg-mp) 0 (hasheq)))
+       (check-true (hash-ref tmeta-k 'home-peel-hyst-locked? #f)
+                   (format "W69-P0-1: In-transit hysteresis lock active at +~af" df))
+       (check-equal? (sort (squad-view-unit-tags hd-k) <) hd-tags-sorted1
+                     (format "W69-P0-1: Zero frame-by-frame re-peeling at +~af while interceptors walk home" df))
+       (check-equal? (sort (squad-view-unit-tags ma-k) <) ma-tags-sorted1
+                     (format "W69-P0-1: 'main-army membership 100%% stable at +~af" df)))
+
+     ;; (c1) Negative guard: Existential >0.45x combined breach (>2520v vs 5600v main-army) recalls 'main-army cleanly!
+     (define reg-ex (make-squad-registry))
+     (for ([u (in-list main-all)])
+       (hash-set! (squad-registry-tag-owner reg-ex) (hash-ref u 'id) 'main-army))
+     (define big-breach
+       (append (mk-many 'marauder 16 94.0 34.0 2.0) ; 2000v
+               (mk-many 'stalker 8 55.0 34.0 2.0))) ; 1400v -> 3400v = 0.61x > 0.45x!
+     (define-values (svs-ex _ndex _hbex)
+       (step-squad-registry! reg-ex
+                             (build-frame-perception 11000 (append probes-mp main-all) p-ths-3 big-breach e-main-bldg
+                                                     #:supply-used 120 #:supply-cap 160 #:race 'Protoss)
+                             owm-mp intent-mp2))
+     (define hd-ex (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-ex))
+     (define tmeta-ex (hash-ref (squad-registry-tether-map reg-ex) 0 (hasheq)))
+     (check-false (hash-ref tmeta-ex 'proportional-home-peel? #f)
+                  "W69-P0-1 negative guard: >0.45x combined breach disables proportional peel")
+     (check-true (and hd-ex (= (length (squad-view-unit-tags hd-ex)) (length main-all)))
+                 "W69-P0-1 negative guard: >0.45x combined breach recalls entire 'main-army cleanly into 'home-defense")
+
+     ;; (c2) Negative guard: Last-2-base threat (only 2 grounded TownHalls left, both breached simultaneously) recalls 'main-army!
+     (define reg-l2 (make-squad-registry))
+     (define p-ths-2
+       (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (for ([u (in-list main-all)])
+       (hash-set! (squad-registry-tag-owner reg-l2) (hash-ref u 'id) 'main-army))
+     (define dual-last2
+       (append (mk-many 'marine 8 34.0 33.0 1.2) ; 400v at Main
+               (mk-many 'zealot 4 55.0 34.0 1.2))) ; 400v at Nat -> 800v (<=0.45x) but breaches BOTH remaining TownHalls!
+     (define intent-l2
+       (make-default-macro-tactical-intent
+        #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+        #:primary-objective-xy '(155.0 . 155.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+     (define-values (svs-l2 _ndl2 _hbl2)
+       (step-squad-registry! reg-l2
+                             (build-frame-perception 11200 (append probes-mp main-all) p-ths-2 dual-last2 e-main-bldg
+                                                     #:supply-used 120 #:supply-cap 160 #:race 'Protoss)
+                             owm-mp intent-l2))
+     (define hd-l2 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-l2))
+     (define tmeta-l2 (hash-ref (squad-registry-tether-map reg-l2) 0 (hasheq)))
+     (check-false (hash-ref tmeta-l2 'proportional-home-peel? #f)
+                  "W69-P0-1 negative guard: Simultaneous breach of last 2 TownHalls disables proportional peel")
+     (check-true (and hd-l2 (= (length (squad-view-unit-tags hd-l2)) (length main-all)))
+                 "W69-P0-1 negative guard: Last-2-base threat recalls entire 'main-army cleanly into 'home-defense"))))
 
 (define fails (run-tests w63-squad-registry-suite))
 (if (= fails 0)

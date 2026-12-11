@@ -25,6 +25,11 @@
          "../lib/tactics/tactics-types.rkt"
          "../lib/tactics/combat-sim.rkt"
          "../lib/tactics/squad-registry.rkt"
+         (only-in "../lib/tactics/transport-drop-micro.rkt"
+                  COUNTER-DROP-DEFENSE-POWER-MULT
+                  plan-counter-drop-defense
+                  counter-drop-plan-orders
+                  counter-drop-order-unit-type)
          (only-in "../lib/tactics/order-ledger.rkt" make-order-ledger)
          (only-in "../lib/tactics/squad-abilities.rkt" make-squad-ability-state)
          (only-in "../lib/tactics/squad-micro.rkt"
@@ -4287,7 +4292,88 @@
   (check-true (hash-ref tmeta-pc 'cohort-retreat-latched? #f)
               "W68-P0-2B: Local parity collapse (<0.62) without siege units latches Clean Group Retreat Engine")
   (check-equal? (squad-view-state mv-pc) 'retreat
-                "W68-P0-2B: Parity-collapsed squad immediately enters unified 'retreat")))
+                "W68-P0-2B: Parity-collapsed squad immediately enters unified 'retreat"))
+
+;; -----------------------------------------------------------------------------
+;; W69-P0-1: Forward-Staging <=38t Proportional Peel, Zero Muster Deadlock &
+;;           Zero Slow-Siege Pull (Terran Bio-Tank vs Multi-Prong Drop/Runby)
+;; -----------------------------------------------------------------------------
+(test-case "W69-P0-1: Forward-staging Terran Bio-Tank (<=38t from Main, >22t from breached 3rd) carves 1.30x mobile Bio without pulling Siege Tanks, deadlocking muster, or hijacking main-army"
+  (define reg-t69 (make-squad-registry))
+  (define t-ths-3
+    (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+          (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+          (mk-bldg 'orbital-command 94.0 32.0 #:hp 1500.0 #:sh 0.0)))
+  (define scvs-69
+    (append (mk-many 'scv 16 32.0 30.0 2.0)
+            (mk-many 'scv 16 54.0 30.0 2.0)
+            (mk-many 'scv 16 94.0 30.0 2.0)))
+  ;; Main-army at forward staging (52, 62): 36.1t <= 38.0t from Main (old >38t Main-only gate FAILED!),
+  ;; yet 30.1t > 22.0t from Natural @(54, 32) and 51.6t > 22.0t from breached 3rd base @(94, 32)!
+  (define tanks-6 (mk-many 'siege-tank 6 52.0 62.0 1.5)) ; 18 sup, 1650v (SLOW SIEGE: NEVER PULL!)
+  (define mars-24 (mk-many 'marine 24 53.0 61.0 2.0))    ; 24 sup, 1200v
+  (define mara-8 (mk-many 'marauder 8 51.5 61.5 1.8))    ; 16 sup, 1000v -> main-army = 58 sup, 3850v
+  (define main-t69 (append tanks-6 mars-24 mara-8))
+  (define reinf-t69 (mk-many 'marine 6 48.0 34.0 1.5))   ; 6 sup, 300v fresh staging at Natural
+  (for ([u (in-list main-t69)])
+    (hash-set! (squad-registry-tag-owner reg-t69) (hash-ref u 'id) 'main-army)
+    (hash-set! (squad-registry-tag-assigned-frame reg-t69) (hash-ref u 'id) 13000))
+  (for ([u (in-list reinf-t69)])
+    (hash-set! (squad-registry-tag-owner reg-t69) (hash-ref u 'id) 'reinforce-staging)
+    (hash-set! (squad-registry-tag-assigned-frame reg-t69) (hash-ref u 'id) 13000))
+  (define msq-t69 (hash-ref (squad-registry-squads reg-t69) 'main-army))
+  (set-squad-record-state! msq-t69 'commit)
+  (set-squad-record-state-entered-frame! msq-t69 13000)
+  (set-squad-record-objective-x! msq-t69 148.0)
+  (set-squad-record-objective-y! msq-t69 148.0)
+  ;; Loaded 1-Medivac drop (cargo=8 -> 200+400 = 600v) hitting 3rd base @(94, 34) + 3-Zealot runby @(56, 33) [300v] -> 900v total (<=0.45 * 3850 = 1732v)!
+  (define loaded-drop (list (mk-unit 'medivac 94.0 34.0 #:flying? #t #:cargo 8)))
+  (define runby-3z (mk-many 'zealot 3 56.0 33.0 1.2))
+  (define owm-t69 (mk-owm-summary 13200 'Protoss 32.0 2200.0 (hasheq 'nexus 3) 3))
+  (define int-t69
+    (make-default-macro-tactical-intent
+     #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+     #:primary-objective-xy '(148.0 . 148.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (94.0 . 32.0))))
+  (define-values (svs-t69 _ndt69 hb-t69)
+    (step-squad-registry! reg-t69
+                          (build-frame-perception 13200 (append scvs-69 main-t69 reinf-t69)
+                                                  t-ths-3 (append loaded-drop runby-3z)
+                                                  (list (mk-bldg 'nexus 148.0 148.0))
+                                                  #:supply-used 112 #:supply-cap 150 #:race 'Terran)
+                          owm-t69 int-t69))
+  (check-true hb-t69)
+  (define tmeta-t69 (hash-ref (squad-registry-tether-map reg-t69) 0 (hasheq)))
+  (check-true (hash-ref tmeta-t69 'proportional-home-peel? #f)
+              "W69-P0-1: Forward-staging main-army <=38t from Main (>22t from breached 3rd) activates proportional-home-peel?")
+  (check-false (hash-ref tmeta-t69 'outer-base-wave-muster-hold? #f)
+               "W69-P0-1: Bounded <=0.45x base drop/runby is NEVER deadlocked by outer-base-wave-muster-hold?")
+  (define ma-t69 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-t69))
+  (define hd-t69 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-t69))
+  (check-not-false ma-t69)
+  (check-not-false hd-t69)
+  (check-true (>= (squad-view-supply ma-t69) (* 0.65 58.0))
+              (format "W69-P0-1: 'main-army retains >=65%% supply (got ~a of 58.0)" (squad-view-supply ma-t69)))
+  (check-true (and (> (squad-record-objective-x msq-t69) 55.0)
+                   (> (squad-record-objective-y msq-t69) 64.0))
+              (format "W69-P0-1: 'main-army objective advances forward toward (148,148) (got ~a, ~a), not hijacked south to y=33 breach"
+                      (squad-record-objective-x msq-t69) (squad-record-objective-y msq-t69)))
+  (define tank-tags (map (lambda (u) (hash-ref u 'id)) tanks-6))
+  (check-false (ormap (lambda (tt) (memv tt (squad-view-unit-tags hd-t69))) tank-tags)
+               "W69-P0-1: Zero Siege Tanks pulled into 'home-defense")
+  (check-true (>= (length (squad-view-unit-tags hd-t69)) 4)
+              "W69-P0-1: Local Bio intercept satisfies >=4 FP8 batch floor")
+  (check-equal? (squad-view-state hd-t69) 'commit
+                "W69-P0-1: Local Bio intercept commits immediately against loaded drop/runby")
+
+  ;; Also verify transport-drop-micro plan-counter-drop-defense uses 1.30x multiplier and excludes slow siege units!
+  (define cdp (plan-counter-drop-defense (append main-t69 reinf-t69 t-ths-3) loaded-drop))
+  (check-true (< (abs (- COUNTER-DROP-DEFENSE-POWER-MULT 1.30)) 1e-6))
+  (check-true (pair? (counter-drop-plan-orders cdp))
+              "W69-P0-1: plan-counter-drop-defense assigns mobile interceptors")
+  (check-false (ormap (lambda (ord) (memq (counter-drop-order-unit-type ord) '(siege-tank siege-tank-sieged)))
+                      (counter-drop-plan-orders cdp))
+               "W69-P0-1: plan-counter-drop-defense excludes slow siege units")))
 )
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

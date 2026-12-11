@@ -893,6 +893,103 @@
               (format "w68-is4: Zerg 7:30 >450M (<185 sup, 5 Larvae) on 3 Hatcheries commits Macro-Hatchery (ords=~a)"
                       (map ledger-request-id (ledger-committed-requests l-w68-z)))))
 
+;; -----------------------------------------------------------------------------
+;; 8. Wave 69 Lane W69-P0-2: 3-4b Protoss Gateway Throughput (7..8 / 10..12 Gates),
+;;    Concurrent Bank-Drain Scaling, & 3b Terran 7..8 Barracks Floor
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; 8a. 3-base / 55-Probe Protoss at 7:15 scales cleanly from 5 -> 7..8 Gateways
+  (define sim-p3-gw 5)
+  (for ([step-i (in-range 6)])
+    (define inp-p3
+      (mk-input #:frame (+ 9744 (* step-i 44)) #:race 'Protoss #:enemy-race 'Protoss
+                #:minerals 640 #:gas 180 #:supply-used 118 #:supply-cap 162
+                #:mineral-harvesters 41 #:gas-harvesters 14
+                #:ready-bldgs (hasheq 'nexus 3 'pylon 14 'assimilator 5 'warp-gate sim-p3-gw
+                                      'cybernetics-core 1 'robotics-facility 1 'robotics-bay 1
+                                      'twilight-council 1 'forge 2)
+                #:units (hasheq 'probe 55 'zealot 10 'stalker 8 'immortal 3 'colossus 1)
+                #:researched-upgrades '(warp-gate-research charge blink protoss-ground-weapons-1)
+                #:open-slots (hasheq 'worker 55 'warp-gate 0 'robotics-facility 0)
+                #:owm (mk-owm #:frame (+ 9744 (* step-i 44)) #:enemy-race 'Protoss #:confirmed-bases 3)))
+    (define l-p3 (make-resource-ledger inp-p3))
+    (run-infra-scaler! l-p3 inp-p3 #f (mk-we-plan #:posture 'macro-expand #:worker-target 68 #:target-bases 3 #:ally-sup 60.0)
+                       (hasheq 'zealot 0.30 'stalker 0.25 'immortal 0.25 'colossus 0.20))
+    (for ([r (in-list (ledger-committed-requests l-p3))] #:when (eq? (ledger-request-id r) 'gateway))
+      (set! sim-p3-gw (+ sim-p3-gw (ledger-request-count r)))))
+  (check-true (and (>= sim-p3-gw 7) (<= sim-p3-gw 9))
+              (format "w69-is1: 3b/55-Probe Protoss scales smoothly from 5 to >= 7..8 Gateways (got ~a)" sim-p3-gw))
+
+  ;; 8b. 4-base / 70-Probe Protoss at 9:00 with 1,180M float drains concurrently (>= 2 Gates tick 1)
+  ;;     and scales cleanly from 5 -> 10..12 Gateways!
+  (define sim-p4-gw 5)
+  (define tick1-p4-commits 0)
+  (for ([step-i (in-range 6)])
+    (define inp-p4
+      (mk-input #:frame (+ 12096 (* step-i 44)) #:race 'Protoss #:enemy-race 'Terran
+                #:minerals (if (= step-i 0) 1180 820) #:gas 240 #:supply-used 142 #:supply-cap 186
+                #:mineral-harvesters 52 #:gas-harvesters 18
+                #:ready-bldgs (hasheq 'nexus 4 'pylon 18 'assimilator 6 'warp-gate sim-p4-gw
+                                      'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1
+                                      'twilight-council 1 'templar-archive 1 'forge 2)
+                #:units (hasheq 'probe 70 'zealot 14 'stalker 8 'immortal 3 'colossus 2 'high-templar 2)
+                #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance psi-storm)
+                #:open-slots (hasheq 'worker 70 'warp-gate 0 'robotics-facility 0)
+                #:owm (mk-owm #:frame (+ 12096 (* step-i 44)) #:enemy-race 'Terran #:confirmed-bases 4)))
+    (define l-p4 (make-resource-ledger inp-p4))
+    (run-infra-scaler! l-p4 inp-p4 #f (mk-we-plan #:posture 'macro-expand #:worker-target 72 #:target-bases 4 #:ally-sup 72.0)
+                       (hasheq 'zealot 0.25 'stalker 0.20 'immortal 0.20 'colossus 0.20 'high-templar 0.15))
+    (define step-gw
+      (for/sum ([r (in-list (ledger-committed-requests l-p4))] #:when (eq? (ledger-request-id r) 'gateway))
+        (ledger-request-count r)))
+    (when (= step-i 0) (set! tick1-p4-commits step-gw))
+    (set! sim-p4-gw (+ sim-p4-gw step-gw)))
+  (check-true (and (>= tick1-p4-commits 2) (>= sim-p4-gw 10) (<= sim-p4-gw 14))
+              (format "w69-is2: 4b/70-Probe Protoss drains 1,180M float concurrently (>=2/tick) & scales to >= 10 Gateways (tick1=~a total=~a)"
+                      tick1-p4-commits sim-p4-gw))
+
+  ;; 8c. 3-base / 54-SCV Terran at 7:30 scales smoothly from 4 -> 7..8 Barracks without 4..5 Rax stall
+  (define sim-t3-rax 4)
+  (for ([step-i (in-range 6)])
+    (define inp-t3
+      (mk-input #:frame (+ 10080 (* step-i 44)) #:race 'Terran #:enemy-race 'Protoss
+                #:minerals 420 #:gas 180 #:supply-used 116 #:supply-cap 154
+                #:mineral-harvesters 38 #:gas-harvesters 16
+                #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'refinery 5
+                                      'barracks sim-t3-rax 'barracks-reactor 2 'barracks-techlab 2
+                                      'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                      'engineering-bay 2 'armory 1)
+                #:units (hasheq 'scv 54 'marine 24 'marauder 10 'siege-tank 4 'medivac 4)
+                #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-1)
+                #:open-slots (hasheq 'worker 54 'barracks 0 'barracks-reactor 0 'barracks-techlab 0
+                                     'factory-techlab 0 'starport-reactor 0)
+                #:owm (mk-owm #:frame (+ 10080 (* step-i 44)) #:enemy-race 'Protoss #:confirmed-bases 3)))
+    (define l-t3 (make-resource-ledger inp-t3))
+    (run-infra-scaler! l-t3 inp-t3 #f (mk-we-plan #:posture 'macro-expand #:worker-target 70 #:target-bases 3 #:ally-sup 62.0)
+                       (hasheq 'marine 0.40 'marauder 0.25 'siege-tank 0.20 'medivac 0.15))
+    (for ([r (in-list (ledger-committed-requests l-t3))] #:when (eq? (ledger-request-id r) 'barracks))
+      (set! sim-t3-rax (+ sim-t3-rax (ledger-request-count r)))))
+  (check-true (and (>= sim-t3-rax 7) (<= sim-t3-rax 9))
+              (format "w69-is3: 3b/54-SCV Terran scales smoothly from 4 to >= 7..8 Barracks (got ~a)" sim-t3-rax))
+
+  ;; 8d. Negative control: 4b/70-Probe Protoss near maxout (supply 194 >= 192, 10 Gates) adds 0 extra Gateways
+  (define inp-p4-max
+    (mk-input #:frame 14000 #:race 'Protoss #:enemy-race 'Terran
+              #:minerals 1400 #:gas 400 #:supply-used 194 #:supply-cap 200
+              #:mineral-harvesters 52 #:gas-harvesters 18
+              #:ready-bldgs (hasheq 'nexus 4 'pylon 22 'assimilator 6 'warp-gate 10
+                                    'cybernetics-core 1 'robotics-facility 2 'robotics-bay 1
+                                    'twilight-council 1 'forge 2)
+              #:units (hasheq 'probe 70 'zealot 24 'stalker 18 'immortal 6 'colossus 3)
+              #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance)
+              #:open-slots (hasheq 'worker 70 'warp-gate 0 'robotics-facility 0)
+              #:owm (mk-owm #:frame 14000 #:enemy-race 'Terran #:confirmed-bases 4)))
+  (define l-p4-max (make-resource-ledger inp-p4-max))
+  (run-infra-scaler! l-p4-max inp-p4-max #f (mk-we-plan #:posture 'macro-expand #:worker-target 70 #:target-bases 4 #:ally-sup 124.0)
+                     (hasheq 'zealot 0.30 'stalker 0.25 'immortal 0.25 'colossus 0.20))
+  (check-false (ledger-has-commit? l-p4-max 'gateway)
+               "w69-is4: Negative control - 4b/70-Probe Protoss at supply 194 with 10 Gates adds 0 Gateways"))
+
 (printf "infra-scaler-test: ~a/~a passed (~a failed)\n"
         *is-test-passed*
         (+ *is-test-passed* *is-test-failed*)

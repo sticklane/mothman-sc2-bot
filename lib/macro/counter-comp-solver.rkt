@@ -951,20 +951,35 @@
          (* 4.0 (ht-fl enemy-dist 'archon 0.0)) ; sc2-constant: 4.0 supply per Archon
          (* 4.0 (ht-fl enemy-dist 'brood-lord 0.0))))) ; sc2-constant: 4.0 supply per Brood Lord
 
-;; W60-P0-2B (#5188742/#5188638/#5188716): Continuous Protoss shield-ball supply (Stalker/Immortal/Carrier)
-;; and TvP Ghost EMP trigger (no TemplarArchive sighting or < 50% air-share requirement).
+;; W60-P0-2B (#5188742/#5188638/#5188716) + W69-P0-3: Continuous Protoss shield-ball supply
+;; (Stalker/Immortal/Colossus/Carrier) and TvP Ghost EMP triggers.
 (define (tvp-emp-shield-ball-supply enemy-dist)
   (if (not (hash? enemy-dist))
       0.0
-      (+ (* 2.0 (ht-fl enemy-dist 'stalker 0.0))  ; sc2-constant: 2.0 supply per Stalker
-         (* 4.0 (ht-fl enemy-dist 'immortal 0.0)) ; sc2-constant: 4.0 supply per Immortal
+      (+ (* 2.0 (ht-fl enemy-dist 'stalker 0.0))   ; sc2-constant: 2.0 supply per Stalker
+         (* 4.0 (ht-fl enemy-dist 'immortal 0.0))  ; sc2-constant: 4.0 supply per Immortal
+         (* 6.0 (ht-fl enemy-dist 'colossus 0.0))  ; sc2-constant: 6.0 supply per Colossus
          (* 6.0 (ht-fl enemy-dist 'carrier 0.0))))) ; sc2-constant: 6.0 supply per Carrier
+
+(define (tvp-ghost-emp-templar-seen? input enemy-dist)
+  (let* ([owm (macro-step-input-owm input)]
+         [sum (cond [(opponent-world-summary? owm) owm]
+                    [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
+                    [else #f])]
+         [fp (macro-step-input-perception input)]
+         [ta-cnt
+          (max (ht-fl enemy-dist 'templar-archive 0.0)
+               (exact->inexact (if sum (ht-int (opponent-world-summary-known-bldg-counts sum) 'templar-archive 0) 0))
+               (exact->inexact (if (frame-perception? fp) (fp-enemy-count fp 'templar-archive) 0)))])
+    (or (>= (ht-fl enemy-dist 'high-templar 0.0) 1.0) ; physics: >= 1 High Templar demands EMP energy drain before Storm
+        (>= (ht-fl enemy-dist 'archon 0.0) 1.0)       ; physics: >= 1 Archon loses 100/350 shields per EMP
+        (>= ta-cnt 1.0))))                            ; physics: >= 1 Templar Archive predicts immediate HT/Archon EMP targets
 
 (define (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases)
   (and (eq? (macro-step-input-race input) 'Terran)
        (eq? (macro-step-input-enemy-race input) 'Protoss)
        (or (>= r-bases 3) ; pro-data: >= 3 bases funds Ghost Academy + 4..8 EMP Ghost complement
-           (>= (macro-step-input-frame input) 10752)) ; pro-data: >= 8:00 (10752f @ 22.4fps) mid/late TvP Ghost EMP window
+           (>= (macro-step-input-frame input) 10080)) ; pro-data: >= 7:30 (10080f @ 22.4fps) mid/late TvP Ghost EMP window
        (let* ([owm (macro-step-input-owm input)]
               [sum (cond [(opponent-world-summary? owm) owm]
                          [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
@@ -983,9 +998,13 @@
   (and (eq? (macro-step-input-race input) 'Terran)
        (eq? (macro-step-input-enemy-race input) 'Protoss)
        (or (>= r-bases 3) ; pro-data: >= 3 bases funds Ghost Academy + 4..8 EMP Ghost complement
-           (>= (macro-step-input-frame input) 10752)) ; pro-data: >= 8:00 (10752f @ 22.4fps) mid/late TvP Ghost EMP window
+           (>= (macro-step-input-frame input) 10080)) ; pro-data: >= 7:30 (10080f @ 22.4fps) mid/late TvP Ghost EMP window
        (or (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases)
-           (>= (tvp-emp-shield-ball-supply enemy-dist) 24.0)))) ; physics: >= 24.0 supply Stalker/Immortal/Carrier shield ball
+           (tvp-ghost-emp-templar-seen? input enemy-dist) ; physics: W69-P0-3 >= 1 HT / Archon / Templar Archive triggers EMP Ghost Academy
+           (>= (+ (ht-fl enemy-dist 'immortal 0.0)
+                  (ht-fl enemy-dist 'colossus 0.0))
+               2.0) ; physics: W69-P0-3 >= 2 Immortals + Colossi lose Barrier/shields cleanly to AoE EMP
+           (>= (tvp-emp-shield-ball-supply enemy-dist) 16.0)))) ; physics: W69-P0-3 >= 16.0 supply Protoss shield ball triggers Ghost EMP
 
 ;; W62-P0-2D (#5189896) + W63-P0-2 (#5190006): `detect-early-tvp-3gate-chargelot-rush?` is imported
 ;; from `infra-scaler.rkt` and re-exported so both stages share one canonical detector.
@@ -1910,10 +1929,28 @@
               [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
               [(Protoss) (count-equivalent-structures rdy 'nexus)]
               [else      (count-equivalent-structures rdy 'command-center)])))
+     (define e-tank-cnt-bio-sc
+       (+ (ht-fl enemy-dist 'siege-tank 0.0)
+          (ht-fl enemy-dist 'siege-tank-sieged 0.0)))
+     (define pvt-bio-tank-timing-sc?
+       (and (eq? race 'Protoss)
+            (eq? (macro-step-input-enemy-race input) 'Terran)
+            (>= (macro-step-input-frame input) 7392) ; pro-data: W69-P0-3 >= 5:30 (7392f @ 22.4fps) preserves 0:00..5:30 early defense & anti-Reaper guards
+            (< (/ air-val (max 1.0 tot-e-val)) 0.40) ; physics: < 40% enemy air marks ground Bio/Tank Terran
+            (< (ht-fl enemy-dist 'battlecruiser 0.0) 3.0) ; physics: < 3 Battlecruisers preserves Colossus timing
+            (< e-terran-vik-cnt-sc 10.0) ; physics: < 10 Vikings keeps 9t Colossus strong
+            (>= r-bases-est 2) ; pro-data: >= 2 bases unlocks 6:00..6:30 PvT RoboticsBay -> Colossus #1 timing (#5190909)
+            (> (count-equivalent-structures tot 'robotics-facility) 0)
+            (or pvt-bio-mass-sc?
+                (>= (+ (* 1.0 enemy-marine-cnt-sc)
+                       (* 2.0 enemy-marauder-cnt-sc)
+                       (* 3.0 e-tank-cnt-bio-sc))
+                    14.0)))) ; physics: >= 14.0 Terran Bio+Tank supply demands prompt Colossus splash
      (define pvt-bio-robo-splash-active-sc?
-       (and pvt-bio-mass-sc?
-            (>= r-bases-est 3) ; pro-data: >= 3 bases sustains Robotics Bay Colossus/Disruptor alongside Templar Archive
-            (> (count-equivalent-structures tot 'robotics-facility) 0)))
+       (or (and pvt-bio-mass-sc?
+                (>= r-bases-est 3) ; pro-data: >= 3 bases sustains Robotics Bay Colossus/Disruptor alongside Templar Archive
+                (> (count-equivalent-structures tot 'robotics-facility) 0))
+           pvt-bio-tank-timing-sc?))
      (define-values (tot-ally-sup-raw ally-gnd-army-sup-raw ally-gas-core-sup-raw ally-non-caster-combat-sup)
        (for/fold ([tot-s 0.0] [gs 0.0] [gcs 0.0] [ncs 0.0]) ([au (in-list cand-syms)])
          (define cnt-au (count-equivalent-units units au))
@@ -2036,12 +2073,23 @@
                (if (frame-perception? fp-sc-pre) (exact->inexact (fp-enemy-count fp-sc-pre 'bunker)) 0.0))
           (max (ht-fl enemy-dist 'spine-crawler 0.0) (exact->inexact (ht-int eb-sc-pre 'spine-crawler 0))
                (if (frame-perception? fp-sc-pre) (exact->inexact (fp-enemy-count fp-sc-pre 'spine-crawler)) 0.0))))
+     (define enemy-pvp-cap-air-cnt-sc
+       (if (eq? (macro-step-input-enemy-race input) 'Protoss)
+           (+ (ht-fl enemy-dist 'carrier 0.0)
+              (ht-fl enemy-dist 'tempest 0.0))
+           0.0))
+     (define pvp-low-cap-air-sc?
+       (and (eq? race 'Protoss)
+            (eq? (macro-step-input-enemy-race input) 'Protoss)
+            (< enemy-pvp-cap-air-cnt-sc 4.0) ; physics: W69-P0-3 < 4 enemy Carriers+Tempests keeps PvP grounded in CIA+Colossus with Tempest <= 0.08
+            (< (/ air-val (max 1.0 tot-e-val)) 0.50))) ; physics: preserve pure Skytoss air-mirror Tempests when >= 50% enemy air
      (define pvp-robo-splash-active-sc?
        (and (eq? race 'Protoss)
             (eq? (macro-step-input-enemy-race input) 'Protoss)
             (>= (macro-step-input-frame input) 6720) ; pro-data: >= 5:00 (6720f @ 22.4fps) PvP midgame Robo splash window
             (> (count-equivalent-structures rdy 'robotics-facility) 0)
-            (< e-static-fort-pre-sc 6.0) ; physics: >= 6 static forts keeps Tempest air-siege dominant over ground Robo splash
+            (or pvp-low-cap-air-sc? ; physics: W69-P0-3 ground PvP with < 4 capital air keeps Colossus/CIA active even vs Cannon/Battery walls
+                (< e-static-fort-pre-sc 6.0)) ; physics: >= 6 static forts with capital air shifts to Tempest siege
             (< (/ air-val (max 1.0 tot-e-val)) 0.25) ; physics: < 25% enemy air share marks ground-dominant PvP
             (>= enemy-pvp-gnd-sup-sc 14.0))) ; physics: >= 14.0 Protoss ground supply demands real Colossus/Disruptor splash
      ;; W50-P1-5 (#5187141): In PvP midgame (< 10:00) vs Stalker/Immortal/Zealot/Colossus ground armies,
@@ -2067,6 +2115,7 @@
            (+ (* 2.0 (ht-fl enemy-dist 'zealot 0.0)) ; sc2-constant: 2.0 supply per Zealot
               (* 2.0 (ht-fl enemy-dist 'stalker 0.0)) ; sc2-constant: 2.0 supply per Stalker
               (* 4.0 (ht-fl enemy-dist 'immortal 0.0)) ; sc2-constant: 4.0 supply per Immortal
+              (* 6.0 (ht-fl enemy-dist 'colossus 0.0)) ; sc2-constant: 6.0 supply per Colossus
               (* 6.0 (ht-fl enemy-dist 'carrier 0.0)) ; sc2-constant: 6.0 supply per Carrier
               (* 2.0 (ht-fl enemy-dist 'sentry 0.0)) ; sc2-constant: 2.0 supply per Sentry
               (* 2.0 e-sb-cnt-sc)) ; physics: Shield Battery energy drain EMP value equivalent
@@ -2289,8 +2338,8 @@
            [(baneling)             (* 12.0 (+ 0.15 (* 0.85 eff-splash-gnd-share)))] ; physics: Volatile Burst AoE vs Light & clumped bio
            [else                   0.0]))
        (define eff-splash-unsat
-         (if (and pvt-bio-mass-sc? (memq u '(colossus disruptor)))
-             (max splash-unsat ranged-robo-splash-unsat) ; physics: W67-P0-2 HT+Archon alone never drives Colossus/Disruptor splash to zero vs Terran Bio (#5189377)
+         (if (and (or pvt-bio-mass-sc? pvt-bio-tank-timing-sc?) (memq u '(colossus disruptor)))
+             (max splash-unsat ranged-robo-splash-unsat) ; physics: W67-P0-2 + W69-P0-3 HT+Archon alone never drives Colossus/Disruptor splash to zero vs Terran Bio/Tank (#5189377/#5190909)
              splash-unsat))
        (define first-splash-synergy-dps
          (if (and (> base-first-splash-dps 0.0) (> splash-clump-demand 0.0))
@@ -2962,7 +3011,7 @@
               [else         1.0])]
            [(>= e-static-fort-cnt-sc 6.0) ; pro-data: >= 6 Cannons/Batteries/PFs/Bunkers/Spines demands long-range siegebreakers
             (case u
-              [(tempest)       2.45] ; physics: 10-14t Kinetic Overload outranges 7t Photon Cannons & Shield Battery walls
+              [(tempest)       2.45] ; physics: 10-14t Kinetic Overload outranges 7t Photon Cannons & Shield Battery walls (clamped <= 0.08 in ground PvP)
               [(brood-lord)    2.15] ; physics: 10t Broodling volleys outrange ground static walls
               [(battlecruiser) (if enemy-protoss-sc?
                                    1.0 ; physics: W52-P0-1 Protoss Cannon+HT+Stalker walls punish unescorted Battlecruisers
@@ -3366,17 +3415,40 @@
                           (- (/ enemy-stalker-cnt-sc (max 4.0 ally-stalker-cnt-sc)) 1.0))
                        0.15 2.0) ; physics: continuous Stalker outnumbering pressure ratio
              0.0))
+       (define pvp-cia-core-active-sc?
+         (and pvp-low-cap-air-sc?
+              (< (/ air-val (max 1.0 tot-e-val)) 0.25) ; physics: < 25% enemy air marks ground PvP Stalker/Immortal/Zealot clash
+              (>= enemy-pvp-gnd-sup-sc 14.0))) ; physics: >= 14.0 Protoss ground supply demands cohesive CIA+Colossus core
+       (define ally-col-cnt-sc (count-equivalent-units units 'colossus))
+       (define ally-arc-cnt-sc (count-equivalent-units units 'archon))
+       (define pvp-splash-underbuilt-sc?
+         (or (< ally-col-cnt-sc 2) ; physics: W69-P0-3 build >= 2 Colossi before over-warping fragile low-DPS Stalkers
+             (< ally-arc-cnt-sc 2))) ; physics: W69-P0-3 build >= 2 Archons before over-warping fragile low-DPS Stalkers
        (define pvp-robo-splash-mult
-         (let* ([base-splash
+         (let* ([pvp-ball-scale (clamp-fl (/ (- enemy-pvp-gnd-sup-sc 10.0) 16.0) 0.25 1.45)] ; physics: continuous PvP ground supply ramp
+                [base-splash
                  (if pvp-robo-splash-active-sc?
-                     (let ([pvp-ball-scale (clamp-fl (/ (- enemy-pvp-gnd-sup-sc 10.0) 16.0) 0.25 1.45)]) ; physics: continuous PvP ground supply ramp
-                       (case u
-                         [(disruptor) (if pvp-stalker-outnum-sc?
-                                          1.0 ; physics: W54-P0-2 do not boost fragile Disruptor when outnumbered by Blink Stalkers
-                                          (+ 1.0 (* 1.35 pvp-ball-scale)))] ; physics: 13.5t 145-dmg Purification Nova deletes clumped Stalker/Immortal/Archon balls
-                         [(colossus)  (+ 1.0 (* 1.15 pvp-ball-scale (+ 0.65 (* 0.35 light-gnd-share-sc))))] ; physics: 9t Extended Thermal Lance sweeps PvP lines
-                         [(immortal)  1.18] ; physics: 50 Armored dmg + Barrier anchors PvP Stalker/Immortal frontline
-                         [else        1.0]))
+                     (case u
+                       [(disruptor) (if pvp-stalker-outnum-sc?
+                                        1.0 ; physics: W54-P0-2 do not boost fragile Disruptor when outnumbered by Blink Stalkers
+                                        (+ 1.0 (* 1.35 pvp-ball-scale)))] ; physics: 13.5t 145-dmg Purification Nova deletes clumped Stalker/Immortal/Archon balls
+                       [(colossus)  (+ 1.25 (* 1.25 pvp-ball-scale (+ 0.70 (* 0.30 light-gnd-share-sc))))] ; physics: W69-P0-3 9t Thermal Lance anchors ground PvP splash
+                       [(immortal)  (+ 1.22 (* 0.35 pvp-ball-scale))] ; physics: 50 Armored dmg + Barrier anchors PvP Stalker/Immortal frontline
+                       [(archon)    (if (or (> (count-equivalent-structures rdy 'templar-archive) 0)
+                                            (>= r-bases-est 3)) ; pro-data: 3+ bases or ready Archive scales non-Armored Archon frontline
+                                        (+ 1.18 (* 0.35 pvp-ball-scale))
+                                        1.0)]
+                       [(zealot)    (if (or (memq 'charge r-upgs) (memq 'charge p-upgs) (>= r-bases-est 3)) ; physics: Chargelots shred Immortals & tank Stalker volleys
+                                        (+ 1.16 (* 0.30 pvp-ball-scale))
+                                        1.0)]
+                       [else        1.0])
+                     1.0)]
+                [pvp-cia-stalker-damp
+                 (if (and pvp-cia-core-active-sc?
+                          (eq? u 'stalker)
+                          (>= eff-army-sup-sc 55.0) ; pro-data: >= 55 army supply shifts away from fragile Stalker bloat without distorting 40-sup midgame decay curve
+                          pvp-splash-underbuilt-sc?)
+                     (exp (- (* 4.5 (max 0.0 (- cur-share-pre 0.14))))) ; physics: smooth decay caps excess Stalkers until >= 2 Colossi + Archons anchor core
                      1.0)]
                 [pvp-ht-defer?
                  (and pvp-midgame-robo-twilight-prio-sc?
@@ -3388,8 +3460,9 @@
                  (if pvp-ht-defer?
                      (case u
                        [(high-templar) 0.25] ; physics: fragile 80-EHP pre-Storm HT outclassed by Charge/Blink + Robo before 10:00
-                       [(archon)       (if (> (count-equivalent-structures rdy 'templar-archive) 0)
-                                           1.0 ; physics: ready Templar Archive Archons anchor non-Armored PvP frontline
+                       [(archon)       (if (or (> (count-equivalent-structures rdy 'templar-archive) 0)
+                                               (and pvp-cia-core-active-sc? (>= r-bases-est 3)))
+                                           1.0 ; physics: ready Templar Archive or 3b ground PvP scales non-Armored Archon core
                                            0.42)] ; physics: defer unbuilt Archive before Blink/Charge + Immortal/Colossus anchor
                        [(immortal)     1.12] ; physics: Robo Immortal anchor precedes Templar transition in midgame PvP
                        [else           1.0])
@@ -3397,14 +3470,17 @@
                 [pvp-stalker-core-mult
                  (if pvp-stalker-outnum-sc?
                      (let ([stk-late-cap
-                            (if (>= eff-army-sup-sc 75.0)
-                                (exp (- (* 5.0 (max 0.0 (- cur-share-pre 0.13))))) ; physics: cap late PvP Stalker share smoothly so Archon+Zealot+Immortal scale
+                            (if (>= eff-army-sup-sc (if pvp-splash-underbuilt-sc? 55.0 75.0))
+                                (exp (- (* 5.0 (max 0.0 (- cur-share-pre 0.13))))) ; physics: cap PvP Stalker share smoothly so Colossus+Archon+Chargelot+Immortal scale
                                 1.0)])
                        (case u
                          [(stalker)   (+ 1.0 (* stk-late-cap (+ (* 0.65 pvp-stalker-press-sc) (if (memq 'blink r-upgs) 0.28 0.15))))] ; physics: Blink Stalkers contest midgame mobility without late Stalker bloat
                          [(immortal)  (+ 1.0 (* 0.55 pvp-stalker-press-sc))] ; physics: 50 Armored dmg + Barrier dominates Stalker/Immortal trades
                          [(archon)    (+ 1.0 (* 0.45 pvp-stalker-press-sc))] ; physics: non-Armored 350-shield Archon negates Stalker/Immortal Armored bonus
-                         [(colossus)  (+ 1.0 (* 0.28 pvp-stalker-press-sc))] ; physics: sustained 9t Colossus DPS behind Stalker/Immortal core
+                         [(colossus)  (+ 1.0 (* 0.40 pvp-stalker-press-sc))] ; physics: sustained 9t Colossus DPS behind Chargelot/Immortal/Archon core
+                         [(zealot)    (if (or (memq 'charge r-upgs) (memq 'charge p-upgs))
+                                          (+ 1.0 (* 0.30 pvp-stalker-press-sc)) ; physics: Chargelot frontline closes on Stalker/Immortal balls
+                                          1.0)]
                          [(disruptor) (/ 1.0 (+ 1.0 (* 2.20 pvp-stalker-press-sc)))] ; physics: Blink Stalkers blink out of Nova & snipe fragile Disruptors
                          [(high-templar)
                           ;; W63-P0-2 (#5189677): Smooth continuous HT suppression vs >= 40% mass Blink Stalkers
@@ -3417,7 +3493,7 @@
                               1.0)]
                          [else        1.0]))
                      1.0)])
-           (* base-splash ht-defer-mult pvp-stalker-core-mult)))
+           (* base-splash pvp-cia-stalker-damp ht-defer-mult pvp-stalker-core-mult)))
        ;; W50-P1-4 (#5185646): Smooth Medivac Bio-Support Saturation (ZERO arbitrary integer caps!)
        (define medivac-bio-sat-mult
          (if (and (eq? race 'Terran) (eq? u 'medivac))
@@ -3949,26 +4025,44 @@
          (and (eq? race 'Protoss)
               (eq? enemy-race-sc 'Protoss)
               (or (>= (ht-fl enemy-dist 'tempest 0.0) 4.0) ; physics: W58-P0-3C >= 4 enemy Tempests outrange & volley Void Rays (#5185752)
-                  (>= (ht-fl enemy-dist 'stalker 0.0) 12.0)))) ; physics: >= 12 Stalkers focus-fire Armored Void Rays
+                  (>= (ht-fl enemy-dist 'stalker 0.0) 12.0) ; physics: >= 12 Stalkers focus-fire Armored Void Rays
+                  (and pvp-low-cap-air-sc? (>= enemy-pvp-gnd-sup-sc 14.0))))) ; physics: W69-P0-3 ground PvP with < 4 cap-air keeps Tempest capped & CIA+Colossus dominant
        (define pvp-zero-void-ray-mult
          (if pvp-zero-void-ray-active-sc?
-             (let* ([enemy-tempest-air? (>= (ht-fl enemy-dist 'tempest 0.0) 4.0)] ; physics: only boost Tempests vs actual enemy Tempest fleets, never vs ground Stalkers
+             (let* ([enemy-cap-air-pvp? (>= enemy-pvp-cap-air-cnt-sc 4.0)] ; physics: W69-P0-3 only boost Tempests vs >= 4 enemy Carriers+Tempests
+                    [enemy-void-suppress? (or (>= (ht-fl enemy-dist 'tempest 0.0) 4.0)
+                                              (>= (ht-fl enemy-dist 'stalker 0.0) 12.0))]
                     [pvp-vr-load (clamp-fl (max (/ (ht-fl enemy-dist 'tempest 0.0) 6.0)
-                                                (/ (ht-fl enemy-dist 'stalker 0.0) 18.0))
-                                           0.35 1.80)] ; physics: continuous Tempest/Stalker anti-VoidRay intensity
-                    [pvp-tmp-tgt-sh (clamp-fl (max 0.16 (* 1.20 cap-air-val-share)) 0.16 0.28)] ; pro-data: proportional PvP Tempest ceiling (never 49%!)
+                                                (/ (ht-fl enemy-dist 'stalker 0.0) 18.0)
+                                                (/ enemy-pvp-gnd-sup-sc 36.0))
+                                           0.35 1.80)] ; physics: continuous Tempest/Stalker/ground PvP intensity
+                    [pvp-tmp-tgt-sh (if enemy-cap-air-pvp?
+                                        (clamp-fl (max 0.16 (* 1.20 cap-air-val-share)) 0.16 0.28) ; pro-data: proportional PvP Tempest ceiling vs >= 4 cap-air
+                                        0.06)] ; physics: W69-P0-3 strict <= 0.08 ground-PvP Tempest ceiling when enemy Carrier+Tempest < 4
                     [pvp-tmp-sat (exp (- (* 4.5 (max 0.0 (- cur-share-pre pvp-tmp-tgt-sh)))))] ; physics: smooth Tempest saturation ceiling
-                    [pvp-stk-cap (if (and (>= eff-army-sup-sc 75.0) (not enemy-tempest-air?))
-                                     (exp (- (* 5.0 (max 0.0 (- cur-share-pre 0.13))))) ; physics: cap late PvP Stalker share smoothly above 13%
+                    [pvp-stk-cap (if (and (>= eff-army-sup-sc 55.0)
+                                          (not enemy-cap-air-pvp?))
+                                     (exp (- (* 5.0 (max 0.0 (- cur-share-pre 0.13))))) ; physics: cap PvP Stalker share smoothly above 13%
                                      1.0)])
                (case u
-                 [(void-ray) 0.0] ; physics: W58-P0-3C zero Void Rays in PvP vs >= 4 Tempests or >= 12 Stalkers (#5185752)
-                 [(tempest)  (if enemy-tempest-air?
-                                 (* (+ 1.0 (* 0.70 pvp-vr-load)) pvp-tmp-sat) ; physics: 14t Tempests contest enemy Tempests with share ceiling
-                                 (min 1.0 pvp-tmp-sat))] ; physics: never inflate PvP Tempests against pure ground Stalker armies
+                 [(void-ray) (if enemy-void-suppress? 0.0 1.0)] ; physics: W58-P0-3C zero Void Rays in PvP vs >= 4 Tempests or >= 12 Stalkers (#5185752)
+                 [(tempest)  (cond
+                               [enemy-cap-air-pvp?
+                                (* (+ 1.0 (* 0.70 pvp-vr-load)) pvp-tmp-sat)] ; physics: 14t Tempests contest >= 4 enemy Carriers/Tempests with share ceiling
+                               [(or (>= e-static-fort-cnt-sc 6.0)
+                                    (>= (ht-fl enemy-dist 'colossus 0.0) 4.0)) ; physics: preserve Tempest physics score vs >= 6 static forts or >= 4 Colossi (clamped <= 0.08 in live comp-mix)
+                                (min 1.0 pvp-tmp-sat)]
+                               [else
+                                (* 0.35 pvp-tmp-sat)])] ; physics: W69-P0-3 strongly damp Tempests vs ground PvP Stalker/Immortal/Zealot (#5191544)
                  [(stalker)  (+ 1.0 (* pvp-stk-cap (+ (* 0.55 pvp-vr-load) (if (memq 'blink r-upgs) 0.25 0.12))))] ; physics: Blink Stalkers contest midgame without late Stalker bloat
-                 [(archon)   (+ 1.0 (* 0.55 pvp-vr-load))] ; physics: non-Armored 350-shield Archons absorb Stalker/Tempest fire
-                 [(immortal) (+ 1.0 (* 0.45 pvp-vr-load))] ; physics: 50 Armored dmg + Barrier dominates enemy Stalkers
+                 [(archon)   (+ 1.0 (* 0.55 pvp-vr-load))] ; physics: non-Armored 350-shield Archons absorb Stalker/Immortal/Tempest fire
+                 [(immortal) (+ 1.0 (* 0.45 pvp-vr-load))] ; physics: 50 Armored dmg + Barrier dominates enemy Stalkers/Immortals
+                 [(colossus) (if (not enemy-cap-air-pvp?)
+                                 (+ 1.0 (* 0.35 pvp-vr-load)) ; physics: W69-P0-3 9t Colossus splash anchors ground PvP core
+                                 1.0)]
+                 [(zealot)   (if (and (not enemy-cap-air-pvp?) (or (memq 'charge r-upgs) (memq 'charge p-upgs)))
+                                 (+ 1.0 (* 0.30 pvp-vr-load)) ; physics: W69-P0-3 Chargelots anchor CIA frontline vs Stalker/Immortal
+                                 1.0)]
                  [else       1.0]))
              1.0))
        ;; W58-P0-3C(i) (#5187316): Early (< 8:00) Terran Anti-Cannon-Rush Siege Tank Fast-Track.
@@ -4435,12 +4529,18 @@
        (and (eq? race 'Protoss)
             (< air-share 0.40) ; physics: < 40% enemy air value marks ground/Bio Terran engagement
             (< e-bc-cnt-cm 3.0) ; physics: preserve anti-BC priority when >= 3 Battlecruisers present
-            (or (>= (+ e-marine-cnt-cm e-marauder-cnt-cm) 18.0) ; physics: W67-P0-2 >= 18 Marine+Marauder Bio mass demands Colossus/Disruptor splash (#5189377)
-                (and (> (+ e-marine-cnt-cm e-marauder-cnt-cm) 0.0)
-                     (>= light-gnd-share 0.35))) ; physics: >= 35% Light ground Bio share demands sustained ranged splash
             (hash? ready-bldgs)
-            (>= (count-equivalent-structures ready-bldgs 'nexus) 3) ; pro-data: >= 3 bases sustains Robo splash alongside Templar Archive
-            (> (count-equivalent-structures ready-bldgs 'robotics-facility) 0)))
+            (> (count-equivalent-structures ready-bldgs 'robotics-facility) 0)
+            (or (and (>= (count-equivalent-structures ready-bldgs 'nexus) 3) ; pro-data: >= 3 bases sustains Robo splash alongside Templar Archive
+                     (or (>= (+ e-marine-cnt-cm e-marauder-cnt-cm) 18.0) ; physics: W67-P0-2 >= 18 Marine+Marauder Bio mass demands Colossus/Disruptor splash (#5189377)
+                         (and (> (+ e-marine-cnt-cm e-marauder-cnt-cm) 0.0)
+                              (>= light-gnd-share 0.35)))) ; physics: >= 35% Light ground Bio share demands sustained ranged splash
+                (and (>= frame 7392) ; pro-data: W69-P0-3 >= 5:30 (7392f @ 22.4fps) 2-3b PvT Bio+Tank Colossus timing floor (#5190909)
+                     (>= (count-equivalent-structures ready-bldgs 'nexus) 2) ; pro-data: >= 2 bases unlocks 6:00..6:30 RoboticsBay -> Colossus #1
+                     (>= (+ (* 1.0 e-marine-cnt-cm)
+                            (* 2.0 e-marauder-cnt-cm)
+                            (* 3.0 e-tank-cnt-cm))
+                         14.0))))) ; physics: >= 14.0 Terran Bio+Tank supply pins Colossus splash
      (define protoss-late-anti-tank-wing-cm?
        (and (eq? race 'Protoss)
             (< e-bc-cnt-cm 1.0)
@@ -4562,7 +4662,9 @@
                        acc)))
                (define ghost-hv-sup-rc (enemy-ghost-high-value-threat-sup enemy-dist))
                (and (or (>= ghost-hv-sup-rc 4.0) ; physics: >= 4.0 high-value spellcaster/armored-bio-psi supply warrants Ghost complement
-                        (>= (tvp-emp-shield-ball-supply enemy-dist) 24.0) ; physics: W60-P0-2B >= 24.0 supply Stalker/Immortal/Carrier shield ball reserves Ghost EMP slot
+                        (>= (+ (ht-fl enemy-dist 'high-templar 0.0) (ht-fl enemy-dist 'archon 0.0)) 1.0) ; physics: >= 1 HT/Archon reserves Ghost EMP slot
+                        (>= (+ (ht-fl enemy-dist 'immortal 0.0) (ht-fl enemy-dist 'colossus 0.0)) 2.0) ; physics: >= 2 Immortals+Colossi reserve Ghost EMP slot
+                        (>= (tvp-emp-shield-ball-supply enemy-dist) 16.0) ; physics: W69-P0-3 >= 16.0 supply Protoss shield ball reserves Ghost EMP slot
                         (>= (/ v-protoss-emp v-e) 0.50)) ; pro-data: >= 50% Protoss shield/psionic mass reserves Ghost EMP slot
                     (let ([gp (assq 'ghost combat-pos-pairs)])
                       (and gp (> (cdr gp) 0.05) gp)))]
@@ -4722,23 +4824,55 @@
                   (* 4.0 (ht-fl enemy-dist 'archon 0.0)) ; sc2-constant: 4.0 supply per Archon
                   (* 6.0 (ht-fl enemy-dist 'colossus 0.0)) ; sc2-constant: 6.0 supply per Colossus
                   (* 3.0 (ht-fl enemy-dist 'disruptor 0.0)))] ; sc2-constant: 3.0 supply per Disruptor
-              [pvp-splash-pin-p
+              [pvp-cap-air-cnt-cm
+               (+ (ht-fl enemy-dist 'carrier 0.0)
+                  (ht-fl enemy-dist 'tempest 0.0))]
+              [pvp-low-cap-air-gnd-cm?
                (and (eq? race 'Protoss)
+                    (enemy-is-protoss-from-dist? enemy-dist #f)
+                    (< pvp-cap-air-cnt-cm 4.0) ; physics: W69-P0-3 < 4 enemy Carriers+Tempests keeps PvP grounded in CIA+Colossus
                     (< air-share 0.25) ; physics: ground-dominant PvP (< 25% enemy air)
-                    (< eff-static-fort-cm 6.0) ; physics: >= 6 static forts keeps Tempest siege uncrowded
+                    (>= pvp-gnd-sup-cm 14.0))] ; physics: >= 14.0 Protoss ground supply commits CIA+Colossus core
+              [pvp-splash-pin-p
+               (and pvp-low-cap-air-gnd-cm?
                     (hash? ready-bldgs)
                     (> (count-equivalent-structures ready-bldgs 'robotics-facility) 0)
-                    (>= pvp-gnd-sup-cm 14.0) ; physics: >= 14.0 Protoss ground supply commits Robo splash
                     (let* ([cp (assq 'colossus combat-pos-pairs)]
                            [dp (assq 'disruptor combat-pos-pairs)]
+                           [prefer-col? (or (>= (ht-fl enemy-dist 'stalker 0.0) 6.0) ; physics: >= 6 Stalkers blink out of Disruptor Nova; prefer sustained 9t Colossus
+                                            (>= (ht-fl enemy-dist 'zealot 0.0) 6.0))] ; physics: >= 6 Chargelots melt to 9t Colossus Thermal Lance
                            [best (cond
+                                   [(and cp prefer-col? (>= (cdr cp) (* 0.25 (cdar combat-pos-pairs)))) cp]
                                    [(and cp dp) (if (>= (cdr cp) (cdr dp)) cp dp)]
                                    [cp cp]
                                    [else dp])])
-                      (and best (>= (cdr best) (* 0.30 (cdar combat-pos-pairs))) best)))] ; physics: >= 30% of top score confirms post-5:30 PvP splash boost
-              [l13 (if (and pvp-splash-pin-p (not (assq (car pvp-splash-pin-p) l12)))
-                       (append l12 (list pvp-splash-pin-p)) ; physics: pin Colossus/Disruptor against Top-K eviction in midgame PvP
-                       l12)]
+                      (and best (>= (cdr best) (* 0.25 (cdar combat-pos-pairs))) best)))] ; physics: >= 25% of top score confirms post-5:00 PvP splash boost
+              [pvp-cia-imm-p (and pvp-low-cap-air-gnd-cm?
+                                  (let ([ip (assq 'immortal combat-pos-pairs)])
+                                    (and ip (>= (cdr ip) (* 0.20 (cdar combat-pos-pairs))) ip)))]
+              [pvp-cia-arc-p (and pvp-low-cap-air-gnd-cm?
+                                  (hash? ready-bldgs)
+                                  (or (> (count-equivalent-structures ready-bldgs 'templar-archive) 0)
+                                      (>= (count-equivalent-structures ready-bldgs 'nexus) 3)) ; pro-data: >= 3 bases or ready Archive pins Archon core
+                                  (let ([ap (assq 'archon combat-pos-pairs)])
+                                    (and ap (>= (cdr ap) (* 0.20 (cdar combat-pos-pairs))) ap)))]
+              [pvp-cia-zea-p (and pvp-low-cap-air-gnd-cm?
+                                  (< (ht-fl enemy-dist 'colossus 0.0) 3.0) ; physics: >= 3 enemy Colossi roast melee Zealots; favor Immortal/Disruptor/Colossus
+                                  (let ([zp (assq 'zealot combat-pos-pairs)])
+                                    (and zp (>= (cdr zp) (* 0.20 (cdar combat-pos-pairs))) zp)))]
+              [l13a (if (and pvp-splash-pin-p (not (assq (car pvp-splash-pin-p) l12)))
+                        (append l12 (list pvp-splash-pin-p)) ; physics: pin Colossus/Disruptor against Top-K eviction in midgame PvP
+                        l12)]
+              [l13b (if (and pvp-cia-imm-p (not (assq 'immortal l13a))) (append l13a (list pvp-cia-imm-p)) l13a)]
+              [pvp-fort-tmp-p
+               (and (eq? race 'Protoss)
+                    (>= eff-static-fort-cm 6.0) ; physics: >= 6 enemy static forts keeps modest siege Tempest in Top-K (clamped <= 0.08 in ground PvP)
+                    (not pvt-marine-tempest-cap-cm?)
+                    (let ([tp (assq 'tempest combat-pos-pairs)])
+                      (and tp (>= (cdr tp) (* 0.25 (cdar combat-pos-pairs))) tp)))]
+              [l13c (if (and pvp-cia-arc-p (not (assq 'archon l13b))) (append l13b (list pvp-cia-arc-p)) l13b)]
+              [l13d (if (and pvp-cia-zea-p (not (assq 'zealot l13c))) (append l13c (list pvp-cia-zea-p)) l13c)]
+              [l13  (if (and pvp-fort-tmp-p (not (assq 'tempest l13d))) (append l13d (list pvp-fort-tmp-p)) l13d)]
               [zvz-muta-cnt-cm (if (eq? race 'Zerg) (ht-fl enemy-dist 'mutalisk 0.0) 0.0)]
               [zvz-muta-flock-cm? (and (eq? race 'Zerg) (>= zvz-muta-cnt-cm 4.0))] ; physics: >= 4 enemy Mutalisks demands Hydra+Corruptor AA pin
               [zvz-muta-hy-p (and zvz-muta-flock-cm? (assq 'hydralisk combat-pos-pairs))]
@@ -4883,14 +5017,18 @@
           (* 3.0 (ht-fl enemy-dist 'disruptor 0.0)))) ; sc2-constant: 3.0 supply per Disruptor
      (define pvp-splash-anchor-sym
        (and (eq? race 'Protoss)
+            (enemy-is-protoss-from-dist? enemy-dist #f)
             (< air-share 0.25) ; physics: ground-dominant PvP (< 25% air)
-            (< eff-static-fort-cm 6.0) ; physics: >= 6 static forts keeps Tempest siege uncrowded
+            (< (+ (ht-fl enemy-dist 'carrier 0.0) (ht-fl enemy-dist 'tempest 0.0)) 4.0) ; physics: W69-P0-3 < 4 enemy Carriers+Tempests keeps ground Robo splash anchored
             (hash? ready-bldgs)
             (> (count-equivalent-structures ready-bldgs 'robotics-facility) 0)
             (>= pvp-gnd-sup-anchor-cm 14.0) ; physics: >= 14.0 Protoss ground supply anchors Robo splash
             (let ([cp (assq 'colossus combat-pos-pairs)]
-                  [dp (assq 'disruptor combat-pos-pairs)])
+                  [dp (assq 'disruptor combat-pos-pairs)]
+                  [prefer-col? (or (>= (ht-fl enemy-dist 'stalker 0.0) 6.0)
+                                   (>= (ht-fl enemy-dist 'zealot 0.0) 6.0))]) ; physics: sustained 9t Colossus dominates Stalker/Zealot PvP balls
               (cond
+                [(and cp prefer-col?) 'colossus]
                 [(and cp dp) (if (>= (cdr cp) (cdr dp)) 'colossus 'disruptor)]
                 [cp 'colossus]
                 [dp 'disruptor]
@@ -4971,6 +5109,12 @@
                    (eq? u pvp-splash-anchor-sym)
                    (>= raw-norm 0.30)) ; physics: >= 0.30 raw-norm confirms post-5:30 PvP splash boost
               (max raw-norm 0.82)] ; governor-param: anchor top PvP Robo splash unit above CC-COUNTER-TECH-WEIGHT-MIN without crowding Immortal core
+             [(and (eq? race 'Protoss)
+                   (eq? u 'tempest)
+                   (>= eff-static-fort-cm 6.0) ; physics: >= 6 static forts anchors modest siege Tempest (clamped <= 0.075 in ground PvP)
+                   (not pvt-marine-tempest-cap-cm?)
+                   (>= raw-norm 0.25))
+              (max raw-norm 0.68)] ; governor-param: keep siege Tempest above 0.06 unlock floor vs >= 6 static forts (strictly <= 0.08 post-clamp)
              [(and reserved-caster-pair (eq? u (car reserved-caster-pair)))
               (max raw-norm
                    (if (eq? u 'ghost)
@@ -7068,6 +7212,11 @@
            [(Zerg)    (if (eq? ortho-rec 'orthogonal-ground-t3) 'ultralisk 'brood-lord)]
            [(Protoss) (cond
                         [(eq? ortho-rec 'orthogonal-ground-t3) 'immortal]
+                        [(and (eq? enemy-race 'Protoss)
+                              (< (+ (ht-fl enemy-dist 'carrier 0.0)
+                                    (ht-fl enemy-dist 'tempest 0.0))
+                                 4.0)) ; physics: W69-P0-3 ground PvP with < 4 enemy cap-air pivots into Colossus/Archon, never Tempest
+                         (if (< (ht-fl base-mix 'colossus 0.0) 0.16) 'colossus 'archon)]
                         [(and (>= (ht-fl enemy-dist 'marine 0.0) 24.0) ; physics: W67-P0-2 >= 24 Marines redirect late orthogonal air-T3 away from Tempest (#5187404)
                               (< (confirmed-enemy-bc-count input enemy-dist) 3.0)) ; physics: preserve orthogonal Tempest vs >= 3 Battlecruisers
                          (if (< (+ (ht-fl enemy-dist 'viking-fighter 0.0)
@@ -7177,7 +7326,7 @@
                (values k v) ; physics: preserve Hive BroodLord/Viper/Ultralisk/Corruptor escalation share untouched
                (values k (if (> gnd-sum 1e-6) (* gnd-budget (/ v gnd-sum)) 0.0)))))]
       [else comp-mix0]))
-  (define comp-mix
+  (define comp-mix-unclamped
     (cond
       [(and terran-anti-turtle-pin-main?
             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))) ; physics: hoist siegebreaker anti-turtle floor
@@ -7202,6 +7351,43 @@
             (< (ht-fl comp-mix-pre 'ghost 0.0) 0.15)) ; governor-param: W60-P0-2B preserve >= 15% TvP Ghost EMP share
        (enforce-comp-share-floors comp-mix-pre (list (cons 'ghost 0.15)))]
       [else comp-mix-pre]))
+  ;; W69-P0-3 (#5191544): Strictly cap PvP Tempest share to <= 0.08 whenever enemy capital-air
+  ;; (Carrier + Tempest) is < 4 units, redistributing any excess into ground CIA + Colossus!
+  (define pvp-cap-air-cnt-cm-main
+    (if (and (eq? race 'Protoss) (eq? enemy-race 'Protoss))
+        (+ (ht-fl enemy-dist 'carrier 0.0)
+           (ht-fl enemy-dist 'tempest 0.0))
+        0.0))
+  (define pvp-static-fort-cnt-cm-main
+    (if (and (eq? race 'Protoss) (eq? enemy-race 'Protoss))
+        (+ (max (ht-fl enemy-dist 'photon-cannon 0.0)
+                (exact->inexact (if sum (ht-int (opponent-world-summary-known-bldg-counts sum) 'photon-cannon 0) 0))
+                (exact->inexact (if (frame-perception? fp) (fp-enemy-count fp 'photon-cannon) 0)))
+           (max (ht-fl enemy-dist 'shield-battery 0.0)
+                (exact->inexact (if sum (ht-int (opponent-world-summary-known-bldg-counts sum) 'shield-battery 0) 0))
+                (exact->inexact (if (frame-perception? fp) (fp-enemy-count fp 'shield-battery) 0))))
+        0.0))
+  (define comp-mix
+    (if (and (eq? race 'Protoss)
+             (eq? enemy-race 'Protoss)
+             (< pvp-cap-air-cnt-cm-main 4.0) ; physics: W69-P0-3 < 4 enemy Carriers+Tempests caps PvP Tempest strictly <= 0.08
+             (< air-share 0.50) ; physics: preserve air-mirror Tempests when >= 50% pure enemy Skytoss air
+             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0))))
+        (let* ([cur-tmp (ht-fl comp-mix-unclamped 'tempest 0.0)]
+               [tmp-cap (if (>= pvp-static-fort-cnt-cm-main 6.0)
+                            0.075 ; physics: modest <= 0.08 siege Tempest cap vs >= 6 static forts
+                            0.04)]) ; physics: strict <= 0.04 ground-PvP Tempest cap vs Stalker/Immortal/Zealot
+          (if (> cur-tmp tmp-cap)
+              (let* ([other-sum (for/fold ([s 0.0]) ([(k v) (in-hash comp-mix-unclamped)]
+                                                     #:unless (eq? k 'tempest))
+                                  (+ s v))]
+                     [scale (if (> other-sum 1e-6) (/ (- 1.0 tmp-cap) other-sum) 0.0)])
+                (for/hasheq ([(k v) (in-hash comp-mix-unclamped)])
+                  (if (eq? k 'tempest)
+                      (values k tmp-cap)
+                      (values k (* v scale)))))
+              comp-mix-unclamped))
+        comp-mix-unclamped))
   (set-macro-engine-state-last-comp-mix! st comp-mix)
   (define upg-roi-ht
     (if memo-hit-vec
@@ -7842,6 +8028,7 @@
         (+ (* 2.0 (ht-fl enemy-dist 'zealot 0.0)) ; sc2-constant: 2.0 supply per Zealot
            (* 2.0 (ht-fl enemy-dist 'stalker 0.0)) ; sc2-constant: 2.0 supply per Stalker
            (* 4.0 (ht-fl enemy-dist 'immortal 0.0)) ; sc2-constant: 4.0 supply per Immortal
+           (* 6.0 (ht-fl enemy-dist 'colossus 0.0)) ; sc2-constant: 6.0 supply per Colossus
            (* 6.0 (ht-fl enemy-dist 'carrier 0.0)) ; sc2-constant: 6.0 supply per Carrier
            (* 2.0 (ht-fl enemy-dist 'sentry 0.0)) ; sc2-constant: 2.0 supply per Sentry
            (* 2.0 enemy-sb-cnt-main)) ; physics: Shield Battery EMP energy-drain equivalent
@@ -8983,7 +9170,26 @@
          (when (= (count-equivalent-structures (live-total-bldg-counts) 'factory-techlab) 0)
            (try-promote-tech! 'factory-techlab 'T1-core 'urgent-aa-factory-techlab))
          (try-promote-tech! 'armory 'T1-core 'urgent-aa-armory))
+       (define tvp-ga-preempts-fc?
+         (and (eq? enemy-race 'Protoss)
+              tvp-ghost-emp-triggered?
+              (> (count-equivalent-structures rdy 'barracks) 0)
+              (= (count-equivalent-structures (live-total-bldg-counts) 'ghost-academy) 0)
+              (let ([lt-ga (live-total-bldg-counts)])
+                (or (>= (count-equivalent-structures lt-ga 'barracks)
+                        (if (or (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases)
+                                (tvp-ghost-emp-templar-seen? input enemy-dist))
+                            3
+                            5)) ; pro-data: W69-P0-3 >= 3 Rax vs HT/Archon/TA/urgent or >= 5 Rax shield-ball prioritizes GhostAcademy ahead of FusionCore
+                    (>= (+ (count-equivalent-structures lt-ga 'factory)
+                           (count-equivalent-structures lt-ga 'starport))
+                        3))))) ; pro-data: >= 3 Factory+Starport Bio/Mech backbone prioritizes GhostAcademy ahead of FusionCore
+       (when (and tvp-ga-preempts-fc?
+                  (>= r-bases 3)
+                  (>= workers 38)) ; pro-data: >= 38w on 3+ bases reserves GhostAcademy at T1-core ahead of FusionCore
+         (try-promote-tech! 'ghost-academy 'T1-core 'tvp-ghost-emp-academy))
        (when (and cap-air-committed?
+                  (not tvp-ga-preempts-fc?) ; physics: W69-P0-3 GhostAcademy takes priority ahead of FusionCore in TvP
                   (not acute-home-siege?) ; physics: never start 46s Fusion Core + 64s BC lock under active home siege
                   (not (and (eq? enemy-race 'Protoss)
                             (>= (enemy-protoss-anti-bc-threat-sup enemy-dist) 10.0))) ; physics: W52-P0-1 never promote Fusion Core BC pivot into Protoss Feedback/Stalker/Tempest/VoidRay
@@ -10384,16 +10590,29 @@
              (>= (ht-fl comp-mix 'ghost 0.0) CC-COUNTER-TECH-WEIGHT-MIN))))
   (define tvp-ghost-emp-urgent?
     (tvp-ghost-emp-urgent-trigger? input enemy-dist r-bases))
+  (define tvp-ghost-emp-templar?
+    (tvp-ghost-emp-templar-seen? input enemy-dist))
   (define tvp-ghost-emp-econ-ok?
     (and tvp-ghost-emp-due?
          tvp-real-emp-targets?
-         (>= (count-equivalent-structures (live-total-bldg-counts) 'barracks)
-             (if tvp-ghost-emp-urgent? 3 5)) ; pro-data: W60-P0-2B >= 3 Rax for urgent HT/Archon/Battery/Carrier EMP, >= 5 Rax backbone for pure Stalker/Immortal shield-ball
+         (let ([lt-gh (live-total-bldg-counts)])
+           (or (>= (count-equivalent-structures lt-gh 'barracks)
+                   (if (or tvp-ghost-emp-urgent? tvp-ghost-emp-templar?) 3 5)) ; pro-data: W69-P0-3 >= 3 Rax vs >= 1 HT/Archon/TA/urgent EMP, >= 5 Rax Bio shield-ball
+               (>= (+ (count-equivalent-structures lt-gh 'factory)
+                      (count-equivalent-structures lt-gh 'starport))
+                   3))) ; pro-data: W69-P0-3 Mech/multi-Starport TvP (>= 3 Fac+SP) unlocks GhostAcademy before 3rd Starport/FusionCore
          (or (and (>= r-bases 3) (>= workers 38)) ; pro-data: >= 3 bases unlocks TvP GhostAcademy
-             (and tvp-ghost-emp-triggered? (>= frame 10752) (>= workers 38) (>= (resource-ledger-avail-gas ledger) 100)) ; pro-data: >= 8:00 pinned TvP unlocks GhostAcademy
+             (and tvp-ghost-emp-triggered? (>= frame 10080) (>= workers 38) (>= (resource-ledger-avail-gas ledger) 100)) ; pro-data: >= 7:30 pinned TvP unlocks GhostAcademy
              (and (>= r-bases 2)
                   (>= workers 44) ; pro-data: >= 44w 2-base pinned TvP economy unlocks GhostAcademy
                   (>= (resource-ledger-avail-gas ledger) 150))))) ; physics: >= 150G funds GhostAcademy + Ghost gas without starving Bio
+  (define tvp-ghost-academy-priority-pending?
+    (and (eq? race 'Terran)
+         (eq? enemy-race 'Protoss)
+         tvp-ghost-emp-triggered?
+         tvp-ghost-emp-econ-ok?
+         (> (count-equivalent-structures rdy 'barracks) 0)
+         (= (count-equivalent-structures (live-total-bldg-counts) 'ghost-academy) 0)))
   (define (protoss-templar-gas-float-waiver? sym)
     (and (eq? race 'Protoss)
          (memq sym '(templar-archive high-templar archon))
@@ -10445,17 +10664,30 @@
           lv)))
   (define enemy-light-gnd-share-main
     (/ enemy-light-gnd-val-main (max 1.0 (- enemy-tot-val enemy-air-val))))
+  (define pvt-bio-tank-sup-main
+    (if (eq? enemy-race 'Terran)
+        (+ (* 1.0 enemy-marine-cnt-main)   ; sc2-constant: 1.0 supply per Marine
+           (* 2.0 enemy-marauder-cnt-main) ; sc2-constant: 2.0 supply per Marauder
+           (* 3.0 e-tank-cnt-pre))         ; sc2-constant: 3.0 supply per Siege Tank
+        0.0))
   (define pvt-bio-robo-bay-due?
     (and (eq? race 'Protoss)
          (eq? enemy-race 'Terran)
-         (>= r-bases 3) ; pro-data: >= 3 bases sustains Robotics Bay Colossus/Disruptor alongside Templar Archive
+         (not early-mass-reaper-threat?) ; physics: preserve 0:00..5:30 anti-3-Rax Reaper defense guard
+         (not protoss-early-reaper-or-breach-block?) ; physics: preserve early breach defense guard
          (>= (count-equivalent-structures (live-total-bldg-counts) 'gateway) 3) ; pro-data: >= 3 Gateways foundation before T3 splash
          (> (count-equivalent-structures rdy 'robotics-facility) 0)
          (= (count-equivalent-structures (live-total-bldg-counts) 'robotics-bay) 0)
          (< air-share 0.40) ; physics: < 40% enemy air value marks ground/Bio Terran engagement
          (< (confirmed-enemy-bc-count input enemy-dist) 3.0) ; physics: < 3 Battlecruisers preserves Robo splash priority
-         (or (>= (+ enemy-marine-cnt-main enemy-marauder-cnt-main) 18.0) ; physics: >= 18 Marine+Marauder Bio mass demands sustained ranged splash
-             (>= enemy-light-gnd-share-main 0.35)))) ; physics: >= 35% Light ground share demands sustained ranged splash
+         (or (and (>= r-bases 3) ; pro-data: >= 3 bases sustains Robotics Bay Colossus/Disruptor alongside Templar Archive
+                  (or (>= (+ enemy-marine-cnt-main enemy-marauder-cnt-main) 18.0) ; physics: >= 18 Marine+Marauder Bio mass demands sustained ranged splash
+                      (>= enemy-light-gnd-share-main 0.35))) ; physics: >= 35% Light ground share demands sustained ranged splash
+             (and (>= frame 7392) ; pro-data: W69-P0-3 >= 5:30 (7392f @ 22.4fps) 2-3b PvT Bio+Tank RoboticsBay timing floor (#5190909)
+                  (>= r-bases 2) ; pro-data: >= 2 bases unlocks 6:00..6:30 RoboticsBay -> Colossus #1
+                  (>= workers 34) ; pro-data: >= 34 Probes sustains RoboticsBay without halting army production
+                  (or (>= pvt-bio-tank-sup-main 14.0) ; physics: >= 14.0 Terran Bio+Tank supply demands prompt Colossus splash
+                      (>= enemy-light-gnd-share-main 0.35)))))) ; physics: >= 35% Light ground Bio share demands prompt Colossus splash
   (define (protoss-pvt-bio-robo-waiver? sym)
     (and pvt-bio-robo-bay-due?
          (memq sym '(robotics-bay colossus disruptor))))
@@ -10546,7 +10778,8 @@
          (eq? enemy-race 'Protoss)
          (>= frame 6720) ; pro-data: >= 5:00 (6720f @ 22.4fps) PvP midgame Robo splash window
          (not capital-or-heavy-air-active?)
-         (< enemy-static-fort-cnt-main 6) ; physics: >= 6 static forts prioritizes Tempest siege over ground Robo splash
+         (or (< pvp-cap-air-cnt-cm-main 4.0) ; physics: W69-P0-3 ground PvP with < 4 enemy cap-air keeps RoboticsBay active even vs Cannon walls
+             (< enemy-static-fort-cnt-main 6)) ; physics: >= 6 static forts with capital air shifts to Tempest siege
          (< air-share 0.25) ; physics: ground-dominant PvP (< 25% enemy air)
          (> (count-equivalent-structures rdy 'robotics-facility) 0)
          (>= r-bases 2) ; pro-data: >= 2 ready bases sustains RoboticsBay -> Colossus/Disruptor
@@ -10582,6 +10815,7 @@
                      (>= workers 50)))) ; pro-data: >= 50w on 3+ bases funds Stargate -> Fleet Beacon Tempest siege
        #t]
       [(and cap-air-committed?
+            (not (and (eq? tsym 'fusion-core) tvp-ghost-academy-priority-pending?)) ; physics: W69-P0-3 GhostAcademy takes priority ahead of FusionCore in TvP
             (memq tsym '(fusion-core infestation-pit hive greater-spire))
             (>= r-bases 3)
             (>= workers 44)) ; pro-data: >= 44w on 3+ bases unlocks Fusion Core / Hive / Greater Spire vs capital air
@@ -10861,12 +11095,22 @@
               'T2-macro))
         (try-promote-tech! next-tech chain-tier 'handoff-tech-chain)))
 
+    ;; W69-P0-3: Reserve TvP Ghost Academy at T1-core strictly BEFORE other Step-4 T3/FusionCore promotions
+    ;; and BEFORE Stage-5 infra-scaler can spend resources on a redundant 3rd Starport.
+    (when tvp-ghost-academy-priority-pending?
+      (try-promote-tech! 'ghost-academy 'T1-core 'tvp-ghost-emp-academy))
+
     (for ([kv (in-list (sort (hash->list comp-mix)
                              (lambda (a b)
                                (if (= (cdr a) (cdr b))
                                    (symbol<? (car b) (car a))
                                    (> (cdr a) (cdr b))))))]
-          #:when (>= (cdr kv) CC-COUNTER-TECH-WEIGHT-MIN))
+          #:when (or (>= (cdr kv) CC-COUNTER-TECH-WEIGHT-MIN)
+                     (and (eq? (car kv) 'tempest)
+                          (>= (cdr kv) 0.06) ; governor-param: >= 6% capped siege-Tempest share unlocks Stargate vs >= 6 static forts
+                          (>= enemy-static-fort-cnt-main 6)
+                          (>= r-bases 3)
+                          (>= workers 50)))) ; pro-data: >= 50w on 3+ bases unlocks siege Stargate vs >= 6 static forts
       (define u (car kv))
       (unless (tech-prereqs-ready? u rdy units r-upgs)
         (define is-t3?
@@ -10948,6 +11192,7 @@
         (define econ-allows?
           (or missing-core-t1-tech? ; physics: always rebuild destroyed CyberneticsCore/SpawningPool/Barracks/Gateway on 1 base under attack
               (and (not block-pure-gnd-stargate?)
+                   (not (and (eq? prereq-act-s 'fusion-core) tvp-ghost-academy-priority-pending?)) ; physics: W69-P0-3 reserve TvP GhostAcademy strictly ahead of FusionCore
                    (not block-zvz-early-hydra-lurker?)
                    (not block-protoss-t3-before-gw?)
                    (not block-protoss-reaper-greedy-tech?)
@@ -11043,14 +11288,24 @@
                                 'T1-core]
                                [else 'T2-macro])
                              'counter-unit-tech))))
-    ;; W60-P0-2B (#5188742/#5188638/#5188716): Promote Ghost Academy at T1-core on TvP EMP triggers
+    ;; W60-P0-2B (#5188742/#5188638/#5188716) + W69-P0-3: Promote Ghost Academy at T1-core on TvP EMP triggers
     (when (and tvp-ghost-emp-triggered?
                tvp-ghost-emp-econ-ok?
                (> (count-equivalent-structures rdy 'barracks) 0)
                (= (count-equivalent-structures (live-total-bldg-counts) 'ghost-academy) 0))
       (try-promote-tech! 'ghost-academy 'T1-core 'tvp-ghost-emp-academy))
+    ;; W67-P0-2 (#5189377) + W69-P0-3 (#5190909): PvT 2-3b timing floor (>= 5:30) or >= 3b Bio mass
+    ;; with ready RoboticsFacility & 0 RoboticsBay promotes RoboticsBay at T1-core strictly ahead of Stargate/FleetBeacon!
+    (when (and pvt-bio-robo-bay-due?
+               (not (eq? posture 'defend-worker-rush))
+               (not early-mass-reaper-threat?) ; physics: preserve 0:00..5:30 anti-3-Rax Reaper defense guard
+               (not protoss-early-reaper-or-breach-block?) ; physics: preserve early breach defense guard
+               (or (not imminent-home-danger?) mature-econ-tech-override?)
+               (= (count-equivalent-structures (live-total-bldg-counts) 'robotics-bay) 0))
+      (try-promote-tech! 'robotics-bay 'T1-core 'pvt-bio-ranged-splash))
     ;; W55-P0-1B (#5185902) + W63-P0-2 (#5187702): Against heavy Siege Tanks, promote Stargate -> Fleet Beacon at T1-core!
     (when (and pvt-late-heavy-tank-main?
+               (not (and pvt-bio-robo-bay-due? (< e-tank-cnt-pre 6.0))) ; physics: W69-P0-3 finish RoboticsBay before Stargate/FleetBeacon vs Bio + < 6 Tanks (#5190909)
                (or (and (>= r-bases 3) (>= workers 44)) ; pro-data: >= 44w on 3+ bases sustains anti-Tank Stargate -> FleetBeacon wing
                    (and (>= r-bases 2)
                         (> (count-equivalent-structures (live-total-bldg-counts) 'stargate) 0)
@@ -13520,9 +13775,21 @@
                   (< have-cnt (if tvp-ghost-emp-triggered? 4 3))) ; pro-data: W60-P0-2B first 4 TvP EMP Ghosts (3 default) take BarracksTechLab priority ahead of extra Marauders
              (and pvp-midgame-robo-splash-due?
                   pvp-robo-splash-frontline-ready?
-                  (memq u '(colossus disruptor))
-                  (> w 0.08) ; governor-param: > 0.08 active PvP Robo splash share
-                  (< ally-robo-splash-sup-main (* 0.18 s-army-target))) ; physics: supply-proportional PvP Robo splash floor
+                  (or (and (eq? u 'colossus)
+                           (> w 0.08) ; governor-param: > 0.08 active PvP Robo splash share
+                           (or (< have-cnt 2) ; physics: W69-P0-3 prioritize first 2 Colossi ahead of excess Stalkers in ground PvP
+                               (< ally-robo-splash-sup-main (* 0.18 s-army-target))))
+                      (and (eq? u 'disruptor)
+                           (> w 0.08) ; governor-param: > 0.08 active PvP Robo splash share
+                           (< ally-robo-splash-sup-main (* 0.18 s-army-target))))) ; physics: supply-proportional PvP Robo splash floor
+             (and (eq? race 'Protoss)
+                  (eq? enemy-race 'Terran)
+                  (eq? u 'colossus)
+                  (> (count-equivalent-structures rdy 'robotics-bay) 0)
+                  (< have-cnt 2) ; physics: W69-P0-3 prioritize Colossus #1-#2 immediately on ready RoboticsBay vs Terran Bio/Tank
+                  (> w 0.08) ; governor-param: > 0.08 active Colossus share
+                  (< air-share 0.40) ; physics: ground/Bio Terran engagement
+                  (>= pvt-bio-tank-sup-main 14.0)) ; physics: >= 14.0 Terran Bio+Tank supply demands prompt Colossus #1-#2
              (and pvz-anti-roach-hydra-main?
                   (> w 0.08) ; governor-param: W66-P1-4 prioritize Immortal + Colossus/Disruptor over Stalkers vs PvZ Roach/Hydra (#5190070)
                   (or (and (eq? u 'immortal) (< have-cnt 4)) ; physics: first 4 Immortals anchor PvZ anti-Roach core
@@ -13685,6 +13952,15 @@
                raw-def] ; physics: AA supply parity reached -> Viking yields Starport/supply to Marauder/SiegeTank/Bio
               [else
                (max raw-def (* 3.0 w))])] ; physics: true deficit ranks under-built weapon AA ahead of over-built AA
+           [(and (eq? race 'Protoss)
+                 (eq? u 'colossus)
+                 (< have-cnt 2) ; physics: W69-P0-3 prioritize Colossus #1-#2 on open Robo+Bay ahead of HT WarpGate gas drain
+                 (>= (count-equivalent-units units 'immortal) 2) ; physics: >= 2 Immortals anchor frontline before Colossus claims Robo ahead of Immortal
+                 (> w 0.10) ; governor-param: > 0.10 active Colossus share
+                 (> (count-equivalent-structures rdy 'robotics-bay) 0)
+                 (> (ledger-open-slot-count ledger 'robotics-facility) 0)
+                 (< air-share 0.40)) ; physics: ground/mixed engagement
+            (max raw-def (+ 6.2 (* 0.31 s-army-target)))] ; physics: open RoboBay Colossus #1-#2 claims 200G before multi-HT warp-ins
            [open-first-splash-u?
             (max raw-def (+ 4.5 (* 0.24 s-army-target)))] ; physics: first 2 Colossi / Storm-Archons / Lurkers anchor anti-clump splash
            [(and (eq? u 'siege-tank) (< have-cnt 4) (> w 0.08))

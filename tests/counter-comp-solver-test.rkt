@@ -7873,6 +7873,229 @@
   (check-false (zvp-heavy-immortal-comp? 'Zerg 'Protoss (hasheq 'immortal 2.0 'zealot 12.0 'stalker 8.0))
                "w68-p1-4c2: Negative control - ZvP vs 2 Immortals does not trigger heavy-Immortal suppression"))
 
+;; =============================================================================
+;; Wave 69 Lane W69-P0-3:
+;;   (a) TvP Ghost Academy + Ghost EMP Unblock (16.0 shield-ball / >=7:30 / >=1 HT-Archon-TA / >=2 Imm+Col)
+;;   (b) Ground PvP Chargelot-Immortal-Archon + Colossus Core & Tempest <= 0.08 Cap
+;;   (c) 2-3b PvT Robotics-Bay Timing Floor (<= 6:30..7:00) Preserving Early Anti-Reaper Guard
+;; =============================================================================
+(let ()
+  ;; (a1) 3-base TvP vs HT/Archon/Immortal/Carrier emits ghost-academy at T1-core strictly ahead of
+  ;;      Fusion Core and redundant 3rd Starport!
+  (define owm-w69-tvp-ht-imm
+    (mk-owm-summary #:frame 10080 #:enemy-race 'Protoss #:confirmed-bases 3 #:req-aa? #t
+                    #:believed-army-sup 58 #:believed-army-val 4400
+                    #:known-units (hasheq 'high-templar 1 'archon 1 'immortal 2 'stalker 8 'carrier 2)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 6 'robotics-facility 1 'templar-archive 1 'stargate 1)))
+  (define st-w69-ga1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w69-ga1 #t)
+  (define out-w69-ga1
+    (step-macro-engine!
+     st-w69-ga1
+     (mk-step-input #:frame 10080 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 420 #:gas 240 #:supply-used 108 #:supply-cap 150
+                    #:mineral-harvesters 38 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 13 'barracks 4 'barracks-reactor 2
+                                          'barracks-techlab 2 'factory 1 'factory-techlab 1
+                                          'starport 2 'starport-reactor 2 'engineering-bay 1 'armory 1 'refinery 6)
+                    #:open-slots (hasheq 'barracks-reactor 4 'barracks-techlab 2 'factory-techlab 1
+                                         'starport-reactor 4 'worker 50)
+                    #:units (hasheq 'scv 50 'marine 18 'marauder 8 'medivac 4 'viking-fighter 6)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells)
+                    #:owm owm-w69-tvp-ht-imm)))
+  (define ords-w69-ga1 (macro-step-output-orders out-w69-ga1))
+  (define resv-w69-ga1 (macro-step-output-reservations out-w69-ga1))
+  (check-true (and (or (orders-have-sym? ords-w69-ga1 'ghost-academy)
+                       (reservations-have-sym? resv-w69-ga1 'ghost-academy))
+                   (not (orders-have-sym? ords-w69-ga1 'fusion-core))
+                   (not (reservations-have-sym? resv-w69-ga1 'fusion-core))
+                   (not (orders-have-sym? ords-w69-ga1 'starport)))
+              (format "w69-p0-3a1: 3b TvP vs HT/Archon/Immortal emits ghost-academy ahead of FusionCore & 3rd Starport (ords=~a, resv=~a)"
+                      (map macro-order-sym ords-w69-ga1) resv-w69-ga1))
+
+  ;; (a2) Lowered 16.0 shield-ball / >= 2 Immortals+Colossi trigger at 7:30 (10080f) promotes ghost-academy!
+  (define st-w69-ga2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w69-ga2 #t)
+  (define out-w69-ga2
+    (step-macro-engine!
+     st-w69-ga2
+     (mk-step-input #:frame 10080 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 420 #:gas 220 #:supply-used 104 #:supply-cap 146
+                    #:mineral-harvesters 38 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 12 'barracks 5 'barracks-reactor 3
+                                          'barracks-techlab 2 'factory 1 'factory-techlab 1
+                                          'starport 1 'starport-reactor 1 'engineering-bay 1 'refinery 6)
+                    #:open-slots (hasheq 'barracks-reactor 6 'barracks-techlab 2 'worker 50)
+                    #:units (hasheq 'scv 50 'marine 18 'marauder 8 'medivac 4 'siege-tank 2)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells)
+                    #:owm (mk-owm-summary #:frame 10080 #:enemy-race 'Protoss #:confirmed-bases 3
+                                          #:believed-army-sup 20 #:believed-army-val 1700
+                                          #:known-units (hasheq 'stalker 4 'immortal 2)))))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w69-ga2) 'ghost-academy)
+                  (reservations-have-sym? (macro-step-output-reservations out-w69-ga2) 'ghost-academy))
+              (format "w69-p0-3a2: 3b 5-Rax TvP at 7:30 vs 16.0 supply shield-ball (4 Stalker + 2 Immortal) promotes ghost-academy (ords=~a, resv=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w69-ga2))
+                      (macro-step-output-reservations out-w69-ga2)))
+
+  ;; (a3) Ready ghost-academy + open barracks-techlab yields >= 0.10 Ghost share AND live ghost train order!
+  (define owm-w69-tvp-ht-gnd
+    (mk-owm-summary #:frame 11800 #:enemy-race 'Protoss #:confirmed-bases 3
+                    #:believed-army-sup 58 #:believed-army-val 4200
+                    #:known-units (hasheq 'high-templar 2 'archon 2 'immortal 3 'stalker 10 'zealot 8)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 6 'robotics-facility 1 'templar-archive 1)))
+  (define st-w69-gh3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w69-gh3 #t)
+  (define out-w69-gh3
+    (step-macro-engine!
+     st-w69-gh3
+     (mk-step-input #:frame 11800 #:race 'Terran #:enemy-race 'Protoss
+                    #:minerals 340 #:gas 260 #:supply-used 118 #:supply-cap 160
+                    #:mineral-harvesters 48 #:gas-harvesters 18
+                    #:ready-bldgs (hasheq 'orbital-command 5 'supply-depot 18 'barracks 5 'barracks-reactor 3
+                                          'barracks-techlab 2 'ghost-academy 1 'factory 1 'factory-techlab 1
+                                          'starport 1 'starport-reactor 1 'engineering-bay 2 'refinery 8)
+                    #:open-slots (hasheq 'townhall-any 0 'barracks-reactor 6 'barracks-techlab 2 'factory-techlab 1 'worker 66)
+                    #:units (hasheq 'scv 66 'marine 20 'marauder 8 'siege-tank 2 'medivac 4 'ghost 0)
+                    #:researched-upgrades '(stimpack combat-shield concussive-shells personal-cloaking
+                                            terran-infantry-weapons-1 terran-infantry-armor-1
+                                            terran-infantry-weapons-2 terran-infantry-armor-2)
+                    #:owm owm-w69-tvp-ht-gnd)))
+  (define mix-w69-gh3 (macro-step-output-comp-mix out-w69-gh3))
+  (define ords-w69-gh3 (macro-step-output-orders out-w69-gh3))
+  (check-true (and (>= (hash-ref mix-w69-gh3 'ghost 0.0) 0.10)
+                   (orders-have-sym? ords-w69-gh3 'ghost))
+              (format "w69-p0-3a3: Ready ghost-academy + barracks-techlab yields ghost >= 0.10 & live ghost train order (mix=~a, ords=~a)"
+                      mix-w69-gh3 (map macro-order-sym ords-w69-gh3)))
+
+  ;; (a4) tech-dag parallel sibling resolution starts ghost-academy while barracks-techlab is building!
+  (define-values (ga-act _ga-chain)
+    (resolve-prereq-chain 'ghost
+                          (hasheq 'barracks 3)
+                          (hasheq 'barracks 3 'barracks-techlab 1)
+                          (hasheq) '() '()))
+  (check-equal? ga-act 'ghost-academy
+                "w69-p0-3a4: resolve-prereq-chain advances ghost-academy in parallel while barracks-techlab constructs")
+
+  ;; (b1) Ground PvP vs Stalker/Immortal/Zealot (+ Cannon/Battery wall, < 4 enemy Carriers+Tempests)
+  ;;      outputs cohesive Immortal+Chargelot+Archon+Colossus core with tempest <= 0.08!
+  (define p-w69-pvp-rdy
+    (hasheq 'nexus 6 'pylon 22 'gateway 10 'warp-gate 10 'cybernetics-core 1
+            'twilight-council 1 'templar-archive 1 'robotics-facility 2 'robotics-bay 1
+            'stargate 3 'fleet-beacon 1 'forge 2 'assimilator 10
+            'photon-cannon 4 'shield-battery 4))
+  (define owm-w69-pvp-gnd
+    (mk-owm-summary #:frame 16500 #:enemy-race 'Protoss #:confirmed-bases 4
+                    #:believed-army-sup 92 #:believed-army-val 6800
+                    #:known-units (hasheq 'stalker 22 'zealot 18 'immortal 6 'archon 2)
+                    #:known-bldgs (hasheq 'nexus 4 'gateway 10 'robotics-facility 2 'photon-cannon 10 'shield-battery 6)))
+  (define st-w69-pvp1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w69-pvp1 #t)
+  (define out-w69-pvp1
+    (step-macro-engine!
+     st-w69-pvp1
+     (mk-step-input #:frame 16500 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 820 #:gas 560 #:supply-used 132 #:supply-cap 194
+                    #:mineral-harvesters 50 #:gas-harvesters 20
+                    #:ready-bldgs p-w69-pvp-rdy
+                    #:open-slots (hasheq 'townhall-any 0 'warp-gate 8 'robotics-facility 2 'stargate 2 'worker 70)
+                    #:units (hasheq 'probe 70 'stalker 14 'zealot 10 'immortal 3 'archon 1 'colossus 0 'observer 1 'warp-prism 1)
+                    #:researched-upgrades '(warp-gate-research charge blink psi-storm extended-thermal-lance
+                                            protoss-ground-weapons-3 protoss-ground-armor-3 protoss-shields-3)
+                    #:owm owm-w69-pvp-gnd)))
+  (define mix-w69-pvp1 (macro-step-output-comp-mix out-w69-pvp1))
+  (define cia-col-sh (+ (hash-ref mix-w69-pvp1 'immortal 0.0)
+                        (hash-ref mix-w69-pvp1 'zealot 0.0)
+                        (hash-ref mix-w69-pvp1 'archon 0.0)
+                        (hash-ref mix-w69-pvp1 'colossus 0.0)))
+  (check-true (and (<= (hash-ref mix-w69-pvp1 'tempest 0.0) 0.0801)
+                   (>= cia-col-sh 0.65)
+                   (>= (hash-ref mix-w69-pvp1 'colossus 0.0) 0.12)
+                   (>= (hash-ref mix-w69-pvp1 'archon 0.0) 0.12)
+                   (>= (hash-ref mix-w69-pvp1 'zealot 0.0) 0.12)
+                   (> (hash-ref mix-w69-pvp1 'immortal 0.0) 0.04)
+                   (<= (hash-ref mix-w69-pvp1 'stalker 0.0) 0.10)
+                   (orders-have-sym? (macro-step-output-orders out-w69-pvp1) 'colossus))
+              (format "w69-p0-3b1: Ground PvP vs Stalker/Immortal/Zealot outputs CIA+Colossus core (>=0.65), trains Colossus, & caps Tempest <= 0.08 (cia+col=~a, mix=~a, ords=~a)"
+                      cia-col-sh mix-w69-pvp1 (map macro-order-sym (macro-step-output-orders out-w69-pvp1))))
+
+  ;; (b2) Negative control: PvP vs >= 5 Carriers/Tempests still builds Tempests (> 0.12)!
+  (define owm-w69-pvp-sky
+    (mk-owm-summary #:frame 18500 #:enemy-race 'Protoss #:confirmed-bases 4 #:req-aa? #t
+                    #:believed-army-sup 78 #:believed-army-val 7600
+                    #:known-units (hasheq 'carrier 4 'tempest 3 'stalker 8 'zealot 8)
+                    #:known-bldgs (hasheq 'nexus 4 'stargate 3 'fleet-beacon 1)))
+  (define st-w69-pvp2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w69-pvp2 #t)
+  (define out-w69-pvp2
+    (step-macro-engine!
+     st-w69-pvp2
+     (mk-step-input #:frame 18500 #:race 'Protoss #:enemy-race 'Protoss
+                    #:minerals 950 #:gas 700 #:supply-used 132 #:supply-cap 194
+                    #:mineral-harvesters 50 #:gas-harvesters 20
+                    #:ready-bldgs p-w69-pvp-rdy
+                    #:open-slots (hasheq 'townhall-any 0 'warp-gate 8 'robotics-facility 2 'stargate 3 'worker 70)
+                    #:units (hasheq 'probe 70 'stalker 12 'archon 6 'tempest 0 'observer 1 'warp-prism 1)
+                    #:researched-upgrades '(warp-gate-research charge blink psi-storm extended-thermal-lance
+                                            protoss-ground-weapons-3 protoss-ground-armor-3 protoss-shields-3
+                                            protoss-air-weapons-3 protoss-air-armor-3)
+                    #:owm owm-w69-pvp-sky)))
+  (define mix-w69-pvp2 (macro-step-output-comp-mix out-w69-pvp2))
+  (check-true (and (> (hash-ref mix-w69-pvp2 'tempest 0.0) 0.12)
+                   (orders-have-sym? (macro-step-output-orders out-w69-pvp2) 'tempest))
+              (format "w69-p0-3b2: Negative control - PvP vs 4 Carriers + 3 Tempests keeps Tempest > 0.12 & trains Tempest (mix=~a, ords=~a)"
+                      mix-w69-pvp2 (map macro-order-sym (macro-step-output-orders out-w69-pvp2))))
+
+  ;; (c1) 2-3b PvT at 6:15 (8400f) vs Bio+Tank schedules robotics-bay cleanly at T1-core (#5190909)!
+  (define owm-w69-pvt-615
+    (mk-owm-summary #:frame 8400 #:enemy-race 'Terran #:confirmed-bases 2
+                    #:believed-army-sup 34 #:believed-army-val 2200
+                    #:known-units (hasheq 'marine 12 'marauder 4 'siege-tank 3 'medivac 2)
+                    #:known-bldgs (hasheq 'orbital-command 2 'barracks 3 'factory 1 'starport 1)))
+  (define st-w69-pvt1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w69-pvt1 #t)
+  (define out-w69-pvt1
+    (step-macro-engine!
+     st-w69-pvt1
+     (mk-step-input #:frame 8400 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 360 #:gas 220 #:supply-used 76 #:supply-cap 102
+                    #:mineral-harvesters 30 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 8 'gateway 4 'warp-gate 4 'cybernetics-core 1
+                                          'robotics-facility 1 'twilight-council 1 'assimilator 4)
+                    #:total-bldgs (hasheq 'nexus 3 'pylon 8 'gateway 4 'warp-gate 4 'cybernetics-core 1
+                                          'robotics-facility 1 'twilight-council 1 'assimilator 4)
+                    #:open-slots (hasheq 'warp-gate 4 'robotics-facility 1 'worker 38)
+                    #:units (hasheq 'probe 38 'stalker 8 'zealot 6 'immortal 2 'observer 1)
+                    #:researched-upgrades '(warp-gate-research charge)
+                    #:owm owm-w69-pvt-615)))
+  (check-true (or (orders-have-sym? (macro-step-output-orders out-w69-pvt1) 'robotics-bay)
+                  (reservations-have-sym? (macro-step-output-reservations out-w69-pvt1) 'robotics-bay))
+              (format "w69-p0-3c1: 2-3b PvT at 6:15 vs Bio+Tank schedules robotics-bay cleanly (ords=~a, resv=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w69-pvt1))
+                      (macro-step-output-reservations out-w69-pvt1)))
+
+  ;; (c2) Negative control: early < 5:30 PvT facing 3-Rax mass Reapers keeps Stalker defense intact (0 robotics-bay)!
+  (define st-w69-pvt2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w69-pvt2 #t)
+  (define out-w69-pvt2
+    (step-macro-engine!
+     st-w69-pvt2
+     (mk-step-input #:frame 4800 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 340 #:gas 200 #:supply-used 42 #:supply-cap 62
+                    #:mineral-harvesters 22 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 5 'gateway 3 'warp-gate 3 'cybernetics-core 1
+                                          'robotics-facility 1 'assimilator 2)
+                    #:open-slots (hasheq 'warp-gate 3 'robotics-facility 1 'worker 28)
+                    #:units (hasheq 'probe 28 'stalker 2)
+                    #:researched-upgrades '(warp-gate-research)
+                    #:owm (mk-owm-summary #:frame 4800 #:enemy-race 'Terran #:confirmed-bases 1
+                                          #:believed-army-sup 10 #:believed-army-val 700
+                                          #:known-units (hasheq 'reaper 5 'marine 4)
+                                          #:known-bldgs (hasheq 'orbital-command 1 'barracks 3)))))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w69-pvt2) 'robotics-bay)
+                   (reservations-have-sym? (macro-step-output-reservations out-w69-pvt2) 'robotics-bay))
+               (format "w69-p0-3c2: Negative control - early 3:34 PvT vs 3-Rax mass Reapers preserves Stalker defense (0 robotics-bay, ords=~a)"
+                       (map macro-order-sym (macro-step-output-orders out-w69-pvt2)))))
+
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*
         (+ *cc-test-passed* *cc-test-failed*)

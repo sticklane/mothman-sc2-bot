@@ -4869,6 +4869,9 @@
                                                                    #:home-x home-x #:home-y home-y
                                                                    #:standoff-tiles CASTER-REAR-STANDOFF-DEFAULT-TILES)])
                     (and ok-s?
+                         (or (< en 125.0) ; physics: >=125e spell-ready Viper stays in 7.0..14.5t cast approach window
+                             (any-unit-within? enemy-units ux uy 7.0 unit-combat-relevant?)
+                             (not (any-unit-within? enemy-units ux uy 14.5 unit-combat-relevant?)))
                          (> proj (- 0.0 CASTER-REAR-STANDOFF-MIN-TILES)) ; physics: keep Viper >=3.5t behind frontline centroid
                          (any-unit-within? enemy-units ux uy 18.0 unit-combat-relevant?)
                          (spell-directive tag 'viper 'move 'kite 0 rx ry 'viper-rear-standoff-leash))))])]

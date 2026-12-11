@@ -1289,7 +1289,165 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-br) 'blink)
               "W67-P0-1 negative control: Standard 1-Rax FE Terran researches Blink normally at 3:12")
   (check-true (orders-have-sym? (macro-step-output-orders out-br) 'robotics-facility)
-              "W67-P0-1 negative control: Standard 1-Rax FE Terran starts Robotics Facility normally at 3:12"))))
+              "W67-P0-1 negative control: Standard 1-Rax FE Terran starts Robotics Facility normally at 3:12"))
+
+(test-case "W69-P1-4 (#5191532): tvp-1base-2gas-cyclone bails cleanly to Natural CC + Barracks without 3-Starport lock or 71/71 supply block"
+  (define cyc-pb (lookup-playbook-by-id 'tvp-1base-2gas-cyclone))
+  (define owm-2b-stab
+    (opponent-world-summary
+     4928 'Protoss 2 2 2 34 0 #f #f #f #f
+     1500 320 120 80 0 0 0 3 1100 0 0 1 1100 1 2 #f #f #f #f #f 0 0
+     (hasheq 'stalker 4 'immortal 1 'zealot 2)
+     (hasheq 'nexus 2 'gateway 3 'robotics-facility 1 'shield-battery 1)))
+  ;; (a) At t=220s (f=4928) facing stabilized 2-base Battery+Immortal Protoss with 0 kills:
+  ;;     graduates from tvp-1base-2gas-cyclone into TvP-REAPER-FE-3RAX-STIM and schedules Natural CC!
+  (define st-cyc (make-macro-engine-state))
+  (define fp-cyc-1b
+    (build-frame-perception
+     4928
+     (list (mk-fp-unit 69101 'scv 32.0 32.0 #:hp 45.0 #:max-hp 45.0)
+           (mk-fp-unit 69102 'cyclone 90.0 90.0 #:hp 120.0 #:max-hp 120.0)
+           (mk-fp-unit 69103 'marine 88.0 90.0 #:hp 45.0 #:max-hp 45.0))
+     (list (mk-fp-unit 69110 'orbital-command 32.0 32.0 #:hp 1500.0 #:max-hp 1500.0)
+           (mk-fp-unit 69111 'supply-depot 36.0 36.0 #:hp 400.0 #:max-hp 400.0)
+           (mk-fp-unit 69112 'barracks 38.0 36.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 69113 'factory 40.0 36.0 #:hp 1250.0 #:max-hp 1250.0))
+     '() '() #:race 'Terran #:minerals 460 #:vespene 140 #:supply-used 36 #:supply-cap 47))
+  (define inp-cyc-bail
+    (macro-step-input
+     4928 'Terran 'Protoss 460 140 36 47 0 0 18 6
+     (hasheq 'orbital-command 1 'supply-depot 3 'barracks 1 'barracks-reactor 1
+             'refinery 2 'factory 1 'factory-techlab 1)
+     (hasheq 'orbital-command 1 'supply-depot 3 'barracks 1 'barracks-reactor 1
+             'refinery 2 'factory 1 'factory-techlab 1)
+     (hasheq 'scv 24 'marine 2 'cyclone 2)
+     (hasheq 'scv 24 'marine 2 'cyclone 2)
+     '() '()
+     (hasheq 'worker 18 'townhall-any 1 'barracks-reactor 2 'factory-techlab 1)
+     (hasheq) (hasheq) #f fp-cyc-1b owm-2b-stab cyc-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-cyc-bail (step-macro-engine! st-cyc inp-cyc-bail))
+  (check-equal? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-cyc-bail)))
+                'TvP-REAPER-FE-3RAX-STIM
+                "W69-P1-4: tvp-1base-2gas-cyclone graduates into TvP-REAPER-FE-3RAX-STIM vs stabilized 2-base Battery/Immortal")
+  (check-true (orders-have-sym? (macro-step-output-orders out-cyc-bail) 'command-center)
+              "W69-P1-4: graduated tvp-1base-2gas-cyclone schedules Natural Command Center immediately")
+
+  ;; (b) Post-bailout on 2 bases with 2 Barracks & 1 Starport (#5191532 repro) and 650M/380G banked:
+  ;;     MUST expand Barracks toward 3..5 and NEVER schedule a 2nd or 3rd Starport!
+  (define fp-cyc-2b
+    (build-frame-perception
+     8960
+     (list (mk-fp-unit 69121 'scv 32.0 32.0 #:hp 45.0 #:max-hp 45.0)
+           (mk-fp-unit 69122 'marine 54.0 32.0 #:hp 45.0 #:max-hp 45.0))
+     (list (mk-fp-unit 69130 'orbital-command 32.0 32.0 #:hp 1500.0 #:max-hp 1500.0)
+           (mk-fp-unit 69131 'orbital-command 54.0 32.0 #:hp 1500.0 #:max-hp 1500.0)
+           (mk-fp-unit 69132 'barracks 38.0 36.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 69133 'barracks 42.0 36.0 #:hp 1000.0 #:max-hp 1000.0)
+           (mk-fp-unit 69134 'factory 38.0 40.0 #:hp 1250.0 #:max-hp 1250.0)
+           (mk-fp-unit 69135 'starport 42.0 40.0 #:hp 1300.0 #:max-hp 1300.0))
+     '() '() #:race 'Terran #:minerals 650 #:vespene 380 #:supply-used 62 #:supply-cap 78))
+  (define inp-cyc-2b
+    (macro-step-input
+     8960 'Terran 'Protoss 650 380 62 78 0 0 32 12
+     (hasheq 'orbital-command 2 'supply-depot 6 'barracks 2 'barracks-reactor 1 'barracks-techlab 1
+             'refinery 4 'factory 1 'factory-techlab 1 'starport 1 'engineering-bay 1)
+     (hasheq 'orbital-command 2 'supply-depot 6 'barracks 2 'barracks-reactor 1 'barracks-techlab 1
+             'refinery 4 'factory 1 'factory-techlab 1 'starport 1 'engineering-bay 1)
+     (hasheq 'scv 44 'marine 10 'marauder 4 'siege-tank 2 'medivac 2)
+     (hasheq 'scv 44 'marine 10 'marauder 4 'siege-tank 2 'medivac 2)
+     '(stimpack) '()
+     (hasheq 'worker 32 'townhall-any 0 'barracks-reactor 0 'barracks-techlab 0 'factory-techlab 0 'starport-naked 0)
+     (hasheq) (hasheq) #f fp-cyc-2b owm-2b-stab #f
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-cyc-2b (step-macro-engine! st-cyc inp-cyc-2b))
+  (check-true (orders-have-sym? (macro-step-output-orders out-cyc-2b) 'barracks)
+              "W69-P1-4 (#5191532): 2-base post-bailout Terran expands Barracks ahead of extra Starports")
+  (check-false (orders-have-sym? (macro-step-output-orders out-cyc-2b) 'starport)
+               "W69-P1-4 (#5191532): 2-base post-bailout Terran caps Starports at 1 while < 3 CC / < 5 Barracks")
+
+  ;; (c) Tight 66/71 supply headroom with 0 in-progress Depots schedules Supply Depot immediately!
+  (define inp-cyc-sup
+    (struct-copy macro-step-input inp-cyc-2b [minerals 220] [supply-used 66] [supply-cap 71]))
+  (define out-cyc-sup (step-macro-engine! st-cyc inp-cyc-sup))
+  (check-true (orders-have-sym? (macro-step-output-orders out-cyc-sup) 'supply-depot)
+              "W69-P1-4 (#5191532): tight 66/71 post-bailout headroom immediately builds Supply Depot"))
+
+(test-case "W69-P1-4 (#5191542/#5191543): pvp-proxy-robo-immortal graduates to 2-base 4-Gate + Robo + continuous Probes without Stargate/2nd-Robo stall"
+  (define robo-pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
+  (define owm-pvp-2b
+    (opponent-world-summary
+     5936 'Protoss 2 2 2 44 0 #f #f #f #f
+     1900 420 120 80 0 0 0 4 1500 0 0 1 1500 1 2 #f #f #f #f #f 0 0
+     (hasheq 'stalker 6 'zealot 4 'immortal 1)
+     (hasheq 'nexus 2 'gateway 4 'robotics-facility 1 'shield-battery 1)))
+  ;; (a) At t=265s (f=5936 = hit-min+40s) vs stabilized 2-base Protoss: graduates into PvP-2GATE-EXPAND-BLINK-IMMORTAL
+  ;;     and immediately schedules Natural Nexus!
+  (define st-probo (make-macro-engine-state))
+  (define fp-probo-1b
+    (build-frame-perception
+     5936
+     (list (mk-fp-unit 69201 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 69202 'immortal 100.0 100.0 #:hp 200.0 #:max-hp 200.0 #:shield 100.0 #:max-shield 100.0))
+     (list (mk-fp-unit 69210 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 69211 'pylon 36.0 35.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 69212 'gateway 38.0 35.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 69213 'gateway 41.0 35.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 69214 'cybernetics-core 36.0 38.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0))
+     '() '() #:race 'Protoss #:minerals 440 #:vespene 120 #:supply-used 36 #:supply-cap 47))
+  (define inp-probo-bail
+    (macro-step-input
+     5936 'Protoss 'Protoss 440 120 36 47 0 0 16 6
+     (hasheq 'nexus 1 'pylon 4 'assimilator 2 'gateway 2 'cybernetics-core 1 'robotics-facility 1)
+     (hasheq 'nexus 1 'pylon 4 'assimilator 2 'gateway 2 'cybernetics-core 1 'robotics-facility 1)
+     (hasheq 'probe 22 'stalker 4 'immortal 1)
+     (hasheq 'probe 22 'stalker 4 'immortal 1)
+     '(warp-gate-research) '()
+     (hasheq 'worker 16 'townhall-any 1 'gateway 0 'robotics-facility 0)
+     (hasheq) (hasheq) #f fp-probo-1b owm-pvp-2b robo-pb
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-probo-bail (step-macro-engine! st-probo inp-probo-bail))
+  (check-equal? (bo-playbook-id (bo-front-result-active-playbook (macro-step-output-bo-front out-probo-bail)))
+                'PvP-2GATE-EXPAND-BLINK-IMMORTAL
+                "W69-P1-4: pvp-proxy-robo-immortal graduates to PvP-2GATE-EXPAND-BLINK-IMMORTAL at >= 265s vs 2-base opponent")
+  (check-true (orders-have-sym? (macro-step-output-orders out-probo-bail) 'nexus)
+              "W69-P1-4: graduated pvp-proxy-robo-immortal schedules Natural Nexus immediately")
+
+  ;; (b) Post-bailout on 2 bases with 26 Probes, 2 Gateways, 1 Robo, 560M/260G banked:
+  ;;     trains continuous Probes on open Nexuses, scales Gateways toward 4-Gate, and blocks premature Stargate/2nd Robo!
+  (define fp-probo-2b
+    (build-frame-perception
+     7616
+     (list (mk-fp-unit 69221 'probe 32.0 32.0 #:hp 20.0 #:max-hp 20.0 #:shield 20.0 #:max-shield 20.0)
+           (mk-fp-unit 69222 'stalker 54.0 32.0 #:hp 80.0 #:max-hp 80.0 #:shield 80.0 #:max-shield 80.0))
+     (list (mk-fp-unit 69230 'nexus 32.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 69231 'nexus 54.0 32.0 #:hp 1000.0 #:max-hp 1000.0 #:shield 1000.0 #:max-shield 1000.0)
+           (mk-fp-unit 69232 'pylon 36.0 35.0 #:hp 200.0 #:max-hp 200.0 #:shield 200.0 #:max-shield 200.0)
+           (mk-fp-unit 69233 'gateway 38.0 35.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 69234 'gateway 41.0 35.0 #:hp 500.0 #:max-hp 500.0 #:shield 500.0 #:max-shield 500.0)
+           (mk-fp-unit 69235 'cybernetics-core 36.0 38.0 #:hp 550.0 #:max-hp 550.0 #:shield 550.0 #:max-shield 550.0)
+           (mk-fp-unit 69236 'robotics-facility 40.0 40.0 #:hp 450.0 #:max-hp 450.0 #:shield 450.0 #:max-shield 450.0))
+     '() '() #:race 'Protoss #:minerals 560 #:vespene 260 #:supply-used 46 #:supply-cap 70))
+  (define inp-probo-2b
+    (macro-step-input
+     7616 'Protoss 'Protoss 560 260 46 70 0 0 20 6
+     (hasheq 'nexus 2 'pylon 6 'assimilator 3 'gateway 2 'cybernetics-core 1 'robotics-facility 1)
+     (hasheq 'nexus 2 'pylon 6 'assimilator 3 'gateway 2 'cybernetics-core 1 'robotics-facility 1)
+     (hasheq 'probe 26 'stalker 6 'immortal 2)
+     (hasheq 'probe 26 'stalker 6 'immortal 2)
+     '(warp-gate-research) '()
+     (hasheq 'worker 20 'townhall-any 2 'gateway 0 'warp-gate 0 'robotics-facility 0)
+     (hasheq) (hasheq) #f fp-probo-2b owm-pvp-2b #f
+     (hasheq 'main (cons 32.0 32.0) 'natural (cons 54.0 32.0))))
+  (define out-probo-2b (step-macro-engine! st-probo inp-probo-2b))
+  (check-true (orders-have-sym? (macro-step-output-orders out-probo-2b) 'probe)
+              "W69-P1-4 (#5191543): post-bailout 2-base Protoss trains continuous Probes on open Nexuses")
+  (check-true (orders-have-sym? (macro-step-output-orders out-probo-2b) 'gateway)
+              "W69-P1-4 (#5191542): post-bailout 2-base Protoss scales Gateways toward 4-Gate + Robo")
+  (check-false (orders-have-sym? (macro-step-output-orders out-probo-2b) 'stargate)
+               "W69-P1-4 (#5191542): post-bailout PvP refuses premature Stargate before 4 Gateways")
+  (check-false (orders-have-sym? (macro-step-output-orders out-probo-2b) 'robotics-facility)
+               "W69-P1-4 (#5191542): post-bailout PvP refuses premature 2nd Robo before 4 Gateways"))))
 
 (define fails (run-tests w63-p0-1-tests))
 (when (> fails 0)

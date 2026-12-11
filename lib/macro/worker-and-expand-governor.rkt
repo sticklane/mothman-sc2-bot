@@ -139,6 +139,12 @@
 (define WE-CONFIRM-SCOUT-3RD-SEC      270.0)  ; pro-data: 4:30 (270s) confirmation scout trigger for unconfirmed enemy 3rd base
 (define WE-CONFIRM-SCOUT-END-SEC      420.0)  ; pro-data: 7:00 (420s) early/midgame confirmation scout window ceiling
 (define WE-CONFIRM-SCOUT-STALE-SEC    45.0)   ; pro-data: >= 45.0s OWM staleness flags unconfirmed tech/production for confirmation scout
+(define WE-GREEDY-PARITY-START-SEC    330.0)  ; pro-data: 5:30 (330s) anti-greedy-macro worker parity window start
+(define WE-GREEDY-PARITY-END-SEC      570.0)  ; pro-data: 9:30 (570s) anti-greedy-macro worker parity window end
+(define WE-GREEDY-PARITY-ENEMY-BASES  3)      ; pro-data: >= 3 enemy bases marks greedy macro opponent
+(define WE-GREEDY-PARITY-ENEMY-WORKERS 55)    ; pro-data: >= 55 believed enemy workers marks greedy macro opponent
+(define WE-GREEDY-PARITY-MIN-TARGET   68)     ; pro-data: >= 68-worker floor vs greedy 3-base macro opponent
+(define WE-GREEDY-PARITY-MAX-TARGET   74)     ; pro-data: <= 74-worker ceiling matching greedy opponent (+4 cap)
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -992,6 +998,10 @@
          (owm-estimated-enemy-bases owm)
          (owm-control-signals-estimated-bases sig)
          (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+  (define enemy-est-workers
+    (max 0
+         (owm-control-signals-estimated-workers sig)
+         (if sum (opponent-world-summary-estimated-workers sum) 0)))
   (define raw-owm-rush-floor
     (max (owm-inferred-proxy-rush-floor owm)
          (owm-control-signals-inferred-proxy-rush-floor sig)
@@ -1205,9 +1215,16 @@
     (and under-attack?
          (or (and (frame-perception? fp) (fp-enemy-near-th-26? fp))
              (>= home-val-18 100.0)))) ; physics: >= 100 inner-18t combat value marks active home breach
+  (define enemy-greedy-econ-pre?
+    (and owm-present?
+         (>= sec WE-GREEDY-PARITY-START-SEC)
+         (<= sec WE-GREEDY-PARITY-END-SEC)
+         (>= enemy-est-workers WE-GREEDY-PARITY-ENEMY-WORKERS)
+         (not timing-home-breach?)))
   (define army-upg-density-surge?
     (and owm-present?
          (not cap-air-turtle-regime?)
+         (not enemy-greedy-econ-pre?)
          (<= enemy-est-bases 3) ; pro-data: <= 3 enemy bases marks genuine 2-to-3-base timing window (4+b is macro)
          (or (< frame 14784) ; pro-data: < 11:00 (14784f) timing ceiling prevents late-game W*=52 clamp
              (and timing-home-breach? (< r-bases 4))) ; physics: active breach on <4 own bases extends <=3b timing hold
@@ -1248,6 +1265,7 @@
   (define enemy-army-deficit-surge?
     (and owm-present?
          (not cap-air-turtle-regime?)
+         (not enemy-greedy-econ-pre?)
          (<= enemy-est-bases 3) ; pro-data: <= 3 enemy bases marks genuine timing window (4+ bases is macro)
          (or (< workers 60) timing-home-breach?) ; pro-data: >= 60 unbreached workers never down-clamps W* to 46..52
          (or (< frame 9184) ; pro-data: < 6:50 (9184f) early/mid timing window (past 6:50 macro requires 3-4b saturation)
@@ -1263,24 +1281,28 @@
     (max (owm-enemy-production-staleness-sec owm frame)
          (if (hash? anchors-ht) (ht-fl anchors-ht 'enemy-prod-staleness-sec 0.0) 0.0)))
   (define enemy-confirmed-t23-cnt
-    (+ (for/sum ([bs (in-list '(lair hive hydralisk-den lurker-den lurker-den-mp spire greater-spire
-                                infestation-pit ultralisk-cavern nydus-network factory factory-flying
-                                starport starport-flying armory ghost-academy fusion-core
-                                twilight-council robotics-facility robotics-bay stargate fleet-beacon
-                                templar-archive dark-shrine))])
-         (enemy-bldg-cnt-we bs))
-       (for/sum ([us (in-list '(hydralisk lurker lurker-mp lurker-burrowed lurker-mp-burrowed
-                                mutalisk corruptor swarm-host infestor viper ultralisk brood-lord overseer
-                                hellion hellbat widow-mine widow-mine-burrowed cyclone siege-tank
-                                siege-tank-sieged thor medivac viking viking-fighter liberator
-                                liberator-ag banshee raven battlecruiser immortal warp-prism observer
-                                colossus disruptor oracle void-ray carrier tempest
-                                high-templar dark-templar archon mothership))])
-         (enemy-unit-cnt us))
-       (if (and (> (enemy-unit-cnt 'phoenix) 0)
-                (or (owm-real-phoenix-verified? owm) (>= (enemy-unit-cnt 'phoenix) 2)))
-           (enemy-unit-cnt 'phoenix)
-           0)))
+    (if (and owm-present?
+             (>= sec WE-CONFIRM-SCOUT-START-SEC)
+             (<= sec (max WE-CONFIRM-SCOUT-END-SEC 380.0))) ; pro-data: early/mid confirmation-scout & epistemic-caution window only
+        (+ (for/sum ([bs (in-list '(lair hive hydralisk-den lurker-den lurker-den-mp spire greater-spire
+                                    infestation-pit ultralisk-cavern nydus-network factory factory-flying
+                                    starport starport-flying armory ghost-academy fusion-core
+                                    twilight-council robotics-facility robotics-bay stargate fleet-beacon
+                                    templar-archive dark-shrine))])
+             (enemy-bldg-cnt-we bs))
+           (for/sum ([us (in-list '(hydralisk lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+                                    mutalisk corruptor swarm-host infestor viper ultralisk brood-lord overseer
+                                    hellion hellbat widow-mine widow-mine-burrowed cyclone siege-tank
+                                    siege-tank-sieged thor medivac viking viking-fighter liberator
+                                    liberator-ag banshee raven battlecruiser immortal warp-prism observer
+                                    colossus disruptor oracle void-ray carrier tempest
+                                    high-templar dark-templar archon mothership))])
+             (enemy-unit-cnt us))
+           (if (and (> (enemy-unit-cnt 'phoenix) 0)
+                    (or (owm-real-phoenix-verified? owm) (>= (enemy-unit-cnt 'phoenix) 2)))
+               (enemy-unit-cnt 'phoenix)
+               0))
+        0))
   (define forced-p-pre (and (bo-front-result? bo-front) (bo-front-result-forced-posture bo-front)))
   (define scouted-enemy-main-we?
     (and (opponent-world-model? owm) (owm-scouted-enemy-main? owm)))
@@ -1434,10 +1456,6 @@
   (define own-workers-lost (ht-int bilat 'own-workers-lost 0))
   (define enemy-happy-bases
     (max 1 (if sum (opponent-world-summary-happy-expected-bases sum) enemy-est-bases)))
-  (define enemy-est-workers
-    (max 0
-         (owm-control-signals-estimated-workers sig)
-         (if sum (opponent-world-summary-estimated-workers sum) 0)))
   (define enemy-workers-killed
     (max (ht-int bilat 'enemy-workers-killed 0)
          (if sum (opponent-world-summary-workers-killed sum) 0)))
@@ -2432,8 +2450,52 @@
     (if (and post10m-def-econ-recovery? (or (>= t-bases 2) exp-active?))
         (max 0 (- WE-POST10M-DEF-ECON-FLOOR-W w-phys))
         0))
+  (define active-home-siege-or-overrun?
+    (and under-attack?
+         (or (> home-val-18 0.0) ; physics: <= 18.0t inner TownHall/mineral-line siege fire (e.g. 13t Sieged Tanks)
+             (> vis-near-sup ally-army-sup) ; physics: visible <= 34t siege force outnumbers standing army
+             (not (frame-perception? fp)))))
+  (define besieged-army-depleted?
+    (and active-home-siege-or-overrun?
+         (< ally-army-sup (* 0.45 s-safe)))) ; physics: < 0.45x safety floor under active siege pauses worker replacement
+  ;; W69-P0-2: Anti-Greedy-Macro Worker Parity Floor (5:30..9:30):
+  ;; When scouting a greedy 3-base macro opponent (`enemy_bases >= 3` or `believed_enemy_workers >= 55`),
+  ;; maintain uninterrupted SCV/Probe/Drone production up to 68..74 workers (`min(74, enemy_workers + 4)`)
+  ;; unless actively in `defend-rush` with local home breach!
+  (define defend-rush-local-home-breach?
+    (and (eq? posture 'defend-rush)
+         (or active-base-perim-rush-threat?
+             enemy-within-24t-of-th?
+             (> home-val-18 0.0)
+             (>= home-val-34 BO-HOME-THREAT-VAL-34))))
+  (define greedy-macro-parity-active?
+    (and owm-present?
+         (>= sec WE-GREEDY-PARITY-START-SEC)
+         (<= sec WE-GREEDY-PARITY-END-SEC)
+         (or (>= enemy-est-workers WE-GREEDY-PARITY-ENEMY-WORKERS)
+             (and (>= enemy-conf-bases-we WE-GREEDY-PARITY-ENEMY-BASES)
+                  (not mass-prod-or-deficit-timing-surge?)
+                  (or (>= ally-army-sup (* 0.75 s-safe)) ; governor-param: >= 0.75x army parity confirms non-crisis 3b macro race
+                      (< workers 56)))) ; pro-data: < 56w keeps ramping vs unbreached 3-base opponent without over-replacing >= 66w under army deficit
+         (>= t-bases 2) ; physics: >= 2 own bases prevents 1-base worker over-saturation before Natural starts
+         (not (memq posture '(defend-worker-rush cheese-commit)))
+         (not defend-rush-local-home-breach?)
+         (not besieged-army-depleted?)
+         (< (macro-step-input-supply-used input) 180))) ; physics: < 180/200 preserves late-game army headroom
+  (define greedy-macro-parity-target-w
+    (if greedy-macro-parity-active?
+        (max WE-GREEDY-PARITY-MIN-TARGET
+             (min WE-GREEDY-PARITY-MAX-TARGET
+                  (+ enemy-est-workers 4))) ; pro-data: match min(74, believed_enemy_workers + 4) inside 68..74 band
+        0))
+  (define greedy-parity-w-buf
+    (cond
+      [(not greedy-macro-parity-active?) 0]
+      [(>= t-bases 3) (max 0 (- greedy-macro-parity-target-w w-phys))] ; physics: 3+ bases sustains full 68..74 parity + 4th transfer buffer
+      [else (min 12 (max 0 (- greedy-macro-parity-target-w w-phys)))])) ; physics: 2 bases holds <= +12 pre-transfer buffer while 3rd TH starts
   (define w-buf
     (max post10m-rec-w-buf
+         greedy-parity-w-buf
          (if exp-active?
              (max opening-nat-grace midgame-raider-buf macro-sat-transfer-buf (* 3 (max 1 r-bases))) ; physics: 3-worker transfer buffer per ready base
              (max opening-nat-grace midgame-raider-buf macro-sat-transfer-buf))))
@@ -2545,12 +2607,15 @@
       [(Protoss) 70] ; pro-data: Protoss macro worker cap (<= 72 ceiling)
       [else      66])) ; pro-data: Terran macro worker cap (<= 68 ceiling, MULE-adjusted)
   (define race-macro-cap
-    (if hyper-macro-stretch-active?
-        (case race
-          [(Zerg)    (+ 82 (inexact->exact (round (* 3.0 hyper-macro-stretch-t))))] ; pro-data: 82..85w hyper-macro Zerg stretch (115..118 army supply)
-          [(Protoss) (+ 80 (inexact->exact (round (* 4.0 hyper-macro-stretch-t))))] ; pro-data: 80..84w hyper-macro Protoss stretch (116..120 army supply)
-          [else      (+ 80 (inexact->exact (round (* 3.0 hyper-macro-stretch-t))))]) ; pro-data: 80..83w hyper-macro Terran stretch (117..120 army supply)
-        base-race-macro-cap))
+    (cond
+      [hyper-macro-stretch-active?
+       (case race
+         [(Zerg)    (+ 82 (inexact->exact (round (* 3.0 hyper-macro-stretch-t))))] ; pro-data: 82..85w hyper-macro Zerg stretch (115..118 army supply)
+         [(Protoss) (+ 80 (inexact->exact (round (* 4.0 hyper-macro-stretch-t))))] ; pro-data: 80..84w hyper-macro Protoss stretch (116..120 army supply)
+         [else      (+ 80 (inexact->exact (round (* 3.0 hyper-macro-stretch-t))))])] ; pro-data: 80..83w hyper-macro Terran stretch (117..120 army supply)
+      [greedy-macro-parity-active?
+       (max base-race-macro-cap greedy-macro-parity-target-w)]
+      [else base-race-macro-cap]))
   (define raw-end-w-cap
     (compute-endgame-worker-cap
      race
@@ -2662,6 +2727,7 @@
         0))
   (define eff-pro-ceil
     (max midgame-base-sat-floor
+         (if greedy-macro-parity-active? greedy-macro-parity-target-w 0)
          (if (and (memq race '(Terran Protoss))
                   handoff-active?
                   (memq posture '(macro-expand counter-timing anti-turtle))
@@ -2670,14 +2736,6 @@
                   (>= g-workers-prelim 0.50)) ; governor-param: >= 0.50 neural worker activation
              (max base-pro-ceil (min w-phys terran-multi-base-floor))
              base-pro-ceil)))
-  (define active-home-siege-or-overrun?
-    (and under-attack?
-         (or (> home-val-18 0.0) ; physics: <= 18.0t inner TownHall/mineral-line siege fire (e.g. 13t Sieged Tanks)
-             (> vis-near-sup ally-army-sup) ; physics: visible <= 34t siege force outnumbers standing army
-             (not (frame-perception? fp)))))
-  (define besieged-army-depleted?
-    (and active-home-siege-or-overrun?
-         (< ally-army-sup (* 0.45 s-safe)))) ; physics: < 0.45x safety floor under active siege pauses worker replacement
   (define besieged-w-cap
     (if besieged-army-depleted?
         (inexact->exact
@@ -2690,6 +2748,7 @@
   (define zerg-defend-rush-outgunned-w-cap
     (if (and (eq? race 'Zerg)
              (eq? posture 'defend-rush)
+             (not greedy-macro-parity-active?)
              (>= sec 420.0) ; pro-data: >= 7:00 post-early defend-rush outgunned worker ceiling
              (< ally-army-sup (* 0.65 s-safe))) ; governor-param: < 0.65x safe army halts Zerg over-droning on depleted patches
         (min (inexact->exact (ceiling pro-w0))
@@ -2699,6 +2758,7 @@
         race-macro-cap))
   (define early-survival-w-cap
     (if (and early-survival-deficit?
+             (not greedy-macro-parity-active?)
              (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE)) ; physics: preserve >= 1 saturated mineral line
         (if (eq? race 'Zerg)
             (let ([surv-r (/ ally-val-est (max 1.0 early-survival-val-floor))])
@@ -2828,6 +2888,9 @@
             (>= active-mining-bases 3)
             (< workers (if (>= sec 420.0) 58 44))) ; pro-data: <44w (<7m) / <58w (>=7m) on 3+ bases prevents Drone collapse
        (max WE-POST10M-DEF-LARVA-FLOOR raw-goal-larva-frac)] ; governor-param: >= 0.35 Larva Drone share on under-saturated 3+ bases
+      [(and greedy-macro-parity-active?
+            (< workers greedy-macro-parity-target-w))
+       (max (if (< workers 64) 0.50 0.40) raw-goal-larva-frac)] ; governor-param: uninterrupted Zerg Drone parity ramp up to 68..74 vs greedy 3b opponent
       [zerg-gas-bank-flush-due?
        (cond
          [(and (<= frame 10800) ; pro-data: <= 8:02 (10800f) 8m worker benchmark window
@@ -3139,6 +3202,7 @@
     (max (if worker-loss-recovery-active? 0.65 0.0) ; governor-param: >= 0.65 worker replacement floor after >= 6 lost workers
          (if (or pt-safe-townhall-ramp?
                  pt-unbreached-tempo-ok?
+                 greedy-macro-parity-active?
                  (and unbreached-macro-sat? (memq race '(Terran Protoss))))
              0.55 0.0) ; governor-param: >= 0.55 continuous P/T TownHall worker ramp when unbreached
          (if (goal-activations? goals) (goal-activations-workers goals) 0.80))) ; governor-param: default 0.80 worker activation

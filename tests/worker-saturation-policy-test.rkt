@@ -11,6 +11,10 @@
 (require racket/list
          racket/math
          "../lib/plan/worker-saturation-policy.rkt"
+         "../lib/opponent-world-model.rkt"
+         "../lib/macro/macro-types.rkt"
+         "../lib/macro/resource-ledger.rkt"
+         (only-in "../lib/macro/engine.rkt" make-macro-engine-state)
          "../lib/macro/worker-and-expand-governor.rkt")
 
 (define passed 0)
@@ -483,6 +487,53 @@
     (check! (and (not sc-due-early) (= sc-prio-early 0.0) (not sc-due-conf) (= sc-prio-conf 0.0))
             (format "W68-WS(5): Negative control - < 3:30 or confirmed 3b+tech keeps confirm scout off (early=~a/~a conf=~a/~a)"
                     sc-due-early sc-prio-early sc-due-conf sc-prio-conf)))
+
+  ;; ===========================================================================
+  ;; 10. Wave 69 Lane W69-P0-2: Anti-Greedy-Macro Worker Parity Floor (5:30..9:30)
+  ;; ===========================================================================
+  (let ()
+    (define owm-greedy-70p
+      (opponent-world-summary
+       10080 'Protoss 3 5 3 70 0 #f #f #f #f
+       3000 1200 1400 700 200 0 0
+       38 2800 0 0 38 2800 12 6
+       #f #f #f #f #f 0 0
+       (hasheq 'zealot 10 'stalker 8 'immortal 3)
+       (hasheq 'nexus 3 'gateway 6 'robotics-facility 1)))
+    (define inp-t-parity
+      (macro-step-input
+       10080 'Terran 'Protoss 360 140 96 130 0 0 34 12
+       (hasheq 'orbital-command 3 'supply-depot 11 'refinery 4 'barracks 5 'factory 1 'starport 1)
+       (hasheq 'orbital-command 3 'supply-depot 11 'refinery 4 'barracks 5 'factory 1 'starport 1)
+       (hasheq 'scv 46 'marine 18 'marauder 6 'siege-tank 3 'medivac 2)
+       #f '() '()
+       (hasheq 'worker 34 'townhall-any 3)
+       (hasheq) (hasheq) (hasheq) #f owm-greedy-70p #f
+       (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0))))
+    (define plan-t-par
+      (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-t-parity) inp-t-parity #f))
+    (check! (and (>= (worker-expand-plan-worker-target plan-t-par) 68)
+                 (<= (worker-expand-plan-worker-target plan-t-par) 74))
+            (format "W69-WS(1): 3b Terran vs greedy 3b/70-Probe opponent raises worker-target into 68..74 (got ~a)"
+                    (worker-expand-plan-worker-target plan-t-par)))
+
+    (define inp-z-parity
+      (macro-step-input
+       10080 'Zerg 'Protoss 360 140 96 130 0 6 40 14
+       (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 4 'roach-warren 1 'hydralisk-den 1)
+       (hasheq 'hatchery 2 'lair 1 'spawning-pool 1 'extractor 4 'roach-warren 1 'hydralisk-den 1)
+       (hasheq 'drone 54 'queen 4 'roach 10 'hydralisk 8 'overlord 14)
+       #f '() '()
+       (hasheq 'worker 40 'larva 6 'townhall-any 3)
+       (hasheq) (hasheq) (hasheq) #f owm-greedy-70p #f
+       (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0))))
+    (define plan-z-par
+      (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-z-parity) inp-z-parity #f))
+    (check! (and (>= (worker-expand-plan-worker-target plan-z-par) 68)
+                 (>= (worker-expand-plan-zerg-worker-frac plan-z-par) 0.45))
+            (format "W69-WS(2): 3b Zerg vs greedy 3b/70-Probe opponent raises W*>=68 & Larva frac>=0.45 (W*=~a wf=~a)"
+                    (worker-expand-plan-worker-target plan-z-par)
+                    (worker-expand-plan-zerg-worker-frac plan-z-par))))
 
   (printf "worker-saturation-policy-test: ~a/~a passed (~a failed) [avg=~a ms/step]\n"
           passed (+ passed failed) failed (/ (round (* avg-ms 10000.0)) 10000.0)))

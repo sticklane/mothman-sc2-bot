@@ -388,8 +388,17 @@
                  [(single-prereq-ready? p ready-bldgs units researched-upgs)
                   (loop (cdr ps) missing)]
                  [(tech-satisfied? p ready-bldgs total-bldgs units researched-upgs pending-upgs 1)
-                  ;; Prerequisite `p` is already building/researching; wait cleanly without duplicating
-                  (values #f (reverse (cons p missing)))]
+                  ;; Prerequisite `p` is already building/researching; for Ghost, advance independent
+                  ;; `ghost-academy` in parallel while `barracks-techlab` constructs!
+                  (if (and (eq? sym 'ghost)
+                           (eq? p 'barracks-techlab)
+                           (memq 'ghost-academy (cdr ps))
+                           (not (single-prereq-ready? 'ghost-academy ready-bldgs units researched-upgs))
+                           (not (tech-satisfied? 'ghost-academy ready-bldgs total-bldgs units researched-upgs pending-upgs 1)))
+                      (let-values ([(act sub-chain) (walk 'ghost-academy (add1 depth))])
+                        (values act (append (reverse (cons p missing))
+                                            (if (pair? sub-chain) sub-chain '(ghost-academy)))))
+                      (values #f (reverse (cons p missing))))]
                  [else
                   (define-values (act sub-chain) (walk p (add1 depth)))
                   (values act (append (reverse missing)

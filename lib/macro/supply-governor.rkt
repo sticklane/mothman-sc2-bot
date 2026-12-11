@@ -37,10 +37,11 @@
 (define MACRO-SUPPLY-LEAD-ZERG-SEC   18.0) ; physics: 17.9s Overlord morph from Larva (0s walk)
 (define MACRO-WORKER-CYCLE-SEC       12.0) ; physics: 12.0s LotV SCV/Probe/Drone cycle
 (define MACRO-PRE16-OPENING-CUTOFF   15)   ; pro-data: <= 15 supply yields to 14-Depot/Pylon/Overlord BO step
-(define MACRO-CONCURRENT-CAP-EARLY   54)   ; governor-param: < 54 cap -> max 1 concurrent provider
+(define MACRO-CONCURRENT-CAP-EARLY   54)   ; governor-param: < 54 cap -> max 1 concurrent provider unless wave-burst active
 (define MACRO-CONCURRENT-CAP-MID     96)   ; governor-param: 54..95 cap -> max 2 concurrent providers; >= 96 -> max 3
-(define MACRO-WAVE-LEAD-MIN-CAP      84)   ; pro-data: >= 84 cap 3-base multi-facility production activates wave-burst floor
-(define MACRO-WAVE-BURST-CONC-CAP    66)   ; pro-data: >= 66 cap allows 2 concurrent providers when headroom < 2 * wave_supply
+(define MACRO-WAVE-LEAD-MIN-CAP      46)   ; pro-data: >= 46 cap multi-facility production activates wave-burst headroom floor
+(define MACRO-WAVE-BURST-CONC-CAP    46)   ; pro-data: >= 46 cap allows 2 concurrent providers when headroom < 1.5 * wave_supply
+(define MACRO-WAVE-DEFICIT-MULT      1.5)  ; physics: < 1.5x single-wave supply headroom triggers concurrent double provider
 (define MACRO-ECON-CLAMP-FLOOR       0.30) ; governor-param: 0.30 floor prevents zero-headroom on low harvesters
 (define MACRO-ZERG-AVG-LARVA-SUP     1.65) ; physics: weighted Roach/Hydra/Drone/Ling supply per Larva
 (define MACRO-TERRAN-BURST-BANK      300)  ; physics: >= 300M bank enables simultaneous multi-queue cycle rollover
@@ -72,7 +73,10 @@
   (define rc (count-equivalent-structures rdy sym))
   (define tc (count-equivalent-structures tot sym))
   (define pend (max 0 (- tc rc)))
-  (define explicit-eta (and (hash? etas) (hash-ref etas sym #f)))
+  (define explicit-eta
+    (and (hash? etas)
+         (or (hash-ref etas sym #f)
+             (and (eq? sym 'gateway) (hash-ref etas 'warp-gate #f)))))
   (define w-pend
     (cond
       [(<= pend 0) 0.0]
@@ -86,6 +90,41 @@
        (* 0.35 (exact->inexact pend))])) ; governor-param: 0.35 expected completing-facility weight without ETA
   (+ (exact->inexact rc) w-pend))
 
+;; Wave-burst facility count: any WarpGate / combat facility completing within `t-sup`
+;; fires a full unit cycle before the newly started Pylon/Depot completes.
+(define (wave-completing-count rdy tot etas sym t-sup)
+  (define rc (count-equivalent-structures rdy sym))
+  (define tc (count-equivalent-structures tot sym))
+  (define pend (max 0 (- tc rc)))
+  (define explicit-eta
+    (and (hash? etas)
+         (or (hash-ref etas sym #f)
+             (and (eq? sym 'gateway) (hash-ref etas 'warp-gate #f)))))
+  (define w-pend
+    (cond
+      [(<= pend 0) 0.0]
+      [(and (real? explicit-eta) (< explicit-eta +inf.0))
+       (if (<= (max 0.0 (exact->inexact explicit-eta)) t-sup)
+           (exact->inexact pend) ; physics: facility completing <= t_sup fires a full wave inside provider lead time
+           0.0)]
+      [else
+       (* 0.65 (exact->inexact pend))])) ; governor-param: 0.65 expected completing-facility wave weight without ETA
+  (+ (exact->inexact rc) w-pend))
+
+(define (count-active-worker-ths race rdy tot)
+  (define r-bases
+    (max 1
+         (case race
+           [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
+           [(Protoss) (count-equivalent-structures rdy 'nexus)]
+           [else      (count-equivalent-structures rdy 'command-center)])))
+  (define morphing-terr-ths
+    (if (eq? race 'Terran)
+        (+ (max 0 (- (ht-int tot 'orbital-command) (ht-int rdy 'orbital-command)))
+           (max 0 (- (ht-int tot 'planetary-fortress) (ht-int rdy 'planetary-fortress))))
+        0))
+  (max 0 (- r-bases morphing-terr-ths)))
+
 ;; Returns `(values s-req-int burn-per-sec burst-sup)` for diagnostic & test inspection.
 (define (compute-supply-burn-and-headroom ledger input
                                           #:worker-target [worker-target 44])
@@ -97,23 +136,12 @@
   (define units (macro-step-input-unit-counts input))
   (define workers (+ (macro-step-input-mineral-harvesters input)
                      (macro-step-input-gas-harvesters input)))
-  (define r-bases
-    (max 1
-         (case race
-           [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
-           [(Protoss) (count-equivalent-structures rdy 'nexus)]
-           [else      (count-equivalent-structures rdy 'command-center)])))
-
   ;; 1. TownHall worker supply burn (`0.0` for Zerg since Larva burn covers Drones + combat;
   ;; exclude Terran CCs currently morphing into Orbital/PF since morphing CCs cannot train SCVs)
-  (define morphing-terr-ths
-    (if (eq? race 'Terran)
-        (+ (max 0 (- (ht-int tot 'orbital-command) (ht-int rdy 'orbital-command)))
-           (max 0 (- (ht-int tot 'planetary-fortress) (ht-int rdy 'planetary-fortress))))
-        0))
-  (define active-worker-ths (max 0 (- r-bases morphing-terr-ths)))
+  (define active-worker-ths (count-active-worker-ths race rdy tot))
+  (define workers-below-target? (< workers worker-target))
   (define s-th-sec
-    (if (and (not (eq? race 'Zerg)) (< workers worker-target) (> active-worker-ths 0))
+    (if (and (not (eq? race 'Zerg)) workers-below-target? (> active-worker-ths 0))
         (/ (exact->inexact active-worker-ths) MACRO-WORKER-CYCLE-SEC)
         0.0))
 
@@ -215,6 +243,13 @@
 
   ;; Minimum safety buffer once past opening 15-supply so transitions never clip 0 free supply
   (define cap (macro-step-input-supply-cap input))
+  (define r-bases-sup
+    (max 1
+         (case race
+           [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
+           [(Protoss) (count-equivalent-structures rdy 'nexus)]
+           [else      (count-equivalent-structures rdy 'command-center)])))
+  (define multi-base-or-66cap? (or (>= r-bases-sup 2) (>= cap 66)))
   (define safety-floor
     (cond
       [(< cap 23) 2]  ; physics: 1-base early opening 2-supply margin
@@ -222,15 +257,25 @@
       [(and (memq race '(Protoss Terran)) (>= cap 100)) 16] ; physics: 3+ base multi-Reactor / Warp-Gate 2-provider margin
       [(>= cap 108) 16] ; physics: 4+ Hatchery Zerg Larva burst 2-Overlord margin
       [(and (memq race '(Protoss Terran)) (>= cap 84)) 12] ; physics: 3-base P/T simultaneous wave 1.5-provider margin
-      [(and (memq race '(Protoss Terran)) (>= cap 46)) 8]  ; physics: 2-3 base Reactor / Warp-Gate 1-provider margin
-      [else 6]))      ; physics: 2+ base multi-facility 6-supply margin
+      [(and (memq race '(Protoss Terran)) (>= cap 66)) 8] ; physics: >=66 cap multi-facility 1-provider margin
+      [else 6]))      ; physics: 1-2 base early multi-facility 6-supply margin
 
-  (define wave-supply (compute-facility-wave-supply race rdy tot etas units t-sup))
+  (define wave-supply
+    (compute-facility-wave-supply race rdy tot etas units t-sup
+                                  #:active-worker-ths active-worker-ths
+                                  #:workers-below-target? workers-below-target?))
+  (define wave-worker-sup
+    (if (and (not (eq? race 'Zerg)) workers-below-target?)
+        (exact->inexact active-worker-ths)
+        0.0))
+  (define wave-combat-sup (max 0.0 (- wave-supply wave-worker-sup)))
   (define wave-req
-    (if (>= cap MACRO-WAVE-LEAD-MIN-CAP)
+    (if (or (>= cap 84) ; pro-data: >=84 cap 3-base multi-facility production always activates wave-burst floor
+            (and (>= cap MACRO-WAVE-LEAD-MIN-CAP)
+                 multi-base-or-66cap?
+                 (>= wave-combat-sup 14.0))) ; physics: >=14 supply single-wave burst (e.g. >=5-6 WG/Rax+tech) unlocks early cap=46..83 wave headroom
         (inexact->exact
-         (ceiling (+ (* 1.00 eta-econ wave-supply) ; physics: 1.0x econ-feasible simultaneous facility/larva wave burst
-                     (* t-sup s-th-sec))))
+         (ceiling (* 1.00 eta-econ wave-supply))) ; physics: 1.0x econ-feasible simultaneous facility + worker wave burst
         0))
 
   (define eff-burn-sec (+ s-th-sec (* eta-econ s-combat-sec)))
@@ -356,10 +401,28 @@
                                             (exact->inexact SC2-SUPPLY-PER-PROVIDER)))))))
 
      ;; Concurrency cap on in-progress supply providers (excluding slow 71s TownHalls)
-     (define wave-supply (compute-facility-wave-supply race rdy tot etas (macro-step-input-unit-counts input) t-sup))
+     (define workers-now (+ (macro-step-input-mineral-harvesters input)
+                            (macro-step-input-gas-harvesters input)))
+     (define active-worker-ths-now (count-active-worker-ths race rdy tot))
+     (define wave-supply
+       (compute-facility-wave-supply race rdy tot etas (macro-step-input-unit-counts input) t-sup
+                                     #:active-worker-ths active-worker-ths-now
+                                     #:workers-below-target? (< workers-now worker-target)))
+     (define r-bases-conc
+       (max 1
+            (case race
+              [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
+              [(Protoss) (count-equivalent-structures rdy 'nexus)]
+              [else      (count-equivalent-structures rdy 'command-center)])))
      (define wave-deficit-conc?
        (and (>= sup-cap MACRO-WAVE-BURST-CONC-CAP)
-            (< (exact->inexact s-eff-free) (* 2.0 wave-supply)))) ; physics: < 2 facility wave bursts of effective headroom
+            (or (>= sup-cap 66)
+                (and (>= r-bases-conc 2)
+                     (>= (- wave-supply (if (and (not (eq? race 'Zerg)) (< workers-now worker-target))
+                                            (exact->inexact active-worker-ths-now)
+                                            0.0))
+                         14.0))) ; physics: 2-base cap=46..65 unlocks double provider only on >=14 supply combat wave
+            (< (exact->inexact s-eff-free) (* MACRO-WAVE-DEFICIT-MULT wave-supply)))) ; physics: < 1.5x wave burst headroom triggers concurrent double provider
      (define live-free-sup (- sup-cap sup-used))
      (define near-cap-urgent?
        (and (>= sup-cap MACRO-WAVE-LEAD-MIN-CAP)
@@ -430,26 +493,34 @@
                   [else scheduled]))))])]))
 
 ;; Simultaneous single-wave supply consumed if all active/completing combat facilities
-;; (or Hatchery + inject Larva cycles) roll over together during one provider build cycle.
-(define (compute-facility-wave-supply race rdy tot etas units t-sup)
+;; plus active TownHall worker queues (or Hatchery + inject Larva cycles) roll over
+;; together during one provider build cycle.
+(define (compute-facility-wave-supply race rdy tot etas units t-sup
+                                      #:active-worker-ths [active-worker-ths 0]
+                                      #:workers-below-target? [workers-below-target? #t])
+  (define worker-wave-sup
+    (if (and (not (eq? race 'Zerg)) workers-below-target? (> active-worker-ths 0))
+        (exact->inexact active-worker-ths) ; physics: 1 supply per active Nexus/CC Probe/SCV wave
+        0.0))
   (case race
     [(Terran)
-     (define n-rax (completing-weighted-count rdy tot etas 'barracks t-sup))
-     (define n-rtl (min n-rax (completing-weighted-count rdy tot etas 'barracks-techlab t-sup)))
+     (define n-rax (wave-completing-count rdy tot etas 'barracks t-sup))
+     (define n-rtl (min n-rax (wave-completing-count rdy tot etas 'barracks-techlab t-sup)))
      (define n-rrx (min (max 0.0 (- n-rax n-rtl))
-                        (completing-weighted-count rdy tot etas 'barracks-reactor t-sup)))
+                        (wave-completing-count rdy tot etas 'barracks-reactor t-sup)))
      (define n-rnk (max 0.0 (- n-rax n-rtl n-rrx)))
-     (define n-fac (completing-weighted-count rdy tot etas 'factory t-sup))
-     (define n-ftl (min n-fac (completing-weighted-count rdy tot etas 'factory-techlab t-sup)))
+     (define n-fac (wave-completing-count rdy tot etas 'factory t-sup))
+     (define n-ftl (min n-fac (wave-completing-count rdy tot etas 'factory-techlab t-sup)))
      (define n-frx (min (max 0.0 (- n-fac n-ftl))
-                        (completing-weighted-count rdy tot etas 'factory-reactor t-sup)))
+                        (wave-completing-count rdy tot etas 'factory-reactor t-sup)))
      (define n-fnk (max 0.0 (- n-fac n-ftl n-frx)))
-     (define n-sp (completing-weighted-count rdy tot etas 'starport t-sup))
-     (define n-stl (min n-sp (completing-weighted-count rdy tot etas 'starport-techlab t-sup)))
+     (define n-sp (wave-completing-count rdy tot etas 'starport t-sup))
+     (define n-stl (min n-sp (wave-completing-count rdy tot etas 'starport-techlab t-sup)))
      (define n-srx (min (max 0.0 (- n-sp n-stl))
-                        (completing-weighted-count rdy tot etas 'starport-reactor t-sup)))
+                        (wave-completing-count rdy tot etas 'starport-reactor t-sup)))
      (define n-snk (max 0.0 (- n-sp n-stl n-srx)))
-     (+ (* 1.0 n-rnk)  ; physics: 1 Marine supply per naked Barracks
+     (+ worker-wave-sup
+        (* 1.0 n-rnk)  ; physics: 1 Marine supply per naked Barracks
         (* 2.0 n-rrx)  ; physics: 2 Marines supply per Reactor Barracks
         (* 2.0 n-rtl)  ; physics: 2 Marauder supply per TechLab Barracks
         (* 2.0 n-fnk)  ; physics: 2 Hellion/Mine supply per naked Factory
@@ -459,11 +530,12 @@
         (* 4.0 n-srx)  ; physics: 4 Medivac/Viking supply per Reactor Starport
         (* 3.0 n-stl))]; physics: 3 Raven/Banshee/BC supply per TechLab Starport
     [(Protoss)
-     (define n-gw (completing-weighted-count rdy tot etas 'gateway t-sup))
-     (define n-rb (completing-weighted-count rdy tot etas 'robotics-facility t-sup))
-     (define n-sg (completing-weighted-count rdy tot etas 'stargate t-sup))
-     (+ (* 2.0 n-gw)               ; physics: 2 supply per Gateway/WarpGate wave
-        (* 4.0 (+ n-rb n-sg)))]    ; physics: ~4 supply per Robo/Stargate cycle
+     (define n-gw (wave-completing-count rdy tot etas 'gateway t-sup))
+     (define n-rb (wave-completing-count rdy tot etas 'robotics-facility t-sup))
+     (define n-sg (wave-completing-count rdy tot etas 'stargate t-sup))
+     (+ worker-wave-sup
+        (* 2.0 n-gw)               ; physics: 2 supply per ready/completing Gateway/WarpGate wave
+        (* 4.0 (+ n-rb n-sg)))]    ; physics: ~4 supply per ready/completing Robo/Stargate cycle
     [else
      (define n-h (completing-weighted-count rdy tot etas 'hatchery t-sup))
      (define queens (count-equivalent-units units 'queen))

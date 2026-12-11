@@ -10058,6 +10058,158 @@
                       (worker-expand-plan-target-bases plan-w68-macro)
                       (worker-expand-plan-confirm-scout-due? plan-w68-macro))))
 
+;; -----------------------------------------------------------------------------
+;; Wave 69 Lane 2: W69-P0-2 (Zero-Supply-Block Burst Headroom & Anti-Greedy-Macro
+;;                 Worker Parity Floor)
+;; -----------------------------------------------------------------------------
+(printf "[W69-L2] Verifying Wave 69 Lane 2 Zero-Supply-Block Burst Headroom & Anti-Greedy Worker Parity (W69-P0-2)...\n")
+(let ()
+  ;; (1a) Supply Governor at cap = 54 (47/54) & cap = 46 (38/46): queues 2 concurrent Pylons cleanly
+  ;;      when s-eff-free < 1.5 * wave-supply across ready/completing WarpGates + Robo + Nexus Probes!
+  (define inp-w69-sb54
+    (mk-step-input #:frame 6720 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 380 #:gas 140 #:supply-used 47 #:supply-cap 54
+                   #:mineral-harvesters 30 #:gas-harvesters 10
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 3 'assimilator 3 'warp-gate 4 'gateway 0
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:total-bldgs (hasheq 'nexus 2 'pylon 3 'assimilator 3 'warp-gate 4 'gateway 2
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:in-progress-etas-sec (hasheq 'gateway 10.0)
+                   #:open-slots (hasheq 'worker 30 'warp-gate 0 'robotics-facility 0)
+                   #:units (hasheq 'probe 40 'stalker 3 'zealot 1)))
+  (define ldg-w69-sb54 (make-resource-ledger inp-w69-sb54))
+  (define n-sb54 (run-supply-governor! ldg-w69-sb54 inp-w69-sb54 #:worker-target 66))
+  (check-true (>= n-sb54 2)
+              (format "w69-l2-1a: Supply Governor at cap=54 (47/54, 4+2 WG + Robo + 2 Nexus) queues >= 2 concurrent Pylons (got ~a)" n-sb54))
+
+  (define inp-w69-sb46
+    (mk-step-input #:frame 5824 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 350 #:gas 120 #:supply-used 39 #:supply-cap 46
+                   #:mineral-harvesters 28 #:gas-harvesters 8
+                   #:ready-bldgs (hasheq 'nexus 2 'pylon 2 'assimilator 2 'warp-gate 4
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:total-bldgs (hasheq 'nexus 2 'pylon 2 'assimilator 2 'warp-gate 4 'gateway 2
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:in-progress-etas-sec (hasheq 'gateway 12.0)
+                   #:open-slots (hasheq 'worker 28 'warp-gate 0 'robotics-facility 0)
+                   #:units (hasheq 'probe 36 'stalker 2)))
+  (define ldg-w69-sb46 (make-resource-ledger inp-w69-sb46))
+  (define n-sb46 (run-supply-governor! ldg-w69-sb46 inp-w69-sb46 #:worker-target 66))
+  (check-true (>= n-sb46 2)
+              (format "w69-l2-1b: Supply Governor at cap=46 (39/46, < 1.5*wave_supply) unlocks double-Pylon burst (got ~a)" n-sb46))
+
+  ;; (1b) Live Wave 68 #5191556 scenarios: 78/86 (6m) & 135/149 (9m) Protoss + #5191532 63/71 Terran
+  (define inp-w69-sb86
+    (mk-step-input #:frame 8064 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 450 #:gas 180 #:supply-used 78 #:supply-cap 86
+                   #:mineral-harvesters 40 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 5 'assimilator 4 'warp-gate 6
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:total-bldgs (hasheq 'nexus 3 'pylon 5 'assimilator 4 'warp-gate 6 'gateway 2
+                                         'cybernetics-core 1 'robotics-facility 1)
+                   #:in-progress-etas-sec (hasheq 'gateway 11.0)
+                   #:open-slots (hasheq 'worker 40 'warp-gate 0 'robotics-facility 0)
+                   #:units (hasheq 'probe 54 'stalker 8 'zealot 4)))
+  (define ldg-w69-sb86 (make-resource-ledger inp-w69-sb86))
+  (define n-sb86 (run-supply-governor! ldg-w69-sb86 inp-w69-sb86 #:worker-target 70))
+  (check-true (>= n-sb86 2)
+              (format "w69-l2-1c: Supply Governor at 78/86 (6m, 6+2 WG + Robo + 3 Nexus) queues >= 2 concurrent Pylons before 86/86 clip (got ~a)" n-sb86))
+
+  (define inp-w69-sb149
+    (mk-step-input #:frame 12096 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 680 #:gas 240 #:supply-used 135 #:supply-cap 149
+                   #:mineral-harvesters 52 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'nexus 4 'pylon 11 'assimilator 6 'warp-gate 10
+                                         'cybernetics-core 1 'robotics-facility 2)
+                   #:total-bldgs (hasheq 'nexus 4 'pylon 11 'assimilator 6 'warp-gate 10 'gateway 2
+                                         'cybernetics-core 1 'robotics-facility 2)
+                   #:in-progress-etas-sec (hasheq 'gateway 9.0)
+                   #:open-slots (hasheq 'worker 52 'warp-gate 0 'robotics-facility 0)
+                   #:units (hasheq 'probe 70 'stalker 18 'zealot 12 'immortal 4)))
+  (define ldg-w69-sb149 (make-resource-ledger inp-w69-sb149))
+  (define n-sb149 (run-supply-governor! ldg-w69-sb149 inp-w69-sb149 #:worker-target 74))
+  (check-true (>= n-sb149 2)
+              (format "w69-l2-1d: Supply Governor at 135/149 (9m, 10+2 WG + 2 Robo + 4 Nexus) queues >= 2..3 Pylons before 149/149 clip (got ~a)" n-sb149))
+
+  (define inp-w69-sb71
+    (mk-step-input #:frame 10080 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 420 #:gas 140 #:supply-used 63 #:supply-cap 71
+                   #:mineral-harvesters 32 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'refinery 4
+                                         'barracks 5 'barracks-reactor 3 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 32 'barracks-reactor 0 'barracks-techlab 0)
+                   #:units (hasheq 'scv 44 'marine 12 'marauder 4)))
+  (define ldg-w69-sb71 (make-resource-ledger inp-w69-sb71))
+  (define n-sb71 (run-supply-governor! ldg-w69-sb71 inp-w69-sb71 #:worker-target 68))
+  (check-true (>= n-sb71 2)
+              (format "w69-l2-1e: Supply Governor at 63/71 Terran (5 Rax + Fac + SP + 2 OC) queues >= 2 concurrent Depots before 71/71 clip (got ~a)" n-sb71))
+
+  ;; (2a) Anti-Greedy-Macro Worker Parity Floor: 3-base 70-Probe opponent at 7:30 raises Terran W* >= 68
+  ;;      (matching min(74, 70+4) = 74) and keeps SCV training active!
+  (define owm-w69-greedy70
+    (mk-owm-summary #:frame 10080 #:enemy-race 'Protoss #:confirmed-bases 3 #:happy-bases 3
+                    #:est-workers 70 #:believed-army-sup 42 #:believed-army-val 3000 #:imminent-sup 14
+                    #:known-units (hasheq 'zealot 10 'stalker 8 'immortal 3)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 6 'robotics-facility 1)))
+  (define fp-w69-safe-t
+    (build-frame-perception
+     10080
+     (append (for/list ([i (in-range 16)]) (mk-fp-unit (+ 69100 i) 'marine (+ 56.0 (* 0.3 i)) 34.0))
+             (for/list ([i (in-range 6)])  (mk-fp-unit (+ 69130 i) 'marauder (+ 58.0 (* 0.3 i)) 36.0)))
+     (list (mk-fp-unit 69150 'orbital-command 32.0 32.0)
+           (mk-fp-unit 69151 'orbital-command 52.0 32.0)
+           (mk-fp-unit 69152 'orbital-command 72.0 32.0))
+     (list (mk-fp-unit 69190 'stalker 150.0 150.0)) ; distant across map
+     '()
+     #:race 'Terran #:minerals 340 #:vespene 140 #:supply-used 94 #:supply-cap 130))
+  (define inp-w69-t-greedy
+    (mk-step-input #:frame 10080 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 340 #:gas 140 #:supply-used 94 #:supply-cap 130
+                   #:mineral-harvesters 34 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 11 'refinery 4
+                                         'barracks 5 'barracks-reactor 3 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 34 'townhall-any 3 'barracks-reactor 0)
+                   #:units (hasheq 'scv 46 'marine 16 'marauder 6 'siege-tank 3 'medivac 2)
+                   #:perception fp-w69-safe-t
+                   #:owm owm-w69-greedy70))
+  (define ldg-w69-tg (make-resource-ledger inp-w69-t-greedy))
+  (define plan-w69-tg (plan-worker-and-expand! (make-macro-engine-state) ldg-w69-tg inp-w69-t-greedy #f))
+  (check-true (and (>= (worker-expand-plan-worker-target plan-w69-tg) 68)
+                   (<= (worker-expand-plan-worker-target plan-w69-tg) 74)
+                   (ormap (lambda (r) (eq? (ledger-request-id r) 'scv))
+                          (ledger-committed-requests ldg-w69-tg)))
+              (format "w69-l2-2a: Greedy 3b/70-Probe opponent lifts Terran W* into 68..74 & commits SCVs (W*=~a)"
+                      (worker-expand-plan-worker-target plan-w69-tg)))
+
+  ;; (2b) Negative control: active defend-rush WITH local home breach (enemy army inside 18t of Main/Nat)
+  ;;      STILL clamps Terran worker target below 68!
+  (define fp-w69-breach-t
+    (build-frame-perception
+     10080
+     (list (mk-fp-unit 69201 'marine 36.0 32.0) (mk-fp-unit 69202 'marauder 37.0 32.0))
+     (list (mk-fp-unit 69210 'orbital-command 32.0 32.0)
+           (mk-fp-unit 69211 'orbital-command 52.0 32.0)
+           (mk-fp-unit 69212 'orbital-command 72.0 32.0))
+     (append (for/list ([i (in-range 10)]) (mk-fp-unit (+ 69250 i) 'zealot (+ 36.0 (* 0.4 i)) 34.0))
+             (for/list ([i (in-range 6)])  (mk-fp-unit (+ 69270 i) 'stalker (+ 38.0 (* 0.4 i)) 35.0))
+             (for/list ([i (in-range 3)])  (mk-fp-unit (+ 69280 i) 'immortal (+ 40.0 (* 0.5 i)) 35.0)))
+     '()
+     #:race 'Terran #:minerals 200 #:vespene 80 #:supply-used 56 #:supply-cap 130))
+  (define inp-w69-t-breach
+    (struct-copy macro-step-input inp-w69-t-greedy
+                 [minerals 200] [gas 80] [supply-used 56]
+                 [unit-counts (hasheq 'scv 46 'marine 4 'marauder 2)]
+                 [perception fp-w69-breach-t]))
+  (define ldg-w69-tb (make-resource-ledger inp-w69-t-breach))
+  (define plan-w69-tb (plan-worker-and-expand! (make-macro-engine-state) ldg-w69-tb inp-w69-t-breach #f))
+  (check-true (and (eq? (worker-expand-plan-posture plan-w69-tb) 'defend-rush)
+                   (< (worker-expand-plan-worker-target plan-w69-tb) 68))
+              (format "w69-l2-2b: Negative control - active defend-rush home breach clamps Terran W* < 68 (post=~a W*=~a)"
+                      (worker-expand-plan-posture plan-w69-tb)
+                      (worker-expand-plan-worker-target plan-w69-tb))))
+
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)
   (exit 1))

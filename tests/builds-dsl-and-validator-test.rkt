@@ -1585,6 +1585,54 @@
               "w67-p0-1-dsl8: PvT-ANTI-1BASE-PROXY [24 expand] does not lock out indefinitely past 200.0s"))
 
 ;; =============================================================================
+;; 13. Wave 69 Lane 4 (`W69-P1-4`): vc Post-Bailout Recovery Build Metadata
+;; =============================================================================
+(let ()
+  ;; 13a. tvp-1base-2gas-cyclone includes mid-push Supply Depot headroom, <=300s fallback/release,
+  ;;      and Bio-compatible handoff comp (Starport share <= 0.10).
+  (define cyc-pb (lookup-playbook-by-id 'tvp-1base-2gas-cyclone))
+  (define cyc-steps (bo-playbook-steps cyc-pb))
+  (define cyc-ho (bo-playbook-handoff cyc-pb))
+  (define cyc-cm (bo-playbook-cheese-meta cyc-pb))
+  (define cyc-depots (filter (lambda (s) (eq? (bo-step-target-sym s) 'supply-depot)) cyc-steps))
+  (define cyc-sp-step (findf (lambda (s) (eq? (bo-step-target-sym s) 'starport)) cyc-steps))
+  (define cyc-comp (bo-handoff-spec-base-comp cyc-ho))
+  (define cyc-sp-share (+ (hash-ref cyc-comp 'medivac 0.0) (hash-ref cyc-comp 'viking-fighter 0.0)))
+  (check-true (>= (length cyc-depots) 4)
+              "w69-p1-4-dsl1: tvp-1base-2gas-cyclone includes >= 4 Supply Depots for clean supply headroom")
+  (check-true (and cyc-sp-step
+                   (for/or ([ds (in-list cyc-depots)])
+                     (and (< (bo-step-index ds) (bo-step-index cyc-sp-step))
+                          (eq? (bo-trigger-kind (bo-step-trigger ds)) 'supply)
+                          (>= (bo-trigger-threshold (bo-step-trigger ds)) 28))))
+              "w69-p1-4-dsl2: tvp-1base-2gas-cyclone schedules mid-push Supply Depot ahead of Starport")
+  (check-true (<= (bo-handoff-spec-worker-cap-release-sec cyc-ho) 300.0)
+              "w69-p1-4-dsl3: tvp-1base-2gas-cyclone releases worker/base cap by 300.0s")
+  (check-true (<= (bo-cheese-meta-fallback-macro-sec cyc-cm) 300.0)
+              "w69-p1-4-dsl4: tvp-1base-2gas-cyclone fallback-sec <= 300.0s")
+  (check-eq (bo-cheese-meta-followup-build-id cyc-cm) 'TvP-REAPER-FE-3RAX-STIM
+            "w69-p1-4-dsl5: tvp-1base-2gas-cyclone follows up into TvP-REAPER-FE-3RAX-STIM")
+  (check-true (<= cyc-sp-share 0.11)
+              "w69-p1-4-dsl6: tvp-1base-2gas-cyclone handoff keeps Starport comp share <= 0.10")
+
+  ;; 13b. pvp-proxy-robo-immortal releases worker/base cap cleanly at <=285s (> 265s post-hit window)
+  ;;      and carries Blink/Charge/+1 Weapons upgrades into PvP-2GATE-EXPAND-BLINK-IMMORTAL.
+  (define robo-pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
+  (define robo-ho (bo-playbook-handoff robo-pb))
+  (define robo-cm (bo-playbook-cheese-meta robo-pb))
+  (check-true (and (> (bo-handoff-spec-worker-cap-release-sec robo-ho) 265.0)
+                   (<= (bo-handoff-spec-worker-cap-release-sec robo-ho) 285.0))
+              "w69-p1-4-dsl7: pvp-proxy-robo-immortal releases 22-Probe cap in (265..285s]")
+  (check-true (and (> (bo-cheese-meta-fallback-macro-sec robo-cm) 265.0)
+                   (<= (bo-cheese-meta-fallback-macro-sec robo-cm) 285.0))
+              "w69-p1-4-dsl8: pvp-proxy-robo-immortal fallback-sec in (265..285s]")
+  (check-eq (bo-cheese-meta-followup-build-id robo-cm) 'PvP-2GATE-EXPAND-BLINK-IMMORTAL
+            "w69-p1-4-dsl9: pvp-proxy-robo-immortal follows up into PvP-2GATE-EXPAND-BLINK-IMMORTAL")
+  (check-true (and (not (not (memq 'blink (bo-handoff-spec-upgrade-chain robo-ho))))
+                   (not (not (memq 'charge (bo-handoff-spec-upgrade-chain robo-ho)))))
+              "w69-p1-4-dsl10: pvp-proxy-robo-immortal handoff includes Blink + Charge upgrades"))
+
+;; =============================================================================
 ;; Summary & Exit Gate
 ;; =============================================================================
 

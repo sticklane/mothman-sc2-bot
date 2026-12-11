@@ -36,11 +36,11 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 22
-   #:release-at 390.0
+   #:release-at 285.0
    #:max-bases 1
-   #:comp ([immortal 0.45] [stalker 0.35] [adept 0.10] [warp-prism 0.10])
+   #:comp ([immortal 0.40] [stalker 0.35] [zealot 0.15] [warp-prism 0.10])
    #:tech-chain (robotics-facility twilight-council forge)
-   #:upgrades ())
+   #:upgrades (blink charge protoss-ground-weapons-1))
 
   #:cheese
   (#:worker-cap 22
@@ -51,5 +51,5 @@
    #:proxy-buildings (pylon robotics-facility gateway shield-battery)
    #:hit-trigger (#:min-combat-supply 16 #:min-sec 225.0 #:unit immortal #:upgrade #f)
    #:pull-workers 0
-   #:fallback-sec 390.0
+   #:fallback-sec 285.0
    #:followup PvP-2GATE-EXPAND-BLINK-IMMORTAL))

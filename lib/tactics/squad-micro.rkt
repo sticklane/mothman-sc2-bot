@@ -717,6 +717,28 @@
        (cdr stranded-cam-known-xy)]
       [else #f]))
   (define e-grid (frame-perception-enemy-all-grid fp))
+  (define main-sv-cam
+    (findf (lambda (sv) (and (eq? (squad-view-id sv) 'main-army) (pair? (squad-view-unit-tags sv))))
+           squad-views))
+  (define main-sv-sup
+    (if main-sv-cam (to-fl (squad-view-supply main-sv-cam) 0.0) 0.0))
+  (define main-active-battle-lock?
+    (and home-under-breach?
+         main-sv-cam
+         (let-values ([(mcx mcy) (squad-focus-xy fp main-sv-cam)])
+           (or (pair? (extract-live-hazards fp mcx mcy effects))
+               (for/or ([ee (in-list (fp-grid-query-radius e-grid mcx mcy 22.0))]) ; physics: <=22.0t active mid-map battle lock scan
+                 (define esym (fp-entry-sym ee))
+                 (and (not (hash-ref MICRO-ENDGAME-NOISE-SYMS esym #f))
+                      (let* ([raw-esym (uh-sym (fp-entry-unit ee))]
+                             [ep (lookup-sim-unit-profile (if (eq? raw-esym 'unknown) esym raw-esym))]
+                             [wr (flmax (sim-unit-profile-gnd-range ep) (sim-unit-profile-air-range ep))])
+                        (and (or (fl> wr 0.0)
+                                 (memq esym '(nydus-canal nydus-worm shield-battery spore-crawler spine-crawler
+                                              photon-cannon bunker planetary-fortress high-templar viper infestor
+                                              ghost raven disruptor disruptor-phased widow-mine-burrowed baneling)))
+                             (fl<= (dist2d mcx mcy (fp-entry-x ee) (fp-entry-y ee))
+                                   (flmax 19.0 (fl+ wr 3.5))))))))))) ; physics: max(19.0, weapon_rng + 3.5) mid-map battle contact
   (define combat-reqs
     (for/fold ([reqs '()]) ([sv (in-list squad-views)])
       (define sid (squad-view-id sv))
@@ -887,12 +909,26 @@
                       (and (not (eq? st 'stage))
                            (fl>= sq-val 1500.0) ; pro-data: >=1500.0 engaged allied army value
                            (fl>= local-armed-eval 1200.0)))))) ; pro-data: >=1200.0 engaged enemy army value excludes lone spotters
+         (define hd-local-intercept-glance?
+           (and (eq? sid 'home-defense)
+                home-under-breach?
+                main-sv-cam
+                (not high-stakes-caster-or-val?)
+                (or main-active-battle-lock?
+                    (and (fl>= main-sv-sup (fl* 1.5 (flmax 1.0 (to-fl (squad-view-supply sv) 0.0)))) ; governor-param: bounded local intercept subset (<0.67x main-army)
+                         (not (pair? hazards))
+                         (or (not has-armed-contact?)
+                             (fl< local-armed-eval 1200.0)))))) ; pro-data: <1200.0 local raid stays below 1.08 active battle lock
          (define-values (req-x req-y salience crisis? dwell)
            (cond
              [(and (eq? sid 'home-defense) home-under-breach?)
-              (if high-stakes-caster-or-val?
-                  (values cx cy 1.14 #t 36) ; governor-param: 1.14 / 36f high-stakes home battle protects 112f crisis dwell
-                  (values cx cy 1.08 #t 20))] ; governor-param: 1.08 (>0.98+0.08) urgent home breach crisis dwell
+              (cond
+                [high-stakes-caster-or-val?
+                 (values cx cy 1.14 #t 36)] ; governor-param: 1.14 / 36f high-stakes home battle protects 112f crisis dwell
+                [hd-local-intercept-glance?
+                 (values cx cy 0.87 #f 12)] ; governor-param: 0.87 (<1.08 battle lock) local drop/runby intercept glance
+                [else
+                 (values cx cy 1.08 #t 20)])] ; governor-param: 1.08 (>0.98+0.08) urgent home breach crisis dwell
              [live-contact-crisis?
               (if high-stakes-caster-or-val?
                   (values cx cy 1.14 #t 36) ; governor-param: 1.14 / 36f active caster / >=1500-val battle protects 112f dwell

@@ -20,6 +20,7 @@
    [20  orbital-command]
    [22  supply-depot]
    [@factory-techlab cyclone 4]
+   [29  supply-depot]
    [34  widow-mine 2]
    [38  starport])
 
@@ -35,10 +36,10 @@
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 24
-   #:release-at 390.0
+   #:release-at 300.0
    #:max-bases 1
-   #:comp ([cyclone 0.45] [marine 0.25] [widow-mine 0.15] [viking-fighter 0.15])
-   #:tech-chain (factory factory-techlab starport engineering-bay)
+   #:comp ([cyclone 0.45] [marine 0.30] [widow-mine 0.15] [medivac 0.10])
+   #:tech-chain (barracks-reactor factory factory-techlab starport engineering-bay)
    #:upgrades ())
 
   #:cheese
@@ -50,5 +51,5 @@
    #:proxy-buildings ()
    #:hit-trigger (#:min-combat-supply 14 #:min-sec 215.0 #:unit cyclone #:upgrade #f)
    #:pull-workers 0
-   #:fallback-sec 390.0
+   #:fallback-sec 300.0
    #:followup TvP-REAPER-FE-3RAX-STIM))

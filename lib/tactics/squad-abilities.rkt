@@ -832,11 +832,15 @@
                          (fl< u-hp-frac 0.99))))))
      (define viper-arc-retreat?
        (and (eq? usym 'viper)
-            (or (>= aa-in-arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT) ; physics: >=3 AA units target Viper inside air_range + 1.5t
-                (and (> aa-in-arc-cnt 0)
-                     (or (fl< u-en 75.0) ; physics: cast-spent Viper (<75e) inside AA arc
-                         (fl< u-hp-frac 0.65))) ; physics: damaged Viper (<65% HP) inside AA arc
-                lost-hp?)))
+            (if (and (fl>= u-en 125.0) ; physics: >=125e spell-ready Viper commits to PBomb/Abduct cast window unless near-lethal or <=6.8t
+                     (fl>= u-hp-frac 0.45) ; physics: >=67.5/150 HP survives 1 AA volley to finish cast
+                     (not (and nearest-arc-aa (fl<= (dist2d ux uy (fp-entry-x nearest-arc-aa) (fp-entry-y nearest-arc-aa)) 6.8))))
+                #f
+                (or (>= aa-in-arc-cnt FRAGILE-FLYER-AA-CLUSTER-RETREAT-COUNT) ; physics: >=3 AA units target Viper inside air_range + 1.5t
+                    (and (> aa-in-arc-cnt 0)
+                         (or (fl< u-en 75.0) ; physics: cast-spent Viper (<75e) inside AA arc
+                             (fl< u-hp-frac 0.65))) ; physics: damaged Viper (<65% HP) inside AA arc
+                    lost-hp?))))
      (define should-retreat?
        (and (not raven-commit-aa-exempt?)
             (case usym
