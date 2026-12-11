@@ -13,10 +13,7 @@
          racket/string
          "../sc2-common.rkt"
          "../sc2-game-constants.rkt"
-         (only-in "../sc2-geometry.rkt"
-                  snap-2x2-coord
-                  snap-3x3-coord)
-         "../sc2-combat-eval.rkt")
+         (only-in "../sc2-combat-eval.rkt" compute-kite-vector))
 
 (provide
  (struct-out tracked-order)
@@ -31,13 +28,10 @@
  order-ledger-unit-active-order
  order-ledger-unit-has-active-build?
  order-ledger-pending-count-for-type
- order-ledger-facility-busy?
  order-ledger-unit-in-attack-swing?
  order-ledger-order-equivalent?
  order-ledger-redundant-p2-reissue?
  order-ledger-reserve-build-site!
- order-ledger-resolve-build-coords!
- select-focus-fire-target
  compute-kite-vector)
 
 (struct tracked-order
@@ -327,11 +321,6 @@
                   hit))
             (compute-engine-order-target-symbol ab-id ab-sym)))
       (compute-engine-order-target-symbol ab-id ab-sym)))
-
-;; `step-issued-units` is stored as a mutable `hasheqv` (unit-id -> count on current step)
-;; so Reactor facilities (2 slots) are marked busy only after BOTH slots are filled.
-(define (ledger-get-step-counts-table ledger)
-  (in-progress-order-ledger-step-issued-units ledger))
 
 (define (normalize-in-progress-order-entry entry race-hint)
   (define default-th
@@ -758,33 +747,6 @@
             (+ (hash-ref t-counts canon 0) (hash-ref t-counts target-sym 0))))
       (hash-ref t-counts target-sym 0)))
 
-(define (order-ledger-facility-busy? ledger bldg-hash [_frame 0])
-  (define bid (hash-ref bldg-hash 'id 0))
-  (define prog (hash-ref bldg-hash 'build-progress 1.0))
-  (cond
-    [(or (< prog SC2-BUILD-COMPLETE-PROGRESS)
-         (hash-ref bldg-hash 'in-transit? #f)
-         (hash-ref bldg-hash 'flying? #f)
-         (and (sc2-structure-requires-pylon-power? (hash-ref bldg-hash 'type 'unknown))
-              (eq? (hash-ref bldg-hash 'powered? #t) #f)))
-     #t]
-    [else
-     (define order-cnt
-       (max (hash-ref bldg-hash 'order-count 0)
-            (length (hash-ref bldg-hash 'orders '()))))
-     (define addon-val (hash-ref bldg-hash 'addon #f))
-     (define addon-type (hash-ref bldg-hash 'addon-type #f))
-     (define addon-ready? (not (eq? (hash-ref bldg-hash 'addon-ready? #t) #f)))
-     (define has-reactor?
-       (and addon-ready?
-            (not (eq? addon-val 'addon-building))
-            (or (eq? addon-val 'reactor)
-                (memq addon-type '(barracks-reactor factory-reactor starport-reactor)))))
-     (define max-slots (if has-reactor? 2 1))
-     (define step-cnt
-       (hash-ref (in-progress-order-ledger-step-issued-units ledger) bid 0))
-     (>= (+ order-cnt step-cnt) max-slots)]))
-
 ;; Returns #t if combat unit `u` is currently in its weapon attack-point / backswing lock
 ;; or within its minimum commitment window so a new order should NOT cancel its shot!
 (define (order-ledger-unit-in-attack-swing? ledger u [frame 0])
@@ -914,161 +876,6 @@
    ledger
    (cons site (in-progress-order-ledger-reserved-sites ledger)))
   site)
-
-;; Ensures a proposed build coordinate `(x, y)` does not collide with any active
-;; `reserved-build-site`, `reserved-aabb`, expansion pad, or existing `ally-buildings`
-;; (using exact Chebyshev `sc2-structure-half-dims` + `aabb-overlaps?` and reserving
-;; `(bx + 2.5, by - 0.5)` East add-on pads for `barracks`/`factory`/`starport`),
-;; spiraling outward if needed and reserving the chosen site.
-(define (order-ledger-resolve-build-coords! ledger bldg-sym raw-x raw-y
-                                            [ally-bldgs '()]
-                                            [pos-frame 0]
-                                            [pos-clearance SC2-BUILD-SITE-MIN-CLEARANCE]
-                                            #:builder-id [builder-id 0]
-                                            #:frame [kw-frame #f]
-                                            #:clearance [kw-clearance #f]
-                                            #:expansion-pads [expansion-pads '()]
-                                            #:exact-wall-slot? [exact-wall-slot? #f]
-                                            #:reserved-aabbs [reserved-aabbs '()])
-  (define frame (or kw-frame pos-frame))
-  (define _unused-clearance (or kw-clearance pos-clearance))
-  (define sites (in-progress-order-ledger-reserved-sites ledger))
-  (define canon-bldg
-    (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
-  (define-values (cand-hw cand-hh)
-    (if (symbol? canon-bldg) (sc2-structure-half-dims canon-bldg) (values 1.5 1.5)))
-  (define is-townhall?
-    (or (memq bldg-sym SC2-TOWNHALL-STRUCTURE-SYMS)
-        (memq canon-bldg SC2-TOWNHALL-STRUCTURE-SYMS)))
-  (define is-3x3-addon-fac? (memq canon-bldg '(barracks factory starport)))
-  (define odd-footprint? (sc2-odd-footprint-structure? canon-bldg))
-  (define snap-fn (if odd-footprint? snap-3x3-coord snap-2x2-coord))
-
-  ;; Build exact Chebyshev AABB lists for physical footprints vs reserved Terran add-on pads
-  (define physical-aabbs '())
-  (define addon-pad-aabbs '())
-  (define (push-phys! box) (set! physical-aabbs (cons box physical-aabbs)))
-  (define (push-addon! box) (set! addon-pad-aabbs (cons box addon-pad-aabbs)))
-
-  (for ([r (in-list (if (list? reserved-aabbs) reserved-aabbs '()))]
-        #:when (and (reserved-aabb? r)
-                    (or (<= (reserved-aabb-expires-frame r) 0)
-                        (> (reserved-aabb-expires-frame r) frame))))
-    (if (eq? (reserved-aabb-kind r) 'addon-pad)
-        (push-addon! r)
-        (push-phys! r)))
-
-  (for ([s (in-list sites)])
-    (define sx (reserved-build-site-x s))
-    (define sy (reserved-build-site-y s))
-    (define raw-st (reserved-build-site-bldg-sym s))
-    (define stype (if (symbol? raw-st) (sc2-canonical-structure-sym raw-st) raw-st))
-    (define-values (shw shh)
-      (if (symbol? stype) (sc2-structure-half-dims stype) (values 1.5 1.5)))
-    (define exp-f (reserved-build-site-expires-frame s))
-    (when (<= frame exp-f)
-      (push-phys! (reserved-aabb sx sy shw shh 'reserved-site (reserved-build-site-builder-id s) exp-f))
-      (when (memq stype '(barracks factory starport))
-        (push-addon! (reserved-aabb (+ sx SC2-TERRAN-ADDON-OFFSET-X)
-                                    (+ sy SC2-TERRAN-ADDON-OFFSET-Y)
-                                    1.0 1.0 'addon-pad (reserved-build-site-builder-id s) exp-f)))))
-
-  (for ([b (in-list (if (list? ally-bldgs) ally-bldgs '()))]
-        #:when (hash? b))
-    (define raw-bt (hash-ref b 'type #f))
-    (define flying?
-      (or (memq raw-bt '(barracks-flying factory-flying starport-flying
-                         command-center-flying orbital-command-flying
-                         spine-crawler-uprooted spore-crawler-uprooted))
-          (eq? (hash-ref b 'flying? #f) #t)
-          (eq? (hash-ref b 'is-flying #f) #t)))
-    (unless flying?
-      (define bx (exact->inexact (hash-ref b 'x 0.0)))
-      (define by (exact->inexact (hash-ref b 'y 0.0)))
-      (define btype (if (symbol? raw-bt) (sc2-canonical-structure-sym raw-bt) raw-bt))
-      (define-values (bhw bhh)
-        (if (symbol? btype) (sc2-structure-half-dims btype) (values 1.5 1.5)))
-      (define bid (hash-ref b 'id 0))
-      (push-phys! (reserved-aabb bx by bhw bhh 'ally-bldg bid 0))
-      (when (memq btype '(barracks factory starport))
-        (push-addon! (reserved-aabb (+ bx SC2-TERRAN-ADDON-OFFSET-X)
-                                    (+ by SC2-TERRAN-ADDON-OFFSET-Y)
-                                    1.0 1.0 'addon-pad bid 0)))))
-
-  (define (overlaps-phys? cx cy hw hh)
-    (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) physical-aabbs))
-
-  (define (overlaps-addon-pad? cx cy hw hh)
-    (ormap (lambda (b) (aabb-overlaps? cx cy hw hh b)) addon-pad-aabbs))
-
-  (define (overlaps-expansion-pad? cx cy)
-    (and (not is-townhall?)
-         (list? expansion-pads)
-         (ormap (lambda (p)
-                  (define-values (ok? px py)
-                    (cond
-                      [(and (pair? p) (real? (car p)) (real? (cdr p)))
-                       (values #t (exact->inexact (car p)) (exact->inexact (cdr p)))]
-                      [(and (pair? p) (real? (car p)) (pair? (cdr p)) (real? (cadr p)))
-                       (values #t (exact->inexact (car p)) (exact->inexact (cadr p)))]
-                      [(hash? p)
-                       (values #t
-                               (exact->inexact (hash-ref p 'x -999.0))
-                               (exact->inexact (hash-ref p 'y -999.0)))]
-                      [(reserved-aabb? p)
-                       (values #t (reserved-aabb-cx p) (reserved-aabb-cy p))]
-                      [else (values #f 0.0 0.0)]))
-                  (and ok?
-                       (< (max (abs (- cx px)) (abs (- cy py))) 4.5)))
-                expansion-pads)))
-
-  (define (in-playable-bounds? cx cy)
-    (and (>= cx SC2-MAP-PLAYABLE-MIN-COORD) (<= cx SC2-MAP-PLAYABLE-MAX-COORD)
-         (>= cy SC2-MAP-PLAYABLE-MIN-COORD) (<= cy SC2-MAP-PLAYABLE-MAX-COORD)))
-
-  (define (spot-free? cx cy)
-    (define new-ax (+ cx SC2-TERRAN-ADDON-OFFSET-X))
-    (define new-ay (+ cy SC2-TERRAN-ADDON-OFFSET-Y))
-    (and (in-playable-bounds? cx cy)
-         (not (overlaps-expansion-pad? cx cy))
-         (not (overlaps-phys? cx cy cand-hw cand-hh))
-         (not (overlaps-addon-pad? cx cy cand-hw cand-hh))
-         (or (not is-3x3-addon-fac?)
-             exact-wall-slot?
-             (and (in-playable-bounds? new-ax new-ay)
-                  (not (overlaps-expansion-pad? new-ax new-ay))
-                  (not (overlaps-phys? new-ax new-ay 1.0 1.0))
-                  (not (overlaps-addon-pad? new-ax new-ay 1.0 1.0))))))
-
-  (cond
-    ;; Exact ramp/choke wall slot: preserve `(raw-x, raw-y)` unchanged if physically non-overlapping!
-    [(and exact-wall-slot?
-          (in-playable-bounds? raw-x raw-y)
-          (not (overlaps-expansion-pad? (exact->inexact raw-x) (exact->inexact raw-y)))
-          (not (overlaps-phys? (exact->inexact raw-x) (exact->inexact raw-y) cand-hw cand-hh)))
-     (order-ledger-reserve-build-site! ledger canon-bldg raw-x raw-y builder-id frame)
-     (values raw-x raw-y)]
-    [else
-     (define x0 (snap-fn raw-x))
-     (define y0 (snap-fn raw-y))
-     (define-values (chosen-x chosen-y)
-       (if (spot-free? x0 y0)
-           (values x0 y0)
-           (let search ([r 3.0])
-             (if (> r 18.0)
-                 (values x0 y0)
-                 (let ([found
-                        (for*/first ([dx (in-list (list 0.0 r (- r)))]
-                                     [dy (in-list (list 0.0 r (- r)))]
-                                     #:when (and (or (not (zero? dx)) (not (zero? dy)))
-                                                 (spot-free? (snap-fn (+ x0 dx))
-                                                             (snap-fn (+ y0 dy)))))
-                          (cons (snap-fn (+ x0 dx)) (snap-fn (+ y0 dy))))])
-                   (if found
-                       (values (car found) (cdr found))
-                       (search (+ r 3.0))))))))
-     (order-ledger-reserve-build-site! ledger canon-bldg chosen-x chosen-y builder-id frame)
-     (values chosen-x chosen-y)]))
 
 ;; O(1) sub-tile P2 move/attack re-issue deduplication helper.
 ;; physics: 8f = 0.36s command latch & 0.75t^2 = 0.5625 sub-tile jitter threshold

@@ -600,17 +600,18 @@
   (define nat-y (safe-real (dyn-hash-ref sanitized-obs 'natural-y (cdr default-nat)) (cdr default-nat)))
   (define default-door (compute-default-ramp-xy nat-x nat-y enemy-x enemy-y 8.0))
   (define explicit-door (parse-pt-pair (dyn-hash-ref sanitized-obs 'door-pos #f) (car default-door) (cdr default-door)))
+  (define raw-wdoor-x (dyn-hash-ref sanitized-obs 'wall-door-x (dyn-hash-ref sanitized-obs 'door-x #f)))
+  (define raw-wdoor-y (dyn-hash-ref sanitized-obs 'wall-door-y (dyn-hash-ref sanitized-obs 'door-y #f)))
+  (define has-explicit-xy? : Boolean (and (real? raw-wdoor-x) (real? raw-wdoor-y)))
   (define door-x
     (cond
       [explicit-door (car explicit-door)]
-      [(dyn-hash-has-key? sanitized-obs 'wall-door-x)
-       (safe-real (dyn-hash-ref sanitized-obs 'wall-door-x (car default-door)) (car default-door))]
+      [has-explicit-xy? (safe-real raw-wdoor-x (car default-door))]
       [else (car default-door)]))
   (define door-y
     (cond
       [explicit-door (cdr explicit-door)]
-      [(dyn-hash-has-key? sanitized-obs 'wall-door-y)
-       (safe-real (dyn-hash-ref sanitized-obs 'wall-door-y (cdr default-door)) (cdr default-door))]
+      [has-explicit-xy? (safe-real raw-wdoor-y (cdr default-door))]
       [else (cdr default-door)]))
 
   (define raw-ws (dyn-list (dyn-hash-ref sanitized-obs 'wall-slots '())))
@@ -638,13 +639,13 @@
     (and (pair? enemy-units)
          (fast-runby-within-15? enemy-units door-x door-y wall-slots)))
 
-  ;; Persistent PvZ natural doorway `'door-guard` (`priority = 90`) lease (< 450s, 0 Roach/Ravager/Hydra/Lurker,
-  ;; unsealed Protoss wall present), active regardless of `runby-threat?` so Speedlings never beat the walk-back!
+  ;; Persistent PvZ/PvP natural doorway `'door-guard` (`priority = 90`) lease (< 450s, 0 ranged wall-breakers,
+  ;; unsealed Protoss wall present), active regardless of `runby-threat?` so Speedlings/Adepts never beat the walk-back!
   (define our-protoss? : Boolean
-    (or (eq? (dyn-symbol (dyn-hash-ref sanitized-obs 'our-race
-                                       (dyn-hash-ref sanitized-obs 'race 'unknown))
-                         'unknown)
-             'Protoss)
+    (or (not (not (memq (dyn-symbol (dyn-hash-ref sanitized-obs 'our-race
+                                                  (dyn-hash-ref sanitized-obs 'race 'unknown))
+                                    'unknown)
+                        '(Protoss protoss))))
         (fast-units-have-any-type? ally-bldgs '(nexus gateway warp-gate cybernetics-core pylon))))
   (define enemy-zerg? : Boolean
     (or (not (not (memq (dyn-symbol (dyn-hash-ref sanitized-obs 'enemy-race
@@ -653,6 +654,13 @@
                         '(Zerg zerg))))
         (fast-units-have-any-type? enemy-units '(drone zergling baneling queen roach ravager hydralisk overlord overseer))
         (fast-units-have-any-type? enemy-bldgs '(hatchery lair hive spawning-pool extractor))))
+  (define enemy-protoss? : Boolean
+    (or (not (not (memq (dyn-symbol (dyn-hash-ref sanitized-obs 'enemy-race
+                                                  (dyn-hash-ref sanitized-obs 'effective-enemy-race 'unknown))
+                                    'unknown)
+                        '(Protoss protoss))))
+        (fast-units-have-any-type? enemy-units '(probe zealot adept adept-phase-shift stalker sentry immortal archon dark-templar high-templar warp-prism))
+        (fast-units-have-any-type? enemy-bldgs '(nexus gateway warp-gate cybernetics-core pylon))))
   (define has-protoss-wall-bldg? : Boolean
     (fast-units-have-any-type? ally-bldgs '(gateway warp-gate cybernetics-core forge photon-cannon shield-battery)))
   (define door-sealed-by-bldg? : Boolean
@@ -666,10 +674,11 @@
     (not (fast-units-have-any-type?
           enemy-units
           '(roach roach-burrowed ravager hydralisk hydralisk-burrowed
-            lurker lurker-mp lurker-burrowed lurker-mp-burrowed))))
+            lurker lurker-mp lurker-burrowed lurker-mp-burrowed
+            colossus disruptor disruptor-phased))))
   (define pvz-persistent-door-guard? : Boolean
     (and our-protoss?
-         enemy-zerg?
+         (or enemy-zerg? enemy-protoss?)
          has-protoss-wall-bldg?
          (not door-sealed-by-bldg?)
          (< frame (SC2-SECONDS->FRAMES 450.0))
@@ -764,7 +773,7 @@
        ;;    doorway exists and no depot covered or sealed the ramp/doorway
        (define actual-wall-near-door? : Boolean
          (or (not (not explicit-door))
-             (dyn-hash-has-key? sanitized-obs 'wall-door-x)
+             has-explicit-xy?
              (pair? wall-slots)
              (for/or : Boolean ([b (in-list ally-bldgs)])
                (and (hash? b)
@@ -830,10 +839,19 @@
            (define py (safe-real (dyn-hash-ref best-plug 'y base-y) base-y))
            (hash-set! used-ids pid #t)
            (define step-aside-ttl : Integer (SC2-SECONDS->FRAMES 1.07))
-           (define zero-enemies-14? : Boolean (not (ground-enemy-within? door-x door-y 14.0)))
+           (define step-aside-rearm-cd : Integer (SC2-SECONDS->FRAMES 2.14))
+           (define zero-runby-within-11? : Boolean (not (ground-enemy-within? door-x door-y 11.0))) ; physics: 11.0t runby/shade snap-back horizon
+           (unless zero-runby-within-11?
+             (hash-remove! *pvz-door-step-aside-until* pid))
+           (define prev-step-rec (hash-ref *pvz-door-step-aside-until* pid (lambda () #f)))
+           (define can-start-new-step-aside? : Boolean
+             (or (not prev-step-rec)
+                 (< frame (car prev-step-rec))
+                 (>= frame (+ (cdr prev-step-rec) step-aside-rearm-cd))))
            (define large-unleased-transiting? : Boolean
              (and pvz-persistent-door-guard?
-                  zero-enemies-14?
+                  zero-runby-within-11?
+                  can-start-new-step-aside?
                   (for/or : Boolean ([u (in-list ally-units)])
                     (and (hash? u)
                          (let ([uid (safe-exact-int (dyn-hash-ref u 'id 0) 0)]
@@ -853,7 +871,7 @@
              (hash-set! *pvz-door-step-aside-until* pid (cons frame (+ frame step-aside-ttl))))
            (define step-aside-active? : Boolean
              (and pvz-persistent-door-guard?
-                  zero-enemies-14?
+                  zero-runby-within-11?
                   (let ([rec (hash-ref *pvz-door-step-aside-until* pid (lambda () #f))])
                     (and rec (>= frame (car rec)) (< frame (cdr rec))))))
            (cond

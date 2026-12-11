@@ -18107,24 +18107,6 @@
                               [(Protoss) '(robotics-facility robotics-bay stargate fleet-beacon twilight-council templar-archive dark-shrine)]
                               [else      '(factory starport armory ghost-academy fusion-core)]))])
         (> (count-equivalent-structures lt-fl ts) 0))))
-  (define splash-filler-supply-reserve
-    (if (and active-gas-harvesting-flush?
-             (not (gas-starved-mineral-flush?))
-             has-t23-tech-flush?
-             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
-             (> theta-splash 0.0))
-        (inexact->exact
-         (round (clamp-fl (* theta-splash 0.18 (exact->inexact SC2-MAX-SUPPLY))
-                          0.0
-                          (* 0.14 (exact->inexact SC2-MAX-SUPPLY))))) ; physics: splash-proportional supply headroom below SC2-MAX-SUPPLY
-        0))
-  (define (splash-larva-headroom-for open-lv)
-    (if (> splash-filler-supply-reserve 0)
-        (min open-lv
-             (max 1 (inexact->exact
-                     (ceiling (* (clamp-fl (* 0.65 theta-splash) 0.0 0.55)
-                                 (exact->inexact open-lv)))))) ; physics: keep splash-proportional Larva fraction for gas units
-        0))
   (define (active-hive-t3-guard-sym)
     (define (com-cnt sym)
       (for/sum ([rq (in-list (ledger-committed-requests ledger))] #:when (eq? (ledger-request-id rq) sym))
@@ -18158,6 +18140,36 @@
                  (or zerg-hive-broodlord-escalation? (>= (ht-fl comp-mix 'brood-lord 0.0) 0.12)))
             'greater-spire]
            [else #f])))
+  (define (unguarded-larva-sink-gas)
+    (define gs (active-hive-t3-guard-sym))
+    (define gn (and gs (lookup-sc2-tech-node gs)))
+    (max 0 (- (resource-ledger-avail-gas ledger)
+              (if gn (sc2-tech-node-gas-cost gn) 0))))
+  (define high-min-unguarded-gas-dry?
+    (and (>= (resource-ledger-avail-min ledger) 750) ; physics: >= 750M post-Step-6 surplus prevents >= 1200M mineral stall
+         (< (unguarded-larva-sink-gas) 75))) ; physics: < 75G unguarded Vespene cannot fund gas-larva wave
+  (define splash-filler-supply-reserve
+    (if (and active-gas-harvesting-flush?
+             (not (gas-starved-mineral-flush?))
+             has-t23-tech-flush?
+             (not (and suspect-corner-float? (< ally-flyer-aa-sup 8.0)))
+             (> theta-splash 0.0))
+        (let ([raw-sp-resv
+               (inexact->exact
+                (round (clamp-fl (* theta-splash 0.18 (exact->inexact SC2-MAX-SUPPLY))
+                                 0.0
+                                 (* 0.14 (exact->inexact SC2-MAX-SUPPLY)))))]) ; physics: splash-proportional supply headroom below SC2-MAX-SUPPLY
+          (if high-min-unguarded-gas-dry?
+              (min raw-sp-resv 15) ; physics: 15 supply headroom (185/200) prevents sub-185 >=1200M mineral stall while blocking >=185 splash feeds
+              raw-sp-resv))
+        0))
+  (define (splash-larva-headroom-for open-lv)
+    (if (> splash-filler-supply-reserve 0)
+        (min open-lv
+             (max 1 (inexact->exact
+                     (ceiling (* (clamp-fl (* 0.65 theta-splash) 0.0 0.55)
+                                 (exact->inexact open-lv)))))) ; physics: keep splash-proportional Larva fraction for gas units
+        0))
   (define (above-target-zero-gas-filler-status u-sym u-node)
     (define filler-0g?
       (and u-node (= (sc2-tech-node-gas-cost u-node) 0) (memq u-sym '(zergling zealot marine hellion))))
@@ -18237,15 +18249,15 @@
                                     (and zvp-anti-splash-ling-block-main?
                                          ready-gas-larva-sink?
                                          (or (< (resource-ledger-avail-min ledger) 900) ; physics: W61-P0-2B < 900M avoids dumping Larvae into Zerglings vs ZvP Archon/Colossus/Immortal (#5188712)
-                                             (>= (resource-ledger-avail-gas ledger) 50))) ; physics: >= 50G routes Larvae to Hydralisks/Lurkers/Corruptors
+                                             (>= (unguarded-larva-sink-gas) 50))) ; physics: >= 50G unguarded routes Larvae to Hydralisks/Lurkers/Corruptors
                                     (and zvz-enemy-rhl-anti-ling-main?
                                          ready-gas-larva-sink?
                                          (not (and (< (resource-ledger-g-rate-sec ledger) 0.5) ; physics: W62-P0-2C block ZvZ Larva Zergling flushes whenever gas flows (#5189241)
                                                    (>= (resource-ledger-avail-min ledger) 1500)))) ; physics: only permit mineral overflow if 0 gas income & >= 1500M bank
                                     (and (>= enemy-pf-cnt-pre 1.0)
                                          ready-gas-larva-sink?
-                                         (or (< (resource-ledger-avail-min ledger) 900) ; physics: <900M avoids dumping Larvae into Zerglings vs PF while Roach/Hydra ready
-                                             (>= (resource-ledger-avail-gas ledger) 75)) ; physics: >=900M with <75G gas-starved overflow drains excess minerals cleanly
+                                         (or (< (resource-ledger-avail-min ledger) 750) ; physics: <750M post-Step-6 avoids dumping Larvae into Zerglings vs PF while Roach/Hydra ready
+                                             (>= (unguarded-larva-sink-gas) 75)) ; physics: >=750M post-Step-6 with <75G unguarded overflow drains excess minerals cleanly
                                          (< (ht-fl comp-mix 'zergling 0.0) 0.08))))) ; physics: stop dumping Larvae into Zerglings vs Planetary Fortress when Roach/Hydra ready
                       (or (not (eq? flush-u 'corruptor))
                           (< (count-equivalent-units units 'corruptor) corruptor-max-cnt))
@@ -18278,7 +18290,8 @@
                       lv-open0)
                   hive-lv-guard)))
       (define splash-min-hold
-        (if (and fl-0g? fl-above? (> splash-filler-supply-reserve 0) ready-gas-larva-sink?)
+        (if (and fl-0g? fl-above? (> splash-filler-supply-reserve 0) ready-gas-larva-sink?
+                 (not high-min-unguarded-gas-dry?))
             (inexact->exact (round (* theta-splash 550.0))) ; physics: splash-proportional mineral buffer avoids sub-600M 0G Ling bleed
             0))
       (define eff-avail-m
@@ -18443,13 +18456,14 @@
                                          (< (ht-fl comp-mix 'zergling 0.0) 0.05)) ; physics: stop dumping banked minerals into Zerglings vs Cannon+Tempest walls
                                     (and zvp-anti-splash-ling-block-main?
                                          ready-gas-larva-sink?
-                                         (>= (resource-ledger-avail-gas ledger) 50)) ; physics: W61-P0-2B >= 50G avoids dumping Zerglings into ZvP Archon/Colossus/Immortal (#5188712)
+                                         (>= (unguarded-larva-sink-gas) 50)) ; physics: W61-P0-2B >= 50G unguarded avoids dumping Zerglings into ZvP Archon/Colossus/Immortal (#5188712)
                                     (and zvz-enemy-rhl-anti-ling-main?
                                          ready-gas-larva-sink?
                                          (not (and (< (resource-ledger-g-rate-sec ledger) 0.5) ; physics: W62-P0-2C block ZvZ mineral-dump Zergling flushes whenever gas flows (#5189241)
                                                    (>= (resource-ledger-avail-min ledger) 1500)))) ; physics: only permit mineral overflow if 0 gas income & >= 1500M bank
                                     (and (>= enemy-pf-cnt-pre 1.0)
                                          ready-gas-larva-sink?
+                                         (>= (unguarded-larva-sink-gas) 75) ; physics: < 75G unguarded gas flushes >= 1200M mineral surplus while keeping Hive T3 guard
                                          (< (ht-fl comp-mix 'zergling 0.0) 0.08))))) ; physics: stop dumping banked minerals into Zerglings vs Planetary Fortress
                       (not (and (eq? bu 'brood-lord) zvt-mass-viking-pivot-main?)) ; physics: W66-P1-4 never flush Brood Lords into >= 14 Vikings (#5187393)
                       (or (not (eq? bu 'corruptor))

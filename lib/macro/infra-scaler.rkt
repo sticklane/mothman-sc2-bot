@@ -1207,7 +1207,7 @@
            (< have-rx target-rx)
            (or (< have-rx have-tl) ; physics: balance Reactor count up to TechLab count before adding more TechLabs
                (and tvp-scouted-zero-ht-addon?
-                    (< have-rx 2))))) ; pro-data: reach >= 2 BarracksReactors before adding 2nd TechLab vs 0-HT Protoss
+                    (<= have-rx have-tl))))) ; pro-data: keep Reactor >= TechLab at every step vs 0-HT Protoss
     (when (and (or handoff-active? allow-reaper-fac-addon-preho?)
                (> n-naked-rdy 0)
                (not (slot-has-active-reservation? ledger bare-slot)))

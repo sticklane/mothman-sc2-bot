@@ -22,9 +22,7 @@
          (prefix-in geo: (except-in "sc2-geometry.rkt" aabb-overlaps?))
          (prefix-in pathing: "sc2-pathing.rkt")
          (prefix-in placement: "sc2-placement.rkt")
-         (prefix-in combat: "sc2-combat-eval.rkt")
          "sc2-logging.rkt"
-         "perception-grid.rkt"
          "perception/frame-perception.rkt"
          "sc2-placement.rkt"
          "sc2-combat-eval.rkt"
@@ -446,7 +444,7 @@
                       cheese-phase followup-frame edge-detected?
                       commit-enemy-val-lost bo-seeded-spec-id
                       cannon-wall-spots cannon-wall-idx proxy-battery-xy
-                      nydus-perch-xy bunker-choke-xy
+                      nydus-perch-xy nydus-worm-xy bunker-choke-xy proxy-spine-xy
                       proxy-xy-used-exps? proxy-xy-used-bfs?
                       prev-wounded-enemy-wids enemy-workers-killed-est
                       sig-unit-spawned? cheese-traded-or-stabilized?
@@ -858,11 +856,71 @@
                                          SC2-DEFAULT-ENEMY-BASE-Y)))
      (define home-xy-sync (cons base-x-sync base-y-sync))
      (define nat-xy-sync (cons nat-x-sync nat-y-sync))
-     (define proxy-spec? (not (eq? (cheese-build-spec-proxy-kind cspec) 'none)))
+     (define enemy-nat-x0
+       (exact->inexact
+        (fast-finite-real (hash-ref obs 'enemy-natural-x
+                                    (hash-ref obs 'enemy-expand-x
+                                              (hash-ref obs 'enemy-exp-x enemy-x-sync)))
+                          enemy-x-sync)))
+     (define enemy-nat-y0
+       (exact->inexact
+        (fast-finite-real (hash-ref obs 'enemy-natural-y
+                                    (hash-ref obs 'enemy-expand-y
+                                              (hash-ref obs 'enemy-exp-y enemy-y-sync)))
+                          enemy-y-sync)))
+     (define mgrids-sync (hash-ref obs 'map-grids #f))
+     (define mps-sync
+       (let ([ms (hash-ref obs 'mineral-patches '())])
+         (if (list? ms) ms '())))
+     (define pkind-sync (cheese-build-spec-proxy-kind cspec))
+     (define pbldgs-sync (cheese-build-spec-proxy-buildings cspec))
+     (when (and (hash? mgrids-sync)
+                (eq? pkind-sync 'nydus-main)
+                (not (hash-ref cst 'nydus-perch-xy #f)))
+       (define nsol
+         (placement:solve-nydus-main-corner-spot
+          mgrids-sync mgrids-sync mgrids-sync
+          (cons enemy-x-sync enemy-y-sync)
+          (cons enemy-nat-x0 enemy-nat-y0)
+          #:minerals mps-sync))
+       (when (hash? nsol)
+         (define wpt (hash-ref nsol 'worm-pt #f))
+         (define ppt (hash-ref nsol 'overlord-perch-pt #f))
+         (when (pair? ppt) (hash-set! cst 'nydus-perch-xy ppt))
+         (when (pair? wpt)
+           (hash-set! cst 'nydus-worm-xy wpt)
+           (unless (hash-ref cst 'proxy-xy-resolved #f)
+             (hash-set! cst 'proxy-xy wpt)))))
+     (when (and (hash? mgrids-sync)
+                (memq 'bunker pbldgs-sync)
+                (not (hash-ref cst 'bunker-choke-xy #f)))
+       (define bpt
+         (placement:solve-bunker-choke-spot
+          mgrids-sync mgrids-sync mgrids-sync mgrids-sync
+          (cons enemy-x-sync enemy-y-sync)
+          (cons enemy-nat-x0 enemy-nat-y0)
+          home-xy-sync
+          #:minerals mps-sync))
+       (when (pair? bpt)
+         (hash-set! cst 'bunker-choke-xy bpt)))
+     (when (and (hash? mgrids-sync)
+                (memq 'spine-crawler pbldgs-sync)
+                (not (hash-ref cst 'proxy-spine-xy #f)))
+       (define spt
+         (placement:solve-spine-creep-spot
+          mgrids-sync mgrids-sync mgrids-sync
+          (cons enemy-x-sync enemy-y-sync)
+          (cons enemy-nat-x0 enemy-nat-y0)
+          home-xy-sync
+          #:minerals mps-sync))
+       (when (pair? spt)
+         (hash-set! cst 'proxy-spine-xy spt)))
+     (define proxy-spec? (not (eq? pkind-sync 'none)))
      (when (and proxy-spec? (not (pair? (hash-ref cst 'proxy-xy #f))))
        (hash-set! cst 'proxy-xy
-                  (cons (fl+ base-x-sync (fl* 0.62 (fl- enemy-x-sync base-x-sync))) ; physics: 62% forward proxy anchor
-                        (fl+ base-y-sync (fl* 0.62 (fl- enemy-y-sync base-y-sync)))))) ; physics: 62% forward proxy anchor
+                  (or (and (eq? pkind-sync 'nydus-main) (hash-ref cst 'nydus-worm-xy #f))
+                      (cons (fl+ base-x-sync (fl* 0.62 (fl- enemy-x-sync base-x-sync))) ; physics: 62% forward proxy anchor
+                            (fl+ base-y-sync (fl* 0.62 (fl- enemy-y-sync base-y-sync))))))) ; physics: 62% forward proxy anchor
      (define pxy0 (hash-ref cst 'proxy-xy #f))
      (define all-ally-bldgs-sync (cheese-collect-all-ally-structures obs))
      (define placed-fwd-bldgs
@@ -1945,12 +2003,11 @@
           320)) ; pro-data: Spec 03 Section 3.1 mean EPM cap <= 320
     (set-live-bot-runtime-posture! rt def-post)
     (set-live-bot-runtime-posture-history! rt (list def-post))
-    (set-live-bot-runtime-perception! rt (make-perception-grid))
+    (set-live-bot-runtime-perception! rt #f)
     (set-live-bot-runtime-mastermind! rt (make-mastermind-state eff-race eff-pers))
     (set-live-bot-runtime-mirror-mind! rt (make-mirror-mind-state #:our-race eff-race))
     (set-live-bot-runtime-ledger! rt #f)
-    (set-live-bot-runtime-cast-limiter! rt
-      (make-ability-cast-limiter #:max-per-frame 2 #:refractory-frames 16))
+    (set-live-bot-runtime-cast-limiter! rt #f)
     (set-live-bot-runtime-cortex! rt
       (vector prof-sym SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y epm-cap))
     (let ([uct (live-bot-runtime-used-creep-tumors rt)])
@@ -2032,7 +2089,6 @@
 (define UNIT-DETECTOR-SYM-CACHE (make-hasheq))
 (define CANON-STRUCT-CACHE (make-hasheq))
 (define CANON-UNIT-CACHE (make-hasheq))
-(define UNIT-COMBAT-STATS-CACHE (make-hasheq))
 
 (define ZERG-SHALLOW-BURROW-SET
   (hasheq 'roach-burrowed #t 'infestor-burrowed #t 'lurker-burrowed #t 'lurker-mp-burrowed #t
@@ -2097,13 +2153,6 @@
               (hash-set! CANON-UNIT-CACHE sym c)
               c)))
       'unknown))
-
-(define (fast-unit-combat-stats sym)
-  (let ([v (hash-ref UNIT-COMBAT-STATS-CACHE sym #f)])
-    (or v
-        (let ([c (sc2-unit-combat-stats sym)])
-          (hash-set! UNIT-COMBAT-STATS-CACHE sym c)
-          c))))
 
 (define (unit-total-hp-and-shield u [default-hp SC2-DRONE-MAX-HP])
   (if (not (eq? (hash-ref u 'hull-hp RUNTIME-MISSING) RUNTIME-MISSING))
@@ -2440,12 +2489,12 @@
      eff-race
      post
      (list post)
-     (make-perception-grid)
+     #f
      (make-mastermind-state eff-race pers)
      (make-mirror-mind-state #:our-race eff-race)
      doctrine
      #f
-     (make-ability-cast-limiter #:max-per-frame 2 #:refractory-frames 16)
+     #f
      (vector prof-sym SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y epm-cap)
      (mutable-set)
      (make-hasheq)
@@ -3204,7 +3253,7 @@
 
 (define (step-layer1-perception! rt raw-obs
                                  #:sanitized? [sanitized? #f]
-                                 #:skip-legacy-grid? [skip-legacy-grid? #f])
+                                 #:skip-legacy-grid? [_skip-legacy-grid? #t])
   (define obs (if sanitized? raw-obs (sanitize-obs-hash raw-obs)))
   (define frame (hash-ref obs 'frame 0))
   (define resolved-race (detect-actual-race-from-obs obs (live-bot-runtime-actual-race rt)))
@@ -3225,60 +3274,6 @@
                (not (eq? (bot-personality-name cur-pers)
                          (bot-personality-name target-pers))))
       (set-mastermind-state-personality! (live-bot-runtime-mastermind rt) target-pers)))
-  (define (finite-nonneg-coord? v)
-    (if (flonum? v)
-        (and (fl>= v 0.0) (fl= (fl- v v) 0.0))
-        (and (real? v) (>= v 0) (= (- v v) 0))))
-  (define ally-units
-    (let ([raw (hash-ref obs 'ally-units '())])
-      (let loop ([rem raw])
-        (cond
-          [(null? rem) raw]
-          [(let ([u (car rem)])
-             (and (hash? u)
-                  (not (and (finite-nonneg-coord? (hash-ref u 'x #f))
-                            (finite-nonneg-coord? (hash-ref u 'y #f))))))
-           (map (lambda (u)
-                  (if (hash? u)
-                      (let ([ux (hash-ref u 'x #f)]
-                            [uy (hash-ref u 'y #f)])
-                        (if (and (finite-nonneg-coord? ux) (finite-nonneg-coord? uy))
-                            u
-                            (let ([nx (safe-nonneg-int ux 32)]
-                                  [ny (safe-nonneg-int uy 32)])
-                              (if (and (eqv? ux nx) (eqv? uy ny))
-                                  u
-                                  (hash-set (hash-set u 'x nx) 'y ny)))))
-                      u))
-                raw)]
-          [else (loop (cdr rem))]))))
-  (define enemy-units
-    (let ([raw (hash-ref obs 'enemy-units '())])
-      (let loop ([rem raw])
-        (cond
-          [(null? rem) raw]
-          [(let ([u (car rem)])
-             (and (hash? u)
-                  (not (and (finite-nonneg-coord? (hash-ref u 'x #f))
-                            (finite-nonneg-coord? (hash-ref u 'y #f))))))
-           (map (lambda (u)
-                  (if (hash? u)
-                      (let ([ux (hash-ref u 'x #f)]
-                            [uy (hash-ref u 'y #f)])
-                        (if (and (finite-nonneg-coord? ux) (finite-nonneg-coord? uy))
-                            u
-                            (let ([nx (safe-nonneg-int ux 160)]
-                                  [ny (safe-nonneg-int uy 160)])
-                              (if (and (eqv? ux nx) (eqv? uy ny))
-                                  u
-                                  (hash-set (hash-set u 'x nx) 'y ny)))))
-                      u))
-                raw)]
-          [else (loop (cdr rem))]))))
-  (define visible-sectors (hash-ref obs 'visible-sectors '(0 1 2 3)))
-  ;; Loop 64 P0 #0 (`#1738`): Hoist Opponent World Model into Layer 1 Perception BEFORE
-  ;; `step-layer1c-mirror-mind!` so Mirror Mind consumes fresh same-frame opponent beliefs
-  ;; (zero 1-step stale belief lag), while L2 Phase 6 reuses the same-frame summary!
   (define owm-inst-l1 (rt-opponent-world-model rt))
   (define live-obs-owm-l1? (and (hash? raw-obs) (hash-has-key? raw-obs 'mineral-harvesters)))
   (when (and owm-inst-l1
@@ -3337,13 +3332,7 @@
                 'expansion-pads exp-pads-l1
                 'scouted-enemy-main? (or (eq? (hash-ref obs 'scouted-enemy-main? #f) #t)
                                          orbit-confirmed-main?))))
-  (unless skip-legacy-grid?
-    (perception-grid-ingest-frame!
-     (live-bot-runtime-perception rt)
-     frame
-     ally-units
-     enemy-units
-     visible-sectors)))
+  (void))
 
 ;; =============================================================================
 ;; Layer 1b: ZeroSpace Mastermind & Posture State Machine
@@ -4852,10 +4841,18 @@
              < #:key (lambda (p) (fast-dist2d cx cy (car p) (cdr p))))]
       [(eq? crawler-kind 'spine)
        (define ang0 (atan (- eff-ey cy) (- eff-ex cx)))
-       (for*/list ([r (in-list '(6.5 7.5 8.5 6.0 9.5))] ; physics: 6.0..9.5t forward approach arc for Spine
-                   [da (in-list '(0.0 0.35 -0.35 0.70 -0.70 1.05 -1.05))])
-         (cons (exact->inexact (round (+ cx (* r (cos (+ ang0 da))))))
-               (exact->inexact (round (+ cy (* r (sin (+ ang0 da))))))))]
+       (define solved-spine
+         (and (hash? map-grids)
+              (placement:solve-spine-creep-spot
+               map-grids map-grids map-grids
+               (cons cx cy) (cons cx cy) (cons eff-ex eff-ey)
+               #:minerals mineral-patches)))
+       (append
+        (if (pair? solved-spine) (list solved-spine) '())
+        (for*/list ([r (in-list '(6.5 7.5 8.5 6.0 9.5))] ; physics: 6.0..9.5t forward approach arc for Spine
+                    [da (in-list '(0.0 0.35 -0.35 0.70 -0.70 1.05 -1.05))])
+          (cons (exact->inexact (round (+ cx (* r (cos (+ ang0 da))))))
+                (exact->inexact (round (+ cy (* r (sin (+ ang0 da)))))))))]
       [else
        (define near-mps
          (filter (lambda (m)
@@ -5524,7 +5521,7 @@
     (let ([raw (hash-ref obs 'mineral-patches '())])
       (if (list? raw) (filter hash? raw) '())))
   (define step-geysers
-    (let ([raw (hash-ref obs 'geysers '())])
+    (let ([raw (hash-ref obs 'geysers (hash-ref obs 'vespene-geysers '()))])
       (if (list? raw) (filter hash? raw) '())))
   (define expansion-pads
     (let ([ec (hash-ref obs 'expansion-candidates #f)]
@@ -6374,12 +6371,6 @@
   (define eff-cam-x (fp2:attention-feedback-cam-x fb-pre))
   (define eff-cam-y (fp2:attention-feedback-cam-y fb-pre))
   (define bound-cg-ht (fp2:attention-feedback-bound-control-group-tags fb-pre))
-  (define (zerg-combat-egg-cg-slot k)
-    (case k
-      [(1343 1351 1345 1353 1348 zergling roach hydralisk corruptor ultralisk) 1] ; governor-param: CG 1 egg-hotkey main army
-      [(1346 mutalisk) 2] ; governor-param: CG 2 egg-hotkey Muta flank
-      [(1354 1352 viper infestor) 6] ; governor-param: CG 6 egg-hotkey dedicated casters
-      [else #f]))
   (define bound-cg4-pts
     (let ([bt (frame-perception-ally-by-tag step-fp)])
       (for/fold ([acc '()]) ([htag (in-list (hash-ref bound-cg-ht 4 '()))]) ; governor-param: CG 4 TownHalls
@@ -6392,29 +6383,40 @@
   (define (within-bound-cg4-hatch? lx ly)
     (for/or ([hxy (in-list bound-cg4-pts)])
       (<= (fast-dist2d lx ly (car hxy) (cdr hxy)) 7.5))) ; physics: 7.5t SC2 Hatchery larva/egg ring
-  ;; Legal Zerg Egg-Hotkeying (CG 4 -> Larva -> Morph -> Shift+1/2/6) for morphing combat Eggs
+  ;; Legal Zerg Egg-Hotkeying via Layer 4.5 `attention-controller-egg-hotkey-bind!` (`SQUAD-CG-SLOTS`)
   (when (and (eq? race 'Zerg) (pair? bound-cg4-pts))
     (define egg-by-cg (make-hasheqv))
-    (for ([u (in-list ally-units)] #:when (and (hash? u) (eq? (unit-type-sym u) 'egg)))
+    (for ([u (in-list ally-units)]
+          #:when (and (hash? u)
+                      (memq (unit-type-sym u)
+                            '(egg baneling-cocoon ravager-cocoon lurker-egg lurker-mp-egg
+                              brood-lord-cocoon broodlord-cocoon overseer-cocoon))))
       (define eid (hash-ref u 'id 0)) ; physics: 0 null tag
-      (when (and (> eid 0) ; physics: positive Egg tag
-                 (within-bound-cg4-hatch? (exact->inexact (hash-ref u 'x base-x))
-                                          (exact->inexact (hash-ref u 'y base-y))))
-        (define ords (hash-ref u 'orders '()))
-        (define aids
-          (if (and (list? ords) (pair? ords))
-              (for/fold ([acc '()]) ([o (in-list ords)])
-                (define aid (cond [(exact-integer? o) o]
-                                  [(hash? o) (safe-nonneg-int (hash-ref o 'ability-id (hash-ref o 'ability_id 0)) 0)]
-                                  [else 0]))
-                (if (> aid 0) (cons aid acc) acc))
-              (let ([a0 (safe-nonneg-int (hash-ref u 'order-ability-id 0) 0)])
-                (if (> a0 0) (list a0) '()))))
-        (define tcg (ormap zerg-combat-egg-cg-slot aids))
+      (when (> eid 0) ; physics: positive Egg/Cocoon tag
+        (define usym (unit-type-sym u))
+        (define tcg
+          (if (eq? usym 'egg)
+              (let* ([ords (hash-ref u 'orders '())]
+                     [aids
+                      (if (and (list? ords) (pair? ords))
+                          (for/fold ([acc '()]) ([o (in-list ords)])
+                            (define aid (cond [(exact-integer? o) o]
+                                              [(hash? o) (safe-nonneg-int (hash-ref o 'ability-id (hash-ref o 'ability_id 0)) 0)]
+                                              [else 0]))
+                            (if (> aid 0) (cons aid acc) acc))
+                          (let ([a0 (safe-nonneg-int (hash-ref u 'order-ability-id 0) 0)])
+                            (if (> a0 0) (list a0) '())))])
+                (ormap fp2:zerg-egg-target-cg-for-unit-sym aids))
+              (fp2:zerg-egg-target-cg-for-unit-sym usym)))
         (when (and tcg (not (memv eid (hash-ref bound-cg-ht tcg '()))))
           (hash-set! egg-by-cg tcg (cons eid (hash-ref egg-by-cg tcg '()))))))
+    (define any-egg-bound? #f)
     (for ([(tcg etags) (in-hash egg-by-cg)] #:when (pair? etags))
-      (fp2:attention-controller-bind-control-group! ctrl tcg etags #:append? #t)))
+      (when (pair? (fp2:attention-controller-egg-hotkey-bind! ctrl etags tcg #:fp step-fp))
+        (set! any-egg-bound? #t)))
+    (when any-egg-bound?
+      (set! fb-pre (fp2:attention-controller-feedback ctrl frame))
+      (set! bound-cg-ht (fp2:attention-feedback-bound-control-group-tags fb-pre))))
   (define bound-cg48-tags
     (for*/seteqv ([idx (in-list '(4 5 6 7 8))] ; physics: CG 4..8 macro structure control groups
                   [t (in-list (hash-ref bound-cg-ht idx '()))])
@@ -7315,6 +7317,43 @@
       (if (and b-owm (>= (opponent-world-model-last-frame b-owm) 0)) ; physics: >=0 active OWM frame
           (owm-bilateral-attrition b-owm #:frame frame)
           (owm-bilateral-attrition #f)))
+    (hash-set! (rt-l2-scratch rt) 'step-cached-attrition (cons frame step-bilateral-attrition))
+
+    (define ally-ths-fp (frame-perception-ally-ths step-fp))
+    (define step-th-cnt (max 1 (length ally-ths-fp))) ; physics: >=1 owned TownHall count floor
+    (define mps-covers-bases?
+      (and (>= (length step-mps) 8) ; physics: >=8 patches minimum for 1 mineral line
+           (or (>= (length step-mps) (* 8 step-th-cnt)) ; physics: >=8 patches per owned TownHall
+               (pair? step-geysers) ; physics: explicit geyser inventory confirms full map resource fixture
+               (for/or ([mp (in-list step-mps)] #:when (hash? mp))
+                 (define mc (or (hash-ref mp 'mineral-contents #f)
+                                (hash-ref mp 'minerals #f)))
+                 (and (real? mc) (> mc 0) (< mc 1450)))))) ; physics: <1450M confirms actively depleted mineral fixture
+    (define (near-any-ally-th-125? rx ry)
+      (and (real? rx) (real? ry)
+           (let ([fx (exact->inexact rx)]
+                 [fy (exact->inexact ry)])
+             (for/or ([th (in-list ally-ths-fp)] #:when (hash? th))
+               (define tx (hash-ref th 'x #f))
+               (define ty (hash-ref th 'y #f))
+               (and (real? tx) (real? ty)
+                    (<= (+ (sqr (- fx (exact->inexact tx)))
+                           (sqr (- fy (exact->inexact ty))))
+                        156.25)))))) ; physics: 12.5t^2 LotV mineral/geyser radius around owned TownHall
+    (define ally-local-mps
+      (if mps-covers-bases?
+          (for/list ([mp (in-list step-mps)]
+                     #:when (and (hash? mp)
+                                 (near-any-ally-th-125? (hash-ref mp 'x #f) (hash-ref mp 'y #f))))
+            mp)
+          '()))
+    (define ally-local-geysers
+      (if (and mps-covers-bases? (pair? step-geysers))
+          (for/list ([g (in-list step-geysers)]
+                     #:when (and (hash? g)
+                                 (near-any-ally-th-125? (hash-ref g 'x #f) (hash-ref g 'y #f))))
+            g)
+          '()))
 
     (define m-in
       (m2:macro-step-input
@@ -7347,6 +7386,11 @@
                'third (cons third-x third-y)
                'enemy-main (cons enemy-x enemy-y)
                'enemy-natural (cons enemy-exp-x enemy-exp-y)
+               'mining-frontier (fp-active-mining-frontier-anchor
+                                 step-fp enemy-x enemy-y ally-local-mps)
+               'mineral-patches ally-local-mps
+               'geysers ally-local-geysers
+               'map-mp-count (if mps-covers-bases? (length step-mps) 0) ; physics: total map mineral patch count
                'proxy (if proxy-in-base-redir-now? (cons base-x base-y) proxy-pt)
                'proxy-foundation-active? (and (rt-cheese-mode? rt)
                                               (eq? (hash-ref (rt-cheese-state rt) 'proxy-foundation-active? #f) #t))
@@ -8190,21 +8234,95 @@
                                                           (exact->inexact (hash-ref g 'y -9999.0)))))
                                step-geysers)])
                  (let-values ([(rx ry)
-                               (placement:solve-pro-simcity-layout-placement
-                                bsym race sim-bx sim-by sim-nx sim-ny
-                                #:enemy-x enemy-x
-                                #:enemy-y enemy-y
-                                #:ally-bldgs local-ally-bldgs
-                                #:mineral-patches local-mps
-                                #:geysers local-geysers
-                                #:reserved-sites (make-rsites)
-                                #:reserved-aabbs '()
-                                #:expansion-pads expansion-pads
-                                #:map-grids map-grids
-                                #:frame frame
-                                #:enemy-race enemy-race
-                                #:placement-dir placement-dir
-                                #:allow-choke-wall? allow-choke-wall?)])
+                               (let ([spec-pt
+                                      (cond
+                                        [(memq canon-b0 '(nydus-worm nydus-canal))
+                                         (define nkey (list enemy-x enemy-y enemy-exp-x enemy-exp-y))
+                                         (define ncache (hash-ref (rt-l2-scratch rt) 'cached-nydus-corner #f))
+                                         (define nsol
+                                           (if (and (pair? ncache) (equal? (car ncache) nkey))
+                                               (cdr ncache)
+                                               (let ([s (placement:solve-nydus-main-corner-spot
+                                                         map-grids map-grids map-grids
+                                                         (cons enemy-x enemy-y)
+                                                         (cons enemy-exp-x enemy-exp-y)
+                                                         #:minerals step-mps)])
+                                                 (hash-set! (rt-l2-scratch rt) 'cached-nydus-corner (cons nkey s))
+                                                 s)))
+                                         (define wpt (and (hash? nsol) (hash-ref nsol 'worm-pt #f)))
+                                         (and (pair? wpt)
+                                              (build-fallback-site-clear? bsym (car wpt) (cdr wpt) #:require-home-wall? #f)
+                                              wpt)]
+                                        [(eq? canon-b0 'bunker)
+                                         (define bpt
+                                           (cond
+                                             [(eq? placement-dir 'proxy)
+                                              (or (and (rt-cheese-mode? rt) (hash-ref (rt-cheese-state rt) 'bunker-choke-xy #f))
+                                                  (placement:solve-bunker-choke-spot
+                                                   map-grids map-grids map-grids map-grids
+                                                   (cons enemy-x enemy-y) (cons enemy-exp-x enemy-exp-y) (cons base-x base-y)
+                                                   #:minerals step-mps))]
+                                             [(or (memq placement-dir '(natural natural-wall))
+                                                  (<= (fast-dist2d ax ay nat-x nat-y) 14.0)) ; physics: <=14.0t defensive Natural choke zone
+                                              (define bkey (list base-x base-y nat-x nat-y enemy-x enemy-y
+                                                                 (if (eq? enemy-race 'Zerg) (quotient frame 64) 0))) ; governor-param: 64f creep refresh vs Zerg
+                                              (define bcache (hash-ref (rt-l2-scratch rt) 'cached-def-bunker-choke #f))
+                                              (if (and (pair? bcache) (equal? (car bcache) bkey))
+                                                  (cdr bcache)
+                                                  (let ([s (placement:solve-bunker-choke-spot
+                                                            map-grids map-grids map-grids map-grids
+                                                            (cons base-x base-y) (cons nat-x nat-y) (cons enemy-x enemy-y)
+                                                            #:minerals local-mps)])
+                                                    (hash-set! (rt-l2-scratch rt) 'cached-def-bunker-choke (cons bkey s))
+                                                    s))]
+                                             [else #f]))
+                                         (and (pair? bpt)
+                                              (build-fallback-site-clear? bsym (car bpt) (cdr bpt) #:require-home-wall? enforce-home-wall-guard?)
+                                              bpt)]
+                                        [(eq? canon-b0 'spine-crawler)
+                                         (define spt
+                                           (cond
+                                             [(eq? placement-dir 'proxy)
+                                              (or (and (rt-cheese-mode? rt) (hash-ref (rt-cheese-state rt) 'proxy-spine-xy #f))
+                                                  (placement:solve-spine-creep-spot
+                                                   map-grids map-grids map-grids
+                                                   (cons enemy-x enemy-y) (cons enemy-exp-x enemy-exp-y) (cons base-x base-y)
+                                                   #:minerals step-mps))]
+                                             [keep-main-nat-frame?
+                                              (define skey (list base-x base-y nat-x nat-y enemy-x enemy-y (quotient frame 64))) ; governor-param: 64f defensive Spine creep-spot cache refresh
+                                              (define scache (hash-ref (rt-l2-scratch rt) 'cached-def-spine-creep #f))
+                                              (if (and (pair? scache) (equal? (car scache) skey))
+                                                  (cdr scache)
+                                                  (let ([s (placement:solve-spine-creep-spot
+                                                            map-grids map-grids map-grids
+                                                            (cons base-x base-y) (cons nat-x nat-y) (cons enemy-x enemy-y)
+                                                            #:minerals local-mps)])
+                                                    (hash-set! (rt-l2-scratch rt) 'cached-def-spine-creep (cons skey s))
+                                                    s))]
+                                             [else #f]))
+                                         (and (pair? spt)
+                                              (or (not (procedure? step-creep-ref))
+                                                  (placement:footprint-on-creep? 'spine-crawler (car spt) (cdr spt) step-creep-ref))
+                                              (build-fallback-site-clear? bsym (car spt) (cdr spt) #:require-home-wall? enforce-home-wall-guard?)
+                                              spt)]
+                                        [else #f])])
+                                 (if (pair? spec-pt)
+                                     (values (car spec-pt) (cdr spec-pt))
+                                     (placement:solve-pro-simcity-layout-placement
+                                      bsym race sim-bx sim-by sim-nx sim-ny
+                                      #:enemy-x enemy-x
+                                      #:enemy-y enemy-y
+                                      #:ally-bldgs local-ally-bldgs
+                                      #:mineral-patches local-mps
+                                      #:geysers local-geysers
+                                      #:reserved-sites (make-rsites)
+                                      #:reserved-aabbs '()
+                                      #:expansion-pads expansion-pads
+                                      #:map-grids map-grids
+                                      #:frame frame
+                                      #:enemy-race enemy-race
+                                      #:placement-dir placement-dir
+                                      #:allow-choke-wall? allow-choke-wall?)))])
                    (hash-set! simcity-memo-ht memo-key (cons rx ry))
                    (values rx ry)))))
          (define-values (raw-fx raw-fy)
@@ -11015,19 +11133,11 @@
                     (cons base-x base-y)))
               (define icmds
                 (fp2:macro-order->intent-cmds ord use-l #:target-xy l-xy))
-              (define egg-tcg (and (pair? icmds) (zerg-combat-egg-cg-slot sym)))
+              (define egg-tcg (and (pair? icmds) (fp2:zerg-egg-target-cg-for-unit-sym sym)))
               (when (and egg-tcg (pair? bound-cg4-pts))
-                (define cg4-ltags
-                  (filter (lambda (lt)
-                            (define lrec (findf (lambda (lu) (= (hash-ref lu 'id 0) lt)) sorted-larva-recs))
-                            (and lrec
-                                 (within-bound-cg4-hatch? (exact->inexact (hash-ref lrec 'x base-x))
-                                                          (exact->inexact (hash-ref lrec 'y base-y)))))
-                          use-l))
-                (when (pair? cg4-ltags)
-                  (set! pending-zerg-egg-binds
-                        (cons (vector egg-tcg (fp2:intent-cmd-ability-id (car icmds)) cg4-ltags)
-                              pending-zerg-egg-binds))))
+                (set! pending-zerg-egg-binds
+                      (cons (vector egg-tcg (fp2:intent-cmd-ability-id (car icmds)) use-l)
+                            pending-zerg-egg-binds)))
               (set! macro-intents (append (reverse icmds) macro-intents)))]
            [else
             (define non-tl-terran-unit?
@@ -16111,7 +16221,26 @@
                                                 '(missile-turret spore-crawler photon-cannon bunker planetary-fortress))
                                           (real? (hash-ref eb 'x #f)) (real? (hash-ref eb 'y #f))))
                                    enemy-bldgs)]
-                          [safe-wps
+                          [nydus-perch-pt
+                           (and (eq? race 'Zerg)
+                                air-scout?
+                                (or (and (rt-cheese-mode? rt)
+                                         (hash-ref (rt-cheese-state rt) 'nydus-perch-xy #f))
+                                    (and (hash? map-grids)
+                                         (> (fp-ally-count step-fp 'nydus-network) 0) ; physics: >=1 Nydus Network unlocks corner Overlord perch
+                                         (let* ([nkey (list enemy-x enemy-y enemy-exp-x enemy-exp-y)]
+                                                [ncache (hash-ref (rt-l2-scratch rt) 'cached-nydus-corner #f)]
+                                                [nsol (if (and (pair? ncache) (equal? (car ncache) nkey))
+                                                          (cdr ncache)
+                                                          (let ([s (placement:solve-nydus-main-corner-spot
+                                                                    map-grids map-grids map-grids
+                                                                    (cons enemy-x enemy-y)
+                                                                    (cons enemy-exp-x enemy-exp-y)
+                                                                    #:minerals step-mps)])
+                                                            (hash-set! (rt-l2-scratch rt) 'cached-nydus-corner (cons nkey s))
+                                                            s))])
+                                           (and (hash? nsol) (hash-ref nsol 'overlord-perch-pt #f))))))]
+                          [safe-wps0
                            (for/list ([pt (in-list raw-wps)])
                              (define wx (car pt))
                              (define wy (cdr pt))
@@ -16133,6 +16262,16 @@
                                     (cons ox oy)
                                     pt)]
                                [else pt]))]
+                          [safe-wps
+                           (if (and (pair? nydus-perch-pt)
+                                    (not (ormap (lambda (eb)
+                                                  (<= (fast-dist2d (car nydus-perch-pt) (cdr nydus-perch-pt)
+                                                                   (exact->inexact (hash-ref eb 'x 9999.0)) ; physics: 9999 sentinel
+                                                                   (exact->inexact (hash-ref eb 'y 9999.0))) ; physics: 9999 sentinel
+                                                      9.5)) ; physics: <=9.5t static AA exclusion
+                                                aa-bldgs)))
+                               (cons nydus-perch-pt safe-wps0)
+                               safe-wps0)]
                            [final-wps
                             (if (and fp8-combat-army-ge8?
                                      (combat-unit-record? chosen-u)
@@ -16271,8 +16410,8 @@
                                         (not (v2-unit-hallucination? u))))
        (define rsym (unit-type-sym u))
        (define csym (fast-canonical-unit-sym rsym))
-       (if (or (memq csym '(viper infestor infestor-burrowed high-templar ghost raven))
-               (memq rsym '(viper infestor infestor-burrowed high-templar ghost raven)))
+       (if (or (memq csym '(viper infestor infestor-burrowed swarm-host swarm-host-burrowed high-templar ghost raven))
+               (memq rsym '(viper infestor infestor-burrowed swarm-host swarm-host-mp swarm-host-burrowed swarm-host-burrowed-mp high-templar ghost raven)))
            (cons (hash-ref u 'id 0) acc) ; physics: 0 null tag
            acc))))
   (define primary-fragile-caster-set (list->seteqv primary-fragile-caster-tags))
@@ -17793,13 +17932,13 @@
               (if (assv mt acc) acc (append acc (list (cons mt exp-f))))))
           (hash-set! mttl-ht msym next-ents))))
     (for ([ebv (in-list pending-zerg-egg-binds)] #:when (vector? ebv))
-      (define tcg (vector-ref ebv 0)) ; governor-param: target egg CG slot (1/2/6)
+      (define tcg (vector-ref ebv 0)) ; governor-param: target egg CG slot (1/2/6/7)
       (define ab-id (vector-ref ebv 1)) ; physics: LARVATRAIN_* ability ID
       (define emitted-eggs
         (filter (lambda (et) (fp2:emitted-cmd-sig-present? emitted-sigs et ab-id))
                 (vector-ref ebv 2)))
       (when (pair? emitted-eggs)
-        (fp2:attention-controller-bind-control-group! ctrl tcg emitted-eggs #:append? #t)))
+        (fp2:attention-controller-egg-hotkey-bind! ctrl emitted-eggs tcg #:fp step-fp)))
     (when (and pending-energy-recharge-actor
                (fp2:emitted-cmd-sig-present? emitted-sigs pending-energy-recharge-actor 4126)) ; physics: 4126 = NEXUS_ENERGY_RECHARGE
       (hash-set! (rt-l2-scratch rt) 'v2-last-energy-recharge-frame frame))
@@ -18302,33 +18441,19 @@
   (define rt-stage-prof (current-step-stage-profiler))
   (when rt-stage-prof
     (hash-set! rt-stage-prof 'stage0-perception (- (current-inexact-monotonic-milliseconds) t0-step-ms)))
-  (define-values (econ-acts tactic-acts vanguard-cnt reserve-cnt accepted dropped spell-throttled pro-apm-acts step-fp-res v2-tel-overrides)
+  (define-values (econ-acts tactic-acts _vanguard-cnt _reserve-cnt accepted dropped spell-throttled pro-apm-acts step-fp-res v2-tel-overrides)
     (step-v2-macro-tactics-fairplay! rt obs raw-obs step-fp arena-reset-triggered? skip-sexp?))
   (define t-post-stage5 (if rt-stage-prof (current-inexact-monotonic-milliseconds) 0.0))
 
   (define cortex (live-bot-runtime-cortex rt))
   (define mstate (live-bot-runtime-mastermind rt))
   (define mmstate (live-bot-runtime-mirror-mind rt))
-  (define tbrain (live-bot-runtime-tactical-brain rt))
-  (define oledger (live-bot-runtime-order-ledger rt))
   (define mmledger (mirror-mind-state-last-shadow-ledger mmstate))
-  (define mmalloc (mirror-mind-state-toolbox-allocation mmstate))
   (define mmtech (mirror-mind-state-last-tech-observation mmstate))
-  (define mmzs (mirror-mind-state-last-zero-sum-reading mmstate))
-  (define scouted-sec-cnt
-    (max 1 (length (hash-ref obs 'visible-sectors '(0 1 2 3)))))
-  (define hist (live-bot-runtime-posture-history rt))
-  (define recent-switches
-    (max 1 (min 7 (sub1 (max 1 (length hist))))))
   (define emitted-cmd-cnt
     (if (and skip-sexp? step-fp-res)
         (length (fp2:fairplay-step-result-wire-unit-commands step-fp-res))
         (length accepted)))
-  (define pda
-    (make-pda-trace #:scouted-sectors scouted-sec-cnt
-                    #:posture-switches recent-switches
-                    #:actions-emitted (+ emitted-cmd-cnt dropped spell-throttled)
-                    #:actions-dropped (+ dropped spell-throttled)))
 
   (define last-tel-ht
     (let ([t (live-bot-runtime-last-telemetry rt)])
@@ -18352,13 +18477,9 @@
   (define b-enemy-fy (if (flonum? b-enemy-y) b-enemy-y (exact->inexact b-enemy-y)))
   (define b-enemy-nat-fx (if (flonum? b-enemy-nat-x) b-enemy-nat-x (exact->inexact b-enemy-nat-x)))
   (define b-enemy-nat-fy (if (flonum? b-enemy-nat-y) b-enemy-nat-y (exact->inexact b-enemy-nat-y)))
-  (define b-wall-cnt 0)
-  (define b-lowered-cnt 0)
-  (define b-static-def-cnt 0)
   (define b-home-prod-cnt 0)
   (define b-gas-cnt 0)
   (define b-nat-taken? #f)
-  (define b-proxy? #f)
   (define b-non-natblock-proxy-cnt 0)
   (define b-natblock-pylon-cnt 0)
   (for ([eb (in-list (hash-ref obs 'enemy-buildings '()))]
@@ -18366,72 +18487,51 @@
     (define bt (unit-type-sym eb))
     (define bf (fast-bayes-eb-flags bt))
     (unless (zero? bf)
-      (when (not (zero? (bitwise-and bf 15)))
-        (define need-wall? (bitwise-bit-set? bf 0))
-        (define need-prod? (bitwise-bit-set? bf 1))
-        (define need-th? (and (not b-nat-taken?) (bitwise-bit-set? bf 2)))
-        (define need-proxy? (and (> b-obs-frame 0) (bitwise-bit-set? bf 3)))
-        (when (or need-wall? need-prod? need-th? need-proxy?)
-          (define ex-raw (hash-ref eb 'x b-enemy-fx))
-          (define ey-raw (hash-ref eb 'y b-enemy-fy))
-          (define ex (if (flonum? ex-raw) ex-raw (exact->inexact ex-raw)))
-          (define ey (if (flonum? ey-raw) ey-raw (exact->inexact ey-raw)))
-          (when need-wall?
-            (define dx (fl- ex b-enemy-nat-fx))
-            (define dy (fl- ey b-enemy-nat-fy))
-            (when (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 256.0)
-              (set! b-wall-cnt (add1 b-wall-cnt))))
-          (when need-prod?
-            ;; Loop 85C (`#2716`): Match OWM 44t main radius OR 16t enemy-natural radius so
-            ;; natural-choke wall Gateways are NEVER miscounted as missing main production!
-            (define dx (fl- ex b-enemy-fx))
-            (define dy (fl- ey b-enemy-fy))
-            (define ndx (fl- ex b-enemy-nat-fx))
-            (define ndy (fl- ey b-enemy-nat-fy))
-            (when (or (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 1936.0)
-                      (fl<= (fl+ (fl* ndx ndx) (fl* ndy ndy)) 256.0))
-              (set! b-home-prod-cnt (add1 b-home-prod-cnt))))
-          (when need-th?
-            (define dx (fl- ex b-enemy-nat-fx))
-            (define dy (fl- ey b-enemy-nat-fy))
-            (when (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 100.0)
-              (set! b-nat-taken? #t)))
-          (when need-proxy?
-            (define dx (fl- ex b-base-fx))
-            (define dy (fl- ey b-base-fy))
-            (define d2-main (fl+ (fl* dx dx) (fl* dy dy)))
-            (when (fl<= d2-main 2025.0)
-              (define ndx (fl- ex b-nat-fx))
-              (define ndy (fl- ey b-nat-fy))
-              (define d2-nat (fl+ (fl* ndx ndx) (fl* ndy ndy)))
-              ;; Loop 85B (nat-pad expansion block): A lone enemy Pylon/EBay sitting
-              ;; directly on our natural pad (`dNat <= 7.5`, `dMain > 16.0`) is an expansion
-              ;; block, not a proxy rush - escalate immediately if a 2nd Pylon or any other
-              ;; proxy building appears within 45t of our main!
-              (if (and (memq bt '(pylon engineering-bay))
-                       (fl> d2-main 256.0)
-                       (fl<= d2-nat 56.25))
-                  (set! b-natblock-pylon-cnt (add1 b-natblock-pylon-cnt))
-                  (set! b-non-natblock-proxy-cnt (add1 b-non-natblock-proxy-cnt)))))))
-      (when (bitwise-bit-set? bf 4)
-        (set! b-lowered-cnt (add1 b-lowered-cnt)))
-      (when (bitwise-bit-set? bf 5)
-        (set! b-static-def-cnt (add1 b-static-def-cnt)))
+      (define need-prod? (bitwise-bit-set? bf 1))
+      (define need-th? (and (not b-nat-taken?) (bitwise-bit-set? bf 2)))
+      (define need-proxy? (and (> b-obs-frame 0) (bitwise-bit-set? bf 3)))
+      (when (or need-prod? need-th? need-proxy?)
+        (define ex-raw (hash-ref eb 'x b-enemy-fx))
+        (define ey-raw (hash-ref eb 'y b-enemy-fy))
+        (define ex (if (flonum? ex-raw) ex-raw (exact->inexact ex-raw)))
+        (define ey (if (flonum? ey-raw) ey-raw (exact->inexact ey-raw)))
+        (when need-prod?
+          (define dx (fl- ex b-enemy-fx))
+          (define dy (fl- ey b-enemy-fy))
+          (define ndx (fl- ex b-enemy-nat-fx))
+          (define ndy (fl- ey b-enemy-nat-fy))
+          (when (or (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 1936.0)
+                    (fl<= (fl+ (fl* ndx ndx) (fl* ndy ndy)) 256.0))
+            (set! b-home-prod-cnt (add1 b-home-prod-cnt))))
+        (when need-th?
+          (define dx (fl- ex b-enemy-nat-fx))
+          (define dy (fl- ey b-enemy-nat-fy))
+          (when (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 100.0)
+            (set! b-nat-taken? #t)))
+        (when need-proxy?
+          (define dx (fl- ex b-base-fx))
+          (define dy (fl- ey b-base-fy))
+          (define d2-main (fl+ (fl* dx dx) (fl* dy dy)))
+          (when (fl<= d2-main 2025.0)
+            (define ndx (fl- ex b-nat-fx))
+            (define ndy (fl- ey b-nat-fy))
+            (define d2-nat (fl+ (fl* ndx ndx) (fl* ndy ndy)))
+            (if (and (memq bt '(pylon engineering-bay))
+                     (fl> d2-main 256.0)
+                     (fl<= d2-nat 56.25))
+                (set! b-natblock-pylon-cnt (add1 b-natblock-pylon-cnt))
+                (set! b-non-natblock-proxy-cnt (add1 b-non-natblock-proxy-cnt))))))
       (when (bitwise-bit-set? bf 6)
         (set! b-gas-cnt (add1 b-gas-cnt)))))
-  (set! b-proxy?
-        (or (> b-non-natblock-proxy-cnt 0)
-            (>= b-natblock-pylon-cnt 2)))
+  (define b-proxy?
+    (or (> b-non-natblock-proxy-cnt 0)
+        (>= b-natblock-pylon-cnt 2)))
   (define b-combat-cnt 0)
-  (define b-air-harass? #f)
   (define b-near-home-cnt 0)
-  (define b-min-home-d2 998001.0)
   (for ([eu (in-list (hash-ref obs 'enemy-units '()))]
         #:when (hash? eu))
     (define ut (unit-type-sym eu))
     (define ef (hash-ref BAYES-EU-FLAGS-HT ut 0))
-    (when (and (not b-air-harass?) (bitwise-bit-set? ef 0))
-      (set! b-air-harass? #t))
     (when (zero? (bitwise-and ef 2))
       (define ex-raw (hash-ref eu 'x b-enemy-fx))
       (define ey-raw (hash-ref eu 'y b-enemy-fy))
@@ -18439,47 +18539,10 @@
       (define ey (if (flonum? ey-raw) ey-raw (exact->inexact ey-raw)))
       (define dx (fl- ex b-base-fx))
       (define dy (fl- ey b-base-fy))
-      (define d2 (fl+ (fl* dx dx) (fl* dy dy)))
       (set! b-combat-cnt (add1 b-combat-cnt))
-      (when (fl<= d2 576.0)
-        (set! b-near-home-cnt (add1 b-near-home-cnt)))
-      (when (fl< d2 b-min-home-d2)
-        (set! b-min-home-d2 d2))))
-  (define b-min-home-dist (flsqrt b-min-home-d2))
+      (when (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 576.0)
+        (set! b-near-home-cnt (add1 b-near-home-cnt)))))
   (define bc (rt-bayes-cache rt))
-  (define u-scouted?
-    (and (or (> b-wall-cnt 0)
-             (> (hash-ref last-tel-ht 'last-seen-natural-frame 0) 0))
-         #t))
-  (define u-frame-ge? (>= b-obs-frame 1568))
-  (define b-unwalled-post
-    (if (and (vector-ref bc 6)
-             (= (vector-ref bc 0) b-wall-cnt)
-             (= (vector-ref bc 1) b-lowered-cnt)
-             (eq? (vector-ref bc 2) u-scouted?)
-             (eq? (vector-ref bc 3) b-enemy-race)
-             (eq? (vector-ref bc 4) u-frame-ge?)
-             (= (vector-ref bc 5) b-static-def-cnt))
-        (vector-ref bc 6)
-        (let ([res (compute-bayesian-unwalled-opponent-posterior
-                    #:prior 0.35
-                    #:wall-structure-count b-wall-cnt
-                    #:lowered-depot-count b-lowered-cnt
-                    #:door-gap-units (if (= b-wall-cnt 0) 2.5 0.0)
-                    #:scouted-choke? u-scouted?
-                    #:enemy-race b-enemy-race
-                    #:frame (if u-frame-ge? 1568 0)
-                    #:static-defense-count b-static-def-cnt)])
-          (vector-set! bc 0 b-wall-cnt)
-          (vector-set! bc 1 b-lowered-cnt)
-          (vector-set! bc 2 u-scouted?)
-          (vector-set! bc 3 b-enemy-race)
-          (vector-set! bc 4 u-frame-ge?)
-          (vector-set! bc 5 b-static-def-cnt)
-          (vector-set! bc 6 res)
-          res)))
-  ;; Loop 85 (Gap B): Feed remembered OWM enemy main production/tech/gas/early-pool counts
-  ;; into `compute-bayesian-proxy-all-in-posterior` so fog never resets proxy inference!
   (define b-owm (and rt (rt-opponent-world-model rt)))
   (define b-owm-sum (and b-owm (opponent-world-model-last-summary b-owm)))
   (define b-eff-home-prod
@@ -18563,44 +18626,6 @@
           (vector-set! bc 31 b-enemy-race)
           (vector-set! bc 18 res)
           res)))
-  (define m-dist-bucket (cond [(fl>= b-min-home-dist 22.0) 22.0] [(fl< b-min-home-dist 14.0) 0.0] [else 15.0]))
-  (define m-unwalled? (fl>= b-unwalled-post 0.55))
-  (define m-air? (and b-air-harass? #t))
-  (define m-unprot (if (>= b-obs-frame 4000) 1 0))
-  (define m-harass-ready? (and (or (pair? tactic-acts) (>= (hash-ref obs 'army-supply 0) 12)) #t))
-  (define m-under-atk? (>= b-near-home-cnt 4))
-  (define m-attn (if (or b-air-harass? (> b-near-home-cnt 0)) 0.65 0.25))
-  (define b-multi-prong-post
-    (if (and (vector-ref bc 28)
-             (eqv? (vector-ref bc 20) m-dist-bucket)
-             (eq? (vector-ref bc 21) m-unwalled?)
-             (eq? (vector-ref bc 22) m-air?)
-             (= (vector-ref bc 23) m-unprot)
-             (eq? (vector-ref bc 24) m-harass-ready?)
-             (eq? (vector-ref bc 25) m-under-atk?)
-             (= (vector-ref bc 26) b-static-def-cnt)
-             (eqv? (vector-ref bc 27) m-attn))
-        (vector-ref bc 28)
-        (let ([res (compute-bayesian-multi-prong-window-posterior
-                    #:prior 0.25
-                    #:enemy-army-dist-from-home m-dist-bucket
-                    #:enemy-unwalled? m-unwalled?
-                    #:active-air-harass? m-air?
-                    #:unprotected-mineral-lines m-unprot
-                    #:unused-harass-supply-ready? m-harass-ready?
-                    #:under-heavy-home-attack? m-under-atk?
-                    #:enemy-static-defense-count b-static-def-cnt
-                    #:opponent-attention-load m-attn)])
-          (vector-set! bc 20 m-dist-bucket)
-          (vector-set! bc 21 m-unwalled?)
-          (vector-set! bc 22 m-air?)
-          (vector-set! bc 23 m-unprot)
-          (vector-set! bc 24 m-harass-ready?)
-          (vector-set! bc 25 m-under-atk?)
-          (vector-set! bc 26 b-static-def-cnt)
-          (vector-set! bc 27 m-attn)
-          (vector-set! bc 28 res)
-          res)))
   (define telemetry0
     (let ([th last-tel-ht]
           [tel-chgs '()])
@@ -18615,11 +18640,7 @@
           (set! tel-chgs (cons k (cons def tel-chgs)))))
       (tel-push! 'posture (live-bot-runtime-posture rt))
       (tel-push! 'actual-race (live-bot-runtime-actual-race rt))
-      (tel-push! 'bo-tactical-plan (hash-ref door-st-cache 'bo-tactical-plan #f))
       (tel-push! 'bo-tactical-disposition (hash-ref door-st-cache 'bo-tactical-disposition #f))
-      (tel-push! 'bo-tactical-phase (hash-ref door-st-cache 'bo-tactical-phase #f))
-      (tel-push! 'bo-micro-directives (hash-ref door-st-cache 'bo-micro-directives '()))
-      (tel-push! 'bo-active-tactics (hash-ref door-st-cache 'bo-active-tactics '()))
       (tel-push! 'epm 0)
       (tel-push! 'accepted emitted-cmd-cnt)
       (tel-push! 'dropped dropped)
@@ -18633,103 +18654,43 @@
             (fap-posture-with-hysteresis fap-score 'hold)))
       (tel-push! 'fap-posture eff-fap-posture)
       (tel-push! 'enemy-archetype (mastermind-state-enemy-archetype mstate))
-      (tel-push! 'mastermind-unit (mastermind-state-selected-unit mstate))
-      (tel-push! 'mastermind-directive (mastermind-state-directive mstate))
       (tel-push! 'double-reactions (mastermind-state-double-reactions mstate))
       (tel-push! 'flank-angle-idx (mastermind-state-flank-angle-idx mstate))
       (tel-push! 'compounding-dominant (mastermind-state-compounding-dominant mstate))
-      (tel-push! 'mirror-active-depth (mirror-mind-state-active-depth mmstate))
-      (tel-push! 'mirror-inferred-opponent-depth (mirror-mind-state-inferred-opponent-depth mmstate))
-      (tel-push! 'mirror-last-probe-response (mirror-mind-state-last-probe-response mmstate))
-      (tel-push! 'mirror-toolbox-weight (mirror-toolbox-allocation-toolbox-weight mmalloc))
-      (tel-push! 'mirror-primary-macro-weight (mirror-toolbox-allocation-primary-macro-weight mmalloc))
-      (tel-push! 'mirror-toolbox-role (mirror-toolbox-allocation-toolbox-role mmalloc))
-      (tel-push! 'mirror-allow-unit-hedge? (mirror-toolbox-allocation-allow-unit-hedge? mmalloc))
-      (tel-push! 'mirror-allow-posture-override? (mirror-toolbox-allocation-allow-posture-override? mmalloc))
-      (tel-push! 'mirror-opp-belief-about-us (mirror-mind-state-opp-belief-about-us mmstate))
-      (tel-push! 'mirror-strategic-hypothesis (mirror-mind-state-strategic-hypothesis mmstate))
       (tel-push! 'mirror-tactical-target (mirror-mind-state-tactical-target mmstate))
       (tel-push! 'mirror-predicted-enemy-unit (mirror-mind-state-predicted-enemy-unit mmstate))
       (tel-push! 'mirror-preemptive-unit (mirror-mind-state-preemptive-counter-unit mmstate))
-      (tel-push! 'mirror-strategic-accuracy (mirror-mind-state-strategic-accuracy mmstate))
-      (tel-push! 'mirror-tactical-accuracy (mirror-mind-state-tactical-accuracy mmstate))
-      (tel-push! 'mirror-overall-accuracy (mirror-mind-state-overall-accuracy mmstate))
       (tel-push! 'mirror-trust-mode (mirror-mind-state-trust-mode mmstate))
-      (tel-push! 'mirror-unaccounted-minerals (shadow-ledger-unaccounted-minerals mmledger))
-      (tel-push! 'mirror-unaccounted-gas (shadow-ledger-unaccounted-gas mmledger))
-      (tel-push! 'mirror-predicted-enemy-bases (mirror-mind-state-predicted-enemy-bases mmstate))
-      (tel-push! 'mirror-predicted-enemy-workers (mirror-mind-state-predicted-enemy-workers mmstate))
       (tel-push! 'mirror-macro-verdict (mirror-mind-state-mirror-macro-verdict mmstate))
       (tel-push! 'mirror-recommended-min-bases (mirror-mind-state-recommended-min-bases mmstate))
-      (tel-push! 'mirror-disruption-priority (mirror-mind-state-disruption-priority mmstate))
       (tel-push! 'mirror-observed-upgrades (enemy-tech-observation-observed-upgrades mmtech))
-      (tel-push! 'mirror-implied-tech-buildings (enemy-tech-observation-implied-tech-buildings mmtech))
       (tel-push! 'mirror-enemy-upgrade-advantage (enemy-tech-observation-enemy-upgrade-advantage mmtech))
       (tel-push! 'mirror-requires-detection? (enemy-tech-observation-requires-detection? mmtech))
       (tel-push! 'mirror-requires-anti-air? (enemy-tech-observation-requires-anti-air? mmtech))
-      (tel-push! 'mirror-observed-spells (enemy-tech-observation-observed-spells mmtech))
-      (tel-push! 'mirror-crippled-tech-buildings (enemy-tech-observation-crippled-tech-buildings mmtech))
-      (tel-push! 'mirror-committed-branch (zero-sum-exclusion-reading-committed-primary-branch mmzs))
-      (tel-push! 'mirror-excluded-branches (zero-sum-exclusion-reading-excluded-tech-branches mmzs))
-      (tel-push! 'mirror-bluff-suspected? (zero-sum-exclusion-reading-bluff-or-feint-suspected? mmzs))
-      (void tbrain)
       (tel-push! 'tactical-arenas 0) ; physics: 0 legacy arenas in v2 engine
       (tel-push! 'tactical-decisions '())
-      (tel-push! 'active-orders-tracked (hash-count (in-progress-order-ledger-unit-orders oledger)))
       (when (or (zero? (hash-count th))
                 (eq? (hash-ref th 'experiment-id RUNTIME-MISSING) RUNTIME-MISSING))
         (tel-keep-push! 'priority-summary (hash))
         (tel-keep-push! 'priority-log-line "")
-        (tel-keep-push! 'bank-target #f)
-        (tel-keep-push! 'goal-stream-allocation #f)
-        (tel-keep-push! 'decoupled-stream-spendable (hash))
-        (tel-keep-push! 'goal-streams '())
-        (tel-keep-push! 'max-supply-plan #f)
-        (tel-keep-push! 'dynamic-plan #f)
-        (tel-keep-push! 'dynamic-plan-next-actions '())
-        (tel-keep-push! 'dynamic-plan-in-progress '())
-        (tel-keep-push! 'peak-supply-reached 0)
-        (tel-keep-push! 'priority-repaired-prereqs '())
         (tel-keep-push! 'scout-worker-id #f)
         (tel-keep-push! 'last-enemy-seen-frame 0)
         (tel-keep-push! 'last-seen-main-frame 0)
         (tel-keep-push! 'last-seen-natural-frame 0)
-        (tel-keep-push! 'last-seen-third-frame 0)
-        (tel-keep-push! 'last-seen-army-frame 0)
         (tel-keep-push! 'intel-staleness-frames 0)
-        (tel-keep-push! 'intel-freshness 1.0)
-        (tel-keep-push! 'intel-coverage 1.0)
-        (tel-keep-push! 'intel-confidence 1.0)
-        (tel-keep-push! 'intel-deficit 0.0)
-        (tel-keep-push! 'intel-priority-sector 'enemy-natural)
-        (tel-keep-push! 'intel-target-goal 'maintain-vision)
-        (tel-keep-push! 'intel-pressure 0.0)
-        (tel-keep-push! 'intel-gathering-method 'scouting)
         (tel-keep-push! 'remembered-enemy-threat-supply 0)
         (tel-keep-push! 'remembered-enemy-threat-frame -9999)
-        (tel-keep-push! 'escrow-goal-sym #f)
-        (tel-keep-push! 'escrow-had-reserve? #f)
         (tel-keep-push! 'escrow-age-frames 0)
-        (tel-keep-push! 'escrow-peak-min 0)
-        (tel-keep-push! 'escrow-prev-min 0)
         (tel-keep-push! 'escrow-start-frame 0)
-        (tel-keep-push! 'escrow-last-frame 0)
-        (tel-keep-push! 'escrow-suppressed-goal #f)
         (tel-keep-push! 'experiment-id #f)
         (tel-keep-push! 'experiment-spot-idx 0)
         (tel-keep-push! 'spot-label #f)
         (tel-keep-push! 'experiment-spot-label #f)
         (tel-keep-push! 'experiment-tag #f)
-        (tel-keep-push! 'experiment-spot-x #f)
-        (tel-keep-push! 'experiment-spot-y #f)
         (tel-keep-push! 'experiment #f)
-        (tel-keep-push! 'situational-plan #f)
-        (tel-keep-push! 'primary-situation #f)
-        (tel-keep-push! 'escrow-suppressed-until-frame 0))
-      (tel-push! 'repaired-prereqs (hash-ref last-tel-ht 'priority-repaired-prereqs '()))
-      (tel-push! 'unwalled-opponent-posterior b-unwalled-post)
+        (tel-keep-push! 'primary-situation #f))
+      (tel-push! 'repaired-prereqs '())
       (tel-push! 'proxy-all-in-posterior b-proxy-post)
-      (tel-push! 'multi-prong-window-posterior b-multi-prong-post)
       (tel-push! 'enemy-turtle-posterior
                  (if (and b-owm b-owm-sum)
                      (let* ([tbd (owm-enemy-turtle-breakdown b-owm)]
@@ -18749,8 +18710,6 @@
                         #:rush-posterior (max b-proxy-post
                                               (exact->inexact (safe-finite-real (owm-inferred-proxy-rush-floor b-owm) 0.0)))))
                      (exact->inexact (safe-finite-real (hash-ref (rt-wall-state rt) 'l86-enemy-turtle-posterior 0.0) 0.0))))
-      (tel-push! 'vanguard-count vanguard-cnt)
-      (tel-push! 'reserve-count reserve-cnt)
       (tel-push! 'role-leases (rt-role-leases rt))
       (tel-push! 'wall-reserved-aabbs step-wall-aabbs)
       (tel-push! 'personality (let ([p (mastermind-state-personality mstate)])
@@ -18758,7 +18717,6 @@
                                   [(bot-personality? p) (bot-personality-name p)]
                                   [(symbol? p) p]
                                   [else 'UNKNOWN])))
-      (tel-push! 'pda-bucket (diagnose-bot-anomaly pda))
       (define th-merged
         (if (null? tel-chgs)
             th
@@ -19214,9 +19172,12 @@
              0.0)
          b-proxy-post))
   (define telemetry-bilateral-attrition
-    (if (and b-owm (>= (opponent-world-model-last-frame b-owm) 0)) ; physics: >=0 active OWM frame
-        (owm-bilateral-attrition b-owm #:frame step-frame)
-        (owm-bilateral-attrition #f)))
+    (let ([ca (hash-ref (rt-l2-scratch rt) 'step-cached-attrition #f)])
+      (if (and (pair? ca) (equal? (car ca) step-frame))
+          (cdr ca)
+          (if (and b-owm (>= (opponent-world-model-last-frame b-owm) 0)) ; physics: >=0 active OWM frame
+              (owm-bilateral-attrition b-owm #:frame step-frame)
+              (owm-bilateral-attrition #f)))))
   (define telemetry
     (hash-set* telemetry0
                'step-elapsed-us step-elapsed-us

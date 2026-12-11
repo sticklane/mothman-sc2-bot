@@ -1729,8 +1729,9 @@
   (define near-main-army?
     (and has-army? (<= (dist-2d ux uy acx acy) HELLBAT-ARMY-COHESION-RANGE)))
 
-  (define-values (squad-18 roach-18 ground-combat-18 ground-threat-22)
+  (define-values (squad-18 close-melee-9 roach-18 ground-combat-18 ground-threat-22)
     (for/fold ([sq18 : Integer 0]
+               [cm9 : Integer 0]
                [rch18 : Integer 0]
                [gc18 : Boolean #f]
                [gt22 : Boolean #f])
@@ -1746,6 +1747,10 @@
                        (memq et HELLBAT-PRIMARY-MELEE-LIGHT-SYMS))
                   (add1 sq18)
                   sq18)
+              (if (and (<= d 9.0)
+                       (memq et '(zergling baneling zealot broodling)))
+                  (add1 cm9)
+                  cm9)
               (if (and (<= d HELLBAT-PREENGAGE-RANGE) (eq? et 'roach))
                   (add1 rch18)
                   rch18)
@@ -1759,12 +1764,13 @@
           (not runby?)
           (>= dwell HELLBAT-PREENGAGE-HYSTERESIS-FRAMES)
           (or (>= bio-roach-squad-count 3)
+              (>= close-melee-9 2)
               (and near-main-army? ground-combat-18)))
      (when tr
        (record-mode-switch! (unit-mode-tracker-hellion-modes tr) tag current-frame 'hellbat))
      (unit-mode-directive tag ut 'cast-spell 'morph-hellbat
                           MORPH-HELLBAT-ABILITY-ID tag ux uy
-                          (if (>= bio-roach-squad-count 3)
+                          (if (or (>= bio-roach-squad-count 3) (>= close-melee-9 2))
                               'hellbat-preengage-melee-light-squad
                               'hellbat-escort-main-army))]
     ;; Hellbat -> Hellion unmorph ONLY after >= 176f AND (zero threats <= 22.0 OR worker runby)
@@ -2195,47 +2201,6 @@
    [ground-combat? : Boolean]
    [sup : Float]))
 
-(: local-ground-power-balance (-> Float Float (Listof Any) (Listof Any) (Values Float Float)))
-(define (local-ground-power-balance vx vy ally-units enemy-units)
-  (define local-r 12.0)
-  (define local-r2 (* local-r local-r))
-  (define ally-pwr
-    (for/fold ([acc : Float 0.0])
-              ([a (in-list ally-units)]
-               #:when (u-alive? a))
-      (define ax (u-x a))
-      (define ay (u-y a))
-      (define dx (- vx ax))
-      (define dy (- vy ay))
-      (if (and (<= (abs dx) local-r)
-               (<= (abs dy) local-r)
-               (<= (+ (* dx dx) (* dy dy)) local-r2))
-          (let ([at (exact-unit-type a)])
-            (if (and (or (not (u-flying? a))
-                         (memq at VIKING-ALLY-AIR-TO-GROUND-SYMS))
-                     (not (u-structure? a)))
-                (+ acc (local-ground-unit-strength a at))
-                acc))
-          acc)))
-  (define enemy-pwr
-    (for/fold ([acc : Float 0.0])
-              ([e (in-list enemy-units)]
-               #:when (u-alive? e))
-      (define ex (u-x e))
-      (define ey (u-y e))
-      (define dx (- vx ex))
-      (define dy (- vy ey))
-      (if (and (<= (abs dx) local-r)
-               (<= (abs dy) local-r)
-               (<= (+ (* dx dx) (* dy dy)) local-r2)
-               (not (u-flying? e)))
-          (let ([et (exact-unit-type e)])
-            (if (not (memq et '(larva egg changeling)))
-                (+ acc (local-ground-unit-strength e et))
-                acc))
-          acc)))
-  (values ally-pwr enemy-pwr))
-
 (: evaluate-viking-air-and-owm-guard
    (-> (Option unit-mode-tracker) (Listof Any) Any Integer (Values Boolean Boolean)))
 (define (evaluate-viking-air-and-owm-guard tr explicit-mem owm-enemy-counts current-frame)
@@ -2311,12 +2276,6 @@
   (define owm-has-mobile-ground?
     (>= owm-mobile-gnd-sup VIKING-LAND-OWM-MOBILE-GROUND-SUP-MIN))
   (values air-or-colossus-blocked? owm-has-mobile-ground?))
-
-(: enemy-air-memory-has-threat? (-> (Option unit-mode-tracker) (Listof Any) Integer Boolean))
-(define (enemy-air-memory-has-threat? tr explicit-mem current-frame)
-  (define-values (blocked? _owm-gnd?)
-    (evaluate-viking-air-and-owm-guard tr explicit-mem #f current-frame))
-  blocked?)
 
 (: evaluate-viking-mode/pre
    (-> Any Symbol Integer Float Float Boolean Float Integer
@@ -3493,11 +3452,6 @@
                              (u-tag tether-cyclone) (point2d-x rpt) (point2d-y rpt)
                              'break-cyclone-lock-on-retreat)])]))
 
-(: unit-can-hit-ground-sym? (-> Symbol Boolean))
-(define (unit-can-hit-ground-sym? sym)
-  (define stats (cached-unit-combat-stats sym))
-  (> (safe-finite-real (hash-ref stats 'ground-dps (lambda () 0.0)) 0.0) 0.0))
-
 ;; L59-P2 (`sc2-real-p15` fix): Strictly ranged ground units (`ground-range >= 3.5`,
 ;; never melee `dark-templar`/`zealot`/`zergling`/`baneling`/`ultralisk`/`archon`/`hellbat`/workers!)
 (: unit-ranged-ground-kite-sym? (-> Symbol Boolean))
@@ -4467,11 +4421,19 @@
 (: evaluate-siege-tank-emergency-unsiege
    (->* (Any (Listof Any) (Listof Any))
         (#:tracker (Option unit-mode-tracker)
-         #:current-frame Integer)
+         #:current-frame Integer
+         #:max-overrun-range Real
+         #:require-retreat-vector? Boolean
+         #:home-x Real
+         #:home-y Real)
         (Option unit-mode-directive)))
 (define (evaluate-siege-tank-emergency-unsiege tank-u ally-units enemy-units
                                                #:tracker [tr #f]
-                                               #:current-frame [current-frame 0])
+                                               #:current-frame [current-frame 0]
+                                               #:max-overrun-range [max-overrun-range 3.0]
+                                               #:require-retreat-vector? [require-retreat-vector? #f]
+                                               #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
+                                               #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y])
   (define ut (exact-unit-type tank-u))
   (define ttag (u-tag tank-u))
   (cond
@@ -4480,73 +4442,112 @@
          (not (eq? ut 'siege-tank-sieged)))
      #f]
     [else
-     (define dwell
-       (if tr
-           (unit-mode-tracker-siege-tank-dwell-elapsed tr ttag current-frame)
-           10000))
-     (define melee-ff-dirs
-       (if (>= dwell 36) ; governor-param: 36f minimum siege dwell before melee-overrun unsiege
-           (plan-siege-tank-targets/list (list tank-u) ally-units enemy-units #t
-                                         #:tracker tr #:current-frame current-frame)
-           '()))
-     (define melee-ff-unsiege
-       (and (pair? melee-ff-dirs)
-            (eq? (unit-mode-directive-ability (car melee-ff-dirs)) 'unsiege-mode)
-            (car melee-ff-dirs)))
+     (define tx (u-x tank-u))
+     (define ty (u-y tank-u))
+     ;; Never emergency-unsiege an intact defensive Tank line or screened Tank:
+     ;;  1. Defending an owned base (CC / OC / PF) within 14.0t, OR
+     ;;  2. Covered by another live sieged Siege Tank within 8.0t, OR
+     ;;  3. Screened within 8.0t by a friendly Bunker or ground non-tank combat buffer (`> 0`).
+     (define protected? : Boolean
+       (for/or : Boolean
+               ([a (in-list ally-units)]
+                #:when (and (u-alive? a)
+                            (not (= (u-tag a) ttag))))
+         (define aut (exact-unit-type a))
+         (define d (dist-2d tx ty (u-x a) (u-y a)))
+         (cond
+           [(and (memq aut '(command-center orbital-command planetary-fortress))
+                 (<= d 14.0))
+            #t]
+           [(and (eq? aut 'siege-tank-sieged)
+                 (<= d 8.0))
+            #t]
+           [(and (<= d 8.0)
+                 (or (eq? aut 'bunker)
+                     (and (not (u-flying? a))
+                          (not (u-structure? a))
+                          (not (eq? aut 'siege-tank))
+                          (not (u-mode-noncombat-sym? aut)))))
+            #t]
+           [else #f])))
      (cond
-       [melee-ff-unsiege melee-ff-unsiege]
-       [(< dwell SIEGE-TANK-EMERGENCY-UNSIEGE-COOLDOWN-FRAMES) #f]
+       [protected? #f]
        [else
-        (define tx (u-x tank-u))
-        (define ty (u-y tank-u))
-        ;; Never emergency-unsiege if:
-        ;;  1. Defending an owned base (CC / OC / PF) within 14.0t, OR
-        ;;  2. Covered by another live sieged Siege Tank within 8.0t, OR
-        ;;  3. Screened within 8.0t by a friendly Bunker or ground non-tank combat unit.
-        (define protected? : Boolean
-          (for/or : Boolean
-                  ([a (in-list ally-units)]
-                   #:when (and (u-alive? a)
-                               (not (= (u-tag a) ttag))))
-            (define aut (exact-unit-type a))
-            (define d (dist-2d tx ty (u-x a) (u-y a)))
-            (cond
-              [(and (memq aut '(command-center orbital-command planetary-fortress))
-                    (<= d 14.0))
-               #t]
-              [(and (eq? aut 'siege-tank-sieged)
-                    (<= d 8.0))
-               #t]
-              [(and (<= d 8.0)
-                    (or (eq? aut 'bunker)
-                        (and (not (u-flying? a))
-                             (not (u-structure? a))
-                             (not (eq? aut 'siege-tank))
-                             (not (u-mode-noncombat-sym? aut)))))
-               #t]
-              [else #f])))
+        (define dwell
+          (if tr
+              (unit-mode-tracker-siege-tank-dwell-elapsed tr ttag current-frame)
+              10000))
+        (define overrun-r (->float max-overrun-range))
+        (define strict-min-range? (< overrun-r 2.5))
+        (define melee-ff-dirs
+          (if (and (not strict-min-range?)
+                   (>= dwell 36)) ; governor-param: 36f minimum siege dwell before melee-overrun unsiege
+              (plan-siege-tank-targets/list (list tank-u) ally-units enemy-units #t
+                                            #:tracker tr #:current-frame current-frame)
+              '()))
+        (define melee-ff-unsiege
+          (and (pair? melee-ff-dirs)
+               (eq? (unit-mode-directive-ability (car melee-ff-dirs)) 'unsiege-mode)
+               (car melee-ff-dirs)))
         (cond
-          [protected? #f]
+          [melee-ff-unsiege melee-ff-unsiege]
+          [(< dwell SIEGE-TANK-EMERGENCY-UNSIEGE-COOLDOWN-FRAMES) #f]
           [else
-           (define-values (deadzone-cnt close-5t-cnt active-siege-cnt)
+           (define-values (deadzone-cnt close-5t-cnt active-siege-cnt close-sx close-sy close-n)
              (for/fold ([dz : Integer 0]
                         [c5 : Integer 0]
-                        [act : Integer 0])
+                        [act : Integer 0]
+                        [csx : Float 0.0]
+                        [csy : Float 0.0]
+                        [cn : Integer 0])
                        ([e (in-list enemy-units)]
                         #:when (and (u-mode-enemy-targetable? e)
                                     (not (u-flying? e))
                                     (not (u-structure? e))
                                     (not (u-mode-noncombat-sym? (exact-unit-type e)))))
-               (define d (dist-2d tx ty (u-x e) (u-y e)))
-               (values (if (<= d 3.0) (add1 dz) dz)
+               (define ex (u-x e))
+               (define ey (u-y e))
+               (define d (dist-2d tx ty ex ey))
+               (values (if (if strict-min-range? (< d overrun-r) (<= d overrun-r)) (add1 dz) dz)
                        (if (< d 5.0) (add1 c5) c5)
-                       (if (and (>= d 4.5) (<= d 12.5)) (add1 act) act))))
-           ;; Unsiege ONLY when not actively shelling a target in [4.5, 12.5]t AND either:
-           ;;  - an enemy is inside the minimum-range deadzone (<= 3.0t), OR
-           ;;  - >= 2 close ground threats (< 5.0t) while Tank HP < 65%.
+                       (if (and (>= d 4.5) (<= d 12.5)) (add1 act) act)
+                       (if (< d 5.0) (+ csx ex) csx)
+                       (if (< d 5.0) (+ csy ey) csy)
+                       (if (< d 5.0) (add1 cn) cn))))
+           (define has-viable-retreat? : Boolean
+             (if (<= close-n 0)
+                 (not require-retreat-vector?)
+                 (let* ([ecx (/ close-sx (exact->inexact close-n))]
+                        [ecy (/ close-sy (exact->inexact close-n))]
+                        [avx (- tx ecx)]
+                        [avy (- ty ecy)]
+                        [avn (max 0.1 (dist-2d 0.0 0.0 avx avy))]
+                        [hx (->float home-x)]
+                        [hy (->float home-y)]
+                        [hdx (- hx tx)]
+                        [hdy (- hy ty)]
+                        [hdn (dist-2d 0.0 0.0 hdx hdy)]
+                        [bx (+ (/ avx avn) (if (> hdn 4.0) (* 0.25 (/ hdx hdn)) 0.0))]
+                        [by (+ (/ avy avn) (if (> hdn 4.0) (* 0.25 (/ hdy hdn)) 0.0))]
+                        [bn (max 0.1 (dist-2d 0.0 0.0 bx by))]
+                        [rx (+ tx (* 3.5 (/ bx bn)))]
+                        [ry (+ ty (* 3.5 (/ by bn)))])
+                   (and (>= rx 4.0) (<= rx 196.0)
+                        (>= ry 4.0) (<= ry 196.0)
+                        (not (for/or : Boolean ([e (in-list enemy-units)])
+                               (and (u-mode-enemy-targetable? e)
+                                    (not (u-flying? e))
+                                    (not (u-structure? e))
+                                    (not (u-mode-noncombat-sym? (exact-unit-type e)))
+                                    (< (dist-2d rx ry (u-x e) (u-y e)) 2.2))))))))
+           ;; Unsiege ONLY when not actively shelling a target in [4.5, 12.5]t, viable retreat vector exists, AND:
+           ;;  - in strict `< 2.2t` mode: an enemy is inside `< overrun-r` minimum-range deadzone, OR
+           ;;  - in default `<= 3.0t` mode: deadzone overrun OR `>= 2` close ground threats (`< 5.0t`) while Tank HP `< 65%`.
            (if (and (= active-siege-cnt 0)
+                    has-viable-retreat?
                     (or (>= deadzone-cnt 1)
-                        (and (>= close-5t-cnt 2)
+                        (and (not strict-min-range?)
+                             (>= close-5t-cnt 2)
                              (< (u-hp-ratio tank-u) 0.65))))
                (begin
                  (when tr
@@ -5015,6 +5016,7 @@
          #:liberator-harass-targets (Option (HashTable Integer (Pairof Real Real)))
          #:liberator-range-upg? Boolean
          #:max-cyclone-locks-per-step (Option Integer)
+         #:burrow-researched? Boolean
          #:perception Any
          #:owm-enemy-counts Any)
         (Listof (Listof Any))))
@@ -5032,6 +5034,7 @@
                                #:liberator-harass-targets [lib-harass-targets #f]
                                #:liberator-range-upg? [lib-range-upg? #f]
                                #:max-cyclone-locks-per-step [max-cyclone-locks #f]
+                               #:burrow-researched? [burrow-researched? #f]
                                #:perception [fp #f]
                                #:owm-enemy-counts [owm-enemy-counts #f])
   (define tr (or tr-arg (make-unit-mode-tracker)))
@@ -5131,12 +5134,10 @@
   (define hellion-dirs
     (if (or (null? hellions-rev) (not armory-ok?) (eq? armory-arg #f))
         '()
-        (let-values ([(has-army? acx acy has-bio?) (main-army-centroid ally-units)])
-          (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
-                    ([a (in-list (reverse hellions-rev))])
-            (define d (evaluate-hellion-mode/centroid a enemy-units tr current-frame 'auto
-                                                      has-army? acx acy has-bio?))
-            (if d (cons d acc) acc)))))
+        (plan-hellion-modes ally-units enemy-units
+                            #:tracker tr
+                            #:current-frame current-frame
+                            #:armory-ready? #t)))
   (define viking-dirs
     (if (null? vikings-rev)
         '()
@@ -5155,9 +5156,13 @@
                               (cons ga acc))
                             acc)))
                     ally-units)])
-          (plan-viking-modes/list (reverse vikings-rev) viking-ally-pool enemy-units
-                                  tr current-frame home-x home-y enemy-air-memory
-                                  #:owm-enemy-counts owm-enemy-counts))))
+          (plan-viking-modes viking-ally-pool enemy-units
+                             #:tracker tr
+                             #:current-frame current-frame
+                             #:home-x home-x
+                             #:home-y home-y
+                             #:enemy-air-memory enemy-air-memory
+                             #:owm-enemy-counts owm-enemy-counts))))
   (define cyclone-dirs
     (if (null? cyclones-rev)
         '()
@@ -5190,15 +5195,36 @@
         '()
         (plan-widow-mine-modes/list (reverse widow-mines-rev) ally-units enemy-units
                                     tr current-frame '())))
-  ;; W43-P0-4: Emit splash-safe target redirect (<0.45x friendly/enemy supply) or 36f-debounced
-  ;; melee-overrun MORPH_UNSIEGE (390) when all in-range targets would splash friendly Bio!
+  ;; W43-P0-4 + W73-L1: Emit splash-safe target redirect (<0.45x friendly/enemy supply),
+  ;; 36f-debounced splash-overrun MORPH_UNSIEGE (390), or `< 2.2t` isolated unscreened
+  ;; minimum-range overrun emergency unsiege with viable retreat vector!
   (define siege-tank-target-dirs
     (if (null? siege-tanks-rev)
         '()
-        (plan-siege-tank-targets/list (reverse siege-tanks-rev) ally-units enemy-units #t
-                                      #:perception fp
-                                      #:tracker tr
-                                      #:current-frame current-frame)))
+        (let* ([ordered-tanks (reverse siege-tanks-rev)]
+               [base-dirs (plan-siege-tank-targets/list ordered-tanks ally-units enemy-units #t
+                                                        #:perception fp
+                                                        #:tracker tr
+                                                        #:current-frame current-frame)]
+               [acted-tanks : (Mutable-HashTable Integer Boolean) (make-hasheqv)])
+          (for ([bd (in-list base-dirs)])
+            (hash-set! acted-tanks (unit-mode-directive-unit-tag bd) #t))
+          (define emerg-dirs : (Listof unit-mode-directive)
+            (for/fold ([eacc : (Listof unit-mode-directive) '()] #:result (reverse eacc))
+                      ([tk (in-list ordered-tanks)]
+                       #:when (and (eq? (exact-unit-type tk) 'siege-tank-sieged)
+                                   (not (hash-has-key? acted-tanks (u-tag tk)))))
+              (define ed
+                (evaluate-siege-tank-emergency-unsiege
+                 tk ally-units enemy-units
+                 #:tracker tr
+                 #:current-frame current-frame
+                 #:max-overrun-range 2.2
+                 #:require-retreat-vector? #t
+                 #:home-x home-x
+                 #:home-y home-y))
+              (if ed (cons ed eacc) eacc)))
+          (if (null? emerg-dirs) base-dirs (append base-dirs emerg-dirs)))))
   (define liberator-dirs
     (if (null? liberators-rev)
         '()
@@ -5211,6 +5237,39 @@
                   ([a (in-list (reverse fragile-flyers-rev))])
           (define d (evaluate-fragile-flyer-aa-survival a enemy-units #:home-x home-x #:home-y home-y))
           (if d (cons d acc) acc))))
+  (define has-enemy-cyclone?
+    (for/or : Boolean ([e (in-list enemy-units)])
+      (and (u-alive? e) (eq? (exact-unit-type e) 'cyclone))))
+  (define counter-cyclone-dirs : (Listof unit-mode-directive)
+    (if (not has-enemy-cyclone?)
+        '()
+        (let ([busy : (Mutable-HashTable Integer Boolean) (make-hasheqv)])
+          (for ([dl (in-list (list thor-dirs hellion-dirs viking-dirs cyclone-dirs
+                                   widow-mine-dirs siege-tank-target-dirs
+                                   liberator-dirs fragile-flyer-dirs))])
+            (for ([d (in-list dl)])
+              (hash-set! busy (unit-mode-directive-unit-tag d) #t)))
+          (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
+                    ([a (in-list ally-units)]
+                     #:when (and (u-alive? a)
+                                 (> (u-tag a) 0)
+                                 (not (u-structure? a))
+                                 (not (hash-has-key? busy (u-tag a)))))
+            (define cd
+              (break-enemy-cyclone-lock-on a ally-units enemy-units
+                                           #:home-x home-x
+                                           #:home-y home-y
+                                           #:burrow-researched? burrow-researched?
+                                           #:tracker tr
+                                           #:current-frame current-frame))
+            (cond
+              [(not cd) acc]
+              [else
+               (hash-set! busy (unit-mode-directive-unit-tag cd) #t)
+               (when (and (eq? (unit-mode-directive-action cd) 'load-into-transport)
+                          (> (unit-mode-directive-target-tag cd) 0))
+                 (hash-set! busy (unit-mode-directive-target-tag cd) #t))
+               (cons cd acc)])))))
   (if (and (null? thor-dirs)
            (null? hellion-dirs)
            (null? viking-dirs)
@@ -5219,7 +5278,8 @@
            (null? widow-mine-dirs)
            (null? siege-tank-target-dirs)
            (null? liberator-dirs)
-           (null? fragile-flyer-dirs))
+           (null? fragile-flyer-dirs)
+           (null? counter-cyclone-dirs))
       '()
       (append
        (if (null? thor-dirs) '() (map unit-mode-directive->sexp thor-dirs))
@@ -5230,4 +5290,5 @@
        (if (null? widow-mine-dirs) '() (map unit-mode-directive->sexp widow-mine-dirs))
        (if (null? siege-tank-target-dirs) '() (map unit-mode-directive->sexp siege-tank-target-dirs))
        (if (null? liberator-dirs) '() (map unit-mode-directive->sexp liberator-dirs))
-       (if (null? fragile-flyer-dirs) '() (map unit-mode-directive->sexp fragile-flyer-dirs)))))
+       (if (null? fragile-flyer-dirs) '() (map unit-mode-directive->sexp fragile-flyer-dirs))
+       (if (null? counter-cyclone-dirs) '() (map unit-mode-directive->sexp counter-cyclone-dirs)))))

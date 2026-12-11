@@ -39,11 +39,6 @@
 (provide
  ;; Pro-Data & LotV Physics Constants
  SC2-ENDGAME-MAX-SUPPLY
- SC2-ENDGAME-PEAK-WORKERS-TERRAN
- SC2-ENDGAME-PEAK-WORKERS-PROTOSS
- SC2-ENDGAME-PEAK-WORKERS-ZERG
- SC2-ENDGAME-TRIM-WORKERS-CEILING-HI
- SC2-ENDGAME-TRIM-WORKERS-CEILING-LO
  SC2-ENDGAME-MULE-WORKERS-PER-SURPLUS-OC
  SC2-ENDGAME-SURPLUS-OC-BASELINE
  SC2-ENDGAME-TERRAN-TRIM-FLOOR
@@ -69,10 +64,6 @@
  SC2-ENDGAME-REMAX-HIGH-BANK-MINERALS
  SC2-ENDGAME-T3-HIGH-GAS-UNITS
  SC2-ENDGAME-EXPENDABLE-RAID-UNITS
- SC2-ENDGAME-PRO-4TH-BASE-SEC
- SC2-ENDGAME-PRO-5TH-BASE-SEC
- SC2-ENDGAME-PRO-6TH-BASE-SEC
- SC2-ENDGAME-PRO-MAXOUT-195-SEC
  SC2-ENDGAME-TH-LEAD-SEC-PT
  SC2-ENDGAME-TH-LEAD-SEC-ZERG
  SC2-ENDGAME-HALF-DEPLETE-EXPAND-PRIO
@@ -103,7 +94,6 @@
  compute-dynamic-gas-shadow-price
  compute-supply-pinch-multiplier
  compute-army-supply-shadow-price
- score-unit-endgame-lagrangian
  unit-cumulative-cost-supply
  unit-value-per-supply
  unit-gas-per-supply
@@ -133,14 +123,6 @@
 
 (define SC2-ENDGAME-MAX-SUPPLY 200.0) ; sc2-constant: LotV maximum total supply cap
 
-;; Empirical Pro 4-base peak worker ceilings (Pro maxed IQR 68..84 workers around 10:00)
-(define SC2-ENDGAME-PEAK-WORKERS-TERRAN  76) ; pro-data: Terran 4-base saturation peak p75=77.0
-(define SC2-ENDGAME-PEAK-WORKERS-PROTOSS 80) ; pro-data: Protoss 4-base saturation peak p50=78.0 p75=82.0
-(define SC2-ENDGAME-PEAK-WORKERS-ZERG    84) ; pro-data: Zerg 4-base saturation peak p75=81.0..86.0
-
-;; Empirical Pro post-maxout worker trim targets (Pro sustained post-maxout p50=61.0, Terran p50=53.0)
-(define SC2-ENDGAME-TRIM-WORKERS-CEILING-HI 64) ; pro-data: initial post-maxout worker trim ceiling
-(define SC2-ENDGAME-TRIM-WORKERS-CEILING-LO 58) ; pro-data: deep banked post-maxout worker trim ceiling
 (define SC2-ENDGAME-MULE-WORKERS-PER-SURPLUS-OC 3.5) ; physics: 1 MULE (~190 M/min) replaces ~3.5 mineral SCVs
 (define SC2-ENDGAME-SURPLUS-OC-BASELINE     3)  ; pro-data: Orbitals beyond 3 provide surplus MULE eco
 (define SC2-ENDGAME-TERRAN-TRIM-FLOOR       38) ; physics: 8 gas geysers (24 SCVs) + 14 builder/mineral floor
@@ -188,13 +170,6 @@
 (define SC2-ENDGAME-REMAX-HIGH-BANK-MINERALS 2600.0) ; pro-data: >= 2600M scales peak 16 WGs / 12 Rax / 6 OCs
 (define SC2-ENDGAME-GAS-VALUE-WEIGHT         1.5)    ; physics: LotV vespene opportunity weight in (M + 1.5*G)/sup
 
-;; Empirical Pro corpus milestone medians (seconds) & frame equivalents
-(define SC2-ENDGAME-PRO-4TH-BASE-SEC   482.6) ; pro-data: Pro median 4th base start (8:03, 85.0% in >=12m)
-(define SC2-ENDGAME-PRO-5TH-BASE-SEC   649.9) ; pro-data: Pro median 5th base start (10:50, 56.8% in >=12m)
-(define SC2-ENDGAME-PRO-6TH-BASE-SEC   837.3) ; pro-data: Pro median 6th base start (13:57, 31.6% in >=12m)
-(define SC2-ENDGAME-PRO-MAXOUT-195-SEC 660.7) ; pro-data: Pro median time to 195+ supply (11:01)
-(define SC2-ENDGAME-PRO-4TH-BASE-FRAME (SC2-SECONDS->FRAMES SC2-ENDGAME-PRO-4TH-BASE-SEC))
-
 ;; Exact patch-halving (900M small-patch expiry) TownHall build + worker transfer lead times
 (define SC2-ENDGAME-TH-LEAD-SEC-PT          83.0)  ; physics: 71s Protoss/Terran TownHall build + 12s worker transfer
 (define SC2-ENDGAME-TH-LEAD-SEC-ZERG        79.0)  ; physics: 71s Zerg Hatchery morph/creep + 8s worker transfer
@@ -210,7 +185,6 @@
 (define SC2-ENDGAME-ARMY-SHADOW-LO           55.0) ; pro-data: army-supply density shadow ramp onset (294 Pro LotV corpus)
 (define SC2-ENDGAME-ARMY-SHADOW-SPAN         70.0) ; pro-data: 55..125 army-supply ramp span toward maxout density
 (define SC2-ENDGAME-ARMY-SHADOW-SCALE       118.0) ; physics: marginal resource/supply shadow price at 125 army supply
-(define SC2-ENDGAME-LAGRANGIAN-DELTA-MAX    45.0)  ; governor-param: bounded [-45.0, +45.0] endgame priority delta
 (define SC2-ENDGAME-GAS-RICH-MAX-MINERALS   500.0) ; physics: mineral-poor split-map ceiling (< 500M)
 (define SC2-ENDGAME-GAS-RICH-MIN-GAS        1200.0) ; physics: gas-rich split-map floor (>= 1200G)
 
@@ -512,66 +486,6 @@
                                        #:gas-rate g-rate)]
     [else SC2-ENDGAME-GAS-VALUE-WEIGHT]))
 
-;; Marginal combat value density minus scarce-resource & supply-pinch shadow cost in [-45.0, +45.0].
-(define (score-unit-endgame-lagrangian unit-sym
-                                       #:supply-used [sup 120.0]
-                                       #:minerals [min-bank 400.0]
-                                       #:gas [gas-bank 200.0]
-                                       #:mineral-rate [m-rate 0.0]
-                                       #:gas-rate [g-rate 0.0])
-  (define csym (canonical-combat-sym unit-sym))
-  (define rec (and csym (hash-ref SC2-ENDGAME-UNIT-PHYSICS csym #f)))
-  (cond
-    [(not rec) 0.0]
-    [else
-     (define c-min (vector-ref rec 0))
-     (define c-gas (vector-ref rec 1))
-     (define u-sup (vector-ref rec 2))
-     (define t-min (vector-ref rec 3))
-     (define t-gas (vector-ref rec 4))
-     (define tier  (vector-ref rec 7))
-     (cond
-       [(<= u-sup 0.0) 0.0]
-       [else
-        (define sup-fl (exact->inexact sup))
-        (define gas-fl (exact->inexact gas-bank))
-        (define lam-gas
-          (compute-dynamic-gas-shadow-price min-bank gas-bank
-                                            #:mineral-rate m-rate
-                                            #:gas-rate g-rate))
-        (define mu-sup
-          (compute-supply-pinch-multiplier sup-fl
-                                           SC2-ENDGAME-SUPPLY-PINCH-LO
-                                           SC2-ENDGAME-SUPPLY-PINCH-HI))
-        ;; Neutral stoichiometry band [1.25, 2.25] yields 0.0 resource tilt when balanced
-        (define sigma-gas
-          (cond
-            [(> lam-gas 2.25)
-             (clamp-fl (/ (- lam-gas 2.25) (- SC2-ENDGAME-GAS-SHADOW-MAX 2.25)) -1.0 1.0)]
-            [(< lam-gas 1.25)
-             (clamp-fl (- (/ (- 1.25 lam-gas) (- 1.25 SC2-ENDGAME-GAS-SHADOW-MIN))) -1.0 1.0)]
-            [else 0.0]))
-        (define t-denom (+ t-min (* SC2-ENDGAME-GAS-VALUE-WEIGHT t-gas)))
-        (define theta-gas
-          (if (> t-denom 0.0)
-              (/ (* SC2-ENDGAME-GAS-VALUE-WEIGHT t-gas) t-denom)
-              0.0))
-        (define res-delta (* 64.0 sigma-gas (- 0.43 theta-gas))) ; physics: stoichiometric gas share pivot 0.43
-        (define v0 (/ (+ c-min (* SC2-ENDGAME-GAS-VALUE-WEIGHT c-gas)) u-sup))
-        (define q-eff (+ v0 (if (eq? tier 'T3) 22.0 0.0))) ; physics: Tier-3 splash/range/armor density credit
-        (define raw-pinch (* mu-sup 0.58 (- q-eff 92.0))) ; physics: T2 reference combat density 92.0/supply
-        (define pinch-delta
-          (if (and (< raw-pinch 0.0)
-                   (> sigma-gas 0.0)
-                   (= t-gas 0.0)
-                   (not (and (>= sup-fl SC2-ENDGAME-SUPPLY-PINCH-HI)
-                             (>= gas-fl SC2-ENDGAME-T1-SUPPRESS-MIN-GAS))))
-              (* raw-pinch (- 1.0 (* 0.72 sigma-gas)))
-              raw-pinch))
-        (clamp-fl (+ pinch-delta res-delta)
-                  (- SC2-ENDGAME-LAGRANGIAN-DELTA-MAX)
-                  SC2-ENDGAME-LAGRANGIAN-DELTA-MAX)])]))
-
 ;; Returns `(values minerals gas supply)` for `sym`, or `(values 0.0 0.0 0.0)` when unknown.
 (define (unit-cumulative-cost-supply sym)
   (define csym (canonical-combat-sym sym))
@@ -712,12 +626,6 @@
 ;; 4. Dynamic Late-Game Worker Cap & Post-Maxout Trim
 ;; =============================================================================
 
-(define (race-peak-worker-ceiling race)
-  (case (normalize-race-sym race)
-    [(Zerg)    SC2-ENDGAME-PEAK-WORKERS-ZERG]
-    [(Protoss) SC2-ENDGAME-PEAK-WORKERS-PROTOSS]
-    [else      SC2-ENDGAME-PEAK-WORKERS-TERRAN]))
-
 (define (evaluate-endgame-worker-trim-policy
          raw-race
          #:active-bases [raw-active-bases 1]
@@ -742,13 +650,20 @@
   (define orbital-cnt (max 0 (inexact->exact (floor (exact->inexact raw-orbital-count)))))
   (define rich-cnt (max 0 (inexact->exact (floor (exact->inexact raw-rich-geysers)))))
   (define live-w (max 0 (inexact->exact (floor (exact->inexact raw-live-workers)))))
-  (define peak-cap (race-peak-worker-ceiling race))
+  ;; Continuous 4-base physical patch + geyser saturation reference (3 full 16w lines + 1 half-depleted 12w line + 8x3 gas - MULE/Chrono offset)
+  (define th-macro-harvest-offset
+    (case race
+      [(Zerg)    0] ; physics: Zerg Drones morph into buildings with 0 MULE harvest offset
+      [(Protoss) 4] ; physics: 4-worker Chrono-accelerated economy offset across 4 Nexuses
+      [else      8])) ; physics: 8-worker baseline 2-3 Orbital MULE harvest offset
+  (define peak-cap
+    (- (+ (* 16 3) 12 (* 3 8)) ; physics: 3*16 full mineral lines + 12 half-depleted main + 8*3 geyser harvesters
+       th-macro-harvest-offset))
 
   (cond
     [(and (exact-integer? cheese-worker-cap) (> cheese-worker-cap 0))
      (endgame-worker-trim-plan race cheese-worker-cap peak-cap #f 0 0 #f 0 0)]
     [else
-     ;; Saturation demand up to 4-base peak (76 Terran / 80 Protoss / 84 Zerg)
      (define eff-gases
        (if (>= raw-active-gases 0)
            (inexact->exact (floor (exact->inexact raw-active-gases)))
@@ -790,6 +705,8 @@
            (max 0 (- orbital-cnt SC2-ENDGAME-SURPLUS-OC-BASELINE))
            0))
 
+     (define sustained-min-base (* 3 16)) ; physics: 3 active 16-worker mineral lines sustain maxed remax economy
+     (define sustained-lo-floor (+ sustained-min-base 10)) ; physics: 3 mineral lines + 10 gas harvesters post-maxout floor
      (define final-cap
        (cond
          [mined-out-trim-ok?
@@ -807,20 +724,22 @@
                                      (- SC2-ENDGAME-TRIM-FULL-GAS SC2-ENDGAME-TRIM-MIN-GAS))
                                   0.0 1.0)]
                  [blend (* 0.5 (+ sup-t (min min-t gas-t)))]
-                 [race-hi (case race
-                            [(Protoss) SC2-ENDGAME-TRIM-WORKERS-CEILING-HI]
-                            [(Zerg)    (sub1 SC2-ENDGAME-TRIM-WORKERS-CEILING-HI)]
-                            [else      (- SC2-ENDGAME-TRIM-WORKERS-CEILING-HI 2)])]
-                 [race-lo (case race
-                            [(Protoss) (+ SC2-ENDGAME-TRIM-WORKERS-CEILING-LO 2)]
-                            [else      SC2-ENDGAME-TRIM-WORKERS-CEILING-LO])]
+                 [race-hi (+ sustained-min-base
+                             (case race
+                               [(Protoss) 16] ; physics: 5+ gas assimilator load on Protoss T3 fleet
+                               [(Zerg)    15] ; physics: 5 gas extractor load on Zerg T3 + drone morphs
+                               [else      14]))] ; physics: 4-5 gas refinery load with baseline MULEs
+                 [race-lo (+ sustained-min-base
+                             (case race
+                               [(Protoss) 12] ; physics: 4 gas assimilators at deep Protoss bank
+                               [else      10]))] ; physics: 3-4 gas geysers at deep Zerg/Terran bank
                  [raw-trimmed (+ (* (- 1.0 blend) race-hi) (* blend race-lo))]
                  [mule-deduct (if (eq? race 'Terran)
                                   (* SC2-ENDGAME-MULE-WORKERS-PER-SURPLUS-OC surplus-ocs)
                                   0.0)]
                  [adj-trimmed (inexact->exact (round (- raw-trimmed mule-deduct)))])
             (min untrimmed-cap
-                 (max (if (eq? race 'Terran) SC2-ENDGAME-TERRAN-TRIM-FLOOR SC2-ENDGAME-TRIM-WORKERS-CEILING-LO)
+                 (max (if (eq? race 'Terran) SC2-ENDGAME-TERRAN-TRIM-FLOOR sustained-lo-floor)
                       adj-trimmed)))]))
 
      (define freed-sup (max 0 (- untrimmed-cap final-cap)))
@@ -1745,7 +1664,7 @@
   (define min-bank (exact->inexact raw-minerals))
   (define gas-bank (exact->inexact raw-gas))
   (define supply-used (exact->inexact raw-supply-used))
-  (define _workers (exact->inexact raw-workers))
+  (void raw-workers)
   (define total-bldgs (if (hash? kw-total-bldgs) kw-total-bldgs ready-bldg-counts))
 
   (define researched-set (for/seteq ([u (in-list researched-upgrades)] #:when (symbol? u)) u))

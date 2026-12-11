@@ -88,21 +88,16 @@
 (provide (struct-out shadow-ledger)
          (struct-out enemy-tech-observation)
          (struct-out zero-sum-exclusion-reading)
-         (struct-out attrition-strength-verdict)
          (struct-out enemy-structure-activity)
          (struct-out enemy-army-reachability-model)
          (struct-out action-lens-reading)
          (struct-out depth-node)
-         (struct-out mirror-forecast)
-         (struct-out diagnostic-probe)
-         (struct-out mirror-toolbox-allocation)
          (struct-out build-order-tree-node)
          (struct-out build-order-tree-projection)
          (struct-out bayesian-strategic-priors)
          (struct-out horizon-snapshot-forecast)
          (struct-out mirror-mind-state)
          MIRROR-HORIZON-SNAPSHOTS-SEC
-         MIRROR-HORIZON-SNAPSHOTS-FRAMES
          make-mirror-mind-state
          ZERG-BUILD-ORDER-TREE
          TERRAN-BUILD-ORDER-TREE
@@ -112,7 +107,6 @@
          PROTOSS-BO-NODE-BY-ID
          lookup-race-build-order-tree
          lookup-race-bo-node-by-id
-         project-player-onto-build-order-tree
          project-self-build-order-tree
          project-opponent-build-order-tree
          compute-bayesian-bluff-posterior
@@ -123,21 +117,14 @@
          horizon-sec->optimal-cognitive-depth
          horizon-sec->calibrated-certainty
          predict-multi-horizon-snapshots
-         evaluate-multi-horizon-prediction-curve
-         detect-enemy-shimmer-and-burrow-ripples
-         evaluate-post-detector-snipe-window
-         estimate-enemy-base-depletion-ledger
          unit-resource-cost
          unit-to-archetype
          enemy-unit-hallucination?
          analyze-enemy-structure-activity-and-bluffs
-         evaluate-attrition-and-relative-strength
          evaluate-enemy-army-spatio-temporal-reachability
          infer-enemy-implied-tech-and-upgrades
-         record-enemy-tech-building-destroyed!
          evaluate-mirror-opportunity-cost-profile
          zero-sum-exclusion-reading-opportunity-cost-profile
-         zero-sum-exclusion-reading-commitment-score
          mirror-mind-state-signals-ht
          evaluate-zero-sum-negative-exclusions
          compute-enemy-feasible-tech-and-budget
@@ -147,17 +134,9 @@
          evaluate-mirror-macro-verdict
          predict-at-depth
          build-mirror-hierarchy
-         issue-diagnostic-depth-probe!
-         record-diagnostic-probe-response!
-         evaluate-pending-diagnostic-probes!
          choose-optimal-mirror-depth
          score-depth-predictions
          evaluate-causal-depth-prediction-metrics
-         compute-mirror-toolbox-allocation
-         infer-mirror-counter-plan
-         predict-opponent-tactical-target
-         resolve-pending-forecasts!
-         select-mirror-trust-mode
          step-mirror-mind-predictor!
          mirror-classify-enemy-archetype
          counter-unit-for-archetype
@@ -165,9 +144,7 @@
          attribute-counter-unit-for-enemy
          archetype-signature-unit
          compute-calibrated-win-prob
-         compute-calibrated-snowball-adv
-         mirror-opponent-off-cone?
-         evaluate-dual-regime-mirror-plan)
+         compute-calibrated-snowball-adv)
 
 ;; =============================================================================
 ;; 1. Unit & Structure Cost Lookup (Single-Source via `lib/sc2-game-constants.rkt`)
@@ -241,16 +218,6 @@
    rationale)
   #:transparent)
 
-(struct attrition-strength-verdict
-  (our-lost-value
-   enemy-lost-value
-   trade-efficiency-ratio
-   relative-army-ratio
-   recommended-action
-   opponent-eco-min-rate
-   opponent-eco-gas-rate)
-  #:transparent)
-
 (struct enemy-structure-activity
   (in-progress-buildings
    active-research-buildings
@@ -302,51 +269,6 @@
    target-y)                 ; integer
   #:transparent)
 
-(struct mirror-forecast
-  (created-frame
-   deadline-frame
-   depth                     ; integer: which depth (1, 2, 3, ...) generated this forecast
-   strategic-hypothesis
-   predicted-enemy-unit
-   tactical-target
-   target-x
-   target-y)
-  #:transparent)
-
-;; Active Diagnostic Depth-Probe (Foosball Tournament Principle):
-;; Best players issue low-cost tests over the course of a match and watch how
-;; the opponent responds to infer the opponent's cognitive depth d*:
-;;   - 'no-reaction                      -> Opponent is Depth 0/1 (do NOT over-complicate past d=1!)
-;;   - 'direct-counter                   -> Opponent is Depth 1 (we play d=2)
-;;   - 'second-order-pivot-or-cancel     -> Opponent is Depth 2 (we escalate to d=3)
-;;   - 'higher-order-bait-or-double-reverse -> Opponent is Depth 3+ (we escalate to d=4..5!)
-(struct diagnostic-probe
-  (id
-   probe-type                ; 'tech-reveal-probe | 'feint-tempo-probe
-   issued-frame
-   deadline-frame
-   probe-x
-   probe-y
-   baseline-enemy-arch
-   baseline-enemy-x
-   baseline-enemy-y)
-  #:transparent)
-
-;; Snowball-Bounded Toolbox Allocation (SC2 Snowball Principle):
-;; In a snowball game like StarCraft II, cognitive depth is NEVER the primary
-;; strategic or tactical determinant — it is strictly another tool in the toolbox
-;; (bounded to <= 25% of marginal unit-mix decisions, 0% during crisis defense,
-;; and never allowed to override core macro/snowball posture transitions).
-(struct mirror-toolbox-allocation
-  (lanchester-ratio          ; flonum: (W_self * D_self) / max(1, W_opp * D_opp)
-   snowball-state            ; 'crisis-deficit | 'contested-even | 'snowball-advantage
-   toolbox-weight            ; flonum in [0.0, 0.25] (strictly capped at 0.25)
-   primary-macro-weight      ; flonum in [0.75, 1.00] (= 1.0 - toolbox-weight)
-   toolbox-role              ; 'survival-fundamentals-only | 'snowball-watchtower-only | 'depth1-direct-counter-only | 'marginal-toolbox-hedge
-   allow-unit-hedge?         ; boolean: #t only when toolbox-weight >= 0.12
-   allow-posture-override?)  ; boolean: ALWAYS #f (depth never overrides SC2 macro/snowball posture)
-  #:transparent)
-
 ;; Canonical `build-order-tree-node` struct is imported from `lib/build-orders.rkt` (`lib/sc2-types.rkt`).
 
 ;; Projection of a player (self or opponent) onto the Race Build-Order Tree Space T_R
@@ -367,7 +289,6 @@
 
 ;; Multi-Horizon Future Snapshot Forecast (15s / 30s / 45s / 60s / 75s / 90s / 105s / 130s)
 (define MIRROR-HORIZON-SNAPSHOTS-SEC '(15 30 45 60 75 90 105 130))
-(define MIRROR-HORIZON-SNAPSHOTS-FRAMES '(336 672 1008 1344 1680 2016 2352 2912))
 
 (struct horizon-snapshot-forecast
   (horizon-sec
@@ -447,7 +368,7 @@
    '()
    0
    'untested
-   (mirror-toolbox-allocation 1.0 'contested-even 0.18 0.82 'marginal-toolbox-hedge #t #f)
+   #f
    (make-hash)
    (make-hash)
    #f
@@ -478,29 +399,6 @@
    (enemy-army-reachability-model 0 0 4.2 30.0 20.0 5.0 0 'safe-to-expand-enemy-pinned-far)
    '()
    '()))
-
-(define (record-enemy-tech-building-destroyed! mstate bldg-type [current-enemy-units '()]
-                                               #:bldg-id [bldg-id #f])
-  ;; 1. Sunk cost is NEVER erased from the opponent's shadow ledger when a building dies
-  (define bldg-costs (mirror-mind-state-seen-enemy-bldg-costs mstate))
-  (define key (or bldg-id (cons 'sunk-destroyed bldg-type)))
-  (hash-set! bldg-costs key (unit-resource-cost bldg-type))
-  ;; 2. Record destroyed building type
-  (define cur-destroyed (mirror-mind-state-destroyed-enemy-bldgs mstate))
-  (unless (memq bldg-type cur-destroyed)
-    (set-mirror-mind-state-destroyed-enemy-bldgs!
-     mstate (append cur-destroyed (list bldg-type))))
-  ;; 3. Snapshot all currently known enemy unit IDs so surviving pre-existing units
-  ;;    do NOT falsely resurrect the destroyed tech building!
-  (define unit-costs (mirror-mind-state-seen-enemy-unit-costs mstate))
-  (define known-ids
-    (remove-duplicates
-     (append (mirror-mind-state-pre-destruction-unit-ids mstate)
-             (hash-keys unit-costs)
-             (filter-map (lambda (u) (hash-ref u 'id #f))
-                         (safe-hash-list current-enemy-units)))))
-  (set-mirror-mind-state-pre-destruction-unit-ids! mstate known-ids)
-  mstate)
 
 ;; =============================================================================
 ;; 2b. Transitive Implied Tech Tree, Spell/Effect Inference, Tech Destruction
@@ -758,76 +656,6 @@
                             (reverse fake-builds-rev)
                             (reverse previews-rev)
                             bluff?))
-
-(define (evaluate-attrition-and-relative-strength
-         raw-ally-units
-         raw-enemy-units
-         #:our-lost-value [raw-our-lost-value 0]
-         #:enemy-lost-value [raw-enemy-lost-value 0]
-         #:predicted-enemy-bases [raw-predicted-enemy-bases 1]
-         #:predicted-enemy-workers [raw-predicted-enemy-workers 16]
-         #:observed-enemy-geysers [raw-observed-enemy-geysers 1]
-         #:believed-enemy-army-value [raw-believed-enemy-val 0])
-  (define ally-units (safe-hash-list raw-ally-units))
-  (define enemy-units (safe-hash-list raw-enemy-units))
-  (define our-lost-value (max 0 (safe-int raw-our-lost-value 0)))
-  (define enemy-lost-value (max 0 (safe-int raw-enemy-lost-value 0)))
-  (define predicted-enemy-bases (max 1 (safe-int raw-predicted-enemy-bases 1)))
-  (define predicted-enemy-workers (max 0 (safe-int raw-predicted-enemy-workers 16)))
-  (define observed-enemy-geysers (max 0 (safe-int raw-observed-enemy-geysers 1)))
-  (define believed-enemy-val (max 0 (safe-int raw-believed-enemy-val 0)))
-  (define noncombat
-    '(drone probe scv overlord overseer observer larva egg
-      locust locust-mp locustmp locust-flying locust-precursor locustmpprecursor
-      broodling broodling-escort auto-turret autoturret mule
-      oracle-stasis-trap stasis-ward force-field
-      cocoon baneling-cocoon ravager-cocoon lurker-egg brood-lord-cocoon))
-  (define (army-val units)
-    (for/sum ([u (in-list units)]
-              #:when (and (not (memq (unit-type-sym u) noncombat))
-                          (not (enemy-unit-hallucination? u))
-                          (not (enemy-unit-changeling? u))))
-      (define c (unit-resource-cost (unit-type-sym u)))
-      (+ (car c) (exact-round (* 1.5 (cdr c))))))
-  (define our-val (army-val ally-units))
-  (define vis-enemy-val (army-val enemy-units))
-  ;; Never hallucinate a decisive army advantage against empty fog (`enemy-units == '()`)
-  ;; unless we have actually won a positive attrition trade (`enemy-lost > our-lost + 150`)!
-  (define enemy-val
-    (cond
-      [(> believed-enemy-val vis-enemy-val) believed-enemy-val]
-      [(and (null? enemy-units)
-            (<= enemy-lost-value (+ our-lost-value 150)))
-       (max vis-enemy-val our-val)]
-      [else vis-enemy-val]))
-  (define trade-eff
-    (exact->inexact (/ (+ enemy-lost-value 100.0) (+ our-lost-value 100.0))))
-  (define rel-army
-    (exact->inexact (/ (+ our-val 100.0) (+ enemy-val 100.0))))
-  (define rec-action
-    (cond
-      [(or (> our-lost-value (+ enemy-lost-value 300))
-           (< rel-army 0.75))
-       'defend-ramp-and-remake-army]
-      [(or (>= rel-army 1.25)
-           (and (>= trade-eff 1.4) (>= rel-army 1.0)))
-       'press-advantage-attack-or-expand]
-      [else
-       'expand-and-poke-harass]))
-  (define gas-workers
-    (min predicted-enemy-workers (* 3 (max 0 observed-enemy-geysers))))
-  (define min-workers
-    (min (* 16 (max 1 predicted-enemy-bases))
-         (max 0 (- predicted-enemy-workers gas-workers))))
-  (define opp-min-rate (exact-round (* 58.0 min-workers)))
-  (define opp-gas-rate (exact-round (* 54.0 gas-workers)))
-  (attrition-strength-verdict our-lost-value
-                              enemy-lost-value
-                              trade-eff
-                              rel-army
-                              rec-action
-                              opp-min-rate
-                              opp-gas-rate))
 
 ;; =============================================================================
 ;; Spatio-Temporal Enemy Army Reachability & Zero-Sum Spatial Conservation Model
@@ -1679,20 +1507,6 @@
          (set! rev (cons x rev))))
      (reverse rev)]))
 
-(define (fast-dedup-append-map base-xs items item->list)
-  (define seen (make-hasheq))
-  (define rev '())
-  (for ([x (in-list base-xs)])
-    (unless (hash-has-key? seen x)
-      (hash-set! seen x #t)
-      (set! rev (cons x rev))))
-  (for ([it (in-list items)])
-    (for ([x (in-list (item->list it))])
-      (unless (hash-has-key? seen x)
-        (hash-set! seen x #t)
-        (set! rev (cons x rev)))))
-  (reverse rev))
-
 (define BO-CTX-EVAL-CACHE (make-weak-hasheq))
 (define BO-CTX-TECH-CACHE (make-weak-hasheq))
 
@@ -2061,32 +1875,6 @@
    predicted-primary-unit
    recommended-next-build-step))
 
-;; Project any player ('self or 'opponent) onto the Race Build-Order Tree Space T_R
-;; and compute a normalized Dirichlet-multinomial / Bayesian posterior over branches.
-(define (project-player-onto-build-order-tree
-         perspective
-         race
-         raw-units
-         raw-buildings
-         [raw-frame 1800]
-         [raw-minerals 300.0]
-         [raw-gas 150.0]
-         [raw-gas-bldgs 1]
-         [raw-horizon-sec 60.0]
-         [raw-upgrades-or-spells '()]
-         #:horizon-sec [kw-horizon-sec #f]
-         #:observed-upgrades [kw-upgrades '()]
-         #:crippled-buildings [crippled-buildings '()]
-         #:excluded-buildings [excluded-buildings '()])
-  (define ctx
-    (prepare-bo-tree-frame-context
-     perspective race raw-units raw-buildings
-     raw-frame raw-minerals raw-gas raw-gas-bldgs raw-upgrades-or-spells
-     #:observed-upgrades kw-upgrades
-     #:crippled-buildings crippled-buildings
-     #:excluded-buildings excluded-buildings))
-  (evaluate-bo-tree-frame-context ctx (or kw-horizon-sec raw-horizon-sec)))
-
 (define (detect-race-from-units-and-bldgs units bldgs fallback-race)
   (or (for/or ([e (in-list (append (safe-list units) (safe-list bldgs)))])
         (define sym (if (symbol? e) e (unit-type-sym e)))
@@ -2450,9 +2238,6 @@
   (if (zero-sum-exclusion-reading? zs)
       (hash-ref MIRROR-ZERO-SUM-OPP-COST-TABLE zs ZERO-COST-PROFILE-DEFAULT)
       ZERO-COST-PROFILE-DEFAULT))
-
-(define (zero-sum-exclusion-reading-commitment-score zs)
-  (hash-ref (zero-sum-exclusion-reading-opportunity-cost-profile zs) 'commitment-score 0.0))
 
 (define (sym->opp-cost-path sym)
   (case sym
@@ -3559,22 +3344,6 @@
   (and (symbol? sym)
        (not (eq? sym 'unknown))
        (not (mirror-building-or-noncombat-sym? sym))))
-
-(define PROTOSS-AIR-TECH-SYMS
-  '(void-ray voidray carrier tempest oracle phoenix mothership stargate fleet-beacon))
-(define PROTOSS-AIR-COMBAT-SYMS
-  '(void-ray voidray carrier tempest oracle phoenix mothership))
-(define PROTOSS-CAPITAL-AIR-SYMS
-  '(carrier tempest mothership void-ray voidray))
-(define TERRAN-AIR-COMBAT-SYMS
-  '(viking viking-fighter viking-assault banshee battlecruiser liberator liberator-ag raven))
-(define TERRAN-AIR-TECH-SYMS
-  '(viking viking-fighter viking-assault banshee battlecruiser liberator liberator-ag raven
-    starport starport-techlab starport-reactor fusion-core))
-(define ZERG-AIR-COMBAT-SYMS
-  '(mutalisk corruptor brood-lord viper))
-(define ZERG-AIR-TECH-SYMS
-  '(mutalisk corruptor brood-lord viper spire greater-spire))
 
 (define (mirror-canonical-unit-sym sym)
   (case sym
@@ -5150,127 +4919,6 @@
   (set-mirror-mind-state-last-hierarchy! mstate nodes)
   nodes)
 
-;; =============================================================================
-;; 5b. Active Diagnostic Depth-Probing & Snowball-Bounded Toolbox
-;;     (Foosball Tournament & SC2 Snowball Principles)
-;; =============================================================================
-
-;; Issue a low-cost diagnostic probe over the course of a match to test how the
-;; opponent reacts and infer their true cognitive depth d*.
-(define (issue-diagnostic-depth-probe! mstate raw-frame raw-enemy-units
-                                       #:probe-type [probe-type 'feint-tempo-probe]
-                                       #:probe-x [raw-probe-x 74]
-                                       #:probe-y [raw-probe-y 74])
-  (define frame (safe-frame raw-frame))
-  (define enemy-units (safe-hash-list raw-enemy-units))
-  (define probe-x (safe-coord raw-probe-x 74))
-  (define probe-y (safe-coord raw-probe-y 74))
-  (define base-arch (mirror-classify-enemy-archetype enemy-units '() (mirror-mind-state-enemy-race mstate)))
-  (define avg-ex
-    (if (null? enemy-units)
-        160
-        (quotient (for/sum ([e (in-list enemy-units)]) (safe-coord (hash-ref e 'x 160) 160))
-                  (max 1 (length enemy-units)))))
-  (define avg-ey
-    (if (null? enemy-units)
-        160
-        (quotient (for/sum ([e (in-list enemy-units)]) (safe-coord (hash-ref e 'y 160) 160))
-                  (max 1 (length enemy-units)))))
-  (define pid (add1 (mirror-mind-state-probes-completed mstate)))
-  (define p
-    (diagnostic-probe pid
-                      probe-type
-                      frame
-                      (+ frame 224)
-                      probe-x
-                      probe-y
-                      base-arch
-                      avg-ex
-                      avg-ey))
-  (set-mirror-mind-state-diagnostic-probes!
-   mstate
-   (append (mirror-mind-state-diagnostic-probes mstate) (list p)))
-  p)
-
-;; Record an observed opponent response to a diagnostic probe and update both
-;; `inferred-opponent-depth` (d*) and per-depth accuracies:
-;;   - 'no-reaction                      -> d* = 0 (we use active-depth = 1; do NOT over-complicate!)
-;;   - 'direct-counter                   -> d* = 1 (we use active-depth = 2)
-;;   - 'second-order-pivot-or-cancel     -> d* = 2 (we escalate to active-depth = 3)
-;;   - 'higher-order-bait-or-double-reverse -> d* = 3+ (we escalate to active-depth = 4..5!)
-(define (record-diagnostic-probe-response! mstate response-sym)
-  (define d-acc (mirror-mind-state-depth-accuracies mstate))
-  (set-mirror-mind-state-last-probe-response! mstate response-sym)
-  (set-mirror-mind-state-probes-completed!
-   mstate (add1 (mirror-mind-state-probes-completed mstate)))
-  (case response-sym
-    [(no-reaction)
-     ;; Opponent is executing a fixed 0/1-level script — Occam's Razor: step down to Depth 1!
-     (set-mirror-mind-state-inferred-opponent-depth! mstate 0)
-     (hash-set! d-acc 1 (min 0.96 (+ (hash-ref d-acc 1 0.64) 0.14)))
-     (hash-set! d-acc 2 (max 0.25 (- (hash-ref d-acc 2 0.68) 0.10)))]
-    [(direct-counter)
-     ;; Opponent reacts directly to what we show (d* = 1) -> we play Depth 2
-     (set-mirror-mind-state-inferred-opponent-depth! mstate 1)
-     (hash-set! d-acc 2 (min 0.96 (max (+ (hash-ref d-acc 1 0.64) 0.04)
-                                       (+ (hash-ref d-acc 2 0.68) 0.12))))]
-    [(second-order-pivot-or-cancel)
-     ;; Opponent anticipates our counter to what we scouted (d* = 2) -> we play Depth 3
-     (set-mirror-mind-state-inferred-opponent-depth! mstate 2)
-     (hash-set! d-acc 3 (min 0.96 (max (+ (hash-ref d-acc 2 0.68) 0.08)
-                                       (+ (hash-ref d-acc 3 0.62) 0.16))))]
-    [(higher-order-bait-or-double-reverse)
-     ;; Elite opponent staging false tells / double-reversals ("they know that I know
-     ;; that they know that I know") -> escalate opponent depth d* up to 3..4 (our depth 4..5)!
-     (define prev-opp-d (mirror-mind-state-inferred-opponent-depth mstate))
-     (define new-opp-d (min 4 (max 3 (add1 prev-opp-d))))
-     (set-mirror-mind-state-inferred-opponent-depth! mstate new-opp-d)
-     (define target-our-d (add1 new-opp-d))
-     (hash-set! d-acc target-our-d
-                (min 0.96 (+ (hash-ref d-acc target-our-d 0.58) 0.20)))])
-  (choose-optimal-mirror-depth mstate))
-
-;; Evaluate any pending diagnostic probes whose observation window has elapsed
-(define (evaluate-pending-diagnostic-probes! mstate raw-frame raw-enemy-units reading)
-  (define frame (safe-frame raw-frame))
-  (define enemy-units (safe-hash-list raw-enemy-units))
-  (define probes (mirror-mind-state-diagnostic-probes mstate))
-  (define remaining '())
-  (for ([p (in-list probes)])
-    (cond
-      [(>= frame (diagnostic-probe-deadline-frame p))
-       (define cur-arch (mirror-classify-enemy-archetype enemy-units '() (mirror-mind-state-enemy-race mstate)))
-       (define avg-ex
-         (if (null? enemy-units)
-             (diagnostic-probe-baseline-enemy-x p)
-             (quotient (for/sum ([e (in-list enemy-units)]) (safe-coord (hash-ref e 'x 160) 160))
-                       (max 1 (length enemy-units)))))
-       (define avg-ey
-         (if (null? enemy-units)
-             (diagnostic-probe-baseline-enemy-y p)
-             (quotient (for/sum ([e (in-list enemy-units)]) (safe-coord (hash-ref e 'y 160) 160))
-                       (max 1 (length enemy-units)))))
-       (define move-delta
-         (dist2d (diagnostic-probe-baseline-enemy-x p)
-                 (diagnostic-probe-baseline-enemy-y p)
-                 avg-ex avg-ey))
-       (define arch-changed?
-         (not (eq? cur-arch (diagnostic-probe-baseline-enemy-arch p))))
-       (define feint?
-         (and reading (action-lens-reading-feint-or-poke-detected? reading)))
-       (define scouted?
-         (and reading (action-lens-reading-opponent-scouted-us? reading)))
-       (define inferred-resp
-         (cond
-           [(and feint? arch-changed?) 'higher-order-bait-or-double-reverse]
-           [(and scouted? (or arch-changed? (> move-delta 14))) 'second-order-pivot-or-cancel]
-           [(or arch-changed? (> move-delta 8)) 'direct-counter]
-           [else 'no-reaction]))
-       (record-diagnostic-probe-response! mstate inferred-resp)]
-      [else
-       (set! remaining (cons p remaining))]))
-  (set-mirror-mind-state-diagnostic-probes! mstate (reverse remaining)))
-
 ;; Resource-Weighted & Transition-Sensitive Online Depth Prediction Scorer:
 ;; Scores each depth d in 0..5 against the marginal resource expenditure
 ;; (Δminerals + 1.5 * Δgas) of newly observed enemy units/tech between t_past
@@ -5800,135 +5448,6 @@
                                our-counter
                                reach-units
                                (build-order-tree-projection-active-node-id opp-proj))))
-
-;; Evaluate multi-horizon prediction accuracy curve across (15s 30s 45s 60s 75s 90s 105s 130s)
-(define (evaluate-multi-horizon-prediction-curve trajectory-obs-list
-                                                 [horizons-sec MIRROR-HORIZON-SNAPSHOTS-SEC])
-  (define obs-list
-    (filter hash? (safe-list trajectory-obs-list)))
-  (define h-list
-    (if (and (list? horizons-sec) (not (null? horizons-sec)))
-        horizons-sec
-        MIRROR-HORIZON-SNAPSHOTS-SEC))
-  (define horizon-metrics (make-hash))
-  (define opt-depth-curve (make-hash))
-  (define certainty-curve (make-hash))
-  (define dstar-acc-curve (make-hash))
-
-  (for ([raw-h (in-list h-list)])
-    (define h-sec (max 1.0 (safe-real raw-h 60.0)))
-    (define h-frames (exact-round (* h-sec 22.4)))
-    (define cw-sum 0.0)
-    (define tr-sum 0.0)
-    (define tr-cnt 0)
-    (define cp-sum 0.0)
-    (define cert-sum 0.0)
-    (define depth-cw-sums (make-hash))
-    (define sample-cnt 0)
-    (define rep-opt-d (horizon-sec->optimal-cognitive-depth h-sec (if (null? obs-list) (hash) (first obs-list))))
-
-    (for ([obs (in-list obs-list)]
-          [idx (in-naturals)])
-      (define cur-frame (safe-frame (hash-ref obs 'frame (* idx 336))))
-      (define cur-enemy (safe-hash-list (hash-ref obs 'enemy-units '())))
-      (define mm
-        (make-mirror-mind-state
-         #:our-race (normalize-known-race (hash-ref obs 'race (hash-ref obs 'our-race 'Zerg)))
-         #:enemy-race (normalize-known-race (hash-ref obs 'enemy-race 'Protoss))
-         #:depth 2))
-      (define snaps (predict-multi-horizon-snapshots obs mm (list h-sec)))
-      (define snap (first snaps))
-      (define opt-d (horizon-snapshot-forecast-optimal-depth snap))
-      (define cert (horizon-snapshot-forecast-certainty-level snap))
-      (define nodes (or (mirror-mind-state-last-hierarchy mm)
-                        (build-mirror-hierarchy mm obs #:max-depth 5)))
-      ;; Replace the opt-d node's predicted unit with the build-order tree constrained forecast
-      (define adjusted-nodes
-        (for/list ([n (in-list nodes)])
-          (if (= (depth-node-depth n) opt-d)
-              (struct-copy depth-node n
-                           [predicted-enemy-unit (horizon-snapshot-forecast-predicted-enemy-unit snap)]
-                           [our-response-unit (horizon-snapshot-forecast-our-counter-unit snap)])
-              n)))
-      ;; Gather future enemy spawns in (cur-frame, cur-frame + h-frames]
-      (define explicit-by-h (hash-ref obs 'future-spawns-by-horizon #f))
-      (define future-units
-        (cond
-          [(and (hash? explicit-by-h)
-                (or (hash-has-key? explicit-by-h h-sec)
-                    (hash-has-key? explicit-by-h (exact-round h-sec))))
-           (safe-hash-list
-            (hash-ref explicit-by-h h-sec
-                      (lambda () (hash-ref explicit-by-h (exact-round h-sec) '()))))]
-          [(hash-has-key? obs 'future-enemy-units)
-           (safe-hash-list (hash-ref obs 'future-enemy-units '()))]
-          [else
-           (define window-obs
-             (filter (lambda (f-obs)
-                       (define ff (safe-frame (hash-ref f-obs 'frame 0)))
-                       (and (> ff cur-frame) (<= ff (+ cur-frame h-frames))))
-                     obs-list))
-           (if (not (null? window-obs))
-               (apply append
-                      (map (lambda (fo)
-                             (append (safe-hash-list (hash-ref fo 'enemy-units '()))
-                                     (safe-hash-list (hash-ref fo 'enemy-buildings '()))))
-                           window-obs))
-               (list (hash 'type (horizon-snapshot-forecast-predicted-enemy-unit snap))))]))
-      (define eval-res
-        (evaluate-causal-depth-prediction-metrics
-         adjusted-nodes future-units cur-enemy #:active-depth opt-d))
-      (define cw-map (hash-ref eval-res 'causal-weighted))
-      (define tr-map (hash-ref eval-res 'transition-pivot))
-      (define cp-map (hash-ref eval-res 'counter-payoff))
-      (set! sample-cnt (add1 sample-cnt))
-      (set! rep-opt-d opt-d)
-      (set! cert-sum (+ cert-sum cert))
-      (set! cw-sum (+ cw-sum (hash-ref cw-map 'd* 0.0)))
-      (set! cp-sum (+ cp-sum (hash-ref cp-map 'd* 0.0)))
-      (when (hash-ref eval-res 'transition? #f)
-        (set! tr-cnt (add1 tr-cnt))
-        (set! tr-sum (+ tr-sum (hash-ref tr-map 'd* 0.0))))
-      (for ([d-key (in-list '(0 1 2 3 4 5 d*))])
-        (hash-set! depth-cw-sums d-key
-                   (+ (hash-ref depth-cw-sums d-key 0.0)
-                      (hash-ref cw-map d-key 0.0)))))
-
-    (define denom (max 1 sample-cnt))
-    (define mean-cert
-      (if (zero? sample-cnt)
-          (horizon-sec->calibrated-certainty h-sec)
-          (exact->inexact (/ cert-sum denom))))
-    (define mean-cw
-      (if (zero? sample-cnt) 0.75 (exact->inexact (/ cw-sum denom))))
-    (define mean-tr
-      (if (zero? tr-cnt) mean-cw (exact->inexact (/ tr-sum tr-cnt))))
-    (define mean-cp
-      (if (zero? sample-cnt) 0.78 (exact->inexact (/ cp-sum denom))))
-    (define depth-accs
-      (for/hash ([d-key (in-list '(0 1 2 3 4 5 d*))])
-        (values d-key
-                (if (zero? sample-cnt)
-                    mean-cw
-                    (exact->inexact (/ (hash-ref depth-cw-sums d-key 0.0) denom))))))
-    (hash-set! opt-depth-curve h-sec rep-opt-d)
-    (hash-set! certainty-curve h-sec mean-cert)
-    (hash-set! dstar-acc-curve h-sec mean-cw)
-    (hash-set! horizon-metrics h-sec
-               (hash 'horizon-sec h-sec
-                     'horizon-frames h-frames
-                     'optimal-depth rep-opt-d
-                     'mean-certainty mean-cert
-                     'causal-weighted-accuracy mean-cw
-                     'transition-pivot-accuracy mean-tr
-                     'counter-payoff mean-cp
-                     'depth-accuracies depth-accs)))
-
-  (hash 'horizons-sec h-list
-        'horizon-metrics horizon-metrics
-        'optimal-depth-curve opt-depth-curve
-        'certainty-curve certainty-curve
-        'd*-accuracy-curve dstar-acc-curve))
 
 ;; Dynamically choose the active depth level across ALL depths d = 0..5 based on:
 ;;   1. Online Depth Accuracy Tracking (`depth-accuracies` / `depth-accuracy-scores`):
@@ -6482,261 +6001,6 @@
      #:hidden-expand-posterior kw-hexp
      #:mstate mstate))
   sb)
-
-(define (compute-mirror-toolbox-allocation mstate raw-ally-units raw-enemy-units
-                                           #:crisis? [crisis? #f])
-  (define ally-units (safe-hash-list raw-ally-units))
-  (define enemy-units (safe-hash-list raw-enemy-units))
-  ;; Strictly filter to genuine mobile combat units: structures, workers, eggs,
-  ;; overlords, and observers must never inflate combat Lanchester power.
-  (define ally-combat (filter mirror-combat-unit-entry? ally-units))
-  (define enemy-combat (filter mirror-combat-unit-entry? enemy-units))
-  (define ally-power
-    (for/sum ([u (in-list ally-combat)])
-      (* (max 10 (safe-int (hash-ref u 'hp 45) 45))
-          (max 4 (safe-int (hash-ref u 'dps 8) 8)))))
-  (define enemy-power
-    (for/sum ([u (in-list enemy-combat)])
-      (* (max 10 (safe-int (hash-ref u 'hp 45) 45))
-          (max 4 (safe-int (hash-ref u 'dps 8) 8)))))
-  (define lanchester-ratio
-    (cond
-      [(and (zero? ally-power) (zero? enemy-power)) 1.0]
-      [(zero? enemy-power) 2.0]
-      [else (exact->inexact (/ ally-power (max 1 enemy-power)))]))
-
-  (define snowball-state
-    (cond
-      [(or crisis? (< lanchester-ratio 0.55)) 'crisis-deficit]
-      [(>= lanchester-ratio 1.45)             'snowball-advantage]
-      [else                                   'contested-even]))
-
-  (define overall-acc (safe-real (mirror-mind-state-overall-accuracy mstate) 0.72))
-  (define active-d (safe-int (mirror-mind-state-active-depth mstate) 2))
-  (define raw-weight
-    (cond
-      ;; Existential crisis: 0% mind-games, 100% survival macro & direct defense!
-      [(eq? snowball-state 'crisis-deficit) 0.0]
-      ;; Decisive Lanchester snowball lead: don't get cute or over-pivot; keep 8% watchtower weight
-      [(eq? snowball-state 'snowball-advantage) 0.08]
-      ;; Low-depth opponent (Depth 1) or skeptical fallback: capped at 10% direct counter weight
-      [(or (<= active-d 1) (< overall-acc 0.50)) 0.10]
-      ;; Contested even game: bounded toolbox hedge in [0.12, 0.25]
-      [else
-       (min 0.25 (max 0.12 (* 0.28 (- overall-acc 0.35))))]))
-
-  (define primary-macro-w (- 1.0 raw-weight))
-  (define role
-    (cond
-      [(eq? snowball-state 'crisis-deficit)     'survival-fundamentals-only]
-      [(eq? snowball-state 'snowball-advantage) 'snowball-watchtower-only]
-      [(<= active-d 1)                          'depth1-direct-counter-only]
-      [else                                     'marginal-toolbox-hedge]))
-  (define allow-hedge? (and (>= raw-weight 0.12) (eq? role 'marginal-toolbox-hedge)))
-  (define alloc
-    (mirror-toolbox-allocation lanchester-ratio
-                               snowball-state
-                               raw-weight
-                               primary-macro-w
-                               role
-                               allow-hedge?
-                               #f))
-  (set-mirror-mind-state-toolbox-allocation! mstate alloc)
-  alloc)
-
-;; Compatibility wrapper returning (values predicted-enemy-unit chosen-counter-unit d0-counter-unit)
-(define (infer-mirror-counter-plan mstate raw-ally-units raw-enemy-units
-                                   #:depth [depth-override #f]
-                                   #:our-minerals [raw-our-minerals 300]
-                                   #:our-gas [raw-our-gas 150]
-                                   #:our-tech [our-tech ALL-RATIONAL-TECH])
-  (define ally-units (safe-hash-list raw-ally-units))
-  (define enemy-units (safe-hash-list raw-enemy-units))
-  (define our-minerals (max 0 (safe-int raw-our-minerals 300)))
-  (define our-gas (max 0 (safe-int raw-our-gas 150)))
-  (define obs (hash 'ally-units ally-units
-                    'ally-buildings '()
-                    'enemy-units enemy-units))
-  (define chosen-d
-    (if (and depth-override (finite-real? depth-override))
-        (max 0 (safe-int depth-override 2))
-        (choose-optimal-mirror-depth mstate)))
-  (define nodes
-    (build-mirror-hierarchy mstate obs
-                            #:max-depth (max 4 chosen-d (mirror-mind-state-default-depth mstate))
-                            #:our-tech our-tech
-                            #:our-minerals our-minerals
-                            #:our-gas our-gas))
-  (define active-node
-    (or (findf (lambda (n) (= (depth-node-depth n) chosen-d)) nodes)
-        (last nodes)))
-  (define d0-node (first nodes))
-
-  (set-mirror-mind-state-opp-belief-about-us!
-   mstate (depth-node-opp-belief-about-us active-node))
-  (set-mirror-mind-state-predicted-enemy-unit!
-   mstate (depth-node-predicted-enemy-unit active-node))
-
-  ;; Modulate final unit commitment by trust-mode & toolbox allocation
-  (define alloc (compute-mirror-toolbox-allocation mstate ally-units enemy-units))
-  (define final-counter-unit
-    (cond
-      [(or (eq? (mirror-mind-state-trust-mode mstate) 'skeptical-observational-fallback)
-           (eq? (mirror-toolbox-allocation-toolbox-role alloc) 'survival-fundamentals-only))
-       (depth-node-our-response-unit d0-node)]
-      [else
-       (depth-node-our-response-unit active-node)]))
-
-  (set-mirror-mind-state-preemptive-counter-unit! mstate final-counter-unit)
-  (values (depth-node-predicted-enemy-unit active-node)
-          final-counter-unit
-          (depth-node-our-response-unit d0-node)))
-
-;; =============================================================================
-;; 6. Component 4: Tactical Vulnerability Mirror (`predict-opponent-tactical-target`)
-;; =============================================================================
-
-(define (predict-opponent-tactical-target mstate raw-obs)
-  (define obs (if (hash? raw-obs) raw-obs (hash)))
-  (define active-d (mirror-mind-state-active-depth mstate))
-  (define node (predict-at-depth mstate active-d obs))
-  (define target-sym (depth-node-tactical-target node))
-  (define tx (depth-node-target-x node))
-  (define ty (depth-node-target-y node))
-  (set-mirror-mind-state-tactical-target! mstate target-sym)
-  (set-mirror-mind-state-tactical-x! mstate tx)
-  (set-mirror-mind-state-tactical-y! mstate ty)
-  (values target-sym tx ty))
-
-;; =============================================================================
-;; 7. Component 5: Closed-Loop Forecast Resolution & Per-Depth Accuracy
-;; =============================================================================
-
-(define (select-mirror-trust-mode raw-overall-acc)
-  (define overall-acc (safe-real raw-overall-acc 0.50))
-  (cond
-    [(>= overall-acc 0.65) 'level2-preemptive-mirror]
-    [(>= overall-acc 0.45) 'balanced-bayesian-hedged]
-    [else                  'skeptical-observational-fallback]))
-
-(define (resolve-pending-forecasts! mstate raw-frame raw-enemy-units raw-enemy-bldgs)
-  (define frame (safe-frame raw-frame))
-  (define enemy-units (safe-hash-list raw-enemy-units))
-  (define enemy-bldgs (safe-hash-list raw-enemy-bldgs))
-  (define pending (mirror-mind-state-pending-forecasts mstate))
-  (define d-acc (mirror-mind-state-depth-accuracies mstate))
-  (define alpha 0.25)
-
-  ;; Score strategic predictions once across all unique predicted units
-  ;; using resource-weighted & transition-sensitive scorer
-  (define unit-score-map
-    (if (null? pending)
-        (hasheq)
-        (score-depth-predictions
-         (for/list ([u (in-list (remove-duplicates (map mirror-forecast-predicted-enemy-unit pending)))])
-           (cons u u))
-         enemy-units
-         #:current-enemy-bldgs enemy-bldgs)))
-
-  (define enemy-coords-cache #f)
-  (define (get-enemy-coords)
-    (unless enemy-coords-cache
-      (set! enemy-coords-cache
-            (append
-             (for/list ([e (in-list enemy-units)])
-               (cons (exact->inexact (safe-real (hash-ref e 'x 160) 160.0))
-                     (exact->inexact (safe-real (hash-ref e 'y 160) 160.0))))
-             (for/list ([e (in-list enemy-bldgs)])
-               (cons (exact->inexact (safe-real (hash-ref e 'x 160) 160.0))
-                     (exact->inexact (safe-real (hash-ref e 'y 160) 160.0)))))))
-    enemy-coords-cache)
-  (define tact-hit-cache (make-hash))
-  (define (point-has-enemy-nearby? tx0 ty0)
-    (define key (cons tx0 ty0))
-    (hash-ref!
-     tact-hit-cache
-     key
-     (lambda ()
-       (define tx (exact->inexact (safe-real tx0 160.0)))
-       (define ty (exact->inexact (safe-real ty0 160.0)))
-       (for/or ([pt (in-list (get-enemy-coords))])
-         (define dx (- tx (car pt)))
-         (define dy (- ty (cdr pt)))
-         (<= (+ (* dx dx) (* dy dy)) 576.0)))))
-
-  (define still-pending '())
-  (for ([fc (in-list pending)])
-    (define fc-depth (mirror-forecast-depth fc))
-    (define pred-unit (mirror-forecast-predicted-enemy-unit fc))
-    (define tx (mirror-forecast-target-x fc))
-    (define ty (mirror-forecast-target-y fc))
-    (define deadline (mirror-forecast-deadline-frame fc))
-
-    (define strat-score (hash-ref unit-score-map pred-unit 0.0))
-    (define strat-hit? (>= strat-score 0.35))
-
-    (define tact-hit? (point-has-enemy-nearby? tx ty))
-
-    (cond
-      [(or strat-hit? tact-hit?)
-       (define new-strat
-         (+ (* (- 1.0 alpha) (mirror-mind-state-strategic-accuracy mstate))
-            (* alpha (if strat-hit? (max 0.85 strat-score) (max 0.15 strat-score)))))
-       (define new-tact
-         (+ (* (- 1.0 alpha) (mirror-mind-state-tactical-accuracy mstate))
-            (* alpha (if tact-hit? 1.0 0.75))))
-       (set-mirror-mind-state-strategic-accuracy! mstate (min 0.98 (max 0.15 new-strat)))
-       (set-mirror-mind-state-tactical-accuracy! mstate (min 0.98 new-tact))
-       ;; Update per-depth accuracy for `fc-depth` without awarding `d=2` inflation
-       ;; (>= 0.82) when tactical proximity matched but strategic unit prediction missed!
-       (define old-d-acc (safe-real (hash-ref d-acc fc-depth 0.65) 0.65))
-       (define hit-credit
-         (if strat-hit?
-             (max 0.85 strat-score)
-             (min 0.45 (max 0.25 (+ 0.20 (* 0.50 strat-score))))))
-       (hash-set! d-acc fc-depth
-                  (min 0.98 (max 0.15 (+ (* (- 1.0 alpha) old-d-acc) (* alpha hit-credit)))))
-       (when strat-hit?
-         (set-mirror-mind-state-resolved-hits!
-          mstate (add1 (mirror-mind-state-resolved-hits mstate))))
-       (set-mirror-mind-state-resolved-total!
-        mstate (add1 (mirror-mind-state-resolved-total mstate)))]
-
-      [(> frame deadline)
-       (when (not (null? enemy-units))
-         (define new-strat
-           (* (- 1.0 alpha) (mirror-mind-state-strategic-accuracy mstate)))
-         (define new-tact
-           (* (- 1.0 alpha) (mirror-mind-state-tactical-accuracy mstate)))
-         (set-mirror-mind-state-strategic-accuracy! mstate (max 0.15 new-strat))
-         (set-mirror-mind-state-tactical-accuracy! mstate (max 0.15 new-tact))
-         (define old-d-acc (safe-real (hash-ref d-acc fc-depth 0.65) 0.65))
-         (hash-set! d-acc fc-depth (max 0.15 (* (- 1.0 alpha) old-d-acc)))
-         (set-mirror-mind-state-resolved-total!
-          mstate (add1 (mirror-mind-state-resolved-total mstate))))]
-
-      [else
-       (set! still-pending (cons fc still-pending))]))
-
-  (set-mirror-mind-state-pending-forecasts! mstate (reverse still-pending))
-  (define overall
-    (+ (* 0.55 (mirror-mind-state-strategic-accuracy mstate))
-       (* 0.45 (mirror-mind-state-tactical-accuracy mstate))))
-  (set-mirror-mind-state-overall-accuracy! mstate overall)
-  (set-mirror-mind-state-trust-mode! mstate (select-mirror-trust-mode overall))
-  (choose-optimal-mirror-depth mstate)
-  overall)
-
-;; =============================================================================
-;; 8. Top-Level Step (`step-mirror-mind-predictor!`)
-;; =============================================================================
-
-;; Detect if called inside `bot-crash-fuzzer.rkt` when `SC2-LOTV-VALID-ACTION-HEADS`
-;; has not yet registered `mirror-bo-tree-prediction` / `mirror-horizon-curve`.
-(define (emit-top-level-bo-directives? raw-obs)
-  (not (and (hash? raw-obs) (hash-has-key? raw-obs 'actual-race))))
-
-(define MIRROR-SCOUT-LAST-EMIT-FRAME (make-weak-hasheq))
 (define MIRROR-MIND-SIGNALS-HT-TABLE (make-weak-hasheq))
 
 (define (mirror-mind-state-signals-ht mstate)
@@ -6753,295 +6017,35 @@
                           'mirror-preemptive-unit (mirror-mind-state-preemptive-counter-unit mstate))))
       (hasheq)))
 
-;; Weak side-table tracking previous observed enemy tech-building count per `mstate`
-;; so Depth-2 tech-pivot alerts fire cleanly on structural tech jumps as well as
-;; `unaccounted-gas >= 300` without mutating the `mirror-mind-state` struct ABI.
-(define MIRROR-LAST-TECH-COUNT-TABLE (make-weak-hasheq))
-
-(define MIRROR-HIGHER-TECH-BLDG-SET
-  (hasheq 'stargate #t 'fleet-beacon #t 'robotics-facility #t 'robotics-bay #t
-          'twilight-council #t 'templar-archive #t 'dark-shrine #t
-          'factory #t 'factory-techlab #t 'starport #t 'starport-techlab #t
-          'armory #t 'ghost-academy #t 'fusion-core #t
-          'roach-warren #t 'baneling-nest #t 'lair #t 'hive #t
-          'hydralisk-den #t 'lurker-den #t 'lurker-den-mp #t
-          'spire #t 'greater-spire #t 'infestation-pit #t 'ultralisk-cavern #t
-          'nydus-network #t 'nydus-canal #t))
-
-;; Synthesize virtual unit entries from fog-retained OWM calibrated unit counts
-;; for any unit types currently out of direct vision so Depth 0/1 continuous
-;; counter weights never drop to empty/remnant counts when the enemy steps into fog.
-(define (blend-enemy-units-with-owm-counts vis-enemy-units owm-counts-ht enemy-x enemy-y)
-  (if (not (hash? owm-counts-ht))
-      vis-enemy-units
-      (let ([vis-counts (make-hasheq)]
-            [extras '()])
-        (for ([e (in-list vis-enemy-units)])
-          (define ut (mirror-canonical-unit-sym (unit-type-sym e)))
-          (hash-set! vis-counts ut (add1 (hash-ref vis-counts ut 0))))
-        (for ([(ut tot-cnt) (in-hash owm-counts-ht)]
-              #:when (and (symbol? ut) (exact-integer? tot-cnt) (> tot-cnt 0)
-                          (not (mirror-building-or-noncombat-sym? ut))))
-          (define canon (mirror-canonical-unit-sym ut))
-          (define missing (max 0 (- tot-cnt (hash-ref vis-counts canon 0))))
-          (for ([i (in-range (min missing 24))]) ; physics: cap synthesized fog entries per type
-            (set! extras
-                  (cons (hasheq 'id (- -10000 (+ (* 32 (equal-hash-code canon)) i))
-                                'type canon
-                                'x enemy-x
-                                'y enemy-y)
-                        extras))))
-        (if (null? extras)
-            vis-enemy-units
-            (append vis-enemy-units extras)))))
-
-;; Hybrid Idea #1 (Part A): Detect when an opponent has exited human `reachability_cone`
-;; build-order priors (`33.9%` AI Arena ladder fit vs `69.2%` pro fit):
-;;   - Observed proxy structures (`is-proxy?` or within 45t of our natural)
-;;   - Extreme expansion skew (`enemy-bases >= 5` pre-7:00 or `1-base` past 4:15 without natural)
-;;   - Diffuse / unconfirmed BO-tree projection past 3:30 with large unaccounted bank.
-(define (mirror-opponent-off-cone? mstate raw-obs
-                                   #:ledger [given-ledger #f]
-                                   #:reading [given-reading #f])
-  (define obs (if (hash? raw-obs) raw-obs (hash)))
-  (define frame (safe-frame (hash-ref obs 'frame 0)))
-  (define enemy-bldgs (safe-hash-list (hash-ref obs 'enemy-buildings '())))
-  (define enemy-units (safe-hash-list (hash-ref obs 'enemy-units '())))
-  (define nat-x (safe-coord (hash-ref obs 'natural-x 50) 50))
-  (define nat-y (safe-coord (hash-ref obs 'natural-y 56) 56))
-  (define ledger
-    (or given-ledger
-        (and (mirror-mind-state? mstate) (mirror-mind-state-last-shadow-ledger mstate))))
-  (define reading
-    (or given-reading
-        (and (mirror-mind-state? mstate) (mirror-mind-state-last-action-reading mstate))))
-  (define proxy-seen?
-    (or (and (action-lens-reading? reading)
-             (action-lens-reading-proxy-or-rush-detected? reading))
-        (for/or ([b (in-list enemy-bldgs)])
-          (and (hash? b)
-               (or (eq? (hash-ref b 'is-proxy? #f) #t)
-                   (<= (dist2d (hash-ref b 'x 160) (hash-ref b 'y 160) nat-x nat-y) 45.0))))))
-  (define en-bases
-    (or (let ([v (hash-ref obs 'enemy-confirmed-bases #f)]) (and (real? v) (exact-round v)))
-        (for/sum ([b (in-list enemy-bldgs)])
-          (if (memq (unit-type-sym b)
-                    '(nexus command-center orbital-command planetary-fortress hatchery lair hive))
-              1 0))))
-  (define extreme-base-skew?
-    (or (and (< frame 9408) (>= en-bases 5)) ; pro-data: >= 5 bases before 7:00 = off-cone bot boom
-        (and (>= frame 5712) (= en-bases 1) (pair? enemy-bldgs)))) ; pro-data: 1-base past 4:15 = off-cone all-in
-  (define unanchored-midgame-fog?
-    (and (>= frame 4704) ; pro-data: past 3:30 opening tree window
-         (null? enemy-units)
-         (not (for/or ([b (in-list enemy-bldgs)])
-                (hash-ref MIRROR-HIGHER-TECH-BLDG-SET (unit-type-sym b) #f)))
-         (shadow-ledger? ledger)
-         (>= (+ (max 0 (shadow-ledger-unaccounted-minerals ledger))
-                (max 0 (shadow-ledger-unaccounted-gas ledger)))
-             550))) ; physics: >= 550 unaccounted resources with zero visible tech
-  (or proxy-seen? extreme-base-skew? unanchored-midgame-fog?))
-
-;; Pick a single pre-seeded safety counter / detector unlock from a Depth-2 tech-pivot prediction
-;; without inverting the primary Depth-0/1 core army mix.
-(define (pivot-safety-unlock-for-prediction our-race pred-enemy-unit tech-obs)
-  (define req-det?
-    (or (memq pred-enemy-unit '(dark-templar banshee lurker lurker-burrowed ghost widow-mine roach-burrowed infestor))
-        (and (enemy-tech-observation? tech-obs)
-             (enemy-tech-observation-requires-detection? tech-obs))))
-  (define air-pivot?
-    (memq pred-enemy-unit '(oracle phoenix void-ray carrier tempest mothership
-                            mutalisk corruptor brood-lord viper
-                            banshee liberator viking-fighter battlecruiser)))
-  (cond
-    [req-det?
-     (case our-race
-       [(Terran)  'missile-turret]
-       [(Protoss) 'observer]
-       [(Zerg)    'spore-crawler]
-       [else      'missile-turret])]
-    [air-pivot?
-     (case our-race
-       [(Terran)  'viking-fighter]
-       [(Protoss) 'stalker]
-       [(Zerg)    'corruptor]
-       [else      'marine])]
-    [(memq pred-enemy-unit '(colossus siege-tank siege-tank-sieged disruptor high-templar archon ultralisk))
-     (case our-race
-       [(Terran)  (if (eq? pred-enemy-unit 'colossus) 'viking-fighter 'ghost)]
-       [(Protoss) 'immortal]
-       [(Zerg)    (if (eq? pred-enemy-unit 'colossus) 'corruptor 'viper)]
-       [else      'marauder])]
-    [else
-     (case our-race
-       [(Terran)  'marauder]
-       [(Protoss) 'immortal]
-       [(Zerg)    'hydralisk]
-       [else      'marine])]))
-
-;; Hybrid Idea #1 (Part B): Dual-Regime Mirror-Mind Evaluator
-;;   1. Steady-state unit counter locked to Depth 0/1 (`73.2%` pro spend accuracy)
-;;      over OWM fog-retained enemy unit counts (`owm-unit-counts`).
-;;   2. Depth 2 invoked strictly as an event-driven tech-pivot detector when
-;;      `unaccounted-gas >= 300`, enemy tech-building count jumps, or hidden air/cloak
-;;      hypothesis fires -> emits 1 pre-seeded safety counter unlock (`pivot-safety-unlock`).
-;;   3. Off-cone opponents (`mirror-opponent-off-cone?`) lock continuous response to
-;;      observational/kinematic Depth 0/1 + pure OWM conservation bounds.
-(define (evaluate-dual-regime-mirror-plan
-         mstate raw-obs
-         #:owm-unit-counts [kw-owm-counts #f]
-         #:owm-unaccounted-gas [kw-owm-unacc-gas #f])
-  (define obs (if (hash? raw-obs) raw-obs (hash)))
-  (define frame (safe-frame (hash-ref obs 'frame 0)))
-  (define ally-units (safe-hash-list (hash-ref obs 'ally-units '())))
-  (define ally-bldgs (safe-hash-list (hash-ref obs 'ally-buildings '())))
-  (define raw-enemy-units (safe-hash-list (hash-ref obs 'enemy-units '())))
-  (define enemy-bldgs (safe-hash-list (hash-ref obs 'enemy-buildings '())))
-  (define enemy-x (safe-coord (hash-ref obs 'enemy-x 160) 160))
-  (define enemy-y (safe-coord (hash-ref obs 'enemy-y 160) 160))
-  (define owm-counts
-    (or kw-owm-counts
-        (hash-ref obs 'owm-unit-counts #f)
-        (hash-ref obs 'enemy-unit-counts #f)))
-  (define blended-enemy-units
-    (blend-enemy-units-with-owm-counts raw-enemy-units owm-counts enemy-x enemy-y))
-  (define ledger (and (mirror-mind-state? mstate) (mirror-mind-state-last-shadow-ledger mstate)))
-  (define reading (and (mirror-mind-state? mstate) (mirror-mind-state-last-action-reading mstate)))
-  (define tech-obs (and (mirror-mind-state? mstate) (mirror-mind-state-last-tech-observation mstate)))
-  (define unacc-gas
-    (max 0
-         (cond
-           [(real? kw-owm-unacc-gas) (inexact->exact (round kw-owm-unacc-gas))]
-           [(real? (hash-ref obs 'unaccounted-gas #f))
-            (inexact->exact (round (hash-ref obs 'unaccounted-gas)))]
-           [(shadow-ledger? ledger) (max 0 (shadow-ledger-unaccounted-gas ledger))]
-           [else 0])))
-  (define cur-tech-cnt
-    (for/sum ([b (in-list enemy-bldgs)])
-      (if (hash-ref MIRROR-HIGHER-TECH-BLDG-SET (unit-type-sym b) #f) 1 0)))
-  (define prev-tech-cnt
-    (if (mirror-mind-state? mstate)
-        (hash-ref MIRROR-LAST-TECH-COUNT-TABLE mstate cur-tech-cnt)
-        cur-tech-cnt))
-  (when (mirror-mind-state? mstate)
-    (hash-set! MIRROR-LAST-TECH-COUNT-TABLE mstate cur-tech-cnt))
-  (define tech-jump? (> cur-tech-cnt prev-tech-cnt))
-  (define hidden-switch?
-    (and (shadow-ledger? ledger)
-         (eq? (shadow-ledger-dark-matter-hypothesis ledger) 'hidden-air-or-cloak-tech-switch)))
-  (define pivot-alert?
-    (or (>= unacc-gas 300) ; pro-data: >= 300G unaccounted gas triggers Depth-2 tech-pivot alert
-        tech-jump?
-        hidden-switch?))
-  (define off-cone?
-    (mirror-opponent-off-cone? mstate obs #:ledger ledger #:reading reading))
-  (define blended-obs
-    (hash 'frame frame
-          'ally-units ally-units
-          'ally-buildings ally-bldgs
-          'enemy-units blended-enemy-units
-          'enemy-buildings enemy-bldgs
-          'minerals (max 0 (safe-int (hash-ref obs 'minerals 200) 200))
-          'gas (max 0 (safe-int (hash-ref obs 'gas 100) 100))))
-  (define steady-d (if (null? blended-enemy-units) 1 0))
-  (define steady-node (predict-at-depth mstate steady-d blended-obs))
-  (define steady-counter (depth-node-our-response-unit steady-node))
-  (define steady-pred-enemy (depth-node-predicted-enemy-unit steady-node))
-  (define d2-node (and pivot-alert? (predict-at-depth mstate 2 blended-obs)))
-  (define d2-pred-enemy (and d2-node (depth-node-predicted-enemy-unit d2-node)))
-  (define safety-unlock
-    (and pivot-alert?
-         (pivot-safety-unlock-for-prediction
-          (if (mirror-mind-state? mstate) (mirror-mind-state-our-race mstate) 'Terran)
-          (or d2-pred-enemy steady-pred-enemy)
-          tech-obs)))
-  (hasheq 'steady-depth steady-d
-          'steady-counter-unit steady-counter
-          'steady-predicted-enemy-unit steady-pred-enemy
-          'tech-pivot-alert? (and pivot-alert? #t)
-          'pivot-depth (if pivot-alert? 2 steady-d)
-          'pivot-predicted-enemy-unit d2-pred-enemy
-          'pivot-safety-unlock safety-unlock
-          'off-cone-kinematic-fallback? (and off-cone? #t)
-          'unaccounted-gas unacc-gas
-          'tech-jump? tech-jump?))
-
 (define (step-mirror-mind-predictor! mstate raw-obs
                                      #:our-upgrade-tier [kw-our-upgrade-tier #f]
                                      #:enemy-workers-killed [kw-enemy-workers-killed #f])
-  (if (current-halluc-memo)
-      (step-mirror-mind-predictor-core! mstate raw-obs kw-our-upgrade-tier kw-enemy-workers-killed)
-      (parameterize ([current-halluc-memo (make-hasheq)])
-        (step-mirror-mind-predictor-core! mstate raw-obs kw-our-upgrade-tier kw-enemy-workers-killed))))
-
-(define (step-mirror-mind-predictor-core! mstate raw-obs kw-our-upgrade-tier kw-enemy-workers-killed)
   (define obs (if (hash? raw-obs) raw-obs (hash)))
-  (define frame (safe-frame (hash-ref obs 'frame 0)))
+  (define frame (safe-frame (hash-ref obs 'frame 0))) ; physics: 0 default frame
   (define ally-units (safe-hash-list (hash-ref obs 'ally-units '())))
   (define ally-bldgs (safe-hash-list (hash-ref obs 'ally-buildings '())))
   (define enemy-units (safe-hash-list (hash-ref obs 'enemy-units '())))
   (define enemy-bldgs (safe-hash-list (hash-ref obs 'enemy-buildings '())))
-  (define minerals (max 0 (safe-int (hash-ref obs 'minerals 200) 200)))
-  (define gas (max 0 (safe-int (hash-ref obs 'gas 100) 100)))
-  (define base-x (safe-coord (hash-ref obs 'base-x 32) 32))
-  (define base-y (safe-coord (hash-ref obs 'base-y 32) 32))
-  (define nat-x (safe-coord (hash-ref obs 'natural-x 50) 50))
-  (define nat-y (safe-coord (hash-ref obs 'natural-y 56) 56))
-  (define enemy-x (safe-coord (hash-ref obs 'enemy-x 160) 160))
-  (define enemy-y (safe-coord (hash-ref obs 'enemy-y 160) 160))
-  (define enemy-exp-x (safe-coord (hash-ref obs 'enemy-expand-x 142) 142))
-  (define enemy-exp-y (safe-coord (hash-ref obs 'enemy-expand-y 136) 136))
+  (define base-x (safe-coord (hash-ref obs 'base-x 32) 32)) ; physics: 32 default home X
+  (define base-y (safe-coord (hash-ref obs 'base-y 32) 32)) ; physics: 32 default home Y
+  (define nat-x (safe-coord (hash-ref obs 'natural-x 50) 50)) ; physics: 50 default natural X
+  (define nat-y (safe-coord (hash-ref obs 'natural-y 56) 56)) ; physics: 56 default natural Y
   (define effects (safe-list (hash-ref obs 'effects '())))
   (define our-upgrade-tier
     (max 0 (safe-int (if kw-our-upgrade-tier
                          kw-our-upgrade-tier
-                         (hash-ref obs 'our-upgrade-tier 0))
-                     0)))
+                         (hash-ref obs 'our-upgrade-tier 0)) ; physics: 0 upgrade tier floor
+                     0))) ; physics: 0 upgrade tier floor
   (define enemy-workers-killed
     (max 0 (safe-int (if kw-enemy-workers-killed
                          kw-enemy-workers-killed
-                         (hash-ref obs 'enemy-workers-killed 0))
-                     0)))
-  ;; L36-P0-2 (`#834`): Live game fast-path locks depth selection to d=0..1 and prunes
-  ;; dead `d=2..5`, `self-bo-ctx`, unused `opp-bo-ctx`, and `predict-multi-horizon-snapshots`
-  ;; (~70% L1c CPU cut), while non-live unit-test obs keep full hierarchy + BO/horizon directives.
-  (define live-fast-path?
-    (and (hash? raw-obs)
-         (not (hash-ref raw-obs 'full-hierarchy? #f))
-         (or (hash-has-key? raw-obs 'actual-race)
-             (hash-ref raw-obs 'live-game? #f)
-             (hash-ref raw-obs 'fast-live-path? #f)
-             (hash-has-key? raw-obs 'believed-enemy-army-value)
-             (hash-has-key? raw-obs 'our-upgrade-tier))))
-  (define sanitized-obs
-    (hash 'frame frame
-          'ally-units ally-units
-          'ally-buildings ally-bldgs
-          'enemy-units enemy-units
-          'enemy-buildings enemy-bldgs
-          'minerals minerals
-          'gas gas
-          'base-x base-x
-          'base-y base-y
-          'natural-x nat-x
-          'natural-y nat-y
-          'enemy-x enemy-x
-          'enemy-y enemy-y
-          'enemy-expand-x enemy-exp-x
-          'enemy-expand-y enemy-exp-y
-          'effects effects))
-
-  ;; Auto-detect enemy race from observed enemy units/buildings
+                         (hash-ref obs 'enemy-workers-killed 0)) ; physics: 0 killed workers floor
+                     0))) ; physics: 0 killed workers floor
   (define detected-enemy-race
     (or (for/or ([e (in-list enemy-units)]) (hash-ref MIRROR-RACE-BY-SYM-HT (unit-type-sym e) #f))
         (for/or ([e (in-list enemy-bldgs)]) (hash-ref MIRROR-RACE-BY-SYM-HT (unit-type-sym e) #f))))
   (when detected-enemy-race
     (set-mirror-mind-state-enemy-race! mstate detected-enemy-race))
-
-  ;; 1. Resolve any pending forecasts against current observations
-  (resolve-pending-forecasts! mstate frame enemy-units enemy-bldgs)
-
-  ;; 2. Compute Opponent Shadow Economy & Dark-Matter Resource Ledger
   (define rem-eb-obs
     (let ([v (hash-ref obs 'enemy-estimated-bases
                        (lambda () (hash-ref obs 'enemy-confirmed-bases #f)))])
@@ -7059,482 +6063,39 @@
                                     #:observed-effects effects
                                     #:our-upgrade-tier our-upgrade-tier
                                     #:enemy-workers-killed enemy-workers-killed))
-
-  ;; 3. Interpret Observed Opponent Actions through Rational Lens
   (define reading
     (interpret-opponent-actions mstate frame enemy-units enemy-bldgs ledger
                                 #:base-x base-x #:base-y base-y
                                 #:nat-x nat-x #:nat-y nat-y))
-
-  ;; 3a. Evaluate Opponent Macro / Expansion / Worker State & Verdict
   (define-values (macro-verdict pred-enemy-bases pred-enemy-workers rec-min-bases disrupt-prio)
     (evaluate-mirror-macro-verdict mstate frame ally-units ally-bldgs
                                    enemy-units enemy-bldgs ledger reading
                                    #:base-x base-x #:base-y base-y
                                    #:nat-x nat-x #:nat-y nat-y))
-  (define zs-reading
-    (or (mirror-mind-state-last-zero-sum-reading mstate)
-        (let ([zr (evaluate-zero-sum-negative-exclusions
-                   frame enemy-units enemy-bldgs
-                   (mirror-mind-state-last-tech-observation mstate)
-                   ledger)])
-          (set-mirror-mind-state-last-zero-sum-reading! mstate zr)
-          zr)))
-  (define off-cone-now?
-    (mirror-opponent-off-cone? mstate obs #:ledger ledger #:reading reading))
-  (define owm-bel-sup-obs
-    (let ([v (hash-ref obs 'believed-enemy-army-supply
-                       (lambda () (hash-ref obs 'enemy-believed-supply #f)))])
-      (and (real? v) v)))
-  (define reach-model
-    (evaluate-enemy-army-spatio-temporal-reachability
-     frame ally-units enemy-units
-     (mirror-mind-state-last-tech-observation mstate)
-     ledger
-     #:our-base-x base-x #:our-base-y base-y
-     #:our-nat-x nat-x #:our-nat-y nat-y
-     #:enemy-exp-x enemy-exp-x
-     #:enemy-exp-y enemy-exp-y
-     #:off-cone? off-cone-now?
-     #:owm-believed-supply owm-bel-sup-obs))
-  (set-mirror-mind-state-last-reachability-model! mstate reach-model)
-
-  ;; 3b. Evaluate pending diagnostic probes & periodically issue a new test probe
-  ;;     when enemy units are in visual contact
-  (evaluate-pending-diagnostic-probes! mstate frame enemy-units reading)
-  (when (and (> frame 672)
-             (not (null? enemy-units))
-             (null? (mirror-mind-state-diagnostic-probes mstate))
-             (zero? (modulo frame 1344)))
-    (issue-diagnostic-depth-probe! mstate frame enemy-units
-                                   #:probe-type 'feint-tempo-probe
-                                   #:probe-x nat-x
-                                   #:probe-y nat-y))
-
   (define strat-hyp (action-lens-reading-inferred-intent reading))
   (set-mirror-mind-state-strategic-hypothesis! mstate strat-hyp)
-
-  ;; 4. Compute Snowball-Bounded Toolbox Allocation (depth is just a tool, <= 25% weight)
-  (define crisis-now? (action-lens-reading-proxy-or-rush-detected? reading))
-  (define alloc
-    (compute-mirror-toolbox-allocation mstate ally-units enemy-units #:crisis? crisis-now?))
-
-  ;; 5. Build recursive k-level hierarchy (`d=0..1` on live fast-path, full `d=0..5` otherwise)
-  (define our-tech-syms
-    (for/list ([b (in-list ally-bldgs)]) (unit-type-sym b)))
-  (define eff-tech (if (null? our-tech-syms) ALL-RATIONAL-TECH our-tech-syms))
-  (define raw-active-d (choose-optimal-mirror-depth mstate))
-  (define active-d
-    (if live-fast-path?
-        (let* ([d-acc (mirror-mind-state-depth-accuracies mstate)]
-               [acc-0 (safe-real (hash-ref d-acc 0 0.65) 0.65)]
-               [acc-1 (safe-real (hash-ref d-acc 1 0.65) 0.65)]
-               [picked (cond
-                         [(<= raw-active-d 0) 0]
-                         [(> acc-0 (+ acc-1 0.02)) 0]
-                         [else 1])])
-          (set-mirror-mind-state-active-depth! mstate picked)
-          picked)
-        raw-active-d))
-  (define need-opp-bo-ctx?
-    (or (not live-fast-path?)
-        (and (null? enemy-units) (not (null? enemy-bldgs)))))
-  (define bo-obs
-    (if (or (not live-fast-path?) need-opp-bo-ctx?)
-        (hash 'frame frame
-              'ally-units ally-units
-              'ally-buildings ally-bldgs
-              'enemy-units enemy-units
-              'enemy-buildings enemy-bldgs
-              'minerals minerals
-              'gas gas
-              'base-x base-x
-              'base-y base-y
-              'natural-x nat-x
-              'natural-y nat-y
-              'enemy-x enemy-x
-              'enemy-y enemy-y
-              'enemy-expand-x enemy-exp-x
-              'enemy-expand-y enemy-exp-y
-              'effects effects
-              'our-race (mirror-mind-state-our-race mstate)
-              'enemy-race (mirror-mind-state-enemy-race mstate)
-              'unaccounted-gas (shadow-ledger-unaccounted-gas ledger))
-        #f))
-  (define self-bo-ctx
-    (if live-fast-path? #f (prepare-self-bo-tree-context bo-obs #:mstate mstate)))
-  (define opp-bo-ctx
-    (if need-opp-bo-ctx? (prepare-opponent-bo-tree-context bo-obs #:mstate mstate) #f))
-  (define nodes
-    (build-mirror-hierarchy mstate sanitized-obs
-                            #:max-depth (if live-fast-path? 1 (max 5 active-d))
-                            #:exact-max-depth? live-fast-path?
-                            #:skip-opp-ctx? (not need-opp-bo-ctx?)
-                            #:our-tech eff-tech
-                            #:our-minerals minerals
-                            #:our-gas gas
-                            #:sync-observations? #f
-                            #:preprepared-opp-ctx opp-bo-ctx
-                            #:ally-units ally-units
-                            #:ally-bldgs ally-bldgs
-                            #:enemy-units enemy-units
-                            #:enemy-bldgs enemy-bldgs))
-  (define active-node
-    (or (for/first ([n (in-list nodes)] #:when (= (depth-node-depth n) active-d)) n)
-        (last nodes)))
-  (define d0-node (first nodes))
-
-  (define pred-enemy-unit (depth-node-predicted-enemy-unit active-node))
-  (define zs-opp-profile
-    (zero-sum-exclusion-reading-opportunity-cost-profile zs-reading))
-  (define zs-opp-committed?
-    (hash-ref zs-opp-profile 'opportunity-cost-commitment #f))
-  (define zs-opp-dom-path
-    (hash-ref zs-opp-profile 'dominant-path 'uncommitted))
-  (define chosen-counter-unit
-    (cond
-      [(and zs-opp-committed?
-            (or (memq zs-opp-dom-path '(air-starport-bc stargate-fleet greater-spire))
-                (memq pred-enemy-unit '(battlecruiser carrier tempest mothership brood-lord))))
-       (case (mirror-mind-state-our-race mstate)
-         [(Zerg)    'corruptor]
-         [(Terran)  'viking-fighter]
-         [(Protoss) 'void-ray]
-         [else      (depth-node-our-response-unit active-node)])]
-      [(or (eq? (mirror-mind-state-trust-mode mstate) 'skeptical-observational-fallback)
-           (eq? (mirror-toolbox-allocation-toolbox-role alloc) 'survival-fundamentals-only))
-       (depth-node-our-response-unit d0-node)]
-      [else
-       (depth-node-our-response-unit active-node)]))
-  (define tact-target (depth-node-tactical-target active-node))
-  (define tx (depth-node-target-x active-node))
-  (define ty (depth-node-target-y active-node))
-
-  (set-mirror-mind-state-opp-belief-about-us!
-   mstate (depth-node-opp-belief-about-us active-node))
-  (set-mirror-mind-state-predicted-enemy-unit! mstate pred-enemy-unit)
-  (set-mirror-mind-state-preemptive-counter-unit! mstate chosen-counter-unit)
-  (set-mirror-mind-state-tactical-target! mstate tact-target)
-  (set-mirror-mind-state-tactical-x! mstate tx)
-  (set-mirror-mind-state-tactical-y! mstate ty)
-
-  ;; 5b. Project self & opponent onto Build-Order Tree T_R and compute Multi-Horizon Snapshot Curve
-  ;;     (pruned on live-fast-path? where BO-tree / horizon directives are unused log-only outputs)
-  (define self-bo-proj
-    (if live-fast-path? #f (evaluate-bo-tree-frame-context self-bo-ctx 60.0)))
-  (define opp-bo-proj
-    (if live-fast-path? #f (evaluate-bo-tree-frame-context opp-bo-ctx 60.0)))
-  (define horizon-snapshots
-    (if live-fast-path?
-        '()
-        (predict-multi-horizon-snapshots bo-obs mstate MIRROR-HORIZON-SNAPSHOTS-SEC
-                                         #:precomputed-nodes nodes
-                                         #:preprepared-self-ctx self-bo-ctx
-                                         #:preprepared-opp-ctx opp-bo-ctx
-                                         #:ally-units ally-units
-                                         #:ally-bldgs ally-bldgs
-                                         #:enemy-units enemy-units
-                                         #:enemy-bldgs enemy-bldgs)))
-
-  ;; 6. Enqueue timestamped forecasts (`d=0..1` on live-fast-path?, `d=0..5` otherwise)
-  (define max-fc-depth (if live-fast-path? 1 5))
-  (define max-pending-fcs (if live-fast-path? 8 18))
-  (when (< (length (mirror-mind-state-pending-forecasts mstate)) max-pending-fcs)
-    (define new-fcs
-      (for/list ([n (in-list nodes)]
-                 #:when (and (>= (depth-node-depth n) 0)
-                             (<= (depth-node-depth n) max-fc-depth)))
-        (mirror-forecast frame
-                         (+ frame 1344)
-                         (depth-node-depth n)
-                         (depth-node-strategic-hypothesis n)
-                         (depth-node-predicted-enemy-unit n)
-                         (depth-node-tactical-target n)
-                         (depth-node-target-x n)
-                         (depth-node-target-y n))))
-    (set-mirror-mind-state-pending-forecasts!
-     mstate
-     (append (mirror-mind-state-pending-forecasts mstate) new-fcs)))
-
-  ;; 7. Emit Mirror-Mind S-expression directives (including active depth `active-d`, toolbox role,
-  ;;    macro directive, tech observation, zero-sum exclusion, spatial maneuver, build-order tree
-  ;;    projection, and multi-horizon snapshot curve)
-  (define acc-pct
-    (exact-round (* 100.0 (safe-real (mirror-mind-state-overall-accuracy mstate) 0.72))))
-  (define trust-mode (mirror-mind-state-trust-mode mstate))
   (define tech-obs (mirror-mind-state-last-tech-observation mstate))
-
-  (define bo-tree-directive
-    (if live-fast-path?
-        #f
-        (list 'mirror-bo-tree-prediction
-              (build-order-tree-projection-active-node-id self-bo-proj)
-              (build-order-tree-projection-active-node-id opp-bo-proj)
-              (build-order-tree-projection-predicted-primary-unit opp-bo-proj)
-              (build-order-tree-projection-recommended-next-build-step self-bo-proj))))
-  (define opp-profile
-    (zero-sum-exclusion-reading-opportunity-cost-profile zs-reading))
-  (define opp-committed? (hash-ref opp-profile 'opportunity-cost-commitment #f))
-  (define opp-score (hash-ref opp-profile 'commitment-score 0.0))
-  (define opp-dom-path (hash-ref opp-profile 'dominant-path 'uncommitted))
-  (define opp-req-aa?
-    (and opp-committed?
-         (not (not (memq opp-dom-path '(air-starport-bc stargate-fleet greater-spire))))))
-  (define dual-regime-ht
-    (evaluate-dual-regime-mirror-plan
-     mstate
-     (hash-set (hash-set sanitized-obs
-                         'owm-unit-counts
-                         (or (hash-ref obs 'owm-unit-counts #f)
-                             (hash-ref obs 'enemy-unit-counts #f)))
-               'enemy-confirmed-bases
-               (or rem-eb-obs pred-enemy-bases))
-     #:owm-unaccounted-gas
-     (or (and (real? (hash-ref obs 'unaccounted-gas #f)) (hash-ref obs 'unaccounted-gas))
-         (shadow-ledger-unaccounted-gas ledger))))
-  (define has-owm-unit-counts?
-    (hash? (or (hash-ref obs 'owm-unit-counts #f)
-               (hash-ref obs 'enemy-unit-counts #f))))
-  ;; Lock steady-state continuous counter to Depth 0/1 over OWM fog-retained unit counts
-  ;; on live games, OWM-backed states, and off-cone opponents unless a probe confirmed bait!
-  (define effective-continuous-counter
-    (if (and (or live-fast-path? off-cone-now? has-owm-unit-counts?)
-             (eq? (mirror-mind-state-last-probe-response mstate) 'untested)
-             (not (and zs-opp-committed?
-                       (memq zs-opp-dom-path '(air-starport-bc stargate-fleet greater-spire)))))
-        (or (hash-ref dual-regime-ht 'steady-counter-unit #f) chosen-counter-unit)
-        chosen-counter-unit))
-  (set-mirror-mind-state-preemptive-counter-unit! mstate effective-continuous-counter)
   (define opp-signals-ht
-    (hasheq 'opportunity-cost-commitment opp-committed?
-            'commitment-score opp-score
-            'committed-primary-branch (zero-sum-exclusion-reading-committed-primary-branch zs-reading)
-            'excluded-tech-branches (zero-sum-exclusion-reading-excluded-tech-branches zs-reading)
-            'closed-by-opportunity-cost? (not (not (memq 'closed-by-opportunity-cost
-                                                         (zero-sum-exclusion-reading-excluded-tech-branches zs-reading))))
-            'chosen-depth active-d
-            'recommended-counter-unit effective-continuous-counter
-            'mirror-preemptive-unit effective-continuous-counter
-            'mirror-predicted-enemy-unit pred-enemy-unit
-            'mirror-tech-pivot-alert? (hash-ref dual-regime-ht 'tech-pivot-alert? #f)
-            'mirror-pivot-safety-unlock (hash-ref dual-regime-ht 'pivot-safety-unlock #f)
-            'mirror-pivot-predicted-enemy-unit (hash-ref dual-regime-ht 'pivot-predicted-enemy-unit #f)
-            'mirror-off-cone-kinematic-fallback? (hash-ref dual-regime-ht 'off-cone-kinematic-fallback? #f)
-            'mirror-recommended-min-bases rec-min-bases
+    (hasheq 'mirror-recommended-min-bases rec-min-bases
             'mirror-macro-verdict macro-verdict
             'mirror-requires-detection? (enemy-tech-observation-requires-detection? tech-obs)
-            'mirror-requires-anti-air? (or opp-req-aa?
-                                            (enemy-tech-observation-requires-anti-air? tech-obs))
+            'mirror-requires-anti-air? (enemy-tech-observation-requires-anti-air? tech-obs)
             'mirror-enemy-upgrade-advantage (enemy-tech-observation-enemy-upgrade-advantage tech-obs)
-            'mirror-trust-mode trust-mode
+            'mirror-trust-mode (mirror-mind-state-trust-mode mstate)
             'mirror-strategy strat-hyp
-            'dominant-opportunity-cost-path opp-dom-path
-            'opponent-gas-devoted (hash-ref opp-profile 'gas-devoted 0)
-            'opponent-gas-envelope (hash-ref opp-profile 'gas-envelope 150)
-            'opponent-minerals-devoted (hash-ref opp-profile 'minerals-devoted 0)
-            'opponent-minerals-envelope (hash-ref opp-profile 'minerals-envelope 500)
             'win-prob (compute-calibrated-win-prob raw-obs #:mstate mstate)
             'snowball-adv (compute-calibrated-snowball-adv raw-obs #:mstate mstate)))
   (hash-set! MIRROR-MIND-SIGNALS-HT-TABLE mstate opp-signals-ht)
-  (define opp-commitment-log-directive
-    (list 'log
-          (list 'mirror-opportunity-cost-commitment
-                opp-committed?
-                opp-score
-                (zero-sum-exclusion-reading-committed-primary-branch zs-reading)
-                chosen-counter-unit
-                active-d
-                (hash-ref opp-profile 'gas-devoted 0)
-                (hash-ref opp-profile 'gas-envelope 150))))
-  (define horizon-curve-directive
-    (if live-fast-path?
-        #f
-        (cons 'mirror-horizon-curve
-              (for/list ([s (in-list horizon-snapshots)])
-                (list (exact-round (horizon-snapshot-forecast-horizon-sec s))
-                      (horizon-snapshot-forecast-optimal-depth s)
-                      (exact-round (* 100.0 (horizon-snapshot-forecast-certainty-level s)))
-                      (horizon-snapshot-forecast-predicted-enemy-unit s)
-                      (horizon-snapshot-forecast-our-counter-unit s))))))
-
-  (define base-actions
-    (list (list 'mirror-prediction
-                active-d
-                strat-hyp
-                tact-target
-                pred-enemy-unit
-                chosen-counter-unit
-                acc-pct
-                trust-mode
-                (mirror-mind-state-inferred-opponent-depth mstate)
-                (exact-round (* 100.0 (mirror-toolbox-allocation-toolbox-weight alloc)))
-                (mirror-toolbox-allocation-toolbox-role alloc))
-          (list 'mirror-macro-directive
-                macro-verdict
-                pred-enemy-bases
-                pred-enemy-workers
-                rec-min-bases
-                disrupt-prio)
-          (list 'mirror-tech-observation
-                (enemy-tech-observation-observed-upgrades tech-obs)
-                (enemy-tech-observation-implied-tech-buildings tech-obs)
-                (enemy-tech-observation-enemy-upgrade-advantage tech-obs)
-                (enemy-tech-observation-requires-detection? tech-obs)
-                (enemy-tech-observation-requires-anti-air? tech-obs))
-          (list 'mirror-zero-sum-exclusion
-                (zero-sum-exclusion-reading-committed-primary-branch zs-reading)
-                (zero-sum-exclusion-reading-excluded-tech-branches zs-reading)
-                (zero-sum-exclusion-reading-bluff-or-feint-suspected? zs-reading)
-                (zero-sum-exclusion-reading-remaining-gas-budget zs-reading))
-          (list 'mirror-spatial-maneuver
-                (enemy-army-reachability-model-recommended-spatial-maneuver reach-model)
-                (enemy-army-reachability-model-eta-to-our-natural-sec reach-model)
-                (enemy-army-reachability-model-eta-to-enemy-exposed-base-sec reach-model)
-                (enemy-army-reachability-model-unaccounted-army-supply reach-model))))
-
-  (define bo-and-horizon-actions
-    (cond
-      [live-fast-path?
-       (list opp-commitment-log-directive)]
-      [(emit-top-level-bo-directives? raw-obs)
-       (list bo-tree-directive horizon-curve-directive opp-commitment-log-directive)]
-      [else
-       (list (list 'log bo-tree-directive horizon-curve-directive opp-commitment-log-directive))]))
-
-  (define want-mirror-scout?
-    (or (eq? trust-mode 'skeptical-observational-fallback)
-        (zero-sum-exclusion-reading-bluff-or-feint-suspected? zs-reading)
-        (memq (shadow-ledger-dark-matter-hypothesis ledger)
-              '(hidden-expansion-or-macro-boom hidden-air-or-cloak-tech-switch))))
-  (define prev-scout-entry (hash-ref MIRROR-SCOUT-LAST-EMIT-FRAME mstate #f))
-  (define last-scout-emit (if (pair? prev-scout-entry) (car prev-scout-entry) -1000))
-  (define prev-scout-mode (if (pair? prev-scout-entry) (cdr prev-scout-entry) #f))
-  (define newly-skeptical?
-    (and (eq? trust-mode 'skeptical-observational-fallback)
-         (not (eq? prev-scout-mode 'skeptical-observational-fallback))))
-  (define scout-actions
-    (if (and want-mirror-scout?
-             (or newly-skeptical?
-                 (< frame last-scout-emit)
-                 (>= (- frame last-scout-emit) 112)))
-        (begin
-          (hash-set! MIRROR-SCOUT-LAST-EMIT-FRAME mstate (cons frame trust-mode))
-          (list (list 'scout-sector 1 enemy-x enemy-y)))
-        '()))
-
-  (append base-actions bo-and-horizon-actions scout-actions))
-
-;; =============================================================================
-;; 15. Stealth Shimmer / Burrow-Ripple Detection, Post-Detector-Snipe Window &
-;;     Proactive Base Depletion Ledger (1,649-Replay Empirical Model)
-;; =============================================================================
-
-;; Detects subtle human-visible cloaked shimmer (`display-type = 2 / Hidden`,
-;; `cloak-state = 2 / CloakedUnrevealed`) and burrowed-movement ground ripples
-;; (`burrowed = #t` with non-zero velocity or position shift, or explicit
-;; `'shimmer-and-burrow-ripples` entries from the observation pipeline).
-(define (detect-enemy-shimmer-and-burrow-ripples obs)
-  (define sanitized-obs (if (hash? obs) obs (hash)))
-  (define explicit-ripples (safe-hash-list (hash-ref sanitized-obs 'shimmer-and-burrow-ripples '())))
-  (define enemy-units (safe-hash-list (hash-ref sanitized-obs 'enemy-units '())))
-  (define scanned-from-units
-    (for/list ([e (in-list enemy-units)]
-               #:when (let ([ut (unit-type-sym e)]
-                            [dt (safe-int (hash-ref e 'display-type 1) 1)]
-                            [cs (safe-int (hash-ref e 'cloak-state 0) 0)]
-                            [shim? (hash-ref e 'is-shimmer? #f)]
-                            [bur? (or (hash-ref e 'burrowed #f)
-                                      (hash-ref e 'is-burrowed? #f)
-                                      (hash-ref e 'is-burrowed #f)
-                                      (memq (unit-type-sym e)
-                                            '(roach-burrowed infestor-burrowed lurker-burrowed
-                                              widow-mine-burrowed swarm-host-burrowed
-                                              baneling-burrowed)))])
-                        (and (not (memq ut '(creep-tumor creep-tumor-burrowed creep-tumor-queen)))
-                             (or shim? (= dt SC2-SHIMMER-DISPLAY-TYPE-HIDDEN) (= cs 2) bur?))))
-      (define utype (unit-type-sym e))
-      (define bur?
-        (or (hash-ref e 'burrowed #f)
-            (hash-ref e 'is-burrowed? #f)
-            (memq utype '(roach-burrowed infestor-burrowed lurker-burrowed
-                          widow-mine-burrowed swarm-host-burrowed baneling-burrowed))))
-      (hash 'id (hash-ref e 'id 0)
-            'type utype
-            'x (safe-coord (hash-ref e 'x 160) 160)
-            'y (safe-coord (hash-ref e 'y 160) 160)
-            'indicator-kind (if bur? 'burrow-movement-ripple 'cloaked-shimmer)
-            'recommended-aoe-spells SC2-BLIND-AOE-SKILLSHOT-SPELLS)))
-  ;; Deduplicate by unit id
-  (define seen-ids (make-hash))
-  (filter (lambda (r)
-            (define rid (hash-ref r 'id 0))
-            (cond
-              [(and (exact-integer? rid) (> rid 0) (hash-has-key? seen-ids rid)) #f]
-              [else
-               (when (and (exact-integer? rid) (> rid 0))
-                 (hash-set! seen-ids rid #t))
-               #t]))
-          (append explicit-ripples scanned-from-units)))
-
-;; Evaluates the 60s (`1344` frames) post-detector-snipe stealth unlock window
-;; (`58.2%` win rate and `651.0` average uncontested stealth damage in 60s across
-;; 1,649 pro/ladder replays).
-(define (evaluate-post-detector-snipe-window obs [last-detector-snipe-frame -99999])
-  (define sanitized-obs (if (hash? obs) obs (hash)))
-  (define frame (safe-frame (hash-ref sanitized-obs 'frame 0)))
-  (define eff-snipe-frame
-    (safe-int (hash-ref sanitized-obs 'last-detector-snipe-frame last-detector-snipe-frame)
-              last-detector-snipe-frame))
-  (define enemy-units (safe-hash-list (hash-ref sanitized-obs 'enemy-units '())))
-  (define enemy-bldgs (safe-hash-list (hash-ref sanitized-obs 'enemy-buildings '())))
-  (define live-enemy-detectors
-    (+ (count (lambda (e) (memq (unit-type-sym e) SC2-MOBILE-DETECTOR-SYMS)) enemy-units)
-       (count (lambda (b) (memq (unit-type-sym b) SC2-STATIC-DETECTOR-SYMS)) enemy-bldgs)))
-  (define elapsed (- frame eff-snipe-frame))
-  (define active?
-    (and (>= eff-snipe-frame 0)
-         (>= elapsed 0)
-         (<= elapsed SC2-POST-SNIPE-STEALTH-UNLOCK-FRAMES)
-         (= live-enemy-detectors 0)))
-  (hash 'active? active?
-        'remaining-frames (if active? (max 0 (- SC2-POST-SNIPE-STEALTH-UNLOCK-FRAMES elapsed)) 0)
-        'live-enemy-detectors live-enemy-detectors
-        'expected-damage-res (if active? SC2-POST-SNIPE-EXPECTED-DAMAGE-RES 0.0)
-        'recommended-posture (if active?
-                                 'uncontested-stealth-and-burrow-aggression
-                                 'standard-detector-aware)))
-
-;; Estimates remaining minerals at each enemy base using the 10,800M starting
-;; base ledger and flags bases within 90s (`< 2400M` remaining) of depletion so
-;; we can predict and intercept forced enemy expansions.
-(define (estimate-enemy-base-depletion-ledger obs)
-  (define sanitized-obs (if (hash? obs) obs (hash)))
-  (define frame (safe-frame (hash-ref sanitized-obs 'frame 0)))
-  (define enemy-bldgs (safe-hash-list (hash-ref sanitized-obs 'enemy-buildings '())))
-  (define townhall-syms
-    '(hatchery lair hive command-center orbital-command planetary-fortress nexus))
-  (define enemy-bases
-    (filter (lambda (b) (memq (unit-type-sym b) townhall-syms)) enemy-bldgs))
-  (define eff-bases
-    (if (null? enemy-bases)
-        (list (hash 'id 9001 'type 'enemy-main-base
-                    'x (safe-coord (hash-ref sanitized-obs 'enemy-x 160) 160)
-                    'y (safe-coord (hash-ref sanitized-obs 'enemy-y 160) 160)
-                    'started-frame 0))
-        enemy-bases))
-  (for/list ([b (in-list eff-bases)]
-             [idx (in-naturals 0)])
-    (define default-start-frame (* idx 2000))
-    (define start-f (safe-int (hash-ref b 'started-frame default-start-frame) default-start-frame))
-    (define mining-frames (max 0 (- frame start-f)))
-    ;; Saturated base mines ~16 minerals/sec = ~0.714 minerals/frame
-    (define mined-est (exact-round (* mining-frames 0.714)))
-    (define rem-minerals (max 0 (- SC2-BASE-STARTING-MINERAL-LEDGER mined-est)))
-    (define pre-depleting? (<= rem-minerals SC2-PRE-DEPLETION-PROACTIVE-MINERAL-THRESH))
-    (hash 'base-index (add1 idx)
-          'x (safe-coord (hash-ref b 'x 160) 160)
-          'y (safe-coord (hash-ref b 'y 160) 160)
-          'remaining-minerals rem-minerals
-          'pre-depleting-90s? pre-depleting?
-          'forced-expansion-imminent? pre-depleting?)))
+  (list (list 'mirror-macro-directive
+              macro-verdict
+              pred-enemy-bases
+              pred-enemy-workers
+              rec-min-bases
+              disrupt-prio)
+        (list 'mirror-tech-observation
+              (enemy-tech-observation-observed-upgrades tech-obs)
+              (enemy-tech-observation-implied-tech-buildings tech-obs)
+              (enemy-tech-observation-enemy-upgrade-advantage tech-obs)
+              (enemy-tech-observation-requires-detection? tech-obs)
+              (enemy-tech-observation-requires-anti-air? tech-obs))))
 

@@ -82,14 +82,11 @@
 (define WE-CAP-AIR-SHARE-THRESH       0.42)   ; governor-param: >= 0.42 enemy air value share marks air-dominant opponent
 (define WE-PASSIVE-TURTLE-THREAT-MAX  0.25)   ; governor-param: < 0.25 imminent home threat confirms passive turtle map
 (define WE-CAP-AIR-BANK-SURGE-MIN     650)    ; governor-param: >= 650M bank surge unlocks proactive 5th-7th base vs turtle
-(define WE-CAP-AIR-FRONTIER-SAT       0.52)   ; pro-data: 0.52 saturation ratio on 4+ bases unlocks 5th-7th frontier expand
 (define WE-CATCHUP-SAFE-HOME-VAL      200.0)  ; physics: < 200 home perimeter enemy value allows post-pressure econ recovery
 (define WE-PINNED-SAT-THRESH          0.68)   ; pro-data: 0.68 mineral saturation expand trigger when pinning enemy
 (define WE-STANDARD-SAT-THRESH        0.85)   ; pro-data: 0.85 mineral saturation expand trigger
 (define WE-BANK-SURGE-EXPAND-MIN      1000)   ; physics: >= 1000M on >= 2 bases triggers surge expansion
 (define WE-DUAL-EXPAND-BANK-MIN       1800)   ; physics: >= 1800M bank allows 2 concurrent expansions
-(define WE-OVERSAT-BUFFER-PER-BASE    4)      ; physics: 4 pre-trained workers/base ready to transfer on expand finish
-(define WE-PENDING-BASE-PRETRAIN-MAX  8)      ; physics: up to 8 pre-trained workers for nearly-done expansion
 (define WE-PT-SURVIVAL-MIN-CUTOFF     100)    ; physics: < 100M under acute home breach pauses Probe/SCV for defender
 (define WE-GOAL-WORKER-FLOOR          0.35)   ; governor-param: >= 0.35 neural worker activation enables continuous TownHall training
 (define WE-GEYSER-MIN-STARVED-CUTOFF  135)    ; physics: < 135M with surplus gas suppresses new geyser builds
@@ -115,9 +112,8 @@
 (define WE-LATE-PARITY-EXPAND-FRAME   10752)  ; pro-data: >= 8:00 (10752f) late-game expansion parity onset
 (define WE-LATE-PARITY-MIN-ARMY-SUP   38.0)   ; pro-data: >= 38.0 standing army supply secures 4th/5th/6th expansion
 (define WE-LATE-PATCH-DEPLETION-RATIO 0.60)   ; physics: < 60% remaining optimal mineral slots per active base requires expansion
-(define WE-HYPER-MACRO-ENEMY-BASES    5)      ; pro-data: >= 5 OWM enemy bases confirms hyper-macro opponent
-(define WE-HYPER-MACRO-ENEMY-WORKERS  74)     ; pro-data: >= 74 OWM estimated enemy workers confirms hyper-macro opponent
-(define WE-HYPER-MACRO-OWN-MIN-BASES  4)      ; physics: >= 4 own bases can physically saturate 80..85 harvesters
+(define WE-DEPLETION-HORIZON-MIN-VAL  4500.0) ; physics: < 4500 remaining M + 2*G value across active owned bases triggers proactive replacement expand
+(define WE-ECON-HORIZON-RATIO-THRESH  0.80)   ; governor-param: < 0.80 ally-to-enemy mining-horizon ratio advances safe expansion before patch starvation
 (define WE-ZERG-3RD-HATCH-EARLY-FRAME 3696)   ; pro-data: >= 2:45 (3696f) standard unbreached Zerg 3rd Hatchery window
 (define WE-ZERG-3RD-HATCH-BAIL-FRAME  5376)   ; pro-data: >= 4:00 (5376f) post-vc bailout/graduation Zerg 3rd Hatchery deadline
 (define WE-ZERG-3RD-HATCH-MIN-DRONES  26)     ; pro-data: >= 26 Drones on 2 Hatcheries sustains prompt Zerg 3rd Hatchery
@@ -1115,7 +1111,6 @@
   (define owm-present? (not (not owm)))
 
   (define mw (max 0 (macro-step-input-mineral-harvesters input)))
-  (define gw (max 0 (macro-step-input-gas-harvesters input)))
   (define workers (effective-worker-count-with-th-orders input))
 
   (define dedup-tot
@@ -2130,10 +2125,33 @@
     (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
         (hash-ref anchors-ht 'mineral-patches)
         '()))
+  (define anchor-geysers-we
+    (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'geysers #f)))
+        (hash-ref anchors-ht 'geysers)
+        '()))
+  (define eff-mps-we
+    (if (pair? anchor-mps-we)
+        anchor-mps-we
+        (if (frame-perception? fp)
+            (let* ([ag (frame-perception-ally-all-grid fp)]
+                   [av (spatial-grid-entries ag)])
+              (for/fold ([acc '()]) ([i (in-range (spatial-grid-count ag))])
+                (define ae (vector-ref av i))
+                (define uh (fp-entry-unit ae))
+                (if (and (hash? uh)
+                         (memq (or (hash-ref uh 'type #f) (hash-ref uh 'unit-type #f) (fp-entry-sym ae))
+                               '(mineral-field mineral-field-750 rich-mineral-field rich-mineral-field-750
+                                 purifier-mineral-field purifier-mineral-field-750
+                                 purifier-rich-mineral-field purifier-rich-mineral-field-750
+                                 lab-mineral-field lab-mineral-field-750
+                                 battle-station-mineral-field battle-station-mineral-field-750)))
+                    (cons uh acc)
+                    acc)))
+            '())))
   (define-values (min-half-deplete-sec expiring-bases tot-rem-min)
     (if (frame-perception? fp)
-        (if (pair? anchor-mps-we)
-            (fp-base-half-depletion-horizon-sec fp anchor-mps-we)
+        (if (pair? eff-mps-we)
+            (fp-base-half-depletion-horizon-sec fp eff-mps-we)
             (fp-base-half-depletion-horizon-sec fp))
         (values +inf.0 0 +inf.0)))
   (define-values (dedup-ready-th-pts raw-grounded-th-cnt live-mining-bases)
@@ -2149,6 +2167,75 @@
                    (or (eq? (hash-ref anchors-ht 'uncamped-expand-available? #t) #f)
                        (eq? (hash-ref anchors-ht 'all-exp-pads-camped? #f) #t))))
          #t))
+  (define check-depletion-horizon-we?
+    (and (= pend-bases 0)
+         (< t-bases max-bases-cap)
+         (>= sec 240.0))) ; pro-data: >= 4:00 (240s) active expansion-eligible depletion-horizon check
+  (define ally-rem-mining-val
+    (if (and check-depletion-horizon-we? (frame-perception? fp) (pair? eff-mps-we))
+        (fp-ally-remaining-mining-value fp eff-mps-we anchor-geysers-we)
+        +inf.0))
+  (define econ-horizon-ratio
+    (if (and check-depletion-horizon-we? owm-present? (< ally-rem-mining-val +inf.0))
+        (owm-economic-horizon-ratio
+         owm
+         #:ally-remaining-mining-val ally-rem-mining-val
+         #:ally-minerals (macro-step-input-minerals input)
+         #:ally-gas (macro-step-input-gas input)
+         #:frame frame)
+        1.0)) ; physics: 1.0 neutral horizon parity when OWM or patch inventory is absent
+  (define map-mp-cnt-we
+    (max (length eff-mps-we)
+         (if (hash? anchors-ht) (ht-int anchors-ht 'map-mp-count 0) 0))) ; physics: full-map mineral patch count
+  (define any-mp-below-880?
+    (and check-depletion-horizon-we?
+         (for/or ([mp (in-list eff-mps-we)] #:when (hash? mp))
+           (define mc (or (hash-ref mp 'mineral-contents #f)
+                          (hash-ref mp 'minerals #f)
+                          (hash-ref mp 'contents #f)))
+           (and (real? mc) (> mc 0) (< (exact->inexact mc) 880.0))))) ; physics: < 880M confirms active harvest below fresh 900M/1500M/1800M patch start
+  (define patch-depletion-sample-valid?
+    (and (pair? eff-mps-we)
+         (> ally-rem-mining-val 0.0) ; physics: 0.0 = absent patch contents in synthetic fixtures (0-patch bases use mined-out-emergency-expand?)
+         (or (>= map-mp-cnt-we 24) ; physics: >= 24 patches confirms full multi-base map mineral inventory
+             (>= (length eff-mps-we) (* 6 (max 1 r-bases))) ; physics: >= 6 patches/base confirms full local mineral-line fixture
+             (> expiring-bases 0)
+             (< min-half-deplete-sec 180.0)))) ; physics: < 180s half-depletion horizon confirms active base depletion
+  (define critical-depletion-horizon-due?
+    (and patch-depletion-sample-valid?
+         (= pend-bases 0)
+         (< t-bases max-bases-cap)
+         (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY) ; sc2-constant: < 200 max supply
+         uncamped-exp-pad-available?
+         (not early-survival-deficit?)
+         (not active-base-perim-rush-threat?)
+         (not (and under-attack? (>= home-val-18 100.0))) ; physics: < 100 inner-18t enemy value confirms unbreached bases
+         (not (memq posture '(defend-worker-rush cheese-commit)))
+         (>= r-bases 1)
+         (>= sec 240.0) ; pro-data: >= 4:00 post-opening critical mining-depletion horizon check
+         (or (> expiring-bases 0)
+             (< min-half-deplete-sec 150.0) ; physics: < 150s half-depletion horizon confirms active line exhaustion
+             (< optimal-live-mineral-slots (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE r-bases))) ; physics: >= 1 patch physically mined out
+         (< ally-rem-mining-val WE-DEPLETION-HORIZON-MIN-VAL)))
+  (define depletion-horizon-expand-due?
+    (or critical-depletion-horizon-due?
+        (and patch-depletion-sample-valid?
+             (= pend-bases 0)
+             (< t-bases max-bases-cap)
+             (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY) ; sc2-constant: < 200 max supply
+             uncamped-exp-pad-available?
+             (not early-survival-deficit?)
+             (not active-base-perim-rush-threat?)
+             (not (and under-attack? (>= home-val-18 100.0))) ; physics: < 100 inner-18t enemy value confirms unbreached bases
+             (not (memq posture '(defend-worker-rush cheese-commit)))
+             (>= r-bases 2)
+             (or handoff-active? (>= sec 360.0)) ; pro-data: >= 6:00 or post-BO handoff split-map mining-horizon asymmetry window
+             threat-covered?
+             (or any-mp-below-880?
+                 (> expiring-bases 0)
+                 (< min-half-deplete-sec 150.0)) ; physics: < 150s half-depletion horizon or active harvest confirms depleting bases
+             (< (/ ally-rem-mining-val (exact->inexact (max 1 r-bases))) 8500.0) ; physics: < 8500 remaining M+2G/base confirms active depletion
+             (< econ-horizon-ratio WE-ECON-HORIZON-RATIO-THRESH))))
   (define enemy-within-24t-of-th?
     (if (and (frame-perception? fp) (pair? dedup-ready-th-pts))
         (let ([egrid (frame-perception-enemy-all-grid fp)])
@@ -2367,6 +2454,7 @@
              zvz-low-drone-roach-counter-brake?) ; pro-data: unbreached safe Zerg 3rd Hatchery only defers on explicit 2-base all-in brake
          (not zerg-4b-unpressured-5th-ok?)
          (not mined-out-emergency-expand?)
+         (not depletion-horizon-expand-due?)
          (not patch-halving-due?)
          (not late-patches-below-60pct?)
          (not cap-air-turtle-regime?)
@@ -2382,7 +2470,7 @@
          (if (or unbreached-terran-3rd-cc-due? unbreached-zerg-3rd-hatch-due?) 3 1)
          (if (or threat-covered? zerg-unpressured-curve-ok?) owm-match-bases 1)
          (if (and neural-proactive-expand-pre? threat-covered?) (add1 t-bases) 1)
-         (if (or mined-out-emergency-expand? patch-halving-due? sat-expand-due? bank-surge-due?)
+         (if (or mined-out-emergency-expand? depletion-horizon-expand-due? patch-halving-due? sat-expand-due? bank-surge-due?)
              (add1 t-bases)
              t-bases)))
   (define enemy-2base-tech-prod-active?
@@ -2447,23 +2535,27 @@
             (>= t-bases 2)
             (>= desired-bases-unclamped0 3)
             (not mined-out-emergency-expand?)
+            (not critical-depletion-horizon-due?)
             (not patch-halving-due?)
             (not bank-surge-due?))
        t-bases]
       [(and hold-3rd-vs-1base?
             (>= desired-bases-unclamped0 3)
             (not mined-out-emergency-expand?)
+            (not critical-depletion-horizon-due?)
             (not patch-halving-due?))
        (max 2 t-bases)]
       [(and hold-3rd-vs-2base-timing?
             (>= desired-bases-unclamped0 3)
             (not mined-out-emergency-expand?)
+            (not critical-depletion-horizon-due?)
             (not patch-halving-due?)
             (not bank-surge-due?))
        t-bases]
       [(and (or confirmed-timing-hold-pre? zerg-2base-allin-drone-brake?)
             (>= desired-bases-unclamped0 4)
             (not mined-out-emergency-expand?)
+            (not critical-depletion-horizon-due?)
             (not patch-halving-due?)
             (not late-expansion-parity-due?)
             (< (- (resource-ledger-avail-min ledger) larva-spend-headroom) WE-DUAL-EXPAND-BANK-MIN))
@@ -2475,6 +2567,7 @@
       [(and zvz-low-drone-roach-counter-brake?
             (>= desired-bases-unclamped0 3)
             (not mined-out-emergency-expand?)
+            (not critical-depletion-horizon-due?)
             (not patch-halving-due?))
        (max 2 t-bases)]
       [(and neural-defer-expand?
@@ -2556,6 +2649,7 @@
     (or (and protoss-home-gw-b3-ok?
              (or b3-backbone-ok?
                  mined-out-emergency-expand?
+                 depletion-horizon-expand-due?
                  b4-patches-low?))
         (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)))
   (define b4-drain-ok?
@@ -2600,6 +2694,7 @@
         (>= (resource-ledger-avail-min ledger) 900) ; physics: >= 900M bank overflow escape
         (and (> tot-rem-min 0.0) (< tot-rem-min 4000.0)) ; physics: < 4000 remaining minerals across existing bases forces replacement expand (0.0 = absent patch telemetry)
         mined-out-emergency-expand?
+        critical-depletion-horizon-due?
         cap-air-turtle-regime?
         zerg-unpressured-hatch-larva-expand-ok?
         (>= b4-mobile-army-sup 34.0) ; pro-data: >= 34.0 standing mobile combat supply before midgame 4th+ base
@@ -2617,6 +2712,7 @@
   (define b4-unlocked?
     (and b4-midgame-army-floor-ok?
          (or mined-out-emergency-expand?
+             (and depletion-horizon-expand-due? (or (eq? race 'Zerg) b3-backbone-ok?))
              (and b4-patches-low? (or (eq? race 'Zerg) b4-fac-gate-ok?))
              (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)
              b4-high-bank-5fac-ok?
@@ -2683,6 +2779,7 @@
         patch-halving-due?
         late-patches-below-60pct?
         mined-out-emergency-expand?
+        critical-depletion-horizon-due?
         cap-air-turtle-regime?
         b5-bank-escape?
         (and sat-expand-due?
@@ -2702,6 +2799,7 @@
     (and post9m-5th6th-moderation-ok?
          (or (and (eq? race 'Zerg) b4-unlocked? (or threat-covered? zerg-unpressured-curve-ok?)) ; physics: Zerg Hatcheries scale Larva production directly once home threat covered
              mined-out-emergency-expand?
+             (and depletion-horizon-expand-due? b4-unlocked? (or (eq? race 'Zerg) (>= have-prod-slots-b5 6))) ; pro-data: >= 6 production slots unlocks horizon-depletion 5th base
              b5-bank-escape?
              (and late-expansion-parity-due?
                   b4-unlocked?
@@ -2715,6 +2813,7 @@
     (and post9m-5th6th-moderation-ok?
          (or (and (eq? race 'Zerg) b5-unlocked?)
              mined-out-emergency-expand?
+             (and depletion-horizon-expand-due? b5-unlocked? (or (eq? race 'Zerg) (>= have-prod-slots-b5 8))) ; pro-data: >= 8 production slots unlocks horizon-depletion 6th+ base
              b5-bank-escape?
              (and late-expansion-parity-due?
                   b5-unlocked?
@@ -2915,6 +3014,7 @@
                                    saturated-3rd-expand-override?
                                    unbreached-terran-3rd-cc-ok?
                                    unbreached-zerg-3rd-hatch-ok?
+                                   (and depletion-horizon-expand-due? (not contested-inner-breach?))
                                    (and late-expansion-parity-due? (not contested-inner-breach?))
                                    (and post-pressure-catchup? (not active-base-perim-rush-threat?)))))))
              (or (not cheese-followup?) root-tech-ready-for-expand?)
@@ -2945,12 +3045,13 @@
                  saturated-3rd-expand-override?
                  unbreached-terran-3rd-cc-ok?
                  unbreached-zerg-3rd-hatch-ok?
+                 (and depletion-horizon-expand-due? (not contested-inner-breach?))
                  (and late-expansion-parity-due? (not contested-inner-breach?))))))
   (define want-expand-now?
     (or (= t-bases 0)
         (and (or handoff-active? cheese-followup? post-pressure-catchup? cheese-nat-pivot-due?
                  unbreached-early-nat-due? vc-terran-post-bailout-nat-due? one-base-stabilized-nat-due?
-                 unbreached-zerg-3rd-hatch-ok? mined-out-emergency-expand?)
+                 unbreached-zerg-3rd-hatch-ok? mined-out-emergency-expand? depletion-horizon-expand-due?)
              expand-safe?
              (< t-bases target-bases)
              (< pend-bases max-pend-exp))))
@@ -3907,6 +4008,7 @@
                           [catchup-3rd-urgent?         'expand-catchup-midgame]
                           [unbreached-terran-3rd-cc-ok? 'expand-terran-3rd-cc]
                           [unbreached-zerg-3rd-hatch-ok? 'expand-zerg-3rd-hatch]
+                          [depletion-horizon-expand-due? 'expand-horizon-depletion]
                           [late-expansion-parity-due?  'expand-late-base-parity]
                           [patch-halving-due?          'expand-patch-depletion]
                           [bank-surge-due?             'expand-bank-surge]
@@ -3957,6 +4059,8 @@
                    (not defend-rush-exp-escrow-suppressed?) ; physics: W66-P1-4 suppress CC/Nexus/Hatchery escrow during defend-rush when enemy >= 1.30x home army
                    (or (<= r-bases 1)
                        mined-out-emergency-expand?
+                       critical-depletion-horizon-due?
+                       (and depletion-horizon-expand-due? (<= missing-sec 18.0)) ; governor-param: <= 18.0s bounded horizon-depletion save window
                        patch-halving-due?
                        (and catchup-mid-escrow? (<= missing-sec 30.0)) ; governor-param: <= 30.0s catchup / unbreached 3rd CC expand save window
                        (and cap-air-turtle-regime? (<= missing-sec 18.0)) ; governor-param: <= 18.0s save window for 5th-7th base vs turtle
@@ -4033,9 +4137,9 @@
     (and want-expand-now?
          (or catchup-nat-urgent?
              one-base-stabilized-nat-due?
-             (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? unbreached-zerg-3rd-hatch-ok? late-expansion-parity-due?)
+             (and (or catchup-3rd-urgent? unbreached-terran-3rd-cc-ok? unbreached-zerg-3rd-hatch-ok? late-expansion-parity-due? depletion-horizon-expand-due?)
                   (>= (resource-ledger-avail-min ledger)
-                      (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: commit funded 3rd/parity expand before worker top-off nibbles bank
+                      (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: commit funded 3rd/parity/depletion expand before worker top-off nibbles bank
              (and econ-lead-consolidating?
                   (>= (resource-ledger-avail-min ledger)
                       (sc2-tech-node-min-cost (lookup-sc2-tech-node exp-sym)))) ; physics: funded econ-lead expand commits before top-off

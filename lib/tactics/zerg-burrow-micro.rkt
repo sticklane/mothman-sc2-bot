@@ -175,9 +175,11 @@
         [else
          (define u (car us))
          (if (hash? u)
-             (let ([utype (let ([t (hash-ref u 'type 'unknown)]) (if (symbol? t) t 'unknown))])
+             (let ([utype (let ([t (or (hash-ref u 'type #f) (hash-ref u 'unit-type 'unknown))])
+                            (if (symbol? t) t 'unknown))])
                (if (memq utype burrowable-syms)
-                   (let* ([raw-uid (hash-ref u 'id 0)]
+                   (let* ([raw-uid (let ([id0 (hash-ref u 'id #f)])
+                                     (if (and id0 (not (equal? id0 0))) id0 (hash-ref u 'tag 0)))]
                           [uid (safe-int raw-uid 0)]
                           [ux (safe-fl (hash-ref u 'x bx) bx)]
                           [uy (safe-fl (hash-ref u 'y by) by)]
@@ -187,6 +189,7 @@
                           [mhp (flmax 1.0 (safe-fl raw-mhp (flmax 1.0 hp)))]
                           [bur? (not (not (or (memq utype burrowed-syms)
                                               (hash-ref u 'burrowed #f)
+                                              (hash-ref u 'is-burrowed #f)
                                               (hash-ref u 'is-burrowed? #f))))])
                      (loop (cdr us)
                            (cons (vector-immutable u raw-uid uid utype ux uy hp mhp bur?)
@@ -217,7 +220,7 @@
     (define raw '())
     (for ([e (in-list eu)])
       (when (hash? e)
-        (define et (let ([t (hash-ref e 'type 'unknown)]) (if (symbol? t) t 'unknown)))
+        (define et (let ([t (or (hash-ref e 'type #f) (hash-ref e 'unit-type 'unknown))]) (if (symbol? t) t 'unknown)))
         (when (or (memq et mob-syms)
                   (and (memq et stat-syms)
                        (>= (safe-fl (hash-ref e 'build-progress 1.0) 1.0) complete-prog)))
@@ -227,7 +230,7 @@
                            raw)))))
     (for ([b (in-list eb)])
       (when (hash? b)
-        (define bt (let ([t (hash-ref b 'type 'unknown)]) (if (symbol? t) t 'unknown)))
+        (define bt (let ([t (or (hash-ref b 'type #f) (hash-ref b 'unit-type 'unknown))]) (if (symbol? t) t 'unknown)))
         (when (and (memq bt stat-syms)
                    (>= (safe-fl (hash-ref b 'build-progress 1.0) 1.0) complete-prog))
           (set! raw (list* (safe-fl (hash-ref b 'x 9999.0) 9999.0)
@@ -260,7 +263,7 @@
     (define raw '())
     (for ([e (in-list eu)])
       (when (hash? e)
-        (define et (let ([t (hash-ref e 'type 'unknown)]) (if (symbol? t) t 'unknown)))
+        (define et (let ([t (or (hash-ref e 'type #f) (hash-ref e 'unit-type 'unknown))]) (if (symbol? t) t 'unknown)))
         (when (memq et syms)
           (set! raw (list* (safe-fl (hash-ref e 'x 9999.0) 9999.0)
                            (safe-fl (hash-ref e 'y 9999.0) 9999.0)
@@ -2201,9 +2204,23 @@
         (or (pair? v) (and (real? v) (> v 0))))
       (units-have-any-type? units syms)))
 
-;; Physics: 11.0t mobile/static detector aura + 2.0t safety margin & 13.0t Scanner Sweep radius.
+(: burrow-u-id (-> Any Any))
+(define (burrow-u-id u)
+  (define id0 (dyn-hash-ref u 'id #f))
+  (if (and id0 (not (equal? id0 0)))
+      id0
+      (dyn-hash-ref u 'tag 0)))
+
+(: burrow-u-type (-> Any Symbol))
+(define (burrow-u-type u)
+  (define t0 (dyn-hash-ref u 'type #f))
+  (if (symbol? t0)
+      t0
+      (dyn-symbol (dyn-hash-ref u 'unit-type 'unknown) 'unknown)))
+
+;; Physics: 11.0t mobile/static detector aura radius (`0` enemy detectors within 11.0t for regen).
 (: ROACH-BURROW-DETECTOR-RADIUS Flonum)
-(define ROACH-BURROW-DETECTOR-RADIUS 13.0)
+(define ROACH-BURROW-DETECTOR-RADIUS 11.0)
 
 (struct roach-tunnel-hp-tracker
   ([last-frame : Integer]
@@ -2271,15 +2288,15 @@
      (when has-burrow?
        (for ([u (in-list ally-units)]
              #:when (and (hash? u)
-                         (memq (dyn-hash-ref u 'type 'unknown) '(roach roach-burrowed))))
-         (define uid (dyn-hash-ref u 'id 0))
+                         (memq (burrow-u-type u) '(roach roach-burrowed))))
+         (define uid (burrow-u-id u))
          (define uid-int (safe-exact-int uid 0))
          (define burrowed? (zerg-unit-burrowed? u 'roach-burrowed))
          (define cur-ab (safe-exact-int (dyn-hash-ref u 'order-ability-id 0) 0))
          (define mid-burrow-transition?
            (not (not (memv cur-ab '(1386 1388 3661 3662)))))
-         (define hp (max 1.0 (safe-real (dyn-hash-ref u 'hp 145.0) 145.0)))
-         (define max-hp (max 1.0 (safe-real (dyn-hash-ref u 'max-hp 145.0) 145.0)))
+         (define hp (max 1.0 (safe-real (or (dyn-hash-ref u 'hp #f) (dyn-hash-ref u 'health 145.0)) 145.0)))
+         (define max-hp (max 1.0 (safe-real (or (dyn-hash-ref u 'max-hp #f) (dyn-hash-ref u 'health-max 145.0)) 145.0)))
          (define hp-pct (/ hp max-hp))
          (define ux (safe-real (dyn-hash-ref u 'x bx-fl) bx-fl))
          (define uy (safe-real (dyn-hash-ref u 'y by-fl) by-fl))
@@ -2362,14 +2379,17 @@
   (: emit! (-> (Listof Any) Void))
   (define (emit! a) (set! actions (cons a actions)))
 
+  (define enemy-bldgs : (Listof Any)
+    (let ([eb (dyn-hash-ref sanitized-obs 'enemy-buildings '())]) (if (list? eb) eb '())))
   (for ([u (in-list scan-allies)]
         #:when (and (hash? u)
-                    (memq (dyn-hash-ref u 'type 'unknown) '(infestor infestor-burrowed))))
-    (define uid (dyn-hash-ref u 'id 0))
+                    (memq (burrow-u-type u) '(infestor infestor-burrowed))))
+    (define uid (burrow-u-id u))
     (define burrowed? (zerg-unit-burrowed? u 'infestor-burrowed))
     (define energy (safe-real (dyn-hash-ref u 'energy 75.0) 75.0))
     (define ux (safe-real (dyn-hash-ref u 'x base-x) base-x))
     (define uy (safe-real (dyn-hash-ref u 'y base-y) base-y))
+    (define inf-detected? (enemy-detector-within? ux uy 11.0 enemy-units enemy-bldgs '() u))
     (define-values (nearest-e dist-e) (nearest-enemy-and-dist ux uy enemy-units))
     (when nearest-e
       (define ex (safe-exact-int (dyn-hash-ref nearest-e 'x 160) 160))
@@ -2377,7 +2397,7 @@
       (define capital-target : Any
         (findf (lambda ([e : Any])
                  (and (hash? e)
-                      (memq (dyn-hash-ref e 'type 'unknown) capital-syms)
+                      (memq (burrow-u-type e) capital-syms)
                       (<= (dist2d ux uy
                                   (safe-real (dyn-hash-ref e 'x 160.0) 160.0)
                                   (safe-real (dyn-hash-ref e 'y 160.0) 160.0))
@@ -2385,15 +2405,13 @@
                enemy-units))
       (cond
         [(< energy SC2-INFESTOR-FUNGAL-ENERGY)
-         (when (and has-burrow? (not burrowed?))
+         (when (and has-burrow? (not burrowed?) (not inf-detected?))
            (emit! (list 'burrow-down uid 'infestor-post-cast-hide 1444)))
          (emit! (list 'move uid base-x base-y))]
         [(and capital-target (>= energy SC2-INFESTOR-NEURAL-ENERGY))
-         (define ctag (dyn-hash-ref capital-target 'id 0))
+         (define ctag (burrow-u-id capital-target))
          (define cx (safe-exact-int (dyn-hash-ref capital-target 'x ex) ex))
          (define cy (safe-exact-int (dyn-hash-ref capital-target 'y ey) ey))
-         (when (and has-burrow? (not burrowed?))
-           (emit! (list 'burrow-down uid 'infestor-stealth-neural 1444)))
          (if (and (exact-integer? ctag) (> ctag 0))
              (emit! (list 'cast-spell uid 'neural-parasite ctag))
              (emit! (list 'cast-spell uid 'fungal-growth cx cy)))]
@@ -2403,7 +2421,7 @@
            (emit! (list 'burrow-up uid 'infestor-unburrow-for-fungal)))
          (emit! (list 'cast-spell uid 'fungal-growth ex ey))]
         [(<= dist-e SC2-INFESTOR-BURROW-APPROACH-RANGE)
-         (when (and has-burrow? (not burrowed?))
+         (when (and has-burrow? (not burrowed?) (not inf-detected?))
            (emit! (list 'burrow-down uid 'infestor-stealth-approach 1444)))
          (emit! (list 'move uid ex ey))])))
   (reverse actions))

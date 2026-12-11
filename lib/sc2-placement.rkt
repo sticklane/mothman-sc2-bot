@@ -26,8 +26,6 @@
 (provide
  ;; Baba CSP Choke Wall-In Solver, Terrain-Grid Main-Ramp & Matchup Wall Solvers
  PROTOSS-FFE-BUILDINGS
- TERRAN-BARRACKS-DEPOT-BUILDINGS
- (struct-out wall-placement)
  (struct-out wall-solution)
  wall-grid-fingerprint
  find-main-ramp-geometry
@@ -56,8 +54,6 @@
  solve-choke-wall-in
  wall-solution-valid-ref
  wall-solution-zergling-tight-ref
- wall-solution-max-gap-ref
- wall-solution-placements-ref
 
  ;; Off-Path Stealth Proxy Placement & Loop 87D Map-Analysis Cheese Spot Solvers
  compute-off-path-proxy-candidates
@@ -68,24 +64,20 @@
  solve-bunker-choke-spot
  solve-spine-creep-spot
 
- ;; Footprint Reservation, Terran Add-on Clearance & Spiral Build-Site Placement
+ ;; Footprint Reservation, Terran Add-on Clearance & SimCity Build-Site Placement
  terran-addon-pad-pos
  terran-addon-pad-aabb
- terran-facility-has-addon?
  terran-addon-pad-clear?
  footprint-on-creep?
  extract-simcity-creep-ref
  footprint-free-of-creep?
  make-wall-reserved-aabbs
- wall-aabbs-for-build
- make-build-site-aabb
  prune-expired-aabbs
  collect-placement-blocking-aabbs
  placement-point-overlaps-expansion-pad?
  placement-in-playable-bounds?
  sc2-grid-pathable?
  placement-site-free?
- solve-spiral-placement
  score-pro-deep-terran-prod-potential
  score-pro-deep-protoss-pylon-potential
  PROTOSS-SIMCITY-RAMP-CACHE
@@ -94,22 +86,17 @@
 
  ;; Pylon Power & Protoss Placement Anchors
  pylon-powers-point?
- find-unpowered-structures
  emergency-inmain-supply-anchor
  select-pylon-power-anchor
 
- ;; Zerg Creep Highway & Safe Build Anchors
- nudge-off-expansion-pads
- next-creep-highway-target
+ ;; Zerg Creep Tumor Targets
  build-creep-blocker-index
  pick-valid-creep-tumor-target
- safe-zerg-build-anchor
 
  ;; Bayesian Expansion Pad Scoring & Uncamped Pad Selection
  pad->xy
  pad-already-owned?
  pad-camped-posterior
- pad-camped-by-enemy?
  select-uncamped-expansion-pad
 
  ;; W15-P0-2: Symmetry-Agnostic Map Geometry & O(1) Dual Ground-BFS Voronoi Territory
@@ -237,7 +224,6 @@
 ;;      middle wall slot between the two 2x2 corner Supply Depots.
 ;; =============================================================================
 
-(struct wall-placement (type x y w h gap) #:transparent)
 (struct wall-solution (valid zergling-tight max-gap span placements) #:transparent)
 
 (define PROTOSS-FFE-BUILDINGS
@@ -245,12 +231,6 @@
         (hash 'type 'forge 'w 3 'h 3 'gap 4)
         (hash 'type 'gateway 'w 3 'h 3 'gap 11)
         (hash 'type 'photon-cannon 'w 2 'h 2 'gap 13)))
-
-(define TERRAN-BARRACKS-DEPOT-BUILDINGS
-  (list (hash 'type 'barracks 'w 3 'h 3 'gap 8)
-        (hash 'type 'supply-depot 'w 2 'h 2 'gap 12)
-        (hash 'type 'bunker 'w 3 'h 3 'gap 12)
-        (hash 'type 'barracks-techlab 'w 2 'h 2 'gap 12)))
 
 ;; Computes a cache key fingerprint from map-grid samples around main and natural bases.
 (define (wall-grid-fingerprint map-grids base-x base-y nat-x nat-y)
@@ -4142,14 +4122,8 @@
 (define (wall-solution-zergling-tight-ref sol)
   (if (hash? sol) (hash-ref sol 'zergling-tight #f) (wall-solution-zergling-tight sol)))
 
-(define (wall-solution-max-gap-ref sol)
-  (if (hash? sol) (hash-ref sol 'max-gap 99) (wall-solution-max-gap sol)))
-
-(define (wall-solution-placements-ref sol)
-  (if (hash? sol) (hash-ref sol 'placements '()) (wall-solution-placements sol)))
-
 ;; =============================================================================
-;; 2. Footprint Reservation, Terran Add-on Clearance & Spiral Build Solver
+;; 2. Footprint Reservation, Terran Add-on Clearance & SimCity Build Solver
 ;; =============================================================================
 
 ;; Returns the world `(values ax ay)` center of the East (+X) add-on slot for a 3x3 facility.
@@ -4161,28 +4135,6 @@
 (define (terran-addon-pad-aabb bx by [owner-tag 0] [expires-frame 0])
   (define-values (ax ay) (terran-addon-pad-pos bx by))
   (reserved-aabb ax ay 1.0 1.0 'addon-pad owner-tag expires-frame))
-
-;; Checks whether a Terran production facility hash already has an attached or adjacent add-on.
-(define (terran-facility-has-addon? b [ally-bldgs '()])
-  (and (hash? b)
-       (or (eq? (hash-ref b 'has-addon? #f) #t)
-           (not (not (hash-ref b 'addon #f)))
-           (> (hash-ref b 'add-on-tag 0) 0)
-           (let ([bx (hash-ref b 'x -999.0)]
-                 [by (hash-ref b 'y -999.0)])
-             (ormap (lambda (ab)
-                      (and (hash? ab)
-                           (memq (unit-type-sym ab)
-                                 '(barracks-techlab barracks-tech-lab barracks-reactor
-                                   factory-techlab factory-tech-lab factory-reactor
-                                   starport-techlab starport-tech-lab starport-reactor
-                                   tech-lab techlab reactor))
-                           (<= (dist2d (+ bx SC2-TERRAN-ADDON-OFFSET-X)
-                                       (+ by SC2-TERRAN-ADDON-OFFSET-Y)
-                                       (hash-ref ab 'x -9999.0)
-                                       (hash-ref ab 'y -9999.0))
-                               1.75)))
-                    (if (list? ally-bldgs) ally-bldgs '()))))))
 
 ;; Checks whether every tile of `bldg-sym` centered at `(cx, cy)` lies on creep (`cref`).
 (define (footprint-on-creep? bldg-sym cx cy cref)
@@ -4378,22 +4330,6 @@
                    (pt->aabb (hash-ref protoss-matchup-wall 'door-park #f) 1.2 1.2 'doorway-corridor)))]
     [else '()]))
 
-;; Filters wall AABBs when placing into an exact designated wall slot vs general macro construction.
-(define (wall-aabbs-for-build step-wall-aabbs exact-wall-slot?)
-  (if exact-wall-slot?
-      (filter (lambda (r)
-                (not (and (reserved-aabb? r)
-                          (memq (reserved-aabb-kind r)
-                                '(wall-slot doorway-corridor terran-addon-pad)))))
-              (if (list? step-wall-aabbs) step-wall-aabbs '()))
-      (if (list? step-wall-aabbs) step-wall-aabbs '())))
-
-;; Constructs a `reserved-aabb` sized for `bldg-sym` at `(x, y)` expiring at `expires-frame`.
-(define (make-build-site-aabb bldg-sym x y [owner-tag 0] [expires-frame SC2-BUILD-SITE-RESERVATION-TTL] [kind 'reserved-site])
-  (define canon (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
-  (define-values (hw hh) (if (symbol? canon) (sc2-structure-half-dims canon) (values 1.5 1.5)))
-  (reserved-aabb (exact->inexact x) (exact->inexact y) hw hh kind owner-tag expires-frame))
-
 ;; Drops expired positive-expiry `reserved-aabb` records relative to `frame`.
 (define (prune-expired-aabbs aabbs frame)
   (filter (lambda (r)
@@ -4565,64 +4501,6 @@
                   (values (car found) (cdr found))
                   (search (+ r 3.0))))))))
 
-;; Resolves a collision-free build coordinate `(values x y)` via optional Pro SimCity or 3-tile spiral search.
-(define (solve-spiral-placement bldg-sym raw-x raw-y
-                                #:ally-bldgs [ally-bldgs '()]
-                                #:reserved-sites [reserved-sites '()]
-                                #:reserved-aabbs [reserved-aabbs '()]
-                                #:expansion-pads [expansion-pads '()]
-                                #:frame [frame 0]
-                                #:exact-wall-slot? [exact-wall-slot? #f]
-                                #:race [race #f]
-                                #:base-x [base-x #f]
-                                #:base-y [base-y #f]
-                                #:nat-x [nat-x #f]
-                                #:nat-y [nat-y #f]
-                                #:enemy-x [enemy-x SC2-DEFAULT-ENEMY-BASE-X]
-                                #:enemy-y [enemy-y SC2-DEFAULT-ENEMY-BASE-Y]
-                                #:mineral-patches [mineral-patches '()]
-                                #:geysers [geysers '()]
-                                #:map-grids [map-grids #f]
-                                #:use-simcity? [use-simcity? #t])
-  (define canon (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
-  (define-values (cand-hw cand-hh) (if (symbol? canon) (sc2-structure-half-dims canon) (values 1.5 1.5)))
-  (define is-townhall?
-    (or (memq bldg-sym SC2-TOWNHALL-STRUCTURE-SYMS)
-        (memq canon SC2-TOWNHALL-STRUCTURE-SYMS)))
-  (cond
-    [exact-wall-slot?
-     (define-values (physical-aabbs addon-pad-aabbs)
-       (collect-placement-blocking-aabbs #:reserved-aabbs reserved-aabbs
-                                         #:reserved-sites reserved-sites
-                                         #:ally-bldgs ally-bldgs
-                                         #:frame frame))
-     (if (and (placement-in-playable-bounds? raw-x raw-y)
-              (not (placement-point-overlaps-expansion-pad? (exact->inexact raw-x) (exact->inexact raw-y) expansion-pads is-townhall?))
-              (not (ormap (lambda (b) (aabb-overlaps? raw-x raw-y cand-hw cand-hh b)) physical-aabbs)))
-         (values raw-x raw-y)
-         (spiral-search-free-point canon raw-x raw-y physical-aabbs addon-pad-aabbs expansion-pads #t))]
-    [(and use-simcity? race (real? base-x) (real? base-y))
-     (solve-pro-simcity-layout-placement bldg-sym race base-x base-y
-                                         (if (real? nat-x) nat-x (+ base-x 24.0))
-                                         (if (real? nat-y) nat-y (+ base-y 4.0))
-                                         #:enemy-x enemy-x
-                                         #:enemy-y enemy-y
-                                         #:ally-bldgs ally-bldgs
-                                         #:mineral-patches mineral-patches
-                                         #:geysers geysers
-                                         #:reserved-sites reserved-sites
-                                         #:reserved-aabbs reserved-aabbs
-                                         #:expansion-pads expansion-pads
-                                         #:map-grids map-grids
-                                         #:frame frame)]
-    [else
-     (define-values (physical-aabbs addon-pad-aabbs)
-       (collect-placement-blocking-aabbs #:reserved-aabbs reserved-aabbs
-                                         #:reserved-sites reserved-sites
-                                         #:ally-bldgs ally-bldgs
-                                         #:frame frame))
-     (spiral-search-free-point canon raw-x raw-y physical-aabbs addon-pad-aabbs expansion-pads #f)]))
-
 ;; =============================================================================
 ;; 3. Pylon Power & Protoss Placement Anchors
 ;; =============================================================================
@@ -4640,21 +4518,6 @@
                             (hash-ref b 'y -9999.0))
                     power-radius)))
          (if (list? ally-bldgs) ally-bldgs '())))
-
-;; Returns ally Protoss buildings that need Pylon power and are currently unpowered.
-(define (find-unpowered-structures ally-bldgs [power-radius 6.5])
-  (define bldgs (if (list? ally-bldgs) ally-bldgs '()))
-  (filter (lambda (b)
-            (and (hash? b)
-                 (let ([canon (sc2-canonical-structure-sym (unit-type-sym b))])
-                   (and (sc2-structure-requires-pylon-power? canon)
-                        (or (eq? (hash-ref b 'powered? #t) #f)
-                            (not (pylon-powers-point? (hash-ref b 'x -9999.0)
-                                                      (hash-ref b 'y -9999.0)
-                                                      bldgs
-                                                      power-radius
-                                                      #t)))))))
-          bldgs))
 
 ;; Computes an open in-main anchor near `(base-x, base-y)` stepping away from mineral patches.
 ;; W12-P0-3-wire: Optionally accepts `#:enemy-pts` and `#:map-grids` so emergency rush placement
@@ -4793,84 +4656,8 @@
   (values raw-px raw-py use-exact-pylon?))
 
 ;; =============================================================================
-;; 4. Zerg Creep Highway & Safe Build Anchors
+;; 4. Off-Path Stealth Proxy Placement
 ;; =============================================================================
-
-;; Pushes `(cx, cy)` outside `min-dist` of expansion pads in `pad-pts` toward `(away-x, away-y)`.
-(define (nudge-off-expansion-pads cx cy pad-pts
-                                  [min-dist 5.0]
-                                  [away-x SC2-DEFAULT-ENEMY-BASE-X]
-                                  [away-y SC2-DEFAULT-ENEMY-BASE-Y])
-  (let loop ([rx cx] [ry cy] [pads (if (list? pad-pts) pad-pts '())])
-    (cond
-      [(null? pads) (values (safe-coord rx cx) (safe-coord ry cy))]
-      [else
-       (define p (car pads))
-       (define px (cond [(pair? p) (car p)] [(hash? p) (hash-ref p 'x rx)] [else rx]))
-       (define py (cond [(pair? p) (cdr p)] [(hash? p) (hash-ref p 'y ry)] [else ry]))
-       (define d (dist2d rx ry px py))
-       (if (< d min-dist)
-           (let* ([use-away? (< d 0.1)]
-                  [vx0 (if use-away? (- away-x px) (- rx px))]
-                  [vy0 (if use-away? (- away-y py) (- ry py))]
-                  [len0 (sqrt (+ (* vx0 vx0) (* vy0 vy0)))]
-                  [vx (if (<= len0 1e-6) 1.0 (/ vx0 len0))]
-                  [vy (if (<= len0 1e-6) 0.0 (/ vy0 len0))])
-             (loop (+ px (* min-dist vx))
-                   (+ py (* min-dist vy))
-                   (cdr pads)))
-           (loop rx ry (cdr pads)))])))
-
-;; Steps `step-dist` from `(ax, ay)` toward the next unreached highway waypoint, avoiding pads.
-(define (next-creep-highway-target ax ay
-                                   [step-dist SC2-CREEP-TUMOR-STEP-DISTANCE]
-                                   #:waypoints [waypoints '()]
-                                   #:avoid-pads [avoid-pads '()]
-                                   #:enemy-x [enemy-x SC2-DEFAULT-ENEMY-BASE-X]
-                                   #:enemy-y [enemy-y SC2-DEFAULT-ENEMY-BASE-Y])
-  (define wp
-    (or (findf (lambda (pt)
-                 (and (pair? pt) (> (dist2d ax ay (car pt) (cdr pt)) 6.0)))
-               (if (list? waypoints) waypoints '()))
-        (cons enemy-x enemy-y)))
-  (define dx (- (car wp) ax))
-  (define dy (- (cdr wp) ay))
-  (define d (max 1.0 (sqrt (+ (* dx dx) (* dy dy)))))
-  (nudge-off-expansion-pads (+ ax (* step-dist (/ dx d)))
-                            (+ ay (* step-dist (/ dy d)))
-                            avoid-pads
-                            5.0
-                            enemy-x
-                            enemy-y))
-
-;; Chooses an uncontested completed Hatchery/Lair/Hive away from main as a Zerg build anchor.
-(define (safe-zerg-build-anchor base-x base-y ally-bldgs
-                                [enemy-units '()]
-                                [enemy-bldgs '()]
-                                [default-x (safe-coord (+ base-x 3.0))]
-                                [default-y (safe-coord (+ base-y 3.0))])
-  (define enemies (append (if (list? enemy-units) enemy-units '())
-                          (if (list? enemy-bldgs) enemy-bldgs '())))
-  (define (hostile-near? hx hy [rad 16.0])
-    (ormap (lambda (e)
-             (and (hash? e)
-                  (<= (dist2d hx hy (hash-ref e 'x 9999.0) (hash-ref e 'y 9999.0)) rad)))
-           enemies))
-  (define safe-h
-    (findf (lambda (h)
-             (and (hash? h)
-                  (memq (sc2-canonical-structure-sym (unit-type-sym h))
-                        '(hatchery lair hive))
-                  (>= (hash-ref h 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-                  (let ([hx (hash-ref h 'x base-x)]
-                        [hy (hash-ref h 'y base-y)])
-                    (and (> (dist2d base-x base-y hx hy) 8.0)
-                         (not (hostile-near? hx hy 16.0))))))
-           (if (list? ally-bldgs) ally-bldgs '())))
-  (if safe-h
-      (values (safe-coord (+ (hash-ref safe-h 'x default-x) 3.0))
-              (safe-coord (+ (hash-ref safe-h 'y default-y) 3.0)))
-      (values default-x default-y)))
 
 ;; Computes candidate 6x6-clear off-path stealth proxy sites `(Listof (Pairof Float Float))`.
 ;; Profiles (`#:proxy-profile`):
@@ -4915,7 +4702,6 @@
   (define extra-pads
     (filter-map (lambda (p) (pad->xy p center-x center-y))
                 (if (list? expansion-pads) expansion-pads '())))
-  (define all-pads (append core-pads extra-pads))
   (define (pad-clear? cx cy [extra-min-d 9.0])
     (and (for/and ([ep (in-list core-pads)])
            (>= (dist-2d cx cy (car ep) (cdr ep)) 9.0))
@@ -5166,30 +4952,6 @@
    #:dist-to-our-base (dist2d px py base-x base-y)
    #:dist-to-enemy-base (dist2d px py enemy-x enemy-y)
    #:rush-posterior rush-post))
-
-;; Returns #t when Bayesian camp posterior at `(px, py)` reaches `>= 0.55`.
-(define (pad-camped-by-enemy? px py
-                              [radius 11.5]
-                              #:base-x [base-x SC2-DEFAULT-HOME-BASE-X]
-                              #:base-y [base-y SC2-DEFAULT-HOME-BASE-Y]
-                              #:enemy-x [enemy-x SC2-DEFAULT-ENEMY-BASE-X]
-                              #:enemy-y [enemy-y SC2-DEFAULT-ENEMY-BASE-Y]
-                              #:enemy-units [enemy-units '()]
-                              #:enemy-bldgs [enemy-bldgs '()]
-                              #:ally-combat-units [ally-combat-units '()]
-                              #:live-obs? [live-obs? #f]
-                              #:rush-posterior [rush-post 0.12])
-  (>= (pad-camped-posterior px py radius
-                            #:base-x base-x
-                            #:base-y base-y
-                            #:enemy-x enemy-x
-                            #:enemy-y enemy-y
-                            #:enemy-units enemy-units
-                            #:enemy-bldgs enemy-bldgs
-                            #:ally-combat-units ally-combat-units
-                            #:live-obs? live-obs?
-                            #:rush-posterior rush-post)
-      0.55))
 
 (define *placement-enemy-combat-sightings* (make-hash)) ; physics: per-match rolling 120s (2688f) combat-sighting memory for fogged pads
 
@@ -5570,12 +5332,6 @@
         (when (or (pair? mineral-patches) (pair? geysers))
           (set-box! SIMCITY-RES-GEOM-LAST-BOX (vector mineral-patches geysers aabbs r-mins r-geys r-grid)))
         (values aabbs r-mins r-geys r-grid))))
-
-;; Collects resource avoidance AABBs and `(x . y)` point lists for mineral patches and geysers.
-(define (collect-simcity-resource-geometry mineral-patches geysers)
-  (define-values (aabbs min-pts geyser-pts _rgrid)
-    (collect-simcity-resource-geometry+grid mineral-patches geysers))
-  (values aabbs min-pts geyser-pts))
 
 ;; Computes local mineral/geyser centroid and unit away-from-minerals vector `(away-ux, away-uy)` at a base.
 (define (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts fallback-ux fallback-uy)
@@ -7107,7 +6863,6 @@
       (cons (+ spine-x (* (+ col side) perp-ux) (* pair-dy away-ux))
             (+ spine-y (* (+ col side) perp-uy) (* pair-dy away-uy)))))
   (define snap-fn (if (sc2-odd-footprint-structure? canon) snap-3x3-coord snap-2x2-coord))
-  (define-values (cand-hw cand-hh) (if (symbol? canon) (sc2-structure-half-dims canon) (values 1.5 1.5))) ; physics: 3x3 default half-dims
   (define-values (main-h-pylons outer-pylons)
     (partition (lambda (p)
                  (define px (exact->inexact (hash-ref p 'x -9999.0))) ; physics: off-map sentinel

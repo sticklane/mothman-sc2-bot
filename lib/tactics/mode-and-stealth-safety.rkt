@@ -298,14 +298,30 @@
                 (fl<= (dist2d-fl mx my ex ey) danger-r))
               enemy-combat-descriptors)))
 
-(define (archon-merge-pair-safe? usym1 en1 x1 y1 usym2 en2 x2 y2 enemy-combat-descriptors)
+(define (archon-merge-pair-safe? usym1 en1 x1 y1 usym2 en2 x2 y2 enemy-combat-descriptors
+                                 #:allow-excess-under-75e? [allow-excess? #f]
+                                 #:psi-storm-researched? [psi-storm-researched? #t]
+                                 #:allow-combat-merge-when-dry-or-pre-storm? [allow-combat-dry-or-pre-storm? #f])
   (define has-combat? (pair? enemy-combat-descriptors))
   (define muta-cnt
     (count (lambda (ed) (eq? (vector-ref ed 2) 'mutalisk))
            enemy-combat-descriptors))
-  (and (templar-energy-allows-archon-merge? usym1 en1 has-combat? muta-cnt)
-       (templar-energy-allows-archon-merge? usym2 en2 has-combat? muta-cnt)
-       (archon-merge-midpoint-safe? x1 y1 x2 y2 enemy-combat-descriptors muta-cnt)))
+  (define (ht-energy-ok? usym en)
+    (cond
+      [(not (eq? usym 'high-templar)) #t]
+      [(>= muta-cnt 3) #t] ; pro-data: >= 3 Mutalisks emergency AA-Archon fusion override
+      [(not psi-storm-researched?) #t]
+      [(and allow-excess? (< (exact->inexact en) 75.0)) #t] ; sc2-constant: < 75.0e excess HT below Storm threshold
+      [else (templar-energy-allows-archon-merge? usym en has-combat? muta-cnt)]))
+  (define skip-combat-standoff?
+    (and allow-combat-dry-or-pre-storm?
+         (or (not psi-storm-researched?)
+             (and (< (exact->inexact en1) 50.0) ; sc2-constant: < 50.0e dry Templars carry 0 usable spells in combat
+                  (< (exact->inexact en2) 50.0)))))
+  (and (ht-energy-ok? usym1 en1)
+       (ht-energy-ok? usym2 en2)
+       (or skip-combat-standoff?
+           (archon-merge-midpoint-safe? x1 y1 x2 y2 enemy-combat-descriptors muta-cnt))))
 
 ;; Ground-attacking combat unit type IDs eligible for active-scan DT focus-fire lock
 ;; (never includes workers, structures, detectors, sieged/burrowed units, or weaponless casters).

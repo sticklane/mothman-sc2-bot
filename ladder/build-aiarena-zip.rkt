@@ -86,14 +86,11 @@
     "lib/tactics-sim.rkt"
     "lib/plan/situational-counter.rkt"
     "lib/plan/creep-and-changeling.rkt"
-    "lib/plan/wall-and-block.rkt"
     "lib/plan/static-defense.rkt"
-    "lib/plan/nydus.rkt"
     "lib/plan/terran-addon-swap.rkt"
     "lib/plan/multitask-harass-and-proxy.rkt"
     "lib/plan/map-elements-and-experiments.rkt"
     "lib/tactics/arena-minimax.rkt"
-    "lib/tactics/zerg-burrow-micro.rkt"
     "lib/tactics/stealth-shimmer-response.rkt"
     "lib/bot-crash-fuzzer.rkt"
     "lib/state-machine-verifier.rkt"
@@ -483,8 +480,7 @@
        "lib/sc2-protobuf-ws.rkt")
      ;; Ensure any future lib/ submodules are also compiled
      lib-all-subfiles
-     '("sim/racket_sc2_ipc_bot.rkt"
-       "sim/racket-sc2-ladder-main.rkt"
+     '("sim/racket-sc2-ladder-main.rkt"
        "bots/Mothman.rkt"
        "bots/Mothman-Z.rkt"
        "bots/Mothman-T.rkt"

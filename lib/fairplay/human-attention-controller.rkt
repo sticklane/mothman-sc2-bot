@@ -32,6 +32,8 @@
          attention-controller-telemetry
          attention-controller-bind-control-group!
          attention-controller-egg-hotkey-bind!
+         zerg-egg-target-cg-for-unit-sym
+         SQUAD-CG-SLOTS
          DEFAULT-SQUAD-CG-MAP
          BOUND-CG-TACTICAL-HOTKEY-NONE-IDS
          GLOBAL-HOTKEY-NONE-IDS
@@ -42,7 +44,6 @@
          NOVA-BALL-HOLD-MAX-LOOPS
          NOVA-BALL-CRISIS-MIN-SALIENCE
          classify-ability-locality
-         point-in-active-viewport?
          resolve-symbol-ability-id
          macro-order->intent-cmds
          sat-cmd->intent-cmd
@@ -52,7 +53,6 @@
          enemy-base-mineral-drill-exploit?
          step-human-attention-controller!
          fairplay-step-result-emitted-cmd-sigs
-         attention-controller-emitted-cmd-sigs
          emitted-cmd-sig-present?
          fairplay-step-result->typed-wire-actions
          UNBOUND-MACRO-SYNC-SALIENCE
@@ -929,11 +929,6 @@
           (wire-cmds->emitted-cmd-sigs (fairplay-step-result-wire-unit-commands res))
           (hash))))
 
-(define (attention-controller-emitted-cmd-sigs ctrl)
-  (if (attention-controller? ctrl)
-      (hash-ref CTRL-LAST-EMITTED-SIGS-HT ctrl (hash))
-      (hash)))
-
 (define (emitted-cmd-sig-present? sigs actor-tag ability-id)
   (cond
     [(hash? sigs) (and (hash-ref sigs (cons actor-tag ability-id) #f) #t)]
@@ -1002,14 +997,6 @@
     (define f (attention-feedback-frame (attention-controller-last-feedback ctrl)))
     (set-attention-controller-last-feedback! ctrl (build-feedback-snapshot prof sched sb f)))
   bound)
-
-(define (point-in-active-viewport? fb x y)
-  (and (attention-feedback-fixation-ready? fb)
-       (in-fairplay-viewport? (attention-feedback-cam-x fb)
-                              (attention-feedback-cam-y fb)
-                              x y
-                              (attention-feedback-viewport-w fb)
-                              (attention-feedback-viewport-h fb))))
 
 (define (fp-rec-xy r)
   (cond

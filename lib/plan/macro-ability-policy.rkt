@@ -1464,6 +1464,9 @@
                              (and uphill-reserve-oc-tag-rt
                                   (= rot uphill-reserve-oc-tag-rt)
                                   (>= oen 100.0)))) ; sc2-constant: >= 100.0e designated reserve OC
+                    (and (eq? raw-scan-reason 'proactive-army-advance-scan)
+                         (>= ready-oc-cnt 2) ; physics: >= 2 ready Orbitals with overflowing >= 150e unlocks pre-push siege scan
+                         (>= oen 150.0)) ; sc2-constant: >= 150.0e overflow keeps >= 100.0e after scan
                     (and (eq? raw-scan-reason 'owm-entropy-tech-scan)
                          (< eff-prev-scan-f 4816)) ; pro-data: 1x unseen 1-base check in 3:35..4:30 window
                     spec-scan-budget-ok?)))))
@@ -1693,9 +1696,17 @@
         base-mule-tags))
   (define mule-ocs
     (filter (lambda (ot)
+              (define scan-hold-e
+                (cond
+                  [(equal? ot active-scan-oc)
+                   (if (and (or is-pre-push-dec? is-creep-edge-scan?) (< avail-min 1500))
+                       150.0 ; sc2-constant: keep >=150.0e overflow threshold on pending pre-push scan OC until scan emits
+                       50.0)] ; sc2-constant: +50.0e Scan reserve
+                  [(equal? ot nuke-reserve-oc-tag) 50.0] ; sc2-constant: +50.0e Nuke Scan reserve
+                  [else 0.0]))
               (define need-e
                 (+ 50.0 ; sc2-constant: 50.0e MULE calldown cost
-                   (if (or (equal? ot active-scan-oc) (equal? ot nuke-reserve-oc-tag)) 50.0 0.0) ; sc2-constant: +50.0e Scan / Nuke reserve
+                   scan-hold-e
                    (if (equal? ot active-sd-oc) 50.0 0.0))) ; sc2-constant: +50.0e Supply Drop reserve
               (or (<= need-e 50.0)
                   (let ([or-rec (hash-ref bldg-by-tag ot #f)])

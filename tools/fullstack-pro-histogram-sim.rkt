@@ -3,25 +3,30 @@
 ;; =============================================================================
 ;; tools/fullstack-pro-histogram-sim.rkt
 ;;
-;; Fast Full-Stack Closed-Loop 6-Axis Pro-Histogram Simulator CLI Tool.
+;; Fast Full-Stack Closed-Loop 7-Axis Pro-Histogram Simulator CLI Tool.
 ;;
 ;; Runs `tools/closed-loop-canary-sim.rkt` (`canary-world` + `step-canary-world!`
-;; through full `L1 -> L2 OWM -> L3 goal-cortex + Twin-IQL -> L4 Macro/Ledger ->
+;; on 3-tier main/natural/plain cliff+ramp terrain through full
+;; `L1 -> L2 OWM -> L3 goal-cortex + Twin-IQL -> L4 Macro/Ledger ->
 ;; L5 squad-registry + squad-micro + pro-spellcaster-micro -> Fairplay`) across
-;; an 18-episode multi-matchup and tactical stress matrix:
+;; a 20-episode multi-matchup and tactical stress matrix:
 ;;   - All 9 standard matchups (ZvT, ZvP, ZvZ, TvZ, TvP, TvT, PvT, PvZ, PvP)
-;;   - 9 targeted stress trajectories (5-base hyper-macro worker scaling, deep
+;;   - 11 targeted stress trajectories (5-base hyper-macro worker scaling, deep
 ;;     outgunned Recall, 14-Tank siege standoff, 0-HT TvP Colossus + multi-prong,
 ;;     late ZvP caster duel, PvT multi-prong raids + spells, Zerg gas-pinched
-;;     escrow mineral lock, 5-base TvZ late multi-prong).
+;;     escrow mineral lock, 5-base TvZ late multi-prong, PvT Prism backswing juggle
+;;     + spotter waterfall Blink, ZvT Dropperlord/Nydus cliff elevator + Magic-Box + Burrow).
 ;;
-;; Tracks and reports all 6 coupled Pro-Histogram axes:
+;; Tracks and reports all 7 coupled Pro-Histogram axes:
 ;;   - Axis A: Engage / Standoff / Retreat / Recall decisions
 ;;   - Axis B: Staging, Wave Muster & Reinforcement Link-Up
 ;;   - Axis C: Multi-Prong Rotation (cg2/cg3 duty, raid latency, <10m worker kills, hijack %)
 ;;   - Axis D: Spellcasting & Died-With->=75e Starvation (casts/10m, died>=75e %, dead spells)
 ;;   - Axis E: Macro / Goal-Cortex / Escrow Starvation (worker ceiling, >=600M stall, RR gas %, diversity)
 ;;   - Axis F: Human Fair-Play Coupling (FP1..FP8 pass rate, APM, SPM, camera dwell, batch size >=4.0)
+;;   - Axis G: Pro Movement & Micro Patterns (transport juggle, cliff elevator, waterfall Blink,
+;;             pre-split vs splash, melee surround wrap arc, Muta Magic-Box, Burrow/Nydus,
+;;             1-tile wall-door hold plug uptime, unit mode toggles)
 ;;
 ;; CLI Usage:
 ;;   racket -y tools/fullstack-pro-histogram-sim.rkt \
@@ -281,7 +286,11 @@
    (sim-episode-spec 'stress_zerg_gas_pinch_escrow 'stress 'Zerg 'Terran 840.0 10
                      "Mineral-rich / gas-pinched Lair-Hive transition testing cross-resource >=600M gas-locking stalls")
    (sim-episode-spec 'stress_tvz_late_ultra_multiprong 'stress 'Terran 'Zerg 960.0 10
-                     "5-base TvZ vs Ling-Bane-Ultra multi-prong testing Ghost Snipe, Liberator AG & SCV scaling")))
+                     "5-base TvZ vs Ling-Bane-Ultra multi-prong testing Ghost Snipe, Liberator AG & SCV scaling")
+   (sim-episode-spec 'stress_pvt_prism_juggle_waterfall_blink 'stress 'Protoss 'Terran 780.0 10
+                     "3-tier cliff PvT: Warp Prism + Immortals + Blink Stalkers + Observer spotter vs Terran Bio-Tank cliff defense")
+   (sim-episode-spec 'stress_zvt_elevator_magicbox_burrow 'stress 'Zerg 'Terran 780.0 10
+                     "3-tier cliff ZvT: Dropperlords + Nydus + Mutalisk pack + Tunneling-Claws Roaches vs Terran Thor-Tank-Bio")))
 
 (define ENEMY-BASES-VEC
   #((167.5 . 167.5)
@@ -387,7 +396,12 @@
   (when (once! sst 'eb2-3rd sec 255.0)
     (spawn-enemy-base-with-workers! w 2 erace 14)
     (spawn-enemy-tech-buildings! w erace 2))
-  (when (once! sst 'eb3-4th sec 450.0)
+  (when (and (not (eq? eid 'stress_zvt_elevator_magicbox_burrow))
+             (once! sst 'eb3-4th sec 450.0))
+    (spawn-enemy-base-with-workers! w 3 erace 12)
+    (spawn-enemy-tech-buildings! w erace 3))
+  (when (and (eq? eid 'stress_zvt_elevator_magicbox_burrow)
+             (once! sst 'eb3-4th-delayed sec 585.0))
     (spawn-enemy-base-with-workers! w 3 erace 12)
     (spawn-enemy-tech-buildings! w erace 3))
   (when (and (memq eid '(stress_zvp_5base_hyper_macro stress_pvz_5base_hyper_macro stress_tvz_late_ultra_multiprong))
@@ -513,6 +527,92 @@
        (spawn-enemy-pack! w '((marine . 24) (siege-tank-sieged . 5) (thor . 2) (medivac . 2))
                           96.0 96.0 58.0 42.0 2))]
 
+    ;; 19: 3-Tier Cliff PvT Stress (Warp Prism backswing juggle + cliff elevator + Observer spotter waterfall Blink + 1-tile door vs Bio-Tank cliff defense)
+    [(stress_pvt_prism_juggle_waterfall_blink)
+     (when (once! sst 'pvt73-nat-door sec 195.0)
+       ;; Ensure 1-tile natural ramp wall doorway @(62.5, 40.5) is present on z=10.0 natural rim
+       (spawn-bldg! w 1 'pylon 59.5 40.5 #:ready? #t)
+       (spawn-bldg! w 1 'gateway 62.5 38.5 #:ready? #t)
+       (spawn-bldg! w 1 'cybernetics-core 62.5 42.5 #:ready? #t))
+     (when (once! sst 'pvt73-w1 sec 250.0)
+       (set-canary-world-enemy-upgrades! w '(stimpack combat-shield concussive-shells))
+       (spawn-enemy-pack! w '((marauder . 5) (marine . 8) (siege-tank . 1)) 124.0 124.0 64.0 40.5 1))
+     (launch-raid! 'pvt73-nat-poke 340.0 '((marine . 6) (hellion . 2)) 84.0 42.0 63.5 40.5 #t)
+     (when (once! sst 'pvt73-ally-tech sec 415.0)
+       ;; Ensure stress composition (Warp Prism + 2 Immortals + Blink Stalkers + Observer spotter, order-ab=0) is active before 430s cliff garrison
+       (set-canary-world-researched-upgrades!
+        w (remove-duplicates (append '(warp-gate-research blink gravitic-drive)
+                                     (canary-world-researched-upgrades w))))
+       (unless (for/or ([u (in-list (canary-world-units w))]
+                        #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)))
+                 (memq (canary-unit-type u) '(warp-prism warp-prism-phasing)))
+         (spawn-unit! w 1 'warp-prism 58.0 42.0 #:order-ab 0))
+       (unless (for/or ([u (in-list (canary-world-units w))]
+                        #:when (and (= (canary-unit-owner u) 1) (> (canary-unit-hp u) 0.0)))
+                 (eq? (canary-unit-type u) 'observer))
+         (spawn-unit! w 1 'observer 60.0 44.0 #:order-ab 0))
+       (for ([i (in-range 2)])
+         (spawn-unit! w 1 'immortal (+ 57.5 (* 0.8 i)) 41.5 #:order-ab 0))
+       (for ([i (in-range 6)])
+         (spawn-unit! w 1 'stalker (+ 56.5 (* 0.7 (modulo i 3))) (+ 42.5 (* 0.8 (quotient i 3))) #:order-ab 0)))
+     (when (once! sst 'pvt73-cliff-def sec 430.0)
+       ;; Entrench Bio-Tank cliff garrison on z=12.0 mid-map cliff pod [123..135]x[97..109] & Enemy Main south cliff rim
+       (spawn-enemy-pack! w '((siege-tank-sieged . 3) (marauder . 5) (marine . 10))
+                          128.0 103.0 128.0 103.0 1)
+       (spawn-bldg! w 2 'supply-depot 161.5 158.5 #:ready? #t)
+       (spawn-bldg! w 2 'supply-depot 163.5 158.5 #:ready? #t)
+       (spawn-enemy-pack! w '((marauder . 8) (marine . 16) (siege-tank-sieged . 2) (medivac . 2))
+                          112.0 112.0 62.0 42.0 2))
+     (launch-raid! 'pvt73-drop-3rd 545.0 '((marine . 6) (marauder . 1) (medivac . 1)) 46.0 82.0 38.5 66.5 #t)
+     (when (once! sst 'pvt73-w3 sec 625.0)
+       (spawn-enemy-pack! w '((marauder . 10) (marine . 20) (siege-tank-sieged . 4) (medivac . 3) (viking-fighter . 2))
+                          106.0 106.0 60.0 44.0 2))]
+
+    ;; 20: 3-Tier Cliff ZvT Stress (3-base walled Terran Tank-Thor-Bio inviting Dropperlords + Nydus + Muta Magic-Box + Tunneling-Claws Roach Burrow)
+    [(stress_zvt_elevator_magicbox_burrow)
+     (when (once! sst 'zvt73-wall-tanks sec 285.0)
+       (set-canary-world-enemy-upgrades! w '(stimpack combat-shield))
+       ;; 5 immobile Siege Tanks holding Terran Natural/cliff pod invites Lair Dropperlords & Nydus Network without rushing Zerg home
+       (spawn-bldg! w 2 'bunker 137.0 158.5 #:ready? #t)
+       (spawn-enemy-pack! w '((siege-tank-sieged . 5) (marine . 10)) 138.0 160.0 138.0 160.0 1)
+       (spawn-enemy-pack! w '((hellion . 4) (marine . 8)) 124.0 124.0 62.0 42.0 1))
+     (launch-raid! 'zvt73-hellbat-poke 395.0 '((hellbat . 3) (marine . 6)) 48.0 82.0 38.5 66.5 #t)
+     (when (once! sst 'zvt73-ally-nydus sec 435.0)
+       ;; Field Nydus Network at Zerg Main/Natural + 6 Roaches + Overlord-Transport spotter over Enemy Main rear corner
+       (set-canary-world-researched-upgrades!
+        w (remove-duplicates (append '(burrow tunneling-claws glial-reconstitution pneumatized-carapace)
+                                     (canary-world-researched-upgrades w))))
+       (set-canary-world-minerals! w (max 280 (canary-world-minerals w)))
+       (set-canary-world-gas! w (max 220 (canary-world-gas w)))
+       (for ([_ (in-range 6)])
+         (spawn-unit! w 1 'overlord 26.0 26.0 #:order-ab 0))
+       (unless (for/or ([b (in-list (canary-world-buildings w))]
+                        #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+                 (eq? (canary-bldg-type b) 'spire))
+         (spawn-bldg! w 1 'spire 36.0 29.0 #:ready? #t))
+       (unless (for/or ([b (in-list (canary-world-buildings w))]
+                        #:when (and (= (canary-bldg-owner b) 1) (> (canary-bldg-hp b) 0.0)))
+                 (eq? (canary-bldg-type b) 'nydus-network))
+         (spawn-bldg! w 1 'nydus-network 35.5 34.0 #:ready? #t))
+       (spawn-unit! w 1 'overlord-transport 58.0 42.0 #:order-ab 0)
+       ;; Forward Overlord-Transport spotter over undefended rear corner of Enemy z=12.0 Main plateau (visible to frame-perception-ally-transports!)
+       (spawn-unit! w 1 'overlord-transport 176.0 176.0 #:order-ab 0)
+       (for ([i (in-range 6)])
+         (spawn-unit! w 1 'roach (+ 35.0 (* 0.55 (modulo i 3))) (+ 35.0 (* 0.55 (quotient i 3))) #:order-ab 0)))
+     (when (once! sst 'zvt73-muta-vs-thor sec 470.0)
+       ;; 10-Mutalisk pack (order-ab=0) intercepts isolated Explosive-Payload Thor on air flank -> Pass 0c-2 Magic-Box dispersion!
+       (for ([i (in-range 10)])
+         (spawn-unit! w 1 'mutalisk (+ 44.0 (* 0.12 (modulo i 5))) (+ 112.0 (* 0.12 (quotient i 5))) #:order-ab 0))
+       (spawn-enemy-pack! w '((thor . 1)) 48.5 116.5 44.0 112.0 2))
+     (when (once! sst 'zvt73-thor-bio-w2 sec 515.0)
+       ;; Detectorless Bio-Tank-Thor push (0 Ravens / 0 Scans) exercises Roach burrow saves & regen
+       (spawn-enemy-pack! w '((thor . 2) (siege-tank-sieged . 3) (marauder . 6) (marine . 16) (medivac . 2))
+                          112.0 112.0 60.0 44.0 2))
+     (launch-raid! 'zvt73-poke-4th 610.0 '((marine . 8) (medivac . 1)) 92.0 42.0 82.5 38.5 #t)
+     (when (once! sst 'zvt73-thor-tank-w3 sec 660.0)
+       (spawn-enemy-pack! w '((thor . 2) (siege-tank-sieged . 4) (marauder . 8) (marine . 20) (medivac . 2))
+                          104.0 104.0 58.0 42.0 3))]
+
     ;; All 9 Standard Matchups + stress_tvz_late_ultra_multiprong
     [else
      (define-values (w1 w2 w3 poke)
@@ -567,7 +667,7 @@
 
   (collect-garbage)
   (define wall-t0 (current-inexact-monotonic-milliseconds))
-  (define w (make-canary-world 'w72_fullstack_pro_sim eid race erace))
+  (define w (make-canary-world 'w73_fullstack_pro_sim eid race erace #:terrain-profile 'three-tier))
 
   ;; Axis A: Engage / Stage / Retreat / Recall trackers
   (define dwell-commit-sec 0.0)
@@ -619,6 +719,19 @@
   (define iql-mode-counts (make-hasheq))
   (define last-cam-jump-sec 0.0)
   (define cam-dwells-ms '())
+
+  ;; Axis G: Pro Movement & Micro Pattern trackers
+  (define pre-split-nn-samples '())
+  (define melee-wrap-arc-samples '())
+  (define muta-magic-box-events 0)
+  (define last-muta-magic-box-sec -999.0)
+  (define muta-magic-box-nn-samples '())
+  (define wall-door-eligible-sec 0.0)
+  (define wall-door-plugged-sec 0.0)
+  (define prev-cliff-blink-log-len 0)
+  ;; Active 3.0s waterfall cliff-blink windows: list of (vector lead-sec dest-z cohort-tags crossed-set)
+  (define active-waterfall-windows '())
+  (define completed-waterfall-pcts '())
 
   ;; Pre-step live entity snapshot table: tag -> (vector owner type x y energy is-bldg?)
   (define prev-entities (make-hasheqv))
@@ -963,6 +1076,241 @@
         (define culprit (if m-sav (string->symbol (cadr m-sav)) 'unlogged-idle-or-slot-full))
         (hash-update! gas-lock-culprits culprit (lambda (v) (+ v dt-sec)) 0.0))
 
+      ;; 5. Axis G: Pro Movement & Micro Patterns (Waterfall Blink 3.0s Completion, Pre-Split vs Splash,
+      ;;    Melee Surround Wrap Arc, Mutalisk Magic-Box, 1-Tile Wall-Door Hold-Plug Uptime)
+      (define sst-now (canary-world-script-state w))
+
+      ;; (G3) Waterfall Cliff Blink 3.0s Squad Completion
+      (define blink-log-now (hash-ref sst-now 'w73-cliff-blink-log '()))
+      (define cur-blink-len (length blink-log-now))
+      (when (> cur-blink-len prev-cliff-blink-log-len)
+        (define new-entries (take blink-log-now (- cur-blink-len prev-cliff-blink-log-len)))
+        (set! prev-cliff-blink-log-len cur-blink-len)
+        (for ([bev (in-list (reverse new-entries))])
+          ;; bev = (vector frame tag x0 y0 z0 bx by bz)
+          (define btag (vector-ref bev 1))
+          (define bx0 (vector-ref bev 2))
+          (define by0 (vector-ref bev 3))
+          (define bz0 (vector-ref bev 4))
+          (define bdest-z (vector-ref bev 7))
+          ;; Check if an active 3.0s waterfall window already covers this cliff direction
+          (define matching-win
+            (findf (lambda (wv)
+                     (and (<= (- sec-now (vector-ref wv 0)) 3.0)
+                          (< (abs (- (vector-ref wv 1) bdest-z)) 1.2)))
+                   active-waterfall-windows))
+          (cond
+            [matching-win
+             (unless (memv btag (vector-ref matching-win 2))
+               (vector-set! matching-win 2 (cons btag (vector-ref matching-win 2))))
+             (set-add! (vector-ref matching-win 3) btag)]
+            [else
+             ;; Snapshot nearby Blink Stalkers on starting tier within 11.5t (plus any Stalkers that just blinked this tick)
+             (define near-stalker-tags
+               (remove-duplicates
+                (cons btag
+                      (for/list ([au (in-list ally-combat-units)]
+                                 #:when (and (eq? (canary-unit-type au) 'stalker)
+                                             (<= (dist2 (canary-unit-x au) (canary-unit-y au) bx0 by0) 11.5)))
+                        (canary-unit-tag au)))))
+             (define cset (mutable-seteqv btag))
+             (set! active-waterfall-windows
+                   (cons (vector sec-now bdest-z near-stalker-tags cset)
+                         active-waterfall-windows))])))
+      (when (pair? active-waterfall-windows)
+        (define still-active '())
+        (for ([wv (in-list active-waterfall-windows)])
+          (define w-sec (vector-ref wv 0))
+          (define w-dz (vector-ref wv 1))
+          (define w-cohort (vector-ref wv 2))
+          (define w-cset (vector-ref wv 3))
+          (for ([au (in-list ally-combat-units)]
+                #:when (and (eq? (canary-unit-type au) 'stalker)
+                            (memv (canary-unit-tag au) w-cohort)
+                            (< (abs (- (canary-unit-z au) w-dz)) 1.2)))
+            (set-add! w-cset (canary-unit-tag au)))
+          (if (> (- sec-now w-sec) 3.0)
+              (set! completed-waterfall-pcts
+                    (cons (min 100.0 (* 100.0 (/ (set-count w-cset) (max 1.0 (exact->inexact (length w-cohort))))))
+                          completed-waterfall-pcts))
+              (set! still-active (cons wv still-active))))
+        (set! active-waterfall-windows (reverse still-active)))
+
+      ;; (G4) Pre-Split Nearest-Neighbor Spacing 8..14t Pre-Contact vs Enemy Splash
+      (define enemy-splash-units
+        (filter (lambda (eu)
+                  (memq (canary-unit-type eu)
+                        '(siege-tank-sieged high-templar archon colossus disruptor disruptor-phased
+                          lurker-burrowed baneling widow-mine-burrowed thor liberator-ag ravager infestor viper)))
+                enemy-combat-units))
+      (when (and (pair? enemy-splash-units) (>= (length ally-combat-units) 4))
+        (define ma-tags-g
+          (if sreg (list->seteqv (squad-registry-tags-for sreg 'main-army)) (seteqv)))
+        (define split-squad
+          (let ([ms (filter (lambda (u) (set-member? ma-tags-g (canary-unit-tag u))) ally-combat-units)])
+            (if (>= (length ms) 4) ms ally-combat-units)))
+        (when (>= (length split-squad) 4)
+          (define n-sq (exact->inexact (length split-squad)))
+          (define scx (/ (for/sum ([u (in-list split-squad)]) (canary-unit-x u)) n-sq))
+          (define scy (/ (for/sum ([u (in-list split-squad)]) (canary-unit-y u)) n-sq))
+          (define min-sp-d
+            (for/fold ([bd 999.0]) ([es (in-list enemy-splash-units)])
+              (min bd (dist2 scx scy (canary-unit-x es) (canary-unit-y es)))))
+          (when (<= 8.0 min-sp-d 14.5)
+            (define mean-nn
+              (/ (for/sum ([u (in-list split-squad)])
+                   (for/fold ([bn 99.0]) ([v (in-list split-squad)]
+                                          #:when (not (= (canary-unit-tag u) (canary-unit-tag v))))
+                     (min bn (dist2 (canary-unit-x u) (canary-unit-y u)
+                                    (canary-unit-x v) (canary-unit-y v)))))
+                 n-sq))
+            (set! pre-split-nn-samples (cons mean-nn pre-split-nn-samples)))))
+
+      ;; (G5) Melee 2-Wing Surround Angular Wrap Arc (deg) around Enemy Ground Cluster
+      (define ally-melee-units
+        (filter (lambda (u)
+                  (memq (canary-unit-type u)
+                        '(zergling baneling zealot ultralisk dark-templar hellbat)))
+                ally-combat-units))
+      (define enemy-gnd-combat
+        (filter (lambda (eu)
+                  (not (memq (canary-unit-type eu)
+                             '(medivac viking-fighter liberator banshee battlecruiser raven
+                               warp-prism phoenix void-ray oracle carrier tempest mothership
+                               mutalisk corruptor brood-lord viper))))
+                enemy-combat-units))
+      (when (and (>= (length ally-melee-units) 4) (pair? enemy-gnd-combat))
+        (define engaged-melee
+          (filter (lambda (mu)
+                    (for/or ([eu (in-list enemy-gnd-combat)])
+                      (<= (dist2 (canary-unit-x mu) (canary-unit-y mu)
+                                 (canary-unit-x eu) (canary-unit-y eu))
+                          4.8)))
+                  ally-melee-units))
+        (when (>= (length engaged-melee) 4)
+          (define near-es
+            (filter (lambda (eu)
+                      (for/or ([mu (in-list engaged-melee)])
+                        (<= (dist2 (canary-unit-x mu) (canary-unit-y mu)
+                                   (canary-unit-x eu) (canary-unit-y eu))
+                            5.2)))
+                    enemy-gnd-combat))
+          (when (pair? near-es)
+            (define ne (exact->inexact (length near-es)))
+            (define ecx (/ (for/sum ([e (in-list near-es)]) (canary-unit-x e)) ne))
+            (define ecy (/ (for/sum ([e (in-list near-es)]) (canary-unit-y e)) ne))
+            (define angs
+              (sort (for/list ([mu (in-list engaged-melee)])
+                      (atan (- (canary-unit-y mu) ecy) (- (canary-unit-x mu) ecx)))
+                    <))
+            (define two-pi (* 2.0 pi))
+            (define max-gap
+              (let gloop ([as angs]
+                          [best (- (+ (car angs) two-pi) (last angs))])
+                (if (null? (cdr as))
+                    best
+                    (gloop (cdr as) (max best (- (cadr as) (car as)))))))
+            (define wrap-deg (max 0.0 (min 360.0 (* (/ 180.0 pi) (- two-pi max-gap)))))
+            (set! melee-wrap-arc-samples (cons wrap-deg melee-wrap-arc-samples)))))
+
+      ;; (G6) Mutalisk Magic-Box Spread Events vs Enemy AA Splash
+      (define ally-mutas
+        (filter (lambda (u) (eq? (canary-unit-type u) 'mutalisk)) ally-combat-units))
+      (when (>= (length ally-mutas) 4)
+        (define aa-splash-es
+          (filter (lambda (eu)
+                    (memq (canary-unit-type eu)
+                          '(thor thor-ap archon liberator liberator-ag widow-mine-burrowed)))
+                  enemy-combat-units))
+        (for ([eu (in-list aa-splash-es)])
+          (define local-mutas
+            (filter (lambda (mu)
+                      (<= (dist2 (canary-unit-x mu) (canary-unit-y mu)
+                                 (canary-unit-x eu) (canary-unit-y eu))
+                          12.5))
+                    ally-mutas))
+          (when (>= (length local-mutas) 4)
+            (define nm (exact->inexact (length local-mutas)))
+            (define muta-nn
+              (/ (for/sum ([u (in-list local-mutas)])
+                   (for/fold ([bn 99.0]) ([v (in-list local-mutas)]
+                                          #:when (not (= (canary-unit-tag u) (canary-unit-tag v))))
+                     (min bn (dist2 (canary-unit-x u) (canary-unit-y u)
+                                    (canary-unit-x v) (canary-unit-y v)))))
+                 nm))
+            (set! muta-magic-box-nn-samples (cons muta-nn muta-magic-box-nn-samples))
+            (when (and (>= muta-nn 1.15)
+                       (>= (- sec-now last-muta-magic-box-sec) 6.0))
+              (set! muta-magic-box-events (add1 muta-magic-box-events))
+              (set! last-muta-magic-box-sec sec-now)))))
+
+      ;; (G8) 1-Tile Natural Wall-Door Hold-Plug Uptime % (matching `resolve-natural-wall-door-xy` 0.45..2.65t gap geometry)
+      (when (<= sec-now 540.0)
+        (define (wall-bldg-rad bsym)
+          (case bsym
+            [(pylon supply-depot supply-depot-lowered photon-cannon shield-battery spine-crawler spore-crawler baneling-nest) 1.0]
+            [(nexus command-center orbital-command planetary-fortress hatchery lair hive) 2.5]
+            [else 1.5]))
+        (define nat-wall-bs
+          (filter (lambda (b)
+                    (and (= (canary-bldg-owner b) 1)
+                         (> (canary-bldg-hp b) 0.0)
+                         (>= (canary-bldg-build-progress b) 1.0)
+                         (not (canary-bldg-flying? b))
+                         (memq (canary-bldg-type b)
+                               '(pylon gateway warp-gate cybernetics-core forge twilight-council
+                                       photon-cannon shield-battery barracks factory bunker
+                                       engineering-bay supply-depot supply-depot-lowered
+                                       evolution-chamber roach-warren spawning-pool baneling-nest spine-crawler))
+                         (<= (dist2 (canary-bldg-x b) (canary-bldg-y b) 56.5 34.5) 16.0)))
+                  (canary-world-buildings w)))
+        (define door-xy
+          (let outer ([rem nat-wall-bs] [best-xy #f] [best-sc 999.0])
+            (cond
+              [(or (null? rem) (null? (cdr rem))) best-xy]
+              [else
+               (define b1 (car rem))
+               (define r1 (wall-bldg-rad (canary-bldg-type b1)))
+               (define-values (nxy nsc)
+                 (for/fold ([bxy best-xy] [bsc best-sc]) ([b2 (in-list (cdr rem))])
+                   (define r2 (wall-bldg-rad (canary-bldg-type b2)))
+                   (define d12 (dist2 (canary-bldg-x b1) (canary-bldg-y b1)
+                                      (canary-bldg-x b2) (canary-bldg-y b2)))
+                   (define gap (- d12 (+ r1 r2)))
+                   (define mx (* 0.5 (+ (canary-bldg-x b1) (canary-bldg-x b2))))
+                   (define my (* 0.5 (+ (canary-bldg-y b1) (canary-bldg-y b2))))
+                   (if (and (<= 0.45 gap 2.65)
+                            (not (for/or ([b3 (in-list nat-wall-bs)])
+                                   (and (not (= (canary-bldg-tag b3) (canary-bldg-tag b1)))
+                                        (not (= (canary-bldg-tag b3) (canary-bldg-tag b2)))
+                                        (not (canary-bldg-lowered? b3))
+                                        (<= (dist2 mx my (canary-bldg-x b3) (canary-bldg-y b3)) 1.45)))))
+                       (let ([sc (+ (abs (- gap 1.15)) (* 0.08 (dist2 mx my 56.5 34.5)))])
+                         (if (< sc bsc) (values (cons mx my) sc) (values bxy bsc)))
+                       (values bxy bsc))))
+               (outer (cdr rem) nxy nsc)])))
+        (define threat-near-nat-ramp?
+          (and door-xy
+               (for/or ([eu (in-list enemy-gnd-combat)])
+                 (<= (dist2 (canary-unit-x eu) (canary-unit-y eu) (car door-xy) (cdr door-xy)) 16.0))))
+        (when (and door-xy
+                   (or threat-near-nat-ramp?
+                       (and (eq? race 'Protoss) (memq erace '(Zerg Protoss)) (<= sec-now 450.0))))
+          (set! wall-door-eligible-sec (+ wall-door-eligible-sec dt-sec))
+          (define dx0 (car door-xy))
+          (define dy0 (cdr door-xy))
+          (define plugged-now?
+            (or (for/or ([au (in-list ally-combat-units)])
+                  (and (<= (dist2 (canary-unit-x au) (canary-unit-y au) dx0 dy0) 2.25)
+                       (or (memv (canary-unit-order-ab-id au) '(18 3793))
+                           (<= (dist2 (canary-unit-x au) (canary-unit-y au) dx0 dy0) 1.35))))
+                (for/or ([b (in-list nat-wall-bs)])
+                  (and (eq? (canary-bldg-type b) 'supply-depot)
+                       (not (canary-bldg-lowered? b))
+                       (<= (dist2 (canary-bldg-x b) (canary-bldg-y b) dx0 dy0) 1.85)))))
+          (when plugged-now?
+            (set! wall-door-plugged-sec (+ wall-door-plugged-sec dt-sec)))))
+
       (loop)))
 
   ;; ---------------------------------------------------------------------------
@@ -973,6 +1321,41 @@
   (define sim-mins (max 0.1 (/ sim-secs 60.0)))
   (define sst-end (canary-world-script-state w))
   (set! units-recalled (hash-ref sst-end 'units-recalled-saved 0))
+
+  ;; Finalize any still-open 3.0s waterfall cliff-blink windows at episode horizon
+  (for ([wv (in-list active-waterfall-windows)])
+    (define w-cohort (vector-ref wv 2))
+    (define w-cset (vector-ref wv 3))
+    (set! completed-waterfall-pcts
+          (cons (min 100.0 (* 100.0 (/ (set-count w-cset) (max 1.0 (exact->inexact (length w-cohort))))))
+                completed-waterfall-pcts)))
+  (define waterfall-events-n (hash-ref sst-end 'w73-waterfall-cliff-blinks 0))
+  (define waterfall-comp-pct
+    (if (pair? completed-waterfall-pcts)
+        (r1 (/ (apply + completed-waterfall-pcts) (exact->inexact (length completed-waterfall-pcts))))
+        0.0))
+  (define pre-split-mean-nn
+    (if (pair? pre-split-nn-samples)
+        (r2 (/ (apply + pre-split-nn-samples) (exact->inexact (length pre-split-nn-samples))))
+        0.0))
+  (define melee-wrap-mean-deg
+    (if (pair? melee-wrap-arc-samples)
+        (r1 (/ (apply + melee-wrap-arc-samples) (exact->inexact (length melee-wrap-arc-samples))))
+        0.0))
+  (define melee-wrap-peak-deg
+    (if (pair? melee-wrap-arc-samples)
+        (r1 (apply max melee-wrap-arc-samples))
+        0.0))
+  (define wall-door-uptime-pct
+    (if (> wall-door-eligible-sec 0.0)
+        (r1 (* 100.0 (/ wall-door-plugged-sec wall-door-eligible-sec)))
+        0.0))
+  (define mode-toggles-ep
+    (hasheq 'viking_land_lift (hash-ref sst-end 'w73-mode-viking 0)
+            'hellion_hellbat (hash-ref sst-end 'w73-mode-hellbat 0)
+            'cyclone_lock_break (hash-ref sst-end 'w73-mode-cyclone 0)
+            'liberator_leapfrog (hash-ref sst-end 'w73-mode-liberator 0)
+            'tank_unsiege (hash-ref sst-end 'w73-mode-tank-unsiege 0)))
 
   ;; Cluster simulated combat deaths into engagements (10.0s gap, total value >= 600)
   (define ord-deaths (reverse all-combat-deaths-rev))
@@ -1172,7 +1555,32 @@
            'fp8_combat_batch_ge_4_ok (>= (hash-ref fp-m 'avg_combat_batch_tags 0.0) 4.0)
            'fp8_single_unit_share_pct (r2 (hash-ref fp-m 'single_unit_combat_pct 0.0))
            'fixation_4f_violations (canary-world-fixation-4f-violations w)
-           'offscreen_28x22_violations (canary-world-offscreen-28x22-violations w))))
+           'offscreen_28x22_violations (canary-world-offscreen-28x22-violations w))
+   'axis_G_pro_movement_micro
+   (hasheq 'terrain_profile (symbol->string (canary-world-terrain-profile w))
+           'transport_juggle_pickups (hash-ref sst-end 'w73-transport-juggle-pickups 0)
+           'juggle_hp_saved (r1 (hash-ref sst-end 'w73-juggle-hp-saved 0.0))
+           'cliff_elevator_units_ferried (hash-ref sst-end 'w73-cliff-elevator-ferried 0)
+           'waterfall_cliff_blink_events waterfall-events-n
+           'waterfall_uphill_blinks (hash-ref sst-end 'w73-uphill-waterfall-blinks 0)
+           'waterfall_downhill_blinks (hash-ref sst-end 'w73-downhill-escape-blinks 0)
+           'waterfall_squad_completion_pct waterfall-comp-pct
+           'pre_split_splash_mean_nn_dist pre-split-mean-nn
+           'pre_split_splash_samples_n (length pre-split-nn-samples)
+           'melee_surround_wrap_arc_deg melee-wrap-mean-deg
+           'melee_surround_peak_wrap_arc_deg melee-wrap-peak-deg
+           'melee_surround_samples_n (length melee-wrap-arc-samples)
+           'muta_magic_box_spread_events muta-magic-box-events
+           'muta_magic_box_mean_nn_dist (if (pair? muta-magic-box-nn-samples)
+                                            (r2 (/ (apply + muta-magic-box-nn-samples)
+                                                   (exact->inexact (length muta-magic-box-nn-samples))))
+                                            0.0)
+           'burrow_saves_and_dodges (hash-ref sst-end 'w73-burrow-saves-and-dodges 0)
+           'burrow_hp_regenerated (r1 (hash-ref sst-end 'w73-burrow-hp-regenerated 0.0))
+           'nydus_units_unloaded (hash-ref sst-end 'w73-nydus-units-unloaded 0)
+           'wall_door_hold_plug_uptime_pct wall-door-uptime-pct
+           'wall_door_eligible_sec (r1 wall-door-eligible-sec)
+           'unit_mode_toggles_by_kind mode-toggles-ep)))
 
 ;; -----------------------------------------------------------------------------
 ;; Episode Selection, Bounded Worker-Pool Execution & 6-Axis Summary Printer
@@ -1234,8 +1642,9 @@
              (set! queue (cdr queue))
              (define eid-str (symbol->string (sim-episode-spec-id sp)))
              (define out-j (path->string (build-path tmp-dir (format "~a.json" eid-str))))
+             ;; Parent process already compiled up-to-date .zo files in PLTCOMPILEDROOTS; skip redundant 20-way -y cm lock contention
              (define-values (proc stdout stdin stderr)
-               (subprocess #f #f #f racket-bin "-y" self-str "--worker" eid-str out-j))
+               (subprocess #f #f #f racket-bin self-str "--worker" eid-str out-j))
              (close-output-port stdin)
              (set! active (append active (list (list sp out-j proc stdout stderr))))
              (pool-loop))
@@ -1255,15 +1664,17 @@
          (when (directory-exists? tmp-dir)
            (delete-directory/files tmp-dir #:must-exist? #f))))]))
 
-(define (print-6axis-summary payload out-path)
-  (define s (hash-ref payload 'fullstack_sim_6axis_summary))
+(define (print-7axis-summary payload out-path)
+  (define s (or (hash-ref payload 'fullstack_sim_7axis_summary #f)
+                (hash-ref payload 'fullstack_sim_6axis_summary)))
   (define axA (hash-ref s 'axis_A_engage_retreat_recall))
   (define axB (hash-ref s 'axis_B_staging_cohesion))
   (define axC (hash-ref s 'axis_C_multiprong_rotation))
   (define axD (hash-ref s 'axis_D_spellcasting_starvation))
   (define axE (hash-ref s 'axis_E_macro_escrow_starvation))
   (define axF (hash-ref s 'axis_F_fairplay_coupling))
-  (printf "=== Full-Stack 6-Axis Pro-Histogram Summary (~a episodes, ~am sim, ~as wall) ===\n"
+  (define axG (hash-ref s 'axis_G_pro_movement_micro (hasheq)))
+  (printf "=== Full-Stack 7-Axis Pro-Histogram Summary (~a episodes, ~am sim, ~as wall) ===\n"
           (hash-ref payload 'episodes_count)
           (hash-ref payload 'total_simulated_minutes)
           (hash-ref payload 'wall_clock_elapsed_sec))
@@ -1323,6 +1734,28 @@
           (hash-ref (hash-ref axF 'mean_camera_dwell_ms) 'p50)
           (hash-ref (hash-ref axF 'fp8_combat_batch_size) 'p50)
           (hash-ref (hash-ref axF 'fp8_combat_batch_size) 'min))
+  (printf "[Axis G: Pro Movement & Micro Patterns (3-Tier Cliff/Ramp/Door)]\n")
+  (define mtog (hash-ref axG 'unit_mode_toggles_by_kind (hasheq)))
+  (printf "  juggle_pickups=~a (hp_saved=~a)  cliff_elevator_ferried=~a  waterfall_blinks=~a (comp_p50=~a%)\n"
+          (hash-ref axG 'transport_juggle_pickups 0)
+          (hash-ref axG 'juggle_hp_saved 0.0)
+          (hash-ref axG 'cliff_elevator_units_ferried 0)
+          (hash-ref axG 'waterfall_cliff_blink_events 0)
+          (hash-ref (hash-ref axG 'waterfall_squad_completion_pct (hasheq 'p50 0.0)) 'p50 0.0))
+  (printf "  pre_split_nn_p50=~at  melee_wrap_p50/max=~a/~adeg  muta_magic_box=~a  burrow_saves=~a  nydus_unloaded=~a  wall_door_uptime_p50=~a%\n"
+          (hash-ref (hash-ref axG 'pre_split_splash_mean_nn_dist (hasheq 'p50 0.0)) 'p50 0.0)
+          (hash-ref (hash-ref axG 'melee_surround_wrap_arc_deg (hasheq 'p50 0.0)) 'p50 0.0)
+          (hash-ref (hash-ref axG 'melee_surround_wrap_arc_deg (hasheq 'max 0.0)) 'max 0.0)
+          (hash-ref axG 'muta_magic_box_spread_events 0)
+          (hash-ref axG 'burrow_saves_and_dodges 0)
+          (hash-ref axG 'nydus_units_unloaded 0)
+          (hash-ref (hash-ref axG 'wall_door_hold_plug_uptime_pct (hasheq 'p50 0.0)) 'p50 0.0))
+  (printf "  mode_toggles: viking=~a hellbat=~a cyclone=~a liberator=~a tank_unsiege=~a\n"
+          (hash-ref mtog 'viking_land_lift 0)
+          (hash-ref mtog 'hellion_hellbat 0)
+          (hash-ref mtog 'cyclone_lock_break 0)
+          (hash-ref mtog 'liberator_leapfrog 0)
+          (hash-ref mtog 'tank_unsiege 0))
   (printf "JSON written to: ~a\n" out-path)
   (flush-output))
 
@@ -1473,66 +1906,144 @@
   (define fp-pass-cnt (count (lambda (e) (href (ep-axis e 'axis_F_fairplay_coupling) 'fp_pass #f)) episodes))
   (define fp8-ge4-cnt (count (lambda (b) (>= b 4.0)) batches))
 
+  ;; Axis G aggregates
+  (define tot-juggle-pickups
+    (for/sum ([e (in-list episodes)])
+      (href (ep-axis e 'axis_G_pro_movement_micro) 'transport_juggle_pickups 0)))
+  (define tot-juggle-hp-saved
+    (r1 (for/sum ([e (in-list episodes)])
+          (href (ep-axis e 'axis_G_pro_movement_micro) 'juggle_hp_saved 0.0))))
+  (define tot-cliff-elevator-ferried
+    (for/sum ([e (in-list episodes)])
+      (href (ep-axis e 'axis_G_pro_movement_micro) 'cliff_elevator_units_ferried 0)))
+  (define tot-waterfall-blinks
+    (for/sum ([e (in-list episodes)])
+      (href (ep-axis e 'axis_G_pro_movement_micro) 'waterfall_cliff_blink_events 0)))
+  (define waterfall-comp-eps
+    (filter-map (lambda (e)
+                  (define axG (ep-axis e 'axis_G_pro_movement_micro))
+                  (and (> (href axG 'waterfall_cliff_blink_events 0) 0)
+                       (href axG 'waterfall_squad_completion_pct 0.0)))
+                episodes))
+  (define pre-split-nns
+    (filter-map (lambda (e)
+                  (define axG (ep-axis e 'axis_G_pro_movement_micro))
+                  (and (> (href axG 'pre_split_splash_samples_n 0) 0)
+                       (href axG 'pre_split_splash_mean_nn_dist 0.0)))
+                episodes))
+  (define melee-wraps
+    (filter-map (lambda (e)
+                  (define axG (ep-axis e 'axis_G_pro_movement_micro))
+                  (and (> (href axG 'melee_surround_samples_n 0) 0)
+                       (href axG 'melee_surround_wrap_arc_deg 0.0)))
+                episodes))
+  (define tot-muta-magic-box
+    (for/sum ([e (in-list episodes)])
+      (href (ep-axis e 'axis_G_pro_movement_micro) 'muta_magic_box_spread_events 0)))
+  (define tot-burrow-saves
+    (for/sum ([e (in-list episodes)])
+      (href (ep-axis e 'axis_G_pro_movement_micro) 'burrow_saves_and_dodges 0)))
+  (define tot-burrow-regen-hp
+    (r1 (for/sum ([e (in-list episodes)])
+          (href (ep-axis e 'axis_G_pro_movement_micro) 'burrow_hp_regenerated 0.0))))
+  (define tot-nydus-unloaded
+    (for/sum ([e (in-list episodes)])
+      (href (ep-axis e 'axis_G_pro_movement_micro) 'nydus_units_unloaded 0)))
+  (define wall-door-uptimes
+    (filter-map (lambda (e)
+                  (define axG (ep-axis e 'axis_G_pro_movement_micro))
+                  (and (> (href axG 'wall_door_eligible_sec 0.0) 0.0)
+                       (href axG 'wall_door_hold_plug_uptime_pct 0.0)))
+                episodes))
+  (define (sum-mode-kind mk)
+    (for/sum ([e (in-list episodes)])
+      (href (href (ep-axis e 'axis_G_pro_movement_micro) 'unit_mode_toggles_by_kind (hasheq)) mk 0)))
+  (define mode-toggles-agg
+    (hasheq 'viking_land_lift (sum-mode-kind 'viking_land_lift)
+            'hellion_hellbat (sum-mode-kind 'hellion_hellbat)
+            'cyclone_lock_break (sum-mode-kind 'cyclone_lock_break)
+            'liberator_leapfrog (sum-mode-kind 'liberator_leapfrog)
+            'tank_unsiege (sum-mode-kind 'tank_unsiege)))
+
+  (define axes-summary-ht
+    (hasheq
+     'axis_A_engage_retreat_recall
+     (hasheq 'commit_dwell_pct (hist-summary commit-dwells 1)
+             'standoff_dwell_pct (hist-summary standoff-dwells 1)
+             'retreat_dwell_pct (hist-summary retreat-dwells 1)
+             'chatter_flips_per_min (hist-summary chatter-rates 2)
+             'neg_slope_breakoff_latency_sec (hist-summary breakoff-lats 2)
+             'losing_retention_pct (hist-summary losing-rets 1)
+             'trade_ratio (hist-summary all-trades 2)
+             'trade_lt_050_pct (r1 (* 100.0 (/ (count (lambda (x) (< x 0.50)) all-trades)
+                                               (max 1 (length all-trades)))))
+             'total_recall_casts tot-recalls
+             'total_units_recalled tot-units-recalled)
+     'axis_B_staging_cohesion
+     (hasheq 'first_contact_cohesion_10t_pct (hist-summary fc-cohesions 1)
+             'first_contact_p80_spread_tiles (hist-summary fc-spreads 1)
+             'vanguard_to_reinforce_gap_tiles (hist-summary vg-reinf-gaps 1)
+             'siege_standoff_clearance_tiles (hist-summary siege-clearances 1)
+             'drip_feed_death_pct (hist-summary drip-pcts 1))
+     'axis_C_multiprong_rotation
+     (hasheq 'cg2_cg3_duty_cycle_pct (hist-summary cg23-duties 1)
+             'raid_rotation_latency_sec (hist-summary raid-rot-lats 1)
+             'small_raids_total tot-small-raids
+             'main_army_hijacks_total tot-hijacks
+             'main_army_hijack_rate_pct (r1 (* 100.0 (/ tot-hijacks (max 1 tot-small-raids))))
+             'enemy_workers_killed_pre10m (hist-summary wk-pre10m 1))
+     'axis_D_spellcasting_starvation
+     (hasheq 'wire_spell_totals (for/hasheq ([(k v) (in-hash sim-spell-totals)]) (values k v))
+             'wire_spell_casts_per_10m sim-spell-per-10m
+             'zero_cast_dead_abilities zero-cast-dead-abilities
+             'zero_cast_dead_abilities_active_races zero-cast-active-races
+             'casters sim-casters-agg)
+     'axis_E_macro_escrow_starvation
+     (hasheq 'peak_workers (hist-summary peak-ws 1)
+             'peak_target_workers (hist-summary peak-tws 1)
+             'max_target_worker_across_episodes (apply max (cons 0 peak-tws))
+             'episodes_target_workers_gt72 (count (lambda (tw) (> tw 72)) peak-tws)
+             'zero_hard_72_clamp_on_5base zero-hard72-on-5base?
+             'gas_locking_minerals_ge600m_stall_sec (hist-summary stall-600m-secs 1)
+             'gas_lock_culprits_total_sec culprit-totals
+             'zerg_roach_ravager_gas_drain_share_pct (hist-summary rr-shares 1)
+             'distinct_produced_unit_types_total (set-count distinct-units-set)
+             'distinct_researched_upgrades_total (set-count distinct-upgs-set)
+             'zero_produced_tech_units zero-produced-units)
+     'axis_F_fairplay_coupling
+     (hasheq 'fp_pass_episodes fp-pass-cnt
+             'fp_total_episodes (length episodes)
+             'fp8_batch_ge_4_episodes fp8-ge4-cnt
+             'mean_apm (hist-summary apms 1)
+             'mean_spm (hist-summary spms 1)
+             'mean_camera_dwell_ms (hist-summary dwells 1)
+             'fp8_combat_batch_size (hist-summary batches 2))
+     'axis_G_pro_movement_micro
+     (hasheq 'terrain_profile "three-tier"
+             'transport_juggle_pickups tot-juggle-pickups
+             'juggle_hp_saved tot-juggle-hp-saved
+             'cliff_elevator_units_ferried tot-cliff-elevator-ferried
+             'waterfall_cliff_blink_events tot-waterfall-blinks
+             'waterfall_squad_completion_pct (hist-summary waterfall-comp-eps 1)
+             'pre_split_splash_mean_nn_dist (hist-summary pre-split-nns 2)
+             'melee_surround_wrap_arc_deg (hist-summary melee-wraps 1)
+             'muta_magic_box_spread_events tot-muta-magic-box
+             'burrow_saves_and_dodges tot-burrow-saves
+             'burrow_hp_regenerated tot-burrow-regen-hp
+             'nydus_units_unloaded tot-nydus-unloaded
+             'wall_door_hold_plug_uptime_pct (hist-summary wall-door-uptimes 1)
+             'unit_mode_toggles_by_kind mode-toggles-agg)))
+
   (define full-payload
     (hasheq
-     'schema_version "w72.fullstack_pro_histogram_sim.v2"
+     'schema_version "w73.fullstack_pro_histogram_sim.v3"
+     'terrain_profile "three-tier"
      'wall_clock_elapsed_sec wall-sec
      'workers_used max-workers
      'episodes_count (length episodes)
      'total_simulated_minutes total-sim-mins
-     'fullstack_sim_6axis_summary
-     (hasheq
-      'axis_A_engage_retreat_recall
-      (hasheq 'commit_dwell_pct (hist-summary commit-dwells 1)
-              'standoff_dwell_pct (hist-summary standoff-dwells 1)
-              'retreat_dwell_pct (hist-summary retreat-dwells 1)
-              'chatter_flips_per_min (hist-summary chatter-rates 2)
-              'neg_slope_breakoff_latency_sec (hist-summary breakoff-lats 2)
-              'losing_retention_pct (hist-summary losing-rets 1)
-              'trade_ratio (hist-summary all-trades 2)
-              'trade_lt_050_pct (r1 (* 100.0 (/ (count (lambda (x) (< x 0.50)) all-trades)
-                                                (max 1 (length all-trades)))))
-              'total_recall_casts tot-recalls
-              'total_units_recalled tot-units-recalled)
-      'axis_B_staging_cohesion
-      (hasheq 'first_contact_cohesion_10t_pct (hist-summary fc-cohesions 1)
-              'first_contact_p80_spread_tiles (hist-summary fc-spreads 1)
-              'vanguard_to_reinforce_gap_tiles (hist-summary vg-reinf-gaps 1)
-              'siege_standoff_clearance_tiles (hist-summary siege-clearances 1)
-              'drip_feed_death_pct (hist-summary drip-pcts 1))
-      'axis_C_multiprong_rotation
-      (hasheq 'cg2_cg3_duty_cycle_pct (hist-summary cg23-duties 1)
-              'raid_rotation_latency_sec (hist-summary raid-rot-lats 1)
-              'small_raids_total tot-small-raids
-              'main_army_hijacks_total tot-hijacks
-              'main_army_hijack_rate_pct (r1 (* 100.0 (/ tot-hijacks (max 1 tot-small-raids))))
-              'enemy_workers_killed_pre10m (hist-summary wk-pre10m 1))
-      'axis_D_spellcasting_starvation
-      (hasheq 'wire_spell_totals (for/hasheq ([(k v) (in-hash sim-spell-totals)]) (values k v))
-              'wire_spell_casts_per_10m sim-spell-per-10m
-              'zero_cast_dead_abilities zero-cast-dead-abilities
-              'zero_cast_dead_abilities_active_races zero-cast-active-races
-              'casters sim-casters-agg)
-      'axis_E_macro_escrow_starvation
-      (hasheq 'peak_workers (hist-summary peak-ws 1)
-              'peak_target_workers (hist-summary peak-tws 1)
-              'max_target_worker_across_episodes (apply max (cons 0 peak-tws))
-              'episodes_target_workers_gt72 (count (lambda (tw) (> tw 72)) peak-tws)
-              'zero_hard_72_clamp_on_5base zero-hard72-on-5base?
-              'gas_locking_minerals_ge600m_stall_sec (hist-summary stall-600m-secs 1)
-              'gas_lock_culprits_total_sec culprit-totals
-              'zerg_roach_ravager_gas_drain_share_pct (hist-summary rr-shares 1)
-              'distinct_produced_unit_types_total (set-count distinct-units-set)
-              'distinct_researched_upgrades_total (set-count distinct-upgs-set)
-              'zero_produced_tech_units zero-produced-units)
-      'axis_F_fairplay_coupling
-      (hasheq 'fp_pass_episodes fp-pass-cnt
-              'fp_total_episodes (length episodes)
-              'fp8_batch_ge_4_episodes fp8-ge4-cnt
-              'mean_apm (hist-summary apms 1)
-              'mean_spm (hist-summary spms 1)
-              'mean_camera_dwell_ms (hist-summary dwells 1)
-              'fp8_combat_batch_size (hist-summary batches 2)))
+     'fullstack_sim_7axis_summary axes-summary-ht
+     'fullstack_sim_6axis_summary axes-summary-ht
      'fullstack_sim_episodes episodes))
 
   (make-parent-directory* json-out)
@@ -1540,7 +2051,7 @@
     (lambda (out) (write-json full-payload out)))
 
   (if summary?
-      (print-6axis-summary full-payload json-out)
+      (print-7axis-summary full-payload json-out)
       (begin
         (printf "Completed ~a-episode Full-Stack Pro-Histogram Simulation in ~as (wrote ~a)\n"
                 (length episodes) wall-sec json-out)
@@ -1561,7 +2072,7 @@
   (command-line
    #:program "fullstack-pro-histogram-sim"
    #:once-each
-   [("--json") path "Output JSON path for 6-axis histogram payload"
+   [("--json") path "Output JSON path for 7-axis histogram payload"
     (set! json-out-path path)]
    [("--episodes") spec "Episodes to run: 'all' or comma-separated episode IDs"
     (set! episodes-csv spec)]
@@ -1570,7 +2081,7 @@
       (unless (and parsed (exact-positive-integer? parsed))
         (error 'fullstack-pro-histogram-sim "--workers expects a positive integer, got ~s" n))
       (set! workers-count parsed))]
-   [("--summary") "Print concise 6-axis Pro-Histogram summary report"
+   [("--summary") "Print concise 7-axis Pro-Histogram summary report"
     (set! show-summary? #t)]
    [("--worker") ep-id out-json "Internal single-episode worker entrypoint"
     (set! worker-ep-id (string->symbol ep-id))

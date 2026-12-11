@@ -358,12 +358,9 @@
       "lib/plan/situational-counter.rkt"
       "lib/plan/multitask-harass-and-proxy.rkt"
       "lib/plan/creep-and-changeling.rkt"
-      "lib/plan/wall-and-block.rkt"
       "lib/plan/static-defense.rkt"
-      "lib/plan/nydus.rkt"
       "lib/plan/terran-addon-swap.rkt"
       "lib/plan/map-elements-and-experiments.rkt"
-      "lib/tactics/zerg-burrow-micro.rkt"
       "lib/tactics/stealth-shimmer-response.rkt"))
 
   (for ([suf (in-list forbidden-suffixes)])

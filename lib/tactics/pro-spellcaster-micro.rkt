@@ -390,10 +390,7 @@
  (struct-out point-claim)
  (struct-out unit-claim)
  (struct-out spell-claims)
- (struct-out spell-tactic-mode)
  make-spell-claims
- SPELL-ABILITY-3-TACTICS-CATALOG
- spell-ability-3-tactics
 
  ;; Claim, lockout & stagger primitives
  prune-spell-claims!
@@ -407,14 +404,11 @@
  viper-abduct-weight
  disruptor-nova-stagger-ready?
  record-disruptor-nova-cast!
- filter-staggered-nova-actions
  lock-ghost-snipe-channel!
  snipe-channel-locked?
- can-ghost-move-or-kite?
  bc-yamato-channel-locked?
  spellcaster-channel-protected?
  oracle-pulsar-beam-active?
- spell-directive->sexp
  lurker-seismic-spines-researched?
 
  ;; Race planners & top-level orchestrators
@@ -422,7 +416,6 @@
  plan-terran-spellcaster-micro
  plan-protoss-spellcaster-micro
  step-pro-spellcaster-micro!
- step-pro-spellcaster-sexps!
 
  ;; L38-P0-1a / 1b & L39-P0-1b / 1e: DT ShadowStride PF Snipe, Widow Mine Detection & Mutalisk Magic-Box
  SHADOW-STRIDE-COOLDOWN-FRAMES
@@ -673,413 +666,6 @@
       (hash-ref SC2-LIVE-AVAILABLE-ABILITIES ab-id (lambda () #f))
       #t))
 
-;; Explicit pro-replay-calibrated tactical mode entry for each caster and spell ability.
-(struct spell-tactic-mode
-  ([caster-type : Symbol]
-   [ability : Symbol]
-   [ability-id : Integer]
-   [mode-id : Symbol]
-   [summary : String]
-   [pro-trigger : String])
-  #:transparent)
-
-;; 3 pro-replay-supported tactical modes per spell ability across all Z/T/P spellcasters.
-(: SPELL-ABILITY-3-TACTICS-CATALOG (Listof spell-tactic-mode))
-(define SPELL-ABILITY-3-TACTICS-CATALOG
-  (list
-   ;; ZERG: Queen (Inject 251, Creep Tumor 1694, Transfusion 1664)
-   (spell-tactic-mode 'queen 'inject-larva 251 'queen-inject-cycle
-                      "Maintain 29s Inject Larva cadence on active Hatcheries without inject buff"
-                      "en>=25 & in inject-queen-tags & townhall<=11.0 unbuffed")
-   (spell-tactic-mode 'queen 'inject-larva 251 'queen-inject-banked-double
-                      "Dump banked >=50 energy onto auxiliary macro Hatcheries post-engage"
-                      "en>=50 & no urgent Transfuse & inject-target open")
-   (spell-tactic-mode 'queen 'inject-larva 251 'queen-inject-before-creep
-                      "Prioritize Inject ahead of Creep Tumor for designated inject Queens"
-                      "tag in inject-queen-tags")
-   (spell-tactic-mode 'queen 'spawn-creep-tumor 1694 'queen-tumor-highway
-                      "Extend primary main->nat->3rd->enemy highway tumor 3.0-4.8 tiles out"
-                      "en>=tumor-min & no enemy<14.0 & no tumor<2.8")
-   (spell-tactic-mode 'queen 'spawn-creep-tumor 1694 'queen-tumor-connect-bases
-                      "Bridge natural-to-third/fourth creep gaps so defensive Queens stay mobile"
-                      "peaceful off-inject macro queen")
-   (spell-tactic-mode 'queen 'spawn-creep-tumor 1694 'queen-tumor-anti-drop-edge
-                      "Seed perimeter drop-warning tumors along exposed main/natural cliff lines"
-                      "2+ bases & perimeter creep deficit")
-   (spell-tactic-mode 'queen 'transfusion 1664 'queen-transfuse-brood-queen-anchor
-                      "Save sister Queens, Ravagers, Lurkers, and Spines/Spores <65% HP"
-                      "en>=50 & ally<=7.0 missing>=65 hp & hp-ratio<0.65")
-   (spell-tactic-mode 'queen 'transfusion 1664 'queen-transfuse-ultralisk-tank
-                      "Sustain frontline Ultralisk/BroodLord/Corruptor anchors with claim dedup"
-                      "frontline capital/tank ally injured")
-   (spell-tactic-mode 'queen 'transfusion 1664 'queen-transfuse-hatch-save
-                      "Emergency Transfuse on targeted Hatchery/Lair/Hive under timing push"
-                      "ally townhall hp-ratio<0.65")
-
-   ;; ZERG: Overseer (Contaminate 1825/182, Oversight 3743/1912, SpawnChangeling 181)
-   (spell-tactic-mode 'overseer 'contaminate 1825 'overseer-contaminate-upgrade-tech
-                      "Freeze active enemy upgrade lab (Twilight/Forge/Ebay/Armory/Cyber) for 30s"
-                      "en>=125 & enemy upgrade/tech building<=7.0")
-   (spell-tactic-mode 'overseer 'contaminate 1825 'overseer-contaminate-prod-bottleneck
-                      "Halt enemy Stargate/Robotics/Starport/Factory production before timing"
-                      "en>=125 & enemy tech production<=7.0")
-   (spell-tactic-mode 'overseer 'contaminate 1825 'overseer-contaminate-threat-delay
-                      "Contaminate Gateway/Barracks/Hatchery during enemy all-in rally"
-                      "en>=125 & enemy production<=7.0")
-   (spell-tactic-mode 'overseer 'morph-oversight-mode 3743 'overseer-oversight-ring-watch
-                      "Anchor Oversight +50% vision over dead-air/drop approach when AA is absent"
-                      "safe>11.0 from enemy AA & stationary spot")
-   (spell-tactic-mode 'overseer 'morph-oversight-mode 3743 'overseer-oversight-burrow-guard
-                      "Hold Oversight over friendly base/choke against DT, Banshee, or burrow ambushes"
-                      "home/choke oversight-desired?")
-   (spell-tactic-mode 'overseer 'morph-oversight-mode 3743 'overseer-unmorph-mobile-follow
-                      "Exit Oversight back to mobile Overseer when AA closes <10.5 tiles"
-                      "overseer-siege-mode & enemy AA<=10.5")
-   (spell-tactic-mode 'overseer 'spawn-changeling 181 'overseer-changeling-ramp-block
-                      "Drop Changeling near enemy ramp/choke for HoldPosition body-blocking"
-                      "en>=50 & en<125 or outside Contaminate range")
-   (spell-tactic-mode 'overseer 'spawn-changeling 181 'overseer-changeling-shot-bait
-                      "Spawn Changeling forward to absorb opening SiegeTank/Immortal/Stalker shots"
-                      "en>=50 & combat skirmish nearby")
-   (spell-tactic-mode 'overseer 'spawn-changeling 181 'overseer-changeling-tech-scout
-                      "Maintain continuous zero-cooldown Changeling scouting on >=50 energy"
-                      "en>=50")
-
-   ;; ZERG: Ravager (Corrosive Bile 2338)
-   (spell-tactic-mode 'ravager 'corrosive-bile 2338 'ravager-fungal-bile-combo
-                      "Drop Corrosive Bile directly onto Fungal-Growth-rooted clusters (60 guaranteed dmg)"
-                      "bile ready & enemy has fungal-growth<=9.0")
-   (spell-tactic-mode 'ravager 'corrosive-bile 2338 'ravager-force-field-shatter
-                      "Immediately shatter enemy Force Fields blocking army advance"
-                      "bile ready & enemy force-field<=9.0")
-   (spell-tactic-mode 'ravager 'corrosive-bile 2338 'ravager-siege-static-bile
-                      "Target immobile SiegeTankSieged, LiberatorAG, LurkerBurrowed, Cannon, Battery, Bunker"
-                      "bile ready & immobile target or >=2 clump<=9.0")
-
-   ;; ZERG: Infestor (Fungal Growth 74, Neural Parasite 249, Microbial Shroud 4111)
-   (spell-tactic-mode 'infestor 'fungal-growth 74 'infestor-fungal-kite-root
-                      "Lead velocity 0.5 tiles onto >=2 unbuffed Bio/Ling/Air targets with delta-f=0 claim"
-                      "en>=75 & >=2 unbuffed enemies r=2.25")
-   (spell-tactic-mode 'infestor 'fungal-growth 74 'infestor-fungal-air-clump
-                      "Pin harassing Phoenix/Mutalisk/Medivac/Banshee flocks to force engagements"
-                      "en>=75 & air harass pack")
-   (spell-tactic-mode 'infestor 'fungal-growth 74 'infestor-fungal-reveal-cloaked
-                      "Reveal and slow cloaked Ghost/Banshee/DT/burrowed clusters"
-                      "en>=75 & unrevealed enemy cluster")
-   (spell-tactic-mode 'infestor 'neural-parasite 249 'infestor-neural-capital-tank
-                      "Neural high-value Thor/Colossus/Carrier/BC/Immortal behind >=4 combat allies"
-                      "en>=100 & >=4 allies<=11.0 & target<=9.0")
-   (spell-tactic-mode 'infestor 'neural-parasite 249 'infestor-neural-burst-divert
-                      "Steal enemy HighTemplar/Ghost/Viper to turn spells back on opponent"
-                      "en>=100 & >=4 allies<=11.0")
-   (spell-tactic-mode 'infestor 'neural-parasite 249 'infestor-burrowed-neural-ambush
-                      "Channel safe Neural Parasite while burrowed behind front line"
-                      "infestor-burrowed & en>=100")
-   (spell-tactic-mode 'infestor 'microbial-shroud 4111 'infestor-shroud-anti-carrier-tempest
-                      "Blanket >=3 ground combat units under >=3 enemy air threats (-50% air-to-ground dmg)"
-                      "en>=75 & >=3 air enemies<=14.0 & >=3 ground allies")
-   (spell-tactic-mode 'infestor 'microbial-shroud 4111 'infestor-shroud-vs-liberator-banshee
-                      "Shield Hydralisk/Queen/Lurker core trading upward vs Carrier/Tempest/Banshee"
-                      "en>=75 & r=3.5 unclaimed")
-   (spell-tactic-mode 'infestor 'microbial-shroud 4111 'infestor-shroud-retreat-cover
-                      "Deploy protective Shroud when <70 energy Infestor retreats out of air threat"
-                      "fallback when en<70 & threat<=12.0")
-
-   ;; ZERG: Viper (Blinding Cloud 2063, Abduct 2067, Parasitic Bomb 2542 + Consume 2073)
-   (spell-tactic-mode 'viper 'blinding-cloud 2063 'viper-cloud-ranged-ball
-                      "Blind >=2 unclouded ground ranged attackers within 11.0 tiles"
-                      "en>=100 & >=2 ranged enemies r=2.0")
-   (spell-tactic-mode 'viper 'blinding-cloud 2063 'viper-cloud-static-bunker
-                      "Neutralize Bunkers, Planetary Fortresses, Cannons, and Siege Tanks during siege"
-                      "en>=100 & static/siege line")
-   (spell-tactic-mode 'viper 'blinding-cloud 2063 'viper-cloud-choke-deny
-                      "Seal enemy choke ranged fire while Zergling/Roach closes distance"
-                      "en>=100 & choke skirmish")
-   (spell-tactic-mode 'viper 'abduct 2067 'viper-abduct-siege-colossus
-                      "Abduct SiegeTankSieged/Colossus/Thor/Lurker/Tempest into >=4 friendly allies"
-                      "en>=75 & >=4 allies<=7.0 & priority target<=9.0")
-   (spell-tactic-mode 'viper 'abduct 2067 'viper-abduct-carrier-bc
-                      "Pick off exposed Carrier/Battlecruiser/Mothership sequentially with 1/target claim"
-                      "en>=75 & >=4 allies<=7.0")
-   (spell-tactic-mode 'viper 'abduct 2067 'viper-abduct-spellcaster-pick
-                      "Pull isolated Ghost/HighTemplar/Immortal out of protective wall"
-                      "en>=75 & >=4 allies<=7.0")
-   (spell-tactic-mode 'viper 'parasitic-bomb 2542 'viper-pbomb-air-flock
-                      "Tag >=3 enemy air units skipping when 824 dummy or active bomb within 4.0 tiles"
-                      "en>=125 & >=3 air enemies & no 824 dummy")
-   (spell-tactic-mode 'viper 'parasitic-bomb 2542 'viper-pbomb-medivac-drop
-                      "Punish bunched Medivacs, Vikings, Void Rays, or Phoenixes"
-                      "en>=125 & air flock<=8.0")
-   (spell-tactic-mode 'viper 'viper-consume 2073 'viper-safe-consume-regen
-                      "Retreat outside 12.0 enemy threat when energy<60 and Consume >450 HP Zerg building"
-                      "en<60 & 0 enemies<=12.0 & bldg hp>450")
-
-   ;; ZERG: Corruptor (2324), SwarmHost (2704), Lurker (2108/2110)
-   (spell-tactic-mode 'corruptor 'caustic-spray 2324 'corruptor-spray-exposed-townhall
-                      "Channel Caustic Spray on unguarded CommandCenter/Nexus/Hatchery (0 AA <=11.0)"
-                      "0 AA/air threat<=11.0 & townhall<=6.0")
-   (spell-tactic-mode 'corruptor 'caustic-spray 2324 'corruptor-spray-pf-sniper
-                      "Burn down Planetary Fortress / high-HP townhall once air is clear"
-                      "0 AA/air threat<=11.0 & high-HP townhall")
-   (spell-tactic-mode 'corruptor 'caustic-spray 2324 'corruptor-spray-hit-and-abort
-                      "Refuse or abort Spray immediately whenever enemy AA/air enters <=11.0 tiles"
-                      "enemy AA/air threat<=11.0 -> abort")
-   (spell-tactic-mode 'swarm-host-mp 'spawn-locusts 2704 'swarm-host-locust-wave-base
-                      "Launch off-cooldown Locust wave onto enemy mineral line or 3rd from 16-24 tiles"
-                      "locusts ready & target<=24.0 unclaimed")
-   (spell-tactic-mode 'swarm-host-mp 'spawn-locusts 2704 'swarm-host-locust-tank-breaker
-                      "Drop Locusts onto sieged Tanks/Immortals/Colossi before main ground engage"
-                      "locusts ready & high-value mech/robo clump")
-   (spell-tactic-mode 'swarm-host-mp 'spawn-locusts 2704 'swarm-host-nydus-kite-cycle
-                      "Stagger Swarm Host casts across r=4.0 zones and retreat on cooldown"
-                      "locust claim radius=4.0")
-   (spell-tactic-mode 'lurker-mp 'burrow-lurker 2108 'lurker-burrow-choke-siege
-                      "Burrow Lurker within 9.2 tiles of enemy ground targets for instant spine splash"
-                      "unburrowed & ground enemy<=9.5")
-   (spell-tactic-mode 'lurker-mp 'burrow-lurker 2108 'lurker-burrow-creep-anchor
-                      "Lock Lurker behind Roach/Hydra wall before melee/Bio engage lands"
-                      "unburrowed & frontline threats<=9.5")
-   (spell-tactic-mode 'lurker-mp 'unburrow-lurker 2110 'lurker-unburrow-reposition
-                      "Unburrow when 0 ground threats <=13.0 tiles after idle or dodging Nova/Storm/Bile"
-                      "lurker-burrowed & (idle>=24f no enemy<=13.0 or hazard<=3.5)")
-
-   ;; TERRAN: Ghost (EMP 1628, Snipe 2714, Cloak 382)
-   (spell-tactic-mode 'ghost 'emp-round 1628 'ghost-emp-shield-caster-cluster
-                      "EMP >=180 shields or HT/Archon/Sentry/Oracle/Infestor/Viper cluster (r=2.0 dedup)"
-                      "en>=75 & >=180 shields or priority caster")
-   (spell-tactic-mode 'ghost 'emp-round 1628 'ghost-emp-anti-cloaked-reveal
-                      "Strip cloak & energy off enemy Banshees, DTs, or flanking Ghosts"
-                      "en>=75 & caster/cloak cluster")
-   (spell-tactic-mode 'ghost 'emp-round 1628 'ghost-emp-pre-engage-opener
-                      "Fire lead EMP at 10.0 range prior to main Bio Stim crash"
-                      "en>=75 & enemy<=10.0 unclaimed")
-   (spell-tactic-mode 'ghost 'steady-targeting 2714 'ghost-snipe-capital-bio
-                      "Channel 34f Snipe on Ultralisk/BroodLord/Lurker/Viper/Infestor when 0 threats <4.5"
-                      "en>=50 & 0 enemies<4.5 & target<=10.0")
-   (spell-tactic-mode 'ghost 'steady-targeting 2714 'ghost-snipe-high-hp-zero-overkill
-                      "Distribute ceil(HP/170) Snipe claims cleanly across multiple Ghosts"
-                      "multi-Ghost HP-capped claim")
-   (spell-tactic-mode 'ghost 'steady-targeting 2714 'ghost-snipe-safety-abort
-                      "Suppress Snipe whenever any enemy closes inside 4.5 tiles to prevent interruption"
-                      "enemy<4.5 -> forbid snipe")
-   (spell-tactic-mode 'ghost 'cloak-ghost 382 'ghost-cloak-combat-safety
-                      "Cloak at >=50 energy within 10.0 tiles when 0 enemy detectors <11.0 tiles"
-                      "en>=50 & enemy<=10.0 & 0 detectors<11.0")
-   (spell-tactic-mode 'ghost 'cloak-ghost 382 'ghost-cloak-nuke-infiltration
-                      "Remain cloaked during flank positioning outside enemy static/mobile detection"
-                      "detector-free flank")
-   (spell-tactic-mode 'ghost 'cloak-ghost 382 'ghost-cloak-save-emp
-                      "Withhold Cloak when enemy Observer/Overseer/Raven/Turret is within 11.0 tiles"
-                      "detector<11.0 -> skip cloak")
-
-   ;; TERRAN: Raven (Interference Matrix 3747, Anti-Armor Missile 3753, Auto-Turret 1764)
-   (spell-tactic-mode 'raven 'interference-matrix 3747 'raven-matrix-siege-colossus
-                      "Disable SiegeTank/Colossus/Thor/Carrier/Immortal/Tempest/Raven/Infestor 1/target"
-                      "en>=75 & high-value unit<=9.0")
-   (spell-tactic-mode 'raven 'interference-matrix 3747 'raven-matrix-spellcaster-shutoff
-                      "Lock HighTemplar/Viper/Oracle before AoE or Storm launches"
-                      "en>=75 & enemy caster<=9.0")
-   (spell-tactic-mode 'raven 'interference-matrix 3747 'raven-matrix-tvt-tank-opener
-                      "Shut down lead TvT Siege Tank before Marine/Tank push connects"
-                      "en>=75 & siege-tank<=9.0")
-   (spell-tactic-mode 'raven 'anti-armor-missile 3753 'raven-aam-bio-armor-shred
-                      "Apply -3 armor Anti-Armor Missile to >=5 enemy clump when >=6 allies <11.0 firing"
-                      "en>=75 & >=5 enemies r=2.88 & >=6 allies")
-   (spell-tactic-mode 'raven 'anti-armor-missile 3753 'raven-aam-mech-air-splash
-                      "Shred armor on bunched Mutalisk/Viking/Roach/Stalker balls with point dedup"
-                      "en>=75 & unclaimed clump")
-   (spell-tactic-mode 'raven 'anti-armor-missile 3753 'raven-aam-hold-vs-skirmish
-                      "Conserve 75 energy for Matrix/Turret when <5 targets or <6 firing allies"
-                      "insufficient clump or firing allies")
-   (spell-tactic-mode 'raven 'auto-turret 1764 'raven-turret-worker-harass
-                      "Drop Auto-Turret into enemy mineral line prioritizing SCV/Probe/Drone targets"
-                      "en>=50 & worker/light<=8.0")
-   (spell-tactic-mode 'raven 'auto-turret 1764 'raven-turret-melee-zone
-                      "Place Auto-Turret to block charging Zerglings/Zealots/Adepts"
-                      "en>=50 & >=2 enemies r=3.5")
-   (spell-tactic-mode 'raven 'auto-turret 1764 'raven-turret-vision-tank
-                      "Deploy Auto-Turret forward as disposable high-DPS decoy during skirmish"
-                      "en>=50 & point claim free")
-
-   ;; TERRAN: Medivac (2116/386), Cyclone (2350), Battlecruiser (401/2358)
-   (spell-tactic-mode 'medivac 'medivac-boost 2116 'medivac-boost-loaded-drop
-                      "Fire Ignite Afterburners carrying bio cargo toward peripheral mineral drop"
-                      "boost ready & cargo-count>0")
-   (spell-tactic-mode 'medivac 'medivac-boost 2116 'medivac-boost-rescue-evac
-                      "Boost injured Medivac (<45% HP) away from pursuing anti-air / casters"
-                      "boost ready & hp-ratio<0.45 & enemy<=9.0")
-   (spell-tactic-mode 'medivac 'medivac-boost 2116 'medivac-boost-tempo-reinforce
-                      "Accelerate empty/full Medivac reinforcement back across long map lanes"
-                      "boost ready & cargo>0 or threat")
-   (spell-tactic-mode 'medivac 'heal 386 'medivac-heal-injured-bio
-                      "Explicitly heal lowest-HP Marine/Marauder/Ghost/Reaper/SCV/Hellbat (<92% HP <=5.5)"
-                      "bio ally<=5.5 missing hp")
-   (spell-tactic-mode 'medivac 'heal 386 'medivac-heal-stim-recovery
-                      "Top off Stim-damaged bio ball right before or between kite volleys"
-                      "injured marine/marauder<=5.5")
-   (spell-tactic-mode 'medivac 'heal 386 'medivac-retreat-low-hp-empty
-                      "Pull critically damaged Medivac (<45% HP) safely behind army"
-                      "hp-ratio<0.45 & boost on cd & enemy<=9.0")
-   (spell-tactic-mode 'cyclone 'lock-on 2350 'cyclone-lock-on-high-value
-                      "Lock-On Stalker/VoidRay/Oracle/WarpPrism/Medivac/Roach/Ravager <=7.5 (1/target)"
-                      "lock-on ready & priority unit<=7.5")
-   (spell-tactic-mode 'cyclone 'lock-on 2350 'cyclone-lock-on-kite-tether
-                      "Keep 9.0-14.5 tile kite separation while Lock-On channels full 6s burst"
-                      "tethered target locked")
-   (spell-tactic-mode 'cyclone 'lock-on 2350 'cyclone-lock-on-air-zone
-                      "Snap-Lock invading Oracle, Banshee, Liberator, or Warp Prism immediately"
-                      "air harasser<=7.5")
-   (spell-tactic-mode 'battlecruiser 'yamato-cannon 401 'bc-yamato-snipe
-                      "Distribute ceil(HP/240) Yamato claims across Carrier/Tempest/Colossus/Thor/BC"
-                      "yamato ready & high-value unit<=10.0")
-   (spell-tactic-mode 'battlecruiser 'yamato-cannon 401 'bc-yamato-static-aa-clear
-                      "Delete defensive MissileTurret/Spore/Cannon/Viking threat protecting mineral line"
-                      "yamato ready & heavy AA<=10.0")
-   (spell-tactic-mode 'battlecruiser 'yamato-cannon 401 'bc-yamato-reserve-jump-escape
-                      "Always prioritize Emergency Jump at <32% HP over firing Yamato"
-                      "hp-ratio<0.32 -> jump first")
-   (spell-tactic-mode 'battlecruiser 'tactical-jump 2358 'bc-emergency-tactical-jump
-                      "Tactical Jump to home repair anchor whenever HP falls <32% >12 tiles from home"
-                      "jump ready & hp-ratio<0.32 & dist-home>12")
-   (spell-tactic-mode 'battlecruiser 'tactical-jump 2358 'bc-tactical-jump-backstab
-                      "Jump healthy BC (>=85% HP, no threat <16) onto isolated remote enemy worker cluster"
-                      "jump ready & hp>=85% & isolated remote target>25")
-   (spell-tactic-mode 'battlecruiser 'tactical-jump 2358 'bc-tactical-jump-reinforce-def
-                      "Teleport across map directly to defend home base vs all-in"
-                      "emergency home jump")
-
-   ;; PROTOSS: HighTemplar (Psi Storm 1036, Feedback 140)
-   (spell-tactic-mode 'high-templar 'psi-storm 1036 'ht-psi-storm-bio-clump
-                      "Lead 0.25-tile Storm onto >=2 bio/hydra/ling clump with <=1 ally in 1.5 tiles"
-                      "en>=75 & >=2 enemies & <=1 ally in 1.5")
-   (spell-tactic-mode 'high-templar 'psi-storm 1036 'ht-psi-storm-emp-counter
-                      "Cast max-range 9.0 Storm immediately before Ghost EMP/Viper closes"
-                      "en>=75 & unclaimed r=2.0 storm")
-   (spell-tactic-mode 'high-templar 'psi-storm 1036 'ht-psi-storm-dry-archon-merge
-                      "Pair dry HTs (<50 energy) into instant Archon merge or safe back-kite"
-                      "2 dry HTs<=20.0")
-   (spell-tactic-mode 'high-templar 'feedback 140 'ht-feedback-medivac-viper
-                      "Feedback >=50-energy Ghost/Viper/Infestor/Medivac/Raven/Oracle/Sentry (1/target)"
-                      "en>=50 & high-energy enemy caster<=10.0")
-   (spell-tactic-mode 'high-templar 'feedback 140 'ht-feedback-bc-ghost-shutoff
-                      "Strip energy from incoming Ghosts/Ravens/Queens before spells cast"
-                      "en>=50 & caster priority")
-   (spell-tactic-mode 'high-templar 'feedback 140 'ht-feedback-defend-warp-prism
-                      "Counter-snipe dropping Medivacs/WarpPrisms/Vipers behind natural"
-                      "en>=50 & medivac/caster<=10.0")
-
-   ;; PROTOSS: Sentry (Guardian Shield 76, Force Field 1526, Hallucination 154/bait)
-   (spell-tactic-mode 'sentry 'guardian-shield 76 'sentry-guardian-shield-ranged-fight
-                      "Activate GS with >=3 combat allies <4.5 facing >=2 ranged enemies <10 (246f claim)"
-                      "en>=75 & >=3 allies<=4.5 & >=2 ranged<=10")
-   (spell-tactic-mode 'sentry 'guardian-shield 76 'sentry-gs-timing-push
-                      "Open main army clash with Guardian Shield -2 ranged damage aura"
-                      "unbuffed sentry & ranged engage")
-   (spell-tactic-mode 'sentry 'guardian-shield 76 'sentry-gs-hold-vs-melee
-                      "Hold GS energy vs pure melee charges until Force Field is spent"
-                      "<2 ranged enemies")
-   (spell-tactic-mode 'sentry 'force-field 1526 'sentry-force-field-split-army
-                      "Bisect >=4 melee enemies >=27f after GS with zero non-flying allies <1.8 tiles"
-                      "en>=50 & >=27f post-GS & 0 allies<1.8")
-   (spell-tactic-mode 'sentry 'force-field 1526 'sentry-force-field-ramp-lock
-                      "Block ramp/choke vs Baneling/Zealot/Zergling floods"
-                      "en>=50 & melee cluster<=10.5")
-   (spell-tactic-mode 'sentry 'force-field 1526 'sentry-force-field-retreat-wall
-                      "Slice pursuing ground pack cleanly without trapping friendly units"
-                      "ally-trapped?=#f & no existing force-field")
-   (spell-tactic-mode 'sentry 'hallucination-oracle 2114 'sentry-hallucination-oracle-scout
-                      "Spawn safe Hallucination Oracle scout in 4:00-4:15 pro window (900f cooldown)"
-                      "en>=75 & safe & frame<=7200")
-   (spell-tactic-mode 'sentry 'hallucination-archon 146 'sentry-hallucination-colossus-tank
-                      "Spawn Hallucination Archon frontline damage sponge during >=125 energy clash"
-                      "en>=125 & engaged?")
-   (spell-tactic-mode 'sentry 'hallucination-zealot 164 'sentry-hallucination-bait-fire
-                      "Spawn cheap Hallucination Zealot/bait when engaged near WidowMines/SiegeTanks"
-                      "en>=75 & <125 & high-burst siege/mine<=11.0")
-
-   ;; PROTOSS: Oracle (2375/2146/2505), Phoenix (173/176), Disruptor (2346)
-   (spell-tactic-mode 'oracle 'pulsar-beam 2375 'oracle-pulsar-beam-workers
-                      "Enable Pulsar Beam >=40 en & >=35 sh vs >=2 light/workers <5 with >=60f dwell"
-                      "en>=40 & sh>=35 & >=2 light/worker<=5.0")
-   (spell-tactic-mode 'oracle 'pulsar-beam 2375 'oracle-pulsar-beam-ling-defense
-                      "Melts early Zergling/Zealot runbys inside natural wall behind batteries"
-                      "en>=40 & >=2 light attackers<=5.0")
-   (spell-tactic-mode 'oracle 'pulsar-beam 2375 'oracle-pulsar-beam-dwell-off
-                      "Hold beam ON >=60f (111f 0-target) then switch OFF preserving Revelation energy"
-                      "dwell>=60 & (en<15 or sh<25 or 0-tgt>=111f)")
-   (spell-tactic-mode 'oracle 'oracle-revelation 2146 'oracle-revelation-stealth-reveal
-                      "Cast Revelation immediately onto cloaked/burrowed Banshee/Ghost/DT/Lurker/Mine"
-                      "beam OFF & en>=25 & unrevealed stealth<=10.5")
-   (spell-tactic-mode 'oracle 'oracle-revelation 2146 'oracle-revelation-army-tag
-                      "Tag enemy siege/HT ball ahead of friendly High Templars for long-range Storm"
-                      "beam OFF & en>=25 & HT within 16.0")
-   (spell-tactic-mode 'oracle 'oracle-revelation 2146 'oracle-revelation-kiting-vision
-                      "Maintain continuous vision on kited Mech/Lurker army before Tempest volleys"
-                      "r=6.0 ttl=448 claim dedup")
-   (spell-tactic-mode 'oracle 'stasis-ward 2505 'oracle-stasis-ward-choke
-                      "Plant Stasis Ward on choke points or natural ramp when beam OFF & >=55 energy"
-                      "beam OFF & en>=55 & safe site<=8.0")
-   (spell-tactic-mode 'oracle 'stasis-ward 2505 'oracle-stasis-mineral-trap
-                      "Seed behind enemy mineral line to freeze pulling SCVs/Drones/Probes"
-                      "beam OFF & en>=55 & safe behind line")
-   (spell-tactic-mode 'oracle 'stasis-ward 2505 'oracle-stasis-defensive-ramp
-                      "Anchor home natural/3rd choke against multi-prong Ling/Bane/Hellion drops"
-                      "safe from existing ward<4.5 & enemy<4.5")
-   (spell-tactic-mode 'phoenix 'graviton-beam 173 'phoenix-graviton-lift-siege-lurker
-                      "Lift Sieged Tank, Lurker, Disruptor, Swarm Host, or Immortal (>=50 en, 1/target)"
-                      "en>=50 & priority ground<=5.5 & safe AA ratio")
-   (spell-tactic-mode 'phoenix 'graviton-beam 173 'phoenix-graviton-worker-pick
-                      "Lift exposed Queen or Probes/SCVs/Drones while sister Phoenixes focus-fire"
-                      "en>=50 & worker/queen<=5.5 & wingman ready")
-   (spell-tactic-mode 'phoenix 'graviton-beam 173 'phoenix-graviton-abort-vs-aa
-                      "Refuse risky Graviton channel if solo Phoenix faces >=2 anti-air threats <8.0"
-                      "solo phoenix vs >=2 AA<=8.0 -> skip lift")
-   (spell-tactic-mode 'disruptor 'purification-nova 2346 'disruptor-nova-stagger-clump
-                      "Fire Purification Nova onto >=2 ground clump honoring >=28-32f (`31f`) stagger gate"
-                      "nova ready & stagger-ready? & >=2 ground clump<=12.5")
-   (spell-tactic-mode 'disruptor 'purification-nova 2346 'disruptor-nova-siege-zone
-                      "Snipe immobile SiegeTankSieged/LurkerBurrowed/Colossus/Marauder clusters"
-                      "nova ready & high-value ground<=12.5")
-   (spell-tactic-mode 'disruptor 'purification-nova 2346 'disruptor-nova-zone-choke-retreat
-                      "Hold staggered second Nova ready to zone enemy follow-up while Stalkers kite"
-                      "disruptor-nova-stagger-ready? commit=#t")))
-
-(: normalize-tactic-lookup-sym (-> Symbol Symbol))
-(define (normalize-tactic-lookup-sym sym)
-  (case sym
-    [(swarm-host) 'swarm-host-mp]
-    [(lurker lurker-burrowed lurker-mp-burrowed) 'lurker-mp]
-    [(overseer-siege-mode) 'overseer]
-    [(infestor-burrowed) 'infestor]
-    [(transfuse) 'transfusion]
-    [(revelation) 'oracle-revelation]
-    [(emp) 'emp-round]
-    [(snipe) 'steady-targeting]
-    [(yamato yamato-gun) 'yamato-cannon]
-    [(consume) 'viper-consume]
-    [(oversight) 'morph-oversight-mode]
-    [(inject) 'inject-larva]
-    [(creep-tumor) 'spawn-creep-tumor]
-    [(fungal) 'fungal-growth]
-    [(neural) 'neural-parasite]
-    [(shroud) 'microbial-shroud]
-    [(ghost-cloak) 'cloak-ghost]
-    [(ignite-afterburners) 'medivac-boost]
-    [else sym]))
-
-;; Lookup all 3 pro-replay tactical modes for a caster (`'overseer`, `'phoenix`, ...)
-;; or a spell ability (`'contaminate`, `'graviton-beam`, `'purification-nova`, ...).
-(: spell-ability-3-tactics (-> Symbol (Listof spell-tactic-mode)))
-(define (spell-ability-3-tactics caster-or-ability)
-  (define k (normalize-tactic-lookup-sym caster-or-ability))
-  (filter (lambda ([m : spell-tactic-mode])
-            (or (eq? (spell-tactic-mode-caster-type m) k)
-                (eq? (spell-tactic-mode-ability m) k)
-                (and (eq? k 'hallucination)
-                     (not (not (memq (spell-tactic-mode-ability m)
-                                     '(hallucination-oracle hallucination-phoenix hallucination-archon hallucination-zealot)))))))
-          SPELL-ABILITY-3-TACTICS-CATALOG))
-
 ;; -----------------------------------------------------------------------------
 ;; 3. Internal Math, Normalization & Safe Unit Hash Inspectors
 ;; -----------------------------------------------------------------------------
@@ -1281,18 +867,6 @@
     [(pulsar-beam) 'pulsar-beam-on]
     [(spread-creep-tumor build-creep-tumor) 'spawn-creep-tumor]
     [(build-auto-turret) 'auto-turret]
-    [else ab]))
-
-(: canonical-sexp-spell (-> Symbol Symbol))
-(define (canonical-sexp-spell ab)
-  (case ab
-    [(yamato-gun yamato) 'yamato-cannon]
-    [(snipe) 'steady-targeting]
-    [(transfuse) 'transfusion]
-    [(revelation) 'oracle-revelation]
-    [(emp) 'emp-round]
-    [(consume) 'viper-consume]
-    [(shadow-strike) 'shadow-stride]
     [else ab]))
 
 (: uh-tag (-> Any Integer))
@@ -2008,27 +1582,6 @@
     (set-spell-claims-last-disruptor-nova-frame! claims current-frame))
   ready?)
 
-;; Filter S-expression action lists (e.g. from `step-disruptor-tactical-micro!`)
-;; so at most one `'purification-nova` (`2346`) fires per `28f-32f` (`med=31f`) window.
-(: filter-staggered-nova-actions (->* (spell-claims (Listof (Listof Any)) Integer) (Integer) (Listof (Listof Any))))
-(define (filter-staggered-nova-actions claims actions current-frame
-                                       [stagger-frames DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES])
-  (for/fold ([acc : (Listof (Listof Any)) '()]
-             #:result (reverse acc))
-            ([act (in-list actions)])
-    (define nova-cast?
-      (and (pair? act)
-           (memq (car act) '(cast cast-spell))
-           (>= (length act) 3)
-           (let ([sp (caddr act)])
-             (or (eq? sp 'purification-nova)
-                 (and (exact-integer? sp) (= sp 2346))))))
-    (cond
-      [(not nova-cast?) (cons act acc)]
-      [(disruptor-nova-stagger-ready? claims current-frame stagger-frames #:commit? #t)
-       (cons act acc)]
-      [else acc])))
-
 ;; Lock a Ghost out of movement/kiting/recasting for `duration-frames` (`34f` per #115).
 (: lock-ghost-snipe-channel! (->* (spell-claims Integer Integer) (Integer) Void))
 (define (lock-ghost-snipe-channel! claims caster-tag current-frame
@@ -2050,11 +1603,6 @@
       (and (hash? caster-or-tag)
            (for/or : Boolean ([ab (in-list (uh-order-ids caster-or-tag))])
              (= ab 2714)))))
-
-;; Convenience inverse of `snipe-channel-locked?`.
-(: can-ghost-move-or-kite? (-> spell-claims Any Integer Boolean))
-(define (can-ghost-move-or-kite? claims caster-or-tag current-frame)
-  (not (snipe-channel-locked? claims caster-or-tag current-frame)))
 
 ;; L40-P0-1d (`t15`): Returns `#t` if Battlecruiser (`tag` or unit hash) is actively channeling
 ;; Yamato Cannon (`order == 401` / `2358` Tactical Jump) OR inside its `52f` (`48`-loop channel +
@@ -2121,31 +1669,6 @@
               (begin (hash-remove! start-ht o-tag) (values #f 0))
               (values #t dwell)))]
     [else (values #f 0)]))
-
-;; Convert a typed `spell-directive` into a `sc2-typed-commands` S-expression.
-(: spell-directive->sexp (-> spell-directive (Listof Any)))
-(define (spell-directive->sexp d)
-  (define uid (spell-directive-caster-tag d))
-  (define ab (canonical-sexp-spell (spell-directive-ability d)))
-  (define mode (spell-directive-target-mode d))
-  (define tid (spell-directive-target-tag d))
-  (define tx (spell-directive-target-x d))
-  (define ty (spell-directive-target-y d))
-  (case mode
-    [(none) (list 'cast-spell uid ab)]
-    [(point) (list 'cast-spell uid ab tx ty)]
-    [(unit) (list 'cast-spell uid ab tid)]
-    [(pair)
-     (if (and (memq (spell-directive-ability d) '(morph-archon archon))
-              (> tid 0)
-              (not (= uid tid)))
-         (list 'morph (list uid tid) 'archon)
-         (list 'morph 'archon))]
-    [(move) (list 'move uid tx ty)]
-    [(kite) (list 'kite uid tx ty)]
-    [(hold-position) (list 'hold-position uid)]
-    [(attack-unit) (list 'attack-unit uid tid)]
-    [else (list 'cast-spell uid ab)]))
 
 ;; -----------------------------------------------------------------------------
 ;; 5. Shared Spatial Scoring, Cluster Selection & Effect Helpers
@@ -8347,14 +7870,17 @@
          #:enemy-ranged-known? [enemy-ranged-known? #f]
          #:combat-squad-active? [combat-squad-active? #f])
   (prune-spell-claims! claims current-frame)
-  (define-values (z-casters t-casters t-scvs dmg-units p-casters p-hts)
+  (define-values (z-casters z-mutas t-casters t-scvs dmg-units p-casters p-hts p-dts)
     (for/fold ([zs : (Listof Any) '()]
+               [zms : (Listof Any) '()]
                [ts : (Listof Any) '()]
                [scvs : (Listof Any) '()]
                [dmgs : (Listof Any) '()]
                [ps : (Listof Any) '()]
                [hts : (Listof Any) '()]
-               #:result (values (reverse zs) (reverse ts) (reverse scvs) (reverse dmgs) (reverse ps) (reverse hts)))
+               [dts : (Listof Any) '()]
+               #:result (values (reverse zs) (reverse zms) (reverse ts) (reverse scvs)
+                                (reverse dmgs) (reverse ps) (reverse hts) (reverse dts)))
               ([u (in-list ally-units)]
                #:when (hash? u))
       (define sym (uh-type u))
@@ -8362,19 +7888,27 @@
       (cond
         [(memq sym ZERG-CASTER-SYMS)
          (define t (uh-tag u))
-         (values (if (and (> t 0) (not (memv t exclude-tags))) (cons u zs) zs) ts scvs next-dmgs ps hts)]
+         (values (if (and (> t 0) (not (memv t exclude-tags))) (cons u zs) zs) zms ts scvs next-dmgs ps hts dts)]
+        [(eq? sym 'mutalisk)
+         (define t (uh-tag u))
+         (values zs (if (and (> t 0) (not (uh-hallucination? u)) (not (memv t exclude-tags))) (cons u zms) zms)
+                 ts scvs next-dmgs ps hts dts)]
         [(eq? sym 'scv)
          (define t (uh-tag u))
-         (values zs ts (if (and (> t 0) (not (memv t exclude-tags))) (cons u scvs) scvs) next-dmgs ps hts)]
+         (values zs zms ts (if (and (> t 0) (not (memv t exclude-tags))) (cons u scvs) scvs) next-dmgs ps hts dts)]
         [(memq sym TERRAN-CASTER-SYMS)
          (define t (uh-tag u))
-         (values zs (if (and (> t 0) (not (memv t exclude-tags))) (cons u ts) ts) scvs next-dmgs ps hts)]
+         (values zs zms (if (and (> t 0) (not (memv t exclude-tags))) (cons u ts) ts) scvs next-dmgs ps hts dts)]
         [(memq sym PROTOSS-CASTER-SYMS)
          (define t (uh-tag u))
          (define next-hts (if (eq? sym 'high-templar) (cons u hts) hts))
-         (values zs ts scvs next-dmgs (if (and (> t 0) (not (memv t exclude-tags))) (cons u ps) ps) next-hts)]
+         (values zs zms ts scvs next-dmgs (if (and (> t 0) (not (memv t exclude-tags))) (cons u ps) ps) next-hts dts)]
+        [(eq? sym 'dark-templar)
+         (define t (uh-tag u))
+         (values zs zms ts scvs next-dmgs ps hts
+                 (if (and (> t 0) (not (uh-hallucination? u)) (not (memv t exclude-tags))) (cons u dts) dts))]
         [else
-         (values zs ts scvs next-dmgs ps hts)])))
+         (values zs zms ts scvs next-dmgs ps hts dts)])))
   (define t-repair-targets
     (if (null? t-scvs)
         '()
@@ -8388,7 +7922,7 @@
         (if (null? t-casters) t-scvs (append t-casters t-scvs))
         t-casters))
   (define full-ally-units : (Listof Any)
-    (if (and (pair? z-casters)
+    (if (and (or (pair? z-casters) (pair? z-mutas) (pair? p-dts))
              (frame-perception? fp)
              (pair? (frame-perception-ally-combat-units fp)))
         (let ([seen ((inst make-hasheqv Integer Boolean))]
@@ -8402,25 +7936,63 @@
             (unless (and (> t 0) (hash-has-key? seen t))
               (when (> t 0) (hash-set! seen t #t))
               (set! acc (cons u acc))))
+          (for ([u (in-list (frame-perception-ally-detectors fp))] #:when (hash? u))
+            (define t (uh-tag u))
+            (unless (and (> t 0) (hash-has-key? seen t))
+              (when (> t 0) (hash-set! seen t #t))
+              (set! acc (cons u acc))))
           (reverse acc))
         ally-units))
   (cond
-    [(and (null? z-casters) (null? eff-t-casters) (null? p-casters)) '()]
+    [(and (null? z-casters) (null? z-mutas) (null? eff-t-casters) (null? p-casters) (null? p-dts)) '()]
     [else
      (parameterize ([current-spell-xy-table
                      (or (current-spell-xy-table) ((inst make-hasheq Any spell-xy-index)))])
        (define-values (z-dirs t-dirs p-dirs)
          (parameterize ([current-spell-flying-cache ((inst make-hasheq Any Symbol))])
+           (define z-caster-dirs
+             (if (null? z-casters)
+                 '()
+                 (run-zerg-spellcaster-micro
+                  z-casters full-ally-units enemy-units claims current-frame
+                  ally-buildings enemy-buildings effects home-x home-y
+                  enemy-base-x enemy-base-y inject-queen-tags exclude-tags
+                  researched-upgrades neural-parasite-researched?
+                  microbial-shroud-ok? microbial-shroud-energy carrier-mode
+                  #:perception fp)))
+           (define z-muta-dirs
+             (if (< (length z-mutas) MUTA-MAGIC-BOX-MIN-COUNT)
+                 '()
+                 (plan-mutalisk-magic-box
+                  z-mutas enemy-units
+                  #:exclude-tags exclude-tags
+                  #:ally-entities (if (null? ally-buildings)
+                                      full-ally-units
+                                      (append full-ally-units ally-buildings)))))
+           (define p-caster-dirs
+             (if (null? p-casters)
+                 '()
+                 (run-protoss-spellcaster-micro
+                  p-casters p-hts full-ally-units enemy-units claims current-frame
+                  ally-buildings enemy-buildings effects researched-upgrades psi-storm-researched?
+                  home-x home-y natural-x natural-y enemy-base-x enemy-base-y
+                  choke-points exclude-tags carrier-mode
+                  #:perception fp
+                  #:owm-tech-entropy owm-tech-entropy
+                  #:owm-enemy-staleness-sec owm-enemy-staleness-sec
+                  #:enemy-ranged-known? enemy-ranged-known?
+                  #:combat-squad-active? combat-squad-active?)))
+           (define p-dt-dirs
+             (if (null? p-dts)
+                 '()
+                 (plan-dt-blink-pf-snipe
+                  p-dts enemy-units enemy-buildings claims current-frame
+                  #:researched-upgrades researched-upgrades
+                  #:exclude-tags exclude-tags)))
            (values
-            (if (null? z-casters)
-                '()
-                (run-zerg-spellcaster-micro
-                 z-casters full-ally-units enemy-units claims current-frame
-                 ally-buildings enemy-buildings effects home-x home-y
-                 enemy-base-x enemy-base-y inject-queen-tags exclude-tags
-                 researched-upgrades neural-parasite-researched?
-                 microbial-shroud-ok? microbial-shroud-energy carrier-mode
-                 #:perception fp))
+            (cond [(null? z-muta-dirs) z-caster-dirs]
+                  [(null? z-caster-dirs) z-muta-dirs]
+                  [else (append z-caster-dirs z-muta-dirs)])
             (if (null? eff-t-casters)
                 '()
                 (run-terran-spellcaster-micro
@@ -8429,111 +8001,14 @@
                  yamato-researched? home-x home-y exclude-tags t-repair-targets
                  ghost-cloak-researched? interference-matrix-researched?
                  #:perception fp))
-            (if (null? p-casters)
-                '()
-                (run-protoss-spellcaster-micro
-                 p-casters p-hts full-ally-units enemy-units claims current-frame
-                 ally-buildings enemy-buildings effects researched-upgrades psi-storm-researched?
-                 home-x home-y natural-x natural-y enemy-base-x enemy-base-y
-                 choke-points exclude-tags carrier-mode
-                 #:perception fp
-                 #:owm-tech-entropy owm-tech-entropy
-                 #:owm-enemy-staleness-sec owm-enemy-staleness-sec
-                 #:enemy-ranged-known? enemy-ranged-known?
-                 #:combat-squad-active? combat-squad-active?)))))
+            (cond [(null? p-dt-dirs) p-caster-dirs]
+                  [(null? p-caster-dirs) p-dt-dirs]
+                  [else (append p-caster-dirs p-dt-dirs)]))))
        (cond
          [(and (null? z-dirs) (null? t-dirs)) p-dirs]
          [(and (null? t-dirs) (null? p-dirs)) z-dirs]
          [(and (null? z-dirs) (null? p-dirs)) t-dirs]
          [else (append z-dirs t-dirs p-dirs)]))]))
-
-;; Convenience wrapper returning `sc2-typed-commands`-ready S-expression commands.
-(: step-pro-spellcaster-sexps!
-   (->* ((Listof Any) (Listof Any))
-        (#:claims spell-claims
-         #:current-frame Integer
-         #:ally-buildings (Listof Any)
-         #:enemy-buildings (Listof Any)
-         #:effects (Listof Any)
-         #:researched-upgrades (Listof Any)
-         #:psi-storm-researched? Boolean
-         #:yamato-researched? Boolean
-         #:ghost-cloak-researched? Boolean
-         #:interference-matrix-researched? Boolean
-         #:neural-parasite-researched? Boolean
-         #:microbial-shroud-ok? Boolean
-         #:microbial-shroud-energy Float
-         #:home-x Float
-         #:home-y Float
-         #:natural-x Float
-         #:natural-y Float
-         #:enemy-base-x Float
-         #:enemy-base-y Float
-         #:inject-queen-tags (Listof Integer)
-         #:choke-points (Listof (Pairof Real Real))
-         #:exclude-tags (Listof Integer)
-         #:carrier-mode Symbol
-         #:perception Any
-         #:owm-tech-entropy Real
-         #:owm-enemy-staleness-sec Real)
-        (Listof (Listof Any))))
-(define (step-pro-spellcaster-sexps!
-         ally-units enemy-units
-         #:claims [claims (make-spell-claims)]
-         #:current-frame [current-frame 0]
-         #:ally-buildings [ally-buildings '()]
-         #:enemy-buildings [enemy-buildings '()]
-         #:effects [effects '()]
-         #:researched-upgrades [researched-upgrades '()]
-         #:psi-storm-researched? [psi-storm-researched? #t]
-         #:yamato-researched? [yamato-researched? #t]
-         #:ghost-cloak-researched? [ghost-cloak-researched? #t]
-         #:interference-matrix-researched? [interference-matrix-researched? #t]
-         #:neural-parasite-researched? [neural-parasite-researched? #t]
-         #:microbial-shroud-ok? [microbial-shroud-ok? #t]
-         #:microbial-shroud-energy [microbial-shroud-energy 75.0]
-         #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
-         #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
-         #:natural-x [natural-x SC2-DEFAULT-NATURAL-X]
-         #:natural-y [natural-y SC2-DEFAULT-NATURAL-Y]
-         #:enemy-base-x [enemy-base-x SC2-DEFAULT-ENEMY-BASE-X]
-         #:enemy-base-y [enemy-base-y SC2-DEFAULT-ENEMY-BASE-Y]
-         #:inject-queen-tags [inject-queen-tags '()]
-         #:choke-points [choke-points '()]
-         #:exclude-tags [exclude-tags '()]
-         #:carrier-mode [carrier-mode 'auto]
-         #:perception [fp #f]
-         #:owm-tech-entropy [owm-tech-entropy 0.0]
-         #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0])
-  (map spell-directive->sexp
-       (step-pro-spellcaster-micro!
-        ally-units enemy-units
-        #:claims claims
-        #:current-frame current-frame
-        #:ally-buildings ally-buildings
-        #:enemy-buildings enemy-buildings
-        #:effects effects
-        #:researched-upgrades researched-upgrades
-        #:psi-storm-researched? psi-storm-researched?
-        #:yamato-researched? yamato-researched?
-        #:ghost-cloak-researched? ghost-cloak-researched?
-        #:interference-matrix-researched? interference-matrix-researched?
-        #:neural-parasite-researched? neural-parasite-researched?
-        #:microbial-shroud-ok? microbial-shroud-ok?
-        #:carrier-mode carrier-mode
-        #:microbial-shroud-energy microbial-shroud-energy
-        #:home-x home-x
-        #:home-y home-y
-        #:natural-x natural-x
-        #:natural-y natural-y
-        #:enemy-base-x enemy-base-x
-        #:enemy-base-y enemy-base-y
-        #:inject-queen-tags inject-queen-tags
-        #:choke-points choke-points
-        #:exclude-tags exclude-tags
-        #:perception fp
-        #:owm-tech-entropy owm-tech-entropy
-        #:owm-enemy-staleness-sec owm-enemy-staleness-sec)))
 
 ;; -----------------------------------------------------------------------------
 ;; 9. L38-P0-1a / 1b: DT ShadowStride PF Snipe & Burrowed Widow Mine Helpers
@@ -8726,7 +8201,7 @@
                  (define db (dist2 (uh-x b) (uh-y b) dt-cx dt-cy))
                  (if (= da db) (< (uh-tag a) (uh-tag b)) (< da db))))))
      ;; Priority 2 (when 0 static detectors remain): Live visible enemy Planetary Fortress `<= 19.0t`
-     (define-values (best-pf best-pf-d)
+     (define-values (best-pf _best-pf-d)
        (if (pair? live-detectors)
            (values #f 999.0)
            (for/fold ([bp : Any #f] [bd : Float 19.01])
@@ -8740,11 +8215,46 @@
              (define d (flsqrt (+ (* (- ex dt-cx) (- ex dt-cx))
                                   (* (- ey dt-cy) (- ey dt-cy)))))
              (if (< d bd) (values e d) (values bp bd)))))
-     (define primary-tgt (if (pair? live-detectors) (car live-detectors) best-pf))
-     (define is-pf? (and (null? live-detectors) best-pf #t))
+     ;; Priority 3 (when 0 static detectors and 0 PF remain, with >= 2 DTs):
+     ;; Shadow Stride ring surround on key enemy tech structures and exposed non-PF TownHalls <= 18.0t!
+     (define best-tech : Any
+       (if (or (pair? live-detectors) best-pf (< (length dts) 2))
+           #f
+           (for/fold ([bt : Any #f] [bsc : Float -1.0e9] #:result bt)
+                     ([e (in-list all-enemies)]
+                      #:when (and (hash? e)
+                                  (not (dyn-u-snapshot-flag e))
+                                  (> (uh-tag e) 0)))
+             (define rt (uh-raw-type e))
+             (define pri : Float
+               (case rt
+                 [(dark-shrine templar-archives fleet-beacon robotics-bay fusion-core ghost-academy
+                   greater-spire ultralisk-cavern lurker-den-mp lurker-den infestation-pit)
+                  120.0] ; governor-param: T3/T2.5 high-tech structure snipe priority
+                 [(robotics-facility stargate twilight-council armory starport-tech-lab
+                   factory-tech-lab barracks-tech-lab tech-lab spire baneling-nest)
+                  105.0] ; governor-param: core tech/addon snipe priority
+                 [(starport factory cybernetics-core spawning-pool)
+                  92.0] ; governor-param: tech-enabling production snipe priority
+                 [(orbital-command command-center nexus hatchery lair hive)
+                  85.0] ; governor-param: exposed TownHall ring-surround snipe priority
+                 [else 0.0]))
+             (if (> pri 0.0)
+                 (let ([d (dist2 dt-cx dt-cy (uh-x e) (uh-y e))])
+                   (if (<= d 18.0) ; physics: <=18.0t DT Shadow Stride approach + cast envelope
+                       (let ([sc (- pri (* 2.5 d) (* 0.01 (uh-total-hp e)))])
+                         (if (> sc bsc) (values e sc) (values bt bsc)))
+                       (values bt bsc)))
+                 (values bt bsc)))))
+     (define primary-tgt
+       (cond [(pair? live-detectors) (car live-detectors)]
+             [best-pf best-pf]
+             [else best-tech]))
+     (define is-det? (pair? live-detectors))
+     (define is-pf? (and (not is-det?) best-pf #t))
      (cond
        [(not primary-tgt) '()]
-       [(not is-pf?)
+       [is-det?
         ;; Priority 1: Static Detector Blitz (supports 1 detector OR simultaneous 2-wing dual-turret split!)
         (define det-pair : (Listof Any)
           (if (>= (length live-detectors) 2)
@@ -8933,11 +8443,17 @@
                   [else
                    (spell-directive tag 'dark-templar 'attack-unit 'attack-unit my-tid dtx dty 'dt-detector-focus-fire)]))))]
        [else
-        ;; Priority 2 (0 live static detectors): Synchronized Planetary Fortress Rim Alpha Strike!
+        ;; Priority 2 & 3 (0 live static detectors): Synchronized PF / Key Tech Structure Rim Alpha Strike!
         (define tgt-id (uh-tag primary-tgt))
         (define tx0 (uh-x primary-tgt))
         (define ty0 (uh-y primary-tgt))
-        (define max-part-dist 19.5)
+        (define tgt-rt (uh-raw-type primary-tgt))
+        (define is-tech-th?
+          (and (not is-pf?)
+               (memq tgt-rt '(orbital-command command-center nexus hatchery lair hive))
+               #t))
+        (define max-part-dist (if is-pf? 19.5 18.5))
+        (define min-dt-cohort : Integer (if is-pf? 4 2)) ; pro-data: >=4 DTs for PF alpha-strike, >=2 DTs for tech/TH snipe
         (define active-dts
           (for/list : (Listof Any) ([u (in-list dts)]
                                     #:when (let ([dx (- (uh-x u) tx0)]
@@ -8945,29 +8461,27 @@
                                              (<= (+ (* dx dx) (* dy dy))
                                                  (* max-part-dist max-part-dist))))
             u))
-        (if (< (length active-dts) 4)
+        (if (< (length active-dts) min-dt-cohort)
             '()
             (let* ([an (exact->inexact (length active-dts))]
                    [acx (/ (for/fold ([s : Float 0.0]) ([u (in-list active-dts)]) (+ s (uh-x u))) an)]
                    [acy (/ (for/fold ([s : Float 0.0]) ([u (in-list active-dts)]) (+ s (uh-y u))) an)]
                    [theta0 (real->double-flonum (atan (- acy ty0) (- acx tx0)))]
-                   ;; Detect screening ground-combat wall in front of the PF (`<= 12.0t` of PF
-                   ;; and not behind the PF relative to the approaching DT centroid)
+                   ;; Detect screening ground-combat wall in front of the PF/structure (`<= 12.0t`
+                   ;; and not behind the structure relative to the approaching DT centroid)
                    [d-ac-pf (dist2 acx acy tx0 ty0)]
                    [screen-enemies
-                    (if is-pf?
-                        (for/list : (Listof Any)
-                                  ([e (in-list enemy-units)]
-                                   #:when (and (hash? e)
-                                               (not (dyn-u-snapshot-flag e))
-                                               (not (uh-hallucination? e))
-                                               (not (uh-flying? e))
-                                               (not (memq (uh-type e) '(scv probe drone)))
-                                               (unit-combat-relevant? e)
-                                               (<= (dist2 tx0 ty0 (uh-x e) (uh-y e)) 12.0)
-                                               (<= (dist2 acx acy (uh-x e) (uh-y e)) (+ d-ac-pf 1.0))))
-                          e)
-                        '())]
+                    (for/list : (Listof Any)
+                              ([e (in-list enemy-units)]
+                               #:when (and (hash? e)
+                                           (not (dyn-u-snapshot-flag e))
+                                           (not (uh-hallucination? e))
+                                           (not (uh-flying? e))
+                                           (not (memq (uh-type e) '(scv probe drone)))
+                                           (unit-combat-relevant? e)
+                                           (<= (dist2 tx0 ty0 (uh-x e) (uh-y e)) 12.0)
+                                           (<= (dist2 acx acy (uh-x e) (uh-y e)) (+ d-ac-pf 1.0))))
+                      e)]
                    [n-screen (length screen-enemies)]
                    [screen-cx
                     (if (>= n-screen 3)
@@ -8981,8 +8495,7 @@
                         acy)]
                    [threat-th (real->double-flonum (atan (- screen-cy ty0) (- screen-cx tx0)))]
                    [screen-blocks-approach?
-                    (and is-pf?
-                         (>= n-screen 3)
+                    (and (>= n-screen 3)
                          (> (flcos (dt-angle-diff threat-th theta0)) 0.20))]
                    [safe-th
                     (if screen-blocks-approach?
@@ -9008,18 +8521,18 @@
                     (if (and (> neg-side-cnt 0) (< neg-side-cnt n-act))
                         neg-side-cnt
                         (quotient n-act 2))]
-                   [in-melee-r (if is-pf? 4.2 2.4)]
-                   [inner-r (if is-pf? PF-PERIMETER-BLINK-INNER-RADIUS 1.65)]
-                   [outer-r (if is-pf? PF-PERIMETER-BLINK-OUTER-RADIUS 2.15)]
-                   [min-center-r (if is-pf? 2.9 1.35)]
-                   [blink-pat (if is-pf? 'dt-blink-pf-snipe 'dt-blink-detector-snipe)]
-                   [focus-pat (if is-pf? 'dt-pf-focus-fire 'dt-detector-focus-fire)]
-                   [pf-flag (if is-pf? 1.0 0.0)]
+                   [in-melee-r (cond [is-pf? 4.2] [is-tech-th? 3.9] [else 2.6])]
+                   [inner-r (cond [is-pf? PF-PERIMETER-BLINK-INNER-RADIUS] [is-tech-th? 2.85] [else 1.75])]
+                   [outer-r (cond [is-pf? PF-PERIMETER-BLINK-OUTER-RADIUS] [is-tech-th? 3.25] [else 2.15])]
+                   [min-center-r (cond [is-pf? 2.9] [is-tech-th? 2.65] [else 1.50])]
+                   [blink-pat (if is-pf? 'dt-blink-pf-snipe 'dt-blink-tech-snipe)]
+                   [focus-pat (if is-pf? 'dt-pf-focus-fire 'dt-tech-focus-fire)]
+                   [pf-flag 1.0]
                    ;; L41-P0-1a (`p15` Synchronized 20+-DT Alpha Strike):
-                   ;; Pass 1 pre-computes every DT's assigned N/S/E PF rim slot, blink readiness,
+                   ;; Pass 1 pre-computes every DT's assigned N/S/E rim slot, blink readiness,
                    ;; and range status so lead DTs HOLD on the wide cloaked staging arc (outside
                    ;; Hellbat/Marine agro!) until >= 70% of ready DTs are simultaneously <= 7.65t
-                   ;; of their N/S/E PF rim slots -- then fire ONE synchronized 20+-DT ShadowStride!
+                   ;; of their rim slots -- then fire ONE synchronized ShadowStride!
                    [dt-plans
                     (for/list : (Listof (Vector Any Integer Float Float Float Boolean Integer Float Float Float Float Float Float Boolean Boolean Boolean))
                               ([u (in-list sorted-dts)]
@@ -9056,14 +8569,14 @@
                            (let ([frac (if (<= n-act 1)
                                            0.0
                                            (/ (exact->inexact i) (exact->inexact (- n-act 1))))])
-                             (values (+ -1.20 (* 2.40 frac)) (if (< frac 0.5) -1.0 1.0)))]))
+                             (values (+ -1.45 (* 2.90 frac)) (if (< frac 0.5) -1.0 1.0)))]))
                       (define ring-r (if (even? i) inner-r outer-r))
                       (define th (+ safe-th ang-off))
                       (define slot-x (clamp-coord (+ tx0 (* ring-r (flcos th)))))
                       (define slot-y (clamp-coord (+ ty0 (* ring-r (flsin th)))))
                       (define d-slot (dist2 ux uy slot-x slot-y))
                       (define can-blink? (and ss-ok? (not in-flight?) (> d-tgt in-melee-r) (>= current-frame ready-f)))
-                      (define in-range? (and can-blink? (or (not is-pf?) (<= d-slot SHADOW-STRIDE-MAX-RANGE))))
+                      (define in-range? (and can-blink? (<= d-slot SHADOW-STRIDE-MAX-RANGE)))
                       (define damaged? (< (uh-hp-ratio u) 0.88))
                       (vector u tag ux uy d-tgt in-flight? ready-f wing-sign ring-r th slot-x slot-y d-slot can-blink? in-range? damaged?))]
                    [ready-tot
@@ -9078,17 +8591,13 @@
                    [any-already-on-pf?
                     (for/or : Boolean ([p (in-list dt-plans)])
                       (<= (vector-ref p 4) in-melee-r))]
-                   [sync-thresh (max 4 (exact-floor (* 0.70 (exact->inexact ready-tot))))]
+                   [sync-thresh (max min-dt-cohort (exact-floor (* 0.70 (exact->inexact ready-tot))))]
                    [squad-blink-go?
-                    (or (not is-pf?)
-                        (not screen-blocks-approach?)
+                    (or (not screen-blocks-approach?)
                         any-already-on-pf?
                         (< ready-tot 4)
                         (>= ready-in-range-cnt sync-thresh)
-                        ;; L42-P0-1b + L43-P0-1a (`p15` SP Bio rush): Trigger under-fire early blink
-                        ;; release on the VERY FIRST damaged ready DT (`>= 1` damaged, `>= 35%` ready
-                        ;; in range) so DTs blink OVER rushing Bio onto the PF before getting intercepted!
-                        (and (>= ready-in-range-cnt (max 4 (exact-floor (* 0.35 (exact->inexact ready-tot)))))
+                        (and (>= ready-in-range-cnt (max min-dt-cohort (exact-floor (* 0.35 (exact->inexact ready-tot)))))
                              (>= damaged-ready-cnt 1)))])
               (for/list : (Listof spell-directive)
                         ([p (in-list dt-plans)])
@@ -9105,7 +8614,7 @@
                 (define can-blink? (vector-ref p 13))
                 (define in-range? (vector-ref p 14))
                 ;; Wide cloaked staging arc (`6.2t` back along -safe + `2.8t` wide along wing*perp
-                ;; => `6.80t <= 7.65t` from PF rim slot, staying clear of Hellbat/Marine corners!)
+                ;; => `6.80t <= 7.65t` from rim slot, staying clear of Hellbat/Marine corners!)
                 (define-values (wp-x wp-y)
                   (if screen-blocks-approach?
                       (values (clamp-coord (+ slot-x (* -6.2 safe-dx) (* 2.8 wing-sign perp-dx)))
@@ -9114,12 +8623,12 @@
                 (cond
                   [in-flight?
                    (spell-directive tag 'dark-templar 'shadow-stride 'hold 0 ux uy 'dt-blink-in-flight)]
-                  [(and can-blink? is-pf? (not in-range?))
-                   (spell-directive tag 'dark-templar 'move 'move 0 wp-x wp-y 'dt-pf-cloaked-approach)]
-                  [(and can-blink? is-pf? (not squad-blink-go?))
-                   ;; Hold already-in-range lead DTs on the wide cloaked staging arc until >= 70%
-                   ;; of the squad is simultaneously ready to alpha-strike the N/S/E PF rim!
-                   (spell-directive tag 'dark-templar 'move 'move 0 wp-x wp-y 'dt-pf-sync-stage)]
+                  [(and can-blink? (not in-range?))
+                   (spell-directive tag 'dark-templar 'move 'move 0 wp-x wp-y
+                                    (if is-pf? 'dt-pf-cloaked-approach 'dt-tech-cloaked-approach))]
+                  [(and can-blink? (not squad-blink-go?))
+                   (spell-directive tag 'dark-templar 'move 'move 0 wp-x wp-y
+                                    (if is-pf? 'dt-pf-sync-stage 'dt-tech-sync-stage))]
                   [can-blink?
                    (define-values (bx by)
                      (dt-pf-ring-blink-target ux uy tx0 ty0 th ring-r outer-r min-center-r d-tgt pf-flag))
@@ -9129,18 +8638,21 @@
                   [else
                    (spell-directive tag 'dark-templar 'attack-unit 'attack-unit tgt-id tx0 ty0 focus-pat)]))))])]))
 
-;; L39-P0-1e (`z16` Mutalisk Magic-Box vs Thors):
-;; When `>= 6` Mutalisks engage enemy `Thor`s (Javelin AA splash `0.5t` radius / `1.0t` diameter),
-;; assign non-crossing concentric spread slots (`>= 1.5t` spacing, within `<= 3.0t` Mutalisk range)
-;; directly OVER the nearest Thor, issuing pure `MOVE (16)` into slot (zero boid-clumping!) and
-;; `HOLD_POSITION (18)` once positioned so Mutalisks hover spread apart and auto-attack!
+;; L39-P0-1e + W73-L2 (`z16` Mutalisk Magic-Box vs Thors / Archons / Liberators / Widow Mines):
+;; When `>= 2` Mutalisks close within `<= 11.5t` of enemy AA splash threats (`thor`, `thor-ap`,
+;; `archon`, `liberator`, `liberator-ag`, or detected `widow-mine`/`widow-mine-burrowed`),
+;; fly parallel-offset Magic-Box approach vectors (`MOVE 16`, zero attack-move boid convergence!)
+;; into non-crossing concentric splash-proof slots (`>= 1.5..1.9t` spacing inside `3.0t` Muta
+;; weapon reach) and lock `HOLD_POSITION (18)` once spread over the target!
 (: plan-mutalisk-magic-box
    (->* ((Listof Any) (Listof Any))
-        (#:exclude-tags (Listof Integer))
+        (#:exclude-tags (Listof Integer)
+         #:ally-entities (Listof Any))
         (Listof spell-directive)))
 (define (plan-mutalisk-magic-box
          ally-units enemy-units
-         #:exclude-tags [exclude-tags '()])
+         #:exclude-tags [exclude-tags '()]
+         #:ally-entities [ally-entities '()])
   (define mutas
     (for/list : (Listof Any) ([u (in-list ally-units)]
                               #:when (and (hash? u)
@@ -9152,58 +8664,92 @@
   (cond
     [(< (length mutas) MUTA-MAGIC-BOX-MIN-COUNT) '()]
     [else
+     (define eff-allies (if (null? ally-entities) ally-units ally-entities))
      (define n-mutas (exact->inexact (length mutas)))
      (define mcx (/ (for/fold ([s : Float 0.0]) ([u (in-list mutas)]) (+ s (uh-x u))) n-mutas))
      (define mcy (/ (for/fold ([s : Float 0.0]) ([u (in-list mutas)]) (+ s (uh-y u))) n-mutas))
-     (define-values (best-thor _best-td _best-sc)
-       (for/fold ([bt : Any #f] [bd : Float 16.51] [bsc : Float +inf.0])
+     (define-values (best-threat _best-td _best-sc)
+       (for/fold ([bt : Any #f] [bd : Float 11.51] [bsc : Float +inf.0])
                  ([e (in-list enemy-units)]
                   #:when (and (hash? e)
-                              (memq (uh-type e) '(thor thor-ap))
                               (not (dyn-u-snapshot-flag e))
+                              (not (uh-hallucination? e))
                               (> (uh-tag e) 0)))
-         (define d (dist2 mcx mcy (uh-x e) (uh-y e)))
-         (if (<= d 16.5)
-             ;; Focus one Explosive-Payload Thor down cleanly first (lowest HP among nearby Thors)
-             (let* ([expl-bonus (if (eq? (uh-raw-type e) 'thor) -4.0 0.0)]
-                    [sc (+ d expl-bonus (* 0.015 (uh-total-hp e)))])
-               (if (< sc bsc) (values e d sc) (values bt bd bsc)))
-             (values bt bd bsc))))
+         (define rt (uh-raw-type e))
+         (define ct (uh-type e))
+         (define is-mine?
+           (or (memq rt '(widow-mine widow-mine-burrowed))
+               (memq ct '(widow-mine widow-mine-burrowed))))
+         (define splash-aa?
+           (or (memq rt '(thor thor-ap archon liberator liberator-ag))
+               (memq ct '(thor thor-ap archon liberator liberator-ag))
+               (and is-mine? (widow-mine-detected-targetable? e eff-allies))))
+         (if (not splash-aa?)
+             (values bt bd bsc)
+             (let* ([ex (uh-x e)]
+                    [ey (uh-y e)]
+                    [dc (dist2 mcx mcy ex ey)]
+                    [dv (for/fold ([md : Float dc]) ([u (in-list mutas)])
+                          (min md (dist2 (uh-x u) (uh-y u) ex ey)))]
+                    [d-eff (min dc dv)])
+               (if (<= d-eff 11.5) ; physics: <=11.5t AA splash Magic-Box activation envelope
+                   (let* ([pri-bonus : Float
+                           (cond [(eq? rt 'thor) -4.5] ; governor-param: Explosive-Payload Javelin Thor top priority
+                                 [(or (eq? ct 'thor) (eq? rt 'thor-ap)) -3.2]
+                                 [(eq? ct 'archon) -3.0]
+                                 [(or (eq? rt 'liberator) (eq? ct 'liberator)) -2.2]
+                                 [is-mine? -2.5]
+                                 [else -1.2])]
+                          [sc (+ d-eff pri-bonus (* 0.012 (uh-total-hp e)))])
+                     (if (< sc bsc) (values e d-eff sc) (values bt bd bsc)))
+                   (values bt bd bsc))))))
      (cond
-       [(not best-thor) '()]
+       [(not best-threat) '()]
        [else
-        (define tx0 (uh-x best-thor))
-        (define ty0 (uh-y best-thor))
+        (define tx0 (uh-x best-threat))
+        (define ty0 (uh-y best-threat))
+        (define trt (uh-raw-type best-threat))
+        (define tct (uh-type best-threat))
+        (define wide-splash?
+          (or (memq trt '(archon liberator liberator-ag widow-mine widow-mine-burrowed))
+              (memq tct '(archon liberator liberator-ag widow-mine widow-mine-burrowed))))
+        (define is-mine-tgt?
+          (or (memq trt '(widow-mine widow-mine-burrowed))
+              (memq tct '(widow-mine widow-mine-burrowed))))
         (define n (length mutas))
         (define two-pi (* 2.0 (exact->inexact pi)))
         ;; Splash-proof Magic-Box lattice strictly inside 3.0t Muta weapon range (`<= 2.95t`)
-        ;; and outside Thor 0.5t Javelin splash + 0.5t Muta radius (`>= 1.50t` pairwise sep):
-        ;; Ring 1 (r=1.35t, up to 5 slots -> chord 1.59t >= 1.48t),
-        ;; Ring 2 (r=2.90t, up to 11 slots staggered -> chord 1.63t & inter-ring >= 1.55t),
-        ;; Ring 3 (r=4.35t outer wrap for >16 Mutas). Zero attack-move boid-clumping!
+        ;; and outside AA splash radius (0.5t Thor, 1.0t Archon, 1.5t Liberator, 1.75t Widow Mine):
+        (define r1-rad : Float (cond [is-mine-tgt? 1.90] [wide-splash? 1.68] [else 1.45]))
+        (define r2-rad : Float (cond [is-mine-tgt? 2.95] [wide-splash? 2.92] [else 2.90]))
+        (define r3-rad : Float 4.35)
+        (define min-hold-sep : Float (cond [is-mine-tgt? 1.80] [wide-splash? 1.52] [else 1.38]))
         (define m1 (min n 5))
         (define m2 (min (max 0 (- n 5)) 11))
         (define m3 (max 0 (- n 16)))
         (define slots-r1 : (Listof (Pairof Float Float))
           (for/list : (Listof (Pairof Float Float)) ([k (in-range m1)])
             (define ang (* two-pi (/ (exact->inexact k) (exact->inexact (max 1 m1)))))
-            (cons (clamp-coord (+ tx0 (* 1.35 (flcos ang))))
-                  (clamp-coord (+ ty0 (* 1.35 (flsin ang)))))))
+            (cons (clamp-coord (+ tx0 (* r1-rad (flcos ang))))
+                  (clamp-coord (+ ty0 (* r1-rad (flsin ang)))))))
         (define slots-r2 : (Listof (Pairof Float Float))
           (for/list : (Listof (Pairof Float Float)) ([k (in-range m2)])
             (define ang (+ 0.2856 (* two-pi (/ (exact->inexact k) (exact->inexact (max 1 m2))))))
-            (cons (clamp-coord (+ tx0 (* 2.90 (flcos ang))))
-                  (clamp-coord (+ ty0 (* 2.90 (flsin ang)))))))
+            (cons (clamp-coord (+ tx0 (* r2-rad (flcos ang))))
+                  (clamp-coord (+ ty0 (* r2-rad (flsin ang)))))))
         (define slots-r3 : (Listof (Pairof Float Float))
           (for/list : (Listof (Pairof Float Float)) ([k (in-range m3)])
             (define ang (+ 0.52 (* two-pi (/ (exact->inexact k) (exact->inexact (max 1 m3))))))
-            (cons (clamp-coord (+ tx0 (* 4.35 (flcos ang))))
-                  (clamp-coord (+ ty0 (* 4.35 (flsin ang)))))))
-        ;; Split by distance to Thor (inner ring = closest m1, middle ring = next m2, outer = rest)
-        ;; and sort each ring independently by signed angle relative to squad approach axis `app-th`
-        ;; (`dt-angle-diff` in `[-pi, +pi]` -> eliminates West-axis `+-pi` wrap crossing so Mutas
-        ;; fan out cleanly `>= 1.50t` from tick 0 without crossing paths in `z16` SP!).
+            (cons (clamp-coord (+ tx0 (* r3-rad (flcos ang))))
+                  (clamp-coord (+ ty0 (* r3-rad (flsin ang)))))))
+        ;; Split by distance to threat and sort each ring by signed angle relative to squad approach axis
         (define app-th (real->double-flonum (atan (- mcy ty0) (- mcx tx0))))
+        ;; Forward unit vector from Mutas toward threat (`fwd-ux, fwd-uy`) and lateral (`lat-px, lat-py`)
+        (define fwd-ux (- (flcos app-th)))
+        (define fwd-uy (- (flsin app-th)))
+        (define lat-px (- fwd-uy))
+        (define lat-py fwd-ux)
+        (define d-mc (dist2 mcx mcy tx0 ty0))
         (define by-thor-dist
           (sort mutas
                 (lambda ([a : Any] [b : Any])
@@ -9236,31 +8782,37 @@
         (define healthy-cnt
           (for/sum : Integer ([u (in-list sorted-mutas)])
             (if (>= (uh-total-hp u) 32.0) 1 0)))
+        (define n-denom (exact->inexact (max 1 (- n 1))))
         (for/list : (Listof spell-directive)
                   ([u (in-list sorted-mutas)]
-                   [slot (in-list sorted-slots)])
+                   [slot (in-list sorted-slots)]
+                   [idx (in-naturals)])
           (define tag (uh-tag u))
           (define ux (uh-x u))
           (define uy (uh-y u))
-          (define sx (car slot))
-          (define sy (cdr slot))
-          (define d-slot (dist2 ux uy sx sy))
+          (define sx0 (car slot))
+          (define sy0 (cdr slot))
+          ;; Parallel-offset Magic-Box approach vector while closing from > 4.2t so air boids fly
+          ;; parallel offset lanes past the target instead of converging on its center point!
+          (define-values (sx sy)
+            (if (> d-mc 4.2)
+                (let* ([frac (- (* 2.0 (/ (exact->inexact idx) n-denom)) 1.0)]
+                       [lat-off (* 2.75 frac)]
+                       [depth-off (if (even? idx) 0.95 -0.85)])
+                  (values (clamp-coord (+ tx0 (* depth-off fwd-ux) (* lat-off lat-px)))
+                          (clamp-coord (+ ty0 (* depth-off fwd-uy) (* lat-off lat-py)))))
+                (values sx0 sy0)))
           (define d-thor (dist2 ux uy tx0 ty0))
           (define min-ally-sep
             (for/fold ([m : Float 999.0]) ([other (in-list sorted-mutas)])
               (if (= (uh-tag other) tag)
                   m
                   (min m (dist2 ux uy (uh-x other) (uh-y other))))))
-          ;; Splash-proof Mutalisk Magic-Box spread gate: require >= 1.35t pairwise clearance
-          ;; (strictly outside Thor 0.5t Javelin splash + 0.5t Muta radius) and tight <= 3.60t
-          ;; distance to focus Thor (well inside 4.31t Muta-vs-Thor center-to-center reach!)
-          ;; so outer-ring Mutalisks never freeze out of 3.0t weapon range!
           (define ready-to-hold?
-            (and (>= min-ally-sep 1.35)
-                 (<= d-thor 3.60)))
+            (and (>= min-ally-sep min-hold-sep)
+                 (<= d-thor 3.65)))
           (cond
             [(and (< (uh-total-hp u) 32.0) (>= healthy-cnt 4))
-             ;; Pull wounded Mutalisk cleanly to a bounded 7.2t regen ring (never flying 40t off-screen!)
              (define dx (- ux tx0))
              (define dy (- uy ty0))
              (define d (max 0.01 (flsqrt (+ (* dx dx) (* dy dy)))))
@@ -9313,19 +8865,144 @@
     [(brood-lord broodlord) 118.0] ; governor-param: Brood Lord forward-Blink dive priority
     [else 0.0]))
 
+;; Normalize unit terrain elevation across both live s2clientprotocol observations (where
+;; flying units report `pos.z = terrain_z + 3.75`, fractional part ~0.75) and synthetic /
+;; canary worlds (where flying units report exact terrain height `8.0`, `10.0`, `12.0`).
+(: stalker-entity-terrain-z (-> Any (Option Float)))
+(define (stalker-entity-terrain-z u)
+  (define explicit-tz (dyn-hash-ref u 'terrain-z #f))
+  (cond
+    [(and (real? explicit-tz) (< -inf.0 explicit-tz +inf.0))
+     (real->double-flonum explicit-tz)]
+    [else
+     (define raw-z (uh-z u))
+     (cond
+       [(not raw-z) #f]
+       [(or (uh-flying? u)
+            (and (memq (uh-raw-type u)
+                       '(observer observer-siege-mode warp-prism warp-prism-phasing
+                         oracle phoenix void-ray tempest carrier mothership
+                         overlord overseer overseer-siege-mode medivac viking-fighter
+                         raven banshee liberator liberator-ag mutalisk corruptor viper brood-lord))
+                 #t))
+        (define frac (- raw-z (flfloor raw-z)))
+        (if (and (>= raw-z 10.5) (>= frac 0.60) (<= frac 0.90)) ; physics: +3.75 Blizzard flyer hover offset above terrain
+            (- raw-z 3.75)
+            raw-z)]
+       [else raw-z])]))
+
+(: stalker-spotter-sight-radius (-> Any Float))
+(define (stalker-spotter-sight-radius sp)
+  (case (uh-raw-type sp)
+    [(observer-siege-mode overseer-siege-mode) 13.5] ; physics: Surveillance/Oversight +25% sight radius
+    [(observer overseer raven) 11.0] ; physics: 11.0t detector sight radius
+    [(oracle phoenix warp-prism warp-prism-phasing void-ray tempest carrier mothership) 10.0] ; physics: 10.0t Protoss air sight
+    [else (if (uh-flying? sp) 10.0 9.0)]))
+
+(: stalker-fanned-wing-offset (-> Integer Integer Float))
+(define (stalker-fanned-wing-offset idx n)
+  ;; Split landing slots into Left Wing [-2.80 .. -1.20t] and Right Wing [+1.20 .. +2.80t]
+  ;; so front Stalkers clear the [-1.20, +1.20] cliff-lip entry chute for trailing rows!
+  (cond
+    [(<= n 1) 1.45]
+    [(= n 2) (if (= idx 0) -1.55 1.55)]
+    [else
+     (define half-n (quotient (+ n 1) 2))
+     (if (< idx half-n)
+         (let ([f (if (<= half-n 1)
+                      0.5
+                      (/ (exact->inexact idx) (exact->inexact (- half-n 1))))])
+           (+ -2.80 (* 1.60 f)))
+         (let* ([rem-n (max 1 (- n half-n))]
+                [j (- idx half-n)]
+                [f (if (<= rem-n 1)
+                       0.5
+                       (/ (exact->inexact j) (exact->inexact (- rem-n 1))))])
+           (+ 1.20 (* 1.60 f))))]))
+
+(: high-ground-landing-revealed? (-> Float Float Float (Listof Any) (Listof Any) Boolean))
+(define (high-ground-landing-revealed? lx ly dest-z spotters effects)
+  (or (for/or : Boolean ([sp (in-list spotters)]
+                         #:when (and (hash? sp)
+                                     (not (dyn-u-snapshot-flag sp))))
+        (define rt (uh-raw-type sp))
+        (define is-air-spotter?
+          (or (uh-flying? sp)
+              (and (memq rt '(observer observer-siege-mode warp-prism warp-prism-phasing
+                              oracle phoenix void-ray tempest carrier mothership
+                              overlord overseer overseer-siege-mode medivac viking-fighter raven))
+                   #t)
+              (and (uh-hallucination? sp)
+                   (let ([sz0 (stalker-entity-terrain-z sp)])
+                     (or (uh-flying? sp) (and sz0 (>= sz0 (- dest-z 0.85))))))))
+        (define is-hg-ally?
+          (and (not is-air-spotter?)
+               (let ([sz0 (stalker-entity-terrain-z sp)])
+                 (and sz0 (>= sz0 (- dest-z 0.85))))))
+        (and (or is-air-spotter? is-hg-ally?)
+             (<= (dist2 (uh-x sp) (uh-y sp) lx ly) (stalker-spotter-sight-radius sp))))
+      (for/or : Boolean ([ef (in-list effects)]
+                         #:when (hash? ef))
+        (define esym (safe-sym (or (dyn-hash-ref ef 'type #f)
+                                   (dyn-hash-ref ef 'effect-id #f)
+                                   (dyn-hash-ref ef 'name #f))
+                               'unknown))
+        (and (memq esym '(scanner-sweep scan oracle-revelation revelation))
+             (let ([ex0 (safe-fl (dyn-hash-ref ef 'x 0.0) 0.0)]
+                   [ey0 (safe-fl (dyn-hash-ref ef 'y 0.0) 0.0)]
+                   [er0 (max 6.0 (safe-fl (dyn-hash-ref ef 'radius 6.0) 6.0))])
+               (<= (dist2 ex0 ey0 lx ly) er0))))))
+
+(: stalker-enemy-combat-power (-> Any Float))
+(define (stalker-enemy-combat-power e)
+  (define rt (uh-raw-type e))
+  (define ct (uh-type e))
+  (cond
+    [(memq ct '(scv probe drone mule overlord overseer observer larva egg
+                medivac warp-prism warp-prism-phasing))
+     0.0]
+    [else
+     (define mult : Float
+       (cond
+         [(or (memq rt '(immortal siege-tank-sieged lurker-mp-burrowed lurker-burrowed))
+              (eq? ct 'immortal))
+          1.45] ; physics: anti-armored heavy bonus multiplier vs Stalkers
+         [(memq ct '(marauder siege-tank lurker-mp archon thor ultralisk))
+          1.25]
+         [else 1.0]))
+     (* mult (max 40.0 (uh-total-hp e)))]))
+
 (: plan-stalker-blink-micro
    (->* ((Listof Any) (Listof Any) spell-claims Integer)
         (#:researched-upgrades (Listof Any)
          #:blink-ok? (U Boolean 'auto)
          #:allow-forward? Boolean
-         #:exclude-tags (Listof Integer))
+         #:exclude-tags (Listof Integer)
+         #:spotter-units (Listof Any)
+         #:enemy-buildings (Listof Any)
+         #:effects (Listof Any)
+         #:perception Any
+         #:posture Symbol
+         #:trade-ratio Real
+         #:push-target-xy (Option (Pairof Real Real))
+         #:retreat-anchor-xy (Option (Pairof Real Real))
+         #:include-waterfall-moves? Boolean)
         (Listof spell-directive)))
 (define (plan-stalker-blink-micro
          ally-units enemy-units claims current-frame
          #:researched-upgrades [researched-upgrades '()]
          #:blink-ok? [blink-override 'auto]
          #:allow-forward? [allow-forward? #t]
-         #:exclude-tags [exclude-tags '()])
+         #:exclude-tags [exclude-tags '()]
+         #:spotter-units [spotter-units '()]
+         #:enemy-buildings [enemy-buildings '()]
+         #:effects [effects '()]
+         #:perception [fp #f]
+         #:posture [posture 'commit]
+         #:trade-ratio [trade-ratio 1.0]
+         #:push-target-xy [push-target-xy #f]
+         #:retreat-anchor-xy [retreat-anchor-xy #f]
+         #:include-waterfall-moves? [include-waterfall-moves? #t])
   (define blink-ok?
     (if (boolean? blink-override)
         blink-override
@@ -9342,19 +9019,44 @@
                               (> (uh-tag u) 0)
                               (not (memv (uh-tag u) exclude-tags))))
          u))
-     (define vis-enemies
-       (for/list : (Listof Any)
-                 ([e (in-list enemy-units)]
-                  #:when (and (hash? e)
-                              (not (dyn-u-snapshot-flag e))
-                              (not (uh-hallucination? e))
-                              (sc2-enemy-unit-targetable? e)
-                              (unit-combat-relevant? e)
-                              (> (uh-tag e) 0)))
-         e))
      (cond
-       [(or (null? stalkers) (null? vis-enemies)) '()]
+       [(null? stalkers) '()]
        [else
+        (define vis-enemies
+          (for/list : (Listof Any)
+                    ([e (in-list enemy-units)]
+                     #:when (and (hash? e)
+                                 (not (dyn-u-snapshot-flag e))
+                                 (not (uh-hallucination? e))
+                                 (sc2-enemy-unit-targetable? e)
+                                 (unit-combat-relevant? e)
+                                 (> (uh-tag e) 0)))
+            e))
+        (define vis-enemy-bldgs
+          (for/list : (Listof Any)
+                    ([b (in-list enemy-buildings)]
+                     #:when (and (hash? b)
+                                 (not (dyn-u-snapshot-flag b))
+                                 (> (uh-tag b) 0)))
+            b))
+        (define all-spotters : (Listof Any)
+          (let ([seen ((inst make-hasheqv Integer Boolean))]
+                [acc : (Listof Any) '()])
+            (define (add-sp! [lst : (Listof Any)]) : Void
+              (for ([u (in-list lst)] #:when (hash? u))
+                (define t (uh-tag u))
+                (unless (and (> t 0) (hash-has-key? seen t))
+                  (when (> t 0) (hash-set! seen t #t))
+                  (set! acc (cons u acc)))))
+            (add-sp! ally-units)
+            (add-sp! spotter-units)
+            (when (frame-perception? fp)
+              (add-sp! (frame-perception-ally-detectors fp))
+              (add-sp! (frame-perception-ally-transports fp))
+              (add-sp! (frame-perception-ally-air-combat fp))
+              (add-sp! (frame-perception-ally-ground-combat fp)))
+            (reverse acc)))
+        (define eff-trade-ratio : Float (safe-fl trade-ratio 1.0))
         (define blink-ht (spell-claims-stalker-blink-ready-frame claims))
         ;; Partition into healthy vs injured Stalkers
         (define healthy-stalkers
@@ -9370,6 +9072,7 @@
         ;; backward right as Pass 2 blinks the whole squad forward!
         (define forward-strike-imminent? : Boolean
           (and allow-forward?
+               (not (eq? posture 'retreat))
                (for/or : Boolean ([e (in-list vis-enemies)])
                  (define rtype (uh-raw-type e))
                  (define cap-air-hv?
@@ -9386,113 +9089,285 @@
                                                   (<= (dist2 (uh-x s) (uh-y s) ex ey) reach-r)))
                               1)
                             min-n))))))
+        ;; Detect whether full-squad downhill cliff escape is active BEFORE Pass 1 so retreating high-ground
+        ;; squads waterfall down the cliff edge together (`6.4..7.6t`) rather than burning Blink on a tiny
+        ;; `2.5t` flat-ground Blink-Back that leaves them stranded on the high-ground plateau!
+        (define hg-stalkers
+          (for/list : (Listof Any)
+                    ([s (in-list stalkers)]
+                     #:when (let ([sz (stalker-entity-terrain-z s)])
+                              (and sz (>= sz 9.5)))) ; physics: >=9.5z high/mid-ground cliff tier above z=8.0 low ground
+            s))
+        (define squad-retreat-or-losing? : Boolean
+          (or (eq? posture 'retreat)
+              (and (> eff-trade-ratio 0.0) (< eff-trade-ratio 0.72)))) ; pro-data: <0.72x losing trade triggers downhill escape
         ;; Pass 1: Injured Stalker Blink-Back (`shields < 25.0` OR `hull-hp < 44.0` OR `total-hp-ratio < 0.55`)
-        ;; Cap defensive Blink-back strictly to 2.5-3.8t behind our healthy back rank (just enough to drop
-        ;; aggro without blinking 8t off-screen!) so Stalkers immediately re-engage into 6.0t firing range.
-        (for ([s (in-list stalkers)])
-          (define tag (uh-tag s))
-          (define ready-f (hash-ref blink-ht tag (lambda () -10000)))
-          (when (>= current-frame ready-f)
-            (define sh (uh-shields s))
-            (define hull-hp (max 0.0 (- (uh-total-hp s) sh)))
-            (define injured?
-              (and (not (and forward-strike-imminent? (>= (uh-total-hp s) 70.0)))
-                   (or (< sh 25.0) (< hull-hp 44.0) (< (uh-hp-ratio s) 0.55))))
-            (when injured?
-              (define ux (uh-x s))
-              (define uy (uh-y s))
-              (define-values (near-e near-d)
-                (for/fold ([be : Any #f] [bd : Float 11.51]) ([e (in-list vis-enemies)])
-                  (define d (dist2 ux uy (uh-x e) (uh-y e)))
-                  (if (< d bd) (values e d) (values be bd))))
-              (when near-e
-                (define ex (uh-x near-e))
-                (define ey (uh-y near-e))
-                ;; Compute retreat vector away from threat and locate our healthy back rank behind us
-                (define raw-dx (- ux ex))
-                (define raw-dy (- uy ey))
-                (define raw-d (max 0.01 (flsqrt (+ (* raw-dx raw-dx) (* raw-dy raw-dy)))))
-                (define away-x (/ raw-dx raw-d))
-                (define away-y (/ raw-dy raw-d))
-                (define-values (h-sx h-sy h-cnt max-back-off)
-                  (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0] [mbo : Float 0.0])
-                            ([hs (in-list healthy-stalkers)]
-                             #:when (and (not (= (uh-tag hs) tag))
-                                         (<= (dist2 ux uy (uh-x hs) (uh-y hs)) 8.0)
-                                         ;; Healthy ally is farther from enemy than we are (behind us!)
-                                         (>= (dist2 (uh-x hs) (uh-y hs) ex ey) (- near-d 0.5))))
-                    (define back-proj (+ (* (- (uh-x hs) ux) away-x) (* (- (uh-y hs) uy) away-y)))
-                    (values (+ sx (uh-x hs)) (+ sy (uh-y hs)) (add1 cnt)
-                            (max mbo (max 0.0 (min 3.0 back-proj))))))
-                (define-values (dir-x dir-y)
-                  (if (> h-cnt 0)
-                      (let* ([hcx (/ h-sx (exact->inexact h-cnt))]
-                             [hcy (/ h-sy (exact->inexact h-cnt))]
-                             [tx (+ hcx (* 2.8 away-x))]
-                             [ty (+ hcy (* 2.8 away-y))]
-                             [vx (- tx ux)]
-                             [vy (- ty uy)]
-                             [vd (max 0.01 (flsqrt (+ (* vx vx) (* vy vy))))])
-                        (if (> (+ (* (/ vx vd) away-x) (* (/ vy vd) away-y)) 0.25)
-                            (values (/ vx vd) (/ vy vd))
-                            (values away-x away-y)))
-                      (values away-x away-y)))
-                ;; Cap landing strictly to 2.5-3.8t behind our back rank (never 8t off-screen!).
-                ;; Waterfall Blink: when close (`near-d <= 4.5t`) with healthy allies behind us and
-                ;; survivable hull (`>= 36 HP`), step tightly `2.2-3.0t` staying `<= 5.8t` from enemy
-                ;; for zero DPS break; otherwise land `2.7-3.4t` behind back rank (`3.4-3.8t` solo).
-                (define step-dist : Float
-                  (cond
-                    [(and (> h-cnt 0) (<= near-d 4.5) (>= hull-hp 36.0))
-                     (max 2.2 (min 3.0 (max 2.2 (- 5.8 near-d))))]
-                    [(> h-cnt 0)
-                     (min 6.0 (+ max-back-off (if (< hull-hp 36.0) 3.4 2.7)))]
-                    [else
-                     (if (< hull-hp 36.0) 3.8 3.4)]))
-                (define bx (clamp-coord (+ ux (* step-dist dir-x))))
-                (define by (clamp-coord (+ uy (* step-dist dir-y))))
-                (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
-                (hash-set! handled-tags tag #t)
-                (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-back) out))))))
-        ;; Pass 1b (L59-P2 `#1481` + L59-P3 flat-ground guard): Downhill / High-Ground Cliff Escape Blink-Out
-        ;; ONLY for isolated high-ground cliff scouts/pairs (`sz >= 10.0`, `local-ally-cnt <= 2`,
-        ;; `2:1+` outnumbered `ecnt >= 2 * local-ally-cnt`, `shields < 35.0`) -- NEVER misfires on
-        ;; normal flat-ground Stalker army fights (`b01`/`b11`/`p08`/`p09`)!
-        (for ([s (in-list stalkers)])
-          (define tag (uh-tag s))
-          (define sz (uh-z s))
-          (when (and sz
-                     (>= sz 10.0)
-                     (not (hash-has-key? handled-tags tag))
-                     (>= current-frame (hash-ref blink-ht tag (lambda () -10000)))
-                     (< (uh-shields s) 35.0))
-            (define ux (uh-x s))
-            (define uy (uh-y s))
-            (define-values (esx esy ecnt)
-              (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0])
-                        ([e (in-list vis-enemies)])
-                (define ez (uh-z e))
-                (if (and ez
-                         (< (abs (- ez sz)) 1.2)
-                         (<= (dist2 ux uy (uh-x e) (uh-y e)) 6.5))
-                    (values (+ sx (uh-x e)) (+ sy (uh-y e)) (add1 cnt))
-                    (values sx sy cnt))))
-            (define local-ally-cnt
-              (for/sum : Integer ([a (in-list stalkers)]
-                                  #:when (<= (dist2 ux uy (uh-x a) (uh-y a)) 6.5))
-                1))
-            (when (and (<= local-ally-cnt 2)
-                       (>= ecnt (* 2 local-ally-cnt)))
-              (define ecx (/ esx (exact->inexact ecnt)))
-              (define ecy (/ esy (exact->inexact ecnt)))
-              (define dx (- ux ecx))
-              (define dy (- uy ecy))
-              (define dn (max 0.01 (flsqrt (+ (* dx dx) (* dy dy)))))
-              (define bx (clamp-coord (+ ux (* 6.5 (/ dx dn)))))
-              (define by (clamp-coord (+ uy (* 6.5 (/ dy dn)))))
-              (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
-              (hash-set! handled-tags tag #t)
-              (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-downhill-escape) out)))))
+        (when (and (pair? vis-enemies)
+                   (not (and squad-retreat-or-losing? (>= (length hg-stalkers) 2))))
+          (for ([s (in-list stalkers)])
+            (define tag (uh-tag s))
+            (define ready-f (hash-ref blink-ht tag (lambda () -10000)))
+            (when (>= current-frame ready-f)
+              (define sh (uh-shields s))
+              (define hull-hp (max 0.0 (- (uh-total-hp s) sh)))
+              (define injured?
+                (and (not (and forward-strike-imminent? (>= (uh-total-hp s) 70.0)))
+                     (or (< sh 25.0) (< hull-hp 44.0) (< (uh-hp-ratio s) 0.55))))
+              (when injured?
+                (define ux (uh-x s))
+                (define uy (uh-y s))
+                (define-values (near-e near-d)
+                  (for/fold ([be : Any #f] [bd : Float 11.51]) ([e (in-list vis-enemies)])
+                    (define d (dist2 ux uy (uh-x e) (uh-y e)))
+                    (if (< d bd) (values e d) (values be bd))))
+                (when near-e
+                  (define ex (uh-x near-e))
+                  (define ey (uh-y near-e))
+                  (define raw-dx (- ux ex))
+                  (define raw-dy (- uy ey))
+                  (define raw-d (max 0.01 (flsqrt (+ (* raw-dx raw-dx) (* raw-dy raw-dy)))))
+                  (define away-x (/ raw-dx raw-d))
+                  (define away-y (/ raw-dy raw-d))
+                  (define-values (h-sx h-sy h-cnt max-back-off)
+                    (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0] [mbo : Float 0.0])
+                              ([hs (in-list healthy-stalkers)]
+                               #:when (and (not (= (uh-tag hs) tag))
+                                           (<= (dist2 ux uy (uh-x hs) (uh-y hs)) 8.0)
+                                           (>= (dist2 (uh-x hs) (uh-y hs) ex ey) (- near-d 0.5))))
+                      (define back-proj (+ (* (- (uh-x hs) ux) away-x) (* (- (uh-y hs) uy) away-y)))
+                      (values (+ sx (uh-x hs)) (+ sy (uh-y hs)) (add1 cnt)
+                              (max mbo (max 0.0 (min 3.0 back-proj))))))
+                  (define-values (dir-x dir-y)
+                    (if (> h-cnt 0)
+                        (let* ([hcx (/ h-sx (exact->inexact h-cnt))]
+                               [hcy (/ h-sy (exact->inexact h-cnt))]
+                               [tx (+ hcx (* 2.8 away-x))]
+                               [ty (+ hcy (* 2.8 away-y))]
+                               [vx (- tx ux)]
+                               [vy (- ty uy)]
+                               [vd (max 0.01 (flsqrt (+ (* vx vx) (* vy vy))))])
+                          (if (> (+ (* (/ vx vd) away-x) (* (/ vy vd) away-y)) 0.25)
+                              (values (/ vx vd) (/ vy vd))
+                              (values away-x away-y)))
+                        (values away-x away-y)))
+                  (define step-dist : Float
+                    (cond
+                      [(and (> h-cnt 0) (<= near-d 4.5) (>= hull-hp 36.0))
+                       (max 2.2 (min 3.0 (max 2.2 (- 5.8 near-d))))]
+                      [(> h-cnt 0)
+                       (min 6.0 (+ max-back-off (if (< hull-hp 36.0) 3.4 2.7)))]
+                      [else
+                       (if (< hull-hp 36.0) 3.8 3.4)]))
+                  (define bx (clamp-coord (+ ux (* step-dist dir-x))))
+                  (define by (clamp-coord (+ uy (* step-dist dir-y))))
+                  (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                  (hash-set! handled-tags tag #t)
+                  (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-back) out)))))))
+        ;; Pass 1b (W73-L2 Full-Squad Downhill Waterfall Escape Blink + Trailing Lip-Advance):
+        ;; Fires when Stalkers on high ground (`sz >= 9.5`) are retreating (`posture = 'retreat`) or in a
+        ;; `< 0.72x` losing plateau trade (with low-ground escape anchor or high cliff), OR for legacy
+        ;; `<= 2` outnumbered cliff scouts (`shields < 35.0`). Never misfires on flat-ground `'commit` fights!
+        (when (pair? hg-stalkers)
+          (define hn (exact->inexact (length hg-stalkers)))
+          (define hcx (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)]) (+ s (uh-x u))) hn))
+          (define hcy (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)]) (+ s (uh-y u))) hn))
+          (define hcz (/ (for/fold ([s : Float 0.0]) ([u (in-list hg-stalkers)])
+                           (+ s (or (stalker-entity-terrain-z u) 10.0)))
+                         hn))
+          (define-values (hg-esx hg-esy hg-ecnt hg-epow)
+            (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0] [ep : Float 0.0])
+                      ([e (in-list vis-enemies)])
+              (define ez (stalker-entity-terrain-z e))
+              (if (and ez
+                       (< (abs (- ez hcz)) 1.35)
+                       (<= (dist2 hcx hcy (uh-x e) (uh-y e)) 11.0))
+                  (values (+ sx (uh-x e)) (+ sy (uh-y e)) (add1 cnt) (+ ep (stalker-enemy-combat-power e)))
+                  (values sx sy cnt ep))))
+          (define hg-spow : Float
+            (for/fold ([sp : Float 0.0]) ([u (in-list hg-stalkers)])
+              (+ sp (max 40.0 (uh-total-hp u)))))
+          (define local-losing-hg? : Boolean
+            (and (> hg-ecnt 0)
+                 (> hg-epow 0.0)
+                 (< (/ hg-spow hg-epow) 0.72))) ; pro-data: <0.72x local plateau power ratio
+          ;; Locate nearest known lower-ground entity (`az <= hcz - 1.5`) within 20.0t to orient downhill drop
+          (define-values (best-low-xy has-low-ground?)
+            (for/fold ([bxy : (Option (Pairof Float Float)) #f] [bd : Float 20.01] #:result (values bxy (not (not bxy))))
+                      ([sp (in-list (append all-spotters vis-enemies))])
+              (define az (stalker-entity-terrain-z sp))
+              (if (and az (<= az (- hcz 1.5)))
+                  (let ([d (dist2 hcx hcy (uh-x sp) (uh-y sp))])
+                    (if (< d bd)
+                        (values (cons (uh-x sp) (uh-y sp)) d)
+                        (values bxy bd)))
+                  (values bxy bd))))
+          (define low-escaped-stalker-cnt : Integer
+            (for/sum : Integer ([s (in-list stalkers)])
+              (define sz0 (stalker-entity-terrain-z s))
+              (if (and sz0 (<= sz0 (- hcz 1.5))) 1 0)))
+          (define full-squad-downhill-go? : Boolean
+            (and (or (eq? posture 'retreat)
+                     (and (or squad-retreat-or-losing? local-losing-hg?)
+                          (or has-low-ground? (>= hcz 11.5) (not (not retreat-anchor-xy)))))
+                 (or (> hg-ecnt 0) has-low-ground? (eq? posture 'retreat))))
+          (cond
+            [full-squad-downhill-go?
+             ;; Compute downhill escape axis (`esc-ux, esc-uy`): prefer known lower-ground anchor,
+             ;; else retreat-anchor blended away from pursuing plateau enemies, else away from enemies.
+             (define-values (away-ux away-uy)
+               (if (> hg-ecnt 0)
+                   (let* ([ecx (/ hg-esx (exact->inexact hg-ecnt))]
+                          [ecy (/ hg-esy (exact->inexact hg-ecnt))]
+                          [dx (- hcx ecx)]
+                          [dy (- hcy ecy)]
+                          [dn (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))])
+                     (values (/ dx dn) (/ dy dn)))
+                   (if retreat-anchor-xy
+                       (let* ([rx (safe-fl (car retreat-anchor-xy) hcx)]
+                              [ry (safe-fl (cdr retreat-anchor-xy) hcy)]
+                              [dx (- rx hcx)]
+                              [dy (- ry hcy)]
+                              [dn (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))])
+                         (values (/ dx dn) (/ dy dn)))
+                       (values -1.0 0.0))))
+             (define-values (esc-ux esc-uy)
+               (cond
+                 [best-low-xy
+                  (let* ([lx (car best-low-xy)]
+                         [ly (cdr best-low-xy)]
+                         [dx (- lx hcx)]
+                         [dy (- ly hcy)]
+                         [dn (max 0.01 (flsqrt (+ (* dx dx) (* dy dy))))])
+                    (values (/ dx dn) (/ dy dn)))]
+                 [retreat-anchor-xy
+                  (let* ([rx (safe-fl (car retreat-anchor-xy) hcx)]
+                         [ry (safe-fl (cdr retreat-anchor-xy) hcy)]
+                         [rdx (- rx hcx)]
+                         [rdy (- ry hcy)]
+                         [rdn (max 0.01 (flsqrt (+ (* rdx rdx) (* rdy rdy))))]
+                         [rux (/ rdx rdn)]
+                         [ruy (/ rdy rdn)]
+                         [bx0 (+ (* 0.55 away-ux) (* 0.45 rux))]
+                         [by0 (+ (* 0.55 away-uy) (* 0.45 ruy))]
+                         [bn (max 0.01 (flsqrt (+ (* bx0 bx0) (* by0 by0))))])
+                    (if (> (+ (* (/ bx0 bn) away-ux) (* (/ by0 bn) away-uy)) 0.15)
+                        (values (/ bx0 bn) (/ by0 bn))
+                        (values away-ux away-uy)))]
+                 [else (values away-ux away-uy)]))
+             (define esc-px (- esc-uy))
+             (define esc-py esc-ux)
+             (define hg-ready
+               (for/list : (Listof Any)
+                         ([s (in-list hg-stalkers)]
+                          #:when (and (not (hash-has-key? handled-tags (uh-tag s)))
+                                      (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))))
+                 s))
+             (when (pair? hg-ready)
+               ;; Project onto `esc-u` so frontmost Stalkers closest to the downhill edge blink first,
+               ;; while deep plateau Stalkers (> 4.2t behind front lip) cascade forward to the lip!
+               (define max-esc-proj : Float
+                 (for/fold ([mp : Float -1.0e9]) ([s (in-list hg-ready)])
+                   (max mp (+ (* (- (uh-x s) hcx) esc-ux) (* (- (uh-y s) hcy) esc-uy)))))
+               (define lip-x : Float
+                 (if best-low-xy
+                     (clamp-coord (- (car best-low-xy) (* 2.4 esc-ux)))
+                     (clamp-coord (+ hcx (* (+ max-esc-proj 1.2) esc-ux)))))
+               (define lip-y : Float
+                 (if best-low-xy
+                     (clamp-coord (- (cdr best-low-xy) (* 2.4 esc-uy)))
+                     (clamp-coord (+ hcy (* (+ max-esc-proj 1.2) esc-uy)))))
+               (define-values (dh-blinkers dh-trailers)
+                 (for/fold ([bs : (Listof Any) '()] [ts : (Listof Any) '()]
+                            #:result (values (reverse bs) (reverse ts)))
+                           ([s (in-list hg-ready)])
+                   (define behind-lip
+                     (+ (* (- lip-x (uh-x s)) esc-ux)
+                        (* (- lip-y (uh-y s)) esc-uy)))
+                   ;; Stalkers within <= 4.2t of the downhill cliff lip can clear the cliff in one 7.5t Blink;
+                   ;; Stalkers 4.2..10.5t back behind the lip advance to the lip first when low ground is known!
+                   (if (and best-low-xy (> behind-lip 4.2) (<= behind-lip 10.5))
+                       (values bs (cons s ts))
+                       (values (cons s bs) ts))))
+               (define sorted-dh
+                 (sort dh-blinkers
+                       (lambda ([a : Any] [b : Any])
+                         (define la (+ (* (- (uh-x a) hcx) esc-px) (* (- (uh-y a) hcy) esc-py)))
+                         (define lb (+ (* (- (uh-x b) hcx) esc-px) (* (- (uh-y b) hcy) esc-py)))
+                         (or (< la lb) (and (= la lb) (< (uh-tag a) (uh-tag b)))))))
+               (define n-dh (length sorted-dh))
+               (for ([s (in-list sorted-dh)]
+                     [idx (in-naturals)])
+                 (define tag (uh-tag s))
+                 (define ux (uh-x s))
+                 (define uy (uh-y s))
+                 (define lat-off (stalker-fanned-wing-offset idx n-dh))
+                 (define goal-x
+                   (if best-low-xy
+                       (clamp-coord (+ lip-x (* 3.4 esc-ux) (* lat-off esc-px)))
+                       (clamp-coord (+ ux (* 6.8 esc-ux) (* (* 0.55 lat-off) esc-px)))))
+                 (define goal-y
+                   (if best-low-xy
+                       (clamp-coord (+ lip-y (* 3.4 esc-uy) (* lat-off esc-py)))
+                       (clamp-coord (+ uy (* 6.8 esc-uy) (* (* 0.55 lat-off) esc-py)))))
+                 (define dg (dist2 ux uy goal-x goal-y))
+                 (define-values (bx by)
+                   (if (<= dg STALKER-BLINK-MAX-RANGE)
+                       (values goal-x goal-y)
+                       (let ([r (/ STALKER-BLINK-MAX-RANGE (max 0.01 dg))])
+                         (values (clamp-coord (+ ux (* (- goal-x ux) r)))
+                                 (clamp-coord (+ uy (* (- goal-y uy) r)))))))
+                 (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                 (hash-set! handled-tags tag #t)
+                 (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-downhill-escape) out)))
+               (when (and include-waterfall-moves?
+                          (pair? dh-trailers)
+                          (or (pair? sorted-dh) (> low-escaped-stalker-cnt 0)))
+                 (define n-tr (length dh-trailers))
+                 (for ([s (in-list dh-trailers)]
+                       [idx (in-naturals)])
+                   (define tag (uh-tag s))
+                   (define lat (* 0.45 (stalker-fanned-wing-offset idx n-tr)))
+                   (define mx (clamp-coord (+ lip-x (* -0.5 esc-ux) (* lat esc-px))))
+                   (define my (clamp-coord (+ lip-y (* -0.5 esc-uy) (* lat esc-py))))
+                   (hash-set! handled-tags tag #t)
+                   (set! out (cons (spell-directive tag 'stalker 'move 'move 0 mx my 'stalker-waterfall-lip-advance) out)))))]
+            [else
+             ;; Legacy Pass 1b: isolated <= 2 high-ground cliff scouts outnumbered >= 2:1 with shields < 35.0
+             (for ([s (in-list hg-stalkers)])
+               (define tag (uh-tag s))
+               (define sz (stalker-entity-terrain-z s))
+               (when (and sz
+                          (>= sz 10.0)
+                          (not (hash-has-key? handled-tags tag))
+                          (>= current-frame (hash-ref blink-ht tag (lambda () -10000)))
+                          (< (uh-shields s) 35.0))
+                 (define ux (uh-x s))
+                 (define uy (uh-y s))
+                 (define-values (esx esy ecnt)
+                   (for/fold ([sx : Float 0.0] [sy : Float 0.0] [cnt : Integer 0])
+                             ([e (in-list vis-enemies)])
+                     (define ez (stalker-entity-terrain-z e))
+                     (if (and ez
+                              (< (abs (- ez sz)) 1.2)
+                              (<= (dist2 ux uy (uh-x e) (uh-y e)) 6.5))
+                         (values (+ sx (uh-x e)) (+ sy (uh-y e)) (add1 cnt))
+                         (values sx sy cnt))))
+                 (define local-ally-cnt
+                   (for/sum : Integer ([a (in-list stalkers)]
+                                       #:when (<= (dist2 ux uy (uh-x a) (uh-y a)) 6.5))
+                     1))
+                 (when (and (<= local-ally-cnt 2)
+                            (>= ecnt (* 2 local-ally-cnt)))
+                   (define ecx (/ esx (exact->inexact ecnt)))
+                   (define ecy (/ esy (exact->inexact ecnt)))
+                   (define dx (- ux ecx))
+                   (define dy (- uy ecy))
+                   (define dn (max 0.01 (flsqrt (+ (* dx dx) (* dy dy)))))
+                   (define bx (clamp-coord (+ ux (* 6.5 (/ dx dn)))))
+                   (define by (clamp-coord (+ uy (* 6.5 (/ dy dn)))))
+                   (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                   (hash-set! handled-tags tag #t)
+                   (set! out (cons (spell-directive tag 'stalker 'blink 'point 0 bx by 'stalker-blink-downhill-escape) out)))))]))
         ;; Pass 2: Coordinated Blink-Forward Snipe (`>= 5` vs ground HV or `>= 4` vs capital air HV)
         (define ready-healthy
           (for/list : (Listof Any)
@@ -9501,28 +9376,43 @@
                                  (>= (uh-total-hp s) 75.0) ; governor-param: >=75 EHP forward-Blink Stalker threshold
                                  (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))))
             s))
-        (when (and allow-forward? (>= (length ready-healthy) 4)) ; pro-data: >=4 Stalker cohort forward-Blink floor
+        (when (and allow-forward?
+                   (not (eq? posture 'retreat))
+                   (pair? vis-enemies)
+                   (>= (length ready-healthy) 4)) ; pro-data: >=4 Stalker cohort forward-Blink floor
           (define rn (exact->inexact (length ready-healthy)))
           (define scx (/ (for/fold ([s : Float 0.0]) ([u (in-list ready-healthy)]) (+ s (uh-x u))) rn))
           (define scy (/ (for/fold ([s : Float 0.0]) ([u (in-list ready-healthy)]) (+ s (uh-y u))) rn))
+          (define scz-opt : (Option Float)
+            (let ([zs (filter real? (map stalker-entity-terrain-z ready-healthy))])
+              (if (null? zs)
+                  #f
+                  (/ (for/fold ([s : Float 0.0]) ([z (in-list zs)]) (+ s z))
+                     (exact->inexact (length zs))))))
           ;; Find highest-priority high-value siege/splash/capital target within strike scan range
-          ;; (use `uh-raw-type` first so `'siege-tank-sieged` and `'liberator-ag` aren't canonicalized!)
+          ;; (skip uphill ground HV targets `ez - scz >= 1.5` here so Pass 2b handles cliff waterfall Blink
+          ;; with spotter validation and trailing-row lip advance!)
           (define best-hv : Any
             (for/fold ([bt : Any #f] [bsc : Float 0.0] #:result bt)
                       ([e (in-list vis-enemies)])
               (define raw-et (uh-raw-type e))
               (define cap-air-e?
                 (and (memq raw-et '(tempest battlecruiser carrier brood-lord broodlord liberator-ag)) #t))
-              (define max-scan-d (if cap-air-e? 14.8 13.5)) ; physics: 14.8t covers range-14 Tempest standoff
-              (define pri0 (stalker-snipe-hv-priority raw-et))
-              (define pri (if (> pri0 0.0) pri0 (stalker-snipe-hv-priority (uh-type e))))
-              (if (> pri 0.0)
-                  (let ([d (dist2 scx scy (uh-x e) (uh-y e))])
-                    (if (<= d max-scan-d)
-                        (let ([sc (- pri (* 4.0 d) (* 0.05 (uh-total-hp e)))])
-                          (if (> sc bsc) (values e sc) (values bt bsc)))
-                        (values bt bsc)))
-                  (values bt bsc))))
+              (define ez0 (stalker-entity-terrain-z e))
+              (define uphill-gnd-hv?
+                (and (not cap-air-e?) scz-opt ez0 (>= (- ez0 scz-opt) 1.5)))
+              (if uphill-gnd-hv?
+                  (values bt bsc)
+                  (let* ([max-scan-d (if cap-air-e? 14.8 13.5)] ; physics: 14.8t covers range-14 Tempest standoff
+                         [pri0 (stalker-snipe-hv-priority raw-et)]
+                         [pri (if (> pri0 0.0) pri0 (stalker-snipe-hv-priority (uh-type e)))])
+                    (if (> pri 0.0)
+                        (let ([d (dist2 scx scy (uh-x e) (uh-y e))])
+                          (if (<= d max-scan-d)
+                              (let ([sc (- pri (* 4.0 d) (* 0.05 (uh-total-hp e)))])
+                                (if (> sc bsc) (values e sc) (values bt bsc)))
+                              (values bt bsc)))
+                        (values bt bsc))))))
           (when best-hv
             (define hv-x (uh-x best-hv))
             (define hv-y (uh-y best-hv))
@@ -9530,9 +9420,6 @@
             (define hv-type (uh-raw-type best-hv))
             (define cap-air-hv?
               (and (memq hv-type '(tempest battlecruiser carrier brood-lord broodlord liberator-ag)) #t))
-            ;; Evaluate centroid reach on the core strike Stalkers (`<= strike-max-d`) so trailing
-            ;; back-row Stalkers (`11.6..16.5t`) NEVER drag the squad centroid out of strike range
-            ;; and abort the whole squad's forward snipe!
             (define strike-max-d : Float
               (cond [(eq? hv-type 'siege-tank-sieged) 11.6]
                     [(eq? hv-type 'colossus) 11.2]
@@ -9580,9 +9467,6 @@
             (when (and (>= n-strike min-strike-n)
                        (<= local-enemy-cnt (* n-strike 2))
                        tank-overlap-safe?)
-              ;; Once core strike squad approves the forward snipe, bring ALL remaining Blink-ready
-              ;; Stalkers in the same squad (`total-hp >= 70.0`, `<= join-max-d` of HV target) into the
-              ;; forward Blink so trailing back-row Stalkers never get left behind out of range!
               (define join-max-d : Float (if cap-air-hv? 16.5 15.5)) ; physics: 16.5t back-row Stalker join window
               (define all-join-stalkers : (Listof Any)
                 (for/list : (Listof Any)
@@ -9593,9 +9477,6 @@
                                        (<= (dist2 (uh-x s) (uh-y s) hv-x hv-y) join-max-d)))
                   s))
               (define n-join (length all-join-stalkers))
-              ;; Fan forward-blinking Stalkers across a surround arc around the centroid ray
-              ;; (sorted laterally to prevent path crossings), landing at 1.25t Tank deadzone
-              ;; or 2.6t wide anti-splash arc on Colossus!
               (define land-r : Float
                 (cond [(eq? hv-type 'siege-tank-sieged) 1.25]
                       [(eq? hv-type 'colossus) 2.6]
@@ -9628,7 +9509,6 @@
                 (define goal-x (clamp-coord (+ hv-x (* land-r (flcos ang)))))
                 (define goal-y (clamp-coord (+ hv-y (* land-r (flsin ang)))))
                 (define d-goal (dist2 ux uy goal-x goal-y))
-                ;; Only blink forward if not already inside landing ring (`d > land-r + 1.5`)
                 (when (> (dist2 ux uy hv-x hv-y) (+ land-r 1.5))
                   (define-values (bx by)
                     (if (<= d-goal STALKER-BLINK-MAX-RANGE)
@@ -9639,66 +9519,213 @@
                   (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
                   (hash-set! handled-tags tag #t)
                   (set! out (cons (spell-directive tag 'stalker 'blink 'point hv-tag bx by 'stalker-blink-forward-snipe) out)))))))
-        ;; Pass 2b (L59-P2 `#1481`): Coordinated Uphill Cliff Blink-In when High-Ground Vision is Live!
-        ;; When `>= 3` Blink-ready healthy Stalkers sit below visible uphill enemies (`ez - sz >= 1.5`)
-        ;; within `<= 9.5t` and local enemy count is manageable (`<= 2 * n-uphill`), Blink onto the plateau!
-        (when allow-forward?
-          (define uphill-ready
+        ;; Pass 2b (W73-L2 True Sequential Spotter-Guided Uphill Waterfall Blink + Fanned Rim Arc + Lip-Advance):
+        ;; 1. Works on BOTH undefended/flank high-ground cliff rims (`z_dest - z_self >= 1.5`) revealed by any
+        ;;    friendly air/high-ground spotter (`observer`, `warp-prism`, `warp-prism-phasing`, `oracle`, `phoenix`,
+        ;;    `hallucination`, or already-blinked allied HG Stalker) AND defended high-ground targets when local
+        ;;    high-ground vision is live and destination local enemy power `<= 1.05 * squad_power`.
+        ;; 2. Fans landing slots across Left/Right wings (`+/- 1.2..2.8t` lateral spread, leaving the central
+        ;;    `[-1.2, +1.2]` cliff-lip entry corridor open!) so front Stalkers never body-block rear Stalkers.
+        ;; 3. Cascades trailing Blink-ready rows (`3.5..9.5t` behind the cliff lip, beyond `7.95t` Blink reach)
+        ;;    forward to the cliff lip (`Move 16`, `'stalker-waterfall-lip-advance`) and counts already-blinked
+        ;;    HG Stalkers toward cohort completion so multi-row squads reach 100% plateau completion!
+        (when (and allow-forward? (not (eq? posture 'retreat)))
+          (define z-stalkers
             (for/list : (Listof Any)
                       ([s (in-list stalkers)]
                        #:when (and (not (hash-has-key? handled-tags (uh-tag s)))
-                                   (uh-z s)
-                                   (>= (uh-total-hp s) 85.0)
-                                   (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000)))))
+                                   (stalker-entity-terrain-z s)))
               s))
-          (when (>= (length uphill-ready) 3)
-            (define rn (exact->inexact (length uphill-ready)))
-            (define scx (/ (for/fold ([s : Float 0.0]) ([u (in-list uphill-ready)]) (+ s (uh-x u))) rn))
-            (define scy (/ (for/fold ([s : Float 0.0]) ([u (in-list uphill-ready)]) (+ s (uh-y u))) rn))
-            (define scz (/ (for/fold ([s : Float 0.0]) ([u (in-list uphill-ready)]) (+ s (or (uh-z u) 0.0))) rn))
-            (define uphill-tgt : Any
-              (for/fold ([bt : Any #f] [bd : Float 9.51] #:result bt)
-                        ([e (in-list vis-enemies)])
-                (define ez (uh-z e))
-                (if (and ez (>= (- ez scz) 1.5))
-                    (let ([d (dist2 scx scy (uh-x e) (uh-y e))])
-                      (if (< d bd) (values e d) (values bt bd)))
-                    (values bt bd))))
-            (when uphill-tgt
-              (define tx (uh-x uphill-tgt))
-              (define ty (uh-y uphill-tgt))
-              (define ttag (uh-tag uphill-tgt))
-              (define in-range-uphill
-                (for/list : (Listof Any)
-                          ([s (in-list uphill-ready)]
-                           #:when (and (let ([sz (uh-z s)] [ez (uh-z uphill-tgt)])
-                                         (and sz ez (>= (- ez sz) 1.5)))
-                                       (<= (dist2 (uh-x s) (uh-y s) tx ty) 9.5)))
-                  s))
-              (define n-up (length in-range-uphill))
-              (define local-e-cnt
-                (for/sum : Integer ([e (in-list vis-enemies)]
-                                    #:when (and (not (memq (uh-type e)
-                                                           '(scv probe drone mule overlord overseer observer
-                                                             larva egg medivac warp-prism warp-prism-phasing)))
-                                                (<= (dist2 tx ty (uh-x e) (uh-y e)) 9.5)))
-                  1))
-              (when (and (>= n-up 3) (<= local-e-cnt (* n-up 2)))
-                (for ([s (in-list in-range-uphill)]
-                      [idx (in-naturals)])
-                  (define tag (uh-tag s))
-                  (define ux (uh-x s))
-                  (define uy (uh-y s))
-                  (define dx (- tx ux))
-                  (define dy (- ty uy))
-                  (define d (max 0.01 (flsqrt (+ (* dx dx) (* dy dy)))))
-                  ;; Land onto the high ground (`min(STALKER-BLINK-MAX-RANGE, max(3.5, d - 2.0))`)
-                  ;; with small lateral spread so Stalkers don't stack on one tile!
-                  (define step (min STALKER-BLINK-MAX-RANGE (max 3.5 (- d 2.0))))
-                  (define lat (* (exact->inexact (- (modulo idx 3) 1)) 0.65))
-                  (define bx (clamp-coord (+ ux (* step (/ dx d)) (* lat (/ (- dy) d)))))
-                  (define by (clamp-coord (+ uy (* step (/ dy d)) (* lat (/ dx d)))))
-                  (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
-                  (hash-set! handled-tags tag #t)
-                  (set! out (cons (spell-directive tag 'stalker 'blink 'point ttag bx by 'stalker-blink-uphill-in) out)))))))
+          (when (pair? z-stalkers)
+            (define min-sz : Float
+              (for/fold ([mz : Float 999.0]) ([s (in-list z-stalkers)])
+                (min mz (or (stalker-entity-terrain-z s) 999.0))))
+            (define low-ready
+              (for/list : (Listof Any)
+                        ([s (in-list z-stalkers)]
+                         #:when (let ([sz (or (stalker-entity-terrain-z s) 999.0)])
+                                  (and (< (- sz min-sz) 1.2)
+                                       (>= (uh-total-hp s) 70.0) ; governor-param: >=70 EHP uphill Blink Stalker floor
+                                       (>= current-frame (hash-ref blink-ht (uh-tag s) (lambda () -10000))))))
+                s))
+            (when (pair? low-ready)
+              (define ln (exact->inexact (length low-ready)))
+              (define lcx (/ (for/fold ([s : Float 0.0]) ([u (in-list low-ready)]) (+ s (uh-x u))) ln))
+              (define lcy (/ (for/fold ([s : Float 0.0]) ([u (in-list low-ready)]) (+ s (uh-y u))) ln))
+              (define lcz (/ (for/fold ([s : Float 0.0]) ([u (in-list low-ready)])
+                               (+ s (or (stalker-entity-terrain-z u) min-sz)))
+                             ln))
+              ;; Candidate 1: Friendly high-ground spotters (`sp_z - lcz >= 1.5`) within <= 14.0t of low-ground Stalkers
+              (define-values (best-sp-x best-sp-y best-sp-z best-sp-found? best-sp-sc)
+                (for/fold ([bx : Float 0.0] [by : Float 0.0] [bz : Float 0.0] [bf? : Boolean #f] [bsc : Float 1.0e9])
+                          ([sp (in-list all-spotters)]
+                           #:when (and (hash? sp)
+                                       (not (dyn-u-snapshot-flag sp))))
+                  (define spz (stalker-entity-terrain-z sp))
+                  (if (and spz (>= (- spz lcz) 1.5))
+                      (let* ([spx (uh-x sp)]
+                             [spy (uh-y sp)]
+                             [dc (dist2 lcx lcy spx spy)]
+                             [dv (for/fold ([md : Float dc]) ([s (in-list low-ready)])
+                                   (min md (dist2 (uh-x s) (uh-y s) spx spy)))])
+                        (if (<= dv 12.5) ; physics: <=12.5t vanguard-to-spotter cliff waterfall reach
+                            (let* ([obj-pen
+                                    (if push-target-xy
+                                        (* 0.35 (dist2 spx spy
+                                                       (safe-fl (car push-target-xy) spx)
+                                                       (safe-fl (cdr push-target-xy) spy)))
+                                        0.0)]
+                                   ;; Prefer dedicated air/hallucination spotters slightly ahead of already-blinked Stalkers
+                                   [sp-bonus (if (eq? (uh-type sp) 'stalker) 1.5 0.0)]
+                                   [sc (+ dv (* 0.25 dc) obj-pen sp-bonus)])
+                              (if (< sc bsc)
+                                  (values spx spy spz #t sc)
+                                  (values bx by bz bf? bsc)))
+                            (values bx by bz bf? bsc)))
+                      (values bx by bz bf? bsc))))
+              ;; Candidate 2: Visible uphill enemy unit or structure (`ez - lcz >= 1.5`) within <= 12.0t
+              (define-values (best-eu-x best-eu-y best-eu-z best-eu-tag best-eu-found?)
+                (for/fold ([bx : Float 0.0] [by : Float 0.0] [bz : Float 0.0] [bt : Integer 0]
+                           [bf? : Boolean #f] [bd : Float 12.01]
+                           #:result (values bx by bz bt bf?))
+                          ([e (in-list (if (null? vis-enemy-bldgs) vis-enemies (append vis-enemies vis-enemy-bldgs)))])
+                  (define ez (stalker-entity-terrain-z e))
+                  (if (and ez (not (uh-flying? e)) (>= (- ez lcz) 1.5))
+                      (let ([dv (for/fold ([md : Float 999.0]) ([s (in-list low-ready)])
+                                  (min md (dist2 (uh-x s) (uh-y s) (uh-x e) (uh-y e))))])
+                        (if (< dv bd)
+                            (values (uh-x e) (uh-y e) ez (uh-tag e) #t dv)
+                            (values bx by bz bt bf? bd)))
+                      (values bx by bz bt bf? bd))))
+              (define use-enemy-anchor?
+                (and best-eu-found?
+                     (or (not best-sp-found?)
+                         (<= (dist2 best-sp-x best-sp-y best-eu-x best-eu-y) 8.5))))
+              (define anc-found? (or best-sp-found? best-eu-found?))
+              (when anc-found?
+                (define anc-x : Float (if use-enemy-anchor? best-eu-x best-sp-x))
+                (define anc-y : Float (if use-enemy-anchor? best-eu-y best-sp-y))
+                (define anc-z : Float (if use-enemy-anchor? best-eu-z best-sp-z))
+                (define anc-tag : Integer (if use-enemy-anchor? best-eu-tag 0))
+                ;; Forward unit vector from low-ground Stalkers across the cliff onto the high-ground plateau
+                (define raw-fdx (- anc-x lcx))
+                (define raw-fdy (- anc-y lcy))
+                (define raw-fd (max 0.01 (flsqrt (+ (* raw-fdx raw-fdx) (* raw-fdy raw-fdy)))))
+                (define fdx (/ raw-fdx raw-fd))
+                (define fdy (/ raw-fdy raw-fd))
+                (define pdx (- fdy))
+                (define pdy fdx)
+                ;; Vanguard low-ground Stalker distance to high-ground anchor
+                (define d-front : Float
+                  (for/fold ([md : Float raw-fd]) ([s (in-list low-ready)])
+                    (min md (dist2 (uh-x s) (uh-y s) anc-x anc-y))))
+                ;; Estimate low-ground cliff lip (`lip-x, lip-y`) and high-ground rim center (`rim-x, rim-y`)
+                (define lip-backoff : Float (min 3.0 (max 1.3 (* 0.45 d-front))))
+                (define lip-x : Float (clamp-coord (- anc-x (* lip-backoff fdx))))
+                (define lip-y : Float (clamp-coord (- anc-y (* lip-backoff fdy))))
+                (define rim-x : Float
+                  (if use-enemy-anchor?
+                      (clamp-coord (- anc-x (* (min 2.1 (* 0.32 d-front)) fdx)))
+                      (clamp-coord (+ lip-x (* 2.4 fdx)))))
+                (define rim-y : Float
+                  (if use-enemy-anchor?
+                      (clamp-coord (- anc-y (* (min 2.1 (* 0.32 d-front)) fdy)))
+                      (clamp-coord (+ lip-y (* 2.4 fdy)))))
+                ;; Require local high-ground vision at `(rim-x, rim-y)` (friendly air/HG spotter, active scan/revelation,
+                ;; or visible uphill enemy within <= 2.6t revealing its own cliff-rim firing tile).
+                (define rim-revealed? : Boolean
+                  (or (high-ground-landing-revealed? rim-x rim-y anc-z all-spotters effects)
+                      (and use-enemy-anchor? (<= (dist2 rim-x rim-y best-eu-x best-eu-y) 2.65))))
+                ;; Count allied Stalkers already on the high-ground plateau within 12.5t of `(rim-x, rim-y)`
+                (define hg-allied-stalkers
+                  (for/list : (Listof Any)
+                            ([a (in-list ally-units)]
+                             #:when (and (hash? a)
+                                         (eq? (uh-type a) 'stalker)
+                                         (not (uh-hallucination? a))
+                                         (let ([az (stalker-entity-terrain-z a)])
+                                           (and az
+                                                (>= az (- anc-z 0.85))
+                                                (<= (dist2 (uh-x a) (uh-y a) rim-x rim-y) 12.5)))))
+                    a))
+                (define nearby-low-ready
+                  (for/list : (Listof Any)
+                            ([s (in-list low-ready)]
+                             #:when (<= (dist2 (uh-x s) (uh-y s) lip-x lip-y) 11.0))
+                    s))
+                ;; Compare destination local high-ground enemy power vs full participating Stalker cohort power
+                (define dest-enemy-power : Float
+                  (for/fold ([ep : Float 0.0]) ([e (in-list vis-enemies)])
+                    (define ez (stalker-entity-terrain-z e))
+                    (if (and (or (not ez) (>= ez (- anc-z 1.0)))
+                             (<= (dist2 rim-x rim-y (uh-x e) (uh-y e)) 9.5))
+                        (+ ep (stalker-enemy-combat-power e))
+                        ep)))
+                (define cohort-stalkers (append nearby-low-ready hg-allied-stalkers))
+                (define squad-power : Float
+                  (for/fold ([sp : Float 0.0]) ([s (in-list cohort-stalkers)])
+                    (+ sp (max 50.0 (uh-total-hp s)))))
+                (define total-cohort-n : Integer (length cohort-stalkers))
+                (define cohort-size-ok? : Boolean
+                  (or (>= total-cohort-n 3)
+                      (and (>= total-cohort-n 1) (<= dest-enemy-power 1.0))))
+                (when (and rim-revealed?
+                           cohort-size-ok?
+                           (<= dest-enemy-power (* 1.05 squad-power)))
+                  ;; Sort low-ground ready Stalkers laterally so fanned wing slots never cross paths
+                  (define sorted-low
+                    (sort nearby-low-ready
+                          (lambda ([a : Any] [b : Any])
+                            (define la (+ (* (- (uh-x a) rim-x) pdx) (* (- (uh-y a) rim-y) pdy)))
+                            (define lb (+ (* (- (uh-x b) rim-x) pdx) (* (- (uh-y b) rim-y) pdy)))
+                            (or (< la lb) (and (= la lb) (< (uh-tag a) (uh-tag b)))))))
+                  (define n-low (length sorted-low))
+                  ;; First classify which Stalkers can reach their fanned plateau slot within <= 7.95t Blink range
+                  ;; vs trailing rows 3.5..9.5t behind the lip that must step forward to the lip first!
+                  (define blink-candidates : (Listof (Vector Any Float Float Float)) '())
+                  (define trail-candidates : (Listof Any) '())
+                  (for ([s (in-list sorted-low)]
+                        [idx (in-naturals)])
+                    (define ux (uh-x s))
+                    (define uy (uh-y s))
+                    (define lat-off (stalker-fanned-wing-offset idx n-low))
+                    (define depth-step : Float (if (even? idx) 0.75 0.0))
+                    (define gx (clamp-coord (+ rim-x (* depth-step fdx) (* lat-off pdx))))
+                    (define gy (clamp-coord (+ rim-y (* depth-step fdy) (* lat-off pdy))))
+                    (define dg (dist2 ux uy gx gy))
+                    ;; Fallback closer rim slot (`1.65t` past lip + lateral wing) before declaring out-of-range
+                    (define gx-near (clamp-coord (+ lip-x (* 1.65 fdx) (* lat-off pdx))))
+                    (define gy-near (clamp-coord (+ lip-y (* 1.65 fdy) (* lat-off pdy))))
+                    (define dg-near (dist2 ux uy gx-near gy-near))
+                    (cond
+                      [(<= dg STALKER-BLINK-MAX-RANGE)
+                       (set! blink-candidates (cons (vector s gx gy lat-off) blink-candidates))]
+                      [(<= dg-near STALKER-BLINK-MAX-RANGE)
+                       (set! blink-candidates (cons (vector s gx-near gy-near lat-off) blink-candidates))]
+                      [else
+                       (define d-lip (dist2 ux uy lip-x lip-y))
+                       (when (and (>= d-lip 1.2) (<= d-lip 10.5)) ; physics: covers 3.5..9.5t trailing waterfall rows
+                         (set! trail-candidates (cons s trail-candidates)))]))
+                  (define blink-vec-list (reverse blink-candidates))
+                  (define trail-list (reverse trail-candidates))
+                  (for ([bv (in-list blink-vec-list)])
+                    (define s (vector-ref bv 0))
+                    (define bx (vector-ref bv 1))
+                    (define by (vector-ref bv 2))
+                    (define tag (uh-tag s))
+                    (hash-set! blink-ht tag (+ current-frame STALKER-BLINK-COOLDOWN-FRAMES))
+                    (hash-set! handled-tags tag #t)
+                    (set! out (cons (spell-directive tag 'stalker 'blink 'point anc-tag bx by 'stalker-blink-uphill-in) out)))
+                  (when (and include-waterfall-moves?
+                             (pair? trail-list)
+                             (or (pair? blink-vec-list) (pair? hg-allied-stalkers)))
+                    (define n-tr (length trail-list))
+                    (for ([s (in-list trail-list)]
+                          [idx (in-naturals)])
+                      (define tag (uh-tag s))
+                      (define lat (* 0.45 (stalker-fanned-wing-offset idx n-tr)))
+                      (define mx (clamp-coord (+ lip-x (* -0.55 fdx) (* lat pdx))))
+                      (define my (clamp-coord (+ lip-y (* -0.55 fdy) (* lat pdy))))
+                      (hash-set! handled-tags tag #t)
+                      (set! out (cons (spell-directive tag 'stalker 'move 'move 0 mx my 'stalker-waterfall-lip-advance) out)))))))))
         (reverse out)])]))

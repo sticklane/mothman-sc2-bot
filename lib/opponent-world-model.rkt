@@ -134,9 +134,7 @@
          owm-or-fp-enemy-count
          owm-bilateral-attrition
          owm-learned-state-prediction
-         integrate-opponent-economy
          integrate-opponent-economy/rates
-         ally-sees-point?
          make-opponent-world-model
          reset-opponent-world-model!
          free-summon-unit-sym?
@@ -1189,11 +1187,6 @@
                 b g eff-g sat-cap opt-rate mule-bonus
                 (or saved-chk? (= s s-chk-target)))))))
 
-(define (integrate-opponent-economy enemy-race frame base-ready-frames geyser-entries workers-killed)
-  (define-values (cum-m final-gas cum-g-unobs eff-w w-born _min-rate _gas-rate)
-    (integrate-opponent-economy/rates enemy-race frame base-ready-frames geyser-entries workers-killed))
-  (values cum-m final-gas cum-g-unobs eff-w w-born))
-
 ;; -----------------------------------------------------------------------------
 ;; 4. Main Step Update (`step-opponent-world-model!`)
 ;; -----------------------------------------------------------------------------
@@ -1236,27 +1229,6 @@
          (let ([pidx (+ ix (* (if yflip? (- h 1 iy) iy) w))])
            (if (< pidx (bytes-length data)) (bytes-ref data pidx) 0))
          0)]))
-
-(define (ally-sees-point? ally-units px py [r2 81.0] [pad-z #f] [vis-grid #f])
-  (if (and vis-grid (struct? vis-grid))
-      (= (sc2-image-grid-vis-ref vis-grid (inexact->exact (floor px)) (inexact->exact (floor py))) 2) ; physics: 2 = Visible
-      (let ([max-r2 (exact->inexact r2)])
-        (for/or ([u (in-list ally-units)])
-          (and (hash? u)
-               (let* ([fly? (ally-unit-flying-for-sight? u)]
-                      [uz (hash-ref u 'z #f)]
-                      [elev-ok?
-                       (or fly?
-                           (not (real? pad-z))
-                           (not (real? uz))
-                           (>= (exact->inexact uz) (- (exact->inexact pad-z) 0.5)))]
-                      [sr (hash-ref u 'sight-range #f)]
-                      [eff-r2
-                       (if (and (real? sr) (> sr 0.0))
-                           (min max-r2 (* (exact->inexact sr) (exact->inexact sr)))
-                           (min max-r2 (ally-unit-default-sight-r2 u fly?)))])
-                 (and elev-ok?
-                      (<= (dist2 (hash-ref u 'x -999.0) (hash-ref u 'y -999.0) px py) eff-r2))))))))
 
 (define (step-opponent-world-model! owm raw-obs)
   (define obs (if (hash? raw-obs) raw-obs (hash)))

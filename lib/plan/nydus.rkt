@@ -178,7 +178,8 @@
       (> (u-id u) 0)))
 
 (define (fast-hash-raw-sym u)
-  (define raw (hash-ref u 'type 'unknown))
+  (define t0 (hash-ref u 'type *missing*))
+  (define raw (if (eq? t0 *missing*) (hash-ref u 'unit-type 'unknown) t0))
   (cond
     [(symbol? raw) raw]
     [(string? raw) (string->symbol (string-downcase raw))]
@@ -229,7 +230,7 @@
       (let ([v (hash-ref u 'hp *missing*)])
         (cond
           [(and (flonum? v) (fl< -inf.0 v) (fl< v +inf.0)) v]
-          [(eq? v *missing*) (exact->inexact default)]
+          [(eq? v *missing*) (fast-safe-real (hash-ref u 'health default) default)]
           [else (fast-safe-real v default)]))
       (exact->inexact default)))
 
@@ -555,13 +556,34 @@
                     [else (loop-ally rest w-rev c-rev)]))
                 (loop-ally rest w-rev c-rev))))))
 
+  (define seen-ally-b (make-hasheqv))
+  (define seen-enemy-b (make-hasheqv))
+
   (for ([b (in-list ally-bldgs)]
         #:when (and (hash? b) (fast-hash-unit-pos-id? b)))
+    (hash-set! seen-ally-b (u-id b) #t)
     (ht-push! ally-b-ht (fast-canon-struct (fast-hash-raw-sym b)) b))
 
   (for ([b (in-list enemy-bldgs)]
         #:when (and (hash? b) (fast-hash-unit-pos-id? b)))
+    (hash-set! seen-enemy-b (u-id b) #t)
     (ht-push! enemy-b-ht (fast-canon-struct (fast-hash-raw-sym b)) b))
+
+  (for ([u (in-list ally-units)]
+        #:when (and (hash? u) (fast-hash-unit-pos-id? u)))
+    (define csym (fast-canon-struct (fast-hash-raw-sym u)))
+    (when (and (memq csym '(nydus-network nydus-canal nydus-worm))
+               (not (hash-has-key? seen-ally-b (u-id u))))
+      (hash-set! seen-ally-b (u-id u) #t)
+      (ht-push! ally-b-ht csym u)))
+
+  (for ([eu (in-list enemy-units)]
+        #:when (and (hash? eu) (fast-hash-unit-pos-id? eu)))
+    (define csym (fast-canon-struct (fast-hash-raw-sym eu)))
+    (when (and (memq csym '(nydus-network nydus-canal nydus-worm bunker))
+               (not (hash-has-key? seen-enemy-b (u-id eu))))
+      (hash-set! seen-enemy-b (u-id eu) #t)
+      (ht-push! enemy-b-ht csym eu)))
 
   (finalize-buckets! ally-u-ht)
   (finalize-buckets! ally-b-ht)

@@ -494,6 +494,24 @@
         (hash-set! *storm-bus-prism-table* tr ht)
         ht)))
 
+(struct cliff-shuttle-latch
+  ([dx : Float]
+   [dy : Float]
+   [dz : Float]
+   [z-lo : Float]
+   [frame : Integer])
+  #:transparent)
+
+(define *cliff-shuttle-dest-table* : (HashTable transport-tracker (Mutable-HashTable Integer cliff-shuttle-latch))
+  ((inst make-weak-hasheq transport-tracker (Mutable-HashTable Integer cliff-shuttle-latch))))
+
+(: get-cliff-shuttle-dest-ht (-> transport-tracker (Mutable-HashTable Integer cliff-shuttle-latch)))
+(define (get-cliff-shuttle-dest-ht tr)
+  (or (hash-ref *cliff-shuttle-dest-table* tr (lambda () #f))
+      (let ([ht : (Mutable-HashTable Integer cliff-shuttle-latch) (make-hasheqv)])
+        (hash-set! *cliff-shuttle-dest-table* tr ht)
+        ht)))
+
 ;; Records a transport Load (`MedivacLoad` / `WarpPrismLoad` / `3668`) frame.
 (: transport-tracker-record-load! (-> transport-tracker Integer Integer Void))
 (define (transport-tracker-record-load! tr tr-tag current-frame)
@@ -1035,14 +1053,20 @@
 (define (u-weapon-cooldown-frames u)
   (cond
     [(not (hash? u)) 0]
+    [(dyn-hash-has-key? u 'weapon-cooldown-frames)
+     (max 0 (safe-exact-int (dyn-hash-ref u 'weapon-cooldown-frames 0) 0))]
     [else
      (define raw
        (if (dyn-hash-has-key? u 'weapon-cooldown)
            (dyn-hash-ref u 'weapon-cooldown 0.0)
            (dyn-hash-ref u 'weapon_cooldown 0.0)))
-     (if (and (real? raw) (< 0.0 raw +inf.0))
-         (exact-round (exact->inexact raw))
-         0)]))
+     (cond
+       [(not (and (real? raw) (< 0.0 raw +inf.0))) 0]
+       [(or (dyn-hash-has-key? u 'hull-hp)
+            (and (< raw 3.6) (not (exact-integer? raw))))
+        (exact-round (* (exact->inexact raw) SC2-FASTER-FPS))]
+       [else
+        (exact-round (exact->inexact raw))])]))
 
 (: u-energy-val (-> Any Float))
 (define (u-energy-val u)
@@ -1682,12 +1706,12 @@
                         (eq? (dyn-hash-ref a 'incoming-projectile? #f) #t)
                         (eq? (dyn-hash-ref a 'incoming-volley? #f) #t)
                         (eq? (dyn-hash-ref a 'corrosive-bile-targeted? #f) #t)))
-                  (define bruised-under-fire?
-                    (and (<= ehp-rat 0.75)
-                         (>= (count-attackers-in-range a enemy-units) 1)))
-                  (if (or proj-threat? bruised-under-fire?)
+                  (define attackers-on-ally (count-attackers-in-range a enemy-units))
+                  (define under-enemy-fire? (>= attackers-on-ally 1))
+                  (if (or proj-threat? under-enemy-fire?)
                       (let ([sc (+ (if in-bile-or-aoe? 800.0 0.0)
                                    (if proj-threat? 400.0 0.0)
+                                   (* 120.0 (exact->inexact attackers-on-ally))
                                    (* 300.0 (- 1.0 ehp-rat))
                                    (exact->inexact wcd))])
                         (if (> sc bsc)
@@ -3553,29 +3577,315 @@
                      acc))
                '())))]))
 
-;; 3-Race Cliff-Laddering Shuttle (`medivac`, `warp-prism`, `overlord-transport`):
-;; Ferries friendly ground units at `z_lo` across an unpathable cliff/chasm onto
-;; `(dest-x, dest-y)` at `dest-z` whenever `|dest-z - z_lo| >= 1.5`, strictly
-;; outside active danger zones. Works symmetrically for uphill climb & cliff escape!
+;; Calibrates SC2 flyer `pos.z` air-height offset (`0.0` in canary-world/unit tests vs `~3.75` in live `SC2_x64`)
+;; by comparing co-located flying and non-flying units within `<= 3.5t`, falling back to `3.75` on `hull-hp` frames.
+(: calibrate-cliff-flyer-z-offset (-> (Listof Any) (Listof Any) Float))
+(define (calibrate-cliff-flyer-z-offset ally-units enemy-units)
+  (define all-u (append ally-units enemy-units))
+  (define flyers : (Listof Any)
+    (let ([fs (for/list : (Listof Any) ([u (in-list all-u)] #:when (and (u-alive? u) (u-flying? u) (u-z u))) u)])
+      (take fs (min 8 (length fs))))) ; governor-param: sample <=8 flyers for O(1) hover-height calibration
+  (define grounds : (Listof Any)
+    (let ([gs (for/list : (Listof Any) ([u (in-list all-u)] #:when (and (u-alive? u) (not (u-flying? u)) (u-z u))) u)])
+      (take gs (min 16 (length gs))))) ; governor-param: sample <=16 ground units for O(1) hover-height calibration
+  (define-values (zero-match? air-off)
+    (for*/fold ([zm? : Boolean #f]
+                [off : (Option Float) #f])
+               ([f (in-list flyers)]
+                [g (in-list grounds)]
+                #:break zm?)
+      (define fz (u-z f))
+      (define gz (u-z g))
+      (define dfg (dist-2d (u-x f) (u-y f) (u-x g) (u-y g)))
+      (if (and fz gz (<= dfg 3.5))
+          (let ([dz (- fz gz)])
+            (cond
+              [(<= (abs dz) 0.55) (values #t off)]
+              [(and (not off)
+                    (or (and (>= dz 2.75) (<= dz 4.35))
+                        (and (>= dz 1.80) (<= dz 4.35) (<= dfg 2.0)))) ; physics: co-located <=2.0t flyer cannot sit on separate cliff
+               (values zm? dz)]
+              [else (values zm? off)]))
+          (values zm? off))))
+  (cond
+    [zero-match? 0.0]
+    [air-off air-off]
+    [(and (pair? all-u) (dyn-hash-has-key? (car all-u) 'hull-hp)) 3.75]
+    [(for/or : Boolean ([u (in-list flyers)]) (dyn-hash-has-key? u 'hull-hp)) 3.75]
+    [else 0.0]))
+
+(: cliff-unit-terrain-z (-> Any Float (Option Float)))
+(define (cliff-unit-terrain-z u flyer-z-off)
+  (cond
+    [(and (hash? u) (dyn-hash-has-key? u 'terrain-z))
+     (define tz (dyn-hash-ref u 'terrain-z #f))
+     (if (and (real? tz) (< -1e9 tz 1e9)) (->float tz) #f)]
+    [else
+     (define uz (u-z u))
+     (and uz (if (u-flying? u) (- uz flyer-z-off) uz))]))
+
+;; True when ground pathing from `(gx, gy, z_lower)` to `(lx, ly, z_upper)` is locally blocked
+;; or requires a ramp detour `>= 1.75x` Euclidean distance.
+(: cliff-ground-detour-warrants-elevator?
+   (-> Float Float Float Float Float Float (Listof Any) (Listof Any) (Listof Any) Float Boolean))
+(define (cliff-ground-detour-warrants-elevator? gx gy z-lo lx ly z-hi low-squad ally-units enemy-units flyer-z-off)
+  (define explicit-ratio : (Option Float)
+    (for/or : (Option Float) ([u (in-list low-squad)])
+      (and (hash? u)
+           (dyn-hash-has-key? u 'cliff-detour-ratio)
+           (let ([r (dyn-hash-ref u 'cliff-detour-ratio #f)])
+             (and (real? r) (->float r))))))
+  (cond
+    [explicit-ratio (>= explicit-ratio 1.75)]
+    [else
+     (define d-euclid (max 1.0 (dist-2d gx gy lx ly)))
+     (define all-u (append ally-units enemy-units))
+     (define min-ramp-path : Float
+       (for/fold ([best : Float +inf.0])
+                 ([r (in-list all-u)]
+                  #:when (and (u-alive? r) (not (u-flying? r)) (not (u-structure? r))))
+         (define rz (cliff-unit-terrain-z r flyer-z-off))
+         (if (and rz (>= rz (+ z-lo 0.35)) (<= rz (- z-hi 0.35)))
+             (let* ([rx (u-x r)]
+                    [ry (u-y r)]
+                    [blocked-ramp?
+                     (for/or : Boolean ([b (in-list enemy-units)])
+                       (and (u-alive? b) (u-structure? b)
+                            (<= (dist-2d rx ry (u-x b) (u-y b)) 2.4)))]
+                    [two-leg (+ (dist-2d gx gy rx ry) (dist-2d rx ry lx ly))])
+               (if blocked-ramp? best (min best two-leg)))
+             best)))
+     (>= min-ramp-path (* 1.75 d-euclid))]))
+
+;; Discovers a proactive or latched upper-cliff elevator target `(values dx dy dz)` for `tr-u`
+;; when an offensive/flanking ground squad sits near a low-ground cliff rim (`z_upper - z_lower >= 1.5`,
+;; horizontal distance `3.0..10.5t` to an undefended or spotter-revealed upper cliff lip, or uphill
+;; enemy cluster where ground pathing detour is blocked or `>= 1.75x` Euclidean distance).
+(: discover-proactive-cliff-target
+   (-> Any (Listof Any) (Listof Any) (Listof Any) (Listof danger-zone)
+       (Option transport-tracker) Integer Float Float Float Float
+       (Option (Vector Float Float Float))))
+(define (discover-proactive-cliff-target tr-u eligible-low-allies ally-units enemy-units zones
+                                         tr current-frame home-x home-y lat-offset flyer-z-off)
+  (define tr-tag (u-tag tr-u))
+  (define tr-sym (exact-unit-type tr-u))
+  (define tx (u-x tr-u))
+  (define ty (u-y tr-u))
+  (define cargo-used (u-cargo-space-taken tr-u))
+  (define latch-ht (and tr (get-cliff-shuttle-dest-ht tr)))
+  (define existing-latch
+    (and latch-ht (hash-ref latch-ht tr-tag (lambda () #f))))
+  (when (and latch-ht existing-latch (= cargo-used 0) (null? eligible-low-allies))
+    (hash-remove! latch-ht tr-tag))
+  (cond
+    ;; Mid-ferry persistence: once low-ground units board (`cargo-used > 0`), finish ferrying to the latched upper lip!
+    [(and existing-latch
+          (> cargo-used 0)
+          (<= (- current-frame (cliff-shuttle-latch-frame existing-latch)) 300) ; governor-param: 300f max cliff ferry latch
+          (not (point-in-danger-zones? (cliff-shuttle-latch-dx existing-latch)
+                                       (cliff-shuttle-latch-dy existing-latch)
+                                       zones 0.75)))
+     (vector (cliff-shuttle-latch-dx existing-latch)
+             (cliff-shuttle-latch-dy existing-latch)
+             (cliff-shuttle-latch-dz existing-latch))]
+    [else
+     (define min-low-z : (Option Float)
+       (for/fold ([mz : (Option Float) #f])
+                 ([u (in-list eligible-low-allies)])
+         (define uz (cliff-unit-terrain-z u flyer-z-off))
+         (if uz (if mz (min mz uz) uz) mz)))
+     (define low-squad : (Listof Any)
+       (if min-low-z
+           (for/list : (Listof Any)
+                     ([u (in-list eligible-low-allies)]
+                      #:when (let ([uz (cliff-unit-terrain-z u flyer-z-off)])
+                               (and uz (<= (abs (- uz min-low-z)) 0.65))))
+             u)
+           '()))
+     (define fallback-z-lo : (Option Float)
+       (cond
+         [min-low-z min-low-z]
+         [(> cargo-used 0)
+          (or (and existing-latch (cliff-shuttle-latch-z-lo existing-latch))
+              (for/fold ([mz : (Option Float) #f])
+                        ([u (in-list ally-units)]
+                         #:when (and (u-alive? u) (not (u-flying? u)) (not (u-structure? u))
+                                     (<= (dist-2d tx ty (u-x u) (u-y u)) 24.0)))
+                (define uz (cliff-unit-terrain-z u flyer-z-off))
+                (if uz (if mz (min mz uz) uz) mz)))]
+         [else #f]))
+     ;; Do not hijack an empty Warp Prism actively doing same-elevation weapon-backswing juggling!
+     (define same-tier-backswing-fight? : Boolean
+       (and (= cargo-used 0)
+            (eq? tr-sym 'warp-prism)
+            fallback-z-lo
+            (for/or : Boolean ([u (in-list low-squad)])
+              (and (memq (exact-unit-type u) '(immortal archon colossus))
+                   (<= (dist-2d tx ty (u-x u) (u-y u)) WARP-PRISM-PICKUP-RANGE)
+                   (>= (u-weapon-cooldown-frames u) 10)
+                   (for/or : Boolean ([e (in-list enemy-units)])
+                     (define ez (cliff-unit-terrain-z e flyer-z-off))
+                     (and (u-alive? e)
+                          (<= (dist-2d (u-x u) (u-y u) (u-x e) (u-y e)) 9.5)
+                          (or (not ez) (< (abs (- ez (or fallback-z-lo 0.0))) 1.0))))))))
+     (cond
+       [(or (not fallback-z-lo) same-tier-backswing-fight?) #f]
+       [else
+        (define z-lo fallback-z-lo)
+        (define-values (gx gy)
+          (if (pair? low-squad)
+              (let ([n (exact->inexact (length low-squad))])
+                (values (/ (for/fold ([sx : Float 0.0]) ([u (in-list low-squad)]) (+ sx (u-x u))) n)
+                        (/ (for/fold ([sy : Float 0.0]) ([u (in-list low-squad)]) (+ sy (u-y u))) n)))
+              (values tx ty)))
+        (define squad-cnt (max 1 (+ (length low-squad) (quotient cargo-used 2))))
+        (define (upper-lip-safe-and-worthwhile? [lx : Float] [ly : Float] [lz : Float] [enemy-anchored? : Boolean]) : Boolean
+          (and (not (point-in-danger-zones? lx ly zones 0.75))
+               (cliff-ground-detour-warrants-elevator?
+                gx gy z-lo lx ly lz low-squad ally-units enemy-units flyer-z-off)
+               ;; Never self-elevator natural rally units back up into our own peaceful home main base!
+               (not (and (not enemy-anchored?)
+                         (for/or : Boolean ([b (in-list ally-units)])
+                           (and (u-alive? b)
+                                (memq (exact-unit-type b)
+                                      '(command-center orbital-command planetary-fortress nexus hatchery lair hive))
+                                (<= (dist-2d lx ly (u-x b) (u-y b)) 16.0)))
+                         (not (for/or : Boolean ([e (in-list enemy-units)])
+                                (and (u-alive? e) (<= (dist-2d lx ly (u-x e) (u-y e)) 24.0))))))
+               ;; Zero completed enemy static AA covering the cliff lip (`<= 7.2t`)
+               (not (for/or : Boolean ([e (in-list enemy-units)])
+                      (and (u-alive? e)
+                           (u-completed? e)
+                           (memq (exact-unit-type e) '(missile-turret spore-crawler photon-cannon))
+                           (<= (dist-2d lx ly (u-x e) (u-y e)) 7.2))))
+               ;; Undefended (`0` upper defenders) or locally winnable flank (`<= squad-cnt + 1`)
+               (<= (for/sum : Integer ([e (in-list enemy-units)]
+                                       #:when (let ([ez (cliff-unit-terrain-z e flyer-z-off)])
+                                                (and (u-alive? e)
+                                                     (not (u-structure? e))
+                                                     (not (memq (exact-unit-type e) '(scv probe drone larva egg)))
+                                                     (or (not ez) (>= ez (- lz 0.6)))
+                                                     (<= (dist-2d lx ly (u-x e) (u-y e)) 6.5))))
+                     1)
+                   (+ squad-cnt 1))))
+        ;; 1. Proactive Spotter-Revealed Upper Cliff Rim (`z_upper - z_lower >= 1.5`, `3.0..10.5t` horizontal)!
+        (define spotter-target : (Option (Vector Float Float Float))
+          (for/fold ([best : (Option (Vector Float Float Float)) #f]
+                     [best-sc : Float -1e9]
+                     #:result best)
+                    ([s (in-list ally-units)]
+                     #:when (and (u-alive? s)
+                                 (not (u-structure? s))
+                                 (not (= (u-tag s) tr-tag))))
+            (define sz (cliff-unit-terrain-z s flyer-z-off))
+            (cond
+              [(not (and sz (>= (- sz z-lo) 1.5) (<= (- sz z-lo) 5.5))) ; physics: 1.5..5.5z SC2 1-to-2 cliff-tier elevation band
+               (values best best-sc)]
+              [else
+               (define sx (u-x s))
+               (define sy (u-y s))
+               (define d-gs (dist-2d gx gy sx sy))
+               (cond
+                 [(or (< d-gs 2.4) (> d-gs 12.0))
+                  (values best best-sc)]
+                 [else
+                  (define ux (/ (- sx gx) (max 0.1 d-gs)))
+                  (define uy (/ (- sy gy) (max 0.1 d-gs)))
+                  (define clamped-r (max 3.2 (min 10.2 d-gs)))
+                  (define pt
+                    (clamp-playable-pt (+ gx (* clamped-r ux) (* (* 0.5 lat-offset) (- uy)))
+                                       (+ gy (* clamped-r uy) (* (* 0.5 lat-offset) ux))))
+                  (define lx (point2d-x pt))
+                  (define ly (point2d-y pt))
+                  (define d-lip (dist-2d gx gy lx ly))
+                  (define backward-toward-home-in-flat-contact?
+                    (and (< (dist-2d lx ly home-x home-y) (- (dist-2d gx gy home-x home-y) 2.0))
+                         (for/or : Boolean ([e (in-list enemy-units)])
+                           (define ez (cliff-unit-terrain-z e flyer-z-off))
+                           (and (u-alive? e)
+                                (<= (dist-2d gx gy (u-x e) (u-y e)) 15.0)
+                                (or (not ez) (< (abs (- ez z-lo)) 1.0))))))
+                  (if (and (>= d-lip 3.0)
+                           (<= d-lip 10.5)
+                           (not backward-toward-home-in-flat-contact?)
+                           (upper-lip-safe-and-worthwhile? lx ly sz #f))
+                      (let* ([spot-ut (exact-unit-type s)]
+                             [dedicated-spotter-bonus
+                              (if (memq spot-ut '(observer observer-siege-mode overseer overseer-siege-mode
+                                                           overlord oracle phoenix raven))
+                                  25.0
+                                  10.0)]
+                             [away-from-home (min 30.0 (* 0.25 (dist-2d gx gy home-x home-y)))]
+                             [sc (+ dedicated-spotter-bonus away-from-home (- 15.0 d-lip))])
+                        (if (> sc best-sc)
+                            (values (vector lx ly sz) sc)
+                            (values best best-sc)))
+                      (values best best-sc))])])))
+        ;; 2. Visible Uphill Enemy / Structure Cliff Rim (`z_upper - z_lower >= 1.5`)
+        (define uphill-enemy-target : (Option (Vector Float Float Float))
+          (if spotter-target
+              #f
+              (let ([uphill-es
+                     (for/list : (Listof Any)
+                               ([e (in-list enemy-units)]
+                                #:when (let ([ez (cliff-unit-terrain-z e flyer-z-off)])
+                                         (and (u-alive? e)
+                                              (not (u-flying? e))
+                                              ez
+                                              (>= (- ez z-lo) 1.5)
+                                              (<= (dist-2d tx ty (u-x e) (u-y e)) 20.0))))
+                       e)])
+                (if (null? uphill-es)
+                    #f
+                    (let* ([ne (exact->inexact (length uphill-es))]
+                           [ecx (/ (for/fold ([s : Float 0.0]) ([e (in-list uphill-es)]) (+ s (u-x e))) ne)]
+                           [ecy (/ (for/fold ([s : Float 0.0]) ([e (in-list uphill-es)]) (+ s (u-y e))) ne)]
+                           [ez-avg (/ (for/fold ([s : Float 0.0]) ([e (in-list uphill-es)])
+                                        (+ s (or (cliff-unit-terrain-z e flyer-z-off) (+ z-lo 2.0))))
+                                      ne)]
+                           [dx (- gx ecx)]
+                           [dy (- gy ecy)]
+                           [dn (max 0.1 (dist-2d 0.0 0.0 dx dy))]
+                           [ux (/ dx dn)]
+                           [uy (/ dy dn)]
+                           [land-pt (clamp-playable-pt (+ ecx (* 3.2 ux) (* lat-offset (- uy)))
+                                                       (+ ecy (* 3.2 uy) (* lat-offset ux)))]
+                           [lx (point2d-x land-pt)]
+                           [ly (point2d-y land-pt)]
+                           [d-lip (dist-2d gx gy lx ly)])
+                      (if (and (>= d-lip 2.5)
+                               (<= d-lip 14.0)
+                               (upper-lip-safe-and-worthwhile? lx ly ez-avg #t))
+                          (vector lx ly ez-avg)
+                          #f))))))
+        (or spotter-target uphill-enemy-target)])]))
+
+;; 3-Race Cliff-Laddering Shuttle (`medivac`, `warp-prism` / `warp-prism-phasing`, `overlord-transport`):
+;; Ferries friendly ground units at `z_lo` across an unpathable/long-detour (`>= 1.75x`) cliff rim onto
+;; `(dest-x, dest-y)` at `dest-z` whenever `z_upper - z_lower >= 1.5`, either toward an explicit
+;; `(dest-x, dest-y, dest-z)` or proactively toward a spotter-revealed / undefended upper cliff lip!
 (: plan-cliff-ladder-shuttle
    (->* ((Listof Any) (Listof Any))
-        (#:dest-x Real
-         #:dest-y Real
-         #:dest-z Real
+        (#:dest-x (U Real 'auto)
+         #:dest-y (U Real 'auto)
+         #:dest-z (U Real 'auto)
+         #:home-x Real
+         #:home-y Real
          #:danger-zones (Listof danger-zone)
          #:tracker (Option transport-tracker)
          #:current-frame Integer)
         (Listof transport-directive)))
 (define (plan-cliff-ladder-shuttle ally-units enemy-units
-                                   #:dest-x [dest-x 80.0]
-                                   #:dest-y [dest-y 80.0]
-                                   #:dest-z [dest-z 12.0]
+                                   #:dest-x [dest-x 'auto]
+                                   #:dest-y [dest-y 'auto]
+                                   #:dest-z [dest-z 'auto]
+                                   #:home-x [home-x SC2-DEFAULT-HOME-BASE-X]
+                                   #:home-y [home-y SC2-DEFAULT-HOME-BASE-Y]
                                    #:danger-zones [zones '()]
                                    #:tracker [tr #f]
                                    #:current-frame [current-frame 0])
-  (define dx-f (->float dest-x))
-  (define dy-f (->float dest-y))
-  (define dz-f (->float dest-z))
+  (define explicit-dest?
+    (and (real? dest-x) (real? dest-y) (real? dest-z)))
   (define transports : (Listof Any)
     (for/list : (Listof Any)
               ([a (in-list ally-units)]
@@ -3583,9 +3893,33 @@
                            (> (u-tag a) 0)
                            (transport-unit-sym? (exact-unit-type a))))
       a))
+  (define latch-ht (and tr (get-cliff-shuttle-dest-ht tr)))
+  (define has-active-latch?
+    (and latch-ht
+         (for/or : Boolean ([tr-u (in-list transports)])
+           (hash-has-key? latch-ht (u-tag tr-u)))))
+  (define flyer-z-off
+    (if (null? transports) 0.0 (calibrate-cliff-flyer-z-offset ally-units enemy-units)))
+  (define has-elevation-delta? : Boolean
+    (or explicit-dest?
+        has-active-latch?
+        (and (pair? transports)
+             (let-values ([(min-tz max-tz)
+                           (for/fold ([mn : Float +inf.0]
+                                      [mx : Float -inf.0])
+                                     ([u (in-list (append ally-units enemy-units))])
+                             (define tz (cliff-unit-terrain-z u flyer-z-off))
+                             (if tz (values (min mn tz) (max mx tz)) (values mn mx)))])
+               (and (< min-tz max-tz) (>= (- max-tz min-tz) 1.5)))))) ; physics: >=1.5z cliff elevation delta fast-gate
+  (define hx (->float home-x))
+  (define hy (->float home-y))
   (define claimed-units : (Mutable-HashTable Integer Boolean) (make-hasheqv))
-  (for/fold ([acc : (Listof transport-directive) '()] #:result (reverse acc))
-            ([tr-u (in-list transports)])
+  (if (or (null? transports) (not has-elevation-delta?))
+      '()
+      (for/fold ([acc : (Listof transport-directive) '()]
+                 [tr-idx : Integer 0]
+                 #:result (reverse acc))
+                ([tr-u (in-list transports)])
     (define tr-tag (u-tag tr-u))
     (define tr-sym (exact-unit-type tr-u))
     (define tx (u-x tr-u))
@@ -3595,77 +3929,119 @@
     (define ptags (extract-passenger-tags tr-u))
     (define unload-ab (transport-unload-ability-id tr-sym))
     (define p-range (transport-pickup-range tr-sym))
-    (define d-dest (dist-2d tx ty dx-f dy-f))
-    (define dest-safe? (not (point-in-danger-zones? dx-f dy-f zones 0.5)))
-    ;; Eligible ground allies on the DIFFERENT elevation (`|uz - dest-z| >= 1.5`) near this shuttle,
-    ;; strictly excluding burrowed units and prioritizing heavy artillery (`siege-tank`/`lurker-mp`/`immortal`) first!
-    (define (cliff-priority [u : Any]) : Float
-      (define ut (exact-unit-type u))
-      (define d (dist-2d tx ty (u-x u) (u-y u)))
-      (- d
+    (define lat-off (if (even? tr-idx) -1.2 1.2))
+    (define raw-near-allies : (Listof Any)
+      (for/list : (Listof Any)
+                ([a (in-list ally-units)]
+                 #:when (let ([ut (exact-unit-type a)]
+                              [uz (cliff-unit-terrain-z a flyer-z-off)])
+                          (and (u-alive? a)
+                               (> (u-tag a) 0)
+                               (not (hash-has-key? claimed-units (u-tag a)))
+                               (not (u-flying? a))
+                               (not (u-structure? a))
+                               (not (memq ut '(scv probe drone mule larva egg
+                                               lurker-burrowed lurker-mp-burrowed siege-tank-sieged widow-mine-burrowed)))
+                               (not (eq? (dyn-hash-ref a 'burrowed #f) #t))
+                               (not (eq? (dyn-hash-ref a 'is-burrowed #f) #t))
+                               (transport-race-accepts-unit? tr-sym ut)
+                               uz
+                               (<= (dist-2d tx ty (u-x a) (u-y a)) 14.0))))
+        a))
+    (define resolved-dest : (Option (Vector Float Float Float))
+      (if explicit-dest?
+          (vector (->float (cast dest-x Real))
+                  (->float (cast dest-y Real))
+                  (->float (cast dest-z Real)))
+          (discover-proactive-cliff-target
+           tr-u raw-near-allies ally-units enemy-units zones
+           tr current-frame hx hy lat-off flyer-z-off)))
+    (cond
+      [(not resolved-dest)
+       (values acc (+ tr-idx 1))]
+      [else
+       (define dx-f (vector-ref resolved-dest 0))
+       (define dy-f (vector-ref resolved-dest 1))
+       (define dz-f (vector-ref resolved-dest 2))
+       (define d-dest (dist-2d tx ty dx-f dy-f))
+       (define dest-safe? (not (point-in-danger-zones? dx-f dy-f zones 0.5)))
+       (define (cliff-priority [u : Any]) : Float
+         (define ut (exact-unit-type u))
+         (define d (dist-2d tx ty (u-x u) (u-y u)))
+         (- d
+            (cond
+              [(memq ut '(siege-tank lurker lurker-mp immortal archon colossus)) 20.0]
+              [(memq ut '(marauder roach ravager stalker)) 6.0]
+              [else 0.0])))
+       (define ground-cands : (Listof Any)
+         (sort
+          (for/list : (Listof Any)
+                    ([a (in-list raw-near-allies)]
+                     #:when (let ([ut (exact-unit-type a)]
+                                  [uz (cliff-unit-terrain-z a flyer-z-off)])
+                              (and (<= (unit-cargo-size ut) cargo-free)
+                                   uz
+                                   (if explicit-dest?
+                                       (>= (abs (- uz dz-f)) 1.5)
+                                       (>= (- dz-f uz) 1.5)))))
+            a)
+          (lambda ([a : Any] [b : Any])
+            (< (cliff-priority a) (cliff-priority b)))))
+       (define adjacent-loadable? : Boolean
+         (and (pair? ground-cands)
+              (> d-dest 2.2)
+              (<= (dist-2d tx ty (u-x (car ground-cands)) (u-y (car ground-cands)))
+                  (+ p-range 1.2))))
+       (define z-lo-latch : Float
+         (if (pair? ground-cands)
+             (or (cliff-unit-terrain-z (car ground-cands) flyer-z-off) (- dz-f 2.0))
+             (- dz-f 2.0)))
+       (define dir : (Option transport-directive)
          (cond
-           [(memq ut '(siege-tank lurker lurker-mp immortal archon colossus)) 20.0]
-           [(memq ut '(marauder roach ravager stalker)) 6.0]
-           [else 0.0])))
-    (define ground-cands : (Listof Any)
-      (sort
-       (for/list : (Listof Any)
-                 ([a (in-list ally-units)]
-                  #:when (let ([ut (exact-unit-type a)]
-                               [uz (u-z a)])
-                           (and (u-alive? a)
-                                (> (u-tag a) 0)
-                                (not (hash-has-key? claimed-units (u-tag a)))
-                                (not (u-flying? a))
-                                (not (u-structure? a))
-                                (not (memq ut '(lurker-burrowed lurker-mp-burrowed siege-tank-sieged widow-mine-burrowed)))
-                                (not (eq? (dyn-hash-ref a 'burrowed #f) #t))
-                                (not (eq? (dyn-hash-ref a 'is-burrowed #f) #t))
-                                (transport-race-accepts-unit? tr-sym ut)
-                                (<= (unit-cargo-size ut) cargo-free)
-                                uz
-                                (>= (abs (- uz dz-f)) 1.5)
-                                (<= (dist-2d tx ty (u-x a) (u-y a)) 14.0))))
-         a)
-       (lambda ([a : Any] [b : Any])
-         (< (cliff-priority a) (cliff-priority b)))))
-    (define dir : (Option transport-directive)
-      (cond
-        [(eq? tr-sym 'warp-prism-phasing)
-         (transport-directive tr-tag tr-sym 'morph-warp-prism-transport
-                              'morph-warp-prism-transport MORPH-WARP-PRISM-TRANSPORT-ABILITY-ID
-                              tr-tag '() tx ty 'cliff-ladder-unphase)]
-        ;; If loaded & near cliff plateau (or full / no more nearby passengers), deliver & unload!
-        [(and (> cargo-used 0)
-              (or (null? ground-cands) (<= cargo-free 1) (<= d-dest 6.0)))
-         (define cliff-unloading? (transport-unload-channel-locked? tr-u tr tr-tag current-frame))
-         (cond
-           [cliff-unloading? #f]
-           [(and (<= d-dest 2.2) dest-safe?)
-            (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
-            (transport-directive tr-tag tr-sym 'transport-drop-point (transport-unload-ability-sym tr-sym)
-                                 unload-ab 0 ptags dx-f dy-f 'cliff-ladder-unload)]
-           [else
-            (transport-directive tr-tag tr-sym 'move-to-drop 'move 16
-                                 tr-tag ptags dx-f dy-f 'cliff-ladder-transit-plateau)])]
-        ;; Empty or partially loaded with eligible ground allies waiting at `z_lo` -> scoop them!
-        [(pair? ground-cands)
-         (define u (car ground-cands))
-         (define uid (u-tag u))
-         (define ux (u-x u))
-         (define uy (u-y u))
-         (hash-set! claimed-units uid #t)
-         (if (<= (dist-2d tx ty ux uy) p-range)
-             (begin
-               (when tr
-                 (transport-tracker-record-pickup! tr tr-tag uid current-frame)
-                 (transport-tracker-record-load! tr tr-tag current-frame))
-               (transport-directive tr-tag tr-sym 'load-unit 'load-transport
-                                    LOAD-TRANSPORT-ABILITY-ID uid (list uid) ux uy 'cliff-ladder-load))
-             (transport-directive tr-tag tr-sym 'approach-save-pickup 'move 16
-                                  uid (list uid) ux uy 'cliff-ladder-approach))]
-        [else #f]))
-    (if dir (cons dir acc) acc)))
+           [(and (eq? tr-sym 'warp-prism-phasing)
+                 (or (> cargo-used 0) (pair? ground-cands)))
+            (when latch-ht
+              (hash-set! latch-ht tr-tag (cliff-shuttle-latch dx-f dy-f dz-f z-lo-latch current-frame)))
+            (transport-directive tr-tag tr-sym 'morph-warp-prism-transport
+                                 'morph-warp-prism-transport MORPH-WARP-PRISM-TRANSPORT-ABILITY-ID
+                                 tr-tag '() tx ty 'cliff-ladder-unphase)]
+           ;; If loaded & ready to hop (no more fitting adjacent passengers, or full, or already on upper lip), deliver & unload!
+           [(and (> cargo-used 0)
+                 (not adjacent-loadable?)
+                 (or (null? ground-cands) (<= cargo-free 1) (<= d-dest 6.0)))
+            (define cliff-unloading? (transport-unload-channel-locked? tr-u tr tr-tag current-frame))
+            (cond
+              [cliff-unloading? #f]
+              [(and (<= d-dest 2.4) dest-safe?)
+               (when tr (transport-tracker-record-unload! tr tr-tag current-frame))
+               (when latch-ht (hash-remove! latch-ht tr-tag))
+               (transport-directive tr-tag tr-sym 'transport-drop-point (transport-unload-ability-sym tr-sym)
+                                    unload-ab 0 ptags dx-f dy-f 'cliff-ladder-unload)]
+              [else
+               (when latch-ht
+                 (hash-set! latch-ht tr-tag (cliff-shuttle-latch dx-f dy-f dz-f z-lo-latch current-frame)))
+               (transport-directive tr-tag tr-sym 'move-to-drop 'move 16
+                                    tr-tag ptags dx-f dy-f 'cliff-ladder-transit-plateau)])]
+           ;; Empty or partially loaded with eligible ground allies waiting at `z_lo` -> scoop them!
+           [(pair? ground-cands)
+            (define u (car ground-cands))
+            (define uid (u-tag u))
+            (define ux (u-x u))
+            (define uy (u-y u))
+            (hash-set! claimed-units uid #t)
+            (when latch-ht
+              (hash-set! latch-ht tr-tag (cliff-shuttle-latch dx-f dy-f dz-f z-lo-latch current-frame)))
+            (if (<= (dist-2d tx ty ux uy) p-range)
+                (begin
+                  (when tr
+                    (transport-tracker-record-pickup! tr tr-tag uid current-frame)
+                    (transport-tracker-record-load! tr tr-tag current-frame))
+                  (transport-directive tr-tag tr-sym 'load-unit 'load-transport
+                                       LOAD-TRANSPORT-ABILITY-ID uid (list uid) ux uy 'cliff-ladder-load))
+                (transport-directive tr-tag tr-sym 'approach-save-pickup 'move 16
+                                     uid (list uid) ux uy 'cliff-ladder-approach))]
+           [else #f]))
+       (values (if dir (cons dir acc) acc) (+ tr-idx 1))]))))
 
 ;; Outnumbered Raid Squad Evacuation, Medivac Boost Escape & Base-to-Base Shield-Regen Rotation:
 ;; Handles all 3 races' drop raids (`archon-drop`, `bio-drop`, `widow-mine`, `ling-drop`, etc.)
@@ -4206,60 +4582,25 @@
               (define at-sym (exact-unit-type a))
               (define at-tag (u-tag a))
               (define a-cargo (u-cargo-space-taken a))
-              ;; L59-P2 (`n14`/`n16` live hook): Detect cliff-laddering elevation split (`|ez - uz| >= 1.5`)
-              ;; between nearby unclaimed ground allies (`<= 14t`) and visible ground enemies (`<= 20t`)!
+              ;; W73-L1: Proactive 3-race spotter-guided & uphill-rim cliff elevatoring (`z_upper - z_lower >= 1.5`,
+              ;; `3.0..10.5t` horizontal to undefended/spotter-revealed upper cliff lip or uphill enemy cluster
+              ;; where ground pathing detour is blocked or `>= 1.75x` Euclidean distance), plus mid-ferry latch!
               (define cliff-dir : (Option transport-directive)
-                (let* ([near-gnd-allies
+                (let* ([unclaimed-pool
                         (for/list : (Listof Any)
                                   ([u (in-list ally-units)]
-                                   #:when (and (u-alive? u) (not (u-flying? u)) (not (u-structure? u))
-                                               (not (memv (u-tag u) claimed))
-                                               (u-z u)
-                                               (transport-race-accepts-unit? at-sym (exact-unit-type u))
-                                               (<= (dist-2d ax ay (u-x u) (u-y u)) 14.0)))
+                                   #:when (and (u-alive? u)
+                                               (or (= (u-tag u) at-tag)
+                                                   (and (not (transport-unit-sym? (exact-unit-type u)))
+                                                        (not (memv (u-tag u) claimed))))))
                           u)]
-                       [ref-z : (Option Float)
-                        (if (pair? near-gnd-allies) (u-z (car near-gnd-allies)) #f)]
-                       [uphill-enemies
-                        (if (or ref-z (> a-cargo 0))
-                            (for/list : (Listof Any)
-                                      ([e (in-list enemy-units)]
-                                       #:when (let ([ez (u-z e)])
-                                                (and (u-alive? e) (not (u-flying? e)) (not (u-structure? e))
-                                                     ez
-                                                     (<= (dist-2d ax ay (u-x e) (u-y e)) 20.0)
-                                                     (or (not ref-z) (>= (abs (- ez ref-z)) 1.5)))))
-                              e)
-                            '())])
-                  (if (and (pair? uphill-enemies)
-                           (or (pair? near-gnd-allies)
-                               (and (> a-cargo 0)
-                                    (let ([az-first (u-z (car uphill-enemies))])
-                                      (and az-first
-                                           (for/or : Boolean ([u (in-list ally-units)])
-                                             (let ([uz (u-z u)])
-                                               (and (not (u-flying? u)) uz (>= (abs (- az-first uz)) 1.5)))))))))
-                      (let* ([ne (exact->inexact (length uphill-enemies))]
-                             [ecx (/ (for/fold ([s : Float 0.0]) ([e (in-list uphill-enemies)]) (+ s (u-x e))) ne)]
-                             [ecy (/ (for/fold ([s : Float 0.0]) ([e (in-list uphill-enemies)]) (+ s (u-y e))) ne)]
-                             [ez-avg (/ (for/fold ([s : Float 0.0]) ([e (in-list uphill-enemies)]) (+ s (or (u-z e) 10.0))) ne)]
-                             [dx (- ax ecx)]
-                             [dy (- ay ecy)]
-                             [dn (max 0.1 (dist-2d 0.0 0.0 dx dy))]
-                             [ux (/ dx dn)]
-                             [uy (/ dy dn)]
-                             ;; Lateral stagger (`-1.2t` / `+1.2t`) so 2 transports drop 2 Tanks/Lurkers cleanly side-by-side
-                             [lat (if (even? tr-idx) -1.2 1.2)]
-                             ;; Land on high-ground cliff edge `3.2t` back from enemy cluster toward shuttle
-                             [land-pt (clamp-playable-pt (+ ecx (* 3.2 ux) (* lat (- uy)))
-                                                         (+ ecy (* 3.2 uy) (* lat ux)))]
-                             [ldirs (plan-cliff-ladder-shuttle
-                                     (cons a near-gnd-allies) enemy-units
-                                     #:dest-x (point2d-x land-pt) #:dest-y (point2d-y land-pt)
-                                     #:dest-z ez-avg #:danger-zones zones
-                                     #:tracker tr #:current-frame current-frame)])
-                        (and (pair? ldirs) (car ldirs)))
-                      #f)))
+                       [ldirs (plan-cliff-ladder-shuttle
+                               unclaimed-pool enemy-units
+                               #:home-x home-x #:home-y home-y
+                               #:danger-zones zones
+                               #:tracker tr #:current-frame current-frame)])
+                  (for/or : (Option transport-directive) ([ld (in-list ldirs)])
+                    (and (= (transport-directive-transport-tag ld) at-tag) ld))))
               ;; L59-P2 (`n18`/`n05` live hook): Run active raid evac BEFORE re-drop when ground raiders
               ;; are present (`pair? near-raiders`) OR this transport JUST scooped raiders (`recent-load?`),
               ;; while frame-0 pre-loaded mineral drops (`null? near-raiders` & no prior load) run drop-in first!

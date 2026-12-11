@@ -31,13 +31,10 @@
          reset-selection-batcher!
          SQUAD-CG-SLOTS
          URGENT-RETREAT-MINIMAP-CD-LOOPS
-         selection-batcher-active-tags
          selection-batcher-control-groups-hash
-         selection-batcher-squad-cg-map
          selection-batcher-bind-group!
          selection-batcher-egg-hotkey-bind!
          zerg-egg-target-cg-for-unit-sym
-         selection-batcher-group-contains-all?
          selection-batcher-sync-onscreen-groups!
          selection-batcher-rolling-60s-apm
          selection-batcher-rolling-60s-epm
@@ -61,7 +58,6 @@
          current-fairplay-fp4a-built-in-place-th-pts
          current-fairplay-fp4a-hazard-pts
          live-combat-army-count
-         single-combat-straggler?
          step-selection-batcher!)
 
 (define current-fairplay-fp4a-built-in-place-th-pts (make-parameter #f))
@@ -84,6 +80,7 @@
 (define STRAGGLER-MIN-GAP-LOOPS 24) ; governor-param: >= 1.07s spacing between standalone 1-tag straggler cmds
 (define LOCAL-UNIT-COALESCE-DIST 16.0) ; physics: max actor distance to join viewport unit focus-fire batch
 (define PT-EUCLID-DEDUP-DIST-TILES 3.5) ; governor-param: 3.5t boundary-free Euclidean point dedup radius
+(define WORKER-PT-DEDUP-DIST-TILES 3.0) ; physics: 3.0t worker-evac point dedup radius so >3.0t safe destination shifts never drop
 (define NOVA-BALL-STEER-DEDUP-DIST-TILES 0.75) ; physics: 0.75t (half 1.5t Purification Nova radius) fine steering dedup
 (define NOVA-BALL-STEER-MIN-GAP-LOOPS 4) ; physics: 4f (178ms) step cadence for active DisruptorPhased steering
 (define PINNED-FLYER-MOVE-SUPPRESS-LOOPS 64) ; governor-param: 64f backoff for map-border-pinned flyer scouts
@@ -195,9 +192,6 @@
   (hash-remove! SB-MINIMAP-QUEUE-COUNT-HT sb)
   (void))
 
-(define (selection-batcher-active-tags sb)
-  (selection-batcher-active-selection-tags sb))
-
 (define (selection-batcher-total-cmds sb)
   (selection-batcher-total-emitted-cmds sb))
 
@@ -247,11 +241,9 @@
     (worker-scout . 9)
     (recon-scout . 9)))
 
-(define (selection-batcher-squad-cg-map sb)
-  (define cgs (selection-batcher-control-groups sb))
-  (for/hasheq ([p (in-list SQUAD-CG-SLOTS)]
-               #:when (pair? (vector-ref cgs (cdr p))))
-    (values (car p) (cdr p))))
+(define (squad-cg-slot-ref role-sym fallback)
+  (define p (assq role-sym SQUAD-CG-SLOTS))
+  (if p (cdr p) fallback))
 
 (define (selection-batcher-bind-group! sb idx tags
                                        #:append? [append? #t]
@@ -279,42 +271,71 @@
           clean-tags))
     (vector-set! cgs idx merged)))
 
-(define (selection-batcher-group-contains-all? sb idx-list tags)
-  (define cgs (selection-batcher-control-groups sb))
-  (define bound-set
-    (for/fold ([s (seteqv)]) ([idx (in-list idx-list)]
-                              #:when (<= 0 idx 9))
-      (for/fold ([s2 s]) ([t (in-list (vector-ref cgs idx))])
-        (set-add s2 t))))
-  (and (pair? tags)
-       (for/and ([t (in-list tags)])
-         (set-member? bound-set t))))
-
 (define ZERG-EGG-CASTER-SYMS
-  (list->seteq '(viper infestor infestor-burrowed)))
+  (list->seteq '(viper infestor infestor-burrowed
+                 swarm-host swarm-host-mp swarm-host-burrowed swarm-host-burrowed-mp)))
 
 (define ZERG-EGG-FLANK-SYMS
   (list->seteq '(mutalisk)))
 
 (define ZERG-EGG-DETECTOR-SYMS
-  (list->seteq '(overseer overseer-cocoon)))
+  (list->seteq '(overseer overseer-cocoon overseer-siege-mode)))
 
 (define ZERG-EGG-NONCOMBAT-SYMS
-  (list->seteq '(drone overlord overlord-cocoon)))
+  (list->seteq '(drone overlord overlord-cocoon overlord-transport transport-overlord-cocoon)))
 
 (define ZERG-EGG-MORPH-SYMS
   (list->seteq '(larva egg cocoon baneling-cocoon ravager-cocoon
                  lurker-egg lurker-mp-egg brood-lord-cocoon broodlord-cocoon
                  overseer-cocoon)))
 
-(define (zerg-egg-target-cg-for-unit-sym unit-sym)
-  (define sym (normalize-unit-sym unit-sym))
+(define ZERG-MORPH-ABILITY-UNIT-SYM-HT
+  (make-immutable-hasheqv
+   '((1342 . drone) ; physics: LARVATRAIN_DRONE
+     (1343 . zergling) ; physics: LARVATRAIN_ZERGLING
+     (1344 . overlord) ; physics: LARVATRAIN_OVERLORD
+     (1345 . hydralisk) ; physics: LARVATRAIN_HYDRALISK
+     (1346 . mutalisk) ; physics: LARVATRAIN_MUTALISK
+     (1348 . ultralisk) ; physics: LARVATRAIN_ULTRALISK
+     (1351 . roach) ; physics: LARVATRAIN_ROACH
+     (1352 . infestor) ; physics: LARVATRAIN_INFESTOR
+     (1353 . corruptor) ; physics: LARVATRAIN_CORRUPTOR
+     (1354 . viper) ; physics: LARVATRAIN_VIPER
+     (1356 . swarm-host) ; physics: LARVATRAIN_SWARMHOST
+     (80   . baneling) ; physics: MORPHZERGLINGTOBANELING_BANELING
+     (2330 . ravager) ; physics: MORPH_RAVAGER
+     (2332 . lurker) ; physics: MORPH_LURKER
+     (1372 . brood-lord) ; physics: MORPHTOBROODLORD_BROODLORD
+     (1448 . overseer) ; physics: MORPH_OVERSEER
+     (2708 . overlord-transport)))) ; physics: MORPH_OVERLORDTRANSPORT
+
+(define (zerg-egg-target-cg-for-unit-sym unit-or-ability)
+  (define resolved-sym
+    (cond
+      [(not unit-or-ability) #f]
+      [(exact-integer? unit-or-ability)
+       (hash-ref ZERG-MORPH-ABILITY-UNIT-SYM-HT unit-or-ability #f)]
+      [else
+       (define ns (normalize-unit-sym unit-or-ability))
+       (case ns
+         [(baneling-cocoon) 'baneling]
+         [(ravager-cocoon) 'ravager]
+         [(lurker-egg lurker-mp-egg) 'lurker]
+         [(brood-lord-cocoon broodlord-cocoon) 'brood-lord]
+         [(overseer-cocoon) 'overseer]
+         [else ns])]))
   (cond
-    [(set-member? ZERG-EGG-NONCOMBAT-SYMS sym) #f]
-    [(set-member? ZERG-EGG-CASTER-SYMS sym) 6] ; governor-param: CG 6 dedicated casters (Viper/Infestor)
-    [(set-member? ZERG-EGG-FLANK-SYMS sym) 2] ; governor-param: CG 2 flank / Mutalisk harass-prong
-    [(set-member? ZERG-EGG-DETECTOR-SYMS sym) 7] ; governor-param: CG 7 dedicated detectors (Overseer)
-    [else 1])) ; governor-param: CG 1 main-army combat eggs
+    [(or (not resolved-sym) (eq? resolved-sym 'unknown)
+         (set-member? ZERG-EGG-NONCOMBAT-SYMS resolved-sym))
+     #f]
+    [(set-member? ZERG-EGG-CASTER-SYMS resolved-sym)
+     (squad-cg-slot-ref 'casters 6)] ; governor-param: SQUAD-CG-SLOTS standoff casters (Viper/Infestor/SwarmHost)
+    [(set-member? ZERG-EGG-FLANK-SYMS resolved-sym)
+     (squad-cg-slot-ref 'harass-prong-a 2)] ; governor-param: SQUAD-CG-SLOTS flank / Mutalisk harass-prong
+    [(set-member? ZERG-EGG-DETECTOR-SYMS resolved-sym)
+     (squad-cg-slot-ref 'detectors-support 7)] ; governor-param: SQUAD-CG-SLOTS dedicated detectors (Overseer)
+    [else
+     (squad-cg-slot-ref 'main-army 1)])) ; governor-param: SQUAD-CG-SLOTS main-army combat eggs
 
 ;; Legal Zerg Egg-Hotkeying (CG 4 -> Select Larva -> Morph -> Shift+1/2/6/7):
 ;; requires >= 1 Hatchery/Lair/Hive bound in CG 4 (zero camera jump, 0 FP-8 violations).
@@ -477,9 +498,11 @@
       (bind-entries! (frame-perception-ally-tech-bldgs fp) 8)
       ;; CG 5 (Zerg): On-screen Queens (dedicated Inject/Creep/AA CG)
       (bind-entries! (frame-perception-ally-queens fp) 5)
-      ;; CG 6: Dedicated on-screen primary fragile casters (HT/Viper/Infestor/Ghost/Raven)
+      ;; CG 6: Dedicated on-screen primary fragile casters (HT/Viper/Infestor/SwarmHost/Ghost/Raven)
       (define primary-caster-syms
-        '(high-templar viper infestor infestor-burrowed ghost raven))
+        '(high-templar viper infestor infestor-burrowed
+          swarm-host swarm-host-mp swarm-host-burrowed swarm-host-burrowed-mp
+          ghost raven))
       (define onscreen-casters
         (for/fold ([acc '()])
                   ([e (in-list (append (if (list? (frame-perception-ally-spellcasters fp))
@@ -852,19 +875,6 @@
                     (<= (/ (+ (exact->inexact (selection-batcher-emitted-1u-8plus sb)) 1.0)
                            (+ (exact->inexact (selection-batcher-emitted-combat-8plus sb)) 1.0))
                         FAIRPLAY-STRAGGLER-MAX-FRAC))))))
-
-;; Public predicate: true when `it` (or 1-tag combat Move/Attack on `t`) is a
-;; non-caster, non-scout, non-worker single-unit combat straggler while army >= 4.
-(define (single-combat-straggler? sb fp it [frame 0])
-  (define tags (intent-cmd-unit-tags it))
-  (define ab-id (intent-cmd-ability-id it))
-  (define live-cnt (live-combat-army-count fp))
-  (and (>= live-cnt MIN-ARMY-FOR-STRAGGLER-GUARD)
-       (= (length tags) 1)
-       (combat-move-or-attack-ability? ab-id)
-       (not (eq? (intent-cmd-source it) 'macro-scout))
-       (not (set-member? NON-STRAGGLER-RALLY-GROUPS (intent-cmd-squad-or-group-id it)))
-       (single-combat-straggler-tag? sb fp (car tags) live-cnt frame)))
 
 (define (single-combat-straggler-tag? sb fp t live-combat-cnt frame)
   (and (>= live-combat-cnt MIN-ARMY-FOR-STRAGGLER-GUARD)
@@ -1299,8 +1309,12 @@
                    (and (< dt dedup-loops)
                         (<= (fairplay-dist2d tx ty prev-tx prev-ty) PT-EUCLID-DEDUP-DIST-TILES))]
                   [else
+                   (define pt-dedup-r
+                     (if (and (= canon-ab 16) (worker-tag-in-fp? fp t)) ; physics: SC2 MOVE=16 worker-evac safe destination shift >3.0t passes
+                         WORKER-PT-DEDUP-DIST-TILES
+                         PT-EUCLID-DEDUP-DIST-TILES))
                    (or (and (< dt dedup-loops)
-                            (<= (fairplay-dist2d tx ty prev-tx prev-ty) PT-EUCLID-DEDUP-DIST-TILES))
+                            (<= (fairplay-dist2d tx ty prev-tx prev-ty) pt-dedup-r))
                        (and (= canon-ab 16) ; physics: SC2 MOVE
                             (> dt 0)
                             (<= dt PINNED-FLYER-MOVE-SUPPRESS-LOOPS)
