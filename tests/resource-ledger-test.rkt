@@ -23,6 +23,7 @@
          racket/math
          "../builds/schema.rkt"
          "../builds/registry.rkt"
+         "../lib/neural/goal-cortex.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/macro/macro-types.rkt"
          "../lib/macro/resource-ledger.rkt"
@@ -507,4 +508,64 @@
   (check-true (macro-order-chrono? (car vr-ords))
               "W65-P0-3: Void Ray #1 order must carry #:chrono #t"))
 
-(printf "W65-P0-3 resource-ledger-test: ALL PASSED\n")
+;; -----------------------------------------------------------------------------
+;; Wave 70 Lane W70-P0-2: Non-0-Gas Neural Stoichiometry & Simplex Escrow Arbitration
+;; -----------------------------------------------------------------------------
+(let ()
+  ;; (1) Non-0-gas composition (`comp-mix` uses gas AND `g-fac-sec > 0.0`):
+  ;;     Counterfactual shift from low-gas mineral-army directive to high tech+upgrade gas directive
+  ;;     genuinely lifts `gas-demand-rate` and `target-gas-workers` (`G*`)!
+  (define inp-gas3b
+    (mk-ledger-input #:frame 8064 #:minerals 280 #:gas 110
+                     #:supply-used 84 #:supply-cap 110
+                     #:mineral-harvesters 36 #:gas-harvesters 6
+                     #:ready-bldgs (hasheq 'nexus 3 'pylon 7 'gateway 3 'assimilator 3
+                                           'cybernetics-core 1 'twilight-council 1 'forge 1)
+                     #:units (hasheq 'probe 42 'zealot 8 'stalker 4)
+                     #:open-slots (hasheq 'worker 36 'townhall-any 3 'gateway 2 'forge 1 'twilight-council 1)))
+  (define mix-gas (hasheq 'zealot 0.65 'stalker 0.35))
+  (define goals-min-focus (goal-activations 0.70 0.65 0.04 0.04 0.55 0.35 0.25 0.65 0.05 0.15))
+  (define goals-gas-focus (goal-activations 0.35 0.15 0.96 0.96 0.30 0.85 0.60 0.30 0.05 0.20))
+  (define ldg-lo (make-resource-ledger inp-gas3b))
+  (define ldg-hi (make-resource-ledger inp-gas3b))
+  (set-ledger-neural-directive! ldg-lo (evaluate-canonical-goal-directive goals-min-focus))
+  (set-ledger-neural-directive! ldg-hi (evaluate-canonical-goal-directive goals-gas-focus))
+  (define rep-lo (compute-flow-stoichiometry ldg-lo inp-gas3b #:comp-mix mix-gas #:goals goals-min-focus))
+  (define rep-hi (compute-flow-stoichiometry ldg-hi inp-gas3b #:comp-mix mix-gas #:goals goals-gas-focus))
+  (check-true (> (flow-stoichiometry-report-gas-demand-rate rep-hi)
+                 (+ (flow-stoichiometry-report-gas-demand-rate rep-lo) 90.0))
+              (format "W70-P0-2: Non-0-gas neural tech/upgrade directive lifts gas-demand-rate by >90 G/min (lo=~a hi=~a)"
+                      (flow-stoichiometry-report-gas-demand-rate rep-lo)
+                      (flow-stoichiometry-report-gas-demand-rate rep-hi)))
+  (check-true (> (flow-stoichiometry-report-target-gas-workers rep-hi)
+                 (flow-stoichiometry-report-target-gas-workers rep-lo))
+              (format "W70-P0-2: Non-0-gas neural tech/upgrade directive lifts G* (lo=~a hi=~a)"
+                      (flow-stoichiometry-report-target-gas-workers rep-lo)
+                      (flow-stoichiometry-report-target-gas-workers rep-hi)))
+
+  ;; (2) `ledger-reserve!` expansion horizon arbitration from `goal-flow-simplex` + `nabla Phi_theta`:
+  ;;     At 210M bank (~7.2s missing @ ~26 M/s), active neural army+tech spike rejects premature 400M Nexus
+  ;;     freeze while high neural expand directive reserves the 400M Nexus cleanly!
+  (define inp-exp-arb
+    (mk-ledger-input #:frame 8064 #:minerals 210 #:gas 140
+                     #:supply-used 84 #:supply-cap 110
+                     #:mineral-harvesters 27 #:gas-harvesters 6
+                     #:ready-bldgs (hasheq 'nexus 3 'pylon 7 'gateway 6 'assimilator 3 'cybernetics-core 1)
+                     #:units (hasheq 'probe 33 'stalker 12)
+                     #:open-slots (hasheq 'worker 27 'townhall-any 3 'gateway 4)))
+  (define exp-req
+    (ledger-request 'nexus 'worker-expand 'T1-core 'expand 400 0 0 'worker 0.0 1 #f 'expand-pro-curve))
+  (define ldg-spike (make-resource-ledger inp-exp-arb))
+  (set-ledger-neural-directive!
+   ldg-spike
+   (evaluate-canonical-goal-directive (goal-activations 0.20 0.03 0.90 0.88 0.30 0.96 0.80 0.15 0.05 0.20)))
+  (define ldg-expand (make-resource-ledger inp-exp-arb))
+  (set-ledger-neural-directive!
+   ldg-expand
+   (evaluate-canonical-goal-directive (goal-activations 0.75 0.95 0.25 0.25 0.35 0.25 0.20 0.70 0.05 0.20)))
+  (check-true (not (ledger-reserve! ldg-spike exp-req))
+              "W70-P0-2: Active neural army+tech timing spike defers 400M Nexus escrow at 210M bank")
+  (check-true (ledger-reservation? (ledger-reserve! ldg-expand exp-req))
+              "W70-P0-2: High neural expand directive reserves 400M Nexus cleanly at 210M bank"))
+
+(printf "W70-P0-2 resource-ledger-test: ALL PASSED\n")

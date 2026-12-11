@@ -52,6 +52,14 @@
                   frame-perception-enemy-detectors
                   frame-perception-enemy-cloaked-or-burrowed
                   fp-enemy-count)
+         (only-in "../opponent-world-model.rkt"
+                  owm-or-fp-enemy-count
+                  opponent-world-model?
+                  opponent-world-model-last-summary
+                  opponent-world-summary?
+                  opponent-world-summary-requires-detection?
+                  owm-control-signals?
+                  owm-control-signals-requires-detection?)
          (only-in "../engine/arbiter.rkt"
                   make-proposal-claim
                   make-proposal-energy
@@ -103,6 +111,9 @@
 ;; W59-P0-3A: Weak per-state side-table tracking recently-seen enemy positions (15s TTL)
 ;; so Widow Mine unburrow aligns strictly with `unit-mode-micro.rkt` (`>= 358f` dwell, `> 20.0t` clear).
 (define mine-remembered-enemies-table (make-weak-hasheq))
+;; W70-P0-1: Weak per-state side-table tracking 90.0s (2016f) remembered stealth/WarpPrism threat
+;; timestamps `(vector last-frame wp-f stealth-unit-f stealth-bldg-f)` so detector escort holds across fog exits.
+(define stealth-escort-memory-table (make-weak-hasheq))
 
 (define (make-mode-stealth-state)
   (mode-stealth-state
@@ -125,6 +136,7 @@
     (hash-remove! tank-zero-enemy-clear-table st)
     (hash-remove! non-cloak-scan-last-loop-table st)
     (hash-remove! mine-remembered-enemies-table st)
+    (hash-remove! stealth-escort-memory-table st)
     (reset-arbiter-ledger! (mode-stealth-state-fallback-ledger st))))
 
 (define (clear-mode-stealth-depot-cooldown! st [tag #f])
@@ -1786,6 +1798,8 @@
 ;;   - `escorted-det-ids`: `seteqv` of detector tag IDs dispatched for army escort (for lease updates)
 (define (plan-mobile-detector-cloak-and-home-escort
          #:perception [fp #f]
+         #:owm [owm #f]
+         #:stealth-state [stealth-st #f]
          #:ally-units ally-units
          #:ally-buildings ally-bldgs
          #:combat-units combat-units
@@ -2243,47 +2257,87 @@
                   [ry (exact->inexact (hash-ref r 'y 9999.0))])
               (for/or ([th (in-list eff-th-coords-obs)])
                 (fl<= (dist2d-fl rx ry (car th) (cdr th)) 24.0))))]
-         [enemy-warp-prism-any?
-          (if has-fp?
-              (> (+ (fp-enemy-count fp 'warp-prism)
-                    (fp-enemy-count fp 'warp-prism-phasing))
-                 0)
-              (for/or ([e (in-list safe-enemy-units)])
-                (and (hash? e)
-                     (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
-                           '(warp-prism warp-prism-phasing)))))]
+         [owm-req-det?
+          (cond
+            [(opponent-world-model? owm)
+             (define s (opponent-world-model-last-summary owm))
+             (and (opponent-world-summary? s)
+                  (opponent-world-summary-requires-detection? s))]
+            [(opponent-world-summary? owm)
+             (opponent-world-summary-requires-detection? owm)]
+            [(owm-control-signals? owm)
+             (owm-control-signals-requires-detection? owm)]
+            [else #f])]
+         [eff-requires-detection?
+          (or tech-requires-detection? owm-req-det?)]
+         [enemy-warp-prism-now?
+          (or (> (owm-or-fp-enemy-count owm fp 'warp-prism) 0)
+              (and (not has-fp?)
+                   (for/or ([e (in-list safe-enemy-units)])
+                     (and (hash? e)
+                          (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
+                                '(warp-prism warp-prism-phasing))))))]
          [proactive-pvp-home-obs?
           (and (>= (length ally-obs-list) 2)
                (pair? owned-th-coords)
                (eq? obs-enemy-race 'Protoss)
                (>= frame (SC2-SECONDS->FRAMES 187.5)))] ; pro-data: ~3:07 PvP Dark Shrine arrival window
+         [any-enemy-stealth-unit-now?
+          (or (> (+ (owm-or-fp-enemy-count owm fp 'banshee)
+                    (owm-or-fp-enemy-count owm fp 'dark-templar)
+                    (owm-or-fp-enemy-count owm fp 'ghost)
+                    (owm-or-fp-enemy-count owm fp 'widow-mine)
+                    (owm-or-fp-enemy-count owm fp 'lurker))
+                 0)
+              (and (not has-fp?)
+                   (for/or ([e (in-list safe-enemy-units)])
+                     (and (hash? e)
+                          (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
+                                '(banshee dark-templar ghost widow-mine widow-mine-burrowed
+                                  lurker lurker-mp lurker-burrowed lurker-mp-burrowed))))))]
+         [any-enemy-stealth-bldg-now?
+          (or (> (+ (owm-or-fp-enemy-count owm fp 'dark-shrine)
+                    (owm-or-fp-enemy-count owm fp 'lurker-den)
+                    (owm-or-fp-enemy-count owm fp 'ghost-academy))
+                 0)
+              (and (not has-fp?)
+                   (for/or ([eb (in-list safe-enemy-bldgs)])
+                     (and (hash? eb)
+                          (memq (sc2-canonical-structure-sym (ms-hash-unit-type-sym eb))
+                                '(dark-shrine lurker-den lurker-den-mp ghost-academy))))))]
+         [stealth-mem-vec
+          (if (not (mode-stealth-state? stealth-st))
+              #f
+              (let* ([cur-f (if (real? frame) (inexact->exact (truncate frame)) 0)]
+                     [ttl-f (SC2-SECONDS->FRAMES 90.0)] ; physics: 90.0s stealth-escort fog memory TTL
+                     [prev (hash-ref stealth-escort-memory-table stealth-st #f)]
+                     [ok? (and (vector? prev)
+                               (= (vector-length prev) 4)
+                               (>= cur-f (vector-ref prev 0)))]
+                     [wp-f (if enemy-warp-prism-now? cur-f (if ok? (vector-ref prev 1) -99999))]
+                     [su-f (if any-enemy-stealth-unit-now? cur-f (if ok? (vector-ref prev 2) -99999))]
+                     [sb-f (if any-enemy-stealth-bldg-now? cur-f (if ok? (vector-ref prev 3) -99999))]
+                     [nv (vector cur-f wp-f su-f sb-f)])
+                (hash-set! stealth-escort-memory-table stealth-st nv)
+                (vector (<= (- cur-f wp-f) ttl-f)
+                        (<= (- cur-f su-f) ttl-f)
+                        (<= (- cur-f sb-f) ttl-f))))]
+         [enemy-warp-prism-any?
+          (or enemy-warp-prism-now?
+              (and stealth-mem-vec (vector-ref stealth-mem-vec 0)))]
          [any-enemy-stealth-unit?
-          (if has-fp?
-              (> (+ (fp-enemy-count fp 'banshee)
-                    (fp-enemy-count fp 'dark-templar)
-                    (fp-enemy-count fp 'ghost)
-                    (fp-enemy-count fp 'lurker-burrowed))
-                 0)
-              (for/or ([e (in-list safe-enemy-units)])
-                (and (hash? e)
-                     (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
-                           '(banshee dark-templar ghost lurker-burrowed lurker-mp-burrowed)))))]
+          (or any-enemy-stealth-unit-now?
+              (and stealth-mem-vec (vector-ref stealth-mem-vec 1)))]
          [any-enemy-stealth-bldg?
-          (if has-fp?
-              (> (+ (fp-enemy-count fp 'dark-shrine)
-                    (fp-enemy-count fp 'lurker-den))
-                 0)
-              (for/or ([eb (in-list safe-enemy-bldgs)])
-                (and (hash? eb)
-                     (memq (sc2-canonical-structure-sym (ms-hash-unit-type-sym eb))
-                           '(dark-shrine lurker-den lurker-den-mp)))))]
+          (or any-enemy-stealth-bldg-now?
+              (and stealth-mem-vec (vector-ref stealth-mem-vec 2)))]
          [confirmed-cloak-threat?
           (and (pair? ally-obs-list)
                (or (pair? home-cloak-or-drop-enemies)
                    (pair? obs-shimmer-ripples)
                    enemy-warp-prism-any?
                    proactive-pvp-home-obs?
-                   tech-requires-detection?
+                   eff-requires-detection?
                    (pair? undetected-cloak-enemies)
                    any-enemy-stealth-unit?
                    any-enemy-stealth-bldg?))]
@@ -2359,17 +2413,10 @@
                    (>= burrow-mine-cnt 1)
                    has-enemy-burrow-or-sh-counter?
                    confirmed-cloak-threat?
-                   tech-requires-detection?
+                   eff-requires-detection?
+                   enemy-warp-prism-any?
                    any-enemy-stealth-unit?
-                   (if has-fp?
-                       (> (+ (fp-enemy-count fp 'widow-mine)
-                             (fp-enemy-count fp 'widow-mine-burrowed)
-                             (fp-enemy-count fp 'lurker))
-                          0)
-                       (for/or ([e (in-list safe-enemy-units)])
-                         (and (hash? e)
-                              (memq (sc2-canonical-unit-sym (ms-hash-unit-type-sym e))
-                                    '(widow-mine widow-mine-burrowed lurker)))))))]
+                   any-enemy-stealth-bldg?))]
          [run-army-escort!
           (lambda (eff-home-stealth?)
             (when escort-required?

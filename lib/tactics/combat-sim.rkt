@@ -31,6 +31,9 @@
          (only-in "../sc2-placement.rkt"
                   sc2-ground-bfs-dist-at
                   sc2-ground-territory-margin)
+         (only-in "../opponent-world-model.rkt"
+                  owm-upper-quantile-fog-army-value
+                  owm-epistemic-fog-uncertainty)
          "../perception/frame-perception.rkt"
          "tactics-types.rkt")
 
@@ -49,6 +52,7 @@
  sim-verdict-cvar-net-delta
  sim-verdict-cvar-survive-frac
  sim-verdict-cvar-trade-ratio
+ negative-trade-slope-breakoff?
  simulate-squad-engagement
  evaluate-perception-engagement)
 
@@ -1922,6 +1926,16 @@
            (set! n (+ n 1)))))
      (vanguard-medoid-from-vecs xs ys ds vs armed-vec any-armed? n)]))
 
+(define (negative-trade-slope-breakoff? ally-lost-4s enemy-lost-4s local-parity
+                                        #:defending-home? [defending-home? #f])
+  (define al (to-fl ally-lost-4s 0.0))
+  (define el (to-fl enemy-lost-4s 0.0))
+  (define lp (to-fl local-parity 1.0))
+  (and (not defending-home?)
+       (fl>= al 150.0) ; governor-param: >= 150.0 meaningful 4.0s combat loss floor
+       (fl> al (fl* 1.55 (flmax 0.0 el))) ; pro-data: > 1.55x allied/enemy loss slope over 4.0s (90f)
+       (fl< lp 0.80))) ; pro-data: < 0.80 local parity breakoff threshold
+
 (define (simulate-squad-engagement ally-units enemy-units
                                    #:ally-buildings [ally-buildings '()]
                                    #:enemy-buildings [enemy-buildings '()]
@@ -1939,6 +1953,13 @@
                                    #:include-ally-workers? [include-ally-workers? #f]
                                    #:can-reinforce? [can-reinforce? #t]
                                    #:fog-reserve-val [fog-reserve-val 0.0]
+                                   #:fog-upper-reserve-val [fog-upper-reserve-val #f]
+                                   #:fog-staleness [fog-staleness 0.0]
+                                   #:owm [owm #f]
+                                   #:off-base-push? [off-base-push? #f]
+                                   #:snowball-closeout? [snowball-closeout? #f]
+                                   #:recent-ally-lost-4s [recent-ally-lost-4s 0.0]
+                                   #:recent-enemy-lost-4s [recent-enemy-lost-4s 0.0]
                                    #:fog-sigma [fog-sigma 0.0]
                                    #:neural-risk-weight [neural-risk-weight #f]
                                    #:enemy-race [enemy-race 'Unknown]
@@ -1951,8 +1972,33 @@
   (define-values (amx amy acnt)
     (compute-allied-vanguard-medoid ally-units emx emy include-ally-workers?))
   (define eff-fog-val (to-fl fog-reserve-val 0.0))
+  (define eff-fog-stale (clamp-fl (to-fl fog-staleness 0.20) 0.0 1.0)) ; governor-param: [0.0, 1.0] fog staleness prior
+  (define owm-sig-raw
+    (if owm (to-fl (owm-epistemic-fog-uncertainty owm #:fog-staleness eff-fog-stale) 0.0) 0.0))
+  (define eff-fog-sigma
+    (clamp-fl (flmax (to-fl fog-sigma 0.0) owm-sig-raw) 0.0 1.0))
+  (define eff-p80-risk
+    (if (real? neural-risk-weight)
+        (clamp-fl (to-fl neural-risk-weight 0.65) 0.50 1.0) ; governor-param: >=0.50 neutral P80 quantile floor for fog overhang
+        0.65)) ; governor-param: default P80 push-initiation risk weight
+  (define owm-p80-raw
+    (if owm
+        (to-fl (owm-upper-quantile-fog-army-value owm
+                                                  #:sigma-fog eff-fog-sigma
+                                                  #:risk-weight eff-p80-risk
+                                                  #:fog-staleness eff-fog-stale)
+               0.0)
+        0.0))
+  (define fog-stale-w
+    (clamp-fl (flmax 0.35 (flmax eff-fog-stale (fl* 0.75 eff-fog-sigma))) 0.0 1.0)) ; governor-param: fog staleness / epistemic overhang weight
+  (define precheck-p80-val
+    (cond
+      [(or snowball-closeout? (not off-base-push?)) 0.0]
+      [(real? fog-upper-reserve-val) (flmax 0.0 (to-fl fog-upper-reserve-val 0.0))]
+      [(fl> owm-p80-raw 0.0) (fl* fog-stale-w owm-p80-raw)]
+      [else 0.0]))
   (cond
-    [(and (= ecnt 0) (fl< eff-fog-val 50.0))
+    [(and (= ecnt 0) (fl< (flmax eff-fog-val precheck-p80-val) 50.0))
      (sim-verdict 0.0 0.0 9.99 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'commit 0)]
     [(= acnt 0)
      (sim-verdict -500.0 0.0 0.0 0.0 1.0 16.0 #f 'retreat 0)]
@@ -2003,7 +2049,27 @@
 
      (cond
        [(null? e-buckets)
-        (sim-verdict 0.0 0.0 9.99 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'commit 0)]
+        (define a-val-only
+          (for/fold ([av 0.0]) ([ab (in-list a-buckets)])
+            (fl+ av (fl* (exact->inexact (sim-bucket-count0 ab))
+                         (sim-unit-profile-value (sim-bucket-prof ab))))))
+        (define p80-empty-ratio
+          (if (fl> precheck-p80-val 0.0)
+              (flmin 9.99 (fl/ a-val-only (flmax 1.0 precheck-p80-val)))
+              9.99))
+        (if (and off-base-push?
+                 (not snowball-closeout?)
+                 (not maxed-supply?)
+                 (not (eq? posture 'cheese-commit))
+                 (pair? a-buckets)
+                 (fl>= precheck-p80-val 150.0) ; governor-param: >= 150.0 unseen P80 fog overhang
+                 (fl< p80-empty-ratio 0.85)) ; pro-data: < 0.85x P80 fog parity push-initiation block
+            (attach-sim-verdict-cvar!
+             (sim-verdict 0.0 0.0 p80-empty-ratio 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'standoff 0)
+             (fl- a-val-only precheck-p80-val)
+             (clamp-fl p80-empty-ratio 0.0 1.0)
+             p80-empty-ratio)
+            (sim-verdict 0.0 0.0 9.99 1.0 0.0 SIM-DEFAULT-STANDOFF-TILES #f 'commit 0))]
        [(null? a-buckets)
         (sim-verdict -300.0 0.0 0.0 0.0 1.0 16.0 #f 'retreat 0)]
        [else
@@ -2158,14 +2224,29 @@
             [else (flmin 9.99 (fl/ e-kill-c0 a-lost-c0))]))
         (define surv-frac-exp (clamp-fl (fl/ a-surv-c0 (flmax 1.0 a-val0)) 0.0 1.0))
 
-        ;; Two-point stochastic combat rollout: evaluate downside tail / CVaR at upper-quantile fog draw
-        (define sig-fl (clamp-fl (to-fl fog-sigma 0.0) 0.0 1.0))
-        (define-values (cvar-net cvar-trade cvar-surv e-kill-c e-val-eff)
+        ;; Two-point stochastic combat rollout: evaluate downside tail / CVaR at upper-quantile P80 fog draw
+        (define sig-fl eff-fog-sigma)
+        (define vis-e-val0
+          (for/fold ([vv 0.0]) ([eb (in-list real-e-buckets)])
+            (fl+ vv (fl* (exact->inexact (sim-bucket-count0 eb))
+                         (sim-unit-profile-value (sim-bucket-prof eb))))))
+        (define explicit-p80-fog
           (cond
-            [(and (fl>= eff-fog-val 50.0) (fl> sig-fl 0.02)) ; physics: >=50.0 unseen fog reserve with positive epistemic sigma
+            [(real? fog-upper-reserve-val)
+             (flmax eff-fog-val (to-fl fog-upper-reserve-val 0.0))]
+            [(fl> owm-p80-raw 0.0)
+             (define p80-overhang (flmax 0.0 (fl- owm-p80-raw (fl+ vis-e-val0 eff-fog-val))))
+             (fl+ eff-fog-val (fl* fog-stale-w p80-overhang))]
+            [else -1.0]))
+        (define-values (cvar-net cvar-trade cvar-surv e-kill-c e-val-eff tail-e-val tail-fog-used)
+          (cond
+            [(or (fl>= explicit-p80-fog 50.0)
+                 (and (fl>= eff-fog-val 50.0) (fl> sig-fl 0.02))) ; physics: >=50.0 unseen fog reserve with P80 overhang or positive epistemic sigma
              (define upper-fog-val
-               (fl+ (fl* eff-fog-val (fl+ 1.0 (fl* 0.75 sig-fl))) ; governor-param: 0.75 * sigma proportional fog tail
-                    (fl* 200.0 sig-fl))) ; governor-param: +200 * sigma unseen unit spawn quantum
+               (if (fl>= explicit-p80-fog 0.0)
+                   explicit-p80-fog
+                   (fl+ (fl* eff-fog-val (fl+ 1.0 (fl* 0.75 sig-fl))) ; governor-param: 0.75 * sigma proportional fog tail
+                        (fl* 200.0 sig-fl)))) ; governor-param: +200 * sigma unseen unit spawn quantum
              (define upper-fog-b (build-fog-reserve-buckets upper-fog-val enemy-race fog-fx fog-fy fog-fz))
              (define raw-tail-eb (append real-e-buckets upper-fog-b))
              (define tail-eb
@@ -2193,9 +2274,11 @@
                      tr-t
                      (clamp-fl (fl/ a-surv-t (flmax 1.0 a-val0)) 0.0 1.0)
                      e-kill-c0
-                     (flmax e-val0 (fl* 0.50 (fl+ e-val0 evt))))] ; physics: blended expected/tail enemy value
+                     (flmax e-val0 (fl* 0.50 (fl+ e-val0 evt))) ; physics: blended expected/tail enemy value
+                     evt
+                     upper-fog-val)]
             [else
-             (values commit-net-exp trade-ratio-exp surv-frac-exp e-kill-c0 e-val0)]))
+             (values commit-net-exp trade-ratio-exp surv-frac-exp e-kill-c0 e-val0 e-val0 eff-fog-val)]))
         (void e-val-eff)
 
         ;; Neural -> Stochastic alignment via continuous `lambda_risk(d)`:
@@ -2334,11 +2417,29 @@
         (define closing-loss-veto?
           (and (fl>= first-loss-frac SIM-FIRST-SHOT-LOSS-CAP)
                (not eff-last-th?)))
+        (define p80-fog-overhang-veto?
+          (and off-base-push?
+               (not defending-own-th-18?)
+               (not eff-last-th?)
+               (not snowball-closeout?)
+               (not maxed-supply?)
+               (not (eq? posture 'cheese-commit))
+               (fl>= tail-fog-used 150.0) ; governor-param: >= 150.0 unseen P80 fog overhang required to gate off-base push initiation
+               (or (fl< (fl/ a-val0 (flmax 1.0 tail-e-val)) 0.85) ; pro-data: < 0.85x P80 fog parity off-base push-initiation block
+                   (fl< cvar-trade 0.85)))) ; pro-data: < 0.85x P80 downside trade ratio block
+        (define local-val-parity (fl/ a-val0 (flmax 1.0 e-val0)))
+        (define neg-slope-breakoff?
+          (negative-trade-slope-breakoff? recent-ally-lost-4s
+                                          recent-enemy-lost-4s
+                                          (flmin local-val-parity trade-ratio)
+                                          #:defending-home? (or defending-own-th-18? eff-last-th?)))
 
         (define commit-favorable?
           (and (not undetected-threat?)
                (not uphill-blind?)
                (not closing-loss-veto?)
+               (not p80-fog-overhang-veto?)
+               (not neg-slope-breakoff?)
                (or (and (fl>= e-kill-c (fl* 0.92 e-val0)) ; physics: decisive wipe clears enemy force
                         (or (not zerg-offcreep-melee-vs-armored-ranged?)
                             (fl>= trade-ratio req-ratio)))
@@ -2392,6 +2493,8 @@
         (define capital-air-dive?
           (and (not undetected-threat?)
                (not uphill-blind?)
+               (not p80-fog-overhang-veto?)
+               (not neg-slope-breakoff?)
                (or (not can-reinforce?) (not closing-loss-veto?))
                (pair? real-e-buckets)
                (> ally-aa-cnt 0)
@@ -2417,6 +2520,8 @@
           (and (not undetected-threat?)
                (not uphill-blind?)
                (not closing-loss-veto?)
+               (not p80-fog-overhang-veto?)
+               (not neg-slope-breakoff?)
                (fl>= eff-choke SIM-NARROW-CHOKE-MAX)
                (or (and (fl>= trade-ratio (if mass-cap-or-siege? 1.08 (fl* 0.85 req-ratio))) ; governor-param: >=1.08x vs entrenched multi-siege
                         (fl>= surv-frac SIM-SURVIVE-FRAC-FLOOR))
@@ -2506,9 +2611,14 @@
           (cond
             [pure-timed-summons?
              'retreat]
+            [(and can-mobile-retreat? neg-slope-breakoff?)
+             'retreat]
             [(and undetected-threat? (not commit-favorable?))
              'await-detector]
-            [(or commit-favorable? capital-air-dive? favorable-artillery-dive? exposed-host-punish?)
+            [(or commit-favorable?
+                 capital-air-dive?
+                 favorable-artillery-dive?
+                 (and exposed-host-punish? (not p80-fog-overhang-veto?)))
              'commit]
             [(and can-mobile-retreat? mobile-pursuit-threat?)
              'retreat]
@@ -2538,6 +2648,10 @@
                       (or (not can-mobile-retreat?)
                           (fl<= a-lost-r (fl* 0.05 (flmax 1.0 a-val0)))))) ; governor-param: <= 5% perimeter hold
              'standoff]
+            [p80-fog-overhang-veto?
+             (if (and can-mobile-retreat? (fl>= escape-frac SIM-RETREAT-SURVIVE-MIN))
+                 'retreat
+                 'standoff)]
             [else
              'commit]))
 
@@ -2605,6 +2719,13 @@
                                         #:posture [posture 'macro-expand]
                                         #:timing-commit? [timing-commit? #f]
                                         #:fog-reserve-val [fog-reserve-val 0.0]
+                                        #:fog-upper-reserve-val [fog-upper-reserve-val #f]
+                                        #:fog-staleness [fog-staleness 0.0]
+                                        #:owm [owm #f]
+                                        #:off-base-push? [off-base-push? #f]
+                                        #:snowball-closeout? [snowball-closeout? #f]
+                                        #:recent-ally-lost-4s [recent-ally-lost-4s 0.0]
+                                        #:recent-enemy-lost-4s [recent-enemy-lost-4s 0.0]
                                         #:fog-sigma [fog-sigma 0.0]
                                         #:neural-risk-weight [neural-risk-weight #f]
                                         #:enemy-race [enemy-race 'Unknown])
@@ -2690,6 +2811,13 @@
                                 #:supply-used fp-sup-used
                                 #:can-reinforce? fp-can-reinforce?
                                 #:fog-reserve-val fog-reserve-val
+                                #:fog-upper-reserve-val fog-upper-reserve-val
+                                #:fog-staleness fog-staleness
+                                #:owm owm
+                                #:off-base-push? off-base-push?
+                                #:snowball-closeout? snowball-closeout?
+                                #:recent-ally-lost-4s recent-ally-lost-4s
+                                #:recent-enemy-lost-4s recent-enemy-lost-4s
                                 #:fog-sigma fog-sigma
                                 #:neural-risk-weight neural-risk-weight
                                 #:enemy-race enemy-race

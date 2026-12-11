@@ -5812,46 +5812,38 @@
               [tot-sup (for/sum ([u (in-list main-units)]) (v2-unit-combat-supply u))])
          (and caster-nx
               (>= tot-sup 14.0) ; physics: >=14.0 combat supply minimum strategic recall cohort
-              (let-values ([(rtx rty ctags csup cval) (v2-select-recall-2p5-disc main-units nova-pts)])
-                (let* ([mcx (/ (for/sum ([u (in-list main-units)])
-                                 (* (v2-unit-combat-supply u) (exact->inexact (hash-ref u 'x base-x))))
-                               tot-sup)]
-                       [mcy (/ (for/sum ([u (in-list main-units)])
-                                 (* (v2-unit-combat-supply u) (exact->inexact (hash-ref u 'y base-y))))
-                               tot-sup)]
-                       [eval-cx (if rtx rtx mcx)]
-                       [eval-cy (if rty rty mcy)]
-                       [no-nova-14t?
-                        (not (ormap (lambda (np) (<= (fast-dist2d eval-cx eval-cy (car np) (cdr np)) 14.0)) nova-pts))] ; physics: 14.0t Nova guard
-                       [min-nx-d
-                        (for/fold ([bd +inf.0]) ([nx (in-list ready-nxs)])
-                          (min bd (fast-dist2d eval-cx eval-cy
-                                               (exact->inexact (hash-ref nx 'x base-x))
-                                               (exact->inexact (hash-ref nx 'y base-y)))))]
-                       [e-val-22t (v2-enemy-combat-power-within eval-cx eval-cy enemy-units enemy-bldgs 22.0)] ; physics: 22.0t siege/Colossus battle horizon
-                       [our-val-22t
-                        (for/sum ([u (in-list main-units)]
-                                  #:when (<= (fast-dist2d eval-cx eval-cy
-                                                          (exact->inexact (hash-ref u 'x 0.0))
-                                                          (exact->inexact (hash-ref u 'y 0.0)))
-                                             22.0)) ; physics: 22.0t local expeditionary cohort radius
-                          (v2-unit-combat-val u))]
-                       [mode-a?
-                        (and (> min-nx-d 40.0) ; physics: >40.0t deep expeditionary distance from nearest ready Nexus
-                             (>= e-val-22t 600.0) ; physics: >=600.0 lethal enemy army value
-                             (< (/ our-val-22t (max 1.0 e-val-22t)) 0.45))] ; physics: <0.45x outnumbered wipe ratio
-                       [mode-b?
-                        (and (not mode-a?)
-                             (v2-home-crisis-recall-due?
-                              ready-nxs main-units mcx mcy base-x base-y nat-x nat-y
-                              ally-units ally-bldgs enemy-units enemy-bldgs))])
-                  (and no-nova-14t?
-                       (or mode-a? mode-b?)
-                       rtx rty
-                       (nexus-recall-decision (hash-ref caster-nx 'id 0) ; physics: 0 null tag fallback
-                                              rtx rty
-                                              (if mode-a? 'wipe-save 'base-trade)
-                                              ctags csup cval))))))))
+              (let* ([mcx (/ (for/sum ([u (in-list main-units)]) (* (v2-unit-combat-supply u) (exact->inexact (hash-ref u 'x base-x)))) tot-sup)]
+                     [mcy (/ (for/sum ([u (in-list main-units)]) (* (v2-unit-combat-supply u) (exact->inexact (hash-ref u 'y base-y)))) tot-sup)]
+                     [max-sp (+ 2.5 (for/fold ([mr 0.0]) ([u (in-list main-units)]) ; physics: 2.5t recall disc radius triangle bound
+                                      (max mr (fast-dist2d mcx mcy (exact->inexact (hash-ref u 'x mcx)) (exact->inexact (hash-ref u 'y mcy))))))]
+                     [min-nx-mcx (for/fold ([bd +inf.0]) ([nx (in-list ready-nxs)])
+                                   (min bd (fast-dist2d mcx mcy (exact->inexact (hash-ref nx 'x base-x)) (exact->inexact (hash-ref nx 'y base-y)))))]
+                     [e-up (v2-enemy-combat-power-within mcx mcy enemy-units enemy-bldgs (+ 22.0 max-sp))] ; physics: 22.0t + spread upper bound
+                     [o-lo (if (<= max-sp 19.5) ; physics: 22.0t - spread positive inner lower-bound radius
+                               (for/sum ([u (in-list main-units)] #:when (<= (fast-dist2d mcx mcy (exact->inexact (hash-ref u 'x 0.0)) (exact->inexact (hash-ref u 'y 0.0))) (- 22.0 max-sp)))
+                                 (v2-unit-combat-val u))
+                               0.0)]
+                     [mode-a-cand? (and (> (+ min-nx-mcx max-sp) 40.0) (>= e-up 600.0) (< (/ o-lo (max 1.0 e-up)) 0.45))] ; physics: >40.0t / >=600v / <0.45x exact triangle prefilter
+                     [mode-b-pre? (and (not mode-a-cand?) (v2-home-crisis-recall-due? ready-nxs main-units mcx mcy base-x base-y nat-x nat-y ally-units ally-bldgs enemy-units enemy-bldgs))])
+                (and (or mode-a-cand? mode-b-pre?)
+                     (let-values ([(rtx rty ctags csup cval) (v2-select-recall-2p5-disc main-units nova-pts)])
+                       (let* ([eval-cx (if rtx rtx mcx)]
+                              [eval-cy (if rty rty mcy)]
+                              [no-nova-14t? (not (ormap (lambda (np) (<= (fast-dist2d eval-cx eval-cy (car np) (cdr np)) 14.0)) nova-pts))] ; physics: 14.0t Nova guard
+                              [min-nx-d (for/fold ([bd +inf.0]) ([nx (in-list ready-nxs)])
+                                          (min bd (fast-dist2d eval-cx eval-cy (exact->inexact (hash-ref nx 'x base-x)) (exact->inexact (hash-ref nx 'y base-y)))))]
+                              [e-val-22t (v2-enemy-combat-power-within eval-cx eval-cy enemy-units enemy-bldgs 22.0)] ; physics: 22.0t siege/Colossus battle horizon
+                              [our-val-22t (for/sum ([u (in-list main-units)] #:when (<= (fast-dist2d eval-cx eval-cy (exact->inexact (hash-ref u 'x 0.0)) (exact->inexact (hash-ref u 'y 0.0))) 22.0)) ; physics: 22.0t cohort radius
+                                             (v2-unit-combat-val u))]
+                              [mode-a? (and (> min-nx-d 40.0) (>= e-val-22t 600.0) (< (/ our-val-22t (max 1.0 e-val-22t)) 0.45))] ; physics: >40.0t / >=600v / <0.45x wipe ratio
+                              [mode-b? (and (not mode-a?) (or mode-b-pre? (v2-home-crisis-recall-due? ready-nxs main-units mcx mcy base-x base-y nat-x nat-y ally-units ally-bldgs enemy-units enemy-bldgs)))])
+                         (and no-nova-14t?
+                              (or mode-a? mode-b?)
+                              rtx rty
+                              (nexus-recall-decision (hash-ref caster-nx 'id 0) ; physics: 0 null tag fallback
+                                                     rtx rty
+                                                     (if mode-a? 'wipe-save 'base-trade)
+                                                     ctags csup cval))))))))))
 
 (define (v2-extract-neutral-watchtowers neutral-units)
   (if (not (list? neutral-units))
@@ -13123,7 +13115,7 @@
            (filter (lambda (b)
                      (and (hash? b) (bldg-ready? b)
                           (memq (fast-canonical-structure-sym (unit-type-sym b)) '(hatchery lair hive))))
-                   ally-bldgs))
+                   non-tumor-ally-bldgs))
          (define (hatch-larva-cnt-w52 hrec)
            (define exp-l (and (hash? hrec) (hash-ref hrec 'larva-count #f)))
            (if (exact-nonnegative-integer? exp-l)
@@ -16316,24 +16308,39 @@
       (define tid (hash-ref th 'id 0)) ; physics: 0 null tag
       (when (> tid 0) ; physics: positive TownHall tag
         (hash-set! th-rally-targets-ht tid (hash-ref th 'rally-targets '()))))
+    (define mp-cache-sig
+      (and (null? active-nuke-pts)
+           (list (length step-mps) (length known-enemy-th-pts)
+                 (for/list ([th (in-list th-recs)])
+                   (vector (hash-ref th 'id 0)
+                           (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                           (>= (exact->inexact (hash-ref th 'build-progress 1.0)) 0.85) ; pro-data: 0.85 pre-split threshold
+                           (or (eq? (hash-ref th 'flying? #f) #t) (eq? (hash-ref th 'is-flying #f) #t)))))))
+    (define mp-cache-rec (and mp-cache-sig (hash-ref (rt-l2-scratch rt) 'v2-sat-mp-cache #f)))
+    (define mp-cache-hit?
+      (and (vector? mp-cache-rec)
+           (<= 0 (- frame (vector-ref mp-cache-rec 0)) 16) ; governor-param: <=16f (0.71s) stationary patch-ownership cache window
+           (equal? mp-cache-sig (vector-ref mp-cache-rec 1))))
     (define legal-mp-vecs
-      (reverse
-       (for/fold ([acc '()]) ([mp (in-list step-mps)])
-         (define mid (hash-ref mp 'id 0)) ; physics: 0 null tag
-         (if (<= mid 0)
-             acc
-             (let ([mx (exact->inexact (hash-ref mp 'x 9999.0))] ; physics: 9999 sentinel
-                   [my (exact->inexact (hash-ref mp 'y 9999.0))] ; physics: 9999 sentinel
-                   [mc (safe-nonneg-int (or (hash-ref mp 'mineral-contents #f)
-                                            (hash-ref mp 'minerals 1500)) ; physics: 1500M default patch reserve
-                                        1500)]) ; physics: default 1500M patch
-               (if (runtime-mineral-legal-for-gather? mx my mc)
-                   (cons (vector mid mx my mc) acc)
-                   acc))))))
+      (if mp-cache-hit?
+          (vector-ref mp-cache-rec 2)
+          (reverse
+           (for/fold ([acc '()]) ([mp (in-list step-mps)])
+             (define mid (hash-ref mp 'id 0)) ; physics: 0 null tag
+             (if (<= mid 0)
+                 acc
+                 (let ([mx (exact->inexact (hash-ref mp 'x 9999.0))] ; physics: 9999 sentinel
+                       [my (exact->inexact (hash-ref mp 'y 9999.0))] ; physics: 9999 sentinel
+                       [mc (safe-nonneg-int (or (hash-ref mp 'mineral-contents #f)
+                                                (hash-ref mp 'minerals 1500)) 1500)]) ; physics: 1500M default patch reserve
+                   (if (runtime-mineral-legal-for-gather? mx my mc)
+                       (cons (vector mid mx my mc) acc)
+                       acc)))))))
     (define e-grid-sat (frame-perception-enemy-all-grid step-fp))
     (define a-grid-sat (frame-perception-ally-all-grid step-fp))
     (define th-schmitt-ht
       (hash-ref! (rt-l2-scratch rt) 'v2-th-threat-schmitt-ht (lambda () (make-hasheqv))))
+    (define near-mp-by-tid-ht (if mp-cache-hit? (vector-ref mp-cache-rec 4) (make-hasheqv)))
     (define sat-bases
       (for/list ([th (in-list th-recs)])
         (define tid (hash-ref th 'id 0)) ; physics: 0 null tag
@@ -16342,13 +16349,12 @@
         (define th-bp (exact->inexact (hash-ref th 'build-progress 1.0))) ; physics: 1.0 completed default
         (define th-fly? (or (eq? (hash-ref th 'flying? #f) #t) (eq? (hash-ref th 'is-flying #f) #t)))
         (define near-mp-tags
-          (if (or th-fly? (< th-bp 0.85)) ; pro-data: >=0.85 build-progress coming-online pre-split threshold
-              '()
-              (for/fold ([mtags '()]) ([mv (in-list legal-mp-vecs)])
-                (if (<= (fast-dist2d thx thy (vector-ref mv 1) (vector-ref mv 2))
-                        wsat:SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST)
-                    (cons (vector-ref mv 0) mtags)
-                    mtags))))
+          (cond [(or th-fly? (< th-bp 0.85)) '()] ; pro-data: >=0.85 build-progress coming-online pre-split threshold
+                [mp-cache-hit? (hash-ref near-mp-by-tid-ht tid '())]
+                [else (let ([mts (for/fold ([mtags '()]) ([mv (in-list legal-mp-vecs)])
+                                   (if (<= (fast-dist2d thx thy (vector-ref mv 1) (vector-ref mv 2)) wsat:SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST)
+                                       (cons (vector-ref mv 0) mtags) mtags))])
+                        (hash-set! near-mp-by-tid-ht tid mts) mts)]))
         (define ew-13t-cnt 0) ; physics: 0 initial enemy workers within 13t
         (define nonw-enemy-aw-val 0.0) ; physics: 0.0 initial enemy anti-worker threat
         (define enemy-combat-16t-val 0.0) ; physics: 0.0 initial 16.0t outer-base siege threat value
@@ -16401,32 +16407,27 @@
              (if (>= ew-13t-cnt 3) (* 40.0 (exact->inexact ew-13t-cnt)) 0.0))) ; pro-data: ignore <3 passive enemy workers
         (define ally-def-val 0.0) ; physics: 0.0 initial local defender value
         (define miner-hp-loss-48f? #f)
-        (fp-grid-for-each-within
-         a-grid-sat thx thy 15.0 ; physics: 15.0t local defender radius
-         (lambda (ae d2)
-           (define ar (fp-entry-unit ae))
-           (cond
-             [(fp-entry-bldg? ae)
-              (when (>= (exact->inexact (hash-ref ar 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
-                (define absym (fast-canonical-structure-sym (unit-type-sym ar)))
-                (set! ally-def-val
-                      (+ ally-def-val
-                         (cond [(eq? absym 'planetary-fortress) 650.0] ; physics: 650.0 PF defense value
-                               [(memq absym '(bunker photon-cannon spine-crawler)) 200.0] ; physics: 200.0 static defense
-                               [(memq absym '(shield-battery missile-turret spore-crawler)) 125.0] ; physics: 125.0 support defense
-                               [else 0.0]))))]
-             [else
-              (when (and (not miner-hp-loss-48f?)
-                         (fl<= d2 169.0) ; physics: 13.0t^2 local miner HP-loss radius
-                         (fp-entry-true-worker? ae))
-                (define wid (fp-entry-tag ae))
-                (when (and (> wid 0) (<= (- frame (hash-ref ally-dmg-frame-ht wid -9999)) 48)) ; physics: <=48f (~2.1s) local miner HP loss
-                  (set! miner-hp-loss-48f? #t)))
-              (when (combat-unit-record? ar #f)
-                (define cp (sc2-unit-total-cost-pair (fast-canonical-unit-sym (unit-type-sym ar)) '(100 . 0)))
-                (set! ally-def-val
-                      (+ ally-def-val
-                         (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp))))))))])))
+        (when (or (> enemy-aw-val 0.0) (>= enemy-combat-16t-val 600.0) (not (hash-empty? ally-dmg-frame-ht)) (hash-has-key? th-schmitt-ht tid)) ; physics: skip 15t ally grid scan when base has 0 local threats & 0 damage
+          (fp-grid-for-each-within a-grid-sat thx thy 15.0 ; physics: 15.0t local defender radius
+            (lambda (ae d2)
+              (define ar (fp-entry-unit ae))
+              (cond
+                [(fp-entry-bldg? ae)
+                 (when (>= (exact->inexact (hash-ref ar 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                   (define absym (fast-canonical-structure-sym (unit-type-sym ar)))
+                   (set! ally-def-val (+ ally-def-val
+                                         (cond [(eq? absym 'planetary-fortress) 650.0] ; physics: 650.0 PF defense value
+                                               [(memq absym '(bunker photon-cannon spine-crawler)) 200.0] ; physics: 200.0 static defense
+                                               [(memq absym '(shield-battery missile-turret spore-crawler)) 125.0] ; physics: 125.0 support defense
+                                               [else 0.0]))))]
+                [else
+                 (when (and (not miner-hp-loss-48f?) (fl<= d2 169.0) (fp-entry-true-worker? ae)) ; physics: 13.0t^2 local miner HP-loss radius
+                   (define wid (fp-entry-tag ae))
+                   (when (and (> wid 0) (<= (- frame (hash-ref ally-dmg-frame-ht wid -9999)) 48)) ; physics: <=48f (~2.1s) local miner HP loss
+                     (set! miner-hp-loss-48f? #t)))
+                 (when (combat-unit-record? ar #f)
+                   (define cp (sc2-unit-total-cost-pair (fast-canonical-unit-sym (unit-type-sym ar)) '(100 . 0)))
+                   (set! ally-def-val (+ ally-def-val (max 50.0 (+ (exact->inexact (car cp)) (* 1.5 (exact->inexact (cdr cp))))))))]))))
         (define base-hp-loss-48f?
           (and (or (> enemy-aw-val 0.0) (zero? ew-13t-cnt)) ; physics: combat or cloaked/ranged damage, not lone passive worker slap
                (or (and (> tid 0) (<= (- frame (hash-ref ally-dmg-frame-ht tid -9999)) 48)) ; physics: <=48f (~2.1s) TownHall HP loss
@@ -16544,35 +16545,32 @@
          gas-thr-val)))
 
     (define sat-mins
-      (reverse
-       (for/fold ([acc '()]) ([mv (in-list legal-mp-vecs)])
-         (define mid (vector-ref mv 0))
-         (define mx (vector-ref mv 1))
-         (define my (vector-ref mv 2))
-         (define mcontents (vector-ref mv 3))
-         (define mp-nuked?
-           (and (pair? active-nuke-pts)
-                (ormap (lambda (np) (<= (fast-dist2d mx my (car np) (cdr np)) 13.0)) ; physics: <=13.0t mineral patch Nuke keep-out
-                       active-nuke-pts)))
-         (define owner-th
-           (and (not mp-nuked?)
-                (pair? sat-bases)
-                (let ([cand (argmin (lambda (sb)
-                                      (if (and (not (wsat:sat-base-info-flying? sb))
-                                               (or (wsat:sat-base-info-ready? sb)
-                                                   (pair? (wsat:sat-base-info-mineral-patch-tags sb))))
-                                          (fast-dist2d mx my (wsat:sat-base-info-x sb) (wsat:sat-base-info-y sb))
-                                          9999.0)) ; physics: 9999 non-ready base sentinel
-                                    sat-bases)])
-                  (and (not (wsat:sat-base-info-flying? cand))
-                       (or (wsat:sat-base-info-ready? cand)
-                           (pair? (wsat:sat-base-info-mineral-patch-tags cand)))
-                       (<= (fast-dist2d mx my (wsat:sat-base-info-x cand) (wsat:sat-base-info-y cand))
-                           wsat:SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST)
-                       (wsat:sat-base-info-tag cand)))))
-         (if (and owner-th (> owner-th 0)) ; physics: >0 valid owned ready TownHall tag
-             (cons (wsat:sat-mineral-info mid mx my mcontents owner-th #t) acc)
-             acc))))
+      (if mp-cache-hit?
+          (vector-ref mp-cache-rec 3)
+          (let ([computed-mins
+                 (reverse
+                  (for/fold ([acc '()]) ([mv (in-list legal-mp-vecs)])
+                    (define mid (vector-ref mv 0))
+                    (define mx (vector-ref mv 1))
+                    (define my (vector-ref mv 2))
+                    (define mcontents (vector-ref mv 3))
+                    (define mp-nuked? (and (pair? active-nuke-pts) (ormap (lambda (np) (<= (fast-dist2d mx my (car np) (cdr np)) 13.0)) active-nuke-pts))) ; physics: <=13.0t Nuke keep-out
+                    (define owner-th
+                      (and (not mp-nuked?) (pair? sat-bases)
+                           (let ([cand (argmin (lambda (sb)
+                                                 (if (and (not (wsat:sat-base-info-flying? sb))
+                                                          (or (wsat:sat-base-info-ready? sb) (pair? (wsat:sat-base-info-mineral-patch-tags sb))))
+                                                     (fast-dist2d mx my (wsat:sat-base-info-x sb) (wsat:sat-base-info-y sb))
+                                                     9999.0)) sat-bases)]) ; physics: 9999 non-ready base sentinel
+                             (and (not (wsat:sat-base-info-flying? cand))
+                                  (or (wsat:sat-base-info-ready? cand) (pair? (wsat:sat-base-info-mineral-patch-tags cand)))
+                                  (<= (fast-dist2d mx my (wsat:sat-base-info-x cand) (wsat:sat-base-info-y cand)) wsat:SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST)
+                                  (wsat:sat-base-info-tag cand)))))
+                    (if (and owner-th (> owner-th 0)) (cons (wsat:sat-mineral-info mid mx my mcontents owner-th #t) acc) acc)))]) ; physics: >0 owned ready TownHall tag
+            (when mp-cache-sig
+              (hash-set! (rt-l2-scratch rt) 'v2-sat-mp-cache
+                         (vector frame mp-cache-sig legal-mp-vecs computed-mins near-mp-by-tid-ht)))
+            computed-mins)))
 
     (define sat-mules
       (if (not (eq? race 'Terran))
@@ -16750,65 +16748,50 @@
        #:th-rally-targets (and (> (hash-count th-rally-targets-ht) 0) th-rally-targets-ht) ; physics: >0 ground-truth rally records
        #:enemy-base-coords known-enemy-th-pts))
 
-    (define legal-gather-tags (mutable-seteqv))
-    (define tgt-xy-by-tag (make-hasheqv))
-    (for ([sb (in-list sat-bases)])
-      (hash-set! tgt-xy-by-tag (wsat:sat-base-info-tag sb)
-                 (cons (wsat:sat-base-info-x sb) (wsat:sat-base-info-y sb))))
-    (for ([sg (in-list sat-gases)])
-      (define gtag (wsat:sat-gas-info-tag sg))
-      (when (and (> gtag 0) (wsat:sat-gas-info-ready? sg) (> (wsat:sat-gas-info-vespene-contents sg) 0)) ; physics: >0 live owned gas tag
-        (set-add! legal-gather-tags gtag))
-      (hash-set! tgt-xy-by-tag gtag
-                 (cons (wsat:sat-gas-info-x sg) (wsat:sat-gas-info-y sg))))
-    (for ([sm (in-list sat-mins)])
-      (define mtag (wsat:sat-mineral-info-tag sm))
-      (when (> mtag 0) ; physics: >0 legal owned-base mineral tag
-        (set-add! legal-gather-tags mtag))
-      (hash-set! tgt-xy-by-tag mtag
-                 (cons (wsat:sat-mineral-info-x sm) (wsat:sat-mineral-info-y sm))))
-
-    (for ([sd (in-list raw-sat-dirs)]
-          #:unless (or (and skip-bo? (eq? (wsat:sat-directive-kind sd) 'rally-workers))
-                       (and (eq? (wsat:sat-directive-kind sd) 'harvest-gather)
-                            (not (set-member? legal-gather-tags (wsat:sat-directive-target-tag sd))))))
-      (define is-rally? (eq? (wsat:sat-directive-kind sd) 'rally-workers))
-      (define utags (wsat:sat-directive-unit-tags sd))
-      (define ttag (wsat:sat-directive-target-tag sd))
-      ;; Always pass the target mineral/geyser `(mx, my)` as `tpt` so `tk = 'unit`
-      ;; viewport checks guarantee the clicked mineral patch itself is inside the viewport!
-      (define tpt (hash-ref tgt-xy-by-tag ttag (cons base-x base-y)))
-      (define base-ref-pt
-        (if (and is-rally? (pair? utags))
-            (hash-ref tgt-xy-by-tag (car utags) tpt)
-            tpt))
-      (define base-idx
-        (or (for/or ([sb (in-list sat-bases)] [idx (in-naturals 1)]) ; physics: 1-based base index
-              (and (<= (fast-dist2d (car base-ref-pt) (cdr base-ref-pt)
-                                    (wsat:sat-base-info-x sb) (wsat:sat-base-info-y sb))
-                       SC2-BASE-RESOURCE-RADIUS)
-                   (string->symbol (format "base-~a" idx))))
-            'base-main))
-      (define cross-base-rally?
-        (and is-rally?
-             (> (fast-dist2d (car base-ref-pt) (cdr base-ref-pt) (car tpt) (cdr tpt)) 10.0))) ; physics: >10.0t cross-base TownHall worker rally
-      (define ic
-        (if cross-base-rally?
-            (let ([clean-utags (filter (lambda (t) (and (exact-integer? t) (> t 0))) utags)]) ; physics: positive SC2 unit tags
-              (and (pair? clean-utags)
-                   (fp2:make-intent-cmd
-                    #:source 'macro-rally
-                    #:priority (if (wsat:sat-directive-urgent? sd) 1 2) ; governor-param: P1 urgent vs P2 routine rally
-                    #:squad-or-group-id (per-base-macro-id-at (car tpt) (cdr tpt))
-                    #:unit-tags clean-utags
-                    #:ability-id 3690 ; physics: AbilityId.RALLY_WORKERS = 3690
-                    #:target-kind 'point
-                    #:target-x (car tpt)
-                    #:target-y (cdr tpt)
-                    #:target-unit-tag 0))) ; physics: 0 point-targeted minimap rally
-            (fp2:sat-cmd->intent-cmd sd (car tpt) (cdr tpt) #:base-id base-idx)))
-      (when ic
-        (set! sat-intents (cons ic sat-intents)))))
+    (when (pair? raw-sat-dirs)
+      (let ([legal-gather-tags (mutable-seteqv)]
+            [tgt-xy-by-tag (make-hasheqv)])
+        (for ([sb (in-list sat-bases)])
+          (hash-set! tgt-xy-by-tag (wsat:sat-base-info-tag sb) (cons (wsat:sat-base-info-x sb) (wsat:sat-base-info-y sb))))
+        (for ([sg (in-list sat-gases)])
+          (let ([gtag (wsat:sat-gas-info-tag sg)])
+            (when (and (> gtag 0) (wsat:sat-gas-info-ready? sg) (> (wsat:sat-gas-info-vespene-contents sg) 0)) ; physics: >0 live owned gas tag
+              (set-add! legal-gather-tags gtag))
+            (hash-set! tgt-xy-by-tag gtag (cons (wsat:sat-gas-info-x sg) (wsat:sat-gas-info-y sg)))))
+        (for ([sm (in-list sat-mins)])
+          (let ([mtag (wsat:sat-mineral-info-tag sm)])
+            (when (> mtag 0) (set-add! legal-gather-tags mtag)) ; physics: >0 legal owned-base mineral tag
+            (hash-set! tgt-xy-by-tag mtag (cons (wsat:sat-mineral-info-x sm) (wsat:sat-mineral-info-y sm)))))
+        (for ([sd (in-list raw-sat-dirs)]
+              #:unless (or (and skip-bo? (eq? (wsat:sat-directive-kind sd) 'rally-workers))
+                           (and (eq? (wsat:sat-directive-kind sd) 'harvest-gather)
+                                (not (set-member? legal-gather-tags (wsat:sat-directive-target-tag sd))))))
+          (define is-rally? (eq? (wsat:sat-directive-kind sd) 'rally-workers))
+          (define utags (wsat:sat-directive-unit-tags sd))
+          (define ttag (wsat:sat-directive-target-tag sd))
+          (define tpt (hash-ref tgt-xy-by-tag ttag (cons base-x base-y)))
+          (define base-ref-pt (if (and is-rally? (pair? utags)) (hash-ref tgt-xy-by-tag (car utags) tpt) tpt))
+          (define base-idx
+            (or (for/or ([sb (in-list sat-bases)] [idx (in-naturals 1)]) ; physics: 1-based base index
+                  (and (<= (fast-dist2d (car base-ref-pt) (cdr base-ref-pt)
+                                        (wsat:sat-base-info-x sb) (wsat:sat-base-info-y sb))
+                           SC2-BASE-RESOURCE-RADIUS)
+                       (string->symbol (format "base-~a" idx))))
+                'base-main))
+          (define cross-base-rally?
+            (and is-rally? (> (fast-dist2d (car base-ref-pt) (cdr base-ref-pt) (car tpt) (cdr tpt)) 10.0))) ; physics: >10.0t cross-base TownHall worker rally
+          (define ic
+            (if cross-base-rally?
+                (let ([clean-utags (filter (lambda (t) (and (exact-integer? t) (> t 0))) utags)]) ; physics: positive SC2 unit tags
+                  (and (pair? clean-utags)
+                       (fp2:make-intent-cmd
+                        #:source 'macro-rally #:priority (if (wsat:sat-directive-urgent? sd) 1 2) ; governor-param: P1 urgent vs P2 routine rally
+                        #:squad-or-group-id (per-base-macro-id-at (car tpt) (cdr tpt))
+                        #:unit-tags clean-utags #:ability-id 3690 ; physics: AbilityId.RALLY_WORKERS = 3690
+                        #:target-kind 'point #:target-x (car tpt) #:target-y (cdr tpt) #:target-unit-tag 0))) ; physics: 0 point-targeted minimap rally
+                (fp2:sat-cmd->intent-cmd sd (car tpt) (cdr tpt) #:base-id base-idx)))
+          (when ic
+            (set! sat-intents (cons ic sat-intents)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Stage 4: Clean-Sheet Squad & Combat Sim Engine (`t2:step-tactics-engine!`)
@@ -17189,7 +17172,10 @@
   (define-values (oracle-cnt non-oracle-protoss-raider-cnt ready-oracle-cnt)
     (if (not (eq? race 'Protoss))
         (values 0 0 0) ; physics: 0 Protoss Oracles on Terran/Zerg
-        (for/fold ([oc 0] [nrc 0] [roc 0]) ([u (in-list ally-units)] #:when (hash? u))
+        (for*/fold ([oc 0] [nrc 0] [roc 0])
+                   ([ul (in-list (list (frame-perception-ally-combat-units step-fp)
+                                       (frame-perception-ally-transports step-fp)))]
+                    [u (in-list ul)] #:when (hash? u))
           (define usym (fast-canonical-unit-sym (unit-type-sym u)))
           (cond
             [(eq? usym 'oracle)
@@ -17565,50 +17551,58 @@
                       (values cid final-wps #t)))))]
         [else (values #f '() #f)])))
   (define tac-excl-tags
-    (for/fold ([s (let ([s0 (list->seteqv wt-scout-tags)])
-                    (if (exact-positive-integer? ring-scout-tag) (set-add s0 ring-scout-tag) s0))])
-              ([r (in-list (append non-tumor-ally-bldgs ally-units))]
-               #:when (and (hash? r) (> (hash-ref r 'id 0) 0)
-                           (memq (unit-type-sym r) '(spine-crawler-uprooted spore-crawler-uprooted))))
-      (set-add s (hash-ref r 'id 0))))
+    (let ([s1 (let ([s0 (list->seteqv wt-scout-tags)])
+                (if (exact-positive-integer? ring-scout-tag) (set-add s0 ring-scout-tag) s0))])
+      (if (not (eq? race 'Zerg))
+          s1
+          (for*/fold ([s s1]) ([rl (in-list (list non-tumor-ally-bldgs ally-units))]
+                               [r (in-list rl)]
+                               #:when (and (hash? r) (> (hash-ref r 'id 0) 0) ; physics: positive tag
+                                           (memq (unit-type-sym r) '(spine-crawler-uprooted spore-crawler-uprooted))))
+            (set-add s (hash-ref r 'id 0))))))
   (define (spatial-grid-without-tags g excl-set)
-    (define old-vec (spatial-grid-entries g))
-    (define n (spatial-grid-count g))
-    (define kept-rev '())
-    (define dropped-keys (mutable-seteqv))
-    (for ([i (in-range n)])
-      (define e (vector-ref old-vec i))
-      (if (set-member? excl-set (fp-entry-tag e))
-          (set-add! dropped-keys (fp-grid-cell-key (fp-coord->cell (fp-entry-x e))
-                                                   (fp-coord->cell (fp-entry-y e))))
-          (set! kept-rev (cons e kept-rev))))
-    (if (set-empty? dropped-keys)
-        g
-        (let ([new-cells (hash-copy (spatial-grid-cells g))]
-              [new-vec (list->vector (reverse kept-rev))])
-          (for ([ck (in-set dropped-keys)])
-            (define bkt (filter (lambda (e) (not (set-member? excl-set (fp-entry-tag e))))
-                                (hash-ref new-cells ck '())))
-            (if (null? bkt) (hash-remove! new-cells ck) (hash-set! new-cells ck bkt)))
-          (spatial-grid (spatial-grid-cell-size g) (spatial-grid-inv-cell-size g)
-                        new-cells new-vec (vector-length new-vec)))))
+    (let* ([old-vec (spatial-grid-entries g)]
+           [n (spatial-grid-count g)]
+           [n-drop (for/sum ([i (in-range n)])
+                     (if (set-member? excl-set (fp-entry-tag (vector-ref old-vec i))) 1 0))]) ; physics: count excluded tags first
+      (if (= n-drop 0) ; physics: 0 excluded tags reuses grid with zero allocation
+          g
+          (let ([dropped-keys (mutable-seteqv)]
+                [new-vec (make-vector (- n n-drop))]
+                [widx 0])
+            (for ([i (in-range n)])
+              (let ([e (vector-ref old-vec i)])
+                (if (set-member? excl-set (fp-entry-tag e))
+                    (set-add! dropped-keys (fp-grid-cell-key (fp-coord->cell (fp-entry-x e))
+                                                             (fp-coord->cell (fp-entry-y e))))
+                    (begin (vector-set! new-vec widx e) (set! widx (add1 widx))))))
+            (let ([new-cells (hash-copy (spatial-grid-cells g))])
+              (for ([ck (in-set dropped-keys)])
+                (let ([bkt (filter (lambda (e) (not (set-member? excl-set (fp-entry-tag e))))
+                                   (hash-ref new-cells ck '()))])
+                  (if (null? bkt) (hash-remove! new-cells ck) (hash-set! new-cells ck bkt))))
+              (spatial-grid (spatial-grid-cell-size g) (spatial-grid-inv-cell-size g)
+                            new-cells new-vec (- n n-drop)))))))
   (define (fp-without-excluded-ally-tags fp excl-set)
-    (define (keep-rec? u) (not (set-member? excl-set (hash-ref u 'id 0)))) ; physics: 0 null tag
-    (define new-by-tag (hash-copy (frame-perception-ally-by-tag fp)))
-    (for ([t (in-set excl-set)]) (hash-remove! new-by-tag t))
-    (struct-copy frame-perception fp
-                 [ally-combat-units (filter keep-rec? (frame-perception-ally-combat-units fp))]
-                 [ally-ground-combat (filter keep-rec? (frame-perception-ally-ground-combat fp))]
-                 [ally-air-combat (filter keep-rec? (frame-perception-ally-air-combat fp))]
-                 [ally-workers (filter keep-rec? (frame-perception-ally-workers fp))]
-                 [ally-queens (filter keep-rec? (frame-perception-ally-queens fp))]
-                 [ally-spellcasters (filter keep-rec? (frame-perception-ally-spellcasters fp))]
-                 [ally-detectors (filter keep-rec? (frame-perception-ally-detectors fp))]
-                 [ally-transports (filter keep-rec? (frame-perception-ally-transports fp))]
-                 [ally-injured-transfuse (filter keep-rec? (frame-perception-ally-injured-transfuse fp))]
-                 [ally-by-tag new-by-tag]
-                 [ally-ground-grid (spatial-grid-without-tags (frame-perception-ally-ground-grid fp) excl-set)]
-                 [ally-all-grid (spatial-grid-without-tags (frame-perception-ally-all-grid fp) excl-set)]))
+    (let* ([keep-rec? (lambda (u) (not (set-member? excl-set (hash-ref u 'id 0))))] ; physics: 0 null tag
+           [filt-if-any (lambda (lst) (if (ormap (lambda (u) (set-member? excl-set (hash-ref u 'id 0))) lst) (filter keep-rec? lst) lst))]
+           [bt0 (frame-perception-ally-by-tag fp)]
+           [new-by-tag (if (immutable? bt0)
+                           (for/fold ([h bt0]) ([t (in-set excl-set)]) (hash-remove h t))
+                           (let ([hc (hash-copy bt0)]) (for ([t (in-set excl-set)]) (hash-remove! hc t)) hc))])
+      (struct-copy frame-perception fp
+                   [ally-combat-units (filt-if-any (frame-perception-ally-combat-units fp))]
+                   [ally-ground-combat (filt-if-any (frame-perception-ally-ground-combat fp))]
+                   [ally-air-combat (filt-if-any (frame-perception-ally-air-combat fp))]
+                   [ally-workers (filt-if-any (frame-perception-ally-workers fp))]
+                   [ally-queens (filt-if-any (frame-perception-ally-queens fp))]
+                   [ally-spellcasters (filt-if-any (frame-perception-ally-spellcasters fp))]
+                   [ally-detectors (filt-if-any (frame-perception-ally-detectors fp))]
+                   [ally-transports (filt-if-any (frame-perception-ally-transports fp))]
+                   [ally-injured-transfuse (filt-if-any (frame-perception-ally-injured-transfuse fp))]
+                   [ally-by-tag new-by-tag]
+                   [ally-ground-grid (spatial-grid-without-tags (frame-perception-ally-ground-grid fp) excl-set)]
+                   [ally-all-grid (spatial-grid-without-tags (frame-perception-ally-all-grid fp) excl-set)])))
   (define step-fp-tac
     (cond
       [(ormap v2-unit-hallucination? ally-units)
@@ -17680,7 +17674,7 @@
           acc)))
   (define primary-fragile-caster-tags
     (reverse
-     (for/fold ([acc '()]) ([u (in-list ally-units)]
+     (for/fold ([acc '()]) ([u (in-list (frame-perception-ally-spellcasters step-fp))]
                             #:when (and (hash? u)
                                         (> (hash-ref u 'id 0) 0) ; physics: positive unit tag
                                         (not (v2-unit-hallucination? u))))
@@ -17961,8 +17955,13 @@
            [cg9-rr (hash-ref (fp2:attention-feedback-bound-control-group-tags fb-rr) 9 '())] ; governor-param: CG 9 scout slot
            [by-tag-rr2 (frame-perception-ally-by-tag step-fp)]
            [rru (and (hash? by-tag-rr2) (hash-ref by-tag-rr2 ring-scout-tag #f))]
+           [rr-budget-ok?
+            (>= (fp2:attention-feedback-apm-step-budget-events fb-rr)
+                (+ (* 2 (+ (length tactical-intents) (length macro-intents))) ; physics: 2 max APM events per higher-prio step intent
+                   1 (length ring-scout-waypoints)))] ; physics: 2 events for WP1 + 1 event per shift-queued WP2..3
            [rr-controllable?
-            (and (hash? rru)
+            (and rr-budget-ok?
+                 (hash? rru)
                  (or (memv ring-scout-tag cg9-rr)
                      (and (fp2:attention-feedback-fixation-ready? fb-pre)
                           (fp2:in-fairplay-viewport?
@@ -18502,7 +18501,7 @@
               (and (hash? b)
                    (>= (exact->inexact (hash-ref b 'build-progress (hash-ref b 'progress 1.0))) 0.999) ; physics: completed OC
                    (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'orbital-command)))
-            ally-bldgs))
+            non-tumor-ally-bldgs))
   (define stage5-oc-by-tag
     (for/hasheqv ([b (in-list stage5-ready-ocs)] #:when (> (hash-ref b 'id 0) 0))
       (values (hash-ref b 'id 0) b)))

@@ -2060,6 +2060,8 @@
                 (if (fl<= c FP-SMALL-PATCH-CAP) (fx+ le900-cnt 1) le900-cnt)
                 (fl+ low4-sum c))))))
 
+(define *fp-half-depletion-memo-table* (make-weak-hasheq))
+
 ;; Exact `900M/1800M` patch-halving depletion horizon across owned bases:
 ;; Returns `(values min-half-deplete-sec expiring-base-count total-remaining-minerals)`.
 (define (fp-base-half-depletion-horizon-sec fp [mineral-patches '()])
@@ -2067,7 +2069,16 @@
           (not (list? mineral-patches))
           (null? mineral-patches))
       (values +inf.0 0 0.0)
-      (let ([counted-mp (make-hasheq)])
+      (let ([cached (hash-ref *fp-half-depletion-memo-table* fp #f)])
+        (if (and (pair? cached) (eq? (car cached) mineral-patches))
+            (let ([v (cdr cached)])
+              (values (vector-ref v 0) (vector-ref v 1) (vector-ref v 2)))
+            (let-values ([(t0 e0 m0) (fp-base-half-depletion-horizon-sec/compute fp mineral-patches)])
+              (hash-set! *fp-half-depletion-memo-table* fp (cons mineral-patches (vector t0 e0 m0)))
+              (values t0 e0 m0))))))
+
+(define (fp-base-half-depletion-horizon-sec/compute fp mineral-patches)
+  (let ([counted-mp (make-hasheq)])
         (let loop-th ([ths (frame-perception-ally-ths fp)]
                       [seen-pts '()]
                       [min-tau +inf.0]
@@ -2125,7 +2136,7 @@
                                      (if (fl<= tau-b FP-HALF-DEPLETE-LEAD-SEC) ; physics: 71s CC/Nexus build + 14s worker transfer
                                          (fx+ expiring-cnt 1)
                                          expiring-cnt)
-                                     (fl+ tot-min added-min))))))))))))
+                                     (fl+ tot-min added-min)))))))))))
 
 ;; Per-TownHall remaining mining value (`remaining_minerals + 2.0 * remaining_gas`),
 ;; optionally deduplicating patches/geysers across owned bases when `counted-obj` is given.

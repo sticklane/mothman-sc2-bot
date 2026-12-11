@@ -10,6 +10,9 @@
          racket/set
          "../lib/tactics/mode-and-stealth-safety.rkt"
          "../lib/tactics/unit-mode-micro.rkt"
+         "../lib/perception/frame-perception.rkt"
+         "../lib/opponent-world-model.rkt"
+         "../lib/plan/macro-ability-policy.rkt"
          "../lib/engine/arbiter.rkt"
          "../lib/sc2-game-constants.rkt")
 
@@ -620,6 +623,257 @@
                                             (< (unit-mode-directive-tx d) 76.0)))
                            f-dirs))
               (format "f-dirs=~a" f-dirs)))
+
+;; =============================================================================
+;; Group 9 (W70-P0-1): Fog-Safe OC Scan Buffer, Detector Stealth Escort & Thor HIP Hold
+;; =============================================================================
+(let ()
+  (define (mk-owm-obs f erace enemy-units)
+    (hasheq 'frame f
+            'enemy-race erace
+            'map-width 200.0
+            'map-height 200.0
+            'ally-units '()
+            'ally-buildings '()
+            'enemy-buildings '()
+            'enemy-units enemy-units
+            'dead-tags '()
+            'enemy-main-xy (cons 160.0 160.0)
+            'enemy-nat-xy (cons 142.0 150.0)
+            'enemy-third-xy (cons 125.0 155.0)))
+
+  ;; 9a. macro-ability-policy.rkt: OC 50e Scanner Sweep buffer preserved when Banshee / DT / WidowMine enters fog
+  (define oc-self
+    (append (list (macro-self-unit-info 'orbital-command 132 30.0 30.0 10.0 #t #f #t)
+                  (macro-self-unit-info 'barracks 21 34.0 34.0 10.0 #t #f #t))
+            (for/list ([i (in-range 16)])
+              (macro-self-unit-info 'scv 45 (+ 26.0 (* 0.3 i)) 28.0 10.0 #f #t #t))
+            (for/list ([i (in-range 6)])
+              (macro-self-unit-info 'marine 48 (+ 36.0 (* 0.5 i)) 36.0 10.0 #f #f #t))))
+  (define ths-2
+    (list (macro-th-info 101 'orbital-command 30.0 30.0 #t #f)
+          (macro-th-info 102 'orbital-command 56.0 30.0 #t #f)))
+  (define ocs-75e
+    (list (macro-oc-info 101 30.0 30.0 75.0)
+          (macro-oc-info 102 56.0 30.0 65.0)))
+  (define fp-fog-empty
+    (build-frame-perception 6000 '() '() '() '() #:race 'Terran))
+
+  ;; Banshee seen by OWM at f=5700, now in fog at f=6000 (fp-fog-empty has 0 visible enemies, fresh latch!)
+  (define owm-ban (make-opponent-world-model 'Terran))
+  (step-opponent-world-model!
+   owm-ban
+   (mk-owm-obs 5700 'Terran
+               (list (hasheq 'id 93001 'type 'banshee 'x 90.0 'y 90.0 'hp 140 'max-hp 140 'flying? #t))))
+  (step-opponent-world-model! owm-ban (mk-owm-obs 6000 'Terran '()))
+  (define pol-ban-fog
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch)
+     #:loop 6000
+     #:ready-ocs ocs-75e
+     #:self-units oc-self
+     #:enemy-units '()
+     #:townhalls ths-2
+     #:worker-count 24
+     #:known-enemy-race 'Terran
+     #:perception fp-fog-empty
+     #:owm owm-ban))
+  (check-true "W70-P0-1-oc-scan-buffer-held-when-banshee-in-owm-fog"
+              (and (not (terran-oc-mule-allowed? pol-ban-fog 101 75.0))
+                   (not (terran-oc-mule-allowed? pol-ban-fog 102 65.0))
+                   (terran-oc-mule-allowed? pol-ban-fog 101 100.0))
+              (format "pol-ban-fog=~s" pol-ban-fog))
+
+  ;; Dark Templar seen via frame-perception on tick 1 (f=4600, before 3:50 TvP timer!), then enters fog on tick 2 (f=4800)
+  (define owm-dt (make-opponent-world-model 'Protoss))
+  (step-opponent-world-model!
+   owm-dt
+   (mk-owm-obs 4600 'Protoss
+               (list (hasheq 'id 93002 'type 'dark-templar 'x 88.0 'y 88.0 'hp 80 'max-hp 80))))
+  (step-opponent-world-model! owm-dt (mk-owm-obs 4800 'Protoss '()))
+  (define pol-dt-fog
+    (evaluate-terran-mule-policy
+     #:latch (make-macro-policy-latch)
+     #:loop 4800
+     #:ready-ocs (list (macro-oc-info 101 30.0 30.0 100.0)
+                       (macro-oc-info 102 56.0 30.0 80.0))
+     #:self-units oc-self
+     #:enemy-units '()
+     #:townhalls ths-2
+     #:worker-count 24
+     #:known-enemy-race 'Protoss
+     #:perception fp-fog-empty
+     #:owm owm-dt))
+  (check-true "W70-P0-1-oc-scan-buffer-101e-held-when-dt-in-owm-fog"
+              (and (= (terran-mule-policy-result-proactive-scan-floor pol-dt-fog) 101.0)
+                   (not (terran-oc-mule-allowed? pol-dt-fog 101 100.0))
+                   (not (terran-oc-mule-allowed? pol-dt-fog 102 80.0))
+                   (terran-oc-mule-allowed? pol-dt-fog 101 101.0))
+              (format "pol-dt-fog=~s" pol-dt-fog))
+
+  ;; 4 OCs + Raven + 3 DTs stepping into fog via latch + perception: dedicated cloak keeps 2 OCs reserved in fog!
+  (define latch-4oc (make-macro-policy-latch))
+  (define ocs-4
+    (list (macro-oc-info 101 30.0 30.0 85.0)
+          (macro-oc-info 102 56.0 30.0 80.0)
+          (macro-oc-info 103 82.0 30.0 70.0)
+          (macro-oc-info 104 108.0 30.0 60.0)))
+  (define self-with-raven
+    (cons (macro-self-unit-info 'raven 56 38.0 38.0 10.0 #f #f #t) oc-self))
+  (define fp-3dts-vis
+    (build-frame-perception
+     7000 '() '()
+     (list (hasheq 'tag 93010 'type 'dark-templar 'x 90.0 'y 90.0 'hp 80.0 'max-hp 80.0)
+           (hasheq 'tag 93011 'type 'dark-templar 'x 91.0 'y 90.0 'hp 80.0 'max-hp 80.0)
+           (hasheq 'tag 93012 'type 'dark-templar 'x 92.0 'y 90.0 'hp 80.0 'max-hp 80.0))
+     (list (hasheq 'tag 93019 'type 'dark-shrine 'x 150.0 'y 150.0 'hp 500.0 'max-hp 500.0))
+     #:race 'Terran))
+  (evaluate-terran-mule-policy
+   #:latch latch-4oc #:loop 7000 #:ready-ocs ocs-4 #:self-units self-with-raven
+   #:enemy-units '() #:townhalls ths-2 #:worker-count 48 #:known-enemy-race 'Protoss
+   #:perception fp-3dts-vis)
+  (define pol-4oc-fog
+    (evaluate-terran-mule-policy
+     #:latch latch-4oc #:loop 7300 #:ready-ocs ocs-4 #:self-units self-with-raven
+     #:enemy-units '() #:townhalls ths-2 #:worker-count 48 #:known-enemy-race 'Protoss
+     #:perception fp-fog-empty))
+  (check-true "W70-P0-1-4oc-mass-stealth-retains-2oc-scan-floor-across-fog-exit"
+              (and (= (length (terran-mule-policy-result-proactive-scan-oc-tags pol-4oc-fog)) 2)
+                   (not (terran-oc-mule-allowed? pol-4oc-fog 101 85.0))
+                   (not (terran-oc-mule-allowed? pol-4oc-fog 102 80.0))
+                   (terran-oc-mule-allowed? pol-4oc-fog 103 70.0))
+              (format "pol-4oc-fog=~s" pol-4oc-fog))
+
+  ;; 9b. mode-and-stealth-safety.rkt: Mobile detector army escort stays active when stealth/WarpPrism exits into fog
+  (define det-raven
+    (hasheq 'id 93101 'tag 93101 'type 'raven 'unit-type 'raven
+            'x 35.0 'y 35.0 'hp 140.0 'max-hp 140.0 'energy 60.0 'flying? #t))
+  (define push-army
+    (for/list ([i (in-range 8)])
+      (hasheq 'id (+ 93110 i) 'tag (+ 93110 i) 'type 'marine 'unit-type 'marine
+              'x (+ 95.0 (* 0.4 i)) 'y 95.0 'hp 55.0 'max-hp 55.0)))
+  (define ally-all (cons det-raven push-army))
+  (define ally-ths
+    (list (hasheq 'id 93199 'tag 93199 'type 'orbital-command 'unit-type 'orbital-command
+                  'x 32.0 'y 32.0 'hp 1500.0 'max-hp 1500.0 'is-building #t)))
+  (define fp-push-fog
+    (build-frame-perception 8000 ally-all ally-ths '() '() #:race 'Terran))
+
+  ;; Control: 0 visible enemies, owm=#f, stealth-state=#f -> 0 detectors escorted
+  (define-values (_cmds-none _cids-none esc-none)
+    (plan-mobile-detector-cloak-and-home-escort
+     #:perception fp-push-fog
+     #:ally-units ally-all
+     #:ally-buildings ally-ths
+     #:combat-units push-army
+     #:enemy-units '()
+     #:enemy-buildings '()
+     #:base-x 32.0 #:base-y 32.0
+     #:enemy-x 160.0 #:enemy-y 160.0
+     #:frame 8000))
+  (check-true "W70-P0-1-detector-escort-idle-when-zero-stealth-history"
+              (set-empty? esc-none))
+
+  ;; With OWM remembering Banshee, Lurker, WidowMine, or WarpPrism in fog -> detector stays escorted!
+  (for ([st-spec (in-list (list (cons 'Terran  'banshee)
+                                (cons 'Protoss 'dark-templar)
+                                (cons 'Terran  'ghost)
+                                (cons 'Terran  'widow-mine)
+                                (cons 'Zerg    'lurker)
+                                (cons 'Protoss 'warp-prism)))])
+    (define er (car st-spec))
+    (define esym (cdr st-spec))
+    (define owm-e (make-opponent-world-model er))
+    (step-opponent-world-model!
+     owm-e
+     (mk-owm-obs 7700 er
+                 (list (hasheq 'id 93201 'type esym 'x 110.0 'y 110.0 'hp 120 'max-hp 120
+                               'flying? (and (memq esym '(banshee warp-prism)) #t)))))
+    (step-opponent-world-model! owm-e (mk-owm-obs 8000 er '()))
+    (define-values (cmds-owm _cids-owm esc-owm)
+      (plan-mobile-detector-cloak-and-home-escort
+       #:perception fp-push-fog
+       #:owm owm-e
+       #:ally-units ally-all
+       #:ally-buildings ally-ths
+       #:combat-units push-army
+       #:enemy-units '()
+       #:enemy-buildings '()
+       #:base-x 32.0 #:base-y 32.0
+       #:enemy-x 160.0 #:enemy-y 160.0
+       #:frame 8000
+       #:enemy-race er))
+    (check-true (format "W70-P0-1-detector-escort-retained-in-fog-from-owm-~a" esym)
+                (and (set-member? esc-owm 93101)
+                     (pair? cmds-owm))
+                (format "esym=~a esc=~s cmds=~s" esym esc-owm cmds-owm)))
+
+  ;; Also verify 90s mode-stealth-state memory retains escort across fog when #:owm is #f
+  (define st-mem (make-mode-stealth-state))
+  (define lurker-vis
+    (list (hasheq 'id 93250 'tag 93250 'type 'lurker-burrowed 'unit-type 'lurker-burrowed
+                  'x 115.0 'y 115.0 'hp 200.0 'max-hp 200.0 'burrowed #t)))
+  (define fp-lurker-vis
+    (build-frame-perception 7800 ally-all ally-ths lurker-vis '() #:race 'Terran))
+  (plan-mobile-detector-cloak-and-home-escort
+   #:perception fp-lurker-vis #:stealth-state st-mem
+   #:ally-units ally-all #:ally-buildings ally-ths #:combat-units push-army
+   #:enemy-units lurker-vis #:enemy-buildings '()
+   #:base-x 32.0 #:base-y 32.0 #:enemy-x 160.0 #:enemy-y 160.0 #:frame 7800 #:enemy-race 'Zerg)
+  (define-values (_cmds-st _cids-st esc-st-fog)
+    (plan-mobile-detector-cloak-and-home-escort
+     #:perception fp-push-fog #:stealth-state st-mem
+     #:ally-units ally-all #:ally-buildings ally-ths #:combat-units push-army
+     #:enemy-units '() #:enemy-buildings '()
+     #:base-x 32.0 #:base-y 32.0 #:enemy-x 160.0 #:enemy-y 160.0 #:frame 8100 #:enemy-race 'Zerg))
+  (check-true "W70-P0-1-detector-escort-retained-via-stealth-state-90s-memory"
+              (set-member? esc-st-fog 93101))
+
+  ;; 9c. unit-mode-micro.rkt: Thor pre-morphs to High-Impact (2362) from OWM capital air and
+  ;;     holds High-Impact mode across fog exits without suffering 3.6s morph-stun toggling!
+  (define thor-exp
+    (hasheq 'tag 93301 'unit-type 'thor 'x 80.0 'y 80.0 'hp 400.0 'max-hp 400.0))
+  (define thor-hip
+    (hasheq 'tag 93301 'unit-type 'thor-ap 'x 80.0 'y 80.0 'hp 400.0 'max-hp 400.0))
+  (define light-phoenix-clump
+    (list (hasheq 'tag 93311 'unit-type 'phoenix 'x 86.0 'y 80.0 'hp 180.0 'max-hp 180.0 'flying? #t)
+          (hasheq 'tag 93312 'unit-type 'phoenix 'x 86.5 'y 80.0 'hp 180.0 'max-hp 180.0 'flying? #t)
+          (hasheq 'tag 93313 'unit-type 'phoenix 'x 87.0 'y 80.0 'hp 180.0 'max-hp 180.0 'flying? #t)))
+
+  (for ([cap-sym (in-list '(brood-lord carrier tempest battlecruiser liberator corruptor))])
+    (define d-pre
+      (evaluate-thor-mode thor-exp '()
+                          #:current-frame 5000
+                          #:owm-enemy-counts (hasheq cap-sym 1)))
+    (define d-hold
+      (evaluate-thor-mode thor-hip light-phoenix-clump
+                          #:current-frame 5400
+                          #:owm-enemy-counts (hasheq cap-sym 1)))
+    (check-true (format "W70-P0-1-thor-owm-premorphs-2362-and-holds-across-fog-for-~a" cap-sym)
+                (and d-pre
+                     (= (unit-mode-directive-ability-id d-pre) 2362)
+                     (not d-hold))
+                (format "cap=~a d-pre=~s d-hold=~s" cap-sym d-pre d-hold)))
+
+  ;; Tracker 90s air memory: Carrier visible at f=1000 -> morphs 2362; Carrier steps into fog at f=1400 (>224f dwell)
+  ;; leaving 3 Phoenixes in 13t -> ThorAP holds High-Impact (#f)! Once Carrier tag is pruned dead at f=1450 -> reverts 2364!
+  (define tr-thor (make-unit-mode-tracker))
+  (define vis-carrier
+    (list (hasheq 'tag 93399 'unit-type 'carrier 'x 91.0 'y 80.0 'hp 450.0 'max-hp 450.0 'flying? #t)))
+  (define d-vis-2362
+    (evaluate-thor-mode thor-exp vis-carrier #:tracker tr-thor #:current-frame 1000))
+  (define d-fog-hold
+    (evaluate-thor-mode thor-hip light-phoenix-clump #:tracker tr-thor #:current-frame 1400))
+  (unit-mode-tracker-prune-dead! tr-thor '(93399))
+  (define d-post-kill-2364
+    (evaluate-thor-mode thor-hip light-phoenix-clump #:tracker tr-thor #:current-frame 1450))
+  (check-true "W70-P0-1-thor-tracker-90s-memory-holds-hip-in-fog-and-reverts-after-kill"
+              (and d-vis-2362
+                   (= (unit-mode-directive-ability-id d-vis-2362) 2362)
+                   (not d-fog-hold)
+                   d-post-kill-2364
+                   (= (unit-mode-directive-ability-id d-post-kill-2364) 2364))
+              (format "vis=~s fog=~s post-kill=~s" d-vis-2362 d-fog-hold d-post-kill-2364)))
 
 (printf "\n=== Loop 66 Mode & Stealth Safety Summary: ~a/~a passed, ~a failed ===\n"
         tests-passed tests-run tests-failed)

@@ -17,6 +17,7 @@
 
 (require racket/list
          racket/math
+         racket/set
          "../../builds/schema.rkt"
          "../sc2-game-constants.rkt"
          (only-in "../perception/frame-perception.rkt"
@@ -137,6 +138,35 @@
 
 (define INFRA-GAS-BANK-FLUSH-PIVOT   180.0) ; physics: > 180G Vespene bank flushes into tech facilities over 36s
 (define INFRA-LOW-GAS-DRAIN-FLOOR    0.85)  ; physics: < 0.85 G/s per-facility burn marks mineral-dominant Gate/Rax
+
+;; Fog-consistent enemy building & unit queries combining OWM neural/remembered counts,
+;; OWM implied-tech witnesses, Tech-DAG unit->structure implications, and live `frame-perception`.
+(define (owm-or-fp-enemy-bldg-cnt owm sum fp sym)
+  (define kb (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define ku0 (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define cal-u0 (owm-calibrated-unit-counts owm))
+  (define drop-unverified-phx?
+    (and (opponent-world-model? owm)
+         (not (owm-real-phoenix-verified? owm)))) ; physics: lone unverified Phoenix may be Sentry Hallucination (w44-7b1)
+  (define ku (if (and drop-unverified-phx? (hash? ku0)) (hash-remove ku0 'phoenix) ku0))
+  (define cal-u (if (and drop-unverified-phx? (hash? cal-u0)) (hash-remove cal-u0 'phoenix) cal-u0))
+  (define iset (and (opponent-world-model? owm) (opponent-world-model-implied-tech-set owm)))
+  (define implied-owm?
+    (or (and (set-eq? iset) (set-member? iset sym))
+        (and (hash? iset) (hash-ref iset sym #f))))
+  (define implied-unit?
+    (or (> (enemy-structures-implied-by-units cal-u (list sym)) 0)
+        (> (enemy-structures-implied-by-units ku (list sym)) 0)))
+  (max (ht-int kb sym 0)
+       (if (frame-perception? fp) (fp-enemy-count fp sym) 0)
+       (if (or implied-owm? implied-unit?) 1 0)))
+
+(define (owm-or-fp-enemy-unit-cnt owm sum fp sym)
+  (define ku (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+  (define cal-u (owm-calibrated-unit-counts owm))
+  (max (if (hash? cal-u) (inexact->exact (floor (ht-fl cal-u sym 0.0))) 0)
+       (ht-int ku sym 0)
+       (if (frame-perception? fp) (fp-enemy-count fp sym) 0)))
 
 ;; W62-P0-2D (#5189896) + W63-P0-2 (#5190006): Early < 5:45 TvP 1-3 base 3-Gate Chargelot / Zealot rush detector.
 ;; Shared canonical detector imported by counter-comp-solver.rkt so both layers agree identically.
@@ -2383,32 +2413,22 @@
            (if sum (opponent-world-summary-unaccounted-gas sum) 0)))
     (define scouted-zerg-fast-lair-or-spire-q?
       (and (eq? enemy-race 'Zerg)
-           (or (> (+ (if (frame-perception? fp-q) (fp-enemy-count fp-q 'spire) 0)
-                     (ht-int en-known-b 'spire 0)
-                     (ht-int en-known-b 'greater-spire 0)
-                     (ht-int en-known-u 'mutalisk 0)
-                     (if (frame-perception? fp-q) (fp-enemy-count fp-q 'mutalisk) 0))
+           (or (> (+ (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'spire)
+                     (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'greater-spire)
+                     (owm-or-fp-enemy-unit-cnt owm sum fp-q 'mutalisk))
                   0)
                (and (>= enemy-conf-geysers-q 2) ; pro-data: >= 2 Zerg Extractors + fast Lair signals Spire/Muta
                     (<= frame 7392) ; pro-data: <= 5:30 (7392f) fast 2-gas Lair->Spire window
-                    (or (> (ht-int en-known-b 'lair 0) 0)
-                        (and (frame-perception? fp-q) (> (fp-enemy-count fp-q 'lair) 0))
+                    (or (> (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'lair) 0)
                         (and (<= enemy-conf-bases-q 1) (>= frame 2688)) ; pro-data: 1-base 2-gas Zerg >= 2:00
                         (and (<= frame 6048) (>= enemy-unacc-gas-q 200))))))) ; physics: >= 200G hidden Vespene
     (define dedicated-air-tech-bays
       (+ (if scouted-zerg-fast-lair-or-spire-q? 1 0)
-         (if (frame-perception? fp-q)
-             (+ (fp-enemy-count fp-q 'stargate)
-                (fp-enemy-count fp-q 'fleet-beacon)
-                (fp-enemy-count fp-q 'spire)
-                (fp-enemy-count fp-q 'fusion-core)
-                (fp-enemy-count fp-q 'starport-techlab))
-             0)
-         (ht-int en-known-b 'stargate 0)
-         (ht-int en-known-b 'starport-techlab 0)
-         (ht-int en-known-b 'spire 0)
-         (ht-int en-known-b 'fusion-core 0)
-         (ht-int en-known-b 'fleet-beacon 0)))
+         (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'stargate)
+         (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'fleet-beacon)
+         (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'spire)
+         (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'fusion-core)
+         (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'starport-techlab)))
     (define zerg-aa-queen-boost?
       (or (> dedicated-air-tech-bays 0)
           (and sum (opponent-world-summary-requires-anti-air? sum) (> frame 8176)))) ; pro-data: pre-6:05 boost only on dedicated air tech
@@ -2461,12 +2481,9 @@
       (and (eq? enemy-race 'Zerg)
            (= dedicated-air-tech-bays 0)
            (>= have-q 4) ; pro-data: W62-P0-2C >= 4 core inject/creep Queens yield to ZvZ Lair & HydraliskDen vs Roaches (#5189241)
-           (or (> (ht-int en-known-b 'roach-warren 0) 0)
-               (and (frame-perception? fp-q) (> (fp-enemy-count fp-q 'roach-warren) 0))
-               (>= (+ (ht-int en-known-u 'roach 0) (ht-int en-known-u 'ravager 0)
-                      (if (frame-perception? fp-q)
-                          (+ (fp-enemy-count fp-q 'roach) (fp-enemy-count fp-q 'ravager))
-                          0))
+           (or (> (owm-or-fp-enemy-bldg-cnt owm sum fp-q 'roach-warren) 0)
+               (>= (+ (owm-or-fp-enemy-unit-cnt owm sum fp-q 'roach)
+                      (owm-or-fp-enemy-unit-cnt owm sum fp-q 'ravager))
                    2)) ; physics: >= 2 enemy Roaches/Ravagers or RoachWarren triggers fast Lair/HydraDen ramp
            (or (and (= (count-equivalent-structures tot 'lair) 0)
                     (or (>= workers 38) (>= frame 7392))) ; pro-data: <= 5:30 / >= 38w fast ZvZ Lair
@@ -2640,6 +2657,12 @@
   (define terran-inf-1-prog40?
     (and (eq? race 'Terran)
          (any-upg-progress>=? input r-upgs p-upgs frame TERRAN-INFANTRY-UPG-1-SYMS INFRA-UPG2-PREREQ-MIN-PROG)))
+  (define terran-inf-1-active-or-done?
+    (and (eq? race 'Terran)
+         (ormap (lambda (u)
+                  (or (and (list? r-upgs) (memq u r-upgs))
+                      (and (list? p-upgs) (memq u p-upgs))))
+                TERRAN-INFANTRY-UPG-1-SYMS)))
   (define zerg-gnd-1-prog40?
     (and (eq? race 'Zerg)
          (any-upg-progress>=? input r-upgs p-upgs frame ZERG-GROUND-UPG-1-SYMS INFRA-UPG2-PREREQ-MIN-PROG)))
@@ -2669,7 +2692,12 @@
                         #f
                         reason))
       (unless (ledger-try-commit! ledger req)
-        (when (<= (length (resource-ledger-reservations ledger)) 2) ; governor-param: <= 2 prior escrows keeps T1-core upgrade cadence live
+        (when (<= (length (resource-ledger-reservations ledger))
+                  (if (and (eq? race 'Terran)
+                           (memq sym '(engineering-bay armory))
+                           terran-inf-1-active-or-done?)
+                      3 ; governor-param: <= 3 prior escrows guarantees Terran Bio 2nd EBay & Armory for parallel +2/+2
+                      2)) ; governor-param: <= 2 prior escrows keeps T1-core upgrade cadence live
           (ledger-reserve! ledger req)))))
   (define (en-u-max-2d s)
     (define cal-u (owm-calibrated-unit-counts owm))
@@ -2759,7 +2787,10 @@
                  0)
               'twilight-council)]
         [(Terran)
-         (and terran-inf-1-prog40?
+         (and (or terran-inf-1-prog40?
+                  (terran-bio-armory-due? race (if (= (hash-count comp-mix) 0) 0.50 bio-w)
+                                          rdy r-bases t-bases workers sec
+                                          terran-inf-1-prog40? terran-inf-1-active-or-done?))
               (= (+ (count-equivalent-structures tot 'armory)
                     (same-step-sym-count ledger 'armory))
                  0)
@@ -2787,10 +2818,10 @@
            [else #f])]))
     (when upg-prereq-sym
       (schedule-upgrade-infra-t1! upg-prereq-sym 'upgrade-tier-prereq-unlock)))
-  ;; 2d-iii. 2nd Parallel Upgrade Structure (`~6:00` on `>= 3` bases / `workers >= 50`, Protoss `>= 38` on `t-bases >= 3`)
+  ;; 2d-iii. 2nd Parallel Upgrade Structure (`~6:00` on `>= 3` bases / `workers >= 46` Terran / `>= 50` Zerg / `>= 38` Protoss)
   (when (and unbreached-upgrade-cadence-ok?
              (not defer-bay-after-urgent-stage3?)
-             (if (eq? race 'Protoss)
+             (if (memq race '(Protoss Terran))
                  (>= t-bases 3)
                  (>= r-bases 3))
              (or handoff-active?
@@ -2806,19 +2837,23 @@
                                 (and (list? p-upgs) (memq u p-upgs))))
                 PROTOSS-GROUND-UPG-1-SYMS)]
         [(Terran)
-         (ormap (lambda (u) (or (and (list? r-upgs) (memq u r-upgs))
-                                (and (list? p-upgs) (memq u p-upgs))))
-                TERRAN-INFANTRY-UPG-1-SYMS)]
+         terran-inf-1-active-or-done?]
         [else
          (ormap (lambda (u) (or (and (list? r-upgs) (memq u r-upgs))
                                 (and (list? p-upgs) (memq u p-upgs))))
                 ZERG-GROUND-UPG-1-SYMS)]))
+    (define g-upg-2d
+      (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: default 0.45 upgrade activation
     (define second-bay-on-schedule?
       (case race
         [(Terran)
-         (and (>= workers INFRA-SECOND-BAY-MIN-WORKERS)
-              (or (= (hash-count comp-mix) 0) (>= bio-w 0.30)) ; pro-data: >= 30% Bio share scales 2nd Engineering Bay
-              (or (>= sec INFRA-SECOND-BAY-CADENCE-SEC) any-t1-upg-active-or-done?))]
+         (or (terran-dual-ebay-bio-due?
+              race (if (= (hash-count comp-mix) 0) 0.50 bio-w)
+              r-bases t-bases workers any-t1-upg-active-or-done? g-upg-2d)
+             (and (>= r-bases 3)
+                  (>= workers INFRA-SECOND-BAY-MIN-WORKERS)
+                  (or (= (hash-count comp-mix) 0) (>= bio-w TERRAN-DUAL-EBAY-MIN-BIO-SHARE))
+                  (>= sec INFRA-SECOND-BAY-CADENCE-SEC)))]
         [(Zerg)
          (and (>= workers INFRA-SECOND-BAY-MIN-WORKERS)
               (or (>= sec INFRA-SECOND-BAY-CADENCE-SEC) any-t1-upg-active-or-done?))]
@@ -4220,12 +4255,11 @@
     (define pro-bays (pro-desired-upgrade-bays race r-bases workers #:threat-covered? safe?))
     (define fp-b (macro-step-input-perception input))
     (define enemy-dedicated-air-bays?
-      (and (frame-perception? fp-b)
-           (> (+ (fp-enemy-count fp-b 'stargate)
-                 (fp-enemy-count fp-b 'fleet-beacon)
-                 (fp-enemy-count fp-b 'spire)
-                 (fp-enemy-count fp-b 'fusion-core))
-              0))) ; physics: dedicated enemy air-weapon tech structures
+      (> (+ (owm-or-fp-enemy-bldg-cnt owm sum fp-b 'stargate)
+            (owm-or-fp-enemy-bldg-cnt owm sum fp-b 'fleet-beacon)
+            (owm-or-fp-enemy-bldg-cnt owm sum fp-b 'spire)
+            (owm-or-fp-enemy-bldg-cnt owm sum fp-b 'fusion-core))
+         0)) ; physics: fog-persistent OWM + perception dedicated enemy air-weapon tech structures
     (define prod-units-b (macro-step-input-produced-unit-counts input))
     (define anchors-b (macro-step-input-anchors-xy input))
     (define bilat-b (and (hash? anchors-b) (hash-ref anchors-b 'bilateral-attrition #f)))
@@ -4302,11 +4336,16 @@
          (define mech-air-armory-due?
            (or (>= mech-air-combat-w 0.32) ; pro-data: >= 0.32 Factory+Starport combat weight unlocks T1-core Armory #1/#2
                (enemy-capital-or-heavy-air-input? input)))
+         (define bio-dual-ebay-due-s4?
+           (terran-dual-ebay-bio-due? race bio-w r-bases t-bases workers terran-inf-1-active-or-done? g-upg-bay))
+         (define bio-armory-due-s4?
+           (terran-bio-armory-due? race bio-w rdy r-bases t-bases workers sec terran-inf-1-prog40? terran-inf-1-active-or-done?))
          (define want-ebay
            (cond
              [early-tvp-3gate-chargelot-rush? 0] ; physics: W62-P0-2D suppress EngineeringBay during < 5:00 3-Gate Chargelot rush (#5189896)
-             [(and (>= bio-w 0.35) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?)
-              (max 2 pro-bays)] ; pro-data: >= 35% bio share on 3b unlocks EngineeringBay #2 alongside Bio-Tank
+             [(or bio-dual-ebay-due-s4?
+                  (and (>= bio-w TERRAN-DUAL-EBAY-MIN-BIO-SHARE) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?))
+              (max 2 pro-bays)] ; pro-data: >= 25% Bio share on >= 3 bases / >= 46 SCVs unlocks EngineeringBay #2 for parallel +2/+2
              [(or (>= bio-w 0.18) (< mech-air-w 0.70) two-base-bay-rebuild-ok?) 1]
              [else 0]))
          (define want-armory
@@ -4314,6 +4353,7 @@
              [(and mech-air-armory-due? (>= r-bases 3) (>= workers 44)) ; pro-data: >= 32% Mech/Air or capital-air on 3b unlocks Armory #2
               2]
              [(or (and mech-air-armory-due? (>= r-bases 2) (>= workers 36)) ; pro-data: >= 2b & >= 36w Mech/Air unlocks Armory #1
+                  bio-armory-due-s4?
                   (and (>= r-bases 2) (>= workers INFRA-UPG2-PREREQ-MIN-WORKERS) terran-inf-1-prog40?) ; physics: > 40% +1 Infantry unlocks Armory #1 for +2/+2
                   (and (>= r-bases 3) (>= workers 44) (>= mech-air-w 0.22))) ; pro-data: >= 3b Mech/Air support unlocks Armory #1
               1]
@@ -4362,9 +4402,17 @@
                             (>= workers 36))) ; pro-data: never starve 0-count 3-base Forge/EBay/Evo rebuild
                    (tech-prereqs-ready? bay-sym rdy units r-upgs))
           (define bnode (lookup-sc2-tech-node bay-sym))
+          (define terran-bio-dual-ebay-t1?
+            (and (eq? bay-sym 'engineering-bay)
+                 (terran-dual-ebay-bio-due? race bio-w r-bases t-bases workers terran-inf-1-active-or-done? g-upg-bay)))
+          (define terran-bio-armory-t1?
+            (and (eq? bay-sym 'armory)
+                 (= have-bays 0)
+                 (terran-bio-armory-due? race bio-w rdy r-bases t-bases workers sec terran-inf-1-prog40? terran-inf-1-active-or-done?)))
           (define armory-mech-air-t1?
             (and (eq? bay-sym 'armory)
                  (or (>= (max 0.0 (- mech-air-w (ht-fl comp-mix 'medivac 0.0))) 0.32) ; pro-data: >= 0.32 Fac+Starport combat share promotes Armory to T1-core
+                     terran-bio-armory-t1?
                      (and (= have-bays 0) (>= r-bases 2) (>= workers INFRA-UPG2-PREREQ-MIN-WORKERS) terran-inf-1-prog40?)
                      (enemy-capital-or-heavy-air-input? input))))
           (define destroyed-bay-upg-done?
@@ -4383,18 +4431,23 @@
             (and (= have-bays 0)
                  (or (not (eq? bay-sym 'armory)) armory-mech-air-t1?)
                  (or armory-mech-air-t1?
+                     (and (memq bay-sym '(forge evolution-chamber engineering-bay))
+                          (>= r-bases 2) ; pro-data: >= 2 ready bases sustains early neural upgrade-bay drive
+                          (>= workers INFRA-SINGLE-BAY-MIN-WORKERS)
+                          (>= frame 4480) ; pro-data: >= 3:20 (4480f) earliest 2-base neural upgrade-bay window ahead of 4:15 static cadence
+                          (>= g-upg-bay 0.55)) ; governor-param: >= 0.55 strong neural upgrade head promotes 1st bay ahead of 4:15 static timer
                      (and unbreached-upgrade-cadence-ok?
                           (memq bay-sym '(forge evolution-chamber engineering-bay))
                           (>= frame INFRA-FIRST-BAY-CADENCE-FRAME)
                           (>= t-bases 2)
                           (>= workers INFRA-FIRST-BAY-MIN-WORKERS))
+                     (and (>= r-bases 2) ; pro-data: >= 2 bases neural upgrade drive promotes 0-bay catchup under pressure
+                          (>= workers 32) ; pro-data: >= 32w 2-3 base economy sustains primary upgrade bay
+                          (>= g-upg-bay 0.35) ; governor-param: >= 0.35 unshadowed neural upgrade activation
+                          (or (>= r-bases 3) (>= sec 300.0))) ; pro-data: >= 3 bases or >= 5:00 neural 0-bay promotion
                      (and (>= r-bases 3) ; pro-data: >= 3 bases promptly rebuilds destroyed primary upgrade bay at T1-core
                           (>= workers 36) ; pro-data: >= 36w 3-base economy sustains primary upgrade bay rebuild
-                          (or destroyed-bay-upg-done? (>= sec 420.0))) ; pro-data: destroyed bay or >= 7:00 overdue 0-bay catchup
-                     (and (>= r-bases 3) ; pro-data: >= 3 bases overdue 0-bay catchup
-                          (>= workers 48) ; pro-data: >= 48w mature 3-base economy
-                          (>= sec 450.0) ; pro-data: >= 7:30 overdue 0-bay catchup
-                          (>= g-upg-bay 0.35))))) ; governor-param: >= 0.35 neural upgrade activation
+                          (or destroyed-bay-upg-done? (>= sec 420.0)))))) ; pro-data: destroyed bay or >= 7:00 overdue 0-bay catchup
           (define zerg-combat-evo-due?
             (and (eq? bay-sym 'evolution-chamber)
                  zerg-ground-combat-active?))
@@ -4407,16 +4460,20 @@
                  (= eff-want-bays 2)
                  (or (not (eq? bay-sym 'armory)) armory-mech-air-t1?)
                  (or (>= r-bases 3)
+                     terran-bio-dual-ebay-t1?
                      (and (eq? bay-sym 'forge) (>= t-bases 3))
                      (and zerg-combat-evo-due?
                           (or (>= t-bases 3)
                               (and (>= r-bases 2) (not (eq? enemy-race 'Zerg)))))) ; pro-data: >= 2 bases ZvT/ZvP war or >= 3 total bases sustains 2nd bay escrow
                  (>= workers (cond [zerg-combat-evo-due? (if (eq? enemy-race 'Zerg) 35 24)]
                                    [(eq? bay-sym 'forge) INFRA-SECOND-FORGE-MIN-WORKERS] ; pro-data: >= 38w 3-base Protoss unlocks 2nd Forge escrow
+                                   [terran-bio-dual-ebay-t1? (if (and (>= g-upg-bay 0.55) terran-inf-1-active-or-done?) 42 INFRA-DUAL-BAY-MIN-WORKERS)] ; pro-data: >= 46w (42w neural) Terran Bio 2nd EBay
                                    [armory-mech-air-t1? 44] ; pro-data: >= 44w 3-base Mech/Air unlocks 2nd Armory escrow
-                                   [else 48])) ; pro-data: >= 24w ZvT/ZvP combat, >= 35w ZvZ, >= 38w Protoss, >= 48w standard
-                 (>= (resource-ledger-avail-min ledger) (if zerg-combat-evo-due? 0 75)) ; physics: >= 0M combat Evo escrow, >= 75M standard
-                 (>= r-m 8.0))) ; physics: >= 8.0 M/s mineral collection rate
+                                   [(>= g-upg-bay 0.50) INFRA-DUAL-BAY-MIN-WORKERS] ; governor-param: >= 0.50 neural upgrade head unlocks 2nd bay at 46w
+                                   [else 48])) ; pro-data: >= 24w ZvT/ZvP combat, >= 35w ZvZ, >= 38w Protoss, >= 46w Terran/neural, >= 48w standard
+                 (>= (resource-ledger-avail-min ledger)
+                     (if (or zerg-combat-evo-due? terran-bio-dual-ebay-t1?) 0 75)) ; physics: >= 0M combat Evo / Terran Bio 2nd EBay escrow, >= 75M standard
+                 (>= r-m (if terran-bio-dual-ebay-t1? 6.0 8.0)))) ; physics: >= 6.0..8.0 M/s mineral collection rate
           (define b-tier
             (if (or armory-mech-air-t1? first-bay-overdue? zerg-evo-reserve? second-bay-reserve?) 'T1-core 'T2-macro))
           (define breq

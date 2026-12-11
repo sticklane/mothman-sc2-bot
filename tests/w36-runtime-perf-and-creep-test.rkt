@@ -179,6 +179,7 @@
   (define rt (make-live-bot-runtime #:race 'Protoss))
   (step-live-bot-runtime! rt (make-obs 16120))
   (step-live-bot-runtime! rt (make-obs 16124))
+  (collect-garbage 'major)
   (define times
     (for/list ([k (in-range 8)])
       (define obs (make-obs (+ 16128 (* k 4))))
@@ -1100,6 +1101,7 @@
             'researched-upgrades '(metabolic-boost grooved-spines muscular-augments) 'pending-upgrades '()))
   (step-live-bot-runtime! z213-rt (mk-z213-obs 60000) #:skip-sexp-roundtrip? #t)
   (step-live-bot-runtime! z213-rt (mk-z213-obs 60004) #:skip-sexp-roundtrip? #t)
+  (collect-garbage 'major)
   (define z213-spread-cmds 0)
   (define z213-times
     (for/list ([k (in-range 10)])

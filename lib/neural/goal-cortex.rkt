@@ -10,6 +10,7 @@
          GOAL-HEAD-DIM
          (struct-out goal-features)
          (struct-out goal-activations)
+         (struct-out goal-directive)
          compute-intrinsic-game-maturity
          make-belief-consistent-goal-features
          goal-features->flvector
@@ -25,7 +26,9 @@
          goal-tactical-risk-weight
          goal-tactical-policy-probs
          goal-tactical-expected-return
-         format-goal-activations-line)
+         evaluate-canonical-goal-directive
+         format-goal-activations-line
+         format-goal-flow-simplex-line)
 
 (define GOAL-FEATURE-DIM 28) ; governor-param: 28 normalized macro + tactical input features
 (define GOAL-HEAD-DIM 10)    ; governor-param: 10 continuous goal activation heads
@@ -63,6 +66,16 @@
 
 (struct goal-activations
   (workers expand tech upgrades infra army push hold retreat sweep)
+  #:transparent)
+
+(struct goal-directive
+  (features        ;; #f or goal-features
+   activations     ;; goal-activations
+   flow-simplex    ;; flvector(6): #(w-workers w-expand w-army w-primary-infra w-tech-infra w-tech-upgrades)
+   posture-simplex ;; flvector(4): #(p-push p-hold p-retreat multiprong-frac)
+   tactical-probs  ;; flvector(4): #(pi-push pi-hold pi-retreat pi-sweep)
+   state-potential ;; flonum Phi_theta in (-1.0, 1.0)
+   shadow-prices)  ;; immutable hasheq: 'workers 'min-bank 'gas-bank 'tech 'army-parity
   #:transparent)
 
 (define (->fl v)
@@ -332,9 +345,9 @@
         (flclamp (fl/ w-fl idl-w) 0.0 1.5)))
   (define w-cap
     (cond
-      [(fl> is-z 0.5) 76.0] ; pro-data: Zerg macro worker cap
-      [(fl> is-p 0.5) 70.0] ; pro-data: Protoss macro worker cap
-      [else           66.0])) ; pro-data: Terran macro worker cap
+      [(fl> is-z 0.5) 72.0] ; pro-data: 290-Pro LotV Zerg macro worker ceiling (median 67, hard cap 72)
+      [(fl> is-p 0.5) 70.0] ; pro-data: 290-Pro LotV Protoss macro worker ceiling (median 66, hard cap 70..72)
+      [else           66.0])) ; pro-data: 290-Pro LotV Terran macro worker ceiling (median 64, MULE-adjusted 66)
   (define w-cap-fl
     (if (real? worker-cap-frac)
         (flclamp (->fl worker-cap-frac) 0.0 1.2)
@@ -1194,8 +1207,126 @@
        (fl+ (fl* (flvector-ref probs 2) (flvector-ref returns-vec 2))
             (fl* (flvector-ref probs 3) (flvector-ref returns-vec 3)))))
 
+;; Canonical single-pass evaluator computing 10-head `goal-activations`, conserved 6-way
+;; `goal-flow-simplex`, conserved 3-way `goal-posture-simplex`, 4-way tactical Boltzmann probs,
+;; scalar `Phi_theta`, and exact analytical shadow prices `nabla Phi_theta` coherently.
+(define (evaluate-canonical-goal-directive
+         feats-or-acts
+         #:features [features #f]
+         #:gas-drain-ratio [gas-drain-ratio #f]
+         #:min-drain-ratio [min-drain-ratio #f]
+         #:gas-bank-sec [gas-bank-sec #f]
+         #:min-bank-sec [min-bank-sec #f]
+         #:own-workers-lost [own-workers-lost #f]
+         #:enemy-workers-killed [enemy-workers-killed #f]
+         #:own-army-lost [own-army-lost #f]
+         #:enemy-army-killed [enemy-army-killed #f]
+         #:own-resources-lost [own-resources-lost #f]
+         #:enemy-resources-lost [enemy-resources-lost #f]
+         #:rolling-60s-trade-ratio [rolling-60s-trade-ratio #f]
+         #:temperature [temperature 1.0])
+  (cond
+    [(goal-directive? feats-or-acts) feats-or-acts]
+    [else
+     (define eff-gf
+       (cond
+         [(goal-features? feats-or-acts) feats-or-acts]
+         [(goal-features? features) features]
+         [else #f]))
+     (define eff-fv
+       (cond
+         [eff-gf (goal-features->flvector eff-gf)]
+         [(and (flvector? feats-or-acts) (fx= (flvector-length feats-or-acts) GOAL-FEATURE-DIM))
+          feats-or-acts]
+         [(and (flvector? features) (fx= (flvector-length features) GOAL-FEATURE-DIM))
+          features]
+         [else #f]))
+     (define acts
+       (cond
+         [(goal-activations? feats-or-acts) feats-or-acts]
+         [(and (flvector? feats-or-acts) (fx= (flvector-length feats-or-acts) GOAL-HEAD-DIM))
+          (goal-activations (flvector-ref feats-or-acts 0)
+                            (flvector-ref feats-or-acts 1)
+                            (flvector-ref feats-or-acts 2)
+                            (flvector-ref feats-or-acts 3)
+                            (flvector-ref feats-or-acts 4)
+                            (flvector-ref feats-or-acts 5)
+                            (flvector-ref feats-or-acts 6)
+                            (flvector-ref feats-or-acts 7)
+                            (flvector-ref feats-or-acts 8)
+                            (flvector-ref feats-or-acts 9))]
+         [eff-fv
+          (define yv (evaluate-goal-cortex-flvec eff-fv))
+          (goal-activations (flvector-ref yv 0) (flvector-ref yv 1) (flvector-ref yv 2)
+                            (flvector-ref yv 3) (flvector-ref yv 4) (flvector-ref yv 5)
+                            (flvector-ref yv 6) (flvector-ref yv 7) (flvector-ref yv 8)
+                            (flvector-ref yv 9))]
+         [else
+          (goal-activations 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5)]))
+     (define flow-sim
+       (goal-flow-simplex acts
+                          #:features eff-fv
+                          #:gas-drain-ratio gas-drain-ratio
+                          #:min-drain-ratio min-drain-ratio
+                          #:gas-bank-sec gas-bank-sec
+                          #:min-bank-sec min-bank-sec
+                          #:own-workers-lost own-workers-lost
+                          #:enemy-workers-killed enemy-workers-killed
+                          #:own-army-lost own-army-lost
+                          #:enemy-army-killed enemy-army-killed
+                          #:own-resources-lost own-resources-lost
+                          #:enemy-resources-lost enemy-resources-lost
+                          #:rolling-60s-trade-ratio rolling-60s-trade-ratio
+                          #:temperature temperature))
+     (define post-sim
+       (goal-posture-simplex acts
+                             #:own-workers-lost own-workers-lost
+                             #:enemy-workers-killed enemy-workers-killed
+                             #:own-army-lost own-army-lost
+                             #:enemy-army-killed enemy-army-killed
+                             #:own-resources-lost own-resources-lost
+                             #:enemy-resources-lost enemy-resources-lost
+                             #:rolling-60s-trade-ratio rolling-60s-trade-ratio
+                             #:temperature temperature))
+     (define tact-probs
+       (goal-tactical-policy-probs acts #:temperature temperature))
+     (define phi
+       (if eff-fv
+           (evaluate-pro-state-potential eff-fv)
+           (flclamp (fl* 0.50 (fl- (fl+ (->fl (goal-activations-push acts))
+                                        (->fl (goal-activations-expand acts)))
+                                   (fl+ (->fl (goal-activations-retreat acts))
+                                        (->fl (goal-activations-hold acts)))))
+                    -1.0 1.0)))
+     (define shadow
+       (if eff-fv
+           (evaluate-pro-shadow-prices eff-fv)
+           ;; Fallback shadow-price projection when standalone caller passes custom `goal-activations` only
+           (let ([gw (->fl (goal-activations-workers acts))]
+                 [ge (->fl (goal-activations-expand acts))]
+                 [gt (->fl (goal-activations-tech acts))]
+                 [gu (->fl (goal-activations-upgrades acts))]
+                 [ga (->fl (goal-activations-army acts))])
+             (hasheq 'workers     (fl* 0.30 (fl- gw 0.50))
+                     'min-bank    (fl* -0.20 (fl- (flmax ga ge) 0.50))
+                     'gas-bank    (fl* 0.25 (fl- (fl* 0.50 (fl+ gt gu)) 0.45))
+                     'tech        (fl* 0.30 (fl- (fl* 0.50 (fl+ gt gu)) 0.45))
+                     'army-parity (fl* 0.35 (fl- ga 0.50))))))
+     (goal-directive eff-gf acts flow-sim post-sim tact-probs phi shadow)]))
+
 (define (fmt2 v)
   (real->decimal-string (->fl v) 2))
+
+(define (format-goal-flow-simplex-line flow-vec)
+  (if (and (flvector? flow-vec) (fx>= (flvector-length flow-vec) 6))
+      (string-append
+       "[FLOW_SIM] w=" (fmt2 (flvector-ref flow-vec 0))
+       " exp=" (fmt2 (flvector-ref flow-vec 1))
+       " army=" (fmt2 (flvector-ref flow-vec 2))
+       " pinf=" (fmt2 (flvector-ref flow-vec 3))
+       " tinf=" (fmt2 (flvector-ref flow-vec 4))
+       " upg=" (fmt2 (flvector-ref flow-vec 5)))
+      "[FLOW_SIM] none"))
 
 (define (format-goal-activations-line acts)
   (string-append

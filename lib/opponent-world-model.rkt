@@ -33,7 +33,8 @@
                   frame-perception?
                   frame-perception-enemy-near-th-38?
                   fp-ally-army-supply
-                  fp-ally-combat-centroid)
+                  fp-ally-combat-centroid
+                  fp-enemy-count)
          (only-in "pro-corpus-data.rkt"
                   lookup-pro-matchup-curve
                   pro-matchup-curve-nat-sec
@@ -129,6 +130,8 @@
          owm-forward-threat-etas
          owm-timing-branch-posteriors
          owm-observed-clade-shares
+         owm-calibrated-clade-shares
+         owm-or-fp-enemy-count
          owm-bilateral-attrition
          owm-learned-state-prediction
          integrate-opponent-economy
@@ -838,10 +841,11 @@
     [(marine) '(barracks)]
     [(planetary-fortress) '(engineering-bay)]
     [(reaper) '(barracks refinery)]
-    [(marauder ghost) '(barracks barracks-techlab refinery)]
+    [(marauder) '(barracks barracks-techlab refinery)]
+    [(ghost) '(barracks barracks-techlab ghost-academy refinery)]
     [(hellion hellbat widow-mine widow-mine-burrowed cyclone) '(barracks factory refinery)]
     [(siege-tank siege-tank-sieged) '(barracks factory factory-techlab refinery)]
-    [(thor) '(barracks factory factory-techlab armory refinery)]
+    [(thor thor-ap) '(barracks factory factory-techlab armory refinery)]
     [(medivac viking viking-fighter viking-assault liberator liberator-ag) '(barracks factory starport refinery)]
     [(banshee raven auto-turret) '(barracks factory starport starport-techlab refinery)]
     [(battlecruiser) '(barracks factory starport starport-techlab fusion-core refinery)]
@@ -4986,24 +4990,8 @@
              (not early-worker-rush-active?))
         (max 0.0 (min 1.0 (/ (- f-sec 70.0) 50.0))) ; governor-param: smooth 70s..120s neural activation ramp
         0.0))
-  (define final-estimated-enemy-bases
-    (if neg-scout-base-cap
-        (max confirmed-bases (min estimated-enemy-bases neg-scout-base-cap))
-        estimated-enemy-bases))
-  (define final-estimated-enemy-gases
-    (if neg-scout-base-cap
-        (max confirmed-geyser-cnt (min estimated-enemy-gases (* 2 final-estimated-enemy-bases))) ; physics: <= 2 geysers per confirmed base
-        estimated-enemy-gases))
-  (define neg-scout-worker-ceiling
-    (and neg-scout-base-cap
-         (max seen-workers-pre
-              (+ (* 16 final-estimated-enemy-bases) ; physics: 16 optimal mineral harvesters per confirmed base
-                 (* 3 (min (* 2 final-estimated-enemy-bases) final-estimated-enemy-gases)))))) ; physics: 3 harvesters per geyser
-  ;; W57-P1-5A: Post-wipe phantom-economy clamp (`#5185190`).
-  ;; Smoothly decays `final-est-workers`, `final-est-min-rate`, and `final-est-gas-rate` down
-  ;; toward `(visible_enemy_workers + plausible_unscouted_base_workers)` whenever >= 1 mature
-  ;; enemy TownHall was directly observed with 0 workers within <= 60s OR >= 25 enemy workers
-  ;; were killed in the last 180s with <= 2 unscouted bases and 0 visible workers.
+  ;; W57-P1-5A: Post-wipe phantom-economy clamp (`#5185190`), evaluated ahead of neural base/gas
+  ;; blending so confirmed worker wipes strictly cap unscouted bases and geysers.
   (define recent-180s-workers-killed
     (for/sum ([ev (in-list cur-kill-events)]
               #:when (and (pair? ev)
@@ -5027,6 +5015,61 @@
   (define heavy-180s-wk-wipe? (>= recent-180s-workers-killed OWM-HEAVY-WIPE-WK-MIN))
   (define cum-massive-wk-wipe? (and (>= eff-workers-killed OWM-CUM-WIPE-WK-MIN) (= vis-workers-now 0)))
   (define wipe-confirmed? (or heavy-180s-wk-wipe? cum-massive-wk-wipe?))
+
+  ;; W70-P0-1: Wire `owm-state-net` calibrated `bases` (Head 1) and `gases` (Head 2) into
+  ;; `final-estimated-enemy-bases` and `final-estimated-enemy-gases` while strictly respecting
+  ;; physical lower bounds (`>= confirmed`), ring-pad upper bounds, and negative-scout / rush caps.
+  (define analytic-est-bases-0
+    (if neg-scout-base-cap
+        (max confirmed-bases (min estimated-enemy-bases neg-scout-base-cap))
+        estimated-enemy-bases))
+  (define max-ring-bel-bases
+    (max confirmed-bases (+ confirmed-bases eff-unscouted-pads-net)))
+  (define allow-neural-base-blend?
+    (and (> net-blend 0.0)
+         (owm-state-prediction? owm-net-pred)
+         (not neg-scout-base-cap)
+         (not wipe-confirmed?)
+         (not hyper-macro-scouted?)
+         (not stopped-expanding-strong?)
+         (not early-t1-single-branch-rush?)
+         (not (and scouted-enemy-main? (= raw-confirmed-bases-alive 0)))))
+  (define final-estimated-enemy-bases
+    (if allow-neural-base-blend?
+        (let* ([nb (min (exact->inexact max-ring-bel-bases)
+                        (max (exact->inexact confirmed-bases)
+                             (owm-state-prediction-bases owm-net-pred)))]
+               [wb (* 0.65 net-blend)] ; governor-param: 0.65 causal neural base-head blend weight
+               [blended-b (+ (* (- 1.0 wb) (exact->inexact analytic-est-bases-0))
+                             (* wb nb))])
+          (max confirmed-bases
+               (min 12 max-ring-bel-bases (exact-round blended-b)))) ; physics: [confirmed, min(12, ring-pads)] base bounds
+        analytic-est-bases-0))
+  (define max-final-gases (* 2 final-estimated-enemy-bases)) ; physics: <= 2 geysers per base
+  (define analytic-est-gases-0
+    (if neg-scout-base-cap
+        (max confirmed-geyser-cnt (min estimated-enemy-gases max-final-gases))
+        (min max-final-gases estimated-enemy-gases)))
+  (define allow-neural-gas-blend?
+    (and allow-neural-base-blend?
+         (not main-swept-gas-free?)
+         (not enemy-1base-double-gas?)))
+  (define final-estimated-enemy-gases
+    (if allow-neural-gas-blend?
+        (let* ([ng (min (exact->inexact max-final-gases)
+                        (max (exact->inexact confirmed-geyser-cnt)
+                             (owm-state-prediction-gases owm-net-pred)))]
+               [wg (* 0.65 net-blend)] ; governor-param: 0.65 causal neural gas-head blend weight
+               [blended-g (+ (* (- 1.0 wg) (exact->inexact analytic-est-gases-0))
+                             (* wg ng))])
+          (max confirmed-geyser-cnt
+               (min max-final-gases (exact-round blended-g)))) ; physics: [confirmed, 2*bases] geyser bounds
+        analytic-est-gases-0))
+  (define neg-scout-worker-ceiling
+    (and neg-scout-base-cap
+         (max seen-workers-pre
+              (+ (* 16 final-estimated-enemy-bases) ; physics: 16 optimal mineral harvesters per confirmed base
+                 (* 3 (min (* 2 final-estimated-enemy-bases) final-estimated-enemy-gases)))))) ; physics: 3 harvesters per geyser
   (define conf-base-cnt-w (max 1 (length confirmed-enemy-base-pts)))
   (define total-bel-bases-w
     (if (and wipe-confirmed? (>= scouted-zero-w-bases 1))
@@ -5097,8 +5140,46 @@
         (owm-state-prediction-upgrades owm-net-pred)
         (owm-state-prediction-clade-shares owm-net-pred))]
       [else owm-net-pred]))
-  ;; W60-P0-1C: Keep post-wipe decay intact, avoid downward-only neural bias under neg-scout-worker-ceiling,
-  ;; and reconcile late-discovered midgame (>= 6:00, >= 2b) worker estimates smoothly with neural prediction.
+  ;; W70-P0-1: Continuous [0.0, 1.0] post-wipe / heavy-attrition neural trust weight.
+  ;; Keeps pre-contact (< 6:30 with 0 major kills) and minor 4-base skirmishes intact while
+  ;; relaxing one-sided `(max analytic neural)` clamping after substantial verified enemy
+  ;; combat losses or swept-empty enemy bases (eliminating post-wipe phantom army ghosts).
+  (define base-sweep-wipe-trust
+    (cond
+      [(or wipe-confirmed?
+           army-wipe-confirmed?
+           (and scouted-enemy-main? (= raw-confirmed-bases-alive 0)))
+       1.0]
+      [(and (>= scouted-zero-w-bases 1)
+            (>= (+ (* 50 eff-workers-killed) cur-enemy-army-killed) 900)) ; physics: >= 900 verified kill value + swept empty base
+       0.90] ; governor-param: swept-base neural trust
+      [(and enemy-lost-expansion?
+            (>= enemy-tot-killed-net 1400)) ; pro-data: destroyed expansion + >= 1400 enemy resources killed
+       0.80] ; governor-param: destroyed-expansion neural trust
+      [else 0.0]))
+  (define recent-kill-wipe-trust
+    (if (and (>= recent-destroyed-val 1750) ; pro-data: >= 1750 rolling 75s weighted combat value destroyed
+             (>= (exact->inexact recent-destroyed-val)
+                 (* 1.25 (max 300.0 (exact->inexact known-army-val))))) ; governor-param: >= 1.25x surviving known army
+        (min 1.0 (/ (- (exact->inexact recent-destroyed-val) 1500.0) 800.0)) ; governor-param: smooth 1500..2300 ramp
+        0.0))
+  (define cum-attrition-wipe-trust
+    (if (and (>= f-sec 390.0) ; pro-data: >= 6:30 post-opening combat window preserves < 6:30 pre-contact safety
+             (>= enemy-tot-killed-net 2200) ; pro-data: >= 2200 verified cumulative enemy resources killed
+             (<= dt-combat-stale-sec 45.0) ; pro-data: <= 45.0s recent combat contact confirms depleted field army
+             (<= (exact->inexact known-army-val)
+                 (* 0.40 (exact->inexact enemy-tot-killed-net)))) ; physics: surviving seen/retained army <= 40% of killed total
+        (min 1.0
+             (* (min 1.0 (/ (- (exact->inexact enemy-tot-killed-net) 1800.0) 1200.0)) ; governor-param: 1800..3000 kill ramp
+                (- 1.0 (* 0.50 (/ (max 0.0 (- dt-combat-stale-sec 15.0)) 30.0))))) ; governor-param: smooth 15s..45s contact decay
+        0.0))
+  (define post-wipe-net-trust
+    (max 0.0 (min 1.0 (max base-sweep-wipe-trust recent-kill-wipe-trust cum-attrition-wipe-trust))))
+  (define eff-wipe-trust (* net-blend post-wipe-net-trust))
+
+  ;; W60-P0-1C + W70-P0-1: Keep post-wipe decay intact, avoid downward-only neural bias under neg-scout-worker-ceiling,
+  ;; reconcile midgame (>= 6:00, >= 2b) worker estimates smoothly with neural prediction, and relax one-sided
+  ;; upward worker clamping when `post-wipe-net-trust > 0` without pulling crisp worker-harass drops upward.
   (define final-est-workers
     (cond
       [(and post-wipe-worker-ceiling (< post-wipe-worker-ceiling est-workers))
@@ -5120,12 +5201,16 @@
             (>= frame 8064) ; pro-data: >= 6:00 mid/late macro worker reconciliation
             (>= final-estimated-enemy-bases 2)
             (not hyper-macro-scouted?)
-            (< recent-180s-workers-killed 6)) ; pro-data: preserve crisp worker-harass drops when >= 6 killed recently
+            (or (< recent-180s-workers-killed 6) (> post-wipe-net-trust 0.0))) ; pro-data: preserve crisp worker-harass drops
        (let* ([race-w-cap (case erace [(Zerg) 70.0] [(Protoss) 68.0] [else 64.0])] ; pro-data: standard macro worker ceiling by race
               [nw (min race-w-cap (owm-state-prediction-workers final-owm-net-pred))]
               [blended-w (exact-round (+ (* (- 1.0 (* 0.50 net-blend)) (exact->inexact est-workers)) ; governor-param: smooth mid/late worker reconciliation
                                          (* (* 0.50 net-blend) nw)))])
-         (max est-workers blended-w))]
+         (if (>= recent-180s-workers-killed 6) ; pro-data: >= 6 recent worker kills never pulled upward by neural prior
+             (min est-workers (max vis-workers-now seen-workers-pre blended-w))
+             (let ([w-floor (exact-round (+ (* (- 1.0 post-wipe-net-trust) (exact->inexact est-workers))
+                                            (* post-wipe-net-trust (exact->inexact (max vis-workers-now seen-workers-pre)))))])
+               (max vis-workers-now w-floor blended-w))))]
       [else est-workers]))
   (define worker-rate-scale
     (cond
@@ -5176,9 +5261,13 @@
                         fresh-wipe-deduct-val)))))
   (define net-p50-target-val
     (+ (exact->inexact known-army-val) net-unseen-w))
+  (define net-vs-analytic-target-val
+    (+ (* (- 1.0 post-wipe-net-trust)
+          (max (exact->inexact analytic-total-army-val) net-p50-target-val))
+       (* post-wipe-net-trust net-p50-target-val)))
   (define blended-net-army-val
     (exact-round (+ (* (- 1.0 net-blend) (exact->inexact analytic-total-army-val))
-                    (* net-blend (max (exact->inexact analytic-total-army-val) net-p50-target-val)))))
+                    (* net-blend net-vs-analytic-target-val))))
   (define known-queen-cnt-ehp
     (if (eq? erace 'Zerg) (hash-ref known-unit-counts-mut 'queen 0) 0))
   (define ally-has-queen-burst-counter?
@@ -5192,13 +5281,20 @@
         (exact-round (* (- (owm-queen-transfuse-ehp-factor known-queen-cnt-ehp) 1.0)
                         (exact->inexact (* known-queen-cnt-ehp 150)))) ; physics: 150M base cost per Queen
         0))
+  (define post-wipe-analytic-val-floor
+    (exact-round (+ (* (- 1.0 eff-wipe-trust) (exact->inexact analytic-total-army-val))
+                    (* eff-wipe-trust (exact->inexact known-army-val)))))
   (define believed-total-army-val
     (min (* max-army-sup 110) ; physics: 110 max weighted value per supply cap
          (+ queen-transfuse-ehp-bonus
-            (max known-army-val analytic-total-army-val blended-net-army-val))))
+            (max known-army-val post-wipe-analytic-val-floor blended-net-army-val))))
+  (define post-wipe-analytic-sup-floor
+    (exact-round (+ (* (- 1.0 eff-wipe-trust) (exact->inexact analytic-total-army-sup))
+                    (* eff-wipe-trust (exact->inexact known-army-sup)))))
   (define believed-total-army-sup
     (min max-army-sup
-         (max analytic-total-army-sup
+         (max known-army-sup
+              post-wipe-analytic-sup-floor
               (exact-round (/ (exact->inexact believed-total-army-val) 78.0))))) ; pro-data: ~78 weighted value/supply
   (define unseen-army-sup
     (max 0 (- believed-total-army-sup known-army-sup)))
@@ -5518,12 +5614,19 @@
                         fresh-wipe-deduct-unw)))))
   (define net-unw-target
     (+ (exact->inexact known-army-unweighted) net-unseen-unw))
+  (define net-vs-analytic-unw-target
+    (+ (* (- 1.0 post-wipe-net-trust)
+          (max (exact->inexact analytic-army-val-unweighted) net-unw-target))
+       (* post-wipe-net-trust net-unw-target)))
   (define blended-net-unw
     (exact-round (+ (* (- 1.0 net-blend) (exact->inexact analytic-army-val-unweighted))
-                    (* net-blend (max (exact->inexact analytic-army-val-unweighted) net-unw-target)))))
+                    (* net-blend net-vs-analytic-unw-target))))
+  (define post-wipe-analytic-unw-floor
+    (exact-round (+ (* (- 1.0 eff-wipe-trust) (exact->inexact analytic-army-val-unweighted))
+                    (* eff-wipe-trust (exact->inexact known-army-unweighted)))))
   (define believed-army-val-unweighted
     (min believed-total-army-val
-         (max known-army-unweighted analytic-army-val-unweighted blended-net-unw)))
+         (max known-army-unweighted post-wipe-analytic-unw-floor blended-net-unw)))
 
   ;; Baseline Zerg Queens (lifted for mass-Queen / multi-off-pad-Hatchery openings) + fog-retained unit projection
   (define off-pad-hatcheries
@@ -5541,8 +5644,10 @@
                                  #:off-pad-hatcheries off-pad-hatcheries
                                  #:unaccounted-gas unaccounted-gas))
 
-  ;; L87B Calibration 4 + L87C Track 1: Observed + evidence-backed canonical upgrades
-  (define owm-upgrades-list
+  ;; L87B Calibration 4 + L87C Track 1 + W70-P0-1: Observed + evidence-backed canonical upgrades
+  ;; fused with `owm-state-net` calibrated upgrade count (Head 6) under fog staleness while
+  ;; strictly respecting zero-FP visible 0/0 unupgraded unit refutations.
+  (define base-owm-upgrades-list
     (infer-owm-telemetry-upgrades
      (collect-owm-upgrade-symbols observed-upgs
                                   (opponent-world-model-max-atk-upg owm)
@@ -5561,6 +5666,29 @@
      #:confirmed-geysers confirmed-geyser-cnt
      #:unupg-seen unupg-seen-ht
      #:tech-first-seen tech-first-seen-ht))
+  (define owm-upgrades-list
+    (if (and (> net-blend 0.0)
+             (owm-state-prediction? final-owm-net-pred)
+             (not early-worker-rush-active?)
+             (not early-t1-single-branch-rush?)
+             (not wipe-confirmed?)
+             (or (>= dt-home-stale-sec 45.0) ; pro-data: >= 45.0s enemy main/forge/ebay fog staleness
+                 (>= dt-combat-stale-sec 35.0))) ; pro-data: >= 35.0s enemy combat contact staleness
+        (let* ([base-cnt (exact->inexact (length base-owm-upgrades-list))]
+               [net-u (max base-cnt (owm-state-prediction-upgrades final-owm-net-pred))]
+               [w-u (* 0.75 net-blend)] ; governor-param: 0.75 neural upgrade-head blend weight
+               [target-u (exact-round (+ (* (- 1.0 w-u) base-cnt) (* w-u net-u)))])
+          (if (> target-u (length base-owm-upgrades-list))
+              (augment-owm-upgrades-from-net base-owm-upgrades-list
+                                             target-u
+                                             erace
+                                             frame
+                                             final-estimated-enemy-bases
+                                             final-estimated-enemy-gases
+                                             combat-unit-counts-ht
+                                             unupg-seen-ht)
+              base-owm-upgrades-list))
+        base-owm-upgrades-list))
 
   ;; Precompute compact O(1) causal timing and active unit ETA side-table entries
   (define obs-nat-start-frame
@@ -5687,6 +5815,7 @@
   (hash-set! ring-st 'enemy-recent-60s-killed-val enemy-recent-60s-killed-val)
   (hash-set! ring-st 'owm-state-pred final-owm-net-pred)
   (hash-set! ring-st 'owm-net-blend net-blend)
+  (hash-set! ring-st 'owm-post-wipe-net-trust post-wipe-net-trust)
   (hash-set! ring-st 'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale))
   (hash-set! ring-st 'dt-home-stale-sec dt-home-stale-sec)
   (hash-set! ring-st 'dt-prod-stale-sec dt-prod-stale-sec)
@@ -5741,6 +5870,7 @@
             'enemy-recent-60s-killed-val enemy-recent-60s-killed-val
             'owm-state-pred final-owm-net-pred
             'owm-net-blend net-blend
+            'owm-post-wipe-net-trust post-wipe-net-trust
             'owm-unseen-decay-mult (* unseen-decay-mult lost-exp-scale)
             'dt-home-stale-sec dt-home-stale-sec
             'dt-prod-stale-sec dt-prod-stale-sec
@@ -6655,6 +6785,7 @@
           'unseen-min unseen-min
           'unseen-gas unseen-gas
           'believed-army-val believed-army-val
+          'post-wipe-net-trust (if (hash? ring-st) (hash-ref ring-st 'owm-post-wipe-net-trust 0.0) 0.0)
           'causal-timing-residuals (owm-causal-timing-residuals causal-src #:frame eff-frame)
           'forward-threat-etas (owm-forward-threat-etas causal-src #:frame eff-frame)
           'timing-branch-posteriors (owm-timing-branch-posteriors causal-src #:frame eff-frame)
@@ -6742,6 +6873,8 @@
     [(owm-control-signals? x) (hash-ref owm-signals-summary-table x #f)]
     [else #f]))
 
+(define *owm-control-signals-memo-table* (make-weak-hasheq))
+
 (define (owm-build-control-signals owm-or-sum
                                    #:enemy-upgrade-advantage [enemy-upgrade-advantage 0.0]
                                    #:enemy-posture [enemy-posture 'MacroStandard])
@@ -6760,6 +6893,8 @@
         (exact->inexact enemy-upgrade-advantage)
         0.0)) ; physics: neutral upgrade delta fallback
   (define posture (if (symbol? enemy-posture) enemy-posture 'MacroStandard))
+  (define cached-sig-rec
+    (and summary (hash-ref *owm-control-signals-memo-table* summary #f)))
   (cond
     [(not summary)
      (owm-control-signals
@@ -6770,6 +6905,11 @@
       0 0 #f #f #f 0.0 #f #f
       0 0 0 0 0 #f #f 0 0 0
       upg-adv posture)]
+    [(and (vector? cached-sig-rec)
+          (eq? (vector-ref cached-sig-rec 0) ring-st)
+          (= (vector-ref cached-sig-rec 1) upg-adv)
+          (eq? (vector-ref cached-sig-rec 2) posture))
+     (vector-ref cached-sig-rec 3)]
     [else
      (define conf-b (opponent-world-summary-confirmed-bases summary))
      (define est-b (max conf-b (owm-estimated-enemy-bases src)))
@@ -6827,6 +6967,7 @@
      (hash-set! owm-signals-summary-table sig summary)
      (when (hash? ring-st)
        (hash-set! owm-signals-ring-state-table sig ring-st))
+     (hash-set! *owm-control-signals-memo-table* summary (vector ring-st upg-adv posture sig))
      sig]))
 
 (define ENEMY-ARMED-AIR-COMBAT-SET
@@ -7741,17 +7882,25 @@
              [decay-m
               (if (and (hash? ring-st) (real? (hash-ref ring-st 'owm-unseen-decay-mult #f)))
                   (max 0.0 (min 1.0 (exact->inexact (hash-ref ring-st 'owm-unseen-decay-mult)))) ; physics: [0,1] decay
-                  1.0)])
+                  1.0)]
+             [wipe-trust
+              (if (and (hash? ring-st) (real? (hash-ref ring-st 'owm-post-wipe-net-trust #f)))
+                  (max 0.0 (min 1.0 (exact->inexact (hash-ref ring-st 'owm-post-wipe-net-trust)))) ; physics: [0,1] post-wipe trust
+                  0.0)])
         (if (and net-pred (> net-blend 0.0))
             (let* ([p50-d (* decay-m (owm-state-prediction-army-val-p50 net-pred))]
                    [p80-d (* decay-m (owm-state-prediction-army-val-p80 net-pred))]
                    [spread-d (max 0.0 (- p80-d p50-d))]
-                   [net-q-raw (+ p50-d (* (* 2.0 lam) spread-d))] ; physics: equals p80*decay at neutral lam=0.50
+                   [net-q-raw (max bel-val (+ p50-d (* (* 2.0 lam) spread-d)))] ; physics: >= bel-val; equals p80*decay at neutral lam=0.50
                    [net-q-round (exact->inexact (exact-round net-q-raw))]
                    [blended-net-upper
                     (+ (* (- 1.0 net-blend) analytic-upper-val)
-                       (* net-blend net-q-round))])
-              (max analytic-upper-val blended-net-upper))
+                       (* net-blend net-q-round))]
+                   [eff-wipe-t (* net-blend wipe-trust)]
+                   [upper-floor
+                    (+ (* (- 1.0 eff-wipe-t) analytic-upper-val)
+                       (* eff-wipe-t bel-val))])
+              (max bel-val upper-floor blended-net-upper))
             analytic-upper-val))))
 
 ;; Continuous enemy capital-air, multi-siege, and Widow Mine threat envelope from OWM belief.
@@ -8809,23 +8958,53 @@
                         (+ (* b1 an-p-flyer) (* net-blend adj-nf))
                         (* net-blend adj-nc)))
               (values an-p-bio an-p-mech an-p-splash an-p-flyer 0.0)))
+        ;; W70-P0-1: Weight `owm-state-net` clade posteriors (Heads 7..11) by unseen fog army mass
+        ;; when enemy home infrastructure is stale (> 20s), while keeping freshly scouted home
+        ;; compositions (`dt-home-stale-sec <= 20s`) dominated by directly observed units.
+        (define bel-val-clade
+          (max obs-tot
+               (cond
+                 [(owm-control-signals? belief)
+                  (exact->inexact (owm-control-signals-believed-army-value belief))]
+                 [sum (exact->inexact (opponent-world-summary-believed-total-army-value sum))]
+                 [(owm-state-prediction? net-pred)
+                  (max obs-tot (owm-state-prediction-army-val-p50 net-pred))]
+                 [(hash? belief)
+                  (owm-hash-real belief 'believed-total-army-value
+                                 (owm-hash-real belief 'believed-army-val obs-tot))]
+                 [else obs-tot])))
+        (define dt-home-clade-s
+          (cond
+            [(and (hash? ring-st) (real? (hash-ref ring-st 'dt-home-stale-sec #f)))
+             (max 0.0 (exact->inexact (hash-ref ring-st 'dt-home-stale-sec)))]
+            [(owm-state-prediction? belief) 90.0] ; pro-data: direct neural prediction represents fog-state query
+            [(hash? belief)
+             (max 0.0 (owm-hash-real belief 'dt-home-stale-sec 0.0))]
+            [else 0.0]))
+        (define fog-unseen-clade-mass
+          (if (and (hash? net-cs) (> net-blend 0.0) (> dt-home-clade-s 20.0)) ; pro-data: > 20.0s home fog staleness
+              (let ([stale-w (min 1.0 (/ (- dt-home-clade-s 20.0) 70.0))] ; pro-data: 20s..90s home staleness ramp
+                    [unseen-v (max 0.0 (- bel-val-clade obs-tot))])
+                (min 1400.0 (* 0.45 net-blend stale-w unseen-v))) ; governor-param: bounded unseen-army neural clade weight
+              0.0))
+        (define eff-prior-mass (+ prior-mass fog-unseen-clade-mass))
 
         (define w-bio
           (+ v-bio
              (if bio-tech-seen? (* 90.0 bldg-decay) 0.0) ; pro-data: primary bio/light structure evidence
-             (* prior-mass eff-p-bio)))
+             (* eff-prior-mass eff-p-bio)))
         (define w-mech
           (+ v-mech
              (if mech-tech-seen? (* 80.0 bldg-decay) 0.0) ; pro-data: mech/robo structure evidence
-             (* prior-mass eff-p-mech)))
+             (* eff-prior-mass eff-p-mech)))
         (define w-splash
           (+ v-splash
              (if splash-tech-seen? (* 110.0 bldg-decay) 0.0) ; pro-data: splash tech bay evidence
-             (* prior-mass eff-p-splash)))
+             (* eff-prior-mass eff-p-splash)))
         (define w-flyer
           (+ v-flyer
              (if flyer-tech-seen? (* 135.0 bldg-decay) 0.0) ; pro-data: Stargate/Spire/StarportTechLab evidence
-             (* prior-mass eff-p-flyer)))
+             (* eff-prior-mass eff-p-flyer)))
         ;; Capital air requires EITHER observed capital air units, observed capital tech beacon
         ;; (`fusion-core`, `fleet-beacon`, `greater-spire`), OR >= 350G of genuinely unaccounted gas!
         ;; Pure 6-Rax Bio-Tank (`0` StarportTechLab, `0` FusionCore, low unseen gas) stays at `0.0`!
@@ -8833,7 +9012,7 @@
           (+ v-cap
              (if cap-tech-seen? 320.0 0.0) ; pro-data: scouted capital-ship beacon pseudocount
              (if cap-allowed?
-                 (+ (* prior-mass net-p-cap)
+                 (+ (* eff-prior-mass net-p-cap)
                     (if (and (not cap-tech-seen?) (<= v-cap 0.0) (>= unacc-g 350.0)) ; physics: >= 350G unseen gas minimum for beacon + capital ship
                         (min 90.0 (* 0.15 (- unacc-g 350.0))) ; governor-param: bounded deep-fog banked-gas capital tail
                         0.0))
@@ -9065,5 +9244,278 @@
                                         (* 0.16 share-term)))]
                          [raw-p (+ 0.78 (* 0.18 ramp))]) ; governor-param: continuous [0.78, 0.96] rush posterior band
                     (max 0.78 (min 0.96 raw-p)))))))))
+
+;; W70-P0-1: Placed at module tail with positional arguments so all pre-existing
+;; exported keyword-application lift indices remain 100% invariant.
+
+;; Augments observed/inferred upgrade symbols up to `target-cnt` from `owm-state-net` Head 6
+;; under fog staleness while strictly honoring SC2 research-time physics and 0/0 unit refutations.
+(define (augment-owm-upgrades-from-net base-upgs target-cnt erace frame est-bases est-gases combat-units unupg-seen)
+  (define s (mutable-seteq))
+  (for ([u (in-list base-upgs)])
+    (define nu (normalize-upg-sym u erace))
+    (when nu (set-add! s nu)))
+  (define f-sec (/ (exact->inexact (max 0 frame)) 22.4)) ; physics: 22.4 Faster loops/sec
+  (define (not-refuted? cat-sym)
+    (define lf (and (hash? unupg-seen) (hash-ref unupg-seen cat-sym #f)))
+    (not (and (exact-integer? lf) (<= (- frame lf) 2016)))) ; pro-data: 90.0s (2016f) visible 0/0 refutation window
+  (define (uc sym)
+    (if (hash? combat-units) (hash-ref combat-units sym 0) 0))
+  (define candidates
+    (case erace
+      [(Terran)
+       (define mech-c (+ (uc 'siege-tank) (uc 'hellion) (uc 'hellbat) (uc 'thor) (uc 'cyclone)))
+       (define bio-c (+ (uc 'marine) (uc 'marauder) (uc 'ghost)))
+       (filter
+        values
+        (list (and (>= f-sec 330.0) (>= est-gases 1) (<= mech-c bio-c) 'stimpack) ; pro-data: 5:30 Terran Bio Stimpack
+              (and (>= f-sec 390.0) (>= est-bases 2)
+                   (if (> mech-c bio-c)
+                       'terran-vehicle-weapons-1
+                       (and (not-refuted? 'terran-inf-atk-0) 'terran-infantry-weapons-1))) ; pro-data: 6:30 +1 Weapons
+              (and (>= f-sec 430.0) (>= est-gases 1) (<= mech-c bio-c)
+                   (not-refuted? 'terran-marine-no-cs) 'combat-shield) ; pro-data: 7:10 Combat Shield
+              (and (>= f-sec 490.0) (>= est-bases 2)
+                   (if (> mech-c bio-c)
+                       'terran-vehicle-plating-1
+                       (and (not-refuted? 'terran-inf-arm-0) 'terran-infantry-armor-1))) ; pro-data: 8:10 +1 Armor
+              (and (>= f-sec 610.0) (>= est-bases 3)
+                   (if (> mech-c bio-c)
+                       'terran-vehicle-weapons-2
+                       (and (not-refuted? 'terran-inf-atk-0) 'terran-infantry-weapons-2))) ; pro-data: 10:10 +2 Weapons
+              (and (>= f-sec 690.0) (>= est-bases 3)
+                   (if (> mech-c bio-c)
+                       'terran-vehicle-plating-2
+                       (and (not-refuted? 'terran-inf-arm-0) 'terran-infantry-armor-2)))))] ; pro-data: 11:30 +2 Armor
+      [(Protoss)
+       (define stalk-c (uc 'stalker))
+       (define zeal-c (uc 'zealot))
+       (filter
+        values
+        (list (and (>= f-sec 235.0) (>= est-gases 1) 'warp-gate-research) ; pro-data: ~3:55 Warp Gate completion
+              (and (>= f-sec 390.0) (>= est-bases 2)
+                   (not-refuted? 'protoss-ground-atk-0) 'protoss-ground-weapons-1) ; pro-data: 6:30 +1 Ground Weapons
+              (and (>= f-sec 435.0) (>= est-bases 2) (>= est-gases 2)
+                   (if (> stalk-c zeal-c) 'blink 'charge)) ; pro-data: ~7:15 Twilight Blink/Charge
+              (and (>= f-sec 525.0) (>= est-bases 3) 'protoss-ground-armor-1) ; pro-data: ~8:45 +1 Ground Armor
+              (and (>= f-sec 620.0) (>= est-bases 3)
+                   (not-refuted? 'protoss-ground-atk-0) 'protoss-ground-weapons-2) ; pro-data: ~10:20 +2 Ground Weapons
+              (and (>= f-sec 720.0) (>= est-bases 3) 'protoss-ground-armor-2)))] ; pro-data: ~12:00 +2 Ground Armor
+      [(Zerg)
+       (define mis-c (+ (uc 'roach) (uc 'ravager) (uc 'hydralisk) (uc 'lurker)))
+       (define mel-c (+ (uc 'zergling) (uc 'baneling) (uc 'ultralisk)))
+       (filter
+        values
+        (list (and (>= f-sec 240.0) (>= est-gases 1) 'zergling-movementspeed) ; pro-data: 4:00 Metabolic Boost
+              (and (>= f-sec 390.0) (>= est-bases 2) (>= est-gases 2)
+                   (if (>= mis-c (max 1 mel-c))
+                       (and (not-refuted? 'zerg-missile-atk-0) 'zerg-missile-weapons-1)
+                       (and (not-refuted? 'zerg-melee-atk-0) 'zerg-melee-weapons-1))) ; pro-data: 6:30 +1 Zerg Weapons
+              (and (>= f-sec 470.0) (>= est-bases 3) (>= est-gases 3)
+                   (not-refuted? 'zerg-ground-arm-0) 'zerg-ground-carapace-1) ; pro-data: ~7:50 +1 Carapace
+              (and (>= f-sec 590.0) (>= est-bases 3) (>= est-gases 4)
+                   (if (>= mis-c (max 1 mel-c))
+                       (and (not-refuted? 'zerg-missile-atk-0) 'zerg-missile-weapons-2)
+                       (and (not-refuted? 'zerg-melee-atk-0) 'zerg-melee-weapons-2))) ; pro-data: ~9:50 +2 Zerg Weapons
+              (and (>= f-sec 650.0) (>= est-bases 3) (>= est-gases 4)
+                   (not-refuted? 'zerg-ground-arm-0) 'zerg-ground-carapace-2)))] ; pro-data: ~10:50 +2 Carapace
+      [else '()]))
+  (for ([cand (in-list candidates)]
+        #:when (< (set-count s) target-cnt))
+    (set-add! s cand))
+  (dedup-generic-tier1-upgrades! s)
+  (sort (set->list s) symbol<?))
+
+;; Canonical neural-calibrated 5-clade combat value posterior (`'bio-light`,
+;; `'armored-mech-robo`, `'splash-siege`, `'flyer-harass`, `'capital-air`) summing to `1.0`.
+(define (owm-calibrated-clade-shares belief [our-race #f] [frame #f])
+  (owm-observed-clade-shares belief #:our-race our-race #:frame frame))
+
+(define OWM-COUNT-EQUIV-SYMS-HT
+  (hasheq
+   'viking               '(viking viking-fighter)
+   'viking-fighter       '(viking viking-fighter)
+   'viking-assault       '(viking-assault viking)
+   'siege-tank           '(siege-tank siege-tank-sieged)
+   'siege-tank-sieged    '(siege-tank siege-tank-sieged)
+   'widow-mine           '(widow-mine widow-mine-burrowed)
+   'widow-mine-burrowed  '(widow-mine widow-mine-burrowed)
+   'thor                 '(thor thor-ap)
+   'thor-ap              '(thor thor-ap)
+   'liberator            '(liberator liberator-ag)
+   'liberator-ag         '(liberator liberator-ag)
+   'lurker               '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed)
+   'lurker-mp            '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed)
+   'lurker-burrowed      '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed)
+   'lurker-mp-burrowed   '(lurker lurker-mp lurker-burrowed lurker-mp-burrowed)
+   'warp-prism           '(warp-prism warp-prism-phasing)
+   'warp-prism-phasing   '(warp-prism warp-prism-phasing)
+   'brood-lord           '(brood-lord broodlord)
+   'broodlord            '(brood-lord broodlord)
+   'void-ray             '(void-ray voidray)
+   'voidray              '(void-ray voidray)
+   'roach                '(roach roach-burrowed)
+   'roach-burrowed       '(roach roach-burrowed)
+   'zergling             '(zergling zergling-burrowed)
+   'zergling-burrowed    '(zergling zergling-burrowed)
+   'baneling             '(baneling baneling-burrowed)
+   'baneling-burrowed    '(baneling baneling-burrowed)
+   'ravager              '(ravager ravager-burrowed)
+   'ravager-burrowed     '(ravager ravager-burrowed)
+   'hydralisk            '(hydralisk hydralisk-burrowed)
+   'hydralisk-burrowed   '(hydralisk hydralisk-burrowed)
+   'infestor             '(infestor infestor-burrowed)
+   'infestor-burrowed    '(infestor infestor-burrowed)
+   'swarm-host           '(swarm-host swarm-host-mp swarm-host-burrowed swarmhost)
+   'swarm-host-mp        '(swarm-host swarm-host-mp swarm-host-burrowed swarmhost)
+   'swarm-host-burrowed  '(swarm-host swarm-host-mp swarm-host-burrowed swarmhost)
+   'swarmhost            '(swarm-host swarm-host-mp swarm-host-burrowed swarmhost)
+   'ultralisk            '(ultralisk ultralisk-burrowed)
+   'ultralisk-burrowed   '(ultralisk ultralisk-burrowed)
+   'queen                '(queen queen-burrowed)
+   'queen-burrowed       '(queen queen-burrowed)
+   'observer             '(observer observer-siege-mode)
+   'observer-siege-mode  '(observer observer-siege-mode)
+   'overseer             '(overseer overseer-siege-mode)
+   'overseer-siege-mode  '(overseer overseer-siege-mode)
+   'lurker-den           '(lurker-den lurker-den-mp)
+   'lurker-den-mp        '(lurker-den lurker-den-mp)
+   'starport-techlab     '(starport-techlab starport-tech-lab)
+   'starport-tech-lab    '(starport-techlab starport-tech-lab)
+   'barracks-techlab     '(barracks-techlab barracks-tech-lab)
+   'barracks-tech-lab    '(barracks-techlab barracks-tech-lab)
+   'factory-techlab      '(factory-techlab factory-tech-lab)
+   'factory-tech-lab     '(factory-techlab factory-tech-lab)
+   'supply-depot         '(supply-depot supply-depot-lowered)
+   'supply-depot-lowered '(supply-depot supply-depot-lowered)
+   'spire                '(spire greater-spire)
+   'lair                 '(lair hive)
+   'gateway              '(gateway warp-gate warpgate)
+   'warp-gate            '(warp-gate warpgate)
+   'warpgate             '(warp-gate warpgate)
+   'barracks             '(barracks barracks-flying)
+   'factory              '(factory factory-flying)
+   'starport             '(starport starport-flying)))
+
+(define OWM-MODE-SUBSTATE-SET
+  (hasheq 'widow-mine-burrowed #t
+          'lurker-burrowed #t
+          'lurker-mp-burrowed #t
+          'warp-prism-phasing #t
+          'siege-tank-sieged #t
+          'thor-ap #t
+          'liberator-ag #t
+          'viking-assault #t))
+
+;; Mirrors `FP-SYM-ALIAS` in `frame-perception.rkt` so summing `fp-enemy-count`
+;; across equivalence classes never double-counts two symbols referencing the same FP bucket.
+(define OWM-FP-BUCKET-ALIAS-HT
+  (hasheq 'lurker-mp 'lurker
+          'lurker-mp-burrowed 'lurker-burrowed
+          'lurker-mp-egg 'lurker-egg
+          'lurker-den-mp 'lurker-den
+          'swarm-host-mp 'swarm-host
+          'swarm-host-burrowed-mp 'swarm-host-burrowed
+          'swarmhost 'swarm-host
+          'viking-fighter 'viking
+          'voidray 'void-ray
+          'broodlord 'brood-lord
+          'warpgate 'warp-gate
+          'barracks-tech-lab 'barracks-techlab
+          'factory-tech-lab 'factory-techlab
+          'starport-tech-lab 'starport-techlab
+          'command-center-flying 'command-center
+          'orbital-command-flying 'orbital-command
+          'barracks-flying 'barracks
+          'factory-flying 'factory
+          'starport-flying 'starport
+          'supply-depot-lowered 'supply-depot))
+
+;; Canonical fog-safe enemy unit & tech/building count accessor.
+;; Takes `max` over live visible `frame-perception` (`fp-enemy-count`), OWM fog-retained
+;; `owm-calibrated-unit-counts`, remembered `known-unit-counts` / `known-bldg-counts`,
+;; and unit-implied `opponent-world-model-implied-tech-set` (excluding destroyed tech),
+;; so downstream layers never drop enemy threats/tech to 0 when units step into fog.
+(define *owm-fp-buckets-memo-ht* (make-hasheq))
+
+(define (owm-fp-buckets-for-sym sym eq-syms)
+  (or (hash-ref *owm-fp-buckets-memo-ht* sym #f)
+      (let* ([raw-fp-syms (if (hash-has-key? OWM-MODE-SUBSTATE-SET sym) (list sym) eq-syms)]
+             [bs (remove-duplicates
+                  (map (lambda (s) (hash-ref OWM-FP-BUCKET-ALIAS-HT s s)) raw-fp-syms)
+                  eq?)])
+        (hash-set! *owm-fp-buckets-memo-ht* sym bs)
+        bs)))
+
+(define (owm-or-fp-enemy-count owm fp sym)
+  (if (not (symbol? sym))
+      0
+      (let* ([eq-syms (hash-ref OWM-COUNT-EQUIV-SYMS-HT sym (list sym))]
+             [fp-buckets (owm-fp-buckets-for-sym sym eq-syms)]
+             [fp-cnt
+              (if (frame-perception? fp)
+                  (for/sum ([b (in-list fp-buckets)])
+                    (max 0 (fp-enemy-count fp b)))
+                  0)])
+        (if (not owm)
+            fp-cnt
+            (let* ([ring-st (owm-resolve-ring-state owm)]
+                   [sum (owm-resolve-summary owm)]
+                   [cal-uht (owm-calibrated-unit-counts owm)]
+                   [known-uht
+                    (cond
+                      [sum (opponent-world-summary-known-unit-counts sum)]
+                      [(opponent-world-model? owm)
+                       (define h (make-hasheq))
+                       (for ([rec (in-hash-values (opponent-world-model-known-units owm))])
+                         (hash-update! h (tracked-enemy-unit-type rec) add1 0))
+                       h]
+                      [(hash? owm)
+                       (cond
+                         [(hash? (hash-ref owm 'known-unit-counts #f)) (hash-ref owm 'known-unit-counts)]
+                         [(hash? (hash-ref owm 'units #f)) (hash-ref owm 'units)]
+                         [else owm])]
+                      [else #f])]
+                   [known-bht
+                    (cond
+                      [(and (hash? ring-st) (hash? (hash-ref ring-st 'known-bldg-counts #f)))
+                       (hash-ref ring-st 'known-bldg-counts)]
+                      [sum (opponent-world-summary-known-bldg-counts sum)]
+                      [(opponent-world-model? owm)
+                       (define h (make-hasheq))
+                       (for ([rec (in-hash-values (opponent-world-model-known-bldgs owm))])
+                         (hash-update! h (tracked-enemy-bldg-canon-type rec) add1 0))
+                       h]
+                      [(hash? owm)
+                       (cond
+                         [(hash? (hash-ref owm 'known-bldg-counts #f)) (hash-ref owm 'known-bldg-counts)]
+                         [(hash? (hash-ref owm 'buildings #f)) (hash-ref owm 'buildings)]
+                         [else #f])]
+                      [else #f])]
+                   [implied-cnt
+                    (if (opponent-world-model? owm)
+                        (let ([iset (opponent-world-model-implied-tech-set owm)]
+                              [dset (opponent-world-model-destroyed-tech-set owm)])
+                          (if (for/or ([s (in-list eq-syms)])
+                                (and (set-member? iset s)
+                                     (not (set-member? dset s))))
+                              1
+                              0))
+                        0)]
+                   [sum-ht
+                    (lambda (ht)
+                      (if (hash? ht)
+                          (for/sum ([s (in-list eq-syms)])
+                            (define v (hash-ref ht s 0))
+                            (if (and (real? v) (> v 0) (not (nan? v)) (not (infinite? v)))
+                                (inexact->exact (round v))
+                                0))
+                          0))])
+              (max fp-cnt
+                   (sum-ht cal-uht)
+                   (sum-ht known-uht)
+                   (sum-ht known-bht)
+                   implied-cnt))))))
+
 
 

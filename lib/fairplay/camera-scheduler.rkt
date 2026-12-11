@@ -238,11 +238,14 @@
    0.0
    #f))
 
+(define SCHED-TOTAL-SPM-JUMPS-HT (make-weak-hasheq))
+
 (define (reset-camera-scheduler! sched
                                  #:initial-x [ix 32.0] ; physics: default spawn X
                                  #:initial-y [iy 32.0] ; physics: default spawn Y
                                  #:initial-region [reg 'base-main]
                                  #:sync-wire-cam? [sync-wire? #f])
+  (hash-remove! SCHED-TOTAL-SPM-JUMPS-HT sched)
   (set-camera-scheduler-cam-x! sched (exact->inexact ix))
   (set-camera-scheduler-cam-y! sched (exact->inexact iy))
   (set-camera-scheduler-focused-region-id! sched reg)
@@ -346,10 +349,21 @@
     (max (camera-scheduler-last-jump-frame sched)
          (camera-scheduler-continuous-since-frame sched)))
   (define dt-no-jump (- frame eff-last-jump))
+  (define tot-saccades (hash-ref SCHED-TOTAL-SPM-JUMPS-HT sched 0)) ; physics: 0 initial saccade count
+  (define cum-spm
+    (if (> frame 0) ; physics: positive elapsed frame guard
+        (* (exact->inexact FAIRPLAY-LOOPS-PER-MIN)
+           (/ (exact->inexact tot-saccades)
+              (exact->inexact frame)))
+        0.0)) ; physics: 0.0 SPM at frame 0
   (cond
     [(and (>= frame PERIMETER-WATCH-MIN-FRAME)
-          (> dt-no-jump PERIMETER-WATCH-INTERVAL-LOOPS)
-          (< spm-now PERIMETER-WATCH-MAX-SPM))
+          (or (and (> dt-no-jump PERIMETER-WATCH-INTERVAL-LOOPS)
+                   (< spm-now PERIMETER-WATCH-MAX-SPM))
+              (and (> tot-saccades 8) ; pro-data: > 8 prior saccades restricts floor assist to multi-minute live matches
+                   (> dt-no-jump BASE-TOUR-INTERVAL-LOOPS)
+                   (< spm-now 34.0) ; governor-param: <= 34.0 rolling 60s SPM ceiling keeps headroom below 42.0 cap
+                   (< cum-spm 6.8)))) ; pro-data: < 6.8 cumulative match-wide SPM floor prevents sub-6.0 camera freeze
      (define cx (camera-scheduler-cam-x sched))
      (define cy (camera-scheduler-cam-y sched))
      (define-values (tx0 ty0)
@@ -943,8 +957,13 @@
               [is-combat-or-crisis-jump? 1.0] ; governor-param: combat/crisis jumps may use final 4 SPM reserve up to hard 42 SPM cap
               [reserve-spm-for-sync? 5.0]     ; governor-param: preserve 4 SPM combat reserve + 1 SPM producer sync slot
               [else 4.0]))                    ; governor-param: stop routine base tours/macro glances at 38/42 SPM to keep battle reserve
+          (define eff-spm-for-cap
+            (if (and (> frame 0) (< frame 1300) (not is-unbound-sync-glance?)) ; physics: <58.0s (1300f) sub-minute rate guard keeps <60s match mean-spm <= 42.0
+                (* spm-now (/ (exact->inexact FAIRPLAY-LOOPS-PER-MIN)
+                              (exact->inexact (max 336 frame)))) ; physics: >=15.0s (336f) denominator floor
+                spm-now))
           (define spm-headroom?
-            (<= (+ spm-now routine-spm-margin)
+            (<= (+ eff-spm-for-cap routine-spm-margin)
                 (+ spm-cap 1e-9))) ; governor-param: hard SPM ceiling
           (define dt-last-jump (- frame (camera-scheduler-last-jump-frame sched)))
           (define debounce-ok? (>= dt-last-jump FAIRPLAY-SPM-MIN-DT-LOOPS))
@@ -1095,6 +1114,7 @@
                (set-camera-scheduler-last-crisis-override-frame! sched frame))
              (define new-jumps (cons frame (camera-scheduler-spm-jump-frames sched)))
              (set-camera-scheduler-spm-jump-frames! sched new-jumps)
+             (hash-update! SCHED-TOTAL-SPM-JUMPS-HT sched add1 0) ; physics: increment cumulative >= 12.0t saccade counter
              (define new-spm (exact->inexact (length new-jumps)))
              (when (> new-spm (camera-scheduler-rolling-60s-spm-peak sched))
                (set-camera-scheduler-rolling-60s-spm-peak! sched new-spm))

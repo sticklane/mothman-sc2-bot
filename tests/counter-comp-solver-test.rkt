@@ -12,6 +12,7 @@
          "../lib/sc2-game-constants.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
+         "../lib/neural/goal-cortex.rkt"
          "../lib/plan/macro-ability-policy.rkt"
          "../lib/plan/endgame-supply-cycling.rkt"
          "../lib/macro/macro-types.rkt"
@@ -8095,6 +8096,350 @@
                    (reservations-have-sym? (macro-step-output-reservations out-w69-pvt2) 'robotics-bay))
                (format "w69-p0-3c2: Negative control - early 3:34 PvT vs 3-Rax mass Reapers preserves Stalker defense (0 robotics-bay, ords=~a)"
                        (map macro-order-sym (macro-step-output-orders out-w69-pvt2)))))
+
+;; =============================================================================
+;; Wave 70 Lane 3 Regressions (W70-P0-3):
+;;   1) Terran Dual-EBay Parallel +2/+2 Start & Escrow (< 200M post-1st-upg unblock)
+;;   2) Protoss T0/T1 Immediate Extended Thermal Lance (PvT, PvZ, PvP) & Prompt Blink
+;;   3) Zerg Glial (< 9:00) & Centrifugal Hooks (<= 8:30) ahead of speculative Hydra upgs,
+;;      plus immediate Hive Chitinous Plating / Anabolic Synthesis & Adrenal Glands
+;;   4) Terran <= 1 Default Raven (<= 2 strictly vs >= 4 mass-cloak) & Zerg <= 2 Viper
+;;      below 150 supply (<= 3 at max-out vs heavy Tank / Capital-Air)
+;;   5) Non-noop goal-cortex `mp-cohorts` 1st Warp Prism boost & OWM Clade / Fog wiring
+;; =============================================================================
+(let ()
+  ;; (1) Terran Dual-EBay Parallel +2/+2: with 2 ready Engineering Bays + ready Armory at 350M/350G
+  ;;     (leaving 175M < 200M after +2 Weapons!), starts BOTH +2 Weapons and +2 Armor on the same step!
+  (define owm-w70-tvz
+    (mk-owm-summary #:frame 11800 #:enemy-race 'Zerg #:confirmed-bases 4
+                    #:believed-army-sup 60 #:believed-army-val 3800
+                    #:known-units (hasheq 'zergling 30 'baneling 12 'hydralisk 8 'queen 5)
+                    #:known-bldgs (hasheq 'hatchery 3 'lair 1 'baneling-nest 1 'hydralisk-den 1)))
+  (define (mk-w70-dual-ebay-inp min-amt gas-amt)
+    (mk-step-input #:frame 11800 #:race 'Terran #:enemy-race 'Zerg
+                   #:minerals min-amt #:gas gas-amt #:supply-used 118 #:supply-cap 158
+                   #:mineral-harvesters 38 #:gas-harvesters 14
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 14 'refinery 5
+                                         'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 2 'armory 1)
+                   #:total-bldgs (hasheq 'orbital-command 3 'command-center 1 'supply-depot 14 'refinery 5
+                                         'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                         'engineering-bay 2 'armory 1)
+                   #:open-slots (hasheq 'townhall-any 0 'engineering-bay 2 'armory 0 'barracks-reactor 4 'barracks-techlab 1
+                                        'factory-techlab 0 'starport-reactor 0 'worker 52)
+                   #:units (hasheq 'scv 52 'marine 28 'marauder 8 'siege-tank 4 'medivac 4)
+                   #:researched-upgrades '(stimpack combat-shield concussive-shells
+                                           terran-infantry-weapons-1 terran-infantry-armor-1)
+                   #:owm owm-w70-tvz))
+  (define st-w70-eb2 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-eb2 #t)
+  (define out-w70-eb2 (step-macro-engine! st-w70-eb2 (mk-w70-dual-ebay-inp 350 350)))
+  (define ords-w70-eb2 (macro-step-output-orders out-w70-eb2))
+  (check-true (and (orders-have-sym? ords-w70-eb2 'terran-infantry-weapons-2)
+                   (orders-have-sym? ords-w70-eb2 'terran-infantry-armor-2))
+              (format "w70-p0-3-eb1: Dual-EBay Terran Bio at 350M/350G starts BOTH +2 Weapons and +2 Armor in parallel (ords=~a)"
+                      (map macro-order-sym ords-w70-eb2)))
+
+  (define st-w70-eb2-resv (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-eb2-resv #t)
+  (define out-w70-eb2-resv (step-macro-engine! st-w70-eb2-resv (mk-w70-dual-ebay-inp 350 295)))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-w70-eb2-resv) 'terran-infantry-weapons-2)
+                   (or (orders-have-sym? (macro-step-output-orders out-w70-eb2-resv) 'terran-infantry-armor-2)
+                       (reservations-have-sym? (macro-step-output-reservations out-w70-eb2-resv) 'terran-infantry-armor-2)))
+              "w70-p0-3-eb2: Dual-EBay Terran Bio at 350M/295G starts +2 Weapons and reserves +2 Armor on EBay #2")
+
+  ;; (2) Protoss Immediate Extended Thermal Lance across PvT, PvZ, and PvP at 220M/180G (< 450M & < 350G)!
+  (define (run-w70-etl-matchup enemy-race-sym known-units-ht #:live-col [live-col 1] #:col-eta [col-eta 0.0])
+    (define st-etl (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st-etl #t)
+    (step-macro-engine!
+     st-etl
+     (mk-step-input #:frame 9184 #:race 'Protoss #:enemy-race enemy-race-sym
+                    #:minerals 220 #:gas 180 #:supply-used 94 #:supply-cap 130
+                    #:mineral-harvesters 34 #:gas-harvesters 10
+                    #:ready-bldgs (hasheq 'nexus 3 'pylon 10 'gateway 5 'warp-gate 5 'cybernetics-core 1
+                                          'robotics-facility 1 'robotics-bay 1 'twilight-council 1 'forge 1 'assimilator 4)
+                    #:open-slots (hasheq 'townhall-any 0 'warp-gate 4 'robotics-facility (if (> col-eta 0.0) 0 1)
+                                         'robotics-bay 1 'twilight-council 0 'forge 0 'worker 44)
+                    #:in-progress-etas-sec (if (> col-eta 0.0) (hasheq 'colossus col-eta) (hasheq))
+                    #:units (hasheq 'probe 44 'stalker 8 'zealot 6 'immortal 2 'colossus live-col 'observer 2)
+                    #:researched-upgrades '(warp-gate-research charge)
+                    #:owm (mk-owm-summary #:frame 9184 #:enemy-race enemy-race-sym #:confirmed-bases 3
+                                          #:believed-army-sup 48 #:believed-army-val 3200
+                                          #:known-units known-units-ht))))
+  (define out-w70-etl-pvt (run-w70-etl-matchup 'Terran (hasheq 'marine 20 'marauder 6 'medivac 2)))
+  (define out-w70-etl-pvz (run-w70-etl-matchup 'Zerg (hasheq 'roach 10 'hydralisk 8 'zergling 16)))
+  (define out-w70-etl-pvp (run-w70-etl-matchup 'Protoss (hasheq 'stalker 10 'zealot 6 'immortal 3)
+                                               #:live-col 0 #:col-eta 18.0)) ; Colossus #1 currently training!
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-w70-etl-pvt) 'extended-thermal-lance)
+                   (orders-have-sym? (macro-step-output-orders out-w70-etl-pvz) 'extended-thermal-lance)
+                   (orders-have-sym? (macro-step-output-orders out-w70-etl-pvp) 'extended-thermal-lance))
+              "w70-p0-3-etl1: Ready RoboticsBay immediately starts extended-thermal-lance across PvT, PvZ, and PvP (even while Colossus #1 is training at 220M/180G)")
+
+  ;; Prompt Blink on ready TwilightCouncil once Charge is done (at 38w, < 44w static scaling floor)
+  (define st-w70-blk (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-blk #t)
+  (define out-w70-blk
+    (step-macro-engine!
+     st-w70-blk
+     (mk-step-input #:frame 8600 #:race 'Protoss #:enemy-race 'Terran
+                    #:minerals 220 #:gas 170 #:supply-used 78 #:supply-cap 106
+                    #:mineral-harvesters 28 #:gas-harvesters 10
+                    #:ready-bldgs (hasheq 'nexus 2 'pylon 9 'gateway 4 'warp-gate 4 'cybernetics-core 1
+                                          'twilight-council 1 'robotics-facility 1 'forge 1 'assimilator 4)
+                    #:total-bldgs (hasheq 'nexus 3 'pylon 9 'gateway 4 'warp-gate 4 'cybernetics-core 1
+                                          'twilight-council 1 'robotics-facility 1 'robotics-bay 1 'forge 1 'assimilator 4)
+                    #:open-slots (hasheq 'townhall-any 0 'warp-gate 3 'twilight-council 1 'robotics-facility 0 'forge 0 'worker 38)
+                    #:units (hasheq 'probe 38 'stalker 6 'zealot 4 'immortal 1 'observer 1)
+                    #:researched-upgrades '(warp-gate-research charge)
+                    #:owm (mk-owm-summary #:frame 8600 #:enemy-race 'Terran #:confirmed-bases 2
+                                          #:believed-army-sup 34 #:believed-army-val 2200
+                                          #:known-units (hasheq 'marine 14 'marauder 4 'medivac 2)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w70-blk) 'blink)
+              "w70-p0-3-blk1: Ready TwilightCouncil with Charge done & 6 Stalkers promptly starts Blink at 220M/170G")
+
+  ;; (3a) Zerg Glial Reconstitution prioritized ahead of speculative Hydra upgrades (0 live Hydras, 52w, >= 4 Roaches)
+  (define st-w70-glial (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-glial #t)
+  (define out-w70-glial
+    (step-macro-engine!
+     st-w70-glial
+     (mk-step-input #:frame 8960 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 420 #:gas 120 #:supply-used 96 #:supply-cap 130 #:larva-count 3
+                    #:mineral-harvesters 40 #:gas-harvesters 12
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 6)
+                    #:total-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'roach-warren 1 'baneling-nest 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 6)
+                    #:open-slots (hasheq 'townhall-any 0 'roach-warren 1 'hydralisk-den 1 'evolution-chamber 0 'larva 3 'worker 52)
+                    #:units (hasheq 'drone 52 'queen 4 'overseer 2 'roach 6 'hydralisk 0 'zergling 10 'overlord 14)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:pending-upgrades '(zerg-missile-weapons-1 zerg-ground-armor-1)
+                    #:owm (mk-owm-summary #:frame 8960 #:enemy-race 'Protoss #:confirmed-bases 3
+                                          #:believed-army-sup 44 #:believed-army-val 3100
+                                          #:known-units (hasheq 'stalker 8 'zealot 8 'immortal 2)))))
+  (check-true (and (orders-have-sym? (macro-step-output-orders out-w70-glial) 'glial-reconstitution)
+                   (not (orders-have-sym? (macro-step-output-orders out-w70-glial) 'grooved-spines))
+                   (not (orders-have-sym? (macro-step-output-orders out-w70-glial) 'muscular-augments)))
+              (format "w70-p0-3-z1: Fielded Roaches (>= 4) on Lair prioritize glial-reconstitution ahead of speculative Hydra upgrades (ords=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w70-glial))))
+
+  ;; (3b) Zerg Centrifugal Hooks (<= 8:30) starts immediately on Lair + BanelingNest at 165G
+  ;;      while Evolution Chambers are busy researching +1/+1 (no 375G Lair +2 starvation lock!)
+  (define st-w70-hooks (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-hooks #t)
+  (define out-w70-hooks
+    (step-macro-engine!
+     st-w70-hooks
+     (mk-step-input #:frame 9600 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 420 #:gas 165 #:supply-used 94 #:supply-cap 130 #:larva-count 4
+                    #:mineral-harvesters 36 #:gas-harvesters 10
+                    #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1
+                                          'evolution-chamber 2 'extractor 6)
+                    #:total-bldgs (hasheq 'hatchery 4 'lair 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1
+                                          'hydralisk-den 1 'evolution-chamber 2 'extractor 6)
+                    #:open-slots (hasheq 'townhall-any 0 'baneling-nest 1 'roach-warren 0 'evolution-chamber 0 'larva 4 'worker 46)
+                    #:units (hasheq 'drone 46 'queen 5 'overseer 2 'zergling 24 'baneling 6 'overlord 13)
+                    #:researched-upgrades '(metabolic-boost glial-reconstitution)
+                    #:pending-upgrades '(zerg-melee-weapons-1 zerg-ground-armor-1)
+                    #:owm (mk-owm-summary #:frame 9600 #:enemy-race 'Terran #:confirmed-bases 3
+                                          #:believed-army-sup 46 #:believed-army-val 2900
+                                          #:known-units (hasheq 'marine 18 'marauder 4 'medivac 2 'siege-tank 2)))))
+  (check-true (orders-have-sym? (macro-step-output-orders out-w70-hooks) 'centrifical-hooks)
+              (format "w70-p0-3-z2: Lair + BanelingNest starts centrifical-hooks at 220M/165G while Evos research +1 (ords=~a)"
+                      (map macro-order-sym (macro-step-output-orders out-w70-hooks))))
+
+  ;; (3c) Zerg Hive + UltraliskCavern + SpawningPool immediately starts Chitinous Plating & Adrenal Glands
+  ;;      at 380M/360G even with < 2 Ultralisks / < 2 Vipers alive (curing 21:00 Chitinous & 19:22 Adrenal lag)!
+  (define st-w70-hive (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-hive #t)
+  (define out-w70-hive
+    (step-macro-engine!
+     st-w70-hive
+     (mk-step-input #:frame 14800 #:race 'Zerg #:enemy-race 'Terran
+                    #:minerals 380 #:gas 360 #:supply-used 136 #:supply-cap 180 #:larva-count 4
+                    #:mineral-harvesters 44 #:gas-harvesters 16
+                    #:ready-bldgs (hasheq 'hatchery 3 'hive 1 'spawning-pool 1 'baneling-nest 1 'hydralisk-den 1 'lurker-den 1
+                                          'infestation-pit 1 'ultralisk-cavern 1 'evolution-chamber 2 'spore-crawler 4 'extractor 6)
+                    #:open-slots (hasheq 'townhall-any 0 'ultralisk-cavern 1 'spawning-pool 1 'hydralisk-den 0 'lurker-den 0
+                                         'infestation-pit 0 'evolution-chamber 0 'larva 4 'worker 60)
+                    #:units (hasheq 'drone 60 'queen 5 'overseer 2 'zergling 24 'baneling 10 'lurker 2 'ultralisk 1 'viper 0 'overlord 18)
+                    #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines muscular-augments
+                                            seismic-spines adaptive-talons zerg-melee-weapons-2 zerg-ground-armor-2)
+                    #:pending-upgrades '(zerg-melee-weapons-3 zerg-ground-armor-3)
+                    #:owm (mk-owm-summary #:frame 14800 #:enemy-race 'Terran #:confirmed-bases 4
+                                          #:believed-army-sup 72 #:believed-army-val 4900
+                                          #:known-units (hasheq 'marine 32 'marauder 10 'medivac 4 'widow-mine 4)))))
+  (define ords-w70-hive (macro-step-output-orders out-w70-hive))
+  (check-true (and (orders-have-sym? ords-w70-hive 'chitinous-plating)
+                   (orders-have-sym? ords-w70-hive 'zergling-attackspeed))
+              (format "w70-p0-3-z3: Hive + UltraliskCavern + SpawningPool starts chitinous-plating & zergling-attackspeed at T1-core (ords=~a)"
+                      (map macro-order-sym ords-w70-hive)))
+
+  ;; (4a) Terran Raven Gas Discipline: <= 1 Raven default in non-mass-cloak games; <= 2 strictly vs >= 4 Banshees/DTs/Lurkers
+  (define inp-w70-rav-noclk
+    (mk-step-input #:frame 14000 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 650 #:gas 500 #:supply-used 130 #:supply-cap 174
+                   #:mineral-harvesters 44 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 4 'supply-depot 16 'refinery 6
+                                         'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-techlab 2
+                                         'engineering-bay 2 'armory 1)
+                   #:open-slots (hasheq 'starport-techlab 2 'factory-techlab 2 'barracks-reactor 4 'worker 60)
+                   #:units (hasheq 'scv 60 'marine 24 'siege-tank 6 'viking-fighter 4 'medivac 4 'raven 1)
+                   #:researched-upgrades '(stimpack combat-shield terran-infantry-weapons-2 terran-infantry-armor-2)
+                   #:owm (mk-owm-summary #:frame 14000 #:enemy-race 'Terran #:confirmed-bases 4
+                                         #:believed-army-sup 72 #:believed-army-val 5200
+                                         #:known-units (hasheq 'marine 20 'siege-tank-sieged 6 'medivac 12)))) ; 0 Banshees!
+  (check-equal? (terran-max-live-ravens-cc inp-w70-rav-noclk (hasheq 'marine 20.0 'siege-tank-sieged 6.0 'medivac 12.0))
+                1
+                "w70-p0-3-rav1: Non-cloak TvT caps live Ravens strictly at 1")
+  (define st-w70-rav1 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-rav1 #t)
+  (define out-w70-rav1 (step-macro-engine! st-w70-rav1 inp-w70-rav-noclk))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w70-rav1) 'raven)
+                   (reservations-have-sym? (macro-step-output-reservations out-w70-rav1) 'raven))
+               "w70-p0-3-rav2: With 1 live Raven in non-cloak TvT, emits 0 2nd-Raven orders or reservations even at 500G")
+
+  (define inp-w70-rav-mclk
+    (struct-copy macro-step-input inp-w70-rav-noclk
+                 [owm (mk-owm-summary #:frame 14000 #:enemy-race 'Terran #:confirmed-bases 4 #:req-det? #t
+                                      #:believed-army-sup 68 #:believed-army-val 5400
+                                      #:known-units (hasheq 'banshee 6 'siege-tank-sieged 5 'marine 16))]))
+  (check-equal? (terran-max-live-ravens-cc inp-w70-rav-mclk (hasheq 'banshee 6.0 'siege-tank-sieged 5.0 'marine 16.0))
+                2
+                "w70-p0-3-rav3: Confirmed mass cloak (>= 4 Banshees/DTs/Lurkers) permits up to 2 detector Ravens")
+
+  ;; (4b) Zerg Viper Gas Discipline: <= 2 Vipers below 150 supply; <= 3 at >= 150 supply vs heavy Tank / Capital-Air
+  (define ed-w70-tanks (hasheq 'siege-tank-sieged 8.0 'marine 24.0 'thor 2.0 'medivac 4.0))
+  (define (mk-w70-viper-inp sup-used live-vip)
+    (mk-step-input #:frame 16500 #:race 'Zerg #:enemy-race 'Terran
+                   #:minerals 700 #:gas 550 #:supply-used sup-used #:supply-cap 200 #:larva-count 5
+                   #:mineral-harvesters 48 #:gas-harvesters 18
+                   #:ready-bldgs (hasheq 'hatchery 4 'hive 1 'spawning-pool 1 'baneling-nest 1
+                                         'hydralisk-den 1 'lurker-den 1 'infestation-pit 1
+                                         'evolution-chamber 2 'extractor 7)
+                   #:open-slots (hasheq 'larva 5 'worker 66)
+                   #:units (hasheq 'drone 66 'queen 5 'hydralisk 12 'lurker 6 'zergling 20 'viper live-vip 'overlord 22)
+                   #:researched-upgrades '(metabolic-boost centrifical-hooks grooved-spines muscular-augments
+                                           seismic-spines adaptive-talons zergling-attackspeed
+                                           zerg-missile-weapons-3 zerg-ground-armor-3)
+                   #:owm (mk-owm-summary #:frame 16500 #:enemy-race 'Terran #:confirmed-bases 4
+                                         #:believed-army-sup 84 #:believed-army-val 6400
+                                         #:known-units (hasheq 'siege-tank-sieged 8 'marine 24 'thor 2 'medivac 4))))
+  (define inp-vip-130 (mk-w70-viper-inp 130 2))
+  (check-equal? (zerg-max-live-vipers-cc inp-vip-130 ed-w70-tanks #f #f) 2
+                "w70-p0-3-vip1: Below 150 supply (130 sup), Zerg Viper cap is strictly 2 even vs 8 Siege Tanks")
+  (define st-w70-vip130 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-vip130 #t)
+  (define out-w70-vip130 (step-macro-engine! st-w70-vip130 inp-vip-130))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w70-vip130) 'viper)
+                   (reservations-have-sym? (macro-step-output-reservations out-w70-vip130) 'viper))
+               "w70-p0-3-vip2: At 130 supply with 2 live Vipers, emits 0 3rd-Viper orders or reservations")
+
+  (define inp-vip-170-2 (mk-w70-viper-inp 170 2))
+  (define inp-vip-170-3 (mk-w70-viper-inp 170 3))
+  (check-equal? (zerg-max-live-vipers-cc inp-vip-170-2 ed-w70-tanks #f #f) 3
+                "w70-p0-3-vip3: At >= 150 max-out supply (170 sup) vs >= 6 Tanks / Capital-Air, Zerg Viper cap rises to 3")
+  (define st-w70-vip170-3 (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-vip170-3 #t)
+  (define out-w70-vip170-3 (step-macro-engine! st-w70-vip170-3 inp-vip-170-3))
+  (check-false (or (orders-have-sym? (macro-step-output-orders out-w70-vip170-3) 'viper)
+                   (reservations-have-sym? (macro-step-output-reservations out-w70-vip170-3) 'viper))
+               "w70-p0-3-vip4: At 170 supply with 3 live Vipers, hard-caps Vipers at 3 (0 4th-Viper orders)")
+
+  ;; (5a) Non-Noop `goal-cortex` `mp-cohorts` 1st Warp Prism Boost when `live-prisms == 0`!
+  (define inp-w70-wp0
+    (mk-step-input #:frame 10800 #:race 'Protoss #:enemy-race 'Zerg
+                   #:minerals 550 #:gas 40 #:supply-used 98 #:supply-cap 134
+                   #:mineral-harvesters 38 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'nexus 3 'pylon 11 'gateway 5 'warp-gate 5 'cybernetics-core 1
+                                         'robotics-facility 2 'robotics-bay 1 'twilight-council 1 'forge 2 'assimilator 4)
+                   #:open-slots (hasheq 'townhall-any 0 'gateway 0 'warp-gate 0 'robotics-facility 2 'robotics-bay 0
+                                        'twilight-council 0 'forge 0 'worker 50)
+                   #:units (hasheq 'probe 50 'stalker 8 'zealot 8 'immortal 2 'observer 2) ; 0 live Warp Prisms & >= 12 sup Robo deficit!
+                   #:researched-upgrades '(warp-gate-research charge blink extended-thermal-lance protoss-ground-weapons-1)
+                   #:owm (mk-owm-summary #:frame 10800 #:enemy-race 'Zerg #:confirmed-bases 3
+                                         #:believed-army-sup 68 #:believed-army-val 4600
+                                         #:known-units (hasheq 'roach 18 'hydralisk 10 'zergling 12))))
+  (define ed-w70-pvz (hasheq 'roach 18.0 'hydralisk 10.0 'zergling 12.0))
+  (define goals-wp-lo (goal-activations 0.50 0.40 0.40 0.40 0.40 0.50 0.05 0.80 0.10 0.05)) ; push=0.05, sweep=0.05
+  (define goals-wp-hi (goal-activations 0.50 0.40 0.40 0.40 0.40 0.50 0.95 0.10 0.05 0.90)) ; push=0.95, sweep=0.90
+  (define sc-wp-lo (score-candidate-combat-units inp-w70-wp0 ed-w70-pvz #:goals goals-wp-lo))
+  (define sc-wp-hi (score-candidate-combat-units inp-w70-wp0 ed-w70-pvz #:goals goals-wp-hi))
+  (check-true (> (hash-ref sc-wp-hi 'warp-prism 0.0)
+                 (* 1.15 (max 0.001 (hash-ref sc-wp-lo 'warp-prism 0.0))))
+              (format "w70-p0-3-wp1: High push/sweep multiprong boosts 1st Warp Prism unit score at live-prisms=0 (lo=~a, hi=~a)"
+                      (hash-ref sc-wp-lo 'warp-prism 0.0) (hash-ref sc-wp-hi 'warp-prism 0.0)))
+  (define (run-wp0-solver goals-arg)
+    (define st-wp (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! st-wp #t)
+    (define l-wp (make-resource-ledger inp-w70-wp0 #:state-key st-wp))
+    (define wp-plan (worker-expand-plan 'macro 66 3 44.0 64.0 0.0 #t 0.0 goals-arg))
+    (run-counter-comp-solver! st-wp l-wp inp-w70-wp0 #f wp-plan)
+    l-wp)
+  (define l-wp-lo (run-wp0-solver goals-wp-lo))
+  (define l-wp-hi (run-wp0-solver goals-wp-hi))
+  (define (ldg-committed? ldg sym)
+    (not (not (findf (lambda (r) (eq? (ledger-request-id r) sym)) (ledger-committed-requests ldg)))))
+  (check-true (and (not (ldg-committed? l-wp-lo 'warp-prism))
+                   (ldg-committed? l-wp-hi 'warp-prism))
+              "w70-p0-3-wp2: High push/sweep multiprong commits 1st Warp Prism on open Robo while passive low multiprong holds Robo for combat units")
+
+  ;; (5b) OWM Clade Posterior Blending & Fog Static-Defense Recognition:
+  ;;      When live `frame-perception` has 0 visible enemy structures, OWM remembered Planetary Fortress
+  ;;      still suppresses melee Zergling/Baneling splash-feeding (`anti-pf-mult`)!
+  (define fp-w70-fog0
+    (build-frame-perception
+     12000
+     (list (mk-fp-unit 1 'drone 32.0 32.0))
+     (list (mk-fp-unit 10 'hatchery 32.0 32.0))
+     '() '())) ; 0 visible enemy structures in fp!
+  (define ed-w70-pf-gnd (hasheq 'marine 12.0 'siege-tank 2.0))
+  (define inp-w70-no-pf
+    (mk-step-input #:frame 12000 #:race 'Zerg #:enemy-race 'Terran
+                   #:ready-bldgs (hasheq 'hatchery 3 'lair 1 'spawning-pool 1 'baneling-nest 1 'roach-warren 1)
+                   #:units (hasheq 'drone 54 'zergling 20 'baneling 6 'roach 8)
+                   #:researched-upgrades '(metabolic-boost centrifical-hooks glial-reconstitution)
+                   #:perception fp-w70-fog0
+                   #:owm (mk-owm-summary #:frame 12000 #:enemy-race 'Terran #:confirmed-bases 3
+                                         #:known-units (hasheq 'marine 12 'siege-tank 2)
+                                         #:known-bldgs (hasheq 'orbital-command 3))))
+  (define inp-w70-fog-pf
+    (struct-copy macro-step-input inp-w70-no-pf
+                 [owm (mk-owm-summary #:frame 12000 #:enemy-race 'Terran #:confirmed-bases 3
+                                      #:known-units (hasheq 'marine 12 'siege-tank 2)
+                                      #:known-bldgs (hasheq 'orbital-command 2 'planetary-fortress 2))]))
+  (define sc-no-pf (score-candidate-combat-units inp-w70-no-pf ed-w70-pf-gnd))
+  (define sc-fog-pf (score-candidate-combat-units inp-w70-fog-pf ed-w70-pf-gnd))
+  (check-true (and (< (hash-ref sc-fog-pf 'zergling 0.0) (* 0.50 (hash-ref sc-no-pf 'zergling 0.0)))
+                   (> (hash-ref sc-fog-pf 'ravager 0.0) (hash-ref sc-no-pf 'ravager 0.0)))
+              "w70-p0-3-owm1: OWM-remembered Planetary Fortress in fog suppresses Zergling feed and boosts Ravager bile counter even with 0 visible PFs")
+
+  (define owm-clade-robo (make-opponent-world-model 'Protoss))
+  (void (step-opponent-world-model!
+         owm-clade-robo
+         (hash 'frame 9200 'enemy-race 'Protoss 'our-race 'Zerg
+               'ally-units (list (hash 'id 10 'type 'overlord 'x 40.0 'y 40.0 'hp 200.0 'max-hp 200.0 'flying? #t))
+               'ally-buildings (list (hash 'id 11 'type 'hatchery 'x 32.0 'y 32.0))
+               'enemy-units (list (hash 'id 901 'type 'immortal 'x 120.0 'y 120.0 'hp 200.0 'shield 100.0)
+                                  (hash 'id 902 'type 'colossus 'x 122.0 'y 120.0 'hp 200.0 'shield 150.0))
+               'enemy-buildings (list (hash 'id 950 'type 'nexus 'x 160.0 'y 160.0)
+                                      (hash 'id 951 'type 'nexus 'x 140.0 'y 160.0)
+                                      (hash 'id 952 'type 'assimilator 'x 164.0 'y 160.0)
+                                      (hash 'id 953 'type 'assimilator 'x 156.0 'y 164.0)))))
+  (define bel-dist-robo
+    (build-believed-enemy-distribution
+     (mk-step-input #:frame 9400 #:race 'Zerg #:enemy-race 'Protoss
+                    #:perception fp-w70-fog0
+                    #:owm owm-clade-robo)))
+  (check-true (> (+ (hash-ref bel-dist-robo 'immortal 0.0)
+                    (hash-ref bel-dist-robo 'colossus 0.0))
+                 1.5)
+              (format "w70-p0-3-owm2: build-believed-enemy-distribution blends owm-observed-clade-shares for Robo units in fog (dist=~a)"
+                      bel-dist-robo)))
 
 (printf "counter-comp-solver-test: ~a/~a passed (~a failed)\n"
         *cc-test-passed*

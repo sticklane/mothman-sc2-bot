@@ -43,6 +43,52 @@
 
 ;; Weak per-instance membership & CG-sync cache (preserves 2-field struct ABI)
 (define engine-membership-cache-ht (make-weak-hasheq))
+(define engine-registry-step-cache-ht (make-weak-hasheq))
+
+(define (unit-rec-identical? u1 u2)
+  (or (eq? u1 u2)
+      (and (hash? u1) (hash? u2)
+           (equal? (hash-ref u1 'id #f) (hash-ref u2 'id #f))
+           (equal? (hash-ref u1 'x #f) (hash-ref u2 'x #f))
+           (equal? (hash-ref u1 'y #f) (hash-ref u2 'y #f))
+           (equal? (hash-ref u1 'hp #f) (hash-ref u2 'hp #f))
+           (equal? (hash-ref u1 'shield #f) (hash-ref u2 'shield #f))
+           (equal? (hash-ref u1 'energy #f) (hash-ref u2 'energy #f))
+           (equal? (hash-ref u1 'order-ability-id #f) (hash-ref u2 'order-ability-id #f))
+           (equal? (hash-ref u1 'build-progress #f) (hash-ref u2 'build-progress #f))
+           (equal? (hash-ref u1 'cargo-space-taken #f) (hash-ref u2 'cargo-space-taken #f)))))
+
+(define (unit-list-identical? l1 l2)
+  (or (eq? l1 l2)
+      (and (pair? l1) (pair? l2)
+           (unit-rec-identical? (car l1) (car l2))
+           (unit-list-identical? (cdr l1) (cdr l2)))
+      (and (null? l1) (null? l2))))
+
+(define (fp-registry-inputs-identical? fp1 fp2)
+  (or (eq? fp1 fp2)
+      (and (= (spatial-grid-count (frame-perception-ally-all-grid fp1))
+              (spatial-grid-count (frame-perception-ally-all-grid fp2)))
+           (= (spatial-grid-count (frame-perception-enemy-all-grid fp1))
+              (spatial-grid-count (frame-perception-enemy-all-grid fp2)))
+           (unit-list-identical? (frame-perception-ally-combat-units fp1)
+                                 (frame-perception-ally-combat-units fp2))
+           (unit-list-identical? (frame-perception-ally-transports fp1)
+                                 (frame-perception-ally-transports fp2))
+           (unit-list-identical? (frame-perception-ally-detectors fp1)
+                                 (frame-perception-ally-detectors fp2))
+           (unit-list-identical? (frame-perception-ally-queens fp1)
+                                 (frame-perception-ally-queens fp2))
+           (unit-list-identical? (frame-perception-ally-ths fp1)
+                                 (frame-perception-ally-ths fp2))
+           (unit-list-identical? (frame-perception-ally-in-prog-bldgs fp1)
+                                 (frame-perception-ally-in-prog-bldgs fp2))
+           (unit-list-identical? (frame-perception-enemy-combat-units fp1)
+                                 (frame-perception-enemy-combat-units fp2))
+           (unit-list-identical? (frame-perception-enemy-workers fp1)
+                                 (frame-perception-enemy-workers fp2))
+           (unit-list-identical? (frame-perception-enemy-ths fp1)
+                                 (frame-perception-enemy-ths fp2)))))
 
 (define (make-tactics-engine-state)
   (tactics-engine-state
@@ -51,6 +97,7 @@
 
 (define (reset-tactics-engine-state! st)
   (hash-remove! engine-membership-cache-ht st)
+  (hash-remove! engine-registry-step-cache-ht st)
   (reset-squad-registry! (tactics-engine-state-registry st))
   (reset-squad-ability-state! (tactics-engine-state-ability-state st)))
 
@@ -225,10 +272,31 @@
     [(not (frame-perception? fp))
      (tactics-step-result st '() '() '() (hasheqv) #f #f)]
     [else
+     (define owm-sig (extract-owm-tactical-context owm 0)) ; governor-param: 0 frame-invariant OWM belief context signature
+     (define prev-reg-memo (hash-ref engine-registry-step-cache-ht st #f))
      (define-values (squad-views needs-det? home-breach?)
-       (step-squad-registry! reg fp owm intent
-                             #:ally-upgrades ally-upgrades
-                             #:chokes chokes))
+       (if (and (vector? prev-reg-memo)
+                (<= 1 (- frame (vector-ref prev-reg-memo 0)) 12) ; governor-param: <=12f (0.54s) exact-state registry reuse ceiling
+                (< (vector-ref prev-reg-memo 1) 2) ; governor-param: <=2 hits per live registry evaluation
+                (equal? intent (vector-ref prev-reg-memo 3))
+                (equal? ally-upgrades (vector-ref prev-reg-memo 4))
+                (= (length chokes) (vector-ref prev-reg-memo 5))
+                (equal? owm-sig (vector-ref prev-reg-memo 6))
+                (fp-registry-inputs-identical? fp (vector-ref prev-reg-memo 2)))
+           (begin
+             (vector-set! prev-reg-memo 1 (add1 (vector-ref prev-reg-memo 1)))
+             (values (vector-ref prev-reg-memo 7)
+                     (vector-ref prev-reg-memo 8)
+                     (vector-ref prev-reg-memo 9)))
+           (let-values ([(svs nd? hb?)
+                         (step-squad-registry! reg fp owm intent
+                                               #:ally-upgrades ally-upgrades
+                                               #:chokes chokes)])
+             (if (not hb?)
+                 (hash-set! engine-registry-step-cache-ht st
+                            (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb?))
+                 (hash-remove! engine-registry-step-cache-ht st))
+             (values svs nd? hb?))))
      (define cur-mem-sig
        (for/list ([sv (in-list squad-views)])
          (cons (squad-view-id sv) (squad-view-unit-tags sv))))

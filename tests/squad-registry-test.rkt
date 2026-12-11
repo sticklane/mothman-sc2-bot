@@ -914,7 +914,246 @@
      (check-false (hash-ref tmeta-l2 'proportional-home-peel? #f)
                   "W69-P0-1 negative guard: Simultaneous breach of last 2 TownHalls disables proportional peel")
      (check-true (and hd-l2 (= (length (squad-view-unit-tags hd-l2)) (length main-all)))
-                 "W69-P0-1 negative guard: Last-2-base threat recalls entire 'main-army cleanly into 'home-defense"))))
+                 "W69-P0-1 negative guard: Last-2-base threat recalls entire 'main-army cleanly into 'home-defense"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 5. OWM P80 Fog-Overhang Off-Base Initiation Block, Early 4s Negative-Slope
+   ;;    Disengage (>=60% Army Saved), 1:11 Pro Snowball Finisher & <10m CG2 Harass
+   ;; --------------------------------------------------------------------------
+   (test-case "OWM P80 fog-overhang blocks <0.85x off-base push initiation while home-defense and scouted P80 commit cleanly"
+     (define p-ths-p80
+       (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define probes-p80 (mk-many 'probe 44 34.0 34.0 2.0))
+     ;; 14 Stalkers = 28 sup, 2450v off-base at (110, 110) pushing (155, 155)
+     ;; P50 believed = 1500v (2450/1500 = 1.63x looks winning!), yet unaccounted 3600m/1600g fog overhang lifts P80 > 3400v (<0.85x!)
+     (define stk-14 (mk-many 'stalker 14 110.0 110.0 1.8))
+     (define owm-high-p80
+       (opponent-world-summary
+        9500 'Terran 3 0 3 52 0 #f #f #f #f
+        18000 6000 1800 3600 1600 0 0
+        20.0 1500.0
+        400.0 200.0
+        10.0 750.0
+        18.0
+        45 #f #f #f #f #f 0 0
+        (hasheq) (hasheq 'command-center 3 'barracks 5)))
+     (define reg-p80 (make-squad-registry))
+     (for ([u (in-list stk-14)])
+       (hash-set! (squad-registry-tag-owner reg-p80) (hash-ref u 'id) 'main-army))
+     (define msq-p80 (hash-ref (squad-registry-squads reg-p80) 'main-army))
+     (set-squad-record-state! msq-p80 'stage)
+     (set-squad-record-state-entered-frame! msq-p80 9000)
+     (define int-p80
+       (make-default-macro-tactical-intent
+        #:posture 'counter-timing #:timing-attack-ready? #t #:harass-enabled? #f
+        #:primary-objective-xy '(155.0 . 155.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+     (define-values (svs-p80 _ndp80 _hbp80)
+       (step-squad-registry! reg-p80
+                             (build-frame-perception 9500 (append probes-p80 stk-14) p-ths-p80 '()
+                                                     (list (mk-bldg 'command-center 155.0 155.0))
+                                                     #:supply-used 72 #:supply-cap 110 #:race 'Protoss)
+                             owm-high-p80 int-p80))
+     (define mv-p80 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-p80))
+     (define tm-p80 (hash-ref (squad-registry-tether-map reg-p80) 0 (hasheq)))
+     (check-not-false mv-p80)
+     (check-true (hash-ref tm-p80 'p80-fog-push-block? #f)
+                 "High OWM P80 fog overhang (<0.85x P80 parity) sets p80-fog-push-block?")
+     (check-true (flvector? (hash-ref tm-p80 'tactical-policy-probs #f))
+                 "goal-tactical-policy-probs wired into tether-map telemetry")
+     (check-not-equal? (squad-view-state mv-p80) 'commit
+                       "OWM P80 fog overhang blocks blind off-base push initiation into 'stage/'retreat")
+
+     ;; Home defense with exact same OWM P80 overhang commits unblocked!
+     (define reg-hd-p80 (make-squad-registry))
+     (define stk-home (mk-many 'stalker 14 52.0 34.0 1.8))
+     (for ([u (in-list stk-home)])
+       (hash-set! (squad-registry-tag-owner reg-hd-p80) (hash-ref u 'id) 'home-defense))
+     (define e-invaders (mk-many 'marauder 6 56.0 34.0 1.2))
+     (define-values (svs-hdp _ndhdp _hbhdp)
+       (step-squad-registry! reg-hd-p80
+                             (build-frame-perception 9500 (append probes-p80 stk-home) p-ths-p80 e-invaders '()
+                                                     #:supply-used 72 #:supply-cap 110 #:race 'Protoss)
+                             owm-high-p80 int-p80))
+     (define hdv-p80 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-hdp))
+     (check-not-false hdv-p80)
+     (check-equal? (squad-view-state hdv-p80) 'commit
+                   "OWM P80 fog overhang NEVER blocks home defense"))
+
+   (test-case "Early 4.0s (90f) off-base negative-slope disengage triggers cohort 'retreat while >=60% of army is alive"
+     (define z-ths-ns
+       (list (mk-bldg 'lair 32.0 32.0 #:hp 2000.0 #:sh 0.0)
+             (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+     (define drones-ns (mk-many 'drone 44 34.0 34.0 2.0))
+     ;; 10 Roaches (1000v) off-base at (120, 120) engaging 9 Marauders (1125v) at (127, 120)
+     (define roaches-10 (mk-many 'roach 10 120.0 120.0 1.5))
+     (define marauders-9 (mk-many 'marauder 9 127.0 120.0 1.5))
+     (define reg-ns (make-squad-registry))
+     (for ([u (in-list roaches-10)])
+       (hash-set! (squad-registry-tag-owner reg-ns) (hash-ref u 'id) 'main-army))
+     (define msq-ns (hash-ref (squad-registry-squads reg-ns) 'main-army))
+     (set-squad-record-state! msq-ns 'commit)
+     (set-squad-record-state-entered-frame! msq-ns 11000)
+     (define owm-ns (mk-owm-summary 11020 'Terran 22.0 1200.0 (hasheq 'command-center 2) 2))
+     (define int-ns
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #f
+        #:primary-objective-xy '(150.0 . 150.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+     ;; Frame 11020: initial contact snapshot (all 10 Roaches alive)
+     (step-squad-registry! reg-ns
+                           (build-frame-perception 11020 (append drones-ns roaches-10) z-ths-ns marauders-9 '()
+                                                   #:supply-used 64 #:supply-cap 100 #:race 'Zerg)
+                           owm-ns int-ns)
+     ;; Frame 11068 (+48f <= 90f = 4.0s): 3 Roaches die (300v lost > 1.55 * 40v enemy lost),
+     ;; 7 of 10 Roaches survive (70% >= 60% army alive! Local parity 700/1125 = 0.622 >= 0.62, < 0.80!)
+     (define roaches-surv-7 (drop roaches-10 3))
+     (define marauders-lightly-dmg
+       (cons (hash-set* (car marauders-9) 'hp 85.0 'health 85.0)
+             (cdr marauders-9)))
+     (define-values (svs-ns2 _ndns2 _hbns2)
+       (step-squad-registry! reg-ns
+                             (build-frame-perception 11068 (append drones-ns roaches-surv-7) z-ths-ns marauders-lightly-dmg '()
+                                                     #:supply-used 58 #:supply-cap 100 #:race 'Zerg)
+                             owm-ns int-ns))
+     (define mv-ns2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ns2))
+     (define tm-ns2 (hash-ref (squad-registry-tether-map reg-ns) 0 (hasheq)))
+     (check-not-false mv-ns2)
+     (check-true (>= (/ (exact->inexact (length (squad-view-unit-tags mv-ns2))) 10.0) 0.60)
+                 "At least 60% (70%) of allied army is still alive when breakoff fires")
+     (check-true (hash-ref tm-ns2 'offbase-negative-slope-breakoff? #f)
+                 "4.0s negative trade slope (>1.55x loss & <0.80 parity) fires offbase-negative-slope-breakoff?")
+     (check-true (hash-ref tm-ns2 'cohort-retreat-latched? #f)
+                 "Early negative-slope breakoff latches W68 unified zero-fire cohort retreat")
+     (check-equal? (squad-view-state mv-ns2) 'retreat
+                   "main-army transitions immediately to unified 'retreat while 70% of army survives"))
+
+   (test-case "1:11 Pro Snowball Finisher (>=9:00, >=1.60x army, >=1.25x income, sup>=55) drives main-army onto newest expansion & cg2 onto opposite outer line"
+     (define p-ths-sb
+       (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 'nexus 32.0 60.0 #:hp 1000.0 #:sh 1000.0)))
+     (define probes-sb (mk-many 'probe 66 34.0 34.0 2.5))
+     ;; 28 Stalkers (56 sup, 4900v) + 6 Zealots (12 sup, 600v) = 68 sup (>=55), 5500v >= 1.60 * 1800v (3.06x!)
+     (define army-sb
+       (append (mk-many 'stalker 28 96.0 96.0 2.0)
+               (mk-many 'zealot 6 98.0 96.0 1.5)))
+     (define reg-sb (make-squad-registry))
+     (for ([u (in-list army-sb)])
+       (hash-set! (squad-registry-tag-owner reg-sb) (hash-ref u 'id) 'main-army))
+     (define msq-sb (hash-ref (squad-registry-squads reg-sb) 'main-army))
+     (set-squad-record-state! msq-sb 'stage)
+     (set-squad-record-state-entered-frame! msq-sb 13400)
+     ;; Enemy has Main @(155,155), Natural @(132,155), newest outer 3rd @(155,96), and opposite outer 4th @(96,155)
+     (define owm-sb (make-opponent-world-model 'Zerg))
+     (hash-set! (opponent-world-model-known-bldgs owm-sb) 9101
+                (tracked-enemy-bldg 9101 'lair 'lair 155.0 155.0 2000.0 1.0 0 0 0 #t #f 2000 13400 0))
+     (hash-set! (opponent-world-model-known-bldgs owm-sb) 9102
+                (tracked-enemy-bldg 9102 'hatchery 'hatchery 132.0 155.0 1500.0 1.0 0 0 0 #t #f 4500 13400 0))
+     (hash-set! (opponent-world-model-known-bldgs owm-sb) 9103
+                (tracked-enemy-bldg 9103 'hatchery 'hatchery 96.0 155.0 1500.0 1.0 0 0 0 #t #f 8000 13400 0))
+     (hash-set! (opponent-world-model-known-bldgs owm-sb) 9104
+                (tracked-enemy-bldg 9104 'hatchery 'hatchery 155.0 96.0 1500.0 1.0 0 0 0 #t #f 12500 13450 0))
+     (set-opponent-world-model-last-summary!
+      owm-sb
+      (opponent-world-summary
+       13500 'Zerg 4 0 4 28 0 #f #f #f #f
+       14000 4000 1100 300 100 0 0
+       32.0 1800.0
+       300.0 100.0
+       32.0 1800.0
+       16.0
+       8 #f #f #f #f #f 0 0
+       (hasheq) (hasheq 'hatchery 4)))
+     (define int-sb
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #t
+        #:primary-objective-xy '(155.0 . 155.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 60.0))))
+     (define-values (svs-sb _ndsb _hbsb)
+       (step-squad-registry! reg-sb
+                             (build-frame-perception 13500 (append probes-sb army-sb) p-ths-sb '() '()
+                                                     #:supply-used 134 #:supply-cap 170 #:race 'Protoss)
+                             owm-sb int-sb
+                             #:ally-upgrades '(charge)))
+     (define mv-sb (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sb))
+     (define hv-sb (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-sb))
+     (define tm-sb (hash-ref (squad-registry-tether-map reg-sb) 0 (hasheq)))
+     (check-not-false mv-sb)
+     (check-not-false hv-sb "Snowball finisher detaches harass-prong-a (cg2) onto opposite outer mineral line")
+     (check-true (hash-ref tm-sb 'pro-snowball-finisher? #f)
+                 "1:11 Pro Snowball Finisher activates past 9:00 with >=1.60x army + >=1.25x income")
+     (check-true (hash-ref tm-sb 'pro-snowball-finisher-push? #f)
+                 "main-army pro-snowball-finisher-push? bypasses passive 'stage holds")
+     (check-equal? (squad-view-state mv-sb) 'commit
+                   "Snowball finisher immediately drives main-army into 'commit")
+     (check-true (< (d2 (squad-record-objective-x msq-sb) (squad-record-objective-y msq-sb) 155.0 96.0) 6.0)
+                 "main-army targets enemy newest outer mining expansion @(155, 96)")
+     (define hsq-sb (hash-ref (squad-registry-squads reg-sb) 'harass-prong-a))
+     (check-true (< (d2 (squad-record-objective-x hsq-sb) (squad-record-objective-y hsq-sb) 96.0 155.0) 10.0)
+                 "harass-prong-a clamps opposite outer mineral line @(96, 155)"))
+
+   (test-case "Pre-10m CG2 behind-mineral-line worker harass (<0.85x commits onto workers; >=1.15x defenders pulls out in 0f dwell)"
+     (define t-ths-hr
+       (list (mk-bldg 'orbital-command 32.0 32.0 #:hp 1500.0 #:sh 0.0)
+             (mk-bldg 'orbital-command 54.0 32.0 #:hp 1500.0 #:sh 0.0)))
+     (define scvs-hr (mk-many 'scv 38 34.0 34.0 2.0))
+     ;; Pre-10m (f=8760..8806 < 13440): 12 Marines (main-army) + 4 Hellions (400v raiders)
+     (define mars-12 (mk-many 'marine 12 52.0 34.0 1.5))
+     (define hells-4-home (mk-many 'hellion 4 55.0 35.0 1.0))
+     (define behind-pt (compute-behind-mineral-line-harass-xy #f '(150.0 . 95.0) '(32.0 . 32.0) '(155.0 . 155.0)))
+     (check-true (> (car behind-pt) 153.5)
+                 "compute-behind-mineral-line-harass-xy offsets behind outer expansion mineral line away from map center")
+     (define reg-hr (make-squad-registry))
+     (define owm-hr (mk-owm-summary 8760 'Protoss 20.0 1400.0 (hasheq 'nexus 2) 2))
+     (define int-hr
+       (make-default-macro-tactical-intent
+        #:posture 'macro #:harass-enabled? #t
+        #:primary-objective-xy '(155.0 . 155.0)
+        #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+     (define e-bldgs-hr (list (mk-bldg 'nexus 155.0 155.0 #:hp 1000.0 #:sh 1000.0)
+                              (mk-bldg 'nexus 150.0 95.0 #:hp 1000.0 #:sh 1000.0)
+                              (mk-bldg 'pylon 143.0 95.0 #:hp 200.0 #:sh 200.0)))
+     ;; Step 0 (f=8760): cohesive pre-10m army carves 4 Hellions into harass-prong-a (cg2) targeting outer expansion @(150, 95)
+     (step-squad-registry! reg-hr
+                           (build-frame-perception 8760 (append scvs-hr mars-12 hells-4-home) t-ths-hr
+                                                   '() e-bldgs-hr
+                                                   #:supply-used 58 #:supply-cap 78 #:race 'Terran)
+                           owm-hr int-hr)
+     (define hells-4
+       (for/list ([u (in-list hells-4-home)] [i (in-range 4)])
+         (hash-set* u 'x (+ 148.0 (* 0.5 i)) 'y 95.0)))
+     ;; (a) f=8800: Hellions arrive at outer mineral line with 8 Probes @(153, 95) + 1 lone Stalker @(146, 95) (175v / 400v = 0.44x < 0.85x)
+     (define e-probes-8 (mk-many 'probe 8 153.0 95.0 1.2))
+     (define e-lone-stk (list (mk-unit 'stalker 146.0 95.0)))
+     (define-values (svs-hr1 _ndhr1 _hbhr1)
+       (step-squad-registry! reg-hr
+                             (build-frame-perception 8800 (append scvs-hr mars-12 hells-4) t-ths-hr
+                                                     (append e-probes-8 e-lone-stk) e-bldgs-hr
+                                                     #:supply-used 58 #:supply-cap 78 #:race 'Terran)
+                             owm-hr int-hr))
+     (define hv-hr1 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-hr1))
+     (define tm-hr1 (hash-ref (squad-registry-tether-map reg-hr) 0 (hasheq)))
+     (check-not-false hv-hr1 "Pre-10m 4 Hellions carve into harass-prong-a (cg2)")
+     (check-equal? (length (squad-view-unit-tags hv-hr1)) 4)
+     (check-equal? (squad-view-state hv-hr1) 'commit
+                   "With <0.85x defenders (0.44x), cg2 Hellions stay in 'commit on mineral line")
+     (check-true (not (not (memq 'harass-prong-a (hash-ref tm-hr1 'harass-worker-priority-sids '()))))
+                 "harass-prong-a flagged in harass-worker-priority-sids when defenders <0.85x")
+
+     ;; (b) At f=8806 (+6f dwell!), 4 Stalkers arrive (700v / 400v = 1.75x >= 1.15x defenders) -> instant 0f pullout to 'retreat!
+     (define e-stks-4 (mk-many 'stalker 4 145.0 95.0 1.0))
+     (define-values (svs-hr2 _ndhr2 _hbhr2)
+       (step-squad-registry! reg-hr
+                             (build-frame-perception 8806 (append scvs-hr mars-12 hells-4) t-ths-hr
+                                                     (append e-probes-8 e-stks-4) e-bldgs-hr
+                                                     #:supply-used 58 #:supply-cap 78 #:race 'Terran)
+                             owm-hr int-hr))
+     (define hv-hr2 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-hr2))
+     (check-not-false hv-hr2)
+     (check-equal? (squad-view-state hv-hr2) 'retreat
+                   "When >=1.15x defenders arrive, cg2 raiders immediately pull out to 'retreat with 0f dwell"))))
 
 (define fails (run-tests w63-squad-registry-suite))
 (if (= fails 0)

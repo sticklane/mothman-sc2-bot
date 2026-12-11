@@ -189,9 +189,12 @@
       (commit-proc admitted-tags)))
   committed-count)
 
+(define WSAT-SUBTICK-MEMO-HT (make-weak-hasheq))
+
 (define (reset-worker-sat-state! st)
   (hash-remove! PENDING-SAT-COMMITS-HT st)
   (hash-remove! MIN-STARVED-LATCH-HT st)
+  (hash-remove! WSAT-SUBTICK-MEMO-HT st)
   (set-box! (worker-sat-state-last-loop st) 0) ; physics: frame 0 reset
   (hash-clear! (worker-sat-state-transfer-cooldown-until st))
   (set-box! (worker-sat-state-gas-pull-hysteresis-latch st) #f)
@@ -525,6 +528,30 @@
                    (not (sat-worker-info-lease-protected? w))))
             safe-workers))
   (define idle-workers (filter worker-idle? workers))
+  (define wsat-subtick-sig
+    (and closed-loop?
+         (> cur-loop 112) ; pro-data: > 5.0s (112f) post-spawn sub-tick memo window when 0 workers are idle
+         (not heavy-rush?)
+         (null? idle-workers)
+         (not (ormap sat-mule-info-idle? safe-mules))
+         (not (ormap sat-base-info-enemy-threat-near? safe-bases))
+         (not (ormap sat-gas-info-enemy-threat-near? safe-gas))
+         (vector (length workers)
+                 (length safe-bases)
+                 (length safe-gas)
+                 (if (list? min-infos) (length min-infos) 0) ; physics: 0 non-list mineral count
+                 gas-starvation-boost?
+                 desired-gas-workers
+                 (quotient cur-min 50) ; physics: 50M coarse bank bucket
+                 (quotient cur-gas 50)))) ; physics: 50G coarse bank bucket
+  (define wsat-prev-memo (and wsat-subtick-sig (hash-ref WSAT-SUBTICK-MEMO-HT st #f)))
+  (if (and (vector? wsat-prev-memo)
+           (<= 1 (- cur-loop (vector-ref wsat-prev-memo 0)) 4) ; governor-param: <= 4f (0.18s) 1-hit sub-tick reuse
+           (equal? wsat-subtick-sig (vector-ref wsat-prev-memo 1)))
+      (begin
+        (hash-remove! WSAT-SUBTICK-MEMO-HT st)
+        '())
+      (let ()
 
   ;; Classify TownHalls (grounded ready, flying, and coming-online) upfront so
   ;; universal FP-4a mineral-gather legality (`<= 14.5t` own ready TH, `> 19.0t` enemy TH)
@@ -2215,7 +2242,10 @@
   (hash-set! PENDING-SAT-COMMITS-HT st (reverse pending-commits-rev))
   (unless closed-loop?
     (commit-worker-saturation-directives! st 'all))
-  (reverse directives-rev))
+  (if (and wsat-subtick-sig (null? directives-rev))
+      (hash-set! WSAT-SUBTICK-MEMO-HT st (vector cur-loop wsat-subtick-sig))
+      (hash-remove! WSAT-SUBTICK-MEMO-HT st))
+  (reverse directives-rev))))
 
 (define (evaluate-worker-saturation-proposals
          st

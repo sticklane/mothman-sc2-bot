@@ -29,10 +29,18 @@
 (require racket/list
          racket/string
          "../lib/opponent-world-model.rkt"
+         (only-in "../lib/perception/frame-perception.rkt"
+                  build-frame-perception
+                  fp-enemy-count)
          (only-in "../lib/neural/owm-state-net.rkt"
                   owm-state-prediction?
                   owm-state-prediction-bases
-                  owm-state-prediction-workers)
+                  owm-state-prediction-gases
+                  owm-state-prediction-workers
+                  owm-state-prediction-army-val-p50
+                  owm-state-prediction-army-val-p80
+                  owm-state-prediction-upgrades
+                  owm-state-prediction-clade-shares)
          "../lib/sc2-logging.rkt"
          (only-in "../lib/mirror-mind-predictor.rkt"
                   make-mirror-mind-state
@@ -1243,6 +1251,168 @@
               (format "loaded-med known=(sup=~a val=~a)"
                       (opponent-world-summary-known-army-supply s-loaded)
                       (opponent-world-summary-known-army-value s-loaded))))
+
+;; =============================================================================
+;; Group 13: Wave 70 W70-P0-1 -- Neural Belief Heads, Post-Wipe Ghost Deflation & Fog-Safe Counts
+;; =============================================================================
+(printf "\n=== Group 13: Wave 70 W70-P0-1 Neural Belief Heads, Post-Wipe Deflation & owm-or-fp-enemy-count ===\n")
+
+;; 13a. Post-wipe army ghost deflation (F2: >= 3,400 killed deflates P50/unweighted/P80 instead of stale analytic clamp)
+;;      while pre-contact (< 6:30, 0 major kills) safety stays intact.
+(let* ([mk-macro-obs
+        (lambda (f erace ally-u enemy-b enemy-u #:dead-tags [dt '()] #:ow [ow 66] #:ob [ob 4] #:oa [oa 4800])
+          (hash-set* (mk-obs f erace ally-u enemy-b enemy-u #:dead-tags dt)
+                     'our-race 'Terran 'our-workers ow 'our-bases ob 'our-army-val oa))]
+       [z-bldgs
+        (list (hasheq 'id 13001 'type 'lair           'x 160.0 'y 160.0 'hp 2000 'build-progress 1.0)
+              (hasheq 'id 13002 'type 'hatchery       'x 142.0 'y 150.0 'hp 1500 'build-progress 1.0)
+              (hasheq 'id 13003 'type 'hatchery       'x 125.0 'y 155.0 'hp 1500 'build-progress 1.0)
+              (hasheq 'id 13004 'type 'extractor      'x 165.0 'y 155.0 'hp 500  'build-progress 1.0)
+              (hasheq 'id 13005 'type 'extractor      'x 147.0 'y 148.0 'hp 500  'build-progress 1.0)
+              (hasheq 'id 13006 'type 'roach-warren   'x 152.0 'y 154.0 'hp 850  'build-progress 1.0)
+              (hasheq 'id 13007 'type 'hydralisk-den  'x 150.0 'y 154.0 'hp 850  'build-progress 1.0)
+              (hasheq 'id 13008 'type 'lurker-den     'x 148.0 'y 152.0 'hp 850  'build-progress 1.0))]
+       ;; 16 Roaches (1600) + 8 Hydralisks (1200) + 3 Lurkers (900) = 3700 army resources
+       [z-full-army
+        (append (for/list ([i (in-range 16)])
+                  (hasheq 'id (+ 13100 i) 'type 'roach 'x 105.0 'y 105.0 'hp 145 'max-hp 145))
+                (for/list ([i (in-range 8)])
+                  (hasheq 'id (+ 13130 i) 'type 'hydralisk 'x 106.0 'y 105.0 'hp 90 'max-hp 90))
+                (for/list ([i (in-range 3)])
+                  (hasheq 'id (+ 13150 i) 'type 'lurker 'x 107.0 'y 105.0 'hp 200 'max-hp 200)))]
+       ;; Wipe 14 Roaches (1400) + 8 Hydralisks (1200) + 3 Lurkers (900) = 3,500 verified killed, leaving 2 Roaches (200)
+       [z-dead-ids
+        (append (for/list ([i (in-range 14)]) (+ 13100 i))
+                (for/list ([i (in-range 8)]) (+ 13130 i))
+                (for/list ([i (in-range 3)]) (+ 13150 i)))]
+       [z-remnant
+        (list (hasheq 'id 13114 'type 'roach 'x 105.0 'y 105.0 'hp 145 'max-hp 145)
+              (hasheq 'id 13115 'type 'roach 'x 105.5 'y 105.0 'hp 145 'max-hp 145))]
+       [owm-f2 (make-opponent-world-model 'Zerg)]
+       [_ (step-opponent-world-model! owm-f2 (mk-macro-obs 4480 'Zerg '() (take z-bldgs 2) '() #:ow 34 #:ob 2 #:oa 900))]
+       [s-pre-wipe (step-opponent-world-model! owm-f2 (mk-macro-obs 12992 'Zerg '() z-bldgs z-full-army))]
+       [s-post-wipe (step-opponent-world-model! owm-f2 (mk-macro-obs 13216 'Zerg '() z-bldgs z-remnant #:dead-tags z-dead-ids))]
+       [sn-post-wipe (owm-belief-telemetry-snapshot owm-f2 #f 13216)]
+       [pred-post-wipe (owm-learned-state-prediction owm-f2)]
+       [p80-post-wipe (owm-upper-quantile-fog-army-value owm-f2)]
+       ;; Pre-contact (< 6:30 = 8736f, 0 kills) safety check at 5:30 (7392f): no post-wipe downward deflation!
+       [owm-pre630 (make-opponent-world-model 'Terran)]
+       [_ (step-opponent-world-model! owm-pre630 (mk-macro-obs 2688 'Terran '()
+                                                               (list (hasheq 'id 13191 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'build-progress 1.0)
+                                                                     (hasheq 'id 13192 'type 'refinery 'x 165.0 'y 155.0 'hp 500 'build-progress 1.0))
+                                                               '() #:ow 22 #:ob 1 #:oa 300))]
+       [s-pre630 (step-opponent-world-model! owm-pre630 (mk-macro-obs 7392 'Terran '() '() '() #:ow 42 #:ob 2 #:oa 1200))]
+       [pred-pre630 (owm-learned-state-prediction owm-pre630)])
+  (check-true "w70-p0-1-post-wipe-3500-killed-deflates-phantom-army-ghost"
+              (and (owm-state-prediction? pred-post-wipe)
+                   (< (opponent-world-summary-believed-total-army-value s-post-wipe)
+                      (* 0.48 (opponent-world-summary-believed-total-army-value s-pre-wipe)))
+                   (<= (opponent-world-summary-believed-total-army-value s-post-wipe) 2100.0)
+                   (<= (hash-ref sn-post-wipe 'believed-army-val) 1900)
+                   (<= p80-post-wipe 2800.0))
+              (format "pre=~a post-w=~a post-unw=~a p80=~a net-p50=~a"
+                      (opponent-world-summary-believed-total-army-value s-pre-wipe)
+                      (opponent-world-summary-believed-total-army-value s-post-wipe)
+                      (hash-ref sn-post-wipe 'believed-army-val)
+                      p80-post-wipe
+                      (and (owm-state-prediction? pred-post-wipe)
+                           (owm-state-prediction-army-val-p50 pred-post-wipe))))
+  (check-true "w70-p0-1-pre-contact-sub-6m30-zero-kills-preserves-unseen-safety"
+              (and (owm-state-prediction? pred-pre630)
+                   (>= (opponent-world-summary-believed-total-army-value s-pre630) 900.0)
+                   (>= (+ (opponent-world-summary-believed-total-army-value s-pre630) 1.0)
+                       (owm-state-prediction-army-val-p50 pred-pre630)))
+              (format "pre630-believed=~a net-p50=~a"
+                      (opponent-world-summary-believed-total-army-value s-pre630)
+                      (and (owm-state-prediction? pred-pre630)
+                           (owm-state-prediction-army-val-p50 pred-pre630)))))
+
+;; 13b. Wired owm-state-net bases, gases, upgrades (under fog staleness), and owm-calibrated-clade-shares
+(let* ([owm-net (make-opponent-world-model 'Terran)]
+       [t-main (list (hasheq 'id 13201 'type 'orbital-command 'x 160.0 'y 160.0 'hp 1500 'build-progress 1.0)
+                     (hasheq 'id 13202 'type 'refinery        'x 165.0 'y 155.0 'hp 500  'build-progress 1.0)
+                     (hasheq 'id 13203 'type 'barracks        'x 152.0 'y 152.0 'hp 1000 'build-progress 1.0))]
+       ;; Early sighting at 2:30 (3360f), then total home fog until 9:00 (12096f, > 45s home staleness)
+       [_ (step-opponent-world-model! owm-net (mk-obs 3360 'Terran '() t-main '()))]
+       [_ (step-opponent-world-model! owm-net (mk-obs 12096 'Terran '() '() '()))]
+       [pred-net (owm-learned-state-prediction owm-net)]
+       [est-b (owm-estimated-enemy-bases owm-net)]
+       [est-g (owm-estimated-enemy-gases owm-net)]
+       [cal-upgs (owm-calibrated-upgrades owm-net)]
+       [clade-sh (owm-calibrated-clade-shares owm-net 'Protoss 12096)]
+       [clade-sum (for/fold ([s 0.0]) ([v (in-hash-values clade-sh)]) (+ s v))])
+  (check-true "w70-p0-1-owm-state-net-bases-gases-wired-within-physical-bounds"
+              (and (owm-state-prediction? pred-net)
+                   (>= est-b 2)
+                   (<= est-b 12)
+                   (>= est-g 1)
+                   (<= est-g (* 2 est-b)))
+              (format "est-b=~a est-g=~a net-b=~a net-g=~a"
+                      est-b est-g
+                      (and (owm-state-prediction? pred-net) (owm-state-prediction-bases pred-net))
+                      (and (owm-state-prediction? pred-net) (owm-state-prediction-gases pred-net))))
+  (check-true "w70-p0-1-owm-calibrated-clade-shares-normalized-5-clade-distribution"
+              (and (hash? clade-sh)
+                   (= (hash-count clade-sh) 5)
+                   (<= 0.999 clade-sum 1.001)
+                   (for/and ([k (in-list '(bio-light armored-mech-robo splash-siege flyer-harass capital-air))])
+                     (let ([v (hash-ref clade-sh k -1.0)])
+                       (and (real? v) (>= v 0.0) (<= v 1.0))))
+                   (list? cal-upgs))
+              (format "clade-sh=~s sum=~a upgs=~s" clade-sh clade-sum cal-upgs)))
+
+;; 13c. Canonical fog-safe owm-or-fp-enemy-count (retains stealth units & implied tech in fog; zero FP-SYM-ALIAS double-counting)
+(let* ([owm-t-st (make-opponent-world-model 'Terran)]
+       [t-vis (list (hasheq 'id 13301 'type 'banshee             'x 90.0 'y 90.0 'hp 140 'max-hp 140 'flying? #t)
+                    (hasheq 'id 13302 'type 'widow-mine-burrowed 'x 92.0 'y 90.0 'hp 90  'max-hp 90  'is-burrowed #t)
+                    (hasheq 'id 13303 'type 'ghost               'x 94.0 'y 90.0 'hp 100 'max-hp 100))]
+       [_ (step-opponent-world-model! owm-t-st (mk-obs 8000 'Terran '() '() t-vis))]
+       ;; At 8400f (+18s), all 3 Terran stealth units have stepped into fog (0 visible enemies in fp-empty)
+       [_ (step-opponent-world-model! owm-t-st (mk-obs 8400 'Terran '() '() '()))]
+       [fp-empty (build-frame-perception 8400 '() '() '() '() #:race 'Protoss)]
+       ;; Zerg with 1 unburrowed Lurker + 1 burrowed Lurker + 1 Mutalisk visible at 8000f, then fog at 8300f
+       [z-vis (list (hasheq 'id 13401 'type 'lurker          'x 95.0 'y 95.0 'hp 200 'max-hp 200)
+                    (hasheq 'id 13402 'type 'lurker-burrowed 'x 96.0 'y 95.0 'hp 200 'max-hp 200 'is-burrowed #t)
+                    (hasheq 'id 13403 'type 'mutalisk        'x 97.0 'y 95.0 'hp 120 'max-hp 120 'flying? #t))]
+       [fp-z-vis (build-frame-perception 8000 '() '() z-vis '() #:race 'Terran)]
+       [owm-z-st (make-opponent-world-model 'Zerg)]
+       [_ (step-opponent-world-model! owm-z-st (mk-obs 8000 'Zerg '() '() z-vis))]
+       [_ (step-opponent-world-model! owm-z-st (mk-obs 8300 'Zerg '() '() '()))]
+       ;; Protoss DT + WarpPrismPhasing visible at 7500f, then fog at 7800f
+       [p-vis (list (hasheq 'id 13501 'type 'dark-templar       'x 88.0 'y 88.0 'hp 80  'max-hp 80)
+                    (hasheq 'id 13502 'type 'warp-prism-phasing 'x 89.0 'y 88.0 'hp 100 'max-hp 100 'flying? #t))]
+       [owm-p-st (make-opponent-world-model 'Protoss)]
+       [_ (step-opponent-world-model! owm-p-st (mk-obs 7500 'Protoss '() '() p-vis))]
+       [_ (step-opponent-world-model! owm-p-st (mk-obs 7800 'Protoss '() '() '()))])
+  (check-true "w70-p0-1-owm-or-fp-no-double-count-on-visible-lurkers"
+              (and (= (owm-or-fp-enemy-count #f fp-z-vis 'lurker) 2)
+                   (= (owm-or-fp-enemy-count #f fp-z-vis 'lurker-burrowed) 1))
+              (format "vis-lurker=~a vis-burrowed=~a"
+                      (owm-or-fp-enemy-count #f fp-z-vis 'lurker)
+                      (owm-or-fp-enemy-count #f fp-z-vis 'lurker-burrowed)))
+  (check-true "w70-p0-1-owm-or-fp-retains-terran-zerg-protoss-stealth-and-implied-tech-in-fog"
+              (and (= (fp-enemy-count fp-empty 'banshee) 0)
+                   (>= (owm-or-fp-enemy-count owm-t-st fp-empty 'banshee) 1)
+                   (>= (owm-or-fp-enemy-count owm-t-st fp-empty 'widow-mine) 1)
+                   (>= (owm-or-fp-enemy-count owm-t-st fp-empty 'ghost) 1)
+                   (>= (owm-or-fp-enemy-count owm-t-st fp-empty 'ghost-academy) 1)
+                   (>= (owm-or-fp-enemy-count owm-z-st fp-empty 'lurker) 2)
+                   (>= (owm-or-fp-enemy-count owm-z-st fp-empty 'lurker-den) 1)
+                   (>= (owm-or-fp-enemy-count owm-z-st fp-empty 'spire) 1)
+                   (>= (owm-or-fp-enemy-count owm-p-st fp-empty 'dark-templar) 1)
+                   (>= (owm-or-fp-enemy-count owm-p-st fp-empty 'dark-shrine) 1)
+                   (>= (owm-or-fp-enemy-count owm-p-st fp-empty 'warp-prism) 1))
+              (format "fog-counts=(ban=~a wm=~a gh=~a ga=~a lurk=~a ld=~a sp=~a dt=~a ds=~a wp=~a)"
+                      (owm-or-fp-enemy-count owm-t-st fp-empty 'banshee)
+                      (owm-or-fp-enemy-count owm-t-st fp-empty 'widow-mine)
+                      (owm-or-fp-enemy-count owm-t-st fp-empty 'ghost)
+                      (owm-or-fp-enemy-count owm-t-st fp-empty 'ghost-academy)
+                      (owm-or-fp-enemy-count owm-z-st fp-empty 'lurker)
+                      (owm-or-fp-enemy-count owm-z-st fp-empty 'lurker-den)
+                      (owm-or-fp-enemy-count owm-z-st fp-empty 'spire)
+                      (owm-or-fp-enemy-count owm-p-st fp-empty 'dark-templar)
+                      (owm-or-fp-enemy-count owm-p-st fp-empty 'dark-shrine)
+                      (owm-or-fp-enemy-count owm-p-st fp-empty 'warp-prism))))
 
 (printf "\n=== Results: ~a/~a passed (~a failed) ===\n"
         pass-count (+ pass-count fail-count) fail-count)

@@ -78,7 +78,34 @@
          ZVT-BIO-HEAVY-MIN-SHARE
          zvt-multi-rax-bio-pressure?
          zvt-lurker-splash-tech-next-node
-         zvt-hive-ultra-tech-next-node)
+         zvt-hive-ultra-tech-next-node
+         tech-dag-unit-implies-structure?
+         enemy-structures-implied-by-units
+         TERRAN-DUAL-EBAY-MIN-BIO-SHARE
+         TERRAN-BIO-ARMORY-ACCEL-SEC
+         PROTOSS-ETL-MIN-COLOSSUS-SHARE
+         ZERG-GLIAL-MIN-ROACHES
+         ZERG-GLIAL-MIN-SHARE
+         ZERG-HOOKS-MIN-BANES
+         ZERG-HOOKS-MIN-PROD-BANES
+         ZERG-HOOKS-MIN-SHARE
+         ZERG-ADRENAL-MIN-LINGS
+         ZERG-ADRENAL-MIN-SHARE
+         TERRAN-RAVEN-DEFAULT-CAP
+         TERRAN-RAVEN-MASS-CLOAK-CAP
+         TERRAN-RAVEN-MASS-CLOAK-MIN-UNITS
+         ZERG-VIPER-DEFAULT-CAP
+         ZERG-VIPER-MAXOUT-CAP
+         ZERG-VIPER-MAXOUT-MIN-SUPPLY
+         terran-dual-ebay-bio-due?
+         terran-bio-armory-due?
+         protoss-thermal-lance-immediate-due?
+         zerg-glial-priority-due?
+         zerg-centrifugal-hooks-priority-due?
+         zerg-hive-ultra-upgs-due?
+         zerg-hive-adrenal-due?
+         terran-raven-target-cap
+         zerg-viper-target-cap)
 
 (define DAG-MAX-PREREQ-DEPTH 5) ; physics: max LotV tech tree prerequisite depth (TH -> Pool -> Lair -> Pit -> Hive -> Ultra)
 
@@ -790,3 +817,191 @@
                      (resolve-prereq-chain 'ultralisk-cavern rdy tot units r-upgs p-upgs)])
          (and (memq act '(spawning-pool lair infestation-pit hive ultralisk-cavern))
               act))))
+
+;; =============================================================================
+;; Declarative SC2 Tech-Graph Implication & Pro Upgrade Timing Parity Predicates
+;; =============================================================================
+
+(define (canonical-tech-dag-sym sym)
+  (case sym
+    [(viking viking-assault)                         'viking-fighter]
+    [(siege-tank-sieged)                             'siege-tank]
+    [(liberator-ag)                                  'liberator]
+    [(widow-mine-burrowed)                           'widow-mine]
+    [(thor-ap)                                       'thor]
+    [(lurker-mp lurker-burrowed lurker-mp-burrowed)  'lurker]
+    [(broodlord)                                     'brood-lord]
+    [(observer-siege-mode)                           'observer]
+    [(overseer-siege-mode)                           'overseer]
+    [(warp-prism-phasing)                            'warp-prism]
+    [(lurker-den-mp)                                 'lurker-den]
+    [(robotics-support-bay)                          'robotics-bay]
+    [(templar-archives)                              'templar-archive]
+    [(barracks-tech-lab)                             'barracks-techlab]
+    [(factory-tech-lab)                              'factory-techlab]
+    [(starport-tech-lab)                             'starport-techlab]
+    [else                                            sym]))
+
+(define *tech-dag-implied-struct-cache* (make-hasheq))
+
+;; Returns the memoized list of canonical structure symbols transitively required by `unit-or-bldg-sym`.
+(define (tech-dag-implied-structures raw-sym)
+  (define csym (canonical-tech-dag-sym raw-sym))
+  (or (hash-ref *tech-dag-implied-struct-cache* csym #f)
+      (let ()
+        (define visited (make-hasheq))
+        (define acc '())
+        (define (walk s depth)
+          (define cs (canonical-tech-dag-sym s))
+          (when (and (<= depth (+ DAG-MAX-PREREQ-DEPTH 2))
+                     (not (hash-ref visited cs #f)))
+            (hash-set! visited cs #t)
+            (define nd (lookup-sc2-tech-node cs))
+            (when nd
+              (when (or (memq (sc2-tech-node-kind nd) '(build expand addon))
+                        (and (eq? (sc2-tech-node-kind nd) 'morph)
+                             (memq cs '(orbital-command planetary-fortress lair hive greater-spire))))
+                (set! acc (cons cs acc)))
+              (define-values (mp _mcnt) (tech-node-morph-parent cs #f))
+              (when mp (walk mp (add1 depth)))
+              (define pslot (sc2-tech-node-producer-slot nd))
+              (when (and (symbol? pslot) (not (memq pslot '(worker larva townhall townhall-any))))
+                (walk pslot (add1 depth)))
+              (for ([p (in-list (sc2-tech-node-prereqs nd))])
+                (walk p (add1 depth))))))
+        (walk csym 0)
+        (define res (remove-duplicates (reverse acc)))
+        (hash-set! *tech-dag-implied-struct-cache* csym res)
+        res)))
+
+;; Pure SC2 tech-tree check: returns #t when observing `unit-or-bldg-sym` physically implies `target-bldg-sym`.
+(define (tech-dag-unit-implies-structure? unit-or-bldg-sym target-bldg-sym)
+  (define ctgt (canonical-tech-dag-sym target-bldg-sym))
+  (not (not (memq ctgt (tech-dag-implied-structures unit-or-bldg-sym)))))
+
+;; Counts how many distinct buildings in `bldg-syms` are physically implied by positive unit counts in `unit-ht`.
+(define (enemy-structures-implied-by-units unit-ht bldg-syms)
+  (if (not (hash? unit-ht))
+      0
+      (for/sum ([bs (in-list bldg-syms)])
+        (define cbs (canonical-tech-dag-sym bs))
+        (if (for/or ([(u v) (in-hash unit-ht)]
+                     #:when (and (symbol? u) (real? v) (> v 0)))
+              (tech-dag-unit-implies-structure? u cbs))
+            1
+            0))))
+
+(define TERRAN-DUAL-EBAY-MIN-BIO-SHARE    0.25)  ; pro-data: >= 25% Bio share pairs Weapons + Armor across dual Engineering Bays
+(define TERRAN-DUAL-EBAY-MIN-WORKERS      46)    ; pro-data: >= 46 SCVs on >= 3 bases sustains parallel +1/+1 -> +2/+2 -> +3/+3
+(define TERRAN-DUAL-EBAY-NEURAL-WORKERS   42)    ; governor-param: >= 42 SCVs when neural upgrade head >= 0.55 unlocks 2nd EBay early
+(define TERRAN-BIO-ARMORY-ACCEL-SEC       390.0) ; pro-data: >= 6:30 (390s) + 46s Armory build -> ready by 7:16..8:00 for +2/+2
+(define PROTOSS-ETL-MIN-COLOSSUS-SHARE    0.05)  ; governor-param: >= 5% Colossus comp share unlocks Extended Thermal Lance on ready Bay
+(define ZERG-GLIAL-MIN-ROACHES            4)     ; pro-data: >= 4 fielded Roaches on Lair prioritizes Glial Reconstitution (< 8:00)
+(define ZERG-GLIAL-MIN-SHARE              0.15)  ; pro-data: >= 15% Roach share on Lair prioritizes Glial ahead of speculative Hydra upgs
+(define ZERG-HOOKS-MIN-BANES              2)     ; physics: >= 2 fielded Banelings on Lair leverages Centrifugal Hooks speed/HP
+(define ZERG-HOOKS-MIN-PROD-BANES         4)     ; pro-data: >= 4 morphed Banelings confirms active Baneling usage for <= 8:30 Hooks
+(define ZERG-HOOKS-MIN-SHARE              0.06)  ; governor-param: >= 6% Baneling comp share on Lair+Nest prioritizes Centrifugal Hooks
+(define ZERG-ADRENAL-MIN-LINGS            6)     ; physics: >= 6 fielded Zerglings on Hive immediately gain +40% Adrenal Glands DPS
+(define ZERG-ADRENAL-MIN-SHARE            0.10)  ; governor-param: >= 10% Zergling share on Hive unlocks T1-core Adrenal Glands
+(define TERRAN-RAVEN-DEFAULT-CAP          1)     ; pro-data: <= 1 utility/detector Raven in non-mass-cloak games (Pro median 0.69/10m)
+(define TERRAN-RAVEN-MASS-CLOAK-CAP       2)     ; physics: <= 2 detector Ravens strictly vs >= 4 confirmed cloaked Banshees/DTs/Lurkers
+(define TERRAN-RAVEN-MASS-CLOAK-MIN-UNITS 4.0)   ; physics: >= 4 confirmed mobile cloaked/burrowed Banshees/DTs/Lurkers
+(define ZERG-VIPER-DEFAULT-CAP            2)     ; pro-data: <= 2 simultaneous Vipers below 150 supply (Pro median 0.91/10m)
+(define ZERG-VIPER-MAXOUT-CAP             3)     ; physics: <= 3 Vipers at >= 150 max-out supply vs heavy Siege Tank / Capital-Air
+(define ZERG-VIPER-MAXOUT-MIN-SUPPLY      150)   ; pro-data: >= 150/200 max-out supply threshold for 3rd Viper vs heavy Tank/Capital-Air
+
+;; Terran Bio Dual-Engineering-Bay readiness on >= 3 bases (ready or constructing) and >= 46 SCVs
+;; once +1 Infantry Weapons/Armor is active or completed (or neural upgrade activation >= 0.35).
+(define (terran-dual-ebay-bio-due? race bio-share r-bases t-bases workers t1-inf-active-or-done? [g-upg 0.45])
+  (and (eq? race 'Terran)
+       (>= (exact->inexact bio-share) TERRAN-DUAL-EBAY-MIN-BIO-SHARE)
+       (or (>= r-bases 3) ; pro-data: >= 3 ready bases sustains parallel dual-EBay +1/+1 -> +2/+2
+           (and (>= t-bases 3) t1-inf-active-or-done?)) ; pro-data: 3rd CC constructing + active +1 starts 25s EBay #2 on time
+       (>= workers (if (and (>= (exact->inexact g-upg) 0.55) t1-inf-active-or-done?)
+                       TERRAN-DUAL-EBAY-NEURAL-WORKERS
+                       TERRAN-DUAL-EBAY-MIN-WORKERS))
+       (or t1-inf-active-or-done?
+           (>= (exact->inexact g-upg) 0.35)))) ; governor-param: >= 0.35 neural upgrade activation
+
+;; Terran Bio Armory readiness so 46s Armory completes by 7:30..8:15 ahead of +2/+2 parallel start.
+(define (terran-bio-armory-due? race bio-share rdy r-bases t-bases workers sec inf1-prog40? t1-inf-active-or-done?)
+  (and (eq? race 'Terran)
+       (>= (exact->inexact bio-share) TERRAN-DUAL-EBAY-MIN-BIO-SHARE)
+       (> (count-equivalent-structures rdy 'factory) 0)
+       (>= r-bases 2) ; pro-data: >= 2 ready bases minimum
+       (or (>= r-bases 3)
+           (>= t-bases 3)
+           (>= (exact->inexact sec) 420.0)) ; pro-data: >= 3 bases or >= 7:00 2-base catchup unlocks Armory #1
+       (>= workers TERRAN-DUAL-EBAY-MIN-WORKERS)
+       (or inf1-prog40?
+           (and t1-inf-active-or-done?
+                (>= (exact->inexact sec) TERRAN-BIO-ARMORY-ACCEL-SEC)))))
+
+;; Protoss immediate Extended Thermal Lance readiness across PvT / PvZ / PvP the instant Robotics Bay is ready
+;; and Colossus is alive, produced, training, or in active composition.
+(define (protoss-thermal-lance-immediate-due? race rdy r-upgs p-upgs
+                                              live-colossi prod-colossi colossus-in-prog? colossus-share)
+  (and (eq? race 'Protoss)
+       (> (count-equivalent-structures rdy 'robotics-bay) 0)
+       (not (upgrade-satisfied? 'extended-thermal-lance r-upgs))
+       (not (upgrade-satisfied? 'extended-thermal-lance p-upgs))
+       (or (>= live-colossi 1) ; physics: >= 1 live Colossus immediately gains +2 range (7 -> 9)
+           (>= prod-colossi 1) ; physics: produced Colossus confirms active Robo splash branch
+           (and colossus-in-prog? #t) ; physics: Colossus currently training on Robotics Facility
+           (>= (exact->inexact colossus-share) PROTOSS-ETL-MIN-COLOSSUS-SHARE))))
+
+;; Zerg Glial Reconstitution priority whenever Roach Warren + Lair are ready and Roaches are fielded/active.
+(define (zerg-glial-priority-due? race rdy r-upgs p-upgs live-roaches roach-share ravager-share [proxy-rush-floor 0.0])
+  (and (eq? race 'Zerg)
+       (> (count-equivalent-structures rdy 'roach-warren) 0)
+       (> (count-equivalent-structures rdy 'lair) 0)
+       (not (upgrade-satisfied? 'glial-reconstitution r-upgs))
+       (not (upgrade-satisfied? 'glial-reconstitution p-upgs))
+       (or (>= live-roaches ZERG-GLIAL-MIN-ROACHES)
+           (>= (exact->inexact roach-share) ZERG-GLIAL-MIN-SHARE)
+           (>= (+ (exact->inexact roach-share) (exact->inexact ravager-share)) 0.22) ; governor-param: >= 22% Roach+Ravager share
+           (>= (exact->inexact proxy-rush-floor) 0.78)))) ; pro-data: active Reaper/proxy rush defense
+
+;; Zerg Centrifugal Hooks (Baneling Speed <= 8:30) priority whenever Baneling Nest + Lair are ready with Banelings in comp/field.
+(define (zerg-centrifugal-hooks-priority-due? race rdy r-upgs p-upgs live-banes prod-banes bane-share)
+  (and (eq? race 'Zerg)
+       (> (count-equivalent-structures rdy 'baneling-nest) 0)
+       (> (count-equivalent-structures rdy 'lair) 0)
+       (not (upgrade-satisfied? 'centrifical-hooks r-upgs))
+       (not (upgrade-satisfied? 'centrifical-hooks p-upgs))
+       (or (>= live-banes ZERG-HOOKS-MIN-BANES)
+           (>= prod-banes ZERG-HOOKS-MIN-PROD-BANES)
+           (>= (exact->inexact bane-share) ZERG-HOOKS-MIN-SHARE))))
+
+;; Zerg Hive Ultralisk Cavern immediate Chitinous Plating + Anabolic Synthesis promotion.
+(define (zerg-hive-ultra-upgs-due? race rdy r-upgs p-upgs)
+  (and (eq? race 'Zerg)
+       (> (count-equivalent-structures rdy 'ultralisk-cavern) 0)
+       (> (count-equivalent-structures rdy 'hive) 0)
+       (or (and (not (upgrade-satisfied? 'chitinous-plating r-upgs))
+                (not (upgrade-satisfied? 'chitinous-plating p-upgs)))
+           (and (not (upgrade-satisfied? 'anabolic-synthesis r-upgs))
+                (not (upgrade-satisfied? 'anabolic-synthesis p-upgs))))))
+
+;; Zerg Hive Spawning Pool immediate Adrenal Glands (`zergling-attackspeed`) promotion.
+(define (zerg-hive-adrenal-due? race rdy r-upgs p-upgs live-lings ling-share)
+  (and (eq? race 'Zerg)
+       (> (count-equivalent-structures rdy 'spawning-pool) 0)
+       (> (count-equivalent-structures rdy 'hive) 0)
+       (not (upgrade-satisfied? 'zergling-attackspeed r-upgs))
+       (not (upgrade-satisfied? 'zergling-attackspeed p-upgs))
+       (or (>= live-lings ZERG-ADRENAL-MIN-LINGS)
+           (>= (exact->inexact ling-share) ZERG-ADRENAL-MIN-SHARE))))
+
+;; Terran Raven live target cap: 1 default, 2 strictly vs >= 4 confirmed cloaked Banshees/DTs/Lurkers.
+(define (terran-raven-target-cap mass-cloak-enemy-cnt)
+  (if (>= (exact->inexact mass-cloak-enemy-cnt) TERRAN-RAVEN-MASS-CLOAK-MIN-UNITS)
+      TERRAN-RAVEN-MASS-CLOAK-CAP
+      TERRAN-RAVEN-DEFAULT-CAP))
+
+;; Zerg Viper simultaneous live cap: <= 2 below 150 supply, <= 3 at >= 150 supply vs heavy Tank / Capital-Air.
+(define (zerg-viper-target-cap supply-used heavy-tank-or-cap-air?)
+  (if (and (>= (exact->inexact supply-used) (exact->inexact ZERG-VIPER-MAXOUT-MIN-SUPPLY))
+           heavy-tank-or-cap-air?)
+      ZERG-VIPER-MAXOUT-CAP
+      ZERG-VIPER-DEFAULT-CAP))

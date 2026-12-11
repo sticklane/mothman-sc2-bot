@@ -572,7 +572,201 @@
      (define hd-bid-full (findf (lambda (r) (eq? (camera-salience-request-squad-id r) 'home-defense)) cam-reqs-full))
      (check-not-false hd-bid-full)
      (check-true (>= (camera-salience-request-salience hd-bid-full) 1.08)
-                 "W69-P0-1 negative guard: Full-army home breach with no separate main-army keeps >=1.08 crisis lock"))))
+                 "W69-P0-1 negative guard: Full-army home breach with no separate main-army keeps >=1.08 crisis lock"))
+
+   ;; --------------------------------------------------------------------------
+   ;; 6. CG2 Mineral-Line Worker Focus, All-Race OWM Sync, Brood Lord AA-Umbilical
+   ;;    Leash (<=4.5t & 9.5..10.0t) & Observer 3.5t Rear AA-Safe Pocket (+1.75t)
+   ;; --------------------------------------------------------------------------
+   (test-case "CG2 <0.85x worker focus prioritizes SCV/Probe/Drone over lone defender & structures, and all 3 races sync OWM counts"
+     (define t-ths
+       (list (mk-bldg 70101 'orbital-command 32.0 32.0)))
+     (define hellions-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 70201 i) 'hellion 148.0 (+ 94.0 (* 0.4 i)))))
+     (define hellion-tags (map (lambda (u) (hash-ref u 'id)) hellions-4))
+     (define e-probes-6
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 70301 i) 'probe 151.0 (+ 93.8 (* 0.4 i)))))
+     (define e-probe-tags (map (lambda (u) (hash-ref u 'id)) e-probes-6))
+     ;; 1 lone Stalker (175v vs 400v Hellions = 0.44x < 0.85x) + Nexus + Pylon
+     (define e-lone-stk (mk-unit 70390 'stalker 150.5 95.0))
+     (define e-bldgs-m
+       (list (mk-bldg 70395 'nexus 150.0 95.0 #:hp 1000.0 #:sh 1000.0)
+             (mk-bldg 70396 'pylon 147.0 95.0 #:hp 200.0 #:sh 200.0)))
+     (define fp-har
+       (build-frame-perception 8500 hellions-4 t-ths (cons e-lone-stk e-probes-6) e-bldgs-m
+                               #:supply-used 48 #:supply-cap 70 #:race 'Terran))
+     (define near-es-har
+       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-har) 149.5 94.8 18.0))
+     (define focus-w
+       (select-squad-focus-enemy hellions-4 near-es-har 148.0 94.6
+                                 #:harass-worker-priority? #t))
+     (check-not-false focus-w)
+     (check-true (not (not (memv (fp-entry-tag focus-w) e-probe-tags)))
+                 "select-squad-focus-enemy with #:harass-worker-priority? #t targets Probe over Stalker/Nexus/Pylon")
+
+     (define reg-har (make-squad-registry))
+     (for ([t (in-list hellion-tags)]) (hash-set! (squad-registry-tag-owner reg-har) t 'harass-prong-a))
+     (hash-set! (squad-registry-tether-map reg-har) 0
+                (hasheq 'base-x 32.0 'base-y 32.0 'nat-x 54.0 'nat-y 32.0
+                        'harass-worker-priority-sids '(harass-prong-a)
+                        'owm-enemy-unit-counts (hasheq 'viking 4 'stalker 6)))
+     (define sq-har (hash-ref (squad-registry-squads reg-har) 'harass-prong-a))
+     (set-squad-record-state! sq-har 'commit)
+     (set-squad-record-state-entered-frame! sq-har 8400)
+     (set-squad-record-objective-x! sq-har 151.0)
+     (set-squad-record-objective-y! sq-har 94.6)
+     (define sv-har (squad-view 'harass-prong-a 'commit hellion-tags #f 148.0 94.6 8.0 #f))
+     (define bs-har
+       (step-squad-micro! reg-har (make-squad-ability-state) fp-har (list sv-har)
+                          (make-default-fairplay-tactical-budget
+                           #:frame 8500 #:cam-x 149.0 #:cam-y 95.0 #:camera-fixated? #t
+                           #:focused-squad-id 'harass-prong-a #:max-onscreen-batches 3 #:max-offscreen-batches 1)
+                          (make-order-ledger)))
+     (define b-har-atk
+       (findf (lambda (b)
+                (and (eq? (tactical-command-batch-squad-id b) 'harass-prong-a)
+                     (eq? (tactical-command-batch-kind b) 'batch-attack-unit)))
+              bs-har))
+     (check-not-false b-har-atk "On-screen cg2 raiders emit batch-attack-unit focus-fire on mineral line")
+     (check-true (not (not (memv (tactical-command-batch-target-tag b-har-atk) e-probe-tags)))
+                 "On-screen cg2 raiders focus-fire enemy Probe instead of lone Stalker or Pylon")
+
+     ;; Verify Zerg and Protoss symmetrically run step-squad-micro! with owm-enemy-unit-counts (no Terran-only gate)
+     (for ([r-sym (in-list '(Zerg Protoss Terran))])
+       (define ab-r (make-squad-ability-state))
+       (define fp-r (build-frame-perception 8600 hellions-4 t-ths '() '()
+                                            #:supply-used 40 #:supply-cap 60 #:race r-sym))
+       (check-not-exn
+        (lambda ()
+          (step-squad-micro! reg-har ab-r fp-r (list sv-har)
+                             (make-default-fairplay-tactical-budget
+                              #:frame 8600 #:cam-x 149.0 #:cam-y 95.0 #:camera-fixated? #t
+                              #:focused-squad-id 'harass-prong-a #:max-onscreen-batches 2 #:max-offscreen-batches 1)
+                             (make-order-ledger))))))
+
+   (test-case "Brood Lord AA-umbilical leash holds 9.5..10.0t standoff within <=4.5t of Corruptor/Hydra/Queen/Spore escort"
+     (define z-ths (list (mk-bldg 71001 'hive 32.0 32.0)))
+     ;; 4 Brood Lords exposed at x=112.0, 6 Corruptors back at x=98.0 (14.0t separation > 4.5t!)
+     (define bls-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 71101 i) 'brood-lord 112.0 (+ 99.4 (* 0.4 i)) #:flying? #t #:cd 15.0)))
+     (define corrs-6
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 71201 i) 'corruptor 98.0 (+ 99.0 (* 0.4 i)) #:flying? #t)))
+     (define e-tanks-2
+       (list (mk-unit 71301 'siege-tank-sieged 119.0 99.6)
+             (mk-unit 71302 'siege-tank-sieged 119.0 100.4)))
+     ;; Even with 0 visible AA in sight, OWM knows enemy has Vikings -> umbilical leash activates!
+     (define fp-bl
+       (build-frame-perception 20000 (append bls-4 corrs-6) z-ths e-tanks-2 '()
+                               #:supply-used 110 #:supply-cap 160 #:race 'Zerg))
+     (define near-es-bl
+       (fp-grid-query-radius (frame-perception-enemy-all-grid fp-bl) 112.0 100.0 16.0))
+     (define uvec-owm
+       (brood-lord-aa-umbilical-target-pt
+        fp-bl 112.0 100.0 119.0 100.0 near-es-bl
+        #:ally-units (append bls-4 corrs-6)
+        #:owm-unit-counts (hasheq 'viking 5)
+        #:cooldown-frames 15.0))
+     (check-not-false uvec-owm "OWM Viking count activates Brood Lord AA-umbilical leash")
+     (check-true (vector-ref uvec-owm 4) "Exposed Brood Lord (>4.5t ahead of Corruptors) flags needs-move?")
+     (check-true (<= (d2 (vector-ref uvec-owm 0) (vector-ref uvec-owm 1)
+                         (vector-ref uvec-owm 2) (vector-ref uvec-owm 3))
+                     4.501)
+                 "Clamped Brood Lord destination is strictly <=4.5t from Corruptor AA escort centroid")
+
+     ;; When Corruptor/Hydra escort is in combat position at x=106.0 vs enemy Stalkers at x=112.0:
+     ;; 9.75t standoff from x=112.0 is x=102.25, which is 3.75t <= 4.5t from x=106.0 AND in 9.5..10.0t standoff!
+     (define hyds-6
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 71251 i) 'hydralisk 106.0 (+ 99.0 (* 0.4 i)))))
+     (define bls-close
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 71151 i) 'brood-lord 104.0 (+ 99.4 (* 0.4 i)) #:flying? #t #:cd 12.0)))
+     (define e-stks-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 71351 i) 'stalker 112.0 (+ 99.4 (* 0.4 i)))))
+     (define fp-bl2
+       (build-frame-perception 20100 (append bls-close hyds-6) z-ths e-stks-4 '()
+                               #:supply-used 110 #:supply-cap 160 #:race 'Zerg))
+     (define es-bl2 (fp-grid-query-radius (frame-perception-enemy-all-grid fp-bl2) 104.0 100.0 16.0))
+     (define uvec-st
+       (brood-lord-aa-umbilical-target-pt
+        fp-bl2 104.0 100.0 112.0 100.0 es-bl2
+        #:ally-units (append bls-close hyds-6)
+        #:cooldown-frames 12.0))
+     (check-not-false uvec-st)
+     (define d-enemy-st (d2 (vector-ref uvec-st 0) (vector-ref uvec-st 1) 112.0 100.0))
+     (define d-escort-st (d2 (vector-ref uvec-st 0) (vector-ref uvec-st 1)
+                             (vector-ref uvec-st 2) (vector-ref uvec-st 3)))
+     (check-true (and (>= d-enemy-st 9.5) (<= d-enemy-st 10.05))
+                 (format "Brood Lord kite standoff (~a) sits in 9.5..10.0t band" d-enemy-st))
+     (check-true (<= d-escort-st 4.501)
+                 (format "Brood Lord kite standoff (~a) stays <=4.5t of Hydralisk escort" d-escort-st)))
+
+   (test-case "Observer AA-safe pocket holds 3.5t (3.0..4.0t) behind frontline vs AA without stealth, shifts +2.0t for stealth, and clamps >= AA_range + 1.75t"
+     (define p-ths-ob (list (mk-bldg 72001 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+     (define front-stks
+       (for/list ([i (in-range 6)])
+         (mk-unit (+ 72101 i) 'stalker 100.0 (+ 99.0 (* 0.4 i)))))
+     (define front-tags (map (lambda (u) (hash-ref u 'id)) front-stks))
+     ;; Observer drifted onto frontline @(100.5, 100.0); enemy Marines (5.0t AA range) @(108.0, 100.0), 0 stealth threats!
+     (define obs-u (mk-unit 72201 'observer 100.5 100.0 #:flying? #t))
+     (define e-mars-4
+       (for/list ([i (in-range 4)])
+         (mk-unit (+ 72301 i) 'marine 108.0 (+ 99.4 (* 0.4 i)))))
+     (define fp-ob1
+       (build-frame-perception 12000 (cons obs-u front-stks) p-ths-ob e-mars-4 '()
+                               #:supply-used 60 #:supply-cap 90 #:race 'Protoss))
+     (define pvec1 (compute-observer-aa-safe-pocket-pt fp-ob1 obs-u 100.0 100.0 1.0 0.0))
+     (check-not-false pvec1)
+     (check-equal? (vector-ref pvec1 2) 'rear-aa-pocket
+                   "No unrevealed stealth + enemy Marine AA <=13t selects 'rear-aa-pocket")
+     (check-true (vector-ref pvec1 3) "Exposed frontline Observer flags needs-move?")
+     (define rear-offset1 (- 100.0 (vector-ref pvec1 0)))
+     (check-true (and (>= rear-offset1 3.0) (<= rear-offset1 4.0))
+                 (format "Observer rear pocket (~at behind frontline) sits in 3.0..4.0t (3.5t) band" rear-offset1))
+     (check-true (>= (d2 (vector-ref pvec1 0) (vector-ref pvec1 1) 108.0 100.0) (+ 5.0 1.75))
+                 "Observer rear pocket is strictly >= Marine_range (5.0) + 1.75t = 6.75t")
+
+     ;; Verify step-squad-micro! emits 'detectors-support batch-move pulling Observer into 3.5t rear pocket!
+     (define reg-ob (make-squad-registry))
+     (for ([t (in-list front-tags)]) (hash-set! (squad-registry-tag-owner reg-ob) t 'main-army))
+     (hash-set! (squad-registry-tag-owner reg-ob) 72201 'detectors-support)
+     (define msq-ob (hash-ref (squad-registry-squads reg-ob) 'main-army))
+     (set-squad-record-state! msq-ob 'stage)
+     (set-squad-record-objective-x! msq-ob 108.0)
+     (set-squad-record-objective-y! msq-ob 100.0)
+     (define bs-ob
+       (step-squad-micro! reg-ob (make-squad-ability-state) fp-ob1
+                          (list (squad-view 'main-army 'stage front-tags #f 100.0 100.0 12.0 #f)
+                                (squad-view 'detectors-support 'stage '(72201) 'main-army 100.5 100.0 1.0 #f))
+                          (make-default-fairplay-tactical-budget
+                           #:frame 12000 #:cam-x 100.0 #:cam-y 100.0 #:camera-fixated? #t
+                           #:focused-squad-id 'main-army #:max-onscreen-batches 4 #:max-offscreen-batches 1)
+                          (make-order-ledger)))
+     (define det-b
+       (findf (lambda (b) (eq? (tactical-command-batch-squad-id b) 'detectors-support)) bs-ob))
+     (check-not-false det-b "step-squad-micro! emits 'detectors-support move to 3.5t rear AA-safe pocket")
+     (check-equal? (tactical-command-batch-kind det-b) 'batch-move)
+     (check-true (<= (tactical-command-batch-target-x det-b) 97.0)
+                 "Observer move target sits >=3.0t behind frontline centroid x=100.0")
+
+     ;; Add unrevealed burrowed Widow Mine (cloak=1) @(106.0, 100.0) + enemy Viking (9.0t AA range) @(108.0, 100.0):
+     ;; Observer shifts toward stealth ('forward-reveal), STILL clamped strictly >= 9.0 + 1.75 = 10.75t from Viking!
+     (define unrev-mine (hash-set* (mk-unit 72401 'widow-mine-burrowed 106.0 100.0) 'cloak 1 'burrowed #t))
+     (define e-viking (mk-unit 72402 'viking 108.0 100.0 #:flying? #t))
+     (define fp-ob2
+       (build-frame-perception 12100 (cons obs-u front-stks) p-ths-ob (list unrev-mine e-viking) '()
+                               #:supply-used 60 #:supply-cap 90 #:race 'Protoss))
+     (define pvec2 (compute-observer-aa-safe-pocket-pt fp-ob2 obs-u 100.0 100.0 1.0 0.0))
+     (check-not-false pvec2)
+     (check-equal? (vector-ref pvec2 2) 'forward-reveal
+                   "Unrevealed burrowed Widow Mine <=13t switches Observer to 'forward-reveal")
+     (check-true (>= (d2 (vector-ref pvec2 0) (vector-ref pvec2 1) 108.0 100.0) (+ 9.0 1.749))
+                 "Even in 'forward-reveal mode, Observer stays strictly outside Viking_range (9.0) + 1.75t = 10.75t"))))
 
 (define fails (run-tests w63-squad-micro-suite))
 (if (= fails 0)

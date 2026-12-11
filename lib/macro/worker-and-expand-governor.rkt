@@ -15,6 +15,7 @@
 ;; =============================================================================
 
 (require (for-syntax racket/base)
+         racket/flonum
          racket/list
          racket/math
          "../../builds/schema.rkt"
@@ -144,7 +145,7 @@
 (define WE-GREEDY-PARITY-ENEMY-BASES  3)      ; pro-data: >= 3 enemy bases marks greedy macro opponent
 (define WE-GREEDY-PARITY-ENEMY-WORKERS 55)    ; pro-data: >= 55 believed enemy workers marks greedy macro opponent
 (define WE-GREEDY-PARITY-MIN-TARGET   68)     ; pro-data: >= 68-worker floor vs greedy 3-base macro opponent
-(define WE-GREEDY-PARITY-MAX-TARGET   74)     ; pro-data: <= 74-worker ceiling matching greedy opponent (+4 cap)
+(define WE-GREEDY-PARITY-MAX-TARGET   72)     ; pro-data: <= 72-worker hard 290-Pro LotV ceiling matching greedy 3b opponent
 
 (define WE-IMMINENT-SPIKE-UPG-SYMS
   (hasheq 'stimpack #t 'combat-shield #t 'combat-shields #t
@@ -943,6 +944,107 @@
          (+ (if (frame-perception? fp) (fp-ally-rich-geyser-count fp) 0)
             (ht-int rdy (string->symbol (string-append (symbol->string geyser-sym) "-rich"))))))
 
+  ;; 0b. Canonical Layer-3 -> Layer-4 Neural Directive (`goal-flow-simplex` + `goal-posture-simplex` + `nabla Phi_theta`)
+  (define (build-fallback-we-goal-features)
+    (define ally-sup-fb (estimate-ally-army-supply input))
+    (define ally-val-fb (estimate-ally-army-value input ally-sup-fb))
+    (define vis-val-fb (if (frame-perception? fp) (exact->inexact (fp-enemy-visible-army-val fp)) 0.0))
+    (define bel-val-fb
+      (max vis-val-fb
+           (exact->inexact (owm-control-signals-believed-army-value sig))
+           (exact->inexact (if sum (opponent-world-summary-believed-total-army-value sum) 0))))
+    (define eb-fb
+      (max 1
+           (owm-estimated-enemy-bases owm)
+           (if sum (opponent-world-summary-confirmed-bases sum) 1)))
+    (define t2-fb
+      (if (> (+ (count-equivalent-structures rdy 'lair)
+                (count-equivalent-structures rdy 'factory)
+                (count-equivalent-structures rdy 'twilight-council)
+                (count-equivalent-structures rdy 'robotics-facility)
+                (count-equivalent-structures rdy 'stargate))
+             0)
+          1.0 0.0)) ; physics: T2 tech unlocked
+    (define t3-fb
+      (if (> (+ (count-equivalent-structures rdy 'hive)
+                (count-equivalent-structures rdy 'armory)
+                (count-equivalent-structures rdy 'fusion-core)
+                (count-equivalent-structures rdy 'ghost-academy)
+                (count-equivalent-structures rdy 'robotics-bay)
+                (count-equivalent-structures rdy 'templar-archive)
+                (count-equivalent-structures rdy 'fleet-beacon))
+             0)
+          1.0 0.0)) ; physics: T3 tech unlocked
+    (define r-upgs-fb (macro-step-input-researched-upgrades input))
+    (make-belief-consistent-goal-features
+     #:race race
+     #:workers workers
+     #:ready-bases (max 1 r-bases)
+     #:ready-geysers r-geysers
+     #:avail-min (resource-ledger-avail-min ledger)
+     #:avail-gas (resource-ledger-avail-gas ledger)
+     #:min-rate-sec (resource-ledger-m-rate-sec ledger)
+     #:gas-rate-sec (resource-ledger-g-rate-sec ledger)
+     #:our-bases (max 1 t-bases)
+     #:enemy-estimated-bases eb-fb
+     #:t2-ready t2-fb
+     #:t3-ready t3-fb
+     #:our-upgrade-count (if (list? r-upgs-fb) (length r-upgs-fb) 0)
+     #:requires-anti-air? (or (owm-control-signals-requires-anti-air? sig)
+                              (and sum (opponent-world-summary-requires-anti-air? sum)))
+     #:ally-army-supply ally-sup-fb
+     #:supply-used (macro-step-input-supply-used input)
+     #:ally-army-val ally-val-fb
+     #:visible-enemy-val vis-val-fb
+     #:believed-enemy-val bel-val-fb
+     #:imminent-enemy-supply (max (owm-control-signals-imminent-reachable-supply sig)
+                                  (if sum (opponent-world-summary-imminent-reachable-supply sum) 0))
+     #:power-spike-active (if (and (pair? r-upgs-fb) (>= ally-sup-fb 20.0)) 1.0 0.0) ; pro-data: researched upgrade + >= 20 army supply
+     #:elapsed-sec sec))
+  (define ledger-ndir-we (ledger-neural-directive ledger))
+  (define eff-ndir-we
+    (cond
+      [(and (goal-activations? goals)
+            (or (not (goal-directive? ledger-ndir-we))
+                (not (eq? (goal-directive-activations ledger-ndir-we) goals))))
+       (define fb-feats
+         (or (and (goal-directive? ledger-ndir-we) (goal-directive-features ledger-ndir-we))
+             (build-fallback-we-goal-features)))
+       (define custom-dir
+         (evaluate-canonical-goal-directive
+          goals
+          #:features fb-feats))
+       (set-ledger-neural-directive! ledger custom-dir)
+       custom-dir]
+      [(goal-directive? ledger-ndir-we) ledger-ndir-we]
+      [(goal-activations? goals)
+       (define custom-dir
+         (evaluate-canonical-goal-directive goals #:features (build-fallback-we-goal-features)))
+       (set-ledger-neural-directive! ledger custom-dir)
+       custom-dir]
+      [else #f]))
+  (define eff-goals-we
+    (cond
+      [(goal-activations? goals) goals]
+      [(goal-directive? eff-ndir-we) (goal-directive-activations eff-ndir-we)]
+      [else #f]))
+  (define fsim-we (and (goal-directive? eff-ndir-we) (goal-directive-flow-simplex eff-ndir-we)))
+  (define psim-we (and (goal-directive? eff-ndir-we) (goal-directive-posture-simplex eff-ndir-we)))
+  (define sp-we   (and (goal-directive? eff-ndir-we) (goal-directive-shadow-prices eff-ndir-we)))
+  (define w-workers-sim (if (and (flvector? fsim-we) (>= (flvector-length fsim-we) 6)) (flvector-ref fsim-we 0) 0.20)) ; governor-param: neutral 6-way worker share
+  (define w-expand-sim  (if (and (flvector? fsim-we) (>= (flvector-length fsim-we) 6)) (flvector-ref fsim-we 1) 0.16)) ; governor-param: neutral 6-way expand share
+  (define w-army-sim    (if (and (flvector? fsim-we) (>= (flvector-length fsim-we) 6)) (flvector-ref fsim-we 2) 0.20)) ; governor-param: neutral 6-way army share
+  (define w-tinf-sim    (if (and (flvector? fsim-we) (>= (flvector-length fsim-we) 6)) (flvector-ref fsim-we 4) 0.15)) ; governor-param: neutral 6-way tech-infra share
+  (define w-tupg-sim    (if (and (flvector? fsim-we) (>= (flvector-length fsim-we) 6)) (flvector-ref fsim-we 5) 0.15)) ; governor-param: neutral 6-way tech-upgrades share
+  (define p-push-sim    (if (and (flvector? psim-we) (>= (flvector-length psim-we) 3)) (flvector-ref psim-we 0) 0.33)) ; governor-param: neutral 3-way push probability
+  (define g-workers-raw (if (goal-activations? eff-goals-we) (goal-activations-workers eff-goals-we) 0.80)) ; governor-param: default 0.80 worker activation
+  (define g-expand-raw  (if (goal-activations? eff-goals-we) (goal-activations-expand eff-goals-we) 0.55))  ; governor-param: default 0.55 expand activation
+  (define g-push-raw    (if (goal-activations? eff-goals-we) (goal-activations-push eff-goals-we) 0.45))    ; governor-param: default 0.45 push activation
+  (define g-hold-raw    (if (goal-activations? eff-goals-we) (goal-activations-hold eff-goals-we) 0.45))    ; governor-param: default 0.45 hold activation
+  (define sp-workers-we (if (hash? sp-we) (exact->inexact (hash-ref sp-we 'workers 0.0)) 0.0))
+  (define sp-army-we    (if (hash? sp-we) (exact->inexact (hash-ref sp-we 'army-parity 0.0)) 0.0))
+  (define neural-combat-tech-share (+ w-army-sim w-tinf-sim w-tupg-sim))
+
   ;; 1. OWM Arrival Safety Floor (`S_safe`) & Continuous Situation Regime Inference
   (define ally-army-sup (estimate-ally-army-supply input))
   (define ally-val-est (estimate-ally-army-value input ally-army-sup))
@@ -1311,9 +1413,39 @@
      sec owm-present? enemy-conf-bases-we enemy-confirmed-t23-cnt
      enemy-prod-stale-sec enemy-owm-prod-cnt scouted-enemy-main-we?
      enemy-third-pro-sec cap-air-turtle-regime? forced-p-pre))
+  ;; W70-P0-2: Safe-OWM Early Zerg Macro Window (2:15..4:30 / 135..270s):
+  ;; When OWM confirms standard opponent macro (<= 1 1-base prod / <= 2 2-base prod, 0 proxy/rush/breach,
+  ;; < 0.35 rush threat, < 600 believed army, and healthy goal-cortex econ+expand share), suppress
+  ;; unconfirmed fog W*=25 down-clamping so Zerg paces smoothly to 31..34 Drones & 3 Hatcheries by 4:00,
+  ;; while snapping immediately to W68's survival floor if OWM detects any aggression.
+  (define zerg-safe-early-owm-macro-pre?
+    (and (eq? race 'Zerg)
+         (>= sec 135.0) ; pro-data: 2:15 (135s) post-Natural Zerg 2-to-3-base Drone ramp onset
+         (<= sec 270.0) ; pro-data: 4:30 (270s) early Zerg 3-Hatchery 32..36 Drone benchmark ceiling
+         (not worker-rush-confirmed?)
+         (not confirmed-early-proxy-or-rush?)
+         (not under-attack?)
+         (<= home-val-18 0.0) ; physics: 0.0 inner-18t combat value confirms unbreached mineral lines
+         (< home-val-34 BO-HOME-THREAT-VAL-34)
+         (< home-combat-sup-36 WE-UNBREACHED-NAT-MAX-COMBAT)
+         (not enemy-stopped-exp?)
+         (<= proxy-p 0.0)
+         (< raw-owm-rush-floor 0.35) ; governor-param: < 0.35 OWM rush posterior confirms safe macro opening
+         (<= enemy-prim-prod (if (>= enemy-est-bases 2) 2 1)) ; pro-data: <= 1 normal 1-base prod (<= 2 on >=2 bases)
+         (<= enemy-owm-prod-cnt (if (>= enemy-est-bases 2) 2 1)) ; pro-data: <= 1 total 1-base prod facility
+         (< bel-enemy-val-raw WE-EARLY-SURVIVAL-MIN-THREAT)
+         (< owm-raider-val 250.0) ; physics: < 250 raider value excludes multi-Reaper/Adepts/Lings raid
+         (< imm-enemy-sup 4.0) ; physics: < 4.0 imminent enemy combat supply
+         (not (memq forced-p-pre '(defend-worker-rush defend-rush cheese-commit)))
+         (let ([pb-pre (and (bo-front-result? bo-front) (bo-front-result-active-playbook bo-front))])
+           (not (and (bo-playbook? pb-pre) (bo-playbook-cheese-meta pb-pre))))
+         (or (not eff-goals-we)
+             (and (>= g-workers-raw WE-GOAL-WORKER-FLOOR)
+                  (>= (+ w-workers-sim w-expand-sim) 0.14))))) ; governor-param: >= 0.14 combined simplex econ+expand share
   (define epistemic-unseen-prod-caution
     (if (and owm-present?
              (not cap-air-turtle-regime?)
+             (not zerg-safe-early-owm-macro-pre?)
              (>= sec 210.0) ; pro-data: >= 3:30 opening scout expiry timing window
              (<= sec 380.0) ; pro-data: <= 6:20 1-to-2-base unseen flood arrival window
              (<= enemy-conf-bases-we 2) ; pro-data: <= 2 confirmed enemy bases
@@ -1534,6 +1666,10 @@
     (or (<= r-bases 3) ; pro-data: <= 3 bases early/midgame rush defense window
         (< sec 600.0) ; pro-data: < 10:00 midgame timing window (outer >38t already filtered by fp-inner-home-threat-values)
         (>= home-val-34 BO-HOME-THREAT-VAL-34))) ; physics: >= 175 combat value within 34t of inner <=38t home bases
+  (define neural-hold-override?
+    (and (goal-activations? eff-goals-we)
+         (>= g-hold-raw 0.72) ; governor-param: >= 0.72 neural hold head requests defensive consolidation
+         (< g-push-raw 0.28))) ; governor-param: < 0.28 suppressed push head inhibits premature counter-timing
   (define posture
     (cond
       [(eq? forced-p 'defend-worker-rush) 'defend-worker-rush]
@@ -1565,17 +1701,22 @@
       [(and (not pre-spike-hold-active?)
             (not attrition-bleeding-breaker?)
             (or (and (not econ-lead-consolidating?)
-                     (goal-activations? goals)
+                     (goal-activations? eff-goals-we)
                      (> bel-enemy-sup 0.0)
-                     (>= (goal-activations-push goals) 0.56) ; governor-param: >= 0.56 neural push activation timing
-                     (>= ally-army-sup (max 24.0 (* 1.20 bel-enemy-sup)))) ; pro-data: >= 24 supply & >= 1.20x army lead
-                (and (>= workers 40)                         ; pro-data: >= 40 workers mature 2-3 base timing
+                     (or (and (>= g-push-raw 0.56) ; governor-param: >= 0.56 neural push activation timing
+                              (>= ally-army-sup (max 24.0 (* 1.20 bel-enemy-sup)))) ; pro-data: >= 24 supply & >= 1.20x army lead
+                         (and (>= g-push-raw 0.74) ; governor-param: >= 0.74 strong neural push timing spike
+                              (>= p-push-sim 0.55) ; governor-param: >= 0.55 posture-simplex push dominance
+                              (>= ally-army-sup (max 22.0 (* 0.95 bel-enemy-sup)))))) ; pro-data: >= 22 supply & >= 0.95x parity on active spike
+                (and (not neural-hold-override?)
+                     (>= workers 40)                         ; pro-data: >= 40 workers mature 2-3 base timing
                      (> bel-enemy-sup 0.0)
                      (>= ally-army-sup
                          (max 36.0
                               (* (if econ-lead-consolidating? 1.55 1.35) ; pro-data: consolidate econ lead until >= 1.55x lead
                                  (max 16.0 bel-enemy-sup)))))
-                (and (not econ-lead-consolidating?)
+                (and (not neural-hold-override?)
+                     (not econ-lead-consolidating?)
                      (>= net-workers-killed-diff 8) ; pro-data: >= 8 net worker kills punish window when army leads
                      (> bel-enemy-sup 0.0)
                      (>= ally-army-sup (max 24.0 (* 1.25 bel-enemy-sup)))) ; pro-data: >= 24 supply & >= 1.25x army lead
@@ -1602,6 +1743,11 @@
   (define early-survival-deficit?
     (and early-survival-active?
          (< ally-val-est early-survival-val-floor)))
+  (define zerg-safe-early-owm-macro?
+    (and zerg-safe-early-owm-macro-pre?
+         (not early-survival-deficit?)
+         (not active-base-perim-rush-threat?)
+         (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))))
   (define threat-covered?
     (and (not early-survival-deficit?)
          (>= ally-army-sup (* 0.85 s-safe)) ; governor-param: >= 0.85x safety supply parity
@@ -1701,10 +1847,21 @@
   (define sat-ratio
     (/ (exact->inexact workers)
        (exact->inexact (max 1 (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases))))))
-  (define eff-sat-thresh
+  (define neural-proactive-expand-pre?
+    (and eff-ndir-we
+         (>= t-bases 2)
+         (not early-survival-deficit?)
+         (not active-base-perim-rush-threat?)
+         (>= g-expand-raw 0.72) ; governor-param: >= 0.72 strong neural expand head activation
+         (>= w-expand-sim 0.20))) ; governor-param: >= 0.20 conserved 6-way simplex expand share
+  (define base-eff-sat-thresh
     (if (or map-pinned? cap-air-turtle-regime? econ-lead-consolidating?)
         WE-PINNED-SAT-THRESH
         WE-STANDARD-SAT-THRESH))
+  (define eff-sat-thresh
+    (if neural-proactive-expand-pre?
+        (max 0.62 (- base-eff-sat-thresh 0.12)) ; governor-param: -0.12 saturation threshold acceleration under strong neural expand drive
+        base-eff-sat-thresh))
   (define sat-expand-due?
     (and (>= r-bases 1)
          (= pend-bases 0)
@@ -1772,8 +1929,8 @@
              (and (>= (- (resource-ledger-avail-min ledger) larva-spend-headroom) 400) ; physics: >= 400M funded CC with saturated 2 bases
                   (>= workers (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max 1 r-bases)))))
          (< (macro-step-input-supply-used input) SC2-MAX-SUPPLY))) ; sc2-constant: < 200 max supply
-  ;; W58-P1-4D (#5185277): Ensure unbreached Zerg on 2 Hatcheries (especially post-vc bailout/graduation)
-  ;; places its 3rd Hatchery promptly (<= 4:30) once >= 26 Drones or >= 4:00 post-bailout when safe at home.
+  ;; W58-P1-4D (#5185277) + W70-P0-2: Ensure unbreached Zerg on 2 Hatcheries places its 3rd Hatchery
+  ;; promptly (at >= 24 Drones & >= 2:40 when OWM confirms safe macro, or >= 26 Drones / >= 4:00 post-bailout).
   (define unbreached-zerg-3rd-hatch-due?
     (and (eq? race 'Zerg)
          (= t-bases 2)
@@ -1788,7 +1945,10 @@
                   (or (not timing-hold-active?)
                       (>= ally-army-sup (max 8.0 (* 0.55 s-safe))))) ; governor-param: >= 0.55x parity or no timing hold
              (>= ally-army-sup (max 10.0 (* 0.85 s-safe)))) ; governor-param: >= 0.85x parity unlocks 3rd Hatch even vs stalled enemy
-         (or (and (>= workers WE-ZERG-3RD-HATCH-MIN-DRONES)
+         (or (and zerg-safe-early-owm-macro?
+                  (>= workers 24) ; pro-data: >= 24 Drones under confirmed safe OWM starts 3rd Hatchery on tempo
+                  (>= frame 3584)) ; pro-data: >= 2:40 (3584f) LotV Pro 3rd Hatchery timing
+             (and (>= workers WE-ZERG-3RD-HATCH-MIN-DRONES)
                   (or graduated-early-pressure?
                       (>= frame WE-ZERG-3RD-HATCH-EARLY-FRAME)))
              (and graduated-early-pressure?
@@ -1819,6 +1979,39 @@
              enemy-est-bases
              (if late-patches-below-60pct? (add1 t-bases) t-bases))
         1))
+  ;; W70-P0-2: Layer-3 -> Layer-4 Neural Expansion Delegation (`goal-activations-expand` + `goal-flow-simplex`):
+  ;; Defer non-emergency 3rd/4th+ expansions when neural cortex demands immediate army/tech/upgrade timing
+  ;; spike (preventing unconditional 400M/300M `B*` locks from starving combat & tech queues!).
+  (define net-avail-min-we (- (resource-ledger-avail-min ledger) larva-spend-headroom))
+  (define explicit-neural-expand-inhibit?
+    (and (< g-expand-raw 0.18) ; governor-param: < 0.18 strong neural expand inhibition during timing/defense spike
+         (< w-expand-sim 0.06) ; governor-param: < 0.06 conserved 6-way simplex expand share
+         (>= neural-combat-tech-share 0.68))) ; governor-param: >= 0.68 combined army+tech+upgrade simplex share
+  (define outnumbered-ahead-expand-spike?
+    (and (not unbreached-terran-3rd-cc-due?)
+         (not unbreached-zerg-3rd-hatch-due?)
+         (>= t-bases (max 2 (inexact->exact (ceiling enemy-est-bases)))) ; physics: already equal or ahead in base count on >= 2 bases
+         (>= bel-enemy-val-raw 1500.0) ; pro-data: >= 1500 midgame believed enemy army value
+         (< ally-val-est (* 0.85 bel-enemy-val-raw)) ; governor-param: < 0.85x army value deficit defers greedy extra base ahead of opponent
+         (< net-avail-min-we 650) ; governor-param: >= 650M surplus mineral float allows concurrent expand
+         (< w-expand-sim 0.11) ; governor-param: < 0.11 conserved 6-way simplex expand share
+         (>= neural-combat-tech-share 0.78))) ; governor-param: >= 0.78 combined army+tech+upgrade simplex share
+  (define neural-defer-expand?
+    (and eff-ndir-we
+         (>= t-bases 2) ; physics: never defer 1-base Natural expansion
+         (or handoff-active? (>= t-bases 3)) ; pro-data: preserve declarative opening 3rd-base BO steps pre-handoff
+         (not econ-lead-consolidating?)
+         (or (not unbreached-terran-3rd-cc-due?)
+             (and explicit-neural-expand-inhibit? (< net-avail-min-we 400))) ; physics: < 400M unfunded 3rd CC yields to explicit < 0.18 neural timing spike
+         (or (not unbreached-zerg-3rd-hatch-due?)
+             (and explicit-neural-expand-inhibit? (< net-avail-min-we 300))) ; physics: < 300M unfunded 3rd Hatch yields to explicit < 0.18 neural timing spike
+         (not mined-out-emergency-expand?)
+         (not patch-halving-due?)
+         (not late-patches-below-60pct?)
+         (not cap-air-turtle-regime?)
+         (< net-avail-min-we 850) ; governor-param: >= 850M surplus mineral float allows concurrent expand
+         (or explicit-neural-expand-inhibit?
+             outnumbered-ahead-expand-spike?)))
   (define desired-bases-unclamped0
     (max 1
          pro-bases
@@ -1827,6 +2020,7 @@
          late-parity-target-bases
          (if (or unbreached-terran-3rd-cc-due? unbreached-zerg-3rd-hatch-due?) 3 1)
          (if threat-covered? owm-match-bases 1)
+         (if (and neural-proactive-expand-pre? threat-covered?) (add1 t-bases) 1)
          (if (or mined-out-emergency-expand? patch-halving-due? sat-expand-due? bank-surge-due?)
              (add1 t-bases)
              t-bases)))
@@ -1913,6 +2107,9 @@
             (not late-expansion-parity-due?)
             (< (- (resource-ledger-avail-min ledger) larva-spend-headroom) WE-DUAL-EXPAND-BANK-MIN))
        (max 3 t-bases)]
+      [(and neural-defer-expand?
+            (> desired-bases-unclamped0 t-bases))
+       t-bases]
       [else desired-bases-unclamped0]))
 
   ;; Law D: Enforce facility backbone starting at `B* >= 3` (`>= 3` combat facilities in P/T),
@@ -1993,8 +2190,9 @@
         (>= (resource-ledger-avail-min ledger) WE-DUAL-EXPAND-BANK-MIN)))
   (define b4-drain-ok?
     (>= b4-fac-drain-sec
-        (* 0.75 (+ (resource-ledger-m-rate-sec ledger)
-                   (resource-ledger-g-rate-sec ledger))))) ; governor-param: >= 0.75x income-matched facility drain
+        (* (if neural-proactive-expand-pre? 0.62 0.75) ; governor-param: >= 0.75x facility drain (0.62x under strong neural expand drive with >= 6 facs)
+           (+ (resource-ledger-m-rate-sec ledger)
+              (resource-ledger-g-rate-sec ledger)))))
   (define owm-enemy-army-p50-we
     (let ([owm-v (max bel-enemy-val-raw (* 75.0 bel-enemy-sup))]) ; physics: ~75 val/sup believed enemy army
       (if (>= owm-v 600.0) ; physics: >= 600 believed enemy army confirms non-blind OWM estimate
@@ -2065,28 +2263,65 @@
                  (>= ally-army-sup
                      (* (if (<= enemy-est-bases 3) 0.85 0.70) ; governor-param: >= 0.85x parity vs <=3b timing flood, >= 0.70x vs 4+b
                         bel-enemy-sup))))))
+  ;; W70-P0-2: Moderate 5th/6th Base Bloat Past 9:00 (12096f):
+  ;; Once 4 bases exist (`t-bases >= 4`), require either genuine mineral-patch depletion
+  ;; (`active_saturated_bases < 3.5`), passive capital-air turtle / >= 1200M bank surge, OR high
+  ;; `goal-flow-simplex` expand drive + (`>= 150` supply or healthy >= 56-sup army parity) before
+  ;; taking 5th/6th bases, channeling 8:00..12:00 income into hitting 190+ max-out 2 minutes faster!
+  (define active-saturated-bases-we
+    (/ (exact->inexact optimal-live-mineral-slots)
+       (exact->inexact SC2-IDEAL-WORKERS-PER-MINERAL-LINE)))
+  (define neural-high-expand-drive?
+    (if eff-ndir-we
+        (or (>= w-expand-sim 0.16) ; governor-param: >= 0.16 conserved 6-way simplex expand share
+            (>= g-expand-raw 0.56)) ; governor-param: >= 0.56 neural expand head activation
+        #t))
+  (define post9m-5th6th-moderation-ok?
+    (or (< frame 12096) ; pro-data: < 9:00 (12096f) standard opening/midgame curve
+        (< t-bases 4)   ; pro-data: moderation applies strictly to starting 5th/6th+ bases once 4 bases exist
+        (< active-saturated-bases-we 3.5) ; pro-data: < 3.5 active saturated bases (< 56 mineral slots) needs replacement 5th/6th
+        patch-halving-due?
+        late-patches-below-60pct?
+        mined-out-emergency-expand?
+        cap-air-turtle-regime?
+        b5-bank-escape?
+        (and sat-expand-due?
+             (> (macro-step-input-mineral-harvesters input) optimal-live-mineral-slots) ; physics: strictly over-saturated mineral lines (>16/base) require overflow 5th/6th base
+             (>= g-expand-raw 0.38)) ; governor-param: >= 0.38 non-inhibited neural expand activation
+        (and (eq? race 'Zerg)
+             (= t-bases 4) ; pro-data: >= 11:00 Zerg 5th macro Hatchery vs >= 4-base opponent once >= 52 army supply & parity met
+             (>= frame 14784) ; pro-data: >= 11:00 (14784f) late-game Zerg 5th-Hatchery benchmark
+             (>= enemy-est-bases 4)
+             (>= g-expand-raw 0.38) ; governor-param: >= 0.38 non-inhibited neural expand activation
+             b5-army-parity-ok?
+             (>= ally-army-sup 52.0))
+        (and neural-high-expand-drive?
+             (or (>= (macro-step-input-supply-used input) 150) ; pro-data: >= 150 supply maxout push unlocks 5th/6th base
+                 (and b5-army-parity-ok? (>= ally-army-sup 56.0)))))) ; pro-data: >= 56 standing army supply with parity + neural expand drive
   (define b5-unlocked?
-    (or (and (eq? race 'Zerg) b4-unlocked? threat-covered?) ; physics: Zerg Hatcheries scale Larva production directly once home threat covered
-        mined-out-emergency-expand?
-        b5-bank-escape?
-        (and late-expansion-parity-due?
-             b4-unlocked?
-             (or (eq? race 'Zerg) (>= have-prod-slots-b5 6))) ; pro-data: >= 6 production slots unlocks 5th base parity past 8:00
-        (and b4-patches-low?
-             (or (eq? race 'Zerg) (>= have-prod-slots-b5 8))) ; pro-data: >= 8 production slots required before P/T 5th base
-        (and b4-unlocked?
-             (>= have-prod-slots-b5 8) ; pro-data: >= 8 production slots required before P/T 5th base
-             b5-army-parity-ok?)))
+    (and post9m-5th6th-moderation-ok?
+         (or (and (eq? race 'Zerg) b4-unlocked? threat-covered?) ; physics: Zerg Hatcheries scale Larva production directly once home threat covered
+             mined-out-emergency-expand?
+             b5-bank-escape?
+             (and late-expansion-parity-due?
+                  b4-unlocked?
+                  (or (eq? race 'Zerg) (>= have-prod-slots-b5 6))) ; pro-data: >= 6 production slots unlocks 5th base parity past 8:00
+             (and b4-patches-low?
+                  (or (eq? race 'Zerg) (>= have-prod-slots-b5 8))) ; pro-data: >= 8 production slots required before P/T 5th base
+             (and b4-unlocked?
+                  (>= have-prod-slots-b5 8) ; pro-data: >= 8 production slots required before P/T 5th base
+                  b5-army-parity-ok?))))
   (define b6-unlocked?
-    (or (and (eq? race 'Zerg) b5-unlocked?)
-        mined-out-emergency-expand?
-        b5-bank-escape?
-        (and late-expansion-parity-due?
-             b5-unlocked?
-             (or (eq? race 'Zerg) (>= have-prod-slots-b5 8))) ; pro-data: >= 8 production slots unlocks 6th+ base parity past 8:00
-        (and b5-unlocked?
-             (or cap-air-turtle-regime?
-                 (>= have-prod-slots-b5 10))))) ; pro-data: >= 10 production slots required before P/T 6th+ non-turtle base
+    (and post9m-5th6th-moderation-ok?
+         (or (and (eq? race 'Zerg) b5-unlocked?)
+             mined-out-emergency-expand?
+             b5-bank-escape?
+             (and late-expansion-parity-due?
+                  b5-unlocked?
+                  (or (eq? race 'Zerg) (>= have-prod-slots-b5 8))) ; pro-data: >= 8 production slots unlocks 6th+ base parity past 8:00
+             (and b5-unlocked?
+                  (or cap-air-turtle-regime?
+                      (>= have-prod-slots-b5 10)))))) ; pro-data: >= 10 production slots required before P/T 6th+ non-turtle base
   (define desired-bases-raw
     (cond
       [(and (>= desired-bases-unclamped 3) (not b3-unlocked?))
@@ -2386,9 +2621,12 @@
         4 ; physics: +2 workers per base on 2 bases (38 + 4 = 42)
         0))
   (define zerg-morph-lead
-    (if (and (eq? race 'Zerg) handoff-active? (not timing-hold-active?))
-        3.0 ; physics: 3-Drone structure-morph replacement buffer
-        0.0))
+    (cond
+      [(and (eq? race 'Zerg) zerg-safe-early-owm-macro?)
+       (if (>= t-bases 2) 4.0 3.0)] ; physics: 3..4-Drone pre-handoff structure-morph buffer for Pool/Extractors/3rd Hatchery
+      [(and (eq? race 'Zerg) handoff-active? (not timing-hold-active?))
+       3.0] ; physics: 3-Drone structure-morph replacement buffer
+      [else 0.0]))
   (define confirmed-timing-hold?
     (and (> base-w-timing-regime 0.0) (not threat-covered?)))
   (define active-rush-threat?
@@ -2564,14 +2802,19 @@
                                                #:situation 'post-pressure-catchup
                                                #:quantile 'p50))]
       [else pro-w-macro]))
+  (define zerg-safe-owm-w-ramp
+    (if zerg-safe-early-owm-macro?
+        (+ 23.0 (* 10.5 (clamp-fl (/ (- sec 135.0) 105.0) 0.0 1.0))) ; pro-data: 23.0@2:15 -> 33.5@4:00 LotV Pro 3-base Zerg Drone ramp
+        0.0))
   ;; Avoid 0s->120s linear-interpolation worker pause before 2:10 during opening BO ramp
   (define pro-w
-    (if (and (not handoff-active?)
-             (not cheese-meta)
-             (not (eq? posture 'defend-rush))
-             (< frame 2912)) ; pro-data: < 2:10 opening continuous worker ramp
-        (max pro-w0 (+ 2.0 (pro-target-workers-at race enemy-race 2688))) ; pro-data: 2:00 knot + morph margin
-        pro-w0))
+    (max zerg-safe-owm-w-ramp
+         (if (and (not handoff-active?)
+                  (not cheese-meta)
+                  (not (eq? posture 'defend-rush))
+                  (< frame 2912)) ; pro-data: < 2:10 opening continuous worker ramp
+             (max pro-w0 (+ 2.0 (pro-target-workers-at race enemy-race 2688))) ; pro-data: 2:00 knot + morph margin
+             pro-w0)))
   (define bo-w-cap
     (cond
       [(and (eq? posture 'cheese-commit) cheese-meta (not handoff-cap-expired?))
@@ -2581,9 +2824,9 @@
             (not handoff-cap-expired?))
        (bo-handoff-spec-worker-cap handoff)]
       [else #f]))
-  ;; W57-P1-5B: When unbreached on >= 4 bases against a confirmed >= 5-base (or >= 74-worker)
-  ;; hyper-macro opponent, stretch continuous physical saturation smoothly up to 80..85 workers
-  ;; (preserving 115..120 supply headroom for high-tech army below 180/200).
+  ;; W70-P0-2: Align late-game worker ceiling with our 290-Pro LotV empirical curve
+  ;; (Pro median 64..67, hard ceiling 68..72 workers across all 3 races -- NEVER bloating
+  ;; to 80..85 workers that delete 16 combat supply at max-out, while preserving W69's 68..72 greedy-3b parity!).
   (define hyper-macro-enemy?
     (or (>= enemy-est-bases WE-HYPER-MACRO-ENEMY-BASES)
         (>= enemy-est-workers WE-HYPER-MACRO-ENEMY-WORKERS)))
@@ -2593,28 +2836,21 @@
          (not under-attack?)
          (not (memq posture '(defend-worker-rush defend-rush cheese-commit)))
          (>= t-bases WE-HYPER-MACRO-OWN-MIN-BASES)
-         (< (macro-step-input-supply-used input) 180))) ; physics: < 180/200 preserves 115..120 high-tech army supply
-  (define hyper-macro-stretch-t
-    (if hyper-macro-stretch-active?
-        (clamp-fl
-         (max (/ (exact->inexact (- enemy-est-bases WE-HYPER-MACRO-ENEMY-BASES)) 3.0) ; governor-param: 5..8 enemy bases ramp
-              (/ (exact->inexact (- enemy-est-workers WE-HYPER-MACRO-ENEMY-WORKERS)) 20.0)) ; governor-param: 74..94 enemy workers ramp
-         0.0 1.0)
-        0.0))
+         (< (macro-step-input-supply-used input) 180))) ; physics: < 180/200 preserves 128..134 high-tech combat supply
   (define base-race-macro-cap
     (case race
-      [(Zerg)    76] ; pro-data: Zerg macro worker cap (<= 78 ceiling)
-      [(Protoss) 70] ; pro-data: Protoss macro worker cap (<= 72 ceiling)
-      [else      66])) ; pro-data: Terran macro worker cap (<= 68 ceiling, MULE-adjusted)
+      [(Zerg)    72] ; pro-data: 290-Pro LotV Zerg worker ceiling (median 67, hard cap 72)
+      [(Protoss) 70] ; pro-data: 290-Pro LotV Protoss worker ceiling (median 66, hard cap 70..72)
+      [else      66])) ; pro-data: 290-Pro LotV Terran worker ceiling (median 64, MULE-adjusted 66..68)
   (define race-macro-cap
     (cond
+      [greedy-macro-parity-active?
+       (min 72 (max base-race-macro-cap greedy-macro-parity-target-w))] ; pro-data: W69 68..72 greedy-3b parity ceiling
       [hyper-macro-stretch-active?
        (case race
-         [(Zerg)    (+ 82 (inexact->exact (round (* 3.0 hyper-macro-stretch-t))))] ; pro-data: 82..85w hyper-macro Zerg stretch (115..118 army supply)
-         [(Protoss) (+ 80 (inexact->exact (round (* 4.0 hyper-macro-stretch-t))))] ; pro-data: 80..84w hyper-macro Protoss stretch (116..120 army supply)
-         [else      (+ 80 (inexact->exact (round (* 3.0 hyper-macro-stretch-t))))])] ; pro-data: 80..83w hyper-macro Terran stretch (117..120 army supply)
-      [greedy-macro-parity-active?
-       (max base-race-macro-cap greedy-macro-parity-target-w)]
+         [(Zerg)    72] ; pro-data: 72-Drone hard Zerg ceiling vs >= 5-base hyper-macro opponent
+         [(Protoss) 72] ; pro-data: 72-Probe hard Protoss ceiling vs >= 5-base hyper-macro opponent
+         [else      68])] ; pro-data: 68-SCV MULE-adjusted Terran ceiling vs >= 5-base hyper-macro opponent
       [else base-race-macro-cap]))
   (define raw-end-w-cap
     (compute-endgame-worker-cap
@@ -2634,8 +2870,6 @@
     (cond
       [(and (>= (macro-step-input-supply-used input) 180) (>= workers 54)) ; physics: >=180/200 near-maxout army with >=54w preserves late-game army/splash headroom
        (min race-macro-cap workers)]
-      [hyper-macro-stretch-active?
-       race-macro-cap]
       [(or (>= frame 14784) ; pro-data: >= 11:00 endgame worker shedding window
            (>= (macro-step-input-supply-used input) 192)) ; physics: >= 192 maxout supply pinch
        (min race-macro-cap
@@ -2770,7 +3004,7 @@
                     (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
                     (* 2 rich-geysers)))) ; physics: pause P/T oversaturation/pretrain extra workers until standing army meets >= 0.70x floor
         race-macro-cap))
-  (define w-star
+  (define raw-w-star
     (max SC2-STARTING-WORKERS
          (min (or bo-w-cap race-macro-cap)
               besieged-w-cap
@@ -2779,6 +3013,35 @@
               end-w-cap
               eff-pro-ceil
               (+ w-phys w-buf))))
+  ;; W70-P0-2: Layer-3 -> Layer-4 Neural Worker Target Delegation (`workers` head + `w-workers` simplex + `nabla Phi_theta`):
+  ;; Above the 38-worker 2-base safety backbone (preserving W62's <38..42w transient scout-ping protection and W69's
+  ;; greedy-macro parity floor unless workers head is strongly suppressed < 0.25), continuously modulate `W*` by `-6..+3`.
+  (define w62-protected-tempo-backbone?
+    (and unbreached-tempo-window?
+         (or (< workers 38) ; pro-data: < 38w 2-base saturation backbone protected from transient early scout dips
+             (and (eq? posture 'defend-rush) (< workers 44))))) ; pro-data: W62 < 44w 3-base transient defend-rush continuity
+  (define neural-w-star-delta
+    (if (and eff-ndir-we
+             (>= raw-w-star 40) ; pro-data: >= 40w post-2-base saturation delegates target pacing to goal-cortex
+             (not timing-hold-active?)
+             (not (memq posture '(defend-rush defend-worker-rush cheese-commit)))
+             (not w62-protected-tempo-backbone?)
+             (not (and greedy-macro-parity-active? (>= g-workers-raw 0.25))))
+        (let ([w-drive (+ (* 0.65 (- g-workers-raw 0.55)) ; governor-param: centered workers head sensitivity
+                          (* 1.45 (- w-workers-sim 0.18)) ; governor-param: 6-way conserved flow-simplex worker share sensitivity
+                          (* 0.80 sp-workers-we))])       ; governor-param: analytical worker shadow-price sensitivity
+          (inexact->exact (round (clamp-fl (* 10.0 w-drive) -6.0 3.0)))) ; governor-param: -6..+3 neural W* modulation
+        0))
+  (define w-star
+    (if (= neural-w-star-delta 0)
+        raw-w-star
+        (min (or bo-w-cap race-macro-cap)
+             besieged-w-cap
+             zerg-defend-rush-outgunned-w-cap
+             early-survival-w-cap
+             end-w-cap
+             (+ w-phys w-buf)
+             (max 38 (+ raw-w-star neural-w-star-delta))))) ; pro-data: >= 38w 2-base mineral+gas floor preserved under neural trim
 
   ;; Continuous Neural Larva Split (`zerg-worker-frac` in [0.0, 1.0])
   (define zerg-acute-breach?
@@ -2816,6 +3079,9 @@
          (not confirmed-timing-hold?)
          (not zerg-gas-bank-flush-due?)
          (< workers peaceful-drone-surge-cap)
+         (or (< workers 24) ; pro-data: < 24w 1.5-base opening Drone ramp
+             (not eff-goals-we)
+             (>= g-workers-raw WE-GOAL-WORKER-FLOOR)) ; governor-param: >= 24w yields 1.0 override when neural cortex inhibits workers
          (or (< imm-enemy-sup 4.0) ; physics: < 4 reachable enemy supply = passive opening/natural posture
              zerg-unpressured-early-macro?)
          (>= ally-army-sup (max 6.0 (if zerg-unpressured-early-macro? (* 0.85 s-safe) s-safe))))) ; pro-data: >= 6 standing army supply & safety floor covered
@@ -2832,8 +3098,12 @@
                  (* SC2-IDEAL-WORKERS-PER-GEYSER (min 4 r-geysers))
                  (if (>= t-bases 3) 6 0))))) ; physics: 2 mineral lines (32) + active geysers + 3rd Hatch transfer lead
   (define raw-goal-larva-frac
-    (if (goal-activations? goals)
-        (goal-larva-worker-fraction goals)
+    (if (goal-activations? eff-goals-we)
+        (let* ([hlf (goal-larva-worker-fraction eff-goals-we)]
+               [slf (if fsim-we
+                        (/ w-workers-sim (max 1e-6 (+ w-workers-sim w-army-sim)))
+                        hlf)])
+          (clamp-fl (+ (* 0.60 hlf) (* 0.40 slf)) 0.0 1.0)) ; governor-param: 60/40 blend of cubic larva head & conserved flow-simplex worker/army ratio
         0.75)) ; governor-param: default 0.75 Drone Larva share when goals omitted
   (define zerg-worker-frac
     (cond
@@ -2846,9 +3116,13 @@
          [(and (< surv-ratio 0.35) (>= workers 20)) 0.0] ; physics: severe <0.35x survival floor collapse routes 100% Larvae to army
          [(< surv-ratio 0.70) (min 0.25 raw-goal-larva-frac)] ; governor-param: <0.70x survival floor deficit caps Drone Larva share <= 0.25
          [else (min 0.35 raw-goal-larva-frac)])] ; governor-param: approaching survival floor caps Drone Larva share <= 0.35
+      [(and zerg-safe-early-owm-macro?
+            (< workers 35)) ; pro-data: 2:15..4:30 safe-OWM Zerg ramps smoothly to 31..34 Drones & 3 Hatcheries by 4:00
+       (max (if (< imm-enemy-sup 2.0) 0.88 0.82) raw-goal-larva-frac)] ; governor-param: >= 0.82..0.88 Drone Larva share under safe OWM
       [(or (and (not handoff-active?)
                 (not under-attack?)
                 (< imm-enemy-sup 4.0)
+                (or (< workers 24) (not eff-goals-we) (>= g-workers-raw WE-GOAL-WORKER-FLOOR)) ; pro-data: < 24w opening or healthy neural worker drive
                 (< workers peaceful-drone-surge-cap)) ; physics: < 4 supply peaceful opening up to Drone benchmark
            zerg-peaceful-droning?)
        1.0]
@@ -3168,9 +3442,13 @@
             (when vc-terran-post-bailout-nat-due?
               (ledger-reserve! ledger (struct-copy ledger-request exp-req [controller 'bo]))))))))
 
-  ;; W66-P1-4 (#5190069): Also evict any pre-existing Stage-2 BO expansion reservation (command-center/nexus/hatchery)
-  ;; when active defend-rush faces >= 1.30x enemy army so mineral escrow never starves emergency defenders.
-  (when defend-rush-exp-escrow-suppressed?
+  ;; W66-P1-4 (#5190069) + W70-P0-2: Also evict any pre-existing Stage-2 BO 3rd/4th+ expansion reservation
+  ;; when active defend-rush faces >= 1.30x enemy army OR when `neural-defer-expand?` inhibits
+  ;; greedy expansion on >= 2 bases during an active neural army/tech spike!
+  (when (or defend-rush-exp-escrow-suppressed?
+            (and neural-defer-expand?
+                 (>= t-bases 2)
+                 (or (< g-expand-raw 0.25) outnumbered-ahead-expand-spike?))) ; governor-param: < 0.25 expand inhibition or outnumbered <11% simplex clears >=3rd TH escrow
     (define cur-exp-resvs (resource-ledger-reservations ledger))
     (define kept-non-exp-resvs
       (filter (lambda (rv)
@@ -3198,14 +3476,22 @@
                        (* SC2-IDEAL-WORKERS-PER-GEYSER std-g)
                        (* 2 rich-geysers)
                        4)))) ; physics: 4-worker builder/transfer headroom on unbreached 2..3b mineral+gas lines
+  (define neural-pt-worker-pause?
+    (and (goal-activations? eff-goals-we)
+         (>= workers 38) ; pro-data: >= 38w 2-base saturation backbone met; delegate extra P/T workers to goal-cortex
+         (not worker-loss-recovery-active?)
+         (not (and greedy-macro-parity-active? (>= g-workers-raw 0.25))) ; governor-param: W69 greedy parity active unless workers head < 0.25
+         (< g-workers-raw 0.25))) ; governor-param: < 0.25 strong neural worker inhibition pauses extra P/T workers for timing spike
   (define g-workers
-    (max (if worker-loss-recovery-active? 0.65 0.0) ; governor-param: >= 0.65 worker replacement floor after >= 6 lost workers
-         (if (or pt-safe-townhall-ramp?
-                 pt-unbreached-tempo-ok?
-                 greedy-macro-parity-active?
-                 (and unbreached-macro-sat? (memq race '(Terran Protoss))))
-             0.55 0.0) ; governor-param: >= 0.55 continuous P/T TownHall worker ramp when unbreached
-         (if (goal-activations? goals) (goal-activations-workers goals) 0.80))) ; governor-param: default 0.80 worker activation
+    (if neural-pt-worker-pause?
+        g-workers-raw
+        (max (if worker-loss-recovery-active? 0.65 0.0) ; governor-param: >= 0.65 worker replacement floor after >= 6 lost workers
+             (if (or pt-safe-townhall-ramp?
+                     pt-unbreached-tempo-ok?
+                     greedy-macro-parity-active?
+                     (and unbreached-macro-sat? (memq race '(Terran Protoss))))
+                 0.55 0.0) ; governor-param: >= 0.55 continuous P/T TownHall worker ramp when unbreached
+             g-workers-raw)))
   (define pt-acute-survival-deficit?
     (or (eq? posture 'defend-worker-rush)
         (and besieged-army-depleted?
@@ -3738,10 +4024,19 @@
 
   (define-values (_hv34 _hv18 _hs34 home-under-attack?)
     (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
-  ;; P/T disjoint-TownHall pause ONLY during acute in-base survival deficit (< 100M & ally-sup < s-safe)
+  ;; P/T disjoint-TownHall pause during acute in-base survival deficit (< 100M & ally-sup < s-safe)
+  ;; OR post-38w neural timing-spike worker inhibition (`goal-activations-workers < 0.25`)
+  (define plan-goals (worker-expand-plan-goals plan))
+  (define pt-neural-pause?
+    (and (not (eq? race 'Zerg))
+         (>= workers 38) ; pro-data: >= 38w 2-base saturation backbone met
+         (not (eq? posture 'defend-rush))
+         (goal-activations? plan-goals)
+         (< (goal-activations-workers plan-goals) 0.25))) ; governor-param: < 0.25 neural worker inhibition yields minerals to timing push
   (define pt-acute-pause?
     (and (not (eq? race 'Zerg))
          (or (eq? posture 'defend-worker-rush)
+             pt-neural-pause?
              (and home-under-attack?
                   (< (resource-ledger-avail-min ledger) WE-PT-SURVIVAL-MIN-CUTOFF)
                   (< ally-sup s-safe)))))

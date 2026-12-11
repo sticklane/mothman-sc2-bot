@@ -1842,6 +1842,73 @@
                  (format "W43 #5184704 6m Roach-Hydra + Lair probe (cb=~a) predicts bases >= 2.5 (got ~a)"
                          cb (owm-state-prediction-bases pr-704)))))
 
+;; -----------------------------------------------------------------------------
+;; 21. Wave 70 Lane W70-P0-2: Canonical `goal-directive`, 72-Drone Pro Ceiling & Simplex Conservation
+;; -----------------------------------------------------------------------------
+(let ()
+  (define gf-z72
+    (make-belief-consistent-goal-features
+     #:race 'Zerg #:workers 72 #:ready-bases 4 #:ready-geysers 6
+     #:avail-min 320 #:avail-gas 180 #:min-rate-sec 52.0 #:gas-rate-sec 14.0
+     #:facility-drain-sec 42.0 #:gas-drain-ratio 0.95
+     #:our-bases 4 #:enemy-estimated-bases 4
+     #:t2-ready 1.0 #:t3-ready 0.0
+     #:our-upgrade-count 2 #:enemy-upgrade-count 2
+     #:ally-army-supply 68.0 #:supply-used 148 #:ally-army-val 4200.0
+     #:visible-enemy-val 800.0 #:believed-enemy-val 4000.0
+     #:own-workers-lost 2 #:enemy-workers-killed 8
+     #:own-resources-lost 1800.0 #:enemy-resources-lost 2700.0
+     #:rolling-60s-trade-ratio 1.35
+     #:fog-staleness 0.45 #:fog-sigma 0.35))
+  (check-approx! (goal-features-worker-cap-frac gf-z72) 1.0 1e-9
+                 "W70-P0-2: 72 Zerg Drones maps to worker-cap-frac = 1.0 under 290-Pro LotV ceiling")
+
+  (define dir-z (evaluate-canonical-goal-directive gf-z72 #:gas-drain-ratio 0.95 #:own-workers-lost 2 #:enemy-workers-killed 8 #:rolling-60s-trade-ratio 1.35))
+  (check-true! (goal-directive? dir-z) "W70-P0-2: evaluate-canonical-goal-directive returns goal-directive")
+  (define fsim (goal-directive-flow-simplex dir-z))
+  (define psim (goal-directive-posture-simplex dir-z))
+  (define tprob (goal-directive-tactical-probs dir-z))
+  (define sp (goal-directive-shadow-prices dir-z))
+  (check-approx! (+ (flvector-ref fsim 0) (flvector-ref fsim 1) (flvector-ref fsim 2)
+                    (flvector-ref fsim 3) (flvector-ref fsim 4) (flvector-ref fsim 5))
+                 1.0 1e-12
+                 "W70-P0-2: goal-directive flow-simplex sums strictly to 1.0")
+  (check-approx! (+ (flvector-ref psim 0) (flvector-ref psim 1) (flvector-ref psim 2))
+                 1.0 1e-12
+                 "W70-P0-2: goal-directive posture-simplex sums strictly to 1.0")
+  (check-approx! (+ (flvector-ref tprob 0) (flvector-ref tprob 1) (flvector-ref tprob 2) (flvector-ref tprob 3))
+                 1.0 1e-12
+                 "W70-P0-2: goal-directive tactical-probs sums strictly to 1.0")
+  (check-true! (and (hash? sp)
+                    (real? (hash-ref sp 'workers #f))
+                    (real? (hash-ref sp 'min-bank #f))
+                    (real? (hash-ref sp 'gas-bank #f))
+                    (real? (hash-ref sp 'tech #f))
+                    (real? (hash-ref sp 'army-parity #f)))
+               "W70-P0-2: goal-directive shadow-prices exposes all 5 analytical coordinates")
+
+  ;; Counterfactual head override monotonically shifts flow-simplex expand vs army+tech shares
+  (define dir-spike
+    (evaluate-canonical-goal-directive
+     (goal-activations 0.15 0.04 0.88 0.85 0.30 0.94 0.82 0.12 0.04 0.25)
+     #:features gf-z72))
+  (define dir-exp
+    (evaluate-canonical-goal-directive
+     (goal-activations 0.82 0.94 0.30 0.35 0.40 0.25 0.20 0.72 0.06 0.18)
+     #:features gf-z72))
+  (check-true! (< (flvector-ref (goal-directive-flow-simplex dir-spike) 1)
+                  (flvector-ref (goal-directive-flow-simplex dir-exp) 1))
+               "W70-P0-2: Counterfactual expand head shift monotonically lifts simplex w-expand")
+  (check-true! (> (+ (flvector-ref (goal-directive-flow-simplex dir-spike) 2)
+                     (flvector-ref (goal-directive-flow-simplex dir-spike) 4)
+                     (flvector-ref (goal-directive-flow-simplex dir-spike) 5))
+                  (+ (flvector-ref (goal-directive-flow-simplex dir-exp) 2)
+                     (flvector-ref (goal-directive-flow-simplex dir-exp) 4)
+                     (flvector-ref (goal-directive-flow-simplex dir-exp) 5)))
+               "W70-P0-2: Counterfactual army+tech spike lifts combined combat+tech simplex share")
+  (check-true! (regexp-match? #rx"^\\[FLOW_SIM\\] w=" (format-goal-flow-simplex-line fsim))
+               "W70-P0-2: format-goal-flow-simplex-line contract"))
+
 (unless (null? fail-msgs)
   (error 'goal-cortex-test "~a assertions failed: ~s" (length fail-msgs) (reverse fail-msgs)))
 (printf "  [PASS] goal-cortex-test.rkt: ~a/~a assertions passed.\n" pass-count pass-count)

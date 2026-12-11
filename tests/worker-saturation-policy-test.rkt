@@ -10,6 +10,7 @@
 
 (require racket/list
          racket/math
+         "../lib/neural/goal-cortex.rkt"
          "../lib/plan/worker-saturation-policy.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/macro/macro-types.rkt"
@@ -530,10 +531,161 @@
     (define plan-z-par
       (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-z-parity) inp-z-parity #f))
     (check! (and (>= (worker-expand-plan-worker-target plan-z-par) 68)
+                 (<= (worker-expand-plan-worker-target plan-z-par) 72)
                  (>= (worker-expand-plan-zerg-worker-frac plan-z-par) 0.45))
-            (format "W69-WS(2): 3b Zerg vs greedy 3b/70-Probe opponent raises W*>=68 & Larva frac>=0.45 (W*=~a wf=~a)"
+            (format "W69-WS(2): 3b Zerg vs greedy 3b/70-Probe opponent raises W* in 68..72 & Larva frac>=0.45 (W*=~a wf=~a)"
                     (worker-expand-plan-worker-target plan-z-par)
                     (worker-expand-plan-zerg-worker-frac plan-z-par))))
+
+  ;; ===========================================================================
+  ;; 11. Wave 70 Lane W70-P0-2: Neural `goal-flow-simplex` Delegation, 66..72 Pro
+  ;;     Worker Ceiling, Post-9m 5th/6th Base Moderation & Zerg 4:00 32-Drone Tempo
+  ;; ===========================================================================
+  (let ()
+    ;; (a) Counterfactual `goal-cortex` / `goal-flow-simplex` shifts genuinely change Terran/Protoss/Zerg
+    ;;     expansion (`B*` & 400M escrow), worker target (`W*`), and posture (`counter-timing` vs `macro-expand`)!
+    (define owm-mid-3b
+      (opponent-world-summary
+       9408 'Protoss 3 4 3 56 0 #f #f #f #f
+       2400 900 1100 500 200 0 0
+       32 2400 0 0 32 2400 10 5
+       #f #f #f #f #f 0 0
+       (hasheq 'zealot 8 'stalker 8 'immortal 2)
+       (hasheq 'nexus 3 'gateway 5 'robotics-facility 1)))
+    (define inp-t-cf
+      (macro-step-input
+       9408 'Terran 'Protoss 260 150 96 126 0 0 38 12
+       (hasheq 'orbital-command 3 'supply-depot 11 'refinery 4 'barracks 5 'factory 1 'starport 1)
+       (hasheq 'orbital-command 3 'supply-depot 11 'refinery 4 'barracks 5 'factory 1 'starport 1)
+       (hasheq 'scv 50 'marine 20 'marauder 8 'siege-tank 2 'medivac 2)
+       #f '(stimpack) '()
+       (hasheq 'worker 38 'townhall-any 3)
+       (hasheq) (hasheq) (hasheq) #f owm-mid-3b #f
+       (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0))))
+    (define goals-timing-spike
+      (goal-activations 0.12 0.04 0.88 0.86 0.30 0.95 0.88 0.10 0.04 0.25))
+    (define goals-macro-boom
+      (goal-activations 0.92 0.94 0.30 0.35 0.45 0.25 0.12 0.85 0.05 0.15))
+    (define ldg-t-spike (make-resource-ledger inp-t-cf))
+    (define plan-t-spike (plan-worker-and-expand! (make-macro-engine-state) ldg-t-spike inp-t-cf #f #:goals goals-timing-spike))
+    (define scv-spike (run-worker-training! ldg-t-spike inp-t-cf plan-t-spike))
+    (define ldg-t-boom (make-resource-ledger inp-t-cf))
+    (define plan-t-boom (plan-worker-and-expand! (make-macro-engine-state) ldg-t-boom inp-t-cf #f #:goals goals-macro-boom))
+    (define scv-boom (run-worker-training! ldg-t-boom inp-t-cf plan-t-boom))
+    (check! (and (= (worker-expand-plan-target-bases plan-t-spike) 3)
+                 (null? (resource-ledger-reservations ldg-t-spike))
+                 (>= (worker-expand-plan-target-bases plan-t-boom) 4)
+                 (< (worker-expand-plan-worker-target plan-t-spike)
+                    (worker-expand-plan-worker-target plan-t-boom))
+                 (= scv-spike 0)
+                 (> scv-boom 0)
+                 (eq? (worker-expand-plan-posture plan-t-spike) 'counter-timing)
+                 (eq? (worker-expand-plan-posture plan-t-boom) 'macro-expand))
+            (format "W70-WS(1): Counterfactual goal-cortex shifts Terran B* (~a vs ~a), W* (~a vs ~a), SCV batch (~a vs ~a), & posture (~a vs ~a)"
+                    (worker-expand-plan-target-bases plan-t-spike)
+                    (worker-expand-plan-target-bases plan-t-boom)
+                    (worker-expand-plan-worker-target plan-t-spike)
+                    (worker-expand-plan-worker-target plan-t-boom)
+                    scv-spike
+                    scv-boom
+                    (worker-expand-plan-posture plan-t-spike)
+                    (worker-expand-plan-posture plan-t-boom)))
+
+    ;; (b) Late-game worker ceiling caps cleanly at 66..72 across all 3 races (never 80..85!)
+    ;;     AND post-9m 5th/6th base bloat is held at 4 on undepleted bases < 150 supply with low expand drive!
+    (define owm-late-6b
+      (opponent-world-summary
+       16128 'Terran 6 7 6 82 0 #f #f #f #f
+       5200 1800 2600 1200 400 0 0
+       68 5000 0 0 68 5000 14 7
+       #f #f #f #f #f 0 0
+       (hasheq 'marine 24 'siege-tank 6 'medivac 4)
+       (hasheq 'orbital-command 4 'command-center 2 'barracks 8 'factory 2 'starport 2)))
+    (for ([race-sym (in-list '(Terran Protoss Zerg))])
+      (define rdy-late
+        (case race-sym
+          [(Terran)  (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 18 'refinery 8 'barracks 6 'factory 2 'starport 2)]
+          [(Protoss) (hasheq 'nexus 4 'pylon 18 'assimilator 8 'warp-gate 10 'cybernetics-core 1 'robotics-facility 2)]
+          [else      (hasheq 'hatchery 3 'hive 1 'extractor 8 'spawning-pool 1 'roach-warren 1 'hydralisk-den 1)]))
+      (define units-late
+        (case race-sym
+          [(Terran)  (hasheq 'scv 68 'marine 24 'marauder 10 'siege-tank 4 'medivac 4)]
+          [(Protoss) (hasheq 'probe 70 'stalker 16 'zealot 10 'immortal 4)]
+          [else      (hasheq 'drone 70 'queen 5 'roach 12 'hydralisk 12 'overlord 18)]))
+      (define inp-late
+        (macro-step-input
+         16128 race-sym 'Terran 420 260 132 186 0 8 52 18
+         rdy-late rdy-late units-late #f '() '()
+         (hasheq 'worker 52 'townhall-any 4 'larva 8)
+         (hasheq) (hasheq) (hasheq) #f owm-late-6b #f (hasheq)))
+      (define ldg-late (make-resource-ledger inp-late))
+      (define plan-late-hold
+        (plan-worker-and-expand! (make-macro-engine-state) ldg-late inp-late #f
+                                 #:goals (goal-activations 0.70 0.25 0.75 0.80 0.55 0.85 0.50 0.45 0.05 0.20)))
+      (define wt (worker-expand-plan-worker-target plan-late-hold))
+      (define bt (worker-expand-plan-target-bases plan-late-hold))
+      (check! (and (>= wt 64) (<= wt 72) (= bt 4))
+              (format "W70-WS(2-~a): Late-game W* caps in 64..72 (got ~a, never 80+) & undepleted <150-sup B* holds at 4 (got ~a)"
+                      race-sym wt bt)))
+
+    ;; (c) Zerg 3:30..4:00 Safe-OWM 31..34 Drone & 3-Hatchery Tempo vs Rushed-OWM Survival Clamp!
+    (define owm-safe-1rax
+      (opponent-world-summary
+       4928 'Terran 2 3 2 31 0 #f #f #f #f
+       250 100 150 50 0 0 0
+       3 225 0 0 3 225 2 1
+       #f #f #f #f #f 0 0.08
+       (hasheq 'marine 3 'reaper 1)
+       (hasheq 'command-center 2 'barracks 1 'supply-depot 2)))
+    (define inp-z-safe-4m
+      (macro-step-input
+       4928 'Zerg 'Terran 320 60 36 46 0 4 24 3
+       (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+       (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+       (hasheq 'drone 27 'queen 2 'zergling 4 'overlord 4)
+       #f '(metabolic-boost) '()
+       (hasheq 'worker 24 'larva 4 'townhall-any 2)
+       (hasheq) (hasheq) (hasheq) #f owm-safe-1rax #f
+       (hasheq 'enemy-prod-staleness-sec 65.0 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0))))
+    (define ldg-z-safe (make-resource-ledger inp-z-safe-4m))
+    (define plan-z-safe (plan-worker-and-expand! (make-macro-engine-state) ldg-z-safe inp-z-safe-4m #f))
+    (check! (and (>= (worker-expand-plan-worker-target plan-z-safe) 33)
+                 (>= (worker-expand-plan-target-bases plan-z-safe) 3)
+                 (>= (worker-expand-plan-zerg-worker-frac plan-z-safe) 0.82)
+                 (ormap (lambda (r) (eq? (ledger-request-id r) 'hatchery))
+                        (ledger-committed-requests ldg-z-safe)))
+            (format "W70-WS(3a): Safe-OWM Zerg at 3:40 lifts W*>=33, B*>=3, wf>=0.82 & commits 3rd Hatchery (W*=~a B*=~a wf=~a)"
+                    (worker-expand-plan-worker-target plan-z-safe)
+                    (worker-expand-plan-target-bases plan-z-safe)
+                    (worker-expand-plan-zerg-worker-frac plan-z-safe)))
+
+    (define owm-rushed-1b
+      (opponent-world-summary
+       4928 'Terran 1 1 1 21 0 #t #f #f #f
+       950 750 200 0 0 0 0
+       14 950 0 0 14 950 12 6
+       #f #f #f #f #f 0 0.72
+       (hasheq 'marine 12 'marauder 3)
+       (hasheq 'command-center 1 'barracks 3 'supply-depot 3)))
+    (define inp-z-rushed-4m
+      (macro-step-input
+       4928 'Zerg 'Terran 320 60 36 46 0 4 24 3
+       (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+       (hasheq 'hatchery 2 'spawning-pool 1 'extractor 1)
+       (hasheq 'drone 27 'queen 2 'zergling 4 'overlord 4)
+       #f '(metabolic-boost) '()
+       (hasheq 'worker 24 'larva 4 'townhall-any 2)
+       (hasheq) (hasheq) (hasheq) #f owm-rushed-1b #f
+       (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0))))
+    (define ldg-z-rush (make-resource-ledger inp-z-rushed-4m))
+    (define plan-z-rush (plan-worker-and-expand! (make-macro-engine-state) ldg-z-rush inp-z-rushed-4m #f))
+    (check! (and (worker-expand-plan-early-survival-deficit? plan-z-rush)
+                 (<= (worker-expand-plan-target-bases plan-z-rush) 2)
+                 (<= (worker-expand-plan-zerg-worker-frac plan-z-rush) 0.25))
+            (format "W70-WS(3b): Rushed-OWM 1-base 3-Rax Zerg at 3:40 snaps to survival floor (def=~a B*=~a wf=~a)"
+                    (worker-expand-plan-early-survival-deficit? plan-z-rush)
+                    (worker-expand-plan-target-bases plan-z-rush)
+                    (worker-expand-plan-zerg-worker-frac plan-z-rush))))
 
   (printf "worker-saturation-policy-test: ~a/~a passed (~a failed) [avg=~a ms/step]\n"
           passed (+ passed failed) failed (/ (round (* avg-ms 10000.0)) 10000.0)))

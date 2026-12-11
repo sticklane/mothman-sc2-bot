@@ -1404,10 +1404,80 @@
 (define (thor-capital-air-sym? sym)
   (not (not (memq sym THOR-CAPITAL-AIR-SYMS))))
 
+;; Capital/armored air threats whose presence in OWM or 90s tracker memory holds Thor High-Impact (`2362`)
+;; across fog exits so Thors do not suffer repeated 3.6s morph stuns toggling modes on fog flicker.
+(define THOR-MEMORY-CAPITAL-AIR-SYMS : (Listof Symbol)
+  '(brood-lord broodlord carrier tempest battlecruiser
+    liberator liberator-ag corruptor mothership))
+
+(define THOR-CANON-MEMORY-CAPITAL-AIR-SYMS : (Listof Symbol)
+  '(brood-lord carrier tempest battlecruiser liberator corruptor mothership))
+
+(: thor-canon-air-sym (-> Symbol Symbol))
+(define (thor-canon-air-sym s)
+  (case s
+    [(broodlord) 'brood-lord]
+    [(liberator-ag) 'liberator]
+    [(voidray) 'void-ray]
+    [(viking) 'viking-fighter]
+    [else s]))
+
+(: evaluate-thor-owm-and-memory-counts
+   (-> (Option unit-mode-tracker) Any Integer (Values Integer Integer)))
+(define (evaluate-thor-owm-and-memory-counts tr owm-enemy-counts current-frame)
+  (define mem-counts : (Mutable-HashTable Symbol Integer) (make-hasheq))
+  (when tr
+    (for ([(_ rec) (in-hash (unit-mode-tracker-remembered-enemy-air tr))])
+      (define rtype (remembered-air-rec-type rec))
+      (define seen-f (remembered-air-rec-last-seen-frame rec))
+      (define age (if (and (> current-frame 0) (> seen-f 0)) (- current-frame seen-f) 0))
+      (when (and (>= age 0)
+                 (<= age VIKING-AIR-MEMORY-TTL-FRAMES))
+        (define cs (thor-canon-air-sym rtype))
+        (hash-set! mem-counts cs (+ (hash-ref mem-counts cs (lambda () 0)) 1)))))
+  (define explicit-owm-counts : (Mutable-HashTable Symbol Integer) (make-hasheq))
+  (when owm-enemy-counts
+    (for ([pr (in-list (dyn-hash->sym-int-alist owm-enemy-counts))])
+      (define cs (thor-canon-air-sym (car pr)))
+      (define cnt (cdr pr))
+      (when (> cnt 0)
+        (hash-set! explicit-owm-counts cs
+                   (+ cnt (hash-ref explicit-owm-counts cs (lambda () 0)))))))
+  (define synced-owm-counts : (Mutable-HashTable Symbol Integer) (make-hasheq))
+  (when tr
+    (define synced-f (hash-ref viking-owm-frame-table tr (lambda () -9999)))
+    (when (or (<= current-frame 0)
+              (<= synced-f 0)
+              (and (>= current-frame synced-f)
+                   (<= (- current-frame synced-f) VIKING-AIR-MEMORY-TTL-FRAMES)))
+      (for ([pr (in-list (hash-ref viking-owm-counts-table tr (lambda () '())))])
+        (define cs (thor-canon-air-sym (car pr)))
+        (define cnt (cdr pr))
+        (when (> cnt 0)
+          (hash-set! synced-owm-counts cs
+                     (+ cnt (hash-ref synced-owm-counts cs (lambda () 0))))))))
+  (define cap-cnt
+    (for/fold ([acc : Integer 0])
+              ([cs (in-list THOR-CANON-MEMORY-CAPITAL-AIR-SYMS)])
+      (+ acc (max (hash-ref mem-counts cs (lambda () 0))
+                  (hash-ref explicit-owm-counts cs (lambda () 0))
+                  (hash-ref synced-owm-counts cs (lambda () 0))))))
+  (define muta-cnt
+    (max (hash-ref mem-counts 'mutalisk (lambda () 0))
+         (hash-ref explicit-owm-counts 'mutalisk (lambda () 0))
+         (hash-ref synced-owm-counts 'mutalisk (lambda () 0))))
+  (values cap-cnt muta-cnt))
+
 ;; Evaluates Thor morph safety guard: blocks morphing when critically low under fire
 ;; or surrounded by >= 3 high-DPS ground enemies within 6.5 tiles.
-(: thor-morph-safe? (->* (Any (Listof Any)) (#:under-fire? (U Boolean 'auto)) Boolean))
-(define (thor-morph-safe? thor-u enemy-units #:under-fire? [uf-arg 'auto])
+(: thor-morph-safe?
+   (->* (Any (Listof Any))
+        (#:under-fire? (U Boolean 'auto)
+         #:owm-cap-air? Boolean)
+        Boolean))
+(define (thor-morph-safe? thor-u enemy-units
+                          #:under-fire? [uf-arg 'auto]
+                          #:owm-cap-air? [owm-cap-air? #f])
   (define tx (u-x thor-u))
   (define ty (u-y thor-u))
   (define hp-rat (u-hp-ratio thor-u))
@@ -1433,13 +1503,13 @@
               (if (and in-close-ground? (eq? et 'zergling)) (add1 lings) lings)
               (if (and in-close-ground? (eq? et 'zealot)) (add1 zealots) zealots)
               (or att? has-threat?)
-              (or cap? (not (not (memq et '(battlecruiser carrier tempest brood-lord broodlord mothership))))))))
+              (or cap? (not (not (memq et THOR-MEMORY-CAPITAL-AIR-SYMS)))))))
   (define under-fire?
     (if (boolean? uf-arg)
         uf-arg
         (or (u-under-fire? thor-u) near-attacker?)))
   (define low-hp-block?
-    (and (not cap-air-active?)
+    (and (not (or cap-air-active? owm-cap-air?))
          (< hp-rat THOR-MORPH-SAFETY-HP-RATIO)
          under-fire?))
   (define dps-swarm-block?
@@ -1451,33 +1521,44 @@
 ;; Evaluates a single Thor (`'thor` / `'thor-ap`) and returns a mode-switch directive or `#f`.
 ;; Loop 79 A1: Supports optional `#:carrier-mode` (`'carrier-snipe` -> High-Impact `2362`;
 ;; `'interceptor-burn` -> Explosive `2364` when `>= 6` live Interceptors within 13t).
+;; W70-P0-1: Consults `#:owm-enemy-counts` and 90s `unit-mode-tracker` memory so Thors pre-morph
+;; and hold High-Impact (`2362`) across fog exits instead of suffering 3.6s morph stuns.
 (: evaluate-thor-mode
    (->* (Any (Listof Any))
         (#:tracker (Option unit-mode-tracker)
          #:current-frame Integer
          #:under-fire? (U Boolean 'auto)
-         #:carrier-mode Symbol)
+         #:carrier-mode Symbol
+         #:owm-enemy-counts Any)
         (Option unit-mode-directive)))
 (define (evaluate-thor-mode thor-u enemy-units
                             #:tracker [tr #f]
                             #:current-frame [current-frame 0]
                             #:under-fire? [uf-arg 'auto]
-                            #:carrier-mode [carrier-mode 'none])
+                            #:carrier-mode [carrier-mode 'none]
+                            #:owm-enemy-counts [owm-enemy-counts #f])
   (define ut (exact-unit-type thor-u))
   (define tag (u-tag thor-u))
   (cond
     [(or (not (u-alive? thor-u)) (not (memq ut '(thor thor-ap)))) #f]
     [else
+     (when (and tr (> current-frame 0) (pair? enemy-units))
+       (unit-mode-tracker-record-enemy-air! tr enemy-units current-frame))
      (define tx (u-x thor-u))
      (define ty (u-y thor-u))
      (define high-impact-now? (eq? ut 'thor-ap))
+     (define-values (mem-owm-cap-air mem-owm-muta)
+       (evaluate-thor-owm-and-memory-counts tr owm-enemy-counts current-frame))
      (define dwell-ok?
        (or (not tr)
            (>= (unit-mode-tracker-thor-dwell-elapsed tr tag current-frame)
                THOR-MODE-DWELL-FRAMES)))
      (cond
        [(not dwell-ok?) #f]
-       [(not (thor-morph-safe? thor-u enemy-units #:under-fire? uf-arg)) #f]
+       [(not (thor-morph-safe? thor-u enemy-units
+                               #:under-fire? uf-arg
+                               #:owm-cap-air? (and (not high-impact-now?) (> mem-owm-cap-air 0))))
+        #f]
        [else
         (define-values (global-muta muta-13 phoenix-13 viking-13 banshee-13
                         cap-air-12 massive-15 light-11 inter-13 carriers-15 global-cap-air)
@@ -1511,20 +1592,22 @@
                         lt11)
                     (if (and (eq? et 'interceptor) (<= d THOR-EXPLOSIVE-AIR-SCAN-RADIUS)) (add1 int13) int13)
                     (if (and (eq? et 'carrier) (<= d THOR-HIGH-IMPACT-SCAN-RADIUS)) (add1 car15) car15)
-                    (if (memq et '(battlecruiser carrier tempest brood-lord broodlord mothership)) (add1 gcap) gcap))))
+                    (if (memq et THOR-MEMORY-CAPITAL-AIR-SYMS) (add1 gcap) gcap))))
+        (define eff-global-cap-air (max global-cap-air mem-owm-cap-air))
+        (define eff-global-muta (max global-muta mem-owm-muta))
         (define keep-explosive-for-mutas?
-          (>= global-muta THOR-EXPLOSIVE-MUTALISK-MIN))
+          (>= eff-global-muta THOR-EXPLOSIVE-MUTALISK-MIN))
         (define burn-interceptors?
           (and (eq? carrier-mode 'interceptor-burn)
                (>= inter-13 6)))
         (define snipe-carriers?
           (and (eq? carrier-mode 'carrier-snipe)
-               (> carriers-15 0)))
+               (or (> carriers-15 0) (> eff-global-cap-air 0))))
         (define explosive-clump?
           (or burn-interceptors?
               (and (not snipe-carriers?)
                    (zero? cap-air-12)
-                   (zero? global-cap-air)
+                   (zero? eff-global-cap-air)
                    (or keep-explosive-for-mutas?
                        (>= muta-13 3)
                        (>= phoenix-13 3)
@@ -1534,7 +1617,7 @@
           (and (not burn-interceptors?)
                (or snipe-carriers?
                    (and (not keep-explosive-for-mutas?)
-                        (or (> massive-15 0) (> global-cap-air 0))
+                        (or (> massive-15 0) (> eff-global-cap-air 0))
                         (< light-11 4)))))
         (cond
           [(and (not high-impact-now?) want-high-impact?)
@@ -1558,19 +1641,22 @@
    (->* ((Listof Any) (Listof Any))
         (#:tracker (Option unit-mode-tracker)
          #:current-frame Integer
-         #:carrier-mode Symbol)
+         #:carrier-mode Symbol
+         #:owm-enemy-counts Any)
         (Listof unit-mode-directive)))
 (define (plan-thor-modes ally-units enemy-units
                          #:tracker [tr #f]
                          #:current-frame [current-frame 0]
-                         #:carrier-mode [carrier-mode 'none])
+                         #:carrier-mode [carrier-mode 'none]
+                         #:owm-enemy-counts [owm-enemy-counts #f])
   (for/fold ([acc : (Listof unit-mode-directive) '()] #:result (reverse acc))
             ([a (in-list ally-units)]
              #:when (and (u-alive? a) (memq (exact-unit-type a) '(thor thor-ap))))
     (define d (evaluate-thor-mode a enemy-units
                                   #:tracker tr
                                   #:current-frame current-frame
-                                  #:carrier-mode carrier-mode))
+                                  #:carrier-mode carrier-mode
+                                  #:owm-enemy-counts owm-enemy-counts))
     (if d (cons d acc) acc)))
 
 ;; =============================================================================
@@ -5039,7 +5125,8 @@
           (define d (evaluate-thor-mode a enemy-units
                                         #:tracker tr
                                         #:current-frame current-frame
-                                        #:carrier-mode carrier-mode))
+                                        #:carrier-mode carrier-mode
+                                        #:owm-enemy-counts owm-enemy-counts))
           (if d (cons d acc) acc))))
   (define hellion-dirs
     (if (or (null? hellions-rev) (not armory-ok?) (eq? armory-arg #f))

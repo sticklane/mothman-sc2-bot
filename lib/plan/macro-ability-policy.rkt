@@ -19,7 +19,10 @@
          racket/math
          racket/set
          "../sc2-game-constants.rkt"
-         "../perception/frame-perception.rkt")
+         "../perception/frame-perception.rkt"
+         (only-in "../opponent-world-model.rkt"
+                  owm-or-fp-enemy-count
+                  owm-calibrated-upgrades))
 
 (provide (struct-out macro-oc-info)
          (struct-out macro-depot-info)
@@ -106,6 +109,9 @@
   #:transparent)
 
 (define *latch-dedicated-cloak-tech-table* (make-weak-hasheq))
+;; W70-P0-1: Weak per-latch side-table holding 90.0s (2016f) remembered stealth & Widow Mine counts
+;; `(vector stealth-loop stealth-cnt wm-loop wm-cnt)` so OCs preserve Scan buffers across fog exits.
+(define *latch-stealth-counts-table* (make-weak-hasheq))
 
 (define (make-macro-policy-latch)
   (macro-policy-latch #f #f #f #f -9999))
@@ -113,6 +119,7 @@
 (define (reset-macro-policy-latch! latch)
   (when (macro-policy-latch? latch)
     (hash-remove! *latch-dedicated-cloak-tech-table* latch)
+    (hash-remove! *latch-stealth-counts-table* latch)
     (set-macro-policy-latch-observed-enemy-race! latch #f)
     (set-macro-policy-latch-seen-terran-cloak-tech?! latch #f)
     (set-macro-policy-latch-seen-protoss-dt-prism?! latch #f)
@@ -274,7 +281,7 @@
   (seteq 'ghost-academy 'dark-shrine 'lurker-den 'lurker-den-mp))
 
 (define DEDICATED-CLOAK-ENEMY-UPG-SYMS
-  (seteq 'personal-cloaking 'personal-cloak 'banshee-cloak 'banshee-cloaking-field))
+  (seteq 'personal-cloaking 'personal-cloak 'banshee-cloak 'banshee-cloaking-field 'cloaking-field))
 
 (define UNCOVERED-CLOAK-EXCLUDED-IDS
   (seteqv 137 138 732))
@@ -445,29 +452,48 @@
          #:nuke-points [nuke-points '()]
          #:supply-used [supply-used #f]
          #:minerals [minerals #f]
-         #:perception [fp #f])
+         #:perception [fp #f]
+         #:owm [owm #f])
   (void gas-override-pressure?)
-  (define seen-enemy-race-now (infer-enemy-race-from-infos enemy-units))
+  (define owm-ghost-cnt   (owm-or-fp-enemy-count owm fp 'ghost))
+  (define owm-banshee-cnt (owm-or-fp-enemy-count owm fp 'banshee))
+  (define owm-dt-cnt      (owm-or-fp-enemy-count owm fp 'dark-templar))
+  (define owm-wm-cnt      (owm-or-fp-enemy-count owm fp 'widow-mine))
+  (define owm-lurker-cnt  (owm-or-fp-enemy-count owm fp 'lurker))
+  (define owm-ga-cnt      (owm-or-fp-enemy-count owm fp 'ghost-academy))
+  (define owm-ds-cnt      (owm-or-fp-enemy-count owm fp 'dark-shrine))
+  (define owm-ld-cnt      (owm-or-fp-enemy-count owm fp 'lurker-den))
+  (define owm-stl-cnt     (owm-or-fp-enemy-count owm fp 'starport-techlab))
+  (define owm-wp-cnt      (owm-or-fp-enemy-count owm fp 'warp-prism))
+  (define seen-enemy-race-now
+    (or (infer-enemy-race-from-infos enemy-units)
+        (cond
+          [(> (+ owm-dt-cnt owm-ds-cnt owm-wp-cnt) 0) 'Protoss]
+          [(> (+ owm-ghost-cnt owm-banshee-cnt owm-wm-cnt owm-ga-cnt owm-stl-cnt) 0) 'Terran]
+          [(> (+ owm-lurker-cnt owm-ld-cnt) 0) 'Zerg]
+          [else #f])))
   (when (and (macro-policy-latch? latch) seen-enemy-race-now)
     (set-macro-policy-latch-observed-enemy-race! latch seen-enemy-race-now))
   (define seen-terran-cloak-tech-now?
-    (ormap (lambda (e)
-             (and (macro-enemy-info? e)
-                  (or (and (exact-integer? (macro-enemy-info-type-id e))
-                           (set-member? TERRAN-CLOAK-TECH-ENEMY-IDS (macro-enemy-info-type-id e)))
-                      (and (symbol? (macro-enemy-info-sym e))
-                           (set-member? TERRAN-CLOAK-TECH-ENEMY-SYMS (macro-enemy-info-sym e))))))
-           enemy-units))
+    (or (ormap (lambda (e)
+                 (and (macro-enemy-info? e)
+                      (or (and (exact-integer? (macro-enemy-info-type-id e))
+                               (set-member? TERRAN-CLOAK-TECH-ENEMY-IDS (macro-enemy-info-type-id e)))
+                          (and (symbol? (macro-enemy-info-sym e))
+                               (set-member? TERRAN-CLOAK-TECH-ENEMY-SYMS (macro-enemy-info-sym e))))))
+               enemy-units)
+        (> (+ owm-stl-cnt owm-ga-cnt owm-ghost-cnt owm-banshee-cnt) 0)))
   (when (and (macro-policy-latch? latch) seen-terran-cloak-tech-now?)
     (set-macro-policy-latch-seen-terran-cloak-tech?! latch #t))
   (define seen-protoss-dt-prism-now?
-    (ormap (lambda (e)
-             (and (macro-enemy-info? e)
-                  (or (and (exact-integer? (macro-enemy-info-type-id e))
-                           (set-member? PROTOSS-DT-PRISM-ENEMY-IDS (macro-enemy-info-type-id e)))
-                      (and (symbol? (macro-enemy-info-sym e))
-                           (set-member? PROTOSS-DT-PRISM-ENEMY-SYMS (macro-enemy-info-sym e))))))
-           enemy-units))
+    (or (ormap (lambda (e)
+                 (and (macro-enemy-info? e)
+                      (or (and (exact-integer? (macro-enemy-info-type-id e))
+                               (set-member? PROTOSS-DT-PRISM-ENEMY-IDS (macro-enemy-info-type-id e)))
+                          (and (symbol? (macro-enemy-info-sym e))
+                               (set-member? PROTOSS-DT-PRISM-ENEMY-SYMS (macro-enemy-info-sym e))))))
+               enemy-units)
+        (> (+ owm-ds-cnt owm-dt-cnt owm-wp-cnt) 0)))
   (when (and (macro-policy-latch? latch) seen-protoss-dt-prism-now?)
     (set-macro-policy-latch-seen-protoss-dt-prism?! latch #t))
   (define eff-enemy-race
@@ -476,21 +502,24 @@
         (and (macro-policy-latch? latch) (macro-policy-latch-observed-enemy-race latch))
         known-enemy-race))
   (define enemy-cloak-threat-now?
-    (ormap (lambda (e)
-             (and (macro-enemy-info? e)
-                  (let ([tid (macro-enemy-info-type-id e)]
-                        [sym (macro-enemy-info-sym e)])
-                    (and (not (or (and (exact-integer? tid)
-                                       (set-member? CLOAK-THREAT-EXCLUDED-ENEMY-IDS tid))
-                                  (and (symbol? sym)
-                                       (set-member? CLOAK-THREAT-EXCLUDED-ENEMY-SYMS sym))))
-                         (or (memv (macro-enemy-info-cloak e) '(1 2))
-                             (macro-enemy-info-burrowed? e)
-                             (and (exact-integer? tid)
-                                  (set-member? CLOAK-THREAT-UNIT-ENEMY-IDS tid))
-                             (and (symbol? sym)
-                                  (set-member? CLOAK-THREAT-UNIT-ENEMY-SYMS sym)))))))
-           enemy-units))
+    (or (ormap (lambda (e)
+                 (and (macro-enemy-info? e)
+                      (let ([tid (macro-enemy-info-type-id e)]
+                            [sym (macro-enemy-info-sym e)])
+                        (and (not (or (and (exact-integer? tid)
+                                           (set-member? CLOAK-THREAT-EXCLUDED-ENEMY-IDS tid))
+                                      (and (symbol? sym)
+                                           (set-member? CLOAK-THREAT-EXCLUDED-ENEMY-SYMS sym))))
+                             (or (memv (macro-enemy-info-cloak e) '(1 2))
+                                 (macro-enemy-info-burrowed? e)
+                                 (and (exact-integer? tid)
+                                      (set-member? CLOAK-THREAT-UNIT-ENEMY-IDS tid))
+                                 (and (symbol? sym)
+                                      (set-member? CLOAK-THREAT-UNIT-ENEMY-SYMS sym)))))))
+               enemy-units)
+        (> (+ owm-ghost-cnt owm-banshee-cnt owm-ds-cnt owm-dt-cnt
+              owm-wm-cnt owm-lurker-cnt owm-ld-cnt)
+           0)))
   (when (and (macro-policy-latch? latch) enemy-cloak-threat-now?)
     (set-macro-policy-latch-seen-enemy-cloak?! latch #t))
   (define seen-dt-prism-latched?
@@ -534,12 +563,53 @@
                                 (and (symbol? (macro-self-unit-info-sym u))
                                      (set-member? MACRO-INFRA-SELF-SYMS (macro-self-unit-info-sym u))))))
                      self-units))))
-  (define enemy-widow-mine-cnt
-    (count (lambda (e)
-             (and (macro-enemy-info? e)
-                  (or (memv (macro-enemy-info-type-id e) '(498 500))
-                      (memq (macro-enemy-info-sym e) '(widow-mine widow-mine-burrowed)))))
-           enemy-units))
+  (define obs-widow-mine-cnt
+    (max (count (lambda (e)
+                  (and (macro-enemy-info? e)
+                       (or (memv (macro-enemy-info-type-id e) '(498 500))
+                           (memq (macro-enemy-info-sym e) '(widow-mine widow-mine-burrowed)))))
+                enemy-units)
+         owm-wm-cnt))
+  (define obs-stealth-combat-cnt
+    (max (count (lambda (e)
+                  (and (macro-enemy-info? e)
+                       (or (memv (macro-enemy-info-type-id e) '(50 55 76 498 500 502 503))
+                           (memq (macro-enemy-info-sym e)
+                                 '(ghost banshee dark-templar widow-mine widow-mine-burrowed
+                                   lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))))
+                enemy-units)
+         (+ owm-ghost-cnt owm-banshee-cnt owm-dt-cnt owm-wm-cnt owm-lurker-cnt)))
+  (define-values (enemy-stealth-combat-cnt enemy-widow-mine-cnt)
+    (if (not (macro-policy-latch? latch))
+        (values obs-stealth-combat-cnt obs-widow-mine-cnt)
+        (let* ([ttl-f (SC2-SECONDS->FRAMES 90.0)] ; physics: 90.0s fog persistence TTL matching OWM unit belief decay
+               [prev-v (hash-ref *latch-stealth-counts-table* latch #f)]
+               [valid-prev? (and (vector? prev-v)
+                                 (= (vector-length prev-v) 5)
+                                 (>= cur-loop (vector-ref prev-v 0)))]
+               [prev-st-f   (if valid-prev? (vector-ref prev-v 1) -99999)]
+               [prev-st-cnt (if (and valid-prev? (<= (- cur-loop prev-st-f) ttl-f))
+                                (vector-ref prev-v 2)
+                                0)]
+               [prev-wm-f   (if valid-prev? (vector-ref prev-v 3) -99999)]
+               [prev-wm-cnt (if (and valid-prev? (<= (- cur-loop prev-wm-f) ttl-f))
+                                (vector-ref prev-v 4)
+                                0)]
+               [next-st-f   (if (> obs-stealth-combat-cnt 0) cur-loop prev-st-f)]
+               [next-st-cnt (if (> obs-stealth-combat-cnt 0)
+                                (if (<= (- cur-loop prev-st-f) ttl-f)
+                                    (max obs-stealth-combat-cnt prev-st-cnt)
+                                    obs-stealth-combat-cnt)
+                                prev-st-cnt)]
+               [next-wm-f   (if (> obs-widow-mine-cnt 0) cur-loop prev-wm-f)]
+               [next-wm-cnt (if (> obs-widow-mine-cnt 0)
+                                (if (<= (- cur-loop prev-wm-f) ttl-f)
+                                    (max obs-widow-mine-cnt prev-wm-cnt)
+                                    obs-widow-mine-cnt)
+                                prev-wm-cnt)])
+          (hash-set! *latch-stealth-counts-table* latch
+                     (vector cur-loop next-st-f next-st-cnt next-wm-f next-wm-cnt))
+          (values next-st-cnt next-wm-cnt))))
   (define eff-active-bases
     (if (exact-nonnegative-integer? active-bases)
         active-bases
@@ -582,6 +652,13 @@
             seen-terran-cloak-latched?)
        1]
       [else 0]))
+  (define eff-enemy-upgrades
+    (let ([owm-upgs (if owm (owm-calibrated-upgrades owm) '())])
+      (cond
+        [(and (list? enemy-upgrades) (pair? owm-upgs))
+         (append enemy-upgrades owm-upgs)]
+        [(list? enemy-upgrades) enemy-upgrades]
+        [else owm-upgs])))
   (define dedicated-cloak-tech-now?
     (or (ormap (lambda (e)
                  (and (macro-enemy-info? e)
@@ -593,13 +670,10 @@
                                    (memq (macro-enemy-info-sym e) '(ghost banshee)))
                                (memv (macro-enemy-info-cloak e) '(1 2))))))
                enemy-units)
-        (and (frame-perception? fp)
-             (> (+ (fp-enemy-count fp 'ghost-academy) (fp-enemy-count fp 'dark-shrine)
-                   (fp-enemy-count fp 'lurker-den) (fp-enemy-count fp 'lurker-den-mp))
-                0))
-        (and (list? enemy-upgrades)
+        (> (+ owm-ga-cnt owm-ds-cnt owm-ld-cnt) 0)
+        (and (list? eff-enemy-upgrades)
              (ormap (lambda (u) (and (symbol? u) (set-member? DEDICATED-CLOAK-ENEMY-UPG-SYMS u)))
-                    enemy-upgrades))))
+                    eff-enemy-upgrades))))
   (when (and (macro-policy-latch? latch) dedicated-cloak-tech-now?)
     (hash-set! *latch-dedicated-cloak-tech-table* latch #t))
   (define dedicated-cloak-tech-latched?
@@ -608,20 +682,6 @@
   (define nuke-active-now?
     (or (and nuke-alert-active? #t)
         (and (list? nuke-points) (pair? nuke-points))))
-  (define enemy-stealth-combat-cnt
-    (max (count (lambda (e)
-                  (and (macro-enemy-info? e)
-                       (or (memv (macro-enemy-info-type-id e) '(50 55 76 498 500 502 503))
-                           (memq (macro-enemy-info-sym e)
-                                 '(ghost banshee dark-templar widow-mine widow-mine-burrowed
-                                   lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))))
-                enemy-units)
-         (if (frame-perception? fp)
-             (+ (fp-enemy-count fp 'ghost) (fp-enemy-count fp 'banshee) (fp-enemy-count fp 'dark-templar)
-                (fp-enemy-count fp 'widow-mine) (fp-enemy-count fp 'widow-mine-burrowed)
-                (fp-enemy-count fp 'lurker) (fp-enemy-count fp 'lurker-mp)
-                (fp-enemy-count fp 'lurker-burrowed) (fp-enemy-count fp 'lurker-mp-burrowed))
-             0)))
   (define dedicated-cloak-or-nuke-oc-floor
     (if (or dedicated-cloak-tech-latched? nuke-active-now?)
         (if (and (>= (length ready-ocs) 4)

@@ -2898,6 +2898,10 @@
 (define CASTER-REAR-STANDOFF-MIN-TILES : Float 3.5) ; physics: minimum 3.5t rear standoff behind frontline centroid
 (define CASTER-REAR-STANDOFF-DEFAULT-TILES : Float 4.2) ; physics: 4.2t (3.5..5.0t band) ready caster rear standoff
 (define CASTER-REAR-STANDOFF-SPENT-TILES : Float 5.0) ; physics: 5.0t rear standoff for cast-spent (<50e or on-cooldown) casters
+(define GHOST-TARGETED-REAR-PULLBACK-TILES : Float 5.5) ; pro-data: 5.5t Ghost rear pullback when targeted or <80% HP
+(define GHOST-HURT-HP-RATIO-MAX : Float 0.80) ; pro-data: <0.80 Ghost HP ratio triggers cloak / 5.5t rear pullback
+(define DISRUPTOR-NOVA-LEAD-SEC : Float 1.1) ; pro-data: 1.1s lead-velocity intercept for 2.1s Purification Nova
+(define DISRUPTOR-NOVA-MAX-REACH-TILES : Float 13.0) ; physics: 13.0t maximum Purification Nova travel reach
 
 (define PURE-CASTER-STANDOFF-SYMS : (Listof Symbol)
   '(ghost high-templar infestor infestor-burrowed viper raven disruptor))
@@ -2943,7 +2947,7 @@
      (define spent? (caster-cast-spent? caster))
      (define standoff : Float
        (if standoff-arg
-           (max CASTER-REAR-STANDOFF-MIN-TILES (min CASTER-REAR-STANDOFF-SPENT-TILES standoff-arg))
+           (max CASTER-REAR-STANDOFF-MIN-TILES (min 6.5 standoff-arg)) ; physics: 3.5..6.5t configurable rear caster standoff
            (if spent? CASTER-REAR-STANDOFF-SPENT-TILES CASTER-REAR-STANDOFF-DEFAULT-TILES)))
      ;; Frontline combat centroid (non-caster combat allies within 20.0t)
      (define-values (fsx fsy fcnt)
@@ -2996,7 +3000,9 @@
         (define ay (clamp-coord (- fcy (* eff-standoff tuy))))
         (define proj (+ (* (- ux fcx) tux) (* (- uy fcy) tuy)))
         (values #t ax ay proj)]
-       [(and spent? (<= ed 15.0)) ; physics: isolated cast-spent caster within 15.0t enemy threat pulls back 5.0t
+       [(and (or spent?
+                 (and standoff-arg (>= standoff-arg GHOST-TARGETED-REAR-PULLBACK-TILES)))
+             (<= ed 16.0)) ; physics: isolated cast-spent or targeted/<80% HP caster within 16.0t enemy threat pulls back
         (define dx (- ux ex))
         (define dy (- uy ey))
         (define dn (flsqrt (+ (* dx dx) (* dy dy))))
@@ -3007,10 +3013,59 @@
         (define by (if (> dn 0.05) (+ (* 0.70 (/ dy dn)) (* 0.30 (/ hdy hdn))) (/ hdy hdn)))
         (define bn (max 0.05 (flsqrt (+ (* bx bx) (* by by)))))
         (values #t
-                (clamp-coord (+ ux (* CASTER-REAR-STANDOFF-SPENT-TILES (/ bx bn))))
-                (clamp-coord (+ uy (* CASTER-REAR-STANDOFF-SPENT-TILES (/ by bn))))
+                (clamp-coord (+ ux (* standoff (/ bx bn))))
+                (clamp-coord (+ uy (* standoff (/ by bn))))
                 0.0)]
        [else (values #f 0.0 0.0 0.0)])]))
+
+;; Computes Purification Nova lead-velocity target `enemy_cluster_centroid + 1.1s * enemy_mean_velocity_vec`
+;; clamped strictly within 13.0t reach of Disruptor `(ux, uy)`.
+(: compute-disruptor-lead-nova-target (-> Float Float (Listof Any) (Values Float Float)))
+(define (compute-disruptor-lead-nova-target ux uy ground-cl)
+  (cond
+    [(null? ground-cl) (values ux uy)]
+    [else
+     (define fn (->float (length ground-cl)))
+     (define-values (sx sy svx svy)
+       (for/fold ([ax : Float 0.0] [ay : Float 0.0] [avx : Float 0.0] [avy : Float 0.0])
+                 ([e (in-list ground-cl)])
+         (define vx0 : Float
+           (if (dyn-hash-has-key? e 'vx)
+               (uh-vx e)
+               (safe-fl (dyn-hash-ref e 'vel-x 0.0) 0.0)))
+         (define vy0 : Float
+           (if (dyn-hash-has-key? e 'vy)
+               (uh-vy e)
+               (safe-fl (dyn-hash-ref e 'vel-y 0.0) 0.0)))
+         (values (+ ax (uh-x e)) (+ ay (uh-y e)) (+ avx vx0) (+ avy vy0))))
+     (define gcx (/ sx fn))
+     (define gcy (/ sy fn))
+     (define mvx (/ svx fn))
+     (define mvy (/ svy fn))
+     (define raw-lx (clamp-coord (+ gcx (* DISRUPTOR-NOVA-LEAD-SEC mvx))))
+     (define raw-ly (clamp-coord (+ gcy (* DISRUPTOR-NOVA-LEAD-SEC mvy))))
+     (define dx (- raw-lx ux))
+     (define dy (- raw-ly uy))
+     (define d (flsqrt (+ (* dx dx) (* dy dy))))
+     (if (<= d DISRUPTOR-NOVA-MAX-REACH-TILES)
+         (values raw-lx raw-ly)
+         (let ([cl-r (- DISRUPTOR-NOVA-MAX-REACH-TILES 0.01)]) ; physics: 12.99t <= 13.0t strict Nova reach clamp
+           (values (clamp-coord (+ ux (* cl-r (/ dx d))))
+                   (clamp-coord (+ uy (* cl-r (/ dy d)))))))]))
+
+(: enemy-unit-targeting-tag? (-> Any Integer Boolean))
+(define (enemy-unit-targeting-tag? e target-tag)
+  (and (hash? e)
+       (or (= (safe-int (dyn-hash-ref e 'engaged-target-tag 0) 0) target-tag)
+           (= (safe-int (dyn-hash-ref e 'engaged_target_tag 0) 0) target-tag)
+           (= (safe-int (dyn-hash-ref e 'order-target-tag 0) 0) target-tag)
+           (let ([ords (dyn-hash-ref e 'orders '())])
+             (and (list? ords)
+                  (for/or : Boolean ([o (in-list ords)])
+                    (and (hash? o)
+                         (or (= (safe-int (dyn-hash-ref o 'target-tag 0) 0) target-tag)
+                             (= (safe-int (dyn-hash-ref o 'target_unit_tag 0) 0) target-tag)
+                             (= (safe-int (dyn-hash-ref o 'target-unit-tag 0) 0) target-tag)))))))))
 
 (: unit-attr-has-any? (-> Symbol Fixnum Boolean))
 (define (unit-attr-has-any? sym mask)
@@ -5558,7 +5613,73 @@
                                  (lock-ghost-snipe-channel! claims tag current-frame snipe-lock)
                                  (spell-directive tag 'ghost 'steady-targeting 'unit (uh-tag tgt)
                                                   (uh-x tgt) (uh-y tgt) 'ghost-snipe))))))
+                 (define ghost-targeted-or-hurt? : Boolean
+                   (or (< (uh-hp-ratio u) GHOST-HURT-HP-RATIO-MAX)
+                       (eq? (dyn-hash-ref u 'targeted? #f) #t)
+                       (any-unit-within?
+                        enemy-units ux uy 16.0
+                        (lambda ([e : Any]) (enemy-unit-targeting-tag? e tag)))))
+                 (define (try-ghost-survival-cloak) : (Option spell-directive)
+                   (and ghost-cloak-ok?
+                        (>= en 50.0)
+                        (not (uh-cloaked? u))
+                        (> (- current-frame (hash-ref (spell-claims-ghost-cloak-frame claims) tag (lambda () -10000))) 20)
+                        (or ghost-targeted-or-hurt?
+                            (any-unit-within? enemy-units ux uy 11.0 sc2-enemy-unit-targetable?))
+                        (let* ([mobile-det-near?
+                                (any-unit-within?
+                                 enemy-units ux uy 10.999
+                                 (lambda ([e : Any])
+                                   (and (memq (uh-type e) '(observer observer-siege-mode overseer overseer-siege-mode raven)) #t)))]
+                               [static-det-11?
+                                (or (any-unit-within?
+                                     enemy-units ux uy 10.999
+                                     (lambda ([e : Any])
+                                       (and (memq (uh-type e) '(missile-turret photon-cannon spore-crawler)) #t)))
+                                    (any-unit-within?
+                                     enemy-buildings ux uy 10.999
+                                     (lambda ([e : Any])
+                                       (and (memq (uh-type e) '(missile-turret photon-cannon spore-crawler)) #t))))]
+                               [static-det-8?
+                                (or (any-unit-within?
+                                     enemy-units ux uy 8.0
+                                     (lambda ([e : Any])
+                                       (and (memq (uh-type e) '(missile-turret photon-cannon spore-crawler)) #t)))
+                                    (any-unit-within?
+                                     enemy-buildings ux uy 8.0
+                                     (lambda ([e : Any])
+                                       (and (memq (uh-type e) '(missile-turret photon-cannon spore-crawler)) #t))))]
+                               [friendly-squad-clearing?
+                                (and static-det-11?
+                                     (not static-det-8?)
+                                     (>= (count-units-within
+                                          ally-units ux uy 12.0
+                                          (lambda ([a : Any])
+                                            (and (not (= (uh-tag a) tag))
+                                                 (not (memq (uh-type a) '(scv probe drone mule medivac raven)))
+                                                 (unit-combat-relevant? a))))
+                                         6))])
+                          (and (not mobile-det-near?)
+                               (or (not static-det-11?)
+                                   friendly-squad-clearing?)))
+                        (begin
+                          (hash-set! (spell-claims-ghost-cloak-frame claims) tag current-frame)
+                          (spell-directive tag 'ghost 'cloak-ghost 'none 0 ux uy 'ghost-cloak))))
+                 (define (try-ghost-targeted-pullback) : (Option spell-directive)
+                   (and ghost-targeted-or-hurt?
+                        (any-unit-within? enemy-units ux uy 18.0 sc2-enemy-unit-targetable?)
+                        (let-values ([(ok-t? rx ry proj)
+                                      (compute-pure-caster-rear-standoff u ally-units enemy-units
+                                                                         #:home-x home-x #:home-y home-y
+                                                                         #:standoff-tiles GHOST-TARGETED-REAR-PULLBACK-TILES)])
+                          (and ok-t?
+                               (> proj -5.0) ; pro-data: pull targeted/<80% HP Ghost back to 5.5t rear standoff
+                               (spell-directive tag 'ghost 'move 'kite 0 rx ry 'ghost-targeted-or-hurt-pullback)))))
                  (or
+                  ;; Priority 0: Targeted or <80% HP Ghost immediately cloaks or pulls back 5.5t behind frontline!
+                  (and ghost-targeted-or-hurt?
+                       (or (try-ghost-survival-cloak)
+                           (try-ghost-targeted-pullback)))
                   (if heavy-bio-snipe-near?
                       (or (try-ghost-emp #t)
                           (try-ghost-snipe)
@@ -5569,52 +5690,11 @@
                   ;;    `energy >= 50`, engaging `<= 11.0t`, no mobile enemy detector `< 11.0t`, and no
                   ;;    static enemy detector `< 11.0t` unless backed by `>= 6` combat allies actively
                   ;;    clearing outer-rim static detectors `>= 8.0t` away!)
-                  (and ghost-cloak-ok?
-                       (>= en 50.0)
-                       (not (uh-cloaked? u))
-                       (> (- current-frame (hash-ref (spell-claims-ghost-cloak-frame claims) tag (lambda () -10000))) 20)
-                       (any-unit-within? enemy-units ux uy 11.0 sc2-enemy-unit-targetable?)
-                       (let* ([mobile-det-near?
-                               (any-unit-within?
-                                enemy-units ux uy 10.999
-                                (lambda ([e : Any])
-                                  (and (memq (uh-type e) '(observer observer-siege-mode overseer overseer-siege-mode raven)) #t)))]
-                              [static-det-11?
-                               (or (any-unit-within?
-                                    enemy-units ux uy 10.999
-                                    (lambda ([e : Any])
-                                      (and (memq (uh-type e) '(missile-turret photon-cannon spore-crawler)) #t)))
-                                   (any-unit-within?
-                                    enemy-buildings ux uy 10.999
-                                    (lambda ([e : Any])
-                                      (and (memq (uh-type e) '(missile-turret photon-cannon spore-crawler)) #t))))]
-                              [static-det-8?
-                               (or (any-unit-within?
-                                    enemy-units ux uy 8.0
-                                    (lambda ([e : Any])
-                                      (and (memq (uh-type e) '(missile-turret photon-cannon spore-crawler)) #t)))
-                                   (any-unit-within?
-                                    enemy-buildings ux uy 8.0
-                                    (lambda ([e : Any])
-                                      (and (memq (uh-type e) '(missile-turret photon-cannon spore-crawler)) #t))))]
-                              [friendly-squad-clearing?
-                               (and static-det-11?
-                                    (not static-det-8?)
-                                    (>= (count-units-within
-                                         ally-units ux uy 12.0
-                                         (lambda ([a : Any])
-                                           (and (not (= (uh-tag a) tag))
-                                                (not (memq (uh-type a) '(scv probe drone mule medivac raven)))
-                                                (unit-combat-relevant? a))))
-                                        6))])
-                         (and (not mobile-det-near?)
-                              (or (not static-det-11?)
-                                  friendly-squad-clearing?)))
-                       (begin
-                         (hash-set! (spell-claims-ghost-cloak-frame claims) tag current-frame)
-                         (spell-directive tag 'ghost 'cloak-ghost 'none 0 ux uy 'ghost-cloak)))
+                  (try-ghost-survival-cloak)
                   ;; 4. L31-P0-3 (`t04`): Step `2.2t` behind Marines ONLY if melee threat closes `< 1.8t`!
                   (try-ghost-melee-step-back)
+                  ;; 4b. Targeted / <80% HP 5.5t rear pullback safety net
+                  (try-ghost-targeted-pullback)
                   ;; 5. W68-P0-3: Immediate cast-spent (<50e) 5.0t rear pullback & ready 4.2t rear standoff behind frontline
                   (and (< en 50.0) ; physics: <50.0e Ghost cannot EMP or Snipe
                        (any-unit-within? enemy-units ux uy 16.0 unit-combat-relevant?)
@@ -7559,35 +7639,48 @@
               (or
                (and nova-ready?
                     (disruptor-nova-stagger-ready? claims current-frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #f)
-                    (let-values ([(ok? nx ny _s)
-                                  (best-enemy-cluster
-                                   ux uy 13.5 enemy-units 1.5 0.25 ; physics: 13.0t Purification Nova max standoff + 0.5t cluster margin
-                                   (lambda ([cx : Float] [cy : Float] [cl : (Listof Any)])
-                                     (define ground-cl
-                                       (for/list : (Listof Any) ([e (in-list cl)]
-                                                                 #:when (not (uh-flying? e)))
-                                         e))
-                                     (define n-gr (length ground-cl))
-                                     (define hv?
-                                       (and (< n-gr 2)
-                                            (for/or : Boolean ([e (in-list ground-cl)])
-                                              (and (memq (uh-type e) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed colossus ravager marauder stalker))
-                                                   #t))))
-                                     (if (and (or (>= n-gr 2) hv?)
-                                              (not (spell-point-claimed? claims 'purification-nova cx cy 2.0 current-frame))
-                                              (count-within-at-most?
-                                               ally-units cx cy 1.5 1
-                                               (lambda ([a : Any]) (and (not (uh-flying? a)) (not (uh-hallucination? a))))))
-                                         (+ (* 40.0 (->float n-gr))
-                                            (* 0.1 (sum-units-fl ground-cl protoss-cached-hp)))
-                                         0.0)))])
-                      (and ok?
-                           (disruptor-nova-stagger-ready? claims current-frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #t)
-                           (spell-claim-point?! claims 'purification-nova nx ny 2.0 current-frame 31)
-                           (begin
-                             (hash-set! disruptor-nova-ht tag (+ current-frame disruptor-nova-cd-frames))
-                             (spell-directive tag 'disruptor 'purification-nova 'point 0 nx ny
-                                              'disruptor-nova-stagger-clump)))))
+                    (let ([best-seen-sc : Float 0.0]
+                          [lead-nx : Float 0.0]
+                          [lead-ny : Float 0.0])
+                      (let-values ([(ok? _cx0 _cy0 _s)
+                                    (best-enemy-cluster
+                                     ux uy 13.5 enemy-units 1.5 0.0 ; physics: 13.0t Purification Nova reach + 0.5t cluster margin, 1.1s lead computed on ground-cl
+                                     (lambda ([_cx : Float] [_cy : Float] [cl : (Listof Any)])
+                                       (define ground-cl
+                                         (for/list : (Listof Any) ([e (in-list cl)]
+                                                                   #:when (not (uh-flying? e)))
+                                           e))
+                                       (define n-gr (length ground-cl))
+                                       (define hv?
+                                         (and (< n-gr 2)
+                                              (for/or : Boolean ([e (in-list ground-cl)])
+                                                (and (memq (uh-type e) '(siege-tank-sieged lurker-burrowed lurker-mp-burrowed colossus ravager marauder stalker))
+                                                     #t))))
+                                       (cond
+                                         [(not (or (>= n-gr 2) hv?)) 0.0]
+                                         [else
+                                          (define-values (tx ty)
+                                            (compute-disruptor-lead-nova-target ux uy ground-cl))
+                                          (if (and (not (spell-point-claimed? claims 'purification-nova tx ty 2.0 current-frame))
+                                                   (count-within-at-most?
+                                                    ally-units tx ty 1.5 1
+                                                    (lambda ([a : Any]) (and (not (uh-flying? a)) (not (uh-hallucination? a))))))
+                                              (let ([sc (+ (* 40.0 (->float n-gr))
+                                                           (* 0.1 (sum-units-fl ground-cl protoss-cached-hp)))])
+                                                (when (> sc best-seen-sc)
+                                                  (set! best-seen-sc sc)
+                                                  (set! lead-nx tx)
+                                                  (set! lead-ny ty))
+                                                sc)
+                                              0.0)])))])
+                        (and ok?
+                             (> best-seen-sc 0.0)
+                             (disruptor-nova-stagger-ready? claims current-frame DISRUPTOR-NOVA-STAGGER-DEFAULT-FRAMES #:commit? #t)
+                             (spell-claim-point?! claims 'purification-nova lead-nx lead-ny 2.0 current-frame 31)
+                             (begin
+                               (hash-set! disruptor-nova-ht tag (+ current-frame disruptor-nova-cd-frames))
+                               (spell-directive tag 'disruptor 'purification-nova 'point 0 lead-nx lead-ny
+                                                'disruptor-nova-stagger-clump))))))
                ;; W68-P0-3: On-cooldown Disruptor immediate 5.0t rear pullback & ready 4.2t rear standoff
                (and (not nova-ready?)
                     (not (spellcaster-channel-protected? u))
@@ -7659,8 +7752,12 @@
   (define high-en-ht-cnt : Integer
     (for/fold ([c : Integer 0]) ([u (in-list friendly-hts)])
       (if (>= (uh-energy u) 75.0) (add1 c) c))) ; physics: >=75.0e Psi Storm cast-ready HTs
-  (define excess-ht-stockpile? : Boolean (>= total-live-ht-cnt 4)) ; pro-data: >=4 live HTs unlocks <75e excess Archon merge
-  (define excess-reserve-cnt : Integer (max 0 (- 2 high-en-ht-cnt))) ; pro-data: reserve >=2 HTs for Psi Storm
+  (define enemy-tank-cnt-ht : Integer
+    (for/fold ([tc : Integer 0]) ([e (in-list all-enemies)])
+      (if (memq (uh-type e) '(siege-tank siege-tank-sieged)) (add1 tc) tc)))
+  (define storm-ht-floor-cnt : Integer (if (>= enemy-tank-cnt-ht 4) 4 2)) ; pro-data: >=4 Siege Tanks preserves 4 Storm HTs (9t Storm outranges 3t Archon)
+  (define excess-ht-stockpile? : Boolean (>= total-live-ht-cnt (+ storm-ht-floor-cnt 2))) ; pro-data: >=4 live HTs (>=6 vs Tank wall) unlocks <75e excess Archon merge
+  (define excess-reserve-cnt : Integer (max 0 (- storm-ht-floor-cnt high-en-ht-cnt))) ; pro-data: reserve Storm HT floor before Archon merge
   (: ht-feedback-threat-9t? (-> Any Float Boolean))
   (define (ht-feedback-threat-9t? u en)
     (and (>= en 50.0) ; physics: >=50.0e retains HT when enemy Feedback caster is within 9.0t

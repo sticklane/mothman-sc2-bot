@@ -4373,7 +4373,93 @@
               "W69-P0-1: plan-counter-drop-defense assigns mobile interceptors")
   (check-false (ormap (lambda (ord) (memq (counter-drop-order-unit-type ord) '(siege-tank siege-tank-sieged)))
                       (counter-drop-plan-orders cdp))
-               "W69-P0-1: plan-counter-drop-defense excludes slow siege units")))
+               "W69-P0-1: plan-counter-drop-defense excludes slow siege units"))
+
+;; -----------------------------------------------------------------------------
+;; Wave 70 Cohesion Integration: 1:11 Pro Snowball Finisher & Early 4s
+;; Negative-Slope Cohort Retreat + Reinforcement Muster Hold
+;; -----------------------------------------------------------------------------
+(test-case "Cohesion: 1:11 Pro Snowball Finisher bypasses pre-contact 'stage stalls; 4s negative-slope breakoff holds reinforcements at muster"
+  ;; (1) 1:11 Pro Snowball Finisher (>=9:00, >=1.60x army, >=1.25x income, sup>=55) drives spread main-army
+  ;;     directly into 'commit onto newest enemy mining expansion while cg2 clamps opposite outer base!
+  (define reg-sb70 (make-squad-registry))
+  (define z-ths-sb70
+    (list (mk-bldg 'hive 32.0 32.0 #:hp 2500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 54.0 32.0 #:hp 1500.0 #:sh 0.0)
+          (mk-bldg 'hatchery 32.0 62.0 #:hp 1500.0 #:sh 0.0)))
+  (define drones-sb70 (mk-many 'drone 66 34.0 34.0 2.5))
+  (define main-sb70
+    (append (mk-many 'roach 20 112.0 96.0 3.5) ; 40 sup, 2000v
+            (mk-many 'hydralisk 14 102.0 96.0 3.5) ; 28 sup, 2100v (spread >9t to test precontact bypass!)
+            (mk-many 'zergling 12 114.0 96.0 1.5))) ; 6 sup, 300v -> 74 sup, 4400v >= 1.60 * 1600v!
+  (for ([u (in-list main-sb70)])
+    (hash-set! (squad-registry-tag-owner reg-sb70) (hash-ref u 'id) 'main-army))
+  (define msq-sb70 (hash-ref (squad-registry-squads reg-sb70) 'main-army))
+  (set-squad-record-state! msq-sb70 'stage)
+  (set-squad-record-state-entered-frame! msq-sb70 13000)
+  (define owm-sb70 (make-opponent-world-model 'Terran))
+  (hash-set! (opponent-world-model-known-bldgs owm-sb70) 9701
+             (tracked-enemy-bldg 9701 'orbital-command 'orbital-command 155.0 155.0 1500.0 1.0 0 0 0 #t #f 1500 13100 0))
+  (hash-set! (opponent-world-model-known-bldgs owm-sb70) 9702
+             (tracked-enemy-bldg 9702 'orbital-command 'orbital-command 132.0 155.0 1500.0 1.0 0 0 0 #t #f 4500 13100 0))
+  (hash-set! (opponent-world-model-known-bldgs owm-sb70) 9703
+             (tracked-enemy-bldg 9703 'orbital-command 'orbital-command 96.0 155.0 1500.0 1.0 0 0 0 #t #f 8200 13100 0))
+  (hash-set! (opponent-world-model-known-bldgs owm-sb70) 9704
+             (tracked-enemy-bldg 9704 'orbital-command 'orbital-command 155.0 96.0 1500.0 1.0 0 0 0 #t #f 12200 13180 0))
+  (set-opponent-world-model-last-summary!
+   owm-sb70 (mk-owm-summary 13200 'Terran 26.0 1600.0 (hasheq 'orbital-command 4) 4))
+  (define int-sb70
+    (make-default-macro-tactical-intent
+     #:posture 'macro #:harass-enabled? #t
+     #:primary-objective-xy '(155.0 . 155.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0) (32.0 . 62.0))))
+  (define-values (svs-sb70 _ndsb70 _hbsb70)
+    (step-squad-registry! reg-sb70
+                          (build-frame-perception 13200 (append drones-sb70 main-sb70) z-ths-sb70 '() '()
+                                                  #:supply-used 140 #:supply-cap 180 #:race 'Zerg)
+                          owm-sb70 int-sb70
+                          #:ally-upgrades '(zerglingmovementspeed)))
+  (define mv-sb70 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-sb70))
+  (define hv-sb70 (findf (lambda (sv) (eq? (squad-view-id sv) 'harass-prong-a)) svs-sb70))
+  (check-not-false mv-sb70)
+  (check-not-false hv-sb70)
+  (check-equal? (squad-view-state mv-sb70) 'commit
+                "Snowball finisher bypasses pre-contact cohesion 'stage stall into immediate 'commit")
+
+  ;; (2) Early 4.0s (90f) negative-slope breakoff latches cohort 'retreat AND holds reinforce-staging in 'regroup!
+  (define reg-ns70 (make-squad-registry))
+  (define front-10 (mk-many 'stalker 10 118.0 118.0 1.4)) ; 1750v
+  (define reinf-6  (mk-many 'stalker 6 52.0 34.0 1.2))    ; 12 sup waiting at Natural
+  (for ([u (in-list front-10)]) (hash-set! (squad-registry-tag-owner reg-ns70) (hash-ref u 'id) 'main-army))
+  (for ([u (in-list reinf-6)])  (hash-set! (squad-registry-tag-owner reg-ns70) (hash-ref u 'id) 'reinforce-staging))
+  (define msq-ns70 (hash-ref (squad-registry-squads reg-ns70) 'main-army))
+  (set-squad-record-state! msq-ns70 'commit)
+  (set-squad-record-state-entered-frame! msq-ns70 14000)
+  (define p-ths-ns70 (list (mk-bldg 'nexus 32.0 32.0 #:hp 1000.0 #:sh 1000.0)
+                           (mk-bldg 'nexus 54.0 32.0 #:hp 1000.0 #:sh 1000.0)))
+  (define probes-ns70 (mk-many 'probe 44 34.0 34.0 2.0))
+  (define e-imm-6 (mk-many 'immortal 6 125.0 118.0 1.4)) ; 1650v anti-armor wall
+  (define owm-ns70 (mk-owm-summary 14020 'Protoss 24.0 1650.0 (hasheq 'nexus 2) 2))
+  (define int-ns70 (make-default-macro-tactical-intent #:posture 'macro #:harass-enabled? #f
+                                                       #:primary-objective-xy '(150.0 . 150.0)
+                                                       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (step-squad-registry! reg-ns70
+                        (build-frame-perception 14020 (append probes-ns70 front-10 reinf-6) p-ths-ns70 e-imm-6 '()
+                                                #:supply-used 76 #:supply-cap 110 #:race 'Protoss)
+                        owm-ns70 int-ns70)
+  ;; +50f (<90f): 3 Stalkers die (525v lost vs 0v enemy lost), 7 of 10 Stalkers survive (70% >= 60%, 1225/1650 = 0.742 < 0.80!)
+  (define-values (svs-ns70-2 _ndns70 _hbns70)
+    (step-squad-registry! reg-ns70
+                          (build-frame-perception 14070 (append probes-ns70 (drop front-10 3) reinf-6) p-ths-ns70 e-imm-6 '()
+                                                  #:supply-used 70 #:supply-cap 110 #:race 'Protoss)
+                          owm-ns70 int-ns70))
+  (define mv-ns70-2 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-ns70-2))
+  (define rv-ns70-2 (findf (lambda (sv) (eq? (squad-view-id sv) 'reinforce-staging)) svs-ns70-2))
+  (check-equal? (squad-view-state mv-ns70-2) 'retreat
+                "4s negative-slope breakoff pulls main-army into unified 'retreat at 70% retention")
+  (check-not-false rv-ns70-2)
+  (check-equal? (squad-view-state rv-ns70-2) 'regroup
+                "reinforce-staging holds in 'regroup at rear muster instead of streaming into retreating fight")))
 )
 
 (define fail-cnt (run-tests w40-squad-cohesion-suite))

@@ -1514,7 +1514,77 @@
      (check-equal? (map spell-directive-pattern-name d-ora-3m) '(oracle-aa-lethality-flee)
                    "W68-P0-3: Full-shield Oracle must disengage immediately from >=3 Marines inside AA arc")
      (check-equal? (map spell-directive-pattern-name d-ora-q1) '(oracle-aa-lethality-flee)
-                   "W68-P0-3: Dropped-shield (<55%) Oracle must disengage immediately from Queen AA arc"))))
+                   "W68-P0-3: Dropped-shield (<55%) Oracle must disengage immediately from Queen AA arc"))
+
+   ;; --------------------------------------------------------------------------
+   ;; Disruptor Lead-Velocity Purification Nova (+1.1s * mean_vel, <=13.0t reach)
+   ;; & Ghost Targeted / <80% HP Cloak + 5.5t Rear Pullback
+   ;; --------------------------------------------------------------------------
+   (test-case "Disruptor aims Purification Nova at centroid + 1.1s * mean_velocity clamped within 13.0t reach, and Ghost cloaks / pulls back 5.5t when targeted or <80% HP"
+     ;; (a) Moving ground cluster: 3 Marauders at centroid (84.0, 80.0) moving at vx=+2.0, vy=-1.5 t/s
+     ;;     Expected Nova aim = (84.0 + 1.1*2.0, 80.0 + 1.1*(-1.5)) = (86.2, 78.35), dist from (76,80) = 10.33t <= 13.0t!
+     (define dis-mv (mk-unit 'disruptor 76.0 80.0 #:id 810001))
+     (define zeal-mv (list (mk-unit 'zealot 78.0 79.0 #:id 810002)
+                           (mk-unit 'zealot 78.0 81.0 #:id 810003)))
+     (define e-mara-mv
+       (list (hash-set* (mk-unit 'marauder 84.0 79.6 #:id 810101) 'vx 2.0 'vy -1.5)
+             (hash-set* (mk-unit 'marauder 84.0 80.0 #:id 810102) 'vx 2.0 'vy -1.5)
+             (hash-set* (mk-unit 'marauder 84.0 80.4 #:id 810103) 'vx 2.0 'vy -1.5)))
+     (define d-nova-mv
+       (plan-protoss-spellcaster-micro (cons dis-mv zeal-mv) e-mara-mv #:current-frame 25000))
+     (check-equal? (map spell-directive-ability d-nova-mv) '(purification-nova))
+     (define nv1 (first d-nova-mv))
+     (check-true (< (abs (- (spell-directive-target-x nv1) 86.2)) 0.05)
+                 (format "Disruptor Nova target-x (~a) leads centroid 84.0 by +1.1s * 2.0 = 86.2"
+                         (spell-directive-target-x nv1)))
+     (check-true (< (abs (- (spell-directive-target-y nv1) 78.35)) 0.05)
+                 (format "Disruptor Nova target-y (~a) leads centroid 80.0 by +1.1s * (-1.5) = 78.35"
+                         (spell-directive-target-y nv1)))
+
+     ;; (b) Fast retreating cluster at (87.5, 80.0) with vx=+4.0 t/s -> raw lead 91.9 (15.9t > 13.0t) clamps strictly <= 13.0t!
+     (define dis-cl (mk-unit 'disruptor 76.0 80.0 #:id 810010))
+     (define e-mara-far
+       (list (hash-set* (mk-unit 'marauder 87.5 79.7 #:id 810111) 'vx 4.0 'vy 0.0)
+             (hash-set* (mk-unit 'marauder 87.5 80.3 #:id 810112) 'vx 4.0 'vy 0.0)))
+     (define d-nova-cl
+       (plan-protoss-spellcaster-micro (cons dis-cl zeal-mv) e-mara-far #:current-frame 25100))
+     (check-equal? (map spell-directive-ability d-nova-cl) '(purification-nova))
+     (define nv2 (first d-nova-cl))
+     (define d-reach (sqrt (+ (sqr (- (spell-directive-target-x nv2) 76.0))
+                              (sqr (- (spell-directive-target-y nv2) 80.0)))))
+     (check-true (and (> (spell-directive-target-x nv2) 88.8)
+                      (<= d-reach 13.001))
+                 (format "Disruptor Nova lead target (~a, ~a) is clamped strictly within 13.0t reach (got ~at)"
+                         (spell-directive-target-x nv2) (spell-directive-target-y nv2) d-reach))
+
+     ;; (c) Ghost targeted or <80% HP:
+     ;;     1. Targeted uncloaked Ghost with Personal Cloaking + >=50e immediately triggers cloak-ghost (382)!
+     (define bio-front70 (list (mk-unit 'marine 80.0 79.0 #:id 810201)
+                               (mk-unit 'marine 80.0 81.0 #:id 810202)
+                               (mk-unit 'marauder 80.0 80.0 #:id 810203)))
+     (define gh-tgt (mk-unit 'ghost 79.0 80.0 #:id 810210 #:energy 80.0))
+     (define e-stalker-locking
+       (list (hash-set (mk-unit 'stalker 88.0 80.0 #:id 810301) 'engaged-target-tag 810210)))
+     (define d-gh-clk
+       (plan-terran-spellcaster-micro (cons gh-tgt bio-front70) e-stalker-locking
+                                      #:researched-upgrades '(personal-cloaking)
+                                      #:current-frame 25200))
+     (check-equal? (map spell-directive-ability d-gh-clk) '(cloak-ghost)
+                   "Targeted Ghost with Personal Cloaking immediately triggers cloak-ghost")
+
+     ;;     2. <80% HP Ghost (already cloaked or without cloak) immediately pulls back 5.5t behind x=80.0 frontline (to x <= 74.6)!
+     (define gh-hurt (hash-set* (mk-unit 'ghost 79.0 80.0 #:id 810220 #:hp 70.0 #:energy 90.0)
+                                'max-hp 100.0 'cloaked #t))
+     (define d-gh-pb
+       (plan-terran-spellcaster-micro (cons gh-hurt bio-front70) e-stalker-locking
+                                      #:researched-upgrades '(personal-cloaking)
+                                      #:current-frame 25240))
+     (check-equal? (length d-gh-pb) 1)
+     (check-equal? (spell-directive-target-mode (first d-gh-pb)) 'kite)
+     (check-equal? (spell-directive-pattern-name (first d-gh-pb)) 'ghost-targeted-or-hurt-pullback)
+     (check-true (<= (spell-directive-target-x (first d-gh-pb)) 74.6)
+                 (format "Hurt (<80%% HP) Ghost pulls back 5.5t behind x=80.0 frontline (got x=~a)"
+                         (spell-directive-target-x (first d-gh-pb)))))))
 
 (define failures (run-tests w41-pro-spellcaster-and-det-nuke-suite))
 (when (> failures 0)

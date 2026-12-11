@@ -41,9 +41,17 @@
          make-macro-engine-state
          reset-macro-engine-state!
          step-macro-engine!
+         macro-step-output-goal-directive
          macro-step-output->legacy-decision)
 
 (define *engine-comp-memo-table* (make-weak-hasheq))
+(define *engine-step-memo-table* (make-weak-hasheq))
+(define *macro-output-directive-table* (make-weak-hasheq))
+
+(define (macro-step-output-goal-directive out)
+  (and (or (macro-step-output? out)
+           (macro-engine-state? out))
+       (hash-ref *macro-output-directive-table* out #f)))
 
 (define (make-macro-engine-state)
   (macro-engine-state
@@ -72,6 +80,7 @@
   (reset-ledger-stoichiometry-hysteresis! st)
   (reset-detector-cooldown-state! st)
   (hash-remove! *engine-comp-memo-table* st)
+  (hash-remove! *engine-step-memo-table* st)
   (void))
 
 (define (ht-int ht k [d 0])
@@ -241,7 +250,8 @@
         #:nuke-points nuke-pts-ab
         #:supply-used (macro-step-input-supply-used input)
         #:minerals (macro-step-input-minerals input)
-        #:perception fp))
+        #:perception fp
+        #:owm owm))
      (define depot-infos
        (extract-terran-supply-drop-depots fp))
      (define depot-nearly-done?
@@ -371,10 +381,11 @@
     [(opponent-world-model? owm) (opponent-world-model-last-summary owm)]
     [else #f]))
 
-;; Builds normalized 28-dim `goal-features` for the Goal-Activation Cortex (`lib/neural/goal-cortex.rkt`)
-;; via `make-belief-consistent-goal-features` (zero passive fog-army discount, continuous `aa-deficit`,
-;; and exact `enemy-upgrade-advantage` wiring).
-(define (build-macro-goal-features ledger input bo-front)
+;; Builds normalized 28-dim `goal-features` and evaluates canonical `goal-directive`
+;; (`goal-activations`, `goal-flow-simplex`, `goal-posture-simplex`, `Phi_theta`, `nabla Phi_theta`)
+;; for the Goal-Activation Cortex (`lib/neural/goal-cortex.rkt`) via `make-belief-consistent-goal-features`
+;; with full bilateral attrition, OWM production-fog staleness, and `fog-sigma` matching Layer 5.
+(define (evaluate-macro-goal-directive ledger input bo-front)
   (define race (macro-step-input-race input))
   (define frame (macro-step-input-frame input))
   (define sec (/ (exact->inexact frame) SC2-FASTER-FPS))
@@ -415,7 +426,7 @@
   (define m-rate (resource-ledger-m-rate-sec ledger))
   (define g-rate (resource-ledger-g-rate-sec ledger))
 
-  (define-values (fac-drain-sec open-prim tot-prim missing-addon-frac)
+  (define-values (fac-drain-sec fac-gas-drain-sec open-prim tot-prim missing-addon-frac)
     (case race
       [(Terran)
        (define n-rax (count-equivalent-structures tot 'barracks))
@@ -436,6 +447,9 @@
        (values (+ (* 5.0 (exact->inexact n-rax))  ; physics: ~5.0 resources/sec per Barracks
                   (* 6.5 (exact->inexact n-fac))  ; physics: ~6.5 resources/sec per Factory
                   (* 6.5 (exact->inexact n-sp)))  ; physics: ~6.5 resources/sec per Starport
+               (+ (* 0.8 (exact->inexact n-rax))  ; physics: ~0.8 Vespene/sec Marauder/Reaper share per Barracks
+                  (* 2.8 (exact->inexact n-fac))  ; physics: ~2.8 Vespene/sec Tank/Mine/Cyclone share per Factory
+                  (* 3.6 (exact->inexact n-sp)))  ; physics: ~3.6 Vespene/sec Medivac/Viking/Liberator share per Starport
                open-p
                (max 1 (+ n-rax n-fac n-sp))
                (clamp-fl (/ (exact->inexact (max 0 (- rdy-f tot-addons)))
@@ -452,6 +466,9 @@
        (values (+ (* 5.2 (exact->inexact n-gw))   ; physics: ~5.2 resources/sec per Gateway/WarpGate
                   (* 8.0 (exact->inexact n-robo)) ; physics: ~8.0 resources/sec per Robotics Facility
                   (* 7.5 (exact->inexact n-sg)))  ; physics: ~7.5 resources/sec per Stargate
+               (+ (* 1.5 (exact->inexact n-gw))   ; physics: ~1.5 Vespene/sec Stalker/Templar share per Gateway
+                  (* 3.4 (exact->inexact n-robo)) ; physics: ~3.4 Vespene/sec Immortal/Colossus share per Robo
+                  (* 3.8 (exact->inexact n-sg)))  ; physics: ~3.8 Vespene/sec VoidRay/Oracle/Tempest share per Stargate
                open-p
                (max 1 (+ n-gw n-robo n-sg))
                0.0)]
@@ -459,9 +476,15 @@
        (define n-h (max 1 (count-equivalent-structures tot 'hatchery)))
        (define open-lv (ledger-open-slot-count ledger 'larva))
        (values (* 9.5 (exact->inexact n-h)) ; physics: ~9.5 resources/sec Larva spend per Hatchery+Queen
+               (* 2.2 (exact->inexact n-h)) ; physics: ~2.2 Vespene/sec Roach/Hydra/Ravager share per Hatchery
                open-lv
                (max 3 (* 3 n-h))            ; physics: 3 natural Larva baseline per Hatchery
                0.0)]))
+
+  (define gas-drain-ratio
+    (clamp-fl (/ fac-gas-drain-sec (max 1.0 g-rate)) 0.0 3.0)) ; physics: normalized facility Vespene drain ratio
+  (define min-drain-ratio
+    (clamp-fl (/ (max 0.0 (- fac-drain-sec fac-gas-drain-sec)) (max 2.0 m-rate)) 0.0 3.0)) ; physics: normalized facility mineral drain ratio
 
   (define patch-depletion-urg
     (if (frame-perception? fp)
@@ -558,6 +581,11 @@
     (if (> vis-enemy-val 0.0) (/ vis-enemy-air-val vis-enemy-val) 0.0))
   (define enemy-air-share
     (max (owm-signals-enemy-air-share sig) vis-air-share))
+  (define cap-breakdown-eng (owm-capital-and-siege-breakdown owm))
+  (define enemy-cap-air-cnt
+    (if (hash? cap-breakdown-eng)
+        (exact->inexact (hash-ref cap-breakdown-eng 'capital-air-count 0.0))
+        0.0))
 
   (define-values (home-val-34 _home-val-18 _home-sup-34 real-home-threat?)
     (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
@@ -576,50 +604,189 @@
 
   (define power-spike-active
     (if (and (pair? r-upgs) (>= ally-army-sup 20.0)) 1.0 0.0)) ; pro-data: researched upgrade + >= 20 army supply timing
+  (define prod-stale-sec
+    (if owm (owm-enemy-production-staleness-sec owm frame) 0.0))
   (define fog-staleness
-    (clamp-fl (* 0.45 (owm-tech-posterior-entropy owm)) 0.0 1.0)) ; governor-param: normalized fog entropy
+    (clamp-fl (max (/ prod-stale-sec 120.0) ; physics: 120.0s production/pad staleness horizon matching Layer 5
+                   (* 0.45 (owm-tech-posterior-entropy owm))) ; governor-param: normalized fog entropy floor
+              0.0 1.0))
+  (define fog-sigma
+    (owm-epistemic-fog-uncertainty owm #:fog-staleness fog-staleness))
 
-  (make-belief-consistent-goal-features
-   #:race race
-   #:workers workers
-   #:ready-bases r-bases
-   #:ready-geysers r-geysers
-   #:avail-min (resource-ledger-avail-min ledger)
-   #:avail-gas (resource-ledger-avail-gas ledger)
-   #:min-rate-sec m-rate
-   #:gas-rate-sec g-rate
-   #:facility-drain-sec fac-drain-sec
-   #:open-slots open-prim
-   #:total-slots tot-prim
-   #:patch-depletion-urg patch-depletion-urg
-   #:our-bases t-bases
-   #:enemy-estimated-bases enemy-bases
-   #:missing-addon-frac missing-addon-frac
-   #:cheese-window-rem cheese-window-rem
-   #:t2-ready t2-ready
-   #:t3-ready t3-ready
-   #:our-upgrade-count (length r-upgs)
-   #:enemy-upgrade-count (length owm-enemy-upgs)
-   #:enemy-upgrade-advantage (owm-control-signals-enemy-upgrade-advantage sig)
-   #:enemy-air-share enemy-air-share
-   #:ally-aa-share ally-aa-share
-   #:requires-anti-air? req-aa?
-   #:ally-army-supply ally-army-sup
-   #:supply-used (macro-step-input-supply-used input)
-   #:ally-army-val ally-val
-   #:visible-enemy-val vis-enemy-val
-   #:believed-enemy-val bel-enemy-val
-   #:home-enemy-val (if real-home-threat? home-val-34 0.0)
-   #:imminent-enemy-supply imm-enemy-sup
-   #:power-spike-active power-spike-active
-   #:fog-staleness fog-staleness
-   #:elapsed-sec sec))
+  ;; Extract bilateral permanent attrition matching Layer 5 (`squad-registry.rkt`) to eliminate L4-vs-L5 activation skew
+  (define bilat (extract-bilateral-attrition input))
+  (define own-wk-lost (exact->inexact (hash-ref bilat 'own-workers-lost 0)))
+  (define enemy-wk-killed (exact->inexact (hash-ref bilat 'enemy-workers-killed 0)))
+  (define own-army-lost (exact->inexact (hash-ref bilat 'own-army-val-lost 0.0)))
+  (define enemy-army-killed (exact->inexact (hash-ref bilat 'enemy-army-val-killed 0.0)))
+  (define own-res-lost (exact->inexact (hash-ref bilat 'own-total-resources-lost 0.0)))
+  (define enemy-res-lost (exact->inexact (hash-ref bilat 'enemy-total-resources-lost 0.0)))
+  (define r60-ratio (exact->inexact (hash-ref bilat 'rolling-60s-trade-ratio 1.0)))
+  (define bilat-present?
+    (or (> own-wk-lost 0.0)
+        (> enemy-wk-killed 0.0)
+        (> own-res-lost 0.0)
+        (> enemy-res-lost 0.0)
+        (not (= r60-ratio 1.0))))
+
+  (define gf
+    (make-belief-consistent-goal-features
+     #:race race
+     #:workers workers
+     #:ready-bases r-bases
+     #:ready-geysers r-geysers
+     #:avail-min (resource-ledger-avail-min ledger)
+     #:avail-gas (resource-ledger-avail-gas ledger)
+     #:min-rate-sec m-rate
+     #:gas-rate-sec g-rate
+     #:facility-drain-sec fac-drain-sec
+     #:gas-drain-ratio gas-drain-ratio
+     #:open-slots open-prim
+     #:total-slots tot-prim
+     #:patch-depletion-urg patch-depletion-urg
+     #:our-bases t-bases
+     #:enemy-estimated-bases enemy-bases
+     #:missing-addon-frac missing-addon-frac
+     #:cheese-window-rem cheese-window-rem
+     #:t2-ready t2-ready
+     #:t3-ready t3-ready
+     #:our-upgrade-count (length r-upgs)
+     #:enemy-upgrade-count (length owm-enemy-upgs)
+     #:enemy-upgrade-advantage (owm-control-signals-enemy-upgrade-advantage sig)
+     #:enemy-air-share enemy-air-share
+     #:enemy-capital-air-count enemy-cap-air-cnt
+     #:ally-aa-share ally-aa-share
+     #:requires-anti-air? req-aa?
+     #:ally-army-supply ally-army-sup
+     #:supply-used (macro-step-input-supply-used input)
+     #:ally-army-val ally-val
+     #:visible-enemy-val vis-enemy-val
+     #:believed-enemy-val bel-enemy-val
+     #:home-enemy-val (if real-home-threat? home-val-34 0.0)
+     #:imminent-enemy-supply imm-enemy-sup
+     #:own-workers-lost (and bilat-present? own-wk-lost)
+     #:enemy-workers-killed (and bilat-present? enemy-wk-killed)
+     #:own-army-lost (and bilat-present? own-army-lost)
+     #:enemy-army-killed (and bilat-present? enemy-army-killed)
+     #:own-resources-lost (and bilat-present? own-res-lost)
+     #:enemy-resources-lost (and bilat-present? enemy-res-lost)
+     #:rolling-60s-trade-ratio (and bilat-present? r60-ratio)
+     #:power-spike-active power-spike-active
+     #:fog-staleness fog-staleness
+     #:fog-sigma fog-sigma
+     #:elapsed-sec sec))
+
+  (evaluate-canonical-goal-directive
+   gf
+   #:gas-drain-ratio gas-drain-ratio
+   #:min-drain-ratio min-drain-ratio
+   #:own-workers-lost (and bilat-present? own-wk-lost)
+   #:enemy-workers-killed (and bilat-present? enemy-wk-killed)
+   #:own-army-lost (and bilat-present? own-army-lost)
+   #:enemy-army-killed (and bilat-present? enemy-army-killed)
+   #:own-resources-lost (and bilat-present? own-res-lost)
+   #:enemy-resources-lost (and bilat-present? enemy-res-lost)
+   #:rolling-60s-trade-ratio (and bilat-present? r60-ratio)))
 
 (define (step-macro-engine! st input)
   (define race (macro-step-input-race input))
   (define fp (macro-step-input-perception input))
   (define owm (macro-step-input-owm input))
   (define sum (resolve-owm-summary owm))
+  (define frame-in (macro-step-input-frame input))
+  (define cur-min-in (macro-step-input-minerals input))
+  (define cur-gas-in (macro-step-input-gas input))
+  (define step-memo-eligible?
+    (and (macro-engine-state? st)
+         (not (macro-step-input-override-playbook input))
+         (or (macro-engine-state-bo-handoff-active? st)
+             (and (macro-engine-state-active-playbook st)
+                  (>= (macro-step-input-supply-used input) 60))))) ; pro-data: >= 60 supply post-opening steady-state eligibility
+  (define step-memo-sig
+    (and step-memo-eligible?
+         (vector race
+                 (macro-step-input-enemy-race input)
+                 (macro-step-input-supply-used input)
+                 (macro-step-input-supply-cap input)
+                 (macro-step-input-pending-supply input)
+                 (macro-step-input-larva-count input)
+                 (macro-step-input-mineral-harvesters input)
+                 (macro-step-input-gas-harvesters input)
+                 (macro-step-input-ready-bldg-counts input)
+                 (macro-step-input-total-bldg-counts input)
+                 (macro-step-input-unit-counts input)
+                 (macro-step-input-researched-upgrades input)
+                 (macro-step-input-pending-upgrades input)
+                 (macro-step-input-open-slots input)
+                 (macro-step-input-physical-refusals input)
+                 (and sum (opponent-world-summary-confirmed-bases sum))
+                 (and sum (quotient (max 0 (inexact->exact (round (opponent-world-summary-believed-total-army-value sum)))) 50)) ; physics: 50v (1-Marine) OWM army value quantization
+                 (and sum (inexact->exact (round (opponent-world-summary-believed-total-army-supply sum))))
+                 (and sum (opponent-world-summary-known-unit-counts sum))
+                 (and sum (opponent-world-summary-known-bldg-counts sum))
+                 (and (frame-perception? fp) (frame-perception-enemy-counts fp))
+                 (and (frame-perception? fp) (inexact->exact (round (fp-enemy-visible-army-val fp))))
+                 (and (frame-perception? fp) (inexact->exact (round (fp-ally-army-val fp)))))))
+  (define cached-step-recs
+    (if step-memo-sig (hash-ref *engine-step-memo-table* st '()) '()))
+  (define (step-rec-matches? rec)
+    (and (vector? rec)
+         (let* ([c-frame (vector-ref rec 0)]
+                [c-hits  (vector-ref rec 1)]
+                [c-sig   (vector-ref rec 2)]
+                [c-out   (vector-ref rec 3)]
+                [c-min   (vector-ref rec 5)]
+                [c-gas   (vector-ref rec 6)]
+                [df      (- frame-in c-frame)]
+                [exact-bank? (and (= cur-min-in c-min) (= cur-gas-in c-gas))]
+                [same-25-cost-lattice?
+                 (and (<= 1 df 4) ; governor-param: <= 4f (0.18s) combat micro sub-tick reuse
+                      (= c-hits 0) ; governor-param: at most 1 sub-tick reuse before fresh evaluation
+                      (andmap (lambda (o) (not (memq (macro-order-kind o) '(train morph morph-unit))))
+                              (macro-step-output-orders c-out))
+                      (>= cur-min-in c-min)
+                      (>= cur-gas-in c-gas)
+                      (= (quotient cur-min-in 25) (quotient c-min 25)) ; sc2-constant: all SC2 unit/structure/upgrade costs are multiples of 25M
+                      (= (quotient cur-gas-in 25) (quotient c-gas 25)))] ; sc2-constant: all SC2 Vespene costs are multiples of 25G
+                [high-bank-subtick?
+                 (and (<= 1 df 12) ; governor-param: <= 12f (0.54s) single-step high-bank reuse between fresh macro sweeps
+                      (= c-hits 0) ; governor-param: at most 1 sub-tick reuse before fresh evaluation
+                      (null? (macro-step-output-orders c-out))
+                      (>= c-min 1500) ; physics: >= 1500M surplus bank exceeds all SC2 unit/structure/upgrade costs
+                      (>= c-gas 900)  ; physics: >= 900G surplus bank exceeds all SC2 Vespene thresholds
+                      (or (>= c-min 1800) (< cur-min-in 1800)) ; physics: never straddle 1800M dual-expand surge threshold
+                      (<= 0 (- cur-min-in c-min) 200) ; physics: <= 200M <=12f passive multi-base harvest tick
+                      (<= 0 (- cur-gas-in c-gas) 100))]) ; physics: <= 100G <=12f passive multi-base harvest tick
+           (and (or (and exact-bank? (<= 1 df 24) (< c-hits 3)) ; governor-param: <= 24f (1.07s) / <= 3 hits exact-state 3-slot LRU reuse
+                    same-25-cost-lattice?
+                    high-bank-subtick?)
+                (equal? step-memo-sig c-sig)))))
+  (define hit-step-rec (findf step-rec-matches? cached-step-recs))
+  (cond
+    [hit-step-rec
+     (define cached-out (vector-ref hit-step-rec 3))
+     (define cached-dir (vector-ref hit-step-rec 4))
+     (define updated-rec
+       (vector (vector-ref hit-step-rec 0)
+               (add1 (vector-ref hit-step-rec 1))
+               step-memo-sig
+               cached-out
+               cached-dir
+               (vector-ref hit-step-rec 5)
+               (vector-ref hit-step-rec 6)))
+     (hash-set! *engine-step-memo-table* st
+                (cons updated-rec (remq hit-step-rec cached-step-recs)))
+     (set-macro-engine-state-last-flow-report! st (macro-step-output-flow-report cached-out))
+     (set-macro-engine-state-last-posture! st (macro-step-output-posture cached-out))
+     (set-macro-engine-state-last-comp-mix! st (macro-step-output-comp-mix cached-out))
+     (when cached-dir
+       (hash-set! *macro-output-directive-table* cached-out cached-dir)
+       (hash-set! *macro-output-directive-table* st cached-dir))
+     cached-out]
+    [else
+     (step-macro-engine-core! st input race fp owm sum frame-in step-memo-sig cur-min-in cur-gas-in cached-step-recs)]))
+
+(define (step-macro-engine-core! st input race fp owm sum frame-in step-memo-sig cur-min-in cur-gas-in cached-step-recs)
   (define rich-geysers
     (if (frame-perception? fp) (fp-ally-rich-geyser-count fp) 0))
 
@@ -680,9 +847,10 @@
     (run-bo-executor! st ledger input bo-world bo-scouts))
   (define bo-front (bo-exec-outcome-front-result bo-out))
 
-  ;; Stage 2b: Evaluate Neural Goal-Activation Cortex (`28 -> 32 -> 32 -> 10`)
-  (define goal-feats (build-macro-goal-features ledger input bo-front))
-  (define goals (evaluate-goal-cortex goal-feats))
+  ;; Stage 2b: Evaluate Canonical Neural Goal-Activation Directive (`28 -> 32 -> 32 -> 10` + 6-way simplex + `nabla Phi_theta`)
+  (define goal-dir (evaluate-macro-goal-directive ledger input bo-front))
+  (set-ledger-neural-directive! ledger goal-dir)
+  (define goals (goal-directive-activations goal-dir))
 
   ;; Stage 3: Worker, Expansion & TownHall Governor (Disjoint P/T workers -> Expand -> OC/PF)
   (define sec-eng (/ (exact->inexact (macro-step-input-frame input)) SC2-FASTER-FPS)) ; physics: Faster game seconds
@@ -748,21 +916,27 @@
         (for/fold ([acc (hash-count h)]) ([(k v) (in-hash h)])
           (bitwise-xor acc (equal-hash-code (cons k v))))
         0)) ; physics: 0 empty hash digest
+  (define (ht-unit-comp-digest h)
+    (if (hash? h)
+        (for/fold ([acc 0]) ([(k v) (in-hash h)] #:when (and (real? v) (> v 0)))
+          (define iv (inexact->exact (floor v)))
+          (define bv (if (memq k '(raven viper warp-prism medivac sentry ghost mothership))
+                         iv ; physics: exact count for singleton/capped casters & transports
+                         (quotient iv 4))) ; governor-param: 4-unit coarse bucket keeps Lanchester scores warm across 1-2 cocoon morphs
+          (if (> bv 0) (bitwise-xor acc (equal-hash-code (cons k bv))) acc))
+        0)) ; physics: 0 empty hash digest
   (define comp-memo-sig
     (vector race
             (macro-step-input-enemy-race input)
             posture-now
             handoff-memo-key
-            (ht-memo-digest (macro-step-input-unit-counts input))
+            workers-now
+            (ht-unit-comp-digest (macro-step-input-unit-counts input))
             (ht-memo-digest (macro-step-input-ready-bldg-counts input))
-            (ht-memo-digest (macro-step-input-total-bldg-counts input))
             (macro-step-input-researched-upgrades input)
-            (macro-step-input-pending-upgrades input)
             (ht-memo-digest (and (frame-perception? fp) (frame-perception-enemy-counts fp)))
             (ht-memo-digest (and sum (opponent-world-summary-known-unit-counts sum)))
             (ht-memo-digest (and sum (opponent-world-summary-known-bldg-counts sum)))
-            (quotient (max 0 (resource-ledger-avail-min ledger)) 200) ; governor-param: 200M coarse liquidity bucket
-            (quotient (max 0 (resource-ledger-avail-gas ledger)) 100) ; governor-param: 100G coarse liquidity bucket
             (quotient (max 0 (inexact->exact (floor (macro-step-input-supply-used input)))) 4))) ; governor-param: 4-supply pinch bucket
   (define prev-memo-rec (hash-ref *engine-comp-memo-table* st #f))
   (define memo-hit-vec
@@ -771,8 +945,8 @@
                [c-hits (vector-ref prev-memo-rec 1)]
                [c-sig (vector-ref prev-memo-rec 2)]
                [c-vec (vector-ref prev-memo-rec 3)])
-           (and (<= 0 (- frame-eng c-frame) 16) ; governor-param: 4-step memoization window (0..16 elapsed frames across step_size 1..8)
-                (< c-hits 3) ; governor-param: at most 3 cached reuses per fresh 4-step evaluation
+           (and (<= 0 (- frame-eng c-frame) 32) ; governor-param: <= 32f (1.43s) comp-score memo window across step-memo cycles
+                (< c-hits 3) ; governor-param: at most 3 cached reuses per fresh evaluation
                 (equal? comp-memo-sig c-sig)
                 (begin
                   (hash-set! *engine-comp-memo-table* st
@@ -789,7 +963,7 @@
     (and corner-float-eng? (< flyer-aa-sup-eng 8.0))) ; physics: 8.0 supply reserved strictly for mobile air hunters
   (define believed-enemy-air-val-eng
     (if memo-hit-vec
-        (vector-ref memo-hit-vec 4)
+        (vector-ref memo-hit-vec 2)
         (let ([cal-u-e (owm-calibrated-unit-counts owm)]
               [kn-u-e (if sum (opponent-world-summary-known-unit-counts sum) (hasheq))]
               [fp-u-e (if (and (frame-perception? fp) (hash? (frame-perception-enemy-counts fp)))
@@ -857,14 +1031,24 @@
 
   ;; Top off any leftover unspent Zerg Larvae into Drones up to `W*` when not in acute breach,
   ;; and run fallback Infra Scaler if deferred during Step 5b.
+  ;; W70-P0-2: Consult OWM remembered enemy structures + believed enemy air value (never visible-only `fp-enemy-count`)
+  ;; so AA Queen mineral reservation holds even after our Overlord leaves vision of the enemy Stargate/Spire!
   (define fp-topoff (macro-step-input-perception input))
+  (define enemy-kb-topoff
+    (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
+  (define (enemy-air-bldg-known? bsym)
+    (> (max (owm-or-fp-enemy-count owm fp-topoff bsym)
+            (ht-int enemy-kb-topoff bsym 0))
+       0))
+  (define owm-or-vis-enemy-air-tech?
+    (or (enemy-air-bldg-known? 'stargate)
+        (enemy-air-bldg-known? 'fleet-beacon)
+        (enemy-air-bldg-known? 'spire)
+        (enemy-air-bldg-known? 'greater-spire)
+        (>= believed-enemy-air-val-eng 150.0))) ; physics: OWM-remembered or visible enemy air tech bay or >= 1 armed enemy flyer
   (define hold-topoff-for-aa-queen?
     (and (eq? race 'Zerg)
-         (frame-perception? fp-topoff)
-         (> (+ (fp-enemy-count fp-topoff 'stargate)
-               (fp-enemy-count fp-topoff 'fleet-beacon)
-               (fp-enemy-count fp-topoff 'spire))
-            0) ; physics: scouted enemy air tech bay
+         owm-or-vis-enemy-air-tech?
          (< (count-equivalent-units (macro-step-input-unit-counts input) 'queen) 6) ; pro-data: 6 AA Queens target
          (>= workers-now 34) ; pro-data: >= 34w 2-base Drone floor established
          (> (ledger-open-slot-count ledger 'townhall-any) 0)
@@ -953,20 +1137,37 @@
             saving-sym
             (format-goal-activations-line goals)))
 
-  (macro-step-output
-   orders
-   reservations
-   flow-report
-   bo-front
-   (worker-expand-plan-posture we-plan)
-   (worker-expand-plan-worker-target we-plan)
-   (worker-expand-plan-target-bases we-plan)
-   (worker-expand-plan-army-safety-floor we-plan)
-   comp-mix
-   desired-addons
-   cycling-dir
-   ability-decs
-   telemetry))
+  (define out
+    (macro-step-output
+     orders
+     reservations
+     flow-report
+     bo-front
+     (worker-expand-plan-posture we-plan)
+     (worker-expand-plan-worker-target we-plan)
+     (worker-expand-plan-target-bases we-plan)
+     (worker-expand-plan-army-safety-floor we-plan)
+     comp-mix
+     desired-addons
+     cycling-dir
+     ability-decs
+     telemetry))
+  (hash-set! *macro-output-directive-table* out goal-dir)
+  (when (macro-engine-state? st)
+    (hash-set! *macro-output-directive-table* st goal-dir)
+    (when step-memo-sig
+      (define fresh-rec (vector frame-in 0 step-memo-sig out goal-dir cur-min-in cur-gas-in))
+      (define pruned
+        (for/list ([r (in-list cached-step-recs)]
+                   #:when (and (vector? r)
+                               (<= 0 (- frame-in (vector-ref r 0)) 24) ; governor-param: <= 24f recent window
+                               (not (and (= (vector-ref r 5) cur-min-in)
+                                         (= (vector-ref r 6) cur-gas-in)
+                                         (equal? (vector-ref r 2) step-memo-sig)))))
+          r))
+      (hash-set! *engine-step-memo-table* st
+                 (cons fresh-rec (take pruned (min 2 (length pruned))))))) ; governor-param: 3-slot exact-state LRU
+  out)
 
 ;; Pure drop-in adapter projecting `macro-step-output` to `legacy-macro-decision`
 ;; without importing `lib/priority-macro-brain.rkt`.

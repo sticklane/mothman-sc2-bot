@@ -15,6 +15,7 @@
          "../lib/sc2-game-constants.rkt"
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
+         "../lib/neural/goal-cortex.rkt"
          "../lib/macro/macro-types.rkt"
          "../lib/macro/tech-dag.rkt"
          "../lib/macro/resource-ledger.rkt"
@@ -73,6 +74,7 @@
          #:total-bldgs [total-bldgs #f]
          #:units [units (hasheq)]
          #:researched-upgrades [researched-upgrades '()]
+         #:pending-upgrades [pending-upgrades '()]
          #:open-slots [open-slots (hasheq)]
          #:owm [owm #f]
          #:perception [perception #f])
@@ -80,7 +82,7 @@
    frame race enemy-race minerals gas supply-used supply-cap larva-count
    0 mineral-harvesters gas-harvesters ready-bldgs
    (or total-bldgs ready-bldgs) units #f researched-upgrades
-   '() open-slots (hasheq) (hasheq) #f perception owm #f
+   pending-upgrades open-slots (hasheq) (hasheq) #f perception owm #f
    (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0)
            'wall (cons 44.0 34.0) 'third (cons 72.0 32.0) 'fourth (cons 96.0 32.0))))
 
@@ -88,8 +90,9 @@
                     #:worker-target [worker-target 66]
                     #:target-bases [target-bases 4]
                     #:ally-sup [ally-sup 40.0]
-                    #:s-safe [s-safe 30.0])
-  (worker-expand-plan posture worker-target target-bases s-safe ally-sup 0.0 #t 0.0 (hasheq 'infra 0.85)))
+                    #:s-safe [s-safe 30.0]
+                    #:goals [goals (hasheq 'infra 0.85)])
+  (worker-expand-plan posture worker-target target-bases s-safe ally-sup 0.0 #t 0.0 goals))
 
 (define (ledger-has-commit? ledger sym)
   (not (not (findf (lambda (r) (eq? (ledger-request-id r) sym))
@@ -989,6 +992,119 @@
                      (hasheq 'zealot 0.30 'stalker 0.25 'immortal 0.25 'colossus 0.20))
   (check-false (ledger-has-commit? l-p4-max 'gateway)
                "w69-is4: Negative control - 4b/70-Probe Protoss at supply 194 with 10 Gates adds 0 Gateways"))
+
+;; -----------------------------------------------------------------------------
+;; 9. Wave 70 Lane 3 (W70-P0-3): Terran Dual-EBay + 7:30..8:15 Bio Armory,
+;;    Unshadowed `g-upg-bay` Neural Trigger, & OWM Fog-Persistent Air-Tech Checks
+;; -----------------------------------------------------------------------------
+(let ()
+  (define st-ho (make-macro-engine-state))
+  ;; 9a. 3-base Terran Bio (48 SCVs, +1 Infantry Weapons in progress) builds 2nd Engineering Bay
+  ;;     immediately at >= 125M, and reserves 2nd Engineering Bay at < 125M (80M) so Marines never starve it!
+  (define (mk-tvz-dual-eb-inp min-amt #:armory-cnt [arm-cnt 0] #:ebay-cnt [eb-cnt 1] #:gas-amt [gas-amt 120])
+    (mk-input #:frame 9184 #:race 'Terran #:enemy-race 'Zerg
+              #:minerals min-amt #:gas gas-amt #:supply-used 96 #:supply-cap 134
+              #:mineral-harvesters 36 #:gas-harvesters 12
+              #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 11 'refinery 4
+                                    'barracks 5 'barracks-reactor 3 'barracks-techlab 2
+                                    'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1
+                                    'engineering-bay eb-cnt 'armory arm-cnt)
+              #:units (hasheq 'scv 48 'marine 20 'marauder 6 'siege-tank 2 'medivac 2)
+              #:researched-upgrades '(stimpack combat-shield)
+              #:pending-upgrades '(terran-infantry-weapons-1)
+              #:open-slots (hasheq 'worker 48)
+              #:owm (mk-owm #:frame 9184 #:enemy-race 'Zerg #:confirmed-bases 3
+                            #:known-units (hasheq 'zergling 24 'baneling 8 'queen 4))))
+  (define bio-mix-w70 (hasheq 'marine 0.45 'marauder 0.25 'siege-tank 0.15 'medivac 0.15))
+  (define l-eb2-commit (make-resource-ledger (mk-tvz-dual-eb-inp 160 #:armory-cnt 1)))
+  (run-infra-scaler! l-eb2-commit (mk-tvz-dual-eb-inp 160 #:armory-cnt 1) #f
+                     (mk-we-plan #:posture 'macro #:worker-target 66 #:target-bases 3 #:ally-sup 42.0)
+                     bio-mix-w70)
+  (check-true (ledger-has-commit? l-eb2-commit 'engineering-bay)
+              "w70-is1: 3-base 48-SCV Terran Bio (+1 Weapons researching) commits 2nd Engineering Bay")
+
+  (define l-eb2-resv (make-resource-ledger (mk-tvz-dual-eb-inp 80 #:armory-cnt 1)))
+  (run-infra-scaler! l-eb2-resv (mk-tvz-dual-eb-inp 80 #:armory-cnt 1) #f
+                     (mk-we-plan #:posture 'macro #:worker-target 66 #:target-bases 3 #:ally-sup 42.0)
+                     bio-mix-w70)
+  (check-true (ledger-has-resv? l-eb2-resv 'engineering-bay)
+              "w70-is2: 3-base 48-SCV Terran Bio at 80M (< 125M) places T1-core escrow for 2nd Engineering Bay")
+
+  ;; 9b. 3-base Terran Bio at 6:50 (9184f, 48 SCVs, +1 Weapons researching) starts Armory #1
+  ;;     so 46s Armory finishes by ~7:36 ahead of parallel +2/+2!
+  (define inp-bio-arm (mk-tvz-dual-eb-inp 220 #:armory-cnt 0 #:ebay-cnt 2 #:gas-amt 140))
+  (define l-bio-arm (make-resource-ledger inp-bio-arm))
+  (run-infra-scaler! l-bio-arm inp-bio-arm #f
+                     (mk-we-plan #:posture 'macro #:worker-target 66 #:target-bases 3 #:ally-sup 42.0)
+                     bio-mix-w70)
+  (check-true (or (ledger-has-commit? l-bio-arm 'armory)
+                  (ledger-has-resv? l-bio-arm 'armory))
+              "w70-is3: 3-base 48-SCV Terran Bio at 6:50 (+1 Weapons active) schedules Armory for <= 7:45 readiness")
+
+  ;; 9c. Unshadowed `g-upg-bay` neural trigger: 2-base 33-SCV Terran at 3:43 (5000f, ahead of 4:15 / 5712f static cadence)
+  ;;     at 80M (< 125M) reserves 1st Engineering Bay when neural `upgrades = 0.85`, and skips when `upgrades = 0.05`!
+  (define inp-neural-bay
+    (mk-input #:frame 5000 #:race 'Terran #:enemy-race 'Zerg
+              #:minerals 80 #:gas 60 #:supply-used 52 #:supply-cap 70
+              #:mineral-harvesters 27 #:gas-harvesters 6
+              #:ready-bldgs (hasheq 'orbital-command 2 'supply-depot 5 'refinery 2
+                                    'barracks 3 'barracks-reactor 1 'barracks-techlab 1 'factory 1)
+              #:units (hasheq 'scv 33 'marine 12 'hellion 2)
+              #:researched-upgrades '(stimpack)
+              #:open-slots (hasheq 'worker 33)
+              #:owm (mk-owm #:frame 5000 #:enemy-race 'Zerg #:confirmed-bases 2)))
+  (define goals-hi-upg (goal-activations 0.50 0.40 0.50 0.85 0.50 0.50 0.40 0.40 0.10 0.30))
+  (define goals-lo-upg (goal-activations 0.50 0.40 0.50 0.05 0.50 0.50 0.40 0.40 0.10 0.30))
+  (define l-nbay-hi (make-resource-ledger inp-neural-bay))
+  (run-infra-scaler! l-nbay-hi inp-neural-bay #f
+                     (mk-we-plan #:posture 'macro #:worker-target 50 #:target-bases 2
+                                 #:ally-sup 20.0 #:s-safe 16.0 #:goals goals-hi-upg)
+                     bio-mix-w70)
+  (check-true (ledger-has-resv? l-nbay-hi 'engineering-bay)
+              "w70-is4: Unshadowed g-upg-bay=0.85 triggers 1st Engineering Bay escrow at 33w (< 36w static floor)")
+
+  (define l-nbay-lo (make-resource-ledger inp-neural-bay))
+  (run-infra-scaler! l-nbay-lo inp-neural-bay #f
+                     (mk-we-plan #:posture 'macro #:worker-target 50 #:target-bases 2
+                                 #:ally-sup 20.0 #:s-safe 16.0 #:goals goals-lo-upg)
+                     bio-mix-w70)
+  (check-false (or (ledger-has-commit? l-nbay-lo 'engineering-bay)
+                   (ledger-has-resv? l-nbay-lo 'engineering-bay))
+               "w70-is5: Negative control - g-upg-bay=0.05 at 33w & 80M holds off early Engineering Bay escrow")
+
+  ;; 9d. Fog-persistent OWM air-tech witness: when live `frame-perception` has 0 visible enemy buildings,
+  ;;     OWM remembered `stargate` + `fleet-beacon` still drives anti-air Queen scaling (vs 0-air OWM control)!
+  (define (mk-u id sym x y)
+    (hasheq 'id id 'type sym 'x x 'y y 'z 12.0 'hp 500.0 'max-hp 500.0 'build-progress 1.0))
+  (define fp-empty-fog
+    (build-frame-perception
+     7600
+     (list (mk-u 1 'drone 32.0 32.0) (mk-u 2 'queen 34.0 32.0))
+     (list (mk-u 10 'hatchery 32.0 32.0) (mk-u 11 'hatchery 52.0 32.0) (mk-u 12 'spawning-pool 36.0 34.0))
+     '() '() #:race 'Zerg #:minerals 320 #:vespene 100 #:supply-used 56 #:supply-cap 84)) ; 0 visible enemy units or buildings!
+  (define (run-zerg-fog-air-queen owm-arg)
+    (define inp-z-fog
+      (mk-input #:frame 7600 #:race 'Zerg #:enemy-race 'Protoss
+                #:minerals 320 #:gas 100 #:supply-used 56 #:supply-cap 84 #:larva-count 2
+                #:mineral-harvesters 26 #:gas-harvesters 6
+                #:ready-bldgs (hasheq 'hatchery 1 'lair 1 'spawning-pool 1 'roach-warren 1 'extractor 2)
+                #:units (hasheq 'drone 32 'queen 3 'roach 4 'overlord 10)
+                #:researched-upgrades '(metabolic-boost)
+                #:open-slots (hasheq 'townhall-any 2 'worker 32)
+                #:perception fp-empty-fog
+                #:owm owm-arg))
+    (define l-zf (make-resource-ledger inp-z-fog))
+    (run-infra-scaler! l-zf inp-z-fog #f
+                       (mk-we-plan #:posture 'macro #:worker-target 44 #:target-bases 2 #:ally-sup 14.0 #:s-safe 14.0)
+                       (hasheq 'roach 0.60 'queen 0.25 'zergling 0.15))
+    l-zf)
+  (define l-zf-sg
+    (run-zerg-fog-air-queen
+     (mk-owm #:frame 7600 #:enemy-race 'Protoss #:confirmed-bases 2
+             #:known-units (hasheq 'void-ray 2 'oracle 1)
+             #:known-bldgs (hasheq 'nexus 2 'stargate 2 'fleet-beacon 1))))
+  (check-true (ledger-has-commit? l-zf-sg 'queen)
+              "w70-is6: OWM remembered Stargate/FleetBeacon scales defensive AA Queens even when 0 enemy buildings are in live vision"))
 
 (printf "infra-scaler-test: ~a/~a passed (~a failed)\n"
         *is-test-passed*

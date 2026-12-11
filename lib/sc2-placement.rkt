@@ -6178,9 +6178,10 @@
 ;; along `(-aux, -auy)` toward the map edge / drop airspace, strictly avoiding worker harvest lanes).
 (define (simcity-outer-drop-pocket-cands mcx mcy aux auy)
   (define primary-pocket
-    (for*/list ([depth (in-list '(4.0 4.5 3.5 5.0 5.5))] ; physics: 3.5..5.5t behind mineral-line centroid drop pocket
-                [lat (in-list '(0.0 2.0 -2.0 4.0 -4.0 5.5 -5.5))]
-                #:when (<= (+ (* depth depth) (* lat lat)) 56.0)) ; physics: <=7.5t from mineral centroid covers drop arc
+    (for*/list ([lat-band (in-list '((0.0 2.0 -2.0) (4.0 -4.0 5.5 -5.5)))] ; physics: center mineral-line pocket (|lat|<=2.0) before outer flanks
+                [depth (in-list '(4.0 4.5 3.5 5.0 5.5 6.0))] ; physics: 3.5..6.0t behind mineral centroid (clears depth=3.0 2x2 Pylon + margin)
+                [lat (in-list lat-band)]
+                #:when (<= (+ (* depth depth) (* lat lat)) 56.0)) ; physics: <=7.5t from mineral centroid covers all 8 patches
       (cons (+ mcx (* (- depth) aux) (* lat (- auy)))
             (+ mcy (* (- depth) auy) (* lat aux)))))
   (define secondary-rear
@@ -8682,8 +8683,18 @@
                   (and (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS))
                        (<= (dist2d px0 py0 dp-cx dp-cy) 9.5))) ; physics: <=9.5t Pylon reaching behind-mineral drop pocket
                 (filter-ally-structures-by-syms ally-bldgs '(pylon warp-prism-phasing)))))
-  (define power-sort-x (if (and outer-anti-drop-pocket? has-rear-pocket-pylon?) dp-cx choke-x0))
-  (define power-sort-y (if (and outer-anti-drop-pocket? has-rear-pocket-pylon?) dp-cy choke-y0))
+  (define sb-mining-lane-x (* 0.5 (+ tx0 mcx0))) ; physics: midpoint between outer Nexus and mineral line (inside 6.0..7.0t Battery/Cannon range)
+  (define sb-mining-lane-y (* 0.5 (+ ty0 mcy0))) ; physics: midpoint between outer Nexus and mineral line (inside 6.0..7.0t Battery/Cannon range)
+  (define power-sort-x
+    (cond
+      [(and (eq? canon 'shield-battery) has-rear-pocket-pylon?) sb-mining-lane-x]
+      [(and outer-anti-drop-pocket? has-rear-pocket-pylon?) dp-cx]
+      [else choke-x0]))
+  (define power-sort-y
+    (cond
+      [(and (eq? canon 'shield-battery) has-rear-pocket-pylon?) sb-mining-lane-y]
+      [(and outer-anti-drop-pocket? has-rear-pocket-pylon?) dp-cy]
+      [else choke-y0]))
   (define local-power-disk-cands
     (if need-power?
         (sort
@@ -8693,7 +8704,7 @@
                            (define py0 (exact->inexact (hash-ref p 'y -9999.0)))]
                      #:when (and (or (not (real? bp)) (>= bp SC2-BUILD-COMPLETE-PROGRESS))
                                  (<= (dist2d px0 py0 tx0 ty0) 16.0)) ; physics: <=16.0t ready Pylon near outer TH / drop pocket
-                     [r (in-list '(3.0 4.5 5.8 2.0))] ; physics: concentric rings inside 6.45t Pylon power disk
+                     [r (in-list '(3.0 4.0 5.0 5.8 2.0))] ; physics: concentric integer rings inside 6.45t Pylon power disk
                      [k (in-range 12)] ; physics: 12-spoke angular lattice
                      #:do [(define ang (* k (/ (* 2.0 pi) 12.0)))
                            (define cx0 (+ px0 (* r (cos ang))))
@@ -8705,6 +8716,17 @@
         '()))
   (define base-def-cands
     (cond
+      [(eq? canon 'shield-battery)
+       ;; Prefer enemy-facing front-choke arc first when front-powered, else <=9.5t Restore-band
+       ;; power-disk / drop-pocket slot covering BOTH the outer Nexus and mining Probes before outer flanks.
+       (define raw-sb
+         (append front-choke-cands local-power-disk-cands drop-pocket-cands min-cands perim-cands))
+       (define-values (restore-band far-band)
+         (partition (lambda (pt)
+                      (define d (dist2d (snap-fn (car pt)) (snap-fn (cdr pt)) tx0 ty0))
+                      (and (>= d 5.2) (<= d 9.5))) ; physics: 5.2..9.5t outer Nexus + Probe 6.0t Restore coverage band
+                    raw-sb))
+       (append restore-band far-band)]
       [outer-anti-drop-pocket?
        (define pocket-first
          (if (and (eq? canon 'spore-crawler) (pair? outer-exts))

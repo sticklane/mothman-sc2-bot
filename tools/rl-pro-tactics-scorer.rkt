@@ -2967,7 +2967,7 @@
                                     (define ideal-tot (+ ideal-min (* 3.0 (to-fl our-gases))))
                                     (define sat-ratio (flclamp (/ workers (max 1.0 ideal-tot)) 0.0 1.5))
                                     (define macro-cap
-                                      (case r-sym [(Zerg) 76.0] [(Terran) 66.0] [else 70.0]))
+                                      (case r-sym [(Zerg) 72.0] [(Terran) 66.0] [else 70.0]))
                                     (define worker-cap-frac (flclamp (/ workers macro-cap) 0.0 1.2))
                                     (define min-bank-sec
                                       (flclamp (fltanh-s (/ min-cur (max 15.0 (* m-rate-sec 20.0)))) 0.0 1.0))
@@ -3780,7 +3780,7 @@
   (define fsig (to-fl (flow-rollout-scenario-fog-sigma0 scen)))
   (define e-grow (to-fl (flow-rollout-scenario-enemy-growth-sec scen)))
 
-  (define w-cap (case r-sym [(Zerg) 76.0] [(Protoss) 70.0] [else 66.0]))
+  (define w-cap (case r-sym [(Zerg) 72.0] [(Protoss) 70.0] [else 66.0]))
   (define pend-exp 0.0)
   (define pend-prim 0.0)
   (define pend-tech 0.0)
@@ -4145,7 +4145,7 @@
   (define it    (flvector-ref z 26))
   (define ip    (flvector-ref z 27))
 
-  (define w-max (cond [(fl> iz 0.5) 76.0] [(fl> ip 0.5) 70.0] [else 66.0]))
+  (define w-max (cond [(fl> iz 0.5) 72.0] [(fl> ip 0.5) 70.0] [else 66.0]))
   (define w-cur (flmax 8.0 (fl* cap0 w-max)))
   (define ideal-0 (flmax 16.0 (fl/ w-cur (flmax 0.25 sat0))))
   (define b-cur (flclamp (fl/ ideal-0 20.0) 1.0 6.0))

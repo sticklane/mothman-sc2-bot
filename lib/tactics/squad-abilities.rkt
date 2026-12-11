@@ -2271,15 +2271,14 @@
             (>= (- frame (hash-ref mode-ht0d (cons tr-id 'offscreen-prism-try) -9999)) 16)) ; physics: 16f retry cd
        (define-values (trx try) (uh-xy tr-u cam-x cam-y))
        (define aa-danger? (fp-enemy-aa-within? fp trx try 8.5)) ; physics: <=8.5t urgent AA unphase bypasses dwell
-       (when (and (not (and fix0d? (point-in-budget-viewport? budget trx try)))
-                  (or aa-danger? (< pf 0) (< frame pf) (>= (- frame pf) 36)) ; physics: 36f min dwell when unphasing for >14t army march
-                  (main-army-escort-prism-should-unphase? fp trx try has-main0d? mcx0d mcy0d))
-         (when (emit-batch!
-                (tactical-command-batch tr-sid 'control-group #f
-                                        'batch-ability-no-target 'morph-warp-prism-transport
-                                        (list tr-id) 0 #f #f #f))
-           (hash-set! mode-ht0d tr-id frame)
-           (hash-set! mode-ht0d (cons tr-id 'offscreen-prism-try) frame)))]
+        (when (and (not (and fix0d? (point-in-budget-viewport? budget trx try)))
+                   (or aa-danger? (< pf 0) (< frame pf) (>= (- frame pf) 36)) ; physics: 36f min dwell when unphasing for >14t army march
+                   (main-army-escort-prism-should-unphase? fp trx try has-main0d? mcx0d mcy0d))
+          (when (emit-batch!
+                 (tactical-command-batch tr-sid 'control-group #f
+                                         'batch-ability-no-target 'morph-warp-prism-transport
+                                         (list tr-id) 0 #f #f #f))
+            (hash-set! mode-ht0d (cons tr-id 'offscreen-prism-try) frame)))]
       [(and (> tr-id 0)
             (eq? tr-sym 'warp-prism)
             (memq tr-sid '(harass-prong-a harass-prong-b main-army))
@@ -2288,32 +2287,31 @@
                      (if (pair? (hash-ref tr-u 'passengers #f)) 1.0 0.0)) 0.0) ; physics: 0 cargo unloaded Prism
             (or (< pf 0) (< frame pf) (>= (- frame pf) UNIT-MODE-MORPH-DWELL-MIN-FRAMES))
             (>= (- frame (hash-ref mode-ht0d (cons tr-id 'offscreen-prism-try) -9999)) 16)) ; physics: 16f retry cd
-       (define-values (trx try) (uh-xy tr-u cam-x cam-y))
-       (define ready-to-phase?
-         (if (eq? tr-sid 'main-army)
-             (main-army-escort-prism-should-phase?
-              fp trx try has-main0d? mstate0d mcx0d mcy0d
-              map-home-x map-home-y map-enemy-x map-enemy-y push-target-xy)
-             (let ([cand-anchors
-                    (if (pair? raw-anchors)
-                        raw-anchors
-                        (append (if (and (pair? push-target-xy) (real? (car push-target-xy)) (real? (cdr push-target-xy)))
-                                    (list (cons (to-fl (car push-target-xy) -999.0) (to-fl (cdr push-target-xy) -999.0))) '()) ; physics: -999 sentinel
-                                (if (and (memq sid '(harass-prong-a harass-prong-b))
-                                         (null? (let ([v (hash-ref tr-u 'orders '())]) (if (list? v) v '()))))
-                                    (list (cons scx scy)) '())))])
-               (and (for/or ([ap (in-list cand-anchors)])
-                      (and (fl> (dist2d (car ap) (cdr ap) map-home-x map-home-y) 36.0) ; physics: >36.0t forward drop/warp anchor
-                           (fl<= (dist2d trx try (car ap) (cdr ap)) 2.5))) ; physics: <=2.5t parked at drop/warp anchor
-                    (not (fp-enemy-aa-within? fp trx try 10.0)))))) ; physics: 10.0t zero-AA phasing clearance
-       (when (and (not (and fix0d? (point-in-budget-viewport? budget trx try)))
-                  ready-to-phase?)
-         (when (emit-batch!
-                (tactical-command-batch tr-sid 'control-group #f
-                                        'batch-ability-no-target 'morph-warp-prism-phasing
-                                        (list tr-id) 0 #f #f #f))
-           (hash-set! mode-ht0d tr-id frame)
-           (hash-set! mode-ht0d (cons tr-id 'offscreen-prism-try) frame)))]
+        (define-values (trx try) (uh-xy tr-u cam-x cam-y))
+        (define ready-to-phase?
+          (if (eq? tr-sid 'main-army)
+              (main-army-escort-prism-should-phase?
+               fp trx try has-main0d? mstate0d mcx0d mcy0d
+               map-home-x map-home-y map-enemy-x map-enemy-y push-target-xy)
+              (let ([cand-anchors
+                     (if (pair? raw-anchors)
+                         raw-anchors
+                         (append (if (and (pair? push-target-xy) (real? (car push-target-xy)) (real? (cdr push-target-xy)))
+                                     (list (cons (to-fl (car push-target-xy) -999.0) (to-fl (cdr push-target-xy) -999.0))) '()) ; physics: -999 sentinel
+                                 (if (and (memq sid '(harass-prong-a harass-prong-b))
+                                          (null? (let ([v (hash-ref tr-u 'orders '())]) (if (list? v) v '()))))
+                                     (list (cons scx scy)) '())))])
+                (and (for/or ([ap (in-list cand-anchors)])
+                       (and (fl> (dist2d (car ap) (cdr ap) map-home-x map-home-y) 36.0) ; physics: >36.0t forward drop/warp anchor
+                            (fl<= (dist2d trx try (car ap) (cdr ap)) 2.5))) ; physics: <=2.5t parked at drop/warp anchor
+                     (not (fp-enemy-aa-within? fp trx try 10.0)))))) ; physics: 10.0t zero-AA phasing clearance
+        (when (and (not (and fix0d? (point-in-budget-viewport? budget trx try)))
+                   ready-to-phase?)
+          (when (emit-batch!
+                 (tactical-command-batch tr-sid 'control-group #f
+                                         'batch-ability-no-target 'morph-warp-prism-phasing
+                                         (list tr-id) 0 #f #f #f))
+            (hash-set! mode-ht0d (cons tr-id 'offscreen-prism-try) frame)))]
       [else (void)])))
 
 (define (extract-active-nuke-points effects nuke-points fallback-x fallback-y)
@@ -4725,8 +4723,14 @@
                  (values (+ tc 1)
                          (if (and (hash? eu) (fl>= (to-fl (hash-ref eu 'energy 0.0) 0.0) 75.0)) (+ hc 1) hc))) ; physics: >=75.0e Storm-ready HT
                (values tc hc))))
-       (define excess-ht-4? (>= total-ally-ht-cnt 4)) ; pro-data: >=4 live HTs unlocks <75e excess Archon merge
-       (define excess-keep-cnt (max 0 (- 2 high-en-ht-cnt))) ; pro-data: reserve >=2 HTs for Psi Storm
+       (define enemy-siege-tanks-c
+         (let* ([eg-t (frame-perception-enemy-all-grid fp)]
+                [ev-t (spatial-grid-entries eg-t)])
+           (for/fold ([tc 0]) ([i (in-range (spatial-grid-count eg-t))])
+             (if (memq (fp-entry-sym (vector-ref ev-t i)) '(siege-tank siege-tank-sieged)) (+ tc 1) tc))))
+       (define storm-ht-reserve-cnt (if (>= enemy-siege-tanks-c 4) 4 2)) ; pro-data: >=4 Siege Tanks preserves 4 Storm HTs (9t Storm outranges 3t Archon)
+       (define excess-ht-4? (>= total-ally-ht-cnt (+ storm-ht-reserve-cnt 2))) ; pro-data: >=4 live HTs (>=6 vs Tank wall) unlocks <75e excess Archon merge
+       (define excess-keep-cnt (max 0 (- storm-ht-reserve-cnt high-en-ht-cnt))) ; pro-data: reserve Storm HT floor before Archon merge
        (define ht-by-owner (make-hasheq))
        (define excess-by-owner (make-hasheq))
        (for ([u (in-list onscreen-units)]
@@ -5493,10 +5497,32 @@
                     [else #f])]
                  [(pair)
                   (define ttag (spell-directive-target-tag sd))
+                  (define is-archon-merge? (eq? ab 'archon-warp))
+                  (define archon-tank-reserve-ok?
+                    (if (not is-archon-merge?)
+                        #t
+                        (let* ([abt-e2 (frame-perception-ally-by-tag fp)]
+                               [cu0 (and (hash? abt-e2) (hash-ref abt-e2 cid #f))]
+                               [tu0 (and (hash? abt-e2) (hash-ref abt-e2 ttag #f))]
+                               [cen0 (if (hash? cu0) (to-fl (hash-ref cu0 'energy 0.0) 0.0) 0.0)] ; physics: 0.0e fallback
+                               [ten0 (if (hash? tu0) (to-fl (hash-ref tu0 'energy 0.0) 0.0) 0.0)]) ; physics: 0.0e fallback
+                          (or (not psi-ok?)
+                              (and (fl< cen0 50.0) (fl< ten0 50.0)) ; physics: <50.0e dry Templars always eligible
+                              (let* ([tot-ht-e2
+                                      (for/fold ([tc 0]) ([i (in-range (spatial-grid-count ally-all-g))])
+                                        (if (eq? (fp-entry-sym (vector-ref ally-all-v i)) 'high-templar) (+ tc 1) tc))]
+                                     [eg-t2 (frame-perception-enemy-all-grid fp)]
+                                     [ev-t2 (spatial-grid-entries eg-t2)]
+                                     [tot-tanks-e2
+                                      (for/fold ([tc 0]) ([i (in-range (spatial-grid-count eg-t2))])
+                                        (if (memq (fp-entry-sym (vector-ref ev-t2 i)) '(siege-tank siege-tank-sieged)) (+ tc 1) tc))]
+                                     [res-ht-e2 (if (>= tot-tanks-e2 4) 4 2)]) ; pro-data: >=4 map Siege Tanks reserves 4 Storm HTs
+                                (>= tot-ht-e2 (+ res-ht-e2 2))))))) ; pro-data: >=6 HTs vs Tank wall (or >=4 HTs otherwise) unlocks <75e merge
                   (and (> ttag 0)
                        (not (= cid ttag))
                        (not (hash-has-key? acted-tags ttag))
                        (eq? (owner-sid-for ttag) csid)
+                       archon-tank-reserve-ok?
                        (emit-batch!
                         (tactical-command-batch csid 'viewport-box #t
                                                 'batch-ability-no-target 'archon-warp
@@ -5646,6 +5672,18 @@
                         (not (pure-caster-standoff-sym? usym))
                         (hash-has-key? acted-tags uid)
                         (unit-channel-or-swing-locked? st oledger u frame)
+                        ;; >=125e spell-ready Viper inside 7.5..14.0t cast window (with 0 enemies <=6.8t) holds cast window!
+                        (and (eq? usym 'viper)
+                             (fl>= (to-fl (hash-ref u 'energy 0.0) 0.0) 125.0) ; physics: >=125.0e PBomb/Abduct/Cloud ready Viper
+                             (let-values ([(vx0 vy0) (uh-xy u fcx-c fcy-c)])
+                               (and (not (for/or ([ee (in-list local-enemy-entries)])
+                                           (and (not (fp-entry-bldg? ee))
+                                                (fl<= (dist2d vx0 vy0 (fp-entry-x ee) (fp-entry-y ee)) 6.8)))) ; physics: 6.8t close-danger pullback threshold
+                                    (for/or ([ee (in-list local-enemy-entries)])
+                                      (and (not (fp-entry-bldg? ee))
+                                           (let ([d0 (dist2d vx0 vy0 (fp-entry-x ee) (fp-entry-y ee))])
+                                             (and (fl>= d0 7.5) ; physics: 7.5t inner cast standoff floor
+                                                  (fl<= d0 14.0)))))))) ; physics: 14.0t outer cast window horizon
                         ;; W65-P0-1: Yield AA-clear Raven detecting burrowed/cloaked enemies to forward detector escort!
                         (and (eq? usym 'raven)
                              (let-values ([(rx0 ry0) (uh-xy u fcx-c fcy-c)])

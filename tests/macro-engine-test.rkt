@@ -41,7 +41,12 @@
          "../lib/macro/counter-comp-solver.rkt"
          "../lib/macro/infra-scaler.rkt"
          "../lib/macro/engine.rkt"
-         (only-in "../lib/neural/goal-cortex.rkt" goal-activations goal-larva-worker-fraction)
+         (only-in "../lib/neural/goal-cortex.rkt"
+                  goal-activations
+                  goal-larva-worker-fraction
+                  goal-directive?
+                  goal-directive-shadow-prices
+                  goal-directive-flow-simplex)
          (only-in "../lib/sc2-placement.rkt" solve-pro-simcity-layout-placement select-uncamped-expansion-pad)
          "../lib/headless-macro-sim.rkt")
 
@@ -8781,9 +8786,9 @@
                    #:owm owm-hyper-6b))
   (define plan-5b-hyper-t
     (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-t) inp-5b-hyper-t #f))
-  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-t) 80)
-                   (<= (worker-expand-plan-worker-target plan-5b-hyper-t) 85))
-              (format "w57-l2-2a: Unbreached 5-base Terran vs 6-base hyper-macro stretches W* into 80..85 (got ~a)"
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-t) 66)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-t) 72))
+              (format "w57-l2-2a (W70 Pro ceiling): Unbreached 5-base Terran vs 6-base hyper-macro caps W* cleanly in 66..72 (got ~a)"
                       (worker-expand-plan-worker-target plan-5b-hyper-t)))
 
   ;; Protoss 5-base vs 6-base hyper-macro
@@ -8799,9 +8804,9 @@
                    #:owm owm-hyper-6b))
   (define plan-5b-hyper-p
     (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-p) inp-5b-hyper-p #f))
-  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-p) 80)
-                   (<= (worker-expand-plan-worker-target plan-5b-hyper-p) 85))
-              (format "w57-l2-2b: Unbreached 5-base Protoss vs 6-base hyper-macro stretches W* into 80..85 (got ~a)"
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-p) 68)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-p) 72))
+              (format "w57-l2-2b (W70 Pro ceiling): Unbreached 5-base Protoss vs 6-base hyper-macro caps W* cleanly in 68..72 (got ~a)"
                       (worker-expand-plan-worker-target plan-5b-hyper-p)))
 
   ;; Zerg 5-base vs 6-base hyper-macro
@@ -8816,9 +8821,9 @@
                    #:owm owm-hyper-6b))
   (define plan-5b-hyper-z
     (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-5b-hyper-z) inp-5b-hyper-z #f))
-  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-z) 80)
-                   (<= (worker-expand-plan-worker-target plan-5b-hyper-z) 85))
-              (format "w57-l2-2c: Unbreached 5-base Zerg vs 6-base hyper-macro stretches W* into 80..85 (got ~a)"
+  (check-true (and (>= (worker-expand-plan-worker-target plan-5b-hyper-z) 68)
+                   (<= (worker-expand-plan-worker-target plan-5b-hyper-z) 72))
+              (format "w57-l2-2c (W70 Pro ceiling): Unbreached 5-base Zerg vs 6-base hyper-macro caps W* cleanly in 68..72 (got ~a)"
                       (worker-expand-plan-worker-target plan-5b-hyper-z)))
 
   ;; (2b) Converse guards: normal 3-base opponent keeps Terran W* <= 66, and near-maxout (>= 180 sup) stops stretching!
@@ -10209,6 +10214,135 @@
               (format "w69-l2-2b: Negative control - active defend-rush home breach clamps Terran W* < 68 (post=~a W*=~a)"
                       (worker-expand-plan-posture plan-w69-tb)
                       (worker-expand-plan-worker-target plan-w69-tb))))
+
+;; -----------------------------------------------------------------------------
+;; Wave 70 Lane 2: W70-P0-2 (Layer 3->4 Neural `goal-cortex` Delegation, OWM AA-Queen
+;;                 Fog Hold, 66..72 Pro Worker Ceiling & Zerg 4:00 32-Drone Tempo)
+;; -----------------------------------------------------------------------------
+(printf "[W70-L2] Verifying Wave 70 Lane 2 Neural goal-cortex Delegation, 66..72 Worker Ceiling & Zerg 4:00 Tempo (W70-P0-2)...\n")
+(let ()
+  ;; (1a) Canonical `macro-step-output-goal-directive` attaches 6-way `goal-flow-simplex` + `nabla Phi_theta`,
+  ;;      and passes bilateral attrition + OWM `fog-sigma` into Layer-3 feature evaluation!
+  (define owm-w70-mid
+    (mk-owm-summary #:frame 8960 #:enemy-race 'Protoss #:confirmed-bases 3 #:happy-bases 3
+                    #:est-workers 56 #:believed-army-sup 34 #:believed-army-val 2600 #:imminent-sup 10
+                    #:known-units (hasheq 'stalker 8 'zealot 8 'immortal 2)
+                    #:known-bldgs (hasheq 'nexus 3 'gateway 5 'robotics-facility 1)))
+  (define inp-w70-base
+    (mk-step-input #:frame 8960 #:race 'Terran #:enemy-race 'Protoss
+                   #:minerals 340 #:gas 160 #:supply-used 98 #:supply-cap 126
+                   #:mineral-harvesters 38 #:gas-harvesters 12
+                   #:ready-bldgs (hasheq 'orbital-command 3 'supply-depot 11 'refinery 4
+                                         'barracks 5 'barracks-reactor 3 'barracks-techlab 2
+                                         'factory 1 'factory-techlab 1 'starport 1 'starport-reactor 1)
+                   #:open-slots (hasheq 'worker 38 'townhall-any 3 'barracks-reactor 2 'barracks-techlab 2)
+                   #:units (hasheq 'scv 50 'marine 18 'marauder 6 'siege-tank 2 'medivac 2)
+                   #:researched-upgrades '(stimpack combat-shield)
+                   #:owm owm-w70-mid
+                   #:anchors-xy (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0))))
+  (define inp-w70-attr
+    (struct-copy macro-step-input inp-w70-base
+                 [anchors-xy (hasheq 'main (cons 32.0 32.0) 'natural (cons 52.0 32.0) 'third (cons 72.0 32.0)
+                                     'bilateral-attrition
+                                     (hasheq 'own-workers-lost 10
+                                             'enemy-workers-killed 0
+                                             'own-total-resources-lost 3200.0
+                                             'enemy-total-resources-lost 900.0
+                                             'rolling-60s-trade-ratio 0.42))]))
+  (define st-w70-b (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-b #t)
+  (define out-w70-b (step-macro-engine! st-w70-b inp-w70-base))
+  (define st-w70-a (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-a #t)
+  (define out-w70-a (step-macro-engine! st-w70-a inp-w70-attr))
+  (define dir-b (macro-step-output-goal-directive out-w70-b))
+  (define dir-a (macro-step-output-goal-directive out-w70-a))
+  (check-true (and (goal-directive? dir-b)
+                   (goal-directive? dir-a)
+                   (hash? (goal-directive-shadow-prices dir-b))
+                   (not (equal? (goal-directive-flow-simplex dir-b)
+                                (goal-directive-flow-simplex dir-a))))
+              "w70-l2-1a: step-macro-engine! attaches canonical goal-directive (flow-simplex + shadow-prices) & wires bilateral attrition")
+
+  ;; (1b) `engine.rkt` AA-Queen topoff hold consults OWM remembered Stargate/Spire under fog
+  ;;      (0 visible enemy buildings in `frame-perception`, `known-bldgs` remembers `stargate: 1`)!
+  (define fp-w70-fog-z
+    (build-frame-perception
+     6272
+     (append (for/list ([i (in-range 36)]) (mk-fp-unit (+ 70100 i) 'drone 32.0 32.0))
+             (for/list ([i (in-range 3)])  (mk-fp-unit (+ 70150 i) 'queen 34.0 34.0)))
+     (list (mk-fp-unit 70180 'hatchery 32.0 32.0)
+           (mk-fp-unit 70181 'hatchery 52.0 32.0)
+           (mk-fp-unit 70182 'spawning-pool 36.0 36.0))
+     '() ; 0 currently visible enemy units!
+     '() ; 0 currently visible enemy buildings (Stargate is in fog of war)!
+     #:race 'Zerg #:minerals 100 #:vespene 0 #:supply-used 46 #:supply-cap 62))
+  (define owm-w70-fog-sg
+    (mk-owm-summary #:frame 6272 #:enemy-race 'Protoss #:confirmed-bases 2 #:happy-bases 2
+                    #:est-workers 38 #:believed-army-sup 10 #:believed-army-val 750 #:imminent-sup 4
+                    #:known-units (hasheq)
+                    #:known-bldgs (hasheq 'nexus 2 'gateway 2 'cybernetics-core 1 'stargate 1)))
+  (define st-w70-qz (make-macro-engine-state))
+  (set-macro-engine-state-bo-handoff-active?! st-w70-qz #t)
+  ;; With 100M, 0G, 0 open Roach/Hydra tech, 3 Queens (< 6), 36 Drones (>= 34), and an open Hatchery slot:
+  ;; Zerg holds leftover <150M topoff for AA Queen #4 instead of burning all 100M on extra topoff Drones!
+  (define out-w70-qz
+    (step-macro-engine!
+     st-w70-qz
+     (mk-step-input #:frame 6272 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 100 #:gas 0 #:supply-used 46 #:supply-cap 62 #:larva-count 4
+                    #:mineral-harvesters 30 #:gas-harvesters 6
+                    #:ready-bldgs (hasheq 'hatchery 2 'spawning-pool 1 'extractor 2)
+                    #:open-slots (hasheq 'worker 30 'larva 4 'townhall-any 1)
+                    #:units (hasheq 'drone 36 'queen 3 'zergling 8 'overlord 6)
+                    #:perception fp-w70-fog-z
+                    #:owm owm-w70-fog-sg)))
+  (define drone-cnt-qz
+    (for/sum ([o (in-list (macro-step-output-orders out-w70-qz))]
+              #:when (eq? (macro-order-sym o) 'drone))
+      (macro-order-count o)))
+  (check-true (< drone-cnt-qz 2)
+              (format "w70-l2-1b: OWM-remembered fogged Stargate holds post-Step-6 <150M Zerg topoff for AA Queen (drones=~a)"
+                      drone-cnt-qz))
+
+  ;; (2) Post-9:00 5th/6th base moderation: 4 undepleted bases (< 150 supply) holds at B*=4 when neural expand
+  ;;     is moderate/low, and unlocks B*>=5 when mineral patches deplete (< 3.5 active saturated bases)!
+  (define owm-w70-5b
+    (mk-owm-summary #:frame 13440 #:enemy-race 'Terran #:confirmed-bases 5 #:happy-bases 5
+                    #:est-workers 68 #:believed-army-sup 52 #:believed-army-val 3900))
+  (define fp-w70-depleted-4b
+    (build-frame-perception
+     13440
+     (for/list ([i (in-range 12)]) (mk-fp-unit (+ 70200 i) 'scv 32.0 32.0))
+     (list (hash-set (mk-fp-unit 70250 'orbital-command 32.0 32.0) 'ideal-harvesters 4) ; Main mostly mined out!
+           (hash-set (mk-fp-unit 70251 'orbital-command 52.0 32.0) 'ideal-harvesters 10) ; Nat half depleted!
+           (hash-set (mk-fp-unit 70252 'orbital-command 72.0 32.0) 'ideal-harvesters 16)
+           (hash-set (mk-fp-unit 70253 'planetary-fortress 92.0 32.0) 'ideal-harvesters 16))
+     '() '() #:race 'Terran #:minerals 480 #:vespene 220 #:supply-used 132 #:supply-cap 186))
+  (define inp-w70-4b-full
+    (mk-step-input #:frame 13440 #:race 'Terran #:enemy-race 'Terran
+                   #:minerals 480 #:gas 220 #:supply-used 132 #:supply-cap 186
+                   #:mineral-harvesters 50 #:gas-harvesters 16
+                   #:ready-bldgs (hasheq 'orbital-command 3 'planetary-fortress 1 'supply-depot 16 'refinery 6
+                                         'barracks 6 'barracks-reactor 4 'barracks-techlab 2
+                                         'factory 2 'factory-techlab 2 'starport 2 'starport-reactor 2)
+                   #:open-slots (hasheq 'worker 50 'townhall-any 4 'barracks-reactor 2)
+                   #:units (hasheq 'scv 66 'marine 24 'marauder 8 'siege-tank 4 'medivac 4)
+                   #:owm owm-w70-5b))
+  (define inp-w70-4b-dep
+    (struct-copy macro-step-input inp-w70-4b-full [perception fp-w70-depleted-4b]))
+  (define goals-mid-army (goal-activations 0.50 0.30 0.70 0.80 0.50 0.85 0.55 0.40 0.05 0.20))
+  (define plan-w70-full
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-w70-4b-full) inp-w70-4b-full #f #:goals goals-mid-army))
+  (define plan-w70-dep
+    (plan-worker-and-expand! (make-macro-engine-state) (make-resource-ledger inp-w70-4b-dep) inp-w70-4b-dep #f #:goals goals-mid-army))
+  (check-true (and (= (worker-expand-plan-target-bases plan-w70-full) 4)
+                   (>= (worker-expand-plan-target-bases plan-w70-dep) 5)
+                   (<= (worker-expand-plan-worker-target plan-w70-dep) 72))
+              (format "w70-l2-2: Post-9m 4 undepleted bases (<150 sup) holds B*=4 (got ~a) while <3.5 depleted bases unlocks B*>=5 (got ~a, W*=~a)"
+                      (worker-expand-plan-target-bases plan-w70-full)
+                      (worker-expand-plan-target-bases plan-w70-dep)
+                      (worker-expand-plan-worker-target plan-w70-dep))))
 
 (printf "[MACRO_ENGINE_TESTS] ~a passed, ~a failed\n" *macro-test-passed* *macro-test-failed*)
 (when (> *macro-test-failed* 0)

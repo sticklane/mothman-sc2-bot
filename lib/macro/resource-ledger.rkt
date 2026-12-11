@@ -13,7 +13,8 @@
 ;;      from policy `worker-target` caps.
 ;; =============================================================================
 
-(require racket/list
+(require racket/flonum
+         racket/list
          racket/math
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
@@ -41,6 +42,8 @@
          recompute-reservations-etas
          set-ledger-crisis-preempt?!
          ledger-crisis-preempt?
+         set-ledger-neural-directive!
+         ledger-neural-directive
          reset-ledger-stoichiometry-hysteresis!
          compute-flow-stoichiometry)
 
@@ -64,8 +67,9 @@
 (define MACRO-MIN-BACKBONE-PER-BASE       6)             ; physics: 6 mineral workers/base floor preserves gas slots after harass
 (define MACRO-GSTAR-HOLD-FRAMES           67)            ; governor-param: 3.0s (67f @ 22.4fps) G* hysteresis hold
 
-;; Per-ledger crisis preemption flag & per-engine-state G* hysteresis table (zero global cross-instance state)
+;; Per-ledger crisis preemption flag, neural goal-directive context, & per-engine-state G* hysteresis table
 (define *ledger-crisis-preempt-table* (make-weak-hasheq))
+(define *ledger-neural-directive-table* (make-weak-hasheq))
 (define *ledger-at-max-supply-cap-table* (make-weak-hasheq))
 (define *stoich-hysteresis-table* (make-weak-hasheq))
 (define *stale-short-slot-wait-table* (make-weak-hasheq))
@@ -78,6 +82,16 @@
 (define (ledger-crisis-preempt? ledger)
   (and (resource-ledger? ledger)
        (hash-ref *ledger-crisis-preempt-table* ledger #f)))
+
+(define (set-ledger-neural-directive! ledger dir)
+  (when (resource-ledger? ledger)
+    (if (goal-directive? dir)
+        (hash-set! *ledger-neural-directive-table* ledger dir)
+        (hash-remove! *ledger-neural-directive-table* ledger))))
+
+(define (ledger-neural-directive ledger)
+  (and (resource-ledger? ledger)
+       (hash-ref *ledger-neural-directive-table* ledger #f)))
 
 (define (reset-ledger-stoichiometry-hysteresis! key)
   (when key
@@ -763,8 +777,50 @@
 (define (ledger-reserve! ledger req)
   (define id (ledger-request-id req))
   (define tier (ledger-request-tier req))
-  (define is-expand? (eq? (ledger-request-action-kind req) 'expand))
+  (define akind (ledger-request-action-kind req))
+  (define is-expand? (eq? akind 'expand))
   (define is-bo-expand? (and is-expand? (eq? (ledger-request-controller req) 'bo)))
+  (define ndir (ledger-neural-directive ledger))
+  (define fsim (and (goal-directive? ndir) (goal-directive-flow-simplex ndir)))
+  (define sp-ht (and (goal-directive? ndir) (goal-directive-shadow-prices ndir)))
+  (define w-exp-sim  (if (and (flvector? fsim) (>= (flvector-length fsim) 6)) (flvector-ref fsim 1) 0.16)) ; governor-param: neutral 6-way expand share
+  (define w-army-sim (if (and (flvector? fsim) (>= (flvector-length fsim) 6)) (flvector-ref fsim 2) 0.20)) ; governor-param: neutral 6-way army share
+  (define w-pinf-sim (if (and (flvector? fsim) (>= (flvector-length fsim) 6)) (flvector-ref fsim 3) 0.14)) ; governor-param: neutral 6-way primary-infra share
+  (define w-tinf-sim (if (and (flvector? fsim) (>= (flvector-length fsim) 6)) (flvector-ref fsim 4) 0.15)) ; governor-param: neutral 6-way tech-infra share
+  (define w-tupg-sim (if (and (flvector? fsim) (>= (flvector-length fsim) 6)) (flvector-ref fsim 5) 0.15)) ; governor-param: neutral 6-way tech-upgrades share
+  (define sp-min  (if (hash? sp-ht) (exact->inexact (hash-ref sp-ht 'min-bank 0.0)) 0.0))
+  (define sp-tech (if (hash? sp-ht) (exact->inexact (hash-ref sp-ht 'tech 0.0)) 0.0))
+  (define sp-army (if (hash? sp-ht) (exact->inexact (hash-ref sp-ht 'army-parity 0.0)) 0.0))
+  (define neural-expand-horizon
+    (if (goal-directive? ndir)
+        (let* ([combat-tech-share (+ w-army-sim w-tinf-sim w-tupg-sim)]
+               [exp-scale
+                (cond
+                  [(and (< w-exp-sim 0.06) (>= combat-tech-share 0.68)) ; governor-param: acute neural army+tech spike (<6% expand, >=68% combat+tech)
+                   (clamp-fl (+ 0.25 (* 3.50 w-exp-sim) (* -0.40 (max 0.0 sp-army))) 0.25 0.50)] ; governor-param: 3.0..6.0s tightened spike horizon
+                  [(and (< w-exp-sim 0.16) (>= w-army-sim 0.30) (>= combat-tech-share 0.75)) ; governor-param: active combat+tech simplex (>=30% army, >=75% combat+tech, <16% expand)
+                   (clamp-fl (+ 0.15 (* 1.40 w-exp-sim) (* -0.18 (max 0.0 sp-army))) 0.12 0.45)] ; governor-param: 1.44..5.40s paced combat-first expand save window
+                  [else
+                   (clamp-fl (+ 0.92 (* 1.60 w-exp-sim) (* -0.35 (max 0.0 sp-army))) 1.00 1.50)])]) ; governor-param: 12.0..18.0s normal/proactive expand horizon
+          (* MACRO-EXPAND-RESERVE-HORIZON exp-scale))
+        MACRO-EXPAND-RESERVE-HORIZON))
+  (define neural-research-mult
+    (if (goal-directive? ndir)
+        (clamp-fl (+ 0.80 (* 1.60 w-tupg-sim) (* 1.10 sp-tech)) 0.65 1.35) ; governor-param: simplex + tech shadow-price research horizon multiplier
+        1.0))
+  (define neural-core-mult
+    (cond
+      [(not (goal-directive? ndir)) 1.0]
+      [(eq? akind 'research) neural-research-mult]
+      [(memq akind '(build morph-bldg addon))
+       (if (> (ledger-request-gas-cost req) 0)
+           (clamp-fl (+ 0.70 (* 1.90 w-tinf-sim) (* 1.10 sp-tech)
+                        (* -0.50 (max 0.0 (- w-army-sim 0.55))))
+                     0.45 1.35) ; governor-param: tech-infra simplex + shadow-price escrow multiplier
+           (clamp-fl (+ 0.65 (* 2.00 w-pinf-sim)
+                        (* -0.60 (max 0.0 sp-min)))
+                     0.40 1.25))] ; governor-param: primary-infra simplex + mineral shadow-price escrow multiplier
+      [else 1.0]))
   (define h-max
     (cond
       [(eq? tier 'T0-survival)
@@ -772,13 +828,13 @@
       [is-bo-expand?
        MACRO-BO-EXPAND-RESERVE-HORIZON]
       [is-expand?
-       MACRO-EXPAND-RESERVE-HORIZON]
+       neural-expand-horizon]
       [(and (eq? tier 'T1-core)
-            (eq? (ledger-request-action-kind req) 'research)
+            (eq? akind 'research)
             (>= (ledger-request-gas-cost req) 150)) ; physics: >= 150G +2/+3 upgrades (175..300G) need up to 68s gas save on 3..5 geysers
-       68.0] ; governor-param: 68.0s T1-core high-gas research escrow horizon
+       (* 68.0 neural-research-mult)] ; governor-param: 68.0s T1-core high-gas research escrow horizon scaled by neural research drive
       [(memq tier '(T1-core T2-macro))
-       MACRO-CORE-RESERVE-HORIZON]
+       (* MACRO-CORE-RESERVE-HORIZON neural-core-mult)]
       [else 0.0]))
   (define slot (ledger-request-producer-slot req))
   (define open-cnt (ledger-open-slot-count ledger slot))
@@ -794,9 +850,9 @@
   ;; If producer slot is nonexistent, stuck on unbound <= 2.0s placeholder > 6s, or bank already covers all queues, do not ghost-reserve
   (define max-busy-wait-sec
     (if (and (eq? tier 'T1-core)
-             (eq? (ledger-request-action-kind req) 'research)
+             (eq? akind 'research)
              (>= (ledger-request-gas-cost req) 150)) ; physics: 150..300G +2/+3 upgrades require ~22s gas pre-bank on 3-4 geysers
-        22.0 ; physics: 22.0s pre-banks 225G across final 20% of +1/+2 research
+        (* 22.0 (clamp-fl neural-research-mult 0.85 1.30)) ; physics: 22.0s pre-banks 225G across final 20% of +1/+2 research
         MACRO-BUSY-SLOT-RESERVE-MAX-SEC))
   (define slot-reachable?
     (or (> open-cnt 0)
@@ -813,7 +869,7 @@
                [eff-m-rate (max 4.0 (resource-ledger-m-rate-sec ledger))] ; physics: 4.0 M/s harvest floor
                [exp-horizon (if (eq? tier 'T0-survival)
                                 MACRO-BO-EXPAND-RESERVE-HORIZON
-                                MACRO-EXPAND-RESERVE-HORIZON)])
+                                neural-expand-horizon)])
           (<= (/ missing-m eff-m-rate) exp-horizon))))
   (define max-k (max 1 (ledger-request-count req)))
   (define resv-splittable?
@@ -1079,17 +1135,55 @@
   ;; Initial step Vespene bank (strictly decoupled from mineral bank `m0`)
   (define g0 (exact->inexact (max 0 (macro-step-input-gas input))))
 
-  ;; Continuous neural gas drive from `(g_army, g_tech, g_upgrades)` + physical Vespene floor:
-  ;; whenever active geysers exist and `gas_bank < 550G` with `active_gas_pull_count == 0`,
-  ;; sustain continuous gas inflow for Siege Tanks, Medivacs, Immortals, Ravagers, and Upgrades.
+  ;; Continuous neural gas drive from `goal-flow-simplex` (`w_tech_infra + w_tech_upgrades`),
+  ;; `(g_army, g_tech, g_upgrades)`, and analytical shadow prices `nabla Phi_theta` (`'gas-bank`, `'tech`)
+  ;; across ALL compositions (not only 0-gas openings!), bounded by physical Vespene & mineral backbone floors.
+  (define ledger-ndir (ledger-neural-directive ledger))
+  (define eff-ndir
+    (cond
+      [(and (goal-activations? goals)
+            (or (not (goal-directive? ledger-ndir))
+                (not (eq? (goal-directive-activations ledger-ndir) goals))))
+       (evaluate-canonical-goal-directive
+        goals
+        #:features (and (goal-directive? ledger-ndir) (goal-directive-features ledger-ndir)))]
+      [(goal-directive? ledger-ndir) ledger-ndir]
+      [(goal-activations? goals) (evaluate-canonical-goal-directive goals)]
+      [else #f]))
+  (define eff-goals
+    (cond
+      [(goal-activations? goals) goals]
+      [(goal-directive? eff-ndir) (goal-directive-activations eff-ndir)]
+      [else #f]))
   (define g-army-act
-    (if (goal-activations? goals) (goal-activations-army goals) 0.50)) ; governor-param: neutral 0.50 army activation
+    (if (goal-activations? eff-goals) (goal-activations-army eff-goals) 0.50)) ; governor-param: neutral 0.50 army activation
   (define g-tech-act
-    (if (goal-activations? goals) (goal-activations-tech goals) 0.45)) ; governor-param: neutral 0.45 tech activation
+    (if (goal-activations? eff-goals) (goal-activations-tech eff-goals) 0.45)) ; governor-param: neutral 0.45 tech activation
   (define g-upg-act
-    (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: neutral 0.45 upgrade activation
+    (if (goal-activations? eff-goals) (goal-activations-upgrades eff-goals) 0.45)) ; governor-param: neutral 0.45 upgrade activation
+  (define fsim-stoich
+    (and (goal-directive? eff-ndir) (goal-directive-flow-simplex eff-ndir)))
+  (define w-tech-gas-share
+    (if (and (flvector? fsim-stoich) (>= (flvector-length fsim-stoich) 6))
+        (+ (flvector-ref fsim-stoich 4) (flvector-ref fsim-stoich 5))
+        0.30)) ; governor-param: neutral 0.30 combined tech-infra + tech-upgrades simplex share
+  (define sp-stoich
+    (and (goal-directive? eff-ndir) (goal-directive-shadow-prices eff-ndir)))
+  (define shadow-gas-boost
+    (if (hash? sp-stoich)
+        (clamp-fl (* 1.60 (+ (exact->inexact (hash-ref sp-stoich 'gas-bank 0.0))
+                             (* 0.75 (exact->inexact (hash-ref sp-stoich 'tech 0.0)))))
+                  -0.35 0.55) ; governor-param: bounded shadow-price Vespene demand modulation
+        0.0))
+  (define raw-head-gas-drive
+    (+ (* 0.25 g-army-act) (* 0.40 g-tech-act) (* 0.35 g-upg-act))) ; governor-param: convex head Vespene drive
   (define neural-gas-drive
-    (clamp-fl (+ (* 0.45 g-army-act) (* 0.30 g-tech-act) (* 0.25 g-upg-act)) 0.35 1.0)) ; governor-param: convex neural gas drive
+    (if eff-ndir
+        (clamp-fl (+ (* 0.55 raw-head-gas-drive)
+                     (* 0.85 w-tech-gas-share)
+                     shadow-gas-boost)
+                  0.15 1.45) ; governor-param: continuous simplex + shadow-price Vespene demand multiplier
+        (clamp-fl (+ (* 0.45 g-army-act) (* 0.30 g-tech-act) (* 0.25 g-upg-act)) 0.35 1.0))) ; governor-param: fallback convex neural gas drive
 
   (define max-gas-slots (* SC2-IDEAL-WORKERS-PER-GEYSER r-geysers))
   (define m0 (max 0 (macro-step-input-minerals input)))
@@ -1165,19 +1259,35 @@
         0.0))
 
   ;; Pure Vespene flow demand `R_g` (zero `res-min-tot` coupling, zero `m0 < 100` whipsaw!)
+  ;; Modulated across ALL compositions (not only 0-gas!) by `goal-flow-simplex` + `nabla Phi_theta`.
   (define upg-tech-baseline-sec
     (cond
       [(or (< w-alive 22) (<= r-geysers 0)) 0.0] ; pro-data: >= 22w steady tech/upgrade gas flow
+      [(not eff-ndir)
+       (* 1.50 (exact->inexact (min 2 r-geysers)))] ; physics: ~1.50 G/sec per geyser neutral baseline when goals omitted
       [(or (> g-fac-sec 0.0) comp-uses-gas?)
-       (* 1.50 (exact->inexact (min 2 r-geysers)))] ; physics: ~1.50 G/sec per geyser continuous upgrade/tech progression
+       (* 1.65 neural-gas-drive (exact->inexact (min 3 r-geysers)))] ; governor-param: neural simplex + shadow-price tech/upgrade Vespene demand across active geysers
       [else
-       (* 1.50 neural-gas-drive (exact->inexact (min 2 r-geysers)))])) ; governor-param: neural gas baseline when comp-mix is 0-gas
+       (* 1.55 neural-gas-drive (exact->inexact (min 3 r-geysers)))])) ; governor-param: neural Vespene pre-bank before gas facilities finish
+  (define neural-fac-gas-scale
+    (if (and eff-ndir (>= g0 120.0)) ; physics: >= 120G safe Vespene reserve allows neural simplex to shift marginal gas vs mineral harvesters
+        (clamp-fl (+ 0.55 (* 0.65 neural-gas-drive)) 0.60 1.25) ; governor-param: 0.60..1.25x centered around neutral 0.70 drive = 1.0x
+        1.0))
+  (define r-g-base
+    (+ (* neural-fac-gas-scale (+ g-fac-sec upg-tech-baseline-sec))
+       fwd-tech-gas-sec
+       (/ (exact->inexact res-gas-tot) MACRO-FLOW-HORIZON-SEC)))
+  (define neural-excess-gas-scale
+    (if (and eff-ndir (>= r-geysers 3) (>= g0 90.0)) ; pro-data: >= 3 geysers with >= 90G buffer delegates marginal 3rd..8th geyser harvesters to goal-cortex
+        (clamp-fl (* (+ 0.45 (* 0.75 neural-gas-drive)) ; governor-param: simplex + shadow-price drive centered at ~1.0x for 0.73 drive
+                     (+ 0.35 (* 1.00 (min g-tech-act g-upg-act)))) ; governor-param: bottleneck tech/upgrade inhibition trims marginal geysers above safety floor
+                  0.15 1.25) ; governor-param: bounded 0.15..1.25x marginal Vespene demand above continuous-floor-gas-sec
+        1.0))
   (define r-g-raw
-    (max (+ g-fac-sec
-            fwd-tech-gas-sec
-            upg-tech-baseline-sec
-            (/ (exact->inexact res-gas-tot) MACRO-FLOW-HORIZON-SEC))
-         continuous-floor-gas-sec))
+    (if (> r-g-base continuous-floor-gas-sec)
+        (+ continuous-floor-gas-sec
+           (* neural-excess-gas-scale (- r-g-base continuous-floor-gas-sec)))
+        continuous-floor-gas-sec))
 
   ;; Smooth gas-bank taper strictly above `eff-gas-taper-floor + res_gas`
   (define taper-floor (+ eff-gas-taper-floor (exact->inexact res-gas-tot)))
@@ -1218,7 +1328,11 @@
        (min w-alive MACRO-MIN-BACKBONE-FLOOR)]
       [else
        (min (max 0 (sub1 w-alive)) MACRO-MIN-BACKBONE-FLOOR)])) ; physics: keep 12 mineral workers at 13..15w while preserving >=1 gas slot
-  (define max-allowed-g (min max-gas-slots (max 0 (- w-alive w-min-backbone))))
+  (define pro-gas-slot-cap
+    (if bo-saturate-geysers?
+        max-gas-slots
+        (min max-gas-slots 24))) ; pro-data: 24-worker (8-geyser) late-game Vespene saturation ceiling
+  (define max-allowed-g (min pro-gas-slot-cap (max 0 (- w-alive w-min-backbone))))
   (define g-floor
     (if (> std-active-floor-workers 0)
         (min max-allowed-g
