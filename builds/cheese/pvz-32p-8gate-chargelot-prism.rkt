@@ -36,7 +36,7 @@
   #:branches
   ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-early-pool?)  -> PvZ-ANTI-EARLY-POOL]
-   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+   [(and (time>= 135.0) (enemy-rush-detected?)) ; pro-data: >= 2:15 genuine rush only, never lone scouting Ling poke
     -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff

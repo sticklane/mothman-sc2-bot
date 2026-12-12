@@ -76,7 +76,8 @@
     "resource-ledger-test.rkt"
     "squad-abilities-test.rkt"
     "squad-micro-test.rkt"
-    "squad-registry-test.rkt"))
+    "squad-registry-test.rkt"
+    "w74-mineral-defense-and-vc-protoss-test.rkt"))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))

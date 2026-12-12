@@ -1612,6 +1612,27 @@
                      (>= conf-eb-grad 2) ; physics: opponent stabilized on >= 2 confirmed bases
                      (<= ew-killed-grad 3) ; pro-data: <= 3 worker kills means proxy Robo did not break economy
                      (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 250.0 bel-enemy-army-val))))] ; physics: < 1.60x army wipe parity
+               [(pvt-proxy-stargate-voidray)
+                ;; W74: Let Void Ray #1/#2 execute full hit window (>= hit-min+40s = 230s), then graduate cleanly
+                ;; into 2-base macro if Terran stabilized with Bunker/Turret/Cyclone/8+ Marines and <=1 SCV killed.
+                (and (>= sec vc-grad-min-sec-bo) ; pro-data: >= 230.0s (hit-min+40s) post-VoidRay-spike stabilization check
+                     (<= ew-killed-grad 1) ; pro-data: <= 1 SCV killed means proxy Stargate did not break economy
+                     (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 250.0 bel-enemy-army-val))) ; physics: < 1.60x army wipe parity
+                     (or (>= conf-eb-grad 2) ; physics: Terran stabilized on >= 2 bases
+                         (> (+ (ebldg-grad 'bunker) (ebldg-grad 'missile-turret)
+                               (eunit-grad 'cyclone) (eunit-grad 'viking-fighter))
+                            0)
+                         (>= (eunit-grad 'marine) 8)))] ; pro-data: >= 8 Marines + AA defense holds proxy Void Ray
+               [(pvt-proxy-4gate-zealot-stalker)
+                ;; W74: Graduate cleanly out of 16-Probe 4-Gate if Terran holds >=2 bases with Bunker/Tank/Hellion/8+ Marines.
+                (and (>= sec vc-grad-min-sec-bo) ; pro-data: >= 185.0s (hit-min+40s) post-Zealot-flood stabilization check
+                     (<= ew-killed-grad 2) ; pro-data: <= 2 SCVs killed means 4-Gate did not break economy
+                     (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 250.0 bel-enemy-army-val))) ; physics: < 1.60x army wipe parity
+                     (or (>= conf-eb-grad 2)
+                         (> (+ (ebldg-grad 'bunker) (eunit-grad 'hellion)
+                               (eunit-grad 'siege-tank) (eunit-grad 'siege-tank-sieged))
+                            0)
+                         (>= (eunit-grad 'marine) 8)))] ; pro-data: >= 8 Marines / Bunker holds gasless Zealots
                [(zvt-26d-roach-ravager-bust)
                 ;; W62-P0-1B + W66-P0-2: Respect spec-hit-min-sec + 40.0s runway before lifting
                 ;; 26-Drone bust so Ravager wave actually hits before graduating to 3-base macro.
@@ -1857,7 +1878,7 @@
                     ;; proxy site AND 0 home breach, extend pre-spawn stall grace by +560f (3024 -> 3584f = 2:40).
                     [proxy-foundation-active-safe?
                      (and early-proxy-cheese?
-                          (= home-invade-combat-cnt 0) ; physics: 0 invading enemy combat units at home
+                          (< home-invade-combat-cnt BO-VC-HOME-INVADE-MIN-CNT) ; pro-data: <2 invading enemy combat units (lone scout does not void proxy grace)
                           (not rht-grad?)
                           (or (and (hash? anchors-bo)
                                    (eq? (hash-ref anchors-bo 'proxy-foundation-active? #f) #t))

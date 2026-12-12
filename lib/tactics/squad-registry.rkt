@@ -6099,6 +6099,21 @@
   (define offbase-main-under-fire-14t?
     (and main-offbase-pre?
          (fp-active-enemy-combat-within? fp mvx0 mvy0 OFFBASE-MUSTER-ENEMY-CLEAR-DIST)))
+  ;; W74: Per-entry detector for orphaned post-cheese proxy units (e.g. VoidRay/Immortal >28t from own bases
+  ;; beside an active grounded proxy producer) so mixed home+proxy reinforce-staging never deadlocks on spread.
+  (define (orphaned-proxy-reinf-entry? ee)
+    (and (not home-breach?)
+         (not (eq? (macro-tactical-intent-posture intent) 'cheese-commit))
+         (pair? base-pts)
+         (let ([ex (fp-entry-x ee)]
+               [ey (fp-entry-y ee)])
+           (and (fl> (min-dist-to-own-bases ex ey) 28.0) ; physics: >28.0t forward orphaned proxy unit
+                (for/or ([pe (in-list (frame-perception-ally-prod-bldgs fp))])
+                  (define psym (if (fp-entry? pe) (fp-entry-sym pe) (rec-sym pe)))
+                  (define pfly? (if (fp-entry? pe) (fp-entry-air? pe) (and (hash? pe) (hash-ref pe 'flying? #f))))
+                  (and (not pfly?)
+                       (not (memq psym '(barracks-flying factory-flying starport-flying command-center-flying orbital-command-flying)))
+                       (fl<= (dist2d ex ey (rec-x pe -999.0) (rec-y pe -999.0)) 18.0))))))) ; physics: <=18.0t active grounded proxy producer
   (cond
     [(or outer-siege-regroup? home-camp-counter-wave-hold? home-def-trickle-muster-hold?
          outer-base-wave-muster-hold?
@@ -6192,6 +6207,10 @@
                           (fl>= (fl+ msup0 rsup0) regroup-sup-floor)))))
         (for ([ee (in-list reinf-entries0)])
           (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
+       [(and (pair? reinf-entries0)
+             (ormap orphaned-proxy-reinf-entry? reinf-entries0))
+        (for ([ee (in-list reinf-entries0)] #:when (orphaned-proxy-reinf-entry? ee))
+          (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
        [else (void)])]
     [(and (pair? reinf-entries0)
           (not home-breach?)
@@ -6203,6 +6222,13 @@
                    (fl<= rspread0 (flmin reinf-cohere-r OFFBASE-REINF-MERGE-RADIUS))))
           (fl<= rspread0 (fl+ reinf-cohere-r 6.0))) ; physics: <=14.0t cohesive physical rendezvous links up even from retreat
      (for ([ee (in-list reinf-entries0)])
+       (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
+    ;; W74: Pull orphaned forward proxy remnants (>28t from own bases, beside a grounded proxy producer)
+    ;; into home-staging main-army so a post-cheese VoidRay/Immortal never sits AFK at a proxy for 2+ minutes.
+    [(and (pair? reinf-entries0)
+          (not main-commit-or-engaged?)
+          (ormap orphaned-proxy-reinf-entry? reinf-entries0))
+     (for ([ee (in-list reinf-entries0)] #:when (orphaned-proxy-reinf-entry? ee))
        (assign-tag! reg (fp-entry-tag ee) 'main-army frame))]
     ;; W52-P0-3 (#5186444): Break 'reinforce-staging vs 'retreat main-army deadlock when a dominant (>=2.5x)
     ;; macro army sits waiting at home while a small/stalled main-army remnant has been in 'retreat >=112f (5s).

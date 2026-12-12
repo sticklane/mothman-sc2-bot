@@ -460,15 +460,15 @@
   (define wg-i (step-idx-of 'warp-gate-research))
   (define stk2-i (step-idx-of 'stalker 2))
   (define vr2-i (step-idx-of 'void-ray 2))
-  (check-true (and sg-i stk1-i bat1-i vr1-i wg-i stk2-i vr2-i
+  (check-true (and sg-i stk1-i bat1-i vr1-i vr2-i wg-i
+                   (not stk2-i)
                    (< sg-i stk1-i)
                    (< sg-i bat1-i)
                    (< stk1-i vr1-i)
                    (< bat1-i vr1-i)
-                   (< vr1-i wg-i)
-                   (< vr1-i stk2-i)
-                   (< stk2-i vr2-i))
-              "W65-P0-3: Stargate -> Stalker #1 & Battery #1 -> Void Ray #1 -> WarpGate & Stalker #2 -> Void Ray #2")
+                   (< vr1-i vr2-i)
+                   (< vr2-i wg-i))
+              "W74/W65-P0-3: Stargate -> Stalker #1 & Battery #1 -> Void Ray #1 -> Void Ray #2 -> WarpGate (no gas-stealing Stalker #2)")
 
   ;; End-to-end macro-engine check: when Stargate finishes with Stalker #1 & Battery #1 done and exact 250M/150G,
   ;; Void Ray #1 commits IMMEDIATELY with #:chrono #t (never blocked by Stalker #2 or 500M/300G escrow)!

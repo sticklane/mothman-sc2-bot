@@ -13,11 +13,11 @@
    [16  assimilator]
    [17  assimilator      #:total 2]
    [18  gateway]
+   [19  pylon            #:placement proxy]
    [20  cybernetics-core]
-   [21  pylon            #:placement proxy]
-   [@cyber warp-gate-research]
    [@cyber robotics-facility #:placement proxy]
-   [@cyber stalker 4]
+   [@cyber warp-gate-research]
+   [@cyber stalker 3]
    [@robo immortal 2     #:chrono #t]
    [30  warp-prism]
    [32  gateway          #:placement proxy]
@@ -30,7 +30,9 @@
   #:branches
   ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
    [(enemy-cannon-rush?) -> PvP-ANTI-1BASE-ALLIN]
-   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to defend-rush
+   [(and (time>= 135.0)
+         (not (started? robotics-facility))
+         (enemy-rush-detected?)) ; pro-data: pre-Robo genuine multi-unit rush only, never lone scout Adept/Probe poke
     -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
@@ -46,7 +48,7 @@
   (#:worker-cap 22
    #:max-bases 1
    #:proxy-kind off-path-mid
-   #:proxy-dispatch-sec 45.0
+   #:proxy-dispatch-sec 42.0
    #:proxy-workers 1
    #:proxy-buildings (pylon robotics-facility gateway shield-battery)
    #:hit-trigger (#:min-combat-supply 16 #:min-sec 225.0 #:unit immortal #:upgrade #f)

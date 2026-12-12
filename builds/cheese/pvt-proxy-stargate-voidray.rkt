@@ -18,11 +18,10 @@
    [@cyber stalker 1]
    [@started:stargate shield-battery #:placement proxy #:parallel #t]
    [@stargate void-ray 1 #:chrono #t]
+   [@stargate void-ray 2 #:chrono #t]
    [@cyber warp-gate-research]
-   [@cyber stalker 2]
    [26  shield-battery   #:placement proxy]
    [28  pylon]
-   [@stargate void-ray 2 #:chrono #t]
    [30  gateway])
 
   #:energy

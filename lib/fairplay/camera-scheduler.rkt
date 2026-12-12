@@ -239,6 +239,7 @@
    #f))
 
 (define SCHED-TOTAL-SPM-JUMPS-HT (make-weak-hasheq))
+(define SCHED-LAST-EVAC-JUMP-HT (make-weak-hasheq))
 
 (define (reset-camera-scheduler! sched
                                  #:initial-x [ix 32.0] ; physics: default spawn X
@@ -246,6 +247,7 @@
                                  #:initial-region [reg 'base-main]
                                  #:sync-wire-cam? [sync-wire? #f])
   (hash-remove! SCHED-TOTAL-SPM-JUMPS-HT sched)
+  (hash-remove! SCHED-LAST-EVAC-JUMP-HT sched)
   (set-camera-scheduler-cam-x! sched (exact->inexact ix))
   (set-camera-scheduler-cam-y! sched (exact->inexact iy))
   (set-camera-scheduler-focused-region-id! sched reg)
@@ -987,6 +989,9 @@
                  (< (- frame (camera-scheduler-nova-hold-since-frame sched))
                     NOVA-BALL-HOLD-MAX-LOOPS)))
           (define is-nova-crisis-jump? (active-nova-ball-crisis-bid? best-overall))
+          (define is-evac-crisis-jump?
+            (and (memq best-reg '(nuke-evac raid-evac))
+                 (camera-bid-urgent-crisis? best-overall)))
           (define best-wait-key (if is-unbound-sync-reg? 'unbound-macro-sync best-reg))
           (define best-wait-loops
             (let ([since (hash-ref (camera-scheduler-offscreen-wait-since-ht sched) best-wait-key #f)])
@@ -1035,6 +1040,21 @@
             (and (not onscreen-nova-hold?)
                  is-nova-crisis-jump?
                  (>= dt-last-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
+          (define last-evac-jump-f (hash-ref SCHED-LAST-EVAC-JUMP-HT sched -9999)) ; governor-param: -9999 initial evac jump sentinel
+          (define prev-focused-reg (camera-scheduler-focused-region-id sched))
+          (define prev-is-macro-glance?
+            (or (home-macro-or-base-region? prev-focused-reg)
+                (routine-macro-glance-region? prev-focused-reg)))
+          (define evac-override-cd-ok?
+            (or (eq? best-reg 'nuke-evac)
+                (and (not prev-is-macro-glance?)
+                     (not (eq? prev-focused-reg 'raid-evac))
+                     (>= (- frame last-evac-jump-f) 112)))) ; governor-param: 112f (5.0s) cooldown between raid-evac crisis overrides; never yank mid-macro glance or re-jump raid-evac
+          (define evac-crisis-override-ok?
+            (and (not onscreen-nova-hold?)
+                 is-evac-crisis-jump?
+                 evac-override-cd-ok?
+                 (>= dt-last-jump FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
           (define crisis-override-ok?
             (and (not onscreen-nova-hold?)
                  (camera-bid-urgent-crisis? best-overall)
@@ -1053,13 +1073,17 @@
                                (eq? best-reg 'perimeter-watch))))
                  (or (not best-onscreen)
                      (and (eq? best-overall best-onscreen)
-                          (camera-bid-urgent-crisis? best-overall)
-                          (hash-empty? overdue-regs)
-                          (not has-pending-unbound-sync?)
-                          (not (for/or ([b (in-list all-bids)])
-                                 (not (eq? (camera-bid-region-id b) best-reg))))
-                          (not (in-fairplay-viewport? cx cy bx by 20.0 14.0))) ; physics: recenter isolated urgent >=12.0t rim target outside 20x14 after dwell
+                          (or (and is-evac-crisis-jump?
+                                   evac-override-cd-ok?
+                                   (not (in-fairplay-viewport? cx cy bx by 20.0 13.0))) ; physics: recenter P0 evac mineral line inside 22x15 box-select margin
+                              (and (camera-bid-urgent-crisis? best-overall)
+                                   (hash-empty? overdue-regs)
+                                   (not has-pending-unbound-sync?)
+                                   (not (for/or ([b (in-list all-bids)])
+                                          (not (eq? (camera-bid-region-id b) best-reg))))
+                                   (not (in-fairplay-viewport? cx cy bx by 20.0 14.0))))) ; physics: recenter isolated urgent >=12.0t rim target outside 20x14 after dwell
                      is-nova-crisis-jump?
+                     (and is-evac-crisis-jump? evac-override-cd-ok? (not (eq? best-overall best-onscreen)))
                      starved-unbound-sync-beats-crisis?
                      combat-glance-beats-crisis?
                      (and (active-urgent-retreat-or-battle-bid? best-overall)
@@ -1077,13 +1101,17 @@
                       crisis-override-ok?
                       unbound-sync-override-ok?
                       combat-glance-override-ok?
-                      nova-crisis-override-ok?)
+                      nova-crisis-override-ok?
+                      evac-crisis-override-ok?)
                   beats-onscreen?)
              (define req-dwell
                (max FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
                     (cond
                       [is-nova-crisis-jump?
                        (min NOVA-BALL-HOLD-MAX-LOOPS
+                            (camera-bid-min-dwell-loops best-overall))]
+                      [(and (not routine-dwell-done?) evac-crisis-override-ok?)
+                       (max FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
                             (camera-bid-min-dwell-loops best-overall))]
                       [(or starved-unbound-sync-beats-crisis?
                            combat-glance-beats-crisis?)
@@ -1124,6 +1152,8 @@
                         (not is-unbound-sync-glance?)
                         (not combat-glance-override-ok?))
                (set-camera-scheduler-last-crisis-override-frame! sched frame))
+             (when is-evac-crisis-jump?
+               (hash-set! SCHED-LAST-EVAC-JUMP-HT sched frame))
              (define new-jumps (cons frame (camera-scheduler-spm-jump-frames sched)))
              (set-camera-scheduler-spm-jump-frames! sched new-jumps)
              (hash-update! SCHED-TOTAL-SPM-JUMPS-HT sched add1 0) ; physics: increment cumulative >= 12.0t saccade counter

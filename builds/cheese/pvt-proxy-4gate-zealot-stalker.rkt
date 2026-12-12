@@ -24,15 +24,14 @@
 
   #:branches
   ([(enemy-worker-rush?) -> (abort-to-handoff #:posture defend-worker-rush)]
-   [(and (time>= 135.0) ; pro-data: >= 2:15 enemy proxy/home breach shifts to defend-rush
-         (or (enemy-rush-detected?)
-             (not (natural-safe?))))
+   [(and (time>= 135.0) ; pro-data: >= 2:15 genuine enemy rush only, never lone Reaper scout poke
+         (enemy-rush-detected?))
     -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff
   (#:at (all-steps-started?)
    #:worker-cap 16
-   #:release-at 360.0
+   #:release-at 260.0
    #:max-bases 1
    #:comp ([zealot 1.00])
    #:tech-chain (assimilator cybernetics-core robotics-facility twilight-council forge)
@@ -47,5 +46,5 @@
    #:proxy-buildings (pylon gateway gateway gateway pylon gateway)
    #:hit-trigger (#:min-combat-supply 8 #:min-sec 145.0 #:unit zealot #:upgrade #f)
    #:pull-workers 0
-   #:fallback-sec 360.0
+   #:fallback-sec 260.0
    #:followup PvT-19-NEXUS-BLINK-COLOSSUS))

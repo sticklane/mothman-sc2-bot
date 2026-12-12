@@ -54,6 +54,7 @@
          step-human-attention-controller!
          fairplay-step-result-emitted-cmd-sigs
          emitted-cmd-sig-present?
+         emitted-cmd-sig-point-near?
          fairplay-step-result->typed-wire-actions
          UNBOUND-MACRO-SYNC-SALIENCE
          UNBOUND-PRODUCER-SYNC-SALIENCE)
@@ -919,8 +920,12 @@
   (for*/hash ([cmd (in-list (if (list? wire-cmds) wire-cmds '()))]
               #:when (fairplay-unit-cmd? cmd)
               [ab-id (in-value (fairplay-unit-cmd-ability-id cmd))]
+              [sig-val (in-value (vector (fairplay-unit-cmd-target-kind cmd)
+                                         (fairplay-unit-cmd-target-x cmd)
+                                         (fairplay-unit-cmd-target-y cmd)
+                                         (fairplay-unit-cmd-target-unit-tag cmd)))]
               [utag (in-list (fairplay-unit-cmd-unit-tags cmd))])
-    (values (cons utag ab-id) #t)))
+    (values (cons utag ab-id) sig-val)))
 
 (define (fairplay-step-result-emitted-cmd-sigs res)
   (or (and (fairplay-step-result? res)
@@ -934,6 +939,22 @@
     [(hash? sigs) (and (hash-ref sigs (cons actor-tag ability-id) #f) #t)]
     [(set? sigs) (set-member? sigs (cons actor-tag ability-id))]
     [(list? sigs) (and (member (cons actor-tag ability-id) sigs) #t)]
+    [else #f]))
+
+(define (emitted-cmd-sig-point-near? sigs actor-tag ability-id tx ty [tol 2.5]) ; physics: <=2.5t target point match tolerance
+  (cond
+    [(hash? sigs)
+     (define v (hash-ref sigs (cons actor-tag ability-id) #f))
+     (and (vector? v)
+          (>= (vector-length v) 3)
+          (eq? (vector-ref v 0) 'point)
+          (real? (vector-ref v 1))
+          (real? (vector-ref v 2))
+          (<= (fairplay-dist2d (exact->inexact (vector-ref v 1))
+                               (exact->inexact (vector-ref v 2))
+                               (exact->inexact tx)
+                               (exact->inexact ty))
+              (exact->inexact tol)))]
     [else #f]))
 
 (define (reset-human-attention-controller! ctrl
