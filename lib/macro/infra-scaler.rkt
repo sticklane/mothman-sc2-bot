@@ -1974,29 +1974,40 @@
 ;; W60-P0-3C (#5188705): Cap Zerg static `spore-crawler` ahead of 3rd Hatchery (`<= 1` Spore
 ;; per existing base) and never allow `sav=spore-crawler` escrow to preempt 3rd Hatchery when
 ;; no active enemy air/cloak raid is threatening Drones at home.
-(define (prune-zerg-pre3rd-spore-panic! ledger fp tot race r-bases t-bases posture we-plan)
+(define (prune-zerg-pre3rd-spore-panic! ledger fp owm sum tot units race r-bases t-bases posture we-plan)
   (when (and (eq? race 'Zerg)
              (< t-bases 3) ; pro-data: pre-3rd Hatchery Spore discipline window
              (not (memq posture '(defend-worker-rush cheese-commit))))
+    (define existing-spores (count-equivalent-structures tot 'spore-crawler))
+    (define cal-u-sp (if owm (owm-calibrated-unit-counts owm) (hasheq)))
+    (define kn-u-sp (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
+    (define confirmed-cloak-raider-zero-det?
+      (and (= existing-spores 0)
+           (= (count-equivalent-units units 'overseer) 0)
+           (for/or ([cs (in-list '(banshee dark-templar))])
+             (>= (max (if (hash? cal-u-sp) (ht-fl cal-u-sp cs 0.0) 0.0)
+                      (ht-fl kn-u-sp cs 0.0)
+                      (if (frame-perception? fp) (exact->inexact (fp-enemy-count fp cs)) 0.0))
+                 1.0)))) ; physics: >= 1 confirmed Banshee/DT with 0 Overseers & 0 Spores requires 1st emergency Spore (#5198871)
     (define active-air-raid-near-home?
-      (and (frame-perception? fp)
-           (let ([egrid (frame-perception-enemy-all-grid fp)]
-                 [ths (frame-perception-ally-ths fp)])
-             (for/or ([th (in-list ths)]
-                      #:when (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
-               (fp-grid-ormap-within
-                egrid
-                (exact->inexact (hash-ref th 'x))
-                (exact->inexact (hash-ref th 'y))
-                28.0 ; physics: 28.0t air/cloak raider threat radius around allied Hatcheries
-                (lambda (e _d2)
-                  (and (fp-entry-combat? e)
-                       (or (fp-entry-air? e)
-                           (memq (fp-entry-sym e)
-                                 '(dark-templar banshee oracle mutalisk liberator liberator-ag
-                                                void-ray phoenix battlecruiser))))))))))
+      (or confirmed-cloak-raider-zero-det?
+          (and (frame-perception? fp)
+               (or (pair? (frame-perception-enemy-cloaked-or-burrowed fp))
+                   (let ([egrid (frame-perception-enemy-all-grid fp)]
+                         [ths (frame-perception-ally-ths fp)])
+                     (for/or ([th (in-list ths)]
+                              #:when (and (hash? th) (real? (hash-ref th 'x #f)) (real? (hash-ref th 'y #f))))
+                       (fp-grid-ormap-within
+                        egrid
+                        (exact->inexact (hash-ref th 'x))
+                        (exact->inexact (hash-ref th 'y))
+                        28.0 ; physics: 28.0t air/cloak raider threat radius around allied Hatcheries
+                        (lambda (e _d2)
+                          (or (and (fp-entry-combat? e) (fp-entry-air? e))
+                              (memq (fp-entry-sym e)
+                                    '(dark-templar banshee oracle mutalisk liberator liberator-ag
+                                                   void-ray phoenix battlecruiser)))))))))))
     (unless active-air-raid-near-home?
-      (define existing-spores (count-equivalent-structures tot 'spore-crawler))
       (define exp-resv?
         (ormap (lambda (rv) (eq? (ledger-request-action-kind (ledger-reservation-req rv)) 'expand))
                (resource-ledger-reservations ledger)))
@@ -2301,7 +2312,7 @@
     (when (< (length kept-rs-rr) (length cur-resvs-rr))
       (rebuild-ledger-reservations! ledger kept-rs-rr)))
   ;; 0a2. W60-P0-3C (#5188705) & W61-P0-2B (#5188649): Zerg SporeCrawler Panic & Post-6m Cap Pruners
-  (prune-zerg-pre3rd-spore-panic! ledger fp tot race r-bases t-bases posture we-plan)
+  (prune-zerg-pre3rd-spore-panic! ledger fp owm sum tot units race r-bases t-bases posture we-plan)
   (prune-zerg-post6m-spore-cap! ledger fp owm sum tot race frame r-bases)
   ;; 0b. W49-OPEN-3 Winning-Endgame Anti-Float Air-Tech Unlock vs Terran
   (run-endgame-antifloat-air-tech-unlock! ledger input bo-front fp owm rdy tot units r-upgs

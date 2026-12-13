@@ -2707,6 +2707,7 @@
        (define raven-cov-scale
          (max (cond
                 [(>= e-banshee-cnt-sc 4.0) 2.2] ; physics: >= 4 Banshees requires 1-2 airborne detector Ravens
+                [(>= e-banshee-cnt-sc 1.0) 1.5] ; physics: >= 1 Banshee utilizes 1 airborne detector Raven (#5198878)
                 [(>= e-medivac-cnt-sc 8.0) 1.6] ; physics: >= 8 Medivacs utilizes 1-2 AAM/IM Ravens
                 [else 1.2])
               (* 3.6 (+ cap-air-val-share siege-share)))) ; physics: Raven Interference/AAM coverage scale
@@ -2718,8 +2719,8 @@
          (cond
            [(eq? u 'raven)
             (+ (* 28.0 cap-air-val-share) ; physics: Interference Matrix disables BCs/Carriers/Tempests + Anti-Armor -2
-               (if (>= e-banshee-cnt-sc 4.0)
-                   (* 34.0 (clamp-fl (/ e-banshee-cnt-sc 6.0) 0.65 1.40)) ; physics: mobile airborne detection + AAM/IM counters >= 4 cloaked Banshees
+               (if (>= e-banshee-cnt-sc 1.0)
+                   (* 30.0 (clamp-fl (/ (+ e-banshee-cnt-sc 1.0) 5.0) 0.45 1.45)) ; physics: mobile airborne detection + IM/AAM counters >= 1 Banshee (#5198878)
                    0.0)
                (if (>= e-medivac-cnt-sc 8.0)
                    (* 24.0 (clamp-fl (/ e-medivac-cnt-sc 12.0) 0.65 1.30)) ; physics: Anti-Armor Missile -2 armor + IM cripples >= 8 Medivac fleets
@@ -3357,6 +3358,8 @@
                    (exact->inexact (max 25 (enemy-combat-unit-value 'zealot))))
                 tot-e-val)
              0.0))
+       (define e-phoenix-cnt-sc (ht-fl enemy-dist 'phoenix 0.0))
+       (define e-muta-cnt-sc (ht-fl enemy-dist 'mutalisk 0.0))
        (define bio-infra-mult
          (if (not terran-bio-backbone-sc?)
              1.0
@@ -3382,7 +3385,9 @@
                            (not early-mass-reaper-sc?)) ; physics: W57-P0-3 early mass Reapers lifts Cyclone Lock-On damper
                        (or (not (eq? u 'thor))
                            (and (< cap-air-val-share 0.20)
-                                (< enemy-cap-air-sup-sc 12.0)))) ; physics: W57-P0-1 >= 12 supply capital air lifts 0.38x Thor damper
+                                (< enemy-cap-air-sup-sc 12.0)
+                                (< e-muta-cnt-sc 4.0)
+                                (< e-phoenix-cnt-sc 4.0)))) ; physics: >= 12 sup capital air or >= 4 Mutalisks/Phoenixes lifts 0.38x Thor Javelin damper (#5198876)
                   0.38] ; governor-param: prevent 1 un-upgraded Factory from evicting 3..8 Barracks Bio + Ghost
                  [else 1.0]))))
 
@@ -3517,8 +3522,6 @@
        ;; Generalized Lanchester ranged/mixed combat efficiency (`exponent ~ 1.7` -> `0.59` power,
        ;; rising smoothly toward `0.66` against stacked capital-air fleets where high-EHP / high-alpha
        ;; capital counters avoid surface-area/cliff/armor collapse!), discounted by `exp(-dt_fund / tau_horizon)`.
-       (define e-phoenix-cnt-sc (ht-fl enemy-dist 'phoenix 0.0))
-       (define e-muta-cnt-sc (ht-fl enemy-dist 'mutalisk 0.0))
        (define early-tvp-3gate-chargelot-sc?
          (detect-early-tvp-3gate-chargelot-rush? input enemy-dist))
        (define terran-anti-zealot-mult
@@ -3608,30 +3611,30 @@
                 (let ([cap-def (clamp-fl (/ (- terran-aa-parity-tgt-sc t-aa-parity-ratio) terran-aa-parity-tgt-sc) 0.0 1.0)]
                       [cap-load (clamp-fl (/ (- enemy-cap-air-sup-sc 8.0) 16.0) 0.25 1.80)]) ; physics: continuous capital-air fleet intensity
                   (+ 1.0 (* 1.10 cap-def (+ 0.55 (* 0.45 cap-load)))))]
-               [(and (>= t-vik-threat-sup 4.0) ; physics: real air-combat/air-control threat below parity boosts Viking air superiority
+               [(and (>= t-vik-threat-sup 2.5) ; physics: >= 2.5 air-combat threat supply (incl. 1 Banshee = 3.0 sup) boosts Viking air superiority
                      (< (ht-fl enemy-dist 'battlecruiser 0.0) 4.0) ; physics: mass BCs (>= 4) keep Thor HIP parity alongside Vikings
                      (or (>= e-tank-cnt-sc 2.0) (>= t-vik-threat-sup 6.0)
-                         (>= e-banshee-cnt-sc 4.0) (>= e-medivac-cnt-sc 8.0)))
+                         (>= e-banshee-cnt-sc 1.0) (>= e-medivac-cnt-sc 8.0)))
                 (let ([air-ctrl-def (clamp-fl (/ (- 1.25 t-aa-parity-ratio) 1.25) 0.0 1.0)]
                       [tank-vis-w (clamp-fl (/ e-tank-cnt-sc 4.0) 0.0 1.0)]) ; physics: Siege Tank lines amplify flying vision priority
                   (+ 1.0 (* 1.35 air-ctrl-def (+ 0.45 (* 0.85 tank-vis-w)))))]
                [else 1.0])
              1.0))
-       ;; W65-P1-4 (#5187624/#5188633): Anti-Banshee (>= 4) & Anti-Medivac-Fleet (>= 8) Viking + 1-2 Detector Raven surge.
+       ;; W65-P1-4 (#5187624/#5188633) + W76 (#5198878): Anti-Banshee (>= 1) & Anti-Medivac-Fleet (>= 8) Viking + 1-2 Detector Raven surge.
        (define terran-anti-banshee-medivac-mult
          (if (and (eq? race 'Terran)
-                  (or (>= e-banshee-cnt-sc 4.0) ; physics: >= 4 Banshees (incl. cloaked) demands Viking air-clear + 1-2 detector Ravens
+                  (or (>= e-banshee-cnt-sc 1.0) ; physics: >= 1 Banshee (incl. cloaked) demands Viking air-clear + 1 detector Raven (#5198878)
                       (>= e-medivac-cnt-sc 8.0))) ; physics: >= 8 Medivacs (massive drop/heal fleet) demands Viking snipers + Raven
              (let ([air-fleet-load
-                    (clamp-fl (+ (* 0.20 (max 0.0 (- e-banshee-cnt-sc 3.0)))
+                    (clamp-fl (+ (* 0.20 (max 0.0 (- e-banshee-cnt-sc 0.5)))
                                  (* 0.10 (max 0.0 (- e-medivac-cnt-sc 7.0))))
-                              0.25 1.35)]) ; physics: continuous Banshee/Medivac fleet intensity
+                              0.20 1.35)]) ; physics: continuous Banshee/Medivac fleet intensity
                (case u
                  [(viking viking-fighter)
                   (+ 1.25 (* 0.55 air-fleet-load))] ; physics: 9t ranged Vikings clear Banshees & snipe Medivac fleets (modulated by parity mult)
                  [(raven)
                   (if (< live-ravens max-ravens-sc)
-                      (+ 1.40 (if (>= e-banshee-cnt-sc 4.0) 0.45 0.20)) ; physics: 1 detector Raven default; up to 2 strictly vs >= 4 cloaked Banshees/DTs/Lurkers
+                      (+ 1.35 (if (>= e-banshee-cnt-sc 4.0) 0.50 0.25)) ; physics: 1 detector Raven default vs 1..3 Banshees; up to 2 strictly vs >= 4 cloaked
                       0.0)]
                  [else 1.0]))
              1.0))
@@ -4280,20 +4283,22 @@
                           (/ 1.0 (+ 1.0 (* 1.95 rhl-load)))) ; physics: steep ~0.34x at 8 Roach/Hydra or 2 Lurkers down to ~0.17x vs mass Roach+Hydra+Lurker
                         1.0)]
                    [muta-m
-                    (if (>= e-muta-cnt-sc 4.0) ; physics: >= 4 Mutalisks forms raiding flock demanding Hydra+Corruptor AA
-                        (let ([ml (clamp-fl (/ (- e-muta-cnt-sc 3.0) 5.0) 0.20 2.40)] ; physics: continuous Mutalisk flock intensity
-                              [spire-rdy-sc? (> (+ (count-equivalent-structures rdy 'spire)
-                                                   (count-equivalent-structures rdy 'greater-spire))
-                                                0)])
-                          (case u
-                            [(hydralisk) (+ 1.0 (* 0.95 ml))] ; physics: fast Lair ranged AA DPS protects bases & army
-                            [(corruptor) (if spire-rdy-sc?
-                                             (+ 1.0 (* 1.25 ml)) ; physics: 2-armor Spire flyer hard-counters Glave Wurm Mutalisks
-                                             (+ 1.0 (* 0.65 ml)))]
-                            [(baneling)  (/ 1.0 (+ 1.0 (* 2.40 ml)))] ; physics: 0-AA Banelings starve gas needed for Hydras/Corruptors
-                            [(zergling)  (/ 1.0 (+ 1.0 (* 0.35 ml)))] ; physics: 0-AA ground kited freely by Mutalisk flocks
-                            [else        1.0]))
-                        1.0)])
+                    (let ([zvz-enemy-spire-sc? (> (+ (eb-cnt-sc 'spire) (eb-cnt-sc 'greater-spire)) 0)])
+                      (if (or (>= e-muta-cnt-sc 2.0) zvz-enemy-spire-sc?) ; physics: >= 2 Mutalisks or enemy Spire demands Hydra+Corruptor AA (#5198863)
+                          (let* ([eff-muta-sc (max e-muta-cnt-sc (if zvz-enemy-spire-sc? 2.0 0.0))]
+                                 [ml (clamp-fl (/ (- eff-muta-sc 1.0) 5.0) 0.20 2.40)] ; physics: continuous Mutalisk flock intensity
+                                 [spire-rdy-sc? (> (+ (count-equivalent-structures rdy 'spire)
+                                                      (count-equivalent-structures rdy 'greater-spire))
+                                                   0)])
+                            (case u
+                              [(hydralisk) (+ 1.0 (* 0.95 ml))] ; physics: fast Lair ranged AA DPS protects bases & army
+                              [(corruptor) (if spire-rdy-sc?
+                                               (+ 1.0 (* 1.25 ml)) ; physics: 2-armor Spire flyer hard-counters Glave Wurm Mutalisks
+                                               (+ 1.0 (* 0.65 ml)))]
+                              [(baneling)  (/ 1.0 (+ 1.0 (* 2.40 ml)))] ; physics: 0-AA Banelings starve gas needed for Hydras/Corruptors
+                              [(zergling)  (/ 1.0 (+ 1.0 (* 0.35 ml)))] ; physics: 0-AA ground kited freely by Mutalisk flocks
+                              [else        1.0]))
+                          1.0))])
                (* roach-m ling-rhl-m muta-m))
              1.0))
        ;; W55-P0-1B (#5186458/#5185902): PvT Bio Core Discipline (Charge Zealot + Colossus + Storm/Archon).
@@ -5442,7 +5447,7 @@
               [l13d (if (and pvt-chargelot-zea-p (not (assq 'zealot l13d0))) (append l13d0 (list pvt-chargelot-zea-p)) l13d0)]
               [l13  (if (and pvp-fort-tmp-p (not (assq 'tempest l13d))) (append l13d (list pvp-fort-tmp-p)) l13d)]
               [zvz-muta-cnt-cm (if (eq? race 'Zerg) (ht-fl enemy-dist 'mutalisk 0.0) 0.0)]
-              [zvz-muta-flock-cm? (and (eq? race 'Zerg) (>= zvz-muta-cnt-cm 4.0))] ; physics: >= 4 enemy Mutalisks demands Hydra+Corruptor AA pin
+              [zvz-muta-flock-cm? (and (eq? race 'Zerg) (>= zvz-muta-cnt-cm 2.0))] ; physics: >= 2 enemy Mutalisks demands Hydra+Corruptor AA Top-K pin (#5198863)
               [zvz-muta-hy-p (and zvz-muta-flock-cm? (assq 'hydralisk combat-pos-pairs))]
               [zvz-muta-cor-p
                (and zvz-muta-flock-cm?
@@ -10237,11 +10242,14 @@
          (try-promote-tech! 'raven
                             (if (>= cloak-risk CC-DETECTOR-URGENT-THRESH) 'T0-survival 'T1-core)
                             'detector-prereq))
-       (when (and cap-air-committed?
+       (define tvz-muta-flock-armory?
+         (>= (max (ht-fl enemy-dist 'mutalisk 0.0) (obs-enemy-unit-cnt-pre 'mutalisk)) 5.0)) ; physics: >= 5 Mutalisks unlocks Javelin splash Thor Armory (#5198876)
+       (when (and (or cap-air-committed? tvz-muta-flock-armory?)
                   (>= r-bases 2)
                   (>= workers 34) ; pro-data: >= 34w on 2+ bases unlocks Armory for Thor + Ship/Vehicle upgrades
                   (> (count-equivalent-structures rdy 'factory) 0)
-                  (or (= (count-equivalent-structures rdy 'starport) 0)
+                  (or tvz-muta-flock-armory?
+                      (= (count-equivalent-structures rdy 'starport) 0)
                       (and (not sp1-reactor-locked-need-raven?)
                            (>= (+ (count-equivalent-units units 'viking-fighter)
                                   (count-equivalent-units units 'thor))
@@ -10840,7 +10848,8 @@
   (define zvz-muta-flock-main?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
-         (>= zvz-muta-cnt-main 4.0))) ; physics: W54-P1-5 >= 4 ZvZ Mutalisks fast-tracks Hydra+Corruptor+Spore per saturated mineral line
+         (or (>= zvz-muta-cnt-main 2.0) ; physics: >= 2 ZvZ Mutalisks fast-tracks Hydra+Corruptor+Spore per saturated mineral line (#5198863)
+             (> (+ (enemy-bldg-cnt 'spire) (enemy-bldg-cnt 'greater-spire)) 0))))
   (define zvz-enemy-roach-rav-active-main?
     (and (eq? race 'Zerg)
          (eq? enemy-race 'Zerg)
@@ -10857,11 +10866,16 @@
     (if (and (eq? race 'Protoss) (eq? eff-midgame-static-aa-sym 'shield-battery))
         (+ have-static-aa (count-equivalent-structures (live-total-bldg-counts) 'shield-battery))
         have-static-aa))
+  (define acute-air-or-cloak-zero-aa?
+    (and (= eff-have-static-aa 0)
+         (>= workers 15) ; physics: >= 15 workers preserves >= 14 harvesters after 1st emergency Spore/Turret/Cannon
+         (or (>= cloak-risk CC-DETECTOR-URGENT-THRESH)
+             (and (eq? race 'Zerg) direct-air-harass-seen?)))) ; physics: 0 Spores under confirmed Oracle/Banshee/Mutalisk/Cloak raid (#5198871/#5198875)
   (define midgame-air-harass-base-deficit?
-    (and (or confirmed-air-harass? pvz-anti-muta-emerg-main?)
-         (or past-early-mobile-aa-crisis? zvz-muta-flock-main? pvz-anti-muta-emerg-main?) ; physics: >= 4 ZvZ Mutas or PvZ Spire/Muta bypasses early-mobile delay
-         (>= r-bases (if pvz-anti-muta-emerg-main? 1 2)) ; physics: W61-P0-2E even 1-base Protoss protects mineral line vs Mutalisks
-         (or pvz-anti-muta-emerg-main? (>= workers 24)) ; pro-data: >= 24w saturated 2+ base mineral lines warrant 1 static AA per uncovered base
+    (and (or confirmed-air-harass? pvz-anti-muta-emerg-main? acute-air-or-cloak-zero-aa?)
+         (or past-early-mobile-aa-crisis? zvz-muta-flock-main? pvz-anti-muta-emerg-main? acute-air-or-cloak-zero-aa?) ; physics: urgent cloak / Zerg raider at 0 Spores bypasses 5:00/8-sup delay
+         (>= r-bases (if (or pvz-anti-muta-emerg-main? acute-air-or-cloak-zero-aa?) 1 2)) ; physics: even 1-base protects mineral line vs urgent cloak/Muta/raider
+         (or pvz-anti-muta-emerg-main? acute-air-or-cloak-zero-aa? (>= workers 24)) ; pro-data: >= 24w saturated 2+b mineral lines (or >= 15w 1st emergency static AA)
          (> uncovered-base-aa-cnt 0)
          (< eff-have-static-aa (+ r-bases geyser-span-extra-aa 1)))) ; physics: bound midgame static AA <= r_bases + 1 across Cannons+Batteries
   ;; W61-P0-2B (#5188649): Post-6m Zerg Spore Crawler cap (<= 1 per active Hatchery/Lair/Hive
@@ -12353,6 +12367,13 @@
         (define hold-thor-armory-before-viking1?
           (and (eq? race 'Terran)
                (not terran-heavy-cap-air-main?) ; physics: W57-P0-1 >= 12 supply capital air never delays Armory/FactoryTechLab for Thors
+               (not (and (eq? u 'raven)
+                         (= enemy-cap-air-sup-main 0.0) ; physics: vs active Battlecruiser/Carrier/Tempest with 0 Vikings, start Viking #1 on bare SP#1 before TechLab
+                         (or (>= cloak-risk 0.90) ; governor-param: >= 0.90 active cloak-unit posterior (vs 0.80 unconfirmed StarportTechLab)
+                             (>= (max (ht-fl enemy-dist 'banshee 0.0) (obs-enemy-unit-cnt 'banshee)) 1.0)))) ; physics: never hold detector Raven behind Viking #1 vs confirmed cloak/Banshee (#5198878)
+               (not (and (eq? u 'thor)
+                         (or (>= (max (ht-fl enemy-dist 'mutalisk 0.0) (obs-enemy-unit-cnt 'mutalisk)) 4.0)
+                             (>= (max (ht-fl enemy-dist 'phoenix 0.0) (obs-enemy-unit-cnt 'phoenix)) 4.0)))) ; physics: never hold Javelin Thor behind Viking #1 vs >= 4 Mutalisks/Phoenixes (#5198876)
                (memq u '(thor raven battlecruiser))
                (> (count-equivalent-structures rdy 'starport) 0)
                (= (+ (count-equivalent-units units 'viking-fighter)

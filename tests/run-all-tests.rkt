@@ -78,7 +78,8 @@
     "squad-micro-test.rkt"
     "squad-registry-test.rkt"
     "w74-mineral-defense-and-vc-protoss-test.rkt"
-    "w75-mineral-hazards-pro-parity-and-arbiter-test.rkt"))
+    "w75-mineral-hazards-pro-parity-and-arbiter-test.rkt"
+    "w76-harass-econ-queen-actuation-and-aa-test.rkt"))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))

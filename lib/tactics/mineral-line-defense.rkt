@@ -305,12 +305,19 @@
                   out-intents))))
 
   ;; 2. Cohesive batched focus-fire ATTACK (23) with FP-4b post-gather STOP (4) synchronization
+  (define forced-zerg-surround?
+    (and zerg-prepool-surround-fight?
+         (not prepool-pure-wr-surround-override?)
+         (not early-proxy-cannon-pull?)
+         (not lone-worker-harass-only?)))
   (define min-batch-n
-    (if prepool-pure-wr-surround-override?
-        prepool-surround-min-batch-n
-        6)) ; pro-data: >=6 healthy SCVs/Probes for cohesive P/T worker-rush surround
+    (cond
+      [prepool-pure-wr-surround-override? prepool-surround-min-batch-n]
+      [forced-zerg-surround?
+       (min 4 (max 1 (length leased-def-worker-tags)))] ; physics: >=4 (or all remaining) cornered Zerg Drones stand-and-fight cohesively (#5201866)
+      [else 6])) ; pro-data: >=6 healthy SCVs/Probes for cohesive P/T worker-rush surround
   (define cohesive-active?
-    (and (or prepool-pure-wr-surround-override? pt-cohesive-wr-active?)
+    (and (or prepool-pure-wr-surround-override? forced-zerg-surround? pt-cohesive-wr-active?)
          (>= (length leased-def-worker-tags) min-batch-n)
          (pair? eff-in-base-enemies)))
   (when cohesive-active?
@@ -405,7 +412,7 @@
                        out-intents)))])))
   (worker-rush-surround-result
    injured-wset
-   (or prepool-pure-wr-surround-override? pt-cohesive-wr-active?)
+   (or prepool-pure-wr-surround-override? forced-zerg-surround? pt-cohesive-wr-active?)
    out-intents
    out-cam-bids))
 

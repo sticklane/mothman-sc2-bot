@@ -2991,7 +2991,7 @@
     (max bel-enemy-sup imm-enemy-sup vis-near-sup home-sup-34))
   (define defend-rush-exp-escrow-suppressed?
     (and (eq? posture 'defend-rush)
-         (>= t-bases 1) ; physics: >= 1 living TownHall suppresses expansion escrow while outnumbered (0 THs must rebuild)
+         (>= t-bases 2) ; physics: >= 2 living TownHalls suppresses 3rd+ expansion escrow while outnumbered (1-base escapes via stabilized/unbreached Natural #5198873)
          (or (and (> defend-rush-enemy-army-val-we 0.0)
                   (>= defend-rush-enemy-army-val-we
                       (* WE-DEFEND-RUSH-ESCROW-RATIO ally-val-est)))
@@ -3191,7 +3191,7 @@
         0))
   (define active-home-siege-or-overrun?
     (and under-attack?
-         (or (> home-val-18 0.0) ; physics: <= 18.0t inner TownHall/mineral-line siege fire (e.g. 13t Sieged Tanks)
+         (or (>= home-val-18 (max 450.0 (* 0.65 ally-val-est))) ; physics: >= 450.0 & >= 0.65x standing army inner-18t siege force (ignores 1-2 unit harass #5198872/#5201867)
              (> vis-near-sup ally-army-sup) ; physics: visible <= 34t siege force outnumbers standing army
              (not (frame-perception? fp)))))
   (define besieged-army-depleted?
@@ -3496,14 +3496,14 @@
                   (>= g-workers-prelim 0.50)) ; governor-param: >= 0.50 neural worker activation
              (max base-pro-ceil (min w-phys terran-multi-base-floor))
              base-pro-ceil)))
+  (define besieged-worker-floor
+    (cond
+      [post10m-def-econ-recovery? WE-POST10M-DEF-ECON-FLOOR-W]
+      [(>= active-mining-bases 2) 24] ; physics: >= 24w 1.5-line survival floor across >= 2 living bases prevents W*=16 collapse (#5201867/#5201872/#5201873)
+      [else SC2-IDEAL-WORKERS-PER-MINERAL-LINE]))
   (define besieged-w-cap
     (if besieged-army-depleted?
-        (inexact->exact
-         (floor (max (exact->inexact
-                      (if post10m-def-econ-recovery?
-                          WE-POST10M-DEF-ECON-FLOOR-W
-                          SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
-                     (exact->inexact workers))))
+        (max besieged-worker-floor workers)
         race-macro-cap))
   (define zerg-66plus-severely-outgunned?
     (and (eq? race 'Zerg)
@@ -3602,7 +3602,7 @@
     (or (eq? posture 'defend-worker-rush)
         (and besieged-army-depleted?
              (not post10m-def-econ-recovery?)
-             (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
+             (>= workers besieged-worker-floor))
         (and under-attack? (< ally-army-sup 6.0)) ; physics: < 6 army supply during active in-base attack
         (and (not post10m-def-econ-recovery?)
              (> imm-home-thr 0.70)))) ; governor-param: > 0.70 imminent home threat yields 100% Larvae to defenders
@@ -4135,7 +4135,8 @@
     (or (eq? posture 'defend-worker-rush)
         (and besieged-army-depleted?
              (not post10m-def-econ-recovery?)
-             (>= workers SC2-IDEAL-WORKERS-PER-MINERAL-LINE))
+             (or (>= workers besieged-worker-floor)
+                 (< (resource-ledger-avail-min ledger) WE-PT-SURVIVAL-MIN-CUTOFF)))
         (and under-attack?
              (< (resource-ledger-avail-min ledger) WE-PT-SURVIVAL-MIN-CUTOFF)
              (< ally-army-sup s-safe))))
@@ -4228,7 +4229,7 @@
                   (zerg-pre3rd-tech-throttled? race t-bases posture tot rid
                                                #:urgent-spire? urgent-spire-we?
                                                #:urgent-hydra? confirmed-air-we?
-                                               #:urgent-lair? (or confirmed-cloak-we? urgent-spire-we?)
+                                               #:urgent-lair? (or confirmed-cloak-we? confirmed-air-we? urgent-spire-we?)
                                                #:extra-active extra-kept)]
                  [else #f]))))
     (define (counts-toward-tech-we? rq)
@@ -5021,12 +5022,21 @@
            (>= (count-equivalent-structures tot 'photon-cannon) active-mining-bases-sd)
            (>= (count-equivalent-structures tot 'shield-battery) active-mining-bases-sd)))
     (define acute-cloak-or-banshee?
-      (or (>= banshees 2) ; sc2-constant: >= 2 enemy Banshees
+      (or (>= banshees 1) ; physics: >= 1 enemy Banshee threatens mineral-line wipe (#5198871/#5198878)
           (>= dark-templars 1) ; physics: >= 1 enemy Dark Templar
           (>= widow-mines 4) ; sc2-constant: >= 4 enemy Widow Mines
           (>= oracles 1) ; physics: >= 1 enemy Oracle
           (>= mutalisks 1) ; physics: >= 1 enemy Mutalisk
           cloaked-or-burrowed-vis?))
+    (define zero-static-aa-emerg?
+      (and acute-cloak-or-banshee?
+           (= (count-equivalent-structures
+               tot
+               (case race
+                 [(Zerg) 'spore-crawler]
+                 [(Terran) 'missile-turret]
+                 [else 'photon-cannon]))
+              0))) ; physics: 0 active mineral-line static AA/detection structures under confirmed raider/cloak
     (define zerg-pre3rd-exp-block?
       (and (eq? race 'Zerg)
            skip-zerg-pre3rd-exp-save?
@@ -5047,15 +5057,18 @@
                                                           void-ray phoenix battlecruiser))))))))))))
     (define urgent-stage3-ok?
       (or (not urgent-only?)
-          (and (or home-drop-pressure? cloaked-or-burrowed-vis?)
+          (and (or home-drop-pressure? cloaked-or-burrowed-vis? zero-static-aa-emerg?)
                (>= (resource-ledger-avail-min ledger)
-                   (if acute-cloak-or-banshee? 350 450))))) ; physics: preserve Stage-3 worker/tech-unit headroom before Stage 4-6
+                   (cond
+                     [zero-static-aa-emerg? 150] ; sc2-constant: >= 150M covers 1st emergency Spore (75M) / Turret (100M) / Cannon (150M) (#5198871)
+                     [acute-cloak-or-banshee? 350]
+                     [else 450]))))) ; physics: preserve Stage-3 worker/tech-unit headroom before Stage 4-6
     (when (and threat-active?
                urgent-stage3-ok?
                (not protoss-many-open-combat-slots?)
                (not zerg-pre3rd-exp-block?)
                (or (not (eq? race 'Zerg))
-                   (>= workers 24))) ; pro-data: >= 24 Drones sustains per-base Spore Crawler defense
+                   (>= workers (if zero-static-aa-emerg? 15 24)))) ; pro-data: >= 15w allows 1st emergency Spore; >= 24w sustains full per-base Spores
       (define (same-step-cnt sym)
         (+ (for/sum ([r (in-list (ledger-committed-requests ledger))]
                      #:when (eq? (ledger-request-id r) sym))

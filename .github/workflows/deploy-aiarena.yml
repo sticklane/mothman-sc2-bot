@@ -366,8 +366,10 @@ jobs:
                   else:
                       print(f"ACTIVE Competition #{COMPETITION_ID}: {bname} (#{bid})")
 
+          event_name = os.environ.get("EVENT_NAME", "").strip()
           raw_req_count = os.environ.get("REQUEST_MATCHES", "").strip()
-          req_matches = int(raw_req_count) if raw_req_count.isdigit() else 8
+          default_req_matches = 8 if event_name == "workflow_dispatch" else 0
+          req_matches = int(raw_req_count) if raw_req_count.isdigit() else default_req_matches
 
           if req_matches > 0 and active_bots:
               opponents = resolve_opponents(os.environ.get("OPPONENTS_SPEC", "div3-5"))

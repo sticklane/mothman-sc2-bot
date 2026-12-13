@@ -680,7 +680,7 @@
                       (not (eq? (ledger-request-tier r-req) 'T0-survival))
                       (not t1-tech-protected?)
                       (not supply-resv-protected?))
-                 (loop-resv (cdr rs) bypassed-cm)]
+                 (loop-resv (cdr rs) (+ bypassed-cm m-j))] ; physics: preempted reservation releases its m_j from downstream cumulative cm_raw
                 [else
                  (define exclude-mj?
                    (and gas-bottlenecked-j?

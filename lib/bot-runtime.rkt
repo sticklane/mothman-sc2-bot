@@ -5610,6 +5610,7 @@
   (define pending-last-stand-tags '())
   (define pending-tumor-spread-tids '())
   (define pending-queen-tumor-qtag #f)
+  (define pending-queen-tumor-commit #f)
   (define pending-inject-commits '())
   (define pending-tactical-noncloak-scan-actors '())
   (define step-uphill-reserve-oc-tag #f)
@@ -6151,6 +6152,23 @@
   (for ([rk (in-list (hash-keys rej-sites-ht))])
     (when (<= (hash-ref rej-sites-ht rk 0) frame) ; physics: expired site blacklist entry
       (hash-remove! rej-sites-ht rk)))
+  (define failed-builder-cd-ht
+    (hash-ref! (rt-l2-scratch rt) 'v2-failed-builder-cd-ht (lambda () (make-hasheqv))))
+  (for ([fwid (in-list (hash-keys failed-builder-cd-ht))])
+    (define fexp (hash-ref failed-builder-cd-ht fwid 0))
+    (when (or (<= fexp frame) (> (- fexp frame) 2000)) ; physics: expired or rewound stalled-builder cooldown
+      (hash-remove! failed-builder-cd-ht fwid)))
+  (define (recall-stalled-builder-worker! wid wrec)
+    (when (> wid 0) ; physics: positive worker tag
+      (hash-set! failed-builder-cd-ht wid (+ frame 448)) ; governor-param: 448f (20.0s) stalled-builder rotation cooldown (#5198877)
+      (when (and (hash? wrec) (pair? real-ready-th-pts))
+        (define wx0 (exact->inexact (hash-ref wrec 'x base-x)))
+        (define wy0 (exact->inexact (hash-ref wrec 'y base-y)))
+        (define near-th?
+          (for/or ([tp (in-list real-ready-th-pts)])
+            (<= (fast-dist2d wx0 wy0 (car tp) (cdr tp)) 14.0))) ; physics: <=14.0t owned mineral-line radius
+        (unless near-th?
+          (hash-set! ret-wht wid -1000))))) ; governor-param: -1000 triggers immediate home MOVE recall
   (define early-creep-ref
     (and (not (eq? race 'Zerg))
          (placement:extract-simcity-creep-ref (hash-ref obs 'map-grids #f))))
@@ -6228,6 +6246,7 @@
         (set-add! matched-real-bldg-tags (hash-ref real-bldg 'id 0)))
       (cond
         [(set-member? error-actor-ids c-wid)
+         (recall-stalled-builder-worker! c-wid (hash-ref workers-by-id c-wid #f))
          (hash-set! rej-sites-ht
                     (cons (exact-round c-tx) (exact-round c-ty))
                     (+ frame 672)) ; governor-param: 672f (30.0s) failed build site blacklist TTL
@@ -6253,17 +6272,23 @@
          (cond
            [(and (eq? c-state 'walking-to-reveal)
                  (early-site-crept-for-nonzerg? c-sym c-tx c-ty))
+            (recall-stalled-builder-worker! c-wid w-rec)
             (hash-set! rej-sites-ht
                        (cons (exact-round c-tx) (exact-round c-ty))
                        (+ frame 448)) ; governor-param: 448f (20.0s) crept site blacklist TTL
             (hash-remove! ctable ck)]
            [(or (not w-rec) (> (- frame c-start) max-walk-ttl))
+            (when (and w-rec
+                       (> (- frame c-start) max-walk-ttl)
+                       (<= (- frame c-start) 2000)) ; physics: ignore synthetic simulator frame jumps >2000f
+              (recall-stalled-builder-worker! c-wid w-rec))
             (hash-remove! ctable ck)]
            [(and (eq? c-state 'issued-build)
                  (>= (- frame c-last-cmd) 24) ; governor-param: 24f (~1.1s) engine order confirmation window
                  (not (worker-has-engine-build-order? w-rec)))
             (define wx (exact->inexact (hash-ref w-rec 'x base-x)))
             (define wy (exact->inexact (hash-ref w-rec 'y base-y)))
+            (recall-stalled-builder-worker! c-wid w-rec)
             (when (<= (fast-dist2d wx wy c-tx c-ty) 5.0) ; physics: <=5.0t arrived at blocked build site
               (hash-set! rej-sites-ht
                          (cons (exact-round c-tx) (exact-round c-ty))
@@ -6871,15 +6896,20 @@
                                 5.0))))) ; physics: <=5.0t TownHall foundation match
                (define exp-site-crept?
                  (early-site-crept-for-nonzerg? p-sym p-tx p-ty))
-               (when exp-site-crept?
-                 (hash-set! rej-sites-ht (cons (exact-round p-tx) (exact-round p-ty)) (+ frame 448))) ; governor-param: 448f crept pad blacklist
+               (when (or (set-member? error-actor-ids p-wid) exp-site-crept?)
+                 (hash-set! rej-sites-ht (cons (exact-round p-tx) (exact-round p-ty)) (+ frame 448))) ; governor-param: 448f crept/failed pad blacklist
                (cond
                  [(or covered-by-ctable-or-th?
                       exp-site-crept?
+                      (set-member? error-actor-ids p-wid)
                       (< frame p-start) ; physics: replay rewind reset
                       (> (- frame p-start) 96) ; governor-param: 96f (~4.3s) pre-wire glance escrow TTL
                       (not (hash-ref workers-by-id p-wid #f))
                       (< (safe-nonneg-int (hash-ref obs 'minerals 0) 0) p-mcost)) ; physics: raw bank below TownHall cost
+                  (when (and (not covered-by-ctable-or-th?)
+                             (or exp-site-crept?
+                                 (set-member? error-actor-ids p-wid)))
+                    (recall-stalled-builder-worker! p-wid (hash-ref workers-by-id p-wid #f)))
                   (hash-remove! (rt-l2-scratch rt) 'v2-pending-expand-escrow)
                   #f]
                  [else
@@ -6929,6 +6959,10 @@
                       (not (hash-ref workers-by-id p-wid #f))
                       (< (safe-nonneg-int (hash-ref obs 'minerals 0) 0) p-mcost) ; physics: raw bank below mineral cost
                       (< (safe-nonneg-int (hash-ref obs 'gas 0) 0) p-gcost)) ; physics: raw bank below vespene cost
+                  (when (and (not covered-by-ctable-or-bldg?)
+                             (or bldg-site-crept?
+                                 (set-member? error-actor-ids p-wid)))
+                    (recall-stalled-builder-worker! p-wid (hash-ref workers-by-id p-wid #f)))
                   (hash-remove! (rt-l2-scratch rt) 'v2-pending-build-escrow)
                   #f]
                  [else
@@ -7573,8 +7607,14 @@
                        (or prefer-proxy? (not (set-member? proxy-wtags wid)))))
                 workers))
       (define non-ret-avail
-        (if (and (not prefer-proxy?) (> (hash-count ret-wht) 0)) ; physics: >0 returning cross-map workers
-            (let ([hw (filter (lambda (w) (not (hash-has-key? ret-wht (hash-ref w 'id 0)))) avail)])
+        (if (and (not prefer-proxy?)
+                 (or (> (hash-count ret-wht) 0)
+                     (> (hash-count failed-builder-cd-ht) 0))) ; physics: >0 returning or stalled-cooldown builders
+            (let ([hw (filter (lambda (w)
+                                (define wid (hash-ref w 'id 0)) ; physics: 0 null tag
+                                (and (not (hash-has-key? ret-wht wid))
+                                     (> frame (hash-ref failed-builder-cd-ht wid -1)))) ; governor-param: rotate away from stalled builder for 448f (#5198877)
+                              avail)])
               (if (pair? hw) hw avail))
             avail))
       (define cands
@@ -12033,6 +12073,47 @@
                    (let ([h (make-hasheqv)])
                      (hash-set! (rt-l2-scratch rt) 'v2-queen-tumor-cd-ht h)
                      h)))
+             (define q-tumor-attempt-ht
+               (hash-ref! (rt-l2-scratch rt) 'v2-queen-tumor-attempt-ht (lambda () (make-hasheqv))))
+             (define (queen-rec-planting-tumor? qr)
+               (and (hash? qr)
+                    (or (memv (safe-nonneg-int (hash-ref qr 'order-ability-id 0) 0) '(1694 3691)) ; physics: 1694/3691 = BUILD_CREEPTUMOR_QUEEN
+                        (let ([oids (hash-ref qr 'order-ability-ids '())])
+                          (and (list? oids) (or (memv 1694 oids) (memv 3691 oids)) #t))
+                        (let ([ords (hash-ref qr 'orders '())])
+                          (and (list? ords)
+                               (ormap (lambda (o)
+                                        (or (memv o '(1694 3691))
+                                            (and (hash? o)
+                                                 (memv (safe-nonneg-int (hash-ref o 'ability-id (hash-ref o 'ability_id 0)) 0)
+                                                       '(1694 3691)))))
+                                      ords))))))
+             (define (resolve-queen-tumor-excl-pts qtag qrec q-en)
+               (define av (hash-ref q-tumor-attempt-ht qtag #f))
+               (cond
+                 [(not (vector? av)) '()]
+                 [(or (< frame (vector-ref av 0))
+                      (> (- frame (vector-ref av 0)) 320) ; governor-param: 320f (~14.3s) Queen blocked-tile memory reset
+                      (<= q-en (- (vector-ref av 3) 15.0))) ; sc2-constant: >=15.0e drop confirms tumor spawned (25e cost minus regen)
+                  (hash-remove! q-tumor-attempt-ht qtag)
+                  '()]
+                 [(or (set-member? any-error-actor-ids qtag)
+                      (and (>= (- frame (vector-ref av 0)) 36) ; governor-param: >=36f (~1.6s) idle with unspent energy marks failed tile (#5198875)
+                           (not (queen-rec-planting-tumor? qrec))))
+                  (define pxy (vector-ref av 1))
+                  (define pex (vector-ref av 2))
+                  (define nex (if (and (pair? pxy) (not (member pxy pex)))
+                                  (let ([xs (cons pxy pex)]) (if (> (length xs) 6) (take xs 6) xs)) ; governor-param: <=6 rotated blocked tiles
+                                  pex))
+                  nex]
+                 [else (vector-ref av 2)]))
+             (define (queen-walking-active-tumor? qtag qrec)
+               (define av (hash-ref q-tumor-attempt-ht qtag #f))
+               (and (queen-rec-planting-tumor? qrec)
+                    (not (set-member? any-error-actor-ids qtag))
+                    (vector? av)
+                    (>= frame (vector-ref av 0))
+                    (< (- frame (vector-ref av 0)) 80))) ; physics: <80f (3.57s) covers <=6.5t Queen walk without re-clicking
              (define ally-by-tag-q (frame-perception-ally-by-tag step-fp))
              (define on-q-fired? #f)
              ;; 1. Zero-SPM opportunistic root tumor whenever a creep Queen & target are already on-screen
@@ -12040,19 +12121,21 @@
                (define last-qf (hash-ref q-cd-ht qtag -1000)) ; governor-param: -1000 initial never-cast frame
                (when (>= (- frame (if (< frame last-qf) -1000 last-qf)) 24) ; governor-param: 24f per-Queen recast guard
                  (define qrec (hash-ref ally-by-tag-q qtag #f))
-                 (when (hash? qrec)
+                 (when (and (hash? qrec) (not (queen-walking-active-tumor? qtag qrec)))
                    (define qx (exact->inexact (hash-ref qrec 'x nat-x)))
                    (define qy (exact->inexact (hash-ref qrec 'y nat-y)))
                    (define q-en (exact->inexact (hash-ref qrec 'energy 0.0)))
                    (when (and (queen-creep-energy-allowed-w52? qtag qx qy q-en)
                               (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y qx qy 22.0 15.0)) ; physics: 22x15 safe viewport margin
-                     (define t-xy (pick-creep-target qx qy '(6.5 5.0 3.5 2.5))) ; physics: Queen creep-edge tumor range
+                     (define q-excl (resolve-queen-tumor-excl-pts qtag qrec q-en))
+                     (define t-xy (pick-creep-target qx qy '(6.5 5.0 3.5 2.5) q-excl)) ; physics: Queen creep-edge tumor range
                      (when (and t-xy
                                 (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y (car t-xy) (cdr t-xy) 22.0 15.0))
                        (hash-set! q-cd-ht qtag frame)
                        (set! on-q-fired? #t)
                        (set! step-creep-spreads-emitted (add1 step-creep-spreads-emitted))
                        (set! pending-queen-tumor-qtag qtag)
+                       (set! pending-queen-tumor-commit (vector qtag t-xy q-excl q-en))
                        (set! step-creep-claimed-pts (cons t-xy step-creep-claimed-pts))
                        (set! macro-cam-bids
                              (cons (fp2:camera-bid 'creep-front eff-cam-x eff-cam-y 0.90 #f 8) ; governor-param: 0-SPM hold prevents same-step pan clipping
@@ -12080,12 +12163,13 @@
                (hash-set! (rt-l2-scratch rt) 'v2-last-off-q-tumor-f frame)
                (for ([qtag (in-list cq-tags)] #:unless on-q-fired?)
                  (define qrec (hash-ref ally-by-tag-q qtag #f))
-                 (when (hash? qrec)
+                 (when (and (hash? qrec) (not (queen-walking-active-tumor? qtag qrec)))
                    (define qx (exact->inexact (hash-ref qrec 'x nat-x)))
                    (define qy (exact->inexact (hash-ref qrec 'y nat-y)))
                    (define q-en (exact->inexact (hash-ref qrec 'energy 0.0)))
                    (when (queen-creep-energy-allowed-w52? qtag qx qy q-en)
-                     (define t-xy (pick-creep-target qx qy '(6.5 5.0 3.5 2.5))) ; physics: Queen creep-edge tumor range
+                     (define q-excl (resolve-queen-tumor-excl-pts qtag qrec q-en))
+                     (define t-xy (pick-creep-target qx qy '(6.5 5.0 3.5 2.5) q-excl)) ; physics: Queen creep-edge tumor range
                      (when t-xy
                        (define mid-x (* 0.5 (+ qx (car t-xy))))
                        (define mid-y (* 0.5 (+ qy (cdr t-xy))))
@@ -12094,6 +12178,7 @@
                          (set! on-q-fired? #t)
                          (set! step-creep-spreads-emitted (add1 step-creep-spreads-emitted))
                          (set! pending-queen-tumor-qtag qtag)
+                         (set! pending-queen-tumor-commit (vector qtag t-xy q-excl q-en))
                          (set! step-creep-claimed-pts (cons t-xy step-creep-claimed-pts))
                          (set! macro-cam-bids
                                (cons (fp2:camera-bid 'creep-front mid-x mid-y
@@ -13438,12 +13523,29 @@
   (define zerg-prepool-kite-preserve?
     (and (not prepool-pure-wr-surround-override?)
          (or raw-prepool-kite-preserve? zerg-prepool-all-evac?)))
+  (define zerg-prepool-enemy-entered-inner-pocket?
+    (or (and (pair? zerg-prepool-ew-close-8.5t)
+             (or (< n-rushers-pre 6)
+                 (>= (length zerg-prepool-ew-close-8.5t) 3))) ; pro-data: >=3 rushers inside <=8.5t (or <6 rushers) confirms inner dive vs ramp bait (#5197580/#5201866)
+        (>= enemy-w-in-minerals-6.5t 1) ; physics: mineral pocket <=6.5t entered
+        zerg-vital-bldg-below-55?)) ; physics: vital Hatchery/SpawningPool under heavy attack (<55% HP)
+  (define zerg-prepool-staging-pocket-hold?
+    (and (eq? race 'Zerg)
+         pre-combat-worker-rush?
+         (not zerg-pool-ready?)
+         prepool-pure-wr-no-armed-combat?
+         (not early-proxy-cannon-pull?)
+         (not lone-worker-harass-only?)
+         (not zerg-prepool-kite-preserve?)
+         (not prepool-pure-wr-surround-override?)
+         (not zerg-prepool-enemy-entered-inner-pocket?)))
   (define zerg-prepool-surround-fight?
     (and (eq? race 'Zerg)
          pre-combat-worker-rush?
          (not zerg-pool-ready?)
          (pair? eff-in-base-enemies)
-         (not zerg-prepool-kite-preserve?)))
+         (not zerg-prepool-kite-preserve?)
+         (not zerg-prepool-staging-pocket-hold?)))
   (define eff-pre-combat-wr-leash-r
     (cond
       [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?) 10.0] ; physics: W64-P0-2 hard <=10.0t surround leash prevents 1-by-1 Drone trickle past 10t
@@ -13507,6 +13609,7 @@
   (define leased-def-worker-tags
     (cond
       [(and (not midgame-multi-base-evac-preferred?)
+            (not zerg-prepool-staging-pocket-hold?)
             (< eff-home-def-sup worker-def-sup-cap)
             (or (pair? eff-in-base-enemies)
                 zerg-prepool-all-evac?
@@ -15570,11 +15673,55 @@
                 (if (exact-positive-integer? ring-scout-tag) (set-add s0 ring-scout-tag) s0))])
       (if (not (eq? race 'Zerg))
           s1
-          (for*/fold ([s s1]) ([rl (in-list (list non-tumor-ally-bldgs ally-units))]
-                               [r (in-list rl)]
-                               #:when (and (hash? r) (> (hash-ref r 'id 0) 0) ; physics: positive tag
-                                           (memq (unit-type-sym r) '(spine-crawler-uprooted spore-crawler-uprooted))))
-            (set-add s (hash-ref r 'id 0))))))
+          (let* ([q-inj-inf-tac (hash-ref (rt-l2-scratch rt) 'v2-queen-inject-inflight-ht #f)]
+                 [q-tum-att-tac (hash-ref (rt-l2-scratch rt) 'v2-queen-tumor-attempt-ht #f)]
+                 [egrid-tac (frame-perception-enemy-all-grid step-fp)]
+                 [queen-active-macro-order?
+                  (lambda (qr qid)
+                    (or (set-member? step-macro-inject-qtags qid)
+                        (eqv? qid pending-queen-tumor-qtag)
+                        (and (hash? q-inj-inf-tac) (hash-has-key? q-inj-inf-tac qid))
+                        (and (hash? q-tum-att-tac)
+                             (let ([qtv (hash-ref q-tum-att-tac qid #f)])
+                               (and (vector? qtv)
+                                    (>= frame (vector-ref qtv 0))
+                                    (<= (- frame (vector-ref qtv 0)) 80)))) ; physics: <=80f (3.57s) Queen tumor walk window
+                        (memv (safe-nonneg-int (hash-ref qr 'order-ability-id 0) 0) '(251 1694 3691)) ; physics: 251 Inject / 1694,3691 CreepTumor
+                        (let ([oids (hash-ref qr 'order-ability-ids '())])
+                          (and (list? oids)
+                               (or (memv 251 oids) (memv 1694 oids) (memv 3691 oids))
+                               #t))
+                        (let ([ords (hash-ref qr 'orders '())])
+                          (and (list? ords)
+                               (ormap (lambda (o)
+                                        (or (memv o '(251 1694 3691))
+                                            (and (hash? o)
+                                                 (memv (safe-nonneg-int (hash-ref o 'ability-id (hash-ref o 'ability_id 0)) 0)
+                                                       '(251 1694 3691)))))
+                                      ords)))))]
+                 [queen-safe-from-close-combat?
+                  (lambda (qr)
+                    (not (fp-grid-ormap-within
+                          egrid-tac
+                          (exact->inexact (hash-ref qr 'x base-x))
+                          (exact->inexact (hash-ref qr 'y base-y))
+                          12.0 ; physics: <=12.0t close enemy combat engagement radius overrides macro protection
+                          (lambda (e _d2) (fp-entry-combat? e))
+                          #:include-bldgs? #t)))])
+            (let* ([s-uproot
+                    (for/fold ([s s1]) ([r (in-list non-tumor-ally-bldgs)]
+                                        #:when (and (hash? r)
+                                                    (> (hash-ref r 'id 0) 0) ; physics: positive tag
+                                                    (memq (unit-type-sym r) '(spine-crawler-uprooted spore-crawler-uprooted))))
+                      (set-add s (hash-ref r 'id 0)))])
+              (if skip-bo?
+                  s-uproot
+                  (for/fold ([s s-uproot]) ([qr (in-list (frame-perception-ally-queens step-fp))]
+                                            #:when (and (hash? qr)
+                                                        (> (hash-ref qr 'id 0) 0) ; physics: positive tag
+                                                        (queen-active-macro-order? qr (hash-ref qr 'id 0))
+                                                        (queen-safe-from-close-combat? qr))) ; physics: protect Stage-2 Inject/Tumor Queens from Stage-4 MOVE/ATTACK overwrite (#5198875/#5198871)
+                    (set-add s (hash-ref qr 'id 0)))))))))
   (define (spatial-grid-without-tags g excl-set)
     (let* ([old-vec (spatial-grid-entries g)]
            [n (spatial-grid-count g)]
@@ -15602,19 +15749,25 @@
     (let* ([keep-rec? (lambda (u) (not (set-member? excl-set (hash-ref u 'id 0))))] ; physics: 0 null tag
            [filt-if-any (lambda (lst) (if (ormap (lambda (u) (set-member? excl-set (hash-ref u 'id 0))) lst) (filter keep-rec? lst) lst))]
            [bt0 (frame-perception-ally-by-tag fp)]
-           [new-by-tag (if (immutable? bt0)
-                           (for/fold ([h bt0]) ([t (in-set excl-set)]) (hash-remove h t))
-                           (let ([hc (hash-copy bt0)]) (for ([t (in-set excl-set)]) (hash-remove! hc t)) hc))])
+           [only-queens-excl?
+            (for/and ([t (in-set excl-set)])
+              (let ([ur (hash-ref bt0 t #f)])
+                (and (hash? ur) (eq? (unit-type-sym ur) 'queen))))]
+           [new-by-tag (if only-queens-excl?
+                           bt0 ; physics: keep macro Queens in ally-by-tag so squad-registry cocoon-owners preserves squad slot with zero hash-copy
+                           (if (immutable? bt0)
+                               (for/fold ([h bt0]) ([t (in-set excl-set)]) (hash-remove h t))
+                               (let ([hc (hash-copy bt0)]) (for ([t (in-set excl-set)]) (hash-remove! hc t)) hc)))])
       (struct-copy frame-perception fp
                    [ally-combat-units (filt-if-any (frame-perception-ally-combat-units fp))]
                    [ally-ground-combat (filt-if-any (frame-perception-ally-ground-combat fp))]
-                   [ally-air-combat (filt-if-any (frame-perception-ally-air-combat fp))]
-                   [ally-workers (filt-if-any (frame-perception-ally-workers fp))]
+                   [ally-air-combat (if only-queens-excl? (frame-perception-ally-air-combat fp) (filt-if-any (frame-perception-ally-air-combat fp)))]
+                   [ally-workers (if only-queens-excl? (frame-perception-ally-workers fp) (filt-if-any (frame-perception-ally-workers fp)))]
                    [ally-queens (filt-if-any (frame-perception-ally-queens fp))]
                    [ally-spellcasters (filt-if-any (frame-perception-ally-spellcasters fp))]
-                   [ally-detectors (filt-if-any (frame-perception-ally-detectors fp))]
-                   [ally-transports (filt-if-any (frame-perception-ally-transports fp))]
-                   [ally-injured-transfuse (filt-if-any (frame-perception-ally-injured-transfuse fp))]
+                   [ally-detectors (if only-queens-excl? (frame-perception-ally-detectors fp) (filt-if-any (frame-perception-ally-detectors fp)))]
+                   [ally-transports (if only-queens-excl? (frame-perception-ally-transports fp) (filt-if-any (frame-perception-ally-transports fp)))]
+                   [ally-injured-transfuse (if only-queens-excl? (frame-perception-ally-injured-transfuse fp) (filt-if-any (frame-perception-ally-injured-transfuse fp)))]
                    [ally-by-tag new-by-tag]
                    [ally-ground-grid (spatial-grid-without-tags (frame-perception-ally-ground-grid fp) excl-set)]
                    [ally-all-grid (spatial-grid-without-tags (frame-perception-ally-all-grid fp) excl-set)])))
@@ -17303,7 +17456,16 @@
       (hash-set! sweep-st 'last-sweep-order-wp (vector-ref pending-endgame-sweep-commit 1)))
     (when (and pending-queen-tumor-qtag
                (fp2:emitted-cmd-sig-present? emitted-sigs pending-queen-tumor-qtag 3691)) ; physics: 3691 = BUILD_CREEPTUMOR_QUEEN
-      (hash-set! (rt-l2-scratch rt) 'v2-last-tumor-spread-frame frame))
+      (hash-set! (rt-l2-scratch rt) 'v2-last-tumor-spread-frame frame)
+      (when (vector? pending-queen-tumor-commit)
+        (define qt-att-post
+          (hash-ref! (rt-l2-scratch rt) 'v2-queen-tumor-attempt-ht (lambda () (make-hasheqv))))
+        (hash-set! qt-att-post
+                   (vector-ref pending-queen-tumor-commit 0)
+                   (vector frame
+                           (vector-ref pending-queen-tumor-commit 1)
+                           (vector-ref pending-queen-tumor-commit 2)
+                           (vector-ref pending-queen-tumor-commit 3)))))
     (when (pair? pending-inject-commits)
       (define inj-q-ht-post
         (hash-ref! (rt-l2-scratch rt) 'v2-hatch-inject-queue-ht (lambda () (make-hasheqv))))
