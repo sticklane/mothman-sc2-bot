@@ -77,7 +77,8 @@
     "squad-abilities-test.rkt"
     "squad-micro-test.rkt"
     "squad-registry-test.rkt"
-    "w74-mineral-defense-and-vc-protoss-test.rkt"))
+    "w74-mineral-defense-and-vc-protoss-test.rkt"
+    "w75-mineral-hazards-pro-parity-and-arbiter-test.rkt"))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))

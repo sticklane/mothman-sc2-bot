@@ -128,7 +128,9 @@
 (define (pro-desired-upgrade-bays race active-bases workers
                                   #:scenario [scenario #f]
                                   #:scenario-weights [scenario-weights #f]
-                                  #:threat-covered? [threat-covered? #t])
+                                  #:threat-covered? [threat-covered? #t]
+                                  #:army-parity-ratio [army-parity-ratio 1.0]
+                                  #:primary-prod-cnt [primary-prod-cnt #f])
   (define committed-reg
     (cond
       [(symbol? scenario) scenario]
@@ -138,9 +140,19 @@
                                            #:threat-covered? threat-covered?))
        reg]
       [else #f]))
+  (define parity-ok?
+    (and threat-covered?
+         (>= (exact->inexact army-parity-ratio) 0.85))) ; pro-data: >=0.85x army parity required before 2nd upgrade bay (#5197581)
+  (define backbone-ok?
+    (or (not (memq race '(Terran Protoss)))
+        (not (exact-integer? primary-prod-cnt))
+        (>= primary-prod-cnt 5))) ; pro-data: >=5 Barracks/Gateways backbone required before dual upgrade bays (#5197581)
   (cond
-    ;; Under uncovered pressure / anti-all-in commitment on <= 3 bases, stay on 1 upgrade bay
-    ;; so 150M-250M/100G-250G is routed into defensive survival units rather than dual upgrades.
+    ;; Under uncovered threat, <0.85x army parity, or <5 primary Rax/Gate backbone on <4 bases, stay on 1 upgrade bay
+    ;; so 150M-300M/100G-200G routes into combat survival units & production facilities rather than dual upgrades.
+    [(and (or (not parity-ok?) (not backbone-ok?))
+          (< active-bases 4))
+     1]
     [(and committed-reg
           (not threat-covered?)
           (memq committed-reg '(one-base-pressure-or-cheese defensive-anti-allin two-base-timing))
@@ -157,7 +169,8 @@
           (>= active-bases 3))
      2]
     [(and (memq race '(Terran Protoss))
-          threat-covered?
+          parity-ok?
+          backbone-ok?
           (memq committed-reg '(macro-3base tech-harass-expand))
           (>= active-bases 2)
           (>= workers PRO-INFRA-WORKERS-KNOT-1))

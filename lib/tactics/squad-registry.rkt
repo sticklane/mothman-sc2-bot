@@ -11774,50 +11774,14 @@
                                  (flmax 16.0 critical-mass-army-sup))
                             0.0 1.0))
              0.0))
-       (define spike-option-val
-         (if pre-spike-window?
-             (fl* 1.95 (fl- 1.0 (fl* 0.25 (fl/ imminent-spike-eta PRE-SPIKE-HOLD-MAX-ETA-SEC)))) ; physics: Bellman option value of <=18s Stim/Charge/Blink/Lance completion (unobserved by 28-D z)
-             0.0))
-       (define r-req-commit
+       (define r-req-commit-base
          (if skirmish-mode?
              (if (eq? raw-rec 'commit) (flmin 0.95 (fl- r-eff-cvar 0.15)) 1.10) ; physics: exact combat-sim alignment in 0-macro Arena drills
              (fl+ 1.00 (fl+ upg-req-shift (fl+ econ-req-shift turtle-req-shift))))) ; governor-param: 1.00 CVaR breakeven + continuous risk shifts
-       (define u-cvar-commit
-         (if (and (eq? raw-rec 'standoff)
-                  (fl<= r-vis 0.05) ; physics: 0.0 uphill-blind or zero-DPS contact cannot commit
-                  (fl> local-vis-enemy-val 0.0))
-             -1.0
-             (sq-fltanh (fl- (fl+ (fl* 1.35 (fl- r-eff-cvar r-req-commit)) ; governor-param: 1.35 CVaR trade-ratio slope
-                                  (fl* 0.55 (fl- s-surv 0.35)))            ; governor-param: 0.55 survival-fraction slope above 0.35 floor
-                             (fl* 0.90 (flmax 0.0 (fl- first-loss-f 0.25))))))) ; physics: closing transit loss penalty above 25% pre-shot bleed
-       (define base-standoff-prior
-         (clamp-fl (fl- 0.04 ; governor-param: +0.04 staging optionality prior
-                        (fl* 0.40 (flmax 0.0 (fl- r-eff-cvar (fl+ 1.05 (fl+ upg-req-shift econ-req-shift)))))) ; governor-param: decay above 1.05x winning trade
-                   -0.35 0.04)) ; governor-param: bounded [-0.35, 0.04] base standoff prior so Bellman spike option stays additive
-       (define u-cvar-standoff
-         (clamp-fl (fl+ base-standoff-prior spike-option-val) -1.0 1.80)) ; governor-param: allow <=18s Bellman research option to outweigh premature push
        (define safe-outside-danger-standoff?
          (and (not is-harass-prong?)
               (not (and outer-siege-regroup? (fl> dist-to-stage-anchor 11.0))) ; physics: outer siege regroup still pulls >11t forward units to spine
               (fl> vanguard-enemy-dist 14.2))) ; physics: >14.2t outside Tank (13t) / Tempest (14t) fire takes zero standoff damage
-       (define u-cvar-retreat
-         (cond
-           [(not can-retreat-here?)
-            -2.0] ; physics: retreat physically disallowed (e.g. defending last TH or winning own-base fight)
-           [(and safe-outside-danger-standoff?
-                 (or own-terr?
-                     (and (fl> vanguard-enemy-dist 24.0) ; physics: >24.0t clear of any enemy contact
-                          (fl<= dist-to-stage-anchor 16.0)))) ; physics: <=16.0t already at safe home staging choke
-            -1.20] ; physics: already safely home outside weapon range holds staging choke instead of retreating into mineral line
-           [safe-outside-danger-standoff?
-            -0.15] ; physics: zero-damage standoff outside weapon range dominates cross-map flee unless Twin-IQL commands retreat
-           [else
-            (let ([raw-ret-drive
-                   (flmax (fl- 0.78 r-eff-cvar) ; governor-param: 0.78 CVaR retreat crossover under contact
-                          (if (and (eq? raw-rec 'retreat) (fl< r-eff-cvar 0.98))
-                              0.18 ; physics: combat-sim closing-veto / timed-summon / artillery escape advantage
-                              -1.0))])
-              (sq-fltanh (fl* 1.50 raw-ret-drive)))])) ; governor-param: 1.50 CVaR retreat slope
        (define b-schmitt-commit
          (if (and (not skirmish-mode?) (eq? prev-state 'commit)) ARBITER-SCHMITT-HYSTERESIS-BIAS 0.0))
        (define b-schmitt-standoff
@@ -11829,30 +11793,106 @@
              0.0))
        (define b-schmitt-retreat
          (if (and (not skirmish-mode?) (eq? prev-state 'retreat)) ARBITER-SCHMITT-HYSTERESIS-BIAS 0.0))
-       (define j-commit
-         (fl+ (fl* 0.55 u-cvar-commit)   ; governor-param: 0.55 CVaR physics weight
-              (fl+ (fl* 0.45 adv-iql-push) ; governor-param: 0.45 Twin-IQL tactical advantage weight
-                   b-schmitt-commit)))
-       (define j-standoff
-         (fl+ (fl* 0.55 u-cvar-standoff)
-              (fl+ (fl* 0.45 adv-iql-hold)
-                   b-schmitt-standoff)))
-       (define j-retreat
-         (fl+ (fl* 0.55 u-cvar-retreat)
-              (fl+ (fl* 0.45 adv-iql-retreat)
-                   b-schmitt-retreat)))
-       (define arbiter-best-mode
-         (cond
-           [(and (fl>= j-commit j-standoff) (fl>= j-commit j-retreat)) 'commit]
-           [(fl>= j-retreat j-standoff) 'retreat]
-           [else 'standoff]))
+
+       ;; Spatial & timing observables folded continuously into Twin-IQL + CVaR utility J(s, m)
+       (define wave-muster-linkup-active?
+         (or (and precontact-cohesion-hold? (not siege-regroup-timed-out?))
+             siege-approach-regroup-hold?
+             offbase-drip-feed-muster-hold?
+             onbase-tank-sync-muster-hold?
+             (and deathball-fragmented-cohesion-hold? (not siege-regroup-timed-out?))))
+       (define close-ambush-wipeout?
+         (and (eq? sid 'main-army)
+              can-retreat-here?
+              (not own-terr?)
+              (not (eq? posture 'cheese-commit))
+              (not enemy-ths-cleared?)
+              (fl<= vanguard-enemy-dist 10.0) ; physics: <=10.0t close-range ambush
+              (fl< sim-trade-ratio 0.45) ; physics: <0.45x catastrophic ambush wipeout
+              (fl<= s-surv 0.15) ; physics: <=15% survival in commit
+              (fl< (sim-verdict-commit-net-delta verdict0) -250.0))) ; physics: >=250 net resource loss
+       (define soft-bleed-hold-active?
+         (and (or inner-regroup-parity-hold? attrition-circuit-breaker? close-ambush-wipeout?)
+              (not (and fortified-redirect-xy (not eff-stealth-blocked?)))))
+       (define bleed-prefers-retreat?
+         (or close-ambush-wipeout?
+             (and (not inner-regroup-parity-hold?)
+                  can-retreat-here?
+                  (or active-combat-contact?
+                      (fl<= vanguard-enemy-dist 24.0) ; physics: <=24.0t proximity pulls bleeding squad away
+                      (fl> dist-to-stage-anchor 18.0))))) ; physics: >18.0t forward of staging anchor regroups home
+       (define home-wall-integrity-frac
+         (if (not own-terr?)
+             1.0
+             (for/fold ([min-wf 1.0]) ([ab (in-list (frame-perception-ally-tech-bldgs fp))])
+               (define absym
+                 (if (hash? ab)
+                     (or (hash-ref ab 'type #f) (hash-ref ab 'unit-type #f))
+                     (fp-entry-sym ab)))
+               (if (not (memq absym '(pylon gateway warp-gate forge cybernetics-core shield-battery photon-cannon
+                                      supply-depot supply-depot-lowered barracks bunker spine-crawler)))
+                   min-wf
+                   (let* ([bu (if (hash? ab) ab (fp-entry-unit ab))]
+                          [hp0 (if (hash? bu) (exact->inexact (hash-ref bu 'hp 400.0)) 400.0)]
+                          [sh0 (if (hash? bu) (exact->inexact (hash-ref bu 'shield 0.0)) 0.0)]
+                          [mhp0 (if (hash? bu) (exact->inexact (hash-ref bu 'max-hp 400.0)) 400.0)]
+                          [msh0 (if (hash? bu) (exact->inexact (hash-ref bu 'max-shield 0.0)) 0.0)]
+                          [wf (fl/ (fl+ hp0 sh0) (flmax 1.0 (fl+ mhp0 msh0)))])
+                     (flmin min-wf (clamp-fl wf 0.0 1.0)))))))
+       (define arbiter-spatial-ctx
+         (make-tactical-arbiter-context
+          #:enemy-threat-eta-sec
+          (if (and (or own-terr? home-breach?)
+                   (fl> vanguard-enemy-dist 0.0)
+                   (fl< vanguard-enemy-dist 65.0)) ; physics: <=65.0t active enemy march into own territory threatens before spike
+              (fl/ vanguard-enemy-dist 3.85) ; physics: ~3.85 tiles/sec standard SC2 ground march speed
+              #f)
+          #:our-spike-eta-sec (and pre-spike-window? imminent-spike-eta)
+          #:choke-surface-ratio
+          (if (and sub-critical-vs-heavy-turtle?
+                   (not fortified-redirect-xy)
+                   (not universal-stalemate-closeout-push?))
+              0.35 ; physics: narrow fortified turtle choke restricts attacker surface arc
+              1.0)
+          #:wall-integrity-frac home-wall-integrity-frac
+          #:undetected-hazard-risk (if p80-fog-push-block? 0.90 0.0) ; governor-param: P80 fog overhang risk weight
+          #:reinf-linkup-eta-sec (if wave-muster-linkup-active? 12.0 0.0) ; physics: 12.0s wave-muster linkup horizon
+          #:recent-bleed-severity (cond [close-ambush-wipeout? 1.0] [soft-bleed-hold-active? 0.92] [else 0.0])
+          #:disabled-siege-bonus (if caster-disabled-siege-commit-bonus? 1.0 0.0)
+          #:snowball-dom-drive (if pro-snowball-finisher-push? 1.0 0.0)))
+       (define-values (arbiter-best-mode arbiter-scores-vec)
+         (evaluate-tactical-arbiter-utilities
+          #:iql-adv-vec iql-adv-vec
+          #:r-eff-cvar r-eff-cvar
+          #:r-vis r-vis
+          #:r-req-commit-base r-req-commit-base
+          #:s-surv s-surv
+          #:first-loss-f first-loss-f
+          #:upg-req-shift upg-req-shift
+          #:econ-req-shift econ-req-shift
+          #:spike-max-eta-sec PRE-SPIKE-HOLD-MAX-ETA-SEC
+          #:raw-rec raw-rec
+          #:local-vis-enemy-val local-vis-enemy-val
+          #:own-terr? own-terr?
+          #:can-retreat-here? can-retreat-here?
+          #:safe-outside-danger-standoff? safe-outside-danger-standoff?
+          #:vanguard-enemy-dist vanguard-enemy-dist
+          #:dist-to-stage-anchor dist-to-stage-anchor
+          #:bleed-prefers-retreat? bleed-prefers-retreat?
+          #:b-schmitt-commit b-schmitt-commit
+          #:b-schmitt-standoff b-schmitt-standoff
+          #:b-schmitt-retreat b-schmitt-retreat
+          #:context arbiter-spatial-ctx))
+       (define j-commit   (flvector-ref arbiter-scores-vec 0))
+       (define j-standoff (flvector-ref arbiter-scores-vec 1))
+       (define j-retreat  (flvector-ref arbiter-scores-vec 2))
        (when (eq? sid 'main-army)
          (define tm-arb (hash-ref (squad-registry-tether-map reg) 0 #f))
          (when (hash? tm-arb)
            (hash-set! (squad-registry-tether-map reg) 0
                       (hash-set* tm-arb
                                  'iql-tactical-advantages iql-adv-vec
-                                 'iql-cvar-arbiter-scores (flvector j-commit j-standoff j-retreat r-eff-cvar)
+                                 'iql-cvar-arbiter-scores arbiter-scores-vec
                                  'iql-cvar-arbiter-mode arbiter-best-mode))))
 
        (define cap-lock-deadlock-closeout?
@@ -11868,107 +11908,66 @@
               (not eff-stealth-blocked?)
               (fl>= sim-trade-ratio 0.88))) ; governor-param: >=0.88x cap-locked closeout trade floor
 
-       ;; Layer 5 Posture Arbitration: 13 Hard Physical/Safety Invariants (G1..G13) + 1 Continuous Twin-IQL + CVaR Arbiter
+       ;; Layer 5 Posture Arbitration:
+       ;; Consolidated to 6 Hard Physical/Role-Contract Vetoes + Unified Continuous Twin-IQL + CVaR + Spatial/Timing Arbiter J(s, m)
+       ;; (wave-muster cohesion, choke/turtle surface penalty, P80 fog uncertainty, disabled enemy siege surge, snowball finisher,
+       ;; rolling 60s attrition, inner-regroup hold, and <=10t ambush breakoff now run continuously inside `arbiter-best-mode`).
        (define eff-rec
          (cond
-           ;; G1: CG2/CG3 harass & energized Oracle / mineral-line harass physical gates
+           ;; H1: Dedicated harass-prong & energized Oracle / mineral-line harass role contract
            [(and is-harass-prong?
                  (or harass-threat-outranges-or-outguns?
                      harass-outnumbered-parity?
                      energized-oracle-harass?
                      harass-mineral-line-commit?))
             (if (or harass-threat-outranges-or-outguns? harass-outnumbered-parity?) 'retreat 'commit)]
-           ;; G2: Absorbing closeout, 1:11 snowball finisher, TvT >=22m leapfrog closeout, stalemate sweep & >=185 cap-lock relief
+           ;; H2: Absorbing endgame 0-army sweep, stalemate closeout, TvT >=22m leapfrog & >=185 cap-lock deadlock relief
            [(or winning-sweep-force-commit?
                 air-corner-hunter-commit?
                 universal-stalemate-closeout-push?
                 tvt-late-closeout-push?
-                pro-snowball-finisher-push?
                 cap-lock-deadlock-closeout?)
             'commit]
-           ;; G3: Post-wipe survival disengage & active home-perimeter dominant defense
+           ;; H3: Existential post-wipe / outnumbered survival disengage, 4.0s negative-slope cohort latch & >=2.5x own-base hold
            [(or early-wipe-disengage-active?
                 defend-outnumbered-disengage?
+                (and cohort-retreat-latched?
+                     (not (and fortified-redirect-xy (not eff-stealth-blocked?))))
                 (and global-army-dom-2.5x?
                      own-terr?
                      (not tank-line-suicide-hold?)
                      (not onbase-tank-sync-muster-hold?)
-                     (fl>= local-vanguard-sup (fl* 1.25 local-vis-enemy-threat-sup)))) ; physics: >=2.5x army in own base with >=1.25x vanguard holds home
+                     (fl>= local-vanguard-sup (fl* 1.25 local-vis-enemy-threat-sup)))) ; physics: >=2.5x army in own base holds home
             (cond
-              [early-wipe-disengage-active? 'retreat]
+              [(or early-wipe-disengage-active? cohort-retreat-latched?) 'retreat]
               [defend-outnumbered-disengage? (if (eq? defend-outnumbered-next-state 'retreat) 'retreat 'standoff)]
               [(fl>= sim-trade-ratio 0.90) 'commit]
               [else 'standoff])]
-           ;; G4: 4.0s negative-slope cohort retreat latch + parity-gated inner regroup hold + rolling 60s attrition circuit breaker
-           [(and (or cohort-retreat-latched? inner-regroup-parity-hold? attrition-circuit-breaker?)
-                 (not (and fortified-redirect-xy (not eff-stealth-blocked?))))
-            (if (or cohort-retreat-latched?
-                    (and (not inner-regroup-parity-hold?)
-                         can-retreat-here?
-                         (or active-combat-contact?
-                             (fl<= vanguard-enemy-dist 24.0) ; physics: <=24.0t proximity pulls bleeding squad away
-                             (fl> dist-to-stage-anchor 18.0)))) ; physics: >18.0t forward of staging anchor regroups home
-                'retreat
-                'standoff)]
-           ;; G4b: W72-P0-4.2 >=2 Clouded/Abducted/Matrixed/EMP'd enemy siege/capital anchors unlock immediate main-army commit
-           [caster-disabled-siege-commit-bonus?
-            'commit]
-           ;; G5: Weaponless-caster & await-detector physical weapon/detection safety invariant
+           ;; H4: Zero-weapon caster & await-detector physical weapon/detection impossibility
            [(or pure-weaponless-caster-squad? (eq? raw-rec 'await-detector))
             (if caster-retreat-latched?
                 'retreat
                 (if pure-weaponless-caster-squad? 'standoff 'await-detector))]
-           ;; G6: Entrenched-siege / Tempest (16.5t, >=80% cohesion) / on-base Tank / splash pre-contact wave-muster cohesion
-           [(or (and precontact-cohesion-hold? (not siege-regroup-timed-out?))
-                siege-approach-regroup-hold?
-                offbase-drip-feed-muster-hold?
-                onbase-tank-sync-muster-hold?
-                (and deathball-fragmented-cohesion-hold? (not siege-regroup-timed-out?)))
-            'standoff]
-           ;; G7: Range-13 Sieged Tank line physical splash veto (and TvT pre-siege line hold)
+           ;; H5: Physical zero-counter splash / static / burrowed-mine contact boundaries (Range-13 Tanks, Cannons/PF, <=6.5t Mine)
            [tank-line-suicide-hold?
             (if (and can-retreat-here?
                      (not sq-own-tank-backed?)
                      (fl<= vanguard-enemy-dist 13.5)) ; physics: <=13.5t inside Tank fire pulls non-Tank ground back
                 'retreat
                 'standoff)]
-           ;; G8: <=9.0t walled Photon Cannon / Planetary Fortress / heavy-turtle choke-surface-area veto
-           [(or ling-cannon-wall-hold?
-                pf-melee-suicide-hold?
-                (and sub-critical-vs-heavy-turtle?
-                     (not fortified-redirect-xy)
-                     (not universal-stalemate-closeout-push?)))
-            (if (and can-retreat-here?
-                     (or ling-cannon-wall-hold? pf-melee-suicide-hold?)
-                     (fl<= vanguard-enemy-dist 9.0)) ; physics: <=9.0t inside Cannon/PF fire pulls back
+           [(or ling-cannon-wall-hold? pf-melee-suicide-hold?)
+            (if (and can-retreat-here? (fl<= vanguard-enemy-dist 9.0)) ; physics: <=9.0t inside Cannon/PF fire pulls melee back
                 'retreat
                 'standoff)]
-           ;; G9: <=6.5t armed burrowed Widow Mine Sentinel Missile trigger boundary
            [burrowed-mine-melee-hold?
             (if (and can-retreat-here? (fl<= vanguard-enemy-dist 6.5)) ; physics: <=6.5t inside Widow Mine trigger radius pulls back
                 'retreat
                 'standoff)]
-           ;; G10: Spatial path-bypass redirect around fortified choke to unfortified enemy expansion
-           [(and fortified-redirect-xy (not eff-stealth-blocked?))
+           ;; H6: Explicit spatial path-bypass redirect & Version-C cheese-commit all-in contract
+           [(or (and fortified-redirect-xy (not eff-stealth-blocked?))
+                cheese-commit-launch-ok?)
             'commit]
-           ;; G11: Explicit vc cheese-commit all-in execution contract
-           [cheese-commit-launch-ok?
-            'commit]
-           ;; G12: <=10.0t catastrophic close-range ambush wipeout breakoff
-           [(and (eq? sid 'main-army)
-                 can-retreat-here?
-                 (not own-terr?)
-                 (not (eq? posture 'cheese-commit))
-                 (not enemy-ths-cleared?)
-                 (fl<= vanguard-enemy-dist 10.0) ; physics: <=10.0t close-range ambush
-                 (fl< sim-trade-ratio 0.45) ; physics: <0.45x catastrophic ambush wipeout
-                 (fl<= s-surv 0.15) ; physics: <=15% survival in commit
-                 (fl< (sim-verdict-commit-net-delta verdict0) -250.0)) ; physics: >=250 net resource loss
-            'retreat]
-           ;; G13: P80 fog-inflated enemy belief (<0.85x) blind off-base push initiation veto
-           [p80-fog-push-block?
-            (if (eq? arbiter-best-mode 'retreat) 'retreat 'standoff)]
-           ;; Continuous Twin-IQL + CVaR combat-sim argmax arbiter across {commit, standoff, retreat}
+           ;; Unified Continuous Twin-IQL + CVaR + Spatial/Timing Expected-Utility Arbiter across {commit, standoff, retreat}
            [else arbiter-best-mode]))
 
        (define decisive-cortex-drive?

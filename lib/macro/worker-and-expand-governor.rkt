@@ -3470,6 +3470,15 @@
                       timing-home-breach?
                       (and (<= enemy-conf-bases-we 2) (< ally-val-est (* 0.85 s-safe-val))))) ; pro-data: >= 7:00 >=3b defend-rush unlocks recovery; <=2b timing holds <=52w
              (min WE-ZERG-TIMING-WORKER-CAP curve-paced-fl)]
+            [(and (>= sec 210.0) ; pro-data: 3:30..7:30 <=2-base timing army-parity window (#5197581)
+                  (<= sec 450.0)
+                  (not unbreached-macro-sat?)
+                  (<= enemy-conf-bases-we 2) ; pro-data: <=2 enemy bases marks timing push (never self-cap vs >=3b macro)
+                  (>= ready-safe-bases 3)
+                  (>= s-safe 16.0) ; physics: >=16.0-supply OWM enemy army threat (0 effect on peaceful 0-threat macro)
+                  (< ally-army-sup (* 0.80 s-safe)) ; governor-param: <0.80x OWM safety floor
+                  (< ally-army-sup (* 0.80 (pro-target-army-supply-at race enemy-race frame)))) ; pro-data: <0.80x pro army curve
+             (min WE-ZERG-TIMING-WORKER-CAP curve-paced-fl)] ; pro-data: hold <=52w 2.5-base saturation vs <=2b timing until >=0.80x parity
             [(and (memq race '(Terran Protoss))
                   (not unbreached-macro-sat?)
                   (< ally-army-sup (* 0.75 s-safe)))
@@ -5175,7 +5184,7 @@
       (define (local-ready-pylon-sd? bx by)
         (and agrid-sd
              (fp-grid-ormap-within
-              agrid-sd bx by 8.5 ; physics: <= 6.5t Psionic Matrix + footprint placement clearance
+              agrid-sd bx by 10.0 ; physics: <= 10.0t matches `has-pyl?` outer-base Pylon placement radius (avoids 8.5..10.0t dead zone)
               (lambda (e _d2)
                 (and (memq (fp-entry-sym e) '(pylon warp-prism-phasing))
                      (let ([uh (fp-entry-unit e)])

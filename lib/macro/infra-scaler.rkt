@@ -3018,14 +3018,20 @@
                 ZERG-GROUND-UPG-1-SYMS)]))
     (define g-upg-2d
       (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: default 0.45 upgrade activation
+    (define safe-2d? (>= ally-sup (* 0.80 s-safe))) ; governor-param: >= 0.80x OWM safety parity required before 2nd upgrade bay (#5197581)
     (define second-bay-on-schedule?
       (case race
         [(Terran)
+         (define eff-rax-2d
+           (+ (count-equivalent-structures tot 'barracks)
+              (same-step-sym-count ledger 'barracks)))
          (define terran-pre6m-ebay2-hold?
            (and (< sec 362.0) ; pro-data: < 6:02 (362s) preserves 6:00 3-base standing army benchmark before 2nd EBay
                 (< ally-sup 28.0) ; pro-data: < 28.0 combat supply trains army before 125M 2nd EBay
                 (not (enemy-strong-capital-air-signal? input))))
          (and (not terran-pre6m-ebay2-hold?)
+              safe-2d?
+              (>= eff-rax-2d 5) ; pro-data: >= 5 Barracks Bio backbone before 2nd Engineering Bay (#5197581)
               (or (terran-dual-ebay-bio-due?
                    race (if (= (hash-count comp-mix) 0) 0.50 bio-w)
                    r-bases t-bases workers any-t1-upg-active-or-done? g-upg-2d)
@@ -3039,6 +3045,7 @@
         [else
          (define eff-gw-2d (max 0 (- (count-equivalent-structures tot 'gateway) proxy-gw-discount)))
          (and (>= workers INFRA-SECOND-FORGE-MIN-WORKERS)
+              (or safe-2d? unbreached-upgrade-cadence-ok?)
               (>= eff-gw-2d 5) ; pro-data: preserve >= 5 Gateway backbone before 2nd Forge
               (or (= (hash-count comp-mix) 0) (>= p-ground-w 0.45)) ; pro-data: >= 45% ground share scales 2nd Forge
               (or any-t1-upg-active-or-done?
@@ -4541,8 +4548,21 @@
              (>= workers INFRA-SINGLE-BAY-MIN-WORKERS))
     (define g-upg-bay
       (if (goal-activations? goals) (goal-activations-upgrades goals) 0.45)) ; governor-param: default 0.45 upgrade activation
-    (define safe? (or (>= ally-sup (* 0.65 s-safe)) (>= workers 46))) ; governor-param: >= 0.65x s-safe or >= 46w 3-base economy
-    (define pro-bays (pro-desired-upgrade-bays race r-bases workers #:threat-covered? safe?))
+    (define army-parity-s4
+      (if (> s-safe 4.0)
+          (/ (exact->inexact ally-sup) (exact->inexact s-safe))
+          1.0)) ; physics: 1.0 parity when 0 enemy threat
+    (define safe? (>= ally-sup (* 0.80 s-safe))) ; governor-param: >= 0.80x OWM safety floor (workers alone never mark wiped army safe, #5197581)
+    (define prim-prod-s4
+      (case race
+        [(Terran) (+ (count-equivalent-structures tot 'barracks) (same-step-sym-count ledger 'barracks))]
+        [(Protoss) (max 0 (- (count-equivalent-structures tot 'gateway) proxy-gw-discount))]
+        [else (count-equivalent-structures tot 'hatchery)]))
+    (define pro-bays
+      (pro-desired-upgrade-bays race r-bases workers
+                                #:threat-covered? safe?
+                                #:army-parity-ratio army-parity-s4
+                                #:primary-prod-cnt prim-prod-s4))
     (define fp-b (macro-step-input-perception input))
     (define enemy-dedicated-air-bays?
       (> (+ (owm-or-fp-enemy-bldg-cnt owm sum fp-b 'stargate)
@@ -4642,18 +4662,39 @@
                 (< frame INFRA-FIRST-BAY-CADENCE-FRAME)
                 (not two-base-bay-rebuild-ok?)
                 (< ally-sup 14.0))) ; pro-data: < 14.0 standing army supply before 4:15 trains Marines before 125M EBay #1
+         (define fac-sp-cnt-s4
+           (+ (count-equivalent-structures tot 'factory)
+              (count-equivalent-structures tot 'starport)))
+         (define armory1-active-or-upgraded?
+           (or (and (list? p-upgs)
+                    (ormap (lambda (u)
+                             (memq u '(terran-vehicle-weapons-1 terran-vehicle-weapons-2 terran-vehicle-weapons-3
+                                       terran-ship-weapons-1 terran-ship-weapons-2 terran-ship-weapons-3
+                                       terran-vehicle-and-ship-plating-1 terran-vehicle-and-ship-plating-2
+                                       terran-vehicle-and-ship-plating-3)))
+                           p-upgs))
+               (ormap (lambda (u)
+                        (memq u '(terran-vehicle-weapons-1 terran-ship-weapons-1 terran-vehicle-and-ship-plating-1)))
+                      r-upgs)))
          (define want-ebay
            (cond
              [(or early-tvp-3gate-chargelot-rush? early-first-ebay-hold?) 0] ; physics: W62-P0-2D & pre-4:15 <14-sup hold
              [(and (not terran-pre6m-army-hold-s4?)
+                   safe?
+                   (>= prim-prod-s4 5) ; pro-data: >= 5 Barracks Bio backbone before 2nd Engineering Bay (#5197581)
                    (or bio-dual-ebay-due-s4?
-                       (and (>= bio-w TERRAN-DUAL-EBAY-MIN-BIO-SHARE) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS) safe?)))
-              (max 2 pro-bays)] ; pro-data: >= 25% Bio share on >= 3 bases / >= 46 SCVs unlocks EngineeringBay #2 for parallel +2/+2
+                       (and (>= bio-w TERRAN-DUAL-EBAY-MIN-BIO-SHARE) (>= r-bases 3) (>= workers INFRA-DUAL-BAY-MIN-WORKERS))))
+              (max 2 pro-bays)] ; pro-data: >= 25% Bio share on >= 3 bases / >= 46 SCVs / >= 5 Rax unlocks EngineeringBay #2
              [(or (>= bio-w 0.18) (< mech-air-w 0.70) two-base-bay-rebuild-ok?) 1]
              [else 0]))
          (define want-armory
            (cond
-             [(and mech-air-armory-due? (>= r-bases 3) (>= workers 44)) ; pro-data: >= 32% Mech/Air or capital-air on 3b unlocks Armory #2
+             [(and mech-air-armory-due?
+                   safe?
+                   (>= fac-sp-cnt-s4 4) ; pro-data: >= 4 Factory+Starport mech/air backbone before 2nd Armory (#5197581)
+                   armory1-active-or-upgraded?
+                   (>= r-bases 3)
+                   (>= workers 44)) ; pro-data: >= 32% Mech/Air or capital-air on 3b with >=4 Fac+SP unlocks Armory #2
               2]
              [(and (not terran-pre6m-army-hold-s4?)
                    (or (and mech-air-armory-due? (>= r-bases 2) (>= workers 36)) ; pro-data: >= 2b & >= 36w Mech/Air unlocks Armory #1
@@ -4708,6 +4749,8 @@
           (define bnode (lookup-sc2-tech-node bay-sym))
           (define terran-bio-dual-ebay-t1?
             (and (eq? bay-sym 'engineering-bay)
+                 (or (= have-bays 0)
+                     (and safe? (>= prim-prod-s4 5))) ; pro-data: >= 5 Barracks & safe parity before EBay #2 T1-core escrow (#5197581)
                  (terran-dual-ebay-bio-due? race bio-w r-bases t-bases workers terran-inf-1-active-or-done? g-upg-bay)))
           (define terran-bio-armory-t1?
             (and (eq? bay-sym 'armory)
@@ -4715,6 +4758,11 @@
                  (terran-bio-armory-due? race bio-w rdy r-bases t-bases workers sec terran-inf-1-prog40? terran-inf-1-active-or-done?)))
           (define armory-mech-air-t1?
             (and (eq? bay-sym 'armory)
+                 (or (= have-bays 0)
+                     (and safe?
+                          (>= (+ (count-equivalent-structures tot 'factory)
+                                 (count-equivalent-structures tot 'starport))
+                              4))) ; pro-data: >= 4 Factory+Starport before Armory #2 T1-core escrow (#5197581)
                  (or (>= (max 0.0 (- mech-air-w (ht-fl comp-mix 'medivac 0.0))) 0.32) ; pro-data: >= 0.32 Fac+Starport combat share promotes Armory to T1-core
                      terran-bio-armory-t1?
                      (and (= have-bays 0) (>= r-bases 2) (>= workers INFRA-UPG2-PREREQ-MIN-WORKERS) terran-inf-1-prog40?)

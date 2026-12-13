@@ -659,11 +659,17 @@
                            '(fleet-beacon stargate spire greater-spire hydralisk-den lair hive
                              starport starport-techlab fusion-core armory cybernetics-core))
                      (not (eq? (ledger-request-reason req) 'supply-unblock))))
+              (define r-gas-funded-upg-protected?
+                (and (eq? (ledger-request-action-kind r-req) 'research)
+                     (>= g-j 100) ; sc2-constant: >= 100G combat/scaling upgrade research
+                     (>= avail-g cg-raw) ; physics: 100% of Vespene cost already banked in hand (0s gas wait)
+                     (not (eq? (ledger-request-reason req) 'supply-unblock))))
               (define t1-tech-protected?
                 (and (eq? (ledger-request-tier r-req) 'T1-core)
                      (memq (ledger-request-action-kind r-req) '(build morph-bldg addon research))
                      (not (eq? (ledger-request-reason req) 'supply-unblock))
                      (or r-aa-tech-protected?
+                         r-gas-funded-upg-protected?
                          (not (ledger-crisis-preempt? ledger)))))
               (define supply-resv-protected?
                 (and (eq? (ledger-request-controller r-req) 'supply)
@@ -698,9 +704,19 @@
                        (<= db (+ tau-j 1e-9))))
 
                  ;; 2. Zero-Delay Resource Slack (`eta_after <= eta_before`)
+                 (define larva-blocked-supply-vs-upg?
+                   (and (eq? r-slot 'larva)
+                        (= cur-on-rslot 0) ; physics: 0 Larvae available right now (ahead Overlord is slot-blocked, not resource-ready)
+                        (not touches-rslot?)
+                        (= sb 0) ; physics: candidate consumes 0 supply
+                        (eq? (ledger-request-action-kind req) 'research)
+                        (>= gb 150) ; sc2-constant: >= 150G scaling upgrade research with 100% Vespene in hand
+                        (> m-rate 1e-9)))
                  (define min-ok?
                    (cond
                      [(or (= mb 0) (<= eff-cm 0.0)) #t]
+                     [larva-blocked-supply-vs-upg?
+                      (>= (+ m-after (* m-rate 4.5) 1e-6) eff-cm)] ; physics: 4.5s Larva spawn horizon replenishes 100M Overlord minerals
                      [(<= tau-j MACRO-ANTI-ZENO-LOCK-SEC)
                       (>= (+ m-after 1e-9) eff-cm)]
                      [(<= m-rate 1e-9)

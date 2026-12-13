@@ -23,6 +23,9 @@
          evaluate-iql-value
          evaluate-iql-q-vec
          evaluate-iql-tactical-advantages
+         (struct-out tactical-arbiter-context)
+         make-tactical-arbiter-context
+         evaluate-tactical-arbiter-utilities
          goal-flow-simplex
          goal-posture-simplex
          goal-larva-worker-fraction
@@ -1546,6 +1549,203 @@
             (eval-iql-tactical-advantages-unchecked
              (sanitize-iql-state-flvec z)
              (sanitize-iql-act-flvec act))))))
+
+;; -----------------------------------------------------------------------------
+;; Unified Continuous Twin-IQL + CVaR + Spatial/Timing Tactical Arbiter J(s, m)
+;; -----------------------------------------------------------------------------
+;; Consolidates spatial/timing observables that are unrepresented in the 28-D
+;; macro-tactical state vector `z` into smooth continuous mode utilities across
+;; `{'commit, 'standoff, 'retreat}`, eliminating brittle step-function overrides
+;; while keeping the exact `0.55 * u_cvar + 0.45 * adv_iql + b_schmitt` linear
+;; Twin-IQL coupling contract.
+(struct tactical-arbiter-context
+  (enemy-threat-eta-sec      ;; #f or flonum [0..120]: seconds until enemy army arrives
+   our-spike-eta-sec         ;; #f or flonum [0..60]: seconds until imminent power-spike upgrade completes
+   choke-surface-ratio       ;; flonum [0.25..2.00]: engagement surface / choke ratio (1.0 = open field)
+   wall-integrity-frac       ;; flonum [0.00..1.00]: defending home wall HP+shield integrity (1.0 = intact)
+   undetected-hazard-risk    ;; flonum [0.00..1.00]: P80 fog overhang + undetected stealth/mine risk
+   reinf-linkup-eta-sec      ;; flonum [0.00..45.0]: seconds for trailing wave / fragmented army to coalesce
+   recent-bleed-severity     ;; flonum [0.00..1.00]: rolling 60s attrition / inner-regroup / <=10t ambush bleed
+   disabled-siege-bonus      ;; flonum [0.00..1.00]: Matrixed/Clouded/Abducted/EMP'd enemy siege anchor share
+   snowball-dom-drive)       ;; flonum [0.00..1.00]: global + local snowball closeout momentum
+  #:transparent)
+
+(define (make-tactical-arbiter-context
+         #:enemy-threat-eta-sec [enemy-threat-eta-sec #f]
+         #:our-spike-eta-sec [our-spike-eta-sec #f]
+         #:choke-surface-ratio [choke-surface-ratio 1.0]
+         #:wall-integrity-frac [wall-integrity-frac 1.0]
+         #:undetected-hazard-risk [undetected-hazard-risk 0.0]
+         #:reinf-linkup-eta-sec [reinf-linkup-eta-sec 0.0]
+         #:recent-bleed-severity [recent-bleed-severity 0.0]
+         #:disabled-siege-bonus [disabled-siege-bonus 0.0]
+         #:snowball-dom-drive [snowball-dom-drive 0.0])
+  (tactical-arbiter-context
+   (and (real? enemy-threat-eta-sec) (flclamp (->fl enemy-threat-eta-sec) 0.0 120.0))
+   (and (real? our-spike-eta-sec) (flclamp (->fl our-spike-eta-sec) 0.0 60.0))
+   (flclamp (->fl choke-surface-ratio) 0.25 2.00)
+   (flclamp (->fl wall-integrity-frac) 0.0 1.0)
+   (flclamp (->fl undetected-hazard-risk) 0.0 1.0)
+   (flclamp (->fl reinf-linkup-eta-sec) 0.0 45.0)
+   (flclamp (->fl recent-bleed-severity) 0.0 1.0)
+   (flclamp (->fl disabled-siege-bonus) 0.0 1.0)
+   (flclamp (->fl snowball-dom-drive) 0.0 1.0)))
+
+;; Evaluates `(values best-mode scores-flvec4)` where `scores-flvec4` is
+;; `#fl(j-commit j-standoff j-retreat r-eff-cvar)` and `best-mode` is in
+;; `'(commit standoff retreat)`.
+(define (evaluate-tactical-arbiter-utilities
+         #:iql-adv-vec iql-adv-vec
+         #:r-eff-cvar r-eff-cvar
+         #:r-vis r-vis
+         #:r-req-commit-base r-req-commit-base
+         #:s-surv s-surv
+         #:first-loss-f first-loss-f
+         #:upg-req-shift [upg-req-shift 0.0]
+         #:econ-req-shift [econ-req-shift 0.0]
+         #:spike-max-eta-sec [spike-max-eta-sec 18.0]
+         #:raw-rec [raw-rec 'standoff]
+         #:local-vis-enemy-val [local-vis-enemy-val 0.0]
+         #:own-terr? [own-terr? #f]
+         #:can-retreat-here? [can-retreat-here? #t]
+         #:safe-outside-danger-standoff? [safe-outside-danger-standoff? #f]
+         #:vanguard-enemy-dist [vanguard-enemy-dist 30.0]
+         #:dist-to-stage-anchor [dist-to-stage-anchor 0.0]
+         #:bleed-prefers-retreat? [bleed-prefers-retreat? #f]
+         #:b-schmitt-commit [b-schmitt-commit 0.0]
+         #:b-schmitt-standoff [b-schmitt-standoff 0.0]
+         #:b-schmitt-retreat [b-schmitt-retreat 0.0]
+         #:context [ctx #f])
+  (define tc (if (tactical-arbiter-context? ctx) ctx (make-tactical-arbiter-context)))
+  (define adv-iql-push    (if (and (flvector? iql-adv-vec) (fx>= (flvector-length iql-adv-vec) 6)) (flvector-ref iql-adv-vec 3) 0.0))
+  (define adv-iql-hold    (if (and (flvector? iql-adv-vec) (fx>= (flvector-length iql-adv-vec) 6)) (flvector-ref iql-adv-vec 4) 0.0))
+  (define adv-iql-retreat (if (and (flvector? iql-adv-vec) (fx>= (flvector-length iql-adv-vec) 6)) (flvector-ref iql-adv-vec 5) 0.0))
+
+  (define choke-ratio (tactical-arbiter-context-choke-surface-ratio tc))
+  (define wall-frac   (tactical-arbiter-context-wall-integrity-frac tc))
+  (define hazard-risk (tactical-arbiter-context-undetected-hazard-risk tc))
+  (define linkup-eta  (tactical-arbiter-context-reinf-linkup-eta-sec tc))
+  (define bleed-sev   (tactical-arbiter-context-recent-bleed-severity tc))
+  (define dis-bonus   (tactical-arbiter-context-disabled-siege-bonus tc))
+  (define snow-drive  (tactical-arbiter-context-snowball-dom-drive tc))
+  (define t-eta       (tactical-arbiter-context-enemy-threat-eta-sec tc))
+  (define s-eta       (tactical-arbiter-context-our-spike-eta-sec tc))
+
+  ;; 1. Bellman research/power-spike option value vs enemy threat arrival ETA
+  (define spike-option-val
+    (if (and s-eta (fl> (->fl spike-max-eta-sec) 0.0) (fl<= s-eta (->fl spike-max-eta-sec)))
+        (let ([eta-beat-scale
+               (if (and t-eta (fl< t-eta s-eta))
+                   0.35 ; physics: enemy arrives before our spike completes -> discount waiting option
+                   1.0)])
+          (fl* eta-beat-scale
+               (fl* 1.95 (fl- 1.0 (fl* 0.25 (fl/ s-eta (->fl spike-max-eta-sec))))))) ; physics: <=18s Stim/Charge/Blink/Lance Bellman option
+        0.0))
+
+  ;; 2. Choke surface disadvantage (attacker into narrow turtle choke) vs home wall integrity bonus
+  (define choke-pen (if own-terr? 0.0 (flmax 0.0 (fl- 1.0 choke-ratio))))
+  (define wall-def-bonus
+    (if (and own-terr? (fl> wall-frac 0.55) (fl>= (->fl r-eff-cvar) 0.88))
+        (fl* 0.25 (fl- wall-frac 0.55)) ; physics: intact home wall amplifies defender standoff/hold utility
+        0.0))
+  (define push-surge (flmax dis-bonus snow-drive))
+  (define linkup-w
+    (if (and (fl> linkup-eta 0.0) (fl< push-surge 0.75))
+        (fl* (fl- 1.0 push-surge) (fltanh-safe (fl/ linkup-eta 6.0))) ; physics: 6.0s wave-muster linkup horizon
+        0.0))
+
+  (define r-req-commit
+    (fl+ (->fl r-req-commit-base) (fl* 0.40 choke-pen))) ; physics: narrow choke demands higher parity to breach
+
+  (define u-cvar-commit-core
+    (if (and (eq? raw-rec 'standoff)
+             (fl<= (->fl r-vis) 0.05) ; physics: 0.0 uphill-blind or zero-DPS contact cannot commit
+             (fl> (->fl local-vis-enemy-val) 0.0))
+        -1.0
+        (fltanh-safe
+         (fl- (fl+ (fl* 1.35 (fl- (->fl r-eff-cvar) r-req-commit)) ; governor-param: 1.35 CVaR trade-ratio slope
+                   (fl* 0.55 (fl- (->fl s-surv) 0.35)))            ; governor-param: 0.55 survival-fraction slope
+              (fl* 0.90 (flmax 0.0 (fl- (->fl first-loss-f) 0.25))))))) ; physics: closing transit pre-shot bleed
+
+  (define u-cvar-commit
+    (flclamp
+     (fl- (fl+ u-cvar-commit-core
+               (fl+ (fl* 2.40 push-surge) ; governor-param: disabled enemy siege / snowball finisher commit surge
+                    wall-def-bonus))
+          (fl+ (fl* 1.75 linkup-w)        ; physics: fragmented pre-contact wave holds for linkup
+               (fl+ (fl* 2.65 choke-pen)  ; physics: narrow turtle choke penalty
+                    (fl+ (fl* 2.05 hazard-risk) ; physics: P80 fog overhang / undetected hazard caution
+                         (fl* 2.15 bleed-sev))))) ; physics: rolling attrition / ambush bleed breakoff
+     -3.40 3.40))
+
+  (define base-standoff-prior
+    (flclamp (fl- 0.04 ; governor-param: +0.04 staging optionality prior
+                  (fl* 0.40 (flmax 0.0 (fl- (->fl r-eff-cvar)
+                                            (fl+ 1.05 (fl+ (->fl upg-req-shift) (->fl econ-req-shift)))))))
+             -0.35 0.04))
+
+  (define u-cvar-standoff
+    (flclamp
+     (fl- (fl+ base-standoff-prior
+               (fl+ spike-option-val
+                    (fl+ (fl* 2.35 linkup-w)       ; physics: wave-muster cohesion hold utility
+                         (fl+ (fl* 2.95 choke-pen) ; physics: siege patience outside fortified turtle choke
+                              (fl+ (fl* 2.15 hazard-risk) ; physics: P80 fog uncertainty standoff preference
+                                   (fl+ wall-def-bonus
+                                        (if (not bleed-prefers-retreat?)
+                                            (fl* 2.35 bleed-sev) ; physics: inner-regroup hold at safe home spine
+                                            0.0)))))))
+          (fl* 1.15 push-surge))
+     -1.80 3.40))
+
+  (define u-cvar-retreat-core
+    (cond
+      [(not can-retreat-here?)
+       -2.0] ; physics: retreat physically disallowed (defending last TH or winning own-base defense)
+      [(and safe-outside-danger-standoff?
+            (or own-terr?
+                (and (fl> (->fl vanguard-enemy-dist) 24.0)
+                     (fl<= (->fl dist-to-stage-anchor) 16.0))))
+       -1.20] ; physics: already safely home outside weapon range holds staging choke
+      [safe-outside-danger-standoff?
+       -0.15] ; physics: zero-damage standoff outside weapon range unless Twin-IQL or bleed commands retreat
+      [else
+       (let ([raw-ret-drive
+              (flmax (fl- 0.78 (->fl r-eff-cvar))
+                     (if (and (eq? raw-rec 'retreat) (fl< (->fl r-eff-cvar) 0.98))
+                         0.18
+                         -1.0))])
+         (fltanh-safe (fl* 1.50 raw-ret-drive)))]))
+
+  (define u-cvar-retreat
+    (if (not can-retreat-here?)
+        -2.0
+        (flclamp
+         (fl- (fl+ u-cvar-retreat-core
+                   (if bleed-prefers-retreat?
+                       (fl* 2.85 bleed-sev) ; physics: active bleed / <=10t ambush wipeout pulls squad back
+                       0.0))
+              (fl* 1.35 push-surge))
+         -2.40 3.40)))
+
+  (define j-commit
+    (fl+ (fl* 0.55 u-cvar-commit)   ; governor-param: 0.55 CVaR + spatial/timing physics weight
+         (fl+ (fl* 0.45 adv-iql-push) ; governor-param: 0.45 Twin-IQL tactical advantage weight
+              (->fl b-schmitt-commit))))
+  (define j-standoff
+    (fl+ (fl* 0.55 u-cvar-standoff)
+         (fl+ (fl* 0.45 adv-iql-hold)
+              (->fl b-schmitt-standoff))))
+  (define j-retreat
+    (fl+ (fl* 0.55 u-cvar-retreat)
+         (fl+ (fl* 0.45 adv-iql-retreat)
+              (->fl b-schmitt-retreat))))
+  (define best-mode
+    (cond
+      [(and (fl>= j-commit j-standoff) (fl>= j-commit j-retreat)) 'commit]
+      [(fl>= j-retreat j-standoff) 'retreat]
+      [else 'standoff]))
+  (values best-mode (flvector j-commit j-standoff j-retreat (->fl r-eff-cvar))))
 
 ;; Canonical single-pass evaluator computing 10-head `goal-activations`, conserved 6-way
 ;; `goal-flow-simplex`, conserved 3-way `goal-posture-simplex`, 4-way tactical Boltzmann probs,

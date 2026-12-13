@@ -9103,7 +9103,9 @@
            (>= workers 38) ; pro-data: >= 38w 3-base Zerg economy avoids gas-starve lock
            (>= (resource-ledger-g-rate-sec ledger) 5.0) ; physics: >= 5.0 G/s funds 225G in <= 30s
            (>= (resource-ledger-avail-gas ledger)
-               (inexact->exact (ceiling (* 0.35 (exact->inexact upg-gas))))))) ; physics: >= 35% (79G) prevents Step-6 drain starving paired +2 Carapace without <=65G deadlock
+               (inexact->exact
+                (ceiling (* (if (>= (resource-ledger-g-rate-sec ledger) 6.5) 0.20 0.35) ; physics: >=6.5 G/s locks at 20% (45G < 50G Hydra nibble); else 35% (79G)
+                            (exact->inexact upg-gas)))))))
     (define core-combat-upg-50-gas-ok?
       (and (>= (resource-ledger-g-rate-sec ledger) 2.5) ; physics: >= 2.5 G/s funds remaining 50% gas in <= 30..40s without Stalker/Ling Zeno-steal
            (memq up-sym '(extended-thermal-lance charge blink centrifical-hooks chitinous-plating anabolic-synthesis zergling-attackspeed))
@@ -11238,7 +11240,7 @@
       (define (local-ready-pylon? bx by)
         (and agrid-ob
              (fp-grid-ormap-within
-              agrid-ob bx by 7.5 ; physics: <= 6.5t Psionic Matrix + footprint placement clearance
+              agrid-ob bx by 10.0 ; physics: <= 10.0t matches `pylon-near?` outer-base Pylon placement radius (avoids 7.5..10.0t dead zone)
               (lambda (e _d2)
                 (and (memq (fp-entry-sym e) '(pylon warp-prism-phasing))
                      (let ([uh (fp-entry-unit e)])
@@ -11339,12 +11341,22 @@
             [(Protoss)
              (define-values (p-hb-ob p-hc-ob _p-hcomb-ob p-pr-ob p-maxb-ob p-maxc-ob p-cur-sd-ob p-max-sd-ob _p-av-ob)
                (protoss-static-def-budgets))
+             (define uncovered-far-outer-gt44-cannon-ok?
+               (and far-outer-gt44?
+                    (<= r-bases 4) ; pro-data: protect >44t 3rd/4th outer Nexus with 1st local Cannon under air/cloak threat
+                    outer-aa-or-cloak-warranted?
+                    (tech-prereqs-ready? 'photon-cannon rdy units r-upgs)
+                    agrid-ob
+                    (not (local-ally-struct? bx by '(photon-cannon) 15.0))
+                    (<= p-hc-ob p-maxc-ob)
+                    (<= (+ p-cur-sd-ob 150.0) (+ p-max-sd-ob 300.0)))) ; physics: <= 1 Cannon per uncovered >44t outer Nexus (up to 2 outer bases)
              (define protoss-outer-batt-budget-ok?
                (and (< p-hb-ob p-maxb-ob)
                     (<= (+ p-cur-sd-ob 100.0) p-max-sd-ob))) ; sc2-constant: 100M Shield Battery fits within 14% static-def share
              (define protoss-outer-cann-budget-ok?
-               (and (< p-hc-ob p-maxc-ob)
-                    (<= (+ p-cur-sd-ob 150.0) p-max-sd-ob))) ; sc2-constant: 150M Photon Cannon fits within 14% static-def share
+               (or (and (< p-hc-ob p-maxc-ob)
+                        (<= (+ p-cur-sd-ob 150.0) p-max-sd-ob)) ; sc2-constant: 150M Photon Cannon fits within 14% static-def share
+                   uncovered-far-outer-gt44-cannon-ok?))
              (define protoss-outer-static-allowed?
                (and (or protoss-outer-batt-budget-ok? protoss-outer-cann-budget-ok?)
                     (or (>= p-pr-ob 0.75) ; physics: healthy Gateway-per-base backbone allows outer static anchors
@@ -11373,12 +11385,13 @@
                                 (protoss-static-def-budgets)])
                     (cond
                       [(and forge-ready-ob?
-                            (< p-hc2 p-maxc2)
-                            (or (<= (+ p-cur-sd2 150.0) p-max-sd2) ; sc2-constant: 150M Photon Cannon within continuous active-base & 14% share cap
+                            (or (and (< p-hc2 p-maxc2)
+                                     (<= (+ p-cur-sd2 150.0) p-max-sd2)) ; sc2-constant: 150M Photon Cannon within continuous active-base & 14% share cap
                                 (and far-outer-gt44?
                                      (<= r-bases 4) ; pro-data: protect >44t 3rd/4th outer Nexus with 1st Cannon under air/cloak threat (preserves 5-8 base husk cap)
                                      outer-aa-or-cloak-warranted?
-                                     (<= (+ p-cur-sd2 150.0) (+ p-max-sd2 150.0))))) ; physics: <= 150M single-Cannon allowance for unprotected >44t outer Nexus
+                                     (<= p-hc2 p-maxc2)
+                                     (<= (+ p-cur-sd2 150.0) (+ p-max-sd2 300.0))))) ; physics: <= 1 Cannon allowance per uncovered >44t 3rd/4th outer Nexus
                        (unless (or (and agrid-ob (local-ally-struct? bx by '(photon-cannon) 15.0)) ; physics: 15.0t outer Nexus defense radius
                                    (and (not agrid-ob) (>= (count-equivalent-structures eff-tot-ob 'photon-cannon) non-spatial-cap)))
                          (try-commit-outer-struct! 'photon-cannon 'worker hxy))]
@@ -13950,9 +13963,13 @@
           (define ready-hydra-upg-this-upg?
             (and ready-hydra-upg-core?
                  (memq up '(grooved-spines muscular-augments))
-                 (not (and (> zerg-open-evo-slots 0)
-                           zerg-plus12-pair-unstarted?
-                           (< (resource-ledger-avail-gas ledger) (+ (sc2-tech-node-gas-cost unode) 150)))))) ; physics: W61-P0-2C defer to open Evo +1/+2 when gas < ug-cost + 150G
+                 (not (and (or (and (> zerg-open-evo-slots 0) zerg-plus12-pair-unstarted?)
+                               (and (> (count-equivalent-structures tot 'lair) 0)
+                                    (not zerg-arm2-started?)
+                                    (any-upg-progress>=? '(zerg-ground-armor-1) 0.72))) ; physics: preserve 225G +2 Carapace handoff when +1 Armor >=72% done
+                           (< (resource-ledger-avail-gas ledger)
+                              (+ (sc2-tech-node-gas-cost unode)
+                                 (if (> (count-equivalent-structures tot 'lair) 0) 225 150))))))) ; physics: W61-P0-2C defer to open/imminent Evo +1/+2 unless gas funds both
           (define ready-terran-combat-shield-this-upg?
             (and ready-terran-combat-shield-uncond? (eq? up 'combat-shield)))
           (define ready-infestor-neural-this-upg?
@@ -14173,6 +14190,10 @@
                                       (+ (sc2-tech-node-min-cost unode) 300)) ; physics: 300M reserves 150M Viking #1 + 150M Starport #2
                                    (< avail-g-now (+ ug-cost 175)))) ; physics: 175G reserves 75G Viking #1 + 100G Starport #2
                           (and (= (count-equivalent-units units 'lurker) 0)
+                               (= (ht-int (macro-step-input-produced-unit-counts input) 'lurker 0) 0) ; physics: 1st-ever Lurker only (replacements never starve +2/+2)
+                               (not (and zerg-dual-evo-open-slot-save?
+                                         (eq? up 'zerg-ground-armor-2)
+                                         zerg-any-wep2-started?)) ; physics: paired +2 Carapace on open Evo never stalls behind Lurker morph
                                (> (count-equivalent-structures rdy 'lurker-den) 0)
                                (> (count-equivalent-units units 'hydralisk) 0)
                                (> (ht-fl comp-mix 'lurker 0.0) 0.08)
@@ -14183,9 +14204,11 @@
                                (not ready-hive-ultra-this-upg?) ; pro-data: W70-P0-3 Chitinous/Anabolic never blocked by 450M/350G Ultra/Viper reserve
                                (not ready-hive-adrenal-this-upg?) ; pro-data: W70-P0-3 Adrenal Glands never blocked by 500M/400G Ultra/Viper reserve
                                (not ready-infestor-neural-this-upg?) ; physics: W72-P0-4.3 live Infestor + open InfestationPit never blocked by 350G Viper/Ultra reserve
-                               (not (and zerg-hive-plus3-chain?
+                               (not (and (or zerg-hive-plus3-chain?
+                                             (and zerg-dual-evo-open-slot-save?
+                                                  (memq up '(zerg-melee-weapons-2 zerg-missile-weapons-2 zerg-ground-armor-2))))
                                          (null? scheduled-upgs-rev)
-                                         (>= avail-g-now (+ ug-cost 100)))) ; physics: W55-P0-1C commit Hive +3/+3 at ug+100G (leaves >=100G for Step-6 morphs without 450-500G Viper/Ultra stall)
+                                         (>= avail-g-now (+ ug-cost 100)))) ; physics: W55-P0-1C commit Hive +2/+3 at ug+100G (leaves >=100G for Step-6 morphs without 425-500G Viper/Ultra stall)
                                (not (and (memq up '(zerg-flyer-weapons-1 zerg-flyer-weapons-2 zerg-flyer-weapons-3
                                                     zerg-flyer-armor-1 zerg-flyer-armor-2 zerg-flyer-armor-3))
                                          (>= (ally-air-combat-supply race units) 8.0))) ; physics: >= 8.0 flyer supply runs parallel Spire +1/+2/+3
@@ -14306,8 +14329,10 @@
                                       (and gas-or-busy-evo-ok?
                                            (memq up '(grooved-spines muscular-augments))
                                            (or (not zerg-plus12-pair-unstarted?)
-                                               (= cur-open-evo-slots 0)
-                                               (>= avail-g-now (+ ug-cost 150))) ; physics: start open Evo +1/+2 first unless gas funds both
+                                               (and (= cur-open-evo-slots 0)
+                                                    (or (<= (count-equivalent-structures tot 'lair) 0)
+                                                        (not (any-upg-progress>=? '(zerg-melee-weapons-1 zerg-missile-weapons-1 zerg-ground-armor-1) 0.72)))) ; physics: preserve 225G +2 handoff when +1 is >=72% complete on Lair
+                                               (>= avail-g-now (+ ug-cost (if (> (count-equivalent-structures tot 'lair) 0) 225 150)))) ; physics: start open/imminent Evo +1/+2 first unless gas funds both
                                            (or (>= hydra-sup-lp 4.0) ; physics: W59-P0-2B >= 2 live Hydralisks (4.0 supply) exempts Range/Speed (#5185751)
                                                (>= (ht-int (macro-step-input-produced-unit-counts input) 'hydralisk 0) 4) ; physics: >= 4 produced Hydras survives attrition
                                                (and (>= (ht-fl comp-mix 'hydralisk 0.0) 0.08)
