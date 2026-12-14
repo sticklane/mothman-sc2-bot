@@ -68,6 +68,19 @@
      (set! *macro-test-passed* (add1 *macro-test-passed*)))))
 
 (let ()
+  (define rejected (make-hash))
+  (define site (cons 94 143))
+  (define (loss bases)
+    (record-fatal-expansion-walk! rejected bases 5308 94.0 143.0))
+  (check-false (loss '()) "Leave emergency rebuilds available")
+  (check-false (hash-has-key? rejected site))
+  (check-false (loss '((72 . 171) (40 . 138))) "Another base can send a builder elsewhere")
+  (check-equal? (hash-ref rejected site) (+ 5308 (SC2-SECONDS->FRAMES 45.0)))
+  (hash-set! rejected site 8000)
+  (check-equal? (loss '((72 . 171))) (SC2-SECONDS->FRAMES 20.0))
+  (check-equal? (hash-ref rejected site) 8000 "Preserve a longer placement refusal"))
+
+(let ()
   ;; Repeated dispatch to the same pad must not inherit progress from a
   ;; different builder. The scratch table belongs to one runtime.
   (define scratch (make-hasheq))

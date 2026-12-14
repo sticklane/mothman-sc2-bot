@@ -43,6 +43,7 @@
 
 (provide (struct-out worker-expand-plan)
          construction-walk-expired?
+         record-fatal-expansion-walk!
          extract-bilateral-attrition
          compute-imminent-power-spike-eta-sec
          compute-early-survival-army-floor
@@ -59,6 +60,17 @@
 ;; timeout for stalled workers and the cross-map limit for every builder.
 (define LOCAL-WALK-LIMIT (SC2-SECONDS->FRAMES 20.0))
 (define REMOTE-WALK-LIMIT (SC2-SECONDS->FRAMES 45.0))
+
+;; A safe destination can have a lethal approach. Rotate away from it for
+;; one full remote walk. From a single base the next builder may have to
+;; use the same exit, so release the expansion budget for one local walk.
+;; With no surviving base, never delay an emergency rebuild.
+(define (record-fatal-expansion-walk! rejected ready-bases frame x y)
+  (when (pair? ready-bases)
+    (define key (cons (exact-round x) (exact-round y)))
+    (hash-set! rejected key (max (hash-ref rejected key 0) (+ frame REMOTE-WALK-LIMIT))))
+  (and (pair? ready-bases) (null? (cdr ready-bases)) LOCAL-WALK-LIMIT))
+
 ;; A worker at 3.94 tiles/s covers the 14-tile final approach in about 3.6s.
 (define APPROACH-GRACE (SC2-SECONDS->FRAMES 4.0))
 (struct approach (worker start best improved-at) #:transparent)

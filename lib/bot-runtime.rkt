@@ -69,7 +69,8 @@
                                      lookup-playbook-by-id
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
-         (only-in "macro/worker-and-expand-governor.rkt" construction-walk-expired?)
+         (only-in "macro/worker-and-expand-governor.rkt"
+                  construction-walk-expired? record-fatal-expansion-walk!)
          "macro/proxy-dispatch.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
          "tactics/expansion-recon.rkt"
@@ -6303,6 +6304,11 @@
                        (+ frame 448)) ; governor-param: 448f (20.0s) crept site blacklist TTL
             (hash-remove! ctable ck)]
            [(or (not w-rec) walk-expired?)
+            (when (and (not w-rec) (eq? (vector-ref crec 2) 'expand)
+                       (set-member? dead-tags-top c-wid))
+              (define pause (record-fatal-expansion-walk! rej-sites-ht real-ready-th-pts frame c-tx c-ty))
+              (when pause
+                (rt-record-physical-refusal! rt c-sym 'expansion-builder-killed frame pause)))
             (when (and walk-expired? (<= 0 (- frame c-start) 2000)) ; physics: ignore rewind and large simulator jumps
               (recall-stalled-builder-worker! c-wid w-rec)
               ;; Rotate the expansion site with the stalled builder.
@@ -7281,7 +7287,9 @@
     (define raw-refusals
       (rt-active-physical-refusals rt frame (hash-ref obs 'wire-placement-refusals #f)))
     (define ledger-refusals
-      (for/hasheq ([(ksym kval) (in-hash raw-refusals)])
+      (for/hasheq ([(ksym kval) (in-hash raw-refusals)]
+                   #:unless (and (null? real-ready-th-pts) (pair? kval)
+                                 (eq? (car kval) 'expansion-builder-killed)))
         (values ksym (if (pair? kval) (cdr kval) kval))))
 
     (define opening-viability-now (rt-cheese-opening-viability rt))

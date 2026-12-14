@@ -62,6 +62,7 @@
          (only-in "../lib/bot-runtime.rkt"
                   make-live-bot-runtime
                   step-live-bot-runtime!
+                  rt-active-physical-refusals
                   current-step-stage-profiler
                   set-rt-skip-build-order?!
                   mothman-engine-v2-mode?
@@ -2179,10 +2180,11 @@
       (for/list ([i (in-range 8)])
         (hash 'id (+ 12901 i) 'type 'mineral-field 'x 26.0 'y (+ 28.0 i) 'mineral-contents 1500)))
 
-    (define (fog-step rt frame cur-scvs)
+    (define (fog-step rt frame cur-scvs [dead '()])
       (step-live-bot-runtime!
        rt
        (hash 'frame frame
+             'dead-unit-tags dead
              'race 'Terran
              'enemy-race 'Zerg
              'minerals 420
@@ -2282,6 +2284,50 @@
     (check-false (for/or ([d (in-list dispatches)])
                    (and (> (first d) 6084) (= (second d) 59.5)))
                  "A failed pad stays unavailable during builder rotation")
+
+    ;; The replacement builder must not walk straight through the same ambush.
+    ;; Remove the actual SCV selected by the controller after its first MOVE.
+    (define (lose-builder confirmed?)
+      (define rt (make-live-bot-runtime #:race 'Terran))
+      (define killed #f)
+      (define death-frame #f)
+      (define retried '())
+      (define trained? #f)
+      (define refusal #f)
+      (for ([f (in-range 5600 6240 4)])
+        (define alive (filter (lambda (w) (not (eqv? killed (hash-ref w 'id)))) scvs-22))
+        (define r (fog-step rt f alive (if (and confirmed? (eqv? f death-frame)) (list killed) '())))
+        (when (eqv? f death-frame)
+          (set! refusal (hash-ref (rt-active-physical-refusals rt f) 'command-center #f)))
+        (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
+          (define aid (fairplay-unit-cmd-ability-id c))
+          (when (and killed (< (- f death-frame) (SC2-SECONDS->FRAMES 20.0)) (= aid 560))
+            (set! trained? #t))
+          (define x (fairplay-unit-cmd-target-x c))
+          (define y (fairplay-unit-cmd-target-y c))
+          (when (and (memv aid '(16 318)) (real? x) (real? y)
+                     (or (< (fairplay-dist2d x y 59.5 48.5) 2.0)
+                         (< (fairplay-dist2d x y 92.5 48.5) 2.0)))
+            (cond
+              [killed (set! retried (cons (list (- f death-frame) x) retried))]
+              [else
+               (set! killed (car (fairplay-unit-cmd-unit-tags c)))
+               (set! death-frame (+ f 4))]))))
+      (check-not-false killed)
+      (cond
+        [confirmed?
+         (check-equal? (and refusal (car refusal)) 'expansion-builder-killed)
+         (check-true trained? "Release the dead SCV's walking escrow for Marines")
+         (check-not-equal? retried '() "Resume expansion after the short pause")
+         (for ([retry (in-list retried)])
+           (check-true (>= (car retry) (SC2-SECONDS->FRAMES 20.0)))
+           (check-= (second retry) 92.5 2.0 "Use the other pad after a confirmed loss"))]
+        [else
+         (check-false refusal)
+         (check-true (for/or ([retry (in-list retried)]) (< (car retry) (SC2-SECONDS->FRAMES 20.0)))
+                     "An absent unit alone does not confirm a dangerous route")]))
+    (lose-builder #t)
+    (lose-builder #f)
 
     ;; 2. Halted incomplete Terran CC (`'halted #t`, `build-progress 0.55`) automatically dispatches
     ;;    nearest free safe SCV via SMART (1) targeting `b.id`!
