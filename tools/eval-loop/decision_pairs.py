@@ -10,7 +10,7 @@ from statistics import median
 from play_review import FPS, encode, peer_limit, peer_priority, save
 from situations import SCOUTS
 
-VERSION = 4
+VERSION = 5
 
 
 def signature(match, t, c):
@@ -56,6 +56,8 @@ class References:
         index = defaultdict(list)
         for r in rows:
             c = json.loads(r["context"])
+            if c["role"] == "loss":
+                continue
             c.update(baseBuild=r["baseBuild"], year=r["year"])
             index[signature(r["matchup"], r["tick"], c)].append(
                 (r["tick"], r["sha"], r["side"], r["seq"], c, json.loads(r["outcome"]))
@@ -65,7 +67,7 @@ class References:
 
     def _rank(self, match, t, context, build):
         c = json.loads(context)
-        if c["threat"] == "Unknown":
+        if c["role"] == "loss" or c["threat"] == "Unknown":
             return []
         choices = self.index.get(signature(match, t, c), ())
         radius = int((45 if t < 240 * FPS else 120 if t < 420 * FPS else 240) * FPS)
@@ -110,6 +112,8 @@ class References:
 
 
 def grade(role, threat, actual, peers, build):
+    if role == "loss":
+        return {}
     cross = any(p[-2]["baseBuild"] != build for p in peers)
     metadata = {"crossBuild": True} if cross else {}
     if cross and role in ("field", "economy"):

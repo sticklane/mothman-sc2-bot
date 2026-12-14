@@ -85,6 +85,21 @@ class SituationTests(unittest.TestCase):
         )
         self.assertEqual(len(describe(self.game, encounters(self.game), 2)), 2)
 
+    def test_attacker_death_does_not_consume_the_next_raid(self):
+        self.game["kills"].append([2390, 2, "Reaper", 22, 21, "Stalker", False])
+        scenes = describe(self.game, encounters(self.game), 1)
+        lost, active = scenes[:2]
+        self.assertEqual(
+            (lost["kind"], lost["took"], lost["w"]), ("Attacker lost", 1, 0)
+        )
+        self.assertEqual((active["t"], active["w"]), (2400, 1))
+        index = index_pro(
+            [({"match": "PvT", "side": 1, "key": str(i)}, [lost]) for i in range(4)]
+        )
+        self.assertFalse(index)
+        grade(index, "PvT", lost)
+        self.assertNotIn("gap", lost)
+
     def test_matched(self):
         a, b = self.scenes
         records = [

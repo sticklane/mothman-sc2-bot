@@ -36,7 +36,7 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <div class="row"><input type="search" id="search" placeholder="Bot, pro, map or matchup" aria-label="Find game"><select id="game" aria-label="Game and perspective"></select></div>
 <div class="row"><button id="prev">Previous page</button><small id="pages"></small><button id="next">Next page</button></div>
 <h2 id="title">Loading game…</h2><p id="focus"></p><div id="tracks"></div>
-<small>Each mark opens a window of up to 30 seconds. Orange marks a worse outcome than the pro median. Overlapping marks can be selected in the list.</small>
+<small>Each mark opens a window of up to 30 seconds. Orange marks a worse outcome than the pro median. Losses mark a single tick with no evidence of an ongoing attack.</small>
 </section>
 <section class="grid"><div><div class="row"><h3>Decisions</h3><select id="filter" aria-label="Filter decisions"><option>All</option><option>Below median</option><option>Concurrent</option><option>Economy</option></select></div><div id="list"></div></div><div id="detail"></div></section>
 <details id="delays"><summary>Expansion plans and construction</summary><div id="orders"></div></details>
@@ -53,7 +53,8 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <script>
 const $=id=>document.getElementById(id), esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const tm=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
-const key=r=>r[0]+':'+r[1], games=new Map(LIB.map(r=>[key(r),r])), roles={defend:'Defense',raid:'Raid',field:'Field',scout:'Scouting',economy:'Economy'}
+const key=r=>r[0]+':'+r[1], games=new Map(LIB.map(r=>[key(r),r])), roles={defend:'Defense',raid:'Raid',field:'Field',scout:'Scouting',economy:'Economy',loss:'Losses'}
+const duration=r=>r[4].role==='loss'?1:672
 const {stats,queue,logs,risk}=REVIEW
 const editions=new Map(PRO.map(r=>[r.key.slice(3), [r.year,r.patch].filter(Boolean).join(' · ')]))
 $('coverage').textContent=stats.scored.toLocaleString()+' of '+stats.windows.toLocaleString()+' windows scored across both players. '+stats.references+' of '+(stats.pro||0)+' pro games are eligible. '+(stats.unreadable||0)+' replays could not be decoded.'
@@ -117,26 +118,39 @@ function showGame(data){
  game=data;end=data[1];split=data[2];rows=data[3][current[1]-1]
  const result=current[6]==='Unknown'?'Result missing from replay metadata':current[6]
  $('title').textContent=current[2]+' vs '+current[3]+' · '+result
- $('focus').textContent=[current[4],current[5],tm(end),split==='exclude'?'Review only':split,rows.filter(r=>r[6].gap!=null).length+' of '+rows.length+' scored'].join(' · ')
+ const losses=rows.filter(r=>r[4].role==='loss').length
+ $('focus').textContent=[current[4],current[5],tm(end),split==='exclude'?'Review only':split,rows.filter(r=>r[6].gap!=null).length+' of '+(rows.length-losses)+' scored',losses?losses+' loss markers':''].filter(Boolean).join(' · ')
  const orders=current[1]===1&&logs[current[0]]
  $('delays').hidden=!orders
  $('orders').innerHTML=orders?'<p>First recorded schedule entry to the next town hall foundation. A plan can change. This interval alone cannot identify why it took that long.</p>'+orders.map(([n,t,start,count])=>'<p>Base start '+n+' · '+tm(t)+' → '+(start?tm(start)+' ('+tm(start-t)+')':'No later start')+' · '+count+' log entries</p>').join(''):''
  if(!rows.some(r=>r[3]===seq))seq=(rows.find(r=>r[6].gap>0&&r[4].role!=='economy')||rows.find(r=>r[6].gap>0)||rows[0])?.[3]
  $('filter').selectedIndex=0;draw()
 }
-function title(r){const c=r[4];return tm(r[0])+' · '+(c.scout?'Scout contact':roles[c.role])+' · '+(c.role==='economy'?c.bases+(c.bases===1?' base':' bases'):c.threat+' '+(c.site==='field'?'':c.site))}
+function title(r){
+ const c=r[4]
+ if(c.role==='loss')return tm(r[0])+' · '+(c.ourLoss?'Our loss':'Enemy loss')+' · '+Object.entries(c.casualties).map(([name,n])=>n+' '+name).join(', ')
+ return tm(r[0])+' · '+(c.scout?'Scout contact':roles[c.role])+' · '+(c.role==='economy'?c.bases+(c.bases===1?' base':' bases'):c.threat+' '+(c.site==='field'?'':c.site))
+}
 function draw(){
  const selected=rows.find(r=>r[3]===seq)
  if(!selected){$('tracks').replaceChildren();$('list').replaceChildren();$('detail').textContent='No decision window recorded.';return}
  const [t,x,y,i,c,a,m,peers]=selected
- const overlaps=rows.filter(r=>r!==selected&&Math.abs(t-r[0])<672)
+ const overlaps=rows.filter(r=>r!==selected&&r[0]<t+duration(selected)&&t<r[0]+duration(r))
  function button(r,track=false){
   const bad=r[6].gap>0, name=esc(title(r))
-  return '<button data-id="'+r[3]+'" class="'+(r[3]===i?'on ': '')+(bad?'bad':'')+'" aria-label="'+name+'" title="'+name+'" '+(track?'style="left:'+r[0]*99/end+'%;width:'+Math.min(672,end-r[0])*99/end+'%"':'')+'>'+(track?'':name+(bad?' <strong>Review</strong>':''))+'</button>'
+  return '<button data-id="'+r[3]+'" class="'+(r[3]===i?'on ': '')+(bad?'bad':'')+'" aria-label="'+name+'" title="'+name+'" '+(track?'style="left:'+r[0]*99/end+'%;width:'+Math.min(duration(r),end-r[0])*99/end+'%"':'')+'>'+(track?'':name+(bad?' <strong>Review</strong>':''))+'</button>'
  }
  $('tracks').innerHTML=Object.entries(roles).map(([k,name])=>'<div class="lane"><span>'+name+'</span><div class="track">'+rows.filter(r=>(r[4].scout?'scout':r[4].role)===k).map(r=>button(r,true)).join('')+'</div></div>').join('')
  const f=$('filter').selectedIndex
  $('list').innerHTML=rows.filter(r=>[true,r[6].gap>0,r[4].parallel.some(Boolean),r[4].role==='economy'][f]).map(r=>button(r)).join('')||'No matching windows'
+ const active=$('list').querySelector('.on')
+ if(active)$('list').scrollTop+=active.getBoundingClientRect().top-$('list').getBoundingClientRect().top-60
+ const concurrent='<h3>Overlapping windows</h3>'+(overlaps.map(r=>button(r)).join(' ')||'<p>No other window overlaps.</p>')
+ const watch='<a href="../index.html#'+key(current)+':'+t+':'+x+':'+y+':'+c.role+'">Watch this contact</a>'
+ if(c.role==='loss'){
+  $('detail').innerHTML='<h3>'+esc(title(selected))+'</h3><p>Near '+(c.ourLoss?'the enemy':'our')+' '+esc(c.site)+' at '+x+', '+y+'. The tracker recorded a loss without a live attacker sample or a defending casualty on this tick. There is too little evidence to score a raid or defense.</p>'+watch+concurrent
+  return
+ }
  const econ=c.role==='economy'
  const metric={economy:'Workers produced',raid:'Workers killed',defend:'Workers lost',field:'Nonworker kill balance'}[c.role]
  const value=econ?a.workers:c.role==='field'?a.unit[1]-a.unit[0]:a.worker[+(c.role==='raid')]
@@ -156,11 +170,9 @@ function draw(){
  (predictions?'<p>Held-out forecast of further worker damage · Local '+Math.round(predictions[0]*100)+'% · With concurrent contacts '+Math.round(predictions[1]*100)+'%</p>':'')+
  (c.front?.length?'<p>Possible wall pieces relative to the base · '+c.front.map(([n,x,y,b])=>esc(n)+' ('+x+', '+y+')'+(b?'':' unfinished')).join(' · ')+'</p>':'')+
  (issue?.ids?.length?'<details><summary>Related arena tests</summary>'+issue.ids.map(esc).join('<br>')+'</details>':'')+
- (econ?'':'<a href="../index.html#'+key(current)+':'+t+':'+x+':'+y+'">Watch this contact</a>')+
+ (econ?'':watch)+
  (peers.length?'<h3>Closest pro cases</h3>'+peers.map(([k,p,t,i])=>link(k,p,i,[games.get(k+':'+p)?.[2]||'Pro',tm(t),editions.get(k)].filter(Boolean).join(' · '))).join(' · '):'')+
- '<h3>Overlapping windows</h3>'+(overlaps.map(r=>button(r)).join(' ')||'<p>No other window overlaps.</p>')
- const active=$('list').querySelector('.on')
- if(active)$('list').scrollTop+=active.getBoundingClientRect().top-$('list').getBoundingClientRect().top-60
+ concurrent
 }
 document.addEventListener('click',e=>{const b=e.target.closest('[data-id]');if(b){location.hash=key(current)+':'+b.dataset.id}})
 window.onhashchange=()=>{

@@ -55,7 +55,14 @@ def encounters(game, *, follow_base_loss=False):
         )
         if not death and anchor is None:
             continue
-        active = [a for a in active if t < a["t"] + WINDOW]
+        # A casualty is evidence of a loss, but the attacker may already
+        # be gone. Wait through the rest of this tick for simultaneous
+        # evidence before starting a full response window at that base.
+        active = [
+            a
+            for a in active
+            if t == a["t"] or (not a["loss_only"] and t < a["t"] + WINDOW)
+        ]
         scene = next(
             (
                 a
@@ -97,15 +104,30 @@ def encounters(game, *, follow_base_loss=False):
         if scene is None:
             if not death and p == anchor[1]:
                 continue
+            loss_only = bool(anchor and death and p != anchor[1])
+            if loss_only and anchor[6] is not None and anchor[6] < t:
+                # Positions near a destroyed base have no live anchor and
+                # were skipped above. Recover evidence on this tick only.
+                loss_only = not any(
+                    tick == t
+                    and side == p
+                    and (px - anchor[3]) ** 2 + (py - anchor[4]) ** 2 <= RADIUS**2
+                    for tick, side, _, px, py, _ in game["positions"]
+                )
             scene = {
                 "t": t,
                 "base": anchor,
                 "x": anchor[3] if anchor else x,
                 "y": anchor[4] if anchor else y,
                 "events": [],
+                "loss_only": loss_only,
             }
             pockets.append(scene)
             active.append(scene)
+        if scene["loss_only"]:
+            defender = p == scene["base"][1]
+            if (death and defender) or (not death and not defender):
+                scene["loss_only"] = False
         scene["events"].append(event)
     return pockets
 
@@ -152,7 +174,9 @@ def describe(game, pockets, side):
             (n for n, _ in attackers.most_common() if n not in SCOUTS),
             next(iter(attackers), "Unknown"),
         )
-        if b and threat in SCOUTS:
+        if a.get("loss_only"):
+            kind = "Attacker lost"
+        elif b and threat in SCOUTS:
             kind = (
                 "Scout contact"
                 if not sum(workers + losses + structures)
@@ -206,7 +230,11 @@ def index_pro(records):
     index = defaultdict(list)
     for r, scenes in records:
         for a in scenes:
-            if a["complete"] and a["threat"] != "Unknown":
+            if (
+                a["complete"]
+                and a["threat"] != "Unknown"
+                and a["kind"] != "Attacker lost"
+            ):
                 index[signature(r["match"], a)].append((r["key"], r["side"], a))
     return index
 
@@ -255,6 +283,8 @@ def similar(index, match, a, exclude=None):
 
 
 def grade(index, match, a, exclude=None):
+    if a["kind"] == "Attacker lost":
+        return
     peers = similar(index, match, a, exclude)
     if not peers:
         return

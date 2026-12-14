@@ -78,7 +78,7 @@ $('prev').onclick=()=>{page--;fill();choose()};$('next').onclick=()=>{page++;fil
 $('wins').onclick=()=>{onlyWins=!onlyWins;$('wins').textContent=onlyWins?'All outcomes':'Review wins';search();choose()}
 $('game').onchange=choose
 async function route(){
- let [k,p,t,cx,cy]=location.hash.slice(1).split(':')
+ let [k,p,t,cx,cy,role]=location.hash.slice(1).split(':')
  if(k&&!/^[a-f0-9]{64}$/.test(k)&&g)return
  let x=LIB.find(x=>x[0]===k&&x[1]===+p)||LIB.find(x=>x[9]==='Loop'&&x[3]==='12PoolBot'&&x[10].includes('candidate'))||LIB[0]
  if(!x)return
@@ -92,6 +92,14 @@ async function route(){
  $('signals').textContent=r.n+' situations · '+r.paired+' with local pro examples · '+r.graded+' scored · '+r.flags+' worth reviewing. '+(r.standard?'':'Scenario or nonstandard game. No competitive scoring.')
  $('kind').value='All situations';$('stage').max=Math.ceil(g.end/22.4)
  $('decisions').href='decisions/index.html#'+x[0]+':'+x[1]
+ // Decision markers can fall inside a longer encounter in the replay browser.
+ // Keep the requested time and location even when its index is older.
+ if(['loss','defend','raid','field'].includes(role)&&[+t,+cx,+cy].every(Number.isFinite)&&+t>=0&&+t<=g.end){
+  const exact=scenes.find(s=>s.t===+t&&s.x===+cx&&s.y===+cy)
+  if(!exact||role==='loss'&&exact.kind!=='Attacker lost'){
+   scenes=[{t:+t,x:+cx,y:+cy,area:'Decision',kind:role==='loss'?'Attacker lost':'Contact',marker:true},...scenes]
+  }
+ }
  selectScenes(+t,+cx,+cy);if(/^[a-f0-9]{64}$/.test(k))$('practice').open=false
 }
 function selectScenes(t,cx,cy){
@@ -104,7 +112,11 @@ function selectScenes(t,cx,cy){
 }
 function scene(){
  a=$('scene').value===''?null:scenes[+$('scene').value]
+ if(a?.marker){
+  $('facts').textContent=a.kind==='Attacker lost'?'Isolated attacker loss. No raid or defense score.':'Showing the time and location selected in Decisions.'
+ }else{
  $('facts').textContent=a?('Observed locally · '+a.ours.join(', ')+' vs '+a.theirs.join(', ')+'. Workers lost '+a.w+' · killed '+a.k+' · other units lost '+a.lost+' · killed '+a.took+' · structures lost '+a.build+' · destroyed '+a.destroyed+'. '+(a.metric?a.metric+' '+a.value+' vs pro median '+a.median+' across '+a.peers.length+' games.':!a.complete?'The replay ends inside this window.':'No reliable score for this window.')):'Explore the full replay below.'
+ }
  const peers=(a?.peers||[]).map(([k,p,t,x,y,w,kills,lost,took,d,area])=>({...PRO.find(y=>y.key===k&&y.side===p),t,x,y,w,kills,lost,took,d,area,why:'Local'}))
  if(peers.length){
   const recent=peers.filter(p=>p.year>=2025).length
@@ -123,7 +135,7 @@ async function compare(){
  pro=peerList[+$('peer').value];pg=null
  if(pro){await load(pro.key);if(seq!==generation)return;pg=recordings[pro.key]}
  offset=pro?.t!=null?pro.t-a.t:0
- $('stage').value=Math.ceil((a?.t??0)/22.4)+10
+ $('stage').value=Math.ceil((a?.t??0)/22.4)+(a?.kind==='Attacker lost'?0:10)
  $('explain').textContent=pro?(pro.why==='Local'?'Aligned by local contact. ':'Full-game context only. ')+pro.name+' '+({1:'won',2:'lost'}[pg.result[pro.side-1]]||'had no recorded result')+' on '+pro.map+'. '+(pro.build!==g.build?'Different builds · '+g.build+' and '+pro.build+'. Compare positioning and responses. Timings and trades may differ. ':'')+(pro.opening!==r.opening?'Different openings. ':'')+(pg.born.some(u=>u[2]==='MothershipCore')?'This game includes the Mothership Core. ':'')+pg.source:'No comparable pro game. The replay remains available.'
  $('local').innerHTML=pro?.area&&a?table(['Local window',r.name,pro.name],[
  ['Place',a.area,pro.area],['Start',tm(a.t),tm(pro.t)],['Nearby defenses',a.def,pro.d],['Workers lost',a.w,pro.w],['Workers killed',a.k,pro.kills],['Other units lost',a.lost,pro.lost],['Other units killed',a.took,pro.took]]):''

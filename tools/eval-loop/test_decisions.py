@@ -54,6 +54,68 @@ def records(g):
 
 
 class Decisions(unittest.TestCase):
+    def test_dead_attacker_is_not_an_active_raid_or_a_scout_label(self):
+        g = game()
+        g["positions"] = [[1201, 1, "Zealot", 21, 20, 1]]
+        g["kills"] = [
+            [1200, 2, "Zergling", 20, 20, "Zealot", False],
+            [1200, 2, "Zergling", 22, 20, "Zealot", False],
+        ]
+        rows = list(mining.extract(g))
+        for side in (1, 2):
+            c, y = next((c, y) for p, t, _, _, c, y in rows if p == side and t == 1200)
+            self.assertEqual(c["role"], "loss")
+            self.assertFalse(c["scout"])
+            self.assertEqual(c["ourLoss"], side == 2)
+            self.assertEqual(c["casualties"], {"Zergling": 2})
+            self.assertEqual(grade("loss", "Zergling", y, [None] * 3, 75689), {})
+            self.assertEqual(y["unit"], [0, 0])
+        self.assertEqual(records(g)[1344][0]["parallel"], [0, 0, 0])
+        self.assertNotIn(1201, records(g))
+
+    def test_restart_on_new_live_contact_with_its_own_response_deadline(self):
+        g = game()
+        g["positions"] = [[1210, 2, "Roach", 22, 20, 1]]
+        g["kills"] = [
+            [1200, 2, "Zergling", 20, 20, "Zealot", False],
+            [1200 + WINDOW, 1, "Probe", 20, 20, "Roach", False],
+        ]
+        r = records(g)
+        self.assertEqual(r[1200][0]["role"], "loss")
+        self.assertEqual(r[1200][1]["worker"], [0, 0])
+        self.assertEqual(r[1210][0]["threat"], "Roach")
+        self.assertEqual(r[1210][1]["worker"], [1, 0])
+        self.assertEqual(r[1344][0]["parallel"], [1, 0, 0])
+        self.assertNotIn(1200 + WINDOW, r)
+        g["positions"] = []
+        self.assertEqual(records(g)[1200][0], r[1200][0])
+        g["kills"].append([1210, 1, "Probe", 21, 20, "Roach", False])
+        self.assertEqual(records(g)[1210][0]["role"], "defend")
+
+    def test_first_tick_at_a_fallen_base_keeps_live_attackers(self):
+        g = game()
+        g["buildings"][1][6] = 1199
+        g["positions"] = [[1200, 2, "Roach", 52, 20, 11]]
+        g["kills"] = [[1200, 2, "Zergling", 52, 22, "Zealot", False]]
+        c, _ = records(g)[1200]
+        self.assertEqual(
+            (c["role"], c["site"], c["threat"]), ("defend", "fallen base", "Roach")
+        )
+        g["positions"][0][0] += 1
+        self.assertEqual(records(g)[1200][0]["role"], "loss")
+
+    def test_trade_on_first_tick_is_contact_in_either_event_order(self):
+        g = game()
+        g["positions"] = []
+        g["kills"] = [
+            [1200, 2, "Zergling", 20, 20, "Zealot", False],
+            [1200, 1, "Probe", 21, 20, "Zergling", False],
+        ]
+        a = records(g)[1200]
+        self.assertEqual((a[0]["role"], a[0]["hit"]), ("defend", 1))
+        g["kills"].reverse()
+        self.assertEqual(records(g)[1200], a)
+
     def test_only_first_tick_can_describe_the_response(self):
         g = game()
         a, y = records(g)[1200]
@@ -216,6 +278,7 @@ class Decisions(unittest.TestCase):
             self.assertGreater(summary["windows"], 1)
             self.assertGreater(summary["reviewed"], 0)
             self.assertFalse(summary["added"] or summary["removed"])
+
             def totals(field):
                 return sum(row[field] for row in coverage(db)["matchups"].values())
 

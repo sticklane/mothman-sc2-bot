@@ -37,7 +37,7 @@ def coverage(db):
     used = defaultdict(set)
     windows = defaultdict(int)
     matchups = defaultdict(
-        lambda: dict(decisions=0, older_only=0, reviewed=0, changed=0)
+        lambda: {"decisions": 0, "older_only": 0, "reviewed": 0, "changed": 0}
     )
     reviewed = 0
     added, removed = [], []
@@ -249,7 +249,12 @@ def report(db):
     stats["references"] = db.execute(
         "select count(*) from games where source='pro' and split='train' and error=''"
     ).fetchone()[0]
-    stats["windows"] = db.execute("select count(*) from cases").fetchone()[0]
+    stats["losses"] = db.execute(
+        "select count(*) from cases where role='loss'"
+    ).fetchone()[0]
+    stats["windows"] = (
+        db.execute("select count(*) from cases").fetchone()[0] - stats["losses"]
+    )
     stats["scored"] = db.execute("select count(gap) from pairs").fetchone()[0]
     stats["coverage"] = coverage(db)
     stats["simultaneous"] = (
@@ -266,70 +271,75 @@ def report(db):
     return stats
 
 
-def sync(out=OUTPUT, force=False):
-    folder = out / "decisions"
+def sync(out=OUTPUT, force=False, *, folder=None):
+    # A full reindex can be built and verified before replacing a live report.
+    if folder is None:
+        folder = out / "decisions"
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "sync.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        db = connect(folder)
-        try:
-            dirty = folder / "pending"
-            retry = dirty.exists()
-            dirty.touch()
-            updates = ingest(db, out)
-            matches = compare(db, folder)
-            inputs = folder / "inputs.json"
-            stamp = encode(
+        refresh_locked(out, folder, force)
+
+
+def refresh_locked(out, folder, force=False):
+    """Refresh a decision index while its caller holds the writer lock."""
+    db = connect(folder)
+    try:
+        dirty = folder / "pending"
+        retry = dirty.exists()
+        dirty.touch()
+        updates = ingest(db, out)
+        matches = compare(db, folder)
+        inputs = folder / "inputs.json"
+        stamp = encode(
+            [
+                CATALOG.stat().st_mtime_ns,
                 [
-                    CATALOG.stat().st_mtime_ns,
-                    [
-                        [str(p.relative_to(out.parent)), p.stat().st_mtime_ns]
-                        for p in sorted((out.parent / "runs").glob("*/*/summary.json"))
-                    ],
-                ]
-            )
-            if (
-                force
-                or not inputs.exists()
-                or inputs.read_text() != stamp
-                or retry
-                or updates
-                or matches
-                or not (folder / "review.js").exists()
-                or (folder / "review.js").stat().st_mtime_ns
-                < Path(__file__).stat().st_mtime_ns
-            ):
-                queue = practice(db, folder, CATALOG)
-                logs = diagnostics(out, db)
-                stats = report(db)
-                try:
-                    risk = train(db, folder)
-                except ModuleNotFoundError as exc:
-                    if exc.name != "torch":
-                        raise
-                    logging.getLogger(__name__).warning(
-                        "Install PyTorch for offline forecasts"
-                    )
-                    risk = {}
-                save(
-                    folder / "review.js",
-                    "const REVIEW="
-                    + encode(
-                        {"queue": queue, "logs": logs, "stats": stats, "risk": risk}
-                    ),
+                    [str(p.relative_to(out.parent)), p.stat().st_mtime_ns]
+                    for p in sorted((out.parent / "runs").glob("*/*/summary.json"))
+                ],
+            ]
+        )
+        if (
+            force
+            or not inputs.exists()
+            or inputs.read_text() != stamp
+            or retry
+            or updates
+            or matches
+            or not (folder / "review.js").exists()
+            or (folder / "review.js").stat().st_mtime_ns
+            < Path(__file__).stat().st_mtime_ns
+        ):
+            queue = practice(db, folder, CATALOG)
+            logs = diagnostics(out, db)
+            stats = report(db)
+            try:
+                risk = train(db, folder)
+            except ModuleNotFoundError as exc:
+                if exc.name != "torch":
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Install PyTorch for offline forecasts"
                 )
-                save(inputs, stamp)
-                print(stats, risk.get("validation"), flush=True)
+                risk = {}
             save(
-                folder / "index.html",
-                Path(__file__).with_name("decision_review.html").read_text(),
+                folder / "review.js",
+                "const REVIEW="
+                + encode({"queue": queue, "logs": logs, "stats": stats, "risk": risk}),
             )
-            dirty.unlink()
-        finally:
-            db.close()
+            save(inputs, stamp)
+            print(stats, risk.get("validation"), flush=True)
+        save(
+            folder / "index.html",
+            Path(__file__).with_name("decision_review.html").read_text(),
+        )
+        dirty.unlink()
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

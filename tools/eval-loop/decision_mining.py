@@ -10,7 +10,7 @@ from play_review import BASE, FPS, encode, standard_start
 from replay_archive import load
 from situations import RADIUS, SCOUTS, STATIC, WINDOW, encounters, unit
 
-VERSION = 4
+VERSION = 5
 FRONT = {
     "SupplyDepot",
     "Gateway",
@@ -68,6 +68,8 @@ def contacts(game, scene):
             default="Unknown",
         )
         role = "field" if not b else "defend" if us == owner else "raid"
+        if scene.get("loss_only"):
+            role = "loss"
         static = sorted(
             r[2]
             for r in game["buildings"]
@@ -106,6 +108,16 @@ def contacts(game, scene):
             "hit": hit[owner],
             "tags": sum(n == threat for n in seen[attackers].values()),
         }
+        if role == "loss":
+            # Keep the actual casualties in the timeline for both players.
+            # These are past events, never future damage or a scout label.
+            ctx["scout"] = False
+            ctx["ourLoss"] = us == attackers
+            ctx["casualties"] = dict(
+                Counter(
+                    e[2] for e in scene["events"] if len(e) == 7 and e[1] == attackers
+                )
+            )
         outcome = {
             key: [damage[us, key], damage[them, key]]
             for key in ("worker", "unit", "building")
@@ -184,7 +196,7 @@ def extract(game):
             if s == side
             and t - WINDOW < start <= t
             and ctx is not c
-            and ctx["role"] != "economy"
+            and ctx["role"] in ("raid", "defend", "field")
             and ctx["threat"] not in SCOUTS
             and ctx["threat"] != "Unknown"
         )
