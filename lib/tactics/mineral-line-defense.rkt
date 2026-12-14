@@ -689,6 +689,7 @@
        (memq esym '(stalker hellion hellbat adept adept-phase-shift marine reaper dark-templar
                     widow-mine widow-mine-burrowed
                     lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))
+     (define (melee-raider? sym) (memq sym '(zergling zealot)))
      (define (univ-hostile-raider? e esym)
        (and (hash? e)
             (not (rec-hallucination? e))
@@ -701,7 +702,8 @@
          [(eq? esym 'auto-turret) 2.0] ; physics: Raven Auto-Turret worker-killer supply equivalent
          [(memq esym '(locust locust-mp locust-mp-flying)) 1.0]
          [(eq? esym 'broodling) 0.5]
-         [else (max 0.5 (exact->inexact (sc2-supply-cost esym 1)))]))
+         ;; The production cost of a Zergling is for two. Count individuals on the field.
+         [else (max 0.5 (sc2-unit-on-field-supply esym))]))
      (define (raid-unit-val esym)
        (cond
          [(widow-mine-sym? esym) 325.0] ; physics: Widow Mine Sentinel Missile AoE worker threat value (#5193731)
@@ -1036,11 +1038,24 @@
          (define nuke-near-th?
            (and (pair? active-nuke-pts)
                 (ormap (lambda (np) (<= (dist2d thx thy (car np) (cdr np)) 13.0)) active-nuke-pts)))
-         (define local-worker-dmg-48f?
-           (ormap (lambda (w)
-                    (<= (- frame (hash-ref ally-dmg-frame-ht (hash-ref w 'id 0) -9999))
-                        (SC2-SECONDS->FRAMES 2.14)))
-                  local-ws))
+         (define (recently-hit? w)
+           (<= 0 (- frame (hash-ref ally-dmg-frame-ht (hash-ref w 'id 0) -9999))
+               (SC2-SECONDS->FRAMES 2.14)))
+         (define local-worker-dmg-48f? (ormap recently-hit? local-ws))
+         ;; A pack outside the wall should not interrupt mining. Before the general
+         ;; raid window, require a real melee unit beside a recently hit miner.
+         (define melee-breach?
+           (and (not midlate-univ-evac-window?)
+                local-worker-dmg-48f?
+                (for/or ([w (in-list local-ws)] #:when (recently-hit? w))
+                  (fp-grid-ormap-within
+                   raid-enemy-grid (hash-ref w 'x) (hash-ref w 'y)
+                   1.5 ; physics: touching unit radii plus melee reach and movement between observations
+                   (lambda (ee _d2)
+                     (define e (fp-entry-unit ee))
+                     (define sym (canon-unit-sym e))
+                     (and (melee-raider? sym) (univ-hostile-raider? e sym)))
+                   #:include-bldgs? #f))))
          (define local-worker-died-48f?
            (ormap (lambda (v)
                     (or (<= (dist2d (vector-ref v 0) (vector-ref v 1) mcx mcy) 14.5)
@@ -1076,7 +1091,8 @@
                            (raid-gnd-sym? esym)
                            (or (not (eq? esym 'adept-phase-shift)) adept-shade-window?))))
                 (define univ-match?
-                  (and midlate-univ-evac-window?
+                  (and (or midlate-univ-evac-window?
+                           (and melee-breach? (melee-raider? esym)))
                        (univ-hostile-raider? e esym)))
                 (define hostile-16t-match?
                   (and (univ-hostile-raider? e esym)
@@ -1330,9 +1346,8 @@
                        [else (or (< any-def u-tot-val)
                                  (< gnd-def u-gnd-val)
                                  (< aa-def u-air-val))]))))
-            (define midlate-univ-enter?
-              (and midlate-univ-evac-window?
-                   (pair? univ-raiders-10)
+            (define univ-enter?
+              (and (pair? univ-raiders-10)
                    (pair? (safer-adj-ths-for tid thx thy))
                    (let ([u-sup (for/sum ([e (in-list univ-raiders-10)])
                                   (univ-raider-supply (canon-unit-sym e)))])
@@ -1350,7 +1365,7 @@
                                    (raid-unit-val (canon-unit-sym e)))])
                      (> wb-val (* 1.05 local-any-def-val-14t))))) ; pro-data: >1.05x busting army collapsing <45% wall triggers pre-breach evac (#5197582)
             (when (and (not one-base-wounded-only-evac?)
-                       (or air-enter? gnd-enter? midlate-univ-enter? first-death-enter? pre-breach-wall-enter?))
+                       (or air-enter? gnd-enter? univ-enter? first-death-enter? pre-breach-wall-enter?))
               (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])))
 
      (when one-base-wounded-only-evac?
@@ -1379,7 +1394,7 @@
        (+ (if (raid-point-has-enemy? (+ sx (* 0.35 (- px sx))) (+ sy (* 0.35 (- py sy))) 10.5) 1000.0 0.0)
           (if (raid-point-has-enemy? (+ sx (* 0.68 (- px sx))) (+ sy (* 0.68 (- py sy))) 10.5) 1000.0 0.0)))
 
-     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy)
+     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy [peel-angle #f])
        (define safe-adj-ths (safer-adj-ths-for tid thx thy))
        (cond
          [(pair? safe-adj-ths)
@@ -1428,11 +1443,11 @@
             [army-pt army-pt]
             [else
              (define base-ang
-               (if (> (dist2d thx thy base-x base-y) 16.0)
-                   (atan (- base-y rcy) (- base-x rcx))
-                   (if (> (dist2d thx thy rcx rcy) 0.5)
-                       (atan (- thy rcy) (- thx rcx))
-                       (atan (- thy mcy) (- thx mcx)))))
+               (cond
+                 [peel-angle peel-angle]
+                 [(> (dist2d thx thy base-x base-y) 16.0) (atan (- base-y rcy) (- base-x rcx))]
+                 [(> (dist2d thx thy rcx rcy) 0.5) (atan (- thy rcy) (- thx rcx))]
+                 [else (atan (- thy mcy) (- thx mcx))]))
              (or (for*/or ([r (in-list '(14.5 16.0 13.0 18.0 11.5))]
                            [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
                    (define px (+ rcx (* r (cos (+ base-ang da)))))
@@ -1590,7 +1605,16 @@
               (define nr (exact->inexact (length raiders-now)))
               (define rcx (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr))
               (define rcy (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr))
-              (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy))
+              ;; The TownHall can be across the attacking pack from the miners.
+              ;; Start the pathable escape search on the wounded workers' side.
+              (define peel-angle
+                (and (ormap (lambda (e) (melee-raider? (canon-unit-sym e))) raiders-now)
+                     (let-values ([(dx dy)
+                                   (for/fold ([sx 0.0] [sy 0.0]) ([w (in-list wounded-ws)])
+                                     (values (+ sx (- (hash-ref w 'x) rcx))
+                                             (+ sy (- (hash-ref w 'y) rcy))))])
+                       (and (not (and (zero? dx) (zero? dy))) (atan dy dx)))))
+              (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy peel-angle))
               (define dx-tgt (car dst-xy))
               (define dy-tgt (cdr dst-xy))
               (define due-w '())
@@ -1617,6 +1641,15 @@
                                                 22.0 15.0))
                             due-w)
                     '()))
+              ;; Keep the viewport requirement and ask for the same camera
+              ;; attention as a group evacuation when a wounded miner is offscreen.
+              (when (and (pair? due-w) (null? on-vp-w))
+                (define focus (car due-w))
+                (set! out-cam-bids
+                      (cons (mld-camera-spec 'raid-evac
+                                             (hash-ref focus 'x) (hash-ref focus 'y)
+                                             1.24 #t 16)
+                            out-cam-bids)))
               (when (pair? on-vp-w)
                 (define wtags (map (lambda (w) (hash-ref w 'id 0)) on-vp-w))
                 (for ([ewid (in-list wtags)])

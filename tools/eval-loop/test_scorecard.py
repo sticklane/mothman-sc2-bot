@@ -103,6 +103,22 @@ class ReviewTest(unittest.TestCase):
         )
         self.assertFalse(summarize(root, "other"))
 
+    def test_latest_standings_exclude_inactive_bots(self):
+        folder = self.root / "ratings"
+        folder.mkdir()
+        report = {
+            "run_id": 1,
+            "at": "2026-12-14T05:59:04Z",
+            "bots": [
+                {"active": True, "name": "Mothman-Z", "elo": 1480},
+                {"active": False, "name": "Mothman-R", "elo": 1600},
+            ],
+        }
+        (folder / "report.json").write_text(json.dumps(report))
+        page = ladder(self.root)
+        self.assertIn("220 points to go", page)
+        self.assertNotIn("Mothman-R", page)
+
     def test_ladder_uses_date(self):
         location = self.root.parent.parent / "prod_aiarena/run_2/aiarena-replays"
         location.mkdir(parents=True)

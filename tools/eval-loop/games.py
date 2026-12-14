@@ -368,6 +368,12 @@ def match_set(meta, root):
 # Only describe a specific implementation when its marker was added in this pair.
 FEATURES = [
     (
+        "tactics/mineral-line-defense",
+        "(define melee-breach?",
+        "Early melee defense",
+        "Can wounded workers escape Zerglings or Zealots sooner while healthy workers keep mining? Check worker losses in the incomplete wall and 12 pool drills.",
+    ),
+    (
         "fairplay/selection-batcher",
         "FP3-MAX-EARLY-5S-GATHER-CMDS",
         "Opening economy",

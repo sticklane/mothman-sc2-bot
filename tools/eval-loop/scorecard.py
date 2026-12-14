@@ -106,6 +106,53 @@ def metadata(path, stamp):
     return document(path)
 
 
+def latest_report(root, target):
+    """Use dated competition standings, excluding inactive and unranked accounts."""
+    latest = None
+    for path in (root / "ratings").glob("*.json"):
+        report = document(path)
+        if (
+            isinstance(report.get("at"), str)
+            and isinstance(report.get("run_id"), int)
+            and isinstance(report.get("bots"), list)
+            and (not latest or report["at"] > latest["at"])
+        ):
+            latest = report
+    if not latest:
+        return None
+    bots = sorted(
+        (
+            b
+            for b in latest["bots"]
+            if b.get("active") is True
+            and isinstance(b.get("elo"), int)
+            and b["elo"] > 0
+            and b.get("name", "").startswith("Mothman-")
+        ),
+        key=lambda b: -b["elo"],
+    )
+    if not bots:
+        return None
+    name, elo = escape(bots[0]["name"]), bots[0]["elo"]
+    remaining = f"{target - elo} points to go" if elo < target else "target reached"
+    date = escape(latest["at"][:16].replace("T", " "))
+    url = (
+        f"https://github.com/sticklane/mothman-sc2-bot/actions/runs/{latest['run_id']}"
+    )
+    rows = "".join(
+        f"<tr><td>{escape(b['name'])}</td><td>{b['elo']:,}</td><td>{max(0, target - b['elo'])}</td><td>{escape(b.get('updated', '')[:10])}</td></tr>"
+        for b in bots
+    )
+    return (
+        latest["at"],
+        f"""<section class="series"><small>AI Arena · Goal {target:,}</small>
+    <h2>{name} leads at {elo:,} · {remaining}</h2>
+    <p><a href="{url}">Standings on {date} UTC</a>. These ratings belong to deployed bots. Local test games do not change them.</p>
+    <details><summary>All {len(bots)} active bots</summary>
+    <table><thead><tr><th>Bot</th><th>Rating</th><th>Gap</th><th>Last upload (UTC)</th></tr></thead><tbody>{rows}</tbody></table></details></section>""",
+    )
+
+
 def ladder(root, target=1700):
     source = root.parent.parent / "prod_aiarena"
     latest = {}
@@ -124,6 +171,9 @@ def ladder(root, target=1700):
                 latest[name] = date, elo
         except (KeyError, TypeError, OSError, AttributeError):
             continue
+    report = latest_report(root, target)
+    if report and all(t <= report[0] for t, _ in latest.values()):
+        return report[1]
     if not latest:
         return ""
     name = max(latest, key=lambda k: latest[k][1])

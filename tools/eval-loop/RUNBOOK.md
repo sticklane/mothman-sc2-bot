@@ -24,7 +24,7 @@ In a host terminal with internet access, run
 
 This verifies three 2024 tournament archives against the checksums published at [SC2ReSet](https://zenodo.org/records/14963356), queues them for the reviewer, and attempts native SC2 video for the current highlights if a graphics device is available. Use --download-only to skip service startup and rendering. The reviewer refreshes runtime/dashboard.html, updates the playlist after each sweep and compares previously reviewed games again when the reference pool changes. Tactical clips show tracker deaths and building locations. Their scope differs from the nearby 30-second pro comparison.
 
-Local game totals use only completed pairs for the displayed revision. The AI Arena rating uses the newest saved match timestamp per bot under prod_aiarena, so check its date. For non-macro mineral defense drills, the worker count comes from the arena report or enemy-attributed deaths in a single replay with a matching enemy wave and complete time window. The combat result remains unchanged.
+Local game totals use only completed pairs for the displayed revision. The AI Arena panel reads dated competition snapshots in runtime/ratings. Each JSON report contains at (UTC), run_id and bots with name, active, elo and updated (last upload). If a more recent match is available under prod_aiarena it falls back to each bot's latest archived match. Check the source and date. For non-macro mineral defense drills, the worker count comes from the arena report or enemy-attributed deaths in a single replay with a matching enemy wave and complete time window. The combat result remains unchanged.
 
 ## Replay review
 
