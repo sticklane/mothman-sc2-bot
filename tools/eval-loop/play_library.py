@@ -13,6 +13,7 @@ from pathlib import Path
 from coach import run
 from play_review import encode, parse, references, save
 from replay_archive import OUTPUT, connect, scan
+from roach_review import publish_roaches
 
 DRILLS = {
     ("PvZ", "Zergling"): [
@@ -120,6 +121,11 @@ def publish(out=OUTPUT):
             sources[k] = (path, mtime, current)
     refs = references(out)
     refkeys = {r["key"][3:] for r in refs}
+    roach_games = [
+        (r["key"][3:], r["side"], sources[r["key"][3:]][0], "Pro")
+        for r in refs
+        if r["match"] == "ZvP" and r["key"][3:] in sources
+    ]
     for key, err, profiles, fault in db.execute(
         "select sha,games.error,profiles,review.error from games left join review using(sha)"
     ):
@@ -134,13 +140,16 @@ def publish(out=OUTPUT):
         stats["reviewed"] += 1
         group = "Archive"
         tag = ""
+        arm = ""
         if current:
             run_id = path.split("/runtime/runs/")[1].split("/")[0]
             side = path.split("/" + run_id + "/")[1].split("/")[0]
             meta = out.parent / "runs" / run_id / "job.json"
             tag = run_id.split("-", 1)[1] + " · " + side
             if meta.exists():
-                tag += " · " + json.loads(meta.read_text())["revision"][:8]
+                revision = json.loads(meta.read_text())["revision"][:8]
+                tag += " · " + revision
+                arm = f"{side} {revision}"
         for r in json.loads(profiles):
             bot = "mothman" in r["name"].lower()
             practice = (
@@ -183,6 +192,16 @@ def publish(out=OUTPUT):
                 or "confirm ·" in tag
             ):
                 continue
+            if r["match"] == "ZvP" and not r["opp"].startswith("Mothman"):
+                if arm and r["name"] == "Mothman-Z":
+                    roach_games.append((key, r["side"], path, arm))
+                elif (
+                    not current
+                    and r["name"] == "Mothman-Z2"
+                    and r["result"] in ("Win", "Loss")
+                ):
+                    label = "Z2 wins" if r["result"] == "Win" else "Z2 losses"
+                    roach_games.append((key, r["side"], path, label))
             stats["bot"] += 1
             stats["episodes"] += r["n"]
             stats["paired"] += r["paired"]
@@ -256,6 +275,7 @@ def publish(out=OUTPUT):
         + ";",
     )
     save(out / "index.html", Path(__file__).with_name("play_review.html").read_text())
+    publish_roaches(out, roach_games)
     print(stats, flush=True)
 
 

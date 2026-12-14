@@ -200,7 +200,7 @@ def render(data, out):
         )
         + "</div>"
     )
-    s += "<p>Each pair uses the same bot slot, opponent, map, seed, spawn and observed race. Missing artifact hashes in older summaries limit attribution. The screen excludes self-play.</p>"
+    s += "<p>Each pair uses the same bot slot, opponent, map, requested seed, starting positions and observed race. The replay lobby can use a different seed. Missing artifact hashes in older summaries limit attribution. The screen excludes self-play.</p>"
     s += (
         "<details><summary>Excluded fixtures and faults</summary>"
         + table(

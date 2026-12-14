@@ -4674,25 +4674,6 @@
                [(disruptor)
                 (/ 1.0 (+ 1.0 (* gnd-crowd-load-sc (* 6.0 (max 0.0 (- cur-share-pre 0.07))))))] ; physics: saturate fragile Disruptors past ~7% share at high supply
                [else 1.0])))
-       (define e-static-wall-sc
-         (+ (max (ht-fl enemy-dist 'bunker 0.0) (exact->inexact (eb-cnt-sc 'bunker)))
-            (max (ht-fl enemy-dist 'photon-cannon 0.0) (exact->inexact (eb-cnt-sc 'photon-cannon)))
-            (max (ht-fl enemy-dist 'planetary-fortress 0.0) (exact->inexact (eb-cnt-sc 'planetary-fortress)))))
-       (define rav-cap-sc
-         (if (eq? race 'Zerg)
-             (zerg-ravager-target-cap
-              enemy-race-sc tot '()
-              (> (count-equivalent-structures rdy 'hive) 0)
-              (count-equivalent-units units 'roach)
-              (count-equivalent-units units 'ravager)
-              (ht-int (macro-step-input-produced-unit-counts input) 'ravager 0)
-              (compute-zerg-cumulative-unit-gas units (macro-step-input-produced-unit-counts input))
-              (count-equivalent-units units 'viper)
-              (count-equivalent-units units 'lurker)
-              (ht-fl enemy-dist 'sentry 0.0)
-              e-static-wall-sc
-              (ht-fl enemy-dist 'siege-tank-sieged 0.0))
-             999))
        (define zerg-non-zvz-higher-tech-rdy-sc?
          (and (eq? race 'Zerg)
               (not (eq? enemy-race-sc 'Zerg))
@@ -4713,6 +4694,25 @@
        (define w72-pro-transition-mult
          (cond
            [(and (eq? race 'Zerg) (eq? u 'ravager))
+            ;; Only this candidate needs the siege and lifetime gas counts.
+            (define e-static-wall-sc
+              (+ (max (ht-fl enemy-dist 'bunker 0.0) (exact->inexact (eb-cnt-sc 'bunker)))
+                 (max (ht-fl enemy-dist 'photon-cannon 0.0) (exact->inexact (eb-cnt-sc 'photon-cannon)))
+                 (max (ht-fl enemy-dist 'planetary-fortress 0.0) (exact->inexact (eb-cnt-sc 'planetary-fortress)))))
+            (define rav-cap-sc
+              (zerg-ravager-target-cap
+               enemy-race-sc tot '()
+               (> (count-equivalent-structures rdy 'hive) 0)
+               (count-equivalent-units units 'roach)
+               (count-equivalent-units units 'ravager)
+               (ht-int (macro-step-input-produced-unit-counts input) 'ravager 0)
+               (compute-zerg-cumulative-unit-gas units (macro-step-input-produced-unit-counts input))
+               (count-equivalent-units units 'viper)
+               (count-equivalent-units units 'lurker)
+               (ht-fl enemy-dist 'sentry 0.0)
+               e-static-wall-sc
+               (ht-fl enemy-dist 'siege-tank-sieged 0.0)
+               #:immortals (ht-fl enemy-dist 'immortal 0.0)))
             (exp (* -0.60 (max 0.0 (- (exact->inexact (count-equivalent-units units 'ravager))
                                       (exact->inexact rav-cap-sc)))))] ; pro-data: W72-P0-2.3 smooth Ravager saturation past <= 3 (5..6 lifted) cap
            [(and zerg-non-zvz-higher-tech-rdy-sc?
@@ -15537,7 +15537,8 @@
          (count-equivalent-units units 'lurker)
          (ht-fl enemy-dist 'sentry 0.0)
          enemy-static-wall-cnt-main
-         e-tank-sieged-rav-pre)
+         e-tank-sieged-rav-pre
+         #:immortals (ht-fl enemy-dist 'immortal 0.0))
         999))
   (define neural-hv-cnt-step6
     (if (eq? race 'Zerg)

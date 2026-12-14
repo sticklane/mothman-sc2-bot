@@ -8646,6 +8646,38 @@
 ;; =============================================================================
 ;; Wave 72 Lane 2 Regression Tests (W72-P0-2.3, P0-4.3, P1-5.2 & Pro Corpus Mix)
 ;; =============================================================================
+;; Exercise real production orders, including the transition from a small
+;; Roach group to a force that can afford supporting Ravagers.
+(let ()
+  (define (zvp-orders n m sentries [gas 450] [immortals 0])
+    (define state (make-macro-engine-state))
+    (set-macro-engine-state-bo-handoff-active?! state #t)
+    (step-macro-engine!
+     state
+     (mk-step-input #:frame 7400 #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals 750 #:gas gas #:supply-used (+ 48 (* 2 n) (* 3 m))
+                    #:supply-cap 100 #:larva-count 5
+                    #:mineral-harvesters 32 #:gas-harvesters 8
+                    #:ready-bldgs (hasheq 'hatchery 3 'spawning-pool 1 'roach-warren 1 'extractor 3)
+                    #:open-slots (hasheq 'larva 5 'roach n 'worker 40)
+                    #:units (hasheq 'drone 40 'queen 4 'roach n 'ravager m 'overlord 11)
+                    #:researched-upgrades '(metabolic-boost)
+                    #:owm (mk-owm-summary #:frame 7400 #:enemy-race 'Protoss #:confirmed-bases 2
+                                          #:believed-army-sup 30 #:believed-army-val 2200
+                                          #:known-units (hasheq 'sentry sentries 'stalker 8 'immortal immortals 'zealot 4)))))
+  (define (morph-count n m sentries [immortals 0])
+    (for/sum ([o (in-list (macro-step-output-orders (zvp-orders n m sentries 450 immortals)))]
+              #:when (eq? (macro-order-sym o) 'ravager))
+      (macro-order-count o)))
+  (check-equal? (morph-count 1 0 0) 0 "Keep the last Roach against basic Gateway units")
+  (check-equal? (morph-count 2 1 0) 0 "Repeated orders must preserve the Roach screen")
+  (check-equal? (morph-count 3 0 0) 1 "Three Roaches can spare one for Bile")
+  (check-equal? (morph-count 2 0 3) 1 "Break Force Fields while retaining a Roach")
+  (check-equal? (morph-count 2 0 0 2) 1 "Allow non-armored support against Immortals")
+  (check-false (reservations-have-sym? (macro-step-output-reservations (zvp-orders 1 0 0 45))
+                                      'ravager)
+               "A prohibited morph must not reserve gas"))
+
 (let ()
   ;; 1. (w72-p0-2a) Stop Zerg Roach -> Ravager Vespene Starvation (<= 3 & <= 18% unit gas on Lair/Hive tech,
   ;;    frontline Roach EHP preserved in ZvZ, 0 sav=ravager mineral locks, and lift to 5..6 ONLY vs Sentry FF /

@@ -8,6 +8,7 @@ from pathlib import Path
 from games import overview
 from loop import read
 from progress import progress
+from roach_review import panel as roach_panel
 from scorecard import gallery, ladder, new_references, scorecard
 
 NAMES = {
@@ -399,6 +400,7 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
 {gallery(root)}
 {new_references(root)}
 {scorecard(root, state.get("revision", ""), NAMES)}
+{roach_panel(root, state.get("revision", ""))}
 {stages}
 <h2 id="live">Running now</h2>{flow}
 {games}

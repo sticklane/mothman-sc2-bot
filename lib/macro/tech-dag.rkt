@@ -1066,18 +1066,32 @@
                                  hive-ready? live-roaches live-ravagers prod-ravagers
                                  total-zerg-unit-gas
                                  live-vipers live-lurkers
-                                 e-sentries e-static-wall-cnt e-sieged-tanks)
+                                 e-sentries e-static-wall-cnt e-sieged-tanks
+                                 #:immortals [e-immortals 0])
   (define tech-active? (zerg-lair-or-hive-tech-active? tot-bldgs queued-tech-syms))
   (define lift?
     (zerg-ravager-siege-break-lift? hive-ready? live-vipers live-lurkers
                                     e-sentries e-static-wall-cnt e-sieged-tanks))
+  ;; pro-data: 22 ZvP games reaching 8:00 with >=3 Roaches had 63
+  ;; morph starts per 413 Roaches. The upper quartile of the Ravager
+  ;; fraction just after morphing was 0.37 without siege or Immortals,
+  ;; 0.50 with either. Test one in three, or one in two when Bile or
+  ;; removing the Armored attribute is particularly useful.
+  (define group-size (max 0 (+ live-roaches live-ravagers)))
+  (define (frontline-limit ceiling)
+    (cond
+      [(not (eq? enemy-race 'Protoss)) ceiling]
+      [lift? (min ceiling (max 1 (quotient group-size 2)))] ; physics: allow a first Bile even with a single parent
+      [(>= e-immortals 1) (min ceiling (quotient group-size 2))]
+      [else (min ceiling (quotient group-size 3))]))
   (cond
     [lift?
-     (if (or (>= (exact->inexact e-sieged-tanks) 5.0)
-             (>= (exact->inexact e-static-wall-cnt) 3.0)
-             (>= (exact->inexact e-sentries) 3.0))
-         ZERG-RAVAGER-SIEGE-LIFT-CAP
-         5)] ; physics: 5 Ravagers for initial 3-4 Tank / 2-Sentry / 2-wall break, 6 vs heavy entrenched line
+     (frontline-limit
+      (if (or (>= (exact->inexact e-sieged-tanks) 5.0)
+              (>= (exact->inexact e-static-wall-cnt) 3.0)
+              (>= (exact->inexact e-sentries) 3.0))
+          ZERG-RAVAGER-SIEGE-LIFT-CAP
+          5))] ; physics: 5 Ravagers for initial 3-4 Tank / 2-Sentry / 2-wall break, 6 vs heavy entrenched line
     [tech-active?
      (define eff-gas-denom (max ZERG-RAVAGER-GAS-BASELINE (exact->inexact total-zerg-unit-gas)))
      (define max-cum-by-gas
@@ -1088,11 +1102,11 @@
        (if (eq? enemy-race 'Zerg)
            (min ZERG-RAVAGER-TECH-CAP (max 1 (quotient (max 0 (+ live-roaches live-ravagers)) 4))) ; pro-data: ZvZ keeps >= 3:1 Roach:Ravager frontline EHP ratio
            ZERG-RAVAGER-TECH-CAP))
-     (min ZERG-RAVAGER-TECH-CAP gas-rem-cap zvz-roach-ehp-cap)]
+     (frontline-limit (min ZERG-RAVAGER-TECH-CAP gas-rem-cap zvz-roach-ehp-cap))]
     [(eq? enemy-race 'Zerg)
      (min 2 (quotient (max 0 (+ live-roaches live-ravagers)) 4))] ; pro-data: pre-Lair ZvZ 30-54 sup caps Ravagers <= 2 (Pro 2.9% Ravager / 47.7% Roach)
     [else
-     ZERG-RAVAGER-TECH-CAP]))
+     (frontline-limit ZERG-RAVAGER-TECH-CAP)]))
 
 ;; Guarantees >= 1..2 active Protoss Sentries vs >= 12 enemy ranged Bio/Hydra supply once core DPS squad exists.
 (define (protoss-sentry-guardian-shield-target race enemy-ranged-bio-hydra-sup ally-non-caster-sup defend-rush?)
