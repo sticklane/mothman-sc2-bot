@@ -201,6 +201,21 @@
                (not (grid-4conn-reachable? mg-west bx-w by-w nx-w ny-w (cons door-rect p-rects))))
   (check-true  (format "protoss-main-~a-under-150ms" opp) (< dt 150.0)))
 
+;; The rejected natural on this map projects onto the ramp. An actual
+;; expansion at those same coordinates must have a different cached wall.
+(define-values (pad-x pad-y)
+  (sanitize-home-natural-anchor bx-w by-w nx-w ny-w 10.5 60.5 120 120))
+(define (west-wall x y)
+  (solve-protoss-matchup-wall bx-w by-w x y 'Protoss
+                              #:map-grids mg-west #:enemy-x 10.5 #:enemy-y 60.5))
+(define pad-wall (west-wall pad-x pad-y))
+(check-true "protoss-main-preserve-known-nexus"
+            (protoss-wall-valid-on-grids? pad-wall bx-w by-w pad-x pad-y mg-west))
+(check-true "protoss-main-projected-anchor-still-sealed"
+            (hash-ref (west-wall nx-w ny-w) 'sealed? #f))
+(check-true "protoss-main-distinguish-guessed-and-real-pad"
+            (not (equal? pad-wall (west-wall nx-w ny-w))))
+
 ;; Random-initially opponent later revealed as Zerg stays locked to main-ramp
 (define pw-rand-z (solve-protoss-matchup-wall bx-w by-w nx-w ny-w 'Zerg
                                               #:initial-enemy-race 'Random

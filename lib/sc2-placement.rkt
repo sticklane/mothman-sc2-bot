@@ -1800,8 +1800,19 @@
     (collect-side-chokes! ex-f ey-f eff-enx eff-eny bx-f by-f #f))
   (reverse raw-pts))
 
+;; Apply the same expansion clearance during search and final validation.
+(define (wall-needs-natural-clearance? locus natural-pad? nx ny w h bref href target-h)
+  (or (not (eq? locus 'main-ramp))
+      (and natural-pad?
+           (let ([ix (max 0 (min (sub1 w) (exact-floor nx)))]
+                 [iy (max 0 (min (sub1 h) (exact-floor ny)))])
+             (and (grid-cell-positive? (bref ix iy))
+                  (or (not (procedure? href))
+                      (<= (abs (- (grid-height-val href ix iy target-h) target-h)) 2.0))))))) ; physics: same plateau
+
 ;; Verifies every Protoss wall building, doorway, and park position on live map grids.
-(define (protoss-wall-valid-on-grids? wall bx-f by-f nx-f ny-f map-grids)
+(define (protoss-wall-valid-on-grids? wall bx-f by-f nx-f ny-f map-grids
+                                      #:natural-pad? [natural-pad? #t])
   (define-values (grids-ok? w h pref bref href) (extract-map-grid-accessors map-grids))
   (cond
     [(not (and (hash? wall) grids-ok?)) #f]
@@ -1835,12 +1846,7 @@
                  [park-ix (exact-floor (car park))]
                  [park-iy (exact-floor (cdr park))]
                  [nat-on-target-plateau?
-                  (or (not (eq? w-locus 'main-ramp))
-                      (let ([nix (max 0 (min (sub1 w) (exact-floor nx-f)))]
-                            [niy (max 0 (min (sub1 h) (exact-floor ny-f)))])
-                        (and (grid-cell-positive? (bref nix niy))
-                             (or (not (procedure? href))
-                                 (<= (abs (- (grid-height-val href nix niy target-h) target-h)) 2.0)))))]) ; physics: only exclude Natural Nexus pad on same-height plateau
+                  (wall-needs-natural-clearance? w-locus natural-pad? nx-f ny-f w h bref href target-h)])
             (and (>= door-ix 0) (< door-ix w) (>= door-iy 0) (< door-iy h)
                  (>= park-ix 0) (< park-ix w) (>= park-iy 0) (< park-iy h)
                  (grid-cell-positive? (pref door-ix door-iy))
@@ -1959,6 +1965,7 @@
                                                w h pref bref href map-grids
                                                [forbid-tiles-set (set)]
                                                [deadline-ms #f]
+                                               #:natural-pad? [natural-pad? #t]
                                                #:allow-unsealed-1c? [allow-unsealed-1c? #t]
                                                #:require-pylon? [require-pylon? #t]
                                                #:allow-slot3-nat? [allow-slot3-nat? #f]
@@ -1980,12 +1987,7 @@
   (define (timed-out?)
     (>= (current-inexact-milliseconds) cand-deadline))
   (define nat-on-target-plateau?
-    (or (not main-ramp?)
-        (let ([nix (max 0 (min (sub1 w) (exact-floor nx-f)))]
-              [niy (max 0 (min (sub1 h) (exact-floor ny-f)))])
-          (and (grid-cell-positive? (bref nix niy))
-               (or (not (procedure? href))
-                   (<= (abs (- (grid-height-val href nix niy target-h) target-h)) 2.0)))))) ; physics: only exclude Natural Nexus pad on same-height plateau
+    (wall-needs-natural-clearance? target-locus natural-pad? nx-f ny-f w h bref href target-h))
   (define (outside-nexus-pads? cx cy hw hh)
     (and (footprints-disjoint? cx cy hw hh bx-f by-f 2.5 2.5)
          (or (not nat-on-target-plateau?)
@@ -2226,7 +2228,8 @@
                    (hash-set base-ht 'spine-anchor spine)]
                   [else base-ht]))
               (if require-pylon?
-                  (and (protoss-wall-valid-on-grids? cand-ht bx-f by-f nx-f ny-f map-grids)
+                  (and (protoss-wall-valid-on-grids? cand-ht bx-f by-f nx-f ny-f map-grids
+                                                    #:natural-pad? natural-pad?)
                        cand-ht)
                   cand-ht))))
 
@@ -3001,7 +3004,8 @@
 
 ;; Solves a Protoss main-ramp wall on map grids with deterministic <=1.0t Zealot-door ramp-mouth
 ;; fallback when strict 0-gap seal times out or hits a map obstacle, preserving >=1.0t unit egress.
-(define (solve-protoss-main-ramp-on-grids bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids)
+(define (solve-protoss-main-ramp-on-grids bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids
+                                          #:natural-pad? [natural-pad? #t])
   (define rgeom (find-main-ramp-geometry bx-f by-f nx-f ny-f map-grids))
   (or (and (hash-ref rgeom 'grid-solved? #f)
            (let* ([rx (hash-ref rgeom 'ramp-x)]
@@ -3028,6 +3032,7 @@
                   (car lg-dst) (cdr lg-dst)
                   h-main
                   w h pref bref href map-grids ramp-set mr-deadline
+                  #:natural-pad? natural-pad?
                   #:allow-unsealed-1c? #f)
                  ;; Pass 2 (W67-P1-4): Deterministic tight <=1.0t Zealot-door ramp-mouth wall fallback
                  ;; when strict 0-gap fails (obstacle or timeout), keeping wall anchored at the ramp throat!
@@ -3042,11 +3047,12 @@
                       (car lg-dst) (cdr lg-dst)
                       h-main
                       w h pref bref href map-grids ramp-set fb-dl
+                      #:natural-pad? natural-pad?
                       #:allow-unsealed-1c? #t
                       #:skip-1ab? #t
                       #:skip-step2? #t))))))
       (let ([ana (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'main-ramp ex-f ey-f w h)])
-        (if (protoss-wall-valid-on-grids? ana bx-f by-f nx-f ny-f map-grids)
+        (if (protoss-wall-valid-on-grids? ana bx-f by-f nx-f ny-f map-grids #:natural-pad? natural-pad?)
             ana
             (let* ([dx (- nx-f bx-f)]
                    [dy (- ny-f by-f)]
@@ -3093,7 +3099,8 @@
                                                    'slot-2 (cons door-x (+ door-y 2.0))
                                                    'slot-3 #f
                                                    'grid-solved? #f))))]
-                               #:when (protoss-wall-valid-on-grids? cand bx-f by-f nx-f ny-f map-grids))
+                               #:when (protoss-wall-valid-on-grids? cand bx-f by-f nx-f ny-f map-grids
+                                                                    #:natural-pad? natural-pad?))
                     cand)
                   ana))))))
 
@@ -3215,6 +3222,10 @@
                                   (if grids-ok-top? w-top 200.0)
                                   (if grids-ok-top? h-top 200.0)
                                   our-bfs))
+  ;; A projected direction can point at the ramp itself. Only reserve a
+  ;; Nexus footprint there if the supplied expansion site was accepted.
+  (define natural-pad?
+    (and (real? raw-nat-x) (real? raw-nat-y) (= raw-nat-x nat-x) (= raw-nat-y nat-y)))
   (define vs-zerg?
     (or (memq enemy-race '(Zerg zerg ZERG))
         (and (string? enemy-race) (string-ci=? enemy-race "zerg"))))
@@ -3231,6 +3242,7 @@
     (list 'protoss
           (round base-x) (round base-y)
           (round nat-x) (round nat-y)
+          natural-pad?
           locus
           initial-enemy-race
           (and force-main-ramp? #t)
@@ -3262,9 +3274,12 @@
           (define ny-f ny-f-top)
           (define ex-f ex-f-top)
           (define ey-f ey-f-top)
+          (define (main-ramp-wall)
+            (solve-protoss-main-ramp-on-grids bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids
+                                               #:natural-pad? natural-pad?))
           (cond
             [(eq? locus 'main-ramp)
-             (solve-protoss-main-ramp-on-grids bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids)]
+             (main-ramp-wall)]
             [else
              ;; Loop 85: Precomputed full-map `main -> outer/enemy` 4-connected reachability verifier
              ;; rejecting false-positive 44x44 local pocket seals (e.g., flank wrap-around leaks)
@@ -3341,8 +3356,7 @@
                  ;; promote cleanly to a sealed main-ramp wall instead of returning an unsealed 1c natural wall.
                  (and (not force-natural-choke?)
                       (hash-ref rgeom 'grid-solved? #f)
-                      (let ([mr (solve-protoss-main-ramp-on-grids
-                                 bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids)])
+                      (let ([mr (main-ramp-wall)])
                         (and mr (hash-ref mr 'sealed? #f) mr)))
                  ;; Pass 2 (W67-P1-4): Guaranteed post-timeout tight <=1.0t Zealot-door natural-choke fallback
                  ;; across top-3 choke cands + exit-direction sweep so timeouts/obstacles never abandon wall geometry!
@@ -3387,8 +3401,7 @@
                             #:wide-seal-ok? wide-seal-ok?)))))
                  (and force-natural-choke?
                       (solve-protoss-matchup-wall-analytical bx-f by-f nx-f ny-f 'natural-choke ex-f ey-f w h))
-                 (solve-protoss-main-ramp-on-grids
-                  bx-f by-f nx-f ny-f ex-f ey-f w h pref bref href map-grids))])]))
+                 (main-ramp-wall))])]))
      (define result
        (if (wall-hash-home-legal? raw-result '(slot-1 slot-2 slot-3 pylon shield-battery door)
                                   bx-f-top by-f-top eff-ex-top eff-ey-top our-bfs)
@@ -6747,7 +6760,8 @@
                                    ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                    min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                    [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto] [frame 0]
-                                   [allow-choke-wall? #t] [cannon-walls #f])
+                                   [allow-choke-wall? #t] [cannon-walls #f]
+                                   #:wall-nat-x [wall-nx nx-f] #:wall-nat-y [wall-ny ny-f])
   (define phys-grid (build-aabb-spatial-grid phys-aabbs))
   (define addon-grid (build-aabb-spatial-grid addon-aabbs))
   (define res-grid (build-aabb-spatial-grid res-aabbs))
@@ -7267,7 +7281,7 @@
                      (memq enemy-race '(Protoss protoss))
                      (null? existing-pylon-pts)
                      (not (memq placement-dir '(in-main-safe proxy))))
-                (let ([pw-mr (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Protoss
+                (let ([pw-mr (solve-protoss-matchup-wall bx-f by-f wall-nx wall-ny 'Protoss
                                                          #:map-grids map-grids
                                                          #:enemy-x ex-f #:enemy-y ey-f
                                                          #:force-main-ramp? #t)])
@@ -7618,7 +7632,7 @@
              '()))
        (define ramp-wall-powered
          (if want-pvp-ramp-wall?
-             (let ([pw-r (solve-protoss-matchup-wall bx-f by-f nx-f ny-f 'Protoss
+             (let ([pw-r (solve-protoss-matchup-wall bx-f by-f wall-nx wall-ny 'Protoss
                                                      #:map-grids map-grids
                                                      #:enemy-x ex-f #:enemy-y ey-f
                                                      #:force-main-ramp? #t)])
@@ -8836,7 +8850,8 @@
           (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                      min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                     map-grids enemy-race placement-dir frame allow-choke-wall? cannon-walls)]
+                                     map-grids enemy-race placement-dir frame allow-choke-wall? cannon-walls
+                                     #:wall-nat-x raw-nx-f #:wall-nat-y raw-ny-f)]
          [else
           (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
