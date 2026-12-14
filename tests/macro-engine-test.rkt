@@ -67,6 +67,46 @@
      (chk)
      (set! *macro-test-passed* (add1 *macro-test-passed*)))))
 
+(let ()
+  ;; Repeated dispatch to the same pad must not inherit progress from a
+  ;; different builder. The scratch table belongs to one runtime.
+  (define scratch (make-hasheq))
+  (define pad (list 'hatchery 61 125))
+  (define (expired? age distance [wid 7] [remote? #f] [key pad])
+    (construction-walk-expired? scratch key wid 4028 (+ 4028 age) remote? distance))
+  (check-false (expired? 4 28.0))
+  (check-false (expired? 444 14.0))
+  (check-false (expired? 452 13.9) "Keep an approaching Drone at the camera handoff")
+  (check-false (expired? 516 6.0) "Keep progressing on the same approach")
+  (check-true (expired? 520 10.0) "Release a builder pulled away from the site")
+  (check-true (expired? 612 5.9) "Sub-tile jitter must not renew progress")
+  (check-true (expired? 612 1.0 8) "A replacement has its own history")
+  (check-true (expired? 452 #f) "Ordinary local structures keep the original timeout")
+  (check-false (expired? 452 20.0 7 #t) "Remote builders keep the cross-map budget")
+  (check-true (expired? 1012 1.0 7 #t))
+  (check-true (expired? -4 10.0) "Rewound claims expire")
+  (for ([kind '(hatchery nexus command-center)])
+    (define key (list kind 80 90))
+    (check-false (expired? 4 27.0 9 #f key))
+    (check-true (expired? 452 27.0 9 #f key) "A stalled builder still rotates")
+    (check-false (expired? 448 15.0 10 #f key))
+    (check-false (expired? 452 12.0 10 #f key))
+    (check-true (expired? 1012 1.0 10 #f key) "Even progress cannot extend the hard limit")))
+
+(let ()
+  (define (pick allowed)
+    (call-with-values
+     (lambda ()
+       (select-uncamped-expansion-pad
+        '((58.0 . 32.0) (82.0 . 32.0)) #t
+        #:base-x 32.0 #:base-y 32.0 #:nat-x 58.0 #:nat-y 32.0
+        #:third-x 82.0 #:third-y 32.0 #:enemy-x 158.0 #:enemy-y 158.0
+        #:pad-available? (lambda (x _y) (member x allowed))))
+     list))
+  (check-equal? (pick '(82.0)) '(82.0 32.0) "Do not retry the refused natural")
+  (check-equal? (pick '()) '(#f #f) "The default third also needs a valid site")
+  (check-equal? (pick '(58.0 82.0)) '(58.0 32.0) "The natural is eligible after cooldown"))
+
 ;; -----------------------------------------------------------------------------
 ;; Test Fixture Builders
 ;; -----------------------------------------------------------------------------

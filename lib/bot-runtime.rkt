@@ -69,6 +69,7 @@
                                      lookup-playbook-by-id
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
+         (only-in "macro/worker-and-expand-governor.rkt" construction-walk-expired?)
          "macro/proxy-dispatch.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
@@ -6286,7 +6287,12 @@
          (define c-proxy-or-far?
            (or (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t)) ; governor-param: slot 11 proxy build flag
                (> (fast-dist2d base-x base-y c-tx c-ty) 32.0))) ; physics: >32.0t cross-map forward/proxy build walk
-         (define max-walk-ttl (if c-proxy-or-far? 1008 448)) ; physics: 1008f (45.0s) cross-map walk TTL vs 448f (20.0s) local TTL
+         (define walk-expired?
+           (and w-rec
+                (construction-walk-expired?
+                 (rt-l2-scratch rt) ck c-wid c-start frame c-proxy-or-far?
+                 (and (eq? (vector-ref crec 2) 'expand)
+                      (fast-dist2d c-tx c-ty (hash-ref w-rec 'x base-x) (hash-ref w-rec 'y base-y))))))
          (cond
            [(and (eq? c-state 'walking-to-reveal)
                  (early-site-crept-for-nonzerg? c-sym c-tx c-ty))
@@ -6295,11 +6301,13 @@
                        (cons (exact-round c-tx) (exact-round c-ty))
                        (+ frame 448)) ; governor-param: 448f (20.0s) crept site blacklist TTL
             (hash-remove! ctable ck)]
-           [(or (not w-rec) (> (- frame c-start) max-walk-ttl))
-            (when (and w-rec
-                       (> (- frame c-start) max-walk-ttl)
-                       (<= (- frame c-start) 2000)) ; physics: ignore synthetic simulator frame jumps >2000f
-              (recall-stalled-builder-worker! c-wid w-rec))
+           [(or (not w-rec) walk-expired?)
+            (when (and walk-expired? (<= 0 (- frame c-start) 2000)) ; physics: ignore rewind and large simulator jumps
+              (recall-stalled-builder-worker! c-wid w-rec)
+              ;; Rotate the expansion site with the stalled builder.
+              (when (eq? (vector-ref crec 2) 'expand)
+                (hash-set! rej-sites-ht (cons (exact-round c-tx) (exact-round c-ty))
+                           (hash-ref failed-builder-cd-ht c-wid frame))))
             (hash-remove! ctable ck)]
            [(and (eq? c-state 'issued-build)
                  (>= (- frame c-last-cmd) 24) ; governor-param: 24f (~1.1s) engine order confirmation window
@@ -10074,27 +10082,21 @@
             #:enemy-units enemy-units
             #:enemy-bldgs enemy-bldgs
             #:ally-combat-units (frame-perception-ally-combat-units step-fp)
-            #:natural-blocked? #f
+            #:pad-available?
+            (lambda (x y)
+              (and (not (hash-has-key? rej-sites-ht (cons (exact-round x) (exact-round y))))
+                   (not (early-site-crept-for-nonzerg? sym x y))))
             #:live-obs? #t
             #:active-bases (max 1 active-th-cnt) ; physics: >=1 active base count
             #:frame frame
             #:rush-posterior 0.0 ; physics: 0.0 default rush posterior
             #:destroyed-th-pads recent-th-death-sites
             #:posture cur-tac-pos))
-         (define fb-ex (exact->inexact (if (< active-th-cnt 2) nat-x third-x))) ; physics: 1st expand -> nat, else third
-         (define fb-ey (exact->inexact (if (< active-th-cnt 2) nat-y third-y))) ; physics: 1st expand -> nat, else third
-         (define fb-dead-cd?
-           (and (not px0)
-                (>= active-th-cnt 2) ; physics: outer expansion (>=3rd base)
-                (ormap (lambda (v)
-                         (and (vector? v)
-                              (<= (fast-dist2d fb-ex fb-ey (vector-ref v 0) (vector-ref v 1)) 7.0) ; physics: <=7.0t same pad
-                              (>= frame (vector-ref v 2))
-                              (< (- frame (vector-ref v 2)) 2688))) ; pro-data: 2688f (120.0s) destroyed-TownHall cooldown
-                       recent-th-death-sites)))
-         (unless fb-dead-cd?
-           (define ex (exact->inexact (or px0 fb-ex)))
-           (define ey (exact->inexact (or py0 fb-ey)))
+         ;; The selector has already considered the default third. When
+         ;; every site fails placement or safety checks, wait for a new frame.
+         (when (and px0 py0)
+           (define ex (exact->inexact px0))
+           (define ey (exact->inexact py0))
            (define bw (pick-builder-worker ex ey #f))
            (when bw
              (dispatch-build-or-walk-to-reveal! ord 'expand sym bw 0 ex ey #f)))] ; physics: 0 point-target sentinel

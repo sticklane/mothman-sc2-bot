@@ -42,6 +42,7 @@
                   verified-enemy-stopped-expanding?))
 
 (provide (struct-out worker-expand-plan)
+         construction-walk-expired?
          extract-bilateral-attrition
          compute-imminent-power-spike-eta-sec
          compute-early-survival-army-floor
@@ -53,6 +54,40 @@
          schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
+
+;; Cliffs can make a nearby expansion a long walk. Keep the existing
+;; timeout for stalled workers and the cross-map limit for every builder.
+(define LOCAL-WALK-LIMIT (SC2-SECONDS->FRAMES 20.0))
+(define REMOTE-WALK-LIMIT (SC2-SECONDS->FRAMES 45.0))
+;; A worker at 3.94 tiles/s covers the 14-tile final approach in about 3.6s.
+(define APPROACH-GRACE (SC2-SECONDS->FRAMES 4.0))
+(struct approach (worker start best improved-at) #:transparent)
+
+(define (construction-walk-expired? scratch site worker start frame remote? expansion-distance)
+  (define elapsed (- frame start))
+  (cond
+    [(or (negative? elapsed) (> elapsed REMOTE-WALK-LIMIT)) #t]
+    [remote? #f]
+    [(not expansion-distance) (> elapsed LOCAL-WALK-LIMIT)]
+    [else
+     ;; The construction table owns the key. Releasing the site or resetting
+     ;; the runtime releases its history, including aborted placements.
+     (define walks (hash-ref! scratch 'expansion-approaches make-weak-hasheq))
+     (define prev (hash-ref walks site #f))
+     (define current
+       (cond
+         [(or (not prev) (not (= worker (approach-worker prev)))
+              (not (= start (approach-start prev))) (< frame (approach-improved-at prev)))
+          (approach worker start expansion-distance start)]
+         ;; Require a new low by a whole map tile. Circling never renews the claim.
+         [(<= expansion-distance (- (approach-best prev) 1.0))
+          (approach worker start expansion-distance frame)]
+         [else prev]))
+     (unless (eq? current prev) (hash-set! walks site current))
+     (and (> elapsed LOCAL-WALK-LIMIT)
+          (or (> (- frame (approach-improved-at current)) APPROACH-GRACE)
+              ;; Walking away by more than a town hall half-width loses the grace.
+              (> expansion-distance (+ (approach-best current) 2.5))))]))
 
 (define-syntax (owm-bilateral-attrition-if-bound stx)
   (syntax-case stx ()

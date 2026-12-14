@@ -4971,6 +4971,7 @@
                                        #:enemy-bldgs [enemy-bldgs '()]
                                        #:ally-combat-units [ally-combat-units '()]
                                        #:natural-blocked? [obs-natural-blocked? #f]
+                                       #:pad-available? [pad-available? (lambda (_x _y) #t)]
                                        #:live-obs? [live-obs? #f]
                                        #:active-bases [active-bases (if (list? townhalls) (length townhalls) 1)]
                                        #:frame [frame 0]
@@ -5147,6 +5148,7 @@
                        (>= (ally-army-within-14t px py) 24.0)))))) ; pro-data: >= 24.0 escorted attack army with 0 siege clears pad
   (define natural-blocked?
     (or obs-natural-blocked?
+        (not (pad-available? nat-x nat-y))
         (if (and (<= (length ths) 1)
                  (< frame 2500)) ; pro-data: 2500f (~111.6s) natural expansion timing window
             (or (pair? nat-bldg-blockers)
@@ -5168,6 +5170,7 @@
                  (define px (car pt))
                  (define py (cdr pt))
                  (and (not (pad-already-owned? px py base-x base-y ths))
+                      (pad-available? px py)
                       (not (destroyed-outer-pad-blocked? px py))
                       (not (pad-threat-rejected? px py))
                       (or (not natural-blocked?)

@@ -2134,9 +2134,9 @@
     (check-true (hash-ref (hash-ref audit 'gates) 'FP7_HUMAN_SPM_AND_FIXATION_DWELL)))
 
   (test-case "Wave 26 (d): Unexplored-fog MOVE -> BUILD_* with 400M walking escrow + halted Terran CC SMART (1) auto-resume"
-    ;; 1. Unexplored fog (`visibility == 0`) expansion pad at (60.5, 48.5) (`dist = 32t > 7.5t`):
+    ;; 1. Unexplored natural at (59.5, 48.5), just inside the local 32-tile radius.
     ;;    Bot has 430M (enough for 400M CC OR 50M Marines, NOT both!).
-    ;;    Step 1 must emit MOVE (16) toward (60.5, 48.5) while escrowing 400M in `rt-construction-table`
+    ;;    Step 1 must emit MOVE (16) toward (59.5, 48.5) while escrowing 400M in `rt-construction-table`
     ;;    so idle Barracks CANNOT spend the 400M on Marines while the SCV walks; then once fog clears
     ;;    (`visibility == 2`), SCV automatically issues BUILD_COMMANDCENTER (318)!
     (define fog-vis-box (box 0))
@@ -2179,41 +2179,44 @@
       (for/list ([i (in-range 8)])
         (hash 'id (+ 12901 i) 'type 'mineral-field 'x 26.0 'y (+ 28.0 i) 'mineral-contents 1500)))
 
+    (define (fog-step rt frame cur-scvs)
+      (step-live-bot-runtime!
+       rt
+       (hash 'frame frame
+             'race 'Terran
+             'enemy-race 'Zerg
+             'minerals 420
+             'gas 0
+             'supply-used 22
+             'supply-cap 47
+             'mineral-harvesters 19
+             'gas-harvesters 3
+             'researched-upgrades '(stimpack combat-shield)
+             'base-x 32.5 'base-y 32.5
+             'natural-x 59.5 'natural-y 48.5
+             'third-x 92.5 'third-y 48.5
+             'enemy-x 128.5 'enemy-y 128.5
+             'expansion-candidates (list (cons 59.5 48.5) (cons 92.5 48.5))
+             'map-grids mgrids-fog
+             'ally-buildings (append (list main-cc) main-refs-2 idle-rax-3 depots-3)
+             'ally-units cur-scvs
+             'mineral-patches mps-main)))
     (define rt-fog (make-live-bot-runtime #:race 'Terran))
     (define walk-wid #f)
     (define move-to-fog-emitted? #f)
     (define marines-trained-during-escrow 0)
 
-    ;; Frames 5600..5700 (`visibility == 0` at natural pad): builder receives MOVE (16) and 400M stays escrowed!
-    (for ([frame (in-range 5600 5704 4)])
+    ;; A local site can require a long detour. Sample a final approach
+    ;; across the 20 second timeout while the expansion is still in fog.
+    (define first-builder #f)
+    (for ([frame (in-sequences (in-range 5600 5704 4) (in-range 6040 6084 4))])
       (define cur-scvs
         (map (lambda (w)
                (if (and walk-wid (= (hash-ref w 'id 0) walk-wid))
-                   (hash-set* w 'x 48.0 'y 42.0 'order-ability-id 16)
+                   (hash-set* w 'x (if (< frame 6040) 45.0 49.0) 'y 42.0 'order-ability-id 16)
                    w))
              scvs-22))
-      (define r
-        (step-live-bot-runtime!
-         rt-fog
-         (hash 'frame frame
-               'race 'Terran
-               'enemy-race 'Zerg
-               'minerals 420
-               'gas 0
-               'supply-used 22
-               'supply-cap 47
-               'mineral-harvesters 19
-               'gas-harvesters 3
-               'researched-upgrades '(stimpack combat-shield)
-               'base-x 32.5 'base-y 32.5
-               'natural-x 60.5 'natural-y 48.5
-               'third-x 92.5 'third-y 48.5
-               'enemy-x 128.5 'enemy-y 128.5
-               'expansion-candidates (list (cons 60.5 48.5) (cons 92.5 48.5))
-               'map-grids mgrids-fog
-               'ally-buildings (append (list main-cc) main-refs-2 idle-rax-3 depots-3)
-               'ally-units cur-scvs
-               'mineral-patches mps-main)))
+      (define r (fog-step rt-fog frame cur-scvs))
       (define wcmds (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))
       (for ([c (in-list wcmds)])
         (define aid (fairplay-unit-cmd-ability-id c))
@@ -2222,10 +2225,11 @@
         (when (and (= aid 16)
                    (<= (fairplay-dist2d (fairplay-unit-cmd-target-x c)
                                         (fairplay-unit-cmd-target-y c)
-                                        60.5 48.5)
+                                        59.5 48.5)
                        6.0))
           (set! move-to-fog-emitted? #t)
-          (set! walk-wid (car (fairplay-unit-cmd-unit-tags c))))
+          (set! walk-wid (car (fairplay-unit-cmd-unit-tags c)))
+          (unless first-builder (set! first-builder walk-wid)))
         (when (and walk-wid (= aid 560))
           (set! marines-trained-during-escrow
                 (+ marines-trained-during-escrow (length (fairplay-unit-cmd-unit-tags c)))))))
@@ -2238,39 +2242,46 @@
     ;; Now reveal fog (`visibility := 2`) as builder approaches (54.0, 46.0) -> BUILD_COMMANDCENTER (318) fires!
     (set-box! fog-vis-box 2)
     (define build-cc-emitted? #f)
-    (for ([frame (in-range 5704 5800 4)] #:unless build-cc-emitted?)
+    (for ([frame (in-range 6084 6180 4)] #:unless build-cc-emitted?)
       (define cur-scvs
         (map (lambda (w)
                (if (and walk-wid (= (hash-ref w 'id 0) walk-wid))
                    (hash-set* w 'x 54.0 'y 46.0 'order-ability-id 16)
                    w))
              scvs-22))
-      (define r
-        (step-live-bot-runtime!
-         rt-fog
-         (hash 'frame frame
-               'race 'Terran
-               'enemy-race 'Zerg
-               'minerals 420
-               'gas 0
-               'supply-used 22
-               'supply-cap 47
-               'mineral-harvesters 19
-               'gas-harvesters 3
-               'researched-upgrades '(stimpack combat-shield)
-               'base-x 32.5 'base-y 32.5
-               'natural-x 60.5 'natural-y 48.5
-               'third-x 92.5 'third-y 48.5
-               'enemy-x 128.5 'enemy-y 128.5
-               'expansion-candidates (list (cons 60.5 48.5) (cons 92.5 48.5))
-               'map-grids mgrids-fog
-               'ally-buildings (append (list main-cc) main-refs-2 idle-rax-3 depots-3)
-               'ally-units cur-scvs
-               'mineral-patches mps-main)))
+      (define r (fog-step rt-fog frame cur-scvs))
       (for ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))])
         (when (= (fairplay-unit-cmd-ability-id c) 318)
+          (check-equal? (fairplay-unit-cmd-unit-tags c) (list first-builder)
+                        "A slow approach must finish with the original SCV")
           (set! build-cc-emitted? #t))))
+    (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-fog) 'v2-failed-builder-cd-ht) first-builder)
+                 "An advancing SCV must not be recalled at 20 seconds")
     (check-true build-cc-emitted? "Expected BUILD_COMMANDCENTER (318) once fog at pad transitions to visible")
+
+    ;; A stationary worker at the same local site must rotate to another
+    ;; pad. Repeating the same destination can tie up the entire economy.
+    (set-box! fog-vis-box 0)
+    (define rt-stuck (make-live-bot-runtime #:race 'Terran))
+    (define dispatches '())
+    (for ([f (in-sequences (in-range 5600 5640 4) (in-range 6048 6152 4))])
+      (define result (fog-step rt-stuck f scvs-22))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands
+                            (hash-ref result 'fairplay-step-result)))]
+            #:when (memv (fairplay-unit-cmd-ability-id cmd) '(16 318)))
+        (define x (fairplay-unit-cmd-target-x cmd))
+        (define y (fairplay-unit-cmd-target-y cmd))
+        (when (and (real? x) (real? y))
+          (for ([pad (in-list '(59.5 92.5))]
+                #:when (< (fairplay-dist2d x y pad 48.5) 2.0))
+            (set! dispatches (cons (list f pad) dispatches))))))
+    (check-true (for/or ([d (in-list dispatches)]) (= (second d) 59.5))
+                (format "Initial local expansion missing: ~a" dispatches))
+    (check-true (for/or ([d (in-list dispatches)]) (= (second d) 92.5))
+                (format "Try the other expansion after a stall: ~a" dispatches))
+    (check-false (for/or ([d (in-list dispatches)])
+                   (and (> (first d) 6084) (= (second d) 59.5)))
+                 "A failed pad stays unavailable during builder rotation")
 
     ;; 2. Halted incomplete Terran CC (`'halted #t`, `build-progress 0.55`) automatically dispatches
     ;;    nearest free safe SCV via SMART (1) targeting `b.id`!
