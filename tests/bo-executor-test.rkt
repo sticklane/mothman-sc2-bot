@@ -1447,7 +1447,50 @@
   (check-false (orders-have-sym? (macro-step-output-orders out-probo-2b) 'stargate)
                "W69-P1-4 (#5191542): post-bailout PvP refuses premature Stargate before 4 Gateways")
   (check-false (orders-have-sym? (macro-step-output-orders out-probo-2b) 'robotics-facility)
-               "W69-P1-4 (#5191542): post-bailout PvP refuses premature 2nd Robo before 4 Gateways"))))
+               "W69-P1-4 (#5191542): post-bailout PvP refuses premature 2nd Robo before 4 Gateways")
+
+  (define (recovery n active bases frame #:pending [pending 0] #:lost [lost 0] #:bank [bank 560])
+    (define st (make-macro-engine-state))
+    (void (step-macro-engine! st inp-probo-bail))
+    (define ths
+      (for/list ([i (in-range bases)])
+        (hash-set (mk-fp-unit (+ 101 i) 'nexus (+ 32.0 (* i 22.0)) 32.0) 'orders
+                  (if (< i pending) (list (hash 'ability-id 1006)) '()))))
+    (define fp
+      (build-frame-perception
+       frame (for/list ([i (in-range n)]) (mk-fp-unit (+ 500 i) 'probe 32.0 32.0))
+       ths '() '() #:race 'Protoss #:minerals bank #:vespene 260
+       #:supply-used (+ n pending 35) #:supply-cap 200))
+    (define buildings (hash-set* (macro-step-input-ready-bldg-counts inp-probo-2b)
+                                 'nexus bases 'assimilator (* 2 bases)))
+    (define input
+      (struct-copy macro-step-input inp-probo-2b
+                   [frame frame] [minerals bank] [perception fp] [supply-used (+ n pending 35)] [supply-cap 200]
+                   [mineral-harvesters (- active 6)] [gas-harvesters 6]
+                   [unit-counts (hasheq 'probe (+ n pending) 'stalker 15)]
+                   [produced-unit-counts (hasheq 'probe (+ n pending lost) 'stalker 15)]
+                   [ready-bldg-counts buildings] [total-bldg-counts buildings]
+                   [open-slots (hasheq 'townhall-any (- bases pending) 'worker active)]))
+    (step-macro-engine! st input))
+  (define (probe-orders out)
+    (filter (lambda (o) (eq? (macro-order-sym o) 'probe)) (macro-step-output-orders out)))
+  ;; Even with open Nexuses, temporarily idle workers still occupy supply.
+  (for ([bank '(50 150 300 560)])
+    (define excess (recovery 112 40 3 22880 #:bank bank))
+    (check-true (< (macro-step-output-worker-target excess) 112))
+    (check-equal? (probe-orders excess) '()))
+  (check-equal? (probe-orders (recovery 82 24 2 14784)) '())
+  ;; After actual losses, keep both Nexuses training ahead of a Gateway.
+  (define rebuild (recovery 26 26 2 7616 #:lost 92 #:bank 150))
+  (check-equal? (for/sum ([o (in-list (probe-orders rebuild))]) (macro-order-count o)) 2)
+  ;; One queued Probe is visible in both the Nexus order and the unit count.
+  ;; With two bases and four Assimilators, priority recovery ends at 44.
+  (define (priority-probes n)
+    (for/sum ([o (in-list (probe-orders (recovery n 20 2 9000 #:pending 1)))]
+              #:when (eq? (macro-order-reason o) 'post-bailout-probe-recovery))
+      (macro-order-count o)))
+  (check-equal? (priority-probes 42) 1)
+  (check-equal? (priority-probes 43) 0))))
 
 (define fails (run-tests w63-p0-1-tests))
 (when (> fails 0)

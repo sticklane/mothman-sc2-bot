@@ -3084,7 +3084,10 @@
       (define pnode-pr (lookup-sc2-tech-node 'probe))
       (when pnode-pr
         (define pcost-pr (max 1 (sc2-tech-node-min-cost pnode-pr)))
-        (define cur-probes-pr (bo-eval-world-workers w-prec0))
+        ;; Evacuating a mineral line cuts income without freeing worker supply.
+        (define cur-probes-pr
+          (+ (effective-worker-count-with-th-orders input)
+             (ledger-committed-unit-count ledger 'probe)))
         (define tot-passim-pr (max 2 (count-equivalent-structures tot-prec0 'assimilator)))
         (define sat-ceil-pr
           (min (+ (* 3 SC2-IDEAL-WORKERS-PER-MINERAL-LINE)

@@ -40,6 +40,8 @@
          ledger-try-commit!
          ledger-reserve!
          ledger-committed-requests
+         ledger-committed-unit-count
+         effective-worker-count-with-th-orders
          recompute-reservations-etas
          set-ledger-crisis-preempt?!
          ledger-crisis-preempt?
@@ -131,6 +133,63 @@
 
 (define (clamp-fl v lo hi)
   (max lo (min hi (exact->inexact v))))
+
+(define (ledger-committed-unit-count ledger sym)
+  (for/sum ([r (in-list (ledger-committed-requests ledger))]
+            #:when (eq? (ledger-request-id r) sym))
+    (ledger-request-count r)))
+
+;; Worker population includes idle workers and orders already in production.
+;; The runtime's unit counts already include orders, so take the larger count.
+(define (th-order-is-worker? ord)
+  (cond
+    [(exact-integer? ord) (and (memv ord '(524 1006 1342)) #t)] ; sc2-constant: TrainSCV(524), TrainProbe(1006), TrainDrone(1342)
+    [(symbol? ord)
+     (and (memq ord '(scv probe drone train-scv train-probe nexustrain-probe commandcentertrain-scv larvatrain-drone)) #t)]
+    [(hash? ord)
+     (or (th-order-is-worker? (hash-ref ord 'ability-id #f))
+         (th-order-is-worker? (hash-ref ord 'ability #f))
+         (th-order-is-worker? (hash-ref ord 'unit #f))
+         (th-order-is-worker? (hash-ref ord 'type #f)))]
+    [else #f]))
+
+(define (count-th-in-progress-worker-orders input fp w-sym)
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (define explicit-pend
+    (if (hash? anchors-ht)
+        (max (ht-int anchors-ht 'pending-workers 0)
+             (ht-int anchors-ht 'in-progress-workers 0))
+        0))
+  (define fp-th-orders
+    (if (frame-perception? fp)
+        (+ (fp-ally-in-prog-count fp w-sym)
+           (for/sum ([th (in-list (frame-perception-ally-ths fp))]
+                     #:when (hash? th))
+             (define ords (hash-ref th 'orders #f))
+             (cond
+               [(and (list? ords) (pair? ords))
+                (count th-order-is-worker? ords)]
+               [(or (th-order-is-worker? (hash-ref th 'order-ability-id #f))
+                    (th-order-is-worker? (hash-ref th 'order #f))
+                    (eq? (hash-ref th 'training-probe? #f) #t)
+                    (eq? (hash-ref th 'training-scv? #f) #t)
+                    (eq? (hash-ref th 'training-worker? #f) #t))
+                1]
+               [else 0])))
+        0))
+  (max explicit-pend fp-th-orders))
+
+(define (effective-worker-count-with-th-orders input)
+  (define race (macro-step-input-race input))
+  (define fp (macro-step-input-perception input))
+  (define w-sym (race-worker-sym race))
+  (define harv-w (+ (max 0 (macro-step-input-mineral-harvesters input))
+                    (max 0 (macro-step-input-gas-harvesters input))))
+  (define uc-w (count-equivalent-units (macro-step-input-unit-counts input) w-sym))
+  (define in-prog-th-w (count-th-in-progress-worker-orders input fp w-sym))
+  (if (and (frame-perception? fp) (> (fp-ally-count fp w-sym) 0))
+      (max (+ (max harv-w (fp-ally-count fp w-sym)) in-prog-th-w) uc-w)
+      (+ (max harv-w uc-w) in-prog-th-w)))
 
 ;; Computes `(values m-rate-sec g-rate-sec)` from live harvesters, bases, MULEs, and rich geysers.
 (define (compute-live-income-rates mineral-harvesters
