@@ -6698,7 +6698,7 @@
                                    ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                    min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                    [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto] [frame 0]
-                                   [allow-choke-wall? #t])
+                                   [allow-choke-wall? #t] [cannon-walls #f])
   (define phys-grid (build-aabb-spatial-grid phys-aabbs))
   (define addon-grid (build-aabb-spatial-grid addon-aabbs))
   (define res-grid (build-aabb-spatial-grid res-aabbs))
@@ -7007,8 +7007,31 @@
                   [lat (in-list '(0.0 3.5 -3.5 4.0 -4.0 7.0 -7.0))])
         (cons (+ cx (* back ox) (* lat px)) (+ cy (* back oy) (* lat py)))))
     (values (append anchor-wedged choke-wedged) exp-h nat-def-cnt is-3rd?))
+  ;; These slots intentionally touch and may cross the enemy mining lane.
+  ;; Recheck current power, creep, occupied footprints and reservations.
+  (define (wall-slot-clear? sym pt [power #f])
+    (and pt
+         (simcity-site-valid? sym (car pt) (cdr pt) phys-aabbs addon-aabbs res-aabbs exp-pads
+                              grids-ok? w h pref bref href #f
+                              #:power-pred power #:phys-grid phys-grid
+                              #:addon-grid addon-grid #:res-grid res-grid)))
+  (define wall-pick
+    (and (eq? placement-dir 'proxy) (pair? cannon-walls)
+         (memq canon '(pylon photon-cannon shield-battery))
+         (for/or ([wall (in-list cannon-walls)])
+           (define cannon (hash-ref wall 'cannon-pt))
+           (case canon
+             [(pylon)
+              (and (wall-slot-clear? 'photon-cannon cannon)
+                   (findf (lambda (pt) (wall-slot-clear? 'pylon pt)) (hash-ref wall 'pylon-pts)))]
+             [(photon-cannon)
+              (and (wall-slot-clear? canon cannon point-powered?) cannon)]
+             [(shield-battery)
+              (define battery (hash-ref wall 'battery-pt #f))
+              (and (wall-slot-clear? canon battery point-powered?) battery)]))))
   (define picked
     (cond
+      [wall-pick wall-pick]
       ;; 1. Pylons: Pro-Deep Pairwise Power-Dispersion (`>= 6.0t`, eliminating `< 5.0t` clumping)
       ;;    & Natural / Main-Ramp / Drop-Vision Perimeter Potential (lifting natural share toward Pro `91.4%`)!
       [(eq? canon 'pylon)
@@ -8600,6 +8623,7 @@
                                             #:frame [frame 0]
                                             #:enemy-race [enemy-race 'Unknown]
                                             #:placement-dir [placement-dir 'auto]
+                                            #:cannon-walls [cannon-walls #f]
                                             #:allow-choke-wall? [allow-choke-wall? #t])
   (parameterize ([current-simcity-creep-ref (extract-simcity-creep-ref map-grids)])
     (solve-pro-simcity-layout-placement-inner
@@ -8609,6 +8633,7 @@
      #:reserved-sites reserved-sites #:reserved-aabbs reserved-aabbs
      #:expansion-pads expansion-pads #:map-grids map-grids
      #:frame frame #:enemy-race enemy-race
+     #:cannon-walls cannon-walls
      #:placement-dir placement-dir #:allow-choke-wall? allow-choke-wall?)))
 
 (define (solve-pro-simcity-layout-placement-inner bldg-sym race base-x base-y nat-x nat-y
@@ -8624,6 +8649,7 @@
                                                   #:frame [frame 0]
                                                   #:enemy-race [enemy-race 'Unknown]
                                                   #:placement-dir [placement-dir 'auto]
+                                                  #:cannon-walls [cannon-walls #f]
                                                   #:allow-choke-wall? [allow-choke-wall? #t])
   (define canon (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
   (define r-norm (normalize-simcity-race race canon))
@@ -8744,7 +8770,7 @@
           (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                      min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                     map-grids enemy-race placement-dir frame allow-choke-wall?)]
+                                     map-grids enemy-race placement-dir frame allow-choke-wall? cannon-walls)]
          [else
           (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
@@ -9340,6 +9366,9 @@
          placement-grid pathing-grid height-grid
          enemy-main enemy-nat our-main
          #:minerals [minerals '()]
+         #:expansion-pads [pads '()]
+         #:site-ok? [site-ok? #f]
+         #:prefer-natural? [prefer-natural? #f]
          #:geysers [geysers '()])
   (define-values (emx emy) (cheese-pt->xy enemy-main))
   (define-values (enx eny) (cheese-pt->xy enemy-nat))
@@ -9358,6 +9387,10 @@
      (define min-pts (cheese-pts->xy-list minerals))
      (define gey-pts (cheese-pts->xy-list geysers))
      (define res-tiles (cheese-build-resource-tile-set min-pts gey-pts))
+     ;; Apply the same resource clearance at planning and construction time.
+     ;; Otherwise the top wall slots can all be rejected on arrival.
+     (define-values (_boxes _mins _gas resource-grid)
+       (collect-simcity-resource-geometry+grid min-pts gey-pts))
      (define nat-mins
        (filter (lambda (mp) (<= (dist-2d (car mp) (cdr mp) enx eny) 11.0)) min-pts))
      (define main-mins
@@ -9375,6 +9408,9 @@
        (and (>= cx 3) (< cx (- w 3)) (>= cy 3) (< cy (- h 3))
             (>= (max (abs (- cx emx)) (abs (- cy emy))) 3.45)
             (>= (max (abs (- cx enx)) (abs (- cy eny))) 3.45)
+            (not (spatial-grid-overlaps? resource-grid cx cy 1.0 1.0)) ; physics: 2x2 Pylon or Cannon
+            (not (placement-point-overlaps-expansion-pad? cx cy pads))
+            (or (not site-ok?) (site-ok? cx cy))
             (let ([h0 (tile-height cx cy)])
               (for*/and ([dx (in-list '(-1 0))]
                          [dy (in-list '(-1 0))])
@@ -9663,11 +9699,17 @@
      ;; Count ONLY safe (non-main-snipe-trap) 0-gap backed seals before skipping open-field eval!
      (define zero-gap-cnt
        (count (lambda (r) (and (= (fifth r) 0) (not (seventh r)))) backed-res))
+     ;; Comparing distance to the ramp with distance to a town hall can fill
+     ;; the whole sample with ramp tiles before any expansion site is scored.
+     (define (sample-order a b)
+       (if (and prefer-natural? (not (eq? (third a) (third b))))
+           (eq? (third a) 'nat)
+           (< (fourth a) (fourth b))))
      (define all-res-raw
        (if (>= zero-gap-cnt 4)
            backed-res
            (let ([open-sample
-                  (take (sort open-cands < #:key fourth)
+                  (take (sort open-cands sample-order)
                         (min 48 (length open-cands)))])
              (append backed-res
                      (filter (lambda (r) (cannon-spot-invariants-ok? (first r) (second r) (third r)))

@@ -918,11 +918,12 @@
        (when (pair? spt)
          (hash-set! cst 'proxy-spine-xy spt)))
      (define proxy-spec? (not (eq? pkind-sync 'none)))
+     (when proxy-spec?
+       (prepare-proxy-staging! cst pkind-sync pbldgs-sync obs home-xy-sync nat-xy-sync
+                               (cons enemy-x-sync enemy-y-sync) (cons enemy-nat-x0 enemy-nat-y0)))
      (when (and proxy-spec? (not (pair? (hash-ref cst 'proxy-xy #f))))
        (hash-set! cst 'proxy-xy
                   (or (and (eq? pkind-sync 'nydus-main) (hash-ref cst 'nydus-worm-xy #f))
-                      (proxy-staging-site pkind-sync pbldgs-sync obs home-xy-sync nat-xy-sync
-                                          (cons enemy-x-sync enemy-y-sync) (cons enemy-nat-x0 enemy-nat-y0))
                       (cons (fl+ base-x-sync (fl* 0.62 (fl- enemy-x-sync base-x-sync))) ; physics: 62% forward proxy anchor
                             (fl+ base-y-sync (fl* 0.62 (fl- enemy-y-sync base-y-sync))))))) ; physics: 62% forward proxy anchor
      (define pxy0 (hash-ref cst 'proxy-xy #f))
@@ -8412,6 +8413,8 @@
                                       #:frame frame
                                       #:enemy-race enemy-race
                                       #:placement-dir placement-dir
+                                      #:cannon-walls (and (eq? placement-dir 'proxy)
+                                                          (hash-ref (rt-cheese-state rt) 'cannon-wall-spots #f))
                                       #:allow-choke-wall? allow-choke-wall?)))])
                    (hash-set! simcity-memo-ht memo-key (cons rx ry))
                    (values rx ry)))))

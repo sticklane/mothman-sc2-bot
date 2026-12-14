@@ -1,29 +1,65 @@
 #lang racket/base
 
 (require "../../builds/schema.rkt"
-         (only-in "../sc2-placement.rkt" compute-off-path-proxy-candidates sc2-ground-bfs-dist-at))
+         (only-in "../sc2-placement.rkt" compute-off-path-proxy-candidates sc2-ground-bfs-dist-at
+                  solve-cannon-rush-wall-spots extract-simcity-creep-ref footprint-free-of-creep?))
 
-(provide proxy-staging-site proxy-dispatch-due? record-proxy-builder! (struct-out proxy-move))
+(provide prepare-proxy-staging! proxy-dispatch-due? record-proxy-builder! (struct-out proxy-move))
 
 ;; Walking does not reserve minerals or count as starting a structure.
 ;; Only an admitted command can claim a worker across frames.
 (struct proxy-move (worker point) #:transparent)
 
-;; Choose once, before sending the first worker. Keep placement and movement
-;; on the same side of the map, away from the opponent's scouting route.
-(define (proxy-staging-site kind buildings obs home natural enemy enemy-natural)
+;; Keep placement and movement on the same side of the map.
+(define (prepare-proxy-staging! state kind buildings obs home natural enemy enemy-natural)
   (define grids (hash-ref obs 'map-grids #f))
   (define bfs (hash-ref obs 'our-ground-bfs #f))
   (define pads (hash-ref obs 'expansion-candidates (hash-ref obs 'expansion-pads '())))
-  (and (eq? kind 'off-path-mid) (hash? grids) bfs
-       (for/first ([pt (in-list
-                        (compute-off-path-proxy-candidates
-                         (car home) (cdr home) (car natural) (cdr natural)
-                         (car enemy) (cdr enemy) (car enemy-natural) (cdr enemy-natural)
-                         #:map-grids grids #:expansion-pads (if (list? pads) pads '())
-                         #:require-east-addon? (and (memq 'barracks buildings) #t)))]
-                   #:when (sc2-ground-bfs-dist-at bfs (car pt) (cdr pt)))
-         pt)))
+  (define (blocked-wall?)
+    (define walls (hash-ref state 'cannon-wall-spots '()))
+    (and (eq? kind 'close-cannon) (pair? walls)
+         (let ([creep (extract-simcity-creep-ref grids)]
+               [wall (car walls)])
+           (and creep
+                (for/or ([pt (in-list (cons (hash-ref wall 'cannon-pt) (hash-ref wall 'pylon-pts)))])
+                  (not (footprint-free-of-creep? (car pt) (cdr pt) 1.0 1.0 creep))))))) ; physics: 2x2
+  ;; Frame zero can contain only an estimated natural and no distance field.
+  (when (and (memq kind '(off-path-mid close-cannon)) (hash? grids) bfs
+             (not (hash-ref state 'proxy-xy-resolved #f))
+             (or (and (not (hash-ref state 'proxy-xy-used-bfs? #f))
+                      (null? (tags state 'dispatched-proxy-builder-tags)))
+                 (blocked-wall?)))
+    (define pt
+      (case kind
+        [(close-cannon)
+         (define creep (extract-simcity-creep-ref grids))
+         (define walls
+           (solve-cannon-rush-wall-spots
+            grids grids grids enemy enemy-natural home
+            #:minerals (hash-ref obs 'mineral-patches '())
+            #:geysers (hash-ref obs 'geysers '())
+            #:expansion-pads (if (list? pads) pads '())
+            #:prefer-natural? #t
+            #:site-ok? (lambda (x y)
+                         (and (sc2-ground-bfs-dist-at bfs x y)
+                              (or (not creep)
+                                  (footprint-free-of-creep? x y 1.0 1.0 creep)))))) ; physics: 2x2 footprint
+         (hash-set! state 'cannon-wall-spots walls)
+         (and (pair? walls) (car (hash-ref (car walls) 'pylon-pts)))]
+        [else
+         (for/first ([pt (in-list
+                          (compute-off-path-proxy-candidates
+                           (car home) (cdr home) (car natural) (cdr natural)
+                           (car enemy) (cdr enemy) (car enemy-natural) (cdr enemy-natural)
+                           #:map-grids grids #:expansion-pads (if (list? pads) pads '())
+                           #:require-east-addon? (and (memq 'barracks buildings) #t)))]
+                     #:when (sc2-ground-bfs-dist-at bfs (car pt) (cdr pt)))
+           pt)]))
+    (hash-set! state 'proxy-xy-used-bfs? #t)
+    ;; Newly revealed creep can invalidate a wall before the first Pylon.
+    ;; Keep the movement target stable for Probes already on their way.
+    (when (and pt (null? (tags state 'dispatched-proxy-builder-tags)))
+      (hash-set! state 'proxy-xy pt))))
 
 (define (tags state key)
   (define ids (hash-ref state key '()))

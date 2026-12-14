@@ -254,8 +254,72 @@
   (check-equal? (ledger-request-count (ledger-reservation-req res-ar2)) 2))
 
 ;; =============================================================================
-;; 2. Single Dead Proxy Probe Resilience (#5187628)
+;; 2. Proxy staging, construction and single-builder replacement (#5187628)
 ;; =============================================================================
+(define (check-cannon-rush profile enemy [minerals '()])
+  (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile profile))
+  (define (creep x y)
+    (if (and (eq? enemy 'Zerg) (<= (+ (sqr (- x 134.5)) (sqr (- y 160.5))) 49)) 1 0))
+  (define grids
+    (hash 'width 192 'height 192 'placement-ref (lambda (x y) 1)
+          'pathing-ref (lambda (x y) 1) 'height-ref (lambda (x y) 128)))
+  (define (building id sym x y)
+    (hash 'id id 'type sym 'x x 'y y 'build-progress 1.0))
+  (define (tick f funds buildings)
+    (define target (rt-cheese-proxy-xy rt))
+    (define result
+      (step-live-bot-runtime!
+       rt
+       (hash 'frame f 'race 'Protoss 'enemy-race enemy 'minerals funds 'gas 0
+             'supply-used (if (< f 1100) 13 17) 'supply-cap 23
+             'map-grids (if (< f 1100) grids (hash-set grids 'creep-ref creep))
+             'our-ground-bfs (and (> f 0) (lambda (x y) (+ x y)))
+             'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0
+             'enemy-x 160.0 'enemy-y 160.0
+             'enemy-natural-x (if (zero? f) 145.0 134.5)
+             'enemy-natural-y (if (zero? f) 145.0 160.5)
+             'mineral-patches minerals
+             'expansion-pads (if (zero? f) '() '((134.5 . 160.5)))
+             'ally-buildings (cons (building 401 'nexus 32.0 32.0) buildings)
+             'ally-units
+             (for/list ([id (in-range 500 517)])
+               (define pt (if (and target (memv id (hash-ref (rt-cheese-state rt) 'proxy-worker-tags '())))
+                              target '(32.0 . 32.0)))
+               (hash 'id id 'type 'probe 'x (car pt) 'y (cdr pt) 'hp 20 'shield 20)))))
+    (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+  (for ([f '(0 4 404 408 412 416 420)]) (tick f 0 '()))
+  (define (dist a b) (sqrt (+ (sqr (- (car a) (car b))) (sqr (- (cdr a) (cdr b))))))
+  (define enemy-nat '(134.5 . 160.5))
+  (define staged (rt-cheese-proxy-xy rt))
+  (check-true (< (dist staged enemy-nat) 13.5))
+  (define (first-order start funds bs ability)
+    (for*/first ([f (in-range start (+ start 128) 4)] [cmd (in-list (tick f funds bs))]
+                 #:when (= ability (fairplay-unit-cmd-ability-id cmd)))
+      (cons (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))))
+  (define home (list (building 402 'pylon 39.0 33.0) (building 403 'forge 40.5 36.5)))
+  (define pylon (first-order 1200 100 home 881))
+  (check-true (pair? pylon))
+  (when (eq? enemy 'Protoss) (check-equal? pylon staged))
+  (define cannon (first-order 1700 150 (cons (building 404 'pylon (car pylon) (cdr pylon)) home) 887))
+  (check-true (pair? cannon))
+  (for* ([pt (in-list (list pylon cannon))] [dx '(-1 0)] [dy '(-1 0)])
+    (check-equal? (creep (+ (car pt) dx) (+ (cdr pt) dy)) 0))
+  (check-true (or (<= (dist cannon enemy-nat) 9.5)
+                  (for/or ([m (in-list minerals)])
+                    (<= (dist cannon (cons (hash-ref m 'x) (hash-ref m 'y))) 7.0))))
+  (check-true (<= 2.0 (dist pylon cannon) 6.0)))
+
+(test-case "PvP Cannon threatens the expansion after deferred terrain analysis"
+  (check-cannon-rush 'pvp-cannon-rush 'Protoss))
+
+(test-case "The reserved PvP Pylon site is buildable beside the enemy mineral line"
+  (check-cannon-rush 'pvp-cannon-rush 'Protoss
+                     (for/list ([id (in-naturals 600)] [dx (in-range -6 7 2)])
+                       (hash 'id id 'x (+ 134.5 dx) 'y 167.5))))
+
+(test-case "PvZ avoids newly revealed creep while keeping the Hatchery in range"
+  (check-cannon-rush 'pvz-cannon-rush 'Zerg))
+
 (test-case "Proxy SCVs leave on schedule before funding and build with the same workers"
   (define rt (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvt-proxy-2rax-reaper))
   (define grids
@@ -268,7 +332,7 @@
        rt
        (hash 'frame f 'race 'Terran 'enemy-race 'Terran
              'minerals (if funded? 160 0) 'gas 0 'supply-used (if funded? 15 13) 'supply-cap (if funded? 23 15)
-             'map-grids grids 'our-ground-bfs (lambda (x y) (and (> x y) (+ x y)))
+             'map-grids grids 'our-ground-bfs (and (> f 0) (lambda (x y) (and (> x y) (+ x y))))
              'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
              'ally-buildings
              (cons (hash 'id 401 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
