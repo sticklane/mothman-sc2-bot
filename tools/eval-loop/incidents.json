@@ -1,0 +1,5 @@
+[
+ {"id":"ling-runby","scenario":"sc2-econ-e04-6ling-runby-mineral-defense","control":"sc2-econ-e01-probe-harass-mineral-defense","origin":"historical dummy loss","status":"active"},
+ {"id":"pvp-hold","scenario":"sc2-pvp-m02-shield-battery-overcharge-hold","control":"sc2-pvp-m01-blink-immortal-disruptor-skirmish","origin":"historical dummy loss","status":"active"},
+ {"id":"incomplete-wall","scenario":"sc2-pvz-m02-speedling-flood-incomplete-wall-hold","control":"sc2-real-p12-12pool-probe-zealot-mineral-hold","origin":"historical dummy loss","status":"active"}
+]

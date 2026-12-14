@@ -1,0 +1,240 @@
+"""Read offline SC2 tactical duel reports and compare observed fixtures."""
+
+import hashlib
+import json
+from pathlib import Path
+
+WINNERS = {
+    "dummy": {"Mothman": "win", "MicroDummy": "loss", "Draw": "draw"},
+    "self": {"Mothman-P1": "win", "Mothman-P2": "loss", "Draw": "draw"},
+}
+POINTS = {"loss": 0.0, "draw": 0.5, "win": 1.0}
+RACES = ("Protoss", "Terran", "Zerg")
+WIN_TYPES = (
+    "ko",
+    "points",
+    "draw",
+    "escape_jump_pass",
+    "econ_pass",
+    "econ_fail",
+    "runby_pass",
+    "runby_fail",
+    "non_combat_pass",
+    "non_combat_fail",
+)
+REQUIRED_FIXTURE = (
+    "race",
+    "enemy_race",
+    "category",
+    "scoring_mode",
+    "terrain",
+    "p1_spec",
+    "p2_spec",
+    "p1_start_types",
+    "p2_start_types",
+)
+OPTIONAL_FIXTURE = (
+    "p1_start_cnt",
+    "p2_start_cnt",
+    "p1_upgrades",
+    "p2_upgrades",
+    "applied_p1_upgrade_ids",
+    "applied_p2_upgrade_ids",
+    "allow_macro",
+    "arena_cx",
+    "arena_cy",
+    "p2_bot",
+    "p2_worker_micro",
+    "p1_minerals_target",
+    "p1_vespene_target",
+    "p1_starter_buildings_actual",
+    "pass_net_econ_min",
+    "pass_kite_kills_min",
+    "pass_workers_killed_min",
+    "expected_abilities",
+    "min_expected_casts",
+    "requires_5014",
+    "non_combat_objective",
+    "effective_map",
+    "scenario_sha256",
+)
+METRICS = (
+    "trade_ratio",
+    "win_margin",
+    "p1_lost_val",
+    "p2_lost_val",
+    "net_econ_score",
+    "pass_net_econ_min",
+    "workers_lost",
+    "mining_uptime_pct",
+    "runby_score",
+    "enemy_workers_killed",
+    "pass_workers_killed_min",
+    "non_combat_score",
+    "spell_verified",
+    "spell_patch_gated",
+)
+INFRA_ENDINGS = {"timeout", "wall_timeout", "sc2_game_ended", "crash", "error"}
+
+
+def _label(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _read_report(path):
+    path = Path(path)
+    data = path.read_bytes()
+    report = json.loads(data)
+    if not isinstance(report, dict) or report.get("mode") != "duel":
+        raise ValueError(f"{path}: expected an arena duel report")
+    if report.get("opponent_mode") not in ("dummy", "self"):
+        raise ValueError(f"{path}: unrecognized opponent mode")
+    for key in ("engine", "map"):
+        if not _label(report.get(key)):
+            raise ValueError(f"{path}: missing {key}")
+    rows = report.get("scenarios")
+    if not isinstance(rows, list):
+        raise TypeError(f"{path}: scenarios must be a list")
+    index = {}
+    for row in rows:
+        if not isinstance(row, dict) or not _label(row.get("id")):
+            raise ValueError(f"{path}: scenario entry lacks an ID")
+        sid = row["id"]
+        if sid in index:
+            raise ValueError(f"{path}: duplicate scenario {sid}")
+        index[sid] = row
+    summary = report.get("summary")
+    if (
+        isinstance(summary, dict)
+        and "total" in summary
+        and summary["total"] != len(index)
+    ):
+        raise ValueError(f"{path}: summary total differs from scenario count")
+    provenance = {
+        key: report.get(key)
+        for key in ("engine", "map", "opponent_mode", "rev_id", "commit_id")
+    }
+    provenance.update(path=str(path.resolve()), sha256=hashlib.sha256(data).hexdigest())
+    return report, index, provenance
+
+
+def _verdict(report, row):
+    if row is None:
+        return "missing", "scenario absent"
+    if report.get("debug_errors") or report.get("error"):
+        return "fault", "arena report contains runner errors"
+    if row.get("opponent_mode", report["opponent_mode"]) != report["opponent_mode"]:
+        return "fault", "scenario opponent mode disagrees with report"
+    for key in ("race", "enemy_race"):
+        if row.get(key) not in RACES:
+            return "fault", f"unknown {key.replace('_', ' ')}"
+    ending = row.get("end_reason")
+    win_type = row.get("win_type")
+    if (
+        row.get("error")
+        or row.get("timed_out")
+        or (isinstance(ending, str) and ending in INFRA_ENDINGS)
+        or win_type in ("timeout", "error")
+    ):
+        return "fault", "arena scenario ended with a runner fault"
+    winner = row.get("winner")
+    result = (
+        WINNERS[report["opponent_mode"]].get(winner)
+        if isinstance(winner, str)
+        else None
+    )
+    if not result or win_type not in WIN_TYPES or not _label(ending):
+        return "fault", "missing or unrecognized arena verdict"
+    if (
+        (win_type == "draw") != (result == "draw")
+        or (win_type.endswith("_pass") and result != "win")
+        or (win_type.endswith("_fail") and result != "loss")
+    ):
+        return "fault", "contradictory arena verdict"
+    details = f"{result} by {win_type.replace('_', ' ')} ({ending.replace('_', ' ')})"
+    score, minimum = row.get("net_econ_score"), row.get("pass_net_econ_min")
+    if isinstance(score, (int, float)) and isinstance(minimum, (int, float)):
+        details += f", net economy {score:g}/{minimum:g}"
+        if isinstance(row.get("workers_lost"), int):
+            details += f", workers lost {row['workers_lost']}"
+    elif isinstance(row.get("trade_ratio"), (int, float)):
+        details += f", trade {row['trade_ratio']:g}x"
+    return result, details
+
+
+def _difference(report, row, base_report, base_row):
+    for key in ("engine", "map", "opponent_mode", "map_sha256", "catalog_sha256"):
+        if report.get(key) != base_report.get(key):
+            return f"report {key} differs"
+    for arm, doc in (("candidate", report), ("baseline", base_report)):
+        if not any(_label(doc.get(key)) for key in ("commit_id", "rev_id")):
+            return f"{arm} revision provenance missing"
+    if report["opponent_mode"] == "self" and (
+        report.get("commit_id") or report.get("rev_id")
+    ) != (base_report.get("commit_id") or base_report.get("rev_id")):
+        return "self-play opponent changes with revision"
+    for key in REQUIRED_FIXTURE:
+        if not row.get(key) or not base_row.get(key):
+            return f"scenario {key} missing"
+    for key in REQUIRED_FIXTURE + OPTIONAL_FIXTURE:
+        if row.get(key) != base_row.get(key):
+            return f"scenario {key} differs"
+    return None
+
+
+def summarize(path, baseline=None):
+    """Return per-scenario diagnostics and P1 points deltas (win 1, draw .5, loss 0).
+
+    A baseline enables comparisons on the union of IDs. Missing or faulty arms
+    have no delta. Legacy reports permit observed fixture matching, which cannot
+    attest catalog or map bytes unless the producer provides their hashes.
+    """
+    report, rows, provenance = _read_report(path)
+    base_report, base_rows, base_provenance = (
+        _read_report(baseline) if baseline is not None else (None, {}, None)
+    )
+    summaries = []
+    for sid in rows.keys() | base_rows.keys():
+        row, base_row = rows.get(sid), base_rows.get(sid)
+        metadata = row if row is not None else base_row
+        result, diagnostic = _verdict(report, row)
+        base_result = None
+        delta = None
+        comparison = "no baseline"
+        if base_report is not None:
+            base_result, base_diagnostic = _verdict(base_report, base_row)
+            if result not in POINTS:
+                comparison = f"candidate {result}"
+            elif base_result not in POINTS:
+                comparison = f"baseline {base_result}: {base_diagnostic}"
+            else:
+                difference = _difference(report, row, base_report, base_row)
+                if difference:
+                    comparison = difference
+                else:
+                    comparison = "comparable observed fixture"
+                    delta = POINTS[result] - POINTS[base_result]
+            diagnostic += f" | {comparison}"
+        summaries.append(
+            {
+                "id": sid,
+                "race": metadata.get("race"),
+                "enemy_race": metadata.get("enemy_race"),
+                "category": metadata.get("category"),
+                "source": metadata.get("source"),
+                "origin_match_id": metadata.get("origin_match_id"),
+                "patterns": metadata.get("patterns", []),
+                "scoring_mode": metadata.get("scoring_mode"),
+                "result": result,
+                "baseline_result": base_result,
+                "delta": delta,
+                "diagnostic": diagnostic,
+                "comparison": comparison,
+                "metrics": {
+                    key: row[key] for key in METRICS if row is not None and key in row
+                },
+                "provenance": provenance,
+                "baseline_provenance": base_provenance,
+            }
+        )
+    return sorted(summaries, key=lambda item: item["id"])

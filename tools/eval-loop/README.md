@@ -1,0 +1,68 @@
+# Local evaluation scheduler
+
+The scheduler runs paired local matches, tactical drills, and headless simulations against a frozen control and candidate. Install it into the arena and run it there. The paths in the scheduler and user service assume the default arena layout.
+
+## Prerequisites
+
+- Linux with Python 3.10 or newer, Bash, Racket and `raco`, Git and `tar`. The host service also uses systemd user services and `flock`.
+- The bot checkout at `~/repos/mothman-sc2-bot` and an existing `~/sc2-local-arena` with its bot roster and packages, maps, and Python replay libraries.
+- Podman and a local copy of `docker.io/aiarena/arenaclient-combined:v0.8.0` for SC2 lanes. The bot checkout needs its portable Racket runtime under `ladder/.cache/racket_runtime` and its portable configuration under `ladder/.cache/portable-etc`.
+- Space for snapshots, logs, and replays. The scheduler stops admitting new work below 40 GiB free.
+
+## Install or update
+
+From the bot checkout containing this package, run:
+
+```sh
+python3 -B tools/eval-loop/install.py
+```
+
+The installer copies an explicit list of source, configuration, and service files into `~/sc2-local-arena/eval-loop`. It leaves runtime state, input data, and reports in place. An installation with differing files reports their names before copying anything. Review the differences before running `install.py --update`, which authorizes replacement of those allowlisted files, including any edited policy and incident configuration. Drain and stop the installed scheduler before updating source or policy. See [RUNBOOK.md](RUNBOOK.md) for the service and foreground controls.
+
+## Create the pinned control archive
+
+Reuse an existing `~/sc2-local-arena/eval-loop/runtime/base-ec090125` created from commit `ec090125`. For a fresh arena, run the following in Bash. Jujutsu handles normal version control. Use Git for this archive because Jujutsu has no archive command.
+
+```bash
+(
+  set -euo pipefail
+  repo="$HOME/repos/mothman-sc2-bot"
+  runtime="$HOME/sc2-local-arena/eval-loop/runtime"
+  base="$runtime/base-ec090125"
+
+  mkdir -p "$runtime"
+  if [[ -e "$base" || -L "$base" ]]; then
+    printf 'Pinned base already exists at %s\n' "$base" >&2
+    exit 1
+  fi
+
+  stage=$(mktemp -d "$runtime/.base-ec090125.XXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  git -C "$repo" archive --format=tar ec090125 -- \
+    bots builds compiler config.json data info.rkt ladder lib main.rkt \
+    run.py sc-bot scripts sim tools | tar -xf - -C "$stage"
+
+  mkdir -p "$stage/ladder/.cache"
+  cp -a -- "$repo/ladder/.cache/racket_runtime" \
+    "$repo/ladder/.cache/portable-etc" "$stage/ladder/.cache/"
+  test -x "$stage/ladder/.cache/racket_runtime/bin/racket"
+  test -f "$stage/ladder/.cache/portable-etc/config.rktd"
+  mv -T -- "$stage" "$base"
+)
+```
+
+The archive supplies the pinned source and control ZIPs. The portable runtime and configuration are host prerequisites. The candidate comes from the live checkout, and the scheduler writes frozen copies to the arena snapshot directory.
+
+## Optional reference data
+
+Place a prepared professional reference JSONL at `~/sc2-local-arena/eval-loop/inputs/reference.jsonl` for the professional comparison section of local reviews. If you have the historical `inputs/legacy.jsonl`, a matching `archetypes.json`, and the original replay files referenced in those inputs, you can generate it with `python3 -B reference.py` from the installed directory. This command regenerates the reference file. Simulation and paired comparisons can run without this reference. Check the attempt's `report_error.json` if optional review generation fails.
+
+## Run the installed scheduler
+
+```sh
+cd ~/sc2-local-arena/eval-loop
+./start-host.sh
+python3 -B scheduler.py status
+```
+
+For a foreground session, run `python3 -B scheduler.py run` from that directory. Launch the scheduler and its workers from the installed arena directory. See the [runbook](RUNBOOK.md) for admission controls, log paths, and the monitor.

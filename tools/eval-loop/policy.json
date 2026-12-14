@@ -1,0 +1,16 @@
+{
+  "epoch": "local-1",
+  "anchors": ["early-rush-defense", "runby-defense", "kiting-concave", "regression"],
+  "routes": {
+    "macro|econ|builds|plan/": ["early-rush-defense","ability-mastery","runby-defense"],
+    "fairplay|camera|selection|wire|protobuf": ["kiting-concave","spellcasters","runby-defense","non-combat"],
+    "transport|nydus|drop": ["transport-nydus","runby-offense"],
+    "perception|opponent-world|scout|detect": ["detection-snipe","high-ground-ramp","air-superiority"],
+    "tactics|combat|squad": ["flank-surround","burrow-micro","capital-endgame","stalker-blink"],
+    "bot-runtime|neural|engine/": ["ability-mastery","detection-snipe","runby-offense","spellcasters"]
+  },
+  "slots": ["P","T","Z","PC","TC","ZC","X","XC","P","T","Z","PC"],
+  "confirmation_opponents": ["ModBotNewBuilds","VeTerran-revived","Clicadinha"],
+  "confirmation_maps": ["IncorporealAIE_v4","LeyLinesAIE_v3","MagannathaAIE_v2"],
+  "rotating_drills": 3
+}

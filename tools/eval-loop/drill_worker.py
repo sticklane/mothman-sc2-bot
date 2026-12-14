@@ -1,0 +1,313 @@
+"""Run one rotating tactical shard against a frozen bot snapshot."""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from tactics import summarize
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_PLAN = HERE / "breadth" / "drills.json"
+DEFAULT_MAP = "AcropolisAIE.SC2Map"
+DEFAULT_IMAGE = "docker.io/aiarena/arenaclient-combined:v0.8.0"
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def object_digest(value):
+    return digest(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+
+def write_json(path, value):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    temporary.replace(path)
+
+
+def prepare(snapshot, arena, plan_path, catalog_path, shard, image, ids_path=None):
+    if shard < 0:
+        raise ValueError("shard must be nonnegative")
+    runner = snapshot / "tools" / "sc2-tactics-arena.py"
+    if not runner.is_file():
+        raise ValueError(f"snapshot arena runner is missing: {runner}")
+    data = catalog_path.read_bytes()
+    records = json.loads(data)["scenarios"]
+    catalog = {row["id"]: row for row in records}
+    if len(catalog) != len(records):
+        raise ValueError("catalog contains duplicate scenario IDs")
+    if ids_path is not None:
+        plan = load(ids_path)
+        selected_ids = plan["scenario_ids"]
+        shard_index, shard_count = None, None
+    else:
+        plan = load(plan_path)
+        if digest(data) != plan["catalog_sha256"]:
+            raise ValueError(
+                "catalog differs from the shard plan; supply its pinned file via --catalog"
+            )
+        shards = plan["shards"]
+        if not shards or any(
+            not isinstance(group, list) or not group for group in shards
+        ):
+            raise ValueError("shard plan is empty or contains an empty shard")
+        planned = [sid for group in shards for sid in group]
+        if len(planned) != len(catalog) or set(planned) != set(catalog):
+            raise ValueError(
+                "shard plan must assign each catalog scenario exactly once"
+            )
+        shard_count = len(shards)
+        shard_index = shard % shard_count
+        selected_ids = shards[shard_index]
+    if (
+        not isinstance(selected_ids, list)
+        or not selected_ids
+        or any(not isinstance(sid, str) or sid not in catalog for sid in selected_ids)
+        or len(selected_ids) != len(set(selected_ids))
+    ):
+        raise ValueError(
+            "selected scenario IDs must be nonempty, unique and present in the catalog"
+        )
+    selected = {sid: catalog[sid] for sid in selected_ids}
+    map_names = {row.get("map") or DEFAULT_MAP for row in selected.values()} | {
+        DEFAULT_MAP
+    }
+    map_digests = {}
+    for name in sorted(map_names):
+        maps_dir = arena / "maps"
+        if Path(name).name != name:
+            raise ValueError(f"invalid map name: {name}")
+        map_digests[name] = digest((maps_dir / name).read_bytes())
+    meta_path = snapshot / ".snapshot_meta.json"
+    metadata = load(meta_path) if meta_path.is_file() else {}
+    return (
+        {
+            "snapshot": str(snapshot),
+            "snapshot_revision": {
+                key: metadata.get(key) for key in ("rev_id", "commit_id")
+            },
+            "runner_sha256": digest(runner.read_bytes()),
+            "catalog_sha256": digest(data),
+            "plan_sha256": object_digest(plan),
+            "image": image,
+            "opponent_mode": "dummy",
+            "step_size": 4,
+            "map_sha256": map_digests,
+            "requested_shard": shard if ids_path is None else None,
+            "shard_index": shard_index,
+            "shard_count": shard_count,
+            "selection": "targeted" if ids_path is not None else "breadth",
+            "scenario_ids": list(selected),
+        },
+        selected,
+        data,
+    )
+
+
+def run(snapshot, out, arena, manifest, selected, catalog_data):
+    if out == arena or not out.is_relative_to(arena):
+        raise ValueError(
+            "live output must be in a dedicated directory under the arena directory"
+        )
+    if out.is_relative_to(snapshot):
+        raise ValueError("output directory must be outside the snapshot")
+    if not any(manifest["snapshot_revision"].values()):
+        raise ValueError("live worker requires a revision-attributed snapshot")
+    out.mkdir(parents=True, exist_ok=True)
+    manifest_path = out / "manifest.json"
+    if any(out.iterdir()):
+        raise ValueError(f"output directory must be empty: {out}")
+    with manifest_path.open("x", encoding="utf-8") as handle:
+        manifest["status"] = "running"
+        json.dump(manifest, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+    try:
+        catalog = out / "catalog.json"
+        catalog.write_bytes(catalog_data)
+        raw_report = out / "arena.raw.json"
+        report = out / "arena.json"
+        stream_dir = out / "stream"
+        stream_dir.mkdir()
+        stream = stream_dir / "scenarios.jsonl"
+        command = [
+            sys.executable,
+            str(snapshot / "tools" / "sc2-tactics-arena.py"),
+            "--mode",
+            "duel",
+            "--opponent",
+            "dummy",
+            "--suite",
+            "all",
+            "--scenario-ids",
+            ",".join(selected),
+            "--workers",
+            "1",
+            "--step-size",
+            str(manifest["step_size"]),
+            "--map",
+            DEFAULT_MAP,
+            "--image",
+            manifest["image"],
+            "--repo-dir",
+            str(snapshot),
+            "--arena-dir",
+            str(arena),
+            "--maps-dir",
+            str(arena / "maps"),
+            "--scenarios",
+            str(catalog),
+            "--out",
+            str(raw_report),
+            "--stream-jsonl",
+            str(stream),
+            "--save-replays-dir",
+            str(out / "replays"),
+        ]
+        manifest["command"] = command
+        write_json(manifest_path, manifest)
+        if shutil.which("podman") is None:
+            raise ValueError("Podman executable is unavailable")
+        with (out / "runner.log").open("w", encoding="utf-8") as log:
+            completed = subprocess.run(
+                command,
+                check=False,
+                cwd=out,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            )
+        manifest["runner_returncode"] = completed.returncode
+        if completed.returncode:
+            raise ValueError(
+                f"arena runner exited {completed.returncode}; see runner.log"
+            )
+        result = load(raw_report)
+        if not isinstance(result, dict) or not isinstance(
+            result.get("scenarios"), list
+        ):
+            raise TypeError("malformed arena report")
+        if (
+            result.get("opponent_mode") != manifest["opponent_mode"]
+            or result.get("map") != DEFAULT_MAP
+        ):
+            raise ValueError(
+                "arena report describes a different opponent mode or default map"
+            )
+        for key, value in manifest["snapshot_revision"].items():
+            if value and result.get(key) != value:
+                raise ValueError(f"arena revision disagrees with snapshot {key}")
+        for name, expected in manifest["map_sha256"].items():
+            if digest((arena / "maps" / name).read_bytes()) != expected:
+                raise ValueError(f"map changed during the run: {name}")
+        result["catalog_sha256"] = manifest["catalog_sha256"]
+        result["map_sha256"] = manifest["map_sha256"][DEFAULT_MAP]
+        for row in result["scenarios"]:
+            sid = row["id"]
+            if sid not in selected:
+                raise ValueError(f"unexpected scenario in report: {sid}")
+            spec = selected[sid]
+            for field, expected in (
+                ("race", spec["our_race"]),
+                ("enemy_race", spec["enemy_race"]),
+                ("category", spec["category"]),
+            ):
+                if row.get(field) != expected:
+                    raise ValueError(
+                        f"scenario {sid} has a different {field} from the plan"
+                    )
+            effective_map = spec.get("map") or DEFAULT_MAP
+            row["effective_map"] = effective_map
+            row["scenario_sha256"] = object_digest(
+                {
+                    "spec": spec,
+                    "map_sha256": manifest["map_sha256"][effective_map],
+                    "image": manifest["image"],
+                    "step_size": manifest["step_size"],
+                }
+            )
+        write_json(report, result)
+        diagnostics = summarize(report)
+        write_json(out / "diagnostics.json", diagnostics)
+        manifest["missing_scenarios"] = sorted(
+            set(selected) - {row["id"] for row in diagnostics}
+        )
+        manifest["fault_scenarios"] = sorted(
+            row["id"] for row in diagnostics if row["result"] == "fault"
+        )
+        manifest["report_sha256"] = digest(report.read_bytes())
+        manifest["status"] = (
+            "partial"
+            if manifest["missing_scenarios"] or manifest["fault_scenarios"]
+            else "complete"
+        )
+        return 2 if manifest["status"] == "partial" else 0
+    except (OSError, ValueError, KeyError, TypeError, KeyboardInterrupt) as error:
+        manifest["status"] = "failed"
+        manifest["error"] = str(error) or "interrupted"
+        print(manifest["error"], file=sys.stderr)
+        return 130 if isinstance(error, KeyboardInterrupt) else 1
+    finally:
+        write_json(manifest_path, manifest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", type=Path)
+    parser.add_argument("outdir", type=Path)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--shard", type=int, help="zero-based rotation index")
+    selection.add_argument(
+        "--ids", type=Path, help="targeted plan with a scenario_ids list"
+    )
+    parser.add_argument("--arena-dir", type=Path, default=HERE.parent)
+    parser.add_argument(
+        "--plan",
+        type=Path,
+        default=DEFAULT_PLAN,
+        help="breadth plan with catalog_sha256 and shards",
+    )
+    parser.add_argument("--catalog", type=Path, help="catalog pinned by the shard plan")
+    parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="verify inputs and print the selected fixtures",
+    )
+    args = parser.parse_args()
+    snapshot = args.snapshot.resolve()
+    arena = args.arena_dir.resolve()
+    catalog = args.catalog or snapshot / "tools" / "arena-scenarios.json"
+    try:
+        manifest, selected, data = prepare(
+            snapshot,
+            arena,
+            args.plan,
+            catalog,
+            args.shard or 0,
+            args.image,
+            args.ids,
+        )
+        if args.plan_only:
+            print(json.dumps(manifest, indent=2, sort_keys=True))
+            return 0
+        return run(snapshot, args.outdir.resolve(), arena, manifest, selected, data)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

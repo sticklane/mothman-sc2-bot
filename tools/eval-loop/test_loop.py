@@ -1,0 +1,83 @@
+import unittest
+from pathlib import Path
+
+from loop import HOME, compare, plan, read
+
+
+class LoopTests(unittest.TestCase):
+    @unittest.skipUnless(
+        (HOME.parent / "bots/roster.json").is_file(), "needs local arena roster"
+    )
+    def test_rotation(self):
+        def make(n, path):
+            return plan(
+                Path.home() / "repos/mothman-sc2-bot",
+                HOME.parent,
+                [path],
+                n,
+                read(HOME / "policy.json"),
+                read(HOME / "incidents.json"),
+            )
+
+        a = make(0, "lib/macro/econ.rkt")
+        b = make(1, "lib/tactics/transport.rkt")
+        self.assertEqual(a, make(0, "lib/macro/econ.rkt"))
+        self.assertEqual(a["screen"]["matches"][:3], b["screen"]["matches"][:3])
+        self.assertNotEqual(a["screen"], b["screen"])
+        for i in read(HOME / "incidents.json"):
+            if i["status"] == "active":
+                for x in [a, b]:
+                    self.assertTrue(
+                        {i["scenario"], i["control"]}
+                        <= set(x["drills"]["scenario_ids"])
+                    )
+        self.assertFalse(
+            {r["opponent"] for r in a["screen"]["matches"]}
+            & {r["opponent"] for r in a["confirm"]["matches"]}
+        )
+        self.assertEqual(len(a["confirm"]["matches"]), 24)
+
+    def test_compare(self):
+        def arm(seed=3, **kwargs):
+            m = {
+                "bot1": "A",
+                "bot2": "B",
+                "map": "M",
+                "random_seed": seed,
+                "p1_start_xy": [1, 2],
+                "p2_start_xy": [3, 4],
+                "bot2_race": "P",
+                "our_telemetry": {"actual_race_played": "Zerg"},
+                "game_steps": 100,
+                "raw_result": "Player1Win",
+                "exit_code": 0,
+            }
+            return {
+                "image": "image",
+                "max_game_time": 200,
+                "max_frame_time": 0,
+                "timeout_sec": 20,
+                "mothman_mode": "zip",
+                "concurrency": 1,
+                "matches": [{**m, **kwargs}],
+            }
+
+        self.assertEqual(compare(arm(), arm(raw_result="Player2Win"))["delta"], -1)
+        for b in [
+            arm(4),
+            arm(p1_start_xy=[3, 4]),
+            arm(game_steps=200),
+            arm(timed_out=True),
+            arm(raw_result="Player1Crash"),
+            arm(our_telemetry={}),
+        ]:
+            self.assertEqual(compare(arm(), b)["valid"], 0)
+        b = arm()
+        b["matches"] *= 2
+        self.assertEqual(compare(arm(), b)["valid"], 0)
+        with self.assertRaises(ValueError):
+            compare(arm(), dict(arm(), image="other"))
+
+
+if __name__ == "__main__":
+    unittest.main()

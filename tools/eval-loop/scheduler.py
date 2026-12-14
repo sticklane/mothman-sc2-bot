@@ -1,0 +1,297 @@
+"""Single-writer local evaluator. Keep state across restarts, separate CPU and SC2 admission."""
+
+import argparse
+import fcntl
+import json
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import traceback
+from datetime import UTC, datetime
+from pathlib import Path
+
+from freeze import ARENA, BASE, REPO, ROOT, daemon, freeze
+from loop import HOME, digest, read
+from pair import make_plan, save
+
+STATE = HOME / "runtime"
+STATUS = STATE / "status.json"
+LANES = {
+    "cpu": ["macro", "histogram"],
+    "sc2": ["target", "screen", "drill", "external", "attack", "defense", "confirm"],
+}
+IMAGE = "docker.io/aiarena/arenaclient-combined:v0.8.0"
+
+
+def utc():
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def admission():
+    native = daemon(BASE)
+    rt = native.detect_container_runtime()
+    if not rt:
+        return "container runtime unavailable"
+    for args in (["ps", "-q"], ["image", "inspect", IMAGE]):
+        try:
+            proc = subprocess.run(
+                [rt, *args],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=12,
+            )
+            if proc.returncode:
+                return proc.stderr.strip()[-350:] or "runtime probe failed"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return str(exc)
+    if native.count_active_sc2_containers(rt):
+        return "another SC2 container is active"
+    return ""
+
+
+def choose(pool, state, now):
+    jobs = state["jobs"]
+    revision = state["revision"]
+
+    def due(k):
+        j = jobs.get(k, {})
+        if j.get("retry", 0) > now and j.get("target") == revision:
+            return False
+        if k == "confirm":
+            return state.get("confirm") == revision and j.get("confirmed") != revision
+        if k in ("screen", "target") and j.get("revision") == revision:
+            return False
+        return not (
+            pool == "cpu"
+            and j.get("revision") == revision
+            and now - j.get("finished", 0) < 3600
+        )
+
+    return min(
+        (k for k in LANES[pool] if due(k)),
+        key=lambda k: jobs.get(k, {}).get("started", 0),
+        default=None,
+    )
+
+
+def event(kind, **data):
+    with (STATE / "events.jsonl").open("a") as log:
+        print(json.dumps(dict(time=utc(), event=kind, **data)), file=log)
+
+
+def refresh(state, base):
+    candidate = freeze(REPO)
+    revision = digest(
+        [
+            base.name,
+            candidate.name,
+            read(HOME / "policy.json"),
+            read(HOME / "incidents.json"),
+            read(ARENA / "bots/roster.json"),
+            sorted(
+                (p.name, p.stat().st_mtime_ns)
+                for p in (ARENA / "maps").glob("*.SC2Map")
+            ),
+        ]
+    )[:20]
+    block = state["jobs"].get("screen", {}).get("count", 0)
+    plan = STATE / "plans" / f"{revision}-{block}"
+    if not (plan / "ready").exists():
+        make_plan(base, candidate, plan, block)
+        (plan / "ready").touch()
+        event("planned", revision=revision, candidate=candidate.name, block=block)
+    state.update(
+        revision=revision,
+        baseline=base.name,
+        candidate=candidate.name,
+        plan=str(plan),
+        intake_error=None,
+    )
+
+
+def launch(pool, lane, state, lock):
+    job = state["jobs"].setdefault(lane, {})
+    n = job.get("count", 0)
+    if job.get("target") != state["revision"]:
+        job.update(failures=0, retry=0)
+        if lane == "confirm":
+            n = 0
+    path = STATE / "runs" / f"{time.time_ns()}-{lane}"
+    path.mkdir(parents=True)
+    meta = dict(
+        lane=lane,
+        number=n,
+        path=str(path),
+        start=time.time(),
+        **{k: state[k] for k in ["revision", "baseline", "candidate", "plan"]},
+    )
+    save(path / "job.json", meta)
+    with (path / "worker.log").open("w") as log:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-Bu",
+                str(HOME / "pair.py"),
+                lane,
+                ROOT / meta["baseline"],
+                ROOT / meta["candidate"],
+                path,
+                str(n),
+                meta["plan"],
+            ],
+            cwd=HOME,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            pass_fds=(lock.fileno(),),
+        )
+    state["active"][pool] = meta
+    job.update(started=meta["start"], target=meta["revision"])
+    event("started", **meta)
+    return proc
+
+
+def finish(state, pool, code):
+    meta = state["active"].pop(pool)
+    lane = meta["lane"]
+    job = state["jobs"][lane]
+    out = STATE / meta["path"]
+    done = code == 0 and (out / "comparison.json").exists()
+    job.update(last=str(out), finished=time.time(), exit_code=code)
+    if done:
+        job.update(
+            count=meta["number"] + 1,
+            revision=meta["revision"],
+            failures=0,
+            retry=0,
+            latest=str(out),
+        )
+        if lane == "confirm" and job["count"] == 6:
+            job["confirmed"] = meta["revision"]
+        if lane == "screen":
+            cmp = read(out / "comparison.json")
+            if (
+                cmp["valid"] == cmp["expected"]
+                and not cmp["faults"]
+                and cmp["delta"] > 0
+            ):
+                state["confirm"] = meta["revision"]
+    else:
+        fails = job.get("failures", 0) + 1
+        job.update(
+            failures=fails, retry=time.time() + min(3600, 60 * 2 ** min(6, fails - 1))
+        )
+    event("completed" if done else "failed", exit_code=code, **meta)
+
+
+def publish(state):
+    save(STATUS, state)
+    try:
+        from health import render
+
+        render(state, LANES, STATE)
+    except Exception:  # noqa: BLE001 - log the fault and keep other lanes alive
+        traceback.print_exc()
+
+
+def run(lock):
+    state = read(STATUS) if STATUS.exists() else {"jobs": {}, "active": {}}
+    for pool in list(state["active"]):
+        path = STATE / state["active"][pool]["path"]
+        finish(state, pool, 0 if (path / "comparison.json").is_file() else -1)
+    live = {}
+    base = freeze(BASE, True)
+    check = probe = 0
+    draining = False
+
+    def stop(*_):
+        nonlocal draining
+        draining = True
+
+    for sig in [signal.SIGINT, signal.SIGTERM]:
+        signal.signal(sig, stop)
+    event("start")
+    while True:
+        now = time.time()
+        for pool, proc in list(live.items()):
+            if proc.poll() is None:
+                continue
+            finish(state, pool, proc.returncode)
+            del live[pool]
+            if pool == "sc2":
+                probe = check = 0
+        draining = draining or (STATE / "stop").exists()
+        paused = (STATE / "pause").exists()
+        state.update(
+            heartbeat=utc(),
+            status="draining" if draining else "paused" if paused else "running",
+        )
+        if draining and not live:
+            break
+        if not paused and not draining:
+            state["disk_blocked"] = shutil.disk_usage(STATE).free < 40 * 1024**3
+            if now >= check and not state["disk_blocked"]:
+                try:
+                    refresh(state, base)
+                except Exception:  # noqa: BLE001 - log the fault and keep other lanes alive
+                    state["intake_error"] = traceback.format_exc()[-1000:]
+                    event("intake_error", error=state["intake_error"])
+                check = now + 60
+            if now >= probe and "sc2" not in live:
+                state["sc2_blocker"] = admission()
+                probe = now + 120
+                state["next_probe"] = probe
+            if not state.get("intake_error") and not state["disk_blocked"]:
+                for pool in LANES:
+                    if pool in live or (pool == "sc2" and state.get("sc2_blocker")):
+                        continue
+                    lane = choose(pool, state, now)
+                    if lane:
+                        live[pool] = launch(pool, lane, state, lock)
+        publish(state)
+        time.sleep(5)
+    state.update(status="stopped", heartbeat=utc())
+    publish(state)
+    event("stop")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["run", "pause", "resume", "stop", "status"])
+    cmd = parser.parse_args().action
+    if HOME != (Path.home() / "sc2-local-arena/eval-loop").resolve():
+        sys.exit("Run the installed scheduler under ~/sc2-local-arena/eval-loop")
+    STATE.mkdir(exist_ok=True)
+    if cmd in ["pause", "stop"]:
+        (STATE / cmd).touch()
+        return
+    if cmd == "resume":
+        (STATE / "pause").unlink(missing_ok=True)
+        return
+    with (STATE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held = True
+        else:
+            held = False
+        if cmd == "status":
+            print(
+                json.dumps(
+                    dict(lock_held=held, **(read(STATUS) if STATUS.exists() else {})),
+                    indent=2,
+                )
+            )
+            return
+        if held:
+            sys.exit("scheduler or worker already active")
+        (STATE / "stop").unlink(missing_ok=True)
+        run(lock)
+
+
+if __name__ == "__main__":
+    main()

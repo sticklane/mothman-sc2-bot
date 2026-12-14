@@ -1,0 +1,16 @@
+[Unit]
+Description=Mothman local paired evaluator
+
+[Service]
+Type=simple
+WorkingDirectory=%h/sc2-local-arena/eval-loop
+ExecStart=/usr/bin/python3 -Bu scheduler.py run
+Restart=on-failure
+RestartSec=60
+KillMode=mixed
+TimeoutStopSec=6h
+Nice=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

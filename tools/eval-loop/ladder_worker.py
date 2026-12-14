@@ -1,0 +1,286 @@
+"""Run one manifest arm through the native SC2 ladder runner using frozen source."""
+
+import hashlib
+import json
+import re
+import shutil
+import sys
+from argparse import ArgumentParser
+from collections import Counter
+from contextlib import contextmanager
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+
+ARENA = Path(__file__).resolve().parents[1]
+LIVE_REPO = Path.home() / "repos/mothman-sc2-bot"
+RUN_ID = "ladder"
+NAME = re.compile(r"[\w][\w .-]*", re.ASCII)
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def _sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _frozen(path):
+    path = Path(path).resolve()
+    if not (path / ".snapshot_meta.json").is_file():
+        raise ValueError(f"Expected a daemon snapshot with .snapshot_meta.json: {path}")
+    return path
+
+
+def _within(path, root):
+    path = path.resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ValueError(f"Missing snapshot file or symlink outside snapshot: {path}")
+    return path
+
+
+def _runner(snapshot):
+    path = _within(snapshot / "tools/run-local-sc2-arena.py", snapshot)
+    spec = spec_from_file_location("_frozen_ladder_runner", path)
+    module = module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _validate_rows(doc, runner):
+    rows = doc.get("matches") if isinstance(doc, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Manifest must have a non-empty matches array")
+    effective = []
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise TypeError(f"Match {i}: expected a match object")
+        for field in ("bot", "opponent", "map"):
+            if not isinstance(row.get(field), str) or not NAME.fullmatch(row[field]):
+                raise ValueError(f"Match {i}: invalid {field}")
+        if row["bot"] not in runner.MOTHMAN_VARIANTS:
+            raise ValueError(f"Match {i}: snapshot does not support {row['bot']}")
+        seed = row.get("random_seed")
+        if type(seed) is not int or not 0 < seed < 2**32:
+            raise ValueError(f"Match {i}: a nonzero explicit uint32 seed is required")
+        if row.get("p1_alias") or row.get("p2_alias"):
+            raise ValueError(
+                f"Match {i}: generated fixture manifests use canonical names"
+            )
+        if (
+            row.get("p2_mode", "zip") != "zip"
+            and row["opponent"] in runner.MOTHMAN_VARIANTS
+        ):
+            raise ValueError(f"Match {i}: frozen Mothman opponents must use ZIP mode")
+        for field in ("cheese_profile", "p2_cheese_profile"):
+            profile = row.get(field)
+            if profile not in (None, "") and (
+                not isinstance(profile, str)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]+", profile)
+            ):
+                raise ValueError(f"Match {i}: invalid {field}")
+        name = row["map"]
+        if name.lower().endswith(".sc2map"):
+            name = name[:-7]
+        fixture = {**row, "p1_mode": "source", "map": name}
+        if row["opponent"] in runner.MOTHMAN_VARIANTS:
+            fixture["p2_mode"] = "zip"
+        effective.append(fixture)
+    keys = {(r["bot"], r["opponent"], r["map"], r["random_seed"]) for r in effective}
+    if len(keys) != len(effective):
+        raise ValueError("Manifest repeats the same bot, opponent, map and seed")
+    return effective
+
+
+def _baseline_zips(baseline, rows, runner):
+    opponents = {
+        r["opponent"] for r in rows if r["opponent"] in runner.MOTHMAN_VARIANTS
+    }
+    if not opponents:
+        return {}
+    if baseline is None:
+        raise ValueError("Mothman opponent fixtures require --baseline SNAPSHOT")
+    pins = {}
+    for bot in sorted(opponents):
+        destination = baseline / "ladder" / f"{bot}.zip"
+        if not destination.is_file():
+            base = runner.MOTHMAN_VARIANTS[bot].get("base_zip")
+            if base:
+                destination = baseline / "ladder" / f"{base}.zip"
+        archive = _within(destination, baseline)
+        pins[bot] = {"path": str(archive), "sha256": _sha(archive)}
+    return pins
+
+
+def _stage_assets(assets, arena, rows, runner):
+    maps = arena / "maps"
+    bots = arena / "bots"
+    maps.mkdir(parents=True)
+    bots.mkdir()
+    roster = assets / "bots/roster.json"
+    shutil.copy2(roster, bots / roster.name)
+    map_pins = {}
+    for name in sorted({r["map"] for r in rows}):
+        path = assets / "maps" / f"{name}.SC2Map"
+        staged = maps / path.name
+        shutil.copy2(path, staged)
+        map_pins[name] = _sha(staged)
+    bot_pins = {}
+    for name in sorted({r["opponent"] for r in rows} - runner.MOTHMAN_VARIANTS.keys()):
+        staged_bot = bots / name
+        shutil.copytree(assets / "bots" / name, staged_bot)
+        files = [
+            (file.relative_to(staged_bot).as_posix(), _sha(file))
+            for file in sorted(staged_bot.rglob("*"))
+            if file.is_file()
+        ]
+        bot_pins[name] = hashlib.sha256(json.dumps(files).encode()).hexdigest()
+    return {
+        "roster_sha256": _sha(bots / roster.name),
+        "maps": map_pins,
+        "opponents": bot_pins,
+    }
+
+
+@contextmanager
+def _native_args(module, args, baseline, pins):
+    original_argv = sys.argv
+    original_stage = module.stage_mothman_cache
+
+    def stage(bot_name, mode, arena_dir, repo_dir, cheese_profile=None):
+        if mode == "zip":
+            if bot_name not in pins:
+                raise ValueError(f"No pinned frozen opponent ZIP for {bot_name}")
+            repo_dir = baseline
+        return original_stage(
+            bot_name, mode, arena_dir, repo_dir, cheese_profile=cheese_profile
+        )
+
+    module.stage_mothman_cache = stage
+    sys.argv = [module.__file__, *args]
+    try:
+        yield
+    finally:
+        sys.argv = original_argv
+        module.stage_mothman_cache = original_stage
+
+
+def run(snapshot, outdir, manifest, *, baseline=None, assets=ARENA, dry_run=False):
+    snapshot = _frozen(snapshot)
+    baseline = _frozen(baseline) if baseline else None
+    outdir, manifest, assets = (Path(p).resolve() for p in (outdir, manifest, assets))
+    protected = [snapshot, LIVE_REPO.resolve()]
+    if baseline:
+        protected.append(baseline)
+    if any(outdir.is_relative_to(root) for root in protected):
+        raise ValueError("Output must be outside the repository and snapshots")
+    runner = _runner(snapshot)
+    manifest_bytes = manifest.read_bytes()
+    rows = _validate_rows(json.loads(manifest_bytes), runner)
+    pins = _baseline_zips(baseline, rows, runner)
+    if not dry_run:
+        _within(snapshot / "ladder/.cache/racket_runtime/bin/racket", snapshot)
+        _within(snapshot / "tools/sc2-match-proxy.py", snapshot)
+        for row in rows:
+            _within(
+                snapshot / runner.MOTHMAN_VARIANTS[row["bot"]]["bot_path"], snapshot
+            )
+    outdir.mkdir(parents=True, exist_ok=True)
+    if any(outdir.iterdir()):
+        raise ValueError(f"Output directory must be empty: {outdir}")
+    arena = outdir / "arena"
+    asset_pins = _stage_assets(assets, arena, rows, runner)
+    match_file = outdir / "matches.json"
+    _write(match_file, {"matches": rows})
+    effective_sha = _sha(match_file)
+    args = [
+        "--repo-dir",
+        str(snapshot),
+        "--arena-dir",
+        str(arena),
+        "--match-file",
+        str(match_file),
+        "--mothman-mode",
+        "source",
+        "--maps",
+        "all",
+        "--run-id",
+        RUN_ID,
+        "--concurrency",
+        "1",
+        "--schedule-order",
+        "sequential",
+        "--timeout-sec",
+        "720",
+    ]
+    if dry_run:
+        args.append("--dry-run")
+    with _native_args(runner, args, baseline, pins):
+        status = runner.main()
+    if status:
+        raise RuntimeError(f"Native ladder runner exited with status {status}")
+    if dry_run:
+        return None
+
+    summary = _read(arena / "runs" / RUN_ID / "summary.json")
+    expected = Counter(
+        (r["bot"], r["opponent"], r["map"], r["random_seed"]) for r in rows
+    )
+    actual = Counter(
+        (r["bot1"], r["bot2"], r["map"], r["random_seed"]) for r in summary["matches"]
+    )
+    if actual != expected or summary.get("mothman_mode") != "source":
+        raise RuntimeError(
+            "Native ladder summary does not match the effective source-mode manifest"
+        )
+    for pin in pins.values():
+        if _sha(Path(pin["path"])) != pin["sha256"]:
+            raise RuntimeError(
+                f"Frozen opponent ZIP changed during evaluation: {pin['path']}"
+            )
+    summary["ladder_worker"] = {
+        "snapshot": str(snapshot),
+        "snapshot_metadata": _read(snapshot / ".snapshot_meta.json"),
+        "baseline_snapshot": str(baseline) if baseline else None,
+        "baseline_zip_pins": pins,
+        "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+        "effective_manifest_sha256": effective_sha,
+        "asset_pins": asset_pins,
+    }
+    temporary = outdir / ".summary.json.tmp"
+    _write(temporary, summary)
+    final = outdir / "summary.json"
+    temporary.replace(final)
+    return final
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", type=Path)
+    parser.add_argument("outdir", type=Path)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument(
+        "--baseline", type=Path, help="Frozen snapshot supplying Mothman opponent ZIPs"
+    )
+    parser.add_argument("--arena-assets", type=Path, default=ARENA)
+    parser.add_argument("--dry-run", action="store_true")
+    opts = parser.parse_args()
+    try:
+        path = run(
+            opts.snapshot,
+            opts.outdir,
+            opts.manifest,
+            baseline=opts.baseline,
+            assets=opts.arena_assets,
+            dry_run=opts.dry_run,
+        )
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        parser.exit(1, f"{exc}\n")
+    if path:
+        print(path)
