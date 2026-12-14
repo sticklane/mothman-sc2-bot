@@ -98,6 +98,51 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Registry Closeout, Zerg Runby & Drip-Feed Suite"
 
+   (test-case "A sweep checks a remembered base through fog before leaving for another pad"
+     (define target '(142.5 . 33.5))
+     (define homes (list (mk-bldg 'orbital-command 32 134)))
+     (define intent
+       (make-default-macro-tactical-intent #:posture 'counter-timing
+                                          #:primary-objective-xy target
+                                          #:defend-bases-xy '((32.0 . 134.0))))
+     (define army (mk-many 'marauder 52 102 66 2.0))
+     (define scout (mk-unit 'marine 129.5 33.5))
+     (define reg (make-squad-registry))
+     (define visits (squad-registry-visited-sweep-pads reg))
+     (define owm (make-opponent-world-model 'Terran))
+     (set-opponent-world-model-pads!
+      owm (list (pad-belief-entry 'enemy-main (car target) (cdr target) 'confirmed-base #f -9999 29000)
+                (pad-belief-entry 'enemy-third 147.0 120.0 'unscouted #f -9999 -9999)))
+     (set-opponent-world-model-pads-initialized?! owm #t)
+     (set-opponent-world-model-last-summary! owm (mk-owm-summary 30000 'Terran 0 0 (hasheq 'command-center 1) 1))
+     (define (step frame x vis [buildings '()])
+       (define grids
+         (hasheq 'visibility-grid vis
+                 'visibility-ref (lambda (ix iy)
+                                   (if (and (= ix 142) (= iy 33)) (or vis 2) 0))))
+       (step-squad-registry! reg
+                             (build-frame-perception frame (cons (hash-set scout 'x x) army) homes '() buildings
+                                                     #:map-grids grids #:supply-used 198 #:supply-cap 200 #:race 'Terran)
+                             owm intent)
+       (squad-registry-sweep-target reg))
+     (step 30000 116.0 1)
+     (check-equal? (step 30460 129.5 1) target "Passing within 13 tiles cannot reveal the base")
+     (check-equal? (step 30500 136.5 1) target "A unit below a cliff still lacks vision")
+     (check-not-equal? (step 30540 136.5 2) target "Move on immediately once the pad is visibly empty")
+     (check-true (sweep-pad-cleared? visits (car target) (cdr target) 30540))
+     (define rebuilt (mk-bldg 'command-center (car target) (cdr target)))
+     (step 30580 136.5 2 (list rebuilt))
+     (check-false (sweep-pad-cleared? visits (car target) (cdr target) 30580))
+     (check-equal? (step 30620 129.5 1 (list (hash-set rebuilt 'display-type 2))) target
+                   "A rebuilt base under fog needs another visit on this pass")
+     (set! reg (make-squad-registry))
+     (set! visits (squad-registry-visited-sweep-pads reg))
+     (step 30000 116.0 #f)
+     (check-equal? (step 30460 129.5 #f) target "Missing visibility data cannot grant map-wide sight")
+     (check-not-equal? (step 30920 129.5 #f) target "An unreachable target still rotates out")
+     (check-false (sweep-pad-cleared? visits (car target) (cdr target) 30920)
+                  "A timeout cannot certify an empty base"))
+
    ;; --------------------------------------------------------------------------
    ;; 1. #5188634 Winning-Tie Endgame Closeout & Static Defense Non-Reset
    ;; --------------------------------------------------------------------------

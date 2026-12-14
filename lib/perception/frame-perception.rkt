@@ -606,7 +606,8 @@
    softest-enemy-base-hint
    threat-summary
    ;; Per-frame lazy splash-safety memo table (`(enemy-tag, r-centi) -> Boolean`)
-   splash-safe-cache)
+   splash-safe-cache
+   visibility-ref)
   #:transparent)
 
 ;; =============================================================================
@@ -1161,6 +1162,7 @@
 ;; =============================================================================
 
 (define (build-frame-perception frame ally-units ally-bldgs enemy-units enemy-bldgs
+                                #:map-grids [map-grids #f]
                                 #:minerals [minerals 0]
                                 #:vespene [vespene 0]
                                 #:supply-used [supply-used 0.0]
@@ -1812,7 +1814,12 @@
    (if (fl< min-th-d2 +inf.0) (flsqrt min-th-d2) +inf.0)
    softest-hint
    t-summary
-   (make-hasheqv)))
+   (make-hasheqv)
+   ;; The wire adapter supplies an all-visible stub when MapState is absent.
+   (and (hash? map-grids)
+        (hash-ref map-grids 'visibility-grid #f)
+        (let ([ref (hash-ref map-grids 'visibility-ref #f)])
+          (and (procedure? ref) (procedure-arity-includes? ref 2) ref)))))
 
 ;; =============================================================================
 ;; 7. Convenience O(1) Accessors

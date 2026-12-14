@@ -31,6 +31,7 @@
                   current-tactical-neutral-units
                   current-tactical-expansion-centers)
          (only-in "tactics/squad-registry.rkt"
+                  sweep-pad-status squad-registry-sweep-target
                   squad-registry-dispatch-counts)
          "mirror-mind-predictor.rkt"
          "opponent-world-model.rkt"
@@ -267,6 +268,7 @@
   (define fp
     (build-frame-perception
      fr au ab eu eb
+     #:map-grids (hash-ref obs 'map-grids #f)
      #:minerals (hash-ref obs 'minerals 0)
      #:vespene (hash-ref obs 'gas 0)
      #:supply-used (hash-ref obs 'supply-used 0)
@@ -5113,10 +5115,9 @@
 
 ;; W49-OPEN-3 (#5186446): Deterministic winning-endgame sweep waypoint generator & tracker.
 ;; Orders map expansion pads -> 4 playable corners -> coarse unvisited fog grid cells,
-;; marking visited within <=14.0t of any allied unit and advancing after 20.0s (448f) dwell.
+;; skipping visible empty pads and rotating after the dwell timeout.
 (define ENDGAME-SWEEP-ZERO-VIS-TRIG-FRAMES 560) ; pro-data: >=25.0s (560f) zero visible enemies sweep trigger
 (define ENDGAME-SWEEP-DWELL-TIMEOUT-FRAMES 448) ; pro-data: 20.0s (448f) zero-sighting per-waypoint dwell cap
-(define ENDGAME-SWEEP-VISIT-RADIUS-TILES  14.0) ; physics: <=14.0t allied sight clearance visit radius
 (define ENDGAME-SWEEP-VISIT-TTL-FRAMES    2688) ; physics: 120.0s (2688f) full-map sweep revisit TTL
 
 (define (endgame-sweep-wp-key pt)
@@ -5203,9 +5204,8 @@
   (if (pair? full-wps) full-wps (list (cons enemy-x enemy-y))))
 
 (define (update-endgame-sweep-state! sweep-st frame cold-reset? zero-vis-now?
-                                     sweep-active? waypoints ally-units ally-bldgs
-                                     #:record-zero-vis? [record-zero-vis? zero-vis-now?]
-                                     #:ally-grid [ally-grid #f])
+                                     sweep-active? waypoints fp
+                                     #:record-zero-vis? [record-zero-vis? zero-vis-now?])
   (define prev-f (hash-ref sweep-st 'last-frame -1))
   (when (or cold-reset? (< frame prev-f))
     (hash-clear! sweep-st))
@@ -5221,25 +5221,10 @@
      (when record-zero-vis?
        (hash-ref! sweep-st 'zero-vis-since-frame (lambda () frame)))
      (define visited-ht (hash-ref! sweep-st 'visited-ht (lambda () (make-hash))))
-     ;; Mark any waypoint within <=14.0t of any live allied unit/building as visited
-     (define ally-pts
-       (if ally-grid
-           '()
-           (for/fold ([acc '()]) ([u (in-list (append ally-units ally-bldgs))]
-                                  #:when (and (hash? u) (real? (hash-ref u 'x #f)) (real? (hash-ref u 'y #f))))
-             (cons (cons (exact->inexact (hash-ref u 'x 0.0))
-                         (exact->inexact (hash-ref u 'y 0.0)))
-                   acc))))
-     (define (ally-within-14t? pt)
-       (define wx (car pt))
-       (define wy (cdr pt))
-       (if ally-grid
-           (fp-grid-ormap-within ally-grid wx wy ENDGAME-SWEEP-VISIT-RADIUS-TILES
-                                 (lambda (_e _d2) #t) #:include-bldgs? #t)
-           (ormap (lambda (ap) (<= (fast-dist2d wx wy (car ap) (cdr ap)) ENDGAME-SWEEP-VISIT-RADIUS-TILES))
-                  ally-pts)))
+     (define (empty-pad? pt)
+       (eq? (sweep-pad-status fp (car pt) (cdr pt)) 'empty))
      (for ([wp (in-list waypoints)])
-       (when (ally-within-14t? wp)
+       (when (empty-pad? wp)
          (hash-set! visited-ht (endgame-sweep-wp-key wp) frame)))
      (hash-set! sweep-st 'sweep-active? (and sweep-active? #t))
      (hash-set! sweep-st 'waypoints waypoints)
@@ -5250,7 +5235,7 @@
                 [cur-key (and (pair? cur-wp) (endgame-sweep-wp-key cur-wp))]
                 [cur-timed-out? (and (pair? cur-wp)
                                      (>= (- frame cur-since) ENDGAME-SWEEP-DWELL-TIMEOUT-FRAMES))]
-                [cur-arrived? (and (pair? cur-wp) (ally-within-14t? cur-wp))])
+                [cur-arrived? (and (pair? cur-wp) (empty-pad? cur-wp))])
            (when (and cur-key (or cur-timed-out? cur-arrived?))
              (hash-set! visited-ht cur-key frame))
            (define (fresh-visited? wp)
@@ -15125,13 +15110,12 @@
              (hash-set! sweep-st 'cached-waypoints-frame frame)
              (hash-set! sweep-st 'cached-waypoints-sig cur-sig)
              built))]))
-  (define active-sweep-wp
+  (define fallback-sweep-wp
     (if (pair? sweep-waypoints)
         (update-endgame-sweep-state!
          sweep-st frame #f sweep-window-now?
-         winning-endgame-sweep-active? sweep-waypoints ally-units ally-bldgs
-         #:record-zero-vis? zero-vis-now?
-         #:ally-grid (frame-perception-ally-all-grid step-fp))
+         winning-endgame-sweep-active? sweep-waypoints step-fp
+         #:record-zero-vis? zero-vis-now?)
         (begin
           (hash-set! sweep-st 'last-frame frame)
           (hash-set! sweep-st 'sweep-active? #f)
@@ -15238,7 +15222,7 @@
     (let ([eths (frame-perception-enemy-ths step-fp)]
           [owm-pts (and b-owm (owm-confirmed-enemy-base-pts b-owm))])
       (cond
-        [(and winning-endgame-sweep-active? (pair? active-sweep-wp))
+        [(and winning-endgame-sweep-active? (pair? fallback-sweep-wp))
          (define vis-gnd-bldg
            (findf (lambda (b)
                     (and (hash? b)
@@ -15250,7 +15234,7 @@
          (if vis-gnd-bldg
              (cons (exact->inexact (hash-ref vis-gnd-bldg 'x enemy-x))
                    (exact->inexact (hash-ref vis-gnd-bldg 'y enemy-y)))
-             active-sweep-wp)]
+             fallback-sweep-wp)]
         [(and (not skip-bo?)
               (>= supply-used 180) ; pro-data: >=180 supply endgame split-map outer-base preference
               (pair? known-enemy-th-pts))
@@ -15339,7 +15323,7 @@
      timing-ready?
      safety-floor
      primary-obj-xy
-     (and winning-endgame-sweep-active? active-sweep-wp)
+     (and winning-endgame-sweep-active? fallback-sweep-wp)
      defend-pts
      (if (or zerg-prepool-kite-preserve? prepool-pure-wr-surround-override? wr-surround-handled?)
          '()
@@ -15826,6 +15810,7 @@
        (build-frame-perception
         frame (prepare-ally-units-for-tactics ally-units enemy-units enemy-bldgs tac-excl-tags)
         non-tumor-ally-bldgs enemy-units enemy-bldgs
+        #:map-grids map-grids
         #:minerals (hash-ref obs 'minerals 0) #:vespene (hash-ref obs 'gas 0)
         #:supply-used (hash-ref obs 'supply-used 0) #:supply-cap (hash-ref obs 'supply-cap 0)
         #:race race #:skip-build-order? skip-bo?)]
@@ -17051,6 +17036,11 @@
   ;; beyond 25s whenever tactics emits no active main-army move/attack order while sweeping.
   (define endgame-sweep-intents '())
   (define endgame-sweep-cam-bids '())
+  ;; Keepalive orders must follow the target selected by the squad this frame.
+  (define active-sweep-wp
+    (and winning-endgame-sweep-active?
+         (or (squad-registry-sweep-target (t2:tactics-engine-state-registry (rt-tactics-engine-state rt)))
+             fallback-sweep-wp)))
   (when (and winning-endgame-sweep-active? (pair? active-sweep-wp))
     (define tac-main-moving?
       (ormap (lambda (ic)

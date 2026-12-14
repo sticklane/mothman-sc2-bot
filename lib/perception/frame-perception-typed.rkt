@@ -180,7 +180,8 @@
   ;; Builder (when constructed directly from Typed Racket tests/callers)
   [build-frame-perception
    (->* (Integer (Listof Any) (Listof Any) (Listof Any) (Listof Any))
-        (#:minerals Integer
+        (#:map-grids Any
+         #:minerals Integer
          #:vespene Integer
          #:supply-used Real
          #:supply-cap Real

@@ -77,6 +77,9 @@
  squad-registry-owner-of
  squad-registry-tags-for
  squad-registry-dispatch-counts
+ sweep-pad-status
+ sweep-pad-cleared?
+ squad-registry-sweep-target
  OBSERVER-CLOAK-STANDOFF-TILES
  verify-squad-partition-disjoint!
  detect-imminent-power-spike-eta
@@ -1101,7 +1104,7 @@
 (define SWEEP-CLEAR-RADIUS-TILES 9.0) ; physics: 9.0t ground-unit sight clearance radius
 (define WINNING-SWEEP-ZERO-VIS-FRAMES 448) ; physics: 20.0s (448f) zero-visible-enemy duration activates winning endgame sweep
 (define WINNING-SWEEP-DWELL-FRAMES 448)    ; physics: 20.0s (448f) zero-sighting dwell advances winning endgame sweep waypoint
-(define WINNING-SWEEP-ARRIVAL-RADIUS 14.0) ; physics: <=14.0t squad unit arrival immediately advances winning endgame sweep waypoint
+(define WINNING-SWEEP-ARRIVAL-RADIUS 14.0) ; physics: avoid nearby waypoints when restarting a full map pass
 (define WINNING-SWEEP-MIN-ARMY-SUP 80.0)   ; pro-data: >=80.0 allied combat supply decisive winning-endgame sweep floor
 (define WINNING-SWEEP-MIN-WIN-PROB 0.85)   ; governor-param: >=0.85 win probability decisive winning-endgame sweep floor
 (define GOAL-SCHMITT-HYSTERESIS 0.08) ; governor-param: 0.08 Schmitt-trigger hysteresis on neural goal activations
@@ -1766,30 +1769,42 @@
               (cons (cons px py) acc)))
         acc)))
 
+;; A remembered building can still be behind a cliff even when a scout is close.
+(define (sweep-pad-status fp px py)
+  (define vis (frame-perception-visibility-ref fp))
+  (cond
+    [(fp-grid-ormap-within (frame-perception-enemy-all-grid fp) px py 14.0 ; physics: enemy presence around a base
+                           (lambda (ee _d2)
+                             (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))))
+     'occupied]
+    [(if vis
+         (eqv? (vis (exact-floor px) (exact-floor py)) 2) ; physics: MapState.visibility = Visible
+         (fp-grid-ormap-within (frame-perception-ally-all-grid fp) px py SWEEP-CLEAR-RADIUS-TILES
+                               (lambda (_ae _d2) #t)))
+     'empty]
+    [else 'unknown]))
+
+(define (squad-registry-sweep-target reg)
+  (hash-ref (hash-ref (squad-registry-tether-map reg) 0 (hasheq)) 'winning-sweep-pt #f))
+
 (define (mark-currently-visible-pads-cleared! reg fp candidate-pts frame)
   (define v-ht (squad-registry-visited-sweep-pads reg))
-  (define ally-g (frame-perception-ally-all-grid fp))
-  (define ally-v (spatial-grid-entries ally-g))
-  (define ally-n (spatial-grid-count ally-g))
-  (define enemy-g (frame-perception-enemy-all-grid fp))
   (for ([pt (in-list candidate-pts)]
         #:when (and (pair? pt) (real? (car pt)) (real? (cdr pt))))
     (define px (to-fl (car pt) SC2-DEFAULT-ENEMY-BASE-X))
     (define py (to-fl (cdr pt) SC2-DEFAULT-ENEMY-BASE-Y))
     (define bk (pad-bucket-key px py))
-    (define has-vis-enemy-here?
-      (fp-grid-ormap-within enemy-g px py 14.0 ; physics: 14.0t non-noise enemy structure/unit clearance radius
-                            (lambda (ee _d2)
-                              (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)))))
-    (cond
-      [has-vis-enemy-here?
+    (case (sweep-pad-status fp px py)
+      [(occupied)
+       ;; A new sighting invalidates a previous clear, including the current sweep pass.
+       ;; Leave the rotation timer alone for targets that were never cleared.
+       (define pass (hash-ref v-ht 'winning-sweep-visited-ht #f))
+       (when (and pass (hash-has-key? v-ht (cons 'cleared bk)))
+         (hash-remove! pass bk))
        (hash-remove! v-ht (cons 'cleared bk))]
-      [else
-       (define seen-by-ally?
-         (fp-grid-ormap-within ally-g px py SWEEP-CLEAR-RADIUS-TILES (lambda (_ae _d2) #t)))
-       (when seen-by-ally?
-         (hash-set! v-ht bk frame)
-         (hash-set! v-ht (cons 'cleared bk) frame))])))
+      [(empty)
+       (hash-set! v-ht bk frame)
+       (hash-set! v-ht (cons 'cleared bk) frame)])))
 
 (define AIR-FLYING-BLDG-SYMS
   (hasheq 'command-center-flying #t 'orbital-command-flying #t
@@ -1879,20 +1894,12 @@
     [(visible-enemy-ground-structure-exists? fp v-ht frame)
      #f]
     [else
-     (define ally-g (frame-perception-ally-all-grid fp))
-     (define ally-v (spatial-grid-entries ally-g))
-     (define ally-n (spatial-grid-count ally-g))
      (define enemy-g (frame-perception-enemy-all-grid fp))
      (define enemy-v (spatial-grid-entries enemy-g))
      (define enemy-n (spatial-grid-count enemy-g))
      (define (pad-cleared-now? px py)
        (or (sweep-pad-cleared? v-ht px py frame)
-           (and (not (fp-grid-ormap-within enemy-g px py 14.0 ; physics: 14.0t non-noise enemy blocks clearance
-                                           (lambda (ee _d2)
-                                             (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)))))
-                (for/or ([ae-i (in-range ally-n)])
-                  (define ae (vector-ref ally-v ae-i))
-                  (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) px py) SWEEP-CLEAR-RADIUS-TILES)))))
+           (eq? (sweep-pad-status fp px py) 'empty)))
      (define exp-xy (macro-tactical-intent-primary-objective-xy intent))
      (define-values (emx emy)
        (cond
@@ -2284,10 +2291,7 @@
                             10.0))))))) ; physics: 10.0t home-tethered Queen exclusion unless enemy THs cleared
 
   (define (ally-clears-pad? px py)
-    (and (not (fp-grid-ormap-within enemy-g px py 14.0 ; physics: 14.0t non-noise enemy blocks pad clearance
-                                    (lambda (ee _d2)
-                                      (not (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f)))))
-         (fp-grid-ormap-within ally-g px py SWEEP-CLEAR-RADIUS-TILES (lambda (_ae _d2) #t))))
+    (eq? (sweep-pad-status fp px py) 'empty))
 
   (define (near-own-base? px py [rad 14.0]) ; physics: 14.0t owned TownHall pad exclusion radius
     (for/or ([bp (in-list base-pts)])
@@ -2435,7 +2439,7 @@
      (append explicit-cands confirmed-owm-cands owm-known-bldg-cands other-owm-cands fallback-grid-cands)))
   (hash-set! v-ht 'all-sweep-pad-cands all-pad-cands)
 
-  ;; Stamp own bases & currently sight-cleared pads (<= 9.0t friendly vision with 0 enemy structures)
+  ;; Stamp own bases and pads observed empty this frame.
   (for ([bp (in-list base-pts)])
     (hash-set! v-ht (pad-bucket-key (car bp) (cdr bp)) frame))
   (mark-currently-visible-pads-cleared! reg fp all-pad-cands frame)
@@ -2875,7 +2879,7 @@
 
   ;; W49-OPEN-3: Deterministic guaranteed-progress winning-endgame sweep (#5186446)
   ;; Cycles through unvisited expansion pads -> 4 playable map corners -> unvisited fog sectors,
-  ;; advancing immediately when any mobile squad unit comes <=14.0t OR after 20.0s (448f) zero-sighting dwell.
+  ;; Only sight can clear a base. A dwell timeout skips it for this pass.
   (define winning-sweep-chosen
     (cond
       [(or (not winning-sweep-active?) (> cur-vis-ecnt 0))
@@ -2925,33 +2929,19 @@
                         (not (pt-within-8t-of-list? pt stage12))))
                  fallback-grid-cands))
        (define all-ws-pts (append stage0-known-th-prod stage1-pads stage2-corners stage3-sectors))
-       (define (mobile-ally-within-14t? pt)
-         (define px (car pt))
-         (define py (cdr pt))
-         (for/or ([ae-i (in-range ally-n)])
-           (define ae (vector-ref ally-v ae-i))
-           (and (not (fp-entry-bldg? ae))
-                (not (memq (fp-entry-sym ae) '(scv probe drone drone-burrowed larva egg mule)))
-                (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) px py)
-                      WINNING-SWEEP-ARRIVAL-RADIUS))))
        (for ([pt (in-list all-ws-pts)])
-         (when (mobile-ally-within-14t? pt)
-           (define bk (pad-bucket-key (car pt) (cdr pt)))
-           (hash-set! wsv-ht bk frame)
-           (hash-set! v-ht bk frame)
-           (hash-set! v-ht (cons 'cleared bk) frame)))
+         (when (sweep-pad-cleared? v-ht (car pt) (cdr pt) frame)
+           (hash-set! wsv-ht (pad-bucket-key (car pt) (cdr pt)) frame)))
        (define cur-wpt (hash-ref v-ht 'winning-sweep-cur-pt #f))
        (define cur-since (hash-ref v-ht 'winning-sweep-cur-since frame))
        (define cur-expired?
          (and (pair? cur-wpt)
               (or (wsv-visited? cur-wpt)
-                  (mobile-ally-within-14t? cur-wpt)
+                  (ally-clears-pad? (car cur-wpt) (cdr cur-wpt))
                   (>= (- frame cur-since) WINNING-SWEEP-DWELL-FRAMES))))
        (when (and (pair? cur-wpt) cur-expired?)
          (define bk (pad-bucket-key (car cur-wpt) (cdr cur-wpt)))
          (hash-set! wsv-ht bk frame)
-         (hash-set! v-ht bk frame)
-         (hash-set! v-ht (cons 'cleared bk) frame)
          (hash-remove! v-ht 'winning-sweep-cur-pt)
          (set! cur-wpt #f))
        (define (pick-next-stage-pt)
