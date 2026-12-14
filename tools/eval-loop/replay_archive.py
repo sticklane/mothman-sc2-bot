@@ -108,10 +108,14 @@ def scan(out=OUTPUT, roots=(HOME,), workers=6):
     db = connect(out)
     migrate_warp_ins(db, out)
     index = inventory(db, roots)
+    # An arena directory can move between inventory and decode. If the same
+    # replay is available again, retry it without reprocessing invalid games.
     known = {
         k: status
         for k, status in db.execute(
-            "select sha,status from games where version=?", (VERSION,)
+            """select sha,status from games where version=?
+               and not (status='error' and coalesce(error,'') like 'FileNotFoundError %')""",
+            (VERSION,),
         )
     }
     tasks = [

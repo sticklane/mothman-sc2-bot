@@ -8,7 +8,7 @@ from unittest.mock import patch
 from host_replays import RECENT, download
 from play_library import import_packs
 from play_review import encode, exclusion, played_year, separate_warp_ins
-from replay_archive import connect, inventory, load, migrate_warp_ins
+from replay_archive import VERSION, connect, inventory, load, migrate_warp_ins, scan
 from situations import describe, encounters, grade, index_pro
 
 
@@ -132,6 +132,34 @@ class SituationTests(unittest.TestCase):
             (p / "a.SC2Replay").write_bytes(b"another")
             self.assertEqual(len(inventory(db, [p])), 2)
             db.close()
+
+    def test_restored_replay_is_retried_without_reparsing_invalid_games(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            db = connect(root)
+            missing = root / "missing.SC2Replay"
+            invalid = root / "invalid.SC2Replay"
+            missing.write_bytes(b"restored")
+            invalid.write_bytes(b"invalid")
+            keys = {path: key for key, path in inventory(db, [root]).items()}
+            db.executemany(
+                "insert into games values(?, 'error', ?, ?)",
+                [
+                    (keys[missing], "FileNotFoundError moved", VERSION),
+                    (keys[invalid], "ValueError Expected two players", VERSION),
+                ],
+            )
+            db.commit()
+            db.close()
+            restored = missing.rename(root / "restored.SC2Replay")
+            with patch("replay_archive.ProcessPoolExecutor") as pool:
+                worker = pool.return_value.__enter__.return_value
+                worker.map.return_value = [(keys[missing], "ready", "")]
+                scan(root, [root])
+                self.assertEqual(worker.map.call_args.args[1], [(restored, keys[missing], root)])
+                (root / (keys[missing] + ".js")).write_text("storeGame()")
+                scan(root, [root])
+                worker.map.assert_called_once()
 
     def test_recent_download_rejects_html_and_preserves_existing_zip(self):
         with tempfile.TemporaryDirectory() as d:
