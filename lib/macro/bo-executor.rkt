@@ -38,6 +38,7 @@
          update-monotonic-produced-units!
          build-bo-eval-world-and-scouts
          playbook-owns-pre16-supply?
+         reaper-expand-window?
          run-bo-executor!)
 
 (define BO-PROXY-FLOOR-THRESH      0.55)  ; pro-data: >= 0.55 OWM proxy posterior triggers anti-proxy branch
@@ -1056,6 +1057,25 @@
          (and (not (bo-step-satisfied? s world))
               (eq? (bo-trigger-kind (bo-step-trigger s)) 'supply)
               (<= (bo-trigger-threshold (bo-step-trigger s)) 15))))) ; pro-data: <= 15 supply opening trigger
+
+;; In 5 TvP and 16 TvZ pro Reaper openings with the natural before the Factory,
+;; the median second Depot starts at 111s and 114s respectively. Keep the early
+;; ramp wall against unconfirmed Zerg openings and any observed pressure.
+(define (reaper-expand-window? pb world scouts scouted-bases)
+  (and (bo-playbook? pb)
+       (memq (bo-playbook-id pb) '(TvP-REAPER-FE-3RAX-STIM TvZ-REAPER-FE-111-BIO-TANK))
+       (= (bo-eval-world-total-bases world) 1) ; physics: before the second Command Center starts
+       (case (bo-eval-world-enemy-race world)
+         [(Protoss) (< (bo-eval-world-frame world) (SC2-SECONDS->FRAMES 111.0))] ; pro-data: TvP second Depot
+         [(Zerg) (and (>= scouted-bases 2) ; physics: verified expansion
+                      (< (bo-eval-world-frame world) (SC2-SECONDS->FRAMES 114.0)))] ; pro-data: TvZ second Depot
+         [else #f])
+       (bo-eval-world-natural-safe? world)
+       (not (or (bo-scout-signals-enemy-worker-rush? scouts)
+                (bo-scout-signals-enemy-early-pool? scouts)
+                (bo-scout-signals-enemy-proxy-or-missing-prod? scouts)
+                (bo-scout-signals-enemy-cannon-rush? scouts)
+                (bo-scout-signals-enemy-1base-allin? scouts)))))
 
 (define (world-with-ledger-commits world ledger)
   (define creqs (if (resource-ledger? ledger) (ledger-committed-requests ledger) '()))

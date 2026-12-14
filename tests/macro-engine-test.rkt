@@ -220,6 +220,56 @@
               reservations)
        #t))
 
+;; Replay cases: a Reaper and an Orbital are in production with one Depot.
+;; The next 100 minerals should go to the wall first only if safety requires it.
+(let ()
+  (define rdy (hasheq 'command-center 1 'barracks 1 'refinery 1 'supply-depot 1))
+  (define tot (hash-set rdy 'orbital-command 1))
+  (define (opening enemy #:bases [bases 2] #:used [used 21] #:sec [sec 102]
+                   #:bank [bank 400] #:units [units (hasheq)] #:blocked? [blocked? #f]
+                   #:slots [slots (hasheq 'townhall 15.0 'barracks 17.0)]
+                   #:total [total tot] #:pb [pb #f])
+    (define frame (SC2-SECONDS->FRAMES sec))
+    (define build (or pb (if (eq? enemy 'Zerg) 'TvZ-REAPER-FE-111-BIO-TANK 'TvP-REAPER-FE-3RAX-STIM)))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame frame #:race 'Terran #:enemy-race enemy
+                    #:minerals bank #:gas 45 #:supply-used used #:supply-cap 23
+                    #:mineral-harvesters (- used 4) #:gas-harvesters 3
+                    #:ready-bldgs rdy #:total-bldgs total
+                    #:units (hasheq 'scv (sub1 used) 'reaper 1)
+                    #:open-slots (hasheq 'worker 12 'townhall 0 'townhall-bare 0 'barracks 0 'barracks-naked 0)
+                    #:slot-next-free-sec slots
+                    #:physical-refusals (and blocked? (hasheq 'command-center (+ frame 100)))
+                    #:owm (mk-owm-summary #:frame frame #:enemy-race enemy #:confirmed-bases bases
+                                          #:happy-bases bases #:prod-cnt 1 #:known-units units
+                                          #:believed-army-sup 0 #:believed-army-val 0)
+                    #:override-playbook (lookup-playbook-by-id build))))
+  (define (depot? out) (orders-have-sym? (macro-step-output-orders out) 'supply-depot))
+  (for ([enemy '(Protoss Zerg)] [deadline '(111 114)])
+    (for ([used '(20 21)])
+      (define out (opening enemy #:used used))
+      (check-true (orders-have-sym? (macro-step-output-orders out) 'command-center))
+      (check-false (depot? out)))
+    (define saving (opening enemy #:bank 330))
+    (check-true (reservations-have-sym? (macro-step-output-reservations saving) 'command-center))
+    (check-false (depot? saving))
+    (check-true (depot? (opening enemy #:sec deadline)) "Release the Depot on schedule")
+    (check-true (depot? (opening enemy #:used 22)) "One free supply needs a Depot now")
+    (check-true (depot? (opening enemy #:slots (hasheq 'townhall 0.0 'barracks 0.0)))
+                "Both producers can start multiple units before a Depot finishes")
+    (check-true (depot? (opening enemy #:slots (hasheq 'townhall 15.0)))
+                "A missing Barracks timer cannot justify delaying supply")
+    (check-true (depot? (opening enemy #:slots (hasheq)))
+                "Keep the normal safety margin when queue timings are unavailable")
+    (check-false (depot? (opening enemy #:slots (hasheq 'townhall-bare 15.0 'barracks-naked 17.0)))
+                 "The simulator reports the same queues by producer slot")
+    (check-true (depot? (opening enemy #:blocked? #t)) "Do not wait on a blocked natural")
+    (check-true (depot? (opening enemy #:total (hash-set tot 'barracks 2))) "Respect parallel production"))
+  (check-true (depot? (opening 'Zerg #:bases 1)) "Wall until the second Hatchery is scouted")
+  (check-true (depot? (opening 'Zerg #:units (hasheq 'zergling 6))) "A two-base early pool still needs a wall")
+  (check-true (depot? (opening 'Protoss #:pb 'tvp-1base-2gas-cyclone)) "Keep the cheese supply schedule"))
+
 ;; =============================================================================
 ;; Suite 1: 1,000-State Forward Feasibility Slack Fuzz & Disjoint Slot Proofs
 ;; =============================================================================

@@ -127,6 +127,7 @@
 
 ;; Returns `(values s-req-int burn-per-sec burst-sup)` for diagnostic & test inspection.
 (define (compute-supply-burn-and-headroom ledger input
+                                          #:reaper-expand? [reaper-expand? #f]
                                           #:worker-target [worker-target 44])
   (define race (macro-step-input-race input))
   (define t-sup (lead-time-for-race race))
@@ -250,9 +251,30 @@
            [(Protoss) (count-equivalent-structures rdy 'nexus)]
            [else      (count-equivalent-structures rdy 'command-center)])))
   (define multi-base-or-66cap? (or (>= r-bases-sup 2) (>= cap 66)))
+  ;; Live observations report facility timers. Simulations report the occupied
+  ;; slot (e.g. townhall-bare for an Orbital) and omit timers for open slots.
+  (define slots (macro-step-input-slot-next-free-sec input))
+  (define open (macro-step-input-open-slots input))
+  (define cc-eta
+    (and reaper-expand?
+         (or (ht-fl slots 'townhall #f) (ht-fl slots 'townhall-any #f)
+             (ht-fl slots 'townhall-bare #f)
+             (and (positive? (ht-int open 'townhall-any)) 0.0))))
+  (define rax-eta
+    (and reaper-expand?
+         (or (ht-fl slots 'barracks #f) (ht-fl slots 'barracks-naked #f)
+             (and (positive? (ht-int open 'barracks-naked)) 0.0))))
+  (define single-rax-expand?
+    (and cc-eta rax-eta (eq? race 'Terran)
+         (= cap (+ SC2-TOWN-HALL-SUPPLY-PROVIDED SC2-SUPPLY-PER-PROVIDER))
+         (= (ht-int rdy 'barracks) 1)
+         (= (ht-int tot 'barracks) 1)
+         (zero? (+ (ht-int tot 'factory) (ht-int tot 'starport)
+                   (ht-int tot 'barracks-reactor) (ht-int tot 'barracks-techlab)))))
   (define safety-floor
     (cond
       [(< cap 23) 2]  ; physics: 1-base early opening 2-supply margin
+      [single-rax-expand? 2] ; physics: leave room for at least one SCV and one Marine
       [(< cap 30) 4]  ; physics: early 2nd-provider 4-supply margin
       [(and (memq race '(Protoss Terran)) (>= cap 100)) 16] ; physics: 3+ base multi-Reactor / Warp-Gate 2-provider margin
       [(>= cap 108) 16] ; physics: 4+ Hatchery Zerg Larva burst 2-Overlord margin
@@ -279,7 +301,15 @@
         0))
 
   (define eff-burn-sec (+ s-th-sec (* eta-econ s-combat-sec)))
-  (define raw-req (inexact->exact (ceiling (+ (* t-sup eff-burn-sec) s-burst))))
+  ;; A queued Reaper or SCV has already consumed its supply. With exactly one
+  ;; producer of each kind, count new starts before a Depot could finish.
+  (define (starts eta cycle)
+    (exact-ceiling (/ (max 0.0 (- t-sup eta)) cycle)))
+  (define raw-req
+    (if single-rax-expand?
+        (+ (starts cc-eta MACRO-WORKER-CYCLE-SEC)
+           (starts rax-eta 18.0)) ; physics: 18s Marine cycle on a bare Barracks
+        (inexact->exact (ceiling (+ (* t-sup eff-burn-sec) s-burst)))))
   (values (max safety-floor wave-req raw-req) eff-burn-sec s-burst))
 
 (define NON-SHOOTER-SUPPORT-SYMS
@@ -326,6 +356,7 @@
 ;; Runs Stage 1 Supply Governor, committing or reserving `supply-depot`/`pylon`/`overlord`
 ;; into `ledger`. Returns count of providers committed or reserved this step.
 (define (run-supply-governor! ledger input
+                              #:reaper-expand? [reaper-expand? #f]
                               #:bo-owns-pre16-supply? [bo-owns-pre16-supply? #f]
                               #:worker-target [worker-target 44])
   (define race (macro-step-input-race input))
@@ -391,7 +422,8 @@
      0]
     [else
      (define-values (s-req _burn _burst)
-       (compute-supply-burn-and-headroom ledger input #:worker-target worker-target))
+       (compute-supply-burn-and-headroom ledger input #:worker-target worker-target
+                                         #:reaper-expand? reaper-expand?))
      (define s-eff-free (- (min SC2-MAX-SUPPLY (+ sup-cap eff-pend-sup)) sup-used))
      (define raw-need
        (max (if repower-xy 1 0)

@@ -28,6 +28,7 @@
                   fp-home-threat-values
                   fp-inner-home-threat-values
                   playbook-owns-pre16-supply?
+                  reaper-expand-window?
                   build-bo-eval-world-and-scouts
                   run-bo-executor!
                   bo-exec-outcome-front-result
@@ -916,21 +917,6 @@
   (define pre16-owned?
     (playbook-owns-pre16-supply? cur-pb bo-world (macro-engine-state-bo-handoff-active? st)))
 
-  ;; Stage 1: Supply Lead-Time Governor
-  (run-supply-governor! ledger input #:bo-owns-pre16-supply? pre16-owned?)
-
-  ;; Stage 2: Declarative Build-Order Executor
-  (define bo-out
-    (run-bo-executor! st ledger input bo-world bo-scouts))
-  (define bo-front (bo-exec-outcome-front-result bo-out))
-
-  ;; Stage 2b: Evaluate Canonical Neural Goal-Activation Directive (`28 -> 32 -> 32 -> 10` + 6-way simplex + `nabla Phi_theta`)
-  (define goal-dir (evaluate-macro-goal-directive ledger input bo-front))
-  (set-ledger-neural-directive! ledger goal-dir)
-  (define goals (goal-directive-activations goal-dir))
-
-  ;; Stage 3: Worker, Expansion & TownHall Governor (Disjoint P/T workers -> Expand -> OC/PF)
-  (define sec-eng (/ (exact->inexact (macro-step-input-frame input)) SC2-FASTER-FPS)) ; physics: Faster game seconds
   (define sig-eng (owm-build-control-signals owm))
   (define fp-distinct-enemy-ths-eng
     (if (and (frame-perception? fp) (pair? (frame-perception-enemy-ths fp)))
@@ -955,6 +941,25 @@
          (owm-control-signals-confirmed-bases sig-eng)
          (if sum (opponent-world-summary-confirmed-bases sum) 1)
          fp-distinct-enemy-ths-eng))
+
+  ;; Stage 1: Supply Lead-Time Governor
+  (run-supply-governor! ledger input #:bo-owns-pre16-supply? pre16-owned?
+                        #:reaper-expand? (and (not real-home-threat?)
+                                              (not (macro-engine-state-bo-handoff-active? st))
+                                              (reaper-expand-window? cur-pb bo-world bo-scouts scouted-eb-eng)))
+
+  ;; Stage 2: Declarative Build-Order Executor
+  (define bo-out
+    (run-bo-executor! st ledger input bo-world bo-scouts))
+  (define bo-front (bo-exec-outcome-front-result bo-out))
+
+  ;; Stage 2b: Evaluate Canonical Neural Goal-Activation Directive (`28 -> 32 -> 32 -> 10` + 6-way simplex + `nabla Phi_theta`)
+  (define goal-dir (evaluate-macro-goal-directive ledger input bo-front))
+  (set-ledger-neural-directive! ledger goal-dir)
+  (define goals (goal-directive-activations goal-dir))
+
+  ;; Stage 3: Worker, Expansion & TownHall Governor (Disjoint P/T workers -> Expand -> OC/PF)
+  (define sec-eng (/ (exact->inexact (macro-step-input-frame input)) SC2-FASTER-FPS)) ; physics: Faster game seconds
   (define t-bases-eng
     (max r-bases-eng
          (case race
