@@ -8,12 +8,12 @@
   #:summary "Reaper FE into 1-1-1 Reactor Marines, 6 Hellions, and Cloaked Banshee timing at 4:25"
 
   #:steps
-  ([13  supply-depot     #:placement natural-wall]
-   [15  barracks         #:placement natural-wall]
+  ([13  supply-depot     #:placement main]
+   [15  barracks         #:placement main]
    [16  refinery]
    [@rax reaper]
    [19  expand]
-   [19  supply-depot     #:placement natural-wall]
+   [19  supply-depot     #:placement main]
    [19  orbital-command]
    [19  factory]
    [21  barracks-reactor]

@@ -7,16 +7,17 @@
   #:archetype macro-3base
   #:summary "14 Depot, 16 Rax Reaper FE into 1-1-1 Reactor Hellions, Starport, 4:15 3rd CC, and +1/+1 Bio-Tank"
 
+  ;; Keep the first wall together even if a scout triggers the early-pool branch.
   #:steps
-  ([14  supply-depot #:placement natural-wall]
-   [16  barracks     #:placement natural-wall]        ; 0:41 Barracks #1
+  ([14  supply-depot #:placement main]
+   [16  barracks     #:placement main]                ; 0:41 Barracks #1
    [16  refinery]                                     ; 0:44 Refinery #1
    [@rax reaper]                                      ; 1:27 Scouting Reaper
    [@rax orbital-command]                             ; 1:28 Orbital Command #1
    [@started:orbital-command expand]                  ; 1:41 Natural Command Center (#2)
    [20  factory              #:when (>= total-bases 2)] ; 1:54 Factory (strictly after Natural CC started)
    [21  barracks-techlab     #:when (>= total-bases 2)] ; 1:58 TechLab on Barracks #1 for ~265s Stim
-   [22  supply-depot #:placement natural-wall]
+   [22  supply-depot #:placement main]
    [23  refinery #:total 2   #:when (>= total-bases 2)] ; 2:15 Refinery #2 (@20 workers, after CC #2)
    [@barracks-techlab stimpack #:when (>= total-bases 2)] ; 2:22 Stimpack start -> ~265s completion
    [@command-center orbital-command #:total 2]

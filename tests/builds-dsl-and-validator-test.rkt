@@ -202,6 +202,18 @@
   (define cheese-list (list-playbooks-for-matchup mu #:cheese? #t))
   (check-eq (length cheese-list) 2 (format "exact 2 cheese playbooks for ~a" mu)))
 
+;; A late early-pool read must be able to finish the wall already under construction.
+(for ([id (in-list '(TvZ-REAPER-FE-111-BIO-TANK tvz-reaper-fe-hellion-banshee TvZ-ANTI-EARLY-POOL))])
+  (define pieces
+    (take (filter (lambda (st) (memq (bo-step-target-sym st) '(supply-depot barracks)))
+                  (bo-playbook-steps (lookup-playbook-by-id id)))
+          3))
+  (check-eq (map bo-step-target-sym pieces) '(supply-depot barracks supply-depot)
+            (format "~a opens with both Depots around the Barracks" id))
+  (check-eq (map (lambda (st) (bo-step-directives-placement (bo-step-directives st))) pieces)
+            '(main main main)
+            (format "~a reserves all three main ramp wall slots" id)))
+
 ;; Verify incremental `+K` vs `#:total N` compilation on real playbooks
 (let* ([tvz (lookup-playbook-by-id 'TvZ-REAPER-FE-111-BIO-TANK)]
        [rax-steps (filter (lambda (s) (eq? (bo-step-target-sym s) 'barracks))
