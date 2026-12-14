@@ -258,6 +258,63 @@
    ;; -------------------------------------------------------------------------
    ;; 3. #5192997 / #5192995: pvp-proxy-robo-immortal Lone-Scout 2:15 Non-Abort
    ;; -------------------------------------------------------------------------
+   (test-case "PvP proxy Robo survives a partial double-gas scout but yields to an attack"
+     (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvp-proxy-robo-immortal))
+     (define (building id kind x y)
+       (hash 'id id 'type kind 'x x 'y y 'hp 500 'max-hp 500 'build-progress 1.0))
+     ;; The scout reported both gases and one Gateway. The Nexus at the
+     ;; natural was still unseen when the rush estimate rose at 2:00.
+     (define obs
+       (hash 'race 'Protoss 'enemy-race 'Protoss
+             'enable-opponent-world-model #t
+             'minerals 150 'gas 120 'supply-used 22 'supply-cap 31
+             'base-x 42.0 'base-y 46.0 'natural-x 64.0 'natural-y 46.0
+             'enemy-x 141.0 'enemy-y 137.0 'enemy-natural-x 119.0 'enemy-natural-y 137.0
+             'mineral-patches (make-minerals 42.0 46.0 85000)
+             'ally-units (append (make-probes 38.0 46.0 20 85100)
+                                 (make-probes 92.0 92.0 1 85200)
+                                 (make-probes 142.0 134.0 1 85201))
+             'ally-buildings (list (building 85300 'nexus 42.0 46.0)
+                                   (building 85301 'pylon 46.0 50.0)
+                                   (building 85302 'pylon 46.0 55.0)
+                                   (building 85303 'gateway 49.0 50.0)
+                                   (building 85304 'gateway 49.0 54.0)
+                                   (building 85305 'assimilator 35.0 49.0)
+                                   (building 85306 'assimilator 46.0 39.0))
+             'enemy-buildings (list (building 85400 'nexus 141.0 137.0)
+                                    (building 85401 'assimilator 134.0 140.0)
+                                    (building 85402 'assimilator 145.0 130.0)
+                                    (building 85403 'gateway 114.0 143.0))
+             'enemy-units '()))
+     (for ([f '(2676 2684 2688 2692 2696)])
+       (void (step-live-bot-runtime! rt (hash-set obs 'frame f))))
+     (check-true (> (hash-ref (live-bot-runtime-last-telemetry rt) 'rush-posterior) 0.88))
+     (check-equal? (rt-cheese-phase rt) 'build)
+     (define forward-obs
+       (hash-update obs 'ally-buildings
+                    (lambda (bs) (cons (building 85307 'pylon 90.0 90.0) bs))))
+     (for ([f '(2800 3000 3024 3100)])
+       (void (step-live-bot-runtime! rt (hash-set forward-obs 'frame f))))
+     (check-equal? (rt-cheese-phase rt) 'build)
+     (define attackers
+       (for/list ([i (in-range 3)])
+         (hash 'id (+ 85500 i) 'type 'zealot 'x (+ 46.0 i) 'y 46.0
+               'hp 100 'max-hp 100 'shield 50 'max-shield 50)))
+     (for ([f '(3104 3108 3112)])
+       (void (step-live-bot-runtime! rt (hash-set* forward-obs 'frame f 'enemy-units attackers))))
+     (check-equal? (rt-cheese-phase rt) 'fallback)
+
+     ;; A second Gateway on our side of the map changes the decision even
+     ;; before a Zealot appears.
+     (define threatened (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvp-proxy-robo-immortal))
+     (define proxy-obs
+       (hash-update obs 'enemy-buildings
+                    (lambda (bs)
+                      (cons (hash-set (building 85404 'gateway 72.0 56.0) 'is-proxy? #t) bs))))
+     (for ([f '(2676 2684 2688 2692 2696)])
+       (void (step-live-bot-runtime! threatened (hash-set proxy-obs 'frame f))))
+     (check-equal? (rt-cheese-phase threatened) 'fallback))
+
    (test-case "W74-3: #5192997 pvp-proxy-robo-immortal does NOT abort at 135.0s (f=3024) on lone scouting Adept at Natural"
      (define rt-pvp (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvp-proxy-robo-immortal))
      (define mps-p (make-minerals 42.0 46.0 84000))

@@ -1510,9 +1510,46 @@
                   (not (bo-scout-signals-enemy-proxy-or-missing-prod? scouts))
                   (not (bo-scout-signals-enemy-1base-allin? scouts))
                   (not (bo-scout-signals-enemy-1base-double-gas? scouts))))))
+  (define (early-proxy? cm)
+    (and (bo-cheese-meta? cm)
+         (not (memq (bo-cheese-meta-proxy-kind cm) '(none nydus-main)))
+         (<= (exact->inexact (bo-cheese-meta-proxy-dispatch-sec cm)) BO-VC-PROXY-DISPATCH-MAX-S)
+         (pair? (bo-cheese-meta-proxy-buildings cm))))
+  (define home-invade-combat-cnt (fp-inner-home-enemy-combat-count fp anchors-bo))
+  (define init-crossed-combat-low?
+    (or (not (frame-perception? fp))
+        (< (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL)))
+  (define no-proxy-attack-contact?
+    (and (not rht-grad?)
+         (= home-invade-combat-cnt 0)
+         (not (bo-scout-signals-enemy-worker-rush? scouts))
+         (not (bo-scout-signals-enemy-cannon-rush? scouts))
+         init-crossed-combat-low?
+         (not (and (frame-perception? fp)
+                   (frame-perception-threat-summary fp)
+                   (threat-summary-proxy? (frame-perception-threat-summary fp))))))
+  (define bel-eprod-grad
+    (max (owm-control-signals-production-facility-count sig)
+         (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  ;; Seeing both Assimilators can raise the rush estimate before we see the
+  ;; natural Nexus. Only discount it if all observed production is at home.
+  ;; The frontier guard runs too late to prevent an emergency transition.
+  (define passive-protoss-double-gas?
+    (and (eq? enemy-race 'Protoss)
+         (early-proxy? prelim-cm)
+         (< frame BO-VC-PRE-SPAWN-PROXY-GRACE-FR)
+         (frame-perception? fp)
+         (= conf-eb-grad 1)
+         sum
+         (>= (opponent-world-summary-confirmed-geysers sum) 2) ; physics: both main geysers
+         (<= 1 bel-eprod-grad 2) ; pro-data: ordinary one- or two-Gate opening
+         (= (owm-home-prod-count owm) (opponent-world-summary-production-facility-count sum))
+         (positive? (owm-home-prod-count owm))
+         no-proxy-attack-contact?))
   (define cheese-rush-emergency-grad?
     (and (bo-cheese-meta? prelim-cm)
          enemy-rush-emergency-hold?
+         (not passive-protoss-double-gas?)
          (not early-pool-cleared-peaceful-bo?)
          (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
                 [hit-min-sec (if (hash? hit-ht)
@@ -1838,13 +1875,8 @@
                     ;; tech/production structure has not even started by 2:15, OR (b) >= 2 enemy combat
                     ;; units invade our Main/Natural perimeter before the proxy produces, while preserving
                     ;; W48-OPEN-1 whenever the proxy structure is actively building/alive and home is unbreached.
-                    [proxy-kind (bo-cheese-meta-proxy-kind prelim-cm)]
-                    [proxy-dispatch-sec (exact->inexact (bo-cheese-meta-proxy-dispatch-sec prelim-cm))]
                     [proxy-bldgs (bo-cheese-meta-proxy-buildings prelim-cm)]
-                    [early-proxy-cheese?
-                     (and (not (memq proxy-kind '(none nydus-main)))
-                          (<= proxy-dispatch-sec BO-VC-PROXY-DISPATCH-MAX-S)
-                          (pair? proxy-bldgs))]
+                    [early-proxy-cheese? (early-proxy? prelim-cm)]
                     [proxy-sig-bldgs
                      (filter (lambda (sym)
                                (not (memq sym '(pylon shield-battery supply-depot))))
@@ -1862,7 +1894,6 @@
                           (> proxy-sig-req-cnt 0)
                           (< (count-equivalent-structures (bo-eval-world-total-buildings world) proxy-sig-bldg)
                              proxy-sig-req-cnt))]
-                    [home-invade-combat-cnt (fp-inner-home-enemy-combat-count fp anchors-bo)]
                     [home-ally-def-cnt (fp-inner-home-ally-combat-count fp anchors-bo)]
                     ;; W61-P0-1A (#5188423): Immediate bailout when enemy combat units (e.g. Zerglings)
                     ;; breach our home perimeter while proxy Terran has 0 home defenders (even if proxy Marines spawned).
@@ -1996,19 +2027,8 @@
         (struct-copy bo-eval-world world
                      [total-buildings (hash-set (bo-eval-world-total-buildings world) 'spine-crawler 1)])
         world))
-  (define bel-eprod-grad
-    (max (owm-control-signals-production-facility-count sig)
-         (if sum (opponent-world-summary-production-facility-count sum) 0)))
   (define init-cm (and (bo-playbook? init-pb) (bo-playbook-cheese-meta init-pb)))
-  (define init-early-proxy-cheese?
-    (and (bo-cheese-meta? init-cm)
-         (not (memq (bo-cheese-meta-proxy-kind init-cm) '(none nydus-main)))
-         (<= (exact->inexact (bo-cheese-meta-proxy-dispatch-sec init-cm)) BO-VC-PROXY-DISPATCH-MAX-S)
-         (pair? (bo-cheese-meta-proxy-buildings init-cm))))
-  (define init-home-invade-cnt (fp-inner-home-enemy-combat-count fp anchors-bo))
-  (define init-crossed-combat-low?
-    (or (not (frame-perception? fp))
-        (< (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL)))
+  (define init-early-proxy-cheese? (early-proxy? init-cm))
   ;; W63-P0-1 + W71-P0-1: Throughout the active proxy foundation / pre-hit window
   ;; (`max(3584f, hit-min-sec - 30.0s)` while tech proxy is starting, or `hit-min-sec + 20.0s`
   ;; once the proxy tech facility is started), a healthy active early proxy cheese with 0 home
@@ -2031,14 +2051,7 @@
   (define active-proxy-suppress-early-passive-proxy?
     (and init-early-proxy-cheese?
          (< frame init-proxy-passive-suppress-fr)
-         (not rht-grad?)
-         (= init-home-invade-cnt 0) ; physics: 0 invading enemy combat units at home
-         (not (bo-scout-signals-enemy-worker-rush? scouts))
-         (not (bo-scout-signals-enemy-cannon-rush? scouts))
-         init-crossed-combat-low?
-         (not (and (frame-perception? fp)
-                   (frame-perception-threat-summary fp)
-                   (threat-summary-proxy? (frame-perception-threat-summary fp))))))
+         no-proxy-attack-contact?))
   ;; W63-P0-1 (#5190012): Before 1:40 (2240f), an active cheese playbook with 0 enemy Zerglings
   ;; seen and 0 home threat must NOT abort on passive early-pool latch alone (e.g. Pool + 2x Extractor
   ;; fast-tech Zerg after Random reveal).
@@ -2048,7 +2061,7 @@
          (< frame 2240) ; pro-data: < 1:40 (2240f) pre-Zergling-confirmation early opening window
          (= e-ling-grad 0) ; physics: 0 confirmed/visible enemy Zerglings
          (not rht-grad?)
-         (= init-home-invade-cnt 0) ; physics: 0 invading enemy combat units at home
+         (= home-invade-combat-cnt 0) ; physics: 0 invading enemy combat units at home
          (not (bo-scout-signals-enemy-worker-rush? scouts))
          (not (bo-scout-signals-enemy-cannon-rush? scouts))
          init-crossed-combat-low?))
@@ -2283,14 +2296,13 @@
       (if (and (eq? p 'defend-worker-rush) (not wr-early-gate-ok?))
           #f
           p)))
-  (define home-invade-cnt-bo (fp-inner-home-enemy-combat-count fp anchors-bo))
   (define-values (home-rax-cnt-bo proxy-rax-cnt-bo)
     (if (eq? race 'Terran)
         (fp-home-and-proxy-bldg-counts fp 'barracks anchors-bo)
         (values 0 0)))
   (define terran-proxy-undefended-breach?
     (and (eq? race 'Terran)
-         (>= home-invade-cnt-bo BO-VC-HOME-INVADE-MIN-CNT)
+         (>= home-invade-combat-cnt BO-VC-HOME-INVADE-MIN-CNT)
          (or (> proxy-rax-cnt-bo 0) cheese-followup-active? (bo-cheese-meta? prelim-cm))
          (= (fp-inner-home-ally-combat-count fp anchors-bo) 0))) ; physics: 0 home defenders inside 34t of Main/Natural
   (define eff-forced-posture
@@ -2412,7 +2424,7 @@
          (bo-cheese-meta? (bo-playbook-cheese-meta next-pb))
          (not eff-handoff?)
          (not cheese-followup-active?)
-         (= home-invade-cnt-bo 0)
+         (= home-invade-combat-cnt 0)
          (not under-home-pressure?)
          (not (memq eff-forced-posture '(defend-rush defend-worker-rush)))))
   (define confirmed-terran-reaper-rush-bo?
@@ -3174,7 +3186,7 @@
     (and (bo-playbook? next-pb)
          (bo-cheese-meta? (bo-playbook-cheese-meta next-pb))
          (not eff-handoff?)
-         (= home-invade-cnt-bo 0)
+         (= home-invade-combat-cnt 0)
          (not under-home-pressure?)
          (not (memq eff-forced-posture '(defend-rush defend-worker-rush)))
          (not (not (memq 'bunker (bo-cheese-meta-proxy-buildings (bo-playbook-cheese-meta next-pb)))))))
