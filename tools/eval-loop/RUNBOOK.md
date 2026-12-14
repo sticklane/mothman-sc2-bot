@@ -18,6 +18,12 @@ SC2 checks the local arena image and existing SC2 containers every two minutes w
 
 ## Dashboard and tournament downloads
 
+For DreamHack Dallas, EWC and FEL Cracow 2025 use
+
+    python3 ~/sc2-local-arena/eval-loop/host_replays.py --recent --download-only
+
+These [Spawning Tool listings](https://lotv.spawningtool.com/replaypacks/) link to Google Drive. The downloader checks ZIP integrity and replay membership. There is no published checksum. If Drive requires browser access, save the ZIP from the printed link in the pro inbox. Existing files are preserved.
+
 In a host terminal with internet access, run
 
     python3 ~/sc2-local-arena/eval-loop/host_replays.py
@@ -61,6 +67,10 @@ The review compares local encounters even in wins. Outcome flags identify cases 
 Future targeted plans keep the original controls and rotate up to four additional catalog drills for recurring issues seen in at least three recordings. Confirmation games are excluded from the practice queue. Each plan saves its replay evidence in details.json. Completed drill comparisons feed the practice queue. No bot logic or promotion criteria are changed.
 
 ## Review simultaneous decisions
+
+The reviewer reads the UTC play date from each replay, including qualifiers filed under a later event year. It favors 2025 and 2026 among close tactical matches. Games from 2024 provide additional examples. Other years, unknown versions, patch 5.0.16 and starts without 12 workers per player stay out of the reference pool. See the excluded hashes and reasons in `runtime/play/players.json`.
+
+Compare who scouts, how players split attention across bases, and how they react to a runby. Worker losses across builds can suggest a drill. Unit trades, production, expansion timing and the six and eight minute benchmarks require matching base builds. Inspect map geometry and spawn before judging a wall. Matching client builds alone cannot establish identical balance mods. Offline worker loss forecasts use arena build 75689, with pro examples restricted to 2025 and 2026.
 
 Open `runtime/play/decisions/index.html` in Chrome, or follow **Decisions in parallel** from replay review. Select a mark to see the other windows that overlap it. A pro link opens the matching decision from the same player's perspective. The older replay view describes whole encounters and can use their outcomes to find peers. Only the decision view supplies evidence for new practice plans.
 

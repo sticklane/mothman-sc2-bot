@@ -285,8 +285,13 @@ def comparison(root, job):
                 "Workers lost": "Workers lost",
                 "Workers killed": "Workers killed",
             }[a["metric"]]
+            caveat = (
+                " Different builds. Use this to review the response."
+                if a.get("crossBuild")
+                else ""
+            )
             return (
-                f"<p><b>{escape(a['area'])} · {escape(a['threat'])}</b> at {clock(a['t'])} over {WINDOW / 22.4:g}s. {metric} {a['value']:g} vs a median of {a['median']:g} in {len(a['peers'])} similar pro games.</p>",
+                f"<p><b>{escape(a['area'])} · {escape(a['threat'])}</b> at {clock(a['t'])} over {WINDOW / 22.4:g}s. {metric} {a['value']:g} vs a median of {a['median']:g} in {len(a['peers'])} similar pro games.{caveat}</p>",
                 f'<a href="{link}:{a["t"]}">Compare the fight</a>',
             )
     except (OSError, ValueError, IndexError, KeyError, TypeError):
@@ -354,7 +359,11 @@ def new_references(root):
     imported = {entry[0] for entry in players["stamp"][1]}
     links = []
     games = set()
-    for row in players["rows"]:
+    years = Counter(r.get("year") for r in players["rows"] if r["side"] == 1)
+    recent = {r["match"] for r in players["rows"] if r.get("year") in (2025, 2026)}
+    missing = sorted({"PvP", "PvT", "PvZ", "TvT", "TvZ", "ZvZ"} - recent)
+    gaps = f"No 2025 or 2026 examples for {', '.join(missing)}." if missing else ""
+    for row in sorted(players["rows"], key=lambda r: r.get("year") or 0):
         key = row["key"].removeprefix("pro")
         games.add(key)
         if (
@@ -363,9 +372,13 @@ def new_references(root):
             or not (play / (key + ".review.js")).is_file()
         ):
             continue
-        text = escape(f"{row['name']} vs {row['opp']} on {row['map']}")
+        text = escape(
+            f"{row.get('year', '')} · {row['name']} vs {row['opp']} on {row['map']}"
+        )
         links.append(f'<a href="play/index.html#{key}:1">{text}</a>')
     examples = " · ".join(links[-3:])
     return f"""<section class="series"><h3>What can we compare to pro play?</h3>
+    <p>Pro games by year · 2026 ({years[2026]}) · 2025 ({years[2025]}) · 2024 ({years[2024]}). <b>{gaps}</b> We set aside {len(players.get("excluded", {}))} games, including patch 5.0.16.</p>
+    <p>Across builds, use worker losses to find responses worth reviewing. Economy and combat scores require matching builds.</p>
     <p>We could score {stats["graded"]:,} of {stats["episodes"]:,} local situations in the bot archive against {len(games):,} pro games. Each score requires a complete encounter and at least three similar games. The comparisons show where to investigate, without assigning a cause.</p>
     {examples}</section>"""

@@ -1,11 +1,13 @@
+import io
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from host_replays import RECENT, download
 from play_library import import_packs
-from play_review import encode, separate_warp_ins
+from play_review import encode, exclusion, played_year, separate_warp_ins
 from replay_archive import connect, inventory, load, migrate_warp_ins
 from situations import describe, encounters, grade, index_pro
 
@@ -13,6 +15,7 @@ from situations import describe, encounters, grade, index_pro
 class SituationTests(unittest.TestCase):
     def setUp(self):
         self.game = {
+            "build": 75689,
             "end": 9000,
             "buildings": [
                 [0, 1, "Nexus", 20, 20, 0, None, 1],
@@ -53,6 +56,28 @@ class SituationTests(unittest.TestCase):
         self.assertEqual([b[0] for b in migrated["born"]], [180, 300])
         self.assertFalse(migrated["kills"][-1][-1])
 
+    def test_reference_rules(self):
+        self.assertEqual(played_year(133801632000000000), 2025)
+        self.assertIsNone(played_year(None))
+        game = dict(
+            self.game,
+            year=2025,
+            patch="5.0.14",
+            born=[
+                [0, s, n] for s, n in [(1, "Drone"), (2, "Probe")] for _ in range(12)
+            ],
+        )
+        self.assertFalse(exclusion(game))
+        self.assertFalse(exclusion(dict(game, year=2024)))
+        for change in [
+            {"year": 2023},
+            {"year": None},
+            {"patch": None},
+            {"patch": "5.0.16"},
+            {"born": game["born"][4:]},
+        ]:
+            self.assertTrue(exclusion(dict(game, **change)))
+
     def test_parallel(self):
         self.assertEqual(
             [(a["area"], a["w"], a["took"]) for a in self.scenes],
@@ -92,6 +117,32 @@ class SituationTests(unittest.TestCase):
             (p / "a.SC2Replay").write_bytes(b"another")
             self.assertEqual(len(inventory(db, [p])), 2)
             db.close()
+
+    def test_recent_download_rejects_html_and_preserves_existing_zip(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            name = next(iter(RECENT))
+            dest = folder / name
+            with (
+                patch(
+                    "host_replays.urllib.request.urlopen",
+                    return_value=io.BytesIO(b"<html>Sign in</html>"),
+                ),
+                self.assertRaises(zipfile.BadZipFile),
+            ):
+                download(folder, name, None)
+            self.assertFalse(dest.exists())
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("replays/game.SC2Replay", b"data")
+            raw = buf.getvalue()
+            with patch(
+                "host_replays.urllib.request.urlopen", return_value=io.BytesIO(raw)
+            ) as fetch:
+                download(folder, name, None)
+                download(folder, name, None)
+                fetch.assert_called_once()
+                self.assertEqual(dest.read_bytes(), raw)
 
     def test_pack(self):
         with tempfile.TemporaryDirectory() as d:

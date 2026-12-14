@@ -7,7 +7,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 import host_replays
-from scorecard import comparison, gallery, ladder, order_panel, summarize
+from scorecard import (
+    comparison,
+    gallery,
+    ladder,
+    new_references,
+    order_panel,
+    summarize,
+)
 from worker_drills import replay_loss
 
 
@@ -17,6 +24,24 @@ class ReviewTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / "arena/eval-loop/runtime"
         self.root.mkdir(parents=True)
+
+    def test_report_missing_recent_matchups(self):
+        folder = self.root / "play"
+        folder.mkdir()
+        rows = [
+            {"key": "pro1", "side": 1, "year": 2024, "match": "TvT"},
+            {"key": "pro2", "side": 1, "year": 2026, "match": "PvP"},
+            {"key": "pro2", "side": 2, "year": 2026, "match": "PvP"},
+        ]
+        (folder / "players.json").write_text(
+            json.dumps({"rows": rows, "stamp": [0, []]})
+        )
+        (folder / "coverage.json").write_text(
+            json.dumps({"stats": {"graded": 0, "episodes": 0}})
+        )
+        report = new_references(self.root)
+        self.assertIn("2026 (1)", report)
+        self.assertIn("No 2025 or 2026 examples for PvT, PvZ, TvT, TvZ, ZvZ.", report)
 
     def test_download_staging(self):
         path = self.root / "pack.zip"

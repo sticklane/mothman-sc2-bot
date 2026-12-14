@@ -6,7 +6,7 @@ from collections import Counter
 from contextlib import closing
 
 from clips import WORKERS
-from play_review import BASE, FPS, encode
+from play_review import BASE, FPS, encode, standard_start
 from replay_archive import load
 from situations import RADIUS, SCOUTS, STATIC, WINDOW, encounters, unit
 
@@ -209,12 +209,15 @@ def connect(folder):
         role text, threat text, complete integer, context text, outcome text,
         primary key(sha,side,seq));
     create index if not exists by_contact on cases(role,threat);
+    create table if not exists game_builds(
+        sha text primary key, baseBuild integer, year integer);
     """)
     return db
 
 
 def inventory(out):
-    pro = {r["key"][3:] for r in json.loads((out / "players.json").read_text())["rows"]}
+    catalog = json.loads((out / "players.json").read_text())
+    pro = {r["key"][3:]: r["year"] for r in catalog["rows"]}
     with closing(
         sqlite3.connect(f"file:{out / 'archive.sqlite'}?mode=ro", uri=True)
     ) as src:
@@ -233,7 +236,7 @@ def inventory(out):
             )
             split = (
                 "exclude"
-                if confirm or label == "drill"
+                if confirm or label == "drill" or sha in catalog["excluded"]
                 else "validation"
                 if int(sha[:8], 16) % 5 == 0
                 else "train"
@@ -241,10 +244,12 @@ def inventory(out):
             yield (
                 sha,
                 status,
-                f"{VERSION}:{version}:{status}:{label}:{split}:{mtime}",
+                f"{VERSION}:{version}:{status}:{label}:{split}:{mtime}"
+                + (f":{pro[sha]}" if sha in pro else ""),
                 label,
                 split,
                 mtime,
+                pro.get(sha),
             )
 
 
@@ -252,7 +257,7 @@ def remove(db, sha):
     if db.execute("select 1 from sqlite_master where name='matched'").fetchone():
         db.execute("delete from matched where sha=?", (sha,))
         db.execute("delete from pairs where sha=?", (sha,))
-    for table in ("cases", "sides", "games"):
+    for table in ("cases", "sides", "games", "game_builds"):
         db.execute(f"delete from {table} where sha=?", (sha,))
 
 
@@ -266,7 +271,7 @@ def ingest(db, out):
             todo.append(row)
     for sha in old:
         remove(db, sha)
-    for i, (sha, status, stamp, source, split, mtime) in enumerate(
+    for i, (sha, status, stamp, source, split, mtime, year) in enumerate(
         sorted(todo, key=lambda r: (r[3] != "pro", -r[5]))
     ):
         remove(db, sha)
@@ -278,10 +283,15 @@ def ingest(db, out):
                 if (
                     game["speed"] != 4
                     or game["build"] < 38215
+                    or not standard_start(game)
                     or "MicroDummy" in game["names"]
                     or len(game["bases"]) != 2
                 ):
                     split = "exclude"
+                db.execute(
+                    "insert into game_builds values(?,?,?)",
+                    (sha, game["build"], year or game.get("year")),
+                )
                 records = list(extract(game))
                 for side, name in enumerate(game["names"], 1):
                     matchup = "v".join(
@@ -329,4 +339,21 @@ def ingest(db, out):
         if i % 2000 == 0:
             print(i, "of", len(todo), flush=True)
     db.commit()
-    return len(todo) + len(old)
+    # Older caches already contain the starting births. Read them once without
+    # regenerating every decision window.
+    missing = list(
+        db.execute("""select sha from games where error='' and
+        not exists(select 1 from game_builds b where b.sha=games.sha)""")
+    )
+    for i, (sha,) in enumerate(missing):
+        game = load(out, sha)
+        if not standard_start(game):
+            db.execute("update games set split='exclude' where sha=?", (sha,))
+        db.execute(
+            "insert into game_builds values(?,?,?)",
+            (sha, game["build"], game.get("year")),
+        )
+        if i % 500 == 0:
+            db.commit()
+    db.commit()
+    return len(todo) + len(old) + len(missing)

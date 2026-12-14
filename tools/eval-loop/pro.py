@@ -1,5 +1,6 @@
 """Descriptive professional replay benchmarks for the arena's P1 side."""
 
+import hashlib
 import json
 import math
 import statistics
@@ -91,13 +92,34 @@ def _checkpoints(path):
     race, opponent = (next(iter(bases[pid])) for pid in (1, 2))
     if workers[1] != [race] * 12 or workers[2] != [opponent] * 12:
         return None
-    return f"{race}v{opponent}", snapshots
+    return f"{race}v{opponent}", snapshots, header["m_version"]["m_baseBuild"]
 
 
 @lru_cache(maxsize=4)
 def _reference(path, modified_ns, size):
     with path.open(encoding="utf-8") as stream:
         return tuple(json.loads(line) for line in stream if line.strip())
+
+
+@lru_cache(maxsize=2)
+def _active(catalog, modified_ns):
+    data = json.loads(catalog.read_text())
+    return {
+        row["key"][3:] for row in data["rows"] if row.get("year") in (2024, 2025, 2026)
+    }
+
+
+@lru_cache(maxsize=2048)
+def _digest(path, modified_ns):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _included(side, active):
+    if "replay_path" not in side:
+        return False
+    path = Path(side["replay_path"])
+    return path.is_file() and _digest(path, path.stat().st_mtime_ns) in active
 
 
 def _valid_value(value):
@@ -111,22 +133,31 @@ def compare_replay(path, reference=DEFAULT_REFERENCE):
     sides, including both sides of a mirror match. Workers are the active
     worker count.
     Army value is the tracker sum of minerals and gas used in active forces.
-    These are descriptive cross-patch benchmarks. Missing comparisons produce
+    These are descriptive same-build benchmarks. Missing comparisons produce
     no rows, while file and decoder errors propagate to the caller.
     """
     extracted = _checkpoints(path)
     if extracted is None:
         return []
-    matchup, snapshots = extracted
+    matchup, snapshots, build = extracted
     if not snapshots:
         return []
 
     reference = Path(reference).resolve()
+    active = None
+    if reference == DEFAULT_REFERENCE.resolve():
+        catalog = reference.parent.parent / "runtime/play/players.json"
+        if not catalog.exists():
+            return []
+        active = _active(catalog, catalog.stat().st_mtime_ns)
     stat = reference.stat()
     cohort = [
         side
         for side in _reference(reference, stat.st_mtime_ns, stat.st_size)
-        if side.get("matchup") == matchup and _valid_value(side.get("duration_sec"))
+        if side.get("matchup") == matchup
+        and side.get("base_build") == build
+        and _valid_value(side.get("duration_sec"))
+        and (active is None or _included(side, active))
     ]
     rows = []
     for minute, metrics in sorted(snapshots.items()):

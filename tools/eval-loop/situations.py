@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from statistics import median
 
 from clips import WORKERS
-from play_review import BASE, FPS
+from play_review import BASE, FPS, peer_priority
 
 WINDOW = 672
 RADIUS = 18
@@ -189,6 +189,8 @@ def describe(game, pockets, side):
                 "lost": losses[side],
                 "took": losses[foe],
                 "build": structures[side],
+                "baseBuild": game["build"],
+                "year": game.get("year"),
                 "destroyed": structures[foe],
                 "complete": game["end"] >= t + WINDOW,
             }
@@ -209,10 +211,12 @@ def index_pro(records):
     return index
 
 
-def similar(index, match, a):
+def similar(index, match, a, exclude=None):
     choices = []
     local = set(a["ours"] + a["theirs"]) - WORKERS
     for key, p, b in index.get(signature(match, a), []):
+        if key == exclude:
+            continue
         dt = abs(a["t"] - b["t"]) / FPS
         if dt > (
             45
@@ -234,9 +238,16 @@ def similar(index, match, a):
             - overlap
             + 0.25 * (a["area"] != b["area"])
         )
-        choices.append((score, key, p, b["t"], b))
+        cross, penalty = peer_priority(a["baseBuild"], b)
+        choices.append(((cross, score + penalty), key, p, b["t"], b))
     best = {}
-    for _, key, p, t, b in sorted(choices, key=lambda v: v[:4]):
+    for (cross, _), key, p, t, b in sorted(choices, key=lambda v: v[:4]):
+        if (
+            cross
+            and len(best) >= 3
+            and all(v[2]["baseBuild"] == a["baseBuild"] for v in best.values())
+        ):
+            break
         best.setdefault(key, (p, t, b))
         if len(best) == 8:
             break
@@ -244,8 +255,7 @@ def similar(index, match, a):
 
 
 def grade(index, match, a, exclude=None):
-    peers = similar(index, match, a)
-    peers.pop(exclude, None)
+    peers = similar(index, match, a, exclude)
     if not peers:
         return
     a["peers"] = [
@@ -264,9 +274,14 @@ def grade(index, match, a, exclude=None):
         ]
         for k, (p, t, b) in peers.items()
     ]
+    a["crossBuild"] = any(
+        b["baseBuild"] != a["baseBuild"] for _, _, b in peers.values()
+    )
     if not a["complete"] or len(peers) < 3 or a["kind"] == "Scout contact":
         return
     field = a["area"] == "Field"
+    if field and a["crossBuild"]:
+        return
     away = a["area"].startswith("Away")
 
     def measure(row):

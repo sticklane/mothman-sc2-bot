@@ -38,7 +38,7 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <p>The practice queue excludes reserved confirmation games. Each window starts at a recorded loss or a sampled visitor near a base. The grouping radius is 18 map units. A ground incursion can be a runby or part of a bigger attack. A worker or observer near a base is a scouting clue. The tracker does not establish intent. Openings use observed enemy structures, including buildings started closer to our main than theirs. “Pool by 0:30” is a timing category, not an inferred supply count.</p>
 <p>This retrospective view uses the whole encounter, including deaths, to select peers. Decisions in parallel matches on the first tick and measures subsequent damage separately.</p>
 <p>Local matches use the same matchup, home, away or field setting, situation category and prominent opposing or visiting unit. Start times must be within 45 seconds early, two minutes in midgame or five minutes later. Nearby static defense counts can differ by one. Shared unit types and similar timing rank examples. Each pro recording contributes once, up to eight examples. Opponent behavior, patches, army sizes and maps can still differ.</p>
-<p>Only complete windows with at least three examples receive a relative score. At home it compares workers lost, away it compares workers killed, and in the field it compares the difference in nonworker, nonbuilding kills. Units have different values. These comparisons flag decisions to investigate, not mistakes proven by the score. Scouts, missing evidence and small samples stay descriptive. The examples include pro losses. A full-game comparison can be selected separately and does not count toward a local score.</p>
+<p>We favor 2025 and 2026 among close matches and use 2024 for additional examples. Across builds, worker losses help choose drills. We skip field scores and opening benchmarks. Only complete windows with at least three examples receive a relative score. At home it compares workers lost, away it compares workers killed, and in the field it compares the difference in nonworker, nonbuilding kills. Units have different values. These comparisons flag decisions to investigate, not mistakes proven by the score. Scouts, missing evidence and small samples stay descriptive. The examples include pro losses. A full-game comparison can be selected separately and does not count toward a local score.</p>
 <p>Sources include named competitors from the local human replay archive and imports in the designated tournament inbox. See <a href="coverage.json">unreadable or unsupported recordings</a>, <a href="practice.json">suggested drills</a>, <a href="https://www.patreon.com/GSL/sitemap">official GSL listings</a> and <a href="https://lotv.spawningtool.com/replaypacks/">Spawning Tool packs</a>.</p></details>
 </main>
 <script src="library.js"></script>
@@ -106,11 +106,16 @@ function scene(){
  a=$('scene').value===''?null:scenes[+$('scene').value]
  $('facts').textContent=a?('Observed locally · '+a.ours.join(', ')+' vs '+a.theirs.join(', ')+'. Workers lost '+a.w+' · killed '+a.k+' · other units lost '+a.lost+' · killed '+a.took+' · structures lost '+a.build+' · destroyed '+a.destroyed+'. '+(a.metric?a.metric+' '+a.value+' vs pro median '+a.median+' across '+a.peers.length+' games.':!a.complete?'The replay ends inside this window.':'No reliable score for this window.')):'Explore the full replay below.'
  const peers=(a?.peers||[]).map(([k,p,t,x,y,w,kills,lost,took,d,area])=>({...PRO.find(y=>y.key===k&&y.side===p),t,x,y,w,kills,lost,took,d,area,why:'Local'}))
+ if(peers.length){
+  const recent=peers.filter(p=>p.year>=2025).length
+  $('facts').textContent+=recent?' '+recent+' of '+peers.length+' examples from 2025 or 2026.':' All examples from 2024.'
+  if(a.crossBuild)$('facts').textContent+=' Different builds. Use these examples to review the response.'
+ }
  const norm=m=>m.toLowerCase().replace(/(aie(_v\d+)?| le)$/,'').trim()
  const others=PRO.filter(y=>r.standard&&y.match===r.match&&y.key.slice(3)!==$('game').value.split(':')[0]).map(y=>({...y,why:y.opening===r.opening?'Opening':norm(y.map)===norm(r.map)?'Map':'Matchup',same:norm(y.map)===norm(r.map),spawn:y.base?.join()===r.base?.join()})).sort((x,y)=>rank(y)-rank(x))
- function rank(y){return 4*(y.why==='Opening')+2*y.same+Number(y.spawn)}
+ function rank(y){return 8*(y.build===g.build)+0.5*(y.year>=2025)+4*(y.why==='Opening')+2*y.same+Number(y.spawn)}
  peerList=[...peers,...others]
- $('peer').innerHTML=peerList.map((z,i)=>opt(i,[z.why,z.name+' vs '+z.opp,z.map,z.opening,z.t!=null?tm(z.t):''].filter(Boolean).join(' · '))).join('')||opt('','No matching pro replay')
+ $('peer').innerHTML=peerList.map((z,i)=>opt(i,[z.why,z.year,z.patch,z.name+' vs '+z.opp,z.map,z.opening,z.t!=null?tm(z.t):''].filter(Boolean).join(' · '))).join('')||opt('','No matching pro replay')
  compare()
 }
 async function compare(){
@@ -119,7 +124,7 @@ async function compare(){
  if(pro){await load(pro.key);if(seq!==generation)return;pg=recordings[pro.key]}
  offset=pro?.t!=null?pro.t-a.t:0
  $('stage').value=Math.ceil((a?.t??0)/22.4)+10
- $('explain').textContent=pro?(pro.why==='Local'?'Aligned by local contact. ':'Full-game context only. ')+pro.name+' '+({1:'won',2:'lost'}[pg.result[pro.side-1]]||'had no recorded result')+' on '+pro.map+'. '+(pro.build!==g.build?'Different builds · '+g.build+' and '+pro.build+'. ':'')+(pro.opening!==r.opening?'Different openings. ':'')+(pg.born.some(u=>u[2]==='MothershipCore')?'This game includes the Mothership Core. ':'')+pg.source:'No comparable pro game. The replay remains available.'
+ $('explain').textContent=pro?(pro.why==='Local'?'Aligned by local contact. ':'Full-game context only. ')+pro.name+' '+({1:'won',2:'lost'}[pg.result[pro.side-1]]||'had no recorded result')+' on '+pro.map+'. '+(pro.build!==g.build?'Different builds · '+g.build+' and '+pro.build+'. Compare positioning and responses. Timings and trades may differ. ':'')+(pro.opening!==r.opening?'Different openings. ':'')+(pg.born.some(u=>u[2]==='MothershipCore')?'This game includes the Mothership Core. ':'')+pg.source:'No comparable pro game. The replay remains available.'
  $('local').innerHTML=pro?.area&&a?table(['Local window',r.name,pro.name],[
  ['Place',a.area,pro.area],['Start',tm(a.t),tm(pro.t)],['Nearby defenses',a.def,pro.d],['Workers lost',a.w,pro.w],['Workers killed',a.k,pro.kills],['Other units lost',a.lost,pro.lost],['Other units killed',a.took,pro.took]]):''
  function sites(game,who){
@@ -136,7 +141,7 @@ async function compare(){
  const us=sites(g,r),them=pg?sites(pg,pro):new Map(),blank=['—','—','—']
  $('spacing').innerHTML=table(['Site',r.name,'From main','Nearest site',pro?.name||'No reference','From main','Nearest site'],[...new Set([...us.keys(),...them.keys()])].map(k=>[k,...(us.get(k)||blank),...(them.get(k)||blank)]))
  const metrics=y=>[tm(y.pool),tm(y.production),y.distance??'—',(y.unit||'—')+' '+tm(y.first),tm(y.contact),y.workers??'—',y.structures??'—']
- const values=metrics(r),bench=pro?metrics(pro):[]
+ const values=metrics(r),bench=pro?.build===g.build?metrics(pro):[]
  $('metrics').innerHTML=table(['Opening',r.name,pro?.name||'No reference'],['Enemy Pool','First production or defense','Distance from main','First army unit','First kill near home (40 units)','Workers lost before 5:00','Structures lost before 5:00'].map((v,i)=>[v,values[i],bench[i]??'—']))
  draw();ledger()
 }

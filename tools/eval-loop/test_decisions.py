@@ -19,7 +19,7 @@ def game():
         "result": [1, 2],
         "speed": 4,
         "map": "Map",
-        "build": 60000,
+        "build": 75689,
         "bases": {"1": ["P", 20, 20], "2": ["Z", 110, 110]},
         "buildings": [
             [0, 1, "Nexus", 20, 20, 0, None, 1],
@@ -40,7 +40,12 @@ def game():
             [1350, 1, "Probe", 52, 22, "Zergling", False],
             [1450, 1, "Probe", 22, 21, "Zergling", False],
         ],
-        "born": [[1350, 1, "Probe", 20, 20, 15]],
+        "born": [
+            [0, s, worker, 20, 20, i + 100 * s]
+            for s, worker in [(1, "Probe"), (2, "Drone")]
+            for i in range(12)
+        ]
+        + [[1350, 1, "Probe", 20, 20, 15]],
     }
 
 
@@ -102,6 +107,8 @@ class Decisions(unittest.TestCase):
                 "seq": seq,
                 "side": 1,
                 "matchup": "PvZ",
+                "baseBuild": 75689,
+                "year": 2025,
                 "context": encode(c),
                 "outcome": encode(y),
             }
@@ -111,9 +118,23 @@ class Decisions(unittest.TestCase):
         self.assertEqual(len({r[1] for r in choices}), 8)
         self.assertNotIn(0, [r[1] for r in choices])
         self.assertIsNone(distance(c, {**c, "ours": c["theirs"], "theirs": c["ours"]}))
-        self.assertEqual(grade("defend", "Zergling", y, choices[:2]), {})
-        self.assertEqual(grade("defend", "Drone", y, choices), {})
-        self.assertEqual(grade("defend", "Zergling", y, choices)["gap"], 0)
+        self.assertEqual(grade("defend", "Zergling", y, choices[:2], 75689), {})
+        self.assertEqual(grade("defend", "Drone", y, choices, 75689), {})
+        self.assertEqual(grade("defend", "Zergling", y, choices, 75689)["gap"], 0)
+        self.assertEqual(
+            grade("field", "Zergling", y, choices, 93333), {"crossBuild": True}
+        )
+        self.assertTrue(grade("defend", "Zergling", y, choices, 93333)["crossBuild"])
+        recent = [dict(row(i, 1), year=2024 if i < 5 else 2025) for i in range(7)]
+        self.assertEqual(References(recent).choose(row(9, 1))[0][1], 5)
+        recent.extend(dict(row(i, 1), baseBuild=93333) for i in range(7, 10))
+        self.assertEqual(
+            len(References(recent).choose(dict(row(11, 1), baseBuild=93333))), 3
+        )
+        c, y = records(game())[1344]
+        self.assertEqual(
+            References([row(1, 1)]).choose(dict(row(2, 1), baseBuild=93333)), []
+        )
 
     def test_group_repeated_schedule_and_keep_missing_start(self):
         lines = [
@@ -149,8 +170,10 @@ class Decisions(unittest.TestCase):
                 src.commit()
                 return key
 
-            refs = [{"key": "pro" + add(i, str(i), True)} for i in (1, 2, 3)]
-            (out / "players.json").write_text(encode({"rows": refs}))
+            refs = [
+                {"key": "pro" + add(i, str(i), True), "year": 2025} for i in (1, 2, 3)
+            ]
+            (out / "players.json").write_text(encode({"rows": refs, "excluded": {}}))
             for i in (6, 7, 8):
                 add(i, str(i))
             add(8, "duplicate")
@@ -180,7 +203,14 @@ class Decisions(unittest.TestCase):
             queue = practice(db, folder, catalog)
             self.assertEqual([(q["games"], q["wins"]) for q in queue], [(3, 3)])
             self.assertTrue(json.loads((folder / "practice.json").read_text()))
-            (out / "players.json").write_text(encode({"rows": refs[:-1]}))
+            db.execute(
+                "update game_builds set baseBuild=93333 where sha=?",
+                (refs[0]["key"][3:],),
+            )
+            self.assertLess(len(list(examples(db))), len(rows))
+            (out / "players.json").write_text(
+                encode({"rows": refs[:-1], "excluded": {refs[-1]["key"][3:]: "5.0.16"}})
+            )
             self.assertEqual(mining.ingest(db, out), 1)
             self.assertEqual(compare(db, folder), 9)
             self.assertFalse(practice(db, folder, catalog))

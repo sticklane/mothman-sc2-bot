@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 from clips import WORKERS
@@ -118,6 +119,44 @@ def separate_warp_ins(game):
     return True
 
 
+def played_year(filetime):
+    try:
+        return datetime.fromtimestamp(filetime / 10**7 - 11644473600, UTC).year
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def standard_start(game):
+    workers = [0, 0]
+    for tick, side, name, *_ in game["born"]:
+        if tick == 0 and side in (1, 2) and name in WORKERS:
+            workers[side - 1] += 1
+    return workers == [12, 12] and game.get("patch") != "5.0.16"
+
+
+def exclusion(game):
+    if not game.get("patch") or not game.get("build"):
+        return "unknown build"
+    if game["patch"] == "5.0.16":
+        return "5.0.16"
+    if game.get("year") not in (2024, 2025, 2026):
+        return "outside 2024 to 2026 or undated"
+    if not standard_start(game):
+        return "nonstandard start"
+    return ""
+
+
+def peer_priority(build, other):
+    # Prefer the same rules, then recent play among comparably close scenes.
+    return (build != other["baseBuild"], 0.35 if other["year"] == 2024 else 0)
+
+
+def peer_limit(ranked, build):
+    # Never dilute a sufficient same-build sample with other patches.
+    exact = [p for p in ranked if p[-2]["baseBuild"] == build]
+    return (exact if len(exact) >= 3 else ranked)[:8]
+
+
 def parse(path):
     tools = _replay_tools()
     archive = tools.StdlibMPQArchive(str(path))
@@ -131,7 +170,11 @@ def parse(path):
         raise ValueError("Expected two players")
     names = [clean(p["m_name"]).split("<sp/>")[-1] for p in players]
     raw_details, _ = tools.decode_versioned(archive.read_file("replay.details"), 0)
+    version = header["m_version"]
+    parts = [version.get(k) for k in ("m_major", "m_minor", "m_revision")]
     game = {
+        "year": played_year(raw_details.get(5)),
+        "patch": ".".join(map(str, parts)) if None not in parts else None,
         "speed": raw_details.get(12),
         "map": clean(details["m_title"]),
         "names": names,
@@ -337,6 +380,8 @@ def profile(game, side):
         "opp": game["names"][other - 1],
         "end": game["end"],
         "build": game["build"],
+        "year": game.get("year"),
+        "patch": game.get("patch"),
     }
 
 
@@ -359,11 +404,25 @@ def references(out):
         DEFAULT_REFERENCE.stat().st_mtime_ns,
         [[p.stem, p.stat().st_mtime_ns] for p in packs],
         TRACKER_VERSION,
+        "played-2024-26-standard-v1",
     ]
     if cache.exists() and json.loads(cache.read_text())["stamp"] == stamp:
         return json.loads(cache.read_text())["rows"]
     rows = []
     seen = set()
+    excluded = {}
+
+    def record(game, digest, source):
+        key = "pro" + digest
+        seen.add(digest)
+        game["source"] = source
+        save(out / (key + ".js"), f"storeGame({encode(key)},{encode(game)})")
+        reason = exclusion(game)
+        if reason:
+            excluded[digest] = reason
+        else:
+            rows.extend([dict(profile(game, i), key=key) for i in (1, 2)])
+
     for line in DEFAULT_REFERENCE.read_text().splitlines():
         r = json.loads(line)
         if r["pid"] != 1 or not {r["player_name"], r["opponent_name"]} <= PROS:
@@ -373,12 +432,7 @@ def references(out):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         if digest in seen:
             continue
-        seen.add(digest)
-        game = parse(path)
-        key = "pro" + digest
-        game["source"] = path.name
-        save(out / (key + ".js"), f"storeGame({encode(key)},{encode(game)})")
-        rows.extend([dict(profile(game, i), key=key) for i in (1, 2)])
+        record(parse(path), digest, path.name)
     for path in packs:
         if path.stem in seen:
             continue
@@ -390,10 +444,6 @@ def references(out):
         game = parse(path)
         if game["speed"] != 4 or len(game["bases"]) != 2 or game["build"] < 38215:
             continue
-        key = "pro" + path.stem
-        game["source"] = path.parent.name
-        seen.add(path.stem)
-        save(out / (key + ".js"), f"storeGame({encode(key)},{encode(game)})")
-        rows.extend([dict(profile(game, i), key=key) for i in (1, 2)])
-    save(cache, encode({"stamp": stamp, "rows": rows}))
+        record(game, path.stem, path.parent.name)
+    save(cache, encode({"stamp": stamp, "rows": rows, "excluded": excluded}))
     return rows

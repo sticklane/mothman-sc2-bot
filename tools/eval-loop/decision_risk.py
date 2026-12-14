@@ -61,13 +61,19 @@ def features(match, tick, c):
     ]
 
 
+ARENA_BUILD = 75689  # 4.10.0, verified from AI Arena and local evaluation replays
+
+
 def examples(db):
-    rows = db.execute("""select sha,side,seq,source,split,matchup,tick,context,outcome,threat
-          from cases join sides using(sha,side) join games using(sha)
+    rows = db.execute(
+        """select sha,side,seq,source,split,matchup,tick,context,outcome,threat
+          from cases join sides using(sha,side) join games using(sha) join game_builds using(sha)
           where role='defend' and json_extract(context,'$.site')!='fallen base' and complete and split in ('train','validation')
-          and (source='pro' or (bot and not exists
+          and baseBuild=? and (source='pro' and year>=2025 or (bot and not exists
             (select 1 from sides s where s.sha=games.sha and s.side!=sides.side and s.bot)))
-          order by sha,side,seq""")
+          order by sha,side,seq""",
+        (ARENA_BUILD,),
+    )
     for sha, side, seq, domain, split, match, t, ctx, target, threat in rows:
         yield (
             split,
@@ -149,7 +155,7 @@ def train(db, folder):
     baseline = torch.tensor(
         [(hits[g] + 10 * prior) / (counts[g] + 10) for _, _, g in keys]
     )
-    report = {"training": domains, "validation": {}}
+    report = {"training": domains, "validation": {}, "baseBuild": ARENA_BUILD}
     for domain in sorted({d for d, _, _ in keys}):
         mask = torch.tensor([d == domain for d, _, _ in keys])
         metrics = {

@@ -32,11 +32,11 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <details open><summary>Recurring issues in training games</summary>
 <p>Count each game once per issue, including wins. Open a game to inspect the evidence. Tests use existing arena fixtures. Unmapped issues need review.</p>
 <div class="scroll"><table><thead><tr><th>Situation</th><th>Games</th><th>In wins</th><th>Examples</th><th>Tests</th></tr></thead><tbody id="issues"></tbody></table></div></details>
-<details><summary>Can we predict another worker loss?</summary><p>The model forecasts additional worker deaths at the same base over the next 30 seconds. Lower Brier scores mean smaller probability errors. The baseline uses the matchup and threat. The parallel model adds other recent contacts. Both models are offline.</p>
+<details><summary>Can we predict another worker loss?</summary><p>The model trains and validates on arena build 75689. It forecasts additional worker deaths at the same base over the next 30 seconds. Lower Brier scores mean smaller probability errors. The baseline uses the matchup and threat. The parallel model adds other recent contacts. Both models are offline.</p>
 <div class="scroll"><table><thead><tr><th>Held out</th><th>Games</th><th>Windows</th><th>Baseline</th><th>Local</th><th>Parallel</th></tr></thead><tbody id="risk"></tbody></table></div></details>
 <details><summary>How to interpret a comparison</summary><p>Local matches use the same matchup, role, site type, threat and initial worker hit status. Timing, sampled units on each side, buildings and other recent contacts rank examples. Scouts remain ungraded. A contact can start with a recorded death. That first tick is excluded from the damage target. Nearby building offsets are in map coordinates. The tracker cannot verify whether a wall is sealed. The tracker samples units sparsely and can reveal information unavailable to the player.</p>
 <p>Economy windows start every 30 seconds from 1 to 10 minutes. Peers share timing, matchup, base counts, recent worker loss status, pressure at home and observed Zerg opening category. Recent worker production may differ by up to three. The opening uses enemy buildings already started in the replay. A pool by 30 seconds does not establish the supply count.</p>
-<p>Scores require a full window and at least three distinct reference games. The closest eight can contribute, with up to three links shown. Whole replays are assigned to training or validation by content hash. Only training references supply comparisons. Sparse evidence, different patches, maps, strategies and unit counts limit interpretation. A gap is a reason to investigate.</p></details>
+<p>We favor 2025 and 2026 when local situations are similarly close. We also use 2024. We exclude 5.0.16 and games without 12 starting workers per side. Economy and field scores require matching builds. Across builds, worker losses can suggest a drill. Scores require a full window and at least three distinct reference games. The closest eight can contribute, with up to three links shown. Whole replays are assigned to training or validation by content hash. Only training references supply comparisons. Sparse evidence, different patches, maps, strategies and unit counts limit interpretation. A gap is a reason to investigate.</p></details>
 </main>
 <script src="../library.js"></script><script src="review.js"></script>
 <script>
@@ -44,6 +44,7 @@ const $=id=>document.getElementById(id), esc=s=>String(s).replaceAll('&','&amp;'
 const tm=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
 const key=r=>r[0]+':'+r[1], games=new Map(LIB.map(r=>[key(r),r])), roles={defend:'Defense',raid:'Raid',field:'Field',scout:'Scouting',economy:'Economy'}
 const {stats,queue,logs,risk}=REVIEW
+const editions=new Map(PRO.map(r=>[r.key.slice(3), [r.year,r.patch].filter(Boolean).join(' · ')]))
 $('coverage').textContent=stats.scored.toLocaleString()+' of '+stats.windows.toLocaleString()+' windows scored across both players. '+stats.references+' of '+stats.pro+' pro games supply comparisons. '+stats.unreadable+' replays could not be decoded.'
 function link(k,p,i,label){return '<a href="#'+k+':'+p+':'+i+'">'+esc(label)+'</a>'}
 $('issues').innerHTML=queue.map(q=>'<tr><td>'+esc([q.match,q.phase,roles[q.role],q.role==='economy'?(q.threat==='unknown'?'worker production':q.threat):q.threat].join(' · '))+'</td><td>'+q.games+'</td><td>'+q.wins+'</td><td>'+q.examples.map(([k,p,t,i,w])=>link(k,p,i,w===1?'Win':w===2?'Loss':'Other')).join(' · ')+'</td><td>'+(q.ids.length?'<details><summary>'+q.ids.length+'</summary>'+q.ids.map(esc).join('<br>')+'</details>':'Review')+'</td></tr>').join('')
@@ -112,14 +113,14 @@ function draw(){
  'At '+x+', '+y+' · Our units '+esc(c.ours.join(', ')||'unsampled')+' · Opponent '+esc(c.theirs.join(', ')||'unsampled')+'. '+c.static.length+' ready static defenses. '+(c.hit?c.hit+(c.hit===1?' worker died':' workers died')+' on the first tick.':'')
  const outcome=econ?'Started '+(a.starts.map(([n,x,y,t])=>tm(t)+' '+esc(n)+' at '+x+', '+y).join(' · ')||'no buildings')+'.':
  'Workers lost / killed '+a.worker.join(' / ')+' · Other units '+a.unit.join(' / ')+' · Buildings '+a.building.join(' / ')
- $('detail').innerHTML='<h3>'+esc(title(selected))+'</h3><small>'+demands+'</small><p>'+summary+'</p><small>Next '+Math.min(30,Math.floor((end-t)/22.4))+' seconds</small><b>'+metric+' '+value+'</b> '+(m.gap!=null?' · Pro median '+m.median+' across '+m.n+' games'+(econ?' · '+m.expanding+' started a base':''):end<t+672?' · Incomplete window':' · No score')+'<p>'+outcome+'</p>'+
+ $('detail').innerHTML='<h3>'+esc(title(selected))+'</h3><small>'+demands+'</small><p>'+summary+'</p><small>Next '+Math.min(30,Math.floor((end-t)/22.4))+' seconds</small><b>'+metric+' '+value+'</b> '+(m.crossBuild?' · Different builds, for review only':'')+(m.recent===0?' · All examples from 2024':m.recent?' · '+m.recent+' of '+m.n+' examples from 2025 or 2026':'')+(m.gap!=null?' · Pro median '+m.median+' across '+m.n+' games'+(econ?' · '+m.expanding+' started a base':''):end<t+672?' · Incomplete window':' · No score')+'<p>'+outcome+'</p>'+
  (m.starts?.length?'<p>Pro starts in this window · '+m.starts.map(([name,count])=>esc(name)+' in '+count+' of '+m.n).join(' · ')+'</p>':'')+
  (m.buildings?'<p>Pro median buildings lost / destroyed '+m.buildings.join(' / ')+'.'+(m.static!=null?' At first contact, '+m.static+' static defenses and '+m.ready+' completed wall candidates nearby.':'')+'</p>':'')+
  (predictions?'<p>Held-out forecast of further worker damage · Local '+Math.round(predictions[0]*100)+'% · With concurrent contacts '+Math.round(predictions[1]*100)+'%</p>':'')+
  (c.front?.length?'<p>Possible wall pieces relative to the base · '+c.front.map(([n,x,y,b])=>esc(n)+' ('+x+', '+y+')'+(b?'':' unfinished')).join(' · ')+'</p>':'')+
  (issue?.ids?.length?'<details><summary>Related arena tests</summary>'+issue.ids.map(esc).join('<br>')+'</details>':'')+
  (econ?'':'<a href="../index.html#'+key(current)+':'+t+':'+x+':'+y+'">Watch this contact</a>')+
- (peers.length?'<h3>Closest pro cases</h3>'+peers.map(([k,p,t,i])=>link(k,p,i,(games.get(k+':'+p)?.[2]||'Pro')+' '+tm(t))).join(' · '):'')+
+ (peers.length?'<h3>Closest pro cases</h3>'+peers.map(([k,p,t,i])=>link(k,p,i,[games.get(k+':'+p)?.[2]||'Pro',tm(t),editions.get(k)].filter(Boolean).join(' · '))).join(' · '):'')+
  '<h3>Overlapping windows</h3>'+(overlaps.map(r=>button(r)).join(' ')||'<p>No other window overlaps.</p>')
  const active=$('list').querySelector('.on')
  if(active)$('list').scrollTop+=active.getBoundingClientRect().top-$('list').getBoundingClientRect().top-60

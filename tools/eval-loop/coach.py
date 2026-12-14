@@ -4,7 +4,7 @@ import hashlib
 import os
 from concurrent.futures import ProcessPoolExecutor
 
-from play_review import encode, profile, references, save
+from play_review import encode, profile, references, save, standard_start
 from replay_archive import OUTPUT, connect, load
 from situations import describe, encounters, grade, index_pro
 
@@ -53,6 +53,7 @@ def analyze(task):
                 and "MicroDummy" not in g["names"]
                 and len(g["bases"]) == 2
                 and g["build"] >= 38215
+                and standard_start(g)
             )
             if standard:
                 for a in scenes:

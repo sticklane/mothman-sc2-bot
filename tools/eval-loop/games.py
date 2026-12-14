@@ -143,6 +143,8 @@ def decision_summary(path, side, modified):
         else:
             metric, value = "workers lost", outcome["worker"][0]
         detail = f"{metric} {value:g} vs a median of {score['median']:g} in {int(score['n'])} pro games"
+        if score.get("crossBuild"):
+            detail += " · Different builds, for review only"
     else:
         detail = "Review unscored decisions"
     title = {

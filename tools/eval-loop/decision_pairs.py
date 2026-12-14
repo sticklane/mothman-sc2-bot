@@ -7,10 +7,10 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from statistics import median
 
-from play_review import FPS, encode, save
+from play_review import FPS, encode, peer_limit, peer_priority, save
 from situations import SCOUTS
 
-VERSION = 3
+VERSION = 4
 
 
 def signature(match, t, c):
@@ -56,13 +56,14 @@ class References:
         index = defaultdict(list)
         for r in rows:
             c = json.loads(r["context"])
+            c.update(baseBuild=r["baseBuild"], year=r["year"])
             index[signature(r["matchup"], r["tick"], c)].append(
                 (r["tick"], r["sha"], r["side"], r["seq"], c, json.loads(r["outcome"]))
             )
         self.index = {k: sorted(v, key=lambda x: x[:4]) for k, v in index.items()}
         self.rank = lru_cache(maxsize=30000)(self._rank)
 
-    def _rank(self, match, t, context):
+    def _rank(self, match, t, context, build):
         c = json.loads(context)
         if c["threat"] == "Unknown":
             return []
@@ -81,11 +82,13 @@ class References:
                 and abs(tick - t) > 120 * FPS
             ):
                 continue
+            cross, penalty = peer_priority(build, other)
+            if cross and c["role"] == "economy":
+                continue
             d = distance(c, other)
             if d is not None:
-                ranked.append(
-                    (d + abs(tick - t) / radius, key, side, tick, seq, other, result)
-                )
+                rank = (cross, d + abs(tick - t) / radius + penalty)
+                ranked.append((rank, key, side, tick, seq, other, result))
         unique = {}
         for pair in sorted(ranked, key=lambda p: p[:5]):
             unique.setdefault(pair[1], pair)
@@ -94,16 +97,25 @@ class References:
         return list(unique.values())
 
     def choose(self, r):
-        return [
-            p
-            for p in self.rank(r["matchup"], r["tick"], r["context"])
-            if p[1] != r["sha"]
-        ][:8]
+        return peer_limit(
+            [
+                p
+                for p in self.rank(
+                    r["matchup"], r["tick"], r["context"], r["baseBuild"]
+                )
+                if p[1] != r["sha"]
+            ],
+            r["baseBuild"],
+        )
 
 
-def grade(role, threat, actual, peers):
+def grade(role, threat, actual, peers, build):
+    cross = any(p[-2]["baseBuild"] != build for p in peers)
+    metadata = {"crossBuild": True} if cross else {}
+    if cross and role in ("field", "economy"):
+        return metadata
     if len(peers) < 3 or (role != "economy" and threat in SCOUTS):
-        return {}
+        return metadata
     if role == "economy":
         measure = lambda y: y["workers"]
     elif role == "field":
@@ -112,7 +124,9 @@ def grade(role, threat, actual, peers):
         measure = lambda y: y["worker"][int(role == "raid")]
     typical = median(measure(p[-1]) for p in peers)
     gap = (measure(actual) - typical) * (1 if role == "defend" else -1)
-    result = {"median": typical, "gap": gap}
+    result = {**metadata, "median": typical, "gap": gap}
+    if cross:
+        return result
     if role == "economy":
         result["expanding"] = sum(bool(p[-1]["expansions"]) for p in peers)
         starts = Counter(
@@ -148,7 +162,8 @@ def compare(db, folder):
         ).encode()
     ).hexdigest()
     refs = References(
-        db.execute(f"""select c.*,s.matchup from cases c join sides s using(sha,side)
+        db.execute(f"""select c.*,s.matchup,b.baseBuild,b.year from cases c join sides s using(sha,side)
+        join game_builds b using(sha)
         where c.sha in (select sha {pool}) and c.complete=1""")
     )
     todo = list(
@@ -163,17 +178,19 @@ def compare(db, folder):
         db.execute("delete from pairs where sha=?", (sha,))
         views = [[], []]
         rows = db.execute(
-            """select c.*,s.matchup from cases c join sides s using(sha,side)
+            """select c.*,s.matchup,b.baseBuild from cases c join sides s using(sha,side)
+        join game_builds b using(sha)
         where c.sha=? order by tick,seq""",
             (sha,),
         )
         for r in rows:
             y = json.loads(r["outcome"])
             peers = refs.choose(r) if r["complete"] and split != "exclude" else []
-            score = grade(r["role"], r["threat"], y, peers)
+            score = grade(r["role"], r["threat"], y, peers, r["baseBuild"])
             keys = [p[1:5] for p in peers]
             score["n"] = len(keys)
             if keys:
+                score["recent"] = sum(p[-2]["year"] >= 2025 for p in peers)
                 db.execute(
                     "insert into pairs values(?,?,?,?,?,?)",
                     (
