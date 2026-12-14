@@ -43,6 +43,7 @@
 
 (provide (struct-out worker-expand-plan)
          construction-walk-expired?
+         expansion-pad-claimed?
          record-fatal-expansion-walk!
          extract-bilateral-attrition
          compute-imminent-power-spike-eta-sec
@@ -55,6 +56,19 @@
          schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
+
+;; Before a foundation is visible, apply the same site radius as
+;; pad-already-owned? to live orders, this step's orders and camera holds.
+(define (expansion-pad-claimed? x y construction staged hold [radius 7.0]) ; physics: 7t ownership radius
+  (define (near? tx ty)
+    (<= (+ (sqr (- x tx)) (sqr (- y ty))) (sqr radius)))
+  (define (claimed? rec)
+    (and (eq? (vector-ref rec 2) 'expand)
+         (memq (vector-ref rec 0) '(walking-to-reveal issued-build))
+         (near? (vector-ref rec 5) (vector-ref rec 6))))
+  (or (and (vector? hold) (near? (vector-ref hold 2) (vector-ref hold 3)))
+      (ormap claimed? staged)
+      (for/or ([rec (in-hash-values construction)]) (claimed? rec))))
 
 ;; Cliffs can make a nearby expansion a long walk. Keep the existing
 ;; timeout for stalled workers and the cross-map limit for every builder.

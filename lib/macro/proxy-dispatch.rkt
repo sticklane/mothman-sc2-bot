@@ -4,7 +4,21 @@
          (only-in "../sc2-placement.rkt" compute-off-path-proxy-candidates sc2-ground-bfs-dist-at
                   solve-cannon-rush-wall-spots extract-simcity-creep-ref footprint-free-of-creep?))
 
-(provide prepare-proxy-staging! proxy-dispatch-due? record-proxy-builder! (struct-out proxy-move))
+(provide prepare-proxy-staging! proxy-dispatch-due? record-proxy-builder!
+         cancel-unplaced-proxies! (struct-out proxy-move))
+
+;; Distance alone cannot distinguish an expansion from a proxy. Preserve
+;; expansion orders and workers already constructing a real foundation.
+(define (cancel-unplaced-proxies! construction proxy-site? recall!)
+  (for ([key (in-list (hash-keys construction))])
+    (define order (hash-ref construction key))
+    (when (and (vector? order)
+               (memq (vector-ref order 0) '(walking-to-reveal issued-build))
+               (eq? (vector-ref order 2) 'build)
+               (or (and (> (vector-length order) 11) (vector-ref order 11))
+                   (proxy-site? (vector-ref order 1) (vector-ref order 5) (vector-ref order 6))))
+      (recall! (vector-ref order 3))
+      (hash-remove! construction key))))
 
 ;; Walking does not reserve minerals or count as starting a structure.
 ;; Only an admitted command can claim a worker across frames.

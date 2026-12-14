@@ -38,6 +38,7 @@
          "../lib/macro/supply-governor.rkt"
          "../lib/macro/bo-executor.rkt"
          "../lib/macro/worker-and-expand-governor.rkt"
+         (only-in "../lib/macro/proxy-dispatch.rkt" cancel-unplaced-proxies!)
          "../lib/macro/counter-comp-solver.rkt"
          "../lib/macro/infra-scaler.rkt"
          "../lib/macro/engine.rkt"
@@ -66,6 +67,24 @@
                       (raise e))])
      (chk)
      (set! *macro-test-passed* (add1 *macro-test-passed*)))))
+
+(let ()
+  (define walk #(walking-to-reveal nexus expand 17 0 94.5 143.5 400 0 100 16 #f))
+  (define issued #(issued-build nexus expand 17 0 94.5 143.5 400 0 101 880 #f))
+  (define proxy #(walking-to-reveal pylon build 21 0 94.5 143.5 100 0 100 16 #t))
+  (define placed #(constructing pylon build 22 0 94.5 143.5 100 0 100 881 #t))
+  (define orders (make-hash (list (cons 'third walk) (cons 'proxy proxy) (cons 'placed placed))))
+  (define recalled '())
+  (cancel-unplaced-proxies! orders (lambda _ #t) (lambda (id) (set! recalled (cons id recalled))))
+  (check-equal? recalled '(21))
+  (check-false (hash-has-key? orders 'proxy))
+  (check-equal? (hash-ref orders 'placed) placed)
+  (check-true (expansion-pad-claimed? 94 143 orders '() #f))
+  (check-false (expansion-pad-claimed? 114 143 orders '() #f) "Another base is still available")
+  (hash-remove! orders 'third)
+  (check-false (expansion-pad-claimed? 94 143 orders (list proxy) #f))
+  (check-true (expansion-pad-claimed? 94 143 orders (list issued) #f))
+  (check-true (expansion-pad-claimed? 94 143 orders '() #(nexus 17 94.5 143.5 400 0 101))))
 
 (let ()
   (define rejected (make-hash))

@@ -70,7 +70,7 @@
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
          (only-in "macro/worker-and-expand-governor.rkt"
-                  construction-walk-expired? record-fatal-expansion-walk!)
+                  construction-walk-expired? record-fatal-expansion-walk! expansion-pad-claimed?)
          "macro/proxy-dispatch.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
          "tactics/expansion-recon.rkt"
@@ -446,7 +446,7 @@
                       proxy-replacement-dispatched-cnt proxy-replacement-needed?
                       proxy-in-base-redirect?
                       proxy-built-any? committed? commit-frame commit-sec pulled-worker-tags
-                      fallback-triggered? cannon-pylon-deaths cannon-pylon-prev-cnt
+                      fallback-triggered? fallback-cleanup-pending? cannon-pylon-deaths cannon-pylon-prev-cnt
                       prism-last-phase-frame nydus-spotter-ov-id proxy-spine-pivoted?
                       cheese-phase followup-frame edge-detected?
                       commit-enemy-val-lost bo-seeded-spec-id
@@ -1800,24 +1800,20 @@
             (or (and (eq? (hash-ref cst 'bo-seeded-spec-id #f) (cheese-build-spec-id cspec))
                      (not (eq? (bo-schema:bo-playbook-id mst-act-pb) (cheese-build-spec-id cspec))))
                 (and mst-br-rsn (memq mst-post '(defend-rush defend-worker-rush))))))
-     (when (or random-reveal-mismatch-abort? bo-executor-aborted-cheese?
-               followup-graduated? legacy-timeout-fallback? proxy-destroyed-fallback?
-               no-fplan-float-fallback? cannon-deadlock-fallback? opening-viability-collapsed?
-               enemy-home-cheese-abort? late-cheese-rush-abort? stalled-cheese-macro-abort?)
+     (define (proxy-site-sync? sym x y)
+       (ally-forward-or-proxy-structure? (hasheq 'type sym 'x x 'y y) home-xy-sync nat-xy-sync pxy))
+     ;; Timeout remains true after the opening. Recall its builders once.
+     (when (and (not (hash-ref cst 'fallback-triggered? #f))
+                (or random-reveal-mismatch-abort? bo-executor-aborted-cheese?
+                    followup-graduated? legacy-timeout-fallback? proxy-destroyed-fallback?
+                    no-fplan-float-fallback? cannon-deadlock-fallback? opening-viability-collapsed?
+                    enemy-home-cheese-abort? late-cheese-rush-abort? stalled-cheese-macro-abort?))
        (define ret-wht-sync
          (hash-ref! (rt-scout-state rt) 'v2-returning-worker-ht (lambda () (make-hasheqv))))
        (define recall-pwids (mutable-seteqv))
        (for ([pw (in-list cur-proxy-wtags)] #:when (and (exact-integer? pw) (> pw 0))) ; physics: >0 unit tag
          (set-add! recall-pwids pw))
-       (for ([kv (in-list (hash->list ctable-sync))] #:when (and (pair? kv) (vector? (cdr kv))))
-         (define crec (cdr kv))
-         (when (and (memq (vector-ref crec 0) '(walking-to-reveal issued-build))
-                    (or (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t)) ; governor-param: slot 11 proxy flag
-                        (ally-forward-or-proxy-structure?
-                         (hasheq 'type (vector-ref crec 1) 'x (vector-ref crec 5) 'y (vector-ref crec 6))
-                         home-xy-sync nat-xy-sync pxy)))
-           (set-add! recall-pwids (vector-ref crec 3)) ; governor-param: slot 3 builder tag
-           (hash-remove! ctable-sync (car kv))))
+       (cancel-unplaced-proxies! ctable-sync proxy-site-sync? (lambda (wid) (set-add! recall-pwids wid)))
        (for ([wid (in-set recall-pwids)])
          (define w0 (hash-ref alive-wmap-sync wid #f))
          (define constructing-placed?
@@ -1832,6 +1828,7 @@
          (unless constructing-placed?
            (hash-set! ret-wht-sync wid -1000))) ; governor-param: -1000 immediate home recall
        (hash-set! cst 'fallback-triggered? #t)
+       (hash-set! cst 'fallback-cleanup-pending? #t)
        (hash-set! cst 'cheese-phase 'fallback)
        (hash-set! cst 'committed? #f)
        (when fu-id-sync (hash-set! cst 'followup-build-id fu-id-sync))
@@ -1873,15 +1870,8 @@
               (hash-ref! (rt-scout-state rt) 'v2-returning-worker-ht (lambda () (make-hasheqv))))
             (for ([pw (in-list cur-proxy-wtags)] #:when (and (exact-integer? pw) (> pw 0))) ; physics: >0 worker tag
               (hash-set! ret-wht-ps pw -1000)) ; governor-param: -1000 immediate home recall
-            (for ([kv (in-list (hash->list ctable-sync))] #:when (and (pair? kv) (vector? (cdr kv))))
-              (define crec (cdr kv))
-              (when (and (memq (vector-ref crec 0) '(walking-to-reveal issued-build))
-                         (or (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t)) ; governor-param: slot 11 proxy flag
-                             (ally-forward-or-proxy-structure?
-                              (hasheq 'type (vector-ref crec 1) 'x (vector-ref crec 5) 'y (vector-ref crec 6))
-                              home-xy-sync nat-xy-sync pxy)))
-                (hash-set! ret-wht-ps (vector-ref crec 3) -1000) ; governor-param: -1000 recall aborted proxy builder
-                (hash-remove! ctable-sync (car kv))))
+            (cancel-unplaced-proxies! ctable-sync proxy-site-sync?
+                                       (lambda (wid) (hash-set! ret-wht-ps wid -1000)))
             (let ([l2s-ps (rt-l2-scratch rt)]
                   [pbe-ps (hash-ref (rt-l2-scratch rt) 'v2-pending-build-escrow #f)])
               (when (and (vector? pbe-ps)
@@ -7598,8 +7588,10 @@
                           (not (eq? (bo-schema:bo-playbook-id act-pb-out) (cheese-build-spec-id cspec-step))))
                      (memq forced-p-out '(defend-rush defend-worker-rush))
                      (and br-rsn-out (memq m-post-out '(defend-rush defend-worker-rush)))))])
-      (when (or bo-aborted-now? (and (rt-cheese-mode? rt) (eq? (rt-cheese-phase rt) 'fallback)))
+      (when (or bo-aborted-now?
+                (and (rt-cheese-mode? rt) (hash-ref (rt-cheese-state rt) 'fallback-cleanup-pending? #f)))
         (define cst-ab0 (rt-cheese-state rt))
+        (hash-remove! cst-ab0 'fallback-cleanup-pending?)
         (define recall-pwids (mutable-seteqv))
         (for ([pw (in-list (let ([v (hash-ref cst-ab0 'proxy-worker-tags '())]) (if (list? v) v '())))]
               #:when (and (exact-integer? pw) (> pw 0))) ; physics: >0 worker tag
@@ -7613,14 +7605,10 @@
           (hash-set! cst-ab0 'pulled-worker-tags '()))
         (define (proxy-site-rec? bsym bx0 by0)
           (ally-forward-or-proxy-structure? (hasheq 'type bsym 'x bx0 'y by0) (cons base-x base-y) (cons nat-x nat-y) proxy-pt))
-        (for ([kv (in-list (hash->list ctable))] #:when (and (pair? kv) (vector? (cdr kv))))
-          (define crec (cdr kv))
-          (when (and (memq (vector-ref crec 0) '(walking-to-reveal issued-build))
-                     (or (and (> (vector-length crec) 11) (eq? (vector-ref crec 11) #t)) ; governor-param: slot 11 proxy flag
-                         (proxy-site-rec? (vector-ref crec 1) (vector-ref crec 5) (vector-ref crec 6))))
-            (set-add! recall-pwids (vector-ref crec 3)) ; governor-param: slot 3 builder tag
-            (set-remove! claimed-builders (vector-ref crec 3))
-            (hash-remove! ctable (car kv))))
+        (cancel-unplaced-proxies! ctable proxy-site-rec?
+                                  (lambda (wid)
+                                    (set-add! recall-pwids wid)
+                                    (set-remove! claimed-builders wid)))
         (when (and (vector? active-pending-build-escrow)
                    (or (and (> (vector-length active-pending-build-escrow) 7) (eq? (vector-ref active-pending-build-escrow 7) #t))
                        (proxy-site-rec? (vector-ref active-pending-build-escrow 0)
@@ -7633,7 +7621,8 @@
         (when oledger
           (define kept-rs
             (for/fold ([acc '()]) ([rs (in-list (in-progress-order-ledger-reserved-sites oledger))])
-              (if (proxy-site-rec? (reserved-build-site-bldg-sym rs) (reserved-build-site-x rs) (reserved-build-site-y rs))
+              (if (and (not (memq (reserved-build-site-bldg-sym rs) '(nexus command-center hatchery)))
+                       (proxy-site-rec? (reserved-build-site-bldg-sym rs) (reserved-build-site-x rs) (reserved-build-site-y rs)))
                   (begin (set-add! recall-pwids (reserved-build-site-builder-id rs)) acc)
                   (cons rs acc))))
           (set-in-progress-order-ledger-reserved-sites! oledger (reverse kept-rs)))
@@ -7644,6 +7633,9 @@
           (when (and (> wid 0)
                      (or (set-member? recall-pwids wid)
                          (and (worker-has-engine-build-order? w)
+                              (not (eq? (hash-ref w 'order-kind #f) 'expand))
+                              (not (memq (hash-ref V2-BUILD-SYM-BY-ABILITY (hash-ref w 'order-ability-id #f) #f)
+                                         '(nexus command-center hatchery)))
                               (> (fast-dist2d wx wy base-x base-y) 32.0) ; physics: >32.0t outside Main
                               (> (fast-dist2d wx wy nat-x nat-y) 24.0))) ; physics: >24.0t outside Natural
                      (not (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
@@ -9387,11 +9379,8 @@
                                            (exact->inexact (hash-ref b 'y -9999.0))))
                     (or (and (not bf?) (<= d 4.5)) ; physics: 5x5 CC footprint clearance
                         (and (memq bs '(command-center orbital-command planetary-fortress)) (<= d 12.0))))) ; physics: 12.0t base separation
-             (not (for/or ([(_ck crec) (in-hash ctable)]
-                           #:when (and (vector? crec)
-                                       (memq (vector-ref crec 0) '(walking-to-reveal issued-build))
-                                       (eq? (vector-ref crec 2) 'expand)))
-                    (<= (fast-dist2d px py (vector-ref crec 5) (vector-ref crec 6)) 12.0))) ; physics: 12.0t walking-expand separation
+             (not (expansion-pad-claimed? px py ctable pending-construction-commits
+                                          pending-offscreen-expand-hold 12.0)) ; physics: 12t landing separation
              (not (for/or ([(ok ov) (in-hash swap-st)]
                            #:when (and (exact-integer? ok) (> ok 0) (not (= ok excl-bid)) ; physics: >0 distinct structure tag
                                        (hash-has-key? bldg-by-tag ok)
@@ -9771,6 +9760,10 @@
                                                    #:townhalls (frame-perception-ally-ths step-fp)
                                                    #:enemy-units enemy-units #:enemy-bldgs enemy-bldgs
                                                    #:ally-combat-units (frame-perception-ally-combat-units step-fp)
+                                                   #:pad-available?
+                                                   (lambda (x y)
+                                                     (not (expansion-pad-claimed? x y ctable pending-construction-commits
+                                                                                  pending-offscreen-expand-hold 12.0))) ; physics: 12t landing separation
                                                    #:live-obs? #t #:frame frame
                                                    #:destroyed-th-pads recent-th-death-sites
                                                    #:posture (hash-ref (rt-l2-scratch rt) 'v2-last-tac-pos 'hold))])
@@ -10101,6 +10094,8 @@
             #:pad-available?
             (lambda (x y)
               (and (not (hash-has-key? rej-sites-ht (cons (exact-round x) (exact-round y))))
+                   (not (expansion-pad-claimed? x y ctable pending-construction-commits
+                                                pending-offscreen-expand-hold))
                    (not (early-site-crept-for-nonzerg? sym x y))))
             #:live-obs? #t
             #:active-bases (max 1 active-th-cnt) ; physics: >=1 active base count

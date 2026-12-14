@@ -2329,6 +2329,46 @@
     (lose-builder #t)
     (lose-builder #f)
 
+    ;; A distant third can look like a proxy. The opening times out on
+    ;; the first observation. Keep the SCV assigned while it walks in fog.
+    (let ()
+      (define rt (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t
+                                        #:cheese-profile 'tvz-reaper-fe-hellion-banshee))
+      (define nat (hash-set* main-cc 'id 12002 'x 59.5 'y 48.5))
+      (define miners
+        (append scvs-22
+                (for/list ([w (in-list scvs-22)])
+                  (hash-set* w 'id (+ 2000 (hash-ref w 'id)) 'x 57.0
+                             'y (+ 16 (hash-ref w 'y)) 'order-target-id 14901))))
+      (define patches
+        (append mps-main
+                (for/list ([m (in-list mps-main)])
+                  (hash-set* m 'id (+ 2000 (hash-ref m 'id)) 'x 53.0 'y (+ 16 (hash-ref m 'y))))))
+      (define grids (hash-set mgrids-fog 'visibility-ref (lambda (x y) (if (> y 55) 0 2))))
+      (define sent (mutable-seteqv))
+      (for ([f (in-range 15904 16064 4)])
+        (define obs
+          (hash 'frame f 'race 'Terran 'enemy-race 'Zerg 'minerals 449 'gas 0
+                'supply-used 44 'supply-cap 75 'mineral-harvesters 41 'gas-harvesters 3
+                'researched-upgrades '(stimpack combat-shield)
+                'base-x 32.5 'base-y 32.5 'natural-x 59.5 'natural-y 48.5
+                'third-x 30.5 'third-y 78.5 'enemy-x 128.5 'enemy-y 128.5
+                'expansion-candidates '((30.5 . 78.5))
+                'map-grids grids 'ally-buildings (append (list main-cc nat) main-refs-2 idle-rax-3 depots-3)
+                'ally-units (for/list ([w (in-list miners)])
+                              (if (set-member? sent (hash-ref w 'id))
+                                  (hash-set* w 'x 43.0 'y 40.0 'order-ability-id 16)
+                                  w))
+                'mineral-patches patches))
+        (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+        (for ([c (in-list (fairplay-step-result-wire-unit-commands step))]
+              #:when (memv (fairplay-unit-cmd-ability-id c) '(16 318)))
+          (when (< (fairplay-dist2d (fairplay-unit-cmd-target-x c)
+                                    (fairplay-unit-cmd-target-y c) 30.5 78.5) 2.0)
+            (for ([id (in-list (fairplay-unit-cmd-unit-tags c))]) (set-add! sent id)))))
+      (check-equal? (rt-cheese-phase rt) 'fallback)
+      (check-equal? (set-count sent) 1 "Keep one live builder on the third after fallback"))
+
     ;; 2. Halted incomplete Terran CC (`'halted #t`, `build-progress 0.55`) automatically dispatches
     ;;    nearest free safe SCV via SMART (1) targeting `b.id`!
     (define rt-halt (make-live-bot-runtime #:race 'Terran))
