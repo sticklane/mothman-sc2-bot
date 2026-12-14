@@ -4578,6 +4578,19 @@
                 (if (fl> sc best-sc) (values (vector mid mx my) sc) (values best best-sc)))
               (values best best-sc))))))
 
+(define WORKER-SURROUND-RADIUS 4.5) ; physics: immediate melee surround radius in tiles
+
+(define (melee-pack-at? focus-ee gnd-es budget)
+  (define (raider? ee) (memq (fp-entry-sym ee) '(zergling zealot)))
+  (and (raider? focus-ee)
+       (for/or ([ee (in-list gnd-es)])
+         (and (not (= (fp-entry-tag ee) (fp-entry-tag focus-ee)))
+              (raider? ee)
+              (point-in-budget-viewport? budget (fp-entry-x ee) (fp-entry-y ee))
+              (fl<= (dist2d (fp-entry-x focus-ee) (fp-entry-y focus-ee)
+                            (fp-entry-x ee) (fp-entry-y ee))
+                    WORKER-SURROUND-RADIUS)))))
+
 (define (select-sticky-worker-rush-enemy sq frame budget wcx wcy gnd-es [thx wcx] [thy wcy] [thz #f])
   (define (ee-ehp ee)
     (define uh (fp-entry-unit ee))
@@ -4612,7 +4625,7 @@
             leashed-es))
   (define close-cands
     (filter (lambda (ee)
-              (fl<= (dist2d wcx wcy (fp-entry-x ee) (fp-entry-y ee)) 4.5)) ; physics: <=4.5t immediate melee surround pool
+              (fl<= (dist2d wcx wcy (fp-entry-x ee) (fp-entry-y ee)) WORKER-SURROUND-RADIUS))
             vis-leashed-es))
   (define cand-pool (if (pair? close-cands) close-cands vis-leashed-es))
   (define focus-ee
@@ -4685,8 +4698,17 @@
           (cond
             [focus-ee
              (hash-remove! SQUAD-WORKER-RUSH-POCKET-TABLE sq)
-             (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
-                                                (map uh-tag atk-cohort) (fp-entry-tag focus-ee) #f #f #f))]
+             ;; A direct order on a fast raider can drag the entire pull past
+             ;; other attackers. Attack its current position so each defender
+             ;; can fight the first reachable enemy, even if the lead unit dies.
+             (define tags (map uh-tag atk-cohort))
+             (try-emit!
+              (if (and (pair? healthy-ws) (pair? (cdr healthy-ws))
+                       (melee-pack-at? focus-ee gnd-es budget))
+                  (tactical-command-batch sid 'viewport-box #t 'batch-attack-pos 'attack tags 0
+                                          (fp-entry-x focus-ee) (fp-entry-y focus-ee) #f)
+                  (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
+                                          tags (fp-entry-tag focus-ee) #f #f #f)))]
             [else
              (define-values (msx msy mcnt)
                (for/fold ([sx 0.0] [sy 0.0] [cnt 0])

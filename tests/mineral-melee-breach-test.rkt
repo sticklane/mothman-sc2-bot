@@ -81,9 +81,61 @@
       (set! sent? #t)))
   (check-true sent? "Injured miner needs an emitted move before the next volley"))
 
+;; Mirror the same incoming wave across the Nexus. Inspect what survives
+;; the camera, order ledger and action budget, including the initial pull.
+(define (first-defense-order side enemy count [spacing 0.5])
+  (define rt (make-live-bot-runtime #:race 'Protoss))
+  (define (x dx) (+ 40.0 (* side dx)))
+  (define workers
+    (for/list ([i (in-range 14)])
+      (hash 'id (+ 100 i) 'type 'probe 'x (x -3.5) 'y (+ 36.75 (* 0.5 i))
+            'hp 20 'max-hp 20 'shield 20 'max-shield 20 'order-ability-id 3666)))
+  (define minerals
+    (for/list ([i (in-range 8)])
+      (hash 'id (+ 8000 i) 'type 'mineral-field 'x (x -6.0) 'y (+ 36.5 i)
+            'minerals 1500 'mineral-contents 1500)))
+  (define attackers
+    (for/list ([i (in-range count)])
+      (hash 'id (+ 300 i) 'type enemy 'x (x 5.0) 'y (+ 39.0 (* spacing i))
+            'hp 35 'max-hp 35)))
+  (define (commands f)
+    (define obs
+      (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg
+            'base-x 40.0 'base-y 40.0 'enemy-x (x 35.0) 'enemy-y 140.0
+            'natural-x (x 20.0) 'natural-y 40.0
+            'minerals 80 'gas 0 'supply-used 16 'supply-cap 23
+            'mineral-patches minerals
+            'ally-buildings (list (hash 'id 200 'type 'nexus 'x 40.0 'y 40.0 'build-progress 1.0))
+            'ally-units (cons (hash 'id 500 'type 'zealot 'x 40.0 'y 43.0
+                                    'hp 100 'max-hp 100 'shield 50 'max-shield 50)
+                              workers)
+            'enemy-units (if (< f 1800) '() attackers)))
+    (fairplay-step-result-wire-unit-commands
+     (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
+  (for*/first ([f (in-range 1752 1860 4)]
+               [cmd (in-list (commands f))]
+               #:when (and (>= f 1800) (= 23 (fairplay-unit-cmd-ability-id cmd))
+                           (ormap (lambda (tag) (<= 100 tag 113)) (fairplay-unit-cmd-unit-tags cmd))))
+    cmd))
+
 (define suite
   (test-suite
    "Mineral line melee contact"
+   (test-case "Pulled Probes intercept a melee pack from either side without chasing a single tag"
+     (for* ([side '(1 -1)] [wave '((zergling 6) (zealot 2))])
+       (define cmd (apply first-defense-order side wave))
+       (check-eq? (fairplay-unit-cmd-target-kind cmd) 'point)
+       (check-equal? (fairplay-unit-cmd-target-unit-tag cmd) 0)
+       (check-equal? (fairplay-unit-cmd-target-x cmd) (+ 40.0 (* side 5.0)))
+       (check-true (<= 39.0 (fairplay-unit-cmd-target-y cmd) 41.5))
+       (when (eq? (car wave) 'zergling)
+         (check-equal? (length (filter (lambda (tag) (<= 100 tag 113))
+                                       (fairplay-unit-cmd-unit-tags cmd))) 8))))
+   (test-case "Separate raiders, workers and ranged attackers keep directed focus"
+     (for ([wave '((zergling 1) (zergling 2 6.0) (drone 6) (marine 3))])
+       (define cmd (apply first-defense-order 1 wave))
+       (check-eq? (fairplay-unit-cmd-target-kind cmd) 'unit)
+       (check-true (<= 300 (fairplay-unit-cmd-target-unit-tag cmd) 305))))
    (test-case "The full runtime sends the retreat order for the wounded Probe"
      (void (breach #:runtime? #t)))
    (test-case "A single base rotates only the worker being hit, before a death"
