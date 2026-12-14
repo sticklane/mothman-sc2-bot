@@ -10,6 +10,30 @@ import performance
 
 
 class EstimateTest(unittest.TestCase):
+    def test_matrix_keeps_dated_ladder_separate_from_archived_performance(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("performance.collect") as collect,
+        ):
+            root = Path(tmp)
+            collect.return_value = {"games": [{"sha": "missing"}], "excluded": {}}
+            (root / "ratings").mkdir()
+            report = {
+                "at": "2026-12-14T05:59:04Z",
+                "run_id": 33,
+                "bots": [
+                    {"name": "Mothman-PC", "active": True, "elo": 1368},
+                    {"name": "Mothman-R", "active": False, "elo": 1600},
+                ],
+            }
+            (root / "ratings" / "33.json").write_text(json.dumps(report))
+            performance.publish(root)
+            result = json.loads((root / "performance.json").read_text())
+            self.assertEqual(
+                result["ladder"], {"at": report["at"], "ratings": {"Mothman-PC": 1368}}
+            )
+            self.assertEqual(result["games"], [{"sha": ""}])
+
     def test_only_external_game_results_with_pregame_elo(self):
         meta = {
             "our_bot_name": "Mothman-XC",

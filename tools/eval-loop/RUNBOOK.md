@@ -28,6 +28,17 @@ For more recent games, check the [HomeStory Cup XXVIII](https://drive.google.com
 
 The [CranKy Ducklings archive](https://www.patreon.com/CranKyDucklings/sitemap) lists [KungFu Cup 2026 weeks 10 and 11](https://www.patreon.com/CranKyDucklings/posts/replay-pack-cup-162636502) as patch 5.0.15. Access may require membership. Verify the replay headers and keep custom formats and balance mods out of the pro inbox. For older examples, check whether dropping 2024 changes the verdict in Decisions before using a raid or defense to justify a change.
 
+Recent organizer releases checked on December 14, 2026
+
+| Source | Access and handling |
+| --- | --- |
+| [KungFu Cup 2026 Grand Finals](https://www.patreon.com/CranKyDucklings/posts/replay-pack-cup-177565462) and [RSL London Offline Finals](https://www.patreon.com/ReviveSC2/posts/london-offline-177023989) | Both listings are locked. Check for standard 5.0.17 games in authorized copies. [Blizzard's patch notes](https://news.blizzard.com/en-us/article/24309308/starcraft-ii-5-0-17-patch-notes) document the return to 12 starting workers. Verify each header. |
+| [Korean Starcraft League 89](https://www.patreon.com/KoreanStarcraftLeague/posts/ksl-89-replay-159440908) and [GSL 2026 Season 1 finals](https://www.patreon.com/GSL/posts/2026-gsl-s1-ro-4-158655424) | Locked. These are candidates for early 2026. Check actual play dates and matchups before counting coverage. |
+| [Wardi's end of 2025 pack](https://www.patreon.com/warditv/posts/2025-christmas-146984716) | Locked. Separate tournament games from custom games before import. |
+| [SC2 Tools tournament catalog](https://sc2tools.com/changelog) | Also lists ISSL Premier Playoffs and the Stellar Fest 2 online qualifier. Follow organizer links and check eligibility. A listing does not demonstrate file access. |
+
+For specialist cheese, [Zuka's Printf series](https://www.youtube.com/watch?v=DdHta3UewTA) is useful for manual review. No public human vs human Printf pack was verified. The [March 2026 Printf recording](https://drop.sc/replay/27118468) is against an AI. The [May 2026 Tourmaline example](https://lotv.spawningtool.com/90219/) has a download link and a tagged cannon rush, but it is Master vs Diamond. Keep both out of pro training. A player name or Forge alone does not prove a cannon rush. Inspect the location and timing of actual Cannon starts and the defender's response.
+
 In a host terminal with internet access, run
 
     python3 ~/sc2-local-arena/eval-loop/host_replays.py
@@ -83,6 +94,8 @@ Open `runtime/play/decisions/index.html` in Chrome, or follow **Decisions in par
 The replay service runs the miner after each archive sweep. To refresh once from the installed tools, run `python3 -B decision_review.py`. Use `--watch` for an independent reader of an existing archive. Readers share a lock. The initial pass can take several minutes. The SQLite index, per-game scripts and model weights stay in `runtime/play/decisions/`. PyTorch on CPU is optional for the forecasts.
 
 ### Evidence and limits
+
+- When the first evidence at a base consists only of attacker deaths, the timeline records those losses separately. A dead Zergling alone cannot tell us whether it was scouting or raiding. A live attacker sample or a defending casualty on the same tick opens a response window. Later contact starts its own window. Isolated losses provide no pro comparison, training target, concurrent pressure or practice vote.
 
 - Each base or field contact starts with a tracker sample or an attributed death. The snapshot includes that tick. Damage is counted strictly afterward until 30 seconds from the start. Deaths near a fallen base stay with its defense or open a separate window at the former site. A scout contact is a clue about presence. It cannot establish what either player saw.
 - Every 30 seconds from minute one through minute ten, an economy snapshot records bases, recent worker production and losses, recent home pressure and any observed Zerg opening. The next interval includes worker births and the names, coordinates and times of building starts. These counts cannot recover resources, orders or whether a wall was impassable.

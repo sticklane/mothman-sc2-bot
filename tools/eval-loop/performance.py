@@ -163,9 +163,18 @@ def collect(arena):
 
 
 def publish(root):
+    from scorecard import standings
+
+    root = root.resolve()
     data = collect(root.parent.parent)
     if not data["games"]:
         return
+    report = standings(root)
+    if report:
+        data["ladder"] = {
+            "at": report["at"],
+            "ratings": {b["name"]: b["elo"] for b in report["bots"]},
+        }
     for g in data["games"]:
         if not (root / "play" / (g["sha"] + ".review.js")).is_file():
             g["sha"] = ""

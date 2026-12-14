@@ -111,7 +111,7 @@ def metadata(path, stamp):
     return document(path)
 
 
-def latest_report(root, target):
+def standings(root):
     """Use dated competition standings, excluding inactive and unranked accounts."""
     latest = None
     for path in (root / "ratings").glob("*.json"):
@@ -138,6 +138,14 @@ def latest_report(root, target):
     )
     if not bots:
         return None
+    return {"at": latest["at"], "run_id": latest["run_id"], "bots": bots}
+
+
+def latest_report(root, target):
+    latest = standings(root)
+    if not latest:
+        return None
+    bots = latest["bots"]
     ratings = {b["name"]: b["elo"] for b in bots}
     matrix = []
     has_history = (root / "performance.html").is_file()

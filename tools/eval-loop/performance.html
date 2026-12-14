@@ -245,6 +245,17 @@
   <nav><a href="dashboard.html">← Local evaluation</a><a href="performance.json">Match data</a></nav>
   <h1>Where do we lose ground?</h1>
   <p id="source"></p>
+  <details id="overview" open>
+    <summary>Ratings by entry and opponent race</summary>
+    <p class="small" id="rating-date"></p>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>Entry</th><th>AI Arena</th><th>vs Protoss</th><th>vs Terran</th><th>vs Zerg</th></tr></thead>
+        <tbody id="matrix"></tbody>
+      </table>
+    </div>
+    <p class="small">Select an estimate to see the matchups below. Each cell shows estimated Elo and game count across the full archive. An asterisk marks fewer than ten games. Random entries combine all races rolled here.</p>
+  </details>
   <div class="controls">
     <label>Entry or group<select id="who"></select></label>
     <label
@@ -274,6 +285,7 @@
       <option value="theirs">By opponent archetype</option>
       <option value="ours">By our archetype</option>
       <option value="bot">By bot</option>
+      <option value="entry-match">By bot and matchup</option>
       <option value="combined">Matchup × opponent archetype</option>
       <option value="pair">Our style × opponent style</option>
     </select>
@@ -418,6 +430,7 @@
       );
     }
     function label(g, k) {
+      if (k === "entry-match") return g.bot + " · " + g.mu;
       if (k === "combined") return g.mu + " · " + style(g.theirs);
       if (k === "pair") return style(g.ours) + " vs " + style(g.theirs);
       return style(g[k]);
@@ -537,7 +550,7 @@
       day(all[0]) +
       " to " +
       day(all.at(-1)) +
-      ". These estimates describe past games. See the dashboard for official ratings.";
+      ". These estimates describe past games.";
     byId("excluded").textContent =
       "Excluded from the archived downloads after matching by game ID. " +
       Object.entries(dataset.excluded)
@@ -560,6 +573,31 @@
         picker.add(new Option(name, name));
       }
     for (const item of document.querySelectorAll("select,input")) item.onchange = render;
+    const ladder = dataset.ladder;
+    byId("rating-date").textContent = ladder
+      ? "Official ratings on " + day(ladder) + " UTC. Matchup estimates use archived games through " + day(all.at(-1)) + "."
+      : "See the dashboard for official ratings. Matchup estimates use archived games through " + day(all.at(-1)) + ".";
+    for (const bot of new Set([...Object.keys(ladder?.ratings || {}), ...all.map(g=>g.bot)])) {
+      const row=add(byId("matrix"),"tr","");
+      add(row,"td",bot);
+      add(row,"td",ladder?.ratings[bot] ? fmt(ladder.ratings[bot]) : "Unverified");
+      for (const race of "PTZ") {
+        const s=estimate(all.filter(g=>g.bot===bot && g.mu[2]===race));
+        const cell=add(row,"td",s ? "" : "No games");
+        if (!s) continue;
+        const button=add(cell,"button",fmt(s.elo)+(s.n<10?"*":"")+" ("+s.n+")");
+        button.title=bot+" vs "+race+" · W / D / L "+[s.w,s.d,s.l].join(" / ")+" · Approx. 95% range "+s.range;
+        button.onclick=()=>{
+          picker.value=bot;
+          for(const id of ["race","from","to"]) byId(id).value="";
+          byId("enemy").value=race;
+          byId("group").value="mu";
+          render();
+          byId("stats").scrollIntoView();
+        };
+      }
+    }
+    byId("overview").open=!location.hash;
     byId("reset").onclick = () => {
       for (const item of document.querySelectorAll("select,input")) {
         if (item.tagName === "SELECT") item.selectedIndex = 0;
