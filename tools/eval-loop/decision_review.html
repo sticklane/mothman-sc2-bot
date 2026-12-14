@@ -116,7 +116,7 @@ function draw(){
  (m.buildings?'<p>Pro median buildings lost / destroyed '+m.buildings.join(' / ')+'.'+(m.static!=null?' At first contact, '+m.static+' static defenses and '+m.ready+' completed wall candidates nearby.':'')+'</p>':'')+
  (predictions?'<p>Held-out forecast of further worker damage · Local '+Math.round(predictions[0]*100)+'% · With concurrent contacts '+Math.round(predictions[1]*100)+'%</p>':'')+
  (c.front?.length?'<p>Possible wall pieces relative to the base · '+c.front.map(([n,x,y,b])=>esc(n)+' ('+x+', '+y+')'+(b?'':' unfinished')).join(' · ')+'</p>':'')+
- (issue?.ids.length?'<details><summary>Related arena tests</summary>'+issue.ids.map(esc).join('<br>')+'</details>':'')+
+ (issue?.ids?.length?'<details><summary>Related arena tests</summary>'+issue.ids.map(esc).join('<br>')+'</details>':'')+
  (econ?'':'<a href="../index.html#'+key(current)+':'+t+':'+x+':'+y+'">Watch this contact</a>')+
  (peers.length?'<h3>Closest pro cases</h3>'+peers.map(([k,p,t,i])=>link(k,p,i,(games.get(k+':'+p)?.[2]||'Pro')+' '+tm(t))).join(' · '):'')+
  '<h3>Overlapping windows</h3>'+(overlaps.map(r=>button(r)).join(' ')||'<p>No other window overlaps.</p>')
