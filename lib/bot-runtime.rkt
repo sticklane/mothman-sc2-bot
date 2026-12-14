@@ -13649,7 +13649,9 @@
             (or (pair? eff-in-base-enemies)
                 zerg-prepool-all-evac?
                 (and active-worker-rush-hold? (not pre-combat-worker-rush?) (pair? prev-sticky-def-tags)))
-            (pair? workers))
+            (pair? workers)
+            (not (mld:outpaced-by-raiders? step-fp eff-in-base-enemies plateau-th-recs
+                                           (or active-worker-rush-hold? zerg-prepool-all-evac?))))
        (define elig-ws
          (filter (lambda (w)
                    (and (def-worker-base-eligible? w #:allow-low-hp? zerg-prepool-all-evac? #:min-hp def-worker-min-hp-now)

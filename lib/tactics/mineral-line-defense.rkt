@@ -43,6 +43,7 @@
          reset-mineral-line-defense-scratch!
          extract-hostile-keepout-circles
          mineral-patch-in-hostile-effect-zone?
+         outpaced-by-raiders?
          step-cohesive-worker-rush-surround!
          step-mineral-line-defense!)
 
@@ -230,6 +231,28 @@
 ;; -----------------------------------------------------------------------------
 ;; Cohesive 3-Race Worker-Rush Batched Surround & FP-4b Post-Gather Guard
 ;; -----------------------------------------------------------------------------
+;; A worker attack lease excludes that worker from damage rotation. Do not
+;; chase a faster ranged group across the mineral line. Keep the ordinary
+;; defense when a worker can engage, or there is another target to defend.
+(define (outpaced-by-raiders? fp enemies bases worker-emergency?)
+  (and (not worker-emergency?)
+       (pair? bases) (null? (cdr bases))
+       (pair? enemies)
+       (for/and ([e (in-list enemies)])
+         (define sym (canon-unit-sym e))
+         (define stats (sc2-unit-combat-stats sym))
+         (and (not (rec-hallucination? e))
+              (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+              (not (sc2-unit-is-flying-sym? sym))
+              (sc2-unit-can-attack-ground? sym)
+              (> (hash-ref stats 'ground-range) 1.0) ; physics: ranged unit
+              (> (hash-ref stats 'speed) (hash-ref (sc2-unit-combat-stats 'scv) 'speed)) ; physics: all three miners move at 3.94
+              (not (fp-grid-ormap-within
+                    (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
+                    1.5 ; physics: worker contact and movement between observations
+                    (lambda (ee _d2) (fp-entry-true-worker? ee))
+                    #:include-bldgs? #f))))))
+
 ;; Aim at an occupied position in the main group. A command tied to one
 ;; wounded worker ends when it dies and follows it if it runs past the pack.
 (define (worker-rush-contact fp visible)
@@ -800,6 +823,34 @@
 
      (define base-meta-ht (make-hasheqv))
      (define raid-enemy-grid (frame-perception-enemy-all-grid step-fp))
+     (define (recently-hit? w)
+       (<= 0 (- frame (hash-ref ally-dmg-frame-ht (hash-ref w 'id 0) -9999))
+           (SC2-SECONDS->FRAMES 2.14))) ; physics: existing damage history spans 48 loops
+
+     ;; A single Reaper volley leaves 32/40 Probe or Drone HP and 37/45 SCV HP.
+     ;; A recent hit plus a real ranged attacker in reach allows an individual
+     ;; pull while the ground raid window is still closed.
+     (define (ranged-threat-to w)
+       (define wx (hash-ref w 'x))
+       (define wy (hash-ref w 'y))
+       (define wr (unit-collision-radius (canon-unit-sym w)))
+       (fp-grid-nearest
+        raid-enemy-grid wx wy 9.5 ; physics: standard mineral line raid radius
+        #:include-bldgs? #f
+        #:pred
+        (lambda (ee)
+          (define e (fp-entry-unit ee))
+          (define sym (canon-unit-sym e))
+          (and (raid-gnd-sym? sym)
+               (univ-hostile-raider? e sym)
+               (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
+               (sc2-unit-can-attack-ground? sym)
+               (let* ([stats (sc2-unit-combat-stats sym)]
+                      [reach (hash-ref stats 'ground-range 0.0)])
+                 (and (> reach 1.0) ; physics: exclude melee contact
+                      (> (hash-ref stats 'ground-dps 0.0) 0.0)
+                      (<= (dist2d wx wy (fp-entry-x ee) (fp-entry-y ee))
+                          (+ reach wr (unit-collision-radius sym)))))))))
 
      ;; Evaluate each ready grounded TownHall for mine quarantine, pre-breach wall collapse, & raid evac
      (for ([th (in-list ready-gnd-ths)])
@@ -1059,9 +1110,6 @@
          (define nuke-near-th?
            (and (pair? active-nuke-pts)
                 (ormap (lambda (np) (<= (dist2d thx thy (car np) (cdr np)) 13.0)) active-nuke-pts)))
-         (define (recently-hit? w)
-           (<= 0 (- frame (hash-ref ally-dmg-frame-ht (hash-ref w 'id 0) -9999))
-               (SC2-SECONDS->FRAMES 2.14)))
          (define local-worker-dmg-48f? (ormap recently-hit? local-ws))
          ;; A pack outside the wall should not interrupt mining. Before the general
          ;; raid window, require a real melee unit beside a recently hit miner.
@@ -1605,15 +1653,24 @@
                     (cons (mld-camera-spec 'raid-evac wcx wcy 1.24 #t 16)
                           out-cam-bids))]))))
 
-     ;; 1-Base Wounded-Only Pull (<20 HP or actively hit <=48f below 75% max HP+shields, #5198865 / W58-P0-1D)
+     ;; One base: rotate wounded miners individually, leaving the rest mining.
      (when (and one-base-wounded-only-evac?
                 (not prepool-pure-wr-surround-override?))
        (for ([th (in-list ready-gnd-ths)])
          (define tid (hash-ref th 'id 0))
          (define bmeta (hash-ref base-meta-ht tid #f))
+         (define exposed
+           (for/hasheqv ([w (in-list (if (vector? bmeta) (vector-ref bmeta 4) '()))]
+                         #:when (and (recently-hit? w) (< (rec-total-hp-sh w) (rec-max-hp-sh w)))
+                         #:do [(define attacker (ranged-threat-to w))]
+                         #:when attacker)
+             (values (hash-ref w 'id) (fp-entry-unit attacker))))
          (define raiders-now
            (and (vector? bmeta)
-                (if (pair? (vector-ref bmeta 5)) (vector-ref bmeta 5) (vector-ref bmeta 6))))
+                (cond
+                  [(pair? (vector-ref bmeta 5)) (vector-ref bmeta 5)]
+                  [(not (hash-empty? exposed)) (hash-values exposed)]
+                  [else (vector-ref bmeta 6)])))
          (cond
            [(and (vector? bmeta) (pair? raiders-now))
             (define thx (vector-ref bmeta 0))
@@ -1626,8 +1683,8 @@
                         (define wid (hash-ref w 'id 0))
                         (define cur-hp (rec-total-hp-sh w))
                         (or (< cur-hp 20.0) ; pro-data: W58-P0-1D <20.0 HP critical pull
-                            (and (<= (- frame (hash-ref ally-dmg-frame-ht wid -9999))
-                                     (SC2-SECONDS->FRAMES 2.14)) ; physics: <=48f actively taking live Reaper/Oracle hits (#5198865)
+                            (hash-has-key? exposed wid)
+                            (and (recently-hit? w)
                                  (< cur-hp (* 0.78 (rec-max-hp-sh w 40.0)))))) ; pro-data: pull hit worker at <78% EHP before 2-shot kill
                       local-ws))
             (define wounded-set (for/seteqv ([w (in-list wounded-ws)]) (hash-ref w 'id 0)))

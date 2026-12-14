@@ -6,30 +6,39 @@
          "../lib/perception/frame-perception.rkt"
          "../lib/tactics/mineral-line-defense.rkt")
 
-;; Damaged Probe, eleven healthy miners and a second, optional safe mineral line.
+;; One damaged miner, eleven healthy miners and an optional second mineral line.
 (define (breach #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
+                #:worker [worker 'probe] #:damage [damage 10] #:hit-age [age 0]
                 #:second? [second? #f] #:visible? [visible? #t] #:illusion? [illusion? #f]
                 #:runtime? [runtime? #f] #:hit? [hit? #t] #:leased? [leased? #f] #:frame [now 2688])
+  (define-values (race base hp shield)
+    (case worker
+      [(probe) (values 'Protoss 'nexus 20 20)]
+      [(scv) (values 'Terran 'command-center 45 0)]
+      [(drone) (values 'Zerg 'hatchery 40 0)]))
   (define bases
     (for/list ([i (in-range (if second? 2 1))])
-      (hash 'id (+ 200 i) 'type 'nexus 'x (+ 40.0 (* 28.0 i)) 'y 40.0 'build-progress 1.0)))
+      (hash 'id (+ 200 i) 'type base 'x (+ 40.0 (* 28.0 i)) 'y 40.0 'build-progress 1.0)))
   (define workers
     (for/list ([i (in-range 12)])
-      (hash 'id (+ 100 i) 'type 'probe 'x 35.0 'y (+ 40.0 (* 0.4 i))
-            'hp 20 'max-hp 20 'shield (if (zero? i) 10 20) 'max-shield 20
+      (define loss (if (zero? i) damage 0))
+      (hash 'id (+ 100 i) 'type worker 'x 35.0 'y (+ 40.0 (* 0.4 i))
+            'hp (- hp (max 0 (- loss shield))) 'max-hp hp
+            'shield (max 0 (- shield loss)) 'max-shield shield
             'order-ability-id 3666)))
   (define enemies
     (for/list ([i (in-range count)])
+      (define enemy-hp (if (eq? enemy 'reaper) 60 35))
       (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 (* 0.75 i))
-            'hallucination? illusion? 'hp 35 'max-hp 35)))
-  (when runtime? (check-wire workers bases enemies now))
-  (define fp (build-frame-perception now workers bases enemies '() #:race 'Protoss))
+            'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
+  (when runtime? (check-wire workers bases enemies now race (eq? enemy 'reaper)))
+  (define fp (build-frame-perception now workers bases enemies '() #:race race))
   (define scratch (make-hasheq))
   (define result
     (step-mineral-line-defense!
-     #:frame now #:race 'Protoss #:enemy-race 'Zerg #:base-x 40.0 #:base-y 40.0
+     #:frame now #:race race #:enemy-race 'Unknown #:base-x 40.0 #:base-y 40.0
      #:perception fp #:l2s scratch #:cold-init-or-rewind? #f #:synth-snapshot-jump? #f
-     #:dead-tags (seteqv) #:ally-dmg-frame-ht (if hit? (hasheqv 100 now) (hasheqv))
+     #:dead-tags (seteqv) #:ally-dmg-frame-ht (if hit? (hasheqv 100 (- now age)) (hasheqv))
      #:workers workers #:workers-by-id (frame-perception-ally-by-tag fp)
      #:non-tumor-ally-bldgs bases #:ally-units workers #:enemy-units enemies #:enemy-bldgs '()
      #:step-mps (list (hash 'id 400 'x 34.0 'y 40.0 'minerals 1500))
@@ -40,7 +49,7 @@
      #:prepool-pure-wr-surround-override? #f #:zero-econ-last-stand? #f
      #:eff-home-def-sup 2.0 #:active-nuke-pts '() #:map-grids #f
      #:vp-fix-raid? visible? #:eff-cam-x (if visible? 40.0 80.0) #:eff-cam-y 40.0
-     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot)))))
+     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine)))))
   result)
 
 (define (moved r)
@@ -51,27 +60,34 @@
 
 ;; Exercise the actual attention scheduler and emitted action, including the
 ;; health delta between consecutive observations. No simulated worker deaths.
-(define (check-wire workers bases enemies now)
-  (define rt (make-live-bot-runtime #:race 'Protoss))
+(define (check-wire workers bases enemies now race reaper?)
+  (define rt (make-live-bot-runtime #:race race))
   (define army
-    (for/list ([t '(stalker stalker adept)] [i (in-naturals)])
+    (for/list ([t (if reaper? '() '(stalker stalker adept))] [i (in-naturals)])
       (hash 'id (+ 500 i) 'type t 'x 42.0 'y (+ 42.0 i)
             'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
   (define minerals
     (for/list ([i (in-range 8)])
       (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 36.5 i)
             'minerals 1500 'mineral-contents 1500)))
-  (define healthy (cons (hash-set (car workers) 'shield 20) (cdr workers)))
+  (define healthy
+    (cons (hash-set* (car workers) 'hp (hash-ref (car workers) 'max-hp)
+                     'shield (hash-ref (car workers) 'max-shield)) (cdr workers)))
   (define sent? #f)
   (for ([f (in-range (- now 48) (+ now 20) 4)])
     (define obs
-      (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg
+      (hash 'frame f 'race race 'enemy-race (if reaper? 'Terran 'Zerg)
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
-            'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used 18 'supply-cap 23
+            'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used (if reaper? 12 18) 'supply-cap 23
             'mineral-patches minerals 'ally-buildings bases
             'ally-units (append (if (< f now) healthy workers) army)
             'enemy-units (if (< f now) '() enemies)))
     (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+    (when (and reaper? (>= f now))
+      (check-equal? (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()) '())
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))])
+        (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 23
+                          "Miners should not chase the Reaper")))
     (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
           #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
                       (memv 100 (fairplay-unit-cmd-unit-tags cmd))))
@@ -79,7 +95,7 @@
       (check-equal? (fairplay-unit-cmd-unit-tags cmd) '(100))
       (check-true (< (fairplay-unit-cmd-target-x cmd) 35.0))
       (set! sent? #t)))
-  (check-true sent? "Injured miner needs an emitted move before the next volley"))
+  (check-true sent? (format "~a needs an emitted move before the next volley" race)))
 
 ;; Mirror the same incoming wave across the Nexus. Inspect what survives
 ;; the camera, order ledger and action budget, including the initial pull.
@@ -138,6 +154,44 @@
        (check-true (<= 300 (fairplay-unit-cmd-target-unit-tag cmd) 305))))
    (test-case "The full runtime sends the retreat order for the wounded Probe"
      (void (breach #:runtime? #t)))
+   (test-case "One Reaper volley rotates the exposed miner on all three races"
+     (for* ([worker '(probe scv drone)] [distance '(-5.5 5.5)] [now '(3500 4800)])
+       (define r (breach #:worker worker #:damage 8 #:enemy 'reaper #:distance distance
+                         #:count 1 #:frame now))
+       (check-equal? (moved r) '(100))
+       (define order (car (mineral-line-defense-result-intents r)))
+       (check-true (< (* distance (- (mld-intent-spec-target-x order) 35.0)) 0.0))))
+   (test-case "Only recent, in-range damage allows an early ranged pull"
+     (for ([r (in-list (list (breach #:enemy 'reaper #:damage 8 #:distance 6.0)
+                             (breach #:enemy 'reaper #:damage 8 #:hit? #f)
+                             (breach #:enemy 'reaper #:damage 8 #:hit-age 60)
+                             (breach #:enemy 'reaper #:damage 8 #:hit-age -4)
+                             (breach #:enemy 'reaper #:damage 8 #:illusion? #t)
+                             (breach #:enemy 'reaper #:damage 8 #:leased? #t)
+                             (breach #:enemy 'reaper #:damage 0)))])
+       (check-equal? (moved r) '())
+       (check-equal? (mineral-line-defense-result-cam-bids r) '())))
+   (test-case "The live scheduler sends the lone miner away before defenders arrive"
+     (for ([worker '(probe scv drone)])
+       (void (breach #:worker worker #:runtime? #t #:frame 3500
+                     #:enemy 'reaper #:count 1 #:distance 5.0 #:damage 8))))
+   (test-case "Only an out-of-reach, faster ranged group cancels a one-base worker chase"
+     (define workers (list (hash 'id 100 'type 'scv 'x 35.0 'y 40.0 'hp 45)))
+     (define fp (build-frame-perception 3500 workers '() '() '() #:race 'Terran))
+     (define reaper (hash 'id 300 'type 'reaper 'x 40.0 'y 40.0 'hp 60))
+     (define marine (hash-set* reaper 'id 301 'type 'marine))
+     (define (skip? units [bases '(main)] [emergency? #f])
+       (outpaced-by-raiders? fp units bases emergency?))
+     (check-true (skip? (list reaper)))
+     (check-false (skip? (list (hash-set reaper 'x 35.8))))
+     (check-false (skip? (list reaper marine)))
+     (check-false (skip? (list (hash-set reaper 'type 'scv))))
+     (check-false (skip? (list reaper) '(main natural)))
+     (check-false (skip? (list reaper) '(main) #t)))
+   (test-case "An offscreen miner requests attention before moving"
+     (define r (breach #:visible? #f #:enemy 'reaper #:count 1 #:distance 5.0 #:damage 8))
+     (check-equal? (moved r) '())
+     (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids r))))
    (test-case "A single base rotates only the worker being hit, before a death"
      (check-equal? (moved (breach)) '(100))
      (check-equal? (moved (breach #:enemy 'zealot #:count 1)) '(100)))
