@@ -10,7 +10,7 @@ button,summary,select{cursor:pointer}button{text-align:left}button:hover,button.
 section,details{margin:16px 0;background:#13232f;border:1px solid #2a404f;border-radius:13px;padding:16px}
 .row{display:flex;flex-wrap:wrap;align-items:center;gap:10px}#game{flex:1 1 360px}.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:20px}
 #list,.scroll{max-height:430px;overflow:auto}#list button{width:100%;margin-bottom:4px;font-size:14px}
-strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}th,td{padding:7px;border-bottom:1px solid #294050}th{position:sticky;top:0;background:#152936}
+strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}th,td{padding:7px;border-bottom:1px solid #294050}thead th{position:sticky;top:0;background:#152936}
 .track{height:29px;position:relative;background:#101d28;border-radius:4px;flex:1}.lane{display:flex;align-items:center;gap:8px;margin-top:5px;font-size:14px}.lane span{width:76px}
 .track button{padding:0;position:absolute;top:3px;height:23px;min-width:4px;background:#43728b;border:1px solid #11212e;border-radius:4px}
 .track button.bad{background:#e49b68}.track button.on{background:#86e6cb;outline:2px solid white;z-index:1}
@@ -25,7 +25,13 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <p>These counts cover scored bot decisions in evaluation runs. A single replay can inform many decisions. A decision can draw on several years.</p>
 <div class="scroll"><table><thead><tr><th>Year played</th><th>Eligible games</th><th>Distinct games used</th><th>Decisions informed</th></tr></thead><tbody id="years"></tbody></table></div>
 <h3>Does including 2024 change the assessment?</h3>
-<p id="sensitivity"></p><div id="changes"></div></details>
+<p id="sensitivity"></p>
+<div id="by-match" hidden>
+<p id="no-recent"></p>
+<small>Rechecked means a raid or defense had at least three distinct recent pro games. A changed flag means the same decision crossed the pro median when we dropped 2024. A blank result means there was too little recent evidence to check.</small>
+<div class="scroll"><table><thead><tr><th>Matchup</th><th>Scored decisions</th><th>Only 2024</th><th>Rechecked</th><th>Changed flags</th></tr></thead><tbody id="match-coverage"></tbody></table></div>
+</div>
+<div id="changes"></div></details>
 <section>
 <div class="row"><input type="search" id="search" placeholder="Bot, pro, map or matchup" aria-label="Find game"><select id="game" aria-label="Game and perspective"></select></div>
 <div class="row"><button id="prev">Previous page</button><small id="pages"></small><button id="next">Next page</button></div>
@@ -57,6 +63,13 @@ if(stats.coverage){
  $('sources').hidden=false
  $('source-summary').textContent=used.toLocaleString()+' distinct pro games informed '+windows.toLocaleString()+' bot decisions in evaluation runs'
  $('years').innerHTML=years.map(r=>'<tr><td>'+esc(r.year)+'</td>'+[r.eligible,r.used,r.windows].map(n=>'<td>'+esc(n.toLocaleString())+'</td>').join('')+'</tr>').join('')
+ const matches=Object.entries(stats.coverage.matchups||{})
+ if(matches.length){
+  $('by-match').hidden=false
+  const missing=matches.filter(([,r])=>r.older_only===r.decisions).map(([m])=>m)
+  $('no-recent').textContent=missing.length?'All scored decisions in '+missing.join(', ')+' rely on 2024 alone.':''
+  $('match-coverage').innerHTML=matches.map(([m,r])=>'<tr><th scope="row">'+esc(m)+'</th>'+[r.decisions,r.older_only,r.reviewed].map(n=>'<td>'+esc(n.toLocaleString())+'</td>').join('')+'<td>'+(r.reviewed?esc(r.changed.toLocaleString()):'<span aria-label="No recheck"></span>')+'</td></tr>').join('')
+ }
  if(added && removed){
   $('sensitivity').textContent=reviewed.toLocaleString()+' raid and defense decisions had at least three matches from 2025 or 2026. Excluding 2024 changed which side of the pro benchmark '+(added.length+removed.length)+' decisions fell on. The original scores stay visible.'
   $('changes').innerHTML=[['Flagged only without 2024',added],['Flagged only with 2024',removed]].map(([title,items])=>'<details><summary>'+title+' · '+items.length+'</summary>'+items.map(([k,p,i])=>{

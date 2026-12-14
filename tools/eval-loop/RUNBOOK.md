@@ -24,6 +24,10 @@ For DreamHack Dallas, EWC and FEL Cracow 2025 use
 
 These [Spawning Tool listings](https://lotv.spawningtool.com/replaypacks/) link to Google Drive. The downloader checks ZIP integrity and replay membership. There is no published checksum. If Drive requires browser access, save the ZIP from the printed link in the pro inbox. Existing files are preserved.
 
+For more recent games, check the [HomeStory Cup XXVIII](https://drive.google.com/drive/folders/1FjGpYfSrMAwFnAQStWFYF6QQUyQyPwtX) and [XXVII](https://drive.google.com/drive/folders/1kDCbcPtj7NGB0M8oGvgHGgT0n_vXaLsa) folders. Drive serves these as folders, so the single-file downloader skips them. Select the tournament replays and download as a ZIP. Check that it contains replay files directly or in subdirectories. Extract any nested ZIPs before import.
+
+The [CranKy Ducklings archive](https://www.patreon.com/CranKyDucklings/sitemap) lists [KungFu Cup 2026 weeks 10 and 11](https://www.patreon.com/CranKyDucklings/posts/replay-pack-cup-162636502) as patch 5.0.15. Access may require membership. Verify the replay headers and keep custom formats and balance mods out of the pro inbox. For older examples, check whether dropping 2024 changes the verdict in Decisions before using a raid or defense to justify a change.
+
 In a host terminal with internet access, run
 
     python3 ~/sc2-local-arena/eval-loop/host_replays.py

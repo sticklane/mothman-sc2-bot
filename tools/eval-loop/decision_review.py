@@ -36,11 +36,14 @@ def coverage(db):
     years = reference_years(db)
     used = defaultdict(set)
     windows = defaultdict(int)
+    matchups = defaultdict(
+        lambda: dict(decisions=0, older_only=0, reviewed=0, changed=0)
+    )
     reviewed = 0
     added, removed = [], []
     total = 0
-    for sha, side, seq, refs, role, threat, outcome, gap, build in db.execute(
-        """select sha,side,seq,refs,role,threat,outcome,gap,baseBuild
+    for sha, side, seq, refs, role, threat, outcome, gap, build, matchup in db.execute(
+        """select sha,side,seq,refs,role,threat,outcome,gap,baseBuild,matchup
         from games join sides using(sha) join pairs using(sha,side)
         join cases using(sha,side,seq) join game_builds using(sha)
         where source='loop' and split!='exclude' and bot and gap is not null
@@ -57,9 +60,14 @@ def coverage(db):
                 recent.append((key, player, index))
         for year in represented:
             windows[year] += 1
+        counts = matchups[matchup]
+        counts["decisions"] += 1
+        if represented == {2024}:
+            counts["older_only"] += 1
         if role not in ("defend", "raid") or len(recent) < 3:
             continue
         reviewed += 1
+        counts["reviewed"] += 1
         if 2024 not in represented:
             continue
         # Hold the original match set fixed. Only remove older examples.
@@ -75,8 +83,10 @@ def coverage(db):
             )
         score = grade(role, threat, json.loads(outcome), peers, build)
         if (gap > 0) != (score["gap"] > 0):
+            counts["changed"] += 1
             (added if score["gap"] > 0 else removed).append([sha, side, seq])
     return {
+        "matchups": dict(sorted(matchups.items())),
         "windows": total,
         "reviewed": reviewed,
         "added": added,

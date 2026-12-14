@@ -216,6 +216,17 @@ class Decisions(unittest.TestCase):
             self.assertGreater(summary["windows"], 1)
             self.assertGreater(summary["reviewed"], 0)
             self.assertFalse(summary["added"] or summary["removed"])
+            def totals(field):
+                return sum(row[field] for row in coverage(db)["matchups"].values())
+
+            self.assertEqual(totals("decisions"), summary["windows"])
+            self.assertEqual(totals("reviewed"), summary["reviewed"])
+            self.assertEqual(totals("older_only"), 0)
+            db.execute("savepoint all_old")
+            db.execute("update game_builds set year=2024")
+            self.assertEqual(totals("older_only"), summary["windows"])
+            self.assertEqual(totals("reviewed"), 0)
+            db.execute("rollback to all_old")
             self.assertEqual(
                 summary["years"],
                 [
@@ -257,6 +268,7 @@ class Decisions(unittest.TestCase):
                 (mixed, *key),
             )
             self.assertEqual(coverage(db)["added"], [list(key)])
+            self.assertEqual(totals("changed"), 1)
             # Recent losses 2, 1, 0. Adding an old loss of 0 drops the median to 0.5.
             ref, player, _, index = newer[1]
             db.execute(hit, (1, ref, player, index))
@@ -265,6 +277,7 @@ class Decisions(unittest.TestCase):
                 key,
             )
             self.assertEqual(coverage(db)["removed"], [list(key)])
+            self.assertEqual(totals("changed"), 1)
             db.execute("rollback to older")
             db.execute("update games set source='archive' where source='loop'")
             db.execute(
