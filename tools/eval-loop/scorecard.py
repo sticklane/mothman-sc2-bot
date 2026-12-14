@@ -41,6 +41,11 @@ def result(folder, stamp):
                 (r["bot1"], r["bot2"], r["map"], r["random_seed"]): r
                 for r in read(folder / arm / "summary.json")["matches"]
             }
+            if arm == "candidate":
+                for row in games.values():
+                    if row.get("paired_start"):
+                        counts["checked"] += 1
+                        counts["redrawn"] += len(row.get("rejected_lobbies", []))
             for pair in cmp["pairs"]:
                 row = games[tuple(pair["fixture"])]
                 counts[arm + row["raw_result"]] += 1
@@ -241,8 +246,12 @@ def scorecard(root, revision, names):
         rows.append(
             f"<tr><td><b>All matched games</b></td><td>{c['valid']} of {c['expected']}</td><td>{record(c, 'baseline')}</td><td>{record(c, 'candidate')}</td></tr>"
         )
+    checks = ""
+    if c["checked"]:
+        checks = f"<p>Across {c['checked']} scheduled games with a reference start, the runner discarded {c['redrawn']} lobbies before play because the side or race differed.</p>"
     return f"""<section class="series"><small>Local results · {escape(revision[:8])}</small><h2>{headline}</h2>
     <p>Of {c["expected"]} matchups, {c["valid"]} counted. Starting positions differed in {c["spawns"]}. These games do not establish a ladder rating.</p>
+    {checks}
     <table><thead><tr><th>Games</th><th>Comparable</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
     <p><b>Drills</b> · {c["better"]} better, {c["worse"]} worse, {c["both lost"]} lost by both versions. {c["invalid"]} could not be compared.</p>{panel(defenses)}</section>"""
 

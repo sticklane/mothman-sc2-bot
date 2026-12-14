@@ -26,6 +26,12 @@ This verifies three 2024 tournament archives against the checksums published at 
 
 Local game totals use only completed pairs for the displayed revision. The AI Arena panel reads dated competition snapshots in runtime/ratings. Each JSON report contains at (UTC), run_id and bots with name, active, elo and updated (last upload). If a more recent match is available under prod_aiarena it falls back to each bot's latest archived match. Check the source and date. For non-macro mineral defense drills, the worker count comes from the arena report or enemy-attributed deaths in a single replay with a matching enemy wave and complete time window. The combat result remains unchanged.
 
+## Matching starting positions
+
+The same requested SC2 seed can give the two bots different starting locations. For new paired ladder jobs the candidate harness checks its own town hall at game loop zero before it forwards the join responses. It uses the reference fixture's position and actual race, including the race rolled by Random. It only retries a confirmed mismatch at loop zero. A fixed race gets up to three retries and Random gets up to eight. The last lobby always plays. The summary records rejected starts and the reference summary hash.
+
+The final scoring checks still require both observed positions, the same actual race, a fixed opponent race and a completed, uncapped game. Older snapshots without the check still work. A matching start does not establish identical in-game randomness.
+
 ## Tracking the 1,700 target
 
 Track all twelve competition entries separately. Protoss, Terran, Zerg and Random each have two standard entries and a cheese entry. The two standard entries share a source package but may have different uploads and histories. A win by one entry does not verify the others.

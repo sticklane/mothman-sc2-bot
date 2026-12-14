@@ -1507,6 +1507,44 @@ def _wait_with_stop_events(
         SHUTDOWN_EVENT.wait(timeout=min(0.05, rem))
 
 
+def play_paired_start(task: MatchTask, reference: dict, launch) -> dict[str, Any]:
+    """Condition on the reference opening before either bot plays a step."""
+    key = task.bot1.name, task.bot2.name, task.map_name, task.random_seed
+    expected = reference.get(key)
+    if not expected:
+        return launch(None, 0)
+    # Random must roll the same race as well. The last lobby always plays,
+    # even when mismatched. Normal post-game eligibility checks still apply.
+    retries = 8 if task.bot1.race == "R" else 3
+    rejected = []
+    for attempt in range(retries + 1):
+        row = launch(expected if attempt < retries else None, attempt)
+        if "rejected_lobby" not in row:
+            row["paired_start"] = expected
+            row["rejected_lobbies"] = rejected
+            return row
+        rejected.append(row["rejected_lobby"])
+    raise RuntimeError("Unexpected lobby rejection without an active start filter")
+
+
+def reference_starts(rows) -> dict:
+    result = {}
+    for row in rows:
+        xy = row.get("p1_start_xy")
+        race = (row.get("our_telemetry") or {}).get("actual_race_played")
+        if (not isinstance(xy, list) or len(xy) != 2 or
+                not all(type(x) in (float, int) and math.isfinite(x) for x in xy)
+                or race not in ("Protoss", "Terran", "Zerg")
+                or row.get("bot2_race") not in ("P", "T", "Z")
+                or not row.get("random_seed")):
+            continue
+        key = row["bot1"], row["bot2"], row["map"], row["random_seed"]
+        if key in result:
+            raise ValueError(f"Duplicate reference fixture: {key}")
+        result[key] = [*xy, race]
+    return result
+
+
 def run_single_match(
     task: MatchTask,
     total_matches: int,
@@ -1527,6 +1565,8 @@ def run_single_match(
     launch_delay_sec: float = 0.0,
     stop_event: threading.Event | None = None,
     score_single_replay: bool = False,
+    paired_start: list | None = None,
+    lobby_attempt: int = 0,
 ) -> dict[str, Any]:
     if launch_delay_sec > 0.0:
         _wait_with_stop_events(launch_delay_sec, stop_event)
@@ -1568,7 +1608,7 @@ def run_single_match(
             "wall_sec": 0.0,
         }
 
-    workdir = run_dir / "workdirs" / task.slug
+    workdir = run_dir / "workdirs" / (task.slug if not lobby_attempt else f"{task.slug}.lobby{lobby_attempt}")
     bots_dir = workdir / "bots"
     logs_dir = workdir / "logs"
     replays_dir = workdir / "replays"
@@ -1679,6 +1719,8 @@ def run_single_match(
     ])
     if task.random_seed > 0:
         cmd.extend(["--random-seed", str(task.random_seed)])
+    if paired_start:
+        cmd.extend(["--paired-start", json.dumps(paired_start)])
     if realtime:
         cmd.append("--realtime")
 
@@ -1695,7 +1737,7 @@ def run_single_match(
         ACTIVE_CONTAINERS.add(cname)
 
     try:
-        with controller_log_dest.open("wb") as clog:
+        with controller_log_dest.open("ab" if lobby_attempt else "wb") as clog:
             proc = subprocess.Popen(cmd, stdout=clog, stderr=subprocess.STDOUT)
             try:
                 exit_code = proc.wait(timeout=timeout_sec)
@@ -1719,6 +1761,16 @@ def run_single_match(
             force_rm_container(runtime, cname)
 
     wall_sec = round(time.monotonic() - t0, 2)
+
+    if paired_start and exit_code == 0 and not timed_out and not any(replays_dir.glob("*.SC2Replay")):
+        try:
+            marker = json.loads(results_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            marker = {}
+        if isinstance(marker, dict) and set(marker) == {"rejected_lobby"}:
+            if not keep_workdirs:
+                shutil.rmtree(workdir, ignore_errors=True)
+            return marker
 
     # Collect replay
     replay_saved = ""
@@ -2643,6 +2695,7 @@ def main() -> int:
                         help="Matches to play per (bot, opponent) pair (rotates maps)")
     parser.add_argument("--match-file", default=None,
                         help="Optional JSON file with explicit match schedule [{bot, opponent, map}, ...]")
+    parser.add_argument("--paired-reference", help="Baseline summary for pre-play spawn and Random race matching")
     parser.add_argument("--mothman-mode", choices=["zip", "elf", "source"], default="zip",
                         help="How to run Mothman: 'zip' (ladder/*.zip), 'elf' (standalone ELF), or 'source' (live repo .rkt)")
     parser.add_argument("-j", "--concurrency", type=int, default=14,
@@ -2818,33 +2871,41 @@ def main() -> int:
                 except Exception:
                     pass
 
+    reference = {}
+    if args.paired_reference and not args.realtime:
+        reference = reference_starts(json.loads(Path(args.paired_reference).read_text())["matches"])
+
     def _runner(
         task: MatchTask,
         total_n: int,
         launch_delay: float,
         stop_ev: threading.Event,
     ) -> dict[str, Any]:
-        return run_single_match(
-            task,
-            total_n,
-            run_dir,
-            arena_dir,
-            repo_dir,
-            args.mothman_mode,
-            args.image,
-            runtime,
-            args.timeout_sec,
-            args.max_game_time,
-            args.max_frame_time,
-            args.strikes,
-            args.realtime,
-            args.keep_workdirs,
-            run_id_short,
-            args.network,
-            launch_delay,
-            stop_event=stop_ev,
-            score_single_replay=need_live_gs_score,
-        )
+        def launch(start, attempt):
+            return run_single_match(
+                task,
+                total_n,
+                run_dir,
+                arena_dir,
+                repo_dir,
+                args.mothman_mode,
+                args.image,
+                runtime,
+                args.timeout_sec,
+                args.max_game_time,
+                args.max_frame_time,
+                args.strikes,
+                args.realtime,
+                args.keep_workdirs,
+                run_id_short,
+                args.network,
+                launch_delay if not attempt else 0.0,
+                stop_event=stop_ev,
+                score_single_replay=need_live_gs_score,
+                paired_start=start,
+                lobby_attempt=attempt,
+            )
+        return play_paired_start(task, reference, launch)
 
     bench_lock_path = default_active_bench_lock_path(arena_dir)
     bench_lock_acquired = False

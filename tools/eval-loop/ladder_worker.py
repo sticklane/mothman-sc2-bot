@@ -171,7 +171,16 @@ def _native_args(module, args, baseline, pins):
         module.stage_mothman_cache = original_stage
 
 
-def run(snapshot, outdir, manifest, *, baseline=None, assets=ARENA, dry_run=False):
+def run(
+    snapshot,
+    outdir,
+    manifest,
+    *,
+    baseline=None,
+    assets=ARENA,
+    dry_run=False,
+    paired_reference=None,
+):
     snapshot = _frozen(snapshot)
     baseline = _frozen(baseline) if baseline else None
     outdir, manifest, assets = (Path(p).resolve() for p in (outdir, manifest, assets))
@@ -219,6 +228,16 @@ def run(snapshot, outdir, manifest, *, baseline=None, assets=ARENA, dry_run=Fals
         "--timeout-sec",
         "720",
     ]
+    reference_sha = None
+    if paired_reference and hasattr(runner, "reference_starts"):
+        reference = Path(paired_reference).resolve()
+        if (
+            _read(reference)["ladder_worker"]["effective_manifest_sha256"]
+            != effective_sha
+        ):
+            raise ValueError("Paired reference uses a different schedule")
+        reference_sha = _sha(reference)
+        args += ["--paired-reference", str(reference)]
     if dry_run:
         args.append("--dry-run")
     with _native_args(runner, args, baseline, pins):
@@ -251,6 +270,7 @@ def run(snapshot, outdir, manifest, *, baseline=None, assets=ARENA, dry_run=Fals
         "baseline_zip_pins": pins,
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
         "effective_manifest_sha256": effective_sha,
+        "paired_reference_sha256": reference_sha,
         "asset_pins": asset_pins,
     }
     temporary = outdir / ".summary.json.tmp"
@@ -269,6 +289,7 @@ if __name__ == "__main__":
         "--baseline", type=Path, help="Frozen snapshot supplying Mothman opponent ZIPs"
     )
     parser.add_argument("--arena-assets", type=Path, default=ARENA)
+    parser.add_argument("--paired-reference", type=Path)
     parser.add_argument("--dry-run", action="store_true")
     opts = parser.parse_args()
     try:
@@ -278,6 +299,7 @@ if __name__ == "__main__":
             opts.manifest,
             baseline=opts.baseline,
             assets=opts.arena_assets,
+            paired_reference=opts.paired_reference,
             dry_run=opts.dry_run,
         )
     except (OSError, ValueError, TypeError, RuntimeError) as exc:

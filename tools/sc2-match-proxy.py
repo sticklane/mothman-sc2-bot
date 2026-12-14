@@ -268,6 +268,17 @@ def terminate_process(proc: subprocess.Popen[Any] | None) -> None:
         pass
 
 
+def opening_base(observation):
+    """Only a starting town hall at loop zero can authorize another lobby."""
+    if observation.game_loop != 0:
+        return None
+    races = {18: "Terran", 59: "Protoss", 86: "Zerg"}
+    for unit in observation.raw_data.units:
+        if unit.alliance == 1 and unit.unit_type in races:
+            return [round(unit.pos.x, 2), round(unit.pos.y, 2), races[unit.unit_type]]
+    return None
+
+
 async def run_match(args: argparse.Namespace) -> int:
     map_rel = find_map_file(args.map)
     log_root = Path(args.log_root)
@@ -318,7 +329,36 @@ async def run_match(args: argparse.Namespace) -> int:
     replay_saved = False
     forced_tie_triggered = False
     replay_lock = asyncio.Lock()
-    match_done_event = asyncio.Event()
+    opponent_ready = asyncio.Event()
+    opponent_joined = False
+    start_checked = asyncio.Event()
+    expected_start = getattr(args, "paired_start", None)
+    discarded_start = None
+
+    async def check_start(pnum, ok, raw, socket):
+        nonlocal discarded_start, opponent_joined
+        # Hold both join responses until the starting position check ends.
+        if pnum == 2:
+            opponent_joined = ok
+            opponent_ready.set()
+            if not ok:
+                return
+            await asyncio.wait_for(start_checked.wait(), timeout=args.join_timeout_sec)
+            return
+        try:
+            if ok and raw:
+                await asyncio.wait_for(opponent_ready.wait(), timeout=args.join_timeout_sec)
+                if not opponent_joined:
+                    return
+                request = sc2api_pb2.Request(observation=sc2api_pb2.RequestObservation())
+                peek = await sc2_rpc(socket, request, timeout_sec=10.0)
+                if peek.HasField("observation"):
+                    start = opening_base(peek.observation.observation)
+                    if start and start != expected_start:
+                        discarded_start = start
+        finally:
+            start_checked.set()
+
     bot_connected_events = {1: asyncio.Event(), 2: asyncio.Event()}
     player_finished_events = {1: asyncio.Event(), 2: asyncio.Event()}
 
@@ -471,6 +511,11 @@ async def run_match(args: argparse.Namespace) -> int:
                             if req.HasField("join_game"):
                                 jg_req = rewrite_join_game(req, cfg, args.validate_race)
                                 resp = await sc2_rpc(sc2_ws, jg_req, timeout_sec=60.0)
+                                if expected_start and not args.realtime:
+                                    ok = resp.HasField("join_game") and not resp.join_game.HasField("error")
+                                    await check_start(cfg.player_num, ok, jg_req.join_game.options.raw, sc2_ws)
+                                    if discarded_start is not None:
+                                        return bot_ws
                                 await bot_ws.send_bytes(resp.SerializeToString())
                                 if resp.HasField("join_game") and resp.join_game.HasField("error"):
                                     outcome.result = "InitError"
@@ -715,6 +760,11 @@ async def run_match(args: argparse.Namespace) -> int:
                 if not w.done():
                     w.cancel()
 
+            if discarded_start is not None and all(p.result is None and not p.joined for p in outcomes.values()):
+                log(f"Lobby rejected before play: {discarded_start}, expected {expected_start}")
+                results_path.write_text(json.dumps({"rejected_lobby": discarded_start}), encoding="utf-8")
+                return 0
+
             # Ensure replay saved from whichever SC2 instance is still responsive
             if not replay_saved:
                 for pnum in (1, 2):
@@ -810,11 +860,12 @@ def main() -> int:
     ap.add_argument("--realtime", action="store_true")
     ap.add_argument("--validate-race", action="store_true")
     ap.add_argument("--allow-debug", action="store_true")
+    ap.add_argument("--paired-start", type=json.loads, help="Expected initial [x,y,race] for paired evaluation")
     ap.add_argument(
         "--random-seed",
         type=int,
         default=0,
-        help="Optional SC2 RequestCreateGame random_seed (> 0 for deterministic spawn & RNG; 0 = unset/random)",
+        help="Optional SC2 RequestCreateGame random_seed. Verify actual starts independently.",
     )
     args = ap.parse_args()
     args.disable_debug = not args.allow_debug

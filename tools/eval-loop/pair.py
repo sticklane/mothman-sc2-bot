@@ -153,8 +153,17 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
         if dry:
             args += ["--dry-run"]
     for name, snap in snaps:
+        reference = (
+            ["--paired-reference", out / "baseline/summary.json"]
+            if not drill and not dry and name == "candidate"
+            else []
+        )
         invoke(
-            "drill_worker.py" if drill else "ladder_worker.py", snap, out / name, *args
+            "drill_worker.py" if drill else "ladder_worker.py",
+            snap,
+            out / name,
+            *args,
+            *reference,
         )
     if dry:
         return
