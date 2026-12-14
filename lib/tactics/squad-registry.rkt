@@ -108,6 +108,7 @@
 (define CONVOY-ACTIVE-COMMIT-MERGE-DIST 16.0) ; physics: 16.0t max merge distance into active commit/engaged vanguard
 (define CONVOY-REAR-STAGING-OFFSET-TILES 23.0) ; physics: 23.0t safe convoy staging pocket (20..26t behind vanguard)
 (define ESCORT-PRISM-MIN-MAIN-SUPPLY 26.0) ; pro-data: >=26.0 combat supply unlocks 1st WarpPrism main-army escort
+(define COMMIT-PRISM-GROUND-SUPPLY 8.0) ; governor-param: two 4-supply cheese waves can cover a reinforcement Prism
 (define CONVOY-INTERDICT-RADIUS 18.0)      ; physics: 18.0t corridor enemy interdiction scan radius
 (define CONVOY-MIN-SUPPLY 6.0)             ; governor-param: minimum quantum supply for cross-map convoy
 (define CONVOY-MAIN-FRAC 0.25)             ; governor-param: convoy supply fraction relative to MainArmy
@@ -4940,24 +4941,42 @@
   (for ([kt (in-list (hash-keys raid-tr-ht))])
     (when (or (not (hash-has-key? alive-map kt)) last-stand-breach?)
       (hash-remove! raid-tr-ht kt)))
-  (define owned-main-combat-sup
-    (for/fold ([ms 0.0]) ([ee (in-list eligible-entries)])
-      (if (and (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army)
-               (not (recon-only-entry? ee))
-               (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f)))
-          (fl+ ms (flmax 0.5 (fp-entry-sup ee))) ; physics: >=0.5 minimum combat supply quantum
-          ms)))
+  ;; A committed warp-in opening needs its first Prism in position before
+  ;; reinforcements arrive. Count the ground escort separately from air units.
+  (define early-prism?
+    (and (eq? step-posture 'cheese-commit)
+         (or (memq 'warp-gate-research ally-upgrades)
+             (memq 'warpgate ally-upgrades)
+             (memq 'warp-gate ally-upgrades))))
+  (define (escort-supply entries owned-only?)
+    (for/fold ([army 0.0] [ground 0.0] [available-ground 0.0])
+              ([ee (in-list entries)]
+               #:when (and (not (recon-only-entry? ee))
+                           (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f))))
+      (define sup (flmax 0.5 (fp-entry-sup ee))) ; physics: minimum combat supply quantum
+      (define ground-sup (if (fp-entry-air? ee) 0.0 sup))
+      (define available (fl+ available-ground ground-sup))
+      (if (or (not owned-only?) (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army))
+          (values (fl+ army sup) (fl+ ground ground-sup) available)
+          (values army ground available))))
+  (define (escort-ready? army ground)
+    (or (fl>= army ESCORT-PRISM-MIN-MAIN-SUPPLY)
+        (and early-prism? (fl>= ground COMMIT-PRISM-GROUND-SUPPLY))))
   (define all-prism-entries
     (filter (lambda (ee)
               (and (not (recon-only-entry? ee))
                    (memq (fp-entry-sym ee) '(warp-prism warp-prism-phasing))))
             eligible-entries))
+  (define-values (owned-main-combat-sup owned-ground-sup available-ground-sup)
+    (if (pair? all-prism-entries)
+        (escort-supply eligible-entries #t)
+        (values 0.0 0.0 0.0)))
   (define escort-prism-entry
     (and (not skirmish-mode?)
          (not last-stand-breach?)
          (not home-breach?)
          (pair? all-prism-entries)
-         (fl>= (flmax owned-main-combat-sup total-combat-sup) ESCORT-PRISM-MIN-MAIN-SUPPLY)
+         (escort-ready? (flmax owned-main-combat-sup total-combat-sup) available-ground-sup)
          (or (findf (lambda (ee) (eq? (squad-registry-owner-of reg (fp-entry-tag ee)) 'main-army))
                     all-prism-entries)
              (findf (lambda (ee)
@@ -5334,10 +5353,10 @@
                 (not (fp-active-enemy-combat-within? fp (fp-entry-x ee) (fp-entry-y ee) 14.0)))) ; physics: 14.0t local fight guard
        (set! cur-harass-sup (fl+ cur-harass-sup (fp-entry-sup ee)))
        (assign-tag! reg tag 'harass-prong-a frame)]
-      ;; 1st WarpPrism attaches to 'main-army as forward mobile power-field escort when main-army >= 26 supply
+      ;; Recheck the actual escort before assigning the first Prism.
       [(and escort-prism-tag
             (equal? tag escort-prism-tag)
-            (fl>= owned-main-combat-sup ESCORT-PRISM-MIN-MAIN-SUPPLY))
+            (escort-ready? owned-main-combat-sup owned-ground-sup))
        (assign-tag! reg tag 'main-army frame)]
       ;; Persistent raid transports (2nd+ WarpPrism, drop Medivac/OverlordTransport, or loaded drop) stay in 'harass-prong-a
       [(and is-tr?
@@ -6316,15 +6335,12 @@
          (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))]
     [else (void)])
 
-  ;; Sync 1st WarpPrism escort into 'main-army once main-army reaches >=26.0 combat supply (or back to support if wiped)
+  ;; Recheck after the registry has promoted this frame's reinforcements.
   (when escort-prism-tag
-    (define post-main-csup
-      (for/fold ([ms 0.0]) ([ee (in-list (entries-for 'main-army))])
-        (if (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f)
-            ms
-            (fl+ ms (flmax 0.5 (fp-entry-sup ee)))))) ; physics: >=0.5 minimum combat supply quantum
+    (define-values (post-main-csup post-ground-sup _available)
+      (escort-supply (entries-for 'main-army) #f))
     (cond
-      [(fl>= post-main-csup ESCORT-PRISM-MIN-MAIN-SUPPLY)
+      [(escort-ready? post-main-csup post-ground-sup)
        (assign-tag! reg escort-prism-tag 'main-army frame)]
       [(and (fl< post-main-csup CONVOY-MIN-SUPPLY)
             (eq? (squad-registry-owner-of reg escort-prism-tag) 'main-army))

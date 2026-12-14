@@ -31,7 +31,7 @@
                   counter-drop-plan-orders
                   counter-drop-order-unit-type)
          (only-in "../lib/tactics/order-ledger.rkt" make-order-ledger)
-         (only-in "../lib/tactics/squad-abilities.rkt" make-squad-ability-state)
+         (only-in "../lib/tactics/squad-abilities.rkt" make-squad-ability-state step-squad-abilities!)
          (only-in "../lib/tactics/squad-micro.rkt"
                   sanitize-disjoint-squad-batches
                   step-squad-micro!)
@@ -355,6 +355,62 @@
 ;; -----------------------------------------------------------------------------
 ;; 4. P1 First WarpPrism Main-Army Escort & 34t Armed-Cluster Sim Target
 ;; -----------------------------------------------------------------------------
+(test-case "A committed ground wave escorts the empty Prism before the full warp-in"
+  (define ths (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
+  (define (prism-owner posture count cargo [tech '(warp-gate-research)] [kind 'zealot] [enemies '()])
+    (define intent
+      (make-default-macro-tactical-intent
+       #:posture posture
+       #:primary-objective-xy '(150.0 . 150.0)
+       #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+    (define reg (make-squad-registry))
+    (define prism (mk-unit 'warp-prism 54.0 34.0 #:id 900001 #:flying? #t #:cargo cargo))
+    (define fp
+      (build-frame-perception 6800 (cons prism (mk-many kind count 96.0 96.0 1.5))
+                              ths enemies '() #:supply-used 50 #:supply-cap 70 #:race 'Protoss))
+    (step-squad-registry! reg fp #f intent #:ally-upgrades tech)
+    (squad-registry-owner-of reg 900001))
+  (check-equal? (prism-owner 'cheese-commit 8 0) 'main-army)
+  (check-equal? (prism-owner 'cheese-commit 4 0) 'main-army)
+  (check-not-equal? (prism-owner 'cheese-commit 3 0) 'main-army)
+  (check-not-equal? (prism-owner 'cheese-commit 8 0 '()) 'main-army)
+  (check-not-equal? (prism-owner 'cheese-commit 4 0 '(warpgate) 'void-ray) 'main-army)
+  (check-not-equal? (prism-owner 'cheese-commit 8 2) 'main-army)
+  (check-not-equal? (prism-owner 'cheese-commit 8 0 '(warp-gate) 'zealot
+                                 (mk-many 'zergling 14 32.0 34.0)) 'main-army)
+  (check-not-equal? (prism-owner 'macro-expand 8 0) 'main-army))
+
+(test-case "The registry's early Prism escort can phase behind the advancing wave"
+  (define reg (make-squad-registry))
+  (define wave (append (mk-many 'zealot 2 90.0 80.0 0.5)
+                       (list (mk-unit 'adept 90.0 79.0) (mk-unit 'stalker 90.0 81.0))))
+  (define ths (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:posture 'cheese-commit #:timing-attack-ready? #t
+     #:primary-objective-xy '(125.0 . 80.0)
+     #:defend-bases-xy '((32.0 . 32.0) (54.0 . 32.0))))
+  (define (observation frame x y)
+    (define prism (mk-unit 'warp-prism x y #:id 900001 #:flying? #t))
+    (build-frame-perception frame (cons prism wave) ths '() '()
+                            #:supply-used 42 #:supply-cap 70 #:race 'Protoss))
+  (step-squad-registry! reg (observation 6800 54.0 34.0) #f intent #:ally-upgrades '(warpgate))
+  (define fp (observation 7050 83.0 80.0))
+  (define-values (views _needs _breach)
+    (step-squad-registry! reg fp #f intent #:ally-upgrades '(warpgate)))
+  (define main (findf (lambda (v) (eq? (squad-view-id v) 'main-army)) views))
+  (check-equal? (squad-registry-owner-of reg 900001) 'main-army)
+  (define budget (make-default-fairplay-tactical-budget #:frame 7050 #:cam-x 88.0 #:cam-y 80.0))
+  (define-values (batches _remaining)
+    (step-squad-abilities! (make-squad-ability-state) fp main budget (make-order-ledger)
+                           #:push-target-xy '(125.0 . 80.0)
+                           #:owner-lookup (lambda (id) (squad-registry-owner-of reg id))
+                           #:main-squad-view main))
+  (check-not-false
+   (for/or ([b (in-list batches)])
+     (and (eq? (tactical-command-batch-ability-sym b) 'morph-warp-prism-phasing)
+          (equal? (tactical-command-batch-unit-tags b) '(900001))))))
+
 (test-case "W40-4: 1st WarpPrism escorts >=26-sup main-army (2nd to harass-prong-a, warps join main-army) & 34t cluster eval-xy"
   (define ths (list (mk-bldg 'nexus 32.0 32.0) (mk-bldg 'nexus 54.0 32.0)))
   (define intent-h
