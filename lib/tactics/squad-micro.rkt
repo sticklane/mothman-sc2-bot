@@ -1602,6 +1602,41 @@
                       swarm-host swarm-host-mp swarm-host-burrowed
                       medivac warp-prism warp-prism-phasing)))]))
 
+;; A Zergling wave inside the mineral line can lose contact if its two wings
+;; spread around the nearest Pylon. Only focus a visible worker on a clear
+;; approach. Keep the normal attack against defenders or a blocking wall.
+(define (exposed-mineral-worker entries budget sx sy sz)
+  (define target
+    (for/fold ([best #f] [distance 8.0] #:result best) ; physics: Zergling sight
+              ([e (in-list entries)] #:when (memq (fp-entry-sym e) '(probe drone scv)))
+      (define u (fp-entry-unit e))
+      (define d (dist2d sx sy (fp-entry-x e) (fp-entry-y e)))
+      (if (and (fl<= d distance) (positive? (fp-entry-tag e))
+               (eqv? (hash-ref u 'display-type #f) 1) ; physics: visible, no fog snapshots
+               (real? (hash-ref u 'z #f))
+               (fl< (flabs (fl- sz (to-fl (hash-ref u 'z) sz))) 0.9) ; physics: same plateau
+               (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e)))
+          (values e d)
+          (values best distance))))
+  (and target
+       (let ([tx (fp-entry-x target)] [ty (fp-entry-y target)])
+         (and (for/or ([e (in-list entries)])
+                (and (memq (fp-entry-sym e) '(nexus hatchery lair hive command-center orbital-command))
+                     (not (fp-entry-air? e))
+                     (fl<= (dist2d tx ty (fp-entry-x e) (fp-entry-y e)) 11.0))) ; physics: mineral line
+              (for/and ([e (in-list entries)])
+                (cond
+                  [(memq (fp-entry-sym e) '(probe drone scv supply-depot-lowered)) #t]
+                  [(entry-is-armed-or-tactical-threat? e) #f]
+                  [(and (fp-entry-bldg? e) (not (fp-entry-air? e)))
+                   ;; Include the corners of square building footprints.
+                   (define r (fl+ (unit-collision-radius 'zergling)
+                                  (fl* (flsqrt 2.0) (wall-structure-footprint-radius (fp-entry-sym e)))))
+                   (fl> (point-segment-dist-sq (fp-entry-x e) (fp-entry-y e) sx sy tx ty)
+                        (fl* r r))]
+                  [else #t]))
+              target))))
+
 (define (zero-armed-enemies-in-weapon-window? units enemy-entries scx scy)
   (cond
     [(or (null? units) (null? enemy-entries)) #t]
@@ -6077,9 +6112,16 @@
                                 (fp-entry-x near-le) (fp-entry-y near-le))))
 
          (when (and (> rem 0) (pair? core-u))
-           (define fe (select-squad-focus-enemy core-u enemy-entries scx scy
-                                                #:nuke-points active-nuke-pts
-                                                #:harass-worker-priority? harass-worker-focus-on?))
+           (define ling-worker
+             (and (eq? sid 'main-army) (eq? st 'commit)
+                  (andmap (lambda (u) (eq? (uh-sym u) 'zergling)) vis-units)
+                  (let ([z (hash-ref (car core-u) 'z #f)])
+                    (and (real? z)
+                         (exposed-mineral-worker enemy-entries budget scx scy (exact->inexact z))))))
+           (define fe (or ling-worker
+                          (select-squad-focus-enemy core-u enemy-entries scx scy
+                                                    #:nuke-points active-nuke-pts
+                                                    #:harass-worker-priority? harass-worker-focus-on?)))
            (define pure-tempest-core?
              (for/and ([u (in-list core-u)]) (eq? (uh-sym u) 'tempest)))
            (define urgent-focus-snipe?
@@ -6091,6 +6133,7 @@
                          [fsh (if (hash? fu) (to-fl (hash-ref fu 'shield 0.0) 0.0) 0.0)]
                          [fmsh (flmax 0.0 (if (hash? fu) (to-fl (hash-ref fu 'max-shield fsh) fsh) fsh))])
                     (or pure-tempest-core? ; W56-P1-4: Tempests always prefer batch-attack-unit focus-fire over ground A-move
+                        ling-worker
                         (and harass-worker-focus-on?
                              (memq fsym '(scv probe drone drone-burrowed)))
                         (nuke-channel-ghost-entry? fe active-nuke-pts)

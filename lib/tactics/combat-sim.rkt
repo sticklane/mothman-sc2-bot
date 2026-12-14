@@ -48,6 +48,7 @@
  lookup-sim-unit-profile
  upgrade-levels-for-unit
  compute-side-sustain-and-spells
+ point-segment-dist-sq
  resolve-local-choke-width
  sim-verdict-cvar-net-delta
  sim-verdict-cvar-survive-frac

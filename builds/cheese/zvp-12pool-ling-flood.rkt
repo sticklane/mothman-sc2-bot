@@ -11,7 +11,9 @@
   ([12  spawning-pool]
    [14  overlord]
    [@pool zergling 10]
-   [20  expand]
+   ;; Fund the natural while the first wave waits for more larvae. The
+   ;; matched pro 12-pool started it at 1:20, before the first Queen.
+   [@pool expand]
    [20  extractor]
    [21  queen]
    [22  metabolic-boost]

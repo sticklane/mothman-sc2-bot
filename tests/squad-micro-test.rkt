@@ -578,6 +578,53 @@
    ;; 6. CG2 Mineral-Line Worker Focus, All-Race OWM Sync, Brood Lord AA-Umbilical
    ;;    Leash (<=4.5t & 9.5..10.0t) & Observer 3.5t Rear AA-Safe Pocket (+1.75t)
    ;; --------------------------------------------------------------------------
+   (test-case "Committed Zerglings stay together on exposed mineral workers"
+     (define (wave #:wall [wall '()] #:defenders [defenders '()] #:height [height 8.0]
+                   #:worker [worker 'probe] #:townhall [townhall 'nexus]
+                   #:display [display 1] #:state [state 'commit])
+       (define us
+         (for/list ([i (in-range 10)])
+           (mk-unit (+ 100 i) 'zergling (+ 116.0 (* 0.6 (modulo i 3))) (+ 45.0 (* 0.55 (quotient i 3))))))
+       (define tags (map (lambda (u) (hash-ref u 'id)) us))
+       (define workers
+         (for/list ([i (in-range 7)])
+           (hash-set (mk-unit (+ 200 i) worker (+ 122.0 (* 0.5 i)) 45.0 #:z height) 'display-type display)))
+       (define fp
+         (build-frame-perception 3640 us (list (mk-bldg 1234 'hatchery 32.0 32.0))
+                                 (append defenders workers)
+                                 (list* (mk-bldg 300 townhall 124.0 49.0) (mk-bldg 301 'pylon 117.0 48.0) wall)
+                                 #:supply-used 19 #:supply-cap 30 #:race 'Zerg))
+       (define reg (make-squad-registry))
+       (for ([t (in-list tags)]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+       (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+       (set-squad-record-state! sq state)
+       (set-squad-record-state-entered-frame! sq 3100)
+       (set-squad-record-objective-x! sq 124.0)
+       (set-squad-record-objective-y! sq 49.0)
+       (step-squad-micro!
+        reg (make-squad-ability-state) fp (list (squad-view 'main-army state tags #f 116.6 45.7 5.0 #f))
+        (make-default-fairplay-tactical-budget
+         #:frame 3640 #:cam-x 119.0 #:cam-y 46.0 #:camera-fixated? #t
+         #:focused-squad-id 'main-army #:max-onscreen-batches 3 #:max-offscreen-batches 1)
+        (make-order-ledger)))
+     (define (full-focus? bs)
+       (for/or ([b (in-list bs)])
+         (and (eq? (tactical-command-batch-kind b) 'batch-attack-unit)
+              (tactical-command-batch-requires-viewport? b)
+              (= (length (tactical-command-batch-unit-tags b)) 10)
+              (<= 200 (tactical-command-batch-target-tag b) 206))))
+     (for ([w '(probe drone scv)] [th '(nexus hatchery command-center)])
+       (define bs (wave #:worker w #:townhall th))
+       (check-true (full-focus? bs))
+       (check-equal? (length bs) 1)
+       (check-equal? (tactical-command-batch-target-tag (car bs)) 200))
+     (check-false (full-focus? (wave #:wall (list (mk-bldg 302 'gateway 119.0 45.0)))))
+     (check-false (full-focus? (wave #:defenders (list (mk-unit 400 'stalker 119.0 45.0)))))
+     (check-false (full-focus? (wave #:wall (list (mk-bldg 302 'photon-cannon 120.0 50.0)))))
+     (check-false (full-focus? (wave #:height 10.0)))
+     (check-false (full-focus? (wave #:display 2)))
+     (check-false (full-focus? (wave #:state 'retreat))))
+
    (test-case "CG2 <0.85x worker focus prioritizes SCV/Probe/Drone over lone defender & structures, and all 3 races sync OWM counts"
      (define t-ths
        (list (mk-bldg 70101 'orbital-command 32.0 32.0)))

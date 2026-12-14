@@ -220,6 +220,33 @@
               reservations)
        #t))
 
+(let ()
+  (define opening (lookup-playbook-by-id 'zvp-12pool-ling-flood))
+  (define (pool-step lings bank #:blocked? [blocked? #f] #:bases [bases 1])
+    (define frame (SC2-SECONDS->FRAMES 77.0))
+    (define u (hasheq 'drone 14 'overlord 2 'zergling lings))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-step-input #:frame frame #:race 'Zerg #:enemy-race 'Protoss
+                    #:minerals bank #:gas 0 #:supply-used (+ 14 (quotient lings 2))
+                    #:supply-cap 22 #:mineral-harvesters 14 #:gas-harvesters 0
+                    #:ready-bldgs (hasheq 'hatchery 1 'spawning-pool 1)
+                    #:total-bldgs (hasheq 'hatchery bases 'spawning-pool 1)
+                    #:units u #:produced-units u #:larva-count 2
+                    #:open-slots (hasheq 'worker 14 'townhall 1 'townhall-any 1 'larva 2)
+                    #:physical-refusals (and blocked? (hasheq 'hatchery (+ frame 100)))
+                    #:override-playbook opening)))
+  (define first-wave (pool-step 0 300))
+  (check-true (orders-have-sym? (macro-step-output-orders first-wave) 'zergling))
+  (check-false (orders-have-sym? (macro-step-output-orders first-wave) 'queen))
+  (check-true (reservations-have-sym? (macro-step-output-reservations first-wave) 'hatchery))
+  (check-true (orders-have-sym? (macro-step-output-orders (pool-step 6 300)) 'hatchery)
+              "The natural can start while the last four Zerglings await larvae")
+  (for ([out (list (pool-step 6 450 #:blocked? #t) (pool-step 6 450 #:bases 2))])
+    (check-true (orders-have-sym? (macro-step-output-orders out) 'queen))
+    (check-false (orders-have-sym? (macro-step-output-orders out) 'hatchery))
+    (check-false (reservations-have-sym? (macro-step-output-reservations out) 'hatchery))))
+
 ;; Replay cases: a Reaper and an Orbital are in production with one Depot.
 ;; The next 100 minerals should go to the wall first only if safety requires it.
 (let ()
