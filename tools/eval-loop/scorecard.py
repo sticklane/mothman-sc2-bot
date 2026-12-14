@@ -1,0 +1,251 @@
+"""Show completed paired evidence for exactly one revision."""
+
+import json
+from collections import Counter
+from functools import lru_cache
+from html import escape
+from pathlib import Path
+
+from games import clock, document
+from loop import read
+from progress import LADDER
+from situations import RADIUS, WINDOW
+from worker_drills import paired_losses, panel
+
+
+@lru_cache(maxsize=1024)
+def result(folder, stamp):
+    cmp = read(folder / "comparison.json")
+    counts = Counter()
+    if isinstance(cmp, list):
+        for row in cmp:
+            d = row.get("delta")
+            counts[
+                "invalid"
+                if d is None
+                else "better"
+                if d > 0
+                else "worse"
+                if d < 0
+                else "both lost"
+                if row.get("result") == "loss"
+                else "same"
+            ] += 1
+    elif "pairs" in cmp:
+        counts["expected"] = cmp["expected"]
+        counts["valid"] = cmp["valid"]
+        counts["up"] = cmp["gained"]
+        counts["down"] = cmp["lost"]
+        for arm in ("baseline", "candidate"):
+            games = {
+                (r["bot1"], r["bot2"], r["map"], r["random_seed"]): r
+                for r in read(folder / arm / "summary.json")["matches"]
+            }
+            for pair in cmp["pairs"]:
+                row = games[tuple(pair["fixture"])]
+                counts[arm + row["raw_result"]] += 1
+        for fixture, _ in cmp["missing_or_invalid"]:
+            left, right = [
+                next(
+                    (
+                        r
+                        for r in read(folder / a / "summary.json")["matches"]
+                        if [r["bot1"], r["bot2"], r["map"], r["random_seed"]] == fixture
+                    ),
+                    {},
+                )
+                for a in ("baseline", "candidate")
+            ]
+            if any(
+                left.get(k) and right.get(k) and left[k] != right[k]
+                for k in ("p1_start_xy", "p2_start_xy")
+            ):
+                counts["spawns"] += 1
+    return counts
+
+
+def summarize(root, revision, defenses=None):
+    log = root / "events.jsonl"
+    if not log.exists():
+        return {}
+    groups = {}
+    seen = set()
+    for line in log.read_text().splitlines():
+        try:
+            e = json.loads(line)
+            if (
+                e["event"] != "completed"
+                or e["revision"] != revision
+                or e["path"] in seen
+            ):
+                continue
+            lane = e["lane"]
+            if lane not in LADDER | {"target", "drill"}:
+                continue
+            folder = Path(e["path"])
+            counts = result(folder, (folder / "comparison.json").stat().st_mtime_ns)
+            groups.setdefault(lane, Counter()).update(counts)
+            seen.add(e["path"])
+            if defenses is not None and lane in ("target", "drill"):
+                defenses.extend(
+                    paired_losses(
+                        folder, (folder / "comparison.json").stat().st_mtime_ns
+                    )
+                )
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return groups
+
+
+def record(c, arm):
+    return f"{c[arm + 'Player1Win']}W / {c[arm + 'Player2Win']}L / {c[arm + 'Tie']}D"
+
+
+@lru_cache(maxsize=8192)
+def metadata(path, stamp):
+    return document(path)
+
+
+def ladder(root, target=1700):
+    source = root.parent.parent / "prod_aiarena"
+    latest = {}
+    for path in source.glob("run_*/aiarena-replays/*_meta.json"):
+        try:
+            game = metadata(path, path.stat().st_mtime_ns)
+            name = game["our_bot_name"]
+            date = game["created"]
+            elo = game["resultant_elo"]
+            if (
+                name.startswith("Mothman-")
+                and isinstance(elo, int)
+                and date
+                and date > latest.get(name, ("", 0))[0]
+            ):
+                latest[name] = date, elo
+        except (KeyError, TypeError, OSError, AttributeError):
+            continue
+    if not latest:
+        return ""
+    name = max(latest, key=lambda k: latest[k][1])
+    date, elo = latest[name]
+    difference = target - elo
+    gap = f"{difference} points short" if difference > 0 else "at or above target"
+    return f"""<section class="series"><small>AI Arena · Goal {target:,}</small>
+    <h2>{escape(name)} scored {elo:,} on {escape(date[:10])} UTC</h2>
+    <p>Highest of the latest saved ratings across {len(latest)} bots, {gap}. This is an archived match result. The local candidate has no verified live rating here.</p></section>"""
+
+
+def scorecard(root, revision, names):
+    defenses = []
+    groups = summarize(root, revision, defenses)
+    if not groups:
+        return ""
+    c = sum(groups.values(), Counter())
+    rows = []
+    for lane, d in groups.items():
+        if lane in LADDER:
+            rows.append(
+                f"<tr><td>{names[lane]}</td><td>{d['valid']} of {d['expected']}</td><td>{record(d, 'baseline')}</td><td>{record(d, 'candidate')}</td></tr>"
+            )
+    headline = "Waiting for comparable games"
+    if c["valid"]:
+        headline = (
+            "No change in paired results"
+            if not c["up"] and not c["down"]
+            else f"{c['up']} better outcomes · {c['down']} worse"
+        )
+        rows.append(
+            f"<tr><td><b>All matched games</b></td><td>{c['valid']} of {c['expected']}</td><td>{record(c, 'baseline')}</td><td>{record(c, 'candidate')}</td></tr>"
+        )
+    return f"""<section class="series"><small>Local results · {escape(revision[:8])}</small><h2>{headline}</h2>
+    <p>Of {c["expected"]} matchups, {c["valid"]} counted. Starting positions differed in {c["spawns"]}. These games do not establish a ladder rating.</p>
+    <table><thead><tr><th>Games</th><th>Comparable</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
+    <p><b>Drills</b> · {c["better"]} better, {c["worse"]} worse, {c["both lost"]} lost by both versions. {c["invalid"]} could not be compared.</p>{panel(defenses)}</section>"""
+
+
+def comparison(root, job):
+    """Pick one local fight near the center of the clip, without judging the game by it."""
+    review = root / "play" / (job["key"] + ".review.js")
+    if not review.exists():
+        return "", ""
+    link = f"play/index.html#{job['key']}:1"
+    try:
+        scenes = json.loads(review.read_text().split(",", 1)[1][:-1])[1]["1"]
+        x, y = job["focus_hint"]
+        nearby = [
+            a
+            for a in scenes
+            if a["t"] < job["stop"]
+            and a["t"] + WINDOW > job["start_loop"]
+            and (a["x"] - x) ** 2 + (a["y"] - y) ** 2 <= RADIUS**2
+            and "gap" in a
+        ]
+        if nearby:
+            a = max(
+                nearby,
+                key=lambda a: (
+                    min(a["t"] + WINDOW, job["stop"]) - max(a["t"], job["start_loop"])
+                ),
+            )
+            metric = {
+                "Nonworker kill balance": "Net nonworker kills",
+                "Workers lost": "Workers lost",
+                "Workers killed": "Workers killed",
+            }[a["metric"]]
+            return (
+                f"<p><b>{escape(a['area'])} · {escape(a['threat'])}</b> at {clock(a['t'])} over {WINDOW / 22.4:g}s. {metric} {a['value']:g} vs a median of {a['median']:g} in {len(a['peers'])} similar pro games.</p>",
+                f'<a href="{link}:{a["t"]}">Compare the fight</a>',
+            )
+    except (OSError, ValueError, IndexError, KeyError, TypeError):
+        return "", ""
+    return (
+        "<p>Too few comparable pro situations for a score here.</p>",
+        f'<a href="{link}">Review the full game</a>',
+    )
+
+
+def gallery(root):
+    out = root / "highlights"
+    cards = []
+    for job in document(out / "playlist.json").get("items", []):
+        key = job["key"]
+        native = out / (key + ".game.mp4")
+        video = native if native.exists() else out / (key + ".mp4")
+        if not video.is_file():
+            continue
+        label = "SC2 footage" if video == native else "Tactical replay"
+        title = escape(job["title"])
+        note, link = comparison(root, job)
+        cards.append(f"""<article><small>{label} · {escape(job["revision"][:8])} · {job["result"]}</small>
+        <h3>{title}</h3><video controls playsinline preload="none" aria-label="{title}" poster="highlights/{key}.jpg" src="highlights/{video.name}"></video>
+        <p>{escape(job["caption"])}</p>{note}{link}</article>""")
+    if not cards:
+        return ""
+    return f"""<section id="clips"><h2>Fights from this run</h2><p>Tactical replays show recorded losses and building sites. Pro comparisons cover a local 30-second window that can extend beyond the clip. Use fullscreen for a closer look.</p>
+    <div class="clips">{"".join(cards)}</div></section>"""
+
+
+def new_references(root):
+    play = root / "play"
+    players = document(play / "players.json")
+    stats = document(play / "coverage.json").get("stats", {})
+    if not players or "graded" not in stats:
+        return ""
+    imported = {entry[0] for entry in players["stamp"][1]}
+    links = []
+    games = set()
+    for row in players["rows"]:
+        key = row["key"].removeprefix("pro")
+        games.add(key)
+        if (
+            key not in imported
+            or row["side"] != 1
+            or not (play / (key + ".review.js")).is_file()
+        ):
+            continue
+        text = escape(f"{row['name']} vs {row['opp']} on {row['map']}")
+        links.append(f'<a href="play/index.html#{key}:1">{text}</a>')
+    examples = " · ".join(links[-3:])
+    return f"""<section class="series"><h3>What can we compare to pro play?</h3>
+    <p>We could score {stats["graded"]:,} of {stats["episodes"]:,} local situations in the bot archive against {len(games):,} pro games. Each score requires a complete encounter and at least three similar games. The comparisons show where to investigate, without assigning a cause.</p>
+    {examples}</section>"""

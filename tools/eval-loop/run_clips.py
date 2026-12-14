@@ -1,0 +1,294 @@
+"""Render timestamped casualty maps, or use native SC2 footage on a graphics host."""
+
+import argparse
+import hashlib
+import math
+import os
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+
+from clips import WORKERS, cues
+from games import clock, document, unit_label
+from play_review import encode, parse, save
+
+HOME = Path(__file__).resolve().parent
+ROOT = HOME / "runtime"
+FPS = 22.4
+MINT = "#69e1bf"
+CORAL = "#ff9c7c"
+
+
+@lru_cache(maxsize=20)
+def font(size, bold=False):
+    from PIL import ImageFont
+
+    weight = "Bold" if bold else "Regular"
+    return ImageFont.truetype(f"/usr/share/fonts/truetype/lato/Lato-{weight}.ttf", size)
+
+
+def layout(g, job, t):
+    from PIL import Image, ImageDraw
+
+    im = Image.new("RGB", (960, 540), "#101d27")
+    d = ImageDraw.Draw(im)
+
+    def label(x, y, s, size=18, color="#f1f7fa", bold=False):
+        d.text((x, y), s, fill=color, font=font(size, bold))
+
+    label(24, 12, job["title"], 23, bold=True)
+    label(850, 10, clock(t), 25, MINT, True)
+    d.rectangle((20, 58, 603, 500), fill="#0b151d")
+    cx, cy = job["focus_hint"]
+
+    def xy(x, y):
+        return round(312 + (x - cx) * 9), round(279 - (y - cy) * 9)
+
+    for x in range(0, 256, 4):
+        for y in range(0, 256, 4):
+            a, b = xy(x, y)
+            if 25 < a < 600 and 64 < b < 495:
+                d.point((a, b), fill="#577283")
+    for a in range(1, 4):
+        rad = 54 * a
+        d.ellipse((312 - rad, 279 - rad, 312 + rad, 279 + rad), outline="#1a303a")
+    labels = []
+    for born, p, n, x, y, done, gone, _ in g["buildings"]:
+        if born > t or (gone and gone <= t):
+            continue
+        a, b = xy(x, y)
+        if not (31 < a < 592 and 71 < b < 485):
+            continue
+        col = MINT if p == 1 else CORAL
+        d.rectangle(
+            (a - 7, b - 7, a + 7, b + 7),
+            outline=col,
+            fill=col if done is not None and done <= t else None,
+            width=2,
+        )
+        if n.startswith("CreepTumor"):
+            continue
+        if not any(abs(a - i) < 128 and abs(b - j) < 23 for i, j in labels):
+            label(min(a + 10, 465), b - 11, unit_label(n)[:17], 15, col)
+            labels.append((a, b))
+    lost = {1: Counter(), 2: Counter()}
+    for tick, p, name, x, y, _, _ in job["events"]:
+        if tick > t:
+            break
+        lost[p][unit_label(name)] += 1
+        if t - tick > 134:
+            continue
+        a, b = xy(x, y)
+        col = MINT if p == 1 else CORAL
+        radius = round(6 + min(1, (t - tick) / 20) * 14)
+        if t - tick < 20:
+            d.ellipse(
+                (a - radius, b - radius, a + radius, b + radius), outline=col, width=2
+            )
+        for s in (-1, 1):
+            d.line((a - 5, b - s * 5, a + 5, b + s * 5), fill=col, width=3)
+    label(625, 63, "LOSSES IN THIS VIEW", 16, "#9ab6c7", True)
+    for p, top in [(1, 99), (2, 283)]:
+        col = MINT if p == 1 else CORAL
+        label(625, top, g["names"][p - 1][:22], 22, col, True)
+        label(878, top, str(sum(lost[p].values())), 23, col, True)
+        items = lost[p].most_common()
+        for i, (name, count) in enumerate(items[:4]):
+            label(628, top + 37 + 29 * i, name[:23], 17)
+            label(884, top + 37 + 29 * i, str(count), 17)
+        if len(items) > 4:
+            label(627, top + 151, f"+ {len(items) - 4} other types", 15, "#b6c9d5")
+    label(626, 474, "×  Loss      □  Building site", 17, "#afc4d3")
+    label(20, 507, "Replay events  /  " + g["map"][:30], 16, "#9fb9c9")
+    d.rectangle((534, 518, 934, 522), fill="#364957")
+    d.rectangle(
+        (
+            534,
+            518,
+            534
+            + int(400 * (t - job["start_loop"]) / (job["stop"] - job["start_loop"])),
+            522,
+        ),
+        fill=MINT,
+    )
+    return im
+
+
+def tactical(game, job, video):
+    start, stop = job["start_loop"], job["stop"]
+    with tempfile.TemporaryDirectory(dir=video.parent) as scratch:
+        tmp = Path(scratch) / video.name
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            "960x540",
+            "-r",
+            "10",
+            "-i",
+            "pipe:0",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-threads",
+            "2",
+            "-crf",
+            "19",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp),
+        ]
+        duration = math.ceil((stop - start) / FPS * 10)
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+            for i in range(duration + 1):
+                tick = round(start + (stop - start) * i / duration)
+                frame = layout(game, job, tick)
+                if i == round(duration * 0.75):
+                    frame.save(tmp.with_suffix(".jpg"), quality=92)
+                proc.stdin.write(frame.tobytes())
+            proc.stdin.close()
+            if proc.wait():
+                raise RuntimeError("Video encoding failed")
+        tmp.with_suffix(".jpg").replace(video.with_suffix(".jpg"))
+        tmp.replace(video)
+
+
+def prepare(root=ROOT):
+    out = root / "highlights"
+    out.mkdir(exist_ok=True)
+    items = []
+    used = set()
+    for summary in sorted(
+        (root / "runs").glob("*/candidate/summary.json"), reverse=True
+    ):
+        folder = summary.parents[1]
+        meta = document(folder / "job.json")
+        if meta.get("lane") in used:
+            continue
+        games = document(summary).get("matches", [])
+        for row in games:
+            path = Path(row.get("replay_path") or "")
+            if (
+                not path.is_file()
+                or row.get("raw_result") not in ("Player1Win", "Player2Win")
+                or row.get("timed_out")
+                or row.get("exit_code") != 0
+            ):
+                continue
+            result = "Win" if row["raw_result"] == "Player1Win" else "Loss"
+            if len(items) == 1 and items[0]["result"] == result:
+                continue
+            key = hashlib.sha256(path.read_bytes()).hexdigest()
+            video = out / (key + ".mp4")
+            info = out / (key + ".json")
+            if not (info.exists() and video.exists()):
+                game = parse(path)
+                if game["names"][0] != row["bot1"]:
+                    continue
+                marks = cues(path)
+                clash = next((c for c in marks if c["kind"] == "main_clash"), None)
+                if not clash:
+                    continue
+                x, y = clash["x"], clash["y"]
+                start = max(0, min(clash["focus_loop"] - 224, game["end"] - 448))
+                stop = min(game["end"], start + 448)
+                events = [
+                    e
+                    for e in game["kills"]
+                    if start <= e[0] <= stop
+                    and abs(e[3] - x) <= 29
+                    and abs(e[4] - y) <= 21
+                ]
+                if len(events) < 4:
+                    continue
+                title = f"{row['bot1']} vs {row['bot2']}"
+                job = {
+                    "title": title,
+                    "start_loop": start,
+                    "stop": stop,
+                    "focus_hint": [x, y],
+                    "events": events,
+                }
+                tactical(game, job, video)
+                count = Counter(e[1] for e in events)
+                workers = sum(e[1] == 1 and e[2] in WORKERS for e in events)
+                caption = f"{clock(start)} to {clock(stop)} · {count[1]} losses for {row['bot1']}, {count[2]} for {row['bot2']}."
+                if workers:
+                    caption += f" {workers} of ours were workers."
+                save(
+                    info,
+                    encode(
+                        dict(
+                            job,
+                            key=key,
+                            replay_path=str(path),
+                            result=result,
+                            revision=meta["revision"],
+                            caption=caption,
+                        )
+                    ),
+                )
+            items.append(document(info))
+            used.add(meta["lane"])
+            break
+        if len(items) >= 3:
+            break
+    if items:
+        save(out / "playlist.json", encode({"items": items}))
+    return items
+
+
+def native(items):
+    if not Path("/dev/dri").exists():
+        raise RuntimeError("SC2 requires a graphics device for native rendering")
+    sys.path[:0] = [
+        str(Path.home() / "repos/mothman-sc2-bot/tools/iteration-loop"),
+        str(HOME.parent / "pylibs"),
+    ]
+    os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
+    from sc2_3d_renderer import render_replay_clip_sync
+
+    for job in items:
+        file = ROOT / "highlights" / (job["key"] + ".game.mp4")
+        if file.exists():
+            continue
+        with tempfile.TemporaryDirectory(dir=file.parent) as scratch:
+            tmp = Path(scratch) / file.name
+            render_replay_clip_sync(
+                replay_path=job["replay_path"],
+                out_video=tmp,
+                out_png=tmp.with_suffix(".png"),
+                title=job["title"],
+                start_loop=job["start_loop"],
+                step=2,
+                fps=11,
+                num_frames=(job["stop"] - job["start_loop"]) // 2,
+                focus_hint=job["focus_hint"],
+            )
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-xerror", "-i", str(tmp), "-f", "null", "-"],
+                check=True,
+            )
+            tmp.replace(file)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--native", action="store_true")
+    opts = parser.parse_args()
+    selected = prepare()
+    if opts.native:
+        native(selected)

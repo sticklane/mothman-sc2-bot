@@ -18,6 +18,7 @@ DRILLS = {
     ("PvZ", "Zergling"): [
         "sc2-real-p06-early-12pool-zealot-adept-vs-lings",
         "sc2-pvz-m02-speedling-flood-incomplete-wall-hold",
+        "sc2-real-p12-12pool-probe-zealot-mineral-hold",
         "sc2-econ-e04-6ling-runby-mineral-defense",
     ],
     ("TvZ", "Zergling"): ["sc2-real-t06-early-12pool-marines-reaper-vs-lings"],
@@ -258,11 +259,26 @@ def publish(out=OUTPUT):
     print(stats, flush=True)
 
 
+def refresh_dashboard():
+    from health import render
+    from loop import read
+    from scheduler import LANES, STATE, STATUS
+
+    try:
+        if STATUS.exists():
+            render(read(STATUS), LANES, STATE, "dashboard.html")
+    except Exception:
+        logging.getLogger(__name__).exception("Dashboard refresh failed")
+
+
 def main():
+    from run_clips import prepare
+
     os.nice(10)
     OUTPUT.mkdir(exist_ok=True, parents=True)
     with (OUTPUT / "watch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refresh_dashboard()
         while True:
             try:
                 import_packs(OUTPUT.parent.parent / "inputs/pro-packs")
@@ -274,7 +290,13 @@ def main():
                 publish()
             except Exception:
                 logging.getLogger(__name__).exception("Archive sweep failed")
-            time.sleep(120)
+            try:
+                prepare(OUTPUT.parent)
+            except Exception:
+                logging.getLogger(__name__).exception("Highlight generation failed")
+            for _ in range(24):
+                refresh_dashboard()
+                time.sleep(5)
 
 
 if __name__ == "__main__":

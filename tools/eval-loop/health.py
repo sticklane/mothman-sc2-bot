@@ -8,6 +8,7 @@ from pathlib import Path
 from games import overview
 from loop import read
 from progress import progress
+from scorecard import gallery, ladder, new_references, scorecard
 
 NAMES = {
     "macro": "Economy under pressure",
@@ -377,6 +378,7 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
 .series,.edits{padding:20px 24px;background:#14212a;border-radius:14px;margin:18px 0;border:1px solid #28414e}.series h2,.edits h2{margin:4px 0 14px}.series li,.edits li{margin-bottom:6px}.meter{display:grid;grid-template-columns:100px 1fr 68px;align-items:center;gap:10px;margin:8px 0;font-size:14px}.meter>div{display:flex;gap:4px}.meter i{flex:1;height:20px;border-radius:4px;background:#edc071}.meter .Win{background:#62d6b3}.meter .Loss{background:#f28f85}.meter .Draw{background:#91bcf9}.meter .Pending{background:#425867}.legend,.note{font-size:14px;color:#a8c1cf}
 .cards{display:grid;gap:12px}.game{background:#0d171e;padding:16px 20px;border-left:4px solid #698194;border-radius:8px;overflow-wrap:anywhere}.game header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:18px}.game b{color:#b7cad2;font-size:15px}.game.loss{border-color:#f28f85}.loss b{color:#f28f85}.game.win{border-color:#62d6b3}.win b{color:#62d6b3}.game.excluded{border-color:#edc071}.excluded b{color:#edc071}.sides{grid-template-columns:1fr 1fr;gap:24px;margin-top:14px}.sides p{font-size:15px;margin:4px 0}.sides a{font-size:13px;margin-left:6px}summary,button{cursor:pointer;color:#86e6ca}button{border:1px solid #466371;border-radius:24px;background:transparent;font:inherit;font-size:14px;padding:7px 14px}button[aria-pressed=true]{color:#0b2522;background:#84e5c8}.filters{gap:8px}.series[hidden],.game[hidden]{display:none}details{margin:14px 0}summary{padding:6px 0}article h2{margin-top:8px}td{overflow-wrap:anywhere}
 @media(max-width:700px){.stages{grid-template-columns:repeat(2,1fr)}.sides{grid-template-columns:1fr;gap:12px}.series,.edits,.game{padding:12px}.meter{grid-template-columns:70px 1fr 46px;font-size:12px;gap:4px}.meter>div{gap:2px}.game header{font-size:16px}body{padding:0 12px}.legend{font-size:12px}.sides small{font-size:11px}}
+.clips{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr))}.clips article{padding:14px}.clips video{width:100%;aspect-ratio:16/9;object-fit:contain;background:#0a111b}.clips p{font-size:14px}.clips a{margin-top:auto}
 </style><small>Mothman &nbsp; / &nbsp; Local evaluation</small>
 <h1>How is Mothman playing?</h1>"""
     try:
@@ -391,8 +393,12 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
             f'<p class="warn">Match summaries unavailable · {escape(str(error))}</p>'
         )
     page += f"""<b id="mode">{state["status"].upper()}</b> &nbsp; <time>{state["heartbeat"]}</time>
-<nav><a href="play/index.html">Replay review</a><a href="#live">Running now</a><a href="#changes">Bot changes</a><a href="#games">Games</a><a href="#history">Results over time</a><a href="#schedule">Schedule</a></nav>
+<nav><a href="#clips">Clips</a><a href="play/index.html">Replay review</a><a href="#live">Running now</a><a href="#changes">Bot changes</a><a href="#games">Games</a><a href="#history">Results over time</a><a href="#schedule">Schedule</a></nav>
 {alerts}<div class="note">Updates every 10 seconds at the top. Scroll down to pause updates while reading.</div>
+{ladder(root)}
+{gallery(root)}
+{new_references(root)}
+{scorecard(root, state.get("revision", ""), NAMES)}
 {stages}
 <h2 id="live">Running now</h2>{flow}
 {games}
@@ -417,7 +423,7 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
   group.querySelector('.empty').hidden=visible>0;
  }};
 }}
-const time=document.querySelector('time'), stamp=new Date(time.textContent);time.textContent='Updated '+stamp.toLocaleTimeString();if(Date.now()-stamp>90000)document.getElementById('mode').textContent='STALE HEARTBEAT';function tick(){{for(const node of document.querySelectorAll('[data-start]')){{const t=Math.max(0,Math.floor(Date.now()/1000-Number(node.dataset.start)));node.textContent=Math.floor(t/60)+'m '+t%60+'s'}}}}tick();setInterval(tick,1000);setInterval(()=>{{if(!document.hidden && window.scrollY===0 && !document.querySelector('details[open],button[aria-pressed="true"]:not([data-filter="all"])') && !document.getSelection().toString())location.reload()}},10000)</script></html>"""
+const time=document.querySelector('time'), stamp=new Date(time.textContent);time.textContent='Updated '+stamp.toLocaleTimeString();if(Date.now()-stamp>90000)document.getElementById('mode').textContent='STALE HEARTBEAT';function tick(){{for(const node of document.querySelectorAll('[data-start]')){{const t=Math.max(0,Math.floor(Date.now()/1000-Number(node.dataset.start)));node.textContent=Math.floor(t/60)+'m '+t%60+'s'}}}}tick();setInterval(tick,1000);setInterval(()=>{{if(!document.hidden && !Array.from(document.querySelectorAll('video')).some(v=>!v.paused || v.currentTime>0 && !v.ended) && window.scrollY===0 && !document.querySelector('details[open],button[aria-pressed="true"]:not([data-filter="all"])') && !document.getSelection().toString())location.reload()}},10000)</script></html>"""
     tmp = root / f"{filename}.tmp"
     tmp.write_text(page)
     tmp.replace(root / filename)

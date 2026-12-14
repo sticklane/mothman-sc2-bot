@@ -1,0 +1,158 @@
+import io
+import json
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import host_replays
+from scorecard import comparison, gallery, ladder, summarize
+from worker_drills import replay_loss
+
+
+class ReviewTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "arena/eval-loop/runtime"
+        self.root.mkdir(parents=True)
+
+    def test_download_staging(self):
+        path = self.root / "pack.zip"
+        with zipfile.ZipFile(path, "w") as pack:
+            pack.writestr("game.SC2Replay", b"test")
+        digest = host_replays.checksum(path)
+        data = path.read_bytes()
+        path.unlink()
+        with (
+            patch("urllib.request.urlopen", return_value=io.BytesIO(data)),
+            self.assertRaises(ValueError),
+        ):
+            host_replays.download(self.root, path.name, "bad")
+        self.assertFalse(path.exists())
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(data)) as request:
+            for _ in range(2):
+                host_replays.download(self.root, path.name, digest)
+            request.assert_called_once()
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_wave(self):
+        row = {"start_loop": 120, "end_loop": 220, "p2_start_types": {"zergling": 1}}
+        game = {
+            "born": [[118, 2, "Zergling"]],
+            "end": 230,
+            "kills": [
+                [119, 1, "Probe"],
+                [140, 2, "Drone"],
+                [156, 1, "Stalker"],
+                [160, 1, "Probe"],
+                [221, 1, "Probe"],
+            ],
+        }
+        self.assertEqual(replay_loss(game, row), 1)
+        self.assertIsNone(replay_loss(dict(game, end=202), row))
+        self.assertIsNone(replay_loss(dict(game, born=[[118, 2, "Roach"]]), row))
+
+    def test_comparable_only(self):
+        root = self.root
+        event = {
+            "event": "completed",
+            "revision": "abc",
+            "lane": "screen",
+            "path": str(root),
+        }
+        events = [event, dict(event, revision="old"), event]
+        (root / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+        fixture = ["A", "B", "Arena", 1]
+        first = {
+            "bot1": "A",
+            "bot2": "B",
+            "map": "Arena",
+            "random_seed": 1,
+            "raw_result": "Player1Win",
+        }
+        for arm, pos in [("candidate", 1), ("baseline", 2)]:
+            (root / arm).mkdir()
+            (root / arm / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "matches": [
+                            first,
+                            dict(first, random_seed=2, p1_start_xy=[pos, 5]),
+                        ]
+                    }
+                )
+            )
+        (root / "comparison.json").write_text(
+            json.dumps(
+                {
+                    "expected": 2,
+                    "valid": 1,
+                    "gained": 0,
+                    "lost": 0,
+                    "pairs": [{"fixture": fixture}],
+                    "missing_or_invalid": [[fixture[:3] + [2], "invalid"]],
+                }
+            )
+        )
+        counts = summarize(root, "abc")["screen"]
+        self.assertEqual(
+            (counts["candidatePlayer1Win"], counts["valid"], counts["spawns"]),
+            (1, 1, 1),
+        )
+        self.assertFalse(summarize(root, "other"))
+
+    def test_ladder_uses_date(self):
+        location = self.root.parent.parent / "prod_aiarena/run_2/aiarena-replays"
+        location.mkdir(parents=True)
+        for i, date, score in [(1, "2026-01-04", 1524), (2, "2026-01-01", 1610)]:
+            (location / f"{i}_meta.json").write_text(
+                json.dumps(
+                    {
+                        "created": date,
+                        "our_bot_name": "Mothman-P",
+                        "resultant_elo": score,
+                    }
+                )
+            )
+        self.assertIn("1,524", ladder(self.root))
+
+    def test_clip_only_compares_same_place_and_time(self):
+        job = {
+            "key": "game",
+            "start_loop": 800,
+            "stop": 1200,
+            "focus_hint": [30, 20],
+            "title": "A & B",
+            "result": "Win",
+            "revision": "abc",
+            "caption": "Here",
+        }
+        place = self.root / "play"
+        place.mkdir()
+        a = {
+            "t": 780,
+            "x": 30,
+            "y": 20,
+            "area": "Home main",
+            "threat": "Stalker",
+            "metric": "Workers lost",
+            "value": 4,
+            "median": 1,
+            "peers": [1, 2, 3],
+            "gap": 3,
+        }
+        scenes = [dict(a, t=50, value=8), dict(a, x=51, value=9), a]
+        (place / "game.review.js").write_text(
+            'storeReview("game",' + json.dumps([[], {"1": scenes}]) + ")"
+        )
+        self.assertIn("Workers lost 4", comparison(self.root, job)[0])
+        out = self.root / "highlights"
+        out.mkdir()
+        (out / "playlist.json").write_text(json.dumps({"items": [job]}))
+        (out / "game.mp4").touch()
+        self.assertIn("Tactical replay", gallery(self.root))
+        (out / "game.game.mp4").touch()
+        self.assertIn("SC2 footage", gallery(self.root))
+        self.assertIn("A &amp; B", gallery(self.root))

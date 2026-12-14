@@ -531,8 +531,4 @@ def overview(state, root, events):
         notes = '<div id="changes"><p>Waiting for the bot files for this comparison.</p></div>'
     if not panels:
         panels.append('<div id="games"><p>Waiting for full games to start.</p></div>')
-    if panels and matches:
-        latest = document(Path(matches[0]["path"]) / "comparison.json")
-        if latest.get("expected"):
-            top += f'<p><b>Last game comparison · {escape(matches[0]["revision"][:8])}</b> &nbsp; {latest["valid"]} of {latest["expected"]} matchups counted. The tested bot did better in {latest.get("gained", 0)} and worse in {latest.get("lost", 0)}. <a href="#games">See the games</a></p>'
     return top, notes + "".join(panels)

@@ -1,0 +1,98 @@
+"""Measure the cost of defending the mineral line even when the combat drill passes."""
+
+import re
+from collections import Counter
+from functools import lru_cache
+from html import escape
+
+from clips import WORKERS
+from games import document
+from loop import read
+from play_review import parse
+
+
+def key(name):
+    return name.replace("-", "").lower()
+
+
+def replay_loss(game, scenario):
+    # Multiple scenarios share an arena replay. Require the exact opponent wave
+    # immediately before the recorded start, and a full window of tracker data.
+    start, end = scenario["start_loop"], scenario["end_loop"]
+    if game["end"] < end or start >= end:
+        return None
+    wave = Counter(
+        key(n) for t, p, n, *_ in game["born"] if p == 2 and start - 4 <= t <= start
+    )
+    if not wave or wave != {
+        key(n): count for n, count in scenario["p2_start_types"].items()
+    }:
+        return None
+    return sum(
+        p == 1 and n in WORKERS and start <= t <= end for t, p, n, *_ in game["kills"]
+    )
+
+
+def defenses(folder):
+    games = {}
+    results = {}
+    for row in document(folder / "arena.json").get("scenarios", []):
+        if row.get("terrain") != "mineral-line-harass" or row.get("allow_macro", True):
+            continue
+        workers = sum(
+            n
+            for unit, n in row.get("p1_start_types", {}).items()
+            if unit in ("probe", "scv", "drone")
+        )
+        if not workers:
+            continue
+        loss = row.get("workers_lost")
+        if loss is None:
+            pattern = f"*_{row['race']}_vs_{row['enemy_race']}_b*.SC2Replay"
+            matches = []
+            for path in (folder / "replays").glob(pattern):
+                if path not in games:
+                    games[path] = parse(path)
+                value = replay_loss(games[path], row)
+                if value is not None:
+                    matches.append(value)
+            if len(matches) != 1:
+                continue
+            loss = matches[0]
+        if 0 <= loss <= workers:
+            results[row["id"]] = workers, loss
+    return results
+
+
+@lru_cache(maxsize=256)
+def paired_losses(folder, stamp):
+    left, right = (defenses(folder / arm) for arm in ("baseline", "candidate"))
+    rows = []
+    for pair in read(folder / "comparison.json"):
+        name = pair["id"]
+        if pair.get("delta") is None or name not in left or name not in right:
+            continue
+        (size, a), (other, b) = left[name], right[name]
+        if size == other:
+            rows.append((name, size, a, b, pair["baseline_result"], pair["result"]))
+    return rows
+
+
+def panel(rows):
+    if not rows:
+        return ""
+    output = []
+    for name, n, a, b, before, after in sorted(
+        rows, key=lambda r: (r[2] - r[3], -r[3])
+    ):
+        label = (
+            re.sub(r"^sc2-[a-z]+-[a-z]+[0-9]+-", "", name)
+            .replace("-", " ")
+            .replace("12pool", "12 pool")
+        )
+        output.append(
+            f"<tr><td>{escape(label.capitalize())}</td><td>{escape(before)} · {a} of {n} lost</td><td>{escape(after)} · {b} of {n} lost</td></tr>"
+        )
+    return f"""<h3>What did it cost to defend the mineral line?</h3>
+    <p>A combat win can still wipe out the economy. These paired drills track worker deaths separately from the result.</p>
+    <table><thead><tr><th>Defense</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(output)}</tbody></table>"""
