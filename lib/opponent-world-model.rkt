@@ -652,8 +652,13 @@
 ;;  `overseer/overlord-cocoon = 150/50`, `overlord-transport/transport-overlord-cocoon = 125/25`,
 ;;  `warp-gate = 150/0`, `archon = 100/300`, `greater-spire = 300/350`).
 (define ENTITY-CUM-COST-MEMO-HT (make-hasheq))
+(define entity-cost-revision (sc2-current-unit-cost-revision))
 
 (define (entity-cumulative-min-gas sym)
+  (define revision (sc2-current-unit-cost-revision))
+  (unless (= revision entity-cost-revision)
+    (hash-clear! ENTITY-CUM-COST-MEMO-HT)
+    (set! entity-cost-revision revision))
   (define cached (and (symbol? sym) (hash-ref ENTITY-CUM-COST-MEMO-HT sym #f)))
   (cond
     [cached (values (car cached) (cdr cached))]
@@ -666,8 +671,6 @@
           (cond
             [(or (attrition-excluded-sym? canon) (sc2-is-true-free-summon? canon))
              (values 0 0)] ; physics: 0 cost for true free summons
-            [(memq canon '(zergling zergling-burrowed))
-             (values 25 0)] ; physics: 25M/0G per individual Zergling (50M spawns pair)
             [else
              (define-values (cm cg _unw _w) (sc2-entity-cumulative-cost canon #f))
              (if (> (+ cm cg) 0)
@@ -5252,7 +5255,7 @@
   (define queen-transfuse-ehp-bonus
     (if (and (>= known-queen-cnt-ehp 8) (not ally-has-queen-burst-counter?)) ; pro-data: >= 8 Queens form active Transfuse sustain network
         (exact-round (* (- (owm-queen-transfuse-ehp-factor known-queen-cnt-ehp) 1.0)
-                        (exact->inexact (* known-queen-cnt-ehp 150)))) ; physics: 150M base cost per Queen
+                        (exact->inexact (* known-queen-cnt-ehp (sc2-min-cost 'queen)))))
         0))
   (define post-wipe-analytic-val-floor
     (exact-round (+ (* (- 1.0 eff-wipe-trust) (exact->inexact analytic-total-army-val))

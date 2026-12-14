@@ -6164,11 +6164,35 @@
           (* 2.5 (min 6.0 cliff-dist)))])) ; governor-param: safe plateau margin
   (+ dispersion-term zone-term))
 
+;; A revised natural estimate can move the proposed ramp wall into our
+;; production lane. Prefer the original wall only when two of its slots
+;; already match grounded structures and all three are on our side.
+(define (established-terran-wall bx by raw-nx raw-ny ex ey grids bfs buildings)
+  (and (real? raw-nx) (real? raw-ny)
+       (<= HOME-NAT-MIN-EUCLID-DIST (dist2d bx by raw-nx raw-ny) HOME-NAT-MAX-EUCLID-DIST)
+       (let ([wall (solve-terran-ramp-wall bx by raw-nx raw-ny #:map-grids grids)])
+         (and (wall-hash-home-legal? wall '(barracks depot-1 depot-2) bx by ex ey bfs)
+              (let ([pieces (filter-ally-structures-by-syms buildings '(barracks supply-depot))])
+                (define (occupied? key sym)
+                  (define pt (hash-ref wall key #f))
+                  (and (pair? pt)
+                       (for/or ([b (in-list pieces)])
+                         (and (not (eq? (hash-ref b 'type #f) 'barracks-flying))
+                              (eq? (sc2-canonical-structure-sym (unit-type-sym b)) sym)
+                              (real? (hash-ref b 'x #f)) (real? (hash-ref b 'y #f))
+                              (= (hash-ref b 'x) (car pt)) (= (hash-ref b 'y) (cdr pt))))))
+                (define d1? (occupied? 'depot-1 'supply-depot))
+                (define d2? (occupied? 'depot-2 'supply-depot))
+                (and (or (and d1? d2?)
+                         (and (or d1? d2?) (occupied? 'barracks 'barracks)))
+                     wall))))))
+
 (define (solve-terran-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                   min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h map-grids corridors
                                   [enemy-race 'Unknown] [placement-dir 'auto]
                                   [allow-choke-wall? #t]
+                                  #:existing-wall [existing-wall #f]
                                   #:res-grid [res-grid-arg #f])
   (define phys-grid (build-aabb-spatial-grid phys-aabbs))
   (define addon-grid (build-aabb-spatial-grid addon-aabbs))
@@ -6179,7 +6203,7 @@
                                    (/ (- ny-f by-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))))
   (define ramp-wall
     (if allow-choke-wall?
-        (solve-terran-ramp-wall bx-f by-f nx-f ny-f #:map-grids map-grids)
+        (or existing-wall (solve-terran-ramp-wall bx-f by-f nx-f ny-f #:map-grids map-grids))
         #f))
   (define ramp-pt (and (hash? ramp-wall) (hash-ref ramp-wall 'barracks #f)))
   (define rampx (if (pair? ramp-pt) (car ramp-pt) (+ bx-f (* 0.35 (- nx-f bx-f)))))
@@ -8768,6 +8792,11 @@
                                     ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                     min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h map-grids corridors
                                     enemy-race placement-dir allow-choke-wall?
+                                    #:existing-wall
+                                    (and home-frame-dir?
+                                         (not (and (= raw-nx-f nx-f) (= raw-ny-f ny-f)))
+                                         (established-terran-wall bx-f by-f raw-nx-f raw-ny-f ex-f ey-f
+                                                                  map-grids our-bfs ally-bldgs))
                                     #:res-grid cached-res-grid)]
          [(Protoss)
           (solve-protoss-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f

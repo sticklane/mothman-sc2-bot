@@ -44,7 +44,7 @@
   [call-2-or-3 (-> Cb23 Any Any Integer Any)]
   [dyn-hash-set! (-> Any Any Any Void)])
 
-(provide (all-defined-out))
+(provide (except-out (all-defined-out) sc2-unit-cost-revision))
 
 ;; -----------------------------------------------------------------------------
 ;; 1. Core SC2 Engine Timing, Map Coordinate & Supply Constants
@@ -2959,8 +2959,15 @@
                 ([(k v) (in-hash ht)])
       (values k v))))
 
+;; Derived valuations depend on the whole cost table, including the price
+;; of any consumed unit. A new client can replace it in the same process.
+(define sc2-unit-cost-revision : Integer 0)
+(: sc2-current-unit-cost-revision (-> Integer))
+(define (sc2-current-unit-cost-revision) sc2-unit-cost-revision)
+
 (: reset-sc2-live-game-data! (-> Void))
 (define (reset-sc2-live-game-data!)
+  (set! sc2-unit-cost-revision (add1 sc2-unit-cost-revision))
   (set-box! SC2-LIVE-DATA-ACTIVE? #f)
   (hash-clear! SC2-LIVE-COST-OVERLAY)
   (hash-clear! SC2-LIVE-RAW-COST-OVERLAY)
@@ -3044,6 +3051,15 @@
             (list (first st) (second st) (third st))
             '(0 0 0)))))
 
+;; Production uses the pair price. Morphing consumes one member of that
+;; pair. Read the raw table so iteration order cannot change either cost.
+(: live-zergling-pair (-> (List Integer Integer Integer)))
+(define (live-zergling-pair)
+  (define raw (lookup-raw-or-static-base-cost 'zergling))
+  (define multiple (if (and (= (first raw) 25) (= (third raw) 0.5)) 2 1))
+  (list (* multiple (first raw)) (* multiple (second raw))
+        (if (= (third raw) 0.5) 1 (max 0 (exact-round (third raw))))))
+
 (: finalize-sc2-live-unit-costs! (-> Void))
 (define (finalize-sc2-live-unit-costs!)
   (hash-clear! SC2-LIVE-COST-OVERLAY)
@@ -3055,10 +3071,7 @@
     (cond
       ;; Special-case Zergling pair trained from 1 Larva (50M / 0G / 1 supply)
       [(eq? sym 'zergling)
-       (define eff-min (if (and (= raw-min 25) (= raw-food 0.5)) 50 raw-min))
-       (define eff-gas (if (and (= raw-min 25) (= raw-food 0.5)) (* 2 raw-gas) raw-gas))
-       (define eff-sup (if (= raw-food 0.5) 1 (max 0 (exact-round raw-food))))
-       (hash-set! SC2-LIVE-COST-OVERLAY sym (list eff-min eff-gas eff-sup))]
+       (hash-set! SC2-LIVE-COST-OVERLAY sym (live-zergling-pair))]
       ;; Guard against zero-cost UnitTypeData entries (e.g. Archon 0/0/4, cocoons) clobbering static costs
       [(and (= raw-min 0) (= raw-gas 0)
             static-entry
@@ -3087,10 +3100,13 @@
                 (max 0 (exact-round (- raw-food (third base-cost))))))
           (hash-set! SC2-LIVE-COST-OVERLAY sym (list inc-min inc-gas inc-sup))]
          [else
-          (define inc-min (max 0 (- raw-min (first morph-base))))
-          (define inc-gas (max 0 (- raw-gas (second morph-base))))
+          (define pair (and (eq? sym 'baneling) (live-zergling-pair)))
+          (define priced? (and pair (positive? (+ (first pair) (second pair)))))
+          (define inc-min (max 0 (- raw-min (if priced? (quotient (first pair) 2) (first morph-base)))))
+          (define inc-gas (max 0 (- raw-gas (if priced? (quotient (second pair) 2) (second morph-base)))))
           (define inc-sup (max 0 (exact-round (- raw-food (third morph-base)))))
-          (hash-set! SC2-LIVE-COST-OVERLAY sym (list inc-min inc-gas inc-sup))])])))
+          (hash-set! SC2-LIVE-COST-OVERLAY sym (list inc-min inc-gas inc-sup))])]))
+  (set! sc2-unit-cost-revision (add1 sc2-unit-cost-revision)))
 
 (: register-sc2-live-ability-data! (-> Integer Symbol Flonum Boolean Integer Void))
 (define (register-sc2-live-ability-data! ab-id target-sym cast-range allow-autocast? remaps-to)

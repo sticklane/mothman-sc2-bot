@@ -946,13 +946,15 @@
   (for/hasheq ([e (in-list SC2-TRANSITION-EDGES-LIST)])
     (values (sc2-transition-edge-id e) e)))
 
-(define SC2-TRANSITION-GRAPH
-  (for/fold ([ht SC2-TRANSITION-PRIMARY-GRAPH])
+(define (with-transition-aliases primary)
+  (for/fold ([ht primary])
             ([(alias-sym canon-sym) (in-hash SC2-TRANSITION-ALIAS-TABLE)])
-    (define base-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH canon-sym #f))
+    (define base-edge (hash-ref primary canon-sym #f))
     (if base-edge
         (hash-set ht alias-sym (struct-copy sc2-transition-edge base-edge [id alias-sym]))
         ht)))
+
+(define SC2-TRANSITION-GRAPH (with-transition-aliases SC2-TRANSITION-PRIMARY-GRAPH))
 
 ;; Splits CamelCase / acronym / snake_case tracker strings into kebab-case symbols:
 ;; e.g. "SpawningPool" -> 'spawning-pool, "LurkerMPEgg" -> 'lurker-mp-egg,
@@ -1077,10 +1079,11 @@
     [else 'unknown]))
 
 (define (lookup-sc2-transition-edge sym-or-str)
+  (define graph (transition-costs-graph (current-transition-costs)))
   (or (and (symbol? sym-or-str)
-           (hash-ref SC2-TRANSITION-GRAPH sym-or-str #f))
+           (hash-ref graph sym-or-str #f))
       (let ([canon (tracker-unit-str->canonical-sym sym-or-str)])
-        (hash-ref SC2-TRANSITION-GRAPH canon #f))))
+        (hash-ref graph canon #f))))
 
 (define (sc2-entity-incremental-cost sym)
   (define edge (lookup-sc2-transition-edge sym))
@@ -1230,7 +1233,7 @@
 
 ;; Precomputes 1-to-1 ancestor transition specs for each canonical target symbol:
 ;; maps `out-canon-sym -> (hasheq ancestor-canon-sym -> (vector match-kind delta-min delta-gas worker-delta hop))`
-(define SC2-1TO1-ANCESTOR-SPEC-TABLE
+(define (make-ancestor-specs primary)
   (for/hasheq ([out-edge (in-list SC2-TRANSITION-EDGES-LIST)])
     (define out-sym (sc2-transition-edge-id out-edge))
     (define specs (make-hasheq))
@@ -1249,7 +1252,7 @@
           (mode-toggle-peers-of out-sym)
           (list out-sym)))
     (for ([root-sym (in-list start-roots)])
-      (define root-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH root-sym #f))
+      (define root-edge (hash-ref primary root-sym #f))
       (define base-hop (if (eq? root-sym out-sym) 0 1))
       (let walk ([cur-edge root-edge]
                  [first-kind #f]
@@ -1277,11 +1280,53 @@
               (for ([p-peer (in-list (mode-toggle-peers-of p-sym))]
                     #:when (not (eq? p-peer out-sym)))
                 (record-spec! p-peer eff-kind next-m next-g next-w hop))
-              (define p-edge (hash-ref SC2-TRANSITION-PRIMARY-GRAPH p-sym #f))
+              (define p-edge (hash-ref primary p-sym #f))
               (when (and p-edge
                          (memq (sc2-transition-edge-kind p-edge) '(cocoon morph-unit morph-bldg)))
                 (walk p-edge eff-kind next-m next-g next-w (add1 step))))))))
     (values out-sym (for/hasheq ([(k v) (in-hash specs)]) (values k v)))))
+
+;; The client reports costs on the finished unit. The graph charges a
+;; unit morph at its cocoon and carries that value through hatching.
+(define cocoon-products
+  (for/hasheq ([e (in-list SC2-TRANSITION-EDGES-LIST)]
+               #:when (and (eq? (sc2-transition-edge-kind e) 'morph-unit)
+                           (hash-has-key? SC2-UNIT-MORPH-BASE-MAP (sc2-transition-edge-id e))))
+    (values (caar (sc2-transition-edge-consumed-inputs e)) (sc2-transition-edge-id e))))
+
+(define (priced-edge edge)
+  (define id (sc2-transition-edge-id edge))
+  (define product
+    (case (sc2-transition-edge-kind edge)
+      [(train expand build addon morph-bldg) id]
+      [(cocoon) (hash-ref cocoon-products id #f)]
+      [else #f]))
+  (define price (and product (hash-ref SC2-LIVE-COST-OVERLAY product #f)))
+  (cond
+    [(or (not price) (zero? (+ (car price) (cadr price)))) edge]
+    [else
+     (define count (sc2-unit-spawn-count product))
+     (struct-copy sc2-transition-edge edge
+                  [delta-min (quotient (car price) count)]
+                  [delta-gas (quotient (cadr price) count)])]))
+
+;; Refresh the direct prices and skipped-morph paths together, once per
+;; client cost table. Repeated lookups during a frame are constant time.
+(struct transition-costs (revision graph ancestors))
+(define cached-transition-costs #f)
+(define (current-transition-costs)
+  (define revision (sc2-current-unit-cost-revision))
+  (unless (and cached-transition-costs
+               (= revision (transition-costs-revision cached-transition-costs)))
+    (define primary
+      (if (hash-empty? SC2-LIVE-COST-OVERLAY)
+          SC2-TRANSITION-PRIMARY-GRAPH
+          (for/hasheq ([(id edge) (in-hash SC2-TRANSITION-PRIMARY-GRAPH)])
+            (values id (priced-edge edge)))))
+    (set! cached-transition-costs
+          (transition-costs revision (with-transition-aliases primary)
+                            (make-ancestor-specs primary))))
+  cached-transition-costs)
 
 ;; -----------------------------------------------------------------------------
 ;; Generic Spatial & Graph State-Transition Matcher
@@ -1301,21 +1346,17 @@
   (cond
     [(sc2-is-true-free-summon? canon)
      (values ent 0 0)]
-    [(memq canon '(zergling zergling-burrowed))
-     ;; Enforce exact 25M/0G per individual Zergling even if caller passed 50M pair cost
-     (define fixed-ent
-       (if (and (equal? (sc2-obs-entity-min-cost ent) 25)
-                (equal? (sc2-obs-entity-gas-cost ent) 0))
-           ent
-           (struct-copy sc2-obs-entity ent [min-cost 25] [gas-cost 0]))) ; physics: 25M/0G per individual Zergling
-     (values fixed-ent 25 0)]
     [else
      (define raw-m (sc2-obs-entity-min-cost ent))
      (define raw-g (sc2-obs-entity-gas-cost ent))
      (define given-m (if (real? raw-m) (max 0 (exact-round raw-m)) 0))
      (define given-g (if (real? raw-g) (max 0 (exact-round raw-g)) 0))
      (define-values (cum-m cum-g _unw _w) (sc2-entity-cumulative-cost canon #f))
-     (if (< (+ given-m given-g) (+ cum-m cum-g))
+     ;; A production price for the entire batch can exceed the cost of
+     ;; one observed unit. The graph already divided it by spawn count.
+     (if (or (< (+ given-m given-g) (+ cum-m cum-g))
+             (and (memq canon '(zergling zergling-burrowed))
+                  (not (and (= given-m cum-m) (= given-g cum-g)))))
          (values (struct-copy sc2-obs-entity ent [min-cost cum-m] [gas-cost cum-g])
                  cum-m
                  cum-g)
@@ -1427,7 +1468,7 @@
     (define out-rec (vector-ref new-vec ni))
     (define out-ent (vector-ref out-rec 0))
     (define out-canon (vector-ref out-rec 1))
-    (define anc-ht (hash-ref SC2-1TO1-ANCESTOR-SPEC-TABLE out-canon #f))
+    (define anc-ht (hash-ref (transition-costs-ancestors (current-transition-costs)) out-canon #f))
     (when (and anc-ht (not (zero? (hash-count anc-ht))))
       (for ([vi (in-range n-van)]
             #:when (not (vector-ref van-matched? vi)))

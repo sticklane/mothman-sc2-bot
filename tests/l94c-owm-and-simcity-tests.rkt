@@ -157,8 +157,26 @@
        [_ (step-opponent-world-model! owm (mk-owm-obs 3584 'Zerg 'Terran '() z-bldgs '()))]
        [s-6m (step-opponent-world-model! owm (mk-owm-obs 8064 'Zerg 'Terran flyer-3rd z-bldgs z-army-6m))]
        [snap-6m (owm-belief-telemetry-snapshot owm #f 8064)]
-       [s-7m (step-opponent-world-model! owm (mk-owm-obs 9408 'Zerg 'Terran flyer-3rd z-bldgs z-army-7m))]
-       [snap-7m (owm-belief-telemetry-snapshot owm #f 9408)])
+       [fog (step-opponent-world-model! owm (mk-owm-obs 9408 'Zerg 'Terran flyer-3rd z-bldgs z-army-7m))]
+       [fog-snap (owm-belief-telemetry-snapshot owm #f 9408)]
+       [s-7m (step-opponent-world-model!
+              owm (mk-owm-obs 9412 'Zerg 'Terran flyer-3rd z-bldgs z-army-7m
+                              #:dead-tags '(213 214)))]
+       [snap-7m (owm-belief-telemetry-snapshot owm #f 9412)])
+  ;; Two Ravagers left vision. Until their deaths are reported all five
+  ;; count toward known army value, leaving no room for extra inferred units.
+  (check! (and (= (hash-ref (opponent-world-summary-known-unit-counts fog) 'ravager) 5)
+               (<= (opponent-world-summary-unaccounted-minerals fog) 1000)
+               (= (opponent-world-summary-believed-total-army-value fog)
+                  (opponent-world-summary-known-army-value fog))
+               (<= (hash-ref fog-snap 'believed-army-val)
+                   (opponent-world-summary-known-army-value fog)))
+          "1a Fogged Ravagers remain in the observed army exactly once")
+  (check! (and (= (hash-ref (opponent-world-summary-known-unit-counts s-7m) 'ravager) 3)
+               (= (- (opponent-world-summary-known-army-value fog)
+                     (opponent-world-summary-known-army-value s-7m))
+                  500)) ; physics: two Ravagers at 100M + 1.5 * 100G each
+          "1a Confirmed deaths remove exactly two Ravagers including their Roach costs")
   (check! (and (<= (opponent-world-summary-unaccounted-minerals s-6m) 1150)
                (<= (opponent-world-summary-believed-total-army-value s-6m) 1900)
                (<= (hash-ref snap-6m 'believed-army-val)
@@ -297,6 +315,32 @@
                     cname btype px py gap d-corr))
     (set! cur-bldgs (cons (hash 'id next-id 'type btype 'x px 'y py) cur-bldgs))
     (set! next-id (add1 next-id))))
+
+;; A new spawn estimate can move the inferred natural and proposed wall.
+;; Two grounded Depots identify the previous Barracks slot. A single
+;; Depot is insufficient evidence to override the corrected ramp.
+(let* ([bx 28.5] [by 98.5] [nx 64.5] [ny 98.5]
+       [grids (make-synthetic-plateau-grids bx by nx ny 42.5 98.5)]
+       [wall (solve-terran-ramp-wall bx by nx ny #:map-grids grids)])
+  (define (piece id key type)
+    (define p (hash-ref wall key))
+    (hash 'id id 'type type 'x (car p) 'y (cdr p)))
+  (define d1 (piece 2 'depot-1 'supply-depot-lowered))
+  (define d2 (piece 3 'depot-2 'supply-depot))
+  (define (placement buildings)
+    (define-values (x y)
+      (solve-pro-simcity-layout-placement
+       'barracks 'Terran bx by nx ny #:enemy-x 96.0 #:enemy-y 96.0
+       #:ally-bldgs (cons (hash 'id 1 'type 'orbital-command 'x bx 'y by) buildings)
+       #:map-grids grids))
+    (cons x y))
+  (check! (equal? (placement (list d1 d2)) (hash-ref wall 'barracks))
+          "Two Depots retain the original slot for repairing the wall")
+  (check! (not (equal? (placement (list d1)) (hash-ref wall 'barracks)))
+          "One Depot cannot establish an old wall")
+  (check! (equal? (placement (list d1 (piece 4 'barracks 'barracks-flying)))
+                  (placement (list d1)))
+          "A flying Barracks cannot establish an old wall"))
 
 ;; =============================================================================
 ;; Section 3: Live 14-Spawn Real SC2 Competition Map Pool Terran SimCity Audit
