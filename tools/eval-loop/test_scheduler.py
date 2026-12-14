@@ -243,6 +243,61 @@ class DashboardTests(unittest.TestCase):
 
 
 class GameTests(unittest.TestCase):
+    def test_decision_link_uses_player_sequence_and_concurrent_pressure(self):
+        import json
+
+        from games import decision_link
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "play/decisions"
+            folder.mkdir(parents=True)
+            (folder / "index.html").touch()
+            sha = "a" * 64
+            path = folder / (sha + ".js")
+            row = [
+                1344,
+                0,
+                0,
+                7,
+                {"role": "defend", "parallel": [0, 0, 0]},
+                {"worker": [5, 1]},
+                {"gap": 4, "median": 1, "n": 4},
+                [],
+            ]
+            overlap = [
+                2688,
+                0,
+                0,
+                48,
+                {"role": "raid", "parallel": [1, 0, 0]},
+                {"worker": [4, 0]},
+                {"gap": 2, "median": 2, "n": 6},
+                [],
+            ]
+            raw = [sha, 4000, "train", [[row], [row, overlap]]]
+            path.write_text("showGame(" + json.dumps(raw) + ")")
+            self.assertIn("workers lost 5", decision_link(root, sha, 1))
+            second = decision_link(root, sha, 2)
+            self.assertIn(f"#{sha}:2:48", second)
+            self.assertIn("workers killed 0", second)
+            self.assertIn("2 worse", second)
+            self.assertIn("2:00", second)
+            path.write_text("showGame(")
+            self.assertEqual(decision_link(root, sha, 1), "")
+
+    def test_focus_compares_most_recent_distinct_bot(self):
+        from games import overview
+
+        state = {"candidate": "new", "active": {}, "jobs": {}, "revision": "abcd"}
+        events = [{"candidate": "other", "start": 1}, {"candidate": "old", "start": 2}]
+        with patch(
+            "games.changes", return_value=(["a"], ["<li>Long walk</li>"])
+        ) as mocked:
+            top, _ = overview(state, Path("."), iter(events))
+            mocked.assert_called_once_with("old", "new")
+            self.assertIn("Long walk", top)
+
     def test_invalid(self):
         from games import verdict
 
@@ -289,6 +344,7 @@ class GameTests(unittest.TestCase):
                 )
             games, cmp = collect(root, root)
             self.assertIn("provisional", score(games, cmp))
+            self.assertIn("pending won", game_card(games[0]))
             self.assertNotIn("<opponent>", game_card(games[0]))
             save(
                 root / "comparison.json",
@@ -296,6 +352,7 @@ class GameTests(unittest.TestCase):
             )
             games, cmp = collect(root, root)
             self.assertIn("Better", game_card(games[0]))
+            self.assertIn("win won", game_card(games[0]))
             self.assertIn("1W / 0L", score(games, cmp))
 
     def test_replay_side(self):

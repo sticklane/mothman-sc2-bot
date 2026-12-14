@@ -5,7 +5,7 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from games import overview
+from games import document, logged, overview, verdict
 from loop import read
 from progress import progress
 from roach_review import panel as roach_panel
@@ -76,9 +76,21 @@ def examples(meta):
     else:
         fixtures = job / "fixtures.json"
     if fixtures.exists():
+        matches = read(fixtures)["matches"]
+        finished = logged(job, matches)
+        if finished:
+            results = []
+            limit = document(job / "baseline/summary.json").get("max_game_time")
+            for (arm, i), row in list(finished.items())[-2:]:
+                label = "Tested bot" if arm == "candidate" else "Reference"
+                m = matches[i - 1]
+                results.append(
+                    f"{label} · {m['bot']} vs {m['opponent']} on {m['map']} · {verdict(row, limit)}"
+                )
+            return results
         return [
-            f"{m['bot']} vs {m['opponent']} on {m['map']}"
-            for m in read(fixtures)["matches"][:3]
+            f"Scheduled · {m['bot']} vs {m['opponent']} on {m['map']}"
+            for m in matches[:2]
         ]
     return []
 
@@ -281,7 +293,8 @@ def diagram(state):
             total = row["total"]
             width = min(100, 100 * row["done"] / total) if total else 0
             version = "Reference" if row["arm"] == "baseline" else "Tested version"
-            lines.append(f"""<div class="pair"><span>{version}</span><strong>{escape(row["state"].replace("Running episodes", "Simulating fights"))}</strong></div>
+            count = f"{row['done']} / {total} · " if total else ""
+            lines.append(f"""<div class="pair"><span>{version}</span><strong>{count}{escape(row["state"].replace("Running episodes", "Simulating fights"))}</strong></div>
             <div class="track"><div style="width:{width:.2f}%"></div></div>""")
         version = meta["revision"]
         age = "Latest edit" if version == state.get("revision") else "Earlier edit"
@@ -380,8 +393,12 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
 .cards{display:grid;gap:12px}.game{background:#0d171e;padding:16px 20px;border-left:4px solid #698194;border-radius:8px;overflow-wrap:anywhere}.game header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:18px}.game b{color:#b7cad2;font-size:15px}.game.loss{border-color:#f28f85}.loss b{color:#f28f85}.game.win{border-color:#62d6b3}.win b{color:#62d6b3}.game.excluded{border-color:#edc071}.excluded b{color:#edc071}.sides{grid-template-columns:1fr 1fr;gap:24px;margin-top:14px}.sides p{font-size:15px;margin:4px 0}.sides a{font-size:13px;margin-left:6px}summary,button{cursor:pointer;color:#86e6ca}button{border:1px solid #466371;border-radius:24px;background:transparent;font:inherit;font-size:14px;padding:7px 14px}button[aria-pressed=true]{color:#0b2522;background:#84e5c8}.filters{gap:8px}.series[hidden],.game[hidden]{display:none}details{margin:14px 0}summary{padding:6px 0}article h2{margin-top:8px}td{overflow-wrap:anywhere}
 @media(max-width:700px){.stages{grid-template-columns:repeat(2,1fr)}.sides{grid-template-columns:1fr;gap:12px}.series,.edits,.game{padding:12px}.meter{grid-template-columns:70px 1fr 46px;font-size:12px;gap:4px}.meter>div{gap:2px}.game header{font-size:16px}body{padding:0 12px}.legend{font-size:12px}.sides small{font-size:11px}}
 .clips{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(310px,100%),1fr))}.clips article{padding:14px}.clips video{width:100%;aspect-ratio:16/9;object-fit:contain;background:#0a111b}.clips p{font-size:14px}.clips a{margin-top:auto}
-</style><small>Mothman &nbsp; / &nbsp; Local evaluation</small>
-<h1>How is Mothman playing?</h1>"""
+.window{display:grid;gap:4px;border-top:1px solid #28414e;padding-top:10px;margin:8px 0;color:#a8c1cf;font-size:13px}
+.window a{margin:0;font-size:15px}.focus{padding:15px 20px;margin:12px 0;background:#142a2d;border-left:4px solid #71dec0}
+.focus small,.focus strong{color:#91eace}.focus ul{padding:0;list-style:none;margin:4px 0}.focus li+li{margin-top:8px}
+.mast{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}time{color:#a8c1cf}
+nav a:hover{text-decoration:underline}:focus-visible{outline:3px solid #edc071;outline-offset:4px}
+</style>"""
     try:
         flow = diagram(state)
     except Exception as error:  # noqa: BLE001 - preserve the status table
@@ -393,17 +410,25 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
         games = (
             f'<p class="warn">Match summaries unavailable · {escape(str(error))}</p>'
         )
-    page += f"""<b id="mode">{state["status"].upper()}</b> &nbsp; <time>{state["heartbeat"]}</time>
-<nav><a href="#clips">Clips</a><a href="play/index.html">Replay review</a><a href="#live">Running now</a><a href="#changes">Bot changes</a><a href="#games">Games</a><a href="#history">Results over time</a><a href="#schedule">Schedule</a></nav>
-{alerts}<div class="note">Updates every 10 seconds at the top. Scroll down to pause updates while reading.</div>
-{ladder(root)}
+    decisions = (
+        '<a href="play/decisions/index.html">Compare decisions</a>'
+        if (root / "play/decisions/index.html").is_file()
+        else ""
+    )
+    page += f"""<div class="mast"><small>Mothman / Local test · {escape(state.get("revision", "pending")[:8])}</small>
+<div><b id="mode">{escape(state["status"].upper())}</b> &nbsp; <time>{escape(state["heartbeat"])}</time></div></div>
+<h1>Road to 1,700</h1>
+<nav><a href="#live">Running now</a><a href="#games">Games</a>{decisions}<a href="#clips">Clips</a><a href="#ratings">Ratings</a><a href="#changes">Bot changes</a><a href="#history">Results over time</a><a href="play/index.html">Replay library</a><a href="#schedule">Schedule</a></nav>
+{alerts}
+{stages}
+<div class="note">Updates every 10 seconds at the top. Scroll down to pause updates while reading.</div>
+<div id="live">{flow}</div>
+{scorecard(root, state.get("revision", ""), NAMES)}
+<div id="ratings">{ladder(root)}</div>
 {gallery(root)}
 {order_panel(root)}
 {new_references(root)}
-{scorecard(root, state.get("revision", ""), NAMES)}
 {roach_panel(root, state.get("revision", ""))}
-{stages}
-<h2 id="live">Running now</h2>{flow}
 {games}
 <h2 id="history">Results over time</h2>
 <p>Each row compares a tested edit with the reference bot <code>{escape(state.get("baseline", "pending")[:8])}</code>. Simulation results describe behavior. Game results come from StarCraft II.</p>
@@ -422,7 +447,7 @@ if(pairButton)pairButton.onclick=()=>{{
   }}
 }};
 for(const group of document.querySelectorAll('.series')){{
- const buttons=group.querySelectorAll('button');
+ const buttons=group.querySelectorAll('button[data-filter]');
  for(const button of buttons)button.onclick=()=>{{
   for(const other of buttons)other.setAttribute('aria-pressed',String(other===button));
   const filter=button.dataset.filter;

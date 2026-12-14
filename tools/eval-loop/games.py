@@ -1,6 +1,7 @@
 """Read paired matches from the local arena. Keep unverified games out of the score."""
 
 import hashlib
+import json
 import re
 from collections import Counter
 from functools import lru_cache
@@ -107,6 +108,63 @@ def replay_digest(path, size, modified):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+@lru_cache(maxsize=256)
+def decision_summary(path, side, modified):
+    """Read the viewer's own data so a link always targets the same perspective."""
+    text = path.read_text()
+    if not text.startswith("showGame(") or not text.endswith(")"):
+        return ""
+    key, _, _, views = json.loads(text[9:-1])
+    if key != path.stem or side not in (1, 2):
+        return ""
+    rows = views[side - 1]
+    if not rows:
+        return ""
+    scored = [r for r in rows if r[6].get("gap") is not None]
+    worse = [r for r in scored if r[6]["gap"] > 0]
+    # Prefer a decision under concurrent pressure. Never rank unlike metrics by size.
+    choices = worse or scored or rows
+    row = max(choices, key=lambda r: (any(r[4]["parallel"]), r[4]["role"] != "economy"))
+    tick, _, _, seq, context, outcome, score, _ = row
+    url = f"play/decisions/index.html#{key}:{side}:{int(seq)}"
+    label = f"{len(scored)} of {len(rows)} windows scored · {len(worse)} worse than the pro median"
+    note = "Other contact in the prior 30s" if any(context["parallel"]) else ""
+    role = context["role"]
+    if scored:
+        if role == "economy":
+            metric, value = "workers produced", outcome["workers"]
+        elif role == "field":
+            metric, value = (
+                "net nonworker kills",
+                outcome["unit"][1] - outcome["unit"][0],
+            )
+        elif role == "raid":
+            metric, value = "workers killed", outcome["worker"][1]
+        else:
+            metric, value = "workers lost", outcome["worker"][0]
+        detail = f"{metric} {value:g} vs a median of {score['median']:g} in {int(score['n'])} pro games"
+    else:
+        detail = "Review unscored decisions"
+    title = {
+        "defend": "Defense",
+        "field": "Field combat",
+        "raid": "Raid",
+        "economy": "Economy",
+    }.get(role, "Contact")
+    return f'<div class="window"><span>{label}</span><a href="{url}">{clock(tick)} · {title} · {detail}</a>{note}</div>'
+
+
+def decision_link(root, key, side):
+    folder = root / "play/decisions"
+    if not (folder / "index.html").is_file():
+        return ""
+    path = folder / (key + ".js")
+    try:
+        return decision_summary(path, side, path.stat().st_mtime_ns)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return ""
+
+
 def evidence(folder, index, root):
     replay = next((folder / "replays").glob(f"{index:03}_*.SC2Replay"), None)
     if not replay:
@@ -124,6 +182,7 @@ def evidence(folder, index, root):
                 link += (
                     f' · <a href="play/index.html#{key}:{player[1]}">Compare play</a>'
                 )
+            link += decision_link(root, key, int(player[1]))
             text, early = highlights(
                 replay, int(player[1]), info.st_size, info.st_mtime_ns
             )
@@ -272,7 +331,8 @@ def game_card(game):
         if reason
         else ""
     )
-    return f"""<div class="game {tag}"><header><strong>{game["i"]:02} &nbsp; {escape(f["bot"])} vs {escape(f["opponent"])}</strong><b>{label}</b></header>
+    outcome = {"Win": "won", "Loss": "lost"}.get(c, "")
+    return f"""<div class="game {tag} {outcome}"><header><strong>{game["i"]:02} &nbsp; {escape(f["bot"])} vs {escape(f["opponent"])}</strong><b>{label}</b></header>
     <div class="note">{escape(f["map"])} · {b} → {c}</div><div class="sides">{"".join(parts)}</div>{note}</div>"""
 
 
@@ -361,12 +421,18 @@ def match_set(meta, root):
     <p>{score(games, comparison)} {next_step}</p>
     {"<h3>What stands out</h3><ul>" + notes + "</ul>" if notes else ""}
     <h3>Game summaries</h3><p class="note">Times use the game clock. Each clash lists up to two of the most common losses per side in a replay highlight. Early worker losses are enemy kills before 5:00. The replay shows events, not why the bot made a decision.</p>
-    <div class="filters"><button aria-pressed="true" data-filter="all">All games</button><button data-filter="loss">Losses and setbacks</button><button data-filter="win">Improvements</button><button data-filter="excluded">Excluded</button></div>
+    <div class="filters"><button aria-pressed="true" data-filter="all">All games</button><button data-filter="won">Tested bot won</button><button data-filter="lost">Tested bot lost</button><button data-filter="loss">Setbacks or both lost</button><button data-filter="win">Improvements</button><button data-filter="excluded">Excluded</button></div>
     <div class="cards">{cards}</div><p class="empty" hidden>No matching games.</p></div>"""
 
 
 # Only describe a specific implementation when its marker was added in this pair.
 FEATURES = [
+    (
+        "macro/worker-and-expand-governor",
+        "(define (construction-walk-expired?",
+        "Starting the next base",
+        "Can a builder finish a long walk without being recalled? Check the time from scheduling to construction and whether stalled builders retry the same site.",
+    ),
     (
         "tactics/squad-micro",
         "(define (melee-pack-at?",
@@ -478,6 +544,7 @@ def edit_notes(meta, state):
 
 
 def overview(state, root, events):
+    events = list(events)
     active = state.get("active", {}).get("sc2", {})
     matches = []
     for meta in [active, *events]:
@@ -519,7 +586,23 @@ def overview(state, root, events):
         stages.append(
             f'<div class="{"ok" if status == "Finished" else "now" if running else ""}"><strong>{title}</strong><br>{status}</div>'
         )
-    top = f'<h2>Latest edit · {escape(state.get("revision", "pending")[:8])}</h2><div class="stages">{"".join(stages)}</div>'
+    top = f'<div class="stages">{"".join(stages)}</div>'
+    candidate = state.get("candidate")
+    seen = {candidate}
+    for event in sorted(events, key=lambda e: e.get("start", 0), reverse=True):
+        previous = event.get("candidate")
+        if not candidate or not previous or previous in seen:
+            continue
+        seen.add(previous)
+        paths, questions = changes(previous, candidate)
+        if paths:
+            if questions:
+                top += (
+                    '<div class="focus"><small>New since the previous bot</small><ul>'
+                    + "".join(questions)
+                    + "</ul></div>"
+                )
+            break
     primary = matches[0] if matches else state
     notes = edit_notes(primary, state)
     panels = []
