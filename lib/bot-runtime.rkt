@@ -8178,7 +8178,8 @@
                           (set! best-pt (cons cx cy)))))
                     best-pt)))))
       (cond
-        [map-grids
+        ;; Keep the power-aware solver for main Cannons in gridless observations.
+        [(or map-grids (and (eq? canon-b0 'photon-cannon) (eq? placement-dir 'main)))
          (define (make-rsites)
            (append
             (if (and (eq? placement-dir 'in-main-safe) (not (eq? race 'Terran)))

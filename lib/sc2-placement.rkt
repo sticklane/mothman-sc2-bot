@@ -7527,6 +7527,17 @@
                      (for/or ([npt (in-list outer-nexus-pts)])
                        (<= (dist2d (car pt) (cdr pt) (car npt) (cdr npt)) 15.0))) ; physics: <=15.0t outer/natural Nexus power field
                    (force pylon-ring-cands-p))))
+       ;; Cover the first Nexus from the approach side when defending one base.
+       (define (pick-main-cannon)
+         (and (eq? canon 'photon-cannon)
+              (eq? placement-dir 'main)
+              (= ready-nexus-cnt 1)
+              (not (simcity-locus-covered? bx-f by-f def-pts 7.0)) ; physics: Photon Cannon range
+              (first-def-valid
+               (filter (lambda (pt)
+                         (<= (dist2d bx-f by-f (car pt) (cdr pt)) 7.0)) ; physics: Photon Cannon range
+                       (force pylon-ring-cands-p))
+               main-h)))
        (if front-battery-no-main-fallback?
            (or (first-def-valid powered-choke-cands exp-h)
                (first-def-valid (force front-powered-choke-ring-p) exp-h)
@@ -7534,7 +7545,8 @@
                (first-def-valid (force front-powered-choke-ring-p) #f grids-ok?)
                (first-def-valid (force outer-nexus-power-cands-p) exp-h)
                (first-def-valid (force outer-nexus-power-cands-p) #f grids-ok?))
-           (or (and choke-needs-this?
+           (or (pick-main-cannon)
+               (and choke-needs-this?
                     (or (first-def-valid powered-choke-cands exp-h)
                         (and (or (eq? canon 'shield-battery)
                                  (memq placement-dir '(natural natural-wall)))

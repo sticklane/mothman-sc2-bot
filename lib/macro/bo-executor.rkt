@@ -2645,6 +2645,45 @@
                           acc))))
         (set-resource-ledger-reservations! ledger (reverse rebuilt-pr))
         (set-resource-ledger-reservations! ledger (recompute-reservations-etas ledger)))))
+  ;; A Forge opener can finish a Cannon before a new Gateway produces its
+  ;; first Zealot. Only use the Forge after switching to home defense.
+  (when (and (eq? race 'Protoss)
+             (eq? enemy-race 'Zerg)
+             (eq? eff-forced-posture 'defend-rush)
+             (not (bo-cheese-meta? (bo-playbook-cheese-meta next-pb)))
+             (<= frame BO-EARLY-POOL-2BASE-MAX-FR)
+             (>= e-ling-grad 4) ; pro-data: early Pool threshold used by the scout signals
+             (= (bo-eval-world-total-bases world) 1)
+             (positive? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'forge))
+             (zero? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'gateway))
+             (frame-perception? fp))
+    (define home (and (hash? anchors-bo) (hash-ref anchors-bo 'main #f)))
+    (define (near-main? pred)
+      (and (pair? home) (real? (car home)) (real? (cdr home))
+           (fp-grid-ormap-within
+            (frame-perception-ally-all-grid fp)
+            (exact->inexact (car home)) (exact->inexact (cdr home))
+            16.0 pred #:include-bldgs? #t))) ; physics: Main perimeter used for mineral-line defense
+    (define (ready-pylon? e _d2)
+      (and (eq? (fp-entry-sym e) 'pylon)
+           (let ([u (fp-entry-unit e)])
+             (>= (hash-ref u 'build-progress (hash-ref u 'build_progress 1.0))
+                 SC2-BUILD-COMPLETE-PROGRESS))))
+    ;; A visible forward Cannon cannot cover home. An order still on its
+    ;; way to the site has no position in the grid yet, so wait for it.
+    (when (and (near-main? ready-pylon?)
+               (not (near-main? (lambda (e _d2) (eq? (fp-entry-sym e) 'photon-cannon))))
+               (<= (count-equivalent-structures (bo-eval-world-total-buildings world) 'photon-cannon)
+                   (fp-ally-total-count fp 'photon-cannon))
+               (zero? (ledger-committed-unit-count ledger 'photon-cannon)))
+      (define node (lookup-sc2-tech-node 'photon-cannon))
+      (define req
+        (ledger-request 'photon-cannon 'bo 'T0-survival 'build
+                        (sc2-tech-node-min-cost node) (sc2-tech-node-gas-cost node) 0
+                        'worker (tech-node-slot-duration-sec node) 1 home 'early-pool-main-cannon))
+      (hash-set! directives-ht 'photon-cannon (bo-directives #f 0 #f 'main #f #t))
+      (unless (ledger-try-commit! ledger req)
+        (ledger-reserve! ledger req))))
   ;; W65-P0-2 + W67-P0-1: Protoss Main mineral-line Shield Battery under >= 3 early Reapers or 3-Rax Reaper before 5:00.
   (when (and (eq? race 'Protoss)
              (<= frame EARLY-REAPER-RUSH-MAX-FRAME)

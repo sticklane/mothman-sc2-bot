@@ -1373,6 +1373,96 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-cyc-sup) 'supply-depot)
               "W69-P1-4 (#5191532): tight 66/71 post-bailout headroom immediately builds Supply Depot"))
 
+(test-case "A Forge opening can defend home against an early Zergling wave before a Gateway is ready"
+  (define pb (lookup-playbook-by-id 'pvz-cannon-rush))
+  (define main (cons 124.0 48.0))
+  (define (opening bank lings #:frame [frame 1772] #:forge? [forge? #t]
+                   #:power? [power? #t] #:cannon [cannon #f] #:pending [pending 0]
+                   #:playbook [playbook #f] #:state [st (make-macro-engine-state)])
+    (define buildings
+      (append (list (mk-fp-unit 1 'nexus 124.0 48.0)
+                    (mk-fp-unit 2 'pylon 121.0 58.0 #:bp (if power? 1.0 0.5))
+                    (mk-fp-unit 3 'forge 126.0 59.0 #:bp (if forge? 1.0 0.8)))
+              (if cannon (list (mk-fp-unit 4 'photon-cannon 124.0 cannon #:bp 0.3)) '())))
+    (define fp
+      (build-frame-perception
+       frame (for/list ([i (in-range 17)]) (mk-fp-unit (+ 10 i) 'probe 125.0 47.0))
+       buildings (for/list ([i (in-range lings)]) (mk-fp-unit (+ 100 i) 'zergling 124.0 155.0))
+       (list (mk-fp-unit 200 'hatchery 124.0 159.0) (mk-fp-unit 201 'spawning-pool 123.0 165.0))
+       #:race 'Protoss #:minerals bank #:vespene 0 #:supply-used 17 #:supply-cap 23))
+    (step-macro-engine!
+     st (mk-bo-step-input
+         #:frame frame #:enemy-race 'Zerg #:minerals bank #:gas 0 #:supply-used 17
+         #:mineral-harvesters 15 #:gas-harvesters 0
+         #:ready-bldgs (hasheq 'nexus 1 'pylon (if power? 1 0) 'forge (if forge? 1 0))
+         #:total-bldgs (hasheq 'nexus 1 'pylon 1 'forge 1 'photon-cannon (+ pending (if cannon 1 0)))
+         #:open-slots (hasheq 'worker 15 'townhall-any 1)
+         #:units (hasheq 'probe 17) #:perception fp #:override-playbook playbook
+         #:anchors-xy (hasheq 'main main 'natural (cons 105.0 62.0) 'proxy (cons 122.0 145.0)
+                              'enemy (cons 124.0 159.0)))))
+  (define (cannons out)
+    (filter (lambda (o) (eq? (macro-order-sym o) 'photon-cannon)) (macro-step-output-orders out)))
+  (define (fallback bank)
+    (define st (make-macro-engine-state))
+    (void (opening bank 0 #:frame 1716 #:playbook pb #:state st))
+    (opening bank 4 #:state st))
+  (define tight (fallback 149))
+  (check-equal? (cannons tight) '())
+  (check-equal? (ledger-request-id (ledger-reservation-req (car (macro-step-output-reservations tight))))
+                'photon-cannon)
+  (define funded (fallback 150))
+  (check-equal? (length (cannons funded)) 1)
+  (define order (car (cannons funded)))
+  (check-equal? (macro-order-placement-directive order) 'main)
+  (check-equal? (macro-order-hint-xy order) main)
+  (check-equal? (macro-order-tier order) 'T0-survival)
+  (check-true (orders-have-sym? (macro-step-output-orders (fallback 300)) 'gateway))
+  (check-equal? (length (cannons (opening 300 4 #:cannon 145.0))) 1)
+  (for ([out (list (opening 300 0) (opening 300 2) (opening 300 4 #:frame 3300)
+                   (opening 300 4 #:forge? #f) (opening 300 4 #:power? #f)
+                   (opening 300 4 #:cannon 54.0) (opening 300 4 #:pending 1)
+                   (opening 300 4 #:playbook pb))])
+    (check-equal? (cannons out) '())))
+
+(test-case "The first home Cannon order is powered and covers the Nexus with or without terrain data"
+  (define flat (hash 'width 200 'height 200 'pathing-ref (lambda (x y) 1)
+                     'placement-ref (lambda (x y) 1) 'height-ref (lambda (x y) 125)))
+  (for ([grid (list flat #f)])
+    (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvz-cannon-rush))
+    (define (step f)
+      (define obs
+        (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg 'map-grids grid
+              'mineral-harvesters 16 'gas-harvesters 0 'minerals 275 'gas 0 'supply-used 17 'supply-cap 23
+              'base-x 124.0 'base-y 48.0 'natural-x 105.0 'natural-y 62.0 'enemy-x 124.0 'enemy-y 159.0
+              'ally-buildings (list (mk-fp-unit 1 'nexus 124.0 48.0 #:hp 1000 #:max-hp 1000)
+                                    (mk-fp-unit 2 'pylon 121.0 58.0 #:hp 200 #:max-hp 200)
+                                    (mk-fp-unit 3 'forge 126.0 59.0 #:hp 400 #:max-hp 400))
+              'ally-units (cons (mk-fp-unit 9 'probe 121.0 151.0)
+                                (for/list ([i (in-range 16)])
+                                  (hash-set (mk-fp-unit (+ 10 i) 'probe 126.0 (+ 45.0 (* 0.3 i)))
+                                            'order-ability-id 3666)))
+              'enemy-units (if (< f 1760) '()
+                               (for/list ([i (in-range 4)]) (mk-fp-unit (+ 100 i) 'zergling 124.0 155.0)))
+              'enemy-buildings (list (mk-fp-unit 200 'hatchery 124.0 159.0)
+                                     (mk-fp-unit 201 'spawning-pool 123.0 165.0))
+              'mineral-patches (for/list ([i (in-range 8)])
+                                 (hash 'id (+ 500 i) 'type 'mineral-field 'x (+ 120.0 i) 'y 40.0
+                                       'mineral-contents 1500))))
+      (define res (step-live-bot-runtime! rt obs))
+      (fairplay-step-result-wire-unit-commands (hash-ref res 'fairplay-step-result)))
+    (define cmd
+      (for*/first ([f (in-range 1716 1804 4)] [c (in-list (step f))]
+                   #:when (= (fairplay-unit-cmd-ability-id c) 887))
+        c))
+    (check-not-false cmd)
+    (check-equal? (rt-cheese-phase rt) 'fallback)
+    (define x (fairplay-unit-cmd-target-x cmd))
+    (define y (fairplay-unit-cmd-target-y cmd))
+    (define (dist a b) (sqrt (+ (expt (- x a) 2) (expt (- y b) 2))))
+    (check-true (and (integer? x) (integer? y)))
+    (check-true (<= (dist 121.0 58.0) 6.45))
+    (check-true (<= (dist 124.0 48.0) 7.0))))
+
 (test-case "W69-P1-4 (#5191542/#5191543): pvp-proxy-robo-immortal graduates to 2-base 4-Gate + Robo + continuous Probes without Stargate/2nd-Robo stall"
   (define robo-pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
   (define owm-pvp-2b
