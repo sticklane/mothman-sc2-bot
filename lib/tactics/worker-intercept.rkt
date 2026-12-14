@@ -5,7 +5,8 @@
          (only-in "../sc2-tech-graph.rkt" lookup-sc2-tech-node sc2-tech-node-build-frames)
          "../sc2-game-constants.rkt")
 
-(provide worker-rush-clear? worker-rush-guard-post (struct-out guard-post) worker-defense-enemies other-base-contact worker-group-contact)
+(provide worker-rush-clear? worker-rush-post in-mining-pocket? worker-rush-targets
+         worker-rush-guard-post (struct-out guard-post) worker-defense-enemies other-base-contact worker-group-contact)
 
 (define (grounded? hall)
   (and (real? (hash-ref hall 'x #f)) (real? (hash-ref hall 'y #f))
@@ -17,14 +18,17 @@
 ;; pull when the whole wave clears the mining pocket, even if our first
 ;; combat unit just arrived. Protect exposed buildings and working miners.
 (define (worker-rush-clear? fp rushers patches)
-  (clear-of-mines? fp rushers patches fp-entry-true-worker?))
+  (define post (worker-rush-post fp rushers patches))
+  (and post (guard-post-clear? post)))
+
+(define mining-pocket-radius 8.5) ; physics: hall footprint plus resource line
 
 (define (clear-of-mines? fp rushers patches threatens? #:engaged? [engaged? #f]
                          #:minimum [minimum 3])
   ;; Keep a committed group together until the retreat clears the
   ;; defense perimeter. Use the same entry and release distances as
   ;; the pre-Pool surround to avoid recalling on every short step.
-  (define hall-radius (if engaged? 11.0 8.5)) ; physics: town hall and mining pocket
+  (define hall-radius (if engaged? 11.0 mining-pocket-radius)) ; physics: extend to engaged melee
   (define contact-radius (if engaged? 4.5 3.0)) ; physics: building footprint and melee contact
   (define halls (frame-perception-ally-ths fp))
   (define (near? point bx by radius)
@@ -58,34 +62,52 @@
 
 (struct guard-post (x y clear?) #:transparent)
 
-;; A small escort can follow a larger worker wave down the ramp just as
-;; the miners return to work. Check the group outside separately so a
-;; second group at the mineral line can still draw the escort back.
-(define (worker-rush-guard-post fp enemies neutrals)
+(define (in-mining-pocket? post unit)
+  (or (not post)
+      (<= (+ (sqr (- (hash-ref unit 'x) (guard-post-x post)))
+             (sqr (- (hash-ref unit 'y) (guard-post-y post))))
+          (sqr mining-pocket-radius))))
+
+(define (worker-rush-targets post enemies)
+  (if post (filter (lambda (u) (in-mining-pocket? post u)) enemies) enemies))
+
+;; Check the departing group independently. A second group inside the
+;; base still needs defenders, but should not keep the pursuers outside.
+(define (worker-rush-post fp rushers patches #:escort? [escort? #f])
   (define halls (frame-perception-ally-ths fp))
   (and (pair? halls) (null? (cdr halls)) (grounded? (car halls))
-       (>= (length enemies) 3) ; physics: worker group, not individual scouts
+       (>= (length rushers) 3) ; physics: ignore scouts
+       (let ([bx (hash-ref (car halls) 'x)]
+             [by (hash-ref (car halls) 'y)])
+         (define (outside? unit)
+           (define d2 (+ (sqr (- bx (hash-ref unit 'x))) (sqr (- by (hash-ref unit 'y)))))
+           (and (> d2 (sqr mining-pocket-radius))
+                (<= d2 (sqr 22.0)))) ; physics: worker defense perimeter
+         (define outside (filter outside? rushers))
+         (and (or (not escort?)
+                  (> (length outside) (length (frame-perception-ally-combat-units fp))))
+              (clear-of-mines? fp outside patches
+                               (lambda (e)
+                                 (and (fp-entry-true-worker? e)
+                                      (outside? (fp-entry-unit e)))))
+              (guard-post bx by (= (length rushers) (length outside)))))))
+
+(define (worker-rush-guard-post fp enemies neutrals)
+  (and (>= (length enemies) 3) ; physics: worker group, not individual scouts
        (andmap (lambda (e) (and (fp-entry-true-worker? e)
                                 (not (fp-entry-hallucination? e))
                                 (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)))
                enemies)
-       (let* ([bx (hash-ref (car halls) 'x)] [by (hash-ref (car halls) 'y)])
-         (define (outside? e)
-           (and (fp-entry-true-worker? e)
-                (< (sqr 8.5) ; physics: outside the mining pocket
-                   (+ (sqr (- bx (fp-entry-x e))) (sqr (- by (fp-entry-y e))))
-                   (sqr 22.0)))) ; physics: worker defense perimeter
-         (define outside
-           (for/list ([e (in-list enemies)] #:when (outside? e)) (fp-entry-unit e)))
-         (and (> (length outside) (length (frame-perception-ally-combat-units fp)))
-              (clear-of-mines? fp outside
-                               (for/list ([u (in-list neutrals)]
-                                          #:when (positive? (hash-ref u 'mineral-contents 0))) u)
-                               outside?)
+       (let ([post (worker-rush-post
+                    fp (map fp-entry-unit enemies)
+                    (filter (lambda (u) (positive? (hash-ref u 'mineral-contents 0))) neutrals)
+                    #:escort? #t)])
+         (and post
               (fp-grid-ormap-within
-               (frame-perception-ally-ground-grid fp) bx by SC2-BASE-RESOURCE-RADIUS
+               (frame-perception-ally-ground-grid fp)
+               (guard-post-x post) (guard-post-y post) SC2-BASE-RESOURCE-RADIUS
                (lambda (e _d2) (fp-entry-true-worker? e)) #:include-bldgs? #f)
-              (guard-post bx by (= (length enemies) (length outside)))))))
+              post))))
 
 (define (contacts grid x y)
   (for/list ([ee (in-list (fp-grid-query-radius

@@ -54,12 +54,23 @@
                            (for/and ([w (in-list workers)])
                              (define wx (hash-ref w 'x))
                              (define wy (hash-ref w 'y))
-                             (and (positive? (+ (* (- tx wx) (- x wx))
-                                                (* (- ty wy) (- y wy))))
-                                  (not (worker-route-exposed? fp wx wy x y))))))
+                             (positive? (+ (* (- tx wx) (- x wx))
+                                           (* (- ty wy) (- y wy)))))))
+      mp))
+  ;; Mineral walking bypasses collisions but still allows melee hits.
+  ;; Prefer a clear lane for the whole group. If surrounded, allow passage
+  ;; through workers while still rejecting combat units and static defense.
+  (define (first-clear ranked include-workers?)
+    (for/first ([mp (in-list ranked)]
+                #:when (for/and ([w (in-list workers)])
+                         (not (worker-route-exposed?
+                               fp (hash-ref w 'x) (hash-ref w 'y)
+                               (hash-ref mp 'x) (hash-ref mp 'y)
+                               #:include-workers? include-workers?))))
       mp))
   (and (pair? workers) (= (length workers) (length tags))
-       (pair? candidates) (argmin score candidates)))
+       (let ([ranked (sort candidates < #:key score #:cache-keys? #t)])
+         (or (first-clear ranked #t) (first-clear ranked #f)))))
 
 (define (worker-surround-orders result fp worker-melee? patches bx by)
   (define orders (worker-rush-surround-result-intents result))

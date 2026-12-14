@@ -503,8 +503,9 @@
                'x (+ 38.5 (* 0.2 (modulo i 4)))
                'y (+ 36.0 (* 0.2 (quotient i 4)))
                'hp 20 'max-hp 20 'shield 20 'max-shield 20)))
-     (define sur-res
+     (define (surround enemies [fp #f])
        (step-cohesive-worker-rush-surround!
+        #:perception fp
         #:frame 1700
         #:race 'Zerg
         #:base-x 36.0
@@ -513,7 +514,7 @@
         #:workers cornered-drones
         #:workers-by-id cornered-by-id
         #:leased-def-worker-tags (map (lambda (d) (hash-ref d 'id 0)) cornered-drones)
-        #:eff-in-base-enemies diving-probes
+        #:eff-in-base-enemies enemies
         #:def-worker-min-hp-now 20.0
         #:eff-pre-combat-wr-leash-r 10.0
         #:prepool-open-ang 3.14
@@ -528,6 +529,18 @@
         #:vp-fix-ready? #t
         #:eff-cam-x 36.0
         #:eff-cam-y 36.0))
+     (define (rush-order xs)
+       (define enemies
+         (for/list ([x (in-list xs)] [i (in-naturals)])
+           (hash 'id (+ 79500 i) 'type 'probe 'x x 'y (+ 35.0 (* 0.75 (modulo i 5)))
+                 'hp (if (= x 36.0) 1 20) 'shield 0)))
+       (define fp (build-frame-perception 1700 cornered-drones '() enemies '() #:race 'Zerg))
+       (car (worker-rush-surround-result-intents (surround enemies fp))))
+     (define packed (rush-order '(32.0 32.0 32.0 32.0 32.0 36.0 45.0 45.0 45.0)))
+     (check-eq? (mld-intent-spec-target-kind packed) 'point)
+     (check-equal? (mld-intent-spec-target-x packed) 32.0)
+     (check-eq? (mld-intent-spec-target-kind (rush-order '(32.0 32.0 32.0 45.0 45.0 45.0))) 'unit)
+     (define sur-res (surround diving-probes))
      (check-true (worker-rush-surround-result-handled-surround? sur-res)
                  "W76-3e2: #5201866 Cornered zerg-prepool-surround-fight? must set handled-surround? = #t")
      (check-true (ormap (lambda (ic)

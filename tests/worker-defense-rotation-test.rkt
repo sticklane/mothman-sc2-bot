@@ -91,6 +91,7 @@
 (define (worker-melee race [layout 'contact])
   (define front? (eq? layout 'front))
   (define contact? (eq? layout 'contact))
+  (define flank? (eq? layout 'flank))
   (define rt (make-live-bot-runtime #:race race))
   (define-values (worker hall hp shield)
     (case race
@@ -101,7 +102,10 @@
     (for/list ([i (in-range 8)])
       (hash 'id (+ 8000 i) 'type 'mineral-field 'x (if front? 46.0 34.0) 'y (+ 36.5 i)
             'minerals 1500 'mineral-contents 1500)))
-  (define expected (if (eq? race 'Zerg) '(100 101 102 103) '(100 101 102 103 104 105)))
+  (define expected
+    (cond [(not (eq? race 'Zerg)) '(100 101 102 103 104 105)]
+          [flank? '(101 102 103 104)]
+          [else '(100 101 102 103)]))
   (define resumed? #f)
   (define peeled? #f)
   (define retreat-ability #f)
@@ -114,10 +118,14 @@
               'hp (if hurt? 5 (+ hp shield)) 'max-hp (+ hp shield)
               'hull-hp (if hurt? 5 hp) 'shield (if hurt? 0 shield)
               'order-ability-id (cond [(= f 300) 3666] [(<= 348 f 376) 0] [else 23]))))
-    (define attackers
+    (define wave
       (for/list ([i (in-range (cond [opening? 10] [(< f 404) 6] [else 0]))])
         (hash 'id (+ 300 i) 'type 'probe 'x (if contact? 35.9 44.6) 'y (+ 38.5 (* i 0.3))
               'hp 40 'max-hp 40 'shield 20 'hull-hp 20)))
+    (define attackers
+      (if (and flank? (pair? wave))
+          (cons (hash-set* (car wave) 'x 37.2 'y 40.5) (cdr wave))
+          wave))
     (define obs
       (hash 'frame f 'race race 'enemy-race 'Protoss
             'base-x 40.0 'base-y 40.0 'enemy-x 75.0 'enemy-y 140.0
@@ -147,7 +155,11 @@
              (unless retreat-ability
                (set! retreat-ability (fairplay-unit-cmd-ability-id cmd))
                (when (= retreat-ability 3666)
-                 (check-true (<= 8000 (fairplay-unit-cmd-target-unit-tag cmd) 8007)))))])))
+                 (define patch-id (fairplay-unit-cmd-target-unit-tag cmd))
+                 (check-true (<= 8000 patch-id 8007))
+                 (when flank?
+                   (check-false (<= 8003 patch-id 8005)
+                                "Both wounded workers skirt the flanking Probe")))))])))
     (when (= f 444) (check-equal? tags '())))
   (check-true resumed? "Healthy defenders get a new attack order after going idle")
   (check-true peeled? "Wounded workers withdraw together")
@@ -160,6 +172,8 @@
     (worker-melee race))
   (test-case (format "~a avoids patches held by attacking workers" race)
     (worker-melee race 'front))
+  (test-case (format "~a avoids a worker between defenders and their patches" race)
+    (worker-melee race 'flank))
   (test-case (format "~a mineral walks wounded defenders to a clear patch" race)
     (worker-melee race 'back)))
 
@@ -196,7 +210,7 @@
   (check-equal? (force (targets #:mines '((33.0 . 40.0)))) '())
   (define move (mld-intent-spec 'macro-scout 1 'home-defense '(1) 16 'point 33.0 40.0 0))
   (define attack (mld-intent-spec 'tactical-viewport 1 'home-defense '(2) 23 'unit 45.0 40.0 3))
-  (define (orders threats melee? injured)
+  (define (orders threats melee? injured [patches (targets)])
     (define (unit id kind x y) (hash 'id id 'type kind 'x x 'y y 'hp 10))
     (define fp
       (build-frame-perception
@@ -205,7 +219,7 @@
        (cons (unit 3 'probe 44.5 40.0) threats) '() #:race 'Terran))
     (worker-surround-orders
      (worker-rush-surround-result injured #t (list move attack) '())
-     fp melee? (targets) 40.0 40.0))
+     fp melee? patches 40.0 40.0))
   (define hurt (seteqv 1))
   (define retreat (orders '() #t hurt))
   (check-equal? (mld-intent-spec-target-unit-tag (car retreat)) 10)
@@ -213,6 +227,22 @@
   (check-equal? (cadr retreat) attack)
   (check-equal? (orders '() #f hurt) (list move attack))
   (check-equal? (orders '() #t (seteqv 2)) (list move attack))
+  ;; Both patches are free. A rusher between the miner and the nearer
+  ;; patch can still hit the miner during the mineral walk.
+  (define flank (patch 14 34.0 44.0))
+  (define (escape-tag threats)
+    (define choice (orders threats #t hurt (delay (list nearby flank))))
+    (check-equal? (cdr choice) (list attack))
+    (mld-intent-spec-target-unit-tag (car choice)))
+  (for ([kind '(probe scv drone)])
+    (define blocker (hash 'id 5 'type kind 'x 38.0 'y 40.0 'hp 40))
+    (check-equal? (escape-tag (list blocker)) 14)
+    (check-equal? (escape-tag (list (hash-set blocker 'is-hallucination #t))) 10)
+    (check-equal? (escape-tag (list (hash-set blocker 'display-type 2))) 10)
+    ;; Surrounded miners still need to walk through the crowd.
+    (define second (hash-set* blocker 'id 6 'y 42.4))
+    (check-equal? (escape-tag (list blocker second)) 10)
+    (check-equal? (escape-tag (list (hash-set blocker 'type 'zergling) second)) 14))
   (for ([kind '(probe scv drone marine)])
     (define threat (hash 'id 4 'type kind 'x 35.0 'y 40.0 'hp 40))
     (check-equal? (orders (list threat) #t hurt) (list move attack))))

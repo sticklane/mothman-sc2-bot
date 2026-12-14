@@ -12621,6 +12621,16 @@
                      (list l59-cc-m) '() '() #f '()
                      (list (sc2-effect 7 (list (sc2-point2d 88.5 42.0)) 4 2 8.0))
                      '() '() '() '()))
+  (define lib-effects
+    (for/list ([id '(8 9 9)] [radius '(0.0 0.0 6.0)])
+      (sc2-effect id (list (sc2-point2d 30.0 40.0)) 4 2 radius)))
+  (check-true "Liberator setup and active zones use their own fallback and preserve reported radii"
+              (equal? (for/list ([ef (in-list (hash-ref
+                                               (sc2-observation->runtime-obs-hash
+                                                (struct-copy sc2-observation p2-obs-nuke-eff [effects lib-effects]))
+                                               'effects))])
+                        (hash-ref ef 'radius))
+                      '(5.0 5.0 6.0)))
   (define p2-obs-nuke-alert
     (sc2-observation 9804 (sc2-player-common 1 200 100 40 20 10 10 0 0 0 0)
                      (list l59-cc-m) '() '() #f '() '() '() '() '() '(1)))

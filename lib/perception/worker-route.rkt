@@ -114,7 +114,8 @@
                       (<= (hash-ref (sc2-unit-combat-stats (fp-entry-sym e)) 'ground-range)
                           1.0)))))))) ; physics: one tile of melee reach past collision
 
-(define (worker-route-exposed? fp sx sy tx ty #:threat? [threat? #f])
+(define (worker-route-exposed? fp sx sy tx ty #:threat? [threat? #f]
+                               #:include-workers? [include-workers? #f])
   (define dx (- tx sx))
   (define dy (- ty sy))
   (define len2 (+ (* dx dx) (* dy dy)))
@@ -136,13 +137,15 @@
           (and (> dot 0.0)
                (<= separation2 (* 17.0 17.0)) ; physics: same long-range envelope as grid query
                (not (fp-entry-hallucination? entry))
-               (not (fp-entry-true-worker? entry))
-               (if (fp-entry-bldg? entry)
-                   (let ([b (fp-entry-unit entry)])
-                     (if (eq? sym 'photon-cannon)
-                         (armed-cannon? b)
-                         (>= (or (hash-ref b 'build-progress #f) 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
-                   (fp-entry-combat? entry))
+               (cond
+                 [(fp-entry-true-worker? entry)
+                  (and include-workers? (eqv? (hash-ref (fp-entry-unit entry) 'display-type 1) 1))]
+                 [(fp-entry-bldg? entry)
+                  (define b (fp-entry-unit entry))
+                  (if (eq? sym 'photon-cannon)
+                      (armed-cannon? b)
+                      (>= (or (hash-ref b 'build-progress #f) 1.0) SC2-BUILD-COMPLETE-PROGRESS))]
+                 [else (fp-entry-combat? entry)])
                ;; Unknown structures must not inherit default Marine stats.
                (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
                (sc2-unit-can-attack-ground? sym)

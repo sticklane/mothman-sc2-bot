@@ -208,8 +208,8 @@
 ;; In the worker rush replays a pursuing group crossed the mineral line
 ;; perimeter before or just as the first combat unit joined the defense.
 ;; Use synthetic observations to test the orders that reach the wire.
-(for* ([race '(Terran Zerg Protoss)] [reinforce? '(#f #t)])
-  (test-case (format "~a recalls the pull and can defend again, reinforcement ~a" race reinforce?)
+(for* ([race '(Terran Zerg Protoss)] [reinforce? '(#f #t)] [split? '(#f #t)])
+  (test-case (format "~a recalls pursuers, reinforcement ~a, split ~a" race reinforce? split?)
     (define-values (worker hall guard)
       (case race
         [(Terran) (values 'scv 'command-center 'marine)]
@@ -227,39 +227,72 @@
     (define recalled (make-hasheqv))
     (define engaged (make-hasheqv))
     (define reengaged? #f)
+    (define held? #f)
+    (define guard-held? #f)
+    (define (pursuer? id) (or (not split?) (< id 106)))
     (for ([f (in-range 400 580 4)])
       (define outside? (<= 444 f 516))
       (define army? (and reinforce? (>= f 444)))
       (define defenders
         (for/list ([i (in-range 16)])
-          (hash-set (at (+ 100 i) worker (if outside? 48.8 44.0) (- (* i 0.28) 2.0))
+          (define chasing? (and outside? (pursuer? (+ 100 i))))
+          (hash-set (at (+ 100 i) worker (if chasing? 48.8 44.0) (- (* i 0.28) 2.0))
                     'order-ability-id (if (and outside? (hash-has-key? recalled (+ i 100))) 3666 23))))
       (define attackers
         (for/list ([i (in-range 15)])
-          (at (+ 300 i) 'probe (if outside? 50.3 45.0) (- (* i 0.25) 2.0))))
+          (define peeling? (and outside? (or (not split?) (< i 9))))
+          (hash-set (at (+ 300 i) 'probe (if peeling? 50.3 45.0) (- (* i 0.25) 2.0))
+                    'hp (if peeling? 5 40))))
       (define obs
         (hash 'frame f 'race race 'opponent-requested-race 'Protoss
               'base-x 40.0 'base-y 40.0 'natural-x 64.0 'natural-y 40.0
               'enemy-x 126.0 'enemy-y 140.0 'minerals 100 'gas 0
               'worker-supply 16 'supply-used 16 'supply-cap 23 'supply-left 7
               'army-supply (if army? 2 0)
-              'ally-buildings structures 'mineral-patches minerals 'enemy-units attackers
+              'ally-buildings structures 'mineral-patches minerals 'neutral-units minerals
+              'enemy-units attackers
               'ally-units (if army? (cons (at 3 guard 43.0 3.0) defenders) defenders)))
       (define out (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? #t))
-      (for* ([c (in-list (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))]
+      (when (and outside? split?)
+        (define leases (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+        (check-true (pair? leases))
+        (check-false (ormap pursuer? leases)))
+      (define cmds (fairplay-step-result-wire-unit-commands (hash-ref out 'fairplay-step-result)))
+      (define builders
+        (for*/list ([c (in-list cmds)] #:when (memv (fairplay-unit-cmd-ability-id c) '(319 881))
+                    [id (in-list (fairplay-unit-cmd-unit-tags c))])
+          id))
+      (when (and split? outside? army?)
+        (for ([c (in-list cmds)]
+              #:when (and (memv 3 (fairplay-unit-cmd-unit-tags c))
+                          (= 23 (fairplay-unit-cmd-ability-id c))))
+          (check-false (<= 300 (fairplay-unit-cmd-target-unit-tag c) 308))
+          (check-true (< (fairplay-unit-cmd-target-x c) 48.5))
+          (set! guard-held? #t)))
+      (for* ([c (in-list cmds)]
              [id (in-list (fairplay-unit-cmd-unit-tags c))] #:when (<= 100 id 115))
         (case (fairplay-unit-cmd-ability-id c)
           [(319 881) ; Supply Depot or Pylon builder now belongs to construction
            (when (< f 444) (hash-remove! engaged id))]
           [(23)
-           (check-false outside? "Do not renew an attack outside the base")
-           (if (< f 444) (hash-set! engaged id #t) (set! reengaged? #t))]
+           (cond
+             [outside?
+              (check-false (pursuer? id) "Do not renew an attack outside the base")
+              (check-true (< (fairplay-unit-cmd-target-x c) 48.5))
+              (check-false (<= 300 (fairplay-unit-cmd-target-unit-tag c) 308))
+              (set! held? #t)]
+             [(< f 444) (hash-set! engaged id #t)]
+             [(hash-has-key? recalled id) (set! reengaged? #t)])]
           [(3666)
-           (when outside?
+           (when (and outside? (not (memv id builders)))
              (check-true (<= 800 (fairplay-unit-cmd-target-unit-tag c) 807))
              (hash-set! recalled id #t))])))
     (check-true (>= (hash-count engaged) 15))
-    (check-equal? recalled engaged "Recall the actual pull, leaving any builder alone")
+    (when split? (check-true held? "Keep defending the mineral line"))
+    (when (and split? reinforce?) (check-true guard-held?))
+    (for ([id (in-list (hash-keys engaged))] #:unless (pursuer? id))
+      (hash-remove! engaged id))
+    (check-equal? recalled engaged "Recall only pursuing defenders, leaving any builder alone")
     (check-true reengaged?)))
 
 (test-case "Local melee requires a visible worker group touching multiple defenders"
@@ -272,6 +305,13 @@
                        visible pull 41.25 42.0))
   (define wave (append near far))
   (check-equal? (target wave) (car near))
+  ;; One miner is still crossing the base, pulling the mean out of reach.
+  (define staggered (append us (list (at 3 35.25))))
+  (define (staggered-target enemies)
+    (worker-rush-melee (build-frame-perception 420 staggered '() enemies '())
+                       enemies staggered 39.25 42.0))
+  (check-equal? (staggered-target wave) (car near))
+  (check-false (staggered-target (cons (car near) far)))
   (check-false (target wave #:pull (cdr us)))
   (check-false (target wave #:visible (cdr wave)))
   (check-false (target (cons (car near) far)))
@@ -282,8 +322,10 @@
 ;; In the split case seven attackers stay beside the workers and eight
 ;; pull away. Keep fighting the close group before and after reinforcement.
 ;; Follow the issued commands through the transition on both spawn sides.
-(for* ([race '(Terran Protoss Zerg)] [side '(-1 1)] [split? '(#f #t)])
-  (test-case (format "~a worker rush stays on the group, side ~a, split ~a" race side split?)
+(for* ([race '(Terran Protoss Zerg)] [side '(-1 1)]
+       [mode (if (eq? race 'Zerg) '(packed split staggered pool) '(packed split staggered))])
+  (test-case (format "~a worker rush stays on the group, side ~a, ~a" race side mode)
+    (define split? (not (eq? mode 'packed)))
     (define rt (make-live-bot-runtime #:race race))
     (define-values (worker hall guard hp)
       (case race
@@ -295,7 +337,8 @@
       (hash 'id id 'type type 'x (x dx) 'y (+ 137.0 dy) 'hp health 'max-hp health))
     (define miners
       (for/list ([i (in-range 16)])
-        (hash-set (point (+ 100 i) worker 4.0 (- (* i 0.28) 2.0) hp)
+        (define late? (and (eq? mode 'staggered) (< i 4)))
+        (hash-set (point (+ 100 i) worker (if late? -3.0 4.0) (- (* i 0.28) 2.0) hp)
                   'order-ability-id 23)))
     (define patches
       (for/list ([i (in-range 8)])
@@ -326,7 +369,11 @@
               'base-x 141.0 'base-y 137.0 'enemy-x (x 65.0) 'enemy-y 40.0
               'natural-x (x 26.0) 'natural-y 141.0 'map-width 260 'map-height 196
               'mineral-patches patches 'neutral-units patches
-              'ally-buildings (list (hash-set (point 200 hall 0.0 0.0 1500) 'build-progress 1.0))
+              'ally-buildings
+              (cons (hash-set (point 200 hall 0.0 0.0 1500) 'build-progress 1.0)
+                    (if (eq? mode 'pool)
+                        (list (hash-set (point 201 'spawning-pool 3.5 4.0 1000) 'build-progress 1.0))
+                        '()))
               'ally-units (if joined? (cons (hash-set (point 400 guard (if chasing? 11.4 3.0) 0.0 40)
                                                 'order-ability-id (if (and outside? recalled?) 16 23))
                                       miners) miners)
@@ -441,3 +488,47 @@
   (for ([other (list (at 5 'zergling 43.0) (at 5 'zergling 31.0) (at 5 'zealot 53.0))])
     (define incoming (cons other pack))
     (check-equal? (defend incoming) incoming)))
+
+;; Two Probes converge on one miner. Neither reveals an attack order.
+;; A second scout outside the fight should not draw another defender.
+(for* ([race '(Protoss Terran Zerg)] [side '(-1 1)] [mode '(passive lone separate pair)])
+  (test-case (format "~a mineral line contact, side ~a, ~a" race side mode)
+    (define rt (make-live-bot-runtime #:race race))
+    (define-values (worker hall hp)
+      (case race
+        [(Protoss) (values 'probe 'nexus 40)]
+        [(Terran) (values 'scv 'command-center 45)]
+        [(Zerg) (values 'drone 'hatchery 40)]))
+    (define (at id kind dx dy health)
+      (hash 'id id 'type kind 'x (+ 40.0 (* side dx)) 'y (+ 40.0 dy)
+            'hp health 'max-hp hp 'build-progress 1.0))
+    (define n (case mode [(passive) 0] [(pair) 2] [else 1]))
+    (define sent? #f)
+    (for ([f (in-range 140 204 4)])
+      (define hit? (and (>= f 156) (positive? n)))
+      (define miners
+        (for/list ([i (in-range 12)])
+          (define hurt? (and hit? (or (zero? i) (and (eq? mode 'separate) (= i 8)))))
+          (at (+ 100 i) worker 3.5 (* i 0.5) (if hurt? (- hp 5) hp))))
+      (define obs
+        (hash 'frame f 'race race 'enemy-race 'Protoss
+              'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+              'minerals 40 'gas 0 'supply-used 12 'supply-cap 23
+              'mineral-patches
+              (for/list ([i (in-range 8)])
+                (hash-set (at (+ 800 i) 'mineral-field 6.0 (- i 3.5) 1500) 'mineral-contents 1500))
+              'ally-buildings (list (at 200 hall 0.0 0.0 1500))
+              'ally-units miners
+              'enemy-units (list (at 300 'probe 4.25 0.0 40)
+                                 (at 301 'probe (if (eq? mode 'lone) 10.0 4.25)
+                                     (if (eq? mode 'separate) 4.0 0.75) 40))))
+      (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+      (define tags (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))
+      (when (<= f 176)
+        (check-equal? (length tags) (if hit? n 0) (format "frame ~a" f)))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+            #:when (= (fairplay-unit-cmd-ability-id cmd) 23))
+        (check-true hit?)
+        (when (and (= (length tags) n) (equal? (sort (fairplay-unit-cmd-unit-tags cmd) <) (sort tags <)))
+          (set! sent? #t))))
+    (check-equal? sent? (positive? n))))

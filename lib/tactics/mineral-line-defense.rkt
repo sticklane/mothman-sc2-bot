@@ -47,6 +47,7 @@
          extract-hostile-keepout-circles
          mineral-patch-in-hostile-effect-zone?
          outpaced-by-raiders?
+         harass-defender-count
          rotating-defender?
          worker-rush-contact worker-rush-melee
          step-cohesive-worker-rush-surround!
@@ -378,8 +379,6 @@
   (and (not worker-emergency?)
        (pair? bases)
        (pair? enemies)
-       (or (null? (cdr bases))
-           (and (null? (cdr enemies)) (covered-skirmisher? fp (car enemies))))
        (for/and ([e (in-list enemies)])
          (define sym (canon-unit-sym e))
          (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
@@ -393,8 +392,42 @@
                     1.5 ; physics: worker contact and movement between observations
                     (lambda (ee _d2) (fp-entry-true-worker? ee))
                     #:include-bldgs? #f))))
-       (or (andmap faster-ranged-raider? enemies)
-           (and (pair? (cdr enemies)) (exposed-worker-charge? fp enemies)))))
+       (cond
+         [(null? (cdr bases))
+          (or (andmap faster-ranged-raider? enemies)
+              (and (pair? (cdr enemies)) (exposed-worker-charge? fp enemies)))]
+         ;; Keep the whole line available for evacuation when a faster
+         ;; pack can kite the defenders between bases.
+         [(pair? (cdr enemies)) (andmap faster-ranged-raider? enemies)]
+         [else (covered-skirmisher? fp (car enemies))])))
+
+;; A scout and a proxy builder need only one defender. Match a pair
+;; fighting the same miner if the economy can spare a second defender.
+(define (harass-defender-count fp enemies available spare)
+  (cond
+    [(<= available 4) 0] ; governor-param: preserve four miners
+    [(and (>= spare 2) (= (length enemies) 2)
+          (for/and ([e (in-list enemies)])
+            (and (memq (canon-unit-sym e) '(probe scv drone))
+                 (eqv? (hash-ref e 'display-type 1) 1)
+                 (not (rec-hallucination? e))))
+          (fp-grid-ormap-within
+           (frame-perception-ally-ground-grid fp)
+           (hash-ref (car enemies) 'x) (hash-ref (car enemies) 'y) melee-contact-radius
+           (lambda (w _)
+             (and (fp-entry-true-worker? w)
+                  (<= (dist2d (fp-entry-x w) (fp-entry-y w)
+                              (hash-ref (cadr enemies) 'x) (hash-ref (cadr enemies) 'y))
+                      melee-contact-radius)))
+           #:include-bldgs? #f))
+     2]
+    [else 1]))
+
+(define (at-worker-median workers try-at)
+  (define mid (quotient (length workers) 2))
+  (define (middle axis)
+    (list-ref (sort (map (lambda (w) (hash-ref w axis)) workers) <) mid))
+  (try-at (middle 'x) (middle 'y)))
 
 (define (worker-rush-melee fp visible defenders cx cy)
   ;; A second group can pull the center of the rush away from the fight.
@@ -410,20 +443,26 @@
                 (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
                 (set-member? tags (fp-entry-tag e))))
          (define grid (frame-perception-enemy-ground-grid fp))
-         (define near (fp-grid-nearest grid cx cy melee-contact-radius
-                                       #:include-bldgs? #f #:pred rusher?))
-         (and near
-              (>= (fp-grid-count-within grid (fp-entry-x near) (fp-entry-y near)
-                                        2.25 ; physics: three worker diameters
-                                        #:include-bldgs? #f #:pred rusher?)
-                  3)
-              (>= (for/sum ([w (in-list defenders)])
-                    (if (<= (dist2d (fp-entry-x near) (fp-entry-y near)
-                                    (hash-ref w 'x +inf.0) (hash-ref w 'y +inf.0))
-                            melee-contact-radius)
-                        1 0))
-                  2)
-              (fp-entry-unit near)))))
+         (define (contact-at x y)
+           (define near (fp-grid-nearest grid x y melee-contact-radius
+                                         #:include-bldgs? #f #:pred rusher?))
+           (and near
+                (>= (fp-grid-count-within grid (fp-entry-x near) (fp-entry-y near)
+                                          2.25 ; physics: three worker diameters
+                                          #:include-bldgs? #f #:pred rusher?)
+                    3)
+                (>= (for/sum ([w (in-list defenders)])
+                      (if (<= (dist2d (fp-entry-x near) (fp-entry-y near)
+                                      (hash-ref w 'x +inf.0) (hash-ref w 'y +inf.0))
+                              melee-contact-radius)
+                          1 0))
+                    2)
+                (fp-entry-unit near)))
+         ;; Late miners can pull the average away from the front line.
+         ;; Retry once, keeping the same contact and visibility checks.
+         (or (contact-at cx cy)
+             (and (>= (length defenders) 3)
+                  (at-worker-median defenders contact-at))))))
 
 ;; Aim at an occupied position in the main group. A command tied to one
 ;; wounded worker ends when it dies and follows it if it runs past the pack.
@@ -433,22 +472,25 @@
        (andmap (lambda (e) (memq (canon-unit-sym e) '(probe scv drone))) visible)
        (let ()
          (define n (length visible))
+         (define tags (for/seteqv ([e (in-list visible)]) (hash-ref e 'id 0)))
+         (define (majority-at cx cy)
+           (define center
+             (argmin (lambda (e) (dist2d cx cy (hash-ref e 'x) (hash-ref e 'y))) visible))
+           (define nearby
+             (fp-grid-count-within
+              (frame-perception-enemy-ground-grid fp)
+              (hash-ref center 'x) (hash-ref center 'y)
+              2.25 ; physics: three worker diameters at radius 0.375
+              #:include-bldgs? #f
+              #:pred (lambda (ee) (set-member? tags (fp-entry-tag ee)))))
+           (and (>= nearby 3) (> (* 2 nearby) n) center))
          (define-values (sx sy)
            (for/fold ([sx 0.0] [sy 0.0]) ([e (in-list visible)])
              (values (+ sx (hash-ref e 'x)) (+ sy (hash-ref e 'y)))))
-         (define cx (/ sx n))
-         (define cy (/ sy n))
-         (define center
-           (argmin (lambda (e) (dist2d cx cy (hash-ref e 'x) (hash-ref e 'y))) visible))
-         (define tags (for/seteqv ([e (in-list visible)]) (hash-ref e 'id 0)))
-         (define nearby
-           (fp-grid-count-within
-            (frame-perception-enemy-ground-grid fp)
-            (hash-ref center 'x) (hash-ref center 'y)
-            2.25 ; physics: three worker diameters at radius 0.375
-            #:include-bldgs? #f
-            #:pred (lambda (ee) (set-member? tags (fp-entry-tag ee)))))
-         (and (>= nearby 3) (> (* 2 nearby) n) center))))
+         ;; A few distant workers can shift the mean onto an isolated scout.
+         ;; Retry at the coordinate medians, still requiring a local majority.
+         (or (majority-at (/ sx n) (/ sy n))
+             (at-worker-median visible majority-at)))))
 
 (define (step-cohesive-worker-rush-surround!
          #:perception [fp #f]
@@ -479,15 +521,21 @@
   (define injured-wset (mutable-seteqv))
   (define out-intents '())
   (define out-cam-bids '())
-  (define pt-cohesive-wr-active?
-    (and (memq race '(Terran Protoss))
-         pre-combat-worker-rush?
+  (define standard-surround?
+    (and pre-combat-worker-rush?
          (not early-proxy-cannon-pull?)
          (not lone-worker-harass-only?)
-         (>= (length leased-def-worker-tags) 6) ; pro-data: >=6 pulled SCVs/Probes vs mass worker rush (#5198868)
-         (pair? eff-in-base-enemies)))
+         (>= (length leased-def-worker-tags) 6) ; pro-data: mass worker defense (#5198868)
+         (pair? eff-in-base-enemies)
+         ;; A completed Pool can still leave the Drones fighting alone
+         ;; while the first Zerglings morph. Keep the pull together.
+         (or (memq race '(Terran Protoss))
+             (and (eq? race 'Zerg) (frame-perception? fp)
+                  (positive? (fp-ally-count fp 'spawning-pool))
+                  (andmap (lambda (e) (memq (canon-unit-sym e) '(probe scv drone)))
+                          eff-in-base-enemies)))))
   ;; 1. Peel back injured defending workers via batched MOVE (16) away from rushers
-  (when (or zerg-prepool-surround-fight? pt-cohesive-wr-active?)
+  (when (or zerg-prepool-surround-fight? standard-surround?)
     (define inj-ws
       (filter (lambda (w)
                 (and (def-worker-base-eligible? w #:allow-low-hp? #t)
@@ -537,9 +585,9 @@
       [prepool-pure-wr-surround-override? prepool-surround-min-batch-n]
       [forced-zerg-surround?
        (min 4 (max 1 (length leased-def-worker-tags)))] ; physics: >=4 (or all remaining) cornered Zerg Drones stand-and-fight cohesively (#5201866)
-      [else 6])) ; pro-data: >=6 healthy SCVs/Probes for cohesive P/T worker-rush surround
+      [else 6])) ; pro-data: >=6 healthy defenders for a standard surround
   (define cohesive-active?
-    (and (or prepool-pure-wr-surround-override? forced-zerg-surround? pt-cohesive-wr-active?)
+    (and (or prepool-pure-wr-surround-override? forced-zerg-surround? standard-surround?)
          (>= (length leased-def-worker-tags) min-batch-n)
          (pair? eff-in-base-enemies)))
   (when cohesive-active?
@@ -630,7 +678,7 @@
                          out-intents))))])))
   (worker-rush-surround-result
    injured-wset
-   (or prepool-pure-wr-surround-override? forced-zerg-surround? pt-cohesive-wr-active?)
+   (or prepool-pure-wr-surround-override? forced-zerg-surround? standard-surround?)
    out-intents
    out-cam-bids))
 
@@ -642,12 +690,19 @@
   (define threats
     (for/list ([e (in-list raiders)]
                #:do [(define sym (canon-unit-sym e))]
-               #:when (melee-raider? sym)
+               #:when (or (melee-raider? sym) (faster-ranged-raider? e))
                #:do [(define stats (sc2-unit-combat-stats sym))]
                #:when (>= (hash-ref stats 'speed) speed))
       (vector (- (hash-ref e 'x) sx) (- (hash-ref e 'y) sy) (hash-ref stats 'speed)
               (+ (unit-collision-radius sym) (unit-collision-radius worker)
-                 (hash-ref stats 'ground-range)))))
+                 (hash-ref stats 'ground-range))
+              (melee-raider? sym))))
+  ;; A ranged formation can span both sides of a perpendicular exit.
+  ;; Check its advance as a group. The route check still tests every
+  ;; unit's current range, and each melee unit can block the path.
+  (define-values (rx ry)
+    (for/fold ([x 0.0] [y 0.0]) ([th (in-list threats)] #:unless (vector-ref th 4))
+      (values (+ x (vector-ref th 0)) (+ y (vector-ref th 1)))))
   (and (pair? threats) (positive? speed)
        (lambda (x y)
          (define dx (- x sx))
@@ -655,10 +710,12 @@
          (define d (sqrt (+ (sqr dx) (sqr dy))))
          (define t (min retry-sec (/ d speed)))
          (define fraction (if (zero? d) 0.0 (/ (* speed t) d)))
+         (define toward-pack? (positive? (+ (* rx dx) (* ry dy))))
          (for/or ([threat (in-list threats)])
            (define ex (vector-ref threat 0))
            (define ey (vector-ref threat 1))
-           (and (positive? (+ (* ex dx) (* ey dy)))
+           (and (or (vector-ref threat 4) toward-pack?)
+                (positive? (+ (* ex dx) (* ey dy)))
                 (<= (dist2d ex ey (* dx fraction) (* dy fraction))
                     (+ (* t (vector-ref threat 2)) (vector-ref threat 3))))))))
 
@@ -2225,14 +2282,23 @@
               (for/fold ([mc 9999.0]) ([cv (in-list local-circles)])
                 (min mc (- (dist2d px py (vector-ref cv 0) (vector-ref cv 1))
                            (vector-ref cv 2)))))
+            ;; A gather issued before setup can carry a miner into a new zone.
+            (define blocked-patches (mutable-seteqv))
             (define safe-base-mps
-              (filter (lambda (mp)
-                        (and (hash? mp)
-                             (let ([mx0 (safe-fl (hash-ref mp 'x 9999.0) 9999.0)]
-                                   [my0 (safe-fl (hash-ref mp 'y 9999.0) 9999.0)])
-                               (and (<= (dist2d thx thy mx0 my0) 12.0)
-                                    (pt-clear-of-circles? mx0 my0 1.25))))) ; physics: >=r+1.25t unzoned mineral patch
-                      step-mps))
+              (for/list ([mp (in-list step-mps)] #:when (hash? mp)
+                         #:do [(define mx (safe-fl (hash-ref mp 'x 9999.0) 9999.0))
+                               (define my (safe-fl (hash-ref mp 'y 9999.0) 9999.0))]
+                         #:when (<= (dist2d thx thy mx my) 12.0) ; physics: local mineral line
+                         #:do [(define blocked? (mineral-patch-in-hostile-effect-zone? mx my zoned-keepout-circles))
+                               (when blocked? (set-add! blocked-patches (hash-ref mp 'id #f)))]
+                         #:unless blocked?
+                         #:when (pt-clear-of-circles? mx my 1.25)) ; physics: lateral pocket clearance
+                mp))
+            (define (gathering-into-danger? w)
+              (define target (hash-ref w 'order-target-id #f))
+              (and target (not (eqv? target 0))
+                   (set-member? blocked-patches target)
+                   (eq? (sc2-canonical-order-ability (hash-ref w 'order-ability-id 0)) 'harvest-gather)))
             (define nc (exact->inexact (length local-circles)))
             (define hcx (/ (for/sum ([cv (in-list local-circles)]) (vector-ref cv 0)) nc))
             (define hcy (/ (for/sum ([cv (in-list local-circles)]) (vector-ref cv 1)) nc))
@@ -2276,9 +2342,10 @@
                              (let ([wx (safe-fl (hash-ref w 'x 9999.0) 9999.0)]
                                    [wy (safe-fl (hash-ref w 'y 9999.0) 9999.0)])
                                (and (<= (dist2d wx wy thx thy) 13.5)
-                                    (for/or ([cv (in-list local-circles)])
-                                      (<= (dist2d wx wy (vector-ref cv 0) (vector-ref cv 1))
-                                          (vector-ref cv 3))))))) ; physics: <=r+1.35t inside hostile effect danger ring
+                                    (or (gathering-into-danger? w)
+                                        (for/or ([cv (in-list local-circles)])
+                                          (<= (dist2d wx wy (vector-ref cv 0) (vector-ref cv 1))
+                                              (vector-ref cv 3)))))))) ; physics: <=r+1.35t inside hostile effect danger ring
                       workers))
             (define due-dodge-ws '())
             (for ([w (in-list zoned-ws)])
@@ -2291,10 +2358,11 @@
               (hash-set! effect-dodge-ht wid (vector tid prev-cf dx-d dy-d))
               (define eff-cf (if (< frame prev-cf) -1000 prev-cf))
               (define w-ab (safe-int (hash-ref w 'order-ability-id 0) 0))
-              (when (and (> (dist2d (safe-fl (hash-ref w 'x thx) thx)
-                                    (safe-fl (hash-ref w 'y thy) thy)
-                                    dx-d dy-d)
-                            1.8) ; physics: >1.8t not yet arrived at safe lateral pocket
+              (when (and (or (gathering-into-danger? w)
+                             (> (dist2d (safe-fl (hash-ref w 'x thx) thx)
+                                        (safe-fl (hash-ref w 'y thy) thy)
+                                        dx-d dy-d)
+                                1.8)) ; physics: >1.8t not yet arrived at safe lateral pocket
                          (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 1.43)) ; governor-param: 32f (~1.43s) circle-dodge retry
                              (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 0.71)) (not (= w-ab 16)))))
                 (set! due-dodge-ws (cons w due-dodge-ws))))

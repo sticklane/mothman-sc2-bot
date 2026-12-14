@@ -3592,12 +3592,22 @@
 (: calibrate-cliff-flyer-z-offset (-> (Listof Any) (Listof Any) Float))
 (define (calibrate-cliff-flyer-z-offset ally-units enemy-units)
   (define all-u (append ally-units enemy-units))
-  (define flyers : (Listof Any)
-    (let ([fs (for/list : (Listof Any) ([u (in-list all-u)] #:when (and (u-alive? u) (u-flying? u) (u-z u))) u)])
-      (take fs (min 8 (length fs))))) ; governor-param: sample <=8 flyers for O(1) hover-height calibration
-  (define grounds : (Listof Any)
-    (let ([gs (for/list : (Listof Any) ([u (in-list all-u)] #:when (and (u-alive? u) (not (u-flying? u)) (u-z u))) u)])
-      (take gs (min 16 (length gs))))) ; governor-param: sample <=16 ground units for O(1) hover-height calibration
+  ;; Keep the original sample order. The first matching pair can determine
+  ;; the offset, and the remainder of each army cannot change the sample.
+  (define-values (flyers grounds)
+    (for/fold ([fs : (Listof Any) '()] [gs : (Listof Any) '()]
+               [nf : Integer 0] [ng : Integer 0]
+               #:result (values (reverse fs) (reverse gs)))
+              ([u (in-list all-u)]
+               #:break (and (= nf 8) (= ng 16))) ; governor-param: sample eight flyers and sixteen ground units
+      (cond
+        [(not (u-alive? u)) (values fs gs nf ng)]
+        [(u-flying? u)
+         (if (and (< nf 8) (u-z u))
+             (values (cons u fs) gs (add1 nf) ng)
+             (values fs gs nf ng))]
+        [(and (< ng 16) (u-z u)) (values fs (cons u gs) nf (add1 ng))]
+        [else (values fs gs nf ng)])))
   (define-values (zero-match? air-off)
     (for*/fold ([zm? : Boolean #f]
                 [off : (Option Float) #f])
@@ -4600,31 +4610,31 @@
                                #:tracker tr #:current-frame current-frame)])
                   (for/or : (Option transport-directive) ([ld (in-list ldirs)])
                     (and (= (transport-directive-transport-tag ld) at-tag) ld))))
-              ;; L59-P2 (`n18`/`n05` live hook): Run active raid evac BEFORE re-drop when ground raiders
-              ;; are present (`pair? near-raiders`) OR this transport JUST scooped raiders (`recent-load?`),
-              ;; while frame-0 pre-loaded mineral drops (`null? near-raiders` & no prior load) run drop-in first!
+              ;; Only a Prism can need nearby Archons outside a worker raid.
+              ;; A cliff shuttle already has priority over both missions.
+              (define worker-raid? : Boolean
+                (and (not cliff-dir)
+                     (>= (for/sum : Integer ([e (in-list enemy-units)]
+                                             #:when (and (u-alive? e)
+                                                         (memq (exact-unit-type e) '(scv probe drone))
+                                                         (<= (dist-2d ax ay (u-x e) (u-y e)) 22.0))) ; physics: raid perimeter
+                           1)
+                         3))) ; governor-param: minimum workers for a raid
               (define near-raiders : (Listof Any)
-                (for/list : (Listof Any)
-                          ([u (in-list ally-units)]
-                           #:when (and (u-alive? u) (not (u-flying? u)) (not (u-structure? u))
-                                       (not (memv (u-tag u) claimed))
-                                       (transport-race-accepts-unit? at-sym (exact-unit-type u))
-                                       (<= (dist-2d ax ay (u-x u) (u-y u)) 10.5)))
-                  u))
-              ;; L59-P2 (`n18`/`n05` live hook): Run active raid evac BEFORE re-drop ONLY during genuine
-              ;; behind-enemy-lines raids (`>= 3` enemy workers within `22t`, OR Baneling rush, OR
-              ;; WarpPrism Archon juggle) — never hijacking open-field frontline healing Medivacs
-              ;; (`w10-tac-1`/`w10-tac-3`/`w11-tac-5`), and never overriding `< 25% HP` emergency cargo dump!
+                (if (and (not cliff-dir)
+                         (or worker-raid? (memq at-sym '(warp-prism warp-prism-phasing))))
+                    (for/list : (Listof Any)
+                              ([u (in-list ally-units)]
+                               #:when (and (u-alive? u) (not (u-flying? u)) (not (u-structure? u))
+                                           (not (memv (u-tag u) claimed))
+                                           (transport-race-accepts-unit? at-sym (exact-unit-type u))
+                                           (<= (dist-2d ax ay (u-x u) (u-y u)) 10.5))) ; physics: pickup approach radius
+                      u)
+                    '()))
               (define raid-context? : Boolean
-                (or (>= (for/sum : Integer ([e (in-list enemy-units)]
-                                            #:when (and (u-alive? e)
-                                                        (memq (exact-unit-type e) '(scv probe drone))
-                                                        (<= (dist-2d ax ay (u-x e) (u-y e)) 22.0)))
-                          1)
-                        3)
-                    (and (memq at-sym '(warp-prism warp-prism-phasing))
-                         (for/or : Boolean ([u (in-list near-raiders)])
-                           (eq? (exact-unit-type u) 'archon)))))
+                (or worker-raid?
+                    (for/or : Boolean ([u (in-list near-raiders)])
+                      (eq? (exact-unit-type u) 'archon))))
               (define emergency-dump-needed? : Boolean
                 (and (> a-cargo 0) (< (u-hp-ratio a) 0.25)))
               (define recent-load? : Boolean

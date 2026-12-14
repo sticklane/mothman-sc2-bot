@@ -86,7 +86,8 @@
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          (prefix-in cannon: "tactics/cannon-defense.rkt")
          (only-in "tactics/depot-gate.rkt" depot-safe-to-lower?)
-         (only-in "tactics/worker-intercept.rkt" worker-defense-enemies worker-rush-clear?)
+         (only-in "tactics/worker-intercept.rkt" worker-defense-enemies worker-rush-post guard-post-clear?
+                  in-mining-pocket? worker-rush-targets)
          (prefix-in retreat: "tactics/worker-retreat.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
          (prefix-in sb2: (only-in "fairplay/selection-batcher.rkt"
@@ -13428,17 +13429,20 @@
     (if (or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
         10.0 ; physics: W64-P0-2 <=10.0t cohesive surround engage leash
         eff-pre-combat-wr-leash-r))
-  (define rush-cleared?
+  (define rush-post
     (and active-worker-rush-hold? prepool-pure-wr-no-armed-combat?
          (or (not (eq? race 'Zerg)) zerg-pool-ready?)
          (not early-proxy-cannon-pull?)
-         (worker-rush-clear? step-fp enemy-workers-22t step-mps)))
-  (define (within-def-worker-leash? rec)
+         (worker-rush-post step-fp enemy-workers-22t step-mps)))
+  (define rush-cleared? (and rush-post (guard-post-clear? rush-post)))
+  (define (within-def-worker-leash? rec #:fresh? [fresh? #f])
     (cond
+      [(not (in-mining-pocket? rush-post rec)) #f]
       [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
        (worker-within-zerg-core-leash? rec eff-pre-combat-wr-leash-r)] ; physics: <=10.0t Hatchery/SpawningPool surround leash
       [(or pre-combat-worker-rush? zerg-prepool-all-evac?)
        (worker-within-th-plateau-leash? rec eff-pre-combat-wr-leash-r)] ; physics: same-plateau worker-rush leash inside viewport
+      [fresh? #t] ; Fresh workers have a separate engage radius.
       [else
        (<= (min-dist-to-own-th (exact->inexact (hash-ref rec 'x base-x))
                                (exact->inexact (hash-ref rec 'y base-y)))
@@ -13483,12 +13487,7 @@
        (define elig-ws
          (filter (lambda (w)
                    (and (available-defender? w zerg-prepool-all-evac?)
-                        (cond
-                          [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
-                           (worker-within-zerg-core-leash? w eff-pre-combat-wr-leash-r)]
-                          [(or pre-combat-worker-rush? zerg-prepool-all-evac?)
-                           (worker-within-th-plateau-leash? w eff-pre-combat-wr-leash-r)]
-                          [else #t]))) ; physics: same-plateau miners
+                        (within-def-worker-leash? w #:fresh? #t)))
                  workers))
        (define n-avail (length elig-ws))
        (define n-rushers (max (length eff-in-base-enemies) (if (and active-worker-rush-hold? (pair? eff-in-base-enemies)) enemy-w-cnt-15t 0)))
@@ -13530,7 +13529,7 @@
            [early-proxy-cannon-pull?
             (min max-pull-avail (for/sum ([slot (in-list cannon-plan)]) (cdr slot)))]
            [lone-worker-harass-only?
-            (if (> n-avail 4) 1 0)] ; governor-param: hard cap 1 sticky worker vs lone harassing/proxy worker
+            (mld:harass-defender-count step-fp eff-in-base-enemies n-avail max-pull-avail)]
            [zerg-prepool-all-evac?
             max-pull-avail] ; physics: pull all surviving Drones into open-side kite once Pool is down & funded/invaded
            [prepool-pure-wr-surround-override?
@@ -13736,7 +13735,7 @@
      #:workers workers
      #:workers-by-id workers-by-id
      #:leased-def-worker-tags leased-def-worker-tags
-     #:eff-in-base-enemies eff-in-base-enemies
+     #:eff-in-base-enemies (worker-rush-targets rush-post eff-in-base-enemies)
      #:prepool-open-ang prepool-open-ang
      #:def-worker-min-hp-now def-worker-min-hp-now
      #:eff-pre-combat-wr-leash-r eff-pre-combat-wr-leash-r
@@ -13800,7 +13799,7 @@
          (or (not pre-combat-worker-rush?) (pair? eff-in-base-enemies))
          worker (> (unit-total-hp-and-shield worker) def-worker-min-hp-now)
          (within-def-worker-leash? worker)))
-  (define rush-recall? (or pre-combat-worker-rush? rush-cleared?))
+  (define rush-recall? (or pre-combat-worker-rush? rush-post))
   (define rel-def-ht
     (hash-ref! (rt-l2-scratch rt) 'v2-released-def-gather-ht (lambda () (make-hasheqv))))
   (when zerg-prepool-all-evac?

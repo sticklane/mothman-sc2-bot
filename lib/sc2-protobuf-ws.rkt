@@ -3276,6 +3276,12 @@
    (or f-cargo-space-max 0)
    (if (null? rev-rally-targets) '() (reverse rev-rally-targets))))
 
+(define (fallback-effect-radius sym)
+  (sc2-live-effect-radius
+   sym (case sym
+         [(liberator-defender-zone-setup liberator-defender-zone) 5.0] ; physics: Defender Zone radius
+         [else 1.5]))) ; physics: existing Psi Storm fallback
+
 (define (decode-effect-bytes bstr)
   (define fields (decode-protobuf-message bstr))
   (define eff-id (field-first-varint fields 1 0))
@@ -3286,7 +3292,7 @@
     (let ([r (field-first-float32 fields 5 #f)])
       (if (and (real? r) (> r 0.0) (not (nan? r)) (not (infinite? r)))
           (exact->inexact r)
-          (sc2-live-effect-radius (effect-id->symbol eff-id) 1.5))))
+          (fallback-effect-radius (effect-id->symbol eff-id)))))
   (sc2-effect eff-id positions alliance owner radius))
 
 (define (decode-power-source-bytes bstr)
@@ -6864,7 +6870,7 @@
                         (let ([fr (exact->inexact raw-rad)])
                           (and (not (nan? fr)) (not (infinite? fr)))))
                    (exact->inexact raw-rad)
-                   (sc2-live-effect-radius esym 1.5))) ; physics: 1.5t SC2 Psi Storm default radius
+                   (fallback-effect-radius esym)))
              (for/list ([pt (in-list (sc2-effect-positions eff))])
                (hasheq 'type (if (memq esym '(temporal-field temporal-field-growing)) 'force-field esym)
                        'effect-id eid

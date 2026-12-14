@@ -158,7 +158,7 @@
 
 ;; Mirror the same incoming wave across the Nexus. Inspect what survives
 ;; the camera, order ledger and action budget, including the initial pull.
-(define (first-defense-order side enemy count [spacing 0.5])
+(define (first-defense-order side enemy count [spacing 0.5] #:expanded? [expanded? #f])
   (define rt (make-live-bot-runtime #:race 'Protoss))
   (define (x dx) (+ 40.0 (* side dx)))
   (define workers
@@ -172,24 +172,28 @@
   (define attackers
     (for/list ([i (in-range count)])
       (hash 'id (+ 300 i) 'type enemy 'x (x 5.0) 'y (+ 39.0 (* spacing i))
-            'hp 35 'max-hp 35)))
+            'hp (if (eq? enemy 'reaper) 60 35) 'max-hp (if (eq? enemy 'reaper) 60 35))))
+  (define arrival (if expanded? 4476 1800))
+  (define main (hash 'id 200 'type 'nexus 'x 40.0 'y 40.0 'build-progress 1.0))
   (define (commands f)
     (define obs
-      (hash 'frame f 'race 'Protoss 'enemy-race 'Zerg
+      (hash 'frame f 'race 'Protoss 'enemy-race (case enemy [(reaper) 'Terran] [(zealot) 'Protoss] [else 'Zerg])
             'base-x 40.0 'base-y 40.0 'enemy-x (x 35.0) 'enemy-y 140.0
             'natural-x (x 20.0) 'natural-y 40.0
             'minerals 80 'gas 0 'supply-used 16 'supply-cap 23
             'mineral-patches minerals
-            'ally-buildings (list (hash 'id 200 'type 'nexus 'x 40.0 'y 40.0 'build-progress 1.0))
+            'ally-buildings (if expanded?
+                                (list main (hash-set* main 'id 201 'x (x 20.0)))
+                                (list main))
             'ally-units (cons (hash 'id 500 'type 'zealot 'x 40.0 'y 43.0
                                     'hp 100 'max-hp 100 'shield 50 'max-shield 50)
                               workers)
-            'enemy-units (if (< f 1800) '() attackers)))
+            'enemy-units (if (< f arrival) '() attackers)))
     (fairplay-step-result-wire-unit-commands
      (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
-  (for*/first ([f (in-range 1752 1860 4)]
+  (for*/first ([f (in-range (- arrival 48) (+ arrival 60) 4)]
                [cmd (in-list (commands f))]
-               #:when (and (>= f 1800) (= 23 (fairplay-unit-cmd-ability-id cmd))
+               #:when (and (>= f arrival) (= 23 (fairplay-unit-cmd-ability-id cmd))
                            (ormap (lambda (tag) (<= 100 tag 113)) (fairplay-unit-cmd-unit-tags cmd))))
     cmd))
 
@@ -203,6 +207,22 @@
 (define suite
   (test-suite
    "Mineral line melee contact"
+   (test-case "A second base does not make a fast ranged pack catchable"
+     (for ([side '(1 -1)])
+       (check-false (first-defense-order side 'reaper 3 #:expanded? #t))
+       (check-not-false (first-defense-order side 'zergling 6 #:expanded? #t))))
+   (test-case "Reapers can cut across an evacuation before the next move"
+     (for* ([worker '(probe drone scv)] [dx '(3.0 -3.0)])
+       ;; The closest Reaper is 6.5 tiles off the route to the other base.
+       (define r (breach #:worker worker #:frame 4476 #:second? #t #:count 3
+                         #:enemy 'reaper #:distance dx #:offset-y 8.7))
+       (check-equal? (length (moved r)) 12)
+       (define order (car (mineral-line-defense-result-intents r)))
+       (define x (mld-intent-spec-target-x order))
+       (define y (mld-intent-spec-target-y order))
+       (if (positive? dx)
+           (check-true (negative? (+ (* dx (- x 35.0)) (* 6.5 (- y 42.2)))))
+           (check-equal? (cons x y) '(68.0 . 40.0)))))
    (test-case "A fast pack can cut across the way to a second base"
      ;; The workers are at (35,42.2). The pack is off the straight line
      ;; to (68,40), but can reach the crossing before the next move.

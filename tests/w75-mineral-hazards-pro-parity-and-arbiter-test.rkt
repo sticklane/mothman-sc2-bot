@@ -327,7 +327,11 @@
      (define rt-lib (make-live-bot-runtime #:race 'Protoss))
      (define mps-1b (make-minerals 37.0 34.0 89000)) ; patches at x=31.0, y=30.5..37.5
      (define zoned-probes (make-workers 'probe 31.5 31.5 6 89100)) ; inside r=5.0 of (31,31)
-     (define safe-probes  (make-workers 'probe 31.5 37.2 6 89120)) ; dist ~6.4t outside circle
+     ;; Both groups start outside the circle. Only the first is gathering into it.
+     (define safe-probes
+       (for/list ([p (in-list (make-workers 'probe 31.5 37.2 6 89120))])
+         (hash-set p 'order-target-id (if (< (hash-ref p 'id) 89123) 89000 89007))))
+     (define moved (mutable-seteqv))
      (define zoned-pids (for/seteqv ([p (in-list zoned-probes)]) (hash-ref p 'id)))
      (define zoned-mp-ids (for/seteqv ([mp (in-list mps-1b)]
                                        #:when (<= (dist2 (hash-ref mp 'x) (hash-ref mp 'y) 31.0 31.0) 6.1))
@@ -352,12 +356,17 @@
        (define r (step-live-bot-runtime! rt-lib (hash-set* obs-1b 'frame f 'enemy-units lib-enemy 'effects lib-eff)))
        (define fp-r (hash-ref r 'fairplay-step-result))
        (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
+         (when (= (fairplay-unit-cmd-ability-id c) 16)
+           (for ([id (in-list (fairplay-unit-cmd-unit-tags c))]) (set-add! moved id)))
          (when (and (= (fairplay-unit-cmd-ability-id c) 16)
                     (ormap (lambda (t) (set-member? zoned-pids t)) (fairplay-unit-cmd-unit-tags c)))
            (set! dodge-moves (cons (cons (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c)) dodge-moves)))
          (when (and (= (fairplay-unit-cmd-ability-id c) 3666)
                     (set-member? zoned-mp-ids (fairplay-unit-cmd-target-unit-tag c)))
            (set! gather-into-zone (add1 gather-into-zone)))))
+     (for ([id (in-range 89120 89126)])
+       (check-equal? (set-member? moved id) (< id 89123)
+                     "Interrupt existing gathers into danger and leave safe miners working"))
      (check-true (pair? dodge-moves)
                  "W75-3a: Probes inside 1-base Liberator Defender Zone must dodge laterally via MOVE (16)")
      (for ([pt (in-list dodge-moves)])

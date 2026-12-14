@@ -5086,17 +5086,20 @@
     (and (eq? sid 'home-defense) (pair? rem-units) (positive? (rem-fn))
          (ormap (lambda (u) (memq (uh-sym u) '(zergling zealot marine))) rem-units)
          (worker-rush-guard-post fp enemy-entries neutral-units)))
-  (define-values (returning active)
+  (define-values (guards active)
     (if post
         (partition
          (lambda (u)
            (define-values (ux uy) (uh-xy u (guard-post-x post) (guard-post-y post)))
            (define d (dist2d ux uy (guard-post-x post) (guard-post-y post)))
            (and (memq (uh-sym u) '(zergling zealot marine))
-                (< d 22.0) ; physics: local worker defense perimeter
-                (or (guard-post-clear? post) (> d 8.5)))) ; physics: displaced beyond mining pocket
+                (< d 22.0))) ; physics: local worker defense perimeter
          rem-units)
         (values '() rem-units)))
+  (define-values (holding returning)
+    (if (and post (not (guard-post-clear? post)))
+        (partition (lambda (u) (in-mining-pocket? post u)) guards)
+        (values '() guards)))
   ;; Move breaks pursuit. While the wave stays outside, exclude even
   ;; guards that have returned from the general focus-fire pass.
   (when (pair? returning)
@@ -5109,6 +5112,19 @@
         (uh-tag u)))
     (when (pair? recall)
       (try-emit-point! 'batch-move 'move recall (guard-post-x post) (guard-post-y post))))
+  ;; Keep the local escort off the general focus target. A unit order
+  ;; would follow the next wounded worker away from the mineral line.
+  (define local-enemies
+    (if post
+        (filter (lambda (e) (in-mining-pocket? post (fp-entry-unit e))) enemy-entries)
+        enemy-entries))
+  (when (and (pair? holding) (pair? local-enemies) (positive? (rem-fn)))
+    (define target
+      (argmin (lambda (e)
+                (dist2d (guard-post-x post) (guard-post-y post) (fp-entry-x e) (fp-entry-y e)))
+              local-enemies))
+    (try-emit-point! 'batch-attack-pos 'attack (map uh-tag holding)
+                     (fp-entry-x target) (fp-entry-y target)))
   (define-values (pulled-ws non-ws)
     (partition (lambda (u) (memq (uh-sym u) '(scv probe drone))) active))
   (cond
@@ -5138,7 +5154,7 @@
        [(fl> (dist2d wcx wcy thx thy) 22.0) rem-units] ; physics: <=22.0t owned TownHall worker-defense perimeter
        [else
         (define (w-ehp u) (fp-unit-total-hp u 40.0)) ; physics: default worker HP
-        (define gnd-es (filter (lambda (ee) (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)))) enemy-entries))
+        (define gnd-es (filter (lambda (ee) (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)))) local-enemies))
         (define pure-wr-drone-surround?
           (and (pair? gnd-es)
                (andmap (lambda (u) (eq? (uh-sym u) 'drone)) pulled-ws)
