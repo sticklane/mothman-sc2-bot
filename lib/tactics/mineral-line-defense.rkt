@@ -497,60 +497,67 @@
                            (>= frame (vector-ref v 2))
                            (<= (- frame (vector-ref v 2)) (SC2-SECONDS->FRAMES 2.14)))) ; physics: <=48f (~2.14s) worker-death window
                     (hash-ref raid-evac-l2s 'v2-recent-worker-death-sites '()))]
-           [own-gas-pts
-            (for/list ([ab (in-list non-tumor-ally-bldgs)]
-                       #:when (and (hash? ab)
-                                   (real? (hash-ref ab 'x #f))
-                                   (real? (hash-ref ab 'y #f))
-                                   (memq (canon-struct-sym ab)
-                                         '(refinery assimilator extractor refinery-rich assimilator-rich extractor-rich))))
-              (cons (safe-fl (hash-ref ab 'x 9999.0) 9999.0)
-                    (safe-fl (hash-ref ab 'y 9999.0) 9999.0)))]
-           [new-morph-bldg-pts
-            (if (eq? race 'Zerg)
-                (for/list ([ab (in-list non-tumor-ally-bldgs)]
-                           #:when (and (hash? ab)
-                                       (real? (hash-ref ab 'x #f))
-                                       (real? (hash-ref ab 'y #f))
-                                       (< (safe-fl (hash-ref ab 'build-progress 1.0) 1.0) 0.25))) ; physics: <0.25 fresh Zerg morph
-                  (cons (safe-fl (hash-ref ab 'x 9999.0) 9999.0)
-                        (safe-fl (hash-ref ab 'y 9999.0) 9999.0)))
-                '())]
-           [evac-enemy-grid (frame-perception-enemy-all-grid step-fp)])
-      (if cold-init-or-rewind?
+           [missing-workers
+            (if cold-init-or-rewind?
+                '()
+                (for/fold ([macc '()]) ([(pwid pvec) (in-hash prev-worker-pos-ht)])
+                  (if (hash-has-key? workers-by-id pwid)
+                      macc
+                      (cons (cons pwid pvec) macc))))])
+      (if (null? missing-workers)
           kept
-          (for/fold ([acc kept]) ([(pwid pvec) (in-hash prev-worker-pos-ht)])
-            (define pwx (vector-ref pvec 0))
-            (define pwy (vector-ref pvec 1))
-            (define pwf (vector-ref pvec 2))
-            (define alive-now? (hash-has-key? workers-by-id pwid))
-            (define explicit-dead? (set-member? dead-tags-top pwid))
-            (define near-morph?
-              (and (pair? new-morph-bldg-pts)
-                   (ormap (lambda (pt) (<= (dist2d pwx pwy (car pt) (cdr pt)) 2.5)) new-morph-bldg-pts))) ; physics: <=2.5t Drone morph
-            (define near-gas?
-              (and (pair? own-gas-pts)
-                   (ormap (lambda (pt) (<= (dist2d pwx pwy (car pt) (cdr pt)) 3.5)) own-gas-pts))) ; physics: <=3.5t inside gas geyser
-            (define enemy-threat-near-16t?
-              (fp-grid-ormap-within
-               evac-enemy-grid pwx pwy 16.0 ; physics: <=16.0t enemy combat or transport threat near death site
-               (lambda (ee _d2)
-                 (define eu (fp-entry-unit ee))
-                 (and (hash? eu)
-                      (not (rec-hallucination? eu))
-                      (or (combat-unit-record? eu #t)
-                          (memq (canon-unit-sym eu) '(medivac warp-prism warp-prism-phasing overlord-transport
-                                                      widow-mine widow-mine-burrowed)))))
-               #:include-bldgs? #f))
-            (if (and (not alive-now?)
-                     (not near-morph?)
-                     (or explicit-dead?
-                         (and (not synth-snapshot-jump?)
-                              (<= (- frame pwf) (SC2-SECONDS->FRAMES 2.85)) ; physics: <=64f contiguous step window
-                              (not near-gas?)
-                              enemy-threat-near-16t?)))
-                (cons (vector pwx pwy frame) acc)
-                acc)))))
+          (let ([own-gas-pts
+                 (for/list ([ab (in-list non-tumor-ally-bldgs)]
+                            #:when (and (hash? ab)
+                                        (real? (hash-ref ab 'x #f))
+                                        (real? (hash-ref ab 'y #f))
+                                        (memq (canon-struct-sym ab)
+                                              '(refinery assimilator extractor refinery-rich assimilator-rich extractor-rich))))
+                   (cons (safe-fl (hash-ref ab 'x 9999.0) 9999.0)
+                         (safe-fl (hash-ref ab 'y 9999.0) 9999.0)))]
+                [new-morph-bldg-pts
+                 (if (eq? race 'Zerg)
+                     (for/list ([ab (in-list non-tumor-ally-bldgs)]
+                                #:when (and (hash? ab)
+                                            (real? (hash-ref ab 'x #f))
+                                            (real? (hash-ref ab 'y #f))
+                                            (< (safe-fl (hash-ref ab 'build-progress 1.0) 1.0) 0.25))) ; physics: <0.25 fresh Zerg morph
+                       (cons (safe-fl (hash-ref ab 'x 9999.0) 9999.0)
+                             (safe-fl (hash-ref ab 'y 9999.0) 9999.0)))
+                     '())]
+                [evac-enemy-grid (frame-perception-enemy-all-grid step-fp)])
+            (for/fold ([acc kept]) ([mp (in-list missing-workers)])
+              (define pwid (car mp))
+              (define pvec (cdr mp))
+              (define pwx (vector-ref pvec 0))
+              (define pwy (vector-ref pvec 1))
+              (define pwf (vector-ref pvec 2))
+              (define explicit-dead? (set-member? dead-tags-top pwid))
+              (define near-morph?
+                (and (pair? new-morph-bldg-pts)
+                     (ormap (lambda (pt) (<= (dist2d pwx pwy (car pt) (cdr pt)) 2.5)) new-morph-bldg-pts))) ; physics: <=2.5t Drone morph
+              (define near-gas?
+                (and (pair? own-gas-pts)
+                     (ormap (lambda (pt) (<= (dist2d pwx pwy (car pt) (cdr pt)) 3.5)) own-gas-pts))) ; physics: <=3.5t inside gas geyser
+              (define enemy-threat-near-16t?
+                (fp-grid-ormap-within
+                 evac-enemy-grid pwx pwy 16.0 ; physics: <=16.0t enemy combat or transport threat near death site
+                 (lambda (ee _d2)
+                   (define eu (fp-entry-unit ee))
+                   (and (hash? eu)
+                        (not (rec-hallucination? eu))
+                        (or (combat-unit-record? eu #t)
+                            (memq (canon-unit-sym eu) '(medivac warp-prism warp-prism-phasing overlord-transport
+                                                        widow-mine widow-mine-burrowed)))))
+                 #:include-bldgs? #f))
+              (if (and (not near-morph?)
+                       (or explicit-dead?
+                           (and (not synth-snapshot-jump?)
+                                (<= (- frame pwf) (SC2-SECONDS->FRAMES 2.85)) ; physics: <=64f contiguous step window
+                                (not near-gas?)
+                                enemy-threat-near-16t?)))
+                  (cons (vector pwx pwy frame) acc)
+                  acc))))))
   (hash-set! raid-evac-l2s 'v2-recent-worker-death-sites recent-worker-death-sites)
   (hash-clear! prev-worker-pos-ht)
   (for ([w (in-list workers)] #:when (hash? w))
@@ -592,6 +599,25 @@
                       (real? (hash-ref th 'x #f))
                       (real? (hash-ref th 'y #f))))
                (frame-perception-ally-ths step-fp)))
+     (define peaceful-mineral-lines?
+       (and (hash-empty? raid-evac-state-ht)
+            (hash-empty? raid-evac-worker-ht)
+            (hash-empty? effect-dodge-ht)
+            (hash-empty? mine-quarantine-ht)
+            (hash-empty? dropship-near-th-ht)
+            (null? hostile-effect-circles)
+            (null? active-nuke-pts)
+            (null? recent-worker-death-sites)
+            (null? (frame-perception-enemy-cloaked-or-burrowed step-fp))
+            (let ([eg0 (frame-perception-enemy-all-grid step-fp)])
+              (not (for/or ([th (in-list ready-gnd-ths)])
+                     (fp-grid-ormap-within
+                      eg0
+                      (safe-fl (hash-ref th 'x 0.0) 0.0)
+                      (safe-fl (hash-ref th 'y 0.0) 0.0)
+                      28.0 ; physics: >=28.0t exceeds all mineral-line raid/siege/dropship prepull horizons
+                      (lambda (_ee _d2) #t)))))))
+     (unless peaceful-mineral-lines?
      (define grounded-th-cnt (length ready-gnd-ths))
      (define one-base-wounded-only-evac? (<= grounded-th-cnt 1)) ; pro-data: W58-P0-1D never full-evac 1-base mineral line
      (define live-th-ids
@@ -1747,7 +1773,7 @@
                        (not (set-member? raid-evac-active-wset wid))
                        (not (set-member? claimed-builders wid))
                        (not (set-member? leased-def-set wid)))
-              (hash-set! rel-def-ht wid frame))))])])
+              (hash-set! rel-def-ht wid frame))))]))])
 
   (mineral-line-defense-result
    raid-evac-active-wset

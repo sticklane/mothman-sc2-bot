@@ -79,7 +79,8 @@
     "squad-registry-test.rkt"
     "w74-mineral-defense-and-vc-protoss-test.rkt"
     "w75-mineral-hazards-pro-parity-and-arbiter-test.rkt"
-    "w76-harass-econ-queen-actuation-and-aa-test.rkt"))
+    "w76-harass-econ-queen-actuation-and-aa-test.rkt"
+    "w77-pro-fairplay-scheduler-test.rkt"))
 
 (define total-assertions 0)
 (define suite-start-total-ms (current-inexact-monotonic-milliseconds))
@@ -279,6 +280,7 @@
 
 ;; 6. Active v2 Domain, Policy, Perception & Wire Unit Suites
 (for ([sub-file (in-list SUB-SUITE-FILES)])
+  (collect-garbage 'major)
   (run-suite (format "Sub-Suite ~a" sub-file)
     (define p (build-path HERE sub-file))
     (assert-true! (file-exists? p) (format "missing sub-suite ~a" sub-file))

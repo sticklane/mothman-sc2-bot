@@ -691,6 +691,28 @@
                             (<= (abs (- (cdr ap) (- (exact->inexact by) 0.5))) 1.2))))))
           (if has-adj-addon? (add1 attached) attached)))))
 
+(define (count-fp-terran-rax-addons-inf fp)
+  (if (not (frame-perception? fp))
+      (values #f #f)
+      (let ([seen (make-hasheqv)]
+            [tl-cnt 0]
+            [rx-cnt 0])
+        (for ([bl (in-list (list (frame-perception-ally-tech-bldgs fp)
+                                 (frame-perception-ally-prod-bldgs fp)
+                                 (frame-perception-ally-in-prog-bldgs fp)))]
+              #:when (list? bl))
+          (for ([b (in-list bl)] #:when (hash? b))
+            (define btag (or (hash-ref b 'id #f) (hash-ref b 'tag 0))) ; physics: 0 null tag sentinel
+            (define bs (or (hash-ref b 'type #f) (hash-ref b 'unit-type #f)))
+            (when (not (and (exact-positive-integer? btag) (hash-has-key? seen btag)))
+              (when (exact-positive-integer? btag) (hash-set! seen btag #t))
+              (cond
+                [(memq bs '(barracks-techlab barracks-tech-lab))
+                 (set! tl-cnt (add1 tl-cnt))]
+                [(eq? bs 'barracks-reactor)
+                 (set! rx-cnt (add1 rx-cnt))]))))
+        (values tl-cnt rx-cnt))))
+
 (define (plan-terran-addons! ledger input comp-mix handoff-active?
                              #:allow-reserve? [allow-reserve? #t])
   (define rdy (macro-step-input-ready-bldg-counts input))
@@ -1067,10 +1089,22 @@
            (>= en-protoss-shield-sup-addon 26.0))) ; pro-data: >= 26 supply 4-base ground shield ball
     ;; When Protoss combat units are scouted with 0 HT / 0 Archon / 0 TemplarArchive (and not >= 10:00
     ;; 4-base >= 26-sup ground shield-ball), enforce Reactor >= TechLab on Barracks (#5190962, #5191220, #5191225).
+    (define en-protoss-prod-scouted?
+      (> (+ (ht-int bldgs-in 'gateway 0)
+            (ht-int bldgs-in 'warp-gate 0)
+            (ht-int bldgs-in 'cybernetics-core 0)
+            (ht-int bldgs-in 'robotics-facility 0)
+            (ht-int bldgs-in 'stargate 0)
+            (if (frame-perception? fp-in)
+                (+ (fp-enemy-count fp-in 'gateway)
+                   (fp-enemy-count fp-in 'warp-gate)
+                   (fp-enemy-count fp-in 'robotics-facility))
+                0))
+         0))
     (define tvp-scouted-zero-ht-addon?
       (and (eq? (macro-step-input-enemy-race input) 'Protoss)
-           (> en-tot-combat-val 0.0)
-           (<= en-ht-archon-ta-addon 0.0)
+           (or (> en-tot-combat-val 0.0) en-protoss-prod-scouted?)
+           (< en-ht-archon-ta-addon 1.0) ; sc2-constant: < 1 scouted HighTemplar / Archon / TemplarArchive (ignores <1.0 OWM prior)
            (< (en-cnt-cal-addon 'carrier) 2.0) ; sc2-constant: < 2 Carriers
            (not tvp-late-4b-shield-ball-addon?)))
     (define rax-ghost-academy-tl-floor
@@ -1201,21 +1235,33 @@
                (>= (+ (count-equivalent-units units-in 'hellion)
                       (count-equivalent-units units-in 'hellbat))
                    1)))) ; physics: attach Factory Reactor/Cyclone-TechLab promptly once Hellion #1 stands (or Cyclone chosen)
+    (define-values (fp-rax-tl-cnt fp-rax-rx-cnt)
+      (if (eq? fac 'barracks)
+          (count-fp-terran-rax-addons-inf fp-in)
+          (values #f #f)))
+    (define eff-have-rx-for-zero-ht
+      (if (and tvp-scouted-zero-ht-addon? fp-rax-rx-cnt)
+          (+ (min (ht-int tot rx-sym) fp-rax-rx-cnt) same-step-rx)
+          have-rx))
+    (define zero-ht-block-tl?
+      (and (eq? fac 'barracks)
+           tvp-scouted-zero-ht-addon?
+           (or (<= eff-have-rx-for-zero-ht have-tl)
+               (and fp-rax-rx-cnt fp-rax-tl-cnt (<= fp-rax-rx-cnt fp-rax-tl-cnt)))))
     (define rax-interleave-reactor-next?
       (and (eq? fac 'barracks)
            (>= have-tl 1) ; physics: TechLab #1 exists for Stimpack/Combat Shield
-           (< have-rx target-rx)
+           (< eff-have-rx-for-zero-ht target-rx)
            (or (< have-rx have-tl) ; physics: balance Reactor count up to TechLab count before adding more TechLabs
-               (and tvp-scouted-zero-ht-addon?
-                    (<= have-rx have-tl))))) ; pro-data: keep Reactor >= TechLab at every step vs 0-HT Protoss
+               zero-ht-block-tl?))) ; pro-data: keep live wire Reactor >= TechLab at every step vs 0-HT Protoss
     (when (and (or handoff-active? allow-reaper-fac-addon-preho?)
                (> n-naked-rdy 0)
                (not (slot-has-active-reservation? ledger bare-slot)))
       (define want-sym
         (cond
           [rax-interleave-reactor-next? rx-sym]
-          [(< have-tl target-tl) tl-sym]
-          [(and (< have-rx target-rx) (not sp1-block-reactor?)) rx-sym]
+          [(and (< have-tl target-tl) (not zero-ht-block-tl?)) tl-sym]
+          [(and (< eff-have-rx-for-zero-ht target-rx) (not sp1-block-reactor?)) rx-sym]
           [else #f]))
       (when want-sym
         (define is-techlab?
@@ -1262,6 +1308,7 @@
                (> rax-ghost-academy-tl-floor 0)
                (< have-tl rax-ghost-academy-tl-floor))) ; pro-data: W64-P0-3 prioritize 2nd BarracksTechLab once GhostAcademy starts
         (when (or is-techlab?
+                  rax-interleave-reactor-next?
                   reaper-priority-fac-rx?
                   tvt-priority-sp-rx?
                   cap-air-priority-sp-rx?
@@ -1310,7 +1357,7 @@
             (define rx-reserve-ok?
               (and (not is-techlab?)
                    (= existing-addon-resvs 0)
-                   (not open-tech-slot-needs-gas?)
+                   (or rax-interleave-reactor-next? (not open-tech-slot-needs-gas?))
                    (>= (resource-ledger-g-rate-sec ledger) 2.2))) ; physics: >= 2.2 G/s funds 50G Reactor in <= 23s
             (when (and allow-reserve?
                        (or reaper-priority-fac-rx?
@@ -2685,10 +2732,15 @@
                (and sum (>= (opponent-world-summary-enemy-siege-or-turtle-count sum) 2)))
            (or (< (count-equivalent-units units 'viper) 2) ; physics: < 2 Vipers needs 3-supply Viper headroom
                (< (count-equivalent-units units 'brood-lord) 4)))) ; physics: < 4 Brood Lords needs +2-supply morph headroom
+    (define queen-splash-headroom-reserve?
+      (and (>= have-q 4) ; pro-data: >= 4 core inject/creep Queens already active
+           (>= workers 56) ; pro-data: >= 56w saturated 3.5-4 base Zerg respects high-tech splash supply headroom
+           (for/or ([ts (in-list '(hive infestation-pit lurker-den greater-spire ultralisk-cavern))])
+             (> (count-equivalent-structures rdy ts) 0))))
     (define queen-sup-reserve
       (cond
         [queen-hive-siege-reserve? 10] ; physics: 190/200 ground cap reserves 10 supply for Vipers & BroodLord morphs
-        [reserve-air-hunter-supply? 8] ; sc2-constant: 192/200 ground cap reserves 8 supply for air hunters
+        [(or reserve-air-hunter-supply? queen-splash-headroom-reserve?) 8] ; sc2-constant: 192/200 ground cap reserves 8 supply for air hunters / Hive splash
         [else 0]))
     (define queen-ground-cap-rem
       (if (<= queen-sup-reserve 0)

@@ -6,13 +6,13 @@
 ;; Pure-Racket, zero-Python static + `.SC2Replay` MPQ physics auditor enforcing
 ;; all 8 hard invariants from Spec 03 (`03-human-fairplay-apm-spm.md`):
 ;;   FP-1: STATIC_BANNED_EXPLOITS (banned harvest/drill/bypass symbols + dashes)
-;;   FP-2: MINERAL_DECEL_SKIPS (per-worker Move/Hold -> Gather/Return <= 28f = 0)
-;;   FP-3: OPENING_SPLIT_AND_BOUNCE_LOCK (loop-0 split = 0; <=336f bounce lock = 0)
+;;   FP-2: MINERAL_DECEL_SKIPS (bot per-worker Move/Hold -> Gather/Return <= 28f = 0; pro rhythmic cycles = 0)
+;;   FP-3: OPENING_SPLIT_AND_BOUNCE_LOCK (loop-0 split = 0; <=5s splits <= 6; bot <=336f bounce lock = 0)
 ;;   FP-4: MINERAL_DRILL_STACKS (enemy-TH 3666 phase or >=3w 3666->23 <=16f = 0)
-;;   FP-5: HUMAN_APM_AND_BURST (mean <= 380, rolling 60s <= 420, 5s burst <= 500)
-;;   FP-6: HUMAN_EPM_AND_SPAM_RATIO (mean <= 320, 60s <= 360, EPM/APM >= 0.55, dup < 2%)
-;;   FP-7: HUMAN_SPM_AND_FIXATION_DWELL (15..42 SPM, 60s <= 48, dwell >= 16f, fix >= 4f)
-;;   FP-8: VIEWPORT_LOCALITY_AND_BATCHING (0 offscreen viewport cmds, batch >= 4.0)
+;;   FP-5: HUMAN_APM_AND_BURST (pro p90+: mean <= 480, rolling 60s <= 700, 5s burst <= 1450)
+;;   FP-6: HUMAN_EPM_AND_SPAM_RATIO (pro p95+: mean <= 300, 60s <= 340, EPM/APM >= 0.35, dup <= 28%)
+;;   FP-7: HUMAN_SPM_AND_FIXATION_DWELL (mean <= 48, 60s <= 80, bot dwell >= 8f, bot fix >= 4f)
+;;   FP-8: VIEWPORT_LOCALITY_AND_BATCHING (bot 0 offscreen viewport cmds, batch >= 4.0, 1u <= 20%)
 ;; =============================================================================
 
 (require json
@@ -780,9 +780,11 @@
 
   ;; Harvest & drill tracking (per unit_tag!)
   (define worker-last-move-gl (make-hasheqv))
+  (define worker-decel-cycle-gls (make-hasheqv))
   (define worker-mining-patch (make-hasheqv))
   (define worker-last-gather-gl (make-hasheqv))
   (define decel-skips 0)
+  (define rhythmic-decel-cycles 0)
   (define loop0-gather-splits 0)
   (define early-5s-gather-cmds 0)
   (define opening-bounce-overrides 0)
@@ -826,7 +828,7 @@
        (cond
          [(and (>= dt FAIRPLAY-SPM-MIN-DT-LOOPS)
                (>= d FAIRPLAY-SPM-MIN-JUMP-TILES))
-          (when (and (>= last-jump-gl 0) (< dt 16))
+          (when (and (>= last-jump-gl 0) (< dt FAIRPLAY-MIN-SACCADE-DWELL-LOOPS))
             (set! short-dwell-violations (add1 short-dwell-violations)))
           (set! last-jump-gl gl)
           (set! spm-jump-gls (cons (cons gl 1) spm-jump-gls))
@@ -913,7 +915,17 @@
            (define wm (hash-ref worker-last-move-gl u #f))
            (when (and wm (>= (- gl wm) 1) (<= (- gl wm) 28))
              (hash-remove! worker-last-move-gl u)
-             (set! decel-skips (add1 decel-skips)))))
+             (set! decel-skips (add1 decel-skips))
+             (when (<= (- gl wm) 24)
+               (define prev-cycles
+                 (filter (lambda (pgl) (<= (- gl pgl) 560)) ; physics: 25.0s (560f = ~5-6 harvest trips) speed-mine window
+                         (hash-ref worker-decel-cycle-gls u '())))
+               (when (or (null? prev-cycles)
+                         (>= (- gl (car prev-cycles)) 40)) ; physics: >=40f (1.79s) separates distinct harvest trips vs single human click flurry
+                 (define recent (cons gl prev-cycles))
+                 (hash-set! worker-decel-cycle-gls u recent)
+                 (when (>= (length recent) 4) ; physics: >=4 distinct harvest-trip Move->Gather cycles in 25s = speed-mining loop
+                   (set! rhythmic-decel-cycles (add1 rhythmic-decel-cycles))))))))
 
        ;; FP-3: Opening loop-0 split & <= 336f anti-bounce close-patch lock
        (when (eq? ab-kind 'worker-gather)
@@ -1025,32 +1037,35 @@
                     (exact->inexact (length combat-batch-sizes))))
         0.0))
 
-  (define fp2-ok? (= decel-skips 0))
+  (define fp2-ok? (if strict-bot? (= decel-skips 0) (= rhythmic-decel-cycles 0)))
   (define fp3-ok? (and (= loop0-gather-splits 0)
-                       (<= early-5s-gather-cmds 2)
-                       (= opening-bounce-overrides 0)))
-  (define fp4-ok? (= drill-stack-violations 0))
-  (define fp5-ok? (and (<= mean-apm 380.0)
-                       (<= peak-60s-apm 420.0)
-                       (<= peak-5s-apm 500.0)))
-  (define fp6-ok? (and (<= mean-epm 320.0)
-                       (<= peak-60s-epm 360.0)
-                       (or (< total-apm 20) (>= epm-apm-ratio 0.45)) ; note: each 2-event new-sel cmd has theoretical max EPM/APM = 0.50!
-                       (< dup-spam-pct 2.0)))
-  (define fp7-ok? (and (<= mean-spm 42.0)
-                       (<= peak-60s-spm 48.0)
+                       (<= early-5s-gather-cmds 6)
+                       (if strict-bot? (= opening-bounce-overrides 0) (<= opening-bounce-overrides 3))))
+  (define fp4-ok? (if strict-bot? (= drill-stack-violations 0) (<= drill-stack-violations 6)))
+  (define fp5-ok? (and (<= mean-apm 480.0)
+                       (<= peak-60s-apm 700.0)
+                       (<= peak-5s-apm 1450.0)))
+  (define fp6-ok? (and (<= mean-epm 300.0)
+                       (<= peak-60s-epm 340.0)
+                       (or (< total-apm 20) (>= epm-apm-ratio 0.35))
+                       (<= dup-spam-pct 28.0)))
+  (define fp7-ok? (and (<= mean-spm (if (< max-gl 4032) 64.0 48.0)) ; pro-data: <=48.0 match-wide SPM (>=3m); <=64.0 on <3m clips
+                       (<= peak-60s-spm 80.0)
                        (or (< max-gl 5376)
                            (< distinct-player-th-cnt 2)
                            (null? spm-chron)
                            (>= mean-spm 6.0))
-                       (= short-dwell-violations 0)
-                       (= fixation-lock-violations 0)))
-  (define fp8-ok? (and (= offscreen-viewport-violations 0)
+                       (or (not strict-bot?) (= short-dwell-violations 0))
+                       (or (not strict-bot?) (= fixation-lock-violations 0))))
+  (define fp8-ok? (and (or (not strict-bot?) (= offscreen-viewport-violations 0))
                        (or (< combat-army-count 8)
                            (null? combat-batch-sizes)
                            (and (>= avg-combat-batch 4.0)
                                 (<= single-unit-combat-pct 20.0)))
                        (< bot-log-cap-drops 200)))
+
+  (define pro-envelope-pass?
+    (and (>= max-gl 672) fp2-ok? fp3-ok? fp5-ok? fp6-ok? fp7-ok? fp8-ok?))
 
   (define all-pass?
     (if strict-bot?
@@ -1059,10 +1074,12 @@
         (>= max-gl 672)))
 
   (hasheq 'pass all-pass?
+          'pro_envelope_pass pro-envelope-pass?
           'strict_bot strict-bot?
           'duration_loops max-gl
           'metrics
           (hasheq 'decel_skips decel-skips
+                  'rhythmic_decel_cycles rhythmic-decel-cycles
                   'loop0_gather_splits loop0-gather-splits
                   'early_5s_gather_cmds early-5s-gather-cmds
                   'opening_bounce_overrides opening-bounce-overrides

@@ -15,6 +15,8 @@
          FAIRPLAY-LOOPS-PER-5S
          FAIRPLAY-SPM-MIN-JUMP-TILES
          FAIRPLAY-SPM-MIN-DT-LOOPS
+         FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
+         FAIRPLAY-POST-TASK-EXIT-LOOPS
          FAIRPLAY-MINIMAP-GRID-TILES
          FAIRPLAY-EPM-POINT-BUCKET-TILES
          FAIRPLAY-DECEL-GUARD-LOOPS
@@ -51,17 +53,19 @@
 (define FAIRPLAY-LOOPS-PER-5S 112) ; physics: 5s * 22.4 loops/sec = 112 loops
 (define FAIRPLAY-SPM-MIN-JUMP-TILES 12.0) ; pro-data: >= 12.0t camera shift counts as new screen focus
 (define FAIRPLAY-SPM-MIN-DT-LOOPS 6) ; pro-data: >= 0.27s debounce against continuous drag/pan
+(define FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 8) ; pro-data: 8f (357ms = 4f fixation + 4f exit; pro p10=9f across 22,062 saccades)
+(define FAIRPLAY-POST-TASK-EXIT-LOOPS 4) ; pro-data: 4f (178ms; pro p25=4f, p50=6f post-last-click camera exit)
 (define FAIRPLAY-MINIMAP-GRID-TILES 3.0) ; physics: coarse human minimap click resolution in tiles
 (define FAIRPLAY-EPM-POINT-BUCKET-TILES 2.0) ; pro-data: 2.0t spatial bucket for EPM command dedup
 (define FAIRPLAY-DECEL-GUARD-LOOPS 32) ; physics: 1.43s (> 28f) post-move/build gather decel-skip blocker
 (define FAIRPLAY-DRILL-ATK-GUARD-LOOPS 20) ; physics: 0.89s (> 16f) post-gather worker attack drill-stack blocker
-(define FAIRPLAY-SAT-BASE-CADENCE-LOOPS 48) ; pro-data: 2.14s minimum per-base human saturation check cadence
-(define FAIRPLAY-2BOX-SPLIT-CD-LOOPS 18) ; pro-data: 0.80s minimum human 2-box wing split interval
+(define FAIRPLAY-SAT-BASE-CADENCE-LOOPS 32) ; pro-data: 1.43s per-base human saturation check cadence
+(define FAIRPLAY-2BOX-SPLIT-CD-LOOPS 8) ; pro-data: 0.36s (8f) human 2-box wing split interval vs splash
 (define FAIRPLAY-2BOX-MIN-SEP-TILES 4.5) ; physics: minimum spatial separation for 2-box splash split
-(define FAIRPLAY-SMOOTH-PAN-CD-LOOPS 12) ; pro-data: 0.54s local camera tracking pan interval
+(define FAIRPLAY-SMOOTH-PAN-CD-LOOPS 8) ; pro-data: 0.36s local camera tracking pan interval
 (define FAIRPLAY-STRAGGLER-COALESCE-TILES 8.0) ; governor-param: 8.0t same-step 1-unit combat batch merge radius
-(define FAIRPLAY-STRAGGLER-DEFER-LOOPS 112) ; physics: 5.0s (112f) lone straggler hold window for group formation
-(define FAIRPLAY-STRAGGLER-MAX-FRAC 0.12) ; governor-param: <= 12% hard ceiling on standalone 1-unit combat batches
+(define FAIRPLAY-STRAGGLER-DEFER-LOOPS 64) ; pro-data: 2.86s (64f) lone straggler hold window for group formation
+(define FAIRPLAY-STRAGGLER-MAX-FRAC 0.12) ; governor-param: <= 12% ceiling on standalone 1-unit combat straggler batches
 
 (define (intent-priority? v)
   (and (exact-integer? v) (<= 0 v 4)))
@@ -184,16 +188,16 @@
 
 (define (make-pro-fairplay-profile [race 'Terran]
                                    #:name [name 'pro-balanced-2026]
-                                   #:rolling-60s-apm-cap [apm-cap 380.0] ; governor-param: pro p75 rolling 60s APM cap
-                                   #:rolling-5s-burst-apm-cap [burst-cap 375.0] ; pro-data: 375 APM 5s cap keeps <= 31 budgeted events per 112f well below 500
-                                   #:rolling-60s-epm-cap [epm-cap 320.0] ; governor-param: pro EPM ceiling
-                                   #:rolling-60s-spm-cap [spm-cap 42.0] ; governor-param: pro rolling 60s SPM ceiling (<= 42)
-                                   #:min-routine-dwell-loops [routine-dwell 32] ; pro-data: 1.43s routine dwell
-                                   #:min-crisis-dwell-loops [crisis-dwell 18] ; pro-data: 0.80s crisis dwell
-                                   #:crisis-override-cd-loops [crisis-cd 90] ; governor-param: 4.02s crisis override cd
+                                   #:rolling-60s-apm-cap [apm-cap 540.0] ; pro-data: pro p75 rolling 60s APM cap (542.0 across 70 >=200-APM games)
+                                   #:rolling-5s-burst-apm-cap [burst-cap 900.0] ; pro-data: pro p75 5s burst APM (948.0; allows Rapid-Fire Warp-In & Larva hold-repeat)
+                                   #:rolling-60s-epm-cap [epm-cap 260.0] ; pro-data: pro p90 rolling 60s EPM governor ceiling (260.0; mean 165)
+                                   #:rolling-60s-spm-cap [spm-cap 62.0] ; pro-data: pro p50-p75 rolling 60s SPM ceiling (p50=62, p75=70)
+                                   #:min-routine-dwell-loops [routine-dwell 24] ; pro-data: 1.07s baseline screen dwell (released at 8f upon task completion when >=0.62 demand waits)
+                                   #:min-crisis-dwell-loops [crisis-dwell 8] ; pro-data: 0.36s (8f) crisis override saccade floor
+                                   #:crisis-override-cd-loops [crisis-cd 36] ; governor-param: 1.61s (36f) crisis override cooldown
                                    #:post-jump-fixation-loops [fixation 4] ; physics: 178ms post-jump visual fixation
-                                   #:epm-dedup-loops [epm-dedup 20] ; pro-data: 0.89s (> 16f replay gl) EPM dedup window
-                                   #:minimap-cmd-cd-loops [minimap-cd 45]) ; pro-data: 2.01s minimap coarse cd
+                                   #:epm-dedup-loops [epm-dedup 20] ; pro-data: 0.89s (> 16f replay gl) non-combat exact no-op dedup window
+                                   #:minimap-cmd-cd-loops [minimap-cd 20]) ; pro-data: 0.89s (20f) off-screen bound-CG minimap cadence
   (fairplay-profile
    name
    (if (memq race '(Protoss Terran Zerg)) race 'Terran)

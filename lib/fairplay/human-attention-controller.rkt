@@ -63,7 +63,7 @@
 (define OWN-READY-TH-SAFE-GATHER-RADIUS 14.0) ; physics: allow mining within 14.0t of own completed landed TH
 (define UNBOUND-MACRO-SYNC-SALIENCE 0.72) ; governor-param: salience for unbound TownHall/unit bind glance
 (define UNBOUND-PRODUCER-SYNC-SALIENCE 0.89) ; governor-param: elevated salience when completed producer/tech structure is unbound
-(define UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS 12) ; pro-data: 12f (0.54s) bind glance request dwell (>=16f saccade floor in scheduler)
+(define UNBOUND-MACRO-SYNC-MIN-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) bind glance request dwell (4f fixation + 4f exit)
 (define UNBOUND-SYNC-CLUSTER-RADIUS-TILES 10.0) ; physics: <=10.0t co-screen cluster radius around centroid inside 24x18 viewport
 (define PER-BASE-MACRO-ABILITY-SALIENCE 0.84) ; governor-param: P1 per-base Inject/MULE/Chrono/Rally glance salience
 (define PER-BASE-MACRO-ABILITY-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) fast per-base macro ability glance min-dwell
@@ -836,13 +836,14 @@
      (detectors-support . 7)
      (siege-line . 7)
      (worker-scout . 9)
+     (watchtower-scout . 9)
      (recon-scout . 9))))
 
 (define (attention-feedback->tactical-budget fb [assigned-cgs DEFAULT-SQUAD-CG-MAP])
   (define fix? (attention-feedback-fixation-ready? fb))
   (define step-ev (attention-feedback-apm-step-budget-events fb))
-  (define max-on (if fix? (min 6 (quotient step-ev 2)) 0)) ; governor-param: <= 6 batched squad cmds/step
-  (define max-off (min 2 (quotient step-ev 4))) ; governor-param: <= 2 coarse minimap cmds/step
+  (define max-on (if fix? (min 6 (quotient step-ev 2)) 0)) ; pro-data: <= 6 batched on-screen squad/caster/focus cmds/step (<= 1,800 APM instantaneous, <8ms step budget)
+  (define max-off (min 3 (quotient step-ev 3))) ; pro-data: <= 3 coarse minimap multiprong/convoy cmds/step
   (fairplay-tactical-budget
    (attention-feedback-frame fb)
    (attention-feedback-cam-x fb)
@@ -1554,6 +1555,7 @@
   (define routine-dwell (fairplay-profile-min-routine-dwell-loops prof))
 
   ;; 1. Sync legal on-screen control groups at pre-step camera when fixated
+  (define pre-bound-cnt (selection-batcher-bound-tag-count sb))
   (define cam-x0 (camera-scheduler-cam-x sched))
   (define cam-y0 (camera-scheduler-cam-y sched))
   (define fix0? (camera-scheduler-fixation-ready? sched prof frame))
@@ -1857,7 +1859,7 @@
                     (set-member? post-bound-combat-tags-set t))))
            (define is-shift-queue-route-it?
              (and (intent-cmd-queue? it-mc)
-                  (memq mc-grp '(recon-scout worker-scout harass-prong harass-prong-a harass-prong-b))))
+                  (memq mc-grp '(recon-scout watchtower-scout worker-scout harass-prong harass-prong-a harass-prong-b))))
            (cond
              ;; On-screen & fixated: execute at full viewport precision
              [(and fix-now? (in-fairplay-viewport? eff-cam-x eff-cam-y tx ty))
@@ -1890,6 +1892,7 @@
          (define in-vp?
            (and fix-now?
                 has-xy?
+                (in-fairplay-viewport? cam-x0 cam-y0 ax ay) ; physics: SC2 stamps ECmd at pre-pan cam-x0/cam-y0 (obs+1 before obs+2 ECameraUpdate)
                 (if (and (not is-gather-it?)
                          (eq? (intent-cmd-target-kind it) 'unit)
                          (> (intent-cmd-target-unit-tag it) 0))
@@ -1990,8 +1993,32 @@
    ctrl (+ (attention-controller-offscreen-queued-count ctrl) offscreen-withheld))
 
   ;; 6. Coalesce into squad/box batches & enforce rolling 60s APM/EPM + 5s burst caps
+  (define pre-budget-deferred (selection-batcher-budget-deferred sb))
   (define wire-cmds
     (step-selection-batcher! sb prof fp frame (reverse locality-admitted)))
+  (define step-budget-deferred?
+    (> (selection-batcher-budget-deferred sb) pre-budget-deferred))
+  (define newly-bound-onscreen?
+    (> (selection-batcher-bound-tag-count sb) pre-bound-cnt))
+  (define emitted-onscreen-cmd?
+    (for/or ([cmd (in-list wire-cmds)])
+      (and (fairplay-unit-cmd? cmd)
+           (let ([ab-id (fairplay-unit-cmd-ability-id cmd)]
+                 [tk (fairplay-unit-cmd-target-kind cmd)])
+             (or (eq? (classify-ability-locality ab-id tk) 'viewport-screen)
+                 (and (eq? tk 'point)
+                      (in-fairplay-viewport? eff-cam-x eff-cam-y
+                                             (fairplay-unit-cmd-target-x cmd)
+                                             (fairplay-unit-cmd-target-y cmd))))))))
+  (define has-deferred-onscreen-viewport-it?
+    (and step-budget-deferred?
+         (for/or ([it (in-list locality-admitted)])
+           (eq? (effective-intent-locality it) 'viewport-screen))))
+  (camera-scheduler-notify-screen-status!
+   sched frame
+   #:fixated? (and fix-now? (not wire-cam))
+   #:has-pending-onscreen-work? (or (and wire-cam #t) has-deferred-onscreen-viewport-it?)
+   #:did-onscreen-work? (or newly-bound-onscreen? emitted-onscreen-cmd?))
   (define emitted-sigs (wire-cmds->emitted-cmd-sigs wire-cmds))
   (for ([cmd (in-list wire-cmds)]
         #:when (and (fairplay-unit-cmd? cmd)

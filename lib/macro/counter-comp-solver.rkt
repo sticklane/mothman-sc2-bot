@@ -13621,10 +13621,15 @@
       (or (memq 'zerg-ground-armor-1 r-upgs) (memq 'zerg-ground-armor-1 p-upgs)))
     (define zerg-arm2-started?
       (or (memq 'zerg-ground-armor-2 r-upgs) (memq 'zerg-ground-armor-2 p-upgs)))
+    (define ally-air-sup-s5 (if (eq? race 'Zerg) (ally-air-combat-supply race units) 0.0))
+    (define zerg-air-upg-yield?
+      (and (>= air-share 0.35) ; physics: >= 35% enemy air share
+           (or (>= ally-air-sup-s5 6.0) ; physics: >= 6.0 live allied flyer supply justifies yielding Evo to Spire
+               (< z-live-missile-s5 16.0)))) ; physics: >= 16.0 live ground Missile supply keeps open Evo #1 when <6.0 flyer supply exists
     (define zerg-plus12-pair-unstarted?
       (and (eq? race 'Zerg)
            (not (eq? enemy-race 'Zerg))
-           (< air-share 0.35) ; physics: < 35% enemy air share
+           (not zerg-air-upg-yield?)
            (or (and (>= t-bases 3)
                     (or (> zerg-open-evo-slots 0)
                         (>= (count-equivalent-structures tot 'evolution-chamber) 2))
@@ -13632,7 +13637,6 @@
                (and (> (count-equivalent-structures tot 'lair) 0)
                     (or (and zerg-any-wep1-started? (not zerg-any-wep2-started?))
                         (and zerg-arm1-started? (not zerg-arm2-started?)))))))
-    (define ally-air-sup-s5 (if (eq? race 'Zerg) (ally-air-combat-supply race units) 0.0))
     (define (zerg-evo-scaling-bonus up)
       (+ (cond
            [(and ready-rbay-thermal-lance-uncond?
@@ -13711,7 +13715,7 @@
                      (or (and (eq? up 'zerg-melee-weapons-3) (memq 'zerg-melee-weapons-2 r-upgs))
                          (and (eq? up 'zerg-missile-weapons-3) (memq 'zerg-missile-weapons-2 r-upgs))
                          (and (eq? up 'zerg-ground-armor-3) (memq 'zerg-ground-armor-2 r-upgs))))
-                (if (>= air-share 0.35) 140.0 2150.0)] ; governor-param: finish active +2 -> +3 Hive track before starting brand-new +1 track
+                (if zerg-air-upg-yield? 140.0 2150.0)] ; governor-param: finish active +2 -> +3 Hive track before starting brand-new +1 track
                [(and (or z-missile-dominant-s5?
                          (and (or (memq 'zerg-missile-weapons-1 r-upgs)
                                   (memq 'zerg-missile-weapons-1 p-upgs))
@@ -13726,9 +13730,9 @@
                 0.0] ; physics: finish active Melee +2 & Armor +2 before starting 2nd Missile track
                [(and z-missile-dominant-s5?
                      (memq up '(zerg-missile-weapons-1 zerg-missile-weapons-2 zerg-missile-weapons-3)))
-                (if (>= air-share 0.35) 120.0 1650.0)] ; governor-param: rank Zerg Missile weapons strictly #1 when Missile supply dominates
+                (if zerg-air-upg-yield? 120.0 1650.0)] ; governor-param: rank Zerg Missile weapons strictly #1 when Missile supply dominates
                [else
-                (if (>= air-share 0.35) 45.0 1400.0)]) ; governor-param: keep open/handoff Evolution Chambers #1 in candidate-upgs across all ground matchups
+                (if zerg-air-upg-yield? 45.0 1400.0)]) ; governor-param: keep open/handoff Evolution Chambers #1 in candidate-upgs across all ground matchups
              0.0)
          (if (and (eq? race 'Zerg)
                   (> (+ (ledger-open-slot-count ledger 'spire)

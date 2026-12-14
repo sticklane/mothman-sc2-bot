@@ -793,8 +793,8 @@
                  (macro-step-input-open-slots input)
                  (macro-step-input-physical-refusals input)
                  (and sum (opponent-world-summary-confirmed-bases sum))
-                 (and sum (quotient (max 0 (inexact->exact (round (opponent-world-summary-believed-total-army-value sum)))) 50)) ; physics: 50v (1-Marine) OWM army value quantization
-                 (and sum (inexact->exact (round (opponent-world-summary-believed-total-army-supply sum))))
+                 (and sum (quotient (max 0 (inexact->exact (round (opponent-world-summary-believed-total-army-value sum)))) 150)) ; physics: 150v OWM passive-drift quantization bucket
+                 (and sum (quotient (max 0 (inexact->exact (round (opponent-world-summary-believed-total-army-supply sum)))) 4)) ; physics: 4-supply OWM passive-drift quantization bucket
                  (and sum (opponent-world-summary-known-unit-counts sum))
                  (and sum (opponent-world-summary-known-bldg-counts sum))
                  (and (frame-perception? fp) (frame-perception-enemy-counts fp))
@@ -822,18 +822,17 @@
                       (= (quotient cur-min-in 25) (quotient c-min 25)) ; sc2-constant: all SC2 unit/structure/upgrade costs are multiples of 25M
                       (= (quotient cur-gas-in 25) (quotient c-gas 25)))] ; sc2-constant: all SC2 Vespene costs are multiples of 25G
                 [high-bank-subtick?
-                 (and (<= 1 df 12) ; governor-param: <= 12f (0.54s) single-step high-bank reuse between fresh macro sweeps
-                      (= c-hits 0) ; governor-param: at most 1 sub-tick reuse before fresh evaluation
+                 (and (<= 1 df 12) ; governor-param: <= 12f (0.54s) high-bank sub-tick reuse between fresh macro sweeps
+                      (< c-hits 3) ; governor-param: <= 3 sub-tick hits (3x4f = 12f) before fresh evaluation
                       (or (null? (macro-step-output-orders c-out))
-                          (and (<= df 8) ; governor-param: <= 8f (0.36s) single-step high-bank reuse when open-slots & counts are identical
-                               (andmap (lambda (o) (not (memq (macro-order-kind o) '(train morph morph-unit morph-unit-batch))))
-                                       (macro-step-output-orders c-out))))
-                      (>= c-min 1500) ; physics: >= 1500M surplus bank exceeds all SC2 unit/structure/upgrade costs
-                      (>= c-gas 900)  ; physics: >= 900G surplus bank exceeds all SC2 Vespene thresholds
-                      (or (>= c-min 1800) (< cur-min-in 1800)) ; physics: never straddle 1800M dual-expand surge threshold
-                      (<= 0 (- cur-min-in c-min) 200) ; physics: <= 200M <=12f passive multi-base harvest tick
-                      (<= 0 (- cur-gas-in c-gas) 100))]) ; physics: <= 100G <=12f passive multi-base harvest tick
-           (and (or (and exact-bank? (<= 1 df 24) (< c-hits 3)) ; governor-param: <= 24f (1.07s) / <= 3 hits exact-state 3-slot LRU reuse
+                          (<= df 12)) ; governor-param: <= 12f (0.54s) high-bank reuse when open-slots, larva & unit-counts in step-memo-sig are identical
+                      (>= (min c-min cur-min-in) 1500) ; physics: >= 1500M surplus bank exceeds all SC2 unit/structure/upgrade costs
+                      (>= (min c-gas cur-gas-in) 900)  ; physics: >= 900G surplus bank exceeds all SC2 Vespene thresholds
+                      (or (and (>= c-min 1800) (>= cur-min-in 1800))
+                          (and (< c-min 1800) (< cur-min-in 1800))) ; physics: never straddle 1800M dual-expand surge threshold
+                      (<= (abs (- cur-min-in c-min)) 500) ; physics: <= 500M <=12f ledger/harvest bank delta above 1500M/1800M threshold
+                      (<= (abs (- cur-gas-in c-gas)) 350))]) ; physics: <= 350G <=12f ledger/harvest bank delta above 900G threshold
+           (and (or (and exact-bank? (<= 1 df 24) (< c-hits 6)) ; governor-param: <= 24f (1.07s) / <= 6x4f hits exact-state 3-slot LRU reuse
                     same-25-cost-lattice?
                     high-bank-subtick?)
                 (equal? step-memo-sig c-sig)))))

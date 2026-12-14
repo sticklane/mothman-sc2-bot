@@ -7617,13 +7617,16 @@
 ;; Zerg Pro SimCity (Mineral-Pocket tech tuck, Natural/Third choke Evo/Roach semi-wall, Spine behind semi-wall).
 ;; Enforces hard `footprint-on-creep?` (`creep-ref`) for all non-Hatchery/non-Extractor Zerg structures,
 ;; falling back from uncrept Natural/3rd choke to crept Main/Natural/Hatchery rings so Zerg never builds off-creep.
+(define *zerg-pocket-cands-cache* (make-hash))
+
 (define (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                 ally-bldgs phys-aabbs addon-aabbs res-aabbs exp-pads
                                 min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto])
+                                [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto]
+                                #:res-grid [res-grid-arg #f])
   (define phys-grid (build-aabb-spatial-grid phys-aabbs))
   (define addon-grid (build-aabb-spatial-grid addon-aabbs))
-  (define res-grid (build-aabb-spatial-grid res-aabbs))
+  (define res-grid (or res-grid-arg (build-aabb-spatial-grid res-aabbs)))
   (define-values (_has-mins? min-cx min-cy away-ux away-uy _local-mins local-geysers)
     (compute-base-mineral-geometry bx-f by-f min-pts geyser-pts
                                    (/ (- nx-f bx-f) (max 1.0 (dist2d bx-f by-f nx-f ny-f)))
@@ -7759,33 +7762,44 @@
        (define pocket-pts (append (list (cons bx-f by-f) (cons min-cx min-cy)) local-geysers))
        (define pocket-x (/ (for/sum ([p (in-list pocket-pts)]) (car p)) (length pocket-pts)))
        (define pocket-y (/ (for/sum ([p (in-list pocket-pts)]) (cdr p)) (length pocket-pts)))
-       ;; Score and sort purely by lightweight geometry first; validate creep + grid/AABB clearance lazily.
+       ;; Score and sort purely by lightweight geometry first; memoize across identical base geometry.
+       (define pocket-key
+         (list (sc2-odd-footprint-structure? canon)
+               (exact-round (* 2.0 bx-f)) ; physics: 0.5t lattice base X
+               (exact-round (* 2.0 by-f)) ; physics: 0.5t lattice base Y
+               (exact-round (* 2.0 nx-f)) ; physics: 0.5t lattice nat X
+               (exact-round (* 2.0 ny-f)) ; physics: 0.5t lattice nat Y
+               (exact-round (* 2.0 min-cx)) ; physics: 0.5t lattice mineral centroid X
+               (exact-round (* 2.0 min-cy)) ; physics: 0.5t lattice mineral centroid Y
+               (length local-geysers)))
        (define pocket-cands
-         (sort
-          (for*/list ([dx (in-range -11.0 12.0 1.0)]
-                      [dy (in-range -11.0 12.0 1.0)]
-                      #:do [(define sx (snap-fn (+ bx-f dx)))
-                            (define sy (snap-fn (+ by-f dy)))
-                            (define dh (dist2d sx sy bx-f by-f))
-                            (define dot-rear (+ (* (- sx bx-f) rear-ux) (* (- sy by-f) rear-uy)))]
-                      #:when (and (>= dh 4.5) (<= dh 11.5)
-                                  (>= dot-rear -1.5)
-                                  (placement-in-playable-bounds? sx sy)))
-            (define d-min-ctr (dist2d sx sy min-cx min-cy))
-            (define d-geyser
-              (if (null? local-geysers)
-                  (dist2d sx sy pocket-x pocket-y)
-                  (for/fold ([mg +inf.0]) ([g (in-list local-geysers)])
-                    (min mg (dist2d sx sy (car g) (cdr g))))))
-            (define d-nat (dist2d sx sy nx-f ny-f))
-            (define sc
-              (+ (* -2.0 dh)
-                 (* -1.6 (dist2d sx sy pocket-x pocket-y))
-                 (* -0.8 d-min-ctr)
-                 (* -0.8 d-geyser)
-                 (* 0.35 d-nat)))
-            (list sc sx sy))
-          > #:key first))
+         (hash-ref! *zerg-pocket-cands-cache* pocket-key
+                    (lambda ()
+                      (sort
+                       (for*/list ([dx (in-range -11.0 12.0 1.0)]
+                                   [dy (in-range -11.0 12.0 1.0)]
+                                   #:do [(define sx (snap-fn (+ bx-f dx)))
+                                         (define sy (snap-fn (+ by-f dy)))
+                                         (define dh (dist2d sx sy bx-f by-f))
+                                         (define dot-rear (+ (* (- sx bx-f) rear-ux) (* (- sy by-f) rear-uy)))]
+                                   #:when (and (>= dh 4.5) (<= dh 11.5)
+                                               (>= dot-rear -1.5)
+                                               (placement-in-playable-bounds? sx sy)))
+                         (define d-min-ctr (dist2d sx sy min-cx min-cy))
+                         (define d-geyser
+                           (if (null? local-geysers)
+                               (dist2d sx sy pocket-x pocket-y)
+                               (for/fold ([mg +inf.0]) ([g (in-list local-geysers)])
+                                 (min mg (dist2d sx sy (car g) (cdr g))))))
+                         (define d-nat (dist2d sx sy nx-f ny-f))
+                         (define sc
+                           (+ (* -2.0 dh)
+                              (* -1.6 (dist2d sx sy pocket-x pocket-y))
+                              (* -0.8 d-min-ctr)
+                              (* -0.8 d-geyser)
+                              (* 0.35 d-nat)))
+                         (list sc sx sy))
+                       > #:key first))))
        (or (for/first ([cand (in-list pocket-cands)]
                        #:do [(define sx (second cand))
                              (define sy (third cand))]
@@ -8735,7 +8749,8 @@
           (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f
                                   ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                   min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
-                                  map-grids enemy-race placement-dir)])]))
+                                  map-grids enemy-race placement-dir
+                                  #:res-grid cached-res-grid)])]))
   (define outer-th-legal-exempt?
     (and outer-static-or-power-sym?
          (real? rx0) (real? ry0)

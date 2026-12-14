@@ -140,7 +140,7 @@
 (define FRAGILE-FLYER-AA-RETREAT-RADIUS 11.0) ; physics: <=11.0t enemy AA retreat trigger for detectors/casters
 (define FRAGILE-FLYER-ESCAPE-STEP-TILES 12.0) ; physics: 12.0t retreat step away from <=11.0t enemy AA or HP loss
 (define OFFSCREEN-MINIMAP-GRID 3.0)          ; pro-data: 3.0t coarse minimap click quantization
-(define OFFSCREEN-DETECTOR-CD-FRAMES 45)     ; pro-data: 45f (2.01s) off-screen minimap command cooldown
+(define OFFSCREEN-DETECTOR-CD-FRAMES 20)     ; pro-data: 20f (0.89s) off-screen minimap command cadence
 (define DEPOT-WORKER-RUSH-MIN-COUNT 3)       ; pro-data: >=3 enemy workers = worker rush; ignore 1-2 passive scouts
 (define KINEMATIC-WATCHDOG-TARGET-MIN-DIST 4.5) ; physics: >4.5t remaining distance to order target
 (define KINEMATIC-WATCHDOG-MIN-PROGRESS-TILES 1.75) ; physics: <1.75t displacement marks wedged unit
@@ -2821,7 +2821,7 @@
                    [(and tr-cg-ok? (> (rem-off-batches-fn) 0))
                     (define qtx (quantize-minimap raw-dtx))
                     (define qty (quantize-minimap raw-dty))
-                    (define off-cd (if (eq? dreason 'raid-evac-escape-home) 16 45)) ; pro-data: 16f evac vs 45f routine offscreen cadence
+                    (define off-cd (if (eq? dreason 'raid-evac-escape-home) 16 20)) ; pro-data: 16f evac vs 20f routine offscreen cadence
                     (define prev-mf (hash-ref mode-ht-a0 (cons tr-id 'offscreen-tr-move) -9999))
                     (when (and (>= (- frame prev-mf) off-cd)
                                (fl>= (dist2d trx try qtx qty) 2.5)
@@ -3065,7 +3065,7 @@
                       (define qtx (quantize-minimap ftx))
                       (define qty (quantize-minimap fty))
                       (define prev-sf (hash-ref mode-ht-a0 (cons sp-id 'nydus-spotter-move) -9999))
-                      (when (>= (- frame prev-sf) 45) ; pro-data: 45f offscreen spotter minimap cadence
+                      (when (>= (- frame prev-sf) 20) ; pro-data: 20f offscreen spotter minimap cadence
                         (when (emit-batch!
                                (tactical-command-batch sp-sid 'control-group #f
                                                        'batch-move 'move
@@ -3290,17 +3290,15 @@
          acc]
         [else
          (define-values (qx qy) (uh-xy qu cam-x cam-y))
-         (define urgent-transfuse-ally?
-           (for/or ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) qx qy 10.0))]) ; physics: 7.0t Transfuse + 3.0t step
-             (define au (fp-entry-unit ae))
-             (and (hash? au)
-                  (not (= (uh-tag au) qid))
-                  (let* ([hp (to-fl (hash-ref au 'hp 100.0) 100.0)]
-                         [mhp (flmax 1.0 (to-fl (hash-ref au 'max-hp hp) hp))])
-                    (and (fl>= (fl- mhp hp) 50.0) (fl< (fl/ hp mhp) 0.72))))))
          (if (and (point-in-budget-viewport? budget qx qy)
                   (or (not (memv qid inject-queen-tags))
-                      urgent-transfuse-ally?))
+                      (for/or ([ae (in-list (fp-grid-query-radius (frame-perception-ally-all-grid fp) qx qy 10.0))]) ; physics: 7.0t Transfuse + 3.0t step
+                        (define au (fp-entry-unit ae))
+                        (and (hash? au)
+                             (not (= (uh-tag au) qid))
+                             (let* ([hp (to-fl (hash-ref au 'hp 100.0) 100.0)]
+                                    [mhp (flmax 1.0 (to-fl (hash-ref au 'max-hp hp) hp))])
+                               (and (fl>= (fl- mhp hp) 50.0) (fl< (fl/ hp mhp) 0.72)))))))
              (begin (hash-set! seen-onscreen qid #t) (cons qu acc))
              acc)])))
   ;; Augment onscreen-units with viewport-visible held Vipers, Sentries, & Bile-ready Ravagers
@@ -4837,7 +4835,7 @@
              [(or (not enemy-threat-in-24t?) (<= total-sq-tanks 1))
               (map uh-tag commit-oor-160-tanks)]
              [(<= cover-slots-60 0) '()] ; W62-P0-3B: keep >=60% of Tank line sieged (<=40% simultaneous unsieges)
-             [(< (- frame (hash-ref mode-last-ht 'commit-oor-leapfrog-last-f -9999)) 96) '()] ; pro-data: 96f leapfrog wave cadence
+             [(< (- frame (hash-ref mode-last-ht 'commit-oor-leapfrog-last-f -9999)) 96) '()] ; physics: 96f leapfrog wave cadence lets wave-1 Tanks re-siege before wave-2 unsieges
              [else
               (define rear-sorted
                 (sort commit-oor-160-tanks >

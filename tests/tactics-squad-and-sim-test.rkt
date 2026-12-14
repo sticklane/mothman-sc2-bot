@@ -297,10 +297,10 @@
       (list (tactical-command-batch 'main-army 'viewport-box #t 'batch-ability-no-target 'archon-warp '(101 103 104) 0 #f #f #f))))))
 
 ;; -----------------------------------------------------------------------------
-;; 3. Human-Cadence Batching: 45f/3.0t Off-Screen & 2-Cohort On-Screen Micro
+;; 3. Human-Cadence Batching: 20f/3.0t Off-Screen & 2-Cohort On-Screen Micro
 ;; -----------------------------------------------------------------------------
 
-(test-case "Off-screen squads obey 45f cooldown, 3.0t minimap grid & zero targeted micro"
+(test-case "Off-screen squads obey 20f cooldown, 3.0t minimap grid & zero targeted micro"
   (define eng (make-tactics-engine-state))
   (define marines
     (for/list ([i (in-range 8)]) (mk-unit (+ 10 i) 'marine (+ 80.0 (* 0.4 i)) 80.0)))
@@ -324,11 +324,17 @@
                          (* 3.0 (round (/ (tactical-command-batch-target-x cmd1) 3.0)))))
                  1e-6))
 
-  ;; Frame 120 (only 20f < 45f elapsed): MUST emit 0 off-screen commands
-  (define fp-f120 (build-frame-perception 120 marines '() (list (mk-unit 90 'roach 95.0 95.0)) '()))
-  (define b-off2 (struct-copy fairplay-tactical-budget b-off1 [frame 120]))
-  (define r2 (step-tactics-engine! eng fp-f120 #f #f b-off2 #f))
-  (check-equal? (length (tactics-step-result-command-batches r2)) 0))
+  ;; Frame 112 (only 12f < 20f elapsed): MUST emit 0 off-screen commands
+  (define fp-f112 (build-frame-perception 112 marines '() (list (mk-unit 90 'roach 95.0 95.0)) '()))
+  (define b-off2 (struct-copy fairplay-tactical-budget b-off1 [frame 112]))
+  (define r2 (step-tactics-engine! eng fp-f112 #f #f b-off2 #f))
+  (check-equal? (length (tactics-step-result-command-batches r2)) 0)
+
+  ;; Frame 120 (20f >= 20f elapsed): off-screen minimap cadence unlocks cleanly
+  (define fp-f120 (build-frame-perception 120 marines '() (list (mk-unit 90 'roach 99.0 99.0)) '()))
+  (define b-off3 (struct-copy fairplay-tactical-budget b-off1 [frame 120]))
+  (define r3 (step-tactics-engine! eng fp-f120 #f #f b-off3 #f))
+  (check-equal? (length (tactics-step-result-command-batches r3)) 1))
 
 (test-case "On-screen fixated squad batches Stim + 2-cohort stutter-step + AoE split + 2-tag Archon"
   (define eng (make-tactics-engine-state))

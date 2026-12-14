@@ -77,10 +77,10 @@
 ;; 1. Constants (Physics, Pro-Data & Governor Parameters)
 ;; -----------------------------------------------------------------------------
 
-(define OFFSCREEN-SQUAD-CADENCE-FRAMES 45) ; pro-data: 45f (2.01s) off-screen minimap command cooldown
+(define OFFSCREEN-SQUAD-CADENCE-FRAMES 20) ; pro-data: 20f (0.89s) off-screen minimap command cadence
 (define OFFSCREEN-URGENT-RETREAT-CADENCE-FRAMES 16) ; physics: 16f (0.71s) urgent off-screen retreat minimap cadence
 (define OFFSCREEN-MINIMAP-GRID-TILES 3.0)  ; pro-data: 3.0t minimap click coordinate quantization
-(define ONSCREEN-MICRO-BEAT-FRAMES 6)      ; pro-data: 6f (268ms) human group stutter-step cadence
+(define ONSCREEN-MICRO-BEAT-FRAMES 6)      ; physics: 6f (268ms) human micro beat > 3.74..5.5f SC2 weapon damage_point prevents cancelling active shots
 (define READY-COOLDOWN-MAX-FRAMES 5.5)     ; physics: <= 5.5f (0.25s) remaining weapon cooldown enters ready cohort
 (define VIKING-AIR-KITE-MIN-CD-FRAMES 6.0) ; physics: >= 6.0f remaining cooldown steps back (22.4f Viking air cycle)
 (define VIKING-AIR-KITE-STANDOFF-TILES 8.5) ; physics: 8.5t air-kite standoff inside 9.0t Viking AA range, outside 6.0t BC/VR/Corruptor/Banshee
@@ -196,7 +196,7 @@
 (define AIR-ONLY-HAZARD-SYMS
   (hasheq 'parasitic-bomb #t))
 
-(define HAZARD-SPLIT-DEBOUNCE-FRAMES 18)   ; pro-data: 18f 2-box hazard split debounce prevents T+4 collapse
+(define HAZARD-SPLIT-DEBOUNCE-FRAMES 8)    ; pro-data: 8f 2-box hazard split debounce aligned with FAIRPLAY-2BOX-SPLIT-CD-LOOPS
 (define HAZARD-NEW-AOE-RESPLIT-FRAMES 6)   ; pro-data: <=6f fast re-split when a distinct new AoE lands on units
 (define APPROACH-CAST-PROTECT-FRAMES 24)   ; pro-data: <= 24f (~1.07s) approach-cast order protection window
 (define SQUAD-HAZARD-SPLIT-TABLE (make-weak-hasheq))
@@ -1048,6 +1048,8 @@
            (cond
              [(and (eq? sid 'home-defense) home-under-breach?)
               (cond
+                [(and (fl> edist 28.0) (null? hazards)) ; physics: >28.0t away marching home across empty map -- never lock 1.08 crisis camera on empty transit
+                 (values cx cy 0.52 #f 16)] ; governor-param: 0.52 peacetime march salience yields camera to breached TownHall
                 [high-stakes-caster-or-val?
                  (values cx cy 1.14 #t 36)] ; governor-param: 1.14 / 36f high-stakes home battle protects 112f crisis dwell
                 [hd-local-intercept-glance?
@@ -1085,7 +1087,7 @@
          (define base-reqs
            (if (and (eq? sid 'reinforce-staging)
                     (not live-contact-crisis?)
-                    (< (- frame (hash-ref stranded-cam-last-ht 'reinforce-peacetime-cam -9999)) 72)) ; pro-data: 72f (3.2s) peacetime reinforce-staging glance cooldown prevents redundant SPM churn
+                    (< (- frame (hash-ref stranded-cam-last-ht 'reinforce-peacetime-cam -9999)) 40)) ; pro-data: 40f (1.8s) peacetime reinforce-staging glance cooldown prevents redundant SPM churn
                reqs
                (begin
                  (when (and (eq? sid 'reinforce-staging) (not live-contact-crisis?))
@@ -1350,11 +1352,32 @@
                          (camera-salience-request 'home-defense dx0 dy0
                                                   (if enemy-near-door? 0.98 0.89)
                                                   enemy-near-door? 10))))))))
+  (define undefended-breached-th-req
+    (and home-under-breach?
+         (not main-active-battle-lock?)
+         (= (length (frame-perception-ally-ths fp)) 1) ; physics: sole surviving TownHall under breach when defenders are >24.0t out on map
+         (let* ([te (car (frame-perception-ally-ths fp))]
+                [tu (if (fp-entry? te) (fp-entry-unit te) te)])
+           (and (hash? tu)
+                (let-values ([(tx0 ty0) (uh-xy tu SC2-DEFAULT-HOME-BASE-X SC2-DEFAULT-HOME-BASE-Y)])
+                  (and (not (ormap (lambda (r)
+                                     (and (eq? (camera-salience-request-squad-id r) 'home-defense)
+                                          (camera-salience-request-urgent-crisis? r)
+                                          (fl<= (dist2d tx0 ty0
+                                                        (camera-salience-request-focus-x r)
+                                                        (camera-salience-request-focus-y r))
+                                                24.0))) ; physics: <=24.0t defenders already fighting at breached sole TownHall
+                                   combat-reqs))
+                       (for/or ([ee (in-list (fp-grid-query-radius e-grid tx0 ty0 16.0))]) ; physics: <=16.0t active armed breach on sole TownHall
+                         (and (not (fp-entry-bldg? ee))
+                              (not (memq (fp-entry-sym ee) '(scv probe drone drone-burrowed overlord observer changeling)))))
+                       (camera-salience-request 'home-defense tx0 ty0 1.08 #t 20))))))) ; governor-param: 1.08 urgent sole-TownHall breach crisis dwell
   (define all-reqs
     (append (if nova-ball-req (list nova-ball-req) '())
             (if bunker-repair-req (list bunker-repair-req) '())
             (if depot-exit-req (list depot-exit-req) '())
             (if wall-door-plug-req (list wall-door-plug-req) '())
+            (if undefended-breached-th-req (list undefended-breached-th-req) '())
             det-reqs
             combat-reqs))
   (cond
@@ -2852,7 +2875,8 @@
 
 ;; W60-P1-4B (#5188742/#5189592): Dense Static-Defense Fortress 8.5..9.5t Siege Standoff
 (define (compute-static-defense-fortress-standoff-pt/eval
-         fp sid scx scy home-x home-y ag eg rem-units short-gnd-u other-u enemy-entries cluster-sdefs nav-meta)
+         fp sid scx scy home-x home-y ag eg rem-units short-gnd-u other-u enemy-entries cluster-sdefs nav-meta
+         [offscreen-minimap? #f])
   (define sn (exact->inexact (length cluster-sdefs)))
   (define-values (fsx fsy nsd _nsd-d)
     (for/fold ([sx 0.0] [sy 0.0] [bs (car cluster-sdefs)] [bd 999.0]) ([sd (in-list cluster-sdefs)])
@@ -2907,23 +2931,47 @@
        (or has-ally-siege-18t?
            (and (not (and winning-sweep? (fl>= ally-val (fl* 3.0 (flmax 1.0 enemy-val))))) ; governor-param: >=3.0x sweep w/ 0 siege closes out
                 (fl< ally-val (fl* STATIC-DEF-FORTRESS-PARITY-BYPASS (flmax 1.0 enemy-val)))))
-       (let* ([dx0 (fl- scx fcx)] [dy0 (fl- scy fcy)]
+       (let* ([ally-siege-es
+               (filter (lambda (ae) (memq (fp-entry-sym ae) STATIC-DEF-FORTRESS-ALLY-SIEGE-SYMS))
+                       (fp-grid-query-radius ag scx scy 18.0))] ; physics: 18.0t allied siege/artillery support horizon
+              [has-siege-anchor? (pair? ally-siege-es)]
+              [ref-x
+               (if has-siege-anchor?
+                   (fl/ (for/fold ([sx0 0.0]) ([ae (in-list ally-siege-es)]) (fl+ sx0 (fp-entry-x ae)))
+                        (exact->inexact (length ally-siege-es)))
+                   scx)]
+              [ref-y
+               (if has-siege-anchor?
+                   (fl/ (for/fold ([sy0 0.0]) ([ae (in-list ally-siege-es)]) (fl+ sy0 (fp-entry-y ae)))
+                        (exact->inexact (length ally-siege-es)))
+                   scy)]
+              [org-x (if has-siege-anchor? fcx nsdx)]
+              [org-y (if has-siege-anchor? fcy nsdy)]
+              [dx0 (fl- ref-x org-x)] [dy0 (fl- ref-y org-y)]
               [d0 (flsqrt (fl+ (fl* dx0 dx0) (fl* dy0 dy0)))]
-              [adx (if (fl>= d0 0.5) dx0 (fl- home-x fcx))]
-              [ady (if (fl>= d0 0.5) dy0 (fl- home-y fcy))]
+              [adx (if (fl>= d0 0.5) dx0 (fl- home-x org-x))]
+              [ady (if (fl>= d0 0.5) dy0 (fl- home-y org-y))]
               [ad (flmax 1.0 (flsqrt (fl+ (fl* adx adx) (fl* ady ady))))]
               [ux (fl/ adx ad)] [uy (fl/ ady ad)])
+         (define max-standoff-r
+           (if offscreen-minimap?
+               (fl+ STATIC-DEF-FORTRESS-STANDOFF-MAX-TILES 2.25) ; physics: +2.25t absorbs 3.0t diagonal minimap quantization
+               STATIC-DEF-FORTRESS-STANDOFF-MAX-TILES))
          (let loop ([r 8.75]) ; physics: 8.75t nominal screen standoff inside 8.5..9.5t safe band outside 7.5t Cannon range
-           (define sx (clamp-playable (fl+ nsdx (fl* r ux))))
-           (define sy (clamp-playable (fl+ nsdy (fl* r uy))))
-           (if (or (fl>= r STATIC-DEF-FORTRESS-STANDOFF-MAX-TILES)
+           (define sx (clamp-playable (fl+ org-x (fl* r ux))))
+           (define sy (clamp-playable (fl+ org-y (fl* r uy))))
+           (define chk-x (if offscreen-minimap? (quantize-minimap sx) sx))
+           (define chk-y (if offscreen-minimap? (quantize-minimap sy) sy))
+           (if (or (fl>= r max-standoff-r)
                    (for/and ([sd (in-list cluster-sdefs)])
-                     (fl>= (dist2d sx sy (fp-entry-x sd) (fp-entry-y sd)) STATIC-DEF-FORTRESS-STANDOFF-MIN-TILES)))
+                     (fl>= (dist2d chk-x chk-y (fp-entry-x sd) (fp-entry-y sd)) STATIC-DEF-FORTRESS-STANDOFF-MIN-TILES)))
                (vector short-gnd-u other-u sx sy)
                (loop (fl+ r 0.25))))))) ; physics: 0.25t standoff clearance step
 
 (define (compute-static-defense-fortress-standoff-pt
-         fp sid st scx scy rem-units enemy-entries home-x home-y #:nav-meta [nav-meta #f])
+         fp sid st scx scy rem-units enemy-entries home-x home-y
+         #:nav-meta [nav-meta #f]
+         #:offscreen-minimap? [offscreen-minimap? #f])
   (and (frame-perception? fp)
        (memq st '(commit stage))
        (pair? rem-units)
@@ -2984,7 +3032,8 @@
                        (and (or (>= (length cluster-sdefs) 4) ; pro-data: >=4 clustered completed static defenses form fortress
                                 (and (>= cannon-cnt 3) (>= bat-cnt 2))) ; pro-data: >=3 Cannons + >=2 Shield Batteries form sustain wall
                             (compute-static-defense-fortress-standoff-pt/eval
-                             fp sid scx scy home-x home-y ag eg rem-units short-gnd-u other-u enemy-entries cluster-sdefs nav-meta)))))))))
+                             fp sid scx scy home-x home-y ag eg rem-units short-gnd-u other-u enemy-entries cluster-sdefs nav-meta
+                             offscreen-minimap?)))))))))
 
 ;; W57-P1-4: Collect known/remembered enemy burrowed Widow Mines within scan-r (10.0t) of (ref-x, ref-y)
 ;; that are NOT covered by a live mobile detector (Observer/Overseer/Raven) within 10.5t.
@@ -3242,6 +3291,7 @@
      #f]
      [else
       (define heavy-anchors '())
+      (define flyer-heavy-anchors '())
       (define ground-heavy-anchors '())
       (define ground-core-units '())
       (define ranged-core-anchors '())
@@ -3301,8 +3351,9 @@
                        brood-lord broodlord lurker lurker-mp lurker-burrowed lurker-mp-burrowed
                        ultralisk queen))
              (set! heavy-anchors (cons u heavy-anchors))
-             (unless u-fly?
-               (set! ground-heavy-anchors (cons u ground-heavy-anchors)))]
+             (if u-fly?
+                 (set! flyer-heavy-anchors (cons u flyer-heavy-anchors))
+                 (set! ground-heavy-anchors (cons u ground-heavy-anchors)))]
             [(eq? s 'hydralisk)
              (set! hydra-units (cons u hydra-units))
              (set! ground-core-units (cons u ground-core-units))
@@ -3388,13 +3439,15 @@
       (define anchors
         (cond
           [(and mixed-cliff-flyer-ground? (pair? ground-anchors))
-           (if (null? heavy-anchors)
+           (define cmp-heavy-anchors
+             (if (pair? flyer-heavy-anchors) flyer-heavy-anchors heavy-anchors))
+           (if (null? cmp-heavy-anchors)
                ground-anchors
                (let-values ([(gx gy) (units-centroid-xy ground-anchors)]
-                            [(hx hy) (units-centroid-xy heavy-anchors)])
+                            [(hx hy) (units-centroid-xy cmp-heavy-anchors)])
                  (if (fl>= (dist2d gx gy raw-tx raw-ty) (dist2d hx hy raw-tx raw-ty))
                      ground-anchors
-                     heavy-anchors)))]
+                     cmp-heavy-anchors)))]
           [(pair? heavy-anchors) heavy-anchors]
           [speed-tier-fallback? ranged-core-anchors]
           [else '()]))
@@ -3859,8 +3912,8 @@
       [urgent-retreat-off? OFFSCREEN-URGENT-RETREAT-CADENCE-FRAMES] ; physics: 16f urgent off-screen retreat bypasses 45f lockout!
       [(eq? sid 'recon-scout) 32] ; pro-data: 1.43s (32f) recon expansion-pad sweep cadence
       [(and (eq? sid 'reinforce-staging)
-            (< (length tags) 4)) ; pro-data: 2..3-tag >=6.0-sup reinforcement convoy respects >=64f FP-8 sub-4 gap
-       72] ; pro-data: 3.2s (72f) minimap convoy cadence prevents sub-4 off-screen spam
+            (< (length tags) 4)) ; pro-data: 2..3-tag >=6.0-sup reinforcement convoy respects dynamic sub-4 gap
+       28] ; pro-data: 1.25s (28f) minimap convoy cadence prevents sub-4 off-screen spam
       [else OFFSCREEN-SQUAD-CADENCE-FRAMES]))
   (cond
     [(or (<= rem-offscreen 0)
@@ -3915,7 +3968,7 @@
                         off-us '() home-x home-y)
                        (compute-static-defense-fortress-standoff-pt
                         fp sid st (squad-view-centroid-x sv) (squad-view-centroid-y sv)
-                        off-us '() home-x home-y #:nav-meta nav-meta))))))
+                        off-us '() home-x home-y #:nav-meta nav-meta #:offscreen-minimap? #t))))))
      (define base-raw-tx
        (cond
          [recon-flee-pt (car recon-flee-pt)]
@@ -8180,7 +8233,7 @@
                     (fl<= retreat-vanguard-ed 6.5) ; physics: <=6.5t close pursuit fighting-retreat window
                     (for/or ([u (in-list retreat-shooters)])
                       (fl> (unit-max-range u) 1.5))
-                    (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999)) 14))) ; pro-data: 14f fighting-retreat cadence
+                    (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999)) 8))) ; pro-data: 8f (357ms) fighting-retreat stutter cadence
              (define has-hunted-cap-art-retreat?
                (and (>= (for/sum ([ee (in-list enemy-entries)])
                           (if (and (memq (fp-entry-sym ee) '(stalker viking viking-fighter corruptor))

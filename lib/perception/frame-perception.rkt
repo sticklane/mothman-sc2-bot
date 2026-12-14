@@ -2064,17 +2064,32 @@
 
 ;; Exact `900M/1800M` patch-halving depletion horizon across owned bases:
 ;; Returns `(values min-half-deplete-sec expiring-base-count total-remaining-minerals)`.
+(define (fp-ally-ths-xy-sig ths)
+  (let loop ([ls ths] [acc 0] [cnt 0]) ; physics: 0 initial hash accumulator
+    (if (null? ls)
+        (bitwise-xor acc (* 1009 cnt)) ; governor-param: 1009 TownHall count hash multiplier
+        (let* ([th (car ls)]
+               [rx (and (hash? th) (hash-ref th 'x #f))]
+               [ry (and (hash? th) (hash-ref th 'y #f))])
+          (if (and (real? rx) (real? ry))
+              (loop (cdr ls)
+                    (bitwise-xor acc
+                                 (+ (* 131 (fl->exact-integer (flround (fl* 2.0 (fast-fl rx 0.0))))) ; physics: 0.5t lattice X
+                                    (fl->exact-integer (flround (fl* 2.0 (fast-fl ry 0.0)))))) ; physics: 0.5t lattice Y
+                    (add1 cnt))
+              (loop (cdr ls) acc cnt))))))
+
 (define (fp-base-half-depletion-horizon-sec fp [mineral-patches '()])
   (if (or (not (frame-perception? fp))
           (not (list? mineral-patches))
           (null? mineral-patches))
       (values +inf.0 0 0.0)
-      (let ([cached (hash-ref *fp-half-depletion-memo-table* fp #f)])
-        (if (and (pair? cached) (eq? (car cached) mineral-patches))
-            (let ([v (cdr cached)])
-              (values (vector-ref v 0) (vector-ref v 1) (vector-ref v 2)))
+      (let* ([th-sig (fp-ally-ths-xy-sig (frame-perception-ally-ths fp))]
+             [cached (hash-ref *fp-half-depletion-memo-table* mineral-patches #f)])
+        (if (and (vector? cached) (= (vector-ref cached 0) th-sig))
+            (values (vector-ref cached 1) (vector-ref cached 2) (vector-ref cached 3))
             (let-values ([(t0 e0 m0) (fp-base-half-depletion-horizon-sec/compute fp mineral-patches)])
-              (hash-set! *fp-half-depletion-memo-table* fp (cons mineral-patches (vector t0 e0 m0)))
+              (hash-set! *fp-half-depletion-memo-table* mineral-patches (vector th-sig t0 e0 m0))
               (values t0 e0 m0))))))
 
 (define (fp-base-half-depletion-horizon-sec/compute fp mineral-patches)
@@ -2140,7 +2155,9 @@
 
 ;; Per-TownHall remaining mining value (`remaining_minerals + 2.0 * remaining_gas`),
 ;; optionally deduplicating patches/geysers across owned bases when `counted-obj` is given.
-(define (compute-th-remaining-mining-val fp th tx ty mineral-patches geysers counted-obj)
+(define FP-TH-MINING-VAL-MEMO-HT (make-weak-hasheq))
+
+(define (compute-th-remaining-mining-val/raw fp th tx ty mineral-patches geysers counted-obj)
   (define has-patches? (and (list? mineral-patches) (pair? mineral-patches)))
   (define rem-min
     (if has-patches?
@@ -2232,6 +2249,18 @@
                           (loop-g (cdr gs) acc)))
                     (loop-g (cdr gs) acc)))))))
   (fl+ rem-min (fl* 2.0 (fl+ ally-gas-sum extra-geyser-sum))))
+
+(define (compute-th-remaining-mining-val fp th tx ty mineral-patches geysers counted-obj)
+  (if (or counted-obj (not (frame-perception? fp)))
+      (compute-th-remaining-mining-val/raw fp th tx ty mineral-patches geysers counted-obj)
+      (let* ([sub-ht (hash-ref! FP-TH-MINING-VAL-MEMO-HT fp (lambda () (make-hash)))]
+             [mkey (list (fl->exact-integer (flround (fl* 2.0 tx))) ; physics: 0.5t lattice TownHall X key
+                         (fl->exact-integer (flround (fl* 2.0 ty))) ; physics: 0.5t lattice TownHall Y key
+                         (if (list? mineral-patches) (length mineral-patches) 0) ; physics: patch count discriminator
+                         (if (list? geysers) (length geysers) 0))]) ; physics: geyser count discriminator
+        (hash-ref! sub-ht mkey
+                   (lambda ()
+                     (compute-th-remaining-mining-val/raw fp th tx ty mineral-patches geysers #f))))))
 
 ;; Total `remaining_minerals + 2.0 * remaining_gas` across owned bases.
 (define (fp-ally-remaining-mining-value fp [mineral-patches '()] [geysers '()])

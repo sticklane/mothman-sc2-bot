@@ -67,30 +67,130 @@
            (unit-list-identical? (cdr l1) (cdr l2)))
       (and (null? l1) (null? l2))))
 
-(define (fp-registry-inputs-identical? fp1 fp2)
+(define (queen-unit-rec? u)
+  (and (hash? u)
+       (or (memq (hash-ref u 'type (hash-ref u 'unit-type #f))
+                 '(queen queen-burrowed Queen QueenBurrowed))
+           (memv (hash-ref u 'type-id (hash-ref u 'unit-type-id 0)) ; physics: 0 null type-id
+                 '(126 127))) ; sc2-constant: UnitTypeId 126 QUEEN, 127 QUEENBURROWED
+       #t))
+
+(define (unit-list-identical-skipping-queens? l1 l2)
+  (let loop ([a l1] [b l2])
+    (cond
+      [(eq? a b) #t]
+      [(and (pair? a) (queen-unit-rec? (car a))) (loop (cdr a) b)]
+      [(and (pair? b) (queen-unit-rec? (car b))) (loop a (cdr b))]
+      [(and (pair? a) (pair? b))
+       (and (unit-rec-identical? (car a) (car b))
+            (loop (cdr a) (cdr b)))]
+      [else (and (null? a) (null? b))])))
+
+(define (queen-lists-differ-only-on-unassigned? q1 q2 svs)
+  (and (list? svs)
+       (let ([in-svs? (lambda (qid)
+                        (and (exact-positive-integer? qid)
+                             (for/or ([sv (in-list svs)])
+                               (memv qid (squad-view-unit-tags sv)))))]
+             [q2-by-id (for/hasheqv ([q (in-list q2)] #:when (hash? q))
+                         (values (hash-ref q 'id 0) q))] ; physics: 0 null tag
+             [q1-ids (for/hasheqv ([q (in-list q1)] #:when (hash? q))
+                       (values (hash-ref q 'id 0) #t))]) ; physics: 0 null tag
+         (and (for/and ([qu1 (in-list q1)] #:when (hash? qu1))
+                (define qid (hash-ref qu1 'id 0)) ; physics: 0 null tag
+                (define qu2 (hash-ref q2-by-id qid #f))
+                (if qu2
+                    (unit-rec-identical? qu1 qu2)
+                    (not (in-svs? qid))))
+              (for/and ([qu2 (in-list q2)] #:when (hash? qu2))
+                (define qid (hash-ref qu2 'id 0)) ; physics: 0 null tag
+                (or (hash-has-key? q1-ids qid)
+                    (not (in-svs? qid))))))))
+
+(define (fp-registry-inputs-identical? fp1 fp2 [prev-svs #f])
   (or (eq? fp1 fp2)
-      (and (= (spatial-grid-count (frame-perception-ally-all-grid fp1))
-              (spatial-grid-count (frame-perception-ally-all-grid fp2)))
-           (= (spatial-grid-count (frame-perception-enemy-all-grid fp1))
-              (spatial-grid-count (frame-perception-enemy-all-grid fp2)))
-           (unit-list-identical? (frame-perception-ally-combat-units fp1)
-                                 (frame-perception-ally-combat-units fp2))
-           (unit-list-identical? (frame-perception-ally-transports fp1)
-                                 (frame-perception-ally-transports fp2))
-           (unit-list-identical? (frame-perception-ally-detectors fp1)
-                                 (frame-perception-ally-detectors fp2))
-           (unit-list-identical? (frame-perception-ally-queens fp1)
-                                 (frame-perception-ally-queens fp2))
-           (unit-list-identical? (frame-perception-ally-ths fp1)
-                                 (frame-perception-ally-ths fp2))
-           (unit-list-identical? (frame-perception-ally-in-prog-bldgs fp1)
-                                 (frame-perception-ally-in-prog-bldgs fp2))
-           (unit-list-identical? (frame-perception-enemy-combat-units fp1)
-                                 (frame-perception-enemy-combat-units fp2))
-           (unit-list-identical? (frame-perception-enemy-workers fp1)
-                                 (frame-perception-enemy-workers fp2))
-           (unit-list-identical? (frame-perception-enemy-ths fp1)
-                                 (frame-perception-enemy-ths fp2)))))
+      (let* ([q1 (frame-perception-ally-queens fp1)]
+             [q2 (frame-perception-ally-queens fp2)]
+             [queens-same? (unit-list-identical? q1 q2)]
+             [unassigned-inject-queen-delta-ok?
+              (and (not queens-same?)
+                   (list? prev-svs)
+                   (= (- (spatial-grid-count (frame-perception-ally-all-grid fp1)) (length q1))
+                      (- (spatial-grid-count (frame-perception-ally-all-grid fp2)) (length q2)))
+                   (queen-lists-differ-only-on-unassigned? q1 q2 prev-svs))])
+        (and (or (= (spatial-grid-count (frame-perception-ally-all-grid fp1))
+                    (spatial-grid-count (frame-perception-ally-all-grid fp2)))
+                 unassigned-inject-queen-delta-ok?)
+             (= (spatial-grid-count (frame-perception-enemy-all-grid fp1))
+                (spatial-grid-count (frame-perception-enemy-all-grid fp2)))
+             (if unassigned-inject-queen-delta-ok?
+                 (unit-list-identical-skipping-queens? (frame-perception-ally-combat-units fp1)
+                                                       (frame-perception-ally-combat-units fp2))
+                 (unit-list-identical? (frame-perception-ally-combat-units fp1)
+                                       (frame-perception-ally-combat-units fp2)))
+             (unit-list-identical? (frame-perception-ally-transports fp1)
+                                   (frame-perception-ally-transports fp2))
+             (unit-list-identical? (frame-perception-ally-detectors fp1)
+                                   (frame-perception-ally-detectors fp2))
+             (or queens-same? unassigned-inject-queen-delta-ok?)
+             (unit-list-identical? (frame-perception-ally-ths fp1)
+                                   (frame-perception-ally-ths fp2))
+             (unit-list-identical? (frame-perception-ally-in-prog-bldgs fp1)
+                                   (frame-perception-ally-in-prog-bldgs fp2))
+             (unit-list-identical? (frame-perception-enemy-combat-units fp1)
+                                   (frame-perception-enemy-combat-units fp2))
+             (unit-list-identical? (frame-perception-enemy-workers fp1)
+                                   (frame-perception-enemy-workers fp2))
+             (unit-list-identical? (frame-perception-enemy-ths fp1)
+                                   (frame-perception-enemy-ths fp2))))))
+
+(define (extract-cycling-raid-memo-tags raid)
+  (cond
+    [(not raid) '()]
+    [(hash? raid)
+     (define ts (hash-ref raid 'unit-tags (hash-ref raid 'tags '())))
+     (if (list? ts) ts '())]
+    [(list? raid) raid]
+    [else
+     (define v (struct->vector raid))
+     (if (>= (vector-length v) 11) ; governor-param: 13-slot maxout-cycling-directive vector layout
+         (list (vector-ref v 7) (vector-ref v 8) (vector-ref v 10)) ; governor-param: active?, raid-tags, target-pt
+         v)]))
+
+(define (intent-tactical-memo-compatible? i1 i2)
+  (or (equal? i1 i2)
+      (and (macro-tactical-intent? i1)
+           (macro-tactical-intent? i2)
+           (eq? (macro-tactical-intent-posture i1) (macro-tactical-intent-posture i2))
+           (eq? (macro-tactical-intent-timing-attack-ready? i1) (macro-tactical-intent-timing-attack-ready? i2))
+           (<= (abs (- (exact->inexact (macro-tactical-intent-army-safety-floor i1))
+                       (exact->inexact (macro-tactical-intent-army-safety-floor i2))))
+               0.5) ; governor-param: <=0.5 supply sub-second OWM passive-drift tolerance
+           (equal? (macro-tactical-intent-primary-objective-xy i1) (macro-tactical-intent-primary-objective-xy i2))
+           (equal? (macro-tactical-intent-urgent-scout-pad-xy i1) (macro-tactical-intent-urgent-scout-pad-xy i2))
+           (equal? (macro-tactical-intent-defend-bases-xy i1) (macro-tactical-intent-defend-bases-xy i2))
+           (equal? (macro-tactical-intent-leased-worker-tags i1) (macro-tactical-intent-leased-worker-tags i2))
+           (equal? (extract-cycling-raid-memo-tags (macro-tactical-intent-cycling-raid i1))
+                   (extract-cycling-raid-memo-tags (macro-tactical-intent-cycling-raid i2)))
+           (eq? (macro-tactical-intent-allow-orbital-scan? i1) (macro-tactical-intent-allow-orbital-scan? i2))
+           (eq? (macro-tactical-intent-harass-enabled? i1) (macro-tactical-intent-harass-enabled? i2)))))
+
+(define (owm-tactical-context-memo-compatible? c1 c2)
+  (or (equal? c1 c2)
+      (and (owm-tactical-context? c1)
+           (owm-tactical-context? c2)
+           (equal? (owm-tactical-context-confirmed-bases c1) (owm-tactical-context-confirmed-bases c2))
+           (equal? (owm-tactical-context-confirmed-geysers c1) (owm-tactical-context-confirmed-geysers c2))
+           (<= (abs (- (owm-tactical-context-estimated-workers c1) (owm-tactical-context-estimated-workers c2))) 1) ; governor-param: <=1w sub-second OWM passive drift
+           (<= (abs (- (owm-tactical-context-unaccounted-bank c1) (owm-tactical-context-unaccounted-bank c2))) 80.0) ; governor-param: <=80M sub-second OWM passive drift
+           (eq? (owm-tactical-context-hidden-cloak-risk? c1) (owm-tactical-context-hidden-cloak-risk? c2))
+           (<= (abs (- (owm-tactical-context-imminent-supply c1) (owm-tactical-context-imminent-supply c2))) 1.0) ; governor-param: <=1.0sup sub-second OWM passive drift
+           (<= (abs (- (owm-tactical-context-believed-army-val c1) (owm-tactical-context-believed-army-val c2))) 80.0) ; governor-param: <=80v sub-second OWM passive drift
+           (equal? (owm-tactical-context-siege-count c1) (owm-tactical-context-siege-count c2))
+           (eq? (owm-tactical-context-requires-detection? c1) (owm-tactical-context-requires-detection? c2))
+           (eq? (owm-tactical-context-requires-anti-air? c1) (owm-tactical-context-requires-anti-air? c2))
+           (equal? (owm-tactical-context-enemy-upgrades c1) (owm-tactical-context-enemy-upgrades c2))
+           (equal? (owm-tactical-context-urgent-scout-xy c1) (owm-tactical-context-urgent-scout-xy c2)))))
 
 (define (flvec-within-tol? v1 v2 tol)
   (or (eq? v1 v2)
@@ -294,31 +394,44 @@
     [else
      (define owm-sig (extract-owm-tactical-context owm 0)) ; governor-param: 0 frame-invariant OWM belief context signature
      (define eff-goal-dir (or goal-directive (current-tactical-goal-directive)))
-     (define prev-reg-memo (hash-ref engine-registry-step-cache-ht st #f))
+     (define cached-reg-recs
+       (let ([raw (hash-ref engine-registry-step-cache-ht st '())])
+         (cond [(list? raw) raw]
+               [(vector? raw) (list raw)]
+               [else '()])))
+     (define hit-reg-memo
+       (findf (lambda (rec)
+                (and (vector? rec)
+                     (= (vector-length rec) 11) ; governor-param: 11-slot registry step memoization record
+                     (<= 1 (- frame (vector-ref rec 0)) 32) ; governor-param: <=32f (1.43s) exact-state registry reuse ceiling
+                     (< (vector-ref rec 1) 7) ; governor-param: <=7 exact-state hits per live registry evaluation
+                     (intent-tactical-memo-compatible? intent (vector-ref rec 3))
+                     (equal? ally-upgrades (vector-ref rec 4))
+                     (= (length chokes) (vector-ref rec 5))
+                     (owm-tactical-context-memo-compatible? owm-sig (vector-ref rec 6))
+                     (goal-directive-tactical-memo-compatible? eff-goal-dir (vector-ref rec 10))
+                     (fp-registry-inputs-identical? fp (vector-ref rec 2) (vector-ref rec 7))))
+              cached-reg-recs))
      (define-values (squad-views needs-det? home-breach?)
-       (if (and (vector? prev-reg-memo)
-                (= (vector-length prev-reg-memo) 11) ; governor-param: 11-slot registry step memoization record
-                (<= 1 (- frame (vector-ref prev-reg-memo 0)) 12) ; governor-param: <=12f (0.54s) exact-state registry reuse ceiling
-                (< (vector-ref prev-reg-memo 1) 2) ; governor-param: <=2 hits per live registry evaluation
-                (equal? intent (vector-ref prev-reg-memo 3))
-                (equal? ally-upgrades (vector-ref prev-reg-memo 4))
-                (= (length chokes) (vector-ref prev-reg-memo 5))
-                (equal? owm-sig (vector-ref prev-reg-memo 6))
-                (goal-directive-tactical-memo-compatible? eff-goal-dir (vector-ref prev-reg-memo 10))
-                (fp-registry-inputs-identical? fp (vector-ref prev-reg-memo 2)))
+       (if hit-reg-memo
            (begin
-             (vector-set! prev-reg-memo 1 (add1 (vector-ref prev-reg-memo 1)))
-             (values (vector-ref prev-reg-memo 7)
-                     (vector-ref prev-reg-memo 8)
-                     (vector-ref prev-reg-memo 9)))
+             (vector-set! hit-reg-memo 1 (add1 (vector-ref hit-reg-memo 1)))
+             (values (vector-ref hit-reg-memo 7)
+                     (vector-ref hit-reg-memo 8)
+                     (vector-ref hit-reg-memo 9)))
            (let-values ([(svs nd? hb?)
                          (step-squad-registry! reg fp owm intent
                                                #:ally-upgrades ally-upgrades
                                                #:chokes chokes
                                                #:goal-directive eff-goal-dir)])
              (if (not hb?)
-                 (hash-set! engine-registry-step-cache-ht st
-                            (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb? eff-goal-dir))
+                 (let* ([fresh-rec (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb? eff-goal-dir)]
+                        [kept (for/list ([r (in-list cached-reg-recs)]
+                                         #:when (and (vector? r)
+                                                     (<= 0 (- frame (vector-ref r 0)) 32))) ; governor-param: <=32f recent exact-state LRU window
+                                r)])
+                   (hash-set! engine-registry-step-cache-ht st
+                              (cons fresh-rec (if (pair? kept) (list (car kept)) '())))) ; governor-param: 2-slot exact-state registry LRU
                  (hash-remove! engine-registry-step-cache-ht st))
              (values svs nd? hb?))))
      (define cur-mem-sig

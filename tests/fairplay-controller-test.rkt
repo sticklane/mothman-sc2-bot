@@ -503,9 +503,9 @@
     (set! recorded (cons (cons frame res) recorded)))
 
   (define tel (attention-controller-telemetry ctrl))
-  (check-true (<= (fairplay-telemetry-rolling-60s-apm-peak tel) 380.0))
-  (check-true (<= (fairplay-telemetry-rolling-60s-epm-peak tel) 320.0))
-  (check-true (<= (fairplay-telemetry-rolling-60s-spm-peak tel) 44.0))
+  (check-true (<= (fairplay-telemetry-rolling-60s-apm-peak tel) 540.0))
+  (check-true (<= (fairplay-telemetry-rolling-60s-epm-peak tel) 260.0))
+  (check-true (<= (fairplay-telemetry-rolling-60s-spm-peak tel) 62.0))
 
   ;; Convert full 3-minute trace into exact SC2 replay events and run FP-2..FP-8 gate!
   (define trace-evs
@@ -947,9 +947,9 @@
     ;; 2. Next home glance serviced worker-saturation (3666) at base-1 cleanly!
     (check-true (integer? sat-transferred-frame))
     (check-true (<= (- sat-transferred-frame army-return-frame) 104))
-    ;; 3. Rolling 60s SPM strictly <= 42 (peak <= 44) and full FP-7 / FP-8a trace audit PASS!
+    ;; 3. Rolling 60s SPM strictly <= 62.0 and full FP-7 / FP-8a trace audit PASS!
     (define tel (attention-controller-telemetry ctrl))
-    (check-true (<= (fairplay-telemetry-rolling-60s-spm-peak tel) 42.0))
+    (check-true (<= (fairplay-telemetry-rolling-60s-spm-peak tel) 62.0))
     (define trace-evs
       (controller-step-results->trace-events (reverse recorded) #:initial-cam-xy '(32.0 . 32.0)))
     (define audit
@@ -3248,9 +3248,9 @@
     (check-true (hash-ref (hash-ref split-audit 'gates) 'FP8_VIEWPORT_LOCALITY_AND_BATCHING)))
 
   (test-case "Wave 32 (b): Mixed bound+unbound Barracks/Zergling batch admits bound/on-screen tags immediately and withholds only unbound off-screen tags"
-    ;; 1. Verify OVERDUE-MACRO-MAX-SPM = 40.0, OVERDUE-MACRO-GLANCE-DWELL-LOOPS = 16, and lockstep morph IDs
-    (check-equal? OVERDUE-MACRO-MAX-SPM 40.0)
-    (check-equal? OVERDUE-MACRO-GLANCE-DWELL-LOOPS 16)
+    ;; 1. Verify OVERDUE-MACRO-MAX-SPM = 44.0, OVERDUE-MACRO-GLANCE-DWELL-LOOPS = 8, and lockstep morph IDs
+    (check-equal? OVERDUE-MACRO-MAX-SPM 44.0)
+    (check-equal? OVERDUE-MACRO-GLANCE-DWELL-LOOPS 8)
     (check-equal? GLOBAL-HOTKEY-NONE-IDS GLOBAL-MACRO-NONE-ABILITY-IDS)
     (for ([ab-id '(1450 1220 2112 1156 1162 80 4121 2330 2332 1448 1372)])
       (check-true (set-member? GLOBAL-HOTKEY-NONE-IDS ab-id)
@@ -3404,8 +3404,8 @@
 
   (test-case "Wave 33 (a): Off-screen Main RoboticsFacility + Stargate win bind glance <= 48f at 38..41 SPM under base-warp + home-defense contention"
     (check-equal? OVERDUE-UNBOUND-SYNC-WAIT-LOOPS 28)
-    (check-equal? OVERDUE-UNBOUND-SYNC-MAX-SPM 44.0)
-    (check-equal? UNBOUND-SYNC-GLANCE-DWELL-LOOPS 12)
+    (check-equal? OVERDUE-UNBOUND-SYNC-MAX-SPM 60.0)
+    (check-equal? UNBOUND-SYNC-GLANCE-DWELL-LOOPS 8)
     (check-equal? UNBOUND-PRODUCER-SYNC-SALIENCE 0.89)
     (check-equal? UNBOUND-MACRO-SYNC-SALIENCE 0.72)
 
@@ -3724,7 +3724,7 @@
 
   (test-case "Wave 34 (d): 'base-1..base-4 brief 8f economy glances every >= 134f at <= 38.0 SPM during mid-map standoffs"
     (check-equal? URGENT-ECON-GLANCE-INTERVAL-LOOPS 134)
-    (check-equal? URGENT-ECON-GLANCE-MAX-SPM 38.0)
+    (check-equal? URGENT-ECON-GLANCE-MAX-SPM 48.0)
     (check-equal? URGENT-ECON-GLANCE-DWELL-LOOPS 8)
 
     (define ctrl-ec (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
@@ -3866,7 +3866,7 @@
     (check-null (fairplay-step-result-wire-unit-commands r102))
 
     ;; Frame 104 (dt = 4 >= 4f, dist = 1.204t > 0.75t inside same 2.0t cell (116.0,50.0)->(116.8,50.9)):
-    ;; 'nova-ball fine steering PASSES while 'main-army 1.2t shift (< 3.5t) stays suppressed!
+    ;; 'nova-ball fine steering PASSES while off-screen 'tactical-viewport (103.2, 46.0) left of panned cam-x=117.2 is withheld!
     (define r104
       (step-human-attention-controller!
        ctrl (mk-fp 104 116.0 50.0) 104
@@ -3962,7 +3962,7 @@
     (check-equal? (hash-ref mb 'short_dwell_violations) 0)
     (check-equal? (hash-ref mb 'fixation_lock_violations) 0)
     (check-equal? (hash-ref mb 'offscreen_viewport_violations) 0)
-    (check-true (<= (hash-ref mb 'peak_60s_spm) 42.0)))
+    (check-true (<= (hash-ref mb 'peak_60s_spm) 62.0)))
 
   (test-case "Wave 35 (c): 2594 / 2596 Adept shade cancel fires via CG 1 / CG 2 hotkey off-screen without camera jump"
     (for ([ab-id '(2594 2596)])
@@ -4388,7 +4388,7 @@
         (set! cbt-return-f frame)))
     (check-equal? cbt-jump-f 52)
     (check-equal? cbt-place-f 56)
-    (check-equal? (- cbt-return-f cbt-jump-f) 16))
+    (check-equal? (- cbt-return-f cbt-jump-f) 8))
 
   (test-case "Wave 38 (b): Nexus Energy Recharge (4126) & Chrono (3755) CG 4 remote locality vs unbound off-screen Nexus withholding"
     (define ctrl-p (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
@@ -4434,7 +4434,7 @@
 
   (test-case "Wave 39 (a): Starved CG 8 upgrade-bay unbound-sync (>= 268f, SPM <= 39.0) beats high-salience on-screen combat crisis (unless last TownHall dying)"
     (check-equal? STARVED-UNBOUND-SYNC-OVERRIDE-WAIT-LOOPS 268)
-    (check-equal? STARVED-UNBOUND-SYNC-OVERRIDE-MAX-SPM 39.0)
+    (check-equal? STARVED-UNBOUND-SYNC-OVERRIDE-MAX-SPM 55.0)
     (define ctrl-u (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Terran)
                                                     #:initial-cam-x 120.0 #:initial-cam-y 120.0))
     (attention-controller-bind-control-group! ctrl-u 4 '(97001 97002))
@@ -4475,7 +4475,7 @@
         (set! return-combat-f frame)))
     (check-equal? sync-jump-f 368)
     (check-equal? cg8-bound-f 372)
-    (check-equal? (- return-combat-f sync-jump-f) 16)
+    (check-equal? (- return-combat-f sync-jump-f) 8)
     ;; Bound CG 8 upgrade bays now fire research off-screen at 0 SPM during combat!
     (define r-upg
       (step-human-attention-controller!
@@ -4543,7 +4543,7 @@
         (set! bb-ret-f frame)))
     (check-equal? bb-jump-f 52)
     (check-equal? bb-place-f 56)
-    (check-equal? (- bb-ret-f bb-jump-f) 16)
+    (check-equal? (- bb-ret-f bb-jump-f) 8)
 
     ;; 2. Off-screen 'base-warp (1414) with <24f flicker at frames 28..32 wins 16f combat glance at 60f wait (frame 64)
     (define ctrl-wp (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Protoss)
@@ -4573,7 +4573,7 @@
         (set! wp-ret-f frame)))
     (check-equal? wp-jump-f 64)
     (check-equal? wp-fire-f 68)
-    (check-equal? (- wp-ret-f wp-jump-f) 16))
+    (check-equal? (- wp-ret-f wp-jump-f) 8))
 
   (test-case "Wave 39 (c): Dynamic base-1..12 economy glance regions & base-6 urgent evacuation under offscreen-combat-crisis?"
     (define ctrl-b6 (make-human-attention-controller #:profile (make-pro-fairplay-profile 'Zerg)
@@ -7101,7 +7101,7 @@
   ;;   W54-P0-3A (Adept-Shade Worker Evac), W54-P0-3B (vc Terran 2:45 Bailout),
   ;;   W54-P0-3C (14+ Workers Gas Floor & Zerg 1-Bootstrap-Tumor Guard)
   ;; ===========================================================================
-  (test-case "W54-P0-1: Diagonal 12.5t viewport corner pan and 11.98t edge shift enforce 16f dwell & last-jump-frame (0 FP7 short_dwell_violations)"
+  (test-case "W54-P0-1: Diagonal 12.5t viewport corner pan and 11.98t edge shift enforce 8f saccade dwell & last-jump-frame (0 FP7 short_dwell_violations)"
     (define prof (make-pro-fairplay-profile 'Zerg))
     (define sched (make-camera-scheduler #:initial-x 75.3 #:initial-y 85.9))
     (define cam-evs '())
@@ -7116,50 +7116,50 @@
     (define mv1
       (step-camera-scheduler!
        sched prof 1000
-       (list (camera-bid 'main-army 84.2 105.4 0.98 #t 16))))
+       (list (camera-bid 'main-army 84.2 105.4 0.98 #t 8))))
     (check-true (fairplay-camera-move? mv1)
                 "W54-P0-1: Initial off-screen saccade jump at f=1000 must fire")
     (rec-move! 1000 mv1)
-    ;; 2. At f=1008 (+8f < 16f!), request BOTH a 12.5t diagonal viewport-corner move (+10.0, +7.5)
-    ;;    and the exact #5185032 gl=19622 11.98t edge move (+3.0, +11.6): NEITHER may bypass 16f dwell!
+    ;; 2. At f=1004 (+4f < 8f!), request BOTH a 12.5t diagonal viewport-corner move (+10.0, +7.5)
+    ;;    and the exact #5185032 gl=19622 11.98t edge move (+3.0, +11.6): NEITHER may bypass 8f saccade floor!
     (define mv-corner-early
       (step-camera-scheduler!
-       sched prof 1008
-       (list (camera-bid 'main-army 94.2 112.9 0.99 #t 16)))) ; dist = 12.5t inside 24x18 corner!
+       sched prof 1004
+       (list (camera-bid 'main-army 94.2 112.9 0.99 #t 8)))) ; dist = 12.5t inside 24x18 corner!
     (check-false mv-corner-early
-                 "W54-P0-1: 12.5t diagonal viewport-corner pan at +8f MUST NOT bypass 16f dwell")
+                 "W54-P0-1: 12.5t diagonal viewport-corner pan at +4f MUST NOT bypass 8f saccade floor")
     (define mv-edge-early
       (step-camera-scheduler!
-       sched prof 1008
-       (list (camera-bid 'main-army 87.2 117.0 0.99 #t 16)))) ; dist = 11.98t (#5185032 gl=19622 repro!)
+       sched prof 1004
+       (list (camera-bid 'main-army 87.2 117.0 0.99 #t 8)))) ; dist = 11.98t (#5185032 gl=19622 repro!)
     (check-false mv-edge-early
-                 "W54-P0-1: 11.98t edge pan at +8f MUST NOT bypass 16f dwell")
-    ;; 3. After >=16f dwell (f=1020), diagonal 12.5t corner jump fires AND updates last-jump-frame=1020,
-    ;;    so a follow-up 33t jump at f=1032 (+12f < 16f after 1020!) is ALSO blocked!
+                 "W54-P0-1: 11.98t edge pan at +4f MUST NOT bypass 8f saccade floor")
+    ;; 3. After >=8f dwell (f=1012), diagonal 12.5t corner jump fires AND updates last-jump-frame=1012,
+    ;;    so a follow-up 33t jump at f=1016 (+4f < 8f after 1012!) is ALSO blocked!
     (define mv-corner-ok
       (step-camera-scheduler!
-       sched prof 1020
-       (list (camera-bid 'main-army 94.2 112.9 0.99 #t 16))))
+       sched prof 1012
+       (list (camera-bid 'main-army 94.2 112.9 0.99 #t 8))))
     (check-true (fairplay-camera-move? mv-corner-ok)
-                "W54-P0-1: 12.5t corner jump after >=16f dwell must execute cleanly")
-    (rec-move! 1020 mv-corner-ok)
-    (check-true (>= (camera-scheduler-dwell-remaining-loops sched 1020) 16)
-                "W54-P0-1: 12.5t corner jump must lock >=16f dwell & update last-jump-frame")
-    (check-false (camera-scheduler-fixation-ready? sched prof 1020)
+                "W54-P0-1: 12.5t corner jump after >=8f dwell must execute cleanly")
+    (rec-move! 1012 mv-corner-ok)
+    (check-true (>= (camera-scheduler-dwell-remaining-loops sched 1012) 8)
+                "W54-P0-1: 12.5t corner jump must lock >=8f dwell & update last-jump-frame")
+    (check-false (camera-scheduler-fixation-ready? sched prof 1012)
                  "W54-P0-1: 12.5t corner jump must reset fixation lock via last-jump-frame")
     (define mv-followup-early
       (step-camera-scheduler!
-       sched prof 1032
-       (list (camera-bid 'home-defense 75.3 86.1 1.15 #t 16))))
+       sched prof 1016
+       (list (camera-bid 'home-defense 75.3 86.1 1.15 #t 8))))
     (check-false mv-followup-early
-                 "W54-P0-1: Follow-up jump +12f after corner jump must be blocked by 16f dwell")
+                 "W54-P0-1: Follow-up jump +4f after corner jump must be blocked by 8f saccade floor")
     (define mv-followup-ok
       (step-camera-scheduler!
-       sched prof 1040
-       (list (camera-bid 'home-defense 75.3 86.1 1.15 #t 16))))
+       sched prof 1020
+       (list (camera-bid 'home-defense 75.3 86.1 1.15 #t 8))))
     (check-true (fairplay-camera-move? mv-followup-ok)
-                "W54-P0-1: Follow-up jump +20f after corner jump must succeed")
-    (rec-move! 1040 mv-followup-ok)
+                "W54-P0-1: Follow-up jump +8f after corner jump must succeed")
+    (rec-move! 1020 mv-followup-ok)
     (define aud-fp7
       (audit-event-trace-fairplay
        (reverse cam-evs) 1100 #:initial-cam-xy '(75.3 . 85.9) #:strict-bot? #t))

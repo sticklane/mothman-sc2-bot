@@ -753,7 +753,9 @@
   best-eta)
 
 ;; Returns `(values dedup-ready-th-pts raw-th-cnt live-mining-bases)` for completed grounded TownHalls.
-(define (compute-live-mining-bases-and-th-pts input fp r-bases r-geysers mw workers sec)
+(define *live-mining-bases-fp-memo-ht* (make-weak-hasheq))
+
+(define (compute-live-mining-bases-and-th-pts/raw input fp r-bases r-geysers mw workers sec)
   (define anchors-ht (macro-step-input-anchors-xy input))
   (define mps (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
                   (hash-ref anchors-ht 'mineral-patches) '()))
@@ -802,9 +804,52 @@
       [else (max 1 r-bases)]))
   (values (map (lambda (rec) (cons (second rec) (third rec))) dedup-ths) (length raw-ths) live-cnt))
 
+(define (grounded-ths-memo-sig fp)
+  (let loop ([ls (frame-perception-ally-ths fp)] [acc 0] [cnt 0]) ; physics: 0 initial hash accumulator
+    (if (null? ls)
+        (bitwise-xor acc (* 1009 cnt)) ; governor-param: 1009 grounded TownHall count multiplier
+        (let ([th (car ls)])
+          (if (and (hash? th)
+                   (not (eq? (hash-ref th 'flying? #f) #t))
+                   (not (eq? (hash-ref th 'is-flying #f) #t))
+                   (>= (exact->inexact (hash-ref th 'build-progress 1.0)) SC2-BUILD-COMPLETE-PROGRESS)
+                   (real? (hash-ref th 'x #f))
+                   (real? (hash-ref th 'y #f)))
+              (loop (cdr ls)
+                    (bitwise-xor acc
+                                 (+ (* 131 (inexact->exact (round (* 2.0 (exact->inexact (hash-ref th 'x)))))) ; physics: 0.5t lattice X
+                                    (inexact->exact (round (* 2.0 (exact->inexact (hash-ref th 'y))))))) ; physics: 0.5t lattice Y
+                    (add1 cnt))
+              (loop (cdr ls) acc cnt))))))
+
+(define (compute-live-mining-bases-and-th-pts input fp r-bases r-geysers mw workers sec)
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (if (not (frame-perception? fp))
+      (compute-live-mining-bases-and-th-pts/raw input fp r-bases r-geysers mw workers sec)
+      (let* ([mps (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
+                      (hash-ref anchors-ht 'mineral-patches) '())]
+             [lmb-ov (and (hash? anchors-ht) (hash-ref anchors-ht 'live-mining-bases #f))]
+             [key-obj (if (pair? mps) mps fp)]
+             [th-sig (if (pair? mps) (grounded-ths-memo-sig fp) 0)]
+             [g-cnt (length (frame-perception-ally-gas-bldgs fp))]
+             [cached (hash-ref *live-mining-bases-fp-memo-ht* key-obj #f)])
+        (if (and (vector? cached)
+                 (= (vector-ref cached 0) th-sig)
+                 (= (vector-ref cached 1) g-cnt)
+                 (eqv? (vector-ref cached 2) lmb-ov)
+                 (= (vector-ref cached 3) r-bases))
+            (values (vector-ref cached 4) (vector-ref cached 5) (vector-ref cached 6))
+            (let-values ([(pts cnt lcnt)
+                          (compute-live-mining-bases-and-th-pts/raw input fp r-bases r-geysers mw workers sec)])
+              (hash-set! *live-mining-bases-fp-memo-ht* key-obj
+                         (vector th-sig g-cnt lmb-ov r-bases pts cnt lcnt))
+              (values pts cnt lcnt))))))
+
 ;; Computes total optimal live mineral harvester slots across owned ready grounded TownHalls
 ;; (`2 * live_patches` from `mineral-patches` or `ideal-harvesters`, falling back to `16 * live_bases`).
-(define (compute-optimal-live-mineral-slots input fp dedup-ready-th-pts raw-grounded-th-cnt r-bases live-mining-bases)
+(define *optimal-live-mineral-slots-fp-memo-ht* (make-weak-hasheq))
+
+(define (compute-optimal-live-mineral-slots/raw input fp dedup-ready-th-pts raw-grounded-th-cnt r-bases live-mining-bases)
   (define anchors-ht (macro-step-input-anchors-xy input))
   (define mps (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
                   (hash-ref anchors-ht 'mineral-patches) '()))
@@ -849,6 +894,27 @@
      (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE (max r-bases live-mining-bases))] ; physics: incomplete synthetic fp falls back to r-bases
     [else
      (* SC2-IDEAL-WORKERS-PER-MINERAL-LINE live-mining-bases)]))
+
+(define (compute-optimal-live-mineral-slots input fp dedup-ready-th-pts raw-grounded-th-cnt r-bases live-mining-bases)
+  (define anchors-ht (macro-step-input-anchors-xy input))
+  (if (not (frame-perception? fp))
+      (compute-optimal-live-mineral-slots/raw input fp dedup-ready-th-pts raw-grounded-th-cnt r-bases live-mining-bases)
+      (let* ([mps (if (and (hash? anchors-ht) (list? (hash-ref anchors-ht 'mineral-patches #f)))
+                      (hash-ref anchors-ht 'mineral-patches) '())]
+             [opt-ov (and (hash? anchors-ht) (hash-ref anchors-ht 'optimal-mineral-slots #f))]
+             [key-obj (if (pair? mps) mps fp)]
+             [cached (hash-ref *optimal-live-mineral-slots-fp-memo-ht* key-obj #f)])
+        (if (and (vector? cached)
+                 (equal? (vector-ref cached 0) dedup-ready-th-pts)
+                 (eqv? (vector-ref cached 1) opt-ov)
+                 (= (vector-ref cached 2) raw-grounded-th-cnt)
+                 (= (vector-ref cached 3) r-bases)
+                 (= (vector-ref cached 4) live-mining-bases))
+            (vector-ref cached 5)
+            (let ([res (compute-optimal-live-mineral-slots/raw input fp dedup-ready-th-pts raw-grounded-th-cnt r-bases live-mining-bases)])
+              (hash-set! *optimal-live-mineral-slots-fp-memo-ht* key-obj
+                         (vector dedup-ready-th-pts opt-ov raw-grounded-th-cnt r-bases live-mining-bases res))
+              res)))))
 
 ;; Counts living grounded TownHalls with remaining mineral patches for W* physical capacity.
 ;; Never subtracts bases merely because threatened?=#t; discounts a TownHall ONLY if HP < 25%

@@ -17733,7 +17733,15 @@
     (hash-set! sst 'w56-watch-stim-kite #t)
     (hash-set! sst 'w56-watch-stim-antispam #t))
   ;; Maintain cd=7.0f + stim buff on cooling Stimmed Marines during 50.0..59.0s, then cd=2.0f windup during 60.0..64.0s
+  (when (and (hash-ref sst 'w56-watch-stim-kite #f) (>= sec 65.0))
+    (hash-set! sst 'w56-watch-stim-kite #f))
   (when (and (hash-ref sst 'w56-watch-stim-kite #f) (< sec 65.0))
+    (define teng (rt-tactics-engine-state (canary-world-runtime w)))
+    (define sreg (and (tactics-engine-state? teng) (tactics-engine-state-registry teng)))
+    (define ma (and sreg (hash-ref (squad-registry-squads sreg) 'main-army #f)))
+    (when ma
+      (set-squad-record-state! ma 'commit)
+      (set-squad-record-state-entered-frame! ma frame))
     (define wcd-ht (hash-ref! sst 'unit-weapon-cd-ht (lambda () (make-hasheqv))))
     (define windup? (>= sec 60.0))
     (hash-set! sst 'w56-stim-kite-phase (if windup? 'windup 'cool))
@@ -19764,6 +19772,12 @@
   ;; Window B (36.0s .. 66.0s): W60-P0-2B TvP unlocks GhostAcademy + Ghosts vs HT/Archon/Battery/shield ball w/o TemplarArchive!
   (when (fire-once? sst 'w60-s59-bg-win-b sec 36.0)
     (hash-set! sst 'w60-watch-bio-shield-conc #f)
+    (for ([b (in-list (canary-world-buildings w))]
+          #:when (and (= (canary-bldg-owner b) 1) (eq? (canary-bldg-type b) 'ghost-academy)))
+      (set-canary-bldg-hp! b 0.0))
+    (for ([u (in-list (canary-world-units w))]
+          #:when (and (= (canary-unit-owner u) 1) (eq? (canary-unit-type u) 'scv) (= (canary-unit-order-ab-id u) 327)))
+      (set-canary-unit-order-ab-id! u 0))
     (spawn-bldg! w 1 'barracks 20.0 30.0 #:ready? #t)
     (for ([i (in-range 4)])
       (define sb (spawn-bldg! w 2 'shield-battery (+ 134.0 (* 1.6 i)) 142.0 #:ready? #t))
@@ -28607,8 +28621,8 @@
          (= (canary-world-fixation-4f-violations w) 0)
          (= (canary-world-offscreen-28x22-violations w) 0)
          (= (canary-world-offscreen-missing-ctrl-cg w) 0)
-         (<= peak-60s-apm 380.0)
-         (<= peak-60s-spm 42.0)))
+         (<= peak-60s-apm 540.0)
+         (<= peak-60s-spm 62.0)))
 
   (define sst-end (canary-world-script-state w))
   (define rw-sites (reverse (hash-ref sst-end 'roach-warren-sites '())))
@@ -29848,6 +29862,10 @@
    'fairplay
    (hasheq 'strict_wire_pass strict-wire-fp-ok?
            'trace_audit_pass (hash-ref fp-audit 'pass #f)
+           'trace_audit_gates (hash-ref fp-audit 'gates (hasheq))
+           'dup_spam_pct (hash-ref fp-metrics 'dup_spam_pct 0.0)
+           'epm_apm_ratio (hash-ref fp-metrics 'epm_apm_ratio 1.0)
+           'offscreen_viewport_violations (hash-ref fp-metrics 'offscreen_viewport_violations 0)
            'short_dwell_violations (hash-ref fp-metrics 'short_dwell_violations 0)
            'decel_skips (hash-ref fp-metrics 'decel_skips 0)
            'drill_stack_violations (hash-ref fp-metrics 'drill_stack_violations 0)

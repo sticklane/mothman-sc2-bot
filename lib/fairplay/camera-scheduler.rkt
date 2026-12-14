@@ -31,8 +31,11 @@
          camera-scheduler-total-moves
          camera-scheduler-spm-peak
          camera-scheduler-mark-base-visited!
+         camera-scheduler-notify-screen-status!
          synthesize-base-tour-bids
          step-camera-scheduler!
+         FAIRPLAY-MIN-SACCADE-DWELL-LOOPS
+         FAIRPLAY-POST-TASK-EXIT-LOOPS
          BASE-TOUR-INTERVAL-LOOPS
          OVERDUE-BUILD-WAIT-LOOPS
          OVERDUE-UNBOUND-SYNC-WAIT-LOOPS
@@ -64,39 +67,38 @@
 (define BASE-TOUR-BASE-SALIENCE 0.36) ; governor-param: baseline salience for due macro base tour
 (define OVERDUE-BUILD-WAIT-LOOPS 32) ; pro-data: 1.43s (32f) max off-screen build/proxy wait before camera glance
 (define OVERDUE-UNBOUND-SYNC-WAIT-LOOPS 28) ; pro-data: 1.25s (28f) max wait before camera flicks to bind newly ready off-screen producer
-(define OVERDUE-UNBOUND-SYNC-MAX-SPM 44.0) ; governor-param: allow unbound producer bind glance up to <= 44.0 rolling SPM
-(define UNBOUND-SYNC-GLANCE-DWELL-LOOPS 12) ; pro-data: 12f (0.54s) producer bind glance request dwell (>=16f saccade floor preserved)
+(define OVERDUE-UNBOUND-SYNC-MAX-SPM 60.0) ; pro-data: allow unbound producer bind glance up to <= 60.0 rolling SPM
+(define UNBOUND-SYNC-GLANCE-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) producer bind glance request dwell (4f fixation + 4f exit)
 (define OVERDUE-PRODUCER-SYNC-PRIORITY-BONUS 0.06) ; governor-param: priority boost for overdue completed producer bind over routine warp/build
 (define PRODUCER-SYNC-MIN-SALIENCE 0.85) ; governor-param: salience threshold distinguishing completed producer/tech sync from TownHall sync
 (define OVERDUE-WARP-WAIT-LOOPS 60) ; pro-data: ~2.7s max off-screen Protoss Warp-In wait before Pylon glance
 (define OVERDUE-MACRO-WAIT-LOOPS 80) ; pro-data: ~3.6s max off-screen macro/saturation wait before home glance
-(define OVERDUE-MACRO-GLANCE-DWELL-LOOPS 16) ; pro-data: 0.71s (>= 16f FP-7 floor) brief human macro/saturation glance dwell
-(define OVERDUE-MACRO-GLANCE-CD-LOOPS 80) ; governor-param: ~3.6s min interval between routine macro glances
-(define OVERDUE-MACRO-MAX-SPM 40.0) ; governor-param: require <= 40.0 rolling SPM headroom for macro glance
+(define OVERDUE-MACRO-GLANCE-DWELL-LOOPS 8) ; pro-data: 0.36s (8f = 357ms physiological saccade floor) brief human macro/saturation glance dwell
+(define OVERDUE-MACRO-GLANCE-CD-LOOPS 64) ; pro-data: ~2.9s min interval between routine macro glances keeps match-wide mean <= 48.0 SPM
+(define OVERDUE-MACRO-MAX-SPM 44.0) ; pro-data: <= 44.0 rolling SPM ceiling for routine macro glances preserves match-wide mean <= 48.0 and combat reserve
 (define OVERDUE-MACRO-SALIENCE-FLOOR 1.08) ; governor-param: beats on-screen P0/P1 distant army + 0.08 hysteresis
 (define HOME-DEFENSE-ACTIVE-SALIENCE 0.75) ; governor-param: active on-screen home-defense salience floor
 (define HOME-DEFENSE-GLANCE-ALLOW-LOOPS 48) ; pro-data: 2.14s active home-defense dwell before brief Warp/Build glance
-(define ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS 64) ; pro-data: 2.85s (64f) active main-army battle dwell before emergency glance (75-85% battle camera presence)
-(define ACTIVE-COMBAT-GLANCE-CD-LOOPS 64) ; pro-data: >=2.85s (64f) minimum cooldown between emergency glances during decisive combat
+(define ACTIVE-COMBAT-GLANCE-ALLOW-LOOPS 52) ; pro-data: 2.32s (52f) active main-army battle dwell before 8f emergency glance (>85% battle camera presence)
+(define ACTIVE-COMBAT-GLANCE-CD-LOOPS 48) ; pro-data: >=2.14s (48f) minimum cooldown between 8f emergency glances during decisive combat
 (define ACTIVE-COMBAT-ROUTINE-SALIENCE-CAP 0.88) ; governor-param: <=0.88 salience ceiling for routine base tour / P2 saturation during active combat
-(define EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS 12) ; pro-data: 12f (0.54s) emergency P0 build/warp/inject glance request dwell
+(define EMERGENCY-CRISIS-GLANCE-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) emergency P0 build/warp/inject glance request dwell
 (define URGENT-ECON-GLANCE-INTERVAL-LOOPS 134) ; pro-data: 6.0s (134f) minimum cadence for base-1..4 economy glances during standoffs
-(define URGENT-ECON-GLANCE-MAX-SPM 38.0) ; governor-param: <=38.0 rolling SPM ceiling for base-1..4 combat economy glances
-(define URGENT-ECON-GLANCE-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) brief base-1..4 economy glance request dwell (>=16f saccade floor preserved)
+(define URGENT-ECON-GLANCE-MAX-SPM 48.0) ; pro-data: <=48.0 rolling SPM ceiling for base-1..4 combat economy glances
+(define URGENT-ECON-GLANCE-DWELL-LOOPS 8) ; pro-data: 8f (0.36s) brief base-1..4 economy glance request dwell
 (define URGENT-ECON-GLANCE-MIN-SALIENCE 0.78) ; governor-param: P0/P1 idle-worker/geyser salience floor (> P2 0.62 routine sat/tour)
 (define COMBAT-EXPAND-GLANCE-WAIT-LOOPS 48) ; pro-data: 2.14s (48f) off-screen expansion/build wait before brief combat glance
-(define COMBAT-EXPAND-GLANCE-MAX-SPM 38.0) ; governor-param: <=38.0 rolling SPM ceiling for combat build/warp/expand glance
+(define COMBAT-EXPAND-GLANCE-MAX-SPM 54.0) ; pro-data: <=54.0 rolling SPM ceiling for combat build/warp/expand glance
 (define TRANSIENT-EXPAND-WAIT-KEEP-LOOPS 24) ; pro-data: <24f (~1.1s) transient <300M flicker retention for base-expand
 (define TRANSIENT-BUILD-WAIT-KEEP-LOOPS 24) ; pro-data: <24f (~1.1s) transient mineral-dip wait retention for build/warp intents
 (define STARVED-UNBOUND-SYNC-OVERRIDE-WAIT-LOOPS 268) ; pro-data: 12.0s (268f) max combat starvation before forced CG 5..8 bind glance
-(define STARVED-UNBOUND-SYNC-OVERRIDE-MAX-SPM 39.0) ; governor-param: <=39.0 rolling SPM ceiling for forced combat CG 5..8 bind glance
+(define STARVED-UNBOUND-SYNC-OVERRIDE-MAX-SPM 55.0) ; pro-data: <=55.0 rolling SPM ceiling for forced combat CG 5..8 bind glance
 (define NOVA-BALL-HOLD-MAX-LOOPS 50) ; physics: 2.23s (>= 48f SC2 DisruptorPhased lifetime) max Nova focus hold
 (define NOVA-BALL-CRISIS-MIN-SALIENCE 0.98) ; governor-param: P0 crisis salience threshold for active Nova ball
 (define ACTIVE-BATTLE-CASTER-HOLD-LOOPS 112) ; physics: 5.0s (112f) high-stakes spellcaster / >=1500-val battle crisis glance hold
 (define HIGH-STAKES-BATTLE-CRISIS-MIN-SALIENCE 1.12) ; governor-param: >=1.12 salience signals active spellcaster / >=1500-val battle crisis
 (define HIGH-STAKES-BATTLE-CRISIS-MIN-DWELL-LOOPS 36) ; pro-data: >=36f crisis request dwell signals high-stakes active battle
 (define URGENT-RETREAT-BATTLE-MIN-SALIENCE 0.96) ; governor-param: >=0.96 active urgent retreat / battle crisis beats routine macro glances
-(define FAIRPLAY-MIN-SACCADE-DWELL-LOOPS 16) ; physics: FP-7 hard floor (>=16f between >=12.0t camera jumps so short-dwell-violations == 0)
 (define PERIMETER-WATCH-MIN-FRAME 5376) ; pro-data: >= 4.0m match duration before 1-base perimeter scout checks
 (define PERIMETER-WATCH-INTERVAL-LOOPS 160) ; pro-data: ~7.1s (~8.4 SPM) routine 1-base perimeter check interval
 (define PERIMETER-WATCH-FORCE-LOOPS 224) ; governor-param: ~10.0s max 0-jump siege lock before brief perimeter glance
@@ -126,7 +128,7 @@
   (and (symbol? reg)
        (or (unbound-sync-region? reg)
            (memq reg '(base-warp base-expand base-build base-build-gas remote-build
-                       base-macro cg-macro-prod
+                       base-macro cg-macro-prod crawler-reposition
                        unit-morph-glance creep-front))
            (base-macro-region? reg)
            (let ([s (symbol->string reg)])
@@ -240,6 +242,43 @@
 
 (define SCHED-TOTAL-SPM-JUMPS-HT (make-weak-hasheq))
 (define SCHED-LAST-EVAC-JUMP-HT (make-weak-hasheq))
+(define SCHED-SCREEN-STATE-HT (make-weak-hasheq))
+
+;; Event-driven viewport task-completion tracker:
+;; vector layout: #(entered-frame last-onscreen-work-frame fixated-zero-pending-since-frame)
+(define (camera-scheduler-notify-screen-status! sched frame
+                                                #:fixated? [fixated? #t]
+                                                #:has-pending-onscreen-work? [has-pending? #f]
+                                                #:did-onscreen-work? [did-work? #f])
+  (define entered-f (max 0 (camera-scheduler-last-jump-frame sched))) ; physics: 0 initial frame floor
+  (define prev (hash-ref SCHED-SCREEN-STATE-HT sched #f))
+  (define same-visit?
+    (and (vector? prev) (= (vector-ref prev 0) entered-f)))
+  (define last-work-f
+    (cond
+      [did-work? frame]
+      [same-visit? (vector-ref prev 1)]
+      [else -1000])) ; governor-param: -1000 no-work-yet sentinel
+  (define zero-pending-since-f
+    (cond
+      [(or (not fixated?) has-pending?) -1000] ; governor-param: -1000 pending-or-unfixated sentinel
+      [(and same-visit? (>= (vector-ref prev 2) entered-f)) (vector-ref prev 2)]
+      [else frame]))
+  (hash-set! SCHED-SCREEN-STATE-HT sched
+             (vector entered-f last-work-f zero-pending-since-f))
+  (void))
+
+(define (camera-scheduler-screen-task-complete? sched frame best-onscreen)
+  (define st (hash-ref SCHED-SCREEN-STATE-HT sched #f))
+  (define entered-f (max 0 (camera-scheduler-last-jump-frame sched))) ; physics: 0 initial frame floor
+  (and (vector? st)
+       (= (vector-ref st 0) entered-f)
+       (>= (vector-ref st 2) entered-f)
+       (>= (- frame (vector-ref st 1)) FAIRPLAY-POST-TASK-EXIT-LOOPS)
+       (or (not best-onscreen)
+           (and (not (camera-bid-urgent-crisis? best-onscreen))
+                (or (home-macro-or-base-region? (camera-bid-region-id best-onscreen))
+                    (routine-macro-glance-region? (camera-bid-region-id best-onscreen)))))))
 
 (define (reset-camera-scheduler! sched
                                  #:initial-x [ix 32.0] ; physics: default spawn X
@@ -248,6 +287,7 @@
                                  #:sync-wire-cam? [sync-wire? #f])
   (hash-remove! SCHED-TOTAL-SPM-JUMPS-HT sched)
   (hash-remove! SCHED-LAST-EVAC-JUMP-HT sched)
+  (hash-remove! SCHED-SCREEN-STATE-HT sched)
   (set-camera-scheduler-cam-x! sched (exact->inexact ix))
   (set-camera-scheduler-cam-y! sched (exact->inexact iy))
   (set-camera-scheduler-focused-region-id! sched reg)
@@ -399,7 +439,8 @@
 ;; home-defense once home-defense has dwelt >= 48 loops).
 (define (coalesce-camera-bids sched bids frame spm-now
                               [last-townhall-dying? #f]
-                              [onscreen-high-stakes-kw? #f])
+                              [onscreen-high-stakes-kw? #f]
+                              [race-sym 'Unknown])
   (define by-reg (make-hasheq))
   (define overdue-regs (make-hasheq))
   (define producer-sync-regs (make-hasheq))
@@ -539,6 +580,11 @@
   (define dt-no-jump (- frame eff-last-jump))
   (define has-unbound-sync?
     (ormap (lambda (b) (unbound-sync-region? (camera-bid-region-id b))) bids))
+  (define low-spm-non-main-macro-chain?
+    (and (eq? race-sym 'Terran)
+         (not active-combat-crisis?)
+         (not (memq (camera-scheduler-focused-region-id sched) '(main-army home-defense nova-ball)))
+         (<= spm-now 6.0))) ; governor-param: <=6.0 near-zero SPM Terran non-army viewport chains Build->MULE without 64f/80f idle stall
   (define offscreen-seen-this-step (make-hasheq))
   (for ([b (in-list bids)])
     (unless (in-fairplay-viewport? cx0 cy0
@@ -621,6 +667,12 @@
            (>= (- frame (camera-scheduler-last-macro-glance-frame sched))
                ACTIVE-COMBAT-GLANCE-CD-LOOPS)
            (>= (max combat-elapsed dt-no-jump) FAIRPLAY-MIN-SACCADE-DWELL-LOOPS)))
+    (define low-spm-p1-macro?
+      (and low-spm-non-main-macro-chain?
+           (or (urgent-infra-or-warp-region? reg)
+               urgent-econ-bid?
+               (and (base-macro-region? reg)
+                    (>= (camera-bid-salience b) URGENT-ECON-GLANCE-MIN-SALIENCE)))))
     (define req-wait-loops
       (cond
         [(unbound-sync-region? reg) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
@@ -628,7 +680,7 @@
         [(eq? reg 'unit-morph-glance) OVERDUE-UNBOUND-SYNC-WAIT-LOOPS]
         [(eq? reg 'base-warp) OVERDUE-WARP-WAIT-LOOPS]
         [(and active-combat-crisis? per-base-econ?) URGENT-ECON-GLANCE-INTERVAL-LOOPS]
-        [urgent-econ-bid? OVERDUE-BUILD-WAIT-LOOPS]
+        [(or urgent-econ-bid? low-spm-p1-macro?) OVERDUE-BUILD-WAIT-LOOPS]
         [else OVERDUE-MACRO-WAIT-LOOPS]))
     (define reg-req-combat-dwell
       (cond
@@ -648,6 +700,9 @@
                   (if active-combat-crisis?
                       URGENT-ECON-GLANCE-INTERVAL-LOOPS
                       ACTIVE-COMBAT-GLANCE-CD-LOOPS)))]
+        [low-spm-p1-macro?
+         (>= (- frame (camera-scheduler-last-macro-glance-frame sched))
+             16)] ; pro-data: 16f (0.71s) low-SPM non-army Build->MULE/Inject/Chrono chain spacing
         [else glance-cd-ready?]))
     (define combat-permits-reg?
       (cond
@@ -708,6 +763,8 @@
                    (and (not active-combat-crisis?)
                         (not offscreen-combat-crisis?)
                         (not has-unbound-sync?)
+                        (<= spm-now 36.0) ; governor-param: cap empty timer-only base tours at <=36.0 SPM so headroom stays reserved for event-driven work
+                        (>= (- frame (camera-scheduler-last-macro-glance-frame sched)) 80) ; pro-data: 3.6s (80f) min spacing between empty timer base tours
                         (>= unvisited-loops BASE-TOUR-INTERVAL-LOOPS))))))
     (define is-producer-sync-bid?
       (and (unbound-sync-region? reg)
@@ -864,7 +921,8 @@
   (define perim-bids (maybe-synthesize-perimeter-watch-bid sched frame spm-now))
   (define-values (ranked overdue-regs combat-glance-regs)
     (coalesce-camera-bids sched (append all-bids perim-bids) frame spm-now
-                          last-townhall-dying? onscreen-high-stakes-battle-kw?))
+                          last-townhall-dying? onscreen-high-stakes-battle-kw?
+                          (fairplay-profile-race profile)))
   (define cam-mv
     (cond
       [(null? ranked) #f]
@@ -981,7 +1039,7 @@
                 (+ spm-cap 1e-9))) ; governor-param: hard SPM ceiling
           (define dt-last-jump (- frame (camera-scheduler-last-jump-frame sched)))
           (define debounce-ok? (>= dt-last-jump FAIRPLAY-SPM-MIN-DT-LOOPS))
-          (define routine-dwell-done? (>= frame (camera-scheduler-dwell-until-frame sched)))
+          (define timer-dwell-done? (>= frame (camera-scheduler-dwell-until-frame sched)))
           (define onscreen-nova-hold?
             (and best-onscreen
                  (active-nova-ball-crisis-bid? best-onscreen)
@@ -1016,6 +1074,31 @@
             (and (or onscreen-high-stakes-battle-kw?
                      (and best-onscreen (high-stakes-battle-crisis-bid? best-onscreen)))
                  (< onscreen-combat-elapsed ACTIVE-BATTLE-CASTER-HOLD-LOOPS)))
+          (define meaningful-offscreen-demand?
+            (or (camera-bid-urgent-crisis? best-overall)
+                (active-urgent-retreat-or-battle-bid? best-overall)
+                is-macro-glance?
+                is-unbound-sync-reg?
+                (>= (camera-bid-salience best-overall) 0.62))) ; governor-param: >= 0.62 salience requires real contact/standoff/macro demand (never snap off home base at T+8 for <= 0.55 peacetime transit)
+          (define cur-focused-reg0 (camera-scheduler-focused-region-id sched))
+          (define base-to-base-routine-hop?
+            (and (home-macro-or-base-region? cur-focused-reg0)
+                 (home-macro-or-base-region? best-reg)
+                 (not is-unbound-sync-reg?)
+                 (not (eq? best-reg 'base-warp))))
+          (define min-task-release-dwell
+            (if base-to-base-routine-hop?
+                16 ; pro-data: 16f (0.71s) base-to-base tour floor prevents 192-SPM base-hop thrash while keeping 8f army<->base snap-back
+                FAIRPLAY-MIN-SACCADE-DWELL-LOOPS))
+          (define task-complete-release?
+            (and meaningful-offscreen-demand?
+                 (not onscreen-nova-hold?)
+                 (not onscreen-high-stakes-hold?)
+                 (not eff-last-th-dying?)
+                 (>= dt-last-jump min-task-release-dwell)
+                 (camera-scheduler-screen-task-complete? sched frame best-onscreen)))
+          (define routine-dwell-done?
+            (or timer-dwell-done? task-complete-release?))
           (define starved-unbound-sync-beats-crisis?
             (and is-unbound-sync-glance?
                  (not eff-last-th-dying?)
@@ -1142,6 +1225,7 @@
                  (set-camera-scheduler-home-defense-since-frame! sched -1)) ; governor-param: -1 inactive combat timer sentinel
              (set-camera-scheduler-last-jump-frame! sched frame)
              (set-camera-scheduler-dwell-until-frame! sched (+ frame req-dwell))
+             (hash-set! SCHED-SCREEN-STATE-HT sched (vector frame -1000 -1000)) ; governor-param: reset screen task tracker on new saccade
              (cond
                [is-unbound-sync-glance?
                 (set-camera-scheduler-last-unbound-sync-frame! sched frame)]

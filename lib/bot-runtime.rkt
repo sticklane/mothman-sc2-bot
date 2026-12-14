@@ -4555,8 +4555,31 @@
                             [exp-has-hv? (ormap v2-protoss-high-value-recall-unit? expedition-units)]
                             [exp-min-tot (if exp-has-hv? 8.0 10.0)] ; pro-data: >=8.0 HV / >=10.0 standard expedition recall floor
                             [exp-min-disc (if exp-has-hv? 6.0 6.0)] ; pro-data: >=6.0 captured disc supply when >=10.0 expedition ambushed
-                            [mode-a-dec
+                            [mode-a-envelope-possible?
                              (and (>= exp-sup exp-min-tot)
+                                  (pair? expedition-units)
+                                  (let* ([en (exact->inexact (length expedition-units))]
+                                         [ecx (/ (for/sum ([u (in-list expedition-units)])
+                                                   (exact->inexact (hash-ref u 'x base-x)))
+                                                 en)]
+                                         [ecy (/ (for/sum ([u (in-list expedition-units)])
+                                                   (exact->inexact (hash-ref u 'y base-y)))
+                                                 en)]
+                                         [max-er
+                                          (for/fold ([mr 0.0]) ([u (in-list expedition-units)]) ; physics: 0.0 initial radius
+                                            (max mr (fast-dist2d ecx ecy
+                                                                 (exact->inexact (hash-ref u 'x ecx))
+                                                                 (exact->inexact (hash-ref u 'y ecy)))))]
+                                         [e-env (v2-enemy-combat-power-within
+                                                 ecx ecy enemy-units enemy-bldgs (+ 22.0 max-er disc-rad))] ; physics: triangle-inequality upper bound on 22.0t disc enemy power
+                                         [tot-exp-val
+                                          (for/sum ([u (in-list expedition-units)])
+                                            (v2-unit-combat-val u))])
+                                    (and (>= e-env 500.0) ; pro-data: >=500v nontrivial multi-unit ambush
+                                         (or (> (+ max-er disc-rad) 22.0) ; physics: >22.0t spread requires per-disc local check
+                                             (< (/ tot-exp-val (max 1.0 e-env)) 0.68)))))] ; pro-data: <0.68x exact lower-bound ratio pre-check
+                            [mode-a-dec
+                             (and mode-a-envelope-possible?
                                   (let-values ([(atx aty atags asup aval)
                                                 (v2-select-recall-2p5-disc expedition-units nova-pts disc-rad exp-min-disc)])
                                     (and atx aty
@@ -4687,7 +4710,8 @@
       (hash-set! kept uid (cons wx wy))))
   (define cands (filter v2-light-ground-watchtower-scout? army-us))
   (for ([tw (in-list (sort towers < #:key (lambda (t) (fast-dist2d mcx mcy (car t) (cdr t)))))]
-        #:when (< (hash-count kept) 2)) ; governor-param: <=2 watchtowers held
+        #:when (and (>= tot-sup 12.0) ; pro-data: >=12.0 main-army combat supply before peeling new watchtower scout
+                    (< (hash-count kept) 2))) ; governor-param: <=2 watchtowers held
     (define wx (car tw))
     (define wy (cdr tw))
     (when (and (not (for/or ([(_u kt) (in-hash kept)]) (<= (fast-dist2d wx wy (car kt) (cdr kt)) 4.0)))
@@ -4760,7 +4784,7 @@
                       (not (v2-unit-hallucination? u)) (combat-unit-record? u #f)))
                ally-units))
      (define tot-sup (for/sum ([u (in-list army-us)]) (v2-unit-combat-supply u)))
-     (if (< tot-sup 12.0) ; pro-data: >=12.0 main-army combat supply before peeling watchtower scout
+     (if (< tot-sup (if (positive? (hash-count exist-ht)) 2.0 12.0)) ; pro-data: >=12.0 supply peels new scout; >=2.0 retains stationed scout
          (values (hasheqv) '())
          (v2-assign-watchtower-scouts towers exist-ht army-us ally-units enemy-units enemy-bldgs
                                       base-x base-y enemy-x enemy-y map-w map-h tot-sup))]))
@@ -4951,7 +4975,7 @@
                                           ally-bldgs enemy-units enemy-bldgs mineral-patches geysers expansion-pads map-grids)
   (and (>= (length ready-ths) 3) ; pro-data: >=3 ready Zerg TownHalls before forward crawler transfer
        (pair? forward-ths)
-       (<= spm 36.0) ; pro-data: <=36.0 SPM headroom ceiling
+       (<= spm 46.0) ; pro-data: <=46.0 rolling SPM headroom ceiling (16 SPM reserve below 62 cap)
        (not (v2-visible-hostile-threat-at? base-x base-y enemy-units enemy-bldgs 28.0)) ; physics: 28.0t peaceful Main
        (not (v2-visible-hostile-threat-at? nat-x nat-y enemy-units enemy-bldgs 28.0)) ; physics: 28.0t peaceful Natural
        (let ([crawler-bldgs
@@ -5297,19 +5321,23 @@
         [(memq ro '(Zerg Terran Protoss)) ro]
         [else 'Terran])))
 
-  ;; Reconcile order ledger against current SC2 observation
-  (define oledger (live-bot-runtime-order-ledger rt))
-  (order-ledger-reconcile-observation! oledger obs)
-
   ;; Resolve known enemy race & entity lists early for initial / snapshot setup
   (define ally-units (hash-ref obs 'ally-units '()))
   (define ally-bldgs (cheese-collect-all-ally-structures obs))
-  ;; Partition non-tumor structures once per step so producer/slot/escrow loops skip 60..213 creep tumors!
+  ;; Partition non-tumor structures once per step so ledger/producer/slot/escrow loops skip 60..213 creep tumors!
   (define-values (non-tumor-ally-bldgs bldg-tumor-recs)
     (partition (lambda (b)
                  (not (and (hash? b)
                            (memq (unit-type-sym b) '(creep-tumor creep-tumor-queen creep-tumor-burrowed)))))
                ally-bldgs))
+
+  ;; Reconcile order ledger against current SC2 observation (skipping inert creep tumors)
+  (define oledger (live-bot-runtime-order-ledger rt))
+  (order-ledger-reconcile-observation!
+   oledger
+   (if (null? bldg-tumor-recs)
+       obs
+       (hash-set obs 'ally-buildings non-tumor-ally-bldgs)))
   (define enemy-units (hash-ref obs 'enemy-units '()))
   (define enemy-bldgs (hash-ref obs 'enemy-buildings '()))
   (define researched-upgs (hash-ref obs 'researched-upgrades '()))
@@ -5355,6 +5383,7 @@
           (hash-remove! l2s 'v2-last-wt-eval-frame)
           (hash-remove! l2s 'v2-simcity-memo-sig)
           (hash-remove! l2s 'v2-simcity-memo-ht)
+          (hash-remove! l2s 'v2-local-mps-memo)
           (hash-remove! l2s 'v2-last-creep-cam-frame)
           (hash-remove! l2s 'v2-last-creep-check-frame)
           (hash-remove! l2s 'v2-prod-rally-ht)
@@ -7376,20 +7405,30 @@
                     (<= (+ (sqr (- fx (exact->inexact tx)))
                            (sqr (- fy (exact->inexact ty))))
                         156.25)))))) ; physics: 12.5t^2 LotV mineral/geyser radius around owned TownHall
-    (define ally-local-mps
-      (if mps-covers-bases?
-          (for/list ([mp (in-list step-mps)]
-                     #:when (and (hash? mp)
-                                 (near-any-ally-th-125? (hash-ref mp 'x #f) (hash-ref mp 'y #f))))
-            mp)
-          '()))
-    (define ally-local-geysers
-      (if (and mps-covers-bases? (pair? step-geysers))
-          (for/list ([g (in-list step-geysers)]
-                     #:when (and (hash? g)
-                                 (near-any-ally-th-125? (hash-ref g 'x #f) (hash-ref g 'y #f))))
-            g)
-          '()))
+    (define-values (ally-local-mps ally-local-geysers)
+      (if (not mps-covers-bases?)
+          (values '() '())
+          (let* ([l2s-mp (rt-l2-scratch rt)]
+                 [th-x-sig (for/sum ([th (in-list ally-ths-fp)] #:when (hash? th))
+                             (exact-round (* 2.0 (exact->inexact (hash-ref th 'x 0.0)))))] ; physics: 0.5t lattice TownHall X checksum
+                 [mp-key (list (length step-mps) (length step-geysers) (length ally-ths-fp) th-x-sig)]
+                 [prev-mp (hash-ref l2s-mp 'v2-local-mps-memo #f)])
+            (if (and (vector? prev-mp)
+                     (<= 0 (- frame (vector-ref prev-mp 0)) 16) ; governor-param: 16f (0.71s) local resource-patch filter TTL
+                     (equal? mp-key (vector-ref prev-mp 1)))
+                (values (vector-ref prev-mp 2) (vector-ref prev-mp 3))
+                (let ([lmps (for/list ([mp (in-list step-mps)]
+                                       #:when (and (hash? mp)
+                                                   (near-any-ally-th-125? (hash-ref mp 'x #f) (hash-ref mp 'y #f))))
+                              mp)]
+                      [lgs (if (pair? step-geysers)
+                               (for/list ([g (in-list step-geysers)]
+                                          #:when (and (hash? g)
+                                                      (near-any-ally-th-125? (hash-ref g 'x #f) (hash-ref g 'y #f))))
+                                 g)
+                               '())])
+                  (hash-set! l2s-mp 'v2-local-mps-memo (vector frame mp-key lmps lgs))
+                  (values lmps lgs))))))
 
     (define m-in
       (m2:macro-step-input
@@ -7673,7 +7712,6 @@
       (list race enemy-race
             (exact-round base-x) (exact-round base-y)
             (exact-round nat-x) (exact-round nat-y)
-            (hash-count rej-sites-ht)
             (length recent-bldg-death-sites)))
     (define simcity-memo-ht
       (let* ([l2s-sc (rt-l2-scratch rt)]
@@ -8231,6 +8269,10 @@
                                    (near-sim-site? (vector-ref crec 5) (vector-ref crec 6))))
               (cons (exact-round (* 2.0 (exact->inexact (vector-ref crec 5)))) ; physics: 0.5t lattice key
                     (exact-round (* 2.0 (exact->inexact (vector-ref crec 6)))))) ; physics: 0.5t lattice key
+            (for/list ([(rxy exp-f) (in-hash rej-sites-ht)]
+                       #:when (and (> exp-f frame) (near-sim-site? (car rxy) (cdr rxy))))
+              (cons (exact-round (* 2.0 (exact->inexact (car rxy)))) ; physics: 0.5t lattice rejected site X
+                    (exact-round (* 2.0 (exact->inexact (cdr rxy)))))) ; physics: 0.5t lattice rejected site Y
             (for/list ([rs (in-list (in-progress-order-ledger-reserved-sites oledger))]
                        #:when (near-sim-site? (reserved-build-site-x rs) (reserved-build-site-y rs)))
               (cons (exact-round (* 2.0 (exact->inexact (reserved-build-site-x rs)))) ; physics: 0.5t lattice key
@@ -8256,13 +8298,16 @@
                                            (near-sim-resource? (exact->inexact (hash-ref b 'x -9999.0))
                                                                (exact->inexact (hash-ref b 'y -9999.0))))))
                                 non-tumor-ally-bldgs)
-                        (let ([local-tumors
-                               (filter (lambda (b)
-                                         (and (hash? b)
-                                              (near-sim-resource? (exact->inexact (hash-ref b 'x -9999.0))
-                                                                  (exact->inexact (hash-ref b 'y -9999.0)))))
-                                       bldg-tumor-recs)])
-                          (if (> (length local-tumors) 8) (take local-tumors 8) local-tumors)))] ; governor-param: <=8 local tumor hubs
+                        (let loop-tum ([ts bldg-tumor-recs] [tacc '()] [tcnt 0])
+                          (cond
+                            [(or (null? ts) (>= tcnt 8)) (reverse tacc)] ; governor-param: <=8 local tumor hubs short-circuits 200-tumor scan
+                            [else
+                             (define b (car ts))
+                             (if (and (hash? b)
+                                      (near-sim-resource? (exact->inexact (hash-ref b 'x -9999.0))
+                                                          (exact->inexact (hash-ref b 'y -9999.0))))
+                                 (loop-tum (cdr ts) (cons b tacc) (add1 tcnt))
+                                 (loop-tum (cdr ts) tacc tcnt))])))]
                       [local-mps
                        (filter (lambda (m)
                                  (and (hash? m)
@@ -16197,7 +16242,7 @@
             (cons wid (cons wid (cons (exact-round wx) (exact-round wy)))))
       (set! macro-intents
             (cons (fp2:make-intent-cmd
-                   #:source 'macro-scout #:priority 3 #:squad-or-group-id 'recon-scout
+                   #:source 'macro-scout #:priority 3 #:squad-or-group-id 'watchtower-scout
                    #:unit-tags (list wid) #:ability-id 16 #:target-kind 'point ; physics: 16 = MOVE
                    #:target-x eff-tx #:target-y eff-ty)
                   macro-intents))))

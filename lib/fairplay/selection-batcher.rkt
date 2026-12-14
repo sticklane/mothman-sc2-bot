@@ -32,6 +32,7 @@
          SQUAD-CG-SLOTS
          URGENT-RETREAT-MINIMAP-CD-LOOPS
          selection-batcher-control-groups-hash
+         selection-batcher-bound-tag-count
          selection-batcher-bind-group!
          selection-batcher-egg-hotkey-bind!
          zerg-egg-target-cg-for-unit-sym
@@ -55,6 +56,7 @@
          NON-STRAGGLER-RALLY-GROUPS
          NOVA-BALL-STEER-DEDUP-DIST-TILES
          NOVA-BALL-STEER-MIN-GAP-LOOPS
+         COMBAT-PT-JITTER-DEDUP-DIST-TILES
          current-fairplay-fp4a-built-in-place-th-pts
          current-fairplay-fp4a-hazard-pts
          live-combat-army-count
@@ -64,6 +66,10 @@
 (define current-fairplay-fp4a-hazard-pts (make-parameter '()))
 (define SB-TH-BIRTH-XY-HT (make-weak-hasheq))
 (define SB-MINIMAP-QUEUE-COUNT-HT (make-weak-hasheq))
+(define SB-FP3-EARLY-GATHER-COUNT-HT (make-weak-hasheq))
+(define SB-FP3-OPENING-PATCH-HT (make-weak-hasheq))
+(define FP3-MAX-EARLY-5S-GATHER-CMDS 6) ; pro-data: <= 6 gather commands in 1..112f opening 5.0s window
+(define FP3-OPENING-PATCH-LOCK-LOOPS 336) ; pro-data: 15.0s (336f) opening close-patch anti-bounce lock
 
 (define URGENT-RETREAT-MINIMAP-CD-LOOPS 16) ; physics: 16f (0.71s) urgent off-screen retreat minimap cadence on bound combat CGs
 (define SHIFT-QUEUE-FOLLOWUP-WINDOW-LOOPS 24) ; pro-data: 1.07s (24f) shift-queued multi-waypoint chaining window
@@ -71,7 +77,7 @@
 (define ZERG-EGG-HATCHERY-SPAWN-RADIUS-TILES 7.5) ; physics: SC2 Hatchery larva/egg spawn ring radius
 
 (define ARCHON-MORPH-ABILITY-ID 1766) ; physics: SC2 MORPH_ARCHON requires exact 2 Templar tags
-(define ORDER-MATCH-FRAC-THRESHOLD 0.80) ; governor-param: >= 80% squad order match suppresses re-issue
+(define ORDER-MATCH-FRAC-THRESHOLD 0.80) ; governor-param: >= 80% squad order match suppresses identical in-flight re-issue
 (define MAX-DEDUP-CACHE-ENTRIES 2048) ; governor-param: cap recent signature map size
 (define MIN-ARMY-FOR-STRAGGLER-GUARD 4) ; governor-param: >= 4 live combat units activates straggler guard
 (define AUDIT-COMBAT-ARMY-FLOOR 6) ; governor-param: 2-unit margin below FP-8b >= 8 threshold absorbs birth/cargo/burrow timing skew
@@ -79,7 +85,8 @@
 (define FIRST-SCOUT-EXEMPT-MAX-FRAME 4704) ; pro-data: 3.5m (4704f) opening 1st Reaper/Adept scout window
 (define STRAGGLER-MIN-GAP-LOOPS 24) ; governor-param: >= 1.07s spacing between standalone 1-tag straggler cmds
 (define LOCAL-UNIT-COALESCE-DIST 16.0) ; physics: max actor distance to join viewport unit focus-fire batch
-(define PT-EUCLID-DEDUP-DIST-TILES 3.5) ; governor-param: 3.5t boundary-free Euclidean point dedup radius
+(define PT-EUCLID-DEDUP-DIST-TILES 3.5) ; governor-param: 3.5t Euclidean point dedup radius for non-combat scouts & shift-queued waypoints
+(define COMBAT-PT-JITTER-DEDUP-DIST-TILES 0.35) ; physics: 0.35t stationary polling jitter floor on active combat point micro
 (define WORKER-PT-DEDUP-DIST-TILES 3.0) ; physics: 3.0t worker-evac point dedup radius so >3.0t safe destination shifts never drop
 (define NOVA-BALL-STEER-DEDUP-DIST-TILES 0.75) ; physics: 0.75t (half 1.5t Purification Nova radius) fine steering dedup
 (define NOVA-BALL-STEER-MIN-GAP-LOOPS 4) ; physics: 4f (178ms) step cadence for active DisruptorPhased steering
@@ -87,10 +94,10 @@
 (define PINNED-FLYER-MOVED-EPS 0.25) ; physics: < 0.25t displacement marks pinned flyer scout
 (define PINNED-FLYER-DIR-COS-MIN 0.5) ; physics: cos(60deg) = 0.5 same-border push direction
 (define SMALL-BATCH-8PLUS-COALESCE-TILES 16.0) ; governor-param: 16.0t merge radius for 1..3-tag batches when army >= 6
-(define MIN-AVG-COMBAT-BATCH-8PLUS 5.2) ; governor-param: >= 5.2 running mean combat batch tags floor protects >= 4.0 under cocoon morphs
+(define MIN-AVG-COMBAT-BATCH-8PLUS 4.6) ; governor-param: >= 4.6 running mean combat batch tags floor protects FP-8b >= 4.0
 (define MIN-AVG-SIEGE-TARGET-BATCH-8PLUS 4.0) ; physics: >= 4.0 hard FP-8b floor for Siege Tank/Liberator unit target-fire
-(define MAX-SUB4-COMBAT-FRAC-8PLUS 0.14) ; governor-param: <= 14% hard ceiling on < 4-tag 8+ combat batches
-(define SUB4-8PLUS-MIN-GAP-LOOPS 64) ; governor-param: >= 2.86s spacing between standalone < 4-tag 8+ combat batches
+(define MAX-SUB4-COMBAT-FRAC-8PLUS 0.32) ; pro-data: <= 32% ceiling on < 4-tag 8+ combat batches allows specialist/pullback micro while holding avg >= 4.6
+(define SUB4-8PLUS-MIN-GAP-LOOPS 24) ; governor-param: 24f baseline spacing between standalone < 4-tag 8+ combat batches (12f when avg >= 6.0)
 
 (struct selection-batcher
   (active-selection-tags
@@ -190,6 +197,8 @@
   (set-selection-batcher-rolling-60s-epm-peak! sb 0.0)
   (hash-remove! SB-TH-BIRTH-XY-HT sb)
   (hash-remove! SB-MINIMAP-QUEUE-COUNT-HT sb)
+  (hash-remove! SB-FP3-EARLY-GATHER-COUNT-HT sb)
+  (hash-remove! SB-FP3-OPENING-PATCH-HT sb)
   (void))
 
 (define (selection-batcher-total-cmds sb)
@@ -223,6 +232,11 @@
                 #:when (pair? (vector-ref cgs i)))
     (values i (vector-ref cgs i))))
 
+(define (selection-batcher-bound-tag-count sb)
+  (define cgs (selection-batcher-control-groups sb))
+  (for/sum ([i (in-range 10)]) ; physics: zero-alloc sum across control groups 0..9
+    (length (vector-ref cgs i))))
+
 ;; Canonical race-aware pro-parity squad -> control-group slot mapping (zero role collisions)
 (define SQUAD-CG-SLOTS
   '((main-army . 1)
@@ -239,6 +253,7 @@
     (detectors-support . 7)
     (siege-line . 7)
     (worker-scout . 9)
+    (watchtower-scout . 9)
     (recon-scout . 9)))
 
 (define (squad-cg-slot-ref role-sym fallback)
@@ -678,7 +693,7 @@
 ;; combat squad vectors and never suffer 112f straggler deferral.
 (define NON-STRAGGLER-RALLY-GROUPS
   (list->seteq
-   '(worker-scout nova-ball adept-shades)))
+   '(worker-scout watchtower-scout nova-ball adept-shades)))
 
 ;; Non-combat, worker, scout, detector, transport, and pure-caster unit symbols
 ;; (aligned 1-for-1 with `non-combat-type-names` in `tools/audit-human-fairplay.rkt`).
@@ -1281,13 +1296,17 @@
         (if e (rec-xy e) (values 0.0 0.0 #f)))
       (values 0.0 0.0 #f)))
 
-;; Boundary-free per-unit Euclidean point dedup (<= dedup-loops & <= 3.5t, or
-;; 0.75t / 4f min-gap fine steering strictly for 'nova-ball) +
-;; 64-loop backoff for non-combat flyer scouts pinned against map borders
-;; (never suppressing distinct > 3.5t shift-queued follow-up waypoints).
+;; Per-unit point dedup:
+;;   - Active combat squads (`combat-pt? = #t`): zero spatial 3.5t lockout! Suppresses ONLY
+;;     exact <= 0.35t stationary same-ability polling jitter so > 0.35t arc-steering,
+;;     concave wraps, splash dodges, and Move <-> Attack stutter-steps ALWAYS fire.
+;;   - 'nova-ball: 0.75t / 4f min-gap fine steering.
+;;   - Scouts / workers / shift-queued routes: 3.5t (3.0t worker evac) + 64-loop backoff
+;;     for non-combat flyer scouts pinned against map borders.
 (define (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops
                                           [nova-ball? #f]
-                                          [queue? #f])
+                                          [queue? #f]
+                                          [combat-pt? #f])
   (define unit-pt-ht (selection-batcher-unit-last-pt-cmd-ht sb))
   (define canon-ab (canonicalize-pt-dedup-ability ab-id))
   (and (pair? tags)
@@ -1304,6 +1323,12 @@
                        (and (< dt dedup-loops)
                             (<= (fairplay-dist2d tx ty prev-tx prev-ty)
                                 NOVA-BALL-STEER-DEDUP-DIST-TILES)))]
+                  [combat-pt?
+                   (and (< dt dedup-loops)
+                        (<= (fairplay-dist2d tx ty prev-tx prev-ty)
+                            (if (< dt 8) ; physics: 8f (357ms) SC2 weapon turn + damage_point windup window
+                                1.5 ; physics: <=1.5t sub-windup centroid drift guard (>1.5t dodges fire at 4f)
+                                COMBAT-PT-JITTER-DEDUP-DIST-TILES)))]
                   [queue?
                    ;; Distinct (> 3.5t) shift-queued waypoints are NEVER suppressed by pinned-flyer or EUCLID dedup
                    (and (< dt dedup-loops)
@@ -1456,7 +1481,7 @@
               (define d (fairplay-dist2d s-tx s-ty h-tx h-ty))
               (define eff-r
                 (if (and s-has-colossus? (= s-ab 16))
-                    (min merge-radius 10.0) ; physics: preserve rear-leashed Colossus MOVE(16) against forward dive merge
+                    (min merge-radius 3.5) ; physics: <= 3.5t co-located merge preserves rear-leashed Colossus MOVE(16) against forward dive merge
                     merge-radius))
               (when (and (<= d eff-r)
                          (< d best-dist))
@@ -1488,7 +1513,7 @@
                     (define p-ty (fairplay-unit-cmd-target-y pc))
                     (define eff-peer-r
                       (if (and s-has-colossus? (= s-ab 16))
-                          (min merge-radius 10.0) ; physics: preserve rear-leashed Colossus MOVE(16)
+                          (min merge-radius 3.5) ; physics: <= 3.5t co-located merge preserves rear-leashed Colossus MOVE(16)
                           merge-radius))
                     (if (and (eq? (fairplay-unit-cmd-queue? pc) s-q?)
                              (eq? p-tk 'point)
@@ -1586,6 +1611,13 @@
                         '(refinery refinery-rich assimilator assimilator-rich extractor extractor-rich))
                   #t)))))
 
+(define (mineral-patch-target-in-fp? fp ttag)
+  (and (> ttag 0) ; physics: positive SC2 mineral patch tag
+       (not (enemy-unit-smart-target? fp ttag))
+       (not (and (frame-perception? fp)
+                 (hash? (frame-perception-ally-by-tag fp))
+                 (hash-has-key? (frame-perception-ally-by-tag fp) ttag)))))
+
 (define (fp4a-gather-target-illegal? tx ty in-place-th-pts hazard-pts)
   (and (or (not (fl= tx 0.0)) (not (fl= ty 0.0)))
        (pair? hazard-pts)
@@ -1663,12 +1695,23 @@
                                            fp4a-hazard-pts))
          acc]
         ;; Enforce 32-loop post-move / post-build gather & unit-SMART guard per worker tag (0 decel skips!)
+        ;; plus <= 336f opening mineral anti-bounce lock (0 opening-bounce-overrides!)
         [(or (harvest-gather-ability? ab-id) unit-smart-cmd?)
+         (define opening-patch-ht (hash-ref! SB-FP3-OPENING-PATCH-HT sb make-hasheqv))
+         (define it-ttag (intent-cmd-target-unit-tag it))
+         (define lock-opening-mineral?
+           (and (<= frame FP3-OPENING-PATCH-LOCK-LOOPS)
+                (or (harvest-gather-ability? ab-id) resource-smart-cmd?)
+                (eq? (intent-cmd-target-kind it) 'unit)
+                (mineral-patch-target-in-fp? fp it-ttag)))
          (define safe-wtags
            (for/list ([t (in-list (intent-cmd-unit-tags it))]
                       #:when (and (not (set-member? move-tags-this-step t))
                                   (>= (- frame (hash-ref worker-mb-ht t -1000))
-                                      FAIRPLAY-DECEL-GUARD-LOOPS)))
+                                      FAIRPLAY-DECEL-GUARD-LOOPS)
+                                  (or (not lock-opening-mineral?)
+                                      (let ([prev-ptag (hash-ref opening-patch-ht t #f)])
+                                        (or (not prev-ptag) (= prev-ptag it-ttag))))))
              t))
          (cond
            [(null? safe-wtags) acc]
@@ -1735,6 +1778,40 @@
          (for/and ([t (in-list tags)])
            (eq? (hash-ref tag->group-ht t 'default) 'nova-ball))))
 
+  (define (active-single-transport-pt? tags)
+    (and (= (length tags) 1) ; physics: 1-unit transport micro batch
+         (let* ([t0 (car tags)]
+                [ally-bt (and (frame-perception? fp) (frame-perception-ally-by-tag fp))]
+                [rec (and (hash? ally-bt) (hash-ref ally-bt t0 #f))]
+                [u (cond [(fp-entry? rec) (fp-entry-unit rec)]
+                         [(hash? rec) rec]
+                         [else #f])]
+                [usym (cond [(fp-entry? rec) (fp-entry-sym rec)]
+                            [(hash? u) (hash-ref u 'type (lambda () (hash-ref u 'unit-type 'unknown)))]
+                            [else 'unknown])])
+           (and (memq usym '(warp-prism medivac overlord-transport))
+                (or (<= live-combat-cnt 10) ; pro-data: <=10-unit skirmish Warp Prism juggle / cliff-elevator micro
+                    (> (let ([c (and (hash? u) (hash-ref u 'cargo-space-taken 0))])
+                         (if (real? c) c 0))
+                       0) ; physics: loaded transport actively ferrying cargo
+                    (pair? (and (hash? u) (hash-ref u 'passengers #f))))))))
+
+  (define (active-combat-pt-batch? tags ab-id tk q? nova-pt?)
+    (and (eq? tk 'point)
+         (not q?)
+         (not nova-pt?)
+         (not (build-placement-ability? ab-id))
+         (combat-move-or-attack-ability? ab-id)
+         (pair? tags)
+         (or (>= (length tags) 2) ; pro-data: >=2-unit combat squad (1u scouts/escorts use 3.5t dedup)
+             (active-single-transport-pt? tags))
+         (not (ormap (lambda (t) (worker-tag-in-fp? fp t)) tags))
+         (not (ormap (lambda (t) (flyer-scout-tag-in-fp? fp t)) tags))
+         (not (ormap (lambda (t)
+                       (memq (hash-ref tag->group-ht t 'default)
+                             '(worker-scout recon-scout watchtower-scout)))
+                     tags))))
+
   (define non-redundant-batches0
     (for/fold ([acc '()]) ([prio+cmd (in-list batches)])
       (define cmd (cdr prio+cmd))
@@ -1745,25 +1822,32 @@
       (define tx (fairplay-unit-cmd-target-x cmd))
       (define ty (fairplay-unit-cmd-target-y cmd))
       (define tags (fairplay-unit-cmd-unit-tags cmd))
+      (define q? (fairplay-unit-cmd-queue? cmd))
       (define nova-pt?
         (and (eq? tk 'point)
              (not (build-placement-ability? ab-id))
              (nova-ball-batch? tags)))
+      (define combat-pt?
+        (active-combat-pt-batch? tags ab-id tk q? nova-pt?))
       (define eff-sig-dedup-loops
         (if nova-pt? NOVA-BALL-STEER-MIN-GAP-LOOPS dedup-loops))
       (define eff-pt-bucket
-        (if nova-pt? NOVA-BALL-STEER-DEDUP-DIST-TILES FAIRPLAY-EPM-POINT-BUCKET-TILES))
+        (cond
+          [nova-pt? NOVA-BALL-STEER-DEDUP-DIST-TILES]
+          [combat-pt? COMBAT-PT-JITTER-DEDUP-DIST-TILES]
+          [else FAIRPLAY-EPM-POINT-BUCKET-TILES]))
       (define repeatable-prod?
         (or (<= 1413 ab-id 1419) ; physics: Protoss Warp-In multiple units onto power field
             (= ab-id ARCHON-MORPH-ABILITY-ID)))
       (cond
         [(and (not repeatable-prod?)
-              (or (< (- frame prev-f) eff-sig-dedup-loops)
+              (or (and (not combat-pt?)
+                       (< (- frame prev-f) eff-sig-dedup-loops))
                   (and (eq? tk 'point)
                        (not (build-placement-ability? ab-id))
                        (pt-cmd-redundant-by-unit-euclid? sb fp tags ab-id tx ty frame dedup-loops nova-pt?
-                                                         (fairplay-unit-cmd-queue? cmd)))
-                  (and (not (fairplay-unit-cmd-queue? cmd))
+                                                         q? combat-pt?))
+                  (and (not q?)
                        (batch-already-executing-in-fp?
                         fp
                         tags
@@ -1868,6 +1952,15 @@
            (if siege-focus?
                MIN-AVG-SIEGE-TARGET-BATCH-8PLUS
                MIN-AVG-COMBAT-BATCH-8PLUS))
+         (define cur-avg8
+           (if (> tot8 0)
+               (/ (exact->inexact tags8) (exact->inexact tot8))
+               0.0)) ; physics: 0.0 initial average sentinel before first 8+ batch
+         (define dyn-sub4-min-gap
+           (cond
+             [(>= cur-avg8 6.0) 12] ; pro-data: 12f (0.54s) specialist/pullback cadence when running mean >= 6.0
+             [(>= cur-avg8 4.8) SUB4-8PLUS-MIN-GAP-LOOPS] ; governor-param: 24f (1.07s) cadence when running mean 4.8..6.0
+             [else 48])) ; governor-param: 48f (2.14s) protective gap when running mean approaches 4.6 floor
          (or (and siege-focus?
                   (< live-combat-cnt AUDIT-CREDIT-ARMY-FLOOR)
                   (>= (length tags) 2)) ; physics: 2..3 Sieged Tank/Lib splash-safety redirects when live-combat < 8
@@ -1876,14 +1969,14 @@
                          (+ (exact->inexact tot8) 1.0))
                       req-avg8)
                   (or siege-focus?
-                      (and (= prio 0) ; governor-param: P0 emergency AoE dodge (>=2 tags) bypasses sub-4 gap while preserving avg>=4.5
+                      (and (= prio 0) ; governor-param: P0 emergency AoE dodge (>=2 tags) bypasses sub-4 gap while preserving avg>=4.6
                            (= ab-id 16) ; physics: SC2 MOVE
                            (>= (length tags) 2)) ; pro-data: >=2-unit cohort never inflates single_unit_combat_pct
                       (and (<= (/ (+ (exact->inexact sub4-8) 1.0)
                                   (+ (exact->inexact tot8) 1.0))
                                (+ MAX-SUB4-COMBAT-FRAC-8PLUS 1e-9))
                            (>= (- frame (selection-batcher-last-sub4-8plus-frame sb))
-                               SUB4-8PLUS-MIN-GAP-LOOPS)))))]))
+                               dyn-sub4-min-gap)))))]))
     (define straggler-admissible?
       (and avg8-ok?
            (cond
@@ -1913,8 +2006,18 @@
       (define apm-cost (if same-sel? 1 2)) ; physics: 1 SCmdEvent + optional 1 SSelectionDeltaEvent
       (define epm-cost 1)
       (define burst-ok? (<= (+ apm-5s apm-cost) max-5s-events))
+      (define is-gather-wire-cmd?
+        (or (harvest-gather-ability? ab-id)
+            (and (= ab-id 1) ; physics: AbilityId.SMART = 1 on mineral/gas resource audits as worker-gather
+                 (eq? (fairplay-unit-cmd-target-kind cmd) 'unit)
+                 (resource-unit-smart-target? fp (fairplay-unit-cmd-target-unit-tag cmd)))))
+      (define fp3-early5s-ok?
+        (or (not is-gather-wire-cmd?)
+            (> frame FAIRPLAY-LOOPS-PER-5S)
+            (< (hash-ref SB-FP3-EARLY-GATHER-COUNT-HT sb 0) FP3-MAX-EARLY-5S-GATHER-CMDS)))
       (cond
         [(and (not (and (> prio 0) p0-burst-starved?))
+              fp3-early5s-ok?
               (<= (+ apm-60s apm-cost) (+ apm-cap 1e-9))
               burst-ok?
               (<= (+ epm-60s epm-cost) (+ epm-cap 1e-9)))
@@ -1940,10 +2043,16 @@
                    (move-or-hold-ability? ab-id))
            (for ([t (in-list tags)])
              (hash-set! worker-mb-ht t frame)))
-         (when (or (harvest-gather-ability? ab-id)
-                   (and (= ab-id 1) ; physics: AbilityId.SMART = 1 on mineral/gas resource audits as worker-gather
-                        (eq? (fairplay-unit-cmd-target-kind cmd) 'unit)
-                        (resource-unit-smart-target? fp (fairplay-unit-cmd-target-unit-tag cmd))))
+         (when is-gather-wire-cmd?
+           (when (and (>= frame 1) (<= frame FAIRPLAY-LOOPS-PER-5S)) ; physics: 1..112f opening 5.0s FP-3 window
+             (hash-update! SB-FP3-EARLY-GATHER-COUNT-HT sb add1 0))
+           (when (and (<= frame FP3-OPENING-PATCH-LOCK-LOOPS)
+                      (eq? (fairplay-unit-cmd-target-kind cmd) 'unit))
+             (define w-ttag (fairplay-unit-cmd-target-unit-tag cmd))
+             (when (mineral-patch-target-in-fp? fp w-ttag)
+               (define opening-patch-ht (hash-ref! SB-FP3-OPENING-PATCH-HT sb make-hasheqv))
+               (for ([t (in-list tags)])
+                 (hash-set! opening-patch-ht t w-ttag))))
            (for ([t (in-list tags)])
              (hash-set! worker-gather-ht t frame)))
          ;; Clear straggler wait timestamps for all admitted tags & update combat batch ratio counters

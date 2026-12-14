@@ -298,31 +298,43 @@
              'ally-units (append (list stuck-probe) nat-probes main-probes stalkers-p)
              'enemy-units '()))
      (define dispatched-wid #f)
+     (define dispatched-f 6000)
      (for ([f (in-range 6000 6036 4)] #:unless dispatched-wid)
-       (void (step-live-bot-runtime! rt-pb (hash-set obs-pb0 'frame f)))
+       (define r-pb (step-live-bot-runtime! rt-pb (hash-set obs-pb0 'frame f)))
        (define pe (hash-ref (rt-l2-scratch rt-pb) 'v2-pending-expand-escrow #f))
        (define pb (hash-ref (rt-l2-scratch rt-pb) 'v2-pending-build-escrow #f))
+       (define wire-bldg-cmd
+         (findf (lambda (c) (<= 880 (fairplay-unit-cmd-ability-id c) 895))
+                (fairplay-step-result-wire-unit-commands (hash-ref r-pb 'fairplay-step-result))))
        (cond
-         [(vector? pe) (set! dispatched-wid (vector-ref pe 1))]
-         [(vector? pb) (set! dispatched-wid (vector-ref pb 1))]))
+         [(vector? pe) (set! dispatched-wid (vector-ref pe 1)) (set! dispatched-f f)]
+         [(vector? pb) (set! dispatched-wid (vector-ref pb 1)) (set! dispatched-f f)]
+         [wire-bldg-cmd
+          (set! dispatched-wid (car (fairplay-unit-cmd-unit-tags wire-bldg-cmd)))
+          (set! dispatched-f f)]))
      (define err-wid (or dispatched-wid 78100))
+     (define err-frame (+ dispatched-f 4))
      (void (step-live-bot-runtime!
             rt-pb
             (hash-set* obs-pb0
-                       'frame 6064
+                       'frame err-frame
                        'action-errors (list (hash 'unit-tag err-wid 'result 44))))) ; physics: 44 = CantBuildLocationInvalid
      (define fb-cd-ht (hash-ref (rt-l2-scratch rt-pb) 'v2-failed-builder-cd-ht #hasheqv()))
-     (check-true (> (hash-ref fb-cd-ht err-wid 0) 6064)
+     (check-true (> (hash-ref fb-cd-ht err-wid 0) err-frame)
                  (format "W76-2b1: #5198877 Failed builder Probe ~a must enter 448f failed-builder cooldown" err-wid))
      ;; Step again and confirm next builder picked is NOT err-wid!
      (define next-wid #f)
-     (for ([f (in-range 6068 6100 4)] #:unless next-wid)
-       (void (step-live-bot-runtime! rt-pb (hash-set obs-pb0 'frame f)))
+     (for ([f (in-range (+ err-frame 4) (+ err-frame 36) 4)] #:unless next-wid)
+       (define r-nb (step-live-bot-runtime! rt-pb (hash-set obs-pb0 'frame f)))
        (define pe (hash-ref (rt-l2-scratch rt-pb) 'v2-pending-expand-escrow #f))
        (define pb (hash-ref (rt-l2-scratch rt-pb) 'v2-pending-build-escrow #f))
+       (define wire-bldg-cmd
+         (findf (lambda (c) (<= 880 (fairplay-unit-cmd-ability-id c) 895))
+                (fairplay-step-result-wire-unit-commands (hash-ref r-nb 'fairplay-step-result))))
        (cond
          [(vector? pe) (set! next-wid (vector-ref pe 1))]
-         [(vector? pb) (set! next-wid (vector-ref pb 1))]))
+         [(vector? pb) (set! next-wid (vector-ref pb 1))]
+         [wire-bldg-cmd (set! next-wid (car (fairplay-unit-cmd-unit-tags wire-bldg-cmd)))]))
      (when next-wid
        (check-not-equal? next-wid err-wid
                          "W76-2b2: Next build dispatch must rotate away from cooled-down Probe")))
