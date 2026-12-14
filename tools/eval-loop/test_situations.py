@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from play_library import import_packs
-from replay_archive import connect, inventory
+from play_review import encode, separate_warp_ins
+from replay_archive import connect, inventory, load, migrate_warp_ins
 from situations import describe, encounters, grade, index_pro
 
 
@@ -27,6 +28,30 @@ class SituationTests(unittest.TestCase):
             ],
         }
         self.scenes = describe(self.game, encounters(self.game), 1)
+
+    def test_warp_ins_are_not_buildings_and_cache_repair_is_repeatable(self):
+        self.game["buildings"].extend(
+            [
+                [100, 1, "Adept", 20, 22, 180, 900, 10],
+                [102, 1, "Zealot", 21, 21, None, 110, 11],
+            ]
+        )
+        self.game["born"] = [[300, 1, "Probe", 19, 22, 44]]
+        self.game["kills"].append([900, 1, "Adept", 34, 21, "Zergling", True])
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            db = connect(out)
+            db.execute("insert into games values('key', 'ready', '', 1)")
+            (out / "key.js").write_text(f'storeGame("key",{encode(self.game)})')
+            migrate_warp_ins(db, out)
+            migrated = load(out, "key")
+            db.close()
+        self.assertTrue(separate_warp_ins(self.game))
+        self.assertFalse(separate_warp_ins(self.game))
+        self.assertEqual(migrated, self.game)
+        self.assertEqual([b[2] for b in migrated["buildings"]], ["Nexus", "Nexus"])
+        self.assertEqual([b[0] for b in migrated["born"]], [180, 300])
+        self.assertFalse(migrated["kills"][-1][-1])
 
     def test_parallel(self):
         self.assertEqual(

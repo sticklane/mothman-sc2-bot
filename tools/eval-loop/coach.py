@@ -8,7 +8,7 @@ from play_review import encode, profile, references, save
 from replay_archive import OUTPUT, connect, load
 from situations import describe, encounters, grade, index_pro
 
-MODEL = 4
+MODEL = 5
 INDEX = {}
 
 

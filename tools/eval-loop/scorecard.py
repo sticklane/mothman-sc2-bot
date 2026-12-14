@@ -254,6 +254,33 @@ def comparison(root, job):
     )
 
 
+def order_panel(root):
+    folder = root / "highlights"
+    study = document(folder / "orders.json")
+    cards = []
+    for row in study.get("examples", []):
+        key = row["video"]
+        if len(key) != 64 or not all(c in "0123456789abcdef" for c in key):
+            return ""
+        if not (folder / (key + ".mp4")).is_file():
+            return ""
+        title = escape(row["title"])
+        ours, theirs = row["losses"]
+        cards.append(f"""<article><small>{escape(row["label"])} · {clock(row["loop"])}</small>
+        <h3>{title}</h3><p>{escape(row["decision"])}</p>
+        <video controls playsinline preload="none" aria-label="{title}" poster="highlights/{key}.jpg" src="highlights/{key}.mp4"></video>
+        <p><b>{ours} defenders and {theirs} attackers lost</b> in this view.</p>
+        <p>{escape(row["note"])}</p>
+        <a href="play/index.html#{escape(row["sha"])}:{int(row["side"])}">Review the replay</a></article>""")
+    if len(cards) != 2:
+        return ""
+    return f"""<section id="decisions"><small>Decision review · Tactical replays</small>
+    <h2>{escape(study["question"])}</h2>
+    <p>Both clips start at the order marked in gold. Green shows the defenders. Crosses mark deaths over the next {int(study["seconds"])} seconds.</p>
+    <div class="filters"><button id="play-pair">Play both from the start</button></div>
+    <div class="clips">{"".join(cards)}</div><p>{escape(study["test"])}</p></section>"""
+
+
 def gallery(root):
     out = root / "highlights"
     cards = []

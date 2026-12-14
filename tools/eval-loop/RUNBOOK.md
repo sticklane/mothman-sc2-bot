@@ -26,6 +26,12 @@ This verifies three 2024 tournament archives against the checksums published at 
 
 Local game totals use only completed pairs for the displayed revision. The AI Arena panel reads dated competition snapshots in runtime/ratings. Each JSON report contains at (UTC), run_id and bots with name, active, elo and updated (last upload). If a more recent match is available under prod_aiarena it falls back to each bot's latest archived match. Check the source and date. For non-macro mineral defense drills, the worker count comes from the arena report or enemy-attributed deaths in a single replay with a matching enemy wave and complete time window. The combat result remains unchanged.
 
+## Comparing two orders
+
+Run `python3 run_clips.py --orders inputs/probe-defense.json` from the installed evaluation directory to rebuild the two annotated clips on this machine. The file contains manually reviewed orders from the local replay archive. Each clip starts at the selected order. The gold marker stays at its original map coordinates even when the target moves. Green always marks the defender. The casualty counts cover a rectangle extending 14 tiles horizontally and 10 vertically from the center in each direction. These examples do not affect the paired game score.
+
+For another decision, supply a JSON object with `question`, `seconds`, `test` and two entries in `examples`. Each entry needs the replay SHA-256 in `sha`, defender slot in `side`, starting game loop in `loop`, `center` as [x, y], `order` as [x, y, caption], and text for `title`, `label`, `decision` and `note`. Verify the order against the command events. Tracker data supplies deaths and building locations.
+
 ## Replay review
 
 Open runtime/play/index.html in Chrome. The separate mothman-replay-review.service runs play_library.py under the arena user. The scanner looks for local SC2Replay files under the home directory, skips symlinks and development or credential directories, hashes changed files, and checks again two minutes after each sweep. Keep the generated SQLite database and scripts in runtime/play. They contain local game records. The monitor never uploads them. Unsupported games are listed in coverage.json.

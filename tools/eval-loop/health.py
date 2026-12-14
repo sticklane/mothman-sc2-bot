@@ -9,7 +9,7 @@ from games import overview
 from loop import read
 from progress import progress
 from roach_review import panel as roach_panel
-from scorecard import gallery, ladder, new_references, scorecard
+from scorecard import gallery, ladder, new_references, order_panel, scorecard
 
 NAMES = {
     "macro": "Economy under pressure",
@@ -398,6 +398,7 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
 {alerts}<div class="note">Updates every 10 seconds at the top. Scroll down to pause updates while reading.</div>
 {ladder(root)}
 {gallery(root)}
+{order_panel(root)}
 {new_references(root)}
 {scorecard(root, state.get("revision", ""), NAMES)}
 {roach_panel(root, state.get("revision", ""))}
@@ -412,7 +413,15 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
 <section><table><thead><tr><th>Test</th><th>Status</th><th>Details</th></tr></thead>
 <tbody>{"".join(rows)}</tbody></table></section>
 <a href="status.json">Scheduler state</a> &nbsp; <a href="events.jsonl">History</a>
-<script>for(const group of document.querySelectorAll('.series')){{
+<script>
+const pairButton=document.getElementById('play-pair');
+if(pairButton)pairButton.onclick=()=>{{
+  for(const clip of document.querySelectorAll('#decisions video')){{
+    clip.currentTime=0;
+    clip.play().catch(()=>{{pairButton.textContent='Use the video controls to play each clip'}});
+  }}
+}};
+for(const group of document.querySelectorAll('.series')){{
  const buttons=group.querySelectorAll('button');
  for(const button of buttons)button.onclick=()=>{{
   for(const other of buttons)other.setAttribute('aria-pressed',String(other===button));

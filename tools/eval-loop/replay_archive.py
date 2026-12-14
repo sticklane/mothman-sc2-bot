@@ -7,11 +7,11 @@ import sqlite3
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from play_review import encode, parse, save
+from play_review import TRACKER_VERSION, encode, parse, save, separate_warp_ins
 
 HOME = Path.home()
 OUTPUT = HOME / "sc2-local-arena/eval-loop/runtime/play"
-VERSION = 1
+VERSION = TRACKER_VERSION
 
 
 def paths(roots):
@@ -84,8 +84,29 @@ def inventory(db, roots):
     return seen
 
 
+def migrate_warp_ins(db, out):
+    # Version 1 already stored the completion loop and death flag, so the
+    # archive can be repaired without decoding each source replay again.
+    updated = 0
+    rows = db.execute("select sha,status from games where version=1").fetchall()
+    for key, status in rows:
+        if status != "error":
+            try:
+                game = load(out, key)
+            except (OSError, ValueError, IndexError):
+                continue  # Schedule a fresh decode below.
+            if separate_warp_ins(game):
+                save(out / (key + ".js"), f"storeGame({encode(key)},{encode(game)})")
+                updated += 1
+        db.execute("update games set version=2 where sha=?", (key,))
+    db.commit()
+    if rows:
+        print(updated, "replays with warp-ins corrected", flush=True)
+
+
 def scan(out=OUTPUT, roots=(HOME,), workers=6):
     db = connect(out)
+    migrate_warp_ins(db, out)
     index = inventory(db, roots)
     known = {
         k: status

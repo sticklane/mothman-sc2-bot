@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import host_replays
-from scorecard import comparison, gallery, ladder, summarize
+from scorecard import comparison, gallery, ladder, order_panel, summarize
 from worker_drills import replay_loss
 
 
@@ -36,6 +36,41 @@ class ReviewTest(unittest.TestCase):
                 host_replays.download(self.root, path.name, digest)
             request.assert_called_once()
         self.assertEqual(path.read_bytes(), data)
+
+    def test_order_review_needs_both_clips(self):
+        folder = self.root / "highlights"
+        folder.mkdir()
+        rows = [
+            {
+                "title": "A & B",
+                "video": key,
+                "sha": key,
+                "side": 1,
+                "label": "Drill",
+                "loop": 224,
+                "losses": [6, 2],
+                "decision": "Attack",
+                "note": "",
+            }
+            for key in ("a" * 64, "b" * 64)
+        ]
+        (folder / "orders.json").write_text(
+            json.dumps(
+                {
+                    "question": "What happened?",
+                    "examples": rows,
+                    "test": "",
+                    "seconds": 12,
+                }
+            )
+        )
+        (folder / (rows[0]["video"] + ".mp4")).touch()
+        self.assertEqual(order_panel(self.root), "")
+        (folder / (rows[1]["video"] + ".mp4")).touch()
+        html = order_panel(self.root)
+        self.assertEqual(html.count("<video"), 2)
+        self.assertIn("A &amp; B", html)
+        self.assertIn("6 defenders and 2 attackers", html)
 
     def test_wave(self):
         row = {"start_loop": 120, "end_loop": 220, "p2_start_types": {"zergling": 1}}

@@ -368,6 +368,12 @@ def match_set(meta, root):
 # Only describe a specific implementation when its marker was added in this pair.
 FEATURES = [
     (
+        "tactics/squad-micro",
+        "(define (melee-pack-at?",
+        "Zerglings in the mineral line",
+        "Can workers save more Probes by attacking nearby raiders as a group? Check Probe losses and mining income after the six-Zergling runby.",
+    ),
+    (
         "tactics/mineral-line-defense",
         "(define melee-breach?",
         "Early melee defense",

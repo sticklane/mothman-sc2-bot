@@ -11,6 +11,16 @@ from pro import DEFAULT_REFERENCE, _replay_tools
 
 ROOT = Path(__file__).resolve().parent / "runtime"
 FPS = 22.4
+TRACKER_VERSION = 2
+WARP_INS = {
+    "Adept",
+    "Archon",
+    "DarkTemplar",
+    "HighTemplar",
+    "Sentry",
+    "Stalker",
+    "Zealot",
+}
 BASE = {"Nexus": "P", "CommandCenter": "T", "Hatchery": "Z"}
 PROS = {
     "Bly",
@@ -90,6 +100,22 @@ PRODUCTION = {
 
 def clean(raw):
     return raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)
+
+
+def separate_warp_ins(game):
+    """SC2 sends init and done for both structures and units warping in."""
+    warps = [row for row in game["buildings"] if row[2] in WARP_INS]
+    if not warps:
+        return False
+    game["buildings"] = [row for row in game["buildings"] if row[2] not in WARP_INS]
+    for _, side, unit, x, y, done, _, idx in warps:
+        if done is not None:
+            game["born"].append([done, side, unit, x, y, idx])
+    game["born"].sort(key=lambda row: row[0])
+    for death in game["kills"]:
+        if death[2] in WARP_INS:
+            death[-1] = False
+    return True
 
 
 def parse(path):
@@ -204,6 +230,7 @@ def parse(path):
                 del units[idx]
     if not game["born"] and not game["buildings"] and not game["positions"]:
         raise ValueError("No usable tracker data")
+    separate_warp_ins(game)
     return game
 
 
@@ -330,7 +357,8 @@ def references(out):
     packs = sorted((out.parent.parent / "inputs/pro-packs").glob("*/*.SC2Replay"))
     stamp = [
         DEFAULT_REFERENCE.stat().st_mtime_ns,
-        [(p.stem, p.stat().st_mtime_ns) for p in packs],
+        [[p.stem, p.stat().st_mtime_ns] for p in packs],
+        TRACKER_VERSION,
     ]
     if cache.exists() and json.loads(cache.read_text())["stamp"] == stamp:
         return json.loads(cache.read_text())["rows"]

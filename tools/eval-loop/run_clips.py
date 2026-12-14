@@ -13,7 +13,7 @@ from pathlib import Path
 
 from clips import WORKERS, cues
 from games import clock, document, unit_label
-from play_review import encode, parse, save
+from play_review import TRACKER_VERSION, encode, parse, save
 
 HOME = Path(__file__).resolve().parent
 ROOT = HOME / "runtime"
@@ -43,9 +43,10 @@ def layout(g, job, t):
     label(850, 10, clock(t), 25, MINT, True)
     d.rectangle((20, 58, 603, 500), fill="#0b151d")
     cx, cy = job["focus_hint"]
+    scale = job.get("scale", 9)
 
     def xy(x, y):
-        return round(312 + (x - cx) * 9), round(279 - (y - cy) * 9)
+        return round(312 + (x - cx) * scale), round(279 - (y - cy) * scale)
 
     for x in range(0, 256, 4):
         for y in range(0, 256, 4):
@@ -53,7 +54,9 @@ def layout(g, job, t):
             if 25 < a < 600 and 64 < b < 495:
                 d.point((a, b), fill="#577283")
     for a in range(1, 4):
-        rad = 54 * a
+        rad = 6 * scale * a
+        if rad > 210:
+            break
         d.ellipse((312 - rad, 279 - rad, 312 + rad, 279 + rad), outline="#1a303a")
     labels = []
     for born, p, n, x, y, done, gone, _ in g["buildings"]:
@@ -74,6 +77,13 @@ def layout(g, job, t):
         if not any(abs(a - i) < 128 and abs(b - j) < 23 for i, j in labels):
             label(min(a + 10, 465), b - 11, unit_label(n)[:17], 15, col)
             labels.append((a, b))
+    if "order" in job:
+        ox, oy, caption = job["order"]
+        a, b = xy(ox, oy)
+        gold = "#ffda80"
+        d.ellipse((a - 11, b - 11, a + 11, b + 11), outline=gold, width=2)
+        d.line((a, b - 11, a, 110), fill=gold, width=2)
+        label(38, 74, caption, 21, gold, True)
     lost = {1: Counter(), 2: Counter()}
     for tick, p, name, x, y, _, _ in job["events"]:
         if tick > t:
@@ -194,7 +204,7 @@ def prepare(root=ROOT):
             key = hashlib.sha256(path.read_bytes()).hexdigest()
             video = out / (key + ".mp4")
             info = out / (key + ".json")
-            if not (info.exists() and video.exists()):
+            if not video.exists() or document(info).get("tracker") != TRACKER_VERSION:
                 game = parse(path)
                 if game["names"][0] != row["bot1"]:
                     continue
@@ -234,6 +244,7 @@ def prepare(root=ROOT):
                         dict(
                             job,
                             key=key,
+                            tracker=TRACKER_VERSION,
                             replay_path=str(path),
                             result=result,
                             revision=meta["revision"],
@@ -249,6 +260,65 @@ def prepare(root=ROOT):
     if items:
         save(out / "playlist.json", encode({"items": items}))
     return items
+
+
+def order_review(spec, root=ROOT):
+    """Render two annotated decisions over the same duration and local area."""
+    import sqlite3
+
+    folder = root / "highlights"
+    folder.mkdir(exist_ok=True)
+    database = (root / "play/archive.sqlite").resolve().as_uri() + "?mode=ro"
+    duration = round(spec["seconds"] * FPS)
+    if len(spec["examples"]) != 2 or not 0 < duration <= 60 * FPS:
+        raise ValueError("Expected two examples and up to one minute of play")
+    items = []
+    with sqlite3.connect(database, uri=True) as db:
+        for row in spec["examples"]:
+            key = row["sha"]
+            path = next(
+                (
+                    Path(p)
+                    for (p,) in db.execute("select path from files where sha=?", (key,))
+                    if Path(p).is_file()
+                    and hashlib.sha256(Path(p).read_bytes()).hexdigest() == key
+                ),
+                None,
+            )
+            if not path:
+                raise ValueError(f"Replay missing or changed: {key}")
+            game = parse(path)
+            start = row["loop"]
+            end = start + duration
+            if not 0 <= start < end <= game["end"]:
+                raise ValueError("Incomplete replay window")
+            x, y = row["center"]
+            events = [
+                e
+                for e in game["kills"]
+                if start <= e[0] <= end and abs(e[3] - x) <= 14 and abs(e[4] - y) <= 10
+            ]
+            # Keep the defender green across both clips regardless of lobby slot.
+            if row["side"] == 2:
+                game["names"].reverse()
+                for e in game["buildings"] + events:
+                    e[1] = 3 - e[1]
+            job = {
+                "title": row["title"],
+                "start_loop": start,
+                "stop": end,
+                "focus_hint": [x, y],
+                "scale": 19,
+                "events": events,
+                "order": row["order"],
+            }
+            name = hashlib.sha256(
+                encode([TRACKER_VERSION, key, job]).encode()
+            ).hexdigest()
+            tactical(game, job, folder / (name + ".mp4"))
+            losses = [sum(e[1] == side for e in events) for side in (1, 2)]
+            items.append(dict(row, video=name, losses=losses))
+    save(folder / "orders.json", encode(dict(spec, examples=items)))
 
 
 def native(items):
@@ -288,7 +358,13 @@ def native(items):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--native", action="store_true")
+    parser.add_argument(
+        "--orders", type=Path, help="Pair of annotated local replay moments"
+    )
     opts = parser.parse_args()
+    if opts.orders:
+        order_review(document(opts.orders))
+        sys.exit(0)
     selected = prepare()
     if opts.native:
         native(selected)
