@@ -5,6 +5,7 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
+from games import overview
 from loop import read
 from progress import progress
 
@@ -371,24 +372,52 @@ article{padding:20px 24px;border:1px solid #385059;border-radius:12px;background
 .track{height:8px;background:#344952;border-radius:6px;overflow:hidden}.track div{height:100%;background:#71dec0}
 .note{font-size:13px;color:#a2bcc5;margin:4px 0;overflow-wrap:anywhere}.pair{display:flex;justify-content:space-between;margin:8px 0 4px}
 @media(max-width:680px){.panels{grid-template-columns:1fr}th,td{font-size:12px;padding:9px 4px}}
+body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h1{font-size:clamp(30px,4vw,48px);margin:12px 0}h2{margin:28px 0 10px}h3{margin:22px 0 8px}p{margin:8px 0 14px}a{ text-underline-offset:3px}nav,.filters{display:flex;flex-wrap:wrap;gap:8px 18px;margin:18px 0}nav a{text-decoration:none;font-weight:600}
+.stages,.sides{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}.stages>div{border-top:5px solid #405563;padding:10px 4px;color:#9ab3c3;font-size:14px}.stages strong{font-size:16px;color:#edf6f7}.stages .ok{border-color:#64d9b6;color:#64d9b6}.stages .now{border-color:#94caff;color:#94caff}
+.series,.edits{padding:20px 24px;background:#14212a;border-radius:14px;margin:18px 0;border:1px solid #28414e}.series h2,.edits h2{margin:4px 0 14px}.series li,.edits li{margin-bottom:6px}.meter{display:grid;grid-template-columns:100px 1fr 68px;align-items:center;gap:10px;margin:8px 0;font-size:14px}.meter>div{display:flex;gap:4px}.meter i{flex:1;height:20px;border-radius:4px;background:#edc071}.meter .Win{background:#62d6b3}.meter .Loss{background:#f28f85}.meter .Draw{background:#91bcf9}.meter .Pending{background:#425867}.legend,.note{font-size:14px;color:#a8c1cf}
+.cards{display:grid;gap:12px}.game{background:#0d171e;padding:16px 20px;border-left:4px solid #698194;border-radius:8px;overflow-wrap:anywhere}.game header{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:18px}.game b{color:#b7cad2;font-size:15px}.game.loss{border-color:#f28f85}.loss b{color:#f28f85}.game.win{border-color:#62d6b3}.win b{color:#62d6b3}.game.excluded{border-color:#edc071}.excluded b{color:#edc071}.sides{grid-template-columns:1fr 1fr;gap:24px;margin-top:14px}.sides p{font-size:15px;margin:4px 0}.sides a{font-size:13px;margin-left:6px}summary,button{cursor:pointer;color:#86e6ca}button{border:1px solid #466371;border-radius:24px;background:transparent;font:inherit;font-size:14px;padding:7px 14px}button[aria-pressed=true]{color:#0b2522;background:#84e5c8}.filters{gap:8px}.series[hidden],.game[hidden]{display:none}details{margin:14px 0}summary{padding:6px 0}article h2{margin-top:8px}td{overflow-wrap:anywhere}
+@media(max-width:700px){.stages{grid-template-columns:repeat(2,1fr)}.sides{grid-template-columns:1fr;gap:12px}.series,.edits,.game{padding:12px}.meter{grid-template-columns:70px 1fr 46px;font-size:12px;gap:4px}.meter>div{gap:2px}.game header{font-size:16px}body{padding:0 12px}.legend{font-size:12px}.sides small{font-size:11px}}
 </style><small>Mothman &nbsp; / &nbsp; Local evaluation</small>
 <h1>How is Mothman playing?</h1>"""
     try:
         flow = diagram(state)
     except Exception as error:  # noqa: BLE001 - preserve the status table
         flow = "<p>Progress unavailable · " + escape(str(error)) + "</p>"
+    try:
+        stages, games = overview(state, root, recent(root))
+    except Exception as error:  # noqa: BLE001 - retain the live monitor
+        stages = ""
+        games = (
+            f'<p class="warn">Match summaries unavailable · {escape(str(error))}</p>'
+        )
     page += f"""<b id="mode">{state["status"].upper()}</b> &nbsp; <time>{state["heartbeat"]}</time>
-<p>Latest edit <code>{escape(state.get("revision", "pending")[:8])}</code> · Reference <code>{escape(state.get("baseline", "pending")[:8])}</code></p>
-{alerts}{flow}
-<div class="note">Refreshes every 10 seconds at the top of the page.</div><h2>What changed?</h2>
-<p>Each test runs the reference first, then the edited bot in the same situations. Simulation averages describe behavior. Only full games show whether the bot won.</p>
+<nav><a href="#live">Running now</a><a href="#changes">Bot changes</a><a href="#games">Games</a><a href="#history">Results over time</a><a href="#schedule">Schedule</a></nav>
+{alerts}<div class="note">Updates every 10 seconds at the top. Scroll down to pause updates while reading.</div>
+{stages}
+<h2 id="live">Running now</h2>{flow}
+{games}
+<h2 id="history">Results over time</h2>
+<p>Each row compares a tested edit with the reference bot <code>{escape(state.get("baseline", "pending")[:8])}</code>. Simulation results describe behavior. Game results come from StarCraft II.</p>
 {history(root, state.get("revision"))}
-<h2>Test schedule</h2>
+<h2 id="schedule">Test schedule</h2>
 <p>A better score across a complete first set of matchups unlocks follow-up games.</p>
 <section><table><thead><tr><th>Test</th><th>Status</th><th>Details</th></tr></thead>
 <tbody>{"".join(rows)}</tbody></table></section>
 <a href="status.json">Scheduler state</a> &nbsp; <a href="events.jsonl">History</a>
-<script>const time=document.querySelector('time'), stamp=new Date(time.textContent);time.textContent='Updated '+stamp.toLocaleTimeString();if(Date.now()-stamp>90000)document.getElementById('mode').textContent='STALE HEARTBEAT';function tick(){{for(const node of document.querySelectorAll('[data-start]')){{const t=Math.max(0,Math.floor(Date.now()/1000-Number(node.dataset.start)));node.textContent=Math.floor(t/60)+'m '+t%60+'s'}}}}tick();setInterval(tick,1000);setInterval(()=>{{if(!document.hidden && window.scrollY===0 && !document.getSelection().toString())location.reload()}},10000)</script></html>"""
+<script>for(const group of document.querySelectorAll('.series')){{
+ const buttons=group.querySelectorAll('button');
+ for(const button of buttons)button.onclick=()=>{{
+  for(const other of buttons)other.setAttribute('aria-pressed',String(other===button));
+  const filter=button.dataset.filter;
+  let visible=0;
+  for(const card of group.querySelectorAll('.game')){{
+   card.hidden=filter!=='all' && !card.classList.contains(filter);
+   if(!card.hidden)visible++;
+  }}
+  group.querySelector('.empty').hidden=visible>0;
+ }};
+}}
+const time=document.querySelector('time'), stamp=new Date(time.textContent);time.textContent='Updated '+stamp.toLocaleTimeString();if(Date.now()-stamp>90000)document.getElementById('mode').textContent='STALE HEARTBEAT';function tick(){{for(const node of document.querySelectorAll('[data-start]')){{const t=Math.max(0,Math.floor(Date.now()/1000-Number(node.dataset.start)));node.textContent=Math.floor(t/60)+'m '+t%60+'s'}}}}tick();setInterval(tick,1000);setInterval(()=>{{if(!document.hidden && window.scrollY===0 && !document.querySelector('details[open],button[aria-pressed="true"]:not([data-filter="all"])') && !document.getSelection().toString())location.reload()}},10000)</script></html>"""
     tmp = root / f"{filename}.tmp"
     tmp.write_text(page)
     tmp.replace(root / filename)

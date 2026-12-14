@@ -176,5 +176,79 @@ class DashboardTests(unittest.TestCase):
             self.assertIn("No completed comparison", page)
 
 
+class GameTests(unittest.TestCase):
+    def test_invalid(self):
+        from games import verdict
+
+        self.assertEqual(
+            verdict({"game_steps": 20, "raw_result": "Player2Crash"}, 100),
+            "Opponent crashed",
+        )
+        self.assertEqual(
+            verdict({"game_steps": 100, "raw_result": "Tie"}, 100), "Time limit"
+        )
+        self.assertEqual(
+            verdict({"game_steps": 20, "raw_result": "Player2Win"}, 100), "Loss"
+        )
+        self.assertEqual(verdict({}, 100), "Pending")
+
+    def test_matched_results(self):
+        from games import collect, game_card, score
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f = {
+                "bot": "Mothman-P",
+                "opponent": "<opponent>",
+                "map": "A",
+                "random_seed": 12,
+            }
+            save(root / "fixtures.json", {"matches": [f]})
+            for a, raw in [("baseline", "Player2Win"), ("candidate", "Player1Win")]:
+                (root / a).mkdir()
+                save(
+                    root / a / "summary.json",
+                    {
+                        "matches": [
+                            {
+                                "bot1": "Mothman-P",
+                                "bot2": "<opponent>",
+                                "map": "A",
+                                "random_seed": 12,
+                                "raw_result": raw,
+                                "game_steps": 100,
+                            }
+                        ]
+                    },
+                )
+            games, cmp = collect(root, root)
+            self.assertIn("provisional", score(games, cmp))
+            self.assertNotIn("<opponent>", game_card(games[0]))
+            save(
+                root / "comparison.json",
+                {"pairs": [{"fixture": list(f.values()), "delta": 1}]},
+            )
+            games, cmp = collect(root, root)
+            self.assertIn("Better", game_card(games[0]))
+            self.assertIn("1W / 0L", score(games, cmp))
+
+    def test_replay_side(self):
+        from clips import _Death
+        from games import highlights
+
+        with patch(
+            "games._decode",
+            return_value=(
+                1,
+                7000,
+                [_Death(112, 2, 1, "Drone", 0, 0), _Death(6720, 2, 1, "Drone", 0, 0)],
+            ),
+        ):
+            text, early = highlights(Path("test-replay"), 2, 1, 0)
+            self.assertEqual(early, 1)
+            self.assertIn("0:05", text)
+            self.assertIn("Mothman 2", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ FILES = (
     "drill_worker.py",
     "freeze.py",
     "health.py",
+    "games.py",
     "incidents.json",
     "install.py",
     "inventory.py",
