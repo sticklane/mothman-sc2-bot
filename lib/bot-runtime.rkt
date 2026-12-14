@@ -13878,8 +13878,7 @@
                                          #:unit-tags ktags #:ability-id 16 #:target-kind 'point ; physics: AbilityId.MOVE = 16
                                          #:target-x (car tgt-wp) #:target-y (cdr tgt-wp))
                     macro-intents)))))
-  ;; Cohesive 3-race (`Zerg`, `Terran`, `Protoss`) batched worker-rush surround focus-fire
-  ;; + injured defender peel-back + FP-4b post-gather STOP (4) synchronization (#5197580, #5198868, #5198874).
+  ;; Batched worker defense, injured worker retreat and post-gather synchronization.
   (define (mld-intents->fp2 specs)
     (for/list ([s (in-list specs)])
       (fp2:make-intent-cmd
@@ -13903,6 +13902,7 @@
        (mld:mld-camera-spec-min-dwell-loops c))))
   (define wr-surround-res
     (mld:step-cohesive-worker-rush-surround!
+     #:perception step-fp
      #:frame frame
      #:race race
      #:base-x base-x

@@ -21,7 +21,7 @@
 ;;   4. Pre-breach outer/Natural wall evacuation when defending wall structures
 ;;      drop below 45% HP+shields under >1.05x enemy bust fire (#5197582, #5198877).
 ;;   5. Cohesive 3-race (`Zerg`, `Terran`, `Protoss`) batched worker-rush surround
-;;      focus-fire with `FP-4b` post-gather `STOP (4)` synchronization so >=3
+;;      with `FP-4b` post-gather `STOP (4)` synchronization so >=3
 ;;      recently-gathering defenders never get trimmed down to 2 attackers
 ;;      (#5197580, #5198868, #5198874).
 ;; =============================================================================
@@ -230,7 +230,33 @@
 ;; -----------------------------------------------------------------------------
 ;; Cohesive 3-Race Worker-Rush Batched Surround & FP-4b Post-Gather Guard
 ;; -----------------------------------------------------------------------------
+;; Aim at an occupied position in the main group. A command tied to one
+;; wounded worker ends when it dies and follows it if it runs past the pack.
+(define (worker-rush-contact fp visible)
+  (and (frame-perception? fp)
+       (>= (length visible) 3) ; physics: require a group, not a pair of scouts
+       (andmap (lambda (e) (memq (canon-unit-sym e) '(probe scv drone))) visible)
+       (let ()
+         (define n (length visible))
+         (define-values (sx sy)
+           (for/fold ([sx 0.0] [sy 0.0]) ([e (in-list visible)])
+             (values (+ sx (hash-ref e 'x)) (+ sy (hash-ref e 'y)))))
+         (define cx (/ sx n))
+         (define cy (/ sy n))
+         (define center
+           (argmin (lambda (e) (dist2d cx cy (hash-ref e 'x) (hash-ref e 'y))) visible))
+         (define tags (for/seteqv ([e (in-list visible)]) (hash-ref e 'id 0)))
+         (define nearby
+           (fp-grid-count-within
+            (frame-perception-enemy-ground-grid fp)
+            (hash-ref center 'x) (hash-ref center 'y)
+            2.25 ; physics: three worker diameters at radius 0.375
+            #:include-bldgs? #f
+            #:pred (lambda (ee) (set-member? tags (fp-entry-tag ee)))))
+         (and (>= nearby 3) (> (* 2 nearby) n) center))))
+
 (define (step-cohesive-worker-rush-surround!
+         #:perception [fp #f]
          #:frame frame
          #:race race
          #:base-x base-x
@@ -305,7 +331,7 @@
                                    #:target-x safe-x #:target-y safe-y)
                   out-intents))))
 
-  ;; 2. Cohesive batched focus-fire ATTACK (23) with FP-4b post-gather STOP (4) synchronization
+  ;; 2. Cohesive batched ATTACK (23) with FP-4b post-gather STOP (4) synchronization
   (define forced-zerg-surround?
     (and zerg-prepool-surround-fight?
          (not prepool-pure-wr-surround-override?)
@@ -376,41 +402,35 @@
                                         #:ability-id 4 #:target-kind 'none) ; physics: AbilityId.STOP = 4 sheds Gather cleanly
                        out-intents)))]
         [else
-         (define tgt-enemy
-           (and (>= (length on-vp-sur) min-batch-n)
-                (let ([on-vp-es
-                       (filter (lambda (e)
-                                 (in-viewport-box? eff-cam-x eff-cam-y
-                                                   (safe-fl (hash-ref e 'x base-x) base-x)
-                                                   (safe-fl (hash-ref e 'y base-y) base-y)
-                                                   22.5 15.0)) ; physics: 22.5x15.0 on-screen target check
-                               eff-in-base-enemies)])
-                  (and (pair? on-vp-es)
-                       (argmin (lambda (e)
-                                 (+ (* 10.0 (rec-total-hp-sh e)) ; physics: focus-fire lowest-EHP rusher first
-                                    (dist2d dcx dcy
-                                            (safe-fl (hash-ref e 'x base-x) base-x)
-                                            (safe-fl (hash-ref e 'y base-y) base-y))))
-                               on-vp-es)))))
          (define last-sur-f (hash-ref l2s 'v2-prepool-sur-chase-atk-frame -1000))
-         (when (and tgt-enemy
+         (when (and (>= (length on-vp-sur) min-batch-n)
                     (>= (- frame (if (< frame last-sur-f) -1000 last-sur-f))
                         (SC2-SECONDS->FRAMES 0.71))) ; governor-param: 16f (~0.71s) batched surround attack cadence
-           (define tid-sur (safe-int (hash-ref tgt-enemy 'id 0) 0))
-           (define tx-sur (safe-fl (hash-ref tgt-enemy 'x ecx) ecx))
-           (define ty-sur (safe-fl (hash-ref tgt-enemy 'y ecy) ecy))
-           (hash-set! l2s 'v2-prepool-sur-chase-atk-frame frame)
-           (set! out-intents
-                 (cons (if (> tid-sur 0)
-                           (make-mld-intent #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
-                                            #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-sur)
-                                            #:ability-id 23 #:target-kind 'unit ; physics: AbilityId.ATTACK = 23 cohesive focus-fire
-                                            #:target-x tx-sur #:target-y ty-sur #:target-unit-tag tid-sur)
-                           (make-mld-intent #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
-                                            #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-sur)
-                                            #:ability-id 23 #:target-kind 'point ; physics: AbilityId.ATTACK = 23 cohesive A-move
-                                            #:target-x tx-sur #:target-y ty-sur))
-                       out-intents)))])))
+           (define on-vp-es
+             (filter (lambda (e)
+                       (and (real? (hash-ref e 'x #f)) (real? (hash-ref e 'y #f))
+                            (in-viewport-box? eff-cam-x eff-cam-y (hash-ref e 'x) (hash-ref e 'y)
+                                              22.5 15.0))) ; physics: on-screen target margin
+                     eff-in-base-enemies))
+           (when (pair? on-vp-es)
+             (define contact (worker-rush-contact fp on-vp-es))
+             (define target
+               (or contact
+                   (argmin (lambda (e)
+                             (+ (* 10.0 (rec-total-hp-sh e)) ; physics: focus the weakest isolated rusher
+                                (dist2d dcx dcy (hash-ref e 'x) (hash-ref e 'y))))
+                           on-vp-es)))
+             (define tag (if contact 0 (safe-int (hash-ref target 'id 0) 0)))
+             (hash-set! l2s 'v2-prepool-sur-chase-atk-frame frame)
+             (set! out-intents
+                   (cons (make-mld-intent
+                          #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
+                          #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-sur)
+                          #:ability-id 23 ; physics: ATTACK at a position or a specific unit
+                          #:target-kind (if (> tag 0) 'unit 'point) #:target-unit-tag tag
+                          #:target-x (safe-fl (hash-ref target 'x) ecx)
+                          #:target-y (safe-fl (hash-ref target 'y) ecy))
+                         out-intents))))])))
   (worker-rush-surround-result
    injured-wset
    (or prepool-pure-wr-surround-override? forced-zerg-surround? pt-cohesive-wr-active?)

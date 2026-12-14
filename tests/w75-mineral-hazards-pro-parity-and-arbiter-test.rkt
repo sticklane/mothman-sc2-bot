@@ -197,6 +197,49 @@
      (check-equal? (hash-ref (hash-ref aud-wr 'metrics) 'drill_stack_violations 99) 0
                    "W75-2c: 0 FP-4 drill-stack violations during worker-rush defense"))
 
+   (test-case "A wounded straggler cannot drag the whole defense past a worker rush"
+     (define (first-order race worker hall rusher side [split? #f])
+       (define rt (make-live-bot-runtime #:race race))
+       (define (x dx) (+ 38.0 (* side dx)))
+       (define defenders (make-workers worker 33.5 34.0 15 88100))
+       (define group
+         (for/list ([w (in-list (make-workers rusher 0.0 33.0 11 88300))] [i (in-naturals)])
+           (define flank (if (and split? (>= i 6)) -1 1))
+           (hash-set w 'x (x (* flank (+ 4.0 (hash-ref w 'x)))))))
+       (define bait (hash 'id 88400 'type rusher 'x (x -6.0) 'y 36.0 'hp 5 'max-hp 40))
+       (define base
+         (hash 'race race 'enemy-race (case rusher [(scv) 'Terran] [(probe) 'Protoss] [else 'Zerg])
+               'minerals 75 'gas 0 'supply-used 15 'supply-cap 23
+               'base-x 38.0 'base-y 34.0 'natural-x 64.0 'natural-y 34.0 'enemy-x 148.0 'enemy-y 148.0
+               'mineral-patches (make-minerals 38.0 34.0 88000)
+               'ally-buildings (list (hash 'id 88201 'type hall 'x 38.0 'y 34.0
+                                           'hp 1500 'max-hp 1500 'build-progress 1.0))
+               'ally-units defenders))
+       (for*/first ([f (in-range 928 1060 4)]
+                    [cmd (in-list
+                          (fairplay-step-result-wire-unit-commands
+                           (hash-ref (step-live-bot-runtime!
+                                      rt (hash-set* base 'frame f 'enemy-units
+                                                    (if (< f 960) '() (cons bait group))))
+                                     'fairplay-step-result)))]
+                    #:when (and (= (fairplay-unit-cmd-ability-id cmd) 23)
+                                (>= (length (fairplay-unit-cmd-unit-tags cmd)) 8)))
+         cmd))
+     (for* ([spec '((Zerg drone hatchery scv) (Terran scv command-center probe)
+                    (Protoss probe nexus drone))]
+            [side '(-1 1)])
+       (with-check-info (['defense spec] ['side side])
+         (define cmd (apply first-order (append spec (list side))))
+         (check-not-false cmd)
+         (check-eq? (fairplay-unit-cmd-target-kind cmd) 'point)
+         (check-equal? (fairplay-unit-cmd-target-unit-tag cmd) 0)
+         (check-true (<= 4.0 (* side (- (fairplay-unit-cmd-target-x cmd) 38.0)) 5.36))
+         (check-true (<= 33.0 (fairplay-unit-cmd-target-y cmd) 34.0))))
+     ;; Six attackers on each flank leave no single group to intercept.
+     (define split (first-order 'Zerg 'drone 'hatchery 'scv 1 #t))
+     (check-eq? (fairplay-unit-cmd-target-kind split) 'unit)
+     (check-equal? (fairplay-unit-cmd-target-unit-tag split) 88400))
+
    ;; -------------------------------------------------------------------------
    ;; 3. `sc2-def-rd21` 1-Base Liberator Zone Dodge & #5197582 Pre-Breach Wall Evac
    ;; -------------------------------------------------------------------------

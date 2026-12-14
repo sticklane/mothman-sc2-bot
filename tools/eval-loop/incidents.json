@@ -1,4 +1,7 @@
 [
+ {"id":"worker-rush-zerg","scenario":"sc2-reg-r14-zvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r02-prod5138248-zvp-drone-hold-vs-15probe-rush","origin":"Drones chased one retreating worker during a mass rush","status":"active"},
+ {"id":"worker-rush-terran","scenario":"sc2-reg-r15-tvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r05-prod5140013-tvp-scv-hold-vs-15probe-rush","origin":"All 16 SCVs lost against 15 kiting Probes","status":"active"},
+ {"id":"worker-rush-protoss","scenario":"sc2-reg-r16-pvp-full-lifecycle-vs-15-kiting-probes","control":"sc2-reg-r06-prod5140055-pvp-probe-hold-vs-15probe-rush","origin":"All 16 defending Probes lost in three kiting drills","status":"active"},
  {"id":"ling-runby","scenario":"sc2-econ-e04-6ling-runby-mineral-defense","control":"sc2-econ-e01-probe-harass-mineral-defense","origin":"historical dummy loss","status":"active"},
  {"id":"pvp-hold","scenario":"sc2-pvp-m02-shield-battery-overcharge-hold","control":"sc2-pvp-m01-blink-immortal-disruptor-skirmish","origin":"historical dummy loss","status":"active"},
  {"id":"incomplete-wall","scenario":"sc2-pvz-m02-speedling-flood-incomplete-wall-hold","control":"sc2-real-p12-12pool-probe-zealot-mineral-hold","origin":"historical dummy loss","status":"active"}
