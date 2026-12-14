@@ -6530,6 +6530,32 @@
            (not (eq? (hash-ref b 'flying? #f) #t))
            (not (eq? (hash-ref b 'is-flying #f) #t))))
 
+    (define (terran-bldg-airborne-or-pending? b)
+      (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
+      (or (memv bid0 pending-terran-lift-bids)
+          (eq? (hash-ref b 'in-transit? #f) #t)
+          (eq? (hash-ref b 'flying? #f) #t)
+          (eq? (hash-ref b 'is-flying #f) #t)
+          (memq (unit-type-sym b) '(barracks-flying factory-flying starport-flying))))
+    (define (terran-fam-airborne? fam)
+      (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
+        (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
+             (eq? (fast-canonical-structure-sym (unit-type-sym b)) fam)
+             (terran-bldg-airborne-or-pending? b))))
+    (define (terran-rax-floor-blocked?)
+      (let-values ([(tot gnd)
+                    (for/fold ([t 0] [g 0]) ([b (in-list ally-bldgs)] #:when (hash? b))
+                      (if (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
+                               (bldg-ready? b)
+                               (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'barracks))
+                          (values (+ t 1) (if (terran-bldg-airborne-or-pending? b) g (+ g 1)))
+                          (values t g)))])
+        (or (<= gnd 1) (< (- gnd 1) (max 1 (- tot 1)))))) ; pro-data: keep >=max(1, total-rax - 1) Barracks grounded
+    (define-values (addon-slot-open? addon-pad-clear? forbid-addon-lift?)
+      (placement:make-terran-addon-checks
+       obs map-grids (fp-enemy-near-th-26? step-fp)
+       (eq? (live-bot-runtime-posture rt) 'defend-rush)
+       terran-fam-airborne? terran-rax-floor-blocked?))
     (define step-terran-addons
       (if (eq? race 'Terran)
           (for/fold ([acc '()]) ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
@@ -6747,7 +6773,8 @@
               (if (and adm? (zero? oc))
                   (begin
                     (inc-ht! open-slots-ht nk-slot 1) ; physics: +1 naked slot
-                    (inc-ht! open-slots-ht bare-slot 1) ; physics: +1 bare slot
+                    (when (addon-slot-open? b csym)
+                      (inc-ht! open-slots-ht bare-slot 1)) ; physics: a blocked pad still permits unit training
                     (inc-ht! open-slots-ht csym 1) ; physics: +1 facility slot
                     (record-min-eta! slot-next-free-ht nk-slot 0.0) ; physics: 0.0s immediately free
                     (record-min-eta! slot-next-free-ht csym 0.0)) ; physics: 0.0s immediately free
@@ -9899,27 +9926,6 @@
                                         (exact->inexact (hash-ref th 'x -9999.0))
                                         (exact->inexact (hash-ref th 'y -9999.0)))
                            22.0)))))) ; physics: 0 allied TownHalls within 22.0t
-    (define (terran-bldg-airborne-or-pending? b)
-      (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
-      (or (memv bid0 pending-terran-lift-bids)
-          (eq? (hash-ref b 'in-transit? #f) #t)
-          (eq? (hash-ref b 'flying? #f) #t)
-          (eq? (hash-ref b 'is-flying #f) #t)
-          (memq (unit-type-sym b) '(barracks-flying factory-flying starport-flying))))
-    (define (terran-fam-airborne? fam)
-      (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
-        (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
-             (eq? (fast-canonical-structure-sym (unit-type-sym b)) fam)
-             (terran-bldg-airborne-or-pending? b))))
-    (define (terran-rax-floor-blocked?)
-      (let-values ([(tot gnd)
-                    (for/fold ([t 0] [g 0]) ([b (in-list ally-bldgs)] #:when (hash? b))
-                      (if (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
-                               (bldg-ready? b)
-                               (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'barracks))
-                          (values (+ t 1) (if (terran-bldg-airborne-or-pending? b) g (+ g 1)))
-                          (values t g)))])
-        (or (<= gnd 1) (< (- gnd 1) (max 1 (- tot 1)))))) ; pro-data: keep >=max(1, total-rax - 1) Barracks grounded
     (define (find-unclaimed-ready-bldg pred?)
       (findf (lambda (b)
                (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
@@ -10194,11 +10200,7 @@
                    (zero? (bldg-order-cnt b))
                    (not (terran-fac-addon-kind b))
                    (not (stranded-noncheese-proxy-fac? b))
-                   (or (not map-grids)
-                       (placement:terran-addon-pad-clear?
-                        (hash-ref b 'x base-x)
-                        (hash-ref b 'y base-y)
-                        obs))))))
+                   (addon-pad-clear? b)))))
          (cond
            [(pair? clear-parents)
             (define p0 (car clear-parents))
@@ -10242,15 +10244,9 @@
                  (or (memq addon-posture '(defend-rush defend-worker-rush))
                      wr-latched-now?
                      (eq? (live-bot-runtime-posture rt) 'defend-rush)))
-               (define forbid-addon-lift?
-                 (or (fp-enemy-near-th-26? step-fp) ; physics: forbid addon lifts while home is under <=26t combat siege
-                     (terran-fam-airborne? parent-sym) ; physics: at most 1 airborne facility per production family
-                     (and (eq? parent-sym 'barracks)
-                          (or (terran-rax-floor-blocked?)
-                              addon-defend-rush?))))
                (define saved-res-addon step-reserved-pts)
                (define new-xy
-                 (and (not forbid-addon-lift?)
+                 (and (not (forbid-addon-lift? parent-sym addon-defend-rush?))
                       (resolve-safe-home-terran-land-xy parent-sym #:require-addon? #t)))
                (define blocked-parents
                  (if new-xy

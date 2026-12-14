@@ -68,6 +68,7 @@
  terran-addon-pad-pos
  terran-addon-pad-aabb
  terran-addon-pad-clear?
+ make-terran-addon-checks
  footprint-on-creep?
  extract-simcity-creep-ref
  footprint-free-of-creep?
@@ -4150,6 +4151,27 @@
      (for*/and ([ix (in-range x0 (add1 x1))]
                 [iy (in-range y0 (add1 y1))])
        (grid-cell-positive? (cref ix iy)))]))
+
+;; A blocked facility can still train units. Offer its add-on slot to the
+;; planner only when it can relocate or the pad is clear. Pending lifts and
+;; posture can change during execution, so only pad results carry over.
+(define (make-terran-addon-checks obs map-grids under-siege? defending? airborne? rax-floor-blocked?)
+  (define pads (make-hasheq))
+  (define planning-blocks (make-hasheq))
+  (define (lift-blocked? family defend-now?)
+    (or under-siege?
+        (airborne? family)
+        (and (eq? family 'barracks) (or defend-now? (rax-floor-blocked?)))))
+  (define (clear? b)
+    (or (not map-grids)
+        (hash-ref! pads b
+                   (lambda ()
+                     (terran-addon-pad-clear? (hash-ref b 'x #f) (hash-ref b 'y #f) obs)))))
+  (define (open? b family)
+    (or (not map-grids)
+        (not (hash-ref! planning-blocks family (lambda () (lift-blocked? family defending?))))
+        (clear? b)))
+  (values open? clear? lift-blocked?))
 
 ;; Checks whether the East (+2.5, -0.5) 2x2 add-on pad of a 3x3 Terran facility at `(bx, by)`
 ;; is buildable, creep-free, plateau-matched, and unoccupied by structures, resources, or enemy ground units.

@@ -79,6 +79,7 @@
     "squad-registry-test.rkt"
     "mineral-melee-breach-test.rkt"
     "mineral-evac-route-test.rkt"
+    "terran-addon-test.rkt"
     "w74-mineral-defense-and-vc-protoss-test.rkt"
     "w75-mineral-hazards-pro-parity-and-arbiter-test.rkt"
     "w76-harass-econ-queen-actuation-and-aa-test.rkt"
