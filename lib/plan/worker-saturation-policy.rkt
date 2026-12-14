@@ -32,7 +32,8 @@
 ;;   - Sec 5 : Idle MULE re-tasking onto nearby safe mineral patches
 ;; =============================================================================
 
-(require racket/flonum
+(require "../perception/worker-route.rkt"
+         racket/flonum
          racket/list
          racket/math
          racket/set
@@ -458,6 +459,7 @@
 
 (define (evaluate-worker-saturation-policy!
          st
+         #:perception [fp #f]
          #:loop cur-loop-raw
          #:race race-sym
          #:minerals cur-min-raw
@@ -1168,6 +1170,25 @@
     (when eff-tgt
       (hash-set! patch-worker-counts eff-tgt (add1 (hash-ref patch-worker-counts eff-tgt 0)))))
 
+  ;; Preserve local mining under mineral-line defense. For a transfer,
+  ;; choose a patch from the lead worker's position, then check each worker
+  ;; before reserving slots. Idle groups can span multiple bases.
+  (define (can-reach-patch? w m)
+    (or (not fp)
+        (let ([x (fl-num (sat-worker-info-x w))]
+              [y (fl-num (sat-worker-info-y w))]
+              [mx (fl-num (sat-mineral-info-x m))]
+              [my (fl-num (sat-mineral-info-y m))])
+          (or (fl<= (fl-dist x y mx my) SC2-BASE-RESOURCE-RADIUS)
+              (not (worker-route-exposed? fp x y mx my))))))
+  (define (reachable-patches w preferred [fallback '()])
+    (define (clear? m) (can-reach-patch? w m))
+    (cond
+      [(not fp) preferred]
+      [else
+       (define available (filter clear? preferred))
+       (if (pair? available) available (filter clear? fallback))]))
+
   ;; Priority slot selector: 1st Near -> 1st Far -> 2nd Near -> 2nd Far
   (define (pick-best-slot-patch w cand-mins)
     (define wx (fl-num (sat-worker-info-x w)))
@@ -1625,7 +1646,10 @@
           (when (and (pair? min-evac-ws)
                      (or (pair? evac-cand-mins) (pair? safe-map-minerals)))
             (define use-ldm? (null? evac-cand-mins))
-            (define cand-pool (if use-ldm? safe-map-minerals evac-cand-mins))
+            (define cand-pool
+              (if use-ldm?
+                  (reachable-patches (first min-evac-ws) safe-map-minerals)
+                  (reachable-patches (first min-evac-ws) evac-cand-mins owned-base-minerals)))
             (define per-patch-cap
               (cond
                 [(and (not closed-loop?) (<= (length cand-pool) 1))
@@ -1635,7 +1659,7 @@
                 [else
                  3])) ; physics: <=3 workers per mineral patch batch prevents 6+-on-1 clumping
             (let split-evac ([rem-ws min-evac-ws])
-              (when (pair? rem-ws)
+              (when (and (pair? cand-pool) (pair? rem-ws))
                 (define-values (batch-ws rest-ws)
                   (split-at rem-ws (min per-patch-cap (length rem-ws))))
                 (define best-min
@@ -1644,7 +1668,7 @@
                       (pick-best-slot-patch (first batch-ws) cand-pool)))
                 (define bmtag (sat-mineral-info-tag best-min))
                 (define evac-wtags
-                  (for/list ([w (in-list batch-ws)])
+                  (for/list ([w (in-list batch-ws)] #:when (can-reach-patch? w best-min))
                     (define wtag (sat-worker-info-tag w))
                     (set-add! commanded-this-frame wtag)
                     (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
@@ -1705,7 +1729,7 @@
           (define best-min (pick-best-slot-patch (first fresh-early-idle-ws) sorted-cand-mins))
           (define bmtag (sat-mineral-info-tag best-min))
           (define wtags
-            (for/list ([w (in-list fresh-early-idle-ws)])
+            (for/list ([w (in-list fresh-early-idle-ws)] #:when (can-reach-patch? w best-min))
               (define wtag (sat-worker-info-tag w))
               (set-add! commanded-this-frame wtag)
               (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
@@ -1747,7 +1771,10 @@
           (hash-update! idle-by-dst dkey (lambda (prev) (cons w prev)) '()))
         (for ([(dkey grp-rev) (in-hash idle-by-dst)])
           (define grp (reverse grp-rev))
-          (define cmins (hash-ref dst-cand-mins-ht dkey owned-base-minerals))
+          (define preferred (hash-ref dst-cand-mins-ht dkey owned-base-minerals))
+          (define clear (reachable-patches (first grp) preferred owned-base-minerals))
+          ;; A blocked lead worker must not strand other idle groups.
+          (define cmins (if (pair? clear) clear preferred))
           (when (and (pair? grp) (pair? cmins))
             (let slice-loop ([rem-ws grp])
               (when (pair? rem-ws)
@@ -1756,7 +1783,7 @@
                 (define best-min (pick-best-slot-patch (first chunk) cmins))
                 (define bmtag (sat-mineral-info-tag best-min))
                 (define wtags
-                  (for/list ([w (in-list chunk)])
+                  (for/list ([w (in-list chunk)] #:when (can-reach-patch? w best-min))
                     (define wtag (sat-worker-info-tag w))
                     (set-add! commanded-this-frame wtag)
                     (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
@@ -1788,7 +1815,7 @@
            (define best-min (pick-nearest-safe-map-mineral (first chunk) safe-map-minerals))
            (define bmtag (sat-mineral-info-tag best-min))
            (define ldm-wtags
-             (for/list ([w (in-list chunk)])
+             (for/list ([w (in-list chunk)] #:when (can-reach-patch? w best-min))
                (define wtag (sat-worker-info-tag w))
                (set-add! commanded-this-frame wtag)
                (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count
@@ -2060,7 +2087,9 @@
                     (fl* 0.1 (fl-dist dx dy wx wy)))))
         (define ranked-xfers (sort transferable fl< #:key xfer-worker-score))
         (define chosen-xfers (take ranked-xfers (min transfer-limit (length ranked-xfers))))
-        (when (pair? chosen-xfers)
+        (define reachable-dst
+          (and (pair? chosen-xfers) (reachable-patches (first chosen-xfers) dst-mins)))
+        (when (pair? reachable-dst)
           (define src-th-tag (sat-base-info-tag src-th))
           (define xfer-per-patch
             (if (<= (length dst-mins) 1)
@@ -2070,10 +2099,10 @@
             (when (pair? rem-xfers)
               (define-values (batch-xfers rest-xfers)
                 (split-at rem-xfers (min xfer-per-patch (length rem-xfers))))
-              (define best-dst-min (pick-best-slot-patch (first batch-xfers) dst-mins))
+              (define best-dst-min (pick-best-slot-patch (first batch-xfers) reachable-dst))
               (define bmtag (sat-mineral-info-tag best-dst-min))
               (define xfer-wtags
-                (for/list ([chosen-w (in-list batch-xfers)])
+                (for/list ([chosen-w (in-list batch-xfers)] #:when (can-reach-patch? chosen-w best-dst-min))
                   (define wtag (sat-worker-info-tag chosen-w))
                   (set-add! commanded-this-frame wtag)
                   (hash-set! patch-worker-counts bmtag (add1 (hash-ref patch-worker-counts bmtag 0))) ; physics: 0 base patch count

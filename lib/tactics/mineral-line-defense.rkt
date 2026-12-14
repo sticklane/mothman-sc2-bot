@@ -33,7 +33,8 @@
          racket/set
          "../sc2-game-constants.rkt"
          (prefix-in placement: "../sc2-placement.rkt")
-         "../perception/frame-perception.rkt")
+         "../perception/frame-perception.rkt"
+         "../perception/worker-route.rkt")
 
 (provide (struct-out mld-intent-spec)
          (struct-out mld-camera-spec)
@@ -1394,8 +1395,19 @@
        (+ (if (raid-point-has-enemy? (+ sx (* 0.35 (- px sx))) (+ sy (* 0.35 (- py sy))) 10.5) 1000.0 0.0)
           (if (raid-point-has-enemy? (+ sx (* 0.68 (- px sx))) (+ sy (* 0.68 (- py sy))) 10.5) 1000.0 0.0)))
 
-     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy [peel-angle #f])
-       (define safe-adj-ths (safer-adj-ths-for tid thx thy))
+     (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners)
+       ;; Use the moving cohort as the origin. The TownHall can be on the
+       ;; other side of the attackers from the workers being evacuated.
+       (define-values (sx sy)
+         (if (null? miners)
+             (values mcx mcy)
+             (for/fold ([x 0.0] [y 0.0] [n 0]
+                        #:result (values (/ x n) (/ y n))) ([w (in-list miners)])
+               (values (+ x (hash-ref w 'x)) (+ y (hash-ref w 'y)) (add1 n)))))
+       (define (clear? x y) (not (worker-route-exposed? step-fp sx sy x y)))
+       (define safe-adj-ths
+         (filter (lambda (th) (clear? (hash-ref th 'x) (hash-ref th 'y)))
+                 (safer-adj-ths-for tid thx thy)))
        (cond
          [(pair? safe-adj-ths)
           (define best-th
@@ -1403,7 +1415,7 @@
                       (define ox (safe-fl (hash-ref oth 'x base-x) base-x))
                       (define oy (safe-fl (hash-ref oth 'y base-y) base-y))
                       (+ (dist2d thx thy ox oy)
-                         (raid-path-hazard-score mcx mcy ox oy)))
+                         (raid-path-hazard-score sx sy ox oy)))
                     safe-adj-ths))
           (cons (safe-fl (hash-ref best-th 'x base-x) base-x)
                 (safe-fl (hash-ref best-th 'y base-y) base-y))]
@@ -1416,7 +1428,8 @@
                            (let ([tx0 (safe-fl (hash-ref ab 'x -9999.0) -9999.0)]
                                  [ty0 (safe-fl (hash-ref ab 'y -9999.0) -9999.0)])
                              (and (>= (dist2d rcx rcy tx0 ty0) 10.0)
-                                  (not (raid-point-has-enemy? tx0 ty0 13.5))))))
+                                  (not (raid-point-has-enemy? tx0 ty0 13.5))
+                                  (clear? tx0 ty0)))))
                     non-tumor-ally-bldgs))
           (define army-cus (frame-perception-ally-combat-units step-fp))
           (define army-pt
@@ -1426,6 +1439,7 @@
                         [ay (/ (for/sum ([u (in-list army-cus)]) (safe-fl (hash-ref u 'y base-y) base-y)) na)])
                    (and (>= (dist2d rcx rcy ax ay) 10.0)
                         (not (raid-point-has-enemy? ax ay 13.5))
+                        (clear? ax ay)
                         (cons ax ay)))))
           (cond
             [(pair? safe-turrets)
@@ -1434,7 +1448,7 @@
                          (define btx0 (safe-fl (hash-ref ab 'x base-x) base-x))
                          (define bty0 (safe-fl (hash-ref ab 'y base-y) base-y))
                          (+ (dist2d thx thy btx0 bty0)
-                            (raid-path-hazard-score mcx mcy btx0 bty0)))
+                            (raid-path-hazard-score sx sy btx0 bty0)))
                        safe-turrets))
              (define btx (safe-fl (hash-ref bt 'x base-x) base-x))
              (define bty (safe-fl (hash-ref bt 'y base-y) base-y))
@@ -1444,7 +1458,7 @@
             [else
              (define base-ang
                (cond
-                 [peel-angle peel-angle]
+                 [(or (not (= sx rcx)) (not (= sy rcy))) (atan (- sy rcy) (- sx rcx))]
                  [(> (dist2d thx thy base-x base-y) 16.0) (atan (- base-y rcy) (- base-x rcx))]
                  [(> (dist2d thx thy rcx rcy) 0.5) (atan (- thy rcy) (- thx rcx))]
                  [else (atan (- thy mcy) (- thx mcx))]))
@@ -1455,6 +1469,7 @@
                    (and (placement:placement-in-playable-bounds? px py)
                         (or (not map-grids) (placement:sc2-grid-pathable? map-grids px py #t))
                         (not (raid-point-has-enemy? px py 12.5))
+                        (clear? px py)
                         (cons px py)))
                  (for*/or ([r (in-list '(14.5 13.0 16.0 11.5))]
                            [da (in-list '(0.0 0.45 -0.45 0.90 -0.90 1.57 -1.57 3.14159))])
@@ -1481,7 +1496,7 @@
                  (values (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr)
                          (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr)))
                (values mcx mcy)))
-         (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy))
+         (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy local-ws))
          (define dx-tgt (car dst-xy))
          (define dy-tgt (cdr dst-xy))
          (for ([w (in-list local-ws)])
@@ -1605,16 +1620,7 @@
               (define nr (exact->inexact (length raiders-now)))
               (define rcx (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'x mcx) mcx)) nr))
               (define rcy (/ (for/sum ([e (in-list raiders-now)]) (safe-fl (hash-ref e 'y mcy) mcy)) nr))
-              ;; The TownHall can be across the attacking pack from the miners.
-              ;; Start the pathable escape search on the wounded workers' side.
-              (define peel-angle
-                (and (ormap (lambda (e) (melee-raider? (canon-unit-sym e))) raiders-now)
-                     (let-values ([(dx dy)
-                                   (for/fold ([sx 0.0] [sy 0.0]) ([w (in-list wounded-ws)])
-                                     (values (+ sx (- (hash-ref w 'x) rcx))
-                                             (+ sy (- (hash-ref w 'y) rcy))))])
-                       (and (not (and (zero? dx) (zero? dy))) (atan dy dx)))))
-              (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy peel-angle))
+              (define dst-xy (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy wounded-ws))
               (define dx-tgt (car dst-xy))
               (define dy-tgt (cdr dst-xy))
               (define due-w '())

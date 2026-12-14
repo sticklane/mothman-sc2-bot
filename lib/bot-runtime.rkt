@@ -14802,6 +14802,7 @@
     (define raw-sat-dirs
       (wsat:evaluate-worker-saturation-policy!
        (rt-worker-sat-state rt)
+       #:perception step-fp
        #:loop frame
        #:race race
        #:minerals (safe-nonneg-int (hash-ref obs 'minerals 0) 0) ; physics: 0 mineral floor

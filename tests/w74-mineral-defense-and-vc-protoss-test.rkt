@@ -217,17 +217,32 @@
              'enemy-units '()))
      (void (step-live-bot-runtime! rt-ev obs-t0))
      (define ev-pairs '())
+     ;; Initially every raider lies between the SCVs and Main. Keep the
+     ;; attack active but move the pack past the workers to open that route.
+     (define raiders-behind
+       (for/list ([e (in-list marauder-raid)])
+         (hash-update e 'x (lambda (x) (- x 6.0)))))
+     (define local-escapes 0)
      (define nat-evac-batches 0)
      (for ([f (in-range 9072 9192 4)])
-       (define res (step-live-bot-runtime! rt-ev (hash-set* obs-t0 'frame f 'enemy-units marauder-raid)))
+       (define blocked? (< f 9132))
+       (define res (step-live-bot-runtime! rt-ev
+                                          (hash-set* obs-t0 'frame f 'enemy-units
+                                                     (if blocked? marauder-raid raiders-behind))))
        (define fp-r (hash-ref res 'fairplay-step-result))
        (set! ev-pairs (cons (cons f fp-r) ev-pairs))
        (for ([c (in-list (fairplay-step-result-wire-unit-commands fp-r))])
          (when (and (= (fairplay-unit-cmd-ability-id c) 16)
                     (eq? (fairplay-unit-cmd-target-kind c) 'point)
-                    (ormap (lambda (t) (set-member? nat-scv-ids t)) (fairplay-unit-cmd-unit-tags c))
-                    (<= (dist2 (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c) 141.0 137.0) 8.0))
-           (set! nat-evac-batches (add1 nat-evac-batches)))))
+                    (ormap (lambda (t) (set-member? nat-scv-ids t)) (fairplay-unit-cmd-unit-tags c)))
+           (cond
+             [blocked?
+              (check-true (< (fairplay-unit-cmd-target-x c) 109.0)
+                          "SCVs must move away from the pack blocking Main")
+              (set! local-escapes (add1 local-escapes))]
+             [(<= (dist2 (fairplay-unit-cmd-target-x c) (fairplay-unit-cmd-target-y c) 141.0 137.0) 8.0)
+              (set! nat-evac-batches (add1 nat-evac-batches))]))))
+     (check-true (positive? local-escapes) "SCVs need an escape while Main is cut off")
      (check-true (>= nat-evac-batches 1)
                  "W74-2c: Pre-7:00 Marauder+Reaper raid at Natural must evacuate SCVs to safe Main (141, 137)")
      (define aud
