@@ -4,11 +4,13 @@
          "../lib/bot-runtime.rkt"
          "../lib/fairplay/fairplay-types.rkt"
          "../lib/perception/frame-perception.rkt"
+         "../lib/perception/worker-route.rkt"
+         (only-in "../lib/sc2-protobuf-ws.rkt" sc2-image-grid compute-ground-bfs-distances)
          "../lib/plan/worker-saturation-policy.rkt")
 
 ;; Workers at the west edge of the main. The nearest spare Hatchery lies
 ;; east. Vary the side of the attack without changing either base.
-(define (escape-orders pack-x #:third? [third? #f] #:building [building #f])
+(define (escape-orders pack-x #:third? [third? #f] #:building [building #f] #:home [home #f])
   (define rt (make-live-bot-runtime #:race 'Zerg))
   (define pads (append '((40.0 . 40.0) (90.0 . 40.0)) (if third? '((35.0 . 104.0)) '())))
   (define bases
@@ -32,6 +34,7 @@
           'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
           'natural-x 90.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used 12 'supply-cap 40
           'expansion-pads pads 'mineral-patches minerals 'ally-buildings bases
+          'our-ground-bfs home 'map-grids (and home (hash 'our-ground-bfs home))
           'ally-units workers 'enemy-units '()))
   (void (step-live-bot-runtime! rt obs))
   (define targets
@@ -54,6 +57,7 @@
 
 ;; An offline line can also get a HARVEST_GATHER without any MOVE.
 (define (gather-targets blocker #:third? [third? #f] #:state [state (make-worker-sat-state)]
+                        #:home [home #f]
                         #:loop [frame 11000] #:idle? [idle? #f] #:split? [split? #f])
   (define fp (build-frame-perception frame '() '() (if blocker (list blocker) '()) '() #:race 'Zerg))
   (define ws
@@ -71,7 +75,7 @@
             (if third? (list (sat-mineral-info 503 35.0 109.0 1500 3 #t)) '())))
   (define dirs
     (evaluate-worker-saturation-policy!
-     state #:perception fp #:loop frame #:race 'Zerg #:minerals 200 #:gas 50
+     state #:perception fp #:our-ground-bfs home #:loop frame #:race 'Zerg #:minerals 200 #:gas 50
      #:workers ws #:bases bases #:gas-buildings '() #:minerals-fields patches #:closed-loop? #t))
   (for*/list ([d (in-list dirs)] #:when (eq? (sat-directive-kind d) 'harvest-gather)
               [tag (in-list (sat-directive-unit-tags d))])
@@ -79,9 +83,38 @@
 
 (define stalker (hash 'id 600 'type 'stalker 'x 62.0 'y 40.0 'hp 80))
 
+;; A cliff separates the two bases. Its only crossing is north of the direct line.
+(define (terrain gap-y)
+  (define cells (make-bytes (* 128 128) 1))
+  (for ([y (in-range 128)] #:unless (<= (abs (- gap-y y)) 1))
+    (bytes-set! cells (+ 62 (* y 128)) 0))
+  ;; The destination mineral occupies two cells excluded by the wire grid.
+  (for ([x '(94 95)]) (bytes-set! cells (+ x (* 40 128)) 0))
+  (compute-ground-bfs-distances (sc2-image-grid 8 128 128 cells #f #f) 40.0 40.0))
+(define detour (terrain 65))
+(define crossing (hash-set stalker 'y 65.0))
+
 (define suite
   (test-suite
    "Worker escape routes"
+   (test-case "Same-size grids with different ramp positions keep distinct distance fields"
+     (define open (terrain 40))
+     (check-equal? (open 90 40) 50.0)
+     (check-true (> (detour 90 40) (open 90 40)))
+     (check-eq? (terrain 65) detour))
+   (test-case "Check the actual crossing in both travel directions"
+     (define fp (build-frame-perception 11000 '() '() (list crossing) '() #:race 'Zerg))
+     (for ([home (list detour (terrain 40) #f)] [unsafe? '(#t #f #f)])
+       (define exposed? (make-worker-route-check fp home))
+       (check-equal? (exposed? 35.0 40.0 90.0 40.0) unsafe?)
+       (check-equal? (exposed? 90.0 40.0 35.0 40.0) unsafe?)))
+   (test-case "A mineral transfer waits until the guarded ramp opens"
+     (check-equal? (gather-targets crossing #:home detour) '())
+     (check-equal? (gather-targets #f #:home detour) (make-list 16 502)))
+   (test-case "Evacuation avoids a cannon guarding the only crossing"
+     (define b (hash 'id 400 'type 'photon-cannon 'x 62.0 'y 65.0 'build-progress 1.0))
+     (for ([pt (in-list (escape-orders 30.0 #:building b #:home detour))])
+       (check-false (near? pt 90.0 40.0))))
    (test-case "An intercepted mineral walk is retried once the route opens"
      (define state (make-worker-sat-state))
      (check-equal? (gather-targets stalker #:state state) '())

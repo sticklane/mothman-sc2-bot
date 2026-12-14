@@ -460,6 +460,7 @@
 (define (evaluate-worker-saturation-policy!
          st
          #:perception [fp #f]
+         #:our-ground-bfs [home #f]
          #:loop cur-loop-raw
          #:race race-sym
          #:minerals cur-min-raw
@@ -1173,6 +1174,7 @@
   ;; Preserve local mining under mineral-line defense. For a transfer,
   ;; choose a patch from the lead worker's position, then check each worker
   ;; before reserving slots. Idle groups can span multiple bases.
+  (define exposed? (make-worker-route-check fp home))
   (define (can-reach-patch? w m)
     (or (not fp)
         (let ([x (fl-num (sat-worker-info-x w))]
@@ -1180,7 +1182,7 @@
               [mx (fl-num (sat-mineral-info-x m))]
               [my (fl-num (sat-mineral-info-y m))])
           (or (fl<= (fl-dist x y mx my) SC2-BASE-RESOURCE-RADIUS)
-              (not (worker-route-exposed? fp x y mx my))))))
+              (not (exposed? x y mx my))))))
   (define (reachable-patches w preferred [fallback '()])
     (define (clear? m) (can-reach-patch? w m))
     (cond

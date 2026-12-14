@@ -4281,14 +4281,9 @@
        (or (hash-ref SC2-IMAGE-GRID-SIG-MEMO grid #f)
            (let* ([bs (sc2-image-grid-data grid)]
                   [blen (if (bytes? bs) (bytes-length bs) 0)]
-                  [stride (max 1 (quotient blen 32))]
-                  [bhash
-                   (if (<= blen 0)
-                       0
-                       (for/fold ([h blen])
-                                 ([i (in-range 0 blen stride)])
-                         (bitwise-and #x3fffffff
-                                      (+ (* h 131) (bytes-ref bs i) i))))]
+                  ;; Maps of equal size can differ at just one ramp. Digest
+                  ;; every cell once per grid object before caching routes.
+                  [bhash (and (bytes? bs) (sha256-bytes bs))]
                   [sig
                    (list (sc2-image-grid-width grid)
                          (sc2-image-grid-height grid)

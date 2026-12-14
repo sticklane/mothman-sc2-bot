@@ -1463,6 +1463,8 @@
        (+ (if (raid-point-has-enemy? (+ sx (* 0.35 (- px sx))) (+ sy (* 0.35 (- py sy))) 10.5) 1000.0 0.0)
           (if (raid-point-has-enemy? (+ sx (* 0.68 (- px sx))) (+ sy (* 0.68 (- py sy))) 10.5) 1000.0 0.0)))
 
+     (define route-exposed?
+       (make-worker-route-check step-fp (and (hash? map-grids) (hash-ref map-grids 'our-ground-bfs #f))))
      (define (pick-raid-evac-dest tid thx thy mcx mcy rcx rcy miners)
        ;; Use the moving cohort as the origin. The TownHall can be on the
        ;; other side of the attackers from the workers being evacuated.
@@ -1472,7 +1474,7 @@
              (for/fold ([x 0.0] [y 0.0] [n 0]
                         #:result (values (/ x n) (/ y n))) ([w (in-list miners)])
                (values (+ x (hash-ref w 'x)) (+ y (hash-ref w 'y)) (add1 n)))))
-       (define (clear? x y) (not (worker-route-exposed? step-fp sx sy x y)))
+       (define (clear? x y) (not (route-exposed? sx sy x y)))
        (define safe-adj-ths
          (filter (lambda (th) (clear? (hash-ref th 'x) (hash-ref th 'y)))
                  (safer-adj-ths-for tid thx thy)))

@@ -3,12 +3,84 @@
 (require "frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
-(provide worker-route-exposed?)
+(provide worker-route-exposed? make-worker-route-check)
 
 ;; A clear destination can still put a whole mineral line under fire.
-;; Test the straight MOVE / mineral-walk segment against observed ground
-;; weapons. This does not predict terrain detours or enemy movement.
+;; Check each segment against the threats visible on this frame.
 (define worker-radius (hash-ref (sc2-unit-combat-stats 'drone) 'radius))
+
+;; Follow the match-start distance field toward home. Keep only corners,
+;; stopping when the worker reaches the main resource area. The grid uses
+;; cardinal costs of 1 and diagonal costs of 1.4 with no corner cutting.
+(define (home-corners dist x y)
+  (define (walkable? i j) (rational? (dist i j)))
+  (define (step x y d)
+    (for/or ([delta (in-list '((1 . 1) (1 . -1) (-1 . 1) (-1 . -1)
+                               (1 . 0) (-1 . 0) (0 . 1) (0 . -1)))])
+      (define dx (car delta))
+      (define dy (cdr delta))
+      (define diag? (and (not (zero? dx)) (not (zero? dy))))
+      (define next (dist (+ x dx) (+ y dy)))
+      (and (rational? next)
+           (= (round (* 10 (- d next))) (if diag? 14 10)) ; physics: grid edge costs in tenths
+           (or (not diag?) (and (walkable? (+ x dx) y) (walkable? x (+ y dy))))
+           delta)))
+  ;; The resource itself can be unwalkable. Start on the approach tile
+  ;; whose distance was returned by the one-tile ring query.
+  (define start
+    (if (walkable? x y)
+        (cons x y)
+        (let ([d (dist x y 1)])
+          (for*/first ([i (in-range (sub1 x) (+ x 2))]
+                       [j (in-range (sub1 y) (+ y 2))]
+                       #:when (equal? (dist i j) d))
+            (cons i j)))))
+  (let loop ([i (if start (car start) x)] [j (if start (cdr start) y)] [last #f] [turns '()])
+    (define d (dist i j))
+    (cond
+      [(not (rational? d)) '()]
+      [(<= d SC2-BASE-RESOURCE-RADIUS) (cons (cons (+ i 0.5) (+ j 0.5)) turns)]
+      [else
+       (define dir (step i j d))
+       (if dir
+           (loop (+ i (car dir)) (+ j (cdr dir)) dir
+                 (if (and last (not (equal? dir last)))
+                     (cons (cons (+ i 0.5) (+ j 0.5)) turns)
+                     turns))
+           '())])))
+
+;; A distance difference larger than the unobstructed octile distance
+;; proves a detour. Only infer a route when one end is at the main.
+;; Cache terrain per outer tile for this batch, never threat decisions.
+(define (make-worker-route-check fp home)
+  (define paths (make-hash))
+  (define (corners sx sy tx ty)
+    (define ix (inexact->exact (floor sx)))
+    (define iy (inexact->exact (floor sy)))
+    (define jx (inexact->exact (floor tx)))
+    (define jy (inexact->exact (floor ty)))
+    (define dx (abs (- jx ix)))
+    (define dy (abs (- jy iy)))
+    (define a (home ix iy 1)) ; physics: mineral patches occupy two adjacent tiles
+    (define b (home jx jy 1))
+    (and (rational? a) (rational? b)
+         (<= (min a b) SC2-BASE-RESOURCE-RADIUS)
+         (> (max a b) SC2-BASE-RESOURCE-RADIUS)
+         (> (abs (- a b)) (+ (max dx dy) (* 0.4 (min dx dy)) 1.4)) ; physics: allow one diagonal for patch access
+         (let* ([outer (if (> a b) (cons ix iy) (cons jx jy))]
+                [points (hash-ref! paths outer
+                                   (lambda () (home-corners home (car outer) (cdr outer))))])
+           (if (> a b) (reverse points) points))))
+  (define routed? (and (procedure? home) (procedure-arity-includes? home 2)
+                       (procedure-arity-includes? home 3)))
+  (lambda (sx sy tx ty)
+    (let loop ([x sx] [y sy] [pts (and routed? (corners sx sy tx ty))])
+      (cond
+        [(pair? pts)
+         (define p (car pts))
+         (or (worker-route-exposed? fp x y (car p) (cdr p))
+             (loop (car p) (cdr p) (cdr pts)))]
+        [else (worker-route-exposed? fp x y tx ty)]))))
 
 (define (worker-route-exposed? fp sx sy tx ty)
   (define dx (- tx sx))
