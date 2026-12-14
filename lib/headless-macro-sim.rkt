@@ -1120,7 +1120,8 @@
 ;; 6. Single Closed-Loop Physics + `step-macro-engine!` Execution Step
 ;; =============================================================================
 
-(define (step-hms! st dt-frames #:fault-injector [fault-injector #f])
+(define (step-hms! st dt-frames #:fault-injector [fault-injector #f]
+                   #:playbook [playbook #f])
   (define race (hms-state-race st))
   (define enemy-race (hms-state-enemy-race st))
   (define script (hms-state-script st))
@@ -1609,7 +1610,7 @@
      (hms-state-physical-refusals st)
      fp
      (hms-state-owm st)
-     #f
+     playbook
      anchors-xy))
 
   (define out (step-macro-engine! (hms-state-engine-state st) step-inp))
@@ -1931,16 +1932,26 @@
          script
          #:horizon-frames [horizon-frames HMS-DEFAULT-HORIZON-FRAMES]
          #:dt-frames [dt-frames HMS-DEFAULT-DT-FRAMES]
+         #:playbook [playbook #f]
          #:fault-injector [fault-injector #f])
   (define t0 (current-inexact-monotonic-milliseconds))
   (define st (make-initial-hms-state race script))
   (define enemy-race (hms-state-enemy-race st))
   (define mu (pro-matchup-key race enemy-race))
+  (when (and playbook
+             (not (and (bo-playbook? playbook)
+                       (eq? (bo-playbook-race playbook) race)
+                       (eq? (bo-playbook-matchup playbook) mu))))
+    (raise-arguments-error 'run-headless-macro-trajectory "playbook does not match the simulation"
+                           "matchup" mu "playbook" playbook))
+  ;; Starting with a selected opening is not a reaction to the opponent.
+  (when playbook
+    (set-hms-state-default-build-id! st (bo-playbook-id playbook)))
   (define step-dt (max 1 dt-frames))
 
   (let loop ()
     (when (< (hms-state-frame st) horizon-frames)
-      (step-hms! st step-dt #:fault-injector fault-injector)
+      (step-hms! st step-dt #:playbook playbook #:fault-injector fault-injector)
       (loop)))
 
   ;; 1. Peaceful Opening Expansion + Primary Upgrade Completion Gates

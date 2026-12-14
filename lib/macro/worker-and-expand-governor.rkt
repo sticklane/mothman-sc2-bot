@@ -3172,9 +3172,15 @@
                  (and (not handoff-active?) (>= own-workers-lost 1)))) ; pro-data: 2-base raider/rush recovery buffer
         4 ; physics: +2 workers per base on 2 bases (38 + 4 = 42)
         0))
+  (define drone-opening?
+    (and cheese-meta (eq? race 'Zerg) (eq? posture 'cheese-commit)
+         (not handoff-active?) (not handoff-cap-expired?)
+         (>= (bo-cheese-meta-worker-cap cheese-meta) SC2-IDEAL-WORKERS-PER-MINERAL-LINE)
+         (not under-attack?) (not confirmed-early-proxy-or-rush?)
+         (not active-base-perim-rush-threat?)))
   (define zerg-morph-lead
     (cond
-      [(and (eq? race 'Zerg) zerg-safe-early-owm-macro?)
+      [(and (eq? race 'Zerg) (or zerg-safe-early-owm-macro? drone-opening?))
        (if (>= t-bases 2) 4.0 3.0)] ; physics: 3..4-Drone pre-handoff structure-morph buffer for Pool/Extractors/3rd Hatchery
       [(and (eq? race 'Zerg) handoff-active? (not timing-hold-active?))
        3.0] ; physics: 3-Drone structure-morph replacement buffer
@@ -3393,11 +3399,14 @@
     (if zerg-safe-early-owm-macro?
         (+ 23.0 (* 10.5 (clamp-fl (/ (- sec 135.0) 105.0) 0.0 1.0))) ; pro-data: 23.0@2:15 -> 33.5@4:00 LotV Pro 3-base Zerg Drone ramp
         0.0))
-  ;; Avoid 0s->120s linear-interpolation worker pause before 2:10 during opening BO ramp
+  ;; A supply-triggered Hatchery or Pool cannot start if the curve between
+  ;; pro samples leaves larvae idle below its trigger. Use the opening ramp
+  ;; for safe Zerg timings that plan to saturate at least one mineral line.
+  ;; The build's worker cap and the existing survival limits still apply.
   (define pro-w
     (max zerg-safe-owm-w-ramp
          (if (and (not handoff-active?)
-                  (not cheese-meta)
+                  (or (not cheese-meta) drone-opening?)
                   (not (eq? posture 'defend-rush))
                   (< frame 2912)) ; pro-data: < 2:10 opening continuous worker ramp
              (max pro-w0 (+ 2.0 (pro-target-workers-at race enemy-race 2688))) ; pro-data: 2:00 knot + morph margin

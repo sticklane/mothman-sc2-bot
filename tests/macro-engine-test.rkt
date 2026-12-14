@@ -1495,6 +1495,56 @@
 ;; =============================================================================
 (printf "[7/7] Verifying Headless Macro Simulator 33-trajectory registry & fault-injection gates...\n")
 
+;; Exercise supply triggers with the actual worker, larva and escrow controllers.
+;; The default macro trajectory cannot catch a stall specific to a cheese opening.
+(let ()
+  (define (opening-times id script seconds)
+    (define pb (lookup-playbook-by-id id))
+    (define starts (make-hasheq))
+    (define peak-target 0)
+    (define first-reaction #f)
+    (run-headless-macro-trajectory
+     'Zerg script #:playbook pb #:horizon-frames (SC2-SECONDS->FRAMES seconds)
+     #:fault-injector
+     (lambda (st out frame)
+       (when (< frame (SC2-SECONDS->FRAMES 120.0))
+         (set! peak-target (max peak-target (macro-step-output-worker-target out))))
+       (when (and (not first-reaction) (hms-state-first-branch-sec st))
+         (set! first-reaction (hms-state-first-branch-sec st)))
+       (for ([task (in-list (hms-state-in-progress st))])
+         (hash-ref! starts (hms-in-progress-id task)
+                    (lambda () (/ (hms-in-progress-start-frame task) SC2-FASTER-FPS))))))
+    (check-true (<= peak-target (bo-cheese-meta-worker-cap (bo-playbook-cheese-meta pb))))
+    (if (eq? script 'proxy-rax-bunker-2m00)
+        (check-true (and first-reaction (<= 105.0 first-reaction 107.0))
+                    "React to the observed proxy within two seconds")
+        (check-true (or (not first-reaction) (> first-reaction 2.0))
+                    "The opening selection must not count as a reaction"))
+    (lambda (sym) (hash-ref starts sym +inf.0)))
+  (define bust (opening-times 'zvt-26d-roach-ravager-bust 'peaceful-macro-cross 185.0))
+  (check-true (< (bust 'hatchery) 50.0) "The 16 Hatch must not wait for the 60s worker target")
+  (check-true (< (bust 'spawning-pool) 75.0))
+  (check-true (< (bust 'queen) 120.0))
+  (check-true (< (bust 'roach) 180.0))
+  (define proxy (opening-times 'zvt-26d-roach-ravager-bust 'proxy-rax-bunker-2m00 125.0))
+  (check-true (< (proxy 'queen) 120.0))
+  (check-true (< (proxy 'zergling) 120.0))
+  (define nydus (opening-times 'zvt-42d-queen-ling-nydus 'peaceful-macro-cross 140.0))
+  (check-true (< (nydus 'spawning-pool) 95.0))
+  (check-true (< (nydus 'queen) 140.0))
+  (define speed (opening-times 'zvp-19d-speedling-roach-ravager 'peaceful-macro-3base 90.0))
+  (check-true (< (speed 'extractor) (speed 'spawning-pool) (speed 'hatchery) 90.0))
+  (for ([id '(zvp-12pool-ling-flood zvz-12pool-proxy-spine zvz-13-12-ling-bane)]
+        [script '(peaceful-macro-3base peaceful-macro-mirror peaceful-macro-mirror)])
+    (define rush (opening-times id script 85.0))
+    (check-true (< (rush 'spawning-pool) 30.0))
+    (check-true (< (rush 'zergling) 80.0)))
+  (check-exn exn:fail:contract?
+             (lambda ()
+               (run-headless-macro-trajectory 'Zerg 'peaceful-macro-mirror
+                                              #:playbook (lookup-playbook-by-id 'zvt-26d-roach-ravager-bust)
+                                              #:horizon-frames 1))))
+
 (let ()
   (check-equal? (* (length CANONICAL-MACRO-SIM-RACES) (length CANONICAL-MACRO-SIM-SCRIPTS))
                 33
