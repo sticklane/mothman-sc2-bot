@@ -256,6 +256,93 @@
 ;; =============================================================================
 ;; 2. Single Dead Proxy Probe Resilience (#5187628)
 ;; =============================================================================
+(test-case "Proxy SCVs leave on schedule before funding and build with the same workers"
+  (define rt (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvt-proxy-2rax-reaper))
+  (define grids
+    (hash 'width 192 'height 192 'placement-ref (lambda (x y) 1)
+          'pathing-ref (lambda (x y) 1) 'height-ref (lambda (x y) 128)))
+  (define (tick f [forward '()] [funded? #f])
+    (define target (hash-ref (rt-cheese-state rt) 'proxy-xy #f))
+    (define result
+      (step-live-bot-runtime!
+       rt
+       (hash 'frame f 'race 'Terran 'enemy-race 'Terran
+             'minerals (if funded? 160 0) 'gas 0 'supply-used (if funded? 15 13) 'supply-cap (if funded? 23 15)
+             'map-grids grids 'our-ground-bfs (lambda (x y) (and (> x y) (+ x y)))
+             'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+             'ally-buildings
+             (cons (hash 'id 401 'type 'command-center 'x 32.0 'y 32.0 'build-progress 1.0)
+                   (if funded?
+                       (list (hash 'id 402 'type 'supply-depot 'x 42.0 'y 32.0 'build-progress 1.0)
+                             (hash 'id 403 'type 'refinery 'x 32.0 'y 25.0 'build-progress 1.0))
+                       '()))
+             'ally-units
+             (for/list ([id (in-range 500 513)])
+               (define xy (if (memv id forward) target '(32.0 . 32.0)))
+               (hash 'id id 'type 'scv 'x (car xy) 'y (cdr xy) 'hp 45 'max-hp 45)))))
+    (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+  (define (tags) (hash-ref (rt-cheese-state rt) 'proxy-worker-tags '()))
+  (for ([f '(0 44 88)]) (tick f))
+  (check-equal? (tags) '() "No workers leave before four seconds")
+  (define sent
+    (for*/list ([f (in-range 92 148 4)] [cmd (in-list (tick f))]
+                #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+                            (> (fairplay-unit-cmd-target-x cmd) (fairplay-unit-cmd-target-y cmd))
+                            (> (fairplay-unit-cmd-target-x cmd) 100.0))
+                [id (in-list (fairplay-unit-cmd-unit-tags cmd))])
+      id))
+  (check-equal? (length sent) 2)
+  (check-equal? (length (remove-duplicates sent)) 2)
+  (check-equal? (sort (tags) <) (sort sent <))
+  (check-equal? (hash-ref (rt-cheese-state rt) 'proxy-replacement-dispatched-cnt 0) 0)
+  (define builders
+    (for*/list ([f (in-range 980 1052 4)] [cmd (in-list (tick f sent #t))]
+                #:when (= (fairplay-unit-cmd-ability-id cmd) 321)
+                [id (in-list (fairplay-unit-cmd-unit-tags cmd))])
+      id))
+  (check-true (pair? builders))
+  (check-true (andmap (lambda (id) (and (memv id sent) #t)) builders)))
+
+(for ([scenario '((Protoss Terran pvt-proxy-stargate-voidray nexus probe 944 1)
+                  (Protoss Protoss pvp-cannon-rush nexus probe 404 2)
+                  (Zerg Zerg zvz-12pool-proxy-spine hatchery drone 1168 2)
+                  (Terran Protoss tvp-proxy-2rax-marauder command-center scv 92 2)
+                  (Terran Terran tvt-1base-111-tank-bunker command-center scv 92 0))])
+  (define-values (race enemy profile base worker start n) (apply values scenario))
+  (test-case (format "~a only reserves the scheduled proxy crew" profile)
+    (define rt (make-live-bot-runtime #:race race #:cheese-mode? #t #:cheese-profile profile))
+    (define (tags) (hash-ref (rt-cheese-state rt) 'proxy-worker-tags '()))
+    (define (tick f [threat '()])
+      (define result
+        (step-live-bot-runtime!
+         rt
+         (hash 'frame f 'race race 'enemy-race enemy 'minerals 0 'gas 0 'supply-used 13 'supply-cap 15
+               'base-x 32.0 'base-y 32.0 'natural-x 54.0 'natural-y 34.0 'enemy-x 160.0 'enemy-y 160.0
+               'enemy-buildings threat
+               'ally-buildings (list (hash 'id 401 'type base 'x 32.0 'y 32.0 'build-progress 1.0))
+               'ally-units (for/list ([id (in-range 500 513)])
+                             (define xy (if (memv id (tags)) 92.0 32.0))
+                             (hash 'id id 'type worker 'x xy 'y xy 'hp 40 'max-hp 40)))))
+      (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+    (tick 0)
+    (tick (- start 4))
+    (check-equal? (tags) '())
+    (for ([f (in-range start (+ start 80) 4)]) (tick f))
+    (check-equal? (length (remove-duplicates (tags))) n)
+    (when (eq? profile 'tvp-proxy-2rax-marauder)
+      (define crew (tags))
+      (define orders
+        (tick 1748 (list (hash 'id 601 'type 'pylon 'x 40.0 'y 34.0 'build-progress 1.0)
+                         (hash 'id 602 'type 'photon-cannon 'x 41.5 'y 34.0 'build-progress 0.7))))
+      (check-equal? (rt-cheese-phase rt) 'fallback)
+      (check-equal? (tags) '())
+      (for ([id (in-list crew)])
+        (check-true
+         (for/or ([cmd (in-list orders)])
+           (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+                (memv id (fairplay-unit-cmd-unit-tags cmd))
+                (< (fairplay-unit-cmd-target-x cmd) 54.0))))))))
+
 (test-case "W65-P0-3 (2a): Single dead proxy Probe at 79s (1:19) dispatches 1 replacement without 2:13 abort and caps replacements at 1"
   (define mps-p
     (for/list ([i (in-range 6)])

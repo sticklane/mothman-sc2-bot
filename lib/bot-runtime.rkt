@@ -68,6 +68,7 @@
                                      lookup-playbook-by-id
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
+         "macro/proxy-dispatch.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
@@ -920,6 +921,8 @@
      (when (and proxy-spec? (not (pair? (hash-ref cst 'proxy-xy #f))))
        (hash-set! cst 'proxy-xy
                   (or (and (eq? pkind-sync 'nydus-main) (hash-ref cst 'nydus-worm-xy #f))
+                      (proxy-staging-site pkind-sync pbldgs-sync obs home-xy-sync nat-xy-sync
+                                          (cons enemy-x-sync enemy-y-sync) (cons enemy-nat-x0 enemy-nat-y0))
                       (cons (fl+ base-x-sync (fl* 0.62 (fl- enemy-x-sync base-x-sync))) ; physics: 62% forward proxy anchor
                             (fl+ base-y-sync (fl* 0.62 (fl- enemy-y-sync base-y-sync))))))) ; physics: 62% forward proxy anchor
      (define pxy0 (hash-ref cst 'proxy-xy #f))
@@ -5615,7 +5618,7 @@
   (define pending-halted-resumes '())
   (define pending-scout-wid #f)
   (define pending-scout-commit #f)
-  (define pending-proxy-repl-wid #f)
+  (define pending-proxy-move #f)
   (define pending-return-wids '())
   (define pending-depot-lower-bids '())
   (define pending-scan-actor #f)
@@ -11325,13 +11328,10 @@
                                    (exact->inexact (hash-ref f0 'y base-y)))))
               (set! macro-intents (append (reverse icmds) macro-intents)))])]))
 
-    ;; Translate Macro Energy Ability Decisions (`m2:macro-step-output-ability-decisions`)
-    ;; Single dead proxy builder resilience (<105s, unbreached home): dispatch at most 1
-    ;; replacement proxy worker to `proxy-pt` when no proxy build/walk is already in flight (#5187628).
+    ;; Stage one worker per admitted move. A funded build takes priority.
     (when (and (cheese-mode-active? rt)
-               (not proxy-in-base-redir-now?)
-               (eq? (hash-ref (rt-cheese-state rt) 'proxy-replacement-needed? #f) #t)
-               (< (safe-nonneg-int (hash-ref (rt-cheese-state rt) 'proxy-replacement-dispatched-cnt 0) 0) 1)
+               (proxy-dispatch-due? cmeta0-step (rt-cheese-state rt) sec-now-step
+                                    (rt-cheese-phase rt) (m2:macro-step-output-posture m-out))
                (not (ormap (lambda (pr)
                              (and (vector? pr) (> (vector-length pr) 11) (eq? (vector-ref pr 11) #t)))
                            pending-construction-commits))
@@ -11340,11 +11340,11 @@
       (when rbw
         (define rwid (hash-ref rbw 'id 0)) ; physics: 0 null tag
         (when (> rwid 0) ; physics: >0 positive SC2 worker tag
-          (set! pending-proxy-repl-wid rwid)
+          (set! pending-proxy-move (proxy-move rwid proxy-pt))
           (set! macro-intents
                 (cons (fp2:make-intent-cmd
                        #:source 'macro-build
-                       #:priority 2 ; governor-param: P2 single replacement proxy worker dispatch
+                       #:priority 2 ; governor-param: P2 proxy worker dispatch
                        #:squad-or-group-id 'base-build
                        #:unit-tags (list rwid)
                        #:ability-id 16 ; physics: AbilityId.MOVE = 16
@@ -17324,31 +17324,12 @@
         (hash-set! ctable ckey
                    (vector c-state c-sym c-kind c-wid c-tid c-tx c-ty c-mcost c-gcost c-start frame c-proxy?))
         (when (and c-proxy? (cheese-mode-active? rt))
-          (define cst (rt-cheese-state rt))
-          (define prev-p (let ([v (hash-ref cst 'dispatched-proxy-builder-tags '())]) (if (list? v) v '())))
-          (unless (memv c-wid prev-p)
-            (hash-set! cst 'dispatched-proxy-builder-tags (cons c-wid prev-p))
-            (when (>= (safe-nonneg-int (hash-ref cst 'proxy-builder-deaths 0) 0) 1)
-              (hash-set! cst 'proxy-replacement-dispatched-cnt
-                         (add1 (safe-nonneg-int (hash-ref cst 'proxy-replacement-dispatched-cnt 0) 0)))
-              (hash-set! cst 'proxy-replacement-needed? #f)))
-          (define prev-pw (let ([v (hash-ref cst 'proxy-worker-tags '())]) (if (list? v) v '())))
-          (unless (memv c-wid prev-pw)
-            (hash-set! cst 'proxy-worker-tags (cons c-wid prev-pw))))))
-    (when (and (exact-integer? pending-proxy-repl-wid)
-               (> pending-proxy-repl-wid 0)
-               (cheese-mode-active? rt)
-               (fp2:emitted-cmd-sig-present? emitted-sigs pending-proxy-repl-wid 16)) ; physics: 16 = MOVE
-      (define cst-pr (rt-cheese-state rt))
-      (define prev-p (let ([v (hash-ref cst-pr 'dispatched-proxy-builder-tags '())]) (if (list? v) v '())))
-      (unless (memv pending-proxy-repl-wid prev-p)
-        (hash-set! cst-pr 'dispatched-proxy-builder-tags (cons pending-proxy-repl-wid prev-p)))
-      (define prev-pw (let ([v (hash-ref cst-pr 'proxy-worker-tags '())]) (if (list? v) v '())))
-      (unless (memv pending-proxy-repl-wid prev-pw)
-        (hash-set! cst-pr 'proxy-worker-tags (cons pending-proxy-repl-wid prev-pw)))
-      (hash-set! cst-pr 'proxy-replacement-dispatched-cnt
-                 (add1 (safe-nonneg-int (hash-ref cst-pr 'proxy-replacement-dispatched-cnt 0) 0)))
-      (hash-set! cst-pr 'proxy-replacement-needed? #f))
+          (record-proxy-builder! (rt-cheese-state rt) c-wid))))
+    (when (and pending-proxy-move (cheese-mode-active? rt))
+      (define wid (proxy-move-worker pending-proxy-move))
+      (define pt (proxy-move-point pending-proxy-move))
+      (when (fp2:emitted-cmd-sig-point-near? emitted-sigs wid 16 (car pt) (cdr pt)) ; physics: MOVE to proxy
+        (record-proxy-builder! (rt-cheese-state rt) wid)))
     (for ([hrec (in-list pending-halted-resumes)])
       (define h-wid (vector-ref hrec 0)) ; governor-param: resume SCV tag slot
       (define h-aid (vector-ref hrec 1)) ; governor-param: SMART ability-id slot
