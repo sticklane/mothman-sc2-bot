@@ -17,7 +17,7 @@
          make-default-fairplay-tactical-budget)
 
 (struct macro-tactical-intent
-  (posture                ;; 'defend-rush | 'counter-timing | 'macro-expand | 'anti-turtle | 'cheese-commit
+  (posture                ;; 'defend-rush | 'counter-timing | 'macro-expand | 'anti-turtle | 'cheese-build | 'cheese-commit
    timing-attack-ready?   ;; Boolean
    army-safety-floor      ;; Flonum
    primary-objective-xy   ;; (cons Flonum Flonum) or #f

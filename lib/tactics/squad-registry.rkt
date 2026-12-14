@@ -12278,8 +12278,17 @@
             [pf-melee-suicide-hold?  (flmax standoff-r 10.5)] ; physics: >=10.5t safe staging outside 7.0t Planetary Fortress range
             [else standoff-r]))
 
+        ;; Gather the main force until the opening signals its attack.
+        ;; Defense, local fights and separate scouting squads stay live.
+        (define staging-opening?
+          (and (eq? posture 'cheese-build)
+               (eq? sid 'main-army)
+               (not skirmish-mode?)
+               (not home-breach?)
+               (not active-combat-contact?)))
         (define next-state
           (cond
+            [staging-opening? 'stage]
             [cliff-reaper-melee-anchor 'stage]
             [is-caster-excursion-squad?
              (if (fl<= vanguard-enemy-dist 6.5) ; physics: <=6.5t lethal point-blank close threat peels caster excursion back
@@ -12751,6 +12760,7 @@
             (define dy (fl- cy ty))
             (define d (flmax 1.0 (flsqrt (fl+ (fl* dx dx) (fl* dy dy)))))
             (cond
+              [staging-opening? (values (car stage-anchor) (cdr stage-anchor))]
               [is-caster-excursion-squad?
                (values (car caster-excursion-obj-xy) (cdr caster-excursion-obj-xy))]
               [(eq? sid 'reinforce-staging)

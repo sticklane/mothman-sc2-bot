@@ -828,9 +828,8 @@
   (define sig (owm-build-control-signals owm))
   (define ts (and (frame-perception? fp) (frame-perception-threat-summary fp)))
 
-  ;; Equivalence-augmented building maps so `lair` satisfies `hatchery`, `orbital-command`
-  ;; satisfies `command-center`, and `warp-gate` satisfies `gateway` inside `builds/evaluator.rkt`,
-  ;; including live-SC2 in-progress TownHall morph orders (`1516`/`1450`/`1216`/`1218`) without double-counting.
+  ;; Account for live TownHall morph orders. Keep Gateway and Warp Gate
+  ;; counts separate. Both the step evaluator and ledger sum those types.
   (define dedup-tot
     (dedup-in-progress-th-morph-bldgs rdy tot fp (macro-step-input-in-progress-etas-sec input)))
   (define r-bases
@@ -849,16 +848,14 @@
            [h1 (hash-set h0 'hatchery (count-equivalent-structures h0 'hatchery))]
            [h2 (hash-set h1 'lair (count-equivalent-structures h1 'lair))]
            [h3 (hash-set h2 'spire (count-equivalent-structures h2 'spire))]
-           [h4 (hash-set h3 'command-center (count-equivalent-structures h3 'command-center))]
-           [h5 (hash-set h4 'gateway (count-equivalent-structures h4 'gateway))])
-      h5))
+           [h4 (hash-set h3 'command-center (count-equivalent-structures h3 'command-center))])
+      h4))
   (define tot-aug
     (let* ([h1 (hash-set dedup-tot 'hatchery (count-equivalent-structures dedup-tot 'hatchery))]
            [h2 (hash-set h1 'lair (count-equivalent-structures h1 'lair))]
            [h3 (hash-set h2 'spire (count-equivalent-structures h2 'spire))]
-           [h4 (hash-set h3 'command-center (count-equivalent-structures h3 'command-center))]
-           [h5 (hash-set h4 'gateway (count-equivalent-structures h4 'gateway))])
-      h5))
+           [h4 (hash-set h3 'command-center (count-equivalent-structures h3 'command-center))])
+      h4))
 
   (define near-home-26?
     (and (frame-perception? fp) (fp-enemy-near-th-26? fp)))

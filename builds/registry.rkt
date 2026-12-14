@@ -68,6 +68,7 @@
          playbook->legacy-cheese-build-spec
          lookup-cheese-build-spec
          select-cheese-build-spec
+         cheese-transport-timing?
          cheese-followup-plan)
 
 ;; Exact 15-field ABI compatibility struct (`ABI = 19/35/14/15` in generality audit)
@@ -342,6 +343,14 @@
            (list-ref pool (modulo s-int (length pool)))
            zvp-19d-speedling-roach-ravager))
      (playbook->legacy-cheese-build-spec picked-pb)]))
+
+;; A transport in the hit trigger is part of the attack plan. Merely
+;; including one in the production list does not hold an opening at home.
+(define (cheese-transport-timing? spec)
+  (and (eq? (cheese-build-spec-proxy-kind spec) 'none)
+       (memq (hash-ref (cheese-build-spec-hit-trigger spec) 'key-unit-req #f)
+             '(warp-prism medivac overlord-transport))
+       #t))
 
 (define (cheese-followup-plan id-or-spec [enemy-race 'Unknown])
   (define id

@@ -55,6 +55,7 @@
                   cheese-build-spec-proxy-worker-count
                   cheese-build-spec-proxy-buildings
                   cheese-build-spec-hit-trigger
+                  cheese-transport-timing?
                   cheese-build-spec-pull-workers-at-hit
                   cheese-build-spec-fallback-macro-sec
                   cheese-build-spec-army-comp
@@ -15137,6 +15138,9 @@
       [(memq raw-posture '(defend-worker-rush defend-rush)) 'defend-rush]
       [winning-endgame-sweep-active? 'counter-timing]
       [(and (cheese-mode-active? rt) (rt-cheese-committed? rt) (not cheese-followup-active?)) 'cheese-commit]
+      [(and (cheese-mode-active? rt) (eq? (rt-cheese-phase rt) 'build)
+            (cheese-transport-timing? vc-spec-step))
+       'cheese-build]
       [(and (not cheese-followup-active?)
             (not vc-physical-home-breach-step?)
             (eq? raw-posture 'cheese-commit))

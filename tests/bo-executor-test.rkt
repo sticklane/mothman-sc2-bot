@@ -25,6 +25,7 @@
          racket/string
          "../builds/schema.rkt"
          "../builds/registry.rkt"
+         (only-in "../builds/evaluator.rkt" bo-step-satisfied?)
          "../lib/perception/frame-perception.rkt"
          "../lib/opponent-world-model.rkt"
          "../lib/macro/engine.rkt"
@@ -74,6 +75,73 @@
 (define w63-p0-1-tests
   (test-suite
    "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
+
+(test-case "Warp Gate conversions do not advance the eight-Gateway opening"
+  (define pb (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
+  (define gates (filter (lambda (s) (eq? (bo-step-target-sym s) 'gateway)) (bo-playbook-steps pb)))
+  (define units (hasheq 'probe 32 'zealot 2 'adept 1 'stalker 1 'warp-prism 1))
+  (for* ([num '(4 6 7 8)] [morphed (in-list (list 0 2 num))])
+    (define b (hasheq 'nexus 2 'pylon 6 'gateway (- num morphed) 'warp-gate morphed
+                      'assimilator 2 'cybernetics-core 1 'twilight-council 1 'robotics-facility 1))
+    (define inp
+      (struct-copy macro-step-input
+        (mk-bo-step-input #:frame 6320 #:enemy-race 'Zerg #:minerals 600 #:gas 100
+                          #:supply-used 40 #:supply-cap 62 #:mineral-harvesters 26 #:gas-harvesters 6
+                          #:ready-bldgs b #:total-bldgs b #:units units #:override-playbook pb
+                          #:open-slots (hasheq 'worker 26 'townhall-any 2 'gateway num)
+                          #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0)))
+        [researched-upgrades '(charge warp-gate-research)]))
+    (define st (make-macro-engine-state))
+    (define ledger (make-resource-ledger inp))
+    (define-values (world scouts) (build-bo-eval-world-and-scouts st inp))
+    (check-equal? (count-equivalent-structures (bo-eval-world-ready-buildings world) 'gateway) num)
+    (for ([s (in-list gates)])
+      (check-equal? (bo-step-satisfied? s world) (>= num (bo-step-target-count s))))
+    (run-bo-executor! st ledger inp world scouts)
+    (check-equal? (ormap (lambda (req) (eq? (ledger-request-id req) 'gateway))
+                         (ledger-committed-requests ledger))
+                  (< num 8) (format "~a physical gates, ~a converted" num morphed))))
+
+(test-case "Charge and Prism opening stages the main army, defends and releases it on the hit trigger"
+  (define (u id type x y) (mk-fp-unit id type x y #:hp 100 #:max-hp 100))
+  (define buildings
+    (list (u 1 'nexus 32.5 32.5) (u 2 'nexus 56.5 32.5)
+          (u 3 'gateway 42.5 32.5) (u 4 'gateway 43.5 38.5)
+          (u 5 'pylon 42.0 35.0) (u 6 'pylon 49.0 35.0)
+          (u 7 'cybernetics-core 46.5 32.5) (u 8 'twilight-council 46.5 38.5)
+          (u 9 'robotics-facility 49.5 31.5) (u 10 'assimilator 28.5 36.5)))
+  (define probes (for/list ([i (in-range 32)]) (u (+ 200 i) 'probe (+ 30.0 (modulo i 8)) 29.0)))
+  (define (make-rt)
+    (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvz-32p-8gate-chargelot-prism))
+  (define (observe rt start zealots prism? charge? raid? expected)
+    (define army (for/list ([i (in-range zealots)]) (u (+ 100 i) 'zealot (+ 55.0 i) 36.0)))
+    (define obs
+      (hash 'race 'Protoss 'enemy-race 'Zerg 'base-x 32.5 'base-y 32.5
+            'natural-x 56.5 'natural-y 32.5 'enemy-x 132.5 'enemy-y 132.5
+            'minerals 55 'gas 50 'supply-used (+ 32 (* 2 zealots)) 'supply-cap 62
+            'mineral-harvesters 26 'gas-harvesters 6
+            'researched-upgrades (if charge? '(warp-gate-research charge) '(warp-gate-research))
+            'ally-buildings buildings
+            'ally-units (append army (if prism? (list (hash-set (u 111 'warp-prism 55.0 37.0) 'flying? #t)) '()) probes)
+            'enemy-buildings (list (u 500 'hatchery 132.5 132.5) (u 501 'hatchery 111.5 132.5))
+            'enemy-units (if raid? (list (u 510 'zergling 59.5 36.0) (u 511 'zergling 60.5 36.0)) '())))
+    (define sent-across? #f)
+    (define issued? #f)
+    (for ([frame (in-range start (+ start 112) 4)])
+      (define r (step-live-bot-runtime! rt (hash-set obs 'frame frame)))
+      (check-equal? (hash-ref (hash-ref r 'telemetry) 'fap-posture) expected (format "frame ~a" frame))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands (hash-ref r 'fairplay-step-result)))]
+            #:when (for/or ([id (in-list (fairplay-unit-cmd-unit-tags cmd))]) (<= 100 id 109)))
+        (set! issued? #t)
+        (when (> (fairplay-unit-cmd-target-y cmd) 85.0) (set! sent-across? #t))))
+    (check-true issued?)
+    (check-equal? sent-across? (eq? expected 'attack)))
+  (observe (make-rt) 4880 2 #f #f #f 'hold)
+  (observe (make-rt) 4880 4 #f #f #t 'defend)
+  (observe (make-rt) 6600 8 #f #t #f 'hold)
+  (define rt (make-rt))
+  (observe rt 6600 8 #t #f #f 'hold)
+  (observe rt 6712 8 #t #t #f 'attack))
 
 ;; =============================================================================
 ;; 1. Zerg Pre-Pool Surround Leash Fix (`#5190005`)
