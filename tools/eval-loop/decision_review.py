@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 from decision_mining import connect, ingest
-from decision_pairs import compare
+from decision_pairs import compare, grade
 from decision_risk import train
 from play_library import DRILLS, OFFENSE
 from play_review import BASE, FPS, encode, save
@@ -22,6 +22,75 @@ from replay_archive import OUTPUT, load
 CATALOG = Path(__file__).resolve().parent.parent / "arena-scenarios.json"
 if not CATALOG.exists():
     CATALOG = Path.home() / "repos/mothman-sc2-bot/tools/arena-scenarios.json"
+
+
+def reference_years(db):
+    return dict(
+        db.execute("""select sha,year from games join game_builds using(sha)
+        where source='pro' and split='train' and error=''""")
+    )
+
+
+def coverage(db):
+    """Count a replay once per year and a bot window once per represented year."""
+    years = reference_years(db)
+    used = defaultdict(set)
+    windows = defaultdict(int)
+    reviewed = 0
+    added, removed = [], []
+    total = 0
+    for sha, side, seq, refs, role, threat, outcome, gap, build in db.execute(
+        """select sha,side,seq,refs,role,threat,outcome,gap,baseBuild
+        from games join sides using(sha) join pairs using(sha,side)
+        join cases using(sha,side,seq) join game_builds using(sha)
+        where source='loop' and split!='exclude' and bot and gap is not null
+        order by modified desc,sha,side,seq"""
+    ):
+        total += 1
+        represented = set()
+        recent = []
+        for key, player, _, index in json.loads(refs):
+            year = years[key]
+            used[year].add(key)
+            represented.add(year)
+            if year >= 2025:
+                recent.append((key, player, index))
+        for year in represented:
+            windows[year] += 1
+        if role not in ("defend", "raid") or len(recent) < 3:
+            continue
+        reviewed += 1
+        if 2024 not in represented:
+            continue
+        # Hold the original match set fixed. Only remove older examples.
+        peers = []
+        for ref in recent:
+            context, version, result = db.execute(
+                """select context,baseBuild,outcome from cases join game_builds using(sha)
+                where sha=? and side=? and seq=?""",
+                ref,
+            ).fetchone()
+            peers.append(
+                ({**json.loads(context), "baseBuild": version}, json.loads(result))
+            )
+        score = grade(role, threat, json.loads(outcome), peers, build)
+        if (gap > 0) != (score["gap"] > 0):
+            (added if score["gap"] > 0 else removed).append([sha, side, seq])
+    return {
+        "windows": total,
+        "reviewed": reviewed,
+        "added": added,
+        "removed": removed,
+        "years": [
+            {
+                "year": y,
+                "eligible": sum(v == y for v in years.values()),
+                "used": len(used[y]),
+                "windows": windows[y],
+            }
+            for y in (2026, 2025, 2024)
+        ],
+    }
 
 
 def practice(db, folder, catalog):
@@ -40,6 +109,7 @@ def practice(db, folder, catalog):
         )
     queue = []
     picks = {}
+    years = reference_years(db)
     templates = {s["id"]: s for s in json.loads(catalog.read_text())["scenarios"]}
     for (match, role, threat, phase), games in sorted(
         groups.items(), key=lambda x: -len(x[1])
@@ -49,6 +119,11 @@ def practice(db, folder, catalog):
         routes = {"defend": DRILLS, "raid": OFFENSE}.get(role, {})
         ids = []
         examples = []
+        distinct = {ref[0] for v in games.values() for ref in json.loads(v[6])}
+        evidence = {
+            "games": len(distinct),
+            "recent": sum(years[k] >= 2025 for k in distinct),
+        }
         for win in (True, False):
             case = next((v for v in games.values() if (v[4] == 1) == win), None)
             if case:
@@ -68,6 +143,7 @@ def practice(db, folder, catalog):
                     "phase": phase,
                     "example": examples[0][:3],
                     "refs": examples[0][-1],
+                    "evidence": evidence,
                 },
             )
         queue.append(
@@ -79,6 +155,7 @@ def practice(db, folder, catalog):
                 "games": len(games),
                 "wins": sum(v[4] == 1 for v in games.values()),
                 "examples": examples,
+                "evidence": evidence,
                 "ids": ids,
             }
         )
@@ -164,6 +241,7 @@ def report(db):
     ).fetchone()[0]
     stats["windows"] = db.execute("select count(*) from cases").fetchone()[0]
     stats["scored"] = db.execute("select count(gap) from pairs").fetchone()[0]
+    stats["coverage"] = coverage(db)
     stats["simultaneous"] = (
         db.execute("""select count(distinct sha) from cases where role='defend'
            and json_extract(context,'$.parallel[0]')>0""").fetchone()[0]
@@ -211,6 +289,8 @@ def sync(out=OUTPUT, force=False):
                 or updates
                 or matches
                 or not (folder / "review.js").exists()
+                or (folder / "review.js").stat().st_mtime_ns
+                < Path(__file__).stat().st_mtime_ns
             ):
                 queue = practice(db, folder, CATALOG)
                 logs = diagnostics(out, db)

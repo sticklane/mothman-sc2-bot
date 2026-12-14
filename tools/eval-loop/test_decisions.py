@@ -6,7 +6,7 @@ from pathlib import Path
 import decision_mining as mining
 import replay_archive
 from decision_pairs import References, compare, distance, grade
-from decision_review import expansion_delays, practice
+from decision_review import coverage, expansion_delays, practice
 from decision_risk import FEATURES, examples, features, predict
 from play_review import encode
 from situations import WINDOW
@@ -202,7 +202,74 @@ class Decisions(unittest.TestCase):
             )
             queue = practice(db, folder, catalog)
             self.assertEqual([(q["games"], q["wins"]) for q in queue], [(3, 3)])
-            self.assertTrue(json.loads((folder / "practice.json").read_text()))
+            self.assertEqual(queue[0]["evidence"], {"games": 3, "recent": 3})
+            picks = json.loads((folder / "practice.json").read_text())
+            self.assertEqual(
+                next(iter(picks.values()))["evidence"], queue[0]["evidence"]
+            )
+            self.assertEqual(coverage(db)["windows"], 0)
+            db.execute("update games set source='loop' where source='archive'")
+            db.execute(
+                "update game_builds set year=2026 where sha=?", (refs[0]["key"][3:],)
+            )
+            summary = coverage(db)
+            self.assertGreater(summary["windows"], 1)
+            self.assertGreater(summary["reviewed"], 0)
+            self.assertFalse(summary["added"] or summary["removed"])
+            self.assertEqual(
+                summary["years"],
+                [
+                    {
+                        "year": 2026,
+                        "eligible": 1,
+                        "used": 1,
+                        "windows": summary["windows"],
+                    },
+                    {
+                        "year": 2025,
+                        "eligible": 2,
+                        "used": 2,
+                        "windows": summary["windows"],
+                    },
+                    {"year": 2024, "eligible": 0, "used": 0, "windows": 0},
+                ],
+            )
+            db.execute("savepoint older")
+            db.execute("insert into game_builds values('old',93333,2024)")
+            db.execute(
+                "insert into games(sha,source,split,error) values('old','pro','train','')"
+            )
+            sha, side, seq, links = db.execute(
+                """select sha,side,seq,refs from pairs join cases using(sha,side,seq)
+                join games using(sha) join sides using(sha,side)
+                where role='defend' and source='loop' and bot and gap>0 limit 1"""
+            ).fetchone()
+            key = (sha, side, seq)
+            newer = json.loads(links)
+            mixed = encode([*newer, ["old", 1, 0, 0]])
+            hit = "update cases set outcome=json_set(outcome,'$.worker[0]',?) where sha=? and side=? and seq=?"
+            db.execute(hit, (1, *key))
+            # Recent losses 0, 0, 2. Adding an old loss of 2 raises the median to 1.
+            ref, player, _, index = newer[0]
+            db.execute(hit, (2, ref, player, index))
+            db.execute(
+                "update pairs set gap=0,refs=? where sha=? and side=? and seq=?",
+                (mixed, *key),
+            )
+            self.assertEqual(coverage(db)["added"], [list(key)])
+            # Recent losses 2, 1, 0. Adding an old loss of 0 drops the median to 0.5.
+            ref, player, _, index = newer[1]
+            db.execute(hit, (1, ref, player, index))
+            db.execute(
+                "update pairs set gap=0.5 where sha=? and side=? and seq=?",
+                key,
+            )
+            self.assertEqual(coverage(db)["removed"], [list(key)])
+            db.execute("rollback to older")
+            db.execute("update games set source='archive' where source='loop'")
+            db.execute(
+                "update game_builds set year=2025 where sha=?", (refs[0]["key"][3:],)
+            )
             db.execute(
                 "update game_builds set baseBuild=93333 where sha=?",
                 (refs[0]["key"][3:],),
