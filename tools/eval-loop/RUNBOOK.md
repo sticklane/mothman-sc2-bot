@@ -15,3 +15,13 @@ The scheduler checks source every minute. Keep runtime/base-ec090125, the pinned
 One CPU pair runs at a time. Macro and histogram refresh per revision and hourly. Each arm gets 900 seconds. Failed jobs back off from one minute to an hour. Blocks stay pinned until both arms finish. Partial attempts retain evidence and retry both arms. New work stops below 40 GiB free. Archive old runs before this reserve is reached.
 
 SC2 checks the local arena image and existing SC2 containers every two minutes while waiting. One paired SC2 job can run at a time. Each revision gets a screen and targeted drills. Other jobs rotate through tactical, external, attack and defense panels. Only a complete, positive screen opens reserved confirmation. Check individual comparisons for invalid matches and behavior failures. Local ladder reports include media jobs. GPU rendering and Sites publication remain separate. The 900 questions are coverage targets. They do not establish execution of every strategy.
+
+## Replay review
+
+Open runtime/play/index.html in Chrome. The separate mothman-replay-review.service runs play_library.py under the arena user. The scanner looks for local SC2Replay files under the home directory, skips symlinks and development or credential directories, hashes changed files, and checks again two minutes after each sweep. Keep the generated SQLite database and scripts in runtime/play. They contain local game records. The monitor never uploads them. Unsupported games are listed in coverage.json.
+
+Put trusted professional tournament ZIPs in ~/sc2-local-arena/eval-loop/inputs/pro-packs/. Each ZIP is an explicit assertion of professional provenance. Member names are ignored. Standard LotV 1v1 recordings from these packs supplement the named reference pool. Duplicate bytes contribute only once. Review import.json in the pack directory for rejected entries. Do not put mixed ladder archives there.
+
+The review compares local encounters even in wins. Outcome flags identify cases to investigate. Casualties influence encounter detection, so comparisons are retrospective and cannot establish causation. A ground incursion may be part of a frontal attack. Tracker coordinates cannot prove pathability. Cross-patch examples may have different units and mechanics.
+
+Future targeted plans keep the original controls and rotate up to four additional catalog drills for recurring issues seen in at least three recordings. Confirmation games are excluded from the practice queue. Each plan saves its replay evidence in details.json. Completed drill comparisons feed the practice queue. No bot logic or promotion criteria are changed.

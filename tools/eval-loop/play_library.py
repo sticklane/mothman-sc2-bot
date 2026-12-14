@@ -1,0 +1,281 @@
+"""Publish the offline replay browser, collect drill priorities and rescan new recordings."""
+
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import time
+import zipfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from coach import run
+from play_review import encode, parse, references, save
+from replay_archive import OUTPUT, connect, scan
+
+DRILLS = {
+    ("PvZ", "Zergling"): [
+        "sc2-real-p06-early-12pool-zealot-adept-vs-lings",
+        "sc2-pvz-m02-speedling-flood-incomplete-wall-hold",
+        "sc2-econ-e04-6ling-runby-mineral-defense",
+    ],
+    ("TvZ", "Zergling"): ["sc2-real-t06-early-12pool-marines-reaper-vs-lings"],
+    ("ZvZ", "Zergling"): ["sc2-real-z12-12pool-queen-ling-drone-mineral-hold"],
+    ("ZvT", "Reaper"): ["sc2-econ-e02-reaper-harass-mineral-defense"],
+    ("PvT", "Reaper"): ["sc2-def-rd14-pvt-reaper-harass-defense"],
+    ("TvP", "Oracle"): ["sc2-def-rd07-tvp-oracle-harass-defense"],
+    ("ZvP", "Oracle"): ["sc2-def-rd08-zvp-oracle-harass-defense"],
+}
+
+
+OFFENSE = {
+    ("TvZ", "Hellion"): ["sc2-runby-ro03-tvz-hellion-runby-drones"],
+    ("TvP", "Hellion"): ["sc2-runby-ro05-tvp-blueflame-hellion-runby-probes"],
+    ("PvZ", "Adept"): ["sc2-runby-ro07-pvz-glaive-adept-runby-drones"],
+    ("PvT", "Adept"): ["sc2-runby-ro06-pvt-3adept-shade-runby-scvs"],
+    ("PvZ", "Oracle"): ["sc2-runby-ro10-pvz-oracle-pulsar-beam-drones"],
+    ("PvT", "Oracle"): ["sc2-runby-ro09-pvt-oracle-pulsar-beam-scvs"],
+    ("ZvT", "Zergling"): ["sc2-runby-ro16-zvt-speedling-runby-scvs"],
+    ("ZvP", "Zergling"): ["sc2-runby-ro15-zvp-speedling-runby-probes"],
+    ("TvZ", "Reaper"): ["sc2-runby-ro17-tvz-reaper-harass-drones"],
+}
+
+
+def drill_history(out):
+    results = {}
+    for path in sorted((out.parent / "runs").glob("*/comparison.json")):
+        if not path.parent.name.endswith(("-drill", "-target")):
+            continue
+        job = json.loads((path.parent / "job.json").read_text())
+        for row in json.loads(path.read_text()):
+            if row.get("delta") is not None:
+                results[row["id"]] = [
+                    job["revision"][:8],
+                    row["baseline_result"],
+                    row["result"],
+                ]
+    return results
+
+
+def import_packs(folder):
+    """Only explicit pro inbox ZIPs. Never use a member filename as an output path."""
+    folder.mkdir(exist_ok=True, parents=True)
+    for source in folder.glob("*.zip"):
+        if source.stem in {"", ".", ".."}:
+            continue
+        target = folder / source.stem
+        if target.is_symlink():
+            continue
+        stamp = target / "import.json"
+        if (
+            stamp.exists()
+            and json.loads(stamp.read_text()).get("mtime") == source.stat().st_mtime_ns
+        ):
+            continue
+        target.mkdir(exist_ok=True)
+        errors = []
+        with zipfile.ZipFile(source) as pack:
+            if sum(x.file_size for x in pack.infolist()) > 4 * 1024**3:
+                raise ValueError("Pack exceeds 4 GiB unpacked")
+            for item in pack.infolist():
+                if not item.filename.lower().endswith(".sc2replay"):
+                    continue
+                try:
+                    if item.file_size > 32 * 1024**2:
+                        raise ValueError("Replay too large")
+                    raw = pack.read(item)
+                    path = target / (hashlib.sha256(raw).hexdigest() + ".SC2Replay")
+                    if not path.exists():
+                        tmp = path.with_suffix(".part")
+                        tmp.write_bytes(raw)
+                        game = parse(tmp)
+                        if (
+                            game["speed"] != 4
+                            or len(game["bases"]) != 2
+                            or game["build"] < 38215
+                        ):
+                            raise ValueError("Not a standard Faster LotV replay")
+                        tmp.replace(path)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append([item.filename, str(exc)])
+        save(stamp, encode({"mtime": source.stat().st_mtime_ns, "errors": errors}))
+
+
+def publish(out=OUTPUT):
+    db = connect(out)
+    library = []
+    errors = []
+    stats = Counter()
+    pressure = defaultdict(Counter)
+    examples = {}
+    sources = {}
+    stats["updated"] = int(time.time())
+    paths = db.execute("select sha,path,mtime from files order by mtime")
+    for k, path, mtime in paths:
+        stats["files"] += 1
+        current = "/eval-loop/runtime/runs/" in path
+        if k not in sources or current:
+            sources[k] = (path, mtime, current)
+    refs = references(out)
+    refkeys = {r["key"][3:] for r in refs}
+    for key, err, profiles, fault in db.execute(
+        "select sha,games.error,profiles,review.error from games left join review using(sha)"
+    ):
+        path, mtime, current = sources[key]
+        stats["unique"] += 1
+        if err or fault or not profiles:
+            reason = err or fault or "Pending"
+            if "NoneType" in reason:
+                reason = "Missing tracker or unreadable replay metadata"
+            errors.append([Path(path).name, reason])
+            continue
+        stats["reviewed"] += 1
+        group = "Archive"
+        tag = ""
+        if current:
+            run_id = path.split("/runtime/runs/")[1].split("/")[0]
+            side = path.split("/" + run_id + "/")[1].split("/")[0]
+            meta = out.parent / "runs" / run_id / "job.json"
+            tag = run_id.split("-", 1)[1] + " · " + side
+            if meta.exists():
+                tag += " · " + json.loads(meta.read_text())["revision"][:8]
+        for r in json.loads(profiles):
+            bot = "mothman" in r["name"].lower()
+            practice = (
+                "MicroDummy" in [r["name"], r["opp"]] or "/replays/arena_" in path
+            )
+            group = (
+                "Pro"
+                if key in refkeys
+                else "Drill"
+                if practice
+                else "Loop"
+                if current
+                else "Mothman"
+                if bot
+                else "Archive"
+            )
+            library.append(
+                [
+                    key,
+                    r["side"],
+                    r["name"],
+                    r["opp"],
+                    r["match"],
+                    r["map"],
+                    r["result"],
+                    r["n"],
+                    r["flags"],
+                    group,
+                    tag,
+                    mtime // 1000000000,
+                    r["opening"],
+                ]
+            )
+            if (
+                not bot
+                or practice
+                or not r["standard"]
+                or key in refkeys
+                or "-confirm/" in path
+                or "confirm ·" in tag
+            ):
+                continue
+            stats["bot"] += 1
+            stats["episodes"] += r["n"]
+            stats["paired"] += r["paired"]
+            stats["graded"] += r["graded"]
+            used = set()
+            for tick, area, threat, w, gap, metric in r["cases"]:
+                if metric == "Nonworker kill balance" and gap < 3:
+                    continue
+                group_key = (r["match"], area, threat)
+                if group_key in used:
+                    continue
+                used.add(group_key)
+                counter = pressure[group_key]
+                counter["games"] += 1
+                counter["wins"] += int(r["result"] == "Win")
+                if (
+                    group_key not in examples
+                    or (r["result"] == "Win", mtime) > examples[group_key][:2]
+                ):
+                    examples[group_key] = (
+                        r["result"] == "Win",
+                        mtime,
+                        key,
+                        r["side"],
+                        tick,
+                    )
+    db.close()
+    library.sort(key=lambda x: (x[9] != "Loop", -x[11]))
+    queue = []
+    picks = {}
+    for (match, area, threat), counts in sorted(
+        pressure.items(), key=lambda v: -v[1]["games"]
+    ):
+        ex = examples[match, area, threat][2:]
+        drills = (
+            OFFENSE
+            if area.startswith("Away")
+            else DRILLS
+            if area.startswith("Home")
+            else {}
+        ).get((match, threat), [])
+        queue.append(
+            [match, area, threat, counts["games"], counts["wins"], *ex, drills]
+        )
+        if counts["games"] >= 3:
+            for d in drills:
+                picks.setdefault(
+                    d,
+                    {
+                        "games": counts["games"],
+                        "match": match,
+                        "threat": threat,
+                        "example": ex,
+                    },
+                )
+    results = drill_history(out)
+    save(out / "practice.json", encode(picks))
+    save(out / "coverage.json", encode({"stats": stats, "errors": errors}))
+    save(
+        out / "library.js",
+        "const LIB="
+        + encode(library)
+        + ", PRO="
+        + encode(refs)
+        + ", QUEUE="
+        + encode(queue)
+        + ", STATS="
+        + encode(stats)
+        + ", RETEST="
+        + encode(results)
+        + ";",
+    )
+    save(out / "index.html", Path(__file__).with_name("play_review.html").read_text())
+    print(stats, flush=True)
+
+
+def main():
+    os.nice(10)
+    OUTPUT.mkdir(exist_ok=True, parents=True)
+    with (OUTPUT / "watch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        while True:
+            try:
+                import_packs(OUTPUT.parent.parent / "inputs/pro-packs")
+            except Exception:
+                logging.getLogger(__name__).exception("Replay pack import failed")
+            try:
+                scan()
+                run(OUTPUT)
+                publish()
+            except Exception:
+                logging.getLogger(__name__).exception("Archive sweep failed")
+            time.sleep(120)
+
+
+if __name__ == "__main__":
+    main()

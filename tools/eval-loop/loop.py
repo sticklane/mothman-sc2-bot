@@ -53,6 +53,21 @@ def plan(repo, arena, changes, block, policy, incidents):
         if item["status"] == "active":
             for key in ("scenario", "control"):
                 add(item[key], item["id"] + "/" + key)
+    # Freeze the archive evidence with the plan. Never modify a running comparison.
+    review_path = arena / "eval-loop/runtime/play/practice.json"
+    evidence = {}
+    if review_path.is_file():
+        items = list(read(review_path).items())
+        offset = (block * 4) % max(1, len(items))
+        added = 0
+        for scenario, item in items[offset:] + items[:offset]:
+            if scenario in ids and item.get("games", 0) >= 3:
+                if scenario not in picks:
+                    if added >= 4:
+                        continue
+                    added += 1
+                evidence[scenario] = item
+                add(scenario, "archive/" + item["match"] + "/" + item["threat"])
     routes = set()
     for path in changes:
         hits = [
@@ -130,6 +145,7 @@ def plan(repo, arena, changes, block, policy, incidents):
         "block": block,
         "changes": sorted(set(changes)),
         "reasons": picks,
+        "replay_evidence": evidence,
     }
     return {
         "screen": {"matches": fast},

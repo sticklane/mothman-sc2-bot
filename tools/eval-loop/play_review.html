@@ -1,0 +1,217 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mothman · Replay review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d151c;color:#e7f1f3;font:16px/1.48 system-ui}main{max-width:1280px;margin:auto;padding:28px 4vw 100px}
+a,b,summary,.mint{color:#87e7c8}a{text-underline-offset:4px}summary{cursor:pointer;padding:8px 0}
+h1{font-size:clamp(28px,4vw,48px);margin:15px 0;letter-spacing:-.04em}h2{margin:24px 0 10px;line-height:1.2}h3{margin:10px 0}p{color:#bfd0da;margin:8px 0 16px}
+small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7bbce}nav,.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}nav{justify-content:space-between}section,details{background:#15232f;padding:16px 20px;border:1px solid #294050;border-radius:12px;margin:14px 0}select,input,button{border:1px solid #496172;color:#e8f0f4;background:#0d1a24;padding:10px;font:inherit;border-radius:7px;max-width:100%}button{cursor:pointer;color:#99eccb}button:hover{background:#254351}select{width:100%}input{flex:1}label{display:block;margin:12px 0 5px;font-weight:600}
+.scroll{overflow:auto;max-height:395px}table{border-collapse:collapse;text-align:left;width:100%;font-size:14px}td,th{padding:8px;border-bottom:1px solid #2b4251;vertical-align:top}th{background:#15232f;position:sticky;top:0}td{white-space:nowrap}tr:hover{background:#203844}td button{padding:4px 8px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}canvas{width:100%;background:#101c25;border-radius:10px;display:block}.focus{border-left:4px solid #85d8ef;padding:8px 14px;background:#142633}.warm{color:#ffbd8c}.note{font-size:14px;color:#b3c6d3}.bar{background:#2c4351;height:6px;border-radius:6px;margin:6px 0}.bar div{height:100%;background:#83dfbf;border-radius:6px}#group,#kind{width:auto}#warn{color:#ffc494}#stage{width:100%}
+@media(max-width:740px){.grid{grid-template-columns:1fr}main{padding:18px 12px}section,details{padding:12px}td,th{padding:6px}.row>*{min-width:0}}
+</style>
+<main>
+<nav><a href="../dashboard.html">← Live evaluation</a><a href="#practice">Practice queue</a><a href="#maps">Positions</a><a href="#ledger">Builds and combat</a><a href="#method">Coverage</a></nav>
+<h1>What happened here?</h1>
+<p id="coverage"></p>
+<details id="practice"><summary>Recurring problems, including wins</summary><p>Home means extra workers lost. Away means fewer workers killed. Field means a nonworker kill balance at least three below the pro median. Each game counts once per problem. The drill column shows the latest comparable reference and candidate outcomes. A related drill tests a skill, not an exact replay.</p><div id="queue"></div></details>
+<section><div class="row"><select id="group" aria-label="Source"><option>All</option><option>Loop</option><option>Mothman</option><option>Drill</option><option>Pro</option><option>Archive</option></select><input type="search" id="search" placeholder="Player, map, opening or version" aria-label="Find a game"><button id="wins">Review wins</button></div>
+<label id="found" for="game">Replay</label><select id="game"></select><div class="row"><button id="prev">Previous</button><button id="next">Next</button><span id="pager"></span></div></section>
+<div id="warn" role="alert"></div>
+<h2 id="title"></h2><p id="intro"></p>
+<div id="signals" class="focus"></div>
+<section><div class="row"><h3>Local situations</h3><select id="kind" aria-label="Window filter"><option>All situations</option><option>Unfavorable outcome</option><option>Home</option><option>Away</option><option>Field</option><option>Scout</option></select></div>
+<p class="note">Separate places can overlap in time. Select one to compare it with pro play. Counts cover up to 30 seconds at that location.</p>
+<select id="scene" aria-label="Situation"></select><p id="facts"></p>
+<label for="peer">Professional comparison</label><select id="peer"></select><p id="explain"></p><div id="local"></div><div id="metrics"></div><details><summary>Construction timing and spacing</summary><p class="note">Same building type and build order within that type. Distances use tracker coordinates and the nearest earlier surviving site, including unfinished buildings. Tile rounding and terrain can change whether a gap is passable.</p><div id="spacing"></div></details></section>
+<h2 id="maps">Positions and entrances</h2>
+<p>Green marks the reviewed player. Orange marks the opponent. Squares are building sites, dots are sampled positions and crosses are deaths. Hover a mark for details.</p>
+<div class="row"><button id="home">Starting base</button><button id="action">Local encounter</button><button id="world">Whole map</button><button id="sync">Same game clock</button></div>
+<label for="stage" id="moment">Game clock</label><input type="range" min="0" id="stage" step="1">
+<div class="grid" id="plots"></div>
+<p class="note">North is up. Coordinates are tracker map units. Building markers use initial sites, including unfinished structures. Positions come from the preceding 12 seconds. Sparse samples cannot prove a sealed wall, exact movement path, vision or attack orders.</p>
+<h2 id="ledger">Builds and combat</h2>
+<p class="note">Both sides of each game. Times use game speed Faster when available. A missing completion can mean a canceled building or missing data. Distance is measured from the original main.</p>
+<div class="row"><button data-tab="buildings">Buildings</button><button data-tab="born">Units</button><button data-tab="kills">Combat losses</button><button data-tab="positions">Positions</button><button data-tab="upgrades">Upgrades and forms</button></div>
+<div class="grid" id="tables"></div>
+<details id="method"><summary>Coverage and interpretation</summary>
+<p id="counts"></p>
+<p>The practice queue excludes reserved confirmation games. Each window starts at a recorded loss or a sampled visitor near a base. The grouping radius is 18 map units. A ground incursion can be a runby or part of a bigger attack. A worker or observer near a base is a scouting clue. The tracker does not establish intent. Openings use observed enemy structures, including buildings started closer to our main than theirs. “Pool by 0:30” is a timing category, not an inferred supply count.</p>
+<p>Local matches use the same matchup, home, away or field setting, situation category and prominent opposing or visiting unit. Start times must be within 45 seconds early, two minutes in midgame or five minutes later. Nearby static defense counts can differ by one. Shared unit types and similar timing rank examples. Each pro recording contributes once, up to eight examples. Opponent behavior, patches, army sizes and maps can still differ.</p>
+<p>Only complete windows with at least three examples receive a relative score. At home it compares workers lost, away it compares workers killed, and in the field it compares the difference in nonworker, nonbuilding kills. Units have different values. These comparisons flag decisions to investigate, not mistakes proven by the score. Scouts, missing evidence and small samples stay descriptive. The examples include pro losses. A full-game comparison can be selected separately and does not count toward a local score.</p>
+<p>Sources include named competitors from the local human replay archive and imports in the designated tournament inbox. See <a href="coverage.json">unreadable or unsupported recordings</a>, <a href="practice.json">suggested drills</a>, <a href="https://www.patreon.com/GSL/sitemap">official GSL listings</a> and <a href="https://lotv.spawningtool.com/replaypacks/">Spawning Tool packs</a>.</p></details>
+</main>
+<script src="library.js"></script>
+<script>
+const $=id=>document.getElementById(id), esc=v=>String(v??'').replace(/[&<>"']/g,s=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]))
+const tm=t=>t==null?'—':Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
+const n=x=>x.toLocaleString(),opt=(v,label)=>'<option value="'+esc(v)+'">'+esc(label)+'</option>'
+const table=(cols,rows)=>'<div class="scroll"><table><thead><tr>'+cols.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>'
+let recordings={},reviews={},page=0,filtered=[],onlyWins=false,g,r,scenes,a,pro,pg,peerList,zoom='action',tab='buildings',offset=0,generation=0
+function storeGame(k,v){recordings[k]=v}
+function storeReview(k,v){reviews[k]=v}
+function load(k,suffix=''){
+ if(!/^(pro)?[a-f0-9]{64}$/.test(k))throw Error('Invalid recording')
+ if((suffix?reviews:recordings)[k])return Promise.resolve()
+ return new Promise((ok,fail)=>{const s=document.createElement('script');s.src=k+suffix+'.js';s.onload=()=>{s.remove();ok()};s.onerror=()=>{s.remove();fail(Error('Replay data unavailable. Refresh after the next scan.'))};document.body.append(s)})
+}
+window.onunhandledrejection=e=>$('warn').textContent=e.reason.message
+$('coverage').textContent=n(STATS.reviewed)+' unique recordings reviewed · '+n(STATS.episodes)+' local situations in Mothman games · '+n(PRO.length/2)+' professional reference games · Updated '+new Date(STATS.updated*1000).toLocaleString()
+$('counts').textContent=n(STATS.files)+' files seen, '+n(STATS.unique)+' unique recordings, '+n(STATS.unique-STATS.reviewed)+' unsupported or pending. Of '+n(STATS.episodes)+' situations in standard Mothman games, '+n(STATS.paired)+' have pro examples and '+n(STATS.graded)+' have a comparison score.'
+$('queue').innerHTML='<div class="scroll"><table><tr><th>Situation</th><th>Games</th><th>In wins</th><th>Review</th><th>Related drills</th></tr>'+QUEUE.map(([m,l,u,count,w,k,p,t,drills])=>'<tr><td>'+esc([m,l,u].join(' · '))+'</td><td>'+count+'</td><td>'+w+'</td><td><a href="#'+k+':'+p+':'+t+'">'+(w?'Open win':'Open game')+'</a></td><td>'+drills.map(d=>esc(d.split('-').slice(3).join(' '))+' · '+(RETEST[d]?esc(RETEST[d][0]+' '+RETEST[d][1]+' → '+RETEST[d][2]):'Awaiting comparison')).join('<br>')+'</td></tr>').join('')+'</table></div>'
+function search(reset=true){
+ let q=$('search').value.toLowerCase(),group=$('group').value
+ filtered=LIB.filter(x=>(group==='All'||x[9]===group)&&(!onlyWins||x[6]==='Win')&&(!q||x.slice(2).join(' ').toLowerCase().includes(q)))
+ if(reset)page=0
+ fill()
+}
+function fill(){
+ $('found').textContent=n(filtered.length)+' player views'
+ $('game').innerHTML=filtered.slice(page*100,page*100+100).map(x=>opt(x[0]+':'+x[1],x[9]+' · '+x[6]+' · '+x[2]+' vs '+x[3]+' · '+x[5]+' · '+x[10]+' · '+x[8]+' flags')).join('')
+ if(filtered.length)$('game').insertAdjacentHTML('afterbegin','<option value="" selected disabled>Select a replay</option>')
+ $('pager').textContent=filtered.length?'Page '+(page+1)+' / '+Math.ceil(filtered.length/100):'No matches'
+ $('prev').disabled=!page;$('next').disabled=(page+1)*100>=filtered.length
+}
+function choose(){const x=filtered[page*100];if(x)location.hash=$('game').value||x[0]+':'+x[1]}
+$('group').onchange=()=>{search();choose()};$('search').oninput=()=>search();$('search').onkeydown=e=>{if(e.key==='Enter')choose()}
+$('prev').onclick=()=>{page--;fill();choose()};$('next').onclick=()=>{page++;fill();choose()}
+$('wins').onclick=()=>{onlyWins=!onlyWins;$('wins').textContent=onlyWins?'All outcomes':'Review wins';search();choose()}
+$('game').onchange=choose
+async function route(){
+ let [k,p,t]=location.hash.slice(1).split(':')
+ if(k&&!/^[a-f0-9]{64}$/.test(k)&&g)return
+ let x=LIB.find(x=>x[0]===k&&x[1]===+p)||LIB.find(x=>x[9]==='Loop'&&x[3]==='12PoolBot'&&x[10].includes('candidate'))||LIB[0]
+ if(!x)return
+ if(!filtered.includes(x)){$('group').value='All';$('search').value='';onlyWins=false;$('wins').textContent='Review wins';search()}
+ page=Math.floor(filtered.indexOf(x)/100);fill();$('game').value=x[0]+':'+x[1]
+ let seq=++generation
+ await Promise.all([load(x[0]),load(x[0],'.review')]);if(seq!==generation)return
+ g=recordings[x[0]];r=reviews[x[0]][0].find(y=>y.side===x[1]);scenes=reviews[x[0]][1][x[1]]
+ $('title').textContent=r.name+' vs '+r.opp+' · '+r.result
+ $('intro').textContent=[r.match,r.map,tm(g.end),r.opening,x[10],new Date(x[11]*1000).toLocaleDateString()].filter(Boolean).join(' · ')
+ $('signals').textContent=r.n+' situations · '+r.paired+' with local pro examples · '+r.graded+' scored · '+r.flags+' worth reviewing. '+(r.standard?'':'Scenario or nonstandard game. No competitive scoring.')
+ $('kind').value='All situations';$('stage').max=Math.ceil(g.end/22.4)
+ selectScenes(+t);if(/^[a-f0-9]{64}$/.test(k))$('practice').open=false
+}
+function selectScenes(t){
+ const kind=$('kind').value
+ const rows=scenes.map((s,i)=>[s,i]).filter(([s])=>kind==='All situations'||kind==='Unfavorable outcome'&&s.gap>0||s.area.startsWith(kind)||s.kind.startsWith(kind))
+ $('scene').innerHTML=rows.map(([s,i])=>opt(i,[tm(s.t),s.area,s.kind,s.threat,s.gap>0?'Review':s.gap===0?'At median':s.gap<0?'Favorable':''].filter(Boolean).join(' · '))).join('')||opt('','No matching windows')
+ const first=rows.find(([s])=>s.t===t)||rows[0]
+ $('scene').value=first?first[1]:''
+ scene()
+}
+function scene(){
+ a=$('scene').value===''?null:scenes[+$('scene').value]
+ $('facts').textContent=a?('Observed locally · '+a.ours.join(', ')+' vs '+a.theirs.join(', ')+'. Workers lost '+a.w+' · killed '+a.k+' · other units lost '+a.lost+' · killed '+a.took+' · structures lost '+a.build+' · destroyed '+a.destroyed+'. '+(a.metric?a.metric+' '+a.value+' vs pro median '+a.median+' across '+a.peers.length+' games.':!a.complete?'The replay ends inside this window.':'No reliable score for this window.')):'Explore the full replay below.'
+ const peers=(a?.peers||[]).map(([k,p,t,x,y,w,kills,lost,took,d,area])=>({...PRO.find(y=>y.key===k&&y.side===p),t,x,y,w,kills,lost,took,d,area,why:'Local'}))
+ const norm=m=>m.toLowerCase().replace(/(aie(_v\d+)?| le)$/,'').trim()
+ const others=PRO.filter(y=>r.standard&&y.match===r.match&&y.key.slice(3)!==$('game').value.split(':')[0]).map(y=>({...y,why:y.opening===r.opening?'Opening':norm(y.map)===norm(r.map)?'Map':'Matchup',same:norm(y.map)===norm(r.map),spawn:y.base?.join()===r.base?.join()})).sort((x,y)=>rank(y)-rank(x))
+ function rank(y){return 4*(y.why==='Opening')+2*y.same+Number(y.spawn)}
+ peerList=[...peers,...others]
+ $('peer').innerHTML=peerList.map((z,i)=>opt(i,[z.why,z.name+' vs '+z.opp,z.map,z.opening,z.t!=null?tm(z.t):''].filter(Boolean).join(' · '))).join('')||opt('','No matching pro replay')
+ compare()
+}
+async function compare(){
+ const seq=++generation
+ pro=peerList[+$('peer').value];pg=null
+ if(pro){await load(pro.key);if(seq!==generation)return;pg=recordings[pro.key]}
+ offset=pro?.t!=null?pro.t-a.t:0
+ $('stage').value=Math.ceil((a?.t??0)/22.4)+10
+ $('explain').textContent=pro?(pro.why==='Local'?'Aligned by local contact. ':'Full-game context only. ')+pro.name+' '+({1:'won',2:'lost'}[pg.result[pro.side-1]]||'had no recorded result')+' on '+pro.map+'. '+(pro.build!==g.build?'Different builds · '+g.build+' and '+pro.build+'. ':'')+(pro.opening!==r.opening?'Different openings. ':'')+(pg.born.some(u=>u[2]==='MothershipCore')?'This game includes the Mothership Core. ':'')+pg.source:'No comparable pro game. The replay remains available.'
+ $('local').innerHTML=pro?.area&&a?table(['Local window',r.name,pro.name],[
+ ['Place',a.area,pro.area],['Start',tm(a.t),tm(pro.t)],['Nearby defenses',a.def,pro.d],['Workers lost',a.w,pro.w],['Workers killed',a.k,pro.kills],['Other units lost',a.lost,pro.lost],['Other units killed',a.took,pro.took]]):''
+ function sites(game,who){
+  const prior=[],counts={},answer=new Map()
+  for(const b of game.buildings){
+   if(b[1]!==who.side)continue
+   const k=b[2]+' '+(counts[b[2]]=(counts[b[2]]||0)+1)
+   const near=prior.filter(v=>!v[6]||v[6]>b[0]).map(v=>[Math.hypot(v[3]-b[3],v[4]-b[4]),v[2]]).sort((a,b)=>a[0]-b[0])[0]
+   answer.set(k,[tm(b[0]),who.base?Math.hypot(b[3]-who.base[0],b[4]-who.base[1]).toFixed(1):'—',near?near[1]+' · '+near[0].toFixed(1):'—'])
+   prior.push(b)
+  }
+  return answer
+ }
+ const us=sites(g,r),them=pg?sites(pg,pro):new Map(),blank=['—','—','—']
+ $('spacing').innerHTML=table(['Site',r.name,'From main','Nearest site',pro?.name||'No reference','From main','Nearest site'],[...new Set([...us.keys(),...them.keys()])].map(k=>[k,...(us.get(k)||blank),...(them.get(k)||blank)]))
+ const metrics=y=>[tm(y.pool),tm(y.production),y.distance??'—',(y.unit||'—')+' '+tm(y.first),tm(y.contact),y.workers??'—',y.structures??'—']
+ const values=metrics(r),bench=pro?metrics(pro):[]
+ $('metrics').innerHTML=table(['Opening',r.name,pro?.name||'No reference'],['Enemy Pool','First production or defense','Distance from main','First army unit','First kill near home (40 units)','Workers lost before 5:00','Structures lost before 5:00'].map((v,i)=>[v,values[i],bench[i]??'—']))
+ draw();ledger()
+}
+$('kind').onchange=()=>selectScenes();$('scene').onchange=scene;$('peer').onchange=compare
+function pair(){return [[g,r,0],[pg,pro,offset]].filter(x=>x[0])}
+function draw(){
+ $('plots').innerHTML=''
+ $('moment').textContent='Game clock · '+tm(+$('stage').value*22.4)
+ for(const [game,who,shift] of pair()){
+  const tick=Math.max(0,Math.min(game.end,Math.round(+$('stage').value*22.4+shift)))
+  let el=document.createElement('section')
+  el.innerHTML='<h3>'+esc(who.name)+' · '+tm(tick)+'</h3><canvas width="760" height="620"></canvas><div class="note">Select a mark for time, type and coordinates.</div>'
+  $('plots').append(el)
+  let canvas=el.querySelector('canvas'),ctx=canvas.getContext('2d'),marks=[]
+  let center=who.base||[95,95],scale=6
+  const deaths=game.kills.filter(x=>x[0]<=tick&&x[0]>=tick-672)
+  const points=game.positions.filter(x=>x[0]<=tick&&x[0]>=tick-269)
+  if(zoom==='world'){scale=2.55;center=[112,110]}
+  else if(zoom==='action'&&a){
+   if(game===g)center=[a.x,a.y]
+   else if(who.t!=null){
+    if(who.x!=null)center=[who.x,who.y]
+   }
+  }
+  const X=x=>380+(x-center[0])*scale,Y=y=>310-(y-center[1])*scale
+  ctx.font='16px system-ui';ctx.fillStyle='#44616b'
+  for(let x=0;x<260;x+=10)for(let y=0;y<260;y+=10)ctx.fillRect(X(x),Y(y),2,2)
+  function mark(row,type){
+   const [t,p,name,x,y]=row,px=X(x),py=Y(y),color=p===who.side?'#7ce3ba':'#ffab7c'
+   ctx.strokeStyle=ctx.fillStyle=color;ctx.lineWidth=2
+   if(type==='site'){
+    ctx.strokeRect(px-7,py-7,14,14)
+    if(row[5]!=null&&row[5]<=tick)ctx.fillRect(px-4,py-4,8,8)
+   }else if(type==='loss'){
+    ctx.beginPath();ctx.moveTo(px-5,py-5);ctx.lineTo(px+5,py+5);ctx.moveTo(px-5,py+5);ctx.lineTo(px+5,py-5);ctx.stroke()
+   }else{ctx.beginPath();ctx.arc(px,py,4,0,Math.PI*2);ctx.fill()}
+   marks.push([px,py,tm(t)+' · '+game.names[p-1]+' · '+name+' '+type+' ('+x+', '+y+')',color,name,type])
+  }
+  for(const b of game.buildings)if(b[0]<=tick&&(b[6]==null||b[6]>tick))mark(b,'site')
+  for(const b of points)mark(b,'sample')
+  for(const b of deaths)mark(b,'loss')
+  let labels=[]
+  for(const [x,y,,color,name,type] of marks){
+   if(type!=='site'||x<0||x>760||y<0||y>620||zoom==='world')continue
+   const w=ctx.measureText(name).width+10,l=Math.max(4,Math.min(756-w,x+10))
+   for(const dy of [-10,18,-34,42,-58,66]){
+    const v=y+dy
+    if(v<18||v>612||labels.some(([a,b,c])=>Math.abs(b-v)<21&&l<a+c&&a<l+w))continue
+    labels.push([l,v,w]);ctx.strokeStyle=color;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(l,v-6);ctx.stroke()
+    ctx.fillStyle='#0d151cd9';ctx.fillRect(l,v-16,w,21);ctx.fillStyle=color;ctx.fillText(name,l+4,v);break
+   }
+  }
+  canvas.onpointermove=canvas.onclick=e=>{
+   const b=canvas.getBoundingClientRect(),x=(e.clientX-b.left)*760/b.width,y=(e.clientY-b.top)*620/b.height
+   const hit=marks.filter(m=>Math.hypot(x-m[0],y-m[1])<12)
+   el.lastElementChild.textContent=hit.length?hit.map(m=>m[2]).join(' · '):'Grid dots are 10 map units apart.'
+  }
+ }
+}
+$('stage').oninput=draw
+for(const id of ['home','action','world'])$(id).onclick=()=>{zoom=id;draw()}
+$('sync').onclick=()=>{offset=0;draw()}
+function ledger(){
+ const cols={buildings:['Start','Side','Building','X, Y','From main','Ready','Gone'],born:['Time','Side','Unit or form','X, Y'],kills:['Time','Side lost','Loss','X, Y','Killer'],positions:['Time','Side','Unit','X, Y','Tag index'],upgrades:['Time','Side','Upgrade or change']}
+ $('tables').innerHTML=pair().map(([game,who])=>{
+ const rows=game[tab].map(([t,p,name,x,y,v,z])=>{
+  let row=[tm(t),p===who.side?'Us':'Them',name]
+  if(tab!=='upgrades')row.push(x==null?'—':x+', '+y)
+  const base=game.bases[p]
+  if(tab==='buildings')row.push(base?Math.hypot(x-base[1],y-base[2]).toFixed(1):'—',tm(v),tm(z))
+  if(tab==='kills'||tab==='positions')row.push(v||'—')
+  return row
+ })
+ return '<section><h3>'+esc(who.name)+'</h3>'+table(cols[tab],rows)+'</section>'
+ }).join('')
+}
+for(const b of document.querySelectorAll('[data-tab]'))b.onclick=()=>{tab=b.dataset.tab;ledger()}
+window.onhashchange=()=>{if(/^[a-f0-9]{64}/.test(location.hash.slice(1)))window.scrollTo(0,0);route()}
+search();route()
+</script></html>

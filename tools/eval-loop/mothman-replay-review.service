@@ -1,0 +1,12 @@
+[Unit]
+Description=Mothman local replay analysis
+
+[Service]
+WorkingDirectory=%h/sc2-local-arena/eval-loop
+ExecStart=/usr/bin/python3 -Bu play_library.py
+Restart=on-failure
+RestartSec=90
+UMask=0077
+
+[Install]
+WantedBy=default.target

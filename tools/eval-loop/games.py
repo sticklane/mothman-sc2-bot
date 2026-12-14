@@ -1,5 +1,6 @@
 """Read paired matches from the local arena. Keep unverified games out of the score."""
 
+import hashlib
 import re
 from collections import Counter
 from functools import lru_cache
@@ -100,6 +101,12 @@ def highlights(path, player, size, modified):
     return " ".join(notes), early
 
 
+@lru_cache(maxsize=256)
+def replay_digest(path, size, modified):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def evidence(folder, index, root):
     replay = next((folder / "replays").glob(f"{index:03}_*.SC2Replay"), None)
     if not replay:
@@ -112,6 +119,11 @@ def evidence(folder, index, root):
         player = re.search(r"P1 .* joined game as player_id=([12])", controller)
         if player:
             info = replay.stat()
+            key = replay_digest(replay, info.st_size, info.st_mtime_ns)
+            if (root / "play" / (key + ".review.js")).exists():
+                link += (
+                    f' · <a href="play/index.html#{key}:{player[1]}">Compare play</a>'
+                )
             text, early = highlights(
                 replay, int(player[1]), info.st_size, info.st_mtime_ns
             )

@@ -391,7 +391,7 @@ body{max-width:1120px;margin:32px auto 80px;line-height:1.5;background:#0d151b}h
             f'<p class="warn">Match summaries unavailable · {escape(str(error))}</p>'
         )
     page += f"""<b id="mode">{state["status"].upper()}</b> &nbsp; <time>{state["heartbeat"]}</time>
-<nav><a href="#live">Running now</a><a href="#changes">Bot changes</a><a href="#games">Games</a><a href="#history">Results over time</a><a href="#schedule">Schedule</a></nav>
+<nav><a href="play/index.html">Replay review</a><a href="#live">Running now</a><a href="#changes">Bot changes</a><a href="#games">Games</a><a href="#history">Results over time</a><a href="#schedule">Schedule</a></nav>
 {alerts}<div class="note">Updates every 10 seconds at the top. Scroll down to pause updates while reading.</div>
 {stages}
 <h2 id="live">Running now</h2>{flow}
