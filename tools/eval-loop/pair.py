@@ -9,7 +9,7 @@ from pathlib import Path
 
 from breadth import breadth
 from freeze import ARENA, index
-from loop import HOME, compare, read
+from loop import HOME, compare, digest, read, require
 
 
 def save(path, data):
@@ -122,6 +122,53 @@ def chunk(rows, n, size=4):
     return rows[start : start + size]
 
 
+def ladder_manifest(lane, plan, n, candidate):
+    """Resolve map compatibility once, before either arm plays a game."""
+    rows = read(plan / (lane + ".json"))["matches"]
+    if lane != "screen":
+        rows = chunk(rows, n, 3 if lane in ("attack", "defense") else 4)
+    manifest = {"matches": rows}
+    if lane not in ("screen", "attack", "external"):
+        return manifest
+
+    # A queued job can outlive the installed policy. Only use rules whose
+    # content matches the policy hash recorded when the plan was built.
+    details = read(plan / "details.json")
+    policy = read(HOME / "policy.json")
+    if digest(policy) != details["policy"]:
+        policy = read(candidate / "tools/eval-loop/policy.json")
+        require(digest(policy) == details["policy"], "cannot recover planned policy")
+    rules = policy.get("map_replacements", {})
+    changes = []
+    for position, row in enumerate(rows, 1):
+        opponent, original = row["opponent"], row["map"]
+        replacement = rules.get(opponent, {}).get(original)
+        if replacement is None:
+            continue
+        require(
+            original in details["maps"] and replacement in details["maps"],
+            "unknown fixture map",
+        )
+        require(
+            opponent not in policy["confirmation_opponents"]
+            and original not in policy["confirmation_maps"]
+            and replacement not in policy["confirmation_maps"],
+            "cannot substitute a reserved fixture",
+        )
+        row["map"] = replacement
+        changes.append(
+            {
+                "index": position,
+                "opponent": opponent,
+                "from": original,
+                "to": replacement,
+            }
+        )
+    if changes:
+        manifest["map_replacements"] = changes
+    return manifest
+
+
 def arena_pair(lane, snaps, out, n, plan, dry=False):
     base, cand = [s for _, s in snaps]
     drill = lane in ("target", "drill")
@@ -145,10 +192,7 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
         if dry:
             args += ["--plan-only"]
     else:
-        rows = read(plan / (lane + ".json"))["matches"]
-        if lane != "screen":
-            rows = chunk(rows, n, 3 if lane in ("attack", "defense") else 4)
-        save(out / "fixtures.json", {"matches": rows})
+        save(out / "fixtures.json", ladder_manifest(lane, plan, n, cand))
         args = [out / "fixtures.json", "--baseline", base]
         if dry:
             args += ["--dry-run"]

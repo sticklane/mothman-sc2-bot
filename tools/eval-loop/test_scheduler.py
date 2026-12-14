@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import scheduler as s
 from health import render
-from loop import compare
-from pair import chunk, delta, save
+from loop import compare, digest, read
+from pair import chunk, delta, ladder_manifest, save
 
 
 class SchedulerTests(unittest.TestCase):
@@ -44,6 +44,72 @@ class SchedulerTests(unittest.TestCase):
                 rows,
             )
             self.assertEqual(chunk(rows, total // size, size), rows[:size])
+
+    def test_map_compatibility_is_pinned_and_preserves_both_arms(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("pair.HOME", Path(tmp)):
+            root = Path(tmp)
+            policy = {
+                "map_replacements": {"opponent": {"broken": "supported"}},
+                "confirmation_maps": ["reserved"],
+                "confirmation_opponents": ["held"],
+            }
+            original = {
+                "bot": "Mothman-T",
+                "opponent": "opponent",
+                "map": "broken",
+                "random_seed": 314,
+                "cheese_profile": "",
+                "p1_mode": "source",
+            }
+            other = dict(original, opponent="another")
+            planned = {"matches": [original, other]}
+            meta = {
+                "policy": digest(policy),
+                "maps": dict.fromkeys(["broken", "supported", "reserved"]),
+            }
+            save(root / "details.json", meta)
+            save(root / "policy.json", policy)
+            for lane in ("screen", "attack", "external", "defense", "confirm"):
+                save(root / (lane + ".json"), planned)
+                doc = ladder_manifest(lane, root, 0, root)
+                if lane in ("defense", "confirm"):
+                    self.assertEqual(doc, planned)
+                else:
+                    self.assertEqual(
+                        doc["matches"], [dict(original, map="supported"), other]
+                    )
+                    self.assertEqual(
+                        doc["map_replacements"],
+                        [
+                            {
+                                "index": 1,
+                                "opponent": "opponent",
+                                "from": "broken",
+                                "to": "supported",
+                            }
+                        ],
+                    )
+                self.assertEqual(read(root / (lane + ".json")), planned)
+
+            # An update after scheduling must not change the selected map.
+            frozen = root / "tools/eval-loop"
+            frozen.mkdir(parents=True)
+            save(frozen / "policy.json", policy)
+            save(root / "policy.json", {})
+            self.assertEqual(
+                ladder_manifest("screen", root, 0, root)["matches"][0]["map"],
+                "supported",
+            )
+            save(frozen / "policy.json", {})
+            with self.assertRaisesRegex(ValueError, "planned policy"):
+                ladder_manifest("screen", root, 0, root)
+
+            for name in ("reserved", "missing"):
+                policy["map_replacements"]["opponent"]["broken"] = name
+                save(root / "policy.json", policy)
+                save(root / "details.json", dict(meta, policy=digest(policy)))
+                with self.assertRaisesRegex(ValueError, "reserved|unknown"):
+                    ladder_manifest("screen", root, 0, root)
 
     def test_confirm(self):
         state = self.state

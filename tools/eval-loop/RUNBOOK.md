@@ -26,6 +26,12 @@ This verifies three 2024 tournament archives against the checksums published at 
 
 Local game totals use only completed pairs for the displayed revision. The AI Arena panel reads dated competition snapshots in runtime/ratings. Each JSON report contains at (UTC), run_id and bots with name, active, elo and updated (last upload). If a more recent match is available under prod_aiarena it falls back to each bot's latest archived match. Check the source and date. For non-macro mineral defense drills, the worker count comes from the arena report or enemy-attributed deaths in a single replay with a matching enemy wave and complete time window. The combat result remains unchanged.
 
+## Opponent map compatibility
+
+The local Mulebot package lacks Acropolis placement data. Its placement fallback crashes at 78 seconds. The map rule in policy.json keeps Mulebot in the rotation and uses Pylon for those games. Remove the rule once the package can play both Acropolis starts.
+
+The schedule lists the requested maps. Before either bot plays, pair.py records the effective matches and any map replacements in the job's fixtures.json. Both arms use that file, with the original opponents, seeds and strategies. Only screen, attack and external games are eligible. Reserved confirmation maps and opponents are excluded. A crash still invalidates the pair.
+
 ## Matching starting positions
 
 The same requested SC2 seed can give the two bots different starting locations. For new paired ladder jobs the candidate harness checks its own town hall at game loop zero before it forwards the join responses. It uses the reference fixture's position and actual race, including the race rolled by Random. It only retries a confirmed mismatch at loop zero. A fixed race gets up to three retries and Random gets up to eight. The last lobby always plays. The summary records rejected starts and the reference summary hash.

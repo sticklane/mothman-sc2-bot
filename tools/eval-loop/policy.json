@@ -10,6 +10,9 @@
     "bot-runtime|neural|engine/": ["ability-mastery","detection-snipe","runby-offense","spellcasters"]
   },
   "slots": ["P","T","Z","PC","TC","ZC","X","XC","P","T","Z","PC"],
+  "map_replacements": {
+    "Mulebot": {"AcropolisAIE": "PylonAIE_v4"}
+  },
   "confirmation_opponents": ["ModBotNewBuilds","VeTerran-revived","Clicadinha"],
   "confirmation_maps": ["IncorporealAIE_v4","LeyLinesAIE_v3","MagannathaAIE_v2"],
   "rotating_drills": 3

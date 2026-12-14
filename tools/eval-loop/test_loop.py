@@ -69,6 +69,7 @@ class LoopTests(unittest.TestCase):
             arm(game_steps=200),
             arm(timed_out=True),
             arm(raw_result="Player1Crash"),
+            arm(raw_result="Player2Crash"),
             arm(our_telemetry={}),
         ]:
             self.assertEqual(compare(arm(), b)["valid"], 0)
