@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decisions in parallel · Mothman</title>
+<style>
+*{box-sizing:border-box}body{background:#0c151d;color:#e7f1f3;font:16px/1.5 system-ui;margin:0}
+main{margin:auto;max-width:1200px;padding:28px 3vw 70px}a,b,summary{color:#86e6cb}a{text-underline-offset:4px}
+h1,h2,h3,p{margin:8px 0;overflow-wrap:anywhere}button:disabled{opacity:.5;cursor:default}#pages{margin:0 auto}h1{font-size:clamp(26px,4vw,44px);letter-spacing:-.04em}p,small{color:#b1c8d6}
+input,select,button{font:inherit;color:inherit;background:#10212d;border:1px solid #385260;border-radius:7px;padding:7px 10px;min-width:0;max-width:100%}
+button,summary,select{cursor:pointer}button{text-align:left}button:hover,button.on{border-color:#92e7cf;background:#19384a}
+section,details{margin:16px 0;background:#13232f;border:1px solid #2a404f;border-radius:13px;padding:16px}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:10px}#game{flex:1 1 360px}.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:20px}
+#list,.scroll{max-height:430px;overflow:auto}#list button{width:100%;margin-bottom:4px;font-size:14px}
+strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}th,td{padding:7px;border-bottom:1px solid #294050}th{position:sticky;top:0;background:#152936}
+.track{height:29px;position:relative;background:#101d28;border-radius:4px;flex:1}.lane{display:flex;align-items:center;gap:8px;margin-top:5px;font-size:14px}.lane span{width:76px}
+.track button{padding:0;position:absolute;top:3px;height:23px;min-width:4px;background:#43728b;border:1px solid #11212e;border-radius:4px}
+.track button.bad{background:#e49b68}.track button.on{background:#86e6cb;outline:2px solid white;z-index:1}
+.track button:hover{z-index:2;outline:2px solid white}#detail{overflow-wrap:anywhere}small{display:block}#focus{font-variant-numeric:tabular-nums}
+@media(max-width:740px){.grid{display:flex;flex-direction:column-reverse}#list{max-height:260px}section,details{padding:11px}td,th{padding:5px}input{width:100%}}
+</style>
+<main>
+<a href="../index.html">← Replay review</a>
+<h1>What else was happening?</h1>
+<p id="coverage"></p>
+<section>
+<div class="row"><input type="search" id="search" placeholder="Bot, pro, map or matchup" aria-label="Find game"><select id="game" aria-label="Game and perspective"></select></div>
+<div class="row"><button id="prev">Previous page</button><small id="pages"></small><button id="next">Next page</button></div>
+<h2 id="title">Loading game…</h2><p id="focus"></p><div id="tracks"></div>
+<small>Each mark opens a window of up to 30 seconds. Orange marks a worse outcome than the pro median. Overlapping marks can be selected in the list.</small>
+</section>
+<section class="grid"><div><div class="row"><h3>Decisions</h3><select id="filter" aria-label="Filter decisions"><option>All</option><option>Below median</option><option>Concurrent</option><option>Economy</option></select></div><div id="list"></div></div><div id="detail"></div></section>
+<details id="delays"><summary>Expansion plans and construction</summary><div id="orders"></div></details>
+<details open><summary>Recurring issues in training games</summary>
+<p>Count each game once per issue, including wins. Open a game to inspect the evidence. Tests use existing arena fixtures. Unmapped issues need review.</p>
+<div class="scroll"><table><thead><tr><th>Situation</th><th>Games</th><th>In wins</th><th>Examples</th><th>Tests</th></tr></thead><tbody id="issues"></tbody></table></div></details>
+<details><summary>Can we predict another worker loss?</summary><p>The model forecasts additional worker deaths at the same base over the next 30 seconds. Lower Brier scores mean smaller probability errors. The baseline uses the matchup and threat. The parallel model adds other recent contacts. Both models are offline.</p>
+<div class="scroll"><table><thead><tr><th>Held out</th><th>Games</th><th>Windows</th><th>Baseline</th><th>Local</th><th>Parallel</th></tr></thead><tbody id="risk"></tbody></table></div></details>
+<details><summary>How to interpret a comparison</summary><p>Local matches use the same matchup, role, site type, threat and initial worker hit status. Timing, sampled units on each side, buildings and other recent contacts rank examples. Scouts remain ungraded. A contact can start with a recorded death. That first tick is excluded from the damage target. Nearby building offsets are in map coordinates. The tracker cannot verify whether a wall is sealed. The tracker samples units sparsely and can reveal information unavailable to the player.</p>
+<p>Economy windows start every 30 seconds from 1 to 10 minutes. Peers share timing, matchup, base counts, recent worker loss status, pressure at home and observed Zerg opening category. Recent worker production may differ by up to three. The opening uses enemy buildings already started in the replay. A pool by 30 seconds does not establish the supply count.</p>
+<p>Scores require a full window and at least three distinct reference games. The closest eight can contribute, with up to three links shown. Whole replays are assigned to training or validation by content hash. Only training references supply comparisons. Sparse evidence, different patches, maps, strategies and unit counts limit interpretation. A gap is a reason to investigate.</p></details>
+</main>
+<script src="../library.js"></script><script src="review.js"></script>
+<script>
+const $=id=>document.getElementById(id), esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const tm=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
+const key=r=>r[0]+':'+r[1], games=new Map(LIB.map(r=>[key(r),r])), roles={defend:'Defense',raid:'Raid',field:'Field',scout:'Scouting',economy:'Economy'}
+const {stats,queue,logs,risk}=REVIEW
+$('coverage').textContent=stats.scored.toLocaleString()+' of '+stats.windows.toLocaleString()+' windows scored across both players. '+stats.references+' of '+stats.pro+' pro games supply comparisons. '+stats.unreadable+' replays could not be decoded.'
+function link(k,p,i,label){return '<a href="#'+k+':'+p+':'+i+'">'+esc(label)+'</a>'}
+$('issues').innerHTML=queue.map(q=>'<tr><td>'+esc([q.match,q.phase,roles[q.role],q.role==='economy'?(q.threat==='unknown'?'worker production':q.threat):q.threat].join(' · '))+'</td><td>'+q.games+'</td><td>'+q.wins+'</td><td>'+q.examples.map(([k,p,t,i,w])=>link(k,p,i,w===1?'Win':w===2?'Loss':'Other')).join(' · ')+'</td><td>'+(q.ids.length?'<details><summary>'+q.ids.length+'</summary>'+q.ids.map(esc).join('<br>')+'</details>':'Review')+'</td></tr>').join('')
+$('risk').innerHTML=Object.entries(risk.validation||{}).map(([d,m])=>'<tr>'+[d,m.games,m.n,m.baseline,m.local,m.parallel].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')
+let current,game,rows=[],seq,split,end,page=0
+const label=r=>[r[2]+' vs '+r[3],r[4],r[6],r[9],r[10],r[5]].filter(Boolean).join(' · ')
+function fill(){
+ const text=$('search').value.toLowerCase(), all=LIB.filter(r=>label(r).toLowerCase().includes(text)||r[0].startsWith(text))
+ const matches=all.slice(page*120,(page+1)*120)
+ $('pages').textContent=all.length?(page*120+1)+' to '+(page*120+matches.length)+' of '+all.length+' perspectives':'No matches'
+ $('prev').disabled=page===0
+ $('next').disabled=(page+1)*120>=all.length
+ if(current&&!matches.includes(current))matches.unshift(current)
+ $('game').replaceChildren(...matches.map(r=>new Option(label(r)+' · '+r[0].slice(0,7),key(r))))
+ if(current)$('game').value=key(current)
+}
+$('search').oninput=()=>{page=0;fill()}
+$('prev').onclick=()=>{page--;fill()}
+$('next').onclick=()=>{page++;fill()}
+$('game').onchange=()=>location.hash=$('game').value
+$('filter').onchange=draw
+function route(){
+ let [k,p,i]=location.hash?location.hash.slice(1).split(':'):stats.featured||[]
+ current=games.get(k+':'+p)||LIB.find(r=>r[9]==='Loop'&&r[10].includes('candidate')&&logs[r[0]]&&r[1]===1)||LIB[0]
+ fill();seq=i==null?null:+i
+ if(game?.[0]===current[0])return showGame(game)
+ $('title').textContent='Loading decisions…'
+ for(const id of ['tracks','detail','list','orders','focus'])$(id).replaceChildren()
+ const s=document.createElement('script');s.src=current[0]+'.js'
+ s.onerror=()=>{$('title').textContent='This replay is waiting for the next archive pass.'}
+ document.body.append(s)
+}
+function showGame(data){
+ if(data[0]!==current[0])return
+ game=data;end=data[1];split=data[2];rows=data[3][current[1]-1]
+ $('title').textContent=current[2]+' vs '+current[3]+' · '+current[6]
+ $('focus').textContent=[current[4],current[5],tm(end),split==='exclude'?'Review only':split,rows.filter(r=>r[6].gap!=null).length+' of '+rows.length+' scored'].join(' · ')
+ const orders=current[1]===1&&logs[current[0]]
+ $('delays').hidden=!orders
+ $('orders').innerHTML=orders?'<p>First recorded schedule entry to the next town hall foundation. A plan can change. This interval alone cannot identify why it took that long.</p>'+orders.map(([n,t,start,count])=>'<p>Base start '+n+' · '+tm(t)+' → '+(start?tm(start)+' ('+tm(start-t)+')':'No later start')+' · '+count+' log entries</p>').join(''):''
+ if(!rows.some(r=>r[3]===seq))seq=(rows.find(r=>r[6].gap>0&&r[4].role!=='economy')||rows.find(r=>r[6].gap>0)||rows[0])?.[3]
+ $('filter').selectedIndex=0;draw()
+}
+function title(r){const c=r[4];return tm(r[0])+' · '+(c.scout?'Scout contact':roles[c.role])+' · '+(c.role==='economy'?c.bases+(c.bases===1?' base':' bases'):c.threat+' '+(c.site==='field'?'':c.site))}
+function draw(){
+ const selected=rows.find(r=>r[3]===seq)
+ if(!selected){$('tracks').replaceChildren();$('list').replaceChildren();$('detail').textContent='No decision window recorded.';return}
+ const [t,x,y,i,c,a,m,peers]=selected
+ const overlaps=rows.filter(r=>r!==selected&&Math.abs(t-r[0])<672)
+ function button(r,track=false){
+  const bad=r[6].gap>0, name=esc(title(r))
+  return '<button data-id="'+r[3]+'" class="'+(r[3]===i?'on ': '')+(bad?'bad':'')+'" aria-label="'+name+'" title="'+name+'" '+(track?'style="left:'+r[0]*99/end+'%;width:'+Math.min(672,end-r[0])*99/end+'%"':'')+'>'+(track?'':name+(bad?' <strong>Review</strong>':''))+'</button>'
+ }
+ $('tracks').innerHTML=Object.entries(roles).map(([k,name])=>'<div class="lane"><span>'+name+'</span><div class="track">'+rows.filter(r=>(r[4].scout?'scout':r[4].role)===k).map(r=>button(r,true)).join('')+'</div></div>').join('')
+ const f=$('filter').selectedIndex
+ $('list').innerHTML=rows.filter(r=>[true,r[6].gap>0,r[4].parallel.some(Boolean),r[4].role==='economy'][f]).map(r=>button(r)).join('')||'No matching windows'
+ const econ=c.role==='economy'
+ const metric={economy:'Workers produced',raid:'Workers killed',defend:'Workers lost',field:'Nonworker kill balance'}[c.role]
+ const value=econ?a.workers:c.role==='field'?a.unit[1]-a.unit[0]:a.worker[+(c.role==='raid')]
+ const predictions=risk.scores?.[key(current)+':'+i]
+ const issue=m.gap>0&&queue.find(q=>q.match===current[4]&&q.role===c.role&&q.threat===c.threat&&q.phase===(t<5376?'opening':'later'))
+ const recent=c.parallel.map((count,j)=>count?count+' '+['home','away','field'][j]:null).filter(Boolean)
+ const demands=recent.length?'Other contacts in the prior 30 seconds · '+recent.join(' · '):''
+ const summary=econ?c.ready+(c.ready===1?' ready base · ':' ready bases · ')+c.workers+' workers produced and '+c.lost+' lost in the prior 30 seconds. '+(c.threat==='unknown'?'':'Observed '+esc(c.threat)+'.'):
+ 'At '+x+', '+y+' · Our units '+esc(c.ours.join(', ')||'unsampled')+' · Opponent '+esc(c.theirs.join(', ')||'unsampled')+'. '+c.static.length+' ready static defenses. '+(c.hit?c.hit+(c.hit===1?' worker died':' workers died')+' on the first tick.':'')
+ const outcome=econ?'Started '+(a.starts.map(([n,x,y,t])=>tm(t)+' '+esc(n)+' at '+x+', '+y).join(' · ')||'no buildings')+'.':
+ 'Workers lost / killed '+a.worker.join(' / ')+' · Other units '+a.unit.join(' / ')+' · Buildings '+a.building.join(' / ')
+ $('detail').innerHTML='<h3>'+esc(title(selected))+'</h3><small>'+demands+'</small><p>'+summary+'</p><small>Next '+Math.min(30,Math.floor((end-t)/22.4))+' seconds</small><b>'+metric+' '+value+'</b> '+(m.gap!=null?' · Pro median '+m.median+' across '+m.n+' games'+(econ?' · '+m.expanding+' started a base':''):end<t+672?' · Incomplete window':' · No score')+'<p>'+outcome+'</p>'+
+ (m.starts?.length?'<p>Pro starts in this window · '+m.starts.map(([name,count])=>esc(name)+' in '+count+' of '+m.n).join(' · ')+'</p>':'')+
+ (m.buildings?'<p>Pro median buildings lost / destroyed '+m.buildings.join(' / ')+'.'+(m.static!=null?' At first contact, '+m.static+' static defenses and '+m.ready+' completed wall candidates nearby.':'')+'</p>':'')+
+ (predictions?'<p>Held-out forecast of further worker damage · Local '+Math.round(predictions[0]*100)+'% · With concurrent contacts '+Math.round(predictions[1]*100)+'%</p>':'')+
+ (c.front?.length?'<p>Possible wall pieces relative to the base · '+c.front.map(([n,x,y,b])=>esc(n)+' ('+x+', '+y+')'+(b?'':' unfinished')).join(' · ')+'</p>':'')+
+ (issue?.ids.length?'<details><summary>Related arena tests</summary>'+issue.ids.map(esc).join('<br>')+'</details>':'')+
+ (econ?'':'<a href="../index.html#'+key(current)+':'+t+':'+x+':'+y+'">Watch this contact</a>')+
+ (peers.length?'<h3>Closest pro cases</h3>'+peers.map(([k,p,t,i])=>link(k,p,i,(games.get(k+':'+p)?.[2]||'Pro')+' '+tm(t))).join(' · '):'')+
+ '<h3>Overlapping windows</h3>'+(overlaps.map(r=>button(r)).join(' ')||'<p>No other window overlaps.</p>')
+ const active=$('list').querySelector('.on')
+ if(active)$('list').scrollTop+=active.getBoundingClientRect().top-$('list').getBoundingClientRect().top-60
+}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-id]');if(b){location.hash=key(current)+':'+b.dataset.id}})
+window.onhashchange=()=>{
+ const same=location.hash.slice(1).startsWith(key(current)+':')
+ if(same&&location.hash.split(':').length===3){seq=+location.hash.split(':')[2];draw()}
+ else {route();window.scrollTo(0,0)}
+}
+route()
+</script></html>

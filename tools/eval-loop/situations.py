@@ -33,7 +33,7 @@ def unit(name):
     return name.replace("Burrowed", "").replace("Sieged", "").removesuffix("MP")
 
 
-def encounters(game):
+def encounters(game, *, follow_base_loss=False):
     """Non-overlapping time windows per place. Two bases may fight simultaneously."""
     bases = [b for b in game["buildings"] if b[2] in BASE]
     pockets = []
@@ -65,6 +65,35 @@ def encounters(game):
             ),
             None,
         )
+        # A destroyed town hall disappears from nearby on the next tick.
+        # Keep subsequent casualties with that defense until its window closes.
+        if follow_base_loss and death and anchor is None:
+            scene = min(
+                (
+                    a
+                    for a in active
+                    if a["base"]
+                    and a["base"][6] is not None
+                    and a["base"][6] < t
+                    and (x - a["x"]) ** 2 + (y - a["y"]) ** 2 <= RADIUS**2
+                ),
+                key=lambda a: (x - a["x"]) ** 2 + (y - a["y"]) ** 2,
+                default=scene,
+            )
+            if scene is None:
+                # A base can fall near the end of a defense window. Attribute
+                # the next contact to its former site for at most 30 seconds.
+                anchor = min(
+                    (
+                        b
+                        for b in bases
+                        if b[6] is not None
+                        and t - WINDOW < b[6] < t
+                        and (x - b[3]) ** 2 + (y - b[4]) ** 2 <= RADIUS**2
+                    ),
+                    key=lambda b: (x - b[3]) ** 2 + (y - b[4]) ** 2,
+                    default=None,
+                )
         if scene is None:
             if not death and p == anchor[1]:
                 continue

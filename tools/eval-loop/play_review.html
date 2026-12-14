@@ -10,10 +10,10 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 @media(max-width:740px){.grid{grid-template-columns:1fr}main{padding:18px 12px}section,details{padding:12px}td,th{padding:6px}.row>*{min-width:0}}
 </style>
 <main>
-<nav><a href="../dashboard.html">← Live evaluation</a><a href="#practice">Practice queue</a><a href="#maps">Positions</a><a href="#ledger">Builds and combat</a><a href="#method">Coverage</a></nav>
+<nav><a href="../dashboard.html">← Live evaluation</a><a id="decisions" href="decisions/index.html">Decisions in parallel</a><a href="#practice">Retrospective</a><a href="#maps">Positions</a><a href="#ledger">Builds and combat</a><a href="#method">Coverage</a></nav>
 <h1>What happened here?</h1>
 <p id="coverage"></p>
-<details id="practice"><summary>Recurring problems, including wins</summary><p>Home means extra workers lost. Away means fewer workers killed. Field means a nonworker kill balance at least three below the pro median. Each game counts once per problem. The drill column shows the latest comparable reference and candidate outcomes. A related drill tests a skill, not an exact replay.</p><div id="queue"></div></details>
+<details id="practice"><summary>Retrospective patterns, including wins</summary><p>Home means extra workers lost. Away means fewer workers killed. Field means a nonworker kill balance at least three below the pro median. Each game counts once per problem. The drill column shows the latest comparable reference and candidate outcomes. A related drill tests a skill, not an exact replay.</p><div id="queue"></div></details>
 <section><div class="row"><select id="group" aria-label="Source"><option>All</option><option>Loop</option><option>Mothman</option><option>Drill</option><option>Pro</option><option>Archive</option></select><input type="search" id="search" placeholder="Player, map, opening or version" aria-label="Find a game"><button id="wins">Review wins</button></div>
 <label id="found" for="game">Replay</label><select id="game"></select><div class="row"><button id="prev">Previous</button><button id="next">Next</button><span id="pager"></span></div></section>
 <div id="warn" role="alert"></div>
@@ -36,6 +36,7 @@ small,th{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:#a7b
 <details id="method"><summary>Coverage and interpretation</summary>
 <p id="counts"></p>
 <p>The practice queue excludes reserved confirmation games. Each window starts at a recorded loss or a sampled visitor near a base. The grouping radius is 18 map units. A ground incursion can be a runby or part of a bigger attack. A worker or observer near a base is a scouting clue. The tracker does not establish intent. Openings use observed enemy structures, including buildings started closer to our main than theirs. “Pool by 0:30” is a timing category, not an inferred supply count.</p>
+<p>This retrospective view uses the whole encounter, including deaths, to select peers. Decisions in parallel matches on the first tick and measures subsequent damage separately.</p>
 <p>Local matches use the same matchup, home, away or field setting, situation category and prominent opposing or visiting unit. Start times must be within 45 seconds early, two minutes in midgame or five minutes later. Nearby static defense counts can differ by one. Shared unit types and similar timing rank examples. Each pro recording contributes once, up to eight examples. Opponent behavior, patches, army sizes and maps can still differ.</p>
 <p>Only complete windows with at least three examples receive a relative score. At home it compares workers lost, away it compares workers killed, and in the field it compares the difference in nonworker, nonbuilding kills. Units have different values. These comparisons flag decisions to investigate, not mistakes proven by the score. Scouts, missing evidence and small samples stay descriptive. The examples include pro losses. A full-game comparison can be selected separately and does not count toward a local score.</p>
 <p>Sources include named competitors from the local human replay archive and imports in the designated tournament inbox. See <a href="coverage.json">unreadable or unsupported recordings</a>, <a href="practice.json">suggested drills</a>, <a href="https://www.patreon.com/GSL/sitemap">official GSL listings</a> and <a href="https://lotv.spawningtool.com/replaypacks/">Spawning Tool packs</a>.</p></details>
@@ -77,7 +78,7 @@ $('prev').onclick=()=>{page--;fill();choose()};$('next').onclick=()=>{page++;fil
 $('wins').onclick=()=>{onlyWins=!onlyWins;$('wins').textContent=onlyWins?'All outcomes':'Review wins';search();choose()}
 $('game').onchange=choose
 async function route(){
- let [k,p,t]=location.hash.slice(1).split(':')
+ let [k,p,t,cx,cy]=location.hash.slice(1).split(':')
  if(k&&!/^[a-f0-9]{64}$/.test(k)&&g)return
  let x=LIB.find(x=>x[0]===k&&x[1]===+p)||LIB.find(x=>x[9]==='Loop'&&x[3]==='12PoolBot'&&x[10].includes('candidate'))||LIB[0]
  if(!x)return
@@ -90,13 +91,14 @@ async function route(){
  $('intro').textContent=[r.match,r.map,tm(g.end),r.opening,x[10],new Date(x[11]*1000).toLocaleDateString()].filter(Boolean).join(' · ')
  $('signals').textContent=r.n+' situations · '+r.paired+' with local pro examples · '+r.graded+' scored · '+r.flags+' worth reviewing. '+(r.standard?'':'Scenario or nonstandard game. No competitive scoring.')
  $('kind').value='All situations';$('stage').max=Math.ceil(g.end/22.4)
- selectScenes(+t);if(/^[a-f0-9]{64}$/.test(k))$('practice').open=false
+ $('decisions').href='decisions/index.html#'+x[0]+':'+x[1]
+ selectScenes(+t,+cx,+cy);if(/^[a-f0-9]{64}$/.test(k))$('practice').open=false
 }
-function selectScenes(t){
+function selectScenes(t,cx,cy){
  const kind=$('kind').value
  const rows=scenes.map((s,i)=>[s,i]).filter(([s])=>kind==='All situations'||kind==='Unfavorable outcome'&&s.gap>0||s.area.startsWith(kind)||s.kind.startsWith(kind))
  $('scene').innerHTML=rows.map(([s,i])=>opt(i,[tm(s.t),s.area,s.kind,s.threat,s.gap>0?'Review':s.gap===0?'At median':s.gap<0?'Favorable':''].filter(Boolean).join(' · '))).join('')||opt('','No matching windows')
- const first=rows.find(([s])=>s.t===t)||rows[0]
+ const first=rows.find(([s])=>s.t===t&&s.x===cx&&s.y===cy)||rows.find(([s])=>s.t===t)||rows[0]
  $('scene').value=first?first[1]:''
  scene()
 }

@@ -1,0 +1,211 @@
+"""Match only on the decision tick. Store the chosen references for audit."""
+
+import hashlib
+import json
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from functools import lru_cache
+from statistics import median
+
+from play_review import FPS, encode, save
+from situations import SCOUTS
+
+VERSION = 3
+
+
+def signature(match, t, c):
+    if c["role"] == "economy":
+        return (
+            match,
+            t,
+            c["bases"],
+            c["ready"],
+            c["threat"],
+            bool(c["lost"]),
+            bool(c["parallel"][0]),
+        )
+    return (match, c["role"], c["site"], c["threat"], bool(c["hit"]))
+
+
+def distance(a, b):
+    if a["role"] == "economy":
+        d = abs(a["workers"] - b["workers"])
+        return d / 4 if d <= 3 else None
+    if abs(len(a["static"]) - len(b["static"])) > 1:
+        return None
+    score = (
+        sum(
+            abs(min(x, 2) - min(y, 2))
+            for x, y in zip(a["parallel"], b["parallel"], strict=True)
+        )
+        / 4
+    )
+    score += abs(min(3, len(a["front"])) - min(3, len(b["front"]))) / 6
+    for group in ("ours", "theirs", "static"):
+        x, y = set(a[group]), set(b[group])
+        if group != "static" and x and y and not x & y:
+            return None
+        if group == "ours" and a["role"] == "field" and not x & y:
+            return None
+        score += len(x ^ y) / max(1, len(x | y))
+    return score + abs(min(6, a["tags"]) - min(6, b["tags"])) / 6
+
+
+class References:
+    def __init__(self, rows):
+        index = defaultdict(list)
+        for r in rows:
+            c = json.loads(r["context"])
+            index[signature(r["matchup"], r["tick"], c)].append(
+                (r["tick"], r["sha"], r["side"], r["seq"], c, json.loads(r["outcome"]))
+            )
+        self.index = {k: sorted(v, key=lambda x: x[:4]) for k, v in index.items()}
+        self.rank = lru_cache(maxsize=30000)(self._rank)
+
+    def _rank(self, match, t, context):
+        c = json.loads(context)
+        if c["threat"] == "Unknown":
+            return []
+        choices = self.index.get(signature(match, t, c), ())
+        radius = int((45 if t < 240 * FPS else 120 if t < 420 * FPS else 240) * FPS)
+        ranked = []
+        for tick, key, side, seq, other, result in choices[
+            bisect_left(choices, (t - radius,)) : bisect_right(
+                choices, (t + radius + 1,)
+            )
+        ]:
+            if (
+                tick < 240 * FPS
+                and abs(tick - t) > 45 * FPS
+                or tick < 420 * FPS
+                and abs(tick - t) > 120 * FPS
+            ):
+                continue
+            d = distance(c, other)
+            if d is not None:
+                ranked.append(
+                    (d + abs(tick - t) / radius, key, side, tick, seq, other, result)
+                )
+        unique = {}
+        for pair in sorted(ranked, key=lambda p: p[:5]):
+            unique.setdefault(pair[1], pair)
+            if len(unique) == 9:
+                break
+        return list(unique.values())
+
+    def choose(self, r):
+        return [
+            p
+            for p in self.rank(r["matchup"], r["tick"], r["context"])
+            if p[1] != r["sha"]
+        ][:8]
+
+
+def grade(role, threat, actual, peers):
+    if len(peers) < 3 or (role != "economy" and threat in SCOUTS):
+        return {}
+    if role == "economy":
+        measure = lambda y: y["workers"]
+    elif role == "field":
+        measure = lambda y: y["unit"][1] - y["unit"][0]
+    else:
+        measure = lambda y: y["worker"][int(role == "raid")]
+    typical = median(measure(p[-1]) for p in peers)
+    gap = (measure(actual) - typical) * (1 if role == "defend" else -1)
+    result = {"median": typical, "gap": gap}
+    if role == "economy":
+        result["expanding"] = sum(bool(p[-1]["expansions"]) for p in peers)
+        starts = Counter(
+            n for p in peers for n in sorted({b[0] for b in p[-1]["starts"]})
+        )
+        result["starts"] = starts.most_common(4)
+    else:
+        result["buildings"] = [
+            median(p[-1]["building"][i] for p in peers) for i in (0, 1)
+        ]
+        if role != "field":
+            result["static"] = median(len(p[-2]["static"]) for p in peers)
+            result["ready"] = median(sum(b[3] for b in p[-2]["front"]) for p in peers)
+    return result
+
+
+def compare(db, folder):
+    db.executescript("""
+    create table if not exists matched(sha text primary key, version text);
+    create table if not exists pairs(sha text, side integer, seq integer, n integer, gap real, refs text, primary key(sha,side,seq));
+    create index if not exists deficits on pairs(gap) where gap>0;
+    """)
+    pool = "from games where source='pro' and split='train' and error=''"
+    revision = hashlib.sha256(
+        encode(
+            [
+                VERSION,
+                [
+                    tuple(r)
+                    for r in db.execute("select sha,stamp " + pool + " order by sha")
+                ],
+            ]
+        ).encode()
+    ).hexdigest()
+    refs = References(
+        db.execute(f"""select c.*,s.matchup from cases c join sides s using(sha,side)
+        where c.sha in (select sha {pool}) and c.complete=1""")
+    )
+    todo = list(
+        db.execute(
+            """select sha,stamp,split,duration from games left join matched using(sha)
+        where error='' and (version is null or version!=?||stamp)
+        order by source='pro' desc,modified desc""",
+            (revision,),
+        )
+    )
+    for i, (sha, stamp, split, end) in enumerate(todo):
+        db.execute("delete from pairs where sha=?", (sha,))
+        views = [[], []]
+        rows = db.execute(
+            """select c.*,s.matchup from cases c join sides s using(sha,side)
+        where c.sha=? order by tick,seq""",
+            (sha,),
+        )
+        for r in rows:
+            y = json.loads(r["outcome"])
+            peers = refs.choose(r) if r["complete"] and split != "exclude" else []
+            score = grade(r["role"], r["threat"], y, peers)
+            keys = [p[1:5] for p in peers]
+            score["n"] = len(keys)
+            if keys:
+                db.execute(
+                    "insert into pairs values(?,?,?,?,?,?)",
+                    (
+                        sha,
+                        r["side"],
+                        r["seq"],
+                        len(keys),
+                        score.get("gap"),
+                        encode(keys),
+                    ),
+                )
+            views[r["side"] - 1].append(
+                [
+                    r["tick"],
+                    r["x"],
+                    r["y"],
+                    r["seq"],
+                    json.loads(r["context"]),
+                    y,
+                    score,
+                    keys[:3],
+                ]
+            )
+        save(
+            folder / (sha + ".js"), "showGame(" + encode([sha, end, split, views]) + ")"
+        )
+        db.execute(
+            "insert or replace into matched values(?,?)", (sha, revision + stamp)
+        )
+        if i % 100 == 0:
+            db.commit()
+        if i % 2000 == 0:
+            print("Matched", i, "of", len(todo), flush=True)
+    db.commit()
+    return len(todo)

@@ -54,7 +54,7 @@ def plan(repo, arena, changes, block, policy, incidents):
             for key in ("scenario", "control"):
                 add(item[key], item["id"] + "/" + key)
     # Freeze the archive evidence with the plan. Never modify a running comparison.
-    review_path = arena / "eval-loop/runtime/play/practice.json"
+    review_path = arena / "eval-loop/runtime/play/decisions/practice.json"
     evidence = {}
     if review_path.is_file():
         items = list(read(review_path).items())

@@ -231,7 +231,6 @@ def publish(out=OUTPUT):
     db.close()
     library.sort(key=lambda x: (x[9] != "Loop", -x[11]))
     queue = []
-    picks = {}
     for (match, area, threat), counts in sorted(
         pressure.items(), key=lambda v: -v[1]["games"]
     ):
@@ -246,19 +245,7 @@ def publish(out=OUTPUT):
         queue.append(
             [match, area, threat, counts["games"], counts["wins"], *ex, drills]
         )
-        if counts["games"] >= 3:
-            for d in drills:
-                picks.setdefault(
-                    d,
-                    {
-                        "games": counts["games"],
-                        "match": match,
-                        "threat": threat,
-                        "example": ex,
-                    },
-                )
     results = drill_history(out)
-    save(out / "practice.json", encode(picks))
     save(out / "coverage.json", encode({"stats": stats, "errors": errors}))
     save(
         out / "library.js",
@@ -292,6 +279,7 @@ def refresh_dashboard():
 
 
 def main():
+    from decision_review import sync
     from performance import publish as publish_performance
     from run_clips import prepare
 
@@ -311,6 +299,10 @@ def main():
                 publish()
             except Exception:
                 logging.getLogger(__name__).exception("Archive sweep failed")
+            try:
+                sync()
+            except Exception:
+                logging.getLogger(__name__).exception("Decision review failed")
             try:
                 publish_performance(OUTPUT.parent)
             except Exception:

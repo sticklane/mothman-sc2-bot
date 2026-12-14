@@ -1,0 +1,200 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import decision_mining as mining
+import replay_archive
+from decision_pairs import References, compare, distance, grade
+from decision_review import expansion_delays, practice
+from decision_risk import FEATURES, examples, features, predict
+from play_review import encode
+from situations import WINDOW
+
+
+def game():
+    return {
+        "end": 9 * WINDOW,
+        "names": ["Mothman-X", "Other"],
+        "result": [1, 2],
+        "speed": 4,
+        "map": "Map",
+        "build": 60000,
+        "bases": {"1": ["P", 20, 20], "2": ["Z", 110, 110]},
+        "buildings": [
+            [0, 1, "Nexus", 20, 20, 0, None, 1],
+            [750, 1, "Nexus", 52, 20, 1800, None, 2],
+            [0, 2, "Hatchery", 110, 110, 0, None, 3],
+            [490, 2, "SpawningPool", 112, 110, 1600, None, 4],
+            [950, 1, "Pylon", 23, 20, 1400, None, 5],
+            [1400, 1, "Gateway", 23, 24, 1700, None, 6],
+        ],
+        "positions": [
+            [1200, 2, "Zergling", 22, 21, 11],
+            [1200, 2, "Zergling", 22, 21, 11],
+            [1250, 2, "Zergling", 53, 21, 12],
+            [1400, 1, "Zealot", 111, 109, 15],
+        ],
+        "kills": [
+            [1200, 1, "Probe", 22, 21, "Zergling", False],
+            [1350, 1, "Probe", 52, 22, "Zergling", False],
+            [1450, 1, "Probe", 22, 21, "Zergling", False],
+        ],
+        "born": [[1350, 1, "Probe", 20, 20, 15]],
+    }
+
+
+def records(g):
+    return {t: (ctx, y) for s, t, _, _, ctx, y in mining.extract(g) if s == 1}
+
+
+class Decisions(unittest.TestCase):
+    def test_only_first_tick_can_describe_the_response(self):
+        g = game()
+        a, y = records(g)[1200]
+        self.assertEqual((a["hit"], a["tags"], y["worker"]), (1, 1, [1, 0]))
+        self.assertEqual(a["front"], [["Pylon", 3, 0, 0]])
+        g["kills"].append([1320, 1, "Probe", 24, 22, "Mutalisk", False])
+        g["positions"].append([1300, 2, "Roach", 20, 20, 35])
+        b, z = records(g)[1200]
+        self.assertEqual(a, b)
+        self.assertEqual(z["worker"], [2, 0])
+        self.assertEqual(len(features("PvZ", 1200, a)), len(FEATURES))
+
+    def test_parallel_bases_and_independent_build_tick(self):
+        r = records(game())
+        self.assertEqual(r[1200][0]["parallel"], [0, 0, 0])
+        self.assertEqual(r[1250][0]["parallel"], [1, 0, 0])
+        c, y = r[1344]
+        self.assertEqual(
+            (c["parallel"], c["threat"], c["lost"]), ([2, 0, 0], "early pool", 1)
+        )
+        self.assertEqual(y["workers"], 1)
+        self.assertEqual(y["starts"], [["Gateway", 23, 24, 1400]])
+        self.assertEqual(r[1400][0]["role"], "raid")
+        self.assertEqual(r[1250][1]["worker"], [1, 0])
+
+    def test_scout_and_fallen_base(self):
+        g = game()
+        g["positions"][3][2] = "ChangelingZerglingWings"
+        g["buildings"][1][6] = 1400
+        g["kills"].extend(
+            [
+                [1400, 1, "Nexus", 52, 20, "Zergling", True],
+                [1401, 1, "Probe", 52, 22, "Zergling", False],
+            ]
+        )
+        g["kills"].append([1970, 1, "Probe", 52, 22, "Zergling", False])
+        r = records(g)
+        self.assertEqual(r[1970][0]["site"], "fallen base")
+        self.assertTrue(r[1400][0]["scout"])
+        self.assertNotIn(1401, r)
+        self.assertEqual(r[1250][1]["worker"], [2, 0])
+        self.assertEqual(r[1250][1]["building"], [1, 0])
+
+    def test_directional_and_independent_matches(self):
+        c, y = records(game())[1200]
+
+        def row(key, seq):
+            return {
+                "sha": key,
+                "tick": 1200,
+                "seq": seq,
+                "side": 1,
+                "matchup": "PvZ",
+                "context": encode(c),
+                "outcome": encode(y),
+            }
+
+        pool = References([row(k, i) for k in range(10) for i in (1, 2)])
+        choices = pool.choose(row(0, 3))
+        self.assertEqual(len({r[1] for r in choices}), 8)
+        self.assertNotIn(0, [r[1] for r in choices])
+        self.assertIsNone(distance(c, {**c, "ours": c["theirs"], "theirs": c["ours"]}))
+        self.assertEqual(grade("defend", "Zergling", y, choices[:2]), {})
+        self.assertEqual(grade("defend", "Drone", y, choices), {})
+        self.assertEqual(grade("defend", "Zergling", y, choices)["gap"], 0)
+
+    def test_group_repeated_schedule_and_keep_missing_start(self):
+        lines = [
+            f"[SCBOT_STATE] f={t} matchup=PvZ sched=(nexus) " for t in (500, 600, 1000)
+        ]
+        self.assertEqual(
+            list(expansion_delays(game(), lines)),
+            [[2, 500, 750, 2], [3, 1000, None, 1]],
+        )
+
+    def test_ingest_once_and_rematch_after_reference_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            folder = out / "decisions"
+            db = mining.connect(folder)
+            src = replay_archive.connect(out)
+
+            def add(idx, path, pro=False, short=False):
+                key = f"{idx:08x}" + "0" * 56
+                g = game()
+                if pro:
+                    g["names"] = ["One", "Two"]
+                    g["kills"] = g["kills"][:1]
+                if short:
+                    g["end"] = 1500
+                src.execute(
+                    "insert or ignore into games values(?,?,?,?)", (key, "ready", "", 1)
+                )
+                src.execute("insert into files values(?,?,?,?)", (path, 1, 3, key))
+                (out / (key + ".js")).write_text(
+                    f"storeGame({encode(key)},{encode(g)})"
+                )
+                src.commit()
+                return key
+
+            refs = [{"key": "pro" + add(i, str(i), True)} for i in (1, 2, 3)]
+            (out / "players.json").write_text(encode({"rows": refs}))
+            for i in (6, 7, 8):
+                add(i, str(i))
+            add(8, "duplicate")
+            add(9, "short", short=True)
+            add(10, "validation")
+            add(11, "original")
+            add(11, "job-confirm/replay")
+            self.assertEqual(mining.ingest(db, out), 9)
+            self.assertEqual(compare(db, folder), 9)
+            self.assertEqual(mining.ingest(db, out), 0)
+            self.assertEqual(compare(db, folder), 0)
+            rows = list(examples(db))
+            self.assertEqual(
+                {r[3][0][:8] for r in rows if r[0] == "validation"}, {"0000000a"}
+            )
+            self.assertEqual(len(rows), 17)
+            catalog = out / "templates"
+            catalog.write_text(
+                encode(
+                    {
+                        "scenarios": [
+                            {"id": "sc2-real-p06-early-12pool-zealot-adept-vs-lings"}
+                        ]
+                    }
+                )
+            )
+            queue = practice(db, folder, catalog)
+            self.assertEqual([(q["games"], q["wins"]) for q in queue], [(3, 3)])
+            self.assertTrue(json.loads((folder / "practice.json").read_text()))
+            (out / "players.json").write_text(encode({"rows": refs[:-1]}))
+            self.assertEqual(mining.ingest(db, out), 1)
+            self.assertEqual(compare(db, folder), 9)
+            self.assertFalse(practice(db, folder, catalog))
+            self.assertFalse(json.loads((folder / "practice.json").read_text()))
+            src.close()
+            db.close()
+
+    def test_offline_inference_ignores_masked_contacts(self):
+        c, _ = records(game())[1250]
+        weights = {
+            "0.weight": [[0] * (len(FEATURES) - 3) + [1, 0, 0]],
+            "0.bias": [0],
+            "2.weight": [[1]],
+            "2.bias": [0],
+        }
+        self.assertGreater(predict(weights, "PvZ", 1250, c), 0.5)
+        self.assertEqual(predict(weights, "PvZ", 1250, c, local=True), 0.5)
