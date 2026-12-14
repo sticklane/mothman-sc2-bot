@@ -787,7 +787,14 @@
               (or (and early-rw?
                        (or (and (>= frame BO-ZERG-FLOOD-MIN-FRAME)
                                 (> bel-drones 0)
-                                (< bel-drones BO-ZERG-FLOOD-MAX-DRONES))
+                                (< bel-drones BO-ZERG-FLOOD-MAX-DRONES)
+                                ;; A third base can briefly depress the Drone
+                                ;; estimate. Require pressure before treating
+                                ;; its Roach defenders as an incoming flood.
+                                (or (< (owm-control-signals-confirmed-bases sig) 3) ; pro-data: third Hatchery
+                                    (and (frame-perception? fp)
+                                         (or (fp-enemy-near-th-38? fp)
+                                             (>= (fp-crossed-enemy-combat-val owm fp) BO-EARLY-ATTACK-MIN-VAL)))))
                            (>= bel-army-val BO-ZERG-FLOOD-ARMY-VAL)))
                   speedling-flood?)))))
 
@@ -1850,7 +1857,13 @@
                                   BO-VC-PZ-BAILOUT-HARD-FR))
                              SC2-FASTER-FPS))]
                     [vc-pz-bailout?
-                     (or vc-pz-zero-dmg-bailout?
+                     ;; A queued Prism already counts toward production.
+                     ;; Give an uncommitted two-base army its attack window
+                     ;; before interpreting zero damage as a failed push.
+                     (or (and vc-pz-zero-dmg-bailout?
+                              (or (not pz-two-base-timing-staging?)
+                                  cheese-committed-bo?
+                                  (>= sec vc-grad-min-sec-bo)))
                          (and (memq race '(Protoss Zerg))
                               (not pz-fog-march-window?)
                               (not vc-commit-hold-bo?)

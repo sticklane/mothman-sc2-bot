@@ -1527,6 +1527,33 @@
 ;; =============================================================================
 (printf "[7/7] Verifying Headless Macro Simulator 33-trajectory registry & fault-injection gates...\n")
 
+;; Play through the entire Prism timing. Seeing Roaches at the opponent's
+;; third before our army leaves must not retire the remaining Gateway steps.
+(let ()
+  (define pb (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
+  (define hit-sec (hash-ref (bo-cheese-meta-hit-trigger (bo-playbook-cheese-meta pb)) 'min-sec))
+  (define (play script end)
+    (define last-state #f)
+    (define first-reaction #f)
+    (define first-response #f)
+    (run-headless-macro-trajectory
+     'Protoss script #:playbook pb #:horizon-frames (SC2-SECONDS->FRAMES end)
+     #:fault-injector
+     (lambda (st out frame)
+       (set! last-state st)
+       (when (and (not first-reaction) (hms-state-first-branch-sec st))
+         (set! first-reaction (hms-state-first-branch-sec st))
+         (set! first-response (bo-playbook-id (macro-engine-state-active-playbook (hms-state-engine-state st)))))))
+    (values last-state first-reaction first-response))
+  (define-values (calm reaction _response) (play 'peaceful-macro-cross (+ hit-sec 40.0)))
+  (check-true (or (not reaction) (>= reaction hit-sec)))
+  (check-true (positive? (hash-ref (hms-state-units calm) 'warp-prism 0)))
+  (check-not-false (memq 'charge (hms-state-researched-upgrades calm)))
+  (check-equal? (count-equivalent-structures (hms-state-ready-buildings calm) 'gateway) 8)
+  (define-values (_rush early response) (play 'early-ling-flood-2m15 135.0))
+  (check-true (and early (<= early 135.0)))
+  (check-equal? response 'PvZ-ANTI-EARLY-POOL))
+
 ;; Exercise supply triggers with the actual worker, larva and escrow controllers.
 ;; The default macro trajectory cannot catch a stall specific to a cheese opening.
 (let ()
