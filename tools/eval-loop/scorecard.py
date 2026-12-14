@@ -133,8 +133,39 @@ def latest_report(root, target):
     )
     if not bots:
         return None
-    name, elo = escape(bots[0]["name"]), bots[0]["elo"]
-    remaining = f"{target - elo} points to go" if elo < target else "target reached"
+    ratings = {b["name"]: b["elo"] for b in bots}
+    matrix = []
+    has_history = (root / "performance.html").is_file()
+    reached = 0
+    for race, slot in (
+        ("Protoss", "P"),
+        ("Terran", "T"),
+        ("Zerg", "Z"),
+        ("Random", "X"),
+    ):
+        cells = []
+        for suffix in ("", "2", "C"):
+            ident = f"Mothman-{slot}{suffix}"
+            rating = ratings.get(ident)
+            if rating is None:
+                cells.append("<td>Unverified</td>")
+                continue
+            reached += int(rating >= target)
+            score = f"{rating:,}"
+            if has_history:
+                score = f'<a href="performance.html#{ident}">{score}</a>'
+            gap = (
+                f"{target - rating} points to go"
+                if rating < target
+                else "Target reached"
+            )
+            cells.append(f'<td><b>{score}</b><br><span class="note">{gap}</span></td>')
+        matrix.append(f"<tr><th>{race}</th>{''.join(cells)}</tr>")
+    history = (
+        '<p><a href="performance.html">Explore matchup and archetype Elo</a> · Filter by entry, race and date, then review individual games.</p>'
+        if has_history
+        else ""
+    )
     date = escape(latest["at"][:16].replace("T", " "))
     url = (
         f"https://github.com/sticklane/mothman-sc2-bot/actions/runs/{latest['run_id']}"
@@ -146,7 +177,10 @@ def latest_report(root, target):
     return (
         latest["at"],
         f"""<section class="series"><small>AI Arena · Goal {target:,}</small>
-    <h2>{name} leads at {elo:,} · {remaining}</h2>
+    <h2>{reached} of 12 entries at {target:,} or higher</h2>
+    <table><thead><tr><th>Race</th><th>Standard v1</th><th>Standard v2</th><th>Cheese</th></tr></thead>
+    <tbody>{"".join(matrix)}</tbody></table>
+    {history}
     <p><a href="{url}">Standings on {date} UTC</a>. These ratings belong to deployed bots. Local test games do not change them.</p>
     <details><summary>All {len(bots)} active bots</summary>
     <table><thead><tr><th>Bot</th><th>Rating</th><th>Gap</th><th>Last upload (UTC)</th></tr></thead><tbody>{rows}</tbody></table></details></section>""",

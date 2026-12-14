@@ -1,0 +1,574 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Matchup and strategy ratings | Mothman</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      max-width: 1190px;
+      margin: auto;
+      padding: 28px 22px 70px;
+      background: #0d151b;
+      color: #eaf2f4;
+      font:
+        16px/1.5 system-ui,
+        sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    a,
+    .accent,
+    small {
+      color: #82e6c2;
+    }
+    a {
+      text-underline-offset: 4px;
+    }
+    h1 {
+      font-size: clamp(26px, 4vw, 42px);
+      line-height: 1.14;
+      margin: 18px 0 8px;
+    }
+    h2 {
+      font-size: 23px;
+      line-height: 1.3;
+      margin: 24px 0 12px;
+    }
+    p {
+      margin: 0.5em 0 1em;
+      color: #b5c9d3;
+    }
+    label {
+      font-size: 13px;
+      color: #a6bbc6;
+      display: grid;
+      gap: 4px;
+      flex: 1;
+      min-width: 140px;
+    }
+    nav,
+    .controls,
+    .numbers {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      align-items: end;
+    }
+    nav {
+      justify-content: space-between;
+    }
+    select,
+    input,
+    button {
+      background: #1b303d;
+      color: #f0fafc;
+      border: 1px solid #466170;
+      border-radius: 7px;
+      padding: 10px;
+      font: inherit;
+      min-width: 0;
+    }
+    button,
+    select,
+    summary {
+      cursor: pointer;
+    }
+    button:hover,
+    button:focus-visible {
+      border-color: #70dbb4;
+    }
+    select,
+    input {
+      font-size: 15px;
+      width: 100%;
+    }
+    .controls {
+      background: #14212b;
+      padding: 18px;
+      border-radius: 14px;
+    }
+    .numbers {
+      margin: 18px 0;
+      align-items: stretch;
+    }
+    .numbers section {
+      min-width: 150px;
+      flex: 1;
+      background: #152832;
+      border-radius: 12px;
+      padding: 12px 16px;
+    }
+    .numbers b {
+      display: block;
+      font-size: 25px;
+    }
+    small {
+      font-weight: 550;
+      font-size: 14px;
+    }
+    summary {
+      color: #89ceff;
+    }
+    details {
+      margin: 14px 0;
+    }
+    .scroll {
+      overflow: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: right;
+      white-space: nowrap;
+      font-size: 15px;
+    }
+    td,
+    th {
+      padding: 10px 12px;
+      border-bottom: 1px solid #2a424e;
+    }
+    th {
+      font-size: 13px;
+      color: #a2bbc6;
+    }
+    th:first-child,
+    td:first-child {
+      text-align: left;
+      position: sticky;
+      left: 0;
+      background: #0d151b;
+    }
+    td button {
+      background: transparent;
+      color: #a4ddfc;
+      text-align: left;
+      padding: 4px 8px;
+      border: 1px solid transparent;
+    }
+    tr.selected td {
+      background: #1b3643;
+    }
+    tr:hover td {
+      background: #172b36;
+    }
+    .low {
+      color: #ffbb9e;
+    }
+    .pos {
+      color: #8ee1b8;
+    }
+    .small {
+      color: #adc2cc;
+      font-size: 14px;
+    }
+    .plot {
+      display: flex;
+      height: 106px;
+      align-items: end;
+      gap: 3px;
+      overflow-x: auto;
+      margin: 10px 0;
+    }
+    .plot span {
+      flex: 1;
+      min-width: 5px;
+      background: #417f95;
+      border-top: 4px solid #84dfc6;
+      border-radius: 4px 4px 0 0;
+    }
+    .plot span:hover {
+      background: #8dd4ec;
+    }
+    #review {
+      background: #12222d;
+      border-radius: 14px;
+      padding: 5px 18px 16px;
+      margin: 20px 0;
+    }
+    #review .scroll {
+      max-height: 410px;
+    }
+    .line {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: baseline;
+      flex-wrap: wrap;
+    }
+    .line select {
+      width: auto;
+      font-size: 14px;
+    }
+    .results {
+      padding-top: 6px;
+    }
+    #sample {
+      font-size: 14px;
+    }
+    #source {
+      margin-bottom: 18px;
+    }
+    #download {
+      font-size: 14px;
+    }
+    @media (max-width: 630px) {
+      body {
+        padding: 18px 12px;
+      }
+      td,
+      th {
+        padding: 8px 6px;
+      }
+      td:first-child {
+        max-width: 146px;
+        white-space: normal;
+      }
+      .controls {
+        padding: 12px;
+      }
+      label {
+        min-width: 125px;
+      }
+      .numbers section {
+        min-width: 130px;
+        padding: 10px;
+      }
+      .numbers b {
+        font-size: 20px;
+      }
+      .numbers {
+        gap: 8px;
+      }
+    }
+  </style>
+  <nav><a href="dashboard.html">← Local evaluation</a><a href="performance.json">Match data</a></nav>
+  <h1>Where do we lose ground?</h1>
+  <p id="source"></p>
+  <div class="controls">
+    <label>Entry or group<select id="who"></select></label>
+    <label
+      >Race played<select id="race">
+        <option value="">All races</option>
+        <option value="P">Protoss</option>
+        <option value="T">Terran</option>
+        <option value="Z">Zerg</option>
+      </select></label
+    >
+    <label
+      >Opponent race<select id="enemy">
+        <option value="">All races</option>
+        <option value="P">Protoss</option>
+        <option value="T">Terran</option>
+        <option value="Z">Zerg</option>
+      </select></label
+    >
+    <label>From<input type="date" id="from" /></label><label>Through<input type="date" id="to" /></label
+    ><button id="reset">Reset</button>
+  </div>
+  <div class="numbers" id="stats" aria-live="polite"></div>
+  <div class="line">
+    <h2>Performance Elo</h2>
+    <select id="group" aria-label="Break down results by">
+      <option value="mu">By matchup</option>
+      <option value="theirs">By opponent archetype</option>
+      <option value="ours">By our archetype</option>
+      <option value="bot">By bot</option>
+      <option value="combined">Matchup × opponent archetype</option>
+      <option value="pair">Our style × opponent style</option>
+    </select>
+  </div>
+  <p class="small">
+    Choose a row to see its games. Random entries count under the race rolled. The change compares the last 10
+    games in each row with the previous 10.
+  </p>
+  <div class="scroll">
+    <table>
+      <thead>
+        <tr>
+          <th id="groupTitle"></th>
+          <th>Est. Elo</th>
+          <th>Approx. 95% range</th>
+          <th>Games</th>
+          <th>W / D / L</th>
+          <th>Avg. rival</th>
+          <th>Change</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <p id="sample"></p>
+  <section id="review" hidden>
+    <div class="line">
+      <h2 id="chosen"></h2>
+      <button id="download">Download game list</button>
+    </div>
+    <div id="trend"></div>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Date UTC</th>
+            <th>Entry</th>
+            <th>Matchup</th>
+            <th>Opponent</th>
+            <th>Rival Elo</th>
+            <th>Our style</th>
+            <th>Rival style</th>
+            <th>Result</th>
+            <th>Replay</th>
+          </tr>
+        </thead>
+        <tbody id="games"></tbody>
+      </table>
+    </div>
+  </section>
+  <details>
+    <summary>How are these estimates calculated?</summary>
+    <p>
+      For each game, expected score is 1 / (1 + 10<sup>(opponent Elo − estimate) / 400</sup>). A win scores 1,
+      a draw ½ and a loss 0. We find the rating that matches the total score against the actual pregame
+      ratings. One extra draw against the group's average opponent keeps the estimate finite for perfect
+      records. It is excluded from game counts and uncertainty ranges.
+    </p>
+    <p>
+      Ranges invert a normal score test on the observed games, treating outcomes as independent. Repeated
+      opponents, draws and changes between builds make these rough guides. Fewer than 10 games are marked
+      provisional. The replay classifier infers each player's strategy from the game as played. A short game
+      can resemble one-base pressure even when the player planned to expand.
+    </p>
+    <p id="excluded"></p>
+  </details>
+  <script>
+    const dataset = GAME_DATA_PLACEHOLDER;
+    const byId = (id) => document.getElementById(id);
+    const fmt = (n) => Math.round(n).toLocaleString("en-US");
+    const names = {
+      "macro-3base": "Three-base macro",
+      "tech-harass-expand": "Tech and harassment",
+      "one-base-pressure-or-cheese": "One-base pressure or cheese",
+      "two-base-timing": "Two-base timing",
+      "defensive-anti-allin": "Defense against an all-in",
+    };
+    const style = (k) => names[k] || k;
+    const signed = (x) => (x > 0 ? "+" + x : String(x));
+    const day = (g) => g.at.slice(0, 10);
+    const all = dataset.games;
+    function estimate(games) {
+      if (!games.length) return null;
+      const n = games.length,
+        w = games.filter((g) => g.result === "win").length,
+        d = games.filter((g) => g.result === "tie").length;
+      const avg = games.reduce((s, g) => s + g.elo, 0) / n,
+        score = w + d / 2;
+      function solve(z) {
+        if (z < 0 && score === 0) return -Infinity;
+        if (z > 0 && score === n) return Infinity;
+        let lo = avg - 5000,
+          hi = avg + 5000;
+        for (let it = 0; it < 36; it++) {
+          const mid = (lo + hi) / 2,
+            exp = (elo) => 1 / (1 + 10 ** ((elo - mid) / 400));
+          let mu = 0,
+            variance = 0;
+          for (const g of games) {
+            const p = exp(g.elo);
+            mu += p;
+            variance += p * (1 - p);
+          }
+          const delta = mu - score + (z === 0 ? exp(avg) - 0.5 : -z * Math.sqrt(variance));
+          if (delta > 0) hi = mid;
+          else lo = mid;
+        }
+        return Math.round((lo + hi) / 2);
+      }
+      const low = solve(-1.96),
+        high = solve(1.96);
+      return {
+        n,
+        w,
+        d,
+        l: n - w - d,
+        avg: Math.round(avg),
+        elo: solve(0),
+        range: !isFinite(low)
+          ? "≤ " + fmt(high)
+          : !isFinite(high)
+            ? "≥ " + fmt(low)
+            : fmt(low) + " to " + fmt(high),
+      };
+    }
+    function scope(g) {
+      const slot = g.bot.slice(8),
+        who = byId("who").value;
+      return (
+        (!who ||
+          who === g.bot ||
+          (who === "random" && slot.startsWith("X")) ||
+          (who === "cheese" && slot.endsWith("C")) ||
+          (who === "fixed" && !slot.startsWith("X")) ||
+          (who === "standard" && !slot.endsWith("C")) ||
+          (who === "v2" && slot.endsWith("2")) ||
+          (who === "v1" && slot.length === 1)) &&
+        (!byId("race").value || byId("race").value === g.mu[0]) &&
+        (!byId("enemy").value || byId("enemy").value === g.mu[2]) &&
+        (!byId("from").value || day(g) >= byId("from").value) &&
+        (!byId("to").value || day(g) <= byId("to").value)
+      );
+    }
+    function label(g, k) {
+      if (k === "combined") return g.mu + " · " + style(g.theirs);
+      if (k === "pair") return style(g.ours) + " vs " + style(g.theirs);
+      return style(g[k]);
+    }
+    function add(parent, tag, value, cls = "") {
+      const node = document.createElement(tag);
+      node.textContent = value;
+      node.className = cls;
+      parent.append(node);
+      return node;
+    }
+    function show(key, group, row) {
+      document.querySelectorAll("#rows tr").forEach((el) => el.classList.toggle("selected", el === row));
+      byId("review").hidden = false;
+      byId("chosen").textContent = key + " · " + group.length + " games";
+      const trend = byId("trend");
+      trend.replaceChildren();
+      if (group.length >= 10) {
+        const points = group.slice(9).map((g, i) => [day(g), estimate(group.slice(i, i + 10)).elo]);
+        const min = Math.min(...points.map((p) => p[1])) - 75,
+          max = Math.max(...points.map((p) => p[1]));
+        add(
+          trend,
+          "p",
+          "Rolling 10 games · " +
+            fmt(points[0][1]) +
+            " on " +
+            points[0][0] +
+            " to " +
+            fmt(points.at(-1)[1]) +
+            " on " +
+            points.at(-1)[0],
+        );
+        const bars = add(trend, "div", "", "plot");
+        for (const [day, rating] of points) {
+          const bar = add(bars, "span", "");
+          bar.style.height = (100 * (rating - min)) / (max - min) + "%";
+          bar.title = day + " · " + rating;
+        }
+      } else add(trend, "p", "Fewer than 10 games. A rolling estimate needs more results.");
+      const list = byId("games");
+      list.replaceChildren();
+      for (const g of [...group].reverse()) {
+        const tr = add(list, "tr", "");
+        for (const value of [
+          day(g),
+          g.bot.slice(8),
+          g.mu,
+          g.opp,
+          fmt(g.elo),
+          style(g.ours),
+          style(g.theirs),
+          g.result,
+        ])
+          add(tr, "td", value);
+        const td = add(tr, "td", "");
+        if (g.sha) add(td, "a", "Review").href = "play/index.html#" + g.sha + ":" + g.side;
+        else td.textContent = "Unavailable";
+      }
+      byId("download").onclick = () => {
+        const a = document.createElement("a");
+        a.download = "match-evidence.json";
+        a.href = URL.createObjectURL(
+          new Blob([JSON.stringify(group, null, 2)], { type: "application/json" }),
+        );
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      };
+    }
+    function render() {
+      const selected = all.filter(scope),
+        total = estimate(selected),
+        blocks = byId("stats");
+      blocks.replaceChildren();
+      if (total) {
+        for (const [k, v] of [
+          ["Estimated Elo", fmt(total.elo)],
+          ["Gap to 1,700", fmt(Math.max(0, 1700 - total.elo))],
+          ["Games", total.n],
+          ["Wins / draws / losses", [total.w, total.d, total.l].join(" / ")],
+          ["Different opponents", new Set(selected.map((g) => g.opp)).size],
+        ]) {
+          const box = add(blocks, "section", "");
+          add(box, "small", k);
+          add(box, "b", v);
+        }
+      }
+      const k = byId("group").value,
+        groups = new Map();
+      byId("groupTitle").textContent = byId("group").selectedOptions[0].text;
+      for (const g of selected) {
+        const key = label(g, k);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(g);
+      }
+      const body = byId("rows");
+      body.replaceChildren();
+      byId("review").hidden = true;
+      for (const [key, g] of [...groups.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        const s = estimate(g),
+          tr = add(body, "tr", "");
+        const button = add(add(tr, "td", ""), "button", key);
+        button.onclick = () => show(key, g, tr);
+        add(tr, "td", fmt(s.elo) + (s.n < 10 ? " *" : ""), s.elo >= 1700 ? "pos" : "");
+        for (const value of [s.range, s.n, [s.w, s.d, s.l].join(" / "), fmt(s.avg)]) add(tr, "td", value);
+        const diff = g.length >= 20 ? estimate(g.slice(-10)).elo - estimate(g.slice(-20, -10)).elo : null;
+        add(tr, "td", diff === null ? "N/A" : signed(diff), diff < 0 ? "low" : diff > 0 ? "pos" : "");
+        if (groups.size === 1) show(key, g, tr);
+      }
+      byId("sample").textContent = total
+        ? "* Provisional. Only groups with results are shown. Ratings pool all versions selected above."
+        : "No eligible games for these filters.";
+    }
+    byId("source").textContent =
+      all.length +
+      " archived AI Arena games · " +
+      day(all[0]) +
+      " to " +
+      day(all.at(-1)) +
+      ". These estimates describe past games. See the dashboard for official ratings.";
+    byId("excluded").textContent =
+      "Excluded from the archived downloads after matching by game ID. " +
+      Object.entries(dataset.excluded)
+        .map(([why, n]) => why + " (" + n + ")")
+        .join(" · ");
+    const picker = byId("who");
+    for (const [v, t] of [
+      ["", "All entries"],
+      ["standard", "Standard"],
+      ["cheese", "Cheese"],
+      ["random", "Random, including XC"],
+      ["fixed", "Fixed races"],
+      ["v1", "Standard v1"],
+      ["v2", "Standard v2"],
+    ])
+      picker.add(new Option(t, v));
+    for (const suffix of ["", "2", "C"])
+      for (const s of "PTZX") {
+        const name = "Mothman-" + s + suffix;
+        picker.add(new Option(name, name));
+      }
+    for (const item of document.querySelectorAll("select,input")) item.onchange = render;
+    byId("reset").onclick = () => {
+      for (const item of document.querySelectorAll("select,input")) {
+        if (item.tagName === "SELECT") item.selectedIndex = 0;
+        else item.value = "";
+      }
+      render();
+    };
+    if ([...picker.options].some((o) => o.value === location.hash.slice(1)))
+      picker.value = location.hash.slice(1);
+    render();
+  </script>
+</html>

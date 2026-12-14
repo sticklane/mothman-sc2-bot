@@ -292,6 +292,7 @@ def refresh_dashboard():
 
 
 def main():
+    from performance import publish as publish_performance
     from run_clips import prepare
 
     os.nice(10)
@@ -310,6 +311,10 @@ def main():
                 publish()
             except Exception:
                 logging.getLogger(__name__).exception("Archive sweep failed")
+            try:
+                publish_performance(OUTPUT.parent)
+            except Exception:
+                logging.getLogger(__name__).exception("Performance report failed")
             try:
                 prepare(OUTPUT.parent)
             except Exception:

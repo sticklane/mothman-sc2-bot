@@ -26,6 +26,12 @@ This verifies three 2024 tournament archives against the checksums published at 
 
 Local game totals use only completed pairs for the displayed revision. The AI Arena panel reads dated competition snapshots in runtime/ratings. Each JSON report contains at (UTC), run_id and bots with name, active, elo and updated (last upload). If a more recent match is available under prod_aiarena it falls back to each bot's latest archived match. Check the source and date. For non-macro mineral defense drills, the worker count comes from the arena report or enemy-attributed deaths in a single replay with a matching enemy wave and complete time window. The combat result remains unchanged.
 
+## Tracking the 1,700 target
+
+Track all twelve competition entries separately. Protoss, Terran, Zerg and Random each have two standard entries and a cheese entry. The two standard entries share a source package but may have different uploads and histories. A win by one entry does not verify the others.
+
+The reviewer refreshes `runtime/performance.html` from `prod_aiarena/run_*/aiarena-replays` during each archive sweep. Place each new download in its own run directory with the original match metadata and replay names. The tracker deduplicates by match ID and replay content. It requires pregame opponent Elo and a matching replay with both player names, actual races and classified strategies. It excludes technical failures and self-play. Select an entry, race or date range, then select a matchup or archetype to inspect the games behind the estimate. These estimates are historical. Only the dated standings on the main dashboard count toward the goal.
+
 ## Comparing two orders
 
 Run `python3 run_clips.py --orders inputs/probe-defense.json` from the installed evaluation directory to rebuild the two annotated clips on this machine. The file contains manually reviewed orders from the local replay archive. Each clip starts at the selected order. The gold marker stays at its original map coordinates even when the target moves. Green always marks the defender. The casualty counts cover a rectangle extending 14 tiles horizontally and 10 vertically from the center in each direction. These examples do not affect the paired game score.
