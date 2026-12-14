@@ -72,6 +72,7 @@
          (only-in "macro/worker-and-expand-governor.rkt" construction-walk-expired?)
          "macro/proxy-dispatch.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
+         "tactics/expansion-recon.rkt"
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
          (prefix-in sb2: (only-in "fairplay/selection-batcher.rkt"
@@ -15436,51 +15437,11 @@
               (not (memq t-posture '(defend-worker-rush defend-rush cheese-commit)))
               (>= (- frame prev-rr-eval-f) 48) ; governor-param: 48f (~2.1s) idle evaluation throttle avoids per-tick scan when no scout is available
               (>= (- frame prev-rr-f) 1456)) ; pro-data: 65.0s (1456f) expansion-ring recon cycle cadence
-         (define rr-min-stale 1456) ; pro-data: >65.0s (1456f) stale unverified expansion pad horizon
-         (define owm-ring-ents (if b-owm (owm-expansion-ring-pad-entries b-owm) '()))
-         (define fresh-ring-pts
-           (for/list ([rp (in-list owm-ring-ents)]
-                      #:when (and (vector? rp) (>= (vector-length rp) 3)
-                                  (>= (vector-ref rp 2) 0)
-                                  (< (- frame (vector-ref rp 2)) rr-min-stale)))
-             (cons (exact->inexact (vector-ref rp 0))
-                   (exact->inexact (vector-ref rp 1)))))
-         (define (pad-eligible-enemy-ring? px py)
-           (and (> (fast-dist2d px py enemy-x enemy-y) 14.0) ; physics: >14.0t avoid enemy Main AA/static-defense center
-                (not (ormap (lambda (ob) (<= (fast-dist2d px py (car ob) (cdr ob)) 16.0)) ; physics: >16.0t exclude own bases
-                            own-ready-th-pts))
-                (not (ormap (lambda (fp0) (<= (fast-dist2d px py (car fp0) (cdr fp0)) 8.0)) ; physics: <=8.0t already freshly seen
-                            fresh-ring-pts))))
-         (define stale-cands-rev '())
-         (define (push-stale-cand! px0 py0)
-           (define px (exact->inexact px0))
-           (define py (exact->inexact py0))
-           (when (and (pad-eligible-enemy-ring? px py)
-                      (not (ormap (lambda (ex) (<= (fast-dist2d px py (car ex) (cdr ex)) 6.0)) ; physics: 6.0t pad dedup radius
-                                  stale-cands-rev)))
-             (set! stale-cands-rev (cons (cons px py) stale-cands-rev))))
-         (for ([rp (in-list owm-ring-ents)]
-               #:when (and (vector? rp) (>= (vector-length rp) 3)
-                           (let ([lv (vector-ref rp 2)])
-                             (or (< lv 0) (>= (- frame lv) rr-min-stale)))))
-           (push-stale-cand! (vector-ref rp 0) (vector-ref rp 1)))
-         (when b-owm
-           (for ([pb (in-list (opponent-world-model-pads b-owm))]
-                 #:when (and (pad-belief-entry? pb)
-                             (not (eq? (pad-belief-entry-label pb) 'enemy-main))
-                             (or (eq? (pad-belief-entry-state pb) 'unscouted)
-                                 (let ([lcf (pad-belief-entry-last-cleared-frame pb)])
-                                   (or (< lcf 0) (>= (- frame lcf) rr-min-stale))))))
-             (push-stale-cand! (pad-belief-entry-x pb) (pad-belief-entry-y pb))))
-         (when (< (length stale-cands-rev) 2) ; pro-data: fallback to map expansion-pads if OWM ring has <2 pads
-           (for ([ep (in-list expansion-pads)]
-                 #:when (and (pair? ep) (real? (car ep)) (real? (cdr ep))))
-             (push-stale-cand! (car ep) (cdr ep))))
-         (define sorted-stale
-           (sort stale-cands-rev <
-                 #:key (lambda (pt) (fast-dist2d (car pt) (cdr pt) enemy-x enemy-y))))
+         (define occupied (if b-owm (owm-confirmed-enemy-base-pts b-owm) '()))
          (define raw-wps
-           (take sorted-stale (min 3 (length sorted-stale)))) ; pro-data: 2-3 waypoint expansion-ring perimeter loop
+           (recon-candidates b-owm frame (cons enemy-x enemy-y)
+                             (cons (cons nat-x nat-y) own-ready-th-pts)
+                             occupied expansion-pads))
          (if (null? raw-wps)
              (begin
                (hash-set! l2s-rr 'v2-last-ring-recon-eval-frame frame)
@@ -15687,6 +15648,12 @@
                                     (cons ox oy)
                                     pt)]
                                [else pt]))]
+                          [ring-wps
+                           (if air-scout?
+                               (take safe-wps0 (min 3 (length safe-wps0))) ; pro-data: up to three expansion checks
+                               (recon-route (cons (exact->inexact (hash-ref chosen-u 'x base-x))
+                                                  (exact->inexact (hash-ref chosen-u 'y base-y)))
+                                            safe-wps0 occupied fp8-combat-recon-wps))]
                           [safe-wps
                            (if (and (pair? nydus-perch-pt)
                                     (not (ormap (lambda (eb)
@@ -15695,15 +15662,19 @@
                                                                    (exact->inexact (hash-ref eb 'y 9999.0))) ; physics: 9999 sentinel
                                                       9.5)) ; physics: <=9.5t static AA exclusion
                                                 aa-bldgs)))
-                               (cons nydus-perch-pt safe-wps0)
-                               safe-wps0)]
+                               (cons nydus-perch-pt ring-wps)
+                               ring-wps)]
                            [final-wps
                             (if (and fp8-combat-army-ge8?
                                      (combat-unit-record? chosen-u)
                                      (< fp8-combat-recon-wps (length safe-wps)))
                                 (take safe-wps fp8-combat-recon-wps)
                                 safe-wps)])
-                      (values cid final-wps #t)))))]
+                      (if (pair? final-wps)
+                          (values cid final-wps #t)
+                          (begin
+                            (hash-set! l2s-rr 'v2-last-ring-recon-eval-frame frame)
+                            (values #f '() #f)))))))]
         [else (values #f '() #f)])))
   (define tac-excl-tags
     (let ([s1 (let ([s0 (list->seteqv wt-scout-tags)])

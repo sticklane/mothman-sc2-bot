@@ -5942,6 +5942,46 @@
              (list (hash 'id 99740 'type 'reaper 'x 36.0 'y 34.0 'hp 60 'max-hp 60)))
      '(99740)))
 
+  (test-case "Expansion scouts skip a remembered town hall and still check open pads"
+    (define rt (make-live-bot-runtime #:race 'Zerg))
+    (define orders '())
+    (define (step f)
+      (define obs
+        (hash 'frame f 'race 'Zerg 'enemy-race 'Terran 'enable-opponent-world-model #t
+              'base-x 32.0 'base-y 32.0 'natural-x 58.0 'natural-y 32.0
+              'enemy-x 160.0 'enemy-y 160.0
+              'minerals 200 'gas 100 'supply-used 40 'supply-cap 60
+              'expansion-pads '((32.0 . 32.0) (58.0 . 32.0) (140.0 . 145.0)
+                                (120.0 . 160.0) (160.0 . 118.0) (160.0 . 160.0))
+              'ally-buildings (list (hash 'id 1 'type 'hatchery 'x 32.0 'y 32.0 'build-progress 1.0))
+              'ally-units (append
+                           (for/list ([i (in-range 12)])
+                             (hash 'id (+ 100 i) 'type 'drone 'x 30.0 'y 32.0 'hp 40 'max-hp 40))
+                           (for/list ([id '(300 301)])
+                             (hash 'id id 'type 'zergling 'x 34.0 'y 34.0 'hp 35 'max-hp 35)))
+              'enemy-buildings
+              (if (= f 3800)
+                  (list (hash 'id 500 'type 'command-center 'x 140.0 'y 145.0
+                              'hp 1500 'max-hp 1500 'build-progress 1.0))
+                  '())))
+      (define step-result (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step-result))]
+            #:when (and (= 16 (fairplay-unit-cmd-ability-id cmd))
+                        (member (fairplay-unit-cmd-unit-tags cmd) '((300) (301)))
+                        (or (fairplay-unit-cmd-queue? cmd)
+                            (> (fairplay-unit-cmd-target-x cmd) 80.0))))
+        (set! orders (cons (cons (fairplay-unit-cmd-target-x cmd)
+                                 (fairplay-unit-cmd-target-y cmd)) orders))))
+    (step 3800)
+    (for ([f (in-range 5400 5464 4)]) (step f))
+    (define (visits? x y radius)
+      (for/or ([pt (in-list orders)])
+        (<= (+ (sqr (- (car pt) x)) (sqr (- (cdr pt) y))) (sqr radius))))
+    (check-false (visits? 140 145 10) (format "Known expansion in scout route ~a" orders))
+    (check-true (visits? 120 160 4))
+    (check-equal? (length orders) 1
+                  "The second open pad is across the occupied base from the first"))
+
   (test-case "W49-OPEN-1: Hard-gate worker-rush & defend-worker-rush to < 3:30 (4704f), <= 4.0 combat sup, and 0 nearby PF/Bunker/Tank"
     (define own-hatches
       (list (hash 'id 98001 'type 'hatchery 'x 32.0 'y 32.0 'hp 1500 'max-hp 1500 'build-progress 1.0)
