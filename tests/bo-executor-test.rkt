@@ -1141,6 +1141,38 @@
     (void (step-live-bot-runtime! threatened danger))
     (check-equal? (rt-cheese-phase threatened) 'fallback)))
 
+(test-case "ZvP can morph from the first four Roaches without spending beyond the bank"
+  (define (wave-morphs gas bank)
+    (define rt
+      (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t
+                             #:cheese-profile 'zvp-19d-speedling-roach-ravager))
+    (define (group start type count y)
+      (for/list ([i (in-range count)]) (mk-fp-unit (+ start i) type (+ 32.0 (modulo i 6)) y)))
+    (define troops (append (group 100 'drone 19 33.0) (group 200 'zergling 10 35.0)
+                           (group 300 'roach 4 36.0) (group 400 'queen 2 34.0)
+                           (group 500 'overlord 4 35.0) (group 600 'larva 3 34.0)))
+    (define obs
+      (hash 'race 'Zerg 'enemy-race 'Protoss 'base-x 32.0 'base-y 32.0
+            'natural-x 56.0 'natural-y 32.0 'enemy-x 145.0 'enemy-y 145.0
+            'minerals bank 'gas gas 'supply-used 36 'supply-cap 44
+            'mineral-harvesters 16 'gas-harvesters 3 'larva 3
+            'researched-upgrades '(metabolic-boost)
+            'ally-buildings (list (mk-fp-unit 1 'hatchery 32.0 32.0) (mk-fp-unit 2 'hatchery 56.0 32.0)
+                                  (mk-fp-unit 3 'spawning-pool 37.0 32.0) (mk-fp-unit 4 'roach-warren 39.0 32.0)
+                                  (mk-fp-unit 5 'extractor 28.0 32.0))
+            'ally-units troops 'enemy-buildings (list (mk-fp-unit 700 'nexus 145.0 145.0)) 'enemy-units '()))
+    (for*/first ([f (in-range (SC2-SECONDS->FRAMES 194) (SC2-SECONDS->FRAMES 195) 4)]
+                [cmd (in-list (fairplay-step-result-wire-unit-commands
+                               (hash-ref (step-live-bot-runtime! rt (hash-set obs 'frame f)) 'fairplay-step-result)))]
+                #:when (= 2330 (fairplay-unit-cmd-ability-id cmd)))
+      (fairplay-unit-cmd-unit-tags cmd)))
+  (check-false (wave-morphs 74 100))
+  (for ([gas '(93 161 161)] [bank '(100 45 100)] [expected '(1 1 2)])
+    (define parents (wave-morphs gas bank))
+    (check-not-false parents)
+    (check-equal? (length (remove-duplicates parents)) expected)
+    (for ([id (in-list parents)]) (check-true (<= 300 id 303)))))
+
 (test-case "W66-P0-2: zvt-26d-roach-ravager-bust survives past 255s (multi-tick), enters 'commit on Ravager wave, and graduates cleanly past spec-hit-min-sec+40s"
   (define rt-z26 (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvt-26d-roach-ravager-bust))
   (define mps-z26

@@ -1650,6 +1650,31 @@
 ;; =============================================================================
 (printf "[7/7] Verifying Headless Macro Simulator 33-trajectory registry & fault-injection gates...\n")
 
+(test-case "The first ZvP attack has two finished Ravagers alongside the Roaches and Speedlings"
+  (define pb (lookup-playbook-by-id 'zvp-19d-speedling-roach-ravager))
+  (define hit (bo-cheese-meta-hit-trigger (bo-playbook-cheese-meta pb)))
+  (define start (SC2-SECONDS->FRAMES (hash-ref hit 'min-sec)))
+  (define end (+ start (SC2-SECONDS->FRAMES 20))) ; earliest natural pivot
+  (for ([drain '(0 1 2)])
+    (define ready? #f)
+    (run-headless-macro-trajectory
+     'Zerg 'peaceful-macro-3base #:playbook pb #:dt-frames 16 #:horizon-frames end
+     #:fault-injector
+     (lambda (st out frame)
+       (define (live unit) (hash-ref (hms-state-units st) unit 0))
+       (when (> frame (SC2-SECONDS->FRAMES 95))
+         (set-hms-state-minerals! st (max 0 (- (hms-state-minerals st) drain))))
+       ;; Morphing consumes a Roach. Count only the army on the field.
+       (when (and (<= start frame end)
+                  (eq? (macro-step-output-posture out) 'cheese-commit)
+                  (memq 'metabolic-boost (hms-state-researched-upgrades st))
+                  (positive? (live 'roach))
+                  (>= (live 'ravager) 2)
+                  (>= (+ (* 2 (live 'roach)) (* 3 (live 'ravager)) (* 1/2 (live 'zergling)))
+                      (hash-ref hit 'min-combat-supply)))
+         (set! ready? #t))))
+    (check-true ready? (format "Minerals lost per step: ~a" drain))))
+
 ;; Play through the entire Prism timing. Seeing Roaches at the opponent's
 ;; third before our army leaves must not retire the remaining Gateway steps.
 (let ()

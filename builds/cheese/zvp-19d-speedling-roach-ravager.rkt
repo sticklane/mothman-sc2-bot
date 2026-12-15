@@ -5,7 +5,7 @@
 (define-build zvp-19d-speedling-roach-ravager
   #:matchup ZvP
   #:archetype roach-ravager-timing
-  #:summary "16 Gas, 17 Pool, 18 Natural Hatch, 19-Drone cutoff into Roach Warren, Ling Speed, 7 Roaches, 3 Ravagers, and Speedling flood"
+  #:summary "16 Gas, 17 Pool, 18 Natural Hatch, 19-Drone cutoff into Roach Warren, Ling Speed, two early Ravagers, a third with reinforcements, and a Speedling flood"
 
   #:steps
   ([14  overlord]
@@ -18,10 +18,15 @@
    [@pool queen]
    [21  roach-warren]
    [23  overlord]
+   ;; pro-data: Both early ZvP pushes in the training sample started
+   ;; morphing from the first group of Roaches. Keep producing the rest
+   ;; while the morph waits for a parent or gas.
+   [@roach-warren roach 4]
+   [@roach-warren ravager 2]
    [@roach-warren roach 7]
    [36  zergling 24]
    [38  overlord]
-   [42  ravager 3])
+   [@roach-warren ravager #:total 3])
 
   #:energy
   (#:queen-policy inject-first-then-creep)
