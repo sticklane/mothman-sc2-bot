@@ -12050,7 +12050,7 @@
                   0.0))
             (flmax r-cvar-base
                    (fl* s-surv (flmin 2.20 (flmax screen-parity artillery-parity))))] ; physics: screen parity cap
-           [else r-cvar-base]))
+           [else (flmax r-cvar-base (sim-verdict-screen-parity verdict0))]))
        (define upg-req-shift
          (if upg-cvar-active?
              (fl+ upg-deficit-parity-margin (if enemy-terran-mech-or-biotank? 0.05 0.0)) ; governor-param: +0.05 mech/siege armor interaction

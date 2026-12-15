@@ -55,6 +55,7 @@
  sim-verdict-cvar-net-delta
  sim-verdict-cvar-survive-frac
  sim-verdict-cvar-trade-ratio
+ sim-verdict-screen-parity
  negative-trade-slope-breakoff?
  simulate-squad-engagement
  evaluate-perception-engagement)
@@ -208,12 +209,16 @@
     [else s1]))
 
 ;; ABI-preserving weak side-table storing upper-quantile / CVaR tail rollout moments
-;; `#(cvar-net-delta cvar-survive-frac cvar-trade-ratio)` on each `sim-verdict`.
+;; `#(cvar-net-delta cvar-survive-frac cvar-trade-ratio screen-parity)` on each `sim-verdict`.
 (define sim-verdict-cvar-table (make-weak-hasheq))
 
-(define (attach-sim-verdict-cvar! v cvar-net cvar-surv cvar-trade)
-  (hash-set! sim-verdict-cvar-table v (vector cvar-net cvar-surv cvar-trade))
+(define (attach-sim-verdict-cvar! v cvar-net cvar-surv cvar-trade screen-parity)
+  (hash-set! sim-verdict-cvar-table v (vector cvar-net cvar-surv cvar-trade screen-parity))
   v)
+
+(define (sim-verdict-screen-parity v)
+  (define rec (hash-ref sim-verdict-cvar-table v #f))
+  (if rec (vector-ref rec 3) 0.0))
 
 (define (sim-verdict-cvar-net-delta v)
   (define rec (and (sim-verdict? v) (hash-ref sim-verdict-cvar-table v #f)))
@@ -1476,6 +1481,12 @@
           pair-dist-commit ae-prd ea-prd
           frontal-siege-charge? max-ent-rng tempest-poke-bleed?))
 
+(define (ground-melee-bucket? b)
+  (define p (sim-bucket-prof b))
+  (and (not (sim-bucket-flying? b))
+       (fx> (sim-unit-profile-gnd-hits p) 0)
+       (fl<= (sim-unit-profile-gnd-range p) 1.8))) ; physics: melee contact range
+
 (define (run-rollout-trajectory mode pre)
   (define na        (vector-ref pre 0))
   (define ne        (vector-ref pre 1))
@@ -1546,6 +1557,18 @@
 
   (define dmg-to-e (make-flvector (max 1 ne) 0.0))
   (define dmg-to-a (make-flvector (max 1 na) 0.0))
+  ;; When both fronts close to melee, test reach at the same instant.
+  ;; Otherwise moving first gives the opponent a free half-second of damage.
+  (define pending-close
+    (and commit? (for/and ([b (in-vector e-vec)]) (ground-melee-bucket? b))
+         (for/or ([b (in-vector a-vec)]) (ground-melee-bucket? b))
+         (make-flvector na 0.0)))
+  (define support-caught? #f)
+  (define (close-row! i distance)
+    (define row (* i ne))
+    (for ([j (in-range ne)])
+      (define idx (+ row j))
+      (flvector-set! pair-dist idx (flmax 0.1 (fl- (flvector-ref pair-dist idx) distance)))))
 
   (for ([step (in-range SIM-STEPS)])
     (define t-elapsed (fl* (exact->inexact step) SIM-STEP-DT-SEC))
@@ -1641,9 +1664,9 @@
                      0.88] ; physics: frontal body-blocking/pathing slowdown under entrenched artillery/zone fire
                     [else 1.0]))
                 (define step-close (fl* (flvector-ref a-spd i) (fl* frontal-close-mult SIM-STEP-DT-SEC)))
-                (for ([j (in-range ne)])
-                  (define idx (+ row j))
-                  (flvector-set! pair-dist idx (flmax 0.1 (fl- (flvector-ref pair-dist idx) step-close))))]))))
+                (if pending-close
+                    (flvector-set! pending-close i step-close)
+                    (close-row! i step-close))]))))
       (when (and (not aoe-applied?) (= step 1) (fl> a-aoe-imp 0.0) (> ne 0))
         (set! aoe-applied? #t)
         (flvector-set! dmg-to-e 0 (fl+ (flvector-ref dmg-to-e 0) a-aoe-imp))))
@@ -1692,6 +1715,13 @@
               (and (eq? sym-j 'siege-tank-sieged) (fl< d 2.0))) ; physics: SC2 Siege Tank 2.0t minimum range deadzone
             (cond
               [(and (fl<= d best-rng) (not tank-deadzone?))
+               (when (and (not commit?) (not support-caught?)
+                          (ground-melee-bucket? bj)
+                          (fl> (flvector-ref e-spd j) (flvector-ref a-spd best-i))
+                          (fl> (flvector-ref a-spd best-i) 0.0)
+                          (not (sim-bucket-flying? (vector-ref a-vec best-i)))
+                          (fl> (flvector-ref ae-rng idx) 1.8)) ; physics: mobile ranged support
+                 (set! support-caught? #t))
                (define base-spl (flvector-ref e-spl j))
                (define spl
                  (cond
@@ -1750,6 +1780,12 @@
                    (flvector-set! pair-dist k (flmax 0.1 (fl- (flvector-ref pair-dist k) step-close)))))]
               [else (void)])))))
 
+    (when pending-close
+      (for ([i (in-range na)])
+        (define movement (flvector-ref pending-close i))
+        (when (fl> movement 0.0)
+          (close-row! i movement)
+          (flvector-set! pending-close i 0.0))))
     (when (and (= step 1) (fl> e-aoe-imp 0.0) (> na 0))
       (define any-close?
         (for/or ([i (in-range na)] #:when (fl> (flvector-ref a-ehp i) 0.0))
@@ -1763,6 +1799,7 @@
     (unless commit?
       (for ([j (in-range ne)])
         (define espd (flvector-ref e-spd j))
+        (define ground-melee? (ground-melee-bucket? (vector-ref e-vec j)))
         (for ([i (in-range na)])
           (define aspd (flvector-ref a-spd i))
           (define k (+ (* i ne) j))
@@ -1779,6 +1816,14 @@
           (define eff-open
             (cond
               [(fl<= aspd 0.05) (fl- 0.0 (fl* 0.5 espd))]
+              ;; A faster melee pursuer closes on the slower member of a
+              ;; retreating formation even if its escort can match the chase.
+              ;; Use this pair's speeds and let the existing rollout bound
+              ;; how many swings can land after contact.
+              [(and ground-melee? (fl> espd aspd)
+                    (not (sim-bucket-flying? (vector-ref a-vec i)))
+                    (fl> (flvector-ref ea-dps k) 0.0))
+               (fl- aspd espd)]
               [ally-melee-in-pursuit?
                (if (= step 0)
                    0.0 ; physics: melee turn-around inside ranged fire
@@ -1835,7 +1880,7 @@
                   (clamp-fl (fl/ (flvector-ref e-ehp j) (flvector-ref e-ehp0 j)) 0.0 1.0)))))
   (define a-lost (flmax 0.0 (fl- a-tot-val0 a-surv-val)))
   (define e-killed (flmax 0.0 (fl- e-tot-val0 e-surv-val)))
-  (values a-tot-val0 e-tot-val0 a-surv-val a-lost e-killed ally-lost-pre-first-shot))
+  (values a-tot-val0 e-tot-val0 a-surv-val a-lost e-killed ally-lost-pre-first-shot support-caught?))
 
 ;; -----------------------------------------------------------------------------
 ;; 6. Public Entry Points
@@ -2305,9 +2350,9 @@
                                         #:ally-buildings local-ally-bldgs
                                         #:enemy-units enemy-units
                                         #:enemy-buildings enemy-buildings))
-        (define-values (a-val0 e-val0 a-surv-c0 a-lost-c0 e-kill-c0 pre-shot-lost)
+        (define-values (a-val0 e-val0 a-surv-c0 a-lost-c0 e-kill-c0 pre-shot-lost _caught-c)
           (run-rollout-trajectory 'commit pre))
-        (define-values (_av0 _ev0 a-surv-r a-lost-r e-kill-r _psl)
+        (define-values (_av0 _ev0 a-surv-r a-lost-r e-kill-r _psl support-caught?)
           (run-rollout-trajectory 'retreat pre))
         (void _av0 _ev0 e-kill-r _psl)
 
@@ -2357,7 +2402,7 @@
                                              #:ally-buildings local-ally-bldgs
                                              #:enemy-units enemy-units
                                              #:enemy-buildings enemy-buildings))
-             (define-values (_avt evt a-surv-t a-lost-t e-kill-t _pslt)
+             (define-values (_avt evt a-surv-t a-lost-t e-kill-t _pslt _caught-t)
                (run-rollout-trajectory 'commit pre-tail))
              (void _avt _pslt)
              (define tr-t
@@ -2530,13 +2575,24 @@
                                           (flmin local-val-parity trade-ratio)
                                           #:defending-home? (or defending-own-th-18? eff-last-th?)))
 
+        ;; With a melee screen and slower ranged support, pulling everyone
+        ;; back can cost more than fighting. Compare both rollouts, including
+        ;; downside risk, without changing the reported exchange ratio.
+        (define hold-screen?
+          (and support-caught?
+               (fl>= cvar-surv SIM-SURVIVE-FRAC-FLOOR)
+               (fl> (flmin cvar-net commit-net)
+                    (fl+ retreat-net (fl* SIM-RETREAT-ADV-MARGIN a-val0)))
+               (andmap ground-melee-bucket? e-buckets)
+               (ormap ground-melee-bucket? a-buckets)))
         (define commit-favorable?
           (and (not undetected-threat?)
                (not uphill-blind?)
                (not closing-loss-veto?)
                (not p80-fog-overhang-veto?)
                (not neg-slope-breakoff?)
-               (or (and (fl>= e-kill-c (fl* 0.92 e-val0)) ; physics: decisive wipe clears enemy force
+               (or hold-screen?
+                   (and (fl>= e-kill-c (fl* 0.92 e-val0)) ; physics: decisive wipe clears enemy force
                         (or (not zerg-offcreep-melee-vs-armored-ranged?)
                             (fl>= trade-ratio req-ratio)))
                    (and (fl>= trade-ratio req-ratio)
@@ -2764,7 +2820,12 @@
                       best-pri-tag)
          cvar-net
          cvar-surv
-         cvar-trade)])]))
+         cvar-trade
+         ;; Normalize the advantage by all friendly value at risk. A neutral
+         ;; trade has parity 1 in the squad arbiter.
+         (if (and hold-screen? (eq? rec-action 'commit))
+             (fl+ 1.0 (fl/ (fl- (flmin cvar-net commit-net) retreat-net) (flmax 1.0 a-val0)))
+             0.0))])]))
 
 (define (collect-perception-enemy-entries fp squad-cx squad-cy has-squad? locus-x locus-y radius)
   (define e-grid (frame-perception-enemy-all-grid fp))
