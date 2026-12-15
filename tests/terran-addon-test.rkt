@@ -45,6 +45,22 @@
      (check-false (member 3679 ids)))
    (test-case "The same Barracks can start the Tech Lab with a clear pad"
      (check-not-false (member 421 (barracks-commands #f))))
+   (test-case "Pending lifts change eligibility without rebuilding the frame index"
+     (define pending '())
+     (define-values (add! airborne? blocked?) (make-terran-lift-checks (lambda () pending)))
+     (add! 1 (hash) 'barracks #t)
+     (add! 2 (hash) 'barracks #f)
+     (add! 3 (hash 'in-transit? #t) 'factory #t)
+     (check-true (blocked?))
+     (check-true (airborne? 'factory))
+     (add! 4 (hash) 'barracks #t)
+     (check-false (blocked?))
+     (check-false (airborne? 'barracks))
+     (set! pending '(4))
+     (check-true (airborne? 'barracks))
+     (check-true (blocked?))
+     (set! pending '())
+     (check-false (blocked?)))
    (test-case "Only relocatable parents may plan around a blocked pad"
      (define b (u 2 'barracks 53.5 40.5))
      (define grids (hash 'pathing-ref (lambda (x y) 1) 'placement-ref (lambda (x y) 0)))

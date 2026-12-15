@@ -68,7 +68,7 @@
  terran-addon-pad-pos
  terran-addon-pad-aabb
  terran-addon-pad-clear?
- make-terran-addon-checks
+ make-terran-addon-checks make-terran-lift-checks
  footprint-on-creep?
  extract-simcity-creep-ref
  footprint-free-of-creep?
@@ -4168,6 +4168,37 @@
 ;; A blocked facility can still train units. Offer its add-on slot to the
 ;; planner only when it can relocate or the pad is clear. Pending lifts and
 ;; posture can change during execution, so only pad results carry over.
+;; Record each facility during the existing tag-index pass. New lift orders
+;; can arrive later in this same step, so read pending IDs at decision time.
+(define (make-terran-lift-checks pending-ids)
+  (define families (make-hasheqv))
+  (define flying (make-hasheq))
+  (define ready-barracks (make-hasheqv))
+  (define moving-barracks? #f)
+  (define (record! tag b sym ready?)
+    (define family (and (symbol? sym) (sc2-canonical-structure-sym sym)))
+    (when (memq family '(barracks factory starport))
+      (hash-set! families tag family)
+      (define moving?
+        (or (eq? (hash-ref b 'in-transit? #f) #t)
+            (eq? (hash-ref b 'flying? #f) #t)
+            (eq? (hash-ref b 'is-flying #f) #t)
+            (memq sym '(barracks-flying factory-flying starport-flying))))
+      (when moving? (hash-set! flying family #t))
+      (when (and ready? (eq? family 'barracks))
+        (hash-set! ready-barracks tag #t)
+        (when moving? (set! moving-barracks? #t)))))
+  (define (airborne? family)
+    (or (hash-ref flying family #f)
+        (for/or ([tag (in-list (pending-ids))])
+          (eq? family (hash-ref families tag #f)))))
+  (define (floor-blocked?)
+    ;; pro-data: keep at least one ready Barracks grounded and move at most one at a time.
+    (or (<= (hash-count ready-barracks) 1)
+        moving-barracks?
+        (for/or ([tag (in-list (pending-ids))]) (hash-has-key? ready-barracks tag))))
+  (values record! airborne? floor-blocked?))
+
 (define (make-terran-addon-checks obs map-grids under-siege? defending? airborne? rax-floor-blocked?)
   (define pads (make-hasheq))
   (define planning-blocks (make-hasheq))

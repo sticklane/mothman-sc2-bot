@@ -6509,10 +6509,6 @@
 
   (unless skip-bo?
     (define bldg-by-tag (make-hasheqv))
-    (for ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
-      (define bid (hash-ref b 'id 0)) ; physics: 0 null tag
-      (when (> bid 0) (hash-set! bldg-by-tag bid b))) ; physics: positive building tag
-
     (define (bldg-order-cnt b)
       (define oc (hash-ref b 'order-count #f))
       (cond
@@ -6526,27 +6522,14 @@
            (not (eq? (hash-ref b 'flying? #f) #t))
            (not (eq? (hash-ref b 'is-flying #f) #t))))
 
-    (define (terran-bldg-airborne-or-pending? b)
-      (define bid0 (hash-ref b 'id 0)) ; physics: 0 null tag
-      (or (memv bid0 pending-terran-lift-bids)
-          (eq? (hash-ref b 'in-transit? #f) #t)
-          (eq? (hash-ref b 'flying? #f) #t)
-          (eq? (hash-ref b 'is-flying #f) #t)
-          (memq (unit-type-sym b) '(barracks-flying factory-flying starport-flying))))
-    (define (terran-fam-airborne? fam)
-      (for/or ([b (in-list ally-bldgs)] #:when (hash? b))
-        (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
-             (eq? (fast-canonical-structure-sym (unit-type-sym b)) fam)
-             (terran-bldg-airborne-or-pending? b))))
-    (define (terran-rax-floor-blocked?)
-      (let-values ([(tot gnd)
-                    (for/fold ([t 0] [g 0]) ([b (in-list ally-bldgs)] #:when (hash? b))
-                      (if (and (> (hash-ref b 'id 0) 0) ; physics: positive building tag
-                               (bldg-ready? b)
-                               (eq? (fast-canonical-structure-sym (unit-type-sym b)) 'barracks))
-                          (values (+ t 1) (if (terran-bldg-airborne-or-pending? b) g (+ g 1)))
-                          (values t g)))])
-        (or (<= gnd 1) (< (- gnd 1) (max 1 (- tot 1)))))) ; pro-data: keep >=max(1, total-rax - 1) Barracks grounded
+    (define-values (index-facility! terran-fam-airborne? terran-rax-floor-blocked?)
+      (placement:make-terran-lift-checks (lambda () pending-terran-lift-bids)))
+    (for ([b (in-list non-tumor-ally-bldgs)] #:when (hash? b))
+      (define bid (hash-ref b 'id 0)) ; physics: 0 null tag
+      (when (> bid 0) ; physics: positive building tag
+        (hash-set! bldg-by-tag bid b)
+        (when (eq? race 'Terran)
+          (index-facility! bid b (unit-type-sym b) (bldg-ready? b)))))
     (define-values (addon-slot-open? addon-pad-clear? forbid-addon-lift?)
       (placement:make-terran-addon-checks
        obs map-grids (fp-enemy-near-th-26? step-fp)
