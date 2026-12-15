@@ -218,8 +218,13 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
         self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
-        self.assertEqual(len(specs), 303)
+        self.assertEqual(len(specs), 304)
         self.assertEqual(sum(1 for s in specs if s.fast_core), 115)
+
+        raid = next(s for s in specs if s.id == "sc2-det-tvz-scan-burrowed-lurkers")
+        self.assertEqual(raid.expected_abilities, [399])
+        self.assertEqual(raid.p1_energy["orbital-command"], 55.0)
+        self.assertTrue(raid.origin_match_id)
 
         # Verify Loop 79 Locust unit registration (free spawned ground + flying)
         self.assertEqual(self.arena.UNIT_IDS["locust"], 489)

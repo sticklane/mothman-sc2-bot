@@ -20,6 +20,7 @@
          "tactics-types.rkt"
          "order-ledger.rkt"
          "air-cover.rkt"
+         (only-in "emergency-scan.rkt" spine-scan-point)
          "concave-positioning.rkt"
          "pro-spellcaster-micro.rkt"
          "unit-mode-micro.rkt"
@@ -3512,6 +3513,8 @@
                    (define sh (if (fp-entry? se) (fp-entry-unit se) se))
                    (define ssym (uh-sym sh))
                    (and (hash? sh)
+                        (not (eq? (hash-ref sh 'detected? #f) #t))
+                        (not (eqv? (hash-ref sh 'cloak 0) 2)) ; sc2-constant: CloakedDetected
                         (not (memq ssym '(creep-tumor creep-tumor-burrowed creep-tumor-queen)))
                         (or (eqv? (hash-ref sh 'cloak 0) 1)
                             (eq? (hash-ref sh 'burrowed #f) #t)
@@ -3535,6 +3538,19 @@
                                (point-in-budget-viewport? budget sx sy)
                                (> (- frame (hash-ref mode-last-ht0 cell-key -9999)) 224) ; physics: 10.0s (224f) active scan reveal duration
                                (list sx sy cell-key))))))
+            (let ([impact (spine-scan-point fp effects frame mode-last-ht0)])
+              (and impact
+                   (if (point-in-budget-viewport? budget (car impact) (cdr impact))
+                       (list (car impact) (cdr impact) 'spine-scan)
+                       (begin
+                         (hash-update! mode-last-ht0 'step-camera-requests
+                                       (lambda (requests)
+                                         (cons (camera-salience-request
+                                                'home-defense (car impact) (cdr impact)
+                                                1.06 #t 12) ; governor-param: emergency detection glance
+                                               requests))
+                                       '())
+                         #f))))
             ;; Uphill fog-snapshot structure scan when ground vanguard / SiegeTankSieged sits <=14.5t
             ;; from a display-type=2 enemy structure with 0 live visible enemies in range for >=112f (240f area cd),
             ;; plus endgame hidden-base sweep scan when 0 live-visible enemy structures exist (frame >= 12000, OC >= 75e).

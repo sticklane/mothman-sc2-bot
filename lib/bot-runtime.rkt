@@ -75,6 +75,8 @@
          "macro/proxy-dispatch.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
          "tactics/expansion-recon.rkt"
+         "tactics/emergency-scan.rkt"
+         (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
          (prefix-in sb2: (only-in "fairplay/selection-batcher.rkt"
@@ -16727,30 +16729,6 @@
   (define stage5-last-adv-f
     (let ([v (hash-ref stage5-l2s 'v2-last-advance-scan-frame -9999)])
       (if (< frame v) -9999 v)))
-  (define stage5-ally-dets (frame-perception-ally-detectors step-fp))
-  (define stage5-enemy-stealth (frame-perception-enemy-cloaked-or-burrowed step-fp))
-  (define (tactical-scan-active-cloak-or-nuke? tx ty)
-    (or (and nuke-alert-active? (pair? active-nuke-pts))
-        (for/or ([np (in-list active-nuke-pts)])
-          (<= (fast-dist2d tx ty (car np) (cdr np)) 16.0)) ; physics: <=16.0t Nuke Ghost approach scan envelope
-        (for/or ([se (in-list stage5-enemy-stealth)])
-          (define sh (if (hash? se) se #f))
-          (and sh
-               (not (memq (unit-type-sym sh) '(creep-tumor creep-tumor-burrowed creep-tumor-queen larva)))
-               (or (eqv? (hash-ref sh 'cloak 0) 1)
-                   (eq? (hash-ref sh 'cloaked? #f) #t)
-                   (eq? (hash-ref sh 'burrowed #f) #t)
-                   (eq? (hash-ref sh 'burrowed? #f) #t)
-                   (eq? (hash-ref sh 'is-burrowed #f) #t))
-               (not (eq? (hash-ref sh 'detected? #f) #t))
-               (let ([sx (exact->inexact (hash-ref sh 'x -999.0))]
-                     [sy (exact->inexact (hash-ref sh 'y -999.0))])
-                 (and (<= (fast-dist2d tx ty sx sy) 14.0) ; physics: <=14.0t Scanner Sweep reveal radius around stealth unit
-                      (not (for/or ([d (in-list stage5-ally-dets)] #:when (hash? d))
-                             (<= (fast-dist2d sx sy
-                                              (exact->inexact (hash-ref d 'x -999.0))
-                                              (exact->inexact (hash-ref d 'y -999.0)))
-                                 10.5))))))))) ; physics: 11.0t detector aura minus 0.5t margin
   (define raw-tactical-scans
     (filter (lambda (ic) (= (fp2:intent-cmd-ability-id ic) 399)) tactical-intents)) ; physics: 399 = SCANNER_SWEEP
   (define urgent-tactical-scans
@@ -16760,7 +16738,7 @@
          (define tx (exact->inexact (or (fp2:intent-cmd-target-x ic) 0.0)))
          (define ty (exact->inexact (or (fp2:intent-cmd-target-y ic) 0.0)))
          (cond
-           [(tactical-scan-active-cloak-or-nuke? tx ty)
+           [(emergency-scan? step-fp step-effects-tac nuke-alert-active? active-nuke-pts tx ty)
             #t] ; W52-P1-4: Active cloaked/burrowed threat or Nuke ALWAYS scans immediately!
            [nc-admitted? #f]
            [else
@@ -16872,10 +16850,18 @@
                     (fp2:intent-cmd-target-x ic)
                     (fp2:intent-cmd-target-y ic))))
             macro-intents))
+  ;; Each MULE order has one Orbital before command batching. Keep the
+  ;; other Orbitals working while a tactical scan uses this one.
   (define rem-macro-intents
-    (if (null? urgent-macro-scans)
+    (if (and (null? urgent-macro-scans) (null? urgent-tactical-scans))
         macro-intents
-        (filter (lambda (ic) (not (memq ic urgent-macro-scans))) macro-intents)))
+        (for/list ([ic (in-list macro-intents)]
+                   #:unless (or (memq ic urgent-macro-scans)
+                                (and (= (fp2:intent-cmd-ability-id ic) 171) ; sc2-constant: CallDownMULE
+                                     (for*/or ([scan (in-list urgent-tactical-scans)]
+                                               [tag (in-list (fp2:intent-cmd-unit-tags scan))])
+                                       (memv tag (fp2:intent-cmd-unit-tags ic))))))
+          ic)))
   (define (strip-nuke-evac-tags ilist)
     (if (set-empty? evacuated-nuke-tag-set)
         ilist
@@ -17226,6 +17212,13 @@
   ;; Closed-Loop Wire Confirmation: Commit tactics ledger, worker saturation latches,
   ;; construction lifecycle / mineral escrow, halted-resume debounce, scout latch, and
   ;; scan cooldown STRICTLY for `(actor-tag . ability-id)` pairs present in `emitted-sigs`!
+  (when (eq? race 'Terran)
+    (for ([cmd (in-list (fp2:fairplay-step-result-wire-unit-commands fp-res))]
+          #:when (= (fp2:fairplay-unit-cmd-ability-id cmd) 399)) ; sc2-constant: Scanner Sweep
+      (record-reveal-scan!
+       (squad-ability-state-mode-last-frame-ht
+        (t2:tactics-engine-state-ability-state (rt-tactics-engine-state rt)))
+       frame (fp2:fairplay-unit-cmd-target-x cmd) (fp2:fairplay-unit-cmd-target-y cmd))))
   (define emitted-sigs (fp2:fairplay-step-result-emitted-cmd-sigs fp-res))
   (t2:record-batches-in-order-ledger!
    oledger
