@@ -38,7 +38,10 @@
    [(and (enemy-1base-double-gas?)
          (not (started? roach-warren))) ; pro-data: pre-Warren 1-base 2-gas tech pivots to macro Lair/AA
     -> ZvT-16-HATCH-MACRO]
-   [(and (time>= 135.0) (not (natural-safe?))) ; pro-data: >= 2:15 home breach shifts to rush defense
+   ;; A scout can contest the natural by itself. Leave local harassment to
+   ;; the Queens and Zerglings unless there is also evidence of a rush.
+   [(and (time>= 135.0) (not (natural-safe?))
+         (or (< total-bases 2) (enemy-rush-detected?)))
     -> (abort-to-handoff #:posture defend-rush)])
 
   #:handoff

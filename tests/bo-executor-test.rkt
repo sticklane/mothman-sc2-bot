@@ -786,6 +786,71 @@
 ;; Wave 66 Lane W66-P0-2: vc Premature-Bailout Horizon + Post-Commit Hold + Live
 ;; Playbook Rotation Tests
 ;; =============================================================================
+(test-case "A lone Reaper at a nearly finished natural should draw local defense and preserve the Roach timing"
+  (define (new-game)
+    (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t
+                           #:cheese-profile 'zvt-26d-roach-ravager-bust))
+  (define (opening f enemies #:proxy? [proxy? #f] #:nat? [nat? #t])
+    (define (unit id type x y [progress 1.0])
+      (mk-fp-unit id type x y #:bp progress))
+    (hasheq 'frame f 'race 'Zerg 'enemy-race 'Terran
+            'base-x 33.0 'base-y 138.0 'natural-x 31.0 'natural-y 113.0
+            'enemy-x 142.0 'enemy-y 33.0 'enemy-natural-x 144.0 'enemy-natural-y 58.0
+            'minerals 230 'gas 85 'supply-used 21 'supply-cap 30
+            'ally-buildings
+            (append (list (unit 1 'hatchery 33.0 138.0) (unit 2 'spawning-pool 30.0 134.0)
+                          (unit 3 'extractor 26.0 135.0))
+                    (if nat? (list (unit 4 'hatchery 31.0 113.0 (if (< f 3142) 0.98 1.0))) '()))
+            'ally-units
+            (append (for/list ([i (in-range 21)])
+                      (unit (+ 30 i) 'drone (+ 31.0 (* 0.3 i)) 140.0))
+                    (list (unit 10 'overlord 138.0 40.0) (unit 11 'overlord 60.0 120.0)
+                          (unit 12 'larva 32.0 137.0) (unit 13 'larva 34.0 137.0)))
+            'mineral-patches
+            (for/list ([i (in-range 8)])
+              (hasheq 'id (+ 200 i) 'type 'mineral-field 'x (+ 31.0 (* 0.8 i))
+                      'y 143.0 'minerals 1500))
+            'enemy-buildings
+            (append (list (unit 70 'orbital-command 142.0 33.0)
+                          (unit 71 'barracks 131.0 47.0) (unit 72 'refinery 149.0 36.0))
+                    (if proxy? (list (unit 73 'bunker 34.0 110.0)) '()))
+            'enemy-units
+            (for/list ([sym enemies] [i (in-naturals)])
+              (unit (+ 80 i) sym (+ 32.0 (* 0.5 i)) 108.0))))
+  (define (start)
+    (define rt (new-game))
+    (void (step-live-bot-runtime! rt (opening 3080 '())))
+    rt)
+  (define rt (start))
+  (define actions
+    (hash-ref (step-live-bot-runtime! rt (opening 3120 '(reaper))) 'actions))
+  (check-equal? (rt-cheese-phase rt) 'build)
+  (for ([target '(queen zergling)])
+    (check-true (for/or ([a actions])
+                  (and (eq? (car a) 'train-unit) (eq? (caddr a) target)))
+                (format "Defend the natural with ~a" target)))
+  (void (step-live-bot-runtime! rt (opening 3152 '(reaper))))
+  (void (step-live-bot-runtime! rt (opening 3600 '())))
+  (check-equal? (rt-cheese-phase rt) 'build)
+  (define ready (opening 6000 '()))
+  (define wave
+    (append (for/list ([i (in-range 8)]) (mk-fp-unit (+ 300 i) 'roach (+ 45.0 i) 100.0))
+            (for/list ([i (in-range 4)]) (mk-fp-unit (+ 320 i) 'ravager (+ 45.0 i) 101.0))))
+  (void (step-live-bot-runtime!
+         rt (hash-set* ready
+                       'supply-used 49 'supply-cap 62
+                       'ally-units (append wave (hash-ref ready 'ally-units))
+                       'ally-buildings (cons (mk-fp-unit 350 'roach-warren 35.0 139.0)
+                                             (hash-ref ready 'ally-buildings)))))
+  (check-equal? (rt-cheese-phase rt) 'commit)
+  (for ([danger (list (opening 3120 '(reaper reaper))
+                      (opening 3120 '(reaper) #:proxy? #t)
+                      (opening 3120 '(reaper) #:nat? #f)
+                      (opening 3120 (make-list 8 'scv)))])
+    (define threatened (start))
+    (void (step-live-bot-runtime! threatened danger))
+    (check-equal? (rt-cheese-phase threatened) 'fallback)))
+
 (test-case "W66-P0-2: zvt-26d-roach-ravager-bust survives past 255s (multi-tick), enters 'commit on Ravager wave, and graduates cleanly past spec-hit-min-sec+40s"
   (define rt-z26 (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvt-26d-roach-ravager-bust))
   (define mps-z26
