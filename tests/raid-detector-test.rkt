@@ -1,0 +1,84 @@
+#lang racket/base
+
+(require racket/list racket/match racket/math "../lib/bot-runtime.rkt")
+
+;; Two staffed bases on a flat map. Give the bot exactly enough for one
+;; detector and check the actual build action after normal camera arbitration.
+(define grids
+  (hash 'width 168 'height 168 'pathing-grid (make-bytes (* 168 168) 1)
+        'placement-grid (make-bytes (* 168 168) 1)
+        'terrain-height (make-bytes (* 168 168) 120)))
+
+(define (unit id type x y [progress 1.0])
+  (hash 'id id 'type type 'x x 'y y 'hp 100.0 'max-hp 100.0
+        'display-type 1 'build-progress progress 'powered? #t 'order-count 0))
+
+(define (patches start x dir)
+  (for/list ([i (in-range 8)])
+    (define offset (* (- i 3.5) 0.9))
+    (hash 'id (+ start i) 'x (+ x (* dir (+ 4.6 offset)))
+          'y (+ 27.9 offset) 'mineral-contents 1500)))
+
+(define (run spec where [threat 'banshee])
+  (match-define (list race worker th tech detector cost) spec)
+  (define rt (make-live-bot-runtime #:race race))
+  (define units
+    (for/list ([i (in-range 24)])
+      (unit (+ 10 i) worker (if (< i 12) 30.0 55.0) (+ 30.0 (* 0.3 (modulo i 12))))))
+  (define buildings
+    (append
+     (list (unit 201 th 32.5 32.5) (unit 202 th 56.5 32.5))
+     (case race
+       [(Terran) (list (unit 203 'barracks 40.5 36.5) (unit 204 'supply-depot 34.0 37.0)
+                       (unit 206 'factory 38.5 30.5))]
+       [(Protoss) (cons (unit 204 'pylon 31.0 25.0)
+                        (if (eq? where 'unpowered) '() (list (unit 205 'pylon 57.0 25.0))))]
+       [else '()])
+     (if (eq? where 'underway) (list (unit 208 detector 54.0 39.0 0.4)) '())
+     (if (eq? where 'no-tech) '() (list (unit 207 tech 36.0 38.0)))))
+  (define raider
+    (hash-set* (unit 901 threat (case where [(remote) 120.0] [(main) 34.0] [else 54.0]) 32.5)
+               'flying? (eq? threat 'banshee) 'hallucination? (eq? where 'illusion)
+               'display-type (if (eq? where 'snapshot) 2 1)
+               'cloak (if (eq? threat 'marine) 3 2)))
+  (define obs
+    (hash 'race race 'enemy-race (if (eq? threat 'dark-templar) 'Protoss 'Terran)
+          'live-obs? #t 'live-game? #t 'mineral-harvesters 24 'gas-harvesters 0
+          'minerals (if (eq? where 'short) (sub1 cost) cost) 'gas 100
+          'supply-used 34 'supply-cap 62 'map-grids grids
+          'ally-units units 'ally-buildings buildings 'enemy-units (list raider) 'enemy-buildings '()
+          'base-x 32.5 'base-y 32.5 'nat-x 56.5 'nat-y 32.5
+          'natural-x 56.5 'natural-y 32.5 'enemy-x 140.0 'enemy-y 120.0
+          'mineral-patches (append (patches 90000 32.5 -1) (patches 90050 56.5 1))
+          'expansion-pads '((56.5 . 32.5) (86.5 . 32.5)) 'map-width 168 'map-height 168))
+  (define first (step-live-bot-runtime! rt (hash-set obs 'frame 5800)))
+  (define summary (hash-ref (hash-ref first 'telemetry) 'priority-summary))
+  (define planned (hash-ref summary 'scheduled-ids))
+  (define urgent? (and (memq where '(main natural)) (not (eq? threat 'marine))))
+  (unless (if urgent? (equal? planned (list detector)) (not (memq detector planned)))
+    (error 'raid-detector "~a ~a ~a unexpected first budget ~a" race where threat planned))
+  (when (and (eq? where 'short) (not (eq? (hash-ref summary 'saving-for) detector)))
+    (error 'raid-detector "~a did not save for ~a" race detector))
+  (for*/first ([frame '(5800 5804 5808 5812)]
+               [act (in-list (hash-ref (if (= frame 5800) first
+                                          (step-live-bot-runtime! rt (hash-set obs 'frame frame))) 'actions))]
+               #:when (and (memq (car act) '(build build-structure)) (eq? (cadr act) detector)))
+    act))
+
+(for ([spec '((Terran scv orbital-command engineering-bay missile-turret 100)
+              (Protoss probe nexus forge photon-cannon 150)
+              (Zerg drone hatchery spawning-pool spore-crawler 75))])
+  (for* ([where '(main natural)] [threat '(banshee dark-templar)])
+    (define action (run spec where threat))
+    (define main? (eq? where 'main))
+    (define (near? x y radius)
+      (and action (<= (+ (sqr (- x (caddr action))) (sqr (- y (cadddr action)))) (sqr radius))))
+    (unless (and (near? (if main? 27.9 61.1) 27.9 11.0)
+                 (or (not (eq? (car spec) 'Protoss)) (near? (if main? 31.0 57.0) 25.0 6.5)))
+      (error 'raid-detector "~a ~a ~a failed coverage or power check, got ~a" (car spec) where threat action)))
+  (for ([where '(remote no-tech underway short illusion snapshot)])
+    (when (run spec where) (error 'raid-detector "unexpected ~a build for ~a" (car spec) where)))
+  (when (or (run spec 'natural 'marine)
+            (and (eq? (car spec) 'Protoss) (run spec 'unpowered)))
+    (error 'raid-detector "unexpected ~a response without a threat or power" (car spec))))
+(displayln "Raid detector checks passed for Terran, Protoss and Zerg")

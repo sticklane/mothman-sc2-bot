@@ -97,7 +97,11 @@
   (define slot (ledger-request-producer-slot req))
   (define dirs (and (hash? directives-by-sym) (hash-ref directives-by-sym sym #f)))
   (define placement
-    (if dirs (bo-step-directives-placement dirs) 'auto))
+    ;; Keep the solver centered on the attacked mineral line. Auto placement
+    ;; can re-center a natural's hint on the main or choose a different base.
+    (cond [(eq? (ledger-request-reason req) 'first-raid-detector) 'mineral-line]
+          [dirs (bo-step-directives-placement dirs)]
+          [else 'auto]))
   (define chrono?
     (and dirs (bo-step-directives-chrono? dirs) #t))
   (define kind
@@ -954,6 +958,8 @@
                         #:reaper-expand? (and (not real-home-threat?)
                                               (not (macro-engine-state-bo-handoff-active? st))
                                               (reaper-expand-window? cur-pb bo-world bo-scouts scouted-eb-eng)))
+
+  (schedule-first-raid-detector! ledger input)
 
   ;; Stage 2: Declarative Build-Order Executor
   (define bo-out

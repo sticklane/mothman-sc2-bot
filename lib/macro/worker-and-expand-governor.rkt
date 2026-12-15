@@ -55,6 +55,7 @@
          worker-expand-plan-confirm-scout-priority
          worker-expand-plan-early-survival-deficit?
          worker-expand-plan-holding-third?
+         schedule-first-raid-detector!
          schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
@@ -5049,6 +5050,53 @@
                           'worker-saturation))
         (define committed (ledger-try-commit! ledger req))
         (if committed (ledger-request-count committed) 0)])]))
+
+;; A raid at a mineral line is time critical. Fund the first static detector
+;; at the threatened base before discretionary opening and gas commitments.
+;; The normal per-base planner handles scouting evidence and follow-up sites.
+(define (schedule-first-raid-detector! ledger input)
+  (define fp (macro-step-input-perception input))
+  (define race (macro-step-input-race input))
+  (define tower (race-static-aa-sym race))
+  (when (and (frame-perception? fp)
+             (fp-enemy-near-th-14? fp)
+             (pair? (frame-perception-ally-workers fp))
+             (positive? (count-equivalent-units (macro-step-input-unit-counts input) (race-worker-sym race)))
+             (zero? (count-equivalent-structures (macro-step-input-total-bldg-counts input) tower))
+             (tech-prereqs-ready? tower (macro-step-input-ready-bldg-counts input)
+                                  (macro-step-input-unit-counts input)
+                                  (macro-step-input-researched-upgrades input)))
+    (define (raider? e _d2)
+      (and (not (fp-entry-hallucination? e))
+           (not (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 2)) ; sc2-constant: exclude fog snapshots
+           (memq (fp-entry-sym e) '(banshee dark-templar widow-mine-burrowed lurker-burrowed))))
+    (define allies (frame-perception-ally-all-grid fp))
+    (define site
+      (for/or ([th (in-list (frame-perception-ally-ths fp))]
+               #:when (and (hash? th)
+                           (not (hash-ref th 'flying? #f))
+                           (not (hash-ref th 'is-flying #f))
+                           (>= (hash-ref th 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)))
+        (define x (hash-ref th 'x #f))
+        (define y (hash-ref th 'y #f))
+        (and (real? x) (real? y)
+             (fp-grid-ormap-within (frame-perception-enemy-all-grid fp) x y 14.0 raider?) ; physics: inner TH perimeter
+             (or (not (eq? race 'Protoss))
+                 (fp-grid-ormap-within
+                  allies x y 10.0 ; physics: same local power check as per-base static defense
+                  (lambda (e _d2)
+                    (and (memq (fp-entry-sym e) '(pylon warp-prism-phasing))
+                         (fp-entry-ready-ally? e)))))
+             (cons (exact->inexact x) (exact->inexact y)))))
+    (when site
+      (define node (lookup-sc2-tech-node tower))
+      (define req
+        (ledger-request tower 'worker-expand 'T0-survival 'build
+                        (sc2-tech-node-min-cost node) (sc2-tech-node-gas-cost node)
+                        0 'worker (tech-node-slot-duration-sec node) 1 site 'first-raid-detector))
+      (unless (ledger-try-commit! ledger req)
+        (ledger-reserve! ledger req)))))
+
 
 ;; =============================================================================
 ;; W65-P0-2: Midgame Per-Base Anti-Drop & Anti-Banshee Mineral-Line Static Defense
