@@ -15,6 +15,8 @@ from statistics import median
 
 from decision_mining import connect, contact_type, ingest
 from decision_pairs import attackers, compare, grade
+from decision_recovery import publish as publish_recovery
+from decision_recovery import training_cases
 from decision_risk import train
 from play_library import DRILLS, OFFENSE
 from play_review import BASE, FPS, encode, save
@@ -278,7 +280,52 @@ def pressure_groups(db, templates):
     )
 
 
-def practice(db, folder, catalog):
+def add_recovery(picks, templates, recoveries):
+    """Retain contact evidence separately when a drill covers both decisions."""
+    extra = {
+        ("TvZ", "Roach"): "sc2-def-rd27-tvz-roach-scv-recovery",
+        ("TvT", "SiegeTankSieged"): "sc2-def-rd28-tvt-siege-scv-recovery",
+    }
+    for (match, killer, phase, other), games in training_cases(recoveries):
+        ids = list(drill_ids(templates, match, "defend", killer, phase))
+        scenario = extra.get((match, killer))
+        if phase == "later" and scenario in templates:
+            ids.append(scenario)
+        example = games[0]
+        for name in ids:
+            item = picks.setdefault(
+                name,
+                {
+                    "match": match,
+                    "threat": killer,
+                    "role": "defend",
+                    "phase": phase,
+                    "parallel": list(other),
+                    "games": len(games),
+                    "example": [example["sha"], example["side"], example["hit"]],
+                    "refs": [[h, s, t, i] for h, s, i, t, *_ in example["refs"]],
+                },
+            )
+            item.setdefault("recovery", []).append(
+                {
+                    "parallel": list(other),
+                    "games": [
+                        [
+                            v["sha"],
+                            v["side"],
+                            v["seq"],
+                            v["hit"],
+                            v["lost"],
+                            v["median"],
+                            v["refs"],
+                        ]
+                        for v in games
+                    ],
+                }
+            )
+
+
+def practice(db, folder, catalog, recoveries=()):
     # One vote per game. Holdouts, self-play and incomplete windows cannot vote.
     rows = db.execute("""select sha,side,seq,tick,matchup,role,threat,result,gap,refs,outcome
        from pairs join cases using(sha,side,seq) join sides using(sha,side)
@@ -313,6 +360,7 @@ def practice(db, folder, catalog):
                 },
             )
     save(folder / "parallel.json", encode(concurrent))
+    add_recovery(picks, templates, recoveries)
     for (match, role, threat, phase), games in sorted(
         groups.items(), key=lambda x: -len(x[1])
     ):
@@ -529,10 +577,18 @@ def refresh_locked(out, folder, force=False):
             or updates
             or matches
             or not (folder / "review.js").exists()
+            or not (folder / "recovery.js").exists()
+            or not (folder / "recovery.html").exists()
+            or any(
+                (folder / "recovery.js").stat().st_mtime_ns
+                < Path(__file__).with_name(name).stat().st_mtime_ns
+                for name in ("decision_recovery.py", "decision_recovery.html")
+            )
             or (folder / "review.js").stat().st_mtime_ns
             < Path(__file__).stat().st_mtime_ns
         ):
-            queue = practice(db, folder, CATALOG)
+            recoveries = publish_recovery(db, out, folder)
+            queue = practice(db, folder, CATALOG, recoveries)
             logs = diagnostics(out, db)
             stats = report(db)
             try:

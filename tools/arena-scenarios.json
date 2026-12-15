@@ -17528,6 +17528,51 @@
         ["queen", 1, 2.8, 0]
       ],
       "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd27-tvz-roach-scv-recovery",
+      "our_race": "Terran",
+      "enemy_race": "Zerg",
+      "description": "Keep SCVs alive and mining as five Roaches reach a lightly defended mineral line.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "roach-pressure"],
+      "p1_units": [
+        ["scv", 16, -3.2, 0],
+        ["marine", 2, 2.6, -1],
+        ["marauder", 1, 3, 1],
+        ["siege-tank", 1, 1.5, 2]
+      ],
+      "p2_units": [["roach", 5, 9.5, 0]],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd28-tvt-siege-scv-recovery",
+      "our_race": "Terran",
+      "enemy_race": "Terran",
+      "description": "Protect mining SCVs from a sieged tank with a Marine spotter while the local defense closes in.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": ["mineral-defense-uptime", "siege-pressure"],
+      "p1_units": [
+        ["scv", 16, -3.2, 0],
+        ["marine", 4, 2.6, -1],
+        ["marauder", 2, 3, 1]
+      ],
+      "p2_units": [["siege-tank-sieged", 1, 8.5, 0], ["marine", 1, 6.5, 1]],
+      "max_loops": 960
     }
   ]
 }

@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>After a worker dies · Mothman</title>
+<style>
+*{box-sizing:border-box}body{background:#0c151d;color:#e7f1f3;font:16px/1.5 system-ui;margin:auto;max-width:1240px;padding:28px 3vw 70px}
+a,b,summary{color:#86e6cb}a{text-underline-offset:4px}h1,h2,p{margin:10px 0}h1{font-size:clamp(26px,4vw,40px);line-height:1.15}
+p,small,th{color:#b7cfda}small{display:block}button,summary,select{cursor:pointer}select,button{border:1px solid #385260;border-radius:6px;color:white;background:#13232f;padding:7px;font:inherit}button:hover,button:focus,select:focus{border-color:#86e6cb}
+section,details{background:#13232f;padding:16px;border-radius:12px;margin:14px 0}
+label{display:flex;flex-direction:column;gap:4px;font-size:14px}#filters{display:flex;gap:10px;flex-wrap:wrap}
+.scroll{max-height:480px;overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}td,th{padding:8px;text-align:right;border-bottom:1px solid #294050;white-space:nowrap}th{position:sticky;top:0;background:#122534}th:first-child,td:first-child{text-align:left}tr:hover,tr.active{background:#1c3241}
+strong{color:#ffc78a}canvas{border:0;width:100%;height:auto;background:#10212d;border-radius:8px}
+#pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px}
+</style>
+<nav><a href="index.html">All decisions</a> · <a href="../../dashboard.html">Evaluation</a> · <a href="#cases">Find a replay</a></nav>
+<h1>After a worker dies, can we stop the losses?</h1>
+<p id="summary"></p><section id="scope"></section>
+<details><summary>How the comparison works</summary>
+<p>The clock starts on the first confirmed worker death at this site during a defense. We count additional workers killed at that site over the next ten seconds. We exclude deaths on the starting tick and incomplete follow-ups. Deaths go to one nearby base and follow-ups at a site never overlap.</p>
+<p>We require three distinct pro training games with the same matchup, base type, recorded killer and number of workers killed on the starting tick. We also match recent local deaths in the previous 30 seconds, grouping three or more together. We prefer similar game times and recent references. Different game builds and army sizes can affect results.</p>
+<p>We match the other kinds of combat contact that began in the preceding 30 seconds, including the current tick. Distant matches also share the contact types more than 36 map units away. Local comparisons lack enough matching examples of other activity. A contact can end before the 30 seconds expire.</p>
+<p>The initial defense grade remains separate. The five-loss filter selects severe outcomes in the original 30-second window, so its rates cannot estimate general performance. A missing follow-up may reflect an unknown killer, an incomplete replay or no qualifying death.</p></details>
+<details><summary>Repeated shortfalls eligible for practice</summary><p>Each row requires at least three training games against outside opponents. Other activity must match. The initial killer must account for a majority of further losses and exceed the pro median. The practice planner uses available local drills for these skills.</p>
+<div class="scroll"><table><thead><tr><th>Matchup</th><th>Killer</th><th>Phase</th><th>Other activity</th><th>Games</th><th>In wins</th></tr></thead><tbody id="groups"></tbody></table></div></details>
+<h2 id="cases">Find a replay</h2><div id="filters"></div><p id="count" aria-live="polite"></p>
+<div class="scroll"><table><thead><tr><th>Replay</th><th>Match</th><th>Result</th><th>Killer</th><th>Site</th><th>Other activity</th><th>Lost</th><th>Pro median</th><th>Evidence</th></tr></thead><tbody id="items"></tbody></table></div>
+<section id="review" hidden><h2 id="caption"></h2><p id="detail"></p><button id="play">Play</button> <input id="offset" aria-label="Time relative to first loss" type="range" min="-112" max="223" value="0" style="width:60%"> <span id="clock"></span>
+<p>Both replays start at the first recorded loss. Green shows the defender, orange the opponent. Dots show each unit’s last tracker sample within 10.7 seconds. Squares mark building sites. Crosses show deaths since five seconds before the loss. Nearby deaths can belong to another base.</p><div id="pair">
+<div><p id="ours"></p><canvas width="480" height="360" id="bot" aria-label="Our defense"></canvas></div>
+<div id="peer"><select id="choice" aria-label="Pro example"></select><p id="prolink"></p><canvas width="480" height="360" id="pro" aria-label="Pro defense"></canvas></div>
+</div></section>
+<script src="recovery.js"></script><script>
+const {rows,totals}=RECOVERY, $=id=>document.getElementById(id)
+const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const time=t=>Math.floor(t/22.4/60)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
+const level=r=>r.level==='activity'?(r.other.length?'Overlap':'Isolated'):({distant:'Distant',local:'Local only',unmatched:'Unmatched'}[r.level])
+const result=r=>({1:'Win',2:'Loss'}[r.result]||'Other')
+const missing=r=>r.before&&!r.before.scored, severe=r=>missing(r)&&r.before.workers>=5
+const paired=r=>r.level!=='unmatched', same=r=>paired(r)&&r.level!=='local'
+const all=rows.filter(missing), costly=rows.filter(severe)
+function summary(data,n){
+ const a=data.filter(same),b=data.filter(r=>r.level==='local')
+ const active=a.filter(r=>r.other.length)
+ return '<b>'+a.length+' of '+n+'</b> have follow-ups with matching activity. At the first death, '+active.length+' still overlapped and '+(a.length-active.length)+' were isolated. Of the overlaps, '+active.filter(r=>r.level==='distant').length+' matched distant fights and '+active.filter(r=>r.gap>0).length+' lost more workers than the pro median. Another '+b.length+' have local examples only. '+(n-a.length-b.length)+' lack a comparison.'
+}
+$('groups').innerHTML=(RECOVERY.groups||[]).map(([m,k,p,a,n,w])=>'<tr>'+[m,k,p,a.join(' + '),n,w].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')
+$('summary').textContent=rows.filter(paired).length+' of '+rows.length+' follow-ups have pro examples across our evaluation games against outside opponents. Multiple bot revisions are included.'
+$('scope').innerHTML='<b>Overlapping defenses without an initial grade</b><p>'+summary(all,totals.missing)+'</p><strong>Of those, where we lost at least five workers</strong><p>'+summary(costly,totals.severe)+'</p>'
+const filters=[
+ ['Initial grade',['Missing, 5+ lost','Missing','All'],(r,v)=>v==='Missing'?missing(r):severe(r)],
+ ['Comparison',['All','Distant','Overlap','Isolated','Local only','Unmatched'],level],
+ ['Matchup',['All',...new Set(rows.map(r=>r.matchup).sort())],r=>r.matchup],
+ ['Result',['All','Win','Loss','Other'],result],
+ ['Split',['All','train','validation'],r=>r.split],
+ ['Outcome',['All','Worse','Tied','Better'],r=>!paired(r)?'':r.gap>0?'Worse':r.gap<0?'Better':'Tied']]
+$('filters').innerHTML=filters.map(([k,opts],i)=>'<label>'+k+'<select id="f'+i+'">'+opts.map(v=>'<option>'+esc(v)+'</option>').join('')+'</select></label>').join('')
+if(!costly.length)$('f0').value='All'
+function display(){
+ const a=rows.filter(r=>filters.every((f,i)=>{const v=$('f'+i).value;return v==='All'||(i?f[2](r)===v:f[2](r,v))})).sort((a,b)=>(b.gap??-100)-(a.gap??-100))
+ $('count').textContent=a.length+' follow-ups in '+new Set(a.map(r=>r.sha)).size+' games · '+a.filter(r=>r.gap>0).length+' worse · '+a.filter(r=>r.gap===0).length+' tied · '+a.filter(r=>r.gap<0).length+' better · '+a.filter(r=>!paired(r)).length+' unmatched'
+ $('items').innerHTML=a.map((r,i)=>'<tr><td><button data-i="'+i+'">'+esc(r.name)+' · '+time(r.hit)+'</button></td><td>'+esc(r.matchup)+'</td><td>'+result(r)+'</td><td>'+esc(r.killer)+'</td><td>'+esc(r.site)+'</td><td>'+esc(r.other.join(' + ')||'None')+'</td><td>'+(r.gap>0?'<strong>'+r.lost+'</strong>':r.lost)+'</td><td>'+(r.median??'')+'</td><td>'+level(r)+' · '+r.refs.length+'</td></tr>').join('')
+ $('review').hidden=true
+ clearClips()
+ $('items').onclick=e=>{const b=e.target.closest('button');if(!b)return
+ document.querySelector('tr.active')?.classList.remove('active');b.closest('tr').classList.add('active')
+ show(a[+b.dataset.i]);$('review').scrollIntoView({block:'start'})}
+}
+function clip(k,s,t,x,y){return '../index.html#'+[k,s,t,x,y,'defend'].join(':')}
+function show(r){
+ $('review').hidden=false
+ $('caption').textContent=r.name+' · '+r.matchup+' · '+time(r.hit)+' · '+r.split
+ $('detail').textContent=r.initial+' killed at the start by '+r.killer+'. '+r.lost+' more died over ten seconds, including '+r.credited+' to the same unit type. '+(r.before?'The initial defense window recorded '+r.before.workers+' additional worker deaths.':'')
+ const own=clip(r.sha,r.side,r.hit,r.x,r.y)
+ $('ours').innerHTML='<a target="_blank" href="'+own+'">Our replay</a> · <a href="index.html#'+r.sha+':'+r.side+':'+r.seq+'">Initial contact</a> · Build '+r.baseBuild
+ function start(){clearClips();loadClip('bot',r.sha,r.side,r.hit,r.x,r.y)}
+ $('peer').hidden=!paired(r)
+ if(!paired(r)){start();return}
+ $('choice').innerHTML=r.refs.map((v,j)=>'<option value="'+j+'">Pro '+(j+1)+' · '+v[7]+' · '+v[6]+' more lost · Build '+v[8]+'</option>').join('')
+ $('choice').onchange=()=>{const [k,s,i,t,x,y]=r.refs[+$('choice').value],url=clip(k,s,t,x,y)
+ start();loadClip('pro',k,s,t,x,y);$('prolink').innerHTML='<a target="_blank" href="'+url+'">Pro replay at '+time(t)+'</a> · <a href="index.html#'+k+':'+s+':'+i+'">Initial contact</a>'}
+ $('choice').onchange()
+}
+let generation=0, timer, frames=[]
+function clearClips(){
+ generation++
+ clearInterval(timer)
+ frames=[]
+ $('play').textContent='Play'
+ $('offset').value=0
+ $('clock').textContent=''
+ for(const id of ['bot','pro'])$(id).getContext('2d').clearRect(0,0,480,360)
+}
+const games=new Map()
+function storeGame(k,g){
+ games.set(k,g)
+ if(games.size>6)games.delete(games.keys().next().value)
+}
+function loadClip(id,k,s,t,x,y){
+ const token=generation
+ function ready(){
+  if(token!==generation)return
+  const data=games.get(k)
+  if(!data)return
+  frames.push({id,s,t,x,y,data})
+  draw()
+ }
+ if(games.has(k)){ready();return}
+ const script=document.createElement('script')
+ script.src='../'+k+'.js'
+ script.onload=()=>{ready();script.remove()}
+ script.onerror=()=>{if(token===generation)$('clock').textContent='Replay unavailable';script.remove()}
+ document.body.append(script)
+}
+function draw(){
+ const d=+$('offset').value
+ $('clock').textContent=(d>0?'+':'')+(d/22.4).toFixed(1)+'s'
+ for(const {id,s,t,x,y,data} of frames){
+  const c=$(id).getContext('2d'),now=t+d
+  c.fillStyle='#0b1821';c.fillRect(0,0,480,360)
+  c.strokeStyle='#25404e';c.beginPath();c.arc(240,180,144,0,Math.PI*2);c.stroke()
+  function mark(side,n,i,j,what){
+   const X=240+(i-x)*8,Y=180-(j-y)*8
+   const worker=/^(Drone|SCV|Probe)/.test(n)
+   c.fillStyle=c.strokeStyle=side===s?'#89f0d0':'#ffa571'
+   if(what==='site'){c.strokeRect(X-11,Y-11,22,22);c.font='12px system-ui';c.fillText(n,X+14,Y-9)}
+   else if(what==='loss'){c.lineWidth=worker?3:1;c.beginPath();c.moveTo(X-5,Y-5);c.lineTo(X+5,Y+5);c.moveTo(X+5,Y-5);c.lineTo(X-5,Y+5);c.stroke();c.lineWidth=1}
+   else{c.beginPath();c.arc(X,Y,worker?2.5:4,0,Math.PI*2);c.fill()}
+  }
+  for(const [u,p,n,i,j,,end] of data.buildings)if(u<=now&&(!end||now<end))mark(p,n,i,j,'site')
+  const latest=new Map()
+  for(const v of data.positions)if(v[0]<=now&&v[0]>now-240)latest.set(v[5],v)
+  for(const [,p,n,i,j] of latest.values())mark(p,n,i,j,'unit')
+  for(const [u,p,n,i,j] of data.kills)if(u>=t-112&&u<=now)mark(p,n,i,j,'loss')
+  c.fillStyle='#fff';c.font='15px system-ui';c.fillText(time(now),12,24)
+ }
+}
+$('offset').oninput=draw
+$('play').onclick=()=>{
+ if($('play').textContent==='Pause'){clearInterval(timer);$('play').textContent='Play';return}
+ if(+$('offset').value>=223)$('offset').value=-112
+ $('play').textContent='Pause'
+ timer=setInterval(()=>{
+  $('offset').value=Math.min(223,+$('offset').value+2)
+  draw()
+  if(+$('offset').value>=223){clearInterval(timer);$('play').textContent='Play'}
+ },90)
+}
+$('filters').onchange=display
+display()
+</script></html>
