@@ -161,6 +161,10 @@
   (for/list ([k (in-list (reverse keys-in-order))])
     (hash-ref by-key k)))
 
+;; A MULE can empty an Orbital if a full Scan will regenerate by the build's deadline.
+(define scan-recharge-frames
+  (exact-ceiling (* SC2-FASTER-FPS (/ SC2-ORBITAL-SCAN-ENERGY 0.7875)))) ; physics: Faster energy per second
+
 ;; Extracts `macro-ability-policy.rkt` decisions from `frame-perception`, `owm`, and `bo-energy-hints`.
 (define (evaluate-step-macro-abilities st input bo-front posture cloak-risk)
   (define race (macro-step-input-race input))
@@ -228,7 +232,10 @@
                 (frame-perception-ally-detectors fp)
                 (frame-perception-ally-transports fp))))
      (define hold-scan-hint?
-       (and hints (eq? (bo-energy-hints-mule-policy hints) 'hold-one-scan-on-cloak-risk)))
+       (and hints
+            (eq? (bo-energy-hints-mule-policy hints) 'hold-one-scan-on-cloak-risk)
+            (> (+ frame scan-recharge-frames)
+               (SC2-SECONDS->FRAMES (bo-energy-hints-scan-reserve-sec hints)))))
      (define cloak-known-ab? (or (>= cloak-risk 0.45) hold-scan-hint?)) ; governor-param: >= 0.45 cloak risk holds Scan energy
      (define anchors-ab (macro-step-input-anchors-xy input))
      (define nuke-alert-ab?

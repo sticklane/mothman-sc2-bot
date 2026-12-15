@@ -1087,6 +1087,50 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-dt) 'observer)
               "econ-03b: Protoss facing Dark Templar trains Observer immediately"))
 
+;; A first MULE can pay for itself while the Orbital recharges for the build's Scan.
+(let ()
+  (define (mule-tags build enemy seconds energy [threats '()] #:proxy-live? [proxy? #f])
+    (define frame (SC2-SECONDS->FRAMES seconds))
+    (define fp
+      (build-frame-perception
+       frame
+       (if proxy?
+           (list (mk-fp-unit 2 'marauder 70.0 70.0) (mk-fp-unit 3 'marauder 71.0 70.0))
+           (list (mk-fp-unit 1 'scv 32.0 33.0)))
+       (list (mk-fp-unit 101 'orbital-command 32.0 32.0 #:energy energy)
+             (mk-fp-unit 102 'supply-depot 35.0 34.0)
+             (mk-fp-unit 103 'barracks (if proxy? 108.0 38.0) 34.0))
+       threats '()
+       #:race 'Terran #:minerals 55 #:vespene 57 #:supply-used 20 #:supply-cap 23))
+    (define out
+      (step-macro-engine!
+       (make-macro-engine-state)
+       (mk-step-input #:frame frame #:race 'Terran #:enemy-race enemy
+                      #:minerals 55 #:gas 57 #:supply-used 20 #:supply-cap 23
+                      #:mineral-harvesters 16 #:gas-harvesters 3
+                      #:ready-bldgs (hasheq 'orbital-command 1 'supply-depot 1 'barracks 1)
+                      #:units (if proxy? (hasheq 'scv 16 'marauder 2) (hasheq 'scv 19 'reaper 1))
+                      #:override-playbook (lookup-playbook-by-id build)
+                      #:perception fp)))
+    (hash-ref (macro-step-output-ability-decisions out) 'allowed-mule-oc-tags))
+  (define tvp 'TvP-REAPER-FE-3RAX-STIM)
+  (define tvz 'TvZ-REAPER-FE-111-BIO-TANK)
+  (define tvt 'TvT-DOUBLE-GAS-111-RAVEN-TANK)
+  (for ([build (list tvp tvz tvt)] [enemy '(Protoss Zerg Terran)])
+    (check-equal? (mule-tags build enemy 118 50) '(101) (format "~a first Orbital" build))
+    (check-equal? (mule-tags build enemy 180 50) '() "Protect the next Scan")
+    (check-equal? (mule-tags build enemy 180 100) '(101) "Can afford both"))
+  ;; At 155s only the TvT deadline (215s) is less than one recharge away.
+  (check-equal? (mule-tags tvt 'Terran 155 50) '())
+  (check-equal? (mule-tags tvp 'Protoss 155 50) '(101))
+  (check-equal? (mule-tags tvp 'Protoss 118 50 (list (mk-fp-unit 88 'dark-templar 35.0 32.0)))
+                '() "Early cloak evidence overrides the build clock")
+  (define proxy 'tvp-proxy-2rax-marauder)
+  (check-equal? (mule-tags proxy 'Protoss 198 50 #:proxy-live? #t) '(101)
+                "The active Marauder proxy still spends immediately")
+  (check-equal? (mule-tags proxy 'Protoss 198 50) '()
+                "After the proxy fails, follow the macro build's Scan deadline"))
+
 ;; 4. econ-04: 55e Orbital Command reserves 50e Scan under cloak threat (`w10-tac-7`)
 (let ()
   (define latch (make-macro-policy-latch))
