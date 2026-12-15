@@ -40,6 +40,8 @@
 
  ;; Single-Pass Snapshot Builder
  build-frame-perception
+ fp-unit-total-hp
+ fp-unit-max-total-hp
 
  ;; Shared Spatial Grid Queries
  fp-grid-count
@@ -689,6 +691,33 @@
     [else
      (define v2 (or (hash-ref u 'shield-max #f) (hash-ref u 'max-shields #f)))
      (if v2 (fast-fl v2 0.0) 0.0)]))
+
+;; Wire records carry hull-hp separately and already include shields in
+;; both hp and max-hp. Simulation records use separate pools. Defaults
+;; are the two components of the unit profile, never combined values.
+(define (fp-unit-total-hp u [hull 0.0] [shield 0.0])
+  (cond
+    [(not (hash? u)) (fl+ hull shield)]
+    [(hash-has-key? u 'hull-hp)
+     (define total (hash-ref u 'hp #f))
+     (if (real? total)
+         (fast-fl total (fl+ hull shield))
+         (fl+ (fast-fl (hash-ref u 'hull-hp) hull) (extract-shield u)))]
+    [else
+     (fl+ (fast-fl (or (hash-ref u 'hp #f) (hash-ref u 'health #f)) hull)
+          (fast-fl (or (hash-ref u 'shield #f) (hash-ref u 'shields #f)) shield))]))
+
+(define (fp-unit-max-total-hp u [hull 0.0] [shield 0.0])
+  (cond
+    [(not (hash? u)) (fl+ hull shield)]
+    [else
+     (define maximum (or (hash-ref u 'max-hp #f) (hash-ref u 'hp-max #f)
+                         (hash-ref u 'health-max #f) (hash-ref u 'max-health #f)))
+     (if (hash-has-key? u 'hull-hp)
+         (fast-fl maximum (fl+ hull shield))
+         (fl+ (fast-fl maximum hull)
+              (fast-fl (or (hash-ref u 'max-shield #f) (hash-ref u 'shield-max #f)
+                           (hash-ref u 'max-shields #f)) shield)))]))
 
 (define (extract-build-progress u)
   (define bp (hash-ref u 'build-progress #f))

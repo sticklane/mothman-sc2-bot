@@ -138,6 +138,34 @@
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
 
+   (test-case "Health totals handle live and split pools and preserve missing-field defaults"
+     (for ([u (list (hash 'hp 1250 'hull-hp 1000 'shield 250 'max-hp 2000)
+                    (hash 'hp 1000 'shield 250 'max-hp 1000 'max-shield 1000)
+                    (hash 'health 1000 'shields 250 'health-max 1000 'max-shields 1000))])
+       (check-equal? (fp-unit-total-hp u) 1250.0)
+       (check-equal? (fp-unit-max-total-hp u 1000.0 1000.0) 2000.0))
+     (check-equal? (fp-unit-total-hp (hash 'hp 32 'hull-hp 32 'shield 0)) 32.0)
+     (check-equal? (fp-unit-total-hp (hash 'hp 10 'shield 0) 20.0 20.0) 10.0)
+     (check-equal? (fp-unit-total-hp (hash) 20.0 20.0) 40.0)
+     (check-equal? (fp-unit-max-total-hp #f 20.0 20.0) 40.0))
+
+   (test-case "Focus the same wounded Stalker or Carrier with wire and split shield fields"
+     (define shooters (for/list ([i (in-range 4)]) (mk-unit (+ 100 i) 'stalker 50 50)))
+     (for ([sym '(stalker carrier)])
+       ;; One unit has recovered some shields but still has less total health.
+       (define wounded (mk-unit 201 sym 54 51 #:hp 42 #:shield 30))
+       (define stripped (mk-unit 202 sym 54 49 #:hp 80 #:shield 0))
+       (define (wire u)
+         (hash-set* (hash-remove (hash-remove u 'max-shield) 'health)
+                    'hull-hp (hash-ref u 'hp)
+                    'hp (+ (hash-ref u 'hp) (hash-ref u 'shield))
+                    'max-hp (+ (hash-ref u 'max-hp) (hash-ref u 'max-shield))))
+       (for* ([convert (list values wire)] [foes (list (list stripped wounded) (list wounded stripped))])
+         (define fp (build-frame-perception 1200 shooters '() (map convert foes) '() #:race 'Protoss))
+         (define targets (fp-grid-query-radius (frame-perception-enemy-all-grid fp) 50.0 50.0 10.0))
+         (define focus (select-squad-focus-enemy shooters targets 50.0 50.0))
+         (check-equal? (fp-entry-tag focus) 201 (format "~a using ~a" sym (object-name convert))))))
+
    (test-case "A flanking Zergling must not turn cooling Marines back into a pack"
      (define marines
        (for*/list ([x '(-0.45 0.45)] [y '(-0.9 0.0 0.9)])

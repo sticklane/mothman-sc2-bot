@@ -1967,24 +1967,10 @@
                  (if (zero? in-rng-cnt)
                      (values best-cap best-ehp best-inrng best-dist)
                      (let* ([ep (lookup-sim-unit-profile cs0)]
-                            [hp0 (if (hash? uh)
-                                     (to-fl (or (hash-ref uh 'hp #f) (hash-ref uh 'health #f) (sim-unit-profile-max-hp ep))
-                                            (sim-unit-profile-max-hp ep))
-                                     (sim-unit-profile-max-hp ep))]
-                            [sh0 (if (hash? uh)
-                                     (to-fl (or (hash-ref uh 'shield #f) (hash-ref uh 'shields #f) (sim-unit-profile-max-shield ep))
-                                            (sim-unit-profile-max-shield ep))
-                                     (sim-unit-profile-max-shield ep))]
-                            [mhp0 (if (hash? uh)
-                                      (to-fl (or (hash-ref uh 'max-hp #f) (hash-ref uh 'health-max #f) (sim-unit-profile-max-hp ep))
-                                             (sim-unit-profile-max-hp ep))
-                                      (sim-unit-profile-max-hp ep))]
-                            [msh0 (if (hash? uh)
-                                      (to-fl (or (hash-ref uh 'max-shield #f) (hash-ref uh 'max-shields #f) (sim-unit-profile-max-shield ep))
-                                             (sim-unit-profile-max-shield ep))
-                                      (sim-unit-profile-max-shield ep))]
-                            [ehp0 (flmax 1.0 (fl+ hp0 sh0))]
-                            [mehp0 (flmax 10.0 (fl+ mhp0 msh0))]
+                            [hull (sim-unit-profile-max-hp ep)]
+                            [shield (sim-unit-profile-max-shield ep)]
+                            [ehp0 (flmax 1.0 (fp-unit-total-hp uh hull shield))]
+                            [mehp0 (flmax 10.0 (fp-unit-max-total-hp uh hull shield))]
                             [d-cen (dist2d scx scy ex0 ey0)])
                        (if (and (fl< ehp0 (fl- mehp0 0.5)) ; physics: genuinely injured capital ship (< max HP+shield)
                                 (or (fl< ehp0 (fl- best-ehp 0.5))
@@ -2078,24 +2064,10 @@
                  [(eq? csym 'autoturret) 'auto-turret]
                  [else csym]))
              (define ep (lookup-sim-unit-profile prof-sym))
-             (define hp (if (hash? u-hash)
-                            (to-fl (or (hash-ref u-hash 'hp #f) (hash-ref u-hash 'health #f) (sim-unit-profile-max-hp ep))
-                                   (sim-unit-profile-max-hp ep))
-                            (sim-unit-profile-max-hp ep)))
-             (define sh (if (hash? u-hash)
-                            (to-fl (or (hash-ref u-hash 'shield #f) (hash-ref u-hash 'shields #f) (sim-unit-profile-max-shield ep))
-                                   (sim-unit-profile-max-shield ep))
-                            (sim-unit-profile-max-shield ep)))
-             (define mhp (if (hash? u-hash)
-                             (to-fl (or (hash-ref u-hash 'max-hp #f) (hash-ref u-hash 'health-max #f) (sim-unit-profile-max-hp ep))
-                                    (sim-unit-profile-max-hp ep))
-                             (sim-unit-profile-max-hp ep)))
-             (define msh (if (hash? u-hash)
-                             (to-fl (or (hash-ref u-hash 'max-shield #f) (hash-ref u-hash 'max-shields #f) (sim-unit-profile-max-shield ep))
-                                    (sim-unit-profile-max-shield ep))
-                             (sim-unit-profile-max-shield ep)))
-             (define ehp (flmax 1.0 (fl+ hp sh)))
-             (define max-ehp (flmax 10.0 (fl+ mhp msh)))
+             (define hull (sim-unit-profile-max-hp ep))
+             (define shield (sim-unit-profile-max-shield ep))
+             (define ehp (flmax 1.0 (fp-unit-total-hp u-hash hull shield)))
+             (define max-ehp (flmax 10.0 (fp-unit-max-total-hp u-hash hull shield)))
              (define ehp-frac (clamp-fl (fl/ ehp max-ehp) 0.01 1.0))
              (define val (sim-unit-profile-value ep))
              (define g-per (sim-unit-profile-gnd-period ep))
@@ -4729,8 +4701,7 @@
   (define (ee-ehp ee)
     (define uh (fp-entry-unit ee))
     (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
-    (fl+ (if (hash? uh) (to-fl (or (hash-ref uh 'hp #f) (hash-ref uh 'health #f) (sim-unit-profile-max-hp ep)) (sim-unit-profile-max-hp ep)) (sim-unit-profile-max-hp ep))
-         (if (hash? uh) (to-fl (or (hash-ref uh 'shield #f) (hash-ref uh 'shields #f) (sim-unit-profile-max-shield ep)) (sim-unit-profile-max-shield ep)) (sim-unit-profile-max-shield ep))))
+    (fp-unit-total-hp uh (sim-unit-profile-max-hp ep) (sim-unit-profile-max-shield ep)))
   (define (same-main-plateau? ee)
     (define uh (fp-entry-unit ee))
     (define ez (and (hash? uh) (let ([zv (hash-ref uh 'z #f)]) (and (real? zv) (to-fl zv 8.0)))))
@@ -4810,9 +4781,7 @@
      (cond
        [(fl> (dist2d wcx wcy thx thy) 22.0) rem-units] ; physics: <=22.0t owned TownHall worker-defense perimeter
        [else
-        (define (w-ehp u)
-          (fl+ (to-fl (or (hash-ref u 'hp #f) (hash-ref u 'health 40.0)) 40.0) ; physics: 40.0 default worker HP
-               (to-fl (or (hash-ref u 'shield #f) (hash-ref u 'shields 0.0)) 0.0)))
+        (define (w-ehp u) (fp-unit-total-hp u 40.0)) ; physics: default worker HP
         (define gnd-es (filter (lambda (ee) (and (not (fp-entry-air? ee)) (not (fp-entry-bldg? ee)))) enemy-entries))
         (define pure-wr-drone-surround?
           (and (pair? gnd-es)
@@ -5798,10 +5767,7 @@
                                        (or (eq? (hash-ref euh 'snapshot? #f) #t)
                                            (eqv? (hash-ref euh 'display-type 1) 2)))) ; physics: 2 = SC2 fog snapshot
                              (point-in-budget-viewport? budget ex0 ey0))
-                        (let* ([ehp0 (if (hash? euh)
-                                         (fl+ (to-fl (or (hash-ref euh 'hp #f) (hash-ref euh 'health #f) 400.0) 400.0)
-                                              (to-fl (or (hash-ref euh 'shield #f) (hash-ref euh 'shields #f) 0.0) 0.0))
-                                         400.0)] ; physics: 400.0 nominal fallback structure HP
+                        (let* ([ehp0 (fp-unit-total-hp euh 400.0)] ; physics: nominal structure HP
                                [sc0 (fl+ (fl* 0.5 (dist2d scx scy ex0 ey0)) (fl* 0.02 ehp0))]) ; governor-param: distance + EHP redirect tie-break
                           (if (fl< sc0 best-sc)
                               (values ee sc0)
@@ -6234,10 +6200,8 @@
              (and fe
                   (let* ([fsym (fp-entry-sym fe)]
                          [fu (fp-entry-unit fe)]
-                         [fhp (if (hash? fu) (to-fl (hash-ref fu 'hp 100.0) 100.0) 100.0)]
-                         [fmhp (flmax 1.0 (if (hash? fu) (to-fl (hash-ref fu 'max-hp fhp) fhp) fhp))]
-                         [fsh (if (hash? fu) (to-fl (hash-ref fu 'shield 0.0) 0.0) 0.0)]
-                         [fmsh (flmax 0.0 (if (hash? fu) (to-fl (hash-ref fu 'max-shield fsh) fsh) fsh))])
+                         [fhp (fp-unit-total-hp fu 100.0)] ; physics: fallback unit HP
+                         [fmhp (flmax 1.0 (flmax fhp (fp-unit-max-total-hp fu)))])
                     (or pure-tempest-core? ; W56-P1-4: Tempests always prefer batch-attack-unit focus-fire over ground A-move
                         ling-worker
                         (and harass-worker-focus-on?
@@ -6250,7 +6214,7 @@
                                       (if (memq (uh-sym u) RANGED-AA-COHORT-SYMS) 1 0))])
                                (or (>= aa-ranged-cnt 4) ; pro-data: >=4 ranged AA cohort focuses capital ship in unison (FP8 clean)
                                    (and (> aa-ranged-cnt 0) (andmap unit-can-hit-air? core-u)))))
-                        (fl<= (fl/ (fl+ fhp fsh) (flmax 1.0 (fl+ fmhp fmsh))) 0.35))))) ; physics: <=35% EHP lethal finish
+                        (fl<= (fl/ fhp fmhp) 0.35))))) ; physics: <=35% EHP lethal finish
            (define has-splash-or-army-front?
              (or (not fe)
                  (>= (length gnd-enemies) 6) ; pro-data: >=6 ground enemies warrants 2-wing concave arc
@@ -7696,9 +7660,7 @@
          (define rec (hash-ref UNIT-PREV-EHP-TABLE ut #f))
          (when (or (not (vector? rec))
                    (>= (- frame (vector-ref rec 0)) 4)) ; physics: 4f EHP sample window detects incoming uphill shots
-           (define cur-ehp
-             (fl+ (to-fl (hash-ref u 'hp 0.0) 0.0)
-                  (to-fl (hash-ref u 'shield (hash-ref u 'shields 0.0)) 0.0)))
+           (define cur-ehp (fp-unit-total-hp u))
            (define old-ehp (if (vector? rec) (vector-ref rec 1) cur-ehp))
            (hash-set! UNIT-PREV-EHP-TABLE ut (vector frame cur-ehp old-ehp)))))
 
@@ -7707,8 +7669,7 @@
        (if (or hg-vis-u? (uh-flying? u))
            (values #f #f)
            (let* ([ut (uh-tag u)]
-                  [cur-ehp (fl+ (to-fl (hash-ref u 'hp 0.0) 0.0)
-                                (to-fl (hash-ref u 'shield (hash-ref u 'shields 0.0)) 0.0))]
+                  [cur-ehp (fp-unit-total-hp u)]
                   [rec (hash-ref UNIT-PREV-EHP-TABLE ut #f)]
                   [prev-ehp (cond
                               [(not (vector? rec)) cur-ehp]

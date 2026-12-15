@@ -1614,13 +1614,8 @@
           'lurker-den #t 'lurker-den-mp #t 'ultralisk-cavern #t))
 
 (define (unit-ehp-fraction uh)
-  (if (not (hash? uh))
-      1.0
-      (let* ([hp (to-fl (hash-ref uh 'hp 1.0) 1.0)]
-             [mhp (flmax hp (to-fl (hash-ref uh 'max-hp (hash-ref uh 'hp-max (flmax 1.0 hp))) 1.0))]
-             [sh (to-fl (hash-ref uh 'shield (hash-ref uh 'shields 0.0)) 0.0)]
-             [msh (flmax sh (to-fl (hash-ref uh 'max-shield (hash-ref uh 'shield-max sh)) 0.0))])
-        (fl/ (fl+ hp sh) (flmax 1.0 (fl+ mhp msh))))))
+  (define total (fp-unit-total-hp uh 1.0))
+  (fl/ total (flmax 1.0 (flmax total (fp-unit-max-total-hp uh)))))
 
 ;; A raiding group can see the town hall before it sees a single miner.
 ;; Approach only until the far side should be visible to a member of the
@@ -3815,17 +3810,15 @@
     (define bsym (if (fp-entry? th) (fp-entry-sym th) (rec-sym th)))
     (if (not (hash? bh))
         1.0
-        (let* ([hp0 (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health 1500.0)) 1500.0)]
-               [sh0 (to-fl (hash-ref bh 'shield 0.0) 0.0)]
-               [base-mhp (case bsym
+        (let* ([base-mhp (case bsym
                            [(nexus) 1000.0] ; physics: SC2 Nexus max HP
                            [(lair) 2000.0]  ; physics: SC2 Lair max HP
                            [(hive) 2500.0]  ; physics: SC2 Hive max HP
                            [else 1500.0])]  ; physics: SC2 Hatchery/CC/OC/PF max HP
                [base-msh (if (eq? bsym 'nexus) 1000.0 0.0)] ; physics: SC2 Nexus max shield
-               [mhp (flmax base-mhp (to-fl (or (hash-ref bh 'max-hp #f) (hash-ref bh 'max-health 0.0)) 0.0))]
-               [msh (flmax base-msh (to-fl (hash-ref bh 'max-shield 0.0) 0.0))])
-          (fl/ (fl+ hp0 sh0) (flmax 1.0 (fl+ mhp msh))))))
+               [max-total (flmax (fl+ base-mhp base-msh)
+                                 (fp-unit-max-total-hp bh base-mhp base-msh))])
+          (fl/ (fp-unit-total-hp bh 1500.0) max-total)))) ; physics: default town hall HP
   (define grounded-ally-ths-pre
     (filter grounded-ally-th? (frame-perception-ally-ths fp)))
   (define grounded-th-cnt (length grounded-ally-ths-pre))
@@ -4383,12 +4376,7 @@
                         (fl<= (dist2d bx by (rec-x he -999.0) (rec-y he -999.0)) 18.0)))) ; physics: <=18.0t enemy combat unit near TownHall
                 (if (not threatened-18?)
                     min-f
-                    (let* ([hp (to-fl (or (hash-ref bh 'hp #f) (hash-ref bh 'health #f) 1500.0) 1500.0)]
-                           [mhp (flmax 1.0 (to-fl (or (hash-ref bh 'max-hp #f) (hash-ref bh 'max-health #f) 1500.0) 1500.0))]
-                           [sh (to-fl (hash-ref bh 'shield 0.0) 0.0)]
-                           [msh (to-fl (hash-ref bh 'max-shield 0.0) 0.0)]
-                           [frac (clamp-fl (fl/ (fl+ hp sh) (flmax 1.0 (fl+ mhp msh))) 0.0 1.0)])
-                      (flmin min-f frac))))))))
+                    (flmin min-f (th-hp-shield-frac th))))))))
   (define onbase-tank-sync-muster-eligible?
     (and home-breach?
          (not skirmish-mode?)
@@ -9580,9 +9568,7 @@
                    (define msh (flmax 0.0 (sim-unit-profile-max-shield ap)))
                    (define mehp (fl+ mhp msh))
                    (define uh (fp-entry-unit ae))
-                   (define chp (if (hash? uh) (to-fl (or (hash-ref uh 'hp #f) (hash-ref uh 'health #f) mhp) mhp) mhp))
-                   (define csh (if (hash? uh) (to-fl (hash-ref uh 'shield msh) msh) msh))
-                   (define efrac (clamp-fl (fl/ (fl+ chp csh) mehp) 0.0 1.0))
+                   (define efrac (clamp-fl (fl/ (fp-unit-total-hp uh mhp msh) mehp) 0.0 1.0))
                    (hash-set! cur4-ally (fp-entry-tag ae) (vector uval efrac mehp asym))))
                (let ([ev-4s (spatial-grid-entries eg-4s)])
                  (for ([i (in-range (spatial-grid-count eg-4s))])
@@ -9600,9 +9586,7 @@
                    (define msh (flmax 0.0 (sim-unit-profile-max-shield ep)))
                    (define mehp (fl+ mhp msh))
                    (define uh (fp-entry-unit ee))
-                   (define chp (if (hash? uh) (to-fl (or (hash-ref uh 'hp #f) (hash-ref uh 'health #f) mhp) mhp) mhp))
-                   (define csh (if (hash? uh) (to-fl (hash-ref uh 'shield msh) msh) msh))
-                   (define efrac (clamp-fl (fl/ (fl+ chp csh) mehp) 0.0 1.0))
+                   (define efrac (clamp-fl (fl/ (fp-unit-total-hp uh mhp msh) mehp) 0.0 1.0))
                    (hash-set! cur4-enemy (fp-entry-tag ee) (vector eval0 efrac (fp-entry-x ee) (fp-entry-y ee)))))
                (define in-contact-4s?
                  (and (not own-terr?)
@@ -10207,12 +10191,8 @@
                 (and (or (fl<= (dist2d tx0 ty0 (car home-xy) (cdr home-xy)) 24.0) ; physics: <=24.0t Main base TownHall core
                          (fl<= (dist2d tx0 ty0 (car nat-spine-xy) (cdr nat-spine-xy)) 20.0)) ; physics: <=20.0t Natural base TownHall core
                      (hash? uh)
-                     (let* ([hp (to-fl (hash-ref uh 'hp 1500.0) 1500.0)]
-                            [mhp (flmax hp (to-fl (hash-ref uh 'max-hp (hash-ref uh 'hp-max 1500.0)) 1500.0))]
-                            [sh (to-fl (hash-ref uh 'shield (hash-ref uh 'shields 0.0)) 0.0)]
-                            [msh (flmax sh (to-fl (hash-ref uh 'max-shield (hash-ref uh 'shield-max 0.0)) 0.0))])
-                       (and (fl< (fl/ (fl+ hp sh) (flmax 1.0 (fl+ mhp msh))) 0.50) ; pro-data: <50% core Main/Nat TownHall HP last-stand emergency
-                            (fp-active-enemy-combat-within? fp tx0 ty0 18.0))))))) ; physics: <=18.0t active enemy attacking core TownHall
+                     (fl< (th-hp-shield-frac th) 0.50) ; pro-data: <50% core town hall emergency
+                     (fp-active-enemy-combat-within? fp tx0 ty0 18.0))))) ; physics: <=18.0t active enemy attacking core TownHall
        (define main-own-terr-pooled-winning?
          (and (eq? sid 'main-army)
               own-terr?
@@ -12038,11 +12018,8 @@
                                       supply-depot supply-depot-lowered barracks bunker spine-crawler)))
                    min-wf
                    (let* ([bu (if (hash? ab) ab (fp-entry-unit ab))]
-                          [hp0 (if (hash? bu) (exact->inexact (hash-ref bu 'hp 400.0)) 400.0)]
-                          [sh0 (if (hash? bu) (exact->inexact (hash-ref bu 'shield 0.0)) 0.0)]
-                          [mhp0 (if (hash? bu) (exact->inexact (hash-ref bu 'max-hp 400.0)) 400.0)]
-                          [msh0 (if (hash? bu) (exact->inexact (hash-ref bu 'max-shield 0.0)) 0.0)]
-                          [wf (fl/ (fl+ hp0 sh0) (flmax 1.0 (fl+ mhp0 msh0)))])
+                          [wf (fl/ (fp-unit-total-hp bu 400.0)
+                                   (flmax 1.0 (fp-unit-max-total-hp bu 400.0)))]) ; physics: default wall HP
                      (flmin min-wf (clamp-fl wf 0.0 1.0)))))))
        (define arbiter-spatial-ctx
          (make-tactical-arbiter-context
