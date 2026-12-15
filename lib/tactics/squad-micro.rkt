@@ -1505,6 +1505,72 @@
          (or (memq esym '(zealot zergling baneling ultralisk dark-templar broodling))
              (fl<= (sim-unit-profile-gnd-range (lookup-sim-unit-profile esym)) 1.5)))))
 
+(define (retreat-volley movers enemies in-view?)
+  ;; Only target a pursuer already in range. Count eligible shooters from
+  ;; the current formation, including the collision radii at both ends.
+  (define melee (filter melee-enemy-entry? enemies))
+  (define ready
+    (for/list ([u (in-list movers)]
+               #:when (and (not (uh-flying? u))
+                           (not (unit-fragile-caster-leash? u))
+                           (fl<= (uh-weapon-cooldown-frames u) READY-COOLDOWN-MAX-FRAMES)))
+      (define p (lookup-sim-unit-profile (uh-mode-sym u)))
+      (define-values (x y) (uh-xy u -999.0 -999.0))
+      (define radius (sim-unit-profile-radius p))
+      (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE (uh-mode-sym u) #f))
+      (define exposed-sec
+        (fl+ (fl/ (fl+ (uh-weapon-cooldown-frames u) (exact->inexact ONSCREEN-MICRO-BEAT-FRAMES))
+                  SC2-FASTER-FPS)
+             (if stats (to-fl (hash-ref stats 'damage-point 0.0) 0.0) 0.0)))
+      (and stats (fl> (sim-unit-profile-speed p) 0.0)
+           (fl> (sim-unit-profile-gnd-range p) 1.5) ; physics: ranged ground attackers
+           (not (for/or ([ee (in-list melee)])
+                  (define ep (lookup-sim-unit-profile (fp-entry-sym ee)))
+                  (fl<= (dist2d x y (fp-entry-x ee) (fp-entry-y ee))
+                        (fl+ (fl+ radius (sim-unit-profile-radius ep))
+                             (fl+ (sim-unit-profile-gnd-range ep)
+                                  (fl* exposed-sec (sim-unit-profile-speed ep)))))))
+           (vector (uh-tag u) x y (fl+ radius (sim-unit-profile-gnd-range p))))))
+  (define candidates (filter values ready))
+  (define n (length movers))
+  ;; With one to three units out of range, keep the rear rank moving
+  ;; with them. Select the nearest shooters only after choosing a target.
+  (define (group best)
+    (and best
+         (let* ([ee (car best)]
+                [units (cdr best)]
+                [k (length units)]
+                [choose
+                 (if (or (= n k) (>= (- n k) 4)) ; governor-param: four-unit movement group
+                     units
+                     (take (sort units <
+                                 #:key (lambda (u)
+                                         (dist2d (vector-ref u 1) (vector-ref u 2)
+                                                 (fp-entry-x ee) (fp-entry-y ee)))
+                                 #:cache-keys? #t)
+                           (- n 4)))]) ; governor-param: leave four mobile units together
+           (cons ee (map (lambda (u) (vector-ref u 0)) choose)))))
+  (and (>= (length candidates) 4) ; governor-param: minimum number of shooters
+       (for/fold ([best #f] [size 0] #:result (group best))
+                 ([ee (in-list enemies)]
+                  #:break (= size n)
+                  #:when (and (fp-entry-combat? ee) (not (fp-entry-bldg? ee))
+                              (not (fp-entry-air? ee)) (not (fp-entry-hallucination? ee))
+                              (eqv? (hash-ref (fp-entry-unit ee) 'display-type 1) 1)
+                              (not (eqv? (hash-ref (fp-entry-unit ee) 'cloak 0) 1)) ; sc2-constant: undetected cloak
+                              (in-view? (fp-entry-x ee) (fp-entry-y ee))))
+         (define er (sim-unit-profile-radius (lookup-sim-unit-profile (fp-entry-sym ee))))
+         (define shots
+           (for/list ([u (in-list candidates)]
+                      #:when (fl<= (dist2d (vector-ref u 1) (vector-ref u 2)
+                                           (fp-entry-x ee) (fp-entry-y ee))
+                                   (fl+ er (vector-ref u 3))))
+             u))
+         (define k (length shots))
+         (if (and (> k size) (>= k 4) (or (= k n) (>= n 8))) ; governor-param: four shooters and four movers, or one whole group
+             (values (cons ee shots) k)
+             (values best size)))))
+
 (define (melee-swarm-closing-on-bio? pool enemy-entries scx scy)
   (define bio-units
     (filter (lambda (u) (memq (uh-sym u) '(marine marauder ghost reaper))) pool))
@@ -8192,7 +8258,7 @@
                     (fl>= ally-max-rng enemy-max-rng) ; physics: equal or longer weapon range
                     (fl> ally-min-spd (fl+ enemy-max-spd 0.35)) ; physics: strictly faster than all pursuers enables safe kite-back
                     (fl<= retreat-vanguard-ed 6.5))) ; physics: <=6.5t close pursuit kite-back band
-             ;; Split 'retreat into pure batch-move hard-disengage (zero 14f stop-and-shoot!) vs kite-back;
+             ;; Choose the full withdrawal distance or a short kite step.
              ;; winning/equal bio near own active TH (<=18t) never runs passive zero-fire hard-disengage!
              (define ret-near-own-th-18t?
                (and (frame-perception? fp)
@@ -8203,8 +8269,8 @@
                             (uh-xy th -999.0 -999.0)))
                       (fl<= (dist2d scx scy thx thy) 18.0)))) ; physics: <=18.0t active own TownHall perimeter
              (define ret-genuinely-losing?
-               (or (fl< ret-tr 0.75) ; governor-param: <0.75x losing trade forces pure batch-move hard-disengage
-                   (fl< ret-surv 0.35) ; governor-param: <35% survival forces pure batch-move hard-disengage
+               (or (fl< ret-tr 0.75) ; governor-param: <0.75x losing trade requires full withdrawal distance
+                   (fl< ret-surv 0.35) ; governor-param: <35% survival requires full withdrawal distance
                    (and (fl> ret-enemy-sup 0.0)
                         (fl> ret-enemy-sup (fl* 1.35 (flmax 1.0 ret-ally-sup)))))) ; physics: >1.35x outnumbered forces hard-disengage
              (define hard-disengage?
@@ -8301,7 +8367,7 @@
                (define has-shot?
                  (cond
                    [(eq? usym 'siege-tank-sieged) #t]
-                   [hard-disengage? #f] ; physics: hard-disengage (<0.75x or outnumbered) executes pure batch-move with 0 stop-and-shoot!
+                   [hard-disengage? #f] ; Never use a chase or step-forward attack on a full withdrawal.
                    [(and (>= ret-uncovered-wm-cnt 2) ; pro-data: >=2 uncovered burrowed Widow Mines block melee turn-and-charge during retreat
                          (memq usym '(zealot zergling baneling)))
                     #f]
@@ -8404,6 +8470,25 @@
                   (set! retreat-movers   (filter (lambda (u) (and (not (eq? (uh-sym u) 'siege-tank-sieged))
                                                                   (not (retreat-viper-125e-hold? u))))
                                                  rem-units))]))
+             ;; A losing estimate alone does not rule out a volley. Keep
+             ;; forced withdrawals and escapes from area damage uninterrupted.
+             (define volley
+               (and hard-disengage? (not cohort-retreat-on?)
+                    (not retreating-from-artillery?) (not bio-melee-retreat?)
+                    (not pure-summons-only?) (zero? ret-uncovered-wm-cnt)
+                    (null? hazards) (null? retreat-shooters)
+                    (>= (- frame (hash-ref SQUAD-FIGHTING-RETREAT-TABLE sq -9999))
+                        (* 2 ONSCREEN-MICRO-BEAT-FRAMES)) ; physics: leave a movement beat after the shot
+                    (>= (length retreat-movers) 4) ; governor-param: minimum firing group
+                    (retreat-volley retreat-movers enemy-entries point-in-safe-viewport?)))
+             (when (and volley (or (> rem 1) (= (length (cdr volley)) (length retreat-movers))))
+               (define remaining-before rem)
+               (try-emit! (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
+                                                  (cdr volley) (fp-entry-tag (car volley)) #f #f #f))
+               (when (< rem remaining-before)
+                 (hash-set! SQUAD-FIGHTING-RETREAT-TABLE sq frame)
+                 (set! retreat-movers
+                       (filter (lambda (u) (not (hash-has-key? local-acted (uh-tag u)))) retreat-movers))))
              (cond
                [(or early-wipe-disengage-latched? cohort-retreat-on?)
                 ;; W52-P0-3 & W68-P0-2: Emit pure zero-fire unified batch-move pullback FIRST so mobile survivors escape as ONE group!

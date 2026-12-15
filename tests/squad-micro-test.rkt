@@ -73,11 +73,13 @@
   (sqrt (+ (sqr (- x1 x2)) (sqr (- y1 y2)))))
 
 (define (retreat-orders cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
-                        #:center [c '(76.0 . 88.0)] #:type [sym 'roach])
+                        #:center [c '(76.0 . 88.0)] #:type [sym 'roach]
+                        #:ready [ready 0] #:bases [bases '()] #:budget [budget 4])
   (define state 'retreat)
   (define army
     (for/list ([i (in-range 12)])
-      (mk-unit (+ i 68101) sym (+ (car c) (- (modulo i 4) 1.5)) (+ (cdr c) (- (quotient i 4) 1)) #:cd 15.0)))
+      (mk-unit (+ i 68101) sym (+ (car c) (- (modulo i 4) 1.5)) (+ (cdr c) (- (quotient i 4) 1))
+               #:cd (if (< i ready) 0.0 15.0))))
   (define tags (map (lambda (u) (hash-ref u 'id)) army))
   (define reg (make-squad-registry))
   (hash-set! (squad-registry-tether-map reg) 0
@@ -91,14 +93,14 @@
   (set-squad-record-anchor-y! sq (cdr a))
   (set-squad-record-objective-x! sq 83.0)
   (set-squad-record-objective-y! sq 88.0)
-  (define fp (build-frame-perception 14000 army '() enemies '() #:race 'Zerg))
+  (define fp (build-frame-perception 14000 army bases enemies '() #:race 'Zerg))
   (step-squad-micro!
    reg (make-squad-ability-state) fp
    (list (squad-view 'main-army state tags #f (car c) (cdr c) 24.0 #f))
    (make-default-fairplay-tactical-budget
     #:frame 14000 #:cam-x (if cam (car c) 32.0) #:cam-y (if cam (cdr c) 32.0)
     #:camera-fixated? #t #:focused-squad-id (if cam 'main-army 'home-defense)
-    #:max-onscreen-batches 4 #:max-offscreen-batches 2)
+    #:max-onscreen-batches budget #:max-offscreen-batches 2)
    (make-order-ledger)))
 (define (retreat-blockers [x 83.0] [y 88.0] [type 'roach])
   (for/list ([i (in-range 12)])
@@ -549,6 +551,38 @@
    ;; --------------------------------------------------------------------------
    ;; 5. W68-P0-2: Clean Group Retreat Engine (On-Screen & Off-Screen Unified Move)
    ;; --------------------------------------------------------------------------
+   (test-case "Losing ground squads can return fire without walking toward the pursuit"
+     (define (pullback ready foes #:forced? [forced? #f] #:budget [budget 4])
+       (retreat-orders #t foes #:anchor '(32.0 . 88.0) #:type 'marine
+                       #:latch forced? #:ready ready #:budget budget
+                       #:bases (list (mk-bldg 81234 'command-center 32.0 88.0))))
+     (define pursuers (retreat-blockers 81.5 88.0 'stalker))
+     (define (only-move bs)
+       (check-equal? (map tactical-command-batch-kind bs) '(batch-move))
+       (check-equal? (length (tactical-command-batch-unit-tags (car bs))) 12)
+       (check-true (< (tactical-command-batch-target-x (car bs)) 76.0)))
+     (define mixed (pullback 6 pursuers))
+     (define shots (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-attack-unit)) mixed))
+     (define moving (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) mixed))
+     (check-not-false shots)
+     (check-not-false moving)
+     (check-equal? (sort (tactical-command-batch-unit-tags shots) <) (range 68101 68107))
+     (check-equal? (sort (tactical-command-batch-unit-tags moving) <) (range 68107 68113))
+     (check-equal? (map tactical-command-batch-kind (pullback 12 pursuers)) '(batch-attack-unit))
+     (define almost-ready (pullback 11 pursuers))
+     (check-equal? (sort (map (lambda (b) (length (tactical-command-batch-unit-tags b))) almost-ready) <)
+                   '(4 8))
+     (check-equal? (sort (append-map tactical-command-batch-unit-tags almost-ready) <)
+                   (range 68101 68113))
+     (only-move (pullback 0 pursuers))
+     (only-move (pullback 3 pursuers))
+     (only-move (pullback 6 pursuers #:budget 1))
+     (only-move (pullback 12 pursuers #:forced? #t))
+     (only-move (pullback 12 (retreat-blockers 86.0 88.0 'stalker)))
+     (only-move (pullback 12 (retreat-blockers 81.5 88.0 'siege-tank-sieged)))
+     (only-move (pullback 12 (cons (mk-unit 82000 'zergling 76.0 88.0) pursuers)))
+     (only-move (pullback 12 (map (lambda (u) (hash-set u 'cloak 1)) pursuers))))
+
    (test-case "Main army sidesteps a blocked retreat with one move, including off camera"
      (define (move cam enemies #:anchor [a '(142.5 . 33.5)] #:latch [latch? #t]
                    #:center [c '(76.0 . 88.0)] #:type [sym 'roach])
