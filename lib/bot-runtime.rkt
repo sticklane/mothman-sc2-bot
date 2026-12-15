@@ -1,6 +1,7 @@
 #lang racket/base
 
 (require racket/match
+         (only-in racket/promise force)
          racket/list
          racket/set
          racket/math
@@ -79,6 +80,7 @@
          "tactics/emergency-scan.rkt"
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
+         (prefix-in retreat: "tactics/worker-retreat.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
          (prefix-in sb2: (only-in "fairplay/selection-batcher.rkt"
                                   current-fairplay-fp4a-built-in-place-th-pts
@@ -13877,7 +13879,6 @@
      #:post-gather-guard-loops fp2:FAIRPLAY-DRILL-ATK-GUARD-LOOPS))
   (define injured-surround-pull-wset (mld:worker-rush-surround-result-injured-pull-wset wr-surround-res))
   (define wr-surround-handled? (mld:worker-rush-surround-result-handled-surround? wr-surround-res))
-  (set! macro-intents (append (mld-intents->fp2 (mld:worker-rush-surround-result-intents wr-surround-res)) macro-intents))
   (set! macro-cam-bids (append (mld-cams->fp2 (mld:worker-rush-surround-result-cam-bids wr-surround-res)) macro-cam-bids))
   ;; W58-P0-1B: Early (<4:00) in-base (<=18.0t) Cannon/Pylon rush strict worker-pull priority:
   ;; P1: warping photon-cannon (4 workers each) -> P2: in-base proxy pylon (3..4 workers) -> P3: enemy probe (1 worker).
@@ -14043,6 +14044,14 @@
   (define quarantined-th-set (mld:mineral-line-defense-result-quarantined-th-set mld-res))
   (define quarantine-hazard-pts (mld:mineral-line-defense-result-quarantine-hazard-pts mld-res))
   (define zoned-keepout-circles (mld:mineral-line-defense-result-zoned-keepout-circles mld-res))
+  (define return-patches
+    (retreat:visible-return-patches step-mps runtime-mineral-legal-for-gather?
+                                    active-nuke-pts zoned-keepout-circles quarantine-hazard-pts
+                                    eff-cam-x eff-cam-y fp2:in-fairplay-viewport?))
+  (define surround-orders
+    (retreat:worker-surround-orders wr-surround-res step-fp prepool-pure-wr-no-armed-combat?
+                                    return-patches base-x base-y))
+  (set! macro-intents (append (mld-intents->fp2 surround-orders) macro-intents))
   (set! pending-raid-evac-commits
         (append (mld:mineral-line-defense-result-pending-raid-commits mld-res) pending-raid-evac-commits))
   (set! pending-effect-dodge-commits
@@ -14145,21 +14154,7 @@
                                     1.19 #t 8) ; governor-param: 1.19 urgent co-screen mineral-walk recall glance
                     macro-cam-bids))))
     (when (and (pair? rel-onscreen-wids) rel-ref-xy (pair? step-mps))
-      (define onscreen-legal-mps
-        (filter (lambda (mp)
-                  (define mid (hash-ref mp 'id 0))
-                  (and (> mid 0)
-                       (let ([mx (exact->inexact (hash-ref mp 'x 9999.0))]
-                             [my (exact->inexact (hash-ref mp 'y 9999.0))]
-                             [mc (safe-nonneg-int (or (hash-ref mp 'mineral-contents #f) (hash-ref mp 'minerals 1500)) 1500)])
-                         (and (runtime-mineral-legal-for-gather? mx my mc)
-                              (not (ormap (lambda (np) (<= (fast-dist2d mx my (car np) (cdr np)) 13.0)) ; physics: 13.0t Nuke keep-out
-                                          active-nuke-pts))
-                              (not (mld:mineral-patch-in-hostile-effect-zone? mx my zoned-keepout-circles))
-                              (not (ormap (lambda (qp) (<= (fast-dist2d mx my (car qp) (cdr qp)) 8.5)) ; physics: 8.5t burrowed Widow Mine keep-out (#5193731)
-                                          quarantine-hazard-pts))
-                              (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y mx my 23.5 16.5))))) ; physics: 23.5x16.5 inside 24x18 target viewport
-                step-mps))
+      (define onscreen-legal-mps (force return-patches))
       (cond
         [(pair? onscreen-legal-mps)
          (when pre-combat-worker-rush?
