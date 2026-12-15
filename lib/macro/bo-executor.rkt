@@ -1589,18 +1589,19 @@
          (= (owm-home-prod-count owm) (opponent-world-summary-production-facility-count sum))
          (positive? (owm-home-prod-count owm))
          no-proxy-attack-contact?))
+  (define hit-ht (and (bo-cheese-meta? prelim-cm) (bo-cheese-meta-hit-trigger prelim-cm)))
+  (define prelim-hit-min-sec
+    (if (hash? hit-ht)
+        (exact->inexact (hash-ref hit-ht 'min-sec 150.0)) ; pro-data: 150.0s default hit timing
+        150.0))
   (define cheese-rush-emergency-grad?
     (and (bo-cheese-meta? prelim-cm)
          enemy-rush-emergency-hold?
          (not passive-protoss-double-gas?)
          (not early-pool-cleared-peaceful-bo?)
-         (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
-                [hit-min-sec (if (hash? hit-ht)
-                                 (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
-                                 150.0)]) ; pro-data: 150.0s default cheese spike window
-           (or (>= hit-min-sec 200.0) ; pro-data: >= 200.0s late-spike timing cannot race a 1:40 rush naked
-               (and (>= (bo-eval-world-total-bases world) 2)
-                    (>= hit-min-sec 160.0)))))) ; pro-data: >= 2 TownHalls started/ready on >= 160s cheese yields to rush hold
+         (or (>= prelim-hit-min-sec 200.0) ; pro-data: late timing cannot race a 1:40 rush
+             (and (>= (bo-eval-world-total-bases world) 2)
+                  (>= prelim-hit-min-sec 160.0))))) ; pro-data: defend a second base on later timings
   (define kb-grad (if sum (opponent-world-summary-known-bldg-counts sum) (hasheq)))
   (define ku-grad (if sum (opponent-world-summary-known-unit-counts sum) (hasheq)))
   (define (ebldg-grad sym)
@@ -1629,10 +1630,15 @@
          (< cheese-post-commit-sec-bo 35.0) ; pro-data: >=35.0s post-commit execution window before bailout
          (not rht-grad?)
          (not attack-force-wiped-bo?)))
-  (define prelim-hit-min-sec
-    (if (and (bo-cheese-meta? prelim-cm) (hash? (bo-cheese-meta-hit-trigger prelim-cm)))
-        (exact->inexact (hash-ref (bo-cheese-meta-hit-trigger prelim-cm) 'min-sec 150.0)) ; pro-data: 150.0s default hit timing
-        150.0)) ; pro-data: 150.0s default hit timing
+  (define sig-unit (and (hash? hit-ht) (hash-ref hit-ht 'key-unit-req #f)))
+  ;; Live production counts include queued units. Prefer the runtime's
+  ;; observation history when present. Simulations can supply counts alone.
+  (define sig-unit-ready?
+    (or (not sig-unit) cheese-committed-bo?
+        (if (and (hash? anchors-bo) (hash-has-key? anchors-bo 'cheese-signature-spawned?))
+            (hash-ref anchors-bo 'cheese-signature-spawned?)
+            (or (> (ht-int (bo-eval-world-produced-units world) sig-unit 0) 0)
+                (> (count-equivalent-units (bo-eval-world-live-units world) sig-unit) 0)))))
   (define vc-grad-min-sec-bo (+ prelim-hit-min-sec 40.0)) ; pro-data: +40.0s post-hit-trigger graduation floor
   (define scouted-cheese-countered?
     (and (bo-cheese-meta? prelim-cm)
@@ -1698,8 +1704,12 @@
                 (and (>= sec vc-grad-min-sec-bo) ; pro-data: >= 230.0s (hit-min+40s) post-VoidRay-spike stabilization check
                      (<= ew-killed-grad 1) ; pro-data: <= 1 SCV killed means proxy Stargate did not break economy
                      (< ally-army-val (* BO-VC-PZ-WIPE-RATIO (max 250.0 bel-enemy-army-val))) ; physics: < 1.60x army wipe parity
-                     (or (>= conf-eb-grad 2) ; physics: Terran stabilized on >= 2 bases
-                         (> (+ (ebldg-grad 'bunker) (ebldg-grad 'missile-turret)
+                     ;; A second base or a Bunker alone does not prove
+                     ;; the first air attack failed while it is training.
+                     (or (and (or sig-unit-ready?
+                                  (zero? (count-equivalent-units (bo-eval-world-live-units world) 'void-ray)))
+                              (or (>= conf-eb-grad 2) (> (ebldg-grad 'bunker) 0)))
+                         (> (+ (ebldg-grad 'missile-turret)
                                (eunit-grad 'cyclone) (eunit-grad 'viking-fighter))
                             0)
                          (>= (eunit-grad 'marine) 8)))] ; pro-data: >= 8 Marines + AA defense holds proxy Void Ray
@@ -1740,15 +1750,7 @@
   (define cheese-deflected?
     (or scouted-cheese-countered?
         (and (bo-cheese-meta? prelim-cm)
-             (let* ([hit-ht (bo-cheese-meta-hit-trigger prelim-cm)]
-                    [hit-min-sec (if (hash? hit-ht)
-                                     (exact->inexact (hash-ref hit-ht 'min-sec 150.0))
-                                     150.0)]
-                    [sig-unit (and (hash? hit-ht) (hash-ref hit-ht 'key-unit-req #f))]
-                    [sig-unit-ready?
-                     (or (not sig-unit)
-                         (> (ht-int (bo-eval-world-produced-units world) sig-unit 0) 0)
-                         (> (count-equivalent-units (bo-eval-world-live-units world) sig-unit) 0))]
+             (let* ([hit-min-sec prelim-hit-min-sec]
                     [sig-unit-ready-or-expired?
                      (or sig-unit-ready?
                          (>= sec (+ hit-min-sec 75.0)))] ; pro-data: +75.0s failsafe upper bound if signature unit never completes

@@ -1137,15 +1137,10 @@
      (define mst-sync (rt-macro-engine-state rt))
      (define hit-ht-sync (cheese-build-spec-hit-trigger cspec))
      (define sig-unit-sync (and (hash? hit-ht-sync) (hash-ref hit-ht-sync 'key-unit-req #f)))
-     (define sig-unit-present-now?
-       (or (not sig-unit-sync)
-           (cheese-obs-has-unit-or-bldg? obs sig-unit-sync)
-           (and (m2:macro-engine-state? mst-sync)
-                (> (hash-ref (m2:macro-engine-state-produced-units mst-sync) sig-unit-sync 0) 0)))) ; physics: >0 produced signature unit
-     (when sig-unit-present-now?
+     ;; The macro production totals include orders still in the queue.
+     (when (or (not sig-unit-sync) (cheese-obs-has-unit-or-bldg? obs sig-unit-sync))
        (hash-set! cst 'sig-unit-spawned? #t))
-     (define sig-unit-ever-spawned?
-       (or sig-unit-present-now? (hash-ref cst 'sig-unit-spawned? #f)))
+     (define sig-unit-ever-spawned? (hash-ref cst 'sig-unit-spawned? #f))
      (define hit-trigger-met-now?
        (cheese-hit-trigger-met? cspec obs elapsed-sec live-combat-sup #:proxy-xy pxy))
      (when (or (> own-res-lost-sync 0)
@@ -7495,6 +7490,8 @@
                'proxy (if proxy-in-base-redir-now? (cons base-x base-y) proxy-pt)
                'proxy-foundation-active? (and (rt-cheese-mode? rt)
                                               (eq? (hash-ref (rt-cheese-state rt) 'proxy-foundation-active? #f) #t))
+               'cheese-signature-spawned? (and (rt-cheese-mode? rt)
+                                               (hash-ref (rt-cheese-state rt) 'sig-unit-spawned? #f))
                'cheese-committed? (and (rt-cheese-mode? rt)
                                        (eq? (hash-ref (rt-cheese-state rt) 'committed? #f) #t))
                'cheese-post-commit-sec

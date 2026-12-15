@@ -7,7 +7,7 @@
 (define (chrono-target frame gateway-order #:chrono? [boosted? #f]
                        #:twilight [tech 0] #:energy [energy 55.0]
                        #:ranged? [ranged? #f] #:race [enemy 'Terran]
-                       #:profile [profile #f] #:reverse? [reverse? #f] #:core? [core? #t])
+                       #:stargate [air 0] #:powered? [powered? #t] #:profile [profile #f] #:reverse? [reverse? #f] #:core? [core? #t])
   (define rt
     (if profile
         (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile profile)
@@ -23,6 +23,9 @@
                   (building 202 'gateway gateway-order #:buff boosted?)
                   (building 203 'assimilator 0))
             (case profile
+              [(pvt-proxy-stargate-voidray)
+               (list (forward 206 'pylon)
+                     (hash-set* (building 207 'stargate air) 'x 115.0 'y 112.0 'powered? powered?))]
               [(pvt-proxy-4gate-zealot-stalker)
                (list (forward 206 'pylon) (forward 207 'gateway))]
               [(pvp-cannon-rush)
@@ -69,3 +72,11 @@
   (check-equal? (chrono-target 3210 917 #:profile 'pvp-cannon-rush #:race 'Protoss
                                #:reverse? #t) 200)
   (check-false (chrono-target 3210 922 #:energy 49.0)))
+
+(test-case "Save the last boost for the first Void Ray at a powered proxy Stargate"
+  (define profile 'pvt-proxy-stargate-voidray)
+  (check-false (chrono-target 4300 917 #:profile profile))
+  (check-equal? (chrono-target 4300 917 #:profile profile #:energy 100.0) 202)
+  (check-equal? (chrono-target 4300 917 #:profile profile #:powered? #f) 202)
+  (for ([rev? '(#f #t)])
+    (check-equal? (chrono-target 4624 917 #:profile profile #:stargate 950 #:reverse? rev?) 207)))

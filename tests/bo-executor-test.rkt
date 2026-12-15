@@ -941,6 +941,32 @@
   (define e-units
     (list (hash 'id 86790 'type 'marine 'x 136.0 'y 149.0 'hp 45 'max-hp 45)
           (hash 'id 86791 'type 'marine 'x 137.0 'y 149.0 'hp 45 'max-hp 45)))
+  ;; A queued Void Ray counts toward the production goal before it
+  ;; can fight. Compare a completed attack with a stalled production queue.
+  (define queued
+    (hash 'race 'Protoss 'enemy-race 'Terran 'minerals 115 'gas 117
+          'supply-used 35 'supply-cap 39
+          'base-x 34.0 'base-y 32.0 'natural-x 60.0 'natural-y 32.0
+          'enemy-x 160.0 'enemy-y 160.0 'enemy-natural-x 138.0 'enemy-natural-y 152.0
+          'ally-buildings (for/list ([b (in-list p-bldgs)])
+                            (if (eq? (hash-ref b 'type) 'stargate)
+                                (hash-set* b 'order-ability-id 950 'order-count 1) b))
+          'ally-units (append p-probes p-stalkers-3)
+          'enemy-buildings e-bldgs 'enemy-units e-units 'mineral-patches mps-vr))
+  (for ([finishes? '(#t #f)])
+    (define rt (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvt-proxy-stargate-voidray))
+    (for ([f '(4624 4628 5040 5152 5200 5596)])
+      (void (step-live-bot-runtime! rt (hash-set queued 'frame f)))
+      (check-false (hash-ref (rt-cheese-state rt) 'sig-unit-spawned? #f))
+      (check-equal? (rt-cheese-phase rt) 'build))
+    (define final-obs (if finishes?
+                          (hash-set* queued 'ally-buildings p-bldgs 'ally-units (append p-probes p-vr-wave))
+                          queued))
+    (for ([f '(5600 5712 6000)])
+      (void (step-live-bot-runtime! rt (hash-set final-obs 'frame f))))
+    (if finishes?
+        (check-equal? (rt-cheese-phase rt) 'commit)
+        (check-not-false (memq (rt-cheese-phase rt) '(follow-up fallback)))))
   ;; Through 225s (f=5040) and 236s (f=5286) BEFORE Void Ray #1 finishes: MUST stay in 'build!
   (for ([f '(5040 5056 5286)])
     (void (step-live-bot-runtime!

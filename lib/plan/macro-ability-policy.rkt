@@ -2198,23 +2198,28 @@
 ;; structure producing them. Only the front order benefits immediately.
 (define (select-playbook-chrono-target buildings hints fp frame enemy-race energy
                                        ready? order-count structure-symbol order-symbol)
-  (define-values (best best-rank ranged-boosted?)
-    (for/fold ([best #f] [rank +inf.0] [boosted? #f])
-              ([b (in-list buildings)]
-               #:when (and (ready? b) (positive? (order-count b))))
-      (define product (order-symbol b))
+  (define air-opening? (and (pair? hints) (eq? (car hints) 'void-ray)))
+  (define-values (best best-rank ranged-boosted? waiting-stargate?)
+    (for/fold ([best #f] [rank +inf.0] [boosted? #f] [waiting? #f])
+              ([b (in-list buildings)] #:when (ready? b))
       (define buffs (hash-ref b 'buffs '()))
+      (define active? (and (list? buffs) (or (memv 281 buffs) (memq 'chrono-boost buffs))))
       (cond
-        [(and (list? buffs) (or (memv 281 buffs) (memq 'chrono-boost buffs))) ; physics: active Chrono Boost
-         (values best rank (or boosted? (memq product '(adept stalker))))]
+        [(zero? (order-count b))
+         (values best rank boosted?
+                 (or waiting? (and air-opening? (not active?) (hash-ref b 'powered? #t)
+                                   (eq? (structure-symbol b) 'stargate))))]
+        [active?
+         (values best rank (or boosted? (memq (order-symbol b) '(adept stalker))) waiting?)]
         [else
+         (define product (order-symbol b))
          (define priority
            (or (and product (index-of hints product eq?))
                (index-of hints (structure-symbol b) eq?)
                +inf.0))
          (if (or (not best) (< priority rank))
-             (values b priority boosted?)
-             (values best rank boosted?))])))
+             (values b priority boosted? waiting?)
+             (values best rank boosted? waiting?))])))
   ;; Keep one cast for the first ranged defender while the Core finishes.
   ;; Stop waiting after one boost duration beyond the last observed opener.
   (define hold-probe?
@@ -2227,7 +2232,16 @@
          (positive? (fp-ally-count fp 'gateway))
          (positive? (fp-ally-total-count fp 'cybernetics-core))
          (zero? (+ (fp-ally-count fp 'stalker) (fp-ally-count fp 'adept)))))
-  (and (not hold-probe?) best))
+  ;; Preserve the last cast while the opening's first Void Ray is
+  ;; waiting for resources. A busy or already boosted Stargate can use
+  ;; the normal ranking. Keep energy available for defense at home.
+  (define hold-for-air?
+    (and waiting-stargate? best (positive? best-rank)
+         (< energy (* 2 SC2-NEXUS-CHRONO-BOOST-ENERGY))
+         (< frame (SC2-SECONDS->FRAMES 230.0)) ; pro-data: hit minimum plus the 40s attack window
+         (frame-perception? fp) (not (fp-enemy-near-th-14? fp))
+         (zero? (fp-ally-count fp 'void-ray))))
+  (and (not hold-probe?) (not hold-for-air?) best))
 
 ;; -----------------------------------------------------------------------------
 ;; 6. Loop 64 A5 (`#1755`, Graph 20): Dynamic Phase & Situation Protoss Chrono Boost Policy
