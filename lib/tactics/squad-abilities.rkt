@@ -5879,17 +5879,27 @@
              ;; Reaper KD8 Charge (2588, 314f = 14s cooldown)
              [(and (eq? usym 'reaper)
                    (> (- frame (hash-ref mode-ht-sp (cons uid 'kd8-charge) -9999)) 314)) ; physics: 14.0s (314f) KD8 Charge cooldown
-              (define kd8-e
-                (for/or ([ee (in-list local-enemy-entries)]
-                         #:when (and (not (fp-entry-bldg? ee)) (not (fp-entry-air? ee))))
-                  (and (fl<= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 5.5) ee))) ; physics: 5.0t KD8 throw range + 0.5t pursuit lead
-              (when kd8-e
-                (define-values (kx ky) (clamp-vp-pt (fp-entry-x kd8-e) (fp-entry-y kd8-e)))
-                (hash-set! mode-ht-sp (cons uid 'kd8-charge) frame)
-                (emit-batch!
-                 (tactical-command-batch usid 'single-caster #t
-                                         'cast-point 'kd8-charge
-                                         (list uid) 0 kx ky #f)))]
+              ;; Local TvT replay 1797351426143212201, loops 85 to 117: two
+              ;; charges landed together and expired 32 loops later. Share the
+              ;; pending point across casters, including the next micro beat.
+              (define spacing 1.5) ; governor-param: group neighboring aim points within 1.5 tiles
+              (for/or ([ee (in-list local-enemy-entries)]
+                       #:unless (or (fp-entry-bldg? ee) (fp-entry-air? ee)
+                                    (fp-entry-hallucination? ee) (eq? (fp-entry-sym ee) 'kd8-charge)))
+                (define x (fp-entry-x ee))
+                (define y (fp-entry-y ee))
+                (define-values (kx ky) (clamp-vp-pt x y))
+                (and (point-in-budget-viewport? budget x y)
+                     (fl<= (dist2d ux uy x y) 5.5) ; physics: 5.0t throw range + 0.5t pursuit lead
+                     (not (spell-point-claimed? claims 'kd8-charge kx ky spacing frame))
+                     (emit-batch!
+                      (tactical-command-batch usid 'single-caster #t
+                                              'cast-point 'kd8-charge
+                                              (list uid) 0 kx ky #f))
+                     (begin
+                       (spell-claim-point?! claims 'kd8-charge kx ky spacing frame 32) ; physics: observed 32-loop lifetime
+                       (hash-set! mode-ht-sp (cons uid 'kd8-charge) frame)
+                       #t)))]
              ;; Carrier Build Interceptors (1042) when minerals >= 15 and not on cooldown
              [(and (eq? usym 'carrier)
                    (>= (frame-perception-minerals fp) 15) ; physics: 15 mineral Interceptor cost

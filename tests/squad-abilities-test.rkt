@@ -51,6 +51,36 @@
   (test-suite
    "Wave 63 Lane W63-P1-4: Squad Abilities Widow Mine >= 358f Dwell Enforcement"
 
+   (test-case "Reapers share pending KD8 locations and keep unused casts available"
+     (define reapers (list (mk-wm-unit 91 'reaper 80 80) (mk-wm-unit 92 'reaper 80 81)))
+     (define near (mk-wm-unit 93 'marine 84 80))
+     (define close (mk-wm-unit 94 'marine 84 81))
+     (define far (mk-wm-unit 95 'marine 76 80))
+     (define (casts st frame enemies [allow 2])
+       (define-values (bs _)
+         (step-squad-abilities!
+          st (build-frame-perception frame reapers '() enemies '() #:race 'Terran)
+          (squad-view 'main-army 'commit '(91 92) #f 80.0 80.0 20.0 #f)
+          (make-default-fairplay-tactical-budget
+           #:frame frame #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t
+           #:max-onscreen-batches allow)
+          (make-order-ledger) #:max-batches allow))
+       (filter (lambda (b) (eq? (tactical-command-batch-ability-sym b) 'kd8-charge)) bs))
+     (define st (make-squad-ability-state))
+     (define first-wave (casts st 2000 (list near close)))
+     (check-equal? (length first-wave) 1)
+     (check-equal? (casts st 2004 (list close)) '())
+     (define next-wave (casts st 2032 (list close)))
+     (check-equal? (length next-wave) 1)
+     (check-not-equal? (tactical-command-batch-unit-tags (car first-wave))
+                       (tactical-command-batch-unit-tags (car next-wave)))
+     (check-equal? (casts st 2036 (list far)) '())
+     (define separate (casts (make-squad-ability-state) 2000 (list near far)))
+     (check-equal? (sort (map tactical-command-batch-target-x separate) <) '(76.0 84.0))
+     (define limited (make-squad-ability-state))
+     (check-equal? (length (casts limited 2000 (list near) 1)) 1)
+     (check-equal? (length (casts limited 2004 (list far) 1)) 1))
+
    (test-case "Constants and predicate unit checks for 358f dwell and <25% HP reloading emergency escape"
      (check-equal? WIDOW-MINE-DWELL-MIN-FRAMES 358)
      (check-equal? WIDOW-MINE-EMERGENCY-UNBURROW-HP-FRAC 0.25)
