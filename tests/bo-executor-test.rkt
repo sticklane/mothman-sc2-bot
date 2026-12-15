@@ -76,6 +76,49 @@
   (test-suite
    "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
 
+(test-case "Zerg handoff saves for the first inject after starting a safe natural"
+  (define (recover bank #:bases [bases 2] #:pool [pool 1] #:slots [slots 1]
+                   #:queens [queens 0] #:cap [cap 38] #:rush [rush 0] #:graduate? [graduate? #t])
+    (define st (make-macro-engine-state))
+    (define pb (lookup-playbook-by-id 'zvz-13-12-ling-bane))
+    (define (observe f override enemies)
+      (define ready (hasheq 'spawning-pool pool 'hatchery 1 'extractor 1 'baneling-nest 1))
+      (define fp
+        (build-frame-perception
+         f (for/list ([i (in-range 16)]) (mk-fp-unit (+ 10 i) 'drone 32.0 35.0))
+         (list (mk-fp-unit 1 'hatchery 32.0 32.0))
+         (for/list ([i (in-range enemies)]) (mk-fp-unit (+ 100 i) 'zergling 32.0 36.0))
+         '() #:race 'Zerg #:minerals bank #:vespene 85 #:supply-used 23 #:supply-cap cap))
+      (mk-bo-step-input
+       #:frame f #:race 'Zerg #:enemy-race 'Zerg #:minerals bank #:gas 85
+       #:supply-used 23 #:supply-cap cap #:larva 2 #:mineral-harvesters 13
+       #:ready-bldgs ready #:total-bldgs (hash-set ready 'hatchery bases)
+       #:open-slots (hasheq 'worker 13 'townhall-any slots 'larva 2)
+       #:units (hasheq 'drone 16 'queen queens 'zergling 14)
+       #:override-playbook override #:perception fp
+       #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(58.0 . 32.0))))
+    (void (step-macro-engine! st (observe 3100 pb 0)))
+    (step-macro-engine! st (if graduate? (observe 4200 #f rush) (observe 3200 pb rush))))
+  (define cost (sc2-tech-node-min-cost (lookup-sc2-tech-node 'queen)))
+  (define short (sub1 cost))
+  (define (saved? out)
+    (for/or ([reservation (in-list (macro-step-output-reservations out))])
+      (eq? 'queen (ledger-request-id (ledger-reservation-req reservation)))))
+  (define saving (recover short))
+  (check-true (saved? saving))
+  (check-false (orders-have-sym? (macro-step-output-orders saving) 'drone))
+  (define funded (recover cost))
+  (check-equal? (for/sum ([order (in-list (macro-step-output-orders funded))]
+                          #:when (eq? (macro-order-sym order) 'queen))
+                  (macro-order-count order))
+                1)
+  (define invaded (recover short #:rush 9))
+  (check-true (orders-have-sym? (macro-step-output-orders invaded) 'zergling))
+  (for ([out (list invaded (recover short #:graduate? #f)
+                   (recover short #:slots 0) (recover short #:queens 1)
+                   (recover short #:bases 1) (recover short #:pool 0) (recover short #:cap 24))])
+    (check-false (saved? out))))
+
 (test-case "Warp Gate conversions do not advance the eight-Gateway opening"
   (define pb (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
   (define gates (filter (lambda (s) (eq? (bo-step-target-sym s) 'gateway)) (bo-playbook-steps pb)))
