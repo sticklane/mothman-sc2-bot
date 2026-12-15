@@ -8,7 +8,7 @@ from unittest.mock import patch
 import scheduler as s
 from health import render
 from loop import compare, digest, read
-from pair import chunk, delta, ladder_manifest, save
+from pair import attack_rotation, chunk, delta, ladder_manifest, save
 
 
 class SchedulerTests(unittest.TestCase):
@@ -44,6 +44,64 @@ class SchedulerTests(unittest.TestCase):
                 rows,
             )
             self.assertEqual(chunk(rows, total // size, size), rows[:size])
+
+    def test_changed_openings_move_forward_without_losing_the_sweep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = [
+                {"cheese_profile": f"p{i}", "random_seed": i + 1} for i in range(18)
+            ]
+            old = {f"builds/cheese/p{i}.rkt": "old" for i in range(18)}
+
+            def finish(number, fixtures, snapshot, complete=True):
+                run = root / f"{number:03}-attack"
+                run.mkdir()
+                source = root / f"source-{number}"
+                source.mkdir()
+                save(source / "identity.json", snapshot)
+                save(run / "job.json", {"number": number, "candidate": source.name})
+                save(run / "fixtures.json", {"matches": fixtures})
+                if complete:
+                    save(run / "comparison.json", {"valid": 3})
+
+            self.assertEqual(attack_rotation(rows, old, root, root)[0], rows)
+            for n in range(7):
+                finish(n, chunk(rows, n, 3), old)
+            edited = dict(old)
+            for i in (0, 3):
+                edited[f"builds/cheese/p{i}.rkt"] = "new"
+            finish(8, rows[:3], edited, complete=False)
+
+            ordered, info = attack_rotation(rows, edited, root, root)
+            self.assertEqual(info["next_batch"], 7)
+            self.assertEqual(
+                info["changed_since"], {"p0": "006-attack", "p3": "001-attack"}
+            )
+            sweep = [r for n in range(7, 13) for r in chunk(ordered, n, 3)]
+            self.assertEqual(sweep[:3], [rows[0], rows[3], rows[4]])
+            self.assertEqual(sweep[3], rows[5])
+            self.assertCountEqual(sweep, rows)
+
+            # A new candidate plan must still pick up the displaced game.
+            finish(7, sweep[:3], edited)
+            upcoming, info = attack_rotation(rows, edited, root, root)
+            self.assertFalse(info["changed_since"])
+            self.assertEqual(chunk(upcoming, 8, 3), rows[5:8])
+            self.assertEqual(chunk(ordered, 7, 3), sweep[:3])
+
+    def test_attack_rotation_retains_old_games_when_snapshots_expire(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = [{"cheese_profile": str(i)} for i in range(6)]
+            run = root / "100-attack"
+            run.mkdir()
+            save(run / "job.json", {"number": 0, "candidate": "expired"})
+            save(run / "fixtures.json", {"matches": rows[:3]})
+            save(run / "comparison.json", {"valid": 0})
+            ordered, info = attack_rotation(rows, {}, root, root)
+            self.assertFalse(info["changed_since"])
+            self.assertEqual(chunk(ordered, 1, 3), rows[3:])
+            self.assertEqual(chunk(ordered, 2, 3), rows[:3])
 
     def test_map_compatibility_is_pinned_and_preserves_both_arms(self):
         with tempfile.TemporaryDirectory() as tmp, patch("pair.HOME", Path(tmp)):

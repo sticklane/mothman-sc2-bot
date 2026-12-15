@@ -16,6 +16,8 @@ One CPU pair runs at a time. Macro and histogram refresh per revision and hourly
 
 SC2 checks the local arena image and existing SC2 containers every two minutes while waiting. One paired SC2 job can run at a time. Each revision gets a screen and targeted drills. Other jobs rotate through tactical, external, attack and defense panels. Only a complete, positive screen opens reserved confirmation. Check individual comparisons for invalid matches and behavior failures. Local ladder reports include media jobs. GPU rendering and Sites publication remain separate. The 900 questions are coverage targets. They do not establish execution of every strategy.
 
+Each attack batch keeps the two openings attempted least recently. The third slot goes to a changed opening when possible. The planner compares each profile in builds/cheese with its snapshot from the last completed attack batch that used it. It records those runs in the attack plan under `rotation.changed_since`. A missing snapshot leaves the opening in normal rotation. Check comparison.json for valid pairs before evaluating a change. An attempted game can still be invalid.
+
 ## Dashboard and tournament downloads
 
 For DreamHack Dallas, EWC and FEL Cracow 2025 use

@@ -8,8 +8,10 @@ import time
 from pathlib import Path
 
 from breadth import breadth
-from freeze import ARENA, index
+from freeze import ARENA, ROOT, index
 from loop import HOME, compare, digest, read, require
+
+ATTACK_BATCH = 3
 
 
 def save(path, data):
@@ -87,6 +89,62 @@ def sims(lane, snaps, out):
     save(out / "comparison.json", delta(lane, *results))
 
 
+def attack_rotation(rows, identity, runs, snapshots):
+    """Fit changed openings into the next sweep without dropping other games."""
+    profiles = [r["cheese_profile"] for r in rows]
+    require(rows and len(rows) % ATTACK_BATCH == 0, "incomplete attack rotation")
+    require(len(set(profiles)) == len(rows), "duplicate attack profile")
+    missing = set(profiles)
+    last = {}
+    changed = {}
+    number = 0
+    for path in sorted(runs.glob("*-attack"), reverse=True):
+        if not missing:
+            break
+        if not all(
+            (path / f"{k}.json").is_file() for k in ("job", "fixtures", "comparison")
+        ):
+            continue
+        job = read(path / "job.json")
+        number = max(number, job["number"] + 1)
+        prior = None
+        for row in read(path / "fixtures.json")["matches"]:
+            profile = row.get("cheese_profile")
+            if profile not in missing:
+                continue
+            missing.remove(profile)
+            last[profile] = job["number"]
+            if prior is None:
+                source = snapshots / job["candidate"] / "identity.json"
+                prior = read(source) if source.is_file() else {}
+            key = f"builds/cheese/{profile}.rkt"
+            if key in prior and key in identity and prior[key] != identity[key]:
+                changed[profile] = path.name
+
+    # Keep the oldest two attempts in each batch. Only pull an edited build
+    # forward if it would otherwise have to wait for a later batch.
+    pending = sorted(rows, key=lambda r: last.get(r["cheese_profile"], -1))
+    ordered = []
+    while pending:
+        batch = pending[:ATTACK_BATCH]
+        del pending[:ATTACK_BATCH]
+        if batch[-1]["cheese_profile"] not in changed:
+            for i, row in enumerate(pending):
+                if row["cheese_profile"] in changed:
+                    pending.pop(i)
+                    pending.insert(0, batch.pop())
+                    batch.insert(0, row)
+                    break
+        ordered.extend(batch)
+
+    # chunk() uses a persistent job number, even across new candidate plans.
+    offset = number * ATTACK_BATCH % len(rows)
+    return ordered[-offset:] + ordered[:-offset], {
+        "next_batch": number,
+        "changed_since": changed,
+    }
+
+
 def make_plan(base, candidate, out, n):
     from loop import plan
 
@@ -114,7 +172,12 @@ def make_plan(base, candidate, out, n):
         rows = read(path)["matches"]
         for r in rows:
             r["p1_mode"] = "source"
-        save(path, {"matches": rows})
+        doc = {"matches": rows}
+        if lane == "attack":
+            doc["matches"], doc["rotation"] = attack_rotation(
+                rows, b, HOME / "runtime/runs", ROOT
+            )
+        save(path, doc)
 
 
 def chunk(rows, n, size=4):
@@ -126,7 +189,7 @@ def ladder_manifest(lane, plan, n, candidate):
     """Resolve map compatibility once, before either arm plays a game."""
     rows = read(plan / (lane + ".json"))["matches"]
     if lane != "screen":
-        rows = chunk(rows, n, 3 if lane in ("attack", "defense") else 4)
+        rows = chunk(rows, n, {"attack": ATTACK_BATCH, "defense": 3}.get(lane, 4))
     manifest = {"matches": rows}
     if lane not in ("screen", "attack", "external"):
         return manifest
