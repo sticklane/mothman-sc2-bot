@@ -18,6 +18,7 @@
          "../perception/frame-perception.rkt"
          "tactics-types.rkt"
          "order-ledger.rkt"
+         "air-cover.rkt"
          "concave-positioning.rkt"
          "pro-spellcaster-micro.rkt"
          "unit-mode-micro.rkt"
@@ -963,6 +964,26 @@
   (and (hash? u)
        (let ([oab (hash-ref u 'order-ability-id 0)])
          (not (not (memv oab '(395 396 397 913 914 915 1408 1409 1410 3669 3670)))))))
+
+;; Workers travel to the repair site even when their mineral line is safe.
+;; Preserve emergency fortification repairs while screening field repairs.
+(define (exposed-repair-site? fp target x y)
+  (and (not (memq (uh-sym target) '(bunker planetary-fortress missile-turret)))
+       (fp-grid-ormap-within
+        (frame-perception-enemy-all-grid fp) x y
+        16.0 ; physics: Carrier leash plus collision radii
+        (lambda (e d2)
+          (define es (fp-entry-sym e))
+          (and (fp-entry-air? e)
+               (not (fp-entry-hallucination? e))
+               (not (fp-entry-bldg? e))
+               (not (eq? es 'liberator)) ; physics: only Defender Mode fires at ground units
+               (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE es)
+               (sc2-unit-can-attack-ground? es)
+               (let ([er (unit-collision-radius es)])
+                 (and (<= d2 (sqr (+ (hash-ref (sc2-unit-combat-stats es) 'ground-range)
+                                     er (unit-collision-radius 'scv))))
+                      (unanswered-aircraft? fp (fp-entry-unit e) (fp-entry-x e) (fp-entry-y e) er))))))))
 
 (define (depot-ground-combat-threat-near? fp bx by)
   (define near-gnd
@@ -4075,7 +4096,8 @@
               (if (and (memq usym '(thor thor-ap siege-tank siege-tank-sieged battlecruiser))
                        (or (not (eq? usym 'battlecruiser)) (null? enemy-units))
                        (not (point-near-active-nuke? ux0 uy0 12.0)) ; physics: 12.0t Nuke keep-out blocks SCV mech repair
-                       (fl< hpf 0.85)) ; physics: <85% HP damaged ground mech (excludes airborne medivac/liberator)
+                       (fl< hpf 0.85) ; physics: <85% HP damaged ground mech
+                       (not (exposed-repair-site? fp u ux0 uy0)))
                   (cons (cons hpf u) acc)
                   acc))))
          (define repair-target
@@ -4174,11 +4196,15 @@
                (and te-u (pair? enemy-units)
                     (memq (uh-sym te-u) '(medivac liberator liberator-ag))))
              (when (and (> cid 0) (> ttag 0) (not (hash-has-key? acted-tags cid))
+                        ;; The group pass already counted active repairers and
+                        ;; filled the available slots for this target.
+                        (not (and repair-target (= ttag (uh-tag repair-target))))
                         (not combat-airborne-rep?)
-                        (or (not te-u)
-                            (let-values ([(tx0 ty0) (uh-xy te-u cam-x cam-y)])
-                              (and (not (point-near-active-nuke? tx0 ty0 12.0)) ; physics: 12.0t Nuke keep-out
-                                   (point-in-budget-viewport? budget tx0 ty0)))))
+                        te-u
+                        (let-values ([(tx0 ty0) (uh-xy te-u cam-x cam-y)])
+                          (and (not (point-near-active-nuke? tx0 ty0 12.0)) ; physics: 12.0t Nuke keep-out
+                               (point-in-budget-viewport? budget tx0 ty0)
+                               (not (exposed-repair-site? fp te-u tx0 ty0)))))
                (when (emit-batch!
                       (tactical-command-batch (owner-sid-for cid) 'single-caster #t
                                               'cast-unit 'repair

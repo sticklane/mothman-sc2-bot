@@ -32,6 +32,7 @@
          racket/math
          racket/set
          "../sc2-game-constants.rkt"
+         "air-cover.rkt"
          (prefix-in placement: "../sc2-placement.rkt")
          "../perception/frame-perception.rkt"
          "../perception/worker-route.rkt")
@@ -832,30 +833,11 @@
        (define y (hash-ref e 'y))
        (define er (unit-collision-radius es))
        (define range (+ er (hash-ref stats 'ground-range)))
-       (define cloak (hash-ref e 'cloak (hash-ref e 'cloak-state #f)))
        (and (positive? (hash-ref stats 'ground-dps))
             (for/or ([w (in-list miners)])
               (<= (dist2d x y (hash-ref w 'x) (hash-ref w 'y))
                   (+ range (unit-collision-radius (canon-unit-sym w)))))
-            (or (memq cloak '(1 cloaked)) ; sc2-constant: Cloaked, unlike CloakedDetected
-                (hash-ref e 'is-shimmer? #f)
-                (and (not (memq cloak '(2 cloaked-detected)))
-                     (or (hash-ref e 'cloaked #f) (hash-ref e 'is-cloaked #f))
-                     (not (point-covered-by-ally-detection? x y)))
-                (not
-                 (fp-grid-ormap-within
-                  (frame-perception-ally-all-grid step-fp) x y
-                  16.0 ; physics: covers long-range AA plus both collision radii
-                  (lambda (d d2)
-                    (define ds (fp-entry-sym d))
-                    (define u (fp-entry-unit d))
-                    (and (sc2-unit-can-attack-air? ds)
-                         (not (fp-entry-hallucination? d))
-                         (>= (hash-ref u 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS)
-                         (or (not (eq? ds 'photon-cannon))
-                             (hash-ref u 'powered? (hash-ref u 'is-powered #t)))
-                         (<= d2 (sqr (+ er (unit-collision-radius ds)
-                                        (hash-ref (sc2-unit-combat-stats ds) 'air-range)))))))))))
+            (unanswered-aircraft? step-fp e x y er #:detected-at? point-covered-by-ally-detection?)))
      (define (recently-hit? w)
        (<= 0 (- frame (hash-ref ally-dmg-frame-ht (hash-ref w 'id 0) -9999))
            (SC2-SECONDS->FRAMES 2.14))) ; physics: existing damage history spans 48 loops
