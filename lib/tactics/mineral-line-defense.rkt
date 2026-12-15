@@ -955,6 +955,7 @@
          (hash-remove! mine-quarantine-ht old-tid)))
 
      (define base-meta-ht (make-hasheqv))
+     (define safe-arrivals (mutable-seteqv))
      (define rotate-only (mutable-seteqv))
      (define hit-with-cover (make-hasheqv))
      (define prev-ret-f (hash-ref raid-evac-l2s 'v2-prev-retreating-frame -9999))
@@ -1293,7 +1294,19 @@
                                       0.45))))) ; pro-data: <45% remaining wall integrity triggers pre-breach check
                      non-tumor-ally-bldgs)))
 
-       (when (or prev-st (pair? local-e-units) base-mine-quarantined? critical-wall-bldg (pair? hostile-effect-circles))
+       ;; A worker can finish its move while the origin is still under attack.
+       ;; Evaluate the destination even if its enemy grid is empty.
+       (define arrivals
+         (if (or prev-st (null? near-mps) (hash-empty? raid-evac-worker-ht))
+             '()
+             (for/list ([w (in-list local-ws)]
+                        #:when (and (hash-has-key? raid-evac-worker-ht (hash-ref w 'id))
+                                    (zero? (safe-int (hash-ref w 'order-ability-id 0)))
+                                    (<= (min (dist2d thx thy (hash-ref w 'x) (hash-ref w 'y))
+                                             (dist2d mcx mcy (hash-ref w 'x) (hash-ref w 'y)))
+                                        4.0))) ; physics: escape move arrival radius at hall or mineral line
+               (hash-ref w 'id))))
+       (when (or prev-st (pair? arrivals) (pair? local-e-units) base-mine-quarantined? critical-wall-bldg (pair? hostile-effect-circles))
          (define nuke-near-th?
            (and (pair? active-nuke-pts)
                 (ormap (lambda (np) (<= (dist2d thx thy (car np) (cdr np)) 13.0)) active-nuke-pts)))
@@ -1634,6 +1647,14 @@
             (when (and (not single-line?)
                        (or air-enter? gnd-enter? univ-enter? first-death-enter? pre-breach-wall-enter?))
               (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])
+         (when (and (pair? arrivals) (not nuke-near-th?)
+                    (not (hash-has-key? raid-evac-state-ht tid))
+                    (not base-mine-quarantined?) (null? raiders-13.0)
+                    (null? hostile-raiders-16) (not local-worker-dmg-48f?)
+                    (for/and ([mp (in-list near-mps)])
+                      (not (mineral-patch-in-hostile-effect-zone?
+                            (hash-ref mp 'x) (hash-ref mp 'y) zoned-keepout-circles))))
+           (for ([wid (in-list arrivals)]) (set-add! safe-arrivals wid)))
          ;; A favorable army comparison or a second raid can rule out
          ;; full evacuation even when a miner is already taking damage.
          (when (and local-worker-dmg-48f? (not nuke-near-th?)
@@ -1816,8 +1837,6 @@
                     (set-member? proxy-wset-all wid))
                 (hash-remove! raid-evac-worker-ht wid)]
                [else
-                (set-add! raid-evac-active-wset wid)
-                (hash-remove! rel-def-ht wid)
                 (define wx (safe-fl (hash-ref w 'x thx) thx))
                 (define wy (safe-fl (hash-ref w 'y thy) thy))
                 (define w-ab (safe-int (hash-ref w 'order-ability-id 0) 0))
@@ -1836,8 +1855,16 @@
                        (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
                        (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 2.14))
                            (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
-                (when due-cmd?
-                  (set! due-ws (cons w due-ws)))])))
+                ;; Return idle arrivals to normal saturation. Keep the source
+                ;; offline and retain workers that are still exposed or en route.
+                (cond
+                  [(and (not in-danger-zone?) (set-member? safe-arrivals wid))
+                   (hash-remove! raid-evac-worker-ht wid)]
+                  [else
+                   (set-add! raid-evac-active-wset wid)
+                   (hash-remove! rel-def-ht wid)
+                   (when due-cmd? (set! due-ws (cons w due-ws)))])])))
+
          (when (pair? due-ws)
            (define-values (on-vp-ws off-vp-ws)
              (partition (lambda (w)
