@@ -134,7 +134,7 @@ Run `bash ~/sc2-local-arena/eval-loop/start-releases.sh` once in the arena accou
 
 The release checks the gameplay diff, tests the engine including per-unit combat valuation and squad assignments, requires a successful embedded SC2 startup and runs the packages in dry mode. The push deploys v2 and cheese. The service then deploys the originals with no extra match requests. It records success only after all twelve active bots in Competition 38 match the uploaded checksums. These checks establish that the packages work and were uploaded. They cannot establish an Elo improvement.
 
-See `runtime/release/status.json` for the current stage and `runtime/release/verified.json` for the last confirmed deployment. A pending release resumes at its saved stage. If main moved, check the outstanding revision before deploying again. Inspect failures with `journalctl --user -u mothman-release.service -n 80`. Stop future checks with `systemctl --user disable --now mothman-release.timer`.
+The timer checks one minute after activation, then every thirty minutes after a check finishes. See `runtime/release/status.json` for the current stage and `runtime/release/verified.json` for the last confirmed deployment. A pending release resumes at its saved stage. If the push workflow reported failure, the next check retries v2 and cheese without requesting extra matches. When main has advanced, the publisher saves the old receipt under `runtime/release/superseded/` and tests a fresh build. Diverging history stops publication. Inspect failures with `journalctl --user -u mothman-release.service -n 80`. Stop future checks with `systemctl --user disable --now mothman-release.timer`.
 
 ## Opponent estimation
 

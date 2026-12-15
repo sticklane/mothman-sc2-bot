@@ -2,7 +2,7 @@
 Description=Check for new Mothman gameplay code every thirty minutes
 
 [Timer]
-OnActiveSec=30min
+OnActiveSec=1min
 OnUnitInactiveSec=30min
 Unit=mothman-release.service
 

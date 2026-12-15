@@ -31,6 +31,61 @@ class ReleaseChecks(unittest.TestCase):
             ],
         }
 
+    def test_pending_release_requires_unbroken_main_history(self):
+        old, head = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.check_output") as jj:
+            state = Path(d)
+            self.assertEqual(release.release_mode(state, head), "build")
+            receipt = {"head": old, "push_run": "33"}
+            release.save(state / "pending.json", receipt)
+            self.assertEqual(release.release_mode(state, old), "resume")
+            jj.assert_not_called()
+            jj.return_value = ""
+            with self.assertRaises(RuntimeError):
+                release.release_mode(state, head)
+            self.assertFalse((state / "superseded").exists())
+            jj.return_value = old
+            self.assertEqual(release.release_mode(state, head), "rebuild")
+            self.assertIn(f"{old} & ancestors({head})", jj.call_args.args[0])
+            archived = state / "superseded" / (old + ".json")
+            self.assertEqual(json.loads(archived.read_text()), receipt)
+            self.assertEqual(json.loads((state / "pending.json").read_text()), receipt)
+
+    def test_only_terminal_push_failure_triggers_upload_retry(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("arena_release.check_head"),
+            patch("arena_release.latest") as latest,
+        ):
+            state = Path(d)
+            pending = state / "pending.json"
+            release.save(pending, {"head": "a"})
+            latest.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                release.verify(state, "a")
+            self.assertNotIn("retry_upload", json.loads(pending.read_text()))
+            latest.side_effect = None
+            latest.return_value = {
+                "databaseId": 42,
+                "status": "completed",
+                "conclusion": "failure",
+            }
+            with self.assertRaises(release.FailedUpload):
+                release.verify(state, "a")
+            self.assertTrue(json.loads(pending.read_text())["retry_upload"])
+            with patch("arena_release.watch", side_effect=TimeoutError()) as watch:
+                with self.assertRaises(TimeoutError):
+                    release.verify(state, "a")
+                watch.assert_called_once_with(
+                    release.DEPLOY,
+                    "a",
+                    "workflow_dispatch",
+                    bots="v2,vc",
+                    request_matches="0",
+                    activate_competition="true",
+                )
+            self.assertFalse((state / "verified.json").exists())
+
     def test_missing_inactive_wrong_or_duplicate(self):
         for key in ("missing", "inactive", "bad", "dup", "wrong competition"):
             s = json.loads(json.dumps(self.summary))

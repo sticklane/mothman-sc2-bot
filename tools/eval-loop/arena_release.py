@@ -129,6 +129,10 @@ def check_head(head):
         raise RuntimeError("GitHub main changed before verification")
 
 
+class FailedUpload(RuntimeError):
+    """The upload workflow ran and reported failure."""
+
+
 def watch(workflow, head, event, **inputs):
     previous = None
     if inputs:
@@ -143,6 +147,8 @@ def watch(workflow, head, event, **inputs):
             and (not previous or r["databaseId"] != previous["databaseId"])
             and r["status"] == "completed"
         ):
+            if workflow == DEPLOY and r["conclusion"] == "failure":
+                raise FailedUpload(f"Upload failed. Inspect run {r['databaseId']}")
             if r["conclusion"] != "success":
                 raise RuntimeError(f"{workflow} failed. Inspect run {r['databaseId']}")
             return str(r["databaseId"])
@@ -194,6 +200,37 @@ def uploaded(run, names):
     return found
 
 
+def release_mode(state, head):
+    pending = state / "pending.json"
+    if not pending.exists():
+        return "build"
+    receipt = json.loads(pending.read_text())
+    old = receipt["head"]
+    if not re.fullmatch(r"[a-f0-9]{40}", old) or not re.fullmatch(
+        r"[a-f0-9]{40}", head
+    ):
+        raise ValueError("Invalid release revision")
+    if old == head:
+        return "resume"
+    ancestor = subprocess.check_output(
+        [
+            "jj",
+            "log",
+            "-r",
+            f"{old} & ancestors({head})",
+            "--no-graph",
+            "-T",
+            "commit_id",
+        ],
+        text=True,
+    ).strip()
+    if ancestor != old:
+        raise RuntimeError("Pending release is outside the current main history")
+    # Keep the original receipt until the new packages have passed all checks.
+    save(state / "superseded" / (old + ".json"), receipt)
+    return "rebuild"
+
+
 def verify(state, head):
     pending = state / "pending.json"
     receipt = json.loads(pending.read_text())
@@ -201,7 +238,23 @@ def verify(state, head):
         raise ValueError("Release changed during verification")
     check_head(head)
     if "push_run" not in receipt:
-        receipt["push_run"] = watch(DEPLOY, head, "push")
+        if receipt.get("retry_upload"):
+            receipt["push_run"] = watch(
+                DEPLOY,
+                head,
+                "workflow_dispatch",
+                bots="v2,vc",
+                request_matches="0",
+                activate_competition="true",
+            )
+        else:
+            try:
+                receipt["push_run"] = watch(DEPLOY, head, "push")
+            except FailedUpload:
+                # The same commit will never trigger a second push event.
+                receipt["retry_upload"] = True
+                save(pending, receipt)
+                raise
         save(pending, receipt)
     expected = uploaded(receipt["push_run"], NAMES - BASE)
     if "original_run" not in receipt:
@@ -235,6 +288,8 @@ if __name__ == "__main__":
         smoke(Path.cwd(), args[0])
     elif action == "verify":
         verify(state, args[0])
+    elif action == "mode":
+        print(release_mode(state, args[0]))
     elif action == "status":
         save(state / "status.json", {"at": now(), "message": args[0]})
     elif action == "seen":

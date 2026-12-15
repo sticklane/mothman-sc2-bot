@@ -43,10 +43,13 @@ cd "$workspace"
 jj log -r main --no-graph -T 'commit_id ++ "\n"' >"$state/main"
 read -r head <"$state/main"
 [[ "$head" =~ ^[a-f0-9]{40}$ && $(wc -l <"$state/main") == 1 ]]
-if [[ -f "$state/pending.json" ]]; then
+show_release_step "Checking for an unfinished upload"
+python3 -B "$loop/arena_release.py" mode "$state" "$head" >"$state/mode"
+read -r mode <"$state/mode"
+if [[ "$mode" == resume ]]; then
     show_release_step "Resuming upload verification"
-    python3 -B -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["head"] != sys.argv[2])' "$state/pending.json" "$head"
 else
+    [[ "$mode" == build || "$mode" == rebuild ]]
     show_release_step "Checking the committed bot source"
     jj diff --summary >"$state/changes"
     if [[ -s "$state/changes" ]]; then
@@ -57,7 +60,7 @@ else
     if ! cmp -s "$state/main" "$state/base"; then
         jj new main
     fi
-    if python3 -B "$loop/arena_release.py" seen "$state"; then
+    if [[ "$mode" == build ]] && python3 -B "$loop/arena_release.py" seen "$state"; then
         show_release_step "No gameplay changes since the last verified upload"
         exit 0
     fi
