@@ -129,6 +129,61 @@
     (check-true (gate? out)))
   (check-true (orders-have-sym? (recover 150 #:cap 39) 'pylon)))
 
+(test-case "A quiet two-Gate scout does not cancel a working forward Robotics Facility at 2:40"
+  (define pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
+  (define (opening frame #:site [site 'forward] #:invaders [invaders 0] #:gates [gates 2])
+    (define owm (make-opponent-world-model 'Protoss))
+    (define enemy
+      (append (list (mk-fp-unit 70 'nexus 160.0 160.0)
+                    (mk-fp-unit 71 'assimilator 154.0 160.0)
+                    (mk-fp-unit 72 'assimilator 160.0 166.0))
+              (for/list ([j (in-range gates)]) (mk-fp-unit (+ j 80) 'gateway (+ 155.0 (* 4 j)) 155.0))))
+    (define probes (list (mk-fp-unit 10 'probe 156.0 156.0)))
+    (void (step-opponent-world-model!
+           owm (hasheq 'frame 3000 'enemy-race 'Protoss 'base-x 32.0 'base-y 32.0
+                       'enemy-x 160.0 'enemy-y 160.0 'ally-units probes
+                       'enemy-buildings enemy 'enemy-units '())))
+    (check-equal? (owm-home-prod-count owm) gates)
+    (define robo
+      (case site
+        [(home) (mk-fp-unit 8 'robotics-facility 34.0 36.0)]
+        [(ordered) (hash-set (mk-fp-unit 8 'robotics-facility 115.0 112.0 #:bp 0.0) 'in-transit? #t)]
+        [(unpowered) (hash-set (mk-fp-unit 8 'robotics-facility 115.0 112.0) 'powered? #f)]
+        [(raw-unpowered) (hash-set (mk-fp-unit 8 'robotics-facility 115.0 112.0) 'is-powered #f)]
+        [else (mk-fp-unit 8 'robotics-facility 115.0 112.0 #:bp (if (< frame 4300) 0.25 1.0))]))
+    (define fp
+      (build-frame-perception
+       frame (list* (mk-fp-unit 11 'zealot 34.0 33.0) (mk-fp-unit 12 'zealot 34.0 32.0) probes)
+       (list (mk-fp-unit 1 'nexus 32.0 32.0) (mk-fp-unit 2 'pylon 113.0 112.0) robo)
+       (for/list ([i (in-range invaders)]) (mk-fp-unit (+ i 90) 'stalker 37.0 32.0))
+       '() #:race 'Protoss #:minerals 640 #:vespene 320 #:supply-used 26 #:supply-cap 39))
+    (define ready (hasheq 'nexus 1 'gateway 2 'assimilator 2 'cybernetics-core 1 'pylon 3))
+    (define total (hash-set ready 'robotics-facility 1))
+    (define state (make-macro-engine-state))
+    (define out
+      (step-macro-engine!
+       state
+       (mk-bo-step-input
+        #:frame frame #:race 'Protoss #:enemy-race 'Protoss #:minerals 640 #:gas 320
+        #:supply-used 26 #:supply-cap 39 #:units (hasheq 'probe 22 'zealot 2)
+        #:ready-bldgs (if (< frame 4300) ready total) #:total-bldgs total
+        #:open-slots (hasheq 'robotics-facility (if (< frame 4300) 0 1) 'gateway 2)
+        #:owm owm #:perception fp #:override-playbook pb
+        #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(56.0 . 32.0)
+                             'proxy '(114.0 . 114.0) 'rush-posterior 0.96))))
+    (list (macro-engine-state-bo-branched-reason state)
+          (macro-step-output-posture out)
+          (map macro-order-sym (macro-step-output-orders out))))
+  (check-equal? (second (opening 3584)) 'cheese-commit)
+  (define funded (opening 4480))
+  (check-equal? (second funded) 'cheese-commit)
+  (check-not-false (memq 'immortal (third funded)))
+  (for ([site '(home ordered unpowered raw-unpowered)])
+    (check-equal? (first (opening 3584 #:site site)) 'cheese-rush-defend))
+  (check-equal? (second (opening 3584 #:invaders 2)) 'defend-rush)
+  (check-not-equal? (second (opening 3584 #:gates 3)) 'cheese-commit)
+  (check-equal? (first (opening (SC2-SECONDS->FRAMES 245))) 'cheese-rush-defend))
+
 (test-case "Both Hatcheries receive Queen orders against a Reaper wave"
   (define rt (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t
                                     #:cheese-profile 'zvt-26d-roach-ravager-bust))

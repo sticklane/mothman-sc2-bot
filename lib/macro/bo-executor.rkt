@@ -332,7 +332,7 @@
                     0)))))))
 
 ;; Splits allied structures of `sym` into `(values home-cnt proxy-cnt)` using `32.0t` home Main/Natural radius.
-(define (fp-home-and-proxy-bldg-counts fp sym [anchors-xy #f])
+(define (fp-home-and-proxy-bldg-counts fp sym [anchors-xy #f] #:accept? [accept? #f])
   (if (not (frame-perception? fp))
       (values 0 0)
       (let* ([th-pts (resolve-inner-home-th-pts fp anchors-xy)]
@@ -346,7 +346,8 @@
              [n (spatial-grid-count grid)])
         (for/fold ([hcnt 0] [pcnt 0]) ([i (in-range n)])
           (define e (vector-ref entries i))
-          (if (and (fp-entry-bldg? e) (eq? (fp-entry-sym e) sym))
+          (if (and (fp-entry-bldg? e) (eq? (fp-entry-sym e) sym)
+                   (or (not accept?) (accept? (fp-entry-unit e))))
               (let ([ex (fp-entry-x e)] [ey (fp-entry-y e)])
                 (if (or (null? home-pts)
                         (for/or ([pt (in-list home-pts)])
@@ -354,6 +355,25 @@
                     (values (add1 hcnt) pcnt)
                     (values hcnt (add1 pcnt))))
               (values hcnt pcnt))))))
+
+(define (proxy-hit-grace-end hit-sec)
+  (SC2-SECONDS->FRAMES (+ hit-sec 20.0))) ; pro-data: existing post-hit production window
+
+;; A home Gateway, a builder in transit or an unpowered facility cannot
+;; deliver the planned unit at the proxy. Count the actual producer only.
+(define (forward-producer-started? fp anchors cm unit)
+  (define node (and unit (lookup-sc2-tech-node unit)))
+  (define producer (and node (sc2-tech-node-producer-slot node)))
+  (and producer
+       (memq producer (bo-cheese-meta-proxy-buildings cm))
+       (let-values ([(home forward)
+                     (fp-home-and-proxy-bldg-counts
+                      fp producer anchors
+                      #:accept? (lambda (b)
+                                  (and (not (hash-ref b 'in-transit? #f))
+                                       (positive? (hash-ref b 'build-progress 1.0))
+                                       (hash-ref b 'powered? (hash-ref b 'is-powered #t)))))])
+         (positive? forward))))
 
 ;; Resolves forward proxy / enemy-natural Bunker placement point strictly away from own Main CC (`> 28.0t`).
 (define (resolve-terran-proxy-bunker-xy anchors)
@@ -1574,13 +1594,18 @@
   (define bel-eprod-grad
     (max (owm-control-signals-production-facility-count sig)
          (if sum (opponent-world-summary-production-facility-count sum) 0)))
+  (define hit-ht (and (bo-cheese-meta? prelim-cm) (bo-cheese-meta-hit-trigger prelim-cm)))
+  (define prelim-hit-min-sec
+    (if (hash? hit-ht)
+        (exact->inexact (hash-ref hit-ht 'min-sec 150.0)) ; pro-data: 150.0s default hit timing
+        150.0))
+  (define sig-unit (and (hash? hit-ht) (hash-ref hit-ht 'key-unit-req #f)))
   ;; Seeing both Assimilators can raise the rush estimate before we see the
   ;; natural Nexus. Only discount it if all observed production is at home.
   ;; The frontier guard runs too late to prevent an emergency transition.
   (define passive-protoss-double-gas?
     (and (eq? enemy-race 'Protoss)
          (early-proxy? prelim-cm)
-         (< frame BO-VC-PRE-SPAWN-PROXY-GRACE-FR)
          (frame-perception? fp)
          (= conf-eb-grad 1)
          sum
@@ -1588,12 +1613,10 @@
          (<= 1 bel-eprod-grad 2) ; pro-data: ordinary one- or two-Gate opening
          (= (owm-home-prod-count owm) (opponent-world-summary-production-facility-count sum))
          (positive? (owm-home-prod-count owm))
-         no-proxy-attack-contact?))
-  (define hit-ht (and (bo-cheese-meta? prelim-cm) (bo-cheese-meta-hit-trigger prelim-cm)))
-  (define prelim-hit-min-sec
-    (if (hash? hit-ht)
-        (exact->inexact (hash-ref hit-ht 'min-sec 150.0)) ; pro-data: 150.0s default hit timing
-        150.0))
+         no-proxy-attack-contact?
+         (or (< frame BO-VC-PRE-SPAWN-PROXY-GRACE-FR)
+             (and (< frame (proxy-hit-grace-end prelim-hit-min-sec))
+                  (forward-producer-started? fp anchors-bo prelim-cm sig-unit)))))
   (define cheese-rush-emergency-grad?
     (and (bo-cheese-meta? prelim-cm)
          enemy-rush-emergency-hold?
@@ -1630,7 +1653,6 @@
          (< cheese-post-commit-sec-bo 35.0) ; pro-data: >=35.0s post-commit execution window before bailout
          (not rht-grad?)
          (not attack-force-wiped-bo?)))
-  (define sig-unit (and (hash? hit-ht) (hash-ref hit-ht 'key-unit-req #f)))
   ;; Live production counts include queued units. Prefer the runtime's
   ;; observation history when present. Simulations can supply counts alone.
   (define sig-unit-ready?
@@ -2096,7 +2118,7 @@
            (> (count-equivalent-structures (bo-eval-world-total-buildings world) bs) 0))))
   (define init-proxy-passive-suppress-fr
     (if init-proxy-sig-started?
-        (inexact->exact (round (* SC2-FASTER-FPS (+ init-hit-min-sec 20.0)))) ; pro-data: +20.0s post-hit window once proxy tech facility is placed
+        (proxy-hit-grace-end init-hit-min-sec)
         (max BO-VC-PRE-SPAWN-PROXY-GRACE-FR
              (inexact->exact (round (* SC2-FASTER-FPS (- init-hit-min-sec 30.0))))))) ; pro-data: max(3584f, hit-min-sec - 30.0s) pre-placement tech prereq window
   (define active-proxy-suppress-early-passive-proxy?
