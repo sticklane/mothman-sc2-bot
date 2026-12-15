@@ -17490,10 +17490,26 @@
                           (- (- SC2-MAX-SUPPLY hive-step6-sup-guard)
                              (+ (inexact->exact (ceiling (macro-step-input-supply-used input))) com-sup)))))
             rem-sup-for-u))
+      ;; Keep the opening's first Immortal affordable. Only optional Gateway
+      ;; batches yield, never the playbook's escort or an emergency defender.
+      (define escort-limit
+        (and cm-cc (eq? posture 'cheese-commit) (not post-opening-or-handoff?)
+             (eq? u-tier 'T3-scaling) (memq u '(stalker zealot adept sentry))
+             (not imminent-home-danger?) (not home-under-attack?)
+             (eq? (hash-ref (bo-cheese-meta-hit-trigger cm-cc) 'key-unit-req #f) 'immortal)
+             (positive? (count-equivalent-structures tot 'robotics-facility))
+             (zero? (count-equivalent-structures rdy 'robotics-facility))
+             (zero? (count-equivalent-units units 'immortal))
+             (positive? u-min)
+             (quotient (max 0 (- (resource-ledger-avail-min ledger)
+                                 (sc2-tech-node-min-cost (lookup-sc2-tech-node 'immortal))))
+                       u-min)))
       (define eff-raw-batch
-        (if (> hive-step6-larva-guard 0)
-            (min raw-batch (max 0 (- (ledger-open-slot-count ledger 'larva) hive-step6-larva-guard)))
-            raw-batch))
+        (cond
+          [escort-limit (min raw-batch escort-limit)]
+          [(> hive-step6-larva-guard 0)
+           (min raw-batch (max 0 (- (ledger-open-slot-count ledger 'larva) hive-step6-larva-guard)))]
+          [else raw-batch]))
       (define batch
         (cond
           [(<= eff-raw-batch 0) 0]

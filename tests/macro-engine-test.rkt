@@ -1647,6 +1647,39 @@
   (check-true (and early (<= early 135.0)))
   (check-equal? response 'PvZ-ANTI-EARLY-POOL))
 
+(test-case "PvP proxy Robo has a complete escort at the hit trigger and a Prism before fallback"
+  (define pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
+  (define cm (bo-playbook-cheese-meta pb))
+  (define hit (bo-cheese-meta-hit-trigger cm))
+  (define deadline (SC2-SECONDS->FRAMES (hash-ref hit 'min-sec)))
+  (for ([drain '(0 1)])
+    (define wave? #f)
+    (define first-immortal? #f)
+    (define stalkers-ordered 0)
+    (define prism? #f)
+    (run-headless-macro-trajectory
+     'Protoss 'peaceful-macro-mirror #:playbook pb #:dt-frames 16
+     #:horizon-frames (SC2-SECONDS->FRAMES (bo-cheese-meta-fallback-macro-sec cm))
+     #:fault-injector
+     (lambda (st out frame)
+       (define (live sym) (hash-ref (hms-state-units st) sym 0))
+       (for ([order (in-list (macro-step-output-orders out))] #:break first-immortal?)
+         (case (macro-order-sym order)
+           [(immortal) (set! first-immortal? #t)]
+           [(stalker) (set! stalkers-ordered (+ stalkers-ordered (macro-order-count order)))]))
+       ;; Lose one mineral per tick during tech construction in the second run.
+       (when (<= (SC2-SECONDS->FRAMES 55) frame (SC2-SECONDS->FRAMES 170))
+         (set-hms-state-minerals! st (max 0 (- (hms-state-minerals st) drain))))
+       (when (and (<= frame deadline) (positive? (live 'immortal))
+                  (>= (live 'stalker) 4)
+                  (>= (+ (* 2 (+ (live 'zealot) (live 'stalker))) (* 4 (live 'immortal)))
+                      (hash-ref hit 'min-combat-supply)))
+         (set! wave? #t))
+       (when (positive? (live 'warp-prism)) (set! prism? #t))))
+    (check-equal? stalkers-ordered 2 "Keep the first Immortal ahead of optional Stalkers")
+    (check-true wave? "Only finished units count toward the first attack")
+    (check-true prism? "The second Immortal must leave time to finish the Prism")))
+
 ;; Exercise supply triggers with the actual worker, larva and escrow controllers.
 ;; The default macro trajectory cannot catch a stall specific to a cheese opening.
 (let ()

@@ -7,6 +7,7 @@
 (define (chrono-target frame gateway-order #:chrono? [boosted? #f]
                        #:twilight [tech 0] #:energy [energy 55.0]
                        #:ranged? [ranged? #f] #:race [enemy 'Terran]
+                       #:robo [robo 0] #:live? [live? #f] #:progress [progress 1.0] #:threat? [threat? #f]
                        #:stargate [air 0] #:powered? [powered? #t] #:profile [profile #f] #:reverse? [reverse? #f] #:core? [core? #t])
   (define rt
     (if profile
@@ -23,6 +24,10 @@
                   (building 202 'gateway gateway-order #:buff boosted?)
                   (building 203 'assimilator 0))
             (case profile
+              [(pvp-proxy-robo-immortal)
+               (list (forward 206 'pylon)
+                     (hash-set* (building 207 'robotics-facility robo) 'x 115.0 'y 112.0
+                                'build-progress progress 'powered? powered?))]
               [(pvt-proxy-stargate-voidray)
                (list (forward 206 'pylon)
                      (hash-set* (building 207 'stargate air) 'x 115.0 'y 112.0 'powered? powered?))]
@@ -34,7 +39,7 @@
             (if core? (list (building 204 'cybernetics-core 0)) '())
             (if (positive? tech) (list (building 205 'twilight-council tech)) '())))
   (define army
-    (if ranged? (list (hash 'id 301 'type 'adept 'x 42.0 'y 38.0 'hp 70.0 'shield 70.0)) '()))
+    (if (or live? ranged?) (list (hash 'id 301 'type (if live? 'immortal 'adept) 'x 42.0 'y 38.0 'hp 70.0 'shield 70.0)) '()))
   (define workers
     (for/list ([id (in-range 100 121)])
       (hash 'id id 'type 'probe 'x 36.0 'y 40.0 'hp 20.0 'shield 20.0 'order-ability-id 3666)))
@@ -44,7 +49,8 @@
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
             'natural-x 68.0 'natural-y 40.0 'minerals 20 'gas 50
             'supply-used 24 'supply-cap 31 'ally-units (append workers army)
-            'ally-buildings (if reverse? (reverse bases) bases) 'enemy-units '()))
+            'ally-buildings (if reverse? (reverse bases) bases) 'enemy-units
+            (if threat? (list (hash 'id 500 'type 'stalker 'x 41.0 'y 38.0 'hp 80 'shield 80)) '())))
     (fairplay-step-result-wire-unit-commands
      (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
   (for*/first ([f (in-range frame (+ frame 48) 4)]
@@ -80,3 +86,21 @@
   (check-equal? (chrono-target 4300 917 #:profile profile #:powered? #f) 202)
   (for ([rev? '(#f #t)])
     (check-equal? (chrono-target 4624 917 #:profile profile #:stargate 950 #:reverse? rev?) 207)))
+
+(test-case "Protect one cast for the first Immortal while the powered Robotics Facility finishes"
+  (define profile 'pvp-proxy-robo-immortal)
+  (define (cast #:live? [live? #f] #:energy [energy 55.0] #:progress [progress 1.0] #:order [order 0]
+                #:power? [power? #t] #:threat? [threat? #f] #:reverse? [rev? #f])
+    (chrono-target 4300 917 #:profile profile #:race 'Protoss #:robo order #:live? live?
+                   #:progress progress #:energy energy #:powered? power?
+                   #:threat? threat? #:reverse? rev?))
+  (check-equal? (cast #:progress 0.0) 202)
+  (check-equal? (cast #:live? #t) 202)
+  (check-equal? (cast #:power? #f #:order 979) 202)
+  (check-false (cast #:progress 0.8))
+  (check-false (cast))
+  (check-equal? (cast #:energy 100.0) 202)
+  (check-equal? (cast #:power? #f) 202)
+  (check-equal? (cast #:threat? #t) 202)
+  (for ([rev? '(#f #t)])
+    (check-equal? (cast #:order 979 #:reverse? rev?) 207)))

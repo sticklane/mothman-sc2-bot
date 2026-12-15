@@ -2198,17 +2198,28 @@
 ;; structure producing them. Only the front order benefits immediately.
 (define (select-playbook-chrono-target buildings hints fp frame enemy-race energy
                                        ready? order-count structure-symbol order-symbol)
-  (define air-opening? (and (pair? hints) (eq? (car hints) 'void-ray)))
-  (define-values (best best-rank ranged-boosted? waiting-stargate?)
+  (define first-product (and (pair? hints) (car hints)))
+  (define reserve-producer
+    (case first-product
+      [(void-ray) 'stargate]
+      [(immortal) (and (eq? enemy-race 'Protoss) 'robotics-facility)]
+      [else #f]))
+  (define-values (best best-rank ranged-boosted? waiting-producer?)
     (for/fold ([best #f] [rank +inf.0] [boosted? #f] [waiting? #f])
-              ([b (in-list buildings)] #:when (ready? b))
+              ([b (in-list buildings)] #:when (hash-ref b 'powered? #t))
+      (define producer? (and reserve-producer (eq? (structure-symbol b) reserve-producer)))
       (define buffs (hash-ref b 'buffs '()))
       (define active? (and (list? buffs) (or (memv 281 buffs) (memq 'chrono-boost buffs))))
       (cond
-        [(zero? (order-count b))
+        [(not (ready? b))
+         ;; A Gateway can spend the last cast just before the Robo finishes.
+         ;; A planned foundation has no production to wait for yet.
          (values best rank boosted?
-                 (or waiting? (and air-opening? (not active?) (hash-ref b 'powered? #t)
-                                   (eq? (structure-symbol b) 'stargate))))]
+                 (or waiting? (and producer? (eq? first-product 'immortal)
+                                   (positive? (hash-ref b 'build-progress 0.0))
+                                   (not (hash-ref b 'in-transit? #f)))))]
+        [(zero? (order-count b))
+         (values best rank boosted? (or waiting? (and producer? (not active?))))]
         [active?
          (values best rank (or boosted? (memq (order-symbol b) '(adept stalker))) waiting?)]
         [else
@@ -2232,16 +2243,16 @@
          (positive? (fp-ally-count fp 'gateway))
          (positive? (fp-ally-total-count fp 'cybernetics-core))
          (zero? (+ (fp-ally-count fp 'stalker) (fp-ally-count fp 'adept)))))
-  ;; Preserve the last cast while the opening's first Void Ray is
-  ;; waiting for resources. A busy or already boosted Stargate can use
-  ;; the normal ranking. Keep energy available for defense at home.
-  (define hold-for-air?
-    (and waiting-stargate? best (positive? best-rank)
+  ;; Save only the last cast for the opening unit. Release it for home
+  ;; defense, on first spawn, or at the end of the attack window.
+  (define hold-for-production?
+    (and waiting-producer? best (positive? best-rank)
          (< energy (* 2 SC2-NEXUS-CHRONO-BOOST-ENERGY))
-         (< frame (SC2-SECONDS->FRAMES 230.0)) ; pro-data: hit minimum plus the 40s attack window
+         (< frame (SC2-SECONDS->FRAMES
+                   (if (eq? first-product 'immortal) 265.0 230.0))) ; pro-data: hit minimum plus 40s
          (frame-perception? fp) (not (fp-enemy-near-th-14? fp))
-         (zero? (fp-ally-count fp 'void-ray))))
-  (and (not hold-probe?) (not hold-for-air?) best))
+         (zero? (fp-ally-count fp first-product))))
+  (and (not hold-probe?) (not hold-for-production?) best))
 
 ;; -----------------------------------------------------------------------------
 ;; 6. Loop 64 A5 (`#1755`, Graph 20): Dynamic Phase & Situation Protoss Chrono Boost Policy

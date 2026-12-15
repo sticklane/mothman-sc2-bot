@@ -5,21 +5,27 @@
 (define-build pvp-proxy-robo-immortal
   #:matchup PvP
   #:archetype one-base-all-in
-  #:summary "22-Probe 2-Gate double-gas Cyber into proxy Robotics Facility, Chrono Immortals, Warp Prism, and 3rd Gate + Battery"
+  #:summary "Two Gateways into a proxy Immortal with four Stalkers and two Zealots, then a Warp Prism"
 
+  ;; pro-data: Both forward Robo PvPs in the early Robo sample started the
+  ;; Core before the second Pylon and fielded four Stalkers. Two Zealots
+  ;; bring our escort plus one Immortal to the 16 supply attack threshold.
   #:steps
   ([13  pylon]
    [15  gateway]
    [16  assimilator]
    [17  assimilator      #:total 2]
    [18  gateway]
-   [19  pylon            #:placement proxy]
-   [20  cybernetics-core]
+   [@gateway cybernetics-core]
+   [@started:cybernetics-core pylon #:placement proxy]
    [@cyber robotics-facility #:placement proxy]
-   [@cyber warp-gate-research]
-   [@cyber stalker 3]
-   [@robo immortal 2     #:chrono #t]
+   [@cyber stalker 2]
+   [@cyber zealot 2]
+   [@robo immortal 1 #:chrono #t]
+   [@robo stalker 4]
+   [@robo warp-gate-research]
    [30  warp-prism]
+   [@robo immortal 2 #:chrono #t]
    [32  gateway          #:placement proxy]
    [32  shield-battery   #:placement proxy])
 
