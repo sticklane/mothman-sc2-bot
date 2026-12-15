@@ -8,6 +8,7 @@
 
 ;; One damaged miner, eleven healthy miners and an optional second mineral line.
 (define (breach #:enemy [enemy 'zergling] #:count [count 6] #:distance [distance 0.8]
+                #:scratch [scratch (make-hasheq)]
                 #:defenses [defenses '()] #:army [army '()] #:cloak [cloak 3]
                 #:worker [worker 'probe] #:damage [damage 10] #:hit-age [age 0]
                 #:second? [second? #f] #:visible? [visible? #t] #:illusion? [illusion? #f]
@@ -34,9 +35,8 @@
       (hash 'id (+ 300 i) 'type enemy 'x (+ 35.0 distance) 'y (+ 40.0 (* 0.75 i))
             'cloak cloak 'hallucination? illusion? 'hp enemy-hp 'max-hp enemy-hp)))
   (define allies (append workers army))
-  (when runtime? (check-wire workers bases enemies now race enemy))
+  (when runtime? (check-wire workers bases enemies now race enemy army))
   (define fp (build-frame-perception now allies bases enemies '() #:race race))
-  (define scratch (make-hasheq))
   (define result
     (step-mineral-line-defense!
      #:frame now #:race race #:enemy-race 'Unknown #:base-x 40.0 #:base-y 40.0
@@ -52,7 +52,7 @@
      #:prepool-pure-wr-surround-override? #f #:zero-econ-last-stand? #f
      #:eff-home-def-sup 2.0 #:active-nuke-pts '() #:map-grids #f
      #:vp-fix-raid? visible? #:eff-cam-x (if visible? 40.0 80.0) #:eff-cam-y 40.0
-     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee stalker)))))
+     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee stalker queen marauder)))))
   result)
 
 (define (moved r)
@@ -63,14 +63,16 @@
 
 ;; Exercise the actual attention scheduler and emitted action, including the
 ;; health delta between consecutive observations. No simulated worker deaths.
-(define (check-wire workers bases enemies now race enemy)
+(define (check-wire workers bases enemies now race enemy support)
   (define rt (make-live-bot-runtime #:race race))
   (define reaper? (eq? enemy 'reaper))
   (define air? (eq? enemy 'banshee))
   (define army
-    (for/list ([t (if (or reaper? air?) '() '(stalker stalker adept))] [i (in-naturals)])
-      (hash 'id (+ 500 i) 'type t 'x 42.0 'y (+ 42.0 i)
-            'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+    (if (pair? support)
+        support
+        (for/list ([t (if (or reaper? air?) '() '(stalker stalker adept))] [i (in-naturals)])
+          (hash 'id (+ 500 i) 'type t 'x 42.0 'y (+ 42.0 i)
+                'hp 80 'max-hp 80 'shield 80 'max-shield 80))))
   (define minerals
     (for/list ([i (in-range 8)])
       (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 36.5 i)
@@ -86,13 +88,23 @@
             'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used (if (null? army) 12 18) 'supply-cap 23
             'mineral-patches minerals 'ally-buildings bases
             'ally-units (append (if (< f now) healthy workers) army)
-            'enemy-units (if (< f now) '() enemies)))
+            'enemy-units (if (< f (if (pair? support) (- now 4) now)) '() enemies)))
     (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
-    (when (and reaper? (>= f now))
+    (when (and reaper? (>= f (- now 4)))
+      (when (and (pair? support) (= f (- now 4)))
+        (check-not-false
+         (for/or ([cmd (in-list (fairplay-step-result-wire-unit-commands step))])
+           (and (= (fairplay-unit-cmd-ability-id cmd) 23)
+                (memv 500 (fairplay-unit-cmd-unit-tags cmd))))
+         "The covering defender should engage before any worker takes damage"))
       (check-equal? (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()) '())
-      (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))])
+      (for* ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+             [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
+             #:when (<= 100 tag 111))
         (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 23
-                          "Miners should not chase the Reaper")))
+                          "Miners should not chase the Reaper")
+        (when (= (fairplay-unit-cmd-ability-id cmd) 16)
+          (check-equal? tag 100 "Healthy workers should keep mining"))))
     (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
           #:when (and (= (fairplay-unit-cmd-ability-id cmd) 16)
                       (memv 100 (fairplay-unit-cmd-unit-tags cmd))))
@@ -144,9 +156,49 @@
                            (ormap (lambda (tag) (<= 100 tag 113)) (fairplay-unit-cmd-unit-tags cmd))))
     cmd))
 
+(define guard (hash 'id 500 'type 'queen 'x 42.0 'y 42.0 'hp 175 'max-hp 175))
+(define (raid n #:guard [unit guard] #:scratch [scratch (make-hasheq)]
+              #:frame [frame 3600] #:hit? [hit? #t] #:visible? [visible? #t])
+  (breach #:scratch scratch #:worker 'drone #:frame frame #:second? #t
+          #:enemy 'reaper #:count n #:distance 5.0 #:damage (if hit? 8 0)
+          #:hit? hit? #:visible? visible? #:army (if unit (list unit) '())))
+
 (define suite
   (test-suite
    "Mineral line melee contact"
+   (test-case "A defender in range keeps a lone raider from pulling healthy miners"
+     (for* ([now '(3600 5280)] [worker '(drone scv probe)] [side '(1.0 -1.0)])
+       (define defender
+         (hash-set* guard 'type (case worker [(drone) 'queen] [(probe) 'stalker] [else 'marauder])
+                    'x (+ 35.0 (* side 7.0))))
+       (define r
+         (breach #:worker worker #:second? #t #:army (list defender)
+                 #:frame now #:enemy 'reaper #:damage 8 #:count 1 #:distance (* side 5.0)
+                 #:runtime? (and (eq? worker 'drone) (positive? side))))
+       (check-equal? (moved r) '(100))
+       (define target (mld-intent-spec-target-x (car (mineral-line-defense-result-intents r))))
+       (check-true (< 0.0 (* side (- 35.0 target)) 10.0)))
+     (check-equal? (moved (raid 1 #:hit? #f)) '())
+     (define off (raid 1 #:visible? #f))
+     (check-equal? (moved off) '())
+     (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids off))))
+   (test-case "Distant, retreating, incomplete and fake cover cannot protect the line"
+     (for ([u (list #f (hash-set guard 'x 49.0) (hash-set guard 'type 'zergling)
+                    (hash-set guard 'hallucination? #t) (hash-set guard 'build-progress 0.5))])
+       (check-equal? (length (moved (raid 1 #:guard u))) 12))
+     (define scratch (make-hasheq))
+     (hash-set! scratch 'v2-prev-retreating-frame 3596)
+     (hash-set! scratch 'v2-prev-retreating-combat-tag-set (seteqv 500))
+     (check-equal? (length (moved (raid 1 #:scratch scratch))) 12))
+   (test-case "Escalate on a second attacker and release stale reservations as pressure clears"
+     (define scratch (make-hasheq))
+     (define (step f n) (moved (raid n #:frame f #:scratch scratch)))
+     (check-equal? (step 3600 1) '(100))
+     (check-equal? (length (step 3604 2)) 12)
+     (check-equal? (step 3608 1) '(100))
+     (check-equal? (step 3612 0) '())
+     (check-true (hash-empty? (hash-ref scratch 'v2-raid-evac-worker-ht)))
+     (check-true (hash-empty? (hash-ref scratch 'v2-raid-evac-state-ht))))
    (test-case "Pulled Probes intercept a melee pack from either side without chasing a single tag"
      (for* ([side '(1 -1)] [wave '((zergling 6) (zealot 2))])
        (define cmd (apply first-defense-order side wave))
