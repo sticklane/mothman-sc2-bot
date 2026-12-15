@@ -104,9 +104,89 @@
   (for/list ([i (in-range 12)])
     (mk-unit (+ 70000 i) type (+ x (- (modulo i 4) 1.5)) (+ y (- (quotient i 4) 1)))))
 
+(define (bio-orders allies threats cd)
+  (define frame 3400)
+  (define army
+    (for/list ([p allies] [i (in-naturals 1)])
+      (mk-unit i (car p) (cadr p) (caddr p) #:cd cd)))
+  (define tags (map (lambda (u) (hash-ref u 'tag)) army))
+  (define foes
+    (for/list ([p threats] [i (in-naturals 301)])
+      (mk-unit i (car p) (cadr p) (caddr p))))
+  (define reg (make-squad-registry))
+  (for ([t tags]) (hash-set! (squad-registry-tag-owner reg) t 'main-army))
+  (define sq (hash-ref (squad-registry-squads reg) 'main-army))
+  (set-squad-record-state! sq 'commit)
+  (set-squad-record-state-entered-frame! sq (- frame 40))
+  (set-squad-record-objective-x! sq 88.0)
+  (set-squad-record-objective-y! sq 88.0)
+  (define (avg get) (exact->inexact (/ (apply + (map get allies)) (length allies))))
+  (define x (avg cadr))
+  (define y (avg caddr))
+  (define fp (build-frame-perception frame army '() foes '() #:race 'Terran))
+  (step-squad-micro!
+   reg (make-squad-ability-state) fp
+   (list (squad-view 'main-army 'commit tags #f x y (exact->inexact (length tags)) #f))
+   (make-default-fairplay-tactical-budget
+    #:frame frame #:cam-x x #:cam-y y #:camera-fixated? #t
+    #:focused-squad-id 'main-army #:max-onscreen-batches 3)
+   (make-order-ledger)))
+
 (define w63-squad-micro-suite
   (test-suite
    "Wave 63 Lane W63-P1-3 Squad Micro Convoy-Pace & Closeout Suite"
+
+   (test-case "A flanking Zergling must not turn cooling Marines back into a pack"
+     (define marines
+       (for*/list ([x '(-0.45 0.45)] [y '(-0.9 0.0 0.9)])
+         (list 'marine (+ 64.0 x) (+ 64.0 y))))
+     (define pack
+       (for*/list ([x '(2.3 3.2)] [y '(-1.6 -0.8 0.0 0.8 1.6)])
+         (list 'zergling (+ 64.0 x) (+ 64.0 y))))
+     (define flank (cons '(zergling 62.5 64.0) pack))
+     (define (move foes)
+       (define bs (bio-orders marines foes 9.0))
+       (check-equal? (length bs) 1)
+       (define b (car bs))
+       (check-equal? (tactical-command-batch-kind b) 'batch-move)
+       (check-equal? (sort (tactical-command-batch-unit-tags b) <) '(1 2 3 4 5 6))
+       (values (tactical-command-batch-target-x b) (tactical-command-batch-target-y b)))
+     (define-values (x y) (move flank))
+     (check-true (< x 64.0) "Move away from the larger group")
+     (check-true (> (abs (- y 64.0)) 0.75) "Leave a gap around the flanker")
+     (define-values (rx ry) (move (reverse flank)))
+     (check-= rx x 0.01)
+     (check-= ry y 0.01)
+     (define-values (sx sy) (move pack))
+     (check-true (< sx 64.0))
+     (check-= sy 64.0 0.01)
+     (define mirrored
+       (for/list ([e flank]) (list (car e) (- 128.0 (cadr e)) (caddr e))))
+     (define-values (mx my) (move mirrored))
+     (check-true (> mx 64.0))
+     (check-true (> (abs (- my 64.0)) 0.75))
+     (define mixed (bio-orders (cons '(reaper 64.0 64.0) marines) flank 9.0))
+     (define step (findf (lambda (b) (eq? (tactical-command-batch-kind b) 'batch-move)) mixed))
+     (check-not-false step)
+     (check-true (< (tactical-command-batch-target-x step) 64.0))
+     (define ready (bio-orders marines flank 0.0))
+     (check-true (pair? ready))
+     (for ([b ready])
+       (check-not-false (memq (tactical-command-batch-kind b) '(batch-attack-pos batch-attack-unit)))))
+
+   (test-case "A larger group to one side cannot displace Marines toward a closer pursuer"
+     ;; A small Terran group with Zerglings on two fronts. The closest is
+     ;; directly south, so no turn should sacrifice the clear northern step.
+     (define army '((marine 63.5 64.0) (marine 64.5 64.0)))
+     (define foes
+       (cons '(zergling 64.0 62.0)
+             (for/list ([i (in-range 6)])
+               (list 'zergling 60.0 (+ 63.0 (* i 0.75))))))
+     (define bs (bio-orders army foes 9.0))
+     (check-equal? (length bs) 1)
+     (check-equal? (tactical-command-batch-kind (car bs)) 'batch-move)
+     (check-= (tactical-command-batch-target-x (car bs)) 64.0 0.01)
+     (check-true (> (tactical-command-batch-target-y (car bs)) 66.0)))
 
    (test-case "A Tank standoff keeps mobile support clear and leaves deployed weapons available"
      (define lurkers

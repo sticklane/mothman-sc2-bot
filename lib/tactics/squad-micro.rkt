@@ -7415,7 +7415,20 @@
                         (values alx aly)
                         (values kx0 ky0)))
                   (values kx0 ky0)))
-            (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units) kx ky)]))
+            ;; Reapers on their own can escape over cliffs. Only apply
+            ;; ground spacing when the moving group includes slower infantry.
+            (define gap
+              (and bio-melee-kite-urgent?
+                   (for/or ([u (in-list final-cooling-units)])
+                     (memq (uh-sym u) '(marine marauder)))
+                   (for/and ([u (in-list final-cooling-units)])
+                     (memq (uh-sym u) '(marine marauder reaper)))
+                   (swarm-kite-waypoint (filter melee-enemy-entry? enemy-entries)
+                                        mcx mcy kx ky SHARED-KITE-STEP-TILES
+                                        (for/fold ([r 0.0]) ([u (in-list final-cooling-units)])
+                                          (flmax r (unit-collision-radius (uh-sym u)))))))
+            (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units)
+                             (if gap (car gap) kx) (if gap (cdr gap) ky))]))
 
        (when (and (> rem 0) (pair? unloaded-escort-prisms))
          (define non-prism-pool
