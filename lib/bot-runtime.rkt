@@ -80,6 +80,7 @@
          "tactics/emergency-scan.rkt"
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
+         (only-in "tactics/worker-intercept.rkt" worker-defense-enemies)
          (prefix-in retreat: "tactics/worker-retreat.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
          (prefix-in sb2: (only-in "fairplay/selection-batcher.rkt"
@@ -13016,9 +13017,7 @@
                          [else
                           (within-own-th-dist? ex ey 16.0)]))))))) ; physics: 16.0t combat breach perimeter
   (define in-base-enemies
-    (let* ([u-hits (filter in-base-enemy-pred? enemy-units)]
-           [b-hits (filter in-base-enemy-pred? enemy-bldgs)])
-      (if (null? b-hits) u-hits (append u-hits b-hits))))
+    (worker-defense-enemies step-fp enemy-units enemy-bldgs in-base-enemy-pred? in-completed-cannon-zone?))
   (define proxy-wset-all (rt-cheese-proxy-worker-tags rt))
   (define active-scout-wid-now (hash-ref scout-st-top 'v2-scout-worker-id #f))
   (define prev-sticky-def-tags (hash-ref (rt-l2-scratch rt) 'v2-sticky-def-worker-tags '()))

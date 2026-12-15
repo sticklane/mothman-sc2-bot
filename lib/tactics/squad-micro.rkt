@@ -39,6 +39,7 @@
                   classify-enemy-wall-state
                   plan-own-wall-integrity-defense
                   plan-counter-expansion-and-gas-blocks)
+         "worker-intercept.rkt"
          "retreat-route.rkt"
          "order-ledger.rkt"
          "concave-positioning.rkt")
@@ -4185,8 +4186,20 @@
               (define u0 (and fp (fp-ally-unit-by-tag fp t)))
               (and u0 (eq? (uh-sym u0) 'queen)))
             (fp-queen-spore-tether-info fp own-bldg-pts-off home-x home-y)))
+     ;; Keep the same leash on and off camera. A worker-only group can
+     ;; defend the expansion even while the camera is at the other base.
+     (define worker-contact
+       (and home-def-worker-rush-clamp? (not urgent-retreat-off?)
+            (pair? tags) (pair? (cdr tags))
+            (for/and ([t (in-list (or all-squad-tags tags))])
+              (define u (fp-ally-unit-by-tag fp t))
+              (and u (memq (uh-sym u) '(scv probe drone))))
+            (worker-group-contact fp (squad-view-centroid-x sv) (squad-view-centroid-y sv))))
+     (define leash-x (if worker-contact (car worker-contact) home-x))
+     (define leash-y (if worker-contact (cdr worker-contact) home-y))
      (define-values (clamped-tx clamped-ty)
        (cond
+         [worker-contact (values leash-x leash-y)]
          [(and home-def-worker-rush-clamp?
                (fl> (dist2d raw-tx raw-ty home-x home-y) 8.4)) ; physics: 8.4t + <=2.1t 3t-grid snap guarantees <=10.5t of home
           (let* ([dxh (fl- raw-tx home-x)]
@@ -4205,8 +4218,8 @@
      (define qy0 (if detour (cdr detour) (quantize-minimap clamped-ty)))
      (define-values (qx qy)
        (if (and home-def-worker-rush-clamp?
-                (fl> (dist2d qx0 qy0 home-x home-y) 10.5)) ; physics: <=10.5t hard post-quantization TownHall leash
-           (values (quantize-minimap home-x) (quantize-minimap home-y))
+                (fl> (dist2d qx0 qy0 leash-x leash-y) 10.5)) ; physics: <=10.5t hard post-quantization TownHall leash
+           (values (quantize-minimap leash-x) (quantize-minimap leash-y))
            (values qx0 qy0)))
      (define recon-already-moving-3.5t?
        (and (eq? sid 'recon-scout)
@@ -4812,6 +4825,12 @@
                                           (fp-entry-x focus-ee) (fp-entry-y focus-ee) #f)
                   (tactical-command-batch sid 'viewport-box #t 'batch-attack-unit 'attack
                                           tags (fp-entry-tag focus-ee) #f #f #f)))]
+            [(and (eq? sid 'home-defense) (pair? healthy-ws) (pair? (cdr healthy-ws))
+                  (other-base-contact fp thx thy))
+             => (lambda (pt)
+                  (hash-remove! SQUAD-WORKER-RUSH-POCKET-TABLE sq)
+                  (try-emit-point! 'batch-attack-pos 'attack (map uh-tag atk-cohort)
+                                   (car pt) (cdr pt)))]
             [else
              (define-values (msx msy mcnt)
                (for/fold ([sx 0.0] [sy 0.0] [cnt 0])

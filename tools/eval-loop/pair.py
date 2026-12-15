@@ -90,7 +90,7 @@ def sims(lane, snaps, out):
     save(out / "comparison.json", delta(lane, *results))
 
 
-def paired_recheck(path, prior, identity, remaining, regular_count):
+def paired_recheck(path, prior, identity, remaining, regular_count, *, shared_only=False):
     """Prefer a regression, then an early loss shared by both versions."""
     if not prior or not any(
         k.startswith(("lib/", "builds/", "bots/", "data/", "compiler/"))
@@ -116,7 +116,7 @@ def paired_recheck(path, prior, identity, remaining, regular_count):
 
     eligible = {key(row): row for row in remaining if row in fixtures}
     for pair in sorted(pairs, key=lambda p: p["delta"]):
-        if pair["delta"] >= 0:
+        if shared_only or pair["delta"] >= 0:
             break
         row = eligible.get(tuple(pair["fixture"]))
         if row:
@@ -208,17 +208,15 @@ def attack_rotation(rows, identity, runs, snapshots):
 
 
 def external_rotation(rows, identity, runs, snapshots, maps, policy):
-    """Keep the four regular matches and add at most one diagnostic replay."""
-    screen = next(
-        (
-            p
-            for p in sorted(runs.glob("*-screen"), reverse=True)
-            if all(
-                (p / f"{k}.json").is_file() for k in ("job", "fixtures", "comparison")
-            )
-        ),
-        None,
-    )
+    """Keep four regular matches, with room for a drop and a shared loss."""
+    screens = [
+        p
+        for p in sorted(runs.glob("*-screen"), reverse=True)
+        if all((p / f"{k}.json").is_file() for k in ("job", "fixtures", "comparison"))
+    ]
+    screen = screens[0] if screens else None
+    shared_reviews = set()
+    played = set()
     number = 0
     history = []
     repeated = set()
@@ -227,7 +225,10 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
             continue
         number = max(number, read(path / "job.json")["number"] + 1)
         if (path / "fixtures.json").is_file():
-            repeated.add(read(path / "fixtures.json").get("recheck"))
+            manifest = read(path / "fixtures.json")
+            repeated.add(manifest.get("recheck"))
+            shared_reviews.add(manifest.get("shared_loss"))
+            played.update(digest(r) for r in manifest["matches"][4:])
             if (path / "comparison.json").is_file():
                 history.append(path)
 
@@ -237,8 +238,8 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
     pool = {matchup(r) for r in rows}
     scheduled = {matchup(r) for r in chunk(rows, number)}
 
-    def review(path, regular_only=False):
-        if path is None or path.name in repeated:
+    def review(path, regular_only=False, shared_only=False):
+        if path is None or path.name in (shared_reviews if shared_only else repeated):
             return None
         fixtures = read(path / "fixtures.json")["matches"]
         if regular_only:
@@ -247,7 +248,8 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
         eligible = [
             r
             for r in fixtures
-            if matchup(r) in pool
+            if (not shared_only or (r.get("cohort") == "core" and digest(r) not in played))
+            and matchup(r) in pool
             and matchup(r) not in scheduled
             and r["map"] in maps
             and r["map"] not in policy["confirmation_maps"]
@@ -258,7 +260,9 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
             return None
         source = snapshots / read(path / "job.json")["candidate"] / "identity.json"
         if source.is_file():
-            return paired_recheck(path, read(source), identity, eligible, len(fixtures))
+            return paired_recheck(
+                path, read(source), identity, eligible, len(fixtures), shared_only=shared_only
+            )
         return None
 
     retry = review(screen)
@@ -270,7 +274,20 @@ def external_rotation(rows, identity, runs, snapshots, maps, policy):
             if drop and not drop.get("reason"):
                 retry = drop
                 break
-    return {"next_batch": number, "recheck": retry} if retry else {}
+    # An older screen can already have spent its regression slot before
+    # the next version is ready. Keep its shared loss eligible for one block.
+    rotation = {}
+    if retry:
+        rotation["recheck"] = retry
+        played.add(digest(retry["match"]))
+        if retry.get("reason") == "shared-loss":
+            shared_reviews.add(retry["run"])
+    for source in reversed(screens[:2]):
+        shared = review(source, shared_only=True)
+        if shared:
+            rotation["shared_loss"] = shared
+            break
+    return dict(rotation, next_batch=number) if rotation else {}
 
 
 def make_plan(base, candidate, out, n):
@@ -332,14 +349,13 @@ def ladder_manifest(lane, plan, n, candidate):
         rows = chunk(rows, n, {"attack": ATTACK_BATCH, "defense": 3}.get(lane, 4))
     manifest = {"matches": rows}
     rotation = doc.get("rotation", {})
-    if (
-        lane in ("attack", "external")
-        and n == rotation.get("next_batch")
-        and "recheck" in rotation
-    ):
-        retry = rotation["recheck"]
-        rows.append(retry["match"])
-        manifest["recheck"] = retry["run"]
+    if lane in ("attack", "external") and n == rotation.get("next_batch"):
+        for slot in (("recheck", "shared_loss") if lane == "external" else ("recheck",)):
+            if slot in rotation:
+                retry = rotation[slot]
+                require(retry["match"] not in rows, "duplicate rematch")
+                rows.append(retry["match"])
+                manifest[slot] = retry["run"]
     if lane not in ("screen", "attack", "external"):
         return manifest
 

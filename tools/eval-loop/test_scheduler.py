@@ -469,6 +469,7 @@ class SchedulerTests(unittest.TestCase):
                 for i in range(8)
             ]
             fixtures = [dict(row, random_seed=i + 10) for i, row in enumerate(rows)]
+            fixtures[6]["cohort"] = "core"
             save(screen / "fixtures.json", {"matches": fixtures})
             save(screen / "job.json", {"candidate": "."})
             games = [
@@ -502,6 +503,7 @@ class SchedulerTests(unittest.TestCase):
             save(root / "identity.json", old)
             self.assertEqual(plan(old), {})
             self.assertEqual(plan()["recheck"]["match"], fixtures[6])
+            self.assertNotIn("shared_loss", plan())
             policy["confirmation_maps"] = ["m"]
             self.assertEqual(plan(), {})
             policy["confirmation_maps"] = []
@@ -512,7 +514,8 @@ class SchedulerTests(unittest.TestCase):
             save(root / "details.json", {"policy": digest(policy)})
             with patch("pair.HOME", root):
                 first = ladder_manifest("external", root, 0, root)
-                self.assertEqual(first["matches"], rows[:4] + [fixtures[7]])
+                self.assertEqual(first["matches"], rows[:4] + [fixtures[7], fixtures[6]])
+                self.assertEqual(first["shared_loss"], screen.name)
                 self.assertEqual(
                     ladder_manifest("external", root, 1, root)["matches"], rows[4:]
                 )
@@ -520,6 +523,19 @@ class SchedulerTests(unittest.TestCase):
             run.mkdir()
             save(run / "fixtures.json", first)
             save(run / "job.json", {"number": 0})
+            self.assertEqual(plan(), {})
+            # A previous worker only played the drop. Preserve the shared
+            # loss after the next screen arrives, then consume it once.
+            save(run / "fixtures.json", {"matches": first["matches"][:5], "recheck": screen.name})
+            newer = root / "102-screen"
+            newer.mkdir()
+            save(newer / "job.json", {"candidate": "."})
+            save(newer / "fixtures.json", {"matches": []})
+            save(newer / "comparison.json", {"pairs": []})
+            self.assertEqual(plan(), {})  # Already due in the regular rotation.
+            save(run / "job.json", {"number": 1})
+            self.assertEqual(plan()["shared_loss"]["match"], fixtures[6])
+            save(run / "fixtures.json", first)
             self.assertEqual(plan(), {})
 
     def test_external_regressions_get_one_reviewed_rematch(self):
