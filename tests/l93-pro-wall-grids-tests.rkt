@@ -668,6 +668,23 @@
        (define pending (hash 'type 'supply-depot 'x (car second-depot) 'y (cdr second-depot)))
        (check-true (format "~a respect pending Depot" label)
                    (not (member (place 'supply-depot (list pending)) depot-slots)))
+       ;; On real placement grids, make two approved turrets complement
+       ;; each other without disturbing the existing ramp wall.
+       (add! 'supply-depot-lowered second-depot)
+       (define first-tower (place 'missile-turret))
+       (add! 'missile-turret first-tower)
+       (define second-tower (place 'missile-turret))
+       (define reach (hash-ref (sc2-unit-combat-stats 'missile-turret) 'air-range))
+       (define line
+         (filter (lambda (pt) (<= (dist2d bx by (car pt) (cdr pt)) 13.0)) (points 'minerals)))
+       (check-equal (format "~a mineral line" label) (length line) 8)
+       (check-true (format "~a paired turret reach" label)
+                   (for/and ([pt line])
+                     (for/or ([t (list first-tower second-tower)])
+                       (<= (dist2d (car pt) (cdr pt) (car t) (cdr t)) reach))))
+       (check-true (format "~a legal second turret" label)
+                   (footprint-buildable-on-grid? mg (car second-tower) (cdr second-tower)
+                                                 1.0 1.0 ((hash-ref mg 'height-ref) (exact-floor bx) (exact-floor by))))
        (when (and (hash-ref tr 'grid-solved? #f)
                   (not (hash-ref tr 'seals-with-addon? #f))
                   (or (not (hash-ref tr 'addon-clear? #f))
@@ -744,6 +761,53 @@
       (check-true (format "~a covers the mineral arc (outer ~a)" tower outer?)
                   (>= covered (if (eq? race 'Protoss) 6 8))
                   (format "site (~a, ~a) covers ~a patches" x y covered))))
+  ;; Existing towers cover the middle of these replay mineral lines.
+  ;; Repeating the best first site would leave the far end exposed.
+  (let ()
+    (define (nodes sym offsets)
+      (for/list ([p offsets])
+        (hasheq 'type sym 'x (+ 64.0 (car p)) 'y (+ 64.0 (cadr p)) 'build-progress 1.0)))
+    (define south '((-1 -7) (-2 -6) (-5 -5) (2 -7) (6 -5) (-6 -4) (7 -4) (3 -6)))
+    (define north '((7 0) (1 6) (8 1) (7 4) (6 5) (2 7) (7 2) (5 6)))
+    (for* ([outer? '(#t #f)]
+           [spec '((Terran command-center missile-turret (-1 -3))
+                   (Zerg hatchery spore-crawler (-1 -4))
+                   (Protoss nexus photon-cannon (10 -3)))])
+      (match-define (list race base tower old) spec)
+      (define protoss? (eq? race 'Protoss))
+      (define patches (nodes 'mineral-field (if protoss? north south)))
+      (define gas (nodes 'vespene-geyser (if protoss? '((-3 7) (7 -3)) '((-7 -1) (7 -1)))))
+      (define pylons (if protoss? (nodes 'pylon '((-2 5) (5 -2))) '()))
+      (define defenses (nodes tower (list old)))
+      (define buildings (append (nodes base '((0.5 0.5))) defenses pylons))
+      (define grid (mk-outer-grids (eq? race 'Zerg)))
+      (define-values (x y)
+        (solve-pro-simcity-layout-placement
+         tower race 64.5 64.5 82.5 82.5 #:enemy-x 131.5 #:enemy-y 128.5
+         #:ally-bldgs buildings #:mineral-patches patches #:geysers gas
+         #:map-grids grid #:enemy-race 'Terran #:allow-choke-wall? (not outer?)))
+      (define reach (hash-ref (sc2-unit-combat-stats tower) 'air-range))
+      (define (near? x y m r) (<= (dist2d x y (hash-ref m 'x) (hash-ref m 'y)) r))
+      (define gaps (filter (lambda (m) (not (near? (+ 64 (car old)) (+ 64 (cadr old)) m reach))) patches))
+      (check-true (format "~a supplements first defense (outer ~a)" tower outer?)
+                  (and (pair? gaps) (for/and ([m gaps]) (near? x y m reach))))
+      (when protoss?
+        (check-true "supplemental cannon powered" (for/or ([p pylons]) (near? x y p 6.45))))
+      (when (eq? race 'Zerg)
+        (check-true "supplemental spore on creep"
+                    (footprint-on-creep? tower x y (hash-ref grid 'creep-ref))))))
+  (let ()
+    ;; An expansion without a turret takes priority over filling a gap at home.
+    (define (node sym x y) (hasheq 'type sym 'x x 'y y 'build-progress 1.0))
+    (define-values (x y)
+      (solve-pro-simcity-layout-placement
+       'missile-turret 'Terran 64.5 64.5 94.5 64.5 #:enemy-x 131.5 #:enemy-y 128.5
+       #:ally-bldgs (list (node 'command-center 64.5 64.5) (node 'command-center 94.5 64.5)
+                          (node 'missile-turret 63.0 61.0))
+       #:mineral-patches (for*/list ([cx '(64.0 94.0)] [dx '(-6 -4 -2 -1 1 2 4 6)])
+                           (node 'mineral-field (+ cx dx) 58.0))
+       #:map-grids (mk-outer-grids #f)))
+    (check-true "first turret at expansion before second at main" (< (dist2d x y 94.5 58.0) 9.0)))
   (let ()
     (define (nodes sym offsets)
       (for/list ([p offsets])
