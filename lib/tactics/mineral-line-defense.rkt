@@ -270,9 +270,45 @@
                               (hash-ref weapon 'ground-range))))))
         #:include-bldgs? #f)))
 
-;; A worker attack lease excludes that worker from damage rotation. Do not
-;; chase a faster ranged group across the mineral line. Keep the ordinary
-;; defense when a worker can engage, or there is another target to defend.
+;; Model the first miner's approach to the nearest attacker. Count only the
+;; part of that segment inside each attacker's range. This estimates exposure
+;; at base DPS, without assuming a free volley, upgrades or splash damage.
+(define (exposed-worker-charge? fp enemies)
+  (define n (length enemies))
+  (define-values (sx sy)
+    (for/fold ([x 0.0] [y 0.0]) ([e (in-list enemies)])
+      (values (+ x (hash-ref e 'x)) (+ y (hash-ref e 'y)))))
+  (define lead
+    (fp-grid-nearest (frame-perception-ally-ground-grid fp) (/ sx n) (/ sy n)
+                     32.0 ; physics: both groups within 16 tiles of the last base
+                     #:include-bldgs? #f #:pred fp-entry-true-worker?))
+  (and lead
+       (let* ([x (fp-entry-x lead)] [y (fp-entry-y lead)]
+              [worker (sc2-unit-combat-stats (fp-entry-sym lead))]
+              [wr (unit-collision-radius (fp-entry-sym lead))]
+              [target (argmin (lambda (e) (dist2d x y (hash-ref e 'x) (hash-ref e 'y))) enemies)]
+              [dx (- (hash-ref target 'x) x)] [dy (- (hash-ref target 'y) y)]
+              [d (sqrt (+ (sqr dx) (sqr dy)))]
+              [walk (- d wr (unit-collision-radius (canon-unit-sym target))
+                       (hash-ref worker 'ground-range))])
+         (and (positive? walk)
+              (let ([damage
+                     (for/sum ([e (in-list enemies)])
+                       (define sym (canon-unit-sym e))
+                       (define stats (sc2-unit-combat-stats sym))
+                       (define reach (+ (hash-ref stats 'ground-range) wr (unit-collision-radius sym)))
+                       (define ex (- (hash-ref e 'x) x))
+                       (define ey (- (hash-ref e 'y) y))
+                       (define along (/ (+ (* ex dx) (* ey dy)) d))
+                       (define across (/ (- (* ex dy) (* ey dx)) d))
+                       (define half (sqrt (max 0.0 (- (sqr reach) (sqr across)))))
+                       (define exposed (max 0.0 (- (min walk (+ along half))
+                                                   (max 0.0 (- along half)))))
+                       (* (hash-ref stats 'ground-dps) (/ exposed (hash-ref worker 'speed))))])
+                (>= damage (+ (hash-ref worker 'max-hp) (hash-ref worker 'max-shield))))))))
+
+;; A worker attack lease excludes that miner from damage rotation. Retain
+;; contact defense, worker rushes, and attacks against unfinished structures.
 (define (outpaced-by-raiders? fp enemies bases worker-emergency?)
   (and (not worker-emergency?)
        (pair? bases)
@@ -280,12 +316,20 @@
        (or (null? (cdr bases))
            (and (null? (cdr enemies)) (covered-skirmisher? fp (car enemies))))
        (for/and ([e (in-list enemies)])
-         (and (faster-ranged-raider? e)
+         (define sym (canon-unit-sym e))
+         (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
+         (and stats (not (rec-hallucination? e))
+              (not (sc2-unit-is-flying-sym? sym))
+              (positive? (hash-ref stats 'speed))
+              (positive? (hash-ref stats 'ground-dps))
+              (> (hash-ref stats 'ground-range) 1.0) ; physics: exclude melee contact
               (not (fp-grid-ormap-within
                     (frame-perception-ally-ground-grid fp) (hash-ref e 'x) (hash-ref e 'y)
                     1.5 ; physics: worker contact and movement between observations
                     (lambda (ee _d2) (fp-entry-true-worker? ee))
-                    #:include-bldgs? #f))))))
+                    #:include-bldgs? #f))))
+       (or (andmap faster-ranged-raider? enemies)
+           (and (pair? (cdr enemies)) (exposed-worker-charge? fp enemies)))))
 
 ;; Aim at an occupied position in the main group. A command tied to one
 ;; wounded worker ends when it dies and follows it if it runs past the pack.
@@ -857,6 +901,7 @@
 
      (define base-meta-ht (make-hasheqv))
      (define rotate-only (mutable-seteqv))
+     (define hit-with-cover (make-hasheqv))
      (define prev-ret-f (hash-ref raid-evac-l2s 'v2-prev-retreating-frame -9999))
      (define prev-ret-set
        (and (<= 0 (- frame prev-ret-f) (SC2-SECONDS->FRAMES 1.43))
@@ -894,7 +939,7 @@
         (lambda (ee)
           (define e (fp-entry-unit ee))
           (define sym (canon-unit-sym e))
-          (and (raid-gnd-sym? sym)
+          (and (not (fp-entry-air? ee))
                (univ-hostile-raider? e sym)
                (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
                (sc2-unit-can-attack-ground? sym)
@@ -904,6 +949,13 @@
                       (> (hash-ref stats 'ground-dps 0.0) 0.0)
                       (<= (dist2d wx wy (fp-entry-x ee) (fp-entry-y ee))
                           (+ reach wr (unit-collision-radius sym)))))))))
+
+     (define (exposed-miners miners)
+       (for/hasheqv ([w (in-list miners)]
+                     #:when (and (recently-hit? w) (< (rec-total-hp-sh w) (rec-max-hp-sh w)))
+                     #:do [(define attacker (ranged-threat-to w))]
+                     #:when attacker)
+         (values (hash-ref w 'id) (fp-entry-unit attacker))))
 
      ;; Evaluate each ready grounded TownHall for mine quarantine, pre-breach wall collapse, & raid evac
      (for ([th (in-list ready-gnd-ths)])
@@ -1498,7 +1550,17 @@
                      (> wb-val (* 1.05 local-any-def-val-14t))))) ; pro-data: >1.05x busting army collapsing <45% wall triggers pre-breach evac (#5197582)
             (when (and (not one-base-wounded-only-evac?)
                        (or air-enter? gnd-enter? univ-enter? first-death-enter? pre-breach-wall-enter?))
-              (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])))
+              (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])
+         ;; A favorable local army comparison does not protect a miner
+         ;; already taking ranged fire. Leave the rest of the line working.
+         (when (and local-worker-dmg-48f? (not nuke-near-th?)
+                    (not one-base-wounded-only-evac?)
+                    (not (hash-has-key? raid-evac-state-ht tid))
+                    (not (set-member? rotate-only tid)))
+           (define exposed (exposed-miners local-ws))
+           (unless (hash-empty? exposed)
+             (hash-set! hit-with-cover tid exposed)
+             (set-add! rotate-only tid)))))
 
      (when one-base-wounded-only-evac?
        (for ([old-tid (in-list (hash-keys raid-evac-state-ht))])
@@ -1751,15 +1813,13 @@
              #:when (or one-base-wounded-only-evac? (set-member? rotate-only (hash-ref th 'id))))
          (define tid (hash-ref th 'id 0))
          (define bmeta (hash-ref base-meta-ht tid #f))
+         (define hit-only (hash-ref hit-with-cover tid #f))
          (define exposed
-           (for/hasheqv ([w (in-list (if (vector? bmeta) (vector-ref bmeta 4) '()))]
-                         #:when (and (recently-hit? w) (< (rec-total-hp-sh w) (rec-max-hp-sh w)))
-                         #:do [(define attacker (ranged-threat-to w))]
-                         #:when attacker)
-             (values (hash-ref w 'id) (fp-entry-unit attacker))))
+           (or hit-only (exposed-miners (if (vector? bmeta) (vector-ref bmeta 4) '()))))
          (define raiders-now
            (and (vector? bmeta)
                 (cond
+                  [hit-only (hash-values exposed)]
                   [(pair? (vector-ref bmeta 5)) (vector-ref bmeta 5)]
                   [(not (hash-empty? exposed)) (hash-values exposed)]
                   [else (vector-ref bmeta 6)])))
@@ -1774,10 +1834,11 @@
               (filter (lambda (w)
                         (define wid (hash-ref w 'id 0))
                         (define cur-hp (rec-total-hp-sh w))
-                        (or (< cur-hp 20.0) ; pro-data: W58-P0-1D <20.0 HP critical pull
-                            (hash-has-key? exposed wid)
-                            (and (recently-hit? w)
-                                 (< cur-hp (* 0.78 (rec-max-hp-sh w 40.0)))))) ; pro-data: pull hit worker at <78% EHP before 2-shot kill
+                        (or (hash-has-key? exposed wid)
+                            (and (not hit-only)
+                                 (or (< cur-hp 20.0) ; pro-data: W58-P0-1D <20.0 HP critical pull
+                                     (and (recently-hit? w)
+                                          (< cur-hp (* 0.78 (rec-max-hp-sh w 40.0)))))))) ; pro-data: pull hit worker at <78% EHP before 2-shot kill
                       local-ws))
             (define wounded-set (for/seteqv ([w (in-list wounded-ws)]) (hash-ref w 'id 0)))
             (for ([wid (in-list (hash-keys raid-evac-worker-ht))])

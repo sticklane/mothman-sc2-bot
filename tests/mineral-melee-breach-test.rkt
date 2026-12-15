@@ -52,7 +52,7 @@
      #:prepool-pure-wr-surround-override? #f #:zero-econ-last-stand? #f
      #:eff-home-def-sup 2.0 #:active-nuke-pts '() #:map-grids #f
      #:vp-fix-raid? visible? #:eff-cam-x (if visible? 40.0 80.0) #:eff-cam-y 40.0
-     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee stalker queen marauder)))))
+     #:combat-unit-record? (lambda (u enemy?) (memq (hash-ref u 'type) '(zergling zealot reaper marine banshee stalker queen marauder roach hydralisk)))))
   result)
 
 (define (moved r)
@@ -70,7 +70,7 @@
   (define army
     (if (pair? support)
         support
-        (for/list ([t (if (or reaper? air?) '() '(stalker stalker adept))] [i (in-naturals)])
+        (for/list ([t (if (or reaper? air? (eq? enemy 'marine)) '() '(stalker stalker adept))] [i (in-naturals)])
           (hash 'id (+ 500 i) 'type t 'x 42.0 'y (+ 42.0 i)
                 'hp 80 'max-hp 80 'shield 80 'max-shield 80))))
   (define minerals
@@ -83,15 +83,15 @@
   (define sent? #f)
   (for ([f (in-range (- now 48) (+ now 20) 4)])
     (define obs
-      (hash 'frame f 'race race 'enemy-race (if (or reaper? air?) 'Terran 'Zerg)
+      (hash 'frame f 'race race 'enemy-race (if (or reaper? air? (eq? enemy 'marine)) 'Terran 'Zerg)
             'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
             'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0 'supply-used (if (null? army) 12 18) 'supply-cap 23
             'mineral-patches minerals 'ally-buildings bases
             'ally-units (append (if (< f now) healthy workers) army)
             'enemy-units (if (< f (if (pair? support) (- now 4) now)) '() enemies)))
     (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
-    (when (and reaper? (>= f (- now 4)))
-      (when (and (pair? support) (= f (- now 4)))
+    (when (and (memq enemy '(reaper marine roach)) (>= f (- now 4)))
+      (when (and reaper? (pair? support) (= f (- now 4)))
         (check-not-false
          (for/or ([cmd (in-list (fairplay-step-result-wire-unit-commands step))])
            (and (= (fairplay-unit-cmd-ability-id cmd) 23)
@@ -102,7 +102,7 @@
              [tag (in-list (fairplay-unit-cmd-unit-tags cmd))]
              #:when (<= 100 tag 111))
         (check-not-equal? (fairplay-unit-cmd-ability-id cmd) 23
-                          "Miners should not chase the Reaper")
+                          "Miners should not chase the ranged attackers")
         (when (= (fairplay-unit-cmd-ability-id cmd) 16)
           (check-equal? tag 100 "Healthy workers should keep mining"))))
     (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
@@ -237,13 +237,45 @@
      (for ([worker '(probe scv drone)])
        (void (breach #:worker worker #:runtime? #t #:frame 3500
                      #:enemy 'reaper #:count 1 #:distance 5.0 #:damage 8))))
-   (test-case "Only an out-of-reach, faster ranged group cancels a one-base worker chase"
+   (test-case "Do not charge through concentrated fire at the last base"
+     (for ([worker '(probe scv drone)])
+       (check-equal? (moved (breach #:worker worker #:runtime? #t #:frame 9800
+                                     #:enemy 'marine #:count 12 #:distance 5.0 #:damage 6))
+                     '(100))))
+   (test-case "Rotate a miner under ranged fire even when the expansion has defenders"
+     (define army
+       (for/list ([i (in-range 4)])
+         (hash 'id (+ 500 i) 'type 'stalker 'x 41.0 'y (+ 40.0 i)
+               'hp 80 'max-hp 80 'shield 80 'max-shield 80)))
+     (for* ([worker '(probe scv drone)] [unit '(roach hydralisk marauder)])
+       (define (line d #:hit [hit #t] #:leased [lease #f] #:live [live #f])
+         (breach #:worker worker #:army army #:enemy unit #:count 2 #:damage 12
+                 #:second? #t #:frame 9800 #:distance d #:hit? hit #:leased? lease #:runtime? live))
+       (check-equal? (moved (line 4.0 #:live (eq? unit 'roach))) '(100))
+       (check-equal? (moved (line 4.0 #:hit #f)) '())
+       (check-equal? (moved (line 4.0 #:leased #t)) '())
+       (check-equal? (moved (line 8.0)) '())))
+   (test-case "Do not chase a faster ranged group or one with a lethal approach"
      (define workers (list (hash 'id 100 'type 'scv 'x 35.0 'y 40.0 'hp 45)))
      (define fp (build-frame-perception 3500 workers '() '() '() #:race 'Terran))
      (define reaper (hash 'id 300 'type 'reaper 'x 40.0 'y 40.0 'hp 60))
      (define marine (hash-set* reaper 'id 301 'type 'marine))
      (define (skip? units [bases '(main)] [emergency? #f])
        (outpaced-by-raiders? fp units bases emergency?))
+     (define (wave sym n x)
+       (for/list ([i (in-range n)])
+         (hash-set* marine 'id (+ 400 i) 'type sym 'x x 'y (+ 38.5 (* 0.5 i)))))
+     (for ([unit '(marine marauder roach hydralisk)])
+       (for ([x '(40.0 30.0)])
+         (define force (wave unit 10 x))
+         (check-true (skip? force))
+         (check-false (skip? force '(main) #t))
+         (check-false (skip? force '(main natural)))
+         (check-false (skip? (cons (hash-set marine 'type 'zergling) force)))
+         (check-false (skip? (map (lambda (u) (hash-set u 'hallucination? #t)) force))))
+       (check-false (skip? (wave unit 10 35.8))))
+     (check-false (skip? (wave 'marine 2 40.0)))
+     (check-false (skip? (append (wave 'marine 2 40.0) (wave 'marine 8 52.0))))
      (check-true (skip? (list reaper)))
      (check-false (skip? (list (hash-set reaper 'x 35.8))))
      (check-false (skip? (list reaper marine)))
