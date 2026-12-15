@@ -3243,6 +3243,23 @@
                (ledger-reserve! ledger rbreq-pr)))))
        (define target-pgw (if (>= tot-pbases1 3) 6 4)) ; pro-data: 4-Gate + Robo on 2 bases, 6-Gate on 3+ bases
        (define gwnode-prec (lookup-sc2-tech-node 'gateway))
+       ;; Don't spend the next reinforcement on extra production capacity.
+       ;; Leave room for one trainable unit, not one per idle facility.
+       ;; The composition solver still decides what to train or save for.
+       (define reinforcement-minerals
+         (if (and (= tot-pbases1 2)
+                  (or (< (bo-eval-world-ready-bases w-prec1) tot-pbases1)
+                      (< standing-combat-sup (pro-target-army-supply-at race enemy-race frame))))
+             (for/fold ([cost 0]) ([unit '(immortal void-ray oracle phoenix)])
+               (define node (lookup-sc2-tech-node unit))
+               (define slot (sc2-tech-node-producer-slot node))
+               (if (and (> (count-equivalent-structures rdy-prec1 slot) 0)
+                        (> (ledger-open-slot-count ledger slot) 0)
+                        (>= (resource-ledger-avail-gas ledger) (sc2-tech-node-gas-cost node))
+                        (>= (resource-ledger-avail-supply ledger) (sc2-tech-node-supply-cost node)))
+                   (max cost (sc2-tech-node-min-cost node))
+                   cost))
+             0))
        (when (and gwnode-prec
                   (> (count-equivalent-structures rdy-prec1 'pylon) 0))
          (let loop-pgw ([added 0])
@@ -3252,7 +3269,9 @@
               'gateway))
            (when (and (< added 2) ; governor-param: at most 2 concurrent post-bailout Gateways per step
                       (< cur-pgw target-pgw)
-                      (>= (resource-ledger-avail-min ledger) (sc2-tech-node-min-cost gwnode-prec)))
+                      (>= (resource-ledger-avail-min ledger)
+                          (+ (sc2-tech-node-min-cost gwnode-prec)
+                             (if (< cur-pgw 2) 0 reinforcement-minerals)))) ; pro-data: keep the opening Gateway pair
              (hash-set! directives-ht 'gateway (bo-directives #f 0 #f 'main #f #t))
              (when (ledger-try-commit!
                     ledger

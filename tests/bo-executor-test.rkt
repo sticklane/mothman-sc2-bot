@@ -76,6 +76,40 @@
   (test-suite
    "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
 
+(test-case "Two-base Protoss recovery can reinforce before adding spare Gateways"
+  (define pb (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))
+  (define (recover bank #:robo [robo 0] #:air [air 1] #:gas [gas 325]
+                   #:gates [gates 2] #:cap [cap 62] #:bases [bases 1] #:stalkers [stalkers 2])
+    (define ready
+      (hasheq 'nexus bases 'gateway gates 'cybernetics-core 1 'stargate 1
+              'pylon 5 'assimilator 2 'robotics-facility robo))
+    (define input
+      (struct-copy macro-step-input
+        (mk-bo-step-input
+         #:frame 6890 #:minerals bank #:gas gas #:supply-used (+ 33 (* 2 stalkers)) #:supply-cap cap
+         #:mineral-harvesters 19 #:gas-harvesters 6
+         #:ready-bldgs ready #:total-bldgs (hash-set* ready 'nexus 2 'robotics-facility 1)
+         #:open-slots (hasheq 'worker 25 'townhall-any 0 'gateway gates 'stargate air 'robotics-facility robo)
+         #:units (hasheq 'probe 25 'stalker stalkers 'void-ray 1 'zealot 1 'adept 1)
+         #:anchors-xy (hasheq 'main '(32.0 . 32.0) 'natural '(55.0 . 35.0)))
+        [researched-upgrades '(warp-gate-research)]))
+    (define st (make-macro-engine-state))
+    (void (step-macro-engine! st (struct-copy macro-step-input input [frame 4300] [override-playbook pb])))
+    (macro-step-output-orders (step-macro-engine! st input)))
+  (define (gate? orders) (orders-have-sym? orders 'gateway))
+  (define tight (recover 150))
+  (check-false (gate? tight))
+  (check-true (ormap (lambda (o) (eq? 'counter-comp-train (macro-order-reason o))) tight))
+  (check-true (orders-have-sym? (recover 250 #:robo 1) 'immortal))
+  (define both (recover 400 #:robo 1))
+  (check-true (gate? both))
+  (check-true (orders-have-sym? both 'immortal))
+  (check-false (gate? (recover 150 #:bases 2)))
+  (for ([out (list (recover 150 #:gas 0) (recover 150 #:air 0) (recover 150 #:gates 1)
+                   (recover 150 #:bases 2 #:stalkers 6))])
+    (check-true (gate? out)))
+  (check-true (orders-have-sym? (recover 150 #:cap 39) 'pylon)))
+
 (test-case "Zerg handoff saves for the first inject after starting a safe natural"
   (define (recover bank #:bases [bases 2] #:pool [pool 1] #:slots [slots 1]
                    #:queens [queens 0] #:cap [cap 38] #:rush [rush 0] #:graduate? [graduate? #t])
