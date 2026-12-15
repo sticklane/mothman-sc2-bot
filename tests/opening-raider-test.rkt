@@ -29,7 +29,7 @@
           'ally-buildings (if home (list (entity 50 (if (eq? race 'Terran) 'command-center 'nexus) hx hy 1500)) '())
           'enemy-buildings (cons town
                                  (if static? (list (entity 56 'spine-crawler 139.0 34.0 300)) '()))))
-  (lambda (frame close? guards [seen workers] #:damage [damage 0])
+  (lambda (frame close? guards [seen workers] #:damage [damage 0] #:miners [miners #f])
     (define units
       (for/list ([i (in-range size)])
         (define u (entity (+ 100 i) type (+ (if close? 139.0 135.0) (* 0.1 i))
@@ -43,7 +43,9 @@
       (append (for/list ([i (in-range guards)])
                 (entity (+ 600 i) guard (+ 140.0 i) 35.0 175))
               (for/list ([i (in-range seen)])
-                (hash-set (entity (+ 700 i) (if zerg? 'drone 'probe) (+ 139.0 (* 0.45 i)) 28.0 40)
+                (define wx (if miners (car miners) 139.0))
+                (define wy (if miners (cdr miners) 28.0))
+                (hash-set (entity (+ 700 i) (if zerg? 'drone 'probe) (+ wx (* 0.45 i)) wy 40)
                           'display-type (if fog? 2 1)))))
     (define obs (hash-set* base 'frame frame 'ally-units units 'enemy-units enemies))
     (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
@@ -168,3 +170,35 @@
   (define-values (_finish searching? _cmds) (step 240 #t 2))
   (check-not-false approaching?)
   (check-false searching?))
+
+(for* ([type '(hellion adept)] [seen '(2 3)])
+  (test-case (format "~a sees ~a miners first, then the rest of the line" type seen)
+    (define step (if (eq? type 'hellion) (raid) (raid #:type 'adept #:size 3 #:guard 'stalker)))
+    (define-values (st active? _cmds) (step 204 #f 2 seen #:miners '(142.0 . 28.5)))
+    (check-eq? st 'commit)
+    (check-not-false active?)
+    (check-true
+     (for/or ([f (in-range 208 280 4)])
+       (define-values (_st _active? shots) (step f #t 2 16))
+       (shoots-worker? shots)))))
+
+(test-case "Two builders on the approach do not establish a mining line"
+  (define-values (_st active? _cmds) ((raid) 204 #f 2 2 #:miners '(138.0 . 36.0)))
+  (check-false active?))
+
+(test-case "Partial sightings still require an exposed, complete base and a healthy group"
+  (for ([step (list (raid #:fog? #t) (raid #:snapshot? #t) (raid #:progress 0.5)
+                    (raid #:hp 25) (raid #:static? #t) (raid #:home 'near))])
+    (define-values (_st active? _cmds) (step 204 #f 2 2 #:miners '(142.0 . 28.5)))
+    (check-false active?)))
+
+(test-case "Weapon reach includes the worker footprint without extending a chase"
+  ;; The closest Adept is at (139, 31). The first Probe is 3.5 tiles east
+  ;; and 3 or 3.5 south. Attack range is 4 and the two radii add 0.875 tiles.
+  (for ([gap '(3.0 3.5)] [expected? '(#t #f)])
+    (define step (raid #:type 'adept #:size 3 #:guard 'stalker))
+    (define-values (_st active? _cmds) (step 204 #f 2 0))
+    (check-not-false active?)
+    (define-values (_st2 focus? _cmds2)
+      (step 208 #t 2 4 #:damage 52 #:miners (cons 142.5 (- 31.0 gap))))
+    (check-equal? (and focus? #t) expected?)))

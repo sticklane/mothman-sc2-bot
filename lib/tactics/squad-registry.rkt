@@ -1632,10 +1632,11 @@
               (filter fp-entry-true-worker?
                       (fp-grid-query-radius (frame-perception-enemy-ground-grid fp)
                                             bx by 12.0))]) ; physics: mineral line radius
-         (define visible
-           (count (lambda (e) (not (or (entry-is-fog-snapshot? e)
-                                        (entry-is-hallucination? e))))
-                  workers))
+         (define miners
+           (filter (lambda (e) (not (or (entry-is-fog-snapshot? e)
+                                         (entry-is-hallucination? e))))
+                   workers))
+         (define visible (length miners))
          (cond
            ;; On approach, miners come into vision one at a time. Keep an
            ;; existing raid at this base through partial reveals.
@@ -1645,18 +1646,28 @@
                                          (squad-record-objective-y prior))
                            12.0))) ; physics: same mineral line
             base]
-           [(and (null? workers) (pair? ents) (pair? (cdr ents))
+           [(and (or (null? workers)
+                     (>= visible 2)) ; governor-param: a lone builder is insufficient evidence
+                 (pair? ents) (pair? (cdr ents))
                  (not (hash-ref th 'snapshot? #f))
                  (eqv? (hash-ref th 'display-type 1) 1)
                  (>= (hash-ref th 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
             (define pocket (compute-behind-mineral-line-harass-xy #f base home base))
-            (and (for/and ([ee (in-list ents)])
+            ;; Seeing the first miners should not turn an approach into
+            ;; a retreat. Require a pair on the mineral side of the hall
+            ;; while the rest of the mineral line is still out of sight.
+            (define (mineral-side? w)
+              (define x (fp-entry-x w))
+              (define y (fp-entry-y w))
+              (fl< (dist2d x y (car pocket) (cdr pocket)) (dist2d x y bx by)))
+            (and (or (null? workers) (>= (count mineral-side? miners) 2))
+                 (for/and ([ee (in-list ents)])
                    (define sr (hash-ref (fp-entry-unit ee) 'sight-range #f))
                    (define sight
                      (if (and (real? sr) (positive? sr)) (exact->inexact sr)
                          (if (eq? (fp-entry-sym ee) 'adept) 8.0 9.0))) ; physics: ground sight defaults from OWM
                    (fl> (dist2d (fp-entry-x ee) (fp-entry-y ee) (car pocket) (cdr pocket)) sight))
-                 pocket)]
+                 (if (null? workers) pocket base))]
            [else #f]))))
 
 ;; Do not relax the entry condition for a new base or a chase. Once a
@@ -1670,7 +1681,10 @@
          (define p (lookup-sim-unit-profile (fp-entry-sym e)))
          (fp-grid-ormap-within
           (frame-perception-enemy-ground-grid fp) (fp-entry-x e) (fp-entry-y e)
-          (fl+ (sim-unit-profile-gnd-range p) (sim-unit-profile-radius p))
+          ;; The grid measures center distances. SCVs, Drones and Probes
+          ;; share a collision radius, and weapons measure edge to edge.
+          (fl+ (fl+ (sim-unit-profile-gnd-range p) (sim-unit-profile-radius p))
+               (sim-unit-profile-radius (lookup-sim-unit-profile 'probe)))
           (lambda (w _d2)
             (and (fp-entry-true-worker? w)
                  (not (or (entry-is-fog-snapshot? w) (entry-is-hallucination? w)))
