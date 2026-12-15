@@ -45,6 +45,7 @@
          construction-walk-expired?
          expansion-pad-claimed?
          record-fatal-expansion-walk!
+         estimate-ally-army-supply
          extract-bilateral-attrition
          compute-imminent-power-spike-eta-sec
          compute-early-survival-army-floor
@@ -675,15 +676,18 @@
           'net-resources-lost-diff net-res-diff
           'rolling-60s-trade-ratio roll-60s-ratio))
 
-(define (estimate-ally-army-supply input)
+(define (estimate-ally-army-supply input [workers #f])
   (define fp (macro-step-input-perception input))
   (cond
-    [(and (frame-perception? fp) (> (fp-ally-army-supply fp) 0.0))
+    ;; Mining stops during a pull. Use standing army supply when we can
+    ;; see our workers and subtract the full worker count in partial frames.
+    [(and (frame-perception? fp)
+          (or (positive? (fp-ally-army-supply fp))
+              (pair? (frame-perception-ally-workers fp))))
      (exact->inexact (fp-ally-army-supply fp))]
     [else
-     (define workers (+ (macro-step-input-mineral-harvesters input)
-                        (macro-step-input-gas-harvesters input)))
-     (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) workers)))]))
+     (define occupied (or workers (effective-worker-count-with-th-orders input)))
+     (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) occupied)))]))
 
 (define (estimate-ally-army-value input ally-sup)
   (define fp (macro-step-input-perception input))
@@ -1238,7 +1242,7 @@
 
   ;; 0b. Canonical Layer-3 -> Layer-4 Neural Directive (`goal-flow-simplex` + `goal-posture-simplex` + `nabla Phi_theta`)
   (define (build-fallback-we-goal-features)
-    (define ally-sup-fb (estimate-ally-army-supply input))
+    (define ally-sup-fb (estimate-ally-army-supply input workers))
     (define ally-val-fb (estimate-ally-army-value input ally-sup-fb))
     (define vis-val-fb (if (frame-perception? fp) (exact->inexact (fp-enemy-visible-army-val fp)) 0.0))
     (define bel-val-fb
@@ -1338,7 +1342,7 @@
   (define neural-combat-tech-share (+ w-army-sim w-tinf-sim w-tupg-sim))
 
   ;; 1. OWM Arrival Safety Floor (`S_safe`) & Continuous Situation Regime Inference
-  (define ally-army-sup (estimate-ally-army-supply input))
+  (define ally-army-sup (estimate-ally-army-supply input workers))
   (define ally-val-est (estimate-ally-army-value input ally-army-sup))
   (define bel-enemy-val-raw
     (exact->inexact

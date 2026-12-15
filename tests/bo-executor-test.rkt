@@ -95,6 +95,72 @@
   (test-suite
    "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
 
+(test-case "Pulled miners do not count as defenders or unlock the opening tech budget"
+  (for ([race '(Terran Protoss)])
+    (define terran? (eq? race 'Terran))
+    (define unit (if terran? 'marine 'zealot))
+    (define producer (if terran? 'barracks 'gateway))
+    (define gas (if terran? 'refinery 'assimilator))
+    (define (orders bank miners [state 'idle] [army 0] [rush? #t])
+      (define home (if terran? (hasheq 'command-center 1 'supply-depot 1)
+                       (hasheq 'nexus 1 'pylon 1)))
+      (define buildings (if (eq? state 'absent) home (hash-set home producer 1)))
+      (define result
+        (step-macro-engine!
+         (make-macro-engine-state)
+         (mk-bo-step-input
+          #:race race #:enemy-race 'Protoss #:frame 224 #:minerals bank #:gas 0
+          #:supply-used (+ 16 (* army (if terran? 1 2))) #:supply-cap 23
+          #:mineral-harvesters miners #:gas-harvesters 0
+          #:ready-bldgs buildings #:total-bldgs buildings
+          #:units (hasheq (if terran? 'scv 'probe) 16 unit army)
+          #:open-slots (hasheq 'worker 16 'townhall-any 1
+                               (if terran? 'barracks-naked 'gateway) (if (eq? state 'idle) 1 0))
+          #:anchors-xy (hasheq 'main '(40.0 . 40.0) 'natural '(55.0 . 35.0)
+                               'worker-rush-latched? rush?))))
+      (when rush? (check-equal? (macro-step-output-posture result) 'defend-worker-rush))
+      (map macro-order-sym (macro-step-output-orders result)))
+    (with-check-info (['race race])
+      (for ([miners '(0 2 16)])
+        (check-equal? (orders 75 miners) (if terran? '(marine) '()))
+        (check-equal? (orders 100 miners) (list unit)))
+      (check-equal? (orders 150 2 'absent) (list producer))
+      (check-false (memq unit (orders 150 2 'busy)))
+      (check-not-false (memq gas (orders 75 2 'idle 1)))
+      (check-not-false (memq (if terran? 'refinery 'probe) (orders 75 16 'idle 0 #f))))))
+
+(test-case "Worker rush reaches the production facility through the live command path"
+  (for ([race '(Terran Protoss)])
+    (define terran? (eq? race 'Terran))
+    (define rt (make-live-bot-runtime #:race race))
+    (define obs
+      (hasheq 'race race 'opponent-requested-race 'Protoss
+              'base-x 40.0 'base-y 40.0 'enemy-x 120.0 'enemy-y 140.0
+              'gas 0 'supply-used 16 'supply-cap 23 'worker-supply 16
+              'mineral-harvesters 2 'gas-harvesters 0
+              'ally-buildings
+              (list (mk-fp-unit 1 (if terran? 'command-center 'nexus) 40.0 40.0)
+                    (mk-fp-unit 2 (if terran? 'supply-depot 'pylon) 43.0 43.0)
+                    (hash-set (mk-fp-unit 3 (if terran? 'barracks 'gateway) 46.0 40.0)
+                              'powered? #t))
+              'ally-units (for/list ([i (in-range 16)])
+                            (mk-fp-unit (+ 100 i) (if terran? 'scv 'probe) 36.5 (+ 36.0 (* i 0.5))))
+              'enemy-units (for/list ([i (in-range 15)])
+                             (mk-fp-unit (+ 300 i) 'probe 45.0 (+ 35.0 (* i 0.25))))))
+    (define (tick frame bank)
+      (define result
+        (step-live-bot-runtime! rt (hash-set* obs 'frame frame 'minerals bank)
+                                #:skip-sexp-roundtrip? #t))
+      (define cmds (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+      (for/list ([c (in-list cmds)]
+                 #:when (memv (fairplay-unit-cmd-ability-id c) '(320 882 560 916)))
+        (list (fairplay-unit-cmd-ability-id c) (fairplay-unit-cmd-unit-tags c))))
+    (if terran?
+        (check-equal? (tick 224 75) '((560 (3))))
+        (begin
+          (check-equal? (tick 224 75) '())
+          (check-equal? (tick 260 100) '((916 (3))))))))
+
 (test-case "PlayerCommon worker supply covers missing Probes without duplicating a queued Probe"
   (define (probe-count supply)
     (define rt (make-live-bot-runtime #:race 'Protoss))

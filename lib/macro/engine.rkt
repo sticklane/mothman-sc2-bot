@@ -571,10 +571,7 @@
         (and sum (opponent-world-summary-requires-anti-air? sum))
         (and ts (> (threat-summary-air-combat-cnt ts) 0))))
 
-  (define ally-army-sup
-    (if (and (frame-perception? fp) (> (fp-ally-army-supply fp) 0.0))
-        (exact->inexact (fp-ally-army-supply fp))
-        (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) workers)))))
+  (define ally-army-sup (estimate-ally-army-supply input))
 
   (define ally-val
     (if (frame-perception? fp)
@@ -898,10 +895,7 @@
   (define workers-now
     (+ (macro-step-input-mineral-harvesters input)
        (macro-step-input-gas-harvesters input)))
-  (define ally-sup-now
-    (if (and (frame-perception? fp) (> (fp-ally-army-supply fp) 0.0))
-        (exact->inexact (fp-ally-army-supply fp))
-        (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) workers-now)))))
+  (define ally-sup-now (estimate-ally-army-supply input))
   (define ally-val-now
     (if (frame-perception? fp)
         (exact->inexact (fp-ally-army-val fp))

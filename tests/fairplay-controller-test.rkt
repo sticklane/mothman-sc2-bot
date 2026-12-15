@@ -114,6 +114,22 @@
 
 (define-simple-check (check-null v) (null? v))
 
+(define (check-blocked-retreat obs injured)
+  ;; Occupy the mineral line with the attackers. Both wounded Drones
+  ;; should now walk away from contact without targeting a mineral.
+  (define patches
+    (for/list ([patch (in-list (hash-ref obs 'mineral-patches))])
+      (hash-set patch 'x 36.0)))
+  (define result
+    (step-live-bot-runtime! (make-live-bot-runtime #:race 'Zerg)
+                            (hash-set obs 'mineral-patches patches)))
+  (define cmds (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
+  (check-true
+   (for/or ([cmd (in-list cmds)])
+     (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+          (set=? (list->seteqv (fairplay-unit-cmd-unit-tags cmd)) injured)
+          (< (fairplay-unit-cmd-target-x cmd) (hash-ref obs 'base-x))))))
+
 ;; =============================================================================
 ;; 1. Locality Classification & Cross-Module Adapter Contract Tests
 ;; =============================================================================
@@ -8597,12 +8613,12 @@
                            (hash 'id (+ 98150 i) 'type 'drone 'x (+ 34.0 (* 0.3 i)) 'y 33.2 'z 12.0 'hp 8.0 'max-hp 40.0)))
             'enemy-units (for/list ([i (in-range 12)])
                            (hash 'id (+ 98200 i) 'type 'probe 'x (+ 35.5 (* 0.25 i)) 'y 33.5 'z 12.0 'hp 20.0 'max-hp 20.0 'shield 20.0 'max-shield 20.0))))
-    ;; (a) 15 Drones (13 healthy >20 HP + 2 injured <20 HP) vs 12 Probes: must surround-attack with healthy & pull injured via MOVE (16)!
+    ;; (a) 15 Drones (13 healthy >20 HP + 2 injured <20 HP) vs 12 Probes: surround with healthy Drones and mineral walk the injured pair.
     (define rt-58a1 (make-live-bot-runtime #:race 'Zerg))
     (define healthy-set-58a (for/seteqv ([i (in-range 13)]) (+ 98120 i)))
     (define inj-set-58a (for/seteqv ([i (in-range 2)]) (+ 98150 i)))
     (define healthy-atk-batches 0)
-    (define inj-move-batches 0)
+    (define mineral-walks-58a 0)
     (define pairs-58a '())
     (for ([f (in-range 960 1020 4)])
       (define r (step-live-bot-runtime! rt-58a1 (mk-58a-obs f 13 2 #f)))
@@ -8617,10 +8633,16 @@
         (define is (filter (lambda (t) (set-member? inj-set-58a t)) (fairplay-unit-cmd-unit-tags cmd)))
         (when (and (= (fairplay-unit-cmd-ability-id cmd) 23) (>= (length hs) 4))
           (set! healthy-atk-batches (add1 healthy-atk-batches)))
-        (when (and (= (fairplay-unit-cmd-ability-id cmd) 16) (pair? is) (null? hs))
-          (set! inj-move-batches (add1 inj-move-batches)))))
+        (when (pair? is)
+          (check-true (null? hs))
+          (check-equal? (list->seteqv is) inj-set-58a)
+          (check-equal? (fairplay-unit-cmd-ability-id cmd) 3666)
+          (check-not-false (memv (fairplay-unit-cmd-target-unit-tag cmd)
+                                 (map (lambda (p) (hash-ref p 'id)) mps-58a)))
+          (set! mineral-walks-58a (add1 mineral-walks-58a)))))
     (check-true (>= healthy-atk-batches 1) "W58-P0-1A: Healthy >20 HP Drones (>= rushers) must emit batched ATTACK (23) surround")
-    (check-true (>= inj-move-batches 1) "W58-P0-1A: Injured <20 HP Drones must emit MOVE (16) pullback")
+    (check-true (positive? mineral-walks-58a) "Wounded Drones must mineral walk to safety")
+    (check-blocked-retreat (mk-58a-obs 960 13 2 #f) inj-set-58a)
     (define aud-58a
       (audit-event-trace-fairplay
        (controller-step-results->trace-events (reverse pairs-58a) #:initial-cam-xy '(32.0 . 32.0))
@@ -8976,7 +8998,7 @@
     (define healthy-set-61e (for/seteqv ([i (in-range 12)]) (+ 99920 i)))
     (define inj-set-61e (for/seteqv ([i (in-range 2)]) (+ 99950 i)))
     (define atk-batches-61e 0)
-    (define inj-moves-61e 0)
+    (define mineral-walks-61e 0)
     (define pairs-61e '())
     (for ([f (in-range 960 1020 4)])
       (define r (step-live-bot-runtime! rt-61e1 (mk-61e-obs f 12 2 '())))
@@ -8989,10 +9011,16 @@
         (define is (filter (lambda (t) (set-member? inj-set-61e t)) (fairplay-unit-cmd-unit-tags cmd)))
         (when (and (= (fairplay-unit-cmd-ability-id cmd) 23) (>= (length hs) 4))
           (set! atk-batches-61e (add1 atk-batches-61e)))
-        (when (and (= (fairplay-unit-cmd-ability-id cmd) 16) (pair? is) (null? hs))
-          (set! inj-moves-61e (add1 inj-moves-61e)))))
+        (when (pair? is)
+          (check-true (null? hs))
+          (check-equal? (list->seteqv is) inj-set-61e)
+          (check-equal? (fairplay-unit-cmd-ability-id cmd) 3666)
+          (check-not-false (memv (fairplay-unit-cmd-target-unit-tag cmd)
+                                 (map (lambda (p) (hash-ref p 'id)) mps-61e)))
+          (set! mineral-walks-61e (add1 mineral-walks-61e)))))
     (check-true (>= atk-batches-61e 1) "W61-P0-1E: Healthy >20 HP Drones (>= rushers) must emit batched ATTACK (23) surround")
-    (check-true (>= inj-moves-61e 1) "W61-P0-1E: Injured <20 HP Drones must pull back via MOVE (16)")
+    (check-true (positive? mineral-walks-61e) "Wounded Drones must mineral walk to safety")
+    (check-blocked-retreat (mk-61e-obs 960 12 2 '()) inj-set-61e)
     (define aud-61e
       (audit-event-trace-fairplay
        (controller-step-results->trace-events (reverse pairs-61e) #:initial-cam-xy '(32.0 . 32.0))

@@ -1827,15 +1827,10 @@
   (define net-m-rate (max 1.0 (- eff-m-rate res-m-drain))) ; physics: >= 1.0 M/s floor
   (define net-g-rate (max 0.5 (- eff-g-rate res-g-drain busy-g-drain))) ; physics: >= 0.5 G/s floor
 
-  (define workers
-    (+ (macro-step-input-mineral-harvesters input)
-       (macro-step-input-gas-harvesters input)))
   (define ally-sup
-    (cond
-      [(worker-expand-plan? we-plan) (worker-expand-plan-ally-army-supply we-plan)]
-      [(and (frame-perception? fp) (> (fp-ally-army-supply fp) 0.0))
-       (exact->inexact (fp-ally-army-supply fp))]
-      [else (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) workers)))]))
+    (if (worker-expand-plan? we-plan)
+        (worker-expand-plan-ally-army-supply we-plan)
+        (estimate-ally-army-supply input)))
   (define imm-home
     (cond
       [(worker-expand-plan? we-plan) (worker-expand-plan-imminent-home-threat we-plan)]
@@ -1915,13 +1910,10 @@
     (fp-inner-home-threat-values fp (macro-step-input-anchors-xy input)))
   (define posture (if (worker-expand-plan? we-plan) (worker-expand-plan-posture we-plan) 'macro))
   (define s-safe (if (worker-expand-plan? we-plan) (worker-expand-plan-army-safety-floor we-plan) 0.0))
-  (define workers
-    (+ (macro-step-input-mineral-harvesters input)
-       (macro-step-input-gas-harvesters input)))
   (define ally-sup
     (if (worker-expand-plan? we-plan)
         (worker-expand-plan-ally-army-supply we-plan)
-        (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) workers)))))
+        (estimate-ally-army-supply input)))
   (define imm-h
     (if (worker-expand-plan? we-plan)
         (worker-expand-plan-imminent-home-threat we-plan)
@@ -6560,11 +6552,7 @@
            [(Zerg)    (count-equivalent-structures rdy 'hatchery)]
            [(Protoss) (count-equivalent-structures rdy 'nexus)]
            [else      (count-equivalent-structures rdy 'command-center)])))
-  (define workers
-    (+ (macro-step-input-mineral-harvesters input)
-       (macro-step-input-gas-harvesters input)))
-  (define ally-sup
-    (max 0.0 (exact->inexact (- (macro-step-input-supply-used input) workers))))
+  (define ally-sup (estimate-ally-army-supply input))
 
   (define spatial-prongs
     (if (frame-perception? fp)
@@ -9972,7 +9960,14 @@
           (ledger-request 'brood-lord 'counter-comp 'T1-core (tech-node-action-kind bl-nd-e)
                           bm bg bs 'corruptor (tech-node-slot-duration-sec bl-nd-e) 1 #f
                           'gspire-heavy-tank-bl-morph))])))
-  (when post-opening-or-handoff?
+  ;; A worker rush can pull almost every miner off the line. Keep the
+  ;; production prerequisite, but let the first defender precede tech.
+  (define rush-producer
+    (and (eq? posture 'defend-worker-rush) (zero? ally-sup)
+         (case race [(Protoss) 'gateway] [(Terran) 'barracks] [else #f])))
+  (when (and post-opening-or-handoff? rush-producer)
+    (try-promote-tech! rush-producer 'T1-core 'core-root-prereq))
+  (when (and post-opening-or-handoff? (not rush-producer))
     (case race
       [(Zerg)
        (try-promote-tech! 'spawning-pool 'T1-core 'core-root-prereq)]
@@ -12175,7 +12170,8 @@
     (define eff-tot-recov (live-total-bldg-counts))
     (define core-t1-sym
       (case race
-        [(Protoss) (and (= (count-equivalent-structures eff-tot-recov 'cybernetics-core) 0)
+        [(Protoss) (and (not rush-producer)
+                        (= (count-equivalent-structures eff-tot-recov 'cybernetics-core) 0)
                         (> (count-equivalent-structures eff-tot-recov 'gateway) 0)
                         'cybernetics-core)]
         [(Zerg)    (and (= (count-equivalent-structures eff-tot-recov 'spawning-pool) 0) 'spawning-pool)]
