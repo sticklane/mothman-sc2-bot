@@ -316,6 +316,9 @@
      #:include-bldgs? inc-bldgs?)
     (values cl sx-acc sy-acc svx-acc svy-acc n)))
 
+(unsafe-require/typed "../perception/worker-route.rkt"
+  [melee-blocks-repair? (-> Any Float Float Symbol Float Float Boolean)])
+
 (unsafe-require/typed (submod "." dyn-hash-ops)
   [dyn-hash-ref (-> Any Any Any Any)]
   [dyn-hash-has-key? (-> Any Any Boolean)]
@@ -5792,6 +5795,8 @@
                                                 (<= (dist2 ux uy ax ay) max-rep-r)
                                                 (not unsafe-scv-on-scv?)
                                                 (ally-repair-target-valid? a)
+                                                (not (and (frame-perception? fp)
+                                                          (melee-blocks-repair? fp ux uy asym ax ay)))
                                                 (< (spell-unit-claim-count claims 'repair (uh-tag a) current-frame) max-rep-casters)))
                                          (lambda ([a : Any])
                                            (+ (scv-repair-priority (uh-type a))

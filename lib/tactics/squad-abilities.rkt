@@ -16,6 +16,7 @@
          racket/set
          "../sc2-game-constants.rkt"
          "../perception/frame-perception.rkt"
+         "../perception/worker-route.rkt"
          "tactics-types.rkt"
          "order-ledger.rkt"
          "air-cover.rkt"
@@ -3110,6 +3111,7 @@
                                #:owm-enemy-staleness-sec [owm-enemy-staleness-sec -1.0]
                                #:max-batches [max-batches 2]
                                #:max-offscreen-batches [max-offscreen-batches #f]
+                               #:evacuating-workers [evacuating-workers (seteqv)]
                                #:prior-acted-tags [prior-acted-tags #f])
   (define frame (fairplay-tactical-budget-frame budget))
   (define-values (map-home-x map-home-y map-nat-x map-nat-y map-enemy-x map-enemy-y)
@@ -3154,6 +3156,10 @@
 
   (define acted-tags (make-hasheqv))
   (define step-commanded-tags (make-hasheqv))
+  ;; Mineral defense owns these workers between move orders too. Reserve
+  ;; them before selecting either the group crew or individual casters.
+  (for ([tag (in-set evacuating-workers)])
+    (hash-set! acted-tags tag #t))
   (when (in-progress-order-ledger? oledger)
     (for ([(t v) (in-hash (in-progress-order-ledger-step-issued-units oledger))] #:when v)
       (hash-set! step-commanded-tags t #t)))
@@ -4124,6 +4130,7 @@
            (define already-rep
              (for/sum ([ae (in-list near-scv-entries)])
                (if (and (eq? (fp-entry-sym ae) 'scv)
+                        (not (set-member? evacuating-workers (uh-tag (fp-entry-unit ae))))
                         (scv-repairing-target? (fp-entry-unit ae) rtid))
                    1 0)))
            (define need-rep (max 0 (- max-repairers already-rep)))
@@ -4136,7 +4143,8 @@
                         (scv-pullable? su sid0)
                         (not (scv-repairing-target? su rtid))
                         (let-values ([(sx sy) (uh-xy su rx ry)])
-                          (point-in-budget-viewport? budget sx sy)))
+                          (and (point-in-budget-viewport? budget sx sy)
+                               (not (melee-blocks-repair? fp sx sy rsym rx ry)))))
                    (cons sid0 acc)
                    acc)))
            (when (pair? repair-scvs)
@@ -4162,6 +4170,7 @@
                    (for/sum ([ae (in-list scv34)])
                      (define su (fp-entry-unit ae))
                      (if (and (eq? (fp-entry-sym ae) 'scv)
+                              (not (set-member? evacuating-workers (uh-tag su)))
                               (or (and (fl<= (flabs (fl- (fp-entry-x ae) bx)) 8.5) ; physics: <=8.5t guaranteed co-screen x span around Bunker
                                        (fl<= (flabs (fl- (fp-entry-y ae) by)) 5.5)) ; physics: <=5.5t guaranteed co-screen y span around Bunker
                                   (scv-repairing-target? su btag)

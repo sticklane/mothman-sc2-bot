@@ -3,7 +3,7 @@
 (require "frame-perception.rkt"
          "../sc2-game-constants.rkt")
 
-(provide worker-route-exposed? make-worker-route-check)
+(provide worker-route-exposed? make-worker-route-check melee-blocks-repair?)
 
 ;; A clear destination can still put a whole mineral line under fire.
 ;; Check each segment against the threats visible on this frame.
@@ -82,7 +82,26 @@
              (loop (car p) (cdr p) (cdr pts)))]
         [else (worker-route-exposed? fp x y tx ty)]))))
 
-(define (worker-route-exposed? fp sx sy tx ty)
+;; A tank can still be repaired from the clear side of a melee fight.
+;; Stop the approach at contact instead of projecting through the target.
+(define (melee-blocks-repair? fp sx sy target tx ty)
+  (and (memq target '(siege-tank siege-tank-sieged thor thor-ap))
+       (let* ([dx (- sx tx)] [dy (- sy ty)]
+              [d (sqrt (+ (* dx dx) (* dy dy)))]
+              [contact (+ (unit-collision-radius 'scv) (unit-collision-radius target))])
+         (and (> d contact)
+              (worker-route-exposed?
+               fp sx sy
+               (+ tx (* (/ contact d) dx))
+               (+ ty (* (/ contact d) dy))
+               #:threat?
+               (lambda (e)
+                 (and (not (fp-entry-air? e))
+                      (not (fp-entry-bldg? e))
+                      (<= (hash-ref (sc2-unit-combat-stats (fp-entry-sym e)) 'ground-range)
+                          1.0)))))))) ; physics: one tile of melee reach past collision
+
+(define (worker-route-exposed? fp sx sy tx ty #:threat? [threat? #f])
   (define dx (- tx sx))
   (define dy (- ty sy))
   (define len2 (+ (* dx dx) (* dy dy)))
@@ -113,6 +132,7 @@
                ;; Unknown structures must not inherit default Marine stats.
                (hash-has-key? SC2-UNIT-COMBAT-STATS-TABLE sym)
                (sc2-unit-can-attack-ground? sym)
+               (or (not threat?) (threat? entry))
                (let* ([stats (sc2-unit-combat-stats sym)]
                       [contact (+ worker-radius (hash-ref stats 'radius))]
                       [reach (+ contact (hash-ref stats 'ground-range))])

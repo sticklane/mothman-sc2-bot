@@ -15829,6 +15829,7 @@
        oledger
        #:ally-upgrades researched-upgs
        #:effects step-effects-tac
+       #:evacuating-workers raid-evac-active-wset
        #:chokes step-chokes)))
 
   (define squad-tags-by-id (make-hasheq))

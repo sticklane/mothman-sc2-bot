@@ -12,6 +12,7 @@
 ;; =============================================================================
 
 (require racket/flonum
+         racket/set
          racket/list
          racket/math
          "../sc2-game-constants.rkt"
@@ -9145,6 +9146,7 @@
 ;; -----------------------------------------------------------------------------
 
 (define (step-squad-micro! reg ability-st fp squad-views budget oledger
+                           #:evacuating-workers [evacuating-workers (seteqv)]
                            #:ally-upgrades [ally-upgrades '()]
                            #:effects [effects '()]
                            #:neutral-units [neutral-units (current-tactical-neutral-units)]
@@ -10028,6 +10030,7 @@
               (for ([(t v) (in-hash p0-haz-acted)] #:when v) (hash-set! cp t #t))
               (values '() cp))
             (step-squad-abilities! ability-st fp sv budget oledger
+                                   #:evacuating-workers evacuating-workers
                                    #:ally-upgrades ally-upgrades
                                    #:effects effects
                                    #:allow-forward-blink? (not suppress-fwd-blink?)
@@ -10144,6 +10147,7 @@
           0))
     (define-values (det-ab-batches det-acted)
       (step-squad-abilities! ability-st fp fallback-sv budget oledger
+                             #:evacuating-workers evacuating-workers
                              #:ally-upgrades ally-upgrades
                              #:effects effects
                              #:push-target-xy fallback-main-push-xy

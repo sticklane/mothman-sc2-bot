@@ -359,6 +359,7 @@
 
 (define (step-tactics-engine! state fp owm [intent-arg #f] [budget-arg #f] [oledger #f]
                               #:ally-upgrades [ally-upgrades '()]
+                              #:evacuating-workers [evacuating-workers (seteqv)]
                               #:effects [effects '()]
                               #:chokes [chokes '()]
                               #:goal-directive [goal-directive #f]
@@ -447,6 +448,7 @@
        (compute-squad-camera-requests fp squad-views home-breach? effects))
      (define batches
        (step-squad-micro! reg ab-st fp squad-views budget oledger
+                          #:evacuating-workers evacuating-workers
                           #:ally-upgrades ally-upgrades
                           #:effects effects))
      (when (pair? batches)
