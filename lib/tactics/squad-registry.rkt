@@ -1613,6 +1613,56 @@
           'baneling-nest #t 'spire #t 'greater-spire #t 'infestation-pit #t
           'lurker-den #t 'lurker-den-mp #t 'ultralisk-cavern #t))
 
+(define (unit-ehp-fraction uh)
+  (if (not (hash? uh))
+      1.0
+      (let* ([hp (to-fl (hash-ref uh 'hp 1.0) 1.0)]
+             [mhp (flmax hp (to-fl (hash-ref uh 'max-hp (hash-ref uh 'hp-max (flmax 1.0 hp))) 1.0))]
+             [sh (to-fl (hash-ref uh 'shield (hash-ref uh 'shields 0.0)) 0.0)]
+             [msh (flmax sh (to-fl (hash-ref uh 'max-shield (hash-ref uh 'shield-max sh)) 0.0))])
+        (fl/ (fl+ hp sh) (flmax 1.0 (fl+ mhp msh))))))
+
+;; A raiding group can see the town hall before it sees a single miner.
+;; Approach only until the far side should be visible to a member of the
+;; group. Known defenses and local defender strength still govern the raid.
+(define (opening-raid-site fp owm th ents cx cy home prior)
+  (define bx (rec-x th -999.0))
+  (define by (rec-y th -999.0))
+  (define base (cons bx by))
+  (and (fl<= (dist2d cx cy bx by) HARASS-RETREAT-ENTER-DIST)
+       (not (enemy-rec-flying? th))
+       (zero? (pad-known-static-def-count fp owm bx by))
+       (let ([workers
+              (filter fp-entry-true-worker?
+                      (fp-grid-query-radius (frame-perception-enemy-ground-grid fp)
+                                            bx by 12.0))]) ; physics: mineral line radius
+         (define visible
+           (count (lambda (e) (not (or (entry-is-fog-snapshot? e)
+                                        (entry-is-hallucination? e))))
+                  workers))
+         (cond
+           ;; On approach, miners come into vision one at a time. Keep an
+           ;; existing raid at this base through partial reveals.
+           [(or (>= visible 4) ; governor-param: established worker cluster
+                (and (positive? visible) prior
+                     (fl<= (dist2d bx by (squad-record-objective-x prior)
+                                         (squad-record-objective-y prior))
+                           12.0))) ; physics: same mineral line
+            base]
+           [(and (null? workers) (pair? ents) (pair? (cdr ents))
+                 (not (hash-ref th 'snapshot? #f))
+                 (eqv? (hash-ref th 'display-type 1) 1)
+                 (>= (hash-ref th 'build-progress 1.0) SC2-BUILD-COMPLETE-PROGRESS))
+            (define pocket (compute-behind-mineral-line-harass-xy #f base home base))
+            (and (for/and ([ee (in-list ents)])
+                   (define sr (hash-ref (fp-entry-unit ee) 'sight-range #f))
+                   (define sight
+                     (if (and (real? sr) (positive? sr)) (exact->inexact sr)
+                         (if (eq? (fp-entry-sym ee) 'adept) 8.0 9.0))) ; physics: ground sight defaults from OWM
+                   (fl> (dist2d (fp-entry-x ee) (fp-entry-y ee) (car pocket) (cdr pocket)) sight))
+                 pocket)]
+           [else #f]))))
+
 (define (entry-is-fog-snapshot? ee)
   (define u (fp-entry-unit ee))
   (and (hash? u)
@@ -7147,6 +7197,8 @@
            (for ([(k v) (in-hash ku-cnts)])
              (hash-set! acc k (max v (hash-ref acc k 0)))))
          acc])))
+  (define prior-raids
+    (hash-ref (hash-ref (squad-registry-tether-map reg) 0 (hasheq)) 'harass-worker-priority-sids '()))
   (hash-set! (squad-registry-tether-map reg) 0
              (hasheq 'base-x (car home-xy)
                      'base-y (cdr home-xy)
@@ -8031,14 +8083,6 @@
             [(and (not flyer?) (eq? ts 'siege-tank-sieged) (fl<= td 13.2)) ; sc2-constant: 13.0t Sieged Tank splash range
              (fl+ pen 45.0)] ; governor-param: ground Tank overlap cost
             [else pen])))
-      (define (caster-ehp-frac uh)
-        (if (not (hash? uh))
-            1.0
-            (let* ([hp (to-fl (hash-ref uh 'hp 1.0) 1.0)]
-                   [mhp (flmax hp (to-fl (hash-ref uh 'max-hp (hash-ref uh 'hp-max (flmax 1.0 hp))) 1.0))]
-                   [sh (to-fl (hash-ref uh 'shield (hash-ref uh 'shields 0.0)) 0.0)]
-                   [msh (flmax sh (to-fl (hash-ref uh 'max-shield (hash-ref uh 'shield-max sh)) 0.0))])
-              (fl/ (fl+ hp sh) (flmax 1.0 (fl+ mhp msh))))))
       (define (pick-excursion-target-for-caster csym cen cx0 cy0)
         (define flyer? (not (not (memq csym '(viper raven)))))
         (define matching
@@ -8118,7 +8162,7 @@
             (define uh (fp-entry-unit ee))
             (define req-en (cond [(eq? csym 'raven) 50.0] [(eq? csym 'infestor) 100.0] [else 75.0])) ; sc2-constant: 50e Matrix, 100e Neural, 75e Cloud/Abduct/EMP/Storm
             (define cen (if (hash? uh) (to-fl (hash-ref uh 'energy 0.0) 0.0) 0.0))
-            (define ehp (caster-ehp-frac uh))
+            (define ehp (unit-ehp-fraction uh))
             (define cur-owner (squad-registry-owner-of reg tag))
             (define near-main? (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) ex-mcx ex-mcy) 34.0)) ; physics: <=34.0t tethered to main-army centroid during 37.5t standoff excursion
             (define prev-ex (hash-ref cex-ht tag #f))
@@ -8425,18 +8469,9 @@
               (for/and ([ee (in-list ents)])
                 (memq (fp-entry-sym ee) '(hellion adept reaper)))
               (for/or ([th (in-list (frame-perception-enemy-ths fp))])
-                (define bx (rec-x th -999.0))
-                (define by (rec-y th -999.0))
-                (and (fl<= (dist2d cx cy bx by) HARASS-RETREAT-ENTER-DIST)
-                     (>= (fp-grid-count-within
-                          (frame-perception-enemy-ground-grid fp) bx by 12.0 ; physics: mineral line radius
-                          #:pred (lambda (e)
-                                   (and (fp-entry-true-worker? e)
-                                        (not (entry-is-fog-snapshot? e))
-                                        (not (entry-is-hallucination? e)))))
-                         4) ; governor-param: require a cluster of workers
-                     (zero? (pad-known-static-def-count fp owm bx by))
-                     (cons bx by)))))
+                (opening-raid-site fp owm th ents cx cy home-xy
+                                   (and (memq sid prior-raids)
+                                        (eq? (squad-record-state sq) 'commit) sq)))))
        (define is-harass-prong?
          (or (pair? raid-base)
              (and (not is-caster-excursion-squad?)
@@ -8698,10 +8733,20 @@
                             (cons (fl/ wsx (exact->inexact wcnt))
                                   (fl/ wsy (exact->inexact wcnt))))
                        dval))))
+       ;; A compact opening raid can cross a lightly guarded mineral line
+       ;; at local value parity. Discount wounded raiders by remaining HP
+       ;; and shields. Detached prongs keep their normal safety margin.
+       (define worker-focus-limit
+         (if raid-base
+             (fl/ (for/fold ([total 0.0]) ([e (in-list ents)])
+                    (define val (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym e))))
+                    (fl+ total (fl* val (unit-ehp-fraction (fp-entry-unit e)))))
+                  (flmax 1.0 squad-est-val))
+             HARASS-WORKER-FOCUS-DEFENDER-MAX))
        (define harass-pre-worker-focus?
          (and is-harass-prong?
               (fl< (fl/ harass-pre-def-val (flmax 1.0 squad-est-val))
-                   HARASS-WORKER-FOCUS-DEFENDER-MAX)))
+                   worker-focus-limit)))
        (define raw-best-clus
          (and (not is-harass-prong?)
               (not (eq? sid 'reinforce-staging))
@@ -8734,6 +8779,8 @@
          (cond
            [(and harass-pre-worker-focus? harass-vis-worker-xy)
             (values (car harass-vis-worker-xy) (cdr harass-vis-worker-xy) #f)]
+           [(and harass-pre-worker-focus? raid-base)
+            (values (car raid-base) (cdr raid-base) #f)]
            [(and harass-pre-worker-focus?
                  near-e
                  (entry-is-real-enemy-bldg? near-e)
@@ -8975,7 +9022,7 @@
                      prev-lf))
                (define worker-focus?
                  (and (not new-latched?)
-                      (fl< def-ratio HARASS-WORKER-FOCUS-DEFENDER-MAX)))
+                      (fl< def-ratio worker-focus-limit)))
                (values new-latched? min-td eff-lf def-ratio overwhelmed-115? worker-focus?))))
        (when is-harass-prong?
          (define tm-hw (hash-ref (squad-registry-tether-map reg) 0 #f))

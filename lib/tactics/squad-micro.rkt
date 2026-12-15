@@ -6335,6 +6335,11 @@
                               (third ftb-split))
              (set! core-u (fourth ftb-split)))
            (cond
+             [(and raid-priority? (eq? st 'commit) (eq? sid 'main-army)
+                   (not (ormap fp-entry-true-worker? enemy-entries)))
+              ;; Close the vision gap before trading shots with the guards.
+              (try-emit-point! 'batch-move 'move (map uh-tag core-u)
+                               (squad-record-objective-x sq) (squad-record-objective-y sq))]
              [commit-wings
               (define base-lu (first commit-wings))
               (define lx (second commit-wings))

@@ -12,28 +12,34 @@
   (hash 'id tag 'type sym 'x x 'y y 'hp hp 'max-hp hp 'build-progress 1.0))
 
 (define (raid #:home [home 'far] #:type [type 'hellion] #:size [size 4]
-              #:workers [workers 16] #:fog? [fog? #f] #:static? [static? #f])
+              #:workers [workers 16] #:guard [guard 'queen] #:hp [hp 90]
+              #:progress [progress 1.0] #:snapshot? [snapshot? #f] #:fog? [fog? #f] #:static? [static? #f])
   (define race (if (eq? type 'adept) 'Protoss 'Terran))
   (define rt (make-live-bot-runtime #:race race))
   (define hx (if (eq? home 'near) 124.0 39.0))
   (define hy (if (eq? home 'near) 48.0 135.0))
+  (define zerg? (eq? guard 'queen))
+  (define town
+    (hash-set* (entity 55 (if zerg? 'hatchery 'nexus) 142.5 33.5 1500)
+               'display-type (if snapshot? 2 1) 'build-progress progress))
   (define base
-    (hash 'race race 'enemy-race 'Zerg
+    (hash 'race race 'enemy-race (if zerg? 'Zerg 'Protoss)
           'base-x hx 'base-y hy 'enemy-x 142.5 'enemy-y 33.5
           'minerals 0 'gas 0 'supply-used (* (if (eq? type 'reaper) 1 2) size) 'supply-cap 24
           'ally-buildings (if home (list (entity 50 (if (eq? race 'Terran) 'command-center 'nexus) hx hy 1500)) '())
-          'enemy-buildings (cons (entity 55 'hatchery 142.5 33.5 1500)
+          'enemy-buildings (cons town
                                  (if static? (list (entity 56 'spine-crawler 139.0 34.0 300)) '()))))
-  (lambda (frame close? queens)
+  (lambda (frame close? guards [seen workers])
     (define units
       (for/list ([i (in-range size)])
-        (entity (+ 100 i) type (+ (if close? 139.0 135.0) (* 0.1 i))
-                (+ (if close? 31.0 38.0) i) 90)))
+        (hash-set (entity (+ 100 i) type (+ (if close? 139.0 135.0) (* 0.1 i))
+                          (+ (if close? 31.0 38.0) i) 90)
+                  'hp hp)))
     (define enemies
-      (append (for/list ([i (in-range queens)])
-                (entity (+ 600 i) 'queen (+ 140.0 i) 35.0 175))
-              (for/list ([i (in-range workers)])
-                (hash-set (entity (+ 700 i) 'drone (+ 139.0 (* 0.45 i)) 28.0 40)
+      (append (for/list ([i (in-range guards)])
+                (entity (+ 600 i) guard (+ 140.0 i) 35.0 175))
+              (for/list ([i (in-range seen)])
+                (hash-set (entity (+ 700 i) (if zerg? 'drone 'probe) (+ 139.0 (* 0.45 i)) 28.0 40)
                           'display-type (if fog? 2 1)))))
     (define obs (hash-set* base 'frame frame 'ally-units units 'enemy-units enemies))
     (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
@@ -90,3 +96,46 @@
   (test-case (format "Preserve normal combat behavior for ~a" name)
     (define-values (_state priority? _cmds) (step 1940 #f 2))
     (check-false priority?)))
+
+;; Replay openings with the defenders in vision and no miners visible yet.
+(for ([type '(hellion adept)] [guard '(queen stalker)] [size '(4 3)])
+  (test-case (format "~a approaches the far side, then fires only at visible miners" type)
+    (define step (raid #:home #f #:type type #:size size #:guard guard))
+    (define orders
+      (for/list ([f (in-range 208 240 4)])
+        (define-values (state priority? cmds) (step f #f 2 0))
+        (check-eq? state 'commit)
+        (check-not-false priority?)
+        (check-false (shoots-worker? cmds))
+        cmds))
+    (check-true
+     (for*/or ([cmds (in-list orders)] [cmd (in-list cmds)])
+       (and (= (fairplay-unit-cmd-ability-id cmd) 16)
+            (> (fairplay-unit-cmd-target-x cmd) 142.5)
+            (< (fairplay-unit-cmd-target-y cmd) 33.5))))
+    (for ([seen '(1 2 3)] [f '(240 244 248)])
+      (define-values (state priority? _cmds) (step f #t 2 seen))
+      (check-eq? state 'commit)
+      (check-not-false priority?))
+    (check-true
+     (for/or ([f (in-range 252 284 4)])
+       (define-values (_state priority? cmds) (step f #t 2 16))
+       (and priority? (shoots-worker? cmds))))
+    (define-values (exit targeting? _cmds) (step 284 #t 6 16))
+    (check-eq? exit 'retreat)
+    (check-false targeting?)))
+
+(for ([step (list (raid #:workers 0 #:static? #t) (raid #:workers 0 #:snapshot? #t)
+                  (raid #:workers 0 #:progress 0.6) (raid #:workers 0 #:hp 25)
+                  (raid #:workers 0 #:home 'near) (raid #:workers 0 #:size 1))]
+      [name '(fortified unseen unfinished wounded home lone)])
+  (test-case (format "Skip the blind approach for ~a" name)
+    (define-values (_state priority? _cmds) (step 208 #f 2))
+    (check-false priority?)))
+
+(test-case "Return to normal targeting when the mineral line is visibly empty"
+  (define step (raid #:workers 0))
+  (define-values (_start approaching? _moves) (step 208 #f 2))
+  (define-values (_finish searching? _cmds) (step 240 #t 2))
+  (check-not-false approaching?)
+  (check-false searching?))
