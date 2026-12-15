@@ -460,6 +460,11 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
         if left["ladder_worker"][key] != right["ladder_worker"][key]:
             raise ValueError("unmatched " + key)
     save(out / "comparison.json", compare(left, right, read(out / "fixtures.json")))
+    if lane != "confirm":
+        try:
+            invoke("opening_pairs.py")
+        except subprocess.CalledProcessError as exc:
+            save(out / "opening_report_error.json", {"error": str(exc)})
     try:
         invoke(
             "report.py",
