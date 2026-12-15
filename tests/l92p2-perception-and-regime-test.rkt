@@ -359,9 +359,12 @@
   ;; Anti-counter T3 recommendation:
   ;; 1) 7 Vikings in `sig-2b` -> 'orthogonal-ground-t3
   (check-eq? (owm-anti-counter-t3-recommendation sig-2b 'Zerg) 'orthogonal-ground-t3)
-  ;; 2) 6 Corruptors / 5 Tempests / 8 Phoenixes / 4 Thors -> 'orthogonal-ground-t3
+  ;; 2) 6 Corruptors / 8 Phoenixes / 4 Thors -> 'orthogonal-ground-t3
   (check-eq? (owm-anti-counter-t3-recommendation (hasheq 'corruptor 6) 'Protoss) 'orthogonal-ground-t3)
-  (check-eq? (owm-anti-counter-t3-recommendation (hasheq 'tempest 5) 'Zerg) 'orthogonal-ground-t3)
+  ;; Tempests can hit ground units. Even a large anti-air escort must
+  ;; not trigger a ground-only transition while Tempests are present.
+  (check-false (owm-anti-counter-t3-recommendation (hasheq 'tempest 5) 'Zerg))
+  (check-false (owm-anti-counter-t3-recommendation (hasheq 'tempest 1 'phoenix 8) 'Zerg))
   (check-eq? (owm-anti-counter-t3-recommendation (hasheq 'phoenix 8) 'Zerg) 'orthogonal-ground-t3)
   (check-eq? (owm-anti-counter-t3-recommendation (hasheq 'thor-ap 4) 'Zerg) 'orthogonal-ground-t3)
   ;; 3) 5 Immortals / 5 Siege Tanks (mixed sieged+unsieged) / 5 Lurkers (burrowed) / 4 Colossi / 4 Disruptors -> 'orthogonal-air-t3
