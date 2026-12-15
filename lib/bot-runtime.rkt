@@ -80,6 +80,7 @@
          "tactics/emergency-scan.rkt"
          (only-in "tactics/squad-abilities.rkt" squad-ability-state-mode-last-frame-ht)
          (prefix-in mld: "tactics/mineral-line-defense.rkt")
+         (prefix-in cannon: "tactics/cannon-defense.rkt")
          (only-in "tactics/worker-intercept.rkt" worker-defense-enemies)
          (prefix-in retreat: "tactics/worker-retreat.rkt")
          (prefix-in t2: "tactics/tactics-engine.rkt")
@@ -13224,11 +13225,15 @@
     (if active-worker-rush-hold?
         (max 8.0 (* 1.25 (exact->inexact (max 3 enemy-w-cnt-15t)))) ; pro-data: hold worker defenders until combat supply covers worker rush
         4.0)) ; physics: <4.0 supply standard early defense gap
-  (define early-proxy-cannon-pull?
-    (and (< frame 5376) ; pro-data: <4:00 (5376f) early Cannon/Pylon rush worker-pull defense
-         (not active-worker-rush-hold?)
-         (< eff-home-def-sup worker-def-sup-cap)
-         (or (pair? in-base-warping-cannons) (pair? in-base-proxy-pylons))))
+  (define cannon-plan
+    (if (and (< frame 5376) ; pro-data: <4:00 (5376f) early Cannon/Pylon rush worker-pull defense
+             (not active-worker-rush-hold?)
+             (< eff-home-def-sup worker-def-sup-cap)
+             (or (pair? in-base-warping-cannons) (pair? in-base-proxy-pylons)))
+        (cannon:cannon-pull-plan step-fp in-base-warping-cannons in-base-proxy-pylons
+                                 in-base-cannon-probes prev-sticky-def-tags)
+        '()))
+  (define early-proxy-cannon-pull? (pair? cannon-plan))
   (define zerg-live-or-morphing-lings
     (+ (for/sum ([u (in-list ally-units)] #:when (hash? u))
          (define us (fast-canonical-unit-sym (unit-type-sym u)))
@@ -13636,11 +13641,7 @@
        (define raw-pull-n
          (cond
            [early-proxy-cannon-pull?
-            ;; W58-P0-1B: 4 workers per warping Cannon + 4 per in-base proxy Pylon + 1 on Probe
-            (min max-pull-avail
-                 (+ (* 4 (length in-base-warping-cannons)) ; pro-data: 4 workers per warping Photon Cannon
-                    (if (pair? in-base-proxy-pylons) 4 0) ; pro-data: 3..4 workers on in-base proxy Pylon
-                    (if (pair? in-base-cannon-probes) 1 0)))] ; pro-data: 1 worker on Cannon-rush Probe
+            (min max-pull-avail (for/sum ([slot (in-list cannon-plan)]) (cdr slot)))]
            [lone-worker-harass-only?
             (if (> n-avail 4) 1 0)] ; governor-param: hard cap 1 sticky worker vs lone harassing/proxy worker
            [zerg-prepool-all-evac?
@@ -13867,63 +13868,42 @@
   (define injured-surround-pull-wset (mld:worker-rush-surround-result-injured-pull-wset wr-surround-res))
   (define wr-surround-handled? (mld:worker-rush-surround-result-handled-surround? wr-surround-res))
   (set! macro-cam-bids (append (mld-cams->fp2 (mld:worker-rush-surround-result-cam-bids wr-surround-res)) macro-cam-bids))
-  ;; W58-P0-1B: Early (<4:00) in-base (<=18.0t) Cannon/Pylon rush strict worker-pull priority:
-  ;; P1: warping photon-cannon (4 workers each) -> P2: in-base proxy pylon (3..4 workers) -> P3: enemy probe (1 worker).
+  ;; Use the same target allocation for leasing and issuing attacks.
   (define proxy-cannon-claimed-wset (mutable-seteqv))
-  (when (and early-proxy-cannon-pull? (pair? leased-def-worker-tags))
-    (define pc-cd-ht (hash-ref! (rt-l2-scratch rt) 'v2-proxy-cannon-cmd-ht (lambda () (make-hasheqv))))
-    (define ordered-targets
-      (append (map (lambda (e) (cons e 4)) in-base-warping-cannons) ; pro-data: P1 4 workers per warping Photon Cannon
-              (if (pair? in-base-proxy-pylons) (list (cons (car in-base-proxy-pylons) 4)) '()) ; pro-data: P2 3..4 workers on proxy Pylon
-              (if (pair? in-base-cannon-probes) (list (cons (car in-base-cannon-probes) 1)) '()))) ; pro-data: P3 1 worker on Probe
+  (when (and (pair? cannon-plan) (pair? leased-def-worker-tags))
     (define avail-wrecs (filter-map (lambda (wid) (hash-ref workers-by-id wid #f)) leased-def-worker-tags))
-    (define first-tgt (and (pair? ordered-targets) (caar ordered-targets)))
+    (define first-tgt (caar cannon-plan))
     (when (hash? first-tgt)
       (define ftx (exact->inexact (hash-ref first-tgt 'x base-x)))
       (define fty (exact->inexact (hash-ref first-tgt 'y base-y)))
       (set! macro-cam-bids
             (cons (fp2:camera-bid 'home-defense (* 0.5 (+ base-x ftx)) (* 0.5 (+ base-y fty)) 1.18 #t 12) ; governor-param: 1.18 co-screen Cannon-pull hold
                   macro-cam-bids)))
-    (let assign-loop ([tgts ordered-targets] [rem-ws avail-wrecs])
-      (when (and (pair? tgts) (pair? rem-ws))
-        (define tgt (caar tgts))
-        (define want-n (cdar tgts))
-        (define tid (hash-ref tgt 'id 0)) ; physics: 0 null target tag
-        (define tx (exact->inexact (hash-ref tgt 'x base-x)))
-        (define ty (exact->inexact (hash-ref tgt 'y base-y)))
-        (define sorted-ws
-          (sort rem-ws < #:key (lambda (w) (fast-dist2d tx ty (exact->inexact (hash-ref w 'x base-x)) (exact->inexact (hash-ref w 'y base-y))))))
-        (define grp (take sorted-ws (min want-n (length sorted-ws))))
-        (define rest-ws (drop sorted-ws (min want-n (length sorted-ws))))
-        (for ([w (in-list grp)]) (set-add! proxy-cannon-claimed-wset (hash-ref w 'id 0)))
-        (define on-vp-grp
-          (if (and (> tid 0)
-                   (fp2:attention-feedback-fixation-ready? fb-pre)
-                   (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y tx ty 22.5 15.0)) ; physics: 22.5x15.0 target on-screen
-              (filter (lambda (w)
-                        (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
-                                                   (exact->inexact (hash-ref w 'x base-x))
-                                                   (exact->inexact (hash-ref w 'y base-y))
-                                                   22.5 15.0))
-                      grp)
-              '()))
-        (define prev-tf (hash-ref pc-cd-ht tid -1000)) ; governor-param: -1000 initial frame
-        (define need-atk?
-          (and (pair? on-vp-grp)
-               (or (>= (- frame (if (< frame prev-tf) -1000 prev-tf)) 24) ; governor-param: 24f focus-attack cadence
-                   (ormap (lambda (w)
-                            (not (and (= (safe-nonneg-int (hash-ref w 'order-ability-id 0) 0) 23) ; physics: 23 = ATTACK
-                                      (= (safe-nonneg-int (hash-ref w 'order-target-id 0) 0) tid))))
-                          on-vp-grp))))
-        (when need-atk?
-          (hash-set! pc-cd-ht tid frame)
-          (set! macro-intents
-                (cons (fp2:make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
-                                           #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-grp)
-                                           #:ability-id 23 #:target-kind 'unit ; physics: AbilityId.ATTACK = 23
-                                           #:target-x tx #:target-y ty #:target-unit-tag tid)
-                      macro-intents)))
-        (assign-loop (cdr tgts) rest-ws))))
+    (for ([assignment (in-list (cannon:cannon-pull-groups cannon-plan avail-wrecs))])
+      (define tgt (car assignment))
+      (define grp (cdr assignment))
+      (define tid (hash-ref tgt 'id))
+      (define tx (exact->inexact (hash-ref tgt 'x)))
+      (define ty (exact->inexact (hash-ref tgt 'y)))
+      (for ([w (in-list grp)]) (set-add! proxy-cannon-claimed-wset (hash-ref w 'id 0)))
+      (define on-vp-grp
+        (if (and (> tid 0)
+                 (fp2:attention-feedback-fixation-ready? fb-pre)
+                 (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y tx ty 22.5 15.0)) ; physics: 22.5x15.0 target on-screen
+            (filter (lambda (w)
+                      (fp2:in-fairplay-viewport? eff-cam-x eff-cam-y
+                                                 (exact->inexact (hash-ref w 'x base-x))
+                                                 (exact->inexact (hash-ref w 'y base-y))
+                                                 22.5 15.0))
+                    grp)
+            '()))
+      (when (for/or ([w (in-list on-vp-grp)]) (not (cannon:attacking-target? w tid)))
+        (set! macro-intents
+              (cons (fp2:make-intent-cmd #:source 'tactical-viewport #:priority 1 #:squad-or-group-id 'home-defense
+                                         #:unit-tags (map (lambda (w) (hash-ref w 'id 0)) on-vp-grp)
+                                         #:ability-id 23 #:target-kind 'unit ; physics: AbilityId.ATTACK = 23
+                                         #:target-x tx #:target-y ty #:target-unit-tag tid)
+                    macro-intents)))))
 
   ;; Immediate return-to-mineral gather (`3666`) whenever ANY leased defense worker is released
   ;; so released defenders never keep chasing across the map while new miners get pulled.
