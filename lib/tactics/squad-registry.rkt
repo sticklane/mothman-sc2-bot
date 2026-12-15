@@ -1891,9 +1891,7 @@
     (endgame-zero-army-cleanup-ready? fp owm v-ht frame #:intent intent))
   (cond
     [(< frame 8064) #f] ; pro-data: >=6:00 (8064f) lifted-structure dead-air sweep horizon
-    [zero-army-cleanup?
-     (hash-remove! v-ht 'enemy-static-aa-det-confirmed?)
-     #t]
+    [zero-army-cleanup? #t]
     [(visible-enemy-ground-structure-exists? fp v-ht frame)
      #f]
     [else
@@ -1946,8 +1944,6 @@
                     (entry-is-flying-enemy-bldg? ee)
                     (hash-has-key? AIR-FLYING-BLDG-SYMS (fp-entry-sym ee))
                     (hash-ref ENDGAME-NOISE-SYMS (fp-entry-sym ee) #f))))]))
-     (when active?
-       (hash-remove! v-ht 'enemy-static-aa-det-confirmed?))
      active?]))
 
 (define (resolve-stalled-fog-bldg-spotter-xy reg fp eligible-entries base-pts intent frame)
@@ -4616,9 +4612,35 @@
                   (>= overwhelming-sweep-frames WINNING-SWEEP-ZERO-VIS-FRAMES))
              (and late-zero-mobile-closeout?
                   (>= overwhelming-sweep-frames WINNING-SWEEP-ZERO-VIS-FRAMES)))))
-  (define air-corner-sweep-active?
+  (define erace
+    (cond
+      [(opponent-world-model? owm)
+       (define r (opponent-world-model-enemy-race owm))
+       (if (memq r '(Zerg Terran Protoss)) r 'Unknown)]
+      [(opponent-world-summary? owm)
+       (define r (opponent-world-summary-enemy-race owm))
+       (if (memq r '(Zerg Terran Protoss)) r 'Unknown)]
+      [else 'Unknown]))
+
+  (define sweep-ready?
     (or winning-endgame-sweep-active?
         (endgame-air-corner-sweep-active? reg fp intent owm base-pts frame)))
+  (define vis-fly-bldg-xy
+    (and sweep-ready?
+         (let* ([grid (frame-perception-enemy-all-grid fp)]
+                [entries (spatial-grid-entries grid)])
+           (for/or ([i (in-range (spatial-grid-count grid))])
+             (define ee (vector-ref entries i))
+             (and (or (entry-is-flying-enemy-bldg? ee)
+                      (hash-has-key? AIR-FLYING-BLDG-SYMS (fp-entry-sym ee)))
+                  (cons (fp-entry-x ee) (fp-entry-y ee)))))))
+  ;; Only Terran buildings can lift. Keep the fleet on the ground objectives
+  ;; against Zerg and Protoss, but trust a sighting over a stale race estimate.
+  (define air-corner-sweep-active?
+    (and sweep-ready?
+         (or (not (memq erace '(Zerg Protoss))) (pair? vis-fly-bldg-xy))))
+  (when (and air-corner-sweep-active? (not winning-endgame-sweep-active?))
+    (hash-remove! v-sweep-ht 'enemy-static-aa-det-confirmed?))
   (define static-aa-det-confirmed?
     (and (not air-corner-sweep-active?)
          (enemy-static-aa-detection-confirmed? reg fp owm)))
@@ -6396,16 +6418,6 @@
     (define e2 (flexp (fl* -2.0 (clamp-fl x -15.0 15.0)))) ; physics: float overflow clamp
     (fl/ (fl- 1.0 e2) (fl+ 1.0 e2)))
 
-  (define erace
-    (cond
-      [(opponent-world-model? owm)
-       (define r (opponent-world-model-enemy-race owm))
-       (if (memq r '(Zerg Terran Protoss)) r 'Unknown)]
-      [(opponent-world-summary? owm)
-       (define r (opponent-world-summary-enemy-race owm))
-       (if (memq r '(Zerg Terran Protoss)) r 'Unknown)]
-      [else 'Unknown]))
-
   (define my-race (frame-perception-race fp))
   (define is-z-fl (if (memq my-race '(Zerg zerg)) 1.0 0.0))
   (define is-p-fl (if (memq my-race '(Protoss protoss)) 1.0 0.0))
@@ -7748,7 +7760,16 @@
   (define-values (air-hunter-prong-target-xy pure-flyer-main-air-target-xy)
     (cond
       [(not (and air-corner-sweep-active? (not home-breach?)))
+       ;; Clearing the destination alone leaves the old hunters in the raid
+       ;; squad. Recall them when scouting rules out a lifted building.
+       (when (and sweep-ready? (not home-breach?)
+                  (hash-ref v-sweep-ht 'active-hunter-air-corner #f))
+         (for ([ee (in-list (entries-for 'harass-prong-a))]
+               #:when (and (fp-entry-air? ee)
+                           (hash-has-key? AIR-CORNER-HUNTER-SYMS (fp-entry-sym ee))))
+           (assign-tag! reg (fp-entry-tag ee) 'main-army frame)))
        (hash-remove! v-sweep-ht 'active-hunter-air-corner)
+       (hash-remove! v-sweep-ht 'active-hunter-air-corner-since)
        (values #f #f)]
       [else
        (define air-hunter-ents
@@ -7757,14 +7778,6 @@
                         (not (unit-staging-hold? ee))
                         (hash-has-key? AIR-CORNER-HUNTER-SYMS (fp-entry-sym ee))))
                  non-recon-eligible))
-       (define eg0 (frame-perception-enemy-all-grid fp))
-       (define ev0 (spatial-grid-entries eg0))
-       (define vis-fly-bldg-xy
-         (for/or ([i (in-range (spatial-grid-count eg0))])
-           (define ee (vector-ref ev0 i))
-           (and (or (entry-is-flying-enemy-bldg? ee)
-                    (hash-has-key? AIR-FLYING-BLDG-SYMS (fp-entry-sym ee)))
-                (cons (fp-entry-x ee) (fp-entry-y ee)))))
        (define has-known-gnd-target? (enemy-grid-has-real-combat-or-buildings? fp))
        (cond
          [(or (null? air-hunter-ents)
