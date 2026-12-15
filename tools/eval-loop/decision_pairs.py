@@ -1,4 +1,4 @@
-"""Match only on the decision tick. Store the chosen references for audit."""
+"""Match on evidence available by the decision tick. Keep references for audit."""
 
 import hashlib
 import json
@@ -10,7 +10,19 @@ from statistics import median
 from play_review import FPS, encode, peer_limit, peer_priority, save
 from situations import SCOUTS
 
-VERSION = 5
+VERSION = 6
+
+
+def attackers(c):
+    return c["sample"][int(c["role"] == "defend")]
+
+
+def sampled_attack(c):
+    return c["role"] in ("defend", "raid") and c["threat"] not in SCOUTS
+
+
+def activity(c):
+    return tuple(bool(n) for n in c["parallel"])
 
 
 def signature(match, t, c):
@@ -33,6 +45,17 @@ def distance(a, b):
         return d / 4 if d <= 3 else None
     if abs(len(a["static"]) - len(b["static"])) > 1:
         return None
+    force_cost = 0
+    if sampled_attack(a):
+        left, right = attackers(a), attackers(b)
+        if a["threat"] not in left or a["threat"] not in right:
+            return None
+        small, large = sorted((sum(left.values()), sum(right.values())))
+        # A review tolerance for sparse position samples, not a combat model.
+        if large > 2 * small:
+            return None
+        shared = sum(min(n, right.get(k, 0)) for k, n in left.items())
+        force_cost = 1 - shared / large
     score = (
         sum(
             abs(min(x, 2) - min(y, 2))
@@ -48,7 +71,7 @@ def distance(a, b):
         if group == "ours" and a["role"] == "field" and not x & y:
             return None
         score += len(x ^ y) / max(1, len(x | y))
-    return score + abs(min(6, a["tags"]) - min(6, b["tags"])) / 6
+    return score + force_cost + abs(min(6, a["tags"]) - min(6, b["tags"])) / 6
 
 
 class References:
@@ -69,6 +92,9 @@ class References:
         c = json.loads(context)
         if c["role"] == "loss" or c["threat"] == "Unknown":
             return []
+        if sampled_attack(c) and c["threat"] not in attackers(c):
+            return []
+        parallel = activity(c) if sampled_attack(c) else None
         choices = self.index.get(signature(match, t, c), ())
         radius = int((45 if t < 240 * FPS else 120 if t < 420 * FPS else 240) * FPS)
         ranked = []
@@ -89,7 +115,10 @@ class References:
                 continue
             d = distance(c, other)
             if d is not None:
-                rank = (cross, d + abs(tick - t) / radius + penalty)
+                # Choose the closest matching mix before truncating to eight.
+                # Build compatibility remains the first criterion.
+                mismatch = parallel is not None and activity(other) != parallel
+                rank = (cross, mismatch, d + abs(tick - t) / radius + penalty)
                 ranked.append((rank, key, side, tick, seq, other, result))
         unique = {}
         for pair in sorted(ranked, key=lambda p: p[:5]):

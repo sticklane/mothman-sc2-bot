@@ -47,9 +47,13 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 <details open><summary>Recurring issues in training games</summary>
 <p>Each bot game counts once per issue, including wins. Pro games count once across the selected decisions, even when reused. Tests use existing arena fixtures.</p>
 <div class="scroll"><table><thead><tr><th>Situation</th><th>Bot games</th><th>In wins</th><th>Distinct pro games</th><th>Examples</th><th>Tests</th></tr></thead><tbody id="issues"></tbody></table></div></details>
-<details><summary>Can we predict another worker loss?</summary><p>The model trains and validates on arena build 75689. It forecasts additional worker deaths at the same base over the next 30 seconds. Lower Brier scores mean smaller probability errors. The baseline uses the matchup and threat. The parallel model adds other recent contacts. Both models are offline.</p>
-<div class="scroll"><table><thead><tr><th>Held out</th><th>Games</th><th>Windows</th><th>Baseline</th><th>Local</th><th>Parallel</th></tr></thead><tbody id="risk"></tbody></table></div></details>
+<details id="ungraded" hidden><summary id="ungraded-count"></summary>
+<p>These defenses had no reliable pro score. Each outside-opponent training game appears once at its largest ungraded worker loss. Review the contact before drawing conclusions. A missing sample can hide a large attack.</p>
+<div class="scroll"><table><thead><tr><th>Game</th><th>Result</th><th>Contact</th><th>Enemy units sampled</th><th>Pro matches</th><th>Workers lost</th></tr></thead><tbody id="ungraded-rows"></tbody></table></div></details>
+<details><summary>Can we predict another worker loss?</summary><p>The offline models forecast additional worker deaths at the same base over the next 30 seconds on arena build 75689. Lower Brier scores mean smaller probability errors. The baseline uses matchup and threat. Local includes sampled units nearby. Parallel adds other recent contacts. The last column masks the three new unit counts while keeping those other contacts.</p>
+<div class="scroll"><table><thead><tr><th>Held out</th><th>Games</th><th>Windows</th><th>Baseline</th><th>Local</th><th>Parallel</th><th>Parallel without counts</th></tr></thead><tbody id="risk"></tbody></table></div></details>
 <details><summary>How to interpret a comparison</summary><p>Local matches use the same matchup, role, site type, threat and initial worker hit status. Timing, sampled units on each side, buildings and other recent contacts rank examples. Scouts remain ungraded. A contact can start with a recorded death. That first tick is excluded from the damage target. Nearby building offsets are in map coordinates. The tracker cannot verify whether a wall is sealed. The tracker samples units sparsely and can reveal information unavailable to the player.</p>
+<p>Worker comparisons require a position sample of the named threat on both sides of the comparison. We use each unit's last position within 240 game loops (about 11 seconds), counting nearby units other than workers, scouts and static defenses. The larger attacking sample can be up to twice the smaller. Within a build preference, games with the same other activities come first.</p>
 <p>Economy windows start every 30 seconds from 1 to 10 minutes. Peers share timing, matchup, base counts, recent worker loss status, pressure at home and observed Zerg opening category. Recent worker production may differ by up to three. The opening uses enemy buildings already started in the replay. A pool by 30 seconds does not establish the supply count.</p>
 <p>We favor 2025 and 2026 when local situations are similarly close. We also use 2024. We exclude 5.0.16 and games without 12 starting workers per side. Economy and field scores require matching builds. Across builds, worker losses can suggest a drill. Scores require a full window and at least three distinct reference games. The closest eight can contribute, with up to three links shown. Whole replays are assigned to training or validation by content hash. Only training references supply comparisons. Sparse evidence, different patches, maps, strategies and unit counts limit interpretation. A gap is a reason to investigate.</p></details>
 </main>
@@ -102,7 +106,15 @@ if(parallel.length){
  }).join('')
 }
 $('issues').innerHTML=queue.map(q=>'<tr><td>'+esc([q.match,q.phase,roles[q.role],q.role==='economy'?(q.threat==='unknown'?'worker production':q.threat):q.threat].join(' · '))+'</td><td>'+q.games+'</td><td>'+q.wins+'</td><td>'+evidence(q.evidence)+'</td><td>'+q.examples.map(([k,p,t,i,w])=>link(k,p,i,w===1?'Win':w===2?'Loss':'Other')).join(' · ')+'</td><td>'+(q.ids.length?'<details><summary>'+q.ids.length+'</summary>'+q.ids.map(esc).join('<br>')+'</details>':'Review')+'</td></tr>').join('')
-$('risk').innerHTML=Object.entries(risk.validation||{}).map(([d,m])=>'<tr>'+[d,m.games,m.n,m.baseline,m.local,m.parallel].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')
+if(stats.ungraded?.length){
+ $('ungraded').hidden=false
+ $('ungraded-count').textContent='Worker losses without a pro score in '+stats.ungraded.length+' games'
+ $('ungraded-rows').innerHTML=stats.ungraded.map(([k,p,i,t,w,h,n,m,d])=>{
+  const r=games.get(k+':'+p)
+  return '<tr><td>'+link(k,p,i,tm(t)+' · '+(r?r[2]+' vs '+r[3]:k.slice(0,7)))+'</td>'+[w===1?'Win':w===2?'Loss':'Other',h,n||'No sample',m,d].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>'
+ }).join('')
+}
+$('risk').innerHTML=Object.entries(risk.validation||{}).map(([d,m])=>'<tr>'+[d,m.games,m.n,m.baseline,m.local,m.parallel,m.no_sample??'Unavailable'].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')
 let current,game,rows=[],seq,split,end,page=0
 const label=r=>[r[2]+' vs '+r[3],r[4],r[6],r[9],r[10],r[5]].filter(Boolean).join(' · ')
 function fill(){
@@ -177,7 +189,9 @@ function draw(){
  const changed=['added','removed'].find(group=>stats.coverage?.[group]?.some(r=>r.join(':')===key(current)+':'+i))
  const issue=m.gap>0&&queue.find(q=>q.match===current[4]&&q.role===c.role&&q.threat===c.threat&&q.phase===(t<5376?'opening':'later'))
  const recent=c.parallel.map((count,j)=>count?count+' '+['home','away','field'][j]:null).filter(Boolean)
- const demands=recent.length?'Other contacts in the prior 30 seconds · '+recent.join(' · '):''
+ const forces=c.sample?.map(side=>Object.entries(side).map(([name,n])=>n+' '+esc(name)).join(', ')||'No sample')
+ const missing=forces&&!c.scout&&['defend','raid'].includes(c.role)&&!c.sample[+(c.role==='defend')][c.threat]
+ const demands=[recent.length?'Other contacts in the prior 30 seconds · '+recent.join(' · '):'',forces?'Recent local samples · Ours '+forces[0]+' · Enemy '+forces[1]:'',missing?'No recent position for the named threat. Worker comparison withheld.':''].filter(Boolean).join('<br>')
  const summary=econ?c.ready+(c.ready===1?' ready base · ':' ready bases · ')+c.workers+' workers produced and '+c.lost+' lost in the prior 30 seconds. '+(c.threat==='unknown'?'':'Observed '+esc(c.threat)+'.'):
  'At '+x+', '+y+' · Our units '+esc(c.ours.join(', ')||'unsampled')+' · Opponent '+esc(c.theirs.join(', ')||'unsampled')+'. '+c.static.length+' ready static defenses. '+(c.hit?c.hit+(c.hit===1?' worker died':' workers died')+' on the first tick.':'')
  const outcome=econ?'Started '+(a.starts.map(([n,x,y,t])=>tm(t)+' '+esc(n)+' at '+x+', '+y).join(' · ')||'no buildings')+'.':

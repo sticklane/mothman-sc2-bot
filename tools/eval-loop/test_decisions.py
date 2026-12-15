@@ -13,6 +13,7 @@ from decision_review import (
     expansion_delays,
     practice,
     pressure_groups,
+    ungraded_losses,
 )
 from decision_risk import FEATURES, examples, features, predict
 from play_review import encode
@@ -61,6 +62,71 @@ def records(g):
 
 
 class Decisions(unittest.TestCase):
+    def test_recent_sample_is_local_deduplicated_and_never_looks_ahead(self):
+        g = game()
+        # A death between position updates must retain the previous force.
+        g["positions"] = [
+            [1000, 2, "Zergling", 21, 21, 11],
+            [1000, 2, "Zergling", 21, 21, 11],
+            [1000, 2, "Zergling", 21, 21, 12],
+            [1000, 2, "Roach", 21, 21, 13],
+            [1000, 2, "Overlord", 21, 21, 14],
+            [1000, 2, "Drone", 21, 21, 15],
+            [1000, 1, "Zealot", 21, 21, 16],
+            [1200 - mining.POSITION_INTERVAL, 2, "Mutalisk", 21, 21, 17],
+            [1199, 2, "Zergling", 90, 90, 12],
+            [1201, 2, "Roach", 21, 21, 18],
+        ]
+        scene = {
+            "t": 1200,
+            "x": 20,
+            "y": 20,
+            "base": g["buildings"][0],
+            "events": g["kills"][:1],
+        }
+        defense, raid = list(mining.contacts(g, scene))
+        a, b = defense[4], raid[4]
+        self.assertEqual(a["sample"], [{"Zealot": 1}, {"Zergling": 1, "Roach": 1}])
+        self.assertEqual(b["sample"], a["sample"][::-1])
+        self.assertEqual((a["threat"], a["tags"]), ("Zergling", 0))
+        g["positions"].append([1201, 2, "Zergling", 90, 90, 11])
+        self.assertEqual(next(mining.contacts(g, scene))[4], a)
+
+    def test_attack_size_and_activity_precede_reference_limit(self):
+        c, y = records(game())[1200]
+
+        def row(key, count, parallel=True):
+            ctx = dict(
+                c,
+                sample=[{}, {"Zergling": count}] if count else [{}, {}],
+                parallel=[0, 0, int(parallel)],
+            )
+            return {
+                "sha": key,
+                "tick": 1200,
+                "side": 1,
+                "seq": 1,
+                "matchup": "PvZ",
+                "context": encode(ctx),
+                "outcome": encode(y),
+                "year": 2025,
+                "baseBuild": 75689,
+            }
+
+        refs = [row(k, 1) for k in range(8)] + [row(k, 24, False) for k in range(8, 18)]
+        refs.extend(row(k, 12) for k in range(18, 21))
+        refs.append(row(21, 49))
+        pool = References(refs)
+        self.assertEqual(pool.choose(row(22, 0)), [])
+        choices = pool.choose(row(22, 24))
+        self.assertEqual([v[1] for v in choices[:3]], [18, 19, 20])
+        self.assertTrue(all(8 <= v[1] <= 20 for v in choices))
+        for role, sample in [
+            ("defend", [{}, {"Marine": 24}]),
+            ("raid", [{}, {"Zergling": 24}]),
+        ]:
+            self.assertIsNone(distance(dict(c, role=role, sample=sample), c))
+
     def test_pressure_group_regrades_each_side_once_per_training_game(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -445,6 +511,11 @@ class Decisions(unittest.TestCase):
             self.assertEqual(compare(db, folder), 9)
             self.assertFalse(practice(db, folder, catalog))
             self.assertFalse(json.loads((folder / "practice.json").read_text()))
+            db.execute("update games set source='loop' where source='archive'")
+            missing = list(ungraded_losses(db))
+            self.assertEqual({int(z[0][:8], 16) for z in missing}, {6, 7, 8})
+            self.assertEqual(len(missing), 3)
+            self.assertTrue(all(z[-1] > 0 and z[-2] < 3 for z in missing))
             src.close()
             db.close()
 
@@ -458,3 +529,10 @@ class Decisions(unittest.TestCase):
         }
         self.assertGreater(predict(weights, "PvZ", 1250, c), 0.5)
         self.assertEqual(predict(weights, "PvZ", 1250, c, local=True), 0.5)
+        legacy = {**weights, "0.weight": [weights["0.weight"][0][3:]]}
+        self.assertEqual(
+            predict(legacy, "PvZ", 1250, c), predict(weights, "PvZ", 1250, c)
+        )
+        self.assertEqual(predict(legacy, "PvZ", 1250, c, local=True), 0.5)
+        weights["0.weight"][0][-4] = 1
+        self.assertGreater(predict(weights, "PvZ", 1250, c, local=True), 0.5)

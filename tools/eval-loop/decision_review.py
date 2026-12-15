@@ -14,7 +14,7 @@ from pathlib import Path
 from statistics import median
 
 from decision_mining import connect, ingest
-from decision_pairs import compare, grade
+from decision_pairs import attackers, compare, grade
 from decision_risk import train
 from play_library import DRILLS, OFFENSE
 from play_review import BASE, FPS, encode, save
@@ -375,6 +375,34 @@ def diagnostics(out, db):
     return rows
 
 
+def ungraded_losses(db):
+    """Keep major losses visible without turning missing peers into labels."""
+    seen = set()
+    rows = db.execute("""select sha,side,seq,tick,result,context,outcome,n
+        from games join sides using(sha) join cases using(sha,side)
+        left join pairs using(sha,side,seq)
+        where source='loop' and split='train' and bot and complete
+          and role='defend' and gap is null and json_extract(outcome,'$.worker[0]')>0
+          and not exists (select 1 from sides s where s.sha=games.sha and s.side!=sides.side and s.bot)
+        order by json_extract(outcome,'$.worker[0]') desc,sha,seq""")
+    for sha, side, seq, tick, result, ctx, outcome, n in rows:
+        if sha in seen:
+            continue
+        seen.add(sha)
+        c = json.loads(ctx)
+        yield [
+            sha,
+            side,
+            seq,
+            tick,
+            result,
+            c["threat"],
+            sum(attackers(c).values()),
+            n or 0,
+            json.loads(outcome)["worker"][0],
+        ]
+
+
 def report(db):
     stats = dict(
         db.execute("""select case when error!='' then 'unreadable' else source end k,count(*)
@@ -391,6 +419,7 @@ def report(db):
     )
     stats["scored"] = db.execute("select count(gap) from pairs").fetchone()[0]
     stats["coverage"] = coverage(db)
+    stats["ungraded"] = list(ungraded_losses(db))
     stats["simultaneous"] = (
         db.execute("""select count(distinct sha) from cases where role='defend'
            and json_extract(context,'$.parallel[0]')>0""").fetchone()[0]

@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from bisect import bisect_right
 from collections import Counter
 from contextlib import closing
 
@@ -10,7 +11,10 @@ from play_review import BASE, FPS, encode, standard_start
 from replay_archive import load
 from situations import RADIUS, SCOUTS, STATIC, WINDOW, encounters, unit
 
-VERSION = 5
+VERSION = 6
+# Tracker position batches in these replays are normally 240 loops apart.
+# Keep a single interval and never look ahead to the next batch.
+POSITION_INTERVAL = 240
 FRONT = {
     "SupplyDepot",
     "Gateway",
@@ -29,8 +33,20 @@ def contact_type(name):
     return unit(name).removesuffix("SiegeMode")
 
 
-def contacts(game, scene):
-    """The first tracker tick is evidence. Only subsequent ticks are targets."""
+def local_sample(positions, t, x, y):
+    """Last reported position per index in the preceding tracker interval."""
+    first = bisect_right(positions, t - POSITION_INTERVAL, key=lambda p: p[0])
+    stop = bisect_right(positions, t, key=lambda p: p[0])
+    latest = {}
+    for row in positions[first:stop]:
+        latest[row[-1]] = row
+    for tick, side, name, xx, yy, idx in latest.values():
+        if side in (1, 2) and (xx - x) ** 2 + (yy - y) ** 2 <= RADIUS**2:
+            yield tick, side, contact_type(name), idx
+
+
+def contacts(game, scene, positions=None):
+    """Only evidence through the decision tick can influence matching."""
     t, x, y, b = (scene[k] for k in ("t", "x", "y", "base"))
     seen = {1: {}, 2: {}}
     types = {1: set(), 2: set()}
@@ -53,9 +69,14 @@ def contacts(game, scene):
             ] += 1
     # Friendly samples preceding the first hostile sample on this tick may
     # have been skipped by encounters. Include them without counting deaths as tags.
-    for tick, p, name, xx, yy, idx in game["positions"]:
-        if tick == t and p in types and (xx - x) ** 2 + (yy - y) ** 2 <= RADIUS**2:
-            seen[p][idx] = contact_type(name)
+    if positions is None:
+        positions = sorted(game["positions"], key=lambda p: p[0])
+    sampled = {1: Counter(), 2: Counter()}
+    for tick, p, name, idx in local_sample(positions, t, x, y):
+        if tick == t:
+            seen[p][idx] = name
+        if name not in SCOUTS and name not in STATIC and not name.startswith("Beacon"):
+            sampled[p][name] += 1
     for p, names in types.items():
         names.update(seen[p].values())
     for us in (1, 2):
@@ -107,6 +128,7 @@ def contacts(game, scene):
             "static": static,
             "hit": hit[owner],
             "tags": sum(n == threat for n in seen[attackers].values()),
+            "sample": [dict(sampled[us]), dict(sampled[them])],
         }
         if role == "loss":
             # Keep the actual casualties in the timeline for both players.
@@ -180,10 +202,11 @@ def economy(game, us):
 
 
 def extract(game):
+    positions = sorted(game["positions"], key=lambda p: p[0])
     records = [
         r
         for scene in encounters(game, follow_base_loss=True)
-        for r in contacts(game, scene)
+        for r in contacts(game, scene, positions)
     ]
     if len(game["bases"]) == 2:
         for side in (1, 2):

@@ -83,7 +83,9 @@ Future targeted plans keep the original controls and rotate up to four additiona
 
 ## Review simultaneous decisions
 
-The parallel review filters the original pro examples to the same mix of defense, raid and field contacts already active within 30 seconds. It compares worker damage again when three distinct pro games remain. The table counts eligible training games against other bots and flags each game once per situation, even in wins. A contact can belong to the same fight. Follow a game link for its first shortfall and the matching pro examples.
+For worker damage comparisons the miner takes the last position per tracker index in the 240 loops ending at the decision. It counts non-scout unit samples within 18 map units. Both observations must include the named threat. The larger attacking sample can have at most twice the units of the smaller one. This tolerance limits comparisons between small raids and large assaults. Samples can be stale or incomplete and do not establish army strength. Unscored losses remain available for review.
+
+Within each build preference, the matcher prioritizes the same mix of defense, raid and field contacts already active within 30 seconds before taking eight games. The parallel review recomputes worker damage using only matching activity when three distinct pro games remain. The table counts eligible training games against other bots and flags each game once per situation, even in wins. A contact can belong to the same fight. Follow a game link for its first shortfall and the matching pro examples.
 
 After controls and scheduled tests, the planner rotates up to three extra drills for these recurring problems and one for the rest of the archive. Either pool can fill unused slots. Each local drill isolates one engagement. Use full games to assess simultaneous control. See `replay_evidence` in the plan's `details.json` for the exact decisions and pro references behind the choice.
 

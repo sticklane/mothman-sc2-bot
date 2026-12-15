@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from math import log1p
 
 from play_review import encode, save
 from situations import SCOUTS, WINDOW
@@ -36,6 +37,9 @@ FEATURES = [
     *("us_" + r for r in "PTZ"),
     *("them_" + r for r in "PTZ"),
     *THREATS,
+    "log_own_sample",
+    "log_enemy_sample",
+    "log_threat_sample",
     "other_home",
     "other_raid",
     "other_field",
@@ -44,6 +48,7 @@ FEATURES = [
 
 def features(match, tick, c):
     ready = sum(b[3] for b in c["front"])
+    own, enemy = c.get("sample", ({}, {}))
     return [
         min(1, tick / (20 * WINDOW)),
         c["site"] == "main",
@@ -57,6 +62,9 @@ def features(match, tick, c):
         c["threat"] in SCOUTS,
         *(match[i] == r for i in (0, 2) for r in "PTZ"),
         *(c["threat"] == n for n in THREATS),
+        log1p(sum(own.values())),
+        log1p(sum(enemy.values())),
+        log1p(enemy.get(c["threat"], 0)),
         *(min(4, n) / 4 for n in c["parallel"]),
     ]
 
@@ -111,6 +119,9 @@ def predict(weights, match, tick, context, *, local=False):
     from math import exp, tanh
 
     x = features(match, tick, context)
+    # Previous exports had the same prefix followed directly by concurrency.
+    if len(weights["0.weight"][0]) == len(x) - 3:
+        del x[-6:-3]
     if local:
         x[-3:] = [0, 0, 0]
     hidden = [
@@ -151,6 +162,11 @@ def train(db, folder):
     local_x[:, -3:] = 0
     local_v[:, -3:] = 0
     alone, local_weights = fit(local_x, y, local_v)
+    # Keep concurrency and network shape fixed to isolate the position samples.
+    masked_x, masked_v = x.clone(), v.clone()
+    masked_x[:, -6:-3] = 0
+    masked_v[:, -6:-3] = 0
+    masked, _ = fit(masked_x, y, masked_v)
     prior = float(y.mean())
     baseline = torch.tensor(
         [(hits[g] + 10 * prior) / (counts[g] + 10) for _, _, g in keys]
@@ -160,7 +176,12 @@ def train(db, folder):
         mask = torch.tensor([d == domain for d, _, _ in keys])
         metrics = {
             k: round(float(((est[mask] - target[mask]) ** 2).mean()), 5)
-            for k, est in (("baseline", baseline), ("local", alone), ("parallel", pred))
+            for k, est in (
+                ("baseline", baseline),
+                ("local", alone),
+                ("parallel", pred),
+                ("no_sample", masked),
+            )
         }
         metrics.update(
             n=int(mask.sum()),
