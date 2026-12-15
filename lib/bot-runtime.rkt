@@ -70,7 +70,7 @@
                                      lookup-playbook-by-id
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
-         (only-in "macro/bo-executor.rkt" opening-supply-walk-placement)
+         (only-in "macro/bo-executor.rkt" opening-supply-walk-placement opening-supply-walk-due?)
          (only-in "macro/worker-and-expand-governor.rkt" macro-unit-counts-with-worker-supply
                   construction-walk-expired? record-fatal-expansion-walk! expansion-pad-claimed?)
          "macro/proxy-dispatch.rkt"
@@ -9242,7 +9242,7 @@
                  (not (for/or ([crec (in-hash-values ctable)] #:when (vector? crec))
                         (eq? (vector-ref crec 1) provider))))
         (define d1-xy (resolve-structure-xy provider opening-dir #f))
-        (when (> (fast-dist2d base-x base-y (car d1-xy) (cdr d1-xy)) 18.0) ; physics: distant wall outside the Main
+        (when (opening-supply-walk-due? provider m-out (fast-dist2d base-x base-y (car d1-xy) (cdr d1-xy)))
           (define bw (pick-builder-worker (car d1-xy) (cdr d1-xy) #f))
           (when bw
             (define wid (hash-ref bw 'id 0)) ; physics: 0 null tag

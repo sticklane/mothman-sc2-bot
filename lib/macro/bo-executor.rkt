@@ -39,6 +39,7 @@
          build-bo-eval-world-and-scouts
          playbook-owns-pre16-supply?
          opening-supply-walk-placement
+         opening-supply-walk-due?
          reaper-expand-window?
          zerg-reaper-defense-count
          run-bo-executor!)
@@ -1115,13 +1116,44 @@
               (eq? (bo-trigger-kind (bo-step-trigger s)) 'supply)
               (<= (bo-trigger-threshold (bo-step-trigger s)) 15))))) ; pro-data: <= 15 supply opening trigger
 
+(define (opening-directives race enemy-race pb step)
+  ;; The two-base timing is shared with PvT. Resolve the same wall for
+  ;; both the builder's walk and the funded order, before a Pool is seen.
+  (define dirs (bo-step-directives step))
+  (if (and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
+           (eq? (bo-playbook-archetype pb) 'two-base-timing)
+           (eq? (bo-step-directives-placement dirs) 'auto)
+           (memq (bo-step-target-sym step) '(pylon gateway cybernetics-core))
+           (= (bo-step-target-count step) 1))
+      (struct-copy bo-directives dirs [placement 'natural-wall])
+      dirs))
+
+(define (opening-pylon-reservation output)
+  (define rs (macro-step-output-reservations output))
+  (and (pair? rs)
+       (not (eq? (macro-step-output-posture output) 'defend-worker-rush))
+       (eq? (ledger-request-id (ledger-reservation-req (car rs))) 'pylon)
+       (car rs)))
+
+(define (opening-supply-walk-due? provider output distance)
+  ;; A 13-supply timing can reserve the Pylon immediately after queuing
+  ;; Probe #13. Keep mining until the forecast fits this map's walk.
+  (and (> distance 18.0) ; physics: distant wall outside the Main
+       (or (not (eq? provider 'pylon))
+           (not (eq? (macro-step-output-posture output) 'cheese-commit))
+           (let ([r (opening-pylon-reservation output)])
+             (and r (<= (ledger-reservation-eta-fund-sec r)
+                        (/ distance 3.94))))))) ; physics: Probe speed in tiles per second
+
 (define (opening-supply-walk-placement race frame supply minerals output override enemy-race)
-  ;; A natural-wall Pylon was 30 tiles from home at the median of 124
-  ;; pro PvZ openings. Start the walk on the first Pylon reservation.
   (and (memq race '(Terran Protoss))
        (<= frame (SC2-SECONDS->FRAMES 60.0)) ; pro-data: first supply structure only
        (< minerals 100) ; physics: funded builds already dispatch their own worker
-       (or (eq? race 'Protoss) (>= minerals 65)) ; pro-data: opening Depot walk
+       (if (eq? race 'Protoss)
+           (and (opening-pylon-reservation output)
+                (or (not (eq? (macro-step-output-posture output) 'cheese-commit))
+                    (positive? minerals))) ; wait for the first mineral return
+           (>= minerals 65)) ; pro-data: opening Depot walk
        (let* ([front (macro-step-output-bo-front output)]
               [protoss? (eq? race 'Protoss)]
               [sym (if protoss? 'pylon 'supply-depot)]
@@ -1137,17 +1169,12 @@
                                 (and (eq? (bo-step-kind s) 'build)
                                      (eq? (bo-step-target-sym s) sym)))
                               (bo-playbook-steps pb)))]
-              [dir (if st (bo-step-directives-placement (bo-step-directives st)) 'auto)]
+              [dir (if st (bo-step-directives-placement (opening-directives race enemy-race pb st)) 'auto)]
               [trigger (and st (bo-step-trigger st))])
          (and (>= supply (if (and trigger (eq? (bo-trigger-kind trigger) 'supply))
                              (bo-trigger-threshold trigger)
                              14)) ; pro-data: standard 14-supply opener
-              (or (not protoss?)
-                  (and (eq? dir 'natural-wall)
-                       (not (memq (macro-step-output-posture output) '(defend-worker-rush cheese-commit)))
-                       (let ([rs (macro-step-output-reservations output)])
-                         (and (pair? rs)
-                              (eq? (ledger-request-id (ledger-reservation-req (car rs))) sym)))))
+              (or (not protoss?) (eq? dir 'natural-wall))
               dir))))
 
 ;; In 5 TvP and 16 TvZ pro Reaper openings with the natural before the Factory,
@@ -4015,15 +4042,7 @@
                    (struct-copy bo-directives dirs [placement 'main])]
                   [(eq? proxy-pow-status 'fallback-home)
                    (struct-copy bo-directives dirs [placement 'auto])]
-                  ;; The two-base timing is shared with PvT. Start the same wall as
-                  ;; the PvZ early-pool branch before scouting can trigger a switch.
-                  [(and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
-                        (eq? (bo-playbook-archetype next-pb) 'two-base-timing)
-                        (eq? raw-placement 'auto)
-                        (eq? eff-sym raw-sym)
-                        (memq raw-sym '(pylon gateway cybernetics-core))
-                        (= (bo-step-target-count step) 1))
-                   (struct-copy bo-directives dirs [placement 'natural-wall])]
+                  [(eq? eff-sym raw-sym) (opening-directives race enemy-race next-pb step)]
                   [else dirs]))
               (hash-set! directives-ht eff-sym eff-dirs)
               (define have

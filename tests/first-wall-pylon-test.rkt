@@ -21,8 +21,12 @@
     (hash 'type 'mineral-field 'x 26.5 'y (+ 29.0 i) 'id (+ 9000 i)
           'minerals 1500 'mineral-contents 1500)))
 
-(define (opening enemy #:interrupt? [interrupt? #f])
-  (define rt (make-live-bot-runtime #:bot-name 'Mothman-P #:race 'Protoss))
+(define (opening enemy #:interrupt? [interrupt? #f] #:profile [profile #f])
+  (define rt
+    (if profile
+        (make-live-bot-runtime #:bot-name 'Mothman-PC #:race 'Protoss
+                               #:cheese-mode? #t #:cheese-profile profile)
+        (make-live-bot-runtime #:bot-name 'Mothman-P #:race 'Protoss)))
   (define obs
     (hash 'race 'Protoss 'enemy-race enemy 'opponent-requested-race enemy
           'gas 0 'supply-cap 15 'base-x 32.5 'base-y 32.5
@@ -35,16 +39,21 @@
   (define pylon #f)
   (define (commands frame)
     (when (and interrupt? (= frame 260)) (set! walking #f))
-    (define count (if (< frame 188) 12 13))
+    (define count (if (< frame (if profile 272 188)) 12 13))
     (define workers
       (for/list ([id (in-range 200 (+ 200 count))])
         (define moved? (and walking (member id (fairplay-unit-cmd-unit-tags walking))))
-        (define arrived? (and moved? (>= frame 364)))
+        (define arrived? (and moved? (>= frame (if profile 300 364))))
         (hash 'type 'probe 'id id 'hp 20 'max-hp 20 'shield 20 'max-shield 20
               'x (if arrived? (fairplay-unit-cmd-target-x walking) 28.5)
               'y (if arrived? (fairplay-unit-cmd-target-y walking) (+ 30.0 (* 0.4 (- id 200))))
               'order-ability-id (if moved? 16 3666))))
-    (define bank (cond [pylon 0] [(< frame 188) 40] [(< frame 380) 65] [else 100]))
+    (define bank
+      (cond [pylon 0]
+            [profile (cond [(< frame 80) 0] [(< frame 120) 5] [(< frame 292) 35] [else 100])]
+            [(< frame 188) 40]
+            [(< frame 380) 65]
+            [else 100]))
     (define out
       (step-live-bot-runtime!
        rt (hash-set* obs 'frame frame 'minerals bank 'supply-used (add1 count)
@@ -54,8 +63,9 @@
     (fairplay-step-result-wire-unit-commands result))
   (for*/list ([frame (in-range 0 480 4)]
               [c (in-list (commands frame))]
-              #:when (and (memq (fairplay-unit-cmd-ability-id c) '(16 881))
-                          (> (fairplay-unit-cmd-target-x c) 50)))
+              #:when (or (= (fairplay-unit-cmd-ability-id c) 881)
+                         (and (not pylon) (= (fairplay-unit-cmd-ability-id c) 16)
+                              (> (fairplay-unit-cmd-target-x c) 50))))
     (case (fairplay-unit-cmd-ability-id c)
       [(16) (set! walking c)]
       [(881)
@@ -79,5 +89,20 @@
     (define cmds (map second (opening 'Zerg #:interrupt? #t)))
     (check-equal? (map fairplay-unit-cmd-ability-id cmds) '(16 16 881))
     (check-equal? (length (remove-duplicates (map fairplay-unit-cmd-unit-tags cmds))) 1))
-  (test-case "A main Pylon opener needs no worker at the natural"
-    (check-equal? (opening 'Terran) '())))
+  (define timing 'pvz-32p-8gate-chargelot-prism)
+  (test-case "The two-base PvZ timing sends one builder at 13 supply after mining begins"
+    (define orders (opening 'Zerg #:profile timing))
+    (define cmds (map second orders))
+    (check-equal? (map fairplay-unit-cmd-ability-id cmds) '(16 881))
+    (check-true (<= 120 (first (first orders)) 271))
+    (check-true (> (fairplay-unit-cmd-target-x (second cmds)) 50))
+    (check-true (>= (first (second orders)) 292))
+    (check-equal? (fairplay-unit-cmd-unit-tags (first cmds))
+                  (fairplay-unit-cmd-unit-tags (second cmds))))
+  (test-case "PvT and the Forge rush still build at home"
+    (for ([orders (list (opening 'Terran)
+                        (opening 'Terran #:profile timing)
+                        (opening 'Zerg #:profile 'pvz-cannon-rush))])
+      (define cmds (map second orders))
+      (check-equal? (map fairplay-unit-cmd-ability-id cmds) '(881))
+      (check-true (< (fairplay-unit-cmd-target-x (first cmds)) 50)))))
