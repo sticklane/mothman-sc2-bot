@@ -397,7 +397,8 @@
            (hash-remove! shade-birth-ht k))))
      (reverse shades)]))
 
-(define (check-terminal-adept-shade-cancel! fp mode-ht squad-view budget frame live-shades acted-tags emit-batch! owner-sid-for)
+(define (check-terminal-adept-shade-cancel! fp mode-ht squad-view budget frame live-shades acted-tags emit-batch! owner-sid-for
+                                          home-x home-y parent-tags)
   (define term-shades
     (filter (lambda (sv)
               (define age (- frame (vector-ref sv 3)))
@@ -411,7 +412,7 @@
      #f]
     [else
      (define squad-adepts
-       (for/fold ([acc '()]) ([t (in-list (squad-view-unit-tags squad-view))])
+       (for/fold ([acc '()]) ([t (in-list parent-tags)])
          (define u (fp-ally-unit-by-tag fp t))
          (if (and u (eq? (uh-sym u) 'adept) (not (hash-has-key? acted-tags t)))
              (cons u acc)
@@ -443,10 +444,17 @@
         (define a-val-par (ally-combat-val-near fp acx acy 10.5))
         (define lethal-parent-surround?
           (and (fl> e-val-par 0.0) (fl< a-val-par (fl* 0.50 e-val-par)))) ; governor-param: <0.50x lethal surround
+        ;; A forward shade can be steered back after the squad disengages.
+        ;; Check its actual landing point before cancelling the return.
+        (define safer-return?
+          (and (fl< (dist2d shx shy home-x home-y) (dist2d acx acy home-x home-y))
+               (zero? sdef-sh)
+               (or (fl= e-val-sh 0.0) (fl< e-val-sh e-val-par))))
         (if (and (not lethal-parent-surround?)
                  (or (fl> e-val-sh (fl* 1.10 pack-val))
                      (>= sdef-sh 2)
-                     (eq? (squad-view-state squad-view) 'retreat))) ; physics: never complete an offensive harass shade while squad is retreating
+                     (and (eq? (squad-view-state squad-view) 'retreat)
+                          (not safer-return?))))
             (let* ([fix? (fairplay-tactical-budget-camera-fixated? budget)]
                    [all-tags (reverse (map uh-tag squad-adepts))]
                    [on-tags (if fix?
@@ -1536,7 +1544,7 @@
                                  (if (= (length sh-tags) 1) 'single-caster 'viewport-box) #t
                                  'batch-move 'move sh-tags 0 stx sty #f))))))
 
-(define (plan-adept-shade-cast! fp sid onscreen-units live-shades local-enemy-entries
+(define (plan-adept-shade-cast! fp sid sstate onscreen-units live-shades local-enemy-entries
                                 mode-ht-sp frame map-home-x map-home-y map-enemy-x map-enemy-y
                                 clamp-vp-pt acted-tags rem-batches-fn emit-batch!)
   (when (and (> (rem-batches-fn) 0) (null? live-shades))
@@ -1595,7 +1603,8 @@
       (define plan
         (cond
           ;; Home Defense Raider Pursuit: project 6.5t onto local raider inside own base (never toward enemy main!)
-          [(and defending-own-base?
+          [(and (not (eq? sstate 'retreat))
+                defending-own-base?
                 (not hard-ban-heavy?)
                 (pair? local-enemy-entries))
            (define ne (car local-enemy-entries))
@@ -1606,10 +1615,11 @@
              (clamp-vp-pt (fl+ acx (fl* (flmin d 6.5) (fl/ dx d))) ; physics: 6.5t local raider pursuit shade
                           (fl+ acy (fl* (flmin d 6.5) (fl/ dy d)))))
            (list 'defend tx ty)]
-          ;; Mode A: < 0.75 parity escape 11.0t toward home (never cancelled)
+          ;; Follow a retreat order even at parity with the defenders.
           [(and (not defending-own-base?)
                 (fl> enemy-val 0.0)
-                (fl< parity 0.75) ; governor-param: <0.75 outnumbered escape threshold
+                (or (eq? sstate 'retreat)
+                    (fl< parity 0.75)) ; governor-param: <0.75 outnumbered escape threshold
                 (fl> (dist2d acx acy map-home-x map-home-y) 14.0)) ; physics: >14.0t from home base
            (define dx (fl- map-home-x acx))
            (define dy (fl- map-home-y acy))
@@ -1618,6 +1628,7 @@
              (clamp-vp-pt (fl+ acx (fl* (flmin d 11.0) (fl/ dx d))) ; physics: 11.0t home escape shade
                           (fl+ acy (fl* (flmin d 11.0) (fl/ dy d)))))
            (list 'escape tx ty)]
+          [(eq? sstate 'retreat) #f]
           ;; Mode B: 0.75 <= parity <= 1.25 (or pure-light harass pack) with < 2 heavy armored blockers
           [(and (not defending-own-base?)
                 (not hard-ban-heavy?)
@@ -3758,12 +3769,25 @@
                                  (squad-ability-state-adept-shade-birth-ht st)
                                  frame)
         '()))
+  ;; Only the squad with the active casters may steer or cancel their shades.
+  ;; The cooldown table records which tags actually received the cast.
+  (define shade-parents
+    (and (pair? live-adept-shades)
+         (let* ([modes (squad-ability-state-mode-last-frame-ht st)]
+                [cast (hash-ref modes 'last-adept-shade-cast-frame #f)]
+                [tracked? (and cast (<= 0 (- frame cast) 160))]) ; physics: shade lifetime
+           (for/list ([tag (in-list (squad-view-unit-tags squad-view))]
+                      #:when (if tracked?
+                                 (equal? cast (hash-ref modes (cons tag 'adept-shade) #f))
+                                 (let ([unit (fp-ally-unit-by-tag fp tag)])
+                                   (and unit (eq? (uh-sym unit) 'adept)))))
+             tag))))
   (define adept-shade-cancelled-this-step?
     (and (> rem-batches 0)
-         (pair? live-adept-shades)
+         (pair? shade-parents)
          (check-terminal-adept-shade-cancel!
           fp (squad-ability-state-mode-last-frame-ht st) squad-view budget frame
-          live-adept-shades acted-tags emit-batch! owner-sid-for)))
+          live-adept-shades acted-tags emit-batch! owner-sid-for map-home-x map-home-y shade-parents)))
 
   ;; Global Hotkey Pass 0d: Off-Screen Bound-CG NoTarget Reflexes (Sentry GS, SiegeTank, WidowMine, Lurker, ThorAP, Unroot, Prism, Overseer)
   (when (and (> rem-off-batches 0) (frame-perception? fp))
@@ -5988,10 +6012,11 @@
                                          'cast-unit 'graviton-beam
                                          (list uid) lift-tgt #f #f #f)))]
              [else (void)])))
-       (steer-active-adept-shades! live-adept-shades adept-shade-cancelled-this-step? mode-ht-sp sstate
-                                   local-enemy-entries map-home-x map-home-y map-enemy-x map-enemy-y
-                                   budget clamp-vp-pt acted-tags (lambda () rem-batches) emit-batch!)
-       (plan-adept-shade-cast! fp sid onscreen-units live-adept-shades local-enemy-entries
+       (when (pair? shade-parents)
+         (steer-active-adept-shades! live-adept-shades adept-shade-cancelled-this-step? mode-ht-sp sstate
+                                     local-enemy-entries map-home-x map-home-y map-enemy-x map-enemy-y
+                                     budget clamp-vp-pt acted-tags (lambda () rem-batches) emit-batch!))
+       (plan-adept-shade-cast! fp sid sstate onscreen-units live-adept-shades local-enemy-entries
                                mode-ht-sp frame map-home-x map-home-y map-enemy-x map-enemy-y
                                clamp-vp-pt acted-tags (lambda () rem-batches) emit-batch!)
        (when (and (> rem-batches 0) (pair? vr-align-tags))

@@ -51,6 +51,49 @@
   (test-suite
    "Wave 63 Lane W63-P1-4: Squad Abilities Widow Mine >= 358f Dwell Enforcement"
 
+   (test-case "A retreat redirects an offensive shade and keeps a safe return open"
+     (define adepts (for/list ([i (in-range 3)]) (mk-wm-unit (+ 71 i) 'adept 80 (+ 79 i))))
+     (define guards (list (mk-wm-unit 81 'stalker 86 79) (mk-wm-unit 82 'stalker 86 81)))
+     (define (orders state [shade-x #f] [extra '()] [parents #f])
+       (define st (make-squad-ability-state))
+       (when parents
+         (define modes (squad-ability-state-mode-last-frame-ht st))
+         (hash-set! modes 'last-adept-shade-cast-frame 1880)
+         (for ([t (in-list parents)]) (hash-set! modes (cons t 'adept-shade) 1880)))
+       (define group
+         (if shade-x
+             (cons (hash-set (mk-wm-unit 75 'adept-phase-shift shade-x 80) 'shade-age 120) adepts)
+             adepts))
+       (define-values (bs _)
+         (step-squad-abilities!
+          st
+          (build-frame-perception 2000 group (list (mk-wm-unit 70 'nexus 30 80))
+                                  (append extra guards) '() #:race 'Protoss)
+          (squad-view 'main-army state '(71 72 73) #f 80.0 80.0 6.0 #f)
+          (make-default-fairplay-tactical-budget
+           #:frame 2000 #:cam-x 80.0 #:cam-y 80.0 #:camera-fixated? #t
+           #:max-onscreen-batches 4)
+          (make-order-ledger) #:max-batches 4))
+       bs)
+     (define (find-order sym batches)
+       (findf (lambda (b) (eq? sym (tactical-command-batch-ability-sym b))) batches))
+     (define homeward (find-order 'adept-phase-shift (orders 'retreat)))
+     (check-not-false homeward)
+     (check-true (< (tactical-command-batch-target-x homeward) 80.0))
+     (check-false (find-order 'cancel-adept-phase-shift (orders 'retreat 72)))
+     (check-not-false (find-order 'cancel-adept-phase-shift (orders 'retreat 86)))
+     (define other (orders 'retreat 86 '() '(99)))
+     (check-false (find-order 'cancel-adept-phase-shift other))
+     (check-false (for/or ([b (in-list other)]) (memv 75 (tactical-command-batch-unit-tags b))))
+     (define cancel (find-order 'cancel-adept-phase-shift (orders 'retreat 86 '() '(71 72))))
+     (check-equal? (sort (tactical-command-batch-unit-tags cancel) <) '(71 72))
+     (check-not-false
+      (find-order 'cancel-adept-phase-shift
+                  (orders 'retreat 72 (list (mk-wm-unit 84 'immortal 69 79)
+                                            (mk-wm-unit 85 'immortal 69 81)))))
+     (define forward (find-order 'adept-phase-shift (orders 'commit)))
+     (check-true (> (tactical-command-batch-target-x forward) 80.0)))
+
    (test-case "Reapers share pending KD8 locations and keep unused casts available"
      (define reapers (list (mk-wm-unit 91 'reaper 80 80) (mk-wm-unit 92 'reaper 80 81)))
      (define near (mk-wm-unit 93 'marine 84 80))

@@ -29,12 +29,16 @@
           'ally-buildings (if home (list (entity 50 (if (eq? race 'Terran) 'command-center 'nexus) hx hy 1500)) '())
           'enemy-buildings (cons town
                                  (if static? (list (entity 56 'spine-crawler 139.0 34.0 300)) '()))))
-  (lambda (frame close? guards [seen workers])
+  (lambda (frame close? guards [seen workers] #:damage [damage 0])
     (define units
       (for/list ([i (in-range size)])
-        (hash-set (entity (+ 100 i) type (+ (if close? 139.0 135.0) (* 0.1 i))
-                          (+ (if close? 31.0 38.0) i) 90)
-                  'hp hp)))
+        (define u (entity (+ 100 i) type (+ (if close? 139.0 135.0) (* 0.1 i))
+                          (+ (if close? 31.0 38.0) i) 90))
+        (if (eq? type 'adept)
+            (let ([remaining (if (zero? i) (- 140 damage) 140)])
+              (hash-set* u 'hp remaining 'max-hp 140 'hull-hp (min 70 remaining)
+                         'shield (max 0 (- remaining 70))))
+            (hash-set u 'hp hp))))
     (define enemies
       (append (for/list ([i (in-range guards)])
                 (entity (+ 600 i) guard (+ 140.0 i) 35.0 175))
@@ -58,6 +62,31 @@
   (for/or ([cmd (in-list cmds)])
     (and (= 23 (fairplay-unit-cmd-ability-id cmd))
          (<= 700 (fairplay-unit-cmd-target-unit-tag cmd) 715))))
+
+(for ([home '(far #f)])
+  (test-case (format "Finish a raid already in range after shield damage (home ~a)" home)
+    (define step (raid #:type 'adept #:size 3 #:guard 'stalker #:home home))
+    (define-values (_s active? _m) (step 204 #f 2 0))
+    (check-not-false active?)
+    (define shots
+      (for/list ([frame (in-range 208 268 4)])
+        (define-values (st focus? cmds) (step frame #t 2 16 #:damage 52))
+        (check-not-false focus?)
+        (check-eq? st 'commit)
+        (shoots-worker? cmds)))
+    (check-not-false (memq #t shots))
+    (define-values (_state focus? _cmds) (step 268 #t 2 16 #:damage 112))
+    (check-false focus?)))
+
+(test-case "Do not start a losing raid or chase miners out of range under fire"
+  (define step (raid #:type 'adept #:size 3 #:guard 'stalker))
+  (define-values (_s active? _m) (step 204 #t 2 16 #:damage 52))
+  (check-false active?)
+  (define next (raid #:type 'adept #:size 3 #:guard 'stalker))
+  (define-values (_s1 active1? _m1) (next 204 #f 2 0))
+  (check-not-false active1?)
+  (define-values (_s2 active2? _m2) (next 208 #f 2 16 #:damage 52))
+  (check-false active2?))
 
 (for ([home '(far #f)])
   (test-case (format "Approach, target a worker and disengage when reinforcements arrive (home ~a)" home)

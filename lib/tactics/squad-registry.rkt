@@ -1658,6 +1658,24 @@
                  pocket)]
            [else #f]))))
 
+;; Do not relax the entry condition for a new base or a chase. Once a
+;; raider has a visible miner in range, use the existing retreat boundary.
+(define (opening-raid-in-range? fp ents base prior)
+  (and prior
+       (fl<= (dist2d (car base) (cdr base)
+                     (squad-record-objective-x prior) (squad-record-objective-y prior))
+             12.0) ; physics: same mineral line
+       (for/or ([e (in-list ents)])
+         (define p (lookup-sim-unit-profile (fp-entry-sym e)))
+         (fp-grid-ormap-within
+          (frame-perception-enemy-ground-grid fp) (fp-entry-x e) (fp-entry-y e)
+          (fl+ (sim-unit-profile-gnd-range p) (sim-unit-profile-radius p))
+          (lambda (w _d2)
+            (and (fp-entry-true-worker? w)
+                 (not (or (entry-is-fog-snapshot? w) (entry-is-hallucination? w)))
+                 (fl<= (dist2d (car base) (cdr base) (fp-entry-x w) (fp-entry-y w))
+                       12.0))))))) ; physics: mineral line radius
+
 (define (entry-is-fog-snapshot? ee)
   (define u (fp-entry-unit ee))
   (and (hash? u)
@@ -8448,6 +8466,8 @@
        ;; The opening raiders may be the entire army. Let them use the same
        ;; defender checks and worker targeting as a detached raid while they
        ;; are together at a populated enemy base. Keep normal squad ownership.
+       (define prior-raid
+         (and (memq sid prior-raids) (eq? (squad-record-state sq) 'commit) sq))
        (define raid-base
          (and (eq? sid 'main-army)
               (not home-breach?)
@@ -8457,9 +8477,7 @@
               (for/and ([ee (in-list ents)])
                 (memq (fp-entry-sym ee) '(hellion adept reaper)))
               (for/or ([th (in-list (frame-perception-enemy-ths fp))])
-                (opening-raid-site fp owm th ents cx cy home-xy
-                                   (and (memq sid prior-raids)
-                                        (eq? (squad-record-state sq) 'commit) sq)))))
+                (opening-raid-site fp owm th ents cx cy home-xy prior-raid))))
        (define is-harass-prong?
          (or (pair? raid-base)
              (and (not is-caster-excursion-squad?)
@@ -8726,10 +8744,14 @@
        ;; and shields. Detached prongs keep their normal safety margin.
        (define worker-focus-limit
          (if raid-base
-             (fl/ (for/fold ([total 0.0]) ([e (in-list ents)])
-                    (define val (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym e))))
-                    (fl+ total (fl* val (unit-ehp-fraction (fp-entry-unit e)))))
-                  (flmax 1.0 squad-est-val))
+             (let ([healthy-value
+                    (for/fold ([total 0.0]) ([e (in-list ents)])
+                      (define val (sim-unit-profile-value (lookup-sim-unit-profile (fp-entry-sym e))))
+                      (fl+ total (fl* val (unit-ehp-fraction (fp-entry-unit e)))))])
+               (fl* (fl/ healthy-value (flmax 1.0 squad-est-val))
+                    (if (opening-raid-in-range? fp ents raid-base prior-raid)
+                        HARASS-RAIDER-RETREAT-DEFENDER-MIN
+                        1.0)))
              HARASS-WORKER-FOCUS-DEFENDER-MAX))
        (define harass-pre-worker-focus?
          (and is-harass-prong?
@@ -8904,9 +8926,9 @@
                      (for/fold ([hsum 0.0]) ([ee (in-list ents)])
                        (define uh (fp-entry-unit ee))
                        (define p (lookup-sim-unit-profile (fp-entry-sym ee)))
-                       (define hp0 (if (hash? uh) (to-fl (hash-ref uh 'hp (sim-unit-profile-max-hp p)) (sim-unit-profile-max-hp p)) (sim-unit-profile-max-hp p)))
-                       (define sh0 (if (hash? uh) (to-fl (hash-ref uh 'shield 0.0) 0.0) 0.0))
-                       (fl+ hsum (flmax 10.0 (fl+ hp0 sh0))))]
+                       (define total (fp-unit-total-hp uh (sim-unit-profile-max-hp p)
+                                                       (sim-unit-profile-max-shield p)))
+                       (fl+ hsum (flmax 10.0 total)))]
                     [max-h-rng
                      (for/fold ([mr 0.0]) ([ee (in-list ents)])
                        (define s (fp-entry-sym ee))
