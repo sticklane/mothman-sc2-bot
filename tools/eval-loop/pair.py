@@ -181,6 +181,7 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
                 (s / ".ready").touch()
             elif index(s, s == base) != read(s / "identity.json"):
                 raise RuntimeError("snapshot input drift")
+    paired = False
     if drill:
         args = ["--ids", plan / "drills.json"] if lane == "target" else ["--shard", n]
         args += [
@@ -189,6 +190,12 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
             "--catalog",
             cand / "tools/arena-scenarios.json",
         ]
+        # Both revisions use one frozen harness. Older plans still run as archived.
+        runner = cand / "tools/sc2-tactics-arena.py"
+        paired = "--duel-seed" in runner.read_text()
+        if paired:
+            seed = int(digest([lane, n, "sc2-duel"])[:8], 16) or 1
+            args += ["--paired-runner", runner, "--duel-seed", seed]
         if dry:
             args += ["--plan-only"]
     else:
@@ -198,8 +205,11 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
             args += ["--dry-run"]
     for name, snap in snaps:
         reference = (
-            ["--paired-reference", out / "baseline/summary.json"]
-            if not drill and not dry and name == "candidate"
+            [
+                "--paired-reference",
+                out / "baseline" / ("arena.json" if drill else "summary.json"),
+            ]
+            if (not drill or paired) and not dry and name == "candidate"
             else []
         )
         invoke(

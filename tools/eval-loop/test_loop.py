@@ -1,10 +1,30 @@
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
-from loop import HOME, add_practice, compare, plan, read
+from loop import HOME, add_practice, compare, plan, previous_losses, read
 
 
 class LoopTests(unittest.TestCase):
+    def test_recheck_only_latest_comparable_losses(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for job, scores in [
+                ("001-target", {"old": -1}),
+                ("002-target", {"resolved": -1, "keep": -0.5, "retired": -1}),
+                ("003-drill", {"resolved": 0, "keep": None, "new": -1}),
+            ]:
+                (root / job).mkdir()
+                (root / job / "comparison.json").write_text(
+                    json.dumps([{"id": k, "delta": v} for k, v in scores.items()])
+                )
+            (root / "004-target").mkdir()
+            self.assertEqual(
+                dict(previous_losses(root, {"resolved", "keep", "new", "old"})),
+                {"new": "003-drill", "keep": "002-target"},
+            )
+
     def test_rotate_pressure_drills_preserving_anchor_and_general_coverage(self):
         item = {"games": 3, "match": "TvZ", "threat": "Zergling"}
         priority = dict(item, parallel=["field"], examples=[{"tick": 6300}])

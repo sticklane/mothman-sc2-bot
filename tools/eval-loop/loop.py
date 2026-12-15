@@ -53,6 +53,26 @@ def add_practice(picks, ids, items, block):
     return evidence
 
 
+def previous_losses(runs, ids):
+    """Recheck declines from the latest complete target and rotation pairs."""
+    latest = {}
+    for lane in ("target", "drill"):
+        for pair in sorted(runs.glob("*-" + lane), reverse=True):
+            result = pair / "comparison.json"
+            if result.is_file():
+                latest[pair.name] = read(result)
+                break
+    seen = set()
+    for job in sorted(latest, reverse=True):
+        for row in latest[job]:
+            sid = row["id"]
+            if sid not in ids or sid in seen or row.get("delta") is None:
+                continue
+            seen.add(sid)
+            if row["delta"] < 0:
+                yield sid, job
+
+
 def plan(repo, arena, changes, block, policy, incidents):
     catalog = read(repo / "tools/arena-scenarios.json")["scenarios"]
     cats = collections.defaultdict(list)
@@ -96,6 +116,8 @@ def plan(repo, arena, changes, block, policy, incidents):
     for j in range(policy["rotating_drills"]):
         cycle, index = divmod(block * policy["rotating_drills"] + j, len(order))
         add(choose(order[index], cycle + 2), "rotation")
+    for sid, job in previous_losses(arena / "eval-loop/runtime/runs", ids):
+        add(sid, "recheck/" + job)
     review_path = arena / "eval-loop/runtime/play/decisions/practice.json"
     evidence = (
         add_practice(picks, ids, read(review_path), block)

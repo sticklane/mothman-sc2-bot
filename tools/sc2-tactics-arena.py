@@ -2255,6 +2255,24 @@ def partition_duel_batches(
     return batches
 
 
+def launch_paired_duel(command, expected, launch):
+    """Reject only unopened lobbies. The last attempt always plays."""
+    rejected = []
+    attempts = 4 if expected is not None else 1
+    for attempt in range(attempts):
+        checking = attempt + 1 < attempts
+        extra = ["--expected-start", *map(str, expected)] if checking else []
+        report = launch(command + extra)
+        if "rejected_start" not in report:
+            for row in report.get("scenarios", []):
+                row["rejected_starts"] = rejected
+            return report
+        if not checking or report.get("scenarios"):
+            raise ValueError("A played or unfiltered lobby cannot be discarded")
+        rejected.append(report["rejected_start"])
+    raise RuntimeError("No final duel")
+
+
 def run_single_container(
     args: argparse.Namespace,
     race: str,
@@ -2330,6 +2348,9 @@ def run_single_container(
         "--race", race,
         "--step-size", str(args.step_size),
     ]
+    seed = getattr(args, "duel_seed", None)
+    if seed is not None:
+        inner_cmd.extend(["--duel-seed", str(seed)])
     if enemy_race:
         inner_cmd.extend(["--enemy-race", enemy_race])
     if custom_scenarios_in_container:
@@ -2365,13 +2386,22 @@ def run_single_container(
         if rev_meta.get("rev_label"):
             inner_cmd.extend(["--rev-label", str(rev_meta["rev_label"])])
     cmd = ["podman", "run", "--rm", "--network", "none", *mounts, args.image, *inner_cmd]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Container failed for race={race} enemy_race={enemy_race or 'any'} opp={opp_mode} "
-            f"batch={batch_tag or 'single'} (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
-        )
-    out = json.loads(proc.stdout)
+    def launch(command):
+        proc = subprocess.run(command, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Container failed for race={race} enemy_race={enemy_race or 'any'} opp={opp_mode} "
+                f"batch={batch_tag or 'single'} (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+            )
+        return json.loads(proc.stdout)
+
+    if seed is None:
+        out = launch(cmd)
+    else:
+        if not scenario_ids or len(scenario_ids) != 1:
+            raise ValueError("Paired duels require one fresh game per scenario")
+        expected = args.paired_starts.get(scenario_ids[0])
+        out = launch_paired_duel(cmd, expected, launch)
     if replay_host_path is not None:
         out["replay_path"] = str(replay_host_path)
     return out
@@ -2799,7 +2829,13 @@ def run_host_driver(args: argparse.Namespace) -> int:
         sc2_wall_ms = round((time.monotonic() - t0) * 1000.0, 1)
         report = _build_aggregate_report(args, [], sc2_wall_ms, opp_mode)
     elif args.mode == "duel":
-        batches = partition_duel_batches(matched_specs, default_map=args.map)
+        # Prior rounds can change cooldowns and the game clock even with equal upgrades.
+        paired = getattr(args, "duel_seed", None) is not None
+        batch_size = 1 if paired else MAX_SCENARIOS_PER_BATCH
+        args.paired_starts = {}
+        if getattr(args, "start_file", ""):
+            args.paired_starts = json.loads(Path(args.start_file).read_text())
+        batches = partition_duel_batches(matched_specs, max_batch_size=batch_size, default_map=args.map)
         batch_keys: list[tuple[str, str, str, int, list[SkirmishSpec]]] = batches
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(batch_keys)))) as pool:
             futs = {}
@@ -2862,7 +2898,7 @@ def run_host_driver(args: argparse.Namespace) -> int:
         # every requested scenario (`66/66`) is always recorded & rendered!
         missing_specs = [s for s in matched_specs if s.id not in by_id_res]
         if missing_specs:
-            retry_batches = partition_duel_batches(missing_specs, default_map=args.map)
+            retry_batches = partition_duel_batches(missing_specs, max_batch_size=batch_size, default_map=args.map)
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(max_workers, max(1, len(retry_batches)))
             ) as retry_pool:
@@ -4372,6 +4408,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                         realtime=False,
                         disable_fog=False,
                     )
+                    if args.duel_seed is not None:
+                        cg2.random_seed = args.duel_seed
                     pa = cg2.player_setup.add()
                     pa.type = sc2api_pb2.Participant
                     pb = cg2.player_setup.add()
@@ -5671,6 +5709,8 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             "end_reason": end_reason,
                             "start_loop": start_loop,
                             "end_loop": int(cur_loop),
+                            "p1_start_xy": dstate["p1_orig_th_pos"],
+                            "duel_seed": args.duel_seed,
                             "arena_cx": round(float(dstate["arena_cx"]), 2),
                             "arena_cy": round(float(dstate["arena_cy"]), 2),
                             "p1_spec": p1_lbl,
@@ -5959,6 +5999,12 @@ async def run_in_container(args: argparse.Namespace) -> int:
                                                 return
 
                                     if dstate["phase"] == "wait_init" and gl >= 4:
+                                        # Condition only on the actual town hall, before debug setup or combat.
+                                        spawn = dstate["p1_orig_th_pos"]
+                                        if args.expected_start and spawn and tuple(args.expected_start) != spawn:
+                                            dstate["rejected_start"] = spawn
+                                            dstate["done"].set()
+                                            break
                                         first_sc = scenarios[0] if scenarios else None
                                         keep_p1_larva = bool(
                                             first_sc is not None
@@ -7708,6 +7754,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
                             except (asyncio.CancelledError, Exception):
                                 pass
 
+                    if "rejected_start" in dstate:
+                        print(json.dumps({"rejected_start": dstate["rejected_start"]}))
+                        return 0
                     _ensure_active_round_finalized("early_match_end")
                     replay_bytes = 0
                     if getattr(args, "save_replay_path", ""):
@@ -7889,6 +7938,9 @@ async def run_in_container(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Real-SC2_x64 RequestDebug Micro Skirmish Arena 3.0")
     parser.add_argument("--in-container", action="store_true")
+    parser.add_argument("--duel-seed", type=int, help="SC2 seed for isolated paired duels")
+    parser.add_argument("--start-file", help="First player spawn per scenario for paired duels")
+    parser.add_argument("--expected-start", type=float, nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--list", action="store_true", help="List matching scenarios & category/tier/race counts and exit")
     parser.add_argument("--validate", action="store_true", help="Validate entire scenario catalog (IDs, units, upgrades, transports, categories) and exit")
     parser.add_argument("--mode", choices=["probe", "duel"], default="duel")
@@ -7926,6 +7978,10 @@ def main() -> int:
     parser.add_argument("--commit-id", default="", help=argparse.SUPPRESS)
     parser.add_argument("--rev-label", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.duel_seed is not None and (args.mode != "duel" or not 0 < args.duel_seed < 2**32):
+        parser.error("--duel-seed requires a duel and a positive uint32")
+    if (args.start_file or args.expected_start) and args.duel_seed is None:
+        parser.error("Spawn matching requires --duel-seed")
     if args.in_container:
         return asyncio.run(run_in_container(args))
     return run_host_driver(args)

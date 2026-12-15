@@ -40,6 +40,28 @@ class TestTacticsArenaShardingAndStreaming(unittest.TestCase):
             cls.all_specs, "all", "", "", "", "", "all", "", "core"
         )
 
+    def test_paired_duels_start_fresh(self):
+        batches = self.arena.partition_duel_batches(self.all_specs, max_batch_size=1)
+        self.assertEqual(sorted(s.id for s in self.all_specs),
+                         sorted(batch[-1][0].id for batch in batches))
+        self.assertTrue(all(len(batch[-1]) == 1 for batch in batches))
+
+    def test_unplayed_lobby_retry_and_final_attempt(self):
+        rejected = {"rejected_start": [142.5, 33.5]}
+        played = {"scenarios": [{"winner": "MicroDummy"}]}
+        launch = mock.Mock(side_effect=[rejected, played])
+        result = self.arena.launch_paired_duel(["duel"], [33.5, 138.5], launch)
+        self.assertEqual(result["scenarios"][0]["rejected_starts"], [[142.5, 33.5]])
+        self.assertEqual(launch.call_count, 2)
+        launch = mock.Mock(side_effect=[rejected] * 3 + [played])
+        self.arena.launch_paired_duel(["duel"], [33.5, 138.5], launch)
+        self.assertEqual(launch.call_args_list[0].args[0][-3:], ["--expected-start", "33.5", "138.5"])
+        self.assertEqual(launch.call_args.args[0], ["duel"])
+        with self.assertRaises(ValueError):
+            self.arena.launch_paired_duel([], [33.5, 138.5], lambda _: {**rejected, **played})
+        with self.assertRaises(ValueError):
+            self.arena.launch_paired_duel([], None, lambda _: rejected)
+
     def test_shard_completeness_disjointness_and_balance_core_and_all(self) -> None:
         for suite_name, full_specs, shard_counts in (
             ("core", self.core_specs, (1, 4, 6)),

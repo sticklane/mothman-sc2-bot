@@ -217,8 +217,8 @@ class TestArenaPositioningTelemetry(unittest.TestCase):
         specs = self.arena.load_scenarios(str(SCENARIOS_JSON), REPO_ROOT)
         errs = self.arena.validate_scenarios(specs)
         self.assertEqual(errs, [], f"Scenario validation errors: {errs}")
-        self.assertEqual(len(specs), 295)
-        self.assertEqual(len(raw["scenarios"]), 295)
+        self.assertEqual([s.id for s in specs], [s["id"] for s in raw["scenarios"]])
+        self.assertEqual(len(specs), 303)
         self.assertEqual(sum(1 for s in specs if s.fast_core), 115)
 
         # Verify Loop 79 Locust unit registration (free spawned ground + flying)

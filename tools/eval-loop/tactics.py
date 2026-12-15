@@ -41,6 +41,9 @@ OPTIONAL_FIXTURE = (
     "applied_p1_upgrade_ids",
     "applied_p2_upgrade_ids",
     "allow_macro",
+    "empty_opposition",
+    "duel_seed",
+    "p1_start_xy",
     "arena_cx",
     "arena_cy",
     "p2_bot",
@@ -163,7 +166,14 @@ def _verdict(report, row):
 
 
 def _difference(report, row, base_report, base_row):
-    for key in ("engine", "map", "opponent_mode", "map_sha256", "catalog_sha256"):
+    for key in (
+        "engine",
+        "map",
+        "opponent_mode",
+        "map_sha256",
+        "catalog_sha256",
+        "runner_sha256",
+    ):
         if report.get(key) != base_report.get(key):
             return f"report {key} differs"
     for arm, doc in (("candidate", report), ("baseline", base_report)):
@@ -173,7 +183,18 @@ def _difference(report, row, base_report, base_row):
         report.get("commit_id") or report.get("rev_id")
     ) != (base_report.get("commit_id") or base_report.get("rev_id")):
         return "self-play opponent changes with revision"
+    empty = all(
+        r.get("empty_opposition") is True
+        and r.get("scoring_mode") == "non-combat"
+        and _label(r.get("scenario_sha256"))
+        and r.get("p2_spec") == ""
+        and r.get("p2_start_cnt") == 0
+        and r.get("p2_start_types") == {}
+        for r in (row, base_row)
+    )
     for key in REQUIRED_FIXTURE:
+        if empty and key in ("p2_spec", "p2_start_types"):
+            continue
         if not row.get(key) or not base_row.get(key):
             return f"scenario {key} missing"
     for key in REQUIRED_FIXTURE + OPTIONAL_FIXTURE:

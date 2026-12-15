@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -116,7 +117,37 @@ def prepare(snapshot, arena, plan_path, catalog_path, shard, image, ids_path=Non
     )
 
 
-def run(snapshot, out, arena, manifest, selected, catalog_data):
+def paired_starts(reference, manifest):
+    """Transfer only initial locations. The runner never sees baseline outcomes."""
+    if reference["catalog_sha256"] != manifest["catalog_sha256"]:
+        raise ValueError("different paired catalog")
+    if reference["runner_sha256"] != manifest["runner_sha256"]:
+        raise ValueError("different paired runner")
+    starts = {}
+    for row in reference["scenarios"]:
+        key = row["id"]
+        if key in starts or key not in manifest["scenario_ids"]:
+            raise ValueError("unexpected paired drill")
+        if row.get("duel_seed") != manifest["duel_seed"]:
+            raise ValueError("different paired seed")
+        xy = row.get("p1_start_xy")
+        if not valid_start(xy):
+            raise ValueError("missing paired spawn")
+        starts[key] = xy
+    if set(starts) != set(manifest["scenario_ids"]):
+        raise ValueError("incomplete paired starts")
+    return starts
+
+
+def valid_start(xy):
+    return (
+        isinstance(xy, list)
+        and len(xy) == 2
+        and all(type(v) in (int, float) and math.isfinite(v) for v in xy)
+    )
+
+
+def run(snapshot, out, arena, manifest, selected, catalog_data, reference=None):
     if out == arena or not out.is_relative_to(arena):
         raise ValueError(
             "live output must be in a dedicated directory under the arena directory"
@@ -142,9 +173,14 @@ def run(snapshot, out, arena, manifest, selected, catalog_data):
         stream_dir = out / "stream"
         stream_dir.mkdir()
         stream = stream_dir / "scenarios.jsonl"
+        runner = Path(
+            manifest.get("paired_runner", snapshot / "tools" / "sc2-tactics-arena.py")
+        )
+        if digest(runner.read_bytes()) != manifest["runner_sha256"]:
+            raise ValueError("arena runner changed before launch")
         command = [
             sys.executable,
-            str(snapshot / "tools" / "sc2-tactics-arena.py"),
+            str(runner),
             "--mode",
             "duel",
             "--opponent",
@@ -176,6 +212,14 @@ def run(snapshot, out, arena, manifest, selected, catalog_data):
             "--save-replays-dir",
             str(out / "replays"),
         ]
+        if "duel_seed" in manifest:
+            command.extend(["--duel-seed", str(manifest["duel_seed"])])
+        if reference:
+            raw = reference.read_bytes()
+            starts = paired_starts(json.loads(raw), manifest)
+            manifest["paired_reference_sha256"] = digest(raw)
+            write_json(out / "starts.json", starts)
+            command.extend(["--start-file", str(out / "starts.json")])
         manifest["command"] = command
         write_json(manifest_path, manifest)
         if shutil.which("podman") is None:
@@ -212,12 +256,22 @@ def run(snapshot, out, arena, manifest, selected, catalog_data):
         for name, expected in manifest["map_sha256"].items():
             if digest((arena / "maps" / name).read_bytes()) != expected:
                 raise ValueError(f"map changed during the run: {name}")
+        if digest(runner.read_bytes()) != manifest["runner_sha256"]:
+            raise ValueError("arena runner changed during the run")
+        result["runner_sha256"] = manifest["runner_sha256"]
         result["catalog_sha256"] = manifest["catalog_sha256"]
         result["map_sha256"] = manifest["map_sha256"][DEFAULT_MAP]
         for row in result["scenarios"]:
             sid = row["id"]
             if sid not in selected:
                 raise ValueError(f"unexpected scenario in report: {sid}")
+            if "duel_seed" in manifest and (
+                row.get("duel_seed") != manifest["duel_seed"]
+                or not valid_start(row.get("p1_start_xy"))
+            ):
+                raise ValueError(
+                    f"missing or inconsistent starting conditions for {sid}"
+                )
             spec = selected[sid]
             for field, expected in (
                 ("race", spec["our_race"]),
@@ -230,6 +284,12 @@ def run(snapshot, out, arena, manifest, selected, catalog_data):
                     )
             effective_map = spec.get("map") or DEFAULT_MAP
             row["effective_map"] = effective_map
+            # Mining and vision exercises can explicitly start without opponents.
+            row["empty_opposition"] = (
+                spec.get("scoring_mode") == "non-combat"
+                and not spec.get("p2_units")
+                and not spec.get("p2_loaded_transports")
+            )
             row["scenario_sha256"] = object_digest(
                 {
                     "spec": spec,
@@ -281,6 +341,9 @@ def main():
     )
     parser.add_argument("--catalog", type=Path, help="catalog pinned by the shard plan")
     parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument("--paired-runner", type=Path)
+    parser.add_argument("--duel-seed", type=int)
+    parser.add_argument("--paired-reference", type=Path)
     parser.add_argument(
         "--plan-only",
         action="store_true",
@@ -300,10 +363,33 @@ def main():
             args.image,
             args.ids,
         )
+        if args.paired_runner:
+            runner = args.paired_runner.resolve()
+            if runner != catalog.resolve().with_name("sc2-tactics-arena.py"):
+                raise ValueError(
+                    "paired runner must belong to the pinned catalog snapshot"
+                )
+            if args.duel_seed is None or not 0 < args.duel_seed < 2**32:
+                raise ValueError("paired duels need a nonzero uint32 seed")
+            manifest.update(
+                paired_runner=str(runner),
+                runner_sha256=digest(runner.read_bytes()),
+                duel_seed=args.duel_seed,
+            )
+        elif args.paired_reference or args.duel_seed is not None:
+            raise ValueError("paired duels need a shared runner")
         if args.plan_only:
             print(json.dumps(manifest, indent=2, sort_keys=True))
             return 0
-        return run(snapshot, args.outdir.resolve(), arena, manifest, selected, data)
+        return run(
+            snapshot,
+            args.outdir.resolve(),
+            arena,
+            manifest,
+            selected,
+            data,
+            args.paired_reference,
+        )
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(error, file=sys.stderr)
         return 1

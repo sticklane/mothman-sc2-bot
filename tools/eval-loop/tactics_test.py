@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from drill_worker import paired_starts
 from tactics import summarize
 
 
@@ -53,6 +54,67 @@ class TacticsTests(unittest.TestCase):
 
     def pair(self, candidate, baseline):
         return summarize(self.write(candidate), self.write(baseline, "baseline"))
+
+    def test_only_allow_verified_empty_opposition(self):
+        row = scenario(
+            scoring_mode="non-combat",
+            p2_spec="",
+            p2_start_cnt=0,
+            p2_start_types={},
+            empty_opposition=True,
+            scenario_sha256="pinned",
+        )
+        [pair] = self.pair(report(row), report(row))
+        self.assertEqual(pair["delta"], 0)
+        for change in [
+            {"p2_start_cnt": 1},
+            {"scenario_sha256": None},
+            {"empty_opposition": False},
+            {"scoring_mode": "combat"},
+            {"p2_spec": None},
+        ]:
+            other = dict(row, **change)
+            [pair] = self.pair(report(other), report(other))
+            self.assertIsNone(pair["delta"])
+
+    def test_paired_spawn_reference_excludes_outcomes(self):
+        manifest = {
+            "runner_sha256": "abc",
+            "catalog_sha256": "def",
+            "scenario_ids": ["runby"],
+            "duel_seed": 9,
+        }
+        base = report(scenario(duel_seed=9, p1_start_xy=[33.5, 138.5]), **manifest)
+        self.assertEqual(paired_starts(base, manifest), {"runby": [33.5, 138.5]})
+        for key, value in [
+            ("runner_sha256", "other"),
+            ("catalog_sha256", "changed"),
+            ("scenario_ids", ["runby", "extra"]),
+            ("duel_seed", 8),
+        ]:
+            with self.assertRaises(ValueError):
+                paired_starts(base, {**manifest, key: value})
+        for xy in [None, [], [True, 1], [float("nan"), 1]]:
+            base["scenarios"][0]["p1_start_xy"] = xy
+            with self.assertRaises(ValueError):
+                paired_starts(base, manifest)
+
+    def test_do_not_grade_mismatched_spawn_seed_or_harness(self):
+        base = scenario(p1_start_xy=[33.5, 138.5], duel_seed=21, arena_cx=80)
+        a = report(base, runner_sha256="runner")
+        for b in [
+            report(dict(base, p1_start_xy=[142.5, 33.5]), runner_sha256="runner"),
+            report(dict(base, duel_seed=25), runner_sha256="runner"),
+            report(dict(base, arena_cx=82), runner_sha256="runner"),
+            report(base, runner_sha256="other"),
+        ]:
+            [r] = self.pair(a, b)
+            self.assertIsNone(r["delta"])
+        [r] = self.pair(
+            a,
+            report(dict(base, rejected_starts=[[142.5, 33.5]]), runner_sha256="runner"),
+        )
+        self.assertEqual(r["delta"], 0)
 
     def test_economy_diagnostics_and_revision_delta(self):
         baseline = report(scenario(), commit_id="baseline")
