@@ -389,15 +389,15 @@
   (define probes (for/list ([i (in-range 32)]) (u (+ 200 i) 'probe (+ 30.0 (modulo i 8)) 29.0)))
   (define (make-rt)
     (make-live-bot-runtime #:race 'Protoss #:cheese-mode? #t #:cheese-profile 'pvz-32p-8gate-chargelot-prism))
-  (define (observe rt start zealots prism? charge? raid? expected)
+  (define (observe rt start zealots prism? charge? raid? expected #:two-gas? [two-gas? #f])
     (define army (for/list ([i (in-range zealots)]) (u (+ 100 i) 'zealot (+ 55.0 i) 36.0)))
     (define obs
       (hash 'race 'Protoss 'enemy-race 'Zerg 'base-x 32.5 'base-y 32.5
             'natural-x 56.5 'natural-y 32.5 'enemy-x 132.5 'enemy-y 132.5
-            'minerals 55 'gas 50 'supply-used (+ 32 (* 2 zealots)) 'supply-cap 62
+            'minerals 55 'gas (if two-gas? 393 50) 'supply-used (+ 32 (* 2 zealots)) 'supply-cap 62
             'mineral-harvesters 26 'gas-harvesters 6
             'researched-upgrades (if charge? '(warp-gate-research charge) '(warp-gate-research))
-            'ally-buildings buildings
+            'ally-buildings (if two-gas? (cons (u 11 'assimilator 37.5 36.5) buildings) buildings)
             'ally-units (append army (if prism? (list (hash-set (u 111 'warp-prism 55.0 37.0) 'flying? #t)) '()) probes)
             'enemy-buildings (list (u 500 'hatchery 132.5 132.5) (u 501 'hatchery 111.5 132.5))
             'enemy-units (if raid? (list (u 510 'zergling 59.5 36.0) (u 511 'zergling 60.5 36.0)) '())))
@@ -417,7 +417,21 @@
   (observe (make-rt) 6600 8 #f #t #f 'hold)
   (define rt (make-rt))
   (observe rt 6600 8 #t #f #f 'hold)
-  (observe rt 6712 8 #t #t #f 'attack))
+  (observe rt 6712 8 #t #t #f 'attack)
+  ;; The enemy already has two Hatcheries when the first wave is forming.
+  (define delayed (make-rt))
+  (define (gas-target)
+    (flow-stoichiometry-report-target-gas-workers
+     (macro-engine-state-last-flow-report (rt-macro-engine-state delayed))))
+  (observe delayed (SC2-SECONDS->FRAMES 295) 3 #t #f #f 'hold #:two-gas? #t)
+  (check-equal? (gas-target) 6)
+  (observe delayed (SC2-SECONDS->FRAMES 305) 3 #t #t #f 'hold #:two-gas? #t)
+  (check-equal? (macro-engine-state-last-posture (rt-macro-engine-state delayed)) 'cheese-commit)
+  (check-equal? (gas-target) 1)
+  (observe delayed (SC2-SECONDS->FRAMES 315) 8 #t #t #f 'attack #:two-gas? #t)
+  (check-equal? (rt-cheese-phase delayed) 'commit)
+  (observe delayed (SC2-SECONDS->FRAMES 340) 8 #t #t #f 'attack #:two-gas? #t)
+  (check-true (> (gas-target) 1)))
 
 ;; =============================================================================
 ;; 1. Zerg Pre-Pool Surround Leash Fix (`#5190005`)

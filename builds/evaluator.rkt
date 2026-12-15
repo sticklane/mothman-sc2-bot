@@ -434,9 +434,9 @@
 
 (define MAX-FRONTIER-STEPS 3)
 
-(define (compute-active-gas-pull steps world swap-rx? swap-tl?)
+(define (compute-active-gas-pull steps world swap-rx? swap-tl? release-sec)
   (define elapsed-sec (/ (exact->inexact (bo-eval-world-frame world)) 22.4))
-  (if (>= elapsed-sec 210.0)
+  (if (>= elapsed-sec release-sec)
       0
       (let loop ([rem steps] [pull 0])
         (cond
@@ -533,6 +533,14 @@
   (define steps (bo-playbook-steps eff-pb))
   (define handoff (bo-playbook-handoff eff-pb))
   (define energy (bo-playbook-energy-hints eff-pb))
+  ;; A capped timing can start its mineral-heavy wave after the normal gas
+  ;; pull window. Its explicit worker release or an earlier handoff ends it.
+  (define cap-release (bo-handoff-spec-worker-cap-release-sec handoff))
+  (define pull-release
+    (if (and (bo-cheese-meta? (bo-playbook-cheese-meta eff-pb))
+             (real? cap-release) (positive? cap-release))
+        cap-release
+        210.0)) ; pro-data: standard opening gas pull ends at 3:30
 
   (define swap-rx?
     (for/or ([s (in-list steps)])
@@ -562,7 +570,7 @@
                        #f
                        forced-posture
                        (collect-frontier pending world)
-                       (compute-active-gas-pull steps world swap-rx? swap-tl?)
+                       (compute-active-gas-pull steps world swap-rx? swap-tl? pull-release)
                        energy
                        handoff)))
 

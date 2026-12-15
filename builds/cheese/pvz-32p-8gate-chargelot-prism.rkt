@@ -21,7 +21,9 @@
    [@cyber stalker 1]
    [26  twilight-council]
    [28  robotics-facility]
-   [@twilight charge     #:chrono #t #:parallel #t]
+   ;; After Charge is paid for, the Prism, Gateways and Zealots cost only
+   ;; minerals. Keep one of the six gas slots for the follow-up.
+   [@twilight charge     #:chrono #t #:parallel #t #:pull-off-gas 5]
    [@robo warp-prism     #:chrono #t #:parallel #t]
    [32  gateway]
    [35  gateway +2]

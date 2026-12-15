@@ -1679,6 +1679,37 @@
   (check-true (and early (<= early 135.0)))
   (check-equal? response 'PvZ-ANTI-EARLY-POOL))
 
+(test-case "Two-base timings keep their attack budget against an enemy natural, then release it"
+  (for ([id '(pvz-32p-8gate-chargelot-prism tvz-reaper-fe-hellion-banshee zvt-42d-queen-ling-nydus)]
+        [race '(Protoss Terran Zerg)]
+        [script '(peaceful-macro-cross peaceful-macro-3base peaceful-macro-cross)])
+    (define pb (lookup-playbook-by-id id))
+    (define cm (bo-playbook-cheese-meta pb))
+    (define hit (hash-ref (bo-cheese-meta-hit-trigger cm) 'min-sec))
+    (define sample (SC2-SECONDS->FRAMES (+ hit 25)))
+    (define sampled? #f)
+    (define released? #f)
+    (define wave? #f)
+    (run-headless-macro-trajectory
+     race script #:playbook pb #:dt-frames 16
+     #:horizon-frames (SC2-SECONDS->FRAMES (+ hit 60))
+     #:fault-injector
+     (lambda (st out frame)
+       (define committed? (eq? (macro-step-output-posture out) 'cheese-commit))
+       (when (and (>= frame sample) (not sampled?))
+         (set! sampled? #t)
+         (check-true committed? (symbol->string id))
+         (check-true (<= (macro-step-output-target-bases out) (bo-cheese-meta-max-bases cm))))
+       (when (and sampled? (not committed?)) (set! released? #t))
+       (when (and committed? (eq? race 'Protoss)
+                  (>= (hash-ref (hms-state-units st) 'zealot 0) 8)
+                  (positive? (hash-ref (hms-state-units st) 'warp-prism 0))
+                  (memq 'charge (hms-state-researched-upgrades st)))
+         (set! wave? #t))))
+    (check-true sampled?)
+    (check-true released? (symbol->string id))
+    (when (eq? race 'Protoss) (check-true wave? "Finish a full Chargelot wave before the handoff"))))
+
 (test-case "PvP proxy Robo has a complete escort at the hit trigger and a Prism before fallback"
   (define pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
   (define cm (bo-playbook-cheese-meta pb))

@@ -14,6 +14,7 @@
          racket/math
          racket/string
          "../lib/sc2-types.rkt"
+         (only-in "../lib/sc2-game-constants.rkt" SC2-SECONDS->FRAMES)
          "../lib/sc2-tech-graph.rkt"
          "../lib/plan/pro-curves.rkt"
          "../builds/schema.rkt"
@@ -642,6 +643,21 @@
             "ZvT pulls 2 drones off gas once metabolic-boost is started")
   (check-eq (bo-front-result-active-gas-pull-count res-resat) 0
             "ZvT clears gas pull once 36-supply workers>=30 #:resaturate-gas step triggers"))
+
+(let ()
+  (define pb (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
+  (define buildings (hasheq 'nexus 2 'gateway 4 'pylon 3 'assimilator 2
+                            'twilight-council 1 'cybernetics-core 1 'robotics-facility 1))
+  (define units (hasheq 'probe 30 'zealot 3 'stalker 1 'adept 1))
+  (define (pull sec done pending)
+    (define world
+      (bo-eval-world 'Protoss 'Zerg (SC2-SECONDS->FRAMES sec)
+                     90 105 40 54 30 2 2 buildings buildings units units done pending #t))
+    (bo-front-result-active-gas-pull-count (evaluate-bo-step-front pb world CALM-SCOUTS)))
+  (check-eq (pull 220 '() '()) 0 "Keep both gases until Charge is funded")
+  (check-eq (pull 235 '() '(charge)) 5 "Fund the mineral wave during research")
+  (check-eq (pull 305 '(charge) '()) 5 "Keep funding the first wave after Charge completes")
+  (check-eq (pull 340 '(charge) '()) 0 "Release gas assignments at the worker deadline"))
 
 ;; 4c. Terran Reactor swap & dead-Reaper `'produced-or-retire` non-stall
 (let* ([tvz (lookup-default-playbook 'Terran 'Zerg)]
