@@ -11579,7 +11579,8 @@
                     step-fp frame enemy-race (hash-ref rdy-nx 'energy 0.0)
                     bldg-ready? bldg-order-cnt
                     (lambda (b) (fast-canonical-structure-sym (unit-type-sym b)))
-                    chrono-order-symbol)))
+                    chrono-order-symbol
+                    #:opening (hash-ref ab-decs 'chrono-opening 'normal))))
             (when (and rdy-nx chrono-tgt)
               (define ctx (exact->inexact (hash-ref chrono-tgt 'x base-x)))
               (define cty (exact->inexact (hash-ref chrono-tgt 'y base-y)))

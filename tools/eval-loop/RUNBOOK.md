@@ -22,6 +22,8 @@ Each attack batch keeps the two openings attempted least recently. The third slo
 
 After a gameplay change the first attack batch can include one extra pair from the most recent completed batch. The planner picks the largest valid score drop still in the active schedule with the same build, opponent, map and seed. If there is no eligible drop, it retries the shortest candidate loss that both versions lost in the regular rotation. It skips games already due in that batch. The recheck field in fixtures.json identifies the previous run. Treat this repeat as a diagnostic when reviewing results. It does not advance the rotation or count as independent confirmation.
 
+The first external batch after a gameplay change can also replay one game from the latest completed screen. It uses the same score and loss criteria. The four scheduled matches keep their slots. The planner skips opponents and maps reserved for confirmation and avoids repeating a screen that already supplied a rematch. Use the recorded map and seed to compare what the bot saw and how it reacted.
+
 A paired ladder game counts only when both players issued commands in both replays. The worker maps replay user IDs to players and checks for orders. Camera movement and selections do not count. A missing stream or undecodable mapping is reported separately from a player issuing no commands. Archived reviews can apply a command-checks.json file in each arm when its checksum matches the original summary. These exclusions also apply to rematches and opponent model training.
 
 ## Dashboard and tournament downloads

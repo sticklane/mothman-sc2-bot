@@ -90,7 +90,7 @@ def sims(lane, snaps, out):
     save(out / "comparison.json", delta(lane, *results))
 
 
-def attack_recheck(path, prior, identity, remaining):
+def paired_recheck(path, prior, identity, remaining, regular_count):
     """Prefer a regression, then an early loss shared by both versions."""
     if not prior or not any(
         k.startswith(("lib/", "builds/", "bots/", "data/", "compiler/"))
@@ -135,7 +135,7 @@ def attack_recheck(path, prior, identity, remaining):
 
     old, new = losses("baseline"), losses("candidate")
     unchanged = {tuple(p["fixture"]) for p in pairs if p["delta"] == 0}
-    regular = {key(r) for r in fixtures[:ATTACK_BATCH]}
+    regular = {key(r) for r in fixtures[:regular_count]}
     shared = unchanged & regular & eligible.keys() & old.keys() & new.keys()
     if shared:
         first = min(shared, key=lambda k: (new[k], k))
@@ -201,10 +201,60 @@ def attack_rotation(rows, identity, runs, snapshots):
     offset = number * ATTACK_BATCH % len(rows)
     rotation = {"next_batch": number, "changed_since": changed}
     if latest:
-        retry = attack_recheck(*latest, identity, ordered[ATTACK_BATCH:])
+        retry = paired_recheck(*latest, identity, ordered[ATTACK_BATCH:], ATTACK_BATCH)
         if retry:
             rotation["recheck"] = retry
     return ordered[-offset:] + ordered[:-offset], rotation
+
+
+def external_rotation(rows, identity, runs, snapshots, maps, policy):
+    """Replay at most one reviewed screen failure after a gameplay change."""
+    screen = next(
+        (
+            p
+            for p in sorted(runs.glob("*-screen"), reverse=True)
+            if all(
+                (p / f"{k}.json").is_file() for k in ("job", "fixtures", "comparison")
+            )
+        ),
+        None,
+    )
+    if not screen:
+        return {}
+    source = snapshots / read(screen / "job.json")["candidate"] / "identity.json"
+    if not source.is_file():
+        return {}
+
+    number = 0
+    for path in sorted(runs.glob("*-external"), reverse=True):
+        if not (path / "job.json").is_file():
+            continue
+        if not number:
+            number = read(path / "job.json")["number"] + 1
+        if path.name < screen.name:
+            break
+        fixtures = path / "fixtures.json"
+        if fixtures.is_file() and read(fixtures).get("recheck") == screen.name:
+            return {}
+
+    def matchup(row):
+        return row["bot"], row["opponent"], row.get("cheese_profile", "")
+
+    pool = {matchup(r) for r in rows}
+    scheduled = {matchup(r) for r in chunk(rows, number)}
+    fixtures = read(screen / "fixtures.json")["matches"]
+    eligible = [
+        r
+        for r in fixtures
+        if matchup(r) in pool
+        and matchup(r) not in scheduled
+        and r["map"] in maps
+        and r["map"] not in policy["confirmation_maps"]
+        and r["opponent"] not in policy["confirmation_opponents"]
+        and r["map"] not in policy.get("map_replacements", {}).get(r["opponent"], {})
+    ]
+    retry = paired_recheck(screen, read(source), identity, eligible, len(fixtures))
+    return {"next_batch": number, "recheck": retry} if retry else {}
 
 
 def make_plan(base, candidate, out, n):
@@ -239,6 +289,17 @@ def make_plan(base, candidate, out, n):
             doc["matches"], doc["rotation"] = attack_rotation(
                 rows, b, HOME / "runtime/runs", ROOT
             )
+        elif lane == "external":
+            rotation = external_rotation(
+                rows,
+                b,
+                HOME / "runtime/runs",
+                ROOT,
+                docs["details"]["maps"],
+                read(HOME / "policy.json"),
+            )
+            if rotation:
+                doc["rotation"] = rotation
         save(path, doc)
 
 
@@ -255,7 +316,11 @@ def ladder_manifest(lane, plan, n, candidate):
         rows = chunk(rows, n, {"attack": ATTACK_BATCH, "defense": 3}.get(lane, 4))
     manifest = {"matches": rows}
     rotation = doc.get("rotation", {})
-    if lane == "attack" and n == rotation.get("next_batch") and "recheck" in rotation:
+    if (
+        lane in ("attack", "external")
+        and n == rotation.get("next_batch")
+        and "recheck" in rotation
+    ):
         retry = rotation["recheck"]
         rows.append(retry["match"])
         manifest["recheck"] = retry["run"]

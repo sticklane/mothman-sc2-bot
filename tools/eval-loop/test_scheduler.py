@@ -366,7 +366,7 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(chunk(following, 3, 3), rows[:3])
 
     def test_attack_retry_can_revisit_a_shared_loss_without_repeating_a_bonus(self):
-        from pair import attack_recheck
+        from pair import paired_recheck
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -387,7 +387,7 @@ class SchedulerTests(unittest.TestCase):
                 save(root / arm / "summary.json", {"matches": games})
 
             def retry(remaining):
-                return attack_recheck(root, {"lib/x": "a"}, {"lib/x": "b"}, remaining)
+                return paired_recheck(root, {"lib/x": "a"}, {"lib/x": "b"}, remaining, 3)
 
             self.assertEqual(retry(rows)["match"], rows[2])
             self.assertEqual(retry(rows)["reason"], "shared-loss")
@@ -400,6 +400,71 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual(retry(rows)["match"], rows[0])
             save(root / "comparison.json", {"pairs": pairs[:1], "missing_or_invalid": []})
             self.assertIsNone(retry(rows[1:]))
+
+    def test_external_recheck_keeps_schedule_and_never_reuses_a_screen(self):
+        from pair import external_rotation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            screen = root / "100-screen"
+            screen.mkdir()
+            rows = [
+                {"bot": "P", "opponent": str(i), "map": "m", "random_seed": i}
+                for i in range(8)
+            ]
+            fixtures = [dict(row, random_seed=i + 10) for i, row in enumerate(rows)]
+            save(screen / "fixtures.json", {"matches": fixtures})
+            save(screen / "job.json", {"candidate": "."})
+            games = [
+                {
+                    "bot1": "P",
+                    "bot2": str(i),
+                    "map": "m",
+                    "random_seed": i + 10,
+                    "raw_result": "Player2Win",
+                    "game_steps": 100 + i,
+                }
+                for i in range(8)
+            ]
+            for arm in ("baseline", "candidate"):
+                (screen / arm).mkdir()
+                save(screen / arm / "summary.json", {"matches": games})
+            # The first four opponents are scheduled, 4 is reserved, 5 invalid.
+            pairs = [
+                {"fixture": ["P", str(i), "m", i + 10], "delta": 0}
+                for i in range(8)
+                if i != 5
+            ]
+            save(screen / "comparison.json", {"pairs": pairs, "missing_or_invalid": []})
+            policy = {"confirmation_maps": [], "confirmation_opponents": ["4"]}
+            old, new = {"lib/x": "a"}, {"lib/x": "b"}
+
+            def plan(identity=new):
+                return external_rotation(rows, identity, root, root, ["m"], policy)
+
+            self.assertEqual(plan(), {})
+            save(root / "identity.json", old)
+            self.assertEqual(plan(old), {})
+            self.assertEqual(plan()["recheck"]["match"], fixtures[6])
+            policy["confirmation_maps"] = ["m"]
+            self.assertEqual(plan(), {})
+            policy["confirmation_maps"] = []
+            pairs[-1]["delta"] = -1
+            save(screen / "comparison.json", {"pairs": pairs, "missing_or_invalid": []})
+            save(root / "external.json", {"matches": rows, "rotation": plan()})
+            save(root / "policy.json", policy)
+            save(root / "details.json", {"policy": digest(policy)})
+            with patch("pair.HOME", root):
+                first = ladder_manifest("external", root, 0, root)
+                self.assertEqual(first["matches"], rows[:4] + [fixtures[7]])
+                self.assertEqual(
+                    ladder_manifest("external", root, 1, root)["matches"], rows[4:]
+                )
+            run = root / "101-external"
+            run.mkdir()
+            save(run / "fixtures.json", first)
+            save(run / "job.json", {"number": 0})
+            self.assertEqual(plan(), {})
 
     def test_attack_rotation_retains_old_games_when_snapshots_expire(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -2197,8 +2197,13 @@
 ;; Build orders name products (Stalker, Blink), while Chrono targets the
 ;; structure producing them. Only the front order benefits immediately.
 (define (select-playbook-chrono-target buildings hints fp frame enemy-race energy
-                                       ready? order-count structure-symbol order-symbol)
+                                       ready? order-count structure-symbol order-symbol
+                                       #:opening [opening 'normal])
   (define first-product (and (pair? hints) (car hints)))
+  ;; Both sampled fast-pool Zealot openings used the second cast on the
+  ;; first Gateway. Before scout contact, keep one cast only while it builds.
+  (define pool? (eq? opening 'early-pool))
+  (define save-for-gate? #f)
   (define reserve-producer
     (case first-product
       [(void-ray) 'stargate]
@@ -2212,6 +2217,11 @@
       (define active? (and (list? buffs) (or (memv 281 buffs) (memq 'chrono-boost buffs))))
       (cond
         [(not (ready? b))
+         (when (and (memq opening '(unscouted early-pool))
+                    (eq? (structure-symbol b) 'gateway)
+                    (not (hash-ref b 'in-transit? #f))
+                    (positive? (hash-ref b 'build-progress 0.0)))
+           (set! save-for-gate? #t))
          ;; A Gateway can spend the last cast just before the Robo finishes.
          ;; A planned foundation has no production to wait for yet.
          (values best rank boosted?
@@ -2219,13 +2229,18 @@
                                    (positive? (hash-ref b 'build-progress 0.0))
                                    (not (hash-ref b 'in-transit? #f)))))]
         [(zero? (order-count b))
+         (when (and pool? (not active?) (eq? (structure-symbol b) 'gateway))
+           (set! save-for-gate? #t))
          (values best rank boosted? (or waiting? (and producer? (not active?))))]
         [active?
-         (values best rank (or boosted? (memq (order-symbol b) '(adept stalker))) waiting?)]
+         (values best rank (or boosted? (memq (order-symbol b) '(adept stalker))
+                               (and pool? (memq (order-symbol b) '(zealot sentry)))) waiting?)]
         [else
          (define product (order-symbol b))
          (define priority
-           (or (and product (index-of hints product eq?))
+           (or (and pool? (eq? (structure-symbol b) 'gateway)
+                    (memq product '(zealot adept stalker sentry)) -1)
+               (and product (index-of hints product eq?))
                (index-of hints (structure-symbol b) eq?)
                +inf.0))
          (if (or (not best) (< priority rank))
@@ -2252,7 +2267,10 @@
                    (if (eq? first-product 'immortal) 265.0 230.0))) ; pro-data: hit minimum plus 40s
          (frame-perception? fp) (not (fp-enemy-near-th-14? fp))
          (zero? (fp-ally-count fp first-product))))
-  (and (not hold-probe?) (not hold-for-production?) best))
+  (define hold-for-gate?
+    (and save-for-gate? (not ranged-boosted?) best (eq? (order-symbol best) 'probe)
+         (< energy (* 2 SC2-NEXUS-CHRONO-BOOST-ENERGY))))
+  (and (not hold-for-gate?) (not hold-probe?) (not hold-for-production?) best))
 
 ;; -----------------------------------------------------------------------------
 ;; 6. Loop 64 A5 (`#1755`, Graph 20): Dynamic Phase & Situation Protoss Chrono Boost Policy

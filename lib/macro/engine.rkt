@@ -170,7 +170,7 @@
   (exact-ceiling (* SC2-FASTER-FPS (/ SC2-ORBITAL-SCAN-ENERGY 0.7875)))) ; physics: Faster energy per second
 
 ;; Extracts `macro-ability-policy.rkt` decisions from `frame-perception`, `owm`, and `bo-energy-hints`.
-(define (evaluate-step-macro-abilities st input bo-front posture cloak-risk)
+(define (evaluate-step-macro-abilities st input bo-front posture cloak-risk scouts enemy-bases)
   (define race (macro-step-input-race input))
   (define frame (macro-step-input-frame input))
   (define fp (macro-step-input-perception input))
@@ -368,6 +368,16 @@
         #:perception fp))
      (hasheq 'race 'Protoss
              'recharge-decision rech-dec
+             'chrono-opening
+             (cond
+               [(or (not (eq? (macro-step-input-enemy-race input) 'Zerg))
+                    (positive? (fp-ally-army-supply fp))) 'normal]
+               [(bo-scout-signals-enemy-early-pool? scouts) 'early-pool]
+               [(and (< enemy-bases 2) (= (fp-ally-total-count fp 'nexus) 1)
+                     (zero? (fp-ally-count fp 'gateway))
+                     (zero? (fp-ally-total-count fp 'cybernetics-core))
+                     (zero? (fp-ally-total-count fp 'forge))) 'unscouted]
+               [else 'normal])
              'chrono-hint-targets (if hints (bo-energy-hints-chrono-targets hints) '()))]
 
     [else
@@ -1250,7 +1260,8 @@
                                    input
                                    bo-front
                                    (worker-expand-plan-posture we-plan)
-                                   (counter-comp-outcome-cloak-risk cc-out)))
+                                   (counter-comp-outcome-cloak-risk cc-out)
+                                   bo-scouts scouted-eb-eng))
 
   ;; Synthesize & coalesce batched `macro-order` outputs
   (define dirs-by-sym (bo-exec-outcome-directives-by-sym bo-out))
