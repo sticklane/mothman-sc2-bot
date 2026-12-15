@@ -188,6 +188,7 @@ def run(
     assets=ARENA,
     dry_run=False,
     paired_reference=None,
+    workers=1,
 ):
     snapshot = _frozen(snapshot)
     baseline = _frozen(baseline) if baseline else None
@@ -230,7 +231,7 @@ def run(
         "--run-id",
         RUN_ID,
         "--concurrency",
-        "1",
+        str(min(len(rows), workers)),
         "--schedule-order",
         "sequential",
         "--timeout-sec",
@@ -299,6 +300,7 @@ if __name__ == "__main__":
     parser.add_argument("--arena-assets", type=Path, default=ARENA)
     parser.add_argument("--paired-reference", type=Path)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--workers", type=int, choices=range(1, 33), default=1)
     opts = parser.parse_args()
     try:
         path = run(
@@ -309,6 +311,7 @@ if __name__ == "__main__":
             assets=opts.arena_assets,
             paired_reference=opts.paired_reference,
             dry_run=opts.dry_run,
+            workers=opts.workers,
         )
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         parser.exit(1, f"{exc}\n")

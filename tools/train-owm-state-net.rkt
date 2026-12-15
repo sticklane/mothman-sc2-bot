@@ -54,6 +54,7 @@
          parse-replay-owm-samples
          audit-replay-checkpoints
          evaluate-legacy-envelope-baseline
+         evaluate-sample-with-weights
          train-owm-state-weights
          evaluate-owm-dataset-metrics
          write-owm-state-weights-file!)

@@ -1,6 +1,7 @@
 """One isolated, reproducible pair of simulator or arena runs."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -232,6 +233,17 @@ def ladder_manifest(lane, plan, n, candidate):
     return manifest
 
 
+def arena_workers(drill):
+    # Reserve a hardware thread per SC2 process, plus capacity for the bots
+    # and the parallel CPU simulations. Pick once before launching either arm.
+    cpus = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else (os.cpu_count() or 1)
+    )
+    return max(1, min(8 if drill else 6, cpus // 4))
+
+
 def arena_pair(lane, snaps, out, n, plan, dry=False):
     base, cand = [s for _, s in snaps]
     drill = lane in ("target", "drill")
@@ -266,6 +278,7 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
         args = [out / "fixtures.json", "--baseline", base]
         if dry:
             args += ["--dry-run"]
+    args += ["--workers", arena_workers(drill)]
     for name, snap in snaps:
         reference = (
             [

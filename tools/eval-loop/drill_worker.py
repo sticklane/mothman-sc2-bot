@@ -190,7 +190,7 @@ def run(snapshot, out, arena, manifest, selected, catalog_data, reference=None):
             "--scenario-ids",
             ",".join(selected),
             "--workers",
-            "1",
+            str(manifest["workers"]),
             "--step-size",
             str(manifest["step_size"]),
             "--map",
@@ -349,6 +349,7 @@ def main():
         action="store_true",
         help="verify inputs and print the selected fixtures",
     )
+    parser.add_argument("--workers", type=int, choices=range(1, 33), default=1)
     args = parser.parse_args()
     snapshot = args.snapshot.resolve()
     arena = args.arena_dir.resolve()
@@ -363,6 +364,7 @@ def main():
             args.image,
             args.ids,
         )
+        manifest["workers"] = min(len(selected), args.workers)
         if args.paired_runner:
             runner = args.paired_runner.resolve()
             if runner != catalog.resolve().with_name("sc2-tactics-arena.py"):

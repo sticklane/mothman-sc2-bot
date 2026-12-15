@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for new Mothman gameplay code every thirty minutes
+
+[Timer]
+OnActiveSec=30min
+OnUnitInactiveSec=30min
+Unit=mothman-release.service
+
+[Install]
+WantedBy=timers.target

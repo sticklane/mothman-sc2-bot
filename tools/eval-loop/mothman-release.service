@@ -1,0 +1,11 @@
+[Unit]
+Description=Build, check and publish the committed Mothman bots to AI Arena
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/sc2-local-arena/eval-loop
+ExecStart=/bin/bash ./run-release.sh
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+TimeoutStartSec=90min
+UMask=0077

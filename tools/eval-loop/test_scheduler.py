@@ -11,6 +11,40 @@ from loop import compare, digest, read
 from pair import attack_rotation, chunk, delta, ladder_manifest, save
 
 
+class ParallelArenaTests(unittest.TestCase):
+    def test_capacity_is_shared_by_both_arms(self):
+        import pair
+
+        for cpus, expected in [(2, (1, 1)), (16, (4, 4)), (32, (6, 8)), (64, (6, 8))]:
+            for lane, limit in zip(("screen", "target"), expected):
+                with (
+                    self.subTest(cpus=cpus, lane=lane),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    root = Path(tmp)
+                    (root / "tools").mkdir()
+                    (root / "tools/sc2-tactics-arena.py").write_text("--duel-seed")
+                    with (
+                        patch(
+                            "pair.os.sched_getaffinity", return_value=set(range(cpus))
+                        ) as affinity,
+                        patch("pair.invoke") as invoke,
+                        patch("pair.ladder_manifest", return_value={"matches": []}),
+                    ):
+                        pair.arena_pair(
+                            lane,
+                            [("baseline", root), ("candidate", root)],
+                            root,
+                            0,
+                            root,
+                            dry=True,
+                        )
+                        affinity.assert_called_once_with(0)
+                        self.assertEqual(invoke.call_count, 2)
+                        for args, _ in invoke.call_args_list:
+                            self.assertEqual(args[args.index("--workers") + 1], limit)
+
+
 class SchedulerTests(unittest.TestCase):
     def setUp(self):
         self.state = {

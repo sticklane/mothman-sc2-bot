@@ -415,11 +415,20 @@ nav a:hover{text-decoration:underline}:focus-visible{outline:3px solid #edc071;o
         if (root / "play/decisions/index.html").is_file()
         else ""
     )
+    release_status = ""
+    release_path = root / "release/status.json"
+    if release_path.is_file():
+        try:
+            note = read(release_path)
+            release_status = f'<p><b>AI Arena</b> · {escape(note["message"])} · {escape(note["at"])}</p>'
+        except (OSError, TypeError, ValueError, KeyError):
+            release_status = '<p class="warn">AI Arena release status unavailable</p>'
     page += f"""<div class="mast"><small>Mothman / Local test · {escape(state.get("revision", "pending")[:8])}</small>
 <div><b id="mode">{escape(state["status"].upper())}</b> &nbsp; <time>{escape(state["heartbeat"])}</time></div></div>
 <h1>Road to 1,700</h1>
 <nav><a href="#live">Running now</a><a href="#games">Games</a>{decisions}<a href="#clips">Clips</a><a href="#ratings">Ratings</a><a href="#changes">Bot changes</a><a href="#history">Results over time</a><a href="play/index.html">Replay library</a><a href="#schedule">Schedule</a></nav>
 {alerts}
+{release_status}
 {stages}
 <div class="note">Updates every 10 seconds at the top. Scroll down to pause updates while reading.</div>
 <div id="live">{flow}</div>
