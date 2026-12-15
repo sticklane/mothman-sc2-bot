@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Terran wall placement | Mothman</title>
+<style>
+*{box-sizing:border-box}body{background:#0c161d;color:#eff8f6;font:16px/1.5 system-ui;margin:auto;padding:22px;max-width:1150px}
+h1{font-size:clamp(26px,4vw,38px);line-height:1.15;margin-bottom:8px}a,button{color:#7ce5ce}p,small,summary{color:#b4c8d2}
+select,button{background:#192d38;color:#f3faf9;padding:8px;border:1px solid #396073;border-radius:5px;font:inherit;max-width:100%}
+label{display:inline-block;margin:4px 16px 8px 0}select{display:block}button{color:#7ce5ce;cursor:pointer}button:hover,button:focus{background:#245254}
+section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:16px}
+article{padding:16px;background:#12242e;border-radius:8px;min-width:0}canvas[hidden]{display:none}canvas{width:100%;display:block;margin:10px 0}h2{margin-bottom:6px}
+.scroll{overflow:auto;max-height:450px;margin:8px 0}table{width:100%;text-align:left;border-collapse:collapse;font-size:14px}
+td,th{padding:9px;border-bottom:1px solid #29424f}th{position:sticky;top:0;background:#162b36}tr.active{background:#213d4a}
+#summary{font-size:19px;color:#eff8f6}strong{color:#ffca82}summary{cursor:pointer}
+</style>
+<nav><a href="index.html">Decision review</a> · <a href="../../dashboard.html">Evaluation</a></nav>
+<h1>Did we finish the Terran wall?</h1>
+<p>Check whether the first two Depots and the first Barracks touch when construction starts. Even a connected group can leave a route around the buildings.</p>
+<label>Matchup<select id="match"><option>TvZ</option><option>TvP</option><option>TvT</option></select></label>
+<label>Build<select id="lane"><option value="">All builds</option><option value="baseline">Baseline</option><option value="candidate">Candidates</option></select></label>
+<label>Barracks<select id="site"><option value="home">Within 28 tiles</option><option value="remote">Farther away</option></select></label>
+<label>Zerg opening<select id="pool"><option value="">All openings</option><option>Hatch first</option><option>Pool first</option><option>Early pool</option><option>Unknown</option></select></label>
+<p id="summary"></p>
+<section>
+<article><b id="ours"></b><canvas width="840" height="400" id="left"></canvas><div id="oursInfo"></div></article>
+<article><select id="peer" aria-label="Pro replay"></select><canvas width="840" height="400" id="right"></canvas><div id="peerInfo"></div></article>
+</section>
+<p>Blue squares show Depots. Orange shows the Barracks. Each diagram uses its own scale and shows the placement at the last of the three starts. Select a replay for the surrounding fight.</p>
+<details><summary>How we measure the gap and choose references</summary>
+<p>For each pair, take the larger horizontal or vertical gap between footprint edges. The second smallest of the three gaps connects all three buildings. Zero includes corner contact. These diagrams omit the terrain, unit paths, Depot height, completion and add-ons. They cannot establish that a ramp was sealed.</p>
+<p>We include games against outside opponents that reached 3:00, with all three sites started by then and still present together. We exclude earlier Barracks lifts. References share the matchup, Barracks distance category and Zerg opening at the time of placement. Early pool means a Pool started in the first 30 seconds before a second Hatchery. We prefer matching patches, then recent years and similar timing. A median requires three to eight distinct pro training games. Map layouts can differ. A wider gap alone does not establish a mistake.</p>
+</details>
+<h2>Review openings</h2>
+<div class="scroll"><table><thead><tr><th>Replay</th><th>Build</th><th>Map</th><th>Opening</th><th>Gap</th><th>Pro median</th><th>Result</th></tr></thead><tbody id="list"></tbody></table></div>
+<script>
+const rows=/*OPENINGS*/
+const el=id=>document.getElementById(id), index=new Map(rows.map(r=>[r.sha+':'+r.side,r]))
+const clock=t=>Math.floor(t/1344)+':'+String(Math.floor(t/22.4)%60).padStart(2,'0')
+const version=r=>r.revision.replace('candidate-','').slice(0,8)
+const clips=r=>'../index.html#'+[r.sha,r.side,r.tick,...r.points[1].slice(0,2),'defend'].join(':')
+let choices=[]
+function draw(id,info,r){
+ const canvas=el(id), ctx=canvas.getContext('2d'), panel=el(info)
+ ctx.clearRect(0,0,840,400)
+ canvas.hidden=!r
+ panel.replaceChildren()
+ if(!r){panel.textContent='No comparable opening in this selection.';return}
+ const limits=[0,1].map(i=>[Math.min(...r.points.map(p=>p[i]-p[2])),Math.max(...r.points.map(p=>p[i]+p[2]))])
+ const scale=Math.min(54,760/(limits[0][1]-limits[0][0]),350/(limits[1][1]-limits[1][0]))
+ const center=i=>(limits[i][0]+limits[i][1])/2
+ r.points.forEach(([x,y,h,t],i)=>{
+   ctx.fillStyle=i===1?'#ffca82':'#73bced'
+   ctx.fillRect(420+(x-center(0)-h)*scale,200+(center(1)-y-h)*scale,2*h*scale,2*h*scale)
+   ctx.strokeStyle='#12242e';ctx.lineWidth=2;ctx.strokeRect(420+(x-center(0)-h)*scale,200+(center(1)-y-h)*scale,2*h*scale,2*h*scale)
+ })
+ const a=document.createElement('a')
+ a.textContent='Replay at '+clock(r.tick);a.href=clips(r);a.target='_blank';a.rel='noopener'
+ panel.append(a,' · '+r.gap+' tile gap · SC2 '+r.baseBuild,document.createElement('br'),
+ 'Depot 1 at '+clock(r.points[0][3])+' · Barracks at '+clock(r.points[1][3])+' · Depot 2 at '+clock(r.points[2][3]))
+}
+function pick(r,tr){
+ document.querySelector('tr.active')?.classList.remove('active')
+ tr?.classList.add('active')
+ el('ours').textContent=r?[r.name,r.map,version(r)].join(' · '):'No games'
+ draw('left','oursInfo',r)
+ choices=(r?.refs||[]).map(k=>index.get(k.join(':')))
+ el('peer').replaceChildren(...choices.map((p,i)=>new Option([p.name,p.year,p.map].join(' · '),i)))
+ el('peer').disabled=!choices.length
+ draw('right','peerInfo',choices[0])
+}
+function refresh(){
+ const match=el('match').value, lane=el('lane').value
+ el('pool').disabled=match!=='TvZ'
+ const scope=rows.filter(r=>r.match===match && r.status==='Placed' && r.remote===(el('site').value==='remote') && (match!=='TvZ'||!el('pool').value||el('pool').value===r.opening))
+ const bot=scope.filter(r=>r.source==='loop'&&(!lane||r.lane===lane||r.revision===lane)), pro=scope.filter(r=>r.source==='pro')
+ const count=a=>a.filter(r=>r.gap===0).length+' of '+a.length
+ const graded=bot.filter(r=>r.refs)
+ el('summary').textContent='All three touched in '+count(bot)+' bot openings and '+count(pro)+' pro openings. We had a wider gap in '+graded.filter(r=>r.gap>r.median).length+' of '+graded.length+' matched openings.'
+ el('list').replaceChildren()
+ for(const r of bot){
+   const tr=el('list').insertRow(), b=document.createElement('button')
+   b.textContent=r.name+' '+clock(r.tick);b.onclick=()=>pick(r,tr);tr.insertCell().append(b)
+   for(const val of [r.lane+' '+version(r),r.map,r.opening||'N/A',r.gap,r.median??'No match',({1:'Win',2:'Loss',3:'Tie'})[r.result]||'Unknown'])tr.insertCell().textContent=val
+ }
+ const first=bot.findIndex(r=>r.refs&&r.gap>r.median)
+ pick(bot[Math.max(first,0)],el('list').rows[Math.max(first,0)])
+}
+for(const rev of new Set(rows.filter(r=>r.lane==='candidate').map(r=>r.revision)))el('lane').add(new Option(rev.slice(10,18),rev))
+for(const id of ['match','lane','site','pool'])el(id).onchange=refresh
+el('peer').onchange=()=>draw('right','peerInfo',choices[+el('peer').value])
+refresh()
+</script></html>

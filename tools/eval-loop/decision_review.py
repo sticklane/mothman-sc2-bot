@@ -18,6 +18,7 @@ from decision_pairs import attackers, compare, grade
 from decision_recovery import publish as publish_recovery
 from decision_recovery import training_cases
 from decision_risk import train
+from decision_walls import publish as publish_walls
 from play_library import DRILLS, OFFENSE
 from play_review import BASE, FPS, encode, save
 from replay_archive import OUTPUT, load
@@ -577,6 +578,13 @@ def refresh_locked(out, folder, force=False):
             or updates
             or matches
             or not (folder / "review.js").exists()
+            or not (folder / "walls.html").exists()
+            or not (folder / "walls.json").exists()
+            or any(
+                (folder / "walls.html").stat().st_mtime_ns
+                < Path(__file__).with_name(name).stat().st_mtime_ns
+                for name in ("decision_walls.py", "decision_walls.html")
+            )
             or not (folder / "recovery.js").exists()
             or not (folder / "recovery.html").exists()
             or any(
@@ -587,6 +595,7 @@ def refresh_locked(out, folder, force=False):
             or (folder / "review.js").stat().st_mtime_ns
             < Path(__file__).stat().st_mtime_ns
         ):
+            publish_walls(db, out, folder)
             recoveries = publish_recovery(db, out, folder)
             queue = practice(db, folder, CATALOG, recoveries)
             logs = diagnostics(out, db)

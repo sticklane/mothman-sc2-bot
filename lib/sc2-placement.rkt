@@ -6498,11 +6498,17 @@
                               (if (pair? nd2) (list nd2) '()))])
                 (or (first-valid nat-wall-cands nat-h (list matrix-aabb))
                     (first-valid nat-wall-cands #f (list matrix-aabb) grids-ok?)))))
+       ;; Reserve the ramp seal before speculative production space. Actual
+       ;; structures, add-on pads and pending build orders still block a site.
+       (define ramp-exclusions
+         (if (and (hash? ramp-wall) (hash-ref ramp-wall 'grid-solved? #f))
+             '()
+             (list matrix-aabb)))
        (or (and (not (memq placement-dir '(natural-wall in-main-safe)))
-                (first-valid wall-depots main-h (list matrix-aabb)))
+                (first-valid wall-depots main-h ramp-exclusions))
            (pick-tvz-natural-wall-depot)
            (and (not (eq? placement-dir 'in-main-safe))
-                (first-valid wall-depots main-h (list matrix-aabb)))
+                (first-valid wall-depots main-h ramp-exclusions))
            (let ()
              (define existing-depots (filter-ally-structures-by-syms ally-bldgs '(supply-depot)))
              (define base-ang (atan away-uy away-ux))

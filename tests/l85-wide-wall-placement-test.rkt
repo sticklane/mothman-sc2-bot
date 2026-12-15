@@ -285,8 +285,16 @@
 (check-true  "l85-wide10-diag-under-150ms" (< dt-1b 150.0))
 
 ;; 1c. Large-shelf natural choke at d ~ 22-24 -> still discovered (d <= 26) and sealed!
-(define-values (mg-sh wsh hsh psh bxsh bysh nxsh nysh exsh eysh)
+(define-values (mg-sh wsh hsh psh far-bx bysh nxsh nysh exsh eysh)
   (make-elevated-nat-map #:choke-width 8 #:diagonal? #f #:shelf-dist 22))
+;; The shelf mouth starts at x=70. The original spawn at x=22.5 is
+;; outside the 44-tile home wall limit. Exercise both sides of that limit.
+(define far-wall
+  (solve-protoss-matchup-wall far-bx bysh nxsh nysh 'Zerg
+                             #:map-grids mg-sh #:enemy-x exsh #:enemy-y eysh))
+(check-equal "distant shelf falls back to main" (hash-ref far-wall 'locus) 'main-ramp)
+(check-true "distant shelf ramp seals" (hash-ref far-wall 'sealed? #f))
+(define bxsh 29.5)
 (define t1c-0 (current-inexact-milliseconds))
 (define w-sh (solve-protoss-matchup-wall bxsh bysh nxsh nysh 'Zerg #:map-grids mg-sh #:enemy-x exsh #:enemy-y eysh))
 (define dt-1c (- (current-inexact-milliseconds) t1c-0))
@@ -607,6 +615,7 @@ for entry in manifest["maps"]:
     for key, wk, pl in (("pnp0", wk0, pl0), ("pnp128", wk128, pl128)):
         out[key].append({
             "name": entry["name"], "w": w, "h": h, "spawns": spawns,
+            "minerals": mins, "geysers": geysers, "pads": base_centers,
             "walk": bytes(wk).hex(), "place": bytes(pl).hex(), "height": height.hex()
         })
 
