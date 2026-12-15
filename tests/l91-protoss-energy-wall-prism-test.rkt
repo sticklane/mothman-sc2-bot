@@ -418,20 +418,24 @@
 ;; 6. Oracle Proactive Stasis Routing, Revelation `(a2)` + 12t Retreat & Entropy Phoenix
 ;; -----------------------------------------------------------------------------
 (let ()
-  ;; 6a. Unleased home >= 50e Oracle on 3 Nexuses routes to 3rd mineral/approach site, then plants Stasis Ward!
-  (define cl-ora (make-spell-claims))
+  ;; 6a. A proactive Ward costs 50 energy and leaves 50 for Revelation or Pulsar Beam.
   (define nexuses-3
     (list (hasheq 'id 1001 'type 'nexus 'x 32.0 'y 32.0 'build-progress 1.0)
           (hasheq 'id 1002 'type 'nexus 'x 60.0 'y 32.0 'build-progress 1.0)
           (hasheq 'id 1003 'type 'nexus 'x 34.0 'y 68.0 'build-progress 1.0)))
   (define ora-main
     (hasheq 'id 1010 'type 'oracle 'x 35.0 'y 35.0 'hp 100.0 'max-hp 100.0
-            'shield 60.0 'max-shield 60.0 'energy 65.0 'flying? #t))
-  (define dirs-route
+            'shield 60.0 'max-shield 60.0 'energy 100.0 'flying? #t))
+  (define (route-oracle energy)
     (plan-protoss-spellcaster-micro
-     (list ora-main) '() #:claims cl-ora #:current-frame 5000
+     (list (hash-set ora-main 'energy energy)) '() #:claims (make-spell-claims) #:current-frame 5000
      #:ally-buildings nexuses-3 #:home-x 32.0 #:home-y 32.0 #:natural-x 60.0 #:natural-y 32.0
      #:enemy-base-x 160.0 #:enemy-base-y 160.0))
+  (for ([energy '(65.0 99.0)])
+    (check-true "oracle-reserves-energy-before-proactive-ward"
+                (not (for/or ([d (in-list (route-oracle energy))])
+                       (eq? (spell-directive-pattern-name d) 'oracle-route-proactive-stasis-ward)))))
+  (define dirs-route (route-oracle 100.0))
   (check-true "oracle-home-routes-to-unwarded-3rd-base-stasis-site"
               (and (pair? dirs-route)
                    (eq? (spell-directive-pattern-name (car dirs-route)) 'oracle-route-proactive-stasis-ward)
@@ -479,19 +483,20 @@
                               97.5 90.0)
                       12.0)))
 
-  ;; 6c. OWM Entropy Hallucination Phoenix Scout past 7200f + Active-Combat Negative Guard!
+  ;; 6c. With a fresh sighting, isolate the effect of uncertainty on a lone Sentry.
   (define sentry-late
     (hasheq 'id 1060 'type 'sentry 'x 60.0 'y 60.0 'hp 40.0 'max-hp 40.0
-            'shield 40.0 'max-shield 40.0 'energy 85.0))
-  (define dirs-low-ent
+            'shield 40.0 'max-shield 40.0 'energy 100.0))
+  (define (scout energy entropy)
     (plan-protoss-spellcaster-micro
-     (list sentry-late) '() #:claims (make-spell-claims) #:current-frame 11000 #:owm-tech-entropy 0.20))
-  (check-eq "sentry-late-low-entropy-does-not-hallucinate" dirs-low-ent '())
+     (list (hash-set sentry-late 'energy energy)) '() #:claims (make-spell-claims)
+     #:current-frame 11000 #:owm-enemy-staleness-sec 0.0 #:owm-tech-entropy entropy))
+  (for ([energy '(85.0 99.0)])
+    (check-eq "solo-sentry-preserves-reserve-at-high-entropy" (scout energy 1.10) '()))
+  (check-eq "sentry-late-low-entropy-does-not-hallucinate" (scout 100.0 0.20) '())
 
-  (define dirs-high-ent
-    (plan-protoss-spellcaster-micro
-     (list sentry-late) '() #:claims (make-spell-claims) #:current-frame 11000 #:owm-tech-entropy 1.10))
-  (check-true "sentry-high-owm-entropy-triggers-hallucination-phoenix"
+  (define dirs-high-ent (scout 100.0 1.10))
+  (check-true "sentry-high-owm-entropy-triggers-hallucination-scout"
               (and (pair? dirs-high-ent)
                    (not (not (memq (spell-directive-ability (car dirs-high-ent))
                                    '(hallucination-oracle hallucination-phoenix))))
