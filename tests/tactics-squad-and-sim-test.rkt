@@ -602,6 +602,42 @@
   (check-equal? (simulate-squad-engagement (append front trailers) hydras)
                 (simulate-squad-engagement (append-map list front trailers) hydras)))
 
+(test-case "Capturing a base near passive structures keeps the army free to advance"
+  (define army
+    (for/list ([i (in-range 12)])
+      (mk-unit (+ 1500 i) 'marine (+ 74.0 (* i 0.5)) 80.0)))
+  (define bases
+    (list (mk-bldg 1451 'orbital-command 32.5 32.5)
+          (mk-bldg 1452 'planetary-fortress 78.5 78.5)))
+  (define intent
+    (make-default-macro-tactical-intent
+     #:defend-bases-xy '((32.5 . 32.5) (78.5 . 78.5))
+     #:primary-objective-xy '(145.0 . 140.0) #:timing-attack-ready? #t))
+  (define (check-base kind flying? raid? defend?)
+    (define reg (make-squad-registry))
+    (define nearby (hash-set (mk-bldg 2281 kind 90.5 79.0) 'flying? flying?))
+    (define fp
+      (build-frame-perception
+       28200 army bases (if raid? (list (mk-unit 2151 'zergling 85.0 82.0)) '())
+       (list nearby (mk-bldg 2399 'command-center 145.0 140.0))
+       #:supply-used 195.0 #:supply-cap 200.0 #:race 'Terran))
+    (define-values (views _need-det? breach?) (step-squad-registry! reg fp #f intent))
+    (check-equal? breach? defend? (symbol->string kind))
+    (check-equal? (= 28200 (squad-registry-last-home-threat-frame reg)) defend?)
+    (unless defend?
+      (check-true
+       (for/or ([sv (in-list views)])
+         (and (eq? 'main-army (squad-view-id sv))
+              (= (length (squad-view-unit-tags sv)) (length army))))))
+    (check-not-false (fp-enemy-unit-by-tag fp 2281)))
+  (for ([s '(supply-depot-lowered refinery barracks-reactor extractor assimilator)])
+    (check-base s #f #f #f))
+  (for ([s '(barracks-flying starport-flying factory-flying orbital-command-flying)])
+    (check-base s #t #f #f))
+  (for ([s '(barracks gateway pylon forge hatchery photon-cannon nydus-canal bunker planetary-fortress)])
+    (check-base s #f #f #t))
+  (check-base 'supply-depot-lowered #f #t #t))
+
 (test-case "Committed ground squads keep advancing past a lone Phoenix scout but defend against raids"
   ;; Proxy Robo loss: the Immortal is forward while most reinforcements
   ;; may still be at the Nexus. Check issued movement as well as posture.

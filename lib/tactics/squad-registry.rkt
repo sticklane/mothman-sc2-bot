@@ -3558,6 +3558,17 @@
     (filter reachable-home-enemy?
             (frame-perception-enemies-within-38-of-th fp)))
   ;; Include cliff-jumping Reapers/Adepts or raiders within 26.0t of any defended base/mineral-line anchor
+  ;; A new base can sit beside the remains of an enemy expansion. Leave
+  ;; passive structures available as attack targets without recalling the
+  ;; army to defend against them. Lifted production cannot train units.
+  (define (home-intercept-target? ee)
+    (define sym (fp-entry-sym ee))
+    (and (reachable-home-enemy? ee)
+         (or (not (entry-is-real-enemy-bldg? ee))
+             (and (not (entry-is-flying-enemy-bldg? ee))
+                  (or (hash-ref ARMED-ENEMY-FORT-SYMS sym #f)
+                      (hash-ref CORE-TECH-OR-PROD-BLDG-SYMS sym #f)
+                      (memq sym '(pylon forge nydus-network spine-crawler-uprooted spore-crawler-uprooted)))))))
   (define extra-base-raiders
     (if (null? base-pts)
         '()
@@ -3572,7 +3583,7 @@
             (define et (fp-entry-tag ee))
             (if (or (hash-has-key? seen-he et)
                     (fp-entry-hallucination? ee)
-                    (not (reachable-home-enemy? ee)))
+                    (not (home-intercept-target? ee)))
                 acc
                 (begin
                   (when (> et 0) (hash-set! seen-he et #t))
