@@ -1,0 +1,83 @@
+#lang racket/base
+
+(require rackunit racket/list
+         "../lib/bot-runtime.rkt"
+         "../lib/fairplay/fairplay-types.rkt"
+         "../lib/fairplay/human-attention-controller.rkt")
+
+;; Narrow the path just beyond the natural so the wall solver can choose
+;; its own Pylon position. Exercise the actual commands after arbitration.
+(define (open-tile x y)
+  (if (and (<= 0 x 159) (<= 0 y 89)
+           (or (not (<= 67 x 70)) (<= 28 y 36))) 1 0))
+(define grids
+  (hash 'width 160 'height 90 'pathing-ref open-tile 'placement-ref open-tile
+        'height-ref (lambda (x y) 128.0)))
+(define base
+  (hash 'type 'nexus 'x 32.5 'y 32.5 'id 100 'hp 1000 'shield 1000
+        'build-progress 1.0 'busy? #t 'order-ability-id 1006))
+(define patches
+  (for/list ([i (in-range 8)])
+    (hash 'type 'mineral-field 'x 26.5 'y (+ 29.0 i) 'id (+ 9000 i)
+          'minerals 1500 'mineral-contents 1500)))
+
+(define (opening enemy #:interrupt? [interrupt? #f])
+  (define rt (make-live-bot-runtime #:bot-name 'Mothman-P #:race 'Protoss))
+  (define obs
+    (hash 'race 'Protoss 'enemy-race enemy 'opponent-requested-race enemy
+          'gas 0 'supply-cap 15 'base-x 32.5 'base-y 32.5
+          'natural-x 59.5 'natural-y 32.5 'nat-x 59.5 'nat-y 32.5
+          'enemy-x 132.5 'enemy-y 32.5 'map-width 160 'map-height 90 'map-grids grids
+          'expansion-pads '((32.5 . 32.5) (59.5 . 32.5) (132.5 . 32.5))
+          'mineral-patches patches 'vespene-geysers '() 'ally-buildings (list base)
+          'enemy-units '() 'enemy-buildings '()))
+  (define walking #f)
+  (define pylon #f)
+  (define (commands frame)
+    (when (and interrupt? (= frame 260)) (set! walking #f))
+    (define count (if (< frame 188) 12 13))
+    (define workers
+      (for/list ([id (in-range 200 (+ 200 count))])
+        (define moved? (and walking (member id (fairplay-unit-cmd-unit-tags walking))))
+        (define arrived? (and moved? (>= frame 364)))
+        (hash 'type 'probe 'id id 'hp 20 'max-hp 20 'shield 20 'max-shield 20
+              'x (if arrived? (fairplay-unit-cmd-target-x walking) 28.5)
+              'y (if arrived? (fairplay-unit-cmd-target-y walking) (+ 30.0 (* 0.4 (- id 200))))
+              'order-ability-id (if moved? 16 3666))))
+    (define bank (cond [pylon 0] [(< frame 188) 40] [(< frame 380) 65] [else 100]))
+    (define out
+      (step-live-bot-runtime!
+       rt (hash-set* obs 'frame frame 'minerals bank 'supply-used (add1 count)
+                     'ally-buildings (if pylon (list base pylon) (list base))
+                     'ally-units workers 'mineral-harvesters count)))
+    (define result (hash-ref out 'fairplay-step-result))
+    (fairplay-step-result-wire-unit-commands result))
+  (for*/list ([frame (in-range 0 480 4)]
+              [c (in-list (commands frame))]
+              #:when (and (memq (fairplay-unit-cmd-ability-id c) '(16 881))
+                          (> (fairplay-unit-cmd-target-x c) 50)))
+    (case (fairplay-unit-cmd-ability-id c)
+      [(16) (set! walking c)]
+      [(881)
+       (set! pylon (hash 'type 'pylon 'id 500 'build-progress 0.1 'hp 20 'shield 20
+                         'x (fairplay-unit-cmd-target-x c) 'y (fairplay-unit-cmd-target-y c)))])
+    (list frame c)))
+
+(module+ test
+  (test-case "The reserved wall builder travels at 14 supply and waits for funding"
+    (define orders (opening 'Zerg))
+    (check-equal? (map (lambda (o) (fairplay-unit-cmd-ability-id (second o))) orders) '(16 881))
+    (define walk (second (first orders)))
+    (define build (second (second orders)))
+    (check-true (<= 188 (first (first orders)) 379))
+    (check-true (>= (first (second orders)) 380))
+    (check-equal? (length (fairplay-unit-cmd-unit-tags walk)) 1)
+    (check-equal? (fairplay-unit-cmd-unit-tags walk) (fairplay-unit-cmd-unit-tags build))
+    (check-= (fairplay-unit-cmd-target-x walk) (fairplay-unit-cmd-target-x build) 2.0)
+    (check-= (fairplay-unit-cmd-target-y walk) (fairplay-unit-cmd-target-y build) 2.0))
+  (test-case "An interrupted walk resumes with the same Probe"
+    (define cmds (map second (opening 'Zerg #:interrupt? #t)))
+    (check-equal? (map fairplay-unit-cmd-ability-id cmds) '(16 16 881))
+    (check-equal? (length (remove-duplicates (map fairplay-unit-cmd-unit-tags cmds))) 1))
+  (test-case "A main Pylon opener needs no worker at the natural"
+    (check-equal? (opening 'Terran) '())))

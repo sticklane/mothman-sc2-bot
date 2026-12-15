@@ -38,6 +38,7 @@
          update-monotonic-produced-units!
          build-bo-eval-world-and-scouts
          playbook-owns-pre16-supply?
+         opening-supply-walk-placement
          reaper-expand-window?
          zerg-reaper-defense-count
          run-bo-executor!)
@@ -1113,6 +1114,41 @@
          (and (not (bo-step-satisfied? s world))
               (eq? (bo-trigger-kind (bo-step-trigger s)) 'supply)
               (<= (bo-trigger-threshold (bo-step-trigger s)) 15))))) ; pro-data: <= 15 supply opening trigger
+
+(define (opening-supply-walk-placement race frame supply minerals output override enemy-race)
+  ;; A natural-wall Pylon was 30 tiles from home at the median of 124
+  ;; pro PvZ openings. Start the walk on the first Pylon reservation.
+  (and (memq race '(Terran Protoss))
+       (<= frame (SC2-SECONDS->FRAMES 60.0)) ; pro-data: first supply structure only
+       (< minerals 100) ; physics: funded builds already dispatch their own worker
+       (or (eq? race 'Protoss) (>= minerals 65)) ; pro-data: opening Depot walk
+       (let* ([front (macro-step-output-bo-front output)]
+              [protoss? (eq? race 'Protoss)]
+              [sym (if protoss? 'pylon 'supply-depot)]
+              [pb (cond
+                    [protoss? (and (bo-front-result? front)
+                                   (not (bo-front-result-handoff-active? front))
+                                   (bo-front-result-active-playbook front))]
+                    [(symbol? override) (lookup-playbook-by-id override)]
+                    [(bo-playbook? override) override]
+                    [else (lookup-default-playbook race enemy-race)])]
+              [st (and (bo-playbook? pb)
+                       (findf (lambda (s)
+                                (and (eq? (bo-step-kind s) 'build)
+                                     (eq? (bo-step-target-sym s) sym)))
+                              (bo-playbook-steps pb)))]
+              [dir (if st (bo-step-directives-placement (bo-step-directives st)) 'auto)]
+              [trigger (and st (bo-step-trigger st))])
+         (and (>= supply (if (and trigger (eq? (bo-trigger-kind trigger) 'supply))
+                             (bo-trigger-threshold trigger)
+                             14)) ; pro-data: standard 14-supply opener
+              (or (not protoss?)
+                  (and (eq? dir 'natural-wall)
+                       (not (memq (macro-step-output-posture output) '(defend-worker-rush cheese-commit)))
+                       (let ([rs (macro-step-output-reservations output)])
+                         (and (pair? rs)
+                              (eq? (ledger-request-id (ledger-reservation-req (car rs))) sym)))))
+              dir))))
 
 ;; In 5 TvP and 16 TvZ pro Reaper openings with the natural before the Factory,
 ;; the median second Depot starts at 111s and 114s respectively. Keep the early

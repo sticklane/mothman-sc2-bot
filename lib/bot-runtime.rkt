@@ -70,6 +70,7 @@
                                      lookup-playbook-by-id
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
+         (only-in "macro/bo-executor.rkt" opening-supply-walk-placement)
          (only-in "macro/worker-and-expand-governor.rkt" macro-unit-counts-with-worker-supply
                   construction-walk-expired? record-fatal-expansion-walk! expansion-pad-claimed?)
          "macro/proxy-dispatch.rkt"
@@ -9231,46 +9232,27 @@
        (and (> (vector-length active-pending-build-escrow) 7)
             (eq? (vector-ref active-pending-build-escrow 7) #t))
        #f #t))
-    ;; Opening `>= 65M` SCV pre-walk toward `> 18.0t` Natural-wall `SupplyDepot #1` when 0 Depots exist yet
-    (when (and (eq? race 'Terran)
-               (<= frame 1344) ; pro-data: <=60.0s (1344f) opening SupplyDepot #1 window
-               (= (hash-ref tot-bldg-ht 'supply-depot 0) 0) ; physics: 0 existing/pending SupplyDepots
-               (>= raw-obs-minerals 65) ; pro-data: >=65M (~6.5s lead time for 18..26t Natural-wall SCV walk)
-               (< raw-obs-minerals 100) ; physics: <100M before normal BUILD_SUPPLYDEPOT affordability
-               (not (for/or ([(_ck crec) (in-hash ctable)] #:when (vector? crec))
-                      (eq? (vector-ref crec 1) 'supply-depot))))
-      (define act-pb-d1
-        (cond
-          [(symbol? override-pb) (builds:lookup-playbook-by-id override-pb)]
-          [(bo-schema:bo-playbook? override-pb) override-pb]
-          [else (builds:lookup-default-playbook race enemy-race)]))
-      (define d1-step
-        (and (bo-schema:bo-playbook? act-pb-d1)
-             (findf (lambda (st)
-                      (and (eq? (bo-schema:bo-step-kind st) 'build)
-                           (eq? (bo-schema:bo-step-target-sym st) 'supply-depot)))
-                    (bo-schema:bo-playbook-steps act-pb-d1))))
-      (define d1-pdir
-        (if d1-step
-            (bo-schema:bo-step-directives-placement (bo-schema:bo-step-directives d1-step))
-            'auto))
-      (define d1-sup
-        (if (and d1-step (eq? (bo-schema:bo-trigger-kind (bo-schema:bo-step-trigger d1-step)) 'supply))
-            (bo-schema:bo-trigger-threshold (bo-schema:bo-step-trigger d1-step))
-            14)) ; pro-data: standard 14-supply opening SupplyDepot #1 trigger
-      (when (>= (safe-nonneg-int (hash-ref obs 'supply-used 0) 0) d1-sup)
-        (define d1-xy (resolve-structure-xy 'supply-depot d1-pdir #f))
-        (when (> (fast-dist2d base-x base-y (car d1-xy) (cdr d1-xy)) 18.0) ; physics: >18.0t distant Natural-wall Depot #1
+    ;; Reuse the normal construction claim and escrow for the walk.
+    (define opening-dir
+      (opening-supply-walk-placement race frame step-sup-used-bldg raw-obs-minerals
+                                     m-out override-pb enemy-race))
+    (when opening-dir
+      (define provider (if (eq? race 'Protoss) 'pylon 'supply-depot))
+      (when (and (zero? (hash-ref tot-bldg-ht provider 0))
+                 (not (for/or ([crec (in-hash-values ctable)] #:when (vector? crec))
+                        (eq? (vector-ref crec 1) provider))))
+        (define d1-xy (resolve-structure-xy provider opening-dir #f))
+        (when (> (fast-dist2d base-x base-y (car d1-xy) (cdr d1-xy)) 18.0) ; physics: distant wall outside the Main
           (define bw (pick-builder-worker (car d1-xy) (cdr d1-xy) #f))
           (when bw
             (define wid (hash-ref bw 'id 0)) ; physics: 0 null tag
             (set! pending-construction-commits
-                  (cons (vector 'walking-to-reveal 'supply-depot 'build wid 0 (car d1-xy) (cdr d1-xy) 100 0 frame 16 #f) ; physics: 100M Depot cost / 16 MOVE
+                  (cons (vector 'walking-to-reveal provider 'build wid 0 (car d1-xy) (cdr d1-xy) 100 0 frame 16 #f) ; physics: 100M Depot or Pylon cost / 16 MOVE
                         pending-construction-commits))
             (set! macro-intents
                   (cons (fp2:make-intent-cmd
                          #:source 'macro-build
-                         #:priority 1 ; governor-param: P1 opening SupplyDepot #1 pre-walk
+                         #:priority 1 ; governor-param: P1 opening worker walk
                          #:squad-or-group-id 'base-build
                          #:unit-tags (list wid)
                          #:ability-id 16 ; physics: AbilityId.MOVE = 16
