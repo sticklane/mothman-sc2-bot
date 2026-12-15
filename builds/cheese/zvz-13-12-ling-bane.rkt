@@ -5,7 +5,7 @@
 (define-build zvz-13-12-ling-bane
   #:matchup ZvZ
   #:archetype one-base-all-in
-  #:summary "13 Extractor, 13 Pool, 15-Drone cutoff into fast Ling Speed, Baneling Nest, and 2:45 Speedling-Baneling push"
+  #:summary "13 Extractor, 13 Pool, 15-Drone cutoff into fast Ling Speed, Baneling Nest, and 2:48 Speedling-Baneling push"
 
   #:steps
   ([13  extractor]
@@ -49,7 +49,8 @@
    #:proxy-dispatch-sec 0.0
    #:proxy-workers 0
    #:proxy-buildings ()
-   #:hit-trigger (#:min-combat-supply 10 #:min-sec 168.0 #:unit baneling #:upgrade metabolic-boost)
+   ;; Fourteen Zerglings use seven supply. Morphing them into Banelings adds none.
+   #:hit-trigger (#:min-combat-supply 7 #:min-sec 168.0 #:unit baneling #:upgrade metabolic-boost)
    #:pull-workers 0
    #:fallback-sec 240.0
    #:followup ZvZ-16-HATCH-BANE-ROACH))

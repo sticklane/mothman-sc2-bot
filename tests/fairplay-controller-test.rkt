@@ -7649,6 +7649,54 @@
     (check-false (hash-has-key? (hash-ref (rt-l2-scratch rt-w55-def) 'v2-raid-evac-state-ht (hasheqv)) 94003)
                  "W55-P0-3: >=1.0x local 14t defense must hold line without falsely pulling workers"))
 
+  (test-case "An Overlord scouting two Queens does not end the Ling Bane attack before it leaves home"
+    (define (unit id type x y)
+      (hasheq 'id id 'type type 'x x 'y y 'hp 100 'max-hp 100 'build-progress 1.0))
+    (define (opening frame lings banes speed? #:front? [front? #f])
+      (hasheq 'frame frame 'race 'Zerg 'enemy-race 'Zerg
+              'minerals 120 'gas 90 'supply-used 22 'supply-cap 30
+              'base-x 124.0 'base-y 48.0 'natural-x 95.0 'natural-y 50.0
+              'enemy-x 124.0 'enemy-y 159.0 'enemy-natural-x 95.0 'enemy-natural-y 157.0
+              'researched-upgrades (if speed? '(metabolic-boost) '())
+              'ally-buildings
+              (list (unit 1 'hatchery 124.0 48.0) (unit 2 'spawning-pool 127.0 52.0)
+                    (unit 3 'baneling-nest 120.0 45.0) (unit 4 'extractor 131.0 51.0))
+              'ally-units
+              (append
+               (list (unit 5 'overlord 100.0 148.0) (unit 6 'overlord 120.0 45.0))
+               (for/list ([i (in-range 15)]) (unit (+ 50 i) 'drone (+ 120.0 (* 0.3 i)) 47.0))
+               (for/list ([i (in-range (+ lings banes))])
+                 (unit (+ 80 i) (if (< i banes) 'baneling 'zergling)
+                       (+ (if front? 95.0 124.0) (* 0.3 i)) (if front? 141.0 48.0))))
+              'enemy-buildings (list (unit 11 'hatchery 124.0 159.0) (unit 12 'hatchery 95.0 157.0))
+              'enemy-units (list (unit 13 'queen 93.0 152.0) (unit 14 'queen 93.0 151.0))
+              'mineral-patches
+              (for/list ([i (in-range 8)])
+                (hasheq 'id (+ 20 i) 'type 'mineral-field 'x (+ 120.0 (* 0.8 i)) 'y 43.0 'minerals 1500))))
+    (define (new-game)
+      (make-live-bot-runtime #:race 'Zerg #:cheese-mode? #t #:cheese-profile 'zvz-13-12-ling-bane))
+    (define (phase! rt obs)
+      (void (step-live-bot-runtime! rt obs))
+      (rt-cheese-phase rt))
+    (define rt (new-game))
+    (check-eq? (phase! rt (opening 3400 12 0 #f)) 'build)
+    (check-eq? (phase! rt (opening 3504 11 1 #t)) 'build)
+    ;; At 22.4 loops per second, the first tick at or after 168s is 3764.
+    (check-eq? (phase! rt (opening 3763 10 4 #t)) 'build)
+    (check-eq? (phase! rt (opening 3764 10 4 #t)) 'commit)
+    (check-eq? (phase! rt (opening 3900 10 4 #t #:front? #t)) 'commit)
+    (check-eq? (phase! (new-game) (opening 3820 12 1 #t)) 'build)
+    (check-eq? (phase! (new-game) (opening 3820 14 0 #t)) 'build)
+    (check-eq? (phase! (new-game) (opening 3820 13 1 #f)) 'build)
+    ;; The same defense can stop a wave that is already at the natural.
+    (check-eq? (phase! (new-game) (opening 3504 11 1 #t #:front? #t)) 'fallback)
+    (check-eq? (phase! (new-game) (opening 4660 11 1 #t)) 'fallback)
+    (define breach
+      (hash-set (opening 3504 11 1 #t) 'enemy-units
+                (for/list ([i (in-range 14)])
+                  (unit (+ 200 i) 'zergling (+ 124.0 (* 0.2 i)) 48.0))))
+    (check-eq? (phase! (new-game) breach) 'fallback))
+
   (test-case "W55-P1-4: vc Protoss/Zerg >=2:30 (3360f) zero-damage walled-2-base bailout graduates cleanly while preserving damaging cheese & pre-signature proxy grace"
     (define mps-55c
       (for/list ([i (in-range 8)])

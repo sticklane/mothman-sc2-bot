@@ -290,6 +290,25 @@
                     1
                     0)))))))
 
+(define (attack-reached-base? fp anchors)
+  ;; Match the runtime arrival check. A scouting Overlord seeing defenders
+  ;; tells us nothing about how the ground attack traded.
+  (and (frame-perception? fp)
+       (let ()
+         (define (reached? x y)
+           (and (real? x) (real? y)
+                (fp-grid-ormap-within
+                 (frame-perception-ally-all-grid fp)
+                 (exact->inexact x) (exact->inexact y) 26.0 ; physics: main or natural attack zone
+                 (lambda (e _d2) (fp-entry-combat? e))
+                 #:include-bldgs? #f)))
+         (or (and (hash? anchors)
+                  (for/or ([key '(enemy-main enemy-natural)])
+                    (define pt (hash-ref anchors key #f))
+                    (and (pair? pt) (reached? (car pt) (cdr pt)))))
+             (for/or ([th (in-list (frame-perception-enemy-ths fp))])
+               (reached? (hash-ref th 'x #f) (hash-ref th 'y #f)))))))
+
 ;; Counts distinct live allied combat units (excluding workers & structures) inside `34.0t` of home TownHalls.
 (define (fp-inner-home-ally-combat-count fp [anchors-xy #f])
   (if (not (frame-perception? fp))
@@ -1857,13 +1876,13 @@
                                   BO-VC-PZ-BAILOUT-HARD-FR))
                              SC2-FASTER-FPS))]
                     [vc-pz-bailout?
-                     ;; A queued Prism already counts toward production.
-                     ;; Give an uncommitted two-base army its attack window
-                     ;; before interpreting zero damage as a failed push.
+                     ;; A queued unit can satisfy the production check before
+                     ;; the wave leaves home. Keep the existing two-base grace.
                      (or (and vc-pz-zero-dmg-bailout?
-                              (or (not pz-two-base-timing-staging?)
-                                  cheese-committed-bo?
-                                  (>= sec vc-grad-min-sec-bo)))
+                              (or cheese-committed-bo?
+                                  (>= sec vc-grad-min-sec-bo)
+                                  (and (not pz-two-base-timing-staging?)
+                                       (attack-reached-base? fp anchors-bo))))
                          (and (memq race '(Protoss Zerg))
                               (not pz-fog-march-window?)
                               (not vc-commit-hold-bo?)
