@@ -552,7 +552,7 @@
 
 ;; T5.2: `stopped-expanding?` past 6:00 (`>= 8064f`) MUST NOT freeze `eff-bases` at 2
 ;;       when 6 production buildings are visible in main/nat and >= 3 outer ring pads are stale,
-;;       while `< 6:00` OR `overdue-pad-confirmed-empty?` STILL sets `stopped-expanding? = #t`!
+;;       A late negative scout needs coverage of the alternative expansions as well.
 (let* ([owm (make-opponent-world-model 'Protoss)]
        [six-gates-and-nat
         (list (hasheq 'id 4001 'type 'nexus 'x 160.0 'y 160.0 'build-progress 1.0)
@@ -570,12 +570,19 @@
                             (list (hasheq 'id 1 'type 'observer 'x 155.0 'y 155.0))
                             six-gates-and-nat
                             #:expansion-pads MAP-12-PADS))]
-       ;; Confirm 3rd pad (125,155) genuinely empty -> NOW `stopped-expanding?` MUST be #t!
-       [s-3rd-empty (step-opponent-world-model!
+       ;; First check only the usual third. The opponent could have expanded elsewhere.
+       [s-one-empty (step-opponent-world-model!
                      owm
                      (mk-ring-obs 13500 'Protoss
                                   (list (hasheq 'id 2 'type 'observer 'x 125.0 'y 155.0))
                                   '()))]
+       ;; Check every expansion, keeping the two occupied bases in sight.
+       [scouts (for/list ([pad (in-list MAP-12-PADS)] [i (in-naturals 10)])
+                 (hasheq 'id i 'type 'observer
+                         'x (if (pair? pad) (car pad) (hash-ref pad 'x))
+                         'y (if (pair? pad) (cdr pad) (hash-ref pad 'y))))]
+       [s-3rd-empty (step-opponent-world-model!
+                     owm (mk-ring-obs 13560 'Protoss scouts six-gates-and-nat))]
        ;; Pre-6:00 (7980f = 356s < 8064f): 6 Gateways on 2 bases -> still `stopped-expanding? = #t`!
        [owm-early (make-opponent-world-model 'Protoss)]
        [s-early (step-opponent-world-model!
@@ -584,6 +591,10 @@
                               (list (hasheq 'id 1 'type 'observer 'x 155.0 'y 155.0))
                               six-gates-and-nat
                               #:expansion-pads MAP-12-PADS))])
+  (check! (and (not (opponent-world-summary-stopped-expanding? s-one-empty))
+               (= (opponent-world-summary-confirmed-bases s-one-empty) 2)
+               (= (owm-estimated-enemy-bases s-one-empty) 4))
+          "One empty third at 10 minutes leaves alternative expansion sites open")
   (check! (and (not (opponent-world-summary-stopped-expanding? s-10m))
                (= (opponent-world-summary-confirmed-bases s-10m) 2)
                (= (owm-estimated-enemy-bases s-10m) 4)
@@ -595,7 +606,7 @@
                   (owm-estimated-enemy-bases owm)))
   (check! (and (opponent-world-summary-stopped-expanding? s-3rd-empty)
                (opponent-world-summary-stopped-expanding? s-early))
-          (format "T5.2b: Confirmed-empty 3rd pad & pre-6:00 6-Gate surge still set stopped-expanding?=#t (empty=~a early=~a)"
+          (format "T5.2b: Cleared alternatives and pre-6:00 6-Gate surge still set stopped-expanding?=#t (empty=~a early=~a)"
                   (opponent-world-summary-stopped-expanding? s-3rd-empty)
                   (opponent-world-summary-stopped-expanding? s-early))))
 

@@ -2450,23 +2450,26 @@
                 "W53-P0-3 (#5186449): Redirected squad targets unprotected outer OC @(120, 48)")
 
     ;; Positive Control: Ravager + Brood Lord siege-breaker backing commits cleanly vs PF!
-    (define reg-pfsb (make-squad-registry))
-    (define z-pf-sb
-      (append (mk-many 'roach 8 106.0 100.0 1.8)
-              (mk-many 'ravager 8 105.5 100.0 1.8)
-              (map (lambda (u) (hash-set u 'flying? #t))
-                   (mk-many 'brood-lord 4 104.5 100.0 1.5))))
-    (for ([u (in-list z-pf-sb)]) (hash-set! (squad-registry-tag-owner reg-pfsb) (hash-ref u 'id) 'main-army))
-    (define msq-pfsb (hash-ref (squad-registry-squads reg-pfsb) 'main-army))
-    (set-squad-record-state! msq-pfsb 'commit)
-    (set-squad-record-state-entered-frame! msq-pfsb 19000)
-    (define fp-pfsb
-      (build-frame-perception 19050 (append drones-52 z-pf-sb) z-ths-pfz pf-defenders pf-bldg
-                              #:minerals 400 #:vespene 200 #:supply-used 108 #:supply-cap 140 #:race 'Zerg))
-    (define-values (svs-pfsb _nd-pfsb _hb-pfsb) (step-squad-registry! reg-pfsb fp-pfsb #f intent-pfz))
-    (define main-pfsb (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-pfsb))
-    (check-equal? (squad-view-state main-pfsb) 'commit
-                  "W53-P0-3 positive control: Ravager+BroodLord siege-breaker army commits cleanly against SCV-repaired PF"))
+    (define (pf-assault-state artillery-x)
+      (define reg-pfsb (make-squad-registry))
+      (define z-pf-sb
+        (append (mk-many 'roach 8 106.0 100.0 1.8)
+                (mk-many 'ravager 8 105.5 100.0 1.8)
+                (mk-many 'brood-lord 4 artillery-x 100.0 1.5 #:flying? #t)))
+      (for ([u (in-list z-pf-sb)])
+        (hash-set! (squad-registry-tag-owner reg-pfsb) (hash-ref u 'id) 'main-army))
+      (define msq-pfsb (hash-ref (squad-registry-squads reg-pfsb) 'main-army))
+      (set-squad-record-state! msq-pfsb 'commit)
+      (set-squad-record-state-entered-frame! msq-pfsb 19000)
+      (define fp-pfsb
+        (build-frame-perception 19050 (append drones-52 z-pf-sb) z-ths-pfz pf-defenders pf-bldg
+                                #:minerals 400 #:vespene 200 #:supply-used 108 #:supply-cap 140 #:race 'Zerg))
+      (define-values (svs _nd _hb) (step-squad-registry! reg-pfsb fp-pfsb #f intent-pfz))
+      (squad-view-state (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs)))
+    (check-equal? (pf-assault-state 104.5) 'commit
+                  "Brood Lords at the front sustain pressure on a repaired Planetary")
+    (check-not-equal? (pf-assault-state 75.0) 'commit
+                      "The same army must wait if its Brood Lords have yet to arrive"))
 
   ;; ---------------------------------------------------------------------------
   ;; 25. Wave 54 Lane 4 (W54-P0-2A/2B, W54-P1-5A/5B):
@@ -4639,25 +4642,42 @@
               "Detects >=5 sieged enemy Tanks entrenched inside own-base territory")
   (check-true (hash-ref tm-tk1 'onbase-tank-sync-muster-hold? #f)
               "On-base 5-Tank siege with <0.75x vanguard parity & >=45% TH HP activates onbase-tank-sync-muster-hold?")
+  (define (unit-price sym) (sim-unit-profile-value (lookup-sim-unit-profile sym)))
+  (define enemy-price (+ (* 5 (unit-price 'siege-tank-sieged)) (* 6 (unit-price 'marine))))
+  (check-= (hash-ref tm-tk1 'onbase-tank-vg-parity)
+           (/ (* 5 (unit-price 'roach)) enemy-price) 0.0001
+           "Only the five forward Roaches can fight at first contact")
   (define hd-tk1 (findf (lambda (sv) (eq? (squad-view-id sv) 'home-defense)) svs-tk1))
   (define ma-tk1 (findf (lambda (sv) (eq? (squad-view-id sv) 'main-army)) svs-tk1))
   (for ([sv (in-list (filter values (list hd-tk1 ma-tk1)))])
     (check-true (not (eq? (squad-view-state sv) 'commit))
                 "Split defenders hold muster outside 15.5t Tank fire instead of feeding 1-by-1"))
 
-  ;; (2) After 90f (4.0s) max wait timeout (or cohort convergence), hold releases with onbase-tank-sync-concave? = #t!
+  ;; Replay the split independently to separate timeout from convergence.
+  (define reg-timeout (make-squad-registry))
+  (for ([frame '(14000 14080 14096)])
+    (step-squad-registry! reg-timeout
+                          (build-frame-perception frame (append drones-tk def-front-5 def-rear-12)
+                                                  z-ths-tk e-siege-nat '()
+                                                  #:supply-used 94 #:supply-cap 130 #:race 'Zerg)
+                          owm-tk int-tk)
+    (define tm (hash-ref (squad-registry-tether-map reg-timeout) 0))
+    (check-equal? (hash-ref tm 'onbase-tank-sync-muster-hold?) (< frame 14090)
+                  "Waiting for reinforcements is bounded even when they never arrive"))
+
+  ;; Grouping before the timeout should suffice for release.
   (define def-grouped-17
     (append (mk-many 'ravager 6 51.5 31.0 1.2)
             (mk-many 'roach 11 52.0 33.0 1.4)))
   (define-values (svs-tk2 _ndtk2 _hbtk2)
     (step-squad-registry! reg-tk1
-                          (build-frame-perception 14096 (append drones-tk def-grouped-17)
+                          (build-frame-perception 14032 (append drones-tk def-grouped-17)
                                                   z-ths-tk e-siege-nat '()
                                                   #:supply-used 94 #:supply-cap 130 #:race 'Zerg)
                           owm-tk int-tk))
   (define tm-tk2 (hash-ref (squad-registry-tether-map reg-tk1) 0 (hasheq)))
   (check-false (hash-ref tm-tk2 'onbase-tank-sync-muster-hold? #f)
-               "Converged / 90f-released cohort clears onbase-tank-sync-muster-hold?")
+               "Convergence clears the hold before timeout")
   (check-true (hash-ref tm-tk2 'onbase-tank-sync-concave? #f)
               "Synchronized on-base >=5-Tank break publishes onbase-tank-sync-concave? = #t")
 

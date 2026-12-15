@@ -937,7 +937,8 @@
           'observer #t 'observer-siege-mode #t 'overseer #t 'overseer-siege-mode #t
           'overlord #t))
 
-(define (compute-vanguard-locus-and-supply entries target-x target-y fallback-x fallback-y)
+(define (compute-vanguard-locus-and-supply entries target-x target-y fallback-x fallback-y
+                                           [radius 22.0]) ; physics: normal convoy grouping radius in tiles
   (define combat-ents
     (filter (lambda (ee) (not (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS (fp-entry-sym ee) #f)))
             entries))
@@ -962,7 +963,7 @@
      (define (cluster-around rx ry)
        (define-values (csx csy csup cnt)
          (for/fold ([sx 0.0] [sy 0.0] [sp 0.0] [n 0]) ([ee (in-list combat-ents)])
-           (if (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) rx ry) 22.0) ; physics: 22.0t local cohesive vanguard radius
+           (if (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) rx ry) radius)
                (values (fl+ sx (fp-entry-x ee)) (fl+ sy (fp-entry-y ee))
                        (fl+ sp (flmax 0.5 (fp-entry-sup ee))) (+ n 1))
                (values sx sy sp n))))
@@ -4312,7 +4313,7 @@
                             [(ovgx ovgy _ovsup)
                              (compute-vanguard-locus-and-supply outer-mob-ents
                                                                 (car siege-locus-xy) (cdr siege-locus-xy)
-                                                                omcx omcy)]
+                                                                omcx omcy WAVE-MUSTER-COHESION-RADIUS)]
                             [(in10-cx-sup in10-vg-sup)
                              (for/fold ([cs 0.0] [vs 0.0]) ([ae (in-list outer-mob-ents)])
                                (define usup (flmax 0.5 (fp-entry-sup ae)))
@@ -4442,7 +4443,10 @@
               (let*-values ([(dmcx dmcy _dsup _dsp)
                              (entries-centroid-and-supply def-mob-ents (car home-xy) (cdr home-xy))]
                             [(dvgx dvgy _dvsup)
-                             (compute-vanguard-locus-and-supply def-mob-ents sx0 sy0 dmcx dmcy)]
+                             ;; Locate and price the front over the same radius. A second
+                             ;; group behind the front must not drag the center back to itself.
+                             (compute-vanguard-locus-and-supply def-mob-ents sx0 sy0 dmcx dmcy
+                                                                WAVE-MUSTER-COHESION-RADIUS)]
                             [(vg10-val in10-cx-sup in10-vg-sup)
                              (for/fold ([vv 0.0] [cs 0.0] [vs 0.0]) ([ae (in-list def-mob-ents)])
                                (define usup (flmax 0.5 (fp-entry-sup ae)))
@@ -4485,7 +4489,6 @@
                                     (+ frame SIEGE-REGROUP-COOLDOWN-FRAMES))
                          (values #f vg-parity))
                        (values #t vg-parity))]))))))
-  (void onbase-tank-vg-parity)
   (define onbase-tank-sync-concave?
     (and home-breach?
          (>= onbase-sieged-tank-cnt ONBASE-TANK-SYNC-MIN-TANKS)
@@ -7243,6 +7246,7 @@
                      'outer-base-wave-muster-hold? outer-base-wave-muster-hold?
                      'onbase-tank-sync-muster-hold? onbase-tank-sync-muster-hold?
                      'onbase-tank-sync-concave? onbase-tank-sync-concave?
+                     'onbase-tank-vg-parity onbase-tank-vg-parity
                      'onbase-sieged-tank-cnt onbase-sieged-tank-cnt
                      'outer-runby-garrison-active? outer-runby-garrison-active?
                      'outer-runby-garrison-anchor-xy outer-runby-garrison-anchor-xy
@@ -10584,25 +10588,36 @@
                         (fl<= (dist2d (tracked-enemy-bldg-x rec) (tracked-enemy-bldg-y rec) eval-x eval-y) 12.0)) ; physics: 12.0t OWM PF scan
                    1 0))))
        (define eval-pf-cnt (max eval-vis-pf-cnt eval-owm-pf-cnt))
-       (define-values (pf-melee-light-sup pf-anti-armor-sup pf-siege-breaker-sup pf-gnd-combat-sup pf-combat-sup)
-         (for/fold ([mls 0.0] [aas 0.0] [sbs 0.0] [gs 0.0] [cs 0.0]) ([ae (in-list ents)])
+       (define-values (pf-melee-light-sup pf-anti-armor-sup pf-siege-breaker-sup pf-gnd-combat-sup pf-combat-sup
+                                           pf-local-artillery-val)
+         (for/fold ([mls 0.0] [aas 0.0] [sbs 0.0] [gs 0.0] [cs 0.0] [art 0.0]) ([ae (in-list ents)])
            (define asym (fp-entry-sym ae))
            (define usup (flmax 0.5 (fp-entry-sup ae))) ; physics: >=0.5 minimum unit supply quantum
            (define is-gnd? (not (fp-entry-air? ae)))
            (define is-sb9? (hash-ref TRUE-PF-SIEGE-BREAKER-SYMS asym #f))
+           (define next-art
+             (if (and eval-vis-repaired-or-healthy-pf? is-sb9?
+                      (fl<= (dist2d (fp-entry-x ae) (fp-entry-y ae) sq-vx sq-vy)
+                            WAVE-MUSTER-COHESION-RADIUS))
+                 (let ([p (lookup-sim-unit-profile asym)])
+                   (if (and (positive? (sim-unit-profile-gnd-hits p))
+                            (fl> (sim-unit-profile-gnd-range p) 7.0)) ; physics: PF range with Hi-Sec Auto Tracking
+                       (fl+ art (sim-unit-profile-value p))
+                       art))
+                 art))
            (cond
              [(or (hash-ref DETECTOR-OR-SUPPORT-SYMS asym #f)
                   (hash-ref ARMY-SUPPORT-NON-COMBAT-SYMS asym #f))
-              (values mls aas sbs gs cs)]
+              (values mls aas sbs gs cs art)]
              [(memq asym '(zergling baneling zealot))
-              (values (fl+ mls usup) aas sbs (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup))]
+              (values (fl+ mls usup) aas sbs (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup) next-art)]
              [(memq asym '(ravager roach lurker lurker-mp lurker-burrowed lurker-mp-burrowed
                            brood-lord broodlord ultralisk immortal colossus disruptor tempest
                            carrier void-ray siege-tank siege-tank-sieged marauder thor thor-ap
                            liberator liberator-ag battlecruiser))
-              (values mls (fl+ aas usup) (if is-sb9? (fl+ sbs usup) sbs) (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup))]
+              (values mls (fl+ aas usup) (if is-sb9? (fl+ sbs usup) sbs) (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup) next-art)]
              [else
-              (values mls aas (if is-sb9? (fl+ sbs usup) sbs) (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup))])))
+              (values mls aas (if is-sb9? (fl+ sbs usup) sbs) (if is-gnd? (fl+ gs usup) gs) (fl+ cs usup) next-art)])))
        (define melee-light-pf-cohort?
          (and (fl> pf-melee-light-sup 0.0)
               (fl>= pf-melee-light-sup (fl* 0.70 (flmax 1.0 pf-combat-sup))) ; pro-data: >=70% melee light (Ling/Bane/Zealot) supply
@@ -11956,7 +11971,20 @@
                  (fl>= def-local-val-parity 2.20) ; physics: >=2.20x local value dominance caps raw enemy_lost/ally_lost on small screen wipes
                  (fl>= s-surv 0.55) ; physics: >=55% surviving army after eliminating screen
                  (fl< first-loss-f 0.22)) ; physics: <22% closing transit bleed
-            (flmax r-cvar-base (fl* s-surv (flmin 2.20 (fl* 0.45 def-local-val-parity))))] ; physics: Lancaster screen-elimination dominance ratio
+            ;; A short rollout can end while the front is still clearing the
+            ;; screen. Only count artillery already with the assault that can
+            ;; keep firing from outside the fort's range. Apply the same
+            ;; survival discount and cap as for the rest of the squad.
+            (define screen-parity (fl* 0.45 def-local-val-parity)) ; physics: screen elimination discount
+            (define artillery-parity
+              (if (and (eq? prev-state 'commit) (eq? raw-rec 'standoff)
+                       sq-cohesive-surround? (not p80-fog-push-block?)
+                       (fl>= local-vanguard-sup pf-combat-sup)
+                       (fl> local-vis-enemy-val 0.0))
+                  (fl/ pf-local-artillery-val local-vis-enemy-val)
+                  0.0))
+            (flmax r-cvar-base
+                   (fl* s-surv (flmin 2.20 (flmax screen-parity artillery-parity))))] ; physics: screen parity cap
            [else r-cvar-base]))
        (define upg-req-shift
          (if upg-cvar-active?
