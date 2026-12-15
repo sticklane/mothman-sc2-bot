@@ -8343,9 +8343,34 @@
          (and (eq? sid 'harass-prong-b)
               caster-excursion-squad-active?
               (pair? caster-excursion-obj-xy)))
+       ;; The opening raiders may be the entire army. Let them use the same
+       ;; defender checks and worker targeting as a detached raid while they
+       ;; are together at a populated enemy base. Keep normal squad ownership.
+       (define raid-base
+         (and (eq? sid 'main-army)
+              (not home-breach?)
+              (fl<= sup MIDGAME-RUNBY-MAX-COHORT-SUP)
+              (fl<= sp80 cohere-r)
+              (or (null? base-pts) (fl> (min-dist-to-own-bases cx cy) 38.0)) ; physics: home defense perimeter
+              (for/and ([ee (in-list ents)])
+                (memq (fp-entry-sym ee) '(hellion adept reaper)))
+              (for/or ([th (in-list (frame-perception-enemy-ths fp))])
+                (define bx (rec-x th -999.0))
+                (define by (rec-y th -999.0))
+                (and (fl<= (dist2d cx cy bx by) HARASS-RETREAT-ENTER-DIST)
+                     (>= (fp-grid-count-within
+                          (frame-perception-enemy-ground-grid fp) bx by 12.0 ; physics: mineral line radius
+                          #:pred (lambda (e)
+                                   (and (fp-entry-true-worker? e)
+                                        (not (entry-is-fog-snapshot? e))
+                                        (not (entry-is-hallucination? e)))))
+                         4) ; governor-param: require a cluster of workers
+                     (zero? (pad-known-static-def-count fp owm bx by))
+                     (cons bx by)))))
        (define is-harass-prong?
-         (and (not is-caster-excursion-squad?)
-              (not (not (memq sid '(harass-prong-a harass-prong-b))))))
+         (or (pair? raid-base)
+             (and (not is-caster-excursion-squad?)
+                  (not (not (memq sid '(harass-prong-a harass-prong-b)))))))
        (define-values (squad-aa-sup squad-flying-aa-sup)
          (for/fold ([as 0.0] [fas 0.0]) ([ee (in-list ents)])
            (if (ally-entry-has-aa-dps? ee)
@@ -8389,6 +8414,7 @@
               (reg-queen-spore-home-pt fp own-bldg-pts-reg home-xy cx cy)))
        (define squad-obj
          (cond
+           [raid-base raid-base]
            [is-caster-excursion-squad?
             caster-excursion-obj-xy]
            [(and (eq? sid 'home-defense) queen-spore-home-pt)
@@ -12481,6 +12507,7 @@
               (or caster-disabled-siege-commit-bonus?
                   (and (not midgame-blind-push-caution?)
                        (or (not (eq? sid 'main-army))
+                           (and raid-base harass-mineral-line-commit?)
                            (and obj-in-own-terr? (not outer-siege-regroup?))
                            skirmish-mode?
                            (eq? posture 'cheese-commit)

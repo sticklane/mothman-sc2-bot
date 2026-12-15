@@ -5597,12 +5597,15 @@
      (define puy fux)
      (define active-nuke-pts (extract-nuke-points-from-effects effects))
      (define owm-uc-on (and (hash? nav-meta) (hash-ref nav-meta 'owm-enemy-unit-counts #f)))
+     (define raid-priority?
+       (and (not (eq? st 'retreat))
+            (hash? nav-meta)
+            (let ([sids (hash-ref nav-meta 'harass-worker-priority-sids '())])
+              (and (list? sids) (memq sid sids)))))
      (define harass-worker-focus-on?
-       (and (memq sid '(harass-prong-a harass-prong-b))
-            (not (eq? st 'retreat))
-            (or (and (hash? nav-meta)
-                     (let ([wsids (hash-ref nav-meta 'harass-worker-priority-sids '())])
-                       (and (list? wsids) (not (not (memq sid wsids))))))
+       (or raid-priority?
+           (and (memq sid '(harass-prong-a harass-prong-b))
+                (not (eq? st 'retreat))
                 (let* ([raider-val
                         (for/fold ([rv 0.0]) ([u (in-list vis-units)])
                           (fl+ rv (sim-unit-profile-value (lookup-sim-unit-profile (uh-sym u)))))]
@@ -6309,6 +6312,12 @@
                (tactical-command-batch sid 'viewport-box #t
                                        'batch-attack-unit 'attack
                                        (map uh-tag core-u) (fp-entry-tag fe) #f #f #f))]
+             ;; A worker just outside the viewport cannot be targeted yet.
+             ;; Approach it instead of stopping to fight the nearest guard.
+             [(and raid-priority? (eq? st 'commit) fe (fp-entry-true-worker? fe)
+                   (andmap (lambda (u) (memq (uh-sym u) '(hellion adept reaper))) core-u))
+              (try-emit-point! 'batch-move 'move (map uh-tag core-u)
+                               (fp-entry-x fe) (fp-entry-y fe))]
              [else
               ;; Fallback A-move: if nearest enemy is flying, split ground-only toward ground enemy if present
               (define aa-u (filter unit-can-hit-air? core-u))
