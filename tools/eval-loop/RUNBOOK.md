@@ -57,9 +57,13 @@ The local Mulebot package lacks Acropolis placement data. Its placement fallback
 
 The schedule lists the requested maps. Before either bot plays, pair.py records the effective matches and any map replacements in the job's fixtures.json. Both arms use that file, with the original opponents, seeds and strategies. Only screen, attack and external games are eligible. Reserved confirmation maps and opponents are excluded. A crash still invalidates the pair.
 
+## Game limits
+
+Routine pairs have 30 minutes of game time and 900 seconds of wall time per game. Confirmation pairs have 45 minutes and 1,350 seconds. Both arms read the same limit from fixtures.json. Archived schedules without that setting retain the previous 25 minutes and 720 seconds. The proxy can save a replay and report a tie when the wall timer expires. Scorecards and model training exclude both sides of those pairs, including older games with a timeout recorded in the controller log. Archived files remain unchanged.
+
 ## Matching starting positions
 
-The same requested SC2 seed can give the two bots different starting locations. For new paired ladder jobs the candidate harness checks its own town hall at game loop zero before it forwards the join responses. It uses the reference fixture's position and actual race, including the race rolled by Random. It only retries a confirmed mismatch at loop zero. A fixed race gets up to three retries and Random gets up to eight. The last lobby always plays. The summary records rejected starts and the reference summary hash.
+The same requested SC2 seed can give the two bots different starting locations. For new paired ladder jobs the candidate harness checks its own town hall at game loop zero before it forwards the join responses. It uses the reference fixture's position and actual race, including the race rolled by Random. It only retries a confirmed mismatch at loop zero. A fixed race gets up to six retries and Random gets up to 25. After 180 seconds spent discarding mismatched starts, the next lobby plays. The last lobby always plays. The summary records rejected starts and the reference summary hash.
 
 The final scoring checks still require both observed positions, the same actual race, a fixed opponent race and a completed, uncapped game. Older snapshots without the check still work. A matching start does not establish identical in-game randomness.
 

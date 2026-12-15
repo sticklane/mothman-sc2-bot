@@ -9,6 +9,7 @@ from html import escape
 from pathlib import Path
 
 from clips import WORKERS, _decode, _main_clash
+from ladder_worker import reviewed_pairs
 from loop import read
 from progress import LADDER, RUN_LINE, SNAPSHOTS
 
@@ -224,6 +225,8 @@ def verdict(row, limit):
         return "Run error"
     if limit and row["game_steps"] >= limit:
         return "Time limit"
+    if raw == "Tie" and "exit_code" not in row:
+        return "Checking draw"
     return RESULTS[raw]
 
 
@@ -241,7 +244,7 @@ def collect(job, root):
             key = tuple(row.get(k) for k in ("bot1", "bot2", "map", "random_seed"))
             if key in indices:
                 rows[a, indices[key]] = row
-    comparison = document(job / "comparison.json")
+    comparison = reviewed_pairs(job, document(job / "comparison.json"), docs)
     valid = {
         tuple(pair["fixture"]): pair["delta"] for pair in comparison.get("pairs", [])
     }

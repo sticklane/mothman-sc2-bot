@@ -1804,6 +1804,7 @@ def run_single_match(
         opp_log_saved = str(opp_log_dest)
 
     # Parse results.json
+    wall_timeout_tie = False
     raw_result = "HarnessTimeout" if timed_out else "ContainerError"
     game_steps = 0
     bot1_avg_step_ms: float | None = None
@@ -1819,6 +1820,10 @@ def run_single_match(
                 if res_list:
                     r0 = res_list[0]
                     raw_result = str(r0.get("type", raw_result))
+                    wall_timeout_tie = raw_result == "Tie" and any(
+                        str(r0.get(field, "")).startswith("WallTimeout(")
+                        for field in ("p1_error", "p2_error")
+                    )
                     game_steps = int(r0.get("game_steps", 0) or 0)
                     if r0.get("bot1_avg_step_time") is not None:
                         bot1_avg_step_ms = round(float(r0["bot1_avg_step_time"]) * 1000.0, 2)
@@ -1875,7 +1880,7 @@ def run_single_match(
         "raw_result": raw_result,
         "outcome": outcome,
         "exit_code": exit_code,
-        "timed_out": timed_out,
+        "timed_out": timed_out or wall_timeout_tie,
         "game_steps": game_steps,
         "game_minutes": game_minutes,
         "wall_sec": wall_sec,
@@ -1887,6 +1892,8 @@ def run_single_match(
         "opp_log_path": opp_log_saved,
         "controller_log_path": str(controller_log_dest),
     }
+    if wall_timeout_tie:
+        rec.update(wall_timeout_tie=True, tie_cause="cpu_wall_timeout")
     if task.bot1.cheese_mode or task.bot1.cheese_profile:
         rec["bot1_cheese_mode"] = True
         rec["bot1_cheese_profile"] = task.bot1.cheese_profile or "auto"

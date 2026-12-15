@@ -6,6 +6,7 @@ from html import escape
 from pathlib import Path
 
 from games import document, logged, overview, verdict
+from ladder_worker import reviewed_pairs
 from loop import read
 from progress import progress
 from roach_review import panel as roach_panel
@@ -228,7 +229,7 @@ def history(root, revision):
                 file = "worker.log"
             else:
                 file = "comparison.json"
-                result = outcome(lane, read(path / file))
+                result = outcome(lane, reviewed_pairs(path, read(path / file)))
                 current |= version == revision
             review = (
                 f' · <a href="{rel}/review/index.html">Review games</a>'

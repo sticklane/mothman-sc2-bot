@@ -7,11 +7,112 @@ from unittest.mock import patch
 
 import scheduler as s
 from health import render
+from ladder_worker import match_limits, reviewed_pairs
 from loop import compare, digest, read
 from pair import attack_rotation, chunk, delta, ladder_manifest, save
 
 
 class ParallelArenaTests(unittest.TestCase):
+    def test_shared_game_and_process_limits(self):
+        import pair
+
+        self.assertEqual(match_limits({}), (33600, 720))
+        for minutes in [0, 30.0, "30", True, -1]:
+            with self.assertRaises(ValueError):
+                match_limits({"game_minutes": minutes})
+        for lane, limits in (("screen", (40320, 900)), ("confirm", (60480, 1350))):
+            with tempfile.TemporaryDirectory() as temp, patch("pair.invoke") as invoke:
+                folder = Path(temp)
+                save(folder / (lane + ".json"), {"matches": []})
+                with patch("pair.ladder_manifest", return_value={"matches": []}):
+                    pair.arena_pair(
+                        lane,
+                        [("baseline", folder), ("candidate", folder)],
+                        folder,
+                        0,
+                        folder,
+                        dry=True,
+                    )
+                self.assertEqual(len(invoke.call_args_list), 2)
+                for args, _ in invoke.call_args_list:
+                    self.assertEqual(match_limits(read(args[3])), limits)
+
+    def test_proxy_timeouts_never_score_as_draws(self):
+        from games import collect, verdict
+        from scorecard import result
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixtures = [["A", "B", "map", i] for i in (1, 2, 3, 4)]
+            save(
+                root / "fixtures.json",
+                {
+                    "matches": [
+                        {"bot": a, "opponent": b, "map": m, "random_seed": i}
+                        for a, b, m, i in fixtures
+                    ]
+                },
+            )
+            for arm in ("baseline", "candidate"):
+                logs = root / arm / "arena/runs/ladder/logs"
+                logs.mkdir(parents=True)
+                matches = [
+                    {
+                        "bot1": a,
+                        "bot2": b,
+                        "map": m,
+                        "random_seed": i,
+                        "slug": str(i),
+                        "raw_result": "Tie",
+                        "timed_out": False,
+                        "exit_code": 0,
+                        "game_steps": 50,
+                    }
+                    for a, b, m, i in fixtures
+                ]
+                if arm == "baseline":
+                    (logs / "1_controller.log").write_text(
+                        "[MATCH-PROXY 11:22:33] Graceful wall timeout (695.0s) reached at loop 50"
+                    )
+                else:
+                    matches[1]["wall_timeout_tie"] = True
+                save(
+                    root / arm / "summary.json",
+                    {"max_game_time": 100, "matches": matches},
+                )
+            cmp = {
+                "expected": 4,
+                "valid": 3,
+                "gained": 1,
+                "lost": 1,
+                "delta": 0,
+                "pairs": [
+                    {"fixture": k, "delta": d} for k, d in zip(fixtures, [0.5, -0.5, 0])
+                ],
+                "missing_or_invalid": [[fixtures[-1], "different start"]],
+            }
+            save(root / "comparison.json", cmp)
+            adjusted = reviewed_pairs(root, cmp)
+            self.assertEqual(adjusted["pairs"], [cmp["pairs"][2]])
+            self.assertEqual(
+                (adjusted["valid"], adjusted["gained"], adjusted["lost"]), (1, 0, 0)
+            )
+            self.assertEqual(len(adjusted["missing_or_invalid"]), 3)
+            self.assertEqual(read(root / "comparison.json"), cmp)
+            self.assertEqual(reviewed_pairs(root, adjusted), adjusted)
+            counts = result(root, 1)
+            self.assertEqual(
+                (counts["timeouts"], counts["valid"], counts["candidateTie"]), (2, 1, 1)
+            )
+            games, _ = collect(root, root)
+            self.assertEqual(games[0]["baseline"]["result"], "Timeout")
+            self.assertEqual(games[1]["candidate"]["result"], "Timeout")
+            self.assertEqual(games[2]["candidate"]["result"], "Draw")
+            self.assertIsNone(games[0]["delta"])
+            self.assertEqual(
+                verdict({"raw_result": "Tie", "game_steps": 1}, 100), "Checking draw"
+            )
+
     def test_capacity_is_shared_by_both_arms(self):
         import pair
 

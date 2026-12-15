@@ -6,6 +6,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from ladder_worker import reviewed_pairs
+
 
 def examples(root):
     db = sqlite3.connect(
@@ -25,10 +27,15 @@ def examples(root):
         doc = json.loads(f.read_text())
         if not isinstance(doc, dict) or not doc.get("pairs"):
             continue
+        summaries = {
+            arm: json.loads((f.parent / arm / "summary.json").read_text())
+            for arm in ("baseline", "candidate")
+        }
+        doc = reviewed_pairs(f.parent, doc, summaries)
         allowed = {tuple(r["fixture"]) for r in doc["pairs"]}
         for arm in ("baseline", "candidate"):
             folder = f.parent / arm
-            for m in json.loads((folder / "summary.json").read_text())["matches"]:
+            for m in summaries[arm]["matches"]:
                 key = tuple(m[k] for k in ("bot1", "bot2", "map", "random_seed"))
                 if key not in allowed or m["bot2"].startswith("Mothman-"):
                     continue

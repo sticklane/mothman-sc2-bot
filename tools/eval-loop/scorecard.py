@@ -7,6 +7,7 @@ from html import escape
 from pathlib import Path
 
 from games import clock, document
+from ladder_worker import reviewed_pairs
 from loop import read
 from progress import LADDER
 from situations import RADIUS, WINDOW
@@ -32,14 +33,18 @@ def result(folder, stamp):
                 else "same"
             ] += 1
     elif "pairs" in cmp:
+        arms = ("baseline", "candidate")
+        docs = {arm: read(folder / arm / "summary.json") for arm in arms}
+        cmp = reviewed_pairs(folder, cmp, docs)
         counts["expected"] = cmp["expected"]
         counts["valid"] = cmp["valid"]
         counts["up"] = cmp["gained"]
         counts["down"] = cmp["lost"]
-        for arm in ("baseline", "candidate"):
-            games = {
+        by_arm = {}
+        for arm in arms:
+            games = by_arm[arm] = {
                 (r["bot1"], r["bot2"], r["map"], r["random_seed"]): r
-                for r in read(folder / arm / "summary.json")["matches"]
+                for r in docs[arm]["matches"]
             }
             if arm == "candidate":
                 for row in games.values():
@@ -63,17 +68,15 @@ def result(folder, stamp):
                 row = games[tuple(pair["fixture"])]
                 counts[arm + row["raw_result"]] += 1
         for fixture, _ in cmp["missing_or_invalid"]:
-            left, right = [
-                next(
-                    (
-                        r
-                        for r in read(folder / a / "summary.json")["matches"]
-                        if [r["bot1"], r["bot2"], r["map"], r["random_seed"]] == fixture
-                    ),
-                    {},
-                )
-                for a in ("baseline", "candidate")
-            ]
+            left, right = [by_arm[a].get(tuple(fixture), {}) for a in arms]
+            if any(r.get("timed_out") for r in (left, right)):
+                counts["timeouts"] += 1
+            elif any(
+                docs[a].get("max_game_time")
+                and r.get("game_steps", 0) >= docs[a]["max_game_time"]
+                for a, r in zip(arms, (left, right))
+            ):
+                counts["capped"] += 1
             if any(
                 left.get(k) and right.get(k) and left[k] != right[k]
                 for k in ("p1_start_xy", "p2_start_xy")
@@ -286,7 +289,7 @@ def scorecard(root, revision, names):
             f"The runner discarded {c['redrawn']} lobbies before play.{timing}</p>"
         )
     return f"""<section class="series"><small>Local results · {escape(revision[:8])}</small><h2>{headline}</h2>
-    <p>Of {c["expected"]} matchups, {c["valid"]} counted. Starting positions differed in {c["spawns"]}. These games do not establish a ladder rating.</p>
+    <p>Of {c["expected"]} matchups, {c["valid"]} counted. Starting positions differed in {c["spawns"]}. {c["capped"]} reached the game limit and {c["timeouts"]} timed out. These games do not establish a ladder rating.</p>
     {checks}
     <table><thead><tr><th>Games</th><th>Comparable</th><th>Reference</th><th>Tested bot</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
     <p><b>Drills</b> · {c["better"]} better, {c["worse"]} worse, {c["both lost"]} lost by both versions. {c["invalid"]} could not be compared.</p>{panel(defenses)}</section>"""

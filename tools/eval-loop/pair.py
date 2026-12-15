@@ -274,7 +274,10 @@ def arena_pair(lane, snaps, out, n, plan, dry=False):
         if dry:
             args += ["--plan-only"]
     else:
-        save(out / "fixtures.json", ladder_manifest(lane, plan, n, cand))
+        fixtures = ladder_manifest(lane, plan, n, cand)
+        # Pin both limits before either arm starts, including for old runners.
+        fixtures["game_minutes"] = 45 if lane == "confirm" else 30
+        save(out / "fixtures.json", fixtures)
         args = [out / "fixtures.json", "--baseline", base]
         if dry:
             args += ["--dry-run"]

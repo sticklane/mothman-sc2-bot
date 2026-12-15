@@ -17,6 +17,70 @@ RUN_ID = "ladder"
 NAME = re.compile(r"[\w][\w .-]*", re.ASCII)
 
 
+def match_limits(manifest):
+    # Older in-flight pairs used a 25 minute game and a 720 second process.
+    minutes = manifest.get("game_minutes", 25)
+    if type(minutes) is not int or minutes not in (25, 30, 45):
+        raise ValueError("Unexpected paired game duration")
+    return minutes * 1344, {25: 720, 30: 900, 45: 1350}[minutes]  # 22.4 loops/s
+
+
+def mark_timeouts(folder, summary):
+    """The proxy can save a replay and exit successfully on its own wall timer."""
+    for row in summary.get("matches", []):
+        if row.get("raw_result") != "Tie" or row.get("timed_out"):
+            continue
+        if row.get("wall_timeout_tie") or row.get("tie_cause") == "cpu_wall_timeout":
+            row["timed_out"] = True
+            continue
+        # Frozen runners predating the structured field still log the proxy event.
+        slug = row.get("slug")
+        if not slug or Path(slug).name != slug:
+            continue
+        log = folder / "arena/runs/ladder/logs" / (slug + "_controller.log")
+        if log.is_file() and "Graceful wall timeout (" in log.read_text(
+            errors="replace"
+        ):
+            row.update(
+                timed_out=True, wall_timeout_tie=True, tie_cause="cpu_wall_timeout"
+            )
+
+
+def reviewed_pairs(folder, comparison, docs=None):
+    """Filter archived scores in memory. Never add a previously rejected game."""
+    if not isinstance(comparison, dict) or "pairs" not in comparison:
+        return comparison
+    if docs is None:
+        docs = {
+            arm: _read(folder / arm / "summary.json")
+            for arm in ("baseline", "candidate")
+        }
+    excluded = set()
+    for arm, summary in docs.items():
+        mark_timeouts(folder / arm, summary)
+        for row in summary.get("matches", []):
+            if row.get("timed_out"):
+                excluded.add(
+                    tuple(row[k] for k in ("bot1", "bot2", "map", "random_seed"))
+                )
+    removed = [
+        p["fixture"] for p in comparison["pairs"] if tuple(p["fixture"]) in excluded
+    ]
+    if not removed:
+        return comparison
+    kept = [p for p in comparison["pairs"] if tuple(p["fixture"]) not in excluded]
+    return dict(
+        comparison,
+        pairs=kept,
+        valid=len(kept),
+        gained=sum(p["delta"] > 0 for p in kept),
+        lost=sum(p["delta"] < 0 for p in kept),
+        delta=sum(p["delta"] for p in kept) / len(kept) if kept else None,
+        missing_or_invalid=comparison["missing_or_invalid"]
+        + [[k, "Timeout"] for k in removed],
+    )
+
+
 def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -200,7 +264,9 @@ def run(
         raise ValueError("Output must be outside the repository and snapshots")
     runner = _runner(snapshot)
     manifest_bytes = manifest.read_bytes()
-    rows = _validate_rows(json.loads(manifest_bytes), runner)
+    schedule = json.loads(manifest_bytes)
+    rows = _validate_rows(schedule, runner)
+    loops, timeout = match_limits(schedule)
     pins = _baseline_zips(baseline, rows, runner)
     if not dry_run:
         _within(snapshot / "ladder/.cache/racket_runtime/bin/racket", snapshot)
@@ -234,15 +300,19 @@ def run(
         str(min(len(rows), workers)),
         "--schedule-order",
         "sequential",
+        "--max-game-time",
+        str(loops),
         "--timeout-sec",
-        "720",
+        str(timeout),
     ]
     reference_sha = None
     if paired_reference and hasattr(runner, "reference_starts"):
         reference = Path(paired_reference).resolve()
+        previous = _read(reference)
         if (
-            _read(reference)["ladder_worker"]["effective_manifest_sha256"]
-            != effective_sha
+            previous["ladder_worker"]["effective_manifest_sha256"] != effective_sha
+            or previous["max_game_time"] != loops
+            or previous["timeout_sec"] != timeout
         ):
             raise ValueError("Paired reference uses a different schedule")
         reference_sha = _sha(reference)
@@ -257,6 +327,9 @@ def run(
         return None
 
     summary = _read(arena / "runs" / RUN_ID / "summary.json")
+    if (summary["max_game_time"], summary["timeout_sec"]) != (loops, timeout):
+        raise RuntimeError("Native ladder did not honor the paired game limits")
+    mark_timeouts(outdir, summary)
     expected = Counter(
         (r["bot"], r["opponent"], r["map"], r["random_seed"]) for r in rows
     )
