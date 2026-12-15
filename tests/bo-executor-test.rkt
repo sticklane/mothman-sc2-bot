@@ -452,6 +452,30 @@
                          (ledger-committed-requests ledger))
                   (< num 8) (format "~a physical gates, ~a converted" num morphed))))
 
+(test-case "The final Gateway leaves minerals for a partial Zealot wave after five minutes"
+  (define pb (lookup-playbook-by-id 'pvz-32p-8gate-chargelot-prism))
+  (define b (hasheq 'nexus 2 'pylon 6 'warp-gate 8 'assimilator 2 'cybernetics-core 1
+                    'twilight-council 1 'robotics-facility 1))
+  (define st (make-macro-engine-state))
+  (for ([sec '(295 300 308)] [count '(4 4 5)])
+    (define inp
+      (struct-copy macro-step-input
+        (mk-bo-step-input #:frame (SC2-SECONDS->FRAMES sec) #:enemy-race 'Zerg
+                          #:minerals 145 #:gas 150 #:supply-used (+ 38 (* 2 count)) #:supply-cap 78
+                          #:mineral-harvesters 31 #:gas-harvesters 1
+                          #:ready-bldgs b #:total-bldgs b #:override-playbook pb
+                          #:units (hasheq 'probe 32 'zealot count 'adept 1 'stalker 1 'warp-prism 1)
+                          #:open-slots (hasheq 'worker 31 'townhall-any 2 'gateway 8 'warp-gate 8))
+        [researched-upgrades '(charge warp-gate-research)]))
+    (define ledger (make-resource-ledger inp))
+    (define-values (world scouts) (build-bo-eval-world-and-scouts st inp))
+    (run-bo-executor! st ledger inp world scouts)
+    (check-false (macro-engine-state-bo-handoff-active? st) (format "handoff at ~as" sec))
+    (check-equal? (for/sum ([req (in-list (ledger-committed-requests ledger))]
+                            #:when (eq? (ledger-request-id req) 'zealot))
+                    (ledger-request-count req))
+                  1 (format "one affordable Zealot at ~as" sec))))
+
 (test-case "Charge and Prism opening stages the main army, defends and releases it on the hit trigger"
   (define (u id type x y) (mk-fp-unit id type x y #:hp 100 #:max-hp 100))
   (define buildings
@@ -471,7 +495,12 @@
             'minerals 55 'gas (if two-gas? 393 50) 'supply-used (+ 32 (* 2 zealots)) 'supply-cap 62
             'mineral-harvesters 26 'gas-harvesters 6
             'researched-upgrades (if charge? '(warp-gate-research charge) '(warp-gate-research))
-            'ally-buildings (if two-gas? (cons (u 11 'assimilator 37.5 36.5) buildings) buildings)
+            'ally-buildings
+            (if two-gas?
+                (append (for/list ([i (in-range 6)])
+                          (u (+ 12 i) 'warp-gate (+ 30.5 (* 4 i)) 44.5))
+                        (cons (u 11 'assimilator 37.5 36.5) buildings))
+                buildings)
             'ally-units (append army (if prism? (list (hash-set (u 111 'warp-prism 55.0 37.0) 'flying? #t)) '()) probes)
             'enemy-buildings (list (u 500 'hatchery 132.5 132.5) (u 501 'hatchery 111.5 132.5))
             'enemy-units (if raid? (list (u 510 'zergling 59.5 36.0) (u 511 'zergling 60.5 36.0)) '())))

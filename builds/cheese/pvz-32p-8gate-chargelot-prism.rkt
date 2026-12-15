@@ -29,7 +29,10 @@
    [35  gateway +2]
    [36  gateway +2]
    [38  gateway +2]
-   [40  zealot 16])
+   ;; This is the attack wave. The default opening rule retires train
+   ;; steps at five minutes, even with all eight Gateways ready and only
+   ;; a few Zealots. The existing fallback still ends a stalled attack.
+   [40  zealot 16        #:basis live-or-in-progress])
 
   #:energy
   (#:chrono-targets (charge warp-gate-research warp-prism)

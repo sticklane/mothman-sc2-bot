@@ -657,7 +657,23 @@
   (check-eq (pull 220 '() '()) 0 "Keep both gases until Charge is funded")
   (check-eq (pull 235 '() '(charge)) 5 "Fund the mineral wave during research")
   (check-eq (pull 305 '(charge) '()) 5 "Keep funding the first wave after Charge completes")
-  (check-eq (pull 340 '(charge) '()) 0 "Release gas assignments at the worker deadline"))
+  (check-eq (pull 340 '(charge) '()) 0 "Release gas assignments at the worker deadline")
+
+  ;; With the last Gateway started, the Zealots are the only open step.
+  (define gates (hash-set* buildings 'gateway 0 'warp-gate 8 'pylon 6))
+  (define (wave sec count)
+    (define army (hash-set* units 'probe 32 'zealot count 'warp-prism 1))
+    (define world
+      (bo-eval-world 'Protoss 'Zerg (SC2-SECONDS->FRAMES sec)
+                     120 149 (+ 38 (* count 2)) 78 32 2 2 gates gates army army
+                     '(warp-gate-research charge) '() #t))
+    (evaluate-bo-step-front pb world CALM-SCOUTS))
+  (for ([sec '(299 300 308 320)] [n '(4 4 5 10)])
+    (define front (wave sec n))
+    (check-eq (map bo-step-target-sym (bo-front-result-frontier-steps front)) '(zealot) "Keep the Zealot order active")
+    (check-eq (bo-front-result-active-gas-pull-count front) 5 "Fund the unfinished wave"))
+  (check-true (bo-front-result-handoff-active? (wave 320 16)) "Finish the wave on the sixteenth Zealot")
+  (check-eq (bo-front-result-active-gas-pull-count (wave 340 6)) 0 "Resume gas even if the wave stalled"))
 
 ;; 4c. Terran Reactor swap & dead-Reaper `'produced-or-retire` non-stall
 (let* ([tvz (lookup-default-playbook 'Terran 'Zerg)]
