@@ -7550,6 +7550,10 @@
       (hash-set! (rt-cheese-state rt) 'bo-seeded-spec-id (cheese-build-spec-id cspec-step)))
     (set! stage-t (step-stage-record! stage-prof 'stage2a-macro-prep stage-t))
     (set! m-out (m2:step-macro-engine! (rt-macro-engine-state rt) m-in))
+    (hash-set! (rt-l2-scratch rt) 'worker-rush-defender-cost
+               (wsat:worker-rush-defender-cost
+                race (m2:macro-step-output-posture m-out) open-slots-ht
+                (- (m2:macro-step-input-supply-cap m-in) (m2:macro-step-input-supply-used m-in))))
     (set! stage-t (step-stage-record! stage-prof 'stage2b-macro-engine stage-t))
 
     ;; Synchronize `rt-cheese-state` on the exact step `bo-executor` branches/aborts out of
@@ -13548,34 +13552,14 @@
                                (exact->inexact (hash-ref rec 'y base-y)))
            22.0)])) ; physics: <=22.0t post-combat TownHall chase leash
   (define zerg-min-keep-target
-    (cond
-      [(not (eq? race 'Zerg)) 0] ; physics: 0 Zerg pool reserve on Terran/Protoss
-      [zerg-prepool-kite-preserve?
-       (if zerg-prepool-all-evac?
-           0 ; physics: 0 stationary miners once Pool is down & funded or mineral pocket is invaded
-           5)] ; pro-data: keep >=5 unthreatened miners harvesting toward Pool + 100M 4-Ling fund while kiting pre-Pool
-      [(and zerg-prepool-surround-fight? (or prepool-pure-wr-surround-override? (>= n-rushers-pre 8)))
-       (if (and (not zerg-has-pool?) (< cur-mins-def 200)) 2 0)] ; sc2-constant: W62-P0-1A keep >=2 miners until 200M SpawningPool starts, else full surround
-      [(and zerg-pool-ready?
-            active-worker-rush-hold?
-            (< zerg-live-lings 4) ; physics: <4 live Zerglings (wait for 4..6 Ling synchronized surround)
-            (< (+ n-plateau-drones-pre (* 2 zerg-live-lings)) ; physics: Drones + 2*Zerglings fighting strength
-               (max enemy-w-cnt-15t (length eff-in-base-enemies))))
-       4] ; pro-data: keep >=4 miners when outnumbered post-Pool until >=4 Zerglings hatch
-      [(and (not zerg-has-pool?)
-            (< cur-mins-def 200) ; sc2-constant: 200M SpawningPool build cost
-            (< zerg-live-or-morphing-lings 2)) ; physics: <2 live or morphing Zerglings
-       3] ; pro-data: keep >=3 Zerg miners before SpawningPool exists so Pool starts <=48s
-      [(and zerg-has-pool?
-            (not zerg-pool-ready?)
-            (< cur-mins-def 100) ; sc2-constant: 100M for 2x50M (4 Zerglings) on Pool completion
-            (< zerg-live-or-morphing-lings 4)) ; physics: <4 live or morphing Zerglings
-       2] ; pro-data: keep >=2 Zerg miners while SpawningPool is incomplete up to 100M
-      [(and zerg-pool-ready?
-            (< cur-mins-def 50) ; sc2-constant: 50M needed to morph 1st Zergling pair
-            (< zerg-live-or-morphing-lings 2)) ; physics: <2 live or morphing Zerglings
-       2] ; physics: keep >=2 Zerg miners when Pool is complete and <50M
-      [else 0]))
+    (wsat:pool-miner-reserve
+     race cur-mins-def
+     #:pool? zerg-has-pool? #:ready? zerg-pool-ready?
+     #:lings zerg-live-lings #:pending-and-live zerg-live-or-morphing-lings
+     #:kite? zerg-prepool-kite-preserve? #:evacuating? zerg-prepool-all-evac?
+     #:surround? zerg-prepool-surround-fight? #:force? prepool-pure-wr-surround-override?
+     #:hold? active-worker-rush-hold? #:drones n-plateau-drones-pre
+     #:rushers n-rushers-pre #:nearby-workers enemy-w-cnt-15t #:enemies eff-in-base-enemies))
   (define zerg-pool-ling-bank-reserve? (> zerg-min-keep-target 0))
   (define def-worker-min-hp-now
     (cond
@@ -13616,7 +13600,13 @@
                  workers))
        (define n-avail (length elig-ws))
        (define n-rushers (max (length eff-in-base-enemies) (if (and active-worker-rush-hold? (pair? eff-in-base-enemies)) enemy-w-cnt-15t 0)))
-       (define zerg-min-keep (min n-avail zerg-min-keep-target))
+       (define worker-melee?
+         (and pre-combat-worker-rush? prepool-pure-wr-no-armed-combat?
+              (not zerg-prepool-kite-preserve?)))
+       (define funding-floor
+         (wsat:worker-rush-miner-floor
+          n-avail cur-mins-def (hash-ref (rt-l2-scratch rt) 'worker-rush-defender-cost 0)
+          worker-melee? zerg-min-keep-target))
        (define healthy-prev-cnt
          (if (or active-worker-rush-hold? zerg-prepool-all-evac?)
              (count (lambda (pwid)
@@ -13628,12 +13618,10 @@
        (define keep-miners
          (wsat:worker-defense-miner-reserve
           n-avail n-rushers healthy-prev-cnt
-          #:funding-floor zerg-min-keep
+          #:funding-floor funding-floor
           #:cannon? early-proxy-cannon-pull?
           #:evacuating? zerg-prepool-all-evac?
-          #:worker-melee? (and pre-combat-worker-rush?
-                               prepool-pure-wr-no-armed-combat?
-                               (not zerg-prepool-kite-preserve?))))
+          #:worker-melee? worker-melee?))
        (define max-pull-avail (- n-avail keep-miners))
        (define (min-rusher-dist-worker w)
          (define wx0 (exact->inexact (hash-ref w 'x base-x)))
@@ -13671,11 +13659,11 @@
                  (if (< max-pull-avail 4) 0 (min max-pull-avail (max 4 raw-pull-n)))) ; pro-data: >=4-unit batched kite cohort while keeping >=5 miners
              raw-pull-n))
        (define ordered-prev-sticky
-         (if (> zerg-min-keep 0)
+         (if (> funding-floor 0)
              (sort prev-sticky-def-tags <
                    #:key (lambda (pwid)
                            (define pw (hash-ref workers-by-id pwid #f))
-                           (+ (if (and pw (worker-carrying-minerals-or-gas? pw)) 50.0 0.0) ; physics: release cargo Drones to return minerals first
+                           (+ (if (and pw (worker-carrying-minerals-or-gas? pw)) 50.0 0.0) ; physics: release cargo workers to return minerals first
                               (if (and zerg-prepool-kite-preserve? pw) (min-rusher-dist-worker pw) 0.0)))) ; physics: keep harassed Drones closest to rushers
              prev-sticky-def-tags))
        (define retained-sticky
@@ -13712,8 +13700,8 @@
                     [sorted-fresh
                      (sort fresh-cands <
                            #:key (lambda (w)
-                                   (+ (if (and (> zerg-min-keep 0) (worker-carrying-minerals-or-gas? w))
-                                          50.0 ; physics: +50.0t keeps cargo Drones returning minerals first
+                                   (+ (if (and (> funding-floor 0) (worker-carrying-minerals-or-gas? w))
+                                          50.0 ; physics: +50.0t keeps cargo workers returning minerals first
                                           0.0) ; physics: 0.0t non-cargo baseline
                                       (min-rusher-dist-worker w))))])
                (map (lambda (w) (hash-ref w 'id 0))

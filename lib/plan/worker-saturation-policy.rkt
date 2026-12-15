@@ -38,7 +38,7 @@
          racket/math
          racket/set
          (only-in "../sc2-game-constants.rkt"
-                  SC2-SECONDS->FRAMES
+                  SC2-SECONDS->FRAMES sc2-min-cost sc2-supply-cost
                   SC2-IDEAL-WORKERS-PER-MINERAL-LINE
                   SC2-IDEAL-WORKERS-PER-GEYSER
                   SC2-BASE-RESOURCE-RADIUS
@@ -48,6 +48,7 @@
                   safe-real))
 
 (provide
+ worker-rush-defender-cost worker-rush-miner-floor pool-miner-reserve
  worker-defense-miner-reserve
  (struct-out worker-sat-state)
  make-worker-sat-state
@@ -69,6 +70,63 @@
  SC2-LEGAL-MINERAL-OWN-TH-MAX-DIST
  SC2-LEGAL-MINERAL-ENEMY-TH-MIN-DIST
  mineral-legal-for-gather?)
+
+(define (worker-rush-defender-cost race posture slots supply-left)
+  ;; Use the macro engine's admissible slots. A busy or unpowered producer
+  ;; cannot turn the next mineral return into a defender.
+  (define unit
+    (and (eq? posture 'defend-worker-rush)
+         (case race
+           [(Protoss) (and (positive? (hash-ref slots 'gateway 0)) 'zealot)]
+           [(Terran) (and (positive? (hash-ref slots 'barracks 0)) 'marine)]
+           [else #f])))
+  (if (and unit (>= supply-left (sc2-supply-cost unit))) (sc2-min-cost unit) 0))
+
+(define (worker-rush-miner-floor available minerals cost worker-melee? pool-floor)
+  ;; A full pull can strand the first defender indefinitely. Leave one
+  ;; mineral patch staffed only while the first train order needs income.
+  (define keep
+    (if (and worker-melee? (< minerals cost))
+        (min 2 (max 0 (- available 6))) ; governor-param: two per patch, six for the cohesive surround
+        0))
+  (min available (max keep pool-floor)))
+
+(define (pool-miner-reserve
+         race cur-mins-def
+         #:pool? zerg-has-pool? #:ready? zerg-pool-ready?
+         #:lings zerg-live-lings #:pending-and-live zerg-live-or-morphing-lings
+         #:kite? zerg-prepool-kite-preserve? #:evacuating? zerg-prepool-all-evac?
+         #:surround? zerg-prepool-surround-fight? #:force? prepool-pure-wr-surround-override?
+         #:hold? active-worker-rush-hold? #:drones n-plateau-drones-pre
+         #:rushers n-rushers-pre #:nearby-workers enemy-w-cnt-15t #:enemies eff-in-base-enemies)
+  (cond
+    [(not (eq? race 'Zerg)) 0] ; physics: 0 Zerg pool reserve on Terran/Protoss
+    [zerg-prepool-kite-preserve?
+     (if zerg-prepool-all-evac?
+         0 ; physics: 0 stationary miners once Pool is down & funded or mineral pocket is invaded
+         5)] ; pro-data: keep >=5 unthreatened miners harvesting toward Pool + 100M 4-Ling fund while kiting pre-Pool
+    [(and zerg-prepool-surround-fight? (or prepool-pure-wr-surround-override? (>= n-rushers-pre 8)))
+     (if (and (not zerg-has-pool?) (< cur-mins-def 200)) 2 0)] ; sc2-constant: W62-P0-1A keep >=2 miners until 200M SpawningPool starts, else full surround
+    [(and zerg-pool-ready?
+          active-worker-rush-hold?
+          (< zerg-live-lings 4) ; physics: <4 live Zerglings (wait for 4..6 Ling synchronized surround)
+          (< (+ n-plateau-drones-pre (* 2 zerg-live-lings)) ; physics: Drones + 2*Zerglings fighting strength
+             (max enemy-w-cnt-15t (length eff-in-base-enemies))))
+     4] ; pro-data: keep >=4 miners when outnumbered post-Pool until >=4 Zerglings hatch
+    [(and (not zerg-has-pool?)
+          (< cur-mins-def 200) ; sc2-constant: 200M SpawningPool build cost
+          (< zerg-live-or-morphing-lings 2)) ; physics: <2 live or morphing Zerglings
+     3] ; pro-data: keep >=3 Zerg miners before SpawningPool exists so Pool starts <=48s
+    [(and zerg-has-pool?
+          (not zerg-pool-ready?)
+          (< cur-mins-def 100) ; sc2-constant: 100M for 2x50M (4 Zerglings) on Pool completion
+          (< zerg-live-or-morphing-lings 4)) ; physics: <4 live or morphing Zerglings
+     2] ; pro-data: keep >=2 Zerg miners while SpawningPool is incomplete up to 100M
+    [(and zerg-pool-ready?
+          (< cur-mins-def 50) ; sc2-constant: 50M needed to morph 1st Zergling pair
+          (< zerg-live-or-morphing-lings 2)) ; physics: <2 live or morphing Zerglings
+     2] ; physics: keep >=2 Zerg miners when Pool is complete and <50M
+    [else 0]))
 
 ;; The economic floor may reclaim idle capacity as a rush thins. Do not
 ;; dissolve an existing defense just because the eighth attacker died.
