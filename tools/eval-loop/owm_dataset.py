@@ -42,6 +42,12 @@ def examples(root):
                 p = folder / "arena/runs/ladder/replays" / (m["slug"] + ".SC2Replay")
                 if not p.is_file():
                     continue
+                bot = m["bot1"]
+                if not bot.startswith("Mothman-") or Path(bot).name != bot:
+                    continue
+                log = p.parents[1] / "logs" / f"{p.stem}_{bot}.log"
+                if not log.is_file():
+                    continue
                 sha = hashlib.sha256(p.read_bytes()).hexdigest()
                 if sha not in eligible or sha in seen:
                     continue
@@ -55,6 +61,8 @@ def examples(root):
                 yield {
                     "sha": sha,
                     "path": str(p.resolve()),
+                    "bot": bot,
+                    "log_sha": hashlib.sha256(log.read_bytes()).hexdigest(),
                     "opponent": opponent,
                     "held_out": holdout,
                 }

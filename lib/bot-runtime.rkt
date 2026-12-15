@@ -18539,11 +18539,13 @@
              (>= (- step-frame last-owm-log-f) 448))))
   (define owm-belief-log-line
     (if emit-owm-log?
-        (let ([line (format-owm-belief-log-line
-                     (owm-belief-telemetry-snapshot b-owm mmstate step-frame))])
+        (let* ([snapshot (owm-belief-telemetry-snapshot b-owm mmstate step-frame)]
+               [line (format-owm-belief-log-line snapshot)]
+               [input (hash-ref snapshot 'net-input-line #f)])
           (hash-set! door-st-cache 'l87-last-owm-log-frame step-frame)
           (when (and (string? line) (> (string-length line) 0))
             (fprintf (current-error-port) "~a\n" line)
+            (when input (fprintf (current-error-port) "~a\n" input))
             (flush-output (current-error-port)))
           line)
         ""))

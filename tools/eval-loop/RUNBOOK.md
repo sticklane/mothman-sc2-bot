@@ -134,6 +134,10 @@ See `runtime/release/status.json` for the current stage and `runtime/release/ver
 
 ## Opponent estimation
 
-From the source tree, run `python3 -B tools/eval-loop/owm_dataset.py ~/sc2-local-arena/eval-loop/runtime` and save stdout to a JSON file outside the repository. Pass its path and a fresh output directory to `racket tools/train-local-owm.rkt`. The loader checks replay hashes and separates opponents, keeping both arms and both perspectives together. It excludes self-play and wrong-patch games. The network estimates hidden economy and army composition. The output is an experiment. Check held-out errors by enemy race and game outcomes before promoting weights.
+From the source tree, run `python3 -B tools/eval-loop/owm_dataset.py ~/sc2-local-arena/eval-loop/runtime` and save stdout to a JSON file outside the repository. Pass its path and a fresh output directory to `racket tools/train-local-owm.rkt`. Regenerate older manifests to include the bot name and the log hash. The loader verifies both files and scores only the named bot's perspective. It keeps opponents disjoint and excludes self-play, wrong-patch games and timeouts.
+
+New logs record the exact opponent model inputs and decoder bounds at each belief report. For older recordings the trainer uses confirmed bases and gas, ignores inferred upgrades and reconstructs vision from the tracker. Check the recorded and reconstructed groups separately. The trainer adjusts only the upgrade output. The other outputs and hidden layers stay frozen.
+
+Check metrics by matchup, bot, opponent and visibility. A missing matchup means there is no evidence for it in the final holdout. The separate cross-validation report leaves each training opponent out in turn. Never count those games as extra final validation games. Check performance on recent pro builds separately and run paired games before promoting a candidate. Training writes only to the experiment directory.
 
 The macro ledger decides whether a unit, building or upgrade can be funded. Placement owns buildable terrain, power and construction constraints. Tactical code executes movement, evacuation and repair orders. Keep these constraints out of learned labels. Historical tracker forecasts can use information hidden by fog of war, so they cannot directly provide live control inputs.

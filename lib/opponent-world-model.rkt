@@ -67,10 +67,12 @@
                   sc2-matched-transition-worker-delta
                   sc2-matched-transition-cancel-fee-min
                   match-sc2-state-transitions)
+         "neural/owm-training-frame.rkt"
          (only-in "neural/owm-state-net.rkt"
                   make-owm-obs-features
                   compute-causal-physics-unaccounted
-                  evaluate-owm-state-net
+                  evaluate-owm-state-net-flvec
+                  owm-obs-features->flvector
                   owm-state-prediction
                   owm-state-prediction?
                   owm-state-prediction-workers
@@ -4909,7 +4911,7 @@
         (if (pair? cur-ring-pads)
             stale-ring-pads-now
             (max 0 (- 6 confirmed-bases (exact-round recent-empty-pads-net)))))) ; physics: standard 6-pad opponent half fallback
-  (define raw-owm-net-pred
+  (define-values (raw-owm-net-pred net-frame)
     (owm-eval-state-net-step
      eff-our-race-net
      eff-erace-net
@@ -5890,6 +5892,7 @@
             'enemy-struct-val-destroyed cur-enemy-struct-dest
             'enemy-kill-events pruned-enemy-kill-evs
             'enemy-recent-60s-killed-val enemy-recent-60s-killed-val
+            'owm-input net-frame
             'owm-state-pred final-owm-net-pred
             'owm-net-blend net-blend
             'owm-post-wipe-net-trust post-wipe-net-trust
@@ -6798,7 +6801,10 @@
       [summary (opponent-world-summary-believed-total-army-value summary)]
       [else 0]))
   (define causal-src (or summary owm))
+  (define input (and (hash? ring-st) (hash-ref ring-st 'owm-input #f)))
   (hasheq 'frame eff-frame
+          'net-input-line (and input (= eff-frame (owm-training-frame-frame input))
+                               (training-frame->line input))
           'confirmed-bases conf-bases
           'estimated-bases est-bases
           'confirmed-gases conf-gases
@@ -9200,15 +9206,20 @@
      #:nat-delay-sec nat-d
      #:third-delay-sec third-d
      #:early-aggro-signal aggro))
-  (evaluate-owm-state-net
-   feats
-   #:visible-army-val-weighted vis-w
-   #:visible-army-val-unweighted vis-unw
-   #:confirmed-bases conf-b
-   #:confirmed-gases conf-g
-   #:seen-prod-count (+ prim-p tech-p)
-   #:scouted-enemy-main? scouted-main?
-   #:seen-upgrades seen-u))
+  (define x (owm-obs-features->flvector feats))
+  (define production (+ prim-p tech-p))
+  (values
+   (evaluate-owm-state-net-flvec
+    x
+    #:visible-army-val-weighted vis-w
+    #:visible-army-val-unweighted vis-unw
+    #:confirmed-bases conf-b
+    #:confirmed-gases conf-g
+    #:seen-prod-count production
+    #:scouted-enemy-main? scouted-main?
+    #:seen-upgrades seen-u)
+   (owm-training-frame frame x vis-w vis-unw conf-b conf-g production
+                       scouted-main? seen-u ret-w dt-combat)))
 
 ;; Continuous [0.78, 0.96] rush/aggression posterior floor for multi-Reaper pressure
 ;; and sustained Reaper-heavy compositions (placed at module tail with fixed arity

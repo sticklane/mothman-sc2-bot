@@ -44,6 +44,7 @@
          racket/string
          "../lib/neural/owm-state-weights.rkt"
          "../lib/neural/owm-state-net.rkt"
+         "../lib/neural/owm-training-frame.rkt"
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-mpq-replay-parser.rkt")
 
@@ -52,6 +53,8 @@
          discover-all-owm-replays
          is-held-out-val-game?
          parse-replay-owm-samples
+         (struct-out logged-scouting)
+         local-owm-samples
          audit-replay-checkpoints
          evaluate-legacy-envelope-baseline
          evaluate-sample-with-weights
@@ -622,13 +625,25 @@
                    (loop (cdr rem) (append (reverse acc) (list (cons pt cl)) (cdr cs)))
                    (find-c (cdr cs) (cons cl acc)))]))))))
 
+;; Only information recorded at the bot's observation frame may override
+;; reconstructed vision. The replay's upgrade events are labels only.
+(struct logged-scouting (bases gases) #:transparent)
+(struct local-view (bot opponent frames) #:transparent)
+
+(define (local-owm-samples path game-id bot opponent frames)
+  (simulate-replay-causal-owm
+   path game-id 'ladder-arena
+   #:audit-frames (hash-keys frames)
+   #:local (local-view bot opponent frames)))
+
 ;; Shared simulator core used for both training/val dataset extraction (`sample-step-sec = 14.0`)
 ;; and exact frame-level replay auditing (`audit-frames` list, e.g. #5176680 @ f=10752).
 (define (simulate-replay-causal-owm
          rep-path game-id cohort-sym
          #:sample-step-sec [sample-step-sec 14.0]
          #:audit-frames [audit-frames #f]
-         #:audit-bot-substr [audit-bot-substr #f])
+         #:audit-bot-substr [audit-bot-substr #f]
+         #:local [local #f])
   (with-handlers ([exn:fail? (lambda (_) #f)])
     (define mpq (read-mpq-files rep-path #:filenames '("replay.details" "replay.tracker.events")))
     (and mpq
@@ -813,14 +828,24 @@
 
                   ;; Optional exact-frame audit mode
                   (define target-audit-pid
-                    (and audit-bot-substr
-                         (for/or ([cp (in-list active-pids)])
-                           (and (string-contains? (string-downcase (hash-ref pid-name cp ""))
-                                                  (string-downcase audit-bot-substr))
-                                cp))))
+                    (for/first ([cp (in-list active-pids)]
+                                #:when
+                                (if local
+                                    (and (string=? (hash-ref pid-name cp) (local-view-bot local))
+                                         (string-ci=? (hash-ref pid-name (other-pid cp))
+                                                      (local-view-opponent local)))
+                                    (and audit-bot-substr
+                                         (string-contains? (string-downcase (hash-ref pid-name cp))
+                                                           (string-downcase audit-bot-substr)))))
+                      cp))
                   (define pending-audit-frames
                     (if (and audit-frames target-audit-pid)
-                        (sort audit-frames <)
+                        (sort (if local
+                                  ;; Apply the same warmup and end exclusion as regular training.
+                                  (filter (lambda (f) (<= 35.0 (/ f 22.4) (- dur-sec 12.0)))
+                                          audit-frames)
+                                  audit-frames)
+                              <)
                         '()))
                   (define audit-results '())
 
@@ -830,7 +855,8 @@
                   (define scout-glimpse-enabled? (make-hasheqv))
                   (for ([cp (in-list active-pids)])
                     (define hb (bytes-ref (sha1-bytes (open-input-string (format "~a:~a" game-id cp))) 1))
-                    (hash-set! scout-glimpse-enabled? cp (or (and audit-frames #t) (< (modulo hb 10) 6))))
+                    (hash-set! scout-glimpse-enabled? cp
+                               (and (not local) (or (and audit-frames #t) (< (modulo hb 10) 6)))))
 
                   ;; Helper to build friendly vision emitters for `cp` right now
                   (define (get-ally-vision-pts cp [cur-sec -1.0])
@@ -971,7 +997,6 @@
                                 (set! vis-army-w (fl+ vis-army-w (vector-ref spec 3)))
                                 (set! vis-army-unw (fl+ vis-army-unw (vector-ref spec 4)))
                                 (hash-set! last-combat-seen-sec cp cur-sec)
-                                (hash-set! seen-enemy-upgs cp (hash-ref true-upgs qp 0))
                                 (when (and (<= cur-sec 190.0)
                                            (<= (dist-xy ux uy (car our-main) (cdr our-main)) 38.0))
                                   (hash-set! early-aggro-latch cp
@@ -1111,6 +1136,10 @@
                       (if scouted-main?
                           (to-fl (length seen-th-pts))
                           (flmax 1.0 (to-fl (length seen-th-pts)))))
+                    (define logged (and local (hash-ref (local-view-frames local) cur-gl)))
+                    (when (logged-scouting? logged)
+                      (set! conf-bases (to-fl (logged-scouting-bases logged)))
+                      (set! conf-gases (to-fl (logged-scouting-gases logged))))
                     (define tot-seen-prim (fl+ seen-prim-prod macro-hatch-cnt))
 
                     ;; Pad summary counts (excluding pads within 16t of our own bases)
@@ -1295,33 +1324,49 @@
                           3.25
                           (flmax 0.12 (fl* bank-wt (fl* passive-script-mult stalled-econ-mult)))))
 
-                    (owm-replay-sample
-                     game-id
-                     cohort-sym
-                     our-r
-                     en-r
-                     cur-sec
-                     cur-gl
-                     (owm-obs-features->flvector obs-struct)
-                     vis-army-w
-                     vis-army-unw
-                     conf-bases
-                     conf-gases
-                     (fl+ tot-seen-prim seen-tech-prod)
-                     scouted-main?
-                     seen-u-cnt
-                     retained-army-w
-                     dt-combat
-                     unacc-phys-w
-                     (flclamp true-en-workers 0.0 90.0)
-                     (flclamp (to-fl (length true-en-th-pts)) 0.0 8.0)
-                     (flclamp true-en-gases 0.0 12.0)
-                     true-en-army-w
-                     (fl+ true-en-army-w ip-army-w)
-                     true-en-army-unw
-                     (flclamp (to-fl (hash-ref true-upgs qp 0)) 0.0 9.0)
-                     true-clade-shares
-                     train-wt))
+                    (define sample
+                      (owm-replay-sample
+                       game-id
+                       cohort-sym
+                       our-r
+                       en-r
+                       cur-sec
+                       cur-gl
+                       (owm-obs-features->flvector obs-struct)
+                       vis-army-w
+                       vis-army-unw
+                       conf-bases
+                       conf-gases
+                       (fl+ tot-seen-prim seen-tech-prod)
+                       scouted-main?
+                       seen-u-cnt
+                       retained-army-w
+                       dt-combat
+                       unacc-phys-w
+                       (flclamp true-en-workers 0.0 90.0)
+                       (flclamp (to-fl (length true-en-th-pts)) 0.0 8.0)
+                       (flclamp true-en-gases 0.0 12.0)
+                       true-en-army-w
+                       (fl+ true-en-army-w ip-army-w)
+                       true-en-army-unw
+                       (flclamp (to-fl (hash-ref true-upgs qp 0)) 0.0 9.0)
+                       true-clade-shares
+                       train-wt))
+                    ;; Preserve tracker targets and weights, but use the actual
+                    ;; input and all decoder bounds when the bot recorded them.
+                    (if (owm-training-frame? logged)
+                        (struct-copy owm-replay-sample sample
+                          [x-vec (owm-training-frame-x logged)]
+                          [vis-army-w (owm-training-frame-visible logged)]
+                          [vis-army-unw (owm-training-frame-unweighted logged)]
+                          [conf-bases (owm-training-frame-bases logged)]
+                          [conf-gases (owm-training-frame-gases logged)]
+                          [seen-prod (owm-training-frame-production logged)]
+                          [scouted-main? (owm-training-frame-scouted? logged)]
+                          [seen-upgs (owm-training-frame-upgrades logged)]
+                          [retained-army-w (owm-training-frame-retained logged)]
+                          [dt-combat-sec (owm-training-frame-contact-age logged)])
+                        sample))
 
                   ;; Step through tracker stream
                   (for ([ev (in-list evs)])
@@ -1427,8 +1472,7 @@
                                         (hash-set! seen-u-ht mtag
                                                    (vector mut (vector-ref spec 3) (vector-ref spec 4) is-wk? sec)))
                                       (when is-cmb?
-                                        (hash-set! last-combat-seen-sec vw sec)
-                                        (hash-set! seen-enemy-upgs vw (hash-ref true-upgs qp 0)))]))))))]
+                                        (hash-set! last-combat-seen-sec vw sec))]))))))]
                         [(2)
                          (define tag (bitwise-ior (arithmetic-shift (hash-ref pl 0 0) 18)
                                                   (hash-ref pl 1 0)))
@@ -1456,8 +1500,7 @@
                                  (when (vector-ref kspec 0)
                                    (hash-set! (hash-ref seen-units-by-pid dead-cp) ktag
                                               (vector kut (vector-ref kspec 3) (vector-ref kspec 4) #f sec))
-                                   (hash-set! last-combat-seen-sec dead-cp sec)
-                                   (hash-set! seen-enemy-upgs dead-cp (hash-ref true-upgs opp-cp 0)))))
+                                   (hash-set! last-combat-seen-sec dead-cp sec))))
                              (define is-drone? (or (string=? dead-ut "Drone") (string=? dead-ut "DroneBurrowed")))
                              (define is-templar? (or (string=? dead-ut "HighTemplar") (string=? dead-ut "DarkTemplar")))
                              (define morph-death?
@@ -1505,8 +1548,7 @@
                                      (hash-update! conf-enemy-wk-killed opp-cp (lambda (s) (fl+ s 1.0)) 0.0))
                                    (when is-str?
                                      (hash-update! conf-enemy-struct-killed opp-cp (lambda (s) (fl+ s tot-w-cost)) 0.0))
-                                   (hash-set! last-combat-seen-sec opp-cp sec)
-                                   (hash-set! seen-enemy-upgs opp-cp (hash-ref true-upgs dead-cp 0))))))
+                                   (hash-set! last-combat-seen-sec opp-cp sec)))))
                            (hash-remove! live-units tag))]
                         [(0)
                          (define cp (hash-ref pl 0 0))
@@ -1521,7 +1563,7 @@
                               (hash-set! last-sample-sec cp sec)
                               (set! samples-out
                                     (cons (capture-snapshot-for-pid cp gl sec) samples-out))]
-                             [(and audit-frames
+                             [(and audit-frames (not local)
                                    target-audit-pid
                                    (= cp target-audit-pid)
                                    (>= sec 35.0)
@@ -1751,7 +1793,15 @@
          #:lr [base-lr 0.0028]
          #:l2 [l2-decay 0.0004]
          #:init-weights [init-wts #f]
+         #:output-heads [heads #f]
          #:seed [seed 20263101])
+  ;; With output-only fine tuning, shared layers, all other output rows and
+  ;; post-training quantile calibration stay frozen at the supplied weights.
+  (when heads
+    (unless (and init-wts (list? heads) (pair? heads)
+                 (andmap (lambda (i) (and (exact-nonnegative-integer? i)
+                                          (< i OWM-STATE-OUT-DIM))) heads))
+      (error 'train-owm-state-weights "Output-only tuning requires initial weights and valid heads")))
   (define prng (make-pseudo-random-generator))
   (parameterize ([current-pseudo-random-generator prng])
     (random-seed seed)
@@ -1833,7 +1883,8 @@
     (define (bwd-from-dz! x)
       (for ([j (in-range OWM-STATE-H2-DIM)])
         (flvector-set! dh2-buf j 0.0))
-      (for ([k (in-range OWM-STATE-OUT-DIM)])
+      (for ([k (in-range OWM-STATE-OUT-DIM)]
+            #:when (or (not heads) (memv k heads)))
         (define dzk (flvector-ref dz-buf k))
         (when (fl> (flabs dzk) 1e-15)
           (flvector-set! g-bo k (fl+ (flvector-ref g-bo k) dzk))
@@ -2300,22 +2351,25 @@
                 [m (in-list all-m)]
                 [v (in-list all-v)]
                 [anc (in-list all-anchors)]
-                [is-bias? (in-list '(#f #t #f #t #f #t #f))])
+                [is-bias? (in-list '(#f #t #f #t #f #t #f))]
+                #:when (or (not heads) (eq? p w-skip) (eq? p b-out) (eq? p w3)))
             (adam-step! p g m v step lr (if is-bias? (* 0.05 l2-decay) l2-decay) anc))
           (bloop end))))
 
     ;; Post-hoc 1-D conformal bias calibration of `b-out[3]` (L1 median) & `b-out[4]` (`z_spread_80`)
-    ;; STRICTLY on the 80% training split (zero validation leakage)
-    (let* ([vis-vec (make-flvector n-smp 0.0)]
-           [z3nb-vec (make-flvector n-smp 0.0)]
-           [p50-vec (make-flvector n-smp 0.0)]
-           [z4nb-vec (make-flvector n-smp 0.0)]
-           [ag-vec (make-flvector n-smp 0.0)]
-           [ya-vec (make-flvector n-smp 0.0)]
-           [fog-vec (make-bytes n-smp 0)]
-           [fog-tot 0]
-           [b3-init (flvector-ref b-out 3)]
-           [b4-init (flvector-ref b-out 4)])
+    ;; Fit on training games only. Local specialist opponents can skew both
+    ;; intercepts, so allow fine-tuning without this extra adjustment.
+    (unless heads
+      (define vis-vec (make-flvector n-smp 0.0))
+      (define z3nb-vec (make-flvector n-smp 0.0))
+      (define p50-vec (make-flvector n-smp 0.0))
+      (define z4nb-vec (make-flvector n-smp 0.0))
+      (define ag-vec (make-flvector n-smp 0.0))
+      (define ya-vec (make-flvector n-smp 0.0))
+      (define fog-vec (make-bytes n-smp 0))
+      (define fog-tot 0)
+      (define b3-init (flvector-ref b-out 3))
+      (define b4-init (flvector-ref b-out 4))
       (for ([s (in-list train-samples)]
             [idx (in-naturals 0)])
         (fwd-into-bufs! (owm-replay-sample-x-vec s))
@@ -2367,8 +2421,8 @@
         (define blend-cov (+ (* 0.65 cov) (* 0.35 fog-cov)))
         (define gap (- 0.854 blend-cov))
         (when (> (abs gap) 0.002)
-          (flvector-set! b-out 4 (fl+ b4 (* 1.8 gap)))))
-      (owm-net-weights w-skip b-out w1 b1 w2 b2 w3))))
+          (flvector-set! b-out 4 (fl+ b4 (* 1.8 gap))))))
+    (owm-net-weights w-skip b-out w1 b1 w2 b2 w3)))
 
 ;; -----------------------------------------------------------------------------
 ;; 7. Held-Out Validation Metrics & Weights File Emitter

@@ -29,6 +29,7 @@
 (require racket/list
          racket/string
          "../lib/opponent-world-model.rkt"
+         "../lib/neural/owm-training-frame.rkt"
          (only-in "../lib/perception/frame-perception.rkt"
                   build-frame-perception
                   fp-enemy-count)
@@ -189,6 +190,11 @@
                                       unseen-min unseen-gas believed-army-val))])
                 (hash-has-key? snap-owm k)))
   (check-equal "terran-owm-and-summary-snapshots-identical" snap-owm snap-sum)
+  (define input (line->training-frame (hash-ref snap-owm 'net-input-line)))
+  (check-equal "net-input-at-current-frame" (owm-training-frame-frame input) 8064)
+  (check-equal "net-input-rejects-stale-frame"
+               (hash-ref (owm-belief-telemetry-snapshot owm mm 8096) 'net-input-line) #f)
+  (check-true "net-input-combat-observed" (> (owm-training-frame-visible input) 0))
   (check-equal "terran-frame" (hash-ref snap-owm 'frame) 8064)
   (check-equal "terran-confirmed-bases" (hash-ref snap-owm 'confirmed-bases) 2)
   (check-true "terran-estimated-bases-ge-2" (>= (hash-ref snap-owm 'estimated-bases) 2))
