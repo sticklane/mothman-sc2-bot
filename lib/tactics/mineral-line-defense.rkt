@@ -766,7 +766,8 @@
                       (lambda (_ee _d2) #t)))))))
      (unless peaceful-mineral-lines?
      (define grounded-th-cnt (length ready-gnd-ths))
-     (define one-base-wounded-only-evac? (<= grounded-th-cnt 1)) ; pro-data: W58-P0-1D never full-evac 1-base mineral line
+     (define worker-retry-sec 1.07) ; governor-param: time between individual move attempts
+     (define single-line? (<= grounded-th-cnt 1)) ; pro-data: W58-P0-1D never full-evac 1-base mineral line
      (define live-th-ids
        (for/seteqv ([th (in-list ready-gnd-ths)]) (hash-ref th 'id 0)))
      (define allow-gnd-raid-evac?
@@ -971,8 +972,35 @@
                       (let ([d (dist2d wx wy (fp-entry-x ee) (fp-entry-y ee))])
                         (if (> reach 1.0) ; physics: ranged fire
                             (<= d (+ reach wr (unit-collision-radius sym)))
-                            (and (not one-base-wounded-only-evac?) (melee-raider? sym)
+                            (and (not single-line?) (melee-raider? sym)
                                  (<= d melee-contact-radius))))))))))
+
+     ;; At the last base a worker can die before its next move retry.
+     ;; After a local casualty, step back only from overlapping fire that
+     ;; can kill this miner in that interval. Keep the rest mining.
+     (define (under-concentrated-fire? w)
+       (define wr (unit-collision-radius (canon-unit-sym w)))
+       (define hp (rec-total-hp-sh w))
+       (define damage 0.0)
+       (define shooters 0)
+       (fp-grid-ormap-within
+        (frame-perception-enemy-ground-grid step-fp)
+        (hash-ref w 'x) (hash-ref w 'y)
+        9.5 ; physics: mobile ground raiders within the mineral line
+        (lambda (ee d2)
+          (define e (fp-entry-unit ee))
+          (define sym (canon-unit-sym e))
+          (define stats (hash-ref SC2-UNIT-COMBAT-STATS-TABLE sym #f))
+          (and stats (univ-hostile-raider? e sym)
+               (positive? (hash-ref stats 'speed)) ; exclude siege modes with dead zones
+               (> (hash-ref stats 'ground-range) 1.0) ; physics: no melee surround
+               (positive? (hash-ref stats 'ground-dps))
+               (<= d2 (sqr (+ wr (unit-collision-radius sym) (hash-ref stats 'ground-range))))
+               (begin
+                 (set! shooters (add1 shooters))
+                 (set! damage (+ damage (* worker-retry-sec (hash-ref stats 'ground-dps))))
+                 (and (> shooters 1) (>= damage hp)))))
+        #:include-bldgs? #f))
 
      (define (exposed-miners miners)
        (for/hasheqv ([w (in-list miners)]
@@ -1213,7 +1241,7 @@
        ;; When an outer base (>16.0t from Main) has a defending wall/battery/bunker structure (<16.5t)
        ;; actively taking damage (<=48f) below 45% HP+shields, detect enemy bust forces within 18.5t.
        (define critical-wall-bldg
-         (and (not one-base-wounded-only-evac?)
+         (and (not single-line?)
               (> (dist2d thx thy base-x base-y) 16.0) ; physics: >16.0t non-Main outer/Natural TownHall
               (findf (lambda (ab)
                        (and (hash? ab)
@@ -1349,14 +1377,15 @@
              [else '()]))
          (hash-set! base-meta-ht tid
                     (vector thx thy mcx mcy local-ws raiders-enter-now
-                            (append synthetic-quarantine-raiders raiders-13.0)))
+                            (append synthetic-quarantine-raiders raiders-13.0)
+                            local-worker-died-48f?))
 
          (cond
            [nuke-near-th?
             (when prev-st (release-raid-base-workers! tid))]
            ;; Once a defender covers an isolated, single-target attacker,
            ;; rotate injured miners even if another base is available.
-           [(and (not one-base-wounded-only-evac?)
+           [(and (not single-line?)
                  (not local-worker-died-48f?)
                  (not base-mine-quarantined?)
                  (not critical-wall-bldg)
@@ -1572,13 +1601,13 @@
                    (let ([wb-val (for/sum ([e (in-list wall-bust-enemies-18.5)])
                                    (raid-unit-val (canon-unit-sym e)))])
                      (> wb-val (* 1.05 local-any-def-val-14t))))) ; pro-data: >1.05x busting army collapsing <45% wall triggers pre-breach evac (#5197582)
-            (when (and (not one-base-wounded-only-evac?)
+            (when (and (not single-line?)
                        (or air-enter? gnd-enter? univ-enter? first-death-enter? pre-breach-wall-enter?))
               (hash-set! raid-evac-state-ht tid (vector frame #f thx thy)))])
          ;; A favorable army comparison or a second raid can rule out
          ;; full evacuation even when a miner is already taking damage.
          (when (and local-worker-dmg-48f? (not nuke-near-th?)
-                    (not one-base-wounded-only-evac?)
+                    (not single-line?)
                     (not (hash-has-key? raid-evac-state-ht tid))
                     (not (set-member? rotate-only tid)))
            (define exposed (exposed-miners local-ws))
@@ -1586,7 +1615,7 @@
              (hash-set! hit-with-cover tid exposed)
              (set-add! rotate-only tid)))))
 
-     (when one-base-wounded-only-evac?
+     (when single-line?
        (for ([old-tid (in-list (hash-keys raid-evac-state-ht))])
          (release-raid-base-workers! old-tid)))
 
@@ -1633,7 +1662,7 @@
                      [d (dist2d sx sy rcx rcy)]
                      [reach (+ (unit-collision-radius sym) (unit-collision-radius worker-sym)
                                (hash-ref (sc2-unit-combat-stats sym) 'ground-range))]
-                     [step (* 1.07 (hash-ref (sc2-unit-combat-stats worker-sym) 'speed))]) ; governor-param: individual move retry in seconds
+                     [step (* worker-retry-sec (hash-ref (sc2-unit-combat-stats worker-sym) 'speed))]) ; governor-param: individual move retry in seconds
                 (and (> d 0.0)
                      (let* ([scale (/ (+ step (max 0.0 (- reach d))) d)]
                             [px (+ sx (* scale (- sx rcx)))]
@@ -1776,7 +1805,7 @@
                   (and in-danger-zone?
                        (> (dist2d wx wy dx-tgt dy-tgt) 4.0)
                        (or (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 2.14))
-                           (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 1.07)) (not (= w-ab 16))))))
+                           (and (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)) (not (= w-ab 16))))))
                 (when due-cmd?
                   (set! due-ws (cons w due-ws)))])))
          (when (pair? due-ws)
@@ -1826,7 +1855,7 @@
 
      ;; Individual rotations have no whole-base evacuation state. Release
      ;; their reservations when cover or the raider disappears.
-     (unless one-base-wounded-only-evac?
+     (unless single-line?
        (for ([tid (in-set (for/seteqv ([v (in-hash-values raid-evac-worker-ht)]
                                        #:when (vector? v))
                             (vector-ref v 0)))]
@@ -1834,7 +1863,7 @@
          (release-raid-base-workers! tid)))
      (unless prepool-pure-wr-surround-override?
        (for ([th (in-list ready-gnd-ths)]
-             #:when (or one-base-wounded-only-evac? (set-member? rotate-only (hash-ref th 'id))))
+             #:when (or single-line? (set-member? rotate-only (hash-ref th 'id))))
          (define tid (hash-ref th 'id 0))
          (define bmeta (hash-ref base-meta-ht tid #f))
          (define hit-only (hash-ref hit-with-cover tid #f))
@@ -1854,11 +1883,13 @@
             (define mcx (vector-ref bmeta 2))
             (define mcy (vector-ref bmeta 3))
             (define local-ws (vector-ref bmeta 4))
+            (define last-line-loss? (and single-line? (vector-ref bmeta 7)))
             (define wounded-ws
               (filter (lambda (w)
                         (define wid (hash-ref w 'id 0))
                         (define cur-hp (rec-total-hp-sh w))
                         (or (hash-has-key? exposed wid)
+                            (and last-line-loss? (under-concentrated-fire? w))
                             (and (not hit-only)
                                  (or (< cur-hp 20.0) ; pro-data: W58-P0-1D <20.0 HP critical pull
                                      (and (recently-hit? w) (wounded? w))))))
@@ -1891,7 +1922,7 @@
                                       (safe-fl (hash-ref w 'y thy) thy)
                                       dx-tgt dy-tgt)
                               3.5)
-                           (>= (- frame eff-cf) (SC2-SECONDS->FRAMES 1.07)))
+                           (>= (- frame eff-cf) (SC2-SECONDS->FRAMES worker-retry-sec)))
                   (set! due-w (cons w due-w))))
               (define on-vp-w
                 (if vp-fix-raid?

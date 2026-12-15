@@ -288,7 +288,9 @@
              'enemy-units '()))
      (for ([f '(2676 2684 2688 2692 2696)])
        (void (step-live-bot-runtime! rt (hash-set obs 'frame f))))
-     (check-true (> (hash-ref (live-bot-runtime-last-telemetry rt) 'rush-posterior) 0.88))
+     (define partial-risk (hash-ref (live-bot-runtime-last-telemetry rt) 'rush-posterior))
+     (check-true (< partial-risk 0.88)
+                 "An unseen natural must keep the double-gas scout below the rush threshold")
      (check-equal? (rt-cheese-phase rt) 'build)
      (define forward-obs
        (hash-update obs 'ally-buildings
@@ -313,6 +315,8 @@
                       (cons (hash-set (building 85404 'gateway 72.0 56.0) 'is-proxy? #t) bs))))
      (for ([f '(2676 2684 2688 2692 2696)])
        (void (step-live-bot-runtime! threatened (hash-set proxy-obs 'frame f))))
+     (define proxy-risk (hash-ref (live-bot-runtime-last-telemetry threatened) 'rush-posterior))
+     (check-true (>= proxy-risk 0.88) "The confirmed forward Gateway crosses the rush threshold")
      (check-equal? (rt-cheese-phase threatened) 'fallback))
 
    (test-case "W74-3: #5192997 pvp-proxy-robo-immortal does NOT abort at 135.0s (f=3024) on lone scouting Adept at Natural"

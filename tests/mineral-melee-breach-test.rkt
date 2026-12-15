@@ -277,6 +277,69 @@
        (check-equal? (moved (breach #:worker worker #:runtime? #t #:frame 9800
                                      #:enemy 'marine #:count 12 #:distance 5.0 #:damage 6))
                      '(100))))
+   (test-case "A casualty at the last base exposes only miners under concentrated ranged fire"
+     (define (after-loss worker count distance #:age [age 0] #:y [y 40.0]
+                         #:illusion? [illusion? #f] #:visible? [visible? #t])
+       (define state (make-hasheq))
+       (hash-set! state 'v2-recent-worker-death-sites (list (vector 35.0 y (- 9800 age))))
+       (define r
+         (breach #:worker worker #:enemy 'marine #:count count #:distance distance
+                 #:damage 0 #:hit? #f #:frame 9800 #:scratch state
+                 #:illusion? illusion? #:visible? visible?))
+       (check-true (hash-empty? (hash-ref state 'v2-raid-evac-state-ht)))
+       r)
+     (for ([worker '(probe scv drone)])
+       (define r (after-loss worker 6 5.5))
+       (check-not-false (memv 104 (moved r)))
+       (check-false (memv 100 (moved r)) "Only three Marines can reach the end of the line")
+       (for ([i (in-list (mineral-line-defense-result-intents r))])
+         (check-true (< (mld-intent-spec-target-x i) 35.0))))
+     (for ([r (list (after-loss 'probe 3 4.0)
+                    (after-loss 'probe 8 6.0)
+                    (after-loss 'probe 8 4.0 #:age 60)
+                    (after-loss 'probe 8 4.0 #:y 80.0)
+                    (after-loss 'probe 8 4.0 #:illusion? #t))])
+       (check-equal? (moved r) '()))
+     (define hidden (after-loss 'scv 8 4.0 #:visible? #f))
+     (check-equal? (moved hidden) '())
+     (check-true (ormap mld-camera-spec-urgent-crisis? (mineral-line-defense-result-cam-bids hidden))))
+   (test-case "The wire moves exposed miners after a death and releases them once safe"
+     (for ([race '(Zerg Protoss Terran)] [worker '(drone probe scv)]
+           [hall '(hatchery nexus command-center)] [hp '(40 20 45)] [shield '(0 20 0)])
+       (define rt (make-live-bot-runtime #:race race))
+       (define miners
+         (for/list ([i (in-range 13)])
+           (hash 'id (+ 100 i) 'type worker 'x 35.0 'y (+ 36.0 (* i 0.7))
+                 'hp hp 'max-hp hp 'shield shield 'max-shield shield 'order-ability-id 3666)))
+       (define pack
+         (for/list ([i (in-range 8)])
+           (hash 'id (+ 300 i) 'type 'marine 'x (+ 39.5 (quotient i 4))
+                 'y (+ 36.0 (modulo i 4)) 'hp 45 'max-hp 45)))
+       (define sent? #f)
+       (for ([f (in-range 9752 9880 4)])
+         (define obs
+           (hash 'frame f 'race race 'enemy-race 'Terran
+                 'base-x 40.0 'base-y 40.0 'enemy-x 140.0 'enemy-y 140.0
+                 'natural-x 68.0 'natural-y 40.0 'minerals 80 'gas 0
+                 'supply-used (if (< f 9800) 13 12) 'supply-cap 23
+                 'ally-buildings (list (hash 'id 200 'type hall 'x 40.0 'y 40.0 'build-progress 1.0))
+                 'mineral-patches (for/list ([i (in-range 8)])
+                                    (hash 'id (+ 8000 i) 'type 'mineral-field 'x 34.0 'y (+ 36.5 i)
+                                          'minerals 1500 'mineral-contents 1500))
+                 'ally-units (if (< f 9800) miners (cdr miners))
+                 'dead-unit-tags (if (= f 9800) '(100) '())
+                 'enemy-units (if (<= 9796 f 9820) pack '())))
+         (define step (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result))
+         (for ([cmd (in-list (fairplay-step-result-wire-unit-commands step))]
+               #:when (= 16 (fairplay-unit-cmd-ability-id cmd)))
+           (define tags (fairplay-unit-cmd-unit-tags cmd))
+           (check-false (memv 112 tags) "Keep the far miner at work")
+           (when (memv 102 tags)
+             (check-true (<= 9800 f 9820))
+             (check-true (< (fairplay-unit-cmd-target-x cmd) 35.0))
+             (set! sent? #t))))
+       (check-true sent? (format "~a needs a wire move after the first death" race))
+       (check-true (hash-empty? (hash-ref (rt-l2-scratch rt) 'v2-raid-evac-worker-ht)))))
    (test-case "Rotate a miner under ranged fire even when the expansion has defenders"
      (define army
        (for/list ([i (in-range 4)])
