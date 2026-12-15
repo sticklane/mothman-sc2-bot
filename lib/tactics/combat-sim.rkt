@@ -23,6 +23,7 @@
          racket/list
          racket/math
          "../sc2-game-constants.rkt"
+         (only-in "../sc2-tech-graph.rkt" sc2-entity-cumulative-cost)
          (only-in "../sc2-pathing.rkt"
                   choke-point?
                   choke-point-x
@@ -227,6 +228,7 @@
   (if (vector? rec) (vector-ref rec 2) (if (sim-verdict? v) (sim-verdict-trade-ratio v) 1.0)))
 
 (define SIM-PROFILE-CACHE (make-hasheq))
+(define profile-cost-revision (sc2-current-unit-cost-revision))
 
 (define (build-sim-unit-profile sym)
   (define empty-bunker? (eq? sym 'bunker-empty))
@@ -258,9 +260,13 @@
   (define radius
     (hash-ref SC2-UNIT-COLLISION-RADIUS-TABLE lookup-sym
               (lambda () (if stats (flmax 0.25 (to-fl (hash-ref stats 'radius 0.5) 0.5)) 0.5))))
-  (define min-c (sc2-min-cost lookup-sym 50))
-  (define gas-c (sc2-gas-cost lookup-sym 0))
-  (define base-cost-val (flmax 15.0 (exact->inexact (+ min-c gas-c))))
+  ;; A combatant is one unit on the field. A production order can buy
+  ;; multiple units or pay only the extra cost of a morph.
+  (define-values (_minerals _gas total _weighted)
+    (sc2-entity-cumulative-cost lookup-sym))
+  (define base-cost-val
+    (flmax 15.0 (exact->inexact ; physics: preserve the simulation floor and unknown-unit fallback
+                 (if (positive? total) total (sc2-unit-total-value lookup-sym 50)))))
   (define val
     (cond
       [(hash-ref TIMED-SUMMON-SYMS sym #f) SIM-TIMED-SUMMON-VALUE]
@@ -344,6 +350,10 @@
                     ah ab aub abm abo aubo ap ar arng?))
 
 (define (lookup-sim-unit-profile sym)
+  (define revision (sc2-current-unit-cost-revision))
+  (unless (= revision profile-cost-revision)
+    (hash-clear! SIM-PROFILE-CACHE)
+    (set! profile-cost-revision revision))
   (or (hash-ref SIM-PROFILE-CACHE sym #f)
       (let ([p (build-sim-unit-profile sym)])
         (hash-set! SIM-PROFILE-CACHE sym p)

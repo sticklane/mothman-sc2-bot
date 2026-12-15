@@ -67,7 +67,8 @@ else
     zo=$(mktemp -d /tmp/lane_release_XXXXXXXX_zo)
     export PLTCOMPILEDROOTS="$zo:" MOTHMAN_BUILD_VERSION="${head:0:12}"
     tests=(tests/{counter-comp-solver,macro-engine,bo-executor,resource-ledger,worker-saturation-policy,evac-arrival,goal-cortex,terran-addon,l89-transport-nydus,l91-protoss-energy-wall-prism,squad-micro,squad-tactics,w77-pro-fairplay-scheduler}-test.rkt)
-    raco make -j 3 ladder/build-aiarena-zip.rkt "${tests[@]}"
+    raco make -j 3 ladder/build-aiarena-zip.rkt tests/patch-valuation-test.rkt "${tests[@]}"
+    raco test tests/patch-valuation-test.rkt
     for f in "${tests[@]}"; do
         racket "$f" 2>&1 | tee "$state/test.log"
         if grep -Eq '^FAILURE|^ERROR|^FAIL |[1-9][0-9]* failed' "$state/test.log"; then exit 1; fi

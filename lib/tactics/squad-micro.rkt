@@ -5741,6 +5741,7 @@
              [else base-main-u]))
 
          ;; 0. Sieged Tanks (strict >=2.0t..<=13.0t range & <=1.65t friendly-Bio splash-safe focus-fire)
+         (define covering-fire? #f)
          (when (and (> rem 0) (pair? tank-u))
            (define ag-tank (frame-perception-ally-ground-grid fp))
            (define eg-tank (frame-perception-enemy-ground-grid fp))
@@ -5809,10 +5810,12 @@
            (define tfe (or tfe0 safe-redirect-bldg))
            (cond
              [(and tfe (point-in-budget-viewport? budget (fp-entry-x tfe) (fp-entry-y tfe)))
+              (define before-shot rem)
               (try-emit!
                (tactical-command-batch sid 'viewport-box #t
                                        'batch-attack-unit 'attack
-                                       (map uh-tag tank-u) (fp-entry-tag tfe) #f #f #f))]
+                                       (map uh-tag tank-u) (fp-entry-tag tfe) #f #f #f))
+              (set! covering-fire? (< rem before-shot))]
              [(and (not tfe) any-unsafe-in-rng?)
               (define unsiege-tags
                 (for/fold ([acc '()] #:result (reverse acc)) ([tu (in-list tank-u)])
@@ -6276,6 +6279,9 @@
                   (>= (- rem reserve-batches) 2) ; governor-param: preserve 1 batch when cooling/artillery rear-leash cohort is active
                   (>= (length core-u) 6) ; pro-data: >=6 core units triggers 2-wing concave arc (closing Protoss 5.48t vs 7.53t gap)
                   has-splash-or-army-front?
+                  ;; Keep the screen together when the tanks already have a shot.
+                  ;; Two wing orders can crowd the shot out of the wire budget.
+                  (or (not covering-fire?) commit-splash-near?)
                   (not urgent-focus-snipe?)
                   (or (not (and fe (fp-entry-air? fe)))
                       (and (>= (length air-enemies) 4) ; pro-data: >=4 air targets allows pure-AA 2-wing spread

@@ -3600,14 +3600,24 @@
     (append (for/list ([i (in-range 15)]) (mk-unit (+ 92401 i) 'stalker 88.0 78.0))
             (list (mk-unit 92430 'immortal 89.0 78.0)
                   (mk-unit 92431 'immortal 89.0 79.0))))
-  (define v-offcreep
-    (simulate-squad-engagement lings-offc stalk-imm
+  (define (engage army on-creep?)
+    (simulate-squad-engagement army stalk-imm
                                #:posture 'counter-timing #:timing-commit? #t
-                               #:on-creep? #f #:supply-used 110))
-  (define v-oncreep
-    (simulate-squad-engagement lings-offc stalk-imm
-                               #:posture 'counter-timing #:timing-commit? #t
-                               #:on-creep? #t #:supply-used 110))
+                               #:on-creep? on-creep? #:supply-used 110))
+  ;; Per-unit prices put the original six-Baneling group below the
+  ;; survival floor even on creep. Neither fight clears the defenders.
+  (for ([on-creep? '(#f #t)])
+    (define v (engage lings-offc on-creep?))
+    (check-true (< (sim-verdict-surviving-value-frac v) 0.30))
+    (check-equal? (sim-verdict-recommended-action v) 'standoff))
+  ;; With four additional Banelings the on-creep attack can wipe the
+  ;; defenders. Off creep the trade stays between the two commit floors.
+  (define reinforced
+    (append lings-offc
+            (for/list ([i (in-range 4)]) (mk-unit (+ 92336 i) 'baneling 78.5 78.0))))
+  (define v-offcreep (engage reinforced #f))
+  (define v-oncreep (engage reinforced #t))
+  (check-true (>= (sim-verdict-trade-ratio v-offcreep) 0.95))
   (check-true (and (< (sim-verdict-trade-ratio v-offcreep) 1.12)
                    (not (eq? (sim-verdict-recommended-action v-offcreep) 'commit)))
               "Off-creep Zerg melee vs Armored ranged below 180 supply must NOT commit below 1.12 ratio")

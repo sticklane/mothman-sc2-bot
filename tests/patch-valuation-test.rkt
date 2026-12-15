@@ -6,6 +6,7 @@
                   register-sc2-response-data! reset-sc2-live-response-data!)
          "../lib/sc2-game-constants.rkt"
          "../lib/sc2-tech-graph.rkt"
+         (only-in "../lib/tactics/combat-sim.rkt" lookup-sim-unit-profile sim-unit-profile-value)
          "../lib/opponent-world-model.rkt")
 
 ;; Prices are fixture inputs. The transition graph should follow the client
@@ -24,7 +25,19 @@
     (hash 'frame 4000 'enemy-race 'Zerg 'our-race 'Terran
           'enemy-units (list (hash 'id 101 'type 'queen 'x 60.0 'y 60.0 'hp 175))))))
 
+(define (combat-value sym)
+  (sim-unit-profile-value (lookup-sim-unit-profile sym)))
+
 (module+ test
+  (test-case "Local combat counts individual units and includes consumed morph inputs"
+    (check-equal? (sc2-min-cost 'zergling) 50)
+    (check-equal? (combat-value 'zergling) 25.0)
+    (check-equal? (combat-value 'zergling-burrowed) 25.0)
+    (check-equal? (combat-value 'baneling) 75.0)
+    (check-equal? (combat-value 'ravager) 200.0)
+    (check-equal? (combat-value 'brood-lord) 550.0)
+    (check-equal? (combat-value 'marine) 50.0))
+
   (test-case "New client responses replace both unit and batch prices"
     (dynamic-wind
      reset-sc2-live-response-data!
@@ -38,6 +51,9 @@
                               (entry 105 "Zergling" pair 1.0)
                               (entry 9 "Baneling" 55 0.5)) '() '() '()))
          (check-equal? (observed-queen) m)
+         (for ([sym '(zergling zergling-burrowed)])
+           (check-equal? (combat-value sym) (/ pair 2.0)))
+         (check-equal? (combat-value 'baneling) 55.0)
          (check-equal? (cost 'zergling-burrowed) (list (quotient pair 2) 0))
          (check-equal? (cost 'baneling) '(55 0))
          (define-values (deaths _changes _workers _fees)
@@ -81,6 +97,7 @@
        (check-equal? (cost 'marine) '(45 0))
        (check-equal? (cost 'ravager-cocoon) '(100 90))
        (check-equal? (cost 'ravager) '(100 90))
+       (check-equal? (combat-value 'ravager) 190.0)
        (check-equal? (cost 'locust) '(0 0))
        (define-values (deaths changes _workers _fees)
          (match-sc2-state-transitions
