@@ -13651,9 +13651,13 @@
             (pair? workers)
             (not (mld:outpaced-by-raiders? step-fp eff-in-base-enemies plateau-th-recs
                                            (or active-worker-rush-hold? zerg-prepool-all-evac?))))
+       (define (available-defender? w allow-low-hp?)
+         (and (def-worker-base-eligible? w #:allow-low-hp? allow-low-hp? #:min-hp def-worker-min-hp-now)
+              (or active-worker-rush-hold? early-proxy-cannon-pull? zerg-prepool-all-evac?
+                  (not (mld:rotating-defender? step-fp w frame ally-dmg-frame-ht (rt-l2-scratch rt))))))
        (define elig-ws
          (filter (lambda (w)
-                   (and (def-worker-base-eligible? w #:allow-low-hp? zerg-prepool-all-evac? #:min-hp def-worker-min-hp-now)
+                   (and (available-defender? w zerg-prepool-all-evac?)
                         (cond
                           [(or prepool-pure-wr-surround-override? zerg-prepool-surround-fight?)
                            (worker-within-zerg-core-leash? w eff-pre-combat-wr-leash-r)]
@@ -13724,7 +13728,7 @@
          (for/fold ([acc '()]) ([pwid (in-list ordered-prev-sticky)] #:break (>= (length acc) pull-n))
            (define pw (hash-ref workers-by-id pwid #f))
            (cond
-             [(not (and pw (def-worker-base-eligible? pw #:allow-low-hp? (or zerg-prepool-all-evac? zerg-prepool-kite-preserve?) #:min-hp def-worker-min-hp-now))) acc]
+             [(not (and pw (available-defender? pw (or zerg-prepool-all-evac? zerg-prepool-kite-preserve?)))) acc]
              [(within-def-worker-leash? pw)
               (cons pwid acc)]
              [else

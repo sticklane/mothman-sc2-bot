@@ -45,6 +45,7 @@
          extract-hostile-keepout-circles
          mineral-patch-in-hostile-effect-zone?
          outpaced-by-raiders?
+         rotating-defender?
          step-cohesive-worker-rush-surround!
          step-mineral-line-defense!)
 
@@ -164,6 +165,30 @@
   (define msh (safe-fl (hash-ref u 'max-shield (hash-ref u 'shield-max 0.0)) 0.0))
   (define tot (+ mhp msh))
   (if (> tot 0.0) tot default-max))
+
+(define (melee-raider? sym) (memq sym '(zergling zealot)))
+(define melee-contact-radius 1.5) ; physics: touching radii plus melee reach and movement between observations
+
+(define (recent-damage? w frame hits)
+  (define last-hit (hash-ref hits (hash-ref w 'id 0) #f))
+  (and last-hit (<= 0 (- frame last-hit) (SC2-SECONDS->FRAMES 2.14)))) ; physics: 48 loops of damage history
+
+(define (wounded? w)
+  (< (rec-total-hp-sh w) (* 0.78 (rec-max-hp-sh w)))) ; pro-data: existing mineral-line rotation threshold
+
+;; A worker with an attack assignment cannot receive an evacuation order.
+;; Release it on contact and keep the assignment free while it steps away.
+(define (rotating-defender? fp w frame hits scratch)
+  (and (recent-damage? w frame hits)
+       (wounded? w)
+       (or (hash-has-key? (hash-ref scratch 'v2-raid-evac-worker-ht #hasheqv()) (hash-ref w 'id))
+           (fp-grid-ormap-within
+            (frame-perception-enemy-ground-grid fp)
+            (hash-ref w 'x) (hash-ref w 'y) melee-contact-radius
+            (lambda (ee _d2)
+              (define e (fp-entry-unit ee))
+              (and (melee-raider? (canon-unit-sym e)) (not (rec-hallucination? e))))
+            #:include-bldgs? #f))))
 
 (define (reset-mineral-line-defense-scratch! l2s)
   (when (hash? l2s)
@@ -811,8 +836,6 @@
        (memq esym '(stalker hellion hellbat adept adept-phase-shift marine reaper dark-templar
                     widow-mine widow-mine-burrowed
                     lurker lurker-mp lurker-burrowed lurker-mp-burrowed)))
-     (define (melee-raider? sym) (memq sym '(zergling zealot)))
-     (define melee-contact-radius 1.5) ; physics: touching radii plus melee reach and movement between observations
      (define (univ-hostile-raider? e esym)
        (and (hash? e)
             (not (rec-hallucination? e))
@@ -922,9 +945,7 @@
               (<= (dist2d x y (hash-ref w 'x) (hash-ref w 'y))
                   (+ range (unit-collision-radius (canon-unit-sym w)))))
             (unanswered-aircraft? step-fp e x y er #:detected-at? point-covered-by-ally-detection?)))
-     (define (recently-hit? w)
-       (<= 0 (- frame (hash-ref ally-dmg-frame-ht (hash-ref w 'id 0) -9999))
-           (SC2-SECONDS->FRAMES 2.14))) ; physics: existing damage history spans 48 loops
+     (define (recently-hit? w) (recent-damage? w frame ally-dmg-frame-ht))
 
      ;; When there is no safe second line, a miner can still take a
      ;; local step away from a melee attacker in contact. Keep the
@@ -1840,8 +1861,7 @@
                         (or (hash-has-key? exposed wid)
                             (and (not hit-only)
                                  (or (< cur-hp 20.0) ; pro-data: W58-P0-1D <20.0 HP critical pull
-                                     (and (recently-hit? w)
-                                          (< cur-hp (* 0.78 (rec-max-hp-sh w 40.0)))))))) ; pro-data: pull hit worker at <78% EHP before 2-shot kill
+                                     (and (recently-hit? w) (wounded? w))))))
                       local-ws))
             (define wounded-set (for/seteqv ([w (in-list wounded-ws)]) (hash-ref w 'id 0)))
             (for ([wid (in-list (hash-keys raid-evac-worker-ht))])
