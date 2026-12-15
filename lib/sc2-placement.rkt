@@ -6791,6 +6791,7 @@
                                    min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                    [map-grids #f] [enemy-race 'Unknown] [placement-dir 'auto] [frame 0]
                                    [allow-choke-wall? #t] [cannon-walls #f]
+                                   #:wall-state [wall-state #f]
                                    #:wall-nat-x [wall-nx nx-f] #:wall-nat-y [wall-ny ny-f])
   (define phys-grid (build-aabb-spatial-grid phys-aabbs))
   (define addon-grid (build-aabb-spatial-grid addon-aabbs))
@@ -7657,6 +7658,12 @@
                                                      #:map-grids map-grids
                                                      #:enemy-x ex-f #:enemy-y ey-f
                                                      #:force-natural-choke? #t)])
+               ;; Retain the terrain solution used by placement. A door can
+               ;; sit between a building and a cliff, far from any midpoint.
+               (when (and wall-state (hash-ref pw-n 'grid-solved? #f)
+                          (hash-ref pw-n 'sealed? #f)
+                          (eq? (hash-ref pw-n 'locus #f) 'natural-choke))
+                 (hash-set! wall-state 'natural-wall pw-n))
                (filter (lambda (pt) (and (pair? pt) (point-powered? (snap-fn (car pt)) (snap-fn (cdr pt)))))
                        (list (and (hash? pw-n) (hash-ref pw-n 'slot-1 #f))
                              (and (hash? pw-n) (hash-ref pw-n 'slot-2 #f))
@@ -8732,7 +8739,7 @@
                                             #:frame [frame 0]
                                             #:enemy-race [enemy-race 'Unknown]
                                             #:placement-dir [placement-dir 'auto]
-                                            #:cannon-walls [cannon-walls #f]
+                                            #:wall-state [wall-state #f] #:cannon-walls [cannon-walls #f]
                                             #:allow-choke-wall? [allow-choke-wall? #t])
   (parameterize ([current-simcity-creep-ref (extract-simcity-creep-ref map-grids)])
     (solve-pro-simcity-layout-placement-inner
@@ -8742,7 +8749,7 @@
      #:reserved-sites reserved-sites #:reserved-aabbs reserved-aabbs
      #:expansion-pads expansion-pads #:map-grids map-grids
      #:frame frame #:enemy-race enemy-race
-     #:cannon-walls cannon-walls
+     #:wall-state wall-state #:cannon-walls cannon-walls
      #:placement-dir placement-dir #:allow-choke-wall? allow-choke-wall?)))
 
 (define (solve-pro-simcity-layout-placement-inner bldg-sym race base-x base-y nat-x nat-y
@@ -8758,7 +8765,7 @@
                                                   #:frame [frame 0]
                                                   #:enemy-race [enemy-race 'Unknown]
                                                   #:placement-dir [placement-dir 'auto]
-                                                  #:cannon-walls [cannon-walls #f]
+                                                  #:wall-state [wall-state #f] #:cannon-walls [cannon-walls #f]
                                                   #:allow-choke-wall? [allow-choke-wall? #t])
   (define canon (if (symbol? bldg-sym) (sc2-canonical-structure-sym bldg-sym) bldg-sym))
   (define r-norm (normalize-simcity-race race canon))
@@ -8885,6 +8892,7 @@
                                      ally-bldgs phys-aabbs addon-aabbs res-aabbs expansion-pads
                                      min-pts geyser-pts grids-ok? w h pref bref href main-h nat-h corridors
                                      map-grids enemy-race placement-dir frame allow-choke-wall? cannon-walls
+                                     #:wall-state wall-state
                                      #:wall-nat-x raw-nx-f #:wall-nat-y raw-ny-f)]
          [else
           (solve-zerg-pro-simcity canon bx-f by-f nx-f ny-f ex-f ey-f

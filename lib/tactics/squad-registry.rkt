@@ -77,6 +77,7 @@
  squad-registry-owner-of
  squad-registry-tags-for
  squad-registry-dispatch-counts
+ confirmed-natural-door
  sweep-pad-status
  sweep-pad-cleared?
  squad-registry-sweep-target
@@ -750,6 +751,31 @@
       templar-archives dark-shrine evolution-chamber roach-warren baneling-nest
       spawning-pool hydralisk-den lurker-den infestation-pit spire barracks factory) 1.5] ; physics: 3x3 wall tech/prod half-width
     [else #f]))
+
+;; Use a planned door only after the actual wall occupies every required
+;; footprint. A placement refusal, breach or different layout invalidates it.
+(define (confirmed-natural-door fp wall)
+  (and wall (eq? (frame-perception-race fp) 'Protoss)
+       (let ([ag (frame-perception-ally-all-grid fp)]
+             [door (hash-ref wall 'door #f)])
+         (and door
+              (for/and ([key (in-list (if (hash-ref wall 'slot-3 #f)
+                                         '(slot-1 slot-2 slot-3) '(slot-1 slot-2)))])
+                (define pt (hash-ref wall key #f))
+                (and pt
+                     (fp-grid-ormap-within
+                      ag (car pt) (cdr pt) 0.25 ; physics: less than half a placement tile
+                      (lambda (e _d2)
+                        (and (fp-entry-bldg? e)
+                             (memq (fp-entry-sym e) '(gateway warp-gate cybernetics-core forge))
+                             (>= (hash-ref (fp-entry-unit e) 'build-progress 1.0) 0.5)))))) ; physics: same solid footprint threshold as gap detection
+              (not (fp-grid-ormap-within
+                    ag (car door) (cdr door) 4.0 ; physics: encloses a 5x5 structure's corners
+                    (lambda (e _d2)
+                      (define r (and (fp-entry-bldg? e) (wall-bldg-half-size (fp-entry-sym e))))
+                      (and r (< (abs (- (fp-entry-x e) (car door))) r)
+                           (< (abs (- (fp-entry-y e) (cdr door))) r)))))
+              door))))
 
 (define (find-narrow-choke-wall-door fp home-xy nat-xy enemy-x enemy-y)
   (define ag (frame-perception-ally-all-grid fp))
@@ -3478,6 +3504,7 @@
 (define (step-squad-registry! reg fp owm intent
                               #:ally-upgrades [ally-upgrades '()]
                               #:chokes [chokes '()]
+                              #:confirmed-door [confirmed-door #f]
                               #:in-progress-etas-sec [in-progress-etas-sec #f]
                               #:bilateral-attrition [bilateral-attrition #f]
                               #:goal-directive [goal-directive #f]
@@ -6626,7 +6653,8 @@
          (not last-stand-breach?)
          (not main-pushing-out-now?)
          (memq my-race '(Protoss protoss Zerg zerg))
-         (find-narrow-choke-wall-door fp home-xy nat-spine-xy global-enemy-main-x global-enemy-main-y)))
+         (or confirmed-door
+             (find-narrow-choke-wall-door fp home-xy nat-spine-xy global-enemy-main-x global-enemy-main-y))))
   (define choke-door-tag
     (if (not raw-door-xy)
         (begin (hash-remove! v-sweep-ht 'choke-door-tag) #f)
@@ -6646,7 +6674,7 @@
                                                 (fl<= (dist2d (fp-entry-x ee) (fp-entry-y ee) dx0 dy0) 24.0)))
                                          non-recon-eligible)])
                       (and (pair? cands)
-                           (> (length non-recon-eligible) 1)
+                           (or confirmed-door (> (length non-recon-eligible) 1))
                            (argmax (lambda (ee)
                                      (fl- (fl* 100.0 (exact->inexact (door-rank (fp-entry-sym ee))))
                                           (dist2d (fp-entry-x ee) (fp-entry-y ee) dx0 dy0)))

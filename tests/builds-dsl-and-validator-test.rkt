@@ -1300,12 +1300,17 @@
               "w44-aa2: enemy-air-or-cloak-tech-confirmed? triggers on Banshee/Spire while sparing standard 1-Oracle PvZ")
   (define pvz-sg (lookup-playbook-by-id 'PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON))
   (define pvz-steps (bo-playbook-steps pvz-sg))
-  (define cyb-st (findf (lambda (s) (eq? (bo-step-target-sym s) 'cybernetics-core)) pvz-steps))
   (define robo-st (findf (lambda (s) (eq? (bo-step-target-sym s) 'robotics-facility)) pvz-steps))
   (define nex3-st (second (filter (lambda (s) (eq? (bo-step-kind s) 'expand)) pvz-steps)))
   (define ora2-st (findf (lambda (s) (and (eq? (bo-step-target-sym s) 'oracle) (= (bo-step-target-count s) 2))) pvz-steps))
-  (check-eq (bo-step-directives-placement (bo-step-directives cyb-st)) 'in-main-safe
-            "w44-pvz1: PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON protects CyberneticsCore with in-main-safe placement")
+  (for ([pb (in-list (list pvz-sg (lookup-playbook-by-id 'PvZ-ANTI-EARLY-POOL)))])
+    (for ([sym '(pylon gateway cybernetics-core)])
+      (define first-piece (findf (lambda (s) (eq? (bo-step-target-sym s) sym)) (bo-playbook-steps pb)))
+      (check-eq (bo-step-directives-placement (bo-step-directives first-piece)) 'natural-wall
+                (format "~a shares the first ~a wall site across an early pool switch" (bo-playbook-id pb) sym))))
+  (define second-pylon (second (filter (lambda (s) (eq? (bo-step-target-sym s) 'pylon)) pvz-steps)))
+  (check-eq (bo-step-directives-placement (bo-step-directives second-pylon)) 'main
+            "Power the main before tech production")
   (check-true (and robo-st nex3-st ora2-st
                    (< (bo-step-index robo-st) (bo-step-index nex3-st))
                    (< (bo-step-index robo-st) (bo-step-index ora2-st)))

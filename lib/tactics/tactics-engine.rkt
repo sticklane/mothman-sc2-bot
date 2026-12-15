@@ -362,6 +362,7 @@
                               #:evacuating-workers [evacuating-workers (seteqv)]
                               #:effects [effects '()]
                               #:chokes [chokes '()]
+                              #:natural-wall [natural-wall #f]
                               #:goal-directive [goal-directive #f]
                               #:commit-ledger? [commit-ledger? #f])
   (define st (or state (make-tactics-engine-state)))
@@ -400,10 +401,12 @@
          (cond [(list? raw) raw]
                [(vector? raw) (list raw)]
                [else '()])))
+     (define door (confirmed-natural-door fp natural-wall))
      (define hit-reg-memo
        (findf (lambda (rec)
                 (and (vector? rec)
-                     (= (vector-length rec) 11) ; governor-param: 11-slot registry step memoization record
+                     (= (vector-length rec) 12) ; governor-param: registry memo includes confirmed door
+                     (equal? door (vector-ref rec 11))
                      (<= 1 (- frame (vector-ref rec 0)) 32) ; governor-param: <=32f (1.43s) exact-state registry reuse ceiling
                      (< (vector-ref rec 1) 7) ; governor-param: <=7 exact-state hits per live registry evaluation
                      (intent-tactical-memo-compatible? intent (vector-ref rec 3))
@@ -424,9 +427,10 @@
                          (step-squad-registry! reg fp owm intent
                                                #:ally-upgrades ally-upgrades
                                                #:chokes chokes
+                                               #:confirmed-door door
                                                #:goal-directive eff-goal-dir)])
              (if (not hb?)
-                 (let* ([fresh-rec (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb? eff-goal-dir)]
+                 (let* ([fresh-rec (vector frame 0 fp intent ally-upgrades (length chokes) owm-sig svs nd? hb? eff-goal-dir door)]
                         [kept (for/list ([r (in-list cached-reg-recs)]
                                          #:when (and (vector? r)
                                                      (<= 0 (- frame (vector-ref r 0)) 32))) ; governor-param: <=32f recent exact-state LRU window

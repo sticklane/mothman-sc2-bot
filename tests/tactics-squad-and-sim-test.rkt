@@ -2899,6 +2899,38 @@
   (check-false (ormap camera-salience-request-urgent-crisis?
                       (compute-squad-camera-requests fp-tum '() #f '()))))
 
+(test-case "The first Zealot guards the cliff end of the actual natural wall"
+  (define wall (hasheq 'door '(90.5 . 60.5) 'slot-1 '(89.5 . 58.5) 'slot-2 '(86.5 . 57.5)))
+  (define home (list (mk-bldg 1 'nexus 124.5 48.5) (mk-bldg 2 'nexus 95.5 51.5)
+                     (mk-bldg 3 'pylon 89.0 55.0) (mk-bldg 4 'gateway 89.5 58.5)))
+  (define closed (cons (mk-bldg 5 'cybernetics-core 86.5 57.5) home))
+  (define (perceive buildings x y)
+    (build-frame-perception 2700 (list (mk-unit 6 'zealot x y)) buildings '() '()
+                            #:supply-used 23 #:supply-cap 31 #:race 'Protoss))
+  (define ready (perceive closed 90.5 60.5))
+  (check-equal? (confirmed-natural-door ready wall) '(90.5 . 60.5))
+  (check-false (confirmed-natural-door (perceive home 90.5 60.5) wall))
+  (check-false (confirmed-natural-door ready (hash-set wall 'slot-3 '(83.5 . 57.5))))
+  (check-false (confirmed-natural-door
+                (perceive (cons (mk-bldg 7 'pylon 91.0 61.0) closed) 92.0 60.5) wall))
+  (define (guard fp)
+    (define intent (make-default-macro-tactical-intent
+                    #:defend-bases-xy '((124.5 . 48.5) (95.5 . 51.5))
+                    #:primary-objective-xy '(124.5 . 159.5)))
+    (define budget (make-default-fairplay-tactical-budget
+                    #:frame 2700 #:cam-x 90.5 #:cam-y 60.5 #:camera-fixated? #t
+                    #:focused-squad-id 'home-defense #:max-onscreen-batches 4))
+    (define out (step-tactics-engine! (make-tactics-engine-state) fp #f intent budget
+                                      (make-order-ledger) #:natural-wall wall))
+    (findf (lambda (b) (member 6 (tactical-command-batch-unit-tags b)))
+           (tactics-step-result-command-batches out)))
+  (define move (guard (perceive closed 92.5 58.5)))
+  (check-equal? (and move (tactical-command-batch-kind move)) 'batch-move)
+  (check-equal? (cons (tactical-command-batch-target-x move) (tactical-command-batch-target-y move))
+                '(90.5 . 60.5))
+  (define hold (guard ready))
+  (check-equal? (and hold (tactical-command-batch-kind hold)) 'batch-hold))
+
 (test-case "Wave 34 (4): Hallucination/Changeling/Observer#2 recon-scout steering, Choke Door HOLD_POSITION & 64-sup raid transport"
   (define eng-rc (make-tactics-engine-state))
   ;; Narrow 1.5t Protoss natural wall gap between Gateway (52.0, 38.0, 3x3) & CyberCore (56.5, 38.0, 3x3) -> gap = 4.5 - 3.0 = 1.5t at (54.25, 38.0)!

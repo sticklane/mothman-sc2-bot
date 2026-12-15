@@ -1944,6 +1944,34 @@
   (check-true (bo-scout-signals-enemy-1base-allin? scouts-ver)
               "w24-b7: Verified empty enemy natural pad past pro-nat timing triggers enemy-1base-allin?"))
 
+(test-case "Keep the natural wall through a PvZ opening without moving PvT or cannon rush power"
+  (define timing 'pvz-32p-8gate-chargelot-prism)
+  (define (opening-placement id enemy used ready sym)
+    (define out
+      (step-macro-engine!
+       (make-macro-engine-state)
+       (mk-step-input #:frame (case used [(13 14) 448] [(16) 970] [else 2016])
+                      #:race 'Protoss #:enemy-race enemy
+                      #:override-playbook (lookup-playbook-by-id id)
+                      #:minerals (if (< used 16) 115 425) #:gas 0
+                      #:supply-used used #:supply-cap (if (< used 16) 15 23)
+                      #:mineral-harvesters used #:gas-harvesters 0
+                      #:ready-bldgs ready #:open-slots (hasheq 'worker used)
+                      #:units (hasheq 'probe used))))
+    (for/first ([o (in-list (macro-step-output-orders out))] #:when (eq? sym (macro-order-sym o)))
+      (macro-order-placement-directive o)))
+  (define start (hasheq 'nexus 1))
+  (define powered (hasheq 'nexus 1 'pylon 1))
+  (define expanded (hasheq 'nexus 2 'pylon 1 'gateway 1 'assimilator 1))
+  (for ([id (list timing 'PvZ-19-NEXUS-STARGATE-ORACLE-ARCHON)])
+    (check-eq? (opening-placement id 'Zerg 14 start 'pylon) 'natural-wall)
+    (check-eq? (opening-placement id 'Zerg 16 powered 'gateway) 'natural-wall)
+    (check-eq? (opening-placement id 'Zerg 20 expanded 'cybernetics-core) 'natural-wall))
+  (check-eq? (opening-placement timing 'Terran 13 start 'pylon) 'auto)
+  (check-eq? (opening-placement timing 'Terran 16 powered 'gateway) 'auto)
+  (check-eq? (opening-placement timing 'Terran 20 expanded 'cybernetics-core) 'auto)
+  (check-eq? (opening-placement 'pvz-cannon-rush 'Zerg 13 start 'pylon) 'auto))
+
 ;; (c) PvZ starts Gateway strictly before Assimilator (even during Probe walk to natural-wall),
 ;;     and Terran starts Natural Command Center < 145s!
 (let ()

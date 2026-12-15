@@ -3951,6 +3951,15 @@
                    (struct-copy bo-directives dirs [placement 'main])]
                   [(eq? proxy-pow-status 'fallback-home)
                    (struct-copy bo-directives dirs [placement 'auto])]
+                  ;; The two-base timing is shared with PvT. Start the same wall as
+                  ;; the PvZ early-pool branch before scouting can trigger a switch.
+                  [(and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
+                        (eq? (bo-playbook-archetype next-pb) 'two-base-timing)
+                        (eq? raw-placement 'auto)
+                        (eq? eff-sym raw-sym)
+                        (memq raw-sym '(pylon gateway cybernetics-core))
+                        (= (bo-step-target-count step) 1))
+                   (struct-copy bo-directives dirs [placement 'natural-wall])]
                   [else dirs]))
               (hash-set! directives-ht eff-sym eff-dirs)
               (define have

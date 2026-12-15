@@ -8435,6 +8435,7 @@
                                       #:frame frame
                                       #:enemy-race enemy-race
                                       #:placement-dir placement-dir
+                                      #:wall-state (rt-wall-state rt)
                                       #:cannon-walls (and (eq? placement-dir 'proxy)
                                                           (hash-ref (rt-cheese-state rt) 'cannon-wall-spots #f))
                                       #:allow-choke-wall? allow-choke-wall?)))])
@@ -15809,15 +15810,12 @@
     (parameterize ([current-tactical-neutral-units (hash-ref obs 'neutral-units '())]
                    [current-tactical-expansion-centers expansion-pads])
       (t2:step-tactics-engine!
-       (rt-tactics-engine-state rt)
-       step-fp-tac
-       b-owm
-       t-intent
-       t-budget
-       oledger
+       (rt-tactics-engine-state rt) step-fp-tac b-owm
+       t-intent t-budget oledger
        #:ally-upgrades researched-upgs
        #:effects step-effects-tac
        #:evacuating-workers raid-evac-active-wset
+       #:natural-wall (hash-ref (rt-wall-state rt) 'natural-wall #f)
        #:chokes step-chokes)))
 
   (define squad-tags-by-id (make-hasheq))
