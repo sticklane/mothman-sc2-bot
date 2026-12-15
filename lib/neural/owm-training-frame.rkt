@@ -21,11 +21,12 @@
                   (owm-training-frame-retained r)
                   (owm-training-frame-contact-age r))
             (for/list ([v (in-flvector (owm-training-frame-x r))]) v)))
-  (format "[SCBOT_OWM_INPUT] v=1 f=~a ~a" (owm-training-frame-frame r)
+  ;; v2 uses distinct observed upgrades without feeding predictions back.
+  (format "[SCBOT_OWM_INPUT] v=2 f=~a ~a" (owm-training-frame-frame r)
           (string-join (map number->string values) ",")))
 
 (define (line->training-frame line)
-  (define m (regexp-match #px"^\\[SCBOT_OWM_INPUT\\] v=1 f=(\\d+) ([^ ]+)$" line))
+  (define m (regexp-match #px"^\\[SCBOT_OWM_INPUT\\] v=[12] f=(\\d+) ([^ ]+)$" line))
   (define nums (and m (map string->number (string-split (caddr m) "," #:trim? #f))))
   (unless (and nums (= (length nums) (+ 9 OWM-OBS-FEATURE-DIM))
                (andmap rational? nums)

@@ -104,6 +104,32 @@
 ;; =============================================================================
 (printf "\n=== Group 1: ABI Invariants & f=0 Baseline ===\n")
 
+(define (upgraded-unit id type attack armor shields)
+  (hasheq 'id id 'type type 'x 135.0 'y 146.0 'attack-upgrade-level attack
+          'armor-upgrade-level armor 'shield-upgrade-level shields))
+
+;; Exercise the numeric input used by the net, not just the display labels.
+(define (check-observed-levels name race units expected)
+  (define owm (make-opponent-world-model race))
+  (for ([frame '(4480 4928 5376)] [visible (list units (reverse units) '())])
+    (step-opponent-world-model! owm (mk-obs frame race '() '() visible))
+    (define snap (owm-belief-telemetry-snapshot owm #f frame))
+    (define row (line->training-frame (hash-ref snap 'net-input-line)))
+    (check-equal (format "net-~a-~a" name frame)
+                 (owm-training-frame-upgrades row) expected)))
+
+(check-observed-levels "infantry" 'Terran
+                       (list (upgraded-unit 41 'marine 1 1 0)
+                             (upgraded-unit 42 'marauder 1 1 0)) 2.0)
+(check-observed-levels "air-ground-shields" 'Protoss
+                       (list (upgraded-unit 51 'stalker 2 1 1)
+                             (upgraded-unit 52 'phoenix 1 0 1)) 5.0)
+(check-observed-levels "shared-carapace" 'Zerg
+                       (list (upgraded-unit 61 'roach 1 2 0)
+                             (upgraded-unit 62 'zergling 1 2 0)) 4.0)
+(check-observed-levels "unclassified" 'Terran
+                       (list (upgraded-unit 71 'scv 0 1 0)) 1.0)
+
 (let* ([owm (make-opponent-world-model 'Terran)]
        [s0 (step-opponent-world-model! owm (mk-obs 0 'Terran '() '() '()))]
        [snap0 (owm-belief-telemetry-snapshot owm #f 0)]

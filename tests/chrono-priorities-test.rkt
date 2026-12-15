@@ -7,6 +7,9 @@
 (define (chrono-target frame gateway-order #:chrono? [boosted? #f]
                        #:gate-progress [gate-progress 1.0] #:lings [lings 0]
                        #:expanding? [expanding? #f] #:gate-power? [gate-power? #t]
+                       #:placement [placement 'main] #:pylon-progress [pylon-progress 1.0]
+                       #:trace [trace #f]
+                       #:walking? [walking? #f]
                        #:enemy-expanded? [enemy-expanded? #f] #:runtime [runtime #f]
                        #:twilight [tech 0] #:energy [energy 55.0]
                        #:ranged? [ranged? #f] #:race [enemy 'Terran]
@@ -24,9 +27,16 @@
           'buffs (if buff '(281) '()) 'energy (if (eq? type 'nexus) energy 0.0)))
   (define (forward id type)
     (hash-set* (building id type 0) 'x 115.0 'y 112.0))
+  (define-values (px py gx gy)
+    (case placement
+      [(wall) (values 74.0 49.0 76.0 46.0)]
+      [(isolated) (values 41.0 40.0 76.0 46.0)]
+      [else (values 41.0 40.0 42.0 40.0)]))
   (define bases
-    (append (list (building 200 'nexus 1006) (building 201 'pylon 0)
-                  (hash-set* (building 202 'gateway gateway-order #:buff boosted?)
+    (append (list (building 200 'nexus 1006)
+                  (hash-set* (building 201 'pylon 0) 'x px 'y py 'build-progress pylon-progress)
+                  (hash-set* (building 202 'gateway gateway-order #:buff boosted?) 'x gx 'y gy
+                             'in-transit? walking?
                              'build-progress gate-progress 'powered? gate-power?)
                   (building 203 'assimilator 0))
             (if expanding?
@@ -66,8 +76,9 @@
             (if threat? (list (hash 'id 500 'type 'stalker 'x 41.0 'y 38.0 'hp 80 'shield 80))
                 (for/list ([i (in-range lings)])
                   (hash 'id (+ 501 i) 'type 'zergling 'x (+ 108.0 i) 'y 95.0 'hp 35)))))
-    (fairplay-step-result-wire-unit-commands
-     (hash-ref (step-live-bot-runtime! rt obs) 'fairplay-step-result)))
+    (define result (step-live-bot-runtime! rt obs #:skip-sexp-roundtrip? (and trace #t)))
+    (when trace (set-box! trace (hash-ref (hash-ref result 'telemetry) 'chrono-plan)))
+    (fairplay-step-result-wire-unit-commands (hash-ref result 'fairplay-step-result)))
   (for*/first ([f (in-range frame (+ frame 48) 4)]
                [cmd (in-list (commands f))]
                #:when (= 3755 (fairplay-unit-cmd-ability-id cmd)))
@@ -83,12 +94,39 @@
   (check-false (cast 2096 1.0 0 0))
   (check-equal? (cast 2160 1.0 0 916) 202))
 
+(test-case "A warping Gateway can have local Pylon coverage before it reports power"
+  (define trace (box #f))
+  (define (cast #:placement [placement 'wall] #:pylon-progress [pp 1.0] #:walking? [walking? #f]
+                #:progress [gp 0.35] #:energy [energy 50] #:enemy [enemy 'Zerg]
+                #:reverse? [rev? #f] #:runtime [rt #f])
+    (chrono-target 1424 0 #:race enemy #:core? #f #:energy energy
+                   #:gate-progress gp #:gate-power? #f #:placement placement #:trace trace
+                   #:pylon-progress pp #:walking? walking? #:reverse? rev? #:runtime rt))
+  (check-equal? (cast #:placement 'isolated) 200)
+  (check-equal? (cast #:pylon-progress 0.8) 200)
+  (check-equal? (cast #:progress 0.0) 200)
+  (check-equal? (cast #:walking? #t) 200)
+  (check-equal? (cast #:energy 100) 200)
+  (check-equal? (cast #:enemy 'Terran) 200)
+  (check-equal? (cast #:progress 1.0) 200)
+  (check-false (cast #:reverse? #t))
+  (define rt (make-live-bot-runtime #:race 'Protoss))
+  (check-false (cast #:runtime rt))
+  (check-equal? (unbox trace) '(unscouted warping-covered probe reserve-gateway))
+  (check-false (chrono-target 1792 0 #:race 'Zerg #:core? #f #:gate-progress 0.70
+                              #:placement 'wall #:gate-power? #f #:lings 4 #:runtime rt))
+  (check-equal? (chrono-target 2160 916 #:race 'Zerg #:core? #f #:placement 'wall #:runtime rt #:trace trace) 202)
+  (check-equal? (unbox trace) '(early-pool ready zealot gateway))
+  ;; A completed unpowered Gateway cannot receive a cast, even beside a Pylon.
+  (check-equal? (chrono-target 2160 916 #:race 'Zerg #:core? #f #:placement 'wall
+                               #:gate-power? #f #:lings 4) 200))
+
 (test-case "PvZ keeps one boost through the first Gateway until the rush is resolved"
   (define (opening progress #:energy [energy 55.0] #:expanding? [expanding? #f]
                    #:lings [lings 0] #:power? [power? #t])
     (chrono-target 1424 0 #:race 'Zerg #:core? #f #:energy energy
                    #:gate-progress progress #:expanding? expanding?
-                   #:lings lings #:gate-power? power?))
+                   #:lings lings #:gate-power? power? #:placement (if power? 'main 'isolated)))
   (check-equal? (opening 0.0) 200)
   (check-false (opening 0.35))
   (check-equal? (opening 0.35 #:energy 100.0) 200)

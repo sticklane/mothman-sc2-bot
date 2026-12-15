@@ -2194,16 +2194,33 @@
             (set! pairs (cons (cons ctag ttag) pairs))))
         (reverse pairs)])]))
 
+(define (gateway-in-pylon-field? fp b ready?)
+  ;; Predict power at completion only. Live power still decides cast legality.
+  (define x (hash-ref b 'x #f))
+  (define y (hash-ref b 'y #f))
+  (and (frame-perception? fp) (real? x) (real? y)
+       (fp-grid-nearest
+        (frame-perception-ally-all-grid fp)
+        (exact->inexact x) (exact->inexact y) 6.5 ; physics: Pylon field radius in tiles
+        #:pred (lambda (e)
+                 (and (eq? (fp-entry-sym e) 'pylon)
+                      (ready? (fp-entry-unit e))
+                      (not (hash-ref (fp-entry-unit e) 'in-transit? #f)))))))
+
 ;; Build orders name products (Stalker, Blink), while Chrono targets the
 ;; structure producing them. Only the front order benefits immediately.
 (define (select-playbook-chrono-target buildings hints fp frame enemy-race energy
                                        ready? order-count structure-symbol order-symbol
-                                       #:opening [opening 'normal])
+                                       #:opening [opening 'normal] #:observe [observe #f])
   (define first-product (and (pair? hints) (car hints)))
   ;; Both sampled fast-pool Zealot openings used the second cast on the
   ;; first Gateway. Before scout contact, keep one cast only while it builds.
   (define pool? (eq? opening 'early-pool))
   (define save-for-gate? #f)
+  (define gate-state 'none)
+  (define opening-gate? (memq opening '(unscouted early-pool)))
+  (define trace? (and observe (eq? enemy-race 'Zerg) (frame-perception? fp)
+                      (zero? (fp-ally-army-supply fp)) (= (fp-ally-count fp 'nexus) 1))) ; physics: one base before the first defender
   (define reserve-producer
     (case first-product
       [(void-ray) 'stargate]
@@ -2211,17 +2228,27 @@
       [else #f]))
   (define-values (best best-rank ranged-boosted? waiting-producer?)
     (for/fold ([best #f] [rank +inf.0] [boosted? #f] [waiting? #f])
-              ([b (in-list buildings)] #:when (hash-ref b 'powered? #t))
+              ([b (in-list buildings)])
+      (define powered? (hash-ref b 'powered? #t))
       (define producer? (and reserve-producer (eq? (structure-symbol b) reserve-producer)))
       (define buffs (hash-ref b 'buffs '()))
       (define active? (and (list? buffs) (or (memv 281 buffs) (memq 'chrono-boost buffs))))
+      (define ready-now? (ready? b))
+      (when (and (or opening-gate? trace?)
+                 (eq? (structure-symbol b) 'gateway)
+                 (not (hash-ref b 'in-transit? #f))
+                 (positive? (hash-ref b 'build-progress 0.0)))
+        (define state
+          (cond [ready-now? (if powered? 'ready 'offline)]
+                [powered? 'warping]
+                [(gateway-in-pylon-field? fp b ready?) 'warping-covered]
+                [else 'warping-unpowered]))
+        (unless save-for-gate? (set! gate-state state))
+        (when (and opening-gate? (memq state '(warping warping-covered)))
+          (set! save-for-gate? #t)))
       (cond
-        [(not (ready? b))
-         (when (and (memq opening '(unscouted early-pool))
-                    (eq? (structure-symbol b) 'gateway)
-                    (not (hash-ref b 'in-transit? #f))
-                    (positive? (hash-ref b 'build-progress 0.0)))
-           (set! save-for-gate? #t))
+        [(not powered?) (values best rank boosted? waiting?)]
+        [(not ready-now?)
          ;; A Gateway can spend the last cast just before the Robo finishes.
          ;; A planned foundation has no production to wait for yet.
          (values best rank boosted?
@@ -2270,7 +2297,13 @@
   (define hold-for-gate?
     (and save-for-gate? (not ranged-boosted?) best (eq? (order-symbol best) 'probe)
          (< energy (* 2 SC2-NEXUS-CHRONO-BOOST-ENERGY))))
-  (and (not hold-for-gate?) (not hold-probe?) (not hold-for-production?) best))
+  (define target (and (not hold-for-gate?) (not hold-probe?) (not hold-for-production?) best))
+  (when trace?
+    (observe (list opening gate-state (and best (order-symbol best))
+                   (cond [hold-for-gate? 'reserve-gateway]
+                         [target (structure-symbol target)]
+                         [else 'wait]))))
+  target)
 
 ;; -----------------------------------------------------------------------------
 ;; 6. Loop 64 A5 (`#1755`, Graph 20): Dynamic Phase & Situation Protoss Chrono Boost Policy

@@ -114,6 +114,7 @@
          owm-signals-enemy-air-share
          owm-signals-capital-air-share
          owm-calibrated-upgrades
+         owm-planning-upgrades
          owm-calibrated-unit-counts
          owm-recent-unit-peak-count
          owm-tech-posterior-entropy
@@ -2813,11 +2814,17 @@
          (not (memq ct '(barracks gateway warp-gate spawning-pool supply-depot pylon
                          bunker photon-cannon shield-battery spine-crawler spore-crawler
                          missile-turret creep-tumor creep-tumor-burrowed creep-tumor-queen)))))
+  ;; The same visible level can yield both a generic and a unit-specific
+  ;; symbol. Count it once before estimating spend or setting the net floor.
+  (define observed-upgrade-count
+    (if (set-empty? observed-upgs)
+        0 ; physics: no upgrade evidence
+        (set-count (distinct-upgrades observed-upgs))))
   (define raw-known-tech-upg-w-val
     (+ (* 250 (max (+ (opponent-world-model-max-atk-upg owm)
                       (opponent-world-model-max-arm-upg owm)
                       (opponent-world-model-max-shd-upg owm))
-                   (set-count observed-upgs))) ; physics: ~250 weighted value per combat upgrade
+                   observed-upgrade-count)) ; physics: ~250 weighted value per combat upgrade
        (for/sum ([r (in-hash-values known-bldgs)])
          (define ct (tracked-enemy-bldg-canon-type r))
          (cond [(eq? ct 'lair) 300] ; physics: 150M + 1.5*100G Lair morph
@@ -4855,7 +4862,7 @@
       [else 0.0])) ; physics: Tier-1 baseline
   (define seen-upgrades-net
     (max (exact->inexact upg-levels-sum)
-         (exact->inexact (set-count observed-upgs))))
+         (exact->inexact observed-upgrade-count)))
   (define recent-empty-pads-net
     (for/sum ([pd (in-list (opponent-world-model-pads owm))])
       (if (and (eq? (pad-belief-entry-state pd) 'confirmed-empty)
@@ -6470,6 +6477,21 @@
     (set-remove! upg-set 'enemy-shields-2))
   (when (set-member? upg-set 'protoss-shields-3)
     (set-remove! upg-set 'enemy-shields-3)))
+
+(define (distinct-upgrades observed [estimates '()])
+  (define result (set-copy observed))
+  (for ([u (in-list estimates)] #:when (symbol? u))
+    (set-add! result u))
+  (dedup-generic-tier1-upgrades! result)
+  result)
+
+;; Plans can use inferences, but the next frame must not see them as facts.
+(define (owm-planning-upgrades owm)
+  (define observed (opponent-world-model-observed-upgrades-set owm))
+  (define estimates (owm-calibrated-upgrades owm))
+  (if (and (set-empty? observed) (null? estimates))
+      '()
+      (sort (set->list (distinct-upgrades observed estimates)) symbol<?)))
 
 ;; L87B Calibration 4 + L87C Track 1: High-precision evidence-backed upgrade inference for telemetry.
 (define (infer-owm-telemetry-upgrades base-upgs erace frame est-bases est-gases

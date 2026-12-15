@@ -6089,8 +6089,6 @@
       (for ([u (in-list raw-eu)] #:when (symbol? u))
         (set-add! vis-enemy-upg-set u))))
   (when b-owm
-    (for ([u (in-list (owm-calibrated-upgrades b-owm))] #:when (symbol? u))
-      (set-add! vis-enemy-upg-set u))
     (for ([u (in-set vis-enemy-upg-set)])
       (set-add! (opponent-world-model-observed-upgrades-set b-owm) u))
     (when (> vis-max-atk (opponent-world-model-max-atk-upg b-owm))
@@ -6107,7 +6105,7 @@
          (exact->inexact (safe-finite-real (hash-ref owm-cap-bd 'capital-air-val 0.0) 0.0)))) ; physics: 0.0 floor
   (define clean-enemy-upgrades
     (if b-owm
-        (set->list (opponent-world-model-observed-upgrades-set b-owm))
+        (owm-planning-upgrades b-owm)
         (set->list vis-enemy-upg-set)))
   (define clean-enemy-max-atk
     (if b-owm (opponent-world-model-max-atk-upg b-owm) vis-max-atk))
@@ -6470,6 +6468,7 @@
                   [t (in-list ts)])
       t))
   (define macro-intents '())
+  (define chrono-plan #f)
   (define macro-cam-bids '())
   (define step-morphing-unit-tags (mutable-seteqv))
   (define m-out #f)
@@ -11580,7 +11579,8 @@
                     bldg-ready? bldg-order-cnt
                     (lambda (b) (fast-canonical-structure-sym (unit-type-sym b)))
                     chrono-order-symbol
-                    #:opening (hash-ref ab-decs 'chrono-opening 'normal))))
+                    #:opening (hash-ref ab-decs 'chrono-opening 'normal)
+                    #:observe (lambda (plan) (set! chrono-plan plan)))))
             (when (and rdy-nx chrono-tgt)
               (define ctx (exact->inexact (hash-ref chrono-tgt 'x base-x)))
               (define cty (exact->inexact (hash-ref chrono-tgt 'y base-y)))
@@ -17710,6 +17710,7 @@
             'enemy-capital-air-value clean-enemy-capital-air-value
             'enemy-upgrades clean-enemy-upgrades
             'enemy-upgrade-count (length clean-enemy-upgrades)
+            'chrono-plan chrono-plan
             'priority-log-line (if m-out (m2:macro-step-output-telemetry-line m-out) "")
             'goal-directive step-goal-dir
             'goal-posture-simplex step-posture-simplex

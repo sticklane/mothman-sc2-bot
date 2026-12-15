@@ -3,8 +3,10 @@
 (require json racket/file racket/list racket/set racket/path racket/string file/sha1
          "train-owm-state-net.rkt"
          "../lib/neural/owm-training-frame.rkt"
+         (only-in "../lib/neural/owm-state-net.rkt" owm-state-prediction-upgrades)
          "../lib/neural/owm-state-weights.rkt")
 (define (read-scouting in)
+  (define source #f)
   (define inputs (make-hasheqv))
   (define legacy (make-hasheqv))
   (define (save! table frame row)
@@ -14,6 +16,10 @@
     (cond
       [(string-prefix? line "[SCBOT_OWM_INPUT]")
        (define row (line->training-frame line))
+       (define version (if (string-prefix? line "[SCBOT_OWM_INPUT] v=2 ") 'recorded_v2 'recorded))
+       (when (and source (not (eq? source version)))
+         (error 'read-scouting "Mixed input versions in one log"))
+       (set! source version)
        (save! inputs (owm-training-frame-frame row) row)]
       [(string-prefix? line "[SCBOT_OWM]")
        ;; The old upg list includes inferred upgrades. Never train on that output.
@@ -23,7 +29,7 @@
               (logged-scouting (string->number (caddr m)) (string->number (cadddr m))))]))
   (define frames (if (hash-empty? inputs) legacy inputs))
   (when (hash-empty? frames) (error 'read-scouting "No observations"))
-  frames)
+  (values frames (or source 'reconstructed)))
 
 (define (load-observations path bot expected-sha)
   (unless (regexp-match? #px"^Mothman-[PTZX](?:2|C)?$" bot)
@@ -40,14 +46,40 @@
                      OWM-STATE-W2 OWM-STATE-B2 OWM-STATE-W3))
 (define heads '(6)) ; upgrade count only
 
+;; Compare the evidence available to the bot with replay labels only after
+;; prediction. A zero count before any research and a missed upgrade call
+;; for different corrections, even when both inputs contain zero upgrades.
+(define (upgrade-evidence row)
+  (define seen (owm-replay-sample-seen-upgs row))
+  (define done (owm-replay-sample-true-upgs row))
+  (cond [(> seen done) 'above_tracker]
+        [(zero? done) 'none_completed]
+        [(zero? seen) 'none_seen]
+        [(< seen done) 'partly_seen]
+        [else 'count_matches]))
+
+(define (upgrade-errors rows estimate)
+  ;; Give each game one vote as well as reporting error per logged frame.
+  (define (mean xs) (/ (apply + xs) (length xs)))
+  (define game-errors
+    (for/list ([game (in-list (group-by owm-replay-sample-game-id rows))])
+      (for/list ([row (in-list game)])
+        (abs (- (estimate row) (owm-replay-sample-true-upgs row))))))
+  (hasheq 'frame_mae (mean (append* game-errors))
+          'game_mae (mean (map mean game-errors))))
+
 (module+ main
   (require racket/cmdline)
   (define recorded-only? #f)
+  (define v2-only? #f)
   (define-values (manifest destination)
     (command-line
      #:once-each
      [("--recorded-only") "Train and score only on inputs recorded by the running bot"
                           (set! recorded-only? #t)]
+     [("--recorded-v2-only") "Exclude old upgrade counts and reconstructed observations"
+                             (set! recorded-only? #t)
+                             (set! v2-only? #t)]
      #:args (manifest destination)
      (values manifest destination)))
   (define records (call-with-input-file manifest read-json))
@@ -70,14 +102,14 @@
     (set-add! seen key)
     (define bot (hash-ref r 'bot))
     (define id (string-append "local:" key))
-    (define frames (load-observations path bot (hash-ref r 'log_sha)))
-    (define recorded? (owm-training-frame? (car (hash-values frames))))
-    (when (or recorded? (not recorded-only?))
+    (define-values (frames source) (load-observations path bot (hash-ref r 'log_sha)))
+    (when (and (or (not recorded-only?) (not (eq? source 'reconstructed)))
+               (or (not v2-only?) (eq? source 'recorded_v2)))
       (define samples (local-owm-samples path id bot opponent frames))
       (unless (pair? samples) (error 'train-local-owm "Cannot parse ~a" path))
       (hash-set! bots id bot)
       (hash-set! opponents id opponent)
-      (hash-set! sources id (if recorded? "recorded" "reconstructed"))
+      (hash-set! sources id (symbol->string source))
       (hash-update! games held? (lambda (v) (cons samples v)) '())))
   (unless (and (hash-has-key? games #t) (hash-has-key? games #f))
     (error 'train-local-owm "Need separate training and validation opponents"))
@@ -107,6 +139,19 @@
   ;; Each training opponent gets predictions from a model that never saw
   ;; that opponent. These diagnostics never include the final validation pool.
   (define opponent-of (group-label opponents))
+  (define (upgrade-report pool candidate)
+    (define source (group-label sources))
+    (define (errors rows predictor)
+      (upgrade-errors rows (compose owm-state-prediction-upgrades predictor)))
+    (for/hasheq ([subset (in-list (group-by source pool))])
+      (values (source (car subset))
+              (for/hasheq ([rows (in-list (group-by upgrade-evidence subset))])
+                (values (upgrade-evidence (car rows))
+                        (hasheq 'n (length rows)
+                                'games (length (group-by owm-replay-sample-game-id rows))
+                                'opponents (length (group-by opponent-of rows))
+                                'prior (errors rows (predict initial))
+                                'candidate (errors rows candidate)))))))
   (define folds (group-by opponent-of train))
   (define cross-validation
     (and (pair? (cdr folds))
@@ -119,6 +164,7 @@
            (define (held-pred s) ((hash-ref predictors (opponent-of s)) s))
            (hasheq 'overall (compare train held-pred)
                    'by_input_source (breakdown (group-label sources) train held-pred)
+                   'by_upgrade_evidence (upgrade-report train held-pred)
                    'by_matchup (breakdown matchup train held-pred)
                    'by_opponent (breakdown opponent-of train held-pred)))))
   (define metrics
@@ -127,6 +173,7 @@
             'held_out_opponents (sort (remove-duplicates (map (compose symbol->string opponent-of)
                                                               validation)) string<?)
             'recorded_only recorded-only?
+            'recorded_v2_only v2-only?
             'excluded_games (- (length records) (hash-count sources))
             'validation (compare validation)
             'leave_one_training_opponent_out cross-validation
@@ -134,6 +181,7 @@
             'tuned_outputs '("upgrades")
             'perspective "local bot at logged observation frames"
             'by_input_source (breakdown (group-label sources))
+            'by_upgrade_evidence (upgrade-report validation (predict next))
             'by_enemy (breakdown owm-replay-sample-enemy-race)
             'by_matchup (breakdown matchup)
             'by_bot (breakdown (group-label bots))
@@ -153,7 +201,7 @@
   (require rackunit racket/runtime-path racket/flonum)
   (define-runtime-path replay "../replays/Mothman-T-full.SC2Replay")
   (define line "[SCBOT_OWM] f=896 b=1/2 g=0/3 w=18/0 inc=0M/0G prod=() upg=() units=()\n")
-  (define frames
+  (define-values (frames legacy-source)
     (read-scouting
      (open-input-string
       (string-append line "[SCBOT_OWM] f=12096 b=2/4 g=2/5 w=48/2 prod=() upg=(a,b,a)\n"))))
@@ -173,7 +221,16 @@
   (define input-line (training-frame->line exact-row))
   (check-equal? (line->training-frame input-line) exact-row)
   (check-exn exn:fail? (lambda () (line->training-frame (string-append input-line ",1"))))
-  (define joined (read-scouting (open-input-string (string-append line input-line))))
+  (define-values (joined source) (read-scouting (open-input-string (string-append line input-line))))
+  (check-equal? legacy-source 'reconstructed)
+  (check-equal? source 'recorded_v2)
+  (define prior-line (string-replace input-line "v=2 " "v=1 "))
+  (define-values (before old-source) (read-scouting (open-input-string prior-line)))
+  (check-equal? old-source 'recorded)
+  (check-equal? before joined)
+  (check-exn #rx"Mixed input versions"
+             (lambda () (read-scouting (open-input-string (string-append prior-line "\n" input-line)))))
+  (check-exn exn:fail? (lambda () (line->training-frame (string-replace input-line "v=2 " "v=3 "))))
   (check-equal? (hash-count joined) 1)
   (define recorded (car (local-owm-samples replay "test" "Mothman-T" "zerg_roach_hydra" joined)))
   (check-equal? (owm-replay-sample-x-vec recorded) (owm-training-frame-x exact-row))
@@ -198,6 +255,17 @@
                          (values f (logged-scouting 1 1)))))
   (check-equal? (map owm-replay-sample-true-upgs pvp-rows) '(0.0 0.0 1.0 2.0))
   (check-true (andmap zero? (map owm-replay-sample-seen-upgs (take pvp-rows 2))))
+
+  (define (sample id seen done)
+    (struct-copy owm-replay-sample (car pvp-rows)
+                 [game-id id] [seen-upgs seen] [true-upgs done]))
+  (check-equal? (map upgrade-evidence
+                     (list (sample "a" 0 0) (sample "a" 0 2) (sample "a" 1 2)
+                           (sample "b" 2 2) (sample "b" 3 2)))
+                '(none_completed none_seen partly_seen count_matches above_tracker))
+  (check-equal? (upgrade-errors (list (sample "a" 0 1) (sample "a" 0 1) (sample "b" 0 4))
+                                owm-replay-sample-seen-upgs)
+                (hasheq 'frame_mae 2 'game_mae 5/2))
 
   (define tuned (train-owm-state-weights generic #:epochs 1 #:init-weights initial #:output-heads heads))
   (for ([field (list owm-net-weights-w1 owm-net-weights-w2 owm-net-weights-b1 owm-net-weights-b2)])
