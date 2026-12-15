@@ -40,6 +40,10 @@ strong{color:#ffbc86}table{border-collapse:collapse;width:100%;text-align:left;f
 </section>
 <section class="grid"><div><div class="row"><h3>Decisions</h3><select id="filter" aria-label="Filter decisions"><option>All</option><option>Below median</option><option>Concurrent</option><option>Economy</option></select></div><div id="list"></div></div><div id="detail"></div></section>
 <details id="delays"><summary>Expansion plans and construction</summary><div id="orders"></div></details>
+<details id="pressure" hidden open><summary id="pressure-count"></summary>
+<p>These problems recurred in at least three training games against other bots. Each example fell short of the median for at least three distinct pro games with the same mix of other contacts in the preceding 30 seconds. Contacts can belong to the same fight. We compare the types of contact, regardless of how many occurred.</p>
+<p>Open a game to compare worker losses on defense or kills on raids. Each game contributes its first shortfall per row. The listed drills isolate one local fight. They do not test simultaneous control.</p>
+<div class="scroll"><table><thead><tr><th>Situation</th><th>Other contacts</th><th>Games flagged / eligible</th><th>Flags in wins</th><th>Pro games for flags</th><th>Workers · bot / pro median</th><th>Available drills</th></tr></thead><tbody id="pressure-rows"></tbody></table></div></details>
 <details open><summary>Recurring issues in training games</summary>
 <p>Each bot game counts once per issue, including wins. Pro games count once across the selected decisions, even when reused. Tests use existing arena fixtures.</p>
 <div class="scroll"><table><thead><tr><th>Situation</th><th>Bot games</th><th>In wins</th><th>Distinct pro games</th><th>Examples</th><th>Tests</th></tr></thead><tbody id="issues"></tbody></table></div></details>
@@ -83,6 +87,20 @@ function evidence(e){
  return e?esc(e.games)+'<small>'+(e.recent?esc(e.recent)+' from 2025 or 2026':'2024 only')+'</small>':'Unavailable'
 }
 function link(k,p,i,label){return '<a href="#'+k+':'+p+':'+i+'">'+esc(label)+'</a>'}
+const pressureCases=new Map(), parallel=REVIEW.parallel||[]
+if(parallel.length){
+ $('pressure').hidden=false
+ $('pressure-count').textContent=parallel.length+' recurring problems under overlapping pressure'
+ $('pressure-rows').innerHTML=parallel.map(q=>{
+  const links=q.examples.map(e=>{
+   pressureCases.set(e.decision.join(':'),e)
+   return link(...e.decision,(e.win?'Win':'Game')+' · '+tm(e.tick)+' · '+e.actual+' / '+e.median)
+  })
+  const situation=[q.match,q.phase,roles[q.role],q.threat].join(' · ')
+  const tests=q.ids.length?q.ids.map(esc).join('<br>'):'None yet'
+  return '<tr><td>'+esc(situation)+'</td><td>'+esc(q.parallel.map(k=>roles[k]).join(' + '))+'</td><td>'+q.games+' / '+q.eligible+'</td><td>'+q.wins+'</td><td>'+evidence(q.evidence)+'</td><td><details><summary>Compare games</summary>'+links.join('<br>')+'</details></td><td style="overflow-wrap:anywhere">'+tests+'</td></tr>'
+ }).join('')
+}
 $('issues').innerHTML=queue.map(q=>'<tr><td>'+esc([q.match,q.phase,roles[q.role],q.role==='economy'?(q.threat==='unknown'?'worker production':q.threat):q.threat].join(' · '))+'</td><td>'+q.games+'</td><td>'+q.wins+'</td><td>'+evidence(q.evidence)+'</td><td>'+q.examples.map(([k,p,t,i,w])=>link(k,p,i,w===1?'Win':w===2?'Loss':'Other')).join(' · ')+'</td><td>'+(q.ids.length?'<details><summary>'+q.ids.length+'</summary>'+q.ids.map(esc).join('<br>')+'</details>':'Review')+'</td></tr>').join('')
 $('risk').innerHTML=Object.entries(risk.validation||{}).map(([d,m])=>'<tr>'+[d,m.games,m.n,m.baseline,m.local,m.parallel].map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')
 let current,game,rows=[],seq,split,end,page=0
@@ -155,6 +173,7 @@ function draw(){
  const metric={economy:'Workers produced',raid:'Workers killed',defend:'Workers lost',field:'Nonworker kill balance'}[c.role]
  const value=econ?a.workers:c.role==='field'?a.unit[1]-a.unit[0]:a.worker[+(c.role==='raid')]
  const predictions=risk.scores?.[key(current)+':'+i]
+ const pressure=pressureCases.get(key(current)+':'+i)
  const changed=['added','removed'].find(group=>stats.coverage?.[group]?.some(r=>r.join(':')===key(current)+':'+i))
  const issue=m.gap>0&&queue.find(q=>q.match===current[4]&&q.role===c.role&&q.threat===c.threat&&q.phase===(t<5376?'opening':'later'))
  const recent=c.parallel.map((count,j)=>count?count+' '+['home','away','field'][j]:null).filter(Boolean)
@@ -164,6 +183,7 @@ function draw(){
  const outcome=econ?'Started '+(a.starts.map(([n,x,y,t])=>tm(t)+' '+esc(n)+' at '+x+', '+y).join(' · ')||'no buildings')+'.':
  'Workers lost / killed '+a.worker.join(' / ')+' · Other units '+a.unit.join(' / ')+' · Buildings '+a.building.join(' / ')
  $('detail').innerHTML='<h3>'+esc(title(selected))+'</h3><small>'+demands+'</small><p>'+summary+'</p><small>Next '+Math.min(30,Math.floor((end-t)/22.4))+' seconds</small><b>'+metric+' '+value+'</b> '+(m.crossBuild?' · Different builds, for review only':'')+(m.recent===0?' · All examples from 2024':m.recent?' · '+m.recent+' of '+m.n+' examples from 2025 or 2026':'')+(m.gap!=null?' · Pro median '+m.median+' across '+m.n+' games'+(econ?' · '+m.expanding+' started a base':''):end<t+672?' · Incomplete window':' · No score')+'<p>'+outcome+'</p>'+
+ (pressure?'<p><strong>Same mix of other contacts</strong> · '+metric+' '+pressure.actual+' · Pro median '+pressure.median+' across '+pressure.refs.length+' games</p>'+pressure.refs.map(([k,p,t,i])=>link(k,p,i,[games.get(k+':'+p)?.[2]||'Pro',tm(t),editions.get(k)].filter(Boolean).join(' · '))).join(' · '):'')+
  (changed?'<p><strong>Using only 2025 and 2026, this result '+(changed==='added'?'falls below':'meets or beats')+' the pro median.</strong></p>':'')+
  (m.starts?.length?'<p>Pro starts in this window · '+m.starts.map(([name,count])=>esc(name)+' in '+count+' of '+m.n).join(' · ')+'</p>':'')+
  (m.buildings?'<p>Pro median buildings lost / destroyed '+m.buildings.join(' / ')+'.'+(m.static!=null?' At first contact, '+m.static+' static defenses and '+m.ready+' completed wall candidates nearby.':'')+'</p>':'')+

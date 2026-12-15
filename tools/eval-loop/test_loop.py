@@ -1,10 +1,28 @@
 import unittest
 from pathlib import Path
 
-from loop import HOME, compare, plan, read
+from loop import HOME, add_practice, compare, plan, read
 
 
 class LoopTests(unittest.TestCase):
+    def test_rotate_pressure_drills_preserving_anchor_and_general_coverage(self):
+        item = {"games": 3, "match": "TvZ", "threat": "Zergling"}
+        priority = dict(item, parallel=["field"], examples=[{"tick": 6300}])
+        items = {
+            "other": item,
+            "rare": dict(item, games=2),
+            "unknown": priority,
+            **dict.fromkeys("abcdef", priority),
+        }
+        for block, new in [(0, "bcd"), (1, "efb")]:
+            picks = {"a": ["anchor"]}
+            evidence = add_practice(picks, items.keys() - {"unknown"}, items, block)
+            self.assertEqual(set(picks), {"a", "other", *new})
+            self.assertEqual(picks.keys(), evidence.keys())
+            self.assertEqual(picks["a"], ["anchor", "parallel/TvZ/Zergling"])
+            self.assertEqual(evidence["a"]["examples"], [{"tick": 6300}])
+        self.assertEqual(len(add_practice({}, set("abcdef"), items, 0)), 4)
+
     @unittest.skipUnless(
         (HOME.parent / "bots/roster.json").is_file(), "needs local arena roster"
     )

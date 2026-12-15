@@ -27,6 +27,32 @@ def require(ok, msg):
         raise ValueError(msg)
 
 
+def add_practice(picks, ids, items, block):
+    """Rotate repeated deficits. Keep one slot for issues outside parallel play."""
+    evidence = {}
+    pools = {True: [], False: []}
+    for scenario, item in items.items():
+        if scenario not in ids or item.get("games", 0) < 3:
+            continue
+        if scenario in picks:
+            evidence[scenario] = item
+        else:
+            pools[bool(item.get("parallel"))].append(scenario)
+    priority = min(len(pools[True]), 3 if pools[False] else 4)
+    for pool, count in [(pools[True], priority), (pools[False], 4 - priority)]:
+        if not pool:
+            continue
+        start = block * count % len(pool)
+        for scenario in (pool[start:] + pool[:start])[:count]:
+            evidence[scenario] = items[scenario]
+    for scenario, item in evidence.items():
+        source = "parallel" if item.get("parallel") else "archive"
+        picks.setdefault(scenario, []).append(
+            f"{source}/{item['match']}/{item['threat']}"
+        )
+    return evidence
+
+
 def plan(repo, arena, changes, block, policy, incidents):
     catalog = read(repo / "tools/arena-scenarios.json")["scenarios"]
     cats = collections.defaultdict(list)
@@ -53,21 +79,6 @@ def plan(repo, arena, changes, block, policy, incidents):
         if item["status"] == "active":
             for key in ("scenario", "control"):
                 add(item[key], item["id"] + "/" + key)
-    # Freeze the archive evidence with the plan. Never modify a running comparison.
-    review_path = arena / "eval-loop/runtime/play/decisions/practice.json"
-    evidence = {}
-    if review_path.is_file():
-        items = list(read(review_path).items())
-        offset = (block * 4) % max(1, len(items))
-        added = 0
-        for scenario, item in items[offset:] + items[:offset]:
-            if scenario in ids and item.get("games", 0) >= 3:
-                if scenario not in picks:
-                    if added >= 4:
-                        continue
-                    added += 1
-                evidence[scenario] = item
-                add(scenario, "archive/" + item["match"] + "/" + item["threat"])
     routes = set()
     for path in changes:
         hits = [
@@ -85,6 +96,12 @@ def plan(repo, arena, changes, block, policy, incidents):
     for j in range(policy["rotating_drills"]):
         cycle, index = divmod(block * policy["rotating_drills"] + j, len(order))
         add(choose(order[index], cycle + 2), "rotation")
+    review_path = arena / "eval-loop/runtime/play/decisions/practice.json"
+    evidence = (
+        add_practice(picks, ids, read(review_path), block)
+        if review_path.is_file()
+        else {}
+    )
     roster = {r["name"]: r for r in read(arena / "bots/roster.json")}
     maps = {p.stem: p for p in (arena / "maps").glob("*.SC2Map")}
     held = policy["confirmation_opponents"]

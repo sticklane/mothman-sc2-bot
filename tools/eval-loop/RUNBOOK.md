@@ -83,6 +83,10 @@ Future targeted plans keep the original controls and rotate up to four additiona
 
 ## Review simultaneous decisions
 
+The parallel review filters the original pro examples to the same mix of defense, raid and field contacts already active within 30 seconds. It compares worker damage again when three distinct pro games remain. The table counts eligible training games against other bots and flags each game once per situation, even in wins. A contact can belong to the same fight. Follow a game link for its first shortfall and the matching pro examples.
+
+After controls and scheduled tests, the planner rotates up to three extra drills for these recurring problems and one for the rest of the archive. Either pool can fill unused slots. Each local drill isolates one engagement. Use full games to assess simultaneous control. See `replay_evidence` in the plan's `details.json` for the exact decisions and pro references behind the choice.
+
 The reviewer reads the UTC play date from each replay, including qualifiers filed under a later event year. It favors 2025 and 2026 among close tactical matches. Games from 2024 provide additional examples. Other years, unknown versions, patch 5.0.16 and starts without 12 workers per player stay out of the reference pool. See the excluded hashes and reasons in `runtime/play/players.json`.
 
 Expand the pro game count in Decisions to see how often each year contributes. Each distinct replay counts once even when many decisions use it. When at least three recent games remain, the reviewer recomputes the raid or defense median without 2024 and links any changed flags. This check keeps the original matches fixed. A change can reflect the players or maps in the sample as well as the patch. It does not alter training labels or the practice queue.

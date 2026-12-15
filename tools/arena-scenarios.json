@@ -1,6 +1,6 @@
 {
   "schema_version": 3,
-  "notes": "Real-SC2_x64 Tactics Arena 3.1 catalog (278 scenarios across 18 categories, 4 tiers, 4 scoring modes, 10 terrains, selective upgrades, pre-loaded transports, and non-combat drills) loaded by tools/sc2-tactics-arena.py.",
+  "notes": "Tactics Arena 3.1 catalog for tools/sc2-tactics-arena.py. Replay review scenarios isolate local situations using controlled unit groups.",
   "scenarios": [
     {
       "id": "sc2-real-p01-zealot-stalker-vs-bio",
@@ -17358,6 +17358,176 @@
         ]
       ],
       "max_loops": 720
+    },
+    {
+      "id": "sc2-def-rd23-pvt-marine-mineral-defense",
+      "our_race": "Protoss",
+      "enemy_race": "Terran",
+      "description": "Protect mining Probes from a Marine raid with a small home guard.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": [
+        "mineral-defense-uptime",
+        "marine-defense"
+      ],
+      "p1_units": [
+        ["probe", 16, -3.2, 0],
+        ["zealot", 2, 2.6, -1],
+        ["stalker", 2, 3, 1]
+      ],
+      "p2_units": [
+        ["marine", 8, 9.5, 0]
+      ],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd24-tvp-stalker-mineral-defense",
+      "our_race": "Terran",
+      "enemy_race": "Protoss",
+      "description": "Protect mining SCVs from Stalkers with Marines and Marauders.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": [
+        "mineral-defense-uptime",
+        "stalker-defense"
+      ],
+      "p1_units": [
+        ["scv", 16, -3.2, 0],
+        ["marine", 4, 2.6, -1],
+        ["marauder", 2, 3, 1]
+      ],
+      "p2_units": [
+        ["stalker", 4, 9.5, 0]
+      ],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd25-zvz-speedling-mineral-defense",
+      "our_race": "Zerg",
+      "enemy_race": "Zerg",
+      "description": "Keep Drones mining while Queens and Zerglings intercept a speedling runby.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": [
+        "mineral-defense-uptime",
+        "zergling-defense"
+      ],
+      "p1_upgrades": [
+        "MetabolicBoost"
+      ],
+      "p2_upgrades": [
+        "MetabolicBoost"
+      ],
+      "p1_units": [
+        ["drone", 16, -3.2, 0],
+        ["queen", 2, 2.6, -1],
+        ["zergling", 6, 3, 1]
+      ],
+      "p2_units": [
+        ["zergling", 12, 9.5, 0]
+      ],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-def-rd26-zvt-marine-mineral-defense",
+      "our_race": "Zerg",
+      "enemy_race": "Terran",
+      "description": "Protect mining Drones from a Marine raid with Queens and Zerglings.",
+      "tier": "econ-harass",
+      "category": "runby-defense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "mineral-defense",
+      "pass_net_econ_min": 540,
+      "use_main_base": true,
+      "patterns": [
+        "mineral-defense-uptime",
+        "marine-defense"
+      ],
+      "p1_upgrades": [
+        "MetabolicBoost"
+      ],
+      "p1_units": [
+        ["drone", 16, -3.2, 0],
+        ["queen", 2, 2.6, -1],
+        ["zergling", 6, 3, 1]
+      ],
+      "p2_units": [
+        ["marine", 8, 9.5, 0]
+      ],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-runby-ro26-tvp-marine-probe-raid",
+      "our_race": "Terran",
+      "enemy_race": "Protoss",
+      "description": "Send Marines past a Zealot to attack mining Probes.",
+      "tier": "econ-harass",
+      "category": "runby-offense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "worker-runby",
+      "pass_workers_killed_min": 3,
+      "use_p2_main_base": true,
+      "patterns": [
+        "worker-runby",
+        "worker-focus"
+      ],
+      "p1_units": [
+        ["marine", 6, 9.2, 0]
+      ],
+      "p2_units": [
+        ["probe", 16, -3.2, 0],
+        ["zealot", 1, 2.8, 0]
+      ],
+      "max_loops": 960
+    },
+    {
+      "id": "sc2-runby-ro27-tvz-marauder-drone-raid",
+      "our_race": "Terran",
+      "enemy_race": "Zerg",
+      "description": "Test worker targeting by a small Marauder and Marine group against mining Drones.",
+      "tier": "econ-harass",
+      "category": "runby-offense",
+      "fast_core": false,
+      "source": "replay-review",
+      "terrain": "mineral-line-harass",
+      "scoring_mode": "worker-runby",
+      "pass_workers_killed_min": 1,
+      "use_p2_main_base": true,
+      "patterns": [
+        "worker-runby",
+        "worker-focus"
+      ],
+      "p1_units": [
+        ["marauder", 2, 9.2, 0],
+        ["marine", 2, 9.2, 1.5]
+      ],
+      "p2_units": [
+        ["drone", 16, -3.2, 0],
+        ["queen", 1, 2.8, 0]
+      ],
+      "max_loops": 960
     }
   ]
 }

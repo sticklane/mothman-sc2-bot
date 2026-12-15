@@ -16,14 +16,33 @@ from replay_archive import OUTPUT, connect, scan
 from roach_review import publish_roaches
 
 DRILLS = {
+    ("PvT", "Marine"): ["sc2-def-rd23-pvt-marine-mineral-defense"],
+    ("TvP", "Stalker"): ["sc2-def-rd24-tvp-stalker-mineral-defense"],
+    ("ZvT", "Marine"): ["sc2-def-rd26-zvt-marine-mineral-defense"],
     ("PvZ", "Zergling"): [
         "sc2-real-p06-early-12pool-zealot-adept-vs-lings",
         "sc2-pvz-m02-speedling-flood-incomplete-wall-hold",
         "sc2-real-p12-12pool-probe-zealot-mineral-hold",
         "sc2-econ-e04-6ling-runby-mineral-defense",
     ],
-    ("TvZ", "Zergling"): ["sc2-real-t06-early-12pool-marines-reaper-vs-lings"],
-    ("ZvZ", "Zergling"): ["sc2-real-z12-12pool-queen-ling-drone-mineral-hold"],
+    ("TvZ", "Zergling"): [
+        "sc2-real-t06-early-12pool-marines-reaper-vs-lings",
+        "sc2-def-rd13-tvz-speedling-runby-defense",
+    ],
+    ("TvP", "Adept"): ["sc2-econ-e03-3adept-scv-mineral-defense"],
+    ("ZvT", "Hellion"): ["sc2-def-rd03-zvt-hellion-runby-defense"],
+    ("ZvT", "Banshee"): ["sc2-def-rd09-zvt-cloaked-banshee-defense"],
+    ("PvT", "Banshee"): ["sc2-def-rd10-pvt-cloaked-banshee-defense"],
+    ("TvZ", "Mutalisk"): ["sc2-def-rd11-tvz-mutalisk-harass-defense"],
+    ("PvZ", "Mutalisk"): ["sc2-def-rd12-pvz-mutalisk-harass-defense"],
+    ("TvP", "DarkTemplar"): ["sc2-def-rd15-tvp-dt-runby-defense"],
+    ("ZvP", "DarkTemplar"): ["sc2-def-rd16-zvp-dt-runby-defense"],
+    ("ZvP", "Zealot"): ["sc2-def-rd17-zvp-chargelot-runby-defense"],
+    ("TvP", "Zealot"): ["sc2-def-rd18-tvp-chargelot-runby-defense"],
+    ("ZvZ", "Zergling"): [
+        "sc2-real-z12-12pool-queen-ling-drone-mineral-hold",
+        "sc2-def-rd25-zvz-speedling-mineral-defense",
+    ],
     ("ZvT", "Reaper"): ["sc2-econ-e02-reaper-harass-mineral-defense"],
     ("PvT", "Reaper"): ["sc2-def-rd14-pvt-reaper-harass-defense"],
     ("TvP", "Oracle"): ["sc2-def-rd07-tvp-oracle-harass-defense"],
@@ -32,6 +51,15 @@ DRILLS = {
 
 
 OFFENSE = {
+    ("TvP", "Marine"): ["sc2-runby-ro26-tvp-marine-probe-raid"],
+    ("TvZ", "Marauder"): ["sc2-runby-ro27-tvz-marauder-drone-raid"],
+    ("PvZ", "Zealot"): ["sc2-runby-ro21-pvz-chargelot-runby-drones"],
+    ("PvT", "Zealot"): ["sc2-runby-ro22-pvt-chargelot-runby-scvs"],
+    ("ZvT", "Mutalisk"): ["sc2-runby-ro13-zvt-mutalisk-harass-scvs"],
+    ("ZvP", "Mutalisk"): ["sc2-runby-ro14-zvp-mutalisk-harass-probes"],
+    ("TvP", "Reaper"): ["sc2-runby-ro18-tvp-reaper-harass-probes"],
+    ("TvZ", "Banshee"): ["sc2-runby-ro11-tvz-cloaked-banshee-harass-drones"],
+    ("TvP", "Banshee"): ["sc2-runby-ro12-tvp-cloaked-banshee-harass-probes"],
     ("TvZ", "Hellion"): ["sc2-runby-ro03-tvz-hellion-runby-drones"],
     ("TvP", "Hellion"): ["sc2-runby-ro05-tvp-blueflame-hellion-runby-probes"],
     ("PvZ", "Adept"): ["sc2-runby-ro07-pvz-glaive-adept-runby-drones"],

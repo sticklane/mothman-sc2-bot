@@ -11,6 +11,7 @@ import time
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
+from statistics import median
 
 from decision_mining import connect, ingest
 from decision_pairs import compare, grade
@@ -103,6 +104,130 @@ def coverage(db):
     }
 
 
+def drill_ids(templates, match, role, threat, phase):
+    """Only route the observed side of a fight to a compatible fixture."""
+    routes = {"defend": DRILLS, "raid": OFFENSE}.get(role, {})
+    for name in routes.get((match, threat), []):
+        if name not in templates:
+            continue
+        if phase == "later" and ("12pool" in name or "wall" in name):
+            continue
+        if phase == "opening" and name in (
+            "sc2-def-rd13-tvz-speedling-runby-defense",
+            "sc2-def-rd25-zvz-speedling-mineral-defense",
+        ):
+            continue
+        spec = templates[name]
+        if (
+            "our_race" in spec
+            and match != spec["our_race"][0] + "v" + spec["enemy_race"][0]
+        ):
+            continue
+        yield name
+
+
+def pressure_groups(db, templates):
+    """Regrade complete loop attacks against peers with the same other contacts."""
+    years = reference_years(db)
+    groups = defaultdict(dict)
+    eligible = defaultdict(set)
+    rows = db.execute("""select sha,side,seq,tick,matchup,role,threat,result,context,outcome,refs
+        from games join sides using(sha) join cases using(sha,side) join pairs using(sha,side,seq)
+        where source='loop' and split='train' and bot and complete and gap is not null
+        and role in ('defend','raid')
+        and not exists (select 1 from sides s where s.sha=games.sha and s.side!=sides.side and s.bot)
+        order by modified desc,sha,tick,seq""")
+
+    def pressure(context):
+        return tuple(
+            k
+            for k, n in zip(
+                ("defend", "raid", "field"),
+                json.loads(context)["parallel"],
+                strict=True,
+            )
+            if n
+        )
+
+    for sha, side, seq, t, match, role, threat, result, ctx, outcome, refs in rows:
+        other = pressure(ctx)
+        if not other:
+            continue
+        # Include ties and better results here. Removing irrelevant peers
+        # can reveal a deficit as well as clear a false alarm.
+        peers = {}
+        index = int(role == "raid")
+        for ref in json.loads(refs):
+            key, player, tick, pos = ref
+            if key not in years or key in peers:
+                continue
+            peer = db.execute(
+                """select context,outcome from cases join sides using(sha,side)
+                where sha=? and side=? and seq=? and tick=? and matchup=? and role=? and threat=?
+                and complete""",
+                (key, player, pos, tick, match, role, threat),
+            ).fetchone()
+            if peer and pressure(peer[0]) == other:
+                peers[key] = (ref, json.loads(peer[1])["worker"][index])
+        if len(peers) < 3:
+            continue
+        typical = median(y for _, y in peers.values())
+        actual = json.loads(outcome)["worker"][index]
+        gap = (typical - actual) if index else (actual - typical)
+        phase = "opening" if t < 240 * FPS else "later"
+        group = match, role, threat, phase, other
+        eligible[group].add(sha)
+        if gap <= 0:
+            continue
+        groups[group].setdefault(
+            sha,
+            {
+                "decision": [sha, side, seq],
+                "tick": t,
+                "win": result == 1,
+                "actual": actual,
+                "median": typical,
+                "refs": [p for p, _ in peers.values()],
+            },
+        )
+
+    issues = []
+    for (match, role, threat, phase, other), games in groups.items():
+        if len(games) < 3:
+            continue
+        refs = {p[0] for row in games.values() for p in row["refs"]}
+        examples = sorted(games.values(), key=lambda row: not row["win"])
+        issues.append(
+            {
+                "match": match,
+                "role": role,
+                "threat": threat,
+                "phase": phase,
+                "parallel": list(other),
+                "eligible": len(eligible[match, role, threat, phase, other]),
+                "games": len(games),
+                "wins": sum(r["win"] for r in examples),
+                "evidence": {
+                    "games": len(refs),
+                    "recent": sum(years[k] >= 2025 for k in refs),
+                },
+                "ids": list(drill_ids(templates, match, role, threat, phase)),
+                "examples": examples,
+            }
+        )
+    return sorted(
+        issues,
+        key=lambda q: (
+            -q["games"],
+            q["match"],
+            q["role"],
+            q["threat"],
+            q["phase"],
+            q["parallel"],
+        ),
+    )
+
+
 def practice(db, folder, catalog):
     # One vote per game. Holdouts, self-play and incomplete windows cannot vote.
     rows = db.execute("""select sha,side,seq,tick,matchup,role,threat,result,gap,refs
@@ -121,12 +246,24 @@ def practice(db, folder, catalog):
     picks = {}
     years = reference_years(db)
     templates = {s["id"]: s for s in json.loads(catalog.read_text())["scenarios"]}
+    concurrent = pressure_groups(db, templates)
+    for issue in concurrent:
+        first = issue["examples"][0]
+        for name in issue["ids"]:
+            picks.setdefault(
+                name,
+                {
+                    **issue,
+                    "example": [*first["decision"][:2], first["tick"]],
+                    "refs": first["refs"],
+                },
+            )
+    save(folder / "parallel.json", encode(concurrent))
     for (match, role, threat, phase), games in sorted(
         groups.items(), key=lambda x: -len(x[1])
     ):
         if len(games) < 3:
             continue
-        routes = {"defend": DRILLS, "raid": OFFENSE}.get(role, {})
         ids = []
         examples = []
         distinct = {ref[0] for v in games.values() for ref in json.loads(v[6])}
@@ -138,17 +275,14 @@ def practice(db, folder, catalog):
             case = next((v for v in games.values() if (v[4] == 1) == win), None)
             if case:
                 examples.append([*case[:6], json.loads(case[6])])
-        for name in routes.get((match, threat), []):
-            if name not in templates:
-                continue
-            if phase == "later" and ("12pool" in name or "wall" in name):
-                continue
+        for name in drill_ids(templates, match, role, threat, phase):
             ids.append(name)
             picks.setdefault(
                 name,
                 {
                     "games": len(games),
                     "match": match,
+                    "role": role,
                     "threat": threat,
                     "phase": phase,
                     "example": examples[0][:3],
@@ -329,7 +463,15 @@ def refresh_locked(out, folder, force=False):
             save(
                 folder / "review.js",
                 "const REVIEW="
-                + encode({"queue": queue, "logs": logs, "stats": stats, "risk": risk}),
+                + encode(
+                    {
+                        "queue": queue,
+                        "logs": logs,
+                        "stats": stats,
+                        "risk": risk,
+                        "parallel": json.loads((folder / "parallel.json").read_text()),
+                    }
+                ),
             )
             save(inputs, stamp)
             print(stats, risk.get("validation"), flush=True)

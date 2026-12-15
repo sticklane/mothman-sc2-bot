@@ -6,7 +6,14 @@ from pathlib import Path
 import decision_mining as mining
 import replay_archive
 from decision_pairs import References, compare, distance, grade
-from decision_review import coverage, expansion_delays, practice
+from decision_review import (
+    CATALOG,
+    coverage,
+    drill_ids,
+    expansion_delays,
+    practice,
+    pressure_groups,
+)
 from decision_risk import FEATURES, examples, features, predict
 from play_review import encode
 from situations import WINDOW
@@ -54,6 +61,86 @@ def records(g):
 
 
 class Decisions(unittest.TestCase):
+    def test_pressure_group_regrades_each_side_once_per_training_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            db = mining.connect(folder)
+            self.addCleanup(db.close)
+            db.execute("create table pairs(sha,side,seq,n,gap,refs)")
+            refs = [[name, 1, 6000, 1] for name in "aabcdev"]
+            for name in "abcdev12345":
+                bot = name.isdigit()
+                source = "loop" if bot else "pro"
+                split = "validation" if name == "v" else "train"
+                db.execute(
+                    "insert into games values(?,'',?,?,0,'',9000,'')",
+                    (name, source, split),
+                )
+                db.execute(
+                    "insert into game_builds values(?,1,?)",
+                    (name, 2025 if name == "a" else 2024),
+                )
+                db.execute(
+                    "insert into sides values(?,1,'','TvZ',?,?)",
+                    (name, 1 if name == "2" else 2, bot),
+                )
+                ctx = encode({"parallel": [0, int(name == "d"), 1 if bot else 2]})
+                damage = 1 if name in "abc5" else 3 if bot else 8
+                for seq in (1, 2):
+                    db.execute(
+                        "insert into cases values(?,1,?,6000,0,0,'defend','Zergling',?,?,?)",
+                        (
+                            name,
+                            seq,
+                            name != "e",
+                            ctx,
+                            encode(
+                                {"worker": [damage, 4 - damage if damage <= 4 else 0]}
+                            ),
+                        ),
+                    )
+                    if bot:
+                        db.execute(
+                            "insert into pairs values(?,1,?,7,0,?)",
+                            (name, seq, encode(refs)),
+                        )
+            db.execute("insert into sides values('4',2,'','ZvT',2,1)")
+            practice(db, folder, CATALOG)
+            picks = json.loads((folder / "practice.json").read_text())
+            self.assertEqual(list(picks), ["sc2-def-rd13-tvz-speedling-runby-defense"])
+            issue = next(iter(picks.values()))
+            self.assertEqual(issue["eligible"], 4)
+            self.assertEqual(
+                (issue["games"], issue["wins"], issue["parallel"]), (3, 1, ["field"])
+            )
+            self.assertEqual(issue["evidence"], {"games": 3, "recent": 1})
+            self.assertEqual(issue["examples"][0]["decision"], ["2", 1, 1])
+            self.assertEqual(issue["refs"], [refs[0], refs[2], refs[3]])
+            db.execute("update cases set role='raid',threat='Marauder'")
+            raid = pressure_groups(db, {})[0]["examples"][0]
+            self.assertEqual((raid["actual"], raid["median"]), (1, 3))
+            db.execute("update games set split='validation' where sha='2'")
+            self.assertFalse(pressure_groups(db, {}))
+            db.execute("update games set split='train' where sha='2'")
+            db.execute("update cases set complete=0 where sha='b'")
+            self.assertFalse(pressure_groups(db, {}))
+
+    def test_route_only_compatible_drills(self):
+        catalog = {s["id"]: s for s in json.loads(CATALOG.read_text())["scenarios"]}
+
+        def routes(role, threat, phase):
+            return list(drill_ids(catalog, "TvZ", role, threat, phase))
+
+        self.assertEqual(
+            routes("defend", "Zergling", "opening"),
+            ["sc2-real-t06-early-12pool-marines-reaper-vs-lings"],
+        )
+        self.assertFalse(routes("defend", "Marauder", "later"))
+        self.assertEqual(
+            routes("raid", "Marauder", "later"),
+            ["sc2-runby-ro27-tvz-marauder-drone-raid"],
+        )
+
     def test_dead_attacker_is_not_an_active_raid_or_a_scout_label(self):
         g = game()
         g["positions"] = [[1201, 1, "Zealot", 21, 20, 1]]
