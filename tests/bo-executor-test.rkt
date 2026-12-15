@@ -1929,6 +1929,52 @@
   (check-true (orders-have-sym? (macro-step-output-orders out-cyc-sup) 'supply-depot)
               "W69-P1-4 (#5191532): tight 66/71 post-bailout headroom immediately builds Supply Depot"))
 
+(test-case "Early Pool recovery needs mobile cover for the natural between waves"
+  (define owm (make-opponent-world-model 'Zerg))
+  (define (observe f buildings lings)
+    (step-opponent-world-model!
+     owm (hasheq 'frame f 'enemy-race 'Zerg 'base-x 124.5 'base-y 48.5
+                 'natural-x 105.5 'natural-y 62.5 'enemy-x 124.0 'enemy-y 159.0
+                 'enemy-exp-x 100.0 'enemy-exp-y 145.0
+                 'ally-units (list (mk-fp-unit 9 'probe 124.0 48.0))
+                 'enemy-units lings 'enemy-buildings buildings)))
+  (void (observe 1612 (list (mk-fp-unit 200 'hatchery 124.0 159.0)
+                            (mk-fp-unit 201 'spawning-pool 123.0 165.0)) '()))
+  (void (observe 2650 '() (for/list ([i (in-range 6)])
+                            (mk-fp-unit (+ 100 i) 'zergling 117.0 62.0))))
+  (define threat (observe 3720 '() '()))
+  (check-true (owm-early-pool-latched? threat))
+  (define ready (hasheq 'nexus 1 'pylon 2 'gateway 1 'assimilator 1 'forge 1
+                        'photon-cannon 1 'cybernetics-core 1))
+  (define (recover bank guards [belief threat])
+    (define used (+ 22 (* 2 (length guards))))
+    (define fp
+      (build-frame-perception
+       3720 (append (for/list ([i (in-range 22)]) (mk-fp-unit (+ 10 i) 'probe 124.0 44.0))
+                    (for/list ([y guards] [i (in-naturals 70)]) (mk-fp-unit i 'zealot 120.0 y)))
+       (list (mk-fp-unit 1 'nexus 124.5 48.5) (mk-fp-unit 2 'pylon 121.0 58.0)
+             (mk-fp-unit 3 'gateway 116.5 58.5) (mk-fp-unit 4 'assimilator 131.5 51.5)
+             (mk-fp-unit 5 'cybernetics-core 120.5 61.5) (mk-fp-unit 6 'forge 126.5 59.5)
+             (mk-fp-unit 7 'photon-cannon 122.0 54.0) (mk-fp-unit 8 'pylon 126.0 54.0))
+       '() '() #:race 'Protoss #:minerals bank #:vespene 70 #:supply-used used #:supply-cap 31))
+    (step-macro-engine!
+     (make-macro-engine-state)
+     (mk-bo-step-input
+      #:frame 3720 #:enemy-race 'Zerg #:minerals bank #:gas 70 #:supply-used used #:supply-cap 31
+      #:mineral-harvesters 19 #:gas-harvesters 3 #:ready-bldgs ready #:total-bldgs ready
+      #:open-slots (hasheq 'worker 16 'gateway 1 'townhall-any 1)
+      #:units (hasheq 'probe 22 'zealot (length guards)) #:perception fp #:owm belief
+      #:anchors-xy (hasheq 'main (cons 124.5 48.5) 'natural (cons 105.5 62.5)))))
+  (define (expanding? out)
+    (or (orders-have-sym? (macro-step-output-orders out) 'nexus)
+        (for/or ([rv (macro-step-output-reservations out)])
+          (eq? (ledger-request-id (ledger-reservation-req rv)) 'nexus))))
+  (for ([bank '(325 800)])
+    (check-false (expanding? (recover bank '())))
+    (check-false (expanding? (recover bank '(54.0 140.0))))
+    (check-true (expanding? (recover bank '(54.0 55.0))))
+    (check-true (expanding? (recover bank '() #f)))))
+
 (test-case "A Forge opening can defend home against an early Zergling wave before a Gateway is ready"
   (define pb (lookup-playbook-by-id 'pvz-cannon-rush))
   (define main (cons 124.0 48.0))

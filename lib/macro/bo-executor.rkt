@@ -2680,6 +2680,20 @@
          (<= frame BO-EARLY-POOL-2BASE-MAX-FR)
          (>= e-ling-grad 4) ; pro-data: early Pool threshold used by the scout signals
          (= (bo-eval-world-total-bases world) 1)))
+  ;; Between Zergling waves the main can look safe while the natural is
+  ;; exposed. Both the recovery build and the expansion governor can request
+  ;; a Nexus. Decline both orders and savings on this step only.
+  (define hold-exposed-natural?
+    (and (eq? race 'Protoss) (eq? enemy-race 'Zerg)
+         (= (bo-eval-world-ready-bases world) 1)
+         (= (bo-eval-world-total-bases world) 1)
+         (owm-control-signals-early-pool-latched? sig)
+         (positive? (owm-control-signals-inferred-proxy-rush-floor sig))
+         (positive? e-ling-grad)
+         (frame-perception? fp)
+         (< (fp-inner-home-ally-combat-count fp anchors-bo) 2))) ; governor-param: one guard for the wall and one for the builder
+  (when hold-exposed-natural?
+    (ledger-add-step-refusal! ledger 'nexus))
   (define pending-steps (bo-front-result-frontier-steps raw-front))
   (define eff-frontier-steps
     (cond
@@ -3357,6 +3371,7 @@
         (define avail-s-pr (resource-ledger-avail-supply ledger))
         (define hold-nat-sprint-pr?
           (and (< tot-pbases0 2)
+               (not hold-exposed-natural?)
                (not (eq? eff-forced-posture 'defend-rush))
                (>= avail-m-pr 300))) ; physics: >= 300M on 1 base sprints directly into 400M Natural Nexus
         (when (and (> open-nx-pr 0)

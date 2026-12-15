@@ -91,7 +91,7 @@ def sims(lane, snaps, out):
 
 
 def attack_recheck(path, prior, identity, remaining):
-    """Retry one regression only if the same game is still in the active pool."""
+    """Prefer a regression, then an early loss shared by both versions."""
     if not prior or not any(
         k.startswith(("lib/", "builds/", "bots/", "data/", "compiler/"))
         and prior.get(k) != identity.get(k)
@@ -106,15 +106,40 @@ def attack_recheck(path, prior, identity, remaining):
         (path / arm / "summary.json").is_file() for arm in ("baseline", "candidate")
     ):
         return None
-    pairs = reviewed_pairs(path, read(path / "comparison.json")).get("pairs", [])
-    fixtures = read(path / "fixtures.json")["matches"]
+    docs = {arm: read(path / arm / "summary.json") for arm in ("baseline", "candidate")}
+    pairs = reviewed_pairs(path, read(path / "comparison.json"), docs).get("pairs", [])
+    manifest = read(path / "fixtures.json")
+    fixtures = manifest["matches"]
+
+    def key(row):
+        return tuple(row[k] for k in ("bot", "opponent", "map", "random_seed"))
+
+    eligible = {key(row): row for row in remaining if row in fixtures}
     for pair in sorted(pairs, key=lambda p: p["delta"]):
         if pair["delta"] >= 0:
             break
-        for row in remaining:
-            key = [row[k] for k in ("bot", "opponent", "map", "random_seed")]
-            if key == pair["fixture"] and row in fixtures:
-                return {"run": path.name, "match": row}
+        row = eligible.get(tuple(pair["fixture"]))
+        if row:
+            return {"run": path.name, "match": row}
+
+    # A zero delta can hide two losses. Only repeat a regular fixture, so a
+    # bonus loss cannot keep taking the slot after every gameplay edit.
+    def losses(arm):
+        return {
+            tuple(m.get(k) for k in ("bot1", "bot2", "map", "random_seed")): m["game_steps"]
+            for m in docs[arm].get("matches", [])
+            if m.get("raw_result") == "Player2Win"
+            and type(m.get("game_steps")) is int
+            and m["game_steps"] > 0
+        }
+
+    old, new = losses("baseline"), losses("candidate")
+    unchanged = {tuple(p["fixture"]) for p in pairs if p["delta"] == 0}
+    regular = {key(r) for r in fixtures[:ATTACK_BATCH]}
+    shared = unchanged & regular & eligible.keys() & old.keys() & new.keys()
+    if shared:
+        first = min(shared, key=lambda k: (new[k], k))
+        return {"run": path.name, "match": eligible[first], "reason": "shared-loss"}
     return None
 
 

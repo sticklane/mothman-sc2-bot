@@ -20,7 +20,7 @@ SC2 checks the local arena image and existing SC2 containers every two minutes w
 
 Each attack batch keeps the two openings attempted least recently. The third slot goes to a changed opening when possible. The planner compares each profile in builds/cheese with its snapshot from the last completed attack batch that used it. It records those runs in the attack plan under `rotation.changed_since`. A missing snapshot leaves the opening in normal rotation. Check comparison.json for valid pairs before evaluating a change. An attempted game can still be invalid.
 
-After a gameplay change the first attack batch can include one extra pair from the most recent completed batch. The planner picks the largest valid score drop still in the active schedule with the same build, opponent, map and seed. It skips games already due in that batch. The recheck field in fixtures.json identifies the previous run. Treat this repeat as a diagnostic when reviewing results. It does not advance the rotation or count as independent confirmation.
+After a gameplay change the first attack batch can include one extra pair from the most recent completed batch. The planner picks the largest valid score drop still in the active schedule with the same build, opponent, map and seed. If there is no eligible drop, it retries the shortest candidate loss that both versions lost in the regular rotation. It skips games already due in that batch. The recheck field in fixtures.json identifies the previous run. Treat this repeat as a diagnostic when reviewing results. It does not advance the rotation or count as independent confirmation.
 
 ## Dashboard and tournament downloads
 

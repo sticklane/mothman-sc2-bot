@@ -303,6 +303,42 @@ class SchedulerTests(unittest.TestCase):
             self.assertNotIn("recheck", meta)
             self.assertEqual(chunk(following, 3, 3), rows[:3])
 
+    def test_attack_retry_can_revisit_a_shared_loss_without_repeating_a_bonus(self):
+        from pair import attack_recheck
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = [
+                dict(bot="P", opponent="Z", map="m", random_seed=i, cheese_profile=str(i))
+                for i in range(4)
+            ]
+            save(root / "fixtures.json", {"matches": rows, "recheck": "prior"})
+            pairs = [{"fixture": ["P", "Z", "m", i], "delta": 0} for i in range(4)]
+            save(root / "comparison.json", {"pairs": pairs, "missing_or_invalid": []})
+            games = [
+                dict(bot1="P", bot2="Z", map="m", random_seed=i,
+                     raw_result="Player2Win", game_steps=steps)
+                for i, steps in enumerate([6000, 3000, 2000, 1000])
+            ]
+            for arm in ("baseline", "candidate"):
+                (root / arm).mkdir()
+                save(root / arm / "summary.json", {"matches": games})
+
+            def retry(remaining):
+                return attack_recheck(root, {"lib/x": "a"}, {"lib/x": "b"}, remaining)
+
+            self.assertEqual(retry(rows)["match"], rows[2])
+            self.assertEqual(retry(rows)["reason"], "shared-loss")
+            self.assertIsNone(retry(rows[3:]))
+            games[2]["raw_result"] = "Player1Win"
+            save(root / "baseline/summary.json", {"matches": games})
+            self.assertEqual(retry(rows)["match"], rows[1])
+            pairs[0]["delta"] = -1
+            save(root / "comparison.json", {"pairs": pairs, "missing_or_invalid": []})
+            self.assertEqual(retry(rows)["match"], rows[0])
+            save(root / "comparison.json", {"pairs": pairs[:1], "missing_or_invalid": []})
+            self.assertIsNone(retry(rows[1:]))
+
     def test_attack_rotation_retains_old_games_when_snapshots_expire(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
