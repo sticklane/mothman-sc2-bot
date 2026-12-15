@@ -498,7 +498,7 @@
   ([dx : Float]
    [dy : Float]
    [dz : Float]
-   [z-lo : Float]
+   [passenger : Integer]
    [frame : Integer])
   #:transparent)
 
@@ -1308,7 +1308,8 @@
    [geff-r2 : Float]
    [adps>0? : Boolean]
    [aeff-r : Float]
-   [aeff-r2 : Float]))
+   [aeff-r2 : Float]
+   [landing-aa-range : Float]))
 
 (struct tr-save-cand
   ([u : Any]
@@ -1344,7 +1345,16 @@
                   (u-y e)
                   (not (memq et '(larva egg observer overlord changeling)))
                   (> gdps 0.0) grng (* grng grng)
-                  (> adps 0.0) arng (* arng arng))))
+                  (> adps 0.0) arng (* arng arng)
+                  ;; The transport radius depends on which hull is landing.
+                  (if (and (> adps 0.0) (u-completed? e)
+                           (or (static-aa-structure-sym? et)
+                               (and (not (eq? (dyn-hash-ref e 'snapshot? #f) #t))
+                                    (equal? (dyn-hash-ref e 'display-type 1) 1)))
+                           (not (eq? (dyn-hash-ref e 'hallucination? #f) #t)))
+                      (+ (safe-finite-real (hash-ref stats 'air-range (lambda () 0.0)) 0.0)
+                         (unit-collision-radius et))
+                      0.0))))
 
 ;; Counts living enemy attackers currently within effective weapon reach of unit `u`.
 (: count-attackers-in-range (-> Any (Listof Any) Integer))
@@ -3675,20 +3685,31 @@
   (define latch-ht (and tr (get-cliff-shuttle-dest-ht tr)))
   (define existing-latch
     (and latch-ht (hash-ref latch-ht tr-tag (lambda () #f))))
-  (when (and latch-ht existing-latch (= cargo-used 0) (null? eligible-low-allies))
-    (hash-remove! latch-ht tr-tag))
+  (define threats (or (current-fleet-enemy-recs) (build-fleet-enemy-recs enemy-units)))
+  (define radius (unit-collision-radius tr-sym))
+  (define (covered? [x : Float] [y : Float]) : Boolean
+    (for/or : Boolean ([e (in-list threats)] #:when (> (tr-enemy-rec-landing-aa-range e) 0.0))
+      (<= (+ (sqr (- x (tr-enemy-rec-x e))) (sqr (- y (tr-enemy-rec-y e))))
+          (sqr (+ radius (tr-enemy-rec-landing-aa-range e))))))
   (cond
-    ;; Mid-ferry persistence: once low-ground units board (`cargo-used > 0`), finish ferrying to the latched upper lip!
-    [(and existing-latch
-          (> cargo-used 0)
-          (<= (- current-frame (cliff-shuttle-latch-frame existing-latch)) 300) ; governor-param: 300f max cliff ferry latch
-          (not (point-in-danger-zones? (cliff-shuttle-latch-dx existing-latch)
-                                       (cliff-shuttle-latch-dy existing-latch)
-                                       zones 0.75)))
-     (vector (cliff-shuttle-latch-dx existing-latch)
-             (cliff-shuttle-latch-dy existing-latch)
-             (cliff-shuttle-latch-dz existing-latch))]
+    ;; A loaded transport may be rescuing wounded units or executing a raid.
+    ;; Continue only a ferry we started, while its landing site stays clear.
+    [(> cargo-used 0)
+     (and existing-latch
+          (let ([x (cliff-shuttle-latch-dx existing-latch)]
+                [y (cliff-shuttle-latch-dy existing-latch)]
+                [passengers (extract-passenger-tags tr-u)])
+            (cond
+              [(or (> (- current-frame (cliff-shuttle-latch-frame existing-latch)) 300) ; governor-param: original ferry timeout
+                   (and (pair? passengers)
+                        (not (memv (cliff-shuttle-latch-passenger existing-latch) passengers)))
+                   (point-in-danger-zones? x y zones 0.75)
+                   (covered? x y))
+               (when latch-ht (hash-remove! latch-ht tr-tag))
+               #f]
+              [else (vector x y (cliff-shuttle-latch-dz existing-latch))])))]
     [else
+     (when latch-ht (hash-remove! latch-ht tr-tag))
      (define min-low-z : (Option Float)
        (for/fold ([mz : (Option Float) #f])
                  ([u (in-list eligible-low-allies)])
@@ -3702,23 +3723,10 @@
                                (and uz (<= (abs (- uz min-low-z)) 0.65))))
              u)
            '()))
-     (define fallback-z-lo : (Option Float)
-       (cond
-         [min-low-z min-low-z]
-         [(> cargo-used 0)
-          (or (and existing-latch (cliff-shuttle-latch-z-lo existing-latch))
-              (for/fold ([mz : (Option Float) #f])
-                        ([u (in-list ally-units)]
-                         #:when (and (u-alive? u) (not (u-flying? u)) (not (u-structure? u))
-                                     (<= (dist-2d tx ty (u-x u) (u-y u)) 24.0)))
-                (define uz (cliff-unit-terrain-z u flyer-z-off))
-                (if uz (if mz (min mz uz) uz) mz)))]
-         [else #f]))
      ;; Do not hijack an empty Warp Prism actively doing same-elevation weapon-backswing juggling!
      (define same-tier-backswing-fight? : Boolean
-       (and (= cargo-used 0)
-            (eq? tr-sym 'warp-prism)
-            fallback-z-lo
+       (and (eq? tr-sym 'warp-prism)
+            min-low-z
             (for/or : Boolean ([u (in-list low-squad)])
               (and (memq (exact-unit-type u) '(immortal archon colossus))
                    (<= (dist-2d tx ty (u-x u) (u-y u)) WARP-PRISM-PICKUP-RANGE)
@@ -3727,11 +3735,11 @@
                      (define ez (cliff-unit-terrain-z e flyer-z-off))
                      (and (u-alive? e)
                           (<= (dist-2d (u-x u) (u-y u) (u-x e) (u-y e)) 9.5)
-                          (or (not ez) (< (abs (- ez (or fallback-z-lo 0.0))) 1.0))))))))
+                          (or (not ez) (< (abs (- ez (or min-low-z 0.0))) 1.0))))))))
      (cond
-       [(or (not fallback-z-lo) same-tier-backswing-fight?) #f]
+       [(or (not min-low-z) same-tier-backswing-fight?) #f]
        [else
-        (define z-lo fallback-z-lo)
+        (define z-lo min-low-z)
         (define-values (gx gy)
           (if (pair? low-squad)
               (let ([n (exact->inexact (length low-squad))])
@@ -3752,12 +3760,8 @@
                                 (<= (dist-2d lx ly (u-x b) (u-y b)) 16.0)))
                          (not (for/or : Boolean ([e (in-list enemy-units)])
                                 (and (u-alive? e) (<= (dist-2d lx ly (u-x e) (u-y e)) 24.0))))))
-               ;; Zero completed enemy static AA covering the cliff lip (`<= 7.2t`)
-               (not (for/or : Boolean ([e (in-list enemy-units)])
-                      (and (u-alive? e)
-                           (u-completed? e)
-                           (memq (exact-unit-type e) '(missile-turret spore-crawler photon-cannon))
-                           (<= (dist-2d lx ly (u-x e) (u-y e)) 7.2))))
+               ;; Check mobile defenders as well as static air defense.
+               (not (covered? lx ly))
                ;; Undefended (`0` upper defenders) or locally winnable flank (`<= squad-cnt + 1`)
                (<= (for/sum : Integer ([e (in-list enemy-units)]
                                        #:when (let ([ez (cliff-unit-terrain-z e flyer-z-off)])
@@ -3992,16 +3996,10 @@
               (> d-dest 2.2)
               (<= (dist-2d tx ty (u-x (car ground-cands)) (u-y (car ground-cands)))
                   (+ p-range 1.2))))
-       (define z-lo-latch : Float
-         (if (pair? ground-cands)
-             (or (cliff-unit-terrain-z (car ground-cands) flyer-z-off) (- dz-f 2.0))
-             (- dz-f 2.0)))
        (define dir : (Option transport-directive)
          (cond
            [(and (eq? tr-sym 'warp-prism-phasing)
                  (or (> cargo-used 0) (pair? ground-cands)))
-            (when latch-ht
-              (hash-set! latch-ht tr-tag (cliff-shuttle-latch dx-f dy-f dz-f z-lo-latch current-frame)))
             (transport-directive tr-tag tr-sym 'morph-warp-prism-transport
                                  'morph-warp-prism-transport MORPH-WARP-PRISM-TRANSPORT-ABILITY-ID
                                  tr-tag '() tx ty 'cliff-ladder-unphase)]
@@ -4018,8 +4016,7 @@
                (transport-directive tr-tag tr-sym 'transport-drop-point (transport-unload-ability-sym tr-sym)
                                     unload-ab 0 ptags dx-f dy-f 'cliff-ladder-unload)]
               [else
-               (when latch-ht
-                 (hash-set! latch-ht tr-tag (cliff-shuttle-latch dx-f dy-f dz-f z-lo-latch current-frame)))
+               ;; Keep the original pickup frame across repeated movement orders.
                (transport-directive tr-tag tr-sym 'move-to-drop 'move 16
                                     tr-tag ptags dx-f dy-f 'cliff-ladder-transit-plateau)])]
            ;; Empty or partially loaded with eligible ground allies waiting at `z_lo` -> scoop them!
@@ -4029,10 +4026,12 @@
             (define ux (u-x u))
             (define uy (u-y u))
             (hash-set! claimed-units uid #t)
-            (when latch-ht
-              (hash-set! latch-ht tr-tag (cliff-shuttle-latch dx-f dy-f dz-f z-lo-latch current-frame)))
             (if (<= (dist-2d tx ty ux uy) p-range)
                 (begin
+                  ;; A move to a pickup site does not establish cargo ownership.
+                  ;; Keep the first passenger and departure time across extra loads.
+                  (when (and latch-ht (zero? cargo-used))
+                    (hash-set! latch-ht tr-tag (cliff-shuttle-latch dx-f dy-f dz-f uid current-frame)))
                   (when tr
                     (transport-tracker-record-pickup! tr tr-tag uid current-frame)
                     (transport-tracker-record-load! tr tr-tag current-frame))
