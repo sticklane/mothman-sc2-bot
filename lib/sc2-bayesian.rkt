@@ -576,6 +576,7 @@
          #:home-production-count Any
          #:expected-home-production Any
          #:enemy-natural-taken? Any
+         #:enemy-natural-verified-empty? Any
          #:scouted-enemy-main? Any
          #:enemy-gas-count Any
          #:frame Any
@@ -591,6 +592,7 @@
          #:home-production-count [raw-home-prod 1]
          #:expected-home-production [raw-exp-prod 1]
          #:enemy-natural-taken? [nat-taken? #f]
+         #:enemy-natural-verified-empty? [nat-empty? #f]
          #:scouted-enemy-main? [scouted-main? #f]
          #:enemy-gas-count [raw-gas-cnt 1]
          #:frame [raw-frame 2400]
@@ -634,6 +636,15 @@
                      (= home-tech 0)
                      (<= home-prod 1)))]
            [else (>= frame 2688)])))
+  ;; pro-data: 171 of 180 one-Gate, two-gas PvT openings already had
+  ;; a second Nexus started by 2:00. Without a fresh look at the natural,
+  ;; count the gas and missing tech together once, using the stronger cue.
+  (define gas-only?
+    (and enemy-is-protoss? one-base-double-gas? scouted?
+         (<= 1 home-prod 2) ; pro-data: normal one- or two-Gate opening
+         (not nat-empty?) (not proxy-spotted?) (not worker-deficit?)
+         (< early-combat 2))) ; pro-data: same early combat threshold as below
+  (define missing-tech? (and scouted? one-base-double-gas? has-home-tech? (= home-tech 0)))
   (define missing-all-main-prod?
     (and scouted?
          (= home-prod 0)
@@ -650,14 +661,15 @@
     (cons missing-all-main-prod? 9.5)
     (cons (and missing-all-main-prod? (>= frame 2240)) 6.5)
     (cons (and scouted? (< home-prod exp-prod) (not nat?) (not enemy-is-zerg?)
-               (or (= home-prod 0) one-base-double-gas?) (>= frame 2240))
+               (or (= home-prod 0) (and one-base-double-gas? (not gas-only?)))
+               (>= frame 2240)) ; pro-data: check missing production from 1:40
           2.2)
     (cons (and scouted? (>= gas-cnt 2) (= home-prod 0) (>= frame 2240)) 3.2)
     ;; L85 Gap B: 1-base 2-gas missing main tech (off-path Proxy Stargate/Robo/Factory)
-    (cons (and scouted? one-base-double-gas? has-home-tech? (= home-tech 0)) 8.5)
+    (cons missing-tech? 8.5)
     ;; L85 Gap B/C: 1-base 2-gas heavy tech push (e.g., 1-base Cyclone / 2-gas all-in)
-    (cons (and scouted? one-base-double-gas?) 6.5)
-    (cons (and scouted? one-base-double-gas?) 2.4)
+    (cons (and scouted? one-base-double-gas? (not (and gas-only? missing-tech?))) 6.5)
+    (cons (and scouted? one-base-double-gas? (not gas-only?)) 2.4)
     ;; L85B Gap A/B: Early Spawning Pool (12-pool / 13-12 / 19d / 26d bust) stays elevated
     ;; through `<= 4500f` even after Zerg drops a late `91s` follow-up natural Hatchery!
     (cons (and early-pool? (<= frame 4500)) 8.0)

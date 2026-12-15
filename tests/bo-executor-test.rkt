@@ -129,6 +129,46 @@
     (check-true (gate? out)))
   (check-true (orders-have-sym? (recover 150 #:cap 39) 'pylon)))
 
+(test-case "Double gas in a scouted main warns the Cyclone opening until a scout checks the natural"
+  (define rt (make-live-bot-runtime #:race 'Terran #:cheese-mode? #t #:cheese-profile 'tvp-1base-2gas-cyclone))
+  (define home
+    (list (mk-fp-unit 1 'command-center 32.0 32.0)
+          (mk-fp-unit 2 'supply-depot 36.0 33.0)
+          (mk-fp-unit 3 'supply-depot 36.0 35.0)
+          (mk-fp-unit 4 'refinery 37.0 39.0)
+          (mk-fp-unit 5 'refinery 26.0 33.0)
+          (mk-fp-unit 6 'barracks 42.0 36.0)
+          (mk-fp-unit 7 'factory 42.0 41.0 #:bp 0.4)))
+  (define enemy
+    (list (mk-fp-unit 50 'nexus 160.0 160.0)
+          (mk-fp-unit 51 'gateway 154.0 156.0)
+          (mk-fp-unit 52 'assimilator 164.0 158.0)
+          (mk-fp-unit 53 'assimilator 158.0 166.0)))
+  (define (tick f check-nat?)
+    (define workers
+      (cons (if check-nat? (mk-fp-unit 8 'scv 142.0 150.0) (mk-fp-unit 8 'scv 158.0 158.0))
+            (for/list ([j (in-range 18)]) (mk-fp-unit (+ 9 j) 'scv (+ 30.0 (* 0.25 j)) 36.0))))
+    (define res
+      (step-live-bot-runtime!
+       rt
+       (hasheq 'enable-opponent-world-model #t 'frame f 'race 'Terran 'enemy-race 'Protoss 'minerals 124 'gas 110
+               'supply-used 21 'supply-cap 31 'mineral-harvesters 15 'gas-harvesters 3
+               'base-x 32.0 'base-y 32.0 'natural-x 50.0 'natural-y 42.0
+               'enemy-x 160.0 'enemy-y 160.0 'enemy-exp-x 142.0 'enemy-exp-y 150.0
+               'ally-buildings home 'ally-units (cons (mk-fp-unit 28 'marine 34.0 31.0) workers)
+               'enemy-buildings (if (< f 2688) enemy '()) 'enemy-units '())))
+    (define tel (hash-ref res 'telemetry))
+    (hash-ref tel 'rush-posterior))
+  (void (tick 2630 #f))
+  (for ([f '(2688 2692 3024 3248 3584 4000 4400)])
+    (define rush (tick f #f))
+    (check-true (<= 0.55 rush 0.87))
+    (check-eq? (rt-cheese-phase rt) 'build))
+  ;; The scout reaches the empty natural in the same inference time bucket.
+  (check-true (>= (tick 4404 #t) 0.88))
+  (void (tick 4408 #t))
+  (check-eq? (rt-cheese-phase rt) 'fallback))
+
 (test-case "A quiet two-Gate scout does not cancel a working forward Robotics Facility at 2:40"
   (define pb (lookup-playbook-by-id 'pvp-proxy-robo-immortal))
   (define (opening frame #:site [site 'forward] #:invaders [invaders 0] #:gates [gates 2])

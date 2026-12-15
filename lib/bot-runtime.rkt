@@ -17990,16 +17990,12 @@
   (define bc (rt-bayes-cache rt))
   (define b-owm (and rt (rt-opponent-world-model rt)))
   (define b-owm-sum (and b-owm (opponent-world-model-last-summary b-owm)))
-  (define b-eff-home-prod
-    (max b-home-prod-cnt (if b-owm (owm-home-prod-count b-owm) 0)))
-  (define b-eff-home-tech
-    (if b-owm-sum (owm-home-tech-count b-owm) #f))
-  (define b-eff-gas-cnt
-    (max b-gas-cnt (if b-owm-sum (opponent-world-summary-confirmed-geysers b-owm-sum) 0)))
+  (define b-eff-home-prod (max b-home-prod-cnt (if b-owm (owm-home-prod-count b-owm) 0)))
+  (define b-eff-home-tech (if b-owm-sum (owm-home-tech-count b-owm) #f))
+  (define b-eff-gas-cnt (max b-gas-cnt (if b-owm-sum (opponent-world-summary-confirmed-geysers b-owm-sum) 0)))
   (define p-nat?
-    (and (or b-nat-taken?
-             (and b-owm-sum (>= (opponent-world-summary-confirmed-bases b-owm-sum) 2)))
-         #t))
+    (and (or b-nat-taken? (and b-owm-sum (>= (opponent-world-summary-confirmed-bases b-owm-sum) 2))) #t))
+  (define p-nat-empty? (owm-natural-verified-empty? b-owm-sum))
   (define b-eff-early-pool?
     (and b-owm
          (<= b-obs-frame 5824)
@@ -18035,6 +18031,7 @@
              (= (vector-ref bc 10) b-eff-home-prod)
              (= (vector-ref bc 11) p-exp)
              (eq? (vector-ref bc 12) p-nat?)
+             (eq? (vector-ref bc 32) p-nat-empty?)
              (eq? (vector-ref bc 13) p-main?)
              (= (vector-ref bc 14) b-eff-gas-cnt)
              (= (vector-ref bc 15) p-fbucket)
@@ -18049,6 +18046,7 @@
                     #:home-production-count b-eff-home-prod
                     #:expected-home-production p-exp
                     #:enemy-natural-taken? p-nat?
+                    #:enemy-natural-verified-empty? p-nat-empty?
                     #:scouted-enemy-main? p-main?
                     #:enemy-gas-count b-eff-gas-cnt
                     #:frame p-fbucket
@@ -18061,6 +18059,7 @@
           (vector-set! bc 10 b-eff-home-prod)
           (vector-set! bc 11 p-exp)
           (vector-set! bc 12 p-nat?)
+          (vector-set! bc 32 p-nat-empty?)
           (vector-set! bc 13 p-main?)
           (vector-set! bc 14 b-eff-gas-cnt)
           (vector-set! bc 15 p-fbucket)

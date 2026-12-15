@@ -91,6 +91,7 @@
          opponent-world-summary-early-worker-rush-active?
          opponent-world-summary-rush-posterior-floor
          owm-home-prod-count
+         owm-natural-verified-empty?
          owm-home-tech-count
          owm-scouted-enemy-main?
          owm-early-pool-latched?
@@ -244,6 +245,11 @@
     [(opponent-world-model? x) (hash-ref owm-proxy-state-table x #f)]
     [(opponent-world-summary? x) (hash-ref owm-summary-proxy-state-table x #f)]
     [else #f]))
+
+;; A sighting in the main cannot establish that the natural is empty.
+(define (owm-natural-verified-empty? x)
+  (define ring (owm-l86-ring-state x))
+  (and ring (hash-ref ring 'natural-verified-empty? #f)))
 
 (define (owm-home-prod-count x)
   (define v (owm-proxy-state-vec x))
@@ -3598,6 +3604,10 @@
          (eq? (pad-belief-entry-state nat-pad) 'confirmed-empty)
          (>= (pad-belief-entry-last-cleared-frame nat-pad) 2576) ; pro-data: >= 115.0s (2576f) post-FE empty Natural check
          (hash-ref pad-clear-verified-ht (pad-belief-entry-label nat-pad) #f)))
+  (define natural-verified-empty?
+    (and nat-pad-confirmed-empty-since-115s?
+         (<= 0 (- frame (pad-belief-entry-last-cleared-frame nat-pad))
+             OWM-NEG-SCOUT-FRESH-FRAMES)))
   (define enemy-rush-army-on-our-half-val
     (+ (for/sum ([urec (in-hash-values known-units)])
          (define ut (tracked-enemy-unit-type urec))
@@ -5805,6 +5815,7 @@
   (hash-set! ring-st 'rush-dist-tiles rush-dist-tiles)
   (hash-set! ring-st 'air-rush-dist-tiles air-rush-dist-tiles)
   (hash-set! ring-st 'nat-pad-cleared-frame nat-pad-cleared-f)
+  (hash-set! ring-st 'natural-verified-empty? natural-verified-empty?)
   (hash-set! ring-st 'third-pad-cleared-frame third-pad-cleared-f)
   (hash-set! ring-st 'nat-pad-unscouted? nat-pad-unscouted?)
   (hash-set! ring-st 'third-pad-unscouted? third-pad-unscouted?)
@@ -5860,6 +5871,7 @@
             'rush-dist-tiles rush-dist-tiles
             'air-rush-dist-tiles air-rush-dist-tiles
             'nat-pad-cleared-frame nat-pad-cleared-f
+            'natural-verified-empty? natural-verified-empty?
             'third-pad-cleared-frame third-pad-cleared-f
             'nat-pad-unscouted? nat-pad-unscouted?
             'third-pad-unscouted? third-pad-unscouted?

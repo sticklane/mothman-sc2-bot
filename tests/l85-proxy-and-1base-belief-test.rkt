@@ -70,7 +70,7 @@
           #:prior 0.12
           #:home-production-count 1
           #:expected-home-production 1
-          #:enemy-natural-taken? #f
+          #:enemy-natural-taken? #f #:enemy-natural-verified-empty? #t
           #:scouted-enemy-main? #t
           #:enemy-gas-count 2
           #:frame 3024
@@ -85,7 +85,7 @@
           #:prior 0.12
           #:home-production-count 2
           #:expected-home-production 1
-          #:enemy-natural-taken? #f
+          #:enemy-natural-taken? #f #:enemy-natural-verified-empty? #t
           #:scouted-enemy-main? #t
           #:enemy-gas-count 2
           #:frame 3584
@@ -93,6 +93,20 @@
           #:enemy-race 'Protoss)])
   (check! (>= p 0.85)
           (format "T1.3: Proxy Robo (2 Gates 2 Gas 0 tech @ 2:40) must yield >= 0.85 (0.18x disabled), got ~a" p)))
+
+(let ()
+  (define (risk gates frame #:proxy? [proxy? #f] #:combat [count 0])
+    (compute-bayesian-proxy-all-in-posterior
+     #:prior 0.12 #:enemy-race 'Protoss #:scouted-enemy-main? #t
+     #:home-production-count gates #:expected-home-production 2 #:home-tech-count 0
+     #:enemy-gas-count 2 #:frame frame #:proxy-bldg-spotted? proxy?
+     #:early-enemy-combat-count count))
+  (check! (and (< (risk 1 2688) 0.55) (< (risk 2 3584) 0.55))
+          "Missing vision of the natural is not an independent proxy sighting")
+  (check! (and (> (risk 1 2688 #:proxy? #t) 0.88)
+               (> (risk 1 2688 #:combat 2) 0.88)
+               (> (risk 0 2688) 0.88))
+          "A real proxy, early combat or no home production still raises the alarm"))
 
 ;; T1.4: 1-Base 2-Gas Cyclone (`1` Rax + `1` Factory = 2 prod, 1 tech, 2 Gas, 0 Nat @ `>= 145s` = `3248f`)
 (let ([p-early (compute-bayesian-proxy-all-in-posterior
@@ -449,6 +463,8 @@
                                (hasheq 'id 953 'type 'cybernetics-core 'x 155.0 'y 153.0 'build-progress 1.0)
                                (hasheq 'id 954 'type 'assimilator 'x 164.0 'y 158.0 'build-progress 1.0)
                                (hasheq 'id 955 'type 'assimilator 'x 158.0 'y 166.0 'build-progress 1.0))))]
+       [s-clear (step-opponent-world-model!
+                 owm (mk-base-obs 3200 'Protoss (list (hasheq 'id 10 'type 'scv 'x 142.0 'y 150.0)) '()))]
        [s-fog (step-opponent-world-model! owm (mk-base-obs 3400 'Protoss '() '()))]
        [b-proxy (compute-bayesian-proxy-all-in-posterior
                  #:prior 0.12
@@ -458,6 +474,7 @@
                  #:scouted-enemy-main? (owm-scouted-enemy-main? owm)
                  #:enemy-gas-count (opponent-world-summary-confirmed-geysers s-fog)
                  #:frame 3400
+                 #:enemy-natural-verified-empty? (owm-natural-verified-empty? s-fog)
                  #:home-tech-count (owm-home-tech-count owm)
                  #:early-pool-spotted? (owm-early-pool-latched? owm)
                  #:enemy-race (opponent-world-summary-enemy-race s-fog))]
@@ -471,6 +488,12 @@
        [final-rush (apply-worker-rush-posterior-floor
                     (bayesian-strategic-priors-rush-posterior priors)
                     s-fog)])
+  (check! (and (not (owm-natural-verified-empty? s1))
+               (owm-natural-verified-empty? s-clear)
+               (owm-natural-verified-empty? s-fog)
+               (not (owm-natural-verified-empty?
+                     (step-opponent-world-model! owm (mk-base-obs 5300 'Protoss '() '())))))
+          "Only a recent verified scout establishes an empty expansion")
   (check! (and (>= b-proxy 0.90)
                (>= (bayesian-strategic-priors-rush-posterior priors) 0.88)
                (>= final-rush 0.88))
