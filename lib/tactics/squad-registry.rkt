@@ -6038,12 +6038,12 @@
         (compute-rear-muster-behind-intact-base siege-locus-xy)
         stage-anchor))
 
-  (define (corridor-interdicted-3pt? rx ry mx my)
+  (define (corridor-interdicted-3pt? rx ry mx my [radius CONVOY-INTERDICT-RADIUS])
     (and (fl> (dist2d rx ry mx my) CONVOY-LINK-DIST-TILES)
          (for/or ([frac (in-list '(0.25 0.50 0.75))]) ; physics: 25%, 50%, 75% convoy corridor checkpoints
            (define sx (fl+ rx (fl* frac (fl- mx rx))))
            (define sy (fl+ ry (fl* frac (fl- my ry))))
-           (fp-active-enemy-combat-within? fp sx sy CONVOY-INTERDICT-RADIUS))))
+           (fp-active-enemy-combat-within? fp sx sy radius))))
 
   ;; W47-OPEN-6: Demote isolated rear main-army stragglers (>14.0t behind cluster vanguard, <6.0 local ally sup)
   ;; walking through contested territory or >24.0t trailing at home back into 'reinforce-staging convoy!
@@ -8565,6 +8565,35 @@
          (and (eq? sid 'home-defense)
               (for/or ([ee0 (in-list ents)]) (eq? (fp-entry-sym ee0) 'queen))
               (reg-queen-spore-home-pt fp own-bldg-pts-reg home-xy cx cy)))
+       ;; A partial wave from forward Barracks can cover a Bunker while
+       ;; it finishes. Stage on its near side and leave loading to micro.
+       (define bunker-stage
+         (and (eq? sid 'reinforce-staging)
+              (eq? posture 'cheese-commit)
+              has-proxy-rax?
+              (not (or home-breach? skirmish-mode? main-cohort-retreat-now?))
+              (fl< releasable-sup sq-wave-min-sup)
+              (for/and ([e (in-list ents)])
+                (and (eq? (fp-entry-sym e) 'marine)
+                     (fl> (min-dist-to-own-bases (fp-entry-x e) (fp-entry-y e)) 30.0))) ; physics: outside base defense perimeter
+              (let ([b (fp-grid-nearest
+                        (frame-perception-ally-all-grid fp) cx cy 32.0 ; physics: about 10s of Marine travel
+                        #:pred (lambda (e)
+                                 (and (eq? (fp-entry-sym e) 'bunker)
+                                      (fl> (min-dist-to-own-bases (fp-entry-x e) (fp-entry-y e)) 30.0) ; physics: forward perimeter
+                                      (fl<= (fl+ (entry-transport-cargo-space e) sup) 4.0))))]) ; physics: four Marine seats
+                (and b
+                     (let* ([bx (fp-entry-x b)] [by (fp-entry-y b)]
+                            [dx (fl- (car home-xy) bx)] [dy (fl- (cdr home-xy) by)]
+                            [scale (fl/ 3.0 (flmax 3.0 (dist2d bx by (car home-xy) (cdr home-xy))))] ; physics: clear Bunker footprint
+                            [sx (fl+ bx (fl* scale dx))]
+                            [sy (fl+ by (fl* scale dy))])
+                       ;; The normal convoy scan reaches past the Bunker into
+                       ;; the enemy base. Check the actual approach and landing.
+                       (define radius 8.0) ; physics: Marine range plus 3 tiles of approach space
+                       (and (not (corridor-interdicted-3pt? cx cy sx sy radius))
+                            (not (fp-active-enemy-combat-within? fp sx sy radius))
+                            (cons sx sy)))))))
        (define squad-obj
          (cond
            [raid-base raid-base]
@@ -8620,6 +8649,7 @@
                    hd-cohort-retreat-latched? main-cohort-retreat-now?)
                rear-muster-anchor]
               [(or post-retreat-rally-hold? offensive-rally-muster-hold?) stage-anchor]
+              [bunker-stage bunker-stage]
               [main-offbase-under-fire?
                (if (and (not (or outer-siege-regroup? home-camp-counter-wave-hold?))
                         (not (memq main-cur-order '(retreat regroup)))
@@ -12578,6 +12608,7 @@
                     hd-cohort-retreat-latched? main-cohort-retreat-now?
                     offensive-rally-muster-hold?)
                 'regroup]
+               [bunker-stage 'stage]
                [(and convoy-ready?
                      (not main-active-front?)
                      (not reinf-offbase-target-hot?) ; physics: regroup at forward muster before entering <=14t enemy weapon range

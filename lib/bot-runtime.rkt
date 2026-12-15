@@ -12799,6 +12799,12 @@
                                         (memq (fast-canonical-structure-sym (unit-type-sym b))
                                               '(barracks factory starport gateway robotics-facility stargate
                                                 hatchery lair hive))
+                                        ;; Leave forward spawns at the Barracks for local squad orders.
+                                        (not (and (eq? (unit-type-sym b) 'barracks)
+                                                  (cheese-mode-active? rt)
+                                                  (memq (rt-cheese-phase rt) '(build commit))
+                                                  (ally-forward-or-proxy-structure?
+                                                   b (cons base-x base-y) (cons nat-x nat-y) #f)))
                                         (let ([prev (hash-ref prod-rally-ht bid #f)])
                                           (not (and (pair? prev)
                                                     (<= (fast-dist2d sx sy (car prev) (cdr prev)) 6.5)))))))) ; physics: <=6.5t already rallied to staging ring
