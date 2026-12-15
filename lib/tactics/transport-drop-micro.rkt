@@ -3954,9 +3954,9 @@
         a))
     (define resolved-dest : (Option (Vector Float Float Float))
       (if explicit-dest?
-          (vector (->float (cast dest-x Real))
-                  (->float (cast dest-y Real))
-                  (->float (cast dest-z Real)))
+          (vector (->float (assert dest-x real?))
+                  (->float (assert dest-y real?))
+                  (->float (assert dest-z real?)))
           (discover-proactive-cliff-target
            tr-u raw-near-allies ally-units enemy-units zones
            tr current-frame hx hy lat-off flyer-z-off)))

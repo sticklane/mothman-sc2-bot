@@ -28,3 +28,13 @@ replays/maps/.s2ma_cache/
 /stderr.log
 scratch/dashboard_state.json
 scratch/dashboard_state.json.tmp*
+
+# Local package builds, credentials and smoke-test scratch
+ladder/.cache/mothman_standalone_elf
+ladder/.cache/init_probe/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.zo
