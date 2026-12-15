@@ -326,6 +326,7 @@
 (define rt-obs-hash (sc2-observation->runtime-obs-hash decoded-obs))
 (check-eqv "obs-hash-race" (hash-ref rt-obs-hash 'race) 'Zerg)
 (check-eqv "obs-hash-minerals" (hash-ref rt-obs-hash 'minerals) 350)
+(check-eqv "obs-hash-worker-supply" (hash-ref rt-obs-hash 'worker-supply) 12)
 (check-true "obs-hash-has-researched-speed"
             (pair? (memq 'zergling-movementspeed (hash-ref rt-obs-hash 'researched-upgrades))))
 (check-true "obs-hash-exposes-larva-102-in-ally-units"

@@ -7318,6 +7318,7 @@
         'nuke-alert nuke-alert-now?
         'nuke-points nuke-points
         'army-supply (max 0 (exact-round (sc2-player-common-food-army pc)))
+        'worker-supply (max 0 (exact-round (sc2-player-common-food-workers pc)))
         'power-placement-failed?
         (let ([fl (unbox SC2-PROTOSS-POWER-PLACEMENT-FAIL-LOOP)])
           (and (>= fl 0) (<= (- cur-loop fl) 96)))

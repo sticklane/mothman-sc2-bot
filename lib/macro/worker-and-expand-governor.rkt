@@ -50,6 +50,7 @@
          compute-early-survival-army-floor
          compute-early-confirmation-scout-priority
          compute-continuous-worker-capacity
+         macro-unit-counts-with-worker-supply
          worker-expand-plan-confirm-scout-due?
          worker-expand-plan-confirm-scout-priority
          worker-expand-plan-early-survival-deficit?
@@ -57,6 +58,17 @@
          schedule-per-base-anti-harass-static-def!
          plan-worker-and-expand!
          run-worker-training!)
+
+;; The unit table already includes training orders. PlayerCommon gives a
+;; second count even when workers are missing from raw units. Only add the
+;; shortfall, leaving harvesting rates and the visible worker tags alone.
+(define (macro-unit-counts-with-worker-supply race counts supply)
+  (define units (for/hasheq ([(k v) (in-hash counts)]) (values k v)))
+  (define sym (race-worker-sym race))
+  (define known (count-equivalent-units units sym))
+  (if (and (exact-positive-integer? supply) (> supply known))
+      (hash-update units sym (lambda (n) (+ n (- supply known))) 0)
+      units))
 
 ;; Before a foundation is visible, apply the same site radius as
 ;; pad-already-owned? to live orders, this step's orders and camera holds.
@@ -363,9 +375,14 @@
         (+ three-base-anchor (* alpha-post10m (- raw-multi-base-cap three-base-anchor)))
         raw-multi-base-cap))
 
-  ;; Physical 200-supply feasibility bound (`200 - min_combat_reserve`, permitting 96..104+ workers in split-map 6b games)
+  ;; Keep space to rebuild the army even before the high-bank taper kicks in.
+  ;; Of 153 pro Protoss games lasting >=12 min and reaching >=160 supply,
+  ;; the 95th percentile peak was 89 Probes. Turnover and worker demand
+  ;; still move the reserve around that reference on a split map.
   (define min-combat-supply-reserve
-    (+ 98.0 ; physics: ~98 minimum combat supply reserve within 200-supply cap
+    (+ (if (eq? race 'Protoss)
+           (- SC2-MAX-SUPPLY 89.0) ; pro-data: 2024+ Protoss peak worker p95
+           98.0) ; physics: existing Terran and Zerg combat reserve
        (* 8.0 (clamp-fl (- 0.45 turnover-share) -0.25 0.45)) ; physics: dense siege comps reserve +3.6 more supply; high-turnover -2.0
        (* -4.0 (max 0.0 neural-drive)))) ; governor-param: strong neural worker drive permits up to ~104 workers
   (define supply-feasible-max

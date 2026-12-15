@@ -76,6 +76,23 @@
   (test-suite
    "W63-P0-1: Zerg Pre-Pool Surround Leash, vc Proxy-Stall & Random-Reveal, and cg2/cg9 Telemetry"
 
+(test-case "PlayerCommon worker supply covers missing Probes without duplicating a queued Probe"
+  (define (probe-count supply)
+    (define rt (make-live-bot-runtime #:race 'Protoss))
+    (define nexus (hash-set* (mk-fp-unit 1 'nexus 32.0 32.0)
+                             'order-ability-id 1006 'order-count 1))
+    (void (step-live-bot-runtime!
+           rt (hasheq 'frame 0 'race 'Protoss 'enemy-race 'Terran
+                      'minerals 50 'gas 0 'supply-used 15 'supply-cap 23 'worker-supply supply
+                      'base-x 32.0 'base-y 32.0 'enemy-x 120.0 'enemy-y 120.0
+                      'ally-buildings (list nexus)
+                      'ally-units (for/list ([i (in-range 12)]) (mk-fp-unit (+ 10 i) 'probe 35.0 32.0))
+                      'enemy-buildings '() 'enemy-units '())))
+    (hash-ref (macro-engine-state-prev-unit-counts (rt-macro-engine-state rt)) 'probe))
+  (check-equal? (probe-count 0) 13)
+  (check-equal? (probe-count 12) 13)
+  (check-equal? (probe-count 15) 15))
+
 (test-case "Two-base Protoss recovery can reinforce before adding spare Gateways"
   (define pb (lookup-playbook-by-id 'pvt-proxy-stargate-voidray))
   (define (recover bank #:robo [robo 0] #:air [air 1] #:gas [gas 325]

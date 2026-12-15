@@ -70,7 +70,7 @@
                                      lookup-playbook-by-id
                                      list-playbooks-for-matchup))
          (prefix-in m2: "macro/engine.rkt")
-         (only-in "macro/worker-and-expand-governor.rkt"
+         (only-in "macro/worker-and-expand-governor.rkt" macro-unit-counts-with-worker-supply
                   construction-walk-expired? record-fatal-expansion-walk! expansion-pad-claimed?)
          "macro/proxy-dispatch.rkt"
          (prefix-in wsat: "plan/worker-saturation-policy.rkt")
@@ -7466,7 +7466,7 @@
        gas-harvesters
        (for/hasheq ([(k v) (in-hash rdy-bldg-ht)]) (values k v))
        (for/hasheq ([(k v) (in-hash tot-bldg-ht)]) (values k v))
-       (for/hasheq ([(k v) (in-hash unit-cnt-ht)]) (values k v))
+       (macro-unit-counts-with-worker-supply race unit-cnt-ht (hash-ref obs 'worker-supply 0))
        #f
        researched-upgs
        pending-upgs

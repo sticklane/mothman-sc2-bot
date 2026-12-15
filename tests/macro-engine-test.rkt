@@ -9109,6 +9109,22 @@
               (format "w57-l2-2b (W72 continuous curve): Unbreached 5-base Protoss vs 6-base hyper-macro scales W* continuously past 72 (got ~a)"
                       (worker-expand-plan-worker-target plan-5b-hyper-p)))
 
+  ;; A lost army can leave plenty of free supply even on a mature economy.
+  ;; Spare Nexuses must not turn that space into another wave of Probes.
+  (define rebuild-p
+    (struct-copy macro-step-input inp-5b-hyper-p
+                 [frame 20316] [minerals 2185] [gas 546] [supply-used 161]
+                 [ready-bldg-counts (hash-set* (macro-step-input-ready-bldg-counts inp-5b-hyper-p)
+                                               'nexus 7 'assimilator 12)]
+                 [total-bldg-counts (hash-set* (macro-step-input-total-bldg-counts inp-5b-hyper-p)
+                                               'nexus 7 'assimilator 12)]
+                 [unit-counts (hasheq 'probe 96 'zealot 8 'stalker 5 'immortal 4 'colossus 2)]))
+  (define replay-ledger (make-resource-ledger rebuild-p))
+  (define replay-plan
+    (plan-worker-and-expand! (make-macro-engine-state) replay-ledger rebuild-p #f))
+  (check-true (<= 80 (worker-expand-plan-worker-target replay-plan) 95))
+  (check-equal? (run-worker-training! replay-ledger rebuild-p replay-plan) 0)
+
   ;; Zerg 5-base vs 6-base hyper-macro
   (define inp-5b-hyper-z
     (mk-step-input #:frame 17472 #:race 'Zerg #:enemy-race 'Terran
