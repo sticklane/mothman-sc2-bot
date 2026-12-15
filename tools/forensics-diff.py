@@ -27,6 +27,11 @@ import types
 from pathlib import Path
 from typing import Any
 
+# These tools also run via importlib from outside the repository.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from replay_commands import expand_commands, player_id, record_player
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PYLIBS_DIR = Path("/home/sjaconette/sc2-local-arena/pylibs")
 DEFAULT_BRAIN_SCRATCH = Path(
@@ -665,12 +670,15 @@ def extract_replay_forensics_worker(task: tuple[str, str, str]) -> dict[str, Any
         p2_units: collections.Counter[str] = collections.Counter()
         max_loop = 0
 
+        uid_to_pid: dict[int, int] = {}
         for e in tevs:
             gl = int(e.get("_gameloop", 0))
             if gl > max_loop:
                 max_loop = gl
             et = e["_event"]
-            if et == "NNet.Replay.Tracker.SUnitBornEvent":
+            if et == "NNet.Replay.Tracker.SPlayerSetupEvent":
+                record_player(uid_to_pid, e)
+            elif et == "NNet.Replay.Tracker.SUnitBornEvent":
                 uid = (e["m_unitTagIndex"] << 18) | e["m_unitTagRecycle"]
                 pid = int(e["m_controlPlayerId"])
                 ut = _decode_str(e["m_unitTypeName"])
@@ -768,9 +776,9 @@ def extract_replay_forensics_worker(task: tuple[str, str, str]) -> dict[str, Any
                         out["p2_combat_dead"] += 1
 
         sel_tags: list[int] = []
-        for e in gevs:
+        for e in expand_commands(gevs):
             uid_info = e.get("_userid")
-            if not uid_info or uid_info.get("m_userId") != 0:
+            if not uid_info or player_id(uid_to_pid, uid_info.get("m_userId")) != 1:
                 continue
             et = e["_event"]
             if et == "NNet.Game.SSelectionDeltaEvent":

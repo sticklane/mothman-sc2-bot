@@ -43,6 +43,11 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+# These tools also run via importlib from outside the repository.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from replay_commands import expand_commands, player_id, record_player
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ARENA_DIR = Path("/home/sjaconette/sc2-local-arena")
 DEFAULT_DB_PATH = DEFAULT_ARENA_DIR / "arena_replays.sqlite"
@@ -256,6 +261,7 @@ CREATE TABLE IF NOT EXISTS matches (
     replay_chat_tags TEXT,
     raw_extracted_at TEXT,
     game_events_extracted_at TEXT,
+    command_version INTEGER NOT NULL DEFAULT 0,
     score_meta_json TEXT
 );
 
@@ -330,7 +336,9 @@ CREATE TABLE IF NOT EXISTS match_cmd_summary (
 );
 """
 
+COMMAND_VERSION = 1
 MATCHES_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("command_version", "INTEGER NOT NULL DEFAULT 0"),
     ("source_type", "TEXT DEFAULT 'local_arena'"),
     ("bot_build_version", "TEXT"),
     ("aiarena_match_id", "INTEGER"),
@@ -412,11 +420,11 @@ def _norm_race(r: Any) -> str | None:
     if not s:
         return None
     low = s.lower()
-    if low in ("p", "protoss", "prot"):
+    if low in ("p", "protoss", "prot", "프로토스", "星灵", "神族"):
         return "Protoss"
-    if low in ("t", "terran", "terr"):
+    if low in ("t", "terran", "terr", "테란", "人类", "人類"):
         return "Terran"
-    if low in ("z", "zerg"):
+    if low in ("z", "zerg", "저그", "异虫", "蟲族"):
         return "Zerg"
     if low in ("r", "random", "rand"):
         return "Random"
@@ -827,6 +835,8 @@ def extract_single_replay(
         proto0 = _load_protocol(75689, pylibs_dir)
         hdr = proto0.decode_replay_header(arc.header["user_data_header"]["content"])
         base_build = int((hdr.get("m_version") or {}).get("m_baseBuild") or 75689)
+        if include_game_events and not (pylibs_dir / "s2protocol" / "versions" / f"protocol{base_build}.py").is_file():
+            raise FileNotFoundError(f"Cannot decode commands without s2protocol build {base_build}")
         proto = _load_protocol(base_build, pylibs_dir)
         game_loops = int(hdr.get("m_elapsedGameLoops") or 0)
         duration_sec = round(game_loops / GAME_LOOPS_PER_SEC, 2) if game_loops > 0 else None
@@ -893,8 +903,7 @@ def extract_single_replay(
                     if not txt or not txt.lower().startswith("tag:"):
                         continue
                     uid = (mev.get("_userid") or {}).get("m_userId")
-                    sender_pid = (int(uid) + 1) if isinstance(uid, int) and uid in (0, 1) else None
-                    tagged_msgs.append((sender_pid, txt))
+                    tagged_msgs.append((uid, txt))
                     if not chat_tags_list or chat_tags_list[-1] != txt:
                         chat_tags_list.append(txt)
             except Exception:
@@ -902,7 +911,6 @@ def extract_single_replay(
         replay_chat_tags_json = (
             json.dumps(chat_tags_list, separators=(",", ":")) if chat_tags_list else None
         )
-        chat_build_version = _parse_version_from_chat_tags(tagged_msgs, our_pid)
 
         trk_bytes = arc.read_file("replay.tracker.events")
         if not trk_bytes:
@@ -973,12 +981,15 @@ def extract_single_replay(
                     return False
             return True
 
+        uid_to_pid: dict[int, int] = {}
         for ev in proto.decode_replay_tracker_events(trk_bytes):
             et = ev.get("_event")
             gl = int(ev.get("_gameloop") or 0)
             sec = round(gl / GAME_LOOPS_PER_SEC, 2)
 
-            if et == "NNet.Replay.Tracker.SUnitBornEvent":
+            if et == "NNet.Replay.Tracker.SPlayerSetupEvent":
+                record_player(uid_to_pid, ev)
+            elif et == "NNet.Replay.Tracker.SUnitBornEvent":
                 pid = int(ev.get("m_controlPlayerId") or ev.get("m_upkeepPlayerId") or 0)
                 utype = _decode_str(ev.get("m_unitTypeName"))
                 x = _safe_float(ev.get("m_x"))
@@ -1198,6 +1209,13 @@ def extract_single_replay(
         for (pid, utype), rec in sorted(unit_totals.items()):
             unit_total_rows.append((replay_id, pid, utype, rec[0], rec[1], rec[2], rec[4]))
 
+        player_tags = []
+        for uid, text in tagged_msgs:
+            sender_pid = player_id(uid_to_pid, uid)
+            if uid is None or sender_pid is not None:
+                player_tags.append((sender_pid, text))
+        chat_build_version = _parse_version_from_chat_tags(player_tags, our_pid)
+
         # Optional game events -> per-minute APM / selection / cmd / top abilities
         cmd_rows: list[tuple[Any, ...]] = []
         if include_game_events:
@@ -1205,10 +1223,10 @@ def extract_single_replay(
             if gev_bytes:
                 buckets: dict[tuple[int, int], list[Any]] = {}
                 # value: [cmd_cnt, sel_cnt, cam_cnt, Counter(abil)]
-                for ev in proto.decode_replay_game_events(gev_bytes):
+                for ev in expand_commands(proto.decode_replay_game_events(gev_bytes)):
                     et = ev.get("_event")
                     uid = (ev.get("_userid") or {}).get("m_userId")
-                    if uid not in (0, 1):
+                    if player_id(uid_to_pid, uid) is None:
                         continue
                     gl = int(ev.get("_gameloop") or 0)
                     minute = int(gl // GAME_LOOPS_PER_MIN)
@@ -2329,7 +2347,11 @@ def cmd_extract_raw(args: argparse.Namespace) -> int:
 
     if not args.force:
         if args.include_game_events:
-            clauses.append("(m.raw_extracted_at IS NULL OR m.game_events_extracted_at IS NULL)")
+            clauses.append(
+                "(m.raw_extracted_at IS NULL OR m.game_events_extracted_at IS NULL "
+                "OR m.command_version < ?)"
+            )
+            params.append(COMMAND_VERSION)
         else:
             clauses.append("m.raw_extracted_at IS NULL")
 
@@ -2418,7 +2440,8 @@ def cmd_extract_raw(args: argparse.Namespace) -> int:
                             replay_chat_tags = COALESCE(?, replay_chat_tags),
                             bot_build_version = COALESCE(?, bot_build_version),
                             raw_extracted_at = ?,
-                            game_events_extracted_at = CASE WHEN ? THEN ? ELSE game_events_extracted_at END
+                            game_events_extracted_at = CASE WHEN ? THEN ? ELSE game_events_extracted_at END,
+                            command_version = COALESCE(?, command_version)
                         WHERE replay_id = ?
                         """,
                         (
@@ -2452,6 +2475,7 @@ def cmd_extract_raw(args: argparse.Namespace) -> int:
                             now_iso,
                             1 if res["include_game_events"] else 0,
                             now_iso,
+                            COMMAND_VERSION if res["include_game_events"] else None,
                             rid,
                         ),
                     )

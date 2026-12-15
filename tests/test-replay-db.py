@@ -170,7 +170,14 @@ class ReplayDbTests(unittest.TestCase):
         conn = sqlite3.connect(str(self.db_path))
         cmd_rows = conn.execute("SELECT COUNT(*) FROM match_cmd_summary WHERE replay_id = ?", (first_id,)).fetchone()[0]
         self.assertGreater(cmd_rows, 0)
+        conn.execute("UPDATE matches SET command_version = 0 WHERE replay_id = ?", (first_id,))
+        conn.commit()
         conn.close()
+
+        # Legacy summaries must be replaced once, then remain up to date.
+        args = ("extract-raw", "--replay", first_id[:12], "--include-game-events", "-j", "1")
+        self.assertIn("extracted=1/1", self._run_cli(*args).stdout)
+        self.assertIn("0 replays need extraction", self._run_cli(*args).stdout)
 
         # 6. Test query subcommand (json, csv, table) + read-only protection
         qj = self._run_cli("query", "SELECT bot, opponent, our_spawn_corner, result FROM matches ORDER BY match_index", "--format", "json")

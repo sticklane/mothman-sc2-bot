@@ -137,12 +137,15 @@ def _s2_feature_worker(task: tuple[str, str]) -> dict[str, Any]:
         hatch_done: set[int] = set()
         max_loop = 0
 
+        uid_to_pid: dict[int, int] = {}
         for e in tevs:
             gl = int(e.get("_gameloop", 0))
             if gl > max_loop:
                 max_loop = gl
             et = e["_event"]
-            if et == "NNet.Replay.Tracker.SUnitBornEvent":
+            if et == "NNet.Replay.Tracker.SPlayerSetupEvent":
+                _FD.record_player(uid_to_pid, e)
+            elif et == "NNet.Replay.Tracker.SUnitBornEvent":
                 uid = (e["m_unitTagIndex"] << 18) | e["m_unitTagRecycle"]
                 pid = int(e["m_controlPlayerId"])
                 ut = _FD._decode_str(e["m_unitTypeName"])
@@ -216,14 +219,14 @@ def _s2_feature_worker(task: tuple[str, str]) -> dict[str, Any]:
                         if dst is not None:
                             dst["Hatchery_canceled"] += 1
 
-        for e in gevs:
+        for e in _FD.expand_commands(gevs):
             if e["_event"] != "NNet.Game.SCmdEvent":
                 continue
             uid_info = e.get("_userid")
             if not uid_info:
                 continue
-            user_id = int(uid_info.get("m_userId", -1))
-            dst = p1 if user_id == 0 else (p2 if user_id == 1 else None)
+            pid = _FD.player_id(uid_to_pid, uid_info.get("m_userId"))
+            dst = p1 if pid == 1 else (p2 if pid == 2 else None)
             if dst is None:
                 continue
             ab = e.get("m_abil")

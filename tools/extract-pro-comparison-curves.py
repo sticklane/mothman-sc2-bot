@@ -41,6 +41,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+# These tools also run via importlib from outside the repository.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from replay_commands import expand_commands, player_id, record_player
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PRO_DIR = REPO_ROOT / "replays" / "pro_corpus"
 DEFAULT_ARENA_DIR = Path.home() / "sc2-local-arena"
@@ -53,7 +58,7 @@ DEFAULT_PRO_CACHE = DEFAULT_SCRATCH_DIR / "pro_curves_cache.json"
 DEFAULT_OUT_JSON = DEFAULT_SCRATCH_DIR / "pro_curves_and_timings.json"
 
 SCHEMA_VERSION = 5
-CACHE_SCHEMA_VERSION = 8
+CACHE_SCHEMA_VERSION = 9
 
 GAME_LOOPS_PER_SEC = 22.4
 GAME_LOOPS_PER_MIN = 60.0 * GAME_LOOPS_PER_SEC  # 1344.0
@@ -2431,7 +2436,7 @@ def _decode_game_events_metrics(
       - Graphs 1-3: APM, EPM, SPM per-bucket curves & game-level rates
       - Graph 20/21: Deduplicated macro ability casts (Chrono+Targets, Energy Recharge,
         Recall, Battery Overcharge, Scan, Supply Drop, Inject, Transfuse)
-      - Graph 22: Deduplicated SCmdEvent combat spell casts across all LotV patches
+      - Graph 22: Deduplicated combat spell orders including repeated targets across all LotV patches
     Returns `(ok, per_pid_dict)`. If s2protocol raises, returns `(False, {})`.
     """
     n_buckets = len(buckets_sec)
@@ -2786,12 +2791,12 @@ def _decode_game_events_metrics(
     cur_gl = -1
     buf: dict[int, list[dict[str, Any]]] = defaultdict(list)
     try:
-        for ev in proto.decode_replay_game_events(ge_bytes):
+        for ev in expand_commands(proto.decode_replay_game_events(ge_bytes)):
             et = ev.get("_event", "")
             if et not in APM_EVENTS and et != CAMERA_EVENT:
                 continue
             uid = (ev.get("_userid") or {}).get("m_userId")
-            pid = uid_to_pid.get(uid) if uid is not None else None
+            pid = player_id(uid_to_pid, uid)
             if pid not in target_pids:
                 continue
             gl = int(ev.get("_gameloop", 0))
@@ -3199,10 +3204,7 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
                 _advance_time_samples(sec)
 
             if et == "NNet.Replay.Tracker.SPlayerSetupEvent":
-                pid = ev.get("m_playerId")
-                uid = ev.get("m_userId")
-                if pid in (1, 2) and uid is not None:
-                    uid_to_pid[int(uid)] = int(pid)
+                record_player(uid_to_pid, ev)
 
             elif et == "NNet.Replay.Tracker.SPlayerStatsEvent":
                 pid = int(ev.get("m_playerId") or 0)
@@ -3655,15 +3657,12 @@ def _parse_single_replay(args_tuple: tuple[Any, ...]) -> list[dict[str, Any]]:
             all_deaths, pos_snaps, th_lifetimes, home_xy, dur_sec
         )
 
-        # Fallback uid -> pid mapping only if SPlayerSetupEvent was absent
-        if not uid_to_pid:
-            uid_to_pid = {0: 1, 1: 2}
-
         # Decode replay.game.events for APM / EPM / SPM + Graphs 20-22 SCmdEvent casts
         ge_bytes = arch.read_file("replay.game.events")
         ge_ok = False
         ge_by_pid: dict[int, dict[str, Any]] = {}
-        if ge_bytes:
+        # Tracker data can survive a version fallback. Commands require the exact bit layout.
+        if ge_bytes and (pylibs_dir / "s2protocol" / "versions" / f"protocol{bb}.py").is_file():
             ge_ok, ge_by_pid = _decode_game_events_metrics(
                 proto,
                 ge_bytes,

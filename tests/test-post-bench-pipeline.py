@@ -271,6 +271,20 @@ class TestPostBenchPipelineTools(unittest.TestCase):
             self.assertNotIn("GameState", md_old)
             self.assertNotIn("StateWLT", md_old)
 
+    def assert_legacy_run_rejected(self, proc, loop_dir, games):
+        # The iter65g fixtures predate viewport and opening restrictions.
+        # Every analysis step must succeed, but these runs must fail fair play.
+        self.assertEqual(proc.returncode, 1, msg=f"{proc.stdout}\n{proc.stderr}")
+        summary = json.loads((loop_dir / "pipeline_summary.json").read_text(encoding="utf-8"))
+        self.assertTrue(summary["steps"])
+        self.assertEqual([s["step"] for s in summary["steps"] if not s["ok"]], [])
+        self.assertFalse(summary["all_ok"])
+        self.assertFalse(summary["fairplay_gate_ok"])
+        self.assertEqual(summary["fairplay_overview"]["checked"], games)
+        self.assertEqual(summary["fairplay_overview"]["violations"], games)
+        self.assertEqual(summary["s2_summary"]["replays_ok"], games)
+        return summary
+
     @unittest.skipUnless(H2H_65G.is_dir() and H2H_65F.is_dir(), "H2H_12 arena runs not present")
     def test_post_bench_pipeline_isolated_h2h(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -302,7 +316,7 @@ class TestPostBenchPipelineTools(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            ps = self.assert_legacy_run_rejected(proc, out_root / "loop" / "iter65g_h2h_smoke", 12)
             self.assertNotIn("None%", proc.stdout)
             self.assertIn("# Post-Bench Pipeline Summary: `iter65g_h2h_smoke`", proc.stdout)
 
@@ -335,8 +349,6 @@ class TestPostBenchPipelineTools(unittest.TestCase):
             self.assertGreater(s2["p1_totals"]["WarpPrism"], 0)
             self.assertGreater(s2["p1_totals"]["RALLY_WORKERS"], 0)
 
-            ps = json.loads((loop_dir / "pipeline_summary.json").read_text(encoding="utf-8"))
-            self.assertTrue(ps["all_ok"])
             step_names = {s["step"] for s in ps["steps"]}
             self.assertEqual(
                 step_names,
@@ -431,7 +443,7 @@ class TestPostBenchPipelineTools(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assert_legacy_run_rejected(proc, out_root / "loop" / "mini_ext2", 2)
             pd_path = out_root / "loop" / "mini_ext2" / "pro_deep.json"
             self.assertTrue(pd_path.is_file())
             pd = json.loads(pd_path.read_text(encoding="utf-8"))
