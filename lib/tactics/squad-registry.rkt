@@ -2766,28 +2766,25 @@
         (consider! bsx bsy (fl- 2650.0 (fl* 0.40 (dist2d army-ref-x army-ref-y bsx bsy))) #f))) ; governor-param: cohesive Pro base-switch priority
 
   ;; Band (1) & (2): Score all visible weapon-reachable real enemy units and structures continuously
-  (define (local-mobile-enemy-sup-18t px py)
-    (for/fold ([es 0.0]) ([j (in-range enemy-n)])
-      (define ej (vector-ref enemy-v j))
-      (define jsym (fp-entry-sym ej))
-      (if (or (hash-ref ENDGAME-NOISE-SYMS jsym #f)
-              (entry-is-hallucination? ej)
-              (entry-is-real-enemy-bldg? ej)
-              (entry-is-flying-enemy-bldg? ej))
-          es
-          (let ([dx (fl- px (fp-entry-x ej))])
-            (if (fl> (flabs dx) 18.0) ; physics: 18.0t isolated raider-cluster radius
-                es
-                (let ([dy (fl- py (fp-entry-y ej))])
-                  (if (and (fl<= (flabs dy) 18.0)
-                           (fl<= (fl+ (fl* dx dx) (fl* dy dy)) 324.0)) ; physics: 18.0^2 = 324.0
-                      (let* ([uh (fp-entry-unit ej)]
-                             [bs (flmax 0.5 (fp-entry-sup ej))] ; physics: >=0.5 min unit supply
-                             [cs (if (memq jsym '(medivac warp-prism warp-prism-phasing overlord-transport))
-                                     (to-fl (and (hash? uh) (hash-ref uh 'cargo-space-taken 0)) 0.0)
-                                     0.0)])
-                        (fl+ es (fl+ bs cs)))
-                      es)))))))
+  ;; The objective picker only needs the side of the cutoff. Stop as
+  ;; soon as nearby mobile supply, including loaded cargo, crosses it.
+  (define (large-mobile-force? px py)
+    (define supply 0.0)
+    (fp-grid-ormap-within
+     enemy-g px py 18.0 ; physics: isolated raider cluster radius
+     (lambda (e _d2)
+       (define sym (fp-entry-sym e))
+       (and (not (or (hash-ref ENDGAME-NOISE-SYMS sym #f)
+                     (entry-is-hallucination? e)
+                     (entry-is-real-enemy-bldg? e)
+                     (entry-is-flying-enemy-bldg? e)))
+            (let* ([u (fp-entry-unit e)]
+                   [cargo (if (memq sym '(medivac warp-prism warp-prism-phasing overlord-transport))
+                              (to-fl (and (hash? u) (hash-ref u 'cargo-space-taken 0)) 0.0)
+                              0.0)])
+              (set! supply (fl+ supply (fl+ (flmax 0.5 (fp-entry-sup e)) cargo))) ; physics: minimum unit supply
+              (fl> supply 10.0)))) ; pro-data: outer pokes up to ten supply stay with home defense
+     #:include-bldgs? #f))
   (define has-non-poke-primary-target?
     (or (pair? obj-eths)
         (pair? confirmed-owm-cands)
@@ -2797,7 +2794,7 @@
                (or (entry-is-real-enemy-bldg? ej)
                    (entry-is-flying-enemy-bldg? ej)
                    (fl<= (dist2d army-ref-x army-ref-y (fp-entry-x ej) (fp-entry-y ej)) 26.0) ; physics: <=26.0t near main-army
-                   (fl> (local-mobile-enemy-sup-18t (fp-entry-x ej) (fp-entry-y ej)) 10.0)))))) ; pro-data: >10.0-sup enemy force
+                   (large-mobile-force? (fp-entry-x ej) (fp-entry-y ej))))))) ; pro-data: >10.0-sup enemy force
   (for ([i (in-range enemy-n)])
     (define ee (vector-ref enemy-v i))
     (define sym (fp-entry-sym ee))
@@ -2834,7 +2831,7 @@
                              24.0))) ; physics: >24.0t distant poke from main-army anchor
                (pair? base-pts)
                (fl<= d-own-base 56.0) ; physics: <=56.0t own-half / outer-expansion raider poke
-               (fl<= (local-mobile-enemy-sup-18t ex ey) 10.0))) ; pro-data: <=10.0-sup outer poke handled by home-defense
+               (not (large-mobile-force? ex ey)))) ; pro-data: <=10.0-sup outer poke handled by home-defense
         (unless (or isolated-small-poke-10sup?
                     (and proportional-home-peel? (pair? base-pts) (fl<= d-own-base 26.0))) ; physics: own-base drop/runby handled by 'home-defense
         (define threatens-own-terr?

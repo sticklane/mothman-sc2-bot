@@ -377,18 +377,21 @@
 (define (can-unit-attack-entry? au ee ux uy)
   (define u-hash (fp-entry-unit ee))
   (define cloak-state (and (hash? u-hash) (hash-ref u-hash 'cloak 0)))
-  (define msym (uh-mode-sym au))
+  (and (not (eqv? cloak-state 1))
+       (let ([mode (uh-mode-sym au)])
+         (attack-range-vs-visible mode (lookup-sim-unit-profile mode) ee ux uy))))
+
+;; The minimum range check only needs a distance for sieged Tanks.
+(define (attack-range-vs-visible mode profile ee ux uy)
   (cond
-    [(eqv? cloak-state 1) #f]
     [(fp-entry-air? ee)
-     (define ar (sim-unit-profile-air-range (lookup-sim-unit-profile msym)))
+     (define ar (sim-unit-profile-air-range profile))
      (and (fl> ar 0.0) ar)]
     [else
-     (define gr (sim-unit-profile-gnd-range (lookup-sim-unit-profile msym)))
-     (define d (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)))
+     (define gr (sim-unit-profile-gnd-range profile))
      (and (fl> gr 0.0)
-          (or (not (eq? msym 'siege-tank-sieged))
-              (fl>= d 2.0)) ; physics: SC2 Siege Tank 2.0t minimum range deadzone
+          (or (not (eq? mode 'siege-tank-sieged))
+              (fl>= (dist2d ux uy (fp-entry-x ee) (fp-entry-y ee)) 2.0)) ; physics: sieged Tank minimum range
           gr)]))
 
 (define (unit-busy-in-fp? fp t)
@@ -1891,6 +1894,33 @@
     brood-lord broodlord colossus thor thor-ap immortal ultralisk
     lurker-burrowed lurker-mp-burrowed planetary-fortress bunker mothership))
 
+;; Estimate a single shared shot from the pack center. Compare the normal
+;; focus, the closest miner and the miner nearest the center of the line.
+;; This bounds the number of aim directions even in a crowded base.
+(define (hellion-line-focus miners focus x y mx my)
+  (define prof (lookup-sim-unit-profile 'hellion))
+  (define reach (fl+ (sim-unit-profile-gnd-range prof)
+                     (fl+ (sim-unit-profile-radius prof)
+                          (sim-unit-profile-radius (lookup-sim-unit-profile 'probe)))))
+  (define width (sim-unit-profile-splash-radius prof))
+  (define (distance w) (dist2d x y (fp-entry-x w) (fp-entry-y w)))
+  (define (coverage w)
+    (define d (distance w))
+    (cond
+      [(or (fl<= d 0.0) (fl> d reach)) 0]
+      [else
+       (define ux (fl/ (fl- (fp-entry-x w) x) d))
+       (define uy (fl/ (fl- (fp-entry-y w) y) d))
+       (for/sum ([m (in-list miners)])
+         (define dx (fl- (fp-entry-x m) x))
+         (define dy (fl- (fp-entry-y m) y))
+         (define along (fl+ (fl* dx ux) (fl* dy uy)))
+         (if (and (fl> along 0.0) (fl<= along reach)
+                  (fl<= (flabs (fl- (fl* dx uy) (fl* dy ux))) width))
+             1 0))]))
+  (define middle (argmin (lambda (e) (dist2d mx my (fp-entry-x e) (fp-entry-y e))) miners))
+  (argmax coverage (list focus (argmin distance miners) middle)))
+
 (define (select-squad-focus-enemy ready-units enemy-entries scx scy
                                   #:allow-creep-tumors? [allow-creep-tumors-arg 'auto]
                                   #:nuke-points [nuke-points '()]
@@ -1923,7 +1953,14 @@
        (for/list ([au (in-list ready-units)])
          (define-values (ux uy) (uh-xy au scx scy))
          (define ap (lookup-sim-unit-profile (uh-sym au)))
-         (vector au ux uy (flmax 1.5 (sim-unit-profile-speed ap))))) ; physics: >=1.5 tps closing speed floor
+         ;; Speed uses the original unit profile. Weapon range follows
+         ;; the current mode, which can differ for a landed Viking.
+         (define mode (uh-mode-sym au))
+         (vector au ux uy (flmax 1.5 (sim-unit-profile-speed ap)) ; physics: closing speed floor
+                 mode (lookup-sim-unit-profile mode))))
+     ;; Each of the three target passes filters undetected enemies once.
+     (define (focus-range rv ee ux uy)
+       (attack-range-vs-visible (vector-ref rv 4) (vector-ref rv 5) ee ux uy))
      (define all-tempest-cohort?
        (for/and ([au (in-list ready-units)]) (eq? (uh-sym au) 'tempest)))
      (define has-ranged-mine-clearer?
@@ -1960,10 +1997,9 @@
                  (define ey0 (fp-entry-y ee))
                  (define in-rng-cnt
                    (for/sum ([rv (in-list ranged-aa-vecs)])
-                     (define au (vector-ref rv 0))
                      (define ux (vector-ref rv 1))
                      (define uy (vector-ref rv 2))
-                     (define eff-r (can-unit-attack-entry? au ee ux uy))
+                     (define eff-r (focus-range rv ee ux uy))
                      (if (and eff-r (fl<= (dist2d ux uy ex0 ey0) (fl+ eff-r 0.5))) 1 0))) ; physics: <= weapon_range + 0.5t firing envelope
                  (if (zero? in-rng-cnt)
                      (values best-cap best-ehp best-inrng best-dist)
@@ -1984,7 +2020,7 @@
          injured-cap-in-range
          (let ()
      (define-values (any-real-targetable? real-or-parent-in-window?)
-       (for/fold ([any-rt? #f] [in-win? #f]) ([ee (in-list enemy-entries)])
+       (for/fold ([any-rt? #f] [in-win? #f]) ([ee (in-list enemy-entries)] #:break in-win?)
          (cond
            [(or (<= (fp-entry-tag ee) 0)
                 (entry-is-spawned-submunition? ee)
@@ -2001,11 +2037,10 @@
             (define ex0 (fp-entry-x ee))
             (define ey0 (fp-entry-y ee))
             (define-values (rt-here? win-here?)
-              (for/fold ([r? #f] [w? #f]) ([rv (in-list ready-vecs)])
-                (define au (vector-ref rv 0))
+              (for/fold ([r? #f] [w? #f]) ([rv (in-list ready-vecs)] #:break w?)
                 (define ux (vector-ref rv 1))
                 (define uy (vector-ref rv 2))
-                (define eff-rng (can-unit-attack-entry? au ee ux uy))
+                (define eff-rng (focus-range rv ee ux uy))
                 (if (not eff-rng)
                     (values r? w?)
                     (let ([win-r (if (memq cs0 '(carrier brood-lord swarm-host swarm-host-mp swarm-host-burrowed))
@@ -2042,10 +2077,9 @@
           (define ey (fp-entry-y ee))
           (define-values (capable-cnt sum-close-sec)
             (for/fold ([cap 0] [csec 0.0]) ([rv (in-list ready-vecs)])
-              (define au (vector-ref rv 0))
               (define ux (vector-ref rv 1))
               (define uy (vector-ref rv 2))
-              (define eff-rng (can-unit-attack-entry? au ee ux uy))
+              (define eff-rng (focus-range rv ee ux uy))
               (if (not eff-rng)
                   (values cap csec)
                   (let* ([spd (vector-ref rv 3)]
@@ -5667,6 +5701,25 @@
             (hash? nav-meta)
             (let ([sids (hash-ref nav-meta 'harass-worker-priority-sids '())])
               (and (list? sids) (memq sid sids)))))
+     ;; Keep the retreat decision with the squad controller. Only a
+     ;; committed Hellion group with visible miners can use the line.
+     (define flame-miners
+       (and raid-priority? (eq? st 'commit)
+            (andmap (lambda (u) (eq? (uh-sym u) 'hellion)) vis-units)
+            (for/list ([e (in-list enemy-entries)]
+                       #:when (and (memq (fp-entry-sym e) '(scv drone probe))
+                                   (positive? (fp-entry-tag e))
+                                   (not (fp-entry-hallucination? e))
+                                   (eqv? (hash-ref (fp-entry-unit e) 'display-type 1) 1)
+                                   (not (hash-ref (fp-entry-unit e) 'snapshot? #f))
+                                   (point-in-budget-viewport? budget (fp-entry-x e) (fp-entry-y e))))
+              e)))
+     (define flame-center
+       (and (pair? flame-miners) (pair? (cdr flame-miners))
+            (let ([n (exact->inexact (length flame-miners))])
+              (for/fold ([x 0.0] [y 0.0] #:result (cons (fl/ x n) (fl/ y n)))
+                        ([w (in-list flame-miners)])
+                (values (fl+ x (fp-entry-x w)) (fl+ y (fp-entry-y w)))))))
      (define harass-worker-focus-on?
        (or raid-priority?
            (and (memq sid '(harass-prong-a harass-prong-b))
@@ -6209,10 +6262,16 @@
                   (let ([z (hash-ref (car core-u) 'z #f)])
                     (and (real? z)
                          (exposed-mineral-worker enemy-entries budget scx scy (exact->inexact z))))))
-           (define fe (or ling-worker
-                          (select-squad-focus-enemy core-u enemy-entries scx scy
-                                                    #:nuke-points active-nuke-pts
-                                                    #:harass-worker-priority? harass-worker-focus-on?)))
+           (define normal-focus
+             (or ling-worker
+                 (select-squad-focus-enemy core-u enemy-entries scx scy
+                                           #:nuke-points active-nuke-pts
+                                           #:harass-worker-priority? harass-worker-focus-on?)))
+           (define fe
+             (if (and flame-center (memq normal-focus flame-miners))
+                 (hellion-line-focus flame-miners normal-focus scx scy
+                                     (car flame-center) (cdr flame-center))
+                 normal-focus))
            (define pure-tempest-core?
              (for/and ([u (in-list core-u)]) (eq? (uh-sym u) 'tempest)))
            (define urgent-focus-snipe?
@@ -7408,6 +7467,17 @@
 
        (when (and (> rem 0) (pair? final-cooling-units))
          (cond
+           ;; Use reload time to close on the next volley. Pulling back
+           ;; toward home puts the miners outside weapon range again.
+           [(and flame-center
+                 (not (for/or ([e (in-list enemy-entries)])
+                        (and (not (fp-entry-true-worker? e)) (melee-enemy-entry? e)))))
+            (define dx (fl- (car flame-center) scx))
+            (define dy (fl- (cdr flame-center) scy))
+            (define d (dist2d scx scy (car flame-center) (cdr flame-center)))
+            (define scale (fl/ SHARED-KITE-STEP-TILES (flmax SHARED-KITE-STEP-TILES d)))
+            (try-emit-point! 'batch-move 'move (map uh-tag final-cooling-units)
+                             (fl+ scx (fl* scale dx)) (fl+ scy (fl* scale dy)))]
            [hold-backline-only?
             (define hold-tags
               (for/list ([cu (in-list final-cooling-units)]

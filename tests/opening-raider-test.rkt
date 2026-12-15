@@ -29,7 +29,8 @@
           'ally-buildings (if home (list (entity 50 (if (eq? race 'Terran) 'command-center 'nexus) hx hy 1500)) '())
           'enemy-buildings (cons town
                                  (if static? (list (entity 56 'spine-crawler 139.0 34.0 300)) '()))))
-  (lambda (frame close? guards [seen workers] #:damage [damage 0] #:miners [miners #f]
+  (lambda (frame close? guards [seen workers] #:damage [damage 0] #:cooldown [cooldown 0.0]
+          #:miners [miners #f]
           #:detector [detector #f] #:revealed? [revealed? #f])
     (define units
       (for/list ([i (in-range size)])
@@ -41,7 +42,7 @@
                          'shield (max 0 (- remaining 70))))
             (if (eq? type 'dark-templar)
                 (hash-set* u 'hp 120 'max-hp 120 'hull-hp 40 'shield 80 'cloak (if revealed? 2 1))
-                (hash-set u 'hp hp)))))
+                (hash-set* u 'hp hp 'weapon-cooldown-frames cooldown)))))
     (define enemies
       (append (if detector
                   (list (hash-set (entity 560 'overseer (car detector) (cdr detector) 200) 'flying? #t))
@@ -257,3 +258,36 @@
     (define-values (_s active? _cmds)
       (step f #t 2 16 #:detector (if covered? '(145.0 . 28.0) '(90.0 . 50.0))))
     (check-equal? (and active? #t) (not covered?))))
+
+;; Replay regression. A pack facing two Queens previously moved away from
+;; the miners on every reload, then had to approach again to fire.
+(for ([mx '(141.5 143.5)] [near? '(#t #f)])
+  (test-case (format "Hellions reload toward the worker line at ~a" mx)
+    (define step (raid #:home #f))
+    (define (advance f [cd 0.0] [guards 2])
+      (define arrived? (>= f 232))
+      (define-values (state priority? cmds)
+        (step f arrived? guards (if arrived? 12 0)
+              #:miners (cons mx 29.5) #:cooldown cd))
+      (when (and arrived? (= guards 2))
+        (check-eq? state 'commit)
+        (check-not-false priority?))
+      cmds)
+    (for ([f (in-range 212 236 4)]) (advance f))
+    (define first-shot (advance 236))
+    (check-true (shoots-worker? first-shot))
+    ;; The center worker lines up more miners in the closer formation.
+    ;; In the farther formation only the near end is within range.
+    (define tag (fairplay-unit-cmd-target-unit-tag (car first-shot)))
+    (check-true (if near? (<= 705 tag 706) (= tag 700)))
+    (define reload (advance 240 35.0))
+    (check-true (for/or ([c (in-list reload)])
+                  (and (= (fairplay-unit-cmd-ability-id c) 16)
+                       (> (fairplay-unit-cmd-target-x c) 139.3)
+                       (< (fairplay-unit-cmd-target-y c) 32.5))))
+    (for ([f (in-range 244 272 4)]) (advance f (- 275.0 f)))
+    (check-true (shoots-worker? (advance 272 3.0)))
+    (define-values (state priority? _orders)
+      (step 276 #t 6 12 #:miners (cons mx 29.5) #:cooldown 35.0))
+    (check-eq? state 'retreat)
+    (check-false priority?)))
