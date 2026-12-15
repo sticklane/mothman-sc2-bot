@@ -10,9 +10,8 @@
 ;;      - `cur-gas = 260 / cur-min = 90` and `cur-gas = 310 / cur-min = 140` trigger
 ;;        `gas-pull-to-zero-now?` -> `0` on BOTH early and 3-base states;
 ;;      - `g >= 6` mineral-worker floor stays `28` across 2-base AND 3-base states.
-;;   2. Post-4:30 (`> 6048f`) A2 Mineral Rally & 3rd/4th-Base Transfer Kickstart:
-;;      - Saturated `16/16` Main rallies to empty `0/16` 3rd base at `cur-loop = 9000`
-;;        (whereas at `cur-loop = 4000`, `16/16` Main rallies to itself!);
+;;   2. Mineral rally and third-base transfers
+;;      - A saturated main rallies to an empty third when the route is open.
 ;;      - Oversaturated `20/16` Main transfers `4` workers in a single step;
 ;;      - `17/16` Main (`sth-surp = 1`) transfers `1` worker when 3rd base `< 8` workers;
 ;;      - Safe `16/16` donor kickstarts `0/16` 3rd base (`>= 6` patches) by `4` workers,
@@ -22,6 +21,7 @@
 
 (require racket/list
          racket/format
+         "../lib/perception/frame-perception.rkt"
          "../lib/plan/worker-saturation-policy.rkt")
 
 (define passed 0)
@@ -209,8 +209,7 @@
   (define b1-min-tags (map sat-mineral-info-tag mins-b1))
   (define b2-min-tags (map sat-mineral-info-tag mins-b2))
 
-  ;; 2a: Saturated 16/16 Main rallies straight to empty 0/16 3rd base at loop=9000,
-  ;;     whereas at loop=4000 (<= 6048), 16/16 Main rallies to itself!
+  ;; Cross-base rally at saturation has applied at all times since W34.
   (define st-r9000 (make-worker-sat-state))
   (define st-r4000 (make-worker-sat-state))
   (define b1-16 (mk-b 1 30.0 30.0 #:asgn 16 #:ideal 16 #:patches b1-min-tags))
@@ -231,10 +230,25 @@
   (define r9000-b1 (findf (lambda (d) (equal? (sat-directive-unit-tags d) '(1))) ds-r9000))
   (define r4000-b1 (findf (lambda (d) (equal? (sat-directive-unit-tags d) '(1))) ds-r4000))
   (check! (and r9000-b1 (not (not (memv (sat-directive-target-tag r9000-b1) b3-min-tags)))
-               r4000-b1 (not (not (memv (sat-directive-target-tag r4000-b1) b1-min-tags))))
-          (format "2a. 16/16 Main must rally to empty 3rd base at loop=9000 and to itself at loop=4000; tgt9000=~a tgt4000=~a"
+               r4000-b1 (not (not (memv (sat-directive-target-tag r4000-b1) b3-min-tags))))
+          (format "2a. A saturated main should rally to the empty third at both times, got ~a and ~a"
                   (and r9000-b1 (sat-directive-target-tag r9000-b1))
                   (and r4000-b1 (sat-directive-target-tag r4000-b1))))
+
+  (define (main-rally frame enemies)
+    (define fp (build-frame-perception frame '() '() enemies '() #:race 'Terran))
+    (for/first ([d (in-list (rally-dirs
+                             (evaluate-worker-saturation-policy!
+                              st-r4000 #:loop frame #:perception fp #:race 'Terran
+                              #:minerals 200 #:gas 100 #:workers '()
+                              #:bases (list b1-16 b2-16 b3-0) #:gas-buildings '()
+                              #:minerals-fields all-3b-mins)))]
+                #:when (equal? (sat-directive-unit-tags d) '(1)))
+      (sat-directive-target-tag d)))
+  (define blocked
+    (main-rally 4040 (list (hash 'id 999 'type 'marine 'x 48.0 'y 30.0 'hp 45))))
+  (check! (memv blocked b1-min-tags) "A Marine on the long route must break the sticky rally")
+  (check! (memv (main-rally 4100 '()) b3-min-tags) "Resume expansion rally when the route clears")
 
   ;; 2b: Oversaturated 20/16 Main transfers 4 workers in a single step at loop=9000!
   (define st-20 (make-worker-sat-state))

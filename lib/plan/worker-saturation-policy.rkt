@@ -651,8 +651,45 @@
         (and (<= vc 0) (<= ih 0)))) ; physics: SC2 raw.proto sets ideal_harvesters=0 when geyser depletes
   (define depleted-gas-bldgs
     (filter gas-bldg-depleted? all-ready-gas-bldgs))
+  ;; The nearest base tag can refer to the far side of the map after a
+  ;; town hall falls. Check actual distance before reserving its miners.
+  (define exposed? (make-worker-route-check fp home))
+  (define (gas-distance g th)
+    (fl-dist (fl-num (sat-gas-info-x g)) (fl-num (sat-gas-info-y g))
+             (fl-num (sat-base-info-x th)) (fl-num (sat-base-info-y th))))
+  (define (local-gas? g bases)
+    (for/or ([th (in-list bases)]) (fl<= (gas-distance g th) SC2-BASE-RESOURCE-RADIUS)))
+  (define-values (local-sites distant-sites)
+    (partition (lambda (g) (local-gas? g ready-townhalls))
+               (filter-not gas-bldg-depleted? all-ready-gas-bldgs)))
+  (define (emergency-return-possible? g)
+    ;; The legacy wire adapter supplies site scores only. With a live
+    ;; perception snapshot, check the return leg as well as the outbound trip.
+    (and (pair? ready-townhalls)
+         (not (local-gas? g safe-bases))
+         (or (not fp)
+             (let ([th (argmin (lambda (b) (gas-distance g b)) ready-townhalls)])
+               (and (not (th-lethal-evac? th))
+                    (not (exposed? (fl-num (sat-gas-info-x g)) (fl-num (sat-gas-info-y g))
+                                   (fl-num (sat-base-info-x th)) (fl-num (sat-base-info-y th)))))))))
+  (define (can-harvest-locally? g)
+    (define danger (sat-gas-info-enemy-threat-near? g))
+    (and (not (eq? danger 'lethal))
+         (not (and (real? danger) (>= danger 5000.0))) ; physics: lethal evacuation flag
+         (local-gas? g safe-gas-ready-townhalls)))
+  ;; Keep the emergency alternative when every local geyser is camped.
+  ;; Losing a base alone is never a reason to start long-distance mining.
   (define ready-gas-bldgs
-    (filter (lambda (g) (not (gas-bldg-depleted? g))) all-ready-gas-bldgs))
+    (let ([local (filter can-harvest-locally? local-sites)])
+      (if (and (pair? distant-sites) (pair? local-sites)
+               (< cur-gas 150) ; pro-data: existing zero-gas rescue window
+               (andmap (lambda (g) (threat-flag? (sat-gas-info-enemy-threat-near? g))) local-sites))
+          (append local
+                  (filter (lambda (g)
+                            (and (not (threat-flag? (sat-gas-info-enemy-threat-near? g)))
+                                 (emergency-return-possible? g)))
+                          distant-sites))
+          local)))
   (define depleted-gas-tags
     (for/seteqv ([g (in-list all-ready-gas-bldgs)]
                  #:when (gas-bldg-depleted? g))
@@ -749,24 +786,8 @@
     (max active-gas-worker-count
          (for/sum ([g (in-list ready-gas-bldgs)]) (gas-eff-assigned g))))
 
-  (define (gas-near-any-th? gb th-list)
-    (or (null? ready-townhalls)
-        (let ([nb (sat-gas-info-nearest-base-tag gb)]
-              [gx (fl-num (sat-gas-info-x gb))]
-              [gy (fl-num (sat-gas-info-y gb))])
-          (ormap (lambda (th)
-                   (or (and nb (equal? nb (sat-base-info-tag th)))
-                       (fl<= (fl-dist gx gy
-                                      (fl-num (sat-base-info-x th))
-                                      (fl-num (sat-base-info-y th)))
-                             (fl-num SC2-BASE-RESOURCE-RADIUS))))
-                 th-list))))
-
   (define (gas-bldg-threat-score gb)
     (threat-score (sat-gas-info-enemy-threat-near? gb)))
-  (define (gas-bldg-lethal-slaughter? gb)
-    (define v (sat-gas-info-enemy-threat-near? gb))
-    (and (real? v) (>= v 5000.0)))
 
   ;; Zero-gas-freeze rescue state machine (300f streak -> latch until >= 150G; 224f rotate; 180f refresh)
   (define zero-gas-monitor-active?
@@ -809,22 +830,15 @@
           (set-box! zg-last-rot-box cur-loop))])
      (set-box! zg-last-v-box cur-gas)])
 
-  (define non-lethal-ready-gas-bldgs
-    (filter (lambda (gb) (not (gas-bldg-lethal-slaughter? gb))) ready-gas-bldgs))
   (define sorted-rescue-gas-bldgs
-    (if (and (unbox zg-rescue-box) (pair? non-lethal-ready-gas-bldgs))
-        (sort non-lethal-ready-gas-bldgs
+    (if (unbox zg-rescue-box)
+        (sort ready-gas-bldgs
               (lambda (a b)
                 (define sa (gas-bldg-threat-score a))
                 (define sb (gas-bldg-threat-score b))
-                (cond
-                  [(not (fl= sa sb)) (fl< sa sb)]
-                  [else
-                   (define na (if (gas-near-any-th? a ready-townhalls) 0 1))
-                   (define nb (if (gas-near-any-th? b ready-townhalls) 0 1))
-                   (if (not (= na nb))
-                       (< na nb)
-                       (< (sat-gas-info-tag a) (sat-gas-info-tag b)))])))
+                (if (fl= sa sb)
+                    (< (sat-gas-info-tag a) (sat-gas-info-tag b))
+                    (fl< sa sb))))
         '()))
   (define-values (gas-zero-freeze-rescue-bldg
                   gas-zero-freeze-backup-bldg
@@ -854,10 +868,7 @@
 
   ;; Safe vs emergency under-saturated gas buildings (decoupled from transient TH poke flags)
   (define safe-ready-gas-bldgs
-    (filter (lambda (u)
-              (and (gas-near-any-th? u safe-gas-ready-townhalls)
-                   (not (gas-bldg-lethal-slaughter? u))
-                   (not (threat-flag? (sat-gas-info-enemy-threat-near? u)))))
+    (filter (lambda (u) (not (threat-flag? (sat-gas-info-enemy-threat-near? u))))
             ready-gas-bldgs))
   (define safe-under-gas
     (sort
@@ -872,14 +883,11 @@
            (< (gas-eff-assigned a) (gas-eff-assigned b))
            (fl< sa sb)))))
 
-  (define (emergency-gas-score gb)
-    (fl+ (gas-bldg-threat-score gb)
-         (if (gas-near-any-th? gb ready-townhalls) 0.0 150.0)))
   (define emergency-protected-gas-bldgs
     (if (and (null? safe-ready-gas-bldgs)
              (< cur-gas 300)
              (pair? ready-gas-bldgs))
-        (let ([sorted (sort ready-gas-bldgs fl< #:key emergency-gas-score)])
+        (let ([sorted (sort ready-gas-bldgs fl< #:key gas-bldg-threat-score)])
           (take sorted (min 2 (length sorted))))
         '()))
   (define under-gas
@@ -894,8 +902,8 @@
                      (max SC2-IDEAL-WORKERS-PER-GEYSER (safe-int (sat-gas-info-ideal-harvesters u) 0))))
                 emergency-protected-gas-bldgs)
         (lambda (a b)
-          (define sa (emergency-gas-score a))
-          (define sb (emergency-gas-score b))
+          (define sa (gas-bldg-threat-score a))
+          (define sb (gas-bldg-threat-score b))
           (if (fl< (flabs (fl- sa sb)) 200.0)
               (< (gas-eff-assigned a) (gas-eff-assigned b))
               (fl< sa sb))))]
@@ -946,7 +954,6 @@
   (define owned-min-by-tag
     (for/hasheqv ([m (in-list owned-base-minerals)])
       (values (sat-mineral-info-tag m) m)))
-
   ;; ===========================================================================
   ;; Sec 0: 3-Race Automatic TownHall Worker-Rally Manager (`'rally-workers` 3690)
   ;;   Loop 66: `apm-pressure-backoff?` doubles routine saturation cooldown (224 -> 448f)
@@ -1018,7 +1025,7 @@
       (define th-asgn (th-effective-assigned th))
       (define th-idl (th-effective-ideal th))
       (define th-off? (th-local-offline? th))
-      (define dst-th
+      (define preferred-th
         (cond
           [th-off?
            (or sticky-under-th
@@ -1037,9 +1044,36 @@
                 (> th-asgn (max 0 (- th-idl 3))))
            (or sticky-under-th best-under-for-th)]
           [else th]))
+      ;; Rally orders also transfer miners. A safe destination does not
+      ;; guarantee a safe trip for the next worker trained at this base.
+      (define (clear-rally? m)
+        (or (not fp)
+            (not (exposed? (fl-num (sat-base-info-x th)) (fl-num (sat-base-info-y th))
+                           (fl-num (sat-mineral-info-x m)) (fl-num (sat-mineral-info-y m))))))
+      (define (available-patches dst)
+        (filter (lambda (m)
+                  (and (hash-has-key? live-rally-min-by-tag (sat-mineral-info-tag m))
+                       (or (eq? dst th) (clear-rally? m))))
+                (minerals-near-th dst)))
+      (define options
+        (cond
+          [(not preferred-th) '()]
+          [(or (not fp) (eq? preferred-th th)) (list preferred-th)]
+          [(not th-off?) (list preferred-th th)]
+          [else
+           (cons preferred-th
+                 (filter (lambda (u)
+                           (and (not (eq? u preferred-th)) (th-not-rallied-to? u th-tag)))
+                         safe-online-townhalls))]))
+      (define choice
+        (for/or ([u (in-list options)])
+          (define patches (available-patches u))
+          (and (pair? patches) (cons u patches))))
+      (define dst-th (and choice (car choice)))
       (when dst-th
         (define dst-th-tag (sat-base-info-tag dst-th))
-        (define dst-min-tags (hash-ref th-min-tags-ht dst-th-tag (seteqv)))
+        (define dst-live-mins (cdr choice))
+        (define dst-min-tags (for/seteqv ([m (in-list dst-live-mins)]) (sat-mineral-info-tag m)))
         (define has-obs-rally-key?
           (and (hash? th-rally-targets) (hash-has-key? th-rally-targets th-tag)))
         (define obs-rally-ptag
@@ -1091,9 +1125,6 @@
                (set-member? dst-min-tags eff-ptag)
                (hash-has-key? live-rally-min-by-tag eff-ptag)))
         (unless cur-valid?
-          (define dst-live-mins
-            (filter (lambda (m) (hash-has-key? live-rally-min-by-tag (sat-mineral-info-tag m)))
-                    (minerals-near-th dst-th)))
           (define prev-patch-dead?
             (and (> eff-ptag 0) ; physics: positive mineral patch tag
                  (not (hash-has-key? live-rally-min-by-tag eff-ptag))))
@@ -1101,7 +1132,10 @@
             (or (not prev)
                 was-flying?
                 (= eff-ptag 0) ; physics: un-rallied TownHall requires immediate worker rally
-                prev-patch-dead?))
+                prev-patch-dead?
+                (and fp rallied-elsewhere?
+                     (let ([old (hash-ref live-rally-min-by-tag eff-ptag #f)])
+                       (and old (not (clear-rally? old)))))))
           (define base-rally-cd
             (cond
               [(and has-obs-rally-key? (= eff-ptag 0) (not recent-wire-rally-pending?)) 16] ; governor-param: 16f retry when engine confirms un-rallied
@@ -1174,7 +1208,10 @@
   ;; Preserve local mining under mineral-line defense. For a transfer,
   ;; choose a patch from the lead worker's position, then check each worker
   ;; before reserving slots. Idle groups can span multiple bases.
-  (define exposed? (make-worker-route-check fp home))
+  (define (can-reach-gas? w g)
+    (or (not fp)
+        (not (exposed? (fl-num (sat-worker-info-x w)) (fl-num (sat-worker-info-y w))
+                       (fl-num (sat-gas-info-x g)) (fl-num (sat-gas-info-y g))))))
   (define (can-reach-patch? w m)
     (or (not fp)
         (let ([x (fl-num (sat-worker-info-x w))]
@@ -1367,10 +1404,7 @@
                               (and (= (gas-eff-assigned gb) 0)
                                    (< eff-active-gas-workers flow-gas-target)
                                    (not gas-8s-resat-blocked?)
-                                   (not (gas-bldg-lethal-slaughter? gb))
-                                   (fl< (gas-bldg-threat-score gb) 5000.0)
-                                   (or (< cur-gas 150)
-                                       (gas-near-any-th? gb safe-gas-ready-townhalls)))])
+                                   (fl< (gas-bldg-threat-score gb) 5000.0))])
                         (cond
                           [eligible?
                            (define since-l (hash-ref! gas-zero-since-ht gtag cur-loop))
@@ -1407,7 +1441,8 @@
                          (not (worker-carrying-gas? w))
                          (not (if force-stuck-refresh?
                                   (= (worker-tgt w) rtag)
-                                  (set-member? online-gas-tags (worker-tgt w))))))
+                                  (set-member? online-gas-tags (worker-tgt w))))
+                         (can-reach-gas? w rgb)))
                   workers))
         (define ranked-rescue
           (sort rescue-cands
@@ -1624,8 +1659,9 @@
                        [gb-ideal (min 3 (max SC2-IDEAL-WORKERS-PER-GEYSER ; physics: 3 workers/geyser cap
                                              (safe-int (sat-gas-info-ideal-harvesters gb) 0)))] ; physics: 0 fallback ideal
                        [gb-open (max 0 (- gb-ideal (gas-eff-assigned gb)))] ; physics: >=0 open slots on replacement geyser
-                       [n-gas (min (length grp-ws) gb-open rem-evac-gas-def)])
-                  (split-at grp-ws n-gas))
+                       [reachable (filter (lambda (w) (can-reach-gas? w gb)) grp-ws)]
+                       [n-gas (min (length reachable) gb-open rem-evac-gas-def)])
+                  (values (take reachable n-gas) '()))
                 (values '() grp-ws)))
           (when (pair? gas-xfer-ws)
             (define gb (first under-gas))
@@ -1850,10 +1886,10 @@
         mined-out-gas-starved?
         (<= gas-deficit 0)))
 
-  (when (and (not rescue-issued-this-frame?)
-             (pair? under-gas)
-             (not gas-resaturate-blocked?))
-    (define gb (first under-gas))
+  ;; Try the next site if the first has no worker with a clear route.
+  (define filled? #f)
+  (for ([gb (in-list under-gas)]
+        #:break (or filled? rescue-issued-this-frame? gas-resaturate-blocked?))
     (define gtag (sat-gas-info-tag gb))
     (define gb-asgn (gas-eff-assigned gb))
     (define gx (fl-num (sat-gas-info-x gb)))
@@ -1884,7 +1920,8 @@
                                  (fl-num (sat-gas-info-y other-gb))
                                  (fl-num (sat-worker-info-x w))
                                  (fl-num (sat-worker-info-y w)))
-                        (fl-num SC2-GAS-HARVESTER-EXCLUSION-RADIUS))))))
+                        (fl-num SC2-GAS-HARVESTER-EXCLUSION-RADIUS))))
+             (can-reach-gas? w gb)))
       (define eligible-idle (filter eligible-for-gas? idle-workers))
       (define eligible-all (filter eligible-for-gas? workers))
       (define fallback-carrying-min
@@ -1895,7 +1932,8 @@
             (filter (lambda (w)
                       (and (not (set-member? commanded-this-frame (sat-worker-info-tag w)))
                            (not (worker-carrying-gas? w))
-                           (not (set-member? all-gas-tags (worker-tgt w)))))
+                           (not (set-member? all-gas-tags (worker-tgt w)))
+                           (can-reach-gas? w gb)))
                     workers)
             '()))
       (define-values (candidate-workers allow-carry?)
@@ -1932,6 +1970,7 @@
               (set-add! commanded-this-frame wtag)
               wtag))
           (when (pair? fill-wtags)
+            (set! filled? #t)
             (stage-commit!
              fill-wtags
              3666 ; physics: AbilityId.HARVEST_GATHER = 3666
